@@ -36,7 +36,7 @@ work segment (`2 ^ wordVars` words) is the trace of application `l` of
   and the last digest.
 
 `Work.Base.template` is the Base key: the leaf states its first state `s`
-(a registered constant, the anchor tip from the child's pins, or free),
+(a registered constant or free),
 its published words and padding are zero, and its digest is `L s`, one
 `Chain` of `s` from the zero digest under the leaf domain byte `0x1d`,
 fixed to a registered checkpoint when there is one.
@@ -494,15 +494,11 @@ namespace Base
     the checkpoint.
 
     The leaf states its start `s`: the state-out words of its one lane.
-    They are the four pins of the anchor tip from `tipPin` with `tip`,
-    fixed to `start` when it is nonempty, and otherwise free. The leaf's
+    They are fixed to `start` when it is nonempty, and otherwise free. The leaf's
     digest is `L s`, the `Chain` of `s` from the zero digest under
     `leafDomain` (`leafChain`); a nonempty `checkpoint` fixes it to those
     words. -/
 structure Reg where
-  tip : Bool
-  tipPin : Nat
-  pinWord : Nat
   words : Nat
   pad : Nat
   pos : Nat
@@ -516,22 +512,18 @@ structure Reg where
   checkpoint : List Nat
 
 def Reg.params (r : Reg) : List Nat :=
-  encode [if r.tip then 1 else 0, r.tipPin, r.pinWord, r.words, r.pad, r.pos, r.wordVars,
-      r.instances, r.first, r.treeLaneVars]
+  encode [r.words, r.pad, r.pos, r.wordVars, r.instances, r.first, r.treeLaneVars]
     [r.stateOut, r.pub, r.start, r.checkpoint]
 
-def H : Nat := 10
+def H : Nat := 7
 
-def tip : Ex := hd 0
-def tipPin : Ex := hd 1
-def pinWord : Ex := hd 2
-def words : Ex := hd 3
-def pad : Ex := hd 4
-def pos : Ex := hd 5
-def wordVars : Ex := hd 6
-def instances : Ex := hd 7
-def first : Ex := hd 8
-def treeLaneVars : Ex := hd 9
+def words : Ex := hd 0
+def pad : Ex := hd 1
+def pos : Ex := hd 2
+def wordVars : Ex := hd 3
+def instances : Ex := hd 4
+def first : Ex := hd 5
+def treeLaneVars : Ex := hd 6
 def stateOut (j : Ex) : Ex := el H 0 j
 def pub (j : Ex) : Ex := el H 1 j
 def start (j : Ex) : Ex := el H 2 j
@@ -546,9 +538,9 @@ def checkpoints : Ex := len H 3
 def leafDomain : Nat := 0x1d
 
 /-- The leaf digest: one chain over the stated start in the tree segment
-    (piece-local segment 2) from the zero digest. -/
+    (piece-local segment 1) from the zero digest. -/
 def leafChain : Chain :=
-  { seg := 2, instances, first, copies := 1, len := state, domain := .lit leafDomain, lead := 0,
+  { seg := 1, instances, first, copies := 1, len := state, domain := .lit leafDomain, lead := 0,
     msgSeg := 0, msgStride := wordVars, msgWord := stateOut }
 
 /-- The Keccak instance whose first output words are the leaf digest. -/
@@ -566,25 +558,19 @@ def regionT : TWRegion := {
 
 def region : TItem := .word regionT
 
-def tipLinkT : TLink := {
-  srcSeg := 1, dstSeg := 0,
-  pairs := .range state (.one (compact pinWord (tipPin + .var 0), stateOut (.var 0))) }
-
-def tipLink : TItem := .link tipLinkT
-
 /-- Input word `i < 4` of the first leaf block: the zero digest. -/
 def enterRow : Many TWRow :=
   .range 4 (.one { start := first, count := 1, dst := some 0, c := { terms := .one { word := .var 0 } } })
 
 /-- The leaf chain's padding and its zero entering digest. -/
 def treeT : TWRegion := {
-  seg := 2, laneVars := treeLaneVars, wordVars := 5, rows := .app leafChain.padRows enterRow }
+  seg := 1, laneVars := treeLaneVars, wordVars := 5, rows := .app leafChain.padRows enterRow }
 
 def tree : TItem := .word treeT
 
 /-- Output word `i` of the last leaf block equals checkpoint word `i`. -/
 def checkT : TWRegion := {
-  seg := 2, laneVars := treeLaneVars, wordVars := 5,
+  seg := 1, laneVars := treeLaneVars, wordVars := 5,
   rows := .range checkpoints (.one {
     start := instances + last, count := 1,
     c := { terms := .one { word := .var 0 }, const := checkpoint (.var 0) } }) }
@@ -601,16 +587,16 @@ def publish : TItem := .publish publishT
 
 /-- The leaf digest after the published words and padding. -/
 def digestT : TPublish := {
-    seg := 2,
+    seg := 1,
     pairs := .range 4 (.one (pos + state + pubWords + pad + .var 0, leafChain.output last + .var 0)) }
 
 def digest : TItem := .publish digestT
 
 /-- The Base template. Piece-local segments: 0 the work segment, 1 the
-    child's main segment (read with `tip`), 2 the tree segment. -/
+    tree segment. -/
 def template : Tmpl :=
-  .app (.app (.app (.app (.app (.app (.one region) (.when tip (.one tipLink))) (.one tree)) leafChain.items)
-    (.one check)) (.one publish)) (.one digest)
+  .app (.app (.app (.app (.app (.one region) (.one tree)) leafChain.items) (.one check))
+    (.one publish)) (.one digest)
 
 end Base
 

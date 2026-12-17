@@ -18,7 +18,7 @@ fn count(n: u64) -> Count {
     [n, 0, 0, 0, 0]
 }
 
-fn register(initial: [u64; 4]) -> Cycle<'static, 'static> {
+fn register(initial: [u64; 4]) -> Cycle {
     Cycle::register(Program::from_lean_wprg(COUNTER).unwrap(), initial.to_vec()).unwrap()
 }
 
@@ -86,7 +86,6 @@ fn receiver_accepts_counter_receipt_only_at_its_statement() {
         assert_eq!(
             accepted,
             Accepted {
-                outputs: vec![],
                 state,
                 public: vec![],
                 digest,

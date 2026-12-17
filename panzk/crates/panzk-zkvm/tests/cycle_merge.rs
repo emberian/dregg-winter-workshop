@@ -71,7 +71,7 @@ struct Node {
     digest: Digest,
 }
 
-fn register(first: Book) -> Cycle<'static, 'static> {
+fn register(first: Book) -> Cycle {
     let step = StepProgram::from_lean_wprg(PAYMENT_WPRG).unwrap();
     let join = Program::join_from_lean_wprg(MERGE_WPRG).unwrap();
     Cycle::register_tree(step.program().clone(), join, Start::Constant(first.to_vec())).unwrap()
@@ -196,7 +196,6 @@ fn payment_shards_join_into_one_receipt() {
         eprintln!("{name} verified in {:?}", t.elapsed());
         assert_eq!(accepted.state, node.book);
         assert_eq!(accepted.digest, node.digest);
-        assert!(accepted.outputs.is_empty());
     }
     // The words the latest node publishes: a Step's four calls, nothing
     // for a Join or a leaf beyond the zeros of a leaf's statement.

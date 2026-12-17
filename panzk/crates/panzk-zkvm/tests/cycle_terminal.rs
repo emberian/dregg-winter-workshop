@@ -36,7 +36,7 @@ struct History {
     witnesses: Vec<Vec<u64>>,
 }
 
-fn with_history(run: impl FnOnce(&Cycle<'_, '_>, &History)) {
+fn with_history(run: impl FnOnce(&Cycle, &History)) {
     let opened = TabState {
         asset: 77,
         budget: 1000,

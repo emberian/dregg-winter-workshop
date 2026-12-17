@@ -1669,24 +1669,20 @@ open Dsig.Sheetpan.Work.Base
 variable (r : Base.Reg) (env : List Nat)
 
 def header : List Nat :=
-  [if r.tip then 1 else 0, r.tipPin, r.pinWord, r.words, r.pad, r.pos, r.wordVars, r.instances, r.first,
-    r.treeLaneVars]
+  [r.words, r.pad, r.pos, r.wordVars, r.instances, r.first, r.treeLaneVars]
 
-theorem hd_eval' (i : Nat) (h : i < 10) : (hd i).eval r.params env = (header r).getD i 0 := by
+theorem hd_eval' (i : Nat) (h : i < 7) : (hd i).eval r.params env = (header r).getD i 0 := by
   simp only [hd, Ex.eval, Base.Reg.params, header]
   exact encode_hd _ _ i (by simp; omega)
 
-@[simp] theorem tip_eval : tip.eval r.params env = if r.tip then 1 else 0 := hd_eval' r env 0 (by decide)
-@[simp] theorem tipPin_eval : tipPin.eval r.params env = r.tipPin := hd_eval' r env 1 (by decide)
-@[simp] theorem pinWord_eval : Base.pinWord.eval r.params env = r.pinWord := hd_eval' r env 2 (by decide)
-@[simp] theorem words_eval : Base.words.eval r.params env = r.words := hd_eval' r env 3 (by decide)
-@[simp] theorem pad_eval : Base.pad.eval r.params env = r.pad := hd_eval' r env 4 (by decide)
-@[simp] theorem pos_eval : Base.pos.eval r.params env = r.pos := hd_eval' r env 5 (by decide)
-@[simp] theorem wordVars_eval : Base.wordVars.eval r.params env = r.wordVars := hd_eval' r env 6 (by decide)
-@[simp] theorem instances_eval' : Base.instances.eval r.params env = r.instances := hd_eval' r env 7 (by decide)
-@[simp] theorem first_eval' : Base.first.eval r.params env = r.first := hd_eval' r env 8 (by decide)
+@[simp] theorem words_eval : Base.words.eval r.params env = r.words := hd_eval' r env 0 (by decide)
+@[simp] theorem pad_eval : Base.pad.eval r.params env = r.pad := hd_eval' r env 1 (by decide)
+@[simp] theorem pos_eval : Base.pos.eval r.params env = r.pos := hd_eval' r env 2 (by decide)
+@[simp] theorem wordVars_eval : Base.wordVars.eval r.params env = r.wordVars := hd_eval' r env 3 (by decide)
+@[simp] theorem instances_eval' : Base.instances.eval r.params env = r.instances := hd_eval' r env 4 (by decide)
+@[simp] theorem first_eval' : Base.first.eval r.params env = r.first := hd_eval' r env 5 (by decide)
 @[simp] theorem treeLaneVars_eval' : Base.treeLaneVars.eval r.params env = r.treeLaneVars :=
-  hd_eval' r env 9 (by decide)
+  hd_eval' r env 6 (by decide)
 
 def lists : List (List Nat) := [r.stateOut, r.pub, r.start, r.checkpoint]
 
@@ -1714,8 +1710,7 @@ theorem len_eval' (i : Nat) (hi : i < 4) :
   simp only [Base.checkpoints]; exact len_eval' r env 3 (by decide)
 
 theorem items_eq' (ps : List Nat) : (Base.template.piece ps).items =
-    [Base.region.inst ps []] ++ (Many.when tip (.one tipLink)).eval TItem.inst ps [] ++
-      [Base.tree.inst ps []] ++ leafChain.items.eval TItem.inst ps [] ++ [Base.check.inst ps []] ++
+    [Base.region.inst ps []] ++ [Base.tree.inst ps []] ++ leafChain.items.eval TItem.inst ps [] ++ [Base.check.inst ps []] ++
       [Base.publish.inst ps []] ++ [Base.digest.inst ps []] := rfl
 
 theorem assign_holds (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x) (wv : Nat) (seg : Nat → Seg)
@@ -1740,7 +1735,7 @@ theorem fixed_holds (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x)
 
 /-- The values of the leaf chain's fields at `r.params`. -/
 def leafAt : ChainAt leafChain r.params where
-  seg := 2
+  seg := 1
   instances := r.instances
   first := r.first
   copies := 1
@@ -1773,8 +1768,7 @@ def leafDigest (perm : List UInt64 → List UInt64) (s : List UInt64) : List UIn
     nonempty state and every table whose word rows, links, Keccak
     instances and statement words satisfy `Work.Base.template` at
     `r.params`: the statement publishes the stated start `stated r seg`
-    (fixed to `r.start` where that list reaches, and with `tip` to the
-    anchor tip's words from the child's pins), zero published words and
+    (fixed to `r.start` where that list reaches), zero published words and
     padding, and the leaf digest `leafDigest perm` of the stated start,
     fixed to the checkpoint words where that list reaches. `hid` holds for
     the reading of shift codes; `hs` is checked by `work::base`; `hW`,
@@ -1791,8 +1785,6 @@ theorem base_holds (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → Lis
     (∀ j < r.stateOut.length, x (r.pos + j) = (stated r seg).getD j 0) ∧
     (∀ j < r.start.length, j < r.stateOut.length →
       (stated r seg).getD j 0 = UInt64.ofNat (r.start.getD j 0)) ∧
-    (r.tip = true → ∀ j < r.stateOut.length,
-      (stated r seg).getD j 0 = seg 1 (pinAt r.pinWord (r.tipPin + j))) ∧
     (∀ j < r.pub.length, x (r.pos + r.stateOut.length + j) = 0) ∧
     (∀ j < r.pad, x (r.pos + r.stateOut.length + r.pub.length + j) = 0) ∧
     (∀ i < 4, x (r.pos + r.stateOut.length + r.pub.length + r.pad + i) =
@@ -1836,10 +1828,10 @@ theorem base_holds (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → Lis
   have hchain := V.chain_holds seg ops perm _ [] hid hI hR hL hP (fun _ => rfl)
     (Nat.zero_le 16) hs 0 Nat.one_pos
   have henter : V.entering seg 0 = [0, 0, 0, 0] := by
-    show (List.range 4).map (fun i => seg 2 (r.first * 32 + i)) = _
-    have z : ∀ i < 4, seg 2 (r.first * 32 + i) = 0 := by
+    show (List.range 4).map (fun i => seg 1 (r.first * 32 + i)) = _
+    have z : ∀ i < 4, seg 1 (r.first * 32 + i) = 0 := by
       intro i hi
-      have := fixed_holds ops hid 5 2 seg r.params [i] Base.first (.var 0) 0 (some 0)
+      have := fixed_holds ops hid 5 1 seg r.params [i] Base.first (.var 0) 0 (some 0)
         (htree _ (by
           simp only [Many.eval, List.mem_append]
           exact .inr (mem_range_one _ _ _ _ _ i (by simpa using hi))))
@@ -1858,22 +1850,22 @@ theorem base_holds (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → Lis
     rw [leafDigest, ← henter, ← hmsg]; exact hchain
   have hlast : r.first + (V.blocks - 1) * 1 + 0 = r.first + (r.stateOut.length + 15) / 16 - 1 := by
     rw [hblocks] at hb ⊢; omega
-  have hout : ∀ i < 4, seg 2 ((r.instances + (r.first + (r.stateOut.length + 15) / 16 - 1)) * 32 + i) =
+  have hout : ∀ i < 4, seg 1 ((r.instances + (r.first + (r.stateOut.length + 15) / 16 - 1)) * 32 + i) =
       (leafDigest perm (stated r seg)).getD i 0 := by
     intro i hi
     rw [← hfinal]
     show _ = (V.out seg (V.first + (V.blocks - 1) * V.copies + 0)).getD i 0
     rw [V.out_get seg _ i hi]
-    show _ = seg 2 ((r.instances + (r.first + (V.blocks - 1) * 1 + 0)) * 32 + i)
+    show _ = seg 1 ((r.instances + (r.first + (V.blocks - 1) * 1 + 0)) * 32 + i)
     rw [hlast]
   have lastv : ∀ env, Base.last.eval r.params env = r.first + (r.stateOut.length + 15) / 16 - 1 :=
     fun env => by simp [Base.last, Chain.blocks, leafChain]
   have outx : ∀ i < 4, x (r.pos + r.stateOut.length + r.pub.length + r.pad + i) =
-      seg 2 ((r.instances + (r.first + (r.stateOut.length + 15) / 16 - 1)) * 32 + i) := by
+      seg 1 ((r.instances + (r.first + (r.stateOut.length + 15) / 16 - 1)) * 32 + i) := by
     intro i hi
     have := hdig (pairInst r.params [i] _) (mem_range_one _ _ _ _ _ i (by simpa using hi))
     simpa [pairInst, Chain.output, leafChain, Ex.eval, lastv] using this
-  refine ⟨?_, ?_, ?_, ?_, ?_, fun i hi => (outx i hi).trans (hout i hi), ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, fun i hi => (outx i hi).trans (hout i hi), ?_⟩
   · intro j hj
     have hx := hpub (pairInst r.params [j] _) (by
       simp only [Many.eval, List.mem_append]
@@ -1887,18 +1879,6 @@ theorem base_holds (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → Lis
         exact .inl (.inl (mem_range _ _ _ _ _ j (by simpa using hj) hy))))
     rw [outv j hj', startv j hj] at this
     rw [statedv j hj', this]
-  · intro ht j hj
-    have hw : tip.eval r.params [] ≠ 0 := by simp [ht]
-    have hl := hL (tipLinkT.inst r.params []) (link_mem (p := Base.template.piece r.params) (by
-      rw [items_eq']; simp only [Many.eval, hw, ite_false, List.mem_append]
-      exact .inl (.inl (.inl (.inl (.inl (.inr (mem_one _ _ _ _))))))))
-    have := hl 0 (by simp [TLink.inst, tipLinkT]) (pairInst r.params [j] _)
-      (by simp only [tipLinkT, TLink.inst]
-          exact mem_range _ _ _ _ _ j (by simpa using hj) (mem_one _ _ _ _))
-    simp only [tipLinkT, TLink.inst, pairInst, compact_eval, eval_add, Ex.eval, eval_ofNat,
-      List.getD_cons_zero, Nat.zero_mul, Nat.zero_add, outv j hj, pinWord_eval, tipPin_eval] at this
-    rw [statedv j hj, pinAt]
-    exact this.symm
   · intro j hj
     have hx := hpub (pairInst r.params [j] _) (by
       simp only [Many.eval, List.mem_append]
@@ -1925,7 +1905,7 @@ theorem base_holds (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → Lis
     simpa [Ex.eval] using this
   · intro i hi hi4
     rw [outx i hi4]
-    have := fixed_holds ops hid 5 2 seg r.params [i] (Base.instances + Base.last) (.var 0)
+    have := fixed_holds ops hid 5 1 seg r.params [i] (Base.instances + Base.last) (.var 0)
       (Base.checkpoint (.var 0)) none (hchk _ (mem_range_one _ _ _ _ _ i (by simpa using hi)))
     rw [chkv i hi] at this
     simpa [Ex.eval, lastv, Nat.add_mul] using this

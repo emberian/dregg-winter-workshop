@@ -92,7 +92,7 @@ impl TransitionRegistration {
 
 pub(super) struct Stream {
     program: WordIvc,
-    cycle: Cycle<'static, 'static>,
+    cycle: Cycle,
     genesis: Tip,
     tip: Option<TransitionTip>,
     latest_record: Vec<u8>,

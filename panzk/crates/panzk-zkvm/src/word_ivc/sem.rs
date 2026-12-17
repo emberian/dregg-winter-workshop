@@ -84,7 +84,7 @@ struct Arm {
 pub struct EndpointIvc<'a> {
     program: &'a SemVmProgram,
     step: Program,
-    cycle: OnceLock<Cycle<'static, 'static>>,
+    cycle: OnceLock<Cycle>,
     arms: Vec<(usize, Arm)>,
     io: usize,
     /// Lane words of the `segStep` fragment, by fragment word.
@@ -323,7 +323,7 @@ impl<'a> EndpointIvc<'a> {
     }
 
     /// The tree registration: this Step, the segment Join, empty leaves.
-    pub fn cycle(&self) -> Result<&Cycle<'static, 'static>, StepError> {
+    pub fn cycle(&self) -> Result<&Cycle, StepError> {
         if let Some(cycle) = self.cycle.get() {
             return Ok(cycle);
         }

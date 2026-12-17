@@ -145,7 +145,6 @@ fn journal_cycle_with_hash_port() {
         let (state, digest) = expected[n];
         assert_eq!((accepted.state.as_slice(), accepted.digest), (&state[..], digest));
         assert_eq!(accepted.public, last_public[n]);
-        assert!(accepted.outputs.is_empty());
     }
     let verified = t.elapsed() / receipts.len() as u32;
     for (i, candidate) in candidates.iter().enumerate() {

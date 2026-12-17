@@ -195,8 +195,7 @@ struct Verified<'a> {
 }
 
 /// The verifier of every child in `children`, one per child slot, and
-/// what `phase` adds: nothing, the first state of a cycle, or one
-/// application of a registered program with the line folds. The
+/// what `phase` adds: nothing, or one application of a registered program with the line folds. The
 /// children's transcripts share the Keccak segment: the first child's
 /// stream, then for each further child a new duplex with its stream, then
 /// the folds. Every child has the same parameters.
@@ -354,26 +353,6 @@ fn compile_mode(
     let pins = first.pins;
     match phase {
         cycle::Phase::Plain => {}
-        cycle::Phase::Base(step, work) => {
-            let rows = {
-                let layout = &assembly.key.layout;
-                wrap::rows(layout, layout.id("tree").ok_or("missing tree segment")?, pcs)?
-            };
-            super::work::base(
-                &assembly.key.layout,
-                main,
-                work.programs.step,
-                work.start,
-                None,
-                work.tip_pin,
-                pins,
-                rows,
-                &mut assembly.words,
-                &mut assembly.key.spec,
-                &mut public,
-            )?;
-            cycle::base_bind(&mut assembly, &mut public, &step, None)?;
-        }
         cycle::Phase::Node(job) => {
             let program = job.program();
             let at = pins

@@ -74,7 +74,7 @@ pub struct Turn {
 /// every cell that starts at its genesis state.
 pub struct Class {
     step: StepProgram,
-    cycle: Cycle<'static, 'static>,
+    cycle: Cycle,
     genesis: Tip,
     args: usize,
 }
