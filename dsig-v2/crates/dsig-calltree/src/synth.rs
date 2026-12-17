@@ -115,7 +115,7 @@ fn request_line(kind: ActionKind) -> &'static str {
 }
 
 fn check_id(field: &'static str, value: &[u8]) -> Result<(), SynthError> {
-    if (1..=MAX_ID_LEN).contains(&value.len()) && value.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+    if crate::public::valid_id(value) {
         Ok(())
     } else {
         Err(SynthError::FieldRejected(field))
@@ -144,7 +144,7 @@ pub fn synthesize(
 ) -> Result<Outbound, SynthError> {
     check_id("charge", fields.charge)?;
     check_id("customer", fields.customer)?;
-    let amount = fields.amount.min(manifest.cap);
+    let amount = crate::public::amount(fields.amount, manifest.cap);
     let body = [
         b"{\"charge\":\"".as_slice(),
         fields.charge,

@@ -9,7 +9,7 @@ description = "The release decision of a fiat escrow, compiled from dreggference
 [dependencies]
 
 [build-dependencies]
-lean-c-link = { path = "../lean-c-link" }
+lean-c-link = { path = "../../../dsig-v2/crates/lean-c-link" }
 
 # Its own workspace: dreggference-program links it, and its test runs here.
 [workspace]

@@ -9,4 +9,4 @@ description = "The D12 ledger's admission, capacity and purchase decisions, comp
 [dependencies]
 
 [build-dependencies]
-lean-c-link = { path = "../lean-c-link" }
+lean-c-link = { path = "../../../dsig-v2/crates/lean-c-link" }

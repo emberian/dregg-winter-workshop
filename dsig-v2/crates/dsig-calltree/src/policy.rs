@@ -19,7 +19,7 @@ use crate::{CALLTREE_DOMAIN, fixed};
 
 pub const LOG_STEPS: usize = 5;
 pub const STEP_ROWS: usize = 1 << LOG_STEPS;
-/// Exclusive upper bound on `cap` (`zkPolicyCapBound`).
+/// The policy automaton's cap bound (`zkPolicyCapBound`), which `public::cap_ok` decides; fixtures build manifests at it.
 pub const CAP_BOUND: u64 = 1 << 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,7 +71,7 @@ pub fn leaf_class(v: &Cbor) -> u64 {
             _ => 7,
         },
         Cbor::Uint(1) => 9,
-        Cbor::Uint(n) if *n < CAP_BOUND => 8,
+        Cbor::Uint(n) if crate::public::cap_ok(*n) => 8,
         _ => 10,
     }
 }
@@ -242,7 +242,7 @@ pub fn read_manifest(v: &Cbor) -> Result<Manifest, Hop2Error> {
     else {
         return Err(Hop2Error::Shape);
     };
-    if (k0.as_slice(), k1.as_slice(), k2.as_slice(), k3.as_slice()) != (b"v", b"cap", b"kinds", b"same_customer") || *cap >= CAP_BOUND {
+    if (k0.as_slice(), k1.as_slice(), k2.as_slice(), k3.as_slice()) != (b"v", b"cap", b"kinds", b"same_customer") || !crate::public::cap_ok(*cap) {
         return Err(Hop2Error::Shape);
     }
     let mut out = Vec::new();

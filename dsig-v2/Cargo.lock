@@ -473,6 +473,7 @@ dependencies = [
  "dsig-agg",
  "dsig-field",
  "dsig-piop",
+ "lean-c-link",
 ]
 
 [[package]]
@@ -807,6 +808,10 @@ dependencies = [
  "cfg-if",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "lean-c-link"
+version = "0.1.0"
 
 [[package]]
 name = "libc"

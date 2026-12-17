@@ -15,5 +15,9 @@ dsig-piop = { path = "../dsig-piop" }
 # owns a complete ML-DSA-44 implementation.
 dsig-agg = { path = "../dsig-agg" }
 
+[build-dependencies]
+# Compiles and links the Lean decisions of `public` (inside dsig-v2, which stays a standalone root).
+lean-c-link = { path = "../lean-c-link" }
+
 [lints]
 workspace = true
