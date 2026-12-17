@@ -1001,9 +1001,10 @@ check_request() { # from args
       while (st.length) { const x = st.pop(); for (const r of rev.get(x) || []) if (ws.has(r) && !seen.has(r)) { seen.add(r); st.push(r); } }
       console.log([...seen].map(i => "-p " + name.get(i)).join(" "));' "$ST/metadata.json" "$crate" 2>/dev/null)
     sync_to hbox "$(hroot hbox)/wt-check" "$tdir" > /dev/null
-    # shellcheck disable=SC2086
-    JOB_DIR=$(hroot hbox)/wt-check JOB_SLOT=integ-checkreq JOB_JOBS=12 JOB_TARGET=$(hroot hbox)/target-check rjob hbox "$id" 16G 30m \
-      bash -c "cargo check --locked --message-format=short -p $crate $sel && { [ -z '$deps' ] || cargo check --locked --message-format=short --keep-going $deps --lib; }"
+    # no single quotes in the command: rjob embeds it in a single-quoted bash -c
+    local c="cargo check --locked --message-format=short -p $crate $sel"
+    [ -n "$deps" ] && c="$c && cargo check --locked --message-format=short --keep-going $deps --lib"
+    JOB_DIR=$(hroot hbox)/wt-check JOB_SLOT=integ-checkreq JOB_JOBS=12 JOB_TARGET=$(hroot hbox)/target-check rjob hbox "$id" 16G 30m bash -c "$c"
   }
   rmdir "$ST/check.lock"
   errs=$(errors_of "$ST/logs/$id.log"); n=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: error' <<< "$errs")
