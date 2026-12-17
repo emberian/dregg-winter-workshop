@@ -1,12 +1,26 @@
-//! Proving a Lean-emitted circuit ([`crate::qcir`]) over its own prime field: `n` copies side by
-//! side in one committed input, one GKR, one BaseFold opening.
+//! Proving a Lean-emitted circuit ([`crate::qcir`]) over its own prime field: `n` copies in one
+//! committed input, one GKR, one BaseFold opening, with a verifier whose work does not grow with
+//! `n` beyond reading the public bits.
 //!
-//! Input layout (`2^log_deg` base-field slots): `[0, pad_slots)` uniform pads (they hide the opened
-//! fibers, [`CircleBaseFoldParams::pad_slots`]), `pad_slots` the one, then the copies' slots as
-//! Lean's `replicate` lays them out, then the GKR masks.
+//! **The GKR's input layer** is the Lean `stack` of the copies' inputs: copy `c`'s slot `s` is
+//! virtual index `s + 2^B c`, `B = clog2(inSize)`, for `c < 2^k`, `k = clog2(n)`. The template is
+//! one copy's ([`crate::template::Template::stacked`]), so the verifier evaluates one copy's wiring
+//! times a copy factor.
 //!
-//! Standalone mode pins every copy's `pubBits` to public values the verifier supplies; the
-//! transcript binds the circuit's bytes, `n`, the profile and the public bits before the
+//! **The committed vector `V_D`** (`2^log_deg` base-field slots, [`InputLayout`]): `[0, pad_slots)`
+//! uniform pads (they hide the opened fibers, [`CircleBaseFoldParams::pad_slots`]), then the GKR
+//! masks, then, at the top, one aligned region per binary digit `2^e` of `inSize`: the slots
+//! `lo .. lo + 2^e` of every copy, copy `c`'s at `base + (s - lo) + 2^e c`. A claim on the virtual
+//! input at a point is then one product term per region (`Dsig.Sidecar.Succinct.
+//! chunk_weight_placed`, `chunk_weight_outside`), so the input never has to be a power of two per
+//! copy in the commitment.
+//!
+//! **Pins**, in the same linear claim, under an `eq` over the copy bits at a point `rho` drawn after
+//! the GKR: slot 0 of every block is one (the `hones` hypothesis of `stack_holds`; the prover sets
+//! it in all `2^k` blocks), and in standalone mode every copy's `pubBits` equal the public bits the
+//! verifier supplies (blocks past `n` hold zeros there), the bits weighted by powers of `sigma`.
+//!
+//! The transcript binds the circuit's bytes, `n`, the profile and the public bits before the
 //! commitment root, and the zero-check weights `z1, z2` are drawn after it.
 
 use dsig_field::Transcript;
@@ -16,9 +30,11 @@ use dsig_field::rng::XofRng;
 use crate::basefold::{
     self, BaseFoldError, CircleBaseFoldParams, CircleBaseFoldProof, CircleCommitment, CircleP256Profile,
 };
+use crate::domain::eq_table;
 use crate::field::{PrimeField, Scalar};
+use crate::linear_form::{LinearForm, Term, eq_at, eq_pairs, index_pairs};
 use crate::qcir::QCircuit;
-use crate::quad_gkr::{self, GkrError, MaskLayout, QuadGkrMasks, QuadGkrProof};
+use crate::quad_gkr::{self, GkrError, InputMap, LinearBatch, MaskLayout, QuadGkrMasks, QuadGkrProof};
 use crate::template::{Template, build_z_powers, eval_all, make_layer_views};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,13 +57,159 @@ impl From<BaseFoldError> for SidecarError {
     }
 }
 
+/// The slots `lo .. lo + 2^log_size` of every copy, copy `c`'s slot `s` at
+/// `base + (s - lo) + 2^log_size c`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub lo: usize,
+    pub log_size: usize,
+    pub base: usize,
+}
+
+/// Where the copies' inputs sit in the committed vector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputLayout {
+    pub log_len: usize,
+    /// `B`: bits of a copy's block in the GKR's input layer.
+    pub log_block: usize,
+    /// `k`: bits of the copy index.
+    pub log_copies: usize,
+    pub in_size: usize,
+    /// One per binary digit of `in_size`, largest first, stacked down from the top of `V_D`.
+    pub regions: Vec<Region>,
+}
+
+impl InputLayout {
+    /// The layout in `2^log_len` slots, if the regions fit.
+    pub fn new(in_size: usize, log_block: usize, log_copies: usize, log_len: usize) -> Option<Self> {
+        if in_size == 0 || in_size > 1usize << log_block || (in_size << log_copies) > 1usize << log_len {
+            return None;
+        }
+        let mut regions = Vec::new();
+        let mut top = 1usize << log_len;
+        let mut lo = 0usize;
+        for e in (0..=log_block).rev() {
+            if in_size >> e & 1 == 1 {
+                top -= 1usize << (e + log_copies);
+                regions.push(Region { lo, log_size: e, base: top });
+                lo += 1usize << e;
+            }
+        }
+        Some(Self { log_len, log_block, log_copies, in_size, regions })
+    }
+
+    /// The first slot of the regions: everything below is free for pads and masks.
+    pub fn lowest(&self) -> usize {
+        self.regions.last().map_or(1usize << self.log_len, |r| r.base)
+    }
+
+    fn region_of(&self, s: usize) -> &Region {
+        self.regions.iter().find(|r| s >= r.lo && s < r.lo + (1usize << r.log_size)).expect("slot below in_size")
+    }
+
+    /// The committed slot of copy `c`'s slot `s`.
+    #[inline]
+    pub fn slot(&self, c: usize, s: usize) -> usize {
+        let r = self.region_of(s);
+        r.base + (s - r.lo) + (c << r.log_size)
+    }
+
+    /// The pairs above a region's low `log_size` bits: `high` on the copy bits, then the region's
+    /// index on the bits above them.
+    fn region_high<S: Scalar>(&self, r: &Region, copy_pairs: &[[S; 2]]) -> Vec<[S; 2]> {
+        let above = r.log_size + self.log_copies;
+        let mut high = copy_pairs.to_vec();
+        high.extend(index_pairs::<S>(r.base >> above, self.log_len - above));
+        high
+    }
+}
+
+/// The input map of one proof: the layout, and the public bits pinned in standalone mode.
+struct SidecarInput<'a> {
+    layout: &'a InputLayout,
+    copies: usize,
+    pub_slots: &'a [usize],
+    pub_bits: Option<&'a [bool]>,
+}
+
+impl<S: Scalar> InputMap<S> for SidecarInput<'_> {
+    fn log_len(&self) -> usize {
+        self.layout.log_len
+    }
+
+    /// `V_in~(u)` as one product term per region (`chunk_weight_placed`): the region's low bits
+    /// under `eq(u_lo below e)`, the copy bits under `eq(u_hi)`, the region's index above, scaled by
+    /// `eq(u_lo above e, lo / 2^e)`.
+    fn add_eval(&self, point: &[S], scale: S, form: &mut LinearForm<S>) {
+        let l = self.layout;
+        let b = l.log_block;
+        let copy_pairs: Vec<[S; 2]> = eq_pairs(&point[b..]).collect();
+        for r in &l.regions {
+            let e = r.log_size;
+            let sc = scale * eq_at(&point[e..b], r.lo >> e);
+            let mut pairs: Vec<[S; 2]> = eq_pairs(&point[..e]).collect();
+            pairs.extend(l.region_high(r, &copy_pairs));
+            form.add_product(sc, pairs);
+        }
+    }
+
+    fn add_pins(&self, batch: &mut LinearBatch<S>, t: &mut Transcript) {
+        let l = self.layout;
+        let rho: Vec<S> = (0..l.log_copies).map(|_| S::sample_transcript(t)).collect();
+        let copy_pairs: Vec<[S; 2]> = eq_pairs(&rho).collect();
+
+        // Slot 0 of every block is one: `Σ_c eq(rho, c) V[slot(c, 0)] = Σ_c eq(rho, c) = 1`.
+        let sc = batch.next_scale();
+        let r0 = l.region_of(0);
+        batch.form.add_term(Term { low_bits: r0.log_size, sparse: vec![(0, sc)], high: l.region_high(r0, &copy_pairs) });
+        batch.claim += sc;
+
+        // The public bits: `Σ_c eq(rho, c) Σ_j sigma^j V[slot(c, pub_j)] = Σ_{c < n} eq(rho, c) Σ_j sigma^j bit_(c, j)`.
+        if let Some(bits) = self.pub_bits.filter(|_| !self.pub_slots.is_empty()) {
+            let sigma = S::sample_transcript(t);
+            let sc = batch.next_scale();
+            let mut gamma = Vec::with_capacity(self.pub_slots.len());
+            let mut g = sc;
+            for _ in self.pub_slots {
+                gamma.push(g);
+                g *= sigma;
+            }
+            for r in &l.regions {
+                let sparse: Vec<(usize, S)> = self
+                    .pub_slots
+                    .iter()
+                    .zip(&gamma)
+                    .filter(|&(&s, _)| s >= r.lo && s < r.lo + (1usize << r.log_size))
+                    .map(|(&s, &gj)| (s - r.lo, gj))
+                    .collect();
+                if !sparse.is_empty() {
+                    batch.form.add_term(Term { low_bits: r.log_size, sparse, high: l.region_high(r, &copy_pairs) });
+                }
+            }
+            let eq_rho = eq_table(&rho);
+            let np = self.pub_slots.len();
+            let mut claim = S::ZERO;
+            for (c, chunk) in bits.chunks_exact(np).enumerate().take(self.copies) {
+                let mut bc = S::ZERO;
+                for (&b, &gj) in chunk.iter().zip(&gamma) {
+                    if b {
+                        bc += gj;
+                    }
+                }
+                claim += eq_rho[c] * bc;
+            }
+            batch.claim += claim;
+        }
+    }
+}
+
 /// A circuit batch ready to prove: `n` copies under one profile.
 pub struct Sidecar<B: PrimeField> {
     pub circuit: QCircuit<B>,
     pub n: usize,
     pub params: CircleBaseFoldParams,
     pub template: Template<B>,
-    pub one_wire: usize,
+    pub layout: InputLayout,
     pub gkr_mask_base: usize,
     digest: [u8; 32],
 }
@@ -68,37 +230,38 @@ impl<S: Scalar> SidecarProof<S> {
 
 impl<B: PrimeField> Sidecar<B> {
     /// Lay out `n` copies of `circuit` (from its `QCR1` bytes) at `profile`, choosing the smallest
-    /// `log_deg` that holds the pads, the copies and the GKR masks of scalar field `S`. The opening
-    /// is the multi-round batch schedule ([`CircleBaseFoldParams::batch`], checked in Lean by
-    /// `Dsig.Crypto.EcfftSchedules` for every admitted size).
+    /// `log_deg` whose pads and the GKR masks of scalar field `S` fit below the copies' regions. The
+    /// opening is the multi-round batch schedule ([`CircleBaseFoldParams::batch`], checked in Lean
+    /// by `Dsig.Crypto.EcfftSchedules` for every admitted size).
     pub fn new<S: Scalar<Base = B>>(qcr1: &[u8], n: usize, profile: CircleP256Profile) -> Result<Self, SidecarError> {
+        if n == 0 {
+            return Err(SidecarError::Layout);
+        }
         let circuit = QCircuit::<B>::from_bytes(qcr1).map_err(|_| SidecarError::Layout)?;
+        if circuit.pub_bits.contains(&0) {
+            return Err(SidecarError::Layout);
+        }
         let digest = keccak256(qcr1);
-        let mut log_deg = 12;
-        loop {
+        let template = circuit.compile().stacked(n);
+        let (log_block, log_copies) = (circuit.log_block(), template.log_copies());
+        for log_deg in 12..=26 {
+            let Some(layout) = InputLayout::new(circuit.in_size, log_block, log_copies, log_deg) else { continue };
             let params = CircleBaseFoldParams::batch(profile, log_deg);
-            let one_wire = params.pad_slots();
-            let gkr_mask_base = one_wire + circuit.batch_input_slots(n);
-            if gkr_mask_base < 1usize << log_deg {
-                let template = circuit.compile(n, one_wire, log_deg, true);
-                let layout = MaskLayout::compute_from_log_ins::<S>(template.log_ins(), gkr_mask_base);
-                if gkr_mask_base + layout.total_base_slots <= 1usize << log_deg {
-                    params.validate()?;
-                    if B::domain(params.log_domain()).tw0.len() < log_deg {
-                        return Err(SidecarError::Layout);
-                    }
-                    return Ok(Self { circuit, n, params, template, one_wire, gkr_mask_base, digest });
+            let gkr_mask_base = params.pad_slots();
+            let masks = MaskLayout::compute_from_log_ins::<S>(template.log_ins(), gkr_mask_base);
+            if gkr_mask_base + masks.total_base_slots <= layout.lowest() {
+                params.validate()?;
+                if B::domain(params.log_domain()).tw0.len() < log_deg {
+                    return Err(SidecarError::Layout);
                 }
-            }
-            log_deg += 1;
-            if log_deg > 26 {
-                return Err(SidecarError::Layout);
+                return Ok(Self { circuit, n, params, template, layout, gkr_mask_base, digest });
             }
         }
+        Err(SidecarError::Layout)
     }
 
     fn transcript(&self, pub_bits: &[bool]) -> Transcript {
-        let mut t = Transcript::with_domain(b"dsig-sidecar/qcir/v1", self.params.profile.name().as_bytes());
+        let mut t = Transcript::with_domain(b"dsig-sidecar/qcir/v2", self.params.profile.name().as_bytes());
         t.absorb(b"circuit", &self.digest);
         t.absorb(b"copies", &(self.n as u64).to_le_bytes());
         let mut packed = vec![0u8; pub_bits.len().div_ceil(8)];
@@ -109,32 +272,42 @@ impl<B: PrimeField> Sidecar<B> {
         t
     }
 
-    /// The committed input for `copies` (each the copy's slots `1 .. inSize`), pads from `rng`.
-    pub fn input(&self, copies: &[Vec<B>], rng: &mut XofRng) -> Result<Vec<B>, SidecarError> {
+    fn input_map<'a>(&'a self, pub_bits: &'a [bool]) -> SidecarInput<'a> {
+        SidecarInput { layout: &self.layout, copies: self.n, pub_slots: &self.circuit.pub_bits, pub_bits: Some(pub_bits) }
+    }
+
+    /// The committed vector `V_D` (pads from `rng`, masks not yet written) and the GKR's input
+    /// layer, for `copies` (each the copy's slots `1 .. inSize`).
+    pub fn input(&self, copies: &[Vec<B>], rng: &mut XofRng) -> Result<(Vec<B>, Vec<B>), SidecarError> {
         let c = &self.circuit;
         if copies.len() != self.n || copies.iter().any(|v| v.len() + 1 != c.in_size) {
             return Err(SidecarError::Witness("copy count or slot count"));
         }
-        let mut input = vec![B::ZERO; 1usize << self.params.log_deg];
-        for pad in &mut input[..self.one_wire] {
+        let l = &self.layout;
+        let mut v_d = vec![B::ZERO; 1usize << l.log_len];
+        for pad in &mut v_d[..self.params.pad_slots()] {
             *pad = B::sample_rng(rng);
         }
-        input[self.one_wire] = B::ONE;
+        let mut v_in = vec![B::ZERO; 1usize << (l.log_block + l.log_copies)];
+        for blk in 0..1usize << l.log_copies {
+            v_d[l.slot(blk, 0)] = B::ONE;
+            v_in[blk << l.log_block] = B::ONE;
+        }
         for (i, slots) in copies.iter().enumerate() {
             for (s, &v) in slots.iter().enumerate() {
-                input[self.one_wire + c.shift(c.in_size, i, s + 1)] = v;
+                v_d[l.slot(i, s + 1)] = v;
+                v_in[(i << l.log_block) + s + 1] = v;
             }
         }
-        Ok(input)
+        Ok((v_d, v_in))
     }
 
     /// The public bits of every copy, in the order the verifier pins them.
-    pub fn public_bits(&self, input: &[B]) -> Vec<bool> {
-        let c = &self.circuit;
-        let mut out = Vec::with_capacity(self.n * c.pub_bits.len());
-        for i in 0..self.n {
-            for &s in &c.pub_bits {
-                out.push(input[self.one_wire + c.shift(c.in_size, i, s)] == B::ONE);
+    pub fn public_bits(&self, copies: &[Vec<B>]) -> Vec<bool> {
+        let mut out = Vec::with_capacity(self.n * self.circuit.pub_bits.len());
+        for slots in copies {
+            for &s in &self.circuit.pub_bits {
+                out.push(slots[s - 1] == B::ONE);
             }
         }
         out
@@ -145,30 +318,24 @@ impl<B: PrimeField> Sidecar<B> {
         copies: &[Vec<B>],
         rng: &mut XofRng,
     ) -> Result<(Vec<bool>, SidecarProof<S>), SidecarError> {
-        let mut input = self.input(copies, rng)?;
-        let pub_bits = self.public_bits(&input);
-        let masks = QuadGkrMasks::<S>::sample_and_write_log_ins(
-            self.template.log_ins(),
-            self.gkr_mask_base,
-            &mut input,
-            rng,
-        )?;
-        let (z1_pows, z2_pows, layers_vals, commitment, state, mut t) = {
-            let (com, state) = basefold::commit::<S>(&self.params, input.clone(), rng)?;
-            let mut t = self.transcript(&pub_bits);
-            t.absorb(b"root", &com.root);
-            let z1 = B::sample_transcript(&mut t);
-            let z2 = B::sample_transcript(&mut t);
-            let (z1p, z2p) = build_z_powers(self.template.num_checks(), z1, z2);
-            (z1p, z2p, input, com, state, t)
-        };
-        let layers = make_layer_views(&self.template, &z1_pows, &z2_pows, Some(&pub_bits[..]));
-        let vals = eval_all(&layers, layers_vals);
+        let (mut v_d, v_in) = self.input(copies, rng)?;
+        let pub_bits = self.public_bits(copies);
+        let masks =
+            QuadGkrMasks::<S>::sample_and_write_log_ins(self.template.log_ins(), self.gkr_mask_base, &mut v_d, rng)?;
+        let (commitment, state) = basefold::commit::<S>(&self.params, v_d, rng)?;
+        let mut t = self.transcript(&pub_bits);
+        t.absorb(b"root", &commitment.root);
+        let z1 = B::sample_transcript(&mut t);
+        let z2 = B::sample_transcript(&mut t);
+        let (z1p, z2p) = build_z_powers(self.template.num_checks(), z1, z2);
+        let layers = make_layer_views(&self.template, &z1p, &z2p, None);
+        let vals = eval_all(&layers, v_in);
         if vals[0].iter().any(|v| !v.is_zero()) {
             return Err(SidecarError::Witness("the circuit does not hold on this witness"));
         }
-        let (gkr, lin) = quad_gkr::prove_layers(self.one_wire, &layers, &vals, &masks, &mut t)?;
-        let bf = basefold::open(&state, &lin.weights, lin.claim, &mut t)?;
+        let (gkr, lin) = quad_gkr::prove_layers(&self.input_map(&pub_bits), &layers, &vals, &masks, &mut t)?;
+        drop(vals);
+        let bf = basefold::open(&state, &lin.form.materialize(), lin.claim, &mut t)?;
         Ok((pub_bits, SidecarProof { commitment, gkr, basefold: bf }))
     }
 
@@ -181,9 +348,9 @@ impl<B: PrimeField> Sidecar<B> {
         let z1 = B::sample_transcript(&mut t);
         let z2 = B::sample_transcript(&mut t);
         let (z1p, z2p) = build_z_powers(self.template.num_checks(), z1, z2);
-        let layers = make_layer_views(&self.template, &z1p, &z2p, Some(pub_bits));
-        let lin = quad_gkr::verify_layers(self.one_wire, &layers, self.gkr_mask_base, &proof.gkr, &mut t)?;
-        basefold::verify(&self.params, &proof.commitment, &lin.weights, lin.claim, &proof.basefold, &mut t)?;
+        let layers = make_layer_views(&self.template, &z1p, &z2p, None);
+        let lin = quad_gkr::verify_layers(&self.input_map(pub_bits), &layers, self.gkr_mask_base, &proof.gkr, &mut t)?;
+        basefold::verify(&self.params, &proof.commitment, &lin.form, lin.claim, &proof.basefold, &mut t)?;
         Ok(())
     }
 }
@@ -194,16 +361,52 @@ mod tests {
     use crate::fields::{Fp25519, Fp25519Ext2};
     use crate::qcir::tests::toy_bytes;
 
+    /// Every virtual input index lands on its own committed slot above the pads and masks, and the
+    /// form of `V_in~(u)` on `V_D` is the extension of the virtual input at `u`.
+    #[test]
+    fn input_layout_places_every_copy_slot_once_and_its_form_reads_the_virtual_input() {
+        let (in_size, b, k, l) = (13usize, 4usize, 3usize, 8usize);
+        let layout = InputLayout::new(in_size, b, k, l).unwrap();
+        assert_eq!(layout.regions.iter().map(|r| r.log_size).collect::<Vec<_>>(), vec![3, 2, 0]);
+        let mut seen = vec![false; 1 << l];
+        for c in 0..1 << k {
+            for s in 0..in_size {
+                let j = layout.slot(c, s);
+                assert!(j >= layout.lowest() && !seen[j]);
+                seen[j] = true;
+            }
+        }
+        assert_eq!(layout.lowest(), (1 << l) - (in_size << k));
+        let mut rng = XofRng::from_seed([0x4d; 32]);
+        let v_d: Vec<Fp25519> = (0..1 << l).map(|_| <Fp25519 as PrimeField>::sample_rng(&mut rng)).collect();
+        let mut v_in = vec![Fp25519::ZERO; 1 << (b + k)];
+        for c in 0..1 << k {
+            for s in 0..in_size {
+                v_in[(c << b) + s] = v_d[layout.slot(c, s)];
+            }
+        }
+        let u: Vec<Fp25519Ext2> = (0..b + k).map(|_| Fp25519Ext2::sample_rng(&mut rng)).collect();
+        let map = SidecarInput { layout: &layout, copies: 1 << k, pub_slots: &[], pub_bits: None };
+        let mut form = LinearForm::new(l);
+        map.add_eval(&u, Fp25519Ext2::ONE, &mut form);
+        let mut want = Fp25519Ext2::ZERO;
+        for (i, &v) in v_in.iter().enumerate() {
+            want += eq_at(&u, i).mul_base(v);
+        }
+        assert_eq!(form.eval_dense(&v_d), want);
+    }
+
     fn roundtrip<S: Scalar<Base = Fp25519>>(profile: CircleP256Profile) {
-        let n = 5;
-        let sc = Sidecar::<Fp25519>::new::<S>(&toy_bytes(), n, profile).unwrap();
-        let copies: Vec<Vec<Fp25519>> = (0..n).map(|_| vec![Fp25519::from_u64(2), Fp25519::from_u64(3)]).collect();
-        let mut rng = XofRng::from_seed([0x5c; 32]);
-        let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();
-        sc.verify(&pubs, &proof).unwrap();
-        let mut bad = copies.clone();
-        bad[3][1] = Fp25519::from_u64(4);
-        assert!(matches!(sc.prove::<S>(&bad, &mut rng), Err(SidecarError::Witness(_))));
+        for n in [1, 5, 8] {
+            let sc = Sidecar::<Fp25519>::new::<S>(&toy_bytes(), n, profile).unwrap();
+            let copies: Vec<Vec<Fp25519>> = (0..n).map(|_| vec![Fp25519::from_u64(2), Fp25519::from_u64(3)]).collect();
+            let mut rng = XofRng::from_seed([0x5c; 32]);
+            let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();
+            sc.verify(&pubs, &proof).unwrap();
+            let mut bad = copies.clone();
+            bad[n - 1][1] = Fp25519::from_u64(4);
+            assert!(matches!(sc.prove::<S>(&bad, &mut rng), Err(SidecarError::Witness(_))));
+        }
     }
 
     #[test]

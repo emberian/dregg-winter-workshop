@@ -654,6 +654,7 @@ impl<const N: usize, P: MontParams<N>> Mul for MontFp<N, P> {
     type Output = Self;
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
+        crate::op_count::mul();
         self.mul_const(rhs)
     }
 }
@@ -758,6 +759,7 @@ impl<const N: usize, P: MontParams<N>> PrimeField for MontFp<N, P> {
     }
     #[inline(always)]
     fn square(self) -> Self {
+        crate::op_count::mul();
         self.mul_const(self)
     }
     #[inline(always)]
