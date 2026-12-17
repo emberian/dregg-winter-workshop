@@ -45,7 +45,7 @@ From the repository root, using a warm Lean build and local Foundry 0.8.30, rege
 (cd dreggference/lean && lake build Dreggference.Evm.EmitMain && lake env lean --run Dreggference/Evm/EmitMain.lean --only Jsp2Keccak400)
 JSP2_FIXTURES="$PWD/dreggference/evm/test/fixtures" DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features evm-fixtures --lib -- evm_joinsplit::tests::quarter_opening evm_joinsplit::tests::quarter_profiles --include-ignored
 (cd dreggference/evm && forge test --offline --use 0.8.30 --match-path 'test/{Jsp2*,Quarter*,BinPcsTerminal,Zku1SemVmVerifier,WhirKeccakEvmBench}.t.sol' -vv)
-python3 -B docs/notes/subcube_rank.py
+(cd dsig-v2/lean && lake env lean Dsig/Crypto/SubcubeRank.lean)
 ```
 
 The Forge suite also needs the existing [runtime and fixture setup](../../dreggference/evm/README.md). The coordinated run passed 53 tests across 13 suites.

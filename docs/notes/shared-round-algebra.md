@@ -87,9 +87,11 @@ No such layout or composed simulation has been established here.
 
 ## Executable check
 
-Run `python3 -B docs/notes/shared-round-algebra.py`. It enumerates the actual
-suffix cubes over GF(16), interpolates messages with the one endpoint
-omitted and checks each direction against the final equation. The three
+[SharedRoundAlgebra.lean](../../dsig-v2/lean/Dsig/Crypto/SharedRoundAlgebra.lean)
+enumerates the actual suffix cubes over GF(16), interpolates messages with
+the one endpoint omitted and checks each direction against the final
+equation (`#guard`; from `dsig-v2/lean` run
+`lake env lean Dsig/Crypto/SharedRoundAlgebra.lean`). The three
 hosts have lengths four, three and two and weights proportional to
 $1+z_{\rm last}$. Their independent all-ones pads preserve each dot product.
 

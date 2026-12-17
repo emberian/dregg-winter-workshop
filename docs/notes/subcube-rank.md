@@ -93,7 +93,8 @@ Consequently the internal failure probability is exactly
 
     L + D + (F(3) − L − D)/p + (1 − F(3))/p⁵.
 
-Run `python3 docs/notes/subcube_rank.py` to regenerate the table.
-The script checks every transition on all 373 nonzero K-subspaces for
-K = GF(2), E = GF(32), and compares the nine-slot formula against all
-32⁴ point choices using direct multilinear weights.
+[SubcubeRank.lean](../../dsig-v2/lean/Dsig/Crypto/SubcubeRank.lean)
+checks with `#guard` every transition on all 373 nonzero K-subspaces for
+K = GF(2), E = GF(32), and compares the eight- and nine-slot formulas
+against all 32³ and 32⁴ point choices using direct multilinear weights
+(from `dsig-v2/lean` run `lake env lean Dsig/Crypto/SubcubeRank.lean`).
