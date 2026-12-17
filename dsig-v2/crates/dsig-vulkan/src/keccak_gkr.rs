@@ -226,7 +226,7 @@ impl GpuKeccakTrace {
         self.accel.record(|s, ms| s.scale_kernel_ms += ms);
         let steps = [
             Step::TimerStart,
-            Step::Dispatch(Kernel::KeccakGkrGrid, vec![&self.trace.buffer, &b.scaled, &self.accel.consts, &b.partial], push, 3 * ranges as u32),
+            Step::Dispatch(Kernel::KeccakGkrGrid, vec![&self.trace.buffer, &b.scaled, &self.accel.consts, &b.partial], push, ranges as u32),
             Step::Dispatch(Kernel::KeccakGkrReduce, vec![&b.partial, &b.sums], [GRID_WORDS as u32, ranges as u32, 0, 0], crate::groups64(GRID_WORDS)?),
             Step::TimerStop,
             Step::Download(&b.sums, 0, (GRID_WORDS * 4) as u64),
