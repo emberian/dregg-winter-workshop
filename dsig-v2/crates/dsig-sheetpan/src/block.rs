@@ -41,7 +41,7 @@
 //! from nothing replays every block ([`verify_sheetpan_chain`]). The bundle is the only way to
 //! hold a verified tip: it is made by the verifiers alone, the next step is sealed only over the
 //! parent step it verified ([`prove_sheetpan_block`]), and a tip is exported only from it
-//! ([`VerifiedBlockBundle::header`], [`export_sheetpan_akita_tip`]).
+//! ([`VerifiedBlockBundle::header`], [`export_sheetpan_outerlab_tip`]).
 
 use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_field::keccak::{DIGEST_BYTES, Digest, digest50_framed};
@@ -59,7 +59,7 @@ use crate::receipt_step::{
 };
 use crate::sorted_gap_nft::{Digest50, NftStateDigest, SortedGapTree};
 use crate::step::{
-    SheetpanAkitaTipProof, SheetpanStepProof, prove_sheetpan_akita_tip, prove_sheetpan_step, verify_sheetpan_akita_tip,
+    SheetpanOuterLabTipProof, SheetpanStepProof, prove_sheetpan_outerlab_tip, prove_sheetpan_step, verify_sheetpan_outerlab_tip,
     verify_sheetpan_step,
 };
 use crate::stmt::{BATCH_LANES, StepStmt, digest_to_words, words_to_digest};
@@ -154,11 +154,11 @@ pub fn step_proof_digest(proof: &SheetpanStepProof) -> Digest {
 /// previous seal's state to its own, and every seal named the block's object statements.
 ///
 /// It is made only by [`VerifiedBlockBundle::genesis`] and by the block verifiers
-/// ([`verify_sheetpan_block`], [`export_sheetpan_akita_tip`]): its fields are private, so no
+/// ([`verify_sheetpan_block`], [`export_sheetpan_outerlab_tip`]): its fields are private, so no
 /// caller can assert a [`SheetpanStepProof`] header chain whose constituent object proofs were
 /// not verified. The next block is proved over a bundle ([`prove_sheetpan_block`]: its parent
 /// step must be the one the bundle verified) and a chain tip is exported from one
-/// ([`Self::header`], [`export_sheetpan_akita_tip`]). [`Self::binding`] is a hash chain over
+/// ([`Self::header`], [`export_sheetpan_outerlab_tip`]). [`Self::binding`] is a hash chain over
 /// every verified block: the genesis, admitted VK root, step statement and proof, object
 /// statements and tree state of each.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -768,32 +768,32 @@ pub fn prove_sheetpan_block(
 }
 
 /// Export the chain tip after the verified chain `prev` as a compressed `Ring71`
-/// [`SheetpanAkitaTipProof`] over the block whose body is `body`: the body is verified first
+/// [`SheetpanOuterLabTipProof`] over the block whose body is `body`: the body is verified first
 /// ([`verify_block_body`]: every object receipt's hiding batch member under an admitted circuit,
 /// the tree insertion, the seal), `parent` must be the step `prev` verified, and the tip proof
 /// is verified after it is made. Returns the tip proof and the verified chain it reaches. That
 /// chain is terminal: it records the digest of the tip proof's `SSA1` bytes, which no
 /// [`SheetpanStepProof`] has, so [`prove_sheetpan_block`] refuses every parent over it and the
 /// chain continues from the bundle [`verify_sheetpan_block`] returns for the same block.
-pub fn export_sheetpan_akita_tip(
+pub fn export_sheetpan_outerlab_tip(
     vk: &StepVk,
     params: &SpineParams<'_>,
     prev: &VerifiedBlockBundle,
     parent: Option<&SheetpanStepProof>,
     body: &SpineBlockBody,
     seed: [u8; 32],
-) -> Result<(SheetpanAkitaTipProof, VerifiedBlockBundle), BlockError> {
+) -> Result<(SheetpanOuterLabTipProof, VerifiedBlockBundle), BlockError> {
     prev.check_chain(vk, params)?;
     prev.check_parent(parent)?;
     let tip = verify_block_body(params, &prev.tip, body)?;
     let receipts: &[BushelReceipt; BATCH_LANES] =
         body.receipts.as_slice().try_into().map_err(|_| BlockError::Statement("a block has BATCH_LANES receipts"))?;
-    let (proof, akita_tip) =
-        prove_sheetpan_akita_tip(vk, &params.genesis, &prev.tip.tip, receipts, parent, seed).map_err(BlockError::Step)?;
-    if akita_tip != tip || proof.stmt.current_state != tip.state.root_bytes() {
+    let (proof, outerlab_tip) =
+        prove_sheetpan_outerlab_tip(vk, &params.genesis, &prev.tip.tip, receipts, parent, seed).map_err(BlockError::Step)?;
+    if outerlab_tip != tip || proof.stmt.current_state != tip.state.root_bytes() {
         return Err(BlockError::Statement("the tip proof is not about the block's receipts"));
     }
-    verify_sheetpan_akita_tip(vk, &proof).map_err(BlockError::Step)?;
+    verify_sheetpan_outerlab_tip(vk, &proof).map_err(BlockError::Step)?;
     let blocks = prev.tip.blocks.checked_add(1).ok_or(BlockError::Statement("height overflow"))?;
     let encoded = proof.to_bytes(vk).ok_or_else(|| BlockError::Prover("SSA1 encoding".into()))?;
     let digest = digest50_framed(STEP_PROOF_DIGEST_LABEL, &[&encoded]);

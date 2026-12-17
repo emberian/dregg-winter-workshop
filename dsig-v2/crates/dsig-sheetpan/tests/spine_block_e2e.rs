@@ -7,7 +7,7 @@ use dsig_field::rng::XofRng;
 use dsig_sheetpan::sorted_gap_nft::SortedGapTree;
 use dsig_sheetpan::{
     BlockError, ReceiptChainParams, SEAL_LANE, SheetpanSpineBlock, SpineParams, StepVk, VerifiedBlockBundle,
-    export_sheetpan_akita_tip, prove_sheetpan_block, spine_genesis_tip, verify_sheetpan_block, verify_sheetpan_chain,
+    export_sheetpan_outerlab_tip, prove_sheetpan_block, spine_genesis_tip, verify_sheetpan_block, verify_sheetpan_chain,
 };
 
 const NFT_DEPTH: usize = 10;
@@ -85,11 +85,11 @@ fn two_spine_blocks_verify_from_genesis_and_cannot_be_recombined() {
 
     // The compressed tip is exported only over a verified chain and a verified body, and the
     // chain it reaches is the one the full step reaches.
-    let (akita, va) = export_sheetpan_akita_tip(&vk, &params, &v1, Some(&b0.step), &b1.body, [0x22; 32]).unwrap();
-    assert_eq!((&akita.stmt, va.tip()), (&b1.step.stmt, v2.tip()));
-    assert!(export_sheetpan_akita_tip(&vk, &params, &v1, Some(&b0.step), &refilled.body, [0x23; 32]).is_err());
+    let (outerlab, va) = export_sheetpan_outerlab_tip(&vk, &params, &v1, Some(&b0.step), &b1.body, [0x22; 32]).unwrap();
+    assert_eq!((&outerlab.stmt, va.tip()), (&b1.step.stmt, v2.tip()));
+    assert!(export_sheetpan_outerlab_tip(&vk, &params, &v1, Some(&b0.step), &refilled.body, [0x23; 32]).is_err());
     assert!(matches!(
-        export_sheetpan_akita_tip(&vk, &params, &v1, None, &b1.body, [0x24; 32]),
+        export_sheetpan_outerlab_tip(&vk, &params, &v1, None, &b1.body, [0x24; 32]),
         Err(BlockError::Statement(_))
     ));
 }
