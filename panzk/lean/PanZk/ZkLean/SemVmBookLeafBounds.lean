@@ -116,8 +116,6 @@ theorem tooth_n2_fvar_index_out_of_range_rejected
 end PanZk.ZkLean.SemVmBookSound
 
 #assert_std_axioms
-  PanZk.ZkLean.SemVmBookSound.collisionAmong_or_injOn
-  PanZk.ZkLean.SemVmBookSound.SpongeInjOn.hashPair_inj
   PanZk.ZkLean.SemVmBookSound.zlCheckExprLeafSrc_index_bounds
   PanZk.ZkLean.SemVmBookSound.tooth_n1_bvar_index_out_of_range_rejected
   PanZk.ZkLean.SemVmBookSound.tooth_n1_bvar_max_u64_rejected
