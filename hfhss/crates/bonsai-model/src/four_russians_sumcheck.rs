@@ -49,7 +49,7 @@ pub use whir::{
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use dark_3pc_core::par::par_map;
+use dark_3pc_core::par::{par_chunks_mut, par_map};
 pub use dark_nonlin::turboshake::turboshake256;
 use dsig_field::keccak::TurboShake256;
 use dsig_field::poly::{eq_eval as dsig_eq_eval, eq_table as dsig_eq_table};
@@ -480,6 +480,20 @@ pub fn decode_4_trits(code: u8) -> [i8; 4] {
     [t0, t1, t2, t3]
 }
 
+// Fill the final row-major strip buffer directly. A task handles several
+// consecutive strips so the scheduler sees fewer claims and allocations.
+// Even the last, shorter task contains only whole strips.
+fn pack_strips(strips: usize, cols: usize, fill: impl Fn(usize, &mut [u8]) + Sync) -> Vec<u8> {
+    const TILE: usize = 8;
+    let mut packed = vec![0u8; strips * cols];
+    par_chunks_mut(&mut packed, strips.min(TILE) * cols, |tile, dst| {
+        for (j, strip) in dst.chunks_exact_mut(cols).enumerate() {
+            fill(tile * TILE + j, strip);
+        }
+    });
+    packed
+}
+
 impl PackedFourRussiansTernary {
     /// Pack a row-major dense unscaled ternary matrix `trits[r * cols + k] in {-1, 0, +1}`.
     pub fn from_trits(rows: usize, cols: usize, trits: &[i8]) -> Result<Self, SumcheckVerifyError> {
@@ -497,9 +511,8 @@ impl PackedFourRussiansTernary {
             )));
         }
         let strips = rows.div_ceil(FOUR_RUSSIANS_STRIP_ROWS);
-        let strip_vecs: Vec<Vec<u8>> = par_map(strips, |m| {
+        let packed = pack_strips(strips, cols, |m, out| {
             let r0 = 4 * m;
-            let mut out = vec![0u8; cols];
             for k in 0..cols {
                 let t0 = trits[r0 * cols + k];
                 let t1 = if r0 + 1 < rows { trits[(r0 + 1) * cols + k] } else { 0 };
@@ -507,12 +520,7 @@ impl PackedFourRussiansTernary {
                 let t3 = if r0 + 3 < rows { trits[(r0 + 3) * cols + k] } else { 0 };
                 out[k] = encode_4_trits(t0, t1, t2, t3);
             }
-            out
         });
-        let mut packed = Vec::with_capacity(strips * cols);
-        for sv in strip_vecs {
-            packed.extend_from_slice(&sv);
-        }
         Ok(Self {
             rows,
             cols,
@@ -572,7 +580,9 @@ impl PackedFourRussiansTernary {
             )));
         }
         let blocks_per_row = cols / PTQ1_0_BLOCK_ELEMS;
-        let expected = rows * blocks_per_row * PTQ1_0_BLOCK_BYTES;
+        let expected = rows.checked_mul(blocks_per_row)
+            .and_then(|n| n.checked_mul(PTQ1_0_BLOCK_BYTES))
+            .ok_or_else(|| SumcheckVerifyError::InvalidShape("PTQ1_0 byte length overflow".into()))?;
         if raw_blocks.len() != expected {
             return Err(SumcheckVerifyError::InvalidShape(format!(
                 "PTQ1_0 byte length {} != expected {}",
@@ -596,9 +606,8 @@ impl PackedFourRussiansTernary {
         }
 
         let strips = rows.div_ceil(FOUR_RUSSIANS_STRIP_ROWS);
-        let strip_vecs: Vec<Vec<u8>> = par_map(strips, |m| {
+        let packed = pack_strips(strips, cols, |m, out| {
             let r0 = 4 * m;
-            let mut out = vec![0u8; cols];
             let mut blk_trits = [[0i8; PTQ1_0_BLOCK_ELEMS]; 4];
             for b in 0..blocks_per_row {
                 for s in 0..4 {
@@ -619,12 +628,7 @@ impl PackedFourRussiansTernary {
                     );
                 }
             }
-            out
         });
-        let mut packed = Vec::with_capacity(strips * cols);
-        for sv in strip_vecs {
-            packed.extend_from_slice(&sv);
-        }
         Ok(Self {
             rows,
             cols,
@@ -1013,17 +1017,16 @@ impl PackedFourRussiansTernary {
 /// Expand the multilinear equality table `eq(r, i) = prod_b ((1 - r_b)(1 - i_b) + r_b * i_b)`
 /// for `i = 0 .. (1 << r.len())` (LSB-first indexing: bit `b` of `i` matches `r[b]`).
 pub fn eq_evals(r: &[B61Ext5]) -> Vec<B61Ext5> {
-    let mut table = vec![B61Ext5::ONE];
-    for &ri in r {
-        let one_minus_r = B61Ext5::ONE - ri;
-        let prev_len = table.len();
-        let mut next = vec![B61Ext5::ZERO; prev_len * 2];
-        for i in 0..prev_len {
-            let v = table[i];
-            next[i] = v * one_minus_r;
-            next[i + prev_len] = v * ri;
+    assert!(r.len() < usize::BITS as usize, "equality table too large");
+    let mut table = vec![B61Ext5::ZERO; 1usize << r.len()];
+    table[0] = B61Ext5::ONE;
+    for (bit, &ri) in r.iter().enumerate() {
+        let (lo, hi) = table.split_at_mut(1usize << bit);
+        for (v, next) in lo.iter_mut().zip(hi) {
+            // v * (1 - ri) = v - v * ri. Reuse the high branch product.
+            *next = *v * ri;
+            *v = *v - *next;
         }
-        table = next;
     }
     table
 }
@@ -2817,6 +2820,56 @@ mod tests {
             out.push((((s >> 32) & 0xFFFF) as i64) - 32768);
         }
         out
+    }
+
+    #[test]
+    fn direct_strip_packing_matches_row_major_codes() {
+        // Partial strips, complete tiles and partial tiles with multiple scales.
+        for rows in [1usize, 3, 4, 5, 31, 32, 33, 67] {
+            let cols = 3 * PTQ1_0_BLOCK_ELEMS;
+            let mut raw = vec![0u8; rows * 3 * PTQ1_0_BLOCK_BYTES];
+            let mut dense = vec![0i8; rows * cols];
+            for (i, block) in raw.chunks_exact_mut(PTQ1_0_BLOCK_BYTES).enumerate() {
+                for (j, byte) in block[..26].iter_mut().enumerate() {
+                    *byte = (37 * i + 13 * j) as u8;
+                }
+                block[26..].copy_from_slice(&(0x3400 + i as u16).to_le_bytes());
+                let mut decoded = [0i8; PTQ1_0_BLOCK_ELEMS];
+                decode_ptq1_trit_block(&block[..26], &mut decoded);
+                let start = i * PTQ1_0_BLOCK_ELEMS;
+                dense[start..start + PTQ1_0_BLOCK_ELEMS].copy_from_slice(&decoded);
+            }
+            let mut expected = Vec::new();
+            for start in (0..rows).step_by(4) {
+                for k in 0..cols {
+                    let trit = |j: usize| dense.get((start + j) * cols + k).copied().unwrap_or(0);
+                    expected.push(encode_4_trits(trit(0), trit(1), trit(2), trit(3)));
+                }
+            }
+            let ptq = PackedFourRussiansTernary::from_ptq1_0_blocks(rows, cols, &raw).unwrap();
+            let plain = PackedFourRussiansTernary::from_trits(rows, cols, &dense).unwrap();
+            assert_eq!(ptq.packed(), expected.as_slice());
+            assert_eq!(plain.packed(), expected.as_slice());
+        }
+        assert!(PackedFourRussiansTernary::from_ptq1_0_blocks(usize::MAX, 256, &[]).is_err());
+    }
+
+    #[test]
+    fn direct_eq_evals_matches_lsb_product() {
+        let mut point = vec![B61Ext5::ZERO, B61Ext5::ONE];
+        point.extend(FourRussiansTranscript::new(b"eq-table").challenge_vec(b"r", 8));
+        for n in 0..=point.len() {
+            let table = eq_evals(&point[..n]);
+            assert_eq!(table.len(), 1usize << n);
+            for (index, value) in table.iter().enumerate() {
+                let mut expected = B61Ext5::ONE;
+                for (bit, &ri) in point[..n].iter().enumerate() {
+                    let factor = if index & (1 << bit) == 0 { B61Ext5::ONE - ri } else { ri };
+                    expected = expected * factor;
+                }
+                assert_eq!(*value, expected);
+            }
+        }
     }
 
     #[test]
