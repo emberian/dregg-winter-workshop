@@ -247,6 +247,251 @@ when the run stays in its block); otherwise the sum is taken term by term. -/
     Ops.push t (sum count fun k => sum width fun b =>
       (Ops.eq rkb K k : H) ⊠ Ops.eq rbb B b ⊠ Ops.eq wb n (start + k * stride + b))
 
+/-! ## A key's wiring: the statement's words
+
+The nine lists of `dsig_slab::wiring::Wiring` as words (`Ops.word`), which
+`Dsig.Verifier.WiringSpec` reads back as a `Wiring`:
+
+| word | field |
+|---|---|
+| 0 | `bitVars` |
+| 1 .. 9 | the counts: `equal`, `fixed`, `wordCopies`, `fixedWords`, `subwordCopies`, `subwordFixed`, `stridedCopies`, `stridedZeros`, `slices` |
+| 10 .. | the records, list after list in that order |
+
+Records: `equal` `(p, q)`; `fixed` `(p, c)`, `c` nonzero for a one; `wordCopies`
+`(srcWord, dstWord)`; `fixedWords` `(word, value)`; `subwordCopies` `(p, q, len)`;
+`subwordFixed` `(p, value, len)`; `stridedCopies` `(src, srcStride, dst, dstStride,
+count, width)`; `stridedZeros` `(start, stride, count, width)`; `slices` `(start,
+strideWords, count, at)`, the slice's values being words `at .. at + count`.
+
+An item is a block of the constraint index space (`WiringSpec.Wiring.items`):
+items `0 .. 5` are the six lists, then one per strided copy, strided zero and
+slice. The point is the constraint point `r` (coordinates `0 .. mu`) followed by
+the table point `ρ` (`n` coordinates from `mu`). -/
+
+/-- `ceil_log2`. -/
+@[inline] def clog (x : UInt64) : UInt64 := if x ≤ 1 then 0 else UInt64.log2 (x - 1) + 1
+
+theorem pred_lt {v lo : UInt64} (h : lo < v) : (v - 1).toNat < v.toNat := by
+  have h' : lo.toNat < v.toNat := UInt64.lt_iff_toNat_lt.1 h
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp; omega))]
+  simp; omega
+
+/-- Word `i` of the statement. -/
+@[inline] def rd (H : Type) {T : Type} [Ops H T] (i : UInt64) : UInt64 := Ops.word H i
+
+/-- Count `k` of the nine. -/
+@[inline] def cnt (H : Type) {T : Type} [Ops H T] (k : UInt64) : UInt64 := rd H (1 + k)
+
+@[inline] def oFx (H : Type) {T : Type} [Ops H T] : UInt64 := 10 + 2 * cnt H 0
+@[inline] def oWc (H : Type) {T : Type} [Ops H T] : UInt64 := oFx H + 2 * cnt H 1
+@[inline] def oFw (H : Type) {T : Type} [Ops H T] : UInt64 := oWc H + 2 * cnt H 2
+@[inline] def oSc (H : Type) {T : Type} [Ops H T] : UInt64 := oFw H + 2 * cnt H 3
+@[inline] def oSf (H : Type) {T : Type} [Ops H T] : UInt64 := oSc H + 3 * cnt H 4
+@[inline] def oSt (H : Type) {T : Type} [Ops H T] : UInt64 := oSf H + 3 * cnt H 5
+@[inline] def oSz (H : Type) {T : Type} [Ops H T] : UInt64 := oSt H + 6 * cnt H 6
+@[inline] def oSl (H : Type) {T : Type} [Ops H T] : UInt64 := oSz H + 4 * cnt H 7
+
+/-- The number of items. -/
+@[inline] def nItems (H : Type) {T : Type} [Ops H T] : UInt64 := 6 + cnt H 6 + cnt H 7 + cnt H 8
+
+/-- `Wiring::is_legacy_flat`: only `equal` and `fixed` are populated. -/
+@[inline] def legacyFlat (H : Type) {T : Type} [Ops H T] : Bool :=
+  cnt H 2 == 0 && cnt H 3 == 0 && cnt H 4 == 0 && cnt H 5 == 0 && cnt H 6 == 0 && cnt H 7 == 0
+    && cnt H 8 == 0
+
+/-- The instance count of item `j`. -/
+@[inline] def itemCount (H : Type) {T : Type} [Ops H T] (j : UInt64) : UInt64 :=
+  if j < 6 then cnt H j
+  else if j < 6 + cnt H 6 then rd H (oSt H + 6 * (j - 6) + 4)
+  else if j < 6 + cnt H 6 + cnt H 7 then rd H (oSz H + 4 * (j - 6 - cnt H 6) + 2)
+  else rd H (oSl H + 4 * (j - 6 - cnt H 6 - cnt H 7) + 2)
+
+/-- The run width of item `j`: 1, 64, or a strided descriptor's. -/
+@[inline] def itemWidth (H : Type) {T : Type} [Ops H T] (j : UInt64) : UInt64 :=
+  if j < 2 then 1
+  else if j < 6 then 64
+  else if j < 6 + cnt H 6 then rd H (oSt H + 6 * (j - 6) + 5)
+  else if j < 6 + cnt H 6 + cnt H 7 then rd H (oSz H + 4 * (j - 6 - cnt H 6) + 3)
+  else 64
+
+/-- Whether item `j` is a block: a non-empty list, a strided descriptor with instances and bits. -/
+@[inline] def itemOn (H : Type) {T : Type} [Ops H T] (j : UInt64) : Bool :=
+  itemCount H j != 0 && itemWidth H j != 0
+
+/-- The bit variables of item `j`. -/
+@[inline] def itemB (H : Type) {T : Type} [Ops H T] (j : UInt64) : UInt64 := clog (itemWidth H j)
+
+/-- The instance variables of item `j`. -/
+@[inline] def itemK (H : Type) {T : Type} [Ops H T] (j : UInt64) : UInt64 := clog (itemCount H j)
+
+/-- The variables of item `j`; 255 when it is not a block. -/
+@[inline] def itemVars (H : Type) {T : Type} [Ops H T] (j : UInt64) : UInt64 :=
+  if itemOn H j then itemB H j + itemK H j else 255
+
+/-- The index space the blocks take from item `j` on, added to `acc`; `2^64 - 1` when a block has
+more than 62 variables or the sum passes `2^63` (`place_compact_blocks` refuses those). -/
+def sizeFrom (H : Type) {T : Type} [Ops H T] (nI j acc : UInt64) : UInt64 :=
+  if _hj : j < nI then
+    let v := itemVars H j
+    sizeFrom H nI (j + 1)
+      (if v == 255 then acc
+       else if acc == 0xFFFFFFFFFFFFFFFF || v > 62 || acc + pow2 v > pow2 63 then 0xFFFFFFFFFFFFFFFF
+       else acc + pow2 v)
+  else acc
+termination_by (nI - j).toNat
+decreasing_by exact sub_succ_lt _hj
+
+/-- The largest block variables from item `j` on, at least `acc`. -/
+def maxFrom (H : Type) {T : Type} [Ops H T] (nI j acc : UInt64) : UInt64 :=
+  if h : j < nI then
+    let v := itemVars H j
+    maxFrom H nI (j + 1) (if v != 255 && v > acc then v else acc)
+  else acc
+termination_by (nI - j).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- The smallest block variables from item `j` on, at most `acc`. -/
+def minFrom (H : Type) {T : Type} [Ops H T] (nI j acc : UInt64) : UInt64 :=
+  if h : j < nI then
+    let v := itemVars H j
+    minFrom H nI (j + 1) (if v < acc then v else acc)
+  else acc
+termination_by (nI - j).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- The variables `μ` of the constraint index space (`WiringSpec.Wiring.mu`): the number of
+challenges the wiring draws. 255 when the blocks cannot be placed. -/
+def muOf (H : Type) {T : Type} [Ops H T] : UInt64 :=
+  if legacyFlat H then clog (cnt H 0 + cnt H 1)
+  else
+    let size := sizeFrom H (nItems H) 0 0
+    if size == 0xFFFFFFFFFFFFFFFF then 255 else clog (if size == 0 then 1 else size)
+
+/-- `Σ_{i < n, p i} f i`. -/
+@[inline] def sumIf (n : UInt64) (p : UInt64 → Bool) (f : UInt64 → H) : H :=
+  loop n (fun acc i => if p i then acc ⊞ f i else acc) 0 zero
+
+/-- Push the run table of the word and subword kinds: for every offset `off < 64` and `b < 64`,
+`A = Σ_{b' ≤ b, off + b' < 64} eq(r_<6, b') eq(ρ_<6, off + b')` and
+`C = Σ_{b' ≤ b, off + b' ≥ 64} eq(r_<6, b') eq(ρ_<6, off + b' - 64)`, at entries
+`2 (64 off + b)` and `2 (64 off + b) + 1` from the list's length before the call. A run of `len`
+bits from offset `off` of its word has `A` at `b = len - 1` in its word and `C` in the next
+(`WiringSums.bitRun` at blocks 0 and 1). -/
+@[specialize] def runTable (t : T) (wb : UInt64) : T :=
+  let tb := Ops.len (H := H) t
+  loop 4096 (fun (t' : T) i =>
+    let off := i >>> 6
+    let b := i &&& 63
+    let term : H := Ops.eq 0 6 b ⊠ Ops.eq wb 6 ((off + b) &&& 63)
+    let pa : H := if b == 0 then zero else Ops.get t' (tb + 2 * (i - 1))
+    let pc : H := if b == 0 then zero else Ops.get t' (tb + 2 * (i - 1) + 1)
+    let t1 := Ops.push t' (if off + b < 64 then pa ⊞ term else pa)
+    Ops.push t1 (if off + b < 64 then pc else pc ⊞ term)) 0 t
+
+/-- `Σ_{b < len} eq(r_<6, b) eq(ρ, p + b)` for `1 ≤ len ≤ 64`, from the run table at `tb`. -/
+@[inline] def runAt (t : T) (tb wb n p len : UInt64) : H :=
+  let off := p &&& 63
+  let a : H := Ops.get t (tb + 2 * (64 * off + (len - 1))) ⊠ Ops.eq (wb + 6) (n - 6) (p >>> 6)
+  if off + len ≤ 64 then a
+  else a ⊞ Ops.get t (tb + 2 * (64 * off + (len - 1)) + 1) ⊠ Ops.eq (wb + 6) (n - 6) ((p >>> 6) + 1)
+
+/-- `Σ_{b < len, bit b of v} eq(r_<6, b)`. -/
+@[inline] def bitsAt (v len : UInt64) : H := sumIf len (fun b => bit v b) fun b => Ops.eq 0 6 b
+
+/-- The sum of list item `j < 6` at `ρ` (`tgt = false`: `WiringSpec.Wiring.contrib`) or its share
+of the target (`tgt = true`: `targetContrib`), with `kV` instance variables above `bV` bit
+variables. -/
+@[specialize] def listAt (tgt : Bool) (t : T) (tb wb n j bV kV : UInt64) : H :=
+  let e (k : UInt64) : H := Ops.eq bV kV k
+  let w (x : UInt64) : H := Ops.eq (wb + 6) (n - 6) x
+  if j == 0 then
+    if tgt then zero
+    else sum (cnt H 0) fun k => e k ⊠ (Ops.eq wb n (rd H (10 + 2 * k)) ⊞ Ops.eq wb n (rd H (10 + 2 * k + 1)))
+  else if j == 1 then
+    if tgt then sumIf (cnt H 1) (fun k => rd H (oFx H + 2 * k + 1) != 0) e
+    else sum (cnt H 1) fun k => e k ⊠ Ops.eq wb n (rd H (oFx H + 2 * k))
+  else if j == 2 then
+    if tgt then zero
+    else Ops.get t (tb + 2 * 63) ⊠
+      sum (cnt H 2) fun k => e k ⊠ (w (rd H (oWc H + 2 * k)) ⊞ w (rd H (oWc H + 2 * k + 1)))
+  else if j == 3 then
+    if tgt then sum (cnt H 3) fun k => e k ⊠ bitsAt (rd H (oFw H + 2 * k + 1)) 64
+    else Ops.get t (tb + 2 * 63) ⊠ sum (cnt H 3) fun k => e k ⊠ w (rd H (oFw H + 2 * k))
+  else if j == 4 then
+    if tgt then zero
+    else sum (cnt H 4) fun k =>
+      e k ⊠ (runAt t tb wb n (rd H (oSc H + 3 * k)) (rd H (oSc H + 3 * k + 2))
+        ⊞ runAt t tb wb n (rd H (oSc H + 3 * k + 1)) (rd H (oSc H + 3 * k + 2)))
+  else
+    if tgt then sum (cnt H 5) fun k => e k ⊠ bitsAt (rd H (oSf H + 3 * k + 1)) (rd H (oSf H + 3 * k + 2))
+    else sum (cnt H 5) fun k => e k ⊠ runAt t tb wb n (rd H (oSf H + 3 * k)) (rd H (oSf H + 3 * k + 2))
+
+/-- Push `hiScale ·` the sum (or target share) of item `j` placed at `base`. -/
+@[specialize] def blockAt (tgt : Bool) (t : T) (mu n tb j base : UInt64) : T :=
+  let wb := mu
+  let bV := itemB H j
+  let kV := itemK H j
+  let hi : H := Ops.eq (bV + kV) (mu - (bV + kV)) (base >>> (bV + kV))
+  if j < 6 then Ops.push t (hi ⊠ listAt tgt t tb wb n j bV kV)
+  else if j < 6 + cnt H 6 then
+    if tgt then Ops.push t (zero : H)
+    else
+      let o := oSt H + 6 * (j - 6)
+      let t1 := stridedSide (H := H) t bV kV 0 bV wb n (rd H o) (rd H (o + 1)) (rd H (o + 4)) (rd H (o + 5))
+      let t2 := stridedSide (H := H) t1 bV kV 0 bV wb n (rd H (o + 2)) (rd H (o + 3)) (rd H (o + 4)) (rd H (o + 5))
+      Ops.push t2 (hi ⊠ (top t1 ⊞ top t2))
+  else if j < 6 + cnt H 6 + cnt H 7 then
+    if tgt then Ops.push t (zero : H)
+    else
+      let o := oSz H + 4 * (j - 6 - cnt H 6)
+      let t1 := stridedSide (H := H) t bV kV 0 bV wb n (rd H o) (rd H (o + 1)) (rd H (o + 2)) (rd H (o + 3))
+      Ops.push t1 (hi ⊠ top t1)
+  else
+    let o := oSl H + 4 * (j - 6 - cnt H 6 - cnt H 7)
+    if tgt then
+      Ops.push t (hi ⊠ sum (rd H (o + 2)) fun k => (Ops.eq bV kV k : H) ⊠ bitsAt (rd H (rd H (o + 3) + k)) 64)
+    else
+      let t1 := stridedSide (H := H) t bV kV 0 bV wb n ((rd H o >>> 6) <<< 6) (rd H (o + 1) * 64) (rd H (o + 2)) 64
+      Ops.push t1 (hi ⊠ top t1)
+
+/-- Walk the blocks in placement order (variables descending from `v` to `lo`, items in order
+within a level, as `WiringSpec.Wiring.plan`), each at the running `cursor`, adding their pushed
+values to `acc`; push the total. -/
+@[specialize] def walk (tgt : Bool) (mu n nI tb lo : UInt64) (t : T) (v j cursor : UInt64) (acc : H) : T :=
+  if h : j < nI then
+    if itemVars H j == v then
+      let t' := blockAt (H := H) tgt t mu n tb j cursor
+      walk tgt mu n nI tb lo t' v (j + 1) (cursor + pow2 v) (acc ⊞ top t')
+    else walk tgt mu n nI tb lo t v (j + 1) cursor acc
+  else if hv : lo < v then walk tgt mu n nI tb lo t (v - 1) 0 cursor acc
+  else Ops.push t acc
+termination_by (v.toNat, (nI - j).toNat)
+decreasing_by
+  · exact Prod.Lex.right _ (sub_succ_lt h)
+  · exact Prod.Lex.right _ (sub_succ_lt h)
+  · exact Prod.Lex.left _ _ (pred_lt hv)
+
+/-- `W~(ρ)` (`tgt = false`, `WiringSpec.Wiring.weightAt`) or the target (`tgt = true`,
+`WiringSpec.Wiring.target`) of the statement's wiring, pushed: `mu` its `muOf`, the point `r`
+then `ρ` of `n` coordinates. -/
+@[specialize] def evalAt (tgt : Bool) (t : T) (mu n : UInt64) : T :=
+  let wb := mu
+  if legacyFlat H then
+    let nE := cnt H 0
+    if tgt then
+      Ops.push t (sumIf (cnt H 1) (fun k => rd H (oFx H + 2 * k + 1) != 0) fun k => (Ops.eq 0 mu (nE + k) : H))
+    else
+      Ops.push t
+        ((sum nE fun k => (Ops.eq 0 mu k : H) ⊠ (Ops.eq wb n (rd H (10 + 2 * k)) ⊞ Ops.eq wb n (rd H (10 + 2 * k + 1))))
+          ⊞ sum (cnt H 1) fun k => (Ops.eq 0 mu (nE + k) : H) ⊠ Ops.eq wb n (rd H (oFx H + 2 * k)))
+  else
+    let nI := nItems H
+    let tb := Ops.len (H := H) t
+    let words := cnt H 2 != 0 || cnt H 3 != 0 || cnt H 4 != 0 || cnt H 5 != 0
+    let t0 := if words && !tgt then runTable (H := H) t wb else t
+    walk (H := H) tgt mu n nI tb (minFrom H nI 0 255) t0 (maxFrom H nI 0 0) 0 0 zero
+
 end ops
 
 /-! ## Exports -/
@@ -262,5 +507,18 @@ end ops
 /-- `stridedSide` for the evaluation `cx`. -/
 @[export sw_strided_side] def stridedSideC (cx t rkb K rbb B wb n start stride count width : UInt64) : UInt64 :=
   stridedSide (H := Hd cx) (T := Tk cx) t rkb K rbb B wb n start stride count width
+
+/-- The number of challenges the statement's wiring draws (`muOf`); 255 when its blocks cannot
+be placed. `cx` supplies the statement's words. -/
+@[export sw_wiring_mu] def wiringMuC (cx : UInt64) : UInt64 := muOf (Hd cx)
+
+/-- `W~(ρ)` of the statement's wiring for the evaluation `cx`: the token after it; the result is
+the last entry. -/
+@[export sw_wiring_weight] def wiringWeightC (cx t mu n : UInt64) : UInt64 :=
+  evalAt (H := Hd cx) (T := Tk cx) false t mu n
+
+/-- The target of the statement's wiring for the evaluation `cx`. -/
+@[export sw_wiring_target] def wiringTargetC (cx t mu : UInt64) : UInt64 :=
+  evalAt (H := Hd cx) (T := Tk cx) true t mu 0
 
 end Dsig.Verifier.WiringC
