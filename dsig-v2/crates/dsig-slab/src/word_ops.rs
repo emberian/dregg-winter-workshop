@@ -2798,6 +2798,145 @@ struct FactoredWordWeights {
     word_terms: Vec<Vec<(usize, BinExt)>>,
 }
 
+/// The flat rows' word coefficients, per distinct shift in increasing packed order:
+/// `Q_op[w] = flat_scale sum_i eq_flat[i] sum_side sides[side] [a term (op, w) on side `side` of
+/// row `i`]`.
+///
+/// Three passes over the terms, each split across the pool: the distinct shifts, each term's
+/// shift and the count of terms per shift (a shift with at least `num_words / 8` terms is held
+/// dense, as [`WordCoefficients::accumulate`] would switch it), then the sums. In the last pass
+/// every task reads all rows and adds only the terms whose word lies in its own range of words,
+/// so no two tasks write one entry and nothing is reduced.
+fn flat_word_coefficients(
+    sys: &WordSystem,
+    eq_flat: &[BinExt],
+    flat_scale: BinExt,
+    sides: [BinExt; 3],
+    num_words: usize,
+) -> Vec<(u32, WordCoefficients)> {
+    use std::collections::BTreeMap;
+    const CHUNK: usize = 1 << 14;
+    let f = sys.consts.len();
+    let terms = &sys.terms[..sys.row_offs[3 * f] as usize];
+    let insert = |set: &mut Vec<u32>, op: u32| {
+        if let Err(at) = set.binary_search(&op) {
+            set.insert(at, op);
+        }
+    };
+    let ops: Vec<u32> = par::fold_range(
+        terms.len().div_ceil(CHUNK),
+        1,
+        Vec::new,
+        |mut set, c| {
+            let mut last = None;
+            for t in &terms[c * CHUNK..((c + 1) * CHUNK).min(terms.len())] {
+                if last != Some(t.op) {
+                    insert(&mut set, t.op);
+                    last = Some(t.op);
+                }
+            }
+            set
+        },
+        |mut a, b| {
+            b.into_iter().for_each(|op| insert(&mut a, op));
+            a
+        },
+    );
+    let op_of: Vec<u32> = par::fill_vec(terms.len(), 0u32, CHUNK, |off, part| {
+        for (k, o) in part.iter_mut().enumerate() {
+            *o = ops.binary_search(&terms[off + k].op).expect("a listed shift") as u32;
+        }
+    });
+    let counts: Vec<usize> = par::fold_range(
+        op_of.len().div_ceil(CHUNK),
+        1,
+        || vec![0usize; ops.len()],
+        |mut n, c| {
+            op_of[c * CHUNK..((c + 1) * CHUNK).min(op_of.len())].iter().for_each(|&o| n[o as usize] += 1);
+            n
+        },
+        |mut a, b| {
+            a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+            a
+        },
+    );
+    // Each shift's place among the dense (`Ok`) or the sparse (`Err`) ones.
+    let (mut kd, mut ks) = (0usize, 0usize);
+    let class: Vec<Result<usize, usize>> = counts
+        .iter()
+        .map(|&n| {
+            if n >= num_words.div_ceil(8) {
+                kd += 1;
+                Ok(kd - 1)
+            } else {
+                ks += 1;
+                Err(ks - 1)
+            }
+        })
+        .collect();
+
+    let tasks = par::threads().clamp(1, num_words);
+    let range = |task: usize| (task * num_words / tasks, (task + 1) * num_words / tasks);
+    let parts: Vec<(Vec<BinExt>, Vec<BTreeMap<usize, BinExt>>)> = par::map_range(tasks, 1, |task| {
+        let (w0, w1) = range(task);
+        let mut dense = vec![BinExt::ZERO; (w1 - w0) * kd];
+        let mut sparse = vec![BTreeMap::new(); ks];
+        for i in 0..f {
+            let mut coeffs: Option<[BinExt; 3]> = None;
+            for (side, &s) in sides.iter().enumerate() {
+                let (lo, hi) = (sys.row_offs[3 * i + side] as usize, sys.row_offs[3 * i + side + 1] as usize);
+                for k in lo..hi {
+                    let w = terms[k].word_index();
+                    if w < w0 || w >= w1 || s == BinExt::ZERO {
+                        continue;
+                    }
+                    let c = coeffs.get_or_insert_with(|| {
+                        let ei = flat_scale * eq_flat[i];
+                        [ei * sides[0], ei * sides[1], ei * sides[2]]
+                    })[side];
+                    if c == BinExt::ZERO {
+                        continue;
+                    }
+                    match class[op_of[k] as usize] {
+                        Ok(d) => dense[(w - w0) * kd + d] ^= c,
+                        Err(e) => *sparse[e].entry(w).or_insert(BinExt::ZERO) ^= c,
+                    }
+                }
+            }
+        }
+        (dense, sparse)
+    });
+
+    let dense_ops: Vec<Vec<BinExt>> = par::map_range(kd, 1, |d| {
+        let mut row = vec![BinExt::ZERO; num_words];
+        for (task, (dense, _)) in parts.iter().enumerate() {
+            let (w0, w1) = range(task);
+            for w in w0..w1 {
+                row[w] = dense[(w - w0) * kd + d];
+            }
+        }
+        row
+    });
+    let mut dense_ops: Vec<Option<Vec<BinExt>>> = dense_ops.into_iter().map(Some).collect();
+    let mut sparse_ops: Vec<BTreeMap<usize, BinExt>> = vec![BTreeMap::new(); ks];
+    for (_, sparse) in parts {
+        for (into, from) in sparse_ops.iter_mut().zip(sparse) {
+            into.extend(from);
+        }
+    }
+    let mut sparse_ops: Vec<Option<BTreeMap<usize, BinExt>>> = sparse_ops.into_iter().map(Some).collect();
+    ops.into_iter()
+        .zip(class)
+        .map(|(op, c)| {
+            let q = match c {
+                Ok(d) => WordCoefficients::Dense(dense_ops[d].take().expect("each dense shift once")),
+                Err(e) => WordCoefficients::Sparse(sparse_ops[e].take().expect("each sparse shift once")),
+            };
+            (op, q)
+        })
+        .collect()
+}
+
 fn factor_word_step_weights(
     sys: &WordSystem,
     eq_r_j: &[BinExt],
@@ -2837,18 +2976,9 @@ fn factor_word_step_weights(
         let fv = layout.flat_vars;
         let flat_scale = eq_at_index(&r_i[fv..], layout.flat_base >> fv);
         let eq_flat = eq_table(&r_i[..fv]);
-        for i in 0..f {
-            let ei = flat_scale * eq_flat[i];
-            let coeffs = [ei * s0, ei * s1, ei * s2];
-            for (side, &coeff) in coeffs.iter().enumerate() {
-                if coeff == BinExt::ZERO {
-                    continue;
-                }
-                for &term in sys.row_terms(i, side) {
-                    let oi = get_op_idx(term.op, term.shift_op(), &mut q_ops);
-                    q_ops[oi].accumulate(term.word_index(), coeff, num_words);
-                }
-            }
+        for (op, q) in flat_word_coefficients(sys, &eq_flat, flat_scale, [s0, s1, s2], num_words) {
+            let oi = get_op_idx(op, ShiftOp::unpack(op).expect("PackedWordTerm holds canonical ShiftOp"), &mut q_ops);
+            q_ops[oi] = q;
         }
     }
 
@@ -4056,7 +4186,9 @@ fn prove_word_inner_factored(
     let wv = sys.transparent_word_vars();
     let num_words = 1usize << wv;
     let transpose = eq_rho_lane.is_some_and(|lanes| lanes.len() >= num_words);
+    let mut phase = crate::slab::PhaseTimer::start();
     let factored = factor_word_step_weights(sys, eq_r_j, r_i, scale_data, gamma, transpose);
+    phase.lap("word inner: factored step weights");
     let k_op = factored.p_ops.len();
 
     // Step 1: Build 64-entry bit profiles `s_ops[0..k_op]` with zero `64 * num_words` allocation.
@@ -4245,6 +4377,7 @@ fn prove_word_inner_factored(
         }
     };
 
+    phase.lap("word inner: bit profiles");
     // Step 2: Run the 6 bit-in-word sumcheck rounds (`64 -> 32 -> ... -> 1`).
     let mut p_vecs: Vec<Vec<BinExt>> = factored.p_ops.iter().map(|p| p.to_vec()).collect();
     let mut rounds = Vec::with_capacity(BIT_VARS + wv);
@@ -4267,6 +4400,7 @@ fn prove_word_inner_factored(
         }
     }
 
+    phase.lap("word inner: six bit rounds");
     // Step 3: Materialize word-granular `w_word` and `m_word` (`40 B`/word instead of `2,560 B`/word).
     let mut w_word = vec![BinExt::ZERO; num_words];
     for (oi, pv) in p_vecs.iter().enumerate() {
@@ -4326,8 +4460,10 @@ fn prove_word_inner_factored(
         .0,
     };
 
+    phase.lap("word inner: word tables");
     // Step 4: Run the remaining `wv` word rounds on `w_word, m_word`.
     let (word_rounds, word_point, seg_val) = prove_quad_inner(w_word, m_word, label, tx);
+    phase.lap("word inner: word rounds");
     rounds.extend(word_rounds);
     point.extend(word_point);
     (rounds, point, seg_val)
@@ -4913,6 +5049,7 @@ impl Coprocessor for WordAndCo<'_> {
         let (tau_j, tau_i) = tx.bind_public_header(|h| self.bind(table.layout, h))?;
         let seg_words = table.segment(self.seg);
         let row_layout = RowLayout::from_system(self.system);
+        let mut phase = crate::slab::PhaseTimer::start();
         let rv = row_layout.row_vars_transparent();
         let rows_pad = 1usize << rv;
 
@@ -4955,10 +5092,12 @@ impl Coprocessor for WordAndCo<'_> {
             }
             RowWeight::Table(e_rows)
         };
+        phase.lap("word_and: rows");
 
         let tau: Vec<BinExt> = tau_j.iter().chain(&tau_i).copied().collect();
         let region = OuterRegion { w_m: BIT_VARS + rv, weight: BinExt::ONE, rows: rows_weight, a_words, b_words, c_words };
         let (outer, r_outer, finals) = prove_outer_zerocheck(BIT_VARS + rv, &tau, vec![region], LABEL_PLAIN_OUTER, tx);
+        phase.lap("word_and: outer zerocheck");
         let finals: [BinExt; 3] = tx.send(LABEL_PLAIN_FINALS, &finals[0]).try_into().expect("three finals sent");
         let gamma = tx.draw_challenge();
 
@@ -4977,6 +5116,7 @@ impl Coprocessor for WordAndCo<'_> {
         );
         debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho));
         let sent_val = tx.send(LABEL_PLAIN_VAL, &[seg_val])[0];
+        phase.lap("word_and: inner sum-check");
 
         let claim = (table.layout.lift(self.seg, &rho), seg_val);
         Ok((WordAndProof { outer, finals, inner, seg_val: sent_val }, vec![claim]))

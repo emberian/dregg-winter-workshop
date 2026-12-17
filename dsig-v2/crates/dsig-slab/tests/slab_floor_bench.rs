@@ -446,3 +446,48 @@ fn bench_slab_hardware_floor_and_linear_caps() {
     bench_pcs(reps);
     bench_caps(reps);
 }
+
+/// [`WordAndCo`] alone on a flat system of `2^WORD_AND_ROWS` rows over `2^WORD_AND_WORDS` witness
+/// words (defaults 20 and 16), best of `SLAB_BENCH_REPS`: for its scaling with `DSIG_THREADS`
+/// (`DSIG_SLAB_TRACE=1` prints its phases). Prints the proof digest, which no thread count moves.
+#[test]
+#[ignore = "word-AND scaling benchmark; run with --ignored --nocapture"]
+fn bench_word_and_scaling() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+    let (row_vars, word_vars, reps) = (env("WORD_AND_ROWS", 20), env("WORD_AND_WORDS", 16), env("SLAB_BENCH_REPS", 3));
+    let (num_rows, wc) = (1usize << row_vars, 1usize << word_vars);
+    let mut rng = XofRng::from_seed([0xA8; 32]);
+    let wit: Vec<u64> = (0..wc).map(|_| rng.next_u64()).collect();
+    let ops = [ShiftOp::Id, ShiftOp::Sll(1), ShiftOp::Srl(3), ShiftOp::Rotr32(7), ShiftOp::Rotr64(13)];
+    let mut sys = WordSystem::with_capacity(wc, num_rows, num_rows * 4);
+    for r in 0..num_rows {
+        let (ia, ib, ic) = ((r * 3) & (wc - 1), (r * 5 + 1) & (wc - 1), (r * 7 + 2) & (wc - 1));
+        let (op_a, op_b) = (ops[r % ops.len()], ops[(r + 2) % ops.len()]);
+        let lhs = op_a.apply(wit[ia]) & op_b.apply(wit[ib]);
+        let c = WordLin::word(ic).xor_with(&WordLin::from_const(lhs ^ wit[ic]));
+        sys.push_lin(&WordLin::shifted(ia, op_a), &WordLin::shifted(ib, op_b), &c);
+    }
+    let layout = Layout::new(&[("w", WordAndCo::segment_vars(&sys))]).unwrap();
+    let co = WordAndCo::new(&layout, "w", &sys).unwrap();
+    let mut words = vec![0u64; layout.words()];
+    co.fill(&layout, &wit, &mut words);
+    let table = Bits { layout: &layout, words: &words };
+    let mut best_ms = f64::INFINITY;
+    let mut proof_bytes = Vec::new();
+    for _ in 0..reps {
+        let mut t = BinTranscript::new(b"bench-word-and-scaling");
+        let mut prng = XofRng::from_seed([0x34; 32]);
+        let t0 = Instant::now();
+        let (proof, _) = co.prove(&table, &mut prng, &mut t).unwrap();
+        best_ms = best_ms.min(t0.elapsed().as_secs_f64() * 1e3);
+        proof_bytes = proof.to_bytes();
+    }
+    let mut tv = BinTranscript::new(b"bench-word-and-scaling");
+    co.verify(&layout, &CoProver::prove(&co, &table, &mut XofRng::from_seed([0x34; 32]), &mut BinTranscript::new(b"bench-word-and-scaling")).unwrap().0, &mut tv).unwrap();
+    println!(
+        "BENCH word_and rows=2^{row_vars} words=2^{word_vars} threads={} prove={best_ms:.2} ms bytes={} digest={}",
+        dsig_field::par::threads(),
+        proof_bytes.len(),
+        hex(&keccak256(&proof_bytes))
+    );
+}
