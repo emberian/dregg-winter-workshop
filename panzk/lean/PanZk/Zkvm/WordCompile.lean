@@ -2893,6 +2893,21 @@ def WordCircuit.FitsU32 (c : WordCircuit) : Prop :=
   totalTermCount c.allLins < 2 ^ 32 ∧
   ∀ lin ∈ c.allLins, ∀ t ∈ lin.terms, t.1 < 2 ^ 32
 
+/-- The seven size counters of `FitsU32`: everything but its clause over every term. -/
+def WordCircuit.CountersFit (c : WordCircuit) : Prop :=
+  c.numWords < 2 ^ 32 ∧ c.inputWords < 2 ^ 32 ∧ c.outputOffset < 2 ^ 32 ∧ c.outputWords < 2 ^ 32 ∧
+    c.andRows.length < 2 ^ 32 ∧ c.mulRows.length < 2 ^ 32 ∧ totalTermCount c.allLins < 2 ^ 32
+
+instance (c : WordCircuit) : Decidable c.CountersFit := by
+  unfold WordCircuit.CountersFit
+  infer_instance
+
+/-- A circuit whose word indices are below its word count fits once its counters do. -/
+theorem WordCircuit.fitsU32_of_counters (c : WordCircuit) (h : c.CountersFit)
+    (hb : ∀ lin ∈ c.allLins, lin.Bounded c.numWords) : c.FitsU32 :=
+  ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2.1, h.2.2.2.2.2.2,
+    fun lin hl t ht => Nat.lt_trans (hb lin hl t ht) h.1⟩
+
 theorem emitCopyOutputs_bounded (outs : Array Nat) : ∀ (js : List Nat) (st : WBuild),
     (∀ j ∈ js, outs.getD j 0 < st.nextWord) → st.Bounded → (emitCopyOutputs outs js st).Bounded
   | [], _, _, hb => hb
@@ -2942,6 +2957,12 @@ theorem compileWordRegion_bounded {a b : Nat} (r : Region a b) (hr : r.IsWord) :
     · exact hbd.2.1
     · exact hbd.2.2.1
     · exact hbd.2.2.2
+
+/-- **The circuit of a word region fits the `WPRG` format once its seven counters do.** Decide
+the counters as the one proposition `CountersFit`: the kernel then compiles the region once. -/
+theorem compileWordRegion_fitsU32 {a b : Nat} (r : Region a b) (hr : r.IsWord)
+    (h : (compileWordRegion r).CountersFit) : (compileWordRegion r).FitsU32 :=
+  (compileWordRegion r).fitsU32_of_counters h (compileWordRegion_bounded r hr)
 
 /-! ### Exact Binary Roundtrip Proof (`decodeWordCircuitWprg_encode`) -/
 

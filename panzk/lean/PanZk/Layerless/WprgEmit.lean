@@ -664,13 +664,8 @@ theorem conservationWprg_sound_iff (ins : Fin 25 → BitVec 64) :
 
 set_option maxRecDepth 100000 in
 /-- All `WPRG` header counts and word indices of the compiled kernel fit in 32 bits. -/
-theorem conservationCircuit_fitsU32 : conservationCircuit.FitsU32 := by
-  unfold WordCircuit.FitsU32
-  have hn : conservationCircuit.numWords < 2 ^ 32 := by decide +kernel
-  refine ⟨hn, by decide +kernel, by decide +kernel, by decide +kernel,
-    by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
-  exact fun lin hl t ht =>
-    Nat.lt_trans (compileWordRegion_bounded kernelRegion kernelRegion_isWord lin hl t ht) hn
+theorem conservationCircuit_fitsU32 : conservationCircuit.FitsU32 :=
+  compileWordRegion_fitsU32 kernelRegion kernelRegion_isWord (by decide +kernel)
 
 /-- **The shipped bytes decode to exactly the verified circuit (`conservationKernelWprg_decode`).** -/
 theorem conservationKernelWprg_decode :
