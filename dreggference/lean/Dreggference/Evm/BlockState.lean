@@ -603,7 +603,7 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
     obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hA; exact ⟨i, hi, rfl⟩
   refine ⟨B.touched.map logAt, B.tB.build (holeRef w sb) lfB, B.tA.build (holeRef w sb) lfA, ?_, ?_, ?_, ?_, ?_⟩
   · -- the openings
-    refine ⟨?_, OT.build_not_stub _ lfB (fun _ => rfl) B.tB hhB, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    refine ⟨?_, OT.build_not_stub _ lfB (fun _ => rfl) B.tB hhB, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · refine OT.wf_build _ lfB (holeRef_wf w sb) B.tB hnB fun i hi => .leaf ?_ ?_ ?_
       · exact fun a ha => keyNibs_nibs _ a (List.mem_of_mem_drop ha)
       · have hlt : i < B.accts.length := by
@@ -665,6 +665,13 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
           B.touched.map fun i => keyNibsOf (B.acct i).key := by
         rw [List.map_map, List.map_map]; exact List.map_congr_left fun i hi => (hT i hi).2.1
       rw [hm]; exact hnd
+    · intro A hA
+      obtain ⟨i, hi, rfl⟩ := hmemL A hA
+      obtain ⟨_, _, _, _, _, hs⟩ := hT i hi
+      simp only [logAt, AcctS.slotsOf]
+      cases hst : (B.acct i).sto with
+      | none => simp
+      | some T => simp only [hst] at hs; exact hs.2.2.2.2.2.2.2
   · -- the writes
     refine ⟨?_, ?_, ?_⟩
     · intro A hA
@@ -675,7 +682,7 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
       | none => trivial
       | some T =>
         simp only [hst] at hs ⊢
-        simpa [AcctLog.slotWrites, AcctS.slotsOf, hst] using hs.2.2.2.2.2.2
+        simpa [AcctLog.slotWrites, AcctS.slotsOf, hst] using hs.2.2.2.2.2.2.1
     · intro A hA hemp
       obtain ⟨i, hi, rfl⟩ := hmemL A hA
       obtain ⟨hlt, _⟩ := touched_mem hi
