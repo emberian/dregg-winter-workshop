@@ -1,5 +1,51 @@
 # What remains when the owner disconnects
 
+## Replacing a private terminal
+
+16 December 2026 · persvati · Chromium and native Rust · R1 Everyday80
+
+The [last encrypted answer](conditional-inference.md) can now survive
+the browser. The [reader](../../dreggference/web/buyer-wasm/README.md#reopen-the-last-encrypted-projection)
+has a private checkpoint, an independently selected worker and model,
+the original prompt and a signed reply. It has no payment or submission
+interface. The local supervisor can keep just the signed ciphertext for
+a later handoff if the buyer disappears with both sockets open.
+
+* `2049d8e48`, `94d6aa749` and `16c95c5e8` establish the trace, private
+  opening and portability laws. The Rust client checks the actual private
+  prefix before opening the last answer. A review pointed out that
+  quantized inputs lose the clear scale. The rolling commitment now covers
+  every ordered raw activation, including projection 96, and each of
+  the first 95 decoded outputs. The aggregate activities Lake build passed
+  74 jobs. Cryptographic soundness and the Rust implementation of the
+  specified operations remain assumptions.
+* `310d0ab40` exercised both sockets closing before the supervisor received
+  the reply. A 10-second bounded drain completed in the private fixture,
+  followed by a cold export and owner read. The full native purchase suite
+  passed in 92.85 seconds. Two readers recovered the same original answer
+  both at three paid ticks and at four, with one signer nonce per order.
+* `c831bc9c7` and `d5672135d` connect the browser to the same Rust reader.
+  The first live Chrome purchase stopped before decryption with the reply
+  durable. It passed in 475.14 seconds on the initial prompt-pinned build.
+  The second used the strengthened trace and kept only the private query in
+  the browser. It passed in 494.38 seconds including 464.28 seconds of CPU
+  sketch preparation. The operator supplied the exact reply on return.
+  One funding call, three paid ticks, one refundable tick, one worker
+  transaction. The trace guest also read the native fixture in 13.80
+  seconds including the model check. The final joined TypeScript check
+  and Vite production build passed.
+* With the trace guest the same virtual authenticator unlocked two clean
+  browser storage origins. The pending encrypted files were 1,117 bytes
+  before receipt and 20,223 bytes with the signed answer. A verified read
+  retires the local session secret and keeps the signed reply exportable.
+  Local deletion cannot revoke earlier exports. The whole token's session
+  seed is sensitive even though this reader only opens projection 96.
+
+These tests used disposable identities and a loopback Anvil deployment.
+No public operator was upgraded. The browser still needs a surviving
+checkpoint, the prompt, the same passkey PRF and a reply source. Recovery
+does not resolve a worker's exposure on the last unpaid group.
+
 ## A purchase after the owner leaves
 
 16 December 2026 · persvati · local Anvil · R1 Everyday80
