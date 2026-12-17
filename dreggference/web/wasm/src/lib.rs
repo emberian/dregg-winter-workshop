@@ -7,6 +7,8 @@ use std::sync::Mutex;
 
 mod evm_delivery;
 mod payment;
+#[cfg(feature = "poi-pair-lab")]
+mod poi_pair;
 
 use dreggference_wire::coreceipt_flash::ShieldedCoReceiptTerms;
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_NOTE_PREIMAGE_LEN};
