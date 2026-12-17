@@ -16,15 +16,20 @@
 //! # The table
 //!
 //! One [`ArxCo`] of `N_p` instances in one table slab per distinct `ARXP` program `p` among the
-//! steps' arx blocks, on its segments named under `arx_{p}` ([`ArxCo::segments`]: sub-slot A,
-//! and sub-slot B when the program's slot is split). Arx block `k` of a step, of `n_k` instances,
-//! gets an **aligned range** of its program's segment: `2^g_k` entries (`2^g_k` the instance count
-//! its inline [`ArxCo`] would have: `n_k` rounded up to a power of two, at least two when
-//! `w = 32`) from an offset that is a multiple of `2^g_k`. Ranges are placed largest first, step
-//! order and block order among equals, so the offsets are aligned with no gaps; `N_p` is their sum
-//! rounded up to a power of two. Entry `offset_k + i` is instance `i` of the block for `i < n_k`.
-//! Every other entry is an honest run on zero inputs. The placement is a function of the circuits
-//! alone, so the receiver recomputes it.
+//! steps' arx blocks, on its segments named under `arx_{p}` ([`ArxCo::segments`]: per binary digit
+//! of `N_p`, a part with sub-slot A, and sub-slot B when the program's slot is split). Arx block
+//! `k` of a step, of `n_k` instances, takes the instance count its inline [`ArxCo`] would have,
+//! [`ArxCo::capacity`]`(p, n_k)` (at most an eighth more than `n_k`), as **ranges**: one per binary
+//! digit `2^g` of it, largest first (6,041 BLAKE3 runs are `4,096 + 2,048`). Range `j` of the block
+//! holds the block's instances `start_j .. start_j + 2^g_j`, `start_j` the sum of the earlier
+//! ranges, so the block's instance `i` is entry `offset_j + i - start_j`. Ranges are placed largest
+//! first (step, block and range order among equals) from offset 0 with no gaps, so every offset is
+//! a multiple of its range's size, and `N_p` is exactly their sum. Each range then lies inside one
+//! part of the table's [`ArxCo`] (the parts of sizes at least `2^g` cover `0 .. N_p` rounded down to
+//! a multiple of `2^g` and their boundaries are multiples of `2^g`), at an offset within the part
+//! that is a multiple of `2^g`. An entry past a block's `n_k` instances is a run on zero inputs.
+//! The placement is a function of the circuits alone ([`table_instances`]), so the receiver
+//! recomputes it.
 //!
 //! The table is committed first; its statement binds the context, each step's circuit digest and
 //! each program's bytes and instance count. Its root is in every main proof's statement, bound
@@ -33,44 +38,56 @@
 //! # The main proofs
 //!
 //! A step's main proof is its circuit's plan ([`LoadedSlabCircuit::build_plan`]) with every arx
-//! segment replaced by a **port segment** `arxport_{k}` of `2^(pv_k + g_k)` bits: lane `i` holds
-//! instance `i`'s ports, the inputs then the outputs, `w` bits each at bit `q w` of the lane
-//! (`2^pv_k` is `ports w` rounded up to a power of two). The circuit's [`Wiring`] equates each port
-//! with the low `w` bits of its witness word, as the inline plan equates it with the arx slot. No
-//! [`ArxCo`] runs in a main proof. The padding lanes `n_k <= i < 2^g_k` hold the ports of the
-//! table's padding entries (zero inputs and the program's outputs on them); nothing in the circuit
-//! reads them. A main proof runs the circuit's other coprocessors as the inline plan does
-//! (word system, multipliers, lookups, Keccak calls, wiring), all transparent.
+//! segment replaced by one **port segment** per range: `arxport_{k}` for block `k`'s first range,
+//! `arxport_{k}_p{j}` for its range `j > 0`, of `2^(pv_k + g)` bits each. Lane `i` of range `j`
+//! holds the ports of the block's instance `start_j + i`, the inputs then the outputs, `w` bits
+//! each at bit `q w` of the lane (`2^pv_k` is `ports w` rounded up to a power of two). The
+//! circuit's [`Wiring`] equates each port with the low `w` bits of its witness word, as the inline
+//! plan equates it with the arx slot. No [`ArxCo`] runs in a main proof. The padding lanes past
+//! `n_k` hold the ports of the table's padding entries (zero inputs and the program's outputs on
+//! them); nothing in the circuit reads them. A main proof runs the circuit's other coprocessors as
+//! the inline plan does (word system, multipliers, lookups, Keccak calls, wiring), all transparent.
 //!
 //! # The link
 //!
-//! In a main proof's transcript, after its commitment and its other coprocessors: per deferred
-//! block `k` the receiver draws `tau_k` (`log2 w` coordinates) and `r_k` (`g_k` coordinates), and
-//! for each port `q` the prover sends `v_{k,q} = P~(tau_k, bits(q), r_k)`, the port segment at a
-//! point whose word coordinates are Boolean. Every `v` is absorbed before anything else is drawn.
-//! Each `v_{k,q}` is two claims:
+//! In a main proof's transcript, after its commitment and its other coprocessors: per range (of
+//! every deferred block, in block then range order) the receiver draws `tau` (`log2 w`
+//! coordinates) and `r` (`g` coordinates), and for each port `q` the prover sends
+//! `v_q = P~(tau, bits(q), r)`, the range's port segment at a point whose word coordinates are
+//! Boolean. Every `v` is absorbed before anything else is drawn. Each `v_q` is two claims:
 //!
-//! * on the main proof's table, `(lift(arxport_k, tau_k || bits(q) || r_k), v_{k,q})`;
-//! * on the arx table, slot word `s_q` of the entries at bit point `tau_k` and instance point
-//!   `r_k || bits(offset_k >> g_k)` ([`ArxCo::word_point`], which places the word in its
-//!   sub-slot), `s_q` the slot word of port `q` (input `q` is slot word `q`, output `q'` is
-//!   [`ArxCo::output_word`]`(q')`).
+//! * on the main proof's table, `(lift(port segment, tau || bits(q) || r), v_q)`;
+//! * on the arx table, slot word `s_q` at bit point `tau` of the entries of the part holding the
+//!   range, at instance point `r || bits((offset - first) >> g)` within the part
+//!   ([`ArxCo::word_point_in`], which places the word in its sub-slot), `s_q` the slot word of
+//!   port `q` (input `q` is slot word `q`, output `q'` is [`ArxCo::output_word`]`(q')`).
 //!
 //! The main proof's claims join its own claim batch and opening. The arx table's claims from
 //! every step, in step order, are pushed into the table's transcript after its [`ArxCo`] runs and
 //! batched into its one opening (Lean `Dsig.Spine.ClaimBatch.claim_batch_sound`).
 //!
-//! **Soundness of the link.** Fix block `k` and port `q`. Both claims are evaluations at one point
-//! of a multilinear in the `log2 w + g_k` variables `(b, i)`: the port's bit `b` in lane `i` of the
-//! main proof, and bit `b` of slot word `s_q` of entry `offset_k + i` of the table. Both tables are
-//! committed before the point is drawn (the table's root is in the main statement; the main root
-//! is bound by its commitment). If any bit differs, their difference is a nonzero multilinear, and
-//! both claims hold with probability at most `(log2 w + g_k) / |E|` over `(tau_k, r_k)`
-//! (`|E| = 2^320`). When every claim holds, lane `i` of block `k` equals entry `offset_k + i` in
-//! every port: Lean `Linked lowWord T 0 b w` for the table `T` of the range's first `n_k` entries.
-//! Each entry of that `T` is a slot of the table's [`ArxCo`], so `arx_tableSat` gives `TableSat`,
-//! and the block is `BlockOk` (Lean `sat_of_calls`; with one program and the blocks in order the
-//! same proof is `MainAll` / `block_sat` for the concatenated ranges).
+//! **Soundness of the link.** Fix a range of `2^g` entries and a port `q`. Both claims are
+//! evaluations at one point of a multilinear in the `log2 w + g` variables `(b, i)`: the port's
+//! bit `b` in lane `i` of the range's port segment, and bit `b` of slot word `s_q` of entry
+//! `offset + i` of the table. Both tables are committed before the point is drawn (the table's root
+//! is in the main statement; the main root is bound by its commitment). If any bit differs, their
+//! difference is a nonzero multilinear, and both claims hold with probability at most
+//! `(log2 w + g) / |E|` over `(tau, r)` (`|E| = 2^320`). When every claim of every range of block
+//! `k` holds, the block's instance `i` equals in every port the entry its range places it at: Lean
+//! `Linked lowWord T 0 b w` for the table `T` listing those entries in the block's instance order
+//! (the first range's entries, then the next range's, up to `n_k`). Each entry of that `T` is a
+//! slot of the table's [`ArxCo`], so `arx_tableSat` gives `TableSat`, and the block is `BlockOk`
+//! (Lean `sat_of_calls`).
+//!
+//! # Wire format
+//!
+//! [`DeferredBlockProof::to_bytes`], in whole little-endian words ([`dsig_binfield::wire`]): the
+//! tag `DFARX`, the version, then the table proof (the count of programs, each [`ArxProof`] as a
+//! length and its bytes, the opening as a length and its bytes), then the count of steps and per
+//! step its main proof: the word proof, the counts and proofs of the multipliers, lookups and
+//! Keccak-f calls, the wiring proof (each as a length and its bytes), the count and values of the
+//! link, and the opening. [`DeferredBlockProof::from_bytes`] reads it against the steps' circuits:
+//! every count is the one the circuits imply, every part decodes whole, and no byte is left over.
 //!
 //! # Hiding (open)
 //!
@@ -83,7 +100,8 @@
 use core::convert::Infallible;
 
 use dsig_binfield::poly::eq_table;
-use dsig_binfield::{BIN_EXT_BYTES, BinDigest, BinExt, BinTarget, BinTranscript};
+use dsig_binfield::wire::{Reader, Writer};
+use dsig_binfield::{BinDigest, BinExt, BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 
 use crate::arx::{ArxCo, ArxError, ArxProgram, ArxProof};
@@ -161,20 +179,69 @@ pub struct DeferredMainProof {
     /// One per Keccak-f call coprocessor of the plan.
     pub calls: Vec<KeccakInPlaceProof>,
     pub wiring: WiringProof,
-    /// Per deferred block in order, per port in order (inputs, then outputs): `v_{k,q}`.
+    /// Per range of every deferred block in order, per port in order (inputs, then outputs): `v_q`.
     pub link: Vec<BinExt>,
     pub opening: SlabOpening,
 }
 
+/// A length, then the bytes of a part encoded by its own writer.
+fn put(w: &mut Writer, bytes: &[u8]) {
+    w.count(bytes.len());
+    w.part(bytes);
+}
+
+/// The bytes of a part written by [`put`].
+fn get<'a>(r: &mut Reader<'a>) -> Option<&'a [u8]> {
+    let n = r.count_within(usize::MAX, 1)?;
+    r.part(n)
+}
+
+/// A count that must be `expected`, then that many parts decoded by `decode`.
+fn get_all<T>(r: &mut Reader<'_>, expected: usize, decode: impl Fn(&[u8]) -> Option<T>) -> Option<Vec<T>> {
+    if r.count()? != expected {
+        return None;
+    }
+    (0..expected).map(|_| decode(get(r)?)).collect()
+}
+
 impl DeferredMainProof {
+    fn write_to(&self, w: &mut Writer) {
+        put(w, &self.word.to_bytes());
+        for (n, parts) in [
+            (self.muls.len(), self.muls.iter().map(IntMulProof::to_bytes).collect::<Vec<_>>()),
+            (self.shouts.len(), self.shouts.iter().map(SelfShoutProof::to_bytes).collect()),
+            (self.calls.len(), self.calls.iter().map(KeccakInPlaceProof::to_bytes).collect()),
+        ] {
+            w.count(n);
+            parts.iter().for_each(|p| put(w, p));
+        }
+        put(w, &self.wiring.to_bytes());
+        w.count(self.link.len());
+        w.exts(&self.link);
+        put(w, &self.opening.to_bytes());
+    }
+
+    /// The inverse of [`Self::write_to`] for a step of `shape`.
+    fn read_from(r: &mut Reader<'_>, shape: &StepShape) -> Option<Self> {
+        let [muls, shouts, calls] = shape.coprocessors;
+        let word = WordAndProof::from_bytes(get(r)?)?;
+        let muls = get_all(r, muls, IntMulProof::from_bytes)?;
+        let shouts = get_all(r, shouts, SelfShoutProof::from_bytes)?;
+        let calls = get_all(r, calls, KeccakInPlaceProof::from_bytes)?;
+        let wiring = WiringProof::from_bytes(get(r)?)?;
+        if r.count()? != shape.ports {
+            return None;
+        }
+        let link = r.exts(shape.ports)?;
+        let opening = SlabOpening::from_bytes(get(r)?)?;
+        Some(Self { word, muls, shouts, calls, wiring, link, opening })
+    }
+
+    /// Bytes of its encoding inside [`DeferredBlockProof::to_bytes`].
     pub fn byte_len(&self) -> usize {
-        self.word.byte_len()
-            + self.muls.iter().map(IntMulProof::byte_len).sum::<usize>()
-            + self.shouts.iter().map(SelfShoutProof::byte_len).sum::<usize>()
-            + self.calls.iter().map(KeccakInPlaceProof::byte_len).sum::<usize>()
-            + self.wiring.byte_len()
-            + self.link.len() * BIN_EXT_BYTES
-            + self.opening.byte_len()
+        let mut w = Writer::new();
+        self.write_to(&mut w);
+        w.len()
     }
 }
 
@@ -186,8 +253,23 @@ pub struct DeferredTableProof {
 }
 
 impl DeferredTableProof {
+    fn write_to(&self, w: &mut Writer) {
+        w.count(self.arx.len());
+        self.arx.iter().for_each(|p| put(w, &p.to_bytes()));
+        put(w, &self.opening.to_bytes());
+    }
+
+    fn read_from(r: &mut Reader<'_>, programs: usize) -> Option<Self> {
+        let arx = get_all(r, programs, ArxProof::from_bytes)?;
+        let opening = SlabOpening::from_bytes(get(r)?)?;
+        Some(Self { arx, opening })
+    }
+
+    /// Bytes of its encoding inside [`DeferredBlockProof::to_bytes`].
     pub fn byte_len(&self) -> usize {
-        self.arx.iter().map(|p| p.to_bytes().len()).sum::<usize>() + self.opening.byte_len()
+        let mut w = Writer::new();
+        self.write_to(&mut w);
+        w.len()
     }
 }
 
@@ -199,9 +281,61 @@ pub struct DeferredBlockProof {
     pub mains: Vec<DeferredMainProof>,
 }
 
+/// What the circuits fix of a main proof's shape: its coprocessor counts (multipliers, lookups,
+/// Keccak-f calls) and its link values.
+struct StepShape {
+    coprocessors: [usize; 3],
+    ports: usize,
+}
+
 impl DeferredBlockProof {
+    const WIRE_TAG: &'static [u8] = b"DFARX";
+    const WIRE_VERSION: u64 = 1;
+
+    /// The proof's bytes (module docs, "Wire format").
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.tag(Self::WIRE_TAG);
+        w.word(Self::WIRE_VERSION);
+        self.table.write_to(&mut w);
+        w.count(self.mains.len());
+        self.mains.iter().for_each(|m| m.write_to(&mut w));
+        w.finish()
+    }
+
+    /// The inverse of [`Self::to_bytes`] for a block of steps on `circuits`: refuses another tag
+    /// or version, any count other than the circuits', a part that does not decode whole and
+    /// trailing bytes.
+    pub fn from_bytes(bytes: &[u8], circuits: &[&LoadedSlabCircuit]) -> Option<Self> {
+        let pl = place(circuits);
+        let mut r = Reader::new(bytes);
+        r.tag(Self::WIRE_TAG)?;
+        if r.word()? != Self::WIRE_VERSION {
+            return None;
+        }
+        let table = DeferredTableProof::read_from(&mut r, pl.programs.len())?;
+        if r.count()? != circuits.len() {
+            return None;
+        }
+        let mains = circuits
+            .iter()
+            .zip(&pl.ranges)
+            .map(|(c, ranges)| {
+                let ports = c
+                    .arx_blocks()
+                    .zip(ranges)
+                    .map(|((p, _), block)| block.len() * (p.inputs + p.outputs.len()))
+                    .sum();
+                DeferredMainProof::read_from(&mut r, &StepShape { coprocessors: c.coprocessor_counts(), ports })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        r.finish()?;
+        Some(Self { table, mains })
+    }
+
+    /// Bytes of [`Self::to_bytes`].
     pub fn byte_len(&self) -> usize {
-        self.table.byte_len() + self.mains.iter().map(DeferredMainProof::byte_len).sum::<usize>()
+        self.to_bytes().len()
     }
 }
 
@@ -244,34 +378,45 @@ impl Stopwatch {
     }
 }
 
-/// Where one deferred block's instances sit in the table.
+/// Where one range of a deferred block sits in the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Range {
     /// Index of the block's program among the table's.
     program: usize,
-    /// `g_k`: the range has `2^g_k` entries.
+    /// `g`: the range has `2^g` entries.
     log: usize,
-    /// First entry, a multiple of `2^g_k`.
+    /// First entry, a multiple of `2^g`.
     offset: usize,
 }
 
-/// The table's programs, their instance counts and every block's range.
+impl Range {
+    fn len(&self) -> usize {
+        1 << self.log
+    }
+}
+
+/// The binary digits of `n`, largest first.
+fn digits(n: usize) -> impl Iterator<Item = usize> {
+    (0..usize::BITS).rev().map(|j| 1usize << j).filter(move |d| n & d != 0)
+}
+
+/// The table's programs, their instance counts and every block's ranges.
 struct Placement<'c> {
     programs: Vec<&'c ArxProgram>,
-    /// `N_p`, a power of two.
+    /// `N_p`: the sum of program `p`'s ranges.
     sizes: Vec<usize>,
-    /// Per step, per arx block.
-    ranges: Vec<Vec<Range>>,
+    /// Per step, per arx block, its ranges (largest first).
+    ranges: Vec<Vec<Vec<Range>>>,
 }
 
 fn place<'c>(circuits: &[&'c LoadedSlabCircuit]) -> Placement<'c> {
     let mut programs: Vec<&'c ArxProgram> = Vec::new();
-    let mut ranges: Vec<Vec<Range>> = Vec::with_capacity(circuits.len());
-    // (program, size, step, block)
+    let mut ranges: Vec<Vec<Vec<Range>>> = Vec::with_capacity(circuits.len());
+    // (program, size, step, block, range)
     let mut order = Vec::new();
     for (s, &c) in circuits.iter().enumerate() {
         let mut step = Vec::new();
-        for (k, (prog, _, padded)) in c.arx_blocks().enumerate() {
+        for (k, (prog, instances)) in c.arx_blocks().enumerate() {
             let p = match programs.iter().position(|q| q.bytes() == prog.bytes()) {
                 Some(p) => p,
                 None => {
@@ -279,20 +424,29 @@ fn place<'c>(circuits: &[&'c LoadedSlabCircuit]) -> Placement<'c> {
                     programs.len() - 1
                 }
             };
-            step.push(Range { program: p, log: padded.trailing_zeros() as usize, offset: 0 });
-            order.push((p, padded, s, k));
+            let block: Vec<Range> = digits(ArxCo::capacity(prog, instances.len()))
+                .map(|n| Range { program: p, log: n.trailing_zeros() as usize, offset: 0 })
+                .collect();
+            order.extend(block.iter().enumerate().map(|(j, r)| (p, r.len(), s, k, j)));
+            step.push(block);
         }
         ranges.push(step);
     }
-    // Largest first, then step and block order: every offset is a multiple of its range's size.
-    order.sort_by(|a, b| b.1.cmp(&a.1).then((a.2, a.3).cmp(&(b.2, b.3))));
-    let mut used = vec![0usize; programs.len()];
-    for (p, size, s, k) in order {
-        ranges[s][k].offset = used[p];
-        used[p] += size;
+    // Largest first, then step, block and range order: every offset is a multiple of its size.
+    order.sort_by(|a, b| b.1.cmp(&a.1).then((a.2, a.3, a.4).cmp(&(b.2, b.3, b.4))));
+    let mut sizes = vec![0usize; programs.len()];
+    for (p, size, s, k, j) in order {
+        ranges[s][k][j].offset = sizes[p];
+        sizes[p] += size;
     }
-    let sizes = programs.iter().zip(&used).map(|(prog, &n)| n.next_power_of_two().max(64 / prog.width)).collect();
     Placement { programs, sizes, ranges }
+}
+
+/// The instance count `N_p` of each program's table for a block of steps on `circuits`, programs
+/// in order of first appearance: the sum over every arx block of the program of
+/// [`ArxCo::capacity`] of its instance count.
+pub fn table_instances(circuits: &[&LoadedSlabCircuit]) -> Vec<usize> {
+    place(circuits).sizes
 }
 
 /// The table's layout: the segments of program `p`'s [`ArxCo`] named under `arx_{p}`.
@@ -344,9 +498,11 @@ fn main_statement(c: &LoadedSlabCircuit, pub_io: &[u64], context: &[u8], root: &
     s
 }
 
-/// One deferred block of a main proof: its port segment and its range in the table.
-struct PortBlock<'c> {
+/// One range of a deferred block in a main proof: its port segment and its place in the table.
+struct PortRange<'c> {
     program: &'c ArxProgram,
+    /// The block's instances in the range, lane by lane (fewer than `2^g` in a block's last
+    /// ranges).
     instances: &'c [(Vec<usize>, Vec<usize>)],
     seg: SegId,
     /// `pv_k`: a lane has `2^pv_k` bits.
@@ -354,7 +510,7 @@ struct PortBlock<'c> {
     range: Range,
 }
 
-impl PortBlock<'_> {
+impl PortRange<'_> {
     fn ports(&self) -> usize {
         self.program.inputs + self.program.outputs.len()
     }
@@ -385,7 +541,7 @@ impl PortBlock<'_> {
         for (ins, outs) in self.instances {
             out.extend(ins.iter().chain(outs).map(|&word| witness[word] & m));
         }
-        for _ in self.instances.len()..1 << self.range.log {
+        for _ in self.instances.len()..self.range.len() {
             out.extend_from_slice(&zero_in);
             out.extend_from_slice(&zero_out);
         }
@@ -393,48 +549,64 @@ impl PortBlock<'_> {
     }
 }
 
-/// The main plan of one step: its circuit's plan without arx and its port blocks, wired.
+/// The main plan of one step: its circuit's plan without arx and the ranges of its deferred
+/// blocks, wired.
 struct MainPlan<'c> {
     plan: SlabCircuitPlan<'c>,
-    blocks: Vec<PortBlock<'c>>,
+    ranges: Vec<PortRange<'c>>,
 }
 
-fn main_plan<'c>(c: &'c LoadedSlabCircuit, pub_io: &[u64], ranges: &[Range]) -> Result<MainPlan<'c>, SlabCircuitError> {
-    let geometry: Vec<(String, usize, usize)> = c
+/// The port segment of range `j` of deferred block `k`.
+fn port_name(k: usize, j: usize) -> String {
+    if j == 0 { format!("arxport_{k}") } else { format!("arxport_{k}_p{j}") }
+}
+
+/// `pv`: a lane of `program`'s ports has `2^pv` bits, at least one 64-bit word.
+fn lane_vars(program: &ArxProgram) -> usize {
+    let ports = program.inputs + program.outputs.len();
+    ((ports * program.width).next_power_of_two().trailing_zeros() as usize).max(6)
+}
+
+fn main_plan<'c>(c: &'c LoadedSlabCircuit, pub_io: &[u64], ranges: &[Vec<Range>]) -> Result<MainPlan<'c>, SlabCircuitError> {
+    let segments: Vec<(String, usize)> = c
         .arx_blocks()
+        .zip(ranges)
         .enumerate()
-        .map(|(k, (prog, _, padded))| {
-            let ports = prog.inputs + prog.outputs.len();
-            let lane_vars = ((ports * prog.width).next_power_of_two().trailing_zeros() as usize).max(6);
-            (format!("arxport_{k}"), lane_vars, lane_vars + padded.trailing_zeros() as usize)
+        .flat_map(|(k, ((prog, _), block))| {
+            let pv = lane_vars(prog);
+            block.iter().enumerate().map(move |(j, r)| (port_name(k, j), pv + r.log))
         })
         .collect();
-    let segments: Vec<(String, usize)> = geometry.iter().map(|(n, _, v)| (n.clone(), *v)).collect();
     let mut plan = c.build_deferred_plan(pub_io, &segments)?;
-    let mut blocks = Vec::with_capacity(ranges.len());
-    for ((name, lane_vars, _), ((program, instances, _), &range)) in geometry.iter().zip(c.arx_blocks().zip(ranges)) {
-        let seg = plan.layout.id(name).ok_or(SlabCircuitError::ProofShape)?;
-        let b = PortBlock { program, instances, seg, lane_vars: *lane_vars, range };
-        let w = program.width;
-        for (i, (ins, outs)) in instances.iter().enumerate() {
-            for (q, &word) in ins.iter().chain(outs).enumerate() {
-                let port = plan.layout.position(seg, b.port_bit(i, q));
-                plan.wiring.equal_run(plan.word_co.bit_position(&plan.layout, word, 0), port, w);
+    let mut out = Vec::with_capacity(segments.len());
+    for (k, ((program, instances), block)) in c.arx_blocks().zip(ranges).enumerate() {
+        let mut start = 0;
+        for (j, &range) in block.iter().enumerate() {
+            let seg = plan.layout.id(&port_name(k, j)).ok_or(SlabCircuitError::ProofShape)?;
+            let lanes = &instances[start.min(instances.len())..(start + range.len()).min(instances.len())];
+            start += range.len();
+            let b = PortRange { program, instances: lanes, seg, lane_vars: lane_vars(program), range };
+            let w = program.width;
+            for (i, (ins, outs)) in lanes.iter().enumerate() {
+                for (q, &word) in ins.iter().chain(outs).enumerate() {
+                    let port = plan.layout.position(seg, b.port_bit(i, q));
+                    plan.wiring.equal_run(plan.word_co.bit_position(&plan.layout, word, 0), port, w);
+                }
             }
+            out.push(b);
         }
-        blocks.push(b);
     }
-    Ok(MainPlan { plan, blocks })
+    Ok(MainPlan { plan, ranges: out })
 }
 
 fn bits(x: usize, n: usize) -> impl Iterator<Item = BinExt> {
     (0..n).map(move |i| BinExt::from_bit((x >> i) & 1 == 1))
 }
 
-/// Per block, `(tau_k, r_k)`, drawn after the block count is absorbed.
-fn link_points(t: &mut BinTranscript, blocks: &[PortBlock<'_>]) -> Vec<(Vec<BinExt>, Vec<BinExt>)> {
-    t.absorb_word(LABEL_LINK, blocks.len() as u64);
-    blocks
+/// Per range, `(tau, r)`, drawn after the range count is absorbed.
+fn link_points(t: &mut BinTranscript, ranges: &[PortRange<'_>]) -> Vec<(Vec<BinExt>, Vec<BinExt>)> {
+    t.absorb_word(LABEL_LINK, ranges.len() as u64);
+    ranges
         .iter()
         .map(|b| {
             let tau = t.challenge_exts(b.program.width.trailing_zeros() as usize);
@@ -444,8 +616,8 @@ fn link_points(t: &mut BinTranscript, blocks: &[PortBlock<'_>]) -> Vec<(Vec<BinE
         .collect()
 }
 
-/// `v_{k,q}` for every port of a block from its lanes ([`PortBlock::lanes`]).
-fn link_values(b: &PortBlock<'_>, lanes: &[u64], tau: &[BinExt], r: &[BinExt]) -> Vec<BinExt> {
+/// `v_q` for every port of a range from its lanes ([`PortRange::lanes`]).
+fn link_values(b: &PortRange<'_>, lanes: &[u64], tau: &[BinExt], r: &[BinExt]) -> Vec<BinExt> {
     let ports = b.ports();
     let eq_t = eq_table(tau);
     let eq_r = eq_table(r);
@@ -464,27 +636,30 @@ fn link_values(b: &PortBlock<'_>, lanes: &[u64], tau: &[BinExt], r: &[BinExt]) -
     out
 }
 
-/// The two claims of every `v_{k,q}`: on the main proof's table and on the arx table.
+/// The two claims of every `v_q`: on the main proof's table and on the arx table.
 fn link_claims(
     main: &Layout,
     table: &Layout,
     cos: &[ArxCo<'_>],
-    blocks: &[PortBlock<'_>],
+    ranges: &[PortRange<'_>],
     points: &[(Vec<BinExt>, Vec<BinExt>)],
     values: &[BinExt],
 ) -> (Vec<Claim>, Vec<Claim>) {
     let (mut on_main, mut on_table) = (Vec::with_capacity(values.len()), Vec::with_capacity(values.len()));
     let mut vals = values.iter();
-    for (b, (tau, r)) in blocks.iter().zip(points) {
+    for (b, (tau, r)) in ranges.iter().zip(points) {
         let lw = b.program.width.trailing_zeros() as usize;
         let co = &cos[b.range.program];
-        let log_n = co.instances.trailing_zeros() as usize;
-        let instance: Vec<BinExt> = r.iter().copied().chain(bits(b.range.offset >> b.range.log, log_n - b.range.log)).collect();
+        let at = b.range.offset;
+        let part = co.parts.iter().find(|p| p.first <= at && at < p.first + p.instances).expect("a range lies in one part");
+        let log_part = part.instances.trailing_zeros() as usize;
+        let instance: Vec<BinExt> =
+            r.iter().copied().chain(bits((at - part.first) >> b.range.log, log_part - b.range.log)).collect();
         for q in 0..b.ports() {
             let v = *vals.next().expect("one value per port");
             let z: Vec<BinExt> = tau.iter().copied().chain(bits(q, b.lane_vars - lw)).chain(r.iter().copied()).collect();
             on_main.push((main.lift(b.seg, &z), v));
-            on_table.push((co.word_point(table, b.slot_word(q), tau, &instance), v));
+            on_table.push((co.word_point_in(table, part, b.slot_word(q), tau, &instance), v));
         }
     }
     (on_main, on_table)
@@ -528,12 +703,15 @@ pub fn prove_deferred_block_unchecked(
         let mut inputs = vec![vec![0u64; prog.inputs]; size];
         let m = if prog.width == 64 { u64::MAX } else { (1u64 << prog.width) - 1 };
         for (&(c, _, witness), ranges) in steps.iter().zip(&pl.ranges) {
-            for ((_, instances, _), r) in c.arx_blocks().zip(ranges) {
-                if r.program != p {
+            for ((_, instances), block) in c.arx_blocks().zip(ranges) {
+                if block[0].program != p {
                     continue;
                 }
-                for (i, (ins, _)) in instances.iter().enumerate() {
-                    inputs[r.offset + i] = ins.iter().map(|&word| witness[word] & m).collect();
+                let mut lanes = instances.iter();
+                for r in block {
+                    for (entry, (ins, _)) in (r.offset..).zip(lanes.by_ref().take(r.len())) {
+                        inputs[entry] = ins.iter().map(|&word| witness[word] & m).collect();
+                    }
                 }
             }
         }
@@ -555,8 +733,8 @@ pub fn prove_deferred_block_unchecked(
         let plan = &mp.plan;
         let statement = main_statement(c, pub_io, context, &root, s, steps.len());
         let mut data = c.fill_table_words(plan, witness, &statement, rng);
-        let lanes: Vec<Vec<u64>> = mp.blocks.iter().map(|b| b.lanes(witness)).collect();
-        for (b, lanes) in mp.blocks.iter().zip(&lanes) {
+        let lanes: Vec<Vec<u64>> = mp.ranges.iter().map(|b| b.lanes(witness)).collect();
+        for (b, lanes) in mp.ranges.iter().zip(&lanes) {
             let start = plan.layout.word_range(b.seg).start;
             let ports = b.ports();
             for (n, &v) in lanes.iter().enumerate() {
@@ -583,16 +761,16 @@ pub fn prove_deferred_block_unchecked(
             }
         }
         let wiring = prover.run(&plan.wiring, rng, &mut t).map_err(step_err(s, SlabCircuitError::Wiring))?;
-        let points = link_points(&mut t, &mp.blocks);
+        let points = link_points(&mut t, &mp.ranges);
         let link: Vec<BinExt> = mp
-            .blocks
+            .ranges
             .iter()
             .zip(&lanes)
             .zip(&points)
             .flat_map(|((b, lanes), (tau, r))| link_values(b, lanes, tau, r))
             .collect();
         t.absorb_ext(LABEL_LINK_VALUES, &link);
-        let (on_main, on_table) = link_claims(&plan.layout, &tlayout, &cos, &mp.blocks, &points, &link);
+        let (on_main, on_table) = link_claims(&plan.layout, &tlayout, &cos, &mp.ranges, &points, &link);
         prover.push_claims(on_main, &mut t).map_err(|e| DeferredError::MainSlab(s, e))?;
         let opening = prover.open(&mut t).map_err(|e| DeferredError::MainSlab(s, SlabError::Pcs(e)))?;
         table_claims.extend(on_table);
@@ -647,7 +825,7 @@ pub fn verify_deferred_block(
         let clock = Stopwatch::start();
         let mp = main_plan(c, pub_io, ranges).map_err(|e| DeferredError::Step(s, e))?;
         let plan = &mp.plan;
-        let ports: usize = mp.blocks.iter().map(PortBlock::ports).sum();
+        let ports: usize = mp.ranges.iter().map(PortRange::ports).sum();
         if mp_proof.muls.len() != plan.mul_cos.len()
             || mp_proof.shouts.len() != plan.shout_cos.len()
             || mp_proof.calls.len() != plan.call_cos.len()
@@ -672,9 +850,9 @@ pub fn verify_deferred_block(
             }
         }
         v.run(&plan.wiring, &mp_proof.wiring, &mut t).map_err(step_err(s, SlabCircuitError::Wiring))?;
-        let points = link_points(&mut t, &mp.blocks);
+        let points = link_points(&mut t, &mp.ranges);
         t.absorb_ext(LABEL_LINK_VALUES, &mp_proof.link);
-        let (on_main, on_table) = link_claims(&plan.layout, &tlayout, &cos, &mp.blocks, &points, &mp_proof.link);
+        let (on_main, on_table) = link_claims(&plan.layout, &tlayout, &cos, &mp.ranges, &points, &mp_proof.link);
         v.push_claims(on_main, &mut t).map_err(|e| DeferredError::MainSlab(s, e))?;
         v.finish(&mp_proof.opening, &mut t).map_err(|e| DeferredError::MainSlab(s, e.into()))?;
         table_claims.extend(on_table);

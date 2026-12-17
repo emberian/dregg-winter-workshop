@@ -29,7 +29,7 @@
 //! ```
 use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
-use dsig_slab::deferred::{prove_deferred_block, verify_deferred_block};
+use dsig_slab::deferred::{prove_deferred_block, table_instances, verify_deferred_block};
 use dsig_slab::slab_circuit::{
     CallCo, LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitProof, prove_slab_circuit,
     verify_slab_circuit,
@@ -356,11 +356,12 @@ fn bank_step_and_term_with_deferred_arx_tables() {
     let vtimes = verify_deferred_block(&receiver, CONTEXT, target, &proof).unwrap();
     let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
     println!(
-        "deferred block (bank step, 174-byte term), {} table programs: prove {prove_ms:.1} ms \
+        "deferred block (bank step, 174-byte term), {} table programs of {:?} instances: prove {prove_ms:.1} ms \
          (table commit {:.1}, mains {:?}, table runs and opening {:.1}), verify {verify_ms:.1} ms \
          (table bind {:.1}, mains {:?}, table {:.1}); main proofs {:?} B, table proof {} B, total {} B \
          (DSIG_THREADS {:?})",
         proof.table.arx.len(),
+        table_instances(&[&step, &term]),
         times.table_commit_ms,
         times.mains_ms,
         times.table_ms,
