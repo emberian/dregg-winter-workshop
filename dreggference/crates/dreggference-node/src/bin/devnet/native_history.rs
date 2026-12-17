@@ -123,8 +123,13 @@ fn append<D: AsRef<[u8]>>(
             memos: pair.frames.map(|f| BASE64.encode(f)),
             atomic_swap: pair.atomic_swap,
         });
-        record.validate(None)?;
-        candidate.leaves[pair.first as usize].discovery_v3 = Some(record);
+        // The sender chose these frames and the proof binds only their hash; publication is open
+        // to anyone. A pair that is not two v3 frames leaves its outputs undiscoverable, but its
+        // leaves are already in place above: recovery goes on without it rather than stopping.
+        match record.validate(None) {
+            Ok(()) => candidate.leaves[pair.first as usize].discovery_v3 = Some(record),
+            Err(e) => eprintln!("recovery: leaves {} and {} keep no discovery pair: {e}", pair.first, pair.first + 1),
+        }
     }
     for memo in rebuilt.deliveries {
         let memo = BASE64.encode(memo);
