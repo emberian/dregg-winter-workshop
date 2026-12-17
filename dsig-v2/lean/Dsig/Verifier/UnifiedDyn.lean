@@ -274,8 +274,37 @@ theorem dyn_rho {sh : Shape} {priors : List (List F × F)} {pf : Proof F} {ch : 
   · simp only [Option.some.injEq, Prod.mk.injEq] at hq
     exact hq.1.symm
 
+/-- **What makes `dyn` accept.** The converse of `dyn_eq`: the outer sum-check with its terminal
+    check, the FFT-GKR verifier, the inner sum-check from `hidden + c` and the final equation at
+    `w`. Each premise is what one part of the in-circuit child verifier establishes: the outer
+    rounds `Dsig.Sheetpan.ChainSound.deg3_chain` (as `Sumcheck.rounds`), the FFT-GKR argument
+    `Dsig.Sheetpan.FftSound.verifies_rows`, the inner rounds `ChainSound.deg2_chain` (as
+    `Sumcheck.quadRounds`); the terminal check, the inner target and the final equation are the
+    hand-written rows of `standard_claims.rs`. -/
+theorem dyn_of {sh : Shape} {priors : List (List F × F)} {pf : Proof F} {ch : Nat → F} {c w : F}
+    {tau : List F} {alpha : F} {rOuter : List F} {ob : Radix4FftGkr.Obligation F} {rho : List F} {fInner : F}
+    (ho : outer node inv sh pf ch = some (tau, alpha, rOuter))
+    (hf : Radix4FftGkr.verify emb sh.fft (fun k => ch ((schedule sh).fft + k)) pf.fft = some ob)
+    (hq : Sumcheck.verifyQuad (hidden sh priors pf ob (ch (schedule sh).alphaIn) (ch (schedule sh).gammaW)
+      (ch (schedule sh).gammaBe) + c) pf.inner sh.bitVars ch (schedule sh).inner = some (rho, fInner))
+    (hfin : fInner + pf.tableVal * (w + priorWeight priors (ch (schedule sh).alphaIn) rho) = 0) :
+    dyn node inv emb sh priors pf ch c w = some
+      { tau, alpha, rOuter, fft := ob,
+        query := (List.range ((schedule sh).inner - (schedule sh).alphaIn)).map
+          fun i => ch ((schedule sh).alphaIn + i),
+        rho, tableVal := pf.tableVal } := by
+  unfold dyn
+  dsimp only
+  rw [ho]
+  dsimp only
+  rw [hf]
+  dsimp only
+  rw [hq]
+  dsimp only
+  simp only [hfin, ↓reduceIte]
+
 end model
 
-#assert_std_axioms dyn_eq dyn_rho
+#assert_std_axioms dyn_eq dyn_rho dyn_of
 
 end Dsig.Verifier.UnifiedDyn
