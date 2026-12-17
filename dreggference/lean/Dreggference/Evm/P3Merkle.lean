@@ -118,11 +118,11 @@ private def checked (salted : Bool) (d0 d1 d2 n0 n1 n2 extensionRow : Nat) : Evm
 def profile (salted : Bool) (height n0 n1 n2 : Nat) : EvmProg :=
   checked salted height (height-2) (height-3) n0 n1 n2 384
 
--- ExitP folds 6 then 4: 27 rows of 64 Poly64 words in a tree of height 18,
--- then 18 rows of 16 Poly192 in a tree of height 18. A 576-byte salted leaf
--- reaches past 0x600, so the frontier starts at 0x800.
+-- ExitP folds 5 then 4: 23 rows of 32 Poly64 words in a tree of height 18,
+-- then 17 rows of 16 Poly192 in a tree of height 17. A 320-byte salted leaf
+-- stays below 0x600; the frontier starts at 0x800.
 def exit1 : EvmProg :=
-  framed true 0x800 [(18, 27, 512), (18, 18, 384)]
+  framed true 0x800 [(18, 23, 256), (17, 17, 384)]
 
 def scheduled := profile false
 

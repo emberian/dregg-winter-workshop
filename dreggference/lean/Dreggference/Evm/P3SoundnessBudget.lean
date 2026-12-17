@@ -87,17 +87,17 @@ def Shape.valid (s : Shape) (r : Relation) : Prop :=
 
 /-- Draw ledger from P3NativeTranscript.profile at rate 8 and
 P3ExitTranscript.profile with the private request. Count each PCS field
-element and each row index separately. This tests geometry only. A reduction
+element, each grinding sample (ExitP's two) and each row index separately. This tests geometry only. A reduction
 must justify its round convention (several draws can share a digest) and
 its verifier query count. -/
 def Relation.drawLedger (r : Relation) : Shape :=
   let (fields, rows, depth) := match r with
     | .s03 => (32, 27+22+17, 21)
-    | .exitP => (29, 27+18, 18)
+    | .exitP => (28+2, 23+17, 18)
   ⟨r.outer + fields + rows, rows, depth⟩
 
 theorem draw_ledger (r : Relation) : r.drawLedger.valid r ∧
-    r.drawLedger.rounds = (match r with | .s03 => 167 | .exitP => 137) := by
+    r.drawLedger.rounds = (match r with | .s03 => 167 | .exitP => 133) := by
   unfold Shape.valid
   cases r <;> decide +kernel
 

@@ -24,10 +24,7 @@ words as `2^high` high positions (`highOf`: the word's block, plus `half` for
 the second share) times `2^low` lanes (`laneOf`), and reads a word as the
 element of `K = GF(2^64)` whose coefficient `b` is its bit `b` (`kOf`).
 * `s03`: `2^16`-word shares, `2^23` bits, 512 positions of 256 lanes.
-* `exitP`: `2^15`-word shares, `2^22` bits, 1,024 positions of 64 lanes.
-  The wiring reads the first `2^14` words of each share (bits below `2^21`);
-  the upper half is read by no gate and enters only the opening, whose claim
-  coordinate for that word variable is zero.
+* `exitP`: `2^14`-word shares, `2^21` bits, 1,024 positions of 32 lanes.
 
 **What the opening reads** (`docs/notes/p3-native-hiding.md`, section 2, and
 `p3_native_hiding::high`): the measurement the screen preserves, which
@@ -120,12 +117,12 @@ end Layout
 
 /-- S03: two shares of `2^16` words, blocks of 256 below 512 high positions. -/
 def s03 : Layout := ⟨8, 9⟩
-/-- ExitP: two shares of `2^15` words (the first `2^14` are the logical words
-the wiring reads), blocks of 64 below 1,024 high positions. -/
-def exitP : Layout := ⟨6, 10⟩
+/-- ExitP: two shares of `2^14` words, blocks of 32 below 1,024 high
+positions. -/
+def exitP : Layout := ⟨5, 10⟩
 
 theorem s03_bits : s03.bits = 2 ^ 23 := rfl
-theorem exitP_bits : exitP.bits = 2 ^ 22 := rfl
+theorem exitP_bits : exitP.bits = 2 ^ 21 := rfl
 
 def shareOf (j : Nat) : Nat := j % 2
 def wordOf (j : Nat) : Nat := j / 128
@@ -454,11 +451,10 @@ theorem sat_spare (pub : List (BitVec 64)) {t t' : Nat → BitVec 64}
   unfold P3S03Graph.Sat
   exact and_congr_right fun _ => rows_spare _ _ _ agree
 
-/-- **The spare words of ExitP**: words of a `2^15`-word share outside the 65
-mask fields that no gate of `P3ExitGraph.gates` reads, the upper half of the
-share among them. -/
+/-- **The spare words of ExitP**: words of a `2^14`-word share outside the 65
+mask fields that no gate of `P3ExitGraph.gates` reads. -/
 def exitFree (pub : List (BitVec 64)) : Nat → Bool :=
-  spare (2 ^ 15) (maskWord P3ExitGraph.maskAt 65) (P3ExitGraph.gates (P3ExitGraph.projections pub))
+  spare (2 ^ 14) (maskWord P3ExitGraph.maskAt 65) (P3ExitGraph.gates (P3ExitGraph.projections pub))
 
 theorem exitFree_not_mask {pub : List (BitVec 64)} {w : Nat} (h : exitFree pub w = true)
     {j k : Nat} (hj : j < 65) (hk : k < 3) : w ≠ P3ExitGraph.maskAt + 4 * j + k := by
@@ -525,11 +521,10 @@ theorem s03_hiding {k : Nat} {t : F} (h₀ : t ≠ zero) (h₁ : t ≠ one)
     plain messages offset observe coins distinct full
 
 /-- The opening at an ExitP tape. The wiring point `v` is the share, six bit
-and fourteen word coordinates; the opening's high variables are the eight
-word variables above the 64-word block, the committed word variable the
-wiring does not read (its claim coordinate is zero), then the share. -/
+and fourteen word coordinates; the opening's high variables are the nine
+word variables above the 32-word block, then the share. -/
 def exitH (x : BitVec exitP.bits) :=
-  openingH exitP ((v.drop 13) ++ [zero, v.headD zero]) ood selected low x
+  openingH exitP ((v.drop 12) ++ [v.headD zero]) ood selected low x
 
 /-- **The ExitP `Maps` at a tape**, from any column certificate the check
 accepts for these three maps. -/
@@ -538,20 +533,21 @@ def exitMaps {k : Nat}
     (ok : cert.check (embed exitP free) (exitH v ood selected low) (exitW basis pub u g e v) = true) :
     Maps exitP.bits exitP.bits
       (192 * (exitP.positions +
-        (highRows exitP ((v.drop 13) ++ [zero, v.headD zero]) ood selected).length * exitP.lanes))
+        (highRows exitP ((v.drop 12) ++ [v.headD zero]) ood selected).length * exitP.lanes))
       (192 * 39) :=
   cert.toMaps (embed exitP free) (exitH v ood selected low) (exitW basis pub u g e v)
     (embed_xor exitP free) (fun x y => openingH_xor _ _ _ _ _ x y) (exitW_xor basis pub u g e v) ok
 
 /-- **Hiding at one ExitP tape, for the prover's own measurements.** The 65
 gate fields (three endpoints and 62 coefficients over 20 gate variables),
-`H` the opening's readings at ExitP's layout (1,024 high positions, 64-lane
+`H` the opening's readings at ExitP's layout (1,024 high positions, 32-lane
 blocks, the tape's one out-of-domain point and its opened first-tree rows) and
 `W` the wiring prover's 39 free fields: with a column certificate the check
 accepts, the real view and the witness-free sampler's view have the same
 multiplicities. The certificate is the hypothesis; the screen before release
-(`p3_native_hiding::rank` at `EXIT`, three kernel vectors of six binary parts
-on the logical pairs each, solved on the upper half) computes the rank conditions it needs, and no checker for ExitP's
+(`p3_native_hiding::rank` at `EXIT`, five kernel vectors over binary parts
+shared by all of them, `shared_kernel`, with cell 505 the one free block)
+computes the rank conditions it needs, and no checker for ExitP's
 certificate exists yet. -/
 theorem exit_hiding {k : Nat} {t : F} (h₀ : t ≠ zero) (h₁ : t ≠ one)
     (cert : RankColumns exitP.bits exitP.bits (192 * 39) k)
@@ -560,7 +556,7 @@ theorem exit_hiding {k : Nat} {t : F} (h₀ : t ≠ zero) (h₁ : t ≠ one)
     (offset : Fields (192*3) (192*62) → BitVec exitP.bits)
     {O : Type} (observe : View (192*3) (192*62)
       (192 * (exitP.positions +
-        (highRows exitP ((v.drop 13) ++ [zero, v.headD zero]) ood selected).length * exitP.lanes))
+        (highRows exitP ((v.drop 12) ++ [v.headD zero]) ood selected).length * exitP.lanes))
       (192 * 39) → O)
     (coins : List (Coins (192*3) (192*62) exitP.bits exitP.bits (192 * 39)))
     (distinct : coins.Nodup) (full : ∀ c, c ∈ coins) :

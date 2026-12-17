@@ -34,10 +34,10 @@ export function encodeDeliveredSpend(statement:Uint8Array, memo:Uint8Array, proo
 /** ExitP has no envelope. Check the frame length from p3_exit_wire::frame
  * and P3ExitPCS.profile. Only the number of Merkle siblings varies. */
 export function checkExitPBody(body:Uint8Array) {
-  // WHIR folds 6 then 4: 27 rows of 64 Poly64 words, 18 rows of 16 Poly192.
-  const fixed = 2600 + (4480 - 560) + 3624 + 27*512 + 18*384 + (27+18)*64;
+  // WHIR folds 5 then 4: 23 rows of 32 Poly64 words, 17 rows of 16 Poly192.
+  const fixed = 2600 + (4424 - 536) + 3624 + 23*256 + 17*384 + (23+17)*64;
   const siblings = (body.length - fixed) / 32;
-  if (!Number.isInteger(siblings) || siblings < 0 || siblings > 27*18 + 18*18)
+  if (!Number.isInteger(siblings) || siblings < 0 || siblings > 23*18 + 17*17)
     throw new Error("Unexpected ExitP proof length.");
 }
 

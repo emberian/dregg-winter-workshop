@@ -108,7 +108,7 @@ hiding	dreggference-p3	lib	-	exitp_opening_ignores_the_modeled_kernel exitp_samp
 hiding	dreggference-p3	lib	-	opening_targets_do_not_certify_workshop_profiles	light	-	--nocapture
 hiding	dreggference-p3	lib	-	exitp_high_ranks_at_a_fixed_seed	light	-	--nocapture
 hiding	dreggference-p3	lib	-	used_words_are_placed_as_the_lean_graph_proves	light	-	--nocapture
-hiding	dreggference-p3	lib	-	free_blocks_on_the_coset_where_pairs_vanish exitp_opening_schedules exitp_cells_for_a_first_fold_of_5	light	-	--nocapture
+hiding	dreggference-p3	lib	-	free_blocks_on_the_coset_where_pairs_vanish exitp_query_grinding_bits exitp_cells_keep_three_free_words_and_cell_505_is_free	light	-	--nocapture
 hiding	dreggference-p3	lib	-	p3_native_hiding::tests::opening_ignores_the_modeled_kernel p3_native_hiding::tests::sampled_views_are_real_prover_outputs	heavy	-	--nocapture --test-threads=1
 keygate-authmesh	keygate-broker	test:tooth	-	tooth_edited_tokens_are_refused_and_narrowing_binds tooth_token_spend_cap_is_cumulative_across_attenuations tooth_provider_and_service_tables_are_disjoint tooth_unix_socket_protocol_end_to_end tooth_http_gateway_bearer_forward_and_sse git_land_reconciles_lost_replies_and_retries_only_with_the_original_cas tooth_uid_binding_and_seat_revocation	light	-	-
 keygate-authmesh	keygate	bin:keygate-worker	-	grant_ tooth_pod_claim_token every_grant_matches	light	-	-

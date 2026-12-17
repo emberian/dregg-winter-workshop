@@ -232,12 +232,12 @@ private def privateExit (l : Links) (air pcs : Nat) := seqList [
   solo l 100, check 324 0, checkEmpty 100, fresh l 100 [64,96],
   calldataCopy (c data) (c 100) (c 352),
   calldataCopy (c (data+352)) (c 484) (c 2600),
-  need (eStaticCall eGas (c air) (c data) (c 2952) (c data) (c 584)),
-  need (eEq eReturndataSize (c 584)),
+  need (eStaticCall eGas (c air) (c data) (c 2952) (c data) (c 560)),
+  need (eEq eReturndataSize (c 560)),
   put target (eSub (m len) (c 2600)),
-  calldataCopy (c (data+584)) (c 3084) (m target),
-  calldataCopy (eAdd (c (data+584)) (m target)) (c 100) (c 352),
-  need (eStaticCall eGas (c pcs) (c data) (eAdd (c 936) (m target)) (c result) (c 32)),
+  calldataCopy (c (data+560)) (c 3084) (m target),
+  calldataCopy (eAdd (c (data+560)) (m target)) (c 100) (c 352),
+  need (eStaticCall eGas (c pcs) (c data) (eAdd (c 912) (m target)) (c result) (c 32)),
   need (eEq eReturndataSize (c 32)), need (eEq (m result) (c 1)),
   emitCash l 100]
 

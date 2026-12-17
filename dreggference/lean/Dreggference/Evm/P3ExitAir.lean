@@ -79,18 +79,15 @@ private def initTranscript (wallet : Bool) :=
   put state (digest (c (if wallet then 650 else 468))),
   pre 5]
 
--- The PCS consumes the selector first, then the committed word variable
--- the wiring does not read (zero: the logical words are the first half of
--- each committed share), then variables 19 down to 0.
+-- The PCS consumes the selector first, then variables 19 down to 0.
 private def reading (extra : Nat) : EvmStmt := seqList [
   calldataCopy (c aux) (c (168+extra)) (c 32),
   mcopy (c (aux+32)) (c (raw+1152)) (c 24),
-  put (aux+56) (c 0),
   loop 20 [
-    mcopy (eAdd (c (aux+80)) (eMul (g j) (c 24)))
+    mcopy (eAdd (c (aux+56)) (eMul (g j) (c 24)))
       (eSub (c (raw+936)) (eMul (g j) (c 24))) (c 24)],
-  calldataCopy (c (aux+560)) (c (2744+extra)) (c 24),
-  c 584, c aux, .halt .returnOp]
+  calldataCopy (c (aux+536)) (c (2744+extra)) (c 24),
+  c 560, c aux, .halt .returnOp]
 
 def profile (regular ordinary : Nat) (wallet : Bool) : EvmProg :=
   let extra := if wallet then 184 else 0
