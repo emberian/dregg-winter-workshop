@@ -609,6 +609,34 @@ theorem steps_append : ∀ (f : Key → Val) (as bs : List Acc),
     | none => rfl
     | some g => exact steps_append g as bs
 
+/-- Reads of the keys `ks`, each with the word the view `f` holds there. -/
+def selfRd (f : Key → Val) (ks : List Key) : List Acc := ks.map fun k => .rd k (f k)
+
+/-- Reads of a view's own words replay without changing it. -/
+theorem steps_selfRd (f : Key → Val) : ∀ (ks : List Key) (rest : List Acc),
+    Acc.steps f (selfRd f ks ++ rest) = Acc.steps f rest
+  | [], _ => rfl
+  | k :: ks, rest => by
+    simp only [selfRd, List.map_cons, List.cons_append, Acc.steps, Acc.step, if_pos rfl, Option.bind_some]
+    exact steps_selfRd f ks rest
+
+/-- Whether a message operation moves value: `CALL` and `CALLCODE`. -/
+def movesValue : MessageOp → Bool
+  | .call | .callcode => true
+  | _ => false
+
+/-- **The accounts a call instruction reads before its child runs**, on the caller's world `st`:
+the code address (its code is the child's code, and for `CALL` its emptiness prices a new
+account), the account its code delegates to where the fork resolves delegations
+(`ForkRules.accessDelegation`), and, for a value transfer of a nonzero value, the caller (its
+balance decides whether the call fails at entry). -/
+def callKeys (rules : ForkRules) (ctx : CallContext) (op : MessageOp) (vs : List U256) (st : State) :
+    List Key :=
+  let to := (vs.getD 1 0).toAddress
+  .acct to :: ((if rules.delegationEnabled then
+      ((getDelegatedCodeAddress (st.get to).code).map Key.acct).toList else []) ++
+    (if movesValue op = true ∧ vs.getD 2 0 ≠ 0 then [Key.acct ctx.recipient] else []))
+
 /-! ## A frame's accesses along its linked run -/
 
 /-- Whether a settled child's writes survive: a result that did not fail. -/
@@ -618,9 +646,12 @@ def keepOf : Option (Except Fault Frame.Result) → Bool
 
 /-- **A frame's accesses on the block's view**, along the run of its tree with children settled by
 `sub`: an `SLOAD` reads its slot's word (`cur`, the entry storage with the frame's own writes), an
-`SSTORE` writes its word, an observing instruction of one key reads the table's word for it, and a
-call is its child's frame: the value transfer and the child's accesses (`subAcc`), kept when the
-child succeeds. Logs are outside the view. -/
+`SSTORE` reads its slot's current word (its price and refund depend on it) and writes its word, an
+observing instruction of one key reads the table's word for it, `EXTCODECOPY` reads the account
+whose code it copies, and a call reads the accounts Jaune's call instruction reads before the
+child runs (`callKeys`, on every outcome, a call that fails at entry included) and is then its
+child's frame: the value transfer and the child's accesses (`subAcc`), kept when the child
+succeeds. Logs are outside the view. -/
 def Tree.acc (subAcc : Frame → List Acc) (sub : Frame → Option (Except Fault Frame.Result)) (wd : Words)
     (env : Env) : Tree → (U256 → U256) → Frame.State → List Acc
   | .charge n k, cur, e =>
@@ -633,6 +664,7 @@ def Tree.acc (subAcc : Frame → List Acc) (sub : Frame → Option (Except Fault
         k.acc subAcc sub wd env cur e'
     | .error _ => []
   | .sstore key val k, cur, e =>
+    selfRd (view e.world.state) [.slot env.ctx.recipient (key.eval env)] ++
     match effStep env.ctx .sstore [key.eval env, val.eval env] e with
     | .ok e' => .wr (.slot env.ctx.recipient (key.eval env)) (.word (val.eval env).toNat) ::
         k.acc subAcc sub wd env (fun x => if x = key.eval env then val.eval env else cur x) e'
@@ -651,11 +683,13 @@ def Tree.acc (subAcc : Frame → List Acc) (sub : Frame → Option (Except Fault
        | some key, [i] => [.rd key (wd.obs i)]
        | _, _ => []) ++ k.acc subAcc sub wd env cur e'
   | .extcopy args msize _ k, cur, e =>
+    selfRd (view e.world.state) [Key.acct ((args.map (Expr.eval env)).getD 0 0).toAddress] ++
     match PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy with
     | .error _ => []
     | .ok s => k.acc subAcc sub wd env cur (strip s)
   | .call op args msize input i _ k, cur, e =>
     let vs := args.map (·.eval env)
+    selfRd (view e.world.state) (callKeys env.ctx.block.rules env.ctx op vs e.world.state) ++
     match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op with
     | .done (.error _) => []
     | .done (.ok s) => k.acc subAcc sub wd env cur (strip s)
@@ -793,6 +827,7 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
   | sstore key val k ih =>
     intro cur e g hl hs
     simp only [Tree.acc] at hs
+    rw [steps_selfRd] at hs
     cases he : effStep env.ctx .sstore [key.eval env, val.eval env] e with
     | error v =>
       refine ⟨fun e' h => (by rw [he] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
@@ -871,6 +906,7 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
   | extcopy args msize j k ih =>
     intro cur e g hl hs
     simp only [Tree.acc] at hs
+    rw [steps_selfRd] at hs
     simp only [Tree.Linked] at hl
     cases he : PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy with
     | error p =>
@@ -896,6 +932,7 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     have hpost := step_callPost hsg hm
       (bareCall e (args.map (·.eval env)) (msize.eval env) (callArg op (args.map (·.eval env)) 0) (input.bytes env))
     simp only [Tree.acc] at hs
+    rw [steps_selfRd] at hs
     simp only [Tree.Observed, Tree.runWith]
     have hctx := @MessageOp.step_spawn_context env.ctx
       (bareCall e (args.map (·.eval env)) (msize.eval env) (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op
