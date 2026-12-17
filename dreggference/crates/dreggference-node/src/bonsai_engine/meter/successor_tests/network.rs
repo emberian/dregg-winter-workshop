@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 const KEY: [u8; 32] = [68; 32];
 const BOOK: [u8; 50] = [47; 50];
-type Policy<'a> = InferencePolicy<'a, MacKeyring, observer::Fixed>;
+type Policy<'a> = InferencePolicy<'a, Mldsa44Keyring, observer::Fixed>;
 
 fn controller<R>(
     directory: &Path,

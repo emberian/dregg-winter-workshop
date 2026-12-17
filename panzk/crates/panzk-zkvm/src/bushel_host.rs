@@ -68,10 +68,10 @@
 //! How a target learns that a source is final is the oracle's business; the one here reads the
 //! source host.
 //!
-//! What this file does not do. Tags are checked through [`CallAuthenticator`]. The
-//! [`MacKeyring`] here is a symmetric test authenticator whose keys the host holds;
-//! [`crate::spined::Mldsa44Keyring`] instead verifies public signatures without holding user
-//! secrets. The floor
+//! What this file does not do. Tags are checked through [`CallAuthenticator`]: a deployment uses
+//! [`crate::spined::Mldsa44Keyring`], which verifies public signatures without holding user
+//! secrets; `MacKeyring`, a symmetric authenticator whose keys the host holds, exists only for
+//! tests (feature `test-keyring`). The floor
 //! check of an upgrade is a [`FloorChecker`] the embedder supplies: it answers for the new code
 //! refining the floor, for the new code leaving no live instance without a way on, and for a
 //! new layout reading every commitment the old one reads. Only the tab escrow has a
@@ -281,9 +281,12 @@ pub(crate) use dregg_authmesh::{digest50, words_bytes};
 // consumers ([`BushelHost::verifier`]).
 pub use dregg_authmesh::{
     AmplifyRule, Amplification, AuthCtx, AuthFailure, AuthGrant, CallAuthenticator, CallAuthority, DEFAULT_LOCAL_HOST_ID, DelegationLink,
-    DischargeToken, GrantScope, HostId, MacKeyring, Target, ThirdPartyCaveat, UNBOUND_HOST_ID, discharge_message, host_bound_message,
+    DischargeToken, GrantScope, HostId, Target, ThirdPartyCaveat, UNBOUND_HOST_ID, discharge_message, host_bound_message,
     link_message, rule_message,
 };
+/// The symmetric test authenticator (tests and feature `test-keyring` only).
+#[cfg(any(test, feature = "test-keyring"))]
+pub use dregg_authmesh::MacKeyring;
 
 /// A discharge as a Bushel call carries it: the token, tagged by its verifier.
 ///

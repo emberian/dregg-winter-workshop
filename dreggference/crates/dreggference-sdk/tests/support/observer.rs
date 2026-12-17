@@ -1,10 +1,11 @@
 use panzk_zkvm::{
     bushel_host::{
-        table_digest, AnchorView, BushelHost, CertGrade, Digest50, FloorChecker, MacKeyring,
-        MetaState, OrderingDomain,
+        table_digest, AnchorView, BushelHost, CertGrade, Digest50, FloorChecker, MetaState,
+        OrderingDomain,
     },
     captp_vat::{MlDsa44VatSigner, WormholeSigner},
     lair::Lair,
+    spined::Mldsa44Keyring,
 };
 
 // No floor changes or remote authority on the local observer.
@@ -14,16 +15,16 @@ impl FloorChecker for Fixed {
         false
     }
 }
-pub fn observer(era: u64) -> Lair<MacKeyring, Fixed> {
+pub fn observer(era: u64) -> Lair<Mldsa44Keyring, Fixed> {
     let signer = MlDsa44VatSigner::from_seed([55; 32]);
     build(42, signer.public_key(), era)
 }
 
-pub fn home(p: &panzk_zkvm::lair::continuation::Policy) -> Lair<MacKeyring, Fixed> {
+pub fn home(p: &panzk_zkvm::lair::continuation::Policy) -> Lair<Mldsa44Keyring, Fixed> {
     build(p.lair_id, p.executor, p.start)
 }
 
-fn build(id: u64, pk: [u8; 1312], era: u64) -> Lair<MacKeyring, Fixed> {
+fn build(id: u64, pk: [u8; 1312], era: u64) -> Lair<Mldsa44Keyring, Fixed> {
     let meta = MetaState {
         vk: table_digest(&[]),
         floor_spec: [0; 50],
@@ -42,7 +43,8 @@ fn build(id: u64, pk: [u8; 1312], era: u64) -> Lair<MacKeyring, Fixed> {
         1,
         pk,
         BushelHost::new(
-            MacKeyring::new(),
+            // No keys: the observer authenticates no caller.
+            Mldsa44Keyring::new(),
             Fixed,
             meta,
             AnchorView {

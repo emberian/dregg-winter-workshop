@@ -6,7 +6,9 @@ use alloc::collections::BTreeMap;
 
 use dregg_mldsa44::{MLDSA44_PK_LEN, mldsa44_verify};
 
-use crate::grant::{AuthGrant, Digest50, IdCommit, PrincipalGenesis, PrincipalId, digest50};
+use crate::grant::{AuthGrant, Digest50, IdCommit, PrincipalGenesis, PrincipalId};
+#[cfg(any(test, feature = "test-keyring"))]
+use crate::grant::digest50;
 use crate::verify::CallAuthenticator;
 
 /// The ML-DSA context string of every tag a [`Mldsa44Keyring`] checks.
@@ -66,14 +68,17 @@ impl CallAuthenticator for Mldsa44Keyring {
     }
 }
 
-/// A keyed-hash authenticator for lightweight in-memory unit tests: the verifier holds one
-/// symmetric key per principal, so its tags convince this verifier only. It accepts no folded
-/// proof.
+/// A keyed-hash authenticator for in-memory tests: the verifier holds one symmetric key per
+/// principal, so its tags convince this verifier only. It accepts no folded proof. It exists
+/// only in tests and under feature `test-keyring`, which only `[dev-dependencies]` enable: no
+/// deployment verifies with it.
+#[cfg(any(test, feature = "test-keyring"))]
 #[derive(Clone, Debug, Default)]
 pub struct MacKeyring {
     keys: BTreeMap<PrincipalId, [u8; 32]>,
 }
 
+#[cfg(any(test, feature = "test-keyring"))]
 impl MacKeyring {
     pub fn new() -> Self {
         Self::default()
@@ -90,6 +95,7 @@ impl MacKeyring {
     }
 }
 
+#[cfg(any(test, feature = "test-keyring"))]
 impl CallAuthenticator for MacKeyring {
     type Folded = core::convert::Infallible;
 

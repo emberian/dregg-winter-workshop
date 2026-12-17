@@ -13,6 +13,8 @@ default = ["std"]
 # (no allocator), for on-chain programs.
 alloc = ["dep:dsig-field", "dep:dregg-mldsa44"]
 std = ["alloc", "dsig-field/std"]
+# The symmetric `MacKeyring`, for tests. Only `[dev-dependencies]` enable it.
+test-keyring = ["alloc"]
 
 [dependencies]
 dsig-field = { workspace = true, optional = true }

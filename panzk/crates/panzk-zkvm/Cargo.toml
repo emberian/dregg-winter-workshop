@@ -45,7 +45,7 @@ panzk-zktls = { path = "../panzk-zktls", features = ["test-fixtures"] }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
 qsag-cred = { path = "../../../qsag/crates/qsag-cred" }
 # Enable deterministic fixed-seed ZK provers for integration tests only (never production builds).
-panzk-zkvm = { path = ".", default-features = false, features = ["deterministic-testing"] }
+panzk-zkvm = { path = ".", default-features = false, features = ["deterministic-testing", "test-keyring"] }
 
 [features]
 # Compiled Lean zkLean and zkHOL witness folds. Native hosts with the pinned Lean toolchain.
@@ -76,3 +76,6 @@ comparison-params = ["dsig-binfield/comparison-params"]
 # Opt-in reproducible fixed-seed ZK proving entry points (`*_with_fixed_seed_for_testing`) for
 # tests and deterministic benchmarks ONLY. Never enable in production!
 deterministic-testing = []
+# The symmetric `MacKeyring` authenticator (`bushel_host::MacKeyring`), for tests and examples
+# ONLY: enabled by `[dev-dependencies]`, never by a deployment.
+test-keyring = ["full", "dregg-authmesh/test-keyring"]

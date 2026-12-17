@@ -357,7 +357,7 @@ impl Traffic {
 fn buy(
     worker: &mut Worker,
     client: &mut InferenceMeter,
-    policy: &mut InferencePolicy<'_, panzk_zkvm::bushel_host::MacKeyring, observer::Fixed>,
+    policy: &mut InferencePolicy<'_, panzk_zkvm::spined::Mldsa44Keyring, observer::Fixed>,
     evidence: &mut Evidence,
     retry: Option<&Donor>,
 ) -> Result<(InferenceCall, Traffic)> {
@@ -609,7 +609,7 @@ fn resume_transfer<'a>(
     source: InferenceMeter<'a>,
     mut target: InferenceMeter<'a>,
     last: &InferenceCall,
-    policy: &InferencePolicy<'_, panzk_zkvm::bushel_host::MacKeyring, observer::Fixed>,
+    policy: &InferencePolicy<'_, panzk_zkvm::spined::Mldsa44Keyring, observer::Fixed>,
     model: &'a StapledReplayModel<'a>,
     dir: &Path,
     scope: [u8; 32],
@@ -760,12 +760,12 @@ fn resume_transfer<'a>(
     Ok((target, packet, pin))
 }
 
-type Policy<'a> = InferencePolicy<'a, panzk_zkvm::bushel_host::MacKeyring, observer::Fixed>;
+type Policy<'a> = InferencePolicy<'a, panzk_zkvm::spined::Mldsa44Keyring, observer::Fixed>;
 
 struct Controller {
     portal: AnchorPortalHost,
     registry: MembraneRegistry,
-    lair: panzk_zkvm::lair::Lair<panzk_zkvm::bushel_host::MacKeyring, observer::Fixed>,
+    lair: panzk_zkvm::lair::Lair<panzk_zkvm::spined::Mldsa44Keyring, observer::Fixed>,
 }
 impl Controller {
     fn new() -> Result<Self> {

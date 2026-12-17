@@ -77,7 +77,9 @@ pub use grant::{
     host_bound_message, link_message, rule_message, words_bytes,
 };
 #[cfg(feature = "alloc")]
-pub use keyring::{MLDSA44_AUTH_CONTEXT, MacKeyring, Mldsa44Keyring};
+pub use keyring::{MLDSA44_AUTH_CONTEXT, Mldsa44Keyring};
+#[cfg(any(test, feature = "test-keyring"))]
+pub use keyring::MacKeyring;
 #[cfg(feature = "alloc")]
 pub use record::{signed_action, GrantRecord, MAX_CAVEATS, MAX_LINKS, PrincipalPin, RECORD_MAGIC, RecordError};
 #[cfg(feature = "alloc")]
