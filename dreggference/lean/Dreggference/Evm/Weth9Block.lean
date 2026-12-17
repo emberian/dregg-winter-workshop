@@ -11,19 +11,19 @@ account: the balances between transfers are words of the witness, never of a tri
 is the statement of that rewriting, apart from any circuit: what such a proof establishes, in
 the terms of the per-transaction statement.
 
-* `TxAt AU r r' call` is the per-transaction statement without gas: `Weth9Tx.TxRoot` as it was
-  before its gas word, with the two state roots as bytes and the sixteen call words (call value,
-  caller, amount, recipient) apart, and the run's exceptional halt still a case. `Weth9Tx.TxRoot`
-  now also states the gas the call uses (`Weth9Gas.transfer_of_gas`); the block circuit proves
-  this gas-free form.
+* `TxAt AU r r' call` is `Weth9Tx.TxRoot` with the two state roots as bytes and the twenty
+  call words apart (`txRoot_iff`): the sixteen words of the call value, caller, amount and
+  recipient, then the four of the gas the call starts with (`pubNat call 4`). It states the gas
+  the call uses: the run returns `1` with exactly `transferGas` less gas and the refund counter
+  it found, for calls under priced rules with net-metered `SSTORE`, not static, whose token
+  storage is as at the transaction's start with none of its slots warm.
 * `Chain AU r calls r'`: state roots exist between `r` and `r'`, one per call, each link a
-  `TxAt`. A receipt of the recursive cycle over transfers proved one per step
-  (`Weth9Cycle.transfers`) states each link as `Weth9Tx.TxRoot`: with its gas, for calls with the
-  frame facts that statement names.
+  `TxAt`. This is what a receipt of the recursive cycle over transfers proved one per step
+  (`Weth9Cycle.transfers`) states.
 * A block is `slots` (the distinct storage slots it touches, each with its word before the
-  block and after) and `steps` (each transfer: which two slots, its call words, the two words it
-  writes). `StepsRun`: each step's execution relation (`Runs`, the conclusion of
-  `Weth9.transfer_of`) holds on the words the steps before it left. `Writes`: one storage write
+  block and after) and `steps` (each transfer: which two slots, its call and gas words, the two
+  words it writes). `StepsRun`: each step's execution relation (`Runs`, the conclusion of
+  `Weth9.transfer_of_gas` for one step) holds on the words the steps before it left. `Writes`: one storage write
   per slot from its first word to its last, in order, between storage roots. `AcctAt`: one
   update of the token's account between the two state roots.
 * `chain_of_block`: those facts give a `Chain` from the block's first state root to its last,
@@ -47,14 +47,19 @@ def TxAt (AU : AcctUpdate) (r r' : Raw) (call : List (BitVec 64)) : Prop :=
       ∀ ST : Node, CanonRoot 64 ST → Vals ST → rootOf ST = S0 →
       ∀ ctx : CallContext, ctx.code = code → ∀ args : Bytes, args.length = 64 →
         ctx.calldata = [0xa9, 0x05, 0x9c, 0xbb] ++ args →
+      Priced ctx.block.rules → ctx.block.rules.sstore.netMetering = true →
+        ctx.block.rules.sstore.stipendSentry = true → ctx.isStatic = false →
       ∀ s : Frame.State, s.machine.stack = [] → s.machine.memory = .empty →
       StorageOf ST (storeOf ctx s) →
+      (∀ k, origOf ctx s k = storeOf ctx s k) → (∀ k, (gaugeOf ctx s).warm k = false) →
+      s.machine.gasLeft = pubNat call 4 →
       pubNat call 0 = ctx.value.toNat → pubNat call 1 = ctx.caller.toU256.toNat →
       pubNat call 2 = (Bytes.toU256 (ctx.calldata.sliceD 36 32 0)).toNat →
       pubNat call 3 = (Bytes.toU256 (ctx.calldata.sliceD 4 32 0)).toNat →
-      Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
         ∃ e' ka a kb b, Res.of (Frame.run ⟨0, ctx, s⟩) = .finished (Nat.toU256 1).toBytes e' ∧
           storeOf ctx e' = applyPairs [(ka, a), (kb, b)] (storeOf ctx s) ∧
+          e'.machine.gasLeft = pubNat call 4 - transferGas ∧
+          e'.substate.refund = s.substate.refund ∧
           ∀ ST' : Node, CanonRoot 64 ST' →
             (∀ k, k.length = 64 → ST'.get k =
               readAfter [(slotKey ka.toNat, a.toNat), (slotKey kb.toNat, b.toNat)] ST.get k) →
@@ -62,6 +67,17 @@ def TxAt (AU : AcctUpdate) (r r' : Raw) (call : List (BitVec 64)) : Prop :=
             (∀ k, k.length = 64 → T'.get k =
               if k = AU.key then some (some (acctRLP AU.acct (rootOf ST'))) else T.get k) →
           rootOf T' = r'
+
+theorem pubNat_drop8 (vs : List (BitVec 64)) (j : Nat) : pubNat (vs.drop 8) j = pubNat vs (j + 2) := by
+  unfold pubNat
+  rw [List.drop_drop]
+  congr 3
+  omega
+
+theorem txRoot_iff (AU : AcctUpdate) (pubIo : List (BitVec 64)) :
+    TxRoot AU pubIo ↔ TxAt AU (pubBytes pubIo 0) (pubBytes pubIo 1) (pubIo.drop 8) := by
+  unfold TxRoot TxAt
+  simp only [pubNat_drop8]
 
 /-- State roots exist between `r` and `r'`, one per call, each link a transfer. -/
 inductive Chain (AU : AcctUpdate) : Raw → List (List (BitVec 64)) → Raw → Prop
@@ -78,7 +94,7 @@ structure Slot where
   deriving Inhabited
 
 /-- One transfer of a block: the indices of the two slots it reads and writes, its sixteen call
-words, and the two words it writes. -/
+words and four gas words, and the two words it writes. -/
 structure Step where
   a : Nat
   b : Nat
@@ -96,21 +112,29 @@ def after (cur : Nat → Nat) : List Step → Nat → Nat
   | t :: ts => after (t.apply cur) ts
 
 /-- What the transfer path's rows establish for one step (the conclusion of
-`Weth9.transfer_of`): every frame running the deployed WETH9 bytes on `transfer` call data with
-these call words, over storage holding `inA` and `inB` at the two slots, halts exceptionally or
-returns `1` having written `outA` and `outB` there. -/
+`Weth9.transfer_of_gas`): every frame running the deployed WETH9 bytes on `transfer` call data
+with these call words, under priced rules with net-metered `SSTORE` and the stipend sentry, not
+static, with gas `pubNat call 4`, over storage holding `inA` and `inB` at the two slots, both
+unchanged since the transaction started and neither warm, returns `1` having written `outA` and
+`outB` there, with exactly `transferGas` less gas and the refund counter it found. -/
 def Runs (slotA slotB inA inB outA outB : Nat) (call : List (BitVec 64)) : Prop :=
   ∀ ctx : CallContext, ctx.code = code → ∀ args : Bytes, args.length = 64 →
     ctx.calldata = [0xa9, 0x05, 0x9c, 0xbb] ++ args →
+  Priced ctx.block.rules → ctx.block.rules.sstore.netMetering = true →
+    ctx.block.rules.sstore.stipendSentry = true → ctx.isStatic = false →
   ∀ s : Frame.State, s.machine.stack = [] → s.machine.memory = .empty →
   pubNat call 0 = ctx.value.toNat → pubNat call 1 = ctx.caller.toU256.toNat →
   pubNat call 2 = (Bytes.toU256 (ctx.calldata.sliceD 36 32 0)).toNat →
   pubNat call 3 = (Bytes.toU256 (ctx.calldata.sliceD 4 32 0)).toNat →
+  s.machine.gasLeft = pubNat call 4 →
   (storeOf ctx s (Nat.toU256 slotA)).toNat = inA → (storeOf ctx s (Nat.toU256 slotB)).toNat = inB →
-  Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
-    ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .finished (Nat.toU256 1).toBytes e' ∧
-      storeOf ctx e' = applyPairs [(Nat.toU256 slotA, Nat.toU256 outA), (Nat.toU256 slotB, Nat.toU256 outB)]
-        (storeOf ctx s)
+  origOf ctx s (Nat.toU256 slotA) = storeOf ctx s (Nat.toU256 slotA) →
+  origOf ctx s (Nat.toU256 slotB) = storeOf ctx s (Nat.toU256 slotB) →
+  (gaugeOf ctx s).warm (Nat.toU256 slotA) = false → (gaugeOf ctx s).warm (Nat.toU256 slotB) = false →
+  ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .finished (Nat.toU256 1).toBytes e' ∧
+    storeOf ctx e' = applyPairs [(Nat.toU256 slotA, Nat.toU256 outA), (Nat.toU256 slotB, Nat.toU256 outB)]
+      (storeOf ctx s) ∧
+    e'.machine.gasLeft = pubNat call 4 - transferGas ∧ e'.substate.refund = s.substate.refund
 
 /-- The storage slot of slot index `j`. -/
 def slotAt (slots : List Slot) (j : Nat) : Nat := (slots.getD j default).slot
@@ -422,16 +446,17 @@ theorem chain_from (AU : AcctUpdate) (hAk : AU.key.length = 64) (hAn : Nibs AU.k
       rcases eq_of_root hTT hTTv hT hTv hTr with hc | rfl
       · exact .inl hc
       refine .inr ⟨rootOf X, by rw [hTg AU.key hAk, ite_eq_left rfl],
-        fun ST hST hSTv hSTr ctx hcode args hargs hcd s hs hm hstore hv hc hw ht => ?_⟩
+        fun ST hST hSTv hSTr ctx hcode args hargs hcd hpr hnet hsen hstat s hs hm hstore horig hcold hG
+          hv hc hw ht => ?_⟩
       rcases eq_of_root hST hSTv hX hXv hSTr with hc' | rfl
       · exact absurd hc' hcol
       have hra : (storeOf ctx s (Nat.toU256 (slotAt slots t.a))).toNat = cur t.a :=
         read_of_cell hstore _ (hcur _ ha) (by rw [U256.toNat_toU256_of_lt hka]; exact hXk _ ha)
       have hrb : (storeOf ctx s (Nat.toU256 (slotAt slots t.b))).toNat = cur t.b :=
         read_of_cell hstore _ (hcur _ hb) (by rw [U256.toNat_toU256_of_lt hkb]; exact hXk _ hb)
-      rcases hruns ctx hcode args hargs hcd s hs hm hv hc hw ht hra hrb with h | ⟨e', hrun, hst⟩
-      · exact .inl h
-      refine .inr ⟨e', _, _, _, _, hrun, hst, fun ST' hST' hST'g T' hT'c hT'g => ?_⟩
+      obtain ⟨e', hrun, hst, hgas, hrefund⟩ := hruns ctx hcode args hargs hcd hpr hnet hsen hstat s hs hm
+        hv hc hw ht hG hra hrb (horig _) (horig _) (hcold _) (hcold _)
+      refine ⟨e', _, _, _, _, hrun, hst, hgas, hrefund, fun ST' hST' hST'g T' hT'c hT'g => ?_⟩
       rw [U256.toNat_toU256_of_lt hka, U256.toNat_toU256_of_lt hoa, U256.toNat_toU256_of_lt hkb,
         U256.toNat_toU256_of_lt hob] at hST'g
       have e1 : ST' = X2 := canonRoot_unique hST' hX2 fun k hk => (hST'g k hk).trans (hX2g k hk).symm
@@ -478,8 +503,7 @@ words.
 Who discharges the hypotheses: `hAk`, `hAn` are `decide` on the account update's shape;
 `hslot`, `hdist`, `hne`, `hrun`, `hlast`, `hw` and `ha` are what the block circuit's rows
 establish (bounds and distinct keys of the opened slots, the execution relations of the
-transfer paths, the storage writes and the account update). The proof does not use `hS`:
-every storage root it passes through is a Keccak-256 digest. -/
+transfer paths, the storage writes and the account update). -/
 theorem chain_of_block (AU : AcctUpdate) (hAk : AU.key.length = 64) (hAn : Nibs AU.key)
     (slots : List Slot) (steps : List Step) (r r' S S' : Raw)
     (hslot : ∀ s ∈ slots, s.slot < 2 ^ 256 ∧ s.first < 2 ^ 256 ∧ s.last < 2 ^ 256)
@@ -488,7 +512,6 @@ theorem chain_of_block (AU : AcctUpdate) (hAk : AU.key.length = 64) (hAn : Nibs 
     (hrun : StepsRun slots (fun j => (slots.getD j default).first) steps)
     (hlast : ∀ j, j < slots.length →
       after (fun j => (slots.getD j default).first) steps j = (slots.getD j default).last)
-    (hS : S.length = 32)
     (hw : Writes S slots S') (ha : AcctAt AU r r' S S') :
     Chain AU r (steps.map (·.call)) r' := by
   have hcalls : steps.map (·.call) ≠ [] := by simpa using hne
@@ -501,7 +524,7 @@ theorem chain_of_block (AU : AcctUpdate) (hAk : AU.key.length = 64) (hAn : Nibs 
     refine chain_all hcalls fun _ _ T hT hTv hTr => ?_
     rcases ha T hT hTv hTr with hc | ⟨hg, _⟩
     · exact .inl hc
-    exact .inr ⟨S, hg, fun ST hST hSTv hSTr _ _ _ _ _ _ _ _ hstore =>
+    exact .inr ⟨S, hg, fun ST hST hSTv hSTr _ _ _ _ _ _ _ _ _ _ _ _ hstore =>
       absurd ⟨T, ST, _, hT, hTv, hTr, hST, hSTv, hSTr, hstore⟩ hex⟩
   obtain ⟨T0, ST0, st0, hT0, hT0v, hT0r, hST0, hST0v, hST0r, hst0⟩ := hex
   rcases ha T0 hT0 hT0v hT0r with hc | ⟨hT0g, hAend⟩
