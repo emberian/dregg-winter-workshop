@@ -47,18 +47,23 @@
 //!    of `1 + b_k[x, i] (Abar_k[x] + 1)` with the row weights squared `j` times (Lean
 //!    `twisted_leaf_column`). The verifier squares the public `sHat_c`; the squarings of `q_c`
 //!    are a linear form in the mask bits (`masked_twist`), whose batched value the prover sends.
-//!    One degree-3 sum-check over rows, batched over the columns by `eq(gamma, c)`, ends in
-//!    `Abar_k~(r2)` for every product and the per-bit `b_k~(i, r2)`.
-//! 5. **Base forest and linear tree.** The roots `Abar_k~(r2)`, combined at a random tree point
-//!    `mu`, are one claim on a forest of `2^kappa` trees, reduced by one tree GKR from
-//!    `(r2, mu)`; the linear tree from `(r0, y0)`. The prover sends the per-bit evaluations of
-//!    every `a_k` and every `c_j` at the trees' row points; the verifier rebuilds the leaf claims
-//!    from them and the public constants.
-//! 6. **Gather.** The per-bit evaluations of all the runs, combined at one random bit and
-//!    word-slot point with a power of `eta` per run, are one sum over the segment's words of
-//!    `Omega[w] * bits~(theta, w)`, with `Omega[w]` the sum over the rows and slots that read
-//!    word `w` of the row weight. One degree-2 sum-check gives the claim on the segment. A second
-//!    one gives the mask's claim.
+//!    One degree-3 sum-check over rows, batched over the columns by `eq(gamma, c)`, ends at
+//!    `r2`; the prover sends `Abar_k~(r2)` and `B_k = sum_i W_(k,i)(r2) b_k~(i, r2)` for every
+//!    product, and the check is `sum_c W_c(r2) + sum_k (Abar_k~(r2) + 1) B_k`.
+//! 5. **Base forest and linear tree.** The roots `Abar_k~(r2)` (and one for the forest's
+//!    padding trees), combined at a random tree point `mu`, are one claim on a forest of
+//!    `2^kappa` trees, reduced by one tree GKR from `(r2, mu)`; the linear tree from
+//!    `(r0, y0)`. Each leaf claim plus one is a public linear form in the bits of the runs at the
+//!    tree's row point (`L_A` for the `a`, `L_C` for the linear runs), as `B_k` is in `b_k`.
+//! 6. **Bits.** `L_A + eta L_C + sum_k eta^(2 + k) B_k` is a sum over the six variables `j` of a
+//!    bit within its word of `sum_(R, u) w_(R,u)(j) S_(R,u)(j)`, `w` the batched public
+//!    coefficients of bit `64 u + j` of run `R` and `S` that bit's evaluation at the run's row
+//!    point. A degree-2 sum-check over `j` ends at `theta` with one weight `w~_(R,u)(theta)` per
+//!    word of every run: nothing is sent per bit.
+//! 7. **Gather.** That claim is one sum over the segment's words of
+//!    `Omega[w] * bits~(theta, w)`, with `Omega[w]` the sum over the rows and run words that read
+//!    word `w` of `w~_(R,u)(theta)` times the row weight. One degree-2 sum-check gives the claim
+//!    on the segment. A second one gives the mask's claim.
 //!
 //! The verifier takes one product of two sent values per tree layer and one per product term for
 //! the Frobenius step, and is otherwise linear in what the prover sent, so the coprocessor runs
@@ -70,12 +75,11 @@
 //! `n / 2^320` of the `r0`. A false claim survives a tree layer of `d` variables with
 //! probability at most `(3 d + 1) / 2^320`, the column batching `kb / 2^320` for a variable-base
 //! tree of depth `kb`, the Frobenius sum-check `3 n / 2^320`, the forest's batching
-//! `kappa / 2^320`, the bit point, the slot point and the gather's batching
-//! `(6 + slot variables + runs - 1) / 2^320`, the gather `2 m / 2^320` for `2^m` words, the mask
-//! reduction `(1 + 2 (kb + 9)) / 2^320`. Lean `Dsig.Spine.IntMulExponent.errorNumerator` is that
-//! sum for any shape, and `Dsig.Spine.IntMulSound` proves each step's bound
-//! (`errorNumerator_eq_steps`); the composition of the steps into one statement is not yet
-//! proved. The generator's order is `Dsig.Spine.IntMulOrder.generator_hasOrder`. The row's map to
+//! `kappa / 2^320`, the batching of the bit claims `(K + 1) / 2^320` for `K` products, the bit
+//! sum-check `12 / 2^320`, the gather `2 m / 2^320` for `2^m` words, the mask reduction
+//! `(1 + 2 (kb + 9)) / 2^320`. `Dsig.Spine.IntMulSound` proves each step's bound for the earlier
+//! form of steps 6 and 7 (per-bit values sent, batched at a bit and word-slot point); the bit
+//! sum-check and the composition of the steps into one statement are not yet proved. The generator's order is `Dsig.Spine.IntMulOrder.generator_hasOrder`. The row's map to
 //! words is bound into the transcript by its digest before the first challenge, and the shape by
 //! its widths and weights.
 
@@ -118,6 +122,8 @@ const LABEL_MASK_VAL: &[u8] = b"dsig-spine/intmul/mask/val";
 
 /// Bits of the exponent group's order `2^320 - 1`, and of a field element.
 const ORDER_BITS: usize = 320;
+/// Variables of a bit within its 64-bit word.
+const BIT_VARS: usize = 6;
 /// A mask slot holds one field element in `2^9` bits.
 const MASK_SLOT_VARS: usize = 9;
 /// Smallest piece of a slice kernel handed to a worker.
@@ -449,11 +455,6 @@ const fn tree_vars(bits: usize) -> usize {
     if k == 0 { 1 } else { k }
 }
 
-/// Variables of the word-slot index of a run of `words` words.
-const fn slot_vars(words: usize) -> usize {
-    words.next_power_of_two().trailing_zeros() as usize
-}
-
 impl MulShape {
     /// `64 x 64 -> 128`: one word times one word is two words.
     pub const WORD: Self = Self { a_bits: 64, b_bits: 64, c_bits: 128 };
@@ -718,8 +719,6 @@ struct Plan {
     ka: usize,
     /// Depth of the linear tree.
     kc: usize,
-    /// Challenges of the word-slot point shared by the runs.
-    zeta_vars: usize,
     row_words: usize,
 }
 
@@ -744,13 +743,11 @@ impl Plan {
             lins.push(LinPlan { run: run(l.bits), leaf });
             leaf += l.bits;
         }
-        let max_words = prods.iter().flat_map(|p| [p.a.words, p.b.words]).chain(lins.iter().map(|l| l.run.words)).max().unwrap_or(1);
         Self {
             kb: tree_vars(cols.len()),
             kappa: prods.len().next_power_of_two().trailing_zeros() as usize,
             ka: prods.iter().map(|p| tree_vars(p.a.bits)).max().unwrap_or(1),
             kc: tree_vars(leaf),
-            zeta_vars: slot_vars(max_words),
             row_words: off,
             prods,
             lins,
@@ -766,15 +763,6 @@ impl Plan {
     /// One more than the largest number of squarings of a column.
     fn twists(&self) -> usize {
         self.cols.iter().map(|c| c.twist + 1).max().unwrap_or(1)
-    }
-
-    /// Words of the `a` runs, of the `b` runs and of the linear runs.
-    fn side_words(&self) -> [usize; 3] {
-        let mut out = [0usize; 3];
-        for (run, side) in self.runs() {
-            out[side as usize] += run.words;
-        }
-        out
     }
 }
 
@@ -1196,22 +1184,22 @@ impl IntMulCo {
         )
     }
 
-    /// `Omega[w]`: the sum over the rows and slots that read word `w` of
-    /// `eta^run * eq_side[x] * eq(zeta, slot)`, for the row tables `eqs` of the three sides.
-    fn gather_weights(&self, eqs: [&[BinExt]; 3], zeta: &[BinExt], eta: BinExt, seg_word_count: usize) -> Vec<BinExt> {
+    /// `Omega[w]`: the sum over the rows `x` and the run words `(R, u)` that read word `w` of
+    /// `wb[(R, u)] eq_side(R)[x]`, for the row tables `eqs` of the three sides and the weights
+    /// `wb` of the runs' words in row order.
+    fn gather_weights(&self, eqs: [&[BinExt]; 3], wb: &[BinExt], seg_word_count: usize) -> Vec<BinExt> {
         let mut omega = vec![BinExt::ZERO; seg_word_count];
-        let mut coef = BinExt::ONE;
+        let mut b = 0usize;
         for (run, side) in self.plan.runs() {
             let eq = eqs[side as usize];
-            let z: Vec<BinExt> = eq_table(&zeta[..slot_vars(run.words)]).into_iter().map(|e| e * coef).collect();
-            for (u, &zu) in z.iter().enumerate().take(run.words) {
+            for u in 0..run.words {
                 let mut scaled = vec![BinExt::ZERO; self.rows()];
-                par::for_each_chunk_mut(&mut scaled, GRAIN, |at, part| scale_slice(zu, &eq[at..at + part.len()], part));
+                par::for_each_chunk_mut(&mut scaled, GRAIN, |at, part| scale_slice(wb[b], &eq[at..at + part.len()], part));
                 for (x, &v) in scaled.iter().enumerate() {
                     omega[self.word(x, run.off + u).expect("a row") as usize] ^= v;
                 }
+                b += 1;
             }
-            coef *= eta;
         }
         omega
     }
@@ -1220,7 +1208,7 @@ impl IntMulCo {
     /// names `w = base + x 2^s + t`, so `eq(rho_w, w) = eq(rho_lo, t) eq(rho_mid, x)
     /// eq(rho_hi, base >> (s + n))`, and with the row point split `(r_lo, r_hi)` as the row,
     /// `sum_x eq(r_lo, x) eq(rho_mid, x) = eq(r_lo, rho_mid)`: a sum over the template only.
-    fn gather_weight_at(&self, points: [&[BinExt]; 3], zeta: &[BinExt], eta: BinExt, rho_w: &[BinExt]) -> BinExt {
+    fn gather_weight_at(&self, points: [&[BinExt]; 3], wb: &[BinExt], rho_w: &[BinExt]) -> BinExt {
         if let Rows::Strided { template, base, stride_vars, inst_vars } = &self.rows {
             let (s, n, rw) = (*stride_vars, *inst_vars, self.plan.row_words);
             let (lo, rest) = rho_w.split_at(s);
@@ -1232,26 +1220,73 @@ impl IntMulCo {
             let side = points.map(|p| eq_eval(&p[..n], mid));
             let tmpl = points.map(|p| eq_table(&p[n..]));
             let mut acc = BinExt::ZERO;
-            let mut coef = BinExt::ONE;
+            let mut b = 0usize;
             for (run, sd) in self.plan.runs() {
-                let z = eq_table(&zeta[..slot_vars(run.words)]);
+                let wr = &wb[b..b + run.words];
+                b += run.words;
                 let mut sum = BinExt::ZERO;
                 for (p, row) in template.chunks_exact(rw).enumerate() {
                     let mut part = BinExt::ZERO;
-                    for (u, &zu) in z.iter().enumerate().take(run.words) {
-                        part ^= zu * eq_lo[row[run.off + u] as usize];
+                    for (u, &wu) in wr.iter().enumerate() {
+                        part ^= wu * eq_lo[row[run.off + u] as usize];
                     }
                     sum ^= tmpl[sd as usize][p] * part;
                 }
-                acc ^= coef * side[sd as usize] * sum;
-                coef *= eta;
+                acc ^= side[sd as usize] * sum;
             }
             return acc * at_hi;
         }
         let eq_w = eq_table(rho_w);
         let eqs = points.map(eq_table);
-        let omega = self.gather_weights([&eqs[0], &eqs[1], &eqs[2]], zeta, eta, eq_w.len());
+        let omega = self.gather_weights([&eqs[0], &eqs[1], &eqs[2]], wb, eq_w.len());
         dot_par(&omega, &eq_w)
+    }
+
+    /// `W_c(r2) = eq(gamma, c) eq(r1^(2^twist_c), r2)` for every column `c` of the variable-base
+    /// tree.
+    fn twist_weights(&self, r1: &[BinExt], r2: &[BinExt], eq_gamma: &[BinExt]) -> Vec<BinExt> {
+        let mut twisted = r1.to_vec();
+        let mut at_twist = Vec::with_capacity(self.plan.twists());
+        for _ in 0..self.plan.twists() {
+            at_twist.push(eq_eval(&twisted, r2));
+            for c in &mut twisted {
+                *c = c.square();
+            }
+        }
+        self.plan.cols.iter().enumerate().map(|(c, col)| eq_gamma[c] * at_twist[col.twist]).collect()
+    }
+
+    /// The batched coefficients of the runs' bits, run by run in row order, `64 words` each
+    /// (zero past a run's width): an `a_k` bit `s` has `eq(nu, k) eq(rho_a, s) (G_{k,s} + 1)`, a
+    /// linear run's bit `s` has `eta eq(rho_c, leaf_j + s) (H_{j,s} + 1)`, and bit `i` of `b_k`
+    /// has `eta^(2 + k) W_(k,i)(r2)`. Their sum against the runs' per-bit evaluations is
+    /// `L_A + eta L_C + sum_k eta^(2 + k) B_k`.
+    fn bit_coefs(&self, eq_nu: &[BinExt], eq_rho_a: &[BinExt], w_cols: &[BinExt], eq_rho_c: &[BinExt], eta: BinExt) -> Vec<Vec<BinExt>> {
+        let pl = &self.plan;
+        let (base_consts, lin_consts) = (self.base_consts(), self.lin_consts());
+        let mut out = Vec::with_capacity(2 * pl.prods.len() + pl.lins.len());
+        let mut eta_b = eta * eta;
+        for (k, p) in pl.prods.iter().enumerate() {
+            let mut a = vec![BinExt::ZERO; 64 * p.a.words];
+            for (s, &g) in base_consts[k].iter().enumerate() {
+                a[s] = eq_nu[k] * eq_rho_a[s] * (g ^ BinExt::ONE);
+            }
+            let mut b = vec![BinExt::ZERO; 64 * p.b.words];
+            for (i, slot) in b.iter_mut().enumerate().take(p.b.bits) {
+                *slot = eta_b * w_cols[p.col + i];
+            }
+            eta_b *= eta;
+            out.push(a);
+            out.push(b);
+        }
+        for (l, consts) in pl.lins.iter().zip(&lin_consts) {
+            let mut c = vec![BinExt::ZERO; 64 * l.run.words];
+            for (s, &h) in consts.iter().enumerate() {
+                c[s] = eta * eq_rho_c[l.leaf + s] * (h ^ BinExt::ONE);
+            }
+            out.push(c);
+        }
+        out
     }
 }
 
@@ -1748,14 +1783,12 @@ pub struct IntMulProof {
     pub twist: Vec<[BinExt; 3]>,
     /// `Abar_k~(r2)` for every product `k`.
     pub base_evals: Vec<BinExt>,
-    /// `b_k~(s, r2)` for every bit `s` of the words of every `b_k`, in the order of the products.
-    pub b_bits: Vec<BinExt>,
+    /// `B_k = sum_i W_(k,i)(r2) b_k~(i, r2)` for every product `k`.
+    pub b_sums: Vec<BinExt>,
     pub base_gkr: GrandProductProof,
     pub prod_gkr: GrandProductProof,
-    /// `a_k~(s, r3)` for every bit `s` of the words of every `a_k`.
-    pub a_bits: Vec<BinExt>,
-    /// `c_j~(s, r4)` for every bit `s` of the words of every linear run.
-    pub c_bits: Vec<BinExt>,
+    /// The bit batching's rounds `[c0, c2]` over the six bit variables.
+    pub bit_rounds: Vec<[BinExt; 2]>,
     /// The gather's rounds `[c0, c2]`.
     pub gather: Vec<[BinExt; 2]>,
     /// The word segment's evaluation.
@@ -1831,16 +1864,12 @@ impl IntMulProof {
     /// if a tree's layers do not grow by one round each.
     pub fn padded_fields(&self) -> Option<usize> {
         let trees = gp_fields(&self.var_gkr)?.checked_add(gp_fields(&self.base_gkr)?)?.checked_add(gp_fields(&self.prod_gkr)?)?;
-        let lists = self
-            .base_evals
-            .len()
-            .checked_add(self.b_bits.len())?
-            .checked_add(self.a_bits.len())?
-            .checked_add(self.c_bits.len())?;
+        let lists = self.base_evals.len().checked_add(self.b_sums.len())?;
         let rounds = self
             .twist
             .len()
             .checked_mul(3)?
+            .checked_add(self.bit_rounds.len().checked_mul(2)?)?
             .checked_add(self.gather.len().checked_mul(2)?)?
             .checked_add(self.mask_rounds.len().checked_mul(2)?)?;
         // `root`, `twist_mask`, `seg_val`, `mask_val`.
@@ -1865,11 +1894,10 @@ impl IntMulProof {
         w.ext(self.twist_mask);
         write_rounds(&mut w, &self.twist);
         write_list(&mut w, &self.base_evals);
-        write_list(&mut w, &self.b_bits);
+        write_list(&mut w, &self.b_sums);
         write_gp(&mut w, &self.base_gkr);
         write_gp(&mut w, &self.prod_gkr);
-        write_list(&mut w, &self.a_bits);
-        write_list(&mut w, &self.c_bits);
+        write_rounds(&mut w, &self.bit_rounds);
         write_rounds(&mut w, &self.gather);
         w.ext(self.seg_val);
         write_rounds(&mut w, &self.mask_rounds);
@@ -1885,11 +1913,10 @@ impl IntMulProof {
         let twist_mask = r.ext()?;
         let twist = read_rounds(&mut r)?;
         let base_evals = read_list(&mut r)?;
-        let b_bits = read_list(&mut r)?;
+        let b_sums = read_list(&mut r)?;
         let base_gkr = read_gp(&mut r)?;
         let prod_gkr = read_gp(&mut r)?;
-        let a_bits = read_list(&mut r)?;
-        let c_bits = read_list(&mut r)?;
+        let bit_rounds = read_rounds(&mut r)?;
         let gather = read_rounds(&mut r)?;
         let seg_val = r.ext()?;
         let mask_rounds = read_rounds(&mut r)?;
@@ -1902,11 +1929,10 @@ impl IntMulProof {
             twist_mask,
             twist,
             base_evals,
-            b_bits,
+            b_sums,
             base_gkr,
             prod_gkr,
-            a_bits,
-            c_bits,
+            bit_rounds,
             gather,
             seg_val,
             mask_rounds,
@@ -1928,16 +1954,14 @@ impl Coprocessor for IntMulCo {
     fn hidden_shape(&self, layout: &Layout) -> HiddenShape {
         let pl = &self.plan;
         let (n, m) = (self.log_n, layout.segment(self.seg).vars - 6);
-        let [a_words, b_words, c_words] = pl.side_words();
         let sends = 1
             + tree_sends(n, pl.kb)
             + 1
             + 3 * n
-            + pl.prods.len()
-            + 64 * b_words
+            + 2 * pl.prods.len()
             + tree_sends(n + pl.kappa, pl.ka)
             + tree_sends(n, pl.kc)
-            + 64 * (a_words + c_words)
+            + 2 * BIT_VARS
             + 2 * m
             + 1
             + 2 * (pl.kb + MASK_SLOT_VARS)
@@ -2025,12 +2049,15 @@ impl Coprocessor for IntMulCo {
         let (twist, r2, abar_r2) = self.prove_twist(&bw, &eq_r1, &eq_gamma, &a_root, tx);
         drop(eq_r1);
         let eq_r2 = eq_table(&r2);
+        let w_cols = self.twist_weights(&pv[..n], &r2, &eq_gamma);
+        let b_evals: Vec<Vec<BinExt>> = bw.iter().map(|b| self.column_evals(b, &eq_r2)).collect();
+        // `B_k = sum_i W_(k,i)(r2) b_k~(i, r2)`.
+        let b_sums: Vec<BinExt> =
+            pl.prods.iter().zip(&b_evals).map(|(p, e)| dot(&w_cols[p.col..p.col + p.b.bits], &e[..p.b.bits])).collect();
         let mut finals = abar_r2.clone();
-        for b in &bw {
-            finals.extend(self.column_evals(b, &eq_r2));
-        }
+        finals.extend_from_slice(&b_sums);
         let sent = tx.send(LABEL_TWIST_FINALS, &finals);
-        let (base_evals, b_bits) = (sent[..abar_r2.len()].to_vec(), sent[abar_r2.len()..].to_vec());
+        let (base_evals, b_sums) = (sent[..abar_r2.len()].to_vec(), sent[abar_r2.len()..].to_vec());
         crate::slab::trace("intmul frobenius step", span, format_args!(""));
 
         // 4. Base forest and linear tree.
@@ -2049,33 +2076,52 @@ impl Coprocessor for IntMulCo {
         drop(c_levels);
         let eq_r3 = eq_table(&pa[..n]);
         let eq_r4 = eq_table(&pc[..n]);
-        let mut evals = Vec::new();
-        for a in &aw {
-            evals.extend(self.column_evals(a, &eq_r3));
-        }
-        let a_count = evals.len();
-        for c in &cw {
-            evals.extend(self.column_evals(c, &eq_r4));
-        }
-        let sent = tx.send(LABEL_BITS, &evals);
-        let (a_bits, c_bits) = (sent[..a_count].to_vec(), sent[a_count..].to_vec());
+        let a_evals: Vec<Vec<BinExt>> = aw.iter().map(|a| self.column_evals(a, &eq_r3)).collect();
+        let c_evals: Vec<Vec<BinExt>> = cw.iter().map(|c| self.column_evals(c, &eq_r4)).collect();
         crate::slab::trace("intmul fixed-base trees", span, format_args!(""));
 
-        // 5. Gather onto the word segment.
+        // 5. Bit batching: `L_A + eta L_C + sum_k eta^(2 + k) B_k` is a sum over the six bit
+        // variables of the batched coefficients against the runs' per-bit evaluations.
         let span = crate::slab::Span::now();
-        let theta = tx.draw_challenges(6);
-        let zeta = tx.draw_challenges(pl.zeta_vars);
         let eta = tx.draw_challenge();
+        let coefs = self.bit_coefs(
+            &eq_table(&pa[n..n + kappa]),
+            &eq_table(&slot_point(&pa, n + kappa)),
+            &w_cols,
+            &eq_table(&slot_point(&pc, n)),
+            eta,
+        );
+        let mut evals_by_run = Vec::with_capacity(coefs.len());
+        for (a, b) in a_evals.iter().zip(&b_evals) {
+            evals_by_run.push(a);
+            evals_by_run.push(b);
+        }
+        evals_by_run.extend(&c_evals);
+        let mut wv: Vec<BinExt> = coefs.concat();
+        let mut ev: Vec<BinExt> = evals_by_run.iter().flat_map(|e| e.iter().copied()).collect();
+        debug_assert_eq!(wv.len(), ev.len());
+        let mut bit_rounds = Vec::with_capacity(BIT_VARS);
+        let mut theta = Vec::with_capacity(BIT_VARS);
+        for _ in 0..BIT_VARS {
+            bit_rounds.push(tx.send_pair(LABEL_BITS, c02_par(&wv, &ev)));
+            let r = tx.draw_challenge();
+            theta.push(r);
+            wv = fold_par(&wv, r);
+            ev = fold_par(&ev, r);
+        }
+        // `wv[(R, u)] = w~_(R,u)(theta)`, one weight per word of every run.
+
+        // 6. Gather onto the word segment.
         let eq_theta: [BinExt; 64] = eq_table(&theta).try_into().expect("64 bit weights");
         let bit_map = WordBitMap::new(&eq_theta);
         let word_vals = par::map_range(seg_words.len(), 1 << 10, |w| bit_map.eval(seg_words[w]));
-        let omega = self.gather_weights([&eq_r3, &eq_r2, &eq_r4], &zeta, eta, seg_words.len());
+        let omega = self.gather_weights([&eq_r3, &eq_r2, &eq_r4], &wv, seg_words.len());
         let (gather, rho_w, seg_eval) = prove_quad(omega, word_vals, LABEL_GATHER, tx);
         let seg_point: Vec<BinExt> = theta.iter().chain(&rho_w).copied().collect();
         debug_assert_eq!(seg_eval, mle_eval_bits(seg_words, &seg_point));
         let seg_val = tx.send(LABEL_GATHER_VAL, &[seg_eval])[0];
 
-        // 6. Mask reduction.
+        // 7. Mask reduction.
         let eta_m = tx.draw_challenge();
         let w_mask = mask_weights(&pl.cols, kb, &eq_table(&rho_v), &eq_gamma, eta_m);
         let (mask_rounds, tau, mask_eval) = prove_quad_bits(w_mask, mask_words, LABEL_MASK, tx);
@@ -2095,11 +2141,10 @@ impl Coprocessor for IntMulCo {
                 twist_mask,
                 twist,
                 base_evals,
-                b_bits,
+                b_sums,
                 base_gkr,
                 prod_gkr,
-                a_bits,
-                c_bits,
+                bit_rounds,
                 gather,
                 seg_val,
                 mask_rounds,
@@ -2121,13 +2166,11 @@ impl Coprocessor for IntMulCo {
         let (n, m) = (self.log_n, layout.segment(self.seg).vars - 6);
         let (ka, kb, kc, kappa) = (pl.ka, pl.kb, pl.kc, pl.kappa);
         let lb = pl.cols.len();
-        let [a_words, b_words, c_words] = pl.side_words();
         if proof.columns.len() != lb
             || proof.twist.len() != n
             || proof.base_evals.len() != pl.prods.len()
-            || proof.b_bits.len() != 64 * b_words
-            || proof.a_bits.len() != 64 * a_words
-            || proof.c_bits.len() != 64 * c_words
+            || proof.b_sums.len() != pl.prods.len()
+            || proof.bit_rounds.len() != BIT_VARS
             || proof.gather.len() != m
             || proof.mask_rounds.len() != kb + MASK_SLOT_VARS
         {
@@ -2164,42 +2207,22 @@ impl Coprocessor for IntMulCo {
             r2.push(r);
         }
         let mut finals = proof.base_evals.clone();
-        finals.extend_from_slice(&proof.b_bits);
+        finals.extend_from_slice(&proof.b_sums);
         let finals = a.recv(t, LABEL_TWIST_FINALS, &finals);
-        let (base_evals, b_evals) = finals.split_at(pl.prods.len());
-        // `W_c(r2) = eq(gamma, c) eq(r1^(2^twist_c), r2)`.
-        let mut twisted = r1.to_vec();
-        let mut at_twist = Vec::with_capacity(pl.twists());
-        for _ in 0..pl.twists() {
-            at_twist.push(eq_eval(&twisted, &r2));
-            for c in &mut twisted {
-                *c = c.square();
-            }
-        }
-        // The per-bit evaluations of `b_k` start at `b_off[k]`.
-        let mut b_off = Vec::with_capacity(pl.prods.len());
-        let mut at = 0usize;
-        for p in &pl.prods {
-            b_off.push(at);
-            at += 64 * p.b.words;
-        }
-        let mut weight_sum = BinExt::ZERO;
-        let mut weighted: Vec<A::V> = pl.prods.iter().map(|_| A::V::from(BinExt::ZERO)).collect();
-        for (c, col) in pl.cols.iter().enumerate() {
-            let w_c = eq_gamma[c] * at_twist[col.twist];
-            weight_sum ^= w_c;
-            weighted[col.prod] = weighted[col.prod].clone() + b_evals[b_off[col.prod] + col.bit].clone() * w_c;
-        }
+        let (base_evals, b_sums) = finals.split_at(pl.prods.len());
+        // `claim = sum_c W_c(r2) + sum_k (Abar_k~(r2) + 1) B_k`.
+        let w_cols = self.twist_weights(r1, &r2, &eq_gamma);
+        let weight_sum = w_cols.iter().fold(BinExt::ZERO, |acc, &w| acc ^ w);
         let mut twist_check = claim + A::V::from(weight_sum);
-        for (bits, base) in weighted.into_iter().zip(base_evals) {
-            twist_check = twist_check + a.mul(bits, base.clone() + one());
+        for (b_sum, base) in b_sums.iter().zip(base_evals) {
+            twist_check = twist_check + a.mul(b_sum.clone(), base.clone() + one());
         }
         if !a.zero(twist_check) {
             return Err(IntMulError::Twist);
         }
 
-        // 4. Base forest and linear tree and their leaf claims:
-        // `leaf + 1 = sum over the leaves of eq(leaf point, leaf) (const + 1) bit~`.
+        // 4. Base forest and linear tree. Their leaf claims are
+        // `L + 1 = sum over the leaves of eq(leaf point, leaf) (const + 1) bit~`, linear in bits.
         let mu = t.challenge_exts(kappa);
         // The forest's trees past the last product have only ones as leaves: root one.
         let eq_mu = eq_table(&mu);
@@ -2211,63 +2234,38 @@ impl Coprocessor for IntMulCo {
             .ok_or(IntMulError::BaseGkr)?;
         let (pc, sc) = verify_tree(a, kc, r0, y0, &proof.prod_gkr, LABEL_PROD_ROUND, LABEL_PROD_CHILDREN, t)
             .ok_or(IntMulError::ProdGkr)?;
-        let mut bits = proof.a_bits.clone();
-        bits.extend_from_slice(&proof.c_bits);
-        let bits = a.recv(t, LABEL_BITS, &bits);
-        let (a_evals, c_evals) = bits.split_at(64 * a_words);
-        let eq_nu = eq_table(&pa[n..n + kappa]);
-        let eq_rho_a = eq_table(&slot_point(&pa, n + kappa));
-        let mut acc = sa + one();
-        let mut at = 0usize;
-        for ((p, consts), &nu) in pl.prods.iter().zip(self.base_consts()).zip(&eq_nu) {
-            for (s, &g) in consts.iter().enumerate() {
-                acc = acc + a_evals[at + s].clone() * (nu * eq_rho_a[s] * (g ^ BinExt::ONE));
-            }
-            at += 64 * p.a.words;
-        }
-        if !a.zero(acc) {
-            return Err(IntMulError::BaseGkr);
-        }
-        let eq_rho_c = eq_table(&slot_point(&pc, n));
-        let mut acc = sc + one();
-        let mut at = 0usize;
-        for (l, consts) in pl.lins.iter().zip(self.lin_consts()) {
-            for (s, &g) in consts.iter().enumerate() {
-                acc = acc + c_evals[at + s].clone() * (eq_rho_c[l.leaf + s] * (g ^ BinExt::ONE));
-            }
-            at += 64 * l.run.words;
-        }
-        if !a.zero(acc) {
-            return Err(IntMulError::ProdGkr);
-        }
 
-        // 5. Gather: every run's per-bit evaluations at one bit and word-slot point.
-        let theta = t.challenge_exts(6);
-        let zeta = t.challenge_exts(pl.zeta_vars);
+        // 5. Bit batching: `T = L_A + eta L_C + sum_k eta^(2 + k) B_k`, reduced over the six bit
+        // variables to the runs' words at `theta`.
         let eta = t.challenge_ext();
-        let eq_theta = eq_table(&theta);
-        let mut target = A::V::from(BinExt::ZERO);
-        let mut coef = BinExt::ONE;
-        let mut at = [0usize; 3];
-        for (run, side) in pl.runs() {
-            let evals = [a_evals, b_evals, c_evals][side as usize];
-            let from = &mut at[side as usize];
-            let eq_slot = eq_table(&zeta[..slot_vars(run.words)]);
-            for (s, e) in evals[*from..*from + 64 * run.words].iter().enumerate() {
-                target = target + e.clone() * (coef * eq_slot[s / 64] * eq_theta[s % 64]);
-            }
-            *from += 64 * run.words;
-            coef *= eta;
+        let mut target = sa + one() + (sc + one()) * eta;
+        let mut eta_b = eta * eta;
+        for b_sum in b_sums {
+            target = target + b_sum.clone() * eta_b;
+            eta_b *= eta;
         }
+        let (theta, f_bits) =
+            hidden::verify_quad_rounds(a, t, LABEL_BITS, target, &proof.bit_rounds, BIT_VARS).ok_or(IntMulError::ProofShape)?;
+        let coefs = self.bit_coefs(
+            &eq_table(&pa[n..n + kappa]),
+            &eq_table(&slot_point(&pa, n + kappa)),
+            &w_cols,
+            &eq_table(&slot_point(&pc, n)),
+            eta,
+        );
+        let eq_theta = eq_table(&theta);
+        let wb: Vec<BinExt> = coefs.iter().flat_map(|c| c.chunks_exact(64).map(|w| dot(w, &eq_theta))).collect();
+
+        // 6. Gather.
         let (rho_w, f_gather) =
-            hidden::verify_quad_rounds(a, t, LABEL_GATHER, target, &proof.gather, m).ok_or(IntMulError::ProofShape)?;
+            hidden::verify_quad_rounds(a, t, LABEL_GATHER, f_bits, &proof.gather, m).ok_or(IntMulError::ProofShape)?;
         let seg_val = a.recv(t, LABEL_GATHER_VAL, &[proof.seg_val]).pop().expect("one value");
-        let omega_at = self.gather_weight_at([&pa[..n], &r2, &pc[..n]], &zeta, eta, &rho_w);
+        let omega_at = self.gather_weight_at([&pa[..n], &r2, &pc[..n]], &wb, &rho_w);
         if !a.zero(f_gather + seg_val.clone() * omega_at) {
             return Err(IntMulError::Gather);
         }
 
-        // 6. Mask reduction: `interp + eta q_gamma` is the mask bits against `mask_weights`.
+        // 7. Mask reduction: `interp + eta q_gamma` is the mask bits against `mask_weights`.
         let eta_m = t.challenge_ext();
         let (tau, f_mask) =
             hidden::verify_quad_rounds(a, t, LABEL_MASK, interp + q_gamma * eta_m, &proof.mask_rounds, kb + MASK_SLOT_VARS)
@@ -2491,11 +2489,11 @@ mod tests {
             ("twist mask", Box::new(move |p| p.twist_mask ^= one)),
             ("twist round", Box::new(move |p| p.twist[0][2] ^= one)),
             ("base eval", Box::new(move |p| p.base_evals[0] ^= one)),
-            ("b bit", Box::new(move |p| p.b_bits[63] ^= one)),
+            ("b sum", Box::new(move |p| p.b_sums[0] ^= one)),
             ("base children", Box::new(move |p| p.base_gkr.layers[2].children[1] ^= one)),
             ("prod round", Box::new(move |p| p.prod_gkr.layers[3].rounds[1][0] ^= one)),
-            ("a bit", Box::new(move |p| p.a_bits[0] ^= one)),
-            ("c bit", Box::new(move |p| p.c_bits[127] ^= one)),
+            ("bit round", Box::new(move |p| p.bit_rounds[0][1] ^= one)),
+            ("last bit round", Box::new(move |p| p.bit_rounds[5][0] ^= one)),
             ("gather round", Box::new(move |p| p.gather[0][0] ^= one)),
             ("seg val", Box::new(move |p| p.seg_val ^= one)),
             ("mask round", Box::new(move |p| p.mask_rounds[3][1] ^= one)),
@@ -2520,12 +2518,13 @@ mod tests {
             assert_eq!(proof.products().len(), hs.products);
 
             type HP = crate::hidden::HiddenProof<IntMulProof>;
-            let tampers: [(&str, &dyn Fn(&mut HP)); 8] = [
+            let tampers: [(&str, &dyn Fn(&mut HP)); 9] = [
                 ("root", &|p| p.tamper_for_test(|i, _, _, _| i.root ^= BinExt::ONE)),
                 ("var children", &|p| p.tamper_for_test(|i, _, _, _| i.var_gkr.layers[0].children[0] ^= BinExt::ONE)),
                 ("column", &|p| p.tamper_for_test(|i, _, _, _| i.columns[0] ^= BinExt::ONE)),
                 ("twist mask", &|p| p.tamper_for_test(|i, _, _, _| i.twist_mask ^= BinExt::ONE)),
-                ("b bit", &|p| p.tamper_for_test(|i, _, _, _| i.b_bits[1] ^= BinExt::ONE)),
+                ("b sum", &|p| p.tamper_for_test(|i, _, _, _| i.b_sums[0] ^= BinExt::ONE)),
+                ("bit round", &|p| p.tamper_for_test(|i, _, _, _| i.bit_rounds[2][0] ^= BinExt::ONE)),
                 ("seg val", &|p| p.tamper_for_test(|i, _, _, _| i.seg_val ^= BinExt::ONE)),
                 ("mask val", &|p| p.tamper_for_test(|i, _, _, _| i.mask_val ^= BinExt::ONE)),
                 ("opened product", &|p| p.tamper_for_test(|_, _, _, o| o[0] ^= BinExt::ONE)),
@@ -2774,20 +2773,30 @@ mod tests {
             let (layout, co, words) = strided_instance(count, base, 0x3c);
             let (proof, opening) = prove_plain(&layout, &co, &words).unwrap();
             verify_plain(&layout, &co, &proof, &opening).unwrap();
+            // In the hiding mode, and a changed gather round refused there.
+            {
+                use crate::hidden::harness::{self, Variant};
+                let hp = harness::run(&layout, &words, &co, Variant::default()).unwrap_or_else(|e| panic!("{count} at {base}: {e}"));
+                assert_eq!(hp.inner().padded_fields(), Some(co.hidden_shape(&layout).sends));
+                let err = harness::run_changed(&layout, &words, &co, Variant::default(), &|p: &mut crate::hidden::HiddenProof<IntMulProof>| {
+                    p.tamper_for_test(|i, _, _, _| i.gather[0][0] ^= BinExt::ONE)
+                })
+                .unwrap_err();
+                assert!(err.starts_with("finish: "), "{count} at {base}: {err}");
+            }
 
             // The closed form against the explicit sum over rows, at random points.
             let mut rng = XofRng::from_seed([count as u8; 32]);
             let mut ext = || BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
             let n = co.log_n;
             let points: Vec<Vec<BinExt>> = (0..3).map(|_| (0..n).map(|_| ext()).collect()).collect();
-            let zeta: Vec<BinExt> = (0..co.plan.zeta_vars).map(|_| ext()).collect();
-            let eta = ext();
+            let wb: Vec<BinExt> = (0..co.plan.row_words).map(|_| ext()).collect();
             let m = layout.segment(co.seg).vars - 6;
             let rho: Vec<BinExt> = (0..m).map(|_| ext()).collect();
             let eqs: Vec<Vec<BinExt>> = points.iter().map(|p| eq_table(p)).collect();
-            let omega = co.gather_weights([&eqs[0], &eqs[1], &eqs[2]], &zeta, eta, 1 << m);
+            let omega = co.gather_weights([&eqs[0], &eqs[1], &eqs[2]], &wb, 1 << m);
             let explicit = dot_par(&omega, &eq_table(&rho));
-            assert_eq!(co.gather_weight_at([&points[0], &points[1], &points[2]], &zeta, eta, &rho), explicit, "{count} at {base}");
+            assert_eq!(co.gather_weight_at([&points[0], &points[1], &points[2]], &wb, &rho), explicit, "{count} at {base}");
 
             let mut bad = words.clone();
             bad[layout.word_range(co.seg).start + base as usize + 8 * (count - 1) + 6] ^= 1 << 33;
