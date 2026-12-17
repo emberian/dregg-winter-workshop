@@ -88,7 +88,7 @@ theorem joined {a b c : Segment K D} (link : Join a b c)
     It is supplied by the caller for one run, one graph and its
     registrations: each vertex's verifier must enforce it outside that
     vertex's `bad` event. No theorem in the tree builds it for a deployed
-    graph; `CycleSound.checked_journal` passes it through as a premise. -/
+    graph. -/
 def Local (accept bad : Fin n → Prop) : Prop :=
   ∀ i, accept i → ¬bad i →
     (∀ p ∈ g.parents i, accept p ∧ g.height p < g.height i) ∧

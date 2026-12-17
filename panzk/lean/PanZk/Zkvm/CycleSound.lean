@@ -1,5 +1,4 @@
 import PanZk.Zkvm.LineFold
-import PanZk.Zkvm.TreeSound
 import PanZk.Zkvm.CycleCounter
 import PanZk.Zkvm.WordCompile
 
@@ -1274,28 +1273,5 @@ theorem checked_request (res : Residual R (fun _ _ _ _ => False) L H G k p e)
     · exact .inr (.inl ⟨s,es,st,exec,.inr ⟨same,leaf⟩⟩)
   · exact .inr (.inl ⟨s,es,st,exec,.inl clash⟩)
 
-open TreeSound DagPcdAndMegacircuit in
-/-- Compose with the conditional soundness of the application anchor.
-    Undischarged premises: `Residual`, `TreeSound.Local` for the anchor
-    graph, and `binding`, a hypothesis about the receiver's enrollment:
-    every start the registration admits under `a` is accepted at `root`. -/
-theorem checked_journal {K D : Type} {n : Nat}
-    (res : Residual R J L H G k p e) (ok : Decision k e a f κ count coins)
-    (g : Graph K D n) (lanes : K → Nat)
-    (hash : D → D → D) (legal : K → D → D → D → Prop)
-    {accept bad : Fin n → Prop} (tree : Local g (Edge hash legal) lanes accept bad)
-    (root : Fin n) (binding : ∀ s, e.start a s → accept root)
-    (key : K) (s : Frontier D) (xs : List (Request D))
-    (pins : g.claim root = requested hash key s xs) :
-    Path legal key s.root xs (xs.foldl (advance hash) s).root ∨
-    Located hash legal key s xs ∨
-    (∃ i, InCausalCone g.parents i root ∧ bad i) ∨ Failure A R J L H G k p κ count coins := by
-  by_cases fail : Failure A R J L H G k p κ count coins
-  · exact .inr (.inr (.inr fail))
-  · obtain ⟨_,_,run,_⟩ := reaches res ok fail
-    obtain ⟨s0,st⟩ := run.start
-    exact (journal g lanes hash legal tree root (binding s0 st) key s xs pins).imp_right
-      (fun hr => hr.imp_right Or.inl)
-
-#assert_std_axioms reaches reaches_chain checked_tree checked_request checked_journal
+#assert_std_axioms reaches reaches_chain checked_tree checked_request
 end PanZk.Zkvm.CycleSound
