@@ -31,9 +31,13 @@ call data floor), the state after (the refund to the sender and the fee to the c
 to the frame's world, or to the world before the value transfer when the frame failed), the
 receipt (status, cumulative gas, logs) and the block output's counters.
 
-`admit_inv`: what admission establishes, as checks on words (nonce, balance against the
-maximum cost, gas limit against the intrinsic gas and the call data floor, fee caps against the
-base fee, chain id), with the sender the one `recoverSender` gives.
+`admit_inv`, `admitted_facts`: what admission establishes, as checks on words (nonce, balance
+against the maximum cost, gas limit against the intrinsic gas and the call data floor, fee caps
+against the base fee, chain id), with the sender the one `recoverSender` gives.
+`admit_eip1559`: the converse for EIP-1559 calls: those word checks and `recoverSender` giving
+`s` make `Transaction.admit` succeed with an explicit `Transaction.Admitted`. Signature recovery
+is the one check that is not a comparison of words: a circuit for it proves `recoverSender`'s
+result from the transaction's signing hash and `(v, r, s)`.
 -/
 
 namespace Dreggference.Evm.TxEnvelope
@@ -1010,7 +1014,115 @@ theorem run_finished_accounts {block : BlockContext} {state : State} {bout : Blo
     rw [get_addBalance, ite_eq_right_of_eq_false _ _ (eq_false (Ne.symm hsc)), hfc]
 
 
-#assert_std_axioms stateGas_none admit_inv admitted_facts prepare_eq topLevel_run run_eq run_finished
+
+/-! ## Admission from checks on words -/
+
+/-- **Admission of an EIP-1559 call, from checks on words.** On a fork without state gas, an
+EIP-1559 transaction to `t` whose sender `recoverSender` gives as `s` is admitted, with the
+effective price `min priority (maxFee − baseFee) + baseFee` and the intrinsic gas and floor of
+`Transaction.intrinsicGas`, when: its chain id is the block's; its gas limit fits in the block's
+remaining gas, covers the intrinsic gas and the floor, and the fork's per-transaction cap (Osaka);
+its nonce is the sender's and not `2^64 − 1`; the priority fee is at most the fee cap, the base fee
+at most the fee cap, `gasLimit × maxFee` below `2^256`; the sender's balance covers
+`gasLimit × maxFee` and the value; the sender has no code.
+
+Who discharges the hypotheses: `hrec` is the signature circuit (secp256k1 recovery of the
+signing hash, `Dsig.Sidecar.Secp256k1`); the rest are comparisons of the transaction's words with
+the block's and the sender's account's. With `admitted_facts` this is admission in both
+directions for these transactions. -/
+theorem admit_eip1559 {block : BlockContext} {state : State} {bout : BlockOutput}
+    {tx : Jaune.Transaction} {index : Nat} {chainId : UInt64} {prio maxFee : Nat} {t : Address}
+    {al : AccessList} {s : Address}
+    (hsg : block.rules.stateGas = none)
+    (htype : tx.type = .eip1559 chainId prio maxFee (some t) al)
+    (hchain : chainId = block.chainId)
+    (hrec : recoverSender block.chainId tx = .ok s)
+    (hblock : tx.gasLimit ≤ block.gasLimit - bout.blockGasUsed)
+    (hig : (Transaction.intrinsicGas block.rules tx 0).1 ≤ tx.gasLimit)
+    (hfl : (Transaction.intrinsicGas block.rules tx 0).2 ≤ tx.gasLimit)
+    (hcap : ∀ m, block.rules.tx.maxGas = some m → tx.gasLimit ≤ m)
+    (hnmax : tx.nonce ≠ UInt64.max)
+    (hprio : prio ≤ maxFee) (hbase : block.baseFeePerGas ≤ maxFee)
+    (hover : tx.gasLimit * maxFee ≤ U256.max.toNat)
+    (hnonce : (state.get s).nonce = tx.nonce)
+    (hbal : tx.gasLimit * maxFee + tx.value ≤ (state.get s).balance.toNat)
+    (hcode : (state.get s).code.size = 0) :
+    Transaction.admit block state bout tx index =
+      .ok ⟨{bout with
+              transactionsTrie := bout.transactionsTrie.insert (Rlp.Item.bytes index.toBytes).toBytes tx},
+            s, min prio (maxFee - block.baseFeePerGas) + block.baseFeePerGas, [], 0,
+            (Transaction.intrinsicGas block.rules tx 0).1, (Transaction.intrinsicGas block.rules tx 0).2⟩ := by
+  have hto : tx.type.to? = some t := by rw [htype]; rfl
+  have hval : validateTransaction block.rules tx 0 =
+      .ok ((Transaction.intrinsicGas block.rules tx 0).1, (Transaction.intrinsicGas block.rules tx 0).2) := by
+    unfold validateTransaction
+    simp only [hsg]
+    generalize Transaction.intrinsicGas block.rules tx 0 = q at hig hfl ⊢
+    obtain ⟨ig, fl⟩ := q
+    dsimp only at hig hfl ⊢
+    rw [ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
+    have hinit : checkInitcodeLimit block.rules tx.type.to? tx.data.length = .ok () := by
+      unfold checkInitcodeLimit checkInitcodeSize
+      split
+      · rw [hto]; rfl
+      · rfl
+    split
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hnmax), hinit]; rfl
+    · rename_i m hm
+      have hgc : checkTransactionGasCap block.rules.tx tx.gasLimit = .ok () := by
+        unfold checkTransactionGasCap checkTransactionGasLimit
+        rw [hm]
+        dsimp only
+        rw [ite_eq_right_of_eq_false _ _ (eq_false (by have := hcap m hm; omega))]
+      rw [hinit]
+      simp only [bind, Except.bind, hgc]
+      rw [ite_eq_right_of_eq_false _ _ (eq_false hnmax)]
+  have hlim : checkTransactionGasLimits block
+      {bout with transactionsTrie := bout.transactionsTrie.insert (Rlp.Item.bytes index.toBytes).toBytes tx}
+      tx = .ok 0 := by
+    unfold checkTransactionGasLimits
+    simp only [hsg, getTotalBlobGas, htype]
+    rw [ite_eq_right_of_eq_false _ _ (eq_false (by omega)),
+      ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
+  have hcid : checkTransactionChainId block tx = .ok () := by
+    unfold checkTransactionChainId
+    rw [htype]
+    simp [hchain]
+  have hfee : checkTransactionGasFee block tx =
+      .ok (min prio (maxFee - block.baseFeePerGas) + block.baseFeePerGas, tx.gasLimit * maxFee) := by
+    unfold checkTransactionGasFee checkTransactionDynamicGasFee
+    rw [htype]
+    dsimp only
+    rw [ite_eq_right_of_eq_false _ _ (eq_false (by omega)), ite_eq_right_of_eq_false _ _ (eq_false (by omega)),
+      ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
+  have hblob : checkTransactionBlobData block tx (tx.gasLimit * maxFee) = .ok (tx.gasLimit * maxFee, []) := by
+    unfold checkTransactionBlobData
+    rw [htype]
+  have hrecv : checkTransactionReceiver tx = .ok () := by
+    unfold checkTransactionReceiver Transaction.isEip4844
+    rw [htype]; rfl
+  have hauth : checkTransactionAuthorizationList tx = .ok () := by
+    unfold checkTransactionAuthorizationList
+    rw [htype]
+  have hsender : checkTransactionSenderAccountFor block.rules (state.get s) tx (tx.gasLimit * maxFee) = .ok () := by
+    unfold checkTransactionSenderAccountFor checkTransactionSenderAccount
+    have hempty : (state.get s).code.isEmpty = true := by
+      simp [ByteArray.isEmpty, hcode]
+    rw [ite_eq_right_of_eq_false _ _ (eq_false (by rw [hnonce]; exact UInt64.lt_irrefl _)),
+      ite_eq_right_of_eq_false _ _ (eq_false (by rw [hnonce]; exact UInt64.lt_irrefl _)),
+      ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
+    unfold checkTransactionSenderCode checkTransactionSenderCodeFor
+    simp only [hempty, bind, Except.bind, true_or, not_true_eq_false, ite_false, ite_true]
+    split
+    · unfold checkTransactionSenderCode
+      simp only [hempty, true_or, not_true_eq_false, ite_false]
+    · rfl
+  unfold Transaction.admit
+  simp only [bind, Except.bind, pure, Except.pure, recoverValidationSender, hsg, Except.mapError, hval]
+  unfold checkTransaction
+  simp only [bind, Except.bind, Except.mapError, hlim, hcid, hrec, hfee, hblob, hrecv, hauth, hsender]
+
+#assert_std_axioms admit_eip1559 stateGas_none admit_inv admitted_facts prepare_eq topLevel_run run_eq run_finished
   run_reverted run_halted run_fault entry_sender entry_other entry_target entry_target_fields
   entry_target_storage entry_originalStorage sweep_fields settleSelfDestructs_get run_finished_accounts
 
@@ -1063,6 +1175,18 @@ def sampleState : State :=
     (r.state.get sampleCoinbase).balance.toNat == 22580 * 1000000000 &&
     r.receipt.2.status && out.cumulativeGasUsed == 22580
   | _, _ => false
+
+-- The hypotheses of `admit_eip1559` on the sample, as words.
+#guard (recoverSender sampleBlock.chainId sampleTx == .ok sampleSender) &&
+  sampleTx.gasLimit ≤ sampleBlock.gasLimit - BlockOutput.init.blockGasUsed &&
+  (Transaction.intrinsicGas sampleBlock.rules sampleTx 0).1 ≤ sampleTx.gasLimit &&
+  (Transaction.intrinsicGas sampleBlock.rules sampleTx 0).2 ≤ sampleTx.gasLimit &&
+  sampleBlock.rules.tx.maxGas == none && sampleTx.nonce != UInt64.max &&
+  1000000000 ≤ 2000000000 && sampleBlock.baseFeePerGas ≤ 2000000000 &&
+  sampleTx.gasLimit * 2000000000 ≤ U256.max.toNat &&
+  (sampleState.get sampleSender).nonce == sampleTx.nonce &&
+  sampleTx.gasLimit * 2000000000 + sampleTx.value ≤ (sampleState.get sampleSender).balance.toNat &&
+  (sampleState.get sampleSender).code.size == 0
 
 example : CallShape sampleBlock sampleState sampleTx sampleToken := by
   have htoken : sampleState.get sampleToken = ⟨1, 0, .empty, ⟨#[0x00]⟩⟩ := State.get_set_self _ _ _
