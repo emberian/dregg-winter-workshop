@@ -472,6 +472,140 @@ theorem scRed_sound {X : Type} (k N : Nat) (D : Nat → Nat) (ts : X → List (T
           rw [hm, e, e, cubeSum_succ, foldTermsAll_snoc, foldTermsAll_snoc])
         _ xc.2 pref hlen (by simpa only [scLive] using hdead)
 
+/-! ### Rounds sent without their linear coefficient
+
+The multiplier's prover sends a round of degree `D` as `[c0, c2, …, cD]`; the receiver takes
+`c1 = claim - c0 - c0 - c2 - … - cD`, so that `p(0) + p(1)` is the claim, and moves to `p(r)`
+(`dsig_slab::intmul::cubic_step`, `Dsig.Verifier.IntMulC.cubicNext` and `quadNext`). -/
+
+/-- The coefficients `[c0, c1, c2, …, cD]` of a round sent as `[c0, c2, …, cD]` against the
+claim `claim`: the sent entries are read with `getD` (a missing one is zero) and
+`c1 = (((claim - c0) - c0) - c2) - … - cD`. -/
+def roundCoeffs (D : Nat) (claim : R) (m : List R) : List R :=
+  m.getD 0 zero
+    :: ((List.range (D - 1)).map fun i => m.getD (i + 1) zero).foldl sub
+        (sub (sub claim (m.getD 0 zero)) (m.getD 0 zero))
+    :: (List.range (D - 1)).map fun i => m.getD (i + 1) zero
+
+/-- The compressed rounds along the challenges `rs`, from the claim `c` after the challenges
+`pref`: each round's polynomial is `roundCoeffs` of the message and the running claim, and the
+next claim is its value at the challenge. No round has a check to fail. -/
+def scRunC (P : List R → List R) (D : Nat) : List R → R → List R → R
+  | _, c, [] => c
+  | pref, c, r :: rs => scRunC P D (pref ++ [r]) (UniPoly.eval ⟨roundCoeffs D c (P pref)⟩ r) rs
+
+/-- The compressed sum-check of `Σ_{y ∈ {0,1}^N} ts(y)` from the claim `c`, the round messages
+of step `k` sent as `[c0, c2, …, cD]`; it ends in the claim `c'` on the terms at the
+challenges. `ok` is a side condition on the context carried with the claim. -/
+def scRedC {X : Type} (k N D : Nat) (ts : X → List (Term R)) (ok : X → Bool) :
+    Red R (X × R) (X × List R × R) where
+  N := N
+  deg := fun _ => D
+  run P xc rs := some (xc.1, rs, scRunC (fun pref => P pref k) D [] xc.2 rs)
+  live P xc pref := ok xc.1 && decide (scRunC (fun pref => P pref k) D [] xc.2 pref
+    = cubeSum (foldTermsAll (ts xc.1) pref) (N - pref.length))
+
+/-- The full round polynomials a compressed strategy stands for, from the input claim `c`: the
+message after `pref` with `c1` filled in from the claim the compressed rounds reach there. -/
+def scStratC (P : Strat R) (k D : Nat) (c : R) : Strat R :=
+  fun pref _ => roundCoeffs D (scRunC (fun p => P p k) D [] c pref) (P pref k)
+
+omit [DecidableEq R] in
+theorem roundCoeffs_length (D : Nat) (hD : 0 < D) (claim : R) (m : List R) :
+    (roundCoeffs D claim m).length = D + 1 := by
+  simp only [roundCoeffs, List.length_cons, List.length_map, List.length_range]
+  omega
+
+omit [DecidableEq R] in
+theorem foldl_sub_add_foldr (hi : List R) : ∀ a : R, add (hi.foldl sub a) (hi.foldr add zero) = a := by
+  induction hi with
+  | nil => intro a; exact LawfulCommRing.add_zero a
+  | cons h t ih =>
+    intro a
+    simp only [List.foldl_cons, List.foldr_cons]
+    rw [add_comm h, ← add_assoc, ih, sub_add_cancel]
+
+omit [DecidableEq R] in
+theorem evalCoeffs_one (l : List R) : UniPoly.evalCoeffs l one = l.foldr add zero := by
+  induction l with
+  | nil => rfl
+  | cons c cs ih =>
+    show add c (mul one (UniPoly.evalCoeffs cs one)) = _
+    rw [one_mul, ih]
+    rfl
+
+omit [DecidableEq R] in
+/-- A decompressed round sums to the claim over `{0, 1}`. -/
+theorem roundCoeffs_sum (D : Nat) (claim : R) (m : List R) :
+    add (UniPoly.eval ⟨roundCoeffs D claim m⟩ zero) (UniPoly.eval ⟨roundCoeffs D claim m⟩ one)
+      = claim := by
+  show add (add (m.getD 0 zero) (mul zero _)) (UniPoly.evalCoeffs (roundCoeffs D claim m) one) = _
+  rw [zero_mul, add_zero, evalCoeffs_one]
+  simp only [roundCoeffs, List.foldr_cons]
+  rw [foldl_sub_add_foldr, add_sub_cancel_left, add_sub_cancel_left]
+
+omit [DecidableEq R] in
+theorem scRunC_snoc (P : List R → List R) (D : Nat) (r : R) :
+    ∀ (rs pref : List R) (c : R), scRunC P D pref c (rs ++ [r])
+      = UniPoly.eval ⟨roundCoeffs D (scRunC P D pref c rs) (P (pref ++ rs))⟩ r
+  | [], pref, c => by simp only [List.nil_append, scRunC, List.append_nil]
+  | a :: rs, pref, c => by
+    simp only [List.cons_append, scRunC]
+    rw [scRunC_snoc P D r rs (pref ++ [a]), List.append_assoc, List.singleton_append]
+
+/-- Against `scStratC`, the full-form rounds pass every check and reach the compressed rounds'
+claim. -/
+theorem scRun_stratC (P : Strat R) (k D : Nat) (hD : 0 < D) (c₀ : R) :
+    ∀ (rs pref : List R) (c : R), scRunC (fun p => P p k) D [] c₀ pref = c →
+      scRun (fun pref => (⟨scStratC P k D c₀ pref k⟩ : UniPoly R)) (fun _ => D) pref c rs
+        = some (scRunC (fun p => P p k) D pref c rs)
+  | [], _, _, _ => rfl
+  | r :: rs, pref, c, hc => by
+    have hP : (⟨scStratC P k D c₀ pref k⟩ : UniPoly R) = ⟨roundCoeffs D c (P pref k)⟩ := by
+      simp only [scStratC, hc]
+    simp only [scRun, scRunC, hP]
+    rw [ite_eq_left ⟨Nat.le_of_eq (roundCoeffs_length D hD c _), roundCoeffs_sum D c _⟩]
+    apply scRun_stratC P k D hD c₀ rs (pref ++ [r])
+    rw [scRunC_snoc, List.nil_append, hc]
+
+theorem scRedC_run {X : Type} (k N D : Nat) (hD : 0 < D) (ts : X → List (Term R)) (ok : X → Bool)
+    (P : Strat R) (xc : X × R) (rs : List R) :
+    (scRedC k N D ts ok).run P xc rs
+      = (scRed k N (fun _ => D) ts ok).run (scStratC P k D xc.2) xc rs := by
+  simp only [scRedC, scRed]
+  rw [scRun_stratC P k D hD xc.2 rs [] xc.2 rfl]
+  rfl
+
+theorem scRedC_live {X : Type} (k N D : Nat) (hD : 0 < D) (ts : X → List (Term R)) (ok : X → Bool)
+    (P : Strat R) (xc : X × R) (pref : List R) :
+    (scRedC k N D ts ok).live P xc pref
+      = (scRed k N (fun _ => D) ts ok).live (scStratC P k D xc.2) xc pref := by
+  simp only [scRedC, scRed]
+  rw [scRun_stratC P k D hD xc.2 pref [] xc.2 rfl]
+  simp only [Option.some.injEq]
+
+/-- **The compressed sum-check is sound** with the bounds of `scRed_sound`: a round sent as
+`[c0, c2, …, cD]` and completed from the claim flips the state on at most `D` challenge values,
+because against the strategy `scStratC` the receiver of `scRed` runs the same claims. -/
+theorem scRedC_sound {X : Type} (k N D : Nat) (hD0 : 0 < D) (ts : X → List (Term R))
+    (ok : X → Bool) (hvalid : ∀ x, TermsValid (ts x))
+    (hD : ∀ x t, t ∈ ts x → ∀ i, termDeg t i ≤ D) :
+    (scRedC k N D ts ok).Sound (scIn N ts ok) (scOut N ts ok) := by
+  have h := scRed_sound (R := R) k N (fun _ => D) ts ok hvalid hD
+  exact {
+    start := fun P xc hl => h.start (scStratC P k D xc.2) xc (by rw [← scRedC_live k N D hD0]; exact hl)
+    finish := fun P xc rs hlen hacc => by
+      rw [scRedC_live k N D hD0]
+      refine h.finish _ xc rs hlen ?_
+      unfold Red.accepts at hacc ⊢
+      rw [← scRedC_run k N D hD0]
+      exact hacc
+    flip := fun S hS P xc pref hlen hdead => by
+      have := h.flip S hS (scStratC P k D xc.2) xc pref hlen
+        (by rw [← scRedC_live k N D hD0]; exact hdead)
+      simp only [← scRedC_live k N D hD0] at this
+      exact this }
+
 omit [DecidableEq R] in
 theorem sub_affine (a b c d t : R) :
     sub (add a (mul t (sub b a))) (add c (mul t (sub d c)))
