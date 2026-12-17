@@ -1,19 +1,16 @@
-import SolanaLift.Path.LowerRun
-import Trjitt.Decompile.CheckedToken
+import SolanaLift.Path.CheckedPath
 
 /-!
 Run the symbolic executor on the mainnet SPL Token TransferChecked path of
 `programs/spl_token.so` and lower it with the path compiler.
 
-The input is the four-account TransferChecked shape (source, mint, destination,
-a single signing owner with no data) of trjitt's `transferCheckedInput`. Only its
-shape bytes are fixed (`shapeOffsets`): the account count, each record's
-duplicate marker and three flag bytes, the four data lengths and the instruction
-length. Every key, owner, balance, flag of the account data and the amount is
-symbolic. The branch directions are found once by the executor's oracle on the
-example input, then the run is repeated without the oracle, from the recorded
-directions alone, which is the run `SolanaLift.Path.lowerPath_run` takes as its
-hypothesis `ran`.
+The path is `SolanaLift.Path.CheckedPath`'s: the four-account TransferChecked
+shape with only its shape bytes known (`checkedKnown`). This executable evaluates
+the computations `checkedPath_run` takes as hypotheses, on the given ELF: the
+certificate (`certifyChecked`), `slots`, `ran` (`checkedRun` from `checkedHints`
+succeeds to the exit) and `hc` (`pathCircuit?` builds the circuit), and refuses
+otherwise. It also rediscovers the directions with the executor's oracle on
+`checkedExample` and requires them to be `checkedHints`.
 
 `lake exe solana-lift-path ../programs/spl_token.so` prints the run (steps,
 units, conditions, branch directions), the path's atoms and outputs, whether the
@@ -23,20 +20,6 @@ words, AND rows, multiplication rows).
 
 open Trjitt Trjitt.Sbpf Trjitt.MainnetBench Trjitt.Decompile Trjitt.Decompile.Sym
 open Trjitt.Decompile.SplToken Trjitt.Decompile.Layout SolanaLift.Path
-
-/-- Offset of the instruction data when the owner account carries no data. -/
-def checkedIx : Nat := after checkedAuthority 0 + 8
-
-/-- The shape bytes: account count, each header's marker and flags, each data
-length, the instruction length. -/
-def shapeOffsets : List Nat :=
-  let hdrs := [first, mintAccount, checkedDestination, checkedAuthority]
-  List.range 8 ++
-    hdrs.flatMap (fun h => [h, h + 1, h + 2, h + 3] ++ (List.range 8).map (lengthField h + ·)) ++
-    (List.range 8).map (checkedIx - 8 + ·)
-
-def budget : Nat := 200000
-def fuel : Nat := 20000
 
 def taken : Cond → Bool
   | .jcc _ _ _ _ t => t
@@ -65,22 +48,27 @@ def main (args : List String) : IO UInt32 := do
   let c ← match certifyChecked elf with
     | .ok c => pure c
     | .error e => throw (IO.userError s!"TransferChecked certificate: {e}")
-  let b := transferCheckedInput .empty
-  let known := shapeOffsets.map fun j => (j, b.get! j)
-  let cx := entryCtx c.image c.prog b.size known
+  let b := checkedExample
+  unless b.size == checkedSize do
+    IO.println s!"example input has {b.size} bytes, not {checkedSize}"; return 1
+  unless c.prog.insns.size == c.prog.numSlots do
+    IO.println "verified program: slot table size differs from the slot count"; return 1
+  let cx := checkedCtx c
   let σ0 := entrySt c.image c.prog
-  IO.println s!"input {b.size} bytes, {known.length} known, instruction data at {checkedIx}"
-  let probe := run cx (some (envOf c.prog b 0)) (fun _ => false) budget fuel σ0 [] []
+  IO.println s!"input {b.size} bytes, {checkedKnown.length} known, instruction data at {checkedIx}"
+  let probe := run cx (some (envOf c.prog b 0)) (fun _ => false) checkedBudget checkedFuel σ0 [] []
   let hints ← match probe with
     | .ok (.exit _, _, conds) => pure (conds.reverse.map taken)
     | .ok (.next σ, _, _) => do
       IO.println s!"oracle run stopped at pc {σ.pc}"; return 1
     | .error e => do
       IO.println s!"oracle run: {e}"; return 1
-  IO.println s!"hints ({hints.length}): {hints}"
-  match run cx none (fun _ => false) budget fuel σ0 hints [] with
-  | .error e => IO.println s!"run from hints: {e}"; return 1
-  | .ok (.next σ, _, _) => IO.println s!"run from hints stopped at pc {σ.pc}"; return 1
+  IO.println s!"oracle directions ({hints.length}): {hints}"
+  unless hints == checkedHints do
+    IO.println "the oracle's directions differ from checkedHints"; return 1
+  match checkedRun c with
+  | .error e => IO.println s!"run from checkedHints: {e}"; return 1
+  | .ok (.next σ, _, _) => IO.println s!"run from checkedHints stopped at pc {σ.pc}"; return 1
   | .ok (.exit final, rest, conds) =>
     IO.println s!"exit: steps {final.steps}, units {final.used}, conditions {conds.length}, hints left {rest.length}"
     for x in conds.reverse do IO.println s!"  condition {condStr x}"
@@ -94,5 +82,8 @@ def main (args : List String) : IO UInt32 := do
     for e in P.outs do
       unless Supported P.atoms e do IO.println s!"  output not lowered: {eStr e}"
     IO.println s!"Ok {P.Ok}"
-    IO.println s!"cost (words, AND rows, multiplication rows) {P.cost}"
-    return 0
+    match pathCircuit? P with
+    | none => IO.println "the lowering built no circuit"; return 1
+    | some circ =>
+      IO.println s!"circuit: {circ.numWords} words, {circ.pubIoWords.length} public, {circ.andRows.length} AND rows, {circ.mulRows.length} multiplication rows (hand-written CheckedRows: 180 words, 131 rows)"
+      return 0
