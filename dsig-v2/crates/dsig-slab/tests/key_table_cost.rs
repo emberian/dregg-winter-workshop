@@ -443,17 +443,31 @@ fn key_book_opening() {
             .collect();
         let (open_ms, proof) =
             least(1, || pcs::open(&params, &state, &claims, &mut BinTranscript::new(OPEN_TAG)).expect("book open"));
+        // The same values as ONE claim: the book at `(z, r_idx)` for a random index point is
+        // `sum_i eq(r_idx, i) v_i`, which a receiver forms from the `k` values it already has.
+        let r_idx = rand_point(&mut rng, slots.trailing_zeros() as usize);
+        let eq_idx = dsig_binfield::poly::eq_table(&r_idx);
+        let one_value = eq_idx[..k].iter().fold(BinExt::ZERO, |acc, &e| acc ^ (e * v));
+        let mut one_point = z.clone();
+        one_point.extend_from_slice(&r_idx);
+        let one = vec![(one_point, one_value)];
+        let (open1_ms, proof1) =
+            least(1, || pcs::open(&params, &state, &one, &mut BinTranscript::new(OPEN_TAG)).expect("book open, one claim"));
         drop(state);
         let (verify_ms, ()) = least(reps, || {
             pcs::verify(&params, &comm, &claims, &proof, &mut BinTranscript::new(OPEN_TAG)).expect("book verify")
         });
+        let (verify1_ms, ()) = least(reps, || {
+            pcs::verify(&params, &comm, &one, &proof1, &mut BinTranscript::new(OPEN_TAG)).expect("book verify, one claim")
+        });
         eprintln!(
-            "KEYCOST book k {k} threads {} | {slots} slots of 2^{tv} bits = 2^{} bits | rate 1/{} queries {} | commit {commit_ms:.0} ms | open ({k} claims) {open_ms:.0} ms | verify {verify_ms:.2} ms | {} B",
+            "KEYCOST book k {k} threads {} | {slots} slots of 2^{tv} bits = 2^{} bits | rate 1/{} queries {} | commit {commit_ms:.0} ms | open ({k} claims) {open_ms:.0} ms | verify {verify_ms:.2} ms | {} B | one claim at (z, r_idx): open {open1_ms:.0} ms | verify {verify1_ms:.2} ms | {} B",
             threads(),
             params.bit_vars,
             1 << params.log_inv_rate,
             params.queries,
-            proof.to_bytes().len()
+            proof.to_bytes().len(),
+            proof1.to_bytes().len()
         );
     }
 }
