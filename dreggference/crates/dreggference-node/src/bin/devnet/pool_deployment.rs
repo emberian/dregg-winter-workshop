@@ -272,6 +272,68 @@ pub(super) fn import_pool(args: &[String]) -> Result<(), String> {
     sync_directory(parent)
 }
 
+/// `close-vks`: retire verifier keys and return their rent to their writer (`OP_CLOSE_VK`).
+///
+/// Every key must exist, be owned by `--verifier`, carry the key magic and name the signer as
+/// its writer; otherwise nothing is sent. Without `--apply` it prints what each key would return
+/// and sends nothing. A pool pinned to a closed key's digest accepts no new proof, so close an
+/// old deployment's keys only after its relay is stopped, and before its verifier program is
+/// closed (a closed program can no longer close its keys).
+pub(super) fn close_vks(args: &[String]) -> Result<(), String> {
+    use dreggference_sdk::pool_tab::{build_zk_tx_auto, ix_zk_close_vk};
+    use dsig_solana_wire::wire::VK_WRITER;
+    let required = |name: &str| flag_val(args, name).ok_or_else(|| format!("missing {name}"));
+    let rpc_url = required("--rpc-url")?;
+    assert_strictly_devnet(&rpc_url)?;
+    let writer = read_keypair_file(Path::new(&required("--writer-keypair")?))?;
+    let verifier = Address::from_str(&required("--verifier")?).map_err(|e| e.to_string())?;
+    let apply = args.iter().any(|a| a == "--apply");
+    let keys: Vec<Address> = args
+        .windows(2)
+        .filter(|w| w[0] == "--vk")
+        .map(|w| Address::from_str(&w[1]).map_err(|e| format!("--vk {}: {e}", w[1])))
+        .collect::<Result<_, _>>()?;
+    if keys.is_empty() {
+        return Err("pass one --vk <ADDRESS> per key".into());
+    }
+    let mut total = 0u64;
+    for vk in &keys {
+        let info = rpc_raw_call(
+            &rpc_url,
+            "getAccountInfo",
+            json!([vk.to_string(), {"encoding": "base64", "commitment": "confirmed",
+                "dataSlice": {"offset": 0, "length": VK_DIGEST}}]),
+        )?;
+        let value = info.get("value").filter(|v| !v.is_null()).ok_or_else(|| format!("{vk}: no account"))?;
+        let head = BASE64
+            .decode(value.pointer("/data/0").and_then(Value::as_str).ok_or("missing key data")?)
+            .map_err(|e| e.to_string())?;
+        if value["owner"].as_str() != Some(verifier.to_string().as_str())
+            || head.len() < VK_DIGEST
+            || &head[..8] != VK_MAGIC
+            || head[VK_WRITER..VK_DIGEST] != writer.pubkey().to_bytes()
+        {
+            return Err(format!("{vk}: not a key of {verifier} written by {}", writer.pubkey()));
+        }
+        let lamports = value["lamports"].as_u64().ok_or("missing lamports")?;
+        total += lamports;
+        println!("{vk}: {:.9} SOL returns to {}", lamports as f64 / 1e9, writer.pubkey());
+    }
+    println!("total {:.9} SOL from {} keys", total as f64 / 1e9, keys.len());
+    if !apply {
+        return Ok(());
+    }
+    for vk in &keys {
+        let ix = ix_zk_close_vk(&verifier, &writer.pubkey(), vk);
+        let tx = build_zk_tx_auto(&[ix], &writer.pubkey(), &[&writer], get_latest_blockhash(&rpc_url)?, None)
+            .map_err(|e| format!("sign close: {e}"))?;
+        let wire = wincode::serialize(&tx).map_err(|e| format!("encode close: {e}"))?;
+        let sig = send_raw_wire_and_confirm(&rpc_url, &wire).map_err(|e| format!("{vk}: {e}"))?;
+        println!("closed {vk}: {sig}");
+    }
+    Ok(())
+}
+
 pub(super) fn save_config(dir: &Path, cfg: &DevnetConfig) -> Result<(), String> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     serde_json::to_writer_pretty(&mut tmp, cfg).map_err(|e| e.to_string())?;

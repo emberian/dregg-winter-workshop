@@ -7246,6 +7246,7 @@ fn main() {
             )
         }
         "import-pool" => pool_deployment::import_pool(&args),
+        "close-vks" => pool_deployment::close_vks(&args),
         "deploy" => deploy::deploy(&args),
         "journeys" => journeys::journeys(&args),
         "rebuild" => journeys::rebuild(&args),
@@ -7294,6 +7295,7 @@ fn main() {
                  dreggfi-devnetd deploy --rpc-url URL --run NEW_DIR --solana CLI --node DREGGFERENCE_NODE --authority KP --relayer KP --operator KP --core-so F --verifier-so F --court-so F --description NETWORK.json --offer-url URL --session-url URL [--model-id N] [--enrol-arg ARG]...\n  \
                  dreggfi-devnetd journeys --state-dir RELAY_STATE --relayer KP [--out FILE]\n  \
                  dreggfi-devnetd rebuild --state-dir RELAY_STATE --out FILE\n  \
+                 dreggfi-devnetd close-vks --rpc-url URL --writer-keypair KP --verifier ID --vk ADDRESS... [--apply]\n  \
                  dreggfi-devnetd upload-vks [--state-dir ...] [--relayer-keypair ...] [--only coreceipt|joinsplit|spend|payword] [--dry-run]\n  \
                  dreggfi-devnetd serve [--bind 127.0.0.1:47920] [--state-dir ...] [--relayer-keypair ...] [--rpc-url ... | --helius]\n  \
                  dreggfi-devnetd smoke [--api http://127.0.0.1:47920]"
