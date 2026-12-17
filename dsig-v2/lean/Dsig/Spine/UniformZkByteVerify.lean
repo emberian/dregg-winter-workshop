@@ -2,6 +2,7 @@ import Dsig.Spine.UniformZkByteCodec
 import Dsig.Spine.UniformZkVerifySound
 import Dsig.ConcreteSecurity.EverydayRows
 import Dsig.ConcreteSecurity.Destination
+import Dsig.ConcreteSecurity.HidingRows
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -16,7 +17,8 @@ byte-for-byte on real `SLP1` + `ZKU1` hiding `UniformPlan` `SlabCircuitProof` wi
    32-byte digests, its plans the hiding rows of the destination (`everydayHidingRows dest`:
    `everydayHidingChainRows` at `chain`, the default, `everydayHidingOffchainRows` at `offchain`)
    tried in order;
-   `Standard128` -> `Qrom128`, `Qrom148` -> wire `targetTag = 3` with elevated QROM-148 query
+   `Standard128` -> `Qrom128`, its plans the `qrom128` rows of `hidingRows` (Rust `HIDING_ROWS`),
+   `Qrom148` -> wire `targetTag = 3` with elevated QROM-148 query
    schedules modeled at `Target.qrom128` for `bv ∈ {19, 20}`, both at 48 bytes), the stage-0 Merkle
    root at the profile's width, `J = 16` uniform masking rows, `padNull = 2^padBits - queries ≥ 5`
    (`planShapeValid`), and canonical table membership + `Row.meets = true` (`planDeployableValid`,
@@ -48,7 +50,7 @@ open Dsig.Spine (laneDot)
 open Dsig.Spine.BinPcsVerify Dsig.Spine.UniformZkByteCodec
 open Dsig.Spine.UniformZkVerifySound (UniformPlanSpec)
 open Dsig.ConcreteSecurity.BinPcsPlan (Row Target shippedRows everydayHidingChainRows
-  everydayHidingOffchainRows Destination)
+  everydayHidingOffchainRows Destination hidingRows)
 open Dsig.Compiler.SlabCircuit
 
 /-! ## 1. Security Profiles & `UniformPlan` (`J = 16`) Configuration -/
@@ -108,7 +110,8 @@ round-by-round level + its envelopes), `uniformRows = 16`, and canonical
 `padBits = ceilLog2 (u.row.queries + 2)`. Rejects weak `queries = 3` toy rows. -/
 def planDeployableValid (u : UniformPlanConfig) : Bool :=
   u.planShapeValid &&
-  decide (u.row ∈ shippedRows ∨ u.row ∈ everydayHidingChainRows ∨ u.row ∈ everydayHidingOffchainRows) &&
+  decide (u.row ∈ shippedRows ∨ u.row ∈ hidingRows ∨ u.row ∈ everydayHidingChainRows ∨
+    u.row ∈ everydayHidingOffchainRows) &&
   u.row.meets &&
   decide (u.uniformRows = 16) &&
   decide (u.padBits = ceilLog2 (u.row.queries + 2))
@@ -166,14 +169,21 @@ def everydayHidingRows : Destination → List Row
   | .chain => everydayHidingChainRows
   | .offchain => everydayHidingOffchainRows
 
-/-- The plans `select_uniform_plan` tries at a size for a destination, in order: at `everyday80`
-each row of the size in `everydayHidingRows dest`, at the other profiles (one row a size) the plan
-of `uniformPlanForSlab128`. -/
+/-- The hiding rows a profile's plans come from at a destination (`hiding_plans(bv, target, dest)`):
+`everyday80` its own rows of the destination, `standard128` the `qrom128` rows of `hidingRows`
+(Rust `HIDING_ROWS`), `qrom148` none. -/
+def hidingRowsFor (dest : Destination) : BinZkProfile → List Row
+  | .everyday80 => everydayHidingRows dest
+  | .standard128 => hidingRows
+  | .qrom148 => []
+
+/-- The plans `select_uniform_plan` tries at a size for a destination, in order: each hiding row of
+the size and the profile's target (`hidingRowsFor`), or, when there is none, the plan of
+`uniformPlanForSlab128` (`UniformPlan::for_slab_128`). -/
 def uniformPlanCandidates (dest : Destination) (bv : Nat) (p : BinZkProfile) : List UniformPlanConfig :=
-  match p with
-  | .everyday80 =>
-    ((everydayHidingRows dest).filter fun r => r.bitVars == bv).filterMap fun r => mkPlanFromRow r p.targetTag
-  | _ => (uniformPlanForSlab128 bv p).toList
+  let rows := (hidingRowsFor dest p).filter fun r => r.bitVars == bv && r.target == p.planTarget
+  if rows.isEmpty then (uniformPlanForSlab128 bv p).toList
+  else rows.filterMap fun r => mkPlanFromRow r p.targetTag
 
 /-- A plan's place in the table (`place_with_reserved`) when its bank index needs at most `22` bits. -/
 def placePlan (segVars layoutBitVars copSlots bv : Nat) (u : UniformPlanConfig) : Option ReservedPlacement :=
@@ -597,7 +607,8 @@ theorem UniformPlanConfig.planValid_iff (u : UniformPlanConfig) :
 theorem UniformPlanConfig.planDeployableValid_iff (u : UniformPlanConfig) :
     u.planDeployableValid = true ↔
       u.planShapeValid = true ∧
-      (u.row ∈ shippedRows ∨ u.row ∈ everydayHidingChainRows ∨ u.row ∈ everydayHidingOffchainRows) ∧
+      (u.row ∈ shippedRows ∨ u.row ∈ hidingRows ∨ u.row ∈ everydayHidingChainRows ∨
+        u.row ∈ everydayHidingOffchainRows) ∧
       u.row.meets = true ∧
       u.uniformRows = 16 ∧
       u.padBits = ceilLog2 (u.row.queries + 2) := by
@@ -661,17 +672,17 @@ theorem uniformPlanCandidates_valid (dest : Destination) (bv : Nat) (p : BinZkPr
     (u : UniformPlanConfig) (h : u ∈ uniformPlanCandidates dest bv p) :
     u.planShapeValid = true ∧ u.uniformRows = 16 ∧
       u.row.shape.proximity.isSome = true ∧ u.row.levelOk = true := by
-  cases p with
-  | everyday80 =>
-    obtain ⟨r, _, hr⟩ := List.mem_filterMap.mp h
+  unfold uniformPlanCandidates at h
+  dsimp only at h
+  split at h
+  · exact uniformPlanForSlab128_valid bv _ u (Option.mem_toList.mp h)
+  · obtain ⟨r, _, hr⟩ := List.mem_filterMap.mp h
     have hEqRow : u.row = r := by
       unfold mkPlanFromRow at hr; dsimp only at hr; split at hr
       · injection hr with he; subst he; rfl
       · cases hr
     obtain ⟨h1, h2, h3, h4⟩ := mkPlanFromRow_valid r _ u hr
     rw [hEqRow]; exact ⟨h1, h2, h3, h4⟩
-  | standard128 => exact uniformPlanForSlab128_valid bv _ u (Option.mem_toList.mp h)
-  | qrom148 => exact uniformPlanForSlab128_valid bv _ u (Option.mem_toList.mp h)
 
 theorem placePlan_popcount {segVars layoutBitVars copSlots bv : Nat} {u : UniformPlanConfig}
     {rp : ReservedPlacement} (h : placePlan segVars layoutBitVars copSlots bv u = some rp) :
