@@ -517,13 +517,19 @@ fn binary_reduce(rows: &mut [Vec<u64>], order: &[usize]) -> Vec<usize> {
 
 /// Kernel vectors for any layout, as vectors over the columns of
 /// `restricted`, with their parts. A column is costly when it is the pair of
-/// a logical block with a nonzero cell; the others (free blocks, the pairs of
-/// free logical blocks, upper pairs) add nothing to a correction row. The
+/// a logical block with a nonzero cell; the others (free blocks and the pairs
+/// of free logical blocks) add nothing to a correction row. The
 /// 192 switching rows are binary on every column: their binary kernel has a
 /// generator for each non-pivot column (pivots taken on the costless columns
 /// first, then on the costly ones from the last down). The generators with no
-/// costly column are free; of the costly ones the screen takes the lowest
-/// `k`. The other high rows (out-of-domain answers, query positions) are over
+/// costly column are free; of the costly ones the screen takes `k`: the
+/// lowest `k / 2`, which keep the entropy vector's evaluations distinct on the
+/// low domain positions (the root check, `test_extra`), and the
+/// rest evenly spaced over the others, so the parts reach every wiring field.
+/// (With the lowest `k` alone, ExitP's parts sit in the columns of the path
+/// cells and of the pivots, and one field line of the wiring stayed out of
+/// reach: rank 7,296 of 7,488 at 11 of 12 seeds.) The other high rows
+/// (out-of-domain answers, query positions) are over
 /// K: the kernel vectors are the K-combinations of the taken generators those
 /// rows annihilate, solved on the free generators first. Every vector then
 /// takes one part per costly generator, shared by all vectors: `k` is at least
@@ -587,7 +593,12 @@ fn shared_kernel(
     if takes.len() < k {
         return Err(Error::HighRank);
     }
-    takes.truncate(k);
+    let (low, n) = (k / 2, takes.len());
+    let spread = k - low;
+    let takes: Vec<Vec<bool>> = (0..low)
+        .chain((0..spread).map(|i| low + i * (n - low) / spread))
+        .map(|j| takes[j].clone())
+        .collect();
     let costless = gens.len();
     gens.extend(takes);
     // The K-rows on the generators, free generators first.

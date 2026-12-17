@@ -36,61 +36,56 @@ schedule) are compiled from this graph in `P3ExitTape`.
 ## Layout and the screen before release
 
 `dreggference-p3` screens an ExitP packet before release with the S03 rank
-screen (`p3_native_hiding`), run with one fold group. The graph's 2^14 words
-are the logical table. The prover commits 2^15 words per share: the logical
-words, then a half no gate reads, filled at random. The opening's claim point
-is the wiring point with that extra word coordinate at 0, so the claim reads
-the logical table alone. Two shares make 16 packed variables, and WHIR folds
-6 then 4 and sends the last 6 (`p3_exit::pcs`; 27 queries on 18-bit and 18
-on 18-bit indices, 105.4 bits). The screen splits after the first fold
-group: 6 low variables (64-word blocks) and 10 high ones (1,024 positions: 9
-word variables and the share).
+screen (`p3_native_hiding`), run with one fold group at ExitP's shape
+(`EXIT`). The prover commits two XOR shares of the 2^14 words: 21 bit
+variables, 15 packed. WHIR folds 5 then 4 and sends the last 6
+(`p3_exit::pcs`): 23 first-tree queries on 18-bit indices behind 15 bits of
+grinding, 17 final ones on 17-bit indices behind 13, 104.34 bits. The screen
+splits after the first fold group: 5 low variables (32-word cells) and 10
+high ones (1,024 positions: 9 word variables and the share).
 
-* High side, every tape: the 512 share pairs and the 256 free blocks of the
-  upper half are columns. Rows are the 192 binary coordinates of the
-  switching tensor, 3 for the commitment's out-of-domain answer and at most
-  27 first-tree query positions, so at most 222. The switching rows are zero
-  off the 256 logical pairs, so the low side cannot be wider than 64 words:
-  a first fold of 7 leaves 128 logical pairs for 192 rows (the run of
-  4cb206b57 reached rank 128).
-* The kernel vectors D need free blocks. Over the Cantor basis the high basis
-  polynomial of share position `512 + g` is `X_g · W_9`, so a D supported on
-  share pairs alone is `P · (1 + W_9)`: zero at domain positions 512 to 1023,
-  opened or not, and the screen's root check refuses it on every tape. A first
-  tree query in that range has a zero row on the pairs: that opened row is a
-  function of the witness alone, which is the rank refusal. A free block `g`
-  adds `X_g`, the product of `W_k` over the bits `k` of `g`, never zero on
-  512..1023.
-* The switching rows vanish on the upper half, so its 512 columns (upper pairs
-  and free blocks) absorb the out-of-domain and query rows, and what is left on
-  the 256 logical pairs is a binary system: the 192 switching rows and the
-  binary coordinates of any query row at a position below 256. Each of the
-  screen's 3 kernel vectors is `Σ c_m w_m` over 6 binary kernel vectors `w_m`
-  of that system, with fixed generic coefficients and the upper columns solved
-  from it (`p3_native_hiding::upper_kernel`). Its correction rows cost one cell
-  sum per lane and binary part: at the payment test's withdrawal, 3 parts per
-  vector reach 6,336 of the 7,488 wiring bits, 4 parts 6,912, and 6 parts all.
-  The root check evaluates one combination of all 18 binary vectors with a
-  generic value on every upper column. Until 2026-12-17 the vectors were the
-  last free columns with an odd block (511, 509, 507), generic on about 222
-  logical pairs; their rows cost one cell per lane and pair, 10.3 s of a 15.5 s
-  Wasm proof.
-* Low side: the 6-fold is 3 rows over K on each 64-word block, so each block
-  needs 3 free words; the graph leaves at least 4.
+* Low side: the 5-fold is 3 rows over K on each cell, so every cell needs 3
+  free words (read by no gate side, holding no mask) of rank 3. Lanes 25 to
+  31 of a Keccak state's cell are spare. The path words take lanes 25 to 28
+  of cells 0 to 47 (`cellAt`), ports 22 and 23 take lanes 25 to 28 of 350
+  other state cells in groups of four lanes (`sparse`), so words 29 to 31 of
+  each stay free. The mask cells keep the fourth word of every mask field
+  free, cell 504 the words after mask 64 and the key words.
+* High side, every tape: the 512 share pairs and the free cells are columns;
+  rows are the 192 binary coordinates of the switching tensor, 3 for the
+  commitment's out-of-domain answer and at most 23 first-tree positions.
+  Over the Cantor basis the high basis polynomial of share position
+  `512 + g` is `X_g · W_9`, so a kernel vector supported on share pairs alone
+  is zero at domain positions 512 to 1,023; a free cell `g` adds `X_g`, which
+  for odd `g` outside a short list is nonzero and injective there
+  (`free_blocks_on_the_coset_where_pairs_vanish`). Cell 505 is the one free
+  cell: the table has ten cells that hold no Keccak state, and the masks
+  (65 fields at stride 4 from the aligned base 15872, which the EVM mask
+  evaluator and `maskClosed_layout` assume) take nine of them.
+* Kernel vectors: `shared_kernel` takes binary kernel vectors of the 192
+  switching rows over every column, pivoting on costless columns first, and
+  the K-combinations of them that the out-of-domain and query rows
+  annihilate; each of the screen's 5 vectors costs one cell sum per lane and
+  shared part.
 * Wiring: 41 wire fields, 39 sent freely, 7,488 bits. One kernel vector D
-  with shifts D ⊗ E, E zero on the first 4 lanes of each 64-word leaf and in
-  the 6-fold kernel on the other 60 (rank 3), gives 57 × 64 = 3,648 bits, so
-  the screen takes 3 kernel vectors (10,944 bits).
+  with shifts D ⊗ E, E zero on the first 4 lanes of a cell and in the 5-fold
+  kernel on the other 28 (rank 3), gives 25 × 64 = 1,600 bits, so the screen
+  takes 5 (8,000 bits).
+* Refusals: a first-tree query at a domain position in 512 to 1,023 forces
+  cell 505's coefficient to zero, and the root check then refuses. With the
+  stratified queries (strata of 16, 4, 2 and 1) only each stratum's first
+  query can land there, so about 4.45% of packets are refused; the verdict
+  reads only public coins and the layout, and the wallet draws fresh entropy
+  (up to three attempts).
 
 History. At (4, 3, 3) the screen could not pass on any tape: split after 7
 folds it had 130 columns for at least 195 rows, and split at 6 the second
-tree's rows needed two high rows each. At (6, 3) over 2^14 words per share
-the graph fills every 64-word block, so no block is free: every tape failed
-the root check (`BadRoot` on the sampled withdrawal at seed 198) and some
-tapes the rank check first (`HighRank` on the payment test's withdrawal).
-Leaving whole 64-word blocks free in this graph would move Keccak states out
-of their cells; the larger committed table leaves the graph, its gates and
-its proofs unchanged.
+tree's rows needed two high rows each. At (6, 3) over 2^14 words no 64-word
+block was free and every tape failed the root check. From 4cb206b57 to
+b7217abb3 the prover committed 2^15-word shares whose upper half no gate
+read, opened at (7, 3) and then (6, 4); the larger table cost proving time
+and the 64-symbol first-tree rows cost fold gas. The (5, 4) layout above
+replaced it on 2026-12-17.
 -/
 namespace Dreggference.Evm.P3ExitGraph
 set_option autoImplicit false
