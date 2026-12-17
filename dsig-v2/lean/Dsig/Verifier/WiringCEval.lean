@@ -25,7 +25,7 @@ namespace Dsig.Verifier.WiringCEval
 open Dsig.Verifier.WiringC Dsig.Verifier.WiringCSound Dsig.Verifier.WiringSpec
 open Dsig.Verifier.WiringCWords
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
-open Dsig.Compiler.UniformRowBlockSound (eqVec)
+open Dsig.Compiler.UniformRowBlockSound (eqVec eqVec_add_pow sumTo_mul_right_local)
 
 set_option autoImplicit false
 set_option linter.unusedSimpArgs false
@@ -610,5 +610,237 @@ theorem evalAt_target_eq (t : List F) (n : UInt64) (ht : t.length < 2 ^ 59) :
     rw [bne_zero, h1, eq_def, hidx, e0]
 
 end target
+
+/-! ## The run table -/
+
+/-- Entry `A` of the run table at offset `off` and bit `b`: the part of the run `0 .. b` from
+`off` inside its word. -/
+def tabA (r6 p6 : List F) (off b : Nat) : F :=
+  sumTo (fun b' => if off + b' < 64 then mul (eqVec r6 b') (eqVec p6 (off + b')) else zero) (b + 1)
+
+/-- Entry `C`: the part of the run past its word. -/
+def tabC (r6 p6 : List F) (off b : Nat) : F :=
+  sumTo (fun b' => if off + b' < 64 then zero else mul (eqVec r6 b') (eqVec p6 (off + b'))) (b + 1)
+
+def tableList (r6 p6 : List F) (k : Nat) : List F :=
+  (List.range k).flatMap fun i => [tabA r6 p6 (i / 64) (i % 64), tabC r6 p6 (i / 64) (i % 64)]
+
+theorem tableList_succ (r6 p6 : List F) (k : Nat) :
+    tableList r6 p6 (k + 1) = tableList r6 p6 k ++ [tabA r6 p6 (k / 64) (k % 64), tabC r6 p6 (k / 64) (k % 64)] := by
+  simp [tableList, List.range_succ]
+
+theorem tableList_length (r6 p6 : List F) (k : Nat) : (tableList r6 p6 k).length = 2 * k := by
+  induction k with
+  | zero => rfl
+  | succ k ih => rw [tableList_succ, List.length_append, ih]; simp; omega
+
+theorem tableList_get (r6 p6 : List F) (k m : Nat) (hm : m < k) :
+    (tableList r6 p6 k).getD (2 * m) zero = tabA r6 p6 (m / 64) (m % 64) ∧
+      (tableList r6 p6 k).getD (2 * m + 1) zero = tabC r6 p6 (m / 64) (m % 64) := by
+  induction k with
+  | zero => omega
+  | succ k ih =>
+    rw [tableList_succ]
+    by_cases h : m < k
+    · rw [getD_append_left _ _ _ (by rw [tableList_length]; omega),
+        getD_append_left _ _ _ (by rw [tableList_length]; omega)]
+      exact ih h
+    · have : m = k := by omega
+      subst this
+      have e1 := getD_append_right (tableList r6 p6 m) [tabA r6 p6 (m / 64) (m % 64), tabC r6 p6 (m / 64) (m % 64)] 0
+      have e2 := getD_append_right (tableList r6 p6 m) [tabA r6 p6 (m / 64) (m % 64), tabC r6 p6 (m / 64) (m % 64)] 1
+      rw [tableList_length] at e1 e2
+      rw [show 2 * m = 2 * m + 0 from rfl, e1, e2]
+      exact ⟨rfl, rfl⟩
+
+/-- A run of `len` bits from `p`, split at its word: the table's `A` and `C` at `len - 1` times
+`eq(ρ_≥6, ·)` of the word and the next. -/
+theorem runSum_split (rb ρ : List F) (p len : Nat) (h6 : 6 ≤ ρ.length) (hl1 : 1 ≤ len) (hl : len ≤ 64) :
+    runSum rb ρ p len = add (mul (tabA rb (ρ.take 6) (p % 64) (len - 1)) (eqVec (ρ.drop 6) (p / 64)))
+      (mul (tabC rb (ρ.take 6) (p % 64) (len - 1)) (eqVec (ρ.drop 6) (p / 64 + 1))) := by
+  unfold runSum tabA tabC
+  rw [Nat.sub_add_cancel hl1, ← sumTo_mul_right_local, ← sumTo_mul_right_local, ← sumTo_add]
+  apply sumTo_congr
+  intro b hb
+  have hl6 : (ρ.take 6).length = 6 := by simp only [List.length_take]; omega
+  have hsplit := WiringSumsSplit.eqVec_split ρ 6 (p + b) h6
+  have hlow : eqVec (ρ.take 6) (p + b) = eqVec (ρ.take 6) (p % 64 + b) := by
+    have := eqVec_add_pow (ρ.take 6) (p % 64 + b) (p / 64)
+    rw [hl6] at this
+    rw [← this]; congr 1; rw [show (2 : Nat) ^ 6 = 64 from rfl]; omega
+  rw [hsplit, hlow, show (2 : Nat) ^ 6 = 64 from rfl]
+  by_cases hc : p % 64 + b < 64
+  · rw [ite_eq_left_of hc, ite_eq_left_of hc, zero_mul, add_zero, show (p + b) / 64 = p / 64 by omega,
+      mul_assoc]
+  · rw [ite_eq_right_of_not hc, ite_eq_right_of_not hc, zero_mul, zero_add,
+      show (p + b) / 64 = p / 64 + 1 by omega, mul_assoc]
+
+theorem tabC_zero (r6 p6 : List F) (off b : Nat) (h : off + b < 64) : tabC r6 p6 off b = (zero : F) := by
+  unfold tabC
+  exact sumTo_eq_zero _ (fun b' hb' => ite_eq_left_of (by omega))
+
+theorem tab_step (r6 p6 : List F) (off b : Nat) (term : F)
+    (hterm : term = mul (eqVec r6 b) (eqVec p6 (off + b))) :
+    tabA r6 p6 off b = add (if b = 0 then (zero : F) else tabA r6 p6 off (b - 1))
+        (if off + b < 64 then term else (zero : F)) ∧
+      tabC r6 p6 off b = add (if b = 0 then (zero : F) else tabC r6 p6 off (b - 1))
+        (if off + b < 64 then (zero : F) else term) := by
+  subst hterm
+  unfold tabA tabC
+  constructor
+  · show add (sumTo _ b) _ = _
+    by_cases h : b = 0
+    · subst h; rfl
+    · rw [ite_eq_right_of_not h, Nat.sub_add_cancel (by omega)]
+  · show add (sumTo _ b) _ = _
+    by_cases h : b = 0
+    · subst h; rfl
+    · rw [ite_eq_right_of_not h, Nat.sub_add_cancel (by omega)]
+
+section table
+
+variable {env : Env F}
+
+theorem and63 (x : UInt64) : (x &&& 63).toNat = x.toNat % 64 := by
+  rw [UInt64.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod _ 6
+
+theorem eqVec6 (p6 : List F) (h : p6.length = 6) (x : Nat) : eqVec p6 (x % 64) = eqVec p6 x := by
+  have := eqVec_add_pow p6 (x % 64) (x / 64)
+  rw [h, show (2 : Nat) ^ 6 = 64 from rfl, Nat.mod_add_div] at this
+  exact this.symm
+
+/-- **The run table.** `runTable` appends the `A` and `C` entries of every offset and bit. -/
+theorem runTable_eq (t : List F) (wb : UInt64) (ht : t.length + 8192 < 2 ^ 64) :
+    runTable (H := Model env) t wb = t ++ tableList (vec env.x 0 6) (vec env.x wb 6) 4096 := by
+  unfold runTable
+  dsimp only
+  refine loop_inv (4096 : UInt64) _ t (fun k a => k ≤ 4096 → a = t ++ tableList (vec env.x 0 6) (vec env.x wb 6) k)
+    (fun _ => by simp [tableList]) (fun k a hk ih => fun _ => by
+      have hk' : k < 4096 := by simpa using hk
+      rw [ih (by omega)]
+      have hi : (UInt64.ofNat k).toNat = k := u_ofNat (by omega)
+      have hoff : (UInt64.ofNat k >>> 6).toNat = k / 64 := by
+        rw [u_shr _ _ (by decide), hi]; rfl
+      have hb : (UInt64.ofNat k &&& 63).toNat = k % 64 := by rw [and63, hi]
+      have hob : (UInt64.ofNat k >>> 6 + (UInt64.ofNat k &&& 63)).toNat = k / 64 + k % 64 := by
+        rw [u_add (by rw [hoff, hb]; omega), hoff, hb]
+      have hlt : (UInt64.ofNat k >>> 6 + (UInt64.ofNat k &&& 63) < 64) ↔ k / 64 + k % 64 < 64 := by
+        rw [UInt64.lt_iff_toNat_lt, hob]; rfl
+      have hb0 : (UInt64.ofNat k &&& 63 == 0) = decide (k % 64 = 0) := by
+        rw [beq_zero_toNat, hb]; cases h : decide (k % 64 = 0) <;> simp_all
+      have hterm : (Ops.mul (Ops.eq 0 6 (UInt64.ofNat k &&& 63))
+          (Ops.eq wb 6 ((UInt64.ofNat k >>> 6 + (UInt64.ofNat k &&& 63)) &&& 63)) : Model env) =
+          mul (eqVec (vec env.x 0 6) (k % 64)) (eqVec (vec env.x wb 6) (k / 64 + k % 64)) := by
+        rw [mul_def, eq_def, eq_def, hb, and63, hob, eqVec6 (vec env.x wb 6) (by rw [vec_length]; rfl)]
+      obtain ⟨tA, tC⟩ := tab_step (vec env.x 0 6) (vec env.x wb 6) (k / 64) (k % 64) _ rfl
+      have hlen := tableList_length (vec env.x 0 6) (vec env.x wb 6) k
+      -- the previous entries
+      have hprev : k % 64 ≠ 0 →
+          (Ops.get (t ++ tableList (vec env.x 0 6) (vec env.x wb 6) k)
+            (Ops.len (H := Model env) t + 2 * (UInt64.ofNat k - 1)) : Model env) =
+            tabA (vec env.x 0 6) (vec env.x wb 6) (k / 64) (k % 64 - 1) ∧
+          (Ops.get (t ++ tableList (vec env.x 0 6) (vec env.x wb 6) k)
+            (Ops.len (H := Model env) t + 2 * (UInt64.ofNat k - 1) + 1) : Model env) =
+            tabC (vec env.x 0 6) (vec env.x wb 6) (k / 64) (k % 64 - 1) := by
+        intro h0
+        have hk1 : (UInt64.ofNat k - 1).toNat = k - 1 := by rw [u_sub (by rw [hi]; simp only [UInt64.reduceToNat]; omega), hi]; rfl
+        have hidx : (Ops.len (H := Model env) t + 2 * (UInt64.ofNat k - 1)).toNat = t.length + 2 * (k - 1) := by
+          rw [len_def, u_add (by rw [u_mul (by rw [hk1]; simp only [UInt64.reduceToNat]; omega), hk1,
+            u_ofNat (by omega)]; simp only [UInt64.reduceToNat]; omega), u_mul (by rw [hk1]; simp only [UInt64.reduceToNat]; omega),
+            hk1, u_ofNat (by omega)]; rfl
+        have hidx1 : (Ops.len (H := Model env) t + 2 * (UInt64.ofNat k - 1) + 1).toNat = t.length + (2 * (k - 1) + 1) := by
+          rw [u_add (by rw [hidx]; simp only [UInt64.reduceToNat]; omega), hidx]; simp only [UInt64.reduceToNat]; omega
+        obtain ⟨g1, g2⟩ := tableList_get (vec env.x 0 6) (vec env.x wb 6) k (k - 1) (by omega)
+        rw [show (k - 1) / 64 = k / 64 by omega, show (k - 1) % 64 = k % 64 - 1 by omega] at g1 g2
+        rw [get_def, get_def, hidx, hidx1, getD_append_right, getD_append_right]
+        exact ⟨g1, g2⟩
+      rw [tableList_succ]
+      simp only [push_def, List.append_assoc, List.cons_append, List.nil_append]
+      congr 3
+      · rw [tA, hb0]
+        by_cases h0 : k % 64 = 0
+        · rw [ite_eq_left_of (decide_eq_true h0), ite_eq_left_of h0]
+          by_cases hc : k / 64 + k % 64 < 64
+          · rw [ite_eq_left_of (hlt.2 hc), ite_eq_left_of hc, hterm, add_def, zero_def]
+          · rw [ite_eq_right_of_not (fun h => hc (hlt.1 h)), ite_eq_right_of_not hc, zero_def, add_zero]
+        · rw [ite_eq_right_of_not (show ¬ (decide (k % 64 = 0) = true) by simpa using h0), ite_eq_right_of_not h0, (hprev h0).1]
+          by_cases hc : k / 64 + k % 64 < 64
+          · rw [ite_eq_left_of (hlt.2 hc), ite_eq_left_of hc, hterm, add_def]
+          · rw [ite_eq_right_of_not (fun h => hc (hlt.1 h)), ite_eq_right_of_not hc, add_zero]
+      · rw [tC, hb0]
+        by_cases h0 : k % 64 = 0
+        · rw [ite_eq_left_of (decide_eq_true h0), ite_eq_left_of h0]
+          by_cases hc : k / 64 + k % 64 < 64
+          · rw [ite_eq_left_of (hlt.2 hc), ite_eq_left_of hc, zero_def, add_zero]
+          · rw [ite_eq_right_of_not (fun h => hc (hlt.1 h)), ite_eq_right_of_not hc, hterm, add_def, zero_def]
+        · rw [ite_eq_right_of_not (show ¬ (decide (k % 64 = 0) = true) by simpa using h0), ite_eq_right_of_not h0, (hprev h0).2]
+          by_cases hc : k / 64 + k % 64 < 64
+          · rw [ite_eq_left_of (hlt.2 hc), ite_eq_left_of hc, add_zero]
+          · rw [ite_eq_right_of_not (fun h => hc (hlt.1 h)), ite_eq_right_of_not hc, hterm, add_def]) (by decide)
+
+end table
+
+section runs
+
+variable {env : Env F}
+
+theorem rho_take (wb n : UInt64) (hn : 6 ≤ n.toNat) : (vec env.x wb n).take 6 = vec env.x wb 6 :=
+  vec_take env.x wb n 6 hn
+
+theorem rho_drop (wb n : UInt64) (hn : 6 ≤ n.toNat) : (vec env.x wb n).drop 6 = vec env.x (wb + 6) (n - 6) :=
+  vec_drop env.x wb n 6 hn
+
+/-- **A run from the table.** With the run table at `tb`, `runAt` is the run's sum. -/
+theorem runAt_eq (t pre : List F) (tb wb n p len : UInt64) (htb : tb.toNat = t.length)
+    (hlen : t.length + 8192 + pre.length < 2 ^ 64) (hn : 6 ≤ n.toNat) (hl1 : 1 ≤ len.toNat)
+    (hl : len.toNat ≤ 64) :
+    (runAt (H := Model env) (t ++ tableList (vec env.x 0 6) (vec env.x wb 6) 4096 ++ pre) tb wb n p len : F) =
+      runSum (vec env.x 0 6) (vec env.x wb n) p.toNat len.toNat := by
+  have hρ : 6 ≤ (vec env.x wb n).length := by rw [vec_length]; exact hn
+  rw [runSum_split _ _ _ _ hρ hl1 hl, rho_take wb n hn, rho_drop wb n hn]
+  unfold runAt
+  dsimp only
+  have hoff := and63 p
+  have hm : (64 * (p &&& 63) + (len - 1)).toNat = 64 * (p.toNat % 64) + (len.toNat - 1) := by
+    have h1 : (len - 1).toNat = len.toNat - 1 := u_sub (by simp only [UInt64.reduceToNat]; omega)
+    have h2 : (64 * (p &&& 63)).toNat = 64 * (p.toNat % 64) := by
+      rw [u_mul (by rw [hoff]; simp only [UInt64.reduceToNat]; omega), hoff]; rfl
+    rw [u_add (by rw [h1, h2]; omega), h1, h2]
+  have hmlt : 64 * (p.toNat % 64) + (len.toNat - 1) < 4096 := by omega
+  have h2m : (2 * (64 * (p &&& 63) + (len - 1))).toNat = 2 * (64 * (p.toNat % 64) + (len.toNat - 1)) := by
+    rw [u_mul (by rw [hm]; simp only [UInt64.reduceToNat]; omega), hm]; rfl
+  have hi : (tb + 2 * (64 * (p &&& 63) + (len - 1))).toNat = t.length + 2 * (64 * (p.toNat % 64) + (len.toNat - 1)) := by
+    rw [u_add (by rw [h2m, htb]; omega), h2m, htb]
+  have hi1 : (tb + 2 * (64 * (p &&& 63) + (len - 1)) + 1).toNat =
+      t.length + (2 * (64 * (p.toNat % 64) + (len.toNat - 1)) + 1) := by
+    rw [u_add (by rw [hi]; simp only [UInt64.reduceToNat]; omega), hi]; rfl
+  obtain ⟨g1, g2⟩ := tableList_get (vec env.x 0 6) (vec env.x wb 6) 4096 _ hmlt
+  rw [show (64 * (p.toNat % 64) + (len.toNat - 1)) / 64 = p.toNat % 64 by omega,
+    show (64 * (p.toNat % 64) + (len.toNat - 1)) % 64 = len.toNat - 1 by omega] at g1 g2
+  have hA : (Ops.get (t ++ tableList (vec env.x 0 6) (vec env.x wb 6) 4096 ++ pre)
+      (tb + 2 * (64 * (p &&& 63) + (len - 1))) : Model env) =
+      tabA (vec env.x 0 6) (vec env.x wb 6) (p.toNat % 64) (len.toNat - 1) := by
+    rw [get_def, hi, List.append_assoc, getD_append_right,
+      getD_append_left _ _ _ (by rw [tableList_length]; omega), g1]
+  have hC : (Ops.get (t ++ tableList (vec env.x 0 6) (vec env.x wb 6) 4096 ++ pre)
+      (tb + 2 * (64 * (p &&& 63) + (len - 1)) + 1) : Model env) =
+      tabC (vec env.x 0 6) (vec env.x wb 6) (p.toNat % 64) (len.toNat - 1) := by
+    rw [get_def, hi1, List.append_assoc, getD_append_right,
+      getD_append_left _ _ _ (by rw [tableList_length]; omega), g2]
+  have hw0 : (Ops.eq (wb + 6) (n - 6) (p >>> 6) : Model env) = eqVec (vec env.x (wb + 6) (n - 6)) (p.toNat / 64) := by
+    rw [eq_def, u_shr _ _ (by decide)]; rfl
+  have hw1 : (Ops.eq (wb + 6) (n - 6) (p >>> 6 + 1) : Model env) =
+      eqVec (vec env.x (wb + 6) (n - 6)) (p.toNat / 64 + 1) := by
+    rw [eq_def, u_add (by rw [u_shr _ _ (by decide)]; have := p.toNat_lt; simp only [UInt64.reduceToNat]; omega),
+      u_shr _ _ (by decide)]; rfl
+  by_cases hc : (p &&& 63) + len ≤ 64
+  · have hc' : p.toNat % 64 + len.toNat ≤ 64 := by
+      have := UInt64.le_iff_toNat_le.1 hc; rw [u_add (by rw [hoff]; omega), hoff] at this; exact this
+    rw [ite_eq_left_of hc, mul_def, hA, hw0, tabC_zero _ _ _ _ (by omega), zero_mul, add_zero]
+  · have hc' : ¬ p.toNat % 64 + len.toNat ≤ 64 := fun h => hc (UInt64.le_iff_toNat_le.2 (by
+      rw [u_add (by rw [hoff]; omega), hoff]; exact h))
+    rw [ite_eq_right_of_not hc, add_def, mul_def, mul_def, hA, hC, hw0, hw1]
+
+end runs
 
 end Dsig.Verifier.WiringCEval
