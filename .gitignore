@@ -686,6 +686,7 @@ dreggference/web/public/*.wasm
 /qsag/validation/tests/fixtures/lean_kat_snapshot.json
 /qsag/validation/tests/fixtures/lean_cross_kat.jsonl
 /qsag/crates/qsag-solana-sbf/artifacts/qsag_solana_sbf.so
+/dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_rs.so
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_step.slcl
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_boot.slcl
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_step.slbc
