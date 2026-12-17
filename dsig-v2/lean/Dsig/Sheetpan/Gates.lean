@@ -64,6 +64,19 @@ def prod (acc : SL) : List SL → Nat → List TRow × SL
 /-- `Gates::eq` of the pairs `(x_j, y_j)`: the factors `1 + x_j + y_j`. -/
 def eqFactors (xs ys : List Ex) : List SL := (xs.zip ys).map fun (x, y) => ([x, y], one)
 
+/-- `Gates::eq` from slot `n`. -/
+def eqRows (xs ys : List Ex) (n : Nat) : List TRow × SL :=
+  prod ((eqFactors xs ys).headD (sl [])) (eqFactors xs ys).tail n
+
+/-- `Gates::product` of whole slots from slot `n`. -/
+def prodRows (xs : List Ex) (n : Nat) : List TRow × SL :=
+  prod (sl [xs.headD 0]) (xs.tail.map fun x => sl [x]) n
+
+/-- Horner steps `acc := gamma * acc + x` from slot `n`, for `x` in order. -/
+def horner (g : Ex) : List Ex → SL → Nat → List TRow × SL
+  | [], acc, _ => ([], acc)
+  | x :: xs, acc, n => let t := horner g xs (sl [.lit n]) (n + 1); (gate (sl [g]) acc (sl [x]) n :: t.1, t.2)
+
 /-- A list as a template list. -/
 def ofList {α : Type} : List α → Many α
   | [] => .nil

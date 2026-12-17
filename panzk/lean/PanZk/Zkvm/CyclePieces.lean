@@ -1,6 +1,7 @@
 import Dsig.Sheetpan.PinGateSound
 import Dsig.Sheetpan.TargetSound
 import Dsig.Sheetpan.FftSound
+import Dsig.Sheetpan.BsSound
 import PanZk.Zkvm.BinExtRecursion
 import PanZk.Zkvm.BinExtVole
 
@@ -59,25 +60,25 @@ theorem target_total (ps : List Nat) (seg : Nat → Seg)
         TargetSound.X reading (seg 0) Target.base :=
   TargetSound.total_eq reading_lawful seg rfl h
 
-/-- The constant one of the FFT rows reads as `1`. -/
-theorem fft_one : GatesSound.T reading Gates.one = 1 := by
+/-- The constant one of the `Gates` rows reads as `1`. -/
+theorem gates_one : GatesSound.T reading Gates.one = 1 := by
   simp only [GatesSound.T, Limbs.eval, Gates.one, reading]; decide +kernel
 
-/-- The FFT rows' equality product is `eq_eval` of `dsig_binfield::poly`
+/-- The `Gates` rows' equality product is `eq_eval` of `dsig_binfield::poly`
     (`BinExtRecursion.eqEvalChar2`). -/
-theorem fft_eq_prod : ∀ xs ys : List E,
+theorem eq_prod : ∀ xs ys : List E,
     GatesSound.eqProd (GatesSound.T reading Gates.one) xs ys = BinExtRecursion.eqEvalChar2 xs ys
   | [], [] => rfl
   | [], _ :: _ => rfl
   | _ :: _, [] => rfl
   | x :: xs, y :: ys => by
-    rw [GatesSound.eqProd, BinExtRecursion.eqEvalChar2, fft_eq_prod xs ys, fft_one]
+    rw [GatesSound.eqProd, BinExtRecursion.eqEvalChar2, eq_prod xs ys, gates_one]
 
 /-- **The FFT-GKR finals of a registered key, over `BinExt320`.** Any table
     that satisfies `Fft.template` at parameter words naming a profile of
     `Fft.profiles` passes, layer by layer, the final checks of
     `Radix4FftGkrSpec::verify` (`FftSound.Walk`, whose equality products are
-    `eqEvalChar2` by `fft_eq_prod`), and its output slots hold the claims,
+    `eqEvalChar2` by `eq_prod`), and its output slots hold the claims,
     `r0` and the coefficient point. -/
 theorem fft_accepts (p : Fft.Profile) (hp : p ∈ Fft.profiles) (ps : List Nat) (seg : Nat → Seg)
     (hps : ps.take 5 = p.header) (h : (Fft.template.piece ps).Holds reading seg) :
@@ -85,5 +86,24 @@ theorem fft_accepts (p : Fft.Profile) (hp : p ∈ Fft.profiles) (ps : List Nat) 
       ((List.range p.d).map fun i => GatesSound.pv reading (seg 0) ps (7 + i))
       (GatesSound.pv reading (seg 0) ps 5) :=
   FftSound.accepts reading_lawful p hp seg rfl hps h
+
+/-- **The BinExtShout finals of a registered SFR2 key, over `BinExt320`.**
+    Any table that satisfies `Bs.template` at parameter words `ps` has
+    `k_final = t_val * e_val`, `prod_final = eq(tau_i, r_i) * Π prod_finals`,
+    `oh_final = (eq(tau_m, z_m) + Π (tau_m ++ z_m)) * eq(tau_i2, z_i) * hot`, and
+    the indicator target `Σ_k gamma^k x_k` (the equality products are
+    `eqEvalChar2` by `eq_prod`). -/
+theorem bs_finals (ps : List Nat) (seg : Nat → Seg) (h : (Bs.template.piece ps).Holds reading seg) :
+    let v := GatesSound.V reading (seg 0) ps
+    let pv := GatesSound.pv reading (seg 0) ps
+    let o := GatesSound.T reading Gates.one
+    pv 2 = pv 0 * pv 1 ∧
+    pv 3 = GatesSound.eqProd o (Bs.tauI.map v) (Bs.rI.map v) * GatesSound.listProd (Bs.prodFinals.map v) ∧
+    pv 4 = (GatesSound.eqProd o (Bs.tauM.map v) (Bs.zM.map v) +
+        GatesSound.listProd ((Bs.tauM ++ Bs.zM).map v)) *
+      GatesSound.eqProd o (Bs.tauI2.map v) (Bs.zI.map v) * BsSound.hotPoly o (pv 5) (fun i => pv (14 + i)) ∧
+    GatesSound.X reading (seg 0) Bs.indTarget =
+      GatesSound.hornerEval (pv 6) ((Bs.prodFinals ++ Bs.ohFinals).map v) :=
+  BsSound.finals reading_lawful seg rfl h
 
 end PanZk.Zkvm.CyclePieces
