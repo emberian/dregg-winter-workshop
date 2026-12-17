@@ -82,7 +82,7 @@ open PanZk.Authmesh.Pool5Spend.SlabAt
 open PanZk.Authmesh.UniformBlindVc
   (keccakBankBlock keccakBankBlock_sat_slot allocKeccakBank allocKeccakBank_pubIoRev
    allocKeccakBank_sound absorbIntoSlotW absorbIntoSlotW_pubIoRev absorbIntoSlotW_sound
-   quadMerkleStepSlotW quadMerkleStepSlotW_pubIoRev quadMerkleClimbSlotW_sound)
+   quadMerkleStepSlotW quadMerkleStepSlotW_pubIoRev quadMerkleStepSlotW_adv quadMerkleClimbSlotW_sound)
 open PanZk.Authmesh.KeccakChunkBank
   (BankSlotOk bankBlocks bankBlocks_sat stdChunks stdChunks_cover stdChunks_capWords bankCapWords
    allocKeccakBankS absorbIntoBankSlotW absorbIntoBankSlotW_sound quadMerkleStepWithW
@@ -1325,58 +1325,146 @@ def pool5AssociationProofCircuit (d : Nat) : SlabCircuit :=
   let r := (pool5AssociationProofM d).run SlabSt.empty
   { r.2.toCircuit with blocks := [keccakBankBlock r.1.2 (poiKeccakSlotCount d)] }
 
-theorem pool5AssociationProofBody_sound (w : Nat → BitVec 64) (d keccakBase : Nat)
+/-- The association proof's openings `v` are the trace's own words from the body's first word `b`,
+in the order `pool5AssociationProofBody` allocates them at tree depth `d`: the dummy mask is word
+`b + 3`, the deposit's `noteCm` words `b + 7 ..< b + 11`, `depositLeafIdx` word `b + 11`,
+`busSalt` words `b + 12 ..< b + 16`, `assocLeafIdx` word `b + 16`; after the `20 * d` words of the
+clean-tree climb come `badGapLo` (`b + 19 + 20 * d`), `badGapHi` (`b + 20 + 20 * d`) and
+`gapSlotIdx` (`b + 23 + 20 * d`). The bus commitment, the clean leaf and the gap leaf the proof
+checks are therefore functions of these trace words. -/
+def PoiOpeningAt (w : Nat → BitVec 64) (b : Nat) {d : Nat} {poolScope : List (BitVec 64)}
+    {busSchema : BitVec 64} {poiLinkCommit cleanAssocRoot badGapRoot : List (BitVec 64)}
+    {modeMask : BitVec 64}
+    (v : ValidPool5AssociationProof d poolScope busSchema poiLinkCommit cleanAssocRoot badGapRoot
+      modeMask) : Prop :=
+  (v.isDummy = false → w (b + 3) = 0#64) ∧ (v.isDummy = true → w (b + 3) = BitVec.allOnes 64) ∧
+  v.noteCm = wordsAt w (b + 7) 4 ∧ v.depositLeafIdx = w (b + 11) ∧
+  v.busSalt = wordsAt w (b + 12) 4 ∧ v.assocLeafIdx = w (b + 16) ∧
+  v.badGapLo = w (b + 19 + 20 * d) ∧ v.badGapHi = w (b + 20 + 20 * d) ∧
+  v.gapSlotIdx = w (b + 23 + 20 * d)
+
+/-- Body soundness from the entry state `s`: a valid association proof whose openings are the
+trace's own words from `s.nextWord` (`PoiOpeningAt`). -/
+theorem pool5AssociationProofBody_soundAt (w : Nat → BitVec 64) (d keccakBase : Nat)
     (hd : 2 * d < 64)
     (hbank : ∀ idx, idx < poiKeccakSlotCount d →
       ∀ r ∈ emitTurboShake12OneBlock (keccakBase + idx * 325), r.Sat w)
-    (pub : Pool5PoiPubWires) :
-    SlabSound w (pool5AssociationProofBody d keccakBase pub)
+    (pub : Pool5PoiPubWires) (s : SlabSt) :
+    SlabSoundAt w s (pool5AssociationProofBody d keccakBase pub)
       (fun out => out = pub ∧
-        Nonempty (ValidPool5AssociationProof d
+        ∃ v : ValidPool5AssociationProof d
           (pub.poolScope.vals w) (pub.busSchema.val w)
           (pub.poiLinkCommit.vals w) (pub.cleanAssocRoot.vals w)
-          (pub.badGapRoot.vals w) (pub.modeMask.val w))) := by
+          (pub.badGapRoot.vals w) (pub.modeMask.val w),
+          PoiOpeningAt w s.nextWord v) := by
   unfold pool5AssociationProofBody
-  apply (allocPrivWord_sound w).step; intro mInc _
-  apply (allocPrivWord_sound w).step; intro mExc _
-  apply (allocPrivWord_sound w).step; intro mBoth _
-  apply (assertStrictOneHot3_sound w mInc mExc mBoth).step; intro _ hModeOH
-  apply (assertGatedEqConstW_sound w mInc pub.modeMask 0#64).step; intro _ hM0
-  apply (assertGatedEqConstW_sound w mExc pub.modeMask 1#64).step; intro _ hM1
-  apply (assertGatedEqConstW_sound w mBoth pub.modeMask 2#64).step; intro _ hM2
-  apply (allocPrivWord_sound w).step; intro isDummyMask _
-  apply (assertBoolW_sound w isDummyMask).step; intro _ hDumBool
-  apply (allocPrivWord_sound w).step; intro dummyFlag _
-  apply (emitRow_sound w _).step; intro _ hFlagRow
-  apply (allocPrivWord_sound w).step; intro needClean _
-  apply (emitRow_sound w _).step; intro _ hNeedCleanRow
-  apply (allocPrivWord_sound w).step; intro needGap _
-  apply (emitRow_sound w _).step; intro _ hNeedGapRow
-  apply (allocPrivVec_sound w 4).step; intro noteCm _
-  apply (allocPrivWord_sound w).step; intro depositLeafIdx _
-  apply (allocPrivVec_sound w 4).step; intro busSalt _
-  apply (absorbIntoSlotW_sound w _ busPortLinkTag
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s) fun mInc s1 e1 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s1) fun mExc s2 e2 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s2) fun mBoth s3 e3 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertStrictOneHot3_sound w mInc mExc mBoth) s3)
+    fun _ s4 e4 hModeOH => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertGatedEqConstW_sound w mInc pub.modeMask 0#64) s4)
+    fun _ s5 e5 hM0 => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertGatedEqConstW_sound w mExc pub.modeMask 1#64) s5)
+    fun _ s6 e6 hM1 => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertGatedEqConstW_sound w mBoth pub.modeMask 2#64) s6)
+    fun _ s7 e7 hM2 => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s7) fun isDummyMask s8 e8 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertBoolW_sound w isDummyMask) s8)
+    fun _ s9 e9 hDumBool => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s9) fun dummyFlag s10 e10 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (emitRow_sound w _) s10) fun _ s11 e11 hFlagRow => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s11) fun needClean s12 e12 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (emitRow_sound w _) s12) fun _ s13 e13 hNeedCleanRow => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s13) fun needGap s14 e14 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (emitRow_sound w _) s14) fun _ s15 e15 hNeedGapRow => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s15) fun noteCm s16 e16 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s16)
+    fun depositLeafIdx s17 e17 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s17) fun busSalt s18 e18 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (absorbIntoSlotW_sound w _ busPortLinkTag
     (WVec.ofSingle pub.busSchema ++w noteCm ++w WVec.ofSingle depositLeafIdx ++w
       pub.poolScope ++w WVec.ofSingle dummyFlag ++w busSalt) poolDomain
-    (hbank 0 (by unfold poiKeccakSlotCount; omega))).step; intro poiCalc hPoiCalc
-  apply (assertEqVec_sound w pub.poiLinkCommit poiCalc).step; intro _ hPoiEq
-  apply (allocPrivWord_sound w).step; intro assocLeafIdx _
-  apply (assertShiftRightZeroW_sound w assocLeafIdx (2 * d) hd).step; intro _ hAssocLt
-  apply (absorbIntoSlotW_sound w _ poiCleanLeafTag
+    (hbank 0 (by unfold poiKeccakSlotCount; omega))) s18) fun poiCalc s19 e19 hPoiCalc => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertEqVec_sound w pub.poiLinkCommit poiCalc) s19)
+    fun _ s20 e20 hPoiEq => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s20)
+    fun assocLeafIdx s21 e21 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertShiftRightZeroW_sound w assocLeafIdx (2 * d) hd) s21)
+    fun _ s22 e22 hAssocLt => ?_
+  refine SlabSoundAt.bind (SlabSound.at (absorbIntoSlotW_sound w _ poiCleanLeafTag
     (WVec.ofSingle depositLeafIdx ++w noteCm) poolDomain
-    (hbank 1 (by unfold poiKeccakSlotCount; omega))).step; intro cleanLeaf hCleanLeaf
-  apply (quadMerkleClimbSlotW_sound w keccakBase (poiKeccakSlotCount d) 2 d hd
-    (by unfold poiKeccakSlotCount; omega) hbank assocLeafIdx cleanLeaf).step
-  intro cleanRootCalc ⟨psC, hclen, hcwf, hcroot, hcmod⟩
-  apply (assertGatedEqVec_sound w needClean cleanRootCalc pub.cleanAssocRoot).step; intro _ hCleanEq
-  apply (allocPrivWord_sound w).step; intro oneW _
-  apply (assertEqConstW_sound w oneW 1#64).step; intro _ hOne
-  apply (addNoOverflowW_sound w depositLeafIdx oneW).step; intro depositKey hDepKey
-  apply (allocPrivWord_sound w).step; intro badGapLo _
-  apply (allocPrivWord_sound w).step; intro badGapHi _
-  apply (assertGatedLtW_sound w needGap badGapLo depositKey).step; intro _ hLoLt
-  apply (assertGatedLtW_sound w needGap depositKey badGapHi).step; intro _ hHiGt
-  apply (allocPrivWord_sound w).step; intro gapSlotIdx _
+    (hbank 1 (by unfold poiKeccakSlotCount; omega))) s22) fun cleanLeaf s23 e23 hCleanLeaf => ?_
+  refine SlabSoundAt.bind (SlabSound.at (quadMerkleClimbSlotW_sound w keccakBase
+    (poiKeccakSlotCount d) 2 d hd (by unfold poiKeccakSlotCount; omega) hbank assocLeafIdx
+    cleanLeaf) s23) fun cleanRootCalc s24 e24 ⟨psC, hclen, hcwf, hcroot, hcmod⟩ => ?_
+  refine SlabSoundAt.bind (SlabSound.at
+    (assertGatedEqVec_sound w needClean cleanRootCalc pub.cleanAssocRoot) s24)
+    fun _ s25 e25 hCleanEq => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s25) fun oneW s26 e26 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertEqConstW_sound w oneW 1#64) s26)
+    fun _ s27 e27 hOne => ?_
+  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w depositLeafIdx oneW) s27)
+    fun depositKey s28 e28 hDepKey => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s28) fun badGapLo s29 e29 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s29) fun badGapHi s30 e30 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertGatedLtW_sound w needGap badGapLo depositKey) s30)
+    fun _ s31 e31 hLoLt => ?_
+  refine SlabSoundAt.bind (SlabSound.at (assertGatedLtW_sound w needGap depositKey badGapHi) s31)
+    fun _ s32 e32 hHiGt => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s32) fun gapSlotIdx s33 e33 _ => ?_
+  have n4 : s4.nextWord = s3.nextWord := congrArg (fun p => p.2.nextWord) e4
+  have n5 : s5.nextWord = s4.nextWord := congrArg (fun p => p.2.nextWord) e5
+  have n6 : s6.nextWord = s5.nextWord := congrArg (fun p => p.2.nextWord) e6
+  have n7 : s7.nextWord = s6.nextWord := congrArg (fun p => p.2.nextWord) e7
+  have n9 : s9.nextWord = s8.nextWord := congrArg (fun p => p.2.nextWord) e9
+  have n11 : s11.nextWord = s10.nextWord := congrArg (fun p => p.2.nextWord) e11
+  have n13 : s13.nextWord = s12.nextWord := congrArg (fun p => p.2.nextWord) e13
+  have n15 : s15.nextWord = s14.nextWord := congrArg (fun p => p.2.nextWord) e15
+  have n19 : s19.nextWord = s18.nextWord := congrArg (fun p => p.2.nextWord) e19
+  have n20 : s20.nextWord = s19.nextWord := congrArg (fun p => p.2.nextWord) e20
+  have n22 : s22.nextWord = s21.nextWord := congrArg (fun p => p.2.nextWord) e22
+  have n23 : s23.nextWord = s22.nextWord := congrArg (fun p => p.2.nextWord) e23
+  have n24 : s24.nextWord = s23.nextWord + d * 20 :=
+    (foldRangeM_adv d cleanLeaf _ fun t cur =>
+      quadMerkleStepSlotW_adv (keccakBase + (2 + t) * 325) assocLeafIdx t cur).of_run e24
+  have n25 : s25.nextWord = s24.nextWord := congrArg (fun p => p.2.nextWord) e25
+  have n27 : s27.nextWord = s26.nextWord := congrArg (fun p => p.2.nextWord) e27
+  have n28 : s28.nextWord = s27.nextWord + 1 := congrArg (fun p => p.2.nextWord) e28
+  have n31 : s31.nextWord = s30.nextWord + 1 := congrArg (fun p => p.2.nextWord) e31
+  have n32 : s32.nextWord = s31.nextWord + 1 := congrArg (fun p => p.2.nextWord) e32
+  have m1 := (allocPrivWord_run e1).2
+  have m2 := (allocPrivWord_run e2).2
+  have m3 := (allocPrivWord_run e3).2
+  obtain ⟨pDum, m8⟩ := allocPrivWord_run e8
+  have m10 := (allocPrivWord_run e10).2
+  have m12 := (allocPrivWord_run e12).2
+  have m14 := (allocPrivWord_run e14).2
+  obtain ⟨pCm, m16⟩ := allocPrivVec_run w e16
+  obtain ⟨pDep, m17⟩ := allocPrivWord_run e17
+  obtain ⟨pBus, m18⟩ := allocPrivVec_run w e18
+  obtain ⟨pAssoc, m21⟩ := allocPrivWord_run e21
+  have m26 := (allocPrivWord_run e26).2
+  obtain ⟨pLo, m29⟩ := allocPrivWord_run e29
+  obtain ⟨pHi, m30⟩ := allocPrivWord_run e30
+  obtain ⟨pGap, -⟩ := allocPrivWord_run e33
+  have qDum : isDummyMask.val w = w (s.nextWord + 3) := by
+    rw [pDum, show s7.nextWord = s.nextWord + 3 by omega]; rfl
+  have qCm : noteCm.vals w = wordsAt w (s.nextWord + 7) 4 := by
+    rw [pCm, show s15.nextWord = s.nextWord + 7 by omega]
+  have qDep : depositLeafIdx.val w = w (s.nextWord + 11) := by
+    rw [pDep, show s16.nextWord = s.nextWord + 11 by omega]; rfl
+  have qBus : busSalt.vals w = wordsAt w (s.nextWord + 12) 4 := by
+    rw [pBus, show s17.nextWord = s.nextWord + 12 by omega]
+  have qAssoc : assocLeafIdx.val w = w (s.nextWord + 16) := by
+    rw [pAssoc, show s20.nextWord = s.nextWord + 16 by omega]; rfl
+  have qLo : badGapLo.val w = w (s.nextWord + 19 + 20 * d) := by
+    rw [pLo, show s28.nextWord = s.nextWord + 19 + 20 * d by omega]; rfl
+  have qHi : badGapHi.val w = w (s.nextWord + 20 + 20 * d) := by
+    rw [pHi, show s29.nextWord = s.nextWord + 20 + 20 * d by omega]; rfl
+  have qGap : gapSlotIdx.val w = w (s.nextWord + 23 + 20 * d) := by
+    rw [pGap, show s32.nextWord = s.nextWord + 23 + 20 * d by omega]; rfl
+  apply SlabSound.at
   apply (assertShiftRightZeroW_sound w gapSlotIdx (2 * d) hd).step; intro _ hGapLt
   apply (absorbIntoSlotW_sound w _ poiGapLeafTag
     (WVec.ofSingle badGapLo ++w WVec.ofSingle badGapHi) poolDomain
@@ -1439,10 +1527,12 @@ theorem pool5AssociationProofBody_sound (w : Nat → BitVec 64) (d keccakBase : 
     have hNG : (pub.modeMask.val w = 1#64 ∨ pub.modeMask.val w = 2#64) →
         needGap.val w = BitVec.allOnes 64 := fun hm => by
       rw [← hNeedGapEq, hNotDum, BitVec.not_zero, hWantGap hm, BitVec.allOnes_and]
-    refine ⟨rfl, ⟨⟨false, noteCm.vals w, depositLeafIdx.val w, busSalt.vals w,
+    refine ⟨rfl, ⟨false, noteCm.vals w, depositLeafIdx.val w, busSalt.vals w,
       assocLeafIdx.val w, gapSlotIdx.val w, badGapLo.val w, badGapHi.val w,
       noteCm.vals_length w, busSalt.vals_length w, hModeValid, by simpa using hPoiFinal,
-      hAssoc4, hGap4, hKeyNoOv, ?_, ?_, ?_, ?_⟩⟩⟩
+      hAssoc4, hGap4, hKeyNoOv, ?_, ?_, ?_, ?_⟩,
+      fun _ => qDum.symm.trans hNotDum, fun h => Bool.noConfusion h, qCm, qDep, qBus, qAssoc,
+      qLo, qHi, qGap⟩
     · intro _ hm
       refine ⟨psC, hclen, hcwf, ?_, ?_⟩
       · rw [← hCleanLeafEq, ← hcroot, hCleanEq (hNC hm)]
@@ -1458,13 +1548,27 @@ theorem pool5AssociationProofBody_sound (w : Nat → BitVec 64) (d keccakBase : 
         (noteCm.vals w) (depositLeafIdx.val w) (pub.poolScope.vals w) 1#64 (busSalt.vals w) := by
       rw [hPoiEq, hPoiCalc, turboShake1Block32_eq_hash32Lo]
       simp [poiBusCommit, poiBusWords, hFlag1, List.append_assoc]
-    exact ⟨rfl, ⟨⟨true, noteCm.vals w, depositLeafIdx.val w, busSalt.vals w,
+    exact ⟨rfl, ⟨true, noteCm.vals w, depositLeafIdx.val w, busSalt.vals w,
       assocLeafIdx.val w, gapSlotIdx.val w, badGapLo.val w, badGapHi.val w,
       noteCm.vals_length w, busSalt.vals_length w, hModeValid, by simpa using hPoiFinal,
       hAssoc4, hGap4, hKeyNoOv, (fun h _ => nomatch h), (fun h _ => nomatch h),
-      (fun h _ => nomatch h), (fun h _ => nomatch h)⟩⟩⟩
+      (fun h _ => nomatch h), (fun h _ => nomatch h)⟩,
+      fun h => Bool.noConfusion h, fun _ => qDum.symm.trans hIsDum, qCm, qDep, qBus, qAssoc,
+      qLo, qHi, qGap⟩
 
-/-- **Circuit Soundness (`pool5AssociationProofCircuit_sat_implies_valid`, no hash assumption).** -/
+/-- The state `pool5AssociationProofM d` runs its body from: after the `18` public words and the
+`poiKeccakSlotCount d` bank slots. -/
+def poiBodyEntry (d : Nat) : SlabSt :=
+  ((allocKeccakBank (poiKeccakSlotCount d)).run (allocPool5PoiPub.run SlabSt.empty).2).2
+
+theorem poiBodyEntry_nextWord (d : Nat) :
+    (poiBodyEntry d).nextWord = 18 + 325 * poiKeccakSlotCount d := by
+  show 18 + poiKeccakSlotCount d * 325 = _
+  rw [Nat.mul_comm]
+
+/-- **Circuit Soundness (`pool5AssociationProofCircuit_sat_implies_valid`, no hash assumption).**
+A satisfying trace is a valid association proof of its statement whose openings are the trace's
+own words (`PoiOpeningAt`) from the body's first word, `18 + 325 * poiKeccakSlotCount d`. -/
 theorem pool5AssociationProofCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
     (poolScope : List (BitVec 64)) (busSchema : BitVec 64)
     (poiLinkCommit cleanAssocRoot badGapRoot : List (BitVec 64)) (modeMask : BitVec 64)
@@ -1473,8 +1577,9 @@ theorem pool5AssociationProofCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 6
     (w : Nat → BitVec 64)
     (hsat : (pool5AssociationProofCircuit d).Sat
       (mkPoiPubIo poolScope busSchema poiLinkCommit cleanAssocRoot badGapRoot modeMask) w) :
-    Nonempty (ValidPool5AssociationProof d poolScope busSchema poiLinkCommit
-      cleanAssocRoot badGapRoot modeMask) := by
+    ∃ v : ValidPool5AssociationProof d poolScope busSchema poiLinkCommit
+      cleanAssocRoot badGapRoot modeMask,
+      PoiOpeningAt w (18 + 325 * poiKeccakSlotCount d) v := by
   rw [sat_iff_blocks] at hsat
   obtain ⟨hio_raw, hblks, hand_raw, _, _⟩ := hsat
   let rM := (pool5AssociationProofM d).run SlabSt.empty
@@ -1506,7 +1611,10 @@ theorem pool5AssociationProofCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 6
           (allocPool5PoiPub.run SlabSt.empty).2).2).2.RowsSat w := by
     rw [hrM_pub, hrM_eq]
     simpa [rM, pool5AssociationProofM] using hrows
-  have ⟨_, hValid⟩ := (pool5AssociationProofBody_sound w d rM.1.2 hd hbank rM.1.1).hold _ hbodySat
+  have ⟨_, V, hV⟩ := pool5AssociationProofBody_soundAt w d rM.1.2 hd hbank rM.1.1 _ hbodySat
+  rw [show ((allocKeccakBank (poiKeccakSlotCount d)).run
+      (allocPool5PoiPub.run SlabSt.empty).2).2.nextWord = 18 + 325 * poiKeccakSlotCount d from
+    poiBodyEntry_nextWord d] at hV
   let out := rM.1.1
   change mkPoiPubIo _ _ _ _ _ _ = out.toPubIo w at hio
   unfold mkPoiPubIo Pool5PoiPubWires.toPubIo at hio
@@ -1518,18 +1626,21 @@ theorem pool5AssociationProofCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 6
   have eSch : busSchema = out.busSchema.val w := (List.cons.inj eSchL).1
   have eMode : modeMask = out.modeMask.val w := (List.cons.inj eModeL).1
   rw [eScope, eSch, ePoi, eClean, eGap, eMode]
-  exact hValid
+  exact ⟨V, hV⟩
 
 /-- Two satisfying traces checked against the same JoinSplit and policy yield the
-v1 witnesses required by `tooth_poi_cannot_forge_dummy_for_real_input`. -/
+v1 witnesses required by `tooth_poi_cannot_forge_dummy_for_real_input`, each with its openings at
+its own trace's words. -/
 theorem pool5AssociationProofCircuit_joinSplitV1 {d : Nat} (hd : 2 * d < 64)
     {scope link0 link1 clean gap : List (BitVec 64)}
     {mode : BitVec 64} {words0 words1 : List (BitVec 64)} {w0 w1 : Nat → BitVec 64}
     (hs0 : (pool5AssociationProofCircuit d).Sat words0 w0)
     (hs1 : (pool5AssociationProofCircuit d).Sat words1 w1)
     (h : checkJoinSplitPoiV1 scope link0 link1 clean gap mode words0 words1 = true) :
-    Nonempty (ValidPool5AssociationProof d scope poiBusSchemaV1 link0 clean gap mode) ∧
-    Nonempty (ValidPool5AssociationProof d scope poiBusSchemaV1 link1 clean gap mode) := by
+    (∃ v0 : ValidPool5AssociationProof d scope poiBusSchemaV1 link0 clean gap mode,
+      PoiOpeningAt w0 (18 + 325 * poiKeccakSlotCount d) v0) ∧
+    (∃ v1 : ValidPool5AssociationProof d scope poiBusSchemaV1 link1 clean gap mode,
+      PoiOpeningAt w1 (18 + 325 * poiKeccakSlotCount d) v1) := by
   obtain ⟨⟨hs, hl0, hl1, hc, hg⟩, sat0, sat1⟩ := checkJoinSplitPoiV1_sound
     (fun io => (pool5AssociationProofCircuit d).Sat io w0)
     (fun io => (pool5AssociationProofCircuit d).Sat io w1) hs0 hs1 h
@@ -1541,7 +1652,10 @@ theorem pool5AssociationProofCircuit_joinSplitV1 {d : Nat} (hd : 2 * d < 64)
 /-- **Tree-Level Soundness (`pool5AssociationProofCircuit_sound`):**
 Against any clean association-set tree `cleanLeaves` (`pool5Root d cleanLeaves`) and any sorted-gap
 bad-deposits tree `badGapLeaves` (`pool5Root d badGapLeaves`), every satisfying trace yields a
-`ValidPool5AssociationProof` whose active branch(es) are `SlotResolved` in their respective trees. -/
+`ValidPool5AssociationProof` whose openings are the trace's own words (`PoiOpeningAt`, from word
+`18 + 325 * poiKeccakSlotCount d`) and whose active branch(es) are `SlotResolved` in their
+respective trees: the slot holds the leaf, or the leaf is the empty leaf, or a path from it reaches
+the root at its index and every such path, the trace's own included, has two colliding node calls. -/
 theorem pool5AssociationProofCircuit_sound (d : Nat) (hd : 2 * d < 64)
     (cleanLeaves badGapLeaves : Pool)
     (hclean : ∀ j leaf, cleanLeaves j = some leaf → leaf.length = 4)
@@ -1554,6 +1668,7 @@ theorem pool5AssociationProofCircuit_sound (d : Nat) (hd : 2 * d < 64)
         (pool5Root d cleanLeaves) (pool5Root d badGapLeaves) modeMask) w) :
     ∃ (v : ValidPool5AssociationProof d poolScope busSchema poiLinkCommit
         (pool5Root d cleanLeaves) (pool5Root d badGapLeaves) modeMask),
+      PoiOpeningAt w (18 + 325 * poiKeccakSlotCount d) v ∧
       (v.isDummy = false → (modeMask = 0#64 ∨ modeMask = 2#64) →
         SlotResolved d cleanLeaves (assocCleanLeaf v.depositLeafIdx v.noteCm) v.assocLeafIdx.toNat) ∧
       (v.isDummy = false → (modeMask = 1#64 ∨ modeMask = 2#64) →
@@ -1562,9 +1677,10 @@ theorem pool5AssociationProofCircuit_sound (d : Nat) (hd : 2 * d < 64)
     treeNode_length (poolLeaf cleanLeaves) (poolLeaf_length cleanLeaves hclean) d 0
   have hGLen : (pool5Root d badGapLeaves).length = 4 :=
     treeNode_length (poolLeaf badGapLeaves) (poolLeaf_length badGapLeaves hgap) d 0
-  obtain ⟨v⟩ := pool5AssociationProofCircuit_sat_implies_valid d hd poolScope busSchema poiLinkCommit
-    (pool5Root d cleanLeaves) (pool5Root d badGapLeaves) modeMask hScope hPoi hCLen hGLen w hsat
-  exact ⟨v,
+  obtain ⟨v, hv⟩ := pool5AssociationProofCircuit_sat_implies_valid d hd poolScope busSchema
+    poiLinkCommit (pool5Root d cleanLeaves) (pool5Root d badGapLeaves) modeMask hScope hPoi hCLen
+    hGLen w hsat
+  exact ⟨v, hv,
     fun hr hm => slotResolved_of_member d cleanLeaves hclean rfl (v.hcleanMember hr hm),
     fun hr hm => slotResolved_of_member d badGapLeaves hgap rfl (v.hgapMember hr hm)⟩
 
@@ -1702,7 +1818,7 @@ theorem tooth_poi_invalid_mode_unsat (d : Nat) (hd : 2 * d < 64)
     ¬ (pool5AssociationProofCircuit d).Sat
       (mkPoiPubIo poolScope busSchema poiLinkCommit cleanAssocRoot badGapRoot modeMask) w := by
   intro hsat
-  obtain ⟨v⟩ := pool5AssociationProofCircuit_sat_implies_valid d hd
+  obtain ⟨v, -⟩ := pool5AssociationProofCircuit_sat_implies_valid d hd
     poolScope busSchema poiLinkCommit cleanAssocRoot badGapRoot modeMask
     hScope hPoi hClean hGap w hsat
   rcases v.hmodeValid with h0 | h1 | h2
@@ -1929,7 +2045,7 @@ end PanZk.Authmesh.Pool5JoinSplitAndPoi
   PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBankedCircuit_sound
   PanZk.Authmesh.Pool5JoinSplitAndPoi.jsBankCounts_sum
   PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_banked_distinct_nullifiers_unsat
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofBody_sound
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofBody_soundAt
   PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_sat_implies_valid
   PanZk.Authmesh.Pool5JoinSplitAndPoi.checkJoinSplitPoiV1_sound
   PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_joinSplitV1
