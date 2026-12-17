@@ -5,16 +5,16 @@ import { checkSignatures } from "./transaction-signature";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, textBytes } from "./encoding";
 import { deployment, DEVNET_GENESIS, PROGRAM, VERIFIER, type Deployment } from "./pool5-deployment";
-import { capturedCosts, indexedStatement, inspect, inspectTransfer, pathRoot, POOL, SAMPLE, TRANSFER,
+import { indexedStatement, inspect, inspectTransfer, pathRoot,
   type Account, type Capture, type Event, type Tx } from "./coreceipt";
-import { inspectPayword, PAYWORD } from "./payword-statement";
-import { hasCapturedProofs, proofKey, proofAsset as asset, capturedProofs, FUNDED_SWAP, liveProofs, type ProofStage } from "./proof-history";
+import { inspectPayword } from "./payword-statement";
+import { hasCapturedProofs, proofAsset as asset, captured, capturedProofs, liveProofs, type ProofStage } from "./proof-history";
 import { DreggFiApi } from "./api";
 import type { Archive } from "./stage";
 import { replay } from "./replay-proof";
 import { solanaDeployment } from "./site";
 
-export type Evidence = { active?: Deployment; paths?: Capture["path"][] } &
+export type Evidence = { active: Deployment; paths?: Capture["path"][] } &
   Pick<Capture, "transaction" | "pool"> & Partial<Pick<Capture, "path" | "leaf" | "history">>;
 export type ProofEvidence = {
   kind: ProofStage["kind"]; stage: string; receipt: string; words: Uint8Array;
@@ -30,7 +30,7 @@ function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message);
 }
 export function readStatement({transaction, pool, active}: Evidence, sig: string) {
-  return (active && (inspectTransfer(transaction, pool, sig, active) ?? inspectPayword(transaction, pool, sig, active)))
+  return inspectTransfer(transaction, pool, sig, active) ?? inspectPayword(transaction, pool, sig, active)
     ?? inspect(transaction, pool, sig, active);
 }
 function statements(data: Evidence, signature: string) {
@@ -86,7 +86,6 @@ function complete(data: Evidence, signature: string, stages: ProofStage[]) {
       rows.every((r, i) => natural(r.cu) && natural(r.fee) && (r.stage === undefined || natural(r.stage)) &&
         ["init", "upload", "freeze", "verify", "settle"].includes(r.phase) &&
         natural(r.end) && r.end >= (rows[i-1]?.end ?? 0)), "Invalid upload or cost record.");
-    if (signature === SAMPLE) check(capturedCosts(history, archive, t.meta.fee), "Swap archive differs from the capture.");
     return { ...p, proof, vk, archive, history, key };
   });
   return { signature, data: {...data, history: stages.at(-1)!.history}, proofs };
@@ -107,10 +106,10 @@ function encodeStage(p: ProofEvidence) {
 }
 function payload({signature, data, proofs}: EvidenceBundle) {
   const {active, transaction, pool, path, leaf, paths} = data;
-  const status = active ? {
-    network: "solana-devnet", dreggfi_program_id: PROGRAM, dsig_verifier_program_id: VERIFIER,
+  const status = {
+    network: "solana-" + solanaDeployment().cluster, dreggfi_program_id: PROGRAM, dsig_verifier_program_id: VERIFIER,
     pool_id: bytesToHex(active.id), pool_scope: active.scope, pool5_pda: active.address,
-  } : undefined;
+  };
   return {schema, genesis: DEVNET_GENESIS, signature, status, transaction, pool, path, leaf, paths,
     proofs: proofs.map(encodeStage)};
 }
@@ -123,11 +122,11 @@ export async function decodeEvidence(input: string, signal?: AbortSignal): Promi
   const doc = JSON.parse(input);
   const {sha256: checksum, ...body} = (doc.evidence ?? doc) as ReturnType<typeof payload> & {sha256: string};
   check(body.schema === schema && body.genesis === DEVNET_GENESIS && signaturePattern.test(body.signature),
-    "Expected a DreggFi Devnet proof JSON file.");
+    "Expected a DreggFi proof JSON file from this build's Solana cluster.");
   check(hash(textBytes(JSON.stringify(body))) === checksum, "Evidence checksum mismatch.");
   const { signature, status, pool, transaction, paths, path, leaf } = body;
-  check((signature === SAMPLE) === (status === undefined), "Wrong Pool5 deployment for this transaction.");
-  const data: Evidence = {transaction, pool, ...(status && {active: deployment(status)}),
+  check(status !== undefined, "Missing the Pool5 deployment of this transaction.");
+  const data: Evidence = {transaction, pool, active: deployment(status),
     ...(paths && { paths }), ...(path && {path}), ...(leaf !== undefined && {leaf})};
   check(Array.isArray(body.proofs) && [1, 2].includes(body.proofs.length), "Unexpected proof count.");
   function decode(blob: ReturnType<typeof binary>) {
@@ -200,29 +199,16 @@ export async function verifyProof(p: ProofEvidence, signal?: AbortSignal): Promi
   });
 }
 
-const transferCapture = "836cc9af24877cdfb2fdaafc7d13b1bc8ccf922d80c19203b619ee0e6768df69";
-export const examples = [TRANSFER, SAMPLE, FUNDED_SWAP, PAYWORD];
-export const archived = (sig: string) => examples.includes(sig) || hasCapturedProofs(sig);
+/** The recorded settlements of this deployment the explorer offers, by role. */
+export const examples = {
+  transfer: captured("transfer")?.signature, swap: captured("swap")?.signature, payword: captured("payword")?.signature,
+};
+export const archived = hasCapturedProofs;
 async function capture(sig: string) {
-  if (sig !== TRANSFER && sig !== SAMPLE) {
-    const found = await capturedProofs(sig);
-    check(found, "Missing capture.");
-    const {stages, ...data} = found;
-    return complete(data, sig, stages);
-  }
-  const name = sig === TRANSFER ? "transfer" : "coreceipt";
-  const [bytes, proof, vk, costs] = await Promise.all([
-    asset(name + "-devnet.json"), asset(name + "-proof.bin"), proofKey(sig === SAMPLE ? "fill" : "transfer"),
-    sig === SAMPLE ? asset("coreceipt-cost.json") : undefined,
-  ]);
-  if (sig === TRANSFER) check(hash(bytes) === transferCapture, "Transfer evidence checksum mismatch.");
-  const json = (b: Uint8Array) => JSON.parse(new TextDecoder().decode(b));
-  const {status, transaction, pool, history, path, leaf, paths, archive, key: account} = json(bytes);
-  const data: Evidence = { transaction, pool, history, ...(status && { active: deployment(status) }),
-    ...(path && { path, leaf }), ...(paths && { paths }) };
-  // The historical Pool5 key is pinned by scripts/rebuild-coreceipt.mjs.
-  const key = sig === SAMPLE ? "8JSYp6iRPXMTeh1oPDFxZeSNCXXhevjDLgCF1LrHm47X" : account;
-  return complete(data, sig, [{ ...statements(data, sig)[0]!, key, history, archive: costs ? json(costs) : archive, proof, vk }]);
+  const found = await capturedProofs(sig);
+  check(found, "Missing capture.");
+  const {stages, ...data} = found;
+  return complete(data, sig, stages);
 }
 
 async function rpc<T>(method: string, ...params: unknown[]): Promise<T> {
@@ -233,23 +219,23 @@ async function rpc<T>(method: string, ...params: unknown[]): Promise<T> {
     signal: AbortSignal.timeout(13000),
     credentials: "omit",
   });
-  if (!response.ok) throw Error("Devnet RPC HTTP " + response.status);
+  if (!response.ok) throw Error("Solana RPC HTTP " + response.status);
   const body = await response.json();
   if (!body.result) throw Error("No finalized " + method + " result available");
   return body.result as T;
 }
 
 export async function loadEvidence(sig: string, refresh = false): Promise<EvidenceBundle> {
-  check(signaturePattern.test(sig), "Enter a Devnet signature for a transfer, swap or PayWord close.");
+  check(signaturePattern.test(sig), "Enter a Solana signature for a transfer, swap or PayWord close.");
   const featured = archived(sig);
   if (featured && !refresh) return capture(sig);
   const api = new DreggFiApi(location.origin);
-  const active = sig === SAMPLE ? undefined : deployment(await api.status());
+  const active = deployment(await api.status());
   const [transaction, pool] = await Promise.all([
     rpc<Tx>("getTransaction", sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "finalized" }),
-    rpc<Account>("getAccountInfo", active?.address ?? POOL, { encoding: "base64", commitment: "finalized" }),
+    rpc<Account>("getAccountInfo", active.address, { encoding: "base64", commitment: "finalized" }),
   ]);
-  const data: Evidence = { transaction, pool, ...(active ? { active } : {}) };
+  const data: Evidence = { transaction, pool, active };
   const f = readStatement(data, sig);
   const captured = featured && await capture(sig);
   await Promise.allSettled([
@@ -285,7 +271,6 @@ export async function loadEvidence(sig: string, refresh = false): Promise<Eviden
 
 export async function recoverEvidence(bundle: EvidenceBundle, progress: (done:number,total:number)=>void, signal: AbortSignal) {
   const {data, signature} = bundle;
-  check(data.active, "Missing Pool5 deployment.");
   const stages = await liveProofs(data.transaction, data.pool, data.active, progress, signal);
   return complete(data, signature, stages);
 }

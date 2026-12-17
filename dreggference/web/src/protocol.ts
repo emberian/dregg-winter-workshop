@@ -8,7 +8,7 @@ import { mountFreshPayment } from "./flows/fresh-payment";
 import { mountRecipient } from "./flows/recipient";
 import { mountInferenceReceipt } from "./flows/inference-receipt";
 import type { Flow, Run } from "./flows/model";
-import { SAMPLE } from "./coreceipt";
+import { captured } from "./site";
 import { encodeEvidence, loadEvidence } from "./evidence";
 import { encodeObjects, inspectObject, offerObject } from "./image";
 import { openEvidence } from "./image-evidence";
@@ -245,7 +245,9 @@ function recordControls(root: HTMLElement, record: RecordEntry) {
     note.textContent = "Reading public evidence…";
     try {
       if (flow.id === "swap") {
-        const bundle = await loadEvidence(SAMPLE);
+        const sig = captured("swap")?.signature;
+        if (!sig) throw Error("No swap was recorded on this deployment.");
+        const bundle = await loadEvidence(sig);
         if (!root.isConnected) return;
         if (inspect) await openEvidence(bundle);
         else exportRecord(record, { evidence: JSON.parse(encodeEvidence(bundle)) });

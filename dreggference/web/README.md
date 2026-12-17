@@ -36,10 +36,11 @@ Rust changes. Use `PREVIEW_PORT` to choose a different loopback port.
 ### Recorded examples
 
 [Encrypted inference](https://fi-demo.dregg.pro/#image/inference) follows
-a two-token purchase on Devnet. Choose [the browser settlement](https://fi-demo.dregg.pro/#image/browser),
+a two-token purchase when one was recorded on the deployment. Choose
+[the PayWord close](https://fi-demo.dregg.pro/#image/payword),
 [a Solana transfer](https://fi-demo.dregg.pro/#image/transfer),
 [the Sepolia vault payment](https://fi-demo.dregg.pro/#image/sepolia),
-[the funded swap](https://fi-demo.dregg.pro/#image/swap) or
+[the swap](https://fi-demo.dregg.pro/#image/swap) or
 [32 payment calls](https://fi-demo.dregg.pro/#image/history) to change
 the objects underneath the diagram. Animation time explains the order of
 operations. The transaction history has the recorded slots and resource costs.
@@ -751,37 +752,40 @@ and spendability.
 Build the verifier with `bash scripts/build-explorer.sh` or the wallet build.
 Run `node scripts/explorer-check.mjs` for the CoReceipt checks. With Playwright
 available, `node scripts/transfer-explorer-check.mjs` exercises the integrated
-inspector on both captures. For a standalone transfer archive, run
-`node scripts/pack-transfer.mjs /path/to/new.html`. Pass that file to
+inspector on the recorded captures. For a standalone archive of the recorded
+private send, run `node scripts/pack-transfer.mjs /path/to/new.html`. Pass that file to
 `node scripts/transfer-explorer-check.mjs /path/to/new.html` for an offline check.
 The standalone page can also open proof JSON for any supported settlement.
 Run `node scripts/evidence-check.mjs` with Playwright and Chrome for the
 browser checks.
 
-Run these commands from this directory. Keep the public RPC cache outside
-the web root.
+Run these commands from this directory. Keep the RPC cache outside the web root.
 
-* `node scripts/proof-history-check.mjs` checks the two additional sends, the
-  funded swap and three PayWord settlements, including the
-  [browser purchase](https://fi-demo.dregg.pro/#explorer/6pWotjc1so3jzLtd5b7G9TM7s2eMr5Mz2btEBPCVGG8mPcJWLJYbN5wmEe9j5oicmPXga14mp7rgsbmkN3Lq63h).
+The Solana captures belong to one deployment. `public/captures/<network>/`
+holds the settlements recorded on it (a private send, a PayWord close, a swap,
+an inference purchase's PayWord close: whichever were recorded), their proofs,
+the deployment's four verifier keys and `captures.json`, the manifest of
+every pin. The site build recomputes the manifest from the files and the
+network description and fails on any difference, including a capture of
+another deployment. A deployment without captures builds, and each card,
+example and walkthrough says nothing was recorded.
+
+* `node scripts/rebuild-proof-history.mjs CACHE --fetch --network RUN/solana/network.json --journeys RUN/journeys.json`
+  records a fresh deployment: `--network` names it (a description path or a
+  name under `ops/network`, default devnet), `--journeys` gives the
+  signatures (`joinsplit`, `payword`, `swap`, `inference`; the deposit and
+  memo journeys carry no proof). `--rpc URL` reads elsewhere than the
+  description's RPC, `--relay URL` adds Merkle openings from that relay's
+  `/v1/sync`, `--dry-run` prints the plan. It recovers each stage from its
+  signed uploads, replays every proof, checks every key against the digest
+  the pool registered, and only then replaces the capture directory, printing
+  each file it wrote. Without `--fetch` it reads only the cache, so a
+  throttled run resumes.
+* `node scripts/proof-history-check.mjs [CACHE]` checks every recorded proof,
+  altered proofs, stage metadata and signatures; with the cache it recovers
+  every upload again and refuses a missing one.
   `node scripts/proof-layout-check.mjs` checks the statement and proof byte
-  layouts.
-* `node scripts/rebuild-proof-history.mjs /path/to/cache --fetch` rebuilds
-  those seven proofs from finalized transaction records and the D12 circuits.
-  The public endpoint throttles reads. Rerun to resume. The builder checks
-  each signature, output path and proof before replacing `public/proofs/`
-  files and `src/proof-captures.json`. Omit `--fetch` for an offline rebuild.
-  Pass the same cache directory to `node scripts/proof-history-check.mjs`
-  to check every upload and exercise rejection of missing or altered writes.
-* `node scripts/rebuild-transfer.mjs /path/to/cache` reads the saved transaction
-  results named by signature, `events.json`, `pool.json`, `status.json` and
-  `paths.json`. It rebuilds the frozen key from the JoinSplit circuit.
-* `node scripts/rebuild-coreceipt.mjs /path/to/cache` accepts an empty cache
-  or finalized getTransaction results named by signature with a `.json`
-  suffix. Rerun after provider throttling. The key payload starts after the
-  84-byte header of Devnet account
-  `8JSYp6iRPXMTeh1oPDFxZeSNCXXhevjDLgCF1LrHm47X`. The verifier checks its
-  Keccak digest against the receipt.
+  layouts of the recorded proofs.
 
 ### Ethereum settlement explorer
 

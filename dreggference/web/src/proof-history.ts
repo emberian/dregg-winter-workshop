@@ -8,11 +8,10 @@ import { inspectPayword } from "./payword-statement";
 import { deployment, programAddress, VERIFIER, type Deployment } from "./pool5-deployment";
 import { checkSignatures } from "./transaction-signature";
 import type { Archive } from "./stage";
-import captures from "./proof-captures.json";
+import { SITE, solanaDeployment, type CaptureRecord, type ProofKind } from "./site";
+export { captured } from "./site";
 
-export const FUNDED_SWAP = "4HZq8bYi6fxFcufVRE9G7CHCnmGaBE1Jdt7PgeGgmpzNdS1ahR7Fn4MjkpgiyHhTxu9zxAT9PBcgAuXoxgp6Aw5i";
-
-type Reference = { kind: "transfer" | "funding" | "fill" | "payword"; stage: string; receipt: string };
+type Reference = { kind: ProofKind; stage: string; receipt: string };
 type StageInfo = Reference & { key: string; history: Event[]; archive: Archive };
 export type ProofStage = StageInfo & { proof: Uint8Array; vk: Uint8Array };
 type RecordSet = {
@@ -168,58 +167,60 @@ export async function proofAsset(name: string, signal?: AbortSignal): Promise<Ui
   return new Uint8Array(await r.arrayBuffer());
 }
 
-const keys = {
-  transfer: ["transfer-vk.bin", "35567262132bf308eb58bdf177ad8e43300f51487c31adc801f92f0b3c20b035"],
-  fill: ["coreceipt-vk.bin", "2b620bee41a819125e4890998b473da46e67cef7841d376bb0bd11c95948c0bb"],
-  funding: ["proofs/funding.wprg.gz", "5f112fda6e6271aa30aa7d7d99673cc63468d0b73638239b14d0ab6dd2459887",
-    "2fbd91596fc93f4e86817ab36bf8f43a64f7bd7e4c75a1221d88093a1f90372d"],
-  payword: ["proofs/payword.wprg.gz", "364053a3417e04d170b208945eafbe7c31a7e2bc07938660aa6eaf06502adf69",
-    "101bcac940f48ed6443e27242a3e63a6d28fac379823408b674f0c20037f8537"],
-} as const;
-export async function proofKey(kind: Reference["kind"], signal?: AbortSignal) {
-  const [name, digest, uncompressed] = keys[kind];
-  const file = await proofAsset(name, signal);
-  // Vite serves .gz with Content-Encoding: gzip, so fetch decodes it.
-  // The static gateway and portable packs supply the original gzip bytes.
-  const actual = hash(file);
-  check(actual === digest || actual === uncompressed, "Verification key file checksum mismatch.");
-  if (!uncompressed) return file;
-  // Frozen D12 payload = circuit length, WPRG, zero extra blocks.
-  const circuit = actual === uncompressed ? file : new Uint8Array(await new Response(
-    new Blob([file]).stream().pipeThrough(new DecompressionStream("gzip")),
-  ).arrayBuffer());
+// The captures recorded on this build's deployment (public/captures/<network>/,
+// written and pinned by scripts/rebuild-proof-history.mjs; the build checks every
+// file against these pins).
+const recorded = SITE.captures;
+const captureFile = (file: string) => "captures/" + SITE.network + "/" + file;
+const records = (): CaptureRecord[] => Object.values(recorded?.captures ?? {});
+const recordOf = (sig: string) => records().find(r => r.signature === sig);
+export const hasCapturedProofs = (sig: string) => recordOf(sig) !== undefined;
+
+/** The verifier's key payload for a circuit: its length, the WPRG program, zero extra blocks. */
+export function keyPayload(circuit: Uint8Array) {
   const vk = new Uint8Array(circuit.length + 8);
   new DataView(vk.buffer).setUint32(0, circuit.length, true);
   vk.set(circuit, 4);
   return vk;
 }
 
-const pins: Record<string, {name: string; sha256: string}> = captures;
-export const hasCapturedProofs = (sig: string) => Object.hasOwn(pins, sig);
+export async function proofKey(kind: Reference["kind"], signal?: AbortSignal) {
+  const key = recorded?.keys[kind];
+  check(key, "No " + kind + " verification key was recorded for this deployment.");
+  const file = await proofAsset(captureFile(key.file), signal);
+  // Vite serves .gz with Content-Encoding: gzip, so fetch decodes it.
+  // The static gateway and portable packs supply the original gzip bytes.
+  const actual = hash(file);
+  check(actual === key.sha256 || actual === key.wprg_sha256, "Verification key file checksum mismatch.");
+  const circuit = actual === key.wprg_sha256 ? file : new Uint8Array(await new Response(
+    new Blob([file]).stream().pipeThrough(new DecompressionStream("gzip")),
+  ).arrayBuffer());
+  return keyPayload(circuit);
+}
+
 export async function capturedProofs(sig: string): Promise<RecordSet | undefined> {
-  if (!hasCapturedProofs(sig)) return;
-  const pin = pins[sig]!;
-  const prefix = "proofs/" + pin.name;
-  const bytes = await proofAsset(prefix + ".json");
-  check(hash(bytes) === pin.sha256, "Proof history checksum mismatch.");
+  const record = recordOf(sig);
+  if (!record) return;
+  const bytes = await proofAsset(captureFile(record.file));
+  check(bytes.length === record.bytes && hash(bytes) === record.sha256, "Proof history checksum mismatch.");
   const {status, stages: metadata, ...evidence} = JSON.parse(new TextDecoder().decode(bytes));
   const active = deployment(status);
   const refs = references(evidence.transaction, evidence.pool, active);
-  check(evidence.transaction.transaction.signatures[0] === sig && metadata.length === refs.length,
-    "Capture differs from the selected settlement.");
+  check(evidence.transaction.transaction.signatures[0] === sig && metadata.length === refs.length &&
+    record.proofs.length === refs.length, "Capture differs from the selected settlement.");
   const stages = await Promise.all(refs.map(async (ref, i) => {
-    const info = metadata[i] as StageInfo;
-    check(info.kind === ref.kind && info.stage === ref.stage && info.receipt === ref.receipt,
+    const info = metadata[i] as StageInfo, pin = record.proofs[i]!;
+    check(info.kind === ref.kind && pin.kind === ref.kind && info.stage === ref.stage && info.receipt === ref.receipt,
       "Archived stage differs from the verifier close.");
-    const [proof, vk] = await Promise.all([proofAsset(prefix + "-" + ref.kind + ".bin"), proofKey(ref.kind)]);
-    check(hash(proof) === info.archive.sha256 && proof.length === u32(hexToBytes(ref.receipt), 76),
+    const [proof, vk] = await Promise.all([proofAsset(captureFile(pin.file)), proofKey(ref.kind)]);
+    check(hash(proof) === pin.sha256 && hash(proof) === info.archive.sha256 && proof.length === u32(hexToBytes(ref.receipt), 76),
       "Proof length or checksum mismatch.");
     return {...info, proof, vk};
   }));
   return {...evidence, active, stages};
 }
 
-// Deliberately sequential. The public endpoint throttles getTransaction.
+// Deliberately sequential. A public endpoint throttles getTransaction.
 // Visitors opt in, can cancel during backoff, and never need an RPC credential.
 export async function liveProofs(tx: Tx, pool: Account, active: Deployment, progress?: Progress, cancel?: AbortSignal) {
   const timeout = AbortSignal.timeout(20 * 60_000);
@@ -234,7 +235,7 @@ export async function liveProofs(tx: Tx, pool: Account, active: Deployment, prog
   }
   async function rpc<T>(method: string, ...params: unknown[]): Promise<T> {
     for (let attempt = 0; attempt < 4; attempt++) {
-      const response = await fetch("https://api.devnet.solana.com", {
+      const response = await fetch(solanaDeployment().rpc, {
         method: "POST", credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
         signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
         headers: {"content-type": "application/json"},
@@ -246,12 +247,12 @@ export async function liveProofs(tx: Tx, pool: Account, active: Deployment, prog
         await wait(Math.min(30, Math.max(1, retry)) * 1000);
         continue;
       }
-      check(response.ok, "Devnet RPC HTTP " + response.status);
+      check(response.ok, "Solana RPC HTTP " + response.status);
       const body = await response.json();
       check(body.id === 1 && !body.error && body.result, "No finalized " + method + " record available.");
       return body.result;
     }
-    throw Error("Devnet RPC busy. Try recovery later.");
+    throw Error("Solana RPC busy. Try recovery later.");
   }
   const options = {commitment: "finalized"};
   const data = await recoverProofs(tx, pool, active, {

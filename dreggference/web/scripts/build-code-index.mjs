@@ -2,8 +2,9 @@
 // cited revisions, or use --check to audit the checked-in offline excerpts.
 // The app itself needs neither Git nor GitHub access to read the index.
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
+import { CAPTURE_KEYS } from "./site-deployment.ts";
 
 const indexFile = new URL("../src/code-index.json", import.meta.url);
 const root = new URL("../../../", import.meta.url);
@@ -357,22 +358,20 @@ const topics = {
 };
 
 // The flat and banked JoinSplit circuits have separate theorems. Compare
-// complete programs so a key change can't leave a plausible wrong reference.
+// complete programs so a key change can't leave a plausible wrong reference:
+// every key recorded with a deployment's captures (public/captures/<network>/).
 function checkCircuits() {
-  for (const [program, file] of [
-    ["pool5_joinsplit_d12", "transfer-vk.bin"],
-    ["pool5_spend_d12", "proofs/funding.wprg.gz"],
-    ["coreceipt_fill_d12", "coreceipt-vk.bin"],
-    ["pool5_payword_d12_s16", "proofs/payword.wprg.gz"],
-  ]) {
-    const path = "dreggference/crates/dreggference-wire/artifacts/" + program + ".wprg.gz";
-    const circuit = gunzipSync(execFileSync("git", ["show", workshop + ":" + path], { cwd: root }));
-    const payload = readFileSync(new URL("../public/" + file, import.meta.url));
-    // Frozen Solana key = little-endian program length, WPRG, no extra blocks.
-    const matches = file.endsWith(".gz") ? gunzipSync(payload).equals(circuit)
-      : payload.readUInt32LE(0) === circuit.length && payload.readUInt32LE(payload.length - 4) === 0 &&
-        payload.subarray(4, -4).equals(circuit);
-    if (!matches) throw Error(`Recheck the circuit citations for ${file} against ${path}`);
+  const captures = new URL("../public/captures/", import.meta.url);
+  const networks = existsSync(captures) ? readdirSync(captures) : [];
+  for (const network of networks) {
+    const { keys } = JSON.parse(readFileSync(new URL(network + "/captures.json", captures), "utf8"));
+    for (const [kind, program] of Object.entries(CAPTURE_KEYS)) {
+      const path = "dreggference/crates/dreggference-wire/artifacts/" + program + ".wprg.gz";
+      const circuit = gunzipSync(execFileSync("git", ["show", workshop + ":" + path], { cwd: root }));
+      const payload = readFileSync(new URL(network + "/" + keys[kind].file, captures));
+      if (!gunzipSync(payload).equals(circuit))
+        throw Error(`Recheck the circuit citations for ${network}'s ${kind} key against ${path} at ${workshop}`);
+    }
   }
 }
 

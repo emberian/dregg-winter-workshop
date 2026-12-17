@@ -6,9 +6,14 @@ import {pathToFileURL} from "node:url";
 import {resolve} from "node:path";
 import {createServer,preview} from "vite";
 import {offerTerms,readyReport,registryReply,rpcUrl,signOffers,siteSolana} from "./offer-fixture.mjs";
+import {capturesDir,descriptionPath} from "./site-deployment.ts";
 const require=createRequire(import.meta.url);
 const {chromium}=require("playwright");
-const captured=require("../public/transfer-devnet.json");
+// The private send recorded on the site's deployment (public/captures/<network>/).
+const network=require(resolve(descriptionPath(".",process.env.VITE_DREGG_NETWORK||"devnet"))).network;
+const recorded=require(resolve(capturesDir("public",network),"captures.json")).captures.transfer;
+if(!recorded)throw Error("network-check replays the private send recorded on "+network+"; none is recorded");
+const captured=require(resolve(capturesDir("public",network),recorded.file));
 const pins=require("../src/flows/service-pins.json");
 // A ready worker serves an offer the enrolled fixture operator signs that second; the page reads
 // that operator's registry accounts (scripts/offer-fixture.mjs).

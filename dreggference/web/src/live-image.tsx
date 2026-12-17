@@ -7,10 +7,7 @@ import { Inspector, linkTo, save, display } from "./image-inspector";
 import { readPool } from "./image-network";
 import { SpeedDial, speeds } from "./shuttle";
 import { Connections } from "./patchbay";
-import { PAYWORD } from "./payword-statement";
-import { BROWSER_PAYWORD } from "./payword-statement";
-import { FUNDED_SWAP } from "./proof-history";
-import { SAMPLE, TRANSFER } from "./coreceipt";
+import { captured, type CaptureRole } from "./site";
 import { Operation } from "./plates/operation";
 import { Compute, registerRunItem } from "./plates/compute";
 import { FoldLanes } from "./plates/fold-lanes";
@@ -22,15 +19,25 @@ const Sepolia=lazy(()=>import("./plates/sepolia"));
 
 // Only public objects inhabit this space. Drafts and local application
 // credentials remain with their owners. Nothing here can submit a payment.
-const entries = [
-  ["tx/"+PAYWORD, "Encrypted inference", "inference"],
-  ["tx/"+BROWSER_PAYWORD, "Browser settlement", "browser"],
-  ["tx/"+TRANSFER, "Private payment", "transfer"],
+// A settlement walkthrough opens the capture recorded in its role on this
+// deployment; without one it opens to a notice that nothing was recorded.
+const recordedNames: Record<CaptureRole, string> = {
+  inference: "inference purchase", payword: "PayWord close", transfer: "private send", swap: "swap",
+};
+const recorded = (role: CaptureRole, label: string): [string, string, string] => {
+  const sig = captured(role)?.signature;
+  return [sig ? "tx/"+sig : "unrecorded/"+role, label, role];
+};
+const inference = () => captured("inference")?.signature;
+const entries: [string, string, string][] = [
+  recorded("inference", "Encrypted inference"),
+  recorded("payword", "PayWord close"),
+  recorded("transfer", "Private payment"),
   ["sepolia", "Ethereum Sepolia", "sepolia"],
-  ["tx/"+FUNDED_SWAP,"Funded swap", "swap"],
+  recorded("swap", "Swap"),
   ["history/32","Recursive history", "history"],
   ["pool","Live pool", "pool"],
-] as const;
+];
 const marks=new Set<string>();
 const calls:Array<{when:string;name:string;receiver:string;result:string}>=[];
 const viewId=(v:string)=>v.startsWith("tx/")?v.split("/").slice(0,2).join("/"):
@@ -41,25 +48,29 @@ function recordedRun(id:string){
   // The recorded swap opens the original Solana transaction. Other runs
   // and their descendants share a research/<operation>/<run> root.
   const [kind,operation,run]=id.split("/");
-  if(kind==="tx"&&operation===SAMPLE)return "#protocol/swap/devnet";
+  if(kind==="tx"&&operation===captured("swap")?.signature)return "#protocol/swap/devnet";
   if(kind==="research"&&objects.get(`research/${operation}/${run}`)?.kind==="ResearchRun")
     return `#protocol/${operation}/${run}`;
 }
 function safeId(value?:string){
   const route=entries.find(entry=>entry[2]===value);
   if(route) return route[0];
-  try {return value&&value.length<2200?decodeURIComponent(value):entries[0][0];}
+  try {return value&&value.length<2200?decodeURIComponent(value):entries[0]![0];}
   catch {return "";}
 }
 async function restore(id:string) {
   if(objects.has(id))return objects.get(id);
+  if(id.startsWith("unrecorded/")){
+    const role=id.slice("unrecorded/".length) as CaptureRole;
+    throw Error("No "+(recordedNames[role]??"settlement")+" was recorded on this deployment. Its walkthrough opens once scripts/rebuild-proof-history.mjs records one.");
+  }
   if(id==="pool" || id.startsWith("live/")){
     offerObject(await readPool());
   }else if(id.startsWith("tx/")){
     const signature=id.split("/")[1]!;
     const b=await loadEvidence(signature);
     reflectEvidence(b);
-    if(signature===PAYWORD && b.proofs.length)registerRunItem(ids(b,b.proofs.at(-1)!),id);
+    if(signature===inference() && b.proofs.length)registerRunItem(ids(b,b.proofs.at(-1)!),id);
   }else if(viewId(id)==="sepolia")await (await import("./image-sepolia")).restoreSepolia();
   else if(id.startsWith("history/32"))await counter();
   else if(id.startsWith("research/"))await (await import("./research-evidence")).restoreResearchObject(id);
@@ -130,7 +141,7 @@ function ImageDesk(props:{initial:string;position:number}){
   const isHistory=()=>origin()==="history/32";
   const isSepolia=()=>origin()==="sepolia";
   const isPool=()=>origin()==="pool";
-  const compute=()=>bundle()?.signature===PAYWORD;
+  const compute=()=>!!inference() && bundle()?.signature===inference();
   const stages=()=>isHistory()?["Payment history"]:isSepolia()?["Wallet run"]:bundle()?[compute()?"Inference":"Operation","Proof","Settlement"]:["Object"];
   const duration=()=>isHistory()?24:compute()?31:25;
   const startAt=(index:number)=>index===0?0:index===1?(compute()?12:6):23-(compute()?0:6);

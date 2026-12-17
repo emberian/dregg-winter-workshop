@@ -1,9 +1,8 @@
 import markup from "./explorer.html?raw";
-import captures from "./proof-captures.json";
 import { bytesToHex, hexToBytes } from "./encoding";
 import { stage, attachReplay } from "./stage";
 import { explorerTransactionUrl } from "./api";
-import { TRANSFER, pathRoot, statement, PROGRAM, type Capture } from "./coreceipt";
+import { pathRoot, statement, PROGRAM, type Capture } from "./coreceipt";
 import { archived, encodeEvidence, decodeEvidence, evidenceLimit, examples, readStatement, loadEvidence,
   prepareVerifier, recoverEvidence, type EvidenceBundle, type ProofEvidence } from "./evidence";
 import { statementLayout } from "./proof-layout";
@@ -62,7 +61,7 @@ function fieldMeaning(label: string, raw: Uint8Array, p: ProofEvidence, f: Retur
 }
 
 /** Inline explorer. The embedding application owns navigation and URLs. */
-export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
+export function mountExplorer(root: HTMLElement, signature = examples.transfer) {
   const el = (id: string) => root.querySelector<HTMLElement>("#" + id)!;
   const input = (id: string) => el(id) as HTMLInputElement;
   const write = (id: string, s: string) => {
@@ -74,14 +73,6 @@ export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
   };
   root.classList.add("receipt-explorer");
   root.innerHTML = markup;
-  const more = el("more-captures") as HTMLSelectElement;
-  const titles: Record<string, string> = {
-    send: "Send", return: "Return", "payword-1": "PayWord · first close", "payword-browser": "PayWord · browser",
-  };
-  for (const [sig, {name}] of Object.entries(captures)) {
-    if (!examples.includes(sig)) more.add(new Option(titles[name] ?? name, sig));
-  }
-  more.onchange = () => void load(more.value);
   const jumps = root.querySelectorAll<HTMLButtonElement>("[data-section]");
   for (const jump of jumps) {
     const target = el(jump.dataset.section!);
@@ -134,7 +125,7 @@ export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
       const related = el("related-run") as HTMLAnchorElement;
       related.href = payword ? "#lab/roles/tab" : swap ? "#protocol/swap/devnet" : "#lab/prover";
       related.textContent = payword ? "Try PayWord settlement" : swap ?
-        (sig === examples[1] ? "Walk through this fill" : "Compare a recorded fill") : "Benchmark the browser prover";
+        (sig === examples.swap ? "Walk through this swap" : "Compare a recorded swap") : "Benchmark the browser prover";
     }
     link("tx", sig, "Slot " + num(t.slot) + " ↗");
     el("rpc").onclick = () => void load(sig, true);
@@ -444,36 +435,46 @@ export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
     select.onchange = describe;
     describe();
   }
-  const buttons = ["transfer-example", "swap-example", "funded-example", "payword-example"];
-  async function load(sig = TRANSFER, refresh = false, file?: File) {
+  const buttons = [["transfer-example", examples.transfer], ["swap-example", examples.swap],
+    ["payword-example", examples.payword]] as const;
+  for (const [id, sig] of buttons) {
+    const button = el(id) as HTMLButtonElement;
+    button.disabled = !sig;
+    if (!sig) button.title = "Nothing of this kind was recorded on this deployment";
+    else button.onclick = () => void load(sig);
+  }
+  async function load(sig?: string, refresh = false, file?: File) {
     if (disposed) return;
     stopWorker?.();
     current.abort();
     current = new AbortController();
     const {signal} = current;
-    const saved = !file && !refresh && archived(sig);
-    input("sig").value = file ? "" : sig;
-    more.value = saved && !examples.includes(sig) ? sig : "";
-    buttons.forEach((id, i) => el(id).setAttribute("aria-pressed", String(saved && sig === examples[i])));
+    const saved = !file && !refresh && !!sig && archived(sig);
+    input("sig").value = file ? "" : sig ?? "";
+    buttons.forEach(([id, example]) => el(id).setAttribute("aria-pressed", String(saved && sig === example)));
     el("notice").className = "";
     root.querySelector("article")!.hidden = true;
+    if (!file && !sig) {
+      write("notice", "No private send was recorded on this deployment. Enter a transaction signature or open a proof JSON file.");
+      return;
+    }
     write("notice", file ? "Checking file and replaying every proof…" :
-      saved ? "Reading captured Devnet evidence…" : "Reading finalized Solana records…");
+      saved ? "Reading recorded evidence…" : "Reading finalized Solana records…");
     try {
       if (file && file.size > evidenceLimit) throw Error("Evidence file exceeds 32 MiB.");
-      const bundle = file ? await decodeEvidence(await file.text(), signal) : await loadEvidence(sig, refresh);
+      const bundle = file ? await decodeEvidence(await file.text(), signal) : await loadEvidence(sig!, refresh);
       if (signal.aborted) return;
       input("sig").value = bundle.signature;
       render(bundle, !!file);
       // Return from Image to this transaction without reloading on every
       // picker change. Never put an imported file's signature in the URL.
       if (!window.transferPack && location.hash.split("/")[0] === "#explorer") {
-        const url = file || (bundle.signature === TRANSFER && location.hash === "#explorer")
+        const url = file || (bundle.signature === examples.transfer && location.hash === "#explorer")
           ? "#explorer" : "#explorer/" + bundle.signature;
         history.replaceState(history.state, "", url);
       }
       const source = file ? "Local file · " + (bundle.proofs.length === 1 ? "Proof accepted" : "Both proofs accepted") :
-        saved ? "Captured Devnet records" : "Finalized Devnet RPC";
+        saved ? "Recorded on this deployment" : "Finalized Solana RPC";
       const time = new Date(bundle.data.transaction.blockTime * 1000).toISOString().slice(0, 19).replace("T", " ");
       write("notice", source + " · " + time + " UTC");
       root.querySelector("article")!.hidden = false;
@@ -484,7 +485,6 @@ export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
       }
     }
   }
-  buttons.forEach((id, i) => el(id).onclick = () => void load(examples[i]));
   const form = root.querySelector("form")!;
   if (window.transferPack) {
     form.hidden = true;
@@ -505,7 +505,7 @@ export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
   const ready = load(signature);
   return {
     ready,
-    inspect: (next = TRANSFER) => load(next),
+    inspect: (next = examples.transfer) => load(next),
     dispose() {
       disposed = true;
       current.abort();

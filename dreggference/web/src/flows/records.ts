@@ -5,39 +5,48 @@ import { inference } from "./inference";
 import { interchain } from "./interchain";
 import saltedPayments from "../../../../docs/notes/p3-salted-joint.json";
 import payments from "../../../../docs/notes/p3-joint-delivery.json";
-import { SAMPLE } from "../coreceipt";
+import { captured, solanaName, solanaTransactionUrl } from "../site";
 
 export const number = (n: number) => n.toLocaleString("en-US");
+
+// The swap recorded on this build's deployment (public/captures/<network>/), read
+// from its manifest; flows/checks.ts replays the proofs and reads the amounts
+// from the signed transaction.
+const recorded = captured("swap");
+const proofs = recorded?.proofs ?? [];
+const proofBytes = proofs.reduce((n, p) => n + p.bytes, 0);
+const recordedFact = (label: string, value: (r: NonNullable<typeof recorded>) => string): [string, string] =>
+  [label, recorded ? value(recorded) : "not recorded"];
 export const swap: Flow = {
   id: "swap",
-  title: "Public AMM swap",
-  platform: "Solana Devnet",
+  title: "Atomic swap",
+  platform: solanaName(),
   method: "Proof replay",
   chapter: [8.4, "sec-exchange"],
-  links: [["Swap", "swap"], ["Transaction history", "explorer/" + SAMPLE]],
-  environment: "Solana Devnet · 13 Dec 2026 · Slot 532,690,412 · Everyday80",
+  links: [["Swap", "swap"], ...(recorded ? [["Transaction history", "explorer/" + recorded.signature] as [string, string]] : [])],
+  environment: recorded
+    ? solanaName() + " · " + new Date(recorded.block_time * 1000).toISOString().slice(0, 10) + " · Slot " + number(recorded.slot) + " · Everyday80"
+    : solanaName() + " · no swap recorded on this deployment",
   actors: ["Trader", "Relayer", "Verifier", "Pool"],
   runs: [
     {
       id: "devnet",
       name: "Recorded fill",
       metrics: [
-        ["Sold", "15 USDC"],
-        ["Received", "0.094965947 wSOL"],
-        ["Above minimum", "0.014965947 wSOL"],
+        recordedFact("Proofs", r => String(r.proofs.length)),
+        recordedFact("Proof bytes", () => number(proofBytes)),
+        recordedFact("Settlement CU", r => number(r.cu)),
       ],
-      outcome:
-        "The pool accepted the exchange. The order was marked spent and the temporary proof account was closed.",
+      outcome: recorded
+        ? "The pool accepted the exchange. The order was marked spent and the temporary proof account was closed."
+        : "No swap was recorded on this deployment, so this run has no transaction to replay.",
       steps: [
         {
           from: 0,
           to: 1,
           label: "Minimum return",
           body: "The trader authorizes the order with a shielded note. The minimum is public. The public statement does not name the input note.",
-          facts: [
-            ["Sell", "15 USDC"],
-            ["Minimum", "0.08 wSOL"],
-          ],
+          facts: [["Public", "minimum, mints, schedule"], ["Private", "input note, owner"]],
         },
         {
           from: 1,
@@ -45,8 +54,8 @@ export const swap: Flow = {
           label: "Proof upload",
           body: "The relayer sends the proof in chunks. Its verification key is registered for this pool.",
           facts: [
-            ["Proof size", "224,106 B"],
-            ["Uploads", "244"],
+            recordedFact("Proof size", () => number(proofBytes) + " B"),
+            recordedFact("Stage transactions", r => number(r.proofs.reduce((n, p) => n + p.transactions, 0))),
           ],
         },
         {
@@ -54,40 +63,31 @@ export const swap: Flow = {
           to: 2,
           label: "Order verification",
           body: "The verifier advances over several transactions. It returns a receipt containing a digest of the statement and the key it used.",
-          facts: [
-            ["Verification calls", "124"],
-            ["Receipt", "80 B"],
-          ],
+          facts: [recordedFact("Proofs", r => r.proofs.map(p => p.kind).join(" + ")), ["Receipt", "80 B"]],
         },
         {
           from: 1,
           to: 3,
           label: "Atomic settlement",
           body: "A single settlement transaction moves both token balances. The pool records the spent order and inserts the proceeds commitment.",
-          facts: [
-            ["Received", "0.094965947 wSOL"],
-            ["Slot", "532,690,412"],
-          ],
+          facts: [recordedFact("Slot", r => number(r.slot)), recordedFact("Compute units", r => number(r.cu))],
         },
         {
           from: 3,
           to: 1,
           label: "Staging account closure",
           body: "The proof account closes at settlement. Its temporary balance returns to the relayer. The marker that prevents another fill stays on chain.",
-          facts: [
-            ["Returned", "1.76538395 SOL"],
-            ["Total fees", "0.00186 SOL"],
-          ],
+          facts: [recordedFact("Settlement fee", r => number(r.fee) + " lamports")],
         },
       ],
       retained:
         "The trader needs the note opening and an authentication path to spend the proceeds. The public receipt alone cannot spend them.",
       limit:
-        "Replaying this captured proof checks its relation to the public statement and registered key. The capture supplies the Devnet history. The browser does not independently validate network finality.",
+        "Replaying this captured proof checks its relation to the public statement and registered key. The capture supplies the Solana history. The browser does not independently validate network finality.",
     },
   ],
   sources: [
-    ["Solana transaction", "https://explorer.solana.com/tx/" + SAMPLE + "?cluster=devnet"],
+    ...(recorded ? [["Solana transaction", solanaTransactionUrl(recorded.signature)] as [string, string]] : []),
     ["Statement decoder", "dreggference/web/src/coreceipt.ts"],
     ["Proof verifier", "dreggference/web/explorer/verify/src/lib.rs"],
   ],

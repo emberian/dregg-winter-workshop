@@ -1,5 +1,5 @@
-import { inspect, SAMPLE } from "../coreceipt";
-import { loadEvidence, verifyProof } from "../evidence";
+import { loadEvidence, readStatement, verifyProof } from "../evidence";
+import { SITE, captured } from "../site";
 import { mountHistoryCheck } from "./history-check";
 import { paymentBatch, number } from "./records";
 import { mountComputeCheck } from "./compute-check";
@@ -23,46 +23,59 @@ function status(out: HTMLOutputElement, message: string, kind = "") {
 }
 const problem = (e: unknown) => (e instanceof Error ? e.message : "Unexpected error");
 
+function amount(v: bigint, decimals: number, mint: string) {
+  const digits = v.toString().padStart(decimals + 1, "0");
+  const whole = decimals ? (digits.slice(0, -decimals) + "." + digits.slice(-decimals)).replace(/\.?0+$/, "") : digits;
+  return whole + " of " + mint.slice(0, 4) + "…" + mint.slice(-4);
+}
+
+// The swap recorded on this deployment: its amounts are read from the signed
+// transaction, and its proofs replayed by the chain's verifier.
 function swapCheck(root: HTMLElement) {
+  const recorded = captured("swap");
+  if (!recorded) {
+    root.innerHTML = `<h3>Swap proof</h3>
+      <p>No swap was recorded on this deployment. Swaps are run by the relay, and none is among this deployment's captures, so there is no proof here to verify.</p>`;
+    return;
+  }
+  const fill = recorded.proofs.at(-1)!;
   root.innerHTML = `<h3>Swap proof</h3>
-    <p>The order required at least 0.08 wSOL. The pool received 0.094965947 wSOL for 15 USDC.</p>
+    <p class="swap-terms">Reading the recorded order…</p>
     <div class="proof-controls">
       <button type="button" class="primary" id="pr-check">Verify proof</button>
-      <a download="coreceipt-proof.bin">Download proof ↓</a>
+      <a download="${fill.file}">Download proof ↓</a>
     </div>
-    <output aria-live="polite">224,106-byte proof available for local verification.</output>
+    <output aria-live="polite">${number(recorded.proofs.reduce((n, p) => n + p.bytes, 0))}-byte proof${recorded.proofs.length > 1 ? "s" : ""} available for local verification.</output>
     <details><summary>Inspect the 80-byte receipt</summary><code></code>
-      <p class="subtle">Bytes 40–71 commit to all 50 public words, including the minimum and the amount delivered.</p>
+      <p class="subtle">Bytes 40–71 commit to all of the fill's public words, including the minimum and the amount delivered.</p>
     </details>`;
   const out = root.querySelector("output")!;
+  const terms = root.querySelector<HTMLElement>(".swap-terms")!;
   const btn = root.querySelector<HTMLButtonElement>("#pr-check")!;
   const link = root.querySelector("a")!;
   const code = root.querySelector("code")!;
-  link.href = window.DREGG_FILES
-    ? "data:application/octet-stream;base64," + window.DREGG_FILES["coreceipt-proof.bin"]
-    : "/coreceipt-proof.bin";
-  const validated = loadEvidence(SAMPLE).then(({ data, proofs }) => {
-    const fill = inspect(data.transaction, data.pool, SAMPLE);
-    if (
-      fill.buy !== 94965947n ||
-      fill.minimum !== 80000000n ||
-      fill.sold !== 15000000n ||
-      data.history?.length !== 372 ||
-      data.transaction.slot !== 532690412 ||
-      fill.proofBytes !== 224106
-    )
-      throw Error("Archive disagrees with the displayed swap");
-    code.textContent = fill.receipt;
-    return proofs[0]!;
+  const file = "captures/" + SITE.network + "/" + fill.file;
+  link.href = window.DREGG_FILES ? "data:application/octet-stream;base64," + window.DREGG_FILES[file] : "/" + file;
+  let delivered = "";
+  const validated = loadEvidence(recorded.signature).then(({ data, proofs }) => {
+    const f = readStatement(data, recorded.signature);
+    if (!("buy" in f)) throw Error("The recorded swap is not a fill");
+    delivered = amount(f.buy, f.buyDecimals, f.buyMint);
+    terms.textContent = "The order required at least " + amount(f.minimum, f.buyDecimals, f.buyMint) +
+      ". The pool received " + delivered + " for " + amount(f.sold, f.sellDecimals, f.sellMint) + ".";
+    code.textContent = f.receipt;
+    return proofs;
   });
   void validated.catch((e) => status(out, problem(e), "error"));
   btn.onclick = async () => {
     btn.disabled = true;
-    status(out, "Checking the recorded transaction, key and proof…");
+    status(out, "Checking the recorded transaction, keys and proofs…");
     try {
-      const result = await verifyProof(await validated);
-      if (result !== 0) throw Error("Proof verification failed (code " + result + ")");
-      status(out, "Verified · The proof matches the receipt and the 0.094965947 wSOL delivery.", "ok");
+      for (const proof of await validated) {
+        const result = await verifyProof(proof);
+        if (result !== 0) throw Error("The " + proof.kind + " proof was not accepted (code " + result + ")");
+      }
+      status(out, "Verified · The proofs match their receipts and the " + delivered + " delivery.", "ok");
     } catch (e) {
       status(out, "Check unavailable · " + problem(e), "error");
     } finally {

@@ -35,7 +35,7 @@ function unbase58(text: string): Uint8Array {
   return out;
 }
 // Solana's program address: the first off-curve SHA-256 of seeds, bump, program.
-function programAddress(program: string, ...seeds: Uint8Array[]): string {
+export function programAddress(program: string, ...seeds: Uint8Array[]): string {
   for (let bump = 255; bump >= 0; --bump) {
     const digest = sha256(concatBytes(...seeds, Uint8Array.of(bump), unbase58(program), utf8ToBytes("ProgramDerivedAddress")));
     try { ed25519.Point.fromBytes(digest); } catch { return base58(digest); }
@@ -49,10 +49,104 @@ export function descriptionPath(root: string, source: string): string {
   return source.endsWith(".json") ? source : root + "/ops/network/" + source + ".json";
 }
 
+// The captures of one Solana deployment: public/captures/<network>/, written by
+// scripts/rebuild-proof-history.mjs. Its captures.json is everything the site pins
+// about them, recomputed here from the files at every build.
+export const CAPTURES_SCHEMA = "dreggfi-captures/1";
+/** The settlements a deployment's capture set may hold, by role. */
+export const CAPTURE_ROLES = ["transfer", "payword", "swap", "inference"] as const;
+/** Every key the Pool5 deployment registers, by proof kind, and the circuit it is built from. */
+export const CAPTURE_KEYS = {
+  transfer: "pool5_joinsplit_d12", funding: "pool5_spend_d12", fill: "coreceipt_fill_d12", payword: "pool5_payword_d12_s16",
+} as const;
+export const capturesDir = (publicDir: string, network: string) => publicDir + "/captures/" + network;
+
+const digest = (bytes: Uint8Array) => bytesToHex(sha256(bytes));
+const gunzip = async (bytes: Uint8Array) => new Uint8Array(await new Response(
+  new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+
+/**
+ * The manifest of the capture set in `dir`: the deployment it was recorded on (`solana`,
+ * the description's section), each key file and each role's settlement with its proof
+ * files, by size and SHA-256. Fails when a capture names another deployment, a proof
+ * file differs from its stage archive or a key file is missing.
+ */
+export async function capturePins(dir: string, network: string, solana: Json, roles: readonly string[],
+    read: (path: string) => Promise<Uint8Array>): Promise<Json> {
+  const keys: Json = {};
+  for (const kind of Object.keys(CAPTURE_KEYS)) {
+    const file = kind + ".wprg.gz", bytes = await read(dir + "/" + file);
+    const circuit = await gunzip(bytes).catch(() => fail(dir + "/" + file, "is not a gzip file"));
+    keys[kind] = { file, bytes: bytes.length, sha256: digest(bytes), wprg_sha256: digest(circuit) };
+  }
+  const captures: Json = {};
+  for (const role of roles) {
+    if (!(CAPTURE_ROLES as readonly string[]).includes(role)) fail(dir, "unknown capture role " + role);
+    const file = role + ".json", bytes = await read(dir + "/" + file);
+    let capture;
+    try { capture = JSON.parse(new TextDecoder().decode(bytes)); }
+    catch { fail(dir + "/" + file, "is not JSON"); }
+    const { status, transaction: t, stages } = capture;
+    if (status?.pool_id !== solana.pool_id || status?.dreggfi_program_id !== solana.program ||
+        status?.dsig_verifier_program_id !== solana.verifier)
+      fail(dir + "/" + file, "was recorded on another deployment than " + network);
+    const proofs = [];
+    for (const stage of stages) {
+      const name = role + "-" + stage.kind + ".bin", proof = await read(dir + "/" + name);
+      if (digest(proof) !== stage.archive.sha256) fail(dir + "/" + name, "differs from its stage archive");
+      proofs.push({ kind: stage.kind, file: name, bytes: proof.length, sha256: digest(proof), transactions: stage.history.length });
+    }
+    captures[role] = {
+      signature: t.transaction.signatures[0], file, bytes: bytes.length, sha256: digest(bytes),
+      slot: t.slot, block_time: t.blockTime, cu: t.meta.computeUnitsConsumed, fee: t.meta.fee, proofs,
+    };
+  }
+  const deployment = Object.fromEntries(["genesis", "program", "verifier", "pool_id"].map(key => [key, solana[key]]));
+  return { schema: CAPTURES_SCHEMA, network, solana: deployment, keys, captures };
+}
+
+/** The first path at which two JSON values differ, or undefined. */
+function difference(a: unknown, b: unknown, at = ""): string | undefined {
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return a === b ? undefined : at || "/";
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const key of keys) {
+    const found = difference((a as Json)[key], (b as Json)[key], at + "/" + key);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+async function readCaptures(publicDir: string, network: string, solana: Json,
+    read: (path: string) => Promise<Uint8Array>): Promise<Json | undefined> {
+  const dir = capturesDir(publicDir, network), path = dir + "/captures.json";
+  let bytes: Uint8Array;
+  try { bytes = await read(path); }
+  catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return undefined;
+    throw error;
+  }
+  const recorded = JSON.parse(new TextDecoder().decode(bytes)) as Json;
+  if (recorded.schema !== CAPTURES_SCHEMA || recorded.network !== network) fail(path, "expected " + CAPTURES_SCHEMA + " for " + network);
+  const pins = await capturePins(dir, network, solana, Object.keys(recorded.captures as Json), read);
+  const differs = difference(recorded, pins);
+  if (differs) fail(path, "differs at " + differs + " from the capture files and the description; rerun scripts/rebuild-proof-history.mjs");
+  return recorded;
+}
+
+/** The Solana section of the description `d` read from `path`, as the site sees it. */
+export function solanaSection(path: string, d: Json): Json {
+  const sol = d.solana as Json | undefined;
+  if (!sol) fail(path, "has no solana section");
+  for (const key of ["rpc", "genesis", "program", "verifier", "pool_id"])
+    if (typeof sol[key] !== "string") fail(path, "solana." + key + " is missing");
+  return { cluster: "devnet", ...sol };
+}
+
 /**
  * Read the description at `path`, the records in `publicDir` and the service
  * pins in `pinsDir` (src/flows); check they describe one deployment and
- * return the module source.
+ * return the module source. The deployment's captures, when it has any, must
+ * be of this deployment and match their manifest byte for byte.
  */
 export async function siteModule(path: string, publicDir: string, pinsDir: string,
     read: (path: string) => Promise<Uint8Array>): Promise<string> {
@@ -66,12 +160,12 @@ export async function siteModule(path: string, publicDir: string, pinsDir: strin
   if (d.deployment) site.deployment = d.deployment;
   const sol = d.solana as Json | undefined;
   if (sol) {
-    for (const key of ["rpc", "genesis", "program", "verifier", "pool_id"])
-      if (typeof sol[key] !== "string") fail(path, "solana." + key + " is missing");
-    site.solana = { cluster: "devnet", ...sol };
+    site.solana = solanaSection(path, d);
     const pins = pinsDir + "/service-pins.json", { value: service } = await json(pins);
     if (service.pool !== programAddress(sol.program as string, utf8ToBytes("drgpool5"), hexToBytes(sol.pool_id as string)))
       fail(pins, "pool is not the Pool5 address of " + path);
+    const captures = await readCaptures(publicDir, d.network, sol, read);
+    if (captures) site.captures = captures;
   }
   const eth = d.ethereum as Json | undefined;
   if (eth) {

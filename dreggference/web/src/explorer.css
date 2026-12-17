@@ -101,12 +101,8 @@ body > main.receipt-explorer { width: min(1280px, 92%); margin: 32px auto; }
   form .primary { padding-inline: 20px; height: 42px; font-size: 14px; }
   .captures { margin-left: 10px; font-size: 13px; color: var(--muted); gap: 4px; }
   .captures span { margin-right: 6px; }
-  .captures :is(button, select) { padding: 6px 9px; color: var(--ink); min-height: 34px; }
-  #more-captures { width: 86px; text-overflow: ellipsis; }
-  @container (min-width: 660px) {
-    #more-captures:has(option[value=""]:not(:checked)) { width: 180px; }
-  }
-  .captures button[aria-pressed="true"], #more-captures:has(option[value=""]:not(:checked)) {
+  .captures button { padding: 6px 9px; color: var(--ink); min-height: 34px; }
+  .captures button[aria-pressed="true"] {
     border-color: var(--selected-border); background: var(--selected); color: var(--blue); box-shadow: var(--well);
   }
   .proof-links, .jump { display: flex; align-items: center; flex-wrap: wrap; }
@@ -341,7 +337,6 @@ body > main.receipt-explorer { width: min(1280px, 92%); margin: 32px auto; }
   @container (max-width: 490px) {
     .captures { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
     .captures span { grid-area: 1/1; }
-    #more-captures { grid-area: 1/2; width: 100%; }
     .jump { gap: 5px; }
     .jump button { flex-grow: 1; }
     .jump::after { display: none; }

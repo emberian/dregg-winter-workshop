@@ -1,7 +1,5 @@
-import { VERIFIER as CURRENT_VERIFIER, PROGRAM, DEVNET_GENESIS, fundingBinding, type Deployment } from "./pool5-deployment";
+import { VERIFIER, PROGRAM, DEVNET_GENESIS, fundingBinding, type Deployment } from "./pool5-deployment";
 export { PROGRAM } from "./pool5-deployment";
-import { sha256 } from "@noble/hashes/sha2.js";
-import type { Archive } from "./stage";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import {
@@ -12,11 +10,6 @@ import {
 } from "@noble/hashes/utils.js";
 
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
-// Only for the signed historical example. Live fills use the current relay’s PDA.
-export const POOL = "2gYTLsbLGVQgEqkcQHNteHWmCDHVAaXJoQvS7pdD2QDS";
-export const VERIFIER = "2wdZXyWXYKQuZvhKeUNtx2V1Lxg2qcN6FNQsvU9nGK14";
-export const SAMPLE =
-  "nUTgn3h6F2ir6XRw1Lr88K6pRnMPqXcS9afhVDuJLsJQfpn8W6gphEe1KYW4njxGiSj9kM2rWaL5egaS5HLLoud";
 const abc = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 function check(ok: unknown, msg: string): asserts ok {
   if (!ok) throw new Error(msg);
@@ -71,18 +64,7 @@ export type Account = { context: { slot: number }; value: { owner: string; data:
 export type Event = { slot: number; signature: string; blockTime: number };
 export type Capture = { transaction: Tx; pool: Account; history: Event[]; path: Step[]; leaf: number };
 
-// scripts/rebuild-coreceipt.mjs emits this digest for the featured capture.
-// Pin ordered signatures AND all cost fields, separately from the replay proof hash.
-const COST_CAPTURE = "83ee6ea9c0682ebc77c4e94f747cd621c7e838ffa7082ea77d20f96a0aa88185";
-export function capturedCosts(history: Event[], archive: Archive, finalFee: number): Archive | undefined {
-  if (!Array.isArray(archive?.rows) || archive.rows.length !== history.length ||
-      archive.rows.at(-1)?.fee !== finalFee ||
-      !archive.rows.every(row => Number.isSafeInteger(row?.fee) && row.fee >= 0)) return;
-  const evidence = JSON.stringify([history.map(e => e.signature), archive]);
-  return hex(sha256(text(evidence))) === COST_CAPTURE ? archive : undefined;
-}
-
-export function poolInfo(p: Account, active?: Deployment) {
+export function poolInfo(p: Account, active: Deployment) {
   const b = base64(p.value.data[0]);
   check(
     p.value.owner === PROGRAM &&
@@ -91,15 +73,15 @@ export function poolInfo(p: Account, active?: Deployment) {
       hex(b.slice(0, 8)) === hex(text("DRGPOOL5")) &&
       b[232] === 12 && (b[234] === 1 || b[234] === 2) &&
       hex(b.slice(40, 72)) === hex(base58(DEVNET_GENESIS)) &&
-      (!active || hex(b.slice(8, 40)) === hex(active.id)) &&
-      hex(b.slice(72, 104)) === hex(base58(active ? CURRENT_VERIFIER : VERIFIER)),
+      hex(b.slice(8, 40)) === hex(active.id) &&
+      hex(b.slice(72, 104)) === hex(base58(VERIFIER)),
     "Unexpected Pool5 deployment",
   );
   const count = new DataView(b.buffer).getUint32(236, true),
     offset = 1392 + 32 * (count % 208);
   return {
-    address: active?.address ?? POOL,
-    verifier: active ? CURRENT_VERIFIER : VERIFIER,
+    address: active.address,
+    verifier: VERIFIER,
     fundingKey: hex(b.slice(104, 136)),
     paywordKey: hex(b.slice(168, 200)),
     transferKey: hex(b.slice(200, 232)),
@@ -164,8 +146,7 @@ export function checkedReceipt(log: string, vk: string, pool: ReturnType<typeof 
     return receipt;
   }
 
-export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
-  check(active || sig === SAMPLE, "Missing live Pool5 deployment");
+export function inspect(tx: Tx, p: Account, sig: string, active: Deployment) {
   const pool = poolInfo(p, active),
     { meta, slot } = tx,
     m = tx.transaction.message,
@@ -225,7 +206,7 @@ export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
     const bytes = base58(funding.data);
     const fundingClose = meta.innerInstructions.find(x => x.index === at - 1)
       ?.instructions.find(i => keys[i.programIdIndex] === pool.verifier);
-    check(active && fundingClose && bytes.length === 266 && !bytes.slice(193, 233).some(Boolean) && bytes[265] === 0 &&
+    check(fundingClose && bytes.length === 266 && !bytes.slice(193, 233).some(Boolean) && bytes[265] === 0 &&
       account(funding, 0) === solver && account(funding, 2) === pool.address &&
       account(funding, 6) === solver && account(funding, 7) === pool.verifier &&
       account(funding, 1) !== stage && account(fundingClose, 1) === account(funding, 1) &&
@@ -415,10 +396,6 @@ export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
     inputRoot: hex(b.slice(1, 33)),
   };
 }
-
-// The public transfer archive contains the opcode 103 instruction, stage
-// history and two openings. It intentionally excludes the delivery feed.
-export const TRANSFER = "586Yyv9pV68AwdLionnRt9peWxj24L6e9a4tn6C95oWziKWBNV7nCcEkrPiXMvLSPQQzPvx3EF7HeR7WxZEAaohm";
 
 export function inspectTransfer(tx: Tx, p: Account, sig: string, active: Deployment) {
   const { meta } = tx, m = tx.transaction.message, l = meta.loadedAddresses;
