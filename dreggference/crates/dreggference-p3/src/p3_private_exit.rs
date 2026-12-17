@@ -108,10 +108,13 @@ impl Circuit {
         cs
     }
 
-    // Initial-state constraints have the form ALL_ONES & input = affine.
+    // Initial-state constraints have the form ALL_ONES & (input ^ c) = affine.
+    // A constant beside the input is the part of a limb the statement
+    // projection leaves out, such as the dummy index bit in a nullifier.
     fn absorb_private(&mut self, rounds: &[Transition], first: usize) {
         for (j, &k) in rounds[0].0.iter().enumerate() {
-            self.values[k] = eval(&self.gates[ORDINARY + first + j][2], &self.values);
+            let [_, input, value] = &self.gates[ORDINARY + first + j];
+            self.values[k] = eval(value, &self.values) ^ input.constant;
         }
         self.advance(rounds);
     }

@@ -215,8 +215,12 @@ def dummyNote : Nat → SlabLin := noteFrame (digest 19) dummySaltAt
 def realNullifier : Nat → SlabLin :=
   frame (nullifierData 0#64) 31 [(7, words keyAt 4), (39, digest 17), (71, [indexWord])]
 
+/-- A dummy's index word has bit 63 set (`Pool5JoinSplitEvmInput::index_word`),
+so its nullifier is that of no tree slot. -/
+def dummyIndex : BitVec 64 := 1#64 <<< 63
+
 def dummyNullifier : Nat → SlabLin :=
-  frame (nullifierData 0#64) 31 [(7, words keyAt 4), (39, digest 23)]
+  frame (nullifierData dummyIndex) 31 [(7, words keyAt 4), (39, digest 23)]
 
 /-- The amount sits in limbs 4 to 6 of the real note, the scope in limbs 9 to
 13 of each nullifier block. -/
