@@ -2,7 +2,7 @@
 import Dsig.Piop.TwistMleAlgebra
 
 /-!
-Interactive algebraic reduction for DWWP3N01. Arbitrary messages may depend
+Interactive algebraic reduction for the S03 and ExitP prefixes. Arbitrary messages may depend
 on the whole preceding public transcript. A fixed trace and an exact opening
 are the commitment interface. See docs/notes/p3-native-soundness.md.
 -/
@@ -233,10 +233,10 @@ theorem wiring_degree (w z : Nat → R) (t : Term R) (ht : t ∈ wiring w z) (i 
   by_cases h : i = 0 <;> simp [termDeg, wireDeg, dup, Factor.full, h]
 
 omit [DecidableEq R] in
-theorem wiring_sum (w z : Nat → R) :
-    cubeSum (wiring w z) 23 = sumTo (fun i => mul (w i) (logical z i)) (2^22) := by
+theorem wiring_sum (w z : Nat → R) (n : Nat) :
+    cubeSum (wiring w z) (n+1) = sumTo (fun i => mul (w i) (logical z i)) (2^n) := by
   unfold cubeSum
-  rw [show 2^23 = 2 * 2^22 by decide, sumTo_double, ← sumTo_add]
+  rw [Nat.pow_succ, Nat.mul_comm _ 2, sumTo_double, ← sumTo_add]
   apply sumTo_congr
   intro i _
   simp only [wiring, evalTerms, prodAt, dup, Factor.full, mul_one, one_mul,
@@ -454,11 +454,11 @@ theorem dcube (F : R → List R → R) (n : Nat)
 end Degrees
 
 /-- Remaining algebraic obligations for the fixed compiler. -/
-structure Laws (P : Program R) (z : Nat → R) : Prop where
-  masks : ∀ i, i < 22 → (P.masks (logical z) i).hi.length + 1 ≤ gateDeg i
-  transpose : ∀ u : List R, u.length = 22 → ∀ g e,
+structure Laws (P : Program R) (z : Nat → R) (n : Nat := 22) : Prop where
+  masks : ∀ i, i < n → (P.masks (logical z) i).hi.length + 1 ≤ gateDeg i
+  transpose : ∀ u : List R, u.length = n → ∀ g e,
     add (project (actual P z u) g e) (P.constant u g e) =
-      sumTo (fun i => mul (P.weight u g e i) (logical z i)) (2^22)
+      sumTo (fun i => mul (P.weight u g e i) (logical z i)) (2^n)
 
 structure Strategy (R : Type) where
   gates : List R → Stream R gateDeg
@@ -478,35 +478,34 @@ def close (P : Program R) (z : Nat → R) (A : Strategy R) (r u : List R)
     (g e : R) (v : List R) : Bool :=
   closeAt P A r u g e v (mle z v)
 
-def accept (P : Program R) (z : Nat → R) (A : Strategy R) : List R → Bool :=
-  stage 22 fun r => stage 22 fun u => stage 1 fun gs => stage 1 fun es =>
+def accept (P : Program R) (z : Nat → R) (A : Strategy R) (n : Nat := 22) : List R → Bool :=
+  stage n fun r => stage n fun u => stage 1 fun gs => stage 1 fun es =>
     close P z A r u (gs.headD zero) (es.headD zero)
 
-variable {S : List R} {P : Program R} {z : Nat → R}
+variable {S : List R} {P : Program R} {z : Nat → R} {n : Nat}
 
 theorem wire_bound (two : ∀ x : R, add x x = zero) (hS : S.Nodup)
-    (law : Laws P z) (A : Strategy R) (r u : List R) (hu : u.length = 22) (g e : R)
+    (law : Laws P z n) (A : Strategy R) (r u : List R) (hu : u.length = n) (g e : R)
     (wrong : project (claim A r u) g e ≠ project (actual P z u) g e) :
-    Bound S 23 45 (close P z A r u g e) := by
+    Bound S (n+1) (degSum wireDeg 0 (n+1)) (close P z A r u g e) := by
   let w := P.weight u g e
   let s := project (claim A r u) g e
   let k := P.constant u g e
-  have hne : add s k ≠ cubeSum (wiring w z) 23 := by
+  have hne : add s k ≠ cubeSum (wiring w z) (n+1) := by
     rw [wiring_sum, ← law.transpose u hu g e]
     exact fun h => wrong (add_right_cancel h)
-  have h := reduction two S hS 23 _ (wiring_valid w z) (wiring_degree w z)
+  have h := reduction two S hS (n+1) _ (wiring_valid w z) (wiring_degree w z)
     (A.wire r u g e) _ hne (fun v => mul (mle (dup w).tab v) (mle z v))
     (fun v _ => by simp [wiring, evalMle, prodMle, Factor.full, one_mul, mul_one, add_zero])
-  rw [show degSum wireDeg 0 23 = 45 by decide] at h
   simp only [postpone] at h
   exact h
 
 theorem gate_bound (two : ∀ x : R, add x x = zero) (hS : S.Nodup)
-    (law : Laws P z) (A : Strategy R) (r : List R) (hr : r.length = 22)
+    (law : Laws P z n) (A : Strategy R) (r : List R) (hr : r.length = n)
     (hne : mle (defect P z) r ≠ zero) :
-    Bound S 22 68 (fun u => decide (run (A.gates r).send [] zero u = target P z r u)) := by
-  let T := fun p : List R => boolSum (fun s => target P z r (p ++ s)) (22 - p.length)
-  have hd : ∀ p : List R, p.length < 22 → Deg (gateDeg p.length) (fun x => T (p ++ [x])) := by
+    Bound S n (degSum gateDeg 0 n) (fun u => decide (run (A.gates r).send [] zero u = target P z r u)) := by
+  let T := fun p : List R => boolSum (fun s => target P z r (p ++ s)) (n - p.length)
+  have hd : ∀ p : List R, p.length < n → Deg (gateDeg p.length) (fun x => T (p ++ [x])) := by
     intro p hp
     unfold T
     simp only [List.append_assoc, List.singleton_append, List.length_append,
@@ -514,48 +513,48 @@ theorem gate_bound (two : ∀ x : R, add x x = zero) (hS : S.Nodup)
     exact dcube (fun x s => target P z r (p ++ x :: s)) _
       (fun s => dtarget P z r p s (law.masks _ hp))
   let G := fun p : List R =>
-    if hp : p.length < 22 then Classical.choose (hd p hp) else (⟨[]⟩ : UniPoly R)
-  have spec : ∀ p : List R, p.length < 22 →
+    if hp : p.length < n then Classical.choose (hd p hp) else (⟨[]⟩ : UniPoly R)
+  have spec : ∀ p : List R, p.length < n →
       (G p).coeffs.length ≤ gateDeg p.length + 1 ∧ ∀ x, (G p).eval x = T (p ++ [x]) := by
     intro p hp
     unfold G
     rw [dite_eq_left hp]
     exact Classical.choose_spec (hd p hp)
-  have hsum : ∀ p : List R, p.length < 22 →
+  have hsum : ∀ p : List R, p.length < n →
       T p = add (T (p ++ [zero])) (T (p ++ [one])) := by
     intro p hp
     unfold T
-    rw [show 22 - p.length = (22 - (p.length + 1)) + 1 by omega, boolSum]
+    rw [show n - p.length = (n - (p.length + 1)) + 1 by omega, boolSum]
     simp only [List.append_assoc, List.singleton_append, List.length_append, List.length_singleton]
   have hf : zero ≠ T [] := by
-    change zero ≠ boolSum (fun s => target P z r ([] ++ s)) 22
+    change zero ≠ boolSum (fun s => target P z r ([] ++ s)) n
     simp only [List.nil_append, ← hr, gate_sum two]
     exact Ne.symm hne
-  have h := sumcheck_sound S hS 22 gateDeg T G (fun p x hp => (spec p hp).2 x)
+  have h := sumcheck_sound S hS n gateDeg T G (fun p x hp => (spec p hp).2 x)
     (fun p hp => (spec p hp).1) hsum ((A.gates r).full zero) zero hf
-  rw [show degSum gateDeg 0 22 = 68 by decide] at h
   unfold Bound
   refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ ?_)) h
   intro u hu hacc
   apply decide_eq_true
   rw [sc_exact two, of_decide_eq_true hacc]
-  simp only [T, tuples_length S 22 u hu, Nat.sub_self, boolSum, List.append_nil]
+  simp only [T, tuples_length S n u hu, Nat.sub_self, boolSum, List.append_nil]
 
 /-- Once m is fixed, gamma and eta cannot both incur a root loss.
     A matching m makes eta irrelevant. A different m leaves a nonzero
     linear coefficient in eta for every gamma. -/
-theorem projection (hS : S.Nodup) (x y : Endpoint R) (hne : x ≠ y)
+theorem projection {k d : Nat} (hS : S.Nodup) (x y : Endpoint R) (hne : x ≠ y)
     (f : R → R → List R → Bool)
-    (next : ∀ g e, project x g e ≠ project y g e → Bound S 23 45 (f g e)) :
-    Bound S 25 47 (stage 1 fun gs => stage 1 fun es => f (gs.headD zero) (es.headD zero)) := by
+    (next : ∀ g e, project x g e ≠ project y g e → Bound S k d (f g e)) :
+    Bound S (1+(1+k)) (2+d) (stage 1 fun gs => stage 1 fun es => f (gs.headD zero) (es.headD zero)) := by
   have empty (d : Nat) : Bound S 1 d (fun _ => false) := by
     unfold Bound
     rw [List.filter_eq_nil_iff.mpr (fun _ _ h => Bool.false_ne_true h)]
     simp
   by_cases hm : x.m = y.m
-  · refine chain (k := 24) (e := 45) (gamma_bound S hS _ _ hne) ?_
+  · refine chain (k := 1+k) (e := d) (gamma_bound S hS _ _ hne) ?_
     intro gs _ hg
-    refine chain (k := 23) (e := 45) (empty 0) ?_
+    rw [← Nat.zero_add d]
+    refine chain (k := k) (e := d) (empty 0) ?_
     intro es _ _
     apply next
     intro hp
@@ -563,23 +562,30 @@ theorem projection (hS : S.Nodup) (x y : Endpoint R) (hne : x ≠ y)
     rw [hm] at hp
     have h := add_right_cancel hp
     exact (of_decide_eq_false hg) ⟨h, hm⟩
-  · refine chain (k := 24) (e := 46) (empty 1) ?_
+  · rw [show 2+d = 1+(1+d) by omega]
+    refine chain (k := 1+k) (e := 1+d) (empty 1) ?_
     intro gs _ _
     have hg : gammaBad x y (gs.headD zero) = false := by simp [gammaBad, hm]
-    refine chain (k := 23) (e := 45) (eta_bound S hS _ _ _ hg) ?_
+    refine chain (k := k) (e := d) (eta_bound S hS _ _ _ hg) ?_
     intro es _ he
     exact next _ _ (of_decide_eq_false he)
 
+/-- Two n-coordinate gate points, two projections, and n+1 wiring draws. -/
+def draws (n : Nat) := n + (n + (1 + (1 + (n+1))))
+
+/-- Count the two projection draws together, using the worst of their cases. -/
+def numerator (n : Nat) := n + (degSum gateDeg 0 n + (2 + degSum wireDeg 0 (n+1)))
+
 /-- Adaptive interactive soundness of the direct algebraic prefix, conditional
     on the stated compiler laws and one exact committed evaluation. -/
-theorem native_sound (two : ∀ x : R, add x x = zero) (hS : S.Nodup)
-    (law : Laws P z) (A : Strategy R) (bad : ∃ i, i < 2^22 ∧ defect P z i ≠ zero) :
-    Bound S 69 137 (accept P z A) := by
-  unfold accept
-  refine chain (k := 47) (e := 115) (bad := fun r => decide (mle (defect P z) r = zero))
-    (n := 22) (d := 22) (mle_zero_count S hS _ _ bad) ?_
+theorem prefix_sound (two : ∀ x : R, add x x = zero) (hS : S.Nodup)
+    (law : Laws P z n) (A : Strategy R) (bad : ∃ i, i < 2^n ∧ defect P z i ≠ zero) :
+    Bound S (draws n) (numerator n) (accept P z A n) := by
+  unfold draws numerator accept
+  refine chain (bad := fun r => decide (mle (defect P z) r = zero))
+    (n := n) (d := n) (mle_zero_count S hS _ _ bad) ?_
   intro r hr hbad
-  refine chain (k := 25) (e := 47) (gate_bound two hS law A r hr (of_decide_eq_false hbad)) ?_
+  refine chain (gate_bound two hS law A r hr (of_decide_eq_false hbad)) ?_
   intro u hu hgate
   have wrong : claim A r u ≠ actual P z u := by
     intro heq
@@ -588,18 +594,18 @@ theorem native_sound (two : ∀ x : R, add x x = zero) (hS : S.Nodup)
     rw [← heq, claim, infer_terminal two]
   exact projection hS _ _ wrong (close P z A r u) (wire_bound two hS law A r u hu)
 
-/-- A prover can propose a value after seeing all 69 draws. The PCS may
+/-- A prover can propose a value after seeing all draws. The PCS may
     also have private or public coins of its own, fixed for this count. -/
 structure Opening (R : Type) where
   value : List R → R
   verified : List R → Bool
 
-def authenticated (P : Program R) (A : Strategy R) (O : Opening R) (t : List R) :=
-  O.verified t && (stage 22 fun r => stage 22 fun u => stage 1 fun gs =>
+def authenticated (P : Program R) (A : Strategy R) (O : Opening R) (n : Nat := 22) : List R → Bool := fun t =>
+  O.verified t && (stage n fun r => stage n fun u => stage 1 fun gs =>
     stage 1 fun es v => closeAt P A r u (gs.headD zero) (es.headD zero) v (O.value t)) t
 
-def falseOpening (z : Nat → R) (O : Opening R) (t : List R) :=
-  O.verified t && decide (O.value t ≠ mle z (t.drop 46))
+def falseOpening (z : Nat → R) (O : Opening R) (n : Nat := 22) : List R → Bool := fun t =>
+  O.verified t && decide (O.value t ≠ mle z (t.drop (n+n+1+1)))
 
 omit [LawfulIntegralDomain R] [DecidableEq R] in
 theorem count_union (a b c : R → Bool) (h : ∀ x, a x = true → b x = true ∨ c x = true)
@@ -613,24 +619,49 @@ theorem count_union (a b c : R → Bool) (h : ∀ x, a x = true → b x = true �
 
 /-- The opening error is charged additively. No independence between the
     opening error and either sumcheck is assumed. -/
-theorem native_or_pcs (two : ∀ x : R, add x x = zero) (hS : S.Nodup)
-    (law : Laws P z) (A : Strategy R) (O : Opening R)
-    (bad : ∃ i, i < 2^22 ∧ defect P z i ≠ zero) :
-    ((tuples S 69).filter (authenticated P A O)).length * S.length ≤
-      137 * S.length ^ 69 + ((tuples S 69).filter (falseOpening z O)).length * S.length := by
-  have hs := native_sound two hS law A bad
-  have hu := count_union (authenticated P A O) (accept P z A) (falseOpening z O)
+theorem prefix_or_pcs (two : ∀ x : R, add x x = zero) (hS : S.Nodup)
+    (law : Laws P z n) (A : Strategy R) (O : Opening R)
+    (bad : ∃ i, i < 2^n ∧ defect P z i ≠ zero) :
+    ((tuples S (draws n)).filter (authenticated P A O n)).length * S.length ≤
+      numerator n * S.length ^ draws n + ((tuples S (draws n)).filter (falseOpening z O n)).length * S.length := by
+  have hs := prefix_sound two hS law A bad
+  have hu := count_union (authenticated P A O n) (accept P z A n) (falseOpening z O n)
     (fun t h => by
       obtain ⟨hv, hc⟩ := Bool.and_eq_true_iff.mp h
-      by_cases he : O.value t = mle z (t.drop 46)
+      by_cases he : O.value t = mle z (t.drop (n+n+1+1))
       · left
         simp only [accept, stage, close, List.drop_drop]
         simp only [stage, he, List.drop_drop] at hc
         exact hc
-      · exact Or.inr (Bool.and_eq_true_iff.mpr ⟨hv, decide_eq_true he⟩)) (tuples S 69)
+      · exact Or.inr (Bool.and_eq_true_iff.mpr ⟨hv, decide_eq_true he⟩)) (tuples S (draws n))
   refine Nat.le_trans (Nat.mul_le_mul_right S.length hu) ?_
   rw [Nat.add_mul]
   exact Nat.add_le_add_right hs _
 
+theorem native_sound (two : ∀ x : R, add x x = zero) (hS : S.Nodup)
+    (law : Laws P z) (A : Strategy R) (bad : ∃ i, i < 2^22 ∧ defect P z i ≠ zero) :
+    Bound S 69 137 (accept P z A) :=
+  prefix_sound two hS law A bad
+
+theorem native_or_pcs (two : ∀ x : R, add x x = zero) (hS : S.Nodup)
+    (law : Laws P z) (A : Strategy R) (O : Opening R)
+    (bad : ∃ i, i < 2^22 ∧ defect P z i ≠ zero) :
+    ((tuples S 69).filter (authenticated P A O)).length * S.length ≤
+      137 * S.length ^ 69 + ((tuples S 69).filter (falseOpening z O)).length * S.length :=
+  prefix_or_pcs two hS law A O bad
+
+theorem exit_sound (two : ∀ x : R, add x x = zero) (hS : S.Nodup)
+    (law : Laws P z 20) (A : Strategy R) (bad : ∃ i, i < 2^20 ∧ defect P z i ≠ zero) :
+    Bound S 63 125 (accept P z A 20) :=
+  prefix_sound two hS law A bad
+
+theorem exit_or_pcs (two : ∀ x : R, add x x = zero) (hS : S.Nodup)
+    (law : Laws P z 20) (A : Strategy R) (O : Opening R)
+    (bad : ∃ i, i < 2^20 ∧ defect P z i ≠ zero) :
+    ((tuples S 63).filter (authenticated P A O 20)).length * S.length ≤
+      125 * S.length ^ 63 + ((tuples S 63).filter (falseOpening z O 20)).length * S.length :=
+  prefix_or_pcs two hS law A O bad
+
 end Dreggference.Evm.NativePaymentSound
 #print axioms Dreggference.Evm.NativePaymentSound.native_or_pcs
+#print axioms Dreggference.Evm.NativePaymentSound.exit_or_pcs
