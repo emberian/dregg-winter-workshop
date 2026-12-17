@@ -1,4 +1,6 @@
 import PanZk.Zkvm.CycleSound
+import Dsig.Crypto.HiddenAlgebra
+import Dsig.Crypto.OpeningMask
 
 /-! # `PanZk.Zkvm.CycleSeal`: what a sealed cycle receipt shows
 
@@ -123,12 +125,8 @@ structure View (σ π : Type) (ι : Type) where
     after re-keying the randomness by `shift w`, which `back w` inverts, so
     uniform `r` gives the same distribution on both sides.
 
-    Who discharges `node`: the hiding-mode run of the node's key. For
-    dsig-slab's hiding mode the re-keying is the pad shift of
-    `Dsig.Crypto.HiddenAlgebra.view_shift` on every padded message and
-    product, together with the uniform-row opening for the linear queries.
-    No cycle key runs in that mode today, because `UnifiedStepCo` and the
-    Keccak GKR coprocessor implement only the transparent traits. -/
+    Who discharges `node` and `inv`: `sealed_view_hiding` below, for the
+    hiding mode in which `Cycle::advance_sealed` proves the last node. -/
 theorem sealed_view {σ π ω ρ : Type} (m : Maps ι) {s : Shape ι} {c : Carry ι}
     (prove : σ → Carry ι → ω → ρ → π) (S : σ → Carry ι → ρ → π)
     (shift back : ω → ρ → ρ) (st : σ) (w : ω)
@@ -142,5 +140,166 @@ theorem sealed_view {σ π ω ρ : Type} (m : Maps ι) {s : Shape ι} {c : Carry
   exact ⟨fun r => by rw [node r], fun r => by rw [node (back w r), (inv r).2]⟩
 
 #assert_std_axioms Folds.point carry_eq_sim carry_indep sealed_view
+
+/-! ## The hiding mode of the last node
+
+`Cycle::advance_sealed` (`dsig-sheetpan/src/transition/prefix/terminal.rs`) proves the last node
+with `dsig_slab::zk::ZkSlabProver`: the table is committed with a bank of pads and with uniform
+words, the key's coprocessors run in `dsig_slab::hidden`'s mode in key order (every `KeccakCo`
+of the key, the `SelfShoutCo` lookup, then `UnifiedStepCo`), and the uniform opening answers the
+linear queries they leave. At fixed verifier coins run `j` shows
+`Dsig.Crypto.HiddenAlgebra.view` of its clear messages and product factors (what its `prove_in`
+sends, `Coprocessor::hidden_shape` many) under its own pads, and the opening shows the linear view
+`(Fib, S, LR)` of the committed table (`Dsig.Crypto.OpeningMask`), whose data part holds the
+witness table and the bank and whose uniform words the prover draws. The claim values the opening
+batches are functions of these views and of public data, so they are not modelled apart. -/
+
+section Hiding
+
+open Dsig.Crypto
+
+variable {F : Type} [Lean.Grind.CommRing F] {Idx KF KS KL : Type}
+
+/-- The committed table: the uniform words `u` where `unif` holds, the data `d` elsewhere. -/
+def assemble (unif : Idx → Bool) (d u : Idx → F) : Idx → F := fun i => if unif i then u i else d i
+
+/-- What the last node shows at fixed coins: each run's padded view and the opening's view. -/
+structure NodeView (F : Type) (n : Nat) (KF KS KL : Type) where
+  runs : Fin n → HiddenAlgebra.View F
+  fib : KF → F
+  stage : KS → F
+  early : KL → F
+
+/-- The last node's view: run `j` under the product challenge `e j` and its pads `p j`, and the
+opening's view of the table with data `d` and uniform words `u`. -/
+def nodeView {n : Nat} (e : Fin n → F) (unif : Idx → Bool) (Fib : (Idx → F) → KF → F)
+    (S : (Idx → F) → KS → F) (LR : (Idx → F) → KL → F) (clear : Fin n → HiddenAlgebra.Clear F)
+    (p : Fin n → HiddenAlgebra.Pads F) (d u : Idx → F) : NodeView F n KF KS KL :=
+  ⟨fun j => HiddenAlgebra.view (e j) (clear j) (p j), Fib (assemble unif d u),
+    S (assemble unif d u), LR (assemble unif d u)⟩
+
+variable {unif : Idx → Bool} {Fib : (Idx → F) → KF → F} {S : (Idx → F) → KS → F}
+  {LR : (Idx → F) → KL → F}
+
+/-- The re-keying from a run with clear values `c` and data `d` (a function of the pads, since the
+bank is in the table) to one with `c'` and `d'`: each run's pads by `HiddenAlgebra.shift`, the
+uniform words by `OpeningMask.shift`. -/
+noncomputable def rekey {n : Nat} (e : Fin n → F) (hm : OpeningMask.Masked unif Fib S LR)
+    (c c' : Fin n → HiddenAlgebra.Clear F) (d d' : (Fin n → HiddenAlgebra.Pads F) → Idx → F)
+    (r : (Fin n → HiddenAlgebra.Pads F) × (Idx → F)) : (Fin n → HiddenAlgebra.Pads F) × (Idx → F) :=
+  (fun j => HiddenAlgebra.shift (e j) (c j) (c' j) (r.1 j),
+   fun i => if unif i then
+     OpeningMask.shift hm (assemble unif (d r.1) r.2)
+       (assemble unif (d' (fun j => HiddenAlgebra.shift (e j) (c j) (c' j) (r.1 j))) r.2) i
+   else r.2 i)
+
+/-- The re-keyed table is the opening's shift of the original one. -/
+theorem assemble_rekey {n : Nat} (e : Fin n → F) (hm : OpeningMask.Masked unif Fib S LR)
+    (c c' : Fin n → HiddenAlgebra.Clear F) (d d' : (Fin n → HiddenAlgebra.Pads F) → Idx → F)
+    (r : (Fin n → HiddenAlgebra.Pads F) × (Idx → F)) :
+    assemble unif (d' (rekey e hm c c' d d' r).1) (rekey e hm c c' d d' r).2 =
+      OpeningMask.shift hm (assemble unif (d r.1) r.2) (assemble unif (d' (rekey e hm c c' d d' r).1) r.2) := by
+  funext i
+  cases hi : unif i
+  · rw [OpeningMask.shift_data hm _ _ i hi]
+    simp only [assemble, rekey, hi, Bool.false_eq_true, ↓reduceIte]
+  · simp only [assemble, rekey, hi, ↓reduceIte]
+
+/-- **Simulator, part 1.** The view of one run is the view of the other under the re-keyed
+randomness. -/
+theorem nodeView_rekey {n : Nat} (h2 : (2 : F) = 0) (hFib : OpeningMask.Additive Fib)
+    (hS : OpeningMask.Additive S) (hLR : OpeningMask.Additive LR) (e : Fin n → F)
+    (hm : OpeningMask.Masked unif Fib S LR)
+    (c c' : Fin n → HiddenAlgebra.Clear F) (d d' : (Fin n → HiddenAlgebra.Pads F) → Idx → F)
+    (r : (Fin n → HiddenAlgebra.Pads F) × (Idx → F)) :
+    nodeView e unif Fib S LR c r.1 (d r.1) r.2 =
+      nodeView e unif Fib S LR c' (rekey e hm c c' d d' r).1 (d' (rekey e hm c c' d d' r).1)
+        (rekey e hm c c' d d' r).2 := by
+  obtain ⟨hF, hSt, hL⟩ := OpeningMask.shift_view h2 hFib hS hLR hm (assemble unif (d r.1) r.2)
+    (assemble unif (d' (rekey e hm c c' d d' r).1) r.2)
+  simp only [nodeView]
+  rw [assemble_rekey e hm c c' d d' r, hF, hSt, hL]
+  congr 1
+  funext j
+  exact HiddenAlgebra.view_shift h2 (e j) (c j) (c' j) (r.1 j)
+
+/-- **Simulator, part 2.** Re-keying back is the identity, so the re-keying is a bijection of the
+randomness (pads and uniform words) and preserves the uniform distribution. -/
+theorem rekey_rekey {n : Nat} (h2 : (2 : F) = 0) (e : Fin n → F)
+    (hm : OpeningMask.Masked unif Fib S LR)
+    (c c' : Fin n → HiddenAlgebra.Clear F) (d d' : (Fin n → HiddenAlgebra.Pads F) → Idx → F)
+    (r : (Fin n → HiddenAlgebra.Pads F) × (Idx → F)) :
+    rekey e hm c' c d' d (rekey e hm c c' d d' r) = r := by
+  have hp : (fun j => HiddenAlgebra.shift (e j) (c' j) (c j) ((rekey e hm c c' d d' r).1 j)) = r.1 := by
+    funext j
+    exact HiddenAlgebra.shift_shift h2 (e j) (c j) (c' j) (r.1 j)
+  obtain ⟨p, u⟩ := r
+  refine Prod.ext hp ?_
+  funext i
+  cases hi : unif i
+  · simp only [rekey, hi, Bool.false_eq_true, ↓reduceIte]
+  · have hback := assemble_rekey e hm c c' d d' (p, u)
+    generalize rekey e hm c c' d d' (p, u) = R at hp hback ⊢
+    dsimp only at hp hback ⊢
+    have hdata : ∀ k, unif k = false →
+        assemble unif (d (fun j => HiddenAlgebra.shift (e j) (c' j) (c j) (R.1 j))) R.2 k =
+          assemble unif (d p) u k := by
+      intro k hk
+      simp only [assemble, hk, Bool.false_eq_true, ↓reduceIte, hp]
+    show (if unif i = true then
+        OpeningMask.shift hm (assemble unif (d' R.1) R.2)
+          (assemble unif (d (fun j => HiddenAlgebra.shift (e j) (c' j) (c j) (R.1 j))) R.2) i
+      else R.2 i) = u i
+    simp only [hi, ↓reduceIte]
+    rw [hback, OpeningMask.shift_congr hm _ _ (assemble unif (d p) u) hdata,
+      OpeningMask.shift_shift h2 hm]
+    simp only [assemble, hi, ↓reduceIte]
+
+/-- **`node` and `inv` of `sealed_view` for the hiding mode.** A sealed receipt of a history
+whose carry passes the receiver's check is the receipt of a reference witness `w₀` of the same
+statement with the simulated carry `sim m s`, under the re-keyed randomness, and back. So for
+uniform pads and uniform words what the holder sees is a function of the statement, the shape
+and draws, and uniform randomness: the history's witness (its states, words and quotients) is
+not in it.
+
+Who discharges each hypothesis:
+* `h2`: the field of the slab, `GF(2^64)^5`, has characteristic 2.
+* `hFib`, `hS`, `hLR`: the opening's three maps are linear in the table (`OpeningMask`'s model of
+  the uniform opening of `dsig_slab::zk`).
+* `hm`: `OpeningMask.masked_of_three` from its H1–H3 for the shipped uniform plan. Lean has them
+  on the instances of `OpeningMask` (`coset_pad_masked`) and the shipped plans' pad counts
+  (`UniformZkWholeProofHvzk.shipped_uniform_plans_pad_null_ge_five`); H1–H3 for the shipped
+  parameters themselves are not in Lean.
+* `clear`, `data`: what the coprocessors of the key send at fixed coins and the table with its
+  bank. The Rust gates `keccak::hidden_tests` and `unified::tests::plain_mode_matches_the_transparent_prover`
+  pin each hiding run's messages to the transparent prover's, and `Coprocessor::hidden_shape`
+  counts them.
+* `h`, `ok`: the history's line folds and the receiver's terminal check (`Cycle::verify_sealed`).
+-/
+theorem sealed_view_hiding {σ ω : Type} {n : Nat} (h2 : (2 : F) = 0) (m : Maps ι) {s : Shape ι}
+    {c : Carry ι} (hFib : OpeningMask.Additive Fib) (hS : OpeningMask.Additive S)
+    (hLR : OpeningMask.Additive LR) (e : Fin n → F) (hm : OpeningMask.Masked unif Fib S LR)
+    (clear : σ → Carry ι → ω → Fin n → HiddenAlgebra.Clear F)
+    (data : σ → Carry ι → ω → (Fin n → HiddenAlgebra.Pads F) → Idx → F)
+    (st : σ) (w w₀ : ω) (h : Folds s c) (ok : c.Holds m) :
+    let prove := fun (st : σ) (c : Carry ι) (w : ω) (r : (Fin n → HiddenAlgebra.Pads F) × (Idx → F)) =>
+      nodeView e unif Fib S LR (clear st c w) r.1 (data st c w r.1) r.2
+    let shift := rekey e hm (clear st c w) (clear st c w₀) (data st c w) (data st c w₀)
+    let back := rekey e hm (clear st c w₀) (clear st c w) (data st c w₀) (data st c w)
+    (∀ r, (⟨st, c, prove st c w r⟩ : View σ (NodeView F n KF KS KL) ι) =
+      ⟨st, sim m s, prove st (sim m s) w₀ (shift r)⟩) ∧
+    (∀ r, (⟨st, sim m s, prove st (sim m s) w₀ r⟩ : View σ (NodeView F n KF KS KL) ι) =
+      ⟨st, c, prove st c w (back r)⟩) := by
+  intro prove shift back
+  have e' := carry_eq_sim m h ok
+  subst e'
+  exact sealed_view m (fun st c w r => prove st c w r) (fun st c r => prove st c w₀ r)
+    (fun _ => shift) (fun _ => back) st w h ok
+    (fun r => nodeView_rekey h2 hFib hS hLR e hm _ _ _ _ r)
+    (fun r => ⟨rekey_rekey h2 e hm _ _ _ _ r, rekey_rekey h2 e hm _ _ _ _ r⟩)
+
+end Hiding
+
+#assert_std_axioms assemble_rekey nodeView_rekey rekey_rekey sealed_view_hiding
 
 end PanZk.Zkvm.CycleSeal
