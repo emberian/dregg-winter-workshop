@@ -43,6 +43,7 @@ pub mod linear_form;
 pub mod linked;
 pub mod mac_link;
 pub mod op_count;
+pub mod p256;
 pub mod qcir;
 pub mod quad_gkr;
 pub mod secp256k1;
