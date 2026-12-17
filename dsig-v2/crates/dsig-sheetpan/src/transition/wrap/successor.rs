@@ -141,6 +141,16 @@ pub(in crate::transition::join) struct Read {
     raw: Vec<u64>,
 }
 
+impl Recorded {
+    /// The segment, word and value of the 25-word state the prefix
+    /// verifier of this slot's child ended in. The opening circuit holds
+    /// it linked to the Keccak rows.
+    pub(in crate::transition::join) fn prefix_state(&self) -> (dsig_slab::SegId, usize, &[u64]) {
+        let ports = &self.open.0;
+        (ports.seg, ports.state_word, &ports.pins[..25])
+    }
+}
+
 fn limbs(v: &E) -> [u64; 5] {
     v.0.map(|x| x.0)
 }

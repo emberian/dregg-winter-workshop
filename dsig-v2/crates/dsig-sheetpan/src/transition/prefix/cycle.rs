@@ -116,8 +116,6 @@ pub(super) struct Work<'a> {
     pub programs: Programs<'a>,
     pub start: &'a Start,
     pub tip_pin: usize,
-    /// The Join and Shared digests a tree's leaf carries.
-    pub tree: Option<[[u8; 50]; 2]>,
 }
 #[derive(Clone, Copy)]
 pub(super) enum Phase<'a> {
@@ -400,9 +398,15 @@ impl Fold<'_> {
         rec: &mut TranscriptRecorder,
         dst: &mut Vec<SqueezeDstSpan>,
     ) -> Result<(), String> {
-        rec.absorb_const_header(b"dsig-sheetpan/cycle/line/v1");
-        rec.absorb_witness_exts(self.line, gate::OLD_WORD, &self.old);
-        rec.absorb_witness_exts(self.line, gate::FRESH_WORD, &self.fresh[..B]);
+        // The tape already fixes both claims up to the two proposed
+        // answers: the carried claim is the child's statement, absorbed at
+        // the head of the child's stream, and the fresh point is drawn by
+        // that stream (for a child that is not the last, through the
+        // state `close` absorbs). Every other word of the fold is a
+        // function of these by the line rows and links. So the stream of
+        // a fold is the two answers before `b` and the quotient before
+        // `t`, the cuts of `CycleSound.Link`.
+        rec.absorb_const_header(b"dsig-sheetpan/cycle/line/v2");
         rec.absorb_witness_exts(
             self.line,
             gate::CORRECTION_WORD,
@@ -414,7 +418,6 @@ impl Fold<'_> {
         if let Some(fill) = self.oracle {
             fill(&self.old, &self.fresh, &mut self.quotient)?;
         }
-        rec.absorb_witness_exts(self.line, gate::FRESH_WORD, &self.fresh);
         rec.absorb_witness_exts(self.line, gate::QUOTIENT_WORD, &self.quotient);
         self.t = draw(rec, dst, self.line, gate::T_WORD);
         Ok(())
@@ -453,13 +456,23 @@ pub(super) struct Merge {
 /// Record every fold of a Step or Join after its children's streams: the
 /// left child's projection and fold, the right child's, then the fold of
 /// the two results. This is the coin order of `CycleSound.Residual`.
+/// The folds continue the last child's duplex. `earlier` is, for each
+/// child before the last, the segment, word and value of the 25-word
+/// state its prefix verifier ended in, which that child's opening
+/// circuit already holds linked to the Keccak rows: absorbing it makes
+/// the fold coins depend on that child's statement and fresh point.
 pub(super) fn close(
     job: Job<'_>,
     layout: &Layout,
     folds: &mut [Fold<'_>],
+    earlier: &[(SegId, usize, &[u64])],
     rec: &mut TranscriptRecorder,
     dst: &mut Vec<SqueezeDstSpan>,
 ) -> Result<Option<Merge>, String> {
+    for &(seg, word, state) in earlier {
+        rec.absorb_const_header(b"dsig-sheetpan/cycle/child/v1");
+        rec.absorb_witness_words(seg, word, state);
+    }
     for fold in folds.iter_mut() {
         fold.record(rec, dst)?;
     }
@@ -475,9 +488,8 @@ pub(super) fn close(
     if let Some(fill) = job.quotient {
         fill(&left, &right, &mut quotient)?;
     }
-    rec.absorb_const_header(b"dsig-sheetpan/cycle/merge/v1");
-    rec.absorb_witness_exts(line, gate::OLD_WORD, &left);
-    rec.absorb_witness_exts(line, gate::FRESH_WORD, &right);
+    // Both claims are folded claims, functions of what the tape holds.
+    rec.absorb_const_header(b"dsig-sheetpan/cycle/merge/v2");
     rec.absorb_witness_exts(line, gate::QUOTIENT_WORD, &quotient);
     let t = draw(rec, dst, line, gate::T_WORD);
     Ok(Some(Merge {
@@ -560,18 +572,6 @@ pub(super) fn publish(
     }
     encode(public, &out);
     spec.validate(&key.layout).map_err(reason)
-}
-
-/// Equate the first `words` statement words of a Join's two children:
-/// the anchor's outputs and query coordinates, which a tree carries
-/// unchanged from its leaves. A Join therefore has one anchor, the anchor
-/// of `PanZk.Zkvm.CycleSound.Residual.join`, and its own statement keeps
-/// the left child's copy.
-pub(super) fn one_anchor(spec: &mut UnifiedStepSpec, left: SegId, right: SegId, words: usize) {
-    let pairs: Vec<_> = (0..words)
-        .map(|i| (uni::compact_pin_word(i), uni::compact_pin_word(i)))
-        .collect();
-    copy(spec, left, right, &pairs);
 }
 
 fn copy(spec: &mut UnifiedStepSpec, a: SegId, b: SegId, pairs: &[(usize, usize)]) {
@@ -851,32 +851,7 @@ impl<'a> Graph<'a> {
         } else {
             0
         };
-        Cycle::anchored(first, program, None, start, tip_pin).map_err(StepError::Verifier)
-    }
-
-    /// Register a tree over this graph: [`Cycle::register_tree`] whose
-    /// leaves continue an SFQ1 anchor of the graph ([`Cycle::begin`])
-    /// from `start`. The anchor is proved over the 28-variable table
-    /// ([`Graph::register_projected_sized`] at [`Size::Wide`]). Every
-    /// receipt states the anchor graph's outputs. The two children of a
-    /// Join have the same anchor: the same outputs under the same query
-    /// coordinates, so both descend from leaves of one SFQ1 proof, and a
-    /// receiver evaluates the anchor's two queries once whatever the
-    /// shape of the tree.
-    pub fn register_cycle_tree(
-        &self,
-        step: Program,
-        join: Program,
-        start: Start,
-    ) -> Result<Cycle<'_, 'a>, StepError> {
-        let (step, join) = tree_programs(step, join)?;
-        let first = self.register_projected_sized(Size::Wide)?;
-        let tip_pin = if start == Start::Tip {
-            self.tip_pin(&first)?
-        } else {
-            0
-        };
-        Cycle::anchored(first, step, Some(join), start, tip_pin).map_err(StepError::Verifier)
+        Cycle::anchored(first, program, start, tip_pin).map_err(StepError::Verifier)
     }
 
     // first_values packs the folded statement, then copies its raw pins.
@@ -912,21 +887,6 @@ impl<'a> Graph<'a> {
             .ok_or(StepError::BadStatement("missing graph tip pins"))
     }
 }
-// The two programs of a tree at one statement width: a node of the
-// narrower program publishes zeros after its own words.
-fn tree_programs(step: Program, join: Program) -> Result<(Program, Program), StepError> {
-    if join.state_words() != 2 * step.state_words()
-        || join.ports().state_out.len() != step.state_words()
-        || join.copies() != 1
-    {
-        return Err(StepError::BadStatement(
-            "a join program takes two states and leaves one",
-        ));
-    }
-    let public = step.public_words().max(join.public_words());
-    Ok((step.padded(public)?, join.padded(public)?))
-}
-
 fn normalized(c: &mut Compiled, shape: &Shape) -> Result<(), String> {
     let k = &mut c.assembly.key;
     shape.apply(&k.layout, &mut k.spec)
@@ -1029,7 +989,16 @@ impl Cycle<'static, 'static> {
         join: Program,
         initial: Vec<u64>,
     ) -> Result<Self, StepError> {
-        let (step, join) = tree_programs(step, join)?;
+        if join.state_words() != 2 * step.state_words()
+            || join.ports().state_out.len() != step.state_words()
+            || join.copies() != 1
+        {
+            return Err(StepError::BadStatement(
+                "a join program takes two states and leaves one",
+            ));
+        }
+        let public = step.public_words().max(join.public_words());
+        let (step, join) = (step.padded(public)?, join.padded(public)?);
         let programs = Programs {
             step: &step,
             join: Some(&join),
@@ -1051,7 +1020,6 @@ impl<'g, 'a> Cycle<'g, 'a> {
     fn anchored(
         first: ProjectedVerifier<'g, 'a>,
         program: Program,
-        join: Option<Program>,
         start: Start,
         tip_pin: usize,
     ) -> Result<Self, String> {
@@ -1060,11 +1028,10 @@ impl<'g, 'a> Cycle<'g, 'a> {
         let work = Work {
             programs: Programs {
                 step: &program,
-                join: join.as_ref(),
+                join: None,
             },
             start: &start,
             tip_pin,
-            tree: join.as_ref().map(|_| [[0; 50]; 2]),
         };
         let seed = compile_mode(
             &[Child {
@@ -1082,7 +1049,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
             id,
             tip_pin,
         };
-        Self::settle(Some(anchor), seed.assembly.key, program, join, start)
+        Self::settle(Some(anchor), seed.assembly.key, program, None, start)
     }
 
     // Find the common message schedule of the leaf key and the keys that
@@ -1743,11 +1710,6 @@ impl Cycle<'_, '_> {
             programs: self.programs(),
             start: &self.start,
             tip_pin: first.tip_pin,
-            tree: self
-                .maps
-                .join
-                .as_ref()
-                .map(|_| [self.maps.join_id, self.maps.shared_id]),
         };
         let c = compile_mode(
             &[Child {
@@ -1964,11 +1926,10 @@ impl Cycle<'_, '_> {
         self.join_node(left, right, witness, seed, true)
     }
 
-    /// Prove a candidate Join without the issuer's checks: the witness is
-    /// not evaluated against the join program and the two children are
-    /// not compared. Neither is trusted. A witness outside the join
-    /// relation, or children of two different anchors, give a receipt
-    /// that `verify` does not accept.
+    /// Prove a candidate Join without the issuer's check: the witness is
+    /// not evaluated against the join program and is not trusted. A
+    /// witness outside the join relation gives a receipt that `verify`
+    /// does not accept.
     pub fn join_candidate(
         &self,
         left: (Count, &[u8]),
@@ -1994,36 +1955,18 @@ impl Cycle<'_, '_> {
         if witness.len() != program.witness_words() {
             return Err(StepError::BadStatement("cycle witness length"));
         }
-        let [first, second] = [self.read(left.0, left.1)?, self.read(right.0, right.1)?];
+        let frames = [self.read(left.0, left.1)?, self.read(right.0, right.1)?];
         if checked {
             let s = self.program.state_words();
-            let old: Vec<u64> = [&first, &second]
-                .iter()
-                .flat_map(|f| &f.work[..s])
-                .copied()
-                .collect();
+            let old: Vec<u64> = frames.iter().flat_map(|f| &f.work[..s]).copied().collect();
             program.check(&old, witness)?;
-            // The Join key equates the two anchors.
-            if first.outputs != second.outputs || first.anchor != second.anchor {
-                return Err(StepError::BadStatement(
-                    "the children of a join have one anchor",
-                ));
-            }
         }
-        let frames = [first, second];
         let count = sum(left.0, right.0)?;
         let m = &self.maps;
         let mut pins = vec![];
         let mut inputs = vec![];
         for (frame, size) in frames.iter().zip([left.0, right.0]) {
-            pins.push(self.public(
-                &frame.outputs,
-                &frame.anchor,
-                frame.kind,
-                size,
-                &frame.carry,
-                &frame.work,
-            )?);
+            pins.push(self.public(&[], &[], frame.kind, size, &frame.carry, &frame.work)?);
             inputs.push(Input::read(&mut Reader::new(frame.proof), true)?);
         }
         let fill = |old: &[E], fresh: &[E], out: &mut [E]| self.quotient(old, fresh, out);
@@ -2050,12 +1993,11 @@ impl Cycle<'_, '_> {
             });
         }
         let c = compile_mode(&children, false, Phase::Node(job)).map_err(StepError::Prover)?;
-        let [first, _] = frames;
         let node = Node {
-            outputs: first.outputs,
+            outputs: vec![],
             kind: ck::JOIN,
             count,
-            anchor: first.anchor,
+            anchor: vec![],
             assembly: c.assembly,
             public: c.public,
         };
