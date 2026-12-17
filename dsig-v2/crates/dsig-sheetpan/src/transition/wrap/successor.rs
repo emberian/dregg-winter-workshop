@@ -7,7 +7,7 @@ use super::{
 };
 use crate::fft_gkr::{Radix4FftGkrSpec, eval_additive_fft_layers};
 use crate::structured::{LinkRangeRule, StructWordLin as L, StructWordRegion, StructWordTerm as T};
-use dsig_binfield::{BinExt as E, BinPcsParams, BinTarget};
+use dsig_binfield::{BinExt as E, BinPcsParams};
 use dsig_slab::{
     Claim, KeccakCo, Layout, SelfShoutCo, ShoutDigitBase, SlabOpening, keccak::Variant,
     word_ops::ShiftOp,
@@ -38,23 +38,20 @@ pub(in crate::transition::join) fn dummy(params: &BinPcsParams) -> SlabOpening {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::transition::join) enum Scope {
-    Algebra,
     Register,
     Authenticate,
 }
 
-pub(in crate::transition::join) fn segments(d: usize, auth: bool) -> Vec<(&'static str, usize)> {
+pub(in crate::transition::join) fn segments(d: usize) -> Vec<(&'static str, usize)> {
     let mut segments = vec![
-        if auth { ("tree", 25) } else { ("keccak", 20) },
+        ("tree", 25),
         ("tape", 21),
         ("data", 22),
         ("mle", 22),
         ("tuples", d + 9),
         ("reads", 16),
     ];
-    if auth {
-        segments.extend(super::authenticated::SEGMENTS);
-    }
+    segments.extend(super::authenticated::SEGMENTS);
     segments
 }
 
@@ -69,32 +66,30 @@ pub(in crate::transition::join) struct Incoming {
 #[allow(clippy::too_many_arguments)]
 pub(in crate::transition::join) fn assemble_in(
     p: &BinPcsParams,
-    state: [u64; 25],
     claim: &Claim,
     op: &SlabOpening,
     scope: Scope,
     layout: Layout,
     mut words: Vec<u64>,
     mut spec: crate::unified::UnifiedStepSpec,
-    incoming: Option<Incoming>,
+    incoming: Incoming,
     tail: Option<&mut transcript::Trailer<'_>>,
 ) -> Result<Assembly, String> {
-    let auth = scope != Scope::Algebra;
     let d = p.final_vars + p.log_inv_rate;
     let id = |name: &str| layout.id(name).unwrap();
     let segs = transcript::Segs {
-        keccak: id(if auth { "tree" } else { "keccak" }),
+        keccak: id("tree"),
         tape: id("tape"),
         data: id("data"),
     };
     let exposed = std::mem::take(&mut spec.dynamic_positions);
-    let (origin, links) = match incoming {
-        Some(input) => (
-            input.tape,
-            Some((input.root, input.main, input.point, input.value)),
-        ),
-        None => (transcript::Origin::Standalone(state), None),
-    };
+    let Incoming {
+        tape: origin,
+        root: (root, off),
+        main,
+        point,
+        value,
+    } = incoming;
     let (t, _) =
         transcript::compile_with_tail(&layout, segs, origin, op, &mut words, &mut spec, p, tail)?;
     sumcheck::compile_into(
@@ -184,84 +179,51 @@ pub(in crate::transition::join) fn assemble_in(
     for (q, &raw) in t.raw_queries.iter().enumerate() {
         words[base + 8 * q + 6] = raw;
     }
-    if auth {
-        super::authenticated::wire(
-            &layout,
-            &mut words,
-            &mut spec,
-            p,
-            op,
-            &t,
-            scope == Scope::Register,
-        )?;
-    } else {
-        let data = layout.word_range(t.seg).start;
-        for i in 0..t.folds.len() {
-            for off in [data + t.alpha_word + 64 * i, data + t.beta_word + 8 * i] {
-                spec.dynamic_positions.extend(off..off + 5);
-            }
-        }
-        for q in 0..p.queries {
-            let off = layout.word_range(reads).start + 8 * q;
-
-            spec.dynamic_positions.push(off + 6);
-            spec.dynamic_positions.extend(off..off + 5);
-        }
+    super::authenticated::wire(
+        &layout,
+        &mut words,
+        &mut spec,
+        p,
+        op,
+        &t,
+        scope == Scope::Register,
+    )?;
+    if spec.dynamic_positions.len() != 31 + 5 * (p.bit_vars + 1) || spec.transcript.is_none() {
+        return Err("expected authenticated opening ports".into());
     }
-    if let Some(((root, off), main, point, value)) = links {
-        if !auth
-            || spec.dynamic_positions.len() != 31 + 5 * (p.bit_vars + 1)
-            || spec.transcript.is_none()
-        {
-            return Err("expected authenticated opening ports".into());
-        }
-        // The combined tape binds the state. Supply the root and
-        // the unified terminal evaluation by internal copies.
-        for (src_seg, src_word_base, src_stride_log, dst_word_base, dst_stride_log, count, width) in [
-            (root, off, 0, t.root_word, 0, 1, 6),
-            (main, point, 6, sumcheck::POINT_WORD, 3, p.bit_vars, 5),
-            (main, value, 0, sumcheck::VALUE_WORD, 0, 1, 5),
-        ] {
-            spec.link_ranges.push(LinkRangeRule {
-                src_seg,
-                src_word_base,
-                src_stride_log,
-                dst_seg: t.seg,
-                dst_word_base,
-                dst_stride_log,
-                count,
-                word_pairs: (0..width).map(|j| (j, j)).collect(),
-            });
-        }
-        spec.dynamic_positions = exposed;
-    } else if !exposed.is_empty() {
-        return Err("unexpected prefix pins".into());
+    // The combined tape binds the state. Supply the root and
+    // the unified terminal evaluation by internal copies.
+    for (src_seg, src_word_base, src_stride_log, dst_word_base, dst_stride_log, count, width) in [
+        (root, off, 0, t.root_word, 0, 1, 6),
+        (main, point, 6, sumcheck::POINT_WORD, 3, p.bit_vars, 5),
+        (main, value, 0, sumcheck::VALUE_WORD, 0, 1, 5),
+    ] {
+        spec.link_ranges.push(LinkRangeRule {
+            src_seg,
+            src_word_base,
+            src_stride_log,
+            dst_seg: t.seg,
+            dst_word_base,
+            dst_stride_log,
+            count,
+            word_pairs: (0..width).map(|j| (j, j)).collect(),
+        });
     }
+    spec.dynamic_positions = exposed;
     spec.validate(&layout).map_err(why)?;
+    // Keep the ThreeStage rate and work budget. The smaller
+    // verifier table removes two rounds at the same tail size.
+    if layout.committed_vars() != 27 {
+        return Err("unexpected projected width".into());
+    }
     let key = Key {
-        protocol: if links.is_some() {
-            Protocol::Projected
-        } else if auth {
-            Protocol::Authenticated
-        } else {
-            Protocol::Successor
-        },
-        pcs: if links.is_some() {
-            // Keep the ThreeStage rate and work budget. The smaller
-            // verifier table removes two rounds at the same tail size.
-            if layout.committed_vars() != 27 {
-                return Err("unexpected projected width".into());
-            }
-            super::compact_params()?
-        } else {
-            BinPcsParams::for_target(layout.committed_vars(), BinTarget::Classical128)
-                .map_err(why)?
-        },
+        protocol: Protocol::Projected,
+        pcs: super::compact_params()?,
         layout,
         spec,
         keccak: vec![KeccakCo {
             seg: segs.keccak,
-            instances: if auth { 8192 } else { 256 },
+            instances: 8192,
             variant: Variant::TurboShake12,
         }],
         lookup,

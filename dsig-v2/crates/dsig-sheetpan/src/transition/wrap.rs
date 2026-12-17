@@ -1,6 +1,6 @@
 //! SDW1 freezes the two-stage PCS input to a future recursive verifier.
-//! The native verifier authenticates both canopies before returning the
-//! public query replay. The folded circuit consumes SDW1 in full.
+//! The native verifier authenticates both canopies. The folded circuit
+//! consumes SDW1 in full.
 #[path = "wrap/successor.rs"]
 pub mod successor;
 #[path = "wrap/transcript.rs"]
@@ -52,16 +52,13 @@ mod pathdata;
 mod selector;
 #[path = "wrap/twiddle.rs"]
 mod twiddle;
-#[path = "wrap/weight_cost.rs"]
-pub(super) mod weight_cost;
 
 use super::*;
 use crate::circuit_layout::CANOPY_LEAVES;
-use dsig_binfield::{BinDigest, merkle::bin_canopy_root, pcs::BinPcsParams};
+use dsig_binfield::{merkle::bin_canopy_root, pcs::BinPcsParams};
 
 pub(super) const LABEL: &[u8] = b"dsig-sheetpan/wrap-input/v1";
 pub(super) const MAGIC: &[u8; 4] = b"SDW1";
-type Trees = [Vec<BinDigest>; 2];
 
 #[path = "wrap/sumcheck.rs"]
 pub mod sumcheck;
@@ -74,17 +71,7 @@ pub fn params() -> Result<BinPcsParams, StepError> {
         .map_err(|_| StepError::Codec)
 }
 
-pub struct Replay {
-    /// Public diagnostic input to the PCS arithmetic and transcript tests.
-    pub aligned_state: [u64; 25],
-    pub claim: Claim,
-    pub opening: SlabOpening,
-    pub canopies: Trees,
-    pub folds: Vec<(BinExt, BinExt)>,
-    pub raw_queries: Vec<u64>,
-}
-
-pub(super) fn read(r: &mut Reader<'_>, op: &SlabOpening) -> Result<Trees, StepError> {
+pub(super) fn read(r: &mut Reader<'_>, op: &SlabOpening) -> Result<(), StepError> {
     let mut next = || r.digests(CANOPY_LEAVES).ok_or(StepError::Codec);
     let trees = [next()?, next()?];
     let [inner] = op.pcs.inner_roots.as_slice() else {
@@ -96,50 +83,5 @@ pub(super) fn read(r: &mut Reader<'_>, op: &SlabOpening) -> Result<Trees, StepEr
     {
         return Err(StepError::Verifier("invalid wrap opening or canopy".into()));
     }
-    Ok(trees)
-}
-
-pub(super) fn replay(
-    mut t: BinTranscript,
-    mut end: BinTranscript,
-    opening: SlabOpening,
-    canopies: Trees,
-    claim: Claim,
-) -> Result<Replay, StepError> {
-    let p = &opening.pcs;
-    t.align();
-    let aligned_state = *t.state();
-    t.absorb_ext(b"binpcs/lanes", &p.lane_evals[0]);
-    t.challenge_ext();
-    t.challenge_ext();
-    let mut folds = Vec::new();
-    for (i, m) in p.sumcheck.iter().enumerate() {
-        if i == 11 {
-            t.absorb_ext(b"binpcs/final", &p.final_coeffs);
-        }
-        t.absorb_ext(b"binpcs/sumcheck", m);
-        if i < 11 {
-            t.absorb_ext(b"binpcs/fold_terms", &p.fold_terms[i]);
-            folds.push((t.challenge_ext(), t.challenge_ext()));
-            if i == 6 {
-                t.absorb_digest(b"binpcs/inner_root", &p.inner_roots[0]);
-            }
-        } else {
-            t.challenge_ext();
-        }
-    }
-    t.absorb_word(b"binpcs/pow", p.pow_nonce);
-    t.draw_word();
-    let raw_queries = (0..params()?.queries).map(|_| t.draw_word()).collect();
-    if t.challenge_ext() != end.challenge_ext() {
-        return Err(StepError::Verifier("wrap replay mismatch".into()));
-    }
-    Ok(Replay {
-        aligned_state,
-        claim,
-        opening,
-        canopies,
-        folds,
-        raw_queries,
-    })
+    Ok(())
 }

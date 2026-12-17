@@ -932,14 +932,14 @@ mod tests {
         let mut bad = proof.clone();
         bad.prod_rounds[12][10] ^= E::ONE;
         assert!(!decide(fill(&bad)));
-        for mutate in [
+        for change in [
             |p: &mut SelfShoutProof| p.k_rounds[19][1] ^= E::ONE,
             |p: &mut SelfShoutProof| p.prod_finals[9] ^= E::ONE,
             |p: &mut SelfShoutProof| p.one_hot.as_mut().unwrap().1[5] ^= E::ONE,
             |p: &mut SelfShoutProof| p.lin_rounds[19][0] ^= E::ONE,
         ] {
             let mut changed = proof.clone();
-            mutate(&mut changed);
+            change(&mut changed);
             assert!(
                 co.verify(&virtual_layout, &changed, &mut BinTranscript::new(label))
                     .is_err()

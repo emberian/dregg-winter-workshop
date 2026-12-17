@@ -1,17 +1,11 @@
-//! SDW1, SFR2 and SFQ1 PCS transcripts. Continue the recorder for a full join.
-//! A standalone SDO1 verifier instead starts immediately after align().
-//! A fixed 25-word state is the boundary with the prefix verifier. It
-//! includes rate word 16, so the zero-origin SSP1 tape cannot be used
-//! unchanged. Here we bind every padded absorb word by exact XOR links.
+//! SDW1, SFR2 and SFQ1 PCS transcripts. Each continues the recorder of
+//! the prefix verifier, whose 25-word aligned state is linked into the
+//! opening circuit.
 
-use super::super::prefix::FoldProfile;
-use crate::structured::{LinkRangeRule, LinkTripleRule, StructWordLin as Lin, StructWordRegion};
-use crate::transcript_tape::{
-    SqueezeCheckSpec, SqueezeDstSpan, TranscriptRecorder, WitnessElemKind,
-};
+use crate::structured::{LinkRangeRule, StructWordLin as Lin, StructWordRegion};
+use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
 use crate::unified::UnifiedStepSpec;
 use dsig_binfield::{BinExt, BinPcsParams};
-use dsig_field::keccak::{DOMAIN_DUPLEX, State, keccak_p12};
 use dsig_slab::{Layout, SegId, SlabOpening};
 
 pub const INSTANCES: usize = 2048;
@@ -28,8 +22,7 @@ const FINAL: usize = 0;
 
 #[derive(Clone, Copy)]
 pub struct Segs {
-    /// Standalone SDW1 uses 23 variables, SFR2 needs only 20. Run
-    /// KeccakCo over all 2^(vars - 12) input/output pairs.
+    /// 25 variables, shared with the prefix verifier's recorded tape.
     pub keccak: SegId,
     /// 21 or 22 variables, padded blocks with 32 words per lane.
     pub tape: SegId,
@@ -106,51 +99,8 @@ fn root(bytes: &[u8; 48]) -> [u64; 6] {
     core::array::from_fn(|i| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap()))
 }
 
-/// Append these constraints to a combined verifier. Append the returned
-/// public pins to its dynamic values in the same order. Bind both roots
-/// to the Merkle verifier. The first root was absorbed before this suffix.
-/// All offsets are segment-relative words. Alpha advances by 64, beta
-/// and final coefficients by 8, raw query draws by one.
-pub fn compile_into(
-    layout: &Layout,
-    segs: Segs,
-    state: State,
-    op: &SlabOpening,
-    words: &mut [u64],
-    spec: &mut UnifiedStepSpec,
-) -> Result<Ports, String> {
-    compile_tape(layout, segs, Origin::Standalone(state), op, words, spec).map(|(ports, _)| ports)
-}
-
-/// Constrain the transcript of a folded receipt under the receiver's
-/// selected profile. Supply the aligned state and bind every root to
-/// authentication and the claim to the sumcheck separately. Dynamic
-/// inputs are 25 state words, then six words per root in tree order.
-pub fn compile_folded_into(
-    layout: &Layout,
-    segs: Segs,
-    state: State,
-    op: &SlabOpening,
-    words: &mut [u64],
-    spec: &mut UnifiedStepSpec,
-    profile: FoldProfile,
-) -> Result<Ports, String> {
-    compile_pcs(
-        layout,
-        segs,
-        Origin::Standalone(state),
-        op,
-        words,
-        spec,
-        &profile.params(29)?,
-    )
-    .map(|(ports, _)| ports)
-}
-
-/// The standalone SDO1 boundary starts from externally supplied state.
 /// A folded join continues recording on the exact same transcript.
 pub(in crate::transition::join) enum Origin {
-    Standalone(State),
     Joined(TranscriptRecorder, Vec<SqueezeDstSpan>),
 }
 
@@ -193,22 +143,17 @@ pub(in crate::transition::join) fn compile_with_tail(
     params: &BinPcsParams,
     tail: Option<&mut Trailer<'_>>,
 ) -> Result<(Ports, usize), String> {
-    let joined = matches!(origin, Origin::Joined(..));
-    let (mut recorder, dst) = match origin {
-        Origin::Standalone(state) => (TranscriptRecorder::from_aligned_state(state), Vec::new()),
-        Origin::Joined(rec, dst) => (rec, dst),
-    };
+    let Origin::Joined(mut recorder, dst) = origin;
     let (state, prior) = recorder.checkpoint();
     let n_folds = params.total_folds();
     let compact = match (params.word_vars, n_folds, params.final_vars) {
         (23, 11, 12) | (23, 14, 9) => false,
         (21, 12, 9) if params.fold_schedule == [6, 3, 3] => true,
-        (20, 11, 9) if params.fold_schedule == [5, 3, 3] => true,
         _ => return Err("unsupported verifier schedule".into()),
     };
     // The compact tree uses fewer rows, so its prefix may run past
-    // the standalone table. Bound the complete tape below instead.
-    if joined && (prior == 0 || (!compact && prior > INSTANCES)) {
+    // INSTANCES. Bound the complete tape below instead.
+    if prior == 0 || (!compact && prior > INSTANCES) {
         return Err("invalid verifier prefix length".into());
     }
     let p = &op.pcs;
@@ -231,13 +176,7 @@ pub(in crate::transition::join) fn compile_with_tail(
         || keccak == data
         || keccak == tape
         || query + params.queries > ETA
-        || layout.segments().get(keccak.0).is_none_or(|s| {
-            if joined {
-                s.vars != 25
-            } else {
-                !(20..=23).contains(&s.vars) && s.vars != 25
-            }
-        })
+        || layout.segments().get(keccak.0).is_none_or(|s| s.vars != 25)
         || layout
             .segments()
             .get(tape.0)
@@ -300,10 +239,7 @@ pub(in crate::transition::join) fn compile_with_tail(
     }
     let rec = t.rec.finish();
     let calls = rec.call_inputs.len() - prior;
-    if calls > INSTANCES
-        || calls > layout.word_range(keccak).len() / 64
-        || (!joined && calls > layout.word_range(tape).len() / 32)
-    {
+    if calls > INSTANCES || calls > layout.word_range(keccak).len() / 64 {
         return Err("PCS transcript call overflow".into());
     }
     let mut ctrl = StructWordRegion::new(data, 11, 5);
@@ -316,41 +252,36 @@ pub(in crate::transition::join) fn compile_with_tail(
     );
     spec.word_regions.push(ctrl);
 
-    let auth_start = if joined {
-        if compact || n_folds == 14 {
-            let limit = if compact {
-                super::COMPACT_TREE_BASE
-            } else {
-                super::PREFIX_TREE_BASE
-            };
-            if prior + calls > limit {
-                return Err("projected transcript exceeds reserved rows".into());
-            }
+    if compact || n_folds == 14 {
+        let limit = if compact {
+            super::COMPACT_TREE_BASE
         } else {
-            crate::gadgets::wrap_fiber::auth::check_space(prior + calls, params.queries)
-                .map_err(|_| "insufficient Keccak rows for opening authentication")?;
+            super::PREFIX_TREE_BASE
+        };
+        if prior + calls > limit {
+            return Err("projected transcript exceeds reserved rows".into());
         }
-        // A single argument now covers every absorb, squeeze and
-        // capacity handoff, including the prefix-to-PCS permutation.
-        let ports = crate::transition::join::prefix::tape::compile_recorded(
-            layout, keccak, rec, &t.dst, words, spec,
-        )?;
-        let out = layout.word_range(keccak).len() / 2;
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg: keccak,
-            src_word_base: out + 32 * (prior - 1),
-            src_stride_log: 0,
-            dst_seg: data,
-            dst_word_base: PREFIX,
-            dst_stride_log: 0,
-            count: 1,
-            word_pairs: (0..25).map(|i| (i, i)).collect(),
-        });
-        ports.calls
     } else {
-        compile_standalone(layout, segs, rec, &t.dst, words, spec)?;
-        0
-    };
+        crate::gadgets::wrap_fiber::auth::check_space(prior + calls, params.queries)
+            .map_err(|_| "insufficient Keccak rows for opening authentication")?;
+    }
+    // A single argument covers every absorb, squeeze and capacity
+    // handoff, including the prefix-to-PCS permutation.
+    let auth_start = crate::transition::join::prefix::tape::compile_recorded(
+        layout, keccak, rec, &t.dst, words, spec,
+    )?
+    .calls;
+    let out = layout.word_range(keccak).len() / 2;
+    spec.link_ranges.push(LinkRangeRule {
+        src_seg: keccak,
+        src_word_base: out + 32 * (prior - 1),
+        src_stride_log: 0,
+        dst_seg: data,
+        dst_word_base: PREFIX,
+        dst_stride_log: 0,
+        count: 1,
+        word_pairs: (0..25).map(|i| (i, i)).collect(),
+    });
     Ok((
         Ports {
             tape,
@@ -375,169 +306,12 @@ pub(in crate::transition::join) fn compile_with_tail(
     ))
 }
 
-fn compile_standalone(
-    layout: &Layout,
-    segs: Segs,
-    rec: crate::transcript_tape::RecordedTranscript,
-    dst: &[SqueezeDstSpan],
-    words: &mut [u64],
-    spec: &mut UnifiedStepSpec,
-) -> Result<(), String> {
-    let Segs { keccak, tape, data } = segs;
-    let dw = layout.word_range(data);
-    let calls = rec.call_inputs.len();
-    spec.squeeze = Some(SqueezeCheckSpec {
-        keccak_seg: keccak,
-        call_runs: SqueezeCheckSpec::coalesce_call_used(&rec.call_used_words),
-        dst_spans: SqueezeCheckSpec::coalesce_dst_spans(dst),
-    });
-    // Each 16-word message sits at the start of a padded 32-word lane.
-    // Keeping the five limbs of each extension together at its source
-    // also allows the ring, FFT and fiber verifiers to reuse these ports.
-    let tw = layout.word_range(tape);
-    let mut pairs = Vec::new();
-    for span in rec.witness_spans {
-        for j in 0..span.words_per_lane() {
-            let src = span.base_word
-                + match span.elem_kind {
-                    WitnessElemKind::BinExtSlots { .. } => 8 * (j / 5) + j % 5,
-                    WitnessElemKind::RawWords { .. } => j,
-                };
-            let off = span.stream_word_offset + j;
-            let dst = 32 * (off / 16) + off % 16;
-            words[tw.start + dst] = words[dw.start + src];
-            pairs.push((src, dst));
-        }
-    }
-    for chunk in pairs.chunks(128) {
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg: data,
-            src_word_base: 0,
-            src_stride_log: 0,
-            dst_seg: tape,
-            dst_word_base: 0,
-            dst_stride_log: 0,
-            count: 1,
-            word_pairs: chunk.to_vec(),
-        });
-    }
-    let mut padding = StructWordRegion::new(tape, layout.segment(tape).vars - 11, 5);
-    let mut start = 0;
-    while start < calls {
-        let k = rec.call_k_words[start];
-        let mut end = start + 1;
-        while end < calls && rec.call_k_words[end] == k {
-            end += 1;
-        }
-        for w in k..=16 {
-            let c = if w == k { DOMAIN_DUPLEX as u64 } else { 0 }
-                ^ if w == 16 { 1u64 << 63 } else { 0 };
-            padding.push_xor(start, end - start, Lin::same(w as u32).with_const(c));
-            for i in start..end {
-                words[tw.start + i * 32 + w] = c;
-            }
-        }
-        start = end;
-    }
-    spec.word_regions.push(padding);
-    // Every call links the full capacity and XORs its padded message
-    // into the preceding rate. Call zero takes its predecessor from the
-    // supplied aligned state, the rest from KeccakCo outputs.
-    let out = layout.word_range(keccak).len() / 2;
-    for (prev, base, first, n) in [(data, PREFIX, 0, 1), (keccak, out, 1, calls - 1)] {
-        spec.link_triples.push(LinkTripleRule {
-            a_seg: prev,
-            a_word_base: base,
-            a_stride_log: 5,
-            b_seg: tape,
-            b_word_base: first * 32,
-            b_stride_log: 5,
-            c_seg: keccak,
-            c_word_base: first * 32,
-            c_stride_log: 5,
-            count: n,
-            word_triples: (0..17).map(|w| (w, w, w)).collect(),
-        });
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg: prev,
-            src_word_base: base,
-            src_stride_log: 5,
-            dst_seg: keccak,
-            dst_word_base: first * 32,
-            dst_stride_log: 5,
-            count: n,
-            word_pairs: (17..25).map(|w| (w, w)).collect(),
-        });
-    }
-    let kw = &mut words[layout.word_range(keccak)];
-    kw.fill(0);
-    let mut empty = [0; 25];
-    keccak_p12(&mut empty);
-    for i in 0..out / 32 {
-        if i < calls {
-            kw[32 * i..32 * i + 25].copy_from_slice(&rec.call_inputs[i]);
-        }
-        kw[out + 32 * i..out + 32 * i + 25]
-            .copy_from_slice(rec.call_outputs.get(i).unwrap_or(&empty));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::super::prefix::FoldProfile;
     use super::*;
-    use crate::unified::UnifiedStepCo;
-    use dsig_binfield::{BinCommitment, BinPcsProof, BinTarget, BinTranscript, wire::Reader};
-    use dsig_field::rng::XofRng;
-    use dsig_keccak_gkr::Variant;
-    use dsig_slab::{Bits, KeccakCo, SlabProver, SlabVerifier};
-
-    #[test]
-    #[ignore = "set DWW_WRAP_FIBERS and DWW_WRAP_STATE to the matching SDW1 exports"]
-    fn actual_pcs_transcript() {
-        let files = |key| std::fs::read(std::env::var_os(key).unwrap()).unwrap();
-        let state = files("DWW_WRAP_STATE");
-        let mut r = Reader::new(&state);
-        let prefix = core::array::from_fn(|_| r.word().unwrap());
-        r.finish().unwrap();
-        let wire = files("DWW_WRAP_FIBERS");
-        let mut r = Reader::new(&wire);
-        let expected: Vec<_> = (0..11)
-            .map(|_| (r.ext().unwrap(), r.ext().unwrap()))
-            .collect();
-        let raw: Vec<_> = (0..116).map(|_| r.word().unwrap()).collect();
-        let opening = SlabOpening::from_bytes(r.rest()).unwrap();
-        exercise(prefix, opening, expected, raw);
-    }
-
-    #[test]
-    fn fixed_pcs_suffix() {
-        let prefix = core::array::from_fn(|i| i as u64 + 1);
-        let p = BinPcsProof {
-            lane_evals: vec![[BinExt::ONE; 64]],
-            sumcheck: vec![[BinExt::ONE, BinExt::ZERO]; 23],
-            fold_terms: vec![[BinExt::ZERO, BinExt::ONE]; 11],
-            inner_roots: vec![[7; 48]],
-            final_coeffs: vec![BinExt::ONE; 4097],
-            openings: vec![],
-            // First valid nonce for this fixed message stream.
-            pow_nonce: 398277,
-            canopies: vec![],
-        };
-        let (folds, mut native) = replay(prefix, &p, &[7]);
-        assert_eq!(native.draw_word() & ((1 << 20) - 1), 0);
-        let raw = (0..116).map(|_| native.draw_word()).collect();
-        exercise(
-            prefix,
-            SlabOpening {
-                commitment: BinCommitment { root: [8; 48] },
-                batch: None,
-                pcs: p,
-            },
-            folds,
-            raw,
-        );
-    }
+    use dsig_binfield::{BinCommitment, BinPcsProof, BinTarget, BinTranscript};
+    use dsig_field::keccak::State;
 
     fn replay(
         prefix: State,
@@ -568,20 +342,29 @@ mod tests {
         (folds, native)
     }
 
+    // A recorded prefix of `n` permutation calls, ending at its aligned state.
+    fn record(n: usize) -> (State, Origin) {
+        let mut rec = TranscriptRecorder::from_aligned_state([0; 25]);
+        rec.absorb_const_words(&vec![17; n * 16]);
+        let (state, count) = rec.checkpoint();
+        assert_eq!(count, n);
+        (state, Origin::Joined(rec, vec![]))
+    }
+
     #[test]
     fn folded_draws_match_native_across_profiles() {
-        let layout = Layout::new(&[("k", 20), ("t", 22), ("d", 22)]).unwrap();
+        let layout = Layout::new(&[("k", 25), ("t", 22), ("d", 22)]).unwrap();
         let segs = Segs {
             keccak: layout.id("k").unwrap(),
             tape: layout.id("t").unwrap(),
             data: layout.id("d").unwrap(),
         };
-        let state = core::array::from_fn(|i| i as u64 + 17);
         for (profile, boundaries, draws) in [
             (FoldProfile::Standard, &[6, 9, 12][..], 117),
             (FoldProfile::Compact, &[6, 9, 12][..], 87),
             (FoldProfile::ThreeStage, &[6, 10][..], 87),
         ] {
+            let params = profile.params(29).unwrap();
             // Exercise the recorder independently of grinding or path authentication.
             let mut op = SlabOpening {
                 commitment: BinCommitment { root: [1; 48] },
@@ -597,12 +380,12 @@ mod tests {
                     canopies: vec![],
                 },
             };
+            let (state, origin) = record(1);
             let (folds, mut native) = replay(state, &op.pcs, boundaries);
             let mut words = vec![0; layout.words()];
             let mut spec = super::super::opening::empty();
-            let ports =
-                compile_folded_into(&layout, segs, state, &op, &mut words, &mut spec, profile)
-                    .unwrap();
+            let (ports, _) =
+                compile_pcs(&layout, segs, origin, &op, &mut words, &mut spec, &params).unwrap();
             spec.validate(&layout).unwrap();
             assert_eq!(ports.folds, folds);
             assert_eq!(ports.pins.len(), 25 + 6 * (1 + boundaries.len()));
@@ -617,7 +400,7 @@ mod tests {
             op.pcs.inner_roots.pop();
             let mut spec = super::super::opening::empty();
             assert!(
-                compile_folded_into(&layout, segs, state, &op, &mut words, &mut spec, profile)
+                compile_pcs(&layout, segs, record(1).1, &op, &mut words, &mut spec, &params)
                     .is_err()
             );
         }
@@ -645,17 +428,11 @@ mod tests {
             spec.validate(&layout).map_err(|e| format!("{e:?}"))?;
             Ok::<_, String>(result)
         };
-        let (standalone, _) = run(Origin::Standalone([0; 25]), &mut words).unwrap();
+        // The PCS suffix takes the same number of calls after any prefix.
+        let (suffix, _) = run(record(1).1, &mut words).unwrap();
         let limit = super::super::COMPACT_TREE_BASE;
-        let max_prefix = limit - standalone.calls;
+        let max_prefix = limit - suffix.calls;
         assert!(max_prefix > INSTANCES);
-        let record = |n: usize| {
-            let mut rec = TranscriptRecorder::from_aligned_state([0; 25]);
-            rec.absorb_const_words(&vec![17; n * 16]);
-            let (state, count) = rec.checkpoint();
-            assert_eq!(count, n);
-            (state, Origin::Joined(rec, vec![]))
-        };
         let (state, origin) = record(max_prefix);
         let (ports, total) = run(origin, &mut words).unwrap();
         assert_eq!(total, limit);
@@ -675,134 +452,5 @@ mod tests {
             run(too_long, &mut words).err().as_deref(),
             Some("projected transcript exceeds reserved rows")
         );
-    }
-
-    fn exercise(
-        prefix: State,
-        opening: SlabOpening,
-        expected: Vec<(BinExt, BinExt)>,
-        raw: Vec<u64>,
-    ) {
-        let layout = Layout::new(&[("k", 23), ("t", 22), ("d", 22)]).unwrap();
-        let segs = Segs {
-            keccak: layout.id("k").unwrap(),
-            tape: layout.id("t").unwrap(),
-            data: layout.id("d").unwrap(),
-        };
-        let mut words = vec![0; layout.words()];
-        let mut spec = super::super::opening::empty();
-        let empty = spec.clone();
-        let ports = compile_into(&layout, segs, prefix, &opening, &mut words, &mut spec).unwrap();
-        assert_eq!(expected, ports.folds);
-        assert_eq!(raw, ports.raw_queries);
-        spec.validate(&layout).unwrap();
-        let check = |words: &[u64]| {
-            spec.check_witness(
-                &Bits {
-                    words,
-                    layout: &layout,
-                },
-                &ports.pins,
-            )
-        };
-        check(&words).unwrap();
-        eprintln!(
-            "SDW1 PCS: {} calls, {} row templates, {} ranges",
-            ports.calls,
-            spec.word_regions
-                .iter()
-                .map(|r| r.rows.len())
-                .sum::<usize>(),
-            spec.link_ranges.len()
-        );
-        for (seg, i) in [
-            (segs.data, PREFIX + 16),
-            (segs.data, ROOT),
-            (segs.data, INNER),
-            (segs.data, FINAL + 4096 * 8),
-            (segs.data, ports.query_word - 2),
-            (segs.data, ports.query_word - 1),
-            (segs.data, ALPHA + 64 * 10),
-            (segs.data, BETA),
-            (segs.data, ports.query_word + 115),
-            (segs.tape, 16),
-            (segs.keccak, 32 + 24),
-        ] {
-            let j = layout.word_range(seg).start + i;
-            words[j] ^= 1;
-            assert!(check(&words).is_err(), "open transcript port {seg:?}+{i}");
-            words[j] ^= 1;
-        }
-        let decide = |words: Vec<u64>| {
-            let label = b"sdw1-pcs-suffix";
-            let target = BinTarget::Classical128;
-            let co = KeccakCo {
-                seg: segs.keccak,
-                instances: INSTANCES,
-                variant: Variant::TurboShake12,
-            };
-            let mut tp = BinTranscript::new(label);
-            let mut sp = SlabProver::commit(layout.clone(), words, target, label, &mut tp).unwrap();
-            let mut rng = XofRng::from_seed([12; 32]);
-            let k = sp.run(&co, &mut rng, &mut tp).unwrap();
-            let digest = spec.spec_digest();
-            let prev = sp.take_claims();
-            let u = UnifiedStepCo {
-                spec: &spec,
-                vk_digest: digest,
-                dynamic_values: &ports.pins,
-                prior_claims: &prev,
-            };
-            let p = sp.run(&u, &mut rng, &mut tp).unwrap();
-            let open = sp.open(&mut tp).unwrap();
-            let mut tv = BinTranscript::new(label);
-            let mut sv =
-                SlabVerifier::new(layout.clone(), &open.commitment, target, label, &mut tv)
-                    .unwrap();
-            sv.run(&co, &k, &mut tv).unwrap();
-            let prev = sv.take_claims();
-            let v = UnifiedStepCo {
-                prior_claims: &prev,
-                ..u
-            };
-            sv.run(&v, &p, &mut tv).is_ok() && sv.finish(&open, &mut tv).is_ok()
-        };
-        assert!(decide(words.clone()));
-        // Rebuild the entire suffix with a failed grind. All challenge
-        // slots agree with the new Keccak outputs. Only the 20 low bits
-        // rule it out. No native verdict or nonce-dependent wiring.
-        let mut changed = opening.clone();
-        let mut bad_words = vec![0; layout.words()];
-        // A different nonce can also be valid, so select a failed one.
-        let found = (1..=16).any(|delta| {
-            changed.pcs.pow_nonce = opening.pcs.pow_nonce ^ delta;
-            let mut bad_spec = empty.clone();
-            let bad = compile_into(
-                &layout,
-                segs,
-                prefix,
-                &changed,
-                &mut bad_words,
-                &mut bad_spec,
-            )
-            .unwrap();
-            assert_eq!(spec.spec_digest(), bad_spec.spec_digest());
-            assert_eq!(ports.pins, bad.pins);
-            bad_words[layout.word_range(segs.data).start + ports.query_word - 1] & ((1 << 20) - 1)
-                != 0
-        });
-        assert!(found);
-        assert!(check(&bad_words).is_err());
-        assert!(!decide(bad_words));
-        // Forge the last query in both its destination and its source.
-        // It is the last of 117 draws (one grinding word and 116 draws)
-        // and has no outgoing chain link. KeccakCo must catch it.
-        words[layout.word_range(segs.data).start + ports.query_word + 115] ^= 1;
-        words[layout.word_range(segs.keccak).start
-            + INSTANCES * 32
-            + 32 * (ports.calls - 1)
-            + 116 % 17] ^= 1;
-        check(&words).unwrap();
-        assert!(!decide(words));
     }
 }

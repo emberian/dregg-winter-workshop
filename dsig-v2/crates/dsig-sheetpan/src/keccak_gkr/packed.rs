@@ -13,10 +13,9 @@ use crate::structured::{
     LinkRangeRule, RowBinExtLin as Lin, RowBinExtRegion as Region, RowBinExtTerm as Term,
 };
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
-use crate::unified::UnifiedStepSpec;
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::BinExt;
 use dsig_keccak_gkr::{GkrProof, ROW_VARS, Variant, rmfe::PACK};
-use dsig_slab::{Bits, Layout, SegId};
+use dsig_slab::SegId;
 
 pub const STATEMENT: &[u8] = b"dsig-sheetpan/packed-keccak/v1";
 pub const SEGMENT_VARS: usize = K::LANE_VARS + K::SLOT_VARS + 9;
@@ -89,8 +88,6 @@ impl<const POINT: usize> KeccakReduction<POINT> {
         FOLDED_POINT => SLAB_STATEMENT,
         _ => panic!("unsupported Keccak reduction width"),
     };
-    const LOG: usize = POINT - POS;
-    const PACKS: usize = POINT - INPUT;
 
     fn schedule(&self) -> Schedule {
         Schedule {
@@ -541,143 +538,127 @@ impl Boundary<'_> {
     }
 }
 
-/// Diagnostic differential for an SDG2 or SDW1 prefix, immediately
-/// after absorbing run index zero. Circuit synthesis uses
-/// [PackedKeccak::record] directly and has no native acceptance input.
-pub fn check_recording(
-    rec: TranscriptRecorder,
-    native: BinTranscript,
-    proof: &GkrProof,
-) -> Result<(), String> {
-    differential::<PACKED_POINT>(rec, native, proof).map(|_| ())
-}
-
-/// Differential for an SFR2 prefix immediately after run index zero.
-pub fn check_folded_recording(
-    rec: TranscriptRecorder,
-    native: BinTranscript,
-    proof: &GkrProof,
-) -> Result<(), String> {
-    differential::<FOLDED_POINT>(rec, native, proof).map(|_| ())
-}
-
-fn differential<const POINT: usize>(
-    mut rec: TranscriptRecorder,
-    mut native: BinTranscript,
-    proof: &GkrProof,
-) -> Result<(Layout, UnifiedStepSpec, Vec<u64>), String> {
-    let layout = Layout::new(&[("kg", SEGMENT_VARS)]).map_err(|e| format!("{e:?}"))?;
-    let kg = KeccakReduction::<POINT> {
-        seg: layout.id("kg").unwrap(),
-    };
-    let spec = UnifiedStepSpec {
-        word_regions: vec![],
-        binext_regions: kg.regions(),
-        link_ranges: kg.links(),
-        link_triples: vec![],
-        dynamic_positions: vec![],
-        min_link_dims: [0; 3],
-        bshout: None,
-        ring_frob: None,
-        fft_gkr: None,
-        transcript: None,
-        squeeze: None,
-    };
-    spec.validate(&layout).map_err(|e| format!("{e:?}"))?;
-    let mut words = vec![0; layout.words()];
-    let mut dst = vec![];
-    let prefix = rec.squeezed_words();
-    kg.record(&mut rec, &mut dst, proof, &mut words)?;
-    spec.check_witness(
-        &Bits {
-            layout: &layout,
-            words: &words,
-        },
-        &[],
-    )?;
-
-    let claims = dsig_keccak_gkr::verify(
-        Variant::TurboShake12,
-        1 << KeccakReduction::<POINT>::LOG,
-        KeccakReduction::<POINT>::HEADER,
-        proof,
-        &mut native,
-    )
-    .map_err(|e| format!("native packed Keccak: {e:?}"))?;
-    if claims.len() != 2 {
-        return Err("packed Keccak claim count".into());
-    }
-    for ((point, value), claim) in kg.boundary_slots().into_iter().zip(claims) {
-        if point
-            .map(|id| Region::read_slot(&words, 0, id, 0))
-            .as_slice()
-            != claim.point
-            || Region::read_slot(&words, 0, value, 0) != claim.value
-        {
-            return Err("packed Keccak boundary mismatch".into());
-        }
-    }
-    if rec.challenge_ext().0 != native.challenge_ext() {
-        return Err("packed Keccak transcript mismatch".into());
-    }
-
-    // Check every absorb location against the wire payload, and every
-    // squeeze destination against the corresponding permutation output.
-    let tape = rec.finish();
-    let count = 2 + N * (2 + KeccakReduction::<POINT>::PACKS + POS) + INPUT;
-    let start = tape
-        .witness_spans
-        .len()
-        .checked_sub(count)
-        .ok_or("missing packed Keccak absorbs")?;
-    let mut payload = vec![];
-    for span in &tape.witness_spans[start..] {
-        if !matches!(
-            span.elem_kind,
-            crate::transcript_tape::WitnessElemKind::BinExtSlots { .. }
-        ) || !span.validate(&layout)
-            || span.count != 1
-        {
-            return Err("packed Keccak absorb out of bounds".into());
-        }
-        for i in 0..span.words_per_lane() / 5 {
-            let at = span.base_word + 8 * i;
-            payload.extend(words[at..at + 5].iter().flat_map(|x| x.to_le_bytes()));
-        }
-    }
-    if payload != proof.to_bytes()[16..] {
-        return Err("packed Keccak absorb slot mismatch".into());
-    }
-    let squeezed: Vec<_> = tape
-        .call_outputs
-        .iter()
-        .zip(tape.call_used_words)
-        .flat_map(|(out, n)| out[..n].iter().copied())
-        .collect();
-    if prefix + 5 * (dst.len() + 1) != squeezed.len() {
-        return Err("packed Keccak squeeze count".into());
-    }
-    for (i, span) in dst.iter().enumerate() {
-        let off = prefix + i * 5;
-        if span.sqz_word_offset != off
-            || span.seg != kg.seg
-            || span.count != 1
-            || span.elem_words != 5
-            || words.get(span.base_word..span.base_word + 5) != Some(&squeezed[off..off + 5])
-        {
-            return Err("packed Keccak squeeze slot mismatch".into());
-        }
-    }
-    Ok((layout, spec, words))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::unified::UnifiedStepCo;
     use dsig_binfield::{BIN_EXT_BYTES, BinTarget};
     use dsig_field::rng::{SplitMix64, XofRng};
-    use dsig_slab::{SlabProver, SlabVerifier};
+    use crate::unified::UnifiedStepSpec;
+    use dsig_binfield::BinTranscript;
+    use dsig_slab::{Bits, Layout, SlabProver, SlabVerifier};
+
+    // Check a recorded reduction against the native verifier, immediately
+    // after absorbing run index zero.
+    fn differential<const POINT: usize>(
+        mut rec: TranscriptRecorder,
+        mut native: BinTranscript,
+        proof: &GkrProof,
+    ) -> Result<(Layout, UnifiedStepSpec, Vec<u64>), String> {
+        let layout = Layout::new(&[("kg", SEGMENT_VARS)]).map_err(|e| format!("{e:?}"))?;
+        let kg = KeccakReduction::<POINT> {
+            seg: layout.id("kg").unwrap(),
+        };
+        let spec = UnifiedStepSpec {
+            word_regions: vec![],
+            binext_regions: kg.regions(),
+            link_ranges: kg.links(),
+            link_triples: vec![],
+            dynamic_positions: vec![],
+            min_link_dims: [0; 3],
+            bshout: None,
+            ring_frob: None,
+            fft_gkr: None,
+            transcript: None,
+            squeeze: None,
+        };
+        spec.validate(&layout).map_err(|e| format!("{e:?}"))?;
+        let mut words = vec![0; layout.words()];
+        let mut dst = vec![];
+        let prefix = rec.squeezed_words();
+        kg.record(&mut rec, &mut dst, proof, &mut words)?;
+        spec.check_witness(
+            &Bits {
+                layout: &layout,
+                words: &words,
+            },
+            &[],
+        )?;
+
+        let claims = dsig_keccak_gkr::verify(
+            Variant::TurboShake12,
+            1 << (POINT - POS),
+            KeccakReduction::<POINT>::HEADER,
+            proof,
+            &mut native,
+        )
+        .map_err(|e| format!("native packed Keccak: {e:?}"))?;
+        if claims.len() != 2 {
+            return Err("packed Keccak claim count".into());
+        }
+        for ((point, value), claim) in kg.boundary_slots().into_iter().zip(claims) {
+            if point
+                .map(|id| Region::read_slot(&words, 0, id, 0))
+                .as_slice()
+                != claim.point
+                || Region::read_slot(&words, 0, value, 0) != claim.value
+            {
+                return Err("packed Keccak boundary mismatch".into());
+            }
+        }
+        if rec.challenge_ext().0 != native.challenge_ext() {
+            return Err("packed Keccak transcript mismatch".into());
+        }
+
+        // Check every absorb location against the wire payload, and every
+        // squeeze destination against the corresponding permutation output.
+        let tape = rec.finish();
+        let count = 2 + N * (2 + (POINT - INPUT) + POS) + INPUT;
+        let start = tape
+            .witness_spans
+            .len()
+            .checked_sub(count)
+            .ok_or("missing packed Keccak absorbs")?;
+        let mut payload = vec![];
+        for span in &tape.witness_spans[start..] {
+            if !matches!(
+                span.elem_kind,
+                crate::transcript_tape::WitnessElemKind::BinExtSlots { .. }
+            ) || !span.validate(&layout)
+                || span.count != 1
+            {
+                return Err("packed Keccak absorb out of bounds".into());
+            }
+            for i in 0..span.words_per_lane() / 5 {
+                let at = span.base_word + 8 * i;
+                payload.extend(words[at..at + 5].iter().flat_map(|x| x.to_le_bytes()));
+            }
+        }
+        if payload != proof.to_bytes()[16..] {
+            return Err("packed Keccak absorb slot mismatch".into());
+        }
+        let squeezed: Vec<_> = tape
+            .call_outputs
+            .iter()
+            .zip(tape.call_used_words)
+            .flat_map(|(out, n)| out[..n].iter().copied())
+            .collect();
+        if prefix + 5 * (dst.len() + 1) != squeezed.len() {
+            return Err("packed Keccak squeeze count".into());
+        }
+        for (i, span) in dst.iter().enumerate() {
+            let off = prefix + i * 5;
+            if span.sqz_word_offset != off
+                || span.seg != kg.seg
+                || span.count != 1
+                || span.elem_words != 5
+                || words.get(span.base_word..span.base_word + 5) != Some(&squeezed[off..off + 5])
+            {
+                return Err("packed Keccak squeeze slot mismatch".into());
+            }
+        }
+        Ok((layout, spec, words))
+    }
 
     #[test]
     fn packed_keccak_matches_native_and_constrains_the_view_round() {
@@ -693,7 +674,7 @@ mod tests {
         let label = b"packed-keccak-test";
         let variant = Variant::TurboShake12;
         let mut rng = SplitMix64::new(0x73646732);
-        let states: Vec<_> = (0..1 << KeccakReduction::<POINT>::LOG)
+        let states: Vec<_> = (0..1 << (POINT - POS))
             .map(|_| [(); 25].map(|_| rng.next_u64()))
             .collect();
         let (_, proof) =
@@ -792,7 +773,7 @@ mod tests {
         for l in [0, SPLIT - 1, SPLIT, LAST] {
             let mut bytes = wire.clone();
             let index =
-                1 + l * width + layer.product.len() + 2 * (KeccakReduction::<POINT>::PACKS - 1);
+                1 + l * width + layer.product.len() + 2 * ((POINT - INPUT) - 1);
             bytes[16 + BIN_EXT_BYTES * index] ^= 1;
             let bad = GkrProof::from_bytes(&bytes).unwrap();
             assert!(

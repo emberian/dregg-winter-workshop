@@ -10,7 +10,6 @@ use crate::keccak_gkr::packed::FoldedKeccak;
 use crate::structured::{LinkRangeRule, RowBinExtLin as L, RowBinExtRegion as Region};
 use crate::unified::{UnifiedStepProof, UnifiedStepSpec};
 use dsig_binfield::BinExt as E;
-use dsig_binfield::poly::eq_eval;
 use dsig_slab::{Claim, Layout, SegId};
 
 pub const VARS: usize = 19;
@@ -158,18 +157,6 @@ fn prepare_inner(
     }
     spec.binext_regions.push(reg);
     prior.try_into().map_err(|_| "expected four claims".into())
-}
-
-/// Reference witness decomposition only. The prior contribution is recomputed
-/// from the linked fields rather than accepted from this calculation.
-pub fn subtract_prior(prior: &[Claim; 4], alpha: E, rho: &[E], mut full: [E; 2]) -> [E; 2] {
-    let mut power = E::ONE;
-    for (z, v) in prior {
-        full[0] ^= power * *v;
-        full[1] ^= power * eq_eval(z, rho);
-        power *= alpha;
-    }
-    full
 }
 
 struct Arithmetic {
@@ -446,7 +433,7 @@ fn check_lifted_priors(tuple: bool) {
     let mask = r[widths.binext_regions[0].outer_vars()..]
         .iter()
         .fold(E::ONE, |acc, &x| acc * (E::ONE ^ x));
-    let outer = eq_eval(&tau, &r) * ((a * b) ^ c ^ (beta * mask * ((d * e) ^ f)));
+    let outer = dsig_binfield::poly::eq_eval(&tau, &r) * ((a * b) ^ c ^ (beta * mask * ((d * e) ^ f)));
     Region::write_slot(w, 0, slots.outer_final, 0, outer);
     let target = rng.challenge_ext();
     let inner_messages: Vec<_> = (0..dim)
@@ -470,7 +457,14 @@ fn check_lifted_priors(tuple: bool) {
     let mut chain = Region::new(main, standard_unified::SEGMENT_VARS - 12, 3);
     emit_sumcheck_deg2_rows(&mut chain, inner, dim);
     spec.binext_regions.push(chain);
-    let rest = subtract_prior(&prior, alpha, &rho, [target, weight]);
+    // Reference decomposition: remove the alpha-weighted prior claims.
+    let mut rest = [target, weight];
+    let mut power = E::ONE;
+    for (z, v) in &prior {
+        rest[0] ^= power * *v;
+        rest[1] ^= power * dsig_binfield::poly::eq_eval(z, &rho);
+        power *= alpha;
+    }
     finish(
         &layout, main, seg, &slots, &proof, &widths, rest, &mut words, &mut spec,
     )

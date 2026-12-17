@@ -13,14 +13,6 @@ use dsig_binfield::{
 };
 use dsig_slab::{Layout, SegId, binext_mul::apply_frob, word_ops::ShiftOp};
 
-pub fn pins(point: &[E], value: E) -> Vec<u64> {
-    point
-        .iter()
-        .chain([&value])
-        .flat_map(|v| v.0.map(|l| l.0))
-        .collect()
-}
-
 // Seven groups of 64 lanes at the top of the tape. Preserve the
 // original 512-lane reservation for SDW1.
 fn transpose_start(vars: usize) -> usize {
@@ -507,12 +499,8 @@ fn ring_coeffs(p: &mut Arena<'_>, alpha: usize, a: E) -> (usize, [E; 320]) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::transcript;
     use super::*;
-    use crate::unified::UnifiedStepCo;
-    use dsig_binfield::{BinTarget, BinTranscript, wire::Reader};
-    use dsig_field::rng::XofRng;
-    use dsig_slab::{Bits, KeccakCo, SlabOpening, SlabProver, SlabVerifier};
+    use dsig_slab::Bits;
 
     #[test]
     fn packed_weight_matches_native_frobenius_sum() {
@@ -632,121 +620,5 @@ mod tests {
             dsig_binfield::pcs::RingFrobCoeffs::new(&powers_alpha(a)).coeffs()
         );
         arena.reg.check_witness(arena.w).unwrap();
-    }
-
-    #[test]
-    #[ignore = "set DWW_WRAP_FIBERS, DWW_WRAP_STATE and DWW_WRAP_CLAIM to matching SDW1 exports"]
-    fn sdw1_sumcheck() {
-        let get = |key| std::fs::read(std::env::var_os(key).unwrap()).unwrap();
-        let state = get("DWW_WRAP_STATE");
-        let mut r = Reader::new(&state);
-        let prefix = core::array::from_fn(|_| r.word().unwrap());
-        let claim = get("DWW_WRAP_CLAIM");
-        let mut r = Reader::new(&claim);
-        let z = r.exts(29).unwrap();
-        let value = r.ext().unwrap();
-        let wire = get("DWW_WRAP_FIBERS");
-        let op = SlabOpening::from_bytes(&wire[11 * 80 + 116 * 8..]).unwrap();
-        let layout = Layout::new(&[("k", 23), ("t", 22), ("d", 22), ("a", 23)]).unwrap();
-        let id = |s| layout.id(s).unwrap();
-        let segs = transcript::Segs {
-            keccak: id("k"),
-            data: id("d"),
-            tape: id("t"),
-        };
-        let mut spec = UnifiedStepSpec {
-            word_regions: vec![],
-            binext_regions: vec![],
-            link_ranges: vec![],
-            link_triples: vec![],
-            dynamic_positions: vec![],
-            min_link_dims: [0; 3],
-            bshout: None,
-            ring_frob: None,
-            fft_gkr: None,
-            transcript: None,
-            squeeze: None,
-        };
-        let mut words = vec![0; layout.words()];
-        let t =
-            transcript::compile_into(&layout, segs, prefix, &op, &mut words, &mut spec).unwrap();
-        compile_into(&layout, id("a"), &t, &z, value, &mut words, &mut spec).unwrap();
-        let mut public = t.pins.clone();
-        public.extend(pins(&z, value));
-        spec.validate(&layout).unwrap();
-        let check = |w: &[u64]| {
-            spec.check_witness(
-                &Bits {
-                    layout: &layout,
-                    words: w,
-                },
-                &public,
-            )
-        };
-        check(&words).unwrap();
-        for (seg, offset) in [
-            (t.seg, t.round_word + 10 * 64 + 24),
-            (t.seg, t.final_word + 5),
-            (t.seg, POINT * 8),
-            (id("a"), WEIGHT * 8),
-        ] {
-            let j = layout.word_range(seg).start + offset;
-            words[j] ^= 1;
-            assert!(check(&words).is_err());
-            words[j] ^= 1;
-        }
-        let decide = |words: Vec<u64>, public: &[u64]| {
-            let co = KeccakCo {
-                variant: dsig_keccak_gkr::Variant::TurboShake12,
-                seg: segs.keccak,
-                instances: transcript::INSTANCES,
-            };
-            let mut rng = XofRng::from_seed([1; 32]);
-            let mut tp = BinTranscript::new(b"pcs");
-            let mut sp = SlabProver::commit(
-                layout.clone(),
-                words,
-                BinTarget::Classical128,
-                b"pcs",
-                &mut tp,
-            )
-            .unwrap();
-            let k = sp.run(&co, &mut rng, &mut tp).unwrap();
-            let claims = sp.take_claims();
-            let u = UnifiedStepCo {
-                spec: &spec,
-                vk_digest: spec.spec_digest(),
-                dynamic_values: public,
-                prior_claims: &claims,
-            };
-            let p = sp.run(&u, &mut rng, &mut tp).unwrap();
-            let op = sp.open(&mut tp).unwrap();
-            let mut tv = BinTranscript::new(b"pcs");
-            let mut sv = SlabVerifier::new(
-                layout.clone(),
-                &op.commitment,
-                BinTarget::Classical128,
-                b"pcs",
-                &mut tv,
-            )
-            .unwrap();
-            sv.run(&co, &k, &mut tv).unwrap();
-            let claims = sv.take_claims();
-            sv.run(
-                &UnifiedStepCo {
-                    prior_claims: &claims,
-                    ..u
-                },
-                &p,
-                &mut tv,
-            )
-            .is_ok()
-                && sv.finish(&op, &mut tv).is_ok()
-        };
-        assert!(decide(words.clone(), &public));
-        // Re-pin a wrong value consistently; only the ring switch now fails.
-        words[layout.word_range(t.seg).start + (POINT + 29) * 8] ^= 1;
-        public[t.pins.len() + 29 * 5] ^= 1;
-        assert!(!decide(words, &public));
     }
 }

@@ -17,10 +17,7 @@ use dsig_slab::{
 };
 
 pub(in crate::transition::join) enum Protocol {
-    Standalone,
     Folded,
-    Successor,
-    Authenticated,
     Projected,
 }
 
@@ -33,18 +30,6 @@ pub struct Key {
     pub(in crate::transition::join) keccak: Vec<KeccakCo>,
     pub(in crate::transition::join) lookup: SelfShoutCo,
     pub(in crate::transition::join) pcs: dsig_binfield::BinPcsParams,
-}
-
-pub fn pins(state: &[u64; 25], roots: &[BinDigest; 2], claim: &Claim) -> Vec<u64> {
-    let mut result = state.to_vec();
-    for root in roots {
-        result.extend(
-            root.chunks_exact(8)
-                .map(|w| u64::from_le_bytes(w.try_into().unwrap())),
-        );
-    }
-    result.extend(sumcheck::pins(&claim.0, claim.1));
-    result
 }
 
 /// Offsets of exactly the public opening arguments inside the data
@@ -83,49 +68,9 @@ impl Inputs {
     }
 }
 
-/// Compile the merged opening into a single table. All links are static,
-/// including those between the two Keccak invocations and the FFT.
-pub(in crate::transition::join) fn compile(
-    state: [u64; 25],
-    claim: &Claim,
-    op: &SlabOpening,
-    trees: &[Vec<BinDigest>; 2],
-) -> Result<(Key, Vec<u64>), String> {
-    if op.pcs.openings.len() != 2
-        || !op.pcs.canopies.is_empty()
-        || trees.iter().any(|tree| tree.len() != 256)
-    {
-        return Err("unexpected opening or canopy shape".into());
-    }
-    build(state, claim, op, trees, false)
-}
-
-fn build(
-    state: [u64; 25],
-    claim: &Claim,
-    op: &SlabOpening,
-    trees: &[Vec<BinDigest>; 2],
-    wiring_only: bool,
-) -> Result<(Key, Vec<u64>), String> {
-    let layout = Layout::new(&segments()).map_err(reason)?;
-    let words = vec![0; layout.words()];
-    build_in(
-        layout,
-        words,
-        empty(),
-        transcript::Origin::Standalone(state),
-        claim,
-        op,
-        trees,
-        wiring_only,
-    )
-    .map(|(key, words, _)| (key, words))
-}
-
 pub(in crate::transition::join) fn segments() -> Vec<(&'static str, usize)> {
     let mut segments = auth::SEGMENTS.to_vec();
     segments.extend([
-        ("sponge", 23),
         ("tape", 22),
         ("data", 22),
         ("cw", 24),
@@ -162,9 +107,8 @@ pub(in crate::transition::join) fn build_in(
     wiring_only: bool,
 ) -> Result<(Key, Vec<u64>, Inputs), String> {
     let id = |s: &str| layout.id(s).unwrap();
-    let joined = matches!(origin, transcript::Origin::Joined(..));
     let segs = transcript::Segs {
-        keccak: id(if joined { "keccak" } else { "sponge" }),
+        keccak: id("keccak"),
         tape: id("tape"),
         data: id("data"),
     };
@@ -308,25 +252,14 @@ pub(in crate::transition::join) fn build_in(
     });
     spec.validate(&layout)
         .map_err(|e| format!("combined layout: {e:?}"))?;
-    let mut keccak = vec![KeccakCo {
+    let keccak = vec![KeccakCo {
         seg: k,
         instances: 8192,
         variant: Variant::TurboShake12,
     }];
-    if !joined {
-        keccak.push(KeccakCo {
-            seg: segs.keccak,
-            instances: transcript::INSTANCES,
-            variant: Variant::TurboShake12,
-        });
-    }
     Ok((
         Key {
-            protocol: if joined {
-                Protocol::Folded
-            } else {
-                Protocol::Standalone
-            },
+            protocol: Protocol::Folded,
             pcs: dsig_binfield::BinPcsParams::for_target(
                 layout.committed_vars(),
                 BinTarget::Classical128,
@@ -357,7 +290,6 @@ use dsig_binfield::{
 use dsig_field::rng::XofRng;
 use dsig_slab::{SelfShoutProof, SlabProver, SlabVerifier, keccak::GkrProof};
 
-const LABEL: &[u8] = b"dsig-sheetpan/sdw1-sampled-opening/v1";
 const BAD: &str = "invalid verifier proof packet";
 
 fn part<'a>(r: &mut Reader<'a>) -> Option<&'a [u8]> {
@@ -377,16 +309,6 @@ impl Key {
             && self.lookup == other.lookup
             && self.pcs == other.pcs
             && self.spec.spec_digest() == other.spec.spec_digest()
-    }
-
-    /// Register without the producer's tables, leaf data, or advice.
-    /// The zero assignment determines only dimensions. It is discarded
-    /// and need not satisfy the resulting equations.
-    pub fn register() -> Result<Self, String> {
-        let (op, trees) = Self::dummy();
-        let zero = dsig_binfield::BinExt::ZERO;
-        let (key, _) = build([0; 25], &(vec![zero; 29], zero), &op, &trees, true)?;
-        Ok(key)
     }
 
     pub(in crate::transition::join) fn dummy() -> (SlabOpening, [Vec<BinDigest>; 2]) {
@@ -423,19 +345,13 @@ impl Key {
 
     fn tag(&self) -> &'static [u8; 4] {
         match self.protocol {
-            Protocol::Standalone => b"SDO1",
             Protocol::Folded => b"SDF2",
-            Protocol::Successor => b"SFT1",
-            Protocol::Authenticated => b"SFA1",
             Protocol::Projected => b"SFP1",
         }
     }
     pub(in crate::transition::join) fn label(&self) -> &'static [u8] {
         match self.protocol {
-            Protocol::Standalone => LABEL,
             Protocol::Folded => b"dsig-sheetpan/folded-join/v2",
-            Protocol::Successor => b"dsig-sheetpan/folded-pcs-terminal/v1",
-            Protocol::Authenticated => b"dsig-sheetpan/folded-pcs-authenticated/v1",
             Protocol::Projected => b"dsig-sheetpan/projected-successor/v1",
         }
     }
@@ -457,25 +373,6 @@ impl Key {
             w.word(v);
         }
         w.finish()
-    }
-
-    /// Issue even when witness generation is untrusted. Only verification
-    /// of all reductions and the terminal opening can decide this relation.
-    pub(in crate::transition::join) fn prove(
-        &self,
-        state: &[u64; 25],
-        roots: &[BinDigest; 2],
-        claim: &Claim,
-        words: Vec<u64>,
-        seed: [u8; 32],
-    ) -> Result<Vec<u8>, String> {
-        if words.len() != self.layout.words() {
-            return Err("wrong opening witness shape".into());
-        }
-        if claim.0.len() != 29 {
-            return Err("invalid joint claim width".into());
-        }
-        self.prove_values(&pins(state, roots, claim), words, seed)
     }
 
     pub(in crate::transition::join) fn prove_values(
@@ -520,50 +417,11 @@ impl Key {
         Ok(w.finish())
     }
 
-    /// Verify against the caller's independently registered key and public
-    /// boundary. No child opening, coefficient vector or query answers.
-    pub fn verify(
-        &self,
-        state: &[u64; 25],
-        roots: &[BinDigest; 2],
-        claim: &Claim,
-        packet: &[u8],
-    ) -> Result<(), String> {
-        if claim.0.len() != 29 {
-            return Err("invalid joint claim width".into());
-        }
-        self.verify_values(&pins(state, roots, claim), packet)
-    }
-
     pub(in crate::transition::join) fn verify_values(
         &self,
         values: &[u64],
         packet: &[u8],
     ) -> Result<(), String> {
-        let (sv, opening, mut tx) = self.reduce(values, packet)?;
-        sv.finish(&opening, &mut tx).map_err(reason)
-    }
-
-    // Prefix reduction alone never admits a packet.
-    fn reduce(
-        &self,
-        values: &[u64],
-        packet: &[u8],
-    ) -> Result<(SlabVerifier, SlabOpening, BinTranscript), String> {
-        self.reduce_with(values, packet, |tail| {
-            let mut r = Reader::new(tail);
-            let opening = SlabOpening::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
-            r.finish().ok_or(BAD)?;
-            Ok((opening.commitment.root, opening))
-        })
-    }
-
-    fn reduce_with<'a, T>(
-        &self,
-        values: &[u64],
-        packet: &'a [u8],
-        tail: impl FnOnce(&'a [u8]) -> Result<(BinDigest, T), String>,
-    ) -> Result<(SlabVerifier, T, BinTranscript), String> {
         let mut r = Reader::new(packet);
         r.tag(self.tag()).ok_or(BAD)?;
         let kp = (0..self.keccak.len())
@@ -571,11 +429,12 @@ impl Key {
             .collect::<Result<Vec<_>, _>>()?;
         let queries = SelfShoutProof::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
         let u = UnifiedStepProof::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
-        let (root, evidence) = tail(r.rest())?;
+        let opening = SlabOpening::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
+        r.finish().ok_or(BAD)?;
         let mut tx = BinTranscript::new(self.label());
         let mut sv = SlabVerifier::new_with_params(
             self.layout.clone(),
-            &dsig_binfield::BinCommitment { root },
+            &opening.commitment,
             self.pcs.clone(),
             &self.statement(values),
             &mut tx,
@@ -594,129 +453,6 @@ impl Key {
             prior_claims: &prior,
         };
         sv.run(&uni, &u, &mut tx).map_err(reason)?;
-        Ok((sv, evidence, tx))
+        sv.finish(&opening, &mut tx).map_err(reason)
     }
-
-    pub(in crate::transition::join) fn inspect(
-        &self,
-        values: &[u64],
-        packet: &[u8],
-    ) -> Result<([u64; 25], Claim, SlabOpening), String> {
-        let (sv, opening, mut tx) = self.reduce(values, packet)?;
-        let mut reference = tx.clone();
-        let claims = sv.opening_claims(&opening, &mut tx).map_err(reason)?;
-        sv.finish(&opening, &mut reference).map_err(reason)?;
-        if claims.len() != 1 || opening.batch.is_some() {
-            return Err("expected one terminal claim".into());
-        }
-        Ok((*tx.state(), claims.into_iter().next().unwrap(), opening))
-    }
-}
-
-#[test]
-#[ignore = "set DWW_WRAP_FIBERS with adjacent .state and .roots"]
-fn authenticated_sampling() {
-    use dsig_slab::Bits;
-    let path = std::path::PathBuf::from(std::env::var_os("DWW_WRAP_FIBERS").unwrap());
-    let state = std::fs::read(path.with_extension("state")).unwrap();
-    let mut r = Reader::new(&state);
-    let prefix = core::array::from_fn(|_| r.word().unwrap());
-    r.finish().unwrap();
-    let roots = std::fs::read(path.with_extension("roots")).unwrap();
-    let mut r = Reader::new(&roots);
-    let roots: [BinDigest; 2] = r.digests(2).unwrap().try_into().unwrap();
-    let trees = [r.digests(256).unwrap(), r.digests(256).unwrap()];
-    r.finish().unwrap();
-    let claim_bytes = std::fs::read(path.with_extension("claim")).unwrap();
-    let mut r = Reader::new(&claim_bytes);
-    let claim = (
-        (0..29).map(|_| r.ext().unwrap()).collect(),
-        r.ext().unwrap(),
-    );
-    r.finish().unwrap();
-    let data = std::fs::read(path).unwrap();
-    // Do not trust or even read the diagnostic fold pairs and draws.
-    let op = SlabOpening::from_bytes(&data[11 * 80 + 116 * 8..]).unwrap();
-    // Reject malformed shape before trailing witness slices are read.
-    for case in 0..5 {
-        let mut bad = op.clone();
-        match case {
-            0 => bad.pcs.openings.clear(),
-            1 => bad.pcs.inner_roots.clear(),
-            2 => bad.pcs.final_coeffs.clear(),
-            3 => bad.pcs.lane_evals.clear(),
-            _ => bad.pcs.openings[0].base_fibers.clear(),
-        }
-        assert!(compile(prefix, &claim, &bad, &trees).is_err());
-    }
-    let (key, words) = compile(prefix, &claim, &op, &trees).unwrap();
-    let receiver = Key::register().unwrap();
-    assert_eq!(receiver.spec.spec_digest(), key.spec.spec_digest());
-    let values = pins(&prefix, &roots, &claim);
-    assert_eq!(key.spec.dynamic_positions.len(), 187);
-    eprintln!(
-        "{} bits, {} public words, {} ranges",
-        key.layout.bit_vars(),
-        values.len(),
-        key.spec.link_ranges.len()
-    );
-    let check = |w: &[u64]| {
-        key.spec.check_witness(
-            &Bits {
-                layout: &key.layout,
-                words: w,
-            },
-            &values,
-        )
-    };
-    check(&words).unwrap();
-    let mut wrong = words.clone();
-    // Change one codeword element at an unread address. The lookup and
-    // every local equation still hold. Only the FFT relation should fail.
-    let q = key.layout.word_range(key.lookup.query_seg).start;
-    let mut used = vec![false; 1 << 18];
-    for i in 0..1024 {
-        used[(words[q + 2 * i + 1] >> 36) as usize] = true;
-    }
-    let unused = used.iter().position(|&b| !b).unwrap();
-    wrong[key.layout.word_range(key.lookup.arena_seg).start + unused] ^= 1;
-    check(&wrong).unwrap();
-    let packet = key.prove(&prefix, &roots, &claim, words, [23; 32]).unwrap();
-    eprintln!("full component packet {} bytes", packet.len());
-    receiver.verify(&prefix, &roots, &claim, &packet).unwrap();
-    let mut other = claim.clone();
-    other.1 ^= dsig_binfield::BinExt::ONE;
-    assert!(receiver.verify(&prefix, &roots, &other, &packet).is_err());
-    let mut changed = prefix;
-    changed[16] ^= 1;
-    assert!(key.verify(&changed, &roots, &claim, &packet).is_err());
-    assert!(
-        key.verify(&prefix, &[roots[1], roots[0]], &claim, &packet)
-            .is_err()
-    );
-    assert!(
-        key.verify(&prefix, &roots, &claim, &packet[..packet.len() - 1])
-            .is_err()
-    );
-    let invalid = key
-        .prove(&prefix, &roots, &claim, wrong.clone(), [23; 32])
-        .unwrap();
-    let err = receiver
-        .verify(&prefix, &roots, &claim, &invalid)
-        .unwrap_err();
-    // Ablation. Without the FFT connection, this assignment really
-    // does admit a proof under a different test-only key.
-    let mut disconnected = key;
-    disconnected.spec.fft_gkr = None;
-    let control = disconnected
-        .prove(&prefix, &roots, &claim, wrong, [23; 32])
-        .unwrap();
-    disconnected
-        .verify(&prefix, &roots, &claim, &control)
-        .unwrap();
-    assert!(receiver.verify(&prefix, &roots, &claim, &control).is_err());
-    eprintln!(
-        "detached low codeword {} bytes refused: {err}",
-        invalid.len()
-    );
 }

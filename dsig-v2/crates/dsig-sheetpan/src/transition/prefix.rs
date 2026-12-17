@@ -243,20 +243,10 @@ fn public(statement: &[u8], views: &[View<'_>]) -> Vec<u64> {
     v
 }
 
-/// Public diagnostic interface for a native differential. No fields
-/// of this record are consumed by the proof verifier or producer.
-pub struct Differential {
-    pub statement: Vec<u8>,
-    pub transcript_calls: usize,
-    pub aligned_state: [u64; 25],
-    pub claim: Claim,
-}
-
 struct Assembly {
     key: opening::Key,
     words: Vec<u64>,
     values: Vec<u64>,
-    trace: Differential,
 }
 
 fn build(
@@ -272,7 +262,6 @@ fn build(
     let values = public(&statement, &views);
     let header = statement.len().div_ceil(8);
     let mut segments = opening::segments();
-    segments.retain(|&(name, _)| name != "sponge");
     segments.extend([
         ("kg", SEGMENT_VARS),
         ("ss", lookup::SEGMENT_VARS),
@@ -415,10 +404,6 @@ fn build(
     let spec = &mut key.spec;
     inputs.internalize(&key.layout, spec, values.len())?;
     let data = inputs.data;
-    let base = key.layout.word_range(data).start + inputs.state;
-    let state = words[base..base + 25]
-        .try_into()
-        .map_err(|_| "invalid state width")?;
     link(spec, h, header, data, inputs.root, 6);
     // The inner root is witness, absorbed by the suffix and checked by
     // its second Merkle tree. No public opening ports remain.
@@ -434,18 +419,7 @@ fn build(
     });
     link(spec, inner, ports.value_word, data, inputs.value, 5);
     spec.validate(&key.layout).map_err(reason)?;
-    let transcript_calls = spec.transcript.as_ref().ok_or("missing tape")?.t_calls;
-    Ok(Assembly {
-        key,
-        words,
-        values,
-        trace: Differential {
-            statement,
-            aligned_state: state,
-            transcript_calls,
-            claim,
-        },
-    })
+    Ok(Assembly { key, words, values })
 }
 
 fn read_outputs(r: &mut Reader<'_>, len: usize, expected: State) -> Result<Vec<State>, StepError> {
@@ -504,33 +478,6 @@ impl<'a> Graph<'a> {
         Ok((outputs, assembly))
     }
 
-    /// Diagnose the assembled equations without issuing a proof.
-    pub fn check_fold_witness(
-        &self,
-        expected: State,
-        source: &[u8],
-    ) -> Result<Differential, StepError> {
-        let (
-            _,
-            Assembly {
-                key,
-                words,
-                values,
-                trace,
-            },
-        ) = self.assemble(expected, source)?;
-        key.spec
-            .check_witness(
-                &Bits {
-                    layout: &key.layout,
-                    words: &words,
-                },
-                &values,
-            )
-            .map_err(StepError::Verifier)?;
-        Ok(trace)
-    }
-
     /// Issue a single proof of the two-key verifier. No native child
     /// verification verdict is supplied as a premise.
     pub fn fold_join(
@@ -539,12 +486,7 @@ impl<'a> Graph<'a> {
         source: &[u8],
         seed: [u8; 32],
     ) -> Result<Vec<u8>, StepError> {
-        let (
-            outputs,
-            Assembly {
-                key, words, values, ..
-            },
-        ) = self.assemble(expected, source)?;
+        let (outputs, Assembly { key, words, values }) = self.assemble(expected, source)?;
         let packet = key
             .prove_values(&values, words, seed)
             .map_err(StepError::Prover)?;
@@ -586,21 +528,6 @@ impl FoldedVerifier<'_, '_> {
     fn values(&self, outputs: &[State]) -> Result<Vec<u64>, StepError> {
         let (statement, views, _) = self.graph.prepare(outputs)?;
         Ok(public(&statement, &views))
-    }
-    pub fn weight_cost(&self) -> String {
-        wrap::weight_cost::report(&self.key.layout, &self.key.spec)
-    }
-    pub fn dimensions(&self) -> (usize, usize, usize, usize) {
-        let spec = &self.key.spec;
-        (
-            self.key.layout.bit_vars(),
-            spec.dynamic_positions.len(),
-            spec.link_ranges.len(),
-            spec.link_ranges
-                .iter()
-                .map(|r| r.word_pairs.len() * r.count)
-                .sum(),
-        )
     }
     /// Pin every graph output, including the seam between consecutive
     /// histories. The receipt cannot choose an existential intermediate.
