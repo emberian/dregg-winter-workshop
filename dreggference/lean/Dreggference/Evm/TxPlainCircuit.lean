@@ -41,8 +41,9 @@ computed in the circuit. The arithmetic is the transaction's, on words (`TxWords
 `plain_root` states Jaune's run: for every Jaune `State` held by a trie with the published root
 before (`StateHolds.Holds`), every block and every EIP-1559 transaction with the published words
 whose signature recovers to the published sender, `Transaction.run` succeeds, uses the
-published gas, writes a receipt with status 1 and no logs, and every trie holding the state after
-it has the published root after; or Keccak-256 has a collision.
+published gas, adds it to the block's execution and cumulative gas, writes a receipt with status 1
+and no logs, and a trie with the published root after holds the state after it; or Keccak-256 has
+a collision.
 -/
 
 namespace Dreggference.Evm.TxPlainCircuit
@@ -810,7 +811,9 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
     Collision ∨ ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
       r.gasSettlement.gasUsed = Sym.pubNat pubIo 11 ∧
       r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + Sym.pubNat pubIo 11) [] ∧
-      ∀ U, Holds U r.state → rootOf U = pubBytes pubIo 1 := by
+      out'.blockGasUsed = bout.blockGasUsed + Sym.pubNat pubIo 11 ∧
+      out'.cumulativeGasUsed = bout.cumulativeGasUsed + Sym.pubNat pubIo 11 ∧
+      ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1 := by
   obtain ⟨z, ok⟩ := plain_proved S hS hsat
   by_cases hcol : Collision
   · exact .inl hcol
@@ -903,12 +906,13 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
   have hpre : ¬ block.rules.isPrecompile t := fun h => by
     have := pre_small block.fork t h; have := ok.rcpBig; omega
   obtain ⟨r, out', hrun, hgu, hn', hb', hcode', hstor', htb', htn', htc'', hcb', hcn', hcc', hoth, hstorage,
-      hrec', _, _, _⟩ := TxPlain.plain_transfer hsg hto hauth hpre hadm hcodeT (haS ▸ hts) (haS ▸ hsc) htc
-  rw [hgas] at hgu hb' hcb' hrec'
+      hrec', hcum', hblk', _⟩ := TxPlain.plain_transfer hsg hto hauth hpre hadm hcodeT (haS ▸ hts) (haS ▸ hsc) htc
+  rw [hgas] at hgu hb' hcb' hrec' hcum' hblk'
   rw [haS] at hn' hb' hcode' hstor' hoth
   rw [haP, hblob] at hb'
   rw [haP] at hcb'
-  refine ⟨r, out', hrun, by rw [hgu, ok.used], by rw [hrec', ok.used], fun U hU => ?_⟩
+  refine ⟨r, out', hrun, by rw [hgu, ok.used], by rw [hrec', ok.used],
+    by rw [hblk', ok.used], by rw [hcum', ok.used], ?_⟩
   -- the state after is held by the trie after the three steps
   have hsnE : ¬ (r.state.get snd).isEmpty := fun h => TxEnvelope.nonce_succ_ne_zero hnmax (hn' ▸ h.2.1)
   have hcbal : (r.state.get block.coinbase).balance.toNat =
@@ -957,7 +961,7 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
     · rw [hG3 k hk, if_neg (fun h => hnot _ h.symm), if_neg (fun h => hnot _ h.symm),
         if_neg (fun h => hnot _ h.symm)]
       exact hT.2.2.2 k hk hnot
-  rw [← holds_unique h3 hU, r3]
+  exact ⟨T3, h3, r3⟩
 
 #assert_std_axioms plain_core
 
@@ -967,8 +971,9 @@ Jaune `State` held by a trie `T` whose root is the published root before, and ev
 transaction to an address `t` with no call data and no access list whose fields, sender, block
 base fee and coinbase are the published words and whose signature recovers to the published
 sender: either two distinct byte strings have one Keccak-256 digest, or `Transaction.run`
-succeeds, uses the published gas (21,000), writes a receipt with status 1 and no logs, and every
-trie holding the state after it has the published root after.
+succeeds, uses the published gas (21,000), adds it to the block output's execution and cumulative
+gas, writes a receipt with status 1 and no logs, and a trie with the published root after holds
+the state after it (the only one: `StateHolds.holds_unique`).
 
 Who discharges the hypotheses: `hS` is `decide` on the shape; `hsat` is the proof's
 verification; `hrec` is the signature (the `sidecar` lane's secp256k1 circuit over the
@@ -994,7 +999,9 @@ theorem plain_root (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
     Collision ∨ ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
       r.gasSettlement.gasUsed = Sym.pubNat pubIo 11 ∧
       r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + Sym.pubNat pubIo 11) [] ∧
-      ∀ U, Holds U r.state → rootOf U = pubBytes pubIo 1 := by
+      out'.blockGasUsed = bout.blockGasUsed + Sym.pubNat pubIo 11 ∧
+      out'.cumulativeGasUsed = bout.cumulativeGasUsed + Sym.pubNat pubIo 11 ∧
+      ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1 := by
   obtain ⟨z, ok⟩ := plain_proved S hS hsat
   have hsg : block.rules.stateGas = none := TxEnvelope.stateGas_none block.fork hfork
   have hto : tx.type.to? = some t := by rw [htype]; rfl
@@ -1018,8 +1025,8 @@ theorem plain_root (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
 
 /-- **A plain legacy transfer between two state roots, as Jaune runs it.** As `plain_root`, for a
 legacy transaction at `gasPrice` (published as both the fee cap and the priority fee, words 6
-and 7): the run succeeds with 21,000 gas and every trie holding its result has the published
-root after, or Keccak-256 has a collision. Who discharges `hcid`: the signature circuit, which
+and 7): the run succeeds with 21,000 gas and a trie with the published root after holds its
+result, or Keccak-256 has a collision. Who discharges `hcid`: the signature circuit, which
 reads the chain id from `v`; the rest as for `plain_root`. -/
 theorem plain_root_legacy (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (plainTxCircuit S).Sat pubIo w)
@@ -1040,7 +1047,9 @@ theorem plain_root_legacy (S : PlainShape) (hS : S.ok = true) {pubIo : List (Bit
     Collision ∨ ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
       r.gasSettlement.gasUsed = Sym.pubNat pubIo 11 ∧
       r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + Sym.pubNat pubIo 11) [] ∧
-      ∀ U, Holds U r.state → rootOf U = pubBytes pubIo 1 := by
+      out'.blockGasUsed = bout.blockGasUsed + Sym.pubNat pubIo 11 ∧
+      out'.cumulativeGasUsed = bout.cumulativeGasUsed + Sym.pubNat pubIo 11 ∧
+      ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1 := by
   obtain ⟨z, ok⟩ := plain_proved S hS hsat
   have hsg : block.rules.stateGas = none := TxEnvelope.stateGas_none block.fork hfork
   have hto : tx.type.to? = some t := by rw [htype]; rfl
