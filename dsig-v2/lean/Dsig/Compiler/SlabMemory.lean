@@ -220,6 +220,170 @@ theorem ltRows_complete {w : Nat → Word} {s g t : Nat} (ho : (w t).getLsbD 0 =
   · exact (ltCarryRow_sat_iff w s g t).2 hc
   · exact (addTopRow_xor_one w s g t).2 ht
 
+/-! ## Strictly increasing key words: `a < b` -/
+
+/-- The carry out of bit `63` is one. -/
+def topOneEq (x y s : BitVec 64) : Prop :=
+  ((y >>> 63 ^^^ s >>> 63) &&& (x >>> 63 ^^^ s >>> 63)) ^^^
+    (((x >>> 63 ^^^ y >>> 63) ^^^ s >>> 63) ^^^ 1#64) = 0#64
+
+theorem add_overflow_sound {x y s : BitVec 64} (h1 : carryEq x y s) (h2 : topOneEq x y s) :
+    x.toNat + y.toNat = s.toNat + 2 ^ 64 := by
+  have hs := carryEq_sum h1
+  have hc63 := carryEq_carry h1 63 (by decide)
+  have hc64 : BitVec.carry (63 + 1) x y false = true := by
+    unfold topOneEq at h2
+    have hb := congrArg (fun v => v.getLsbD 0) h2
+    simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, shr63_bit_zero, BitVec.getLsbD_zero] at hb
+    rw [BitVec.carry_succ, ← hc63]
+    revert hb
+    cases x.getLsbD 63 <;> cases y.getLsbD 63 <;> cases s.getLsbD 63 <;> decide
+  have hge : x.toNat + y.toNat ≥ 2 ^ 64 := by
+    have hn : (x.toNat % 2 ^ 64 + y.toNat % 2 ^ 64 + false.toNat ≥ 2 ^ 64) := of_decide_eq_true hc64
+    have hx := x.isLt
+    have hy := y.isLt
+    simp only [Bool.toNat_false, Nat.add_zero, Nat.mod_eq_of_lt hx, Nat.mod_eq_of_lt hy] at hn
+    exact hn
+  have hx := x.isLt
+  have hy := y.isLt
+  rw [hs, BitVec.toNat_add]
+  have : (x.toNat + y.toNat) % 2 ^ 64 = x.toNat + y.toNat - 2 ^ 64 := by
+    rw [Nat.mod_eq_sub_mod hge, Nat.mod_eq_of_lt (by omega)]
+  omega
+
+theorem add_overflow_complete {x y s : BitVec 64} (h : x.toNat + y.toNat = s.toNat + 2 ^ 64) :
+    carryEq x y s ∧ topOneEq x y s := by
+  have hs : s = x + y := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_add]
+    have := s.isLt
+    rw [h, Nat.add_mod_right, Nat.mod_eq_of_lt this]
+  subst hs
+  have hc64 : BitVec.carry (63 + 1) x y false = true := by
+    show decide (x.toNat % 2 ^ 64 + y.toNat % 2 ^ 64 + false.toNat ≥ 2 ^ 64) = true
+    apply decide_eq_true
+    have hx := x.isLt
+    have hy := y.isLt
+    simp only [Bool.toNat_false, Nat.add_zero, Nat.mod_eq_of_lt hx, Nat.mod_eq_of_lt hy]
+    omega
+  constructor
+  · unfold carryEq
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    cases i with
+    | zero =>
+      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, shl1_bit_zero, BitVec.getLsbD_zero]
+      rw [BitVec.getLsbD_add (by decide), BitVec.carry_zero]
+      cases x.getLsbD 0 <;> cases y.getLsbD 0 <;> rfl
+    | succ i =>
+      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, shl1_bit_succ _ _ hi,
+        BitVec.getLsbD_zero]
+      rw [BitVec.getLsbD_add hi, BitVec.getLsbD_add (by omega : i < 64), BitVec.carry_succ]
+      cases x.getLsbD i <;> cases y.getLsbD i <;> cases BitVec.carry i x y false <;>
+        cases x.getLsbD (i + 1) <;> cases y.getLsbD (i + 1) <;> rfl
+  · unfold topOneEq
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    cases i with
+    | zero =>
+      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, shr63_bit_zero, BitVec.getLsbD_zero]
+      rw [BitVec.carry_succ] at hc64
+      rw [BitVec.getLsbD_add (by decide)]
+      revert hc64
+      cases x.getLsbD 63 <;> cases y.getLsbD 63 <;> cases BitVec.carry 63 x y false <;> decide
+    | succ i =>
+      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, shr63_bit_succ, BitVec.getLsbD_zero]
+      simp [BitVec.getLsbD_one]
+
+theorem not_shl1 (x : BitVec 64) : (~~~x) <<< 1 = ~~~(x <<< 1) ^^^ 1#64 := by
+  apply BitVec.eq_of_getLsbD_eq; intro i hi
+  cases i with
+  | zero => simp
+  | succ i => simp [hi]
+theorem not_shr63 (x : BitVec 64) : (~~~x) >>> 63 = (x >>> 63) ^^^ 1#64 := by
+  apply BitVec.eq_of_getLsbD_eq; intro i hi
+  cases i with
+  | zero => simp
+  | succ i =>
+    simp only [BitVec.getLsbD_xor, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_not]
+    simp [BitVec.getLsbD_one]
+    exact ⟨by omega, BitVec.getLsbD_of_ge _ _ (by omega)⟩
+
+/-- Carry-chain row of `w b + ~~~(w a) = w d + 2 ^ 64`. -/
+def gtCarryRow (a d b : Nat) : SlabAndRow :=
+  ⟨(((sl1 a).not).xor (SlabLin.const 1#64)).xor (sl1 d), (sl1 b).xor (sl1 d),
+    (((sl1 b).xor (((sl1 a).not).xor (SlabLin.const 1#64))).xor (sl1 d)).xor
+      (((SlabLin.word b).xor (SlabLin.word a).not).xor (SlabLin.word d))⟩
+
+/-- Carry-out-one row of the same sum. -/
+def gtTopRow (a d b : Nat) : SlabAndRow :=
+  ⟨((sr63 a).xor (SlabLin.const 1#64)).xor (sr63 d), (sr63 b).xor (sr63 d),
+    (((sr63 b).xor ((sr63 a).xor (SlabLin.const 1#64))).xor (sr63 d)).xor (SlabLin.const 1#64)⟩
+
+/-- **Two rows for `w a < w b`**, with `w d = w b - w a - 1`. -/
+def gtRows (a d b : Nat) : List SlabAndRow := [gtCarryRow a d b, gtTopRow a d b]
+
+theorem gtCarryRow_sat_iff (w : Nat → Word) (a d b : Nat) :
+    (gtCarryRow a d b).Sat w ↔ carryEq (w b) (~~~(w a)) (w d) := by
+  simp only [SlabAndRow.Sat, gtCarryRow, eval_xor, eval_not, eval_word, eval_sl1, eval_const, carryEq,
+    not_shl1]
+
+theorem gtTopRow_sat_iff (w : Nat → Word) (a d b : Nat) :
+    (gtTopRow a d b).Sat w ↔ topOneEq (w b) (~~~(w a)) (w d) := by
+  simp only [SlabAndRow.Sat, gtTopRow, eval_xor, eval_sr63, eval_const, topOneEq, not_shr63]
+
+theorem gtRows_sound {w : Nat → Word} {a d b : Nat} (h : ∀ r ∈ gtRows a d b, r.Sat w) :
+    (w a).toNat < (w b).toNat := by
+  have hc := (gtCarryRow_sat_iff w a d b).1 (h _ (by simp [gtRows]))
+  have ht := (gtTopRow_sat_iff w a d b).1 (h _ (by simp [gtRows]))
+  have := add_overflow_sound hc ht
+  rw [BitVec.toNat_not] at this
+  have := (w a).isLt
+  omega
+
+theorem gtRows_complete {w : Nat → Word} {a d b : Nat}
+    (h : (w a).toNat + (w d).toNat + 1 = (w b).toNat) : ∀ r ∈ gtRows a d b, r.Sat w := by
+  have ha := (w a).isLt
+  obtain ⟨hc, ht⟩ := add_overflow_complete (x := w b) (y := ~~~(w a)) (s := w d)
+    (by rw [BitVec.toNat_not]; omega)
+  intro r hr
+  simp only [gtRows, List.mem_cons, List.not_mem_nil, or_false] at hr
+  rcases hr with rfl | rfl
+  · exact (gtCarryRow_sat_iff w a d b).2 hc
+  · exact (gtTopRow_sat_iff w a d b).2 ht
+
+/-- Consecutive key words strictly increasing: `gtRows ks[i] ds[i] ks[i+1]`. -/
+def sortedRows : List Nat → List Nat → List SlabAndRow
+  | k :: k' :: ks, d :: ds => gtRows k d k' ++ sortedRows (k' :: ks) ds
+  | _, _ => []
+
+/-- **Sorted rows make the key words strictly increasing**, given a gap word per neighbour pair. -/
+theorem sorted_of_rows (w : Nat → Word) : ∀ (ks ds : List Nat), ks.length ≤ ds.length + 1 →
+    (∀ r ∈ sortedRows ks ds, r.Sat w) → (ks.map fun k => (w k).toNat).Pairwise (· < ·)
+  | [], _, _, _ => List.Pairwise.nil
+  | [k], _, _, _ => List.pairwise_singleton _ _
+  | k :: k' :: ks, [], hl, _ => by simp at hl
+  | k :: k' :: ks, d :: ds, hl, h => by
+    have h1 : (w k).toNat < (w k').toNat :=
+      gtRows_sound fun r hr => h r (List.mem_append.2 (.inl hr))
+    have ih := sorted_of_rows w (k' :: ks) ds (by simp at hl ⊢; omega)
+      fun r hr => h r (List.mem_append.2 (.inr hr))
+    refine List.pairwise_cons.2 ⟨fun x hx => ?_, ih⟩
+    rcases List.mem_cons.1 hx with rfl | hx
+    · exact h1
+    · exact Nat.lt_trans h1 ((List.pairwise_cons.1 (by simpa using ih)).1 x hx)
+
+/-- A field of a key word: `(w k >>> sh) &&& mask = c`. -/
+def fieldRow (k : Nat) (sh : UInt8) (mask c : Word) : SlabAndRow :=
+  ⟨SlabLin.shift k (.srl sh), SlabLin.const mask, SlabLin.const c⟩
+
+theorem fieldRow_sat_iff (w : Nat → Word) (k : Nat) (sh : UInt8) (hs : sh.toNat < 64) (mask c : Word) :
+    (fieldRow k sh mask c).Sat w ↔ (w k >>> sh.toNat) &&& mask = c := by
+  simp only [SlabAndRow.Sat, fieldRow, eval_shift, eval_srl _ _ hs, eval_const]
+  constructor
+  · intro h; rw [← BitVec.xor_eq_zero_iff]; exact h
+  · intro h; rw [h, BitVec.xor_self]
+
 /-! ## A memory in a circuit's words -/
 
 /-- An initial entry's words. -/
