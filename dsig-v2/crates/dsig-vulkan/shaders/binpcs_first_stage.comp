@@ -22,6 +22,10 @@
 //   `l` = `tab` (BinExt), `r` the trailing zeros of h, `A = sc[lg_pairs + r]` (`scales`, GF(2^64)
 //   as two words each; none at index 0), `lg_pairs = p3`.
 // Mode 3: DELTA — `out[h] ^= beta tau[h]`, `tau` = `tab`, `beta` = `scales[0..10]`.
+// Mode 4: CONTRACT — `out[a B + b] = sum_u X^u phi(e[b] L[a][u])` for a < A = p1, b < B = p2:
+//   `L` = `tab` (A x 64 BinExt), `e` = `scales` (B BinExt), phi's 4-bit table (80 x 16 x 10 u32)
+//   in `words`. A subgroup takes 32 values b of one a: the products of the uniform lane by the
+//   bitsliced e, phi by table lookups, Horner in X.
 
 #include "include/binext_bitsliced.glsl"
 
@@ -74,6 +78,10 @@ void scalar_gf64_accum(
             acc3[c] ^= (th ^ hi_l);
         }
     }
+}
+
+uint lut_word(uint i) {
+    return uint(words[i >> 1u] >> (32u * (i & 1u)));
 }
 
 void main() {
@@ -240,6 +248,67 @@ void main() {
                     out_buf[h * 10u + 2u * c] ^= o_lo[c];
                     out_buf[h * 10u + 2u * c + 1u] ^= o_hi[c];
                 }
+            }
+        }
+    }
+
+    if (pc.mode == 4u) {
+        uint n_a = pc.p1;
+        uint n_b = pc.p2;
+        uint b_pad = (n_b + 31u) & ~31u;
+        uint gid = gl_GlobalInvocationID.x;
+        uint a = gid / b_pad;
+        uint b = gid - a * b_pad;
+        if (a >= n_a) {
+            return;
+        }
+        bool act = b < n_b;
+        uint e_lo[5], e_hi[5];
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            e_lo[c] = act ? scales[b * 10u + 2u * c] : 0u;
+            e_hi[c] = act ? scales[b * 10u + 2u * c + 1u] : 0u;
+        }
+        bs_transpose_binext(e_lo, e_hi);
+        uint acc[10] = uint[10](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        for (int u = 63; u >= 0; --u) {
+            uint l_lo[5], l_hi[5];
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                l_lo[c] = tab[(a * 64u + uint(u)) * 10u + 2u * c];
+                l_hi[c] = tab[(a * 64u + uint(u)) * 10u + 2u * c + 1u];
+            }
+            uint p_lo[5], p_hi[5];
+            bs_binext_mul_scalar(e_lo, e_hi, l_lo, l_hi, p_lo, p_hi);
+            bs_transpose_binext(p_lo, p_hi);
+            uint ph[10] = uint[10](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                [[unroll]] for (uint hw = 0u; hw < 2u; ++hw) {
+                    uint w = hw == 0u ? p_lo[c] : p_hi[c];
+                    uint base_nib = (2u * c + hw) * 8u;
+                    for (uint nib = 0u; nib < 8u; ++nib) {
+                        uint v = (w >> (4u * nib)) & 15u;
+                        if (v != 0u) {
+                            uint off = ((base_nib + nib) * 16u + v) * 10u;
+                            [[unroll]] for (uint q = 0u; q < 10u; ++q) {
+                                ph[q] ^= lut_word(off + q);
+                            }
+                        }
+                    }
+                }
+            }
+            // acc = acc * X ^ phi(..), X multiplying each GF(2^64) limb.
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                uint lo = acc[2u * c];
+                uint hi = acc[2u * c + 1u];
+                uint carry = hi >> 31u;
+                hi = (hi << 1u) | (lo >> 31u);
+                lo = (lo << 1u) ^ (carry * 0x1Bu);
+                acc[2u * c] = lo ^ ph[2u * c];
+                acc[2u * c + 1u] = hi ^ ph[2u * c + 1u];
+            }
+        }
+        if (act) {
+            [[unroll]] for (uint q = 0u; q < 10u; ++q) {
+                out_buf[(a * n_b + b) * 10u + q] = acc[q];
             }
         }
     }
