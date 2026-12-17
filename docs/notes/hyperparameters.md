@@ -42,7 +42,7 @@ Ranked by what they would save, largest first. Details in the sections below.
 | 5 | Merkle digests are 48 bytes; siblings are 52% of an opening's bytes from 2^26 up. 32 bytes fails Classical128's collision term by two bits (`4 t^2 / 2^256 = 2^-126` at `t = 2^64`). | cannot say without ember's query budget: at `t = 2^62` 32-byte digests pass (saves ~17% of the opening's bytes: 36 KB at 2^26, 65 KB at 2^30) |
 | 6 | The targets ask a lot per round: Classical128 is `2^-192` per round (128 bits against `2^64` hash queries), Qrom128 `2^-264`, Qrom148 `2^-284`. Industry "128-bit" is `2^-128` per round with no query budget. Qrom128 costs +32% queries over Classical128 (174 vs 132 at rate 1/8). | keep the definitions (they are honest statements); cannot say which target each deployment needs without ember's threat model; the classical conversion is a conditional theorem (`opening_fs_sound`), the QROM one is a cited formula only |
 | 7 | The payment proofs' 192-bit challenge field cannot meet Everyday80 at any query count: the worst round's gap term is 135.4 bits against 168.35 needed. | change to a 256-bit challenge field (clears every round by 31+ bits; costs an estimated 1.33-1.78x of the extension modules: ExitP ~13-17M gas against 8.52M) or state a weaker profile; exact gas cannot say without a 256-bit product module under Jaune |
-| 8 | The binary-field challenge field is 320 bits (40-byte symbols). The final polynomial, later-stage fibers and sum-check messages are 40-byte symbols (20.5 KB of final message alone). | cannot say without `arxfloor`'s residual: 256 bits passes Classical128 (sum-check rounds at `2^-254` against `2^-192`) but not Qrom128 (`2^-264`); it would cut ~8-10% of bytes and about a third of extension products |
+| 8 | The binary-field challenge field is 320 bits (40-byte symbols) at every tier. Least width each tier's rows admit (Lean, `Dsig.Cost.FieldWidth`): Everyday80 181-186 bits, common128 140-145, Classical128 204-209, Qrom128 277-281, Qrom148 297-301; the claim batch `1023 l / q` binds everywhere. | change per tier if ember accepts the moves listed in "The challenge field's width by tier": Everyday80 and common128 to `GF(2^192)` (same query counts; 16-18% fewer bytes: 290 to 244 KB at 2^30, 53 to 44 KB at 2^20), Classical128 to `GF(2^256)` (6-7% fewer bytes); Qrom128/Qrom148 need 320. Prover time: cannot say without `arxfloor`'s 192/256-bit instantiation |
 | 9 | The SemVM small-table rows run at rate 1/64 up to 2^23 bits and 1/32 at 2^24 (Compact at 1/512, 58 queries). Bytes-first is right for small turns, but at 2^24 the 1/32 row takes 107 + 58 ms against 52 + 42 ms at rate 1/16 (one core). | keep up to 2^22; change at 2^23-2^24 to rate 1/16 if turn latency matters (saves ~70 ms a turn at 2^24; costs ~18 KB, 151 to 169 KB) |
 | 10 | The native-field batch prover (BLS12-381, log_deg 22) runs at rate 1/16 with list size `m = 2`; rate 1/8 (`m = 3`, 132 queries) is modelled at 7.15 s against 10.5 s. | cannot say without `sidecar`'s measured rate points (the times are a model, not a measurement) |
 
@@ -105,9 +105,9 @@ fresh buffers).
 - **Digest width** (48 bytes). Forced by Classical128's collision term at `t = 2^64`
   (`4 t^2 / 2^384`; 32 bytes gives `2^-126`) and Qrom128's (`6380 t^3 / 2^384`). **cannot say
   without ember's query budget** (finding 5).
-- **Challenge field** (`GF(2^320)`, 40-byte symbols). Fold-round errors have huge slack (`N/q^2`
-  over `2^640` coin pairs); the binding constraint is per-round `deg/|F|` against `2^-264` at
-  Qrom128. **cannot say without `arxfloor`'s residual** (finding 8).
+- **Challenge field** (`GF(2^320)`, 40-byte symbols). The binding term is the claim batch
+  `l (K - 1) / q` (`K = 1024` claims by powers of one coin), not the fold rounds (whose `N/q^2`
+  has huge slack). **change per tier** (finding 8; "The challenge field's width by tier").
 
 ## 2. The binary-field opening, hiding (`UniformPlan`, `HidingRows`)
 
@@ -361,6 +361,88 @@ Where the width is fixed (the switch seat's work list, a big-bang):
   constants (`NUM_QUERIES` 195, unique-decoding accounting, its own fold shapes). Moving it to the
   affine-combiner rows is a change of the on-chain wire and verifier constants: the Solana lane's.
 
+### The challenge field's width by tier
+
+`Dsig.Cost.FieldWidth` (`cost-model field-width lo hi`; table of 2026-12-17 at
+`~/.dww-xbus/costmodel/field-width-13-30.tsv`) states `Row.levelOk` at any width `b`: every round's
+error at most `2^-rbrBits` and the target's envelope at most `2^-soundnessBits`, with the field's
+terms over `2^b`. At `b = 320` it is the row sets' accounting (`levelOkAt_320`, `rbrAt_320`).
+
+Per round, with `l` list members (17-105 in the rows) and `q = 2^b`:
+
+| term | numerator over `q` | accounting |
+|---|---|---|
+| claim batch (`K = 1024` claims, powers of `eta`) | `1023 l` | counted, proved (`Dsig.Spine.Batch`) |
+| ring switch | `(b - 1) l` (`319 l` at 320) | counted, proved (`binPcs_ring_switch_sound`, at 320) |
+| fold and tail sum-check rounds | `2 l` | counted, proved (`affOk`, `OpeningRbr`) |
+| proximity gap (`[CWYZ26]` Thm 4.10, each level) | `l_B q + D^2 + ...` over `q^2` | cited theorem, conditional (`CWYZ26_AffineBaseFoldSound`) |
+| multiplier (`chain_count_generator`) | `errorNumerator`: about 2,100-2,900 | counted, proved, over `GF(2^320)` with its generator |
+| hash coprocessor skip zerocheck (`skipZerocheck_count`) | `(V - min 8 V) + (M - 1) + 255 + 3 V`: under 400 | counted, proved |
+| channel grand product (`ufd_channel_eval_sound_bound`) | `max(emits, recvs)`: one coin against degree `N` | counted, proved |
+| hiding public-input batch, zero-check (`UniformZkVerifySound`) | `64 |pubIo| - 1`; `4 (rowVars + 6)` | counted, proved |
+| Twist memory, link one-hot | `twistErrorNumerator`; `2 w + m + Q` | counted, proved |
+
+The numerators are what the reductions count (Schwartz-Zippel round by round), not bit
+arithmetic; the counted theorems outside the opening bound a whole sub-protocol, which bounds each
+round. The largest numerator a term may have (`CoTerm.maxNumerAt`): Everyday80 13,209,483 at 192
+bits (`2^23.65`), `2^87.7` at 256; common128 `2^64` at 192; Classical128 none at 192, `2^64` at 256;
+Qrom128 none at 192 or 256, `2^55.7` at 320; Qrom148 `2^35.7` at 320. Every term is far below
+these except the channel, whose `N` is its entry count: at 192 bits Everyday80 admits a channel of
+up to 13.2M entries per balance (`2^30` committed bits with one entry per 64-bit word is 16.8M:
+past it). A larger channel needs a second independent `gamma` (the term squares) or a split
+balance.
+
+Least width of the rows (bits) and the opening at each width (one claim, the tier's digest; the
+query count is the least meeting the tier at that width, and is the same at 192, 256 and 320
+wherever the width is admitted):
+
+| tier (rows) | least width | 2^20 | 2^24 | 2^28 | 2^30 | GF(2^192) | GF(2^256) | GF(2^320) |
+|---|---|---|---|---|---|---|---|---|
+| Everyday80 chain | 181-186 | q55 | q82 | q107 | q106 | 43.6 / 105.8 / 198.1 / 244.1 KB | 48.5 / 115.3 / 217.7 / 267.1 KB | 53.4 / 124.8 / 237.4 / 290.0 KB |
+| common128 chain | 140-145 | q39 | q55 | q70 | q69 | 38.1 / 77.0 / 140.6 / 170.0 KB | 41.0 / 84.4 / 155.2 / 186.8 KB | 43.8 / 91.8 / 169.9 / 203.6 KB |
+| Classical128 (shipped) | 204-209 | q127 | q120 | q116 | q116 | not admitted: claim batch | 77.2 / 174.2 / 286.5 / 353.5 KB | 82.1 / 185.8 / 308.6 / 378.1 KB |
+| Qrom128 (shipped) | 277-281 | q176 | q174 | q173 | q172 | not admitted | not admitted: claim batch | 100.2 / 241.8 / 422.9 / 530.5 KB |
+| Qrom148 (Qrom128 shapes) | 297-301 | q190 | q188 | q187 | q186 | not admitted | not admitted | 105.2 / 255.5 / 450.3 / 565.8 KB |
+
+Kernel-checked: `everyday80_chain_192`, `everyday80_offchain_192` (all 141 Everyday80 rows,
+transparent and hiding, meet their tier over `GF(2^192)` at their own query counts),
+`classical128_hidingRows_256`; at 180 bits a chain row misses. `narrow_fields_fail`: Classical128
+at 192 bits and Qrom128/Qrom148 at 256 fail for every row at any query count, grinding or schedule
+(below `rbrBits + 10` bits the claim batch alone exceeds the level). Batching the claims with
+independent coins instead of powers of one would lower the floor by about 10 bits but not change
+which of 192/256/320 each tier admits. The Solana pool already runs Everyday80 over `GF(2^192)`
+(`Ext3`, `SolanaOpening.rows_check`).
+
+Prover time: the commitment and stage 0 are `GF(2^64)` work and do not move; the ring switch,
+sum-check rounds, later folds and the coprocessors' extension arithmetic scale with the extension's
+word count (5, 4 or 3 words). **cannot say** the measured split without `arxfloor`'s bench-only
+192- and 256-bit instantiation.
+
+What would have to move (draft; `profile` corrects it, as for the digest width):
+
+1. One field per tier means two or three extension fields live at once: the Rust and Lean field
+   types become generic in the extension degree, or the tiers split by field.
+2. Rust: `dsig-binfield/src/ext.rs` (`BinExt([GF2_64; 5])`, `BIN_EXT_BYTES = 40`, reduction by
+   `Y^5 = Y^2 + 1`), `transcript.rs` (`challenge_ext` squeezes 40 bytes), the wire, `accounting.rs`
+   (`LOG_FIELD = 320`, the `319` ring-switch term), `dsig-ring-switch` (the 320-bit lane
+   decomposition); by file count `dsig-slab` 55, `dsig-binfield` 47, `dsig-sheetpan` 42 (the
+   recursion's in-circuit `GF(2^320)` arithmetic: `gadgets.rs`, `structured.rs`, `unified.rs`,
+   `keccak_gkr.rs`, `ring_frob_gkr.rs`, `fft_gkr.rs`), `panzk-zkvm` 27, `dsig-ring-switch` 16,
+   `dsig-vulkan` 14 and its shaders, `dsig-keccak-gkr` 13, `dsig-twist` 10, `dsig-compress` 10,
+   `dsig-agg` 8, `dreggference-wire` 3. `dsig-solana-wire` already has `Ext3 = GF(2^192)`.
+3. Lean: `Dsig.BinField.BinExt320 = K mExt` (125 files) and the literal `2^320` (59 files);
+   `binPcsFieldSize`, `BinPcsAffine.logField`; `binPcs_ring_switch_sound` (`sigma 320`);
+   `Dsig.Compiler.SlabSum.order = 2^320 - 1` and `IntMulOrder.generator_hasOrder` (a new order
+   certificate for `2^b - 1`); the recursion's emitted circuits and every pinned artifact hash that
+   holds a field element.
+4. The field itself: `GF(2^192) = GF(2^64)[Y]/(Y^3 + Y + 1)` is irreducible because
+   `gcd(3, 64) = 1` (the Solana wire's `Ext3`). A degree-4 extension of `GF(2^64)` cannot come from
+   an irreducible quartic over `GF(2)` (`gcd(4, 64) = 4`): `GF(2^256)` needs a modulus with
+   `GF(2^64)` coefficients or a tower over `GF(2^128)`.
+5. The multiplier's rows must stay below the group order (`SlabSum.SumRow.exact`:
+   `prodsMax`, `linsMax < order`): today a row's sides may reach `2^320 - 1`; at 192 bits every
+   row whose sides may reach `2^192 - 1` must be split, which adds rows (which rows: `intmul`).
+
 ### Per-level rates: sound with WHIR's boundary link; priced at 0 to 7%; not built
 
 Closed 2026-12-17 (root): the gain does not pay for a second prover and verifier path and a second
@@ -416,7 +498,8 @@ segment's queries stay at its own high rate. Only the first segment should grind
 ## What would move these verdicts
 
 - A per-level fold schedule search (the first segment's own folds), if per-level rates are reopened.
-- `sidecar`'s measured BLS rate points; `arxfloor`'s challenge-field residual and hash fixed costs.
+- `sidecar`'s measured BLS rate points; `arxfloor`'s 192/256-bit field instantiation (prover time by
+  width) and hash fixed costs.
 - A 256-bit product module under Jaune (payment proofs' exact gas at a certifying field).
 - The measurement box (`scripts/lassie/costmodel-calib.sh`): thread scaling, so the grinding and
   rate verdicts can be stated per thread count rather than at one core and at 8 threads.
