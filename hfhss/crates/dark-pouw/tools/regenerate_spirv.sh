@@ -1,16 +1,23 @@
 #!/bin/sh
-# Recompile shaders/fhe/*.comp to shaders/fhe/*.spv as SPIR-V 1.5 for Vulkan 1.2 (checked in; the crate
-# embeds them with include_bytes! and builds without glslang). Requires glslangValidator and spirv-val on PATH, at the version recorded in
-# shaders/fhe/GLSLANG_VERSION.
-# Usage: tools/regenerate_spirv.sh [--check]   (--check: compile to a temp dir and compare)
+# Recompile shaders/fhe/*.comp to shaders/fhe/*.spv as SPIR-V 1.5 for Vulkan 1.2 (the crate embeds them
+# with include_bytes! and builds without glslang). Requires glslangValidator and spirv-val on PATH, at the
+# version recorded in shaders/fhe/GLSLANG_VERSION.
+# Usage: tools/regenerate_spirv.sh [--check | --out DIR]
+#   --check     compile to a temp dir and compare with shaders/fhe/*.spv
+#   --out DIR   write the .spv files to DIR (scripts/emit-all); shaders/fhe is not touched
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 dir="$root/shaders/fhe"
 mode=${1:-write}
+out=$dir
+if [ "$mode" = "--out" ]; then
+    out=${2:?usage: tools/regenerate_spirv.sh --out DIR}
+    mkdir -p "$out"
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 status=0
-if [ "$mode" = "--check" ] && [ "$(glslangValidator --version | head -n 1)" != "$(cat "$dir/GLSLANG_VERSION")" ]; then
+if [ "$mode" != "write" ] && [ "$(glslangValidator --version | head -n 1)" != "$(cat "$dir/GLSLANG_VERSION")" ]; then
     echo "glslang version differs from shaders/fhe/GLSLANG_VERSION" >&2
     exit 2
 fi
@@ -31,10 +38,10 @@ for src in "$dir"/*.comp; do
             status=1
         fi
     else
-        cp "$tmp/$name.spv" "$dir/$name.spv"
+        cp "$tmp/$name.spv" "$out/$name.spv"
     fi
 done
-if [ "$mode" != "--check" ]; then
+if [ "$mode" = "write" ]; then
     glslangValidator --version | head -n 1 > "$dir/GLSLANG_VERSION"
 fi
 exit $status
