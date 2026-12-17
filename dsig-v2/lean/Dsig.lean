@@ -274,6 +274,7 @@ import Dsig.Crypto.ZkSpine
 import Dsig.Crypto.FiberPads
 import Dsig.Crypto.OpeningMask
 import Dsig.Crypto.OpeningPads
+import Dsig.Crypto.BankFold
 import Dsig.Crypto.CosetPads
 import Dsig.Crypto.HiddenAlgebra
 import Dsig.Crypto.RingSwitchSubfield
