@@ -2,7 +2,7 @@
 
 **One degree at a precise price.** For a binary decision that detects any hit among at most w hits, omitting all degree-w indicator products costs at least 2⁻⁽ʷ⁺¹⁾ turns of worst-case phase error. A polynomial attains this bound. With two possible hits a single affine expression therefore suffices for the final decision. A different terminal decoder removes the hit limit entirely.
 
-[Exact controls](../../../scripts/epoch27/syndropil/dcr_basis.py) · [Input basis experiment](future-basis.md) · [Signed readout](private-readout-fold.md)
+[Input basis experiment](future-basis.md) · [Signed readout](private-readout-fold.md)
 
 ## What changes in Part I
 
@@ -32,7 +32,7 @@ These counts use Σⱼ₌₁ʷ binom(5,120,j) and a 3,072-bit modulus for sizing
 
     H(t) = h(t) + (−1)ᵗ / 2ʷ⁺¹       for t = 0,…,w.
 
-Their w-th forward difference vanishes since the perturbation contributes exactly the opposite of the half-turn difference. The Newton expansion therefore ends by degree w−1. Each binomial term binom(t,j) is the sum of the size-j products of the active bits. The error is exactly 2⁻⁽ʷ⁺¹⁾ at each promised point. The executable checks these statements with fractions through w=16.
+Their w-th forward difference vanishes since the perturbation contributes exactly the opposite of the half-turn difference. The Newton expansion therefore ends by degree w−1. Each binomial term binom(t,j) is the sum of the size-j products of the active bits. The error is exactly 2⁻⁽ʷ⁺¹⁾ at each promised point. The exact controls check these statements with fractions through w=16.
 
 ### Two hits with one affine combination
 
@@ -62,10 +62,6 @@ For a scale-one all-positive trit row against a zero row at earlier ID, all inte
 
 These arithmetic tests assume well-formed inputs and an honest evaluator. No evidence binds the encrypted response to registered weights, the masking law or a claimed history. A dishonest evaluator could simply return zero. No public proof, bootstrapping, application security or wall-time claim follows. The useful distinction is where a terminal predicate suffices and where a protected bit must continue to the next gate.
 
-## Reproduce
+## Exact controls
 
-Run with Python 3.10+ and the libsodium dependency of the existing readout helper.
-
-    python3 -B scripts/epoch27/syndropil/dcr_basis.py
-
-For all 1,024 width-five binary pairs the zero test matched the repository's first-max witness. Both signs passed in 1,836 promised phase cases and failed in all 180 sign cases with three hits. The script enumerates the toy output ciphertext distributions including fresh randomizers, checks a nonunit exception and tests 37 signed quotient cases across 9,472 lanes. The toy factors and coins are deliberately public.
+For all 1,024 width-five binary pairs the zero test matched the repository's first-max witness. Both signs passed in 1,836 promised phase cases and failed in all 180 sign cases with three hits. The controls enumerate the toy output ciphertext distributions including fresh randomizers, checks a nonunit exception and tests 37 signed quotient cases across 9,472 lanes. The toy factors and coins are deliberately public.

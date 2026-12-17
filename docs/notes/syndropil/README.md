@@ -197,9 +197,8 @@ used package-specific opt-level 1 and debug 0 for the two changed crates
 over the warm workspace target. The registered-model test needs the
 registered 429,183,456-byte GGUF and a private writable temporary directory.
 
-The scripts under epoch27 remain experiments, fixture generators, reports
-and benchmark drivers. In particular window.rs and fresh_window.rs record
-the historical BSGS workload, fold_fast.py and its helper compare the old
-readout variants, and the dictionary, frequency and DCR scripts are
-research controls. None is a runtime dependency of these native verifiers.
+The scripts under epoch27 remain experiments, fixture generators and
+benchmark drivers. In particular window.rs records the historical BSGS
+workload, and the frequency scripts are research controls. None is a
+runtime dependency of these native verifiers.
 The survey and its deposited source remain unchanged.

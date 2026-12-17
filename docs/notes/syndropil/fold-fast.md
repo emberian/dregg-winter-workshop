@@ -1,13 +1,5 @@
 # Faster public verification of private readouts
 
-Run the [driver](../../../scripts/epoch27/syndropil/fold_fast.py) with
-`python3 -B scripts/epoch27/syndropil/fold_fast.py --large`. It needs
-libsodium, nightly Cargo and the locally cached crates pinned by
-[fold_fast.rs](../../../scripts/epoch27/syndropil/fold_fast.rs) and
-[consumer_bridge.rs](../../../scripts/epoch27/consumer_bridge.rs).
-Without the flag it runs the arithmetic and rejection checks and a small
-eight-decision comparison.
-
 One local verifier can now check the original [trit registration](trit-registration.md)
 and [folded readout](private-readout-fold.md) packets with a shared cache
 of public generator points. The provider and proof formats are unchanged.
@@ -75,23 +67,7 @@ with the same optimized column sum. The warm folded calls took 229.07,
 and 478.71 ms. Generator construction narrows the advantage on first use.
 The readout times exclude the one-time enrollment.
 
-## Using the local verifier
-
-From the script directory, the optional backend can serve both checks
-in one serial session. The caller selects the expected release, verifies
-its enrollment and derives the job context and public inputs as in the
-[driver](../../../scripts/epoch27/syndropil/fold_fast.py).
-
-```python
-with fold_fast.verifier() as sums:
-    registered = trit_registration.enrolled(
-        root, width, raw, scales, effective, link, trits, backend=sums)
-    accepted = registered and private_readout_fold.verify(
-        g.release_id(effective, width), context, effective, public_inputs,
-        labels, packet, backend=sums)
-```
-
-The driver compares generated column and bit sums to libsodium over
+The controls compare generated column and bit sums to libsodium over
 growing and shrinking generator prefixes, including zero and signed
 coefficients. The checks compare batch inversion to individual inverses.
 Both verifier paths accept the same rounded tie decision and reject a

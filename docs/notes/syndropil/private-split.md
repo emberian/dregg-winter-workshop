@@ -2,7 +2,7 @@
 
 **Read public features from any depth. Keep the first write into the public computation as late as possible.** An early write can make every subsequent activation depend on private weights. An auxiliary computation that only reads the trunk and changes the eventual decision can leave the whole trunk publicly replayable. These are different model releases.
 
-[Executable](../../../scripts/epoch27/syndropil/private_split.py) · [64-layer public replay](../trajectory-replay.md) · [Private weight openings](weight-openings.md)
+[64-layer public replay](../trajectory-replay.md) · [Private weight openings](weight-openings.md)
 
 ## A private write inside Bonsai
 
@@ -44,7 +44,7 @@ For |xᵢ| ≤ 511, every |δⱼ| ≤ H = 20,930,560. A public threshold above 2
 
 ### What the experiment establishes
 
-We used one deterministic, untrained sign pair on the [three public 24-draw sequences](../epoch27-teacher-exact.json). The script compares the exact inequalities for **all** candidates against full-vocabulary maximization, checking that every corrected binary64 control score equals its exact rational value. All 504 tests agreed across seven scales. The small enumeration checks 2,025 additional cases including ties, plus the omitted-outsider failure.
+We used one deterministic, untrained sign pair on the [three public 24-draw sequences](../epoch27-teacher-exact.json). The 72-row local capture had SHA-256 `2b0b738282044c501b6a5e9cc6c307af765678e4c5c859724471cf29c594aafb`, and only aggregate results were kept. The comparison checks the exact inequalities for **all** candidates against full-vocabulary maximization, checking that every corrected binary64 control score equals its exact rational value. All 504 tests agreed across seven scales. The small enumeration checks 2,025 additional cases including ties, plus the omitted-outsider failure.
 
 | q | Changed decisions on 72 recorded base prefixes | First changed draw, zero-based, coffee / garden / ice |
 |---:|---:|---|
@@ -71,7 +71,3 @@ A deeper variant can read public quantized features xₗ from many layers into z
 [ZKLoRA §3 and Figure 3](https://arxiv.org/html/2501.13965v1#S3) exchange partial activations and adapter deltas. The authors' [v2 implementation contract](https://github.com/bageldotcom/zkLoRA#zklora-efficient-zero-knowledge-proofs-for-lora-verification) pins the adapter manifest and checks the quantized delta for the exchanged values. That can suit a verifier allowed to see the delta. Here even a single exposed internal delta gives the verifier information beyond the winning ID. Neither interface makes a plaintext prover blind to the model or prompt. Outputs themselves can reveal information across queries. We make no adaptive privacy or physical execution claim.
 
 The outsider reduction certifies greedy IDs. A probability law also needs normalization over all untouched scores and specified sampling arithmetic. In this variant public replay can supply untouched mass under an additive exact rule. A different sampler, hidden reasoning tokens or a claim about the provider's actual trace needs its own relation. A useful next test is to train the read-only branch against an in-trunk adapter at the same parameter budget. Measure task loss, top-33 coverage on adapted prefixes, and an actual proof including repeated weight binding.
-
-### Reproduction
-
-Run `python3 -B scripts/epoch27/syndropil/private_split.py` for the shape counts and small controls. For the real comparison add `--capture PATH` using the [refine_head capture instructions](../cox-decision.md#reproduction). The 72-row local capture had SHA-256 `2b0b738282044c501b6a5e9cc6c307af765678e4c5c859724471cf29c594aafb`. The script emits aggregate results only.

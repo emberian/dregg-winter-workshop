@@ -1,6 +1,6 @@
 # Certifying a draw and bounding its law
 
-16 December 2026 · [Arithmetic control](../../../scripts/epoch27/syndropil/sampling.py) · [Trajectory budget](../global-minimum.md)
+16 December 2026 · [Trajectory budget](../global-minimum.md)
 
 A single trajectory can certify **the exact draw for the assigned random tape**. A local logit bound can also certify the conditional probability vector at that history to tolerance. A whole-law guarantee requires another argument. For the synthetic machine below we can give one from a uniform cap on rounding, without traversing the tree.
 
@@ -44,11 +44,11 @@ This cap applies to any fixed common ID sequence. At f = 12, T = 256, summing D�
 
 At a common history with local TV d, a maximal coupling disagrees with probability d. Fresh shared continuous Gumbels disagree with probability at most 2d/(1+d) by [Angel and Spinka](https://arxiv.org/pdf/1903.00632#page=6). Both constructions can be applied causally, with fresh randomness based only on the shared past until divergence. For uniform bounds dₜ, multiply the corresponding lower bounds on conditional agreement. An arbitrary coupling preserving one-time marginals may change the transition law. Fair bits copied versus flipped at the second step have identical marginals and disjoint path supports. Even a causal coupling with correct conditionals need not agree with the registered map from tape to result.
 
-For example, start uniform over V ordered IDs and move the last atom to the first. TV is 1/V, yet shared inverse-CDF sampling disagrees on (V−1)/V of the tape. At V = 16 the script checks 15 of 16 cells change. If inverse CDF is already required, use the registered rule directly. For an assigned midpoint u and proposed winning interval [a,b), a TV budget ρ between candidate and reference suffices when a+ρ ≤ u < b−ρ. A sharper KL(q ‖ p) test takes a < u < b and demands a budget strictly below both binary divergences kl(a ‖ u), kl(b ‖ u) by data processing and monotonicity in the second argument. Omit fixed endpoints 0 or 1 only when the corresponding reference endpoint is structurally fixed. [Hyperion](https://aclanthology.org/2026.acl-long.644/) studies encrypted inverse-transform sampling. An approximate encrypted comparison needs its own error accounting and integrity check.
+For example, start uniform over V ordered IDs and move the last atom to the first. TV is 1/V, yet shared inverse-CDF sampling disagrees on (V−1)/V of the tape. At V = 16 the control checks 15 of 16 cells change. If inverse CDF is already required, use the registered rule directly. For an assigned midpoint u and proposed winning interval [a,b), a TV budget ρ between candidate and reference suffices when a+ρ ≤ u < b−ρ. A sharper KL(q ‖ p) test takes a < u < b and demands a budget strictly below both binary divergences kl(a ‖ u), kl(b ‖ u) by data processing and monotonicity in the second argument. Omit fixed endpoints 0 or 1 only when the corresponding reference endpoint is structurally fixed. [Hyperion](https://aclanthology.org/2026.acl-long.644/) studies encrypted inverse-transform sampling. An approximate encrypted comparison needs its own error accounting and integrity check.
 
 ## One carried trajectory
 
-Run `python3 -B scripts/epoch27/syndropil/sampling.py` from the root. Width 128, 64 fixed signed Walsh/GroupSort layers **per draw**, 64 draws. Rotate by the previous ID and read the first 16 coordinates. The reference carries exact dyadic numerators through denominator 2⁴⁰⁹⁶. The integer proposal checks parity, inequalities and cumulative rounding charge. At step t with A cumulative odd pairs and integer score gap h in units 1/(2ᶠ T S), the test is h² > S² · 64t · A.
+The control uses width 128, 64 fixed signed Walsh/GroupSort layers **per draw**, 64 draws. Rotate by the previous ID and read the first 16 coordinates. The reference carries exact dyadic numerators through denominator 2⁴⁰⁹⁶. The integer proposal checks parity, inequalities and cumulative rounding charge. At step t with A cumulative odd pairs and integer score gap h in units 1/(2ᶠ T S), the test is h² > S² · 64t · A.
 
 | Fractional bits | Matching IDs | Certified positions | Certified uninterrupted prefix |
 |---:|---:|---:|---:|
@@ -60,7 +60,7 @@ Run `python3 -B scripts/epoch27/syndropil/sampling.py` from the root. Width 128,
 | 14 | 64 | 64 | 64 |
 | 16 | 64 | 64 | 64 |
 
-On abstention the script supplies the exact token, carrying forward the approximate state and **all** accumulated error. This is one synthetic fixture. The table generator encloses each Decimal logarithm by adjacent representable values and checks the rounding cells. The reproducible pseudo-random tape tests arithmetic only. The script computes both paths and checks all bounds, with no cryptographic proof or trained-model result.
+On abstention the control supplies the exact token, carrying forward the approximate state and **all** accumulated error. This is one synthetic fixture. The table generator encloses each Decimal logarithm by adjacent representable values and checks the rounding cells. The reproducible pseudo-random tape tests arithmetic only. The control computes both paths and checks all bounds, with no cryptographic proof or trained-model result.
 
 ## What to bind and pay for
 

@@ -2,7 +2,7 @@
 
 A low-rank exchange can move the entire error into a deciding head with **zero observed energy transfer**. A sound substitute is to weight earlier errors by how strongly the registered exchanges can transmit them. In a synthetic 32-head control this certifies 44 of 64 decisions at a precision where the global bound certifies none.
 
-[Integer control](../../../scripts/epoch27/syndropil/head_flux.py) · [Scalar bound](../global-minimum.md) · [Private circuit costs](../lossless-proof.md)
+[Scalar bound](../global-minimum.md) · [Private circuit costs](../lossless-proof.md)
 
 ## A rank-one counterexample
 
@@ -50,7 +50,7 @@ The difference matrix on the ports has nonnegative diagonal and determinant at l
 
 ## Exact arithmetic control
 
-Run `python3 -B scripts/epoch27/syndropil/head_flux.py` from the repository root. For each of 64 seeded inputs, 32 eight-coordinate heads undergo eight segments of eight layers. A layer applies signed permutations, two normalized four-point Walsh transforms per head and absolute values. After each nonfinal segment, each of four readout heads rotates its first coordinate with that of a fresh other head using (c,s) = (399,40)/401. The update has rank eight on 256 coordinates. Largest first coordinate among the four readout heads wins, ties by lower ID.
+For each of 64 seeded inputs, 32 eight-coordinate heads undergo eight segments of eight layers. A layer applies signed permutations, two normalized four-point Walsh transforms per head and absolute values. After each nonfinal segment, each of four readout heads rotates its first coordinate with that of a fresh other head using (c,s) = (399,40)/401. The update has rank eight on 256 coordinates. Largest first coordinate among the four readout heads wins, ties by lower ID.
 
 The oracle retains rational values. The candidate rounds magnitudes up to multiples of 2⁻ᵇ on readout heads and four times that spacing elsewhere. Exchanges are exact. Each comparison checks the actual error against every bound by integer cross multiplication. The last column rounds the backward weights up to multiples of 1/256.
 
@@ -68,4 +68,4 @@ The favorable schedule keeps later noise in each departing head away from the re
 
 The fast path can emit 256 private segment charges. A streaming checker can accumulate three budgets given a claimed winner and registered weights. Checking charges requires the bound segment endpoints and exchanges. Reusing bypass squares needs 9 × 256 boundary squares plus 7 × 8 changed port squares, versus 512 endpoint squares globally. Both need the 16,384 local pairs of sign inequalities and all intervening linear wiring. The metric checks can be amortized at model registration. The relation requires one pass through the candidate network, with no reference pass. A clear streaming implementation can keep two 256-coordinate buffers. Retaining one candidate scalar per gate would take 32 KiB at 16 bits before any additional ports, proof data or range witnesses. Width and absence of wrap must be proved separately.
 
-The script sees all values and uses no challenges. A hidden version needs binding of model, metric checks, request, prior state, candidate wires, charges and comparisons before any randomized checks, with only authorized outputs disclosed. A provider holding the clear input still learns it. Proof bytes, rounds and private wall time are unknown. The next useful comparison is a matched direct gate circuit, since local inequalities alone can already cost more than computing the exact absolute value.
+The control sees all values and uses no challenges. A hidden version needs binding of model, metric checks, request, prior state, candidate wires, charges and comparisons before any randomized checks, with only authorized outputs disclosed. A provider holding the clear input still learns it. Proof bytes, rounds and private wall time are unknown. The next useful comparison is a matched direct gate circuit, since local inequalities alone can already cost more than computing the exact absolute value.

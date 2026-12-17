@@ -2,7 +2,7 @@
 
 **Try eight decisions per block, with two independently owned buffers and a fresh challenge per sealed block.** On the [64-draw Radeon run](../epoch27-vulkan-replay.json) this gives a worker about **793 ms** between blocks. This is a target. We have no measured private 27B prover. The two buffers buy overlap while the slower stage determines sustained throughput. A single challenge at the end of the answer changes the storage plan entirely.
 
-[Deterministic schedule](../../../scripts/epoch27/syndropil/schedule.py) · [GPU recorder](../../../scripts/epoch27/vulkan_receipt.cpp) · [Exact CPU replay](../trajectory-replay.md) · [Seam failure](../trajectory.md)
+[Exact CPU replay](../trajectory-replay.md) · [Seam failure](../trajectory.md)
 
 ## What runs concurrently
 
@@ -14,7 +14,7 @@ The provider generating clear outputs knows the private release and sees the req
 
 ## Capacity and delay
 
-The [native reference](../whole-bonsai.md) generated 64 IDs in 6,419.763 ms including 174.894 ms through the first decision. The program spreads the remaining time evenly over 63 decodes, 99.125 ms each. It adds no capture, transfer or proof work to generation. These are warm medians from two trials. The native batched GPU checker changed honest decisions on other prompts. Its timing cannot stand in for an exact verifier.
+The [native reference](../whole-bonsai.md) generated 64 IDs in 6,419.763 ms including 174.894 ms through the first decision. The simulation spreads the remaining time evenly over 63 decodes, 99.125 ms each. It adds no capture, transfer or proof work to generation. These are warm medians from two trials. The native batched GPU checker changed honest decisions on other prompts. Its timing cannot stand in for an exact verifier.
 
 Let G be T decode times, R the nonblocking delay from sealing to challenge delivery, P one serial worker's post-challenge service and V an independent verifier's serial service. For K reserved slots, the deterministic steady interval after prefill is
 
@@ -60,12 +60,6 @@ The three columns below price alternative payloads in MiB. Each reservation cove
 
 A whole-answer challenge with no spill or regeneration **deadlocks** the two-slot T=8 plan. Block three cannot start before block one retires, but block one needs a challenge that requires block eight. Either seal and challenge blocks independently with linkage and a composed soundness budget, or archive enough to reopen the whole request. A digest alone cannot reconstruct challenge-dependent folds. Exact replay from a retained input and registered deterministic evaluator can substitute additional computation for storage.
 
-## Run and discriminate
+## Controls and the next experiment
 
-```sh
-python3 -B scripts/epoch27/syndropil/schedule.py
-python3 -B scripts/epoch27/syndropil/schedule.py --slots 64
-python3 -B scripts/epoch27/syndropil/schedule.py --width 8 --shared
-```
-
-Use `--width` with `--proof-ms`, `--delay-ms` and `--verify-ms` for a measured block. The program checks equal-rate, overloaded, delayed and shared-resource controls, then compares the capacity formula with simulated acceptance times across 384 parameter combinations. The next discriminating experiment is to time one exact arithmetic contract alone and under joint load. Record seal, challenge, proof, acceptance, queue occupancy, blocked time, peak bytes and final drain per block. Reject a crossed predecessor even if its tokens match. Compare two and six slots at equal service, then run long enough to saturate both. If the worker grows slower under load, use the concurrent service times in the budget.
+The schedule simulation checks equal-rate, overloaded, delayed and shared-resource controls, then compares the capacity formula with simulated acceptance times across 384 parameter combinations. The next discriminating experiment is to time one exact arithmetic contract alone and under joint load. Record seal, challenge, proof, acceptance, queue occupancy, blocked time, peak bytes and final drain per block. Reject a crossed predecessor even if its tokens match. Compare two and six slots at equal service, then run long enough to saturate both. If the worker grows slower under load, use the concurrent service times in the budget.

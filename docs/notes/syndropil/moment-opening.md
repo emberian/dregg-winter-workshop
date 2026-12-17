@@ -1,7 +1,6 @@
 # Opening a committed frequency signal
 
-[Run the check](../../../scripts/epoch27/syndropil/moment_opening.py) with
-`python3 -B scripts/epoch27/syndropil/moment_opening.py`. It uses the
+The check uses the
 [measured cache experiment](frequency-live.md), the [sparse decoder](../trajectory-locator.md)
 and the [logarithmic opening](log-opening.md). It assumes an independent
 party has already fixed a commitment to 1,024 canonical M31 values in a

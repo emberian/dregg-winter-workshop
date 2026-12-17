@@ -8,17 +8,6 @@ bytes** of buyer arrays and leaves 30 calls. All-local takes 7,634,563,072
 bytes in this layout. A one-second network budget leaves no time for
 computation if fully spent.
 
-[Run the optimizer](../../../scripts/epoch27/syndropil/public_placement.py)
-from the repository root with Python 3.10 or later.
-
-```sh
-p=scripts/epoch27/syndropil/public_placement.py
-python3 -B "$p" --check --stock 9 --budget-mib 2048
-python3 -B "$p" --stock 9 --csv
-python3 -B "$p" --stock 9 --rtt-ms 1 --up-mbps 20 --down-mbps 500
-python3 -B "$p" --batches 70 --budget-mib 4096 --target-s 64
-```
-
 ## A placement depends on the link
 
 Each row here prices one target row with nine stocked positions, zero prior
@@ -38,7 +27,7 @@ number of calls. For the 6 GiB row the same placement meets one second up to
 23.262 ms RTT at 100/100, or down to 79.24 Mbps symmetric at 20 ms. For the
 2 GiB first row, even zero RTT costs 1.693 s and infinite bandwidth leaves
 3.8 s. A null threshold means impossible with that fixed placement, or
-unneeded when all local. Rerun to optimize for a different link.
+unneeded when all local. A different link needs its own optimization.
 
 For each of the [256 fused projections](../trajectory-precision.csv), keep
 or delegate the entire matrix. After each choice discard any point with
@@ -54,7 +43,7 @@ transport overhead or WAN measurements enter these times.
 
 ## Budget before selecting a matrix
 
-* The [checkpoint](../../../scripts/epoch27/bonsai_catgrad/check.py) needs a
+* The checkpoint needs a
   local 278,118,400-byte PTQ embedding, [328,775,680-byte packed untied
   head](fast-head.md), and 104,953,856 bytes of other FP32 weights.
   Each decision row costs 1,271,398,400 head multiply-adds, including
@@ -63,12 +52,12 @@ transport overhead or WAN measurements enter these times.
 * Reserve 603,979,776 bytes for [ChunkBuf](../../../hfhss/crates/bonsai-model/src/layer_rns.rs)
   base and residual, 25,313,280 for eight buffered steps and decays,
   5,898,240 for convolution tails and 131,072 per cached position for
-  both FP32 KV arrays. Include prior positions via `--past`. Reserving
+  both FP32 KV arrays. Include prior positions. Reserving
   capacity for all input rows and all stock concurrently is conservative.
 * A local k × n [packed matrix](../../../scripts/epoch27/kernel.rs) takes
   33kn/128 + 4n bytes. A remote one takes 4n for local scales, 16(k+n)
-  for four private probes and images, and 32 + 4n per [single-use
-  packet](../../../scripts/epoch27/buyer.rs). At 325 stocked rows both mixer
+  for four private probes and images, and 32 + 4n per single-use
+  packet. At 325 stocked rows both mixer
   input shapes are cheaper to keep. Gate/up crosses at 326, mixer output
   at 387, down at 1,103. Stream smaller inventories to trade storage for
   refills. Reusing a mask exposes input differences.
@@ -84,7 +73,7 @@ transport overhead or WAN measurements enter these times.
 * These are proposed resident array budgets with a single copy per scale.
   The measured driver keeps the original model for audits. Real allocations
   add scratch, metadata, tokenizer, rotations, activations, logits, rollback
-  and any drafter. Use `--extra-mib` to reserve space. Neither peak process
+  and any drafter. Neither peak process
   memory nor a working reduced-memory client follows from these numbers.
 
 ## What batching can remove

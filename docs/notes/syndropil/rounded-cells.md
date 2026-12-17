@@ -2,7 +2,7 @@
 
 [Integer checker](../../../scripts/epoch27/syndropil/rounded_cells.py) · [Head bounds and selection theorem](../band-head.md) · [Trunk bounds](scale-absorption.md) · [Hidden integer consumer](consumer-bridge.md)
 
-Two midpoint calculations and at most two integer quotients per draw give the exact private score band of the [portable head](../../../scripts/epoch27/band_head.rs). Each row then needs one 56-bit gap. There is one extra gap for the winner. This supplies an integer predicate for a hiding argument. The executable reads the witnesses in the clear and runs differential tests. It creates no proof or public score transcript.
+Two midpoint calculations and at most two integer quotients per draw give the exact private score band of the portable head. Each row then needs one 56-bit gap. There is one extra gap for the winner. This supplies an integer predicate for a hiding argument. The executable reads the witnesses in the clear and runs differential tests. It creates no proof or public score transcript.
 
 ## Inverting the two final roundings
 

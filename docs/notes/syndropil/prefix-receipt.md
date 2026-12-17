@@ -6,7 +6,7 @@ This is the 128-sign equilibrium adapter, a modification of the public model. It
 
 ## What ran
 
-[Executable](../../../scripts/epoch27/syndropil/prefix_receipt.py) · [Numerical argument](observable-budget.md) · [Earlier slab receipt](adapter-proof.md)
+[Numerical argument](observable-budget.md) · [Earlier slab receipt](adapter-proof.md)
 
 One Mac run used the two independent pairs of 41,216-byte generation and verifier feature archives, with the verifier files checked against their recorded SHA-256 pins. All 128 decisions matched. The prover and verifier independently constructed the allowed cases. Each timing is the median of nine trials after one warm-up. It includes the public search, excludes the model replay, and uses a fresh job nonce per trial.
 
@@ -17,7 +17,7 @@ One Mac run used the two independent pairs of 41,216-byte generation and verifie
 | v1 with refinement | 8, 9, 11 | 192 B | — | — | 100% |
 | v2 with refinement | 13, 14, 15 | 192 B | — | — | 1,835,008/1,843,557 |
 
-The denominator counts **all sign assignments producing that fixed answer under the finite solver**, including its refusal rule. It comes from an independent [decision diagram calculation](../../../scripts/epoch27/syndropil/observable_budget.py). It is unrelated to the fraction of future prompts that would be certifiable. The last two rows were exercised on additional enrolled releases for which the 128-byte method returns no proof. A fixed public policy chooses the refinement regime. Selecting between them based on a secret could reveal information.
+The denominator counts **all sign assignments producing that fixed answer under the finite solver**, including its refusal rule. It comes from an independent decision diagram calculation. It is unrelated to the fraction of future prompts that would be certifiable. The last two rows were exercised on additional enrolled releases for which the 128-byte method returns no proof. A fixed public policy chooses the refinement regime. Selecting between them based on a secret could reveal information.
 
 These are per-answer proof bytes. The 256-byte answer, a 32-byte job nonce, an authenticated model identifier, public reconstruction, and registration are separate. One-time enrollment sends 4,096 bytes of commitments plus 16,384 bytes of bit proofs. Its check took 27–28 ms. Each verifier can cache the checked commitments. The registration and arithmetic differ from the 213 kB slab demonstration, which had a salted hash registration and checked residual witnesses. A direct speed ratio would conflate those changes. The earlier full public replay alone took about 15 seconds.
 
@@ -37,18 +37,7 @@ Bit i contributes 2ⁱ for a positive sign. Under binding, knowledge of a discre
 
 The prover forms a Schnorr OR proof across the public list. For each case the verifier reconstructs the announcement zH − cY. The challenges must sum to a hash over all announcements, all points and a context binding the job, registration, model, prompt, complete feature digest, ordered answer, policy and prefixes. The verifier receives two scalars per branch. It learns the public predicate and acceptance, which already constrain the sign vector. This experiment does not establish adaptive zero knowledge, computational soundness under composition, or side-channel privacy. Python branches on private data. A refusal can distinguish otherwise equivalent releases. The test binds a **new** registration and cannot be applied retroactively to the earlier hash pin.
 
-## Reproduce
-
-Run from the workshop with Python 3.10+ and libsodium. The default uses the numerical subset, with its own statement domain. Full mode takes independent files from the [generation and public replay](bonsai-engine.md) runs. A real verifier must produce its own features from the pinned trunk and claimed tokens.
-
-```sh
-python3 -B scripts/epoch27/syndropil/observable_budget.py
-python3 -B scripts/epoch27/syndropil/prefix_receipt.py
-python3 -B scripts/epoch27/syndropil/prefix_receipt.py --features \
-  "$producer1" "$buyer1" "$producer2" "$buyer2"
-```
-
-The tests cover both branches with separate registrations, an answer-compatible release requiring refinement, a release outside the cover, altered job, answer order and final ID, changed feature digest, bad registration, scalar encoding, framing and cross-policy substitution.
+The prototype ran on the numerical subset, with its own statement domain, and on independent files from the [generation and public replay](bonsai-engine.md) runs. A real verifier must produce its own features from the pinned trunk and claimed tokens. The tests covered both branches with separate registrations, an answer-compatible release requiring refinement, a release outside the cover, altered job, answer order and final ID, changed feature digest, bad registration, scalar encoding, framing and cross-policy substitution.
 
 ## Checking the numerical implication
 
@@ -62,7 +51,7 @@ lower winner exceeds every upper rival by more than four. This lemma
 does not require assuming that an exact rational equilibrium exists.
 The separate `winner15` gives agreement with such a solution if supplied.
 
-[The premise check](../../../scripts/epoch27/syndropil/check_prefix_tubes.py)
+The premise check
 expands the compact caps into full enclosures and checks all 128 coordinates
 and 15 updates for all six public cases, including the last-to-first edge.
 Of 384 case-by-draw checks, 379 have four ticks of clearance plus a strict
@@ -72,14 +61,13 @@ They are not a source-level proof of either implementation or its registration.
 
 ```sh
 (cd hfhss/lean && LEAN_NUM_THREADS=2 lake build Hfhss.FiniteReranker)
-python3 -B scripts/epoch27/syndropil/check_prefix_tubes.py
 ```
 
 ## From archived features to live replay
 
 An independent review identified a limitation of the first experiment.
 It selected a registration after the feature archives already existed.
-The [live harness](../../../scripts/epoch27/syndropil/prefix_live.py)
+The live harness
 now builds the release and freezes its pin in the verifier before running
 the serial generator. The verifier checks the 27B model digest, starts a
 separate public replay process and passes it only the 64 chosen token IDs.
@@ -121,19 +109,11 @@ issued four 128-byte proofs. The uncapped version would cost 192, 256,
 Only v5 and v6 were reserved for subsequent testing. They use the same
 prompt. Every seed is reproducible and every sign vector is untrained.
 
-### Reproduction
-
-Use the [portable engine](bonsai-engine.md#reproduction), Python 3.11+
-and libsodium. The second command sets public subdivision depth two and
-retains at most two cases. The diagnostic records also compare the
-uncapped and initial policies. These comparisons stay in the local
-experimental log.
-
-```sh
-export SWARM_MEM_MAX=21G RAYON_NUM_THREADS=6
-swarm-build taskset -c 0-5 python3 -B scripts/epoch27/syndropil/prefix_live.py "$engine" "$model" 1 2 3 4
-swarm-build taskset -c 0-5 python3 -B scripts/epoch27/syndropil/prefix_live.py "$engine" "$model" 3 4 5 6 --depth 2 --cap 2
-```
+The live runs used the [portable engine](bonsai-engine.md#reproduction)
+on six logical CPUs. Seeds 1 through 4 ran under the initial policy and
+seeds 3 through 6 under public subdivision depth two, retaining at most
+two cases. The diagnostic records also compare the uncapped and initial
+policies. These comparisons stay in the local experimental log.
 
 ## Held-out results
 

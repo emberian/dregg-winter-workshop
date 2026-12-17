@@ -1,6 +1,6 @@
 # Private column scales in the portable 27B trunk
 
-[Arithmetic check](../../../scripts/epoch27/scale_absorption.rs) · [Scale cache](first-use.md) · [Head construction](../band-head.md) · [Epoch driver](../epoch27.md)
+[Scale cache](first-use.md) · [Head construction](../band-head.md) · [Epoch driver](../epoch27.md)
 
 For this public checkpoint, **one private bit per column suffices to choose the denominator** of an exact integer operator. The coefficient stays private too. Use a fixed column order and bind the choice and the coefficient to the registered model. A single denominator across the whole trunk would overflow a centered [dsig field](../../../dsig-v2/crates/dsig-field/src/lib.rs) element on real inputs.
 
@@ -10,7 +10,7 @@ This answers a representation question. The experiment is a clear local computat
 
 For each column let `W` denote [the existing ColMaxNorm7 integers](../../../scripts/epoch27/weights.rs), with signed trits already multiplied by the rounded group factors. Let `a` be the FP32 result of dividing the restored FP16 maximum by 127. For a ten-bit input, `d = x·W` and `|xᵢ| ≤ 511`. Write `a = u·2^f`. The integer operator `W′ = uW` gives `v = x·W′ = du`. It can be checked in factored form without expanding a wider matrix.
 
-The checker replays all 3,899,392 pinned scales, compares them against the expanded GGUF and sums the absolute integer weights in each column. In the table, b is the smallest common denominator exponent per shape and D is the largest per-column bound `511‖W‖₁`. The last column counts scales whose own reduced denominator exceeds 2³⁹.
+The arithmetic check replays all 3,899,392 pinned scales, compares them against the expanded GGUF and sums the absolute integer weights in each column. In the table, b is the smallest common denominator exponent per shape and D is the largest per-column bound `511‖W‖₁`. The last column counts scales whose own reduced denominator exceeds 2³⁹.
 
 | Input × output | Matrices | b | D | Above 39 |
 |---|---:|---:|---:|---:|
@@ -35,23 +35,10 @@ The checker replays all 3,899,392 pinned scales, compares them against the expan
         +1                           otherwise
     y = RN32(RN64(v m + r u) · 2^(e+f))
 
-This is round-to-nearest ties-to-even for both signs since binary64 spacing in the upper interval is two. Scaling by these powers of two is exact in binary64. The second integer product fits signed i128. A field proof needs limbs or equivalent bounded arithmetic there. Retain d and u privately for the correction, or prove a range where it vanishes. An opening of v alone does not certify the correction. The checker exercises both tie directions and signs synthetically.
+This is round-to-nearest ties-to-even for both signs since binary64 spacing in the upper interval is two. Scaling by these powers of two is exact in binary64. The second integer product fits signed i128. A field proof needs limbs or equivalent bounded arithmetic there. Retain d and u privately for the correction, or prove a range where it vanishes. An opening of v alone does not certify the correction. The arithmetic check exercises both tie directions and signs synthetically.
 
 ## Whole-model check and transport boundary
 
 The fixed France workload traversed 1,280 projections on nine positions, including the recurrent flush. All three representations reproduced all 35,094,528 output bit patterns from the original local formula on the same integer dots. The largest |d| was 81,757,823, so no first-round correction fired on this trajectory. With b = 47, **239 actual values** fell outside the centered field interval and the largest magnitude was 9,293,796,533,747,712,000, beyond signed i64. The selected IDs were `[11751, 13, 248046, 198, 248045]`, with the [stock digest](../epoch27.md) `71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691`. This compares the rescaling locally and the final digest against the existing reference. It does not independently recompute every driver dot.
 
-[Epoch queries](../../../scripts/epoch27/epoch.rs) accept signed i16 inputs and use [Everyday80](../../../hfhss/crates/dark-pouw/src/stream_reinspire.rs) with q = 288,230,373,735,792,641. All 256 original matrices derived Δ = 2²⁶ and a maximum absolute message of 2,147,483,628. Even the 24-bit version exceeds that window in **every** column’s worst-case bound. The encrypted response is a residue with a message spacing and a noise budget. The p61 signed bound above cannot replace those checks. Scaling W also changes the supported i8 coefficients, column norms, compilation, masks and decryption failure analysis. Preserving that transport calls for the original dot followed by a separate private rescaling step. No encrypted rescaling or hidden proof was run.
-
-## Reproduce
-
-Use the authenticated public GGUF and driver index from [first use](first-use.md), the same epoch driver and release libraries, and an AVX-512BW host. Copy `scale_absorption.rs`, `first_use.rs`, `weights.rs`, `tiled.rs`, `kernel.rs`, `scan_fast.rs` and `io.rs` into a fresh directory. Run inside `SWARM_MEM_MAX=10G RAYON_NUM_THREADS=4 swarm-build taskset -c 0-4 bash`. The hash suffix below is specific to that build.
-
-```sh
-lib="$E/target/release"
-rustc +1.99.1 --edition=2021 -C opt-level=3 -C target-cpu=native -C overflow-checks=yes \
-  -L dependency="$lib/deps" --extern dark_pouw="$lib/libdark_pouw.rlib" \
-  --extern bonsai_model="$lib/libbonsai_model.rlib" \
-  --extern sha2="$lib/deps/libsha2-0e810b469b3a029d.rlib" scale_absorption.rs
-"$E/driver" "$model" france 5 ./scale_absorption "$E/index" "$cache"
-```
+Epoch queries accept signed i16 inputs and use [Everyday80](../../../hfhss/crates/dark-pouw/src/stream_reinspire.rs) with q = 288,230,373,735,792,641. All 256 original matrices derived Δ = 2²⁶ and a maximum absolute message of 2,147,483,628. Even the 24-bit version exceeds that window in **every** column’s worst-case bound. The encrypted response is a residue with a message spacing and a noise budget. The p61 signed bound above cannot replace those checks. Scaling W also changes the supported i8 coefficients, column norms, compilation, masks and decryption failure analysis. Preserving that transport calls for the original dot followed by a separate private rescaling step. No encrypted rescaling or hidden proof was run.

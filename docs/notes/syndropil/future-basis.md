@@ -2,7 +2,7 @@
 
 **Yes, if the directions are known today.** The coefficients that mix them can depend on earlier private nonlinear results. In one exact 64-layer control the buyer sends 191 masked rows in one batch, then reconstructs all 4,096 projected rows. In the recorded 64-position Bonsai trajectory, even picking the best input basis *after* seeing the entire trajectory saves at most **0.08621%** of dense worker multiply-adds. At 255 of the 256 matrices each next input lies outside the span of every previous input in that window.
 
-[Reproduce with Python and NumPy](../../../scripts/epoch27/syndropil/future_basis.py) · [Semisymbolic solver](semisymbolic.md) · [Measured integer ranks](../trajectory-precision.md)
+[Semisymbolic solver](semisymbolic.md) · [Measured integer ranks](../trajectory-precision.md)
 
 ## The object to ask for
 
@@ -25,7 +25,7 @@ Use 64 independent positions, width 64, 64 public dense ternary matrices and the
 
 Thus the provider can evaluate two directions for the first matrix and three for each remaining matrix immediately. The client computes the 64 dependent steps on the returned rows in order. Last-layer decisions are first argmax on canonical residues. This is a finite-field arithmetic control, with no language model or training claim.
 
-For each direction matrix B the buyer prepares a fresh uniform pad A and its product AW locally. It sends B+A. Before subtracting AW it checks the returned R against nine independent private uniform probe columns H via RH = (B+A)(WH), including canonical shapes and field ranges. This uses public weights with no dealer. Pin each W, orientation, field, row count and matrix index when preparing. Bind a fixed single-use request and response schedule. The worker and its operator see the public weights, fixed sizes and uniform uploads. The buyer learns all products and keeps the nonlinear decisions local. There is no acceptance feedback before binding all replies. In the ideal field model a fixed wrong reply independent of the probes passes with probability at most 65,521⁻⁹ < 2⁻¹²⁸. Fresh pads and protected probes matter. The [lifetime caveats](probe-lifetime.md) apply. The script tests seeded arithmetic in one process. It supplies no transport or durable slot management.
+For each direction matrix B the buyer prepares a fresh uniform pad A and its product AW locally. It sends B+A. Before subtracting AW it checks the returned R against nine independent private uniform probe columns H via RH = (B+A)(WH), including canonical shapes and field ranges. This uses public weights with no dealer. Pin each W, orientation, field, row count and matrix index when preparing. Bind a fixed single-use request and response schedule. The worker and its operator see the public weights, fixed sizes and uniform uploads. The buyer learns all products and keeps the nonlinear decisions local. There is no acceptance feedback before binding all replies. In the ideal field model a fixed wrong reply independent of the probes passes with probability at most 65,521⁻⁹ < 2⁻¹²⁸. Fresh pads and protected probes matter. The [lifetime caveats](probe-lifetime.md) apply. The control tests seeded arithmetic in one process. It supplies no transport or durable slot management.
 
 Every one of 262,144 intermediate output coordinates matched direct execution. Three unit edits and three noncanonical edits were rejected. Dropping the quadratic direction locally at layer 32 after verification changed 62 of 64 terminal IDs. The check authenticates the returned products to a trusted buyer. It cannot check the buyer's own decoder or supply a public proof.
 
@@ -66,7 +66,3 @@ Project columns onto the quotient by the columns of F. The prediction vanishes t
 The [shape accounting](public-placement.md) charges rkn dense multiply-adds and 4r(k+n) bytes per matrix for r masked rows, excluding headers, setup, unmasking and local reconstruction. Preparing fresh product masks locally adds the same dense count again. One literal per-ID cache of 32-bit predicted projection outputs for all 248,320 IDs at all matrices takes 3,873,188,085,760 bytes. A compressed predictor would need an independent cost and residual-rank measurement. A hit-dependent message count can reveal private repetition, so pad to a public bound. The hindsight workloads do not imply that these ranks, rows or ID classes can safely be selected in advance.
 
 **The next distinguishing measurement** is the rank of actual X−FC for a fixed, independently priced predictor, followed by the rank added to its proposed advance basis by the residual rows. The latter is zero exactly when the proposed directions suffice. For this trace any eight-feature predictor already leaves at least 56 directions per full-rank matrix. To save substantially more products one needs a different source of cheaply available directions, an output quotient, or a more restricted future set.
-
-Run from the repository root.
-
-    python3 -B scripts/epoch27/syndropil/future_basis.py

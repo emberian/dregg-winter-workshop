@@ -1,7 +1,7 @@
 # What survives a secret change of coordinates?
 
 **Use signed permutations to compile equivalent programs.** The
-[integer experiment](../../../scripts/epoch27/syndropil/basis_change.py)
+integer experiment
 finds over 2¹⁵⁵⁰⁸ equivalent wirings of one 64-layer program and gives
 them a common normal form. A provider with any one wiring can evaluate
 the same function on arbitrary starts. Even a fresh uniformly random
@@ -82,7 +82,7 @@ and draws. No transformed 27B execution is claimed here.
 
 ## A normal form for the integer feedback machine
 
-Run `python3 -B scripts/epoch27/syndropil/basis_change.py`. It imports
+The experiment builds on
 the [original fixture](../../../scripts/epoch27/lossless_signal.py).
 Each four-vector z of signed inputs maps to |Hz/2| for even total
 and |z| otherwise, with H the four-point Walsh matrix.
@@ -96,7 +96,7 @@ necessary and sufficient condition is
 Indeed each pair eᵢ + eⱼ has even sum. The absolute row sum on that
 pair determines whether the corresponding two ±1 coefficients agree.
 All pairs therefore fix each row up to overall sign. Conversely the
-outer absolute value removes D′. The script tests this matrix condition
+outer absolute value removes D′. The experiment tests this matrix condition
 on all 384 candidates and independently checks the kernel on the
 81 ternary inputs. Exactly **16** changes qualify. For example, flipping
 only the first input takes (1,1,1,1) from output (2,0,0,0) to (1,1,1,1).

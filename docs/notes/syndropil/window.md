@@ -1,6 +1,6 @@
 # A bounded buyer window for the public 27B trunk
 
-[Run data](window-run.txt) · [Owning client](../../../hfhss/crates/dark-pouw/src/stream_reinspire/window_client.rs) · [Buyer](../../../scripts/epoch27/window.rs) · [Trusted refresh](../../../scripts/epoch27/fresh_window.rs) · [Prior resident design](../epoch27-bootstrap.md) · [Further estimates](window-next.md)
+[Run data](window-run.txt) · [Owning client](../../../hfhss/crates/dark-pouw/src/stream_reinspire/window_client.rs) · [Buyer](../../../scripts/epoch27/window.rs) · [Prior resident design](../epoch27-bootstrap.md) · [Further estimates](window-next.md)
 
 The fresh single-worker encrypted trial matched every one of 1,280 calls and all 35,094,528 rescaled outputs across 256 matrices. The activation and logit transcript matched the separately executed clear reference. Five input rows and four further positions produced five greedy decisions. This [public prompt workload](../whole-bonsai.md#common-workload) uses the standard 64 layers with portable ColMaxNorm7, ten-bit activations and ChunkBuf width eight. It tests the encrypted linear operations with client-side nonlinearities. No claim about hiding a known prompt, a private model, network metadata or full FHE is implied.
 
@@ -33,11 +33,9 @@ The alternate-key check on slot 63 agreed at all 256 matrices. Reusing a slot fa
 
 ## Reproduce
 
-Use the [epoch instructions](../whole-bonsai.md#tpu-status-and-reproduction) with `window` as the last argument of `scripts/epoch27/run`. By default the helper prepares everything locally from the pinned model, with a new buyer directory. Set `EPOCH_SHA2_RLIB` to the matching sha2 rlib if multiple versions coexist. For the measured refresh variant build with the existing Vulkan setup variables, use AVX-512BW, and set `EPOCH_TRUSTED_REGISTRATION` to the absolute buyer-owned completed epoch directory. The optional public-down subdirectory must contain trusted compiled digits. File integrity checks do not establish authenticity. The refresh test used eight logical CPUs for execution, ten for preparation and an existing [authenticated public scale cache](first-use.md).
+The measured refresh variant was built with the existing Vulkan setup and AVX-512BW, and took its trusted registration from a buyer-owned completed epoch directory. The optional public-down subdirectory must contain trusted compiled digits. File integrity checks do not establish authenticity. The refresh test used eight logical CPUs for execution, ten for preparation and an existing [authenticated public scale cache](first-use.md).
 
 ```sh
 cargo test --offline --locked -p dark-pouw --lib stream_reinspire::window_client
 cargo test --offline --locked -p dark-pouw --lib stream_reinspire::epoch_client
-scripts/epoch27/build "$bin"
-scripts/epoch27/run "$bin" "$model" "$new_private_directory" window
 ```
