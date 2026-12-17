@@ -514,7 +514,7 @@ structure LayFit (n k r N K R : Nat) (π : Nat → Nat) (a0 e : Nat) : Prop wher
   n_le : n ≤ N
   k_le : k ≤ K
   π_lt : ∀ j, j < r → π j < R
-  π_inj : ∀ a b, a < r → b < r → π a = π b → a = b
+  π_inj : ∀ a, a < r → ∀ b, b < r → π a = π b → a = b
   a0_at : a0 = 0 ∨ (N + 1 + K + R + 1 ≤ a0 ∧ a0 < N + 1 + K + R + 1 + e)
 
 section lay
@@ -538,14 +538,14 @@ theorem lay_fits (hf : LayFit n k r N K R π a0 e) :
         | omega
         | (have := hf.π_lt (a - (n + k)) (by omega); omega)
         | (have := hf.π_lt (b - (n + k)) (by omega); omega)
-        | (have := hf.π_inj (a - (n + k)) (b - (n + k)) (by omega) (by omega) (by omega); omega)
+        | (have := hf.π_inj (a - (n + k)) (by omega) (b - (n + k)) (by omega) (by omega); omega)
     · simp only [lay] at h
       repeat' split at h
       all_goals first
         | omega
         | (have := hf.π_lt (a - (n + k)) (by omega); omega)
         | (have := hf.π_lt (b - (n + k)) (by omega); omega)
-        | (have := hf.π_inj (a - (n + k)) (b - (n + k)) (by omega) (by omega) (by omega); omega)
+        | (have := hf.π_inj (a - (n + k)) (by omega) (b - (n + k)) (by omega) (by omega); omega)
   · rcases hf.a0_at with z | ⟨lo, hi'⟩
     · subst z
       simp only [lay]
