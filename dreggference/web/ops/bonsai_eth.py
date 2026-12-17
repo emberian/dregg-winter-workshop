@@ -909,11 +909,14 @@ async def main():
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("check", "serve"))
+    parser.add_argument("action", choices=("check", "serve", "resume-conditional"))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--port", type=int, default=47925)
     parser.add_argument("--tailnet", action="store_true")
+    parser.add_argument("--custody", type=Path)
+    parser.add_argument("--capture", type=Path)
+    parser.add_argument("--verifier", type=Path)
     args = parser.parse_args()
     root = args.root.resolve(strict=True)
     require(root.stat().st_uid == os.getuid() and not root.stat().st_mode & 0o077)
@@ -926,6 +929,16 @@ async def main():
             _, base = await service.bank.pin(getters=True)
             await service.capacity(base)
             print(json.dumps(service.pins))
+        elif args.action == "resume-conditional":
+            require(args.custody is not None and args.capture is not None
+                    and args.verifier is not None and not args.tailnet)
+            from conditional_release import resume_conditional
+            await service.prepare()
+            result = await resume_conditional(
+                service, args.custody.resolve(strict=True),
+                args.capture.resolve(strict=True),
+                args.verifier.resolve(strict=True), sys.modules[__name__])
+            print(json.dumps(result, sort_keys=True))
         else:
             await service.run(args.port)
 
