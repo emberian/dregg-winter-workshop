@@ -68,18 +68,23 @@ def maskBasis (k : Nat) : F :=
   else if k < 192 then limbs zero zero x
   else zero
 
+/-- Print a line and flush it, so a long run shows its progress. -/
+def say (s : String) : IO Unit := do
+  IO.println s
+  (← IO.getStdout).flush
+
 /-- Run a pure computation inside `IO`, so that the clock reads around it. -/
 def timed {α : Type} (label : String) (f : Unit → α) : IO α := do
   let t0 ← IO.monoMsNow
   let a ← IO.lazyPure f
   let t1 ← IO.monoMsNow
-  IO.println s!"{label}: {t1 - t0} ms"
+  say s!"{label}: {t1 - t0} ms"
   pure a
 
 def run (path : String) : IO UInt32 := do
   let text ← IO.FS.readFile path
   let t := (text.splitOn "\n").foldl readLine {}
-  IO.println s!"tape {path}: u {t.u.size}, v {t.v.size}, ood {t.ood.size}, selected {t.selected.size}, low {t.low.size}, depth {t.depth}, pub {t.pub.size}"
+  say s!"tape {path}: u {t.u.size}, v {t.v.size}, ood {t.ood.size}, selected {t.selected.size}, low {t.low.size}, depth {t.depth}, pub {t.pub.size}"
   let u := t.u.toList
   let v := t.v.back?.getD zero :: (t.v.toList.take 22)
   let ood := t.ood.toList
@@ -87,24 +92,24 @@ def run (path : String) : IO UInt32 := do
   let low := t.low.toList
   let pub := t.pub.toList
   let free ← timed "spare words" fun _ => s03FreeArr pub
-  IO.println s!"spare words {(free.toList.filter id).length}, spare blocks {(spareBlocks free).size}"
+  say s!"spare words {(free.toList.filter id).length}, spare blocks {(spareBlocks free).size}"
   let hs ← timed "proposer: high side" fun _ => highSide free v ood selected
-  IO.println s!"high rows {hs.rows}, rank {hs.rank}, kernel column {hs.column}"
+  say s!"high rows {hs.rows}, rank {hs.rank}, kernel column {hs.column}"
   let (lows, lowFull) ← timed "proposer: low side" fun _ => lowSide free low
-  IO.println s!"every block has low rank 3: {lowFull}"
+  say s!"every block has low rank 3: {lowFull}"
   let es ← timed "proposer: lane vectors" fun _ => laneVectors low
-  IO.println s!"lane vectors {es.length}, generators {64 * es.length}"
+  say s!"lane vectors {es.length}, generators {64 * es.length}"
   let pl0 := basePlan hs lows es
   let cols ← timed "proposer: generator columns" fun _ => columns pl0 maskBasis pub u t.gamma t.eta v
   let (s, rank) ← timed "proposer: GF(2) elimination" fun _ => solveBits cols (192 * 43)
-  IO.println s!"wire rank {rank} of {192 * 43}"
+  say s!"wire rank {rank} of {192 * 43}"
   let pl := withSolve pl0 s
   let mut all := true
   for c in planChecks pl (readFree free) maskBasis pub u t.gamma t.eta v ood selected low do
     let r ← timed s!"check {c.1}" c.2
-    IO.println s!"  {c.1} = {r}"
+    say s!"  {c.1} = {r}"
     all := all && r
-  IO.println s!"acceptsPlan = {all}"
+  say s!"acceptsPlan = {all}"
   pure (if all then 0 else 1)
 
 end Dreggference.Evm.P3HidingRunMain
