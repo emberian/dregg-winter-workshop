@@ -321,7 +321,7 @@ theorem opening_accepts_of_obligations (steps : List TransparentEmit.Step) (call
     (op : TransparentEmit.Opening) (r : Row) (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r)), TransparentOpening.openingBook r desc (4 + TransparentEmit.nRegions steps),
-      openingPlan r⟩)
+      openingPlan r, r⟩)
     (hchk : TransparentEmit.bookChecked steps calls op = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : PanZk.Zkvm.SemVmRefine.SRec)
     (hder : PanZk.Zkvm.SemVmRefine.BookSem (TransparentEmit.book steps calls op) heap (realSponge 12 0x1F) r0)

@@ -252,6 +252,8 @@ structure Opening where
   bind : List VOp
   book : SemBook
   plan : SemVmTranscript.TxPlan
+  /-- The plan-table row of the child's opening. -/
+  row : Dsig.ConcreteSecurity.BinPcsPlan.Row
 
 /-- The book: region 0 the driver, regions `1 ..= nRegions steps` the step
 regions (`stepSrcs`), region `1 + nRegions steps` the replay chain over
@@ -272,8 +274,9 @@ the `drawnWords calls` words the call table draws (`readsBelow`); the binding
 step names only its four streams; the table is not empty and every block has
 at most 16 words; the table is shorter than `2 ^ 64`; the
 opening's regions are numbered from `4 + nRegions steps` below that plus their
-count, each costs at least one step and less than `2 ^ 64`; the opening's plan
-meets `TransparentOpening.planChecked`; and the book's region count
+count, each costs at least one step and less than `2 ^ 64`; the opening meets
+`TransparentOpening.openingChecked` on its row and plan (its plan, its coins and
+proof shape, its regions numbered in order); and the book's region count
 (`nRegions steps + 4` and the opening's) is below `2 ^ 64`; and the widths of the book's ports agree with their
 links' records (`SemVmLinks.LinksWF`, what `sem_vm.rs` checks when it loads a
 book), the hypothesis `SemVmLinks.trace_sound_real` takes. -/
@@ -284,7 +287,7 @@ def bookChecked (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) 
     op.book.srcs.all (fun s => decide (4 + nRegions steps ≤ s.regionId) &&
       decide (s.regionId < 4 + nRegions steps + op.book.srcs.length) && decide (1 ≤ s.cost) &&
       decide (s.cost < 2 ^ 64)) &&
-    TransparentOpening.planChecked op.plan &&
+    TransparentOpening.openingChecked op.row op.plan op.book.srcs (4 + nRegions steps) &&
     decide (nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) && decide (SemVmLinks.LinksWF (book steps calls op))
 
 /-- `bookChecked` on the book `b` and its compiled regions `regs`, as `emit` decides it: the book
@@ -298,7 +301,7 @@ def bookCheckedWith (b : SemBook) (regs : List CompiledSemRegion) (steps : List 
     op.book.srcs.all (fun s => decide (4 + nRegions steps ≤ s.regionId) &&
       decide (s.regionId < 4 + nRegions steps + op.book.srcs.length) && decide (1 ≤ s.cost) &&
       decide (s.cost < 2 ^ 64)) &&
-    TransparentOpening.planChecked op.plan &&
+    TransparentOpening.openingChecked op.row op.plan op.book.srcs (4 + nRegions steps) &&
     decide (nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) && regs.all (fun r => decide (SemVmLinks.RegionWF b r))
 
 theorem bookCheckedWith_eq (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) :
@@ -435,7 +438,7 @@ def emit (dir : String) : IO Unit := do
     throw (IO.userError s!"the opening absorbs {p.stream.size} words and draws {p.nSqueeze} blocks, the transcript after opening_start {close.cur.apos - openStart.cur.apos} and {close.cur.sblocks - openStart.cur.sblocks}")
   let op : Opening := ⟨TransparentOpening.bindProg (TransparentOpening.bindPairs (drawnWords calls) rootPos claimOff cv
       (TransparentOpening.stateWord r) (TransparentOpening.rootWord r) (TransparentOpening.claimWord r)),
-    TransparentOpening.openingBook r desc (4 + nRegions steps), p⟩
+    TransparentOpening.openingBook r desc (4 + nRegions steps), p, r⟩
   -- `bookChecked steps calls op`, by `bookCheckedWith_eq`, on the book built once.
   let book := book steps calls op
   let regs := book.regions
@@ -445,7 +448,9 @@ def emit (dir : String) : IO Unit := do
       s!"does not have or read stream 1 at or past word {drawnWords calls}; {calls.length} calls, " ++
       s!"every block at most 16 words: {calls.all (·.1 ≤ 16)}, binding step well formed: {wellFormed 2 op.bind}, " ++
       s!"port widths agree: {regs.all fun r => decide (SemVmLinks.RegionWF book r)}, " ++
-      s!"opening plan in order with the grinding word first: {TransparentOpening.planChecked p}"))
+      s!"opening plan in order with the grinding word first: {TransparentOpening.planChecked p}, " ++
+      s!"opening coins at the field half's positions: {TransparentOpening.coinsChecked r p}, " ++
+      s!"opening proof shape: {TransparentOpening.shapeChecked r p}"))
   IO.FS.writeBinFile s!"{dir}/transparent_runs.sembook" (encodeSemBookWith book regs)
   IO.FS.writeBinFile s!"{dir}/opening.txplan" (SemVmTranscript.encodeTxPlan p)
   IO.FS.writeBinFile s!"{dir}/opening.qpplan"

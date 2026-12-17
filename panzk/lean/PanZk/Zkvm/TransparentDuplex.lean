@@ -883,7 +883,8 @@ theorem bookChecked_facts (steps : List Step) (calls : List (Nat × Bool)) (op :
       wellFormed 2 op.bind = true ∧ calls ≠ [] ∧ (∀ c ∈ calls, c.1 ≤ 16) ∧ calls.length < 2 ^ 64 ∧
       (∀ s ∈ op.book.srcs, 4 + TransparentEmit.nRegions steps ≤ s.regionId ∧
         s.regionId < 4 + TransparentEmit.nRegions steps + op.book.srcs.length) ∧
-      (∀ s ∈ op.book.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64) ∧ TransparentOpening.planChecked op.plan = true ∧
+      (∀ s ∈ op.book.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64) ∧
+      TransparentOpening.openingChecked op.row op.plan op.book.srcs (4 + TransparentEmit.nRegions steps) = true ∧
       TransparentEmit.nRegions steps + 4 + op.book.srcs.length < 2 ^ 64 ∧ SemVmLinks.LinksWF (book steps calls op) := by
   simp only [bookChecked, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff,
     decide_eq_true_eq] at h
