@@ -31,8 +31,8 @@ mod request;
 mod wire;
 
 pub use capability::{Capability, HeaderValue, HoleView, Piece, ResponseForm, methods, method_bit};
-pub use record::{CallAuth, CallRecord, Clause, Outcome, call_clause, witnessed_context};
-pub use request::{Filled, RenderError, SlotFill, esc, render};
+pub use record::{CallAuth, CallRecord, Clause, Outcome, call_clause, presentation_action, witnessed_context};
+pub use request::{Filled, RenderError, SlotFill, TemplateMismatch, check_template, esc, render};
 pub use wire::WireError;
 
 /// Keccak-256 of `label ++ msg` (`PanZk.ToolCall.keccak`, pqtlsn's padding).

@@ -181,6 +181,21 @@ pub fn witnessed_context(run: &[u8; 32], index: u64, prev: &[u8; 32], auth: &[u8
     keccak(b"witnessed-call/context/v1", &msg)
 }
 
+/// The action an agent tags when it presents its grant for a call (the `action` of an Authmesh
+/// `Presentation`, a 50-byte TurboSHAKE256 digest): the capability, the slot views as the record
+/// carries them, and the call's place in its run. A tag on it is good for this call only, and a
+/// receiver recomputes it from the record.
+pub fn presentation_action(capability: &[u8; 32], args: &[(Vec<u8>, HoleView)], run: &[u8; 32], index: u64, prev: &[u8; 32]) -> dregg_authmesh::Digest50 {
+    let mut a = Vec::new();
+    framed(&mut a, capability);
+    le8(&mut a, args.len() as u64);
+    for (name, view) in args {
+        framed(&mut a, name);
+        view.write(&mut a);
+    }
+    dregg_authmesh::digest50(b"toolcall.presentation.v1", &[&a, run, &index.to_le_bytes(), prev])
+}
+
 /// The first name of a list that occurs again after it (`firstDup`).
 fn first_dup(names: &[&[u8]]) -> Option<Vec<u8>> {
     names.iter().enumerate().find(|(i, n)| names[i + 1..].contains(n)).map(|(_, n)| n.to_vec())
