@@ -64,8 +64,8 @@ alignment check, an unaligned read assembles each word from two table words, a p
 merges its boundary words into the old ones, `MSTORE8` places a byte); and the Keccak input
 words with the rows of laying them into the sponge. Lanes are also counted by committed stride
 (`Hist`), with the members (distinct gadgets, distinct segment keys) and linked member pairs,
-and links are priced at the measured fixed cost per linked lane by its stride plus a per-port
-price (`linkFixedUs`).
+and the lanes' commitment, the opening of the batch's one table and the links are priced per linked lane, per port
+and by the links' share of the opening, at the cost model's prices (`Hist.prover`).
 
 **Segment templates, lifted** (`--lift`): every executed basic block is lifted as its template
 (`Seg.segLift` from `Seg.segEntry` at the block's start, the run's stack depth and memory size;
@@ -360,28 +360,32 @@ def Hist.note (h : Hist) (words ports : Nat) (linked : Bool) : Hist :=
 def Hist.merge (a b : Hist) : Hist :=
   b.fold (fun h k (x, y, z, w) => let (p, q, r, s) := h.getD k (0, 0, 0, 0); h.insert k (p + x, q + y, r + z, s + w)) a
 
-/-- **The link price** (the circuit-form lane's bench, persvati bench core, one thread): a lane
-with any link pays a fixed amount growing with its committed stride, 1.7 µs at 2⁵ words, 10.7 µs
-at 2⁷, 0.85 ms at 2¹³ (interpolated per stride word in log₂ between those points), plus 0.07 µs
-per linked port. In microseconds. -/
-def linkFixedUs (k : Nat) : Float :=
-  let s := (2 ^ k : Nat).toFloat
-  let per : Float :=
-    if k ≤ 5 then 1.7 / 32.0
-    else if k ≤ 7 then 1.7 / 32.0 + (10.7 / 128.0 - 1.7 / 32.0) * (k - 5).toFloat / 2.0
-    else if k ≤ 13 then 10.7 / 128.0 + (850.0 / 8192.0 - 10.7 / 128.0) * (k - 7).toFloat / 6.0
-    else 850.0 / 8192.0
-  s * per
+/-- What a batch of these lanes pays beyond its rows, at the cost model's prices
+(`Dsig.Cost.Circuit.circuitIr`, as `proverPs` prices one member, here over the whole batch's one
+table), in picoseconds: the stride commitment, the opening of the whole committed table with its
+price per lane, and the links: a price per linked lane and per port, and the links' share of the
+opening when any lane is linked. -/
+def Hist.prover (h : Hist) (P : Dsig.Cost.Circuit.Prices := Dsig.Cost.Circuit.circuitIr) : Nat × Nat × Nat :=
+  let (lanes, linked, ports, sw) := h.fold (fun (a, b, c, d) k (n, l, p, _) =>
+    (a + n, b + l, c + p, d + n * 2 ^ k)) (0, 0, 0, 0)
+  let opening := Dsig.Cost.Timing.openPs (Nat.log2 (Dsig.Cost.Circuit.stride (64 * sw))) P.openRate 0
+    + lanes * P.openPerLane
+  let links := if linked = 0 then 0 else
+    opening * P.linkOpenPercent / 100 + linked * P.perLinkLane + ports * P.perLinkPort
+  (sw * P.commitPerStrideWord, opening, links)
 
-def Hist.linkUs (h : Hist) : Float :=
-  h.fold (fun a k (_, linked, ports, _) => a + linked.toFloat * linkFixedUs k + ports.toFloat * 0.07) 0
+def secs (ps : Nat) : Float := ps.toFloat / 1e12
+
+/-- The read/write table's `n` entries at the per-access estimate of seat `memtable` (3 AND rows
+and 2 committed words each; its leaves not priced), in picoseconds. -/
+def tablePs (P : Dsig.Cost.Circuit.Prices) (n : Nat) : Nat := n * (3 * P.perRow + 2 * P.commitPerStrideWord)
 
 def Hist.print (indent : String) (h : Hist) : IO Unit := do
   let ks := (h.toArray.qsort fun x y => x.1 < y.1)
   for (k, (n, l, p, w)) in ks do
     IO.println s!"{indent}stride 2^{k}: {n} lanes, {l} linked, {p} linked ports, {w} words"
-  IO.println s!"{indent}link price (fixed per linked lane by stride + 0.07 us per port): {h.linkUs / 1e6} s"
-
+  let (c, o, l) := h.prover
+  IO.println s!"{indent}cost model ({Dsig.Cost.Circuit.circuitIr.calibration}): commitment {secs c} s, opening of the one table {secs o} s, links {secs l} s"
 
 /-! ## Form C: one gadget per executed instruction -/
 
@@ -938,40 +942,30 @@ def run (dirs : List String) (heavyAddrs : List String) : IO UInt32 := do
     IO.println s!"block {b.number}: {line "whole paths" b.paths (earlier.map (·.paths))}"
     for (ru, bk) in b.books do
       IO.println s!"   {line ru.name bk (earlier.map fun e => ((e.books.lookup ru).getD {}))}"
-  -- Cost for the first block with circuitIr's prices (an estimate where labelled).
+  -- Cost for the first block at the cost model's prices (an estimate where labelled).
   if let some b := blocks[0]? then
-    IO.println s!"\n=== cost, block {b.number}, circuitIr prices (us); execution rows as whole-path lowering gave (2.13M AND rows estimated, 3.93M lowered), sharing lost at cuts not counted here ==="
+    let P := Dsig.Cost.Circuit.circuitIr
+    IO.println s!"\n=== cost, block {b.number}, cost model {P.calibration}; whole paths as lowered: 3.93M AND + 41,668 mul rows, 33.1M distinct-template terms ==="
     let ratio : Float := 33.1e6 / (distinctInstrs b.paths).toFloat
     IO.println s!"verifier terms per distinct-template instruction (whole paths 33.1M / {fmt (distinctInstrs b.paths)}): {ratio}"
     for (ru, bk) in b.books do
       let s (f : Exec → Nat) := bk.execs.foldl (fun a e => a + f e) 0
-      let links := s (·.links)
-      let ports := s (·.inPorts)
       let mem := s (·.rdWords) + s (·.wrWords)
-      let linkUs := links.toFloat * 0.3 + (2 * ports).toFloat * 0.02
-      -- memtable: per access 3 AND rows and 2 committed words (leaves not priced).
-      let memUs := mem.toFloat * (3 * 0.32 + 2 * 0.413)
       let terms := (distinctInstrs bk).toFloat * ratio
-      IO.println s!"{ru.name}: links {fmt links} ({fmt ports} linked words, both ends) {linkUs / 1e6} s; memory table entries {fmt mem} words = {fmt (3 * mem)} AND rows + {fmt (2 * mem)} words, {memUs / 1e6} s; hand-off total {(linkUs + memUs) / 1e6} s against 2.13M rows x 0.32 us = 0.68 s (whole paths: 0 hand-off); verifier terms (estimate) {terms / 1e6}M = {terms * 37e-9} s at 37 ns"
-      IO.println s!"   members (distinct keys) {fmt bk.distinct.size}, linked member pairs {fmt bk.pairs.size}; lanes by stride (lane words: form C gadget words of the segment + 4 per in port):"
+      IO.println s!"{ru.name}: links {fmt (s (·.links))} ({fmt (s (·.inPorts))} linked words); memory table entries {fmt mem} words {secs (tablePs P mem)} s (3 AND rows + 2 committed words each); verifier terms (estimate) {terms / 1e6}M = {terms * P.verifierPerTerm.toFloat / 1e12} s"
+      IO.println s!"   members (distinct keys) {fmt bk.distinct.size}, linked member pairs {fmt bk.pairs.size} (at the verifier's {P.verifierPerLink.toFloat / 1e9} ms a link if a link is a pair: {(bk.pairs.size * P.verifierPerLink).toFloat / 1e12} s); lanes by stride (lane words: form C gadget words of the segment + 4 per in port):"
       bk.hist.print "      "
     let fc := b.formC
-    let andUs := (fc.c1.ands + fc.expCost.ands).toFloat * 0.32
-    let mulUs := (fc.c1.muls + fc.expCost.muls).toFloat * 23.0
-    let memE := fc.memRd + fc.memWr
-    let memUs := memE.toFloat * (3 * 0.32 + 2 * 0.413)
-    let wordUs := fc.words.toFloat * 0.413
-    IO.println s!"form C (C1): {fmt (fc.c1.ands + fc.expCost.ands)} AND rows {andUs / 1e6} s + {fmt (fc.c1.muls + fc.expCost.muls)} mul rows {mulUs / 1e6} s; memory table entries {fmt memE} words {memUs / 1e6} s; committed words {fmt fc.words} {wordUs / 1e6} s at 0.413 us (no stride padding); total {(andUs + mulUs + memUs + wordUs) / 1e6} s. Whole paths as lowered: 3.93M AND 1.26 s + 41,668 mul 0.96 s + 4.00M words (5.87M at stride) 2.42 s. Ratio lifted/form-C AND rows: {3.93e6 / (fc.c1.ands + fc.expCost.ands).toFloat} (C1), {3.93e6 / (fc.c0.ands + fc.expCost.ands).toFloat} (C0); mul rows {41668.0 / (fc.c1.muls + fc.expCost.muls).toFloat}"
     IO.println s!"form C: members (distinct gadgets: byte and literal operands) {fmt fc.members.size}, linked member pairs {fmt fc.pairs.size}; lanes by stride (gadget words + 4 per port):"
     fc.hist.print "   "
+    let (cm, op, lk) := fc.hist.prover
     for eo in [false, true] do
       let x := fc.extra eo
       let ands := fc.c1.ands + fc.expCost.ands + x.ands
       let muls := fc.c1.muls + fc.expCost.muls + x.muls
       let memE := fc.memRd + fc.memWr + fc.rmwRd
-      let words := fc.words + x.words
-      let us := ands.toFloat * 0.32 + muls.toFloat * 23.0 + memE.toFloat * (3 * 0.32 + 2 * 0.413) + words.toFloat * 0.413
-      IO.println s!"CORRECTED form C1 ({if eo then "size gadget on expanding instructions alone" else "size gadget on every memory instruction"}): {fmt ands} AND + {fmt muls} mul rows, {fmt memE} table entries, {fmt words} committed words; {us / 1e6} s at the same prices. Whole paths over it: AND {3.93e6 / ands.toFloat}, mul {41668.0 / muls.toFloat}"
+      let ps := ands * P.perRow + muls * P.perMulRow + tablePs P memE + cm + op + lk
+      IO.println s!"CORRECTED form C1 ({if eo then "size gadget on expanding instructions alone" else "size gadget on every memory instruction"}): {fmt ands} AND {secs (ands * P.perRow)} s + {fmt muls} mul rows {secs (muls * P.perMulRow)} s, {fmt memE} table entries {secs (tablePs P memE)} s, lanes' commitment, opening and links {secs (cm + op + lk)} s (linear terms not counted); {secs ps} s. Whole paths over it: AND {3.93e6 / ands.toFloat}, mul {41668.0 / muls.toFloat}"
   return 0
 
 /-! ## Segment templates, lifted and lowered -/
@@ -1028,11 +1022,16 @@ term's permutation rows apart). -/
 def lowerNodes (L : Sym.Loads) (roots : List Sym.Expr) (memo : Sym.Memo) (s : SlabSt) (b : Brk) :
     Sym.Memo × SlabSt × Brk :=
   (postOrder roots).foldl (fun (memo, s, b) e =>
+    -- atoms are left to the node that reads them (a byte string's call data base is not one of
+    -- the operands `compileData` lowers)
+    if (match e with | .op1 .. | .op2 .. | .op3 .. | .keccak _ | .word _ | .load .. => false | _ => true)
+    then (memo, s, b) else
     let ((_, memo'), s') := (Sym.compileE L memo e).run s
     let c := Sym.Cost.delta s s'
     let b := match e with
       | .keccak d =>
-        let p := PanZk.Keccak.Keccak256Slab.k256Blocks d.size
+        -- a Keccak term equal to one lowered before is found in the memo and costs nothing
+        let p := if c.ands = 0 then 0 else PanZk.Keccak.Keccak256Slab.k256Blocks d.size
         let kf : Sym.Cost := ⟨625 * p, 600 * p, 0, 0⟩
         (b.bump "Keccak-f in the circuit (600 AND rows, 625 words each)" kf).bump (nodeClass e)
           ⟨c.words - kf.words, c.ands - kf.ands, c.muls, c.pubs⟩
@@ -1051,9 +1050,10 @@ assertion under `what`. -/
 def checkOut (L : Sym.Loads) (what : String) (e : Sym.Expr) (ch : List SlabLin)
     (st : Sym.Memo × SlabSt × Brk) : Sym.Memo × SlabSt × Brk :=
   let (m, s1, b) := lowerNodes L [e] st.1 st.2.1 st.2.2
-  let ((ls, m), s1) := (Sym.compileE L m e).run s1
-  let (_, s2) := (Sym.assertLins ls ch).run s1
-  (m, s2, b.bump what (Sym.Cost.delta s1 s2))
+  let ((ls, m), s1') := (Sym.compileE L m e).run s1
+  let b := b.bump "an atom without a published word (not lowered)" (Sym.Cost.delta s1 s1')
+  let (_, s2) := (Sym.assertLins ls ch).run s1'
+  (m, s2, b.bump what (Sym.Cost.delta s1' s2))
 
 /-- **Where a path circuit's rows go.** `nW`: the outputs that are storage writes (key and value);
 `nHand`: the handed-out stack words of a cut (`none` where the template ends the frame). -/
@@ -1064,11 +1064,13 @@ def breakdown (P : Sym.PathSpec) (nW : Nat) (nHand : Option Nat) : Brk := Id.run
     ({ ins := Sym.mkIns pub.words 0 P.plan.base }, s0, ({} : Brk).bump "public words" (Sym.Cost.ofSt s0))
   for (i, e) in P.defs do
     let (m, s, b) := lowerNodes L [e] st.1 st.2.1 st.2.2
-    let ((ls, m), s) := (Sym.compileE L m e).run s
-    st := (m.add (.obs i) ls [], s, b)
+    let ((ls, m), s') := (Sym.compileE L m e).run s
+    st := (m.add (.obs i) ls [], s', b.bump "an atom without a published word (not lowered)" (Sym.Cost.delta s s'))
   for (c, d) in P.conds do
     let (m, s1, b) := lowerNodes L [c] st.1 st.2.1 st.2.2
-    let ((ls, m), s1) := (Sym.compileE L m c).run s1
+    let ((ls, m), s1') := (Sym.compileE L m c).run s1
+    let b := b.bump "an atom without a published word (not lowered)" (Sym.Cost.delta s1 s1')
+    let s1 := s1'
     let (_, s2) := (do
       let f ← isZeroW ls
       emitRow (SlabAndRow.eqLin f (SlabLin.const (if d then 0#64 else 1#64))) : SlabM Unit).run s1
@@ -1155,6 +1157,8 @@ structure LiftBook where
   use : Std.HashMap UInt64 TUse := {}
   /-- Memory table words (read and written) of the covered executions. -/
   table : Nat := 0
+  /-- Linked member pairs (producing (code, start), consuming (code, start)) of every execution. -/
+  pairs : Std.HashSet (UInt64 × UInt64) := {}
 deriving Inhabited
 
 /-- Lift and lower every executed basic block of a frame; `segs` are the frame's rule-A segment
@@ -1225,7 +1229,8 @@ def walkLift (dir : System.FilePath) : IO (Nat × LiftBook) := do
         let h := keccakNat fr.ctx.code
         let (_, cache, iw) := formCFrame lb.cache fr
         let segs := frameSegs .bb h fr iw
-        ref.set (liftFrame feats tables { lb with cache } h fr segs)
+        let lb := { lb with cache, pairs := segs.foldl (fun s e => e.linkKeys.foldl (fun s k => s.insert (k, e.key)) s) lb.pairs }
+        ref.set (liftFrame feats tables lb h fr segs)
   return (r.number, (← ref.get).1)
 
 /-- A whole contract's library: every static block, lifted at depth 64 and entry memory 128
@@ -1249,34 +1254,32 @@ def printBrk (rows : List (String × Sym.Cost × Sym.Cost)) : IO Unit := do
 /-- The rule-A block as one flat batch: each distinct template a member whose instances are its
 lanes (`Dsig.Cost.Circuit.circuitIr`), links at the measured price, the memory table at its
 per-access estimate, the verifier at 37 ns per distinct-template term. -/
-def flatBatch (lb : LiftBook) (prev : Array (Std.HashMap UInt64 TStat)) : IO Unit := do
+def flatBatch (lb : LiftBook) (prev : Array (Std.HashMap UInt64 TStat)) (pairs : Nat) : IO Unit := do
   let P := Dsig.Cost.Circuit.circuitIr
-  let mut prover : Nat := 0
-  let mut linkUs : Float := 0
+  let mut rowsPs : Nat := 0
   let mut hist : Hist := {}
   for (k, t) in lb.tmpls.toList do
     let u := lb.use.getD k {}
-    let sh : Dsig.Cost.Circuit.Shape :=
-      { lanes := u.n, words := t.words, rows := t.ands, terms := t.terms, verifierTerms := t.terms, mulRows := t.muls }
-    prover := prover + Dsig.Cost.Circuit.proverPs P sh
+    rowsPs := rowsPs + u.n * (t.ands * P.perRow + t.terms * P.perTerm + t.muls * P.perMulRow)
     let kk := Nat.log2 (Dsig.Cost.Circuit.stride (max t.words 1))
-    linkUs := linkUs + u.linked.toFloat * linkFixedUs kk + u.ports.toFloat * 0.07
     let (a, b, c, d) := hist.getD kk (0, 0, 0, 0)
     hist := hist.insert kk (a + u.n, b + u.linked, c + u.ports, d + u.n * t.words)
+  let (cm, op, lk) := hist.prover
   let terms := lb.tmpls.fold (fun a _ t => a + t.terms) 0
   let held (n : Nat) : Nat := lb.tmpls.fold (fun a k t =>
     if (prev.extract (prev.size - min n prev.size) prev.size).any (·.contains k) then a + t.terms else a) 0
-  let tableUs := lb.table.toFloat * (3 * 0.32 + 2 * 0.413)
+  let tab := tablePs P lb.table
+  let total := rowsPs + cm + op + lk + tab
   let scale := lb.instrs.toFloat / (max lb.coveredInstrs 1).toFloat
-  let proverS := prover.toFloat / 1e12
-  IO.println s!"flat batch, rule A ({fmt lb.tmpls.size} members, {fmt lb.covered} lanes covering {pct lb.coveredInstrs lb.instrs} of the instructions): prover {proverS} s (circuitIr: stride commitment and opening, rows, terms, mul rows); links {linkUs / 1e6} s (fixed per linked lane by its stride + 0.07 us per port); memory table {fmt lb.table} words {tableUs / 1e6} s (3 AND rows + 2 words each); total {proverS + (linkUs + tableUs) / 1e6} s, scaled to every instruction x{scale}: {(proverS + (linkUs + tableUs) / 1e6) * scale} s"
-  IO.println s!"   verifier: {fmt terms} distinct-template terms, {terms.toFloat * 37e-9} s at 37 ns; held by a cache of the previous block {fmt (held 1)} terms, of the previous two {fmt (held 2)} (of the blocks run before this one in this invocation)"
+  IO.println s!"flat batch, rule A ({fmt lb.tmpls.size} members, {fmt lb.covered} lanes covering {pct lb.coveredInstrs lb.instrs} of the instructions), cost model {P.calibration}: rows, terms and mul rows {secs rowsPs} s; commitment {secs cm} s; opening of the one table {secs op} s; links {secs lk} s; memory table {fmt lb.table} words {secs tab} s; total {secs total} s, scaled to every instruction x{scale}: {secs total * scale} s"
+  IO.println s!"   verifier: {fmt terms} distinct-template terms, {terms * P.verifierPerTerm |> secs} s; linked member pairs (code, start) {fmt pairs}, at {P.verifierPerLink.toFloat / 1e9} ms a link if a link is a pair: {secs (pairs * P.verifierPerLink)} s; held by a cache of the previous block {fmt (held 1)} terms, of the previous two {fmt (held 2)} (blocks run before this one in this invocation)"
   IO.println "   template lanes by stride (instances' template words):"
   hist.print "      "
 
 def runLift (contracts : System.FilePath) (dirs : List String) : IO UInt32 := do
   let mut prev : Array (Std.HashMap UInt64 TStat) := #[]
   let mut feats : List Sym.Feature := []
+  if let some d := (← IO.getEnv "SEGCOST_FEATS_FROM") then feats := features (← load d).fork
   for d in dirs do
     let t0 ← IO.monoMsNow
     let (num, lb) ← walkLift d
@@ -1312,7 +1315,7 @@ def runLift (contracts : System.FilePath) (dirs : List String) : IO UInt32 := do
     let fcy := lb.fcTmpl
     IO.println s!"DISTINCT TEMPLATES (one instance each), beside form C on one execution of each: {fmt tot.ands} AND + {fmt tot.muls} mul against {fmt (addCost (addCost fcy.c1 fcy.expCost) (fcy.extra false)).ands} AND + {fmt (addCost (addCost fcy.c1 fcy.expCost) (fcy.extra false)).muls} mul"
     printBrk (dt.toList.map fun (k, c) => (k, c, (fcy.byOp[k]?).getD {}))
-    flatBatch lb prev
+    flatBatch lb prev lb.pairs.size
     IO.println "stops before the cut (instruction: reason | lifts of (code, start, msize, depth)):"
     for (k, v) in (lb.stops.toArray.qsort fun a b => a.2 > b.2).extract 0 12 do
       IO.println s!"   {k}\t{fmt v}"
@@ -1346,22 +1349,28 @@ def libTime (feats : List Sym.Feature) (name : String) (code : ByteArray) : IO U
     let t? : Option Sym.Tree := match r with
       | .ok t => some t
       | .error st => if st.why == .fuel then some (st.pre (Seg.cutLeaf st.state 64 128)) else none
-    if t?.isSome then IO.print "" else IO.print ""
+    if t?.isNone then IO.print ""
     let t1 ← IO.monoNanosNow
     let some t := t? | continue
     let k := treeKey false 7 t
-    if k == 0 then IO.print "" else IO.print ""
+    if k == 12345 then IO.print "!"
     let t2 ← IO.monoNanosNow
     let some (cs, t') := t.walk [] | continue
     let P := Sym.specOf cs t'
-    if P.outs.length == 0 then IO.print "" else IO.print ""
+    if P.outs.length == 12345 then IO.print "!"
     let t3 ← IO.monoNanosNow
     let cc := ((Sym.lowerPath P).run SlabSt.empty).2.toCircuit
-    if cc.numWords == 0 then IO.print "" else IO.print ""
+    if cc.numWords == 12345 then IO.print "!"
     let t4 ← IO.monoNanosNow
     let terms := cc.andRows.foldl (fun a r => a + r.a.terms.length + r.b.terms.length + r.c.terms.length) 0
-    if terms == 0 then IO.print "" else IO.print ""
+    if terms == 12345 then IO.print "!"
     let t5 ← IO.monoNanosNow
+    if (← IO.getEnv "SEGCOST_BRKCHECK").isSome then
+      let bt := (breakdown P (2 * t'.allWrites.length) none).total
+      if bt.ands != cc.andRows.length || bt.words != cc.numWords then
+        IO.println s!"{name} block {start}: breakdown {bt.ands} AND {bt.words} words, circuit {cc.andRows.length} AND {cc.numWords} words"
+        for (k, c) in (breakdown P (2 * t'.allWrites.length) none).toList do
+          IO.println s!"   {k}: {c.ands} AND, {c.words} words"
     let ph := #[t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4]
     sums := sums.zipWith (· + ·) ph
     if t5 - t0 > 20000000 then
