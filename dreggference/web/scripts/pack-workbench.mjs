@@ -92,7 +92,7 @@ const { outputFiles } = await build({
   ],
 });
 const icon = "data:image/svg+xml;base64," + encode("public/dreggfi.svg");
-const styles = ["desk", "enamel", "protocol", "compute", "native-r1", "flows/network", "activity", "notice", "flows/receipt-r1"].map(name => read("src/" + name + ".css")).join("\n")
+const styles = ["desk", "enamel", "bench", "protocol", "compute", "native-r1", "flows/network", "activity", "notice"].map(name => read("src/" + name + ".css")).join("\n")
   .replace('url("./signal-traces.svg")', 'url("data:image/svg+xml;base64,' + encode("src/signal-traces.svg") + '")');
 const appearance = read("index.html").match(/<label class="df-theme"[^>]*>[\s\S]*?<\/label>/)?.[0];
 if (!appearance?.includes('id="appearance"')) throw Error("Missing appearance selector");

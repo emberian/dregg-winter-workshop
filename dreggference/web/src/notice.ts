@@ -1,4 +1,5 @@
 import "./notice.css";
+import { badge, claims, h } from "./bench";
 import { startCheck, type VerifiedNotice } from "./notice-check";
 import { mountR1Receipt } from "./flows/receipt-r1";
 import { takeR1Handoff, type R1Handoff } from "./flows/receipt-handoff";
@@ -11,30 +12,28 @@ const includedNotice = () => window.DREGG_FILES?.["included.notice"];
 const includedPin = () => window.DREGG_FILES?.["included.sha256"];
 
 export function mountNotice(root: HTMLElement): () => void {
-  root.innerHTML = `
-    <section class="receipt-hub">
-      <header class="ac-title">
-        <div>
-          <h1>Check a receipt</h1>
-          <p>A receipt is a signed file describing a purchase. The check shows which of its statements the file proves
-            and which rest on its signer's word. It runs on this device; nothing is uploaded and no wallet connects.</p>
-        </div>
-        <div>
-          <a href="#protocol/inference/full">A recorded purchase</a>
-          <a href="#buy/native">Compute on your machine</a>
-        </div>
-      </header>
-      <div class="receipt-kinds" role="group" aria-label="Receipt type">
-        <button type="button" id="receipt-signed" aria-controls="receipt-reader">
-          <strong>Signed replay</strong><span>Market charge · .notice</span>
-        </button>
-        <button type="button" id="receipt-r1" aria-controls="receipt-reader">
-          <strong>Native R1</strong><span>Encrypted inference · .json</span>
-        </button>
-      </div>
-      <div class="receipt-drop" role="status"></div>
-      <div id="receipt-reader"></div>
-    </section>`;
+  const kind = (id: string, name: string, note: string) =>
+    h("button", { type: "button", id, class: "bn-key", "aria-controls": "receipt-reader" }, h("strong", {}, name), h("span", {}, note));
+  root.replaceChildren(h("div", { class: "bn" }, h("section", { class: "receipt-hub" },
+    h("header", { class: "bn-head" },
+      h("div", {},
+        h("h1", {}, "Check a receipt", badge("browser")),
+        h("p", {}, "A receipt is a signed file describing a purchase. The check shows which of its statements the file proves and which rest on its signer's word.")),
+      h("div", { class: "receipt-kinds", role: "group", "aria-label": "Receipt type" },
+        kind("receipt-signed", "Market charge", "Signed replay · .notice"),
+        kind("receipt-r1", "Native R1", "Encrypted inference · .json"))),
+    h("div", { class: "receipt-drop", role: "status" }),
+    h("div", { id: "receipt-reader" }),
+    claims(
+      ["Market charge: each redacted JSON field matches its signed commitment. The file carries a proof of this; the DSIG verifier checks it here."],
+      ["Market charge: the file's SHA-256, the issuer's signature on the three-step transcript, the public policy, and the exact webhook request bound to the suspended Bushel form.",
+        "Native R1: the Ed25519 signature over model, delivery commitment and accounting, and the vouchers against the Lean-generated R1 schedule."],
+      ["The issuer's word for payment and amounts. Get the buyer's SHA-256 or the issuer key from a separate channel.",
+        "Neither check establishes webhook delivery, the model's computation, chain finality or permission to spend."]),
+    h("nav", { class: "bn-deeper" },
+      h("a", { href: "#protocol/inference/full" }, "A recorded purchase", h("small", {}, "Where a receipt comes from")),
+      h("a", { href: "#buy/native" }, "Compute on your machine", h("small", {}, "Make a Native R1 receipt")),
+      h("a", { href: "#proofs" }, "Every proof artifact", h("small", {}, "The Proofs gallery"))))));
   const hub = root.querySelector<HTMLElement>(".receipt-hub")!;
   const reader = hub.querySelector<HTMLElement>("#receipt-reader")!;
   const drop = hub.querySelector<HTMLElement>(".receipt-drop")!;
@@ -90,9 +89,9 @@ function mountSigned(root: HTMLElement, dropped: File | undefined, onR1: (file: 
   const attached = includedNotice() && includedPin();
   root.innerHTML = `
     <section class="notice" data-notice-state="idle" aria-label="Signed replay receipt">
-      <div class="ac-data">
+      <div class="rc-data">
         <div class="notice-main">
-          <form class="ac-sheet" novalidate autocomplete="off">
+          <form class="rc-sheet" novalidate autocomplete="off">
             <div id="notice-included" ${attached && !dropped ? "" : "hidden"}>
               <div class="receipt-caption">PRIVATE COPY · MARKET RECEIPT</div>
               <h2>Check the included purchase</h2>
@@ -100,31 +99,31 @@ function mountSigned(root: HTMLElement, dropped: File | undefined, onR1: (file: 
             </div>
             <div id="notice-own" ${attached && !dropped ? "hidden" : ""}>
               <h2>Check a market charge</h2>
-              <p>Choose a receipt or drop it anywhere on the panel. Use the buyer’s SHA-256 from a separate trusted channel.</p>
+              <p>Choose the .notice file or drop it on the page, then paste the buyer’s SHA-256.</p>
               <label for="notice-file">Receipt file</label>
               <input id="notice-file" type="file" accept=".notice,.json" required aria-describedby="notice-kind">
               <small id="notice-kind">Exported by market-node after a local D12 withdrawal.</small>
               <label for="notice-pin">Expected SHA-256</label>
               <input id="notice-pin" type="text" required spellcheck="false" autocapitalize="none" autocomplete="off"
                 placeholder="Paste the fingerprint or export record" aria-describedby="notice-trust">
-              <small id="notice-trust">Paste the 64 characters or the buyer’s export JSON. Obtain it independently of the file.</small>
-              <button type="button" id="notice-use-included" ${attached ? "" : "hidden"}>Use included receipt</button>
+              <small id="notice-trust">64 hex characters or the buyer’s export JSON, obtained apart from the file.</small>
+              <button type="button" class="bn-key" id="notice-use-included" ${attached ? "" : "hidden"}>Use included receipt</button>
             </div>
             <div class="notice-controls">
-              <button id="notice-check" type="submit">Verify receipt</button>
-              <button id="notice-other" type="button" hidden>Choose another receipt</button>
-              <button id="notice-cancel" type="button" hidden>Cancel</button>
-              <button id="notice-clear" type="button">Clear</button>
+              <button id="notice-check" class="bn-key" data-kind="primary" type="submit">Verify receipt</button>
+              <button id="notice-other" class="bn-key" type="button" hidden>Choose another receipt</button>
+              <button id="notice-cancel" class="bn-key" type="button" hidden>Cancel</button>
+              <button id="notice-clear" class="bn-key" data-kind="quiet" type="button">Clear</button>
             </div>
             <progress hidden aria-label="Checking receipt"></progress>
             <p id="notice-status" role="status" aria-atomic="true"></p>
           </form>
-          <section id="notice-result" class="ac-sheet" aria-labelledby="notice-verified" hidden>
+          <section id="notice-result" class="rc-sheet" aria-labelledby="notice-verified" hidden>
             <h2 id="notice-verified">Transcript verified</h2>
-            <div class="ac-metrics">
-              <div><span>Reported payment</span><strong id="notice-amount"></strong></div>
-              <div><span>Action</span><strong>Webhook</strong></div>
-              <div><span>Receipt size</span><strong id="notice-bytes"></strong></div>
+            <div class="bn-plates">
+              <div class="bn-plate"><span>Reported payment</span><strong id="notice-amount"></strong></div>
+              <div class="bn-plate"><span>Action</span><strong>Webhook</strong></div>
+              <div class="bn-plate"><span>Receipt size</span><strong id="notice-bytes"></strong></div>
             </div>
             <p>The issuer signed a request to report this charge. No webhook was sent by this check.</p>
             <section class="proof-steps" aria-label="Verified transcript">
@@ -135,14 +134,13 @@ function mountSigned(root: HTMLElement, dropped: File | undefined, onR1: (file: 
             <details><summary>Proof and identifiers</summary><dl id="notice-detail"></dl></details>
           </section>
         </div>
-        <aside class="ac-sheet">
-          <h2>What the check covers</h2>
+        <aside class="rc-sheet">
+          <h2>What runs</h2>
           <ol>
-            <li><strong>File and issuer</strong>Check the file fingerprint and the local issuer’s signature on the three-step transcript.</li>
-            <li><strong>Private fields</strong>Check the proof linking redacted JSON fields to their signed commitments.</li>
-            <li><strong>Policy and request</strong>Apply the public policy, reconstruct the exact webhook request and check its binding to the suspended Bushel form.</li>
+            <li><strong>File and issuer</strong>SHA-256 and the issuer’s signature on the transcript.</li>
+            <li><strong>Private fields</strong>The proof linking redacted fields to their commitments.</li>
+            <li><strong>Policy and request</strong>The policy, and the webhook request bound to the Bushel form.</li>
           </ol>
-          <p>This check cannot establish webhook delivery, recompute the model, confirm chain finality or authorize spending.</p>
           <details>
             <summary>Export from market-node</summary>
             <p>After withdrawal, use the buyer’s original DREGG_BUYER_HEAD and DREGG_MARKET_ROOT. Enter the confirmed tick count and the funding pin you saved at purchase.</p>
