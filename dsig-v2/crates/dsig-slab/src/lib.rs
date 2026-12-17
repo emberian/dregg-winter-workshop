@@ -64,6 +64,7 @@ mod intmul_lean;
 pub mod keccak;
 pub mod keccak_in_place;
 pub mod layout;
+mod lean_arena;
 pub mod micro_voleith;
 pub mod piop;
 pub mod pointer_link;
