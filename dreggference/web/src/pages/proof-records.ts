@@ -34,13 +34,13 @@ const kindName: Record<string, string> = { transfer: "Proof", funding: "Funding 
 
 // A Solana card reads every number from the capture recorded on this build's deployment
 // (public/captures/<network>/captures.json); without one it says nothing was recorded.
-function solanaRecord(role: CaptureRole, id: string, what: string, title: string, statement: (r: CaptureRecord) => string,
-    unrecorded: string): ProofRecord {
+function solanaRecord(role: CaptureRole, id: string, what: string, noun: string, title: string,
+    statement: (r: CaptureRecord) => string, unrecorded: string): ProofRecord {
   const r = captured(role), where = solanaName();
   if (!r) return {
     id, short: what, title: title + " on " + where, headline: "not recorded on this deployment", status: "unmeasured",
     statement: unrecorded, numbers: [["Parameters", "Everyday80"]], source: "scripts/rebuild-proof-history.mjs",
-    gap: "No " + what.toLowerCase() + " was recorded on this deployment, so there is nothing here to verify.",
+    gap: "No " + noun + " was recorded on this deployment, so there is nothing here to verify.",
   };
   const bytes = r.proofs.reduce((n, p) => n + p.bytes, 0);
   const dir = "public/captures/" + SITE.network + "/";
@@ -56,15 +56,15 @@ function solanaRecord(role: CaptureRole, id: string, what: string, title: string
 }
 
 export const proofRecords: ProofRecord[] = [
-  solanaRecord("transfer", "joinsplit", "Private send", "A private send",
+  solanaRecord("transfer", "joinsplit", "Private send", "private send", "A private send",
     () => "Two notes in the Pool5 tree were spent and two new notes created with the same total, without publishing amounts or owners.",
     "A JoinSplit spends two Pool5 notes into two new notes with the same total, without publishing amounts or owners."),
-  solanaRecord("swap", "swap", "Swap", "A swap",
+  solanaRecord("swap", "swap", "Swap", "swap", "A swap",
     r => r.proofs.length > 1
       ? "One transaction carries two proofs. The funding proof spends two pool notes into a sell order; the fill proof spends that order and commits its proceeds to one new note. The token exchange itself is public."
       : "The proof spends one order note and commits its proceeds to one new note; the exchange is a public token transfer in the same transaction.",
     "A swap's fill proof spends an order note and commits its proceeds to one new note; the token exchange itself is public. Swaps are run by the relay and none was recorded with this deployment's captures."),
-  solanaRecord("payword", "payword", "PayWord close", "A PayWord channel closed",
+  solanaRecord("payword", "payword", "PayWord close", "PayWord close", "A PayWord channel closed",
     () => "The proof spends the channel's note, pays the earned ticks to the payee as a new note and refunds the rest to the payer. Neither the amount nor the tick count is in the public statement.",
     "A PayWord close spends the channel's note, pays the earned ticks to the payee and refunds the rest to the payer, without publishing the amount or the tick count."),
   {
