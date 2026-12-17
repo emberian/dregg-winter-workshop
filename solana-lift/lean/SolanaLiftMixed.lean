@@ -23,6 +23,10 @@ oracle run took, checked against the record (steps, register 0, units left); the
 that all take one path of one shape, the conditions, the atoms, `exitSpec`'s circuit
 (`pathCircuit?`), its eliminated lane and its lane form (`laneForm`), with their sizes. These
 are the computations `run_lane` takes as hypotheses (`slots`, `hok`, `ran`, `hc`, `hL`).
+With `--out DIR` it writes, as `DIR/tx<k>_run<i>`: the lane form (`.slbc`, `.keep`, `.forms`,
+`PanZk.Zkvm.LaneBytes.lanesBytes`), `withOne` of the circuit and its definitions from the atom
+words (`_plain.slbc`, `.slrn`, `laneBytes`), and `.lanes`: little-endian `u64`s, the atom
+count, the run count, then each run's atom values.
 `solana-lift-mixed lift-diff <run.bin>` steps the executor and trjitt's machine side by side
 and prints where they first differ.
 -/
@@ -253,15 +257,18 @@ def liftMain (files : List String) (outDir : Option String) : IO UInt32 := do
   let vals := lifted.toList.map fun M => P.atoms.map fun e => e.eval M.env
   IO.println s!"register 0 output: {(P.outputs []).getD 0 0#64} (constant outputs have no public word)"
   if let some dir := outDir then
+    IO.FS.createDirAll dir
     let (slbc, keep, fbytes) := PanZk.Zkvm.LaneBytes.lanesBytes c3 forms kept
     let stem := s!"{dir}/tx{L.d.tx}_run{L.d.index}"
     IO.FS.writeBinFile s!"{stem}.slbc" slbc
     IO.FS.writeBinFile s!"{stem}.keep" keep
     IO.FS.writeBinFile s!"{stem}.forms" fbytes
-    IO.FS.writeBinFile s!"{stem}.slrn" (laneBytes plain A).2
+    let (plainSlbc, slrn) := laneBytes plain A
+    IO.FS.writeBinFile s!"{stem}_plain.slbc" plainSlbc
+    IO.FS.writeBinFile s!"{stem}.slrn" slrn
     IO.FS.writeBinFile s!"{stem}.lanes"
       (u64Bytes ([A, lifted.size].map Nat.toUInt64 ++ vals.flatten))
-    IO.println s!"wrote {stem}.slbc, .keep, .forms, .slrn and .lanes"
+    IO.println s!"wrote {stem}.slbc, .keep, .forms (the lane form), _plain.slbc, .slrn (withOne of the circuit and its definitions) and .lanes"
   return 0
 
 /-- Step the executor (with the oracle) and trjitt's machine side by side from a run's entry and

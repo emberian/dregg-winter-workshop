@@ -80,3 +80,16 @@ transaction.
 
 Reproduce: `solana-lift-census show <this file> ../programs/spl_token.so`
 (see `../census/README.md`).
+
+## Run records of mainnet slot 482,658,242 (`slot482658242/`)
+
+Interpreter runs of transactions of mainnet slot 482,658,242 as `svm-test dump-tx` (ar-lean-svm,
+branch `svmexec/trace-stats`) wrote them from the captured block, whose replay by Svm matches the
+bank hash: format SVMRUN02 (`SolanaLift.Path.RunDump.Run.parse`). Captured data; nothing here
+regenerates them. `solana-lift-mixed lift` reads them (`scripts/artifacts.tsv`, jobs `solift/cpi-*`).
+
+| file | run | sha256 (first 16) |
+|---|---|---|
+| `tx167-run2.bin` | transaction 167, run 2: SPL Token, called by CPI from the Raydium CLMM swap, 112 instructions | 4cd70058506ae9b9 |
+| `tx167-run3.bin` | transaction 167, run 3: SPL Token, the swap's second CPI, 105 instructions | 10f95b99eefea9f5 |
+| `tx104-run0.bin`, `tx244-run0.bin`, `tx528-run0.bin`, `tx56-run0.bin` | the first run of each of four failing transactions: one program, one path, 357 instructions, error code 1 | d880208cc966a1b5, 8df7a8d885ba47e0, 00ede893b8c16f72, 01208c650a29a9c8 |
