@@ -14,6 +14,33 @@ open PanZk.Zkvm.SemVmQueryPhase
 
 set_option autoImplicit false
 
+/-- The absorbed words of a child's entry run, the `WordAndCo` of the entry circuit over one region
+with one product: the run and segment words, five words for each of three coefficients a round of
+the outer sum-check, the three finals, five words for each of two coefficients a round of the inner
+sum-check, the masked segment value, the product value, then the opened product and cross values. -/
+structure EntryRun where
+  outerRounds : Nat
+  innerRounds : Nat
+  sends : Nat
+  products : Nat
+
+/-- The plain entry circuits' run: four row and five word variables, so `6 + 4` outer rounds and
+`6 + 5` inner rounds (the segment's variables). -/
+def entryRun : EntryRun := ⟨10, 11, 56, 1⟩
+
+namespace EntryRun
+
+/-- Offset of the masked segment value from the run word. -/
+def segValOff (r : EntryRun) : Nat := 2 + 15 * r.outerRounds + 15 + 10 * r.innerRounds
+/-- Offset of the first opened cross value. -/
+def crossOff (r : EntryRun) : Nat := r.segValOff + 5 + 5 * r.products
+/-- The words the run absorbs. -/
+def words (r : EntryRun) : Nat := r.crossOff + 10 * r.products
+/-- Mask-bank slots of the run (`sends + 3 products`). -/
+def slots (r : EntryRun) : Nat := r.sends + 3 * r.products
+
+end EntryRun
+
 /-- Return the authenticated ordinal of an enabled, non-reset draw ending at
 `wordEnd`. Restrict reads to child draws, excluding later matrix draws. -/
 private def drawAt (en pSqueezed draw wordEnd : Nat) : SP Nat := do
