@@ -2,6 +2,23 @@
 
 15 December 2026 · [compiler and receiver](../../panzk/research/bank) · 866f1a536 and 200764952
 
+**17 December 2026: the circuits are now authored in Lean.** The BLAKE3
+compression ([Blake3Slab](../../panzk/lean/PanZk/Solana/Blake3Slab.lean),
+800 word rows), one image's lattice term added to an accumulator
+([LatticeSlab](../../panzk/lean/PanZk/Solana/LatticeSlab.lean),
+`termRows_sound`: the rows add `Blake3.lattice` of the image the trace
+holds, which is what `DeltaReplay.project_sound` assumed of the native
+XOF) and the bank hash ([BankSlab](../../panzk/lean/PanZk/Solana/BankSlab.lean),
+`bankRows_sound`) are proved against a Lean specification
+([Blake3](../../panzk/lean/PanZk/Solana/Blake3.lean)). On the slot 5 fill
+bank below, that specification reproduces Agave's frozen bank hash from
+the parent vector and all 20 images. The statement they serve is
+[SolanaChain](../../dreggference/lean/Dreggference/Finality/SolanaChain.lean).
+A 174-byte image is 29,337 rows (34 compressions); the bank hash 34,344.
+Images over one chunk (1,024 bytes) and the table-shape checks are not
+yet in the Lean circuits, so the measurements below, of the hand-written
+Rust in panzk/research/bank, remain the only whole-bank proof.
+
 **Use native replay for public CPU readers.** For a consumer that must
 check PanZK evidence, choose columns for fast verification, single
 for the smallest measured archive, or shared for a low-memory prover.
