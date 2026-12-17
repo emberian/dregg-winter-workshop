@@ -172,7 +172,7 @@
 .bn-log>li[data-kind=ok]>strong::before {content:"✓ ";color:var(--positive)}
 .bn-log>li[data-kind=refused] {box-shadow:inset 4px 0 var(--negative);background:light-dark(#fbeee8,#3a211c)}
 .bn-log>li[data-kind=refused]>strong {color:var(--negative)}
-.bn-log>li[data-kind=refused]>strong::before {content:"Refused · "}
+.bn-log>li[data-kind=refused]>strong::before {content:"Refused: "}
 .bn-log>li[data-new] {animation:bn-enter .5s ease-out}
 @keyframes bn-enter {from {opacity:0;background:var(--selected)}}
 

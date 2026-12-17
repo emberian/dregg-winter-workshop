@@ -49,7 +49,7 @@ export type VerifyOptions = {
 export function verifyHere(capture: Capture, { log, signal, name, onVerdict }: VerifyOptions) {
   const verify = key("Verify in this browser", "primary");
   const flip = key("Change one byte and verify");
-  const title = (text: string) => name ? name + " · " + text : text;
+  const title = (text: string) => name ? name + ": " + text : text;
 
   async function run(changed: boolean) {
     try {
@@ -69,14 +69,14 @@ export function verifyHere(capture: Capture, { log, signal, name, onVerdict }: V
         const took = performance.now() - started;
         ms += took;
         bytes += proof.length;
-        rows.push(stageName[stage.kind] + " " + proof.length.toLocaleString() + " B · " + Math.round(took) + " ms");
+        rows.push(stageName[stage.kind] + " " + proof.length.toLocaleString() + " B in " + Math.round(took) + " ms");
         if (code !== 0) { refused = [stage, code]; break; }
       }
       const total = Math.round(ms);
       if (!refused) {
         const last = proofs.at(-1)!;
         log.add({ kind: "ok", title: title("Accepted"), tag: total + " ms",
-          detail: [rows.join(" · "), " · statement root ", h("code", {}, short(last.receipt.slice(80, 144), 10, 8))] });
+          detail: [rows.join(", "), ", statement root ", h("code", {}, short(last.receipt.slice(80, 144), 10, 8))] });
         onVerdict?.({ ok: true, ms: total, bytes });
         return;
       }
@@ -95,7 +95,7 @@ export function verifyHere(capture: Capture, { log, signal, name, onVerdict }: V
       const reason = error instanceof Error ? error.message : String(error);
       if (error instanceof Unrecorded) {
         log.add({ kind: "note", title: title("not checked: nothing recorded"),
-          detail: [reason, " The verifier did not run. Captures are recorded on each deployment with scripts/rebuild-proof-history.mjs."] });
+          detail: [reason, " The verifier did not run."] });
         return;
       }
       log.add({ kind: "refused", title: title("could not run"), detail: [reason] });
