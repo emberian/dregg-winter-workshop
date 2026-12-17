@@ -607,6 +607,11 @@ impl Layout {
         out
     }
 
+    /// What the compiled claim-batch weight reads of the layout ([`shape_words_of`]).
+    pub fn shape_words(&self) -> Vec<u64> {
+        shape_words_of(self.is_tiled(), self.bit_vars, self.committed_vars, &self.segments, &self.parts, &self.pieces, &self.piece_range)
+    }
+
     /// The terms of the claim `P~(z) = v` on the committed table (`z` a logical table point):
     /// `P~(z) = sum_k coef_k W~(z_k)`. With no axis cut, the claim itself.
     pub fn terms(&self, z: &[BinExt]) -> Vec<Term> {
@@ -939,6 +944,48 @@ fn weight_and_point_of(parts: &[Vec<Vec<Axis>>], p: &Piece, z: &[BinExt]) -> (Bi
     (c, pt)
 }
 
+/// The words of `Dsig.Verifier.ClaimBatchC` (read back by `Dsig.Verifier.ClaimBatchCSound.decode`
+/// as a `ClaimBatchSpec.Shape`): `[tiled, bit_vars, committed_vars, segments, pieces, axes]`; per
+/// segment `[offset, vars, first piece, pieces]`; per piece `[offset >> vars` in the committed
+/// table`, first axis, axes]`; per axis of the piece's part `[vars, 0, free, offset >> free]` for a
+/// block and `[vars, 1, live, 0]` for a copy. An untiled layout lists its segments without pieces
+/// (its claims are their own terms).
+fn shape_words_of(
+    tiled: bool,
+    bit_vars: usize,
+    committed_vars: usize,
+    segments: &[Segment],
+    parts: &[Vec<Vec<Axis>>],
+    pieces: &[Piece],
+    piece_range: &[core::ops::Range<usize>],
+) -> Vec<u64> {
+    let ranges: Vec<core::ops::Range<usize>> =
+        (0..segments.len()).map(|s| if tiled { piece_range.get(s).cloned().unwrap_or(0..0) } else { 0..0 }).collect();
+    let listed: Vec<&Piece> = ranges.iter().flat_map(|r| &pieces[r.clone()]).collect();
+    let axes: usize = listed.iter().map(|p| p.covers.len()).sum();
+    let mut out = Vec::with_capacity(6 + 4 * segments.len() + 3 * listed.len() + 4 * axes);
+    out.extend([u64::from(tiled), bit_vars as u64, committed_vars as u64, segments.len() as u64, listed.len() as u64, axes as u64]);
+    let mut first = 0u64;
+    for (s, r) in segments.iter().zip(&ranges) {
+        out.extend([s.offset_bits, s.vars as u64, first, r.len() as u64]);
+        first += r.len() as u64;
+    }
+    let mut first_axis = 0u64;
+    for p in &listed {
+        out.extend([p.offset >> p.vars, first_axis, p.covers.len() as u64]);
+        first_axis += p.covers.len() as u64;
+    }
+    for p in &listed {
+        for (a, c) in parts[p.seg][p.part].iter().zip(&p.covers) {
+            out.extend(match *c {
+                Cover::Block { free, offset } => [a.vars as u64, 0, free as u64, (offset >> free) as u64],
+                Cover::Repeat { live } => [a.vars as u64, 1, live as u64, 0],
+            });
+        }
+    }
+    out
+}
+
 fn terms_of(
     segments: &[Segment],
     parts: &[Vec<Vec<Axis>>],
@@ -1056,6 +1103,13 @@ impl ReservedLayout {
             .iter()
             .flat_map(|r| r.clone())
             .fold(0usize, |m, idx| m | idx)
+    }
+
+    /// What the compiled claim-batch weight reads of the placement ([`shape_words_of`]): always
+    /// tiled, its claims' terms being the placed pieces.
+    pub fn shape_words(&self) -> Vec<u64> {
+        let l = &self.logical;
+        shape_words_of(true, l.bit_vars, self.committed_vars, &l.segments, &l.parts, &self.pieces, &self.piece_range)
     }
 
     /// Write all placed pieces of `logical` (`logical.len() == logical().words()`) and all

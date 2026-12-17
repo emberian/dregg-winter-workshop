@@ -161,6 +161,14 @@ impl ClaimView for Identity {
     }
 }
 
+impl Identity {
+    /// The words of the compiled tiling weight (`layout::shape_words_of`): an untiled table of
+    /// `.0` variables with no segments.
+    pub fn shape_words(&self) -> Vec<u64> {
+        vec![0, self.0 as u64, self.0 as u64, 0, 0, 0]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimBatchProof {
     /// `(c0, c2)` of each round polynomial, variable `0` first.
