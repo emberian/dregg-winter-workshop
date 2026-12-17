@@ -2500,7 +2500,7 @@ impl PqTlsnOtcAdapter {
             .ok_or_else(|| {
                 DreggFiRouterError::ZkTls("pqtlsn bus_salt must be non-zero".into())
             })?;
-        let commit48 = pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &quote.wire_statement);
+        let commit48 = pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &quote.wire_statement.to_bytes());
         Ok(VerifiedOtcCommitments {
             c_bus32,
             commit48,
