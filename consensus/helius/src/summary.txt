@@ -77,11 +77,13 @@ Consensus (`panzk/lean/Solana/Chain.lean`):
   `4q1ScaDS6x3diDLCSTrEt6GWVyJ5oHKVCPmMb1LBH9iL`, 192-byte signature, 87-byte bitmap. Checking it
   needs epoch 1064's rank map, which nothing serves now.
 * Alpenglow finalization and notarization certificates — unavailable through RPC.
-* the voter table of an epoch (`Checkpoint.schedule`) — derived for the current epoch
-  (`voters`): Agave 4.5 serves it as `getVatActiveSetRankMap`, which Helius answers with -32601;
-  rebuilt from `getVoteAccounts` stakes and the BLS key in each vote account (vote state V4)
-  under Agave's rank rule. Epoch 1117: 683 vote accounts, 680 ranked; the other three carry no
-  BLS key (two are still vote state V3) and hold 0.0002% of the stake.
+* the voter table of an epoch (Votor's schedule, the rank map certificate bitmaps index) —
+  unavailable through RPC: Agave 4.5 serves it as `getVatActiveSetRankMap`, which Helius answers
+  with -32601, and `getVoteAccounts` during the epoch is not it (its stakes are the ones activating
+  now, the next map's input: for epoch 1117 they rank 680 voters, the map holds 644, in another
+  order from rank 16 on, and `blsVerify` rejects a mainnet aggregate over them). The map is the
+  snapshot's epoch stakes, which `consensus/solcap` writes into each block's `SOLCAP01` sidecar;
+  `panzk/lean/AlpenglowCertEmit.lean` (`admitted`) applies Agave's rank rule to them.
 
 The per-transaction leaves (`solana-lift`):
 
@@ -105,5 +107,5 @@ Proof of history:
 
 ## Commands
 
-`block`, `votes`, `transfer`, `voters`, `call` and `summary`; `helius --help` lists the files each
+`block`, `votes`, `transfer`, `call` and `summary`; `helius --help` lists the files each
 writes. Checked-in captures are in `consensus/helius/mainnet/`.

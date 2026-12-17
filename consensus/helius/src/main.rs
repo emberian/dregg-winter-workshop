@@ -3,7 +3,6 @@
 mod block;
 mod rpc;
 mod transfer;
-mod voters;
 mod votes;
 mod wire;
 
@@ -38,10 +37,6 @@ commands:
       OUT/transfer-SLOT-INDEX.json  transaction and message bytes; per written account the
                                     observed post image, the reconstructed pre image and which
                                     bytes differ, as SIMD-0215 lattice images
-  voters
-      the current epoch's Alpenglow voter table in Agave's rank order, from getVoteAccounts and
-      the BLS key in each vote account (getMultipleAccounts, first 193 bytes). Writes
-      OUT/voters-epochE.json  rank, vote account, node, compressed BLS key, stake, one row each
   call METHOD PARAMS LABEL
       one JSON-RPC call (PARAMS a JSON array), its response kept verbatim as
       RAW/METHOD-LABEL.json; with --fresh it is asked again
@@ -95,7 +90,6 @@ fn run() -> Result<(), String> {
         ["block", which] => block::run(&mut rpc, &out, which),
         ["votes", slot] => votes::run(&mut rpc, &out, slot),
         ["transfer"] => transfer::run(&mut rpc, &out, None),
-        ["voters"] => voters::run(&mut rpc, &out),
         ["transfer", slot] => transfer::run(&mut rpc, &out, Some(slot)),
         ["call", method, params, label] => {
             let params = serde_json::from_str(params).map_err(|e| format!("call: params are not JSON: {e}"))?;
