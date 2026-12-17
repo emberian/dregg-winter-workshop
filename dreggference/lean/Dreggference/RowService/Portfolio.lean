@@ -43,15 +43,23 @@ theorem global_cap {p : Policy} {risk : Nat}
   exact Nat.le_trans (cap p env _ _ (uniq s))
     (Nat.add_le_add_left (authorized _ (uniq s)) _)
 
-theorem per_identity_unbounded (bound : Nat) :
-    ∃ ids : List Nat, ids.Nodup ∧ bound < (ids.map fun _ => 1).sum := by
-  refine ⟨List.range (bound+1), List.nodup_range, ?_⟩
-  have ones (xs : List Nat) : (xs.map fun _ => 1).sum = xs.length := by
+/-- If every identity has a positive allowance, no total ceiling bounds the
+    allowances of all duplicate-free identity sets, so `global_cap`'s
+    `authorized` premise cannot hold for that policy. -/
+theorem per_identity_unbounded (p : Policy) (positive : ∀ i, 0 < p.risk i) :
+    ¬ ∃ risk, ∀ ids : List Nat, ids.Nodup → (ids.map p.risk).sum ≤ risk := by
+  rintro ⟨risk, bounded⟩
+  have count (xs : List Nat) : xs.length ≤ (xs.map p.risk).sum := by
     induction xs with
-    | nil => rfl
-    | cons _ _ ih => simp [ih, Nat.add_comm]
-  rw [ones,List.length_range]
-  exact Nat.lt_succ_self _
+    | nil => simp
+    | cons x xs ih =>
+      have one := positive x
+      simp only [List.map_cons, List.sum_cons, List.length_cons]
+      omega
+  have total := bounded (List.range (risk+1)) List.nodup_range
+  have least := count (List.range (risk+1))
+  rw [List.length_range] at least
+  omega
 
 /-- A closer risking only packet fees can try exactly 29 times at
     the fixture base fee under a fresh 145,000 lamport loss limit.
