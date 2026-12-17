@@ -303,7 +303,7 @@ theorem liftX_of_onCurve {r yR : Nat} (h : curve.onCurve r yR = true) :
       · rw [Nat.mod_eq_sub_mod l, Nat.mod_eq_of_lt (by omega)] at h0; right; omega
   unfold liftX
   dsimp only
-  rw [hy0, hsq, hrhs, if_pos rfl]
+  rw [hy0, hsq, hrhs, ite_eq_left rfl]
   rcases hroot with e | e
   · subst e; simp
   · have hodd : p % 2 = 1 := by decide
@@ -321,7 +321,7 @@ theorem ecrecover_of_rel (hG : GroupLaw) {Q : Nat × Nat} {e r s v : Nat} (h : R
   have hq := (hG Q e r s yR he hQ hR hr1 hrn hs1 hsn hz).2
   have hv2 : v < 2 := by omega
   unfold ecrecover
-  rw [if_pos (show 1 ≤ r ∧ r < n ∧ 1 ≤ s ∧ s < n ∧ v < 2 from ⟨hr1, hrn, hs1, hsn, hv2⟩), ← hv,
+  rw [ite_eq_left (show 1 ≤ r ∧ r < n ∧ 1 ≤ s ∧ s < n ∧ v < 2 from ⟨hr1, hrn, hs1, hsn, hv2⟩), ← hv,
     liftX_of_onCurve hR]
   exact hq
 

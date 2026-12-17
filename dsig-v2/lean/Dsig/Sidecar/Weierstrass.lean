@@ -410,7 +410,7 @@ theorem sound (h : (circuit I).Holds input) :
   have zS := hz ltS (by simp [lws])
   have lQx := lt_sound (bits := qxSlots) (z := ltQx) (c := p) hq h0 bQx zQx.1 zQx.2
     (by simp [qxSlots, slots, LtWit.nch, ltQx]) (by omega) hp256
-    (fun g hg => hltm g (by unfold lts; simp only [List.mem_append, hg, true_or, or_true]))
+    (fun g hg => hltm g (by unfold lts; simp only [List.mem_append, hg, true_or]))
   have lQy := lt_sound (bits := qySlots) (z := ltQy) (c := p) hq h0 bQy zQy.1 zQy.2
     (by simp [qySlots, slots, LtWit.nch, ltQy]) (by omega) hp256
     (fun g hg => hltm g (by unfold lts; simp only [List.mem_append, hg, true_or, or_true]))
@@ -422,7 +422,7 @@ theorem sound (h : (circuit I).Holds input) :
     (fun g hg => hltm g (by unfold lts; simp only [List.mem_append, hg, true_or, or_true]))
   have lS := lt_sound (bits := sSlots I) (z := ltS) (c := I.C.n) hq h0 bS zS.1 zS.2
     (by simp [sSlots, slots, LtWit.nch, ltS]) I.n_pos hn256
-    (fun g hg => hltm g (by unfold lts; simp only [List.mem_append, hg, true_or, or_true]))
+    (fun g hg => hltm g (by unfold lts; simp only [List.mem_append, hg, or_true]))
   -- the packed field elements
   have hpk : ∀ g, g ∈ packs I → g.Sem (bit I) input := fun g hg => mem g (mem_packs I hg)
   have pQx := pack_sound (hpk _ (by simp [packs]) : (pack (q := p) qxSlots xQ).Sem (bit I) input)
