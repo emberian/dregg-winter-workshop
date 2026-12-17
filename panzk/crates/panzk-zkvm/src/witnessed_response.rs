@@ -1,9 +1,11 @@
-//! The witness of a witnessed call's response check: the arena the Lean-emitted response book
-//! (`witnessed_text::response_stream_program`, Lean `PanZk.WitnessedCall.Resp.Stream.book`) reads.
+//! The witness of a witnessed call's response check: the arena the response regions of the call
+//! book read (`resp_check` and its callees, Lean `PanZk.WitnessedCall.Resp.StreamIds.srcs`, ids
+//! 14 .. 40 of `RecordBook.callBook`).
 //!
 //! The book checks; this module only lays out what it checks, from the response's bytes. Nothing
 //! here decides whether a response is acceptable: a layout the bytes do not support makes the
-//! run trap, and Lean `Stream.book_sound` says what a run with outcome `Ok` establishes on any heap.
+//! run trap, and Lean `Resp.entry_satisfies` / `Call.callBook_sound` say what a run with outcome
+//! `Ok` establishes on any heap.
 //!
 //! **The arena** (Lean `ResponseBody`, `ResponseJson`, `ResponseTree`, `ResponseReveal`).
 //!

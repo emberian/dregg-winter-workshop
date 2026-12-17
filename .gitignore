@@ -516,7 +516,6 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/witnessed_call_request_example.layout
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/witnessed_call_request_example.salts
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/witnessed_call_request.sembook
-/panzk/crates/panzk-zkvm/artifacts/sem_vm/witnessed_call_response_stream.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/witnessed_call_str_check.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/witnessed_call_value_commit.sembook
 /panzk/crates/panzk-zkvm/artifacts/zolean/zkhol_semvm.sembook

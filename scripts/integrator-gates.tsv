@@ -261,7 +261,6 @@ authmesh	dsig-calltree	lib	-	synth::	light	-	-
 rewriting-block	dreggference-sdk	test:evm_weth9_transfer	-	weth9_block_of_eight_transfers_as_one_statement	light	-	--nocapture
 certcall-transcript	panzk-zkvm	test:witnessed_run	-	three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks	heavy	-	--nocapture
 solcons-data	path:consensus/helius	bin:helius	-	wire::tests::	light	-	-
-certcall-response	panzk-zkvm	test:witnessed_response	-	the_fixture_response_body_is_checked_and_its_reveals_proved_in_one_hiding_proof public_cells_other_than_the_responses_trap	heavy	-	--nocapture
 certcall-response	panzk-zkvm	lib	-	witnessed_response::	light	-	-
 toolcalls	keygate-witness	test:tool_call	-	-	heavy	-	--nocapture
 toolcalls	dreggference-node	test:open_agent_tool_episode	-	-	heavy	-	--nocapture

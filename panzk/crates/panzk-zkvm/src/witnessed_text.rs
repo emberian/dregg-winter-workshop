@@ -70,20 +70,8 @@ pub const VALUE_COMMIT_SEMBOOK_SHA256: &str = "71fbe8d43c9978a86f6299028eddb648d
 /// in cells `0` and `1`.
 pub const COMMIT_STREAM_CELL: u64 = 16;
 
-/// The Lean-emitted check of a streamed messages response (Lean
-/// `PanZk.WitnessedCall.Resp.Stream.book`): entry `resp_check` on `(ra, pub)` reads the opened
-/// plaintext as one HTTP/1.1 response (status line `HTTP/1.1 200`, header lines with no
-/// `Content-Length` and `Transfer-Encoding: chunked` first, the chunks copied into the body
-/// stream), reads the body as an event stream over parse trees the prover lays in the arena, and
-/// checks the reveals `model`, `stop_reason` (shown) and the concatenated `delta.text`
-/// (committed). Lean `Stream.book_sound` says what a run with outcome `Ok` establishes on any heap;
-/// `crate::witnessed_response` lays out the arena. The string automaton's table lies at cell
-/// [`TABLE_CELL`], the second automaton's at [`RESPONSE_TABLE2_CELL`].
-pub const RESPONSE_STREAM_SEMBOOK: &[u8] =
-    include_bytes!("../artifacts/sem_vm/witnessed_call_response_stream.sembook");
-/// SHA-256 of [`RESPONSE_STREAM_SEMBOOK`].
-pub const RESPONSE_STREAM_SEMBOOK_SHA256: &str = "daa38b98bb5fb70afe168dec90f23be00f2893e925fb90ed1e56bf399422e113";
-/// The cell where the response book's second transition table starts (Lean `Stream.table2Base`).
+/// The cell where the response check's second transition table starts (Lean `Resp.table2Base`); the
+/// string automaton's lies at [`TABLE_CELL`].
 pub const RESPONSE_TABLE2_CELL: u64 = 4096;
 
 /// The cell where the string-body check reads its transition table (Lean: the entry's `tb`).
@@ -119,16 +107,6 @@ pub fn value_commit_program() -> Result<SemVmProgram, SemVmError> {
         return Err(SemVmError::InvalidProgram("pinned Lean book 'witnessed_call_value_commit' SHA-256 mismatch".into()));
     }
     SemVmProgram::from_lean_book_bytes(VALUE_COMMIT_SEMBOOK)
-}
-
-/// Load the pinned body check of a streamed messages response.
-pub fn response_stream_program() -> Result<SemVmProgram, SemVmError> {
-    if sha256_hex(RESPONSE_STREAM_SEMBOOK) != RESPONSE_STREAM_SEMBOOK_SHA256 {
-        return Err(SemVmError::InvalidProgram(
-            "pinned Lean book 'witnessed_call_response_stream' SHA-256 mismatch".into(),
-        ));
-    }
-    SemVmProgram::from_lean_book_bytes(RESPONSE_STREAM_SEMBOOK)
 }
 
 /// A layout's blocks from their little-endian bytes (four words a block).
@@ -256,15 +234,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn response_stream_book_loads_with_its_regions_in_id_order() {
-        let prog = response_stream_program().unwrap();
+    fn the_call_book_holds_the_response_regions_from_id_14() {
+        let prog = crate::witnessed_call::call_program().unwrap();
         let names: Vec<&str> = prog.regions().iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names.len(), 32);
-        assert_eq!(names[0], "resp_check");
-        assert_eq!(&names[1..5], ["str_scan_part", "str_scan_full", "str_table", "str_table"]);
-        assert_eq!(names[15], "sse_ev");
-        assert_eq!(&names[17..19], ["val_commit", "val_commit_block"]);
-        assert_eq!(&names[28..32], ["resp_body", "hex_run", "http_hdr", "http_chunk"]);
+        assert_eq!(names.len(), 42);
+        assert_eq!(&names[5..9], ["call_root", "str_scan_part", "str_scan_full", "str_table"]);
+        assert_eq!(&names[12..16], ["val_commit", "val_commit_block", "resp_check", "str_table"]);
+        assert_eq!(names[26], "sse_ev");
+        assert_eq!(&names[37..42], ["resp_body", "hex_run", "http_hdr", "http_chunk", "call_body"]);
     }
 
     #[test]

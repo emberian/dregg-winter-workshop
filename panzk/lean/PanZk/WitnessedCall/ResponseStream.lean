@@ -1,11 +1,15 @@
 import PanZk.WitnessedCall.ResponseHttp
 
-/-! # `PanZk.WitnessedCall.ResponseStream` — the book of a streamed messages response
+/-! # `PanZk.WitnessedCall.ResponseStream` — the regions of a streamed messages response
 
-One book (`Stream.book`, emitted as `witnessed_call_response_stream.sembook`) for the reveals wanted of a streamed messages-API response: `model` (the first event
-with `message.model`) and `stop_reason` (the first event with `delta.stop_reason`) shown, the
-answer (the `delta.text` of the events, concatenated) committed. Region ids are positions in the
-book; a book that composes these regions with others assigns its own. -/
+The regions that check a streamed messages-API response (`StreamIds.srcs`), at the ids a book
+gives them (`StreamIds`): `resp_check` reads the plaintext as one HTTP/1.1 response with status 200,
+its chunks into the body, and the body's events with three reveals, `model` (the first event with
+`message.model`) and `stop_reason` (the first event with `delta.stop_reason`) shown, the answer (the
+`delta.text` of the events, concatenated) committed. The string regions (`str_scan_part`,
+`str_scan_full`, `str_table`) and the value commitment (`val_commit`, `val_commit_block`) are the
+book's, shared with the request check; the call book (`CallBook.callBook`) places the others from
+id 14 (`callStreamIds`). -/
 
 namespace PanZk.WitnessedCall.Resp
 
@@ -20,51 +24,79 @@ open PanZk.WitnessedCall.Text
 
 set_option autoImplicit false
 
-
-namespace Stream
-
 def kMessage : Bytes := ascii "message"
 def kModel : Bytes := ascii "model"
 def kDelta : Bytes := ascii "delta"
 def kStop : Bytes := ascii "stop_reason"
 def kText : Bytes := ascii "text"
 
-def tx : TextIds := { part := 1, full := 2, table := 3 }
-def js : JsonIds := { val := 5, kind := 6, tail := 13, members := 14 }
-def ids : BodyIds := { sse := 15, copy := 16, commit := 17 }
-
-def fkModel : List (Nat × Bytes) := [(19, kMessage), (20, kModel)]
-def fkStop : List (Nat × Bytes) := [(22, kDelta), (23, kStop)]
-def fkText : List (Nat × Bytes) := [(25, kDelta), (26, kText)]
-
-/-- `model` and `stop_reason` shown, the answer's text committed. -/
-def revs : List Rev := [.first 21 fkModel, .first 24 fkStop, .text 27 fkText]
+/-- The paths of the three reveals. -/
+def pathModel : List PathSeg := [.key kMessage, .key kModel]
+def pathStop : List PathSeg := [.key kDelta, .key kStop]
+def pathText : List PathSeg := [.key kDelta, .key kText]
 
 /-- The second automaton's table lies at this cell; the string automaton's at cell `0`. -/
 def table2Base : BitVec 64 := 4096#64
-
-def hexId : Nat := 29
-def hdrId : Nat := 30
-def chunkId : Nat := 31
 
 /-- `HTTP/1.1 200 `. -/
 def statusBytes : List Nat := [72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32]
 
 theorem statusBytes_eq : ascii "HTTP/1.1 200 " = statusBytes := by decide +kernel
 
-/-- `resp_check` (0, the entry) on `(ra, pub)`. The advice `ra`: `(plaintext cell, plaintext
-length)`, `(reason length, header list cell)`, `(chunk list cell, body advice cell)`. Certifies
-both tables, reads the status line `HTTP/1.1 200 ` with a printable reason, the header lines
-(`http_hdr`), the chunks into the body stream the body advice names, from its offset `0`
-(`http_chunk`), requires that they end where the plaintext ends, and checks the body and its
-reveals (`resp_body`). -/
-def entryProg : SemM (W .u64) := do
+/-- **Where the response regions sit in a book.** The string regions `tx` and the value
+commitment at `commit` (`val_commit`) and `commit + 1` (`val_commit_block`) are shared with the
+book's other checks; the response's own 27 regions take the ids `base .. base + 26`. -/
+structure StreamIds where
+  tx : TextIds
+  commit : Nat
+  base : Nat
+  deriving DecidableEq, Repr
+
+namespace StreamIds
+
+variable (s : StreamIds)
+
+/-- `resp_check`, the regions' entry. -/
+def entry : Nat := s.base
+/-- The second automaton's table region (`ResponseTree.respStep`). -/
+def table2 : Nat := s.base + 1
+def js : JsonIds := { val := s.base + 2, kind := s.base + 3, tail := s.base + 10, members := s.base + 11 }
+def body : BodyIds := { sse := s.base + 12, copy := s.base + 13, commit := s.commit }
+def fkModel : List (Nat × Bytes) := [(s.base + 14, kMessage), (s.base + 15, kModel)]
+def firstModel : Nat := s.base + 16
+def fkStop : List (Nat × Bytes) := [(s.base + 17, kDelta), (s.base + 18, kStop)]
+def firstStop : Nat := s.base + 19
+def fkText : List (Nat × Bytes) := [(s.base + 20, kDelta), (s.base + 21, kText)]
+def textId : Nat := s.base + 22
+def bodyId : Nat := s.base + 23
+def hexId : Nat := s.base + 24
+def hdrId : Nat := s.base + 25
+def chunkId : Nat := s.base + 26
+
+/-- `model` and `stop_reason` shown, the answer's text committed. -/
+def revs : List Rev := [.first s.firstModel s.fkModel, .first s.firstStop s.fkStop, .text s.textId s.fkText]
+
+/-- The ids fit the words they travel in. -/
+def Small : Prop := s.tx.Small ∧ s.commit + 1 < 2 ^ 64 ∧ s.base + 27 < 2 ^ 63
+
+theorem keyPath_model : keyPath s.fkModel = pathModel := rfl
+theorem keyPath_stop : keyPath s.fkStop = pathStop := rfl
+theorem keyPath_text : keyPath s.fkText = pathText := rfl
+
+end StreamIds
+
+/-- `resp_check` on `(ra, pub)`. The advice `ra`: `(plaintext cell, plaintext length)`,
+`(reason length, header list cell)`, `(chunk list cell, body advice cell)`. With the string
+automaton's table at cell `0` and the second automaton's at `table2Base` (anchored by the book's
+entry: a row-0 call is a region's first activation, so a region called once per call of a run
+cannot make it), reads the status line `HTTP/1.1 200 ` with a printable reason, the header lines (`http_hdr`), the
+chunks into the body stream the body advice names, from its offset `0` (`http_chunk`), requires
+that they end where the plaintext ends, and checks the body and its reveals (`resp_body`). -/
+def entryProg (s : StreamIds) : SemM (W .u64) := do
   let ra ← arg0W
   let pub ← arg1W
   let z ← constW 0#64
   let tb2 ← constW table2Base
-  let _ ← callRow0W 3 z z [z]
-  let _ ← callRow0W 4 z z [tb2]
   let a0 ← consReadW ra.toConsPtr
   let ra1 ← addKW ra 1#64
   let a1 ← consReadW ra1.toConsPtr
@@ -75,96 +107,96 @@ def entryProg : SemM (W .u64) := do
   let okSt ← mW a0.1 z statusBytes
   requireW okSt
   let k13 ← constW 13#64
-  let okR ← scanOkW tx a0.1 z k13 a1.1 14
+  let okR ← scanOkW s.tx a0.1 z k13 a1.1 14
   requireW okR
   let p1 ← addW k13 a1.1
   let okC ← mW a0.1 p1 [13, 10]
   requireW okC
   let p2 ← addKW p1 2#64
-  let hid ← constW (BitVec.ofNat 64 hdrId)
+  let hid ← constW (BitVec.ofNat 64 s.hdrId)
   let hend ← callW hid a1.2 p2 [a0.1, z, tb2, z]
   let b0 ← consReadW a2.2.toConsPtr
   let cl1 ← addKW a2.1 1#64
   let cb ← consReadW cl1.toConsPtr
   requireEqW cb.2 z
-  let cid ← constW (BitVec.ofNat 64 chunkId)
+  let cid ← constW (BitVec.ofNat 64 s.chunkId)
   let cend ← callW cid a2.1 hend [a0.1, b0.1, tb2, b0.2]
   requireEqW cend a0.2
-  let bid ← constW 28#64
+  let bid ← constW (BitVec.ofNat 64 s.bodyId)
   let _ ← callW bid a2.2 pub [z, tb2]
   pure z
 
-def entrySrc : SemSrc := SemM.region 0 "resp_check" 1 entryProg
+def entrySrc (s : StreamIds) : SemSrc := SemM.region s.entry "resp_check" 1 (entryProg s)
 
-def book : SemBook :=
-  { name := "witnessed_call_response_stream", hashKind := .turboShake12, rootMode := .retWord,
-    srcs := [entrySrc, scanPartSrc tx, scanFullSrc tx, tableSrc 3 strScanStep, tableSrc 4 respStep,
-      valSrc js, nullSrc js, trueSrc js, falseSrc js, numSrc tx js, strSrc tx js, arrSrc js, objSrc js,
-      tailSrc js, membersSrc tx js, sseSrc tx js 15, copySrc 16, commitSrc 17, commitBlockSrc 18,
-      findSrc 19 kMessage, findSrc 20 kModel, firstSrc 21 16 fkModel,
-      findSrc 22 kDelta, findSrc 23 kStop, firstSrc 24 16 fkStop,
-      findSrc 25 kDelta, findSrc 26 kText, textSrc 27 16 fkText, bodySrc 28 ids revs,
-      hexSrc hexId, hdrSrc tx hdrId, chunkSrc tx hexId 16 chunkId] }
+/-- The response's own regions, in id order from `s.base`. -/
+def StreamIds.srcs (s : StreamIds) : List SemSrc :=
+  [entrySrc s, tableSrc s.table2 respStep,
+    valSrc s.js, nullSrc s.js, trueSrc s.js, falseSrc s.js, numSrc s.tx s.js, strSrc s.tx s.js,
+    arrSrc s.js, objSrc s.js, tailSrc s.js, membersSrc s.tx s.js,
+    sseSrc s.tx s.js s.body.sse, copySrc s.body.copy,
+    findSrc (s.base + 14) kMessage, findSrc (s.base + 15) kModel, firstSrc s.firstModel s.body.copy s.fkModel,
+    findSrc (s.base + 17) kDelta, findSrc (s.base + 18) kStop, firstSrc s.firstStop s.body.copy s.fkStop,
+    findSrc (s.base + 20) kDelta, findSrc (s.base + 21) kText, textSrc s.textId s.body.copy s.fkText,
+    bodySrc s.bodyId s.body s.revs, hexSrc s.hexId, hdrSrc s.tx s.hdrId,
+    chunkSrc s.tx s.hexId s.body.copy s.chunkId]
 
-/-- What a run of the entry establishes: the plaintext at the advice is one whole HTTP/1.1
-response with status 200 that `readResponse` reads, its body's view is an array of values, and
-every reveal holds of it with the cells at `pub`. -/
-def entryC : RegionContract
-  | mem, ra, pub, [], _ => ∃ (resp : HttpResponse) (xs : JList),
+/-- What a run of `resp_check` establishes, given the two tables: the plaintext at the advice is
+one whole HTTP/1.1 response with status 200 that `readResponse` reads, its body's view is an array
+of values, and every reveal holds of it with the cells at `pub`. -/
+def entryC (s : StreamIds) : RegionContract
+  | mem, ra, pub, [], _ => TableOk mem 0#64 → TableFor respStep mem table2Base → ∃ (resp : HttpResponse) (xs : JList),
       readResponse (streamBytes mem (mem ra).1 0 (mem ra).2.toNat) = some resp ∧ resp.status = 200 ∧
       xs.NumsOk ∧ responseView .eventStream resp.body = some (.arr xs) ∧
-      RevsOk mem xs (mem (ra + 2#64)).2 pub 0 revs
+      RevsOk mem xs (mem (ra + 2#64)).2 pub 0 s.revs
   | _, _, _, _, _ => True
 
-def contracts : BookContracts book
-  | 0 => entryC | 1 => partC | 2 => fullC | 3 => tableC strScanStep | 4 => tableC respStep
-  | 5 => valC | 6 => valC | 7 => valC | 8 => valC | 9 => valC | 10 => valC | 11 => valC | 12 => valC
-  | 13 => tailC | 14 => membersC | 15 => sseC | 16 => copyC | 17 => commitC | 18 => commitBlockC
-  | 19 => findC kMessage | 20 => findC kModel | 21 => firstC (keyPath fkModel)
-  | 22 => findC kDelta | 23 => findC kStop | 24 => firstC (keyPath fkStop)
-  | 25 => findC kDelta | 26 => findC kText | 27 => textC (keyPath fkText)
-  | 28 => bodyC revs | 29 => hexC | 30 => hdrC | 31 => chunkC
-  | _ => fun _ _ _ _ _ => True
-
-theorem tx_small : tx.Small := ⟨by decide, by decide, by decide⟩
-theorem tx_agrees : tx.Agrees contracts := ⟨rfl, rfl, rfl⟩
-theorem js_small : js.Small := ⟨by decide, by decide, by decide, by decide⟩
-theorem js_agrees : js.Agrees contracts :=
-  ⟨rfl, fun i hi => by
-    match i, hi with
-    | 0, _ => rfl | 1, _ => rfl | 2, _ => rfl | 3, _ => rfl | 4, _ => rfl | 5, _ => rfl | 6, _ => rfl,
-    rfl, rfl⟩
-
-theorem keys_ok : ∀ k ∈ [kMessage, kModel, kDelta, kStop, kText],
-    ConstOk false (esc k) ∧ (esc k).length < 2 ^ 32 := by decide +kernel
+/-- A book's contract table gives the response regions, the string regions and the value
+commitment their contracts at the ids `s` names. -/
+structure StreamIds.Agrees (s : StreamIds) (C : Nat → RegionContract) : Prop where
+  tx : s.tx.Agrees C
+  commit : C s.commit = commitC
+  commitBlock : C (s.commit + 1) = commitBlockC
+  entry : C s.entry = entryC s
+  table2 : C s.table2 = tableC respStep
+  js : s.js.Agrees C
+  sse : C s.body.sse = sseC
+  copy : C s.body.copy = copyC
+  fMessage : C (s.base + 14) = findC kMessage
+  fModel : C (s.base + 15) = findC kModel
+  firstModel : C s.firstModel = firstC (keyPath s.fkModel)
+  fDelta1 : C (s.base + 17) = findC kDelta
+  fStop : C (s.base + 18) = findC kStop
+  firstStop : C s.firstStop = firstC (keyPath s.fkStop)
+  fDelta2 : C (s.base + 20) = findC kDelta
+  fText : C (s.base + 21) = findC kText
+  text : C s.textId = textC (keyPath s.fkText)
+  body : C s.bodyId = bodyC s.revs
+  hex : C s.hexId = hexC
+  hdr : C s.hdrId = hdrC
+  chunk : C s.chunkId = chunkC
 
 set_option maxRecDepth 8000 in
-theorem entry_satisfies (sponge : SpongeRel) : RegionSatisfiesContract book sponge contracts entrySrc := by
+/-- **`resp_check` satisfies `entryC`**, in any book whose contract table agrees with the
+response regions at the ids `s` names. -/
+theorem entry_satisfies (book : SemBook) (s : StreamIds) (hs : s.Small) (C : BookContracts book)
+    (hC : s.Agrees C) (sponge : SpongeRel) : RegionSatisfiesContract book sponge C (entrySrc s) := by
+  obtain ⟨⟨htxp, _, _⟩, _, hsb⟩ := hs
+  have hHd : (BitVec.ofNat 64 s.hdrId).toNat = s.hdrId := toNat_id _ (by unfold StreamIds.hdrId; omega)
+  have hCh : (BitVec.ofNat 64 s.chunkId).toNat = s.chunkId := toNat_id _ (by unfold StreamIds.chunkId; omega)
+  have hBd : (BitVec.ofNat 64 s.bodyId).toNat = s.bodyId := toNat_id _ (by unfold StreamIds.bodyId; omega)
   unfold entrySrc
-  refine regionSatisfiesContract_of_bwp0 book sponge contracts 0 "resp_check" 1 entryProg ?_
+  refine regionSatisfiesContract_of_bwp0 book sponge C s.entry "resp_check" 1 (entryProg s) ?_
   intro mem a0 a1 V es₁ h0 h1
+  rw [hC.entry]
+  by_cases ht : TableOk mem 0#64 ∧ TableFor respStep mem table2Base
+  case neg => exact ⟨fun _ _ _ _ _ _ h1' h2' => absurd ⟨h1', h2'⟩ ht⟩
+  obtain ⟨htab, htab2⟩ := ht
   simp only [entryProg, arg0W, arg1W]
   rw [sem_pure_bind, sem_pure_bind]
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro z n1 _ _ ⟨hn1, hz, _, hzv⟩
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro tb2 n2 _ _ ⟨hn2, htb2, _, htb2v⟩
-  refine (bwp_callRow0W (by omega) (by omega) (by
-    intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw; subst hw; omega)).step ?_
-  intro _ n3 _ _ ⟨hn3, _, htT, _⟩
-  refine (bwp_callRow0W (by omega) (by omega) (by
-    intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw; subst hw; omega)).step ?_
-  intro _ n4 _ _ ⟨hn4, _, htT2, _⟩
-  have htab : TableOk mem 0#64 := by
-    have h3 := htT rfl rfl
-    simp only [show (BitVec.ofNat 64 3).toNat = 3 from rfl, contracts, List.map_cons, List.map_nil,
-      hzv] at h3
-    exact table_of_row0 mem strScanStep _ _ _ h3
-  have htab2 : TableFor respStep mem table2Base := by
-    have h4 := htT2 rfl rfl
-    simp only [show (BitVec.ofNat 64 4).toNat = 4 from rfl, contracts, List.map_cons, List.map_nil, hzv,
-      htb2v] at h4
-    exact table_of_row0 mem respStep _ _ _ h4
   refine (bwp_consReadW (by show 0 < _; omega)).step ?_
   intro c0 n5 _ _ ⟨hn5, hc00, hc01, hc0T, _⟩
   obtain ⟨hc00v, hc01v⟩ := hc0T rfl
@@ -194,7 +226,7 @@ theorem entry_satisfies (sponge : SpongeRel) : RegionSatisfiesContract book spon
   intro _ n13 _ _ ⟨hn13, _, hreqSt⟩
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro k13 n14 _ _ ⟨hn14, hk13, _, hk13v⟩
-  refine (bwp_scanOkW tx (by decide) rfl strScanStep strScanStep_lt 14 (by decide) (by omega)
+  refine (bwp_scanOkW s.tx htxp hC.tx.1 strScanStep strScanStep_lt 14 (by decide) (by omega)
     (by omega) (by omega) (by omega) (by rw [hzv]; exact htab)).step ?_
   intro okR n15 _ _ ⟨hn15, hokR, hokRv⟩
   refine (SemBWP.of_semWP (wp_requireW (by omega))).step ?_
@@ -242,7 +274,8 @@ theorem entry_satisfies (sponge : SpongeRel) : RegionSatisfiesContract book spon
   intro _ n31 _ _ ⟨hn31, _, hbT, _⟩
   refine SemBWP.pure (fun _ _ _ => ?_)
   -- the contract
-  simp only [contracts, entryC]
+  simp only [entryC]
+  intro _ _
   simp only [h0] at hc00v hc01v hr1v hr2v
   rw [hr1v] at hc10v hc11v
   rw [hr2v] at hc20v hc21v
@@ -273,8 +306,7 @@ theorem entry_satisfies (sponge : SpongeRel) : RegionSatisfiesContract book spon
     omega
   -- the header lines
   have hh := hhT rfl rfl
-  simp only [hhidv, show (BitVec.ofNat 64 hdrId).toNat = 30 from rfl, contracts, hdrC, List.map_cons,
-    List.map_nil, hc00v, hzv, htb2v, hc11v] at hh
+  simp only [hhidv, hHd, hC.hdr, hdrC, List.map_cons, List.map_nil, hc00v, hzv, htb2v, hc11v] at hh
   obtain ⟨hs, hhs, hle1, hlt1, hb1, hfcl, hfte⟩ := hh htab htab2
   obtain ⟨te, hte, hch⟩ := hfte trivial
   rw [hp2N] at hle1
@@ -282,8 +314,8 @@ theorem entry_satisfies (sponge : SpongeRel) : RegionSatisfiesContract book spon
   -- the chunks
   have hcb0 : (mem ((mem (a0 + 2#64)).1 + 1#64)).2 = 0#64 := by rw [← hcb1v, hcb0eq rfl, hzv]
   have hc := hcT rfl rfl
-  simp only [hcidv, show (BitVec.ofNat 64 chunkId).toNat = 31 from rfl, contracts, chunkC, List.map_cons,
-    List.map_nil, hc00v, hb00v, hb01v, htb2v, hc20v] at hc
+  simp only [hcidv, hCh, hC.chunk, chunkC, List.map_cons, List.map_nil, hc00v, hb00v, hb01v, htb2v,
+    hc20v] at hc
   obtain ⟨cs, zl, hcs, hz13, hz0, hle2, hlt2, hb2, _, hbb⟩ := hc htab2
   rw [hcb0, show (0#64 : BitVec 64).toNat = 0 from rfl, Nat.sub_zero] at hbb
   rw [← hPB] at hb2
@@ -303,8 +335,7 @@ theorem entry_satisfies (sponge : SpongeRel) : RegionSatisfiesContract book spon
   rw [← hplain, hPB] at hread
   -- the body
   have hb := hbT rfl rfl
-  simp only [hbidv, show (28#64 : BitVec 64).toNat = 28 from rfl, contracts, bodyC, List.map_cons,
-    List.map_nil, hzv, htb2v, hc21v, h1] at hb
+  simp only [hbidv, hBd, hC.body, bodyC, List.map_cons, List.map_nil, hzv, htb2v, hc21v, h1] at hb
   obtain ⟨xs, hnums, hview, hrevs⟩ := hb htab htab2
   refine ⟨_, xs, hread, rfl, hnums, ?_, by rw [← hr2v] at hrevs ⊢; simpa [hr2v] using hrevs⟩
   show responseView .eventStream (cs.flatMap (·.2)) = some (.arr xs)
@@ -314,19 +345,6 @@ theorem entry_satisfies (sponge : SpongeRel) : RegionSatisfiesContract book spon
     | (have hmem : mem (mem (a0 + 2#64)).2 = (V b0.1.id, V b0.2.id) := by rw [hb00v, hb01v]
        rw [hmem] at hview; exact hview)
 
-end Stream
-
-/-- Write `witnessed_call_response_stream.sembook` into `outDir` and print each region's size. -/
-def emitResponseStreamBook (outDir : String) : IO Unit := do
-  unless checkBookAnchors Stream.book 0 do
-    throw (IO.userError "witnessed_call_response_stream: checkBookAnchors fails at resp_check")
-  IO.FS.createDirAll outDir
-  let bytes := encodeSemBook Stream.book
-  IO.FS.writeBinFile s!"{outDir}/witnessed_call_response_stream.sembook" bytes
-  IO.println s!"SEMBOOK {outDir}/witnessed_call_response_stream.sembook (name={Stream.book.name}, regions={Stream.book.regions.length}, bytes={bytes.size})"
-  for r in Stream.book.regions do
-    IO.println s!"  region {r.src.name}: words={r.circuit.numWords}, andRows={r.circuit.andRows.length}, effects={r.effects.length}"
-
 end PanZk.WitnessedCall.Resp
 
-#assert_std_axioms PanZk.WitnessedCall.Resp.Stream.entry_satisfies
+#assert_std_axioms PanZk.WitnessedCall.Resp.entry_satisfies
