@@ -1,5 +1,6 @@
 import PanZk.Zkvm.TransparentDriverSound
-import PanZk.Zkvm.SemVmLinks
+import PanZk.Zkvm.SemVmLinkChecks
+import PanZk.Zkvm.SemVmBookDigest
 import Dsig.Tactics.StdAxioms
 
 /-! # The transparent child's replay is the duplex's
@@ -24,18 +25,25 @@ This file closes both.
   the offset the cursor gave that draw, where `calls` is the cursor's call
   table and `A` any stream holding the absorbed words. `cursorRun_append` is
   the same run split where the emitter splits it.
-* **The driver.** `driver_sound_real`: in an accepted run of the book over the
-  real sponge, every step's program accepts on streams whose stream 1 is
+* **The driver.** `driver_sound_real`: for a book the emitter writes
+  (`TransparentEmit.bookChecked`), in an accepted run of it over the real
+  sponge every step's program accepts on streams whose stream 1 is
   `squeezed (perm rounds) calls A`.
+* **The parent trace.** `child_steps_of_trace` composes it with
+  `SemVmLinks.trace_sound_real`: a committed trace of the book whose lanes
+  satisfy their circuits and whose sponge tables hold TurboSHAKE12 instances
+  and Keccak-p[1600, 12] permutations either has a link check that passes on
+  few coins, or its child's steps accept on the real duplex's drawn words.
+  `book_hashKind` ties the `12` and `0x1F` to the book's hash kind.
 
 Not tied here: that a step's `VM` program is the Rust verifier it stands for
 (the emitter checks its cursor and calls against the native run, not its
-arithmetic); that `rounds = 12`, the hash kind of the book
-(`.turboShake12`), is what the sponge coprocessors prove; and the words
-absorbed after the transcript's last call. `schedule_sound` exposes their
-number: the cursor's final `pend` (zero when squeezing), with
-`absorbed calls + pend` the number of absorbed words, so no call binds them
-exactly when `pend > 0`. -/
+arithmetic); the sum-check and opening layer and the coprocessors that give a
+satisfied trace (`child_steps_of_trace`'s docstring). The words absorbed after
+the transcript's last call are bound by no call: `schedule_sound` gives
+`absorbed calls + pend` as the number of absorbed words, and the emitter
+refuses a whole transcript (one with a `close` cursor) whose `pend` is not
+zero or whose table does not absorb every absorbed word. -/
 
 namespace PanZk.Zkvm.TransparentDuplex
 
@@ -827,11 +835,12 @@ theorem driver_sound_real_of (steps : List Step) (calls : List (Nat × Bool))
 /-- The facts `bookChecked` decides. -/
 theorem bookChecked_facts (steps : List Step) (calls : List (Nat × Bool)) (h : bookChecked steps calls = true) :
     (∀ s ∈ steps, wellFormed 1 s.prog = true) ∧ (∀ s ∈ steps, readsBelow 1 (17 * drawn calls) s.prog = true) ∧
-      calls ≠ [] ∧ (∀ c ∈ calls, c.1 ≤ 16) ∧ calls.length < 2 ^ 64 ∧ steps.length + 1 < 2 ^ 64 := by
+      calls ≠ [] ∧ (∀ c ∈ calls, c.1 ≤ 16) ∧ calls.length < 2 ^ 64 ∧ steps.length + 1 < 2 ^ 64 ∧
+      SemVmLinks.LinksWF (book steps calls) := by
   simp only [bookChecked, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff,
     decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨hs, hne⟩, h16⟩, hn⟩, hst⟩ := h
-  exact ⟨fun s m => (hs s m).1, fun s m => (hs s m).2, hne, h16, hn, hst⟩
+  obtain ⟨⟨⟨⟨⟨hs, hne⟩, h16⟩, hn⟩, hst⟩, hwf⟩ := h
+  exact ⟨fun s m => (hs s m).1, fun s m => (hs s m).2, hne, h16, hn, hst, hwf⟩
 
 /-- **What an accepted run of the transparent child book establishes over the
 real sponge.** For a book the emitter writes (`bookChecked steps calls`), with
@@ -857,11 +866,122 @@ theorem driver_sound_real (steps : List Step) (calls : List (Nat × Bool)) (hchk
     ∀ s ∈ steps, accepts s.prog (fun i w =>
       if i = 1 then squeezed (perm rounds) calls (heapStream heap (heap r.arg0).1) w
       else laneStreams heap (heap r.arg0).1 (heap r.arg0).2 [(heap (r.arg0 + 1#64)).1] i w) := by
-  obtain ⟨hwf, hdraw, hne, hlen16, hn, hsteps⟩ := bookChecked_facts steps calls hchk
+  obtain ⟨hwf, hdraw, hne, hlen16, hn, hsteps, -⟩ := bookChecked_facts steps calls hchk
   exact driver_sound_real_of steps calls hwf hdraw hne hlen16 hn hsteps heap rounds dom r hder hreg hsel hstatus
+
+/-! ## 5. From a satisfied parent trace to the child's steps -/
+
+theorem driverSrc_cost (steps : List (Nat × Nat)) (replayId : Nat) (calls : List (Nat × Bool)) :
+    (TransparentEmit.driverSrc steps replayId calls).cost = 1 := TransparentReplay.regionC_cost ..
+
+theorem runSrc_cost (regionId : Nat) (name : String) (ncarry : Nat) (prog : List VOp) :
+    (TransparentRun.runSrc regionId name ncarry prog).cost = 1 := TransparentReplay.regionC_cost ..
+
+theorem replaySrc_cost (regionId : Nat) (calls : List (Nat × Bool)) :
+    (TransparentReplay.replaySrc regionId calls).cost = 1 := TransparentReplay.regionC_cost ..
+
+attribute [local irreducible] TransparentEmit.driverSrc TransparentReplay.replaySrc TransparentRun.runSrc
+  SP.regionC
+
+/-- Every region of the book costs one step (`trace_sound`'s `hcost`). -/
+theorem book_cost (steps : List Step) (calls : List (Nat × Bool)) :
+    ∀ src ∈ (book steps calls).srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64 := by
+  intro src h
+  rcases TransparentDriver.mem_book steps calls src h with rfl | ⟨i, hi, rfl⟩ | rfl
+  · rw [driverSrc_cost]; exact ⟨Nat.le_refl 1, by decide⟩
+  · rw [runSrc_cost]; exact ⟨Nat.le_refl 1, by decide⟩
+  · rw [replaySrc_cost]; exact ⟨Nat.le_refl 1, by decide⟩
+
+/-- **The book's hash kind is TurboSHAKE12**: the statement names it by the
+domain byte `0x1F` and `12` rounds (`SemVmBookDigest.hashKindBytes`, the
+bytes `HashSpongeKind::{domain_byte, rounds}` writes), and its sponge circuit
+(`turboshake12_64b.wprog`) is `keccakSponge64Circuit 12 0x1F`. So the
+`rounds = 12`, `dom = 0x1F` of `child_steps_of_trace` are the book's. -/
+theorem book_hashKind (steps : List Step) (calls : List (Nat × Bool)) :
+    (book steps calls).hashKind = .turboShake12 ∧
+      SemVmBookDigest.hashKindBytes (book steps calls).hashKind = [0x1F, 12] ∧
+      turboShake12Sponge64Circuit = keccakSponge64Circuit 12 0x1F :=
+  ⟨rfl, rfl, rfl⟩
+
+section Trace
+
+open PanZk.Zkvm.SemVmLinks PanZk.Zkvm.SemVmRegionsEmit.SemReg Dsig.Piop
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+/-- **The parent's constraints hold ⇒ the child's verifier steps accept on the
+real duplex.** For the book `book steps calls` the emitter writes
+(`bookChecked`), and a committed trace `T` of it whose lanes satisfy their
+regions' circuits and whose sponge tables hold TurboSHAKE12 sponge instances
+and Keccak-p[1600, 12] permutations, with the entry enabled and its root call
+the driver's (region 0, selector 0, status 0): EITHER some link check of the
+trace passes on few coins (`c.Small S`, `trace_sound`'s alternative), OR, with
+`H` the committed arena as a heap, `a₀` the entry's `arg0` and `A` the
+absorbed stream at the descriptor cell `a₀`, the drawn stream holds the drawn
+words of the duplex run of `calls` on `A` under Keccak-p[1600, 12] and every
+step's program accepts on the lane streams with stream 1 those words.
+
+Who discharges each hypothesis: `hS`, the challenge set has no repeats (the
+field's elements); `hchk` is decided by `TransparentEmit.emit`, which writes no
+book without it (it includes `LinksWF`, `trace_sound`'s `hwf`; `hcost` is
+`book_cost`); `hSat` the regions' coprocessors (`RaggedSimdWordAndCo`,
+`SimdBinExtMulCo`); `hTab`, `hComp`, `hPerm` the sponge coprocessors
+(`sponge_co`, `companion_co`, `perm_co` of `sem_vm.rs`), at the book's hash
+kind (`book_hashKind`); `hen`, `hreg`, `hsel`, `hstatus` the entry's words, which
+the parent's statement fixes.
+
+What remains outside this statement:
+* the sum-check and opening layer that turns an accepted parent proof into a
+  satisfied trace whose checks have zero defect at the coins drawn (the links'
+  sum-checks, claim batches and the commitment's opening:
+  `PortChecks.static_check_sound`, `PortChecks.aligned_link_sound`,
+  `Dsig.Piop.PointerLink.lambda_separation`, `Dsig.Spine.ClaimBatch.claim_batch_sound`),
+  and that the committed pointer chunks are one-hot;
+* the sponge coprocessor hypotheses `hTab`, `hComp`, `hPerm` and the region
+  coprocessors' `hSat`;
+* that each step's `VM` program is the Rust verifier it stands for (the
+  emitter checks its duplex positions and calls against the native run, not its
+  arithmetic). -/
+theorem child_steps_of_trace (S : List R) (hS : S.Nodup) (steps : List Step) (calls : List (Nat × Bool))
+    (hchk : bookChecked steps calls = true) (T : Trace)
+    (hSat : ∀ l ∈ tableLanes T.tabs,
+      l.1 ∈ (book steps calls).srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2)
+    (hTab : ∀ j, j < 2 ^ T.spongeLg →
+      ∃ v, turboShake12Sponge64Circuit.Sat v ∧ spongeRec T j = spongeRecOf 12 v)
+    (hComp : ∀ t ∈ T.tabs, ∀ p ∈ (compile t.1).alignedPorts, ¬ isPerm p → ∀ i, i < t.2.length →
+      ∃ v, turboShake12Sponge64Circuit.Sat v ∧ compRec T t.1 p i = spongeRecOf 12 v)
+    (hPerm : ∀ t ∈ T.tabs, ∀ p ∈ (compile t.1).alignedPorts, isPerm p → ∀ w ∈ t.2,
+      PermReal 12 (p.vals.map w))
+    (hen : T.entry entryWEn = BitVec.allOnes 64) (hreg : T.entry entryWRegion = 0#64)
+    (hsel : T.entry entryWArg1 = 0#64) (hstatus : T.entry entryWStatus = 0#64) :
+    (∃ c ∈ T.checks (R := R) (book steps calls), c.Small S) ∨
+    ((∀ n < 17 * drawn calls,
+        heapStream (heapOf T.arena) (heapOf T.arena (T.entry entryWArg0)).2 n =
+          squeezed (perm 12) calls (heapStream (heapOf T.arena) (heapOf T.arena (T.entry entryWArg0)).1) n) ∧
+      ∀ s ∈ steps, accepts s.prog (fun i w =>
+        if i = 1 then
+          squeezed (perm 12) calls (heapStream (heapOf T.arena) (heapOf T.arena (T.entry entryWArg0)).1) w
+        else laneStreams (heapOf T.arena) (heapOf T.arena (T.entry entryWArg0)).1
+          (heapOf T.arena (T.entry entryWArg0)).2 [(heapOf T.arena (T.entry entryWArg0 + 1#64)).1] i w)) := by
+  obtain ⟨-, -, -, -, -, -, hwf⟩ := bookChecked_facts steps calls hchk
+  have hc : turboShake12Sponge64Circuit = keccakSponge64Circuit 12 0x1F := rfl
+  rw [hc] at hTab hComp
+  rcases trace_sound_real S hS (book steps calls) (book_cost steps calls) hwf T hSat 12 0x1F hTab hComp hPerm
+    with ⟨-, hentry⟩ | hsmall
+  · have e1 : (recOfVals (entryRecord.map T.entry)).region = T.entry entryWRegion := rfl
+    have e2 : (recOfVals (entryRecord.map T.entry)).arg1 = T.entry entryWArg1 := rfl
+    have e3 : (recOfVals (entryRecord.map T.entry)).status = T.entry entryWStatus := rfl
+    have e0 : (recOfVals (entryRecord.map T.entry)).arg0 = T.entry entryWArg0 := rfl
+    have h := driver_sound_real steps calls hchk (heapOf T.arena) 12 0x1F (recOfVals (entryRecord.map T.entry))
+      (hentry hen) (e1.trans hreg) (e2.trans hsel) (e3.trans hstatus)
+    rw [e0] at h
+    exact Or.inr h
+  · exact Or.inl hsmall
+
+end Trace
 
 #assert_std_axioms permStep_real replays_real squeezed_append squeezed_last cursorRun_append duplexRun_append
   tick_run run_inv schedule_sound schedule_split accepts_congr driver_sound_real_of bookChecked_facts
-  driver_sound_real
+  driver_sound_real driverSrc_cost runSrc_cost replaySrc_cost book_cost book_hashKind child_steps_of_trace
 
 end PanZk.Zkvm.TransparentDuplex
