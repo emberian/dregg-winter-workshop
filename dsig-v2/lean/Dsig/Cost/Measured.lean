@@ -1,4 +1,5 @@
 import Dsig.Cost.Plan
+import Dsig.ConcreteSecurity.BinPcsShipped
 
 /-!
 # The opening model against measured proofs
@@ -121,5 +122,59 @@ def capacity26 (f0 : Nat) : HidingPlan :=
 
 #guard (capacity26 5).dataWords * 64 = 33292288
 #guard (capacity26 7).dataWords * 64 = 56885248
+
+/-! ## Exact: the bytes of real proofs, checked in Rust
+
+The bytes of an opening are an affine function of its per-stage counts (`Opening.linearBytes`).
+`crates/dsig-binfield/tests/lean_opening_bytes.rs` opens a random table at each row below, under
+both encodings and one and two claims, and requires `BinPcsProof::to_bytes().len()` to be the
+constant plus the coefficients times the counts `OpenedCounts::of` reads off the proof. -/
+
+def gateRows : List Row :=
+  (shippedRows.filter fun r =>
+    (r.bitVars == 13 || r.bitVars == 17 || r.bitVars == 22) && r.target == .classical128
+      || r.bitVars == 18 && r.target == .qrom128)
+  ++ semTurnRows.filter fun r => r.target == .qrom128 && (r.bitVars == 20 || r.bitVars == 23)
+
+def encName : Encoding → String
+  | .merged => "merged"
+  | .canopy => "canopy"
+
+def gateLine (r : Row) (e : Encoding) (claims : Nat) : String :=
+  let (k, fib, sib) := Opening.linearBytes ⟨r, e, .full⟩ claims
+  let t := match r.target with
+    | .classical128 => "c"
+    | .qrom128 => "q"
+  s!"bytes n={r.bitVars} target={t} rate={r.logInvRate} folds={",".intercalate (r.folds.map toString)} final={r.finalVars} pow={r.powBits} q={r.queries} enc={encName e} claims={claims} const={k} fibers={",".intercalate (fib.map toString)} siblings={",".intercalate (sib.map toString)}"
+
+/--
+info: bytes n=13 target=c rate=1 folds=1 final=6 pow=0 q=463 enc=merged claims=1 const=5888 fibers=16 siblings=48
+bytes n=13 target=c rate=1 folds=1 final=6 pow=0 q=463 enc=merged claims=2 const=8448 fibers=16 siblings=48
+bytes n=13 target=c rate=1 folds=1 final=6 pow=0 q=463 enc=canopy claims=1 const=12040 fibers=16 siblings=48
+bytes n=13 target=c rate=1 folds=1 final=6 pow=0 q=463 enc=canopy claims=2 const=14600 fibers=16 siblings=48
+bytes n=17 target=c rate=1 folds=4,1 final=6 pow=8 q=452 enc=merged claims=1 const=6600 fibers=88,80 siblings=48,48
+bytes n=17 target=c rate=1 folds=4,1 final=6 pow=8 q=452 enc=merged claims=2 const=9160 fibers=88,80 siblings=48,48
+bytes n=17 target=c rate=1 folds=4,1 final=6 pow=8 q=452 enc=canopy claims=1 const=25048 fibers=88,80 siblings=48,48
+bytes n=17 target=c rate=1 folds=4,1 final=6 pow=8 q=452 enc=canopy claims=2 const=27608 fibers=88,80 siblings=48,48
+bytes n=22 target=c rate=2 folds=5,2 final=9 pow=18 q=181 enc=merged claims=1 const=25080 fibers=216,160 siblings=48,48
+bytes n=22 target=c rate=2 folds=5,2 final=9 pow=18 q=181 enc=merged claims=2 const=27640 fibers=216,160 siblings=48,48
+bytes n=22 target=c rate=2 folds=5,2 final=9 pow=18 q=181 enc=canopy claims=1 const=49672 fibers=216,160 siblings=48,48
+bytes n=22 target=c rate=2 folds=5,2 final=9 pow=18 q=181 enc=canopy claims=2 const=52232 fibers=216,160 siblings=48,48
+bytes n=18 target=q rate=3 folds=4 final=8 pow=0 q=184 enc=merged claims=1 const=14208 fibers=128 siblings=48
+bytes n=18 target=q rate=3 folds=4 final=8 pow=0 q=184 enc=merged claims=2 const=16768 fibers=128 siblings=48
+bytes n=18 target=q rate=3 folds=4 final=8 pow=0 q=184 enc=canopy claims=1 const=26504 fibers=128 siblings=48
+bytes n=18 target=q rate=3 folds=4 final=8 pow=0 q=184 enc=canopy claims=2 const=29064 fibers=128 siblings=48
+bytes n=20 target=q rate=6 folds=5 final=9 pow=0 q=90 enc=merged claims=1 const=24688 fibers=256 siblings=48
+bytes n=20 target=q rate=6 folds=5 final=9 pow=0 q=90 enc=merged claims=2 const=27248 fibers=256 siblings=48
+bytes n=20 target=q rate=6 folds=5 final=9 pow=0 q=90 enc=canopy claims=1 const=30840 fibers=256 siblings=48
+bytes n=20 target=q rate=6 folds=5 final=9 pow=0 q=90 enc=canopy claims=2 const=33400 fibers=256 siblings=48
+bytes n=23 target=q rate=6 folds=5,3 final=9 pow=0 q=90 enc=merged claims=1 const=25240 fibers=216,320 siblings=48,48
+bytes n=23 target=q rate=6 folds=5,3 final=9 pow=0 q=90 enc=merged claims=2 const=27800 fibers=216,320 siblings=48,48
+bytes n=23 target=q rate=6 folds=5,3 final=9 pow=0 q=90 enc=canopy claims=1 const=37544 fibers=216,320 siblings=48,48
+bytes n=23 target=q rate=6 folds=5,3 final=9 pow=0 q=90 enc=canopy claims=2 const=40104 fibers=216,320 siblings=48,48
+-/
+#guard_msgs in
+#eval IO.println ("\n".intercalate (gateRows.flatMap fun r =>
+  [Encoding.merged, .canopy].flatMap fun e => [1, 2].map fun k => gateLine r e k))
 
 end Dsig.Cost.Measured

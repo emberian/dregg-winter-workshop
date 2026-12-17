@@ -134,6 +134,20 @@ def bytesWith {α} [Add α] [Mul α] [Sub α] (c : Nat → α) (o : Opening) (cl
 def exactBytes (o : Opening) (claims : Nat) (opened : List (Opened Nat)) : Bytes Nat :=
   o.bytesWith id claims opened
 
+/-- The bytes as an affine function of the per-stage counts, read off `bytesWith` over `Int` at
+zero and at each unit count: `(constant, per-stage fiber coefficients, per-stage sibling
+coefficients)`. A later stage's fiber leaves out one symbol per fiber of the stage before it, so a
+fiber coefficient is negative-going by `40` for every stage but the last. -/
+def linearBytes (o : Opening) (claims : Nat) : Int × List Int × List Int :=
+  let zero : List (Opened Int) := (List.range o.stages).map fun _ => ⟨0, 0⟩
+  let tot := fun (xs : List (Opened Int)) => (o.bytesWith Int.ofNat claims xs).total
+  let k := tot zero
+  let fib := (List.range o.stages).map fun i =>
+    tot (zero.set i ⟨1, 0⟩) - k
+  let sib := (List.range o.stages).map fun i =>
+    tot (zero.set i ⟨0, 1⟩) - k
+  (k, fib, sib)
+
 end Opening
 
 /-! ## The counts a query set opens -/
