@@ -18,6 +18,7 @@ later phases read every position through the token lemmas of `IntMulCColRun`.
 * `phase2b_runs`: the receiver's second batch (`b2Fn`) runs `toTree1` and then
   `batchTreeRed tree1` framed with the column phase's claim, ending in the second batch's state
   at its depth (`encBT`), the column phase's output, and a list extending `colFn`'s.
+-/
 
 namespace Dsig.Verifier.IntMulCColPhase
 
