@@ -5,7 +5,7 @@
     "dreggference/lean/Dreggference/ColDispute.lean": "02d843ffc909f5923fd792a6594af05aeb2eb66897fcf2aa51eba8cf2ce38dc4",
     "dreggference/lean/Dreggference/CourtNoFramingReduction.lean": "cdce18828c5a93769d1fdd00cd779419654ee0107c257600a03d470fc2347ef1",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsAffine.lean": "f2a306b5cb9af080ba3607b5277a0ea581565b08d587d45d55784de60670e2ae",
-    "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsPlan.lean": "382a9f21554b5fe95878b12c5fff46acf5217778eb302096c9404937e7f7e002",
+    "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsPlan.lean": "0ffb29e73e3250a5fd250b765e8b4ebaff60b2d4a2b96fdd75e9f394112692e3",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsShipped.lean": "ddb9451fa830236086e6c9ba4a0a4c85c53c36687855944c70fc4ad2073048b6",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinZkPlan.lean": "7b4282686c8eda357dc543de4f3c91b08e10ed95fe7d4882a61f449528050f55",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinZkShipped.lean": "b53aa6a57530921f7ace818d134796e89b809e41603211915e41355f8e1ea0c7",
@@ -33,10 +33,10 @@
     "hfhss/lean/Hfhss/StreamReinsPire.lean": "955a9fdb23b9b77087ef56b7931322daf422d76c122a4a0498e5638e5c14f9bf",
     "hfhss/lean/Hfhss/StreamReinsPireGame.lean": "668d415971c2e87e94be0168bbd1ebf10194be97b98203a67fb3d9f181fa374d",
     "hfhss/lean/Hfhss/ThresholdQuorumPhaseSim.lean": "9fde6ca7b8ca44f438dc2e5451e3a47360abfb4c10179aabea122d4bd6ac72c2",
-    "panzk/lean/PanZk/Bushel/CommonsMindModel.lean": "e5c4396616087ce750fb9e6322c292e6d8eeadd0705de0010f86a8f928afb6b2",
-    "panzk/lean/PanZk/Bushel/IdealVatWorld.lean": "f676568682a4eb0ef657bfd68e162a95183af6fe2a1c657812dd4f40a9c835f1",
+    "panzk/lean/PanZk/Bushel/CommonsMindModel.lean": "73efa20a6f2b5439dc728c060f3336bc35b7cc08781a88f6e52f1ca0b4f9c0d4",
+    "panzk/lean/PanZk/Bushel/IdealVatWorld.lean": "485f3f0744e0d7e8c33c554860e1db598e1838f46fc46f7032552257cb339792",
     "panzk/lean/PanZk/Bushel/PrefixUmem.lean": "a64e3a5e5400fe6e19cafae9fceb964d83461a8632d073c5e206395b023eafac",
-    "panzk/lean/PanZk/Bushel/RefinementContract.lean": "802c4a02d3da854e08fd9b38a9cef3f155caf1af5c9a598b5557ba23d0262121",
+    "panzk/lean/PanZk/Bushel/RefinementContract.lean": "0a2adfdfe7003583a3f915c0de1f14eaf66eeec2b986485e185a1edb285a76b9",
     "panzk/lean/PanZk/Bushel/UmemPcm.lean": "d4bba43cc0b3aee95cda7e49f3ec92ff4923371df6a1c5c9ade40ed90f6f8057",
     "panzk/lean/PanZk/Zkvm/ExecLookup.lean": "d558614985ac610efcd26d8d9a5657ed3f53d6692f24b2818ca41bd59fa13841",
     "panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean": "af795cd168bd9e518c5675e76d7b4b92ad8367f607a0c1eaf34b6b028f63d7ce",
@@ -86,6 +86,78 @@
         "token": "implemented_by",
         "max": 1,
         "reason": "Pairs the opaque `evalStrings` with the unsafe evaluator above; audit tooling only."
+      },
+      {
+        "file": "dreggference/lean/Dreggference/D12Chain.lean",
+        "token": "admit",
+        "max": 5,
+        "reason": "`admit` is the D12 room admission decision `D12Room.admit` (def at D12Room.lean) and its uses, not the tactic. Renaming the decision removes this entry."
+      },
+      {
+        "file": "dreggference/lean/Dreggference/D12Ledger.lean",
+        "token": "admit",
+        "max": 6,
+        "reason": "`admit` is the D12 room admission decision `D12Room.admit` (def at D12Room.lean) and its uses, not the tactic. Renaming the decision removes this entry."
+      },
+      {
+        "file": "dreggference/lean/Dreggference/D12Room.lean",
+        "token": "admit",
+        "max": 3,
+        "reason": "`admit` is the D12 room admission decision `D12Room.admit` (def at D12Room.lean) and its uses, not the tactic. Renaming the decision removes this entry."
+      },
+      {
+        "file": "dreggference/lean/Dreggference/R1Circulation.lean",
+        "token": "admit",
+        "max": 2,
+        "reason": "`admit` is a local hypothesis name (`have admit : admitSpend ...`), not the tactic."
+      },
+      {
+        "file": "dreggference/lean/Dreggference/RowService/Liveness.lean",
+        "token": "admit",
+        "max": 9,
+        "reason": "`admit` is the row-service admission predicate `Liveness.admit` and its uses, not the tactic."
+      },
+      {
+        "file": "panzk/lean/PanZk/Bushel/ProofRepository.lean",
+        "token": "admit",
+        "max": 7,
+        "reason": "`admit` is the binder name of the entry-admission predicate (`(admit : Entry → Prop)`), not the tactic."
+      },
+      {
+        "file": "dreggference/lean/Dreggference/Evm/P3ExitForms.lean",
+        "token": "unsafe",
+        "max": 1,
+        "reason": "Meta-level `liftTermElabM <| unsafe do` evaluation inside the file's pin-check command (reads the emitted bytes and compares them with the pinned file at elaboration); proves nothing."
+      },
+      {
+        "file": "dreggference/lean/Dreggference/Evm/P3ExitTape.lean",
+        "token": "unsafe",
+        "max": 1,
+        "reason": "Meta-level `liftTermElabM <| unsafe do` evaluation inside the file's pin-check command (reads the emitted bytes and compares them with the pinned file at elaboration); proves nothing."
+      },
+      {
+        "file": "dreggference/lean/Dreggference/Evm/P3OrdinaryTape.lean",
+        "token": "unsafe",
+        "max": 1,
+        "reason": "Meta-level `liftTermElabM <| unsafe do` evaluation inside the file's pin-check command (reads the emitted bytes and compares them with the pinned file at elaboration); proves nothing."
+      },
+      {
+        "file": "dreggference/lean/Dreggference/Evm/P3S03Forms.lean",
+        "token": "unsafe",
+        "max": 1,
+        "reason": "Meta-level `liftTermElabM <| unsafe do` evaluation inside the file's pin-check command (reads the emitted bytes and compares them with the pinned file at elaboration); proves nothing."
+      },
+      {
+        "file": "dreggference/lean/Dreggference/Evm/P3S03Graph.lean",
+        "token": "unsafe",
+        "max": 1,
+        "reason": "Meta-level `liftTermElabM <| unsafe do` evaluation inside the file's pin-check command (reads the emitted bytes and compares them with the pinned file at elaboration); proves nothing."
+      },
+      {
+        "file": "panzk/lean/PanZk/Native/Words.lean",
+        "token": "@[extern]",
+        "max": 3,
+        "reason": "Native accelerators for compiled executables: `ts12`, `readWord`, `writeWord` run C (panzk_ts12, panzk_read_word, panzk_write_word) in compiled code; the kernel and every proof use the Lean bodies (`hashSpec` and the ByteArray reads/writes), so the C must agree with them."
       }
     ]
   },
