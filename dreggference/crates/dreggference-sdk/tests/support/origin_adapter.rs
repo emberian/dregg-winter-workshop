@@ -1,4 +1,4 @@
-//! Only the checkpoint is injected. On a staged fill, the final packet
+//! The local test committee signs the captured execution hash. On a staged fill, the final packet
 //! verifies the uploaded witness, pays the solver and closes the scratch
 //! account atomically. A fresh process recovers the buyer's opening.
 use super::*;
@@ -170,6 +170,7 @@ pub(super) fn exercise(
     };
     let escrow = reservation(program, watch.intent);
     let mut funded = LiteSVM::new();
+    finality::enroll(&mut funded, &lane);
     funded
         .add_program_from_file(program, program_path())
         .unwrap();
@@ -236,17 +237,9 @@ pub(super) fn exercise(
         });
         let mut price = funding;
         let mut vm = funded.clone();
-        let checkpoint = Address::new_unique();
-        let cp = Account {
-            data: [&b"DRGXCP01"[..], &lane.spine_scope, &raw].concat(),
-            owner: Address::from([0xce; 32]),
-            lamports: vm.minimum_balance_for_rent_exemption(132),
-            executable: false,
-            rent_epoch: 0,
-        };
-        vm.set_account(checkpoint, cp.clone()).unwrap();
+        let checkpoint = finality::write(&mut vm, adapter, &raw);
         let source = checkpoint;
-        let retained = cp.clone();
+        let retained = vm.get_account(&source).unwrap();
         let tip = Checkpoint::decode(&raw).unwrap();
         let cursor = Keypair::new();
         let walk_relay = Relay {
@@ -357,6 +350,69 @@ pub(super) fn exercise(
                     })
                     .unwrap()
             };
+            if claimed
+                && walk.is_none()
+                && rule == RefundRule::ProvenEmpty
+                && raw.as_slice()
+                    == include_bytes!(
+                        "../../../dreggference-wire/tests/fixtures/solana-fill-evidence/pin.bin"
+                    )
+            {
+                use solana_program_runtime::__private::InstructionError;
+                use solana_transaction_error::TransactionError;
+                // Same owner and exact bytes at any other address are insufficient.
+                let mut copied = vm.clone();
+                let alias = Address::new_unique();
+                copied.set_account(alias, retained.clone()).unwrap();
+                let mut aliased = packets.clone();
+                let last = aliased.last_mut().unwrap();
+                let at = last.iter().position(|ix| ix.program_id == adapter).unwrap();
+                assert_eq!(last[at].accounts[0].pubkey, source);
+                last[at].accounts[0].pubkey = alias;
+                for upload in &aliased[..aliased.len() - 1] {
+                    send_packet(&mut copied, upload, &signers, true, 0);
+                }
+                assert_eq!(
+                    finality::tx(&mut copied, aliased.last().unwrap(), &signers),
+                    Err(TransactionError::InstructionError(
+                        at as u8,
+                        InstructionError::InvalidAccountData
+                    ))
+                );
+                assert_eq!(copied.get_account(&escrow).unwrap(), open);
+                // Reuse the exact funded account and actual witness on both forks.
+                for optimistic in [false, true] {
+                    let mut fork = funded.clone();
+                    time(&mut fork, now);
+                    if optimistic {
+                        finality::optimistic(&mut fork, adapter, &raw);
+                    }
+                    for upload in &packets[..packets.len() - 1] {
+                        send_packet(&mut fork, upload, &signers, true, 0);
+                    }
+                    let last = packets.last().unwrap();
+                    let at = last.iter().position(|ix| ix.program_id == adapter).unwrap();
+                    let reason = if optimistic {
+                        InstructionError::InvalidInstructionData
+                    } else {
+                        InstructionError::InvalidAccountData
+                    };
+                    assert_eq!(
+                        finality::tx(&mut fork, last, &signers),
+                        Err(TransactionError::InstructionError(at as u8, reason))
+                    );
+                    assert_eq!(fork.get_account(&escrow).unwrap(), open);
+                    assert_eq!(fork.get_balance(&solver).unwrap_or(0), 0);
+                    eprintln!(
+                        "funded fill refused with {} head",
+                        if optimistic {
+                            "attested-only target under sibling"
+                        } else {
+                            "uninitialized"
+                        }
+                    );
+                }
+            }
             if let (Some((raw, w)), Expected::History(_, archive)) = (&walk, &expected) {
                 assert_eq!(raw.pin(), w.pin());
                 eprintln!("raw control");

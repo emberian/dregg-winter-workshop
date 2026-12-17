@@ -1,6 +1,7 @@
 //! Signed v1 transactions for a checkpoint-backed response. The fee
 //! payer and a fresh ephemeral result key sign. Neither party to the
-//! reservation needs to come back online. No checkpoint is published here.
+//! reservation needs to come back online. The ethereum module submits a
+//! separate finalized checkpoint update to the private cluster writer.
 
 use super::{
     recovery::{Next, Observation, Snapshot},
@@ -123,6 +124,22 @@ impl Relay {
         self.stage(state, Some(verified.index), bytes, response, rent_min)
     }
 
+    const PAGE: usize = 3200;
+
+    fn chunk(&self, adapter: Address, op: u8, start: usize, bytes: &[u8]) -> Instruction {
+        Instruction {
+            program_id: adapter,
+            accounts: vec![
+                AccountMeta::new_readonly(
+                    if op == 4 { self.payer } else { self.checkpoint },
+                    op == 4,
+                ),
+                AccountMeta::new(self.result, true),
+            ],
+            data: [&[op][..], &(start as u32).to_le_bytes(), bytes].concat(),
+        }
+    }
+
     // Some(index) denotes an insertion, None a proven post-expiry gap.
     fn stage(
         &self,
@@ -133,22 +150,10 @@ impl Relay {
         rent_min: impl Fn(usize) -> u64,
     ) -> Result<Vec<Vec<Instruction>>, &'static str> {
         let adapter = state.watch.policy.adapter;
-        const PAGE: usize = 3200;
         let size = 12 + bytes.len();
         let mut packets = vec![];
         // Both the first and last chunks can be the same packet.
         let mut cursor = 0;
-        let chunk = |op: u8, start: usize, end: usize| Instruction {
-            program_id: adapter,
-            accounts: vec![
-                AccountMeta::new_readonly(
-                    if op == 4 { self.payer } else { self.checkpoint },
-                    op == 4,
-                ),
-                AccountMeta::new(self.result, true),
-            ],
-            data: [&[op][..], &(start as u32).to_le_bytes(), &bytes[start..end]].concat(),
-        };
         let create = ix_create_scan_evidence_account(
             &adapter,
             &self.payer,
@@ -157,7 +162,7 @@ impl Relay {
             size,
         );
         let op = if index.is_some() { 5 } else { 6 };
-        let mut finish = vec![chunk(op, 0, 0)];
+        let mut finish = vec![self.chunk(adapter, op, 0, &[])];
         if let Some(position) =
             index.filter(|&i| i != 0 && state.watch.policy.rule == super::RefundRule::ProvenEmpty)
         {
@@ -193,20 +198,20 @@ impl Relay {
         );
         if history::packet_room(&self.payer, &frame, 3).is_some_and(|room| bytes.len() <= room) {
             frame.pop();
-            frame[1] = chunk(op, 0, bytes.len());
+            frame[1] = self.chunk(adapter, op, 0, bytes);
             return Ok(vec![frame]);
         }
-        while cursor == 0 || bytes.len() - cursor > PAGE {
-            let end = (cursor + PAGE).min(bytes.len() - 1);
+        while cursor == 0 || bytes.len() - cursor > Self::PAGE {
+            let end = (cursor + Self::PAGE).min(bytes.len() - 1);
             let mut upload = vec![];
             if cursor == 0 {
                 upload.push(create.clone());
             }
-            upload.push(chunk(4, cursor, end));
+            upload.push(self.chunk(adapter, 4, cursor, &bytes[cursor..end]));
             packets.push(upload);
             cursor = end;
         }
-        finish[0] = chunk(op, cursor, bytes.len());
+        finish[0] = self.chunk(adapter, op, cursor, &bytes[cursor..]);
         packets.push(finish);
         Ok(packets)
     }
@@ -334,4 +339,5 @@ impl Relay {
     }
 }
 
+pub mod ethereum;
 pub mod history;

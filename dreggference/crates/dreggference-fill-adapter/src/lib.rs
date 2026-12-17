@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Local checkpoint adapter. The configured checkpoint program stands in
-//! for finality. It chooses the block, chain, immutable vault and Spine.
+//! The enrolled native Fulu writer advances one private cluster checkpoint.
+//! Neither the uninitialized head nor another account of the same owner is a tip.
 //! The witness is untrusted. Only the adapter writes the origin root.
 #![cfg_attr(target_os = "solana", no_std)]
 
 use dreggference_wire::solana_fill::{
     evidence::{
         history::{self, Cursor},
-        verify, verify_empty, Checkpoint,
+        verify, verify_empty, Checkpoint, ETH_FINAL, ETH_HEAD, ETH_HEAD_BYTES, ETH_WRITER,
     },
     origin::{ABSENCE_TAG, FIRST_TAG, INDEXED_TAG, STAGING_TAG},
 };
@@ -20,7 +20,6 @@ pinocchio::default_allocator!();
 #[cfg(target_os = "solana")]
 pinocchio::nostd_panic_handler!();
 
-const CHECKPOINT_PROGRAM: Address = Address::new_from_array([0xce; 32]);
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
 
 /// 1 and 2 accept inline fill and gap. 4 uploads a signed prefix.
@@ -65,9 +64,10 @@ pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
     let cursor = if historical {
         Some(Cursor::decode(&checkpoint).ok_or(BAD)?)
     } else {
-        if !first.owned_by(&CHECKPOINT_PROGRAM)
-            || checkpoint.len() != 132
-            || &checkpoint[..8] != b"DRGXCP01"
+        if first.address() != &Address::new_from_array(ETH_HEAD)
+            || !first.owned_by(&Address::new_from_array(ETH_WRITER))
+            || checkpoint.len() != ETH_HEAD_BYTES
+            || &checkpoint[..8] != ETH_FINAL
         {
             return Err(ProgramError::InvalidAccountData);
         }

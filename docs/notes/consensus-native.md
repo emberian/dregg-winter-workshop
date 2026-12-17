@@ -1,5 +1,111 @@
 # What the handoff actually proves
 
+The Lean Solana client result depends on a **patch against
+`~/dev/dregg-lean-solana` outside this repository**. The
+[patch and reproduction notes](../../consensus/research/lean-client/README.md)
+describe that fork. A workshop checkout by itself cannot reproduce the
+client result. The Ethereum checkpoint writer uses a separate Rust verifier.
+
+## Ethereum finality now gates the Solana fill
+
+16 December 2026, board #1780. The [native checkpoint program](../../dreggference/crates/dreggference-eth-checkpoint/src/lib.rs)
+runs the [Fulu verifier](../../consensus/src/bin/eth_replay/mod.rs) in
+the Agave runtime. The adapter requires the writer ID, the **one enrolled
+account address**, the exact 212-byte layout and the published DRGXCP02 tag.
+The genesis DRGXIN02 account cannot authorize a fill. Neither can an
+identical copy under the right owner at another address. The legacy
+private relay's DRGXCP01 export has no authority over this path.
+
+A permissionless [SDK submission](../../dreggference/crates/dreggference-sdk/src/spine_vault/origin/adapter/ethereum.rs)
+uses the adapter's signed upload and close instructions. Publication
+reads the assembled evidence without trusting the upload keys. The
+caller requests a specific execution hash. Only a matching **finalized**
+execution leaf can advance the head. The writer checks the current
+committee against the retained beacon root, verifies SSZ execution and
+finality branches and a two-thirds BLS aggregate, and checks a committee
+handoff when the next period signs. It retains the new finalized beacon
+root and slot. Chain, vault, runtime digest, Spine, genesis validators
+root and the trusted observation ceiling remain unchanged.
+
+### What the tests distinguish
+
+* The historical mainnet update contains both a signed attested execution
+  block at 26,635,769 and a finalized block at 26,635,692. The first
+  request returns the writer's target-mismatch error after signature
+  verification. The second advances the checkpoint to beacon slot
+  15,876,128. The mainnet capture has no workshop fill.
+* The [funded SDK test](../../dreggference/crates/dreggference-sdk/tests/support/origin_adapter.rs)
+  uses two **real Osaka block 3 headers with the same parent**. One
+  contains a valid fill. The other reaches expiry with no fill. The
+  [test committee](../../dreggference/crates/dreggference-sdk/tests/support/finality.rs)
+  uses 512 local BLS keys and synthetic SSZ envelopes around these
+  execution hashes. The SBF programs check actual header, code, account,
+  storage, receipt and order evidence. The test binds the approved code
+  digest independently of the supplied fill.
+* In the losing branch the committee attests the fill while only its
+  parent is final. A later update finalizes the competing block and
+  attests its captured child. The original fill fails **at the adapter
+  instruction**. Escrow and solver balances stay unchanged. A separate
+  bank fork finalizes the fill's own hash and the same evidence pays the
+  solver 5,000,000,000 test lamports. The two forks diverged before
+  finalization. Neither run rolled back a finalized payment.
+
+Two writer tests and five SDK checks passed on hbox. The second-update
+test rejects an otherwise signed successor that opens a different
+same-slot parent. Changing a finality branch under an intact aggregate
+also fails. The original successor passes. A later signature past the
+receiver's fixed ceiling fails without moving the head.
+
+| Update | Payload | Uploads + publish + closes | Signatures | Temporary rent | Fees |
+|---|---:|---:|---:|---:|---:|
+| Mainnet fixture | 137,354 B | 45 + 1 + 3 | 97 | 699,891,920 | 485,000 |
+| Private committee | 59,197 B | 19 + 1 + 1 | 41 | 301,431,960 | 205,000 |
+
+Figures are for the local 4,096-byte signed frame profile. Rent and
+fees are test lamports. Closing returned all page rent. These counts
+exclude the separate escrow, claim and negative controls. The real
+mainnet capture includes transaction and receipt material the writer
+does not need. Its publication transaction took 75.68 ms in one
+optimized LiteSVM run, excluding upload and close. The private hbox
+logs are `writer.log`, `writer-only.log` and `funded.log` under
+`/home/hbox/lanes/dww-ethfill.GNCL5xMw`.
+
+### Reproduction on hbox
+
+From a private workspace with SBF v3 and cached Cargo dependencies:
+
+```sh
+export SWARM_MEM_MAX=10G CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 DSIG_THREADS=2
+export SOLANA_RAYON_THREADS=2 TOKIO_WORKER_THREADS=2
+out=$(mktemp -d)
+for crate in dreggference-fill-adapter dreggference-program; do
+  swarm-build cargo-build-sbf --arch v3 -j2 --manifest-path "dreggference/crates/$crate/Cargo.toml" \
+    --sbf-out-dir "$out" -- --offline --locked
+done
+export DREGG_FILL_ADAPTER_SO="$out/dreggference_fill_adapter.so"
+export DREGG_PROGRAM_SO="$out/dreggference_program.so"
+swarm-build cargo test --locked --offline -j2 -p dreggference-eth-checkpoint --lib
+swarm-build cargo test --locked --offline -j2 -p dreggference-sdk --test solana_origin -- \
+  finality:: origin_adapter::signed_checkpoint_settlement --include-ignored --nocapture --test-threads=1
+```
+
+Use the built-in order fixtures, with SOLANA_EVIDENCE_DIR unset. Signed
+SBF tests require the two binaries. The ordinary mainnet refusal test
+can use a read-only archive account without an SBF build.
+
+**Trust boundary.** The workshop installs a native built-in and a trusted
+genesis state in LiteSVM. Stock Solana lacks this built-in. The private
+runtime must enforce the canonical account and program installation.
+The verifier assumes independently authenticated bootstrap and lane
+parameters, the Fulu domain, registered committee keys and Ethereum
+consensus safety. It does not re-execute Ethereum. The fixed observation
+ceiling spans at most two committee periods from the initial anchor.
+Later use needs a fresh independent trust decision. Missing evidence
+cannot advance the head. The built-in's fixed 100,000 CU is a local
+charge, not a calibrated price for BLS, hashing or JSON parsing.
+
+## Separate reservation audit
+
 16 December 2026. This audit follows one buyer from selection to
 collection of the signed capacity receipts. The [shared broker](../../dreggference/crates/dreggference-sdk/examples/shared_service.rs)
 is a pre-funding example with simulated chain state, prices and time.

@@ -1,6 +1,6 @@
-//! Native offline replay of the captured December mainnet Fulu interval.
-//! The checkpoint, genesis root,
-//! observation cutoff and transaction question are reader-owned constants.
+//! Strict Fulu updates for the native checkpoint writer and offline replay.
+//! The receiver supplies the anchor and cutoff. Only the CLI fixes the
+//! historical mainnet checkpoint and transaction question.
 //! Trust requires a fresh independent checkpoint, Ethereum sync-committee/PoP
 //! assumptions and data availability; this historical replay establishes no live freshness.
 mod rlp;
@@ -16,6 +16,8 @@ type Word = [u8; 32];
 const ANCHOR: u64 = 15867904;
 const OBSERVED: u64 = 15879380;
 const PERIOD: u64 = 8192;
+const FULU_START: u64 = 411_392 * 32;
+pub const UPDATE_LIMIT: usize = 192 * 1024;
 const CHECKPOINT: &str = "173df03aed0a96410ca4008cfd5b571d7ec951c0fe5ebbf6bd1fc63f8e0b4e44";
 const GENESIS: &str = "4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95";
 const TX: &str = "b9464fb6d3fdd4539d7fae7f3d854cf94eda093b65b06079b5eb289a4db0b143";
@@ -269,7 +271,7 @@ fn advance<'a>(
         .map(|(_, k)| k)
         .collect();
     require(3 * participating.len() >= 2 * 512, "quorum")?;
-    require(411392 * 32 < sig && sig <= pin.observed, "domain fork")?;
+    require(FULU_START < sig && sig <= pin.observed, "domain fork")?;
     let fork = pair(padded(&[6, 0, 0, 0]), pin.genesis);
     let mut domain = [0; 32];
     domain[0] = 7;
@@ -336,7 +338,7 @@ fn checked<'a>(pin: Anchor, d: &'a Value) -> Check<(Option<Advance<'a>>, Advance
 }
 
 pub fn finalized(pin: Anchor, evidence: &[u8]) -> Check<Finalized> {
-    require(evidence.len() <= 192 * 1024, "update budget")?;
+    require(evidence.len() <= UPDATE_LIMIT, "update budget")?;
     let d: Value = serde_json::from_slice(evidence).map_err(|_| "update JSON")?;
     let (_, last) = checked(pin, &d)?;
     Ok(Finalized {
