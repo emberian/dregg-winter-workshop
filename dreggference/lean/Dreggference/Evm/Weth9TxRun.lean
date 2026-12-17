@@ -183,10 +183,10 @@ theorem transfer_tx {block : BlockContext} {state : State} {bout : BlockOutput}
     (by rw [hwarm]; simpa using hpA) (by rw [hwarm]; simpa using hpB) hgas
   obtain ⟨E, hrun, hE⟩ := Res.of_finished hres
   have hw : WritesOnlyStorage token (entryState block state a tx token) E := by
-    have h1 := transfer_rel (context block state a tx token) (by show state.getCode token = code; exact hcode)
+    have h1 := transfer_run (context block state a tx token) (by show state.getCode token = code; exact hcode)
       args hargs hcd (entryState block state a tx token) rfl rfl
     rw [h1] at hres
-    have h2 := Tree.run_finished_writesOnlyStorage _ _ _ _ _ hres
+    have h2 := Tree.run_finished_writesOnlyStorage _ _ _ _ _ hres (Tree.callFree_of_closed transfer_lift.2)
     rw [← hE] at h2
     exact writesOnlyStorage_strip.mp (writesOnlyStorage_strip_left.mp h2)
   have hEgas : E.machine.gasLeft = (tx.gasLimit - a.intrinsicGas) - (8662 + pA + pB) := by

@@ -128,6 +128,7 @@ theorem stepCore_sload (pc : Nat) (ctx : CallContext) (s : Frame.State) :
 theorem sload_cont {env : Env} {σ : SymState} {k : Tree}
     (hat : PlainOp.At env.ctx.code σ.pc .sload)
     {kx : Expr} {rest : List Expr} (hσ : σ.stack = kx :: rest) (hlen : σ.stack.length ≤ 1024)
+    (hcalled : σ.called = false)
     (hk : Cont env { σ with pc := σ.pc + 1, stack := .load σ.store kx :: rest } k) :
     Cont env σ (.sload kx k) := by
   intro s hm
@@ -165,12 +166,12 @@ theorem sload_cont {env : Env} {σ : SymState} {k : Tree}
       · rw [keep.1]
         show _ :: _ = (Expr.load σ.store kx).eval env :: _
         congr 1
-        exact hm.store _
+        exact hm.store hcalled _
       · simpa [hσ] using hlen
       · rw [keep.1]; exact hm.mem
       · rw [keep.1]; exact hm.size
       · exact hm.aligned
-      · intro key; rw [keep.2.1]; exact hm.store key
+      · intro hc key; rw [keep.2.1]; exact hm.store hc key
       · intro j hj; rw [keep.1]; exact hm.rd j hj
     rw [strip_applyReadTouch, strip_applyReadTouch]
     rfl
@@ -257,14 +258,14 @@ theorem sstore_cont {env : Env} {σ : SymState} {k : Tree}
       · rw [applyStoreTouch_machine]; exact hm.mem
       · rw [applyStoreTouch_machine]; exact hm.size
       · exact hm.aligned
-      · intro key
+      · intro hc key
         rw [applyStoreTouch_world_write _ _ _ _ (by rw [ht])]
         show (State.get (s.world.state.setStorageValue env.ctx.recipient _ _) env.ctx.recipient).storage.get key = _
         rw [State.setStorageValue_get_self]
         show (Storage.set _ _ _).get key = if key = kx.eval env then vx.eval env else σ.store.eval env key
         by_cases hk : key = kx.eval env
         · subst hk; rw [if_pos rfl, Storage.get_set_self]
-        · rw [if_neg hk, Storage.get_set_ne _ (Ne.symm hk), ← hm.store key]
+        · rw [if_neg hk, Storage.get_set_ne _ (Ne.symm hk), ← hm.store hc key]
       · intro j hj
         rw [applyStoreTouch_machine]
         have hrd := SstoreRow.step_returnData (SstoreRow.ofRules env.ctx.block.rules) env.ctx.isStatic
@@ -363,10 +364,10 @@ theorem eff_cont {env : Env} {σ : SymState} {k : Tree} {op : PlainOp} {n m : Na
         rfl
       · show ((List.range' σ.obs m).map Expr.obs ++ rest).length ≤ 1024
         simp; omega
-      · intro key
+      · intro hcl key
         show (Jaune.State.get t.world.state env.ctx.recipient).storage.get key = _
         rw [hloc.store env.ctx s _ t hc]
-        exact hm.store key
+        exact hm.store hcl key
       · intro j hj
         show t.machine.returnData = _ ∧ _
         rw [hloc.rd env.ctx s _ t hn' hc]

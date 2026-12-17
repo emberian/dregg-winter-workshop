@@ -1,0 +1,264 @@
+-- SPDX-License-Identifier: Apache-2.0 OR MIT
+import Dreggference.Evm.SymTrace
+
+/-!
+# The record of a message call, and the composition of a caller's and a callee's statements
+
+A lifted caller's tree reaches its callee through `call` nodes, whose run takes the child's
+settled result from Jaune: `settled child`, which for a child that runs code is
+`Frame.run cr >>= settle child`. `CallRecord` is what passes between the two frames: the child
+frame (its message, and the caller's state it was spawned from, of which entering reads the
+world, the substate and the trail) and its settled result.
+
+`Tree.runWith sub` is the caller's tree run with each child's settled result taken from `sub`
+where `sub` gives one. `compose` is the theorem that makes a circuit for the caller and one for
+the callee, linked by equating the record, one statement about the caller's `Frame.run`: if the
+callee statements `sub` is built from are sound (`CalleesSound`, given by `liftedCallee_sound`
+for any code that `lift` lifts), the caller's run agrees with `Tree.runWith sub`, in which no
+callee's `Frame.run` occurs, only the callees' trees.
+-/
+
+namespace Dreggference.Evm.Sym
+open Jaune
+set_option autoImplicit false
+
+/-! ## The record -/
+
+/-- The record of one message call, as both frames' circuits publish it. The caller publishes it
+from its `call` node: the child's message (`context`: caller, recipient, value, call data, code,
+call depth left, static flag; `codeAddress`, `target`, `gas`, `stateGasGrant`,
+`transfersValue`, `disablePrecompiles`, `kind`) and the state it was spawned from, whose world,
+substate and trail the child is entered on. The callee publishes the same message and entry
+state, and its settled result: success (output, gas left, state-gas meter, world, substate,
+trail), revert (output, gas left, meter, trail) or exceptional halt (meter, trail). -/
+structure CallRecord where
+  child : Frame
+  result : Except Fault Frame.Result
+
+/-- The record of the child a `call` node spawns on the bare state `b`, if it spawns one. -/
+def callRecord (ctx : CallContext) (op : MessageOp) (b : Frame.State) : Option CallRecord :=
+  match MessageOp.step ctx b op with
+  | .spawn child _ => some ⟨child, settled child⟩
+  | .done _ => none
+
+/-! ## A callee's statement settles its child -/
+
+theorem settle_strip {f : Frame} (hk : f.message.kind = .call) (out : Bytes) (s : Frame.State) :
+    settle f (.finished out (strip s)) = settle f (.finished out s) ∧
+      settle f (.reverted out (strip s)) = settle f (.reverted out s) := by
+  obtain ⟨⟨st, me, g, sg, rd⟩, w, su, tr⟩ := s
+  constructor
+  · unfold settle
+    dsimp only
+    rw [hk]
+    rfl
+  · unfold settle
+    dsimp only
+    cases f.message.context.block.rules.stateGas <;> rfl
+
+/-- The settled result a callee's tree gives, where it finishes or reverts. -/
+def Res.settled (child : Frame) (r : Res) : Option (Except Fault Frame.Result) :=
+  if child.message.kind = .call then
+    match r with
+    | .finished out s => some (settle child (.finished out s))
+    | .reverted out s => some (settle child (.reverted out s))
+    | _ => none
+  else none
+
+/-- **A callee's statement determines its record's result.** If a child runs code (`enter`
+gives `cr`) and the child's run agrees with a tree's run `r` (the callee's lifted statement)
+that finishes or reverts, the settled result is the one `r` gives. -/
+theorem settled_of_callee {child : Frame} {cr : Frame.Running} {r : Res}
+    {x : Except Fault Frame.Result} (hen : enter child = .run cr)
+    (hcallee : (Res.of (Frame.run cr)).Agrees r) (hr : Res.settled child r = some x) :
+    settled child = x := by
+  have hs : settled child = Frame.run cr >>= settle child := by unfold settled; rw [hen]
+  rw [hs]
+  have hk : child.message.kind = .call := by
+    unfold Res.settled at hr; split at hr
+    · assumption
+    · cases hr
+  simp only [Res.settled, hk, ite_true] at hr
+  rcases hcallee with h | h
+  · subst h; cases hr
+  · subst h
+    cases hrun : Frame.run cr with
+    | error f => rw [hrun] at hr; cases hr
+    | ok ex =>
+      rw [hrun] at hr
+      cases ex with
+      | finished out s =>
+        simp only [Res.of, Option.some.injEq] at hr
+        subst hr
+        exact ((settle_strip hk out s).1).symm
+      | reverted out s =>
+        simp only [Res.of, Option.some.injEq] at hr
+        subst hr
+        exact ((settle_strip hk out s).2).symm
+      | halted _ _ => cases hr
+
+/-! ## The caller's run with its callees' statements -/
+
+/-- The caller's tree run with each child's settled result taken from `sub` where `sub` gives
+one, from Jaune's `settled` otherwise: the caller's statement after its call records are linked
+to its callees' statements. -/
+def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
+    Tree → Frame.State → Res
+  | .charge n k, e =>
+    if n ≤ e.machine.gasLeft then k.runWith sub env (setGas e (e.machine.gasLeft - n)) else .halted
+  | .sload key k, e =>
+    match effStep env.ctx .sload [key.eval env] e with
+    | some e' => k.runWith sub env e'
+    | none => .halted
+  | .sstore key val k, e =>
+    match effStep env.ctx .sstore [key.eval env, val.eval env] e with
+    | some e' => k.runWith sub env e'
+    | none => .halted
+  | .log topics data k, e =>
+    if env.ctx.isStatic then .halted
+    else k.runWith sub env (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
+  | .branch c nz z, e => if c.eval env = 0 then z.runWith sub env e else nz.runWith sub env e
+  | .guard c d k, e => if decide (c.eval env ≠ 0) = d then k.runWith sub env e else .off
+  | .eff op args out k, e =>
+    match effRun env.ctx op (args.map (·.eval env)) e with
+    | none => .halted
+    | some (e', outs) => if outs = out.map env.obs then k.runWith sub env e' else .off
+  | .call op args msize input i n k, e =>
+    let vs := args.map (·.eval env)
+    let go : Frame.State → Res := fun s =>
+      if s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W ∧
+          min (callArg op vs 3) (env.rd i).length = n then k.runWith sub env (strip s)
+      else .off
+    match MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) (input.bytes env)) op with
+    | .done (.error _) => .halted
+    | .done (.ok s) => go s
+    | .spawn child p =>
+      match resumeCaller env.ctx.block.rules child p ((sub child).getD (settled child)) with
+      | .error out => Res.of out
+      | .ok s => go s
+  | .ret data len, e => .finished ((data.bytes env).take len) e
+  | .revert data len, e => .reverted ((data.bytes env).take len) e
+  | .stop, e => .finished [] e
+  | .invalid, _ => .halted
+
+/-- A substitution of settled results that are the children's own. -/
+def SubSound (sub : Frame → Option (Except Fault Frame.Result)) : Prop :=
+  ∀ child x, sub child = some x → settled child = x
+
+theorem Tree.runWith_eq {sub : Frame → Option (Except Fault Frame.Result)} (hsub : SubSound sub)
+    (env : Env) : ∀ (t : Tree) (e : Frame.State), t.runWith sub env e = t.run env e := by
+  have hget : ∀ child, (sub child).getD (settled child) = settled child := by
+    intro child
+    cases h : sub child with
+    | none => rfl
+    | some x => exact (hsub child x h).symm
+  intro t
+  induction t with
+  | charge n k ih => intro e; simp only [Tree.runWith, Tree.run, ih]
+  | sload key k ih => intro e; simp only [Tree.runWith, Tree.run, ih]; split <;> simp_all
+  | sstore key v k ih => intro e; simp only [Tree.runWith, Tree.run, ih]; split <;> simp_all
+  | log ts d k ih => intro e; simp only [Tree.runWith, Tree.run, ih]
+  | branch c nz z ihnz ihz => intro e; simp only [Tree.runWith, Tree.run, ihnz, ihz]
+  | guard c d k ih => intro e; simp only [Tree.runWith, Tree.run, ih]
+  | eff op args out k ih => intro e; simp only [Tree.runWith, Tree.run, ih]; split <;> simp_all
+  | call op args msize input i n k ih =>
+    intro e
+    simp only [Tree.runWith, Tree.run, ih, hget]
+    generalize MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) msize
+      (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op = o
+    rcases o with (_ | _) | ⟨child, p⟩
+    · rfl
+    · rfl
+    · dsimp only
+      generalize resumeCaller env.ctx.block.rules child p (settled child) = y
+      cases y <;> rfl
+  | ret d n => intro e; rfl
+  | revert d n => intro e; rfl
+  | stop => intro e; rfl
+  | invalid => intro e; rfl
+
+/-! ## Callee statements -/
+
+/-- Statements about children: for a child that runs code, a tree and the environment it is read
+in. -/
+abbrev Callees := Frame → Frame.Running → Option (Tree × Env)
+
+/-- Each statement is the child's: its run agrees with the tree on the child's entry state. -/
+def CalleesSound (callee : Callees) : Prop :=
+  ∀ child cr t env', enter child = .run cr → callee child cr = some (t, env') →
+    (Res.of (Frame.run cr)).Agrees (t.run env' (strip cr.state))
+
+/-- The settled results the callee statements give, for the children that run code. -/
+def calleeSub (callee : Callees) (child : Frame) : Option (Except Fault Frame.Result) :=
+  match enter child with
+  | .done _ => none
+  | .run cr =>
+    match callee child cr with
+    | some (t, env') => Res.settled child (t.run env' (strip cr.state))
+    | none => none
+
+theorem calleeSub_sound {callee : Callees} (h : CalleesSound callee) : SubSound (calleeSub callee) := by
+  intro child x hx
+  unfold calleeSub at hx
+  split at hx
+  · cases hx
+  · rename_i cr hen
+    split at hx
+    · rename_i t env' hc
+      exact settled_of_callee hen (h child cr t env' hen hc) hx
+    · cases hx
+
+/-- **A caller's and its callees' statements compose.** If the caller's code lifts to `t` from
+`σ` (`Cont`, given by `lift_cont`) and the callee statements are their children's
+(`CalleesSound`, given by `liftedCallee_sound` for code that `lift` lifts), then every frame
+state that is `σ` runs as `t` with each child's settled result taken from its callee's tree,
+wherever `t` describes the run. The children `t` reaches are those its `call` nodes spawn; for
+each, the two circuits publish and equate the fields of its `CallRecord`. -/
+theorem compose {env : Env} {σ : SymState} {t : Tree} (hcaller : Cont env σ t) {callee : Callees}
+    (hcallees : CalleesSound callee) (s : Frame.State) (hm : Match env σ s) :
+    (Res.of (Frame.run ⟨σ.pc, env.ctx, s⟩)).Agrees
+      (t.runWith (calleeSub callee) env (strip s)) := by
+  rw [Tree.runWith_eq (calleeSub_sound hcallees)]
+  exact hcaller s hm
+
+/-- The environment a callee's statement is read in: the child's context, the recipient's storage
+on the world it is entered on, and the callee's observations and return data. -/
+def entryEnv (cr : Frame.Running) (obs : Nat → U256) (rd : Nat → Bytes) : Env :=
+  { ctx := cr.context, store := storeOf cr.context cr.state, obs, rd }
+
+open Classical in
+/-- The callee statement of code that lifts to `t`: for every child whose code is `code` and
+whose context satisfies `cfg`, `t` read in the child's entry environment with the observations
+`obs child` and return data `rd child`. -/
+noncomputable def liftedCallee (cfg : Cfg) (code : ByteArray) (t : Tree)
+    (obs : Frame → Nat → U256) (rd : Frame → Nat → Bytes) : Callees := fun child cr =>
+  if cr.context.code = code ∧ cfg.Holds cr.context then some (t, entryEnv cr (obs child) (rd child))
+  else none
+
+/-- **Lifted code is a sound callee statement.** If `lift` lifts `t` from the first instruction
+of `code` (in either mode), then for every child that runs `code` under `cfg`, the child's whole
+run agrees with `t` on its entry state: the child starts at its first instruction with an empty
+stack and memory (`enter_run`), which is what the callee's statement needs of the caller's. Who
+discharges the hypotheses: `hl` by evaluating the lifter, `hr` by `Code.getOp_eq` and
+`Code.jumpable` for `code`'s table. -/
+theorem liftedCallee_sound {cfg : Cfg} {getOp : Nat → Option Op} {jumpOk : Nat → Bool}
+    {ev : Option (Expr → Nat)} {fuel : Nat} {t : Tree} {code : ByteArray}
+    (hl : lift cfg getOp jumpOk ev fuel .entry = .ok t) (hr : Reads code getOp jumpOk)
+    (obs : Frame → Nat → U256) (rd : Frame → Nat → Bytes) :
+    CalleesSound (liftedCallee cfg code t obs rd) := by
+  intro child cr t' env' hen hc
+  unfold liftedCallee at hc
+  split at hc
+  · rename_i hh
+    obtain ⟨hcode, hcfg⟩ := hh
+    simp only [Option.some.injEq, Prod.mk.injEq] at hc
+    obtain ⟨rfl, rfl⟩ := hc
+    obtain ⟨hpc, _, hst, hmem, _, _⟩ := enter_run hen
+    have hcr : cr = ⟨0, cr.context, cr.state⟩ := by
+      obtain ⟨pc, c, st⟩ := cr; simp only at hpc; subst hpc; rfl
+    rw [hcr]
+    exact lift_cont (env := entryEnv cr (obs child) (rd child)) hcfg (hcode ▸ hr) ev fuel .entry t hl
+      cr.state (match_entry _ cr.state hst hmem rfl)
+  · cases hc
+
+end Dreggference.Evm.Sym

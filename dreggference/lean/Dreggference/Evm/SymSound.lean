@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.SymStore
+import Dreggference.Evm.SymCallStep
 
 /-!
 # The lifted tree is the frame's run
@@ -217,8 +218,15 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
     · cases h
   · split at h
     · rename_i kx rest heq
-      cases h
-      exact sload_cont hat heq hlen hk
+      split at h
+      · rename_i hcl
+        cases h
+        have hr : rest.length + 1 ≤ 1024 := by rw [heq] at hlen; simpa using hlen
+        exact eff_cont (n := 1) (m := 1) (read_local (op := .sload) rfl rfl) hat
+          (args := [kx]) (rest := rest) heq rfl hr hk
+      · rename_i hcl
+        cases h
+        exact sload_cont hat heq hlen (by simpa using hcl) hk
     · cases h
   · split at h
     · rename_i kx vx rest heq
@@ -397,7 +405,24 @@ theorem lift_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
               obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
               exact push_cont hcfg hat hok hroom (ih _ t' ht')
             · cases h
-        | message _ => cases h
+        | message x =>
+          simp only at h
+          cases hx : callArity x with
+          | none => rw [hx] at h; cases h
+          | some m =>
+            rw [hx] at h
+            simp only at h
+            cases hcc : conc ev [m - 4, m - 3, m - 2, m - 1] σ with
+            | mk g σ₁ =>
+              rw [hcc] at h
+              simp only at h
+              obtain ⟨hpc, _⟩ := conc_at hcc
+              split at h
+              · rename_i node σ' hp
+                obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
+                exact (conc_cont _ σ hcc).2 _
+                  (callStep_cont hx hp (by rw [hpc]; exact hat) (ih σ' t' ht'))
+              · cases h
         | dupn _ => cases h
         | swapn _ => cases h
         | exchange _ => cases h
@@ -505,6 +530,7 @@ theorem Tree.run_ne_off (env : Env) : ∀ (t : Tree), t.closed = true → ∀ e,
     · exact ihnz hc.1 _
   | guard _ _ _ _ => intro hc; cases hc
   | eff _ _ _ _ _ => intro hc; cases hc
+  | call _ _ _ _ _ _ _ _ => intro hc; cases hc
   | ret _ _ => intro _ _ h; cases h
   | revert _ _ => intro _ _ h; cases h
   | stop => intro _ _ h; cases h
@@ -531,7 +557,7 @@ def storeOf (ctx : CallContext) (s : Frame.State) : U256 → U256 :=
 theorem match_entry (env : Env) (s : Frame.State) (hs : s.machine.stack = [])
     (hm : s.machine.memory = .empty) (hst : env.store = storeOf env.ctx s) :
     Match env .entry s := by
-  refine ⟨hs, by decide, ?_, by rw [hm]; rfl, ⟨0, rfl⟩, fun k => by rw [show (SymState.entry).store = .init from rfl, Store.eval, hst]; rfl,
+  refine ⟨hs, by decide, ?_, by rw [hm]; rfl, ⟨0, rfl⟩, fun _ k => by rw [show (SymState.entry).store = .init from rfl, Store.eval, hst]; rfl,
     fun _ h => by cases h⟩
   funext j
   rw [hm]

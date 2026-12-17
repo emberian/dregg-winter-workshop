@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Jaune
 import Dreggference.Evm.SymCode
+import Dreggference.Evm.SymCall
 
 /-!
 # Lifting EVM bytecode to a stack-free relation
@@ -455,6 +456,14 @@ inductive Tree where
   read records and state changes are Jaune's at every fork. The words it leaves on the stack are
   the observations `out` of the environment. -/
   | eff (op : PlainOp) (args : List Expr) (out : List Nat) (k : Tree)
+  /-- Jaune's own message call `op` (`CALL`, `CALLCODE`, `DELEGATECALL` or `STATICCALL`) on a
+  machine whose stack is exactly `args` and whose memory, of `msize` bytes, holds `input` at the
+  input offset: its gas, warming, value transfer and static-call rule, the child's whole run
+  (`settled`: a precompile at entry, any other code by `Frame.run`, then settlement) and the
+  caller's resumption are Jaune's at every fork. The word it pushes is the observation `i`, the
+  return data is the environment's `Env.rd i`, and its first `n` bytes are what the call writes
+  to the output range. -/
+  | call (op : MessageOp) (args : List Expr) (msize : Nat) (input : Data) (i n : Nat) (k : Tree)
   /-- Return the first `len` bytes of the data. -/
   | ret (data : Data) (len : Nat)
   /-- Revert with the first `len` bytes of the data. -/
@@ -538,6 +547,19 @@ def Tree.run (env : Env) : Tree → Frame.State → Res
     match effRun env.ctx op (args.map (·.eval env)) e with
     | none => .halted
     | some (e', outs) => if outs = out.map env.obs then k.run env e' else .off
+  | .call op args msize input i n k, e =>
+    let vs := args.map (·.eval env)
+    let go : Frame.State → Res := fun s =>
+      if s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W ∧
+          min (callArg op vs 3) (env.rd i).length = n then k.run env (strip s)
+      else .off
+    match MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) (input.bytes env)) op with
+    | .done (.error _) => .halted
+    | .done (.ok s) => go s
+    | .spawn child p =>
+      match resumeCaller env.ctx.block.rules child p (settled child) with
+      | .error out => Res.of out
+      | .ok s => go s
   | .ret data len, e => .finished ((data.bytes env).take len) e
   | .revert data len, e => .reverted ((data.bytes env).take len) e
   | .stop, e => .finished [] e
@@ -548,7 +570,7 @@ def Tree.run (env : Env) : Tree → Frame.State → Res
 def Tree.closed : Tree → Bool
   | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k => k.closed
   | .branch _ nz z => nz.closed && z.closed
-  | .guard _ _ _ | .eff _ _ _ _ => false
+  | .guard _ _ _ | .eff _ _ _ _ | .call _ _ _ _ _ _ _ => false
   | .ret _ _ | .revert _ _ | .stop | .invalid => true
 
 /-! ## The symbolic machine -/
@@ -582,6 +604,9 @@ structure SymState where
   /-- The frame's return data is that of its call `j` (`Env.rd j`); `none` where the lifter does
   not know it, as at frame entry. -/
   rd : Option Nat := none
+  /-- A message call has run: the recipient's storage may have been written by the callee (or by
+  a re-entry), so `store` no longer describes it and `SLOAD` reads it as an observation. -/
+  called : Bool := false
 
 def SymState.entry : SymState := { pc := 0, stack := [], mem := [], msize := 0, store := .init, obs := 0 }
 
@@ -663,7 +688,7 @@ def effSpec : PlainOp → Option (Nat × Nat)
 inductive Stuck.Why where
   /-- The fuel ran out. -/
   | fuel
-  /-- An instruction the lifter does not model: a message call or creation, `SELFDESTRUCT`, an
+  /-- An instruction the lifter does not model: a creation (`CREATE`, `CREATE2`), `SELFDESTRUCT`, an
   EIP-8024 stack instruction, `CODECOPY` without the code (`Cfg.code`), or `RETURNDATACOPY` of
   return data the lifter does not know (`SymState.rd`). -/
   | outside
@@ -846,7 +871,10 @@ def plainStep (cfg : Cfg) (ev : Option (Expr → Nat)) (σ : SymState) (op : Pla
     | _ => stuck (Stuck.Why.lits σ.stack 3 0)
   | .sload =>
     match σ.stack with
-    | k :: rest => .ok (.sload k, { σ with pc := next, stack := .load σ.store k :: rest })
+    | k :: rest =>
+      if σ.called then
+        .ok (.eff .sload [k] [σ.obs], { σ with pc := next, stack := .obs σ.obs :: rest, obs := σ.obs + 1 })
+      else .ok (.sload k, { σ with pc := next, stack := .load σ.store k :: rest })
     | _ => stuck .stack
   | .sstore =>
     match σ.stack with
@@ -923,6 +951,30 @@ def plainStep (cfg : Cfg) (ev : Option (Expr → Nat)) (σ : SymState) (op : Pla
             .ok (.charge Gas.base, { σ with pc := next, stack := mk cfg (.env e) :: σ.stack })
           else stuck .stack
       | none, none, none, none => stuck .outside
+
+/-- A message call whose four memory operands are literal: the `call` node, and the state after
+it. The status word is the next observation `i`, the return data is the call's (`Env.rd i`), the
+memory grows over the input and output ranges, and the first `n` bytes of the return data are
+written to the output range: in `exec` the whole range (the node is `off` where the return data is
+shorter), in `trace` the length `ev` gives. After it `SLOAD` is an observation (`called`). -/
+def callStep (ev : Option (Expr → Nat)) (σ : SymState) (op : MessageOp) (m : Nat) :
+    Except Stuck ((Tree → Tree) × SymState) :=
+  let stuck : Stuck.Why → Except Stuck ((Tree → Tree) × SymState) :=
+    fun why => .error ⟨σ.pc, some (.next (.message op)), why⟩
+  match takeN m σ.stack with
+  | none => stuck .stack
+  | some (args, rest) =>
+    match args.drop (m - 4) with
+    | [.lit io, .lit is, .lit oo, .lit os] =>
+      let i := σ.obs
+      let n : Nat := match ev with
+        | none => os % W
+        | some f => min (os % W) (f (.rdsize i))
+      .ok (.call op args σ.msize (readData σ.mem (io % W) (is % W)) i n,
+        { σ with pc := σ.pc + 1, stack := .obs i :: rest, obs := i + 1, rd := some i, called := true
+                 msize := memorySizeAfterAccesses σ.msize [(io % W, is % W), (oo % W, os % W)]
+                 mem := if n = 0 then σ.mem else (oo % W, .rd i 0 n .nil) :: σ.mem })
+    | _ => stuck (Stuck.Why.lits (args.drop (m - 4)) 4 (m - 4))
 
 /-- `STOP`, and `RETURN` or `REVERT` of a memory range at literal offsets, read as the words that
 cover it (`span`). -/
@@ -1026,6 +1078,14 @@ def lift (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) (ev : O
       match plainStep cfg ev σ₁ op with
       | .ok (node, σ') => (lift cfg getOp jumpOk ev fuel σ').map (g ∘ node)
       | .error e => .error e
+    | some (.next (.message x)) =>
+      match callArity x with
+      | none => .error ⟨σ.pc, some (.next (.message x)), .outside⟩
+      | some m =>
+        let (g, σ₁) := conc ev [m - 4, m - 3, m - 2, m - 1] σ
+        match callStep ev σ₁ x m with
+        | .ok (node, σ') => (lift cfg getOp jumpOk ev fuel σ').map (g ∘ node)
+        | .error e => .error e
     | some (.next n) => .error ⟨σ.pc, some (.next n), .outside⟩
 
 /-- Lift every execution from a symbolic state: both sides of every branch, no guards. -/
@@ -1050,7 +1110,8 @@ def Lifted : Except Stuck Tree → Bool
 /-! ## Measures of a tree -/
 
 def Tree.paths : Tree → Nat
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k => k.paths
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k
+  | .call _ _ _ _ _ _ k => k.paths
   | .branch _ nz z => nz.paths + z.paths
   | _ => 1
 
@@ -1064,11 +1125,13 @@ structure Census where
   leaves : Nat := 0
   guards : Nat := 0
   effs : Nat := 0
+  calls : Nat := 0
   deriving Repr, DecidableEq
 
 def Census.add (a b : Census) : Census :=
   ⟨a.charges + b.charges, a.sloads + b.sloads, a.sstores + b.sstores, a.logs + b.logs,
-    a.branches + b.branches, a.leaves + b.leaves, a.guards + b.guards, a.effs + b.effs⟩
+    a.branches + b.branches, a.leaves + b.leaves, a.guards + b.guards, a.effs + b.effs,
+    a.calls + b.calls⟩
 
 def Tree.census : Tree → Census
   | .charge _ k => Census.add { charges := 1 } k.census
@@ -1078,6 +1141,7 @@ def Tree.census : Tree → Census
   | .branch _ nz z => Census.add { branches := 1 } (Census.add nz.census z.census)
   | .guard _ _ k => Census.add { guards := 1 } k.census
   | .eff _ _ _ k => Census.add { effs := 1 } k.census
+  | .call _ _ _ _ _ _ k => Census.add { calls := 1 } k.census
   | _ => { leaves := 1 }
 
 end Dreggference.Evm.Sym

@@ -20,7 +20,7 @@ tree's guards hold in that call's environment (`trace_described`), so the trees 
 observations are never `off` there; the `#guard`s check that each traced tree's run on the frame
 written down is Jaune's own run of the call, output for output.
 
-`withdraw(uint256)` stops at its `CALL` (program counter 2724), outside the lifted instructions
+`withdraw(uint256)` lifts through its `CALL` (program counter 2724) as a `call` node
 in both modes. `name()` stops in `exec` at an `MSTORE` whose offset depends on the stored
 string's length (program counter 217); `trace` lifts it.
 -/
@@ -209,15 +209,12 @@ example : (tracedTree totalSupplyCd 300).Described (envAt totalSupplyCd) := by
 
 /-! ## Where the lifter stops -/
 
-/-- Stopped at the program counter `pc` at a message call. -/
-def stuckAtCall (pc : Nat) : Except Stuck Tree → Bool
-  | .error ⟨p, some (.next (.message .call)), .outside⟩ => p == pc
-  | _ => false
-
 set_option maxRecDepth 100000 in
-/-- `withdraw(uint256)` stops at its `CALL`, in both modes. -/
-example : stuckAtCall 2724 (exec { selector := some 0x2e1a7d4d, cdsize := some 36 }
-    table.getOp table.jumpOk 600 .entry) = true ∧ stuckAtCall 2724 (traced withdrawCd 600) = true := by
+/-- `withdraw(uint256)` lifts through its `CALL` (program counter 2724), which sends the ether to
+the caller, in both modes. -/
+example : (exec { selector := some 0x2e1a7d4d, cdsize := some 36 }
+    table.getOp table.jumpOk 600 .entry).toOption.isSome = true ∧
+    (traced withdrawCd 600).toOption.isSome = true := by
   decide +kernel
 
 /-- Stopped at the program counter `pc` at an `MSTORE` whose offset is not a literal. -/
@@ -266,6 +263,18 @@ def sameAsJaune (cd : Bytes) (fuel : Nat) : Bool :=
   some (true, (Nat.toU256 18).toBytes)
 #guard resOutput ((tracedTree totalSupplyCd 300).run (envAt totalSupplyCd) (strip frameAt)) ==
   some (true, balanceAt.toBytes)
+
+-- `withdraw(0)` traced through its `CALL`: read with the call's status word 1 and its empty
+-- return data, the tree's run is Jaune's run of the call, whose child (the caller's empty code)
+-- Jaune runs inside the `call` node; read with another status word, it is `off`.
+def withdrawEnv : Env := { envAt withdrawCd with obs := fun _ => 1 }
+#guard (tracedTree withdrawCd 600).census.calls == 1
+#guard (resOutput (Res.of (Frame.run ⟨0, callOf withdrawCd, frameAt⟩))).isSome
+#guard resOutput ((tracedTree withdrawCd 600).run withdrawEnv (strip frameAt)) ==
+  resOutput (Res.of (Frame.run ⟨0, callOf withdrawCd, frameAt⟩))
+#guard match (tracedTree withdrawCd 600).run { withdrawEnv with obs := fun _ => 0 } (strip frameAt) with
+  | .off => true
+  | _ => false
 
 -- A call the traced tree does not describe: with value sent, `decimals()` reverts in Jaune and the
 -- tree's guard on `CALLVALUE` fails, so its run is `off`; with another balance observed,

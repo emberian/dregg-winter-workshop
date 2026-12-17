@@ -42,11 +42,12 @@ theorem state_popToNat (s : Frame.State) {x : U256} {rest : List U256}
 theorem cont_after {env : Env} {σ σ' : SymState} {k : Tree} {s : Frame.State}
     (hm : Match env σ s) (hk : Cont env σ' k)
     (hmem : σ'.mem = σ.mem) (hsize : σ'.msize = σ.msize) (hstore : σ'.store = σ.store)
-    (hrd : σ'.rd = σ.rd) (hlen : σ'.stack.length ≤ 1024) (g : Nat) :
+    (hrd : σ'.rd = σ.rd) (hlen : σ'.stack.length ≤ 1024) (g : Nat)
+    (hcalled : σ'.called = σ.called := by rfl) :
     (Res.of (Frame.run ⟨σ'.pc, env.ctx, s.withMachine { s.machine with
       stack := σ'.stack.map (Expr.eval env), gasLeft := g }⟩)).Agrees (k.run env (setGas (strip s) g)) :=
   hk _ ⟨rfl, hlen, by rw [hmem]; exact hm.mem, by rw [hsize]; exact hm.size,
-    by rw [hsize]; exact hm.aligned, fun key => by rw [hstore]; exact hm.store key,
+    by rw [hsize]; exact hm.aligned, fun hc key => by rw [hstore]; exact hm.store (hcalled ▸ hc) key,
     fun j hj => hm.rd j (hrd ▸ hj)⟩
 
 /-- The outcome of a jump-class instruction. -/
