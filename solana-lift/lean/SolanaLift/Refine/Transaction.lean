@@ -150,15 +150,19 @@ theorem checkAfter_of_start (bank : Svm.Bank) (a : Svm.Admitted) (L : Nat) (afte
 
 /-! ## One instruction -/
 
-/-- The outcome of a transaction whose instructions succeeded and passed the
+/-- The record of a transaction whose instructions succeeded and passed the
     check: the fee, the fee payer's balance, and the accounts after. -/
+def executedRun (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitted) (L : Nat) (t' : Svm.TxnCtx)
+    (cu' : Nat) : Svm.ExecutedTxn :=
+  { admitted := a, signatureFee := tx.signatureFee, feePayerLamports := L,
+    loadedDataSize := (Svm.loadAccounts bank tx a.keys (a.instructionContext tx L).accounts
+      a.budget.loadedAccountsDataSizeLimit).1,
+    after := t'.accounts, cuLeft := cu', returnData := t'.returnData }
+
+/-- The outcome `executedRun` without an error. -/
 def executedOk (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitted) (L : Nat) (t' : Svm.TxnCtx)
     (cu' : Nat) : Svm.TxnOutcome :=
-  .executed
-    { admitted := a, signatureFee := tx.signatureFee, feePayerLamports := L,
-      loadedDataSize := (Svm.loadAccounts bank tx a.keys (a.instructionContext tx L).accounts
-        a.budget.loadedAccountsDataSizeLimit).1,
-      after := t'.accounts, cuLeft := cu', returnData := t'.returnData } none
+  .executed (executedRun bank tx a L t' cu') none
 
 /-- One instruction of the loop: an instruction that succeeds at the top level
     hands its transaction and meter to the next. -/
