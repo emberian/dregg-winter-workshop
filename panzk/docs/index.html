@@ -72,7 +72,7 @@
       <div class="eyebrow">02 · Sub-500 KB Privacy-Preserving WebAuthn</div>
       <h2>Prove hardware-bound login with the credential hidden.</h2>
       <p>
-        <code>panzk-passkey</code> hides the P-256 credential public key, signature, blinding bytes, authenticator data, and client data JSON behind a 128-bit MAC-linked proof: the binary half (Pancake glue, SHA-256, the <code>clientDataJSON</code> automaton) on <code>dsig-spine</code>'s <code>GF(2^64)</code> ZK-Ligero, and the P-256 half in <code>dsig-sidecar</code>'s linked mode over the Lean-emitted circuit <code>Dsig.Sidecar.P256.circuit</code> (83,319 B at <code>Everyday80</code>, 160,217 B at <code>Standard128</code>). Sizes and costs: <a href="PASSKEY.md">PASSKEY.md</a>. The size breakdown below records the earlier VOLE + <code>Fp61</code> WHIR-R0 + <code>Ring71</code> construction, since retired.
+        <code>panzk-passkey</code> hides the P-256 credential public key, signature, blinding bytes, authenticator data, and client data JSON behind a 128-bit MAC-linked proof: the binary half (Pancake glue, SHA-256, the <code>clientDataJSON</code> automaton) on <code>dsig-spine</code>'s <code>GF(2^64)</code> ZK-Ligero, and the P-256 half in <code>dsig-sidecar</code>'s linked mode over the Lean-emitted circuit <code>Dsig.Sidecar.P256.circuit</code> (83,319 B at <code>Everyday80</code>, 160,217 B at <code>Standard128</code>). Sizes and costs: <a href="PASSKEY.md">PASSKEY.md</a>. The size breakdown below shows the current construction (172,732 B at <code>Everyday80</code>, 269,840 B at <code>Standard128</code> on the <code>valid</code> vector) beside the earlier VOLE + <code>Fp61</code> WHIR-R0 + <code>Ring71</code> construction, since retired.
       </p>
     </article>
     <article class="card">
@@ -222,17 +222,19 @@
     <div class="section-head">
       <div>
         <div class="eyebrow">Interactive Proof-Byte Anatomy</div>
-        <h2>WebAuthn Passkey Compression Explorer (Original &rarr; <code>ea8ccb3</code> &rarr; <code>7c0e27b</code>)</h2>
+        <h2>WebAuthn Passkey Compression Explorer (Original &rarr; <code>ea8ccb3</code> &rarr; <code>7c0e27b</code> &rarr; sidecar)</h2>
       </div>
       <p class="section-note">
-        Compare exact canonical wire proof bytes (<code>ZkPasskeyProof::to_bytes</code>) on the 132-byte <code>valid</code> vector (AMD EPYC-Milan, 32 threads, seed 0).
+        Compare exact canonical wire proof bytes (<code>ZkPasskeyProof::to_bytes</code>) on the 132-byte <code>valid</code> vector. Sidecar profiles: <code>panzk-passkey</code>'s <code>proof_budget</code> test on persvati, 2026-12-17 (bytes only; the budget is 300 KiB at <code>Standard128</code>). Earlier profiles: AMD EPYC-Milan, 32 threads, seed 0, with times.
       </p>
     </div>
 
     <div class="explorer-shell">
       <div class="toggle-row" role="group" aria-label="Passkey profile selector">
-        <button class="chip active" data-profile="now-faest" type="button">Now (7c0e27b) · faest-128s</button>
-        <button class="chip" data-profile="now-qrom" type="button">Now (7c0e27b) · qrom-s</button>
+        <button class="chip active" data-profile="sidecar-e80" type="button">Sidecar · Everyday80</button>
+        <button class="chip" data-profile="sidecar-s128" type="button">Sidecar · Standard128</button>
+        <button class="chip" data-profile="now-faest" type="button">Retired (7c0e27b) · faest-128s</button>
+        <button class="chip" data-profile="now-qrom" type="button">Retired (7c0e27b) · qrom-s</button>
         <button class="chip" data-profile="after-faest" type="button">Staggered (ea8ccb3) · faest-128s</button>
         <button class="chip" data-profile="after-qrom" type="button">Staggered (ea8ccb3) · qrom-s</button>
         <button class="chip" data-profile="before-faest" type="button">Original · faest-128s</button>
@@ -251,7 +253,7 @@
       </div>
 
       <div class="callout info">
-        <strong>How both profiles broke 500 KB (<code>443.5–445.6 KB</code> <code>faest-128s</code> · <code>491.9–492.4 KB</code> <code>qrom-s</code>):</strong>
+        <strong>How the retired construction's profiles broke 500 KB (<code>443.5–445.6 KB</code> <code>faest-128s</code> · <code>491.9–492.4 KB</code> <code>qrom-s</code>):</strong>
         Unified linked P-256 sumcheck + <code>ec_collapse</code>/<code>fk_collapse</code> shrank column &amp; inverse evaluations from <code>397,320 B</code> to <code>10,523 B</code> (37.8&times;); 61/305-bit packing + hybrid 400-bit-Merkle WHIR Round-0 + <code>Ring71</code>/OuterLab tail cut P-256 total from <code>788,668 B</code> to <code>292,636–294,198 B</code>; and wire deduplication + <code>tau = 14</code> cut <code>qrom-s</code> VOLE from <code>323,409 B</code> to <code>199,235 B</code>. Trade-offs: peak RSS is <code>2.52–3.30 GiB</code> and <code>qrom-s</code> verify is <code>1.72–1.98 s</code>.
       </div>
     </div>
