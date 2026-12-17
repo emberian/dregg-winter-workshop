@@ -641,12 +641,35 @@ theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (
 def addrName (x : Addr) : Kit.Name :=
   ⟨x.a.toBitVec, x.b.toBitVec, x.c.toBitVec, x.d.toBitVec, 0, 0, 0⟩
 
+theorem name_words_inj {x y : Kit.Name} : x.words = y.words ↔ x = y := by
+  cases x; cases y
+  simp only [Kit.Name.words, List.cons.injEq, and_true, Kit.Name.mk.injEq]
+
+/-- **The check after a call, in a class's own terms.** With the shape at the places the class's
+    `Kit.Named` gives, a cell whose state words are those of `s` (whatever result words follow
+    them) is vacant or named by its account's key `kc` exactly when the class's sequence number
+    of `s` is zero or the class's name of `s` is the address's (`addrName`). -/
+theorem namedBy_iff {C S R Y : Type} {cl : Kit.Class C S R Y} (n : Kit.Named cl) {sh : CellShape}
+    (hseq : sh.seqAt = n.seqAt) (hname : sh.nameAt = n.nameAt)
+    (hfit : n.seqAt < cl.k ∧ n.nameAt + 7 ≤ cl.k) (kc : Svm.Pubkey) (s : S) (tail : List Word) :
+    NamedBy sh kc (cl.cells s ++ tail) ↔ n.seq s = 0 ∨ n.name s = addrName (keyAddr kc) := by
+  have hl := cl.cells_len s
+  have e₁ : (cl.cells s ++ tail).getD sh.seqAt 0 = n.seq s := by
+    rw [hseq, gd_append_lt _ _ _ (by omega), n.seq_at]
+  have e₂ : ((cl.cells s ++ tail).drop sh.nameAt).take 7 = (n.name s).words := by
+    rw [hname, List.drop_append_of_le_length (by omega),
+      List.take_append_of_le_length (by rw [List.length_drop]; omega), n.name_at]
+  have e₃ : addrWords (keyAddr kc) ++ [0, 0, 0] = (addrName (keyAddr kc)).words := rfl
+  unfold NamedBy
+  rw [e₁, e₂, e₃, name_words_inj]
+
+/-- The voice's shape is where `Voice.named` keeps its sequence number and name. -/
+theorem voiceShape_named :
+    voiceShape.seqAt = Voice.named.seqAt ∧ voiceShape.nameAt = Voice.named.nameAt := ⟨rfl, rfl⟩
+
 theorem voice_named (kc : Svm.Pubkey) (st : Voice.St) (why : Word) :
-    NamedBy voiceShape kc (st.cells ++ [why]) ↔ st.seq = 0 ∨ st.self = addrName (keyAddr kc) := by
-  obtain ⟨seq, voice, ⟨a, b, c, d, e, f, g⟩⟩ := st
-  simp only [NamedBy, voiceShape, Voice.St.cells, addrWords, addrName, List.cons_append,
-    List.nil_append, List.getD_cons_zero, List.drop_succ_cons, List.drop_zero, List.take_succ_cons,
-    List.take_zero, List.cons.injEq, Kit.Name.mk.injEq, and_true]
+    NamedBy voiceShape kc (st.cells ++ [why]) ↔ st.seq = 0 ∨ st.self = addrName (keyAddr kc) :=
+  namedBy_iff Voice.named voiceShape_named.1 voiceShape_named.2 (by decide) kc st [why]
 
 /-- **The voice cell on Solana: the runtime does to the cell's account what `Voice.step`
     says, for a call made by the registered principal whose key signed it.**
