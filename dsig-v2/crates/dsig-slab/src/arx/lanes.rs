@@ -184,6 +184,19 @@ impl Rows {
     /// are `seg_a`, `seg_b`: constraint `k` of group `g0 + l` at `[l * kp + k]` of `abc`. Words of a
     /// side a constraint does not have (and of padding) are left as they are.
     pub(super) fn eval(&self, seg_a: &[u64], seg_b: &[u64], g0: usize, n: usize, kp: usize, s: &mut Scratch, abc: [&mut [u64]; 3]) {
+        #[cfg(target_arch = "x86_64")]
+        match x86::level() {
+            // SAFETY: the level's features were detected.
+            x86::Level::Avx512 => return unsafe { x86::eval_avx512(self, seg_a, seg_b, g0, n, kp, s, abc) },
+            // SAFETY: as above.
+            x86::Level::Avx2 => return unsafe { x86::eval_avx2(self, seg_a, seg_b, g0, n, kp, s, abc) },
+            x86::Level::Base => {}
+        }
+        self.eval_body(seg_a, seg_b, g0, n, kp, s, abc)
+    }
+
+    #[inline(always)]
+    fn eval_body(&self, seg_a: &[u64], seg_b: &[u64], g0: usize, n: usize, kp: usize, s: &mut Scratch, abc: [&mut [u64]; 3]) {
         let [a, b, c] = abc;
         debug_assert!(n <= LANES && a.len() >= n * kp && b.len() >= n * kp && c.len() >= n * kp);
         let w = self.width;
@@ -287,6 +300,24 @@ impl Rows {
     /// `seg_a` and `seg_b` address the part's whole sub-slot segments, and no one else touches
     /// the sub-slots of these instances meanwhile.
     pub(super) unsafe fn run(&self, inputs: &[Vec<u64>], g0: usize, n: usize, s: &mut Scratch, seg_a: *mut u64, seg_b: *mut u64) {
+        #[cfg(target_arch = "x86_64")]
+        match x86::level() {
+            // SAFETY: the level's features were detected; the caller's contract passes on.
+            x86::Level::Avx512 => return unsafe { x86::run_avx512(self, inputs, g0, n, s, seg_a, seg_b) },
+            // SAFETY: as above.
+            x86::Level::Avx2 => return unsafe { x86::run_avx2(self, inputs, g0, n, s, seg_a, seg_b) },
+            x86::Level::Base => {}
+        }
+        // SAFETY: the caller's contract.
+        unsafe { self.run_body(inputs, g0, n, s, seg_a, seg_b) }
+    }
+
+    /// [`Rows::run`]'s loop, inlined into each target's copy.
+    ///
+    /// # Safety
+    /// As [`Rows::run`].
+    #[inline(always)]
+    unsafe fn run_body(&self, inputs: &[Vec<u64>], g0: usize, n: usize, s: &mut Scratch, seg_a: *mut u64, seg_b: *mut u64) {
         let w = self.width;
         let per = 64 / w;
         let lo = mask(w);
@@ -368,5 +399,61 @@ impl Rows {
                 }
             }
         }
+    }
+}
+
+/// The lane loops compiled for wider vectors: the same code inlined under each target's features,
+/// chosen once at run time (the build targets plain x86-64, whose 128-bit vectors would cover two
+/// lanes at a time).
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::{Rows, Scratch};
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Level {
+        Avx512,
+        Avx2,
+        Base,
+    }
+
+    pub(super) fn level() -> Level {
+        static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        match *L.get_or_init(|| {
+            if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512vl") {
+                2
+            } else if std::arch::is_x86_feature_detected!("avx2") {
+                1
+            } else {
+                0
+            }
+        }) {
+            2 => Level::Avx512,
+            1 => Level::Avx2,
+            _ => Level::Base,
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn eval_avx512(r: &Rows, seg_a: &[u64], seg_b: &[u64], g0: usize, n: usize, kp: usize, s: &mut Scratch, abc: [&mut [u64]; 3]) {
+        r.eval_body(seg_a, seg_b, g0, n, kp, s, abc)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn eval_avx2(r: &Rows, seg_a: &[u64], seg_b: &[u64], g0: usize, n: usize, kp: usize, s: &mut Scratch, abc: [&mut [u64]; 3]) {
+        r.eval_body(seg_a, seg_b, g0, n, kp, s, abc)
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,avx2")]
+    pub(super) unsafe fn run_avx512(r: &Rows, inputs: &[Vec<u64>], g0: usize, n: usize, s: &mut Scratch, seg_a: *mut u64, seg_b: *mut u64) {
+        // SAFETY: the caller's contract of `Rows::run`.
+        unsafe { r.run_body(inputs, g0, n, s, seg_a, seg_b) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn run_avx2(r: &Rows, inputs: &[Vec<u64>], g0: usize, n: usize, s: &mut Scratch, seg_a: *mut u64, seg_b: *mut u64) {
+        // SAFETY: the caller's contract of `Rows::run`.
+        unsafe { r.run_body(inputs, g0, n, s, seg_a, seg_b) }
     }
 }
