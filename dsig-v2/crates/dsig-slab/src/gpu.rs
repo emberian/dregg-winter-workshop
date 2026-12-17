@@ -20,7 +20,8 @@ use dsig_binfield::BinExt;
 pub use dsig_vulkan;
 pub use dsig_vulkan::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 pub use dsig_vulkan::pointer_link::{MAX_POINTER_LINK_CHUNKS, POINTER_LINK_ROW_CPU_TAIL, PointerLinkRowStats};
-pub use dsig_vulkan::service::{GpuClient, GpuService, Pending, ServiceDenseSumcheck, ServicePointerLinkRowSumcheck, ServiceZerocheck};
+pub use dsig_vulkan::service::{GpuClient, GpuService, Pending, ServiceDenseSumcheck, ServicePointerLinkRowSumcheck, ServiceSkip, ServiceZerocheck};
+pub use dsig_vulkan::skip::SkipTables;
 pub use dsig_vulkan::{Device, TransferStats, VulkanError};
 use dsig_vulkan::sumcheck::{CHIMERA_CPU_TAIL_ELEMS, SumcheckStats};
 
@@ -58,6 +59,9 @@ pub struct GpuScopeStats {
     /// Outer-zerocheck regions whose dense rounds ran on the GPU, and their kernel time.
     pub zerocheck_regions: usize,
     pub zerocheck_gpu_kernel_ms: f64,
+    /// Skip-zerocheck regions (ArxCo) whose products on the coset ran on the GPU, and their kernel time.
+    pub skip_regions: usize,
+    pub skip_gpu_kernel_ms: f64,
     /// Automatically dispatched operations that hit a Vulkan error and finished on the CPU.
     pub cpu_fallbacks: usize,
 }
@@ -297,6 +301,27 @@ pub(crate) fn maybe_start_zerocheck_words(a: &[u64], b: &[u64], c: &[u64], eq6: 
         .unwrap_or_else(|e| panic!("Vulkan zerocheck start failed inside try_with_gpu scope: {e}"));
     record(|s| s.zerocheck_regions += 1);
     Some(session)
+}
+
+/// Rows from which a skip-zerocheck region (`crate::skip`) runs on the GPU of a scope: its
+/// products on the coset, then its row rounds until [`ZEROCHECK_CPU_TAIL_ROWS`].
+pub const SKIP_GPU_MIN_ROWS: usize = 1 << 14;
+
+/// Upload a skip-zerocheck region's rows (two words a row) inside a scope, from
+/// [`SKIP_GPU_MIN_ROWS`] rows.
+pub(crate) fn maybe_start_skip(a: &[u64], b: &[u64], tables: &SkipTables) -> Option<ServiceSkip> {
+    if a.len() / 2 < SKIP_GPU_MIN_ROWS {
+        return None;
+    }
+    let client = scoped_client()?;
+    let session =
+        ServiceSkip::start(&client, a, b, tables).unwrap_or_else(|e| panic!("Vulkan skip zerocheck start failed inside try_with_gpu scope: {e}"));
+    record(|s| s.skip_regions += 1);
+    Some(session)
+}
+
+pub(crate) fn record_skip_kernel_ms(ms: f64) {
+    record(|s| s.skip_gpu_kernel_ms += ms);
 }
 
 pub(crate) fn record_zerocheck_kernel_ms(ms: f64) {

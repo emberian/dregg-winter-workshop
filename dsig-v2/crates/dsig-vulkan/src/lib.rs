@@ -42,6 +42,7 @@ pub mod pow;
 pub mod radix8;
 pub mod ring;
 pub mod service;
+pub mod skip;
 pub mod sumcheck;
 pub mod whir;
 pub mod zerocheck;
@@ -164,11 +165,12 @@ pub(crate) enum Kernel {
     KeccakGkrLinear = 33,
     SlabWordValues = 34,
     SlabZerocheckBitsliced = 35,
+    SkipProducts = 36,
 }
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 36] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 37] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
@@ -205,6 +207,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 36] = [
     (include_bytes!("../shaders/keccak_gkr_linear.spv"), 3, None, false, false),
     (include_bytes!("../shaders/slab_word_values.spv"), 3, None, false, false),
     (include_bytes!("../shaders/slab_zerocheck_bitsliced.spv"), 4, Some(32), true, false),
+    (include_bytes!("../shaders/skip_products.spv"), 4, Some(32), true, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {

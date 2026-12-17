@@ -19,6 +19,12 @@
 //!   `eq((r_0, r_1), .) L_j(lambda)` (four rows to a position) and store the `A`, `B`, `C` tables
 //!   at a quarter of the rows; every later pass folds the two pending challenges into the stored
 //!   tables while it sums the next two rounds.
+//!
+//! Inside a `dsig_slab::gpu` scope a region of at least [`crate::gpu::SKIP_GPU_MIN_ROWS`] rows
+//! runs its rounds one at a time on the device instead ([`Src::Gpu`]): its tables `A`, `B`, `C`
+//! expanded there from the rows already uploaded for the products on the coset, each round's
+//! `[t0, tinf]` the sums of the folded tables (the same values a pass gives), until the tables
+//! are [`crate::gpu::ZEROCHECK_CPU_TAIL_ROWS`] long and come to the host.
 
 use dsig_binfield::BinExt;
 use dsig_binfield::ext::{dot2_shared_lhs, fold_slice, weighted_pair_products_01inf, weighted_zerocheck_t0_tinf};
@@ -33,6 +39,9 @@ use super::{BITS, WORDS};
 use crate::hidden::Tx;
 /// `log2` of the low factor of a pass's `eq` weight; a task covers one high index.
 const EQ_LO: usize = 10;
+/// `log2` of the low factor of a GPU round's `eq` weight (at most 4,096 entries).
+#[cfg(feature = "vulkan")]
+const GPU_EQ_LO: usize = 12;
 
 /// One region: `2^v` rows of [`WORDS`] packed words `a`, `b`, its scalar `weight` and `claim =
 /// sum_x eq(tau[..v], x) (A B + C)(lambda, x)` (without `weight` and the zero-suffix factor).
@@ -41,6 +50,9 @@ pub(crate) struct RowsRegion {
     pub claim: BinExt,
     pub a: Buf<u64>,
     pub b: Buf<u64>,
+    /// The rows on the GPU, uploaded for the products on the coset.
+    #[cfg(feature = "vulkan")]
+    pub gpu: Option<crate::gpu::ServiceSkip>,
 }
 
 /// The eight sums of two rounds over `nq` quads of `vals` (positions `4i + u + 2w`), quad `i`
@@ -150,6 +162,10 @@ enum Src {
     Words { a: Buf<u64>, b: Buf<u64> },
     /// `A`, `B`, `C` at the challenges bound so far less `pending`.
     Tables([Vec<BinExt>; 3]),
+    /// `A`, `B`, `C` at the challenges bound so far, on the GPU, with the current round's
+    /// `[t0, tinf]`.
+    #[cfg(feature = "vulkan")]
+    Gpu { z: crate::gpu::ServiceZerocheck, sums: [BinExt; 2] },
 }
 
 struct Region {
@@ -210,6 +226,58 @@ impl Region {
         self.tau.len()
     }
 
+    /// The factors `lo`, `hi` of `eq(tau[round + 1..], .)`, the weights of round `round`'s pairs.
+    #[cfg(feature = "vulkan")]
+    fn gpu_factors(&self, round: usize) -> (Vec<BinExt>, Vec<BinExt>) {
+        let rest = &self.tau[round + 1..];
+        let lo = rest.len().min(GPU_EQ_LO);
+        (eq_table(&rest[..lo]), eq_table(&rest[lo..]))
+    }
+
+    /// A region on the GPU at round 0: its tables at the bit weights, and round 0's sums. Round
+    /// `t` stays there while `tau[t]` is not zero (its `t1` then follows from the claim) and the
+    /// tables are longer than [`crate::gpu::ZEROCHECK_CPU_TAIL_ROWS`].
+    #[cfg(feature = "vulkan")]
+    fn start_gpu(&mut self, gpu: crate::gpu::ServiceSkip) {
+        fn gpu_err<T>(e: crate::gpu::dsig_vulkan::Error) -> T {
+            panic!("Vulkan skip row rounds failed inside try_with_gpu scope: {e}")
+        }
+        let mut z = gpu.into_zerocheck(&self.bitw).unwrap_or_else(gpu_err);
+        if self.tau[0] == BinExt::ZERO || z.len() <= crate::gpu::ZEROCHECK_CPU_TAIL_ROWS {
+            self.src = Src::Tables(Self::download(&z));
+            return;
+        }
+        let (lo, hi) = self.gpu_factors(0);
+        let sums = z.sums(lo, hi).wait().unwrap_or_else(gpu_err).expect("sums requested");
+        self.src = Src::Gpu { z, sums };
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn download(z: &crate::gpu::ServiceZerocheck) -> [Vec<BinExt>; 3] {
+        let (tables, ms) = z.download().unwrap_or_else(|e| panic!("Vulkan skip row tables download failed inside try_with_gpu scope: {e}"));
+        crate::gpu::record_zerocheck_kernel_ms(ms);
+        tables
+    }
+
+    /// Bind a GPU region's round (already counted in `self.round`) at `r`: the device folds the
+    /// tables and sums the next round, or the tables come to the host.
+    #[cfg(feature = "vulkan")]
+    fn bind_gpu(&mut self, r: BinExt) {
+        let t = self.round;
+        let Src::Gpu { z, .. } = &self.src else { unreachable!("a GPU region") };
+        let stay = t < self.tau.len() && self.tau[t] != BinExt::ZERO && z.len() / 2 > crate::gpu::ZEROCHECK_CPU_TAIL_ROWS;
+        let factors = stay.then(|| self.gpu_factors(t));
+        let Src::Gpu { z, sums } = &mut self.src else { unreachable!("a GPU region") };
+        let next = z.bind(r, factors).wait().unwrap_or_else(|e| panic!("Vulkan skip row round failed inside try_with_gpu scope: {e}"));
+        match next {
+            Some(next) if stay => *sums = next,
+            _ => {
+                let tables = Self::download(z);
+                self.src = Src::Tables(tables);
+            }
+        }
+    }
+
     /// The tables with every pending challenge folded in.
     fn settle(&mut self) {
         if let Src::Tables(t) = &mut self.src {
@@ -240,7 +308,16 @@ impl Region {
     fn prepare(&mut self) {
         let t = self.round;
         let v = self.vars();
-        let (t0, t1, tinf) = if let Some(s) = self.second.take() {
+        #[cfg(feature = "vulkan")]
+        let on_gpu = match &self.src {
+            Src::Gpu { sums, .. } => Some(*sums),
+            _ => None,
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let on_gpu: Option<[BinExt; 2]> = None;
+        let (t0, t1, tinf) = if let Some([t0, tinf]) = on_gpu {
+            (t0, None, tinf)
+        } else if let Some(s) = self.second.take() {
             let r = *self.chis.last().expect("the first round of the pass is bound");
             let (one_r, rr) = (BinExt::ONE ^ r, r * (BinExt::ONE ^ r));
             ((one_r * s[0]) ^ (r * s[1]) ^ (rr * s[2]), None, (one_r * s[3]) ^ (r * s[4]) ^ (rr * s[5]))
@@ -258,6 +335,8 @@ impl Region {
                     };
                     self.first_of(s)
                 }
+                #[cfg(feature = "vulkan")]
+                Src::Gpu { .. } => unreachable!("a GPU region's round comes from its sums"),
                 Src::Tables(tables) => {
                     let paired = v - t >= 2 && self.tau[t] != BinExt::ZERO && self.tau[t + 1] != BinExt::ZERO;
                     if paired {
@@ -326,6 +405,10 @@ impl Region {
             self.pending.push(r);
         }
         self.round += 1;
+        #[cfg(feature = "vulkan")]
+        if matches!(self.src, Src::Gpu { .. }) {
+            self.bind_gpu(r);
+        }
     }
 }
 
@@ -365,6 +448,10 @@ pub(crate) fn prove_rows(
         let v = (reg.a.len() / WORDS).trailing_zeros() as usize;
         assert!(reg.a.len() == WORDS << v && reg.b.len() == reg.a.len() && v <= vars, "a region of at most 2^V rows");
         let mut region = Region::new(bitw, &tau[..v], reg.claim, reg.a, reg.b);
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = reg.gpu {
+            region.start_gpu(gpu);
+        }
         if v == 0 {
             let fin = region.finals();
             finals[m] = fin;

@@ -87,6 +87,28 @@ impl<D: Deref<Target = Device>> GpuZerocheck<D> {
         Ok(s)
     }
 
+    /// Tables of `rows` rows of 128 bits (two words a row) at their bit weights `bitw`, from the
+    /// device buffer `words` holding the `A` rows and then the `B` rows; the `C` side is `A & B`
+    /// (`dsig_slab::skip`'s row rounds).
+    pub(crate) fn start_rows(dev: D, words: &Buffer, rows: usize, bitw: &[BinExt; 128]) -> Result<Self, Error> {
+        let s = Self::alloc(dev, rows, true)?;
+        let eq = s.dev.buffer(128 * BIN_EXT_BYTES as u64)?;
+        let groups = rows.div_ceil(256).min(4096) as u32;
+        let n = to_u32(rows, "rows")?;
+        let steps = [
+            Step::Upload(&eq, binexts_as_bytes(bitw)),
+            Step::TimerStart,
+            Step::Dispatch(Kernel::SlabWordValues, vec![words, &eq, &s.cur], [n, 0, 0, 1], groups),
+            Step::Dispatch(Kernel::SlabWordValues, vec![words, &eq, &s.cur], [n, n, n, 1], groups),
+            Step::Dispatch(Kernel::SlabWordValues, vec![words, &eq, &s.cur], [n, 2 * n, 0, 3], groups),
+            Step::TimerStop,
+        ];
+        s.dev.run_with(&steps, |_| ())?;
+        let mut s = s;
+        s.kernel_ms += s.dev.last_kernel_ms().unwrap_or(0.0);
+        Ok(s)
+    }
+
     /// Tables from field elements (`c` empty for a region without a `C` side).
     pub fn start_fields(dev: D, a: &[BinExt], b: &[BinExt], c: &[BinExt]) -> Result<Self, Error> {
         let len = a.len();

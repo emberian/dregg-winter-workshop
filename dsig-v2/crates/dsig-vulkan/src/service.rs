@@ -54,6 +54,7 @@ use crate::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 use crate::keccak_gkr::{GpuKeccakGkrAccelerator, GpuKeccakTrace, KeccakGkrGpuStats};
 use crate::pointer_link::{GpuPointerLinkRowSumcheck, PointerLinkRowStats, RowRoundEval, RowTailTables};
 use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats};
+use crate::skip::{GpuSkip, SKIP_POINTS, SkipTables};
 use crate::zerocheck::GpuZerocheck;
 use crate::{Device, DeviceInfo, Error, TransferStats};
 
@@ -101,6 +102,7 @@ pub struct Server {
     prefix: HashMap<u64, (u64, Box<dyn AcceleratedPrefixProverState>)>,
     dense: HashMap<u64, GpuDenseSumcheck<Rc<Device>>>,
     zero: HashMap<u64, GpuZerocheck<Rc<Device>>>,
+    skip: HashMap<u64, GpuSkip<Rc<Device>>>,
     rows: HashMap<u64, GpuPointerLinkRowSumcheck<Rc<Device>>>,
     /// The Keccak GKR kernels' accelerator, made on first use, and the traces it holds.
     keccak_gkr: Option<GpuKeccakGkrAccelerator>,
@@ -207,6 +209,7 @@ impl GpuService {
                     prefix: HashMap::new(),
                     dense: HashMap::new(),
             zero: HashMap::new(),
+                    skip: HashMap::new(),
                     rows: HashMap::new(),
                     keccak_gkr: None,
                     keccak_traces: HashMap::new(),
@@ -873,6 +876,62 @@ impl Drop for ServiceZerocheck {
         let id = self.id;
         self.client.post(true, move |s| {
             s.zero.remove(&id);
+        });
+    }
+}
+
+/// A [`GpuSkip`] on the service thread: a skip zerocheck region's rows, uploaded once for its
+/// products on the coset and then its row rounds.
+pub struct ServiceSkip {
+    client: GpuClient,
+    id: u64,
+    rows: usize,
+}
+
+impl ServiceSkip {
+    /// [`GpuSkip::start`] on the service's device.
+    pub fn start(client: &GpuClient, a: &[u64], b: &[u64], tables: &SkipTables) -> Result<Self, Error> {
+        let (la, lb, lt) = (Lent::new(a), Lent::new(b), Lent::new(core::slice::from_ref(tables)));
+        let id = client.call(false, move |s| -> Result<u64, Error> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let session = unsafe { GpuSkip::start(s.dev.clone(), la.get(), lb.get(), &lt.get()[0]) }?;
+            let id = s.id();
+            s.skip.insert(id, session);
+            Ok(id)
+        })?;
+        Ok(Self { client: client.clone(), id, rows: a.len() / 2 })
+    }
+
+    /// [`GpuSkip::products`] and the session's kernel milliseconds so far.
+    pub fn products(&mut self, eq_hi: &[BinExt]) -> Result<([BinExt; SKIP_POINTS], f64), Error> {
+        let (id, eq) = (self.id, Lent::new(eq_hi));
+        self.client.call(true, move |s| {
+            let k = s.skip.get_mut(&id).expect("skip session live");
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let sums = k.products(unsafe { eq.get() })?;
+            Ok((sums, k.kernel_ms()))
+        })
+    }
+
+    /// [`GpuSkip::into_zerocheck`]: the row rounds' tables, as a [`ServiceZerocheck`].
+    pub fn into_zerocheck(self, bitw: &[BinExt; 128]) -> Result<ServiceZerocheck, Error> {
+        let (id, bitw, rows) = (self.id, *bitw, self.rows);
+        let zid = self.client.call(false, move |s| -> Result<u64, Error> {
+            let k = s.skip.remove(&id).expect("skip session live");
+            let z = k.into_zerocheck(&bitw)?;
+            let zid = s.id();
+            s.zero.insert(zid, z);
+            Ok(zid)
+        })?;
+        Ok(ServiceZerocheck { client: self.client.clone(), id: zid, len: rows })
+    }
+}
+
+impl Drop for ServiceSkip {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.client.post(true, move |s| {
+            s.skip.remove(&id);
         });
     }
 }
