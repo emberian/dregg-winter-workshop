@@ -15,7 +15,13 @@ requires the next 17 words of stream 1 to be the call's rate words.
 the 25 state words, the absorbed word offset, the drawn-from call count, and
 the two stream cell pointers. The chain returns the number of words absorbed.
 Its head must be called at row 0 (`SP.callRow0`) with the zero state and zero
-counters. -/
+counters.
+
+The last row hands the state after the last call to region `regionId + 1`
+(`finishSrc`), which requires the 25 words of stream 1 that follow the drawn
+words to be that state: a later verifier that resumes the duplex (the child's
+opening) reads its start state there. The hand-off is one call per row that
+only the last row enables. -/
 
 namespace PanZk.Zkvm.TransparentReplay
 
@@ -61,7 +67,35 @@ def replaySrc (regionId : Nat) (calls : List (Nat × Bool)) : SemSrc :=
     let aNext ← SP.add aCur blkLen
     let k1 ← SP.addK k 1#64
     let more ← SP.ltu k1 n
-    let r ← SP.callNext more selfId k1 n (out ++ [aNext, ← SP.add sCur (← SP.and isSq one), pAbs, pSq])
+    let sNext ← SP.add sCur (← SP.and isSq one)
+    let last ← SP.not more
+    let _ ← SP.callC last (← SP.add selfId one) k1 n (out ++ [pSq])
+    let r ← SP.callNext more selfId k1 n (out ++ [aNext, sNext, pAbs, pSq])
     SP.mux more r aNext
+
+/-- Value ids of `finishSrc`'s word `m` of the 13 cells it reads: cell `i`'s
+two words are values `31 + 4 i` and `32 + 4 i`. -/
+def finWord (m : Nat) : Nat := 31 + 4 * (m / 2) + m % 2
+
+/-- `finishSrc`'s operations. Values `2 .. 26` are the carried state, `27` the
+drawn stream's cell pointer, `28` the constant one; cell `i` of the stream from
+cell `off / 2` is read at values `29 + 4 i ..` (13 cells); state word `j` is
+compared with stream word `off + j`, the or of the 25 differences is value
+`131`, and the region traps unless it is zero. -/
+def finishOps (off : Nat) : List SOp :=
+  [.const 1#64] ++
+    (List.range 13).flatMap (fun i =>
+      [.const (BitVec.ofNat 64 (off / 2 + i)), .add 27 (29 + 4 * i), .consRead 28 (30 + 4 * i)]) ++
+    (List.range 25).flatMap (fun j => [.xor (finWord (off % 2 + j)) (2 + j)]) ++ [.const 0#64] ++
+    (List.range 25).flatMap (fun j => [.or (106 + j) (81 + j)]) ++ [.neZero 131, .trap 132]
+
+/-- The replay chain's last step: the carried state (25 words, then the drawn
+stream's cell pointer) is the 25 words of the drawn stream from word `off`.
+The book places it at the region id after the chain's, with
+`off = 17 * (drawn-from calls)`, the first word past the drawn words. -/
+def finishSrc (regionId off : Nat) : SemSrc :=
+  SP.regionC regionId "transparent_replay_finish" 1 26 do
+    modify fun st => { st with nvals := st.nvals + 105, ops := (finishOps off).reverse ++ st.ops }
+    pure 28
 
 end PanZk.Zkvm.TransparentReplay
