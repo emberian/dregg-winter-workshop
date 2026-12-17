@@ -33,10 +33,16 @@ windows, and review-only work need no timers or nested rounds of reviewers.
 
 # Builds: quick check here, everything else in the integrator's batches
 
-A lane validates its own edit with one quick check on the warm Mac cache:
-`cargo check --locked -j4 -p <crate> --lib`, or a single-file
-`lake env lean -M 8000`. Nothing more runs on the Mac: no test builds, no
-workspace or whole-project builds, no requests.
+A lane validates its own Rust edit with one quick check against HEAD: send
+`check <crate> [lib|tests|all] --with <path>...` to `integrator` on the bus.
+It lays only the files you name over committed HEAD, runs `cargo check` of
+that crate and of every workspace crate's lib that depends on it, on hbox in
+a warm target, and replies within a few minutes with clean or the first
+errors, so no other lane's uncommitted file can stop your check. When the
+working tree happens to compile, `cargo check --locked -j4 -p <crate> --lib`
+on the warm Mac cache is quicker. Lean: a single-file `lake env lean -M 8000`.
+Nothing more runs on the Mac: no test builds, no workspace or whole-project
+builds.
 
 The batch integrator, xbus peer `integrator` (`scripts/integrator.sh`), tests
 the committed tree: each test batch on hbox builds HEAD (with the emitted

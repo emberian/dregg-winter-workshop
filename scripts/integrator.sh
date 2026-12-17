@@ -435,7 +435,7 @@ oneoff_done() { # gid
   local gid=$1 line lane
   [ -n "$(gget "$gid" oneoff)" ] || return 0
   line=$(gget "$gid" line); lane=${line%%	*}
-  "${XBUS[@]}" send "$ME" "$lane" "integrator: your test $(cut -f2-5 <<< "$line" | tr '\t' ' ' | sed 's/ - / /g') -> $(gget "$gid" status) at $(gget "$gid" cycle). $(gget "$gid" note | cut -c1-500) log: $(gget "$gid" log)" > /dev/null
+  "${XBUS[@]}" send "$ME" "$lane" "integrator: your test $(cut -f2-5 <<< "$line" | tr '\t' ' ' | sed 's/ - / /g') -> $(gget "$gid" status) at $(gget "$gid" cycle), on $( [[ "$line" == *INTEG_TREE=1* ]] && echo "your working tree" || echo "HEAD $(cut -c1-9 "$ST/slow-snap")"). $(gget "$gid" note | cut -c1-500) log: $(gget "$gid" log)" > /dev/null
   grep -vxF "$line" "$ST/oneoff.tsv" > "$ST/oneoff.tsv.new"; mv "$ST/oneoff.tsv.new" "$ST/oneoff.tsv"
   rm -f "$GS/$gid/oneoff"
 }
@@ -780,6 +780,7 @@ converge() { # the test loop, on hbox, over the committed tree: HEAD with the Ma
     echo "$sha" > "$ST/slow-snap"; touch "$ST/last-sync"
     cat "$ST/changed.$cyc" >> "$ST/changed.pending"; rm -f "$ST/changed.$cyc"
     log "batch $cyc on HEAD $sha: $(wc -l < "$ST/changed.pending" | tr -d ' ') changed path(s)"
+    "${XBUS[@]}" send "$ME" all "integrator: test batch $cyc builds HEAD ${sha:0:9} ($(cd "$REPO" && git log -1 --format='%cd: %s' --date=format:%H:%M "$sha" | cut -c1-90)); commits after it go in the next batch. Queued requests: $(grep -c . "$ST/oneoff.tsv" 2>/dev/null || echo 0)." > /dev/null
     if [ ! -s "$ST/metadata.json" ] || grep -qE '(^|/)Cargo\.(toml|lock)$' "$ST/changed.pending"; then
       hssh hbox "cd $(hroot hbox)/wt && \$HOME/.cargo/bin/cargo metadata --format-version 1 --locked 2>/dev/null" < /dev/null > "$ST/metadata.json.new" \
         && [ -s "$ST/metadata.json.new" ] && mv "$ST/metadata.json.new" "$ST/metadata.json"
@@ -962,10 +963,60 @@ next_requests() { # "from<TAB>text" for bus messages to integrator after our off
     }
     fs.writeFileSync(offFile, String(off + end + 1));' "$HOME/.dww-xbus/xbus.jsonl" "$ST/bus-offset"
 }
+# `check <crate> [lib|tests|all] --with <path>...`: the named files from the Mac working tree laid
+# over HEAD (with the emitted artifacts staged), then `cargo check` of the crate (lib by default,
+# tests, or all targets) and of every workspace crate depending on it (their libs), on hbox in its
+# own tree (wt-check) and target (target-check), one at a time. A lane checks its own edit against a
+# tree no other lane's uncommitted file can break; the reply comes within a few minutes.
+check_request() { # from args
+  local from=$1 a crate="" sel=--lib withs=() t inw=0 sha id tdir deps p bad="" out errs n
+  for t in $2; do
+    case "$t" in
+      --with) inw=1 ;;
+      lib|--lib) sel=--lib ;; tests|--tests) sel=--tests ;; all|--all-targets) sel=--all-targets ;;
+      *) if [ "$inw" = 1 ]; then withs+=("$t"); elif [ -z "$crate" ]; then crate=$t; fi ;;
+    esac
+  done
+  if [ -z "$crate" ] || ! grep -q "^$crate	" "$ST/crates.tsv"; then
+    "${XBUS[@]}" send "$ME" "$from" "integrator: not taken: check $2. Form: check <crate> [lib|tests|all] --with <path> [<path>...] (repository-relative files of yours, laid over HEAD)." > /dev/null; return
+  fi
+  for p in ${withs[@]+"${withs[@]}"}; do
+    case "$p" in /*|*..*) bad="$bad $p" ;; *) [ -e "$REPO/$p" ] || (cd "$REPO" && git cat-file -e "HEAD:$p" 2>/dev/null) || bad="$bad $p" ;; esac
+  done
+  if [ -n "$bad" ]; then "${XBUS[@]}" send "$ME" "$from" "integrator: not taken: check $2: neither in the working tree nor in HEAD:$bad" > /dev/null; return; fi
+  until mkdir "$ST/check.lock" 2>/dev/null; do sleep 2; done
+  id=ck-$(date +%Y%m%d-%H%M%S); sha=$(cd "$REPO" && git rev-parse --short=12 HEAD); tdir=$ST/check-tree
+  {
+    rm -rf "$tdir" && mkdir -p "$tdir" && (cd "$REPO" && git archive "$sha" | tar -x -C "$tdir") \
+      && (cd "$REPO" && bash scripts/emit-all --stage "$tdir") > /dev/null 2>&1 \
+      || { rmdir "$ST/check.lock"; "${XBUS[@]}" send "$ME" "$from" "integrator: check $2: exporting HEAD failed on the Mac; tell the root." > /dev/null; return; }
+    for p in ${withs[@]+"${withs[@]}"}; do
+      if [ -e "$REPO/$p" ]; then mkdir -p "$tdir/$(dirname "$p")" && cp -p "$REPO/$p" "$tdir/$p"; else rm -f "$tdir/$p"; fi
+    done
+    deps=$(node -e '
+      const fs = require("fs"); const [mf, root] = process.argv.slice(1); const m = JSON.parse(fs.readFileSync(mf, "utf8"));
+      const ws = new Set(m.workspace_members); const name = new Map(m.packages.map(p => [p.id, p.name]));
+      const rev = new Map(); for (const n of m.resolve.nodes) for (const d of n.deps) { if (!rev.has(d.pkg)) rev.set(d.pkg, []); rev.get(d.pkg).push(n.id); }
+      const start = m.packages.find(p => p.name === root && ws.has(p.id)); const seen = new Set(); const st = start ? [start.id] : [];
+      while (st.length) { const x = st.pop(); for (const r of rev.get(x) || []) if (ws.has(r) && !seen.has(r)) { seen.add(r); st.push(r); } }
+      console.log([...seen].map(i => "-p " + name.get(i)).join(" "));' "$ST/metadata.json" "$crate" 2>/dev/null)
+    sync_to hbox "$(hroot hbox)/wt-check" "$tdir" > /dev/null
+    # shellcheck disable=SC2086
+    JOB_DIR=$(hroot hbox)/wt-check JOB_SLOT=integ-checkreq JOB_JOBS=12 JOB_TARGET=$(hroot hbox)/target-check rjob hbox "$id" 16G 30m \
+      bash -c "cargo check --locked --message-format=short -p $crate $sel && { [ -z '$deps' ] || cargo check --locked --message-format=short --keep-going $deps --lib; }"
+  }
+  rmdir "$ST/check.lock"
+  errs=$(errors_of "$ST/logs/$id.log"); n=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: error' <<< "$errs")
+  if [ "$RC" = 0 ]; then out="clean"; else out="RED, $n error(s) at file positions; first: $(grep -E '^[^ ]+:[0-9]+:[0-9]+: error' <<< "$errs" | head -3 | tr '\n' ' ' | cut -c1-600)$( [ "$n" = 0 ] && grep -m1 -E '^error' "$ST/logs/$id.log" | cut -c1-300)"; fi
+  log "check from $from: $crate $sel with ${withs[*]-nothing} on HEAD $sha: rc $RC"
+  "${XBUS[@]}" send "$ME" "$from" "integrator: check $crate $sel (and $(wc -w <<< "$deps" | awk '{print $1/2}') dependent crates' libs) on HEAD ${sha:0:9} with ${withs[*]-no files} of yours: $out. log: $ST/logs/$id.log" > /dev/null
+}
+
 take_requests() {
   local from text kind crate target filters env args after t prev dir tree where
   while IFS=$'\t' read -r from text; do
     text=$(sed -E 's/^[a-z0-9-]+: +//' <<< "$text")
+    if [[ "$text" =~ ^check\  ]]; then check_request "$from" "${text#check }" & continue; fi
     [[ "$text" =~ ^(test|bin)\  ]] || continue
     kind=${text%% *}
     crate=""; target=all; filters=""; env=""; args=""; after=0; prev=""; tree=0
