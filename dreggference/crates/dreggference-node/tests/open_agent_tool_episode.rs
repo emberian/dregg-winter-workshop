@@ -10,6 +10,12 @@
 //! keeper step on its own copy of the agent, reads the episode from it, and accepts the journal
 //! and receipts; a journal with a call dropped, an outcome changed, or a call of another episode
 //! is refused. The credential reaches the server and appears in nothing returned.
+//!
+//! The journal is then the history of the agent's cell (`PanZk.ToolCall.JournalCell`, the class
+//! `tool_journal.wprog` Lean compiled): the host opens the cell for the agent and journals each
+//! record at the next sequence number, one cycle step a turn, and the receiver, who registered
+//! the class itself, replays the turns it derives from the journal it checked and decides the
+//! cell's receipt at the statement they reach.
 
 use std::collections::BTreeMap;
 
@@ -23,6 +29,8 @@ use keygate_core::config::Config;
 use keygate_core::secret::SecretBytes;
 use keygate_core::Namespace;
 use keygate_witness::{verify_episode, EpisodePins, PqtlsnWitness, Rejected, StandIn};
+use panzk_zkvm::bushel_host::{AuthCtx, AuthGrant};
+use panzk_zkvm::cell::{Cell, Class};
 use panzk_zkvm::commons_mind::{
     clear_infer, constitution_digest, proved_pin, sealed_inbox_root, CognitionSubstrate, CommonsMindSpec,
     CommonsMindState, ConstitutionMode, HostInboxAnchor, KeylessVaultTreasury, NotaryAccessStructure,
@@ -103,6 +111,31 @@ fn plan(notes: &Capability) -> ToolPlan {
         ops: 1 << 2,
         cap: 10,
     }
+}
+
+/// The journal class as Lean compiled it (`scripts/emit-all` job `panzk/tool-journal`), from the
+/// vacant start of two zero words.
+fn journal_class() -> Class {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../panzk/crates/panzk-zkvm/artifacts");
+    let read = |name: &str| std::fs::read(format!("{dir}/{name}")).unwrap_or_else(|e| panic!("{name}: {e} (run scripts/emit-all)"));
+    Class::from_lean(&read("tool_journal.wprog"), &read("tool_journal.ports"), vec![0, 0]).unwrap()
+}
+
+/// The turns that journal `journal` in a vacant cell under `ctx`, as `Cell::call` lays their
+/// words: the opening, then one `record` a record at sequence numbers `1, 2, ..` with the four
+/// words of its digest and its clause word (`JournalCell.recordEntry`).
+fn journal_calls(ctx: &AuthCtx, journal: &[dregg_toolcall::CallRecord]) -> Vec<Vec<u64>> {
+    let context = |selector: u32| [ctx.caller(), ctx.acts_for(selector), ctx.grant().offset, ctx.slice_end(), ctx.verified_era()];
+    let mut calls = vec![[&[0u64; 7][..], &context(0)].concat()];
+    for (k, r) in journal.iter().enumerate() {
+        let w = r.words();
+        let clause = match &r.outcome {
+            Outcome::Witnessed { .. } => 0,
+            Outcome::Refused(c) => u64::from(c.code()),
+        };
+        calls.push([&[1, k as u64 + 1, w[0], w[1], w[2], w[3], clause][..], &context(1)].concat());
+    }
+    calls
 }
 
 #[test]
@@ -212,4 +245,47 @@ fn an_operatorless_agents_episode_of_tool_calls_is_sealed_and_a_fresh_receiver_c
     let mut later = read.clone();
     later.canonical[0] ^= 1;
     assert!(matches!(verify_episode(&later, &journal, &receipts, &pins), Err(Rejected::Receipt(_))));
+
+    // The journal as the agent's cell. The host answers for the agent's own grant on its cell,
+    // opens the cell for the agent and journals each record at the next number.
+    let class = journal_class();
+    let id = agent.spec.instance_id;
+    let target = agent.spec.target();
+    let ctx = AuthCtx::of_grant(AuthGrant::own(id), target, episode.era).unwrap();
+    let mut cell = Cell::open(&class, target, [1; 32]).unwrap();
+    let calls = journal_calls(&ctx, &journal);
+    for call in &calls {
+        let turn = cell.call(&class, &ctx, call[0] as u32, &call[1..7]).unwrap();
+        assert_eq!(turn.public.last(), Some(&0), "the turn is accepted");
+    }
+    assert_eq!(cell.tip().state, [journal.len() as u64 + 1, id], "three records leave number four, for the agent");
+    assert_eq!(cell.pending(), calls);
+    // A record at a number already journaled is refused (stale sequence) and changes nothing;
+    // so is a second opening.
+    let again = cell.call(&class, &ctx, 1, &calls[1][1..7]).unwrap();
+    assert_eq!((again.public.last(), &again.after[..]), (Some(&7), &[journal.len() as u64 + 1, id][..]));
+    let reopened = cell.call(&class, &ctx, 0, &[0; 6]).unwrap();
+    assert_eq!(reopened.public.last(), Some(&14));
+    cell.attest(&class, [2; 32]).unwrap();
+
+    // The receiver registers the class itself, derives the turns from the journal it checked
+    // and the two refused calls it was shown, and decides the receipt at the statement they
+    // reach. A journal with its two witnessed records exchanged reaches another statement.
+    let receiver = journal_class();
+    assert_eq!(receiver.key_digests(), class.key_digests());
+    let mut shown = journal_calls(&ctx, &journal);
+    shown.push(shown[1].clone());
+    shown.push(shown[0].clone());
+    let (tip, turns) = receiver.replay(&shown).unwrap();
+    assert_eq!(turns.len(), journal.len() + 3);
+    let (proved, receipt) = cell.proved();
+    assert_eq!(&tip, proved);
+    receiver.verify(&tip, receipt).unwrap();
+    let exchanged = [journal[1].clone(), journal[0].clone(), journal[2].clone()];
+    let mut other = journal_calls(&ctx, &exchanged);
+    other.push(other[1].clone());
+    other.push(other[0].clone());
+    let (elsewhere, _) = receiver.replay(&other).unwrap();
+    assert_eq!(elsewhere.state, tip.state);
+    assert!(receiver.verify(&elsewhere, receipt).is_err());
 }

@@ -191,6 +191,12 @@ root = "PanZk.Zkvm.CycleTabEmit"
 name = "panzk-escrow-emit"
 root = "PanZk.Bushel.EscrowEmit"
 
+# tool_journal.wprog and tool_journal.ports, an agent's journal of tool calls as a cell class
+# (PanZk.ToolCall.JournalCell): `lake exe panzk-tool-journal-emit ../crates/panzk-zkvm/artifacts`.
+[[lean_exe]]
+name = "panzk-tool-journal-emit"
+root = "PanZk.ToolCall.JournalEmit"
+
 # The bound opening books (PanZk.Zkvm.FpPcs); the registered q22 parallel book is
 # `lake exe panzk-fp-pcs-emit --positional --parallel DIR 22 190 grammar0.txt,grammar3.txt source.txt`.
 [[lean_exe]]
