@@ -180,6 +180,25 @@ theorem runCtx_agrees (image : LoadedElf) (prog : VerifiedProgram) (sh : RunShap
 
 /-! ## The run -/
 
+/-- A run of the executor to the outermost exit from `runSt` ends related (`Sym.Rel`) to a run of
+trjitt's machine from `spaceVm` that halts successfully. The hypotheses are `run_path`'s. -/
+theorem run_path_rel {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
+    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk prog.cfg sys) {sh : RunShape}
+    {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat} {hints rest : List Bool}
+    {final : St} {conds : List Cond}
+    (ran : run (runCtx image prog sh known) none (fun _ => false) budget fuel (runSt prog sh gs)
+      hints [] = .ok (.exit final, rest, conds))
+    {space : ByteArray} (cu : Int64) (hok : sh.ok space.size = true)
+    (hknown : ∀ j v, lookup known j = some v → space.get! j = v) (hbud : (budget : Int) ≤ cu.toInt)
+    (hc : ∀ x ∈ conds, x.holds (spaceEnv prog space)) :
+    ∃ out k, (∀ F, runFuel prog sys (k + F) (spaceVm image prog sh space cu) = .halt .ok out) ∧
+      Rel (runCtx image prog sh known) (spaceEnv prog space) cu.toInt final out := by
+  obtain ⟨out, rel, k, hk⟩ :=
+    run_sound (p := prog) (sys := sys) (ρ := spaceEnv prog space) (c0 := cu.toInt)
+      (runCtx_agrees image prog sh known slots) rfl hsys hbud fuel _ _ hints [] _ rest conds
+      (run_entry_rel image prog gs cu hok (ok_nonempty hok) hknown) ran hc
+  exact ⟨out, k, hk, rel⟩
+
 /-- **A path the executor accepts from a run's entry is a run.** `ran` is a symbolic run to the
 outermost exit from `runSt` for spaces of shape `sh` whose bytes at the offsets of `known` are
 fixed. Then on every space of that shape (`hok`) holding the known bytes (`hknown`) on which the
@@ -204,10 +223,7 @@ theorem run_path {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHand
     ∃ out k, (∀ F, runFuel prog sys (k + F) (spaceVm image prog sh space cu) = .halt .ok out) ∧
       out.regs[0]! = (final.regs[0]!).eval (spaceEnv prog space) ∧
       out.cu.toInt = cu.toInt - final.used := by
-  obtain ⟨out, rel, k, hk⟩ :=
-    run_sound (p := prog) (sys := sys) (ρ := spaceEnv prog space) (c0 := cu.toInt)
-      (runCtx_agrees image prog sh known slots) rfl hsys hbud fuel _ _ hints [] _ rest conds
-      (run_entry_rel image prog gs cu hok (ok_nonempty hok) hknown) ran hc
+  obtain ⟨out, k, hk, rel⟩ := run_path_rel slots hsys ran cu hok hknown hbud hc
   exact ⟨out, k, hk, rel.regs 0 (by omega), rel.cu⟩
 
 /-- The path a run's exit asks the circuit to prove: the run's conditions and its register 0.
@@ -272,5 +288,98 @@ theorem run_lane {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHand
       out.cu.toInt = cu.toInt - final.used := by
   obtain ⟨w', hw'⟩ := laneForm_sound hL hs hp
   exact run_lowerPath slots hsys ran hc hw' cu hok hknown hbud hin
+
+
+/-! ## Runs that succeed: their writes -/
+
+/-- The region, offset and width of each store into a further input region, without repeats. -/
+def extWrites (final : St) : List (Nat × Nat × MemWidth) :=
+  uniqInto [] (final.ext.map fun e => (e.1, e.2.1, e.2.2.1))
+
+/-- A further region's final contents at a store's place, reassembled as a load reassembles
+them. -/
+def extPiece (cx : Ctx) (final : St) (p : Nat × Nat × MemWidth) : E :=
+  let c := fun i => final.cell cx (.ext p.1) (p.2.1 + i)
+  mkCat p.2.2 (c 0) (c 1) (c 2) (c 3) (c 4) (c 5) (c 6) (c 7)
+
+theorem extPiece_byte (ρ : Env) (cx : Ctx) (final : St) (p : Nat × Nat × MemWidth) (i : Nat)
+    (hi : i < p.2.2.bytes.toNat) :
+    ((extPiece cx final p).eval ρ).toBitVec.extractLsb' (8 * i) 8 =
+      ((final.cell cx (.ext p.1) (p.2.1 + i)).eval ρ).toUInt8.toBitVec := by
+  have hw : p.2.2.bytes.toNat ≤ 8 := by cases p.2.2 <;> decide
+  unfold extPiece
+  rw [mkCat_eval, E.eval, window_byte _ _ _ _ _ _ _ _ _ i hi,
+    getD8 (fun m => ((final.cell cx (.ext p.1) (p.2.1 + m)).eval ρ).toUInt8) 0 i (by omega)]
+
+/-- The path a successful run asks the circuit to prove: its conditions, register 0, one word
+per store into the first input region (`writes`, `pieceE`), then one per store into a further
+region (`extWrites`, `extPiece`). -/
+def writeSpec (cx : Ctx) (final : St) (conds : List Cond) : PathSpec :=
+  { ver := cx.ver, conds,
+    outs := final.regs[0]! ::
+      ((writes final).map (pieceE cx final) ++ (extWrites final).map (extPiece cx final)) }
+
+/-- **A satisfied write circuit is a run of the reference machine, with its writes.** For a
+run of the executor to the outermost exit (`ran`), the circuit of its conditions, register 0
+and written regions (`hc`), and public words and a witness satisfying it (`hsat`) whose first
+public words are the path's atoms on the space (`hin`): trjitt's machine halts successfully
+from `spaceVm` with register 0 the first output, the path's units spent, byte `i` of the
+`m`-th store into the first region (`writes`) byte `i` of output `m + 1`, and byte `i` of the
+`m`-th store into a further region (`extWrites`) byte `i` of output `|writes| + m + 1`.
+
+Who discharges the hypotheses: as in `run_lowerPath`. -/
+theorem run_lowerWrites {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
+    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk prog.cfg sys) {sh : RunShape}
+    {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat} {hints rest : List Bool}
+    {final : St} {conds : List Cond}
+    (ran : run (runCtx image prog sh known) none (fun _ => false) budget fuel (runSt prog sh gs)
+      hints [] = .ok (.exit final, rest, conds))
+    {c : SlabCircuit} (hc : pathCircuit? (writeSpec (runCtx image prog sh known) final conds) = some c)
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w)
+    {space : ByteArray} (cu : Int64) (hok : sh.ok space.size = true)
+    (hknown : ∀ j v, lookup known j = some v → space.get! j = v) (hbud : (budget : Int) ≤ cu.toInt)
+    (hin : AtomsHold pubIo (spaceEnv prog space)
+      (writeSpec (runCtx image prog sh known) final conds).atoms) :
+    ∃ out k, (∀ F, runFuel prog sys (k + F) (spaceVm image prog sh space cu) = .halt .ok out) ∧
+      out.regs[0]!.toBitVec =
+        ((writeSpec (runCtx image prog sh known) final conds).outputs pubIo).getD 0 0#64 ∧
+      out.cu.toInt = cu.toInt - final.used ∧
+      (∀ m (hm : m < (writes final).length) i, i < (writes final)[m].2.bytes.toNat →
+        (writes final)[m].1 + i < sh.first.size →
+        (out.mem.input.data.get! ((writes final)[m].1 + i)).toBitVec =
+          (((writeSpec (runCtx image prog sh known) final conds).outputs pubIo).getD (m + 1)
+            0#64).extractLsb' (8 * i) 8) ∧
+      (∀ m (hm : m < (extWrites final).length) i, i < (extWrites final)[m].2.2.bytes.toNat →
+        (hr : (extWrites final)[m].1 < sh.rest.size) →
+        (extWrites final)[m].2.1 + i < sh.rest[(extWrites final)[m].1].size →
+        ((out.mem.extRegions[(extWrites final)[m].1]!).data.get!
+            ((extWrites final)[m].2.1 + i)).toBitVec =
+          (((writeSpec (runCtx image prog sh known) final conds).outputs pubIo).getD
+            ((writes final).length + m + 1) 0#64).extractLsb' (8 * i) 8) := by
+  obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hsat (spaceEnv prog space) rfl hin
+  obtain ⟨out, k, hrun, rel⟩ := run_path_rel slots hsys ran cu hok hknown hbud hconds
+  refine ⟨out, k, hrun, ?_, rel.cu, ?_, ?_⟩
+  · rw [houts 0 (by simp [writeSpec]), rel.regs 0 (by omega)]
+    rfl
+  · intro m hm i hi hsz
+    have hout : (writeSpec (runCtx image prog sh known) final conds).outs.getD (m + 1) (.k 0) =
+        pieceE (runCtx image prog sh known) final (writes final)[m] := by
+      simp [writeSpec, List.getD_eq_getElem?_getD, List.getElem?_append_left, hm]
+    rw [houts (m + 1) (by simp [writeSpec]; omega), hout, pieceE_byte _ _ _ _ i hi,
+      rel.input.bytes _ hsz]
+  · intro m hm i hi hr hsz
+    have hout : (writeSpec (runCtx image prog sh known) final conds).outs.getD
+        ((writes final).length + m + 1) (.k 0) =
+        extPiece (runCtx image prog sh known) final (extWrites final)[m] := by
+      simp [writeSpec, List.getD_eq_getElem?_getD, hm]
+    have hr' : (extWrites final)[m].1 < (runCtx image prog sh known).ext.size := by
+      simpa [runCtx] using hr
+    have hx := rel.ext _ hr'
+    have hxs : ((runCtx image prog sh known).ext[(extWrites final)[m].1]!).size =
+        sh.rest[(extWrites final)[m].1].size := by
+      rw [getElem!_pos (runCtx image prog sh known).ext _ hr']
+      simp [runCtx]
+    rw [houts _ (by simp [writeSpec]; omega), hout, extPiece_byte _ _ _ _ i hi,
+      hx.bytes _ (by rw [hxs]; exact hsz)]
 
 end SolanaLift.Path
