@@ -1,0 +1,51 @@
+import Dsig.Infer.Emit
+
+/-! `infer-emit [--check] [WORKSPACE_ROOT]`
+
+Writes `crates/dsig-hypergraph/descriptors/clear_infer_nano.dsig.cbor`
+(`Dsig.Infer.inferBundle Cfg.nano`, the step circuit and a block of two prompt tokens and three
+sampled tokens) and prints its size, pin and census. With `--check` nothing is written: the file
+on disk must be the bytes that would be emitted.
+
+`infer-emit --tiny OUT [K N]` writes the bundle of `Cfg.tiny` (the widths of
+`BonsaiConfig::tiny_test`) to `OUT` for measurement; it is not a pinned artifact. -/
+
+open Dsig.Infer
+
+def nanoSeed : UInt64 := 0x57A91ED1
+
+def emitTo (path : System.FilePath) (b : Bundle) (check : Bool) : IO UInt32 := do
+  match bundleBytes b with
+  | .error err =>
+    IO.eprintln s!"infer-emit: {err}"
+    for line in b.report do IO.eprintln line
+    return 1
+  | .ok (bytes, pin) =>
+    if check then
+      let onDisk ← (some <$> IO.FS.readBinFile path) <|> pure none
+      unless onDisk == some bytes do
+        IO.eprintln s!"infer-emit: {path} is not the Lean-emitted artifact"
+        return 1
+    else
+      if let some dir := path.parent then IO.FS.createDirAll dir
+      IO.FS.writeBinFile path bytes
+    IO.println s!"{path.fileName.getD ""}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"
+    for line in b.report do IO.println line
+    return 0
+
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | "--tiny" :: out :: rest =>
+    let k := (rest.head?.bind String.toNat?).getD 2
+    let n := ((rest.drop 1).head?.bind String.toNat?).getD 3
+    emitTo ⟨out⟩ (inferBundle Cfg.tiny nanoSeed k n) false
+  | _ =>
+    let check := args.contains "--check"
+    let root : System.FilePath ← match args.filter (· != "--check") with
+      | r :: _ => pure ⟨r⟩
+      | [] => do if ← (System.FilePath.mk "lakefile.toml").pathExists then pure ".." else pure "."
+    unless ← (root / "crates" / "dsig-hypergraph").isDir do
+      IO.eprintln s!"infer-emit: {root} is not the workspace root (no crates/dsig-hypergraph)"
+      return 2
+    emitTo (root / "crates" / "dsig-hypergraph" / "descriptors" / "clear_infer_nano.dsig.cbor")
+      (inferBundle Cfg.nano nanoSeed 2 3) check

@@ -14,6 +14,11 @@ root = "Main"
 name = "hg-emit"
 root = "HgEmit"
 
+# The model file of crates/dsig-hypergraph `clear_infer` (descriptors/clear_infer_nano.dsig.cbor).
+[[lean_exe]]
+name = "infer-emit"
+root = "InferEmit"
+
 [[lean_exe]]
 name = "dsig-satcheck"
 root = "SatCheck"

@@ -24,6 +24,10 @@
 //!   `E`.
 //! * [`optic_shout`]: `Optic + Shout` proofs of hypergraphs with lookup hyperedges (the region
 //!   circuits' range checks).
+//! * [`clear_infer`]: proofs in the clear that a public model generated tokens: the forward pass
+//!   and sampling rule of a token as a Lean-emitted integer program (`lean/Dsig/Infer`), one
+//!   `Optic + Shout` proof for a step or for a block of tokens, and the same circuit evaluated as
+//!   the bit-exact recomputation.
 //! * [`ternary_bonsai`]: `Ternary Bonsai 2.5 27B` (`prism_hadamard_qwen35`, `K = 5120`,
 //!   `N = 17408`, `block = 1024`) self-adjoint Hadamard-1024 + `g128` ternary `Optic` prover
 //!   (`0` butterfly muls, `0` committed butterfly wires, degree-3 trit validity `w(w-1)(w+1)=0`).
@@ -47,6 +51,7 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod chained_training;
+pub mod clear_infer;
 pub mod coeffects;
 pub mod dsigc;
 pub mod kernel_receipt;
