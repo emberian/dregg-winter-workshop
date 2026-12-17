@@ -21,12 +21,11 @@
 //! fresh receiver registered from the descriptor and the initial store decides the receipt and
 //! reads the last store and the last update's claim from it.
 //!
-//! `ETH_STEP_DIR` holds the emitter's output (`.lake/build/bin/eth-step-emit "$ETH_STEP_DIR"
-//! ../../consensus/research/eth/mainnet-periods-1934-1939.json`, from dreggference/lean): the blocked
-//! program (545 KB) and the six blocked witnesses (1.5 MB each) are not committed.
+//! Every file it reads is written by `scripts/emit-all panzk/eth-light` into
+//! `descriptors/eth_light/` (`scripts/artifacts.tsv`).
 //!
 //! ```sh
-//! ETH_STEP_DIR=... DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test eth_light_cycle -- --ignored --nocapture
+//! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test eth_light_cycle -- --ignored --nocapture
 //! ```
 use dsig_sheetpan::transition::prefix::{Count, Cycle, Program};
 use std::time::Instant;
@@ -62,9 +61,9 @@ fn witness(program: &Program, vec: &[u8]) -> (Vec<u64>, Vec<u64>) {
 }
 
 #[test]
-#[ignore = "needs ETH_STEP_DIR holding eth-step-emit's output"]
+#[ignore = "six proofs and their fold: minutes and gigabytes"]
 fn six_mainnet_periods_fold_into_one_receipt() {
-    let dir = std::env::var("ETH_STEP_DIR").expect("ETH_STEP_DIR holding eth-step-emit's output");
+    let dir = format!("{}/descriptors/eth_light", env!("CARGO_MANIFEST_DIR"));
     let slbc = std::fs::read(format!("{dir}/eth_step.slbc")).unwrap();
     let program = Program::from_lean_slbc(&slbc, STATE).unwrap();
     let steps: Vec<(Vec<u64>, Vec<u64>)> = (1..=UPDATES)

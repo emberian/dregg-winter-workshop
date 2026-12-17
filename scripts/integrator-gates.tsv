@@ -268,7 +268,7 @@ toolcalls	dreggference-node	lib	-	toolcall_episode::	heavy	-	--nocapture
 mesh-market	dreggference-node	test:market_pool5	-	market_settles_on_pool5_deposit_retain_onward_and_withdraw	heavy	-	--ignored --nocapture --exact
 sp-leaf	dsig-sheetpan	test:cycle	-	mixer_cycle_from_stated_leaves	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 ethlc	panzk-zkvm	test:eth_light_step	-	recorded_mainnet_bootstraps_and_updates_prove_one_by_one	light	DSIG_THREADS=4	--nocapture
-ethlc	panzk-zkvm	test:eth_light_cycle	-	six_mainnet_periods_fold_into_one_receipt	heavy	ETH_STEP_DIR=/tank/lanes/dww-integ/eth-step DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
+ethlc	panzk-zkvm	test:eth_light_cycle	-	six_mainnet_periods_fold_into_one_receipt	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
 authmesh	dreggference-sdk	lib	-	a_scoped_name_is_updated_on_the_authority_of_its_controller	light	-	-
 authmesh	panzk-zkvm	test:cell_tab	-	-	light	-	-
 zkinfer	panzk-zkvm	test:infer_cycle	-	a_block_of_nano_tokens_folds_into_one_receipt	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

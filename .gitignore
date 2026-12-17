@@ -672,6 +672,27 @@ dreggference/web/public/*.wasm
 /qsag/validation/tests/fixtures/lean_kat_snapshot.json
 /qsag/validation/tests/fixtures/lean_cross_kat.jsonl
 /qsag/crates/qsag-solana-sbf/artifacts/qsag_solana_sbf.so
+/panzk/crates/panzk-zkvm/descriptors/eth_light/eth_step.slcl
+/panzk/crates/panzk-zkvm/descriptors/eth_light/eth_boot.slcl
+/panzk/crates/panzk-zkvm/descriptors/eth_light/eth_step.slbc
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.boot.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.1.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.1.blocked.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.2.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.2.blocked.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.3.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.3.blocked.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.4.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.4.blocked.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.5.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.5.blocked.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.6.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.6.blocked.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.boot.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.1.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.1.blocked.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.2.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.2.blocked.vec
 
 # emit-all (late): written by scripts/emit-all, listed in scripts/artifacts.tsv
 /dsig-v2/crates/dsig-sheetpan/descriptors/blocks.spg

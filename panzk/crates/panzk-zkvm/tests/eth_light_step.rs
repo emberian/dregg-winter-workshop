@@ -20,10 +20,10 @@
 //! here as well (the compressions recomputed by the Rust add-rotate-xor programs), proves and
 //! verifies each update, and checks that the proof binds the public words.
 //!
-//! The circuits and vectors in `descriptors/eth_light/` were written by
-//! `.lake/build/bin/eth-step-emit OUT ../../consensus/research/eth/mainnet-periods-1934-1939.json ../../consensus/research/eth/mainnet.json`
-//! (from dreggference/lean); the blocked program and its witnesses, which the cycle test
-//! (`eth_light_cycle.rs`) reads, are in the same output and not committed.
+//! The circuits and vectors in `descriptors/eth_light/` are written by
+//! `scripts/emit-all panzk/eth-light` (`eth-step-emit` in dreggference/lean over
+//! `consensus/research/eth/mainnet-periods-1934-1939.json` and `mainnet.json`), with the blocked
+//! program and its witnesses the cycle test (`eth_light_cycle.rs`) reads.
 //!
 //! ```sh
 //! DSIG_THREADS=4 cargo test --locked -p panzk-zkvm --test eth_light_step -- --nocapture
