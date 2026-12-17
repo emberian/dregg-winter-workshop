@@ -18,7 +18,7 @@ operations as alternating runs of XORs and products, each run behind its length 
 * `alt_loop`: the alternation `whileDo more (run false; whenDo more (run true))` of
   `progLayout` ends with every register below `n0 + p.ops.size` holding its `den` value.
 
-`WF p n0` collects what a program must satisfy: every operation reads registers below its
+`WF p n0 q` collects what a program must satisfy: every operation reads registers below its
 own (`P3OrdinaryDag.program_reads`) and `fitsOf n0 p`.
 -/
 
@@ -220,19 +220,31 @@ theorem Holds.flatMap {T : Nat → UInt8} {f : Op → List UInt8} (hf : ∀ o, (
 /-! ## The alternation of runs -/
 
 section Loop
-variable (p : Program) (n0 : Nat) (inp : Nat → F) (T : Nat → UInt8)
+variable (p : Program) (n0 : Nat) (inp : Nat → F) (T : Nat → UInt8) {q : Nat}
 
 /-- What a program must satisfy for the interpreter: every operation reads registers below its
-own, and `fitsOf`. -/
-structure WF : Prop where
+own (`P3OrdinaryDag.program_reads`), and `fitsOf`, which the build evaluates for each shape's
+program in `tight`. -/
+structure WF (q : Nat) : Prop where
   reads : ∀ k o, p.ops[k]? = some o → o.2.1 < n0 + k ∧ o.2.2 < n0 + k
-  fits : fitsOf n0 p = true
+  fits : fitsOf n0 q p = true
 
-theorem WF.bounds {p : Program} {n0 : Nat} (h : WF p n0) :
-    n0 + p.cut ≤ 379 ∧ n0 + p.ops.size ≤ 5883 ∧ p.cut ≤ p.ops.size ∧ p.ops.size ≤ 16383 := by
+theorem WF.all {p : Program} {n0 q : Nat} (h : WF p n0 q) :
+    (n0 + p.cut ≤ 379 ∧ n0 + p.ops.size ≤ 5883 ∧ p.cut ≤ p.ops.size ∧ p.ops.size ≤ 16383) ∧
+    (n0 ≤ p.bits0 ∧ p.bits0 + 32 ≤ n0 + p.cut ∧ p.bits1 + 32 ≤ n0 + p.cut) ∧
+    ∀ k, k < p.cut → ∀ o, p.ops[k]? = some o →
+      (o.2.1 < q ∨ n0 ≤ o.2.1) ∧ (o.2.2 < q ∨ n0 ≤ o.2.2) := by
   have := h.fits
-  simp only [fitsOf, Bool.and_eq_true, decide_eq_true_eq] at this
-  omega
+  simp only [fitsOf, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at this
+  obtain ⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩ := this
+  refine ⟨⟨h1, h2, h3, h4⟩, ⟨h5, h6, h7⟩, fun k hk o hop => ?_⟩
+  have := h8 k hk
+  rw [hop] at this
+  simpa [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] using this
+
+theorem WF.bounds {p : Program} {n0 q : Nat} (h : WF p n0 q) :
+    n0 + p.cut ≤ 379 ∧ n0 + p.ops.size ≤ 5883 ∧ p.cut ≤ p.ops.size ∧ p.ops.size ≤ 16383 :=
+  h.all.1
 
 /-- The operations after the first `p.cut + i`. -/
 def left (i : Nat) : List Op := p.ops.toList.drop (p.cut + i)
@@ -269,7 +281,7 @@ variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
 /-- **One run between boundaries**: `run kind` takes the interpreter past the longest prefix of
 kind `kind` of the operations left. -/
 theorem alt_run (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
-    (hrank : 0 < rank) (wf : WF p n0) (kind : Bool) (i : Nat) (hl : left p i ≠ []) :
+    (hrank : 0 < rank) (wf : WF p n0 q) (kind : Bool) (i : Nat) (hl : left p i ≠ []) :
     EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Alt p n0 inp T kind F i)
       (fun s => ∃ G, Line w G [] s ∧
         Alt p n0 inp T (!kind) G (i + ((left p i).takeWhile (·.1 == kind)).length)) R
@@ -338,7 +350,7 @@ theorem more_run (cd : Bytes) (N : Nat) (F : Nat → UInt8) (st : List Nat) :
   simp only [moreS, EvmDsl.eLt, EvmDsl.binOp, EvmDsl.seqList, prun, prun_pushNat, Option.bind_some]
   rfl
 
-theorem Alt.more {kind : Bool} {F : Nat → UInt8} {i : Nat} (h : Alt p n0 inp T kind F i) (wf : WF p n0) :
+theorem Alt.more {kind : Bool} {F : Nat → UInt8} {i : Nat} (h : Alt p n0 inp T kind F i) (wf : WF p n0 q) :
     val F 0x400 < tapeEnd p % 2 ^ 256 ↔ left p i ≠ [] := by
   have := tapeEnd_le p
   have := wf.bounds
@@ -369,7 +381,7 @@ theorem Alt.done {kind : Bool} {F : Nat → UInt8} {i : Nat} (h : Alt p n0 inp T
 /-- **The alternation of runs**: from a run boundary at the start of a XOR run, the loop of
 `progLayout` ends with every operation run. -/
 theorem alt_loop (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
-    (hrank : 0 < rank) (wf : WF p n0) :
+    (hrank : 0 < rank) (wf : WF p n0 q) :
     EvmHoare fns ctx rank hidden (fun s => ∃ F i, Line w F [] s ∧ Alt p n0 inp T false F i)
       (fun s => ∃ F, Line w F [] s ∧ Alt p n0 inp T false F (p.ops.size - p.cut)) R
       (.whileNz (moreS (tapeEnd p)) (.seq (P3NativeOrdinary.run false)
@@ -504,7 +516,7 @@ theorem return_two (F : Nat → UInt8) (a b : Nat) :
 end Tail
 
 section End
-variable (p : Program) (n0 : Nat) (inp : Nat → F) (T : Nat → UInt8)
+variable (p : Program) (n0 : Nat) (inp : Nat → F) (T : Nat → UInt8) {q : Nat}
 variable {fns : Array EvmFn} {ctx : CallContext} {rank : Nat} {w : World}
 
 theorem left_end (h : p.cut ≤ p.ops.size) : left p (p.ops.size - p.cut) = [] := by
@@ -513,7 +525,7 @@ theorem left_end (h : p.cut ≤ p.ops.size) : left p (p.ops.size - p.cut) = [] :
 
 /-- **The end of the program**: after every operation, the two position checks pass and the
 program returns the packed words of the constant and matrix registers. -/
-theorem tail_spec (wf : WF p n0) (hc : p.constant < n0 + p.ops.size) (hm : p.matrix < n0 + p.ops.size) :
+theorem tail_spec (wf : WF p n0 q) (hc : p.constant < n0 + p.ops.size) (hm : p.matrix < n0 + p.ops.size) :
     EvmHoare fns ctx rank 0
       (fun s => ∃ F, Line w F [] s ∧ Alt p n0 inp T false F (p.ops.size - p.cut)) (fun _ => False)
       (Returns (word (rep (den n0 p.ops inp p.constant)) ++ word (rep (den n0 p.ops inp p.matrix))))
@@ -560,7 +572,7 @@ def rest : Nat → EvmStmt → EvmStmt
   | _ + 1, s => s
 
 section FromPub
-variable (p : Program) (n0 : Nat) (inp : Nat → F) (T : Nat → UInt8)
+variable (p : Program) (n0 : Nat) (inp : Nat → F) (T : Nat → UInt8) {q : Nat}
 variable {fns : Array EvmFn} {ctx : CallContext} {rank : Nat} {w : World}
 
 theorem rest8_eq (addr : Nat) (sb fb : Nat) : rest 8 (P3NativeOrdinary.progLayout addr (planOf n0 p) sb fb).main =
@@ -588,7 +600,7 @@ def Pub (F : Nat → UInt8) : Prop :=
 
 /-- **The runs and the return**: from `Pub`, with the tape image holding `encode p`, the rest of
 `progLayout` returns the packed words of `den` at the constant and matrix registers. -/
-theorem from_pub (wf : WF p n0) (hc : p.constant < n0 + p.ops.size) (hm : p.matrix < n0 + p.ops.size)
+theorem from_pub (wf : WF p n0 q) (hc : p.constant < n0 + p.ops.size) (hm : p.matrix < n0 + p.ops.size)
     (htape : Holds T 0x30000 (bs (encode p))) (addr sb fb : Nat) :
     EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (fun s => ∃ F, Line w F [] s ∧ Pub p n0 inp T F)
       (fun _ => False)

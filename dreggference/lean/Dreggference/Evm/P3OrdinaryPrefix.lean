@@ -10,8 +10,8 @@ product flag in the top bit and the first register number in the other fifteen b
 first half, the second register number in the second half (`P3OrdinaryProg.pins`).
 
 The prefix runs before the statement words are projected, so the registers `q ..< n0` of those
-projections do not yet hold their values. `Clean p n0 q` asks that no prefix operation reads
-them; `prefix_spec` then shows that `bitWeights n0 (4 * p.cut)` leaves every register below
+projections do not yet hold their values. `fitsOf n0 q p` requires that no prefix operation reads
+them (`Clean`, `clean_of`); `prefix_spec` then shows that `bitWeights n0 (4 * p.cut)` leaves every register below
 `n0 + p.cut` outside `q ..< n0` holding its `den` value, from registers below `q` holding the
 inputs.
 -/
@@ -105,6 +105,9 @@ variable (p : Program) (n0 q : Nat) (inp : Nat → F) (T : Nat → UInt8)
 def Clean : Prop :=
   ∀ k o, k < p.cut → p.ops[k]? = some o → (o.2.1 < q ∨ n0 ≤ o.2.1) ∧ (o.2.2 < q ∨ n0 ≤ o.2.2)
 
+/-- `fitsOf` carries `Clean`. -/
+theorem clean_of (wf : WF p n0 q) : Clean p n0 q := fun k o hk hop => wf.all.2.2 k hk o hop
+
 /-- The interpreter after `i` prefix instructions. -/
 structure PreAt (F : Nat → UInt8) (i : Nat) : Prop where
   tape : Above T F
@@ -113,7 +116,7 @@ structure PreAt (F : Nat → UInt8) (i : Nat) : Prop where
   dst : val F 0x420 = regAt (n0 + i)
   regs : ∀ r, r < n0 + i → (r < q ∨ n0 ≤ r) → val F (regAt r) = rep (den n0 p.ops inp r)
 
-theorem PreAt.next {F G : Nat → UInt8} {i : Nat} (wf : WF p n0) (h : PreAt p n0 q inp T F i)
+theorem PreAt.next {F G : Nat → UInt8} {i : Nat} (wf : WF p n0 q) (h : PreAt p n0 q inp T F i)
     (hi : i < p.cut) {o : P3OrdinaryProg.Op} (hop : p.ops[i]? = some o) (ca : o.2.1 < q ∨ n0 ≤ o.2.1)
     (cb : o.2.2 < q ∨ n0 ≤ o.2.2)
     (hG : Sets F G (n0 + i) (kval o.1 (val F (regAt o.2.1)) (val F (regAt o.2.2)))) :
@@ -157,7 +160,7 @@ variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
 
 /-- One prefix instruction with its `pos` and `dst` increments. -/
 theorem pre_step (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank : 0 < rank)
-    (wf : WF p n0) (clean : Clean p n0 q) (htape : Holds T 0x30000 (bs (encode p)))
+    (wf : WF p n0 q) (htape : Holds T 0x30000 (bs (encode p)))
     {F : Nat → UInt8} {i : Nat} (h : PreAt p n0 q inp T F i) (hi : i < p.cut) :
     EvmHoare fns ctx rank hidden (Line w F [])
       (fun s => ∃ G, Line w G [] s ∧ PreAt p n0 q inp T G (i + 1)) R preBody := by
@@ -166,7 +169,7 @@ theorem pre_step (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank 
   let o : P3OrdinaryProg.Op := p.ops.toList[i]
   have hop : p.ops[i]? = some o := by rw [← Array.getElem?_toList]; exact List.getElem?_eq_getElem hlen
   obtain ⟨ra, rb⟩ := wf.reads i o hop
-  obtain ⟨ca, cb⟩ := clean i o hi hop
+  obtain ⟨ca, cb⟩ := clean_of p n0 q wf i o hi hop
   -- the instruction's bytes
   have ht := htape
   rw [encode_bytes] at ht
@@ -222,7 +225,7 @@ theorem pre_step (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank 
 below `q` holding the inputs, and leaves every register below `n0 + p.cut` outside `q ..< n0`
 holding its `den` value. -/
 theorem prefix_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
-    (hrank : 0 < rank) (wf : WF p n0) (clean : Clean p n0 q)
+    (hrank : 0 < rank) (wf : WF p n0 q)
     (htape : Holds T 0x30000 (bs (encode p))) :
     EvmHoare fns ctx rank hidden
       (fun s => ∃ F, Line w F [] s ∧ Above T F ∧ ∀ r, r < q → val F (regAt r) = rep (inp r))
@@ -284,7 +287,7 @@ theorem prefix_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = 
     · refine hoare_ex fun F => hoare_ex fun i => ?_
       intro s ⟨hs, ha, hi⟩
       exact Tactics.hoare_weaken (fun _ h => h) (fun t ⟨G, ht, hg⟩ => ⟨G, i + 1, ht, hg⟩) (fun _ h => h)
-        (pre_step p n0 q inp T hR hfn hrank wf clean htape ha hi) s hs
+        (pre_step p n0 q inp T hR hfn hrank wf htape ha hi) s hs
   exact hoare_seq (prun_sound hR _ (put_run ctx.calldata 0x400 0x30000 F []))
     (hoare_seq (prun_sound hR _ (put_run ctx.calldata 0x420 _ F1 []))
       (Tactics.hoare_weaken (fun t ht => ⟨F2, 0, ht, pre0⟩) (fun _ h => h) (fun _ h => h) loop)) s hs
