@@ -21,9 +21,12 @@ here are listed with the owner of each hypothesis.
    Beyond a non-Boolean first gate challenge its hypotheses are the fields of
    `P3Privacy.Maps`, supplied through a column certificate.
    * `embed`, `H`, `W` with `embXor`, `hXor`, `wXor`. `W` is the first 43
-     wiring fields and `H` the opening measurement. Neither has a Lean
-     definition tied to the prover. The Rust rank screen models `H` as two
-     projections of the table. The cargo tests
+     wiring fields and `H` the opening measurement. `W` is defined from the
+     prover in P3HidingMaps.lean (`s03Wire`): `wire_add` gives its
+     additivity in the table and `honest` shows the wiring check accepts those
+     messages. `H` has no Lean definition tied to the prover yet; the module
+     documentation of P3HidingMaps.lean lays out the remaining steps. The Rust
+     rank screen models `H` as two projections of the table. The cargo tests
      `fixed_tape_opening_is_affine_in_the_table` and
      `opening_ignores_the_modeled_kernel` replay the stock Plonky3 opening at
      fixed coins and find it XOR-affine in the table and unchanged on the
@@ -47,8 +50,11 @@ here are listed with the owner of each hypothesis.
    and from a classical random oracle to Keccak: paper arguments in
    docs/notes/p3-salted-simulation.md. `untilHit` is their only Lean step.
 
-ExitP has the same construction at other sizes, with no screen, no cargo
-measurement and no instance of any theorem here.
+ExitP has the same construction at other sizes. Its prover runs the same
+screen before release at ExitP's shape, its two measurements are the tests
+`exitp_opening_ignores_the_modeled_kernel` and
+`exitp_sampled_views_are_real_prover_outputs`, and `P3HidingMaps.exitWire` is
+its `W`. No theorem here has an ExitP instance.
 
 `shares_cancel` and `share_alone_exposes` record what the XOR share does not
 do. A reading taken on both shares determines the same reading of the logical
