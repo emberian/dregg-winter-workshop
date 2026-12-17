@@ -86,7 +86,7 @@ fn tab_escrow_cycle() {
     ];
     let mut receipts = vec![cycle.leaf([50; 32]).unwrap()];
     let mut state = opened.cells().to_vec();
-    let mut digest = [0u64; 4];
+    let mut digest = cycle.program().leaf_digest(&state).unwrap();
     let mut expected = vec![(state.clone(), digest)];
     let mut outcomes = vec![];
     for (n, args) in calls.iter().enumerate() {
@@ -263,7 +263,7 @@ fn tab_escrow_batch_capacity() {
         assert_eq!(accepted.state, cursor, "settled through the last call");
         assert_eq!(accepted.state[4], 10 * copies as u64);
         // The statement is the one `copies` single steps reach.
-        let mut digest = [0; 4];
+        let mut digest = one.program().leaf_digest(&state).unwrap();
         for w in &traces {
             let p = one.program();
             digest = p.digest(digest, &p.public_of(w), &p.state_of(w)).unwrap();

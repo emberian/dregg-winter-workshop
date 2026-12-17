@@ -17,7 +17,7 @@ use dsig_sheetpan::{
     StepError,
     transition::{
         HashPort, State,
-        join::prefix::{Count, Cycle, Ports, Program},
+        join::prefix::{Count, Cycle, Ports, Program, Start},
     },
 };
 use dsig_slab::word_ops::{ShiftOp, WordCircuitBundle, WordLin as L, WordSystemComposer};
@@ -328,7 +328,8 @@ impl<'a> EndpointIvc<'a> {
             return Ok(cycle);
         }
         let join = Program::join_from_lean_wprg(SEGMENT_JOIN)?;
-        let cycle = Cycle::register_tree(self.step.clone(), join, vec![0; SEGMENT_WORDS])?;
+        let cycle =
+            Cycle::register_tree(self.step.clone(), join, Start::Constant(vec![0; SEGMENT_WORDS]))?;
         Ok(self.cycle.get_or_init(|| cycle))
     }
 

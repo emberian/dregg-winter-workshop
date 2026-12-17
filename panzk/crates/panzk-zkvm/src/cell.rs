@@ -75,7 +75,7 @@ pub struct Turn {
 pub struct Class {
     step: StepProgram,
     cycle: Cycle<'static, 'static>,
-    genesis: Vec<u64>,
+    genesis: Tip,
     args: usize,
 }
 
@@ -88,6 +88,7 @@ impl Class {
         }
         let args = step.given_words() - p.state_words();
         let cycle = Cycle::register(p.clone(), genesis.clone()).map_err(CellError::Receipt)?;
+        let genesis = Tip::genesis(p, genesis).map_err(CellError::Receipt)?;
         Ok(Self { step, cycle, genesis, args })
     }
 
@@ -113,7 +114,7 @@ impl Class {
 
     /// The statement of a cell no call has been made on.
     pub fn genesis(&self) -> Tip {
-        Tip::genesis(self.genesis.clone())
+        self.genesis.clone()
     }
 
     /// Words of one call.

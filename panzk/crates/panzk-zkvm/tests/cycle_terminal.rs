@@ -58,7 +58,7 @@ fn with_history(run: impl FnOnce(&Cycle<'_, '_>, &History)) {
     ];
     let mut receipts = vec![cycle.leaf([50; 32]).unwrap()];
     let mut states = vec![opened.cells().to_vec()];
-    let mut digests = vec![[0u64; 4]];
+    let mut digests = vec![cycle.program().leaf_digest(&initial).unwrap()];
     let mut witnesses = vec![];
     for (n, args) in calls.iter().enumerate() {
         let given: Vec<u64> = states[n].iter().chain(args).copied().collect();

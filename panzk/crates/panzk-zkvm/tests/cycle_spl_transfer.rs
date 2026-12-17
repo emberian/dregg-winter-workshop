@@ -114,9 +114,9 @@ fn spl_transfer_cycle() {
         cycle.dimensions()
     );
     let mut receipts = vec![cycle.leaf([50; 32]).unwrap()];
-    let mut expected = vec![(start.clone(), [0u64; 4])];
+    let mut digest = cycle.program().leaf_digest(&start).unwrap();
+    let mut expected = vec![(start.clone(), digest)];
     let mut state = start.clone();
-    let mut digest = [0u64; 4];
     let mut proving = vec![];
     for (n, (public, after)) in steps.iter().enumerate() {
         let given: Vec<u64> = state.iter().chain(public).copied().collect();

@@ -199,10 +199,12 @@ impl Stream {
         let cycle = program
             .cycle(config.initial.clone())
             .map_err(|e| SpinedError::Genesis(format!("transition cycle: {e:?}")))?;
+        let genesis = Tip::genesis(program.program(), config.initial)
+            .map_err(|e| SpinedError::Genesis(format!("transition genesis: {e:?}")))?;
         Ok(Self {
             program,
             cycle,
-            genesis: Tip::genesis(config.initial),
+            genesis,
             tip: None,
             latest_record: Vec::new(),
         })

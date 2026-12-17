@@ -17,7 +17,7 @@
 //!
 //! Bundle bytes against the two closed receipts, and prove and verify
 //! times, are printed by the test.
-use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Program};
+use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Program, Start};
 use panzk_zkvm::word_ivc::cycle::{PAYMENT_WPRG, StepProgram};
 use std::time::Instant;
 
@@ -65,7 +65,7 @@ fn merge_trace(l: Book, r: Book) -> Vec<u64> {
 fn register(first: Book) -> Cycle<'static, 'static> {
     let step = StepProgram::from_lean_wprg(PAYMENT_WPRG).unwrap();
     let join = Program::join_from_lean_wprg(MERGE_WPRG).unwrap();
-    Cycle::register_tree(step.program().clone(), join, first.to_vec()).unwrap()
+    Cycle::register_tree(step.program().clone(), join, Start::Constant(first.to_vec())).unwrap()
 }
 
 fn word(bytes: &[u8], at: usize) -> usize {
@@ -112,7 +112,8 @@ fn held_payment_nodes_share_one_opening() {
     let leaf = tree.leaf([1; 32]).unwrap();
     let (ops_a, ops_b, ops_c) = (ops(0, 0), ops(1, 0), ops(2, 0));
     let (book_a, book_b, book_c) = (pay(FIRST, ops_a), pay(FIRST, ops_b), pay(FIRST, ops_c));
-    let digest = |ops: &Ops, book: &Book| tree.program().digest([0; 4], ops, book).unwrap();
+    let first = tree.program().leaf_digest(&FIRST).unwrap();
+    let digest = |ops: &Ops, book: &Book| tree.program().digest(first, ops, book).unwrap();
     let (digest_a, digest_b, digest_c) =
         (digest(&ops_a, &book_a), digest(&ops_b, &book_b), digest(&ops_c, &book_c));
 
@@ -146,7 +147,7 @@ fn held_payment_nodes_share_one_opening() {
     let held_c = tree.advance_held(zero, &leaf, &witness(FIRST, ops_c), [6; 32]).unwrap();
     let mixed = tree.bundle(vec![held_join, held_c]).unwrap();
     let book_ab = merge(book_a, FIRST);
-    let digest_ab = join_program.join_digest(digest_a, [0; 4], &[], &book_ab).unwrap();
+    let digest_ab = join_program.join_digest(digest_a, first, &[], &book_ab).unwrap();
     let digests = (tree.key_digests(), tree.join_key_digest());
     drop(tree);
 

@@ -119,8 +119,8 @@ fn mixer_cycle_registration_digests() {
         println!("{name} base {} step {}", hex(&base), hex(&step));
     }
     for (name, size) in [("leaf", Size::Compact), ("wide leaf", Size::Wide)] {
-        let leaf = Cycle::register_sized(program(MIX), INITIAL.to_vec(), size).unwrap();
-        let again = Cycle::register_sized(program(MIX), INITIAL.to_vec(), size).unwrap();
+        let leaf = Cycle::register_sized(program(MIX), Start::Constant(INITIAL.to_vec()), size).unwrap();
+        let again = Cycle::register_sized(program(MIX), Start::Constant(INITIAL.to_vec()), size).unwrap();
         assert_eq!(leaf.key_digests(), again.key_digests());
         let [base, step] = leaf.key_digests();
         println!("{name} base {} step {}", hex(&base), hex(&step));
@@ -148,6 +148,48 @@ fn mixer_cycle_from_constant_leaf() {
     constant_leaf(Size::Compact, 300_000..340_000);
 }
 
+/// Leaves that state their start. A `Start::Stated` registration proves a
+/// leaf at any first state under one Base key and binds the state through
+/// the leaf digest, which a Step continues; a `Start::Checkpoint`
+/// registration proves only leaves whose leaf digest is the checkpoint; a
+/// constant registration only its constant.
+#[test]
+fn mixer_cycle_from_stated_leaves() {
+    let other: State = [2, 17, 23, 41];
+    let register = |start: Start| Cycle::register_sized(program(MIX), start, Size::Compact).unwrap();
+    let stated = register(Start::Stated);
+    let p = stated.program().clone();
+    let leaves = [INITIAL, other].map(|s| stated.leaf_at(&s, [9; 32]).unwrap());
+    let receiver = register(Start::Stated);
+    assert_eq!(receiver.key_digests(), stated.key_digests());
+    for (s, leaf) in [INITIAL, other].iter().zip(&leaves) {
+        let accepted = receiver.verify(count(0), leaf).unwrap();
+        assert_eq!((&accepted.state[..], accepted.digest), (&s[..], p.leaf_digest(s).unwrap()));
+    }
+    let m = 0xfeed;
+    let step = stated.advance(count(0), &leaves[1], &trace(other, m), [10; 32]).unwrap();
+    let next = mix(other, m);
+    let accepted = receiver.verify(count(1), &step).unwrap();
+    assert_eq!(accepted.state, next.to_vec());
+    assert_eq!(accepted.digest, p.digest(p.leaf_digest(&other).unwrap(), &[m], &next).unwrap());
+    // Word 6 is the first state word of the statement.
+    let mut changed = leaves[0].clone();
+    changed[8 * 6] ^= 1;
+    assert!(receiver.verify(count(0), &changed).is_err());
+
+    let checkpoint = p.leaf_digest(&INITIAL).unwrap();
+    let at = register(Start::Checkpoint(checkpoint));
+    assert_ne!(at.key_digests()[0], stated.key_digests()[0]);
+    let leaf = at.leaf_at(&INITIAL, [11; 32]).unwrap();
+    assert_eq!(at.verify(count(0), &leaf).unwrap().digest, checkpoint);
+    assert!(at.leaf_at(&other, [12; 32]).is_err());
+    assert!(at.verify(count(0), &leaves[1]).is_err());
+
+    let constant = register(Start::Constant(INITIAL.to_vec()));
+    assert!(constant.leaf_at(&other, [13; 32]).is_err());
+    assert!(constant.verify(count(0), &leaves[1]).is_err());
+}
+
 /// The same history over the 28-variable table with 16,384 Keccak rows,
 /// the table of a registration whose keys verify two children.
 #[test]
@@ -156,7 +198,7 @@ fn mixer_cycle_from_constant_leaf_wide() {
 }
 
 fn constant_leaf(size: Size, bytes: std::ops::Range<usize>) {
-    let register = || Cycle::register_sized(program(MIX), INITIAL.to_vec(), size).unwrap();
+    let register = || Cycle::register_sized(program(MIX), Start::Constant(INITIAL.to_vec()), size).unwrap();
     let started = Instant::now();
     let issuer = register();
     let registered = started.elapsed();
@@ -164,7 +206,7 @@ fn constant_leaf(size: Size, bytes: std::ops::Range<usize>) {
     let t = Instant::now();
     let mut receipts = vec![issuer.leaf([7; 32]).unwrap()];
     let leaf = t.elapsed();
-    let mut expected = vec![(INITIAL, [0u64; 4])];
+    let mut expected = vec![(INITIAL, issuer.program().leaf_digest(&INITIAL).unwrap())];
     let mut steps = vec![];
     for (i, &m) in messages.iter().enumerate() {
         let (state, digest) = *expected.last().unwrap();
@@ -230,7 +272,7 @@ fn constant_leaf(size: Size, bytes: std::ops::Range<usize>) {
     assert!(receiver.verify(count(0), &as_leaf).is_err());
     // Another first state is another registration: its keys accept none
     // of these receipts.
-    let other = Cycle::register_sized(program(MIX), vec![2, 17, 23, 41], size).unwrap();
+    let other = Cycle::register_sized(program(MIX), Start::Constant(vec![2, 17, 23, 41]), size).unwrap();
     assert_ne!(other.key_digests()[0], digests[0]);
     assert!(other.verify(count(0), &receipts[0]).is_err());
     assert!(other.verify(count(3), last).is_err());
@@ -239,7 +281,7 @@ fn constant_leaf(size: Size, bytes: std::ops::Range<usize>) {
         Size::Compact => Size::Wide,
         Size::Wide => Size::Compact,
     };
-    let resized = Cycle::register_sized(program(MIX), INITIAL.to_vec(), resized).unwrap();
+    let resized = Cycle::register_sized(program(MIX), Start::Constant(INITIAL.to_vec()), resized).unwrap();
     assert_ne!(resized.key_digests(), digests);
     assert!(resized.verify(count(0), &receipts[0]).is_err());
     assert!(resized.verify(count(3), last).is_err());
@@ -300,7 +342,7 @@ fn mixer_cycle_from_anchored_tip() {
     );
     let messages = [0xfeed, 7, u64::MAX, 0];
     let mut receipts = vec![issuer.begin(tip, &projected, [50; 32]).unwrap()];
-    let mut expected = vec![(tip, [0u64; 4])];
+    let mut expected = vec![(tip, issuer.program().leaf_digest(&tip).unwrap())];
     for (i, &m) in messages.iter().enumerate() {
         let (state, digest) = *expected.last().unwrap();
         let t = Instant::now();

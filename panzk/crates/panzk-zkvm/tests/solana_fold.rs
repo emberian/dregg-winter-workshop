@@ -35,7 +35,7 @@
 //! cargo test --locked -p panzk-zkvm --test solana_fold light -- --nocapture
 //! SOLANA_FOLD_DIR=... cargo test --locked -p panzk-zkvm --test solana_fold captured_bank_ -- --ignored --nocapture
 //! ```
-use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Program};
+use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Program, Start};
 use dsig_slab::word_ops::WordCircuitBundle;
 use panzk_zkvm::simd_jit::CompiledWordWitness;
 use std::time::{Duration, Instant};
@@ -256,7 +256,7 @@ fn fold_into_one_receipt(bytes: &[u8]) {
         Cycle::register_tree(
             Program::from_lean_wprg(STEP_WPRG).unwrap(),
             Program::join_from_lean_wprg(JOIN_WPRG).unwrap(),
-            vec![0; STATE],
+            Start::Constant(vec![0; STATE]),
         )
         .unwrap()
     };

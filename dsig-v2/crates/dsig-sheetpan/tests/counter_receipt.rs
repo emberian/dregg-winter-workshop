@@ -74,7 +74,7 @@ fn receiver_accepts_counter_receipt_only_at_its_statement() {
 
     let receiver = register(INITIAL);
     assert_eq!(receiver.key_digests(), digests);
-    let mut digest = Default::default();
+    let mut digest = receiver.program().leaf_digest(&INITIAL).unwrap();
     for (n, receipt) in receipts.iter().enumerate() {
         let state = expected(INITIAL, n as u64).unwrap();
         if n > 0 {

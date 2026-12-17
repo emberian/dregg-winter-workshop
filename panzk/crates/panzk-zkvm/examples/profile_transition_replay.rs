@@ -18,7 +18,7 @@ fn main() {
             .join("../../../dsig-v2/crates/dsig-sheetpan/descriptors");
         let bytes = std::fs::read(base.join(format!("transition_{name}.wprg"))).unwrap();
         let app = WordIvc::register(&bytes, k, &idx).unwrap();
-        let mut tip = Tip::genesis(vec![1, 17, 23, 41]);
+        let mut tip = Tip::genesis(app.program(), vec![1, 17, 23, 41]).unwrap();
         let first = app.check_block(&tip, &advice).unwrap();
         let start = Instant::now();
         for _ in 0..count {

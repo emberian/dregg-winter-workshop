@@ -84,11 +84,18 @@ pub struct Ports {
     pub fixed: Vec<(usize, u64)>,
 }
 
-/// Where the first state comes from. Both are fixed at registration.
+/// Which first states a registration admits. A leaf states its first
+/// state `s`, publishes it, and publishes the leaf digest
+/// [`Program::leaf_digest`] of `s`, so the tree digest binds the start of
+/// every leaf (`PanZk.Zkvm.CycleSound.Experiment.start`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Start {
     /// The Base key fixes the state to these words.
     Constant(Vec<u64>),
+    /// Any state: the leaf digest is the only record of it.
+    Stated,
+    /// Any state whose leaf digest is this registered checkpoint.
+    Checkpoint(Digest),
     /// The Base key links a four-word state to the anchor graph's tip,
     /// so the cycle continues the anchored history.
     Tip,
@@ -142,6 +149,9 @@ const STEP_DOMAIN: u64 = 0x1f;
 /// Domain byte of a digest block of a Join, so that no Join block is a
 /// Step block of another message.
 const JOIN_DOMAIN: u64 = 0x1e;
+/// Domain byte of a leaf's digest blocks, so that no leaf block is a Step
+/// or Join block of another message (`Dsig.Sheetpan.Work.Base.leafDomain`).
+const LEAF_DOMAIN: u64 = 0x1d;
 
 fn block(prev: Digest, chunk: &[u64], domain: u64) -> [u64; 25] {
     let mut state = [0; 25];
@@ -416,6 +426,22 @@ impl Program {
         }
     }
 
+    /// The digest of a leaf that states `start`, as the Base key's Keccak
+    /// rows compute it: the chain of `start` from the zero digest under
+    /// the leaf domain byte (`Dsig.Sheetpan.WorkSound.BaseSound.leafDigest`).
+    /// A history's digest starts here.
+    pub fn leaf_digest(&self, start: &[u64]) -> Result<Digest, StepError> {
+        if start.len() != self.ports.state_out.len() {
+            return Err(StepError::BadStatement("cycle start length"));
+        }
+        Ok(chain([0; 4], start, LEAF_DOMAIN))
+    }
+
+    // Digest blocks of a leaf: its start (`Dsig.Sheetpan.Work.Base.leafChain`).
+    fn leaf_blocks(&self) -> usize {
+        self.ports.state_out.len().div_ceil(CHUNK)
+    }
+
     /// The digest after one application, as the registered Keccak rows
     /// compute it. A step of `copies` applications extends it once for each.
     pub fn digest(&self, old: Digest, public: &[u64], state: &[u64]) -> Result<Digest, StepError> {
@@ -678,31 +704,65 @@ fn read_back(spec: &UnifiedStepSpec, words: &[u64], at: usize, len: usize, publi
     }
 }
 
-/// Base key: publish the first state, zero public words and the empty
-/// digest. `tip_pin` locates the anchor tip among the child's pins.
+/// Base key: the leaf states its first state, publishes it, zero public
+/// words and padding, and the leaf digest of the state, one chain of
+/// digest blocks in the tree segment directly below `rows.base`. The state
+/// is the constant of `Start::Constant`, the anchor tip at `tip_pin` among
+/// the child's pins for `Start::Tip`, and otherwise `stated`; a
+/// registration compile without a leaf to prove passes `None`, which
+/// states zeros and gives the same key.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn base(
     layout: &Layout,
     main: SegId,
     program: &Program,
     start: &Start,
+    stated: Option<&[u64]>,
     tip_pin: usize,
     pins: &[u64],
+    rows: Rows,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
     public: &mut Vec<u64>,
 ) -> Result<(), String> {
     let seg = program.segment(layout, "work")?;
     let p = &program.ports;
-    let (tip, values) = match start {
-        Start::Constant(values) if values.len() == p.state_out.len() => (false, values.clone()),
+    let s = p.state_out.len();
+    if s == 0 {
+        return Err("a leaf states a nonempty first state".into());
+    }
+    let (tip, fixed, checkpoint) = match start {
+        Start::Constant(values) if values.len() == s => (false, values.clone(), vec![]),
         Start::Constant(_) => return Err("initial state length".into()),
-        Start::Tip if p.state_out.len() == 4 && tip_pin + 4 <= pins.len() => (true, vec![]),
+        Start::Stated => (false, vec![], vec![]),
+        Start::Checkpoint(c) => (false, vec![], c.to_vec()),
+        Start::Tip if s == 4 && tip_pin + 4 <= pins.len() => (true, vec![], vec![]),
         Start::Tip => return Err("a tip start needs a four-word state".into()),
     };
+    let values = match (start, stated) {
+        (Start::Tip, _) => vec![0; s],
+        (Start::Constant(values), Some(v)) if v != values => {
+            return Err("the stated start is not the registered constant".into())
+        }
+        (Start::Constant(values), _) => values.clone(),
+        (_, Some(v)) if v.len() == s => v.to_vec(),
+        (_, Some(_)) => return Err("stated start length".into()),
+        (_, None) => vec![0; s],
+    };
+    if let (Start::Checkpoint(c), Some(_)) = (start, stated) {
+        if program.leaf_digest(&values).map_err(|e| format!("{e:?}"))? != *c {
+            return Err("the stated start is not at the checkpoint".into());
+        }
+    }
     let at = public.len();
     if spec.dynamic_positions.len() != at {
         return Err("work statement position".into());
     }
+    let first = rows
+        .base
+        .checked_sub(program.leaf_blocks())
+        .ok_or("no Keccak rows for the leaf digest")?;
+    let tree = tree(layout, spec, rows, first)?;
     let params = encode(
         &[
             usize::from(tip),
@@ -712,13 +772,20 @@ pub(super) fn base(
             program.pad,
             at,
             program.vars - 6,
+            rows.instances,
+            first,
+            layout.segment(tree).vars - 11,
         ],
-        &[indices(&p.state_out), indices(&p.public), values],
+        &[indices(&p.state_out), indices(&p.public), fixed, checkpoint],
     );
-    words[layout.word_range(seg)].fill(0);
+    let range = layout.word_range(seg);
+    words[range.clone()].fill(0);
+    for (&i, &v) in p.state_out.iter().zip(&values) {
+        words[range.start + i] = v;
+    }
     Template::decode(WORK_BASE)?
         .piece(&params)?
-        .install(layout, &[seg, main], words, spec)?;
+        .install(layout, &[seg, main, tree], words, spec)?;
     let len = spec.dynamic_positions.len() - at;
     public.resize(at + len, 0);
     read_back(spec, words, at, len, public);
@@ -1438,13 +1505,30 @@ mod tests {
     }
 
     #[test]
-    fn base_publishes_the_registered_start() {
+    fn base_publishes_the_stated_start_and_its_leaf_digest() {
         let program = mixer();
-        let layout = Layout::new(&[("main", uni::SEGMENT_VARS), ("work", program.vars())]).unwrap();
+        let layout = Layout::new(&[
+            ("tree", 25),
+            ("main", uni::SEGMENT_VARS),
+            ("work", program.vars()),
+        ])
+        .unwrap();
         let main = layout.id("main").unwrap();
         let at = layout.word_range(main).start;
         let pins = vec![0, 0, 11, 12, 13, 14];
-        for start in [Start::Constant(vec![5, 6, 7, 8]), Start::Tip] {
+        let rows = Rows {
+            instances: 8192,
+            base: super::super::super::wrap::COMPACT_TREE_BASE,
+        };
+        let stated = [21, 22, 23, 24];
+        let checkpoint = program.leaf_digest(&stated).unwrap();
+        let cases = [
+            (Start::Constant(vec![5, 6, 7, 8]), None, [5, 6, 7, 8]),
+            (Start::Tip, None, [11, 12, 13, 14]),
+            (Start::Stated, Some(&stated[..]), stated),
+            (Start::Checkpoint(checkpoint), Some(&stated[..]), stated),
+        ];
+        for (start, values, want) in cases {
             let mut words = vec![0; layout.words()];
             let mut spec = empty();
             for (i, &v) in pins.iter().enumerate() {
@@ -1453,17 +1537,14 @@ mod tests {
             }
             let mut public = pins.clone();
             base(
-                &layout, main, &program, &start, 2, &pins, &mut words, &mut spec, &mut public,
+                &layout, main, &program, &start, values, 2, &pins, rows, &mut words, &mut spec,
+                &mut public,
             )
             .unwrap();
             spec.validate(&layout).unwrap();
-            let want: &[u64] = if start == Start::Tip {
-                &[11, 12, 13, 14]
-            } else {
-                &[5, 6, 7, 8]
-            };
-            assert_eq!(&public[6..10], want);
-            assert_eq!(&public[10..], &[0; 5]);
+            assert_eq!(&public[6..10], &want);
+            assert_eq!(public[10], 0);
+            assert_eq!(&public[11..], &program.leaf_digest(&want).unwrap());
             let decide = |words: &[u64], public: &[u64]| {
                 spec.check_witness(
                     &Bits {
@@ -1476,33 +1557,46 @@ mod tests {
             decide(&words, &public).unwrap();
             for i in 6..public.len() {
                 public[i] ^= 1;
-                assert!(decide(&words, &public).is_err());
+                assert!(decide(&words, &public).is_err(), "{start:?} statement word {i}");
                 public[i] ^= 1;
             }
             let work = layout.word_range(layout.id("work").unwrap()).start;
-            for i in [4, 5, 6, 7, 8, 9, 10, 11, 12] {
+            for i in [4, 5, 6, 7] {
                 words[work + i] ^= 1;
-                assert!(decide(&words, &public).is_err(), "base work word {i}");
+                let accepted = decide(&words, &public).is_ok();
                 words[work + i] ^= 1;
+                assert!(!accepted, "{start:?} stated start word {i}");
             }
             if start == Start::Tip {
                 words[at + uni::compact_pin_word(3)] ^= 1;
                 assert!(decide(&words, &public).is_err());
             }
         }
-        assert!(
-            base(
-                &layout,
-                main,
-                &program,
-                &Start::Constant(vec![1]),
-                0,
-                &pins,
-                &mut vec![0; layout.words()],
-                &mut empty(),
-                &mut vec![],
-            )
-            .is_err()
-        );
+        let other = program.leaf_digest(&[1, 2, 3, 4]).unwrap();
+        assert_ne!(other, program.leaf_digest(&stated).unwrap());
+        for (start, values) in [
+            (Start::Constant(vec![1]), None),
+            (Start::Constant(vec![5, 6, 7, 8]), Some(&stated[..])),
+            (Start::Checkpoint(other), Some(&stated[..])),
+            (Start::Stated, Some(&stated[..3])),
+        ] {
+            assert!(
+                base(
+                    &layout,
+                    main,
+                    &program,
+                    &start,
+                    values,
+                    0,
+                    &pins,
+                    rows,
+                    &mut vec![0; layout.words()],
+                    &mut empty(),
+                    &mut vec![],
+                )
+                .is_err(),
+                "{start:?}"
+            );
+        }
     }
 }

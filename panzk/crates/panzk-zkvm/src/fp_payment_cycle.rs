@@ -166,7 +166,10 @@ impl<'a> EndpointJournal<'a> {
             if current != origin.balances {
                 return Err(StatementMismatch("wrong payment origin"));
             }
-            (0, [0; 4])
+            let leaf = payment_program()
+                .leaf_digest(&origin.balances)
+                .map_err(|_| StatementMismatch("payment digest shape"))?;
+            (0, leaf)
         };
         Ok(PaymentRequest {
             from: self.pin(),

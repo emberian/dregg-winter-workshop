@@ -81,7 +81,7 @@ fn journal_cycle_with_hash_port() {
     let t = Instant::now();
     let mut receipts = vec![issuer.leaf([50; 32]).unwrap()];
     let leaf = t.elapsed();
-    let mut expected = vec![(GENESIS, [0u64; 4])];
+    let mut expected = vec![(GENESIS, issuer.program().leaf_digest(&GENESIS).unwrap())];
     let mut last_public = vec![[0u64; 4]];
     for step in 0..3u64 {
         let (mut state, mut digest) = *expected.last().unwrap();

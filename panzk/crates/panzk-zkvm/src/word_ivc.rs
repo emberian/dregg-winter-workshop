@@ -43,13 +43,13 @@ pub struct Tip {
 
 impl Tip {
     /// The statement of the cycle's leaf: the registered start, no blocks,
-    /// the zero digest.
-    pub fn genesis(initial: Vec<u64>) -> Self {
-        Self {
+    /// and the leaf digest of the start under `program`.
+    pub fn genesis(program: &Program, initial: Vec<u64>) -> Result<Self, StepError> {
+        Ok(Self {
             blocks: 0,
+            digest: program.leaf_digest(&initial)?,
             state: initial,
-            digest: [0; 4],
-        }
+        })
     }
 
     pub fn count(&self) -> Count {
@@ -195,7 +195,7 @@ pub(crate) mod tests {
     #[test]
     fn generates_lanes_from_advice_and_state() {
         let mix = WordIvc::register(MIX, 3, &[8]).unwrap();
-        let genesis = Tip::genesis(INIT.to_vec());
+        let genesis = Tip::genesis(mix.program(), INIT.to_vec()).unwrap();
         let w = mix.witness(&INIT, &[[1], [2], [3]]).unwrap();
         let p = mix.program();
         assert_eq!(p.state_at(&w, 0), &p.trace(&w, 1)[..4]);
@@ -203,7 +203,7 @@ pub(crate) mod tests {
         assert_eq!((next.blocks, &next.state[..]), (1, &[41, 17, 18, 21][..]));
         // CycleMixer.mixer_step: one digest extension per application,
         // over its message and the state it leaves.
-        let mut digest = [0; 4];
+        let mut digest = genesis.digest;
         for (m, s) in [(1, [17, 23, 41, 17]), (2, [23, 41, 17, 18]), (3, [41, 17, 18, 21])] {
             digest = p.digest(digest, &[m], &s).unwrap();
         }
@@ -242,7 +242,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .cycle(INIT.to_vec())
                 .unwrap();
-            let genesis = Tip::genesis(INIT.to_vec());
+            let genesis = Tip::genesis(program.program(), INIT.to_vec()).unwrap();
             let leaf = cycle.leaf([12; 32]).unwrap();
             genesis.verify(&verifier, &leaf).unwrap();
             let (tip, first) = program

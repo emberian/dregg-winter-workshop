@@ -97,7 +97,7 @@ fn fold(name: &str, wprg: &[u8], chain: &[u8], copies: usize, blocks: usize) {
     let mut receipt = cycle.leaf([1; 32]).expect("leaf");
     eprintln!("EVM_WETH9_CYCLE {name} | leaf in {:?}: {} bytes", t.elapsed(), receipt.len());
     let mut state = first.clone();
-    let mut digest: Digest = [0; 4];
+    let mut digest: Digest = program.leaf_digest(&first).expect("leaf digest");
     for b in 0..blocks {
         let block = &txs[b * copies..(b + 1) * copies];
         let t = Instant::now();
