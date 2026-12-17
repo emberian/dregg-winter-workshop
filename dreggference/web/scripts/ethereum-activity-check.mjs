@@ -16,7 +16,7 @@ const calls = steps.map(s => ({
 })).reverse();
 const archive = {
   chain_id: chainId, first: calls.at(-1).block, head: calls[0].block, safe: calls[1].block,
-  observed: calls[0].time, contracts: { vault, verifier, escrow }, transactions: calls,
+  observed: calls[0].time, contracts: { vault, verifier, escrow }, partial: false, transactions: calls,
 };
 const server = await createServer({ server: { port: 0, strictPort: false, hmr: false } });
 let browser;
@@ -130,13 +130,22 @@ try {
   await page.goto(url + "/" + "0x" + "0".repeat(64));
   await detail.getByText(/outside this snapshot/).waitFor();
   assert.equal(await detail.locator("a").count(), 0);
+  feed = {...archive, partial: true, transactions: [calls.at(-1)]};
+  await page.reload();
+  await page.getByText(/Some receipts are still being checked/).waitFor();
+  assert.equal(await rows.count(), 1);
+  assert.ok(await fits());
+  feed = {...archive, partial: "false"};
+  await page.reload();
+  await page.getByText(/activity is unavailable/).waitFor();
+  assert.equal(await rows.count(), 0);
   feed = {...archive, chain_id: 1};
   await page.reload();
   await page.getByText(/activity is unavailable/).waitFor();
   assert.equal(await rows.count(), 0);
   assert.ok(requests.every(path => path === "/v1/eth/activity"));
   assert.deepEqual(errors, []);
-  console.log("Activity links, finality, local filtering, lease history, narrow layout and wrong-chain refusal passed");
+  console.log("Activity links, finality, filtering, lease history, partial scans, narrow layout and wrong-chain refusal passed");
 } finally {
   await browser?.close();
   await server.close();

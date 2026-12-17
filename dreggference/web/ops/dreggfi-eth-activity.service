@@ -5,10 +5,11 @@ After=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/dreggfi-demo/sepolia
-ExecStart=/usr/bin/python3 -I eth_activity.py ethereum-deployment.json inference-deployment.json /var/lib/dreggfi-eth-activity/feed.json
+ExecStart=/opt/dreggfi-demo/sepolia/eth-activity ethereum-deployment.json inference-deployment.json /var/lib/dreggfi-eth-activity/feed.json
 TimeoutStartSec=180
 StateDirectory=dreggfi-eth-activity
-DynamicUser=yes
+StateDirectoryMode=0755
+User=dreggfi-eth-activity
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes

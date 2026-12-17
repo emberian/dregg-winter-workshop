@@ -272,7 +272,7 @@ function RecentSepolia() {
       const data = await readSepoliaActivity(controller.signal);
       if (controller.signal.aborted) return;
       setRows(data);
-      setNotice("No calls in these blocks.");
+      setNotice(data.partial ? "Still checking receipts." : "No calls in these blocks.");
     } catch {
       if (!controller.signal.aborted) setNotice("Sepolia history unavailable.");
     }
@@ -290,7 +290,7 @@ function RecentSepolia() {
         }</For></tbody>
       </table>
     </Show>
-    <footer><p>Successful public calls on Sepolia</p><a href="#image/sepolia">Trace a sample payment →</a></footer>
+    <footer><p>{rows()?.partial ? "Partial Sepolia history" : "Successful public calls on Sepolia"}</p><a href="#image/sepolia">Trace a sample payment →</a></footer>
   </section>;
 }
 
