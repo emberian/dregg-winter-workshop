@@ -1,6 +1,7 @@
 import Dsig.Curves.Verify
 import Dsig.Curves.Sha512
 import Dsig.Curves.ModL
+import Dsig.Curves.Strict
 
 /-!
 # `Dsig.Curves.Ed25519` — Ed25519 verification (RFC 8032 section 5.1.7) as one circuit
@@ -14,12 +15,13 @@ hashed as `n` padded SHA-512 blocks of the bytes `R || A || M`:
 * the blocks are hashed from the SHA-512 initial value (`Sha512.compress`, `hashBlocks`);
 * `k` (words 4..7) is the digest read as a little-endian integer, reduced modulo `L`
   (`ModL.modL`, `k < L`);
-* and `Verify.verifyPiece` holds: the encodings decode, `S < L`, `[S] B + [k] (-A) = R`.
+* `Verify.verifyPiece` holds: the encodings decode, `S < L`, `[S] B + [k] (-A) = R`;
+* and neither `A` nor `R` has small order (`Strict.strictPoint`), as `verify_strict` requires.
 
 `ed25519Circuit_sound` states all of this about every satisfying trace.
 
-Not checked here: the padding of the last block (the caller supplies padded blocks), and the
-small-order checks `verify_strict` adds.
+Not checked here: the padding of the last block (the caller supplies padded blocks; `Accepts`
+fixes them from the message bytes).
 -/
 
 namespace Dsig.Curves.Ed25519
@@ -245,17 +247,21 @@ def hashPiece : Piece :=
   blockIn n ++ raPiece n ++ constWords Sha512.IV (I0 n) ++ (chain n).1 ++ digestPiece n ++ divSteps n ++
     ModL.modL (hWords n) (qWords n) kWords (D0 n + 45) ++ (ltPiece kWords ModL.ellNat (D0 n + 105)).1
 
-def ed25519Words : Nat := D0 n + 109
+/-- `A`, then `R`, not of small order: words from `D0 + 109`. -/
+def strictA : Piece := Strict.strictPoint xAw yAw (D0 n + 109)
+def strictR : Piece := Strict.strictPoint xRw yRw (Strict.strictEnd xAw yAw (D0 n + 109))
+
+def ed25519Words : Nat := Strict.strictEnd xRw yRw (Strict.strictEnd xAw yAw (D0 n + 109))
 
 /-- Public words: `S` (0..3), the encodings of `A` and `R` (8..15), the `16 n` block words. -/
 def pubWords : List Nat := [0, 1, 2, 3] ++ (List.range 8).map (· + 8) ++ (List.range (16 * n)).map (B0 + ·)
 
 /-- **The Ed25519 verification circuit** for a message hashed as `n` SHA-512 blocks. -/
 def ed25519Circuit : Circuits.CurveCircuit :=
-  Circuits.ofPiece (ed25519Words n) (pubWords n) (hashPiece n ++ verifyPiece)
+  Circuits.ofPiece (ed25519Words n) (pubWords n) (hashPiece n ++ verifyPiece ++ strictA n ++ strictR n)
 
 def ed25519Recipe : ByteArray :=
-  Circuits.encodeRecipe (ed25519Words n) 16 (hashPiece n ++ verifyPiece).steps
+  Circuits.encodeRecipe (ed25519Words n) 16 (hashPiece n ++ verifyPiece ++ strictA n ++ strictR n).steps
 
 end Circuit
 
@@ -293,25 +299,35 @@ def VerifyStatement (w : Nat → BitVec 64) : Prop :=
     DecodesTo (enc 12) (limbVal w (wordsLin xRw)) (limbVal w (wordsLin yRw)) ∧
     enc 0 < Verify.ellNat ∧ Q.X - fe w xRw * Q.Z = 0 ∧ Q.Y - fe w yRw * Q.Z = 0
 
+/-- Neither `A` nor `R` has small order: `X([8] P) ≠ 0`. -/
+def NotSmallOrder (w : Nat → BitVec 64) : Prop :=
+  (Strict.times8 (Strict.aff (fe w xAw) (fe w yAw))).X ≠ 0 ∧
+    (Strict.times8 (Strict.aff (fe w xRw) (fe w yRw))).X ≠ 0
+
 /-- **Soundness of the Ed25519 circuit.** On every trace satisfying `ed25519Circuit n`, with
 `blocks` the `n` sixteen-word blocks at `B0`:
 
 * the first eight block words are the byte-swapped words of the encodings of `R` and `A`;
 * `k` (words 4..7) is `SHA-512` of the blocks, read little-endian, modulo `L`;
 * `VerifyStatement`: the encodings decode to `A` and `R`, `S < L`, and the ladder of
-  `[S] B + [k] (-A)` over the bits of `S` (words 0..3) and `k` ends at `R`. -/
+  `[S] B + [k] (-A)` over the bits of `S` (words 0..3) and `k` ends at `R`;
+* `NotSmallOrder`: `[8] A` and `[8] R` are not the identity. -/
 theorem ed25519Circuit_sound (n : Nat) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (h : (ed25519Circuit n).Sat pubIo w) :
     (∀ t, t < 4 → w (B0 + t) = bswap (w (12 + t)) ∧ w (B0 + 4 + t) = bswap (w (8 + t))) ∧
       limbVal w (wordsLin kWords) =
         digestLE (hashBlocks ((List.range n).map fun j => (blockRegs B0 j).map w)) % ModL.ellNat ∧
-      VerifyStatement w := by
-  obtain ⟨hh, hv⟩ := Piece.sat_append.1 (Circuits.ofPiece_sat h)
+      VerifyStatement w ∧ NotSmallOrder w := by
+  obtain ⟨⟨⟨hh, hv⟩, hsA⟩, hsR⟩ := by
+    have := Circuits.ofPiece_sat h
+    simp only [Piece.sat_append] at this
+    exact this
   simp only [hashPiece, Piece.sat_append] at hh
   obtain ⟨⟨⟨⟨⟨⟨⟨_, hra⟩, hiv⟩, hch⟩, hdg⟩, _⟩, hml⟩, hlt⟩ := hh
   obtain ⟨hraR, hraA⟩ := Piece.sat_append.1 hra
   refine ⟨fun t ht => ⟨bswapTo_sound (foldr_sat _ w _ hraR t (List.mem_range.2 ht)),
-    bswapTo_sound (foldr_sat _ w _ hraA t (List.mem_range.2 ht))⟩, ?_, verifyPiece_sound hv⟩
+    bswapTo_sound (foldr_sat _ w _ hraA t (List.mem_range.2 ht))⟩, ?_, verifyPiece_sound hv,
+    Strict.strictPoint_sound xAw yAw _ rfl rfl hsA, Strict.strictPoint_sound xRw yRw _ rfl rfl hsR⟩
   -- the hash
   have hIV : (ivWords n).map w = Sha512.IV := constWords_sound w Sha512.IV (I0 n) hiv
   obtain ⟨hl8, hH⟩ := shaChain_sound B0 (S0 n) (ivWords n) w hIV (by simp [ivWords]) n hch
@@ -388,7 +404,7 @@ theorem accepts_sound {msg key sig : List UInt8} (h : Accepts msg key sig) :
       limbVal w (wordsLin kWords) =
         digestLE (hashBlocks ((List.range ((hashedBytes msg key sig).length / 128)).map
           fun j => (blockRegs B0 j).map w)) % ModL.ellNat ∧
-      VerifyStatement w := by
+      VerifyStatement w ∧ NotSmallOrder w := by
   obtain ⟨_, _, w, hw⟩ := h
   exact ⟨w, Circuits.ofPiece_pub hw, ed25519Circuit_sound _ hw⟩
 

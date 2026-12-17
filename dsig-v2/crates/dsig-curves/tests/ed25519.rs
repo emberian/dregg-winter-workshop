@@ -1,6 +1,6 @@
 //! The Lean-emitted Ed25519 verification circuit (`Dsig.Curves.Ed25519.ed25519Circuit 2`) on real
 //! signatures, one of them a Solana mainnet transaction's: SHA-512 of `R || A || M`, reduction modulo `L`, decoding of `A` and `R`, `S < L` and
-//! `[S] B + [k] (-A) = R`, all inside the circuit.
+//! `[S] B + [k] (-A) = R` and the small-order checks of `verify_strict`, all inside the circuit.
 
 use dsig_binfield::BinZkProfile;
 use dsig_curves::{Artifact, ED25519_2, Recipe, ed25519_trace};
@@ -89,6 +89,19 @@ fn ed25519_rejects_other_messages_scalars_and_encodings() {
     let mut s3 = sig.clone();
     s3[31] ^= 0x80;
     assert!(check(&c, &trace(&r, &pk, &msg, &s3)).is_err());
+}
+
+/// `verify_strict` refuses a key of small order. Under the identity as key, `R = B`, `S = 1`
+/// satisfies `[S] B = R + [k] A` for every message; the circuit has no satisfying trace for it.
+#[test]
+fn ed25519_rejects_a_small_order_key() {
+    let (c, r) = load();
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let mut sig = hex("5866666666666666666666666666666666666666666666666666666666666666");
+    sig.extend_from_slice(&[0u8; 32]);
+    sig[32] = 1;
+    assert!(check(&c, &trace(&r, &identity, &[7u8; 64], &sig)).is_err());
 }
 
 /// Prove and verify one signature; prints the prover's time and proof size.
