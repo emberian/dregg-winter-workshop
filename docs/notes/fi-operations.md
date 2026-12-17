@@ -452,9 +452,11 @@ What changed. The relay settles every JoinSplit of `DRGPOOL5` notes with
 opcode 103 (proof consumed on chain, both nullifier markers created, both
 outputs appended), the WIBE sweep included. It creates no `ZkSpineVault`
 and sends none of its instructions; that program is the operatorless
-agent's. A sweep request carries an SBF-form proof, its bound `recipient`
-and `output_tree: pool5_l1`. A JoinSplit asking for `layerless_spine` with
-`DRGPOOL5` inputs is refused. The relay's Dark CoW order book is retired:
+agent's. A sweep request carries an SBF-form proof and its bound
+`recipient`. The relay keeps no ledger of its own: the spine tree, the
+`layerless_spine` route and `/v1/sync` `spine_tree` are gone, and so are
+`ledger.json`'s `spine_leaves`, `fiat_escrows` and cross-layer nullifiers
+(old ledgers load; those fields are ignored). The relay's Dark CoW order book is retired:
 `/v1/intent/swap` accepts only `atomic_flash_swap`, and two wallets trading
 with each other prove both legs under RFQ (opcode 115). The relay holds no
 maker's fill secret.
@@ -487,14 +489,33 @@ reader of an association event (`DRGP5AS1/VERIFIED`) sees which publisher's
 roots the transfer was checked against and decides whether it accepts that
 publisher.
 
-What stays with one trusted party: `pqtlsn` fiat escrows. An escrow is a
-CoReceipt note that the relay releases against the notary committee's
-endorsement of a fiat payment; until a program arm checks that
-endorsement on chain, the escrow, its change, its proceeds and the
-`DRGPOOL5` nullifiers its funding spent live only in the relay's ledger
-(the spine tree), and are lost or respendable on `DRGPOOL5` if
-`ledger.json` is lost. Putting only the funding on chain would let the
-maker cancel the escrow on chain (opcode 101) after an off-chain release.
+Fiat escrows are on chain, and the notary committee is the deciding party
+(opcode 124, `dreggference_wire::fiat_escrow`; every decision is Lean
+`Dreggference.FiatRelease`, linked as `dreggference-fiat`). The maker's
+spec is recorded at `[drgfiat_escrow, pool_id, spec_digest]` (`OPEN`) and
+bound by `BIND` in the transaction of the JoinSplit that funds it, whose
+memo hash is the spec digest; from then on the escrow note's nullifier
+marker exists, so opcodes 99, 100 and 101 can never spend it. A taker's
+notarized statement is recorded as a claim (`POST`) only when every fact
+holds, its `context` naming the proceeds note; each committee seat
+endorses it with its own Jorts Everyday80 key in sol-pqtlsn's
+`Endorsement` format (`ENDORSE`); `RELEASE` appends the proceeds once a
+strict majority of the pinned seats endorsed; `RECLAIM` returns the escrow
+to the maker after `terms.expiry_slot` only if no seat endorsed. Nobody
+holds a key that moves an escrow: the escrow, its change, the proceeds and
+every nullifier are in `DRGPOOL5`, and the relay's ledger holds nothing
+about them.
+
+What the seats decide that the chain does not read: whether the bank's
+response says the payment happened. The program checks the statement
+(server, template, context, time window, committee, PQ group) and the
+seats' signatures; the response's JSON (`status`, `reference`, IBAN hash,
+currency, amount) is checked by each seat's operator against the
+`payment_terms` the escrow pins before it endorses. On this deployment the
+three devnet seats are run by the relay (their ML-DSA-87 seeds
+`pqtlsn_notary_seat_{i}.key`, from which their Jorts keys derive), so the
+relay operator is the committee. Independent seats, or a witnessed-call
+proof of the response checked on chain, remove that.
 
 On the fresh deployment (the redeploy above creates the pool with the
 association key pinned, the publisher key and its roots-account rent):
@@ -509,8 +530,7 @@ association key pinned, the publisher key and its roots-account rent):
 2. Check the key pin: `/v1/status` `association_vk_digest` is set (the key
    account was uploaded) and equals the pool account's last 32 bytes
    (offset 10,096 of the 10,128-byte `DRGPOOL5` account).
-3. Check the routes: a `layerless_spine` request spending `DRGPOOL5` notes
-   answers 400, a request without `association` answers 400, and a
+3. Check the routes: a request without `association` answers 400, and a
    wallet send settles with one signature whose logs show opcode 103 and
    `DRGP5AS1/VERIFIED`. The publisher's roots account exists afterwards:
    `solana account <association_roots_account>` (from a sanction's response,
@@ -520,16 +540,34 @@ association key pinned, the publisher key and its roots-account rent):
    sanction: none on chain; a later sanction-free set is published by the
    next JoinSplit, and a wallet proof against the revoked roots must be made
    again.
-5. Back up `ledger.json` with the keys: it is the only record of fiat
-   escrows (above).
+5. Fiat committee: `/v1/status` `fiat_committee` lists three seats,
+   threshold 2, each with its seat id (the seat's ML-DSA-87 pin, equal to
+   `pqtlsn_seats.seat_pins[i]`), Jorts key and height 10. If `config.json`
+   names `pqtlsn_seat_pins_hex`, the relay holds no seat keys and
+   `fiat_committee` is null: the fiat routes answer 503. Set
+   `fiat_trust_anchors_der_b64` in `config.json` to the base64 DER roots of
+   the banks whose confirmations the seats read; with none, every receipt
+   is refused. Way back: remove the field; nothing on chain changes.
+6. Back up `pqtlsn_notary_seat_{i}.key` and `pqtlsn_notary_seat_{i}.jorts_leaf`
+   with the keys. Never restore a `.jorts_leaf` counter older than the one
+   in place: a Jorts leaf signs once, and a seat that signs two endorsements
+   with one leaf exposes its key. A seat that has used all 1,024 leaves stops
+   endorsing; its replacement is a new seat key and new escrows pinning it.
+7. A fiat escrow end to end: `POST /v1/fiat/escrow` answers with the escrow
+   account and its leaf; `solana account <escrow>` is 785 bytes owned by the
+   core program; the settlement on onion route 3 answers with the
+   `RELEASE` signature and the proceeds leaf; `POST /v1/fiat/reclaim` on an
+   expired, unendorsed escrow answers with its signature. Way back: none
+   needed; the program refuses every step its decisions refuse.
 
 A second relay can settle `DRGPOOL5` JoinSplits on the same pool: it needs
 the pool's `config.json`, its own funded fee payer and its own note key;
 the verifier keys are on chain, and its `DRGPOOL5` mirror rebuilds from
 the pool's `DRGLEAF1`/`DRGMEMO1` logs. It names a publisher whose roots
 account holds the roots its wallets prove against: its own key, or the
-first relay's roots if it accepts that publisher. It cannot serve the
-first relay's fiat escrows: they exist only in that relay's ledger.
+first relay's roots if it accepts that publisher. It can fund, settle and
+reclaim any fiat escrow on chain; it endorses only for seats whose keys it
+holds.
 
 ### Enrolling an operator
 
