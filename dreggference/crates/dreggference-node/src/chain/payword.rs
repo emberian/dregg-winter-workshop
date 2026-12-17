@@ -46,6 +46,10 @@ pub struct Job {
     /// body for [`Arm::Retain`] and the `98` body for [`Arm::Release`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ledger: Option<Ledger>,
+    /// A private spend (`98`, [`Job::prove_spend`]): `args` is its body and no
+    /// operator approves it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    spend: bool,
     // Replaceable public transport data, excluded from package, stage salt
     // and obligation. Pending packets always replay their exact signed bytes.
     #[serde(skip)]
@@ -346,6 +350,7 @@ impl Job {
             args: args.encode_bytes().to_vec(),
             proof: proof.proof_bytes,
             ledger: None,
+            spend: false,
             prefix: None,
         })
     }

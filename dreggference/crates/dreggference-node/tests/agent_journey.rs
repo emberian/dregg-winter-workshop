@@ -28,12 +28,24 @@
 //!
 //! `agent_buys_its_thought_behind_a_relay` runs the same journey with every endpoint reachable
 //! only through number 0's public relays (`DREGG_REACH`, as `fi_journey_relay.rs`).
+//!
+//! `agent_buys_its_thought_on_pool5` runs it on a Pool5 pool on chain (the compiled programs in
+//! an in-process VM behind its JSON-RPC endpoint, as `market_pool5.rs`), where the agent pays
+//! from its own notes: the buyer deposits a note to itself (`97`) and pays the agent exactly
+//! the grant's cap of 9 by a private spend (`98`); the agent's order funds its channel by
+//! spending that note (`98`), with its own wallet as the buyer's (`DREGG_BUYER_PRF`,
+//! `DREGG_BUYER_NOTE`). The operator listens on iroh with no funding peer and admits the lease
+//! by reading the pool.
 #![cfg(unix)]
 
 #[path = "fi_journey.rs"]
 mod fi_journey;
+#[path = "full_system/pool5_deployment.rs"]
+mod pool5_deployment;
 #[path = "relay/mod.rs"]
 mod relay;
+#[path = "full_system/rpc_bridge.rs"]
+mod rpc_bridge;
 
 use dregg_authmesh::GrantRecord;
 use dreggference_node::{
@@ -46,7 +58,7 @@ use dreggference_node::{
     receipt_pq::ReceiptPqKey,
 };
 use dreggference_wire::tab_voucher::vault::UserVault;
-use fi_journey::{field, grant_tool, provision, text, Role, Stack, LOCAL};
+use fi_journey::{base, field, grant_tool, provision, text, wait_file, Held, Role, Stack, LOCAL, NODE};
 use panzk_zkvm::{
     bushel_host::PrincipalId,
     commons_mind::{
@@ -123,7 +135,131 @@ fn principal(path: &Path) -> (String, String) {
     (field(&out, "pin"), field(&out, "public_key"))
 }
 
+/// Where the journey runs: the local stack of `local.json`, or a Pool5 pool on chain.
+#[derive(Clone, Copy, PartialEq)]
+enum Network {
+    Local,
+    Pool5,
+}
+
+/// The running network: its processes, the program and genesis an Authmesh grant names, the
+/// environment every buyer process takes, and the funding of the agent's order.
+struct Running {
+    _stack: Option<Stack>,
+    _operator: Option<Held>,
+    /// Keeps the VM and its JSON-RPC endpoint serving.
+    _deployed: Option<pool5_deployment::Deployed>,
+    program: String,
+    genesis: String,
+    env: Vec<(&'static str, String)>,
+}
+
+fn private(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// The Pool5 deployment, the network description naming it and the operator, serving model 1
+/// from the offer directory `provision` made, with no funding peer.
+fn pool5(run: &Path, owner: &Path, seed: u64) -> Running {
+    use dreggference_wire::dregg_id::ed448::Ed448SigningKey;
+    use solana_signer::Signer;
+    let offer = owner.join("offer");
+    let worker: [u8; 57] = fs::read(offer.join("worker.key")).unwrap().try_into().unwrap();
+    let fees = [solana_keypair::Keypair::new(), solana_keypair::Keypair::new()];
+    let deployed = pool5_deployment::deploy(worker, [0x62; 32], |chain, _| {
+        use dreggference_node::chain::ChainClient;
+        for key in &fees {
+            chain.request_airdrop(&key.pubkey(), 10 * pool5_deployment::SOL).unwrap();
+        }
+    });
+    let (program, genesis) = (hex::encode(deployed.program.to_bytes()), hex::encode(rpc_bridge::GENESIS));
+    // The serving grant and offer name this deployment and the enrolled operator.
+    let expires = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600).to_string();
+    fs::remove_file(offer.join("serve.grant")).unwrap();
+    grant_tool(&[
+        "serve", "--root-key", text(&owner.join("serve-root.key")), "--worker-key", text(&offer.join("worker.key")),
+        "--program", &program, "--genesis", &genesis, "--model-id", "1", "--expires", &expires,
+        "--out", text(&offer.join("serve.grant")),
+    ]);
+    let terms = serde_json::json!({
+        "operator": hex::encode(deployed.operator.pubkey().to_bytes()), "model_id": 1,
+        "model_root": "04".repeat(32), "model_sha256": "05".repeat(32),
+    });
+    fs::write(offer.join("offer.json"), serde_json::to_vec(&terms).unwrap()).unwrap();
+    assert_eq!(
+        deployed.operator_key.pk(),
+        dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(worker)).pk()
+    );
+    fs::create_dir_all(run.join("logs")).unwrap();
+    let keys = run.join("wallets");
+    fs::create_dir_all(&keys).unwrap();
+    for (name, byte) in [("worker.prf", 0x43), ("principal.prf", 0x42), ("agent.prf", 0x44)] {
+        private(&keys.join(name), &[byte; 32]);
+    }
+    for (name, key) in [("principal.json", &fees[0]), ("agent.json", &fees[1])] {
+        private(&keys.join(name), &serde_json::to_vec(&key.to_bytes().to_vec()).unwrap());
+    }
+    let description = run.join("network.json");
+    let network = serde_json::json!({
+        "schema": "dreggfi-network/1",
+        "network": "pool5-agent",
+        "solana": {
+            "rpc": deployed.rpc.url(),
+            "genesis": solana_address::Address::new_from_array(rpc_bridge::GENESIS).to_string(),
+            "program": deployed.program.to_string(),
+            "verifier": deployed.verifier.to_string(),
+            "pool_id": hex::encode(deployed.pool_id),
+            "payword_vk": deployed.payword_vk.to_string(),
+            "spend_vk": deployed.spend_vk.to_string(),
+        },
+        "authority": { "serve_root": std::env::var("SERVE_ROOT").unwrap() },
+        "market": {
+            "ledger": { "solana_pool5": {} },
+            "clock": { "solana": { "refresh_ms": 100 } },
+            "schedule": { "activation_slots": 1, "slots_per_tick": 1, "horizon_slots": 480, "skew_slots": 0 },
+            "roster": { "file": text(&run.join("directory")) },
+            "model": { "synthetic": { "seed": seed } },
+        },
+    });
+    fs::write(&description, serde_json::to_vec_pretty(&network).unwrap()).unwrap();
+    let state = run.join("operator");
+    let mut operator = Held(
+        base(NODE)
+            .args(["operator", "-", text(&state), "-", "3", "4", "2"])
+            .env("DREGG_NETWORK", &description)
+            .env("DREGG_LISTEN", "127.0.0.1:0")
+            .env("DREGG_OPERATOR_OFFER", &offer)
+            .env("DREGG_WORKER_PRF", keys.join("worker.prf"))
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(run.join("logs/operator.log")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    wait_file(&state.join("provider"), &mut operator.0, Duration::from_secs(300));
+    fs::write(run.join("directory"), fs::read(state.join("provider")).unwrap()).unwrap();
+    Running {
+        _stack: None,
+        _operator: Some(operator),
+        _deployed: Some(deployed),
+        program,
+        genesis,
+        env: vec![("DREGG_NETWORK", text(&description).to_owned())],
+    }
+}
+
+/// The owner root of the wallet with PRF secret `byte`s.
+fn owner_root(byte: u8) -> String {
+    let wallet = dreggference_sdk::dreggfi_router::DreggFiClientWallet::from_webauthn_prf([byte; 32], None).unwrap();
+    hex::encode(wallet.descriptor().owner_root)
+}
+
 pub fn agent_buys_its_thought_as_an_open_run() {
+    agent_buys_its_thought_on(Network::Local)
+}
+
+fn agent_buys_its_thought_on(network: Network) {
     let tmp = tempfile::tempdir().unwrap();
     let run = tmp.path().canonicalize().unwrap().join("run");
     let description: Value = serde_json::from_slice(&fs::read(LOCAL).unwrap()).unwrap();
@@ -131,18 +267,32 @@ pub fn agent_buys_its_thought_as_an_open_run() {
     let seed = market["model"]["synthetic"]["seed"].as_u64().unwrap();
     let scope = |name: &str| market["scope"][name].as_str().unwrap().to_owned();
     // The owner's serving root and the operator's offer, worker key and serving grant (model 1).
-    let operator_key = provision(&tmp.path().canonicalize().unwrap().join("owner"));
+    let owner = tmp.path().canonicalize().unwrap().join("owner");
+    let operator_key = provision(&owner);
 
-    let mut stack = Stack::up(Path::new(LOCAL), &run);
-    if let Err(code) = stack.wait_line("up local ", Duration::from_secs(300)) {
-        panic!(
-            "fi-stack exited with {code:?}: {:?}\n{}",
-            stack.lines(),
-            stack.errors.lock().unwrap()
-        );
-    }
-    let provider = fs::read_to_string(run.join("operator/provider")).unwrap();
-    fs::write(run.join("directory"), &provider).unwrap();
+    let running = match network {
+        Network::Local => {
+            let mut stack = Stack::up(Path::new(LOCAL), &run);
+            if let Err(code) = stack.wait_line("up local ", Duration::from_secs(300)) {
+                panic!(
+                    "fi-stack exited with {code:?}: {:?}\n{}",
+                    stack.lines(),
+                    stack.errors.lock().unwrap()
+                );
+            }
+            let provider = fs::read_to_string(run.join("operator/provider")).unwrap();
+            fs::write(run.join("directory"), &provider).unwrap();
+            Running {
+                _stack: Some(stack),
+                _operator: None,
+                _deployed: None,
+                program: scope("program"),
+                genesis: scope("genesis"),
+                env: vec![],
+            }
+        }
+        Network::Pool5 => pool5(&run, &owner, seed),
+    };
 
     // The agent thinks with the weights the market sells: its constitution pins them.
     let paid = PaidModel::synthetic(seed).unwrap();
@@ -168,7 +318,7 @@ pub fn agent_buys_its_thought_as_an_open_run() {
     let spend = |cap: &str, out: &Path| -> GrantRecord {
         grant_tool(&[
             "spend", "--buyer-key", text(&keys.join("buyer.key")), "--agent", &agent_pk,
-            "--program", &scope("program"), "--genesis", &scope("genesis"),
+            "--program", &running.program, "--genesis", &running.genesis,
             "--model-id", model_id, "--cap", cap, "--expires", &expires, "--out", text(out),
         ]);
         GrantRecord::from_bytes(&fs::read(out).unwrap()).unwrap()
@@ -191,13 +341,47 @@ pub fn agent_buys_its_thought_as_an_open_run() {
     let episode = agent.episode(&inbox, &mail).unwrap();
     let order = agent.open_run(&episode, THOUGHT);
 
-    // 3. Funding: a 3-tick lease at 3 units for the episode's prompt.
+    // 3. Funding: a 3-tick lease at 3 units for the episode's prompt. On Pool5 the agent pays
+    // from its own wallet: the buyer pays it exactly the grant's cap of 9 privately, from a
+    // note the buyer deposited to itself.
     fs::create_dir(run.join("buyer")).unwrap();
+    let mut funding: Vec<(&'static str, String)> = running.env.clone();
+    if network == Network::Pool5 {
+        let wallets = run.join("wallets");
+        let principal = Role {
+            run: &run,
+            dir: wallets.clone(),
+            env: running
+                .env
+                .iter()
+                .cloned()
+                .chain([
+                    ("DREGG_BUYER_PRF", text(&wallets.join("principal.prf")).to_owned()),
+                    ("DREGG_BUYER_PAYER", text(&wallets.join("principal.json")).to_owned()),
+                ])
+                .collect(),
+        };
+        principal.ok(&["deposit", &owner_root(0x42), "20", text(&wallets.join("principal.note"))], None);
+        let paid = principal
+            .ok(
+                &["pay", text(&wallets.join("principal.note")), &owner_root(0x44), "9",
+                    text(&wallets.join("agent.note")), text(&wallets.join("principal.change"))],
+                None,
+            )
+            .json();
+        assert_eq!((paid["paid"].as_u64(), paid["change"].as_u64()), (Some(9), Some(11)), "{paid}");
+        funding.extend([
+            ("DREGG_BUYER_PRF", text(&wallets.join("agent.prf")).to_owned()),
+            ("DREGG_BUYER_NOTE", text(&wallets.join("agent.note")).to_owned()),
+            ("DREGG_BUYER_PAYER", text(&wallets.join("agent.json")).to_owned()),
+        ]);
+    }
     let role = |open: Option<&Path>| Role {
         run: &run,
         dir: run.join("buyer"),
         env: [("DREGG_BUYER_HEAD", text(&keys.join("head")).to_owned())]
             .into_iter()
+            .chain(funding.iter().cloned())
             .chain(open.map(|p| ("DREGG_OPEN_RUN", text(p).to_owned())))
             .collect(),
     };
@@ -287,12 +471,29 @@ pub fn agent_buys_its_thought_as_an_open_run() {
     assert_eq!(book.spent(&tip(&grant)), 9);
     assert_eq!(book.spent(&tip(&short)), 0);
 
-    assert_eq!(stack.stop(), Some(0), "{}", stack.errors.lock().unwrap());
+    if network == Network::Pool5 {
+        // The agent's whole allowance funded the channel: it holds no change.
+        let change: Value =
+            serde_json::from_slice(&fs::read(run.join("buyer/order/change.note")).unwrap()).unwrap();
+        assert_eq!(change["amount"], 0, "{change}");
+        let grant_file: Value =
+            serde_json::from_slice(&fs::read(run.join("buyer/order/grant.json")).unwrap()).unwrap();
+        assert_eq!(grant_file["request"]["amount"], "9");
+    }
+    if let Some(mut stack) = running._stack {
+        assert_eq!(stack.stop(), Some(0), "{}", stack.errors.lock().unwrap());
+    }
 }
 
 #[test]
 fn agent_buys_its_thought_on_the_local_stack() {
     agent_buys_its_thought_as_an_open_run();
+}
+
+#[test]
+#[ignore = "two depth-12 spend proofs: the buyer's payment to the agent and the agent's funding"]
+fn agent_buys_its_thought_on_pool5() {
+    agent_buys_its_thought_on(Network::Pool5);
 }
 
 #[test]

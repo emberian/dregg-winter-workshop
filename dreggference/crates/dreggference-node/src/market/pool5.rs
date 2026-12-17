@@ -81,12 +81,217 @@ fn required(var: &str) -> Result<()> {
     Ok(())
 }
 
-/// The buyer's spendable funds: the lamports of its paying account. The
-/// mandate debits the reservation from them before the deposit.
+/// The buyer's spendable funds, which the mandate debits the reservation
+/// from: the note it holds (`DREGG_BUYER_NOTE`), or else the lamports of its
+/// paying account.
 pub(super) fn balance() -> Result<u64> {
     required("DREGG_BUYER_PRF")?;
+    if let Some(note) = std::env::var_os("DREGG_BUYER_NOTE") {
+        let held: HeldNote = private_json(Path::new(&note))?;
+        return Ok(held.amount);
+    }
     let payer = keypair("DREGG_BUYER_PAYER")?;
     Ok(chain()?.get_lamports(&payer.pubkey())?)
+}
+
+/// A note a wallet holds in the pool: its preimage, as a standard note of
+/// the pool's asset, and its opening at the root right after its append.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HeldNote {
+    amount: u64,
+    owner: HexWord,
+    salt: Hex<24>,
+    opening: dreggference_node::inference_funding::wallet::Opening,
+}
+
+impl HeldNote {
+    fn note(&self, asset: Word) -> Result<DrgPool5Note> {
+        let note = DrgPool5Note::standard(asset, self.amount, self.owner.0, self.salt.0);
+        if note.commitment() != self.opening.commitment.0 {
+            return Err("held note does not open its commitment".into());
+        }
+        Ok(note)
+    }
+}
+
+fn draw_salt() -> Result<[u8; 24]> {
+    Ok(dreggference_sdk::dreggfi_router::draw_os_bytes::<24>().map_err(|e| format!("{e:?}"))?)
+}
+
+fn owner_word(text: &str) -> Result<Word> {
+    hex::decode(text)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| "OWNER is 32 bytes of hex (a wallet's owner root)".into())
+}
+
+/// `--deposit OWNER AMOUNT OUT`: deposit (`97`) a note of `AMOUNT` lamports
+/// for the wallet whose owner root is `OWNER`, from `DREGG_BUYER_PAYER`, and
+/// write the note it holds to `OUT` (new, owner-only).
+pub(super) fn deposit_note(args: &[String]) -> Result<()> {
+    let [_, owner, amount, out] = args else {
+        return Err("usage: --deposit OWNER AMOUNT OUT".into());
+    };
+    let pool = pool()?;
+    let out = Path::new(out);
+    let dir = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = out.file_name().and_then(|n| n.to_str()).ok_or("invalid OUT")?;
+    if out.try_exists()? {
+        return Err("OUT already holds a note".into());
+    }
+    let salt = draw_salt()?;
+    let (owner, amount) = (owner_word(owner)?, amount.parse::<u64>()?);
+    let note = DrgPool5Note::standard(pool.pool.asset, amount, owner, salt);
+    let (opening, signature) = deposit::deposit_note(
+        dir,
+        &format!("{name}.signature"),
+        &pool.pool,
+        &mut chain()?,
+        &keypair("DREGG_BUYER_PAYER")?,
+        note,
+    )?;
+    let held = HeldNote { amount, owner: Hex(owner), salt: Hex(salt), opening };
+    save(dir, name, &serde_json::to_vec(&held)?, false)?;
+    println!("{}", serde_json::json!({"deposited": amount, "index": held.opening.index, "signature": signature}));
+    Ok(())
+}
+
+/// Spend the held `note` of this wallet (`DREGG_BUYER_PRF`) privately (`98`) into `outputs`
+/// (the first two; the third is a zero note), with fees from `DREGG_BUYER_PAYER`. Returns the
+/// openings of the three appended outputs and the confirming signature.
+fn spend_held(
+    held: &HeldNote,
+    outputs: [DrgPool5Note; 2],
+    journal: &Path,
+) -> Result<Vec<dreggference_node::inference_funding::wallet::Opening>> {
+    let pool = pool()?;
+    let spend_vk = pool.spend_vk.ok_or("the network description names no solana.spend_vk")?;
+    let prf = escrow::buyer_prf()?;
+    let custody = FaceIdPrfCustody::from_prf_secret(prf).map_err(|e| format!("wallet: {e:?}"))?;
+    let owner = escrow::descriptor(prf)?.owner_root;
+    let asset = pool.pool.asset;
+    let note = held.note(asset)?;
+    if held.owner.0 != owner {
+        return Err("the held note belongs to another wallet".into());
+    }
+    let path = held.opening.path().to_vec();
+    let root = dreggference_wire::pool_spend::quad_path_root(&note.commitment(), &path);
+    let input = |note, is_dummy, leaf_idx| Pool5InputWitness {
+        note,
+        is_dummy,
+        leaf_idx,
+        sk_spend: *custody.sk_spend(),
+        guardian_policy_root: [0; 32],
+        path: path.clone(),
+    };
+    let [first, second] = outputs;
+    let witness = Pool5SpendWitness {
+        depth: POOL5_QUAD_DEPTH,
+        pool_root: root,
+        pool_scope: pool.pool.scope,
+        tx_asset_id: asset,
+        in_notes: [
+            input(note, false, held.opening.index),
+            input(DrgPool5Note::standard(asset, 0, owner, draw_salt()?), true, 0),
+        ],
+        out_notes: [first, second, DrgPool5Note::standard(asset, 0, owner, draw_salt()?)],
+        pub_out: 0,
+        reveal_pub_asset_when_zero: false,
+        binding: [0; 32],
+    };
+    let payer = keypair("DREGG_BUYER_PAYER")?;
+    let job = Job::prove_spend(route(pool, spend_vk, payer.pubkey().to_bytes()), &witness, super::tier(), 0)?;
+    let mut rpc = chain()?;
+    let before = deposit::state(&pool.pool, &mut rpc)?;
+    let outputs = job.spent_outputs()?;
+    let openings = deposit::append_openings(&before, &outputs)?;
+    settle(&job, &payer, journal)?;
+    let after = deposit::state(&pool.pool, &mut rpc)?;
+    for (cm, o) in outputs.iter().zip(&openings) {
+        if !after.is_known_root(&dreggference_wire::pool_spend::quad_path_root(cm, &o.path())) {
+            return Err("the spend landed amid competing appends; refresh its openings from public history".into());
+        }
+    }
+    Ok(openings)
+}
+
+/// `--pay NOTE OWNER AMOUNT OUT CHANGE`: pay `AMOUNT` of the held `NOTE` privately (`98`) to the
+/// wallet whose owner root is `OWNER`. `OUT` is the note the payee then holds, `CHANGE` this
+/// wallet's change (both new, owner-only).
+pub(super) fn pay(args: &[String]) -> Result<()> {
+    let [_, note, owner, amount, out, change] = args else {
+        return Err("usage: --pay NOTE OWNER AMOUNT OUT CHANGE".into());
+    };
+    required("DREGG_BUYER_PRF")?;
+    let pool = pool()?;
+    let (out, change) = (Path::new(out), Path::new(change));
+    if out.try_exists()? || change.try_exists()? {
+        return Err("OUT or CHANGE already holds a note".into());
+    }
+    let held: HeldNote = private_json(Path::new(note))?;
+    let (payee, amount) = (owner_word(owner)?, amount.parse::<u64>()?);
+    let rest = held.amount.checked_sub(amount).ok_or("payment exceeds the held note")?;
+    let own = escrow::descriptor(escrow::buyer_prf()?)?.owner_root;
+    let salts = [draw_salt()?, draw_salt()?];
+    let asset = pool.pool.asset;
+    let notes = [
+        DrgPool5Note::standard(asset, amount, payee, salts[0]),
+        DrgPool5Note::standard(asset, rest, own, salts[1]),
+    ];
+    let journal = Path::new(note).with_extension("pay-book");
+    let mut openings = spend_held(&held, notes, &journal)?.into_iter();
+    let write = |path: &Path, owner: Word, amount: u64, salt: [u8; 24], opening| -> Result<()> {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or("invalid note path")?;
+        let held = HeldNote { amount, owner: Hex(owner), salt: Hex(salt), opening };
+        Ok(save(dir, name, &serde_json::to_vec(&held)?, false)?)
+    };
+    write(out, payee, amount, salts[0], openings.next().ok_or("missing output")?)?;
+    write(change, own, rest, salts[1], openings.next().ok_or("missing output")?)?;
+    println!("{}", serde_json::json!({"paid": amount, "change": rest}));
+    Ok(())
+}
+
+/// Fund the accepted channel from the buyer's held note (`DREGG_BUYER_NOTE`) by a private spend
+/// (`98`): the channel worth `amount` and the change, kept in `dir/change.note`. Writes the
+/// order's `grant.json` as a deposit does, then admits the channel on the cluster.
+fn fund_from_note(
+    dir: &Path,
+    terms: Terms,
+    amount: u64,
+    secret: &Word,
+    salt: &[u8; 24],
+) -> Result<Funded> {
+    let note = std::env::var_os("DREGG_BUYER_NOTE").ok_or("no held note")?;
+    let held: HeldNote = private_json(Path::new(&note))?;
+    let pool = pool()?;
+    let asset = pool.pool.asset;
+    let buyer = escrow::descriptor(escrow::buyer_prf()?)?;
+    let rest = held.amount.checked_sub(amount).ok_or("the held note is less than the reservation")?;
+    let change_salt = draw_salt()?;
+    let channel = terms.channel_note(asset, amount, secret, *salt);
+    let change = DrgPool5Note::standard(asset, rest, buyer.owner_root, change_salt);
+    let request = dreggference_node::inference_funding::wallet::Request::new(&pool.pool, &terms, amount, secret, salt);
+    if request.commitment.0 != channel.commitment() {
+        return Err("channel note differs from its request".into());
+    }
+    let mut openings = spend_held(&held, [channel, change], &dir.join("funding-book"))?.into_iter();
+    let grant = Grant {
+        request,
+        opening: openings.next().ok_or("missing channel output")?,
+        buyer: dreggference_node::inference_funding::wallet::RefundContact::of(&buyer),
+    };
+    save(dir, "grant.json", &serde_json::to_vec(&grant)?, false)?;
+    let change = HeldNote {
+        amount: rest,
+        owner: Hex(buyer.owner_root),
+        salt: Hex(change_salt),
+        opening: openings.next().ok_or("missing change output")?,
+    };
+    save(dir, "change.note", &serde_json::to_vec(&change)?, false)?;
+    let (lease, slot) = grant.admit(&pool.pool, &mut chain()?, terms, 0)?;
+    Ok(Funded { grant, lease, slot, signature: String::new() })
 }
 
 /// Deposit the accepted channel from the buyer's own account and admit it on
@@ -101,6 +306,12 @@ pub(super) fn fund(
 ) -> Result<Funded> {
     required("DREGG_BUYER_PRF")?;
     let pool = pool()?;
+    if std::env::var_os("DREGG_BUYER_NOTE").is_some() {
+        let funded = fund_from_note(dir, terms, amount, secret, salt)?;
+        save(dir, "funded.slot", &funded.slot.to_le_bytes(), false)?;
+        eprintln!("Funded {amount} from the held note, confirmed at slot {}", funded.slot);
+        return Ok(funded);
+    }
     let payer = keypair("DREGG_BUYER_PAYER")?;
     let buyer = escrow::descriptor(escrow::buyer_prf()?)?;
     let mut rpc = chain()?;

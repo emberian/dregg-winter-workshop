@@ -122,6 +122,7 @@ fn fixture() -> (Job, Value, Value) {
         args: args.encode_bytes().to_vec(),
         proof: vec![4; 8000],
         ledger: None,
+        spend: false,
         prefix: None,
     };
     let mut vk = vec![0; VK_HEADER_BYTES];

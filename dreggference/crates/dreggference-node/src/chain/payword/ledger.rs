@@ -20,6 +20,7 @@
 //! so the cap also holds by the pool's conservation; the book is the operator's own refusal past
 //! the cap or after the grant ends.
 use super::*;
+use dreggference_sdk::coreceipt_flash::ix_spend_pool5_private;
 use crate::market_authority::{PublicKey, Purchase, PurchaseBook};
 use crate::receipt_pq::ReceiptPqKey;
 use dregg_authmesh::{GrantRecord, HostId, PrincipalPin};
@@ -249,13 +250,14 @@ impl Job {
 
     /// A `102` or `118` job: its statement is a PayWord collection.
     pub(super) fn is_payword(&self) -> bool {
-        !matches!(
-            self.ledger,
-            Some(Ledger {
-                arm: Arm::Release { .. },
-                ..
-            })
-        )
+        !self.spend
+            && !matches!(
+                self.ledger,
+                Some(Ledger {
+                    arm: Arm::Release { .. },
+                    ..
+                })
+            )
     }
 
     pub(super) fn vk_payload(&self) -> &'static [u8] {
@@ -291,16 +293,9 @@ impl Job {
         })
     }
 
-    /// The spend of a `119` job and its statements root under the ticket's binding.
+    /// The spend of a `119` job under the ticket's binding, or of a private
+    /// spend (`98`) under the pool's spend binding, and its statements root.
     fn spend(&self) -> Result<(SpendArgs, [u8; 32]), ChainError> {
-        let l = self
-            .ledger
-            .as_ref()
-            .filter(|l| matches!(l.arm, Arm::Release { .. }))
-            .ok_or_else(|| bad("not a ticket release"))?;
-        let Arm::Release { token_program } = l.arm else {
-            unreachable!("checked above");
-        };
         let a = SpendArgs::decode(self.args.get(1..).ok_or_else(|| bad("missing opcode"))?)
             .ok_or_else(|| bad("spend arguments"))?;
         let r = self.route;
@@ -308,20 +303,39 @@ impl Job {
             || a.memo_hash != r.memo_hash
             || self.args != a.encode_bytes()
             || a.nf0 == a.nf1
-            || r.recipient_token.is_some() != token_program.is_some()
-            || pool5_scope(&r.program, &l.genesis, &r.pool_id) != self.scope
         {
-            return Err(bad("incorrect route, tier or release"));
+            return Err(bad("incorrect route, tier or spend"));
         }
-        let binding = ticket_binding(
-            &r.program.into(),
-            &r.pool_id,
-            &l.channel,
-            &r.recipient.into(),
-            r.recipient_token.map(Address::from).as_ref(),
-            a.decimals,
-            &a.memo_hash,
-        );
+        let binding = match (&self.ledger, self.spend) {
+            (None, true) => dreggference_wire::pool5::pool5_spend_binding(
+                &r.program,
+                &r.pool_id,
+                &r.recipient,
+                &r.recipient_token.unwrap_or_default(),
+                a.decimals,
+                &a.memo_hash,
+            ),
+            (Some(l), false) => {
+                let Arm::Release { token_program } = l.arm else {
+                    return Err(bad("not a ticket release"));
+                };
+                if r.recipient_token.is_some() != token_program.is_some()
+                    || pool5_scope(&r.program, &l.genesis, &r.pool_id) != self.scope
+                {
+                    return Err(bad("incorrect route, tier or release"));
+                }
+                ticket_binding(
+                    &r.program.into(),
+                    &r.pool_id,
+                    &l.channel,
+                    &r.recipient.into(),
+                    r.recipient_token.map(Address::from).as_ref(),
+                    a.decimals,
+                    &a.memo_hash,
+                )
+            }
+            _ => return Err(bad("not a spend")),
+        };
         Ok((a, a.to_public(self.scope, binding).statements_root()))
     }
 
@@ -382,6 +396,22 @@ impl Job {
         let r = self.route;
         let (app, verifier) = (Address::from(r.program), Address::from(r.verifier));
         let Some(l) = &self.ledger else {
+            if self.spend {
+                // A private spend; a native withdrawal pays the route's recipient.
+                let (args, _) = self.spend()?;
+                let mut ix = ix_spend_pool5_private(
+                    &app,
+                    writer,
+                    &verifier,
+                    stage,
+                    &r.pool_id,
+                    &Address::from(r.recipient),
+                    &args,
+                    None,
+                );
+                ix.data.extend_from_slice(suffix);
+                return Ok(ix);
+            }
             let (args, _) = self.statement()?;
             let mut ix = ix_settle_or_refund_pool5_payword(
                 &app,
@@ -452,6 +482,57 @@ impl Job {
         Ok(job)
     }
 
+    /// Prove a private spend (`98`) of `witness` under the pool's spend binding of `route`: its
+    /// recipient (a native withdrawal of `pub_out`, or any account when `pub_out` is zero) and
+    /// delivery digest. No operator approves it; the proof alone authorizes the spend.
+    pub fn prove_spend(
+        route: Route,
+        witness: &Pool5SpendWitness,
+        tier: SolanaSecurityTier,
+        decimals: u8,
+    ) -> Result<Self, ChainError> {
+        if route.recipient_token.is_some() {
+            return Err(bad("a private spend here pays native SOL only"));
+        }
+        let mut w = witness.clone();
+        w.binding = dreggference_wire::pool5::pool5_spend_binding(
+            &route.program,
+            &route.pool_id,
+            &route.recipient,
+            &[0; 32],
+            decimals,
+            &route.memo_hash,
+        );
+        let (p, proof) = prove_spend_sbf(&w, tier).map_err(|e| bad(&format!("spend proof: {e}")))?;
+        let args = SpendArgs {
+            pool_root: p.pool_root,
+            nf0: p.nf0,
+            nf1: p.nf1,
+            cm_out: p.cm_out,
+            pub_asset: p.pub_asset,
+            pub_out: p.pub_out,
+            memo_hash: route.memo_hash,
+            decimals,
+        };
+        let job = Self {
+            route,
+            scope: p.pool_scope,
+            tier: tier.tag(),
+            args: args.encode_bytes().to_vec(),
+            proof: proof.proof_bytes,
+            ledger: None,
+            spend: true,
+            prefix: None,
+        };
+        job.staged()?;
+        Ok(job)
+    }
+
+    /// The outputs a private spend (`98`) appends, in order.
+    pub fn spent_outputs(&self) -> Result<[[u8; 32]; 3], ChainError> {
+        Ok(self.spend()?.0.cm_out)
+    }
+
     /// Prove the spend that releases a ticket. `route.recipient` (and `recipient_token`,
     /// with the ledger's token program) receive `pub_out`; an onward purchase has
     /// `pub_out = 0`. The job carries no approval yet: see [`Job::approve_release`].
@@ -493,6 +574,7 @@ impl Job {
             args: args.encode_bytes().to_vec(),
             proof: proof.proof_bytes,
             ledger: Some(ledger),
+            spend: false,
             prefix: None,
         };
         job.staged()?;
