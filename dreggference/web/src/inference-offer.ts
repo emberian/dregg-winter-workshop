@@ -73,9 +73,11 @@ function fresh(stamp: unknown, now: number): stamp is number {
 function acceptsTerms(o: VerifiedOffer, s: ServicePins) {
   const common = o.model_sha256 === s.model_sha256 && o.asset === s.asset && o.unit_price === s.unit_price &&
     o.max_ticks === s.max_ticks && o.ticks_per_token === s.ticks_per_token;
+  // A buyer built for admission at inclusion needs a worker that signs it; any other buyer waits
+  // for the safe head whatever the worker allows.
   if ("chain_id" in s)
     return common && o.settlement === "ethereum" && o.chain_id === s.chain_id && o.pool === s.pool &&
-      o.worker === s.worker && o.p12 === s.p12 && (o.early_ticks || undefined) === s.early_ticks;
+      o.worker === s.worker && o.p12 === s.p12 && (s.early_ticks === undefined || o.early_ticks === s.early_ticks);
   return common && o.settlement === "solana-pool5" && o.pool === bytesToHex(POOL_ID);
 }
 

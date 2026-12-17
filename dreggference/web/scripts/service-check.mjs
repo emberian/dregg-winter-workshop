@@ -1,5 +1,8 @@
 // Serve Vite or the built client under the public origin in an isolated
 // browser. Intercept every offer and never open a real account or worker.
+// Ready reports carry DRGOFFR1 offers signed for a fixture operator, and the
+// page's registry reads are answered with that operator's accounts
+// (scripts/offer-fixture.mjs).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
@@ -7,6 +10,9 @@ import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createServer, preview } from "vite";
+import {
+  PAYEE, STRANGER_SEED, fulfillRpc, offerTerms, readyReport, registryReply, rpcUrl, signOffers, siteSolana,
+} from "./offer-fixture.mjs";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
 const [file, dir] = process.argv.slice(2);
@@ -15,8 +21,38 @@ const site = "https://fi-demo.dregg.pro";
 const endpoint = site + "/v1/inference/offer";
 const now = 1_800_000_000;
 const pins = createRequire(import.meta.url)("../src/flows/service-pins.json");
-const valid = { ...pins, available: true, status: "ready", observed_unix_s: now, checked_unix_s: now };
-const closed = (status, observed_unix_s = now) => ({ version: 1, available: false, status, observed_unix_s });
+const solana = siteSolana();
+const rpc = rpcUrl(solana);
+const terms = (at, patch = {}, lifetime = 60) => ({ ...offerTerms(pins, solana.pool_id, at, lifetime), ...patch });
+// Offers the registry accepts on the buyer's terms, offers it accepts on other terms, offers it
+// refuses, and offers outside their freshness window.
+const named = {
+  ready: terms(now),
+  later: terms(now + 90),
+  last: terms(now + 170),
+  price: terms(now, { unit_price: "2" }),
+  hugePrice: terms(now, { unit_price: "4611686018427387904" }),
+  asset: terms(now, { settlement: { pool: solana.pool_id, asset: "ff".repeat(32) } }),
+  pool: terms(now, { settlement: { pool: "ee".repeat(32), asset: pins.asset } }),
+  model: terms(now, { model_sha256: "ee".repeat(32) }),
+  lease: terms(now, { max_ticks: 4 }),
+  groups: terms(now, { ticks_per_token: 2 }),
+  stranger: terms(now, { seed: STRANGER_SEED }),
+  unlisted: terms(now, { endpoints: [{ kind: "session", url: "wss://elsewhere.example/bonsai" }] }),
+  cluster: terms(now, { cluster_genesis: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d" }),
+  expired: terms(now - 120),
+  future: terms(now + 31),
+  old: terms(now - 60, {}, 120),
+  early: terms(now + 1),
+};
+const registry = signOffers(Object.values(named), { solana });
+const offers = Object.fromEntries(Object.keys(named).map((name, i) => [name, registry.offers[i]]));
+// The last signature byte changed.
+offers.resigned = offers.ready.slice(0, -2) + (offers.ready.slice(-2) === "00" ? "01" : "00");
+const valid = readyReport(offers.ready, now);
+// What the native buyer's commands are built from: the payee the verified offer names.
+const accepted = { worker_owner: PAYEE, ticks_per_token: pins.ticks_per_token, unit_price: pins.unit_price };
+const closed = (status, observed_unix_s = now) => ({ version: 2, available: false, status, observed_unix_s });
 // Check the copyable commands the page builds for the native buyer
 // (dreggference-node src/bin/buy-confidential.rs, whose tests parse the
 // same argument shapes) without running any of them.
@@ -69,14 +105,6 @@ function checkCommands(commands, offer, count, customized = false, lease = 1) {
   }
   assert.deepEqual(actions, ["prepare", "buy", "status", "verify", "use-funded", "refund"]);
 }
-for (const [name, length] of [
-  ["worker_owner", 64],
-  ["worker_ed448_pk", 114],
-  ["worker_mldsa44_hash", 64],
-]) {
-  assert.match(pins[name], new RegExp("^[0-9a-f]{" + length + "}$"));
-  assert(!/^0+$/.test(pins[name]));
-}
 let browser, server;
 try {
   if (!offline) {
@@ -125,6 +153,12 @@ try {
         calls++;
         return route.fulfill(fixture);
       }
+      if (!offline && url.href === rpc)
+        return fulfillRpc(route, (method, params) => {
+          const result = registryReply(registry, method, params, { solana });
+          if (result === undefined) errors.push("Unexpected Solana request " + method);
+          return result ?? null;
+        });
       if (wallet && req.method() === "GET" && url.href === site + "/v1/status")
         return route.fulfill({ status: 503, json: { error: "Relay unavailable" } });
       if (!offline && !url.pathname.startsWith("/v1/") && url.origin === site) {
@@ -245,6 +279,8 @@ try {
         [closed("do-not-display"), "Status unavailable"],
         [{ version: 1, available: false }, "Status unavailable"],
         [{ ...valid, status: "busy" }, "Status unavailable"],
+        [{ ...valid, version: 1 }, "Status unavailable"],
+        [{ ...valid, offer: undefined }, "Status unavailable"],
       ]) {
         await refresh({ json });
         assert.equal(await title.innerText(), expected);
@@ -265,10 +301,11 @@ try {
         panel.locator("[data-download]").click(),
       ]);
       assert.equal(download.suggestedFilename(), "dregg-offer.json");
-      const offer = JSON.parse(await readFile(await download.path(), "utf8"));
-      assert.deepEqual(offer, valid);
+      // The download is the report as the operator served it, without fields it did not sign.
+      assert.deepEqual(JSON.parse(await readFile(await download.path(), "utf8")), valid);
+      const offer = accepted;
       const commands = async () =>
-        (await panel.locator("pre").allTextContents()).filter((s) => s.startsWith("scripts/"));
+        (await panel.locator("pre").allTextContents()).filter((s) => s.startsWith("buy-confidential "));
       const readyCalls = calls;
       for (const count of [1, 2, 3, 4, 5, 17, 63, 64]) {
         await tokens.fill(String(count));
@@ -297,7 +334,8 @@ try {
       await tab("purchase");
       await tokens.fill("3");
       await panel.locator("summary").click();
-      assert.ok((await panel.innerText()).includes(valid.worker_ed448_pk));
+      const details = await panel.innerText();
+      assert.ok(details.includes(pins.pool) && details.includes(pins.model_sha256));
       await layout();
       await panel.locator("summary").click();
       const directory = panel.locator("[data-dir]");
@@ -318,41 +356,34 @@ try {
       await layout();
       await tab("purchase");
       assert.equal(calls, readyCalls);
-      for (const patch of [
-        { unit_price: 1 },
-        { unit_price: "2" },
-        { unit_price: "4611686018427387904" },
-        { unit_price: "0" },
-        { unit_price: "2; do-not-display" },
-        { network: "other" },
-        { asset: "ff".repeat(32) },
-        { worker_owner: "00".repeat(32) },
-        { worker_owner: "a1".repeat(32) },
-        { worker_ed448_pk: "a2".repeat(57) },
-        { worker_mldsa44_hash: "a3".repeat(32) },
-        { worker_ed448_pk: "do-not-display" },
-        { worker_mldsa44_hash: "aa" },
-        { pool: "x" },
-        { pool: "11111111111111111111111111111112" },
-        { model_sha256: "do-not-display" },
-        { endpoint: "wss://do-not-display/" },
-        { max_ticks: 4 },
-        { max_ticks: 5 },
-        { ticks_per_token: 3 },
-      ]) {
-        await refresh({ json: { ...valid, ...patch } });
-        assert.equal(await title.innerText(), "Offer mismatch");
+      // Offers the registry accepts, signed on terms this buyer does not pay on.
+      for (const name of ["price", "hugePrice", "asset", "pool", "model", "lease", "groups"]) {
+        await refresh({ json: readyReport(offers[name], now) });
+        assert.equal(await title.innerText(), "Offer mismatch", name);
         assert.equal(await command.textContent(), "");
       }
-      for (const patch of [
-        { observed_unix_s: now + 1 },
-        { observed_unix_s: now - 60 },
-        { observed_unix_s: now - 1 },
-        { checked_unix_s: "do-not-display" },
-        { checked_unix_s: now + 1 },
-        { checked_unix_s: now - 60 },
+      // Offers the registry refuses: another key, an endpoint the operator does not list, another
+      // cluster, outside their validity window, a changed signature, bytes that are no offer.
+      for (const name of ["stranger", "unlisted", "cluster", "expired", "future", "resigned"]) {
+        await refresh({ json: readyReport(offers[name], now) });
+        assert.equal(await title.innerText(), "Offer refused", name);
+        assert.equal(await command.textContent(), "");
+      }
+      for (const bytes of ["do-not-display", offers.ready.slice(0, 200), offers.ready + "00"]) {
+        await refresh({ json: readyReport(bytes, now) });
+        assert.equal(await title.innerText(), "Offer refused");
+        assert.equal(await command.textContent(), "");
+      }
+      // Reports and offers outside the minute this device accepts.
+      for (const json of [
+        readyReport(offers.ready, now + 1),
+        readyReport(offers.ready, now - 60),
+        readyReport(offers.ready, now - 1),
+        { ...valid, observed_unix_s: "do-not-display" },
+        readyReport(offers.early, now),
+        readyReport(offers.old, now),
       ]) {
-        await refresh({ json: { ...valid, ...patch } });
+        await refresh({ json });
         assert.equal(await title.innerText(), "Stale worker report");
         assert.equal(await command.textContent(), "");
       }
@@ -378,7 +409,7 @@ try {
       fixture = { json: closed("settlement_pending", now + 75) };
       await page.clock.fastForward(15000);
       await panel.getByText("Settling previous order").waitFor();
-      fixture = { json: { ...valid, checked_unix_s: now + 90, observed_unix_s: now + 90 } };
+      fixture = { json: readyReport(offers.later, now + 90) };
       await page.clock.fastForward(15000);
       await panel.getByText("Worker available").waitFor();
       await tab("purchase");
@@ -399,17 +430,12 @@ try {
     await page.clock.fastForward(65000);
     assert.equal(calls, previousCalls);
     if (!offline) {
-      // A failed payment-relay status check must not erase worker capacity.
+      // A failed payment-relay status check in the wallet must not erase worker capacity.
       wallet = true;
-      fixture = { json: closed("sponsor_waiting", now + 155) };
       await page.click('.df-nav a[href="#wallet"]');
-      await page.getByText("Waiting for sponsor", { exact: true }).waitFor();
-      await page.click("#tab-ai");
-      fixture = { json: { ...valid, checked_unix_s: now + 170, observed_unix_s: now + 170 } };
+      fixture = { json: readyReport(offers.last, now + 170) };
       await page.clock.fastForward(15000);
-      await page.getByText("4 lamports per token", { exact: true }).waitFor();
-      assert.equal(await page.locator("#ai-lease").innerText(), "1–64 tokens · 4 per lease");
-      await page.click('#panel-ai a[href="#buy"]');
+      await page.click('.df-nav a[href="#buy"]');
       await panel.getByText("Worker available").waitFor();
       const requests = calls;
       fixture = { json: closed("offline", now + 230) };

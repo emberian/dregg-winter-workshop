@@ -7,12 +7,16 @@ import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { createServer } from "vite";
 import { buyerTestOrigin, buyerTestArgs } from "./buyer-test-origin.mjs";
+import { OPERATOR, PAYEE } from "./offer-fixture.mjs";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
 const [, , fixture, model] = process.argv;
 assert(fixture && model, "Pass a suspended native order directory and its registered GGUF.");
 const path = name => resolve(fixture, name);
 const { expected, ...pins } = JSON.parse(readFileSync(path("pins.json")));
+// An order carries the operator its verified offer named, and a recovery file carries it on. The
+// local snapshot was paid outside any registry, so the order names the fixture operator.
+pins.operator = { operator: OPERATOR.operator, worker_owner: PAYEE, endpoint: "wss://fi-demo.dregg.pro/eth/bonsai" };
 const prompt = readFileSync(path("prompt"), "utf8");
 assert.equal(pins.seq, 96);
 assert.equal(pins.max_ticks, 4);
@@ -73,7 +77,7 @@ async function open(page, site, create = false) {
     const { ethDeployment } = await import("/src/buyer/eth-pins.ts");
     const service = { ...ethDeployment.service, network: "ethereum-anvil", chain_id: pins.chain_id,
       pool: pins.escrow, unit_price: String(pins.price_wei), worker_ed448_pk: pins.worker_ed448,
-      worker_mldsa44_hash: pins.mldsa44_pin };
+      worker_mldsa44_hash: pins.mldsa44_pin, ...pins.operator };
     window.service = service;
     const ui = mountBuyer(document.querySelector("#buyer"), document.querySelector("#quantity"), "", service);
     ui.update(1, undefined, "Offline");

@@ -5,7 +5,7 @@ import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { SITE_MODULE, descriptionPath, siteModule } from "./site-deployment.ts";
+import { esbuildSite } from "./site-deployment.ts";
 
 const path = process.argv[2];
 if (!path || (process.argv[3] && !["--finality", "--receipts", "--native"].includes(process.argv[3])))
@@ -75,18 +75,8 @@ const { outputFiles } = await build({
   format: "iife",
   target: "es2022",
   plugins: [
-    {
-      // The deployment the hosted site is built for (VITE_DREGG_NETWORK, default devnet).
-      name: "dregg-site",
-      setup(builder) {
-        builder.onResolve({ filter: /^virtual:dregg-site$/ }, () => ({ path: SITE_MODULE, namespace: "dregg-site" }));
-        builder.onLoad({ filter: /.*/, namespace: "dregg-site" }, async () => ({
-          contents: await siteModule(descriptionPath(".", process.env.VITE_DREGG_NETWORK || "devnet"), "public", "src/flows",
-            async file => readFileSync(file)),
-          loader: "js",
-        }));
-      },
-    },
+    // The deployment the hosted site is built for (VITE_DREGG_NETWORK, default devnet).
+    esbuildSite(process.env.VITE_DREGG_NETWORK || "devnet", async file => readFileSync(file)),
     {
       name: "tab-program",
       setup(builder) {

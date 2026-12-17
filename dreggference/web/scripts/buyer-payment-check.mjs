@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { createServer } from "vite";
 import { hash, simulatePayment } from "./buyer-payment-fixture.mjs";
+import { PAYEE } from "./offer-fixture.mjs";
 
 const server = await createServer({server:{host:"127.0.0.1", port:0, strictPort:false, hmr:false}, optimizeDeps:{noDiscovery:true}});
 const bytes = hex => Buffer.from(hex, "hex");
@@ -11,7 +12,6 @@ const word = n => {const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); ret
 const hex = data => Buffer.from(data).toString("hex");
 try {
   const { POOL_ID, PAYWORD_VK, pda } = await server.ssrLoadModule("/src/buyer/funding-chain.ts");
-  const pins = (await server.ssrLoadModule("/src/flows/service-pins.json")).default;
   for (const count of [1, 2, 3, 4]) {
     const nullifiers = [], competitor = count === 2;
     const {prefix, grant} = await simulatePayment(server, count, {
@@ -27,14 +27,14 @@ try {
     assert.equal(r.unit_price, "1");
     assert.equal(r.expiry_slot, "1012000");
     assert.equal(r.scope, "704a8d9fd26d31b68595ca13470485450f9576e586709dfe8016873750bd6034");
-    assert.equal(r.payee_owner_root, pins.worker_owner);
+    assert.equal(r.payee_owner_root, PAYEE);
     assert.equal(r.pool_id, hex(POOL_ID));
     assert.equal(r.payword_vk, hex(PAYWORD_VK));
     assert.equal(bytes(buyer.ek_1024).length, 1568);
     assert.equal(bytes(buyer.dir_id).length, 32);
     const refund = hash("DRGOWN/v1", bytes(buyer.pk_prf), Buffer.alloc(32));
     assert.equal(r.payer_refund_owner_root, hex(refund));
-    const worker = bytes(pins.worker_owner);
+    const worker = bytes(PAYEE);
     const domain = hash("DRGPWDOM/1", word(ticks), word(1), word(r.expiry_slot), worker, refund);
     let payRoot = seed;
     for (let i = 0; i < ticks; ++i) payRoot = hash("DRGPW12\x01", domain, payRoot);

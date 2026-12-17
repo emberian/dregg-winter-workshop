@@ -1,13 +1,20 @@
 // node scripts/buyer-eth-console-check.mjs WORKER_PORT ANVIL_PORT [MODEL.gguf]
 // Set BUYER_STOP_EARLY=1 to interrupt a paid lease and recover unused ETH.
-// The worker supplies test pins only. Chrome can reach only our loopback
-// origin, with a virtual passkey and Anvil's first unlocked fixture payer.
+// The worker's signed offer supplies the test terms; its offer.json names the
+// site's Solana program and genesis, and the registry reads are answered with
+// accounts that enrol its signer (scripts/offer-fixture.mjs). Chrome can reach
+// only our loopback origin, with a virtual passkey and Anvil's first unlocked
+// fixture payer.
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { createServer } from "vite";
 import { buyerTestOrigin, buyerTestArgs } from "./buyer-test-origin.mjs";
 import { anvilFixture } from "./buyer-eth-fixture.mjs";
-const { chromium } = createRequire(import.meta.url)("playwright");
+import { ethService, fulfillRpc, offerTerms, readyReport, registryReply, rpcUrl, servedOffer, signOffers, siteSolana }
+  from "./offer-fixture.mjs";
+const require = createRequire(import.meta.url);
+const { chromium } = require("playwright");
+const modelPins = require("../src/flows/service-pins.json");
 const site = "https://fi-demo.dregg.pro";
 const [, , rawPort, anvil, model] = process.argv;
 const port = Number(rawPort);
@@ -15,9 +22,17 @@ assert(Number.isInteger(port) && port > 1023 && port < 65536);
 const worker = "http://127.0.0.1:" + port;
 const stop = process.env.BUYER_STOP_EARLY === "1";
 const offer = async () => (await fetch(worker + "/offer", { redirect: "error", signal: AbortSignal.timeout(15000) })).json();
-const service = await offer();
-assert.equal(service.status, "ready");
-for (const key of ["observed_unix_s", "checked_unix_s", "status", "available"]) delete service[key];
+const solana = siteSolana();
+const served = servedOffer(await offer(), solana);
+const service = ethService(served.describe, modelPins);
+// The page dials the endpoint the offer signs; this origin relays it to the worker.
+assert.equal(served.describe.endpoint, "wss://fi-demo.dregg.pro/eth/bonsai", "offer.json session_url");
+// A second, enrolled operator whose offers name another chain: the registry accepts them and
+// the buyer refuses their terms.
+const elsewhere = { ...service, chain_id: service.chain_id + 1 };
+const sessions = ["wss://fi-demo.dregg.pro/eth/bonsai"];
+const other = signOffers([], { solana, sessions });
+const changedOffer = now => readyReport(signOffers([offerTerms(elsewhere, "", now)], { solana, sessions }).offers[0], now);
 const fixture = await anvilFixture(Number(anvil), service);
 const { cert, key, pin } = buyerTestOrigin();
 const server = await createServer({
@@ -51,13 +66,15 @@ try {
     const req = route.request();
     const url = new URL(req.url());
     if (req.postData()?.includes(prompt) || decodeURIComponent(url.href).includes(prompt)) failures.push("Prompt leaked");
-    if (url.href === site + "/v1/eth/inference/offer") {
-      const data = await offer();
-      if (changed) data.chain_id++;
-      return route.fulfill({ json: data });
-    }
+    if (url.href === site + "/v1/eth/inference/offer")
+      return route.fulfill({ json: changed ? changedOffer(Math.floor(Date.now() / 1000)) : await offer() });
+    if (url.href === rpcUrl(solana)) return fulfillRpc(route, (method, params) => {
+      const result = registryReply([served, other], method, params, { solana });
+      if (result === undefined) failures.push("Unexpected Solana request " + method);
+      return result ?? null;
+    });
     if (url.href === site + "/v1/inference/offer") return route.fulfill({ json: {
-      version: 1, status: "busy", available: false, observed_unix_s: Math.floor(Date.now() / 1000),
+      version: 2, status: "busy", available: false, observed_unix_s: Math.floor(Date.now() / 1000),
     } });
     if (url.origin === site && req.method() === "GET" && !url.pathname.startsWith("/v1/")) return route.continue();
     failures.push("Unexpected " + req.method() + " " + url.origin + url.pathname);

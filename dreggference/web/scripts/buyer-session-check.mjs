@@ -9,8 +9,11 @@
 // reply at the transport and retrieve a signed copy from the local operator.
 // Optional BUYER_WAIT_SLOT_FILE lets a private workshop run prepare on CPU,
 // then wait for its GPU reservation before funding or opening any socket.
-// The test accepts only an alternate identity on loopback. Chrome routes
-// the pinned site to a disposable local TLS server. No real transactions.
+// The worker's offer.json names the site's Solana program and genesis, its
+// session_url the pinned site's /bonsai (or /eth/bonsai) path, and the page's
+// registry reads are answered with accounts that enrol the worker's signer
+// (scripts/offer-fixture.mjs). Chrome routes the pinned site to a disposable
+// local TLS server. No real transactions.
 import assert from "node:assert/strict";
 import { buyerTestOrigin, buyerTestArgs } from "./buyer-test-origin.mjs";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -25,6 +28,8 @@ import { build } from "esbuild";
 import { createServer as vite } from "vite";
 import { anvilFixture } from "./buyer-eth-fixture.mjs";
 import { simulatePayment } from "./buyer-payment-fixture.mjs";
+import { ethService, routeRegistry, servedOffer, siteSolana } from "./offer-fixture.mjs";
+import { esbuildSite } from "./site-deployment.ts";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
@@ -47,21 +52,14 @@ async function offer() {
   return response.json();
 }
 
-const alt = { ...pins };
-const status = await offer();
-assert.equal(status.status, "ready");
+const solana = siteSolana();
+const served = servedOffer(await offer(), solana);
 const ethereum = !!process.env.BUYER_ANVIL_PORT;
-const service = { ...status };
-for (const name of ["observed_unix_s", "checked_unix_s", "status", "available"]) delete service[name];
+const service = ethereum ? ethService(served.describe, pins) : pins;
 const anvil = ethereum ? await anvilFixture(Number(process.env.BUYER_ANVIL_PORT), service) : undefined;
 const path = ethereum ? "/eth/bonsai" : "/bonsai";
 const sockets = [path + "/control", path + "/compute"];
-for (const field of ["worker_owner", "worker_ed448_pk", "worker_mldsa44_hash"]) {
-  if (ethereum && field === "worker_owner") continue;
-  assert.notEqual(status[field], pins[field]);
-  assert.equal(status[field].length, pins[field].length);
-  alt[field] = status[field];
-}
+assert.equal(served.describe.endpoint, origin.replace("https:", "wss:") + path, "offer.json session_url");
 
 const bundles = { bundle: true, write: false, format: "esm", platform: "browser", target: "es2022" };
 const main = await build({
@@ -83,9 +81,8 @@ const main = await build({
     setup(builder) {
       if (anvil) builder.onLoad({ filter: /eth-service-pins\.json$/ },
         () => ({ contents: JSON.stringify(anvil.deployment), loader: "json" }));
-      builder.onLoad({ filter: /\/service-pins\.json$/ }, () => ({ contents: JSON.stringify(alt), loader: "json" }));
     },
-  }],
+  }, esbuildSite(process.env.VITE_DREGG_NETWORK || "devnet", async file => readFileSync(file))],
 });
 const worker = await build({ ...bundles, entryPoints: ["src/buyer/runtime.worker.ts"] });
 const webgpu = process.env.BUYER_WEBGPU === "1";
@@ -95,6 +92,8 @@ const routes = {
   "/runtime.worker.ts": ["application/javascript", worker.outputFiles[0].text],
   "/confidential-buyer.json": ["application/json", readFileSync("public/confidential-buyer.json")],
   "/confidential-buyer.wasm": ["application/wasm", readFileSync("public/confidential-buyer.wasm")],
+  // The vault module checks the worker's signed offer against the registry.
+  "/dreggfi_vault.wasm": ["application/wasm", readFileSync("public/dreggfi_vault.wasm")],
 };
 if (webgpu) {
   const gpu = await build({ ...bundles, entryPoints: ["buyer-wasm/gpu/worker.js"], loader: { ".wgsl": "text" } });
@@ -128,12 +127,12 @@ tls.on("upgrade", (req, socket, head) => {
 });
 
 const server = await vite({ server: { host: "127.0.0.1", hmr: false }, optimizeDeps: { noDiscovery: true } });
-(await server.ssrLoadModule("/src/flows/service-pins.json")).default.worker_owner = alt.worker_owner;
 await new Promise(resolve => tls.listen(0, "127.0.0.1", resolve));
 let browser;
 try {
   browser = await chromium.launch({ channel: "chrome", args: buyerTestArgs(pin, tls.address().port) });
   const page = await browser.newPage();
+  await routeRegistry(page, served, method => { throw Error("Unexpected Solana request " + method); }, solana);
   if (process.env.BUYER_WAIT_SLOT_FILE) {
     assert(!webgpu, "CPU preparation only before acquiring a GPU slot");
     await page.exposeFunction("__slot", async () => {
@@ -148,10 +147,13 @@ try {
   page.on("console", m => console.log((Date.now() - start) / 1000, m.text()));
   page.on("pageerror", e => console.error(e.message));
   let funded = 0;
-  await page.exposeFunction("reserve", async (offset, count) => {
+  await page.exposeFunction("reserve", async (offset, count, payee) => {
     assert.equal(offset, funded);
+    // Funding pays the owner root the worker's verified offer names.
+    assert.equal(payee, served.describe.worker_owner);
     assert.equal(count, Math.min(4, tokens - offset));
     const { grant, prefix, signature } = await simulatePayment(server, count, {
+      payee,
       onBank(data) {
         if (bank) writeFileSync(bank + (offset ? "." + offset : ""), JSON.stringify(data), { mode: 0o600, flag: "wx" });
       },
@@ -210,8 +212,8 @@ try {
       await session.buy({
         storage, runtime, prompt, tokens, signal: stop.signal,
         ...(unit ? { maxWei: BigInt(unit) * BigInt(tokens * 4), payer: await connectEth() } : {
-        maxLamports: tokens * 4, fund: async ({ offset, count }) => {
-          const { grant, prefix, signature } = await reserve(offset, count);
+        maxLamports: tokens * 4, fund: async ({ offset, count, payee }) => {
+          const { grant, prefix, signature } = await reserve(offset, count, payee);
           return { grant: Uint8Array.from(grant), prefix: Uint8Array.from(prefix), signature };
         } }),
         onProgress(order) {
