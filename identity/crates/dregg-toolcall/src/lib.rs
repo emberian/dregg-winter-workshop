@@ -28,6 +28,7 @@
 mod capability;
 mod record;
 mod request;
+pub mod shapes;
 mod wire;
 
 pub use capability::{Capability, HeaderValue, HoleView, Piece, ResponseForm, methods, method_bit};
