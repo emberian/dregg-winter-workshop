@@ -245,6 +245,42 @@ def cellFun (sg : ProgSig) (L : Layout) (pre : List Pre) (k : Nat) (p : BushelPr
         (.letVal (tmpP 0) (.arg (.litU64 0))
           (fillCells sg L k (sg.ncells - k) (trProg sg L p (sg.nargs + sg.ncells + 1)))))
 
+/-! ## The accounts of a cell
+
+An instruction on a cell names two accounts. Account `0` is the cell's authority: it signs, and
+its data is empty. Account `1` is the cell: its data is a 32-byte header, the authority's key,
+then the `ncells` words of the class (the state words, then the result words), little-endian.
+The instruction data is the `nargs` words of the call. The offsets below are those of the
+runtime's serialization of such an instruction (an account's 88 bytes of fields precede its
+data, and 10240 spare bytes and the 8-byte rent epoch follow it). -/
+
+/-- Byte offset of the cell account's data in the serialized input. -/
+def cellDataOff : Nat := 10432
+
+/-- Bytes of a cell account's data: the header and the words. -/
+def cellDataLen (sg : ProgSig) : Nat := 32 + 8 * sg.ncells
+
+/-- Byte offset of the instruction data's length; the data follows it. -/
+def ixLenOff (sg : ProgSig) : Nat := cellDataOff + cellDataLen sg + 10240 + 8
+
+/-- The layout of a cell's program: cells after the header, arguments in the instruction data,
+    scratch at the start of the stack region. -/
+def cellLayout (sg : ProgSig) : Layout := ⟨ixLenOff sg + 8, cellDataOff + 32, 0x200000000⟩
+
+/-- The checks of a cell's program, each with its own code: two accounts; account `0` signed and
+    has no data; account `1` is not a duplicate of it and has the data length of the class; the
+    instruction data is `nargs` words; account `0`'s key is the cell's header. -/
+def cellPre (sg : ProgSig) : List Pre :=
+  [.is .b8 0 2 2, .is .b1 9 1 3, .is .b8 88 0 4, .is .b1 10344 0xff 5,
+   .is .b8 10424 (UInt64.ofNat (cellDataLen sg)) 6,
+   .is .b8 (ixLenOff sg) (UInt64.ofNat (8 * sg.nargs)) 7,
+   .same 16 cellDataOff 8, .same 24 (cellDataOff + 8) 8, .same 32 (cellDataOff + 16) 8,
+   .same 40 (cellDataOff + 24) 8]
+
+/-- **The Solana program of a cell class's operation table.** -/
+def cellProgram (sg : ProgSig) (k : Nat) (p : BushelProg) : LcnfFun :=
+  cellFun sg (cellLayout sg) (cellPre sg) k p
+
 /-! ## What the translation needs of memory -/
 
 /-- The address of slot `i` when the serialized input is at `inp`. The accept flag has none. -/
