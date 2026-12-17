@@ -15,10 +15,11 @@ calls that build that word's tree.
 * The sponge over any permutation as its calls (`inAt`, `spongeCalls`): `spongeWith_eq`, the
   digest is the last call's output; `chainBack_inAt`, the chain of calls ending at a call is
   walked back to the padded blocks when no two calls in the log have the same output capacity.
-* The tree of a stage-`0` word `sym` (`nodeD`, `treeRoot`, its calls `treeCalls`), and
-  **`extract0_treeRoot`**: if the log holds `treeCalls` and no two of its calls share the first
-  48 output bytes or the output capacity, `extract0 r log (treeRoot r sym) i = sym i` at every
-  position `i < 2^d0`. `extract0_codeword0` is this at the codeword `pcs::commit` writes.
+* The tree of a stage-`0` word `sym` at digest width `db` (`nodeD`, `treeRoot`, its calls
+  `treeCalls`), and **`extract0_treeRoot`**: at every width `db ≤ 48`, if the log holds `treeCalls`
+  and no two of its calls share the first `db` output bytes or the output capacity,
+  `extract0 db r log (treeRoot db r sym) i = sym i` at every position `i < 2^d0`.
+  `extract0_codeword0` is this at the codeword `pcs::commit` writes.
 
 The two hypotheses on the log are the collision event `OpeningFs`'s collision term charges.
 -/
@@ -350,16 +351,18 @@ theorem absorbWith_from (p : KeccakState → KeccakState) (m : List UInt8) : ∀
     rw [show 136 * j + 136 = 136 * (j + 1) by omega]
     exact absorbWith_from p m n (j + 1) (by omega)
 
-/-- **The sponge's digest is its last call's output.** -/
-theorem spongeWith_eq (p : KeccakState → KeccakState) (m : List UInt8) (d : UInt8) :
-    spongeWith p m d 48 = (output (p (inAt p m d (m.length / 136)))).take 48 := by
+/-- **The sponge's digest is its last call's output**, at every output length up to the rate. -/
+theorem spongeWith_eq (p : KeccakState → KeccakState) (m : List UInt8) (d : UInt8) (n : Nat)
+    (hn : n ≤ 136) :
+    spongeWith p m d n = (output (p (inAt p m d (m.length / 136)))).take n := by
   have h := absorbWith_from p m (m.length / 136) 0 (by omega)
   simp only [Nat.mul_zero, List.drop_zero] at h
   unfold spongeWith
   rw [show (stAt p m 0) = {} from rfl] at h
   rw [h]
   simp only
-  rw [squeezeWith_bytes _ _ _ _ (by decide), output_eq, ← List.map_take, List.take_range]
+  rw [squeezeWith_bytes _ _ _ _ (by rw [Nat.zero_add]; exact hn), output_eq, ← List.map_take,
+    List.take_range, Nat.min_eq_left hn]
   unfold inAt
   simp only [Nat.lt_irrefl, ↓reduceIte, Nat.zero_add]
   rfl
@@ -529,9 +532,10 @@ theorem leafPad_eq (rem : Nat) : leafPad rem = padBytes 0x1A rem := by
 def nodeIn (tree lvl idx : Nat) (a b : Bytes) : KeccakState :=
   finalIn {} (a ++ b ++ le64 tree ++ le64 lvl ++ le64 idx) 0x1B
 
-theorem length_nodeMsg (tree lvl idx : Nat) (a b : Bytes) (ha : a.length = 48) (hb : b.length = 48) :
-    (a ++ b ++ le64 tree ++ le64 lvl ++ le64 idx).length = 120 := by
+theorem length_nodeMsg (db tree lvl idx : Nat) (a b : Bytes) (ha : a.length = db) (hb : b.length = db) :
+    (a ++ b ++ le64 tree ++ le64 lvl ++ le64 idx).length = 2 * db + 24 := by
   simp [ha, hb, length_le64]
+  omega
 
 theorem inAt_short (p : KeccakState → KeccakState) (m : List UInt8) (d : UInt8) (h : m.length < 136) :
     inAt p m d (m.length / 136) = finalIn {} m d := by
@@ -539,28 +543,35 @@ theorem inAt_short (p : KeccakState → KeccakState) (m : List UInt8) (d : UInt8
   rw [Nat.div_eq_of_lt h]
   simp [stAt]
 
-theorem hashNode_eq [H : Permutation] (tree lvl idx : Nat) (a b : Bytes) (ha : a.length = 48)
-    (hb : b.length = 48) :
-    hashNode tree lvl idx a b = (output (H.perm (nodeIn tree lvl idx a b))).take 48 := by
+/-- A node of two `db`-byte children, `db ≤ 48`, is one permutation call: its digest is the first
+`db` output bytes. -/
+theorem hashNode_eq [H : Permutation] (db tree lvl idx : Nat) (hdb : db ≤ 48) (a b : Bytes)
+    (ha : a.length = db) (hb : b.length = db) :
+    hashNode db tree lvl idx a b = (output (H.perm (nodeIn tree lvl idx a b))).take db := by
   unfold hashNode
-  rw [H.sponge_eq, spongeWith_eq, inAt_short _ _ _ (by rw [length_nodeMsg _ _ _ _ _ ha hb]; decide)]
+  rw [H.sponge_eq, spongeWith_eq _ _ _ _ (by omega),
+    inAt_short _ _ _ (by rw [length_nodeMsg _ _ _ _ _ _ ha hb]; omega)]
   rfl
 
-theorem output_nodeIn (tree lvl idx : Nat) (a b : Bytes) (ha : a.length = 48) (hb : b.length = 48) :
-    output (nodeIn tree lvl idx a b) = a ++ b ++ nodeTail tree lvl idx := by
-  have hl := length_nodeMsg tree lvl idx a b ha hb
+theorem output_nodeIn (db tree lvl idx : Nat) (hdb : db ≤ 48) (a b : Bytes) (ha : a.length = db)
+    (hb : b.length = db) :
+    output (nodeIn tree lvl idx a b) = a ++ b ++ nodeTail db tree lvl idx := by
+  have hl := length_nodeMsg db tree lvl idx a b ha hb
   unfold nodeIn
   rw [output_finalIn _ _ _ (by omega), output_empty, hl]
-  have hpad : padBytes 0x1B 120 = [0x1B] ++ List.replicate 14 0 ++ [0x80] := rfl
-  have hfull : (a ++ b ++ le64 tree ++ le64 lvl ++ le64 idx ++ padBytes 0x1B 120).length = 136 := by
-    rw [List.length_append, hl, hpad]; rfl
+  have hpad : padBytes 0x1B (2 * db + 24) = [0x1B] ++ List.replicate (110 - 2 * db) 0 ++ [0x80] := by
+    unfold padBytes
+    rw [if_neg (by omega), show 134 - (2 * db + 24) = 110 - 2 * db by omega]
+  have hfull : (a ++ b ++ le64 tree ++ le64 lvl ++ le64 idx ++ padBytes 0x1B (2 * db + 24)).length = 136 := by
+    rw [List.length_append, hl, hpad]; simp; omega
   rw [← hfull, zipWith_zero_xor, hpad]
   simp [nodeTail, List.append_assoc]
 
-theorem capacity_nodeIn (tree lvl idx : Nat) (a b : Bytes) (ha : a.length = 48) (hb : b.length = 48) :
+theorem capacity_nodeIn (db tree lvl idx : Nat) (hdb : db ≤ 48) (a b : Bytes) (ha : a.length = db)
+    (hb : b.length = db) :
     capacity (nodeIn tree lvl idx a b) = zeroCapacity := by
   unfold nodeIn
-  rw [capacity_finalIn _ _ _ (by rw [length_nodeMsg _ _ _ _ _ ha hb]; decide), capacity_empty]
+  rw [capacity_finalIn _ _ _ (by rw [length_nodeMsg _ _ _ _ _ _ ha hb]; omega), capacity_empty]
 
 theorem shiftRight_succ_eq (q lvl : Nat) : q >>> lvl = 2 * (q >>> (lvl + 1)) + (q >>> lvl) % 2 := by
   rw [Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow, Nat.pow_succ, ← Nat.div_div_eq_div_mul]
@@ -570,7 +581,7 @@ theorem shiftRight_succ_eq (q lvl : Nat) : q >>> lvl = 2 * (q >>> (lvl + 1)) + (
 
 section Tree
 
-variable [H : Permutation] (r : Row) (sym : Nat → GF2_64)
+variable [H : Permutation] (db : Nat) (r : Row) (sym : Nat → GF2_64)
 
 /-- Stage-`0` fiber `q` of the word `sym`. -/
 def fiber (q : Nat) : List GF2_64 := (List.range (fiberWidth r)).map fun j => sym (q * fiberWidth r + j)
@@ -578,32 +589,34 @@ def fiber (q : Nat) : List GF2_64 := (List.range (fiberWidth r)).map fun j => sy
 /-- The message leaf `q` hashes: the fiber's words and the leaf address. -/
 def leafMsg (q : Nat) : Bytes := (fiber r sym q).flatMap gfBytes ++ leafAddr 0 q
 
-/-- The digest of the node at height `h` and index `idx` of the stage-`0` tree of `sym`. -/
+/-- The `db`-byte digest of the node at height `h` and index `idx` of the stage-`0` tree of `sym`. -/
 def nodeD : Nat → Nat → Bytes
-  | 0, q => hashLeafGf 0 q (fiber r sym q)
-  | h + 1, idx => hashNode 0 (h + 1) idx (nodeD h (2 * idx)) (nodeD h (2 * idx + 1))
+  | 0, q => hashLeafGf db 0 q (fiber r sym q)
+  | h + 1, idx => hashNode db 0 (h + 1) idx (nodeD h (2 * idx)) (nodeD h (2 * idx + 1))
 
 /-- The permutation calls that compute `nodeD h idx`: a leaf's sponge calls, a node's one call. -/
 def nodeCalls : Nat → Nat → List (KeccakState × KeccakState)
   | 0, q => spongeCalls H.perm (leafMsg r sym q) 0x1A
   | h + 1, idx =>
-    (nodeIn 0 (h + 1) idx (nodeD r sym h (2 * idx)) (nodeD r sym h (2 * idx + 1)),
-      H.perm (nodeIn 0 (h + 1) idx (nodeD r sym h (2 * idx)) (nodeD r sym h (2 * idx + 1)))) ::
+    (nodeIn 0 (h + 1) idx (nodeD db r sym h (2 * idx)) (nodeD db r sym h (2 * idx + 1)),
+      H.perm (nodeIn 0 (h + 1) idx (nodeD db r sym h (2 * idx)) (nodeD db r sym h (2 * idx + 1)))) ::
       (nodeCalls h (2 * idx) ++ nodeCalls h (2 * idx + 1))
 
 /-- **The root of the stage-`0` tree of `sym`** (`tree_of_gf64_fibers` at stage `0`). -/
-def treeRoot : Bytes := nodeD r sym (d0 r - r.folds.headD 0) 0
+def treeRoot : Bytes := nodeD db r sym (d0 r - r.folds.headD 0) 0
 
 /-- **The calls that build the stage-`0` tree of `sym`.** -/
-def treeCalls : List (KeccakState × KeccakState) := nodeCalls r sym (d0 r - r.folds.headD 0) 0
+def treeCalls : List (KeccakState × KeccakState) := nodeCalls db r sym (d0 r - r.folds.headD 0) 0
 
-theorem length_nodeD : ∀ h idx, (nodeD r sym h idx).length = 48
+theorem length_nodeD (hdb : db ≤ 48) : ∀ h idx, (nodeD db r sym h idx).length = db
   | 0, q => by
-    show (H.sponge _ 0x1A 48).length = 48
-    rw [H.sponge_eq, spongeWith_eq, List.length_take, length_output]; rfl
+    show (H.sponge _ 0x1A db).length = db
+    rw [H.sponge_eq, spongeWith_eq _ _ _ _ (by omega), List.length_take, length_output]; omega
   | h + 1, idx => by
-    show (hashNode _ _ _ _ _).length = 48
-    rw [hashNode_eq _ _ _ _ _ (length_nodeD h _) (length_nodeD h _), List.length_take, length_output]; rfl
+    show (hashNode _ _ _ _ _ _).length = db
+    rw [hashNode_eq _ _ _ _ hdb _ _ (length_nodeD hdb h _) (length_nodeD hdb h _), List.length_take,
+      length_output]
+    omega
 
 omit H in
 theorem length_leafMsg (q : Nat) : (leafMsg r sym q).length = 8 * fiberWidth r + 8 := by
@@ -611,20 +624,20 @@ theorem length_leafMsg (q : Nat) : (leafMsg r sym q).length = 8 * fiberWidth r +
   simp [fiber, leafAddr, length_le64]
 
 /-- **A leaf's payload is read back from the log.** -/
-theorem leafPayload_eq (log : Log) (q : Nat) (hin : ∀ c ∈ nodeCalls r sym 0 q, c ∈ log)
-    (hdig : ∀ e ∈ log, ∀ e' ∈ log, (output e.2).take 48 = (output e'.2).take 48 → e = e')
+theorem leafPayload_eq (hdb : db ≤ 48) (log : Log) (q : Nat) (hin : ∀ c ∈ nodeCalls db r sym 0 q, c ∈ log)
+    (hdig : ∀ e ∈ log, ∀ e' ∈ log, (output e.2).take db = (output e'.2).take db → e = e')
     (hcap : ∀ e ∈ log, ∀ e' ∈ log, capacity e.2 = capacity e'.2 → e = e') :
-    leafPayload r log q (nodeD r sym 0 q) = some (fiber r sym q) := by
+    leafPayload db r log q (nodeD db r sym 0 q) = some (fiber r sym q) := by
   have hlen : (leafMsg r sym q).length = 8 * fiberWidth r + 8 := length_leafMsg r sym q
-  have hdigEq : nodeD r sym 0 q =
-      (output (H.perm (inAt H.perm (leafMsg r sym q) 0x1A ((leafMsg r sym q).length / 136)))).take 48 := by
-    show H.sponge _ 0x1A 48 = _
-    rw [H.sponge_eq, spongeWith_eq]
+  have hdigEq : nodeD db r sym 0 q =
+      (output (H.perm (inAt H.perm (leafMsg r sym q) 0x1A ((leafMsg r sym q).length / 136)))).take db := by
+    show H.sponge _ 0x1A db = _
+    rw [H.sponge_eq, spongeWith_eq _ _ _ _ (by omega)]
     rfl
   have hmem : (inAt H.perm (leafMsg r sym q) 0x1A ((leafMsg r sym q).length / 136),
       H.perm (inAt H.perm (leafMsg r sym q) 0x1A ((leafMsg r sym q).length / 136))) ∈ log :=
     hin _ (List.mem_map.mpr ⟨_, List.mem_range.mpr (Nat.lt_succ_self _), rfl⟩)
-  have hfind : log.find? (fun e => (output e.2).take 48 == nodeD r sym 0 q) =
+  have hfind : log.find? (fun e => (output e.2).take db == nodeD db r sym 0 q) =
       some (inAt H.perm (leafMsg r sym q) 0x1A ((leafMsg r sym q).length / 136),
         H.perm (inAt H.perm (leafMsg r sym q) 0x1A ((leafMsg r sym q).length / 136))) :=
     find?_of_unique _ _ log hmem (by rw [hdigEq]; simp)
@@ -649,33 +662,33 @@ theorem leafPayload_eq (log : Log) (q : Nat) (hin : ∀ c ∈ nodeCalls r sym 0 
   simp only [beq_self_eq_true, Bool.and_self, ↓reduceIte, chunks_gfBytes, hdec]
 
 /-- **The descent from a node reaches the leaf**, when the log holds the subtree's calls and no
-two of its calls share the first 48 output bytes. -/
-theorem descend_nodeD (log : Log)
-    (hdig : ∀ e ∈ log, ∀ e' ∈ log, (output e.2).take 48 = (output e'.2).take 48 → e = e') :
-    ∀ (lvl idx q : Nat), (∀ c ∈ nodeCalls r sym lvl idx, c ∈ log) → q >>> lvl = idx →
-      descend log 0 q lvl idx (nodeD r sym lvl idx) = some (nodeD r sym 0 q)
+two of its calls share the first `db` output bytes. -/
+theorem descend_nodeD (hdb : db ≤ 48) (log : Log)
+    (hdig : ∀ e ∈ log, ∀ e' ∈ log, (output e.2).take db = (output e'.2).take db → e = e') :
+    ∀ (lvl idx q : Nat), (∀ c ∈ nodeCalls db r sym lvl idx, c ∈ log) → q >>> lvl = idx →
+      descend db log 0 q lvl idx (nodeD db r sym lvl idx) = some (nodeD db r sym 0 q)
   | 0, idx, q, _, h => by
     simp only [Nat.shiftRight_zero] at h
     subst h; rfl
   | lvl + 1, idx, q, hin, h => by
-    have hl := length_nodeD r sym lvl (2 * idx)
-    have hr := length_nodeD r sym lvl (2 * idx + 1)
-    obtain ⟨x, hx⟩ : ∃ x, nodeIn 0 (lvl + 1) idx (nodeD r sym lvl (2 * idx))
-        (nodeD r sym lvl (2 * idx + 1)) = x := ⟨_, rfl⟩
-    have hox : output x = nodeD r sym lvl (2 * idx) ++ nodeD r sym lvl (2 * idx + 1) ++
-        nodeTail 0 (lvl + 1) idx := hx ▸ output_nodeIn _ _ _ _ _ hl hr
-    have hcx : capacity x = zeroCapacity := hx ▸ capacity_nodeIn _ _ _ _ _ hl hr
+    have hl := length_nodeD db r sym hdb lvl (2 * idx)
+    have hr := length_nodeD db r sym hdb lvl (2 * idx + 1)
+    obtain ⟨x, hx⟩ : ∃ x, nodeIn 0 (lvl + 1) idx (nodeD db r sym lvl (2 * idx))
+        (nodeD db r sym lvl (2 * idx + 1)) = x := ⟨_, rfl⟩
+    have hox : output x = nodeD db r sym lvl (2 * idx) ++ nodeD db r sym lvl (2 * idx + 1) ++
+        nodeTail db 0 (lvl + 1) idx := hx ▸ output_nodeIn _ _ _ _ hdb _ _ hl hr
+    have hcx : capacity x = zeroCapacity := hx ▸ capacity_nodeIn _ _ _ _ hdb _ _ hl hr
     have hmem : (x, H.perm x) ∈ log := hx ▸ hin _ List.mem_cons_self
-    have hdg : nodeD r sym (lvl + 1) idx = (output (H.perm x)).take 48 :=
-      hx ▸ hashNode_eq _ _ _ _ _ hl hr
-    have hfind : findNode log (nodeD r sym (lvl + 1) idx) 0 (lvl + 1) idx =
-        some (nodeD r sym lvl (2 * idx), nodeD r sym lvl (2 * idx + 1)) := by
+    have hdg : nodeD db r sym (lvl + 1) idx = (output (H.perm x)).take db :=
+      hx ▸ hashNode_eq _ _ _ _ hdb _ _ hl hr
+    have hfind : findNode db log (nodeD db r sym (lvl + 1) idx) 0 (lvl + 1) idx =
+        some (nodeD db r sym lvl (2 * idx), nodeD db r sym lvl (2 * idx + 1)) := by
       unfold findNode
       refine findSome?_of_unique _ (x, H.perm x) _ log hmem ?_ fun e' he' hs => ?_
       · simp only
         rw [hox, hcx, ← hdg]
-        have hab : (nodeD r sym lvl (2 * idx) ++ nodeD r sym lvl (2 * idx + 1)).length = 96 := by
-          simp [hl, hr]
+        have hab : (nodeD db r sym lvl (2 * idx) ++ nodeD db r sym lvl (2 * idx + 1)).length = 2 * db := by
+          simp [hl, hr]; omega
         rw [List.drop_left' hab, List.append_assoc, List.take_left' hl, List.drop_left' hl,
           List.take_left' hr]
         simp
@@ -687,9 +700,9 @@ theorem descend_nodeD (log : Log)
         split
         · rename_i hc; simp only [Bool.and_eq_true, beq_iff_eq] at hc; intro; exact hc.1.1
         · simp
-    have hinL : ∀ c ∈ nodeCalls r sym lvl (2 * idx), c ∈ log := fun c hc =>
+    have hinL : ∀ c ∈ nodeCalls db r sym lvl (2 * idx), c ∈ log := fun c hc =>
       hin c (List.mem_cons_of_mem _ (List.mem_append_left _ hc))
-    have hinR : ∀ c ∈ nodeCalls r sym lvl (2 * idx + 1), c ∈ log := fun c hc =>
+    have hinR : ∀ c ∈ nodeCalls db r sym lvl (2 * idx + 1), c ∈ log := fun c hc =>
       hin c (List.mem_cons_of_mem _ (List.mem_append_right _ hc))
     have hq := shiftRight_succ_eq q lvl
     rw [h] at hq
@@ -698,12 +711,12 @@ theorem descend_nodeD (log : Log)
     simp only
     by_cases hb : (q >>> lvl) % 2 = 0
     · simp only [hb, beq_self_eq_true, ↓reduceIte]
-      exact descend_nodeD log hdig lvl (2 * idx) q hinL (by omega)
+      exact descend_nodeD hdb log hdig lvl (2 * idx) q hinL (by omega)
     · simp only [show ((q >>> lvl) % 2 == 0) = false by simpa using hb, Bool.false_eq_true, ↓reduceIte]
-      exact descend_nodeD log hdig lvl (2 * idx + 1) q hinR (by omega)
+      exact descend_nodeD hdb log hdig lvl (2 * idx + 1) q hinR (by omega)
 
 theorem nodeCalls_leaf_sub : ∀ (lvl idx q : Nat), q >>> lvl = idx →
-    ∀ c ∈ nodeCalls r sym 0 q, c ∈ nodeCalls r sym lvl idx
+    ∀ c ∈ nodeCalls db r sym 0 q, c ∈ nodeCalls db r sym lvl idx
   | 0, idx, q, h, c, hc => by simp only [Nat.shiftRight_zero] at h; subst h; exact hc
   | lvl + 1, idx, q, h, c, hc => by
     have hq := shiftRight_succ_eq q lvl
@@ -714,15 +727,15 @@ theorem nodeCalls_leaf_sub : ∀ (lvl idx q : Nat), q >>> lvl = idx →
     · exact List.mem_append_left _ (nodeCalls_leaf_sub lvl (2 * idx) q (by omega) c hc)
     · exact List.mem_append_right _ (nodeCalls_leaf_sub lvl (2 * idx + 1) q (by omega) c hc)
 
-/-- **The honest extraction.** If a log of permutation calls holds the calls that build the
-stage-`0` tree of the word `sym` (`treeCalls`) and no two of its calls have the same first 48
-output bytes or the same output capacity, `extract0` reads `sym` off the log under the tree's
-root, at every position of the code. -/
-theorem extract0_treeRoot (log : Log) (hin : ∀ c ∈ treeCalls r sym, c ∈ log)
-    (hdig : ∀ e ∈ log, ∀ e' ∈ log, (output e.2).take 48 = (output e'.2).take 48 → e = e')
+/-- **The honest extraction.** At every digest width `db ≤ 48`: if a log of permutation calls
+holds the calls that build the stage-`0` tree of the word `sym` (`treeCalls`) and no two of its
+calls have the same first `db` output bytes or the same output capacity, `extract0` reads `sym`
+off the log under the tree's root, at every position of the code. -/
+theorem extract0_treeRoot (hdb : db ≤ 48) (log : Log) (hin : ∀ c ∈ treeCalls db r sym, c ∈ log)
+    (hdig : ∀ e ∈ log, ∀ e' ∈ log, (output e.2).take db = (output e'.2).take db → e = e')
     (hcap : ∀ e ∈ log, ∀ e' ∈ log, capacity e.2 = capacity e'.2 → e = e')
     (hf : r.folds.headD 0 ≤ d0 r) (i : Nat) (hi : i < 2 ^ d0 r) :
-    extract0 r log (treeRoot r sym) i = sym i := by
+    extract0 db r log (treeRoot db r sym) i = sym i := by
   have hW : 0 < fiberWidth r := Nat.two_pow_pos _
   let q := i / fiberWidth r
   have hq : q >>> (d0 r - r.folds.headD 0) = 0 := by
@@ -731,14 +744,14 @@ theorem extract0_treeRoot (log : Log) (hin : ∀ c ∈ treeCalls r sym, c ∈ lo
     show i / 2 ^ r.folds.headD 0 < _
     rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _), ← Nat.pow_add, Nat.sub_add_cancel hf]
     exact hi
-  have hleaf : ∀ c ∈ nodeCalls r sym 0 q, c ∈ log := fun c hc =>
-    hin c (nodeCalls_leaf_sub r sym _ 0 q hq c hc)
+  have hleaf : ∀ c ∈ nodeCalls db r sym 0 q, c ∈ log := fun c hc =>
+    hin c (nodeCalls_leaf_sub db r sym _ 0 q hq c hc)
   unfold extract0
   simp only
-  rw [show treeRoot r sym = nodeD r sym (d0 r - r.folds.headD 0) 0 from rfl,
-    descend_nodeD r sym log hdig _ 0 q hin hq]
+  rw [show treeRoot db r sym = nodeD db r sym (d0 r - r.folds.headD 0) 0 from rfl,
+    descend_nodeD db r sym hdb log hdig _ 0 q hin hq]
   simp only
-  rw [leafPayload_eq r sym log q hleaf hdig hcap]
+  rw [leafPayload_eq db r sym hdb log q hleaf hdig hcap]
   simp only
   have hm : i % fiberWidth r < fiberWidth r := Nat.mod_lt _ hW
   rw [List.getD_eq_getElem?_getD, fiber, List.getElem?_map, List.getElem?_range hm]
@@ -749,17 +762,18 @@ theorem extract0_treeRoot (log : Log) (hin : ∀ c ∈ treeCalls r sym, c ∈ lo
 
 end Tree
 
-/-- **The honest extraction at the codeword `pcs::commit` writes**: under the root of the
-stage-`0` tree of `codeword0 r w`, a log holding that tree's calls, with no two calls of equal
-first 48 output bytes or output capacity, gives back symbol `i` of the codeword (its first limb). -/
-theorem extract0_codeword0 [Permutation] (r : Row) (w : Nat → GF2_64) (log : Log)
-    (hin : ∀ c ∈ treeCalls r (fun i => limb ((codeword0 r w).getD i zero) 0), c ∈ log)
-    (hdig : ∀ e ∈ log, ∀ e' ∈ log, (output e.2).take 48 = (output e'.2).take 48 → e = e')
+/-- **The honest extraction at the codeword `pcs::commit` writes**: at every digest width
+`db ≤ 48`, under the root of the stage-`0` tree of `codeword0 r w`, a log holding that tree's
+calls, with no two calls of equal first `db` output bytes or output capacity, gives back symbol `i`
+of the codeword (its first limb). -/
+theorem extract0_codeword0 [Permutation] (db : Nat) (hdb : db ≤ 48) (r : Row) (w : Nat → GF2_64) (log : Log)
+    (hin : ∀ c ∈ treeCalls db r (fun i => limb ((codeword0 r w).getD i zero) 0), c ∈ log)
+    (hdig : ∀ e ∈ log, ∀ e' ∈ log, (output e.2).take db = (output e'.2).take db → e = e')
     (hcap : ∀ e ∈ log, ∀ e' ∈ log, capacity e.2 = capacity e'.2 → e = e')
     (hf : r.folds.headD 0 ≤ d0 r) (i : Nat) (hi : i < 2 ^ d0 r) :
-    extract0 r log (treeRoot r (fun i => limb ((codeword0 r w).getD i zero) 0)) i =
+    extract0 db r log (treeRoot db r (fun i => limb ((codeword0 r w).getD i zero) 0)) i =
       limb ((codeword0 r w).getD i zero) 0 :=
-  extract0_treeRoot r _ log hin hdig hcap hf i hi
+  extract0_treeRoot db r _ hdb log hin hdig hcap hf i hi
 
 #assert_std_axioms byte_xor getLane_xorLane byteAt_xorByteKs output_eq byteAt_xorList absorbWith_full
   byteAt_finalIn output_finalIn spongeWith_eq chainBack_inAt flatten_blocks gfOf_gfBytes hashNode_eq

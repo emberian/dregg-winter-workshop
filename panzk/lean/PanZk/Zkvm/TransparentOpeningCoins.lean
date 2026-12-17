@@ -565,8 +565,8 @@ def digestOf (W : Nat → BitVec 64) : Option Nat → List UInt8
   | none => []
 
 theorem absorbDigest_digestOf (W : Nat → BitVec 64) (o : Option Nat) (t : Transcript) :
-    t.absorbDigest48 (digestOf W o) = t.absorbWords ((List.range 6).map fun i => (wordOf W (o.map (· + i))).toNat) := by
-  unfold Transcript.absorbDigest48
+    t.absorbDigest 48 (digestOf W o) = t.absorbWords ((List.range 6).map fun i => (wordOf W (o.map (· + i))).toNat) := by
+  unfold Transcript.absorbDigest
   congr 1
   apply List.map_congr_left
   intro i hi
@@ -596,7 +596,7 @@ theorem valF_append (l₁ l₂ : List UInt64) (h : 10 ≤ l₁.length) :
   rw [ofDraws_append_left _ _ 0 (by omega), ofDraws_append_left _ _ 5 (by omega)]
 
 theorem digest_runT (W : Nat → BitVec 64) (o : Option Nat) (t : Transcript) :
-    runT ((wordsO o 6).map (OEv.inst W)) t = ([], t.absorbDigest48 (digestOf W o)) := by
+    runT ((wordsO o 6).map (OEv.inst W)) t = ([], t.absorbDigest 48 (digestOf W o)) := by
   rw [wordsO_eq, runT_abs, absorbDigest_digestOf, List.map_map]
   rfl
 
@@ -608,7 +608,7 @@ theorem foldStages_runT (W : Nat → BitVec 64) (offs : StreamOffsets) (pf : Pro
     (htm : ∀ i, pf.terms.getD i (Dsig.Piop.CommRingOps.zero, Dsig.Piop.CommRingOps.zero) = pairOf W offs.terms[i]?)
     (hroots : ∀ s, pf.roots.getD s [] = digestOf W offs.innerRoots[s]?) (nStages : Nat) :
     ∀ (ks : List Nat) (s i : Nat) (t : Transcript),
-      foldStages pf nStages ks s i t =
+      foldStages 48 pf nStages ks s i t =
         ((List.range ks.sum).map fun j =>
             (ofDraws ((runT ((stagesO offs nStages ks s i).map (OEv.inst W)) t).1.drop (10 * j)) 0,
               ofDraws ((runT ((stagesO offs nStages ks s i).map (OEv.inst W)) t).1.drop (10 * j)) 5),
@@ -621,7 +621,7 @@ theorem foldStages_runT (W : Nat → BitVec 64) (offs : StreamOffsets) (pf : Pro
       (fun i t => by rw [runT_length, nDraws_foldRoundO]) (fun l₁ l₂ h => valF_append l₁ l₂ h) k i t
     have hRl : (runT (roundsO (fun i => (foldRoundO offs i).map (OEv.inst W)) i k) t).1.length = 10 * k := by
       rw [runT_length, nDraws_roundsO _ 10 (fun i => nDraws_foldRoundO W offs i)]
-    have hroot : ∀ t1 : Transcript, (if s + 1 < nStages then t1.absorbDigest48 (pf.roots.getD s []) else t1) =
+    have hroot : ∀ t1 : Transcript, (if s + 1 < nStages then t1.absorbDigest 48 (pf.roots.getD s []) else t1) =
         (runT ((if s + 1 < nStages then wordsO offs.innerRoots[s]? 6 else []).map (OEv.inst W)) t1).2 ∧
         (runT ((if s + 1 < nStages then wordsO offs.innerRoots[s]? 6 else []).map (OEv.inst W)) t1).1 = [] := by
       intro t1
@@ -739,7 +739,7 @@ theorem coinsBound_runT (r : Row) (W : Nat → BitVec 64) (offs : StreamOffsets)
     (hroots : ∀ s, pf.roots.getD s [] = digestOf W offs.innerRoots[s]?)
     (hfin : pf.final = (List.range (2 ^ r.finalVars + 1)).map fun i => extW W (offs.finalPos + 5 * i))
     (hnon : pf.nonce = (W offs.noncePos).toNat) (t : Transcript) :
-    coinsBound r pf t =
+    coinsBound 48 r pf t =
       mkCoins r (fun k => ((runT ((coinsO r offs).map (OEv.inst W)) (Dsig.Spine.BinPcsVerify.bindBound t)).1.getD k 0).toNat)
         ((List.range r.queries).map fun i => qv (Dsig.Spine.BinPcsVerify.d0 r - r.folds.headD 0)
           ((runT ((coinsO r offs).map (OEv.inst W)) (Dsig.Spine.BinPcsVerify.bindBound t)).1.getD (coinWords r + i) 0)) := by
@@ -906,7 +906,7 @@ theorem coins_eq (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (ks : K
       (BitVec.ofNat 64 (if (openingPlan r).bits = 0 then 0 else 2 ^ (openingPlan r).bits - 1))
       (BitVec.ofNat 64 (if (openingPlan r).powBits = 0 then 0 else 2 ^ (openingPlan r).powBits - 1))
       (openingPlan r).lanes st) :
-    coinsBound r (arenaProof r heap) (resumed ks) = coinsAt r (heapStream heap 0#64) := by
+    coinsBound 48 r (arenaProof r heap) (resumed ks) = coinsAt r (heapStream heap 0#64) := by
   have hpf := coinsBound_runT r (heapStream heap 0#64) (openingPlan r).offsets (arenaProof r heap) rfl
     (fun i => by
       show ((openingPlan r).offsets.sumcheck.map _).getD i _ = _

@@ -10,9 +10,14 @@ on the bytes the Rust writes: `BinPcsParams::descriptor_words`, the commitment r
 way, over the word duplex of `dsig_field::Duplex` (`Dsig.Emit.Duplex`), and every
 check `verify_inner` makes is made here in the same order with the same refusal (`Err`).
 
-* `decodeProof` is `BinPcsProof::from_bytes`; `verifyDescriptor` reads the descriptor and takes
-  the parameters from the plan table (`shippedRows`), refusing a descriptor that is not the
-  table's row for its size and target (`BinPcsParams::canonical`).
+* The Merkle digest width `db` (`DigestWidth`, `32`, `40` or `48` bytes: `digestWidths`) is an
+  explicit argument of every definition that reads, hashes or absorbs a digest. A row's own width is
+  `r.target.digestBytes`; a descriptor binds the width it was made at (`widthCode`), and
+  `verifyDescriptor` reads it from there. At `db = 48` every byte is the one before the width was a
+  parameter.
+* `decodeProof db` is `BinPcsProof::from_bytes(_, db)`; `verifyDescriptor` reads the descriptor and
+  takes the parameters from the plan table (`shippedRows`), refusing a descriptor that is not the
+  table's row for its size and target at its width (`BinPcsParams::canonical`).
 * `coins` replays the transcript: `bind_pcs_statement`, the lanes, `eta`, `alpha`, the fold
   rounds' `(alpha_j, beta_j)` with the inner roots between stages, the final polynomial, the tail
   rounds' `r_j`, the grinding word and the query indices.
@@ -83,6 +88,41 @@ def dedupSorted : List Nat → List Nat
   | a :: tl@(b :: _) => if a == b then dedupSorted tl else a :: dedupSorted tl
   | xs => xs
 
+/-! ## The digest width (`DigestWidth`) -/
+
+/-- The Merkle digest widths in bytes: `DigestWidth::{W32, W40, W48}`. -/
+def digestWidths : List Nat := [32, 40, 48]
+
+theorem le_48_of_mem_digestWidths {db : Nat} (h : db ∈ digestWidths) : db ≤ 48 := by
+  simp only [digestWidths, List.mem_cons, List.not_mem_nil, or_false] at h
+  omega
+
+theorem dvd_8_of_mem_digestWidths {db : Nat} (h : db ∈ digestWidths) : 8 ∣ db := by
+  simp only [digestWidths, List.mem_cons, List.not_mem_nil, or_false] at h
+  rcases h with rfl | rfl | rfl <;> decide
+
+/-- Every target's width is one of the three. -/
+theorem digestBytes_mem_digestWidths (t : Target) : t.digestBytes ∈ digestWidths := by
+  cases t <;> decide
+
+/-- `DigestWidth::code`, its word in a parameter descriptor: `0` at `48` bytes, `1` at `32`, `2` at
+`40`. -/
+def widthCode (db : Nat) : Nat := if db = 32 then 1 else if db = 40 then 2 else 0
+
+/-- The width a descriptor's code names. -/
+def widthOfCode : Nat → Option Nat
+  | 0 => some 48
+  | 1 => some 32
+  | 2 => some 40
+  | _ => none
+
+theorem widthOfCode_widthCode {db : Nat} (h : db ∈ digestWidths) : widthOfCode (widthCode db) = some db := by
+  simp only [digestWidths, List.mem_cons, List.not_mem_nil, or_false] at h
+  rcases h with rfl | rfl | rfl <;> rfl
+
+/-- At `48` bytes the descriptor's encoding word is `0`, as before the width was a parameter. -/
+example : 4 * widthCode 48 = 0 := rfl
+
 /-! ## The transcript (`dsig_field::Duplex`, `BinTranscript`) -/
 
 /-- The word duplex transcript: `Keccak-p[1600, 12]` at capacity 512, 16 message words a call. -/
@@ -112,9 +152,9 @@ def align [Permutation] (t : Transcript) : Transcript :=
   let d := if !d.squeezing && !d.pending.isEmpty then d.doCall d.pending else d
   ⟨{ d with pending := [], squeezing := false, pos := 0 }⟩
 
-/-- `Duplex::absorb_digest48`: six little-endian words. -/
-def absorbDigest48 [Permutation] (t : Transcript) (d : Bytes) : Transcript :=
-  t.absorbWords ((List.range 6).map fun i => leNat ((d.drop (8 * i)).take 8))
+/-- `BinTranscript::absorb_digest_at`: a digest of width `db` as its `db / 8` little-endian words. -/
+def absorbDigest [Permutation] (t : Transcript) (db : Nat) (d : Bytes) : Transcript :=
+  t.absorbWords ((List.range (db / 8)).map fun i => leNat ((d.drop (8 * i)).take 8))
 
 /-- `BinTranscript::absorb_ext` for one element: five limb words, `c₀` first. -/
 def absorbExt [Permutation] (t : Transcript) (a : E) : Transcript :=
@@ -211,28 +251,30 @@ def pair : Dec (E × E) := bnd ext fun a => fmap (a, ·) ext
 
 def vec {α : Type} (limit item : Nat) (p : Dec α) : Dec (List α) := bnd (count limit item) (many p)
 
-def opening : Dec Opening :=
+/-- A stage's opening, its siblings `db` bytes each. -/
+def opening (db : Nat) : Dec Opening :=
   bnd (vec (2 ^ 20) 8 gf) fun base =>
   bnd (vec (2 ^ 20) 40 ext) fun ext =>
-  fmap (⟨base, ext, ·⟩) (vec (2 ^ 20) 48 (take 48))
+  fmap (⟨base, ext, ·⟩) (vec (2 ^ 20) db (take db))
 
-def canopy : Dec (List Bytes) :=
-  bnd (count (2 ^ 20) 48) fun n =>
-  if n = 0 then fun _ => none else many (take 48) n
+/-- A canopy of `db`-byte digests. -/
+def canopy (db : Nat) : Dec (List Bytes) :=
+  bnd (count (2 ^ 20) db) fun n =>
+  if n = 0 then fun _ => none else many (take db) n
 
 end Dec
 
-/-- `BinPcsProof::from_bytes`. -/
-def decodeProof (bytes : Bytes) : Option Proof :=
+/-- `BinPcsProof::from_bytes(bytes, db)`: every digest `db` bytes. -/
+def decodeProof (db : Nat) (bytes : Bytes) : Option Proof :=
   let body : Dec Proof :=
     Dec.bnd (Dec.vec 1024 (64 * 40) (Dec.many Dec.ext 64)) fun lanes =>
     Dec.bnd (Dec.vec 64 80 Dec.pair) fun sumcheck =>
     Dec.bnd (Dec.vec 64 80 Dec.pair) fun terms =>
-    Dec.bnd (Dec.vec 64 48 (Dec.take 48)) fun roots =>
+    Dec.bnd (Dec.vec 64 db (Dec.take db)) fun roots =>
     Dec.bnd (Dec.vec 4097 40 Dec.ext) fun final =>
-    Dec.bnd (Dec.vec 64 24 Dec.opening) fun openings =>
+    Dec.bnd (Dec.vec 64 24 (Dec.opening db)) fun openings =>
     Dec.bnd Dec.word fun nonce =>
-    Dec.fmap (⟨lanes, sumcheck, terms, roots, final, openings, nonce, ·⟩) (Dec.vec 64 56 Dec.canopy)
+    Dec.fmap (⟨lanes, sumcheck, terms, roots, final, openings, nonce, ·⟩) (Dec.vec 64 (8 + db) (Dec.canopy db))
   match body bytes with
   | some (pf, []) => some pf
   | _ => none
@@ -253,14 +295,15 @@ def d0 (r : Row) : Nat := r.shape.d0
 /-- `"binpcs/4"` read as a little-endian `u64` (`pcs::DESCRIPTOR_VERSION`). -/
 def descriptorVersion : Nat := leNat (lbl "binpcs/4")
 
-/-- `BinPcsParams::descriptor_words` at a plan-table row (merged encoding `0`, coset offset `2^d0`). -/
-def descriptorWords (r : Row) : List Nat :=
+/-- `BinPcsParams::descriptor_words` at a plan-table row and digest width `db` (merged encoding `0`,
+TurboSHAKE256 trees, the width's code times `4`, coset offset `2^d0`). -/
+def descriptorWords (db : Nat) (r : Row) : List Nat :=
   [descriptorVersion, r.bitVars, r.logInvRate, r.queries, tag r.target, r.powBits, r.finalVars,
-    0, 2 ^ d0 r, r.folds.length] ++ r.folds
+    4 * widthCode db, 2 ^ d0 r, r.folds.length] ++ r.folds
 
 /-- `descriptor_words` serialized as little-endian 64-bit words. -/
-def descriptor (r : Row) : Bytes :=
-  (descriptorWords r).flatMap le64
+def descriptor (db : Nat) (r : Row) : Bytes :=
+  (descriptorWords db r).flatMap le64
 
 /-- The row a descriptor names (its size and target), if the plan table has one. -/
 def rowOf (desc : Bytes) : Option Row :=
@@ -268,6 +311,10 @@ def rowOf (desc : Bytes) : Option Row :=
   let bitVars := leNat ((desc.drop 8).take 8)
   let t := leNat ((desc.drop 32).take 8)
   shippedRows.find? fun r => r.bitVars == bitVars && tag r.target == t
+
+/-- The digest width a descriptor names: the code in its encoding word. -/
+def widthOf (desc : Bytes) : Option Nat :=
+  widthOfCode (leNat ((desc.drop 56).take 8) / 4)
 
 /-! ## Binary-field helpers -/
 
@@ -488,57 +535,61 @@ def foldFiberGo (tws : Subspaces) (fc : Array (E × E)) (q k step : Nat) :
 def foldFiber (tws : Subspaces) (fc : Array (E × E)) (q k step : Nat) (fiber : List E) : E :=
   (foldFiberGo tws fc q k step k 0 fiber.toArray).getD 0 zero
 
-/-! ## Addressed 48-byte Merkle multi-openings (`bin_root_from_opening`) -/
+/-! ## Addressed Merkle multi-openings at digest width `db` (`bin_root_from_opening`) -/
 
 /-- `bin_leaf_addr(tree, index) = (tree << 56) | index` as little-endian bytes. -/
 def leafAddr (tree idx : Nat) : Bytes := le64 (((tree % 256) <<< 56) ||| idx)
 
-def hashLeafGf [Permutation] (tree idx : Nat) (vals : List GF2_64) : Bytes :=
-  Permutation.sponge (vals.flatMap gfBytes ++ leafAddr tree idx) 0x1A 48
+/-- `bin_hash_leaf_words`: `TurboSHAKE256(words | leaf address, 0x1A)` squeezed to `db` bytes. -/
+def hashLeafGf [Permutation] (db tree idx : Nat) (vals : List GF2_64) : Bytes :=
+  Permutation.sponge (vals.flatMap gfBytes ++ leafAddr tree idx) 0x1A db
 
-def hashLeafExt [Permutation] (tree idx : Nat) (vals : List E) : Bytes :=
-  Permutation.sponge (extsBytes vals ++ leafAddr tree idx) 0x1A 48
+/-- `bin_hash_leaf` of extension symbols, squeezed to `db` bytes. -/
+def hashLeafExt [Permutation] (db tree idx : Nat) (vals : List E) : Bytes :=
+  Permutation.sponge (extsBytes vals ++ leafAddr tree idx) 0x1A db
 
-def hashNode [Permutation] (tree lvl idx : Nat) (l r : Bytes) : Bytes :=
-  Permutation.sponge (l ++ r ++ le64 tree ++ le64 lvl ++ le64 idx) 0x1B 48
+/-- `bin_hash_node`: `TurboSHAKE256(l | r | tree | level | index, 0x1B)` squeezed to `db` bytes; with
+`db`-byte children the input is `2 db + 24` bytes. -/
+def hashNode [Permutation] (db tree lvl idx : Nat) (l r : Bytes) : Bytes :=
+  Permutation.sponge (l ++ r ++ le64 tree ++ le64 lvl ++ le64 idx) 0x1B db
 
 /-- A lone node at heap index `n` climbs to level `lvl` (`half = 2 ^ (h - lvl)`) with the next sibling. -/
-def climbOne [Permutation] (tree lvl half n : Nat) (d : Bytes) : List Bytes → Option ((Nat × Bytes) × List Bytes)
+def climbOne [Permutation] (db tree lvl half n : Nat) (d : Bytes) : List Bytes → Option ((Nat × Bytes) × List Bytes)
   | [] => none
   | s :: ss =>
     let p := n / 2
-    some ((p, if n % 2 == 0 then hashNode tree lvl (p - half) d s else hashNode tree lvl (p - half) s d), ss)
+    some ((p, if n % 2 == 0 then hashNode db tree lvl (p - half) d s else hashNode db tree lvl (p - half) s d), ss)
 
 /-- One level `lvl` (`half = 2 ^ (h - lvl)`) of the climb: a node with its partner, or with the next sibling. -/
-def climb [Permutation] (tree lvl half : Nat) : List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
+def climb [Permutation] (db tree lvl half : Nat) : List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
   | [], sibs => some ([], sibs)
-  | [(n, d)], sibs => (climbOne tree lvl half n d sibs).map fun (x, s) => ([x], s)
+  | [(n, d)], sibs => (climbOne db tree lvl half n d sibs).map fun (x, s) => ([x], s)
   | (n, d) :: tl@((m, e) :: rest), sibs =>
     if m == n ^^^ 1 then
       let p := n / 2
-      (climb tree lvl half rest sibs).map fun (l, s) => ((p, hashNode tree lvl (p - half) d e) :: l, s)
-    else match climbOne tree lvl half n d sibs with
-      | some (x, s) => (climb tree lvl half tl s).map fun (l, s) => (x :: l, s)
+      (climb db tree lvl half rest sibs).map fun (l, s) => ((p, hashNode db tree lvl (p - half) d e) :: l, s)
+    else match climbOne db tree lvl half n d sibs with
+      | some (x, s) => (climb db tree lvl half tl s).map fun (l, s) => (x :: l, s)
       | none => none
 
-def climbAll [Permutation] (tree : Nat) : Nat → Nat → List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
+def climbAll [Permutation] (db tree : Nat) : Nat → Nat → List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
   | 0, _, level, sibs => some (level, sibs)
-  | rem + 1, lvl, level, sibs => match climb tree lvl (2 ^ rem) level sibs with
-    | some (level, sibs) => climbAll tree rem (lvl + 1) level sibs
+  | rem + 1, lvl, level, sibs => match climb db tree lvl (2 ^ rem) level sibs with
+    | some (level, sibs) => climbAll db tree rem (lvl + 1) level sibs
     | none => none
 
 def increasing : List Nat → Bool
   | a :: tl@(b :: _) => a < b && increasing tl
   | _ => true
 
-/-- `bin_root_from_opening(tree, height, leaves, siblings)`. -/
-def rootFromOpening [Permutation] (tree h : Nat) (leaves : List (Nat × Bytes)) (sibs : List Bytes) : Option Bytes :=
+/-- `bin_root_from_opening(tree, height, leaves, siblings)` at digest width `db`. -/
+def rootFromOpening [Permutation] (db tree h : Nat) (leaves : List (Nat × Bytes)) (sibs : List Bytes) : Option Bytes :=
   if leaves.isEmpty || !increasing (leaves.map (·.1)) then none
   else if h = 0 then
     if leaves.length = 1 ∧ (leaves.headD (0, [])).1 = 0 ∧ sibs.isEmpty then some (leaves.headD (0, [])).2
     else none
   else if 64 ≤ h ∨ ((leaves.getLast?.map (·.1)).getD 0) >>> h ≠ 0 then none
-  else match climbAll tree h 1 (leaves.map fun (i, d) => (2 ^ h + i, d)) sibs with
+  else match climbAll db tree h 1 (leaves.map fun (i, d) => (2 ^ h + i, d)) sibs with
     | some (level, []) => some (level.headD (0, [])).2
     | _ => none
 
@@ -596,17 +647,17 @@ def rebuildGo (tws : Subspaces) (fc : Array (E × E)) (pf : Proof) :
     | .ok (st, lq, lf) => .ok ((nextQ, fibers) :: st, lq, lf)
 
 /-- The Merkle check of the stages after `0`, tree `s` at height `h - k`. -/
-def merkleGo [Permutation] (pf : Proof) : List Nat → Nat → Nat → List (List Nat × List E) → Except Err Unit
+def merkleGo [Permutation] (db : Nat) (pf : Proof) : List Nat → Nat → Nat → List (List Nat × List E) → Except Err Unit
   | k :: ks, s, d, (qs, fibers) :: rest =>
-    let leaves := (qs.zip (chunks (2 ^ k) fibers)).map fun (q, f) => (q, hashLeafExt s q f)
-    if rootFromOpening s (d - k) leaves (pf.openings.getD s default).sibs != some (pf.roots.getD (s - 1) [])
-    then .error (.merkle s) else merkleGo pf ks (s + 1) (d - k) rest
+    let leaves := (qs.zip (chunks (2 ^ k) fibers)).map fun (q, f) => (q, hashLeafExt db s q f)
+    if rootFromOpening db s (d - k) leaves (pf.openings.getD s default).sibs != some (pf.roots.getD (s - 1) [])
+    then .error (.merkle s) else merkleGo db pf ks (s + 1) (d - k) rest
   | _, _, _, _ => .ok ()
 
 /-- The query phase on the fold challenges `rFold`, the final polynomial `fin` and the sampled
 stage-`0` fiber indices `qIdx`: `OpenedFibers::rebuild`, every stage's Merkle opening, and the last
-stage's folds on `final_codeword`. -/
-def queryPhase [Permutation] (r : Row) (root : Bytes) (pf : Proof) (rFold : List (E × E)) (fin : List E)
+stage's folds on `final_codeword`, every digest `db` bytes. -/
+def queryPhase [Permutation] (db : Nat) (r : Row) (root : Bytes) (pf : Proof) (rFold : List (E × E)) (fin : List E)
     (qIdx : List Nat) : Except Err Unit :=
   let tws := twBases (d0 r) (wordVars r + 1)
   let fcw := finalCodeword r tws fin
@@ -621,9 +672,9 @@ def queryPhase [Permutation] (r : Row) (root : Bytes) (pf : Proof) (rFold : List
   match rebuildGo tws fc pf r.folds.tail 1 f0 qs folds0 with
   | .error e => .error e
   | .ok (stages, lastQ, lastFolds) =>
-    let leaves0 := (qs.zip base).map fun (q, f) => (q, hashLeafGf 0 q f)
-    if rootFromOpening 0 (d0 r - f0) leaves0 op0.sibs != some root then .error (.merkle 0)
-    else match merkleGo pf r.folds.tail 1 (d0 r - f0) stages with
+    let leaves0 := (qs.zip base).map fun (q, f) => (q, hashLeafGf db 0 q f)
+    if rootFromOpening db 0 (d0 r - f0) leaves0 op0.sibs != some root then .error (.merkle 0)
+    else match merkleGo db pf r.folds.tail 1 (d0 r - f0) stages with
     | .error e => .error e
     | .ok () =>
       if (lastQ.zip lastFolds).all fun (pos, f) => fcw.getD pos zero == f then .ok () else .error .finalPoly
@@ -641,11 +692,11 @@ structure Coins where
   qIdx : List Nat
 
 /-- `bind_pcs_statement` (bare opening, without a word claim): descriptor words, claim count,
-each claim's point and value, then the commitment root. -/
-def bindStatement [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E)) (t : Transcript) : Transcript :=
-  let t := (t.absorbWords (descriptorWords r)).absorbWord claims.length
+each claim's point and value, then the commitment root as `db / 8` words. -/
+def bindStatement [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E)) (t : Transcript) : Transcript :=
+  let t := (t.absorbWords (descriptorWords db r)).absorbWord claims.length
   let t := claims.foldl (fun t cl => (t.absorbExts cl.1).absorbExt cl.2) t
-  t.absorbDigest48 root
+  t.absorbDigest db root
 
 /-- `bind_statement` for an opening inside a proof (`Binding::InProof`): align to a block boundary
 and absorb nothing of the statement. -/
@@ -674,12 +725,12 @@ def tailRound [Permutation] (pf : Proof) (i : Nat) (t : Transcript) : (E × E) �
   ((r, zero), t)
 
 /-- The fold rounds stage by stage, an inner root absorbed after every stage but the last. -/
-def foldStages [Permutation] (pf : Proof) (nStages : Nat) : List Nat → Nat → Nat → Transcript → List (E × E) × Transcript
+def foldStages [Permutation] (db : Nat) (pf : Proof) (nStages : Nat) : List Nat → Nat → Nat → Transcript → List (E × E) × Transcript
   | [], _, _, t => ([], t)
   | k :: ks, s, i, t =>
     let (xs, t) := runRounds (foldRound pf) i k t
-    let t := if s + 1 < nStages then t.absorbDigest48 (pf.roots.getD s []) else t
-    let (ys, t) := foldStages pf nStages ks (s + 1) (i + k) t
+    let t := if s + 1 < nStages then t.absorbDigest db (pf.roots.getD s []) else t
+    let (ys, t) := foldStages db pf nStages ks (s + 1) (i + k) t
     (xs ++ ys, t)
 
 def sampleQueries [Permutation] (bits : Nat) : Nat → Transcript → List Nat × Transcript
@@ -690,12 +741,12 @@ def sampleQueries [Permutation] (bits : Nat) : Nat → Transcript → List Nat �
     (q :: qs, t)
 
 /-- The transcript of `verify_inner` (bare, internal PoW), replayed from `t`. -/
-def coins [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) : Coins :=
-  let t := bindStatement r root claims t
+def coins [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) : Coins :=
+  let t := bindStatement db r root claims t
   let t := pf.lanes.foldl (fun t s => t.absorbExts s) t
   let (eta, t) := t.challengeExt
   let (alpha, t) := t.challengeExt
-  let (fs, t) := foldStages pf r.folds.length r.folds 0 0 t
+  let (fs, t) := foldStages db pf r.folds.length r.folds 0 0 t
   let t := t.absorbExts pf.final
   let (ts, t) := runRounds (tailRound pf) (totalFolds r) r.finalVars t
   let (w, t) := (t.absorbWord pf.nonce).drawWord
@@ -705,12 +756,12 @@ def coins [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E)) (pf :
 /-- The transcript of `verify_bound` (`Binding::InProof`): the duplex of the proof that holds the
 opening, aligned to a block boundary (`bindBound`) and with nothing of the statement absorbed, then
 the rounds and queries of `coins`. -/
-def coinsBound [Permutation] (r : Row) (pf : Proof) (t : Transcript) : Coins :=
+def coinsBound [Permutation] (db : Nat) (r : Row) (pf : Proof) (t : Transcript) : Coins :=
   let t := bindBound t
   let t := pf.lanes.foldl (fun t s => t.absorbExts s) t
   let (eta, t) := t.challengeExt
   let (alpha, t) := t.challengeExt
-  let (fs, t) := foldStages pf r.folds.length r.folds 0 0 t
+  let (fs, t) := foldStages db pf r.folds.length r.folds 0 0 t
   let t := t.absorbExts pf.final
   let (ts, t) := runRounds (tailRound pf) (totalFolds r) r.finalVars t
   let (w, t) := (t.absorbWord pf.nonce).drawWord
@@ -719,10 +770,10 @@ def coinsBound [Permutation] (r : Row) (pf : Proof) (t : Transcript) : Coins :=
 
 /-- A bound opening draws the coins of a bare one whose bound statement leaves the transcript
 where the alignment does. -/
-theorem coinsBound_eq_coins [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E))
+theorem coinsBound_eq_coins [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E))
     (pf : Proof) (t tBare : Transcript)
-    (hAlign : bindBound t = bindStatement r root claims tBare) :
-    coinsBound r pf t = coins r root claims pf tBare := by
+    (hAlign : bindBound t = bindStatement db r root claims tBare) :
+    coinsBound db r pf t = coins db r root claims pf tBare := by
   unfold coinsBound coins
   rw [hAlign]
 
@@ -777,9 +828,9 @@ def wEvalOf (claims : List (Claim E)) (η α : E) (rp : List E) : E :=
   (claims.foldl (fun (acc, ep) cl => (add acc (frobEval fc rp (cl.1.drop 6) ep), mul ep η)) (zero, one)).1
 
 /-- The query phase as `binPcsVerifyAt`'s `baseFoldAccepts`. -/
-def baseFoldOf [Permutation] (r : Row) (root : Bytes) (pf : Proof) (_ _ : E) (rFold : List (E × E)) (fin : List E)
-    (qIdx : List Nat) : Bool :=
-  match queryPhase r root pf rFold fin qIdx with
+def baseFoldOf [Permutation] (db : Nat) (r : Row) (root : Bytes) (pf : Proof) (_ _ : E) (rFold : List (E × E))
+    (fin : List E) (qIdx : List Nat) : Bool :=
+  match queryPhase db r root pf rFold fin qIdx with
   | .ok () => true
   | .error _ => false
 
@@ -798,45 +849,46 @@ def shapeBad (r : Row) (claims : List (Claim E)) (pf : Proof) : Bool :=
     pf.roots.length != r.folds.length - 1 || pf.terms.length != totalFolds r ||
     pf.final.length != 2 ^ r.finalVars + 1 || pf.openings.length != r.folds.length
 
-/-- **The verifier** (`verify_inner` without an external PoW header), at a plan-table row. -/
-def verify [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) :
-    Except Err Unit :=
+/-- **The verifier** (`verify_inner` without an external PoW header), at a plan-table row and
+digest width `db`. -/
+def verify [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
+    (t : Transcript) : Except Err Unit :=
   if claimsBad r claims then .error .claims else
   if shapeBad r claims pf then .error .shape else
-  let c := coins r root claims pf t
+  let c := coins db r root claims pf t
   if !colsOk claims pf then .error .ringSwitch else
   if !sumcheckOk r claims pf c then .error .sumcheck else
   if r.powBits = 0 ∧ pf.nonce ≠ 0 then .error .shape else
   if c.powWord % 2 ^ r.powBits != 0 then .error .pow else
   if !pf.canopies.isEmpty then .error .shape else
-  queryPhase r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
+  queryPhase db r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
 
 /-- **The bound verifier** (`pcs::verify_bound`, the opening inside a proof under
 `Binding::InProof`): the checks of `verify`, on the coins the transcript `t` of the proof that
 holds the opening draws after aligning (`coinsBound`). The statement (root and claims) is not
 absorbed: the proof's transcript has bound it before. -/
-def verifyBound [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) :
-    Except Err Unit :=
+def verifyBound [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
+    (t : Transcript) : Except Err Unit :=
   if claimsBad r claims then .error .claims else
   if shapeBad r claims pf then .error .shape else
-  let c := coinsBound r pf t
+  let c := coinsBound db r pf t
   if !colsOk claims pf then .error .ringSwitch else
   if !sumcheckOk r claims pf c then .error .sumcheck else
   if r.powBits = 0 ∧ pf.nonce ≠ 0 then .error .shape else
   if c.powWord % 2 ^ r.powBits != 0 then .error .pow else
   if !pf.canopies.isEmpty then .error .shape else
-  queryPhase r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
+  queryPhase db r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
 
 /-- **What an accept of the bound verifier is**: each of its checks, on the coins `coinsBound`
 draws. -/
-theorem verifyBound_ok_iff [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
-    (t : Transcript) :
-    verifyBound r root claims pf t = .ok () ↔
+theorem verifyBound_ok_iff [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E))
+    (pf : Proof) (t : Transcript) :
+    verifyBound db r root claims pf t = .ok () ↔
       claimsBad r claims = false ∧ shapeBad r claims pf = false ∧ colsOk claims pf = true ∧
-      sumcheckOk r claims pf (coinsBound r pf t) = true ∧ (r.powBits = 0 → pf.nonce = 0) ∧
-      (coinsBound r pf t).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = [] ∧
-      queryPhase r root pf ((coinsBound r pf t).rs.take (totalFolds r)) pf.final
-        (coinsBound r pf t).qIdx = .ok () := by
+      sumcheckOk r claims pf (coinsBound db r pf t) = true ∧ (r.powBits = 0 → pf.nonce = 0) ∧
+      (coinsBound db r pf t).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = [] ∧
+      queryPhase db r root pf ((coinsBound db r pf t).rs.take (totalFolds r)) pf.final
+        (coinsBound db r pf t).qIdx = .ok () := by
   unfold verifyBound
   dsimp only
   constructor
@@ -864,16 +916,17 @@ theorem verifyBound_ok_iff [Permutation] (r : Row) (root : Bytes) (claims : List
       ite_eq_right (by simp [hcan])]
     exact hq
 
-/-- `BinPcsProof::from_bytes` and then `verify` at the parameters the descriptor names, which must
-be the plan table's row for its size and target (`BinPcsParams::canonical`). -/
+/-- `verify` at the parameters the descriptor names, which must be the plan table's row for its size
+and target at the width it names (`BinPcsParams::canonical`), on the proof
+`BinPcsProof::from_bytes` reads at that width. -/
 def verifyDescriptor [Permutation] (desc root : Bytes) (claims : List (Claim E)) (proof : Bytes) (t : Transcript) :
     Except Err Unit :=
-  match decodeProof proof with
-  | none => .error .decode
-  | some pf =>
-    match rowOf desc with
-    | none => .error .size
-    | some r => if descriptor r != desc then .error .shape else verify r root claims pf t
+  match rowOf desc, widthOf desc with
+  | some r, some db =>
+    match decodeProof db proof with
+    | none => .error .decode
+    | some pf => if descriptor db r != desc then .error .shape else verify db r root claims pf t
+  | _, _ => .error .size
 
 /-! ## The link to `binPcsVerifyAt` -/
 
@@ -962,12 +1015,12 @@ read from the proof (`laneEvalsOf`, `ringPOf`, `finalOf`) and the verifier's own
 (`finalEvalOf`, `wEvalOf`) and query phase (`baseFoldOf`); the final polynomial's length, which
 `binPcsVerifyAt` checks, is the one `shapeBad` passed. This is the predicate
 `Row.OpeningSound` bounds over the grinding words and coins. -/
-theorem verify_accept_binPcsVerifyAt [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
-    (t : Transcript) (h : verify r root claims pf t = .ok ()) :
-    let c := coins r root claims pf t
+theorem verify_accept_binPcsVerifyAt [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E))
+    (pf : Proof) (t : Transcript) (h : verify db r root claims pf t = .ok ()) :
+    let c := coins db r root claims pf t
     (c.powWord % 2 ^ r.powBits == 0 &&
       binPcsVerifyAt r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
-        (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf r root pf)
+        (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf db r root pf)
         c.eta c.alpha c.rs c.qIdx) = true := by
   dsimp only
   unfold verify at h
@@ -986,18 +1039,18 @@ theorem verify_accept_binPcsVerifyAt [Permutation] (r : Row) (root : Bytes) (cla
   have hlen : pf.final.length = 2 ^ r.finalVars + 1 :=
     Classical.byContradiction fun hne => hshape (by simp [shapeBad, hne])
   have hcols' : colsOk claims pf = true := by simpa using hcols
-  have hsc' : sumcheckOk r claims pf (coins r root claims pf t) = true := by simpa using hsc
-  have hpow' : (coins r root claims pf t).powWord % 2 ^ r.powBits = 0 := by simpa using hpow
+  have hsc' : sumcheckOk r claims pf (coins db r root claims pf t) = true := by simpa using hsc
+  have hpow' : (coins db r root claims pf t).powWord % 2 ^ r.powBits = 0 := by simpa using hpow
   have hsc'' : claimGo pf (totalFolds r) 0
-      (sigmaOf pf claims.length (coins r root claims pf t).eta (coins r root claims pf t).alpha)
-      (coins r root claims pf t).rs =
+      (sigmaOf pf claims.length (coins db r root claims pf t).eta (coins db r root claims pf t).alpha)
+      (coins db r root claims pf t).rs =
     mul (finalEvalOf r.finalVars pf.final
-        (((coins r root claims pf t).rs.map Prod.fst).drop (totalFolds r)))
-      (wEvalOf claims (coins r root claims pf t).eta (coins r root claims pf t).alpha
-        ((coins r root claims pf t).rs.map Prod.fst)) :=
+        (((coins db r root claims pf t).rs.map Prod.fst).drop (totalFolds r)))
+      (wEvalOf claims (coins db r root claims pf t).eta (coins db r root claims pf t).alpha
+        ((coins db r root claims pf t).rs.map Prod.fst)) :=
     of_decide_eq_true hsc'
-  have hq : baseFoldOf r root pf (coins r root claims pf t).eta (coins r root claims pf t).alpha
-      ((coins r root claims pf t).rs.take (totalFolds r)) pf.final (coins r root claims pf t).qIdx = true := by
+  have hq : baseFoldOf db r root pf (coins db r root claims pf t).eta (coins db r root claims pf t).alpha
+      ((coins db r root claims pf t).rs.take (totalFolds r)) pf.final (coins db r root claims pf t).qIdx = true := by
     unfold baseFoldOf; rw [h]
   simp only [Bool.and_eq_true, beq_iff_eq]
   refine ⟨hpow', ?_⟩
@@ -1005,8 +1058,8 @@ theorem verify_accept_binPcsVerifyAt [Permutation] (r : Row) (root : Bytes) (cla
   refine ⟨⟨⟨hcols', ?_⟩, hlen⟩, hq⟩
   rw [← sigmaOf_eq]
   have hrun := affRun_claimGo pf (totalFolds r)
-    (sigmaOf pf claims.length (coins r root claims pf t).eta (coins r root claims pf t).alpha)
-    (coins r root claims pf t).rs []
+    (sigmaOf pf claims.length (coins db r root claims pf t).eta (coins db r root claims pf t).alpha)
+    (coins db r root claims pf t).rs []
   simp only [List.nil_append] at hrun
   exact hrun.trans (congrArg some hsc'')
 
@@ -1017,12 +1070,12 @@ soundness model accept on at most `2^-184` (classical) or `2^-256` (QROM) of the
 words and coins, under `[CWYZ26]` for the query phase `baseFoldOf`, honest list members for the
 verifier's `finalEvalOf` and `wEvalOf`, every member false on some claim, and no Merkle
 collision. -/
-theorem verify_opening_sound [Permutation] (r : Row) (hr : r ∈ shippedRows) (root : Bytes) (pf : Proof)
+theorem verify_opening_sound [Permutation] (db : Nat) (r : Row) (hr : r ∈ shippedRows) (root : Bytes) (pf : Proof)
     (N : Nat) (hN : 0 < N) (claims : List (Claim E)) (hK : claims.length ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
     (merkleCollision : Prop) (members : List BinPcsMember)
     (hhonest : ∀ m ∈ members, m.Honest r.shape claims (finalEvalOf r.finalVars) (wEvalOf claims))
-    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound r.shape (baseFoldOf r root pf η α)
+    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound r.shape (baseFoldOf db r root pf η α)
       (members.map BinPcsMember.trueFinal) merkleCollision)
     (hfalse : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable))
     (hnocoll : ¬ merkleCollision) :
@@ -1034,12 +1087,12 @@ theorem verify_opening_sound [Permutation] (r : Row) (hr : r ∈ shippedRows) (r
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ r.powBits == 0) &&
       binPcsVerifyAt p claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
-        (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf r root pf)
+        (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf db r root pf)
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits :=
   Dsig.ConcreteSecurity.BinPcsPlan.shippedRows_opening_sound r hr N hN claims hK hclLen
     (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf) (finalEvalOf r.finalVars) (wEvalOf claims)
-    (baseFoldOf r root pf) merkleCollision members hhonest hbf hfalse hnocoll
+    (baseFoldOf db r root pf) merkleCollision members hhonest hbf hfalse hnocoll
 
 /-! ## The verifier over a permutation
 
@@ -1050,13 +1103,13 @@ Every definition above that permutes takes the instance `[Permutation]`: the tra
 theorems above hold for every instance. -/
 
 /-- The coins `coinsBound` draws with the transcript over the permutation `p`. -/
-abbrev coinsBoundP (p : KeccakState → KeccakState) : Row → Proof → Transcript → Coins :=
+abbrev coinsBoundP (p : KeccakState → KeccakState) : Nat → Row → Proof → Transcript → Coins :=
   @coinsBound (Permutation.of p)
 
 /-- **The bound verifier over the permutation `p`**: the transcript's calls and every Merkle hash
 over `p`, and the sponge over `p` in place of `TurboSHAKE256`. -/
 abbrev verifyBoundP (p : KeccakState → KeccakState) :
-    Row → Bytes → List (Claim E) → Proof → Transcript → Except Err Unit :=
+    Nat → Row → Bytes → List (Claim E) → Proof → Transcript → Except Err Unit :=
   @verifyBound (Permutation.of p)
 
 /-- The deployed bound verifier is the one over `Keccak-p[1600, 12]`. -/
@@ -1066,7 +1119,8 @@ theorem verifyBound_eq_verifyBoundP : @verifyBound Permutation.keccak = verifyBo
 theorem coinsBound_eq_coinsBoundP : @coinsBound Permutation.keccak = coinsBoundP keccakP12 := by
   rw [coinsBoundP, ← Dsig.Emit.Duplex.keccak_eq_of]
 
-#assert_std_axioms coinsBound_eq_coins verifyBound_ok_iff verify_accept_binPcsVerifyAt verify_opening_sound
-  verifyBound_eq_verifyBoundP coinsBound_eq_coinsBoundP
+#assert_std_axioms le_48_of_mem_digestWidths dvd_8_of_mem_digestWidths digestBytes_mem_digestWidths
+  widthOfCode_widthCode coinsBound_eq_coins verifyBound_ok_iff verify_accept_binPcsVerifyAt
+  verify_opening_sound verifyBound_eq_verifyBoundP coinsBound_eq_coinsBoundP
 
 end Dsig.Spine.BinPcsVerify

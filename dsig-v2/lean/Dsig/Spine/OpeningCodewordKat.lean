@@ -34,15 +34,15 @@ symbol by symbol (each a `GF2_64` word in the extension's first limb). -/
 def agrees (line : String) : Bool :=
   match line.splitOn " " with
   | ["codeword", desc, ws, cw] =>
-    match rowOf (unhex desc) with
-    | none => false
-    | some r =>
+    match rowOf (unhex desc), widthOf (unhex desc) with
+    | some r, some db =>
       let w := words (unhex ws)
       let want := words (unhex cw)
       let got := codeword0 r fun y => w.getD y zero
-      descriptor r == unhex desc && w.size == 2 ^ wordVars r && want.size == 2 ^ d0 r
+      descriptor db r == unhex desc && w.size == 2 ^ wordVars r && want.size == 2 ^ d0 r
         && got.size == want.size
         && (List.range want.size).all fun i => got.getD i zero == ofLimb0 (want.getD i zero)
+    | _, _ => false
   | _ => false
 
 #guard codewordLines.length == 2 && codewordLines.all agrees

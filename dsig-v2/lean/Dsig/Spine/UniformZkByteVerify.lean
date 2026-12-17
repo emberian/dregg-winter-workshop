@@ -18,7 +18,7 @@ byte-for-byte on real `SLP1` + `ZKU1` hiding `UniformPlan` `SlabCircuitProof` wi
    `queries = 3` toy rows).
 2. **Exact word-duplex Fiat–Shamir transcript replay (`Dsig.Emit.Duplex` over `Dsig.Emit.TurboShake`):**
    absorbs the `SLBC` 50-byte `TurboSHAKE256(..., 0x22)` statement digest, `UniformPlan` + `Layout`
-   descriptor words, 48-byte commitment root, `WordAndCo` degree-3 outer + degree-2 inner sumcheck
+   descriptor words, the commitment root at the profile's digest width, `WordAndCo` degree-3 outer + degree-2 inner sumcheck
    and QuickSilver product check, `Wiring` `pubIo` sumcheck, `ClaimBatch` degree-2 sumcheck, and
    folded bank `WordClaim`.
 3. **Delegation to `Dsig.Spine.BinPcsVerify`:**
@@ -47,36 +47,6 @@ open Dsig.Compiler.SlabCircuit
 
 /-! ## 1. Security Profiles & `UniformPlan` (`J = 16`) Configuration -/
 
-inductive BinZkProfile
-  | everyday80
-  | standard128
-  | qrom148
-  deriving DecidableEq, Repr
-
-namespace BinZkProfile
-
-def id : BinZkProfile → Nat
-  | .everyday80 => 0
-  | .standard128 => 1
-  | .qrom148 => 2
-
-def ofId? : Nat → Option BinZkProfile
-  | 0 => some .everyday80
-  | 1 => some .standard128
-  | 2 => some .qrom148
-  | _ => none
-
-def targetTag : BinZkProfile → Nat
-  | .everyday80 => 0
-  | .standard128 => 1
-  | .qrom148 => 3
-
-def planTarget : BinZkProfile → Target
-  | .everyday80 => .classical128
-  | .standard128 => .qrom128
-  | .qrom148 => .qrom128
-
-end BinZkProfile
 
 /-- Certified `ZKU1` `UniformPlan` configuration (`J = 16` uniform masking rows + per-row pad blocks). -/
 structure UniformPlanConfig where
@@ -138,7 +108,8 @@ def planDeployableValid (u : UniformPlanConfig) : Bool :=
 
 def descriptorWords (u : UniformPlanConfig) : List Nat :=
   [descriptorVersion, u.row.bitVars, u.row.logInvRate, u.row.queries, u.targetTag,
-   u.row.powBits, u.row.finalVars, 0, 2 ^ d0 u.row, u.row.folds.length] ++ u.row.folds
+   u.row.powBits, u.row.finalVars, 4 * widthCode u.row.target.digestBytes, 2 ^ d0 u.row,
+   u.row.folds.length] ++ u.row.folds
 
 def isUniform (u : UniformPlanConfig) (tableIdx : Nat) : Bool :=
   decide (tableIdx / 2 ^ u.rowBits ≥ u.dataRows ∨ tableIdx % 2 ^ u.rowBits < 2 ^ u.padBits)
@@ -252,13 +223,13 @@ def verifyBoundWithWords (r : Row) (root : Bytes) (claims : List (Claim E))
   if claimsBad r claims then .error .claims else
   if wcBad r claims.length wc then .error .claims else
   if shapeBad r claims pf then .error .shape else
-  let c := coinsBound r pf t
+  let c := coinsBound r.target.digestBytes r pf t
   if !colsOk claims pf then .error .ringSwitch else
   if !sumcheckOkWithWords r claims wc pf c then .error .sumcheck else
   if r.powBits = 0 ∧ pf.nonce ≠ 0 then .error .shape else
   if c.powWord % 2 ^ r.powBits != 0 then .error .pow else
   if !pf.canopies.isEmpty then .error .shape else
-  queryPhase r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
+  queryPhase r.target.digestBytes r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
 
 /-! ## 3. End-to-End Executable `ZKU1` `SlabCircuit` Byte Verifier -/
 
@@ -442,7 +413,7 @@ def runCoprocessorsAndBatch (c : SlabCircuit) (pubIo : Array UInt64) (context : 
   let t := t.absorbWords [layoutBitVars, 1, 5, leNat (lbl "words"), segVars, 0, 0]
   let t := t.absorbBytes stmt
   let t := t.absorbWord prof.id
-  let t := t.absorbDigest48 wire.opening.root
+  let t := t.absorbDigest prof.digestBytes wire.opening.root
   -- Coprocessor 0: `WordAndCo`
   let andPf := wire.andProof
   if andPf.inner.outer.length != 6 + rowVars || andPf.inner.inner.length != segVars ||
@@ -707,16 +678,16 @@ theorem wcBad_eq_false_iff (r : Row) (n : Nat) (wc : Option WordClaim) :
 `verifyBoundWithWords` is identically `Dsig.Spine.BinPcsVerify.verify`. -/
 theorem verifyBoundWithWords_none_eq_binPcsVerify (r : Row) (root : Bytes) (claims : List (Claim E))
     (pf : BinPcsVerify.Proof) (t tBare : Transcript)
-    (hAlign : bindBound t = bindStatement r root claims tBare) :
-    verifyBoundWithWords r root claims none pf t = BinPcsVerify.verify r root claims pf tBare := by
+    (hAlign : bindBound t = bindStatement r.target.digestBytes r root claims tBare) :
+    verifyBoundWithWords r root claims none pf t = BinPcsVerify.verify r.target.digestBytes r root claims pf tBare := by
   unfold verifyBoundWithWords BinPcsVerify.verify wcBad
-  simp only [Bool.false_eq_true, ↓reduceIte, coinsBound_eq_coins r root claims pf t tBare hAlign]
+  simp only [Bool.false_eq_true, ↓reduceIte, coinsBound_eq_coins _ r root claims pf t tBare hAlign]
   rfl
 
 /-- Without a word claim, `verifyBoundWithWords` is the bound verifier `BinPcsVerify.verifyBound`. -/
 theorem verifyBoundWithWords_none_eq_verifyBound (r : Row) (root : Bytes) (claims : List (Claim E))
     (pf : BinPcsVerify.Proof) (t : Transcript) :
-    verifyBoundWithWords r root claims none pf t = BinPcsVerify.verifyBound r root claims pf t := by
+    verifyBoundWithWords r root claims none pf t = BinPcsVerify.verifyBound r.target.digestBytes r root claims pf t := by
   unfold verifyBoundWithWords BinPcsVerify.verifyBound wcBad sumcheckOkWithWords BinPcsVerify.sumcheckOk
   simp only [Bool.false_eq_true, ↓reduceIte]
 
@@ -728,11 +699,11 @@ theorem verifyBoundWithWords_accept_iff (r : Row) (root : Bytes) (claims : List 
       (∀ w, wc = some w → w.valid r claims.length = true) ∧
       shapeBad r claims pf = false ∧
       colsOk claims pf = true ∧
-      sumcheckOkWithWords r claims wc pf (coinsBound r pf t) = true ∧
+      sumcheckOkWithWords r claims wc pf (coinsBound r.target.digestBytes r pf t) = true ∧
       (r.powBits = 0 → pf.nonce = 0) ∧
-      (coinsBound r pf t).powWord % 2 ^ r.powBits = 0 ∧
+      (coinsBound r.target.digestBytes r pf t).powWord % 2 ^ r.powBits = 0 ∧
       pf.canopies = [] ∧
-      queryPhase r root pf ((coinsBound r pf t).rs.take (totalFolds r)) pf.final (coinsBound r pf t).qIdx = .ok () := by
+      queryPhase r.target.digestBytes r root pf ((coinsBound r.target.digestBytes r pf t).rs.take (totalFolds r)) pf.final (coinsBound r.target.digestBytes r pf t).qIdx = .ok () := by
   unfold verifyBoundWithWords
   dsimp only
   constructor
@@ -765,14 +736,18 @@ theorem verifyBoundWithWords_accept_iff (r : Row) (root : Bytes) (claims : List 
       Bool.false_eq_true, Bool.not_true, bne_self_eq_false, List.isEmpty_nil, ↓reduceIte]
     exact hq
 
+/-- A decoded `ZKU1` opening names a profile, and its root is that profile's digest width. -/
 theorem decodeZku1Opening_root_len (bs : Bytes) (op : Zku1OpeningWire)
-    (h : decodeZku1Opening bs = some op) : op.root.length = 48 := by
+    (h : decodeZku1Opening bs = some op) :
+    ∃ p, BinZkProfile.ofId? op.profileId = some p ∧ op.root.length = p.digestBytes := by
   unfold decodeZku1Opening at h
   split at h; · cases h
   split at h; · cases h
   split at h; · cases h
+  rename_i prof hprof
+  split at h; · cases h
   rename_i root s3 htake
-  have hlen : root.length = 48 := Dec.take_len htake
+  have hlen : root.length = prof.digestBytes := Dec.take_len htake
   split at h; · cases h
   split at h; · cases h
   split at h; · cases h
@@ -781,10 +756,11 @@ theorem decodeZku1Opening_root_len (bs : Bytes) (op : Zku1OpeningWire)
   split at h; · cases h
   injection h with hOp
   subst hOp
-  exact hlen
+  exact ⟨prof, hprof, hlen⟩
 
 theorem decodeSlabProofWire_root_len (bs : Bytes) (w : SlabProofWire)
-    (h : decodeSlabProofWire bs = some w) : w.opening.root.length = 48 := by
+    (h : decodeSlabProofWire bs = some w) :
+    ∃ p, BinZkProfile.ofId? w.opening.profileId = some p ∧ w.opening.root.length = p.digestBytes := by
   unfold decodeSlabProofWire at h
   split at h; · cases h
   split at h; · cases h
@@ -804,7 +780,7 @@ theorem decodeSlabProofWire_root_len (bs : Bytes) (w : SlabProofWire)
   · cases h
 
 /-- **Main executable soundness bridge (`verifyUniformSlabZkBytes_accept_iff`):**
-accepting `proofBytes` implies well-formed `SLP1` + `ZKU1` wire header (48-byte root), valid
+accepting `proofBytes` implies well-formed `SLP1` + `ZKU1` wire header (its root of the named profile's digest width), valid
 `UniformPlan` shape (`J = 16`, `padNull ≥ 5`, `checkShape 1 queries = some _`), transcript-derived
 challenges, passing `WordAndCo` / `Wiring` / `ClaimBatch` / bank-fold checks, and
 `verifyBoundWithWords = .ok ()` (giving `colsOk`, `sumcheckOkWithWords`, grinding, `queryPhase = .ok ()`,
@@ -814,7 +790,8 @@ theorem verifyUniformSlabZkBytes_accept_iff (c : SlabCircuit) (pubIo : Array UIn
       ∃ v : Zku1Verified,
         verifyUniformSlabZkWith c pubIo ByteArray.empty none proofBytes = .ok v ∧
         decodeSlabProofWire proofBytes.data.toList = some v.wire ∧
-        v.wire.opening.root.length = 48 ∧
+        (∃ p, BinZkProfile.ofId? v.wire.opening.profileId = some p ∧
+          v.wire.opening.root.length = p.digestBytes) ∧
         v.plan.planValid = true ∧
         v.plan.uniformRows = 16 ∧
         5 ≤ v.plan.padNull ∧
@@ -822,14 +799,14 @@ theorem verifyUniformSlabZkBytes_accept_iff (c : SlabCircuit) (pubIo : Array UIn
         verifyBoundWithWords v.plan.row v.wire.opening.root [v.codeClaim] v.codeWordClaim v.wire.opening.pcs v.tPcs = .ok () ∧
         colsOk [v.codeClaim] v.wire.opening.pcs = true ∧
         sumcheckOkWithWords v.plan.row [v.codeClaim] v.codeWordClaim v.wire.opening.pcs
-          (coinsBound v.plan.row v.wire.opening.pcs v.tPcs) = true ∧
-        (coinsBound v.plan.row v.wire.opening.pcs v.tPcs).powWord % 2 ^ v.plan.row.powBits = 0 ∧
-        queryPhase v.plan.row v.wire.opening.root v.wire.opening.pcs
-          ((coinsBound v.plan.row v.wire.opening.pcs v.tPcs).rs.take (totalFolds v.plan.row))
-          v.wire.opening.pcs.final (coinsBound v.plan.row v.wire.opening.pcs v.tPcs).qIdx = .ok () ∧
+          (coinsBound v.plan.row.target.digestBytes v.plan.row v.wire.opening.pcs v.tPcs) = true ∧
+        (coinsBound v.plan.row.target.digestBytes v.plan.row v.wire.opening.pcs v.tPcs).powWord % 2 ^ v.plan.row.powBits = 0 ∧
+        queryPhase v.plan.row.target.digestBytes v.plan.row v.wire.opening.root v.wire.opening.pcs
+          ((coinsBound v.plan.row.target.digestBytes v.plan.row v.wire.opening.pcs v.tPcs).rs.take (totalFolds v.plan.row))
+          v.wire.opening.pcs.final (coinsBound v.plan.row.target.digestBytes v.plan.row v.wire.opening.pcs v.tPcs).qIdx = .ok () ∧
         (∀ tBare, v.codeWordClaim = none →
-          bindBound v.tPcs = bindStatement v.plan.row v.wire.opening.root [v.codeClaim] tBare →
-          BinPcsVerify.verify v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare = .ok ()) := by
+          bindBound v.tPcs = bindStatement v.plan.row.target.digestBytes v.plan.row v.wire.opening.root [v.codeClaim] tBare →
+          BinPcsVerify.verify v.plan.row.target.digestBytes v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare = .ok ()) := by
   constructor
   · intro hAcc
     unfold verifyUniformSlabZkBytes at hAcc
@@ -912,7 +889,7 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
       verifyUniformSlabZkWith c pubIo ByteArray.empty none proofBytes = .ok v →
         v.plan.planDeployableValid = true ∧
         v.codeWordClaim = none ∧
-        bindBound v.tPcs = bindStatement v.plan.row v.wire.opening.root [v.codeClaim] tBare ∧
+        bindBound v.tPcs = bindStatement v.plan.row.target.digestBytes v.plan.row v.wire.opening.root [v.codeClaim] tBare ∧
         Dsig.Spine.UniformZkVerifySound.DataRegionPlan v.plan.toUniformPlanSpec P c.numWords ∧
         claimsOf cStmt₀ = [v.codeClaim] ∧
         pfOf cStmt₀ = v.wire.opening.pcs ∧
@@ -927,7 +904,7 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
           m.Honest v.plan.row.shape (claimsOf cs) (finalEvalOf v.plan.row.finalVars)
             (wEvalOf (claimsOf cs))) ∧
         (∀ cs η α, Dsig.Spine.CWYZ26_AffineBaseFoldSound v.plan.row.shape
-          (baseFoldOf v.plan.row v.wire.opening.root (pfOf cs) η α)
+          (baseFoldOf v.plan.row.target.digestBytes v.plan.row v.wire.opening.root (pfOf cs) η α)
           (members.map Dsig.Spine.BinPcsMember.trueFinal) traceCollision) ∧
         (let AllZku1 := Dsig.Spine.UniformZkVerifySound.zku1CoinSpace v.plan.row N rowVars
          let acc := AllZku1.filter (Dsig.Spine.UniformZkVerifySound.zku1VerifyAt
@@ -937,7 +914,7 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
            Dsig.ConcreteSecurity.Frac.ofDiv acc.length AllZku1.length)) :
     ∃ v : Zku1Verified,
       verifyUniformSlabZkWith c pubIo ByteArray.empty none proofBytes = .ok v ∧
-      (let cn := BinPcsVerify.coins v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare
+      (let cn := BinPcsVerify.coins v.plan.row.target.digestBytes v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare
        Dsig.Spine.UniformZkVerifySound.zku1VerifyAt v.plan.toUniformPlanSpec v.wire.opening.root
          claimsOf pfOf andP pubIoEval andTermEval
          (cStmt₀, (cn.powWord, ((cn.eta, cn.alpha), (cn.rs, cn.qIdx)))) = true) ∧
@@ -959,13 +936,13 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
     hSoundCtx v hOk
   have hValid : v.plan.toUniformPlanSpec.Valid :=
     (UniformPlanConfig.planDeployableValid_implies_specValid v.plan hDeploy).1
-  have hBinOk : BinPcsVerify.verify v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare = .ok () :=
+  have hBinOk : BinPcsVerify.verify v.plan.row.target.digestBytes v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare = .ok () :=
     hBinFn tBare hNoWc hAlign
   have hPowAcc :=
     Dsig.Spine.UniformZkVerifySound.verify_ok_implies_binPcsPowAccepts v.plan.toUniformPlanSpec
       v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare hBinOk
   have hRunAcc :
-      (let cn := BinPcsVerify.coins v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare
+      (let cn := BinPcsVerify.coins v.plan.row.target.digestBytes v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare
        Dsig.Spine.UniformZkVerifySound.zku1VerifyAt v.plan.toUniformPlanSpec v.wire.opening.root
          claimsOf pfOf andP pubIoEval andTermEval
          (cStmt₀, (cn.powWord, ((cn.eta, cn.alpha), (cn.rs, cn.qIdx)))) = true) := by
@@ -1018,7 +995,7 @@ theorem tooth_tampered_sumcheck_claim_rejected (r : Row) (root : Bytes) (z : Lis
       (∀ w, wc = some w → w.valid r 1 = true) →
       shapeBad r [(z, v)] pf = false →
       colsOk [(z, v)] pf = true →
-      sumcheckOkWithWords r [(z, v)] wc pf (coinsBound r pf t) = false →
+      sumcheckOkWithWords r [(z, v)] wc pf (coinsBound r.target.digestBytes r pf t) = false →
       verifyBoundWithWords r root [(z, v)] wc pf t = .error .sumcheck) ∧
     (∀ qs, recordZero (Hid.const one) qs = none) := by
   refine ⟨?_, ?_, ?_⟩

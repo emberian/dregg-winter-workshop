@@ -102,7 +102,7 @@ def RbrPremises (r : Row) (St : (Nat → GF2_64) → List (Claim E) → OpTx →
 verifier over `p`, and the word its query log commits to under its root is false for its claims. -/
 def FsEvent (r : Row) (A : Strategy Output) (p pinv : KeccakState → KeccakState) : Prop :=
   Accepts p r (A.run p pinv).1 ∧
-    ExtractedFalse r (A.run p pinv).2 (A.run p pinv).1.root (A.run p pinv).1.claims
+    ExtractedFalse r.target.digestBytes r (A.run p pinv).2 (A.run p pinv).1.root (A.run p pinv).1.claims
 
 /-- The bound: `(Q + openRounds r) · max_i err i + 4 (Q + verifierCalls r)^2 / 2^(8 d)`, `d` the
 row's digest width in bytes (`Target.digestBytes`: 48, and 32 at `common128`). -/

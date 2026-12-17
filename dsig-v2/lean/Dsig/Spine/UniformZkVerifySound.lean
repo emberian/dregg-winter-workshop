@@ -463,7 +463,7 @@ def binPcsPowAccepts (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Pr
     (cOpen : Zku1OpenCoin) : Bool :=
   (cOpen.1 % 2 ^ r.powBits == 0) &&
     binPcsVerifyAt r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
-      (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf r root pf)
+      (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf r.target.digestBytes r root pf)
       cOpen.2.1.1 cOpen.2.1.2 cOpen.2.2.1 cOpen.2.2.2
 
 /-- The composed `ZKU1` verifier predicate at adaptive statement coins `cStmt = (γ, (τ, ρ))` and
@@ -582,7 +582,7 @@ variable (u : UniformPlanSpec) (hValid : u.Valid)
   (hhonest : ∀ cStmt, ∀ m ∈ members,
     m.Honest u.row.shape (claimsOf cStmt) (finalEvalOf u.row.finalVars) (wEvalOf (claimsOf cStmt)))
   (hbf : ∀ cStmt η α, CWYZ26_AffineBaseFoldSound u.row.shape
-    (baseFoldOf u.row root (pfOf cStmt) η α) (members.map BinPcsMember.trueFinal) traceCollision)
+    (baseFoldOf u.row.target.digestBytes u.row root (pfOf cStmt) η α) (members.map BinPcsMember.trueFinal) traceCollision)
 
 include hValid hPubLen hRows hN hK hclLen hBind hnocoll hhonest hbf in
 /-- **Composed `ZKU1` unsoundness bound (`uniformZkVerify_unsat_prob_le`):**
@@ -715,7 +715,7 @@ theorem uniformZkVerify_unsat_prob_le
         have hall : badStmtAll cs = true := List.any_eq_true.mpr ⟨m, hm, hbm⟩
         rw [hgood] at hall
         exact absurd hall (by decide)
-      have hopen := verify_opening_sound u.row hValid.1 root (pfOf cs) N hN (claimsOf cs) (hK cs)
+      have hopen := verify_opening_sound u.row.target.digestBytes u.row hValid.1 root (pfOf cs) N hN (claimsOf cs) (hK cs)
         (hclLen cs) traceCollision members (hhonest cs) (hbf cs) hfalseClaims hnocoll
       have hsub : (AllOpen.filter fun cOpen =>
             zku1VerifyAt u root claimsOf pfOf andP pubIoEval andTermEval (cs, cOpen)).length ≤
@@ -787,13 +787,13 @@ theorem uniformZkVerify_sound_exists_sat
 
 end Zku1Bridge
 
-/-- Direct bridge from running `BinPcsVerify.verify u.row root claims pf t = .ok ()` to `binPcsPowAccepts`. -/
+/-- Direct bridge from running `BinPcsVerify.verify u.row.target.digestBytes u.row root claims pf t = .ok ()` to `binPcsPowAccepts`. -/
 theorem verify_ok_implies_binPcsPowAccepts (u : UniformPlanSpec) (root : Bytes)
     (claims : List (Claim E)) (pf : Proof) (t : Transcript)
-    (hok : BinPcsVerify.verify u.row root claims pf t = .ok ()) :
-    let cn := BinPcsVerify.coins u.row root claims pf t
+    (hok : BinPcsVerify.verify u.row.target.digestBytes u.row root claims pf t = .ok ()) :
+    let cn := BinPcsVerify.coins u.row.target.digestBytes u.row root claims pf t
     binPcsPowAccepts u.row root claims pf (cn.powWord, ((cn.eta, cn.alpha), (cn.rs, cn.qIdx))) = true :=
-  BinPcsVerify.verify_accept_binPcsVerifyAt u.row root claims pf t hok
+  BinPcsVerify.verify_accept_binPcsVerifyAt u.row.target.digestBytes u.row root claims pf t hok
 
 /-! ## 4. Concrete `SLBC` v2 Negative Teeth & Non-Vacuity Witness -/
 

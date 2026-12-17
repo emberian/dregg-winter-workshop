@@ -159,7 +159,7 @@ def fsTxOf (pf : Proof) (o : Oracles) (c : Coins) : OpTx :=
 
 /-- The transcript of a strategy's output at the coins the bound verifier over `p` draws. -/
 def fsTx (p : KeccakState → KeccakState) (r : Row) (out : Output) (o : Oracles) : OpTx :=
-  fsTxOf out.pf o (coinsBoundP p r out.pf (@stmtTranscript (Permutation.of p) r out))
+  fsTxOf out.pf o (coinsBoundP p r.target.digestBytes r out.pf (@stmtTranscript (Permutation.of p) r out))
 
 /-- **The Merkle openings are the oracles' values**: the stage-`0` fibers the query phase opens are
 `x0` at their positions, and every later-stage fiber it rebuilds (and hashes) is `o s` at its
@@ -429,9 +429,9 @@ theorem rebuildGo_queries (tws : Subspaces) (fc : Array (E × E)) (o : Oracles) 
 
 /-- **An accepted query phase answers every query of the oracle protocol**, when the opened data
 are the oracles' values. -/
-theorem iopQueries_of_queryPhase [Permutation] (r : Row) (root : Bytes) (pf : Proof)
+theorem iopQueries_of_queryPhase [Permutation] (db : Nat) (r : Row) (root : Bytes) (pf : Proof)
     (rFold : List (E × E)) (fin : List E) (qIdx : List Nat) (x0 : Nat → GF2_64) (o : Oracles)
-    (hq : queryPhase r root pf rFold fin qIdx = .ok ()) (hbind : BindsTo r pf x0 o rFold qIdx) :
+    (hq : queryPhase db r root pf rFold fin qIdx = .ok ()) (hbind : BindsTo r pf x0 o rFold qIdx) :
     iopQueries r x0 o rFold fin qIdx = true := by
   obtain ⟨hbase, hstages⟩ := hbind
   unfold queryPhase at hq
@@ -485,24 +485,24 @@ theorem length_runRounds [Permutation] (f : Nat → Transcript → (E × E) × T
     intro ih
     simp [ih]
 
-theorem length_foldStages [Permutation] (pf : Proof) (nStages : Nat) :
-    ∀ (ks : List Nat) (s i : Nat) (t : Transcript), (foldStages pf nStages ks s i t).1.length = ks.sum
+theorem length_foldStages [Permutation] (db : Nat) (pf : Proof) (nStages : Nat) :
+    ∀ (ks : List Nat) (s i : Nat) (t : Transcript), (foldStages db pf nStages ks s i t).1.length = ks.sum
   | [], _, _, _ => rfl
   | k :: ks, s, i, t => by
     simp only [foldStages]
     have h1 := length_runRounds (foldRound pf) k i t
     generalize runRounds (foldRound pf) i k t = rr at h1 ⊢
     obtain ⟨xs, t'⟩ := rr
-    have h2 := length_foldStages pf nStages ks (s + 1) (i + k)
-      (if s + 1 < nStages then t'.absorbDigest48 (pf.roots.getD s []) else t')
-    generalize foldStages pf nStages ks (s + 1) (i + k)
-      (if s + 1 < nStages then t'.absorbDigest48 (pf.roots.getD s []) else t') = ff at h2 ⊢
+    have h2 := length_foldStages db pf nStages ks (s + 1) (i + k)
+      (if s + 1 < nStages then t'.absorbDigest db (pf.roots.getD s []) else t')
+    generalize foldStages db pf nStages ks (s + 1) (i + k)
+      (if s + 1 < nStages then t'.absorbDigest db (pf.roots.getD s []) else t') = ff at h2 ⊢
     obtain ⟨ys, t''⟩ := ff
     simp only [List.length_append, List.sum_cons] at h1 h2 ⊢
     omega
 
-theorem length_coinsBound_rs [Permutation] (r : Row) (pf : Proof) (t : Transcript) :
-    (coinsBound r pf t).rs.length = r.folds.sum + r.finalVars := by
+theorem length_coinsBound_rs [Permutation] (db : Nat) (r : Row) (pf : Proof) (t : Transcript) :
+    (coinsBound db r pf t).rs.length = r.folds.sum + r.finalVars := by
   unfold coinsBound
   try dsimp only
   generalize (pf.lanes.foldl (fun t s => t.absorbExts s) (bindBound t)).challengeExt = a
@@ -511,8 +511,8 @@ theorem length_coinsBound_rs [Permutation] (r : Row) (pf : Proof) (t : Transcrip
   generalize t1.challengeExt = b
   obtain ⟨alpha, t2⟩ := b
   try dsimp only
-  have h1 := length_foldStages pf r.folds.length r.folds 0 0 t2
-  generalize foldStages pf r.folds.length r.folds 0 0 t2 = ff at h1 ⊢
+  have h1 := length_foldStages db pf r.folds.length r.folds 0 0 t2
+  generalize foldStages db pf r.folds.length r.folds 0 0 t2 = ff at h1 ⊢
   obtain ⟨fs, t3⟩ := ff
   try dsimp only
   have h2 := length_runRounds (tailRound pf) r.finalVars (totalFolds r) (t3.absorbExts pf.final)
@@ -615,15 +615,15 @@ bound verifier (over any permutation) accepts a proof at a row whose fold schedu
 polynomial cover the word's variables, and the leaves its Merkle checks hash are `x0` and the
 oracles `o` at their positions (`BindsTo`), then the proof's transcript at the coins the verifier
 drew has `openRounds r` rounds and `iopAccepts` holds of it. -/
-theorem iopAccepts_fsTxOf [Permutation] (r : Row) (hfv : r.folds.sum + r.finalVars = wordVars r)
+theorem iopAccepts_fsTxOf [Permutation] (db : Nat) (r : Row) (hfv : r.folds.sum + r.finalVars = wordVars r)
     (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript)
     (x0 : Nat → GF2_64) (o : Oracles)
-    (hacc : verifyBound r root claims pf t = .ok ())
-    (hbind : BindsTo r pf x0 o ((coinsBound r pf t).rs.take (totalFolds r)) (coinsBound r pf t).qIdx) :
-    (fsTxOf pf o (coinsBound r pf t)).length = openRounds r ∧
-      iopAccepts r x0 claims (fsTxOf pf o (coinsBound r pf t)) = true := by
-  have hlen : (coinsBound r pf t).rs.length = wordVars r := by rw [length_coinsBound_rs, hfv]
-  obtain ⟨hcl, hsh, hcols, hsc, hnz, hpow, _, hq⟩ := (verifyBound_ok_iff r root claims pf t).mp hacc
+    (hacc : verifyBound db r root claims pf t = .ok ())
+    (hbind : BindsTo r pf x0 o ((coinsBound db r pf t).rs.take (totalFolds r)) (coinsBound db r pf t).qIdx) :
+    (fsTxOf pf o (coinsBound db r pf t)).length = openRounds r ∧
+      iopAccepts r x0 claims (fsTxOf pf o (coinsBound db r pf t)) = true := by
+  have hlen : (coinsBound db r pf t).rs.length = wordVars r := by rw [length_coinsBound_rs, hfv]
+  obtain ⟨hcl, hsh, hcols, hsc, hnz, hpow, _, hq⟩ := (verifyBound_ok_iff db r root claims pf t).mp hacc
   have hshape : pf.lanes.length = claims.length ∧ pf.sumcheck.length = wordVars r ∧
       pf.terms.length = totalFolds r ∧ pf.final.length = 2 ^ r.finalVars + 1 := by
     simp only [shapeBad, Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hsh
@@ -635,7 +635,7 @@ theorem iopAccepts_fsTxOf [Permutation] (r : Row) (hfv : r.folds.sum + r.finalVa
   unfold iopAccepts
   rw [mergedProof_fsTxOf r pf o _ hlen hshape.2.1 hshape.2.2.1 htf, coinsOf_fsTxOf r pf o _ hlen,
     mergedOracles_fsTxOf r pf o _ hlen (by omega)]
-  have hiq := iopQueries_of_queryPhase r root pf _ pf.final _ x0 o hq hbind
+  have hiq := iopQueries_of_queryPhase db r root pf _ pf.final _ x0 o hq hbind
   simp only [hcl, hshape.1, hshape.2.2.2, hcols, hsc, hiq, Bool.not_false, beq_self_eq_true,
     Bool.true_and, Bool.and_true, hpow]
   by_cases h0 : r.powBits = 0
@@ -647,10 +647,11 @@ theorem accepts_iopAccepts (p : KeccakState → KeccakState) (r : Row)
     (hfv : r.folds.sum + r.finalVars = wordVars r) (out : Output) (x0 : Nat → GF2_64) (o : Oracles)
     (hacc : Accepts p r out)
     (hbind : BindsTo r out.pf x0 o
-      ((coinsBoundP p r out.pf (@stmtTranscript (Permutation.of p) r out)).rs.take (totalFolds r))
-      (coinsBoundP p r out.pf (@stmtTranscript (Permutation.of p) r out)).qIdx) :
+      ((coinsBoundP p r.target.digestBytes r out.pf (@stmtTranscript (Permutation.of p) r out)).rs.take
+        (totalFolds r))
+      (coinsBoundP p r.target.digestBytes r out.pf (@stmtTranscript (Permutation.of p) r out)).qIdx) :
     (fsTx p r out o).length = openRounds r ∧ iopAccepts r x0 out.claims (fsTx p r out o) = true :=
-  @iopAccepts_fsTxOf (Permutation.of p) r hfv out.root out.claims out.pf _ x0 o hacc hbind
+  @iopAccepts_fsTxOf (Permutation.of p) r.target.digestBytes r hfv out.root out.claims out.pf _ x0 o hacc hbind
 
 #assert_std_axioms fill_spec rebuildGo_queries iopQueries_of_queryPhase length_coinsBound_rs
   iopAccepts_fsTxOf accepts_iopAccepts

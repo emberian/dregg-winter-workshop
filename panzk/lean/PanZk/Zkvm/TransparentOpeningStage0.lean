@@ -71,7 +71,7 @@ theorem chunks_range' {α : Type} (n K : Nat) (hn : 0 < n) (g : Nat → α) :
 /-- **A leaf digest on words.** `hashLeafGf 0 q` of the fiber whose symbols are the words `ws` is the
 first six lanes of the program's sponge over `ws` and `q` under `0x1A`. -/
 theorem hashLeafGf_words (ws : List (BitVec 64)) (qw : BitVec 64) :
-    hashLeafGf 0 qw.toNat (ws.map fun w => Dsig.BinField.GF2_64.ofNat w.toNat) =
+    hashLeafGf 48 0 qw.toNat (ws.map fun w => Dsig.BinField.GF2_64.ofNat w.toNat) =
       dig6 (stAfter (ws ++ [qw]) 0x1A ((ws ++ [qw]).length / 17 + 1) ((ws ++ [qw]).length / 17 + 1)) := by
   rw [← sponge_words]
   unfold hashLeafGf
@@ -139,7 +139,7 @@ theorem sampleQueries_lt [Dsig.Emit.Duplex.Permutation] (bits : Nat) : ∀ (n : 
 
 theorem coinsBound_qIdx [Dsig.Emit.Duplex.Permutation] (r : Row) (pf : Dsig.Spine.BinPcsVerify.Proof)
     (t : Dsig.Spine.BinPcsVerify.Transcript) :
-    ∃ t', (Dsig.Spine.BinPcsVerify.coinsBound r pf t).qIdx =
+    ∃ t', (Dsig.Spine.BinPcsVerify.coinsBound 48 r pf t).qIdx =
       (Dsig.Spine.BinPcsVerify.sampleQueries (d0 r - r.folds.headD 0) r.queries t').1 := ⟨_, rfl⟩
 
 theorem flatMap_two_zero {α β : Type} (f g : α → β) (a : α) (l : List α) :
@@ -185,8 +185,8 @@ theorem opening_root0 (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
     (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64)
     (ks : Dsig.Emit.KeccakState)
     (hks : ∀ j < 25, (Dsig.Emit.getLaneKs ks j).toBitVec = heapStream heap 0#64 (stateWord r + j)) :
-    rootFromOpening 0 (d0 r - r.folds.headD 0) (((queryList r heap).zip (chunks (2 ^ r.folds.headD 0)
-      ((arenaProof r heap).openings.headD default).base)).map fun (q, f) => (q, hashLeafGf 0 q f))
+    rootFromOpening 48 0 (d0 r - r.folds.headD 0) (((queryList r heap).zip (chunks (2 ^ r.folds.headD 0)
+      ((arenaProof r heap).openings.headD default).base)).map fun (q, f) => (q, hashLeafGf 48 0 q f))
       ((arenaProof r heap).openings.headD default).sibs = some (digestW (heapStream heap 0#64) (rootWord r)) := by
   obtain ⟨hne, -, hk, hh, hnq, hnqq, -, -, hsC⟩ := TransparentOpeningQuery.queryChecked_facts _ _
     (TransparentOpeningQuery.opening_queryChecked steps calls op r desc rootPos claimOff hop hchk)
@@ -309,7 +309,7 @@ theorem opening_root0 (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
     · exact hqne h
     · rw [hql] at hqne; simp at h hqne; omega
   · rw [List.map_map]
-    have : ((fun x : Item => x.1) ∘ fun x : Nat × List Dsig.BinField.GF2_64 => (x.1, hashLeafGf 0 x.1 x.2)) = Prod.fst :=
+    have : ((fun x : Item => x.1) ∘ fun x : Nat × List Dsig.BinField.GF2_64 => (x.1, hashLeafGf 48 0 x.1 x.2)) = Prod.fst :=
       funext fun _ => rfl
     rw [this, List.map_fst_zip (by omega)]
     exact hinc

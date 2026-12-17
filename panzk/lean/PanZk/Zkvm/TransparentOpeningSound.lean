@@ -318,7 +318,7 @@ def StagesOk (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (L : Nat �
   let op0 := pf.openings.headD default
   V 0 = ((L 0).zip (chunks (2 ^ f0) op0.base)).map (fun (q, f) =>
       foldFiber tws fc q f0 0 (f.map Dsig.Crypto.RingSwitchSubfield.ofLimb0)) ∧
-    rootFromOpening 0 (d0 r - f0) (((L 0).zip (chunks (2 ^ f0) op0.base)).map fun (q, f) => (q, hashLeafGf 0 q f))
+    rootFromOpening 48 0 (d0 r - f0) (((L 0).zip (chunks (2 ^ f0) op0.base)).map fun (q, f) => (q, hashLeafGf 48 0 q f))
       op0.sibs = some (digestW W (rootWord r)) ∧
     LaterOk tws fc pf L V r.folds.tail 1 f0 ∧
     MerkleLater pf r.folds.tail 1 (d0 r - f0) (stagesOf pf L V r.folds.tail 1) ∧
@@ -347,8 +347,8 @@ def StagesRest (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (L : Nat 
 /-- `StagesOk` from stage `0`'s opening to the root and the rest. -/
 theorem stagesOk_of_rest (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (L : Nat → List Nat)
     (V : Nat → List E)
-    (hroot : rootFromOpening 0 (d0 r - r.folds.headD 0) (((L 0).zip (chunks (2 ^ r.folds.headD 0)
-      ((arenaProof r heap).openings.headD default).base)).map fun (q, f) => (q, hashLeafGf 0 q f))
+    (hroot : rootFromOpening 48 0 (d0 r - r.folds.headD 0) (((L 0).zip (chunks (2 ^ r.folds.headD 0)
+      ((arenaProof r heap).openings.headD default).base)).map fun (q, f) => (q, hashLeafGf 48 0 q f))
       ((arenaProof r heap).openings.headD default).sibs = some (digestW (heapStream heap 0#64) (rootWord r)))
     (h : StagesRest r heap L V) : StagesOk r heap L V :=
   ⟨h.1, hroot, h.2.1, h.2.2.1, h.2.2.2⟩
@@ -360,7 +360,7 @@ theorem queryPhase_of_stages (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec
     (hsum : r.folds.sum = totalFolds r)
     (hq : queryList r heap = dedupSorted ((coinsAt r (heapStream heap 0#64)).qIdx.mergeSort (· ≤ ·)))
     (h : ∃ L V, L 0 = queryList r heap ∧ StagesOk r heap L V) :
-    queryPhase r (digestW (heapStream heap 0#64) (rootWord r)) (arenaProof r heap)
+    queryPhase 48 r (digestW (heapStream heap 0#64) (rootWord r)) (arenaProof r heap)
       ((coinsAt r (heapStream heap 0#64)).rs.take (totalFolds r)) (arenaProof r heap).final
       (coinsAt r (heapStream heap 0#64)).qIdx = .ok () := by
   obtain ⟨L, V, hL0, hV0, hroot, hlater, hmerkle, hfin⟩ := h
@@ -416,17 +416,17 @@ theorem verifyBound_of_obligations (r : Row) (heap : BitVec 64 → BitVec 64 × 
     (hq : queryList r heap = dedupSorted ((coinsAt r (heapStream heap 0#64)).qIdx.mergeSort (· ≤ ·)))
     (hshape : claimsBad r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] = false ∧
       shapeBad r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) = false)
-    (hcoins : coinsBound r (arenaProof r heap) t = coinsAt r (heapStream heap 0#64))
+    (hcoins : coinsBound 48 r (arenaProof r heap) t = coinsAt r (heapStream heap 0#64))
     (hpow : (coinsAt r (heapStream heap 0#64)).powWord % 2 ^ r.powBits = 0)
     (hnonce : r.powBits = 0 → (arenaProof r heap).nonce = 0)
     (hcols : colsOk [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) = true)
     (hend : sumcheckOk r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap)
       (coinsAt r (heapStream heap 0#64)) = true)
-    (hroot0 : rootFromOpening 0 (d0 r - r.folds.headD 0) (((queryList r heap).zip (chunks (2 ^ r.folds.headD 0)
-      ((arenaProof r heap).openings.headD default).base)).map fun (q, f) => (q, hashLeafGf 0 q f))
+    (hroot0 : rootFromOpening 48 0 (d0 r - r.folds.headD 0) (((queryList r heap).zip (chunks (2 ^ r.folds.headD 0)
+      ((arenaProof r heap).openings.headD default).base)).map fun (q, f) => (q, hashLeafGf 48 0 q f))
       ((arenaProof r heap).openings.headD default).sibs = some (digestW (heapStream heap 0#64) (rootWord r)))
     (h : Obligations r heap) :
-    verifyBound r (digestW (heapStream heap 0#64) (rootWord r))
+    verifyBound 48 r (digestW (heapStream heap 0#64) (rootWord r))
       [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) t = .ok () := by
   rw [verifyBound_ok_iff, hcoins]
   obtain ⟨L, V, hL0, hrest⟩ := h.stages

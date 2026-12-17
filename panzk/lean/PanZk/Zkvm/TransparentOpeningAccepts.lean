@@ -62,7 +62,7 @@ theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat �
     (hobl : Obligations r heap) (ks : Dsig.Emit.KeccakState)
     (hks : ∀ j < 25, (Dsig.Emit.getLaneKs ks j).toBitVec =
       (TransparentDuplex.stateOf (perm 12) calls (heapStream heap (heap r0.arg0).1)).getD j 0#64) :
-    verifyBound r (digestW (heapStream heap (heap r0.arg0).1) rootPos)
+    verifyBound 48 r (digestW (heapStream heap (heap r0.arg0).1) rootPos)
       [claimAt (heapStream heap (heap (r0.arg0 + 1#64)).1) claimOff 6 r.bitVars] (arenaProof r heap)
       (resumed ks) = .ok () := by
   obtain ⟨hS, hR, hC, -⟩ := TransparentDuplex.opening_inputs steps calls op rootPos claimOff r.bitVars

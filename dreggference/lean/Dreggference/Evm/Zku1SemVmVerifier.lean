@@ -846,9 +846,10 @@ open Dsig.Spine.BinPcsVerify Dsig.Spine.BinPcsVerifyKat Dsig.BinField Dsig.Piop 
 /-- `(state, sigma, plan, wire, final claim, sumcheckOk)` of a `BinPcsVerifyKatData` case. -/
 @[never_extract] def roundChainCase (name : String) : Option (List Nat × List Nat × List Nat × List UInt8 × List Nat × Bool) := do
   let c ← find name
-  let pf ← decodeProof c.proof
   let r ← rowOf c.desc
-  let t := bindStatement r c.root c.claims (Transcript.new c.proto)
+  let db ← widthOf c.desc
+  let pf ← decodeProof db c.proof
+  let t := bindStatement db r c.root c.claims (Transcript.new c.proto)
   let t := pf.lanes.foldl (fun t s => t.absorbExts s) t
   let (eta, t) := t.challengeExt
   let (alpha, t) := t.challengeExt
@@ -867,7 +868,7 @@ open Dsig.Spine.BinPcsVerify Dsig.Spine.BinPcsVerifyKat Dsig.BinField Dsig.Piop 
     let (c0, c2) := pf.sumcheck.getD (tf + j) (zero, zero)
     (2, extsBytes [c0, c2])
   let parts := foldPart ++ finPart ++ tailPart
-  let cn := coins r c.root c.claims pf (Transcript.new c.proto)
+  let cn := coins db r c.root c.claims pf (Transcript.new c.proto)
   pure (ksWords t.d.st, extWords sig, parts.map (·.1), parts.flatMap (·.2),
     extWords (claimGo pf tf 0 sig cn.rs), sumcheckOk r c.claims pf cn)
 
@@ -911,10 +912,10 @@ def katChecks (_ : Unit) : List (String × Bool) := [
   -- `BinPcsVerify.hashNode` / `rootFromOpening`'s.
   ("merkle node: Rust digest", callNode 3 7 21 (unhex Kat.nodeChildren) == some (unhex Kat.nodeDigest)),
   ("merkle node: Lean model", callNode 3 7 21 (unhex Kat.nodeChildren) ==
-    some (Dsig.Spine.BinPcsVerify.hashNode 3 7 21 ((unhex Kat.nodeChildren).take 48) ((unhex Kat.nodeChildren).drop 48))),
+    some (Dsig.Spine.BinPcsVerify.hashNode 48 3 7 21 ((unhex Kat.nodeChildren).take 48) ((unhex Kat.nodeChildren).drop 48))),
   ("merkle paths", Kat.pathKats.all fun (tree, idx, leaf, path, root) =>
     let (l, p, r) := (unhex leaf, unhex path, unhex root)
-    let model := Dsig.Spine.BinPcsVerify.rootFromOpening tree (p.length / 48)
+    let model := Dsig.Spine.BinPcsVerify.rootFromOpening 48 tree (p.length / 48)
       [(idx, Dsig.Emit.turboShake256List (l ++ Dsig.Spine.BinPcsVerify.leafAddr tree idx) 0x1A 48)]
       ((List.range (p.length / 48)).map fun i => (p.drop (48 * i)).take 48)
     callPathRoot tree idx l p == some r && model == some r && callVerifyPath tree idx l p r == some 1),
