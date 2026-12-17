@@ -17,10 +17,6 @@ use crate::lean_arena::{Arena, arena_ops};
 use crate::word_ops::{WordBlockRef, WordSystem};
 
 unsafe extern "C" {
-    fn sw_stride_sum(cx: u64, t: u64, zb: u64, k: u64, wb: u64, n: u64, base: u64, stride: u64, count: u64) -> u64;
-}
-
-unsafe extern "C" {
     fn wr_words_ok(cx: u64) -> u8;
     fn wr_row_vars(cx: u64) -> u64;
     fn wr_word_vars(cx: u64) -> u64;
@@ -40,9 +36,9 @@ unsafe extern "C" fn wr_add_eq_mul(cx: u64, a: u64, h: u64, b: u64, n: u64, i: u
 /// `WordRowsC.Ops.strideSum`: the compiled `WiringC.strideSum` on the same arena.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wr_stride_sum(cx: u64, t: u64, zb: u64, k: u64, wb: u64, n: u64, base: u64, stride: u64, count: u64) -> u64 {
-    // SAFETY: the caller's `cx` is the arena of the running evaluation; `sw_stride_sum` reaches
-    // it only through the `sw_*` operations, each given `cx`.
-    unsafe { sw_stride_sum(cx, t, zb, k, wb, n, base, stride, count) }
+    // SAFETY: the caller's `cx` is the arena of the running evaluation, and nothing else borrows
+    // it during the call.
+    crate::wiring_lean::stride_sum(unsafe { crate::lean_arena::arena(cx) }, t, zb, k, wb, n, base, stride, count)
 }
 
 /// One row table in the layout `WordRowsC`'s module doc fixes: `[n, oC, oO, oT]`, the constants,

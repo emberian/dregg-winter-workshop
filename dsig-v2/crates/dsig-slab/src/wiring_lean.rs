@@ -48,6 +48,17 @@ unsafe extern "C" {
     #[cfg(test)]
     fn sw_wiring_target(cx: u64, t: u64, mu: u64) -> u64;
     fn sw_wiring_receive(cx: u64, t: u64, bw: u64, nb: u64) -> u64;
+    fn sw_stride_sum(cx: u64, t: u64, zb: u64, k: u64, wb: u64, n: u64, base: u64, stride: u64, count: u64) -> u64;
+}
+
+/// The compiled `WiringC.strideSum` on `arena`, for another compiled module whose scratch list is
+/// that arena (`WordRowsC.Ops.strideSum`): the `sw_*` operations it calls take the address
+/// [`call`] makes, not the arena's own.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stride_sum(arena: &mut Arena, t: u64, zb: u64, k: u64, wb: u64, n: u64, base: u64, stride: u64, count: u64) -> u64 {
+    // SAFETY: the compiled code reaches `arena` only through the `sw_*` operations, each given
+    // the address `call` passes, for the duration of this call.
+    call(arena, |cx| unsafe { sw_stride_sum(cx, t, zb, k, wb, n, base, stride, count) })
 }
 
 /// The messages of `WiringC.receive` by tag: the block shares (`0`), the rounds `[c0, c2]` (`1`)
