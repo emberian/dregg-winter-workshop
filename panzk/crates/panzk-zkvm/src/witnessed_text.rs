@@ -23,7 +23,7 @@ use crate::sem_vm::{SemEffect, SemVmError, SemVmProgram};
 /// The Lean-emitted string-body check book.
 pub const STR_CHECK_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_str_check.sembook");
 /// SHA-256 of [`STR_CHECK_SEMBOOK`].
-pub const STR_CHECK_SEMBOOK_SHA256: &str = "443d6a9a19380802860a7ab23c01adb66b2b6a9da85c4bdfd431d2d17cc5156c";
+pub const STR_CHECK_SEMBOOK_SHA256: &str = "4430b507c63430c050e9715a2ef30b7be65ac54aec6e756c65fc5b62c839e781";
 
 /// The cell where the string-body check reads its transition table (Lean: the entry's `tb`).
 pub const TABLE_CELL: u64 = 0;

@@ -10,7 +10,8 @@ bytes of the run, the form a circuit can check one byte at a time with a table r
 
 States: `0 .. 7` are "plain text" with the UTF-8 automaton (`utf8Step`) in state `u`; `8` after a
 backslash; `9 .. 11` after `\u`, `\u0`, `\u00`; `12` after `\u000`, `13` after `\u001`; `15`
-refused (absorbing; `14` is unused and goes to `15`). Only the canonical escapes of `escByte` are
+refused (absorbing). State `14` is a second automaton sharing the table: a header value
+(`HeaderSafe`, printable ASCII and space), which stays in `14`. Only the canonical escapes of `escByte` are
 accepted: the seven short escapes and `\u00XY` in lowercase for the control bytes without a short
 form. The UTF-8 automaton runs over the raw bytes; escapes are ASCII and keep its state
 (`utf8Run_esc`), so it accepts the run iff it accepts the decoded value.
@@ -40,6 +41,7 @@ def strScanStep (s b : Nat) : Nat :=
   else if s = 11 then (if b = 48 then 12 else if b = 49 then 13 else 15)
   else if s = 12 then (if (48 ≤ b ∧ b ≤ 55) ∨ b = 98 ∨ b = 101 ∨ b = 102 then 0 else 15)
   else if s = 13 then (if (48 ≤ b ∧ b ≤ 57) ∨ (97 ≤ b ∧ b ≤ 102) then 0 else 15)
+  else if s = 14 then (if 32 ≤ b ∧ b ≤ 126 then 14 else 15)
   else 15
 
 /-- The automaton over a run of bytes. -/
@@ -253,6 +255,21 @@ theorem strScan_iff_strBody (b : Bytes) (hb : ByteRange b) :
     have := esc_of_strBody _ hs
     exact ⟨s, List.append_cancel_right this, hu⟩
 
+/-! ## Header values -/
+
+/-- **The header-value automaton.** From state `14`, the scanner stays in `14` exactly on runs of
+printable ASCII and space, the values `HeaderSafe` allows in a request header. -/
+theorem strScan_header_iff (b : Bytes) : strScanRun 14 b = 14 ↔ (∀ x ∈ b, 32 ≤ x ∧ x ≤ 126) := by
+  induction b with
+  | nil => simp
+  | cons x b ih =>
+    rw [strScanRun_cons]
+    by_cases hx : 32 ≤ x ∧ x ≤ 126
+    · have : strScanStep 14 x = 14 := by simp [strScanStep, hx]
+      rw [this, ih]; simp [hx]
+    · have : strScanStep 14 x = 15 := by simp [strScanStep, hx]
+      rw [this, strScanRun_15]; simp [hx]
+
 /-! ## The transition table -/
 
 /-- Row `s · 256 + b` of the table is `[strScanStep s b]`: the public table a circuit certifies
@@ -283,4 +300,5 @@ example : strScanRun 0 [195] = 1 ∧ strScanRun 0 [92, 117, 48] = 10 := by decid
 end PanZk.WitnessedCall
 
 #assert_std_axioms PanZk.WitnessedCall.strScan_iff PanZk.WitnessedCall.strScan_iff_strBody
+  PanZk.WitnessedCall.strScan_header_iff
   PanZk.WitnessedCall.strScanRun_esc PanZk.WitnessedCall.strScanStep_lt
