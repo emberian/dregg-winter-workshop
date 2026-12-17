@@ -1,0 +1,93 @@
+//! Roofline of the BinPcs kernels: each kernel run alone on its own submission, timed by the GPU's
+//! timestamps (`Device::last_kernel_ms`, least of `--reps` runs, default 5), at the shapes of a
+//! `2^bits`-bit Classical128 commitment (`--bits 27,30`). One line per kernel: milliseconds,
+//! bytes read and written, GB/s against the RX 6750 XT's 432 GB/s, and where products dominate,
+//! GF(2^64) products per second (a BinExt product counted as 15 GF(2^64) products, Karatsuba
+//! over its five limbs). Then the whole opening, phase by phase (`DSIG_PCS_TRACE` lines).
+
+use std::rc::Rc;
+
+use dsig_binfield::pcs::{self, BinPcsParams, BinTarget};
+use dsig_binfield::poly::mle_eval_bits;
+use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_field::rng::SplitMix64;
+use dsig_vulkan::Device;
+use dsig_vulkan::binpcs::GpuBinPcsAccelerator;
+
+const PEAK_GBS: f64 = 432.0;
+
+fn least(dev: &Device, reps: usize, mut f: impl FnMut()) -> f64 {
+    (0..reps)
+        .map(|_| {
+            f();
+            dev.last_kernel_ms().expect("GPU timestamps")
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn line(what: &str, ms: f64, bytes: f64, gf64_products: f64) {
+    let gbs = bytes / ms / 1e6;
+    let prod = if gf64_products > 0.0 { format!("  {:>7.2} G GF(2^64) products/s", gf64_products / ms / 1e6) } else { String::new() };
+    println!("roofline  {what:<44} {ms:>9.3} ms  {:>8.1} MB  {gbs:>7.1} GB/s ({:>5.1}% of {PEAK_GBS}){prod}", bytes / 1e6, 100.0 * gbs / PEAK_GBS);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |name: &str| args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone());
+    let bits: Vec<usize> = arg("--bits").map_or(vec![27, 30], |s| s.split(',').map(|x| x.parse().unwrap()).collect());
+    let reps: usize = arg("--reps").map_or(5, |s| s.parse().unwrap());
+    let dev = Rc::new(Device::open().expect("open Vulkan GPU"));
+    println!("GPU: {} | CPU threads {} | load {}", dev.info().name, dsig_field::par::threads(), std::fs::read_to_string("/proc/loadavg").unwrap_or_default().trim());
+    let mut rng = SplitMix64::new(0x700F);
+    for &bv in &bits {
+        let shipped = BinPcsParams::for_target(bv, BinTarget::Classical128).unwrap();
+        let params = BinPcsParams::new_with_schedule(bv, shipped.log_inv_rate, shipped.fold_schedule.clone(), shipped.final_vars, shipped.target, 0).unwrap();
+        let m = params.word_vars;
+        let d0 = m + params.log_inv_rate;
+        let k0 = params.fold_schedule[0];
+        let n = 1usize << m;
+        let n_code = 1usize << d0;
+        println!("\n== 2^{bv} bits: 2^{m} words, code 2^{d0}, first fold {k0}");
+        let words: Vec<u64> = (0..n).map(|_| rng.next_u64()).collect();
+        let subs = params.subspaces(m + 1);
+
+        // Commit: Mobius (m in-place XOR layers), the LCH transform (m layers of 2^(d0-1)
+        // butterflies, one GF(2^64) product each), the stage-0 tree (TurboSHAKE256 over the code).
+        let ms = least(&dev, reps, || drop(dev.binpcs_mobius_gf64(&words).unwrap()));
+        let passes = 1.0 + (m.saturating_sub(11) as f64 / 4.0).ceil();
+        line("commit: mobius", ms, passes * 2.0 * 8.0 * n as f64, 0.0);
+        let coeffs: Vec<GF2_64> = words.iter().map(|&w| GF2_64(w)).collect();
+        let ms = least(&dev, reps, || drop(dev.binpcs_additive_fft(&coeffs, d0, &subs).unwrap()));
+        let passes = 1.0 + ((d0.saturating_sub(10)).min(m) as f64 / 3.0).ceil();
+        line("commit: LCH transform", ms, passes * 2.0 * 8.0 * n_code as f64, m as f64 * (n_code / 2) as f64);
+        let code: Vec<GF2_64> = (0..n_code).map(|_| GF2_64(rng.next_u64())).collect();
+        let ms = least(&dev, reps, || drop(dev.bin_merkle_tree_gf64(0, &code, 1 << k0).unwrap()));
+        let leaves = n_code >> k0;
+        line("commit: stage-0 tree (TurboSHAKE256)", ms, 8.0 * n_code as f64 + 2.0 * 48.0 * leaves as f64, 0.0);
+        let perms = leaves as f64 * ((8.0 * (1u64 << k0) as f64 + 9.0) / 136.0).ceil() + leaves as f64;
+        println!("roofline  {:<44} {:>9.2} G Keccak-p[1600,12]/s", "commit: stage-0 tree", perms / ms / 1e6);
+        // The old stage-0 code fold (before 31e0c7c0d): 2^(d0-1) + .. products of BinExt by GF(2^64)
+        // and BinExt by BinExt.
+        let steps: Vec<(BinExt, BinExt)> =
+            (0..k0).map(|_| (BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))), BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))))).collect();
+        let ms = least(&dev, reps, || drop(dev.binpcs_fold_code_base(&code, 0, &steps, &subs).unwrap()));
+        let prods = 2.0 * 5.0 * (n_code / 2) as f64 + 2.0 * 15.0 * (n_code / 2) as f64;
+        line("open (before): stage-0 code fold", ms, 8.0 * n_code as f64 + 40.0 * (n_code >> k0) as f64, prods);
+
+        // The opening on a GPU state, phase by phase.
+        let accel = Rc::new(GpuBinPcsAccelerator::new(dev.clone()).unwrap());
+        let (_, st) = accel.commit_binpcs(&params, &words).unwrap();
+        let z: Vec<BinExt> = (0..bv).map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
+        let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
+        for _ in 0..2 {
+            let t0 = std::time::Instant::now();
+            let k_before = accel.stats().gpu_kernel_ms;
+            let _ = pcs::open(&params, &st, &claims, &mut BinTranscript::new(b"roofline")).unwrap();
+            println!(
+                "opening wall {:.2} ms, GPU kernels {:.2} ms",
+                t0.elapsed().as_secs_f64() * 1e3,
+                accel.stats().gpu_kernel_ms - k_before
+            );
+        }
+    }
+}
