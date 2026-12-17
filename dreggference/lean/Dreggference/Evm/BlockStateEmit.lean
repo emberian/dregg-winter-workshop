@@ -610,23 +610,32 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
     | .br _ => "branch" | .ext _ => "extension" | .aleaf .. => "account leaf"
     | .sleaf .. => "storage leaf" | .akey => "address key" | .skey => "slot key"
   let L := B.lanes
-  IO.println s!"node templates: {L.length} distinct, {(L.map (·.count)).sum} instances"
+  let calls (e : Entry) : Nat := (e.c.calls.map fun b => b.instances).sum
+  let terms (e : Entry) : Nat := (e.c.base.andRows.map Dsig.Cost.Circuit.rowTerms).sum
+  let range (xs : List Nat) : String :=
+    match xs.min?, xs.max? with
+    | some a, some b => if a == b then s!"{a}" else s!"{a}..{b}"
+    | _, _ => "-"
+  IO.println s!"node templates: {L.length} distinct, {(L.map (·.count)).sum} instances; {(L.filter (!·.lifted)).length} not lifted"
+  IO.println "  kind: templates, instances; per instance words, glue rows, Keccak-f calls; over all instances rows, words, calls; terms of each template once"
   for k in ["branch", "extension", "account leaf", "storage leaf", "address key", "slot key"] do
     let es := L.filter fun e => kind e.t == k
-    IO.println s!"  {k}: {es.length} templates, {(es.map (·.count)).sum} instances, {(es.map fun e => e.count * tmplPerms e.t).sum} Keccak-f"
-  let mut proverRows := 0
-  let mut tmplTerms := 0
-  for e in L do
-    proverRows := proverRows + e.count * e.c.andRows.length
-    tmplTerms := tmplTerms + (e.c.andRows.map Dsig.Cost.Circuit.rowTerms).sum
-  IO.println s!"template rows over all instances {proverRows}; template terms, each template once {tmplTerms}; lane words {laneWords L}"
+    IO.println s!"  {k}: {es.length}, {(es.map (·.count)).sum}; {range (es.map (·.n))}, {range (es.map (·.c.base.andRows.length))}, {range (es.map calls)}; {(es.map fun e => e.count * e.c.base.andRows.length).sum}, {(es.map fun e => e.count * e.n).sum}, {(es.map fun e => e.count * calls e).sum}; {(es.map terms).sum}"
+  let proverRows := (L.map fun e => e.count * e.c.base.andRows.length).sum
+  let tmplTerms := (L.map terms).sum
+  let laneCalls := (L.map fun e => e.count * calls e).sum
+  IO.println s!"template glue rows over all instances {proverRows}; lane words {laneWords L}; Keccak-f calls {laneCalls}; template terms, each template once {tmplTerms}"
   if let some o := out then
     IO.FS.createDirAll o
     IO.FS.writeFile s!"{o}/block_state_templates.tsv" <| String.join <| L.map fun e =>
-      s!"{repr e.t}\t{e.count}\t{e.n}\t{e.c.andRows.length}\t{tmplPerms e.t}\n"
+      s!"{repr e.t}\t{e.count}\t{e.n}\t{e.c.base.andRows.length}\t{calls e}\t{terms e}\n"
   let circ := stateCircuit B
-  let flatTerms := (circ.andRows.map Dsig.Cost.Circuit.rowTerms).sum
-  IO.println s!"the block's own rows (links, constants, small checks) {circ.andRows.length}, {flatTerms} terms; words {circ.numWords}"
+  let flatTerms := (circ.base.andRows.map Dsig.Cost.Circuit.rowTerms).sum
+  IO.println s!"the block's own rows (links, constants, small checks) {circ.base.andRows.length}, {flatTerms} terms; words {circ.base.numWords}"
+  let sh := Dsig.Cost.Circuit.Shape.ofCircuit circ
+  let p := Dsig.Cost.Circuit.circuitIr
+  IO.println s!"whole circuit: words {sh.words}, rows {sh.rows}, prover terms {sh.terms}, verifier terms {sh.verifierTerms}; Keccak-f calls {(circ.calls.map (·.instances)).sum}"
+  IO.println s!"cost model ({p.calibration}): prover {Dsig.Cost.Circuit.proverPs p sh / 1000000000} ms without Keccak, verifier {Dsig.Cost.Circuit.verifierPs p sh / 1000000000} ms"
   return if ok && (count.isSome || b.rootAfter = word32 r.postRoot) then 0 else 1
 
 end Dreggference.Evm.BlockStateEmit

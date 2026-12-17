@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.BlockLeaf
 import Dsig.Compiler.SlabCall
+import PanZk.Keccak.KeccakCall
 
 /-!
 # Merkle-Patricia nodes as a library of templates
@@ -45,6 +46,8 @@ open Dreggference.Evm.TrieKey Dreggference.Evm.TrieAcct Dreggference.Evm.StateHo
 open Dreggference.Evm.TrieOpen Dreggference.Evm.BlockLeaf
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open Dsig.Compiler.SlabKeccak
+open PanZk.Keccak.KeccakCall (keccakFCo keccakFSlot gadget slotBases)
+open Dsig.Compiler
 set_option autoImplicit false
 
 /-! ## Ports -/
@@ -237,33 +240,203 @@ theorem Tmpl.circ_fact {t : Tmpl} (ht : t.ok = true) {v : Nat → BitVec 64} (hs
 
 #assert_std_axioms Tmpl.circ_fact
 
+/-! ## A template's facts read only its ports and its digest words -/
+
+theorem wordBytes_agree {w w' : Nat → BitVec 64} {ks : List Nat} (h : ∀ k ∈ ks, w k = w' k) :
+    wordBytes w ks = wordBytes w' ks := by
+  unfold wordBytes; rw [List.map_congr_left h]
+
+theorem valOf_congr {w w' : Nat → BitVec 64} {xs ys : List WWord} (h : xs.map (·.val w) = ys.map (·.val w')) :
+    valOf w xs = valOf w' ys := by
+  unfold valOf linsOf
+  rw [Sym.linsVal_eq_natLE, Sym.linsVal_eq_natLE, List.map_map, List.map_map]
+  simp only [Function.comp_def, WWord.eval_lin]
+  rw [h]
+
+theorem hashed_congr {w w' : Nat → BitVec 64} {d d' : WVec 4} {n : Node} (hd : d.vals w = d'.vals w') :
+    Hashed w d n → Hashed w' d' n := by
+  unfold Hashed Digest; rw [wordBytes_vals, wordBytes_vals, hd]; exact id
+
+theorem mem_wv4 {o k : Nat} (h : k ∈ (wv4 o).indices) : o ≤ k ∧ k < o + 4 := by
+  simp [wv4, ww4, WVec.indices] at h
+  omega
+
+theorem mem_ww4 {o : Nat} {x : WWord} (h : x ∈ ww4 o) : o ≤ x.idx ∧ x.idx < o + 4 := by
+  simp only [ww4, List.mem_cons, List.not_mem_nil, or_false] at h
+  rcases h with rfl | rfl | rfl | rfl <;> simp only <;> omega
+
+theorem kidsRel_agree {w w' : Nat → BitVec 64} : ∀ (o : Nat) (js : List Nat) (ns : List (Nat × Node)),
+    (∀ k, o ≤ k → k < o + 4 * js.length → w k = w' k) →
+    KidsRel w' (kidPorts o js) ns → KidsRel w (kidPorts o js) ns
+  | _, [], [], _, _ => trivial
+  | o, j :: js, (j', n) :: ns, h, hk => by
+    obtain ⟨hj, hr, hrest⟩ := hk
+    refine ⟨hj, ?_, kidsRel_agree (o + 4) js ns (fun k h1 h2 => h k (by omega) (by simp; omega)) hrest⟩
+    unfold Ref at hr ⊢
+    rw [wordBytes_agree fun k hk => h k (mem_wv4 hk).1 (by have := (mem_wv4 hk).2; simp; omega)]
+    exact hr
+  | _, [], _ :: _, _, h => absurd h id
+  | _, _ :: _, [], _, h => absurd h id
+
+/-- **A template's `Fact` reads its input words and its digest words' values, nothing else.** -/
+theorem Tmpl.fact_congr (t : Tmpl) {w w' : Nat → BitVec 64} {d d' : WVec 4}
+    (hp : ∀ k, k < t.nIn → w k = w' k) (hd : d.vals w = d'.vals w') : t.Fact w d → t.Fact w' d' := by
+  have hW : ∀ ks : List Nat, (∀ k ∈ ks, k < t.nIn) → wordBytes w' ks = wordBytes w ks :=
+    fun ks h => (wordBytes_agree fun k hk => hp k (h k hk)).symm
+  have hV : ∀ o, o + 4 ≤ t.nIn → valOf w' (ww4 o) = valOf w (ww4 o) := fun o ho =>
+    (valOf_congr (List.map_congr_left fun x hx => hp x.idx (by have := mem_ww4 hx; omega))).symm
+  have hR : ∀ ks : List Nat, (∀ k ∈ ks, k < t.nIn) → ∀ bs : Raw, ∀ l,
+      PathOk w' ks l bs → PathOk w ks l bs := fun ks h bs l => by unfold PathOk; rw [hW ks h]; exact id
+  have hD : wordBytes w d.indices = wordBytes w' d'.indices := by rw [wordBytes_vals, wordBytes_vals, hd]
+  have h4 : ∀ o, o + 4 ≤ t.nIn → ∀ k ∈ (wv4 o).indices, k < t.nIn := fun o ho k hk => by
+    have := mem_wv4 hk; omega
+  have hr : ∀ m, m ≤ t.nIn → ∀ k ∈ List.range m, k < t.nIn := fun m hm k hk => by
+    have := List.mem_range.1 hk; omega
+  cases t with
+  | br js =>
+    intro hf ns hk
+    exact hashed_congr hd (hf ns (kidsRel_agree 0 js ns (fun k _ h2 => hp k (by simpa [Tmpl.nIn] using h2)) hk))
+  | ext l =>
+    intro hf p c hn hpo hc
+    refine hashed_congr hd (hf p c hn (hR _ (hr _ (by simp only [Tmpl.nIn]; omega)) _ _ hpo) ?_)
+    unfold Ref at hc ⊢; rw [← hW _ (h4 _ (by simp only [Tmpl.nIn]; omega))]; exact hc
+  | aleaf l cn cb =>
+    intro hf p hn hpo
+    have h := hashed_congr hd (hf p hn (hR _ (hr _ (by simp only [Tmpl.nIn]; omega)) _ _ hpo))
+    rwa [← hV _ (by simp only [Tmpl.nIn]; omega), ← hV _ (by simp only [Tmpl.nIn]; omega),
+      ← hW _ (h4 _ (by simp only [Tmpl.nIn]; omega)), ← hW _ (h4 _ (by simp only [Tmpl.nIn]; omega))] at h
+  | sleaf l L =>
+    intro ⟨hz, hf⟩
+    have hv := hV (pwN l) (by simp only [Tmpl.nIn]; omega)
+    refine ⟨hv ▸ hz, fun p hn hpo => ?_⟩
+    rw [hv]
+    exact hashed_congr hd (hf p hn (hR _ (hr _ (by simp only [Tmpl.nIn]; omega)) _ _ hpo))
+  | akey =>
+    intro ⟨h1, h2, h3⟩
+    have hv := hV 0 (by simp only [Tmpl.nIn]; omega)
+    refine ⟨hv ▸ h1, ?_, ?_⟩
+    · unfold addrOf at h2 ⊢; rw [hv]; exact h2
+    · unfold addrOf at h3 ⊢; rw [hv, ← hD]; exact h3
+  | skey =>
+    intro h
+    have hs : BlockLeaf.slotOf w' (ww4 0) = BlockLeaf.slotOf w (ww4 0) := by
+      unfold BlockLeaf.slotOf linsOf
+      rw [List.map_map, List.map_map]
+      simp only [Function.comp_def, WWord.eval_lin]
+      congr 1
+      exact List.map_congr_left fun x hx => (hp x.idx (by have := mem_ww4 hx; simp [Tmpl.nIn]; omega)).symm
+    show slotKey (BlockLeaf.slotOf w' (ww4 0)).toNat = keyNibs (wordBytes w' d'.indices)
+    rw [hs, ← hD]; exact h
+
+/-! ## A template with its permutations as calls -/
+
+/-- Each word of `d` sent through `ρ`. -/
+def shR (ρ : Nat → Nat) (d : WVec 4) : WVec 4 := ⟨d.words.map fun x => ⟨ρ x.idx⟩, by simp [d.len_eq]⟩
+
+/-- **A template with its Keccak-f permutations as calls**: `t.circ` with every permutation's
+600-row slot one call of `KeccakCall.keccakFCo` (`SlabCall.lift`), the words nothing reads then
+dropped (`SlabCall.Circuit.rename` by the rank among the kept words, as `Circuit.compact` does),
+and its digest words where they moved. `none` when the lift or the compaction does not apply, or
+an input word would move or lie inside a permutation, or a digest word would. This is
+`KeccakCall.liftKeccak t.circ` with the renaming kept. -/
+def Tmpl.lifted (t : Tmpl) : Option (SlabCall.Circuit × WVec 4) :=
+  match SlabCall.lift gadget (slotBases t.circ) t.circ with
+  | none => none
+  | some c1 =>
+    let rank := c1.rank
+    if c1.compactOk && (List.range t.nIn).all (fun k =>
+          (SlabCall.slotOf keccakFSlot (slotBases t.circ) k).isNone && rank.getD k 0 == k) &&
+        t.out.indices.all (fun j => (SlabCall.slotOf keccakFSlot (slotBases t.circ) j).isNone) then
+      some (c1.rename (fun i => rank.getD i 0) c1.keep.size, shR (fun i => rank.getD i 0) t.out)
+    else none
+
+/-- **A template with calls gives its `Fact`.** Every witness of `t.lifted`'s circuit (whose
+calls each satisfy `keccakFCo`) gives `t.Fact` of its digest words. Who discharges `h`: the
+emitter, through `Entry.ok`, which holds only for a template whose `lifted` is the entry's. -/
+theorem Tmpl.lifted_fact {t : Tmpl} (ht : t.ok = true) {c : SlabCall.Circuit} {d : WVec 4}
+    (h : t.lifted = some (c, d)) {u : Nat → BitVec 64} (hs : c.Sat [] u) : t.Fact u d := by
+  unfold Tmpl.lifted at h
+  split at h
+  · cases h
+  · next c1 hl =>
+    dsimp only at h
+    split at h
+    · next hok =>
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      simp only [Bool.and_eq_true, List.all_eq_true, Option.isNone_iff_eq_none, beq_iff_eq,
+        List.mem_range] at hok
+      obtain ⟨⟨hc, hin⟩, hout⟩ := hok
+      have hren : SlabCall.renameOk (fun i => c1.rank.getD i 0) c1 = true := by
+        unfold SlabCall.Circuit.compactOk at hc
+        simp only [Bool.and_eq_true] at hc
+        exact hc.1
+      have h1 := SlabCall.rename_sound _ _ c1 hren [] u hs
+      obtain ⟨h2, hag⟩ := SlabCall.lift_sound gadget _ t.circ c1 hl [] _ h1
+      refine t.fact_congr (fun k hk => ?_) ?_ (Tmpl.circ_fact ht h2)
+      · rw [hag k (hin k hk).1]
+        show u (c1.rank.getD k 0) = u k
+        rw [(hin k hk).2]
+      · simp only [WVec.vals, shR, List.map_map]
+        apply List.map_congr_left
+        intro x hx
+        show SlabCall.fillW _ _ _ x.idx = u (c1.rank.getD x.idx 0)
+        rw [hag x.idx (hout x.idx (List.mem_map.2 ⟨x, hx, rfl⟩))]
+    · cases h
+
+/-- Every call of a lifted template is `Keccak-f[1600]`. -/
+theorem Tmpl.lifted_co {t : Tmpl} {c : SlabCall.Circuit} {d : WVec 4} (h : t.lifted = some (c, d)) :
+    ∀ b ∈ c.calls, b.co = keccakFCo := by
+  unfold Tmpl.lifted at h
+  split at h
+  · cases h
+  · next c1 hl =>
+    dsimp only at h
+    split at h
+    · simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      intro b hb
+      obtain ⟨b0, hb0, rfl⟩ := List.mem_map.1 (show b ∈ c1.calls.map (SlabCall.renBlock _) from hb)
+      exact SlabCall.lift_calls_co gadget _ t.circ c1 hl b0 hb0
+    · cases h
+
+#assert_std_axioms Tmpl.lifted_fact Tmpl.lifted_co
+
 /-! ## A block's lanes -/
 
-/-- One template of a block: its `count` instances, instance `r` at words `base + r * n`. -/
+/-- One template of a block: its `count` instances, instance `r` at words `base + r * n`; the
+template's circuit with calls `c` and digest words `out` (`Tmpl.lifted`, when `lifted`). -/
 structure Entry where
   t : Tmpl
   count : Nat
   base : Nat
-  c : SlabCircuit
+  c : SlabCall.Circuit
   out : WVec 4
+  lifted : Bool
 
-def Entry.n (e : Entry) : Nat := e.c.numWords
+def Entry.n (e : Entry) : Nat := e.c.base.numWords
 
 /-- The templates of `lib` with their counts, laid out from word `s` on. -/
 def layout (s : Nat) : List (Tmpl × Nat) → List Entry
   | [] => []
   | (t, k) :: rest =>
-    let r := t.prog.run SlabSt.empty
-    ⟨t, k, s, r.2.toCircuit, r.1⟩ :: layout (s + k * r.2.toCircuit.numWords) rest
+    match t.lifted with
+    | some (c, d) => ⟨t, k, s, c, d, true⟩ :: layout (s + k * c.base.numWords) rest
+    | none => ⟨t, k, s, ⟨t.circ, []⟩, t.out, false⟩ :: layout s rest
 
 theorem mem_layout : ∀ {s : Nat} {lib : List (Tmpl × Nat)} {e : Entry}, e ∈ layout s lib →
-    e.c = e.t.circ ∧ e.out = e.t.out
-  | _, [], _, h => by simp [layout] at h
-  | s, (t, k) :: rest, e, h => by
-    simp only [layout, List.mem_cons] at h
-    rcases h with h | h
-    · subst h; exact ⟨rfl, rfl⟩
-    · exact mem_layout h
+    e.lifted = true → e.t.lifted = some (e.c, e.out)
+  | _, [], _, h, _ => by simp [layout] at h
+  | s, (t, k) :: rest, e, h, hl => by
+    unfold layout at h
+    split at h
+    · next c d hc =>
+      rcases List.mem_cons.1 h with rfl | h
+      · exact hc
+      · exact mem_layout h hl
+    · rcases List.mem_cons.1 h with rfl | h
+      · cases hl
+      · exact mem_layout h hl
 
 /-- The words of every lane. -/
 def laneWords (L : List Entry) : Nat := (L.map fun e => e.count * e.n).sum
@@ -275,13 +448,26 @@ def skipWords (n : Nat) : SlabM Unit :=
 
 theorem skipWords_pubIoRev (n : Nat) (s : SlabSt) : ((skipWords n).run s).2.pubIoRev = s.pubIoRev := rfl
 
-/-- An entry's instances as a uniform row block. -/
+/-- An entry's instances' glue rows as a uniform row block. -/
 def Entry.block (e : Entry) : UniformRowBlock :=
-  ⟨e.count, 0, (List.range e.n).map fun k => .affine (e.base + k) e.n, e.c.andRows, []⟩
+  ⟨e.count, 0, (List.range e.n).map fun k => .affine (e.base + k) e.n, e.c.base.andRows, []⟩
 
-/-- The template's shape checks, it has no multiplication rows, and its rows read its own words. -/
+/-- A call family of the template as the family of all the entry's instances: port `(off, _)` of
+instance `r` at word `base + off + r * n`. -/
+def Entry.fam (e : Entry) (f : SlabCall.Family) : SlabCall.Family :=
+  ⟨e.count, f.ins.map fun p => (e.base + p.1, e.n), f.outs.map fun p => (e.base + p.1, e.n)⟩
+
+/-- The entry's Keccak-f calls: one family per call of the template, over all its instances. -/
+def Entry.fams (e : Entry) : List SlabCall.Family :=
+  e.c.calls.flatMap fun b => b.families.map e.fam
+
+/-- The template is lifted and its shape checks; its circuit is AND rows and calls of one
+instance each, with no public words; its rows read its own words. -/
 def Entry.ok (e : Entry) : Bool :=
-  e.t.ok && e.c.mulRows.isEmpty && e.c.andRows.all fun r => (Dsig.Compiler.SlabCall.rowWords r).all (· < e.n)
+  e.lifted && e.t.ok && e.c.base.pubIoWords.isEmpty && e.c.base.mulRows.isEmpty &&
+  e.c.base.shoutReads.isEmpty && e.c.base.blocks.isEmpty &&
+  e.c.calls.all (fun b => b.families.all (·.count == 1)) &&
+  e.c.base.andRows.all fun r => (SlabCall.rowWords r).all (· < e.n)
 
 /-- The words of the lane at offset `o`. -/
 def lv (w : Nat → BitVec 64) (o : Nat) : Nat → BitVec 64 := fun k => w (o + k)
@@ -296,32 +482,52 @@ theorem block_view (e : Entry) (r : Nat) (w : Nat → BitVec 64) {k : Nat} (hk :
     Option.map_some, BlockRef.value, lv]
   congr 1; omega
 
-/-- **The lanes hold when the blocks do.** -/
+/-- The Keccak-f calls of a block's lanes hold. -/
+def CallsHold (w : Nat → BitVec 64) (e : Entry) : Prop :=
+  ∀ f ∈ e.fams, ∀ r, r < f.count → keccakFCo.Rel ((f.inWords r).map w) ((f.outWords r).map w)
+
+/-- **Each instance satisfies its template's circuit with calls** when the entry's block and its
+call families hold. -/
+theorem lane_sat (w : Nat → BitVec 64) (e : Entry) (hok : e.ok = true) (hco : ∀ b ∈ e.c.calls, b.co = keccakFCo)
+    (hb : e.block.Sat [] w) (hc : CallsHold w e) (r : Nat) (hr : r < e.count) :
+    e.c.Sat [] (lv w (e.base + r * e.n)) := by
+  simp only [Entry.ok, Bool.and_eq_true, List.isEmpty_iff, List.all_eq_true, beq_iff_eq,
+    decide_eq_true_eq] at hok
+  obtain ⟨⟨⟨⟨⟨⟨⟨_, _⟩, hpub⟩, hmul⟩, hrd⟩, hblk⟩, hone⟩, hbd⟩ := hok
+  refine ⟨(sat_iff_pubIo _ _ _).2 ⟨by rw [hpub]; rfl, ?_, ?_, ?_⟩, ?_⟩
+  · intro row hrow
+    have hrow' : row ∈ e.c.base.andRows := by simpa [SlabCircuit.allAndRows, hblk] using hrow
+    refine (SlabCall.row_sat_congr fun i hi => ?_).1 ((hb r hr).1 row hrow')
+    exact block_view e r w (hbd row hrow' i hi)
+  · intro row hrow; rw [hmul] at hrow; cases hrow
+  · intro rd hrd'; simp [SlabCircuit.allShoutReads, hblk, hrd] at hrd'
+  · intro b hb' f hf r' hr'
+    have h1 : f.count = 1 := hone b hb' f hf
+    have h0 : r' = 0 := by omega
+    subst h0
+    rw [hco b hb']
+    have := hc (e.fam f) (List.mem_flatMap.2 ⟨b, hb', List.mem_map_of_mem hf⟩) r hr
+    have e1 : ((e.fam f).inWords r).map w = (f.inWords 0).map (lv w (e.base + r * e.n)) := by
+      simp only [SlabCall.Family.inWords, Entry.fam, List.map_map]
+      apply List.map_congr_left; intro p _
+      simp only [Function.comp_apply, lv, SlabCall.portWord, Nat.zero_mul, Nat.add_zero]; congr 1; omega
+    have e2 : ((e.fam f).outWords r).map w = (f.outWords 0).map (lv w (e.base + r * e.n)) := by
+      simp only [SlabCall.Family.outWords, Entry.fam, List.map_map]
+      apply List.map_congr_left; intro p _
+      simp only [Function.comp_apply, lv, SlabCall.portWord, Nat.zero_mul, Nat.add_zero]; congr 1; omega
+    rw [← e1, ← e2]; exact this
+
+/-- **The lanes hold when the blocks and their calls do.** -/
 theorem lanesHold_of_blocks (w : Nat → BitVec 64) (s : Nat) (lib : List (Tmpl × Nat))
-    (hok : ∀ e ∈ layout s lib, e.ok = true) (hb : ∀ e ∈ layout s lib, e.block.Sat [] w) :
-    LanesHold w (layout s lib) := by
+    (hok : ∀ e ∈ layout s lib, e.ok = true) (hb : ∀ e ∈ layout s lib, e.block.Sat [] w)
+    (hc : ∀ e ∈ layout s lib, CallsHold w e) : LanesHold w (layout s lib) := by
   intro e he r hr
-  obtain ⟨hc, ho⟩ := mem_layout he
   have hk := hok e he
-  simp only [Entry.ok, Bool.and_eq_true, List.isEmpty_iff, List.all_eq_true, decide_eq_true_eq] at hk
-  obtain ⟨⟨ht, hmul⟩, hbd⟩ := hk
-  have hrows := (hb e he r hr).1
-  have hsat : e.t.circ.Sat [] (lv w (e.base + r * e.n)) := by
-    rw [← hc]
-    refine (sat_iff_pubIo _ _ _).2 ⟨?_, ?_, ?_, ?_⟩
-    · rw [hc, Tmpl.circ_pub]; rfl
-    · intro row hrow
-      have hrow' : row ∈ e.c.andRows := by
-        rw [hc] at hrow ⊢
-        simpa [SlabCircuit.allAndRows, Tmpl.circ, SlabM.build, SlabSt.toCircuit] using hrow
-      refine (Dsig.Compiler.SlabCall.row_sat_congr fun i hi => ?_).1 (hrows row hrow')
-      exact block_view e r w (hbd row hrow' i hi)
-    · intro row hrow; rw [hmul] at hrow; cases hrow
-    · intro rd hrd
-      rw [hc] at hrd
-      simp [SlabCircuit.allShoutReads, Tmpl.circ, SlabM.build, SlabSt.toCircuit] at hrd
-  rw [ho]
-  exact Tmpl.circ_fact ht hsat
+  have hl : e.lifted = true ∧ e.t.ok = true := by
+    simp only [Entry.ok, Bool.and_eq_true] at hk
+    exact ⟨hk.1.1.1.1.1.1.1, hk.1.1.1.1.1.1.2⟩
+  have hm := mem_layout he hl.1
+  exact Tmpl.lifted_fact hl.2 hm (lane_sat w e hk (Tmpl.lifted_co hm) (hb e he) (hc e he) r hr)
 
 #assert_std_axioms lanesHold_of_blocks
 
@@ -370,13 +576,6 @@ theorem ref_lv {w : Nat → BitVec 64} {o : Nat} {d : WVec 4} {n : Node} :
 theorem vals_lv (w : Nat → BitVec 64) (o : Nat) (ws : List WWord) :
     ws.map (·.val (lv w o)) = (ws.map (shW o)).map (·.val w) := by
   simp [WWord.val, lv, shW, List.map_map, Function.comp_def]
-
-theorem valOf_congr {w w' : Nat → BitVec 64} {xs ys : List WWord} (h : xs.map (·.val w) = ys.map (·.val w')) :
-    valOf w xs = valOf w' ys := by
-  unfold valOf linsOf
-  rw [Sym.linsVal_eq_natLE, Sym.linsVal_eq_natLE, List.map_map, List.map_map]
-  simp only [Function.comp_def, WWord.eval_lin]
-  rw [h]
 
 theorem wordBytes_congr {w w' : Nat → BitVec 64} {xs ys : List WWord} (h : xs.map (·.val w) = ys.map (·.val w')) :
     wordBytes w (xs.map (·.idx)) = wordBytes w' (ys.map (·.idx)) := by
