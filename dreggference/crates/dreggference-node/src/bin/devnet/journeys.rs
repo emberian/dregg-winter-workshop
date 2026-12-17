@@ -330,7 +330,7 @@ fn prove_pool5_joinsplit_sbf_for_pool(
     entropy: &[u8; 32],
 ) -> Result<(Pool5JoinSplitPublic, [DrgPool5Note; 2], dsig_solana_wire::prover::ProvedSlab), String> {
     dreggference_wire::pool5_joinsplit::prove_pool5_joinsplit_sbf(
-        wit, Pool5JoinSplitForm::Flat, SolanaSecurityTier::Everyday80, entropy,
+        wit, dreggference_wire::pool5_joinsplit::POOL5_JOINSPLIT_SOLANA_FORM, SolanaSecurityTier::Everyday80, entropy,
     )
     .map_err(|e| format!("JoinSplit proof: {e:?}"))
 }

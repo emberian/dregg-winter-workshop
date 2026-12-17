@@ -117,7 +117,7 @@ use dreggference_wire::pool5::{
 use dreggference_wire::pool5_discovery::{v3_envelope, TREE_POOL5_L1};
 use dreggference_wire::pool5_joinsplit::{
     pool5_joinsplit_memo_hash, pool5_joinsplit_sbf_vk,
-    verify_pool5_joinsplit_sbf, Pool5JoinSplitForm,
+    verify_pool5_joinsplit_sbf, POOL5_JOINSPLIT_SOLANA_FORM,
     ExecutePool5JoinSplitArgs, Pool5JoinSplitInput, Pool5JoinSplitPublic,
     Pool5JoinSplitRelayerTerms, Pool5JoinSplitWitness, POOL5_POI_BUS_SCHEMA_V1,
 };
@@ -3903,7 +3903,7 @@ fn verify_joinsplit_request(
         return Err((400, json!({"error": "a JoinSplit names its bound recipient and the pool scope"})));
     }
     let verified = verify_pool5_joinsplit_sbf(
-        req.depth, Pool5JoinSplitForm::Flat, stmt, &relayer_terms, ctx.min_tier, &req.proved,
+        req.depth, POOL5_JOINSPLIT_SOLANA_FORM, stmt, &relayer_terms, ctx.min_tier, &req.proved,
     );
     if let Err(e) = verified {
         return Err((400, json!({"error": format!("Pool5JoinSplit host verification failed: {e:?}")})));
@@ -5700,7 +5700,7 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
             if relayer_terms.binding() != stmt.relayer_recipient_binding {
                 return (400, json!({"error": "sweep relayer_recipient_binding mismatch"}));
             }
-            if let Err(e) = verify_pool5_joinsplit_sbf(depth, Pool5JoinSplitForm::Flat, &stmt, &relayer_terms, min_tier, &req.proved) {
+            if let Err(e) = verify_pool5_joinsplit_sbf(depth, POOL5_JOINSPLIT_SOLANA_FORM, &stmt, &relayer_terms, min_tier, &req.proved) {
                 return (
                     400,
                     json!({"error": format!("Pool5JoinSplit sweep verification failed: {e:?}")}),
@@ -7110,7 +7110,7 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
     let mut js_entropy = [0u8; 32];
     OsRng.fill_bytes(&mut js_entropy);
     let (js_stmt, _, js_proved) =
-        dreggference_wire::pool5_joinsplit::prove_pool5_joinsplit_sbf(&js_wit, Pool5JoinSplitForm::Flat, tier, &js_entropy)
+        dreggference_wire::pool5_joinsplit::prove_pool5_joinsplit_sbf(&js_wit, POOL5_JOINSPLIT_SOLANA_FORM, tier, &js_entropy)
             .map_err(|e| format!("prove_pool5_joinsplit_sbf: {e:?}"))?;
 
     // Find association witness for usdc_leaf_idx from /v1/sync and generate 2 Qrom128 PoI proofs!
@@ -7962,7 +7962,7 @@ mod tests {
             relayer_terms: Pool5JoinSplitRelayerTerms { memo_hash: mal_hash, ..relayer_terms.clone() },
         };
         let (mal_stmt, _, mal_proved) =
-            prove_pool5_joinsplit_sbf(&mal_wit, Pool5JoinSplitForm::Flat, SolanaSecurityTier::Standard128, &[0x71; 32]).unwrap();
+            prove_pool5_joinsplit_sbf(&mal_wit, POOL5_JOINSPLIT_SOLANA_FORM, SolanaSecurityTier::Standard128, &[0x71; 32]).unwrap();
         let (hijack_st, hijack_resp) = handle_wibe_claim(
             &state,
             &json!({
@@ -8023,7 +8023,7 @@ mod tests {
         };
         // `#10`: Everyday80 downgrade MUST be rejected!
         let (ev_stmt, _, ev_proved) =
-            prove_pool5_joinsplit_sbf(&js_wit, Pool5JoinSplitForm::Flat, SolanaSecurityTier::Everyday80, &[0x72; 32]).unwrap();
+            prove_pool5_joinsplit_sbf(&js_wit, POOL5_JOINSPLIT_SOLANA_FORM, SolanaSecurityTier::Everyday80, &[0x72; 32]).unwrap();
         let (ev_st, _) = handle_wibe_claim(
             &state,
             &json!({
@@ -8067,7 +8067,7 @@ mod tests {
         assert_eq!(ev_st, 400, "Everyday80 downgrade must be rejected on sweep_and_graduate");
 
         let (js_stmt, _, js_proved) =
-            prove_pool5_joinsplit_sbf(&js_wit, Pool5JoinSplitForm::Flat, SolanaSecurityTier::Standard128, &[0x73; 32]).unwrap();
+            prove_pool5_joinsplit_sbf(&js_wit, POOL5_JOINSPLIT_SOLANA_FORM, SolanaSecurityTier::Standard128, &[0x73; 32]).unwrap();
 
         let (sweep_st, sweep_resp) = handle_wibe_claim(
             &state,

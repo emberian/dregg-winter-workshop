@@ -102,6 +102,11 @@ pub enum Pool5JoinSplitForm {
     Banked,
 }
 
+/// The form a Solana pool registers for its JoinSplit key and every wallet proves for it. The
+/// banked form verifies on SBF in 39.1M compute units against the flat form's 90.5M (depth 12,
+/// Everyday80, LiteSVM, the same opening) and its key is 0.64 MB against 2.82 MB.
+pub const POOL5_JOINSPLIT_SOLANA_FORM: Pool5JoinSplitForm = Pool5JoinSplitForm::Banked;
+
 impl Pool5JoinSplitForm {
     /// Lean witness trace length at `depth`.
     pub const fn words(self, depth: usize) -> usize {
