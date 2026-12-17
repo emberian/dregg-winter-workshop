@@ -2877,42 +2877,46 @@ fn flat_word_coefficients(
 
     let tasks = par::threads().clamp(1, num_words);
     let range = |task: usize| (task * num_words / tasks, (task + 1) * num_words / tasks);
-    let parts: Vec<(Vec<BinExt>, Vec<BTreeMap<usize, BinExt>>)> = par::map_range(tasks, 1, |task| {
+    // Each task sums `eq_flat[i]` per side by additions alone; the side scalars (with
+    // `flat_scale`) multiply each word's three sums once at the end.
+    let scaled = sides.map(|s| flat_scale * s);
+    type Sides = [BinExt; 3];
+    let parts: Vec<(Vec<BinExt>, Vec<BTreeMap<usize, Sides>>)> = par::map_range(tasks, 1, |task| {
         let (w0, w1) = range(task);
-        let mut dense = vec![BinExt::ZERO; (w1 - w0) * kd];
+        let mut dense = vec![BinExt::ZERO; (w1 - w0) * kd * 3];
         let mut sparse = vec![BTreeMap::new(); ks];
-        for i in 0..f {
-            let mut coeffs: Option<[BinExt; 3]> = None;
-            for (side, &s) in sides.iter().enumerate() {
+        for (i, &e) in eq_flat.iter().enumerate().take(f) {
+            if e == BinExt::ZERO {
+                continue;
+            }
+            for side in 0..3 {
+                if scaled[side] == BinExt::ZERO {
+                    continue;
+                }
                 let (lo, hi) = (sys.row_offs[3 * i + side] as usize, sys.row_offs[3 * i + side + 1] as usize);
                 for k in lo..hi {
                     let w = terms[k].word_index();
-                    if w < w0 || w >= w1 || s == BinExt::ZERO {
-                        continue;
-                    }
-                    let c = coeffs.get_or_insert_with(|| {
-                        let ei = flat_scale * eq_flat[i];
-                        [ei * sides[0], ei * sides[1], ei * sides[2]]
-                    })[side];
-                    if c == BinExt::ZERO {
+                    if w < w0 || w >= w1 {
                         continue;
                     }
                     match class[op_of[k] as usize] {
-                        Ok(d) => dense[(w - w0) * kd + d] ^= c,
-                        Err(e) => *sparse[e].entry(w).or_insert(BinExt::ZERO) ^= c,
+                        Ok(d) => dense[((w - w0) * kd + d) * 3 + side] ^= e,
+                        Err(x) => sparse[x].entry(w).or_insert([BinExt::ZERO; 3])[side] ^= e,
                     }
                 }
             }
         }
         (dense, sparse)
     });
+    let combine = |acc: &Sides| scaled[0] * acc[0] ^ scaled[1] * acc[1] ^ scaled[2] * acc[2];
 
     let dense_ops: Vec<Vec<BinExt>> = par::map_range(kd, 1, |d| {
         let mut row = vec![BinExt::ZERO; num_words];
         for (task, (dense, _)) in parts.iter().enumerate() {
             let (w0, w1) = range(task);
             for w in w0..w1 {
-                row[w] = dense[(w - w0) * kd + d];
+                let at = ((w - w0) * kd + d) * 3;
+                row[w] = combine(&[dense[at], dense[at + 1], dense[at + 2]]);
             }
         }
         row
@@ -2921,7 +2925,7 @@ fn flat_word_coefficients(
     let mut sparse_ops: Vec<BTreeMap<usize, BinExt>> = vec![BTreeMap::new(); ks];
     for (_, sparse) in parts {
         for (into, from) in sparse_ops.iter_mut().zip(sparse) {
-            into.extend(from);
+            into.extend(from.iter().map(|(&w, acc)| (w, combine(acc))));
         }
     }
     let mut sparse_ops: Vec<Option<BTreeMap<usize, BinExt>>> = sparse_ops.into_iter().map(Some).collect();
