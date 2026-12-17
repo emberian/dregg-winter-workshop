@@ -87,8 +87,9 @@ def add (a b : PaymentSplit) : PaymentSplit :=
   ⟨a.creatorRoyalty + b.creatorRoyalty, a.workerPayout + b.workerPayout,
     a.treasuryPayout + b.treasuryPayout⟩
 
-theorem same_gross_different_recipients :
-    add (current 4) (current 4) = ⟨0,8,0⟩ ∧ current 8 = ⟨0,7,1⟩ := by decide
+/- Two claims of gross 4 pay the worker 8 and the treasury nothing; one
+claim of gross 8 pays 7 and 1. -/
+example : add (current 4) (current 4) = ⟨0,8,0⟩ ∧ current 8 = ⟨0,7,1⟩ := by decide
 
 /-! A different policy, if closing over a prefix must be invisible to
 each payee. Use the existing RowService.Handoff interval pricing law on
@@ -182,6 +183,6 @@ theorem exact_debit (p : Tariff) (ok : claim H cap e i x = some lo) :
   omega
 
 #assert_std_axioms preserves_iff incompatible_collision same_continuations
-  same_gross_different_recipients all_grow forced neutral exact_debit
+  all_grow forced neutral exact_debit
 
 end Dreggference.ClaimOrder

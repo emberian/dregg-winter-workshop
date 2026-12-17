@@ -141,9 +141,10 @@ theorem decide64_eq_zero_iff (a o p : UInt64) (j : UInt8) (s t f n : UInt64) (b 
   rw [← UInt8.toNat_inj, decide64_correct]
   exact decideNat_eq_zero_iff _ _ _ _ _ _ _ _ _
 
-/-- Crossing into the next period requires an intermediate checkpoint in
-the anchor period. A correct stage plus an extra fact bit still fails. -/
-theorem boundary_cases :
+/- Regression values at the period and threshold boundaries. Crossing into
+the next period requires an intermediate checkpoint in the anchor period.
+A correct stage plus an extra fact bit still fails. -/
+example :
     decide64 13164544 13180928 13164544 0 13164546 13164545 13164545 342 31 = 0 ∧
     decide64 13164544 13180928 13164545 2 13172737 13172736 13172736 512 31 = 0 ∧
     decide64 13164544 13180929 13164544 3 0 0 0 0 0 = 1 ∧
