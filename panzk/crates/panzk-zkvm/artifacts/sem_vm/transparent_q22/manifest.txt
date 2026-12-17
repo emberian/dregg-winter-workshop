@@ -8,6 +8,7 @@
 8 wide_exec_link 3737 4258
 9 wide_exec_link 4258 4959
 10 adjacent_link 4959 5375
+12 companion 10803 16029
 21 aligned_link 57877 59843
 22 wiring 59843 60006
 900 end 60006 60517
