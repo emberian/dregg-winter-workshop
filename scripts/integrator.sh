@@ -95,14 +95,15 @@ disk_wait() { # box
 # each).
 rjob() {
   local h=$1 id=$2 cap=$3 tl=$4; shift 4
-  local R Lh q cmd deadline
+  local R Lh cmd deadline
   R=$(hroot "$h"); Lh=$R/logs/rust
   disk_wait "$h"
-  printf -v q '%q ' "$@"
   cmd="export PATH=\$HOME/.cargo/bin:\$HOME/.elan/bin:\$HOME/.local/bin:\$HOME/.foundry/bin:\$PATH
 cd ${JOB_DIR:-$R/wt}
 export CARGO_TARGET_DIR=${JOB_TARGET:-$R/target} CARGO_TERM_COLOR=never RUSTC_WRAPPER=\$HOME/.cargo/bin/sccache ${JOB_ENV:-}
-SWARM_MEM_MAX=$cap ${JOB_SLOT:+\$HOME/.local/bin/swarm-slot --lane integrator --slot $JOB_SLOT --jobs ${JOB_JOBS:-8} }swarm-build bash -c 'cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup); $q; rc=\$?; cat \$cg/memory.peak > $Lh/$id.peak 2>/dev/null; grep oom_kill \$cg/memory.events > $Lh/$id.oom 2>/dev/null; exit \$rc'"
+SWARM_MEM_MAX=$cap ${JOB_SLOT:+\$HOME/.local/bin/swarm-slot --lane integrator --slot $JOB_SLOT --jobs ${JOB_JOBS:-8} }swarm-build bash -c 'cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup); mapfile -d \"\" -t A < $Lh/$id.argv; \"\${A[@]}\"; rc=\$?; cat \$cg/memory.peak > $Lh/$id.peak 2>/dev/null; grep oom_kill \$cg/memory.events > $Lh/$id.oom 2>/dev/null; exit \$rc'"
+  # The command's words travel NUL-separated in <id>.argv and run as an array: no shell re-reads them.
+  printf '%s\0' "$@" | hssh "$h" "mkdir -p $Lh && cat > $Lh/$id.argv" || { local e=$?; RC=255; PEAK=0; log "rjob $h $id: writing its argv failed (exit $e)"; return; }
   printf '%s\n' "$cmd" | hssh "$h" "mkdir -p $Lh && cat > $Lh/$id.sh" || { local e=$?; RC=255; PEAK=0; log "rjob $h $id: writing the job script failed (exit $e)"; return; }
   # The PID file holds timeout's PID, which leads the job's process group: kill -- -<pid> stops it.
   # Only nohup is backgrounded: `cd X && nohup ... &` would background the whole list in a subshell
@@ -423,7 +424,7 @@ gate_cmd() { # gid -> the bash snippet that runs its executables on the box that
   env=${env//\/home\/ember\/mdpool\/dww-integ\//$(hroot "$h")/}; env=${env//\/home\/hbox\/lanes\/dww-integ\//$(hroot "$h")/}
   script="cd $(hroot "$h")/${WT:-wt}/$dir; rc=0"
   for e in $(cat "$ST/exes.$kid"); do
-    script="$script; echo ==== $e; env CARGO_MANIFEST_DIR=$(hroot "$h")/${WT:-wt}/$dir CARGO_PKG_NAME=${crate##*[:/]} $sbf $env $e $filters $args || rc=\$?"
+    script="$script; echo ==== $e; env CARGO_MANIFEST_DIR=$(hroot "$h")/${WT:-wt}/$dir CARGO_PKG_NAME=${crate##*[:/]} $sbf $(qwords "$env") $e $(qwords "$filters") $(qwords "$args") || rc=\$?"
   done
   echo "$script; exit \$rc"
 }
@@ -963,33 +964,90 @@ next_requests() { # "from<TAB>text" for bus messages to integrator after our off
     }
     fs.writeFileSync(offFile, String(off + end + 1));' "$HOME/.dww-xbus/xbus.jsonl" "$ST/bus-offset"
 }
+# Requests are parsed into words by a strict grammar; no part of a message's text ever reaches a
+# shell unvalidated (13:00-18:00 on 2026-12-17 the free text after a request was pasted into the
+# remote command and its parentheses and apostrophes broke it). Parsing stops at the first word the
+# grammar does not take; what came before must be a whole request, and the rest is ignored and named
+# in the reply.
+#   test  <crate> [target] [filter...] [VAR=value...] [-- test-arg...] [--tree]
+#   bin   <crate> <target> [--tree]
+#   check <crate> [lib|tests|all] [--with <path>...]
+#   crate: a workspace member; target: lib, tests, all, --test|--bin|--bench|--example NAME,
+#   test:|bin:|bench:|example:NAME, or the name of a file in the crate's tests/ (NAME [A-Za-z0-9_-]+);
+#   filter [A-Za-z0-9_:.-]+; VAR=value [A-Z][A-Z0-9_]*=[A-Za-z0-9_:./,+=-]*; test-arg --?[A-Za-z0-9_][A-Za-z0-9_=.:-]*;
+#   path: repository-relative, [A-Za-z0-9_./+-]+, no "..", in the working tree or in HEAD.
+# Sets R_CRATE R_TARGET R_FILTERS R_ENV R_ARGS R_TREE R_WITH R_IGNORED; prints the refusal and returns 1.
+parse_request() { # verb text
+  local verb=$1 toks t i=0 n dir state=open name
+  R_CRATE=""; R_TARGET=""; R_FILTERS=""; R_ENV=""; R_ARGS=""; R_TREE=0; R_WITH=""; R_IGNORED=""
+  read -ra toks <<< "$2"; n=${#toks[@]}
+  t=${toks[0]:-}
+  if ! [[ "$t" =~ ^[A-Za-z0-9_-]+$ ]] || ! grep -q "^$t	" "$ST/crates.tsv"; then echo "the crate '${t:0:60}' is not a workspace member"; return 1; fi
+  R_CRATE=$t; dir=$(awk -F'\t' -v c="$t" '$1==c{print $2; exit}' "$ST/crates.tsv"); i=1
+  while [ "$i" -lt "$n" ]; do
+    t=${toks[$i]}
+    case "$state:$t" in
+      *:--tree) [ "$verb" = check ] && break; R_TREE=1 ;;
+      *:--with) [ "$verb" = check ] || break; state=with ;;
+      with:*)
+        if [[ "$t" =~ ^[A-Za-z0-9_./+-]+$ ]] && [[ "$t" != /* ]] && [[ "$t" != *..* ]]; then
+          [ -e "$REPO/$t" ] || (cd "$REPO" && git cat-file -e "HEAD:$t" 2>/dev/null) || { echo "the path '$t' is neither in the working tree nor in HEAD"; return 1; }
+          R_WITH="$R_WITH $t"
+        else break; fi ;;
+      args:*)
+        if [[ "$t" =~ ^[A-Z][A-Z0-9_]*=[A-Za-z0-9_:./,+=-]*$ ]] && [ "$verb" = test ]; then R_ENV="$R_ENV $t"
+        elif [[ "$t" =~ ^--?[A-Za-z0-9_][A-Za-z0-9_=.:-]*$ ]]; then R_ARGS="$R_ARGS $t"
+        else break; fi ;;
+      open:--) [ "$verb" = test ] || break; state=args ;;
+      open:lib|open:--lib) [ -z "$R_TARGET" ] || break; R_TARGET=lib ;;
+      open:tests|open:--tests) [ -z "$R_TARGET" ] || break; R_TARGET=tests ;;
+      open:all|open:--all-targets) [ -z "$R_TARGET" ] || break; R_TARGET=all ;;
+      open:--test|open:--bin|open:--bench|open:--example)
+        [ -z "$R_TARGET" ] || break
+        name=${toks[$((i + 1))]:-}
+        [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "'$t' needs a target name ([A-Za-z0-9_-]+), not '${name:0:60}'"; return 1; }
+        R_TARGET=${t#--}:$name; i=$((i + 1)) ;;
+      open:test:*|open:bin:*|open:bench:*|open:example:*)
+        [ -z "$R_TARGET" ] || break
+        [[ "${t#*:}" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "the target '${t:0:60}' is not test:|bin:|bench:|example: and a name"; return 1; }
+        R_TARGET=$t ;;
+      *)
+        if [ "$state" = open ] && [ "$verb" = test ] && [[ "$t" =~ ^[A-Z][A-Z0-9_]*=[A-Za-z0-9_:./,+=-]*$ ]]; then R_ENV="$R_ENV $t"
+        elif [ "$state" = open ] && [ -z "$R_TARGET" ] && [ -z "$R_FILTERS" ] && [[ "$t" =~ ^[A-Za-z0-9_-]+$ ]] && [ -f "$dir/tests/$t.rs" ]; then R_TARGET=test:$t
+        elif [ "$state" = open ] && [ "$verb" = test ] && [[ "$t" =~ ^[A-Za-z0-9_:.-]+$ ]]; then R_FILTERS="$R_FILTERS $t"
+        else break; fi ;;
+    esac
+    i=$((i + 1))
+  done
+  [ "$i" -lt "$n" ] && R_IGNORED=$(printf '%s ' "${toks[@]:$i}" | cut -c1-80)
+  R_FILTERS=${R_FILTERS# }; R_ENV=${R_ENV# }; R_ARGS=${R_ARGS# }; R_WITH=${R_WITH# }
+  case "$verb" in
+    test) [ -n "$R_TARGET" ] || [ -n "$R_FILTERS" ] || { echo "a test request needs a target or a filter${R_IGNORED:+ (stopped at '${R_IGNORED%% *}')}"; return 1; }
+          [ "$R_TARGET" != tests ] || R_TARGET=all ;;
+    bin)  case "$R_TARGET" in ""|all|tests) echo "a bin request needs one target: lib, a tests/ file, --bin, --bench or --example NAME${R_IGNORED:+ (stopped at '${R_IGNORED%% *}')}"; return 1 ;; esac ;;
+    check) case "$R_TARGET" in ""|lib|tests|all) ;; *) echo "check takes lib, tests or all"; return 1 ;; esac ;;
+  esac
+  return 0
+}
+
+# Words of a space-separated column, each quoted for the one shell that runs a gate's command.
+qwords() { local w out=""; for w in $1; do printf -v w '%q' "$w"; out="$out $w"; done; printf '%s' "${out# }"; }
+
 # `check <crate> [lib|tests|all] --with <path>...`: the named files from the Mac working tree laid
 # over HEAD (with the emitted artifacts staged), then `cargo check` of the crate (lib by default,
 # tests, or all targets) and of every workspace crate depending on it (their libs), on hbox in its
 # own tree (wt-check) and target (target-check), one at a time. A lane checks its own edit against a
 # tree no other lane's uncommitted file can break; the reply comes within a few minutes.
-check_request() { # from args
-  local from=$1 a crate="" sel=--lib withs=() t inw=0 sha id tdir deps p bad="" out errs n
-  for t in $2; do
-    case "$t" in
-      --with) inw=1 ;;
-      lib|--lib) sel=--lib ;; tests|--tests) sel=--tests ;; all|--all-targets) sel=--all-targets ;;
-      *) if [ "$inw" = 1 ]; then withs+=("$t"); elif [ -z "$crate" ]; then crate=$t; fi ;;
-    esac
-  done
-  if [ -z "$crate" ] || ! grep -q "^$crate	" "$ST/crates.tsv"; then
-    "${XBUS[@]}" send "$ME" "$from" "integrator: not taken: check $2. Form: check <crate> [lib|tests|all] --with <path> [<path>...] (repository-relative files of yours, laid over HEAD)." > /dev/null; return
-  fi
-  for p in ${withs[@]+"${withs[@]}"}; do
-    case "$p" in /*|*..*) bad="$bad $p" ;; *) [ -e "$REPO/$p" ] || (cd "$REPO" && git cat-file -e "HEAD:$p" 2>/dev/null) || bad="$bad $p" ;; esac
-  done
-  if [ -n "$bad" ]; then "${XBUS[@]}" send "$ME" "$from" "integrator: not taken: check $2: neither in the working tree nor in HEAD:$bad" > /dev/null; return; fi
+check_request() { # from crate target withs
+  local from=$1 crate=$2 sel withs sha id tdir deps p out errs n c
+  case "$3" in tests) sel=--tests ;; all) sel=--all-targets ;; *) sel=--lib ;; esac
+  read -ra withs <<< "$4"
   until mkdir "$ST/check.lock" 2>/dev/null; do sleep 2; done
   id=ck-$(date +%Y%m%d-%H%M%S); sha=$(cd "$REPO" && git rev-parse --short=12 HEAD); tdir=$ST/check-tree
   {
     rm -rf "$tdir" && mkdir -p "$tdir" && (cd "$REPO" && git archive "$sha" | tar -x -C "$tdir") \
       && (cd "$REPO" && bash scripts/emit-all --stage "$tdir") > /dev/null 2>&1 \
-      || { rmdir "$ST/check.lock"; "${XBUS[@]}" send "$ME" "$from" "integrator: check $2: exporting HEAD failed on the Mac; tell the root." > /dev/null; return; }
+      || { rmdir "$ST/check.lock"; "${XBUS[@]}" send "$ME" "$from" "integrator: check $crate: exporting HEAD failed on the Mac; tell the root." > /dev/null; return; }
     for p in ${withs[@]+"${withs[@]}"}; do
       if [ -e "$REPO/$p" ]; then mkdir -p "$tdir/$(dirname "$p")" && cp -p "$REPO/$p" "$tdir/$p"; else rm -f "$tdir/$p"; fi
     done
@@ -1001,8 +1059,7 @@ check_request() { # from args
       while (st.length) { const x = st.pop(); for (const r of rev.get(x) || []) if (ws.has(r) && !seen.has(r)) { seen.add(r); st.push(r); } }
       console.log([...seen].map(i => "-p " + name.get(i)).join(" "));' "$ST/metadata.json" "$crate" 2>/dev/null)
     sync_to hbox "$(hroot hbox)/wt-check" "$tdir" > /dev/null
-    # no single quotes in the command: rjob embeds it in a single-quoted bash -c
-    local c="cargo check --locked --message-format=short -p $crate $sel"
+    c="cargo check --locked --message-format=short -p $crate $sel"   # crate and deps: validated member names
     [ -n "$deps" ] && c="$c && cargo check --locked --message-format=short --keep-going $deps --lib"
     JOB_DIR=$(hroot hbox)/wt-check JOB_SLOT=integ-checkreq JOB_JOBS=12 JOB_TARGET=$(hroot hbox)/target-check rjob hbox "$id" 16G 30m bash -c "$c"
   }
@@ -1014,40 +1071,34 @@ check_request() { # from args
 }
 
 take_requests() {
-  local from text kind crate target filters env args after t prev dir tree where
+  local from text verb why where target ign
   while IFS=$'\t' read -r from text; do
+    [[ "$from" =~ ^[A-Za-z0-9_.-]+$ ]] || continue
     text=$(sed -E 's/^[a-z0-9-]+: +//' <<< "$text")
-    if [[ "$text" =~ ^check\  ]]; then check_request "$from" "${text#check }" & continue; fi
-    [[ "$text" =~ ^(test|bin)\  ]] || continue
-    kind=${text%% *}
-    crate=""; target=all; filters=""; env=""; args=""; after=0; prev=""; tree=0
-    for t in ${text#* }; do
-      if [ "$after" = 1 ]; then args="$args $t"; continue; fi
-      case "$prev" in --test) target=test:$t; prev=""; continue ;; --bin) target=bin:$t; prev=""; continue ;; --example) target=example:$t; prev=""; continue ;; --bench) target=bench:$t; prev=""; continue ;; esac
-      case "$t" in
-        --) after=1 ;; --tree) tree=1 ;; --test|--bin|--example|--bench) prev=$t ;; lib|--lib) target=lib ;; test:*|bin:*|example:*|bench:*) target=$t ;;
-        [A-Z]*=*) env="$env $t" ;; -*) args="$args $t" ;;
-        *) if [ -z "$crate" ]; then crate=$t
-           else dir=$(awk -F'\t' -v c="$crate" '$1==c{print $2; exit}' "$ST/crates.tsv")
-             if [ "$target" = all ] && [ -n "$dir" ] && [ -f "$dir/tests/$t.rs" ]; then target=test:$t; else filters="$filters $t"; fi
-           fi ;;
-      esac
-    done
-    [ "$tree" = 1 ] && env="$env INTEG_TREE=1"
-    filters=${filters# }; env=${env# }; args=${args# }
-    where=$( [ "$tree" = 1 ] && echo "your working tree as the fast loop last synced it, after the HEAD gates" || echo "HEAD (send --tree for your uncommitted edits)")
-    if [ -z "$crate" ] || ! grep -q "^$crate	" "$ST/crates.tsv" || { [ "$target" = all ] && { [ -z "$filters" ] || [ "$kind" = bin ]; }; }; then
-      "${XBUS[@]}" send "$ME" "$from" "integrator: not taken: $text. Forms: test <crate> [lib|<tests/ file>|--bin X|--example X|--bench X] <filters...> [-- args] [VAR=value] (a whole crate's tests need a target or a filter); bin <crate> lib|<tests/ file>|--bin X|--example X|--bench X (built, not run). Both build HEAD; add --tree for your uncommitted edits." > /dev/null
+    verb=${text%% *}
+    case "$verb" in test|bin|check) ;; *) continue ;; esac
+    if ! why=$(parse_request "$verb" "${text#* }"); then
+      "${XBUS[@]}" send "$ME" "$from" "integrator: not taken: $why. Forms: test <crate> [lib|<tests/ file>|--bin|--bench|--example NAME] <filter...> [VAR=value...] [-- test-arg...] [--tree]; bin <crate> <target> [--tree]; check <crate> [lib|tests|all] --with <path>... Free text after the request is ignored." > /dev/null
+      log "refused from $from: $verb: $why"; continue
+    fi
+    parse_request "$verb" "${text#* }" > /dev/null   # in this shell, for the R_ values
+    ign=${R_IGNORED:+ (ignored from '${R_IGNORED%% *}' on)}
+    if [ "$verb" = check ]; then
+      check_request "$from" "$R_CRATE" "$R_TARGET" "$R_WITH" &
+      "${XBUS[@]}" send "$ME" "$from" "integrator: checking $R_CRATE ${R_TARGET:-lib} over HEAD with: ${R_WITH:-no files of yours}$ign. Reply in a few minutes." > /dev/null
       continue
     fi
-    if [ "$kind" = bin ]; then
-      printf '%s\t%s\t%s\t-\t-\tbin\t%s\t-\n' "$from" "$crate" "$target" "${env:--}" >> "$ST/oneoff.tsv"
-      "${XBUS[@]}" send "$ME" "$from" "integrator: queued for the next test batch (built, not run), from $where: $crate $target. One reply with the binary's path on hbox and on persvati. Progress: $ST/progress.txt" > /dev/null
-      log "bin request from $from: $crate $target"; continue
+    [ "$R_TREE" = 1 ] && R_ENV="$R_ENV INTEG_TREE=1"; R_ENV=${R_ENV# }
+    where=$( [ "$R_TREE" = 1 ] && echo "your working tree as the fast loop last synced it, after the HEAD gates" || echo "HEAD (send --tree for your uncommitted edits)")
+    target=${R_TARGET:-all}
+    if [ "$verb" = bin ]; then
+      printf '%s\t%s\t%s\t-\t-\tbin\t%s\t-\n' "$from" "$R_CRATE" "$target" "${R_ENV:--}" >> "$ST/oneoff.tsv"
+      "${XBUS[@]}" send "$ME" "$from" "integrator: queued for the next test batch (built, not run), from $where: $R_CRATE $target$ign. One reply with the binary's path on hbox and on persvati. Progress: $ST/progress.txt" > /dev/null
+      log "bin request from $from: $R_CRATE $target"; continue
     fi
-    printf '%s\t%s\t%s\t-\t%s\t%s\t%s\t%s\n' "$from" "$crate" "$target" "${filters:--}" "$( [[ "$args" == *ignored* ]] && echo heavy || echo light )" "${env:--}" "${args:--}" >> "$ST/oneoff.tsv"
-    "${XBUS[@]}" send "$ME" "$from" "integrator: queued for the next test batch (runs first), on $where: $crate $target ${filters} ${args}. One reply with the result and log path. Progress: $ST/progress.txt" > /dev/null
-    log "one-off from $from: $crate $target $filters"
+    printf '%s\t%s\t%s\t-\t%s\t%s\t%s\t%s\n' "$from" "$R_CRATE" "$target" "${R_FILTERS:--}" "$( [[ "$R_ARGS" == *ignored* ]] && echo heavy || echo light )" "${R_ENV:--}" "${R_ARGS:--}" >> "$ST/oneoff.tsv"
+    "${XBUS[@]}" send "$ME" "$from" "integrator: queued for the next test batch (runs first), on $where: $R_CRATE $target $R_FILTERS${R_ENV:+ $R_ENV}${R_ARGS:+ -- $R_ARGS}$ign. One reply with the result and log path. Progress: $ST/progress.txt" > /dev/null
+    log "one-off from $from: $R_CRATE $target $R_FILTERS"
   done < <(next_requests)
 }
 
@@ -1070,10 +1121,43 @@ serve() {
   done
 }
 
+# The request grammar and the quoting boundaries, on hostile text; run before every restart.
+selftest() ( # a subshell: it points ST at a scratch directory
+  fails=0
+  ST=$(mktemp -d); cp "$HOME/.dww-xbus/integrator/crates.tsv" "$ST/"
+  t() { # verb text expected("ok:<crate>|<target>|<filters>|<env>|<args>|<tree>|<with>|<ignored first word>" or "refused")
+    if parse_request "$1" "$2" > /dev/null; then got="ok:$R_CRATE|$R_TARGET|$R_FILTERS|$R_ENV|$R_ARGS|$R_TREE|$R_WITH|${R_IGNORED%% *}"; else got=refused; fi
+    if [ "$got" != "$3" ]; then echo "selftest FAIL: $1 $2"; echo "  got  $got"; echo "  want $3"; fails=$((fails + 1)); fi
+  }
+  t test "dsig-slab lib mem_table::tests:: (memtable: it's \`rm -rf\`; echo (x)" "ok:dsig-slab|lib|mem_table::tests::|||0||(memtable:"
+  t test "dsig-slab --test slab_floor_bench bench_x -- --ignored --nocapture DSIG_THREADS=1 (costmodel's run; \$(id))" "ok:dsig-slab|test:slab_floor_bench|bench_x|DSIG_THREADS=1|--ignored --nocapture|0||(costmodel's"
+  t test "dsig-slab \$(touch /tmp/x)" refused
+  t test "dsig-slab; rm -rf ~" refused
+  t test "nosuch lib x" refused
+  t test "dsig-slab --bench a;b" refused
+  t test "dsig-slab lib x --tree" "ok:dsig-slab|lib|x|||1||"
+  t bin "dsig-slab --bench slab_floor please (now)" "ok:dsig-slab|bench:slab_floor||||0||please"
+  t bin "dsig-slab" refused
+  t check "dsig-slab lib --with dsig-v2/crates/dsig-slab/Cargo.toml (it's mine; \`x\`)" "ok:dsig-slab|lib||||0|dsig-v2/crates/dsig-slab/Cargo.toml|(it's"
+  t check "dsig-slab --with ../../etc/passwd" "ok:dsig-slab|||||0||../../etc/passwd"
+  t check "dsig-slab --with dsig-v2/no/such/file.rs" refused
+  for x in "a'b" 'c(d)' 'e;f' 'g`h`' 'i$(j)' 'k"l' 'm n'; do
+    out=$(bash -c "printf '%s|' $(qwords "$x")")
+    want=$(printf '%s|' $x)
+    [ "$out" = "$want" ] || { echo "selftest FAIL: qwords '$x' -> '$out'"; fails=$((fails + 1)); }
+    out=$(printf '%s\0' printf '%s' "$x" | { mapfile -d "" -t A; "${A[@]}"; })
+    [ "$out" = "$x" ] || { echo "selftest FAIL: argv '$x' -> '$out'"; fails=$((fails + 1)); }
+  done
+  rm -rf "$ST"
+  [ "$fails" = 0 ] && echo "selftest: ok" || { echo "selftest: $fails failure(s)"; exit 1; }
+)
+
 case "${1:-}" in
   serve) serve ;;
+  selftest) selftest ;;
   web) web_build; cat "$ST/web.txt" ;;     # build the web app's wasm now and copy it back
   start)
+    selftest > /dev/null || { selftest; echo "not started: the request self-test fails"; exit 1; }
     if kill -0 "$(cat "$ST/serve.pid" 2>/dev/null)" 2>/dev/null; then echo "already running"; exit 0; fi
     set -m
     nohup timeout 24h bash "$0" serve >> "$ST/serve.out" 2>&1 < /dev/null &
