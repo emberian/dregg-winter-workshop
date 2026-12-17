@@ -27,6 +27,8 @@
 //! data words occupy contiguous offsets `16*p + w` (`w in 0..16`), every multi-block witness or
 //! constant absorb remains strictly contiguous in stream word offsets!
 
+mod lifted;
+
 use crate::weight_sink::WeightSink;
 use std::collections::BTreeMap;
 

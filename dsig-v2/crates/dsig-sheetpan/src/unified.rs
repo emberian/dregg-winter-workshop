@@ -539,6 +539,14 @@ pub struct UnifiedStepCo<'a> {
     pub prior_claims: &'a [Claim],
 }
 
+/// Independent binary powers for evaluating a public query on a line.
+/// The fresh endpoint alone enforces successive squaring.
+pub(crate) struct Powers {
+    pub alpha:[BinExt;8],
+    pub zeta:[BinExt;16],
+    pub squeeze:[BinExt;16],
+}
+
 impl<'a> UnifiedStepCo<'a> {
     fn bind_header(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(), UnifiedError> {
         self.spec.validate(layout)?;
@@ -1295,7 +1303,7 @@ impl<'a> UnifiedStepCo<'a> {
             _ => return Err(UnifiedError::Shape),
         };
 
-        self.linear_query(layout, Some(proof), 0, r_outer, bshout_ob, rf_ob, fft_ob, None, &mut |n| t.challenge_exts(n))
+        self.linear_query(layout, Some(proof), 0, r_outer, bshout_ob, rf_ob, fft_ob, None, None, &mut |n| t.challenge_exts(n))
     }
 
     /// Separate the public linear query from the transcript interpreter.
@@ -1315,6 +1323,7 @@ impl<'a> UnifiedStepCo<'a> {
         // Only the registered, separately decided matrix fold supplies
         // this value. All direct readers evaluate the full expression.
         static_link: Option<BinExt>,
+        lifted: Option<Powers>,
         draw: &mut dyn FnMut(usize) -> Vec<BinExt>,
     ) -> Result<(BinExt, impl FnOnce(&[BinExt]) -> BinExt + use<'a, 'b>), UnifiedError> {
         let k_w = self.spec.word_regions.len();
@@ -1323,10 +1332,18 @@ impl<'a> UnifiedStepCo<'a> {
         let alpha_in = draw(1)[0];
         let mut a_cur = BinExt::ONE;
         for _ in 0..skip_prior { a_cur *= alpha_in; }
+        let mut exponent=skip_prior;
         let mut next_a = || {
-            let v = a_cur;
-            a_cur *= alpha_in;
-            v
+            if let Some(p)=&lifted {
+                let mut v=BinExt::ONE;
+                for j in 0..8 { if exponent & (1<<j)!=0 {v*=p.alpha[j];} }
+                exponent+=1;
+                v
+            } else {
+                let v = a_cur;
+                a_cur *= alpha_in;
+                v
+            }
         };
 
         let mut target = BinExt::ZERO;
@@ -1427,7 +1444,10 @@ impl<'a> UnifiedStepCo<'a> {
             let sc_tr = next_a();
             let zeta = draw(1)[0];
             let eta = draw(1)[0];
-            target ^= sc_tr * ts.eval_public_target(zeta, eta);
+            target ^= sc_tr * match &lifted {
+                Some(p)=>ts.eval_public_target_lifted(&p.zeta,eta),
+                None=>ts.eval_public_target(zeta,eta),
+            };
             Some((sc_tr, zeta, eta))
         } else {
             None
@@ -1533,11 +1553,17 @@ impl<'a> UnifiedStepCo<'a> {
             }
 
             if let (Some(ts), Some((sc_tr, zeta, eta))) = (&self.spec.transcript, tr_params) {
-                w_total ^= ts.eval_weight(layout, sc_tr, zeta, eta, rho);
+                w_total ^= match &lifted {
+                    Some(p)=>ts.eval_weight_lifted(layout,sc_tr,&p.zeta,eta,rho),
+                    None=>ts.eval_weight(layout, sc_tr,zeta,eta,rho),
+                };
             }
 
             if let (Some(sq), Some((sc_sq, zeta_sqz))) = (&self.spec.squeeze, sq_params) {
-                w_total ^= sq.eval_weight(layout, sc_sq, zeta_sqz, rho);
+                w_total ^= match &lifted {
+                    Some(p)=>sq.eval_weight_lifted(layout,sc_sq,&p.squeeze,rho),
+                    None=>sq.eval_weight(layout, sc_sq,zeta_sqz,rho),
+                };
             }
 
             w_total

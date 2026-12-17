@@ -2,6 +2,14 @@
 
 16 December 2026 · [Single projection](projected-successor.md) · [Queue](proof-queue.md)
 
+Later work closes two different parts of this frontier. The
+[fixed cycle](fixed-cycle.md) reuses one key through 13 changing payment
+successors on an SFQ1 ancestor. The [tree wrap](forest-wrap.md) proves
+the full SFT2 arithmetic for two or three leaves in a new Slab body,
+while still carrying its PCS opening and growing public query interface.
+The measurements below describe the earlier layered and terminal-tree
+experiments.
+
 A fresh prover can now consume the [SFQ1](projected-successor.md) receipt
 itself. Two operations use that circuit. A layer wraps one earlier proof.
 A tree combines independently issued intervals into one terminal receipt.

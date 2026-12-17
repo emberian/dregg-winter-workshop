@@ -89,6 +89,9 @@ fn main() {
             action.as_str(),
             "tree"
                 | "tree-check"
+                | "wrap-tree"
+                | "wrap-check"
+                | "wrap-refuse"
                 | "tree-detached"
                 | "tree-reject"
                 | "matrix"
@@ -361,7 +364,7 @@ fn payment_tree(
     use TreeNode::{Join, Leaf, Read};
     let issue = matches!(
         role,
-        "tree" | "tree-detached" | "matrix" | "matrix-detached"
+        "tree" | "tree-detached" | "matrix" | "matrix-detached" | "wrap-tree"
     );
     let detached = matches!(
         role,
@@ -424,6 +427,71 @@ fn payment_tree(
     assert_eq!(tree.tip(), points[2 * count].commitment());
     assert_eq!(tree.steps(), (2 * count * LANES) as u64);
     let setup = start.elapsed();
+    if role == "wrap-tree" {
+        let source = fs::read("parent").unwrap();
+        let start = Instant::now();
+        let wrapped = tree.wrap_joint(&source, [93; 32]).unwrap();
+        println!(
+            "SFJ1 {count} leaves {} source bytes -> {} wrapped bytes setup={setup:?} proof={:?}",
+            source.len(),
+            wrapped.len(),
+            start.elapsed()
+        );
+        fs::write("wrapped", wrapped).unwrap();
+        return;
+    }
+    if role == "wrap-refuse" {
+        let bytes = fs::read("wrapped").unwrap();
+        let e = tree.verify_joint(&bytes).unwrap_err();
+        assert!(matches!(e, dsig_sheetpan::StepError::Verifier(_)), "{e:?}");
+        println!("SFJ1 refused a freshly proved false source {e:?}");
+        return;
+    }
+    if role == "wrap-check" {
+        // Only the new receipt and the trusted checkpoint are needed.
+        let bytes = fs::read("wrapped").unwrap();
+        let start = Instant::now();
+        tree.verify_joint(&bytes).unwrap();
+        println!(
+            "SFJ1 {count} leaves {} bytes setup={setup:?} decision={:?}",
+            bytes.len(),
+            start.elapsed()
+        );
+        let marker = bytes.windows(8).position(|b| b == b"SFJ1\0\0\0\0").unwrap();
+        let point = marker + 8;
+        let value = point + 40 * (27 + count.next_power_of_two().ilog2() as usize);
+        let state = value + 40;
+        let query = state + 25 * 8 + 8;
+        let mut bad = bytes.clone();
+        for off in [
+            8,
+            marker,
+            point,
+            value - 40,
+            value,
+            state,
+            state + 24 * 8,
+            query,
+            bytes.len() - 1,
+        ] {
+            bad[off] ^= 1;
+            assert!(
+                tree.verify_joint(&bad).is_err(),
+                "accepted modified SFJ1 word at {off}"
+            );
+            bad[off] ^= 1;
+        }
+        assert!(tree.verify_joint(&bytes[..bytes.len() - 1]).is_err());
+        bad.push(0);
+        assert!(tree.verify_joint(&bad).is_err());
+        assert!(tree.verify(&bytes).is_err());
+        let changed = ProofTree::register(&leaves, &plan[..plan.len() - 1]).unwrap();
+        assert!(changed.verify_joint(&bytes).is_err());
+        println!(
+            "SFJ1 refused changed history, tag, opening point, selector, value, duplex rate/capacity, query, final proof, truncation, padding, transport and topology"
+        );
+        return;
+    }
     if role.starts_with("matrix") {
         let t = Instant::now();
         let links = tree.fold_links().unwrap();
@@ -540,11 +608,13 @@ fn payment_tree(
         return;
     }
     decision.unwrap();
+    let elapsed = start.elapsed();
+    println!("{}", tree.check_joint(&bytes).unwrap());
     println!(
         "cold payments 4..{}, {count} leaves plus shared evidence, {} bytes setup={setup:?} decision={:?}",
         requests.len(),
         bytes.len(),
-        start.elapsed()
+        elapsed
     );
     assert!(tree.verify(&bytes[..bytes.len() - 1]).is_err());
     let mut altered = bytes.clone();

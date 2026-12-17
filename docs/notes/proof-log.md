@@ -22,12 +22,36 @@ children under one opening. Five Lean modules cover the induction,
 conditional privacy, affine fold, matrix accumulator and multi-view
 mixing. Receiver work and query bytes still grow.
 
+[SCY1](fixed-cycle.md) closed a fixed registration over one complete
+projected payment statement. Fresh receivers accepted a base proof and
+13 successors under one 27-variable Step key. The public vector stayed
+at 3,230 words, and every complete receipt fits a 334,184-byte frame.
+A false quotient survives local issuance but fails the terminal scalar
+test, including after another successor. `CycleSound.lean` proves the
+conditional finite induction and 32-bit no-wrap bound.
+
+[SCW1](fixed-cycle.md#changing-payment-state-under-the-same-step-key)
+executes four public payments per edge. The base constrains the original
+balances and history to the SFQ1 graph tip. A fixed Step key linked 13
+changing successors and 64 total calls. Fourteen cold receivers accepted
+the raw receipts at 321,312–328,288 bytes under one 27-bit, 3,163-word
+shape. The graph-specific raw ceiling is 334,624 bytes. Wrong anchors,
+detached history, zero mandatory payments and same-balance reordered
+operations were independently reproved and distinguished.
+
+[SFJ1](forest-wrap.md) proves real two- and three-leaf SFT2 arithmetic
+inside a new Slab receipt. Fresh receivers accepted 607,296 and
+661,920-byte complete wraps, including the retained PCS. Reproved
+false source arithmetic failed the new outer final equation. Query
+coordinates and native PCS verification remain in the receiver.
+
 [SFQ1](projected-successor.md) consumes the complete SFR2 verifier
 messages. The two-key receipt measured 308,624 bytes. A separately
 registered projected journal advanced payments 4 to 12 with 306,464
 bytes and one local Anchorcall. The receiver computes two public
-matrix responses at 207 proof-bound coordinates. The remaining problem
-is to compose this obligation over arbitrary depth.
+matrix responses at 207 proof-bound coordinates. SCY1 now folds those
+responses through one recurring Step key for this fixed graph, within
+a nonwrapping 32-bit count.
 
 The [ThreeStage opening](authenticated-opening.md) remains the
 control with a native prefix.

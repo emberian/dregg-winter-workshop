@@ -40,7 +40,9 @@ const POS_TAIL: usize = (K::KB_LANE0 + N + 1) * 64;
 const INPUT_BASE: usize = POS_TAIL + (N - SPLIT) * (POS + 1);
 const BOUNDARY: usize = 31;
 const R0: usize = (BOUNDARY + 1) * 512 - PACKED_POINT;
+#[cfg(test)]
 const TOP: usize = R0 - 1;
+#[cfg(test)]
 const BELOW: usize = R0 - 2;
 const _: () = assert!(SPLIT < N && INPUT_BASE + INPUT + 1 <= BOUNDARY * 64);
 
@@ -90,24 +92,124 @@ impl<const POINT: usize> KeccakReduction<POINT> {
     const LOG: usize = POINT - POS;
     const PACKS: usize = POINT - INPUT;
 
-    fn packs(l: usize) -> usize {
-        PACK_BASE + l * (Self::PACKS + 1)
+    fn schedule(&self) -> Schedule {
+        Schedule {
+            seg: self.seg,
+            point: POINT,
+            header: Self::HEADER,
+        }
     }
 
     /// Segment-relative BinExt slot numbers, each eight u64 words.
     /// The output claim comes first, then the input claim.
     pub fn boundary_slots(&self) -> [([usize; POINT], usize); 2] {
-        let output = core::array::from_fn(|i| R0 + i);
-        let input = core::array::from_fn(|i| {
-            if i < INPUT {
-                (INPUT_BASE + i) * 8 + 3
-            } else {
-                (Self::packs(LAST) + i - INPUT) * 8 + 4
-            }
-        });
-        [(output, TOP), (input, BELOW)]
+        self.schedule()
+            .boundary_slots()
+            .map(|(z, v)| (z.try_into().unwrap(), v))
     }
 
+    pub fn regions(&self) -> Vec<Region> {
+        self.schedule().regions()
+    }
+    pub fn links(&self) -> Vec<LinkRangeRule> {
+        self.schedule().links()
+    }
+    pub fn record(
+        &self,
+        rec: &mut TranscriptRecorder,
+        dst: &mut Vec<SqueezeDstSpan>,
+        proof: &GkrProof,
+        words: &mut [u64],
+    ) -> Result<(), &'static str> {
+        self.schedule().record(rec, dst, proof, words)
+    }
+}
+
+// A 27-variable forest slice has at most 13 additional coordinates in
+// Slab's 40-variable domain. Keep both legacy profiles byte-for-byte
+// identical. For longer pack chains use the unused *fronts* of KB lanes
+// 16 and 29. Their only reserved slots start at B_MU and B_F respectively.
+const MAX_POINT: usize = FOLDED_POINT + 13;
+const LONG_POS: usize = PACK_BASE + N * (MAX_POINT - INPUT + 1);
+const LONG_MID: usize = (K::KB_LANE0 + N) * 64;
+const LONG_INPUT: usize = POS_TAIL + 4 * (POS + 1);
+const _: () = assert!(
+    (LONG_POS + 3 * (POS + 1)) * 8 <= (K::KB_LANE0 - 1) * 512 + K::B_MU
+        && (LONG_MID + 5 * (POS + 1)) * 8 <= (K::KB_LANE0 + N) * 512 + K::B_F
+        && LONG_INPUT + INPUT + 1 <= BOUNDARY * 64
+);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Schedule {
+    seg: SegId,
+    point: usize,
+    header: &'static [u8],
+}
+
+impl Schedule {
+    pub(crate) fn forest(
+        seg: SegId,
+        bits: usize,
+        header: &'static [u8],
+    ) -> Result<Self, &'static str> {
+        if bits > MAX_POINT - FOLDED_POINT {
+            return Err("forest Keccak exceeds Slab width");
+        }
+        Ok(Self {
+            seg,
+            point: FOLDED_POINT + bits,
+            header,
+        })
+    }
+    fn rounds(self) -> usize {
+        self.point - INPUT
+    }
+    fn packs(self, l: usize) -> usize {
+        PACK_BASE + l * (self.rounds() + 1)
+    }
+    fn wide(self) -> bool {
+        self.point > PACKED_POINT
+    }
+    fn pos(self, l: usize) -> usize {
+        if !self.wide() {
+            positions(l)
+        } else if l < 3 {
+            LONG_POS + l * (POS + 1)
+        } else if l < 8 {
+            LONG_MID + (l - 3) * (POS + 1)
+        } else {
+            POS_TAIL + (l - 8) * (POS + 1)
+        }
+    }
+    fn input(self) -> usize {
+        if self.wide() { LONG_INPUT } else { INPUT_BASE }
+    }
+    fn r0(self) -> usize {
+        if self.wide() {
+            (BOUNDARY + 1) * 512 - MAX_POINT
+        } else {
+            R0
+        }
+    }
+    fn top(self) -> usize {
+        self.r0() - 1
+    }
+    fn below(self) -> usize {
+        self.r0() - 2
+    }
+    pub(crate) fn boundary_slots(&self) -> [(Vec<usize>, usize); 2] {
+        let output = (self.r0()..self.r0() + self.point).collect();
+        let input = (0..self.point)
+            .map(|i| {
+                if i < INPUT {
+                    (self.input() + i) * 8 + 3
+                } else {
+                    (self.packs(LAST) + i - INPUT) * 8 + 4
+                }
+            })
+            .collect();
+        [(output, self.top()), (input, self.below())]
+    }
     pub fn regions(&self) -> Vec<Region> {
         let kg = K { seg: self.seg };
         let (mut a, mut b) = kg.regions();
@@ -133,6 +235,7 @@ impl<const POINT: usize> KeccakReduction<POINT> {
             }
         }
         Boundary {
+            schedule: *self,
             rows: Some(&mut b),
             words: None,
             next: BOUNDARY * 512,
@@ -141,10 +244,20 @@ impl<const POINT: usize> KeccakReduction<POINT> {
 
         let mut chains = Region::new(self.seg, 11, 3);
         chains.tail_lane_end = 0;
-        emit_sumcheck_gruen_rows(&mut chains, PACK_BASE, Self::packs(N) - PACK_BASE - 1);
-        emit_sumcheck_deg3_monomial_rows(&mut chains, POS_BASE, SPLIT * (POS + 1) - 1);
-        emit_sumcheck_deg3_monomial_rows(&mut chains, POS_TAIL, INPUT_BASE - POS_TAIL - 1);
-        emit_sumcheck_deg2_rows(&mut chains, INPUT_BASE, INPUT);
+        emit_sumcheck_gruen_rows(&mut chains, PACK_BASE, self.packs(N) - PACK_BASE - 1);
+        // Each contiguous group has one boundary lane between rounds.
+        let mut start = 0;
+        for end in 1..=N {
+            if end == N || self.pos(end) != self.pos(end - 1) + POS + 1 {
+                emit_sumcheck_deg3_monomial_rows(
+                    &mut chains,
+                    self.pos(start),
+                    (end - start) * (POS + 1) - 1,
+                );
+                start = end;
+            }
+        }
+        emit_sumcheck_deg2_rows(&mut chains, self.input(), INPUT);
         vec![a, b, chains]
     }
 
@@ -163,24 +276,24 @@ impl<const POINT: usize> KeccakReduction<POINT> {
             });
         };
         for l in 0..N {
-            let (p, x) = (Self::packs(l), positions(l));
+            let (p, x) = (self.packs(l), self.pos(l));
             if l == 0 {
-                link(R0 + INPUT, 3, p * 8 + 3, 6, Self::PACKS);
+                link(self.r0() + INPUT, 3, p * 8 + 3, 6, self.rounds());
             } else {
-                link(Self::packs(l - 1) * 8 + 4, 6, p * 8 + 3, 6, Self::PACKS);
+                link(self.packs(l - 1) * 8 + 4, 6, p * 8 + 3, 6, self.rounds());
             }
             link(kb(l, K::B_UEVAL), 3, p * 8, 3, 1);
-            link((p + Self::PACKS) * 8, 3, x * 8, 3, 1);
+            link((p + self.rounds()) * 8, 3, x * 8, 3, 1);
             link(x * 8 + 4, 6, ka(l, K::A_X), 3, POS);
             let (ux, end) = if l == LAST {
-                (INPUT_BASE * 8 + 3, INPUT_BASE + INPUT)
+                (self.input() * 8 + 3, self.input() + INPUT)
             } else {
-                (positions(l + 1) * 8 + 4, positions(l + 1) + POS)
+                (self.pos(l + 1) * 8 + 4, self.pos(l + 1) + POS)
             };
             link(ux, 6, ka(l, K::A_UX), 3, POS);
             link(end * 8, 3, ka(l, K::A_END_NEXT), 3, 1);
         }
-        link(kb(LAST, K::B_V), 3, INPUT_BASE * 8, 3, 1);
+        link(kb(LAST, K::B_V), 3, self.input() * 8, 3, 1);
         links
     }
 
@@ -196,7 +309,7 @@ impl<const POINT: usize> KeccakReduction<POINT> {
     ) -> Result<(), &'static str> {
         if words.len() != 1 << (SEGMENT_VARS - 6)
             || proof.variant() != Variant::TurboShake12
-            || proof.log_instances() as usize != Self::LOG
+            || proof.log_instances() as usize != (self.point - POS)
             || !proof.has_valid_shape()
         {
             return Err("bad packed Keccak shape");
@@ -213,15 +326,17 @@ impl<const POINT: usize> KeccakReduction<POINT> {
             });
             rec.challenge_ext().0
         };
-        rec.absorb_const_small(&[Variant::TurboShake12.tag(), Self::LOG as u8]);
-        rec.absorb_const_header(Self::HEADER);
-        let r0: [BinExt; POINT] = core::array::from_fn(|i| draw(rec, R0 + i, dst));
-        for (i, x) in r0.into_iter().enumerate() {
-            Region::write_slot(words, 0, R0 + i, 0, x);
+        rec.absorb_const_small(&[Variant::TurboShake12.tag(), (self.point - POS) as u8]);
+        rec.absorb_const_header(self.header);
+        let r0: Vec<_> = (0..self.point)
+            .map(|i| draw(rec, self.r0() + i, dst))
+            .collect();
+        for (i, x) in r0.iter().copied().enumerate() {
+            Region::write_slot(words, 0, self.r0() + i, 0, x);
         }
-        rec.absorb_witness_exts(self.seg, TOP * 8, proof.top());
-        Region::write_slot(words, 0, TOP, 0, proof.top()[0]);
-        let mut y = [[BinExt::ZERO; MAX_PACKS]; N];
+        rec.absorb_witness_exts(self.seg, self.top() * 8, proof.top());
+        Region::write_slot(words, 0, self.top(), 0, proof.top()[0]);
+        let mut y = [[BinExt::ZERO; MAX_POINT - INPUT]; N];
         let mut layers = Vec::with_capacity(N);
         for (l, lp) in proof.layers().iter().enumerate() {
             rec.absorb_witness_exts(self.seg, kb(l, K::B_U) * 8, &lp.product);
@@ -231,13 +346,13 @@ impl<const POINT: usize> KeccakReduction<POINT> {
                 return Err("packed Keccak challenge lies in a proper subfield");
             }
             for (k, msg) in lp.packs.chunks_exact(2).enumerate() {
-                let base = (Self::packs(l) + k) * 8;
+                let base = (self.packs(l) + k) * 8;
                 rec.absorb_witness_exts(self.seg, (base + 1) * 8, msg);
                 y[l][k] = draw(rec, base + 4, dst);
             }
             let mut rho_x = [BinExt::ZERO; POS];
             for (k, msg) in lp.positions.chunks_exact(3).enumerate() {
-                let base = (positions(l) + k) * 8;
+                let base = (self.pos(l) + k) * 8;
                 rec.absorb_witness_exts(self.seg, (base + 1) * 8, msg);
                 rho_x[k] = draw(rec, base + 4, dst);
             }
@@ -255,12 +370,12 @@ impl<const POINT: usize> KeccakReduction<POINT> {
         }
         let mut input = [BinExt::ZERO; INPUT];
         for (i, msg) in proof.bottom().chunks_exact(2).enumerate() {
-            let base = (INPUT_BASE + i) * 8;
+            let base = (self.input() + i) * 8;
             rec.absorb_witness_exts(self.seg, (base + 1) * 8, msg);
             input[i] = draw(rec, base + 3, dst);
         }
-        rec.absorb_witness_exts(self.seg, BELOW * 8, proof.below());
-        Region::write_slot(words, 0, BELOW, 0, proof.below()[0]);
+        rec.absorb_witness_exts(self.seg, self.below() * 8, proof.below());
+        Region::write_slot(words, 0, self.below(), 0, proof.below()[0]);
 
         let kg = K { seg: self.seg };
         let layers: &mut [KeccakLayerWitness; N] = layers.as_mut_slice().try_into().unwrap();
@@ -276,19 +391,19 @@ impl<const POINT: usize> KeccakReduction<POINT> {
             let point = if l == 0 {
                 &r0[INPUT..]
             } else {
-                &y[l - 1][..Self::PACKS]
+                &y[l - 1][..self.rounds()]
             };
             pack_end[l] = fill_sumcheck_gruen(
                 words,
-                Self::packs(l),
+                self.packs(l),
                 out[l].u_at_s,
                 &lp.packs,
                 point,
-                &y[l][..Self::PACKS],
+                &y[l][..self.rounds()],
             );
             end[l] = fill_sumcheck_deg3_monomial(
                 words,
-                positions(l),
+                self.pos(l),
                 pack_end[l],
                 lp.positions.as_chunks::<3>().0,
                 &layers[l].rho_x,
@@ -297,14 +412,14 @@ impl<const POINT: usize> KeccakReduction<POINT> {
         for l in 0..LAST {
             fill_sumcheck_gruen_boundary(
                 words,
-                Self::packs(l) + Self::PACKS,
+                self.packs(l) + self.rounds(),
                 pack_end[l],
                 out[l + 1].u_at_s,
             );
-            if l + 1 != SPLIT {
+            if self.pos(l + 1) == self.pos(l) + POS + 1 {
                 fill_sumcheck_deg3_monomial_boundary(
                     words,
-                    positions(l) + POS,
+                    self.pos(l) + POS,
                     end[l],
                     pack_end[l + 1],
                 );
@@ -313,12 +428,13 @@ impl<const POINT: usize> KeccakReduction<POINT> {
         }
         layers[LAST].end_next = fill_sumcheck_deg2(
             words,
-            INPUT_BASE,
+            self.input(),
             out[LAST].v_next,
             proof.bottom().as_chunks::<2>().0,
             &input,
         );
         let (mu, top, factor) = Boundary {
+            schedule: *self,
             rows: None,
             words: Some(words),
             next: BOUNDARY * 512,
@@ -333,6 +449,7 @@ impl<const POINT: usize> KeccakReduction<POINT> {
 // program emits rows and fills their assigned slots. Read the existing
 // layer and sumcheck lanes directly, without an arena of mirror values.
 struct Boundary<'a> {
+    schedule: Schedule,
     rows: Option<&'a mut Region>,
     words: Option<&'a mut [u64]>,
     next: usize,
@@ -353,7 +470,7 @@ impl Boundary<'_> {
 
     fn mul(&mut self, a: &V, b: &V) -> V {
         let id = self.next;
-        assert!(id < BELOW);
+        assert!(id < self.schedule.below());
         self.next += 1;
         let out = V::slot(id % 512, a.v * b.v);
         if let Some(r) = &mut self.rows {
@@ -378,7 +495,7 @@ impl Boundary<'_> {
     }
 
     fn run(mut self) -> ([BinExt; PACK], BinExt, BinExt) {
-        let r: [V; INPUT] = core::array::from_fn(|i| self.read(R0 + i));
+        let r: [V; INPUT] = core::array::from_fn(|i| self.read(self.schedule.r0() + i));
         let x: [V; POS] = core::array::from_fn(|i| self.read(ka(0, K::A_X + i)));
         let place = |v: &V, i, z: usize| {
             if (z >> i) & 1 == 0 {
@@ -400,7 +517,7 @@ impl Boundary<'_> {
             self.check(first + i, m);
         }
 
-        let mut top = self.read(TOP);
+        let mut top = self.read(self.schedule.top());
         let rc = dsig_field::keccak::RC[23];
         for z in KECCAK_RC_BITS {
             if rc >> z & 1 != 0 {
@@ -420,19 +537,19 @@ impl Boundary<'_> {
             weight = weight.xor(&part);
         }
         let top_end = self.mul(&weight, &self.read(kb(0, K::B_F)));
-        self.check((positions(0) + POS) * 8, &top_end);
+        self.check((self.schedule.pos(0) + POS) * 8, &top_end);
 
         let mut folded: Vec<V> = (0..PACK)
             .map(|i| self.read(kb(LAST, K::B_MU + i)))
             .collect();
         for i in POS..INPUT {
-            let t = self.read((INPUT_BASE + i) * 8 + 3);
+            let t = self.read((self.schedule.input() + i) * 8 + 3);
             folded = folded
                 .chunks_exact(2)
                 .map(|p| p[0].xor(&self.mul(&p[0].xor(&p[1]), &t)))
                 .collect();
         }
-        let factor = self.mul(&folded[0], &self.read(BELOW));
+        let factor = self.mul(&folded[0], &self.read(self.schedule.below()));
         self.check(kb(N, K::B_F), &factor);
         (core::array::from_fn(|i| mu[i].v), top.v, factor.v)
     }

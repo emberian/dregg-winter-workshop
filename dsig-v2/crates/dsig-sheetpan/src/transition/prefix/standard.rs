@@ -147,6 +147,7 @@ struct Compiled {
     state: [u64; 25],
     claim: Claim,
     calls: usize,
+    taps: [usize; 3],
     residual: [BinExt; 2],
     alpha: BinExt,
 }
@@ -157,6 +158,24 @@ fn compile(
     pins: &[u64],
     input: &Input,
     registration: bool,
+) -> Result<Compiled, String> {
+    compile_mode(
+        child,
+        digest,
+        pins,
+        input,
+        registration,
+        cycle::Phase::Plain,
+    )
+}
+
+fn compile_mode(
+    child: &Key,
+    digest: [u8; 50],
+    pins: &[u64],
+    input: &Input,
+    registration: bool,
+    phase: cycle::Phase<'_>,
 ) -> Result<Compiled, String> {
     let (size, mut public) = packed_header(child, &digest, pins);
     let header = public.len();
@@ -181,6 +200,19 @@ fn compile(
                 .ilog2() as usize,
         ),
     ]);
+    if !matches!(phase, cycle::Phase::Plain) {
+        if !compact {
+            return Err("expected compact projected source".into());
+        }
+        segments.last_mut().unwrap().1 = 20;
+        segments.extend(cycle::SEGMENTS);
+        if matches!(
+            phase,
+            cycle::Phase::Base(_, Some(_)) | cycle::Phase::Step(cycle::Job { ops: Some(_), .. })
+        ) {
+            segments.push(("work", super::cycle_work::VARS));
+        }
+    }
     let layout = Layout::new(&segments).map_err(reason)?;
     let mut words = vec![0; layout.words()];
     let mut spec = opening::empty();
@@ -194,7 +226,28 @@ fn compile(
     let first = layout.word_range(h).start;
 
     words[first..first + header].copy_from_slice(&public);
-    if compact {
+    if let cycle::Phase::Step(job) = phase {
+        cycle_key::build(
+            &layout,
+            id("counter"),
+            &job.base,
+            &job.step,
+            job.count,
+            &mut words,
+            &mut spec,
+        )?;
+        dynamic_header::record(
+            &layout,
+            h,
+            id("main"),
+            &public,
+            pins,
+            &mut rec,
+            &mut words,
+            &mut spec,
+        )?;
+        public.clear();
+    } else if compact {
         rec.absorb_const_words(&public[..7]);
         rec.absorb_witness_words(h, 7, &public[7..]);
         bind_header(&layout, h, id("main"), &digest, pins, &mut words, &mut spec)?;
@@ -269,18 +322,34 @@ fn compile(
     };
     rec.absorb_const_word(2);
     let proof = &input.unified;
-    let ports = uni::record(
-        &layout,
-        main,
-        &child.spec,
-        pins,
-        &prior,
-        proof,
-        &mut rec,
-        &mut dst,
-        &mut words,
-        &mut spec,
-    )?;
+    let ports = if matches!(phase, cycle::Phase::Step(_)) {
+        uni::record_dynamic(
+            &layout,
+            main,
+            &child.spec,
+            pins,
+            &prior,
+            proof,
+            &mut rec,
+            &mut dst,
+            &mut words,
+            &mut spec,
+            &digest,
+        )?
+    } else {
+        uni::record(
+            &layout,
+            main,
+            &child.spec,
+            pins,
+            &prior,
+            proof,
+            &mut rec,
+            &mut dst,
+            &mut words,
+            &mut spec,
+        )?
+    };
     public.extend_from_slice(pins);
     let s = &ports.slots;
     if !compact {
@@ -295,11 +364,36 @@ fn compile(
         &mut spec,
     )?;
     let query = Query::new(s);
-    let coords = query.pin(&layout, main, &words, &mut spec);
-    let [correction, weight] = if registration {
-        [BinExt::ZERO; 2]
+    let taps = if compact {
+        cycle::indices(&query, s)
     } else {
-        query.evaluate(&child.layout, &child.spec, digest, pins, &coords)?
+        [0; 3]
+    };
+    let mut fold = None;
+    let (coords, [correction, weight]) = if let cycle::Phase::Step(job) = phase {
+        let work = cycle::prepare(
+            &layout,
+            main,
+            &mut words,
+            &mut spec,
+            job,
+            pins,
+            &query,
+            s,
+            child,
+            registration,
+        )?;
+        let pair = work.responses;
+        fold = Some(work);
+        (vec![], pair)
+    } else {
+        let coords = query.pin(&layout, main, &words, &mut spec);
+        let [correction, weight] = if registration {
+            [BinExt::ZERO; 2]
+        } else {
+            query.evaluate(&child.layout, &child.spec, digest, pins, &coords)?
+        };
+        (coords, [correction, weight])
     };
     let target = standard_target::finish(&layout, main, aux, s, correction, &mut words, &mut spec)?;
     claims::finish(
@@ -313,14 +407,16 @@ fn compile(
         &mut words,
         &mut spec,
     )?;
-    for (seg, offset) in [
-        (main, standard_target::CORRECTION_WORD),
-        (aux, claims::WEIGHT_WORD),
-    ] {
-        let at = layout.word_range(seg).start + offset;
-        spec.dynamic_positions.extend(at..at + 5);
+    if fold.is_none() {
+        for (seg, offset) in [
+            (main, standard_target::CORRECTION_WORD),
+            (aux, claims::WEIGHT_WORD),
+        ] {
+            let at = layout.word_range(seg).start + offset;
+            spec.dynamic_positions.extend(at..at + 5);
+        }
+        append_query(&mut public, &coords, [correction, weight]);
     }
-    append_query(&mut public, &coords, [correction, weight]);
     let alpha = read(&words[layout.word_range(main)], s.alpha_in);
     let (state, calls) = rec.checkpoint();
     let claim = (ports.point, ports.value);
@@ -336,7 +432,12 @@ fn compile(
     } else {
         Scope::Authenticate
     };
-    let assembly = successor::assemble_in(
+    let step = fold.is_some();
+    let mut append = |r: &mut TranscriptRecorder,
+                      d: &mut Vec<crate::transcript_tape::SqueezeDstSpan>| {
+        fold.as_mut().unwrap().record(r, d)
+    };
+    let mut assembly = successor::assemble_in(
         &child.pcs,
         state,
         &claim,
@@ -346,7 +447,39 @@ fn compile(
         words,
         spec,
         Some(from),
+        if step { Some(&mut append) } else { None },
     )?;
+    match phase {
+        cycle::Phase::Plain => {}
+        cycle::Phase::Base(step, initial) => {
+            if let Some(initial) = initial {
+                super::payment::base(
+                    &assembly.key.layout,
+                    main,
+                    pins,
+                    initial,
+                    &mut assembly.words,
+                    &mut assembly.key.spec,
+                    &mut public,
+                )?;
+            }
+            cycle::base_bind(&mut assembly, &mut public, &step)?;
+        }
+        cycle::Phase::Step(job) => {
+            if let Some(ops) = job.ops {
+                super::payment::step(
+                    &assembly.key.layout,
+                    main,
+                    pins,
+                    ops,
+                    &mut assembly.words,
+                    &mut assembly.key.spec,
+                    &mut public,
+                )?;
+            }
+            fold.unwrap().finish(&mut assembly, &mut public, job)?;
+        }
+    }
     Ok(Compiled {
         assembly,
         query,
@@ -355,6 +488,7 @@ fn compile(
         state,
         claim,
         calls,
+        taps,
         residual: [target, weight],
         alpha,
     })
@@ -561,3 +695,7 @@ impl ProjectedVerifier<'_, '_> {
 #[path = "ladder.rs"]
 mod ladder;
 pub use ladder::LayeredVerifier;
+
+#[path = "cycle.rs"]
+pub(super) mod cycle;
+pub use cycle::Cycle;

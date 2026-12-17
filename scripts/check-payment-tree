@@ -13,6 +13,8 @@ reuse = cli.add_mutually_exclusive_group()
 reuse.add_argument("--reuse", type=Path, help="reuse first SFQ1 from check-folded-journal --project")
 reuse.add_argument("--parents-only", type=Path, help="reuse children from an earlier tree run")
 reuse.add_argument("--extend", type=Path, help="reuse a shorter tree run and issue additional segments")
+reuse.add_argument("--wrap-only", type=Path, help="wrap a retained SFT2 run without reissuing its leaves or parent")
+cli.add_argument("--wrap", action="store_true", help="also prove the parent arithmetic and verify SFJ1 separately")
 cli.add_argument("--leaves", type=int, default=2)
 cli.add_argument("--negative", action="store_true", help="also issue a disconnected final interval")
 args = cli.parse_args()
@@ -24,9 +26,9 @@ print("Artifacts in", root, flush=True)
 env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2")
 
 
-def run(role, *inputs, index=None, detached=False):
+def run(role, *inputs, index=None, detached=False, case=None):
     base = root if index is None else root / ("disconnected" if detached else f"interval-{index}")
-    folder = base / role
+    folder = base / case / role if case else base / role
     folder.mkdir(parents=True)
     for source in inputs:
         path, name = source if isinstance(source, tuple) else (source, source.name)
@@ -45,14 +47,42 @@ def child(i, detached=False):
     return run("project", folded / "folded", joined / "tip", index=i, detached=detached) / "projected"
 
 
+def wrap(source):
+    # No source proof, leaf, authorization or witness archive in the
+    # detached verifier directory. The issuer receives only the parent.
+    issued = run("wrap-tree", source)
+    run("wrap-check", checkpoint / "image", checkpoint / "pin", issued / "wrapped")
+    # Change the first GKR output field while preserving every section
+    # length. Reprove from scratch so stale intermediate values cannot
+    # account for refusal. The recomputed proof must reach the verifier.
+    data = bytearray(source.read_bytes())
+    start = data.index(b"SFF1" + bytes(4)) + 8
+    data[start + 8 + 16] ^= 1  # section length, variant and log_instances
+    changed = root / "changed-source"
+    changed.write_bytes(data)
+    false_proof = run("wrap-tree", (changed, "parent"), case="false-source")
+    run("wrap-refuse", checkpoint / "image", checkpoint / "pin", false_proof / "wrapped",
+        case="false-source")
+
+
 def combine(inputs, detached=False):
     role = "tree-detached" if detached else "tree"
     parent = run(role, *((path, f"leaf-{i}") for i, path in enumerate(inputs)))
     run("tree-reject" if detached else "tree-check", checkpoint / "image", checkpoint / "pin", parent / "parent")
+    if args.wrap and not detached:
+        wrap(parent / "parent")
 
 
 # Only the receiver gets the retained image and independently trusted pin.
 # The combining process has only the registered request and child receipts.
+if args.wrap_only:
+    if args.negative:
+        cli.error("--negative needs an interval run")
+    checkpoint = args.wrap_only / "tree-check"
+    if len(list((args.wrap_only / "tree").glob("leaf-*"))) != args.leaves:
+        cli.error("previous tree width does not match --leaves")
+    wrap(checkpoint / "parent")
+    raise SystemExit(0)
 if args.parents_only or args.extend:
     previous = args.parents_only or args.extend
     checkpoint = previous / "tree-check"

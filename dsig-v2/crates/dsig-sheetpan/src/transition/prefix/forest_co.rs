@@ -33,11 +33,15 @@ struct Forest<'a> {
     digests: Vec<[u8; 50]>,
 }
 
-struct Reduction {
-    hash: GkrProof,
-    reads: Vec<SelfShoutProof>,
-    proofs: Vec<UnifiedStepProof>,
-}
+#[path = "forest_hash.rs"]
+mod forest_hash;
+#[path = "forest_input.rs"]
+pub mod forest_input;
+#[path = "forest_local.rs"]
+mod forest_local;
+#[path = "forest_wrap.rs"]
+pub(super) mod forest_wrap;
+use forest_input::Reduction;
 
 impl<'a> Forest<'a> {
     fn register(
@@ -245,13 +249,7 @@ impl CoVerifier for Forest<'_> {
         for ((key, _), read) in self.views.iter().zip(&p.reads) {
             prior.push(key.lookup.verify(&key.layout, read, t).map_err(reason)?);
         }
-        if p.proofs
-            .iter()
-            .skip(1)
-            .any(|r| !r.inner.is_empty() || r.table_val != BinExt::ZERO)
-        {
-            return Err("unexpected additional inner proof".into());
-        }
+        forest_input::shape(&p.proofs, layout.bit_vars())?;
         let views: Vec<_> = prior
             .iter()
             .enumerate()
@@ -335,18 +333,7 @@ pub(super) fn prove(
 
 pub(super) fn verify(views: &[View<'_>], statement: &[u8], packet: &[u8]) -> Result<(), String> {
     let (co, layout, header) = Forest::register(views, statement)?;
-    let mut r = Reader::new(packet);
-    r.tag(b"SFF1").ok_or(BAD)?;
-    let mut next = || part(&mut r).map_err(|_| BAD);
-    let hash = GkrProof::from_bytes(next()?).ok_or(BAD)?;
-    let reads = (0..views.len())
-        .map(|_| SelfShoutProof::from_bytes(next()?).ok_or(BAD))
-        .collect::<Result<_, _>>()?;
-    let proofs = (0..views.len())
-        .map(|_| UnifiedStepProof::from_bytes(next()?).ok_or(BAD))
-        .collect::<Result<_, _>>()?;
-    let opening = SlabOpening::from_bytes(next()?).ok_or(BAD)?;
-    r.finish().ok_or(BAD)?;
+    let (p, opening) = Reduction::decode(views.len(), packet)?;
     let mut tx = BinTranscript::new(LABEL);
     let mut sv = SlabVerifier::new(
         layout,
@@ -356,17 +343,43 @@ pub(super) fn verify(views: &[View<'_>], statement: &[u8], packet: &[u8]) -> Res
         &mut tx,
     )
     .map_err(reason)?;
-    sv.run(
-        &co,
-        &Reduction {
-            hash,
-            reads,
-            proofs,
-        },
+    sv.run(&co, &p, &mut tx).map_err(reason)?;
+    sv.finish(&opening, &mut tx).map_err(reason)
+}
+
+pub(super) fn check_joint(
+    views: &[View<'_>],
+    statement: &[u8],
+    packet: &[u8],
+) -> Result<String, String> {
+    let (co, layout, header) = Forest::register(views, statement)?;
+    let (p, opening) = Reduction::decode(views.len(), packet)?;
+    let mut tx = BinTranscript::new(LABEL);
+    let mut sv = SlabVerifier::new(
+        layout,
+        &opening.commitment,
+        BinTarget::Classical128,
+        &header,
         &mut tx,
     )
     .map_err(reason)?;
-    sv.finish(&opening, &mut tx).map_err(reason)
+    let input = forest_hash::compile(
+        &co,
+        sv.layout(),
+        &header,
+        &opening.commitment.root,
+        &p,
+        None,
+    )?;
+    input.check()?;
+    let report = input.report();
+    sv.run_custom(&mut tx, |_, t| {
+        *t = BinTranscript::from_aligned_state(input.tape.state);
+        Ok::<_, String>(vec![(input.ports.point, input.ports.value)])
+    })
+    .map_err(reason)?;
+    sv.finish(&opening, &mut tx).map_err(reason)?;
+    Ok(report)
 }
 
 #[test]

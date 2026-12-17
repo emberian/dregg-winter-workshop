@@ -177,6 +177,22 @@ pub(in crate::transition::join) fn compile_pcs(
     spec: &mut UnifiedStepSpec,
     params: &BinPcsParams,
 ) -> Result<(Ports, usize), String> {
+    compile_with_tail(layout, segs, origin, op, words, spec, params, None)
+}
+
+pub(in crate::transition::join) type Trailer<'a> =
+    dyn FnMut(&mut TranscriptRecorder, &mut Vec<SqueezeDstSpan>) -> Result<(), String> + 'a;
+#[allow(clippy::too_many_arguments)]
+pub(in crate::transition::join) fn compile_with_tail(
+    layout: &Layout,
+    segs: Segs,
+    origin: Origin,
+    op: &SlabOpening,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    params: &BinPcsParams,
+    tail: Option<&mut Trailer<'_>>,
+) -> Result<(Ports, usize), String> {
     let joined = matches!(origin, Origin::Joined(..));
     let (mut recorder, dst) = match origin {
         Origin::Standalone(state) => (TranscriptRecorder::from_aligned_state(state), Vec::new()),
@@ -278,6 +294,9 @@ pub(in crate::transition::join) fn compile_pcs(
     t.rec.absorb_witness_words(data, nonce, &[p.pow_nonce]);
     t.word(pow);
     let raw_queries = (0..params.queries).map(|i| t.word(query + i)).collect();
+    if let Some(append) = tail {
+        append(&mut t.rec, &mut t.dst)?;
+    }
     let rec = t.rec.finish();
     let calls = rec.call_inputs.len() - prior;
     if calls > INSTANCES

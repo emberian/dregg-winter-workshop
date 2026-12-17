@@ -253,6 +253,108 @@ pub fn record(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
 ) -> Result<Ports, String> {
+    record_with_key(
+        layout, main, child_spec, pins, prior, proof, rec, dst, words, spec, None,
+    )
+}
+
+/// Use the counter-selected digest for both the spec and verifier key.
+/// Actual verification must bind the counter's public Step digest.
+#[allow(clippy::too_many_arguments)]
+pub fn record_dynamic(
+    layout: &Layout,
+    main: SegId,
+    child_spec: &UnifiedStepSpec,
+    pins: &[u64],
+    prior: &[Claim],
+    proof: &UnifiedStepProof,
+    rec: &mut TranscriptRecorder,
+    dst: &mut Vec<SqueezeDstSpan>,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    digest: &[u8; 50],
+) -> Result<Ports, String> {
+    record_with_key(
+        layout,
+        main,
+        child_spec,
+        pins,
+        prior,
+        proof,
+        rec,
+        dst,
+        words,
+        spec,
+        Some(digest),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_with_key(
+    layout: &Layout,
+    main: SegId,
+    child_spec: &UnifiedStepSpec,
+    pins: &[u64],
+    prior: &[Claim],
+    proof: &UnifiedStepProof,
+    rec: &mut TranscriptRecorder,
+    dst: &mut Vec<SqueezeDstSpan>,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    selected: Option<&[u8; 50]>,
+) -> Result<Ports, String> {
+    let s = record_core(
+        layout, main, child_spec, pins, prior, proof, rec, dst, words, spec, selected, false,
+    )?;
+    let w = &words[layout.word_range(main)];
+    Ok(Ports {
+        point: s
+            .rho
+            .iter()
+            .map(|&slot| Region::read_slot(w, 0, slot, 0))
+            .collect(),
+        value: proof.table_val,
+        point_word: s.rho[0] * 8,
+        value_word: s.table_val * 8,
+        slots: s,
+    })
+}
+
+/// A forest has two lookup priors. Its shared Keccak claims enter the
+/// joint mix after every prefix, where the one inner proof also lives.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_forest(
+    layout: &Layout,
+    main: SegId,
+    child_spec: &UnifiedStepSpec,
+    pins: &[u64],
+    prior: &[Claim],
+    proof: &UnifiedStepProof,
+    rec: &mut TranscriptRecorder,
+    dst: &mut Vec<SqueezeDstSpan>,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+) -> Result<Slots, String> {
+    record_core(
+        layout, main, child_spec, pins, prior, proof, rec, dst, words, spec, None, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_core(
+    layout: &Layout,
+    main: SegId,
+    child_spec: &UnifiedStepSpec,
+    pins: &[u64],
+    prior: &[Claim],
+    proof: &UnifiedStepProof,
+    rec: &mut TranscriptRecorder,
+    dst: &mut Vec<SqueezeDstSpan>,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    selected: Option<&[u8; 50]>,
+    forest: bool,
+) -> Result<Slots, String> {
     let w = segment(layout, main, words)?;
     let (dim, layers, d_final) = shape(child_spec);
     let fft = proof.fft_gkr.as_ref().ok_or("missing unified FFT")?;
@@ -282,7 +384,8 @@ pub fn record(
         || proof.ring_frob.is_some()
         || pins.len() != child_spec.dynamic_positions.len()
         || pins.len() > pin_limit
-        || prior.len() != 4
+        || prior.len() != if forest { 2 } else { 4 }
+        || (forest && dim != COMPACT_DIM)
         || prior.iter().any(|x| x.0.len() != dim)
         || child_spec.word_regions.is_empty()
         || child_spec.binext_regions.is_empty()
@@ -300,7 +403,7 @@ pub fn record(
             .iter()
             .enumerate()
             .any(|(i, l)| l.rounds.len() != d_final - 2 * (i + 1))
-        || proof.inner.len() != dim
+        || (!forest && proof.inner.len() != dim)
         || child_spec.transcript.is_none()
         || child_spec.squeeze.is_none()
     {
@@ -310,9 +413,25 @@ pub fn record(
     // Eight slots per lane; all extension values carry their canonical
     // three-word tails, including scratch used by the final checks.
     let mut reg = Region::new(main, SEGMENT_VARS - 12, 3);
-    let digest = child_spec.spec_digest();
-    rec.absorb_const_app_digest(&digest);
-    rec.absorb_const_app_digest(&digest);
+    if let Some(bytes) = selected {
+        if lookup.is_some() {
+            return Err("dynamic digest requires compact child".into());
+        }
+        let counter = super::dynamic_header::counter(layout)?;
+        let mut digest = [0u64; 7];
+        for (word, chunk) in digest.iter_mut().zip(bytes.chunks(8)) {
+            let mut buf = [0; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            *word = u64::from_le_bytes(buf);
+        }
+        for _ in 0..2 {
+            rec.absorb_witness_words(counter, super::cycle_key::SELECTED_WORD, &digest);
+        }
+    } else {
+        let digest = child_spec.spec_digest();
+        rec.absorb_const_app_digest(&digest);
+        rec.absorb_const_app_digest(&digest);
+    }
     if lookup.is_none() {
         // SFQ1 has no product chain. Reuse its space for 9,600 public
         // words. They enter this tape as raw words, never as scalars.
@@ -471,6 +590,13 @@ pub fn record(
     s.tr_eta = wr.scalar();
     s.sq_zeta = wr.scalar();
 
+    if forest {
+        if wr.next > 6000 {
+            return Err("forest unified slots overflow".into());
+        }
+        spec.binext_regions.push(reg);
+        return Ok(s);
+    }
     s.inner_init = 8 * INNER;
     s.inner_final = 8 * (INNER + dim);
     s.rho = wr.rounds(INNER, &proof.inner);
@@ -484,13 +610,7 @@ pub fn record(
     // Challenges, messages and verification equations do not depend on it.
     fill_sumcheck_deg2(wr.words, INNER, E::ZERO, &proof.inner, &point);
     spec.binext_regions.push(reg);
-    Ok(Ports {
-        point,
-        value: proof.table_val,
-        point_word: s.rho[0] * 8,
-        value_word: s.table_val * 8,
-        slots: s,
-    })
+    Ok(s)
 }
 
 #[test]
@@ -585,6 +705,45 @@ fn compact_unified_transcript_matches_native() {
         native.absorb_ext(b"value", &[proof.table_val]);
         native.align();
         assert_eq!(*native.state(), rec.checkpoint().0);
+        if n == 1337 {
+            // Dynamic absorption must use exactly the same 14 words
+            // and draw schedule, even when the recorder has no constant
+            // knowledge of which digest is selected.
+            let dynamic =
+                Layout::new(&[("main", SEGMENT_VARS), ("counter", super::cycle_key::VARS)])
+                    .unwrap();
+            let mut assignment = vec![0; dynamic.words()];
+            let mut equations = empty();
+            let mut tape = TranscriptRecorder::new(DOMAIN);
+            let mut draws = vec![];
+            let dyn_ports = record_dynamic(
+                &dynamic,
+                dynamic.id("main").unwrap(),
+                &child,
+                &pins,
+                &prior,
+                &proof,
+                &mut tape,
+                &mut draws,
+                &mut assignment,
+                &mut equations,
+                &co.vk_digest,
+            )
+            .unwrap();
+            assert_eq!(tape.checkpoint().0, *native.state());
+            assert_eq!(dyn_ports.point, point);
+            let tape = tape.finish();
+            let digest_calls: Vec<_> = tape
+                .witness_spans
+                .iter()
+                .filter(|w| w.seg == dynamic.id("counter").unwrap())
+                .collect();
+            assert_eq!(digest_calls.len(), 2);
+            for sp in digest_calls {
+                assert_eq!(sp.base_word, super::cycle_key::SELECTED_WORD);
+                assert_eq!(sp.words_per_lane(), 7);
+            }
+        }
         assert_eq!(point, ports.point);
         assert_eq!(
             terminal,

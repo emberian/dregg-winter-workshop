@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Pass a fixed-width payment receipt between independent issuers and receivers."""
+import argparse
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+
+# Three-node payment registration only. See docs/notes/cycle-budget.md.
+FRAME = 334_184
+
+
+def account(path, count, raw):
+    packet = path.read_bytes()
+    wire = len(packet)
+    if not raw:
+        if wire != FRAME:
+            raise ValueError("incorrect SCY1 transport width")
+        used, = struct.unpack_from("<Q", packet)
+        if used > FRAME - 8 or any(packet[8 + used:]):
+            raise ValueError("invalid SCY1 length or nonzero padding")
+        packet = packet[8:8 + used]
+    # SCY1, count, two non-tip outputs, fixed anchor and one line claim.
+    offset = 16 + 2 * 32 + (207 + 151 + 224) * 40
+    if (packet[:16] != struct.pack("<8sQ", b"SCY1", count)
+            or packet[offset:offset + 8] != b"SFP1" + bytes(4)):
+        raise ValueError("unexpected cycle frame")
+    offset += 8
+    sizes = []
+    for _ in range(4):
+        size, = struct.unpack_from("<Q", packet, offset)
+        sizes.append(size)
+        offset += 8 + size
+    if offset != len(packet):
+        raise ValueError("trailing or missing evidence")
+    return wire, len(packet), sizes
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path, help="recursive_dag executable")
+    parser.add_argument("run", type=Path, help="check-folded-join --three-stage --project directory")
+    parser.add_argument("--steps", type=int, default=2, help="successors after the base adapter")
+    parser.add_argument("--raw", action="store_true", help="send raw SCY1 instead of fixed frames")
+    parser.add_argument("--negative", action="store_true",
+                        help="also propagate detached ancestry and a false terminal scalar")
+    args = parser.parse_args()
+    if not 2 <= args.steps < 2**32:
+        parser.error("exercise both transitions with 2 to 2^32-1 steps")
+    root = Path(tempfile.mkdtemp(prefix="sheetpan-cycle-"))
+    print("Artifacts in", root, flush=True)
+    cli = [args.binary.resolve(), "--bridge", "--three-stage", "--seals", "2"]
+
+    def run(directory, *cmd):
+        flags = ["--raw"] if args.raw and cmd[0].startswith("cycle") else []
+        subprocess.run([*cli, *flags, *cmd], cwd=directory, check=True)
+
+    def chain(name, previous, counts, decision):
+        totals = []
+        fixed = None
+        for count in counts:
+            issuer = root / f"{name}-{count}-issuer"
+            receiver = root / f"{name}-{count}-receiver"
+            issuer.mkdir()
+            receiver.mkdir()
+            shutil.copyfile(previous, issuer / "child")
+            run(issuer, "pin", "request")
+            # At count two the ordinary prover sees only the false child.
+            issue = "cycle-bad-quotient" if name == "bad-quotient" and count == 1 else "cycle"
+            run(issuer, issue, "request", "child", str(count), "candidate")
+            previous = receiver / "candidate"
+            shutil.copyfile(issuer / "candidate", previous)
+            run(receiver, "pin", "request")
+            run(receiver, decision, "request", "candidate", str(count))
+            wire, total, sizes = account(previous, count, args.raw)
+            if fixed is not None and sizes[:3] != fixed:
+                raise ValueError("reduction grew across steps")
+            fixed = sizes[:3]
+            totals.append(total)
+            print(name, count, wire, "wire bytes,", total, "raw, hash/lookup/unified/opening", *sizes,
+                  flush=True)
+        print(name, "raw range", min(totals), max(totals), flush=True)
+
+    chain("fold", args.run / "decision-fold" / "candidate", range(args.steps + 1), "cycle-check")
+    if args.negative:
+        chain("bad-quotient", root / "fold-0-receiver" / "candidate", (1, 2), "cycle-terminal")
+        chain("wrong-child", args.run / "decision-wrong-child" / "candidate", range(3), "cycle-reject")
+
+
+if __name__ == "__main__":
+    main()

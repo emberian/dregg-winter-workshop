@@ -44,6 +44,7 @@ pub use standard::ProjectedVerifier;
 mod forest;
 #[path = "prefix/forest_co.rs"]
 mod forest_co;
+pub use forest_co::forest_input;
 #[path = "prefix/matrix.rs"]
 mod matrix;
 #[path = "prefix/sparse_fold.rs"]
@@ -52,6 +53,24 @@ pub use forest::FoldedLinks;
 pub use forest::{ProofTree, Segment, TreeNode};
 pub use standard::LayeredVerifier;
 
+#[path = "prefix/cycle_key.rs"]
+mod cycle_key;
+#[path = "prefix/cycle_work.rs"]
+pub mod cycle_work;
+#[path = "prefix/payment.rs"]
+mod payment;
+pub use payment::payment_digest;
+#[path = "prefix/dynamic_header.rs"]
+mod dynamic_header;
+#[path = "prefix/line_gate.rs"]
+mod line_gate;
+#[path = "prefix/line_poly.rs"]
+mod line_poly;
+#[path = "prefix/pin_gate.rs"]
+mod pin_gate;
+#[path = "prefix/uniform.rs"]
+mod uniform;
+pub use standard::Cycle;
 const MAIN: [&str; 2] = ["left", "right"];
 const EXTRA: [[&str; 6]; 2] = [
     ["l0", "l1", "l2", "l3", "l4", "l5"],
