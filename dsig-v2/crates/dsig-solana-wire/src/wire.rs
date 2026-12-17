@@ -2,7 +2,7 @@
 
 use crate::keccak::Digest;
 use crate::pcs::{
-    BaseFoldParams, MAX_QUERIES, MAX_QUERIES_S128, NUM_QUERIES_EVM_JOHNSON106,
+    BaseFoldParams, MAX_QUERIES_S128, NUM_QUERIES_EVM_JOHNSON106, NUM_QUERIES_ODD,
     NUM_QUERIES_EVM_JOHNSON128, NUM_QUERIES_EVM_UNIQUE80, SolanaSecurityTier, TIER_EVERYDAY80,
     TIER_EVM_JOHNSON106, TIER_EVM_JOHNSON128, TIER_EVM_UNIQUE80, TIER_STANDARD128,
 };
@@ -165,9 +165,9 @@ const fn conservative_proof_bytes_upper_bound(tier: SolanaSecurityTier, q: usize
         + shout_depth * 2 * ext;
     let inner = (6 + p.word_vars + 1) * 2 * ext + 3 * ext;
     let ring_switch_and_mask = 64 * ext + ext;
-    let basefold = p.total_folds() * 2 * ext
+    let basefold = p.total_folds() * 4 * ext
         + (p.num_trees - 1) * dig
-        + (1usize << p.final_vars) * ext
+        + ((1usize << p.final_vars) + 1) * ext
         + 8;
     let stage0_height = p.d0() - p.fold_schedule[0];
     let stage0 = q * (2 * 8 + 2 * ext + tier.salt_bytes() + stage0_height * dig);
@@ -569,7 +569,7 @@ const _: () = {
     assert!(VK_HEADER_BYTES == 84);
     assert!(RECEIPT_BYTES == 80);
     assert!(MMR_BYTES == 1_680);
-    assert!(conservative_proof_bytes_upper_bound(SolanaSecurityTier::Everyday80, MAX_QUERIES) <= MAX_PROOF_BYTES);
+    assert!(conservative_proof_bytes_upper_bound(SolanaSecurityTier::Everyday80, NUM_QUERIES_ODD) <= MAX_PROOF_BYTES);
     assert!(
         conservative_proof_bytes_upper_bound(SolanaSecurityTier::Standard128, MAX_QUERIES_S128)
             <= MAX_PROOF_BYTES_S128

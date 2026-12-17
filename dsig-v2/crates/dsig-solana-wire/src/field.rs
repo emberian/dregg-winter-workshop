@@ -1724,6 +1724,10 @@ pub struct CosetDomain {
     pub steps: usize,
     pub tw: [[u64; MAX_COSET_D]; MAX_COSET_D],
     pub sh: [u64; MAX_COSET_D],
+    /// `lead[s] = b^(s)_0`, step `s`'s first basis element before normalisation: the constant
+    /// `a_(s-1)` of `What_(s-1)^2 = a_(s-1) What_s + What_(s-1)` that multiplication by the
+    /// coordinate `Y` needs ([`Self::times_y_scales`]).
+    pub lead: [u64; MAX_COSET_D],
 }
 
 impl CosetDomain {
@@ -1737,8 +1741,10 @@ impl CosetDomain {
         let mut cur_shift = GF2_64::new(1u64 << d);
         let mut tw = [[0u64; MAX_COSET_D]; MAX_COSET_D];
         let mut sh = [0u64; MAX_COSET_D];
+        let mut lead = [0u64; MAX_COSET_D];
         let mut cur_len = d;
         for step in 0..steps {
+            lead[step] = basis[0].0;
             let g0_inv = basis[0].inverse();
             let s = cur_shift * g0_inv;
             sh[step] = s.0;
@@ -1752,7 +1758,27 @@ impl CosetDomain {
             basis = next_basis;
             cur_len -= 1;
         }
-        Self { d, steps, tw, sh }
+        Self { d, steps, tw, sh, lead }
+    }
+
+    /// The step-`step` coordinate `Y` of the point at index `idx`: `twiddle(step, idx >> 1) + (idx & 1)`.
+    #[inline(always)]
+    pub fn point(&self, step: usize, idx: usize) -> GF2_64 {
+        GF2_64((idx & 1) as u64 ^ self.twiddle(step, idx >> 1).0)
+    }
+
+    /// `A_r = a_step a_(step+1) ... a_(step+r-1)` for `r = 0..=m` (`A_0 = 1`), `a_t = lead[t + 1]`:
+    /// the scales of multiplication by step `step`'s coordinate `Y` on `2^m` novel-basis
+    /// coefficients ([`crate::pcs::times_y_odd`]).
+    pub fn times_y_scales(&self, step: usize, m: usize) -> [GF2_64; MAX_COSET_D + 1] {
+        let mut out = [GF2_64::ZERO; MAX_COSET_D + 1];
+        let mut acc = GF2_64::ONE;
+        out[0] = acc;
+        for r in 0..m {
+            acc = acc * GF2_64(self.lead[step + r + 1]);
+            out[r + 1] = acc;
+        }
+        out
     }
 
     /// Normalized coset twiddle `W_hat_step(point(2 * j))` computed purely by XORs (zero multiplies).

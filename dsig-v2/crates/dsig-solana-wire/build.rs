@@ -88,7 +88,7 @@ fn find_primitive_t4_for_x3() -> u16 {
 // The disjoint domains through d=20 live in T_5. Linearized reductions
 // preserve that subfield. Generate one maximal domain, including e_20, so
 // smaller domains select their own shift e_d in the same window table.
-fn coset_windows() -> [[u32; 80]; 16] {
+fn coset_windows() -> [[u32; 80]; 20] {
     fn mul(a: u32, b: u32) -> u32 {
         let (a0, a1) = (a as u16, (a >> 16) as u16);
         let (b0, b1) = (b as u16, (b >> 16) as u16);
@@ -97,7 +97,7 @@ fn coset_windows() -> [[u32; 80]; 16] {
         (lo as u32) | ((hi as u32) << 16)
     }
     let mut basis: [u32; 21] = core::array::from_fn(|i| 1 << i);
-    let mut windows = [[0; 80]; 16];
+    let mut windows = [[0; 80]; 20];
     for (step, row) in windows.iter_mut().enumerate() {
         let mut inv = 1;
         for _ in 0..31 {
@@ -125,7 +125,7 @@ fn main() {
 
     fs::write(
         out_path.join("coset_windows.rs"),
-        format!("static COSET_WINDOWS: [[u32; 80]; 16] = {:?};", coset_windows()),
+        format!("static COSET_WINDOWS: [[u32; 80]; 20] = {:?};", coset_windows()),
     ).expect("write coset_windows.rs");
     let generator = find_primitive_t4_for_x3();
     let mut base_exp = [0u16; 65535];

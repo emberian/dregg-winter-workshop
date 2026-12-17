@@ -2,35 +2,34 @@
 //! the Wiedemann binary tower `(GF(2^64), Ext3 = GF(2^192))` with `32 B` `sol_keccak256`
 //! Octopus-deduplicated Merkle trees and `[HKKTW26]` pre-query proof-of-work grinding.
 //!
-//! # Security Regime (`Everyday80`, `word_vars in 8..=13`, `m in 11..=15`, `d0 in 14..=18`)
-//! * Analyzed strictly at the Unique Decoding Radius `delta = (1 - rho) / 2` (`rho = 1/8`,
-//!   `delta = 7/16`, `per_query = -log2(9/16) = 0.830075` bits/query), where `[BCIKS20]` Thm 1.4
-//!   holds unconditionally on additive domains over proper subfields (`GF(2^64) ⊂ GF(2^192)`).
-//! * `32 B` (`256`-bit) `sol_keccak256` Merkle commitments (`123.36` bits QROM at `t = 2^40`,
-//!   `126.0` bits classical at `t = 2^64`).
-//! * `pow_bits = 16` (`8.0` bits Grover-halved QROM, `16.0` bits classical), `q = 195` queries.
-//!   Rebalancing from `(q = 190, pow_bits = 24)` to `(q = 195, pow_bits = 16)` cuts single-thread
-//!   browser `wasm32` PoW grinding `256x` (`16.78M -> 65.5K` hashes = `< 4 ms`) while strictly
-//!   *raising* `[CDHZ25]` QROM soundness (`+0.15` bits)! The exact `[BCIKS20]` unique-decoding MCA
-//!   term is `192 - d0`; it, not query count alone, caps classical ROM security at the largest
-//!   dimensions. `[CDHZ25]` is evaluated at `t = 2^40` quantum queries and `t = 2^64` classical
-//!   queries (no extrapolation):
-//!   * `m = 11`: `qrom = 81.514503`, `classical = 112.930557`, `rbr_classical = 176.930725`
-//!   * `m = 12`: `qrom = 81.509400`, `classical = 112.368373`, `rbr_classical = 176.368487`
-//!   * `m = 13`: `qrom = 81.499246`, `classical = 111.649892`, `rbr_classical = 175.649962`
-//!   * `m = 14`: `qrom = 81.479152`, `classical = 110.814352`, `rbr_classical = 174.814391`
-//!   * `m = 15`: `qrom = 81.439783`, `classical = 109.904192`, `rbr_classical = 173.904212`
-//!   * `m = 16`: `qrom = 81.364129`, `classical = 108.951301`, `rbr_classical = 172.951311`
-//!   Everyday80 is `>= 81.36` QROM bits at `2^40` and `>= 108.95` classical ROM bits at
-//!   `2^64`. The separate host QROM-128 profile uses `Ext5 = GF(2^320)` at `t = 2^64`.
+//! # Folding: the affine combiner `[CWYZ26]`
+//! The mask joins the committed word as `m + (gamma + delta Y) omega` ([`mask_join`]) and every fold
+//! round folds a pair `(lo, hi)` at the points `(x, x + 1)` to `lo + (x + alpha + beta y)(lo + hi)`
+//! ([`affine_fold_pair`], `y` the next step's coordinate): the affine combiner of Chiesa,
+//! Weissenberg, Yogev and Zheng (arXiv 2611.15128), whose proximity gaps reach the Johnson radius
+//! with an error over `|E|^2`. A fold round sends `(c0, c2)` and `(e0, e1)` (the weight against
+//! `low(Y p_o)`, [`times_y_odd`]); the mask join sends `<omega, w>` and `<low(Y omega), w>`; the
+//! coefficients past the end of every `Y p` add up to one high coefficient, sent after the final
+//! polynomial, whose basis polynomial is the coordinate of step `code_word_vars`.
+//!
+//! # Security (`Everyday80`)
+//! The rows are `dsig-v2/lean/Dsig/ConcreteSecurity/SolanaOpening.lean` (`rows_check`, kernel-checked):
+//! `BinPcsAffine`'s proximity analysis with `w = code_word_vars + 1` (the mask join is the affine
+//! fold of the interleaved word from a virtual step below), Theorem 4.10's numerator at
+//! `q = 2^192`, the ring switch's degree `63`, and `Everyday80` as its own definition: `[CDHZ25]`
+//! QROM error at most `2^-80` at `2^40` quantum queries (half the grinding credited) and classical
+//! error at most `2^-104` at `2^64` queries, `32 B` digests. Rate `1/16`, `16` grinding bits,
+//! `98` queries at even `code_word_vars` (final `3`), `109` at odd (final `2`); the same shapes at
+//! unique decoding needed `195` at rate `1/8`. `tests/lean_sol_open.rs` requires
+//! [`BaseFoldParams::everyday80`] to be those rows.
 //!
 //! # Ethereum L1 profiles (`EvmUnique80`, `EvmJohnson128`)
-//! Both keep the `Everyday80` field, hashes, salts, transcript, wire format and fold shapes, and
-//! change only the rate (`rho = 1/16`, `log_inv_rate = 4`), the grinding (`pow_bits = 20`) and the
-//! query count. Fewer queries shrink calldata and the Keccak work of the openings, which dominate
-//! an EVM verifier's gas; the extra rate costs the prover `2x` Stage-0 encoding and one more
-//! Merkle level per tree.
-//! * `EvmUnique80` (`174` queries) is analysed like `Everyday80`, at the unique decoding radius
+//! Both keep the `Everyday80` field, hashes, salts, transcript, wire format, rate (`1/16`) and fold
+//! shapes, and change only the grinding (`pow_bits = 20`) and the query count. Their counts below
+//! were sized for the one-challenge fold the opening had before the affine combiner; they fold with
+//! it now, and their rows are to be sized in `SolanaOpening.lean` with the EVM verifier's port
+//! (`dreggference/lean/Dreggference/Evm/KeccakSlabPcs.lean`).
+//! * `EvmUnique80` (`174` queries) was analysed at the unique decoding radius
 //!   `delta = 15/32` (`per_query = -log2(17/32) = 0.912537`), MCA term `192 - d0` (`[BCIKS20]`):
 //!   `>= 80.29` `[CDHZ25]` QROM bits at `t = 2^40`, `>= 107.98` classical ROM bits at `t = 2^64`
 //!   (`d0 = 20` at `m = 16` caps it one bit under `Everyday80`), round-by-round `>= 171.98`.
@@ -56,7 +55,7 @@
 //! guarantees dominate on every axis, so neither EVM profile stands in for `Everyday80`.
 
 use crate::field::{
-    CosetDomain, EXT3_BYTES, EXT5_BYTES, Ext3, Ext5, GF2_64, PreMulExt3, SlabExt, eq_at_index,
+    EXT3_BYTES, EXT5_BYTES, Ext3, Ext5, GF2_64, PreMulExt3, SlabExt, eq_at_index,
 };
 use crate::keccak::{DIGEST32_BYTES, DIGEST48_BYTES, Digest, Digest48, Keccak256Oracle};
 
@@ -81,8 +80,9 @@ pub const TIER_EVM_JOHNSON106: u8 = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum SolanaSecurityTier {
-    /// `Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests, `16 B` salts, `195` queries, `16`
-    /// PoW bits: `>= 81.36` `[CDHZ25]` QROM bits at `t = 2^40`, `>= 108.95` classical ROM at `2^64`.
+    /// `Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests, `16 B` salts, rate `1/16`, `98` or `109`
+    /// queries, `16` PoW bits: QROM error `<= 2^-80` at `2^40` queries, classical `<= 2^-104` at
+    /// `2^64` (`SolanaOpening.lean`).
     Everyday80 = TIER_EVERYDAY80,
     /// `Ext5 = GF(2^320)`, `48 B` (`384`-bit) domain-separated double-Keccak-256 Merkle digests,
     /// `32 B` salts, `307` queries, `20` PoW bits: `>= 128.48` `[CDHZ25]` QROM bits at `t = 2^64`,
@@ -167,10 +167,12 @@ impl SolanaSecurityTier {
         if self.is_ext3_layout() { EXT3_BYTES } else { EXT5_BYTES }
     }
 
+    /// The most queries of the tier's shapes (`Everyday80`: `98` or `109` by size;
+    /// [`BaseFoldParams`] carries each shape's count).
     #[inline]
     pub const fn queries(self) -> usize {
         match self {
-            Self::Everyday80 => NUM_QUERIES,
+            Self::Everyday80 => NUM_QUERIES_ODD,
             Self::Standard128 => NUM_QUERIES_S128,
             Self::EvmUnique80 => NUM_QUERIES_EVM_UNIQUE80,
             Self::EvmJohnson128 => NUM_QUERIES_EVM_JOHNSON128,
@@ -191,16 +193,22 @@ impl SolanaSecurityTier {
     #[inline]
     pub const fn log_inv_rate(self) -> usize {
         match self {
-            Self::Everyday80 | Self::Standard128 => LOG_INV_RATE,
+            Self::Standard128 => LOG_INV_RATE,
+            Self::Everyday80 => LOG_INV_RATE_E80,
             Self::EvmUnique80 | Self::EvmJohnson128 | Self::EvmJohnson106 => LOG_INV_RATE_EVM,
         }
     }
 }
 
-/// Canonical `Everyday80` BaseFold constants (enforced identically on host and on-chain).
-pub const LOG_INV_RATE: usize = 3; // rho = 1/8
+/// `Everyday80` BaseFold constants, the rows of `dsig-v2/lean/Dsig/ConcreteSecurity/SolanaOpening.lean`
+/// (`rows_check`; `tests/lean_sol_open.rs` requires them): rate `1/16`, `16` grinding bits, `98`
+/// queries at an even `code_word_vars` (final `3`) and `109` at an odd one (final `2`).
+pub const LOG_INV_RATE_E80: usize = 4; // rho = 1/16
 pub const POW_BITS: u32 = 16;
-pub const NUM_QUERIES: usize = 195;
+pub const NUM_QUERIES: usize = 98;
+pub const NUM_QUERIES_ODD: usize = 109;
+/// `Standard128`'s rate.
+pub const LOG_INV_RATE: usize = 3; // rho = 1/8
 pub const MAX_QUERIES: usize = 196;
 pub const STAGE0_SALT_BYTES: usize = 16;
 
@@ -257,11 +265,11 @@ impl BaseFoldParams {
                 word_vars: 8,
                 code_word_vars: 11, // 512 M words + 192 mask slots + 512 pads <= 2,048
                 pad_vars: 9,
-                log_inv_rate: LOG_INV_RATE,
+                log_inv_rate: LOG_INV_RATE_E80,
                 final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
                 num_trees: 5,
                 fold_schedule: [1, 2, 2, 2, 2, 0, 0], // sum = 9 = 11 - 2
-                queries: NUM_QUERIES,
+                queries: NUM_QUERIES_ODD,
                 pow_bits: POW_BITS,
             }),
             9 => Some(Self {
@@ -269,11 +277,11 @@ impl BaseFoldParams {
                 word_vars: 9,
                 code_word_vars: 11, // 1,024 M words + 512 pads <= 2,048
                 pad_vars: 9,
-                log_inv_rate: LOG_INV_RATE,
+                log_inv_rate: LOG_INV_RATE_E80,
                 final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
                 num_trees: 5,
                 fold_schedule: [1, 2, 2, 2, 2, 0, 0], // sum = 9 = 11 - 2
-                queries: NUM_QUERIES,
+                queries: NUM_QUERIES_ODD,
                 pow_bits: POW_BITS,
             }),
             10 => Some(Self {
@@ -281,7 +289,7 @@ impl BaseFoldParams {
                 word_vars: 10,
                 code_word_vars: 12, // 2,048 M words + 512 pads <= 4,096
                 pad_vars: 9,
-                log_inv_rate: LOG_INV_RATE,
+                log_inv_rate: LOG_INV_RATE_E80,
                 final_vars: 3, // 8 final coeffs, d_final = 6 (64 pts)
                 num_trees: 5,
                 fold_schedule: [1, 2, 2, 2, 2, 0, 0], // sum = 9 = 12 - 3
@@ -293,11 +301,11 @@ impl BaseFoldParams {
                 word_vars: 11,
                 code_word_vars: 13, // 4,096 M words + 512 pads <= 8,192
                 pad_vars: 9,
-                log_inv_rate: LOG_INV_RATE,
+                log_inv_rate: LOG_INV_RATE_E80,
                 final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
                 num_trees: 6,
                 fold_schedule: [1, 2, 2, 2, 2, 2, 0], // sum = 11 = 13 - 2
-                queries: NUM_QUERIES,
+                queries: NUM_QUERIES_ODD,
                 pow_bits: POW_BITS,
             }),
             12 => Some(Self {
@@ -305,7 +313,7 @@ impl BaseFoldParams {
                 word_vars: 12,
                 code_word_vars: 14, // 8,192 M words + 512 pads <= 16,384
                 pad_vars: 9,
-                log_inv_rate: LOG_INV_RATE,
+                log_inv_rate: LOG_INV_RATE_E80,
                 final_vars: 3, // 8 final coeffs, d_final = 6 (64 pts)
                 num_trees: 6,
                 fold_schedule: [1, 2, 2, 2, 2, 2, 0], // sum = 11 = 14 - 3
@@ -317,11 +325,11 @@ impl BaseFoldParams {
                 word_vars: 13,
                 code_word_vars: 15, // 16,384 M words + 512 pads <= 32,768
                 pad_vars: 9,
-                log_inv_rate: LOG_INV_RATE,
+                log_inv_rate: LOG_INV_RATE_E80,
                 final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
                 num_trees: 7,
                 fold_schedule: [1, 2, 2, 2, 2, 2, 2], // sum = 13 = 15 - 2
-                queries: NUM_QUERIES,
+                queries: NUM_QUERIES_ODD,
                 pow_bits: POW_BITS,
             }),
             14 => Some(Self {
@@ -329,7 +337,7 @@ impl BaseFoldParams {
                 word_vars: 14,
                 code_word_vars: 16, // 32,768 M words + 192 mask + 512 pads <= 65,536
                 pad_vars: 9,
-                log_inv_rate: LOG_INV_RATE,
+                log_inv_rate: LOG_INV_RATE_E80,
                 final_vars: 3, // 8 final coeffs, d_final = 6 (64 pts)
                 num_trees: 7,
                 fold_schedule: [1, 2, 2, 2, 2, 2, 2], // sum = 13 = 16 - 3
@@ -696,31 +704,56 @@ pub fn verify_octopus_merkle<H: Keccak256Oracle>(
     count == 1 && indices[0] == 0 && hashes[0] == *expected_root
 }
 
-/// Fold a single pair `(lo, hi)` at domain pair index `j` and BaseFold step `step` with challenge `r`.
+/// The affine fold `[CWYZ26]` of one pair: the step's codeword holds `lo, hi` at the points
+/// `x = tw, x + 1`; the fold `A + (alpha + beta Y) B` (`B = lo + hi`, `A = lo + x B`) lands on the
+/// next step's point with coordinate `y`: `lo + (tw + alpha + beta y)(lo + hi)`. `pre_alpha` is
+/// `alpha.pre_fold()`, `pre_beta` is `beta.pre_mul()`; `y` is a coset coordinate (`< 2^32`).
 #[inline(always)]
-pub fn fold_pair(lo: Ext3, hi: Ext3, tw: GF2_64, r: Ext3) -> Ext3 {
-    let coeff = Ext3([r.0[0] ^ tw.0, r.0[1], r.0[2]]);
-    lo ^ (coeff * (lo ^ hi))
+pub fn affine_fold_pair<F: SlabExt>(
+    pre_alpha: &F::PreFold,
+    pre_beta: &F::PreMul,
+    lo: F,
+    hi: F,
+    tw: GF2_64,
+    y: GF2_64,
+) -> F {
+    F::pre_fold_pair(pre_alpha, lo, hi, tw) ^ F::pre_mul_apply(pre_beta, (lo ^ hi).mul_twiddle(y.0 as u32))
 }
 
-/// Fold a 4-element `fold = 2` fiber at fiber index `q` starting at `step0` with `(r0, r1)` in
-/// ONLY 3 `Ext3` multiplications.
-#[inline]
-pub fn fold_fiber_4(
-    vals: &[Ext3; 4],
-    q: usize,
-    step0: usize,
-    r0: Ext3,
-    r1: Ext3,
-    dom: &CosetDomain,
-) -> Ext3 {
-    let base_j = q << 1;
-    let tw0 = dom.twiddle(step0, base_j);
-    let tw1 = dom.twiddle(step0, base_j + 1);
-    let u0 = fold_pair(vals[0], vals[1], tw0, r0);
-    let u1 = fold_pair(vals[2], vals[3], tw1, r0);
-    let tw_hi = dom.twiddle(step0 + 1, q);
-    fold_pair(u0, u1, tw_hi, r1)
+/// The committed word and the mask at one stage-0 pair, joined by the affine combiner: `m` and
+/// `w` hold their symbols at the points `tw, tw + 1` of the step-0 domain, and the pair becomes
+/// `m + (gamma + delta Y) w` at those points (`Y = tw`, then `tw + 1`).
+#[inline(always)]
+pub fn mask_join<F: SlabExt>(gamma: F, delta: F, m: [GF2_64; 2], w: [F; 2], tw: GF2_64) -> [F; 2] {
+    let g0 = gamma ^ delta.mul_twiddle(tw.0 as u32);
+    let g1 = g0 ^ delta;
+    [F::from_gf64(m[0]) ^ (g0 * w[0]), F::from_gf64(m[1]) ^ (g1 * w[1])]
+}
+
+/// Coefficient `x` of `low(Y p)` for the `2^m` novel-basis coefficients `p` of a polynomial on a
+/// step's domain, `Y` that step's coordinate and `scales = A_0..A_m`
+/// ([`crate::field::CosetDomain::times_y_scales`]): for `x = 2^r y`, `y` odd, `A_r (p[x - 1] + p[x + 2^r - 1])`,
+/// and `0` at `x = 0`. (From `Y X_c = sum_(i < t) A_i X_(c with its low i bits cleared) +
+/// A_t X_(c + 1)`, `t` the trailing ones of `c`.) The coefficient past the end is `A_m p[2^m - 1]`.
+#[inline(always)]
+pub fn times_y<F: SlabExt>(p: &[F], x: usize, scales: &[GF2_64]) -> F {
+    if x == 0 {
+        return F::ZERO;
+    }
+    let r = x.trailing_zeros() as usize;
+    let s = p[x - 1] ^ p[x + (1 << r) - 1];
+    if r == 0 { s } else { s.mul_gf64(scales[r]) }
+}
+
+/// [`times_y`] of the odd half `p_o[x] = p[2x + 1]` of `p`, read in place.
+#[inline(always)]
+pub fn times_y_odd<F: SlabExt>(p: &[F], x: usize, scales: &[GF2_64]) -> F {
+    if x == 0 {
+        return F::ZERO;
+    }
+    let r = x.trailing_zeros() as usize;
+    let s = p[2 * x - 1] ^ p[2 * (x + (1 << r) - 1) + 1];
+    if r == 0 { s } else { s.mul_gf64(scales[r]) }
 }
 
 /// Exact 6-step Wiedemann tower basis inner product `sum_{u=0}^{63} beta_u * s[u]`,
@@ -825,53 +858,76 @@ pub fn eval_phi(alpha: Ext3, mut x: Ext3) -> Ext3 {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+    use std::{vec, vec::Vec};
+
     use super::*;
-    use crate::field::{fill_eq_table, xor_transform_ext3};
+    use crate::field::{CosetDomain, coset_additive_fft_small, fill_eq_table, xor_transform_ext3};
 
+    /// Two affine folds of a codeword, pair by pair as the verifier folds opened fibers, are the
+    /// code of `p_e + alpha p_o + beta low(Y p_o)` plus the high coefficient times the coordinate of
+    /// step `m`, as the prover sends them: the identity the final check relies on.
     #[test]
-    fn everyday80_security_is_recomputed_not_extrapolated() {
-        fn sum_bits(a: f64, b: f64) -> f64 {
-            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-            lo - (1.0 + (lo - hi).exp2()).log2()
+    fn affine_folds_of_a_codeword_are_the_code_of_the_folded_polynomial() {
+        let mut st = 0x0AFF_1E5E_ED00_0001u64;
+        let mut next = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            st
+        };
+        let mut ext = || Ext3([next(), next(), next()]);
+        let (m, rate) = (5usize, 3usize);
+        let d = m + rate;
+        let dom = CosetDomain::disjoint(d, m + 1);
+        let encode = |c: &[Ext3], step: usize| {
+            let n = 1usize << (d - step);
+            let (mut out, mut tmp) = (vec![Ext3::ZERO; n], vec![Ext3::ZERO; n]);
+            coset_additive_fft_small(c, d - step, &dom, step, &mut out, &mut tmp);
+            out
+        };
+        // The mask join: `m + (gamma + delta Y) w` pair by pair is the code of
+        // `m + gamma w + delta low(Y w)` plus `delta A_m w[2^m - 1]` times the step-`m` coordinate.
+        let m_coeffs: Vec<Ext3> = (0..1usize << m).map(|_| Ext3::from_gf64(GF2_64(ext().0[0]))).collect();
+        let w_coeffs: Vec<Ext3> = (0..1usize << m).map(|_| ext()).collect();
+        let (code_m, code_w) = (encode(&m_coeffs, 0), encode(&w_coeffs, 0));
+        let (gamma, delta) = (ext(), ext());
+        let mut code: Vec<Ext3> = (0..code_m.len() / 2)
+            .flat_map(|j| {
+                let m_pair = [GF2_64(code_m[2 * j].0[0]), GF2_64(code_m[2 * j + 1].0[0])];
+                mask_join(gamma, delta, m_pair, [code_w[2 * j], code_w[2 * j + 1]], dom.twiddle(0, j))
+            })
+            .collect();
+        let scales = dom.times_y_scales(0, m);
+        let mut high = delta * w_coeffs[w_coeffs.len() - 1].mul_gf64(scales[m]);
+        let mut coeffs: Vec<Ext3> = (0..1usize << m)
+            .map(|x| m_coeffs[x] ^ (gamma * w_coeffs[x]) ^ (delta * times_y(&w_coeffs, x, &scales[..=m])))
+            .collect();
+        let want = encode(&coeffs, 0);
+        for (j, (&got, &low)) in code.iter().zip(&want).enumerate() {
+            assert_eq!(got, low ^ high.mul_gf64(dom.point(m, j >> m)), "mask join, point {j}");
         }
-        fn security(p: &BaseFoldParams) -> (f64, f64, f64) {
-            let per_query = -(9.0f64 / 16.0).log2();
-            let mca = 192.0 - p.d0() as f64;
-            let rounds = 6 + p.code_word_vars + p.num_trees + 1;
-            let pair = 80.0
-                + (2 * rounds + 1) as f64 * (-40.0f64).exp2() * core::f64::consts::LOG2_E;
-            let rbr_qrom = sum_bits(p.queries as f64 * per_query + 0.5 * p.pow_bits as f64, mca);
-            let qrom = sum_bits(rbr_qrom - 8.322 - pair, 123.36) - 0.023;
-            let rbr_classical = sum_bits(p.queries as f64 * per_query + p.pow_bits as f64, mca);
-            let classical = sum_bits(rbr_classical - 64.0, 126.0);
-            (qrom, classical, rbr_classical)
-        }
-
-        let expected = [
-            (81.514_503_050_517, 112.930_557_230_359, 176.930_725_074_235),
-            (81.514_503_050_517, 112.930_557_230_359, 176.930_725_074_235),
-            (81.509_399_500_322, 112.368_372_933_519, 176.368_486_608_008),
-            (81.499_246_244_281, 111.649_892_436_986, 175.649_961_520_134),
-            (81.479_151_616_816, 110.814_351_836_092, 174.814_390_548_017),
-            (81.439_783_024_667, 109.904_191_790_552, 173.904_212_390_046),
-            (81.364_129_181_696, 108.951_300_723_177, 172.951_311_364_761),
-        ];
-        for (wv, &(eq, ec, er)) in (8..=14).zip(expected.iter()) {
-            let p = BaseFoldParams::everyday80(wv).unwrap();
-            assert_eq!((p.queries, p.pow_bits), (195, 16));
-            let (q, c, r) = security(&p);
-            assert!((q - eq).abs() < 1e-9, "m={} qrom {q} != {eq}", p.code_word_vars);
-            assert!((c - ec).abs() < 1e-9, "m={} classical {c} != {ec}", p.code_word_vars);
-            assert!((r - er).abs() < 1e-9, "m={} RBR {r} != {er}", p.code_word_vars);
-            assert!(q >= 81.36 && c >= 108.95 && r >= 172.95);
-            if p.code_word_vars >= 14 {
-                assert!(q >= 81.36, "m={} QROM floor regressed", p.code_word_vars);
+        for step in 0..2 {
+            let (alpha, beta) = (ext(), ext());
+            let (pre_a, pre_b) = (alpha.pre_fold(), beta.pre_mul());
+            code = (0..code.len() / 2)
+                .map(|j| {
+                    affine_fold_pair::<Ext3>(&pre_a, &pre_b, code[2 * j], code[2 * j + 1], dom.twiddle(step, j), dom.point(step + 1, j))
+                })
+                .collect();
+            let after = m - step - 1;
+            let scales = dom.times_y_scales(step + 1, after);
+            high ^= beta * coeffs[coeffs.len() - 1].mul_gf64(scales[after]);
+            coeffs = (0..coeffs.len() / 2)
+                .map(|x| coeffs[2 * x] ^ (alpha * coeffs[2 * x + 1]) ^ (beta * times_y_odd(&coeffs, x, &scales[..=after])))
+                .collect();
+            let want = encode(&coeffs, step + 1);
+            for (j, (&got, &low)) in code.iter().zip(&want).enumerate() {
+                assert_eq!(got, low ^ high.mul_gf64(dom.point(m, j >> after)), "step {step}, point {j}");
             }
         }
     }
 
     /// `(qrom@2^40, classical@2^64, classical round-by-round)` of an `Ext3` tier at `q` queries,
-    /// per-query bits `pq` and per-fold MCA bits `mca`, in the `Everyday80` model above.
+    /// per-query bits `pq` and per-fold MCA bits `mca`, in the unique-decoding `[CDHZ25]` model of `EvmUnique80`.
     fn ext3_security(p: &BaseFoldParams, q: usize, pq: f64, mca: f64) -> (f64, f64, f64) {
         fn sum_bits(a: f64, b: f64) -> f64 {
             let (lo, hi) = if a < b { (a, b) } else { (b, a) };
