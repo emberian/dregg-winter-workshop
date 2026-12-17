@@ -280,6 +280,15 @@ impl GpuClient {
         let _ = self.tx.send(Msg::Job { short, run: Box::new(f) });
     }
 
+    /// Queue `f` on the service thread and return at once; [`Pending::wait`] collects its result.
+    fn spawn<T: Send + 'static>(&self, short: bool, f: impl FnOnce(&mut Server) -> T + Send + 'static) -> Pending<T> {
+        let (tx, rx) = mpsc::channel::<Result<T, Box<dyn Any + Send>>>();
+        self.post(short, move |s| {
+            let _ = tx.send(catch_unwind(AssertUnwindSafe(|| f(s))));
+        });
+        Pending(std::sync::Mutex::new(rx))
+    }
+
     /// Host<->device traffic of the service's device so far (every client's).
     pub fn transfer_stats(&self) -> TransferStats {
         self.call(true, |s| s.dev.transfer_stats())
@@ -781,7 +790,25 @@ impl Drop for ServiceDenseSumcheck {
     }
 }
 
-/// A [`GpuZerocheck`] on the service thread, driven round by round from a prover thread.
+/// The result of a job queued on the service thread, collected with [`Pending::wait`]; jobs of
+/// one client run in the order they were queued (`Sync`, so a prover's shared state may hold one).
+pub struct Pending<T>(std::sync::Mutex<mpsc::Receiver<Result<T, Box<dyn Any + Send>>>>);
+
+impl<T> Pending<T> {
+    /// Block until the job has run and return its result (its panic resumes here).
+    pub fn wait(self) -> T {
+        let rx = self.0.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match rx.recv() {
+            Ok(Ok(v)) => v,
+            Ok(Err(p)) => resume_unwind(p),
+            Err(_) => stopped(),
+        }
+    }
+}
+
+/// A [`GpuZerocheck`] on the service thread, driven round by round from a prover thread: each
+/// round's work is queued without waiting, so the rounds of several regions follow each other on
+/// the device while the prover thread goes on.
 pub struct ServiceZerocheck {
     client: GpuClient,
     id: u64,
@@ -820,20 +847,19 @@ impl ServiceZerocheck {
         self.len == 0
     }
 
-    /// [`GpuZerocheck::sums`].
-    pub fn sums(&mut self, lo: &[BinExt], hi: &[BinExt]) -> Result<[BinExt; 2], Error> {
-        let (lo, hi) = (Lent::new(lo), Lent::new(hi));
-        // SAFETY: the lender blocks in `call` until this job has finished.
-        self.with(move |z| unsafe { z.sums(lo.get(), hi.get()) })
+    /// [`GpuZerocheck::sums`], queued.
+    pub fn sums(&mut self, lo: Vec<BinExt>, hi: Vec<BinExt>) -> Pending<Result<Option<[BinExt; 2]>, Error>> {
+        let id = self.id;
+        self.client.spawn(true, move |s| s.zero.get_mut(&id).expect("zerocheck session live").sums(&lo, &hi).map(Some))
     }
 
-    /// [`GpuZerocheck::bind`].
-    pub fn bind(&mut self, r: BinExt, next: Option<(&[BinExt], &[BinExt])>) -> Result<Option<[BinExt; 2]>, Error> {
-        let next = next.map(|(lo, hi)| (Lent::new(lo), Lent::new(hi)));
-        // SAFETY: the lender blocks in `call` until this job has finished.
-        let out = self.with(move |z| unsafe { z.bind(r, next.as_ref().map(|(lo, hi)| (lo.get(), hi.get()))) })?;
+    /// [`GpuZerocheck::bind`], queued; the length halves at once.
+    pub fn bind(&mut self, r: BinExt, next: Option<(Vec<BinExt>, Vec<BinExt>)>) -> Pending<Result<Option<[BinExt; 2]>, Error>> {
+        let id = self.id;
         self.len /= 2;
-        Ok(out)
+        self.client.spawn(true, move |s| {
+            s.zero.get_mut(&id).expect("zerocheck session live").bind(r, next.as_ref().map(|(lo, hi)| (&lo[..], &hi[..])))
+        })
     }
 
     /// [`GpuZerocheck::download`] and the session's kernel milliseconds.
