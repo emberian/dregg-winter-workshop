@@ -733,8 +733,3 @@ def run (dir contracts : System.FilePath) : IO UInt32 := do
   return 0
 
 end Dreggference.Evm.Census
-
-def main (args : List String) : IO UInt32 := do
-  match args with
-  | [dir, contracts] => Dreggference.Evm.Census.run dir contracts
-  | _ => IO.eprintln "usage: evm-census <consensus/ethcap/mainnet/N> <consensus/ethcap/mainnet/contracts>"; return 2
