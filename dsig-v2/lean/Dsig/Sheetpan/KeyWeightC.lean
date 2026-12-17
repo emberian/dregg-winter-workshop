@@ -23,7 +23,7 @@ element is cached across evaluations (a handle is valid for one).
   `xFrob t` and `yPow f k` the constants of `KeyWeight.Consts`.
 * `coord i`: coordinate `i` of the point. The point is the query
   coordinates `0 .. nq`, then the alpha ladder (8), the transcript ladder
-  (16) and the squeeze ladder (16).
+  (`zw`, 16 for every key but the four-child Join's) and the squeeze ladder (16).
 * `eq b n i`: `eqIdx (coordinates b .. b + n) i`, which reads the low `n`
   bits of `i`; `mono b n i`: the product of coordinates `b + u` over the set
   bits `u < n` of `i`. An implementation serves both from cached tables.
@@ -633,10 +633,10 @@ decreasing_by exact sub_succ_lt h
 
 /-! ## Transcript and squeeze -/
 
-/-- `KeyWeight.mono` of the ladder of 16 coordinates from `b`, width `w`. -/
-@[inline] def mono (b w i : UInt64) : H :=
-  if w ≤ 16 then Ops.mono b w i
-  else prod w fun u => if bit i u then vat b 16 u else one
+/-- `KeyWeight.mono` of the ladder of `n` coordinates from `b`, width `w`. -/
+@[inline] def mono (b n w i : UInt64) : H :=
+  if w ≤ n then Ops.mono b w i
+  else prod w fun u => if bit i u then vat b n u else one
 
 /-- `Transcript.liftWidth`. -/
 @[inline] def trLiftWidth (H : Type) [Ops H] : UInt64 :=
@@ -661,33 +661,33 @@ decreasing_by exact sub_succ_lt h
     let r := rd H 40 + 5 * j
     acc + rd H (r + 2) * rd H (r + 3)) 0 0) 1)
 
-/-- `KeyWeight.trTarget` with the ladder from `z`. -/
-@[specialize] def trTarget (z : UInt64) (eta : H) : H :=
+/-- `KeyWeight.trTarget` with the ladder of `zw` coordinates from `z`. -/
+@[specialize] def trTarget (z zw : UInt64) (eta : H) : H :=
   let w := trLiftWidth H
   let value := sum (rd H 27) fun j =>
     let c := rd H 28 + 3 * j
     let base := rd H c
     let ws := rd H (c + 2)
     sumIf (rd H (c + 1)) (fun i => rd H (ws + i) != 0) fun i =>
-      mono z w (base + i) ⊠ Ops.gf (rd H (ws + i))
-  let top := sum (rd H 24) fun p => mono z w (p * 16)
+      mono z zw w (base + i) ⊠ Ops.gf (rd H (ws + i))
+  let top := sum (rd H 24) fun p => mono z zw w (p * 16)
   let domain := sum (rd H 25) fun j =>
     let r := rd H 26 + 4 * j
     let k := rd H (r + 3)
     sum (rd H (r + 2)) fun i =>
       let base := (rd H r + i * rd H (r + 1)) * 16
-      if k == 16 then eta ⊠ mono z w base else mono z w (base + k)
+      if k == 16 then eta ⊠ mono z zw w base else mono z zw w (base + k)
   value ⊞ top ⊠ eta ⊠ Ops.gf ((0x80 : UInt64) <<< 56) ⊞ domain ⊠ Ops.gf 0x30
 
 /-- `Transcript.fresh`. -/
 @[inline] def fresh (H : Type) [Ops H] (p : UInt64) : Bool :=
   p == 0 || loop (rd H 36) (fun acc j => acc || rd H (rd H 37 + j) == p) 0 false
 
-/-- `KeyWeight.trWeight` with the ladder from `z`, at `rho = (hb, hn)`. -/
-@[specialize] def trWeight (z : UInt64) (eta : H) (hb hn : UInt64) : H :=
+/-- `KeyWeight.trWeight` with the ladder of `zw` coordinates from `z`, at `rho = (hb, hn)`. -/
+@[specialize] def trWeight (z zw : UInt64) (eta : H) (hb hn : UInt64) : H :=
   let w := trLiftWidth H
   let rate := (one ⊞ vat hb hn 10) ⊠
-      prod 4 (fun i => one ⊞ vat hb hn (6 + i) ⊞ vat hb hn (6 + i) ⊠ vat z 16 i) ⊞
+      prod 4 (fun i => one ⊞ vat hb hn (6 + i) ⊞ vat hb hn (6 + i) ⊠ vat z zw i) ⊞
     eta ⊠ eqIdx (hb + 6) (min 5 (sub0 hn 6)) 16
   let ks := rd H 23
   let half := pow2 (sub0 (segVars H ks) 12)
@@ -695,7 +695,7 @@ decreasing_by exact sub_succ_lt h
   let laneB := hb + 11
   let laneN := sub0 hn 11
   let taps := sum (rd H 24) fun p =>
-    mono z w (16 * p) ⊠
+    mono z zw w (16 * p) ⊠
       (if fresh H p then eqIdx laneB laneN (first + p)
        else eqIdx laneB laneN (first + p) ⊞ eqIdx laneB laneN (first + half + p - 1))
   let chain := if rd H 24 == 0 then zero else rate ⊠ taps
@@ -710,7 +710,7 @@ decreasing_by exact sub_succ_lt h
       let off := rd H s + i * rd H (s + 5)
       sum words fun k =>
         let address := if slots then word + k / 5 * 8 + k % 5 else word + k
-        mono z w (off + k) ⊠ eqIdx hib hin address
+        mono z zw w (off + k) ⊠ eqIdx hib hin address
   let table := if rd H 29 == 0 then zero else
     let base := wordStart H (rd H 30) + rd H 31
     sum (rd H 32) fun j =>
@@ -718,7 +718,7 @@ decreasing_by exact sub_succ_lt h
       sum (rd H (e + 1)) fun k =>
         (sum (rd H (e + 2)) fun o =>
           let oc := rd H (e + 3) + 3 * o
-          sum (rd H (oc + 2)) fun i => mono z w (rd H oc + i * rd H (oc + 1) + k)) ⊠
+          sum (rd H (oc + 2)) fun i => mono z zw w (rd H oc + i * rd H (oc + 1) + k)) ⊠
         eqIdx hib hin (base + rd H e + k)
   tildeGf 0 hb hn ⊠ (chain ⊞ spans ⊞ table)
 
@@ -734,13 +734,13 @@ decreasing_by exact sub_succ_lt h
     sum (rd H (r + 2)) fun i =>
       let word := output + 32 * (rd H r + i * rd H (r + 1))
       let off := rd H (r + 4) + i * rd H (r + 3)
-      sum (rd H (r + 3)) fun k => eqIdx hib hin (word + k) ⊠ mono q w (off + k)
+      sum (rd H (r + 3)) fun k => eqIdx hib hin (word + k) ⊠ mono q 16 w (off + k)
   let spans := sum (rd H 41) fun j =>
     let d := rd H 42 + 7 * j
     sum (rd H (d + 5)) fun i =>
       let word := wordStart H (rd H (d + 2)) + rd H (d + 3) + i * rd H (d + 4)
       let off := rd H d + i * rd H (d + 1)
-      sum (rd H (d + 6)) fun k => eqIdx hib hin (word + k) ⊠ mono q w (off + k)
+      sum (rd H (d + 6)) fun k => eqIdx hib hin (word + k) ⊠ mono q 16 w (off + k)
   tildeGf 0 hb hn ⊠ (runs ⊞ spans)
 
 /-! ## Shapes and the point -/
@@ -864,8 +864,8 @@ decreasing_by exact sub_succ_lt h
 /-! ## One key -/
 
 /-- `KeyWeight.Key.correction` at `Key.point` of the query coordinates
-    `0 .. nq` and the ladders after them. -/
-@[specialize] def correction (nq : UInt64) : H :=
+    `0 .. nq` and the ladders after them, the transcript ladder `zw` long. -/
+@[specialize] def correction (nq zw : UInt64) : H :=
   let alpha := nq
   let nw := rd H 3
   let ne := rd H 5
@@ -883,11 +883,11 @@ decreasing_by exact sub_succ_lt h
     let rv := eRowVars H g
     Ops.mono alpha 8 (4 + nw + m) ⊠
       extConst g 0 (min rv mo) rv (min (rd H (g + 1)) (sub0 mo rv)) gb
-  words ⊞ exts ⊞ Ops.mono alpha 8 (nw + ne + 7) ⊠ trTarget (nq + 8) (Ops.coord (oBt H + 3))
+  words ⊞ exts ⊞ Ops.mono alpha 8 (nw + ne + 7) ⊠ trTarget (nq + 8) zw (Ops.coord (oBt H + 3))
 
 /-- `KeyWeight.Key.weight` at `Key.point` of the query coordinates `0 .. nq`
-    and the ladders after them. -/
-@[specialize] def weight (nq : UInt64) : H :=
+    and the ladders after them, the transcript ladder `zw` long. -/
+@[specialize] def weight (nq zw : UInt64) : H :=
   let alpha := nq
   let nw := rd H 3
   let ne := rd H 5
@@ -935,8 +935,8 @@ decreasing_by exact sub_succ_lt h
       Ops.coord (bt + 1) ⊠ tildeGf 0 hb hn ⊠ dynWeight rb rn hib hin)
   let fft := fftWeight (oR0 H) (dFinal H) (oBatch H) (batchVars H) (oCoeffs H) (finalVars H) hb hn
     (Ops.mono alpha 8 (N + 5)) (Ops.mono alpha 8 (N + 6))
-  let tr := Ops.mono alpha 8 (N + 7) ⊠ trWeight (nq + 8) (Ops.coord (bt + 3)) hb hn
-  let sq := Ops.mono alpha 8 (N + 8) ⊠ sqWeight (nq + 24) hb hn
+  let tr := Ops.mono alpha 8 (N + 7) ⊠ trWeight (nq + 8) zw (Ops.coord (bt + 3)) hb hn
+  let sq := Ops.mono alpha 8 (N + 8) ⊠ sqWeight (nq + 8 + zw) hb hn
   words ⊞ exts ⊞ links ⊞ fft ⊞ tr ⊞ sq
 
 end ops
@@ -949,10 +949,12 @@ end ops
 /-- One when the key meets `small`, else zero. -/
 @[export sp_small] def spSmall (cx : UInt64) : UInt64 := if small (Hd cx) then 1 else 0
 
-/-- The weight at the point whose query coordinates are `0 .. nq`. -/
-@[export sp_weight] def spWeight (cx nq : UInt64) : UInt64 := weight (H := Hd cx) nq
+/-- The weight at the point whose query coordinates are `0 .. nq`, with a transcript ladder of
+    `zw` coordinates. -/
+@[export sp_weight] def spWeight (cx nq zw : UInt64) : UInt64 := weight (H := Hd cx) nq zw
 
-/-- The correction at the point whose query coordinates are `0 .. nq`. -/
-@[export sp_correction] def spCorrection (cx nq : UInt64) : UInt64 := correction (H := Hd cx) nq
+/-- The correction at the point whose query coordinates are `0 .. nq`, with a transcript ladder
+    of `zw` coordinates. -/
+@[export sp_correction] def spCorrection (cx nq zw : UInt64) : UInt64 := correction (H := Hd cx) nq zw
 
 end Dsig.Sheetpan.KeyWeightC

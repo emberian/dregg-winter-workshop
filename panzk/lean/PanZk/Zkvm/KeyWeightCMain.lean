@@ -50,17 +50,18 @@ theorem scale_eq (coords alpha rest : List E) (hx : env.x = coords ++ (alpha ++ 
   rw [mono_def, hx, pv_mid _ _ _ _ 8 (ofNat_toNat (by omega)) (by rw [hA]; rfl) (by omega) (by omega)]
   rfl
 
-theorem ladder_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords ++ (alpha ++ (zeta ++ squeeze)))
-    (hA : alpha.length = 8) (hZ : zeta.length = 16) (hS : squeeze.length = 16) (hl : coords.length < 2 ^ 32) :
-    pv env.x (UInt64.ofNat coords.length + 8) 16 16 = zeta ∧
-      pv env.x (UInt64.ofNat coords.length + 24) 16 16 = squeeze := by
+theorem ladder_eq (coords alpha zeta squeeze : List E) (zw : UInt64) (hx : env.x = coords ++ (alpha ++ (zeta ++ squeeze)))
+    (hA : alpha.length = 8) (hZ : zeta.length = zw.toNat) (hZw : zw.toNat < 2 ^ 8) (hS : squeeze.length = 16)
+    (hl : coords.length < 2 ^ 32) :
+    pv env.x (UInt64.ofNat coords.length + 8) zw zw = zeta ∧
+      pv env.x (UInt64.ofNat coords.length + 8 + zw) 16 16 = squeeze := by
   have e8 : (UInt64.ofNat coords.length + 8).toNat = (coords ++ alpha).length := by
     rw [add_toNat (by rw [ofNat_toNat (by omega)]; show _ + 8 < _; omega), ofNat_toNat (by omega)]; simp [hA]
-  have e24 : (UInt64.ofNat coords.length + 24).toNat = (coords ++ alpha ++ zeta).length := by
-    rw [add_toNat (by rw [ofNat_toNat (by omega)]; show _ + 24 < _; omega), ofNat_toNat (by omega)]; simp [hA, hZ]
+  have e24 : (UInt64.ofNat coords.length + 8 + zw).toNat = (coords ++ alpha ++ zeta).length := by
+    rw [add_toNat (by rw [e8]; simp [hA]; omega), e8]; simp [hA, hZ]; omega
   constructor
   · rw [hx, ← List.append_assoc]
-    exact pv_mid _ _ _ _ 16 e8 (by rw [hZ]; rfl) (by simp [hA]; omega) (by omega)
+    exact pv_mid _ _ _ _ zw e8 hZ.symm (by simp [hA]; omega) (by omega)
   · have : env.x = (coords ++ alpha ++ zeta) ++ (squeeze ++ []) := by rw [hx]; simp
     rw [this]
     exact pv_mid _ _ _ _ 16 e24 (by rw [hS]; rfl) (by simp [hA, hZ]; omega) (by omega)
@@ -200,12 +201,12 @@ theorem exts_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords ++ (al
 /-- **The compiled weight is `KeyWeight.Key.weight`** of the decoded key at
     `Key.point`, at the model instance whose coordinates are the query
     coordinates and the three ladders. -/
-theorem weight_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords ++ (alpha ++ (zeta ++ squeeze)))
-    (hA : alpha.length = 8) (hZ : zeta.length = 16) (hS : squeeze.length = 16) (hl : coords.length < 2 ^ 32)
-    (hs : KeySmall env.w) (hd : (decKey env.w).draws = coords.length) :
-    (weight (H := Model env) (UInt64.ofNat coords.length) : E) =
+theorem weight_eq (coords alpha zeta squeeze : List E) (zw : UInt64) (hx : env.x = coords ++ (alpha ++ (zeta ++ squeeze)))
+    (hA : alpha.length = 8) (hZ : zeta.length = zw.toNat) (hZw : zw.toNat < 2 ^ 8) (hS : squeeze.length = 16)
+    (hl : coords.length < 2 ^ 32) (hs : KeySmall env.w) (hd : (decKey env.w).draws = coords.length) :
+    (weight (H := Model env) (UInt64.ofNat coords.length) zw : E) =
       (decKey env.w).weight env.c ((decKey env.w).point coords alpha zeta squeeze) := by
-  obtain ⟨hz, hq⟩ := ladder_eq coords alpha zeta squeeze hx hA hZ hS hl
+  obtain ⟨hz, hq⟩ := ladder_eq coords alpha zeta squeeze zw hx hA hZ hZw hS hl
   have hsc := scale_eq coords alpha (zeta ++ squeeze) hx hA hl
   rw [point_eq coords alpha zeta squeeze hx hl hs hd]
   unfold weight Key.weight
@@ -242,7 +243,7 @@ theorem weight_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords ++ (
         rfl
     · -- the transcript
       simp only [mul_def]
-      rw [hsc, hN 7 (by decide), trWeight_eq _ _ _ _ (by omega) (by omega) hs.tr hs.link, hz, coord_def]
+      rw [hsc, hN 7 (by decide), trWeight_eq _ _ _ _ _ (by omega) (by omega) hs.tr hs.link, hz, coord_def]
       rfl
   · -- the squeeze
     simp only [mul_def]
@@ -251,12 +252,12 @@ theorem weight_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords ++ (
 
 /-- The correction of `Key.correction`: the regions' constant sums and the
     transcript's public target. -/
-theorem correction_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords ++ (alpha ++ (zeta ++ squeeze)))
-    (hA : alpha.length = 8) (hZ : zeta.length = 16) (hS : squeeze.length = 16) (hl : coords.length < 2 ^ 32)
-    (hs : KeySmall env.w) (hd : (decKey env.w).draws = coords.length) :
-    (correction (H := Model env) (UInt64.ofNat coords.length) : E) =
+theorem correction_eq (coords alpha zeta squeeze : List E) (zw : UInt64) (hx : env.x = coords ++ (alpha ++ (zeta ++ squeeze)))
+    (hA : alpha.length = 8) (hZ : zeta.length = zw.toNat) (hZw : zw.toNat < 2 ^ 8) (hS : squeeze.length = 16)
+    (hl : coords.length < 2 ^ 32) (hs : KeySmall env.w) (hd : (decKey env.w).draws = coords.length) :
+    (correction (H := Model env) (UInt64.ofNat coords.length) zw : E) =
       (decKey env.w).correction env.c ((decKey env.w).point coords alpha zeta squeeze) := by
-  obtain ⟨hz, -⟩ := ladder_eq coords alpha zeta squeeze hx hA hZ hS hl
+  obtain ⟨hz, -⟩ := ladder_eq coords alpha zeta squeeze zw hx hA hZ hZw hS hl
   have hsc := scale_eq coords alpha (zeta ++ squeeze) hx hA hl
   rw [point_eq coords alpha zeta squeeze hx hl hs hd]
   unfold correction Key.correction
@@ -318,30 +319,31 @@ theorem correction_eq (coords alpha zeta squeeze : List E) (hx : env.x = coords 
   · simp only [mul_def]
     have hN : (env.w 3 + env.w 5 + 7).toNat = (decKey env.w).regions + 7 := by
       rw [add_toNat (by rw [add_toNat (by omega)]; show _ + 7 < _; omega), add_toNat (by omega), hreg]; rfl
-    rw [hsc, hN, trTarget_eq _ _ hs.tr, hz, coord_def]
+    rw [hsc, hN, trTarget_eq _ _ _ hs.tr, hz, coord_def]
     rfl
 
 /-- **The compiled key weight, all three exports.** For every encoded key `w`
     meeting `KeySmall` and every query point `coords` of `Key.draws`
-    coordinates with ladders `alpha` (8), `zeta` (16) and `squeeze` (16), at the
-    model instance of `envOf` (the arena `key_weight::evaluate` builds, its
-    operations the field operations and table reads of `E`): `draws` is the
-    number of coordinates, and `correction` and `weight` are
+    coordinates with ladders `alpha` (8), `zeta` (`zw`, below 256) and `squeeze`
+    (16), at the model instance of `envOf` (the point `key_weight::Code` evaluates
+    at, its operations the field operations and table reads of `E`): `draws` is
+    the number of coordinates, and `correction` and `weight` are
     `KeyWeight.Key.correction` and `Key.weight` of `decKey w` at `Key.point`.
-    The caller (`key_weight::evaluate`) checks `sp_draws` before reading the
-    other two; `KeySmall` is what the registration decision establishes. -/
-theorem compiled_eq (coords alpha zeta squeeze : List E) (w : UInt64 → UInt64) (c : KeyWeight.Consts E)
-    (h0 : c.gf 0 = 0) (h1 : c.gf 1 = 1) (hA : alpha.length = 8) (hZ : zeta.length = 16)
-    (hS : squeeze.length = 16) (hl : coords.length < 2 ^ 32) (hs : KeySmall w)
+    `key_weight::Code::new` checks `sp_draws` and the width before reading the other
+    two; `KeySmall` is what the registration decision `sp_small` establishes
+    (`small_sound`). -/
+theorem compiled_eq (coords alpha zeta squeeze : List E) (zw : UInt64) (w : UInt64 → UInt64) (c : KeyWeight.Consts E)
+    (h0 : c.gf 0 = 0) (h1 : c.gf 1 = 1) (hA : alpha.length = 8) (hZ : zeta.length = zw.toNat)
+    (hZw : zw.toNat < 2 ^ 8) (hS : squeeze.length = 16) (hl : coords.length < 2 ^ 32) (hs : KeySmall w)
     (hd : (decKey w).draws = coords.length) :
     (draws (Model (envOf coords alpha zeta squeeze w c h0 h1))).toNat = coords.length ∧
-    (correction (H := Model (envOf coords alpha zeta squeeze w c h0 h1)) (UInt64.ofNat coords.length) : E) =
+    (correction (H := Model (envOf coords alpha zeta squeeze w c h0 h1)) (UInt64.ofNat coords.length) zw : E) =
       (decKey w).correction c ((decKey w).point coords alpha zeta squeeze) ∧
-    (weight (H := Model (envOf coords alpha zeta squeeze w c h0 h1)) (UInt64.ofNat coords.length) : E) =
+    (weight (H := Model (envOf coords alpha zeta squeeze w c h0 h1)) (UInt64.ofNat coords.length) zw : E) =
       (decKey w).weight c ((decKey w).point coords alpha zeta squeeze) :=
   ⟨(draws_eq (env := envOf coords alpha zeta squeeze w c h0 h1) hs).trans hd,
-    correction_eq (env := envOf coords alpha zeta squeeze w c h0 h1) coords alpha zeta squeeze rfl hA hZ hS hl hs hd,
-    weight_eq (env := envOf coords alpha zeta squeeze w c h0 h1) coords alpha zeta squeeze rfl hA hZ hS hl hs hd⟩
+    correction_eq (env := envOf coords alpha zeta squeeze w c h0 h1) coords alpha zeta squeeze zw rfl hA hZ hZw hS hl hs hd,
+    weight_eq (env := envOf coords alpha zeta squeeze w c h0 h1) coords alpha zeta squeeze zw rfl hA hZ hZw hS hl hs hd⟩
 
 end main
 

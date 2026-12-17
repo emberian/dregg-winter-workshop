@@ -283,9 +283,9 @@ section weights
 
 variable {env : Env}
 
-theorem trTarget_eq (z : UInt64) (eta : Model env) (hs : TrSmall env.w) :
-    (trTarget (H := Model env) z eta : E) =
-      KeyWeight.trTarget env.c (decTranscript env.w) (pv env.x z 16 16) eta := by
+theorem trTarget_eq (z zw : UInt64) (eta : Model env) (hs : TrSmall env.w) :
+    (trTarget (H := Model env) z zw eta : E) =
+      KeyWeight.trTarget env.c (decTranscript env.w) (pv env.x z zw zw) eta := by
   unfold trTarget KeyWeight.trTarget
   simp only [rd_eq, mono_eq, trLiftWidth_eq hs, add_def, mul_def, gf_def]
   congr 2
@@ -374,10 +374,10 @@ theorem segVars_lt (hl : LinkSmall env.w) (s : UInt64) : (segVars (Model env) s)
   · simp only [h, ite_true]; exact (hl.segs s h).1
   · simp only [h, ite_false]; simp
 
-theorem trWeight_eq (z : UInt64) (eta : Model env) (hb hn : UInt64) (hh : hn.toNat < 32) (h11 : 11 ≤ hn.toNat)
+theorem trWeight_eq (z zw : UInt64) (eta : Model env) (hb hn : UInt64) (hh : hn.toNat < 32) (h11 : 11 ≤ hn.toNat)
     (hs : TrSmall env.w) (hl : LinkSmall env.w) :
-    (trWeight (H := Model env) z eta hb hn : E) =
-      KeyWeight.trWeight env.c (decLayout env.w) (decTranscript env.w) (pv env.x z 16 16) eta (pv env.x hb hn hn) := by
+    (trWeight (H := Model env) z zw eta hb hn : E) =
+      KeyWeight.trWeight env.c (decLayout env.w) (decTranscript env.w) (pv env.x z zw zw) eta (pv env.x hb hn hn) := by
   have hseg := hl.segs
   unfold trWeight KeyWeight.trWeight
   simp only [rd_eq, mono_eq, trLiftWidth_eq hs, add_def, mul_def, fresh_eq, zero_def, one_def, eqIdx_def]
@@ -407,7 +407,7 @@ theorem trWeight_eq (z : UInt64) (eta : Model env) (hb hn : UInt64) (hh : hn.toN
         have h4 : (4 : UInt64).toNat = 4 := rfl
         have hi' : (UInt64.ofNat i).toNat = i := ofNat_toNat (by omega)
         rw [vat_getD' hb hn (6 + UInt64.ofNat i) (6 + i) (by rw [add_toNat (by rw [hi']; show 6 + _ < _; omega), hi']; rfl),
-          vat_getD' z 16 (UInt64.ofNat i) i hi']
+          vat_getD' z zw (UInt64.ofNat i) i hi']
     · rw [sum_eq]
       apply sumMap_congr
       intro p hp

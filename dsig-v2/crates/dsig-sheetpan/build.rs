@@ -12,8 +12,8 @@ fn main() {
         &[
             ("sp_small", "uint64_t %(uint64_t)"),
             ("sp_draws", "uint64_t %(uint64_t,uint64_t)"),
-            ("sp_weight", "uint64_t %(uint64_t,uint64_t)"),
-            ("sp_correction", "uint64_t %(uint64_t,uint64_t)"),
+            ("sp_weight", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
+            ("sp_correction", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
         ],
         "sheetpan_key_weight",
     );

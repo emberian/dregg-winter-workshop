@@ -207,8 +207,8 @@ struct Maps {
     /// Each key encoded for the compiled `KeyWeight` (`key_weight::Code`): base, Step, Join,
     /// fourth key.
     codes: [Option<crate::key_weight::Code>; 4],
-    /// Scratch arenas of the compiled `KeyWeight`, one taken per evaluation in flight.
-    arenas: std::sync::Mutex<Vec<crate::key_weight::Arena>>,
+    /// Scratch registers of the compiled `KeyWeight`, one set taken per evaluation in flight.
+    regs: std::sync::Mutex<Vec<Vec<E>>>,
 }
 fn digest_words(id: &[u8; 50]) -> [u64; 7] {
     let mut out = [0; 7];
@@ -300,16 +300,13 @@ impl Maps {
         };
         let code = code.as_ref().ok_or("no key of that kind")?;
         let p = self.power(x);
-        let zeta: &[E; LIFT] = p.zeta.as_slice().try_into().map_err(|_| {
-            "the compiled key weight reads sixteen transcript powers (`KeyWeightC`, `sp_weight`)"
-        })?;
-        let mut arena = self.arenas.lock().map_err(|_| "arena pool")?.pop().unwrap_or_default();
+        let mut regs = self.regs.lock().map_err(|_| "register pool")?.pop().unwrap_or_default();
         let out = code.evaluate(
-            &mut arena,
+            &mut regs,
             &x[..self.q.len()],
-            crate::key_weight::Ladders { alpha: &p.alpha, zeta, squeeze: &p.squeeze },
+            crate::key_weight::Ladders { alpha: &p.alpha, zeta: &p.zeta, squeeze: &p.squeeze },
         );
-        self.arenas.lock().map_err(|_| "arena pool")?.push(arena);
+        self.regs.lock().map_err(|_| "register pool")?.push(regs);
         out
     }
     /// Compare, at `x`, each key's `[correction, weight]` from
@@ -1237,7 +1234,7 @@ impl Cycle {
                 }
                 let mut arena = crate::key_weight::Arena::default();
                 let mut code = |k: Option<&Key>| -> Result<Option<crate::key_weight::Code>, String> {
-                    k.map(|k| crate::key_weight::Code::new(&k.layout, &k.spec, next.query.len(), &mut arena))
+                    k.map(|k| crate::key_weight::Code::new(&k.layout, &k.spec, next.query.len(), form.lift, &mut arena))
                         .transpose()
                 };
                 let codes = [
@@ -1248,7 +1245,7 @@ impl Cycle {
                 ];
                 let maps = Maps {
                     codes,
-                    arenas: std::sync::Mutex::new(vec![arena]),
+                    regs: std::sync::Mutex::new(vec![]),
                     form,
                     base,
                     step,
