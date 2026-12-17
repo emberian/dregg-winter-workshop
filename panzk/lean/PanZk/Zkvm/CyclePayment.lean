@@ -12,7 +12,7 @@ description of them in Rust.
 
 `paymentStep_sound` holds for every word trace: a satisfying trace has state
 and amount words related by `Block`, four legal calls over the unsigned
-integers. `payments` is the instance of `CycleSound.reaches` at the relation
+integers. `payments` is the instance of `CycleSound.reaches_chain` at the relation
 of this circuit: outside the failure event an accepted receipt at count `n`
 is a path of `4n` legal calls from the registered start, with conservation
 and the fee totals. It inherits the undischarged `CycleSound.Residual`.
@@ -307,21 +307,25 @@ theorem executed_path {init : State} {es : List Entry} {t : List Word}
     simp only [List.length_append, List.length_cons, len, Ops.calls, List.length_nil]
     omega
 
-variable {A : Type} {H : Compress} {k : Keys} {p : Play} {e : Experiment A} {a : A}
-  {f : Frame} {count : CycleCounter.Counter} {coins : List LineFold.E}
+variable {A ι : Type} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
+  {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
+  {count : CycleCounter.Counter} {coins : List LineFold.E}
 
-/-- **The payment cycle**, as the instance of `CycleSound.reaches` at the
-    relation of the emitted circuit. Undischarged premise: `Residual`. -/
-theorem payments (res : Residual (Relation paymentStep ports) H k p e)
-    (ok : Decision k e a f count coins)
-    (clean : ¬ Failure A (Relation paymentStep ports) H k p count coins)
+/-- **The payment cycle**, as the instance of `CycleSound.reaches_chain` at
+    the relation of the emitted circuit, for a registration without a Join
+    key. Undischarged premise: `Residual`. -/
+theorem payments
+    (res : Residual (Relation paymentStep ports) (fun _ _ _ _ => False) H G k p e)
+    (ok : Decision k e a f κ count coins)
+    (clean : ¬ Failure A (Relation paymentStep ports) (fun _ _ _ _ => False) H G k p κ
+      count coins)
     (init : State) (start : e.start a = init.words) :
     e.sfq a ∧ ∃ (final : State) (calls : List Call),
       f.state = final.words ∧ calls.length = 4 * value count ∧
       Path init calls final ∧ Totals init calls final ∧
       final.total = init.total ∧
       final.payer.toNat + 8 * value count ≤ init.payer.toNat := by
-  obtain ⟨sfq, es, n, exec, _⟩ := reaches res ok clean
+  obtain ⟨sfq, es, n, exec, _⟩ := reaches_chain res ok clean
   rw [start] at exec
   obtain ⟨final, calls, eq, len, path⟩ := executed_path exec
   have totals := path.totals
