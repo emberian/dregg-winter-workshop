@@ -45,6 +45,18 @@
    "inherited": false,
    "inputRev": "23b1d07a9cd711a4a6f90e971d9ef19cdd4f9dd4",
    "configFile": "lakefile.toml"
+  },
+  {
+   "url": "https://github.com/emberian/pqtlsn.git",
+   "type": "git",
+   "subDir": "lean",
+   "scope": "",
+   "rev": "296709103ac728834a562b2f72ebd53415d8da29",
+   "name": "pqtlsn",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "296709103ac728834a562b2f72ebd53415d8da29",
+   "inherited": true,
+   "configFile": "lakefile.toml"
   }
  ],
  "name": "solanaLift",
