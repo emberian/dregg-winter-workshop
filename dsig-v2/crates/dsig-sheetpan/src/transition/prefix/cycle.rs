@@ -247,6 +247,31 @@ impl Maps {
             squeeze: ladder(q, taps + 22),
         }
     }
+    /// Compare, at `x`, each key's `[correction, weight]` from
+    /// `Query::evaluate_at` with the compiled `KeyWeight` (`key_weight`),
+    /// before `at` runs the compiled one alone.
+    fn compiled_agrees(&self, x: &[E]) -> Result<(), String> {
+        let p = self.power(x);
+        let keys = [Some(&self.base), Some(&self.step), self.join.as_ref(), self.shared.as_ref()];
+        let ids = [self.base_id, self.step_id, self.join_id, self.shared_id];
+        for (i, (k, id)) in keys.into_iter().zip(ids).enumerate() {
+            let Some(k) = k else { continue };
+            let rust = self.q.evaluate_at(&k.layout, &k.spec, id, &[], &x[..self.q.len()], None, Some(self.power(x)))?;
+            let code = crate::key_weight::encode(&k.layout, &k.spec)?;
+            let lean = crate::key_weight::evaluate(
+                &code,
+                &x[..self.q.len()],
+                crate::key_weight::Ladders { alpha: &p.alpha, zeta: &p.zeta, squeeze: &p.squeeze },
+            )?;
+            if rust != lean {
+                return Err(format!(
+                    "key {i}: evaluate_at gives correction {:?} weight {:?}, KeyWeightC gives {:?} {:?}",
+                    rust[0], rust[1], lean[0], lean[1]
+                ));
+            }
+        }
+        Ok(())
+    }
     // The registered key of a receipt or child of kind `kind`.
     fn key(&self, kind: u64) -> Option<(&Key, [u8; 50])> {
         match kind {
@@ -1259,6 +1284,22 @@ impl<'g, 'a> Cycle<'g, 'a> {
             k.spec.transcript.as_ref().unwrap().t_calls,
             k.spec.word_regions.len() + k.spec.binext_regions.len(),
         )
+    }
+
+    /// Whether the compiled `KeyWeight` (`dsig-v2/lean/Dsig/Sheetpan/KeyWeightC.lean`) gives
+    /// every registered key the correction and weight `Query::evaluate_at` gives, at the zero
+    /// point and at `points` points drawn from `seed`.
+    pub fn compiled_key_weight_agrees(&self, seed: u64, points: usize) -> Result<(), String> {
+        let mut rng = dsig_field::rng::SplitMix64::new(seed);
+        let mut x = vec![E::ZERO; S];
+        self.maps.compiled_agrees(&x)?;
+        for _ in 0..points {
+            for v in &mut x {
+                *v = E(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+            }
+            self.maps.compiled_agrees(&x)?;
+        }
+        Ok(())
     }
 
     pub fn link_dimensions(&self) -> (usize, usize, usize) {

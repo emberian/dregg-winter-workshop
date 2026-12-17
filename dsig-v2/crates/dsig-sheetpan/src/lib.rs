@@ -49,6 +49,7 @@
 
 #![deny(warnings)]
 
+mod key_weight;
 pub mod weight_sink;
 pub mod block;
 pub mod bshout;
