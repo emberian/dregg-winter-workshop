@@ -122,7 +122,7 @@ theorem zlCheckDefeqSrc_eval_sound
   apply evalSrc_of_opsBWP0 zlCheckBindIotaSrc (by decide +kernel) mem sponge CallOk
     advPtr bundlePtr fuelIn rs
     (fun ret => ValidBindIotaStep mem advPtr bundlePtr ret CallOk) ?_ hok hlog
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   dsimp only [ValidBindIotaStep, readHash4]
   refine ⟨?_, by exact readHash4_of_alloc halloc1312.1 halloc1312.2, ?_, ?_, ?_, ?_, ?_, ?_⟩
