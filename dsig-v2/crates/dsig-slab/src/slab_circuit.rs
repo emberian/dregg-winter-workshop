@@ -55,8 +55,9 @@
 //!   commits nothing between them.
 //! * `arx` with an `ARXP` program ([`crate::arx`]) as parameters (Lean `SlabCall.arxCo`): the
 //!   output words' low `w` bits are the program's value on the input words' low `w` bits, a
-//!   `w`-bit register being the low `w` bits of its word. Each block is one [`ArxCo`] segment of
-//!   a power of two of instances (at least two for `w = 32`; padding instances are honest runs
+//!   `w`-bit register being the low `w` bits of its word. Each block is one [`ArxCo`] (segments
+//!   `arx_{k}` and, when its slot is split, `arx_{k}_b`: [`ArxCo::segments`]) of a power of two
+//!   of instances (at least two for `w = 32`; padding instances are honest runs
 //!   on zero inputs and are not wired), and the circuit's [`Wiring`] equates every instance's
 //!   input and output slot words with the low `w` bits of their witness words. Lean
 //!   `ArxBlock.sat_of_rel` turns the per-instance `Arx.Rel` these enforce into `ArxBlock.Sat`,
@@ -1137,7 +1138,7 @@ impl LoadedSlabCircuit {
     fn plan_segments(&self, prefix: &str) -> Vec<(String, usize)> {
         let mut segments = self.base_segments(prefix);
         for (k, b) in self.arx.iter().enumerate() {
-            segments.push((format!("{prefix}arx_{k}"), ArxCo::vars(&b.program, b.padded())));
+            segments.extend(ArxCo::segments(&b.program, &format!("{prefix}arx_{k}"), b.padded()));
         }
         segments
     }
@@ -1207,8 +1208,7 @@ impl LoadedSlabCircuit {
         let (word_co, mul_cos, shout_cos) = self.lower_base(layout, prefix, pub_io, wiring)?;
         let mut arx_cos = Vec::with_capacity(self.arx.len());
         for (k, b) in self.arx.iter().enumerate() {
-            let seg = layout.id(&format!("{prefix}arx_{k}")).ok_or(SlabCircuitError::ProofShape)?;
-            let co = ArxCo::new(&b.program, seg, b.padded()).map_err(SlabCircuitError::Arx)?;
+            let co = ArxCo::in_layout(&b.program, layout, &format!("{prefix}arx_{k}"), b.padded()).map_err(SlabCircuitError::Arx)?;
             let width = b.program.width;
             for (i, (ins, outs)) in b.instances.iter().enumerate() {
                 for (j, &word) in ins.iter().enumerate() {

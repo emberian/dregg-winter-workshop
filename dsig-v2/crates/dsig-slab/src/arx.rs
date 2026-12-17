@@ -13,9 +13,20 @@
 //!
 //! Per instance the segment holds a **slot** of `w`-bit words: the inputs, then one advice word
 //! per advised op (the carries of an addition, bit `b` the carry out of bit `b`; the value
-//! `r_i AND r_j` of an `andx`), then the outputs, zero padded to `2^slot_vars` bits. No other
-//! register is committed: given the advice every register is an affine function of the slot
-//! (Lean `linOps`), a sum being `x ^ y ^ (c << 1)`.
+//! `r_i AND r_j` of an `andx`), then the outputs. No other register is committed: given the
+//! advice every register is an affine function of the slot (Lean `linOps`), a sum being
+//! `x ^ y ^ (c << 1)`.
+//!
+//! **Two sub-slots.** The slot's `bits = slot_words w` bits are committed as two power-of-two
+//! sub-slots in two segments ([`ArxProgram::sub_slots`], [`ArxCo::segments`]): sub-slot A of
+//! `2^sa` bits, `sa = floor(log2 bits)`, in segment `seg`, and sub-slot B of `2^sb` bits holding
+//! the rest, `sb = max(6, ceil(log2 (bits - 2^sa)))`, in segment `seg_b`. Slot word `k`, bit `b`
+//! of instance `i` is bit `(i << sa) | (k w + b)` of A when `k w < 2^sa`, else bit
+//! `(i << sb) | (k w - 2^sa + b)` of B ([`ArxCo::word_position`]). BLAKE3's 12,160 bits are
+//! `8,192 + 4,096` instead of `16,384`, SHA-256's 24,320 are `16,384 + 8,192` instead of `32,768`.
+//! The slot stays one segment of `2^slot_vars` bits when that is no larger (SHA-512's 60,928 bits
+//! would be `32,768 + 32,768`) and for a program with products, whose multiplier rows name words
+//! of one segment.
 //!
 //! # The checks
 //!
@@ -50,13 +61,18 @@
 //! Keccak coprocessor's linear-map transpose ([`dsig_keccak_gkr::wiring_vector_sides`]) for a
 //! program, and Flock's (Succinct, arXiv 2607.27491, section 4.5) walk of an AND-only circuit.
 //!
-//! **The positions.** One degree-2 sumcheck over the slot's `slot_vars` variables of
-//! `W(pos) X~(r_i, pos)` reduces that to `X~(r_i, rho)`, the coprocessor's one claim on the table;
-//! the verifier evaluates `W~(rho)` from its own `W`.
+//! **The positions.** `W` is indexed by the contiguous slot position `k w + b` (`2^slot_vars`
+//! entries); `W_A` is its first `2^sa` entries and `W_B` the `2^sb` after them. One degree-2
+//! sumcheck over A's `sa` variables of `W_A(x) X_A~(r_i, x) + W_B'(x) X_B'~(r_i, x)`, with B
+//! zero-extended to `sa` variables (`W_B'(x) = W_B(x_low) [x_high = 0]`, likewise `X_B'`), ends at
+//! `rho`. The prover sends `v_A = X_A~(r_i, rho)` and `v_B = X_B~(r_i, rho[..sb])`, the
+//! coprocessor's two claims on the table, and the verifier checks the sumcheck's final claim is
+//! `W_A~(rho) v_A + W_B~(rho[..sb]) prod_{j >= sb} (1 + rho_j) v_B` from its own `W`. Without
+//! a sub-slot B this is one product `W X~` and one claim.
 //!
 //! Soundness: the zerocheck's (`3 (6 + k_vars + g_vars)` over `|E| = 2^320`), the batching
-//! (`2`), the positions sumcheck's (`2 slot_vars`). Hiding: one product of hidden values
-//! (`A~ B~`), everything else linear ([`crate::hidden`]).
+//! (`2`), the positions sumcheck's (`2 sa`). Hiding: one product of hidden values (`A~ B~`),
+//! everything else linear, the one or two values included ([`crate::hidden`]).
 //!
 //! # Running it as a separate hash-only proof
 //!
@@ -142,6 +158,8 @@ pub struct ArxProgram {
     /// Advice index of each op (`usize::MAX` for `lin`).
     advice_of: Vec<usize>,
     advice: usize,
+    /// Variables of sub-slot A, and of sub-slot B when the slot is split ([`ArxProgram::sub_slots`]).
+    sub: (usize, Option<usize>),
     bytes: Vec<u8>,
 }
 
@@ -366,7 +384,30 @@ impl ArxProgram {
                 }
             })
             .collect();
-        Ok(Self { width, inputs, ops, outputs, advice_of, advice, bytes: bytes.to_vec() })
+        let mut p = Self { width, inputs, ops, outputs, advice_of, advice, sub: (0, None), bytes: bytes.to_vec() };
+        p.sub = p.split();
+        Ok(p)
+    }
+
+    /// Sub-slot A of `2^sa` bits, `sa = floor(log2 bits)`, and sub-slot B of `2^sb` bits for the
+    /// rest, `sb = max(6, ceil(log2 (bits - 2^sa)))`; one slot of `2^slot_vars` bits when the slot
+    /// is a power of two, when `sb = sa` (splitting saves nothing) or when the program has products
+    /// (a multiplier row names words of one segment).
+    fn split(&self) -> (usize, Option<usize>) {
+        let bits = self.slot_words() * self.width;
+        let full = self.slot_vars();
+        if bits.is_power_of_two() || !self.mul_pairs().is_empty() {
+            return (full, None);
+        }
+        let sa = full - 1;
+        let sb = ((bits - (1 << sa)).next_power_of_two().trailing_zeros() as usize).max(BIT_VARS);
+        if sb >= sa { (full, None) } else { (sa, Some(sb)) }
+    }
+
+    /// The variables of an instance's sub-slots: A, and B when the slot is split. Slot word `k`,
+    /// bit `b` is bit `k w + b` of A when `k w < 2^sa`, else bit `k w - 2^sa + b` of B.
+    pub fn sub_slots(&self) -> (usize, Option<usize>) {
+        self.sub
     }
 
     /// The bytes this program was read from.
@@ -384,7 +425,9 @@ impl ArxProgram {
         self.inputs + self.advice + self.outputs.len()
     }
 
-    /// Bits of an instance's slot, a power of two.
+    /// Variables of the slot's words laid out contiguously (`slot_words * w` bits rounded up to a
+    /// power of two): the index space of the positions' weights. The committed layout is
+    /// [`ArxProgram::sub_slots`].
     pub fn slot_vars(&self) -> usize {
         (self.slot_words() * self.width).next_power_of_two().trailing_zeros() as usize
     }
@@ -650,11 +693,13 @@ impl ArxProgram {
     }
 }
 
-/// `instances` (a power of two, at least two when `w = 32`) runs of one program.
+/// `instances` (a power of two, at least two when `w = 32`) runs of one program: sub-slot A of
+/// every instance in segment `seg`, sub-slot B (when the program's slot is split) in `seg_b`.
 #[derive(Clone, Copy, Debug)]
 pub struct ArxCo<'a> {
     pub program: &'a ArxProgram,
     pub seg: SegId,
+    pub seg_b: Option<SegId>,
     pub instances: usize,
 }
 
@@ -664,7 +709,8 @@ pub struct ArxProof {
     pub outer: Vec<Vec<BinExt>>,
     pub finals: [BinExt; 3],
     pub positions: Vec<Vec<BinExt>>,
-    pub value: BinExt,
+    /// `X_A~(r_i, rho)`, then `X_B~(r_i, rho[..sb])` when the slot is split.
+    pub values: Vec<BinExt>,
 }
 
 impl ArxProof {
@@ -673,7 +719,8 @@ impl ArxProof {
         w.rounds(&self.outer);
         w.exts(&self.finals);
         w.rounds(&self.positions);
-        w.ext(self.value);
+        w.count(self.values.len());
+        w.exts(&self.values);
         w.finish()
     }
 
@@ -682,9 +729,13 @@ impl ArxProof {
         let outer = r.rounds()?;
         let f = r.exts(3)?;
         let positions = r.rounds()?;
-        let value = r.ext()?;
+        let n = r.count()?;
+        if !(1..=2).contains(&n) {
+            return None;
+        }
+        let values = r.exts(n)?;
         r.finish()?;
-        Some(Self { outer, finals: [f[0], f[1], f[2]], positions, value })
+        Some(Self { outer, finals: [f[0], f[1], f[2]], positions, values })
     }
 
     /// Field elements carried.
@@ -692,25 +743,43 @@ impl ArxProof {
         if !self.outer.iter().all(|m| m.len() == 3) || !self.positions.iter().all(|m| m.len() == 2) {
             return None;
         }
-        Some(3 * self.outer.len() + 3 + 2 * self.positions.len() + 1)
+        Some(3 * self.outer.len() + 3 + 2 * self.positions.len() + self.values.len())
     }
 }
 
 impl<'a> ArxCo<'a> {
-    pub fn new(program: &'a ArxProgram, seg: SegId, instances: usize) -> Result<Self, ArxError> {
-        let co = Self { program, seg, instances };
+    /// `seg_b` is given exactly when the program's slot is split ([`ArxProgram::sub_slots`]).
+    pub fn new(program: &'a ArxProgram, seg: SegId, seg_b: Option<SegId>, instances: usize) -> Result<Self, ArxError> {
+        let co = Self { program, seg, seg_b, instances };
         co.shape()?;
         Ok(co)
     }
 
-    /// Variables of the segment for `instances` runs.
-    pub fn vars(program: &ArxProgram, instances: usize) -> usize {
-        program.slot_vars() + instances.trailing_zeros() as usize
+    /// The segments of `instances` runs named under `name`: `name` for sub-slot A and `{name}_b`
+    /// for sub-slot B when the slot is split, as `(name, vars)` for [`Layout::new`].
+    pub fn segments(program: &ArxProgram, name: &str, instances: usize) -> Vec<(String, usize)> {
+        let log_n = instances.trailing_zeros() as usize;
+        let (sa, sb) = program.sub_slots();
+        let mut out = vec![(name.to_string(), sa + log_n)];
+        if let Some(sb) = sb {
+            out.push((format!("{name}_b"), sb + log_n));
+        }
+        out
+    }
+
+    /// The coprocessor on the segments [`ArxCo::segments`] named under `name` in `layout`.
+    pub fn in_layout(program: &'a ArxProgram, layout: &Layout, name: &str, instances: usize) -> Result<Self, ArxError> {
+        let seg = layout.id(name).ok_or(ArxError::InstanceCount)?;
+        let seg_b = match program.sub_slots().1 {
+            Some(_) => Some(layout.id(&format!("{name}_b")).ok_or(ArxError::InstanceCount)?),
+            None => None,
+        };
+        Self::new(program, seg, seg_b, instances)
     }
 
     fn shape(&self) -> Result<(), ArxError> {
         let min = self.program.per_word();
-        if !self.instances.is_power_of_two() || self.instances < min {
+        if !self.instances.is_power_of_two() || self.instances < min || self.seg_b.is_some() != self.program.sub.1.is_some() {
             return Err(ArxError::InstanceCount);
         }
         Ok(())
@@ -718,9 +787,12 @@ impl<'a> ArxCo<'a> {
 
     fn check_layout(&self, layout: &Layout) -> Result<(), ArxError> {
         self.shape()?;
-        match layout.segments().get(self.seg.0) {
-            Some(s) if s.vars == Self::vars(self.program, self.instances) => Ok(()),
-            _ => Err(ArxError::InstanceCount),
+        let fits = |seg: SegId, vars: usize| layout.segments().get(seg.0).is_some_and(|s| s.vars == vars + self.log_instances());
+        let (sa, sb) = self.program.sub;
+        if fits(self.seg, sa) && self.seg_b.zip(sb).is_none_or(|(seg, sb)| fits(seg, sb)) {
+            Ok(())
+        } else {
+            Err(ArxError::InstanceCount)
         }
     }
 
@@ -733,15 +805,36 @@ impl<'a> ArxCo<'a> {
         self.program.k_vars() + self.log_instances() - (self.program.per_word() - 1)
     }
 
-    /// Bit position of bit `b` of slot word `word` of instance `i`, within the segment.
-    pub fn slot_bit(&self, i: usize, word: usize, b: usize) -> usize {
-        (i << self.program.slot_vars()) | (word * self.program.width + b)
+    /// Where bit `b` of slot word `word` lives: the segment, its sub-slot's variables and the bit
+    /// within the sub-slot.
+    fn locate(&self, word: usize, b: usize) -> (SegId, usize, usize) {
+        let bit = word * self.program.width + b;
+        let (sa, sb) = self.program.sub;
+        match (self.seg_b, sb) {
+            (Some(seg_b), Some(sb)) if bit >= 1 << sa => (seg_b, sb, bit - (1 << sa)),
+            _ => (self.seg, sa, bit),
+        }
     }
 
     /// Table position of bit `b` of slot word `word` (inputs, then advice, then outputs) of
     /// instance `i`.
     pub fn word_position(&self, layout: &Layout, i: usize, word: usize, b: usize) -> usize {
-        layout.position(self.seg, self.slot_bit(i, word, b))
+        let (seg, sv, bit) = self.locate(word, b);
+        layout.position(seg, (i << sv) | bit)
+    }
+
+    /// The table point at which the table's extension is slot word `word` of the instances, its
+    /// bit at `bit_point` (`log2 w` coordinates) and its instance at `instance_point` (one
+    /// coordinate per instance variable): for a Boolean point, bit `b` of word `word` of instance
+    /// `i`, the bit at [`ArxCo::word_position`].
+    pub fn word_point(&self, layout: &Layout, word: usize, bit_point: &[BinExt], instance_point: &[BinExt]) -> Vec<BinExt> {
+        let lw = self.program.width.trailing_zeros() as usize;
+        assert!(bit_point.len() == lw && instance_point.len() == self.log_instances(), "one coordinate per variable");
+        let (seg, sv, bit) = self.locate(word, 0);
+        let mut z = bit_point.to_vec();
+        z.extend((lw..sv).map(|j| BinExt::from_bit((bit >> j) & 1 == 1)));
+        z.extend_from_slice(instance_point);
+        layout.lift(seg, &z)
     }
 
     /// Slot word index of output `q`.
@@ -752,13 +845,15 @@ impl<'a> ArxCo<'a> {
     /// The multiplier rows of every instance, as 64-bit word indices of this coprocessor's
     /// segment (instance `x`'s slot words start at word `x * 2^(slot_vars - 6)`), for
     /// `IntMulCo::new(layout, seg, mask, MulShape::WORD, rows)`. Empty for a program without
-    /// products; products exist only for `w = 64`, whose slot words are whole segment words.
+    /// products; products exist only for `w = 64`, whose slot words are whole segment words, and a
+    /// program with products keeps its slot in one segment ([`ArxProgram::sub_slots`]).
     pub fn mul_rows(&self) -> Vec<u32> {
         let pairs = self.program.mul_pairs();
         if pairs.is_empty() {
             return Vec::new();
         }
-        let stride = 1usize << (self.program.slot_vars() - 6);
+        debug_assert!(self.seg_b.is_none());
+        let stride = 1usize << (self.program.sub.0 - 6);
         let mut rows = Vec::with_capacity(self.instances * pairs.len() * 4);
         for x in 0..self.instances {
             for row in &pairs {
@@ -768,38 +863,38 @@ impl<'a> ArxCo<'a> {
         rows
     }
 
-    /// The committed words of instance `i` from the segment's bits.
-    fn read_slot(&self, seg: &[u64], i: usize) -> Vec<u64> {
+    /// The committed words of instance `i` from the bits of sub-slot segments `a` and `b`.
+    fn read_slot(&self, a: &[u64], b: &[u64], i: usize) -> Vec<u64> {
         let w = self.program.width;
-        let base = i << self.program.slot_vars();
+        let (sa, sb) = self.program.sub;
         (0..self.program.slot_words())
             .map(|k| {
-                let bit = base + k * w;
-                let word = seg[bit / 64] >> (bit % 64);
-                word & mask(w)
+                let bit = k * w;
+                let (seg, at) = match sb {
+                    Some(sb) if bit >= 1 << sa => (b, (i << sb) + bit - (1 << sa)),
+                    _ => (a, (i << sa) + bit),
+                };
+                (seg[at / 64] >> (at % 64)) & mask(w)
             })
             .collect()
     }
 
-    /// Write the honest slots of `inputs` (one input list per instance) into the segment.
+    /// Write the honest slots of `inputs` (one input list per instance) into the table `words`.
     pub fn fill(&self, layout: &Layout, inputs: &[Vec<u64>], words: &mut [u64]) {
         assert_eq!(inputs.len(), self.instances);
-        let range = layout.word_range(self.seg);
-        let seg = &mut words[range];
         let slots: Vec<Vec<u64>> = par::map_range(self.instances, 16, |i| self.program.slot(&inputs[i]));
-        self.write_slots(seg, &slots);
+        self.write_slots(layout, words, &slots);
     }
 
-    /// Write arbitrary slot words (inputs, advice, outputs per instance) into the segment.
-    pub fn write_slots(&self, seg: &mut [u64], slots: &[Vec<u64>]) {
+    /// Write arbitrary slot words (inputs, advice, outputs per instance) into the table `words`.
+    pub fn write_slots(&self, layout: &Layout, words: &mut [u64], slots: &[Vec<u64>]) {
         let w = self.program.width;
+        let m = mask(w);
         for (i, slot) in slots.iter().enumerate() {
             assert_eq!(slot.len(), self.program.slot_words());
-            let base = i << self.program.slot_vars();
             for (k, &v) in slot.iter().enumerate() {
-                let bit = base + k * w;
-                let m = mask(w);
-                seg[bit / 64] = (seg[bit / 64] & !(m << (bit % 64))) | ((v & m) << (bit % 64));
+                let bit = self.word_position(layout, i, k, 0);
+                words[bit / 64] = (words[bit / 64] & !(m << (bit % 64))) | ((v & m) << (bit % 64));
             }
         }
     }
@@ -809,6 +904,9 @@ impl<'a> ArxCo<'a> {
         h.absorb_header(LABEL_PROGRAM, self.program.bytes());
         h.absorb_small(LABEL_PARAMS, &[self.program.width as u8, self.log_instances() as u8]);
         h.absorb_word(LABEL_PARAMS, self.seg.0 as u64);
+        if let Some(seg_b) = self.seg_b {
+            h.absorb_word(LABEL_PARAMS, seg_b.0 as u64);
+        }
         Ok(h.draw_challenges(BIT_VARS + self.row_vars()))
     }
 
@@ -827,8 +925,8 @@ impl<'a> ArxCo<'a> {
         }
     }
 
-    /// The operand words, rows `k + K g`.
-    fn operand_tables(&self, seg: &[u64]) -> [Vec<u64>; 3] {
+    /// The operand words, rows `k + K g`, from sub-slot segments `sa` and `sb`.
+    fn operand_tables(&self, seg_a: &[u64], seg_b: &[u64]) -> [Vec<u64>; 3] {
         let p = self.program;
         let kp = 1usize << p.k_vars();
         let groups = self.instances / p.per_word();
@@ -841,7 +939,7 @@ impl<'a> ArxCo<'a> {
             let mut words = vec![[0u64; 3]; kp];
             let mut ops = vec![[0u64; 3]; p.constraints()];
             for h in 0..per {
-                p.operands(&self.read_slot(seg, g * per + h), &mut ops);
+                p.operands(&self.read_slot(seg_a, seg_b, g * per + h), &mut ops);
                 for (k, o) in ops.iter().enumerate() {
                     for s in 0..3 {
                         words[k][s] |= o[s] << (h * p.width);
@@ -860,14 +958,14 @@ impl<'a> ArxCo<'a> {
         [a, b, c]
     }
 
-    /// `X~(r_i, pos)` for every slot position: the segment folded at the instance point.
-    fn fold_instances(&self, seg: &[u64], r_i: &[BinExt]) -> Vec<BinExt> {
-        let sv = self.program.slot_vars();
+    /// `X~(r_i, pos)` for every position of a sub-slot of `2^sv` bits: its segment folded at the
+    /// instance point.
+    fn fold_instances(&self, seg: &[u64], sv: usize, r_i: &[BinExt]) -> Vec<BinExt> {
         let slot_bits = 1usize << sv;
         let eq_i = eq_table(r_i);
         let n = self.instances;
         if sv < 6 {
-            // A slot smaller than a word: never for the hash programs; plain loop.
+            // A sub-slot smaller than a word: never for the hash programs; plain loop.
             let mut out = vec![BinExt::ZERO; slot_bits];
             for (i, &e) in eq_i.iter().enumerate() {
                 for (pos, o) in out.iter_mut().enumerate() {
@@ -926,9 +1024,31 @@ impl<'a> ArxCo<'a> {
         eq_table(r_b)
     }
 
-    fn claim(&self, layout: &Layout, rho: &[BinExt], r_i: &[BinExt], value: BinExt) -> Claim {
-        let point: Vec<BinExt> = rho.iter().chain(r_i).copied().collect();
-        (layout.lift(self.seg, &point), value)
+    /// The claims of the positions step: sub-slot A at `(rho, r_i)` and, when split, sub-slot B
+    /// at `(rho[..sb], r_i)`.
+    fn claims<V: Clone>(&self, layout: &Layout, rho: &[BinExt], r_i: &[BinExt], values: &[V]) -> Vec<(Vec<BinExt>, V)> {
+        let a: Vec<BinExt> = rho.iter().chain(r_i).copied().collect();
+        let mut out = vec![(layout.lift(self.seg, &a), values[0].clone())];
+        if let (Some(seg_b), Some(sb)) = (self.seg_b, self.program.sub.1) {
+            let b: Vec<BinExt> = rho[..sb].iter().chain(r_i).copied().collect();
+            out.push((layout.lift(seg_b, &b), values[1].clone()));
+        }
+        out
+    }
+
+    /// `W_A~(rho)` and, when split, `W_B~(rho[..sb]) prod_{j >= sb} (1 + rho_j)`: the weights of
+    /// the values in the positions sum-check's final claim.
+    fn value_weights(&self, ws: &[BinExt], rho: &[BinExt]) -> Vec<BinExt> {
+        let (sa, sb) = self.program.sub;
+        match sb {
+            None => vec![dot(&ws[..1 << sa], &eq_table(rho))],
+            Some(sb) => {
+                let wa = dot(&ws[..1 << sa], &eq_table(rho));
+                let zero_ext = rho[sb..].iter().fold(BinExt::ONE, |acc, &r| acc * (BinExt::ONE + r));
+                let wb = dot(&ws[1 << sa..(1 << sa) + (1 << sb)], &eq_table(&rho[..sb])) * zero_ext;
+                vec![wa, wb]
+            }
+        }
     }
 }
 
@@ -951,31 +1071,58 @@ impl CoVerifier for ArxCo<'_> {
 }
 
 /// One implementation for both modes ([`crate::hidden`]): in the hiding mode the round messages,
-/// the finals and the value are padded, and `A~ B~` is the one product of hidden values.
+/// the finals and the values are padded, and `A~ B~` is the one product of hidden values.
 impl Coprocessor for ArxCo<'_> {
     type Proof = ArxProof;
     type Error = ArxError;
 
     fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
-        HiddenShape { sends: 3 * (BIT_VARS + self.row_vars()) + 3 + 2 * self.program.slot_vars() + 1, products: 1 }
+        let (sa, sb) = self.program.sub;
+        let values = 1 + sb.is_some() as usize;
+        HiddenShape { sends: 3 * (BIT_VARS + self.row_vars()) + 3 + 2 * sa + values, products: 1 }
     }
 
     fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(ArxProof, Vec<Claim>), ArxError> {
         let tau = tx.bind_public_header(|h| self.bind(table.layout, h))?;
-        let seg = table.segment(self.seg);
-        let [a, b, c] = self.operand_tables(seg);
+        let seg_a = table.segment(self.seg);
+        let seg_b = self.seg_b.map_or(&[][..], |s| table.segment(s));
+        let [a, b, c] = self.operand_tables(seg_a, seg_b);
         let (outer, r, finals) = prove_mixed_zerocheck_in(&tau, BinExt::ONE, vec![[a, b, c]], Vec::new(), LABEL_OUTER, tx);
         let sent = tx.send(LABEL_FINALS, &finals[0]);
         let gamma = tx.draw_challenge();
         let (r_b, r_k, r_i) = self.split_point(&r);
-        let (ws, _) = self.program.slot_weights(&self.eq_b(&r_b), &eq_table(&r_k), gamma);
-        let xf = self.fold_instances(seg, &r_i);
-        let mut positions = Vec::with_capacity(self.program.slot_vars());
-        let (rho, ends) = dsig_field::sumcheck::prove_product_with(vec![ws, xf], tx.rounds(LABEL_POSITIONS, &mut positions));
-        let value = ends[1];
-        let sent_value = tx.send(LABEL_VALUE, &[value])[0];
-        let proof = ArxProof { outer, finals: [sent[0], sent[1], sent[2]], positions, value: sent_value };
-        Ok((proof, vec![self.claim(table.layout, &rho, &r_i, value)]))
+        let (mut ws, _) = self.program.slot_weights(&self.eq_b(&r_b), &eq_table(&r_k), gamma);
+        let (sa, sb) = self.program.sub;
+        let xa = self.fold_instances(seg_a, sa, &r_i);
+        let mut positions = Vec::with_capacity(sa);
+        let (rho, values) = match sb {
+            None => {
+                ws.truncate(1 << sa);
+                let (rho, ends) = dsig_field::sumcheck::prove_product_with(vec![ws, xa], tx.rounds(LABEL_POSITIONS, &mut positions));
+                (rho, vec![ends[1]])
+            }
+            // One sum-check over A's variables of `W_A X_A + W_B' X_B'`, B zero-extended from `sb`
+            // to `sa` variables.
+            Some(sb) => {
+                let xb = self.fold_instances(seg_b, sb, &r_i);
+                let mut wb = ws[1 << sa..(1 << sa) + (1 << sb)].to_vec();
+                wb.resize(1 << sa, BinExt::ZERO);
+                let mut xb_ext = xb.clone();
+                xb_ext.resize(1 << sa, BinExt::ZERO);
+                ws.truncate(1 << sa);
+                let (rho, ends) = dsig_field::sumcheck::prove_multivariate_with(
+                    vec![ws, xa, wb, xb_ext],
+                    2,
+                    |t| t[0] * t[1] + t[2] * t[3],
+                    tx.rounds(LABEL_POSITIONS, &mut positions),
+                );
+                let vb = dot(&xb, &eq_table(&rho[..sb]));
+                (rho, vec![ends[1], vb])
+            }
+        };
+        let sent_values = tx.send(LABEL_VALUE, &values);
+        let proof = ArxProof { outer, finals: [sent[0], sent[1], sent[2]], positions, values: sent_values };
+        Ok((proof, self.claims(table.layout, &rho, &r_i, &values)))
     }
 
     fn verify_in<A: Algebra>(
@@ -998,16 +1145,19 @@ impl Coprocessor for ArxCo<'_> {
         let (r_b, r_k, r_i) = self.split_point(&r);
         let (ws, cst) = self.program.slot_weights(&self.eq_b(&r_b), &eq_table(&r_k), gamma);
         let target = fin[0].clone() + fin[1].clone() * gamma + fin[2].clone() * (gamma * gamma) + A::V::from(cst);
-        let sv = self.program.slot_vars();
+        let sa = self.program.sub.0;
         let (rho, reduced) =
-            hidden::verify_rounds(a, t, LABEL_POSITIONS, target, &proof.positions, sv, 2).ok_or(ArxError::ProofShape)?;
-        let value = a.recv(t, LABEL_VALUE, &[proof.value]).remove(0);
-        let w_rho = dot(&ws, &eq_table(&rho));
-        if !a.zero(reduced + value.clone() * w_rho) {
+            hidden::verify_rounds(a, t, LABEL_POSITIONS, target, &proof.positions, sa, 2).ok_or(ArxError::ProofShape)?;
+        let weights = self.value_weights(&ws, &rho);
+        if proof.values.len() != weights.len() {
+            return Err(ArxError::ProofShape);
+        }
+        let values = a.recv(t, LABEL_VALUE, &proof.values);
+        let sum = values.iter().zip(&weights).fold(reduced, |acc, (v, &w)| acc + v.clone() * w);
+        if !a.zero(sum) {
             return Err(ArxError::PositionsFinal);
         }
-        let point: Vec<BinExt> = rho.iter().chain(&r_i).copied().collect();
-        Ok(vec![(layout.lift(self.seg, &point), value)])
+        Ok(self.claims(layout, &rho, &r_i, &values))
     }
 }
 
