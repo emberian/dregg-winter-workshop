@@ -862,8 +862,22 @@ variable {A : Type}
       `join` for `k.fan .shared` children, except that their equations hold
       only together, as `pooled`: no child has an opening of its own.
       Discharged by: the same parties as `join`, with the in-circuit
-      verifier of one opening of all the roots (`dsig_binfield::pcs::forest`;
-      not yet lowered to rows) in place of the children's opening verifiers.
+      verifier of one opening of all the roots (`dsig_binfield::pcs::forest`)
+      in place of the children's opening verifiers. That verifier is
+      lowered: `dsig-sheetpan`'s `wrap::successor::wire_pool` registers, for
+      the fourth key, each table's claim, weight and stage-0 paths, and once
+      the rounds, later trees and final codeword of an opening of one table.
+      Its rows that are particular to several tables are two Lean pieces,
+      `Dsig.Sheetpan.Forest.head` and `fibers`. On every table satisfying
+      them, the claim after the index rounds, the index weights, the final
+      check and the combination of the tables' stage-0 folds are those of
+      the protocol (`Dsig.Sheetpan.ForestSound.head_claim`, `head_weights`,
+      `head_check`, `fibers_sound`; in this project's terms
+      `ForestIndex.head_claim_rounds`, `head_weights_coef`,
+      `head_check_remaining`). Not Lean statements: that the hand-written
+      rows of the opening verifier (transcript, sum-check, paths, folds)
+      are those equations, and that the key registers these pieces at the
+      cells the stream's coins occupy. The Rust keys register two children.
     * `resolve`: a child's proof-dependent equations together with the two
       exact static answers are a full acceptance of the child. This is the
       completeness direction of the split of the child verifier into a
@@ -873,11 +887,18 @@ variable {A : Type}
     * `resolve2`: the pooled equations of a Join's children together with
       the exact static answers of every child are a full acceptance of each,
       on its own tape. Discharged by: the same correspondence for each
-      child, and knowledge soundness of the one opening of all the tables:
-      `ForestRound.round_bound` for the round that binds the table index (a
-      false pair of claims survives it at no more than two coins), the
-      opening of the combined table, and the proximity of the combined
-      stage-0 word, which is not stated in Lean.
+      child, and knowledge soundness of the one opening of all the tables.
+      Its parts in Lean, over `2^k` tables: the coin that batches the
+      tables leaves a false claim of one table false outside `2^k - 1`
+      values (`ForestIndex.batch_claims`); a false batched claim stays
+      false through the `k` rounds over the table index unless a coin
+      falls in its round's set of at most two (`ForestIndex.rounds_sound`,
+      `exc_bound`; counted over adaptive messages by `rounds_count`;
+      `ForestRound.round_bound` is one round of one pair); and the table
+      that remains is the index-weighted sum of the tables
+      (`ForestIndex.remaining`). Not in Lean: the opening of that combined
+      table, and the proximity of the combined stage-0 word (the line
+      proximity gap the Rust module documentation cites).
 
     Empty experiments satisfy all six fields. The theorems below are
     therefore about whatever experiments do satisfy them, and say nothing
