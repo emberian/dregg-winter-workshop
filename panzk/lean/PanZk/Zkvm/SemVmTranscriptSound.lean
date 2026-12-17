@@ -25,12 +25,21 @@ heap and start state.
   semantics with status `0`, at lane `u < L` with state `st`, gives `TxRows` on
   the rows `u .. L - 1` and returns `L - 1`.
 
+* `txLane_decode`: on a row `template a ar chals l` that facts are the call
+  lane's own (`TxCall`): with `W` the arena's words from cell `0`, the call
+  permutes `padBlock st (W (inOff + ·)) inLen`, the stream's constant words are
+  `W`'s, and a drawn-from call's 17 rate words are `W`'s at `oBase + 18 s`,
+  its grinding word is clear under `powMask` and its queries `(w, i)` are rate
+  word `w` under `bitsMask` at `W (qBase + w)`.
+* `txPlan_sound`: for a plan whose table is its lanes' templates (`txPlan`
+  builds it so, `txPlan_table`), a derivation of lane `0` from state `st` gives
+  `TxCalls` along all of `p.lanes`.
+
 The proof follows `TransparentReplay.replay_sound`: `txSrc_ops` names the
 region's operations by position (checked by the kernel), `run_sat` gives their
 equations, `lane_values` reads one lane's meaning off them, and the chain
-follows the adjacent calls. What the template words of a `TxPlan` are, and that
-its call lanes are the duplex calls of `BinPcsVerify`'s bound transcript, is
-the next layer's statement. -/
+follows the adjacent calls. That the plan's call lanes are the duplex calls of
+`BinPcsVerify`'s bound transcript is the next layer's statement. -/
 
 namespace PanZk.Zkvm.SemVmTranscript
 
@@ -778,7 +787,333 @@ theorem tx_chain_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 6
       refine ⟨out, hout, ?_, hrows⟩
       rwa [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlen, Option.getD_some] at hlane
 
+/-! ## The template rows of a plan
+
+`SemVmTranscript.template` writes a call lane's row: the message cell and
+parity, whether it reads, whether it is drawn from, its output cell, the
+grinding and query flags and cell, the last pad word, then the masks and pads
+per message word, the constant masks and values, and the query selectors.
+`txLane_decode` reads `TxLane` on such a row back in terms of the lane itself,
+with `W` the arena's words from cell `0` (`heapStream heap 0#64`). -/
+
+/-- The first ten words of a template row. -/
+def tplHead (l : CallLane) (isSq outCell isPow hasQ qcell qpar : BitVec 64) : List (BitVec 64) :=
+  [if l.inLen > 0 then BitVec.ofNat 64 (l.inOff / 2) else 0#64,
+   if (decide (l.inLen > 0) && l.inOff % 2 == 1) = true then onesW else 0#64,
+   if l.inLen > 0 then onesW else 0#64, isSq, outCell, isPow, hasQ, qcell, qpar,
+   if (l.inLen == 16) = true then 0x8000000000000030#64 else 0x8000000000000000#64]
+
+/-- The masks, pads, constant masks and constant values of a template row. -/
+def tplBody (a : Array SW) (l : CallLane) : List (BitVec 64) :=
+  (List.range 16).map (fun w => if w < l.inLen then onesW else 0#64) ++
+  (List.range 16).map (fun w => if (w == l.inLen) = true then 0x30#64 else 0#64) ++
+  (List.range 16).map (fun w => if w < l.inLen then match swAt a (l.inOff + w) with | .c _ => onesW | .d => 0#64
+    else 0#64) ++
+  (List.range 16).map (fun w => if w < l.inLen then match swAt a (l.inOff + w) with | .c v => v | .d => 0#64
+    else 0#64)
+
+/-- The arena word the query words of a drawn-from call are read from: query
+`(w, i)` at word `qBase + w`. -/
+def qBase (ar : TxArena) (qs : List (Nat × Nat)) : Nat :=
+  match qs.head? with
+  | some (w0, i0) => ar.qW + i0 - w0
+  | none => ar.qW
+
+/-- The query selectors of a template row. -/
+def tplSel (qs : List (Nat × Nat)) : List (BitVec 64) :=
+  (List.range 17).map fun w => if (qs.any fun x => x.fst == w) = true then onesW else 0#64
+
+theorem template_none (a : Array SW) (ar : TxArena) (chals : List Chal) (l : CallLane) (h : l.squeezeIdx = none) :
+    template a ar chals l = tplHead l 0#64 0#64 0#64 0#64 0#64 0#64 ++ tplBody a l ++ List.replicate 17 0#64 := by
+  unfold template; rw [h]; rfl
+
+theorem template_some (a : Array SW) (ar : TxArena) (chals : List Chal) (l : CallLane) (k : Nat)
+    (h : l.squeezeIdx = some k) :
+    template a ar chals l = tplHead l onesW (BitVec.ofNat 64 ((ar.oBase + 18 * k) / 2))
+      (if ((blockWords chals k).1 == some 0) = true then onesW else 0#64)
+      (if (!(blockWords chals k).2.isEmpty) = true then onesW else 0#64)
+      (BitVec.ofNat 64 (qBase ar (blockWords chals k).2 / 2))
+      (if (qBase ar (blockWords chals k).2 % 2 == 1) = true then onesW else 0#64) ++ tplBody a l ++
+      tplSel (blockWords chals k).2 := by
+  unfold template; rw [h]; rfl
+
+theorem getD_hd {α : Type} (hd body tl : List α) (d : α) (i : Nat) (hi : i < hd.length) :
+    (hd ++ body ++ tl).getD i d = hd.getD i d := by
+  simp only [List.getD_eq_getElem?_getD, List.append_assoc, List.getElem?_append_left hi]
+
+theorem getD_mid {α : Type} (hd body tl : List α) (d : α) (i : Nat) (hi : i < body.length) :
+    (hd ++ body ++ tl).getD (hd.length + i) d = body.getD i d := by
+  simp only [List.getD_eq_getElem?_getD, List.append_assoc]
+  rw [List.getElem?_append_right (by omega), Nat.add_sub_cancel_left, List.getElem?_append_left hi]
+
+theorem getD_tl {α : Type} (hd body tl : List α) (d : α) (i : Nat) :
+    (hd ++ body ++ tl).getD (hd.length + body.length + i) d = tl.getD i d := by
+  simp only [List.getD_eq_getElem?_getD]
+  rw [List.getElem?_append_right (by simp only [List.length_append]; omega)]
+  simp
+
+theorem getD_tl' {α : Type} (hd body tl : List α) (d : α) (n m i : Nat) (hn : hd.length = n) (hm : body.length = m) :
+    (hd ++ body ++ tl).getD (n + m + i) d = tl.getD i d := by
+  subst hn hm
+  exact getD_tl hd body tl d i
+
+theorem tplHead_length (l : CallLane) (a b c d e f : BitVec 64) : (tplHead l a b c d e f).length = 10 := rfl
+
+theorem tplBody_length (a : Array SW) (l : CallLane) : (tplBody a l).length = 64 := by simp [tplBody]
+
+theorem tplBody_getD (a : Array SW) (l : CallLane) (i : Nat) (hi : i < 16) :
+    (tplBody a l).getD i 0#64 = (if i < l.inLen then onesW else 0#64) ∧
+    (tplBody a l).getD (16 + i) 0#64 = (if (i == l.inLen) = true then 0x30#64 else 0#64) ∧
+    (tplBody a l).getD (32 + i) 0#64 =
+      (if i < l.inLen then match swAt a (l.inOff + i) with | .c _ => onesW | .d => 0#64 else 0#64) ∧
+    (tplBody a l).getD (48 + i) 0#64 =
+      (if i < l.inLen then match swAt a (l.inOff + i) with | .c v => v | .d => 0#64 else 0#64) := by
+  unfold tplBody
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_append, List.length_append, List.length_map,
+    List.length_range, List.getElem?_map, Nat.reduceAdd]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · rw [ite_eq_left (by omega), ite_eq_left (by omega), ite_eq_left hi, List.getElem?_range hi]; rfl
+  · rw [ite_eq_left (by omega), ite_eq_left (by omega), ite_eq_right (by omega), show 16 + i - 16 = i by omega,
+      List.getElem?_range hi]; rfl
+  · rw [ite_eq_left (by omega), ite_eq_right (by omega), show 32 + i - 32 = i by omega, List.getElem?_range hi]; rfl
+  · rw [ite_eq_right (by omega), show 48 + i - 48 = i by omega, List.getElem?_range hi]; rfl
+
+/-- Words of a cell pointer: word `m` from cell `c` is arena word `2 c + m`. -/
+theorem cellWord_ofNat (heap : BitVec 64 → BitVec 64 × BitVec 64) (c m : Nat) :
+    cellWord heap (BitVec.ofNat 64 c) m = heapStream heap 0#64 (2 * c + m) := by
+  unfold cellWord heapStream
+  rw [BitVec.zero_add, ← BitVec.ofNat_add, show c + m / 2 = (2 * c + m) / 2 by omega]
+  by_cases h : m % 2 = 0
+  · rw [ite_eq_left h, ite_eq_left (by omega)]
+  · rw [ite_eq_right h, ite_eq_right (by omega)]
+
+/-- **One call lane's meaning**, with `W` the arena's words from cell `0`: the
+call permutes the state with the lane's `inLen` words of `W` from `inOff`
+absorbed (`padBlock`); the words of `W` the stream fixes are its constants; and
+when the call is drawn from (squeeze `s`), `W`'s 17 words at `oBase + 18 s` are
+the rate words, the grinding word is clear under `powMask` when the block holds
+it, and every query `(w, i)` of the block is rate word `w` under `bitsMask`, at
+`W (qBase + w)`. -/
+def TxCall (sponge : List (BitVec 64) → Prop) (heap : BitVec 64 → BitVec 64 × BitVec 64) (a : Array SW)
+    (ar : TxArena) (chals : List Chal) (bitsMask powMask : BitVec 64) (l : CallLane) (st out : List (BitVec 64)) :
+    Prop :=
+  PermStep sponge (padBlock st (fun k => heapStream heap 0#64 (l.inOff + k)) l.inLen) out ∧
+  (∀ k < l.inLen, ∀ v, swAt a (l.inOff + k) = .c v → heapStream heap 0#64 (l.inOff + k) = v) ∧
+  (∀ s, l.squeezeIdx = some s →
+    (∀ j < 17, heapStream heap 0#64 (ar.oBase + 18 * s + j) = out.getD j 0#64) ∧
+    ((blockWords chals s).1 = some 0 → out.getD 0 0#64 &&& powMask = 0#64) ∧
+    (∀ q ∈ (blockWords chals s).2, q.1 < 17 →
+      out.getD q.1 0#64 &&& bitsMask = heapStream heap 0#64 (qBase ar (blockWords chals s).2 + q.1)))
+
+theorem txBlock_padBlock (st : List (BitVec 64)) (msg blk : Nat → BitVec 64) (T : List (BitVec 64)) (len : Nat)
+    (h16 : len ≤ 16) (hmsg : ∀ k < len, msg k = blk k)
+    (hdm : ∀ i < 16, T.getD (10 + i) 0#64 = if i < len then onesW else 0#64)
+    (hpad : ∀ i < 16, T.getD (26 + i) 0#64 = if (i == len) = true then 0x30#64 else 0#64)
+    (hp16 : T.getD 9 0#64 = if (len == 16) = true then 0x8000000000000030#64 else 0x8000000000000000#64) :
+    txBlock st msg T = padBlock st blk len := by
+  unfold txBlock padBlock
+  apply List.map_congr_left
+  intro i hi
+  rw [List.mem_range] at hi
+  by_cases hi16 : i < 16
+  · rw [ite_eq_left hi16, hdm i hi16, hpad i hi16, ite_eq_right (by omega : ¬ i = 16), BitVec.xor_zero]
+    by_cases hl : i < len
+    · rw [ite_eq_left hl, ite_eq_left hl, onesW, BitVec.and_allOnes, hmsg i hl, ite_eq_right (by simp; omega),
+        ite_eq_right (by omega)]
+    · rw [ite_eq_right hl, ite_eq_right hl, BitVec.and_zero]
+      by_cases he : i = len
+      · rw [ite_eq_left (by simp [he]), ite_eq_left he]
+      · rw [ite_eq_right (by simp [he]), ite_eq_right he]
+  · rw [ite_eq_right hi16]
+    by_cases he : i = 16
+    · subst he
+      rw [ite_eq_left rfl, hp16]
+      by_cases hl : len = 16
+      · subst hl
+        rw [ite_eq_left (by decide), ite_eq_right (by decide), ite_eq_left rfl, ite_eq_left rfl]
+        congr 1
+      · rw [ite_eq_right (by simp; omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left rfl]
+        congr 1
+    · rw [ite_eq_right he, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right he]
+      simp
+
+theorem onesW_bit : onesW.getLsbD 0 = true := by decide
+
+theorem par_word (n : Nat) :
+    (if (if (n % 2 == 1) = true then onesW else 0#64).getLsbD 0 = true then 1 else 0) = n % 2 := by
+  rcases Nat.mod_two_eq_zero_or_one n with h | h <;> simp [h, onesW]
+
+/-- **A template row's lane facts are the call lane's.** -/
+theorem txLane_decode (sponge : List (BitVec 64) → Prop) (heap : BitVec 64 → BitVec 64 × BitVec 64)
+    (a : Array SW) (ar : TxArena) (chals : List Chal) (bitsMask powMask : BitVec 64) (l : CallLane)
+    (st out : List (BitVec 64)) (h16 : l.inLen ≤ 16) (hO : ar.oBase % 2 = 0)
+    (h : TxLane sponge heap bitsMask powMask (template a ar chals l) st out) :
+    TxCall sponge heap a ar chals bitsMask powMask l st out := by
+  obtain ⟨msg, hmsg, hconst, hperm, hsq⟩ := h
+  -- the ten head words and the body, whatever the call's squeeze
+  have hsplit : ∃ isSq outCell isPow hasQ qcell qpar sel, sel.length = 17 ∧
+      template a ar chals l = tplHead l isSq outCell isPow hasQ qcell qpar ++ tplBody a l ++ sel := by
+    cases hs : l.squeezeIdx with
+    | none => exact ⟨_, _, _, _, _, _, _, List.length_replicate .., template_none a ar chals l hs⟩
+    | some k => exact ⟨_, _, _, _, _, _, _, by simp [tplSel], template_some a ar chals l k hs⟩
+  obtain ⟨isSq, outCell, isPow, hasQ, qcell, qpar, sel, hsel, hT⟩ := hsplit
+  have hhd : ∀ i < 10, (template a ar chals l).getD i 0#64 =
+      (tplHead l isSq outCell isPow hasQ qcell qpar).getD i 0#64 := fun i hi => by
+    rw [hT, getD_hd _ _ _ _ _ (by simp [tplHead]; omega)]
+  have hbody : ∀ i < 64, (template a ar chals l).getD (10 + i) 0#64 = (tplBody a l).getD i 0#64 := fun i hi => by
+    rw [hT, show 10 + i = (tplHead l isSq outCell isPow hasQ qcell qpar).length + i by simp [tplHead],
+      getD_mid _ _ _ _ _ (by simp [tplBody]; omega)]
+  have hW : ∀ k < 16, 0 < l.inLen → rowWord heap (template a ar chals l) 0 1 k = heapStream heap 0#64 (l.inOff + k) := by
+    intro k _ hpos
+    unfold rowWord
+    rw [hhd 0 (by decide), hhd 1 (by decide)]
+    simp only [tplHead, List.getD_cons_zero, List.getD_cons_succ, show l.inLen > 0 from hpos,
+      decide_true, Bool.true_and, ↓reduceIte]
+    rw [par_word, cellWord_ofNat]
+    congr 1
+    omega
+  have hrd : (template a ar chals l).getD 2 0#64 = if l.inLen > 0 then onesW else 0#64 := by
+    rw [hhd 2 (by decide)]; rfl
+  have hmsgW : ∀ k < l.inLen, msg k = heapStream heap 0#64 (l.inOff + k) := by
+    intro k hk
+    have hpos : 0 < l.inLen := by omega
+    rw [hmsg (by rw [hrd, ite_eq_left hpos]; exact onesW_bit) k (by omega), hW k (by omega) hpos]
+  refine ⟨?_, ?_, ?_⟩
+  · have e := txBlock_padBlock st msg (fun k => heapStream heap 0#64 (l.inOff + k)) (template a ar chals l) l.inLen
+      h16 hmsgW (fun i hi => by rw [hbody i (by omega)]; exact (tplBody_getD a l i hi).1)
+      (fun i hi => by rw [show 26 + i = 10 + (16 + i) by omega, hbody _ (by omega)]; exact (tplBody_getD a l i hi).2.1)
+      (by rw [hhd 9 (by decide)]; rfl)
+    rw [← e]; exact hperm
+  · intro k hk v hv
+    have := hconst k (by omega)
+    rw [show 42 + k = 10 + (32 + k) by omega, show 58 + k = 10 + (48 + k) by omega, hbody _ (by omega),
+      hbody _ (by omega), (tplBody_getD a l k (by omega)).2.2.1, (tplBody_getD a l k (by omega)).2.2.2,
+      ite_eq_left hk, ite_eq_left hk, hv] at this
+    simp only [onesW, BitVec.and_allOnes] at this
+    rw [← hmsgW k hk]
+    exact this
+  · intro s hs
+    have hT' := template_some a ar chals l s hs
+    have hh : ∀ i < 10, (template a ar chals l).getD i 0#64 =
+        (tplHead l onesW (BitVec.ofNat 64 ((ar.oBase + 18 * s) / 2))
+          (if ((blockWords chals s).1 == some 0) = true then onesW else 0#64)
+          (if (!(blockWords chals s).2.isEmpty) = true then onesW else 0#64)
+          (BitVec.ofNat 64 (qBase ar (blockWords chals s).2 / 2))
+          (if (qBase ar (blockWords chals s).2 % 2 == 1) = true then onesW else 0#64)).getD i 0#64 := fun i hi => by
+      rw [hT', getD_hd _ _ _ _ _ (by simp [tplHead]; omega)]
+    have htl : ∀ j < 17, (template a ar chals l).getD (74 + j) 0#64 = (tplSel (blockWords chals s).2).getD j 0#64 :=
+      fun j _ => by
+        rw [hT', show 74 + j = 10 + 64 + j by omega, getD_tl' _ _ _ _ _ _ _ (tplHead_length ..) (tplBody_length ..)]
+    obtain ⟨hB, hP, hQ⟩ := hsq (by rw [hh 3 (by decide)]; exact onesW_bit)
+    refine ⟨fun j hj => ?_, fun hp => ?_, fun q hq hq17 => ?_⟩
+    · rw [← hB j hj, hh 4 (by decide)]
+      simp only [tplHead, List.getD_cons_succ, List.getD_cons_zero]
+      rw [cellWord_ofNat, show 2 * ((ar.oBase + 18 * s) / 2) + j = ar.oBase + 18 * s + j by omega]
+    · rw [hh 5 (by decide)] at hP
+      simp only [tplHead, List.getD_cons_succ, List.getD_cons_zero, hp, beq_self_eq_true, ite_true, onesW,
+        BitVec.and_allOnes] at hP
+      exact hP
+    · have hne : (!(blockWords chals s).2.isEmpty) = true := by
+        cases hqs : (blockWords chals s).2 with
+        | nil => rw [hqs] at hq; exact absurd hq List.not_mem_nil
+        | cons _ _ => rfl
+      have h6 : ((template a ar chals l).getD 6 0#64).getLsbD 0 = true := by
+        rw [hh 6 (by decide)]
+        simp only [tplHead, List.getD_cons_succ, List.getD_cons_zero, hne, ↓reduceIte]
+        exact onesW_bit
+      have := hQ h6 q.1 hq17
+      have hs1 : (tplSel (blockWords chals s).2).getD q.1 0#64 = onesW := by
+        unfold tplSel
+        rw [getD_map_range _ _ _ _ hq17, ite_eq_left]
+        exact List.any_eq_true.mpr ⟨q, hq, beq_self_eq_true _⟩
+      rw [htl q.1 hq17, hs1, onesW, BitVec.and_allOnes, BitVec.xor_eq_zero_iff] at this
+      rw [this]
+      unfold rowWord
+      rw [hh 7 (by decide), hh 8 (by decide)]
+      simp only [tplHead, List.getD_cons_succ, List.getD_cons_zero]
+      rw [par_word, cellWord_ofNat]
+      congr 1
+      omega
+
+/-! ## The plan's chain -/
+
+theorem template_length (a : Array SW) (ar : TxArena) (chals : List Chal) (l : CallLane) :
+    (template a ar chals l).length = 91 := by
+  cases hs : l.squeezeIdx with
+  | none => rw [template_none a ar chals l hs]; simp [tplHead, tplBody]
+  | some k => rw [template_some a ar chals l k hs]; simp [tplHead, tplBody, tplSel]
+
+theorem normRow_of_length (row : List (BitVec 64)) (h : row.length = 91) : normRow 91 row = row := by
+  apply List.ext_getElem
+  · rw [normRow_length, h]
+  · intro i h1 h2
+    simp only [normRow, List.getElem_map, List.getElem_range, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h2,
+      Option.getD_some]
+
+/-- **The calls from a state**: each lane's `TxCall` with the next lane
+starting from its output. -/
+def TxCalls (sponge : List (BitVec 64) → Prop) (heap : BitVec 64 → BitVec 64 × BitVec 64) (a : Array SW)
+    (ar : TxArena) (chals : List Chal) (bitsMask powMask : BitVec 64) : List CallLane → List (BitVec 64) → Prop
+  | [], _ => True
+  | l :: ls, st => ∃ out : List (BitVec 64), out.length = 25 ∧ TxCall sponge heap a ar chals bitsMask powMask l st out ∧
+      TxCalls sponge heap a ar chals bitsMask powMask ls out
+
+theorem txCalls_of_rows (sponge : List (BitVec 64) → Prop) (heap : BitVec 64 → BitVec 64 × BitVec 64) (a : Array SW)
+    (ar : TxArena) (chals : List Chal) (bitsMask powMask : BitVec 64) (hO : ar.oBase % 2 = 0) :
+    ∀ (ls : List CallLane) (st : List (BitVec 64)), (∀ l ∈ ls, l.inLen ≤ 16) →
+      TxRows sponge heap bitsMask powMask (normTbl 91 (ls.map (template a ar chals))) st →
+      TxCalls sponge heap a ar chals bitsMask powMask ls st
+  | [], _, _, _ => trivial
+  | l :: ls, st, h16, ⟨out, hout, hlane, hrest⟩ => by
+    rw [normRow_of_length _ (template_length a ar chals l)] at hlane
+    exact ⟨out, hout, txLane_decode sponge heap a ar chals bitsMask powMask l st out
+      (h16 l List.mem_cons_self) hO hlane,
+      txCalls_of_rows sponge heap a ar chals bitsMask powMask hO ls out (fun l' h => h16 l' (List.mem_cons_of_mem _ h))
+        hrest⟩
+
+/-- **What the transcript chain of a plan establishes.** In a book whose sources
+with region id `1` are all `txSrc` of the plan `p` (`vpBook` builds it so), a
+record of region `1` that derives with status `0` at lane `0` from state `st`
+meets `TxCall` call by call along `p.lanes` from `st`: every call permutes the
+padded block of its absorbed words of the arena, the arena's constant words
+are the stream's, and every drawn-from call's rate words, grinding word and
+query words are where the arena holds them.
+
+Who discharges each hypothesis: `hsrc` is the book's; `h16`, `hO`, `hne` and
+`hn` are facts of the plan (`compileDuplex` closes a block at 16 words, `txArena`
+rounds `oBase` to even), decided by the emitter on the plan it writes; `hder`,
+`hreg`, `harg0`, `hcarry` and `hstatus` are the transcript entry's call to lane
+`0` (`txEntrySrc`). -/
+theorem txPlan_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (p : TxPlan) (htbl : p.table = p.lanes.map (template p.stream p.arena p.chals))
+    (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = 1#64 → src = txSrc p.lanes.length p.bits p.powBits p.table)
+    (h16 : ∀ l ∈ p.lanes, l.inLen ≤ 16) (hO : p.arena.oBase % 2 = 0) (hne : p.lanes ≠ [])
+    (hn : p.lanes.length < 2 ^ 64) (st : List (BitVec 64)) (r : SRec)
+    (hder : BookSem b heap sponge r) (hreg : r.region = 1#64) (harg0 : r.arg0 = 0#64) (hcarry : r.carry = st)
+    (hstatus : r.status = 0#64) :
+    TxCalls sponge heap p.stream p.arena p.chals (BitVec.ofNat 64 (if p.bits = 0 then 0 else 2 ^ p.bits - 1))
+      (BitVec.ofNat 64 (if p.powBits = 0 then 0 else 2 ^ p.powBits - 1)) p.lanes st := by
+  have hlen : p.table.length = p.lanes.length := by rw [htbl, List.length_map]
+  obtain ⟨m, hm⟩ : ∃ m, 0 + m + 1 = p.lanes.length := ⟨p.lanes.length - 1, by
+    have := List.length_pos_iff.mpr hne; omega⟩
+  obtain ⟨-, hrows, -⟩ := tx_chain_sound b heap sponge p.lanes.length p.bits p.powBits p.table hsrc (by omega) hn m 0
+    st r hm hder hreg harg0 hcarry hstatus
+  rw [List.drop_zero, List.take_of_length_le (by rw [normTbl, List.length_map, hlen]; omega), htbl] at hrows
+  exact txCalls_of_rows sponge heap p.stream p.arena p.chals _ _ hO p.lanes st h16 hrows
+
+theorem txPlan_table (r : Dsig.ConcreteSecurity.BinPcsPlan.Row) (start : TxStart) (n : Nat) :
+    (txPlan r start n).table = (txPlan r start n).lanes.map
+      (template (txPlan r start n).stream (txPlan r start n).arena (txPlan r start n).chals) := rfl
+
+theorem txArena_oBase_even (len nSq nq : Nat) (enc : OpeningEncoding) : (txArena len nSq nq enc).oBase % 2 = 0 := by
+  cases enc <;> simp only [txArena] <;> omega
+
+theorem txPlan_oBase_even (r : Dsig.ConcreteSecurity.BinPcsPlan.Row) (start : TxStart) (n : Nat) :
+    (txPlan r start n).arena.oBase % 2 = 0 := txArena_oBase_even ..
+
 #assert_std_axioms txSrc_ops txSrc_ret cells_sat or_chain_zero msg_sat const_sat inp_sat block_sat chal_sat
-  tailTx_sat headTx_sat txPre_split lane_values lane_sound tx_chain_sound
+  tailTx_sat headTx_sat txPre_split lane_values lane_sound tx_chain_sound template_none template_some
+  cellWord_ofNat txBlock_padBlock txLane_decode template_length txCalls_of_rows txPlan_sound
+  txPlan_table txPlan_oBase_even
 
 end PanZk.Zkvm.SemVmTranscript
