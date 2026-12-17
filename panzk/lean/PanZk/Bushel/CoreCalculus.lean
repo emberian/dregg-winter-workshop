@@ -144,8 +144,8 @@ end UsageGrade
 inductive RegionScope where
   | any
   | bushel (bushelId : BushelId)
-  | object (bushelId : BushelId) (instanceId : InstanceId)
-  | region (bushelId : BushelId) (instanceId : InstanceId) (pfx : BitPrefix)
+  | object (bushelId : BushelId) (instanceId : ObjectName)
+  | region (bushelId : BushelId) (instanceId : ObjectName) (pfx : BitPrefix)
   deriving DecidableEq, Repr
 
 namespace RegionScope
@@ -212,7 +212,7 @@ theorem coversRegion_of_narrows {child parent : RegionScope} {t : Target} {p : B
     | exact ⟨⟨hc.1.1.trans hn.1.1, hc.1.2.trans hn.1.2⟩, BitPrefix.isPrefix_trans hn.2 hc.2⟩
 
 #tooth tooth_disjoint_region_scope_refused :
-    ∀ (b : BushelId) (i : InstanceId) (p1 p2 : BitPrefix),
+    ∀ (b : BushelId) (i : ObjectName) (p1 p2 : BitPrefix),
       BitPrefix.Disjoint p1 p2 →
       (RegionScope.region b i p1).coversRegion ⟨b, i⟩ p2 = false := by
   intro b i p1 p2 hdis

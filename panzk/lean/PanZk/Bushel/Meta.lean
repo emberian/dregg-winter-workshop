@@ -12,7 +12,7 @@ A bushel is a class, and a class is an object. Its state is a `MetaState`: the d
 method table, the digest `floorSpec` of the specification its code may never fall below, who may
 change it (`upgradePolicy`), advisory defaults (`defaultDomain`, `minConservationGrade`,
 `transferHook`), and the method table itself. Mutable ordering custody (`OrderingDomain`) lives
-strictly per-cell in `CellAnchorRecord` keyed by `CellId = (BushelId, InstanceId)`, never on
+strictly per-cell in `CellAnchorRecord` keyed by `CellId = (BushelId, ObjectName)`, never on
 `MetaState`, so freezing or migrating one cell never freezes sibling cells or the class.
 `MetaBushel` is the `BushelSpec` whose instances are these class objects, so a class is changed by
 ordinary calls: `upgradeVk`, `setDefaultDomain`, `setTransferHook`, and `setMinConservationGrade`
@@ -124,7 +124,7 @@ structure MethodEntry where
   deriving DecidableEq
 
 /-- The state of a class object (strictly anchor-free: mutable ordering custody lives per-cell
-in `CellAnchorRecord` keyed by `CellId = (BushelId, InstanceId)`). -/
+in `CellAnchorRecord` keyed by `CellId = (BushelId, ObjectName)`). -/
 structure MetaState where
   /-- The digest of the method table: the code the class runs now. -/
   vk : Digest50
@@ -545,13 +545,13 @@ def MetaBushel (T : FloorTheory) : BushelSpec where
 
 /-! ## Identity -/
 
-/-- The class object of bushel `id`: the instance `id` of `MetaBushel`. -/
+/-- The class object of bushel `id`: the object of `MetaBushel` named by the index `id`. -/
 def classInstance (H : MetaState → Digest50) (id : BushelId) (ms : MetaState) : BushelInstance :=
-  ⟨metaBushelId, id, H ms⟩
+  ⟨metaBushelId, ObjectName.index id, H ms⟩
 
 /-- `obj` is an instance of the class whose class object is `cls`. -/
 def InstanceOf (obj cls : BushelInstance) : Prop :=
-  cls.bushelId = metaBushelId ∧ obj.bushelId = cls.instanceId
+  cls.bushelId = metaBushelId ∧ ObjectName.index obj.bushelId = cls.instanceId
 
 /-- The class object of `MetaBushel` is an instance of the class it is the object of. -/
 theorem meta_is_instance_of_itself (H : MetaState → Digest50) (ms : MetaState) :
@@ -563,8 +563,15 @@ theorem class_is_instance_of_meta (H : MetaState → Digest50) (id : BushelId) (
     InstanceOf (classInstance H id ms) (classInstance H metaBushelId mm) :=
   ⟨rfl, rfl⟩
 
-/-- The asset a bushel issues is named by the bushel's id. -/
-def issuedAsset (cls : BushelInstance) : AssetId := cls.instanceId
+/-- The asset a bushel issues is named by the bushel's id: the low 64 bits of the name of its
+class object, which is the index of that id (`issuedAsset_classInstance`). -/
+def issuedAsset (cls : BushelInstance) : AssetId := cls.instanceId.setWidth 64
+
+theorem issuedAsset_classInstance (H : MetaState → Digest50) (id : BushelId) (ms : MetaState) :
+    issuedAsset (classInstance H id ms) = id := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [issuedAsset, classInstance, BitVec.toNat_setWidth, ObjectName.index_toNat]
+  exact Nat.mod_eq_of_lt id.isLt
 
 /-- **An upgrade keeps the bushel's identity.** After any accepted meta-operation the class
 object has the same bushel id, the same instance id, and so the same asset id; only its state
@@ -656,7 +663,7 @@ theorem tooth_tab_grant_cannot_upgrade_class (T : FloorTheory) (c : AuthCtx) (s 
   exact hout.symm.trans h
 
 /-- **Self-bound class refusal (no trusted `c.target` hypothesis).** Dispatching a meta-operation
-the policy does not open to everyone to the class object `⟨metaBushelId, b⟩` under a grant scoped
+the policy does not open to everyone to the class object `⟨metaBushelId, ObjectName.index b⟩` under a grant scoped
 to bushel `b`'s instances is refused unconditionally, even if `c.target` was spoofed to match the
 grant's scope. -/
 theorem tooth_tab_grant_cannot_upgrade_class_selfBound (T : FloorTheory) (c : AuthCtx)
@@ -664,13 +671,13 @@ theorem tooth_tab_grant_cannot_upgrade_class_selfBound (T : FloorTheory) (c : Au
     (hs : c.grant.scope = .bushel b ∨ ∃ i, c.grant.scope = .object b i) (hb : b ≠ metaBushelId)
     (hc : c.caller ≠ s.upgradePolicy.controller)
     (hp : o.permissionless s.upgradePolicy = false) :
-    (MetaBushel T).stepOn ⟨metaBushelId, b⟩ c g s o = none := by
-  by_cases ht : c.target = ⟨metaBushelId, b⟩
-  · rw [(MetaBushel T).stepOn_eq_step?_of_eq ⟨metaBushelId, b⟩ c g s o ht]
+    (MetaBushel T).stepOn ⟨metaBushelId, ObjectName.index b⟩ c g s o = none := by
+  by_cases ht : c.target = ⟨metaBushelId, ObjectName.index b⟩
+  · rw [(MetaBushel T).stepOn_eq_step?_of_eq ⟨metaBushelId, ObjectName.index b⟩ c g s o ht]
     show (metaStep T c s o).toOption = none
     rw [tooth_tab_grant_cannot_upgrade_class T c s o b hs hb (by rw [ht]) hc hp]
     rfl
-  · exact (MetaBushel T).stepOn_refuses_spoofed_target ⟨metaBushelId, b⟩ c g s o ht
+  · exact (MetaBushel T).stepOn_refuses_spoofed_target ⟨metaBushelId, ObjectName.index b⟩ c g s o ht
 
 /-- **An accepted upgrade refines the floor.** -/
 theorem upgrade_accepted_refines_floor (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
@@ -1554,7 +1561,7 @@ theorem two_phase_moves_commitment (w : AnchorWorld) (hi : MigInv w) (src to : O
   exact ⟨_, _, _, hfreeze, hfin, hact, hlive₂, fun d c' hd => migInv_one_live hi₂ hd hlive₂⟩
 
 /-- **Per-cell anchor record (`CellAnchorRecord`)**: mutable ordering domain, migration epoch,
-and anchor phase live strictly on an individual cell `CellId = (BushelId, InstanceId)`, NEVER on
+and anchor phase live strictly on an individual cell `CellId = (BushelId, ObjectName)`, NEVER on
 class-level `MetaState`. -/
 structure CellAnchorRecord where
   cellId : CellId
@@ -1563,7 +1570,7 @@ structure CellAnchorRecord where
   phase : AnchorPhase
   deriving DecidableEq
 
-/-- Multi-cell anchor map assigning each individual cell `CellId = (BushelId, InstanceId)` its
+/-- Multi-cell anchor map assigning each individual cell `CellId = (BushelId, ObjectName)` its
 own independent `AnchorWorld`. -/
 abbrev MultiCellAnchorWorld := CellId → AnchorWorld
 
@@ -1615,7 +1622,7 @@ theorem multiCellMigStep_preserves_inv (W W' : MultiCellAnchorWorld) (cell : Cel
 Freezing cell `(b, i)` on `src` NEVER freezes or modifies sibling cell `(b, j)` (`j ≠ i`) of the
 exact same class `b` (or any cell of any other class). -/
 theorem multiCell_freeze_preserves_siblings (W W' : MultiCellAnchorWorld)
-    (b : BushelId) (i j : InstanceId) (hne : j ≠ i) (src to : OrderingDomain)
+    (b : BushelId) (i j : ObjectName) (hne : j ≠ i) (src to : OrderingDomain)
     (h : multiCellMigStep W (b, i) (.freezeOnSource src to) = some W') :
     W' (b, j) = W (b, j) := by
   unfold multiCellMigStep at h
@@ -1659,21 +1666,21 @@ SAME class `b` remains live and accepts its transition on `src` without blocking
 #tooth tooth_freezing_one_cell_does_not_freeze_sibling_or_class :
     ∀ (b : BushelId) (src to : OrderingDomain) (c₁ c₂ c₂' : Digest50),
       let W₀ : MultiCellAnchorWorld := fun cell =>
-        if cell = (b, 1#64) then genesisWorld src c₁ else genesisWorld src c₂
+        if cell = (b, 1#400) then genesisWorld src c₁ else genesisWorld src c₂
       ∃ W₁,
-        multiCellMigStep W₀ (b, 1#64) (.freezeOnSource src to) = some W₁ ∧
-        multiCellMigStep W₁ (b, 1#64) (.transition src c₁ c₂') = none ∧
-        (multiCellMigStep W₁ (b, 2#64) (.transition src c₂ c₂')).isSome = true := by
+        multiCellMigStep W₀ (b, 1#400) (.freezeOnSource src to) = some W₁ ∧
+        multiCellMigStep W₁ (b, 1#400) (.transition src c₁ c₂') = none ∧
+        (multiCellMigStep W₁ (b, 2#400) (.transition src c₂ c₂')).isSome = true := by
   intro b src to c₁ c₂ c₂' W₀
-  have hfr : migStep (W₀ (b, 1#64)) (.freezeOnSource src to) =
-      some ((W₀ (b, 1#64)).set src ⟨0, .frozen c₁ to⟩) := by
+  have hfr : migStep (W₀ (b, 1#400)) (.freezeOnSource src to) =
+      some ((W₀ (b, 1#400)).set src ⟨0, .frozen c₁ to⟩) := by
     simp [migStep, W₀, genesisWorld]
-  let W₁ := W₀.setCell (b, 1#64) ((W₀ (b, 1#64)).set src ⟨0, .frozen c₁ to⟩)
+  let W₁ := W₀.setCell (b, 1#400) ((W₀ (b, 1#400)).set src ⟨0, .frozen c₁ to⟩)
   refine ⟨W₁, by simp [multiCellMigStep, hfr, W₁], ?_, ?_⟩
-  · have hph : (W₁ (b, 1#64) src).phase = .frozen c₁ to := by simp [W₁]
-    simp [multiCellMigStep, frozen_source_refuses (W₁ (b, 1#64)) src to c₁ c₁ c₂' hph]
-  · have hne : ((b, 2#64) : CellId) ≠ (b, 1#64) := fun h => absurd (Prod.mk.inj h).2 (by decide)
-    have h2 : W₁ (b, 2#64) = genesisWorld src c₂ := by
+  · have hph : (W₁ (b, 1#400) src).phase = .frozen c₁ to := by simp [W₁]
+    simp [multiCellMigStep, frozen_source_refuses (W₁ (b, 1#400)) src to c₁ c₁ c₂' hph]
+  · have hne : ((b, 2#400) : CellId) ≠ (b, 1#400) := fun h => absurd (Prod.mk.inj h).2 (by decide)
+    have h2 : W₁ (b, 2#400) = genesisWorld src c₂ := by
       dsimp only [W₁]
       rw [MultiCellAnchorWorld.setCell_other W₀ _ hne]
       simp [W₀, hne]

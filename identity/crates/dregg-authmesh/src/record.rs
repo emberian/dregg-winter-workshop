@@ -28,7 +28,7 @@ use crate::keyring::Mldsa44Keyring;
 use crate::verify::{CallAuthority, ConsumedDischarges, PolicyGate, Presentation, Verifier};
 
 /// Wire magic and version of a [`GrantRecord`].
-pub const RECORD_MAGIC: &[u8; 8] = b"AMGRANT1";
+pub const RECORD_MAGIC: &[u8; 8] = b"AMGRANT2";
 /// Most links a record carries.
 pub const MAX_LINKS: usize = 8;
 /// Most caveats one grant of a record carries.
@@ -66,21 +66,6 @@ pub enum RecordError {
 impl From<AuthFailure> for RecordError {
     fn from(e: AuthFailure) -> Self {
         Self::Auth(e)
-    }
-}
-
-impl GrantScope {
-    /// Read the 17 bytes of [`GrantScope::bytes`]; `None` for any other bytes.
-    pub fn from_bytes(b: &[u8; 17]) -> Option<Self> {
-        let w = |r: core::ops::Range<usize>| u64::from_le_bytes(b[r].try_into().expect("eight bytes"));
-        let (bushel, instance) = (w(1..9), w(9..17));
-        let scope = match b[0] {
-            0 => GrantScope::Any,
-            1 => GrantScope::Bushel(bushel),
-            2 => GrantScope::Object(bushel, instance),
-            _ => return None,
-        };
-        (scope.bytes() == *b).then_some(scope)
     }
 }
 
@@ -181,7 +166,7 @@ impl GrantRecord {
     pub fn from_bytes(src: &[u8]) -> Result<Self, RecordError> {
         let mut r = Reader(src);
         if r.take(8)? != RECORD_MAGIC {
-            return Err(RecordError::Malformed("not an AMGRANT1 record"));
+            return Err(RecordError::Malformed("not an AMGRANT2 record"));
         }
         let n = r.take(1)?[0] as usize;
         if n == 0 || n > MAX_LINKS {
@@ -224,7 +209,7 @@ impl GrantRecord {
     }
 
     fn gate(root: PrincipalId, ctx: &AuthCtx, target: Target, required_ops_mask: u64) -> Result<(), RecordError> {
-        let gate = PolicyGate { root, scope: GrantScope::Object(target.0, target.1), required_ops_mask, max_era: u64::MAX };
+        let gate = PolicyGate { root, scope: GrantScope::on(target), required_ops_mask, max_era: u64::MAX };
         if !gate.admits(ctx, target) {
             return Err(RecordError::NotGranted);
         }
@@ -322,13 +307,14 @@ impl GrantRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::word::ObjectName;
 
     #[test]
     fn a_record_reads_back_as_written_and_refuses_other_bytes() {
         let grant = AuthGrant {
             root: 11,
             holder: 12,
-            scope: GrantScope::Object(5, 6),
+            scope: GrantScope::Object(5, ObjectName::from_bytes(&[6; 32]).expect("32 bytes")),
             ops_mask: 0b101,
             offset: 3,
             cap: 40,
@@ -348,5 +334,8 @@ mod tests {
         let mut scope = GrantScope::Bushel(5).bytes();
         scope[9] = 1;
         assert_eq!(GrantScope::from_bytes(&scope), None);
+        let mut tag = GrantScope::Any.bytes();
+        tag[0] = 3;
+        assert_eq!(GrantScope::from_bytes(&tag), None);
     }
 }

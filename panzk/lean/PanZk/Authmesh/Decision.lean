@@ -7,9 +7,11 @@ Every yes-or-no a verifier of an Authmesh grant makes on words is made here and 
 Rust has no copy of any of them. `PanZk.Authmesh.DecisionSound` proves that each export is the
 decision `PanZk.Bushel.Authmesh` states, for every input.
 
-A grant's scope travels as three words: tag `0` is every object, tag `1` the instances of bushel
-`b`, tag `2` instance `i` of bushel `b`. Any other tag is no scope: it covers nothing and narrows
-nothing.
+An object is a bushel word and a 50-byte name. A name travels as 7 words, little-endian: bytes
+`8k .. 8k + 8` in word `k`, the last word holding bytes 48 and 49 and zero above them. A grant's
+scope travels as a tag, a bushel word and a name: tag `0` is every object, tag `1` the instances
+of bushel `b`, tag `2` the object named `i` of bushel `b`. Any other tag is no scope: it covers
+nothing and narrows nothing.
 
 What is not here is iteration. A grant's caveats, a call's discharges and the hops of a chain
 are lists; the caller applies these decisions to their elements with `all`, `any` and set
@@ -21,17 +23,23 @@ This file imports nothing, so that the build needs only the toolchain.
 namespace PanZk.Authmesh.Decision
 set_option autoImplicit false
 
-/-- Whether the scope `(tag, b, i)` contains the object `(tb, ti)`. -/
-@[export dww_authmesh_covers]
-def covers64 (tag b i tb ti : UInt64) : Bool :=
-  tag == 0 || (tag == 1 && tb == b) || (tag == 2 && tb == b && ti == i)
+/-- Whether the names `a` and `b`, each as its 7 words, are one name. -/
+def nameEq64 (a0 a1 a2 a3 a4 a5 a6 b0 b1 b2 b3 b4 b5 b6 : UInt64) : Bool :=
+  a0 == b0 && a1 == b1 && a2 == b2 && a3 == b3 && a4 == b4 && a5 == b5 && a6 == b6
 
-/-- Whether the child scope contains no object the parent scope does not. -/
+/-- Whether the scope `(tag, b, i)` contains the object `(tb, t)`. -/
+@[export dww_authmesh_covers]
+def covers64 (tag b i0 i1 i2 i3 i4 i5 i6 tb t0 t1 t2 t3 t4 t5 t6 : UInt64) : Bool :=
+  tag == 0 || (tag == 1 && tb == b) ||
+    (tag == 2 && tb == b && nameEq64 t0 t1 t2 t3 t4 t5 t6 i0 i1 i2 i3 i4 i5 i6)
+
+/-- Whether the child scope `(ctag, cb, c)` contains no object the parent scope `(ptag, pb, p)`
+does not. -/
 @[export dww_authmesh_narrows]
-def narrows64 (ctag cb ci ptag pb pi : UInt64) : Bool :=
+def narrows64 (ctag cb c0 c1 c2 c3 c4 c5 c6 ptag pb p0 p1 p2 p3 p4 p5 p6 : UInt64) : Bool :=
   (ptag == 0 && (ctag == 0 || ctag == 1 || ctag == 2)) ||
   (ptag == 1 && (ctag == 1 || ctag == 2) && cb == pb) ||
-  (ptag == 2 && ctag == 2 && cb == pb && ci == pi)
+  (ptag == 2 && ctag == 2 && cb == pb && nameEq64 c0 c1 c2 c3 c4 c5 c6 p0 p1 p2 p3 p4 p5 p6)
 
 /-- Whether operation `bit` is in the mask. No word has a bit 64. -/
 @[export dww_authmesh_permits]
@@ -50,19 +58,21 @@ def sliceFits64 (offset cap : UInt64) : Bool := decide (cap ≤ 1844674407370955
 sub-mask, both slices within a word and the child's inside the parent's, no later expiry. The
 remaining clause, that the child keeps every caveat of the parent, is a list inclusion. -/
 @[export dww_authmesh_attenuates]
-def attenuates64 (croot ctag cb ci cmask coff ccap cexp
-    proot ptag pb pi pmask poff pcap pexp : UInt64) : Bool :=
-  croot == proot && narrows64 ctag cb ci ptag pb pi && (cmask &&& pmask) == cmask &&
+def attenuates64 (croot ctag cb c0 c1 c2 c3 c4 c5 c6 cmask coff ccap cexp
+    proot ptag pb p0 p1 p2 p3 p4 p5 p6 pmask poff pcap pexp : UInt64) : Bool :=
+  croot == proot && narrows64 ctag cb c0 c1 c2 c3 c4 c5 c6 ptag pb p0 p1 p2 p3 p4 p5 p6 &&
+  (cmask &&& pmask) == cmask &&
   sliceFits64 coff ccap && sliceFits64 poff pcap &&
   decide (poff ≤ coff) && decide (coff + ccap ≤ poff + pcap) && decide (cexp ≤ pexp)
 
-/-- Whether a discharge `(dver, dcav, dsubj)` scoped to `(dtag, db, di)` answers the caveat
-`(cver, ccav)` for `holder` on the object `(tb, ti)`. `bind` says how the token is bound to a
+/-- Whether a discharge `(dver, dcav, dsubj)` scoped to `(dtag, db, d)` answers the caveat
+`(cver, ccav)` for `holder` on the object `(tb, t)`. `bind` says how the token is bound to a
 call: `0` not at all, `1` to the call being decided, anything else to another call. -/
 @[export dww_authmesh_discharges]
-def discharges64 (dver dcav dsubj dtag db di cver ccav holder tb ti : UInt64) (bind : UInt8) :
-    Bool :=
-  dver == cver && dcav == ccav && dsubj == holder && covers64 dtag db di tb ti &&
+def discharges64 (dver dcav dsubj dtag db d0 d1 d2 d3 d4 d5 d6 cver ccav holder
+    tb t0 t1 t2 t3 t4 t5 t6 : UInt64) (bind : UInt8) : Bool :=
+  dver == cver && dcav == ccav && dsubj == holder &&
+  covers64 dtag db d0 d1 d2 d3 d4 d5 d6 tb t0 t1 t2 t3 t4 t5 t6 &&
   (bind == 0 || bind == 1)
 
 /-- The principal operation `bit` is done for. `applies` says the caller's grant covers the
@@ -79,21 +89,24 @@ def actsFor64 (caller root mask bit : UInt64) (applies amp : Bool)
         permits64 compMask unsealer && applies && compApplies) then root
   else caller
 
-/-- `actsFor64` for a context on the object `(ctb, cti)` asked about the object `(tb, ti)`: a
+/-- `actsFor64` for a context on the object `(ctb, c)` asked about the object `(tb, t)`: a
 context on another object confers nothing on this one, and the answer is `caller`. -/
 @[export dww_authmesh_acts_for_self]
-def actsForSelf64 (ctb cti tb ti caller root mask bit : UInt64) (applies amp : Bool)
-    (ruleRoot sealer unsealer yields compRoot compMask : UInt64) (compApplies : Bool) : UInt64 :=
-  if ctb == tb && cti == ti then
+def actsForSelf64 (ctb c0 c1 c2 c3 c4 c5 c6 tb t0 t1 t2 t3 t4 t5 t6 caller root mask bit : UInt64)
+    (applies amp : Bool) (ruleRoot sealer unsealer yields compRoot compMask : UInt64)
+    (compApplies : Bool) : UInt64 :=
+  if ctb == tb && nameEq64 c0 c1 c2 c3 c4 c5 c6 t0 t1 t2 t3 t4 t5 t6 then
     actsFor64 caller root mask bit applies amp ruleRoot sealer unsealer yields compRoot compMask
       compApplies
   else caller
 
-/-- The frame of a policy gate: the context is on the requested object `(tb, ti)`, the gate's
-scope `(gtag, gb, gi)` contains it, and the context was verified no later than `maxEra`. -/
+/-- The frame of a policy gate: the context is on the requested object `(tb, t)`, the gate's
+scope `(gtag, gb, g)` contains it, and the context was verified no later than `maxEra`. -/
 @[export dww_authmesh_gate_frame]
-def gateFrame64 (gtag gb gi tb ti ctb cti era maxEra : UInt64) : Bool :=
-  ctb == tb && cti == ti && covers64 gtag gb gi tb ti && decide (era ≤ maxEra)
+def gateFrame64 (gtag gb g0 g1 g2 g3 g4 g5 g6 tb t0 t1 t2 t3 t4 t5 t6
+    ctb c0 c1 c2 c3 c4 c5 c6 era maxEra : UInt64) : Bool :=
+  ctb == tb && nameEq64 c0 c1 c2 c3 c4 c5 c6 t0 t1 t2 t3 t4 t5 t6 &&
+  covers64 gtag gb g0 g1 g2 g3 g4 g5 g6 tb t0 t1 t2 t3 t4 t5 t6 && decide (era ≤ maxEra)
 
 /-- Whether a policy gate whose required-operations mask is `mask` requires an operation, which
 is what a consumer asks before it pins the gate. -/
@@ -113,22 +126,25 @@ which `spent` units are used. -/
 def chargeFits64 (cap spent amount : UInt64) : Bool :=
   decide (spent ≤ cap) && decide (amount ≤ cap - spent)
 
-/-- Whether a grant admits a charge of `amount` units on the object `(tb, ti)` for operation
+/-- Whether a grant admits a charge of `amount` units on the object `(tb, t)` for operation
 `bit` at `era`: it is good until `expiry` and still good at `era`, its scope `(tag, b, i)`
 contains the object, its mask has the bit, and the charge fits its slice length `cap` of which
 `spent` units are used. This is the whole word decision of a spend under one grant, so that a
 verifier with no allocator (an on-chain program) asks it in one call. -/
 @[export dww_authmesh_spend_admits]
-def spendAdmits64 (era expiry tag b i tb ti mask bit cap spent amount : UInt64) : Bool :=
-  live64 era expiry && covers64 tag b i tb ti && permits64 mask bit && chargeFits64 cap spent amount
+def spendAdmits64 (era expiry tag b i0 i1 i2 i3 i4 i5 i6 tb t0 t1 t2 t3 t4 t5 t6
+    mask bit cap spent amount : UInt64) : Bool :=
+  live64 era expiry && covers64 tag b i0 i1 i2 i3 i4 i5 i6 tb t0 t1 t2 t3 t4 t5 t6 &&
+  permits64 mask bit && chargeFits64 cap spent amount
 
 /-- Which clause of `spendAdmits64` a charge fails first, so that a refusal names it: `0` admits;
 otherwise `1` the grant expired before `era`, `2` its scope does not contain the object, `3` its
 mask lacks the bit, `4` the charge does not fit what is left of the slice. -/
 @[export dww_authmesh_spend_clause]
-def spendClause64 (era expiry tag b i tb ti mask bit cap spent amount : UInt64) : UInt8 :=
+def spendClause64 (era expiry tag b i0 i1 i2 i3 i4 i5 i6 tb t0 t1 t2 t3 t4 t5 t6
+    mask bit cap spent amount : UInt64) : UInt8 :=
   if !live64 era expiry then 1
-  else if !covers64 tag b i tb ti then 2
+  else if !covers64 tag b i0 i1 i2 i3 i4 i5 i6 tb t0 t1 t2 t3 t4 t5 t6 then 2
   else if !permits64 mask bit then 3
   else if !chargeFits64 cap spent amount then 4
   else 0
@@ -153,13 +169,14 @@ def delegateSlot64 (attenuates : Bool) (capHolder actor childHolder viaRoot dstS
 
 /-- An invocation through a slot of a capability table (`CapSys.invokeViaSlot`): the grant in the
 slot has holder `holder`, mask `mask` and scope `(tag, b, i)`; `actor` invokes operation `bit` on
-the object `(tb, ti)`. `0` admits; otherwise `1` the grant is not the actor's, `2` the mask lacks
+the object `(tb, t)`. `0` admits; otherwise `1` the grant is not the actor's, `2` the mask lacks
 the bit, `3` the scope does not contain the object. -/
 @[export dww_authmesh_invoke_slot]
-def invokeSlot64 (holder actor mask bit tag b i tb ti : UInt64) : UInt8 :=
+def invokeSlot64 (holder actor mask bit tag b i0 i1 i2 i3 i4 i5 i6
+    tb t0 t1 t2 t3 t4 t5 t6 : UInt64) : UInt8 :=
   if holder != actor then 1
   else if !permits64 mask bit then 2
-  else if !covers64 tag b i tb ti then 3
+  else if !covers64 tag b i0 i1 i2 i3 i4 i5 i6 tb t0 t1 t2 t3 t4 t5 t6 then 3
   else 0
 
 /-! ## The meter -/

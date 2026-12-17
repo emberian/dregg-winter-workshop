@@ -53,7 +53,7 @@ mod prelude {
 }
 
 pub mod word;
-pub use word::{BushelId, GrantScope, InstanceId, Meter, PrincipalId, SlotRefusal, Target};
+pub use word::{BushelId, GrantScope, Meter, OBJECT_NAME_LEN, ObjectName, PrincipalId, SCOPE_BYTES, SlotRefusal, Target};
 
 #[cfg(feature = "alloc")]
 mod ctx;

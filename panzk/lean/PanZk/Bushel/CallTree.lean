@@ -76,7 +76,7 @@ structure Checks (K P : Type) where
 variable {K P : Type} (c : Checks K P) (caps : CapSys) (spent : Nat)
 
 private def principal (a : Nat) : PrincipalId := BitVec.ofNat 64 a
-private def target (t : Nat × Nat) : Target := ⟨BitVec.ofNat 64 t.1, BitVec.ofNat 64 t.2⟩
+private def target (t : Nat × Nat) : Target := ⟨BitVec.ofNat 64 t.1, ObjectName.index (BitVec.ofNat 64 t.2)⟩
 
 /-- Reject out-of-range indices before projecting the Nat model onto
 the native identifiers. A positive debit bounded by the remaining

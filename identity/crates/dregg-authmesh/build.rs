@@ -11,51 +11,69 @@ use std::{
 /// Each export with the C prototype the Rust declares. The C compiler
 /// compares these with the prototypes Lean wrote.
 const EXPORTS: [(&str, &str); 17] = [
-    ("dww_authmesh_covers", "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+    (
+        "dww_authmesh_covers",
+        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t)",
+    ),
     (
         "dww_authmesh_narrows",
-        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
+        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t)",
     ),
     ("dww_authmesh_permits", "uint8_t %(uint64_t,uint64_t)"),
     ("dww_authmesh_live", "uint8_t %(uint64_t,uint64_t)"),
     ("dww_authmesh_slice_fits", "uint8_t %(uint64_t,uint64_t)"),
     (
         "dww_authmesh_attenuates",
-        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
-         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
+        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
     ),
     (
         "dww_authmesh_discharges",
-        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
-         uint64_t,uint64_t,uint64_t,uint8_t)",
+        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint8_t)",
     ),
     (
         "dww_authmesh_acts_for",
-        "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint8_t,uint8_t,uint64_t,uint64_t,\
-         uint64_t,uint64_t,uint64_t,uint64_t,uint8_t)",
+        "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint8_t,uint8_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint8_t)",
     ),
     (
         "dww_authmesh_acts_for_self",
-        "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
-         uint8_t,uint8_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint8_t)",
+        "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint8_t,uint8_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint8_t)",
     ),
     (
         "dww_authmesh_gate_frame",
-        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
-         uint64_t)",
+        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t)",
     ),
     ("dww_authmesh_gate_requires_ops", "uint8_t %(uint64_t)"),
     ("dww_authmesh_debit", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
     ("dww_authmesh_charge_fits", "uint8_t %(uint64_t,uint64_t,uint64_t)"),
     (
         "dww_authmesh_spend_admits",
-        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
-         uint64_t,uint64_t,uint64_t,uint64_t)",
+        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t)",
     ),
     (
         "dww_authmesh_spend_clause",
-        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
-         uint64_t,uint64_t,uint64_t,uint64_t)",
+        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t)",
     ),
     (
         "dww_authmesh_delegate_slot",
@@ -63,8 +81,9 @@ const EXPORTS: [(&str, &str); 17] = [
     ),
     (
         "dww_authmesh_invoke_slot",
-        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
-         uint64_t)",
+        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
     ),
 ];
 

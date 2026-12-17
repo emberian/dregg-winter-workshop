@@ -120,7 +120,7 @@ impl<P, X> Presentation<'_, P, X> {
     pub fn message(&self) -> Digest50 {
         digest50(
             b"authmesh.presentation.v1",
-            &[&words_bytes(&[self.caller, self.root, self.target.0, self.target.1]), &self.authority.bytes(), &self.evidence.bytes(), &self.action],
+            &[&words_bytes(&[self.caller, self.root]), &self.target.bytes(), &self.authority.bytes(), &self.evidence.bytes(), &self.action],
         )
     }
 }
