@@ -45,7 +45,8 @@ bank states under that header. Nothing in the statement names a witness word or 
 * `accepted_bank`, `committed_bank`: the same from what a node holds: a registry over shapes, an
   accepted claim, and either the proof system's statement for the claim's proof or, when the node
   knows the block's key only by its digest, the claim's verification and one opening of that
-  digest (`SlabKey.committed_accepts`).
+  digest (`SlabKey.committed_accepts`). `committed_banks` is the receiver of a whole chain, every
+  bank under its own block's key.
 
 What is proved is refinement of the *statement* in both directions, and of the *key* in one: a
 proof under `bankKey s` establishes the fold's statement. That every bank the fold accepts has a
@@ -324,6 +325,43 @@ theorem committed_bank {R : SlabKey.Rels} (hR : ArxRels R) {Hk : SlabKey.Key →
     Bad ∨ BankInv (parentHash cl.pubIo) (childHash cl.pubIo) 1 :=
   (SlabKey.committed_accepts sound binding hreg hacc hcheck hopen).imp id bank_fold
 
+/-- **A chain of banks, each under the key of its own block known by digest.** The receiver of
+`first :: rest` looks each claim's shape and key digest up in the registry, verifies each proof
+with the key's wiring value opened from the digest, and compares 32 bytes per seam. It concludes
+the fold's statement of the whole chain, or a SHA-256 collision, or the failure event. Who
+discharges the hypotheses: as in `committed_bank`, for every claim; `hs` the seam comparisons. -/
+theorem committed_banks {R : SlabKey.Rels} (hR : ArxRels R) {Hk : SlabKey.Key → Digest50}
+    {Proof Pt Val Opening : Type} {Bad : Prop}
+    {wiring : SlabKey.Key → Pt → Val} {point : List Word → Proof → Pt}
+    {check : List Word → Proof → Val → Prop} {opened : Digest50 → Pt → Val → Opening → Prop}
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    (binding : ∀ k x v o, opened (Hk k) x v o → Bad ∨ wiring k x = v)
+    {reg : SlabKey.Registry Shape} (hreg : SlabKey.Registry.Admits (bankCanon R hR) Hk reg)
+    (first : SlabKey.Claim Shape) (rest : List (SlabKey.Claim Shape))
+    (hacc : ∀ cl ∈ first :: rest, reg.accepts cl = true)
+    (hver : ∀ cl ∈ first :: rest, ∃ (π : Proof) (v : Val) (o : Opening),
+      check cl.pubIo π v ∧ opened cl.key (point cl.pubIo π) v o)
+    (hs : Seams (first.pubIo :: rest.map (·.pubIo))) :
+    Bad ∨ Collision ∨ BankInv (parentHash first.pubIo)
+      (lastHashOf first.pubIo (rest.map (·.pubIo))) (rest.length + 1) := by
+  by_cases bad : Bad
+  · exact .inl bad
+  · have each : ∀ q ∈ first.pubIo :: rest.map (·.pubIo), ∃ n, Bank n q := by
+      intro q hq
+      have : ∃ cl ∈ first :: rest, cl.pubIo = q := by
+        rcases List.mem_cons.1 hq with rfl | hq
+        · exact ⟨first, List.mem_cons_self, rfl⟩
+        · obtain ⟨cl, hcl, rfl⟩ := List.mem_map.1 hq
+          exact ⟨cl, List.mem_cons_of_mem _ hcl, rfl⟩
+      obtain ⟨cl, hcl, rfl⟩ := this
+      obtain ⟨π, v, o, hc, ho⟩ := hver cl hcl
+      rcases SlabKey.committed_accepts sound binding hreg (hacc cl hcl) hc ho with b | h
+      · exact absurd b bad
+      · exact ⟨_, h⟩
+    rcases banks_fold first.pubIo (rest.map (·.pubIo)) each hs with inv | col
+    · exact .inr (.inr (by simpa using inv))
+    · exact .inr (.inl col)
+
 /-! ## The converse: the fold's statement of one bank is a flat statement
 
 The public words of the flat circuit can hold any two 32-byte bank hashes, any signature count
@@ -425,6 +463,7 @@ theorem bank_iff_fold (h0 h : Bytes) :
     BankInv h0 h 1 ↔ ∃ (n : Nat) (p : List Word), Bank n p ∧ parentHash p = h0 ∧ childHash p = h :=
   ⟨fold_bank, fun ⟨_, _, hb, e0, e1⟩ => e0 ▸ e1 ▸ bank_fold hb⟩
 
-#assert_std_axioms bankCanon bank_fold banks_fold accepted_bank committed_bank fold_bank bank_iff_fold
+#assert_std_axioms bankCanon bank_fold banks_fold accepted_bank committed_bank committed_banks fold_bank
+  bank_iff_fold
 
 end Dreggference.Finality.SolanaBankKey
