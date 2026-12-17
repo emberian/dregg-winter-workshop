@@ -90,6 +90,14 @@ fn payment_shards_join_into_one_receipt() {
         tree.free_hash_instances(),
         tree.free_table_bits()
     );
+    // The table every key is proved over and each key's Keccak rows.
+    eprintln!("table segments {:?}", tree.segments());
+    for (name, kind) in [("leaf", 0), ("step", 1), ("join", 2)] {
+        eprintln!(
+            "{name} key Keccak rows [all, paths, transcript, program] {:?}",
+            tree.hash_rows(kind).unwrap()
+        );
+    }
     let join_program = tree.join_program().unwrap();
     let t = Instant::now();
     let leaf = Node {
@@ -152,14 +160,22 @@ fn payment_shards_join_into_one_receipt() {
     // A receiver that holds the two descriptors and the first book.
     let receiver = register(FIRST);
     assert_eq!((receiver.key_digests(), receiver.join_key_digest()), digests);
-    let t = Instant::now();
-    for node in [&leaf, &a, &b, &ab, &paid, &root] {
+    let named = [
+        ("leaf", &leaf),
+        ("step", &a),
+        ("step", &b),
+        ("join", &ab),
+        ("step", &paid),
+        ("join", &root),
+    ];
+    for (name, node) in named {
+        let t = Instant::now();
         let accepted = receiver.verify(node.count, &node.receipt).unwrap();
+        eprintln!("{name} verified in {:?}", t.elapsed());
         assert_eq!(accepted.state, node.book);
         assert_eq!(accepted.digest, node.digest);
         assert!(accepted.outputs.is_empty());
     }
-    eprintln!("mean verification {:?}", t.elapsed() / 6);
     // The words the latest node publishes: a Step's four calls, nothing
     // for a Join or a leaf beyond the zeros of a leaf's statement.
     assert_eq!(receiver.verify(paid.count, &paid.receipt).unwrap().public, ops(2, 0));
