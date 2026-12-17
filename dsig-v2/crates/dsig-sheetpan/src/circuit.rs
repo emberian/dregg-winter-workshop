@@ -42,13 +42,14 @@ use crate::circuit_vm::try_compile_parent_verifier_vm;
 use crate::{circuit_layout::build_fixed_coprocessors, circuit_vm::compile_parent_verifier_vm};
 use crate::fft_gkr::{eval_additive_fft_layers, write_planar_cw};
 use crate::gadgets::{
-    emit_sumcheck_deg2_lagrange_rows, emit_sumcheck_deg2_rows, emit_sumcheck_deg3_monomial_rows,
-    emit_sumcheck_deg3_rows, emit_sumcheck_deg4_monomial_rows, emit_sumcheck_gruen_rows, extract_ring_frob_factors,
+    emit_sumcheck_deg2_lagrange_rows, emit_sumcheck_deg3_monomial_rows,
+    emit_sumcheck_deg3_rows, emit_sumcheck_gruen_rows, extract_ring_frob_factors,
     fill_sumcheck_deg2, fill_sumcheck_deg2_boundary, fill_sumcheck_deg2_lagrange,
     fill_sumcheck_deg2_lagrange_boundary, fill_sumcheck_deg3, fill_sumcheck_deg3_boundary,
     fill_sumcheck_deg3_monomial, fill_sumcheck_deg3_monomial_boundary, fill_sumcheck_deg4_monomial,
     fill_sumcheck_deg4_monomial_boundary, fill_sumcheck_gruen, fill_sumcheck_gruen_boundary, subspace_g0_invs,
 };
+use crate::lean_piece;
 use crate::keccak_gkr::{KECCAK_GKR_LAYERS, KECCAK_RC_BITS, KeccakGkrLayout, KeccakLayerWitness};
 use crate::ring_frob_gkr::{RF_I_VARS, RF_WORD_VARS};
 use crate::receipt_step::{
@@ -458,7 +459,8 @@ impl StepVk {
         let word_regions = build_word_regions(&segs, &kp, &subs, const_words_len, pw_lanes, hashes.len() * application_lanes);
 
         // 4. Build ALL 10 `RowBinExtRegion`s (`fold0`, `alg_main`, `alg_aux`, `keccak_gkr` KA/KB, `keccak_gkr_vm`, `canopy_vm`, `alg_vm1..3`).
-        let binext_regions = build_binext_regions(&segs, &slots, &gadgets, &geom, &subs, &g0_invs);
+        let binext_regions = build_binext_regions(&segs, &slots, &gadgets, &geom, &subs, &g0_invs)
+            .map_err(StepError::Prover)?;
 
         // 5. Build ALL `LinkRangeRule`s and `LinkTripleRule`s (squeezed words handled by `SqueezeCheckSpec`!).
         let (link_ranges, link_triples) =
@@ -1384,7 +1386,7 @@ fn build_binext_regions(
     geom: &EvalVmGeometry,
     subs: &Subspaces,
     g0_invs: &[GF2_64],
-) -> Vec<RowBinExtRegion> {
+) -> Result<Vec<RowBinExtRegion>, String> {
     let sc = &slots.sc;
 
     // 0. `fold0` (`lane_vars = 12`, `slot_vars = 3`, `packed_gf64 = 0b11`).
@@ -1401,17 +1403,17 @@ fn build_binext_regions(
     gadgets.layer1.emit_rows(&mut r_main, subs, g0_invs);
 
     // Collapse ALL 46 parent sumcheck chains into 5 contiguous single-block emissions (`17` rows total)!
-    emit_sumcheck_deg2_rows(&mut r_main, sc.deg2_start, sc.deg2_end - 1 - sc.deg2_start);
+    lean_piece::deg2_chain(&mut r_main, sc.deg2_start, sc.deg2_end - 1 - sc.deg2_start)?;
     emit_sumcheck_deg2_lagrange_rows(&mut r_main, sc.deg2_lag_start, sc.deg2_lag_end - 1 - sc.deg2_lag_start);
     emit_sumcheck_gruen_rows(&mut r_main, sc.gruen_start, sc.gruen_end - 1 - sc.gruen_start);
     emit_sumcheck_deg3_monomial_rows(&mut r_main, sc.deg3m_start, sc.deg3m_end - 1 - sc.deg3m_start);
     emit_sumcheck_deg3_rows(&mut r_main, sc.deg3_start, sc.deg3_end - 1 - sc.deg3_start);
-    emit_sumcheck_deg4_monomial_rows(
+    lean_piece::deg4_chain(
         &mut r_main,
         sc.deg4_start,
         sc.deg4_end - 1 - sc.deg4_start,
         slots.r4fft_t3_slot7_base,
-    );
+    )?;
 
     // Pin limbs `1..5 == 0` on `nz_bit` AND on all `17` `parent_stmt_ext` `GF2_64`-embedded slots!
     r_main.push_lin(
@@ -1481,7 +1483,7 @@ fn build_binext_regions(
     geom.emit_rows_for_region(&mut r_vm3);
     assert!(r_vm3.rows.len() <= 16, "alg_vm3 rows: {}", r_vm3.rows.len());
 
-    vec![r_fold0, r_main, r_aux, r_ka, r_kb, r_kg_vm, r_can_vm, r_vm1, r_vm2, r_vm3]
+    Ok(vec![r_fold0, r_main, r_aux, r_ka, r_kb, r_kg_vm, r_can_vm, r_vm1, r_vm2, r_vm3])
 }
 
 fn link_receipt_chain(lr: &mut Vec<LinkRangeRule>, segs: &StepSegs, kp: &KeccakPlan, k_out_base: usize) {
@@ -3542,7 +3544,7 @@ mod tests {
         let subs = Subspaces::coset(STEP_D0, STEP_WORD_VARS + 1);
         let g0_invs = subspace_g0_invs(STEP_D0, STEP_WORD_VARS + 1);
         let word_regions = build_word_regions(&segs, &kp, &subs, const_words_len, pw_lanes, 0);
-        let binext_regions = build_binext_regions(&segs, &slots, &gadgets, &geom, &subs, &g0_invs);
+        let binext_regions = build_binext_regions(&segs, &slots, &gadgets, &geom, &subs, &g0_invs).unwrap();
         let (link_ranges, link_triples) = build_links(&segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words, None);
         let spec = UnifiedStepSpec {
             word_regions,

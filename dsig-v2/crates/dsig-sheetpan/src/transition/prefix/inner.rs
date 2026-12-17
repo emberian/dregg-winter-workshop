@@ -1,7 +1,8 @@
 //! SDW1 binary inner equation, from the two outer reductions to the
 //! opening claim. The caller links the inputs and outputs described by
 //! [Ports] and checks the common absorb and squeeze tapes.
-use crate::gadgets::{emit_sumcheck_deg2_rows, fill_sumcheck_deg2};
+use crate::gadgets::fill_sumcheck_deg2;
+use crate::lean_piece::deg2_chain;
 use crate::structured::{RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T};
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
 use crate::unified::{UnifiedStepProof, UnifiedStepSpec};
@@ -208,7 +209,7 @@ pub fn compile_into(
     reg.push_lin(0, 1, target.xor_with(&at(0)));
     reg.push_mul(0, 1, weight, at(VALUE), at(N * 64));
     let mut chain = Region::new(seg, 6, 3);
-    emit_sumcheck_deg2_rows(&mut chain, 0, N);
+    deg2_chain(&mut chain, 0, N)?;
     let messages: [_; N] = std::array::from_fn(|i| [get(w, i * 64 + 8), get(w, i * 64 + 16)]);
     let rho: [_; N] = std::array::from_fn(|i| get(w, i * 64 + POINT));
     fill_sumcheck_deg2(w, 0, init, &messages, &rho);

@@ -10,10 +10,10 @@ use crate::circuit_layout::{
 };
 use crate::circuit_vm::pin_slot;
 use crate::gadgets::{
-    SumcheckHighDegLayout, emit_sumcheck_deg2_rows, emit_sumcheck_deg3_rows,
-    emit_sumcheck_deg4_monomial_rows, fill_sumcheck_deg2, fill_sumcheck_deg3,
+    SumcheckHighDegLayout, emit_sumcheck_deg3_rows, fill_sumcheck_deg2, fill_sumcheck_deg3,
     fill_sumcheck_deg4_monomial,
 };
+use crate::lean_piece::{deg2_chain, deg4_chain};
 use crate::structured::{
     LinkRangeRule, RowBinExtLin as Lin, RowBinExtRegion as Region, RowBinExtTerm as Term,
 };
@@ -149,7 +149,7 @@ pub fn record(
     for (slot, value) in draws.into_inner().1 {
         put(am, slot, value);
     }
-    fill_chains(am, slots, proof, &trace, &mut region);
+    fill_chains(am, slots, proof, &trace, &mut region)?;
     link(spec, main, PRODUCT.claim_loc(0), slots.bs_e_val, 1);
     link(
         spec,
@@ -196,7 +196,7 @@ fn fill_chains(
     proof: &UnifiedStepProof,
     trace: &UnifiedPrefixChallenges,
     region: &mut Region,
-) {
+) -> Result<(), String> {
     let sc = &slots.sc;
     // Presence, counts and message widths were checked by the shared recorder.
     let bs = proof.bshout.as_ref().unwrap();
@@ -214,7 +214,7 @@ fn fill_chains(
         (sc.bshout_k, bs.read, &bs.k_rounds, &trace.bs_r_k),
         (sc.rf_sc0, rf.w_eval, &rf.sc0_rounds, &trace.rf_r0),
     ] {
-        emit_sumcheck_deg2_rows(region, lane, rounds.len());
+        deg2_chain(region, lane, rounds.len())?;
         fill_sumcheck_deg2(am, lane, init, rounds, r);
     }
     for (lane, rounds, r) in [
@@ -242,7 +242,7 @@ fn fill_chains(
     for (i, layer) in fft.layers.iter().enumerate() {
         let start = sc.r4fft_layers[i];
         let scratch = slots.r4fft_t3_slot7_base + (start - sc.deg4_start);
-        emit_sumcheck_deg4_monomial_rows(region, start, layer.rounds.len(), scratch);
+        deg4_chain(region, start, layer.rounds.len(), scratch)?;
         fill_sumcheck_deg4_monomial(
             am,
             start,
@@ -257,6 +257,7 @@ fn fill_chains(
         let hi = c ^ (r * (c ^ d));
         value = lo ^ (s * (lo ^ hi));
     }
+    Ok(())
 }
 
 /// Fill the VM's inner challenge slots. The caller links these 28 slots
