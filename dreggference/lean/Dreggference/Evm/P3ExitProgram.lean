@@ -20,11 +20,12 @@ The ExitP counterpart of `P3S03Program`, over a table of 2^14 words.
   at most `125 |S|^62` of the `|S|^63` challenge tuples of the twenty-round
   prefix pass for a table that does not satisfy the graph.
 
-`Layout` is the fact about the concrete graph these proofs take as a
-hypothesis: the gate indices are distinct and below 2^14, and every gate
-reads table words below 2^14. `P3ExitGraph.fits` evaluates it on every build
-(distinctness by sorting the 13,924 indices); no proof term establishes it.
-`gates_shape` proves that it does not depend on the statement.
+`gates_fit` proves from the graph's structure that every gate index is below
+2^14 and every gate reads table words below 2^14, for every statement.
+`Layout` is the remaining fact about the concrete graph these proofs take as
+a hypothesis: the gate indices are distinct. `P3ExitGraph.fits` evaluates it
+on every build (by sorting the 13,924 indices); no proof term establishes
+it. `gates_shape` proves that it does not depend on the statement.
 -/
 namespace Dreggference.Evm.P3ExitProgram
 set_option autoImplicit false
@@ -81,35 +82,295 @@ theorem gates_shape (k k' : Nat → BitVec 64) : (gates k).map strip = (gates k'
   simp only [Function.comp_def]
   rw [e, e']
 
-/-! ## The layout fact -/
+/-! ## Every gate reads table words
+
+The bound half of the layout follows from the graph's structure: every lane
+of a Keccak state is a table word (`lane_fits`), every round row reads lanes
+of its state and the next (`roundRow_fits`), and every ordinary row reads
+lanes, path-level cells and the key, guardian and salt words
+(`ordinary_fits`). -/
 
 /-- Every word a side reads is one of the 2^14 table words. -/
 def SideFits (l : SlabLin) : Prop := ∀ x ∈ l.terms, x.1 < 16384
 def RowFits (r : SlabAndRow) : Prop := SideFits r.a ∧ SideFits r.b ∧ SideFits r.c
 
-/-- Distinct gate indices below 2^14, and every term reads a table word.
-`P3ExitGraph.fits` evaluates this for the emitted graph on every build. -/
-def Layout : Prop :=
-  ((gates emitted).map (·.1)).Nodup ∧ ∀ g ∈ gates emitted, g.1 < 16384 ∧ RowFits g.2
+theorem stateList_lt (i : Nat) : [508, 509, 506, 507, 510, 511].getD i 0 < 512 := by
+  rcases i with _ | _ | _ | _ | _ | _ | i <;> simp
+
+/-- Every lane of a Keccak state of the graph, the output states included,
+is a table word. -/
+theorem lane_fits {p r j : Nat} (hp : p < 24) (hr : r ≤ roundsOf p) (hj : j < 25) :
+    lane p r j < 16384 := by
+  have h1 : r ≤ 24 := by unfold roundsOf at hr; split at hr <;> omega
+  unfold lane state sparse
+  by_cases a : p < 16
+  · simp only [show p < 22 by omega, a, ite_true]
+    split <;> omega
+  by_cases b : p < 22
+  · simp only [b, a, ite_true, ite_false]
+    have := stateList_lt (p - 16)
+    have hR1 : 18 ≤ p → roundsOf p = 12 := fun h => by unfold roundsOf short; simp [h, b]
+    have hR2 : p < 18 → roundsOf p = 24 := fun h => by
+      unfold roundsOf short; simp [show ¬ 18 ≤ p by omega]
+    split
+    · omega
+    · rename_i hne
+      split <;> split <;> omega
+  · simp only [b, ite_false]
+    split <;> omega
+
+theorem bLin_lt (i : Nat) : ∀ t ∈ (Dsig.Compiler.SlabKeccak.bLin 0 i).terms, t.1 < 25 := by
+  intro t ht
+  have hl := Dsig.Compiler.SlabKeccak.piSrc_lt i
+  simp only [Dsig.Compiler.SlabKeccak.bLin, Dsig.Compiler.SlabKeccak.thetaLin, SlabLin.xor, SlabLin.shift,
+    Dsig.Compiler.SlabKeccak.colLin, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at ht
+  rcases ht with h | (h | h | h | h | h) | (h | h | h | h | h) <;> subst h <;> omega
+
+theorem bAt_fits {src : Nat → Nat} (h : ∀ x, x < 25 → src x < 16384) (i : Nat) : SideFits (bAt src i) := by
+  intro t ht
+  obtain ⟨t', ht', rfl⟩ := List.mem_map.1 ht
+  exact h _ (bLin_lt i t' ht')
+
+theorem roundRow_fits {p r j : Nat} (hp : p < 24) (hr : r < roundsOf p) (hj : j < 25) :
+    RowFits (roundRow p r j) := by
+  have hs : ∀ x, x < 25 → lane p r x < 16384 := fun x hx => lane_fits hp (Nat.le_of_lt hr) hx
+  refine ⟨bAt_fits hs _, bAt_fits hs _, ?_⟩
+  intro t ht
+  simp only [roundRow, SlabLin.xor, SlabLin.word, SlabLin.const, List.append_nil, List.mem_append,
+    List.mem_cons, List.not_mem_nil, or_false] at ht
+  rcases ht with rfl | ht
+  · exact lane_fits hp hr hj
+  · exact bAt_fits hs j t ht
+
+theorem fieldTerms_mem (j : Nat) : ∀ (p : Nat) (vars : List (List Nat)) (t : Nat × SlabShiftOp),
+    t ∈ fieldTerms j p vars → t.1 ∈ vars.flatten
+  | _, [], t, ht => by simp [fieldTerms] at ht
+  | p, m :: ms, t, ht => by
+    simp only [fieldTerms, List.mem_append] at ht
+    rw [List.flatten_cons, List.mem_append]
+    rcases ht with (h | h) | h
+    · split at h
+      · obtain ⟨x, hx, rfl⟩ := List.mem_map.1 h
+        exact Or.inl hx
+      · cases h
+    · split at h
+      · obtain ⟨x, hx, rfl⟩ := List.mem_map.1 h
+        exact Or.inl hx
+      · cases h
+    · exact Or.inr (fieldTerms_mem j (p + 8) ms t h)
+
+theorem frame_fits (pfx : List UInt8) (lits : List (BitVec 64)) (vars : List (List Nat)) (d : UInt8)
+    (h : ∀ x ∈ vars.flatten, x < 16384) (j : Nat) : SideFits (frame pfx lits vars d j) :=
+  fun t ht => h _ (fieldTerms_mem j _ vars t ht)
+
+theorem digest_fits {p : Nat} (hp : p < 24) : ∀ x ∈ (digest p).flatten, x < 16384 := by
+  intro x hx
+  simp only [digest, List.mem_flatten, List.mem_map, List.mem_range] at hx
+  obtain ⟨_, ⟨i, hi, rfl⟩, hx⟩ := hx
+  rw [List.mem_singleton] at hx
+  subst hx
+  exact lane_fits hp (Nat.le_refl _) (by omega)
+
+theorem words_fits {a n : Nat} (h : a + n ≤ 16384) : ∀ x ∈ (words a n).flatten, x < 16384 := by
+  intro x hx
+  simp only [words, List.mem_flatten, List.mem_map, List.mem_range] at hx
+  obtain ⟨_, ⟨i, hi, rfl⟩, hx⟩ := hx
+  rw [List.mem_singleton] at hx
+  omega
+
+theorem nil_fits (n : Nat) : ∀ x ∈ (List.replicate n ([] : List Nat)).flatten, x < 16384 := by
+  intro x hx
+  simp at hx
+
+theorem append_fits {a b : List (List Nat)} (ha : ∀ x ∈ a.flatten, x < 16384) (hb : ∀ x ∈ b.flatten, x < 16384) :
+    ∀ x ∈ (a ++ b).flatten, x < 16384 := by
+  intro x hx
+  rw [List.flatten_append, List.mem_append] at hx
+  exact hx.elim (ha x) (hb x)
+
+theorem cellAt_lt {l n : Nat} (hl : l < 16) (hn : n < 12) : cellAt l n < 16384 := by
+  unfold cellAt
+  omega
+
+theorem indexWord_fits : ∀ x ∈ [indexWord].flatten, x < 16384 := by
+  intro x hx
+  simp only [List.flatten_cons, List.flatten_nil, List.append_nil, indexWord, List.mem_flatMap,
+    List.mem_range, List.mem_cons, List.not_mem_nil, or_false] at hx
+  obtain ⟨l, hl, rfl | rfl⟩ := hx <;> exact cellAt_lt hl (by decide)
+
+theorem frames_fit (j : Nat) :
+    SideFits (pkFrame j) ∧ SideFits (ownerFrame j) ∧ SideFits (realNote j) ∧ SideFits (dummyNote j) ∧
+      SideFits (realNullifier j) ∧ SideFits (dummyNullifier j) := by
+  have hk := words_fits (a := keyAt) (n := 4) (by decide)
+  refine ⟨frame_fits _ _ _ _ hk j,
+    frame_fits _ _ _ _ (append_fits (digest_fits (by decide)) (words_fits (by decide))) j,
+    frame_fits _ _ _ _ (append_fits (append_fits (append_fits (nil_fits 6) (digest_fits (by decide)))
+      (nil_fits 4)) (words_fits (by decide))) j,
+    frame_fits _ _ _ _ (append_fits (append_fits (append_fits (nil_fits 6) (digest_fits (by decide)))
+      (nil_fits 4)) (words_fits (by decide))) j,
+    frame_fits _ _ _ _ (append_fits (append_fits (append_fits hk (digest_fits (by decide))) indexWord_fits)
+      (nil_fits 4)) j,
+    frame_fits _ _ _ _ (append_fits (append_fits hk (digest_fits (by decide))) (nil_fits 5)) j⟩
+
+theorem firstBlock_fits {f : Nat → SlabLin} (h : ∀ j, SideFits (f j)) (j : Nat) : SideFits (firstBlock f j) := by
+  unfold firstBlock
+  split
+  · exact h j
+  · intro t ht; cases ht
+
+theorem secondBlock_fits {p : Nat} (hp : p < 24) (hr : 24 ≤ roundsOf p) {f : Nat → SlabLin}
+    (h : ∀ j, SideFits (f j)) {j : Nat} (hj : j < 25) : SideFits (secondBlock p f j) := by
+  unfold secondBlock
+  split
+  · intro t ht
+    rcases List.mem_cons.1 ht with rfl | ht
+    · exact lane_fits hp hr hj
+    · exact h _ t ht
+  · intro t ht
+    rcases List.mem_cons.1 ht with rfl | ht
+    · exact lane_fits hp hr hj
+    · cases ht
+
+theorem const_fits (c : BitVec 64) : SideFits (SlabLin.const c) := fun t ht => by
+  simp [SlabLin.const] at ht
+
+theorem word_fits {x : Nat} (hx : x < 16384) : SideFits (SlabLin.word x) := fun t ht => by
+  simp only [SlabLin.word, List.mem_cons, List.not_mem_nil, or_false] at ht
+  subst ht
+  exact hx
+
+theorem eqRow_fits {x : Nat} (hx : x < 16384) {l : SlabLin} (hl : SideFits l) : RowFits (eqRow x l) :=
+  ⟨const_fits _, word_fits hx, hl⟩
+
+theorem absorb_fits (k : Nat → BitVec 64) {p : Nat} (hp : p < 24) {limb : Nat → SlabLin}
+    (hl : ∀ j, j < 25 → SideFits (limb j)) (slot : Nat → Option Nat) :
+    ∀ r ∈ absorb k p limb slot, RowFits r := by
+  intro r hr
+  obtain ⟨j, hj, rfl⟩ := List.mem_map.1 hr
+  have hj := List.mem_range.1 hj
+  have hx := lane_fits (r := 0) hp (Nat.zero_le _) hj
+  unfold limbRow
+  split
+  · exact eqRow_fits hx (hl j hj)
+  · exact ⟨const_fits _, word_fits hx, hl j hj⟩
+
+theorem shift_fits {x : Nat} (hx : x < 16384) (op : SlabShiftOp) : SideFits (SlabLin.shift x op) :=
+  fun t ht => by
+    simp only [SlabLin.shift, List.mem_cons, List.not_mem_nil, or_false] at ht
+    subst ht
+    exact hx
+
+theorem lin_fits {ts : List (Nat × SlabShiftOp)} (h : ∀ t ∈ ts, t.1 < 16384) : SideFits (lin ts) := h
+
+theorem child_fits {l j : Nat} (hl : l < 16) (hj : j < 16) : ∀ t ∈ child l j, t.1 < 16384 := by
+  intro t ht
+  simp only [child, List.mem_cons, List.not_mem_nil, or_false] at ht
+  rcases ht with rfl | rfl <;> (show _ < 16384; omega)
+
+theorem levelRows_fits {l : Nat} (hl : l < 16) : ∀ r ∈ levelRows l, RowFits r := by
+  have c : ∀ n, n < 12 → cellAt l n < 16384 := fun n hn => cellAt_lt hl hn
+  have hb : ∀ k, k < 4 → below l k < 16384 := by
+    intro k hk
+    unfold below
+    split
+    · exact lane_fits (by decide) (by decide) (by omega)
+    · exact lane_fits (by omega) (by unfold roundsOf short; simp; split <;> omega) (by omega)
+  intro r hr
+  simp only [levelRows, List.mem_append, List.mem_cons, List.not_mem_nil, or_false, List.mem_flatMap,
+    List.mem_range, List.mem_map, List.mem_range', List.mem_replicate] at hr
+  rcases hr with ((((h | h | h | h | h | h) | ⟨k, hk, h | h | h⟩) | ⟨j, ⟨i, hi, rfl⟩, h⟩) | ⟨-, h⟩) <;>
+    subst h
+  · exact eqRow_fits (c 0 (by decide)) (shift_fits (c 0 (by decide)) _)
+  · exact ⟨word_fits (c 0 (by decide)), const_fits _, word_fits (c 1 (by decide))⟩
+  · exact eqRow_fits (c 2 (by decide)) (shift_fits (c 2 (by decide)) _)
+  · exact ⟨word_fits (c 2 (by decide)), const_fits _, word_fits (c 3 (by decide))⟩
+  · exact ⟨word_fits (by omega), const_fits _, const_fits _⟩
+  · exact ⟨word_fits (by omega), const_fits _, const_fits _⟩
+  · refine ⟨word_fits (c 0 (by decide)), lin_fits fun t ht => ?_, word_fits (c _ (by omega))⟩
+    rcases List.mem_append.1 ht with ht | ht
+    · exact child_fits hl (by omega) t ht
+    · exact child_fits hl (by omega) t ht
+  · refine ⟨word_fits (c 0 (by decide)), lin_fits fun t ht => ?_, word_fits (c _ (by omega))⟩
+    rcases List.mem_append.1 ht with ht | ht
+    · exact child_fits hl (by omega) t ht
+    · exact child_fits hl (by omega) t ht
+  · refine ⟨word_fits (c 2 (by decide)), lin_fits fun t ht => ?_, lin_fits fun t ht => ?_⟩
+    · simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at ht
+      rcases ht with ((h | h) | h) | h
+      · exact child_fits hl (by omega) t h
+      · subst h; exact c _ (by omega)
+      · exact child_fits hl (by omega) t h
+      · subst h; exact c _ (by omega)
+    · simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at ht
+      rcases ht with (h | h) | h
+      · exact child_fits hl (by omega) t h
+      · subst h; exact c _ (by omega)
+      · subst h; exact hb k hk
+  · exact eqRow_fits (by omega) (const_fits 0#64)
+  · exact ⟨const_fits 0#64, const_fits 0#64, const_fits 0#64⟩
+
+theorem outRows_fits (k : Nat → BitVec 64) : ∀ r ∈ outRows k, RowFits r := by
+  intro r hr
+  obtain ⟨x, hx, hr⟩ := List.mem_flatMap.1 hr
+  obtain ⟨i, hi, rfl⟩ := List.mem_map.1 hr
+  have h1 := List.fst_mem_of_mem_zipIdx hx
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at h1
+  exact eqRow_fits (lane_fits (by omega) (Nat.le_refl _) (by have := List.mem_range.1 hi; omega))
+    (const_fits _)
+
+/-- **Every ordinary row reads table words.** -/
+theorem ordinary_fits (k : Nat → BitVec 64) : ∀ r ∈ ordinary k, RowFits r := by
+  intro r hr
+  have F := frames_fit
+  simp only [ordinary, List.mem_append] at hr
+  rcases hr with ((((((((h | h) | h) | h) | h) | h) | h) | h) | h) | h
+  · obtain ⟨l, hl, h⟩ := List.mem_flatMap.1 h
+    exact levelRows_fits (List.mem_range.1 hl) r h
+  · exact absorb_fits k (by decide) (fun j _ => firstBlock_fits (fun j => (F j).1) j) _ r h
+  · exact absorb_fits k (by decide) (fun j _ => firstBlock_fits (fun j => (F j).2.1) j) _ r h
+  · exact absorb_fits k (by decide) (fun j _ => firstBlock_fits (fun j => (F j).2.2.1) j) _ r h
+  · exact absorb_fits k (by decide) (fun j hj => secondBlock_fits (by decide) (by decide)
+      (fun j => (F j).2.2.1) hj) _ r h
+  · exact absorb_fits k (by decide) (fun j _ => firstBlock_fits (fun j => (F j).2.2.2.2.1) j) _ r h
+  · exact absorb_fits k (by decide) (fun j _ => firstBlock_fits (fun j => (F j).2.2.2.2.2) j) _ r h
+  · exact outRows_fits k r h
+  · exact absorb_fits k (by decide) (fun j _ => firstBlock_fits (fun j => (F j).2.2.2.1) j) _ r h
+  · exact absorb_fits k (by decide) (fun j hj => secondBlock_fits (by decide) (by decide)
+      (fun j => (F j).2.2.2.1) hj) _ r h
+
+/-- **Every gate of the graph has its index below 2^14 and reads table
+words**, for every statement: the bound half of the layout, from the
+graph's structure. -/
+theorem gates_fit (k : Nat → BitVec 64) : ∀ g ∈ gates k, g.1 < 16384 ∧ RowFits g.2 := by
+  intro g hg
+  rcases List.mem_append.1 hg with hg | hg
+  · obtain ⟨x, hx, hg⟩ := List.mem_flatMap.1 hg
+    obtain ⟨j, hj, rfl⟩ := List.mem_map.1 hg
+    obtain ⟨p, hp, hx⟩ := List.mem_flatMap.1 hx
+    obtain ⟨r, hr, rfl⟩ := List.mem_map.1 hx
+    have hp : p < 24 := by
+      simp only [List.mem_append, List.mem_cons, List.mem_range, List.not_mem_nil, or_false] at hp
+      omega
+    have hr := List.mem_range.1 hr
+    have hj := List.mem_range.1 hj
+    exact ⟨lane_fits hp (Nat.le_of_lt hr) hj, roundRow_fits hp hr hj⟩
+  · obtain ⟨r, hr, rfl⟩ := List.mem_map.1 hg
+    have hi := List.snd_lt_of_mem_zipIdx hr
+    rw [length_ordinary] at hi
+    exact ⟨show 15360 + r.2 < 16384 by omega, ordinary_fits k r.1 (List.fst_mem_of_mem_zipIdx hr)⟩
+
+/-! ## The layout fact -/
+
+/-- Distinct gate indices. `P3ExitGraph.fits` evaluates this for the emitted
+graph on every build (by sorting the indices); the bounds are `gates_fit`. -/
+def Layout : Prop := ((gates emitted).map (·.1)).Nodup
 
 theorem Layout.nodup (lay : Layout) (k : Nat → BitVec 64) : ((gates k).map (·.1)).Nodup := by
   have e : (gates k).map (·.1) = (gates emitted).map (·.1) := by
     have := congrArg (List.map (·.1)) (gates_shape k emitted)
     simpa [List.map_map, strip, Function.comp_def] using this
   rw [e]
-  exact lay.1
-
-theorem Layout.fits (lay : Layout) {k : Nat → BitVec 64} {g : Nat × SlabAndRow}
-    (hg : g ∈ gates k) : g.1 < 16384 ∧ RowFits g.2 := by
-  have hm : strip g ∈ (gates emitted).map strip := gates_shape k emitted ▸ List.mem_map_of_mem hg
-  obtain ⟨g', hg', e⟩ := List.mem_map.1 hm
-  simp only [strip, Prod.mk.injEq] at e
-  obtain ⟨e1, ea, eb, ec⟩ := e
-  obtain ⟨lt, fa, fb, fc⟩ := lay.2 g' hg'
-  refine ⟨e1 ▸ lt, ?_, ?_, ?_⟩
-  · intro x hx; exact fa x (ea ▸ hx)
-  · intro x hx; exact fb x (eb ▸ hx)
-  · intro x hx; exact fc x (ec ▸ hx)
+  exact lay
 
 /-! ## Gates by index -/
 
@@ -135,18 +396,18 @@ theorem find_key {l : List (Nat × SlabAndRow)} (hl : (l.map (·.1)).Nodup) {g :
 
 theorem rowAt_mem (lay : Layout) {k : Nat → BitVec 64} {g : Nat × SlabAndRow} (hg : g ∈ gates k) :
     rowAt k g.1 = g.2 ∧ g.1 < 16384 := by
-  refine ⟨?_, (lay.fits hg).1⟩
+  refine ⟨?_, (gates_fit k g hg).1⟩
   unfold rowAt
   rw [find_key (lay.nodup k) hg]
 
 theorem zeroRow_fits : RowFits zeroRow := by
   refine ⟨?_, ?_, ?_⟩ <;> intro x hx <;> simp [zeroRow, SlabLin.zero] at hx
 
-theorem rowAt_fits (lay : Layout) (k : Nat → BitVec 64) (g : Nat) : RowFits (rowAt k g) := by
+theorem rowAt_fits (k : Nat → BitVec 64) (g : Nat) : RowFits (rowAt k g) := by
   unfold rowAt
   split
   · rename_i x e
-    exact (lay.fits (List.mem_of_find?_eq_some e)).2
+    exact (gates_fit k x (List.mem_of_find?_eq_some e)).2
   · exact zeroRow_fits
 
 /-! ## Bit forms -/
@@ -229,11 +490,11 @@ def system (basis : Nat → R) (pub : List (BitVec 64)) : Affine R where
   muc := maskField basis 2
   masks := roundMask basis
 
-theorem lawful (lay : Layout) (basis : Nat → R) (pub : List (BitVec 64)) :
+theorem lawful (basis : Nat → R) (pub : List (BitVec 64)) :
     (system basis pub).Lawful 20 where
-  la i := linBit_linear (rowAt_fits lay _ _).1 _ (Nat.mod_lt _ (by decide))
-  lb i := linBit_linear (rowAt_fits lay _ _).2.1 _ (Nat.mod_lt _ (by decide))
-  lc i := linBit_linear (rowAt_fits lay _ _).2.2 _ (Nat.mod_lt _ (by decide))
+  la i := linBit_linear (rowAt_fits _ _).1 _ (Nat.mod_lt _ (by decide))
+  lb i := linBit_linear (rowAt_fits _ _).2.1 _ (Nat.mod_lt _ (by decide))
+  lc i := linBit_linear (rowAt_fits _ _).2.2 _ (Nat.mod_lt _ (by decide))
   mua := show Linear _ (maskField basis 0) from maskField_linear basis (by decide)
   mub := show Linear _ (maskField basis 1) from maskField_linear basis (by decide)
   muc := show Linear _ (maskField basis 2) from maskField_linear basis (by decide)
@@ -248,10 +509,10 @@ theorem lawful (lay : Layout) (basis : Nat → R) (pub : List (BitVec 64)) :
       simp
 
 /-- **`Laws` for the ExitP program** with twenty gate variables, at every
-table and for every statement. `lay` is evaluated by `P3ExitGraph.fits`. -/
-theorem laws (two : ∀ x : R, add x x = zero) (lay : Layout) (basis : Nat → R)
+table and for every statement. -/
+theorem laws (two : ∀ x : R, add x x = zero) (basis : Nat → R)
     (pub : List (BitVec 64)) (z : Nat → R) : Laws (system basis pub).program z 20 :=
-  Affine.laws two _ 20 (lawful lay basis pub) z
+  Affine.laws two _ 20 (lawful basis pub) z
 
 /-! ## From gate bits back to the graph -/
 
@@ -291,7 +552,8 @@ two. If the committed bit table does not satisfy the ExitP gates for the
 statement, at most `125 |S|^62` challenge tuples pass every check with an
 authenticated opening, plus those on which the opening itself is false.
 
-Hypotheses and who owes them: `lay` is evaluated by `P3ExitGraph.fits`.
+Hypotheses and who owes them: `lay` (distinct gate indices) is evaluated by
+`P3ExitGraph.fits`.
 `hz`, that the committed table is a table of bits, is a property of the
 binary commitment. `O` is any opening procedure, and its error is the last
 term. That the verifier's final evaluation is the multilinear extension of
@@ -303,11 +565,11 @@ theorem sound (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup) (bas
     (bad : ¬ Sat pub w) :
     ((tuples S 63).filter (authenticated (system basis pub).program A O 20)).length * S.length ≤
       125 * S.length ^ 63 + ((tuples S 63).filter (falseOpening z O 20)).length * S.length :=
-  exit_or_pcs two hS (laws two lay basis pub z) A O (Classical.byContradiction fun none =>
+  exit_or_pcs two hS (laws two basis pub z) A O (Classical.byContradiction fun none =>
     bad (sat_of_defect two basis hp lay w z hz fun i hi =>
       Classical.byContradiction fun ne => none ⟨i, hi, ne⟩))
 
 end Dreggference.Evm.P3ExitProgram
 
 open Dreggference.Evm.P3ExitProgram in
-#assert_std_axioms laws sat_of_defect sound gates_shape
+#assert_std_axioms laws sat_of_defect sound gates_shape lane_fits roundRow_fits ordinary_fits gates_fit
