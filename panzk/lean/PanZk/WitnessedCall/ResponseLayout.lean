@@ -452,17 +452,17 @@ theorem sseData_events (evs : List (Bytes × JVal)) (hpre : ∀ e ∈ evs, PreOk
 /-- The array of a list of values. -/
 def toJList (vs : List JVal) : JList := vs.foldr .cons .nil
 
-theorem mapM_parse_ser (vs : List JVal) (h : ∀ v ∈ vs, v.NumsOk) : (vs.map ser).mapM parse = some vs := by
+theorem mapM_readJson_ser (vs : List JVal) (h : ∀ v ∈ vs, v.NumsOk) : (vs.map ser).mapM readJson = some vs := by
   induction vs with
   | nil => rfl
   | cons v vs ih =>
-    simp [List.mapM_cons, parse_ser v (h v (by simp)), ih (fun v' hm => h v' (by simp [hm]))]
+    simp [List.mapM_cons, readJson_ser v (h v (by simp)), ih (fun v' hm => h v' (by simp [hm]))]
 
 /-- **The view of a checked event stream is the array of its events' values.** -/
 theorem responseView_events (evs : List (Bytes × JVal)) (hpre : ∀ e ∈ evs, PreOk e.1)
     (hnum : ∀ e ∈ evs, e.2.NumsOk) :
     responseView .eventStream (evs.flatMap eventEnc) = some (.arr (toJList (evs.map (·.2)))) := by
-  have hm := mapM_parse_ser (evs.map (·.2)) (by
+  have hm := mapM_readJson_ser (evs.map (·.2)) (by
     intro v hv
     simp only [List.mem_map] at hv
     obtain ⟨e, he, rfl⟩ := hv

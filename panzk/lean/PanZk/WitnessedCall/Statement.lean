@@ -1,4 +1,4 @@
-import PanZk.WitnessedCall.Json
+import PanZk.WitnessedCall.JsonRead
 import PqTlsn.Spec.Records
 
 /-! # `PanZk.WitnessedCall.Statement` — what a witnessed call establishes
@@ -19,7 +19,8 @@ credential can check three things:
 3. **The response is the provider's, parsed, partly revealed.** The response records open
    under the server traffic secret the statement commits to, form one whole HTTP/1.1 response
    that ends with the server's `close_notify`, the body reads as a JSON document (or a stream
-   of server-sent events, each a JSON document), and each `Reveal` holds of it: a value shown,
+   of server-sent events, each a JSON document), in any form RFC 8259 allows the provider
+   (`readJson`), and each `Reveal` holds of it: a value shown,
    or a value hidden and committed.
 
 `Holds P inst w` is that relation: public instance `inst`, private witness `w`, primitives `P`.
@@ -334,11 +335,14 @@ inductive ResponseForm where
   of them, in order. -/
   | eventStream
 
-/-- The document the reveals are about. -/
+/-- The document the reveals are about. Each JSON text is read by `readJson`: any RFC 8259 text
+a provider sends (insignificant whitespace, every escape form), read as the document its
+canonical form `parse`s to (`JsonRead.lean`; on canonical text the same as `parse`,
+`readJson_ser`). -/
 def responseView : ResponseForm → Bytes → Option JVal
-  | .json, body => parse body
+  | .json, body => readJson body
   | .eventStream, body =>
-    ((sseData body).bind fun ds => ds.mapM parse).map fun vs => .arr (vs.foldr .cons .nil)
+    ((sseData body).bind fun ds => ds.mapM readJson).map fun vs => .arr (vs.foldr .cons .nil)
 
 /-- One step of a path into a document. -/
 inductive PathSeg where
