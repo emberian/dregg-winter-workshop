@@ -794,30 +794,50 @@ write_verdict() { # from the loops' state files; called by each loop when it fin
     if grep -q ': green,' "$ST/latest-errors.txt"; then
       echo "Compile: GREEN (fast pass ${fid:-?} of the working tree, ${fsecs:-?} s)"
     else
-      echo "Compile: RED, $n error(s) at file positions (fast pass ${fid:-?} of the working tree, ${fsecs:-?} s)$( [ "$n" = 0 ] && echo '; the error has no file position (build script, linker or resolution), first line below'):"
-      grep -E '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/latest-errors.txt" | cut -d: -f1 | sort | uniq -c | awk '{printf "    %s (%d)\n", $2, $1}'
-      [ "$n" = 0 ] && grep -m1 -E '^error' "$ST/logs/$flid.log" 2>/dev/null | sed 's/^/    /' | cut -c1-200
+      echo "Compile: RED (fast pass ${fid:-?} of the working tree, ${fsecs:-?} s): $n error(s) in $(grep -E '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/latest-errors.txt" | cut -d: -f1 | sort -u | grep -c .) file(s); first:"
+      { grep -m1 -E '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/latest-errors.txt" || grep -m1 -E '^error' "$ST/logs/$flid.log" 2>/dev/null; } | sed 's/^/    /' | cut -c1-220
     fi
+    echo "Lean (persvati): $(cut -c1-160 "$ST/lean-run" 2>/dev/null); projects $(awk -F'\t' '{c[$2]++} END {for (s in c) printf "%s %d, ", s, c[s]}' "$ST/lean.tsv" 2>/dev/null | sed 's/, $//')"
     if [ -f "$ST/lean-budget-counts.log" ]; then
       local bn bp bm
       read -r _ bn bm < <(tail -1 "$ST/lean-budget-counts.log"); bp=$(tail -2 "$ST/lean-budget-counts.log" | head -1 | awk '{print $2}')
       echo "Lean budget (2 GB, 60 s): $bn of $bm modules measured are over ($( [ "$bn" -lt "${bp:-$bn}" ] && echo "down from $bp" || { [ "$bn" -gt "${bp:-$bn}" ] && echo "up from $bp" || echo "unchanged"; } )); worst: $(head -3 "$ST/lean-budget.txt" | awk '{print $4 " (" $1 " MiB, " $3 ")"}' | sed 's#^.*/##' | tr '\n' ';' | sed 's/;$//; s/;/; /g')"
     fi
+    # One row per registered gate: lane crate target filters status stale cycle ran-ever blocker
+    local gid gl
+    for gid in $(ls "$GS"); do
+      [ -f "$GS/$gid/line" ] || continue
+      gl=$(gget "$gid" line); grep -qxF "$gl" <<< "$lines" || continue
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(cut -f1-3,5 <<< "$gl")" "$(gget "$gid" status)" "$(gget "$gid" stale)" "$(gget "$gid" cycle)" \
+        "$( [ -f "$GS/$gid/peak" ] && echo 1 || echo 0)" "$(gget "$gid" note | grep -oE '^dependency [^ ]+|could not compile `[^`]+`' | head -1 | sed -E 's/^dependency //; s/could not compile `([^`]+)`/\1/')"
+    done > "$ST/gates-now.tsv"
+    awk -F'\t' -v cyc="${cyc:-none}" -v snap="${snap:-none}" -v secs="${csecs:-?}" '
+      { N++; s=$5; if ($8 == 0) V++ }
+      s == "blocked" { B++; by[$9 == "" ? "(older note)" : $9]++; next }
+      $7 == cyc { R++; ran[s]++ }
+      $6 == 1 { D++ }
+      END {
+        printf "Tests: batch %s on snapshot %s (%s s): %d of %d registered gates have a result from it (", cyc, snap, secs, R+0, N
+        sep=""; for (k in ran) { printf "%s%s %d", sep, k, ran[k]; sep=", " } ; printf ")"
+        printf "; blocked %d", B+0; if (B) { printf " (behind"; for (k in by) printf " %s %d", k, by[k]; printf ")" }
+        printf "; due to rerun %d; never run %d.\n", D+0, V+0
+      }' "$ST/gates-now.tsv"
+    # Not green: everything else first, then each gate whose last result is not green (blocked ones are
+    # counted above; verdict-detail.txt lists every gate with its note).
     {
       for f in "$ST"/standalone/*.status; do [ -f "$f" ] && grep -q '^red' "$f" && echo "standalone: $(basename "$f" .status | tr _ /)"; done
       awk -F'\t' '$2 != "green" && $2 != "skipped" {print "lean: " $1 " " $2}' "$ST/lean.tsv" 2>/dev/null
       grep -E '^FAIL' "$ST/fastgate.txt" 2>/dev/null | sed 's/^/fast gate: /'
       grep -q '^red' "$ST/sbf.txt" 2>/dev/null && echo "sbf: $(cat "$ST/sbf.txt")"
       grep -q '^red' "$ST/web.txt" 2>/dev/null && echo "web wasm: $(cat "$ST/web.txt")"
-      for gid in $(ls "$GS"); do
-        [ -f "$GS/$gid/line" ] && grep -qxF "$(gget "$gid" line)" <<< "$lines" || continue
-        case "$(gate_shown "$gid")" in green|"stale(last:green)") ;; *) echo "gate $(gate_shown "$gid"): $(cut -f1-5 <<< "$(gget "$gid" line)" | tr '\t' ' ' | sed 's/ - / /g')" ;; esac
-      done | sort
+      awk -F'\t' '$5 != "" && $5 != "green" && $5 != "blocked" {printf "%d\t%s: %s%s@%s %s %s %s\n", $6, $1, $5, ($6 == 1 ? "(due)" : ""), substr($7, 10, 4), $2, $3, $4}' "$ST/gates-now.tsv" | sed 's/ - / /g; s/ -$//' | sort | cut -f2-   # current results first, those due to rerun after
     } > "$ST/reds.txt"
-    local due=0; for gid in $(ls "$GS"); do [ "$(gget "$gid" stale)" = 1 ] && grep -qxF "$(gget "$gid" line)" <<< "$lines" && due=$((due + 1)); done
-    echo "Tests: batch ${cyc:-none} on snapshot ${snap:-none} (${csecs:-?} s); $due gate(s) due to rerun. $( [ -s "$ST/reds.txt" ] && echo "Not green ($(wc -l < "$ST/reds.txt" | tr -d ' ')):" || echo GREEN)"
-    sed 's/^/  /' "$ST/reds.txt"
-    echo "Uncommitted: $(wc -l < "$ST/uncommitted.tsv" | tr -d ' ') files. Detail: $ST/verdict-detail.txt"
+    if [ -s "$ST/reds.txt" ]; then
+      echo "Not green ($(wc -l < "$ST/reds.txt" | tr -d ' '); gate lines read lane: status@HHMM crate target filters):"
+      head -40 "$ST/reds.txt" | cut -c1-200 | sed 's/^/  /'
+      [ "$(wc -l < "$ST/reds.txt")" -gt 40 ] && echo "  ... $(( $(wc -l < "$ST/reds.txt") - 40 )) more in $ST/reds.txt"
+    fi
+    echo "Uncommitted: $(wc -l < "$ST/uncommitted.tsv" | tr -d ' ') files. Every gate with its note: $ST/verdict-detail.txt; compile errors by owner: $ST/latest-errors.txt"
   } > "$ST/verdict.txt.$BASHPID"
   mv "$ST/verdict.txt.$BASHPID" "$ST/verdict.txt"
 }
