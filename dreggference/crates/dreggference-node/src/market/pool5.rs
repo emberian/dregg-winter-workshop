@@ -206,7 +206,8 @@ fn spend_held(
     let before = deposit::state(&pool.pool, &mut rpc)?;
     let outputs = job.spent_outputs()?;
     let openings = deposit::append_openings(&before, &outputs)?;
-    settle(&job, &payer, journal)?;
+    let signature = settle(&job, &payer, journal)?;
+    eprintln!("Private spend confirmed: {signature}");
     let after = deposit::state(&pool.pool, &mut rpc)?;
     for (cm, o) in outputs.iter().zip(&openings) {
         if !after.is_known_root(&dreggference_wire::pool_spend::quad_path_root(cm, &o.path())) {
@@ -457,9 +458,10 @@ pub(super) fn refund(args: &[String]) -> Result<()> {
         super::tier(),
     )?;
     package.job.verify()?;
-    settle(&package.job, &keypair("DREGG_BUYER_PAYER")?, &dir.join("refund-book"))?;
+    let signature = settle(&package.job, &keypair("DREGG_BUYER_PAYER")?, &dir.join("refund-book"))?;
     let report = serde_json::json!({
         "refunded": witness.deposit_amt, "observed_slot": slot, "first_output": first,
+        "signature": signature,
     });
     save(dir, "refund.json", &serde_json::to_vec(&report)?, false)?;
     println!("{report}");
@@ -486,7 +488,8 @@ fn route(pool: &Deployment, vk: Address, recipient: Word) -> Route {
 
 /// Drive a job to its confirmed arm with the operator's account paying fees,
 /// journaled in `book` (created once with the account's balance as budget).
-fn settle(job: &Job, payer: &Keypair, book: &Path) -> Result<()> {
+/// Returns the confirming transaction's signature.
+fn settle(job: &Job, payer: &Keypair, book: &Path) -> Result<String> {
     let mut rpc = chain()?;
     if !book.try_exists()? {
         SponsorBook::create(book, payer.pubkey(), rpc.get_lamports(&payer.pubkey())?)?;
@@ -499,10 +502,10 @@ fn settle(job: &Job, payer: &Keypair, book: &Path) -> Result<()> {
         NonZeroUsize::new(5_000).expect("nonzero"),
         |_| {},
     )?;
-    if !matches!(last, Progress::Confirmed { .. }) {
-        return Err(format!("settlement stopped at {last:?}; rerun to resume").into());
+    match last {
+        Progress::Confirmed { signature, .. } => Ok(signature),
+        last => Err(format!("settlement stopped at {last:?}; rerun to resume").into()),
     }
-    Ok(())
 }
 
 /// A worker's retained earnings: the ticket and the proceeds note it holds.
@@ -589,7 +592,7 @@ pub(super) fn retain(args: &[String]) -> Result<()> {
         Some(Ledger::retain(operator.pubkey().to_bytes(), effect, pool.genesis.to_bytes())),
     )?;
     package.job.approve_retain(&operator_key()?)?;
-    settle(&package.job, &operator, &Path::new(state).join("sponsor-book"))?;
+    let signature = settle(&package.job, &operator, &Path::new(state).join("sponsor-book"))?;
     let channel = package.job.ledger().ok_or("not a retained collection")?.channel;
     let ticket = pool5_ticket_pda(&pool.pool.program, &pool.pool.pool_id, &channel);
     let held = rpc
@@ -616,7 +619,7 @@ pub(super) fn retain(args: &[String]) -> Result<()> {
     println!(
         "{}",
         serde_json::json!({"ticket": ticket.to_string(), "channel": hex::encode(channel),
-            "proceeds_index": first, "amount": amount, "ticks": tick})
+            "proceeds_index": first, "amount": amount, "ticks": tick, "signature": signature})
     );
     Ok(())
 }
@@ -788,9 +791,9 @@ pub(super) fn release(args: &[String]) -> Result<()> {
         Err(_) => job.approve_release(&operator_key()?, &mut book, None)?,
     };
     store_book(state, &book)?;
-    settle(&job, &operator, &state.join("sponsor-book"))?;
+    let signature = settle(&job, &operator, &state.join("sponsor-book"))?;
     let report = serde_json::json!({
-        "released": hex::encode(retained.channel.0),
+        "released": hex::encode(retained.channel.0), "signature": signature,
         "paid": pay, "withdrawn": pub_out, "change": change, "cap_left": left,
         "outputs": witness.out_notes.iter().map(|n| hex::encode(n.commitment())).collect::<Vec<_>>(),
     });
