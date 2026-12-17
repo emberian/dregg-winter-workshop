@@ -50,6 +50,7 @@ fn main() -> Result<()> {
             let (payment, inference, mut section) = verify_ethereum(
                 &plan, url, &transaction(bootstrap)?, &transaction(exit)?, &transaction(escrow)?)?;
             let out = Path::new(out);
+            fs::create_dir_all(out)?;
             write(&out.join("ethereum-deployment.json"), &payment)?;
             write(&out.join("inference-deployment.json"), &inference)?;
             if let Some(network) = rest.first() {
