@@ -326,6 +326,12 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     if args[0] == "--release" {
         return pool5::release(&args);
     }
+    if args[0] == "--refund" {
+        return pool5::refund(&args);
+    }
+    if args[0] == "--timeout" && pool5::deployment().is_some() {
+        return Err("on a Pool5 network an expired order is refunded with: refund ORDER".into());
+    }
     if matches!(
         args[0].as_str(),
         "--payout-host"

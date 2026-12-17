@@ -120,6 +120,9 @@ On a Pool5 network (market.ledger = {"solana_pool5": {}})
   release STATE LEAF onward PURCHASE_JSON
   Spend retained earnings through the ticket's release (119): withdraw lamports
   to RECIPIENT, or pay a seller once the buyer's grant admits the purchase.
+  refund ORDER
+  After its channel expires unspent, return an order's reservation to the
+  buyer's wallet as a shielded note (102 refund), paid from DREGG_BUYER_PAYER.
 
 Buyer on the funding host
   buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY

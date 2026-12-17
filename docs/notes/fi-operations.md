@@ -424,10 +424,15 @@ which `fi-stack deploy` now writes.
    gone. Way back: a stopped run resumes from `STATE/sponsor-book`; rerun the
    same command.
 
-Not yet on chain for the market: a buyer's refund of an unspent channel
-after expiry (the local `timeout` path), buyer-side balance and notice
-export, and the native R1 retained and circulation paths, which still use
-the ordered local ledger.
+5. A buyer whose order was never served: after the channel's expiry slot,
+   `market-node refund ORDER` (102 in refund mode, fees from
+   `DREGG_BUYER_PAYER`). Check: it prints the refunded amount and writes
+   `ORDER/refund.json`. Way back: none needed; before expiry it refuses and
+   sends nothing.
+
+Not yet on chain for the market: buyer-side balance and notice export, and
+the native R1 retained and circulation paths, which still use the ordered
+local ledger.
 
 ### Solana withdrawal and wallet recovery
 
