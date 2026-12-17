@@ -205,9 +205,9 @@ variable [DecidableEq F]
     `hz`, `hbeta`, `hgamma` by the recorder of `standard_unified.rs`
     (`Writer::draws`, `message`, `rounds`, `scalar`, bound to the duplex by
     the transcript tape); the three round chains `hk`, `hprod`, `hoh'` by the
-    rows `standard_unified.rs` emits for the `K`, `PRODUCT` and `OH` lanes
-    (`emit_sumcheck_deg2_rows`, `PRODUCT.emit_rows`,
-    `emit_sumcheck_deg3_rows`). -/
+    rows `standard_unified.rs` registers for the `K`, `PRODUCT` and `OH` lanes:
+    `hk` by `k_of_rows` (`Chain.deg2`), `hoh'` by `oh_of_rows` (`Chain.deg3`),
+    `hprod` by `PRODUCT.emit_rows`, still hand-written. -/
 theorem verifies (hd : d.Lawful) (ho : T d one = 1) (seg : Nat → Seg) (hw : seg 0 = w)
     (h : (Bs.template.piece ps).Holds d seg) (node : Nat → F) (inv : F → F)
     (pf : Spine.BinExtShout.Proof F) (ch : Nat → F)
@@ -299,5 +299,40 @@ theorem k_of_rows (hd : d.Lawful) (pf : Spine.BinExtShout.Proof F) (ch : Nat →
   symm
   exact Spine.Sumcheck.quadRounds_congr _ _ _ _ _ _ fun i hi => by
     rw [hlen] at hi; exact hch i hi
+
+omit [DecidableEq F] in
+/-- **The one-hot rounds from the degree-three chain rows.** With
+    `Chain.deg3` at `[lv, ol, 13]` holding, lane `ol` slot 0 holding zero,
+    its lanes' slots 1–3 the one-hot messages and slot 4 the draws from 48
+    on, and the `oh_final` parameter word pointing at slot 0 of lane
+    `ol + 13`, the one-hot reduction of `BinExtShoutSpec::verify` lands on
+    `oh_final`: the hypothesis `hoh'` of `verifies`. The cell facts are the
+    recorder's (`standard_unified.rs`: `push_lin(OH, 1, same(0))`,
+    `Writer::rounds(OH, ..)`, `bs_oh_final = (OH + 13) * 8`); the node and
+    inverse facts are `ChainSound.deg3_chain`'s, discharged over `BinExt320`
+    as in `CyclePieces.cubic_chain`. -/
+theorem oh_of_rows (hd : d.Lawful) (pf : Spine.BinExtShout.Proof F) (ch : Nat → F) (lv ol : Nat)
+    (rows : ∀ r ∈ Chain.deg3Rows, (r.inst [lv, ol, 13] []).Holds d 3 w)
+    (node : Nat → F) (inv : F → F) (h0 : node 0 = 0) (h1 : node 1 = 1)
+    (h2 : node 2 = Limbs.eval d Chain.nodeX) (h3 : node 3 = Limbs.eval d Chain.nodeX + 1)
+    (hK : Limbs.eval d Chain.nodeK =
+      Limbs.eval d Chain.nodeX * Limbs.eval d Chain.nodeX + Limbs.eval d Chain.nodeX)
+    (hinv : inv (Limbs.eval d Chain.nodeK * Limbs.eval d Chain.nodeK * Limbs.eval d Chain.nodeK *
+        Limbs.eval d Chain.nodeK) *
+      (Limbs.eval d Chain.nodeK * Limbs.eval d Chain.nodeK * Limbs.eval d Chain.nodeK *
+        Limbs.eval d Chain.nodeK) = 1)
+    (hzero : ChainSound.C d w ol 0 = 0) (hmsg : ChainSound.cubicMsgs d w ol 13 = pf.ohRounds)
+    (hch : ∀ i, i < 13 → ChainSound.C d w (ol + i) 4 = ch (48 + i))
+    (hof : ps.getD 4 0 = (ol + 13) * 8) :
+    (Spine.Sumcheck.verifyRounds node inv 0 pf.ohRounds 13 3 ch 48).map (·.2) = some (pv d w ps 4) := by
+  have hc := ChainSound.deg3_chain hd [lv, ol, 13] rows node inv h0 h1 h2 h3 hK hinv
+  simp only [List.getD_cons_succ, List.getD_cons_zero] at hc
+  have hlen : pf.ohRounds.length = 13 := by rw [← hmsg]; simp [ChainSound.cubicMsgs]
+  rw [hzero, hmsg] at hc
+  have hcg := ChainSound.rounds_congr node inv 3 (ChainSound.cubicCh d w) ch pf.ohRounds ol 48 0 fun i hi => by
+    rw [hlen] at hi; exact hch i hi
+  rw [hcg] at hc
+  simp only [Spine.Sumcheck.verifyRounds, hlen, ne_eq, not_true_eq_false, ↓reduceIte, hc, Option.map_some]
+  rw [pv, hof, ← Nat.add_zero ((ol + 13) * 8), ChainSound.X_eq_C]
 
 end Dsig.Sheetpan.BsSound

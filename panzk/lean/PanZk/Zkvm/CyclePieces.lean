@@ -160,4 +160,25 @@ theorem bs_verifies (ps : List Nat) (seg : Nat → Seg) (h : (Bs.template.piece 
   BsSound.verifies reading_lawful gates_one seg rfl h node BinExt320.inv pf ch ht he hpf hoh htauI hrI htauM
     htauI2 hz hbeta hgamma hk hprod hoh'
 
+/-- **The degree-three round chains of a registered key, over `BinExt320`.**
+    Wherever the rows of `Chain.deg3` at parameter words `ps` hold (as their
+    own region or appended to a region with eight slots to a lane),
+    `dsig_field::sumcheck`'s degree-three rounds at `BinExt`'s nodes and
+    inverse accept the lanes' `[p0, p2, p3]` messages from the claim in
+    lane `start`, each at the challenge in its slot 4, and reduce it to the
+    claim in lane `start + count`. No hypothesis beyond the rows. -/
+theorem cubic_chain (ps : List Nat) (w : Seg)
+    (h : ∀ r ∈ Chain.deg3Rows, (r.inst ps []).Holds reading 3 w) :
+    Dsig.Spine.Sumcheck.rounds node BinExt320.inv 3 (ChainSound.cubicCh reading w) (ps.getD 1 0)
+        (ChainSound.C reading w (ps.getD 1 0) 0)
+        (ChainSound.cubicMsgs reading w (ps.getD 1 0) (ps.getD 2 0)) =
+      some (ChainSound.C reading w (ps.getD 1 0 + ps.getD 2 0) 0) := by
+  have hne : Limbs.eval reading Chain.nodeK * Limbs.eval reading Chain.nodeK * Limbs.eval reading Chain.nodeK *
+      Limbs.eval reading Chain.nodeK ≠ 0 := by decide +kernel
+  refine ChainSound.deg3_chain reading_lawful ps h node BinExt320.inv (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) ?_
+  have := Lean.Grind.Field.mul_inv_cancel hne
+  rw [Lean.Grind.CommSemiring.mul_comm]
+  exact this
+
 end PanZk.Zkvm.CyclePieces

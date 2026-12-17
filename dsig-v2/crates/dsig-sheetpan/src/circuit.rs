@@ -42,8 +42,7 @@ use crate::circuit_vm::try_compile_parent_verifier_vm;
 use crate::{circuit_layout::build_fixed_coprocessors, circuit_vm::compile_parent_verifier_vm};
 use crate::fft_gkr::{eval_additive_fft_layers, write_planar_cw};
 use crate::gadgets::{
-    emit_sumcheck_deg2_lagrange_rows, emit_sumcheck_deg3_monomial_rows,
-    emit_sumcheck_deg3_rows, emit_sumcheck_gruen_rows, extract_ring_frob_factors,
+    emit_sumcheck_deg2_lagrange_rows, emit_sumcheck_deg3_monomial_rows, emit_sumcheck_gruen_rows, extract_ring_frob_factors,
     fill_sumcheck_deg2, fill_sumcheck_deg2_boundary, fill_sumcheck_deg2_lagrange,
     fill_sumcheck_deg2_lagrange_boundary, fill_sumcheck_deg3, fill_sumcheck_deg3_boundary,
     fill_sumcheck_deg3_monomial, fill_sumcheck_deg3_monomial_boundary, fill_sumcheck_deg4_monomial,
@@ -1407,7 +1406,7 @@ fn build_binext_regions(
     emit_sumcheck_deg2_lagrange_rows(&mut r_main, sc.deg2_lag_start, sc.deg2_lag_end - 1 - sc.deg2_lag_start);
     emit_sumcheck_gruen_rows(&mut r_main, sc.gruen_start, sc.gruen_end - 1 - sc.gruen_start);
     emit_sumcheck_deg3_monomial_rows(&mut r_main, sc.deg3m_start, sc.deg3m_end - 1 - sc.deg3m_start);
-    emit_sumcheck_deg3_rows(&mut r_main, sc.deg3_start, sc.deg3_end - 1 - sc.deg3_start);
+    lean_piece::deg3_chain(&mut r_main, sc.deg3_start, sc.deg3_end - 1 - sc.deg3_start)?;
     lean_piece::deg4_chain(
         &mut r_main,
         sc.deg4_start,

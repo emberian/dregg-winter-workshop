@@ -10,10 +10,9 @@ use crate::circuit_layout::{
 };
 use crate::circuit_vm::pin_slot;
 use crate::gadgets::{
-    SumcheckHighDegLayout, emit_sumcheck_deg3_rows, fill_sumcheck_deg2, fill_sumcheck_deg3,
-    fill_sumcheck_deg4_monomial,
+    SumcheckHighDegLayout, fill_sumcheck_deg2, fill_sumcheck_deg3, fill_sumcheck_deg4_monomial,
 };
-use crate::lean_piece::{deg2_chain, deg4_chain};
+use crate::lean_piece::{deg2_chain, deg3_chain, deg4_chain};
 use crate::structured::{
     LinkRangeRule, RowBinExtLin as Lin, RowBinExtRegion as Region, RowBinExtTerm as Term,
 };
@@ -221,7 +220,7 @@ fn fill_chains(
         (sc.uni_outer, &proof.outer, &trace.uni_r_outer),
         (sc.bshout_oh, &bs.oh_rounds, &trace.bs_zp),
     ] {
-        emit_sumcheck_deg3_rows(region, lane, rounds.len());
+        deg3_chain(region, lane, rounds.len())?;
         fill_sumcheck_deg3(am, lane, E::ZERO, rounds, r);
     }
     let mut claim = rf.p_val;
@@ -235,7 +234,7 @@ fn fill_chains(
                 .fold(E::ZERO, |acc, &v| v ^ (gamma * acc));
         }
         let start = sc.rf_layers[i];
-        emit_sumcheck_deg3_rows(region, start, layer.rounds.len());
+        deg3_chain(region, start, layer.rounds.len())?;
         fill_sumcheck_deg3(am, start, claim, &layer.rounds, &trace.rf_layer_r[i]);
     }
     let mut value = fft.cw_val;

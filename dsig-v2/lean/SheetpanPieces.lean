@@ -28,7 +28,7 @@ def consts : String :=
 def outputs : List (String × ByteArray) :=
   [("pin_gate.spg", PinGate.template.bytes), ("target.spg", Target.template.bytes),
    ("fft.spg", Fft.template.bytes), ("bs.spg", Bs.template.bytes), ("chain4.spg", Chain.deg4.bytes),
-   ("chain2.spg", Chain.deg2.bytes),
+   ("chain2.spg", Chain.deg2.bytes), ("chain3.spg", Chain.deg3.bytes),
    ("work.spg", Work.template.bytes), ("work_base.spg", Work.Base.template.bytes),
    ("sheetpan_pieces.rs", consts.toUTF8)]
 

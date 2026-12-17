@@ -53,6 +53,8 @@ pub const WORK_BASE: &[u8] = include_bytes!("../descriptors/work_base.spg");
 pub const CHAIN4: &[u8] = include_bytes!("../descriptors/chain4.spg");
 /// `Dsig.Sheetpan.Chain.deg2`: degree-two `[c0, c2]` round chains.
 pub const CHAIN2: &[u8] = include_bytes!("../descriptors/chain2.spg");
+/// `Dsig.Sheetpan.Chain.deg3`: degree-three `[p0, p2, p3]` round chains.
+pub const CHAIN3: &[u8] = include_bytes!("../descriptors/chain3.spg");
 
 const MAGIC: u64 = 0x3147_5053;
 const DEPTH: usize = 64;
@@ -1046,4 +1048,17 @@ pub fn deg2_chain(reg: &mut RowBinExtRegion, start: usize, count: usize) -> R<()
     static T: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
     let ps = [reg.lane_vars, start, count].map(|x| x as u64);
     extend_with(&T, CHAIN2, &ps, reg)
+}
+
+/// `count` degree-three rounds `[p0, p2, p3]` from lane `start` of `reg`
+/// (`Dsig.Sheetpan.Chain.deg3`): lane `start + k` holds the claim, the
+/// message, `r`, `a = claim r`, `b = (p2 + p3)(r + x)` and
+/// `c = (r + r^2)(p2 + p0 + a + b)` for `x = domain_node(2)`, and the next
+/// claim is slot 0 of the next lane. `ChainSound.deg3_chain` states that
+/// `dsig_field::sumcheck`'s degree-three rounds accept the lanes' messages
+/// and reduce the first claim to the last.
+pub fn deg3_chain(reg: &mut RowBinExtRegion, start: usize, count: usize) -> R<()> {
+    static T: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
+    let ps = [reg.lane_vars, start, count].map(|x| x as u64);
+    extend_with(&T, CHAIN3, &ps, reg)
 }
