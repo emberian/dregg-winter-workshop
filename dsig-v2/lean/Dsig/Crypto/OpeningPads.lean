@@ -47,12 +47,15 @@ polynomial `PadsInterpolation.subspacePoly β t`, `X` the point, `κ t` a nonzer
 
 ## What stays a hypothesis
 
-* That the pad factor is not zero at the opened points (`hP`). On the coset no coordinate is `1`;
-  proving it needs `W_t(X + β_t) = W_t(X) + W_t(β_t)` in characteristic 2 (the additivity of
-  `subspacePoly`), which `PadsInterpolation` does not have.
+* That the pad factor is not zero at the opened points (`hP`). `Dsig.Crypto.CosetPads` proves it
+  on the coset (`coset_padFactor_ne_zero`, from the additivity `subspacePoly_add`) and discharges
+  it in `coset_pads_reach`.
 * That the opening's fibers are `blockFib`: for the rows of the first stage, `β` is the basis of
-  the folded domain and `X i` the image of fiber `i` under the fold's subspace polynomial. The
-  composition `W_(f + t) = W'_t ∘ W_f` behind that is not stated here.
+  the folded domain and `X i` the image of fiber `i` under the fold's subspace polynomial.
+  `CosetPads` proves the domain side: the composition `W'_t(c W_f) = c^(2^t) W_(f+t)`
+  (`subspacePoly_foldedBasis`), the folded basis independent (`foldedBasis_independent`), the
+  code's recursion landing on it (`codeBasis_eq_foldedBasis`) and H1 there
+  (`code_step_pads_reach`). The row layout of the code is not modelled.
 -/
 
 namespace Dsig.Crypto.OpeningPads
