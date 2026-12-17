@@ -539,28 +539,37 @@ structure Shape.Ok (S : Shape) : Prop where
   wordBits : 10 ≤ S.wordBits
   nodes : ∀ n ∈ S.uNodes ++ S.vNodes ++ [S.gammaNode], n < S.inputCount
 
-/-- **`lookup` reads `tableVal`**: given the tables `eqT` built for
-`tablePoints`, the node `lookup` names for any entry `(t, i)` denotes
-`tableVal inp t i`, inside the tables and outside them. -/
-theorem lookup_spec {S : Shape} {d : Dag} {inp : Nat → R} (hi : Inputs inp) (h2 : 2 ≤ S.inputCount)
-    {tables : List (Array Nat)} (len : tables.length = S.tablePoints.length)
-    (hold : ∀ (j : Nat) (pt : List Nat) (tb : Array Nat), S.tablePoints[j]? = some pt →
-      tables[j]? = some tb → TableHolds S.inputCount d inp pt tb)
+/-- What entry `i` of table `t` holds when `lookup n0` reads the equality
+tables of the points `pts`: an input, an equality weight, or zero.
+`tableVal S` is `ptsVal S.inputCount S.tablePoints`. -/
+def ptsVal (n0 : Nat) (pts : List (List Nat)) (inp : Nat → R) (t i : Nat) : R :=
+  if t = 0 then (if i < n0 then inp i else zero)
+  else match pts[t - 1]? with
+    | some pt => if i < 2 ^ pt.length then tab (pt.map inp) i else zero
+    | none => zero
+
+/-- **`lookup` reads `ptsVal`**: given the tables `eqT` built for the points
+`pts`, the node `lookup` names for any entry `(t, i)` denotes
+`ptsVal n0 pts inp t i`, inside the tables and outside them. -/
+theorem lookup_pts {pts : List (List Nat)} {d : Dag} {inp : Nat → R} (hi : Inputs inp) (h2 : 2 ≤ n0)
+    {tables : List (Array Nat)} (len : tables.length = pts.length)
+    (hold : ∀ (j : Nat) (pt : List Nat) (tb : Array Nat), pts[j]? = some pt →
+      tables[j]? = some tb → TableHolds n0 d inp pt tb)
     (t i : Nat) :
-    lookup S.inputCount tables t i < S.inputCount + d.ops.size ∧
-      den S.inputCount d.ops inp (lookup S.inputCount tables t i) = tableVal S inp t i := by
-  have h0 : den S.inputCount d.ops inp 0 = zero := by rw [den_lt inp (by omega), hi.zero]
-  have l0 : 0 < S.inputCount + d.ops.size := lt_input_of_lt (by omega)
-  unfold lookup tableVal
+    lookup n0 tables t i < n0 + d.ops.size ∧
+      den n0 d.ops inp (lookup n0 tables t i) = ptsVal n0 pts inp t i := by
+  have h0 : den n0 d.ops inp 0 = zero := by rw [den_lt inp (by omega), hi.zero]
+  have l0 : 0 < n0 + d.ops.size := lt_input_of_lt (by omega)
+  unfold lookup ptsVal
   by_cases ht : t = 0
   · rw [ite_eq_left ht, ite_eq_left ht]
-    by_cases hi' : i < S.inputCount
+    by_cases hi' : i < n0
     · rw [ite_eq_left hi', ite_eq_left hi']
       exact ⟨lt_input_of_lt hi', den_lt inp hi'⟩
     · rw [ite_eq_right hi', ite_eq_right hi']
       exact ⟨l0, h0⟩
   · rw [ite_eq_right ht, ite_eq_right ht]
-    rcases hp : S.tablePoints[t - 1]? with _ | pt
+    rcases hp : pts[t - 1]? with _ | pt
     · have hn : tables[t - 1]? = none := by
         rw [List.getElem?_eq_none_iff, len]
         exact List.getElem?_eq_none_iff.1 hp
@@ -578,6 +587,16 @@ theorem lookup_spec {S : Shape} {d : Dag} {inp : Nat → R} (hi : Inputs inp) (h
           exact hv i _ (Array.getElem?_eq_getElem (by omega))
         · rw [ite_eq_right hlt, Array.getElem?_eq_none (by omega), Option.getD_none]
           exact ⟨l0, h0⟩
+
+/-- **`lookup` reads `tableVal`** for a shape's tables. -/
+theorem lookup_spec {S : Shape} {d : Dag} {inp : Nat → R} (hi : Inputs inp) (h2 : 2 ≤ S.inputCount)
+    {tables : List (Array Nat)} (len : tables.length = S.tablePoints.length)
+    (hold : ∀ (j : Nat) (pt : List Nat) (tb : Array Nat), S.tablePoints[j]? = some pt →
+      tables[j]? = some tb → TableHolds S.inputCount d inp pt tb)
+    (t i : Nat) :
+    lookup S.inputCount tables t i < S.inputCount + d.ops.size ∧
+      den S.inputCount d.ops inp (lookup S.inputCount tables t i) = tableVal S inp t i :=
+  lookup_pts hi h2 len hold t i
 
 /-! ## The compiler -/
 
