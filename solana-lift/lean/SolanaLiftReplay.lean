@@ -1,4 +1,5 @@
 import SolanaLift.Decode
+import SolanaLift.CheckedDecode
 import SolanaLift.Refine.Loaded
 import Trjitt.MainnetInputs
 
@@ -22,8 +23,16 @@ state, then per step the 6 published words and the 62 state words that the
 reference run left in its input buffer. The cargo test checks that the
 circuit's solved successor state equals those words.
 
+With `checked`, the chain is of TransferChecked instead: the first input is
+trjitt's `transferCheckedInput` (source, mint, destination, owner; tag 12,
+the amount, decimals 6), the path certificate is
+`Trjitt.Decompile.SplToken.certifyChecked`, `checkedChecks` gives the
+`CheckedSerialized` hypothesis of `checked_executes`, and the words are the
+83 state words and 7 published words of `SolanaLift.Checked.checkedStep`.
+
 From solana-lift/lean:
-`lake exe solana-lift-replay ../programs/spl_token.so ../artifacts/spl_token_transfer.chain`.
+`lake exe solana-lift-replay ../programs/spl_token.so ../artifacts/spl_token_transfer.chain`,
+`lake exe solana-lift-replay checked ../programs/spl_token.so ../artifacts/spl_token_transfer_checked.chain`.
 -/
 
 open Trjitt Trjitt.Sbpf Trjitt.MainnetBench Trjitt.SvmSyscalls
@@ -50,11 +59,50 @@ private def pushWord (out : ByteArray) (x : Word) : ByteArray := Id.run do
 private def setAmount (b : ByteArray) (v : UInt64) : ByteArray :=
   writeBytesLE b (ixAt (authLength b) + 1) .b8 v
 
+def checkedAmounts : List UInt64 := [250000, 1, 4242, 99999]
+
+private def setCheckedAmount (b : ByteArray) (v : UInt64) : ByteArray :=
+  writeBytesLE b (Checked.checkedIx (Checked.checkedAuthLength b) + 1) .b8 v
+
+def replayChecked (elf : ByteArray) (outPath : String) : IO Unit := do
+  let c ← match SolanaLift.Refine.certifyRuntime features elf with
+    | .ok c => pure c
+    | .error e => throw (IO.userError e)
+  -- `RuntimeCertificate.checked`: the path certificate has the runtime certificate's image and program.
+  match certifyChecked elf with
+  | .ok _ => pure ()
+  | .error e => throw (IO.userError s!"TransferChecked path: {e}")
+  let mut b := transferCheckedInput .empty
+  let mut out := ByteArray.empty
+  for i in [:83] do out := pushWord out (Checked.checkedDecode b i)
+  let mut first := true
+  for amount in checkedAmounts do
+    unless first do b := setCheckedAmount b amount
+    first := false
+    unless Checked.checkedChecks b do throw (IO.userError "input outside the CheckedSerialized layout")
+    let ix := Checked.checkedIx (Checked.checkedAuthLength b)
+    unless readU64LE b (ix + 1) == amount do throw (IO.userError "amount")
+    let vm := scenarioVm c.image c.prog b 200000
+    let .halt .ok st := runFuel c.prog solanaBuiltinSyscallHandler 1000 vm
+      | throw (IO.userError "reference run did not succeed")
+    unless st.getReg 0 == 0 do throw (IO.userError "nonzero return")
+    let after := st.mem.input.data
+    for i in [83:90] do out := pushWord out (Checked.checkedDecode b i)
+    for i in [:83] do out := pushWord out (Checked.checkedDecode after i)
+    IO.println s!"amount {amount}, decimals {b.get! (ix + 9)}: {(vm.cu - st.cu).toInt} instructions, source {readU64LE b 160} → {readU64LE after 160}, destination {readU64LE b 21088} → {readU64LE after 21088}"
+    b := after
+  IO.FS.writeBinFile outPath out
+  IO.println s!"{checkedAmounts.length} steps, {out.size / 8} words"
+
 def main (args : List String) : IO Unit := do
-  let [elfPath, outPath] := args | throw (IO.userError "usage: solana-lift-replay <elf> <out>")
+  let (checked, elfPath, outPath) ← match args with
+    | [elfPath, outPath] => pure (false, elfPath, outPath)
+    | ["checked", elfPath, outPath] => pure (true, elfPath, outPath)
+    | _ => throw (IO.userError "usage: solana-lift-replay [checked] <elf> <out>")
   let elf ← IO.FS.readBinFile elfPath
   let digest := String.join ((sha256 elf).data.toList.map hexByte)
   unless digest == pinned do throw (IO.userError s!"ELF digest {digest} is not the pinned program")
+  if checked then return (← replayChecked elf outPath)
   let rc ← match SolanaLift.Refine.certifyRuntime features elf with
     | .ok c => pure c
     | .error e => throw (IO.userError e)

@@ -49,8 +49,9 @@ def checks (b : ByteArray) : Bool :=
   readU64LE b 10592 == 165 && b.get! 21016 == 255 && b.get! 21017 == 1 &&
   decide (9 ≤ readU64LE b (ixAt n - 8)) && b.get! (ixAt n) == 3
 
-private theorem image_at (b : ByteArray) (h o : Nat) (same : ∀ j, j < 31 → decode b (o + j) = imageWord b h j) :
-    ImageAt b h (decode b) o where
+/-- Words read from a token account record are that record's image. -/
+theorem image_at {w : Nat → Word} (b : ByteArray) (h o : Nat)
+    (same : ∀ j, j < 31 → w (o + j) = imageWord b h j) : ImageAt b h w o where
   lamports := by
     have := same 0 (by decide)
     rw [Nat.add_zero] at this
