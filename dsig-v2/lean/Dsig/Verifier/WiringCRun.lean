@@ -405,4 +405,248 @@ theorem checkBlocks_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok
 
 end check
 
+section run
+
+variable {F : Type} [LawfulIntegralDomain F]
+
+open Dsig.Verifier.WiringCDyn (evalAt_model)
+
+theorem sumTo_front (f : Nat → F) : ∀ m, sumTo f (m + 1) = add (f 0) (sumTo (fun k => f (k + 1)) m)
+  | 0 => by
+    show add zero (f 0) = add (f 0) zero
+    rw [LawfulCommRing.zero_add, add_zero]
+  | m + 1 => by
+    show add (sumTo f (m + 1)) (f (m + 1)) = add (f 0) (add (sumTo (fun k => f (k + 1)) m) (f (m + 1)))
+    rw [sumTo_front f m, add_assoc]
+
+/-- `sumFrom` adds the entries `sb + i ..` to the accumulator. -/
+theorem sumFrom_model (env : Env F) (t : St F) (sb nB : UInt64) (hb : sb.toNat + nB.toNat < 2 ^ 64) :
+    ∀ (m : Nat) (i : UInt64) (acc : F), nB.toNat - i.toNat = m → i.toNat ≤ nB.toNat →
+      (sumFrom (H := Model env) t sb nB i acc : F)
+        = add acc (sumTo (fun k => t.s.getD (sb.toNat + i.toNat + k) zero) m)
+  | 0, i, acc, hm, hi => by
+    have h : ¬ i < nB := fun h => by have := UInt64.lt_iff_toNat_lt.1 h; omega
+    rw [sumFrom, dite_eq_right_of_eq_false (eq_false h)]
+    show acc = add acc zero
+    rw [add_zero]
+  | m + 1, i, acc, hm, hi => by
+    have h : i < nB := UInt64.lt_iff_toNat_lt.2 (by omega)
+    have hi1 : (i + 1).toNat = i.toNat + 1 := toNat_succ' h
+    rw [sumFrom, dite_eq_left_of_eq_true (eq_true h), sumFrom_model env t sb nB hb m (i + 1) _ (by omega) (by omega),
+      sumTo_front, hi1]
+    simp only [add_def, get_def]
+    rw [u_add (by omega), add_assoc]
+    congr 2
+    apply congrArg (fun f => sumTo f m)
+    funext k
+    congr 1
+    omega
+
+/-- `blocksOk` bounds every block's variables from `i` on. -/
+theorem blocksOk_model (env : Env F) (n bw nB : UInt64) :
+    ∀ (m : Nat) (i : UInt64), nB.toNat - i.toNat = m → blocksOk (H := Model env) n bw nB i = true →
+      ∀ j, i.toNat ≤ j → j < nB.toNat → vB env bw j ≤ n.toNat
+  | 0, i, hm, _, j, hj1, hj2 => by omega
+  | m + 1, i, hm, hb, j, hj1, hj2 => by
+    have h : i < nB := UInt64.lt_iff_toNat_lt.2 (by omega)
+    have hi1 : (i + 1).toNat = i.toNat + 1 := toNat_succ' h
+    rw [blocksOk, dite_eq_left_of_eq_true (eq_true h)] at hb
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hb
+    rcases Nat.lt_or_ge i.toNat j with hij | hij
+    · exact blocksOk_model env n bw nB m (i + 1) (by omega) hb.2 j (by omega) hj2
+    · have hj : j = i.toNat := by omega
+      subst hj
+      unfold vB
+      rw [UInt64.ofNat_toNat]
+      exact UInt64.le_iff_toNat_le.1 hb.1
+
+/-- **The values.** From block `i`, `pushValues` pushes the blocks' values in order. -/
+theorem pushValues_model (env : Env F) (bw nB : UInt64) (p0 : Nat) (hp0 : p0 + eB env bw nB.toNat < 2 ^ 41)
+    (vals : Nat → F) :
+    ∀ (m : Nat) (i p : UInt64) (t : St F), nB.toNat - i.toNat = m → i.toNat ≤ nB.toNat →
+      p.toNat = p0 + eB env bw i.toNat → p0 + eB env bw nB.toNat ≤ t.s.length →
+      (∀ j, i.toNat ≤ j → j < nB.toNat → t.s.getD (p0 + eB env bw j + 4 * vB env bw j + 1) zero = vals j) →
+      pushValues (H := Model env) bw nB i p t
+        = ⟨t.s ++ (List.range m).map (fun k => vals (i.toNat + k)), t.d, t.ok⟩
+  | 0, i, p, t, hm, hi, _, _, _ => by
+    have h : ¬ i < nB := fun h => by have := UInt64.lt_iff_toNat_lt.1 h; omega
+    rw [pushValues, dite_eq_right_of_eq_false (eq_false h)]
+    simp
+  | m + 1, i, p, t, hm, hi, hp, hcov, hent => by
+    have h : i < nB := UInt64.lt_iff_toNat_lt.2 (by omega)
+    have hi1 : (i + 1).toNat = i.toNat + 1 := toNat_succ' h
+    have hvi : (blkVars (H := Model env) bw i).toNat = vB env bw i.toNat := by
+      unfold vB; rw [UInt64.ofNat_toNat]
+    have hmono : eB env bw (i.toNat + 1) ≤ eB env bw nB.toNat :=
+      psum_mono (fun k => 4 * vB env bw k + 2) (show i.toNat + 1 ≤ nB.toNat by omega)
+    have hE1 := eB_succ env bw i.toNat
+    have h4v : (4 * blkVars (H := Model env) bw i).toNat = 4 * vB env bw i.toNat := by
+      rw [u_mul (by rw [hvi]; simp; omega), hvi]; rfl
+    have hp4 : (p + 4 * blkVars (H := Model env) bw i).toNat = p0 + eB env bw i.toNat + 4 * vB env bw i.toNat := by
+      rw [u_add (by rw [h4v, hp]; omega), h4v, hp]
+    have hp41 : (p + 4 * blkVars (H := Model env) bw i + 1).toNat = p0 + eB env bw i.toNat + 4 * vB env bw i.toNat + 1 := by
+      rw [u_add (by rw [hp4]; simp; omega), hp4]; rfl
+    have hp42 : (p + 4 * blkVars (H := Model env) bw i + 2).toNat = p0 + eB env bw i.toNat + 4 * vB env bw i.toNat + 2 := by
+      rw [u_add (by rw [hp4]; simp; omega), hp4]; rfl
+    rw [pushValues, dite_eq_left_of_eq_true (eq_true h)]
+    dsimp only
+    rw [push_def, get_def, hp41, hent i.toNat (Nat.le_refl _) (by omega)]
+    rw [pushValues_model env bw nB p0 hp0 vals m (i + 1) _ _ (by omega) (by omega) (by rw [hp42, hi1, hE1]; omega) (by simp; omega)
+      (fun j hj1 hj2 => by
+        rw [hi1] at hj1
+        have hm2 : eB env bw (j + 1) ≤ eB env bw nB.toNat := psum_mono (fun k => 4 * vB env bw k + 2) (by omega)
+        rw [eB_succ] at hm2
+        dsimp only
+        rw [getD_append_left' _ _ _ ?_]
+        · exact hent j (by omega) hj2
+        · omega)]
+    simp only [List.range_succ_eq_map, List.map_cons, List.map_map, List.append_assoc, List.cons_append,
+      List.nil_append, Nat.add_zero, hi1, St.mk.injEq, and_true]
+    congr 2
+    refine List.map_congr_left (fun k _ => ?_)
+    simp only [Function.comp]
+    congr 1
+    omega
+
+/-- **The compiled receiver at the model.** On words the Rust side has checked (`hw`, `hok`) and
+blocks `recvOk` takes, run from an empty scratch list against the prover strategy `env.P` with the
+challenges `env.ch`: the run always ends its scratch list with the blocks' values, the claims it
+returns; and if it accepts, then at `r`, the first `μ` challenges, the shares pass the target check
+`target(r) + Σ_B s_B = 0`, and every block's compressed rounds from its share along its challenges
+end at `weightAt r (ρ_B ‖ bits(sel_B)) · value_B`. Hypotheses: `Char2 F`; `hw`, `hok` (Rust's
+`check_evaluable` and `validate_bounds`); `hrecv` (`receive`'s own first check); `hch` (the
+challenge list holds the `μ + Σ_B v_B` challenges the run draws). -/
+theorem receive_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok : (decode env.w).ok)
+    (bw nB : UInt64) (hrecv : recvOk (H := Model env) bw nB = true)
+    (hch : dB env bw (decode env.w).mu nB.toNat ≤ env.ch.length) :
+    (∃ mid, (receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).s
+        = mid ++ (List.range nB.toNat).map (valB env bw (decode env.w).mu)) ∧
+    ((receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).ok = true →
+      add ((decode env.w).target (rOf env (decode env.w).mu)) (sumTo (share env (decode env.w).mu) nB.toNat)
+          = zero ∧
+      ∀ j, j < nB.toNat →
+        scRunC (Qb env bw (decode env.w).mu j) 2 [] (share env (decode env.w).mu j) (rhoB env bw (decode env.w).mu j)
+          = mul ((decode env.w).weightAt (rOf env (decode env.w).mu)
+              (fullB env bw (decode env.w).bitVars (decode env.w).mu j)) (valB env bw (decode env.w).mu j)) := by
+  obtain ⟨hmuE, hmu64⟩ := muOf_mu env hw hok
+  have hmuN : (muOf (Model env)).toNat = (decode env.w).mu := by rw [hmuE]; exact u_ofNat (by omega)
+  have hbits : (decode env.w).bitVars = (env.w 0).toNat := rfl
+  rw [← hmuN, hbits]
+  rw [← hmuN] at hch
+  generalize hμ : (muOf (Model env)).toNat = μ at hch hmuN ⊢
+  -- what `recvOk` gives
+  have hr := hrecv
+  simp only [recvOk, Bool.and_eq_true, decide_eq_true_eq] at hr
+  obtain ⟨⟨⟨-, hn64⟩, hnB⟩, hbl⟩ := hr
+  have hn64' : (env.w 0).toNat < 64 := UInt64.lt_iff_toNat_lt.1 hn64
+  have hnB' : nB.toNat < 2 ^ 32 := by
+    have := UInt64.lt_iff_toNat_lt.1 hnB; rw [WiringCSound.pow2_toNat _ (by decide)] at this; exact this
+  have hv := blocksOk_model env (env.w 0) bw nB nB.toNat 0 (by simp) hbl
+  have hv' : ∀ j, j < nB.toNat → vB env bw j ≤ (env.w 0).toNat := fun j hj => hv j (Nat.zero_le _) hj
+  have hv63 : ∀ j, j < nB.toNat → vB env bw j ≤ 63 := fun j hj => by have := hv' j hj; omega
+  have heB : eB env bw nB.toNat ≤ nB.toNat * 254 :=
+    psum_le _ _ _ (fun k hk => by have := hv63 k hk; omega)
+  have heB' : nB.toNat * 254 ≤ (2 ^ 32 - 1) * 254 := Nat.mul_le_mul_right _ (by omega)
+  -- the draws and the shares
+  have h1 : drawN (H := Model env) (muOf (Model env)) (⟨[], 0, true⟩ : St F) = ⟨rOf env μ, μ, true⟩ := by
+    rw [drawN_model μ _ _ hμ]
+    simp [rOf]
+  have h2' : RecvOps.recv (H := Model env) (⟨rOf env μ, μ, true⟩ : St F) 0 nB
+      = ⟨rOf env μ ++ (List.range nB.toNat).map (share env μ), μ, true⟩ := by
+    rw [recv_def]; rfl
+  have hl2 : (rOf env μ ++ (List.range nB.toNat).map (share env μ)).length = μ + nB.toNat := by simp [rOf]
+  -- the target
+  obtain ⟨tl, e1, e2, e3⟩ := WiringCEval.evalAt_target_eq (env := env.wenv) hw hok
+    (rOf env μ ++ (List.range nB.toNat).map (share env μ)) 0 (by rw [hl2]; omega)
+  rw [← muOf_model] at e1 e3
+  have h3 : evalAt (H := Model env) true (⟨rOf env μ ++ (List.range nB.toNat).map (share env μ), μ, true⟩ : St F)
+      (muOf (Model env)) 0 = ⟨rOf env μ ++ (List.range nB.toNat).map (share env μ) ++ tl, μ, true⟩ := by
+    rw [evalAt_model]; dsimp only; rw [e1]
+  have hrv : WiringCSound.vec env.wenv.x 0 (muOf (Model env)) = rOf env μ := by
+    rw [WiringCDyn.vec_toNat_add _ _ _ (by simpa using (muOf (Model env)).toNat_lt), hμ]
+    simp [rOf, Env.wenv]
+  rw [hrv] at e3
+  have hsb : (Ops.len (H := Model env) (⟨rOf env μ, μ, true⟩ : St F)).toNat = μ := by
+    rw [len_def]; simp [rOf]; omega
+  have hsum : (sumFrom (H := Model env)
+      (⟨rOf env μ ++ (List.range nB.toNat).map (share env μ) ++ tl, μ, true⟩ : St F)
+      (Ops.len (H := Model env) (⟨rOf env μ, μ, true⟩ : St F)) nB 0
+      (WiringC.top (H := Model env) (⟨rOf env μ ++ (List.range nB.toNat).map (share env μ) ++ tl, μ, true⟩ : St F)) : F)
+      = add ((decode env.w).target (rOf env μ)) (sumTo (share env μ) nB.toNat) := by
+    rw [sumFrom_model env _ _ _ (by rw [hsb]; omega) nB.toNat 0 _ (by simp) (by simp)]
+    have htop : (WiringC.top (H := Model env)
+        (⟨rOf env μ ++ (List.range nB.toNat).map (share env μ) ++ tl, μ, true⟩ : St F) : F)
+        = (decode env.w).target (rOf env μ) := e3
+    rw [htop]
+    congr 1
+    refine sumTo_congr _ (fun k hk => ?_)
+    rw [hsb, UInt64.toNat_zero, Nat.add_zero, List.append_assoc, List.getD_eq_getElem?_getD,
+      List.getElem?_append_right (by simp [rOf]), List.getElem?_append_left (by simp [rOf]; omega)]
+    simp [rOf, hk]
+  -- the receiver's first part
+  unfold receive
+  rw [hrecv]
+  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, rd, word_def]
+  rw [h1, h2', h3, assertZero_def]
+  dsimp only
+  rw [hsum]
+  generalize hX : add ((decode env.w).target (rOf env μ)) (sumTo (share env μ) nB.toNat) = X
+  generalize hS3 : rOf env μ ++ (List.range nB.toNat).map (share env μ) ++ tl = S3
+  have hL3 : S3.length = μ + nB.toNat + tl.length := by rw [← hS3]; simp [rOf]; omega
+  have hp4 : (Ops.len (H := Model env) (⟨S3, μ, true && isZeroB X⟩ : St F)).toNat = S3.length := by
+    rw [len_def]; show (UInt64.ofNat S3.length).toNat = _; exact u_ofNat (by omega)
+  -- the blocks' rounds
+  obtain ⟨r1, r2, ⟨mid5, hmid5⟩, r4, r5⟩ := recvBlocks_model h2 env bw
+    (Ops.len (H := Model env) (⟨rOf env μ, μ, true⟩ : St F)) nB μ hv63 hch nB.toNat 0
+    (⟨S3, μ, true && isZeroB X⟩ : St F) (by simp) (by simp) (by simp [dB, psum])
+    (by simp only [UInt64.toNat_zero]; rw [hL3]; unfold eB at heB ⊢; simp [psum]; omega)
+    (by rw [hsb, hL3]; omega)
+    (fun j _ hj => by
+      rw [hsb, ← hS3, List.append_assoc, List.getD_eq_getElem?_getD,
+        List.getElem?_append_right (by simp [rOf]), List.getElem?_append_left (by simp [rOf]; omega)]
+      simp [rOf, hj])
+  simp only [UInt64.toNat_zero] at r4 r5
+  have heB0 : eB env bw 0 = 0 := rfl
+  rw [heB0] at r4 r5
+  generalize hR5 : recvBlocks (H := Model env) (Ops.len (H := Model env) (⟨rOf env μ, μ, true⟩ : St F)) bw nB 0
+    (⟨S3, μ, true && isZeroB X⟩ : St F) = R5 at r1 r2 hmid5 r4 r5
+  dsimp only at r1 r4 r5 hmid5
+  -- the final checks
+  have hmuP : (muOf (Model env)).toNat = dB env bw (muOf (Model env)).toNat (UInt64.toNat 0) := by
+    simp [dB, psum]
+  obtain ⟨⟨mid6, hmid6⟩, hchk⟩ := checkBlocks_model h2 env hw hok bw nB hv' hn64' hnB' S3.length
+    (by rw [hL3]; omega)
+    (fun j => scRunC (Qb env bw μ j) 2 [] (share env μ j) (rhoB env bw μ j)) (valB env bw μ) nB.toNat 0
+    (Ops.len (H := Model env) (⟨S3, μ, true && isZeroB X⟩ : St F)) (muOf (Model env)) R5 (by simp) (by simp)
+    (by rw [hp4]; rfl) hmuP (by rw [r4, hL3]; omega) (by rw [r4]; omega)
+    (fun j _ hj => by
+      have := r5 j (Nat.zero_le _) hj
+      simp only [Nat.sub_zero] at this
+      exact this)
+  generalize hR6 : checkBlocks (H := Model env) (muOf (Model env)) (env.w 0) bw nB 0
+    (Ops.len (H := Model env) (⟨S3, μ, true && isZeroB X⟩ : St F)) (muOf (Model env)) R5 = R6 at hmid6 hchk
+  -- the values
+  rw [pushValues_model env bw nB S3.length (by rw [hL3]; omega) (valB env bw μ) nB.toNat 0 _ R6 (by simp) (by simp)
+    (by rw [hp4]; rfl) (by rw [hmid6, List.length_append, r4]; omega)
+    (fun j _ hj => by
+      rw [hmid6, getD_append_left' _ _ _ (by
+        have hm2 : eB env bw (j + 1) ≤ eB env bw nB.toNat := psum_mono (fun k => 4 * vB env bw k + 2) (by omega)
+        rw [eB_succ] at hm2
+        rw [r4]; omega)]
+      have := (r5 j (Nat.zero_le _) hj).2
+      simp only [Nat.sub_zero] at this
+      exact this)]
+  refine ⟨⟨R6.s, by simp⟩, fun hok7 => ?_⟩
+  obtain ⟨hok5, hcl⟩ := hchk hok7
+  rw [r1] at hok5
+  simp only [Bool.true_and, isZeroB_iff] at hok5
+  refine ⟨hX ▸ hok5, fun j hj => ?_⟩
+  have := hcl j (Nat.zero_le _) hj
+  rw [hμ] at this
+  exact this
+
+end run
+
+#assert_std_axioms recvBlocks_model checkBlocks_model pushValues_model receive_model
+
 end Dsig.Verifier.WiringCRun
