@@ -1,6 +1,6 @@
 # Survey: the `Fp61` proof system and the descriptor pipeline
 
-- Commit read: `9a122570` (branch `main`), working tree on 2026-12-11. Paths below are relative to
+- Commit read: `b2ef0bf4` (branch `main`), working tree on 2026-12-11. Paths below are relative to
   `/Users/ember/dev/dregg-winter-workshop/dsig-v2/` unless they start with another top-level
   directory of the workshop.
 - Surveyor area: `fp61-and-descriptors`.
@@ -8,7 +8,7 @@
   `lean/Dsig/ConcreteSecurity/BinPcsAffine.lean` untracked (binary lane, not read);
   `crates/dsig-sheetpan/*` modified (not my area). Nothing in my crates was dirty.
 - Changed on 2026-12-10/11 inside my area: Rust only in `dsig-vulkan` (`gkr.rs`, `cpu.rs`,
-  `lib.rs`, `tests/differential.rs`, follow-on of the Keccak-GKR RMFE change `dac2c327`); Lean
+  `lib.rs`, `tests/differential.rs`, follow-on of the Keccak-GKR RMFE change `d60c2c1d`); Lean
   `Piop/{KeccakRmfe,BitVecReducer,Ext5Field,PiopKat,PiopZkKat,PiopZkEvalChecks,PiopZkSoundMain,SlabExtractorBridge,PointerLinkParts}`,
   `Compiler/{FutamuraSlabEmit,SlabPiopSound}`, `Emit/*Falsifiers*`, `Emit/Dcbor.lean` (linear-time
   decode), `ConcreteSecurity/{BinPcsPlan,BinPcsShipped,Audit}` and `lean-real` (toolchain move to
@@ -58,7 +58,7 @@ Local names used throughout (defined once here):
   `lean/Dsig/Compiler/`.
 - **Binary slab**: the other proof system (`dsig-binfield`, `dsig-slab`; `GF(2^64)` tables,
   `GF(2^320)` challenges, `BinPcs` opening). Called `dsig-spine` before 2026-12-07 (crate deleted
-  `ef73eafd`); several documents still use the old name.
+  `c6a4bea9`); several documents still use the old name.
 
 ---
 
@@ -203,7 +203,7 @@ Local names used throughout (defined once here):
   `DsigArk/JL.lean` header) [R].
 - **Used by**: nothing imports them; they are leaves [R: lakefiles]. The `Regime::JohnsonLinear`
   doc in Rust cites the ArkLib proof (`schedule.rs:88-93`) [R].
-- **State**: `lean-real` moved to `v4.37.0-rc2` on 2026-12-10 (`3555f9f9`). `lean-arklib` stays on
+- **State**: `lean-real` moved to `v4.37.0-rc2` on 2026-12-10 (`8f48a2c2`). `lean-arklib` stays on
   `v4.33.1` while it builds `../lean`, which is now `v4.37.0-rc2` (`lean/lean-toolchain`) [R]; whether
   `dsig` still builds under `v4.33.1` is unknown [I]. Comments in `lean-arklib/lakefile.toml` and
   `DsigArk/Johnson.lean` still say `lean-real` is on `v4.36.0` [R stale]. The two packages state the

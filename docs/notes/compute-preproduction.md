@@ -1,6 +1,6 @@
 # Encrypted inference preproduction plan
 
-16 December 2026 · compute proposal · planning baseline dbfac0fe1
+16 December 2026 · compute proposal · planning baseline 8001adf3a
 
 **Decision: proceed to private multi-host integration. Hold public testing.**
 The first release candidate is one unattended encrypted purchase across

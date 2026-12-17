@@ -1,6 +1,6 @@
 # Target 1b review: header, canopy paths, and 384-bit accounting
 
-Reviewed repository: `emberian/dregg-winter-workshop` at `117398aa20a95728dc7ba250b05658f32dfe07ca`.
+Reviewed repository: `emberian/dregg-winter-workshop` at `16e43650d431d42f679033d6e10435277a82b584`.
 
 ## Scope and status
 

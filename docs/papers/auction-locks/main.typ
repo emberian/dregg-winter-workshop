@@ -131,7 +131,7 @@ The three-custodian test clears Section 1’s book with terms $(10,100,5)$. At s
 #pagebreak()
 = Scope and reproduction
 
-*Code boundary.* In the Dregg workshop source #link("https://github.com/emberian/dregg-winter-workshop/tree/9832d307937371f7aa8b0865b7ef3b612c23395a")[revision `9832d3079373`], the Lean modules under `dsig-v2/lean/Dsig/DarkCoord/` separate the decoded and sealed settings.
+*Code boundary.* In the Dregg workshop source #link("https://github.com/emberian/dregg-winter-workshop/tree/519ebac2642dec2fbe9b30354e39486a4d1bb2cc")[revision `519ebac2642d`], the Lean modules under `dsig-v2/lean/Dsig/DarkCoord/` separate the decoded and sealed settings.
 
 - `DarkFbaSound.lean` checks decoded orders and fills. `DirectPayout.lean` proves `conserve`. `OrderLock.lean` adds the live book, with `settle_iff`, `recover_iff`, `exclusive`, `spent` and `erase_spec` specifying the local transitions.
 - `FbaBatchSound.lean` proves `batchR_sound`. For a canonical statement, a satisfying field witness for the batch constraint tape implies openings and a reference tick meeting `BatchSpec`. This relation uses fewer than $2^18$ orders, a 7-bit public tick and a 34-bit volume. Its lowest-price conclusion is conditional on positive volume. It does not directly furnish the decoded certificate, its zero-volume sentinel or a funded book.

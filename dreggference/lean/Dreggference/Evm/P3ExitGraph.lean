@@ -52,7 +52,7 @@ word variables and the share).
   27 first-tree query positions, so at most 222. The switching rows are zero
   off the 256 logical pairs, so the low side cannot be wider than 64 words:
   a first fold of 7 leaves 128 logical pairs for 192 rows (the run of
-  12946924e reached rank 128).
+  4cb206b57 reached rank 128).
 * The kernel vectors D need free blocks. Over the Cantor basis the high basis
   polynomial of share position `512 + g` is `X_g · W_9`, so a D supported on
   share pairs alone is `P · (1 + W_9)`: zero at domain positions 512 to 1023,

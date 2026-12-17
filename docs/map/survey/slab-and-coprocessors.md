@@ -1,6 +1,6 @@
 # Survey: slab and coprocessors
 
-Commit read: `9a122570` (branch `main`), 2026-12-11. Working tree at survey time: `dsig-v2/lean/Dsig/Spine/Batch.lean`
+Commit read: `b2ef0bf4` (branch `main`), 2026-12-11. Working tree at survey time: `dsig-v2/lean/Dsig/Spine/Batch.lean`
 and `dsig-v2/lean/Dsig/Spine/BinPcsBridge.lean` were modified and uncommitted (another lane, the opening's affine fold;
 `Batch.lean` grew from 1,767 to about 1,950 lines while I read it). Nothing else in my area was dirty.
 
@@ -81,7 +81,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
   `dsig-compress` tests `slab_akita_tiled.rs` [R rg].
 - **Overlaps**: none inside the area. The hiding spine does not use tiling: `ZkSlabProver::commit_with_mode` requires
   `data.len() == layout.words()` (the logical table) and `zk.rs` never calls `committed_table` or `is_tiled` [R `zk.rs:1091-1103`, rg].
-- **State**: tiling landed 2026-12-11 (`7fe5b596`) [R git log].
+- **State**: tiling landed 2026-12-11 (`1c31a285`) [R git log].
 
 ### 1.2 Claim batch
 
@@ -105,7 +105,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
   (b) `dsig-keccak-gkr::prove_committed_with` and the `dsig-agg` tick hand several claims straight to `pcs::open`, which batches them
   itself (`dsig-keccak-gkr/src/prover.rs:162-176` [R]); (c) `pointer_link::fold_shared` / `PointerLinkCo::prove_batch` is a local
   claim batch for claims sharing a block of variables (`pointer_link.rs:60-63` [R]), reused by the adjacent and aligned links.
-- **State**: added 2026-12-10 (`e774eb9b`), extended to tiling 2026-12-11 [R git log].
+- **State**: added 2026-12-10 (`c399761d`), extended to tiling 2026-12-11 [R git log].
 
 ### 1.3 Transparent slab spine (`SlabProver` / `SlabVerifier`)
 
@@ -190,7 +190,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
   with a verifier independent of the lane count; `dsig-agg` sponge wiring (1.23) is a parallel implementation of public `GF(2)` linear
   equations on a Keccak boundary table, with its own sum-check and own Lean (`wiringStmt_sound`); `KeccakSponge1BlockCo`'s pad check
   (1.21) does by one rank-1 check what `Wiring` would do with one constant per padded bit (`keccak.rs:12-15` [R]).
-- **State**: block split 2026-12-10 (`7833311a` touched its codec) [R git log].
+- **State**: block split 2026-12-10 (`3df387a0` touched its codec) [R git log].
 
 ### 1.6 Pointer link (`PointerLinkCo`)
 
@@ -221,9 +221,9 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
   `notes/ports/ports_bench.rs`, `examples/link_cost.rs` [R rg]. Production in `sem_vm`.
 - **Overlaps**: self-Shout (1.12) proves the same relation for a one-column arena with a different one-hot encoding (base-4 digits with
   an `(e_1, e_2)` guard vs mirror identity); the pointer-link header itself names "the write-once arena is one part with `s = 6` and one
-  column" (`pointer_link.rs:11-12` [R]). Channel (1.10) was the earlier bus for calls; `804b6323` (2026-12-09) moved `sem_vm` calls to
+  column" (`pointer_link.rs:11-12` [R]). Channel (1.10) was the earlier bus for calls; `43384d72` (2026-12-09) moved `sem_vm` calls to
   pointer links [R git log].
-- **State**: many changes 2026-12-09..11 (`804b6323`, `bbf55cb1`, `57b6f7b9`, `3370202d`, `a5fa9b2e`) [R git log]. **Stale Lean doc**:
+- **State**: many changes 2026-12-09..11 (`43384d72`, `9a584253`, `55db89f4`, `94c4da67`, `e3626794`) [R git log]. **Stale Lean doc**:
   `PointerLinkSound.lean:25-39` says "`PointerLinkCo::bind` draws `λ` and `λ2` with the other coefficients, **before** the prover sends
   `rv`" and presents `rust_order_attack` as an attack on the Rust; the Rust now draws them after the shares (`pointer_link.rs:810-818`,
   `draw_row_coins`) and its own doc cites `lambda_separation` as the soundness of that order [R both]. The theorems are still valid; the
@@ -247,7 +247,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
   `Dsig.Crypto.ZkSpine` hypotheses) [R `PointerLinkZk.lean:34-38`].
 - **Used by**: `panzk-zkvm` `sem_vm` hiding mode (calls, arena, hash ports) (`sem_vm.rs:57, 2462-2506, 4012` [R]); `sem_vm_v2.rs` tests.
 - **Overlaps**: `SelfShoutZkCo` (hiding arena lookup) and `ChannelZkCo` (hiding bus).
-- **State**: `3370202d` 2026-12-11 (reads only column words for `T_kc~(r)`).
+- **State**: `94c4da67` 2026-12-11 (reads only column words for `T_kc~(r)`).
 
 ### 1.8 Adjacent link (`AdjacentLinkCo`)
 
@@ -268,7 +268,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
 - **Used by**: `panzk-zkvm` `sem_vm` transparent mode (`sem_vm.rs:2282-2296, 3776` [R]); `notes/ports/ports_bench.rs`; tests in
   `panzk-zkvm/tests/sem_vm_ports.rs` [R rg]. New.
 - **Overlaps**: a special case of the pointer link with a fixed pointer (stated in both Rust and Lean).
-- **State**: new 2026-12-11 (`2e17caa4`).
+- **State**: new 2026-12-11 (`d8aa6112`).
 
 ### 1.9 Aligned link (`AlignedLinkCo`)
 
@@ -417,7 +417,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
   sheetpan (5 files); `RaggedSimdWordAndCo` in `sem_vm`; `WordAndCo` in `sem_vm`, `bundle.rs`, `sorted_gap_nft`, `labinius71` test [R rg].
 - **Overlaps**: `CircuitCo` (bit gates) proves the same kind of relation at bit granularity; `SLBC` AND rows (1.17) lower onto
   `WordAndZkCo`; there is no hiding SIMD or ragged variant (no `ZkCoProver` impl other than `WordAndZkCo` [R rg]).
-- **State**: `954dcbe1` (2026-12-10, `tile_lanes` as one `UniformWordBlock`).
+- **State**: `d8d63b4c` (2026-12-10, `tile_lanes` as one `UniformWordBlock`).
 
 ### 1.16 Integer multiplication (`IntMulCo`, `IntMulZkCo`)
 
@@ -477,7 +477,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
   `(4m + 3s + 29)/2^320`; it "aligns the challenge draw order with `binext_mul.rs`" (`BinExtRecursion.lean:7-38` [R]). A model of the
   transparent `BinExtMulCo`; `SimdBinExtMulCo` (what `sem_vm` runs) and `BinExtMulZkCo` not covered by name (`SemVmRefine.lean:1668-1671`
   says the proof is for `BinExtMulCo` and `sem_vm` runs the SIMD one) [R].
-- **Used by**: `SimdBinExtMulCo`/`BinExtMulZkCo` in `panzk-zkvm` `sem_vm` field rows (`f4b43f05`, 2026-12-11); `BinExtMulCo` in
+- **Used by**: `SimdBinExtMulCo`/`BinExtMulZkCo` in `panzk-zkvm` `sem_vm` field rows (`7977baf2`, 2026-12-11); `BinExtMulCo` in
   `dsig-sheetpan/src/fft_gkr.rs`, `labinius71` test, `notes/recursion/binext_mul_cost.rs` [R rg].
 
 ### 1.19 Boolean gate circuit (`CircuitCo`, `CircuitZkCo`)
@@ -515,7 +515,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
   `Piop/Core.lean`, `Ir/UnifiedSatAndDcbor.lean`) [R rg].
 - **Used by**: `dsig-slab::keccak` (1.21), `dsig-agg` (`batch`, `leanxmss`, `wiring`, `quasi`, `symphony_tick`), `dsig-sheetpan` (6 files),
   `dsig-compress` (`wrap.rs`, `leanxmss.rs`), `dsig-ring-switch::seam`, `dsig-vulkan` [R rg]. Production.
-- **State**: rewritten 2026-12-11: RMFE-packed layers (`dac2c327`), x86 cofactor kernel (`d62bbd89`).
+- **State**: rewritten 2026-12-11: RMFE-packed layers (`d60c2c1d`), x86 cofactor kernel (`7b1fa933`).
 
 ### 1.21 Keccak on the slab (`KeccakCo`, `KeccakSponge1BlockCo`)
 
@@ -529,7 +529,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
 - **Lean**: none for the pad check or the adapter.
 - **Used by**: `sem_vm` (companions of aligned/pointer hash ports), `dsig-sheetpan` (6 files incl. `sorted_gap_nft`, `unified`),
   `panzk-xorand/src/simd.rs`, `dsig-compress` tests, slab tests and examples [R rg].
-- **State**: `692c14bb` 2026-12-11 (pad check binds instances first).
+- **State**: `bc312239` 2026-12-11 (pad check binds instances first).
 
 ### 1.22 Keccak-p GKR, hiding (`dsig_keccak_gkr::zk`)
 
@@ -713,7 +713,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
    (`AlignedLinkCo`), multiset channel (`ChannelCo` / `ChannelZkCo`), public-table Shout (`ShoutCo` / `ShoutZkCo`), committed-arena Shout
    (`SelfShoutCo` / `SelfShoutZkCo`), Twist memory, the `dsig-agg` descriptor wiring, and the cross-proof hash anchor (`blinded_port`). Plus
    `dsig-sheetpan`'s `bshout` outside the area. Status: `ShoutCo`/`ShoutZkCo` have **no caller** [R rg]; `ChannelZkCo` is test-only [R rg];
-   `ChannelCo` survives in `sorted_gap_nft` and a compress test after `sem_vm` moved calls to pointer links (`804b6323`); `WordWiring` has one
+   `ChannelCo` survives in `sorted_gap_nft` and a compress test after `sem_vm` moved calls to pointer links (`43384d72`); `WordWiring` has one
    caller (`structured.rs`). Adjacent and aligned are new and transparent-only.
 2. **Two lookup protocols for the same relation [R].** `PointerLinkCo` (mirror-identity one-hot, Hotwire) and `SelfShoutCo` (base-4
    digits, `(e_1, e_2)` Hamming guard) both prove "this port reads entry `addr` of a committed arena"; the pointer-link header names the

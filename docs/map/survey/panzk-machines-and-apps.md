@@ -1,12 +1,12 @@
 # Survey: panzk machines, compilers and applications
 
-Commit read: `9a122570` (main), 2026-12-11. Working tree had uncommitted edits in
+Commit read: `b2ef0bf4` (main), 2026-12-11. Working tree had uncommitted edits in
 `dsig-v2/crates/dsig-sheetpan/` and `panzk/lean/PanZk/Bushel/VatProofs/CommonsMindSimulation.lean`
 (another lane); nothing in `panzk/crates/panzk-zkvm` was dirty when read. Paths below are from the
 workshop root; `Z/` = `panzk/crates/panzk-zkvm/src/`, `PZ/` = `panzk/lean/PanZk/`.
 
 Tags: **[R]** read at the cited `path:line`; **[I]** inferred. **[Inv]** = taken from
-`panzk/docs/ZKVM_INVENTORY.md` (2026-12-09, read whole) for files that `git diff 607f4a36 HEAD`
+`panzk/docs/ZKVM_INVENTORY.md` (2026-12-09, read whole) for files that `git diff 44821d33 HEAD`
 shows unchanged or touched only by the drift fixes of `DRIFT_LEDGER.md`; I spot-checked those
 citations where they carry weight (tab step, conservation kernel, emitters) and say so.
 
@@ -63,13 +63,13 @@ beyond the spot checks; `panzk-passkey-wasm/src/chan.rs` beyond its header.
   Two words in, one word out (wider data via arena records or the new carried inputs).
 - **New 2026-12-10/11** [R]: (1) the body tape is gone: a region runs by staged solving of its
   own emitted rows between effects (`CompiledWordWitness::compile_staged`, header `:6-13`; commits
-  `e487398f`, `b7efdfc5`); (2) calls are lookups of an 8-word record `(en, region, arg0, arg1,
+  `fb7af653`, `02545035`); (2) calls are lookups of an 8-word record `(en, region, arg0, arg1,
   fuel_in, ret0, fuel_out, status)` with no call id (`:24-33`); (3) ports and entry layout come
   from Lean (`SVB3`→`SVB5`, `SVE1`), Rust checks shape only (`:11-13`); (4) field rows in
   `GF(2^320)` (`FieldBlock`, `SimdBinExtMulCo`, `:2537-2550`); (5) adjacent ports (next lane of
   the same region), aligned ports (companion table entry per lane) including the 25-word Keccak-p
-  permutation port, carried inputs (`:343-357`, `:378-398`; `2e17caa4`); (6) tiling: transparent
-  proofs commit only live lanes per segment (`SemTileCounts`, `:1055-1066`; `7fe5b596`).
+  permutation port, carried inputs (`:343-357`, `:378-398`; `d8aa6112`); (6) tiling: transparent
+  proofs commit only live lanes per segment (`SemTileCounts`, `:1055-1066`; `1c31a285`).
 - **Hiding-mode gaps** [R]: the hiding mode refuses field rows ("the hiding mode proves no field
   rows", `:2552-2556`) and adjacent/aligned ports and carried inputs (`:2559-2561`). So every
   feature added on 2026-12-11 is transparent/Akita only.
@@ -128,7 +128,7 @@ beyond the spot checks; `panzk-passkey-wasm/src/chan.rs` beyond its header.
 - **Overlaps**: `WordCompile.compileWordRegion` (the Pancake/Bushel route to the same
   `WordCircuit` format, with a different cost model); `PZ/Zkvm/TotalFuel.lean`
   (`word_compile_total_sound`, no Rust consumer [Inv]).
-- **State**: rebuilt 2026-12-11 (`90458e0f`, `04f17a2d`, `351e860c`). The inventory's V2-1 name
+- **State**: rebuilt 2026-12-11 (`92b8fb97`, `5d431edb`, `0d640bfc`). The inventory's V2-1 name
   `compileSemRegion` no longer appears in the module doc [R `:1-41`].
 
 ### 1.3 `WPRG` / `WordCompile.WordCircuit` (constraint format)

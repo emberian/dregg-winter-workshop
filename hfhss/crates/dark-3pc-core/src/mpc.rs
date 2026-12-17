@@ -236,10 +236,10 @@ pub struct Checks {
     /// primitive's own pair-seed coin is the only sacrifice).
     pub pcg_verify: bool,
     /// Zero-shared re-randomization of the value and MAC shares the secret-weight check hands to a pair
-    /// ([`rss::RssBatch::verify`]; off: the 7ee5127 hand-off, in which custodian 1 reads custodian 0's MAC share of
+    /// ([`rss::RssBatch::verify`]; off: the 53b41ec hand-off, in which custodian 1 reads custodian 0's MAC share of
     /// `W^T r` and solves it for its own missing key part).
     pub rss_mask: bool,
-    /// `b` reveals its coin contribution only after `d` releases it (off: the c25e107 order, in which `a` could read
+    /// `b` reveals its coin contribution only after `d` releases it (off: the 00e099f order, in which `a` could read
     /// the coin before sending its re-share).
     pub pcg_order: bool,
 }
@@ -343,10 +343,10 @@ pub struct Party {
     /// Test only: the input-minus-mask openings `x - X` of `mul_map`.
     #[cfg(test)]
     pub e_views: Vec<Vec<u64>>,
-    /// Test only: run each primitive's own sacrifice on PCG products too (the 78e1e4e construction).
+    /// Test only: run each primitive's own sacrifice on PCG products too (the 07cd4fc construction).
     #[cfg(test)]
     pub force_prim_sac: bool,
-    /// Test only: take dealer-free truncation masks without rejecting `u >= p - 1` (the 5c0efdc construction).
+    /// Test only: take dealer-free truncation masks without rejecting `u >= p - 1` (the 4be35b9 construction).
     #[cfg(test)]
     pub no_mask_reject: bool,
     /// `pcg_rush` exploit: the coin contributions `a` already used.

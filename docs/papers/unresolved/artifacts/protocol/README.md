@@ -3,7 +3,7 @@
 These files preserve a research experiment separately from the workshop
 build. The patch adds the prefix market module and example and exposes one
 existing multiplication helper within the Rust crate. Its base is
-`a57c9cba62388c2e048ad3cf45ebd5da11d74be2` of
+`a3ebe70e5f9fce9c9bce368cdaea15a38ebb359a` of
 [the Dregg Winter Workshop](https://github.com/emberian/dregg-winter-workshop).
 Use a separate clean checkout with that revision and the workspace's locked
 dependencies, Rust 1.99.1, Unix sockets and enough memory for three proving

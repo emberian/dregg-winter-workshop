@@ -1,7 +1,7 @@
 # P-256 ECDSA descriptor: byte limbs, range pulls, Solinas fold, short scalars
 
 Follows `notes/probe-p256.md`, whose build plan this implements. Baseline is `p256_ecdsa`
-(13-bit limbs committed as bits, pinned at `aa6b697`).
+(13-bit limbs committed as bits, pinned at `57bb75a`).
 
 ## Variant A: `p256_ecdsa_a`
 
@@ -73,11 +73,11 @@ runs) and are not quiet timings; dedicated quiet-server numbers (three runs, `ta
 
 ### With the shared range pull and grouped inverses
 
-`p256_ecdsa_a_shared` (`p256EcdsaAShared_sound`, pinned at `edfef3a`) makes `ec`'s 270
+`p256_ecdsa_a_shared` (`p256EcdsaAShared_sound`, pinned at `a2f8c56`) makes `ec`'s 270
 range-checked columns the source terms of one pull against one multiplicity column. The
 hiding mode now commits one blinded inverse per group of up to 4 bus terms of a table, the size
 chosen per descriptor so that psi and the batch share one WHIR opening when they can
-(`dsig_piop::zk::psi_group_size`, `00e145e`). One run each on a Linux workstation, back to back (bytes
+(`dsig_piop::zk::psi_group_size`, `073b4a9`). One run each on a Linux workstation, back to back (bytes
 exact, times rough):
 
 | | committed cells | psi cells (k) | hiding proof | prove | non-hiding PIOP |

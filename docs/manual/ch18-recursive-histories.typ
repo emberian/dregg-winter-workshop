@@ -404,7 +404,7 @@ DWW_IVC_BLOCKS=8 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- \
 ```
 
 Compare the final state and the six verifier refusals. Timings and raw
-openings can vary. The recorded payment run used revision `963a97265`.
+openings can vary. The recorded payment run used revision `c88f9ce3b`.
 See `endpoint-recursion.md` and `guest-capacity.md` in `docs/notes`
 for the registration details. The companion note `evidence-plans.md`
 gives the delivery experiments.

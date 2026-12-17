@@ -771,7 +771,7 @@ function Diagram(props: PlateProps & {model: Model}) {
     <div class="ar-scope">
       <header><strong>06</strong><h2>Recompute the first root</h2>
         <a href={repoCode({path:"dsig-v2/crates/dsig-solana-wire/src/pcs.rs",from:523,to:569,
-          revision:"27354be1925c9ca0c1a270ae70bff58bd407b4f1",name:"hash_merkle_node",scope:"Everyday80",language:"Rust"})}
+          revision:"32ead062975f7ece77ce157cdcde02e13baecf9f",name:"hash_merkle_node",scope:"Everyday80",language:"Rust"})}
           target="_blank" rel="noopener noreferrer">Rust · hash inputs ↗</a>
       </header>
       <p>Tree 0 starts with salted leaf hashes. Keccak combines each pair with a domain byte, the level and the parent index.</p>

@@ -317,7 +317,7 @@ export function buildExchange(): HTMLElement {
   transaction.target = "_blank";
   transaction.rel = "noopener noreferrer";
   const guide = el("a", "", "How to reproduce these checks ↗");
-  guide.href = "https://github.com/emberian/dregg-winter-workshop/blob/130a5a72151a8dec45ae07fb766c5b6f9c6ba463/docs/notes/fi-private-exchange.md";
+  guide.href = "https://github.com/emberian/dregg-winter-workshop/blob/ec87f81324628e168a94e93fd4ef7b95687e4eeb/docs/notes/fi-private-exchange.md";
   guide.target = "_blank";
   guide.rel = "noopener noreferrer";
   const compare = div("ex-visibility",

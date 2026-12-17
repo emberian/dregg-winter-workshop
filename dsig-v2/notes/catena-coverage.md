@@ -2,7 +2,7 @@
 
 Measured with `cargo run --release -p dsig-catena --example corpus_coverage -- <catena-models>/src/catena`
 on catena-models `6ba010a` (89 `.hex` files once `qwen35_tile_cuda.hex` is left out; HIP dialect),
-catena-lang `dfad874`, dsig-v2 `bce8ee1`. The run took 63 minutes on a laptop.
+catena-lang `dfad874`, dsig-v2 `babc236`. The run took 63 minutes on a laptop.
 
 Sources:
 - 4 files are templates that catena-models fills in before compiling, so metacat cannot read them

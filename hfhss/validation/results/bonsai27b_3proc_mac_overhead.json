@@ -3,7 +3,7 @@
  "verified_gates_t8_local": {
   "what": "honest Mode A runs at 8 tokens, 2 threads per process, one shared laptop (load average 34-46 from other jobs: wall-clock is indicative only; bytes and rounds are deterministic)",
   "configs": {
-   "semi_honest_2012d40": {
+   "semi_honest_e7c52ff": {
     "wall_ms": 3626.0,
     "cos": 0.9999985,
     "bytes": 289789725,
@@ -11,7 +11,7 @@
     "offline": 219095539,
     "rounds": 562
    },
-   "mac_layer_f2691bd": {
+   "mac_layer_41c5d94": {
     "wall_ms": 5295.9,
     "cos": 0.9999992,
     "bytes": 401674181,
@@ -19,7 +19,7 @@
     "offline": 269940915,
     "rounds": 685
    },
-   "verified_gates_e97cb8d": {
+   "verified_gates_0c1452b": {
     "wall_ms": 9419.3,
     "cos": 0.999999,
     "bytes": 1750830443,
@@ -51,7 +51,7 @@
   "threads_per_process": 2,
   "tokens": 48,
   "before": {
-   "source": "commit 2012d40 (semi-honest primitives)",
+   "source": "commit e7c52ff (semi-honest primitives)",
    "runs": [
     {
      "wall_ms": 19203.7,
@@ -84,7 +84,7 @@
    ]
   },
   "after": {
-   "source": "commit f2691bd (authenticated shares)",
+   "source": "commit 41c5d94 (authenticated shares)",
    "runs": [
     {
      "wall_ms": 26917.9,
@@ -174,14 +174,14 @@
  "idle_build_box_48_tokens": {
   "what": "honest Mode A, 48 tokens, 3 custodian processes x 8 threads on a 32-core build box (load average about 10 at the end), two runs each",
   "revs": {
-   "2012d40": "semi-honest",
-   "4a194e3": "first MAC layer",
-   "1bab473": "verified gates, all checks",
-   "1bab473_norange": "verified gates without precondition range checks",
-   "1bab473_df": "verified gates, --dealer-free"
+   "e7c52ff": "semi-honest",
+   "dc56949": "first MAC layer",
+   "06c1cda": "verified gates, all checks",
+   "06c1cda_norange": "verified gates without precondition range checks",
+   "06c1cda_df": "verified gates, --dealer-free"
   },
   "runs": {
-   "1bab473_df_r1": {
+   "06c1cda_df_r1": {
     "wall_ms": 425970.9,
     "cos_y": 0.9999987,
     "peer_bytes": 44706979547,
@@ -189,7 +189,7 @@
     "offline_bytes": 41252764675,
     "online_rounds_max": 1660
    },
-   "1bab473_df_r2": {
+   "06c1cda_df_r2": {
     "wall_ms": 415372.7,
     "cos_y": 0.9999991,
     "peer_bytes": 44706979547,
@@ -197,7 +197,7 @@
     "offline_bytes": 41252764675,
     "online_rounds_max": 1660
    },
-   "1bab473_norange_r1": {
+   "06c1cda_norange_r1": {
     "wall_ms": 41392.8,
     "cos_y": 0.999999,
     "peer_bytes": 7126189355,
@@ -205,7 +205,7 @@
     "offline_bytes": 5278182483,
     "online_rounds_max": 875
    },
-   "1bab473_norange_r2": {
+   "06c1cda_norange_r2": {
     "wall_ms": 43605.9,
     "cos_y": 0.9999991,
     "peer_bytes": 7126189355,
@@ -213,7 +213,7 @@
     "offline_bytes": 5278182483,
     "online_rounds_max": 875
    },
-   "1bab473_r1": {
+   "06c1cda_r1": {
     "wall_ms": 57259.6,
     "cos_y": 0.9999991,
     "peer_bytes": 10873980843,
@@ -221,7 +221,7 @@
     "offline_bytes": 7419765971,
     "online_rounds_max": 1660
    },
-   "1bab473_r2": {
+   "06c1cda_r2": {
     "wall_ms": 55233.9,
     "cos_y": 0.9999991,
     "peer_bytes": 10873980843,
@@ -229,7 +229,7 @@
     "offline_bytes": 7419765971,
     "online_rounds_max": 1660
    },
-   "2012d40_r1": {
+   "e7c52ff_r1": {
     "wall_ms": 16779.2,
     "cos_y": 0.9999992,
     "peer_bytes": 1803632495,
@@ -237,7 +237,7 @@
     "offline_bytes": 1360640819,
     "online_rounds_max": 722
    },
-   "2012d40_r2": {
+   "e7c52ff_r2": {
     "wall_ms": 15717.0,
     "cos_y": 0.9999989,
     "peer_bytes": 1803632495,
@@ -245,7 +245,7 @@
     "offline_bytes": 1360640819,
     "online_rounds_max": 722
    },
-   "4a194e3_r1": {
+   "dc56949_r1": {
     "wall_ms": 25375.5,
     "cos_y": 0.9999991,
     "peer_bytes": 2504763671,
@@ -253,7 +253,7 @@
     "offline_bytes": 1679218035,
     "online_rounds_max": 911
    },
-   "4a194e3_r2": {
+   "dc56949_r2": {
     "wall_ms": 23540.3,
     "cos_y": 0.9999987,
     "peer_bytes": 2504763671,
@@ -263,35 +263,35 @@
    }
   },
   "summary": {
-   "2012d40": {
+   "e7c52ff": {
     "wall_s_mean": 16.2,
     "peer_GB": 1.8,
     "bytes_ratio": 1.0,
     "wall_ratio": 1.0,
     "rounds": 722
    },
-   "4a194e3": {
+   "dc56949": {
     "wall_s_mean": 24.5,
     "peer_GB": 2.5,
     "bytes_ratio": 1.39,
     "wall_ratio": 1.51,
     "rounds": 911
    },
-   "1bab473": {
+   "06c1cda": {
     "wall_s_mean": 56.2,
     "peer_GB": 10.87,
     "bytes_ratio": 6.03,
     "wall_ratio": 3.46,
     "rounds": 1660
    },
-   "1bab473_norange": {
+   "06c1cda_norange": {
     "wall_s_mean": 42.5,
     "peer_GB": 7.13,
     "bytes_ratio": 3.95,
     "wall_ratio": 2.62,
     "rounds": 875
    },
-   "1bab473_df": {
+   "06c1cda_df": {
     "wall_s_mean": 420.7,
     "peer_GB": 44.71,
     "bytes_ratio": 24.79,

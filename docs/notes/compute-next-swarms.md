@@ -1,6 +1,6 @@
 # Next encrypted node swarms
 
-Planning proposal · 16 December 2026 · baseline a57c9cba6
+Planning proposal · 16 December 2026 · baseline a3ebe70e5
 
 [Wave results and remaining gates](compute-host-compact.md) · [Recorded observations](compute-wave6.jsonl)
 
