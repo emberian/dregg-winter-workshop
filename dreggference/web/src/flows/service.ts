@@ -398,7 +398,7 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
   };
   if (!live) {
     render({ state: "reference", title: "Reference terms",
-      detail: "Live worker checks and new reservations are available on fi-demo.dregg.pro." });
+      detail: "Buying runs in the page on fi-demo.dregg.pro: this copy of the site is not that origin, so it shows the terms and the command-line buyer and reserves nothing." });
     refresh.outerHTML = link(site + "/#buy", "Open live service");
   } else {
     get<HTMLButtonElement>('[data-tab="browser"]').click();
