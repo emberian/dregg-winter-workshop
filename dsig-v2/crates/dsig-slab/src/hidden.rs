@@ -459,28 +459,6 @@ impl<'a> Tx<'a> {
         matches!(self.pads, Pads::Plain) || (!self.short && self.next == sends)
     }
 
-    /// Where the channel stands, for a [`Tx::replay`] from here.
-    pub fn mark(&self) -> TxMark {
-        TxMark { t: self.t.clone(), next: self.next, short: self.short, header_bound: self.header_bound }
-    }
-
-    /// Run `f` on a channel resumed at `mark`, over this channel's pads and a copy of the
-    /// transcript as it stood there. Given the same calls it sends what this channel sent from
-    /// `mark` on, so a prover can recompute a pass it already ran (a deterministic replay that
-    /// projects the same messages onto other weights). This channel is unchanged.
-    pub fn replay<R>(&self, mark: &TxMark, f: impl FnOnce(&mut Tx<'_>) -> R) -> R {
-        let mut t = mark.t.clone();
-        let pads = match &self.pads {
-            Pads::Plain => Pads::Plain,
-            Pads::Committed(p) => Pads::Committed(p),
-            #[cfg(test)]
-            Pads::Recording { pads, .. } => Pads::Committed(pads),
-            #[cfg(any(test, feature = "hiding-check"))]
-            Pads::Explained { view, .. } => Pads::Explained { view, pads: Vec::new() },
-        };
-        f(&mut Tx { t: &mut t, pads, next: mark.next, short: mark.short, header_bound: mark.header_bound })
-    }
-
     /// The transcript itself, in the transparent mode only, for a component that has no hiding
     /// implementation and absorbs its messages directly. In the hiding mode it is `None`, and
     /// the run no longer counts as hiding ([`Tx::used_exactly`] is `false`).
@@ -493,14 +471,6 @@ impl<'a> Tx<'a> {
             }
         }
     }
-}
-
-/// A position of a [`Tx`] ([`Tx::mark`]): the transcript as it stood and the pads used so far.
-pub struct TxMark {
-    t: BinTranscript,
-    next: usize,
-    short: bool,
-    header_bound: bool,
 }
 
 mod payload_seal {

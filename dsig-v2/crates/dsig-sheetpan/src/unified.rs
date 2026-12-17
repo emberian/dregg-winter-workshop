@@ -28,7 +28,7 @@ use crate::ring_frob_gkr::{RingFrobGkrProof, RingFrobGkrSpec};
 use crate::structured::{
     LaneRef, LinkRangeRule, LinkTripleRule, RangeSums, RowBinExtRegion, RowSimdBinExtCo, StridedSums,
     StructWordRegion, StructuredError, StructuredWordCo, eq_prefix, eq_range_sum, eq_shifted_range,
-    expand_binext_frob_weights, expand_gf64_frob_weights, read_quad_rounds, shift_bilinear,
+    expand_gf64_frob_weights, read_quad_rounds, shift_bilinear,
     tilde_beta_gf64, write_quad_rounds,
 };
 #[cfg(test)]
@@ -907,24 +907,71 @@ impl Coprocessor for UnifiedStepCo<'_> {
     }
 }
 
+/// What [`UnifiedStepCo`] sent before its table sum-check and what the weights of that
+/// sum-check are made from: the proof so far, the outer point and each argument's obligation.
+struct PrefixMessages {
+    proof: UnifiedStepProof,
+    r_outer: Vec<BinExt>,
+    bshout: Option<crate::bshout::BinExtShoutObligation>,
+    ring_frob: Option<crate::ring_frob_gkr::RingFrobGkrObligation>,
+    fft_gkr: Option<crate::fft_gkr::Radix4FftGkrObligation>,
+}
+
+/// `(Y^{2^f})^k` for `k < 5`.
+fn frob_y_powers(f: usize) -> [BinExt; 5] {
+    let mut y = BinExt::Y;
+    for _ in 0..f {
+        y = y.square();
+    }
+    let mut powers = [BinExt::ONE; 5];
+    for k in 1..5 {
+        powers[k] = powers[k - 1] * y;
+    }
+    powers
+}
+
+/// Add `coeff * (X^j)^{2^f}` at bit `j` of `word` for every `(word, f, coeff)`. The words of
+/// one `f` share their 64 bit weights.
+fn add_frob_words(w_table: &mut (impl WeightSink + ?Sized), mut entries: Vec<(usize, u16, BinExt)>) {
+    entries.sort_unstable_by_key(|&(_, f, _)| f);
+    let mut rest = entries.as_slice();
+    while let Some(&(_, f, _)) = rest.first() {
+        let (run, tail) = rest.split_at(rest.iter().position(|e| e.1 != f).unwrap_or(rest.len()));
+        let mut bits = [BinExt::ZERO; 64];
+        expand_gf64_frob_weights(&mut bits, f, BinExt::ONE);
+        w_table.add_word_product(&bits, |add| {
+            for &(word, _, coeff) in run {
+                add(&[word], coeff);
+            }
+        });
+        rest = tail;
+    }
+}
+
 impl<'a> UnifiedStepCo<'a> {
     /// Prove in the mode of `tx`. The proof carries the values as sent; the claim carries the
-    /// table's true value. The first six inner rounds are projected from the prefix's messages,
-    /// then the prefix is replayed from the same position of `tx` (same pads, same draws) to
-    /// bind the weights at their point.
+    /// table's true value. The messages before the table sum-check are sent once. Their weights
+    /// are added twice from the same draws: projected onto the table's low six variables for
+    /// the first six inner rounds, then bound at those rounds' point.
     fn prove_tx(&self, table: &Bits<'_>, tx: &mut Tx<'_>) -> Result<(UnifiedStepProof, Vec<Claim>), UnifiedError> {
         assert_eq!(table.words.len()*64,1usize<<table.layout.bit_vars());
-        let start = tx.mark();
+        let sent = self.prove_messages(table, tx)?;
+        let mut draws = Vec::new();
         let mut cross = crate::weight_sink::Cross::new(table.words);
-        let mut proof = self.prove_prefix_into(table, tx, &mut cross)?;
+        self.add_weights(table.layout, &sent, &mut |n| {
+            let drawn = tx.draw_challenges(n);
+            draws.extend_from_slice(&drawn);
+            drawn
+        }, &mut cross);
         let (rounds, point) = cross.rounds(LABEL_UNI_INNER, tx);
         let mut weights = vec![BinExt::ZERO; table.words.len()];
         let mut bound = crate::weight_sink::Bound::new(&point, &mut weights);
-        let replayed = tx.replay(&start, |again| self.prove_prefix_into(table, again, &mut bound))?;
-        assert_eq!(proof, replayed, "deterministic prefix replay");
+        let mut drawn = draws.iter().copied();
+        self.add_weights(table.layout, &sent, &mut |n| drawn.by_ref().take(n).collect(), &mut bound);
         let (inner, rho, table_val) = crate::weight_sink::finish(
             weights, table.words, LABEL_UNI_INNER, tx, rounds, point,
         );
+        let mut proof = sent.proof;
         proof.inner = inner;
         proof.table_val = tx.send(LABEL_UNI_VAL, &[table_val])[0];
         Ok((proof, vec![(rho, table_val)]))
@@ -950,11 +997,19 @@ impl<'a> UnifiedStepCo<'a> {
         Ok(vec![(rho, table_val)])
     }
 
-    /// Stop before the linear table sumcheck. Both the projection and
-    /// its replay must emit the same proof and additive weights.
+    /// Stop before the linear table sumcheck: send the messages, then add their weights
+    /// from the transcript's draws.
     pub(crate) fn prove_prefix_into(
         &self, table: &Bits<'_>, tx: &mut Tx<'_>, w_table: &mut (impl WeightSink + ?Sized),
     ) -> Result<UnifiedStepProof, UnifiedError> {
+        let sent = self.prove_messages(table, tx)?;
+        self.add_weights(table.layout, &sent, &mut |n| tx.draw_challenges(n), w_table);
+        Ok(sent.proof)
+    }
+
+    /// Everything the prover sends before the linear table sumcheck: the outer zero-check with
+    /// its finals and the lookup, Frobenius and FFT arguments.
+    fn prove_messages(&self, table: &Bits<'_>, tx: &mut Tx<'_>) -> Result<PrefixMessages, UnifiedError> {
         let layout = table.layout;
         self.bind_header_in(layout, tx)?;
 
@@ -1045,8 +1100,41 @@ impl<'a> UnifiedStepCo<'a> {
         // 2d. Optional Radix-4 Additive FFT GKR (folded into single inner sumcheck below!).
         let fft_res = self.spec.fft_gkr.as_ref().map(|fg| fg.prove_in(layout, table.words, tx));
 
+        let (bshout_proof, bshout) = bshout_res.unzip();
+        let (ring_frob_proof, ring_frob) = rf_res.unzip();
+        let (fft_gkr_proof, fft_gkr) = fft_res.unzip();
+        Ok(PrefixMessages {
+            proof: UnifiedStepProof {
+                outer, word_finals, be_finals,
+                bshout: bshout_proof,
+                ring_frob: ring_frob_proof,
+                fft_gkr: fft_gkr_proof,
+                inner: Vec::new(),
+                table_val: BinExt::ZERO,
+            },
+            r_outer,
+            bshout,
+            ring_frob,
+            fft_gkr,
+        })
+    }
+
+    /// Add the weights of the table sum-check that `sent` leaves to it, scaled by the powers of
+    /// the batching challenge. `draw` gives the challenges in the order
+    /// [`Self::linear_query`] reads them; given the same draws it adds the same weights.
+    fn add_weights(
+        &self,
+        layout: &Layout,
+        sent: &PrefixMessages,
+        draw: &mut dyn FnMut(usize) -> Vec<BinExt>,
+        w_table: &mut (impl WeightSink + ?Sized),
+    ) {
+        let k_w = self.spec.word_regions.len();
+        let k_be = self.spec.binext_regions.len();
+        let r_outer = &sent.r_outer;
+
         // 3. Draw inner batching & sub-protocol challenges.
-        let alpha_in = tx.draw_challenge();
+        let alpha_in = draw(1)[0];
         let mut a_cur = BinExt::ONE;
         let mut next_a = || {
             let v = a_cur;
@@ -1065,7 +1153,7 @@ impl<'a> UnifiedStepCo<'a> {
         // A term adds `coeff * eq(r_j, dst)` at bit `src(dst)` of one word per lane, so the terms
         // of one operation share its 64 bit weights and each lane emits a word and a coefficient.
         if k_w > 0 {
-            let gamma = tx.draw_challenge();
+            let gamma = draw(1)[0];
             let g2 = gamma.square();
             let eq_r_j = eq_table(&r_outer[..BIT_VARS]);
             let scales: Vec<BinExt> = self.spec.word_regions.iter().map(|_| next_a()).collect();
@@ -1143,16 +1231,18 @@ impl<'a> UnifiedStepCo<'a> {
 
         // 3c. BinExt regions inner weights (shared `gamma_be` & shared canonical tail point!).
         if k_be > 0 {
-            let gamma = tx.draw_challenge();
+            let gamma = draw(1)[0];
             let g2 = gamma.square();
             let g3 = g2 * gamma;
             let max_sv = self.spec.binext_regions.iter().map(|r| r.slot_vars).max().unwrap_or(0);
             let max_lv = self.spec.binext_regions.iter().map(|r| r.lane_vars).max().unwrap_or(0);
-            let tau_tail_bit = tx.draw_challenges(SLOT_BIT_VARS);
-            let tau_tail_slot_all = tx.draw_challenges(max_sv);
-            let tau_tail_lane_all = tx.draw_challenges(max_lv);
+            let tau_tail_bit = draw(SLOT_BIT_VARS);
+            let tau_tail_slot_all = draw(max_sv);
+            let tau_tail_lane_all = draw(max_lv);
             let tail_bits = eq_table(&tau_tail_bit[..BIT_VARS]);
             let tail_words = eq_table(&tau_tail_bit[BIT_VARS..]);
+            // `(word, f, coeff)`: `coeff * (X^j)^{2^f}` at bit `j` of `word`, over all regions.
+            let mut frob_words: Vec<(usize, u16, BinExt)> = Vec::new();
 
             for reg in &self.spec.binext_regions {
                 let sc = next_a();
@@ -1217,40 +1307,46 @@ impl<'a> UnifiedStepCo<'a> {
                         }
                     }
                 });
-                if !frob_acc.is_empty() {
-                    frob_acc.sort_unstable_by_key(|&(d, f, _)| (d, f));
-                    let mut idx = 0;
-                    while idx < frob_acc.len() {
-                        let (dst, f, mut coeff) = frob_acc[idx];
+                // A Frobenius image weighs bit `64 k + j` of its slot by
+                // `(Y^{2^f})^k (X^{2^f})^j`: five word terms of the X basis of `f mod 64`.
+                frob_acc.sort_unstable_by_key(|&(d, f, _)| (f, d));
+                let mut y_pows = (usize::MAX, [BinExt::ONE; 5]);
+                let mut idx = 0;
+                while idx < frob_acc.len() {
+                    let (dst, f, mut coeff) = frob_acc[idx];
+                    idx += 1;
+                    while idx < frob_acc.len() && frob_acc[idx].0 == dst && frob_acc[idx].1 == f {
+                        coeff ^= frob_acc[idx].2;
                         idx += 1;
-                        while idx < frob_acc.len() && frob_acc[idx].0 == dst && frob_acc[idx].1 == f {
-                            coeff ^= frob_acc[idx].2;
-                            idx += 1;
+                    }
+                    if coeff != BinExt::ZERO {
+                        let f = (f as usize) % BINEXT_BITS;
+                        if y_pows.0 != f {
+                            y_pows = (f, frob_y_powers(f));
                         }
-                        if coeff != BinExt::ZERO {
-                            let off = seg_bit_start + (dst << SLOT_BIT_VARS);
-                            w_table.expand::<BINEXT_BITS>(off, |dst| expand_binext_frob_weights(dst, f, coeff));
+                        let word = (seg_bit_start + (dst << SLOT_BIT_VARS)) >> BIT_VARS;
+                        frob_words.push((word, (f & 63) as u16, coeff));
+                        for k in 1..5 {
+                            frob_words.push((word + k, (f & 63) as u16, coeff * y_pows.1[k]));
                         }
                     }
                 }
-                if !gf64_acc.is_empty() {
-                    gf64_acc.sort_unstable_by_key(|&(d, w, f, _)| (d, w, f));
-                    let mut idx = 0;
-                    while idx < gf64_acc.len() {
-                        let (dst, w, f, mut coeff) = gf64_acc[idx];
+                gf64_acc.sort_unstable_by_key(|&(d, w, f, _)| (d, w, f));
+                let mut idx = 0;
+                while idx < gf64_acc.len() {
+                    let (dst, w, f, mut coeff) = gf64_acc[idx];
+                    idx += 1;
+                    while idx < gf64_acc.len()
+                        && gf64_acc[idx].0 == dst
+                        && gf64_acc[idx].1 == w
+                        && gf64_acc[idx].2 == f
+                    {
+                        coeff ^= gf64_acc[idx].3;
                         idx += 1;
-                        while idx < gf64_acc.len()
-                            && gf64_acc[idx].0 == dst
-                            && gf64_acc[idx].1 == w
-                            && gf64_acc[idx].2 == f
-                        {
-                            coeff ^= gf64_acc[idx].3;
-                            idx += 1;
-                        }
-                        if coeff != BinExt::ZERO {
-                            let off = seg_bit_start + (dst << SLOT_BIT_VARS) + ((w as usize) << BIT_VARS);
-                            w_table.expand::<64>(off, |dst| expand_gf64_frob_weights(dst, f, coeff));
-                        }
+                    }
+                    if coeff != BinExt::ZERO {
+                        let word = (seg_bit_start + (dst << SLOT_BIT_VARS) + ((w as usize) << BIT_VARS)) >> BIT_VARS;
+                        frob_words.push((word, f % 64, coeff));
                     }
                 }
 
@@ -1278,17 +1374,18 @@ impl<'a> UnifiedStepCo<'a> {
                     }
                 });
             }
+            add_frob_words(w_table, frob_words);
         }
 
         // 3d. Link ranges, link triples, and dynamic public statement word pins (shared `tau_r, tau_l, tau_p`!).
         let sc_link = next_a();
         let (r_vars, l_vars, p_vars) = self.spec.link_dims();
-        let tau_b = tx.draw_challenges(BIT_VARS);
-        let tau_r = tx.draw_challenges(r_vars);
-        let tau_l = tx.draw_challenges(l_vars);
-        let tau_p = tx.draw_challenges(p_vars);
-        let beta_t = tx.draw_challenge();
-        let beta_f = tx.draw_challenge();
+        let tau_b = draw(BIT_VARS);
+        let tau_r = draw(r_vars);
+        let tau_l = draw(l_vars);
+        let tau_p = draw(p_vars);
+        let beta_t = draw(1)[0];
+        let beta_f = draw(1)[0];
 
         let eq_tb = eq_table(&tau_b);
         let eq_tr = eq_table(&tau_r);
@@ -1335,67 +1432,50 @@ impl<'a> UnifiedStepCo<'a> {
                 }
             }
         });
-        for (fi, &wp) in self.spec.dynamic_positions.iter().enumerate() {
-            let coeff = sc_link * beta_f * eq_tr[fi];
-            if coeff != BinExt::ZERO {
-                let base = wp << BIT_VARS;
-                w_table.expand::<64>(base, |dst| expand_gf64_frob_weights(dst, 0, coeff));
+        w_table.add_gf64_product(|add| {
+            for (fi, &wp) in self.spec.dynamic_positions.iter().enumerate() {
+                let coeff = sc_link * beta_f * eq_tr[fi];
+                if coeff != BinExt::ZERO {
+                    add(&[wp], coeff);
+                }
             }
-        }
+        });
 
         // 3e. Optional BinExtShout linear obligations.
-        let bshout_proof = if let (Some(bs), Some((bs_proof, bs_ob))) = (&self.spec.bshout, bshout_res) {
+        if let (Some(bs), Some(bs_ob)) = (&self.spec.bshout, &sent.bshout) {
             let sc_arena = next_a();
             let sc_val = next_a();
             let sc_ind = next_a();
-            bs.accumulate_weights(layout, &bs_ob, sc_arena, sc_val, sc_ind, w_table);
-            Some(bs_proof)
-        } else {
-            None
-        };
+            bs.accumulate_weights(layout, bs_ob, sc_arena, sc_val, sc_ind, w_table);
+        }
 
         // 3e'. Optional RingFrobGkr linear obligations.
-        let ring_frob_proof = if let (Some(rf), Some((rf_proof, rf_ob))) = (&self.spec.ring_frob, rf_res) {
+        if let (Some(rf), Some(rf_ob)) = (&self.spec.ring_frob, &sent.ring_frob) {
             let sc_rf = next_a();
-            rf.accumulate_weights(layout, &rf_ob, sc_rf, w_table);
-            Some(rf_proof)
-        } else {
-            None
-        };
+            rf.accumulate_weights(layout, rf_ob, sc_rf, w_table);
+        }
 
         // 3e''. Optional Radix4FftGkr linear obligations.
-        let fft_gkr_proof = if let (Some(fg), Some((fg_proof, fg_ob))) = (&self.spec.fft_gkr, fft_res) {
+        if let (Some(fg), Some(fg_ob)) = (&self.spec.fft_gkr, &sent.fft_gkr) {
             let sc_cw = next_a();
             let sc_coeffs = next_a();
-            fg.accumulate_weights(layout, &fg_ob, sc_cw, sc_coeffs, w_table);
-            Some(fg_proof)
-        } else {
-            None
-        };
+            fg.accumulate_weights(layout, fg_ob, sc_cw, sc_coeffs, w_table);
+        }
 
         // 3f. Optional BinTranscript word-duplex identity.
         if let Some(ts) = &self.spec.transcript {
             let sc_tr = next_a();
-            let zeta = tx.draw_challenge();
-            let eta = tx.draw_challenge();
+            let zeta = draw(1)[0];
+            let eta = draw(1)[0];
             ts.accumulate_weights(layout, sc_tr, zeta, eta, w_table);
         }
 
         // 3g. Optional SqueezeCheckSpec polynomial squeeze-stream binding (homogeneous, target += 0).
         if let Some(sq) = &self.spec.squeeze {
             let sc_sq = next_a();
-            let zeta_sqz = tx.draw_challenge();
+            let zeta_sqz = draw(1)[0];
             sq.accumulate_weights(layout, sc_sq, zeta_sqz, w_table);
         }
-
-        Ok(UnifiedStepProof {
-            outer, word_finals, be_finals,
-            bshout: bshout_proof,
-            ring_frob: ring_frob_proof,
-            fft_gkr: fft_gkr_proof,
-            inner: Vec::new(),
-            table_val: BinExt::ZERO,
-        })
     }
 
     /// Return the public right-hand side and a function evaluating its
