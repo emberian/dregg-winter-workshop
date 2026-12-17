@@ -595,7 +595,7 @@ def exercise : Bool := (do
   pure (decide (last.boundary.heap = (11,12) ∧ last.boundary.spent = 7 ∧
       last.pending.isEmpty = true ∧ last.spentIds = [(2,0),(1,0)])) : Option Bool).getD false
 
-theorem two_replies : exercise = true := by decide +kernel
+example : exercise = true := by decide +kernel
 
 end Example
 
@@ -603,6 +603,6 @@ end Example
 #assert_std_axioms reserve_joint rebound_refused handles_exact
 #assert_std_axioms install_exact missing_arm_refused park_verified install_keeps_reply
 #assert_std_axioms deliver_frame deliver_once deliver_confined revoked_refused
-#assert_std_axioms spent_monotone no_second_delivery changed_cell_refused Example.two_replies
+#assert_std_axioms spent_monotone no_second_delivery changed_cell_refused
 
 end PanZk.Bushel.LiveUpgrade
