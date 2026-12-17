@@ -7,7 +7,7 @@ use super::{
     SparsePool5Tree, WalletPublicDescriptor, Zeroizing,
 };
 use dreggference_wire::{
-    pool5::{pool5_nullifier, POOL5_NOTE_PREIMAGE_LEN},
+    pool5::{pool5_input_index, pool5_nullifier, POOL5_NOTE_PREIMAGE_LEN},
     pool5_joinsplit::{
         pool5_joinsplit_memo_hash, prove_pool5_joinsplit_sbf, rfq, ExecutePool5JoinSplitArgs,
         Pool5JoinSplitForm::Banked,
@@ -75,7 +75,12 @@ impl DreggFiClientWallet {
         }
         let note = DrgPool5Note::standard(asset, amount, self.owner_root(), draw_os_bytes()?);
         let order = self.order_input(note)?;
-        let order_nf = pool5_nullifier(&order.sk_spend, &order.note.commitment(), 0, &scope);
+        let order_nf = pool5_nullifier(
+            &order.sk_spend,
+            &order.note.commitment(),
+            pool5_input_index(order.leaf_idx, order.is_dummy),
+            &scope,
+        );
         Ok(Invoice { note, order_nf })
     }
 

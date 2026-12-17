@@ -90,7 +90,7 @@ The number of outputs is a property of the particular proof statement. It determ
 
 The Solana JoinSplit uses one input root. Its flat depth-12 witness has 12,992 words, given by $4 thin 712 + 690 d$ at depth $d$. The banked circuit uses 13,410 words at that depth. Both expose the same 42 public words. The verifier, key digest and proof transcript have to agree on the compiled form. #link(<ch-compiler>)[Chapter 17] develops that distinction.
 
-A zero-value dummy makes room for a one-note payment in a two-input statement. It carries a nullifier even though the circuit waives the membership requirement. In an ordinary send, fresh randomness avoids a public constant marking every dummy. The bilateral quote protocol below deliberately reuses a dummy across revisions of one order.
+A zero-value dummy makes room for a one-note payment in a two-input statement. It carries a nullifier even though the circuit waives the membership requirement. Its leaf-index word has bit 63 set, an index no tree slot has, so its nullifier is never a live note's. In an ordinary send, fresh randomness avoids a public constant marking every dummy. The bilateral quote protocol below deliberately reuses a dummy across revisions of one order.
 
 #counterexample-box(
   "The same 100 units in both input slots",
