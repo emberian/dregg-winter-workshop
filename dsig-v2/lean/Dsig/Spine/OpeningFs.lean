@@ -1,6 +1,7 @@
 import Dsig.Spine.OpeningIop
 import Dsig.Spine.OpeningRounds
 import Dsig.Spine.OpeningExtract
+import Dsig.Spine.OpeningHonest
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -21,11 +22,9 @@ assumption named:
   permutations. It is the transform, not the opening's soundness: it says nothing until a state
   function is exhibited. `rbrPremises_sat` shows its premises are met together at every row.
 * `opening_fs_sound`: the opening's soundness at a random permutation, from `RbrFiatShamir`, the
-  round hypotheses `FoldRoundSound` and `QueryRoundSound` (`OpeningRounds`), the list bound
-  (`ListDecodes`) and honest list members (`HonestMembers`: for every word a member that is
-  `BinPcsMember.Honest` for the verifier's own evaluations, folding by a claim-independent `fold`;
-  `BinPcsVerifySound.constMember_honest` gives it for constant words, a member for every word is
-  open). The state
+  round hypotheses `FoldRoundSound` and `QueryRoundSound` (`OpeningRounds`) and the list bound
+  (`ListDecodes`). The list members are every word's honest member with the deployed fold
+  (`OpeningHonest.deployedMember`, honest by `honestMembers_deployed`). The state
   function is `openStateFs`: after the ring switch and each sum-check round, live when the column
   checks pass and the sum-check's claim is some list member's true partial sum, or the fold rounds
   are bad; at the end, the oracle verifier's accept. Its flip bound per round (`openStateFs_flip`)
@@ -56,6 +55,7 @@ open Dsig.BinField Dsig.Piop CommRingOps Dsig.Crypto.RingSwitchSubfield Dsig.Emi
 open Dsig.Spine Dsig.Spine.BinPcsVerify Dsig.Spine.FiatShamir Dsig.Spine.OpeningIop
 open Dsig.Spine.OpeningRounds (FoldRoundSound QueryRoundSound)
 open Dsig.Spine.OpeningExtract (Close ExtractedFalse extract0)
+open Dsig.Spine.OpeningHonest (HonestMembers deployedMember deployedFold honestMembers_deployed)
 open Dsig.ConcreteSecurity (Frac words)
 open Dsig.ConcreteSecurity.BinPcsPlan (Row)
 
@@ -506,14 +506,6 @@ theorem flip_member (r : Row) (claims : List (Claim E)) (fe : List E → List E 
   simp only [Nat.zero_add] at hx'
   exact decide_eq_true hx'
 
-/-- The members the verifier's own evaluations make honest: each word's member is `Honest` for
-`finalEvalOf` and `wEvalOf`, has the word as its table, and folds by `fold` (claim-independent). -/
-def HonestMembers (r : Row) (mem : (Nat → GF2_64) → List (Claim E) → BinPcsMember)
-    (fold : (Nat → GF2_64) → List (E × E) → List E) : Prop :=
-  ∀ w claims, (∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars) →
-    (mem w claims).Honest r.shape claims (finalEvalOf r.finalVars) (wEvalOf claims) ∧
-    (mem w claims).wTable = w ∧ (mem w claims).trueFinal = fold w
-
 theorem openStateFs_snoc (r : Row) (claims : List (Claim E)) (ms : List BinPcsMember)
     (bad : List (OpMsg × (E × E)) → Bool) (x0 : Nat → GF2_64) (pref : OpTx) (e : OpMsg × OpCoin) :
     openStateFs r claims ms bad x0 (pref ++ [e]) = (!claimsBad r claims &&
@@ -887,11 +879,11 @@ theorem openStateFs_flip (r : Row) (hr : r.shapeOk = true) (N : Nat → Nat)
     rw [Nat.mul_assoc]
     exact Nat.mul_le_mul_right _ hml
 
-/-- **The opening at a random permutation.** At a row of valid shape, for list members the
-verifier's own evaluations make honest (`hmem`), under the
+/-- **The opening at a random permutation.** At a row of valid shape, under the
 transform hypothesis `RbrFiatShamir r Q` and, at every committed word `x0`, the list of its close
 words within the bound (`ListDecodes`, `[CWYZ26]` Lemma 3.2) with the fold rounds and the query
-round sound round by round (`FoldRoundSound`, `QueryRoundSound` at per-round numerators `N`):
+round sound round by round (`FoldRoundSound`, `QueryRoundSound` at per-round numerators `N`, for
+the final polynomials `pcs::open` sends, `OpeningHonest.deployedFold`):
 every strategy within `Q` permutation queries outputs an accepted opening whose committed word
 (read off its query log) is false for its claims on at most
 `(Q + openRounds r) · max_i errOf r N i + 4 (Q + verifierCalls r)^2 / 2^384` of the permutations.
@@ -899,19 +891,21 @@ every strategy within `Q` permutation queries outputs an accepted opening whose 
 Who discharges what: `RbrFiatShamir` — a duplex-sponge Fiat–Shamir theorem (lazy sampling,
 extraction, capacity bound), not in the tree; `ListDecodes` — `[CWYZ26]` Lemma 3.2 (a Johnson bound),
 not in the tree; `FoldRoundSound` — `[CWYZ26]` Theorem 4.10 per fold and the query-walk link, not in
-the tree; `QueryRoundSound` — the agreement-set bound behind (4.13), not in the tree; `hmem` — the
-true sum-check of every word's polynomial with the affine fold `p_e + α p_o + β low(Y p_o)`, proved
-for constant words only (`BinPcsVerifySound.constMember_honest`). The ring switch, the sum-check
-rounds and the grinding credit are proved here. -/
+the tree; `QueryRoundSound` — the agreement-set bound behind (4.13), not in the tree. The list
+members' true sum-checks are every word's honest member with the deployed fold
+`p_e + α p_o + β low(Y p_o)` (`OpeningHonest.honestMembers_deployed`); the ring switch, the
+sum-check rounds and the grinding credit are proved here. -/
 theorem opening_fs_sound (r : Row) (hr : r.shapeOk = true) (Q : Nat) (N : Nat → Nat)
-    (mem : (Nat → GF2_64) → List (Claim E) → BinPcsMember)
-    (fold : (Nat → GF2_64) → List (E × E) → List E) (hmem : HonestMembers r mem fold)
     (hfs : RbrFiatShamir r Q)
     (hrounds : ∀ x0, ∃ ws bad goodFib, ListDecodes r x0 ws ∧
-      FoldRoundSound r.shape N (ws.map fold) (iopFoldAcc r x0) bad goodFib ∧
-      QueryRoundSound r.shape (ws.map fold) bad goodFib)
+      FoldRoundSound r.shape N (ws.map (deployedFold r)) (iopFoldAcc r x0) bad goodFib ∧
+      QueryRoundSound r.shape (ws.map (deployedFold r)) bad goodFib)
     (A : Strategy Output) (hA : A.Within Q) :
     permFrac (FsEvent r A) ≤ fsBound r Q (errOf r N) := by
+  let mem := deployedMember r
+  let fold := deployedFold r
+  have hmem : HonestMembers r mem fold :=
+    honestMembers_deployed r (Nat.le_of_lt (shape_facts r hr).2.2.1)
   have hch : ∀ x0, ∃ t : List (Nat → GF2_64) × (List (OpMsg × (E × E)) → Bool) ×
       (List (OpMsg × (E × E)) → List E → Nat → Bool),
       ListDecodes r x0 t.1 ∧ FoldRoundSound r.shape N (t.1.map fold) (iopFoldAcc r x0) t.2.1 t.2.2 ∧
