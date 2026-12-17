@@ -165,7 +165,8 @@ Rate-limited Devnet-only faucet route (5 drips / 60s per recipient). Request:
   "receive_descriptor": "base64 1728-byte public descriptor",
   "pool_scope": "64 hex digits",
   "asset": "usdc",
-  "amount": "25000000"
+  "amount": "25000000",
+  "note_salt": "48 hex digits"
 }
 ```
 
@@ -183,6 +184,10 @@ Response:
 ```
 
 The relay requires a descriptor matching `ownerRoot5` to encrypt the delivery.
+The wallet draws `note_salt` (24 random bytes). The relay deposits exactly
+`standard(mint, amount, ownerRoot5, note_salt)`, so the wallet knows the
+opening before the reply and checks `note_cm` against its own commitment.
+Opcode 97 publishes the full preimage on chain in either case.
 The deposit itself is public. The browser checks the returned scope, scans
 the public feed, and checks the matching note and inclusion path against the
 relay snapshot. The app constructs `https://explorer.solana.com/tx/<signature>?cluster=devnet` locally.
@@ -242,7 +247,8 @@ Pool5 L1 frames, including for an exact spend. Use the [JoinSplit memo
 hash](../crates/dreggference-wire/src/pool5_joinsplit.rs) over both decoded
 frames as the final argument to `pool5_spend_binding` for opcode 98.
 The other arguments are program, pool ID, relayer, zero token account
-and zero decimals. There is no public withdrawal. The relay can check
+and zero decimals. The funding spend pays nothing publicly; a public
+withdrawal is a direct JoinSplit (below). The relay can check
 the framing and binding. Only the wallet checks that the encrypted notes
 open its intended funding commitments.
 
@@ -309,6 +315,25 @@ withdrawal and include it in hexadecimal. The private recipient is the
 owner of the first output. Use the direct key and transcript to generate
 the proof. The relay requires both association checks.
 
+A public withdrawal is the same direct request with a nonzero
+`public_withdraw_amount` (in the statement and at the top level) and
+`recipient` set to the Solana wallet that receives it. Opcode 103 pays
+that amount from the pool's asset vault to the token account the
+recipient owns, and the fee to the relayer's; the proof binds recipient,
+relayer, both amounts and the memo hash, so a different payout account
+fails the receipt check on chain. The relay creates either token account
+if it is missing. The browser seals both outputs to itself (a zero note
+and the change) and reads the payout back from a public Devnet RPC.
+`layerless_spine` refuses a nonzero `public_withdraw_amount` with HTTP
+400: a Spine block has no payout. The settled transaction is listed in
+`recent_txs` as `withdraw_direct_l1`.
+
+Before a `direct_l1` settlement the relay publishes both frames on chain
+(opcodes 122 and 123): the program checks them against `memo_hash` and logs
+`["DRGMEMO1", memo_hash, count || (len || frame)*]` in the pool's history,
+and every append logs `["DRGLEAF1", leaf_index_le4, commitment]`. A relay
+that lost its ledger rebuilds those appends and pairs from these logs.
+
 The WIBE `sweep_and_graduate` action uses this same ordered pair and
 memo hash in the claim body, with `output_tree` set to `layerless_spine`.
 Its recipient directory and escrow checks also apply.
@@ -329,7 +354,8 @@ Response:
   "output_tree": "layerless_spine",
   "out0_leaf_index": "0",
   "out1_leaf_index": "1",
-  "output_tree_root": "64 hex digits"
+  "output_tree_root": "64 hex digits",
+  "public_withdraw_amount": "0"
 }
 ```
 
