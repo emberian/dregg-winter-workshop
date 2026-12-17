@@ -50,6 +50,7 @@ use core::fmt;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use dregg_authmesh::ConsumedDischarges;
 use dsig_field::fp::{Fp, P};
 use dsig_field::keccak::TurboShake256;
 use dsig_field::rng::XofRng;
@@ -68,6 +69,10 @@ use dsig_realcrypto::mlkem1024::{
 };
 use num_integer::Integer;
 
+use crate::authmesh_gate::{
+    Admitted, AuthmeshClaim, AuthmeshGate, AuthmeshRefusal, MLDSA44_PK_LEN, PinnedAuthenticator,
+    ReleaseRequest, claim_action, keyring_of,
+};
 use crate::lwe_estimator::{
     assert_lwe_security_tier, uniform_lwe_sigma, zeroize_bytes, zeroize_rings,
 };
@@ -213,6 +218,8 @@ pub enum GateReleaseError {
     UnauthenticatedDkgMessage { claimed_seat: usize },
     /// Gating predicate certificate/witness failed cryptographic trust-anchor or VDF verification.
     PredicateUnsatisfied,
+    /// A claim on an `Authmesh` gate was not admitted by this seat.
+    Authmesh(AuthmeshRefusal),
     /// Distinct `gate_id` collided on selector support or exhausted cover-free column isolation.
     SelectorCollision,
     /// `DRGWIBE1` ciphertext failed pre-extraction `Π_wf` (`LNP-Lite` shortness / non-sparse `U`)
@@ -273,16 +280,11 @@ pub enum GateCondition {
         email_lc: String,
         selector_domain_root: [u8; 32],
     },
-    /// Dynamic `Authmesh` capability policy gate verified via `PanZk` `AuthCtx` ZK authority proof
-    /// (supports non-monotone `verified_era <= max_era`, `RegionScope` prefix narrowing, `ops`
-    /// bitmasks, and fresh non-replayed `DischargeToken` caveats).
-    AuthmeshPolicy {
-        root: u64,
-        region_scope_hash: [u8; 32],
-        required_ops: u64,
-        max_era: u64,
-        auth_vk_anchor: [u8; 32],
-    },
+    /// `Authmesh` policy gate (`PanZk.Bushel.AuthmeshPolicyGate`): unlocks for a claimant who
+    /// presents a grant from the pinned root key and acts for that root, on an object the gate's
+    /// scope covers, for every required operation, at a seat whose era is at most `max_era`
+    /// ([`AuthmeshGate::check`]).
+    AuthmeshPolicy(AuthmeshGate),
 }
 
 impl GateCondition {
@@ -297,20 +299,18 @@ impl GateCondition {
             Self::PqtlsnGithubHandle { .. } => 0x04,
             Self::PqtlsnDnsOrigin { .. } => 0x05,
             Self::DkimEmail { .. } => 0x06,
-            Self::AuthmeshPolicy { .. } => 0x07,
+            Self::AuthmeshPolicy(_) => 0x07,
         }
     }
 
-    /// Whether blinded Witness-KEM extraction MUST verify that the witness cryptographically commits
-    /// to the claimant's one-time `eph_root` (prevents front-running/hijacking of recipient identity
-    /// or `Authmesh` policy witnesses).
+    /// Whether blinded Witness-KEM extraction MUST verify that the witness states the claimant's
+    /// one-time `eph_root`, which the attestation over an identity receipt covers. A claim on an
+    /// `Authmesh` gate states none: the claimant's own tag covers the `eph_root` and ciphertext
+    /// the seat is asked about ([`ReleaseRequest::BlindedShare`]).
     pub const fn requires_eph_root_binding(&self) -> bool {
         matches!(
             self,
-            Self::PqtlsnGithubHandle { .. }
-                | Self::PqtlsnDnsOrigin { .. }
-                | Self::DkimEmail { .. }
-                | Self::AuthmeshPolicy { .. }
+            Self::PqtlsnGithubHandle { .. } | Self::PqtlsnDnsOrigin { .. } | Self::DkimEmail { .. }
         )
     }
 
@@ -339,9 +339,7 @@ impl GateCondition {
                     return Err(GateReleaseError::InvalidParameters);
                 }
             }
-            Self::TheoremVerified { .. }
-            | Self::AttestedWebFact { .. }
-            | Self::AuthmeshPolicy { .. } => {}
+            Self::TheoremVerified { .. } | Self::AttestedWebFact { .. } | Self::AuthmeshPolicy(_) => {}
         }
         Ok(())
     }
@@ -409,19 +407,9 @@ impl GateCondition {
                 h.absorb(norm.as_bytes());
                 h.absorb(selector_domain_root);
             }
-            Self::AuthmeshPolicy {
-                root,
-                region_scope_hash,
-                required_ops,
-                max_era,
-                auth_vk_anchor,
-            } => {
-                h.absorb(b"DRG/WIBE/ID/v1/authmesh-policy");
-                h.absorb_u64(*root);
-                h.absorb(region_scope_hash);
-                h.absorb_u64(*required_ops);
-                h.absorb_u64(*max_era);
-                h.absorb(auth_vk_anchor);
+            Self::AuthmeshPolicy(gate) => {
+                h.absorb(b"DRG/WIBE/ID/v2/authmesh-policy");
+                h.absorb(&gate.bytes());
             }
         }
         h.digest32()
@@ -474,17 +462,18 @@ pub enum GatePredicateWitness {
         eph_root: [u8; 32],
         dkim_attestation: Option<(PqPublicKey, PqSignature)>,
     },
-    /// `PanZk` `AuthCtx` ZK authority proof witness certifying an attenuated `AuthGrant` chain,
-    /// `granted_ops`, non-monotone `verified_era <= max_era`, fresh discharges, and one-time `eph_root`.
-    AuthmeshPolicyProof {
-        root: u64,
-        region_scope_hash: [u8; 32],
-        granted_ops: u64,
-        verified_era: u64,
-        discharges_fresh: bool,
-        eph_root: [u8; 32],
-        proof_bytes: Vec<u8>,
-        vk_attestation: Option<(PqPublicKey, PqSignature)>,
+    /// A presented `Authmesh` grant: a chain of delegation links from the gate's root to the
+    /// claimant, each tagged with `ML-DSA-44` by the holder before it, the discharges of its
+    /// caveats, and the claimant's tag over what it asks the seat for
+    /// ([`AuthmeshGate::signing_message`]).
+    ///
+    /// `keys` are the verifying keys of the principals whose tags the seat checks (the root,
+    /// each holder on the chain, the verifier of each discharge), in any order. A key stands for
+    /// the principal its bytes name, and the root's must be the one the gate pins. The witness
+    /// states no era and no `eph_root`: the seat supplies both.
+    AuthmeshPresentation {
+        keys: Vec<[u8; MLDSA44_PK_LEN]>,
+        claim: AuthmeshClaim<core::convert::Infallible>,
     },
 }
 
@@ -549,21 +538,18 @@ impl GatePredicateWitness {
         match self {
             Self::PqtlsnGithubReceipt { eph_root, .. }
             | Self::PqtlsnDnsReceipt { eph_root, .. }
-            | Self::DkimEmailReceipt { eph_root, .. }
-            | Self::AuthmeshPolicyProof { eph_root, .. } => Some(*eph_root),
+            | Self::DkimEmailReceipt { eph_root, .. } => Some(*eph_root),
             Self::TheoremCertificate { .. }
             | Self::WebFactAttestation { .. }
-            | Self::TemporalVdfProof { .. } => None,
+            | Self::TemporalVdfProof { .. }
+            | Self::AuthmeshPresentation { .. } => None,
         }
     }
 
     /// Canonical 32-byte claim nullifier digest uniquely identifying this witness presentation
     /// (`H-03` per-seat witness/receipt replay prevention).
     pub fn claim_nullifier(&self, condition: &GateCondition, eph_root: &[u8; 32]) -> [u8; 32] {
-        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-        h.absorb(b"DRG/WIBE1/CLAIM-NF/v1");
-        h.absorb(&condition.gate_id());
-        h.absorb(eph_root);
+        let mut h = claim_nullifier_hasher(&condition.gate_id(), eph_root);
         match self {
             Self::TheoremCertificate { proof_transcript, .. } => {
                 h.absorb(&[0x01]);
@@ -606,16 +592,7 @@ impl GatePredicateWitness {
                 h.absorb_u64(dkim_header_bytes.len() as u64);
                 h.absorb(dkim_header_bytes);
             }
-            Self::AuthmeshPolicyProof { root, region_scope_hash, granted_ops, verified_era, eph_root: r, proof_bytes, .. } => {
-                h.absorb(&[0x07]);
-                h.absorb_u64(*root);
-                h.absorb(region_scope_hash);
-                h.absorb_u64(*granted_ops);
-                h.absorb_u64(*verified_era);
-                h.absorb(r);
-                h.absorb_u64(proof_bytes.len() as u64);
-                h.absorb(proof_bytes);
-            }
+            Self::AuthmeshPresentation { claim, .. } => absorb_authmesh_claim(&mut h, claim),
         }
         h.digest32()
     }
@@ -718,43 +695,46 @@ impl GatePredicateWitness {
         h.digest32()
     }
 
-    /// Compute canonical `Authmesh` policy proof digest bound to all policy fields + `eph_root`.
-    pub fn authmesh_policy_proof_digest(
-        root: u64,
-        region_scope_hash: &[u8; 32],
-        granted_ops: u64,
-        verified_era: u64,
-        discharges_fresh: bool,
-        eph_root: &[u8; 32],
-        proof_bytes: &[u8],
-    ) -> [u8; 32] {
-        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-        h.absorb(b"DRG/WIBE/AUTHMESH-WIT/v1");
-        h.absorb_u64(root);
-        h.absorb(region_scope_hash);
-        h.absorb_u64(granted_ops);
-        h.absorb_u64(verified_era);
-        h.absorb(&[u8::from(discharges_fresh)]);
-        h.absorb(eph_root);
-        h.absorb_u64(proof_bytes.len() as u64);
-        h.absorb(proof_bytes);
-        h.digest32()
-    }
-
-    fn verify_with_config(
+    /// What `seat` makes of this witness for `condition` and `request`: `Ok(None)` for a witness
+    /// that satisfies a condition with nothing to consume, `Ok(Some(_))` for an admitted claim
+    /// on an `Authmesh` gate, whose one-shot discharges the seat consumes when it releases.
+    fn check(
         &self,
-        max_temporal_vdf_steps: u64,
-        predicate_verifier: Option<&GatePredicateVerifierFn>,
+        seat: SeatView<'_>,
         condition: &GateCondition,
-    ) -> bool {
+        request: ReleaseRequest<'_>,
+    ) -> Result<Option<Admitted>, GateReleaseError> {
         if condition.validate().is_err() {
-            return false;
+            return Err(GateReleaseError::PredicateUnsatisfied);
         }
-        if let Some(verifier) = predicate_verifier
+        if let Some(verifier) = seat.predicate_verifier
             && !verifier(condition, self)
         {
-            return false;
+            return Err(GateReleaseError::PredicateUnsatisfied);
         }
+        if let ReleaseRequest::BlindedShare { eph_root, .. } = request
+            && condition.requires_eph_root_binding()
+            && self.bound_eph_root() != Some(*eph_root)
+        {
+            return Err(GateReleaseError::PredicateUnsatisfied);
+        }
+        if let (GateCondition::AuthmeshPolicy(gate), Self::AuthmeshPresentation { keys, claim }) =
+            (condition, self)
+        {
+            let era = seat.era.ok_or(AuthmeshRefusal::NoEra)?;
+            let ring = keyring_of(keys).ok_or(AuthmeshRefusal::KeyIndexShared)?;
+            let action = claim_action(&condition.gate_id(), request);
+            return Ok(Some(gate.check(&ring, claim, action, era, seat.consumed)?));
+        }
+        if self.satisfies_stateless(seat.max_temporal_vdf_steps, condition) {
+            Ok(None)
+        } else {
+            Err(GateReleaseError::PredicateUnsatisfied)
+        }
+    }
+
+    /// The conditions decided by the witness and the condition alone.
+    fn satisfies_stateless(&self, max_temporal_vdf_steps: u64, condition: &GateCondition) -> bool {
         let check_anchor = |digest: [u8; 32],
                             anchor: &[u8; 32],
                             att: &Option<(PqPublicKey, PqSignature)>|
@@ -904,68 +884,70 @@ impl GatePredicateWitness {
                 );
                 check_anchor(digest, selector_domain_root, dkim_attestation)
             }
-            (
-                GateCondition::AuthmeshPolicy {
-                    root,
-                    region_scope_hash,
-                    required_ops,
-                    max_era,
-                    auth_vk_anchor,
-                },
-                Self::AuthmeshPolicyProof {
-                    root: wit_root,
-                    region_scope_hash: wit_region,
-                    granted_ops,
-                    verified_era,
-                    discharges_fresh,
-                    eph_root,
-                    proof_bytes,
-                    vk_attestation,
-                },
-            ) => {
-                if wit_root != root
-                    || wit_region != region_scope_hash
-                    || (*granted_ops & *required_ops) != *required_ops
-                    || *verified_era > *max_era
-                    || !*discharges_fresh
-                    || *eph_root == [0u8; 32]
-                    || proof_bytes.is_empty()
-                {
-                    return false;
-                }
-                let digest = Self::authmesh_policy_proof_digest(
-                    *wit_root,
-                    wit_region,
-                    *granted_ops,
-                    *verified_era,
-                    *discharges_fresh,
-                    eph_root,
-                    proof_bytes,
-                );
-                check_anchor(digest, auth_vk_anchor, vk_attestation)
-            }
             _ => false,
         }
     }
 
-    /// Deterministically verify that `self` satisfies `condition` under `params` (checking both
-    /// any registered `params.predicate_verifier` callback and the encryptor-pinned anchor / VDF cap).
+    /// Whether a seat with `params` that has consumed no discharge would release the condition
+    /// key of `condition` for this witness (checking any registered `params.predicate_verifier`
+    /// callback, the encryptor-pinned anchor / VDF cap, and an `Authmesh` claim at `params.era`).
     pub fn verify_for(&self, params: &SecGatedParams, condition: &GateCondition) -> bool {
-        self.verify_with_config(
-            params.max_temporal_vdf_steps,
-            params.predicate_verifier.as_ref(),
+        self.check(
+            params.seat_view(&ConsumedDischarges::default()),
             condition,
+            ReleaseRequest::ConditionKey,
         )
+        .is_ok()
     }
+}
 
-    /// Deterministically verify that `self` satisfies `condition` under `DRGWIBE1` [`WitnessKemParams`].
-    pub fn verify_for_wibe(&self, params: &WitnessKemParams, condition: &GateCondition) -> bool {
-        self.verify_with_config(
-            params.max_temporal_vdf_steps,
-            params.predicate_verifier.as_ref(),
-            condition,
-        )
+/// What a seat brings to checking a witness.
+#[derive(Clone, Copy)]
+struct SeatView<'a> {
+    max_temporal_vdf_steps: u64,
+    predicate_verifier: Option<&'a GatePredicateVerifierFn>,
+    /// The seat's current era. An `Authmesh` claim is checked at it, never at an era the claim
+    /// states.
+    era: Option<u64>,
+    /// The one-shot discharges this seat has consumed.
+    consumed: &'a ConsumedDischarges,
+}
+
+impl From<AuthmeshRefusal> for GateReleaseError {
+    fn from(refusal: AuthmeshRefusal) -> Self {
+        Self::Authmesh(refusal)
     }
+}
+
+/// The hasher of a claim nullifier, with the gate and the claimant's `eph_root` absorbed.
+fn claim_nullifier_hasher(gate_id: &[u8; 32], eph_root: &[u8; 32]) -> TurboShake256 {
+    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    h.absorb(b"DRG/WIBE1/CLAIM-NF/v1");
+    h.absorb(gate_id);
+    h.absorb(eph_root);
+    h
+}
+
+fn absorb_authmesh_claim<P>(h: &mut TurboShake256, claim: &AuthmeshClaim<P>) {
+    h.absorb(&[0x07]);
+    h.absorb(&claim.nullifier_bytes());
+}
+
+/// Check a claim on an `Authmesh` gate with the seat's own authenticator, for the entry points
+/// that take one. A seat with a predicate hook releases only through witnesses the hook sees.
+fn check_presented<A: PinnedAuthenticator>(
+    seat: SeatView<'_>,
+    gate: &AuthmeshGate,
+    gate_id: &[u8; 32],
+    auth: &A,
+    claim: &AuthmeshClaim<A::Folded>,
+    request: ReleaseRequest<'_>,
+) -> Result<Admitted, AuthmeshRefusal> {
+    if seat.predicate_verifier.is_some() {
+        return Err(AuthmeshRefusal::HookNotConsulted);
+    }
+    let era = seat.era.ok_or(AuthmeshRefusal::NoEra)?;
+    gate.check(auth, claim, claim_action(gate_id, request), era, seat.consumed)
 }
 
 /// Public integer `SEC` sharing matrix `G = [g | G_hat] in Z^{N x k_sec}` with clearing scalar
@@ -1170,6 +1152,9 @@ pub struct SecGatedParams {
     pub max_temporal_vdf_steps: u64,
     /// Optional cryptographic / kernel predicate verifier callback enforced inside `verify_for`.
     pub predicate_verifier: Option<GatePredicateVerifierFn>,
+    /// The seat's current era, at which it checks claims on `Authmesh` gates. A seat without
+    /// one admits no such claim.
+    pub era: Option<u64>,
 }
 
 impl fmt::Debug for SecGatedParams {
@@ -1186,6 +1171,7 @@ impl fmt::Debug for SecGatedParams {
             .field("worst_case_accepted_noise", &self.worst_case_accepted_noise)
             .field("max_temporal_vdf_steps", &self.max_temporal_vdf_steps)
             .field("has_predicate_verifier", &self.predicate_verifier.is_some())
+            .field("era", &self.era)
             .finish()
     }
 }
@@ -1292,6 +1278,7 @@ impl SecGatedParams {
             worst_case_accepted_noise,
             max_temporal_vdf_steps: DEFAULT_MAX_TEMPORAL_VDF_STEPS,
             predicate_verifier: None,
+            era: None,
         })
     }
 
@@ -1299,6 +1286,21 @@ impl SecGatedParams {
     pub fn with_predicate_verifier(mut self, verifier: GatePredicateVerifierFn) -> Self {
         self.predicate_verifier = Some(verifier);
         self
+    }
+
+    /// Set the seat's current era.
+    pub fn with_era(mut self, era: u64) -> Self {
+        self.era = Some(era);
+        self
+    }
+
+    fn seat_view<'a>(&'a self, consumed: &'a ConsumedDischarges) -> SeatView<'a> {
+        SeatView {
+            max_temporal_vdf_steps: self.max_temporal_vdf_steps,
+            predicate_verifier: self.predicate_verifier.as_ref(),
+            era: self.era,
+            consumed,
+        }
     }
 
     /// Override the maximum `TemporalEpoch` VDF step limit enforced by `verify_for`.
@@ -1397,6 +1399,15 @@ impl Drop for SeatDkgPrivatePackage {
     }
 }
 
+/// What a `SecGatedRelease` seat has released and consumed.
+#[derive(Clone, Default)]
+struct SeatReleaseState {
+    /// `(gate_id, support)` released by this seat (`H1` collision & isolation guard).
+    released_gates: Vec<([u8; 32], Vec<usize>)>,
+    /// One-shot discharges consumed by admitted claims on `Authmesh` gates.
+    consumed_discharges: ConsumedDischarges,
+}
+
 /// Aggregated long-term secret share held by seat `seat_idx` after dealer-free `(t, N)` DKG
 /// (secrets redacted in `Debug` and zeroized on `Drop`; tracks released selector supports `H1`).
 pub struct SeatSecretShare {
@@ -1411,13 +1422,12 @@ pub struct SeatSecretShare {
     pub e_j: Vec<Ring71Coeff>,
     /// Per-seat post-quantum signing key authenticating outgoing partial release shares (`M2`).
     auth_sk: PqSecretKey,
-    /// Stateful registry of `(gate_id, support)` released by this seat (`H1` collision & isolation guard).
-    released_gates: Mutex<Vec<([u8; 32], Vec<usize>)>>,
+    release_state: Mutex<SeatReleaseState>,
 }
 
 impl Clone for SeatSecretShare {
     fn clone(&self) -> Self {
-        let snap = self.released_gates.lock().map(|g| g.clone()).unwrap_or_default();
+        let snap = self.release_state.lock().map(|g| g.clone()).unwrap_or_default();
         Self {
             seat_idx: self.seat_idx,
             crs_seed: self.crs_seed,
@@ -1426,7 +1436,7 @@ impl Clone for SeatSecretShare {
             s_j: self.s_j.clone(),
             e_j: self.e_j.clone(),
             auth_sk: self.auth_sk.clone(),
-            released_gates: Mutex::new(snap),
+            release_state: Mutex::new(snap),
         }
     }
 }
@@ -1450,32 +1460,51 @@ impl Drop for SeatSecretShare {
 }
 
 impl SeatSecretShare {
+    /// The one-shot discharges this seat has consumed.
+    fn consumed_discharges(&self) -> Result<ConsumedDischarges, GateReleaseError> {
+        let guard = self.release_state.lock().map_err(|_| GateReleaseError::InvalidParameters)?;
+        Ok(guard.consumed_discharges.clone())
+    }
+
+    /// Record the release of `gate_id` on support `supp`, refusing a selector collision, and
+    /// consume the one-shot discharges of the admitted `Authmesh` claim it is released for. A
+    /// refused release consumes nothing.
     fn check_and_record_support(
         &self,
         gate_id: &[u8; 32],
         supp: &[usize],
+        admitted: Option<&Admitted>,
     ) -> Result<(), GateReleaseError> {
         let mut guard = self
-            .released_gates
+            .release_state
             .lock()
             .map_err(|_| GateReleaseError::InvalidParameters)?;
-        if let Some((_, prev_supp)) = guard.iter().find(|(id, _)| id == gate_id) {
-            if prev_supp.as_slice() == supp {
-                return Ok(());
+        let gates = &guard.released_gates;
+        let released_before = match gates.iter().find(|(id, _)| id == gate_id) {
+            Some((_, prev_supp)) if prev_supp.as_slice() == supp => true,
+            Some(_) => return Err(GateReleaseError::SelectorCollision),
+            None => false,
+        };
+        if !released_before {
+            if gates.iter().any(|(_, prev_supp)| prev_supp.as_slice() == supp) {
+                return Err(GateReleaseError::SelectorCollision);
             }
-            return Err(GateReleaseError::SelectorCollision);
+            if !gates.is_empty()
+                && supp
+                    .iter()
+                    .all(|col| gates.iter().any(|(_, prev)| prev.binary_search(col).is_ok()))
+            {
+                return Err(GateReleaseError::SelectorCollision);
+            }
         }
-        if guard.iter().any(|(_, prev_supp)| prev_supp.as_slice() == supp) {
-            return Err(GateReleaseError::SelectorCollision);
-        }
-        if !guard.is_empty()
-            && supp
-                .iter()
-                .all(|col| guard.iter().any(|(_, prev)| prev.binary_search(col).is_ok()))
+        if let Some(admitted) = admitted
+            && !admitted.consume(&mut guard.consumed_discharges)
         {
-            return Err(GateReleaseError::SelectorCollision);
+            return Err(AuthmeshRefusal::DischargeConsumed.into());
         }
-        guard.push((*gate_id, supp.to_vec()));
+        if !released_before {
+            guard.released_gates.push((*gate_id, supp.to_vec()));
+        }
         Ok(())
     }
 
@@ -1866,7 +1895,7 @@ pub fn dkg_finalize_seat(
         s_j,
         e_j,
         auth_sk,
-        released_gates: Mutex::new(Vec::new()),
+        release_state: Mutex::new(SeatReleaseState::default()),
     })
 }
 
@@ -1978,11 +2007,37 @@ pub fn extract_partial_gated_os(
     condition: &GateCondition,
     witness: &GatePredicateWitness,
 ) -> Result<PartialExtractionShare, GateReleaseError> {
-    if !witness.verify_for(params, condition) {
-        return Err(GateReleaseError::PredicateUnsatisfied);
-    }
+    let admitted = witness.check(
+        params.seat_view(&share.consumed_discharges()?),
+        condition,
+        ReleaseRequest::ConditionKey,
+    )?;
     let mut rng = XofRng::from_os().map_err(|_| GateReleaseError::Entropy)?;
-    extract_partial_checked_with_rng(params, share, &condition.gate_id(), &mut rng)
+    extract_partial_checked_with_rng(params, share, &condition.gate_id(), admitted.as_ref(), &mut rng)
+}
+
+/// [`extract_partial_gated_os`] for a claim on an `Authmesh` gate checked with the seat's own
+/// authenticator `auth`: any [`PinnedAuthenticator`], so a seat can take a folded presentation
+/// ([`dregg_authmesh::CallAuthority::Folded`]) its authenticator understands. The claimant tags
+/// [`AuthmeshGate::signing_message`] for [`ReleaseRequest::ConditionKey`].
+pub fn extract_partial_presented_os<A: PinnedAuthenticator>(
+    params: &SecGatedParams,
+    share: &SeatSecretShare,
+    gate: &AuthmeshGate,
+    auth: &A,
+    claim: &AuthmeshClaim<A::Folded>,
+) -> Result<PartialExtractionShare, GateReleaseError> {
+    let gate_id = GateCondition::AuthmeshPolicy(*gate).gate_id();
+    let admitted = check_presented(
+        params.seat_view(&share.consumed_discharges()?),
+        gate,
+        &gate_id,
+        auth,
+        claim,
+        ReleaseRequest::ConditionKey,
+    )?;
+    let mut rng = XofRng::from_os().map_err(|_| GateReleaseError::Entropy)?;
+    extract_partial_checked_with_rng(params, share, &gate_id, Some(&admitted), &mut rng)
 }
 
 /// Alias matching concise call-sites: verifies `witness` against `condition` and generates seat's
@@ -2001,6 +2056,7 @@ pub(crate) fn extract_partial_checked_with_rng(
     params: &SecGatedParams,
     share: &SeatSecretShare,
     gate_id: &[u8; 32],
+    admitted: Option<&Admitted>,
     rng: &mut XofRng,
 ) -> Result<PartialExtractionShare, GateReleaseError> {
     if share.crs_seed != params.crs_seed
@@ -2015,7 +2071,7 @@ pub(crate) fn extract_partial_checked_with_rng(
         return Err(GateReleaseError::InvalidParameters);
     }
     let supp = params.cover_free_support(gate_id);
-    share.check_and_record_support(gate_id, &supp)?;
+    share.check_and_record_support(gate_id, &supp, admitted)?;
 
     let z_s = project_columns(&share.s_j, k, m_s, &supp);
     let e_proj = project_columns(&share.e_j, k, m_s, &supp);
@@ -3079,6 +3135,9 @@ pub struct WitnessKemParams {
     pub max_temporal_vdf_steps: u64,
     /// Optional custom predicate verifier callback.
     pub predicate_verifier: Option<GatePredicateVerifierFn>,
+    /// The seat's current era, at which it checks claims on `Authmesh` gates. A seat without
+    /// one admits no such claim.
+    pub era: Option<u64>,
 }
 
 impl fmt::Debug for WitnessKemParams {
@@ -3091,6 +3150,7 @@ impl fmt::Debug for WitnessKemParams {
             .field("beta_pdec", &self.beta_pdec)
             .field("max_honest_share_residual", &self.max_honest_share_residual)
             .field("worst_case_decode_noise", &self.worst_case_decode_noise)
+            .field("era", &self.era)
             .finish()
     }
 }
@@ -3260,6 +3320,7 @@ impl WitnessKemParams {
             wf_crs_cache: Arc::new(OnceLock::new()),
             max_temporal_vdf_steps: DEFAULT_MAX_TEMPORAL_VDF_STEPS,
             predicate_verifier: None,
+            era: None,
         })
     }
 
@@ -3286,6 +3347,21 @@ impl WitnessKemParams {
     pub fn with_predicate_verifier(mut self, verifier: GatePredicateVerifierFn) -> Self {
         self.predicate_verifier = Some(verifier);
         self
+    }
+
+    /// Set the seat's current era.
+    pub fn with_era(mut self, era: u64) -> Self {
+        self.era = Some(era);
+        self
+    }
+
+    fn seat_view<'a>(&'a self, consumed: &'a ConsumedDischarges) -> SeatView<'a> {
+        SeatView {
+            max_temporal_vdf_steps: self.max_temporal_vdf_steps,
+            predicate_verifier: self.predicate_verifier.as_ref(),
+            era: self.era,
+            consumed,
+        }
     }
 
     /// Expected compressed `U` byte length (`k * 70 * 6` = `18,060 B` for `Standard128`).
@@ -3443,6 +3519,8 @@ impl WitnessKemMasterPk {
 struct WibeSeatReplayState {
     consumed_u_keys: BTreeSet<[u8; 32]>,
     consumed_claim_keys: BTreeSet<[u8; 32]>,
+    /// One-shot discharges consumed by admitted claims on `Authmesh` gates.
+    consumed_discharges: ConsumedDischarges,
 }
 
 /// Aggregated 1-column `DRGWIBE1` secret share held by seat `seat_idx`, bound to
@@ -3477,12 +3555,21 @@ impl Clone for WitnessKemSeatShare {
 }
 
 impl WitnessKemSeatShare {
+    /// The one-shot discharges this seat has consumed.
+    fn consumed_discharges(&self) -> Result<ConsumedDischarges, GateReleaseError> {
+        let guard = self.replay_state.lock().map_err(|_| GateReleaseError::InvalidParameters)?;
+        Ok(guard.consumed_discharges.clone())
+    }
+
+    /// Record a query, refusing a repeated `U` or claim, and consume the one-shot discharges of
+    /// the admitted `Authmesh` claim it answers. A refused query consumes nothing.
     fn check_and_record_query(
         &self,
         crs_seed: &[u8; 32],
         gate_id: &[u8; 32],
         u_hash: &[u8; 32],
         claim_nullifier: &[u8; 32],
+        admitted: Option<&Admitted>,
     ) -> Result<(), GateReleaseError> {
         let u_key = {
             let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
@@ -3506,6 +3593,11 @@ impl WitnessKemSeatShare {
             .map_err(|_| GateReleaseError::InvalidParameters)?;
         if guard.consumed_u_keys.contains(&u_key) || guard.consumed_claim_keys.contains(&claim_key) {
             return Err(GateReleaseError::ReplayOrDuplicateQuery);
+        }
+        if let Some(admitted) = admitted
+            && !admitted.consume(&mut guard.consumed_discharges)
+        {
+            return Err(AuthmeshRefusal::DischargeConsumed.into());
         }
         guard.consumed_u_keys.insert(u_key);
         guard.consumed_claim_keys.insert(claim_key);
@@ -4285,6 +4377,77 @@ pub fn extract_blinded_partial_with_rng(
     merkle_path_i: &[[u8; 32]],
     rng: &mut XofRng,
 ) -> Result<BlindedPartialDecryption, GateReleaseError> {
+    let gate_id = wibe_seat_frame(params, share, condition, ct)?;
+    let admitted = witness.check(
+        params.seat_view(&share.consumed_discharges()?),
+        condition,
+        ReleaseRequest::BlindedShare { eph_root, ciphertext: &ct.wibe_memo_hash() },
+    )?;
+    let claim_nf = witness.claim_nullifier(condition, eph_root);
+    blinded_partial_of_checked_claim(
+        params,
+        share,
+        gate_id,
+        claim_nf,
+        admitted.as_ref(),
+        ct,
+        eph_root,
+        ek_eph_i,
+        merkle_path_i,
+        rng,
+    )
+}
+
+/// [`extract_blinded_partial_with_rng`] for a claim on an `Authmesh` gate checked with the
+/// seat's own authenticator `auth`: any [`PinnedAuthenticator`], so a seat can take a folded
+/// presentation ([`dregg_authmesh::CallAuthority::Folded`]) its authenticator understands. The
+/// claimant tags [`AuthmeshGate::signing_message`] for [`ReleaseRequest::BlindedShare`] with this
+/// `eph_root` and `ct.wibe_memo_hash()`.
+pub fn extract_blinded_partial_presented_with_rng<A: PinnedAuthenticator>(
+    params: &WitnessKemParams,
+    share: &WitnessKemSeatShare,
+    gate: &AuthmeshGate,
+    auth: &A,
+    claim: &AuthmeshClaim<A::Folded>,
+    ct: &WitnessKemCiphertext,
+    eph_root: &[u8; 32],
+    ek_eph_i: &[u8; MLKEM1024_EK_BYTES],
+    merkle_path_i: &[[u8; 32]],
+    rng: &mut XofRng,
+) -> Result<BlindedPartialDecryption, GateReleaseError> {
+    let gate_id = wibe_seat_frame(params, share, &GateCondition::AuthmeshPolicy(*gate), ct)?;
+    let admitted = check_presented(
+        params.seat_view(&share.consumed_discharges()?),
+        gate,
+        &gate_id,
+        auth,
+        claim,
+        ReleaseRequest::BlindedShare { eph_root, ciphertext: &ct.wibe_memo_hash() },
+    )?;
+    let mut h = claim_nullifier_hasher(&gate_id, eph_root);
+    absorb_authmesh_claim(&mut h, claim);
+    blinded_partial_of_checked_claim(
+        params,
+        share,
+        gate_id,
+        h.digest32(),
+        Some(&admitted),
+        ct,
+        eph_root,
+        ek_eph_i,
+        merkle_path_i,
+        rng,
+    )
+}
+
+/// The identity of `condition`, once the seat's share belongs to `params` and `ct` is a
+/// ciphertext of this ceremony under that condition.
+fn wibe_seat_frame(
+    params: &WitnessKemParams,
+    share: &WitnessKemSeatShare,
+    condition: &GateCondition,
+    ct: &WitnessKemCiphertext,
+) -> Result<[u8; 32], GateReleaseError> {
     condition.validate()?;
     if share.crs_seed != params.crs_seed
         || share.ceremony_id != params.ceremony_id
@@ -4292,21 +4455,32 @@ pub fn extract_blinded_partial_with_rng(
     {
         return Err(GateReleaseError::ReplayOrDuplicateQuery);
     }
-    let k = params.profile.module_rank();
     let gate_id = condition.gate_id();
     if share.seat_idx >= params.sharing.rows
-        || share.s_j.len() != k
+        || share.s_j.len() != params.profile.module_rank()
         || ct.gate_id != gate_id
         || ct.u_compressed.len() != params.u_compressed_bytes()
     {
         return Err(GateReleaseError::InvalidParameters);
     }
-    if condition.requires_eph_root_binding() && witness.bound_eph_root() != Some(*eph_root) {
-        return Err(GateReleaseError::PredicateUnsatisfied);
-    }
-    if !witness.verify_for_wibe(params, condition) {
-        return Err(GateReleaseError::PredicateUnsatisfied);
-    }
+    Ok(gate_id)
+}
+
+/// The seat's blinded share of `ct` for a claim it has checked. `admitted` is the claim on an
+/// `Authmesh` gate, whose one-shot discharges are consumed in the same step that records the
+/// query, after the ciphertext's own checks.
+fn blinded_partial_of_checked_claim(
+    params: &WitnessKemParams,
+    share: &WitnessKemSeatShare,
+    gate_id: [u8; 32],
+    claim_nf: [u8; 32],
+    admitted: Option<&Admitted>,
+    ct: &WitnessKemCiphertext,
+    eph_root: &[u8; 32],
+    ek_eph_i: &[u8; MLKEM1024_EK_BYTES],
+    merkle_path_i: &[[u8; 32]],
+    rng: &mut XofRng,
+) -> Result<BlindedPartialDecryption, GateReleaseError> {
     if mlkem1024::validate_ek(ek_eph_i).is_err()
         || !verify_eph_merkle_proof(eph_root, share.seat_idx, params.sharing.rows, ek_eph_i, merkle_path_i)
     {
@@ -4318,11 +4492,10 @@ pub fn extract_blinded_partial_with_rng(
 
     // C-02 / H-03 / H-04: Enforce per-seat replay & duplicate-`U` rejection BEFORE secret dot product!
     let ct_u_hash = ct.u_hash();
-    let claim_nf = witness.claim_nullifier(condition, eph_root);
-    share.check_and_record_query(&params.crs_seed, &gate_id, &ct_u_hash, &claim_nf)?;
+    share.check_and_record_query(&params.crs_seed, &gate_id, &ct_u_hash, &claim_nf, admitted)?;
 
     let mut inner = Ring71Acc::ZERO;
-    for row in 0..k {
+    for row in 0..params.profile.module_rank() {
         inner.add_assign(&share.s_j[row].to_ntt().mul(&u_hat[row].to_ntt()));
     }
     let p_dec = sample_bounded_matrix(rng, 1, 1, params.beta_pdec as i64)[0];
@@ -5030,6 +5203,11 @@ fn wibe_blinded_partial_auth_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authmesh_gate::{
+        AuthFailure, AuthGrant, CallAuthenticator, CallAuthority, CallEvidence, DelegationLink,
+        Digest50, DischargeToken, GrantScope, HostId, IdCommit, PrincipalGenesis, PrincipalId,
+        SignedDischarge, Target, ThirdPartyCaveat, discharge_message, link_message,
+    };
     use crate::pq_adaptor_sig::sign as pq_sign;
     use crate::pq_vdf::prove_streaming_checkpoints;
 
@@ -5399,6 +5577,244 @@ mod tests {
         (root, seeds, dks, paths)
     }
 
+    /// Symmetric test tags for principals named by their key bytes, so that a gate can pin the
+    /// root's key commitment without ML-DSA signing in this crate's tests.
+    #[derive(Default)]
+    struct MacPinned {
+        ring: dregg_authmesh::MacKeyring,
+        commits: std::collections::BTreeMap<PrincipalId, IdCommit>,
+    }
+
+    impl MacPinned {
+        fn enroll(&mut self, key: [u8; 32]) -> PrincipalId {
+            let genesis = PrincipalGenesis::of_key(&key);
+            self.ring.enroll(genesis.id(), key);
+            self.commits.insert(genesis.id(), genesis.commit());
+            genesis.id()
+        }
+
+        fn tag(&self, principal: PrincipalId, host: &HostId, message: &Digest50) -> Vec<u8> {
+            self.ring.tag(principal, &dregg_authmesh::host_bound_message(host, message)).unwrap()
+        }
+    }
+
+    impl CallAuthenticator for MacPinned {
+        type Folded = core::convert::Infallible;
+        fn verify(&self, principal: PrincipalId, message: &[u8], tag: &[u8]) -> bool {
+            self.ring.verify(principal, message, tag)
+        }
+        fn verify_folded(&self, _: PrincipalId, _: PrincipalId, _: &Digest50, proof: &Self::Folded) -> Option<AuthGrant> {
+            match *proof {}
+        }
+    }
+
+    impl PinnedAuthenticator for MacPinned {
+        fn commit_of(&self, principal: PrincipalId) -> Option<IdCommit> {
+            self.commits.get(&principal).copied()
+        }
+    }
+
+    const MESH_HOST: HostId = [0x5E; 32];
+    const MESH_TARGET: Target = (71, 42);
+    const SETTLE: u64 = 1 << 3;
+    const MESH_MAX_ERA: u64 = 50;
+
+    struct Mesh {
+        keys: MacPinned,
+        payer: PrincipalId,
+        payee: PrincipalId,
+        auditor: PrincipalId,
+        notary: PrincipalId,
+        gate: AuthmeshGate,
+    }
+
+    fn mesh() -> Mesh {
+        let mut keys = MacPinned::default();
+        let payer = keys.enroll([0xA1; 32]);
+        let payee = keys.enroll([0xA2; 32]);
+        let auditor = keys.enroll([0xA3; 32]);
+        let notary = keys.enroll([0xA9; 32]);
+        let gate = AuthmeshGate::of_root_key(
+            MESH_HOST,
+            &[0xA1; 32],
+            GrantScope::Object(MESH_TARGET.0, MESH_TARGET.1),
+            SETTLE,
+            MESH_MAX_ERA,
+        );
+        assert_eq!(gate.root(), payer);
+        Mesh { keys, payer, payee, auditor, notary, gate }
+    }
+
+    impl Mesh {
+        fn grant(&self, holder: PrincipalId, ops_mask: u64) -> AuthGrant {
+            AuthGrant {
+                root: self.payer,
+                holder,
+                scope: GrantScope::Object(MESH_TARGET.0, MESH_TARGET.1),
+                ops_mask,
+                offset: 0,
+                cap: 500,
+                expiry_era: MESH_MAX_ERA,
+                caveats: vec![],
+            }
+        }
+
+        /// The payer's tagged link to `grant`, presented by `caller` and tagged by `caller` for
+        /// `request`.
+        fn claim(
+            &self,
+            caller: PrincipalId,
+            grant: AuthGrant,
+            evidence: CallEvidence,
+            request: ReleaseRequest<'_>,
+        ) -> AuthmeshClaim<core::convert::Infallible> {
+            let own = AuthGrant::own(self.payer);
+            let link_tag = self.keys.tag(self.payer, &MESH_HOST, &link_message(&own, &grant));
+            let mut claim = AuthmeshClaim {
+                caller,
+                target: MESH_TARGET,
+                authority: CallAuthority::Chain(vec![DelegationLink { grant, tag: link_tag }]),
+                evidence,
+                tag: vec![],
+            };
+            let gate_id = GateCondition::AuthmeshPolicy(self.gate).gate_id();
+            let m = self.gate.signing_message(&gate_id, &claim, request);
+            claim.tag = self.keys.ring.tag(caller, &m).unwrap();
+            claim
+        }
+
+        fn discharge(&self, nonce: u64) -> CallEvidence {
+            let token = DischargeToken {
+                verifier: self.notary,
+                caveat_id: 4,
+                subject: self.payee,
+                target_scope: GrantScope::Object(MESH_TARGET.0, MESH_TARGET.1),
+                discharge_nonce: nonce,
+                call_bind: None,
+                expiry_era: MESH_MAX_ERA,
+            };
+            let tag = self.keys.tag(self.notary, &MESH_HOST, &discharge_message(&token));
+            CallEvidence { amplifier: None, discharges: vec![SignedDischarge { token, tag, transcript: None }] }
+        }
+    }
+
+    #[test]
+    fn authmesh_gate_releases_a_share_only_for_a_presented_grant_at_the_seats_era() {
+        let m = mesh();
+        let base = WitnessKemParams::setup(
+            SecGatedProfile::CompactEveryday,
+            SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
+            [0x4D; 32],
+        )
+        .unwrap();
+        let params = base.clone().with_era(MESH_MAX_ERA);
+        let mut dkg_rng = XofRng::from_seed([0x4E; 32]);
+        let (mpk, shares) = run_wibe_dealer_free_dkg_with_rng(&params, &mut dkg_rng).unwrap();
+        let cond = GateCondition::AuthmeshPolicy(m.gate);
+        let ct = encrypt_witness_kem_os(&params, &mpk, &cond, b"payer-tagged link").unwrap();
+        let ct_digest = ct.wibe_memo_hash();
+        let (eph_root, _seeds, dks, paths) = build_test_eph_tree(0x61, 3);
+        let (other_root, _, _, _) = build_test_eph_tree(0x62, 3);
+        let ours = ReleaseRequest::BlindedShare { eph_root: &eph_root, ciphertext: &ct_digest };
+        let theirs = ReleaseRequest::BlindedShare { eph_root: &other_root, ciphertext: &ct_digest };
+        let mut rng = XofRng::from_seed([0x4F; 32]);
+        let mut extract = |params: &WitnessKemParams, seat: usize, gate: &AuthmeshGate, claim: &AuthmeshClaim<core::convert::Infallible>| {
+            extract_blinded_partial_presented_with_rng(
+                params,
+                &shares[seat],
+                gate,
+                &m.keys,
+                claim,
+                &ct,
+                &eph_root,
+                dks[seat].encapsulation_key(),
+                &paths[seat],
+                &mut rng,
+            )
+        };
+        let refused = |r: AuthmeshRefusal| Err::<BlindedPartialDecryption, _>(GateReleaseError::Authmesh(r));
+
+        let good = m.claim(m.payee, m.grant(m.payee, SETTLE), CallEvidence::default(), ours);
+        // A seat with no era admits no claim.
+        assert_eq!(extract(&base, 0, &m.gate, &good), refused(AuthmeshRefusal::NoEra));
+        // A seat past the gate's last era. The grant is still live there: the gate decides.
+        let later = WitnessKemParams { era: Some(MESH_MAX_ERA + 1), ..base.clone() };
+        let long_grant = AuthGrant { expiry_era: MESH_MAX_ERA + 10, ..m.grant(m.payee, SETTLE) };
+        let long = m.claim(m.payee, long_grant, CallEvidence::default(), ours);
+        assert_eq!(extract(&later, 0, &m.gate, &long), refused(AuthmeshRefusal::PolicyNotSatisfied));
+        // The auditor presents the payee's link.
+        let as_auditor = m.claim(m.auditor, m.grant(m.payee, SETTLE), CallEvidence::default(), ours);
+        assert_eq!(extract(&params, 0, &m.gate, &as_auditor), refused(AuthmeshRefusal::Auth(AuthFailure::BadLinkTag)));
+        // A grant without the required operation verifies and does not satisfy the gate.
+        let read_only = m.claim(m.payee, m.grant(m.payee, 1), CallEvidence::default(), ours);
+        assert_eq!(extract(&params, 0, &m.gate, &read_only), refused(AuthmeshRefusal::PolicyNotSatisfied));
+        // A claim tagged for another `eph_root`.
+        let elsewhere = m.claim(m.payee, m.grant(m.payee, SETTLE), CallEvidence::default(), theirs);
+        assert_eq!(extract(&params, 0, &m.gate, &elsewhere), refused(AuthmeshRefusal::Auth(AuthFailure::BadCallTag)));
+        // A gate pinning a commitment whose index is the payer's but which is not the payer's
+        // key: the root is not the principal the seat holds there.
+        let mut at_payer = AuthmeshGate { root_commit: PrincipalGenesis::of_key(&[0xB1; 32]).commit(), ..m.gate };
+        at_payer.root_commit[..8].copy_from_slice(&m.payer.to_le_bytes());
+        assert_eq!(at_payer.root(), m.payer);
+        let action = claim_action(&GateCondition::AuthmeshPolicy(at_payer).gate_id(), ours);
+        assert_eq!(
+            at_payer.check(&m.keys, &good, action, MESH_MAX_ERA, &ConsumedDischarges::default()),
+            Err(AuthmeshRefusal::RootKeyNotPinned)
+        );
+        // A seat with a predicate hook does not take this path.
+        let hooked = params.clone().with_predicate_verifier(Arc::new(|_, _| true));
+        assert_eq!(extract(&hooked, 0, &m.gate, &good), refused(AuthmeshRefusal::HookNotConsulted));
+
+        let b0 = extract(&params, 0, &m.gate, &good).unwrap();
+        let b2 = extract(&params, 2, &m.gate, &good).unwrap();
+        // The same claim again at one seat.
+        assert_eq!(extract(&params, 0, &m.gate, &good), Err(GateReleaseError::ReplayOrDuplicateQuery));
+        drop(extract);
+        let d0 = unblind_partial_decryption(&dks[0], &b0).unwrap();
+        let d2 = unblind_partial_decryption(&dks[2], &b2).unwrap();
+        let opening = combine_and_decrypt_witness_kem(&params, &mpk, &ct, &[(0, d0), (2, d2)]).unwrap();
+        assert_eq!(opening.plaintext, b"payer-tagged link");
+    }
+
+    #[test]
+    fn authmesh_gate_consumes_a_one_shot_discharge_once_per_seat() {
+        let m = mesh();
+        let params = SecGatedParams::setup(
+            SecGatedProfile::CompactEveryday,
+            SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
+            [0x6D; 32],
+        )
+        .unwrap()
+        .with_era(MESH_MAX_ERA);
+        let (mpk, shares) = run_dealer_free_dkg_os(&params).unwrap();
+        let gate = m.gate;
+        let caveat = ThirdPartyCaveat { verifier: m.notary, caveat_id: 4 };
+        let held = AuthGrant { caveats: vec![caveat], ..m.grant(m.payee, SETTLE) };
+        let cond = GateCondition::AuthmeshPolicy(gate);
+        let ct = encrypt_offline_os(&params, &mpk, &cond, b"discharged payload").unwrap();
+        let claim = |nonce| m.claim(m.payee, held.clone(), m.discharge(nonce), ReleaseRequest::ConditionKey);
+        let release = |seat: usize, c: &AuthmeshClaim<core::convert::Infallible>| {
+            extract_partial_presented_os(&params, &shares[seat], &gate, &m.keys, c)
+        };
+
+        // Without the discharge the caveat holds the grant back.
+        let bare = m.claim(m.payee, held.clone(), CallEvidence::default(), ReleaseRequest::ConditionKey);
+        assert_eq!(release(0, &bare), Err(GateReleaseError::Authmesh(AuthmeshRefusal::PolicyNotSatisfied)));
+        let first = claim(77);
+        let p0 = release(0, &first).unwrap();
+        let p1 = release(1, &first).unwrap();
+        // Seat 0 has consumed discharge 77; seat 2 has not.
+        assert_eq!(
+            release(0, &first),
+            Err(GateReleaseError::Authmesh(AuthmeshRefusal::Auth(AuthFailure::DischargeReplayed)))
+        );
+        assert!(release(2, &first).is_ok());
+        // A fresh discharge is a fresh claim at seat 0.
+        assert!(release(0, &claim(78)).is_ok());
+        let sk = aggregate_condition_key(&params, &mpk, &cond, &[p0, p1]).unwrap();
+        assert_eq!(decrypt_with_condition_key(&params, &sk, &ct).unwrap(), b"discharged payload");
+    }
+
     #[test]
     fn drgwibe1_standard128_sizes_unbounded_claims_and_all_new_gate_conditions() {
         let params = WitnessKemParams::setup(
@@ -5440,7 +5856,7 @@ mod tests {
         assert_eq!(dec_crs, mpk.crs_seed);
         assert_eq!(dec_b, mpk.b_master);
 
-        // Build notary PQ keypair for `pqtlsn` / DKIM / Authmesh witnesses.
+        // Build notary PQ keypair for `pqtlsn` / DKIM witnesses.
         let mut notary_rng = XofRng::from_seed([0x88u8; 32]);
         let (notary_pk, notary_sk) = PqSecretKey::keygen_with_rng(
             PqAdaptorParams::new(SecurityTier::Everyday80),
@@ -5449,8 +5865,9 @@ mod tests {
         .unwrap();
         let notary_anchor = GatePredicateWitness::vk_anchor_digest(&notary_pk);
 
-        // Demonstrate Q = 40 distinct user onboardings (> SecGatedRelease's ~25 SelectorCollision cap!)
-        // with zero SelectorCollision, plus all 4 new GateCondition variants!
+        // Q = 40 distinct claims (more than SecGatedRelease's ~25 SelectorCollision cap) with zero
+        // SelectorCollision, over the three identity gates and the theorem gate. Authmesh gates
+        // have their own test below.
         for q_idx in 0..40u32 {
             let (eph_root, _seeds, dks, paths) = build_test_eph_tree((q_idx as u8).wrapping_add(1), 3);
             let (cond, wit) = match q_idx % 4 {
@@ -5527,39 +5944,7 @@ mod tests {
                         },
                     )
                 }
-                _ => {
-                    let region_hash = [0xABu8 ^ (q_idx as u8); 32];
-                    let proof_bytes = b"panzk-authctx-micro-voleith-proof".to_vec();
-                    let d = GatePredicateWitness::authmesh_policy_proof_digest(
-                        42,
-                        &region_hash,
-                        0b111,
-                        99,
-                        true,
-                        &eph_root,
-                        &proof_bytes,
-                    );
-                    let sig = pq_sign(&notary_sk, &d).unwrap();
-                    (
-                        GateCondition::AuthmeshPolicy {
-                            root: 42,
-                            region_scope_hash: region_hash,
-                            required_ops: 0b101,
-                            max_era: 100,
-                            auth_vk_anchor: notary_anchor,
-                        },
-                        GatePredicateWitness::AuthmeshPolicyProof {
-                            root: 42,
-                            region_scope_hash: region_hash,
-                            granted_ops: 0b111,
-                            verified_era: 99,
-                            discharges_fresh: true,
-                            eph_root,
-                            proof_bytes,
-                            vk_attestation: Some((notary_pk.clone(), sig)),
-                        },
-                    )
-                }
+                _ => sample_theorem_gate(q_idx as u8),
             };
 
             let payload = format!("50 USDC DRGPOOL5 claim_seed + AuthGrant #{q_idx}");

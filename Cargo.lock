@@ -2287,6 +2287,8 @@ version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
  "blake3",
+ "dregg-authmesh",
+ "dreggference-wire",
  "dsig-binfield",
  "dsig-certs",
  "dsig-field",
