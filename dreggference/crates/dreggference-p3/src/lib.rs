@@ -1,4 +1,12 @@
 //! Direct Pool5 binary WHIR. Experimental blinding, no general ZK claim.
+//!
+//! `lean/Dreggference/Evm/P3Hiding.lean` states what hiding means here and
+//! which parts are theorems. The 71 gate fields are one-time padded for every
+//! witness. Everything else a packet shows is a linear measurement of the
+//! committed shares, hidden where a rank condition on that tape holds. S03
+//! screens the condition before release, and the crate's tests reproduce
+//! sampled witness-free views with the real prover paths at one tape. Neither
+//! is a proof. ExitP has no screen and no such test.
 pub use dreggference_wire::pool5_joinsplit_evm::{
     EvmNote, Pool5JoinSplitEvmInput as Input, Pool5JoinSplitEvmPublic as Statement,
     Pool5JoinSplitEvmWitness as Witness,
@@ -21,7 +29,9 @@ pub fn transfer_key() -> [u8; 32] {
 }
 
 /// Prove with fresh private entropy. This also runs the S03 disclosure screen.
-/// A refusal must not release any of the attempted packet.
+/// A refusal must not release any of the attempted packet. Masks and salts
+/// are derived from the entropy together with the statement and the witness,
+/// so the same entropy under another input gives unrelated coins.
 pub fn prove_transfer(input: &Witness, entropy: &[u8; 32]) -> Result<(Statement, Vec<u8>), String> {
     if input.pub_out != 0 || input.recipient != [0; 20] {
         return Err("expected a shielded transfer".into());
