@@ -3,6 +3,8 @@ import Dreggference.Evm.Recording
 import Dreggference.Evm.TxPlainCircuit
 import Dreggference.Evm.TrieCall
 import Dreggference.Evm.Weth9Trie
+import Dreggference.Evm.TxPlainCycle
+import PanZk.Pool.PoolSpendSlabEmit
 
 /-!
 # `emit-evm-plain`: the plain transfers of a recorded mainnet block, each one circuit
@@ -29,6 +31,21 @@ after Jaune's run of the transaction.
 The first `count` (default 3), the first to a new account and the first legacy one are written as `<outDir>/plain_<index>.slcl`, `.run`
 (`TrieCall.emitCalls`, the Keccak permutations as coprocessor calls), `.pub` (the 48 public
 words) and `.sec` (the private inputs), and every one's shape and size is printed.
+
+## Runs for the recursive cycle
+
+A run is a maximal stretch of consecutive transactions that are all in the circuit's case: the
+steps a cycle receipt (`TxPlainCycle.plain_transfers`) chains from the root before the first to
+the root after the last. For each step the emitter evaluates the hypotheses `TxCycle.Named`
+puts on it: the published words name the transaction (`plainNamesB`, which decides
+`PlainNames`), its signature recovers to the named sender (`recoverSender`) and its gas limit
+is within the block's gas left after the transactions before it. Every run is printed with its
+length and what ends it. The first `runSteps` steps of the longest run are written for
+`tests/evm_plain_cycle.rs`: `<outDir>/plain_run_<j>.wprg` (`TxPlainCycle.plainStep`: the rows
+with every Keccak permutation as rows, its inputs declared, the root after at word 4),
+`plain_run_<j>.in` (its input words: the 48 public words, then the private ones) and
+`plain_run.roots` (the state root before the run and after each written step, from Jaune's
+replay, four little-endian words each).
 -/
 
 namespace Dreggference.Evm.TxPlainEmit
@@ -231,12 +248,35 @@ def plainWords (block : BlockContext) (tx : Jaune.Transaction) (snd : Address) (
     uS.kids ++ tKids ++ uC.kids
   return (S, pub, sec, uC.after)
 
+/-- One transaction of the block in the circuit's case, as a step of a run. -/
+structure RunStep where
+  index : Nat
+  shape : PlainShape
+  pub : List UInt64
+  sec : List UInt64
+  before : Raw
+  after : Raw
+  /-- `TxCycle.Named`'s hypotheses on this step, evaluated. -/
+  named : Bool
+
+/-- The maximal stretches of consecutive covered transactions, as (first index, length). -/
+def runsOf (covered : Array Bool) : List (Nat × Nat) := Id.run do
+  let mut out : Array (Nat × Nat) := #[]
+  let mut start : Option Nat := none
+  for c in covered, i in [0:covered.size] do
+    match c, start with
+    | true, none => start := some i
+    | false, some a => out := out.push (a, i - a); start := none
+    | _, _ => pure ()
+  if let some a := start then out := out.push (a, covered.size - a)
+  return out.toList
+
 def bytesOf (ws : List UInt64) : ByteArray := ws.foldl (fun b (x : UInt64) =>
   (List.range 8).foldl (fun b i => b.push (UInt8.ofNat (x.toNat / 256 ^ i))) b) ByteArray.empty
 
 /-! ## The run -/
 
-def run (dir out : String) (count : Nat) : IO UInt32 := do
+def run (dir out : String) (count runSteps : Nat) : IO UInt32 := do
   let r ← load dir
   let st0 ← liftE "pre-state" (preState r)
   let T0 ← liftE "state trie" (trieOf r.pre r.preRoot)
@@ -265,6 +305,8 @@ def run (dir out : String) (count : Nat) : IO UInt32 := do
   let mut plainNew := 0
   let mut plain := 0
   let mut reasons : Std.HashMap String Nat := {}
+  let mut steps : Array (Option RunStep) := #[]
+  let mut whyNot : Array String := #[]
   for raw in r.transactions, i in [0:r.transactions.size] do
     let tx ← match decodeRaw raw with
       | .ok tx => pure tx
@@ -277,18 +319,33 @@ def run (dir out : String) (count : Nat) : IO UInt32 := do
     match FastRun.Transaction.runFast block before bout tx accepted with
     | .error e => throw (IO.userError s!"tx {i}: {e.render}")
     | .ok (res, bout') =>
+      let gasBefore := p.executionGasUsed
       p := Body.Prefix.ofBlockOutput res.state bout'
-      accepted := accepted + 1
       let (T', S') ← liftE s!"tx {i}" (applyStep r.touched before p.state T S)
       match notPlain block before tx snd with
-      | some why => reasons := reasons.insert why (reasons.getD why 0 + 1)
+      | some why =>
+        reasons := reasons.insert why (reasons.getD why 0 + 1)
+        steps := steps.push none
+        whyNot := whyNot.push why
       | none =>
         match plainWords block tx snd T with
-        | .error why => reasons := reasons.insert s!"plain: {why}" (reasons.getD s!"plain: {why}" 0 + 1)
+        | .error why =>
+          reasons := reasons.insert s!"plain: {why}" (reasons.getD s!"plain: {why}" 0 + 1)
+          steps := steps.push none
+          whyNot := whyNot.push s!"plain: {why}"
         | .ok (shape, pub, sec, after) =>
         unless rootOf after = rootOf T' do
           throw (IO.userError s!"tx {i}: the three updates do not give the trie after Jaune's run")
         unless res.gasSettlement.gasUsed = 21000 do throw (IO.userError s!"tx {i}: gas used is not 21000")
+        let x : List PanZk.Zkvm.CycleCounter.Word := (pub.drop 8).map (·.toBitVec)
+        let recovers := match recoverSender block.chainId tx with
+          | .ok s => s == snd
+          | .error _ => false
+        let named := TxPlainCycle.plainNamesB x block tx snd && recovers &&
+          decide (tx.gasLimit ≤ block.gasLimit - gasBefore) && TxPlainCycle.plainGas x == 21000
+        unless named do throw (IO.userError s!"tx {i}: the step's words do not name it as TxCycle.Named states")
+        steps := steps.push (some ⟨accepted, shape, pub, sec, rootOf T, rootOf T', named⟩)
+        whyNot := whyNot.push ""
         plain := plain + 1
         let isNew := shape.rcp.isNew
         if isNew then plainNew := plainNew + 1
@@ -304,6 +361,7 @@ def run (dir out : String) (count : Nat) : IO UInt32 := do
           emitted := emitted + 1
           if isNew then emittedNew := emittedNew + 1
           if isLegacy then emittedLegacy := emittedLegacy + 1
+      accepted := accepted + 1
       T := T'
       S := S'
   let before := p.state
@@ -315,6 +373,35 @@ def run (dir out : String) (count : Nat) : IO UInt32 := do
   (T, S) ← liftE "withdrawals and requests" (applyStep r.touched before p.state T S)
   let ok := rootOf T = word32 r.postRoot
   IO.println s!"{r.transactions.size} transactions: {plain} plain transfers in the circuit's case ({plainNew} to a new account), {emitted} emitted; the rest: {reasons.toList}"
+  -- runs of consecutive covered transactions
+  let runs := runsOf (steps.map Option.isSome)
+  let ends (a n : Nat) : String :=
+    let before := if a = 0 then "the block's first transaction" else s!"tx {a - 1}: {whyNot.getD (a - 1) ""}"
+    let after := if a + n ≥ steps.size then "the block's last transaction" else s!"tx {a + n}: {whyNot.getD (a + n) ""}"
+    s!"after {before}; before {after}"
+  let lens := runs.map (·.2)
+  IO.println s!"runs of consecutive plain transfers: {runs.length}; lengths {lens}"
+  for (a, n) in runs do
+    if n ≥ 2 then IO.println s!"run of {n} at tx {a}..{a + n - 1}: {ends a n}"
+  let shapes := (steps.filterMap id).map (fun st => repr st.shape |>.pretty)
+  let distinct := shapes.toList.eraseDups.length
+  IO.println s!"distinct shapes among the {shapes.size} covered transfers: {distinct}"
+  match runs.foldl (fun best q => if q.2 > best.2 then q else best) (0, 0) with
+  | (_, 0) => IO.println "no run"
+  | (a, n) =>
+    let k := min n runSteps
+    let mut roots : List UInt64 := []
+    for j in [0:k] do
+      let some st := steps.getD (a + j) none | throw (IO.userError "a run step is missing")
+      if j = 0 then roots := leWs st.before
+      roots := roots ++ leWs st.after
+      let c := plainTxCircuit st.shape
+      IO.FS.writeBinFile s!"{out}/plain_run_{j}.wprg"
+        (PanZk.Pool.PoolSpend.encodeSlabCircuitWprg c (48 + st.sec.length) 4 4)
+      IO.FS.writeBinFile s!"{out}/plain_run_{j}.in" (bytesOf (st.pub ++ st.sec))
+      IO.println s!"plain_run_{j}: tx {st.index}, step program words {c.numWords}, rows {c.andRows.length}, inputs {48 + st.sec.length}"
+    IO.FS.writeBinFile s!"{out}/plain_run.roots" (bytesOf roots)
+    IO.println s!"longest run: {n} transfers at tx {a}..{a + n - 1}; wrote its first {k} steps"
   IO.println s!"the trie after the block {if ok then "has" else "does NOT have"} header N's state root"
   return if ok then 0 else 1
 
@@ -322,6 +409,7 @@ end Dreggference.Evm.TxPlainEmit
 
 def main (args : List String) : IO UInt32 := do
   match args with
-  | [dir, out] => Dreggference.Evm.TxPlainEmit.run dir out 3
-  | [dir, out, n] => Dreggference.Evm.TxPlainEmit.run dir out n.toNat!
-  | _ => IO.eprintln "usage: emit-evm-plain <recording dir> <outDir> [<count>]"; return 2
+  | [dir, out] => Dreggference.Evm.TxPlainEmit.run dir out 3 0
+  | [dir, out, n] => Dreggference.Evm.TxPlainEmit.run dir out n.toNat! 0
+  | [dir, out, n, k] => Dreggference.Evm.TxPlainEmit.run dir out n.toNat! k.toNat!
+  | _ => IO.eprintln "usage: emit-evm-plain <recording dir> <outDir> [<count> [<run steps>]]"; return 2
