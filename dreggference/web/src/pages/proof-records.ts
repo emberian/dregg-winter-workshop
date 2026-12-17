@@ -13,23 +13,7 @@ export type ProofRecord = {
    *  `unmeasured`: the circuit and statement exist; no run has been recorded. */
   status: "browser" | "recorded" | "unmeasured";
   statement: string;
-  numbers: [string, string][  {
-    id: "bank-hash", short: "Solana bank hash", title: "Agave's bank hash, inside a proof",
-    headline: "194,432 B · 148.8 ms prove · 18.1 ms check", status: "recorded",
-    statement: "The circuit computes Agave's bank hash of the captured bank's inputs (Lean: BankSlab.bankCircuit_sound).",
-    numbers: [["Proof", "194,432 B"], ["Prove", "148.8 ms"], ["Check", "18.1 ms"], ["Rows", "34,344"], ["Circuit", "3.5 MB"]],
-    source: "panzk-zkvm --test solana_lattice_term bank_hash_proves_agaves_frozen_bank_hash (Mac, Everyday80, 4 threads)",
-    gap: "The verifier (dsig_slab::slab_circuit::verify_slab_circuit) has not been built for WebAssembly, and the test keeps its proof in memory.",
-  },
-  {
-    id: "lattice-hash", short: "Accounts lattice hash", title: "One account's term of the accounts lattice hash",
-    headline: "201,712 B · 90.6 ms prove · 8.8 ms check", status: "recorded",
-    statement: "The lattice hash of one 174-byte account image is added to the parent bank's 1,024 coordinates (Lean: LatticeSlab.termCircuit_sound).",
-    numbers: [["Proof", "201,712 B"], ["Prove", "90.6 ms"], ["Check", "8.8 ms"], ["Rows", "29,337"], ["Circuit", "1.96 MB"]],
-    source: "panzk-zkvm --test solana_lattice_term marker_image_lattice_term_proves_on_a_captured_bank (Mac, Everyday80, 4 threads)",
-    gap: "Same verifier as the bank hash; no WebAssembly build yet.",
-  },
-];
+  numbers: [string, string][];
   /** The test or file the numbers come from. */
   source: string;
   /** Where to act on it or read more, as a hash route. */
@@ -62,6 +46,22 @@ export const proofRecords: ProofRecord[] = [
     numbers: [["Circuit", "303,322 B · 1,497 words · 1,475 rows"], ["Public statement", "416 B · 52 words"]],
     source: "dreggference-sdk/artifacts/evm/weth9_transfer.wprg, weth9_transfer.pub; test evm_weth9_transfer",
     gap: "The proving test has not run with its output recorded, and the verifier has not been built for WebAssembly.",
+  },
+  {
+    id: "bank-hash", short: "Solana bank hash", title: "Agave's bank hash, inside a proof",
+    headline: "194,432 B · 148.8 ms prove · 18.1 ms check", status: "recorded",
+    statement: "The circuit computes Agave's bank hash of the captured bank's inputs (Lean: BankSlab.bankCircuit_sound).",
+    numbers: [["Proof", "194,432 B"], ["Prove", "148.8 ms"], ["Check", "18.1 ms"], ["Rows", "34,344"], ["Circuit", "3.5 MB"]],
+    source: "panzk-zkvm --test solana_lattice_term bank_hash_proves_agaves_frozen_bank_hash (Mac, Everyday80, 4 threads)",
+    gap: "The verifier (dsig_slab::slab_circuit::verify_slab_circuit) has not been built for WebAssembly, and the test keeps its proof in memory.",
+  },
+  {
+    id: "lattice-hash", short: "Accounts lattice hash", title: "One account's term of the accounts lattice hash",
+    headline: "201,712 B · 90.6 ms prove · 8.8 ms check", status: "recorded",
+    statement: "The lattice hash of one 174-byte account image is added to the parent bank's 1,024 coordinates (Lean: LatticeSlab.termCircuit_sound).",
+    numbers: [["Proof", "201,712 B"], ["Prove", "90.6 ms"], ["Check", "8.8 ms"], ["Rows", "29,337"], ["Circuit", "1.96 MB"]],
+    source: "panzk-zkvm --test solana_lattice_term marker_image_lattice_term_proves_on_a_captured_bank (Mac, Everyday80, 4 threads)",
+    gap: "Same verifier as the bank hash; no WebAssembly build yet.",
   },
   {
     id: "bank-hash", short: "Solana bank hash", title: "Agave's bank hash, inside a proof",
