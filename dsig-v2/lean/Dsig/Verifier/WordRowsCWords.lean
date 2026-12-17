@@ -462,4 +462,333 @@ theorem rowVarsOf_eq (hrv : (rowVarsOf (Model env)).toNat < 64) :
 
 end rowvars
 
+/-! ## The walk -/
+
+theorem nextLevel_same : WordRowsC.nextLevel = WiringC.nextLevel := rfl
+
+section walkModel
+
+variable {F : Type} [LawfulCommRing F] {env : Env F}
+
+theorem top_append (t : List F) (v : F) (h : t.length + 1 < 2 ^ 64) :
+    (top (H := Model env) (t ++ [v]) : F) = v := by
+  simp only [top, get_def, len_def, List.length_append, List.length_singleton]
+  have h1 : (UInt64.ofNat (t.length + 1) - 1).toNat = t.length := by
+    rw [u_sub (by rw [u_ofNat h]; simp), u_ofNat h]; simp
+  rw [h1]
+  simp [List.getD_eq_getElem?_getD]
+
+/-- The values of the visited items, each at its cursor. -/
+def sumVis (vars : UInt64 → UInt64) (val : UInt64 → UInt64 → F) : UInt64 → List UInt64 → F
+  | _, [] => zero
+  | c, j :: js => add (val j c) (sumVis vars val (c + pow2 (vars j)) js)
+
+/-- **`walk` pushes the sum of the items it visits.** For an item function whose pushed value at
+item `j` and base `c` is `val j c` on any scratch list extending `t0` (appending at most `M`
+entries), `walk` appends at most `M` per visited item plus one and pushes `acc` plus the visited
+items' values, placed from cursor `c`. -/
+theorem walk_eq (nI : UInt64) (item : List F → UInt64 → UInt64 → List F) (t0 : List F)
+    (val : UInt64 → UInt64 → F) (M L : Nat) (hL : L < 2 ^ 64)
+    (hB : ∀ (pre : List F) (j c : UInt64), (t0 ++ pre).length + M ≤ L → j.toNat < nI.toNat →
+      itemVars (Model env) j ≠ 255 →
+      ∃ tl : List F, item (t0 ++ pre) j c = t0 ++ pre ++ tl ∧ tl.length ≤ M ∧
+        (top (H := Model env) (t0 ++ pre ++ tl) : F) = val j c)
+    (v j nxt c : UInt64) (acc : F) (pre : List F) (hv : v.toNat < 255)
+    (hlen : (t0 ++ pre).length + (visits (itemVars (Model env)) nI v j nxt).length * M + 1 ≤ L) :
+    ∃ tl : List F, walk (H := Model env) nI item (t0 ++ pre) v j nxt c acc = t0 ++ pre ++ tl ∧
+      tl.length ≤ (visits (itemVars (Model env)) nI v j nxt).length * M + 1 ∧
+      (top (H := Model env) (t0 ++ pre ++ tl) : F) =
+        add acc (sumVis (itemVars (Model env)) val c (visits (itemVars (Model env)) nI v j nxt)) := by
+  by_cases h : j < nI
+  · by_cases hvj : itemVars (Model env) j == v
+    · have hvis : visits (itemVars (Model env)) nI v j nxt = j :: visits (itemVars (Model env)) nI v (j + 1) nxt := by
+        rw [visits, dite_eq_left h, ite_eq_left_of hvj]
+      rw [hvis, List.length_cons] at hlen ⊢
+      rw [walk, dite_eq_left h]
+      dsimp only
+      rw [ite_eq_left_of hvj]
+      have hv255 : itemVars (Model env) j ≠ 255 := by
+        rw [beq_iff_eq] at hvj; rw [hvj]; intro e; rw [e] at hv; exact absurd hv (by decide)
+      obtain ⟨tl1, e1, l1, v1⟩ := hB pre j c (by rw [Nat.add_mul] at hlen; omega)
+        (UInt64.lt_iff_toNat_lt.1 h) hv255
+      have ea : t0 ++ pre ++ tl1 = t0 ++ (pre ++ tl1) := by simp
+      rw [ea] at e1 v1
+      rw [e1]
+      obtain ⟨tl2, e2, l2, v2⟩ := walk_eq nI item t0 val M L hL hB v (j + 1) nxt
+        (c + pow2 v) (Ops.add (acc : Model env) (top (H := Model env) (t0 ++ (pre ++ tl1))) : Model env)
+        (pre ++ tl1) hv (by simp only [List.length_append] at hlen ⊢; rw [Nat.add_mul] at hlen; omega)
+      rw [e2]
+      refine ⟨tl1 ++ tl2, by simp, ?_, ?_⟩
+      · simp only [List.length_append]; rw [Nat.add_mul]; omega
+      · rw [show t0 ++ pre ++ (tl1 ++ tl2) = t0 ++ (pre ++ tl1) ++ tl2 by simp, v2, add_def, v1]
+        rw [beq_iff_eq] at hvj
+        simp only [sumVis, hvj, LawfulCommRing.add_assoc]
+    · have hvis : visits (itemVars (Model env)) nI v j nxt =
+          visits (itemVars (Model env)) nI v (j + 1) (WiringC.nextLevel v (itemVars (Model env) j) nxt) := by
+        rw [visits, dite_eq_left h, ite_eq_right_of_not hvj]
+      rw [hvis] at hlen ⊢
+      rw [walk, dite_eq_left h]
+      dsimp only
+      rw [ite_eq_right_of_not hvj, nextLevel_same]
+      exact walk_eq nI item t0 val M L hL hB v (j + 1) _ c acc pre hv hlen
+  · by_cases hlv : nxt < v
+    · have hvis : visits (itemVars (Model env)) nI v j nxt = visits (itemVars (Model env)) nI nxt 0 nxt := by
+        rw [visits, dite_eq_right h, dite_eq_left hlv]
+      rw [hvis] at hlen ⊢
+      rw [walk, dite_eq_right h, dite_eq_left hlv]
+      exact walk_eq nI item t0 val M L hL hB nxt 0 nxt c acc pre
+        (by have := UInt64.lt_iff_toNat_lt.1 hlv; omega) hlen
+    · have hvis : visits (itemVars (Model env)) nI v j nxt = [] := by
+        rw [visits, dite_eq_right h, dite_eq_right hlv]
+      rw [hvis] at hlen ⊢
+      rw [walk, dite_eq_right h, dite_eq_right hlv, push_def]
+      refine ⟨[acc], rfl, by simp, ?_⟩
+      rw [top_append _ _ (by simp only [List.length_nil, Nat.zero_mul, Nat.add_zero] at hlen; omega)]
+      simp only [sumVis, LawfulCommRing.add_zero]
+termination_by (v.toNat, (nI - j).toNat)
+decreasing_by
+  · exact Prod.Lex.right _ (sub_succ_lt h)
+  · exact Prod.Lex.right _ (sub_succ_lt h)
+  · exact Prod.Lex.left _ _ (UInt64.lt_iff_toNat_lt.1 hlv)
+
+end walkModel
+
+/-! ## The walk visits the plan -/
+
+section levels
+
+variable {H T : Type} [Ops H T]
+
+theorem maxFrom_ge (nI j acc : UInt64) :
+    acc.toNat ≤ (maxFrom H nI j acc).toNat ∧
+      ∀ k : UInt64, j.toNat ≤ k.toNat → k.toNat < nI.toNat → itemVars H k ≠ 255 →
+        (itemVars H k).toNat ≤ (maxFrom H nI j acc).toNat := by
+  by_cases h : j < nI
+  · rw [maxFrom, dite_eq_left h]; dsimp only
+    obtain ⟨a1, a2⟩ := WiringCWords.maxStep (itemVars H j) acc
+    generalize (if (itemVars H j != 255 && decide (itemVars H j > acc)) = true then itemVars H j else acc) = A at a1 a2 ⊢
+    obtain ⟨ih1, ih2⟩ := maxFrom_ge nI (j + 1) A
+    have hs := succ_toNat h
+    refine ⟨by omega, fun k hk1 hk2 hk3 => ?_⟩
+    by_cases hkj : k = j
+    · subst hkj; have := a2 hk3; omega
+    · have : k.toNat ≠ j.toNat := fun e => hkj (UInt64.toNat_inj.mp e)
+      exact ih2 k (by omega) hk2 hk3
+  · rw [maxFrom, dite_eq_right h]
+    refine ⟨Nat.le_refl _, fun k hk1 hk2 _ => ?_⟩
+    have := unot h; omega
+termination_by (nI - j).toNat
+decreasing_by exact sub_succ_lt h
+
+theorem maxFrom_le (nI j acc : UInt64) (B : Nat) (hacc : acc.toNat ≤ B)
+    (hB : ∀ k : UInt64, j.toNat ≤ k.toNat → k.toNat < nI.toNat → itemVars H k ≠ 255 →
+      (itemVars H k).toNat ≤ B) : (maxFrom H nI j acc).toNat ≤ B := by
+  by_cases h : j < nI
+  · rw [maxFrom, dite_eq_left h]; dsimp only
+    have hs := succ_toNat h
+    apply maxFrom_le nI (j + 1) _ B
+    · split
+      · rename_i hc
+        simp only [Bool.and_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq] at hc
+        exact hB j (Nat.le_refl _) (UInt64.lt_iff_toNat_lt.1 h) hc.1
+      · exact hacc
+    · intro k hk1 hk2 hk3; exact hB k (by omega) hk2 hk3
+  · rw [maxFrom, dite_eq_right h]; exact hacc
+termination_by (nI - j).toNat
+decreasing_by exact sub_succ_lt h
+
+end levels
+
+/-- The level `walkAll` starts at. -/
+def maxLevel (H : Type) {T : Type} [Ops H T] : UInt64 := maxFrom H (1 + rd H 3) 0 0
+
+section plan
+
+variable {F : Type} [LawfulCommRing F] {env : Env F} (hw : WordsOk env.w)
+  (hrv : (rowVarsOf (Model env)).toNat < 64)
+include hw hrv
+
+theorem vars_of_some (k : UInt64) (hk : k.toNat < 1 + wd env.w 3) (it : Item)
+    (h : itemAt (decode env.w) k.toNat = some it) :
+    (itemVars (Model env) k).toNat = it.vars ∧ it.vars ≤ 56 := by
+  refine ⟨by rw [itemVars_toNat hw k hk, h], (rowVarsOf_eq hw hrv).2.2 it ?_⟩
+  refine (List.mergeSort_perm _ _).mem_iff.mpr ?_
+  rw [items_eq, List.mem_filterMap, decode_blocks_length]
+  exact ⟨k.toNat, List.mem_range.mpr hk, h⟩
+
+omit hrv in
+theorem vars_of_none (k : UInt64) (hk : k.toNat < 1 + wd env.w 3)
+    (h : itemAt (decode env.w) k.toNat = none) : itemVars (Model env) k = 255 := by
+  apply UInt64.toNat_inj.mp; rw [itemVars_toNat hw k hk, h]; rfl
+
+theorem maxLevel_le : (maxLevel (Model env)).toNat ≤ 56 := by
+  have hN := nI_toNat hw
+  refine maxFrom_le _ 0 0 56 (by decide) (fun k _ hk hv => ?_)
+  rw [hN] at hk
+  cases h : itemAt (decode env.w) k.toNat with
+  | none => exact absurd (vars_of_none hw k hk h) hv
+  | some it => have := vars_of_some hw hrv k hk it h; omega
+
+/-- **The items `walk` visits, in its order, are the plan.** -/
+theorem visits_plan :
+    (visits (itemVars (Model env)) (1 + rd (Model env) 3) (maxLevel (Model env)) 0 (maxLevel (Model env))).filterMap
+      (fun x => itemAt (decode env.w) x.toNat) = (decode env.w).plan := by
+  have hN := nI_toNat hw
+  have hv1 := vars_of_some hw hrv
+  have hv0 := vars_of_none (env := env) hw
+  have hmax : ∀ k : UInt64, k.toNat < (1 + rd (Model env) 3).toNat → itemVars (Model env) k ≠ 255 →
+      (itemVars (Model env) k).toNat ≤ (maxLevel (Model env)).toNat :=
+    fun k hk hv => (maxFrom_ge (H := Model env) (1 + rd (Model env) 3) 0 0).2 k (Nat.zero_le _) hk hv
+  have hmle := maxLevel_le hw hrv
+  rw [← decode_blocks_length (w := env.w)] at hN hv1 hv0
+  generalize decode env.w = W at hN hv1 hv0 ⊢
+  generalize maxLevel (Model env) = maxv at hmax hmle ⊢
+  generalize 1 + rd (Model env) 3 = nI at hN hmax ⊢
+  generalize itemVars (Model env) = vars at hv1 hv0 hmax ⊢
+  have hI : LevelInv vars maxv 0 maxv := ⟨Nat.le_refl _, fun i hi => absurd hi (by simp)⟩
+  have hmem : ∀ a : Nat, a ∈ (visits vars nI maxv 0 maxv).map UInt64.toNat ↔
+      a ∈ (List.range (1 + W.blocks.length)).filter fun a => (itemAt W a).isSome := by
+    intro a
+    simp only [List.mem_map, List.mem_filter, List.mem_range, mem_visits vars nI maxv 0 maxv _ hI,
+      UInt64.toNat_zero, Nat.zero_le, and_true]
+    constructor
+    · rintro ⟨x, ⟨hx1, hx2⟩, rfl⟩
+      refine ⟨by omega, ?_⟩
+      cases h : itemAt W x.toNat with
+      | none =>
+        have := hv0 x (by omega) h; rw [this] at hx2
+        simp only [UInt64.reduceToNat] at hx2
+        omega
+      | some it => rfl
+    · rintro ⟨ha, hs⟩
+      have hx : (UInt64.ofNat a).toNat = a := u_ofNat (by have := nI.toNat_lt; omega)
+      refine ⟨UInt64.ofNat a, ⟨by omega, ?_⟩, hx⟩
+      obtain ⟨it, hit⟩ := Option.isSome_iff_exists.mp hs
+      rw [← hx] at hit
+      obtain ⟨e1, e2⟩ := hv1 _ (by omega) it hit
+      have hne : vars (UInt64.ofNat a) ≠ 255 := fun e => by rw [e] at e1; simp only [UInt64.reduceToNat] at e1; omega
+      have := hmax (UInt64.ofNat a) (by omega) hne
+      omega
+  have hnd1 : ((visits vars nI maxv 0 maxv).map UInt64.toNat).Nodup := by
+    refine (visits_pairwise vars nI maxv 0 maxv hI).map _ (fun a b hab e => ?_)
+    have := UInt64.toNat_inj.mp e; subst this; unfold VisitLt at hab; omega
+  have hnd2 : ((List.range (1 + W.blocks.length)).filter fun a => (itemAt W a).isSome).Nodup :=
+    List.Pairwise.filter _ List.nodup_range
+  have hperm := (List.perm_ext_iff_of_nodup hnd1 hnd2).mpr hmem
+  have hperm2 : ((visits vars nI maxv 0 maxv).filterMap fun x => itemAt W x.toNat).Perm W.plan := by
+    unfold WordSys.plan
+    refine List.Perm.trans ?_ (List.mergeSort_perm _ _).symm
+    rw [items_eq, ← WiringCWords.filterMap_filter_isSome (itemAt W) (List.range (1 + W.blocks.length)),
+      show ((visits vars nI maxv 0 maxv).filterMap fun x => itemAt W x.toNat) =
+        ((visits vars nI maxv 0 maxv).map UInt64.toNat).filterMap (itemAt W) by
+          rw [List.filterMap_map]; rfl]
+    exact hperm.filterMap _
+  have hpw : ((visits vars nI maxv 0 maxv).filterMap fun x => itemAt W x.toNat).Pairwise
+      (fun a b => b.vars < a.vars ∨ (b.vars = a.vars ∧ kindIdx a.kind < kindIdx b.kind)) := by
+    rw [List.pairwise_filterMap]
+    refine (visits_pairwise vars nI maxv 0 maxv hI).imp_of_mem (fun {a b} ha hb hab => ?_)
+    intro A hA B hB
+    rw [mem_visits vars nI maxv 0 maxv _ hI] at ha hb
+    obtain ⟨ea, -⟩ := hv1 a (by omega) A (Option.mem_def.mp hA)
+    obtain ⟨eb, -⟩ := hv1 b (by omega) B (Option.mem_def.mp hB)
+    unfold VisitLt at hab
+    rcases hab with h | ⟨h1, h2⟩
+    · left; omega
+    · right
+      refine ⟨by omega, ?_⟩
+      rw [itemAt_kind W _ A (Option.mem_def.mp hA), itemAt_kind W _ B (Option.mem_def.mp hB)]; exact h2
+  refine List.Perm.eq_of_pairwise (fun a b _ _ h1 h2 => ?_) hpw (plan_order W) hperm2
+  rcases h1 with h1 | ⟨h1, h1'⟩ <;> rcases h2 with h2 | ⟨h2, h2'⟩ <;> omega
+
+end plan
+
+/-! ## `walkAll` sums over `WordSys.placed` -/
+
+section walkAll
+
+variable {F : Type} [LawfulCommRing F] {env : Env F} (hw : WordsOk env.w)
+  (hrv : (rowVarsOf (Model env)).toNat < 64)
+include hw hrv
+
+/-- An item function's value read off the placed item. -/
+def valOf (valP : Placed → F) (j c : UInt64) : F :=
+  match itemAt (decode env.w) j.toNat with
+  | some it => valP ⟨it.kind, it.tv, it.iv, c.toNat⟩
+  | none => zero
+
+theorem sumVis_layout (valP : Placed → F) : ∀ (l : List UInt64) (c : UInt64),
+    (∀ x ∈ l, x.toNat < 1 + wd env.w 3 ∧ (itemAt (decode env.w) x.toNat).isSome) →
+    c.toNat + sizeSum (l.filterMap fun x => itemAt (decode env.w) x.toNat) ≤ 2 ^ 56 →
+    sumVis (itemVars (Model env)) (valOf (env := env) valP) c l =
+      WiringSpec.sumList ((layoutFrom c.toNat (l.filterMap fun x => itemAt (decode env.w) x.toNat)).map valP)
+  | [], _, _, _ => rfl
+  | x :: l, c, hl, hc => by
+    obtain ⟨hx, hs⟩ := hl x (List.mem_cons_self ..)
+    obtain ⟨it, hit⟩ := Option.isSome_iff_exists.mp hs
+    obtain ⟨hv, hv56⟩ := vars_of_some hw hrv x hx it hit
+    rw [List.filterMap_cons, hit] at hc ⊢
+    simp only [sizeSum] at hc
+    have hp : (pow2 (itemVars (Model env) x)).toNat = 2 ^ it.vars := by
+      rw [pow2_toNat _ (by omega), hv]
+    have hc' : (c + pow2 (itemVars (Model env) x)).toNat = c.toNat + 2 ^ it.vars := by
+      have : (2 : Nat) ^ 56 < 2 ^ 64 := by decide
+      rw [u_add (by rw [hp]; omega), hp]
+    simp only [sumVis, layoutFrom, List.map_cons, WiringSpec.sumList]
+    rw [sumVis_layout valP l _ (fun y hy => hl y (List.mem_cons_of_mem _ hy)) (by rw [hc']; omega), hc']
+    simp only [valOf, hit]
+
+/-- **`walkAll` pushes the sum over `WordSys.placed` of the item values**: for an item function
+that, on any scratch list extending `t0` by little enough, appends at most `M` entries and pushes
+`valP` of the item placed at the cursor, `walkAll` extends `t0` and its last entry is
+`Σ_{P ∈ placed} valP P`. Who discharges the hypotheses: `hw` and `hrv` the receiver (the
+compiled `wordsOk` and `WordRowsEval::new`); `hB` the item function's own lemma; `hlen` that the
+scratch list stays below `2 ^ 63` entries. -/
+theorem walkAll_eq (t0 : List F) (item : List F → UInt64 → UInt64 → List F) (valP : Placed → F) (M : Nat)
+    (hB : ∀ (pre : List F) (j c : UInt64) (it : Item), (t0 ++ pre).length + M ≤ 2 ^ 63 →
+      j.toNat < 1 + wd env.w 3 → itemAt (decode env.w) j.toNat = some it →
+      ∃ tl : List F, item (t0 ++ pre) j c = t0 ++ pre ++ tl ∧ tl.length ≤ M ∧
+        (top (H := Model env) (t0 ++ pre ++ tl) : F) = valP ⟨it.kind, it.tv, it.iv, c.toNat⟩)
+    (hlen : t0.length + (1 + wd env.w 3) * M + 1 ≤ 2 ^ 63) :
+    ∃ tl : List F, walkAll (Model env) t0 item = t0 ++ tl ∧
+      (top (H := Model env) (t0 ++ tl) : F) = WiringSpec.sumList ((decode env.w).placed.map valP) := by
+  have hN := nI_toNat hw
+  have hmle := maxLevel_le hw hrv
+  have hI : LevelInv (itemVars (Model env)) (maxLevel (Model env)) 0 (maxLevel (Model env)) :=
+    ⟨Nat.le_refl _, fun i hi => absurd hi (by simp)⟩
+  have hvl := WiringCWords.visits_length (itemVars (Model env)) (1 + rd (Model env) 3) (maxLevel (Model env)) 0
+    (maxLevel (Model env)) hI
+  rw [hN] at hvl
+  have hB' : ∀ (pre : List F) (j c : UInt64), (t0 ++ pre).length + M ≤ 2 ^ 63 →
+      j.toNat < (1 + rd (Model env) 3).toNat → itemVars (Model env) j ≠ 255 →
+      ∃ tl : List F, item (t0 ++ pre) j c = t0 ++ pre ++ tl ∧ tl.length ≤ M ∧
+        (top (H := Model env) (t0 ++ pre ++ tl) : F) = valOf (env := env) valP j c := by
+    intro pre j c hl hj hv
+    rw [hN] at hj
+    cases hit : itemAt (decode env.w) j.toNat with
+    | none => exact absurd (vars_of_none hw j hj hit) hv
+    | some it =>
+      obtain ⟨tl, e1, e2, e3⟩ := hB pre j c it hl hj hit
+      exact ⟨tl, e1, e2, by rw [e3]; simp only [valOf, hit]⟩
+  obtain ⟨tl, e1, _, e3⟩ := walk_eq (1 + rd (Model env) 3) item t0 (valOf (env := env) valP) M (2 ^ 63) (by decide)
+    hB' (maxLevel (Model env)) 0 (maxLevel (Model env)) 0 zero [] (by omega)
+    (by simp only [List.append_nil]; have := Nat.mul_le_mul_right M hvl; omega)
+  simp only [List.append_nil] at e1 e3
+  refine ⟨tl, e1, ?_⟩
+  rw [e3, LawfulCommRing.zero_add]
+  have hall : ∀ x ∈ visits (itemVars (Model env)) (1 + rd (Model env) 3) (maxLevel (Model env)) 0
+      (maxLevel (Model env)), x.toNat < 1 + wd env.w 3 ∧ (itemAt (decode env.w) x.toNat).isSome := by
+    intro x hx
+    rw [mem_visits _ _ _ _ _ x hI, hN] at hx
+    refine ⟨hx.1, ?_⟩
+    cases hit : itemAt (decode env.w) x.toNat with
+    | none =>
+      have := vars_of_none hw x hx.1 hit
+      rw [this] at hx; simp only [UInt64.reduceToNat] at hx; omega
+    | some _ => rfl
+  rw [sumVis_layout hw hrv valP _ 0 hall (by rw [visits_plan hw hrv, UInt64.toNat_zero, Nat.zero_add]; exact (rowVarsOf_eq hw hrv).2.1),
+    visits_plan hw hrv]
+  rfl
+
+end walkAll
+
 end Dsig.Verifier.WordRowsCWords
