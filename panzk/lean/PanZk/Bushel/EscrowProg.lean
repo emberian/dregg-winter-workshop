@@ -189,7 +189,7 @@ def pinP : PArm Why where
         G.ne (.or (.or (.or (p 0) (p 1)) (p 2)) (p 3)) (.lit 0),
         G.ne (.or (.or (.or (p 8) (p 9)) (p 10)) (p 11)) (.lit 0),
         G.mulFits (p 12) (p 13), G.le settled budget,
-        G.le (.mul (p 12) (p 13)) (.sub budget settled)], .badParams)]
+        G.le (mul32 (p 12) (p 13)) (.sub budget settled)], .badParams)]
   body := sets ([(57, .lit 0), (58, p 12), (59, p 13), (60, p 14)] ++ load 12 0 61 ++ [bump])
 
 def voucherP : PArm Why where
@@ -204,10 +204,10 @@ def voucherP : PArm Why where
         G.le (p 0) (.sub pwMax pwTicks)], .staleOrOutOfRange),
      (G.le (p 0) pwStep, .stepTooLarge),
      (G.all [G.mulFits (p 0) pwFee, G.le settled budget,
-        G.le (.mul (p 0) pwFee) (.sub budget settled)], .budgetExceeded),
-     (G.ne (.mul (p 0) pwFee) (.lit 0), .staleTick)]
-  body := sets ([(81, asset), (82, .sub (.lit 0) (.mul (p 0) pwFee)),
-      (34, .add settled (.mul (p 0) pwFee)), (57, .add pwTicks (p 0))] ++ load 4 1 69 ++
+        G.le (mul32 (p 0) pwFee) (.sub budget settled)], .budgetExceeded),
+     (G.ne (mul32 (p 0) pwFee) (.lit 0), .staleTick)]
+  body := sets ([(81, asset), (82, .sub (.lit 0) (mul32 (p 0) pwFee)),
+      (34, .add settled (mul32 (p 0) pwFee)), (57, .add pwTicks (p 0))] ++ load 4 1 69 ++
     [bump, (84, .lit 1)])
 
 /-- The arms, in the order of `Escrow.arms`. -/
