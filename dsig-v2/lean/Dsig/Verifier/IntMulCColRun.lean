@@ -592,4 +592,310 @@ theorem cT11_eq (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
 
 end Tokens9
 
+/-! ## The weights `W_c(r2)` -/
+
+section W
+
+variable (env)
+
+/-- Group `g`'s `r1`: the row coordinates of its variable-base leaf point in `t3`. -/
+def r1G (t3 : Tok env) (g : Nat) : List F := vec t3.s (lpN env t3 (2 * g)) (decode env.w).n
+
+/-- The twists group `g`'s table covers: its largest `lb`. -/
+def jG (g : Nat) : Nat := maxDepth ((decode env.w).grp g).lb ((decode env.w).grp g).K
+
+/-- Group `g`'s twist table. -/
+noncomputable def twG (t3 : Tok env) (g : Nat) : List F :=
+  (List.range (jG env g)).flatMap (twBlock (r1G env t3 g) (r2v env t3))
+
+/-- Where the twist tables end, past their start. -/
+def twLen (g : Nat) : Nat := blockOff (fun g' => jG env g' * ((decode env.w).n + 1)) g
+
+/-- `W_c(r2) = eq(γ, c) eq(r1_(g(c))^(2^j_c), r2)`. -/
+noncomputable def wcol (t3 : Tok env) (c : Nat) : F :=
+  mul (eqTab (gam env t3) c)
+    (eqPoints ((r1G env t3 ((decode env.w).colOf c).1).map fun x => sqIter x ((decode env.w).jcol c)) (r2v env t3))
+
+end W
+
+omit [LawfulIntegralDomain F] [DecidableEq F] in
+theorem colOf_blocks (P : Plan) (g k i : Nat) (hg : g < P.G) (hk : k < (P.grp g).K) (hi : i < (P.grp g).lb k) :
+    P.colOf (P.cOff g + (blockOff (P.grp g).lb k + i)) = (g, blockOff (P.grp g).lb k + i) := by
+  unfold Plan.colOf Plan.cOff
+  exact blockOf_off P.LBg P.G g _ hg (blockOff_lt _ hk hi)
+
+omit [DecidableEq F] in
+theorem flatMap_blocks (len : Nat → Nat) (f : Nat → F) : ∀ K,
+    (List.range K).flatMap (fun k => (List.range (len k)).map (fun i => f (blockOff len k + i)))
+      = (List.range (blockOff len K)).map f
+  | 0 => rfl
+  | K + 1 => by
+    rw [List.range_succ, List.flatMap_append, flatMap_blocks len f K, List.flatMap_singleton,
+      show blockOff len (K + 1) = blockOff len K + len K from rfl, List.range_add, List.map_append, List.map_map]
+    rfl
+
+omit [DecidableEq F] in
+theorem flatMap_prefix (B : Nat → List F) {a b : Nat} (h : a ≤ b) :
+    (List.range a).flatMap B <+: (List.range b).flatMap B := by
+  induction b with
+  | zero => rw [Nat.le_zero.1 h]; exact List.prefix_refl _
+  | succ b ih =>
+    rcases Nat.lt_or_eq_of_le h with h' | h'
+    · rw [List.range_succ, List.flatMap_append]; exact (ih (by omega)).trans (List.prefix_append _ _)
+    · rw [h']; exact List.prefix_refl _
+
+section Tokens12
+
+variable (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
+  (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length)
+include hW h hL hN
+
+theorem pre11 : t3.s <+: (cT11 env t3).s ∧ (cT6 env t3).s <+: (cT11 env t3).s ∧ (cT10 env t3).s <+: (cT11 env t3).s := by
+  obtain ⟨p4, p5, p6, p7⟩ := pre47 hW t3 h hL
+  have p8 : (cT7 env t3).s <+: (cT8 env t3).s := by
+    obtain ⟨_, _, L, hs, _⟩ := cT8_eq hW t3 h hL; rw [hs]; exact List.prefix_append _ _
+  have p9 : (cT8 env t3).s <+: (cT9 env t3).s := by rw [cT9_s hW t3 h hL hN]; exact List.prefix_append _ _
+  have p10 : (cT9 env t3).s <+: (cT10 env t3).s := by rw [cT10_eq hW t3 h hL hN]; exact List.prefix_append _ _
+  have p11 : (cT10 env t3).s <+: (cT11 env t3).s := by rw [cT11_eq hW t3 h hL hN]; exact List.prefix_append _ _
+  exact ⟨p4.trans (p5.trans (p6.trans (p7.trans (p8.trans (p9.trans (p10.trans p11)))))),
+    p7.trans (p8.trans (p9.trans (p10.trans p11))), p11⟩
+
+theorem cT11_len : (cT11 env t3).s.length = (cT9 env t3).s.length + (decode env.w).n + 2 * (decode env.w).K := by
+  rw [cT11_eq hW t3 h hL hN, cT10_eq hW t3 h hL hN]
+  simp [r2v_length hW t3 h hL hN]; omega
+
+theorem len11_bd : (cT11 env t3).s.length < 2 ^ 42 := by
+  have := len7_bd hW t3 h hL; have := K_le hW; have := n_le hW
+  rw [cT11_len hW t3 h hL hN, cT9_len hW t3 h hL hN, cT8_len hW t3 h hL]; omega
+
+omit hN in
+theorem lpN_bd (g : Nat) (hg : g < (decode env.w).G) :
+    lpN env t3 (2 * g) + (decode env.w).n + ((decode env.w).grp g).kb ≤ t3.s.length := by
+  have hkb : ((decode env.w).grp g).kb ≤ (decode env.w).D0 := by
+    have := le_maxDepth (decode env.w).d0 (2 * (decode env.w).G) (2 * g) (by omega)
+    unfold Plan.d0 at this; simp only [show 2 * g % 2 = 0 by omega, ite_true, show 2 * g / 2 = g by omega] at this
+    exact this
+  have hW' : SS env ≤ t3.s.length := h
+  unfold SS at hW'
+  unfold lpN SS
+  generalize hNW : (decode env.w).n + (decode env.w).D0 = NW at hW' ⊢
+  have hm : 2 * g * NW + NW ≤ 2 * (decode env.w).G * NW := by
+    have := Nat.mul_le_mul_right NW (show 2 * g + 1 ≤ 2 * (decode env.w).G by omega)
+    rw [Nat.add_mul, Nat.one_mul] at this; exact this
+  omega
+
+/-- What the receiver reads from any list past `r2`: `γ`, every group's `r1` and `r2`. -/
+theorem reads11 (t : Tok env) (ht : (cT11 env t3).s <+: t.s) :
+    vec t.s (cT5 env t3).s.length (decode env.w).kb = gam env t3 ∧
+    (∀ g, g < (decode env.w).G → vec t.s (lpN env t3 (2 * g)) (decode env.w).n = r1G env t3 g) ∧
+    vec t.s (cT9 env t3).s.length (decode env.w).n = r2v env t3 := by
+  obtain ⟨q3, q6, q10⟩ := pre11 hW t3 h hL hN
+  refine ⟨?_, fun g hg => ?_, ?_⟩
+  · unfold gam; rw [vec_pre (q6.trans ht) (by rw [cT6_len hW]; omega)]
+  · unfold r1G; rw [vec_pre (q3.trans ht) (by have := lpN_bd hW t3 h hL g hg; omega)]
+  · rw [vec_pre (q10.trans ht) (by rw [cT10_eq hW t3 h hL hN]; simp [r2v_length hW t3 h hL hN]),
+      cT10_eq hW t3 h hL hN, ← Nat.add_zero (cT9 env t3).s.length, vec_mid, ← r2v_length hW t3 h hL hN, vec_self]
+
+end Tokens12
+
+omit [DecidableEq F] in
+theorem flatMap_len (B : Nat → List F) : ∀ g, ((List.range g).flatMap B).length = blockOff (fun i => (B i).length) g
+  | 0 => rfl
+  | g + 1 => by
+    rw [List.range_succ, List.flatMap_append, List.length_append, flatMap_len B g, List.flatMap_singleton]; rfl
+
+omit [DecidableEq F] in
+theorem twG_length (t3 : Tok env) (g : Nat) : (twG env t3 g).length = jG env g * ((decode env.w).n + 1) := by
+  unfold twG; rw [flatMap_length _ ((decode env.w).n + 1) (fun j => by rw [twBlock_length, r1G, vec_length])]
+
+theorem jG_le (hW : WordsOk env.w) (g : Nat) (hg : g < (decode env.w).G) : jG env g ≤ 320 :=
+  maxDepth_le _ _ _ fun k hk => (lb_bd hW g hg k hk).2
+
+theorem twLen_le (hW : WordsOk env.w) (g : Nat) (hg : g ≤ (decode env.w).G) : twLen env g ≤ 320 * 41 * 2 ^ 10 := by
+  have := blockOff_le (fun g' => jG env g' * ((decode env.w).n + 1)) (320 * 41) g fun i hi =>
+    Nat.mul_le_mul (jG_le hW i (by omega)) (by have := n_le hW; omega)
+  have := G_lt hW
+  have := Nat.mul_le_mul_left (320 * 41) (show g ≤ 2 ^ 10 by omega)
+  unfold twLen; omega
+
+section Tokens12b
+
+variable (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
+  (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length)
+include hW h hL hN
+
+/-- **The twist tables**: `wAll`'s first loop appends every group's. -/
+theorem tw_loop : IntMulC.loop (IntMulC.gOf (Model env)) (fun (t' : Tok env) g =>
+    IntMulC.twistTab (H := Model env) t' (IntMulC.leafPt (sb0 env t3) (IntMulC.nOf (Model env))
+      (2 * IntMulC.gOf (Model env)) (IntMulC.dMax (Model env) false) (2 * g)) (IntMulC.Ops.len (H := Model env) (cT9 env t3))
+      (IntMulC.nOf (Model env)) (IntMulC.lbMax (Model env) (IntMulC.grp (Model env) g))) 0 (cT11 env t3)
+    = St.mk ((cT11 env t3).s ++ (List.range (decode env.w).G).flatMap (twG env t3)) (cT11 env t3).d (cT11 env t3).ok := by
+  have hG := G_lt hW; have hn := n_le hW; have h11 := len11_bd hW t3 h hL hN
+  have hl11 := cT11_len hW t3 h hL hN
+  rw [gOf_eq (env := env)]
+  refine (loop_blocks _ _ _ (twG env t3) ?_).trans (by rw [u_ofNat (by omega)])
+  intro k hk
+  rw [u_ofNat (by omega)] at hk
+  have hJ : maxDepth ((decode env.w).grp k).lb ((decode env.w).grp k).K ≤ 320 := jG_le hW k hk
+  have hX : ((List.range k).flatMap (twG env t3)).length ≤ 320 * 41 * 2 ^ 10 := by
+    rw [flatMap_len, show blockOff (fun i => (twG env t3 i).length) k = twLen env k from
+      blockOff_congr _ _ _ fun i _ => twG_length t3 i]
+    exact twLen_le hW k (by omega)
+  have hlp := lpN_bd hW t3 h hL k hk
+  obtain ⟨_, hr1, hr2⟩ := reads11 hW t3 h hL hN
+    (St.mk ((cT11 env t3).s ++ (List.range k).flatMap (twG env t3)) (cT11 env t3).d (cT11 env t3).ok) (List.prefix_append _ _)
+  have q3 := (pre11 hW t3 h hL hN).1
+  have l3 : t3.s.length ≤ (cT11 env t3).s.length := q3.length_le
+  rw [show (2 : UInt64) * UInt64.ofNat k = UInt64.ofNat (2 * k) by rw [UInt64.ofNat_mul]; rfl, ← gOf_eq (env := env),
+    leafPt_eq hW t3 h hL, nOf_eq (env := env), lbMax_eq hW k hk, len_def]
+  rw [twistTab_eq _ _ _ _ _ (by rw [u_ofNat (by omega), u_ofNat (by omega)]; simp only [List.length_append]; omega)
+    (by rw [u_ofNat (by omega), u_ofNat (by omega)]; simp only [List.length_append]; omega)
+    (by rw [u_ofNat (by omega), u_ofNat (by omega)]; simp only [List.length_append]; have := Nat.mul_le_mul hJ (show (decode env.w).n + 1 ≤ 41 by omega); omega)]
+  simp only [u_ofNat (show lpN env t3 (2 * k) < 2 ^ 64 by omega), u_ofNat (show (decode env.w).n < 2 ^ 64 by omega),
+    u_ofNat (show (cT9 env t3).s.length < 2 ^ 64 by omega),
+    u_ofNat (show maxDepth ((decode env.w).grp k).lb ((decode env.w).grp k).K < 2 ^ 64 by omega)]
+  rw [hr1 k hk, hr2]
+  simp only [List.range_succ, List.flatMap_append, List.flatMap_singleton, List.append_assoc]
+  rfl
+
+theorem twistPos_eq (g : Nat) (hg : g ≤ (decode env.w).G) :
+    IntMulC.twistPos (H := Model env) (UInt64.ofNat (cT11 env t3).s.length) (IntMulC.nOf (Model env)) (UInt64.ofNat g)
+      = UInt64.ofNat ((cT11 env t3).s.length + twLen env g) := by
+  have hG := G_lt hW; have hn := n_le hW
+  unfold IntMulC.twistPos
+  rw [sumW_eq g _ (fun g' => jG env g' * ((decode env.w).n + 1)) (by omega) (fun i hi => by
+    have hJi : maxDepth ((decode env.w).grp i).lb ((decode env.w).grp i).K ≤ 320 := jG_le hW i (by omega)
+    have hm := Nat.mul_le_mul hJi (show (decode env.w).n + 1 ≤ 41 by omega)
+    rw [lbMax_eq hW i (by omega), nOf_eq (env := env), show (1 : UInt64) = UInt64.ofNat 1 from rfl, ← UInt64.ofNat_add,
+      ← UInt64.ofNat_mul, u_ofNat (by omega)]
+    rfl), ← UInt64.ofNat_add]
+  rfl
+
+/-- **The weights**: `wAll`'s second loop appends `W_c(r2)` of every column, in column order. -/
+theorem w_loop : IntMulC.loop (IntMulC.gOf (Model env)) (fun (t' : Tok env) g =>
+    IntMulC.loop (IntMulC.kOf (Model env) (IntMulC.grp (Model env) g)) (fun (t'' : Tok env) k =>
+      IntMulC.wCols (H := Model env) t'' (IntMulC.Ops.len (H := Model env) (cT5 env t3))
+        (IntMulC.depth (IntMulC.lbTot (Model env)))
+        (IntMulC.cOff (Model env) g + IntMulC.sumW k (fun k' => IntMulC.lbOf (Model env) (IntMulC.prodAt (IntMulC.grp (Model env) g) k')))
+        (IntMulC.lbOf (Model env) (IntMulC.prodAt (IntMulC.grp (Model env) g) k))
+        (IntMulC.twistPos (H := Model env) (IntMulC.Ops.len (H := Model env) (cT11 env t3)) (IntMulC.nOf (Model env)) g)
+        (IntMulC.nOf (Model env))) 0 t') 0
+      (St.mk ((cT11 env t3).s ++ (List.range (decode env.w).G).flatMap (twG env t3)) (cT11 env t3).d (cT11 env t3).ok)
+    = St.mk ((cT11 env t3).s ++ (List.range (decode env.w).G).flatMap (twG env t3) ++
+        (List.range (decode env.w).LB).map (wcol env t3)) (cT11 env t3).d (cT11 env t3).ok := by
+  have hG := G_lt hW; have hn := n_le hW; have h11 := len11_bd hW t3 h hL hN
+  have hLB := LB_le hW; have hkb := kb_le' hW
+  have hl5 : (cT5 env t3).s.length + (decode env.w).kb ≤ (cT11 env t3).s.length := by
+    have := (pre11 hW t3 h hL hN).2.1.length_le; rw [cT6_len hW] at this; exact this
+  have hl9 : (cT9 env t3).s.length + (decode env.w).n ≤ (cT11 env t3).s.length := by
+    rw [cT11_len hW t3 h hL hN]; omega
+  have l3 : t3.s.length ≤ (cT11 env t3).s.length := (pre11 hW t3 h hL hN).1.length_le
+  have hTW := twLen_le hW _ (Nat.le_refl _)
+  have hTWl : ((List.range (decode env.w).G).flatMap (twG env t3)).length = twLen env (decode env.w).G := by
+    rw [flatMap_len]; exact blockOff_congr _ _ _ fun i _ => twG_length t3 i
+  rw [gOf_eq (env := env)]
+  refine (loop_blocks _ _ _ (fun g => (List.range ((decode env.w).LBg g)).map
+    (fun i => wcol env t3 ((decode env.w).cOff g + i))) ?_).trans ?_
+  · intro g hg
+    rw [u_ofNat (by omega)] at hg
+    rw [kOf_eq hW g hg]
+    have hKg := K_lt hW g hg
+    have hJ : maxDepth ((decode env.w).grp g).lb ((decode env.w).grp g).K ≤ 320 := jG_le hW g hg
+    have hcl : (decode env.w).cOff g + (decode env.w).LBg g ≤ (decode env.w).LB := off_lt (decode env.w).LBg hg (Nat.le_refl _)
+    have hpre1 : (cT11 env t3).s ++ (List.range (g + 1)).flatMap (twG env t3) <+:
+        (cT11 env t3).s ++ (List.range (decode env.w).G).flatMap (twG env t3) :=
+      (List.prefix_append_right_inj _).2 (flatMap_prefix _ (by omega))
+    have hlt0 : ((List.range g).flatMap (twG env t3)).length = twLen env g := by
+      rw [flatMap_len]; exact blockOff_congr _ _ _ fun i _ => twG_length t3 i
+    have hTg := twLen_le hW g (by omega)
+    have hlp := lpN_bd hW t3 h hL g hg
+    obtain ⟨_, hr1, hr2⟩ := reads11 hW t3 h hL hN
+      (St.mk ((cT11 env t3).s ++ (List.range g).flatMap (twG env t3)) (cT11 env t3).d (cT11 env t3).ok) (List.prefix_append _ _)
+    refine (loop_blocks _ _ _ (fun k => (List.range (((decode env.w).grp g).lb k)).map
+      (fun i => wcol env t3 ((decode env.w).cOff g + (blockOff ((decode env.w).grp g).lb k + i)))) ?_).trans ?_
+    · intro k hk
+      rw [u_ofNat (by omega)] at hk
+      have hlb := lb_bd hW g hg k hk
+      have hkl : blockOff ((decode env.w).grp g).lb k + ((decode env.w).grp g).lb k ≤ (decode env.w).LBg g :=
+        off_lt _ hk (Nat.le_refl _)
+      have hlbJ : ((decode env.w).grp g).lb k ≤ maxDepth ((decode env.w).grp g).lb ((decode env.w).grp g).K :=
+        le_maxDepth _ _ _ hk
+      rw [cOff_eq hW g (by omega), sumW_eq k _ (((decode env.w).grp g).lb) (by omega) (fun i hi => by
+          rw [lbOf_eq hW g hg i (by omega), u_ofNat (by have := (lb_bd hW g hg i (by omega)).2; omega)]),
+        ← UInt64.ofNat_add, lbOf_eq hW g hg k hk, len_def, len_def, kb_eq hW, twistPos_eq hW t3 h hL hN g (by omega),
+        nOf_eq (env := env)]
+      rw [show (cT11 env t3).s.length + twLen env g
+          = (St.mk ((cT11 env t3).s ++ (List.range g).flatMap (twG env t3)) (cT11 env t3).d (cT11 env t3).ok : St F).s.length by
+        simp only [List.length_append, hlt0]]
+      have htt := twistTab_eq (env := env) (St.mk ((cT11 env t3).s ++ (List.range g).flatMap (twG env t3)) (cT11 env t3).d (cT11 env t3).ok : St F)
+        (UInt64.ofNat (lpN env t3 (2 * g))) (UInt64.ofNat (cT9 env t3).s.length) (UInt64.ofNat (decode env.w).n)
+        (UInt64.ofNat (maxDepth ((decode env.w).grp g).lb ((decode env.w).grp g).K))
+        (by rw [u_ofNat (by omega), u_ofNat (by omega)]; simp only [List.length_append]; omega)
+        (by rw [u_ofNat (by omega), u_ofNat (by omega)]; simp only [List.length_append]; omega)
+        (by rw [u_ofNat (by omega), u_ofNat (by omega)]; simp only [List.length_append]
+            have := Nat.mul_le_mul hJ (show (decode env.w).n + 1 ≤ 41 by omega); omega)
+      rw [wCols_twistTab (St.mk ((cT11 env t3).s ++ (List.range g).flatMap (twG env t3)) (cT11 env t3).d (cT11 env t3).ok) _
+        (UInt64.ofNat (lpN env t3 (2 * g))) (UInt64.ofNat (cT9 env t3).s.length) (UInt64.ofNat (decode env.w).n)
+        (UInt64.ofNat (maxDepth ((decode env.w).grp g).lb ((decode env.w).grp g).K)) (UInt64.ofNat (cT5 env t3).s.length)
+        (UInt64.ofNat (decode env.w).kb)
+        (UInt64.ofNat ((decode env.w).cOff g + blockOff ((decode env.w).grp g).lb k))
+        (UInt64.ofNat (((decode env.w).grp g).lb k)) ?_ ?_ ?_ ?_ ?_ ?_ ?_]
+      · simp only [u_ofNat (show lpN env t3 (2 * g) < 2 ^ 64 by omega), u_ofNat (show (decode env.w).n < 2 ^ 64 by omega),
+          u_ofNat (show (cT9 env t3).s.length < 2 ^ 64 by omega), u_ofNat (show (cT5 env t3).s.length < 2 ^ 64 by omega),
+          u_ofNat (show (decode env.w).kb < 2 ^ 64 by omega),
+          u_ofNat (show (decode env.w).cOff g + blockOff ((decode env.w).grp g).lb k < 2 ^ 64 by omega),
+          u_ofNat (show ((decode env.w).grp g).lb k < 2 ^ 64 by omega)]
+        simp only [] at hr1 hr2
+        rw [hr1 g hg, hr2, vec_pre (l := (cT6 env t3).s) (b := (cT5 env t3).s.length) (n := (decode env.w).kb)
+          (by simp only [List.append_assoc]; exact (pre11 hW t3 h hL hN).2.1.trans (List.prefix_append _ _))
+          (by rw [cT6_len hW]; exact Nat.le_refl _)]
+        rw [show vec (cT6 env t3).s (cT5 env t3).s.length (decode env.w).kb = gam env t3 from rfl]
+        simp only [List.range_succ, List.flatMap_append, List.flatMap_singleton, List.append_assoc, St.mk.injEq,
+          List.append_cancel_left_eq, and_true]
+        apply List.map_congr_left
+        intro i hi
+        rw [List.mem_range] at hi
+        unfold wcol
+        rw [colOf_blocks _ g k i hg hk hi, jcol_blocks _ g k i hg hk hi, Nat.add_assoc]
+      · rw [u_ofNat (by omega), u_ofNat (by omega)]; simp only [List.length_append]; omega
+      · rw [u_ofNat (by omega), u_ofNat (by omega)]; simp only [List.length_append]; omega
+      · rw [u_ofNat (by omega), u_ofNat (by omega)]; simp only [List.length_append]
+        have := Nat.mul_le_mul hJ (show (decode env.w).n + 1 ≤ 41 by omega); omega
+      · rw [htt]
+        simp only [u_ofNat (show lpN env t3 (2 * g) < 2 ^ 64 by omega), u_ofNat (show (decode env.w).n < 2 ^ 64 by omega),
+          u_ofNat (show (cT9 env t3).s.length < 2 ^ 64 by omega),
+          u_ofNat (show maxDepth ((decode env.w).grp g).lb ((decode env.w).grp g).K < 2 ^ 64 by omega)]
+        rw [hr1 g hg, hr2, List.append_assoc]
+        refine List.IsPrefix.trans ?_ (List.prefix_append _ _)
+        refine List.IsPrefix.trans ?_ (List.prefix_append _ _)
+        refine List.IsPrefix.trans ?_ hpre1
+        rw [List.range_succ, List.flatMap_append, List.flatMap_singleton]
+        exact List.prefix_refl _
+      · rw [u_ofNat (by omega), u_ofNat (by omega)]; exact hlbJ
+      · rw [u_ofNat (by omega), u_ofNat (by omega)]; simp only [List.length_append]; omega
+      · rw [u_ofNat (by omega), u_ofNat (by omega)]; omega
+    · rw [u_ofNat (by omega)]
+      have hb : ((List.range ((decode env.w).grp g).K).flatMap fun k => (List.range (((decode env.w).grp g).lb k)).map
+          (fun i => wcol env t3 ((decode env.w).cOff g + (blockOff ((decode env.w).grp g).lb k + i))))
+          = (List.range ((decode env.w).LBg g)).map (fun i => wcol env t3 ((decode env.w).cOff g + i)) :=
+        flatMap_blocks ((decode env.w).grp g).lb (fun i => wcol env t3 ((decode env.w).cOff g + i)) _
+      rw [hb]
+      simp only [List.range_succ, List.flatMap_append, List.flatMap_singleton, List.append_assoc]
+  · rw [u_ofNat (by omega)]
+    have hb : ((List.range (decode env.w).G).flatMap fun g => (List.range ((decode env.w).LBg g)).map
+        (fun i => wcol env t3 ((decode env.w).cOff g + i))) = (List.range (decode env.w).LB).map (wcol env t3) :=
+      flatMap_blocks (decode env.w).LBg (wcol env t3) _
+    rw [hb]
+
+
+/-- **The twist tables and the weights**: `wAll` appends every group's twist table, then
+`W_c(r2)` of every column. -/
+theorem cT12_eq : cT12 env t3 = St.mk ((cT11 env t3).s ++ (List.range (decode env.w).G).flatMap (twG env t3) ++
+    (List.range (decode env.w).LB).map (wcol env t3)) (cT11 env t3).d (cT11 env t3).ok := by
+  unfold cT12 IntMulC.wAll
+  dsimp only
+  rw [tw_loop hW t3 h hL hN, w_loop hW t3 h hL hN]
+
+end Tokens12b
+
 end Dsig.Verifier.IntMulCColRun
