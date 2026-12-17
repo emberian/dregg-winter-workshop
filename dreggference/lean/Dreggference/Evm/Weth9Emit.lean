@@ -23,7 +23,9 @@ proofs with `Dreggference.Finality.Trie.lookup`: each read word at its key under
 storage root, and each written word at its key under the post-state storage root. This check
 is outside the circuit.
 
-It also writes, for each of the transfer's two storage writes in order (`Weth9Trie.updA`, then
+It also writes `weth9_storage_deep.*`: the sender's write under six full branches
+(`Weth9Trie.updDeep`, mainnet depth) over deterministic stub digests, to measure state access at
+mainnet depth. And for each of the transfer's two storage writes in order (`Weth9Trie.updA`, then
 `updB`), `weth9_storage_<a|b>.wprg` (`TrieCircuit.updateCircuit`; words `0 ..< 16` public,
 then 64 private stub-digest words), `.pub` (the storage root before and after the write, the
 balance before and after) and `.sec` (the stub digests). The words are computed from the trie
@@ -174,6 +176,16 @@ def run (fixture outDir : String) : ExceptT String IO Unit := do
     t := t'
   unless StateTrie.rootOf t = Trie.word postRoot do
     throw "the root after both writes is not the fixture's post-state storage root"
+  -- The sender's write at mainnet depth, over deterministic stub digests.
+  let (dp, ds) := Weth9Trie.deepWitness Weth9Trie.updDeep 0x4563918244f40000 0x30927f74c9de0000
+  let cd := TrieCircuit.updateCircuit Weth9Trie.updDeep
+  let bytesOf (ws : List UInt64) : ByteArray := ws.foldl (fun b (x : UInt64) =>
+    (List.range 8).foldl (fun b i => b.push (UInt8.ofNat (x.toNat / 256 ^ i))) b) ByteArray.empty
+  IO.FS.writeBinFile s!"{outDir}/weth9_storage_deep.wprg"
+    (PanZk.Pool.PoolSpend.encodeSlabCircuitWprg cd (16 + ds.length) 0 0)
+  IO.FS.writeBinFile s!"{outDir}/weth9_storage_deep.pub" (bytesOf dp)
+  IO.FS.writeBinFile s!"{outDir}/weth9_storage_deep.sec" (bytesOf ds)
+  IO.println s!"storage write at depth 6: circuit words {cd.numWords}, rows {cd.andRows.length}"
 
 end Dreggference.Evm.Weth9Emit
 

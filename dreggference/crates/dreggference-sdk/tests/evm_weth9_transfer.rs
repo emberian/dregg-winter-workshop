@@ -208,46 +208,10 @@ fn weth9_transfer_storage_writes_prove_and_verify() {
     let mut total_prove = 0f64;
     let mut total_verify = 0f64;
     for ((name, wprg, _, sec), words) in parts.iter().zip(&pubs) {
-        let sec = le_words(sec);
-        let spec = WordBundleSpec {
-            name: format!("weth9_storage_{name}"),
-            pub_input_words: (0..16).collect(),
-            sec_input_words: (16..16 + sec.len()).collect(),
-            pub_output_words: vec![],
-            muls: vec![],
-        };
-        let bundle = WordBundle::from_wprg_bytes(spec, wprg).expect("Lean-emitted WPRG loads");
-        let (wit, outputs) = bundle.evaluate(words, &sec).expect("the recorded write satisfies the circuit");
-        let stmt = WordBundleStatement { pub_inputs: words.clone(), pub_outputs: outputs };
-
-        let t = Instant::now();
-        let proof = prove_word_bundle_zk(&bundle, &stmt, &wit, BinZkProfile::Everyday80, [0x58; 32])
-            .expect("prove");
-        let prove_time = t.elapsed();
-        let t = Instant::now();
-        verify_word_bundle_zk(&bundle, &stmt, BinZkProfile::Everyday80, &proof).expect("verify");
-        let verify_time = t.elapsed();
-
-        // Another post-state root is refused by the verifier for this proof and by the
-        // circuit for any witness.
-        let mut other = words.clone();
-        other[4] ^= 1;
-        let other_stmt = WordBundleStatement { pub_inputs: other.clone(), pub_outputs: vec![] };
-        assert!(verify_word_bundle_zk(&bundle, &other_stmt, BinZkProfile::Everyday80, &proof).is_err());
-        assert!(bundle.evaluate(&other, &sec).is_err());
-
-        let (bytes, _) = proof.byte_len();
+        let (bytes, prove_ms, verify_ms) = prove_update(name, wprg, words, &le_words(sec));
         total_bytes += bytes;
-        total_prove += prove_time.as_secs_f64() * 1e3;
-        total_verify += verify_time.as_secs_f64() * 1e3;
-        eprintln!(
-            "EVM_WETH9_STORAGE_WRITE {name} | circuit {} words {} rows (4 Keccak-f permutations: leaf and root branch, before and after) | proof {} B | prove {:.1} ms | verify {:.1} ms",
-            bundle.system.word_count,
-            bundle.system.num_rows(),
-            bytes,
-            prove_time.as_secs_f64() * 1e3,
-            verify_time.as_secs_f64() * 1e3,
-        );
+        total_prove += prove_ms;
+        total_verify += verify_ms;
     }
     eprintln!(
         "EVM_WETH9_STORAGE_WRITES | both writes, depth-1 storage trie | proofs {} B | prove {:.1} ms | verify {:.1} ms | pre {} -> post {}",
@@ -256,5 +220,62 @@ fn weth9_transfer_storage_writes_prove_and_verify() {
         total_verify,
         fx["pre"]["storageHash"].as_str().unwrap(),
         fx["post"]["storageHash"].as_str().unwrap(),
+    );
+}
+
+/// Prove and verify one update circuit (16 public words, then its private stub words), check
+/// that another post-state root is refused, print its cost, and return proof bytes and times.
+fn prove_update(name: &str, wprg: &[u8], words: &[u64], sec: &[u64]) -> (usize, f64, f64) {
+    let spec = WordBundleSpec {
+        name: format!("weth9_storage_{name}"),
+        pub_input_words: (0..16).collect(),
+        sec_input_words: (16..16 + sec.len()).collect(),
+        pub_output_words: vec![],
+        muls: vec![],
+    };
+    let bundle = WordBundle::from_wprg_bytes(spec, wprg).expect("Lean-emitted WPRG loads");
+    let (wit, outputs) = bundle.evaluate(words, sec).expect("the write satisfies the circuit");
+    let stmt = WordBundleStatement { pub_inputs: words.to_vec(), pub_outputs: outputs };
+
+    let t = Instant::now();
+    let proof = prove_word_bundle_zk(&bundle, &stmt, &wit, BinZkProfile::Everyday80, [0x58; 32])
+        .expect("prove");
+    let prove_time = t.elapsed();
+    let t = Instant::now();
+    verify_word_bundle_zk(&bundle, &stmt, BinZkProfile::Everyday80, &proof).expect("verify");
+    let verify_time = t.elapsed();
+
+    // Another post-state root is refused by the verifier for this proof and by the circuit for
+    // any witness.
+    let mut other = words.to_vec();
+    other[4] ^= 1;
+    let other_stmt = WordBundleStatement { pub_inputs: other.clone(), pub_outputs: vec![] };
+    assert!(verify_word_bundle_zk(&bundle, &other_stmt, BinZkProfile::Everyday80, &proof).is_err());
+    assert!(bundle.evaluate(&other, sec).is_err());
+
+    let (bytes, _) = proof.byte_len();
+    let rss = dreggference_node::dsketch::peak_rss_bytes();
+    eprintln!(
+        "EVM_WETH9_STORAGE_WRITE {name} | circuit {} words {} rows | proof {} B | prove {:.1} ms | verify {:.1} ms | peak RSS {:.0} MiB",
+        bundle.system.word_count,
+        bundle.system.num_rows(),
+        bytes,
+        prove_time.as_secs_f64() * 1e3,
+        verify_time.as_secs_f64() * 1e3,
+        rss as f64 / 1048576.0,
+    );
+    (bytes, prove_time.as_secs_f64() * 1e3, verify_time.as_secs_f64() * 1e3)
+}
+
+/// The sender's write at mainnet depth: `Weth9Trie.updDeep`, under six full branches (fifteen
+/// hashed siblings each), over deterministic stub digests; 50 Keccak-f permutations.
+#[test]
+fn weth9_transfer_storage_write_at_mainnet_depth() {
+    let words = le_words(include_bytes!("../artifacts/evm/weth9_storage_deep.pub"));
+    let sec = le_words(include_bytes!("../artifacts/evm/weth9_storage_deep.sec"));
+    let (bytes, prove_ms, verify_ms) =
+        prove_update("deep", include_bytes!("../artifacts/evm/weth9_storage_deep.wprg"), &words, &sec);
+    eprintln!(
+        "EVM_WETH9_STORAGE_WRITE_DEPTH6 | one write | proof {bytes} B | prove {prove_ms:.1} ms | verify {verify_ms:.1} ms | compare the execution circuit (EVM_WETH9_TRANSFER)"
     );
 }

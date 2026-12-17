@@ -82,6 +82,40 @@ def pubWords (U : Update) (t : Node) (v v' : Nat) : Option (List UInt64) := do
 def fixtureMid : Option Node := fixturePre.bind (·.store (slotKey slotA) 0x30927f74c9de0000)
 
 #guard (fixturePre.bind fun t => pubWords updA t 0x4563918244f40000 0x30927f74c9de0000).map (·.length) = some 16
+
+/-! ## The same write at mainnet depth
+
+WETH9's storage on mainnet holds millions of balances, so a balance leaf sits under about six
+full branches. `updDeep` is the sender's write under six branches whose other fifteen children
+are all hashed: the circuit a mainnet transfer's storage write needs, up to the stub digests,
+which the witness supplies. `deepWitness` gives deterministic stub digests and the public words
+the model computes for them (`build` over those digests). -/
+
+def updDeep : Update :=
+  { levels := ((slotKey slotA).take 6).map fun i => .branch i (List.replicate 16 true),
+    leaf := (slotKey slotA).drop 6, len := 8, len' := 8 }
+
+set_option maxRecDepth 100000 in
+theorem updDeep_ok : updDeep.ok = true := by decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem updDeep_key : updDeep.key = slotKey slotA := by decide +kernel
+
+/-- Witness words from private words laid out after the 16 public words. -/
+def wOf (sec : List UInt64) : Nat → BitVec 64 := fun i => if 16 ≤ i then (sec.getD (i - 16) 0).toBitVec else 0
+
+/-- Stub digests `kec [d, j]` at every level and child, and the public words of writing `v'`
+over `v`. -/
+def deepWitness (U : Update) (v v' : Nat) : List UInt64 × List UInt64 :=
+  let sec := (List.range U.levels.length).flatMap fun d =>
+    (List.range 16).flatMap fun j => leWords (kec [UInt8.ofNat d, UInt8.ofNat j])
+  let w := wOf sec
+  let pre := build w 16 0 U.levels (leafNode U.leaf v)
+  let post := build w 16 0 U.levels (leafNode U.leaf v')
+  (leWords (rootOf pre) ++ leWords (rootOf post) ++ limbs v ++ limbs v', sec)
+
+#guard ((deepWitness updDeep 0x4563918244f40000 0x30927f74c9de0000).1.length,
+  (deepWitness updDeep 0x4563918244f40000 0x30927f74c9de0000).2.length) = (16, 384)
 #guard (fixtureMid.map fun t => (stubWords t updB.levels).length) = some 64
 
 end Dreggference.Evm.Weth9Trie
