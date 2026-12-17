@@ -27,7 +27,7 @@ For a wrong high digit each possible η still leaves a nonzero polynomial. A uni
 
 ## Controls and cost
 
-[noise_auth.py](../../scripts/epoch27/noise_auth.py) checks 13,230 scalar products and 39,690 variants with η in {−1,0,1}. Keeping only the primary digit rejected 12,746 honest products. At p = 31 and an honest zero phase, exhaustive changes across every legal wrong output and both low residues reached exactly 2/30 for H = 0 and 6/30 for H = 1. Omitting the signed range check admitted an offset of p for all 30 keys. These are small exact counts on a deterministic grid.
+The noise-authentication control checks 13,230 scalar products and 39,690 variants with η in {−1,0,1}. Keeping only the primary digit rejected 12,746 honest products. At p = 31 and an honest zero phase, exhaustive changes across every legal wrong output and both low residues reached exactly 2/30 for H = 0 and 6/30 for H = 1. Omitting the signed range check admitted an offset of p for all 30 keys. These are small exact counts on a deterministic grid.
 
 The [three-block synthetic FFN](../../hfhss/crates/dark-pouw/examples/pipeline_ffn.rs) has 64 inputs, 128 hidden units, trits divided by 96 and biases in thousandths. Integerizing the input on a 1/2000 grid and keeping every denominator through the product gives the following *sufficient* signed phase widths. Each column selects a common radix for a circuit ending at that depth. This deliberately omits transform growth, ciphertext noise after encryption and the cost of retaining high-degree ciphertexts.
 
@@ -38,6 +38,6 @@ The [three-block synthetic FFN](../../hfhss/crates/dark-pouw/examples/pipeline_f
 
 Even the first row soon exceeds the [C127 fixture's ten data primes](vfhe-ffn.md). Its CKKS encoder works on coefficients, so a bounded coefficient error cannot be assumed to be a bounded integer error in each slot. The FHE schedule also switches keys and rescales. These are research boundaries for an alternative arithmetic.
 
-Run `python3 -B scripts/epoch27/noise_auth.py`. With the [clear FFN script's dependencies](../../scripts/epoch27/tpu_clear_ffn.py), add `--fixture` to exercise the actual synthetic trits, biases and first and last packed positions through **all three blocks**. Each variant reproduced all 384 integer outputs and polynomial checks and rejected a unit main-digit change at each. This optional control simulates phases with unbounded integers. It does not run encrypted kernels or the 27B model.
+A fixture run exercised the actual synthetic trits, biases and first and last packed positions through **all three blocks**. Each variant reproduced all 384 integer outputs and polynomial checks and rejected a unit main-digit change at each. This control simulates phases with unbounded integers. It does not run encrypted kernels or the 27B model.
 
 The open question is how to replace degree growth and classical radix packing with a bounded-width recurrence that preserves an independent hidden evaluation through each reduction. The verifier's F(r) is also a full circuit pass per inventory. Both costs matter even if the evaluator performs only one multiplication.

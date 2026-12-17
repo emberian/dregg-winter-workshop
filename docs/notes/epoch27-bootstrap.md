@@ -4,7 +4,7 @@
 
 ## Buyer-only comparison
 
-On persvati, 16 December 2026, cores 0–5, 17 GiB cap, one trial per arm. The [buyer-local harness](epoch27-bootstrap.rs) uses the same [measurement driver](../../scripts/epoch27/driver.rs), checkpoint and five-token fixture as [the epoch experiment](epoch27.md). The two masked-inference roles run in one process. No supplier, TEE, network, settlement or public proof was used. Cleartext reaches the buyer helper over a private pipe. Only the function taking masked q and public W represents delegated work.
+On persvati, 16 December 2026, cores 0–5, 17 GiB cap, one trial per arm. The buyer-local harness used the same measurement driver, checkpoint and five-token fixture as [the epoch experiment](epoch27.md). The two masked-inference roles run in one process. No supplier, TEE, network, settlement or public proof was used. Cleartext reaches the buyer helper over a private pipe. Only the function taking masked q and public W represents delegated work.
 
 The client samples fresh local randomness for each of 256 matrices and nine positions. It expands r and computes rW mod 2³¹−1, retaining only a 32-byte seed and the correction. For every projection it removes that packet from a single-use queue, regenerates r, asks for y = (x+r)W, checks four private Freivalds equations on the masked pair before unmasking, and aborts the process on any error. The actual maximum of 511 times the column L1 norm was bounded by half the modulus across all matrices. The endpoint is the same 10-bit activation / ColMaxNorm7 arithmetic.
 
@@ -35,13 +35,3 @@ The current 3,172,786,688-byte serialized verifier set has exactly these parts a
 Public model/compiler tables and output masks are distributable. The two key uploads are worker-facing. The key-dependent banks are job-specific. Never give the worker a sketch, a verifier MAC key, seeds, private tags, cached phases or the raw benchmark `layer-i` files. Those files combine multiple scopes. [DRGSKT04](../../dreggference/crates/dreggference-node/src/dsketch.rs) can append and seek BSGS records with a buyer-local MAC, CRS and model bindings. It authenticates prior buyer work. It cannot certify a maliciously prepared sketch merely by wrapping it locally. Require exact plan coverage beyond the optional partial manifest membership check.
 
 A follow-up client can retain private records on enrolled storage, read one authenticated record per matrix, use [the existing transform](../../hfhss/crates/dark-pouw/src/stream_reinspire/epoch_check.rs) to replace c₀ with 393,216 B of per-key tags across all matrices, and consume A_pub after the first checked result yields the needed phases. Keep only the four remaining live positions after five-row prefill. Their input and phase products occupy 193,986,560 B. Add 145,489,920 B for unpacked ρ and U and the tags above to get **339,869,696 B** of live arithmetic state, versus 6,605,111,296 B of full arrays. These are proposed resident byte counts, excluding temporary buffers, descriptors, OS caches, model state and the local readout. This needs an owning reduced verifier because the current client borrows the entire immutable record. Preserve the session-wide ledger, verify every row before phase use, retire every derived table on rejection and forbid fallback to an unstaged slot. The alternate slot-63 control remains separate. A new key still needs c₀ from protected storage. Test the reduced client against all 1,280 calls plus cross-key, reordered and retired-record negatives.
-
-## Repeat the comparison
-
-Use the build flags of [scripts/epoch27/build](../../scripts/epoch27/build), compiling `docs/notes/epoch27-bootstrap.rs` as a standalone Rust 2021 executable with the same release dark_pouw and bonsai_model libraries. In a private directory generate `index` using the pinned file and driver. For each invocation below on persvati use `SWARM_MEM_MAX=17G RAYON_NUM_THREADS=6 swarm-build taskset -c 0-5 /usr/bin/time -v`. The last two runs additionally set `AUDIT=1`. Compare all three transcript digests, ensure the reader and writer terminate successfully, and require 1,280 audited calls in each helper run.
-
-```sh
-"$driver" "$model" france 5
-"$driver" "$model" france 5 "$bootstrap"
-"$driver" "$model" france 5 "$bootstrap" --local-control
-```

@@ -389,7 +389,7 @@ theorem projection_iff {k : Nat} (x : Fin k → Int)
   simp only [same_residues eq]
   exact verified_iff (scaled_range x w a hk hx hw ha) mono
 
-/-- The candidate equation in band_fold.rs uses a sentinel digit row.
+/-- The candidate equation of the band range test uses a sentinel digit row.
 This is the relation before any random folding or range-check protocol. -/
 def Sentinel (F : Int → Int) (v : Fin n → Int) (c : Fin n) (L U : Int) : Prop :=
   Cell M F L U ∧ ∃ (gaps : Fin n → Word) (extra : Word),

@@ -1,6 +1,6 @@
 # How far can one rounding tie travel?
 
-[Runnable probe](../../scripts/epoch27/dynamics.rs) · [All measured layers and draws](epoch27-dynamics.json) · [Original portable control](epoch27-teacher-exact.json)
+[All measured layers and draws](epoch27-dynamics.json) · [Original portable control](epoch27-teacher-exact.json)
 
 The signed ten-bit quantizer in the portable engine rounds halfway values away from zero. Giving an evaluator the option to round just one exact tie toward zero would change that arithmetic contract. This experiment asks how much variation that freedom could introduce.
 
@@ -38,17 +38,4 @@ Select one early and one late tie before looking at the consequences. Traverse p
 
 ## Reading the data
 
-All indices are zero-based. Each layer record is `[layer, changed_words, max_abs, rms, changed_words_by_position]` for the reconstructed residual stream after the ordered mixer and FFN additions. Each draw record is `[draw, changed_words, max_abs, rms, baseline_winner, baseline_runner_up, alternate_winner, baseline_gap, alternate_gap]`. Both gaps refer to the *same two baseline token IDs*. The alternate gap can miss a third contender. The actual alternate winner is independently scanned over every logit. The terminal state comparison covers convolution, GDN and attention state and position, excluding the unused MTP block. The recording contains counts and norms rather than internal activation vectors.
-
-## Reproduction
-
-From the workspace root with the warm Linux dependencies, binary-compatible node and model libraries, and the pinned GGUF path, run in a private directory for outputs.
-
-```sh
-test "$(sha256sum "$GGUF" | cut -d' ' -f1)" = e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431
-export SWARM_MEM_MAX=12G RAYON_NUM_THREADS=2
-swarm-build taskset -c 8-9 rustc +1.99.1 --edition=2021 -O -C overflow-checks=yes \
-  -L dependency="$deps" --extern dreggference_node="$node" --extern bonsai_model="$model" \
-  scripts/epoch27/dynamics.rs -o "$private/dynamics"
-swarm-build taskset -c 8-9 "$private/dynamics" "$GGUF" >"$private/result.json"
-```
+All indices are zero-based. Each layer record is `[layer, changed_words, max_abs, rms, changed_words_by_position]` for the reconstructed residual stream after the ordered mixer and FFN additions. Each draw record is `[draw, changed_words, max_abs, rms, baseline_winner, baseline_runner_up, alternate_winner, baseline_gap, alternate_gap]`. Both gaps refer to the *same two baseline token IDs*. The alternate gap can miss a third contender. The actual alternate winner is independently scanned over every logit. The terminal state comparison covers convolution, GDN and attention state and position, excluding the unused MTP block. The recording contains counts and norms rather than internal activation vectors. The run used the pinned GGUF with SHA-256 e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431, with overflow checks on.

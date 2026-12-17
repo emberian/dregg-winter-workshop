@@ -1,6 +1,6 @@
 # Exact greedy decisions from one dense byte pass
 
-For an authenticated ten-bit hidden row, **84 exact row dots sufficed for 72 greedy decisions over 17,879,040 logits** on the portable 27B coffee, garden and ice fixtures. Each decision still needs a full coarse matrix product. [Source](../../scripts/epoch27/refine_head.rs) · [Per-draw counts and timing](epoch27-refine.json)
+For an authenticated ten-bit hidden row, **84 exact row dots sufficed for 72 greedy decisions over 17,879,040 logits** on the portable 27B coffee, garden and ice fixtures. Each decision still needs a full coarse matrix product. [Per-draw counts and timing](epoch27-refine.json)
 
 The [Vulkan disagreements](epoch27-vulkan-varied.json) illustrate why matching a coarse winner alone is insufficient. At draw 20 of coffee the serial gap was +0.055 for one token pair and the batched gap −0.024 for that same pair on the same prefix. A score box admitting both outputs must admit both decisions. Any rule guaranteed to return the serial decision from that box needs more information. This experiment puts the uncertainty in a very specific location, an exactly bounded omission **after the final hidden state is fixed**.
 
@@ -46,20 +46,6 @@ Counts use the true winner threshold. The timed deterministic eight-bit path ind
 
 For m = 2^(bits−1)−1, draw fresh independent Rᵢ uniformly in [0,510] after fixing x and W. Use hᵢ=floor((m xᵢ+Rᵢ)/511). Each residual m xᵢ−511 hᵢ has mean zero and support length at most 511. [Hoeffding's inequality](https://www.stat.yale.edu/~pollard/Books/Pttm/Subgaussian23oct23.pdf#page=6) gives an upper bound floor((511 pⱼ + ceil(511 √(56 ∑ᵢ wⱼᵢ²)))/m) except with probability at most 2 exp(−112) per output. Zero columns are exact. A union bound over 72×248,320 outputs gives less than 2⁻¹³⁶, conditional on fixed inputs before each independent randomization, in addition to authentication error. Integer square roots avoid downward rounding. The verifier must control the randomness. Allowing the provider to choose the rounding errors invalidates this guarantee. Counts vary with fresh draws. This never grants a choice among near-tied tokens.
 
-## Reproduction
+## The private capture
 
-Use the same pinned checkpoint, node rlib, compiler and host controls as the teacher experiment. The capture contains trusted local operands and logits. Keep it in a private directory. The benchmark requires AVX512 VNNI.
-
-```sh
-s="$PWD/scripts/epoch27"
-rustc +1.99.1 --edition=2021 -O -C target-cpu=native -L dependency="$deps" \
-  --extern dreggference_node="$node" "$s/refine_head.rs" -o "$private/refine_head"
-cd "$private"
-umask 077
-export SWARM_MEM_MAX=14G RAYON_NUM_THREADS=4
-read -ra args <<<"$(python3 -B "$s/decision_contract.py" --args)"
-swarm-build taskset -c 10-13 ./refine_head "$model" collect "${args[@]}" >capture
-swarm-build taskset -c 10-13 ./refine_head "$model" probe <capture >counts
-swarm-build taskset -c 10-13 ./refine_head "$model" bench <capture >bench 2>setup
-python3 -B "$s/decision_contract.py" --results . >result.json
-```
+The capture used the same pinned checkpoint and host controls as the teacher experiment. It holds trusted local operands and logits and stays in a private directory. The benchmark required AVX512 VNNI.

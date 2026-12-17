@@ -6,7 +6,7 @@ import Std
 One input coordinate of a ternary projection touches `z` distinct output
 positions originally holding zero trits with nonzero integer group scales.
 Only these positions are varied. The other trits, scales and channel
-coefficients are fixed. This is the decoded matrix of `scripts/epoch27/syndrome.rs`.
+coefficients are fixed. This is the decoded matrix of the two public parity channels.
 
 For any choice of `t` channels, if `2^z > p^t`, two distinct subsets of the
 zero positions have identical channel sums. Their difference is a legal

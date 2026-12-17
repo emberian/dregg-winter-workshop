@@ -12,7 +12,7 @@ A ChunkBuf flush with exact Decayed Error Feedback stores a rounded matrix m and
 
 For g>0 a fixed result leaves a bounded interval of possible old integers. Save the old remainder modulo 2ᵇ, with b = 20 − floor(log₂ g). That residue identifies the only possible old Z in the interval. [Lean proves exact restoration](../../hfhss/lean/Hfhss/ChunkInverse.lean) for canonical remainders, exact truncation, correct inputs and unbounded integer arithmetic. The implementation must separately exclude overflow. At zero decay the old value is genuinely lost. This is related to [reversible recurrent networks](https://arxiv.org/abs/1810.10999).
 
-The [16-draw 27B control](../../scripts/epoch27/teacher.rs) crosses the eight-position boundary twice. The first flush starts from a known zero state. For the second, a diagnostic copy performed the final step with the flush deferred by one position, so it could independently reconstruct U from the completed factor lists. The original state used the normal flush. With 48 recurrent layers and 48 value heads per layer, the result was identical in sequential and teacher-forced runs. All 3,973,120 logit entries matched by digest.
+The 16-draw 27B control crosses the eight-position boundary twice. The first flush starts from a known zero state. For the second, a diagnostic copy performed the final step with the flush deferred by one position, so it could independently reconstruct U from the completed factor lists. The original state used the normal flush. With 48 recurrent layers and 48 value heads per layer, the result was identical in sequential and teacher-forced runs. All 3,973,120 logit entries matched by digest.
 
 | Second flush, same fixture | Result |
 |---|---:|
@@ -27,7 +27,7 @@ The [16-draw 27B control](../../scripts/epoch27/teacher.rs) crosses the eight-po
 
 This measures real decays and restoration. The packed allocation is calculated, not a measured reduction in live memory. The experiment itself retains full states for comparison. The completed keys, deltas, decay anchors and counters are additional. At this width the extra last key and delta row cost 3 MiB across 48 layers. Production rollback still uses snapshots. No network proof follows from being able to reconstruct the witness.
 
-For a repeat, work in a private source copy. Replace the sole non-speculative ChunkBuf expression `cb.step_layer_f32(&q_unit, &k_unit, v_slice, &alpha, &beta)` in dreggference-node/src/bonsai_engine.rs with the [diagnostic expression](../../scripts/epoch27/flush_probe.rs.inc). Build the instrumented node and teacher helper together, run `teacher PINNED_GGUF 16` and compare the two sets of 48 inverse records. The columns after the layer index give recovered entries, sum of bit widths, fallback head count and nonzero tag count. [chunk_inverse.py](../../scripts/epoch27/chunk_inverse.py) is the independent synthetic control.
+The diagnostic copy was a private source copy in which the sole non-speculative ChunkBuf expression `cb.step_layer_f32(&q_unit, &k_unit, v_slice, &alpha, &beta)` in dreggference-node/src/bonsai_engine.rs was replaced by a deferred-flush probe. The instrumented node ran the 16-draw teacher, and the two sets of 48 inverse records were compared. Each record gives, after the layer index, recovered entries, sum of bit widths, fallback head count and nonzero tag count. A separate synthetic chunk-inverse computation was the independent control.
 
 ## One write transported through time
 

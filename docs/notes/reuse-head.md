@@ -1,6 +1,6 @@
 # Can previous head scores certify the next greedy token?
 
-[Code](../../scripts/epoch27/reuse_head.rs) · [Counts and line sweeps](reuse-head.json) · [Capture protocol](cox-decision.md)
+[Counts and line sweeps](reuse-head.json) · [Capture protocol](cox-decision.md)
 
 The 72 exact portable head inputs from coffee, garden and ice span 17,879,040 token scores. Reusing the previous row's exact scores and weight norms eliminated only **0.032%** of these dots. The median cosine to the previous hidden direction within a prompt was 0.516, and the largest was 0.781. Even after projection onto every earlier query in all three prompts, the median relative residual norm was 0.659. The head sees substantial new information at each step.
 
@@ -50,6 +50,4 @@ Sample t = 0 to 1/8 in steps of 1/8192, then to 1 in steps of 1/64. Add 1,025 co
 
 **Coffee has a small reentrant decision interval.** The winner changed from 11190 to 264 at n = 256454, returned to 11190 at 256466, then switched to 264 at 256469. Each step into a new winner moved two coordinates by a single unit each. The center kept predicting 11190 until near its single crossing at n = 256502. In garden a third token, 248046, won between the start and end winners. The first observed bin changes in coffee and garden were at n = 704 and 576 respectively. Reported transitions are sampled. The integer quantizer and final floating-point conversion give finite discontinuities, without evidence of chaos or a fractal boundary.
 
-## Reproduce
-
-Use the same [private capture and pinned model](cox-decision.md#reproduction). On the AVX512 VNNI host with the same node dependencies and resource wrapper, replace `refine_head.rs` with `reuse_head.rs` in the compile command. Run `./reuse_head "$model" <capture >reuse-head.json`. The capture stays local. The JSON contains the 72 natural-query counts followed by the two line sweeps with their column names.
+The [JSON](reuse-head.json) contains the 72 natural-query counts followed by the two line sweeps with their column names.

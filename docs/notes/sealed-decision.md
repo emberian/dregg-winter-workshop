@@ -6,7 +6,7 @@ A closed-weight service can publish a randomized model pin and prove an entire b
 
 ## How much information is in the earlier protocol?
 
-The [readout control](head-anchor.md) authenticated 24 distinct opened PTQ1_0 rows in 33,924 bytes. Its coarse responses included 17,879,040 signed integers, 71,516,160 bytes. That is an open-model interface. To quantify what is at stake for a hidden model, we ran a [second control](../../scripts/epoch27/release_observables.rs) on the 72 captured decisions. [Aggregate counts](release-observables.json)
+The [readout control](head-anchor.md) authenticated 24 distinct opened PTQ1_0 rows in 33,924 bytes. Its coarse responses included 17,879,040 signed integers, 71,516,160 bytes. That is an open-model interface. To quantify what is at stake for a hidden model, we ran a second control on the 72 captured decisions and `p.i32` from the [grouped energy export](energy-fold.md). It emits only aggregate counts. [Aggregate counts](release-observables.json)
 
 Freeze the 49 vocabulary rows that ever attained the maximum, including tied maxima. Permute the other 248,271 rows of the separate output matrix, carrying their scales along. Each recorded decision remains the same. The input embedding is independent of the readout, so induction preserves the greedy prefixes on all three prompts. This argument fixes this particular observation set. Further queries may distinguish those permutations.
 
@@ -60,8 +60,4 @@ For a separate randomized output policy, a committed secret sampling key can con
 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8 \
   cargo build --offline --locked -j2 --release -p panzk-voleith --example sealed_decision
 DSIG_THREADS=2 RAYON_NUM_THREADS=2 target/release/examples/sealed_decision
-rustc --edition=2021 -O -C overflow-checks=yes scripts/epoch27/release_observables.rs
-./release_observables "$capture" "$coarse"
 ```
-
-Use the original private [72-decision capture](cox-decision.md) and `p.i32` from the [grouped energy export](energy-fold.md). The observation control emits only aggregate counts. Keep the capture and model openings private.

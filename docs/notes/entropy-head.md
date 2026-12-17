@@ -1,8 +1,8 @@
 # Which token bounds survive Gumbel sampling?
 
-[Measured results](epoch27-entropy-head.json) · [Probe](../../scripts/epoch27/entropy_head.rs) · [Summary](../../scripts/epoch27/entropy_head.py)
+[Measured results](epoch27-entropy-head.json)
 
-The [1,024-cluster geometric index](../../scripts/epoch27/cluster_head.rs) ruled out **zero tokens in all 648 cases**. Giving those same clusters their actual maximum logits reduced individual survivors to 150 on average at temperature 1 and nine at temperature 4. Computing the actual maxima already needs all the logits. This is an upper-bound diagnostic. It separates two questions. Does the clustering itself prevent pruning? Can we get tight enough bounds cheaply?
+The 1,024-cluster geometric index ruled out **zero tokens in all 648 cases**. Giving those same clusters their actual maximum logits reduced individual survivors to 150 on average at temperature 1 and nine at temperature 4. Computing the actual maxima already needs all the logits. This is an upper-bound diagnostic. It separates two questions. Does the clustering itself prevent pruning? Can we get tight enough bounds cheaply?
 
 ## A prediction from the score envelope
 
@@ -53,21 +53,8 @@ Spearman rank correlations over 72 rows for the 07 seed use average ranks for ti
 
 At T=1 the coffee fixture's clean near tie at draw 20 had a gap of 0.00853. The seed moved it to 0.221 and changed the winner. The smallest shifted gap, 0.00236 on ice draw 11, arose from a clean gap of 0.501. These predictors require scores unavailable until after evaluation. They diagnose behavior and cannot authorize pruning on their own.
 
-## Trust and reproduction
+## Trust and inputs
 
 A provider allowed to shrink a single cluster's cap can hide the strongest competitor. Setting that cap low enough to lose to the best outside token changed the accepted result on all 144 positive-temperature T=1 tests despite exact evaluation of survivors. Bind cluster membership, model weights, geometry, rounding and seed independently. Validate that the bounds apply to the correct authenticated prefix. Secret-dependent visits, especially requested row IDs, can also leak information.
 
-In a private directory with the earlier capture, `p.i32`, and `sample.csv` from [certified sampling](certified-sample.md), use the same node and BLAKE3 rlibs. Run the geometric index export with the default sketch mode. The JSON includes hashes for the measured cluster assets.
-
-```sh
-set -e
-umask 077
-export SWARM_MEM_MAX=14G
-swarm-build taskset -c 14-15 ./cluster_head "$model" p.i32 --export <capture
-swarm-build taskset -c 14-15 rustc +1.99.1 --edition=2021 -O -C target-cpu=native \
-  -L dependency="$deps" --extern dreggference_node="$node" --extern blake3="$blake" \
-  "$s/entropy_head.rs" -o entropy_head
-swarm-build taskset -c 14-15 ./entropy_head >oracle.csv
-swarm-build taskset -c 14-15 ./entropy_head ids.u16 bounds.f32 >static.csv
-python3 -B "$s/entropy_head.py" oracle.csv static.csv sample.csv >report.json
-```
+The inputs were the earlier capture, `p.i32` and `sample.csv` from [certified sampling](certified-sample.md), with the geometric index in its default sketch mode. The [JSON](epoch27-entropy-head.json) includes hashes for the measured cluster assets.

@@ -1,6 +1,6 @@
 # Exact greedy decisions from partial ternary rows
 
-The [two-sided Catena certificate](bonsai-catena.md) narrows the 72 fixed decisions to 54 singletons and 18 ambiguous contests involving 42 vocabulary rows. Reading all 42 rows again would cost 1,680 PTQ1_0 blocks. [This control](../../scripts/epoch27/head_residual.cpp) required **886 blocks** with a fixed 1,872-byte lookup table. Only two rows needed all forty blocks. The same coarse scan of all vocabulary scores remains.
+The [two-sided Catena certificate](bonsai-catena.md) narrows the 72 fixed decisions to 54 singletons and 18 ambiguous contests involving 42 vocabulary rows. Reading all 42 rows again would cost 1,680 PTQ1_0 blocks. This control required **886 blocks** with a fixed 1,872-byte lookup table. Only two rows needed all forty blocks. The same coarse scan of all vocabulary scores remains.
 
 ## The shared correction
 
@@ -29,20 +29,8 @@ Take the highest lower endpoint as the leader. End when no other upper endpoint 
 
 The streaming variants retain up to k full columns locally during the coarse scan. When an arriving column overflows the cache, compare the leader to the weakest remaining challenger. Refine the wider until one or more candidates leave. Close the last k contenders the same way. Later candidates cannot rescue an eliminated row because a surviving lower endpoint already beats its upper endpoint. No discarded column is requested again. At k=8 this uses 8,960 bytes of retained weights per active draw plus keys and descriptors, 118,820 lookups, and 1,256,640 bytes copied locally over the run. Locality would matter more than the saved follow-up bytes. This C++ loop measures logical dataflow. It does not establish hardware cache residency.
 
-## Limits and reproduction
+## Limits
 
-All seven schedules matched the 72 known greedy decisions. The control checked every initial interval and all 17,879,040 full logits bitwise against the independently recorded portable 27B [trajectories](epoch27-teacher-exact.json), then checked containment after every refinement. Oracle logits enter assertions only. Counts are fixture-specific. In the worst case every overlapping row needs every block.
+All seven schedules matched the 72 known greedy decisions. The control checked every initial interval and all 17,879,040 full logits bitwise against the independently recorded portable 27B [trajectories](epoch27-teacher-exact.json), then checked containment after every refinement. Without the Catena compiler, it checks the same PTQ1_0 offset, scale rules and arithmetic against real operands. Oracle logits enter assertions only. Counts are fixture-specific. In the worst case every overlapping row needs every block.
 
 This needs a trusted or authenticated head, hidden input, coarse scores, bound offsets and block openings. The same [private projection check](cox-decision.md) could authenticate coarse scores. It is separate from the lookup. Adaptive requests can leak the likely answer and add latency. The read saving concerns only the small refinement portion of this workload.
-
-Use a private Linux AVX512-VNNI host and the same capture as [the original head comparison](cox-decision.md#reproduction). No Catena compiler is required for the C++ mutation. It checks the same PTQ1_0 offset, scale rules and arithmetic against real operands. The file digest check below pins that offset.
-
-```sh
-set -eu
-test "$(sha256sum "$model" | cut -d' ' -f1)" = e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431
-export SWARM_MEM_MAX=4G
-swarm-build taskset -c 14-15 c++ -std=c++17 -O3 -march=native -ffp-contract=off \
-  scripts/epoch27/head_residual.cpp -o "$work/head_residual"
-swarm-build taskset -c 14-15 "$work/head_residual"
-swarm-build taskset -c 14-15 "$work/head_residual" "$model" "$capture" > "$work/counts.csv"
-```

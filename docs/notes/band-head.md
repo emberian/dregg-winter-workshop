@@ -1,6 +1,6 @@
 # Exact rounded argmax with two hidden endpoints
 
-[Lean](../../hfhss/lean/Hfhss/BonsaiBand.lean) · [Bonsai head](../../scripts/epoch27/band_head.rs) · [Range and equality experiment](../../scripts/epoch27/band_fold.rs) · [Measurements](band-head.json)
+[Lean](../../hfhss/lean/Hfhss/BonsaiBand.lean) · [Measurements](band-head.json)
 
 The portable Bonsai head has a separate scale for every output row. Yet every row can be compared using **one common monotone function** of an integer. This lets us replace 248,320 separate inversions of the floating-point comparison with two integer endpoints per draw. The new formulation can keep the winner's score and row inside a proof. The experiment below checks the arithmetic with direct witness access. The [separate hidden proof](sealed-decision.md) exercises two actual proving systems on a smaller network.
 
@@ -82,13 +82,8 @@ We inspected [Sable's final logits](https://github.com/moonmath-ai/Sable/blob/d1
 
 ## Reproduce
 
-With the same pinned GGUF and private 72-row capture as [the earlier experiment](cox-decision.md), build on Linux with AVX512 VNNI and ABI-matched dreggference-node and dsig-field libraries. Use `--cfg base_only` to measure four sequential base-field repetitions. The default uses one extension-field test.
+The measurements used the same pinned GGUF and private 72-row capture as [the earlier experiment](cox-decision.md). Build the Lean module:
 
 ```sh
-rustc +1.99.1 -O -C strip=debuginfo -C target-cpu=native -C overflow-checks=yes \
-  --edition=2021 -L dependency="$deps" -L dependency="$release_deps" \
-  --extern dreggference_node="$node" --extern dsig_field="$field" \
-  scripts/epoch27/band_head.rs -o "$private/band"
-swarm-build taskset -c 11 "$private/band" "$model" < "$capture"
 (cd hfhss/lean && lake build Hfhss.BonsaiBand)
 ```

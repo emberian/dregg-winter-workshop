@@ -1,6 +1,6 @@
 # Greedy selection from authenticated group energies
 
-[Data](epoch27-head-certificate.json) · [27B experiment](../../scripts/epoch27/head_certificate.rs) · [Report script](../../scripts/epoch27/head_certificate.py) · [Byte-wide head](cox-decision.md)
+[Data](epoch27-head-certificate.json) · [Byte-wide head](cox-decision.md)
 
 The previous coarse head returned one signed 32-bit score for each of 248,320 tokens. Can the verifier safely skip a large fraction of the vocabulary using **one number for a group of alternatives**? A sum of squares bounds every group member and admits a private quadratic check.
 
@@ -52,19 +52,8 @@ Thus a changed admissible integer differs modulo Q. For any fixed wrong energy v
 
 For arbitrary future inputs the three symmetric 5,121-square matrices require **314,757,144 bytes** if packed by triangle at eight bytes per element. A direct setup forms 3,256,687,249,920 triangular products before applying the three private group weights. Each verification reads the private matrices and evaluates three quadratic forms. The 62 KB response alone does not establish an acceleration.
 
-The executable **materializes the check on the span of the 72 known augmented inputs**. It uses consecutive differences Dᵢ=zᵢ−zᵢ₋₁, with z₋₁=0. The verifier independently multiplies the entire model head by those differences and builds Dᵀ G D using each group's inner products. For query i, zᵢ is the sum of D₀ through Dᵢ. Summing the associated principal block, counting off-diagonal terms twice, evaluates its quadratic form. This tests the algebra of the private check without consuming the provider's scores during verifier setup. It also requires knowing all requests up front. The 72-coordinate result carries no measured generic setup or latency claim.
+The experiment **materializes the check on the span of the 72 known augmented inputs**. It uses consecutive differences Dᵢ=zᵢ−zᵢ₋₁, with z₋₁=0. The verifier independently multiplies the entire model head by those differences and builds Dᵀ G D using each group's inner products. For query i, zᵢ is the sum of D₀ through Dᵢ. Summing the associated principal block, counting off-diagonal terms twice, evaluates its quadratic form. This tests the algebra of the private check without consuming the provider's scores during verifier setup. It also requires knowing all requests up front. The 72-coordinate result carries no measured generic setup or latency claim.
 
 The provider independently computes 72 sets of full-width coarse scores using nine AVX512 VNNI batches. A single four-core trial took 0.454 s for those products, 3.821 s for the verifier's independent projected inputs and 0.234 s for the size-32 reduced matrices. Additional checks and refinements are outside those timers. For the reduced setup, each difference score has magnitude at most 4 × 83,230,720. Group inner products fit signed i64 at B ≤ 64. Field-weighted terms fit signed i128.
 
-## Reproduction
-
-Follow the [earlier experiment](cox-decision.md) to generate a private capture on Linux. The transcript uses the full 64-layer portable teacher-forced run on each prescribed trajectory. The comparison holds these inputs fixed after each diagnostic error.
-
-```sh
-swarm-build taskset -c 10-13 rustc +1.99.1 --edition=2021 -O -C target-cpu=native \
-  -L dependency="$deps" --extern dreggference_node="$node" \
-  "$s/head_certificate.rs" -o head_certificate
-set -e
-swarm-build taskset -c 10-13 ./head_certificate "$model" <capture >energy.csv 2>run.log
-python3 -B "$s/head_certificate.py" energy.csv run.log >summary.json
-```
+The captured inputs come from the full 64-layer portable teacher-forced run on each prescribed trajectory of the [earlier experiment](cox-decision.md). The comparison holds these inputs fixed after each diagnostic error.

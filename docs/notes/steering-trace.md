@@ -1,6 +1,6 @@
 # Can a whole block reveal activation steering?
 
-[Measurements](steering-trace.json) · [Engine probe](../../scripts/epoch27/steering_trace.rs) · [Analysis](../../scripts/epoch27/steering_trace.py) · [Serial fixtures](epoch27-teacher-exact.json)
+[Measurements](steering-trace.json) · [Serial fixtures](epoch27-teacher-exact.json)
 
 On the pinned Bonsai 2.5 27B, **the same twelve winners concealed different trajectories**. On “List four things found in a garden.” a small sustained displacement changed 2,979,813 of 2,979,840 binary32 logits. All winners survived. Concentrating the same energy into the second draw changed its winner from 248068 to 8160. Adding a correction over later draws kept that flip and almost erased the displacement of the block centroid.
 
@@ -65,25 +65,9 @@ All four strips see the intended direction. The apparent full rank for sustained
 
 If the exact defect were bound before independent uniform right-hand probes, the dense one-row pulse would give a miss probability of `q^−1` ordinarily and `q^−4` with separate checks on these strips. The scalar control stays at `q^−1`. This calculation is conditional. The probe uses an honest reference to form the defect. The actual FFN includes quantization and scaling, so checking a bare field matrix product would fail to authenticate the measured boundary.
 
-## Reproduce
+## Method
 
-Use a fresh private directory outside Git, the linked [portable baseline](epoch27-teacher-exact.json) GGUF and matching node library. The Rust experiment ran on persvati. The summarizer ran separately with NumPy 2.5.4 on a copy of the private binary32 files and `probes.tsv`.
-
-```sh
-src="$PWD/scripts/epoch27"
-private=$(mktemp -d)
-export SWARM_MEM_MAX=14G RAYON_NUM_THREADS=5
-D=$HOME/mdpool/dww-shared-target/debug/deps
-node=$D/libdreggference_node-3c6870c2eba177a2.rlib
-gguf=$HOME/models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf
-test "$(sha256sum "$gguf" | cut -d' ' -f1)" = e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431 || exit 1
-test "$(sha256sum "$node" | cut -d' ' -f1)" = 7333ab5838e372a90a818000347700fd5663177e219cebe8f447627dffb496dd || exit 1
-swarm-build taskset -c 6-10 rustc +1.99.1 --edition=2021 -O -C strip=debuginfo \
-  -L dependency="$D" --extern dreggference_node="$node" \
-  "$src/steering_trace.rs" -o "$private/steering_trace"
-(cd "$private" && swarm-build taskset -c 6-10 ./steering_trace "$gguf" > probes.tsv)
-python3 "$src/steering_trace.py" "$private" > "$private/report.json"
-```
+The Rust experiment ran on persvati against the pinned GGUF (SHA-256 `e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431`) and the [portable baseline](epoch27-teacher-exact.json). The summary ran separately with NumPy 2.5.4 on a copy of the private binary32 probe files.
 
 Each baseline runs the 64-layer portable ten-bit ColMaxNorm7 trunk from empty state with ChunkBuf width eight and checks all twelve winners against prior serial results. All passes check zero GDN wraps, the final position, projection order and the final hidden row by bits. Alternate passes use fresh state and reuse cached projection results through call 223 only after checking each corresponding rotated input bit for bit. A zero arm checks the engine activation digest, captured rows, logits and complete non-MTP final state against the uncached run. Both zero arms passed. The alternate passes are causal batches, with no independent serial intervention run.
 

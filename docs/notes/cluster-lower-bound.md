@@ -1,6 +1,6 @@
 # A two-query obstruction to static sphere pruning
 
-[Reproduction](../../scripts/epoch27/cluster_obstruction.rs) · [Counts](epoch27-cluster-obstruction.json) · [Lean lemmas](ClusterPacking.lean)
+[Counts](epoch27-cluster-obstruction.json) · [Lean lemmas](ClusterPacking.lean)
 
 Consider any fixed assignment of head rows to at most 1,024 centers, even one chosen after inspecting our two inputs. Suppose the sole means of discarding a row is a valid Euclidean sphere support bound around its assigned center. For one of two captured 27B inputs, **at least 2,765 rows must get past this screen**. This is a bound on survivors. Each may receive any subsequent test. It does not require the implementation to open them all, nor does it rule out splitting the norm across many subspaces.
 
@@ -32,4 +32,4 @@ The pair was selected from the 72 recorded draws to favor a low sum of top score
 
 This argument does not cover query-dependent reassignment to multiple centers, a learned change to W, projections with exact side information, non-spherical or blockwise bounds, or stochastic sampling. In particular, a blockwise index would need valid suffix maxima for **every block** or a fresh proof of the aggregate bounds. Sorting solely by total residual radius need not order a weighted blockwise bound. In any authenticated index, membership of one boundary leaf alone does not prove sorting, coverage, correct centroid computation or consistency with the original weights. Those properties must be pinned or checked independently.
 
-Build as for [phase_map.rs](../../scripts/epoch27/phase_map.rs) using the matching dreggference-node dependencies, `-O -C target-cpu=native -C overflow-checks=yes` on a VNNI host. Run `./cluster_obstruction "$model" < capture` with the pinned model and [fixed readout capture](cox-decision.md). The witness set is reconstructed from the order and thresholds. Only summary counts are saved.
+The scan used the pinned model and [fixed readout capture](cox-decision.md) with overflow checks on. The witness set is reconstructed from the order and thresholds. Only summary counts are saved.

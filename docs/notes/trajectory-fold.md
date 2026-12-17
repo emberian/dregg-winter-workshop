@@ -1,6 +1,6 @@
 # One score-band reduction for an answer
 
-[One-draw derivation](band-head.md) · [Joint implementation](../../scripts/epoch27/trajectory_fold.rs) · [Driver](../../scripts/epoch27/band_head.rs)
+[One-draw derivation](band-head.md)
 
 The two hidden endpoints and first-ID tie rule of the exact 27B readout work across an entire answer. On each of the three real 24-draw trajectories, one 23-round cubic sumcheck replaces 24 separate 18-round sumchecks. That reduces the raw round messages per lane from 1,296 field elements to 69. Independent checks could run in 18 lockstep rounds, so this can **increase latency**. The result counts arithmetic messages. Proofs of commitment openings, masking, range constraints on the endpoints and linkage to the trunk are outside this experiment.
 
@@ -18,7 +18,7 @@ The local control changed two legal losing gaps by +1 and −1 at the same vocab
 
 ## Same binaries, two schedules
 
-Single runs on logical CPU 11 of the shared Ryzen machine. Both schedules checked 17,879,040 logit words and the same 72 decisions. The driver also performs the earlier runner-up and malformed digit controls. These timings exclude GGUF preparation, trunk execution, ordinary dense generation of the score table, negative controls, commitments, masking and protocol transport. The block timer includes finding its endpoints again. RSS includes the model and table allocations.
+Single runs on logical CPU 11 of the shared Ryzen machine. Both schedules checked 17,879,040 logit words and the same 72 decisions. The runs also performed the earlier runner-up and malformed digit controls. These timings exclude GGUF preparation, trunk execution, ordinary dense generation of the score table, negative controls, commitments, masking and protocol transport. The block timer includes finding its endpoints again. RSS includes the model and table allocations.
 
 | Field | Grouping | Setup s | Fold s | Maximum RSS KiB |
 |---|---|---:|---:|---:|
@@ -29,4 +29,4 @@ Single runs on logical CPU 11 of the shared Ryzen machine. Both schedules checke
 
 Both schedules already share the projected weight image over all 72 draws. Neither gets 24 independent weight scans charged against it. The joint reduction gives a large reduction in messages with higher peak live memory. These timings show no useful CPU saving from the joint reduction alone.
 
-To reproduce, use the [head recipe](band-head.md#reproduce) with and without the trailing argument `--block` after the GGUF name. The base build used the published native flags. Compiling the new extension variant with native LLVM optimization hit SIGILL on that host. For **both** extension schedules we used `-C opt-level=2 -C target-cpu=x86-64-v3 -C target-feature=-avx512ifma` in place of `-O -C target-cpu=native`. The VNNI head function has explicit runtime feature guards.
+The base build used the published native flags. Compiling the new extension variant with native LLVM optimization hit SIGILL on that host. For **both** extension schedules we used `-C opt-level=2 -C target-cpu=x86-64-v3 -C target-feature=-avx512ifma` in place of `-O -C target-cpu=native`. The VNNI head function has explicit runtime feature guards.

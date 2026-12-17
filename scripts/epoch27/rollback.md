@@ -41,7 +41,7 @@ deferral. Total GDN plus resolution time over target rounds fell from
 increased the local-draft projection count from 2,048 to 2,560. The
 production conveyor leaves width selection alone.
 
-[The control](rollback_control.rs) forced the 4/4 case on this trunk using
+The control forced the 4/4 case on this trunk using
 known greedy proposals. A late projection error, vocabulary projection error
 and invalid verifier logits each restored all layers bit-for-bit on the same
 conveyor. The retry accepted all four inputs, emitted the expected bonus and
@@ -52,8 +52,8 @@ These are targeted runs using an isolated Linux node and the compatible warm dep
 
 ## Replaying 48 recurrent layers
 
-[The replay](rollback.rs) uses real query, key, value and decay inputs for
-all 48 GDN layers. A 16-draw [portable teacher](teacher.rs) run supplied 20
+The replay used real query, key, value and decay inputs for
+all 48 GDN layers. A 16-draw portable teacher run supplied 20
 processed positions, including five prompt tokens. The teacher also matched
 3,973,120 logit values under independent teacher forcing. Each process first
 executes 12 positions. Its timed region handles the next four or eight rows
@@ -95,80 +95,13 @@ decayed error feedback, no wrapping and one second-chunk crossing. An
 inverse undo costs hundreds of milliseconds on a rejected crossing.
 Deferring the final write avoids that work entirely for an aligned batch.
 
-## Reproduction
+## Checks
 
-Use an isolated workspace copy on Linux with the usual warm build cache
-and resource controls. Set GGUF to the absolute path of the pinned public
-Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf file. Raw activations are private.
-Run the teacher in a new private directory, only with this fixture.
-The first block modifies the isolated node source. Keep this diagnostic
-build separate from a service. The harness adds one timer per speculative
-GDN row and sums them across layers. Its counter assumes one request.
+The deferred terminal write is `ChunkBufClear`'s speculative API in
+[bonsai-model](../../hfhss/crates/bonsai-model/src/lib.rs). Its unit tests
+compare deferred and eager resolution at every accepted prefix and reject a
+resolution whose flush policy differs at the same cursor:
 
 ```sh
-set -eu
-umask 077
-test "$(sha256sum "$GGUF" | cut -d' ' -f1)" = e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431
-work=$(mktemp -d)
-mkdir "$work/raw"
-node=dreggference/crates/dreggference-node
-python3 scripts/epoch27/rollback_instrument.py "$node"
-python3 - <<'PY'
-from pathlib import Path
-p = Path('dreggference/crates/dreggference-node/src/bonsai_engine.rs')
-call = 'cb.step_layer_f32(&q_unit, &k_unit, v_slice, &alpha, &beta)'
-s = p.read_text()
-assert s.count(call) == 1
-p.write_text(s.replace(call, Path('scripts/epoch27/rollback_capture.rs.inc').read_text()))
-PY
-export RAYON_NUM_THREADS=6 SWARM_MEM_MAX=12G
-build=${CARGO_TARGET_DIR:-target}
-swarm-build taskset -c 10-15 cargo build -p dreggference-node --lib
-for arm in teacher mtp rollback_control
-do
-    swarm-build taskset -c 10-15 rustc --edition=2021 -O \
-        -L "dependency=$build/debug/deps" \
-        --extern "dreggference_node=$build/debug/libdreggference_node.rlib" \
-        "scripts/epoch27/$arm.rs" -o "$work/$arm"
-done
-unset ROLLBACK_EAGER ROLLBACK_CAPPED ROLLBACK_CAPTURE
-for policy in eager deferred capped
-do
-    unset ROLLBACK_EAGER ROLLBACK_CAPPED
-    if [ "$policy" = eager ]; then export ROLLBACK_EAGER=1; fi
-    if [ "$policy" = capped ]; then export ROLLBACK_CAPPED=1; fi
-    swarm-build taskset -c 10-15 /usr/bin/time -v "$work/mtp" "$GGUF" 17 4 760,6511,314,9338
-done
-unset ROLLBACK_CAPPED
-swarm-build taskset -c 10-15 "$work/rollback_control" "$GGUF"
-(cd "$work/raw" && ROLLBACK_CAPTURE=1 swarm-build taskset -c 10-15 "$work/teacher" "$GGUF" 16)
-```
-
-The replay needs only the public bonsai-model API. The measurements used
-rustc 1.99.1, CPU cores 10–15, warm dependencies, opt-level 1 for the node
-and its model library, and opt-level 3 for the replay and its model library.
-The local run used the build host's existing node source and dependency set
-with the conveyor change applied. The checks below rebuild the current tree.
-The trace consistency guard was added after the timings.
-
-```sh
-swarm-build taskset -c 10-15 cargo build --release -p bonsai-model --lib
-for variant in run test
-do
-    flags=
-    if [ "$variant" = test ]; then flags=--test; fi
-    swarm-build taskset -c 10-15 rustc --edition=2021 -O $flags \
-        -L "dependency=$build/release/deps" \
-        --extern "bonsai_model=$build/release/libbonsai_model.rlib" \
-        scripts/epoch27/rollback.rs -o "$work/$variant"
-done
-"$work/test"
-for args in "clear 4 4" "snapshot 4 3" "defer 4 3" "snapshot 4 4" "defer 4 4" \
-    "clear 8 8" "snapshot 8 3" "inverse 8 3" "snapshot 8 8" "inverse 8 8" \
-    "inverse 4 0" "inverse 8 4" "inverse 8 7"
-do
-    swarm-build taskset -c 10-15 "$work/run" "$work/raw" $args
-done
-swarm-build taskset -c 10-15 cargo test -p bonsai-model --lib -- \
-    speculative deferred_terminal same_cursor --test-threads=1
+cargo test --locked -p bonsai-model --lib -- speculative deferred_terminal same_cursor
 ```
