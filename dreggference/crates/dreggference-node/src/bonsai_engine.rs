@@ -11980,8 +11980,7 @@ pub fn generate_greedy_verifiable<B: BonsaiProjectionBackend>(
 // Unit Tests + Live 24-Layer Bonsai-2-2B GGUF Confidential Parity Test
 // -----------------------------------------------------------------------------------------------
 
-// Share exactly the engine test weights with local SDK integration tests.
-#[cfg(any(test, feature = "litesvm-harness"))]
+// Share exactly the engine test weights with local SDK integration tests and the lab.
 mod fixtures {
     use super::*;
 
@@ -12269,7 +12268,10 @@ mod fixtures {
     }
 }
 
-#[cfg(feature = "litesvm-harness")]
+/// A four-layer Bonsai with vocabulary 64 whose ternary weights are drawn from a seed. It is
+/// the engine's test model, and what the protocol lab's public agent thinks with where the
+/// registered 2B weights are absent. Its output means nothing. Every path that runs it is the
+/// one the registered model runs.
 pub use fixtures::synth_bonsai_model;
 
 #[cfg(test)]

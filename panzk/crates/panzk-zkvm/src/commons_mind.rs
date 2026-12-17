@@ -1,9 +1,32 @@
 //! `CommonsMind`: an operatorless public agent living in a [`PrefixRadixUmem`] region.
 //!
-//! Mirrors `PanZk.Bushel.CommonsMindModel` (dual-substrate `CommonsMind`: 2-phase sealed-inbox +
-//! beacon open-weights `DreggWorker` `ScanSlash` AND ticketed `(t, N)` threshold
+//! The state machine of `PanZk.Bushel.CommonsMindModel` (dual-substrate `CommonsMind`: 2-phase
+//! sealed-inbox + beacon open-weights `DreggWorker` `ScanSlash` AND ticketed `(t, N)` threshold
 //! deferred-decryption `panzk-zktls::threshold_notary` frontier APIs, anti-mail-pump escrow,
 //! floor-reserve protection on `S_floor * S_ext`, and `Immutable | SelfTimelocked` upgrades).
+//!
+//! What a keeper step may take from the vault or the mail escrow, and which conditions an
+//! open-weights step, its worker and each of its receipts must meet, are decided by functions
+//! compiled from `PanZk.Bushel.CommonsMindDecide` and linked by `build.rs`. This file passes them
+//! words and the outcomes of its digest comparisons and has no copy of those rules.
+//!
+//! # Open-weights cognition
+//!
+//! An open-weights thought is public: the prompt is the token sequence `constitution ‖ cortex ‖
+//! mail`, each part opened against the digest the spec, the floor page or the host's sealed inbox
+//! holds; the sampling randomness of every step is derived from the beacon seed, so no party
+//! chooses it; the evidence is one worker-signed replay receipt per generated token; and the
+//! post-state's cortex is the pre-state's with those tokens appended. Three kinds of reader:
+//!
+//! * the envelope here needs no weights: it checks the openings, the seal and beacon ordering,
+//!   the seed, the length of the thought and the next cortex;
+//! * a [`CommonsMindCognitionVerifier`] without weights also checks every receipt's signature
+//!   under the bonded worker's key and its plan, model, prompt, lease, step, chain, temperature,
+//!   draw nonces and token against the step. It then knows a named, bonded worker signed exactly
+//!   this thought for exactly this episode, and nothing about whether the model produces it;
+//! * a verifier holding the weights recomputes every step and compares the receipts whole.
+//!   Since nothing in a step is chosen by the worker, a receipt that differs from the
+//!   recomputation is itself the evidence against the worker's bond.
 //!
 //! This module is an application of [`crate::prefix_umem`]: it pins a floor prefix and an
 //! extension prefix of the agent's tree and checks a keeper's step against them, the keyless
@@ -14,15 +37,43 @@
 
 use dregg_tab::Digest32;
 use dregg_tab::vault::{ChannelTerms, PayChannel, UserVault};
-use dreggference_wire::pq_receipt::PqAttestation;
-use dreggference_wire::receipt::{WorkerStreamReceiptBody, sha256};
+use dregg_authmesh::Meter;
+use dreggference_wire::receipt::sha256;
 use panzk_zktls::threshold_notary::{ExchangeWire, NotaryCommittee, ThresholdSessionAttestation};
 
 use crate::bushel_host::{
-    AssetDelta, BushelId, Digest50, InstanceId, PrincipalId, Target, digest50, words_bytes,
+    AssetDelta, AuthGrant, BushelId, Digest50, GrantScope, InstanceId, PrincipalId, Target,
+    digest50, words_bytes,
 };
-use crate::prefix_umem::{BitPrefix, BlindFrameSpine, PrefixUmemError};
+use crate::prefix_umem::{BitPrefix, BlindFrameSpine, PrefixUmemError, UmemRegionSlot};
 use crate::zkml_oracle::VerifiedBonsaiLayerReceipt;
+
+// Compiled from panzk/lean/PanZk/Bushel/CommonsMindDecide.lean by build.rs. spend64_iff,
+// mail64_iff, openEnvelope64_iff, openWorker64_iff and openReceipt64_iff there relate each
+// export to its statement over natural numbers, and epoch_run bounds any run of dww_cm_spend.
+// Words and bytes in, one word or byte out: every bit pattern is valid and no pointer crosses.
+unsafe extern "C" {
+    safe fn dww_cm_spend(epoch_spent: u64, proposed: u64, max_epoch_spend: u64, vault_free: u64, floor_reserve: u64) -> u8;
+    safe fn dww_cm_spent_after(epoch_spent: u64, proposed: u64) -> u64;
+    safe fn dww_cm_free_after(vault_free: u64, proposed: u64) -> u64;
+    safe fn dww_cm_mail(escrow: u64, min_mail_gas: u64, proposed: u64) -> u8;
+    safe fn dww_cm_mail_after(escrow: u64, min_mail_gas: u64) -> u64;
+    #[allow(clippy::too_many_arguments)]
+    safe fn dww_cm_open_envelope(
+        seal_slot: u64, beacon_slot: u64, thought: u64, max_thought: u64,
+        inbox: u8, sealed_at: u8, beacon: u8, state: u8, seed: u8,
+        constitution: u8, cortex: u8, mail: u8, next: u8,
+    ) -> u8;
+    safe fn dww_cm_open_worker(bond: u64, min_bond: u64, registered: u8) -> u8;
+    #[allow(clippy::too_many_arguments)]
+    safe fn dww_cm_open_receipt(
+        index: u64, step: u64, temperature: u64, pinned_temperature: u64,
+        signature: u8, plan: u8, model: u8, prompt: u8, lease: u8, chain: u8, draw: u8, token: u8,
+    ) -> u8;
+}
+
+/// The operation bit of an agent's [`AuthGrant`] that lets its holder spend from the vault.
+pub const COMMONS_SPEND_BIT: u32 = 0;
 
 /// Why a `CommonsMind` step was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +243,71 @@ impl NotaryAccessStructure {
     }
 }
 
+/// What open-weights cognition runs and how much of it one episode may hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenWeightsPin {
+    /// The registered execution plan and weight commitment every receipt must name.
+    pub plan: Digest32,
+    pub model: Digest32,
+    /// Sampling temperature in `Q16`, the same for every step.
+    pub temperature_q16: u32,
+    /// Most tokens one episode may generate.
+    pub max_thought_tokens: u32,
+    /// Most cortex tokens carried from one episode to the next (the newest are kept).
+    pub cortex_window: u32,
+}
+
+fn token_digest(label: &[u8], tokens: &[u32]) -> Digest50 {
+    let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+    digest50(label, &[&(tokens.len() as u64).to_le_bytes(), &bytes])
+}
+
+/// The [`CommonsMindSpec::constitution_digest`] of an open-weights agent whose constitution is
+/// `tokens`.
+pub fn constitution_digest(tokens: &[u32]) -> Digest50 {
+    token_digest(b"bushel.commons_mind.constitution.tokens.v1", tokens)
+}
+
+/// The `page_commit` of the floor page of an agent whose cortex is `tokens`.
+pub fn cortex_digest(tokens: &[u32]) -> Digest50 {
+    token_digest(b"bushel.commons_mind.cortex.tokens.v1", tokens)
+}
+
+/// The sealed inbox root of the ordered mail `mail`, each a token sequence. A host seals with
+/// this function so that a step can open the root to what the model reads.
+pub fn sealed_inbox_root(mail: &[Vec<u32>]) -> Digest50 {
+    let digests: Vec<u8> = mail
+        .iter()
+        .flat_map(|m| token_digest(b"bushel.commons_mind.mail.tokens.v1", m))
+        .collect();
+    digest50(b"bushel.commons_mind.sealed_inbox.v1", &[&(mail.len() as u64).to_le_bytes(), &digests])
+}
+
+/// The cortex after a thought: the old cortex with the thought appended, cut to its newest
+/// `window` tokens.
+pub fn next_cortex(cortex: &[u32], thought: &[u32], window: u32) -> Vec<u32> {
+    let all = [cortex, thought].concat();
+    all[all.len().saturating_sub(window as usize)..].to_vec()
+}
+
+/// The tokens an open-weights prompt is made of, in the order the model reads them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenPrompt {
+    pub constitution: Vec<u32>,
+    pub cortex: Vec<u32>,
+    pub mail: Vec<Vec<u32>>,
+}
+
+impl OpenPrompt {
+    pub fn tokens(&self) -> Vec<u32> {
+        let mut all = [&self.constitution[..], &self.cortex[..]].concat();
+        for m in &self.mail {
+            all.extend_from_slice(m);
+        }
+        all
+    }
+}
+
 /// Immutable genesis specification of a `CommonsMind` operatorless public agent (zero admin key).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommonsMindSpec {
@@ -222,11 +338,52 @@ pub struct CommonsMindSpec {
     pub deprecation_window_eras: u64,
     pub min_worker_bond: u64,
     pub treasury: KeylessVaultTreasury,
+    pub open_weights: OpenWeightsPin,
 }
 
 impl CommonsMindSpec {
     pub fn target(&self) -> Target {
         (self.bushel_id, self.instance_id)
+    }
+
+    /// The agent's whole spending authority in `epoch`: itself as root and holder, on itself,
+    /// the units `[0, max_epoch_spend)`, expiring with the epoch. No key stands behind it. The
+    /// host that accepts a keeper step is what hands a slice of it to that keeper
+    /// ([`KeeperStepCheck::spend_grant`]).
+    pub fn epoch_grant(&self, epoch: u64) -> AuthGrant {
+        AuthGrant {
+            root: self.instance_id,
+            holder: self.instance_id,
+            scope: GrantScope::Object(self.bushel_id, self.instance_id),
+            ops_mask: 1 << COMMONS_SPEND_BIT,
+            offset: 0,
+            cap: self.max_epoch_spend,
+            expiry_era: epoch,
+            caveats: Vec::new(),
+        }
+    }
+
+    /// What every receipt of one open-weights episode carries as its lease: this agent, its
+    /// canonical prompt (which covers the episode number, the cortex and the sealed inbox) and
+    /// its seed. A receipt for another agent, episode, inbox or beacon has another lease.
+    pub fn open_weights_lease(&self, canonical_prompt: &Digest50, seed: &Digest50) -> Digest32 {
+        sha256(&[
+            b"bushel.commons_mind.open_lease.v1",
+            &words_bytes(&[self.bushel_id, self.instance_id]),
+            canonical_prompt,
+            seed,
+        ])
+    }
+
+    /// The two draw nonces of step `step` of an open-weights episode with seed `seed`: the one
+    /// a buyer would choose and the one a worker would commit to. Both are public functions of
+    /// the seed, so the token each step samples is fixed once the beacon is.
+    pub fn open_weights_draw(seed: &Digest50, step: u64) -> (Digest32, Digest32) {
+        let nonce = |label: &[u8]| sha256(&[label, seed, &step.to_le_bytes()]);
+        (
+            nonce(b"bushel.commons_mind.open_draw.client.v1"),
+            nonce(b"bushel.commons_mind.open_draw.server.v1"),
+        )
     }
 
     pub fn validate(&self) -> Result<(), CommonsMindError> {
@@ -332,13 +489,18 @@ pub struct TicketedNotaryLease {
 /// Authenticated cognition receipt stapled onto a `CommonsMind` turn (both substrates first-class).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CognitionEvidence {
-    /// Open-weights `DreggWorker` optimistic `ScanSlash` receipt under 2-phase sealed inbox + beacon.
+    /// Open-weights `DreggWorker` thought under 2-phase sealed inbox + beacon: the opened prompt,
+    /// the tokens generated from it, and one worker-signed replay receipt per token. The receipt
+    /// bytes are the worker's wire format and are read by the [`CommonsMindCognitionVerifier`].
+    /// A receipt that a holder of the weights cannot recompute is the `ScanSlash` evidence
+    /// against `worker_bond_id`.
     DreggWorkerScanSlash {
-        body: Box<WorkerStreamReceiptBody>,
-        attestation: Box<PqAttestation>,
         worker_bond_id: Digest32,
         prompt_digest: Digest50,
         sealed_beacon: SealedBeaconWitness,
+        prompt: OpenPrompt,
+        thought: Vec<u32>,
+        receipts: Vec<Vec<u8>>,
     },
     /// Frontier API `(t, N)` threshold deferred-decryption notary lease (`panzk-zktls::threshold_notary`).
     ThresholdDeferredNotary(Box<TicketedNotaryLease>),
@@ -385,6 +547,97 @@ pub struct KeeperStepCheck {
     pub next_mail_gas_escrow: Option<u64>,
 }
 
+impl KeeperStepCheck {
+    /// The slice of [`CommonsMindSpec::epoch_grant`] the accepted step `bundle` handed to its
+    /// keeper: what the Authmesh meter debits on the epoch grant, from the epoch total before
+    /// the step to the total after it. `None` for a step that spent nothing.
+    /// `CommonsMindModel.spend64_debits_epoch_grant` says the meter admits every positive spend
+    /// the treasury decision accepted and ends at the same total, so slices of one epoch's
+    /// accepted steps are adjacent, each attenuates the epoch grant, and no two share a unit.
+    pub fn spend_grant(&self, spec: &CommonsMindSpec, bundle: &KeeperStepBundle) -> Option<AuthGrant> {
+        if self.next_mail_gas_escrow.is_some() || bundle.proposed_spend == 0 {
+            return None;
+        }
+        let epoch = spec.epoch_grant(bundle.epoch);
+        let before = self.next_epoch_spent.checked_sub(bundle.proposed_spend)?;
+        let mut meter = Meter::at(before);
+        if !meter.debit(&epoch, bundle.proposed_spend) || meter.spent() != self.next_epoch_spent {
+            return None;
+        }
+        Some(AuthGrant { holder: bundle.keeper, offset: before, cap: bundle.proposed_spend, ..epoch })
+    }
+}
+
+/// Whether the leaf `slot` is a read/write page committing to `cortex`.
+fn page_commits(slot: &UmemRegionSlot, cortex: &Digest50) -> bool {
+    matches!(slot, UmemRegionSlot::RwTwistPage { page_commit, .. } if page_commit == cortex)
+}
+
+/// What a verifier of open-weights evidence established about the receipt at position `index`
+/// of a run (`CommonsMindDecide.OpenReceipt`): the step and temperature it signs, whether its
+/// signature verifies under the bonded worker's key, and whether each other field equals the
+/// value the step fixes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenReceiptFacts {
+    pub index: u64,
+    pub step: u64,
+    pub temperature_q16: u32,
+    pub signature: bool,
+    pub plan: bool,
+    pub model: bool,
+    pub prompt: bool,
+    pub lease: bool,
+    pub chain: bool,
+    pub draw: bool,
+    pub token: bool,
+}
+
+impl OpenReceiptFacts {
+    /// `CommonsMindDecide.openReceipt64`: accept, or name the first field that is wrong.
+    pub fn decide(&self, spec: &CommonsMindSpec) -> Result<(), CommonsMindError> {
+        let wrong = match dww_cm_open_receipt(
+            self.index,
+            self.step,
+            self.temperature_q16.into(),
+            spec.open_weights.temperature_q16.into(),
+            self.signature.into(),
+            self.plan.into(),
+            self.model.into(),
+            self.prompt.into(),
+            self.lease.into(),
+            self.chain.into(),
+            self.draw.into(),
+            self.token.into(),
+        ) {
+            0 => return Ok(()),
+            1 => "signature under the bonded worker's key",
+            2 => "plan",
+            3 => "model",
+            4 => "prompt",
+            5 => "lease",
+            6 => "step",
+            7 => "chain",
+            8 => "temperature",
+            9 => "draw nonces",
+            _ => "token",
+        };
+        Err(CommonsMindError::VerifierRejected(format!(
+            "replay receipt {}: wrong {wrong}",
+            self.index
+        )))
+    }
+}
+
+/// `CommonsMindDecide.openWorker64`: the worker of open-weights evidence is registered with the
+/// host (`bond` is what it has posted) and its bond is at least `spec.min_worker_bond`.
+pub fn decide_open_worker(spec: &CommonsMindSpec, bond: Option<u64>) -> Result<(), CommonsMindError> {
+    match dww_cm_open_worker(bond.unwrap_or(0), spec.min_worker_bond, bond.is_some().into()) {
+        0 => Ok(()),
+        1 => Err(CommonsMindError::VerifierRejected("worker is not registered".into())),
+        _ => Err(CommonsMindError::VerifierRejected("worker bond is below the minimum".into())),
+    }
+}
+
 impl KeeperStepBundle {
     /// Pure, fail-closed envelope validation against `spec`, the keyless `UserVault`, the state and
     /// host values in `anchor`, and the host's cognition `verifier`. Enforces:
@@ -393,16 +646,18 @@ impl KeeperStepBundle {
     ///    alignment; `pre_tree_root` is the state's current root and `epoch` the current epoch;
     /// 3. `canonical_prompt` binding over the host's sealed inbox root, plus substrate-specific
     ///    anti-grinding checks:
-    ///    - `DreggWorkerScanSlash`: seal slot and beacon equal the host's, the beacon follows the
-    ///      seal, the exact `open_weights_seed`, and a non-placeholder attestation under the
-    ///      receipt's pinned `ML-DSA-44` key;
+    ///    - `DreggWorkerScanSlash`: `CommonsMindDecide.openEnvelope64` over the seal slot and
+    ///      beacon against the host's, the beacon following the seal, the exact
+    ///      `open_weights_seed`, the constitution, cortex and mail tokens against their digests,
+    ///      the length of the thought, and the post-state's cortex;
     ///    - `ThresholdDeferredNotary`: matching `(episode_seq, lease_holder)`, `lease_bond >= min_lease_bond`,
     ///      the canonical HTTP/1.1 request, and `ThresholdSessionAttestation::verify(&spec.notary_committee, &wire)`;
     ///    - every substrate, `ZkMlBonsai` included: `verifier.verify_cognition` accepts the evidence;
-    /// 4. Anti-mail-pump rule: `ExternalMail` cannot draw from `UserVault` (`proposed_spend == 0`)
-    ///    and deducts `min_mail_gas` from `mail_gas_escrow`;
-    /// 5. `SelfScheduledWakeup`: enforces `CLOSURE` Theorem 2 `epoch_spent + proposed_spend <= max_epoch_spend`,
-    ///    `proposed_spend <= vault.free_balance`, and `vault.free_balance - proposed_spend >= floor_reserve`.
+    /// 4. Anti-mail-pump rule (`CommonsMindDecide.mail64`): `ExternalMail` cannot draw from
+    ///    `UserVault` (`proposed_spend == 0`) and deducts `min_mail_gas` from `mail_gas_escrow`;
+    /// 5. `SelfScheduledWakeup` (`CommonsMindDecide.spend64`): `CLOSURE` Theorem 2
+    ///    `epoch_spent + proposed_spend <= max_epoch_spend`, `proposed_spend <= vault.free_balance`,
+    ///    and `vault.free_balance - proposed_spend >= floor_reserve`.
     pub fn validate_envelope(
         &self,
         spec: &CommonsMindSpec,
@@ -446,40 +701,54 @@ impl KeeperStepBundle {
         }
 
         match &self.cognition {
-            CognitionEvidence::DreggWorkerScanSlash { body, attestation, sealed_beacon, .. } => {
+            CognitionEvidence::DreggWorkerScanSlash { sealed_beacon, prompt, thought, receipts, .. } => {
                 let beacon = anchor.inbox.beacon.ok_or(CommonsMindError::AnchorMismatch(
                     "open-weights step without a host-verified beacon",
                 ))?;
-                if sealed_beacon.sealed_inbox_root != self.sealed_inbox_root {
-                    return Err(CommonsMindError::InvalidCognition("sealed inbox mismatch"));
-                }
-                if sealed_beacon.seal_slot != anchor.inbox.seal_slot {
-                    return Err(CommonsMindError::AnchorMismatch("inbox seal slot is not the host's"));
-                }
-                if sealed_beacon.beacon_slot != beacon.slot || sealed_beacon.beacon != beacon.value {
-                    return Err(CommonsMindError::AnchorMismatch("beacon is not the host-verified beacon"));
-                }
-                if beacon.slot <= anchor.inbox.seal_slot {
-                    return Err(CommonsMindError::InvalidCognition("beacon revealed before or at inbox seal"));
-                }
-                if **attestation == PqAttestation::UNSIGNED {
-                    return Err(CommonsMindError::InvalidCognition("unsigned DreggWorker receipt attestation"));
-                }
-                if attestation.pk_hash(sha256) != body.mldsa44_pk_hash {
-                    return Err(CommonsMindError::InvalidCognition(
-                        "attestation key is not the receipt's pinned ML-DSA-44 key",
-                    ));
-                }
-                if sealed_beacon.state_root != self.pre_tree_root {
-                    return Err(CommonsMindError::InvalidCognition("pre-beacon state root mismatch"));
-                }
                 let expected_seed = spec.open_weights_seed(
                     &sealed_beacon.state_root,
                     &sealed_beacon.sealed_inbox_root,
                     &sealed_beacon.beacon,
                 );
-                if sealed_beacon.derived_seed != expected_seed {
-                    return Err(CommonsMindError::InvalidCognition("beacon seed mismatch"));
+                let cortex_post = cortex_digest(&next_cortex(
+                    &prompt.cortex,
+                    thought,
+                    spec.open_weights.cortex_window,
+                ));
+                // The thought is counted by its receipts: one per token, or the count is refused.
+                let thought_len = if receipts.len() == thought.len() { thought.len() as u64 } else { 0 };
+                let refusal = match dww_cm_open_envelope(
+                    anchor.inbox.seal_slot,
+                    beacon.slot,
+                    thought_len,
+                    spec.open_weights.max_thought_tokens.into(),
+                    (sealed_beacon.sealed_inbox_root == self.sealed_inbox_root).into(),
+                    (sealed_beacon.seal_slot == anchor.inbox.seal_slot).into(),
+                    (sealed_beacon.beacon_slot == beacon.slot && sealed_beacon.beacon == beacon.value).into(),
+                    (sealed_beacon.state_root == self.pre_tree_root).into(),
+                    (sealed_beacon.derived_seed == expected_seed).into(),
+                    (constitution_digest(&prompt.constitution) == spec.constitution_digest).into(),
+                    (cortex_digest(&prompt.cortex) == self.cortex_pre_root
+                        && page_commits(&self.blind_frame.pre_active_slot, &self.cortex_pre_root))
+                    .into(),
+                    (sealed_inbox_root(&prompt.mail) == self.sealed_inbox_root).into(),
+                    page_commits(&self.blind_frame.post_active_slot, &cortex_post).into(),
+                ) {
+                    0 => None,
+                    1 => Some(CommonsMindError::InvalidCognition("sealed inbox mismatch")),
+                    2 => Some(CommonsMindError::AnchorMismatch("inbox seal slot is not the host's")),
+                    3 => Some(CommonsMindError::AnchorMismatch("beacon is not the host-verified beacon")),
+                    4 => Some(CommonsMindError::InvalidCognition("beacon revealed before or at inbox seal")),
+                    5 => Some(CommonsMindError::InvalidCognition("pre-beacon state root mismatch")),
+                    6 => Some(CommonsMindError::InvalidCognition("beacon seed mismatch")),
+                    7 => Some(CommonsMindError::InvalidCognition("constitution tokens do not open the constitution digest")),
+                    8 => Some(CommonsMindError::InvalidCognition("cortex tokens do not open the floor page")),
+                    9 => Some(CommonsMindError::InvalidCognition("mail tokens do not open the sealed inbox")),
+                    10 => Some(CommonsMindError::InvalidCognition("thought is empty, over the constitution's bound, or not one receipt per token")),
+                    _ => Some(CommonsMindError::InvalidCognition("post-state cortex is not the pre-state cortex with the thought appended")),
+                };
+                if let Some(refusal) = refusal {
+                    return Err(refusal);
                 }
             }
             CognitionEvidence::ThresholdDeferredNotary(lease) => {
@@ -501,42 +770,51 @@ impl KeeperStepBundle {
         }
         verifier.verify_cognition(spec, &canonical_prompt, &self.cognition)?;
 
+        let proposed = self.proposed_spend;
         let (next_epoch_spent, next_vault_free, next_mail_gas_escrow) = match self.wakeup {
             WakeupKind::ExternalMail { mail_gas_escrow } => {
-                if self.proposed_spend > 0 {
-                    return Err(CommonsMindError::MailPumpRejected(
-                        "external mail cannot draw from UserVault treasury",
-                    ));
+                match dww_cm_mail(mail_gas_escrow, spec.min_mail_gas, proposed) {
+                    0 => (
+                        epoch_spent,
+                        vault.free_balance,
+                        Some(dww_cm_mail_after(mail_gas_escrow, spec.min_mail_gas)),
+                    ),
+                    1 => {
+                        return Err(CommonsMindError::MailPumpRejected(
+                            "external mail cannot draw from UserVault treasury",
+                        ));
+                    }
+                    _ => return Err(CommonsMindError::MailPumpRejected("insufficient escrowed mail gas")),
                 }
-                let rem = mail_gas_escrow
-                    .checked_sub(spec.min_mail_gas)
-                    .ok_or(CommonsMindError::MailPumpRejected("insufficient escrowed mail gas"))?;
-                (epoch_spent, vault.free_balance, Some(rem))
             }
             WakeupKind::SelfScheduledWakeup => {
-                let cap_exceeded = CommonsMindError::EpochSpendCapExceeded {
-                    epoch_spent,
-                    proposed: self.proposed_spend,
-                    max_epoch_spend: spec.max_epoch_spend,
-                };
-                let next_ep = epoch_spent.checked_add(self.proposed_spend).ok_or(cap_exceeded.clone())?;
-                if next_ep > spec.max_epoch_spend {
-                    return Err(cap_exceeded);
+                match dww_cm_spend(epoch_spent, proposed, spec.max_epoch_spend, vault.free_balance, spec.floor_reserve) {
+                    0 => (
+                        dww_cm_spent_after(epoch_spent, proposed),
+                        dww_cm_free_after(vault.free_balance, proposed),
+                        None,
+                    ),
+                    1 => {
+                        return Err(CommonsMindError::EpochSpendCapExceeded {
+                            epoch_spent,
+                            proposed,
+                            max_epoch_spend: spec.max_epoch_spend,
+                        });
+                    }
+                    2 => {
+                        return Err(CommonsMindError::InsufficientVaultFree {
+                            proposed,
+                            vault_free: vault.free_balance,
+                        });
+                    }
+                    // Refusal 3 comes only after the balance covers the spend.
+                    _ => {
+                        return Err(CommonsMindError::FloorReserveBreach {
+                            next_vault_free: dww_cm_free_after(vault.free_balance, proposed),
+                            floor_reserve: spec.floor_reserve,
+                        });
+                    }
                 }
-                if self.proposed_spend > vault.free_balance {
-                    return Err(CommonsMindError::InsufficientVaultFree {
-                        proposed: self.proposed_spend,
-                        vault_free: vault.free_balance,
-                    });
-                }
-                let next_free = vault.free_balance - self.proposed_spend;
-                if next_free < spec.floor_reserve {
-                    return Err(CommonsMindError::FloorReserveBreach {
-                        next_vault_free: next_free,
-                        floor_reserve: spec.floor_reserve,
-                    });
-                }
-                (next_ep, next_free, None)
             }
         };
 
@@ -1212,9 +1490,12 @@ impl SealedInboxBatch {
 /// The host's cryptographic verdicts on keeper-supplied evidence. Every keeper step and every
 /// canary goes through it; there is no path on which evidence is accepted unverified.
 ///
-/// - `DreggWorkerScanSlash`: the `ML-DSA-44` attestation verifies over the receipt body in the
-///   host's deployment domain, the receipt answers `canonical_prompt`, and `worker_bond_id` is a
-///   live bond of at least `spec.min_worker_bond`;
+/// - `DreggWorkerScanSlash`: `worker_bond_id` is a registered worker with a live bond of at least
+///   `spec.min_worker_bond` ([`decide_open_worker`]); every receipt verifies under that worker's
+///   key and signs the pinned plan and model, the opened prompt, this episode's lease, its own
+///   position, the run's chain, the pinned temperature, the seed's draw nonces and the listed
+///   token ([`OpenReceiptFacts::decide`]); and, when the host holds the weights, recomputing each
+///   step gives the same receipt;
 /// - `ThresholdDeferredNotary`: `lease_bond_posted` is actually escrowed for this lease;
 /// - `ZkMlBonsai`: the receipt verifies against the host's caveat, layer and nonlinear graph
 ///   (`zkml_oracle::verify_bonsai_layer_receipt`) and is bound to `canonical_prompt`.
@@ -1246,11 +1527,69 @@ pub trait CommonsMindTreasuryAdapter {
     ) -> Result<Option<PayChannel>, CommonsMindError>;
 }
 
+/// The keyless vault as its own treasury. For an accepted step that spends, it opens the step's
+/// channel, which moves `cap_ticks * unit_price` from the free balance to a reservation only the
+/// channel's payee can settle, and what the step proposed beyond that reservation leaves the
+/// vault for the caller to pay `bundle.keeper`. The free balance is then the step's
+/// `next_vault_free`. A step that spends nothing, or a vault that moved since the step was
+/// checked, changes nothing.
+impl CommonsMindTreasuryAdapter for UserVault {
+    fn open_or_settle_channel(
+        &mut self,
+        _spec: &CommonsMindSpec,
+        bundle: &KeeperStepBundle,
+        check: &KeeperStepCheck,
+    ) -> Result<Option<PayChannel>, CommonsMindError> {
+        if check.next_mail_gas_escrow.is_some() || bundle.proposed_spend == 0 {
+            return Ok(None);
+        }
+        let mut next = *self;
+        let refused = |_| CommonsMindError::VaultMismatch("vault refused the step's channel or fee");
+        let (channel, reserved) = match &bundle.pay_channel_terms {
+            Some(terms) => {
+                let reserved = terms.reservation().map_err(refused)?;
+                (Some(next.open_channel(terms, 0).map_err(refused)?), reserved)
+            }
+            None => (None, 0),
+        };
+        // `validate_envelope` accepted the step only with `reserved <= proposed_spend`.
+        let fee = bundle.proposed_spend.checked_sub(reserved).ok_or(CommonsMindError::VaultMismatch(
+            "channel reservation exceeds the step's spend",
+        ))?;
+        if fee > 0 {
+            next.withdraw_free(fee).map_err(refused)?;
+        }
+        if next.free_balance != check.next_vault_free {
+            return Err(CommonsMindError::VaultMismatch("vault moved since the step was checked"));
+        }
+        *self = next;
+        Ok(channel)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prefix_umem::{BlindSiblingOpening, PrefixRadixUmem, UmemRegionSlot};
-    use dsig_twist::{UmemBoundary as TwistUmemBoundary, UmemRoot};
+    use crate::prefix_umem::{PrefixRadixUmem, UmemRegionSlot};
+    use dsig_twist::UmemRoot;
+
+    fn test_pin() -> OpenWeightsPin {
+        OpenWeightsPin {
+            plan: [0x51; 32],
+            model: [0x52; 32],
+            temperature_q16: 65_536,
+            max_thought_tokens: 3,
+            cortex_window: 4,
+        }
+    }
+
+    fn cortex_page(cortex: &[u32]) -> PrefixRadixUmem {
+        PrefixRadixUmem::Leaf(UmemRegionSlot::RwTwistPage {
+            log_words: 10,
+            page_commit: cortex_digest(cortex),
+            twist_root: None,
+        })
+    }
 
     fn sample_tree() -> PrefixRadixUmem {
         PrefixRadixUmem::branch(
@@ -1438,6 +1777,7 @@ mod tests {
             deprecation_window_eras: 2,
             min_worker_bond: 100,
             treasury,
+            open_weights: test_pin(),
         };
         let opened = |free: u64| {
             UserVault::opened(
@@ -1453,37 +1793,35 @@ mod tests {
         };
         let vault = opened(5);
 
-        let tree = sample_tree();
-        let boundary = TwistUmemBoundary {
-            init_root: UmemRoot::D32([0x11; 32]),
-            final_root: UmemRoot::D32([0x44; 32]),
+        // The floor leaf holds the cortex; the extension subtree stays blind in every frame.
+        let constitution = vec![7u32, 8];
+        let cortex = vec![1u32, 2, 3];
+        let mail = vec![vec![9u32, 10], vec![11]];
+        let thought = vec![4u32, 5];
+        let spec = CommonsMindSpec { constitution_digest: constitution_digest(&constitution), ..spec };
+        let tree = sample_tree().set_at(&spec.floor_prefix, cortex_page(&cortex)).unwrap();
+        let after = |thought: &[u32]| {
+            tree.set_at(
+                &spec.floor_prefix,
+                cortex_page(&next_cortex(&cortex, thought, spec.open_weights.cortex_window)),
+            )
+            .unwrap()
         };
-        let post_tree = tree.apply_rw_twist_step(&spec.floor_prefix, 10, &boundary).unwrap();
-        let cortex_pre = [0x66; 50];
-        let sealed_inbox = [0x77; 50];
+        let post_tree = after(&thought);
+        assert_eq!(next_cortex(&cortex, &thought, 4), vec![2, 3, 4, 5]);
+        let cortex_pre = cortex_digest(&cortex);
+        let sealed_inbox = sealed_inbox_root(&mail);
         let beacon = [0x88; 32];
         let prompt = spec.canonical_prompt_digest(&cortex_pre, &sealed_inbox, 0);
         let seed = spec.open_weights_seed(&tree.root(), &sealed_inbox, &beacon);
 
-        let frame = BlindFrameSpine {
-            target: spec.target(),
-            active_prefix: spec.floor_prefix.clone(),
-            pre_tree_root: tree.root(),
-            post_tree_root: post_tree.root(),
-            pre_active_slot: UmemRegionSlot::from_twist_root(10, boundary.init_root),
-            post_active_slot: UmemRegionSlot::from_twist_root(10, boundary.final_root),
-            active_twist_boundary: Some(boundary),
-            blind_siblings: vec![BlindSiblingOpening {
-                sibling_prefix: spec.extension_prefix.clone(),
-                sibling_root: tree.get_at(&spec.extension_prefix).unwrap().root(),
-            }],
-            spine_block: None,
+        let frame_to = |post: &PrefixRadixUmem| {
+            let frame = BlindFrameSpine::of_step(spec.target(), &spec.floor_prefix, &tree, post, None).unwrap();
+            frame.verify_climb().unwrap();
+            frame
         };
-        frame.verify_climb().unwrap();
+        let frame = frame_to(&post_tree);
 
-        let mut signed = PqAttestation::UNSIGNED;
-        signed.pk[0] = 7;
-        signed.signature[0] = 9;
         let inbox = HostInboxAnchor {
             sealed_inbox_root: sealed_inbox,
             seal_slot: 10,
@@ -1495,6 +1833,8 @@ mod tests {
             epoch_spent,
             inbox,
         };
+        let opened_prompt = OpenPrompt { constitution: constitution.clone(), cortex: cortex.clone(), mail: mail.clone() };
+        assert_eq!(opened_prompt.tokens(), vec![7, 8, 1, 2, 3, 9, 10, 11]);
         let mk = |wakeup: WakeupKind, proposed_spend: u64, derived_seed: Digest50| KeeperStepBundle {
             keeper: 777,
             epoch: 0,
@@ -1505,22 +1845,6 @@ mod tests {
             cortex_pre_root: cortex_pre,
             sealed_inbox_root: sealed_inbox,
             cognition: CognitionEvidence::DreggWorkerScanSlash {
-                body: Box::new(WorkerStreamReceiptBody {
-                    channel: [0u8; 32],
-                    worker_ed448_pk: [0u8; 57],
-                    model_id: 1,
-                    matrix_idx: 0,
-                    m_rows: 1,
-                    seq: 0,
-                    issued_slot: 0,
-                    query_root: [0u8; 32],
-                    ksk_root: [0u8; 32],
-                    y_root: [0u8; 32],
-                    b_star_root: [0u8; 32],
-                    fee: 0,
-                    mldsa44_pk_hash: signed.pk_hash(sha256),
-                }),
-                attestation: Box::new(signed),
                 worker_bond_id: [0x99; 32],
                 prompt_digest: prompt,
                 sealed_beacon: SealedBeaconWitness {
@@ -1531,6 +1855,10 @@ mod tests {
                     beacon,
                     derived_seed,
                 },
+                prompt: opened_prompt.clone(),
+                thought: thought.clone(),
+                // The envelope counts receipts and leaves their bytes to the verifier.
+                receipts: vec![vec![0xD1], vec![0xD2]],
             },
             proposed_spend,
             blind_frame: frame.clone(),
@@ -1602,22 +1930,88 @@ mod tests {
         late_seal.inbox.seal_slot = 9;
         assert!(matches!(good.validate_envelope(&spec, &vault, &late_seal, &ACCEPT), Err(CommonsMindError::AnchorMismatch(_))));
 
-        // 8. Unsigned placeholders, a key other than the pinned one, and a host rejection fail.
-        let mut unsigned = good.clone();
-        if let CognitionEvidence::DreggWorkerScanSlash { attestation, .. } = &mut unsigned.cognition {
-            **attestation = PqAttestation::UNSIGNED;
+        // 8. The prompt the model read and the thought it produced are the ones the state
+        // holds: each opened part must match its digest, the thought has one receipt per token
+        // and stays within the constitution's bound, and the next cortex is the old one with
+        // the thought appended. A host rejection of the receipts refuses the step too.
+        let with = |edit: &dyn Fn(&mut OpenPrompt, &mut Vec<u32>, &mut Vec<Vec<u8>>)| {
+            let mut bundle = good.clone();
+            if let CognitionEvidence::DreggWorkerScanSlash { prompt, thought, receipts, .. } = &mut bundle.cognition {
+                edit(prompt, thought, receipts);
+            }
+            bundle.validate_envelope(&spec, &vault, &anchor(0), &ACCEPT)
+        };
+        let refused = |r: Result<KeeperStepCheck, CommonsMindError>, part: &str| match r {
+            Err(CommonsMindError::InvalidCognition(m)) => assert!(m.contains(part), "{m}"),
+            other => panic!("expected a refusal naming {part}, got {other:?}"),
+        };
+        refused(with(&|p, _, _| p.constitution[0] ^= 1), "constitution");
+        refused(with(&|p, _, _| p.cortex.push(0)), "cortex");
+        refused(with(&|p, _, _| p.mail.swap(0, 1)), "mail");
+        refused(with(&|p, _, _| p.mail[0].push(9)), "mail");
+        refused(with(&|_, t, r| (t.clear(), r.clear()).0), "thought");
+        refused(with(&|_, _, r| r.truncate(1)), "thought");
+        refused(with(&|_, t, _| t[1] ^= 1), "post-state cortex");
+        // Four tokens are over the bound of three even when the frame steps to their cortex.
+        let long = vec![4u32, 5, 6, 7];
+        let mut over = good.clone();
+        over.post_tree_root = after(&long).root();
+        over.blind_frame = frame_to(&after(&long));
+        if let CognitionEvidence::DreggWorkerScanSlash { thought, receipts, .. } = &mut over.cognition {
+            *thought = long.clone();
+            *receipts = vec![vec![0xD0]; 4];
         }
-        assert_eq!(
-            unsigned.validate_envelope(&spec, &vault, &anchor(0), &ACCEPT),
-            Err(CommonsMindError::InvalidCognition("unsigned DreggWorker receipt attestation"))
-        );
-        let mut rekeyed = good.clone();
-        if let CognitionEvidence::DreggWorkerScanSlash { attestation, .. } = &mut rekeyed.cognition {
-            attestation.pk[1] = 1;
+        refused(over.validate_envelope(&spec, &vault, &anchor(0), &ACCEPT), "thought");
+        // A frame whose floor page is not the cortex the prompt opened.
+        let mut other_page = good.clone();
+        other_page.cortex_pre_root = cortex_digest(&[1, 2]);
+        if let CognitionEvidence::DreggWorkerScanSlash { prompt, prompt_digest, .. } = &mut other_page.cognition {
+            prompt.cortex = vec![1, 2];
+            *prompt_digest = spec.canonical_prompt_digest(&cortex_digest(&[1, 2]), &sealed_inbox, 0);
         }
-        assert!(matches!(rekeyed.validate_envelope(&spec, &vault, &anchor(0), &ACCEPT), Err(CommonsMindError::InvalidCognition(_))));
+        refused(other_page.validate_envelope(&spec, &vault, &anchor(0), &ACCEPT), "cortex");
         let refuse = HostVerdict { reject_cognition: true, canary_refuters: Vec::new() };
         assert!(matches!(good.validate_envelope(&spec, &vault, &anchor(0), &refuse), Err(CommonsMindError::VerifierRejected(_))));
+
+        // The verifier's two decisions, as a host without weights would call them.
+        decide_open_worker(&spec, Some(100)).unwrap();
+        assert!(decide_open_worker(&spec, Some(99)).is_err());
+        assert!(decide_open_worker(&spec, None).is_err());
+        let facts = OpenReceiptFacts {
+            index: 1,
+            step: 1,
+            temperature_q16: 65_536,
+            signature: true,
+            plan: true,
+            model: true,
+            prompt: true,
+            lease: true,
+            chain: true,
+            draw: true,
+            token: true,
+        };
+        facts.decide(&spec).unwrap();
+        for (wrong, part) in [
+            (OpenReceiptFacts { signature: false, ..facts }, "signature"),
+            (OpenReceiptFacts { model: false, ..facts }, "model"),
+            (OpenReceiptFacts { lease: false, ..facts }, "lease"),
+            (OpenReceiptFacts { step: 0, ..facts }, "step"),
+            (OpenReceiptFacts { temperature_q16: 0, ..facts }, "temperature"),
+            (OpenReceiptFacts { draw: false, ..facts }, "draw"),
+            (OpenReceiptFacts { token: false, ..facts }, "token"),
+        ] {
+            match wrong.decide(&spec) {
+                Err(CommonsMindError::VerifierRejected(m)) => assert!(m.contains(part), "{m}"),
+                other => panic!("{part}: {other:?}"),
+            }
+        }
+        // The lease and the draw nonces move with the episode, the prompt, the seed and the step.
+        let lease = spec.open_weights_lease(&prompt, &seed);
+        assert_ne!(lease, spec.open_weights_lease(&spec.canonical_prompt_digest(&cortex_pre, &sealed_inbox, 1), &seed));
+        assert_ne!(lease, spec.open_weights_lease(&prompt, &[0u8; 50]));
+        let (client, server) = CommonsMindSpec::open_weights_draw(&seed, 0);
+        assert_ne!(client, server);
+        assert_ne!((client, server), CommonsMindSpec::open_weights_draw(&seed, 1));
 
         // 9. The state advances its root; a bundle from another root, a replay, or a stale
         // epoch is refused, and a refused step changes nothing.
@@ -1638,9 +2032,29 @@ mod tests {
             stale.apply_keeper_step(&spec, &vault, inbox, &ACCEPT, &good),
             Err(CommonsMindError::AnchorMismatch("bundle epoch is not the current epoch"))
         ));
-        st.apply_keeper_step(&spec, &vault, inbox, &ACCEPT, &good).unwrap();
+        let applied = st.apply_keeper_step(&spec, &vault, inbox, &ACCEPT, &good).unwrap();
         assert_eq!(st.current_tree_root(), &post_tree.root());
         assert_eq!((st.episode_seq(), st.epoch_spent(), st.agent_treasury), (1, 1, 4));
+
+        // 10. Each accepted spend is a slice of the epoch's grant, handed to its keeper. The
+        // slices of one epoch are adjacent, each attenuates the epoch grant, and a mail turn
+        // or a step that spends nothing has none.
+        let epoch_grant = spec.epoch_grant(0);
+        let first = applied.spend_grant(&spec, &good).unwrap();
+        assert_eq!((first.holder, first.offset, first.cap, first.expiry_era), (777, 0, 1, 0));
+        assert!(first.attenuates(&epoch_grant) && first.permits(COMMONS_SPEND_BIT));
+        let then = mk(WakeupKind::SelfScheduledWakeup, 2, seed);
+        let second = then
+            .validate_envelope(&spec, &vault, &anchor(1), &ACCEPT)
+            .unwrap()
+            .spend_grant(&spec, &then)
+            .unwrap();
+        assert_eq!((second.offset, second.cap), (1, 2));
+        assert!(second.attenuates(&epoch_grant) && second.slice_disjoint(&first) && second.slices_adjacent(&first));
+        assert!(mk(WakeupKind::SelfScheduledWakeup, 1, seed).validate_envelope(&spec, &vault, &anchor(3), &ACCEPT).is_err());
+        let free = mk(WakeupKind::SelfScheduledWakeup, 0, seed);
+        assert!(free.validate_envelope(&spec, &vault, &anchor(0), &ACCEPT).unwrap().spend_grant(&spec, &free).is_none());
+        assert!(mail_ok.spend_grant(&spec, &mk(WakeupKind::ExternalMail { mail_gas_escrow: 2 }, 0, seed)).is_none());
         assert!(st.apply_keeper_step(&spec, &vault, inbox, &ACCEPT, &good).is_err(), "replay");
     }
 
@@ -1670,6 +2084,7 @@ mod tests {
                 asset_mint: [0u8; 32],
                 asset_decimals: 9,
             },
+            open_weights: test_pin(),
         }
     }
 

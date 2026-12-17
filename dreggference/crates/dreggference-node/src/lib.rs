@@ -26,6 +26,7 @@ pub mod market_network;
 pub mod mtp_conveyor;
 pub mod network;
 pub mod onion_transport;
+pub mod open_agent;
 pub mod operator_keys;
 pub mod paid_service;
 pub mod paychannel;

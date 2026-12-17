@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Open-weights cognition for a `CommonsMind` agent: the worker that thinks,
+//! the host that reads its receipts, and the keeper step between them.
+//!
+//! A thought is bought the way a signed-replay order is, with every choice
+//! taken away from the seller. The prompt is the agent's own tokens
+//! (constitution, cortex, sealed mail). The temperature and the weights are
+//! the constitution's. Both draw nonces of each step come from the beacon
+//! seed. The worker signs one `DRGRPL01` receipt per token, each carrying
+//! the episode's lease, and the keeper step binds those tokens into the
+//! agent's next cortex.
+//!
+//! Who recomputes: any [`OpenHost`] that holds the weights, which a keeper
+//! should before it stakes a step on a worker's receipts. A host without
+//! them still checks that the bonded worker signed this thought for this
+//! episode and nothing else ([`OpenHost::weights`] is `None`). It learns
+//! nothing about whether the weights give those tokens. That is what any
+//! holder of the weights can settle later from the retained step alone,
+//! because a receipt that differs from its recomputation was signed by the
+//! worker. Taking that receipt to the bond court is not built here.
+//!
+//! The agent pays from its keyless vault. An accepted self-scheduled step
+//! hands its keeper a slice of the epoch's [`AuthGrant`] and opens the
+//! step's pay channel to the worker. The keeper holds the channel's PayWord
+//! seed and releases a tick per token it has recomputed.
+//!
+//! [`AuthGrant`]: panzk_zkvm::bushel_host::AuthGrant
+use crate::{
+    bonsai_engine::{
+        meter::signed::{
+            open::{self, OpenRun},
+            Pin,
+        },
+        BonsaiGgufModel,
+    },
+    receipt_pq::ReceiptPqKey,
+};
+use dreggference_wire::{
+    mldsa44::MLDSA44_PK_LEN,
+    tab_voucher::vault::{ChannelTerms, PayChannel, UserVault},
+};
+use panzk_zkvm::{
+    bushel_host::{Digest50, PrincipalId},
+    commons_mind::{
+        cortex_digest, decide_open_worker, next_cortex, CanaryRefutation, CognitionEvidence,
+        CommonsMindCognitionVerifier, CommonsMindError, CommonsMindSpec, CommonsMindState,
+        CommonsMindTreasuryAdapter, DeprecationClaim, HostInboxAnchor, KeeperStepBundle,
+        KeeperStepCheck, OpenPrompt, OpenReceiptFacts, OpenWeightsPin, SealedBeaconWitness,
+        WakeupKind,
+    },
+    prefix_umem::{BlindFrameSpine, PrefixRadixUmem, UmemRegionSlot},
+};
+use std::collections::BTreeMap;
+
+/// Weights with the plan and commitment their receipts name.
+pub struct OpenModel {
+    model: BonsaiGgufModel,
+    pin: Pin,
+}
+
+impl OpenModel {
+    /// Packs the weights once to commit to them.
+    pub fn new(model: BonsaiGgufModel) -> Result<Self, String> {
+        let pin = open::pin_of(&model).map_err(|e| e.to_string())?;
+        Ok(Self { model, pin })
+    }
+
+    /// The pin a constitution names to think with these weights.
+    pub fn pin(
+        &self,
+        temperature_q16: u32,
+        max_thought_tokens: u32,
+        cortex_window: u32,
+    ) -> OpenWeightsPin {
+        OpenWeightsPin {
+            plan: self.pin.plan,
+            model: self.pin.model,
+            temperature_q16,
+            max_thought_tokens,
+            cortex_window,
+        }
+    }
+
+    pub fn vocab(&self) -> usize {
+        self.model.config.vocab_size
+    }
+
+    fn run<'a>(
+        &'a self,
+        spec: &CommonsMindSpec,
+        canonical_prompt: &Digest50,
+        seed: &Digest50,
+        tokens: &'a [u32],
+    ) -> OpenRun<'a> {
+        OpenRun {
+            model: &self.model,
+            pin: self.pin,
+            prompt: tokens,
+            temperature: spec.open_weights.temperature_q16,
+            lease: spec.open_weights_lease(canonical_prompt, seed),
+        }
+    }
+}
+
+/// A worker: weights and the key its bond is registered under.
+pub struct OpenWorker<'a> {
+    pub weights: &'a OpenModel,
+    pub key: &'a ReceiptPqKey,
+}
+
+impl OpenWorker<'_> {
+    /// Generate `count` tokens from `prompt` for the episode whose canonical
+    /// prompt and beacon seed are given, and sign each step.
+    pub fn think(
+        &self,
+        spec: &CommonsMindSpec,
+        canonical_prompt: &Digest50,
+        seed: &Digest50,
+        prompt: &OpenPrompt,
+        count: usize,
+    ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+        let tokens = prompt.tokens();
+        self.weights
+            .run(spec, canonical_prompt, seed, &tokens)
+            .issue(
+                count,
+                |step| CommonsMindSpec::open_weights_draw(seed, step),
+                self.key,
+            )
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// A registered worker: its receipt key and the bond it has posted.
+pub type BondedWorker = ([u8; MLDSA44_PK_LEN], u64);
+
+/// The host's reading of open-weights evidence.
+pub struct OpenHost<'a> {
+    /// Bond id to worker.
+    pub workers: &'a BTreeMap<[u8; 32], BondedWorker>,
+    /// The weights, when this host recomputes.
+    pub weights: Option<&'a OpenModel>,
+}
+
+fn rejected(why: impl Into<String>) -> CommonsMindError {
+    CommonsMindError::VerifierRejected(why.into())
+}
+
+impl CommonsMindCognitionVerifier for OpenHost<'_> {
+    fn verify_cognition(
+        &self,
+        spec: &CommonsMindSpec,
+        canonical_prompt: &Digest50,
+        evidence: &CognitionEvidence,
+    ) -> Result<(), CommonsMindError> {
+        let CognitionEvidence::DreggWorkerScanSlash {
+            worker_bond_id,
+            sealed_beacon,
+            prompt,
+            thought,
+            receipts,
+            ..
+        } = evidence
+        else {
+            return Err(rejected("this host reads open-weights evidence only"));
+        };
+        let worker = self.workers.get(worker_bond_id);
+        decide_open_worker(spec, worker.map(|w| w.1))?;
+        let (key, _) = worker.ok_or_else(|| rejected("worker is not registered"))?;
+        if receipts.len() != thought.len() {
+            return Err(rejected("not one receipt per token"));
+        }
+        let seed = &sealed_beacon.derived_seed;
+        let tokens = prompt.tokens();
+        let lease = spec.open_weights_lease(canonical_prompt, seed);
+        let draw = |step| CommonsMindSpec::open_weights_draw(seed, step);
+        let mut chain = open::chain_of(&tokens);
+        for (index, (bytes, &token)) in receipts.iter().zip(thought).enumerate() {
+            let index = index as u64;
+            let facts = match open::read(bytes, key) {
+                Ok(signed) => OpenReceiptFacts {
+                    index,
+                    step: signed.step,
+                    temperature_q16: signed.temperature,
+                    signature: true,
+                    plan: signed.pin.plan == spec.open_weights.plan,
+                    model: signed.pin.model == spec.open_weights.model,
+                    prompt: signed.prompt == chain.prompt_digest(),
+                    lease: signed.lease == lease,
+                    chain: signed.chain == chain.digest(),
+                    draw: (signed.client_nonce, signed.server_nonce) == draw(index),
+                    token: signed.token == token,
+                },
+                // Nothing a receipt says is read before its signature holds.
+                Err(_) => OpenReceiptFacts {
+                    index,
+                    step: index,
+                    temperature_q16: spec.open_weights.temperature_q16,
+                    signature: false,
+                    plan: false,
+                    model: false,
+                    prompt: false,
+                    lease: false,
+                    chain: false,
+                    draw: false,
+                    token: false,
+                },
+            };
+            facts.decide(spec)?;
+            chain.advance(index, token);
+        }
+        let Some(weights) = self.weights else {
+            return Ok(());
+        };
+        if (weights.pin.plan, weights.pin.model)
+            != (spec.open_weights.plan, spec.open_weights.model)
+        {
+            return Err(rejected("this host's weights are not the constitution's"));
+        }
+        weights
+            .run(spec, canonical_prompt, seed, &tokens)
+            .recompute(receipts, key, draw)
+            .map_err(|(index, e)| {
+                rejected(format!(
+                    "replay receipt {index} is not what the weights give: {e}"
+                ))
+            })?;
+        Ok(())
+    }
+
+    fn verify_canary(
+        &self,
+        _spec: &CommonsMindSpec,
+        _claim: &DeprecationClaim,
+        _canary: &CanaryRefutation,
+    ) -> Result<(), CommonsMindError> {
+        Err(rejected("an open-weights host has no frontier canary"))
+    }
+}
+
+/// The floor leaf of an agent whose cortex is `cortex`.
+pub fn floor_page(cortex: &[u32], log_words: u8) -> PrefixRadixUmem {
+    PrefixRadixUmem::Leaf(UmemRegionSlot::RwTwistPage {
+        log_words,
+        page_commit: cortex_digest(cortex),
+        twist_root: None,
+    })
+}
+
+/// An agent as its host holds it: the spec, the accepted state, the keyless
+/// vault, the tree, and the tokens the constitution digest and the floor
+/// page open to. All of it is public.
+pub struct OpenAgent {
+    pub spec: CommonsMindSpec,
+    pub state: CommonsMindState,
+    pub vault: UserVault,
+    pub tree: PrefixRadixUmem,
+    pub constitution: Vec<u32>,
+    pub cortex: Vec<u32>,
+    pub floor_log_words: u8,
+}
+
+/// What the host did when it accepted a step.
+pub struct Accepted {
+    pub check: KeeperStepCheck,
+    /// The channel the step opened to its worker, if it carried terms.
+    pub channel: Option<PayChannel>,
+    /// What left the vault for the keeper.
+    pub keeper_fee: u64,
+}
+
+impl OpenAgent {
+    /// A keeper's step for mail the host sealed and the beacon it then read
+    /// (both in `inbox`; `mail` is what the sealed root opens to). The
+    /// keeper asks `worker` for `thought_tokens` tokens and steps the floor
+    /// page to the cortex they give.
+    #[allow(clippy::too_many_arguments)]
+    pub fn keeper_step(
+        &self,
+        worker: &OpenWorker<'_>,
+        worker_bond_id: [u8; 32],
+        keeper: PrincipalId,
+        inbox: &HostInboxAnchor,
+        mail: &[Vec<u32>],
+        wakeup: WakeupKind,
+        proposed_spend: u64,
+        thought_tokens: usize,
+        pay_channel_terms: Option<ChannelTerms>,
+    ) -> Result<KeeperStepBundle, String> {
+        let spec = &self.spec;
+        let beacon = inbox.beacon.ok_or("open-weights step needs a beacon")?;
+        let pre_root = *self.state.current_tree_root();
+        let cortex_pre = cortex_digest(&self.cortex);
+        let episode_seq = self.state.episode_seq();
+        let canonical =
+            spec.canonical_prompt_digest(&cortex_pre, &inbox.sealed_inbox_root, episode_seq);
+        let seed = spec.open_weights_seed(&pre_root, &inbox.sealed_inbox_root, &beacon.value);
+        let prompt = OpenPrompt {
+            constitution: self.constitution.clone(),
+            cortex: self.cortex.clone(),
+            mail: mail.to_vec(),
+        };
+        let (thought, receipts) = worker.think(spec, &canonical, &seed, &prompt, thought_tokens)?;
+        let after = next_cortex(&self.cortex, &thought, spec.open_weights.cortex_window);
+        let post = self
+            .tree
+            .set_at(
+                &spec.floor_prefix,
+                floor_page(&after, self.floor_log_words),
+            )
+            .map_err(|e| e.to_string())?;
+        let blind_frame =
+            BlindFrameSpine::of_step(spec.target(), &spec.floor_prefix, &self.tree, &post, None)
+                .map_err(|e| e.to_string())?;
+        Ok(KeeperStepBundle {
+            keeper,
+            epoch: self.state.current_epoch(),
+            episode_seq,
+            wakeup,
+            pre_tree_root: pre_root,
+            post_tree_root: post.root(),
+            cortex_pre_root: cortex_pre,
+            sealed_inbox_root: inbox.sealed_inbox_root,
+            cognition: CognitionEvidence::DreggWorkerScanSlash {
+                worker_bond_id,
+                prompt_digest: canonical,
+                sealed_beacon: SealedBeaconWitness {
+                    sealed_inbox_root: inbox.sealed_inbox_root,
+                    seal_slot: inbox.seal_slot,
+                    beacon_slot: beacon.slot,
+                    state_root: pre_root,
+                    beacon: beacon.value,
+                    derived_seed: seed,
+                },
+                prompt,
+                thought,
+                receipts,
+            },
+            proposed_spend,
+            blind_frame,
+            pay_channel_terms,
+            deltas: Vec::new(),
+        })
+    }
+
+    /// The host's side: check `bundle` against the state, the vault and
+    /// `inbox` with `host`, and on acceptance advance the state, the tree,
+    /// the cortex and the vault together. A refused step changes nothing.
+    pub fn apply(
+        &mut self,
+        host: &OpenHost<'_>,
+        inbox: HostInboxAnchor,
+        bundle: &KeeperStepBundle,
+    ) -> Result<Accepted, CommonsMindError> {
+        let CognitionEvidence::DreggWorkerScanSlash { thought, .. } = &bundle.cognition else {
+            return Err(rejected("this host reads open-weights evidence only"));
+        };
+        let spec = &self.spec;
+        let after = next_cortex(&self.cortex, thought, spec.open_weights.cortex_window);
+        let post = self
+            .tree
+            .set_at(
+                &spec.floor_prefix,
+                floor_page(&after, self.floor_log_words),
+            )
+            .map_err(CommonsMindError::Umem)?;
+        // State and vault are both tried on copies: neither moves unless
+        // the step is accepted and the vault takes its channel.
+        let mut state = self.state.clone();
+        let check = state.apply_keeper_step(spec, &self.vault, inbox, host, bundle)?;
+        let mut vault = self.vault;
+        let channel = vault.open_or_settle_channel(spec, bundle, &check)?;
+        let keeper_fee = (self.vault.free_balance - vault.free_balance)
+            - (vault.reserved_balance - self.vault.reserved_balance);
+        self.state = state;
+        self.vault = vault;
+        self.tree = post;
+        self.cortex = after;
+        Ok(Accepted {
+            check,
+            channel,
+            keeper_fee,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
