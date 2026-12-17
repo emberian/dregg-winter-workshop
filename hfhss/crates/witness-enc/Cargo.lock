@@ -357,6 +357,7 @@ dependencies = [
  "dsig-piop",
  "dsig-ring-switch",
  "dsig-twist",
+ "lean-c-link",
 ]
 
 [[package]]
@@ -497,6 +498,10 @@ checksum = "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"
 dependencies = [
  "cpufeatures",
 ]
+
+[[package]]
+name = "lean-c-link"
+version = "0.1.0"
 
 [[package]]
 name = "libc"

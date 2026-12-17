@@ -1,11 +1,10 @@
-//! With the `lean-wiring` feature: link the wiring sums of
-//! dsig-v2/lean/Dsig/Verifier/WiringC.lean (related to `Dsig.Verifier.WiringSums` by
-//! `Dsig.Verifier.WiringCSound`). `src/wiring_lean.rs` supplies the operations the compiled code
-//! calls. A host without the pinned Lean toolchain cannot build the crate with that feature.
+//! Link the wiring evaluator compiled from dsig-v2/lean/Dsig/Verifier/WiringC.lean (proved equal
+//! to `Dsig.Verifier.WiringSpec`'s weight and target by `Dsig.Verifier.WiringCEval`), which the
+//! wiring verifier runs. `src/wiring_lean.rs` supplies the operations the compiled code calls. A
+//! host without the pinned Lean toolchain cannot build the crate.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    #[cfg(feature = "lean-wiring")]
     lean_c_link::link(
         // The manifest directory of this run, not of the build script's compilation: a target
         // directory shared by two checkouts reuses one build script binary for both.
