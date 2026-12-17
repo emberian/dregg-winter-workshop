@@ -336,6 +336,77 @@ end Hiding
 
 #assert_std_axioms assemble_rekey nodeView_rekey rekey_rekey sealed_view_hiding
 
+/-! ## A hiding child continued by another party
+
+Today only the last node is sealed: a receipt that is advanced is transparent, so a party who
+continues someone else's cycle (a Step over their receipt, or a Join over it) reads that child's
+witness from its proof. The design that closes this: the child is proved in the hiding mode, and
+the parent's in-circuit verifier is the hiding verifier.
+
+What the Step verifies of a hiding child. The same decision `CycleSound` describes (the child's
+key by its kind word, its statement, the carry folded through the line gate) with the child's
+proof checked as `ZkSlabVerifier` checks it: the coprocessors' padded messages replayed in key
+order, each product's two equations (`HiddenAlgebra.productCheck`), the bank queries folded into
+one word claim, and the uniform opening of the coset `BinPcs` commitment with that word claim
+(`UniformPlan::verify_bound`). The carry is derived from the child's transcript draws as before:
+the transcript absorbs the padded messages, and `carry_eq_sim` holds of any history whatever the
+child's proof mode. A hiding child exposes nothing else to its parent.
+
+What the parent's prover sees, and what a receiver of the parent sees. The parent's prover holds
+the child's whole receipt (statement, carry, proof), its own witness and randomness, and
+whatever it later produces (its own proof, transparent or sealed, and every receipt above it) is a
+function of those. `continued_view_hiding` and `joined_view_hiding` state that every such function
+of a hiding child's receipt is the same function of the simulated receipt under the bijection of
+the child's randomness that `sealed_view` gives: the child's witness enters nothing the parent's
+prover or any later holder sees. The child's statement does, by design: a party continuing a
+cycle starts from the state the child published (with the salted commitment, from the state and
+salt the child's prover hands over).
+
+Who discharges `node` and `inv` for a child: `sealed_view_hiding`, for a child proved in the
+hiding mode of the last node. That the Step's in-circuit verifier accepts such a child is the
+change to the verifier the decision above describes; it is not built yet. -/
+
+/-- **A hiding child continued by another party.** `cont` is anything the parent's party computes
+from the child's receipt and its own inputs `b`: its in-circuit verification of the child, its own
+proof, and every later receipt. Its value on the real receipt of witness `w` under randomness `r`
+is its value on the simulated receipt under `shift w r`, and back.
+
+Who discharges each hypothesis: `node`, `inv` by `sealed_view_hiding` when the child is proved in
+the hiding mode; `h`, `ok` by the child's line folds and the terminal check of the carry. -/
+theorem continued_view_hiding {σ π ω ρ β γ : Type} (m : Maps ι) {s : Shape ι} {c : Carry ι}
+    (prove : σ → Carry ι → ω → ρ → π) (S : σ → Carry ι → ρ → π)
+    (shift back : ω → ρ → ρ) (st : σ) (w : ω)
+    (h : Folds s c) (ok : c.Holds m)
+    (node : ∀ r, prove st c w r = S st c (shift w r))
+    (inv : ∀ r, back w (shift w r) = r ∧ shift w (back w r) = r)
+    (cont : View σ π ι → β → γ) :
+    (∀ r b, cont ⟨st, c, prove st c w r⟩ b = cont ⟨st, sim m s, S st (sim m s) (shift w r)⟩ b) ∧
+    (∀ r b, cont ⟨st, sim m s, S st (sim m s) r⟩ b = cont ⟨st, c, prove st c w (back w r)⟩ b) := by
+  obtain ⟨h1, h2⟩ := sealed_view m prove S shift back st w h ok node inv
+  exact ⟨fun r b => by rw [h1 r], fun r b => by rw [h2 r]⟩
+
+/-- **A Join over two hiding children of two parties.** The joining party's output on the two real
+receipts is its output on the two simulated receipts, each under its own child's re-keyed
+randomness: neither child's witness enters it. Hypotheses as in `continued_view_hiding`, once per
+child. -/
+theorem joined_view_hiding {σ π ω ρ β γ : Type} (m : Maps ι) {sL sR : Shape ι} {cL cR : Carry ι}
+    (prove : σ → Carry ι → ω → ρ → π) (S : σ → Carry ι → ρ → π)
+    (shift back : ω → ρ → ρ) (stL stR : σ) (wL wR : ω)
+    (hL : Folds sL cL) (okL : cL.Holds m) (hR : Folds sR cR) (okR : cR.Holds m)
+    (nodeL : ∀ r, prove stL cL wL r = S stL cL (shift wL r))
+    (nodeR : ∀ r, prove stR cR wR r = S stR cR (shift wR r))
+    (invL : ∀ r, back wL (shift wL r) = r ∧ shift wL (back wL r) = r)
+    (invR : ∀ r, back wR (shift wR r) = r ∧ shift wR (back wR r) = r)
+    (cont : View σ π ι → View σ π ι → β → γ) :
+    ∀ rL rR b, cont ⟨stL, cL, prove stL cL wL rL⟩ ⟨stR, cR, prove stR cR wR rR⟩ b =
+      cont ⟨stL, sim m sL, S stL (sim m sL) (shift wL rL)⟩
+        ⟨stR, sim m sR, S stR (sim m sR) (shift wR rR)⟩ b := by
+  intro rL rR b
+  rw [(sealed_view m prove S shift back stL wL hL okL nodeL invL).1 rL,
+    (sealed_view m prove S shift back stR wR hR okR nodeR invR).1 rR]
+
+#assert_std_axioms continued_view_hiding joined_view_hiding
+
 /-! ## The salted commitment of the history
 
 A sealed receipt that published its state words and digest in the clear would show them to every
