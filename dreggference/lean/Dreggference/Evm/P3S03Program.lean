@@ -586,9 +586,13 @@ evaluators. For the ordinary gates' share it is proved on the EVM:
 `P3OrdinaryEvm.s03_frame` states that the compiled ordinary interpreter returns
 `ordConst` and `ordMatrix` from its first byte, unless the ordinary tape has an
 explicit Keccak-256 collision, and `P3OrdinarySound.close_values` places them
-in the constant and the weights' extension. The round gates' share
-(`P3NativeRegular`), the masks' share, the Rust evaluator and the rest of the
-verifier are not proved. -/
+in the constant and the weights' extension. The other shares are in closed
+form: `P3S03Rounds.close_closed` states the constant and the weights'
+extension as the round gates' closed forms (`roundConst_closed`,
+`roundMatrix_closed`), the ordinary tape's two registers and the masks'
+closed form (`P3MaskClosed.maskMatrix_closed`). That the EVM and Rust
+evaluators compute the round gates' and the masks' closed forms, and the rest
+of the verifier, are not proved. -/
 theorem sound (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup) (basis : Nat → R)
     {pub : List (BitVec 64)} (hp : pub.length = 44) (lay : Layout) (w : Nat → BitVec 64)
     (z : Nat → R) (hz : logical z = bits w) (A : Strategy R) (O : Opening R)
