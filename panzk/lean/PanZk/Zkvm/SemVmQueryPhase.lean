@@ -714,9 +714,9 @@ def twLin (basis : List GF2_64) (bits : List (Nat × Nat)) : SP (Option Nat) := 
   let y ← SP.extLinC 0 ts
   return some y
 
-/-- First chain of `finalCodeword` (`A` layers, coset `Subspaces`, word-aligned `finPos`). -/
-def fcaSrc (rid : Nat) (tws : Subspaces) (fs : FcShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
-    SP.regionC rid "binpcs_fc_a" 1 1 do
+/-- The first final-codeword region's program: lane `λ = (β, g)` runs the first `A` layers of
+`finalCodeword` on the coefficients `g + 2^B i` and checks the advice table `i1`. -/
+def fcaProg (rid : Nat) (tws : Subspaces) (fs : FcShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let selfId ← SP.const (BitVec.ofNat 64 rid)
@@ -776,9 +776,13 @@ def fcaSrc (rid : Nat) (tws : Subspaces) (fs : FcShape) (la : AdvLay) (ck : QpCh
   let r ← SP.callNext more selfId l1 nl [pFC]
   SP.mux more r l1
 
-/-- Second chain of `finalCodeword` (`B` layers, coset `Subspaces`). -/
-def fcbSrc (rid : Nat) (tws : Subspaces) (fs : FcShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
-    SP.regionC rid "binpcs_fc_b" 1 1 do
+/-- First chain of `finalCodeword` (`A` layers, coset `Subspaces`, word-aligned `finPos`). -/
+def fcaSrc (rid : Nat) (tws : Subspaces) (fs : FcShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+  SP.regionC rid "binpcs_fc_a" 1 1 (fcaProg rid tws fs la ck)
+
+/-- The second final-codeword region's program: lane `μ = (β, t)` runs the last `B` layers of
+`finalCodeword` on the advice table `i1` and checks the codeword table at `pFC`. -/
+def fcbProg (rid : Nat) (tws : Subspaces) (fs : FcShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let selfId ← SP.const (BitVec.ofNat 64 rid)
@@ -824,6 +828,10 @@ def fcbSrc (rid : Nat) (tws : Subspaces) (fs : FcShape) (la : AdvLay) (ck : QpCh
   let more ← SP.ltu m1 nl
   let r ← SP.callNext more selfId m1 nl [pFC]
   SP.mux more r m1
+
+/-- Second chain of `finalCodeword` (`B` layers, coset `Subspaces`). -/
+def fcbSrc (rid : Nat) (tws : Subspaces) (fs : FcShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+  SP.regionC rid "binpcs_fc_b" 1 1 (fcbProg rid tws fs la ck)
 
 /-- Arena word offsets for `verify`'s field half. -/
 structure FdShape where
