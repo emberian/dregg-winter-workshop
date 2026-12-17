@@ -21,7 +21,7 @@ async function verifier(embedded?: string) {
   return instance.exports as unknown as {
     memory: WebAssembly.Memory;
     reserve(size: number): number;
-    verify_notice(): number;
+    verify_notice_details(): number;
   };
 }
 
@@ -43,14 +43,19 @@ async function check({ file, pin, wasm }: Request) {
   if (!ptr) return { error: "The verifier could not read this notice." };
   new Uint8Array(api.memory.buffer, ptr, raw.byteLength).set(raw);
   self.postMessage({ progress: "Verifying the signature, redaction proof and action on this device…" });
-  if (api.verify_notice() !== 0) return { error: "The notice failed verification. No action was confirmed." };
+  if (api.verify_notice_details() !== 0) return { error: "The notice failed verification. No action was confirmed." };
 
   // Read only the authenticated header from the exact input passed to Rust.
   // Wasm memory may have grown during verification.
   const amount = Number(new DataView(raw.buffer).getBigUint64(122, true));
   if (new TextDecoder().decode(raw.subarray(0, 8)) !== "DRGFIAC1" || !Number.isSafeInteger(amount))
     return { error: "Unsupported notice format." };
+  const details = new DataView(api.memory.buffer, ptr, 32);
   const verified: VerifiedNotice = {
+    proofBytes: details.getUint32(0, true),
+    redacted: details.getUint32(4, true),
+    policyLimit: Number(details.getBigUint64(8, true)),
+    callId: bytesToHex(new Uint8Array(api.memory.buffer, ptr + 16, 16)),
     form: bytesToHex(raw.subarray(8, 58)),
     charge: bytesToHex(raw.subarray(58, 90)),
     recipient: bytesToHex(raw.subarray(90, 122)),

@@ -36,7 +36,7 @@ export const destinations:Destination[]=[
   compute("buy/native","Bonsai · Native R1","Open a local encrypted order or verify a signed receipt.","D12 worker payment refund GPU voucher 96 projections"),
   compute("buy/ethereum","Bonsai · Ethereum Sepolia","Buy confidential inference. Your test ETH payment is public.","AI browser unshielded billing"),
   log("activity","Solana transactions","Browse recent Devnet operations and fees."),
-  log("activity/receipts","Check a receipt","Verify a signed market notice on this device.","calltree payment evidence offline"),
+  log("activity/receipts","Check a receipt","Check signed replay or Native R1 receipts on this device.","calltree payment evidence offline R1 encrypted receipt"),
   log("activity/ethereum","Sepolia transactions","Browse vault and inference escrow receipts.","ETH Ethereum"),
   explorer("explorer","Solana explorer","Read transaction evidence and replay captured proofs."),
   explorer("ethereum","Ethereum explorer","Compare verification gas and calldata.","Sepolia EVM"),

@@ -2,6 +2,7 @@ import "../native-r1.css";
 import { r1Rows } from "./native-r1-plan";
 import { checkDelivery, verifyReceipt, type Delivery, type Envelope, type Receipt } from "./native-r1-receipt";
 import { exampleKey } from "./native-r1-pin";
+import { viewR1InActivity, type R1Handoff } from "./receipt-handoff";
 import example from "./native-r1-example.json";
 
 const docs = "https://github.com/emberian/dregg-winter-workshop/blob/main/docs/notes/";
@@ -13,7 +14,7 @@ const cost = primary.length * price;
 const limit = 8192;
 const launch = '"${MARKET_NODE:-market-node}" fi-r1 dreggference/web/dist "$HOME/.dregg-r1-order"';
 
-type Source = "local" | "example" | "import";
+type Source = R1Handoff["source"];
 type Order = {
   phase: "ready" | "running" | "recoverable" | "complete" | "refunded";
   groups: number;
@@ -128,6 +129,7 @@ function view(local: boolean) {
           <div class="cp-line">
             <h2>Receipt checks</h2>
             <div class="cp-row">
+              <button type="button" data-r1-activity>View in Activity</button>
               <button type="button" data-r1-copy>Copy JSON</button>
               <button type="button" data-r1-download>Download receipt</button>
             </div>
@@ -268,6 +270,7 @@ export function mountNativeR1(root: HTMLElement) {
   let version = 0;
   let timer: number | undefined;
   let json = "";
+  let verified: R1Handoff | undefined;
 
   function reset(title: string, state = "") {
     ++version;
@@ -275,6 +278,7 @@ export function mountNativeR1(root: HTMLElement) {
     phase.dataset.state = state;
     phase.textContent = title;
     source.textContent = error.textContent = json = "";
+    verified = undefined;
     retry.hidden = chart.hidden = proof.hidden = true;
     get("[data-r1-proof] [role=status]").textContent = "";
     if (local) {
@@ -299,6 +303,7 @@ export function mountNativeR1(root: HTMLElement) {
     if (order && ((receipt.status === "settled" ? "complete" : "refunded") !== order.phase ||
         (receipt.transport === "peer") !== order.peer)) throw Error("Receipt and local order disagree.");
     const envelope = value as Envelope;
+    verified = { envelope, source: selected, ...(expected === undefined ? {} : { expected }) };
     json = JSON.stringify(envelope, null, 2) + "\n";
     phase.textContent = receipt.status === "settled"
       ? expected ? "Settled" : "Reported settlement"
@@ -407,11 +412,14 @@ export function mountNativeR1(root: HTMLElement) {
   importer.onsubmit = event => { event.preventDefault(); void readReceipt(); };
   pasted.oninput = () => { file.value = ""; reset("Check a signed receipt"); };
   file.onchange = () => {
-    if (!file.files?.length) return;
+    if (!file.files?.length) return void reset("Check a signed receipt");
     pasted.value = "";
     void readReceipt();
   };
   pin.oninput = () => { reset("Check a signed receipt"); };
+  get("[data-r1-activity]").onclick = () => {
+    if (verified && !proof.hidden) viewR1InActivity(verified);
+  };
   get("[data-r1-copy]").onclick = () => void copy(json, get("[data-r1-proof] [role=status]"));
   get("[data-r1-download]").onclick = () => {
     if (!json) return;

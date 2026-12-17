@@ -1,5 +1,9 @@
 // A fresh worker per notice keeps the receipt and verifier memory off the page.
 export type VerifiedNotice = {
+  proofBytes: number;
+  redacted: number;
+  policyLimit: number;
+  callId: string;
   amount: number;
   charge: string;
   recipient: string;

@@ -225,6 +225,41 @@ For service coverage see the [operations runbook](../../docs/notes/fi-operations
 The [interface inventory](../../docs/notes/fi-surface-inventory.md) describes
 the starting point before the redesign.
 
+## Receipts in Activity
+
+Open `#activity/receipts` or use **Find → Check a receipt**. Checks run on
+your device and require no wallet. Two kinds of evidence are supported.
+
+* **Native R1.** On a checked order in **Compute → Native R1**, choose
+  **View in Activity**. Activity verifies the signed envelope again, using
+  the original source of the issuer key. The handoff stays in memory for
+  one navigation. Prompt, answer and private opening stay with the buyer.
+  To return later, keep the downloaded JSON and the issuer key separately.
+  The accounting follows the Lean-generated schedule. Signature and arithmetic
+  alone cannot prove encrypted computation or chain finality.
+* **Signed replay.** Choose a `.notice` and paste the buyer’s separately
+  supplied SHA-256 or the export command’s JSON output. The verifier checks
+  the redacted record, manifest and exact proposed webhook. It displays the
+  signed amount. It does not send the webhook or query a ledger.
+
+With the original private ledger, buyer head and operator withdrawal, run
+`DREGG_INFERENCE_PROFILE=signed-replay market-node export-notice ORDER CAPACITY PRICE TICKS FUNDED_PIN NEW_FILE.notice`.
+Keep the reported fingerprint independently of the file.
+
+To prepare a private, one-click reader from this directory after building
+Wasm, provide both the file and its expected fingerprint explicitly.
+
+```sh
+out=$(mktemp -d)
+node scripts/pack-workbench.mjs "$out/Receipts.html" --receipts --attach-notice "$NOTICE" "$SHA256"
+```
+
+This HTML contains the receipt, including its amount and identifiers.
+Keep it private. Its embedded fingerprint checks consistency only. To
+authenticate the sender, use a trusted verifier and a separately obtained
+fingerprint. Omitting `--attach-notice` and its arguments makes a reader
+without that purchase.
+
 ## Native R1 in Compute
 
 Choose **Native R1 · Local** in Compute or open `#buy/native`. A static
