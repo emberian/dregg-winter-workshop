@@ -1,4 +1,4 @@
-//! GPU vs CPU differential parity tests for Phase-F 48-byte addressed `BinMerkleTree`,
+//! GPU vs CPU differential parity tests for the addressed `BinMerkleTree` at every digest width,
 //! `GF(2^64)` Möbius + LCH Additive-RS Coset Encoder, `BinPcs`, `UniformPlan` (`J = 16` coset
 //! hiding), and `PrefixBinPcs` (`L = 36`, `L = 45`, `L = 64`, transparent, hiding, and split
 //! DA/trace `TREE_SPLIT_TRACE = 0x80`) at both `Classical128` and `Qrom128`.
@@ -8,10 +8,7 @@
 
 use std::rc::Rc;
 
-use dsig_binfield::merkle::{
-    BinMerkleTree, bin_canopy_root, bin_climb_path, bin_root_from_opening, hash_leaf_ext,
-    hash_leaf_gf64, tree_of_ext_fibers, tree_of_gf64_fibers,
-};
+use dsig_binfield::merkle::{BinMerkleHash, DigestWidth};
 use dsig_binfield::pcs::prefix::{
     PrefixBinPcs, TREE_SPLIT_TRACE, commit_prefix, commit_prefix_hiding, commit_prefix_split_da,
     commit_prefix_split_trace, open_prefix_hiding, open_prefix_split, open_prefix_with_words,
@@ -57,86 +54,75 @@ fn rand_ext(rng: &mut SplitMix64) -> BinExt {
     BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
 }
 
+/// Every digest width (32, 40, 48 bytes): roots, merged openings, canopies and paths of the GPU
+/// trees are the CPU suite's.
 #[test]
-fn bin_merkle_48b_addressed_matches_cpu_across_trees_widths_and_canopies() {
-    let Some(dev) = gpu("bin_merkle_48b") else { return };
+fn bin_merkle_addressed_matches_cpu_across_digest_widths_trees_fibers_and_canopies() {
+    let Some(dev) = gpu("bin_merkle_addressed") else { return };
     let mut rng = SplitMix64::new(0x4842_0001);
-
-    for tree_id in [0u64, 1, 7, TREE_SPLIT_TRACE, 255] {
-        for width in [1usize, 8, 16, 17, 36, 45, 64] {
-            for leaves in [1usize, 2, 64, 256] {
-                let vals: Vec<GF2_64> = (0..leaves * width).map(|_| GF2_64(rng.next_u64())).collect();
-                let cpu_tree = tree_of_gf64_fibers(tree_id, &vals, width);
-                let gpu_tree = dev.bin_merkle_tree_gf64(tree_id, &vals, width).unwrap();
-                assert_eq!(
-                    gpu_tree.root(),
-                    cpu_tree.root(),
-                    "gf64 root mismatch tree={tree_id} width={width} leaves={leaves}"
-                );
-                let height = leaves.trailing_zeros() as usize;
-                let mut q: Vec<usize> = (0..leaves).filter(|i| *i == 0 || i % 11 == 3 || *i == leaves - 1).collect();
-                q.sort_unstable();
-                q.dedup();
-                let cpu_sib = cpu_tree.open(&q);
-                let gpu_sib = gpu_tree.open(&dev, &q).unwrap();
-                assert_eq!(gpu_sib, cpu_sib, "gf64 octopus siblings mismatch");
-                let opened: Vec<_> = q
-                    .iter()
-                    .map(|&i| (i, hash_leaf_gf64(tree_id, i as u64, &vals[i * width..(i + 1) * width])))
-                    .collect();
-                assert_eq!(
-                    bin_root_from_opening(tree_id, height, &opened, &gpu_sib),
-                    Some(cpu_tree.root())
-                );
-                // Canopy & CanopyPaths check at depth = min(height, 3).
-                let depth = height.min(3);
-                let canopy = gpu_tree.level(&dev, depth).unwrap();
-                assert_eq!(canopy, cpu_tree.level(depth));
-                assert_eq!(bin_canopy_root(tree_id, height, &canopy), Some(cpu_tree.root()));
-                let drawn = vec![0usize, leaves - 1, 0];
-                let gpu_paths = gpu_tree.paths(&dev, &drawn, depth).unwrap();
-                let mut cpu_paths = Vec::new();
-                for &idx in &drawn {
-                    cpu_paths.extend(cpu_tree.path(idx, depth));
-                }
-                assert_eq!(gpu_paths, cpu_paths);
-                let path_len = height - depth;
-                for (j, &idx) in drawn.iter().enumerate() {
-                    let leaf = hash_leaf_gf64(tree_id, idx as u64, &vals[idx * width..(idx + 1) * width]);
-                    let climbed = bin_climb_path(dsig_binfield::merkle::DigestWidth::W48, tree_id, idx, leaf, &gpu_paths[j * path_len..(j + 1) * path_len]);
-                    assert_eq!(climbed, canopy[idx >> path_len]);
+    for dw in DigestWidth::ALL {
+        let suite = BinMerkleHash::turboshake(dw);
+        for tree_id in [0u64, 1, 7, TREE_SPLIT_TRACE, 255] {
+            for width in [1usize, 8, 16, 17, 36, 45, 64] {
+                for leaves in [1usize, 2, 64, 256] {
+                    let vals: Vec<GF2_64> = (0..leaves * width).map(|_| GF2_64(rng.next_u64())).collect();
+                    let cpu_tree = suite.tree_of_gf64_fibers(tree_id, &vals, width);
+                    let gpu_tree = dev.bin_merkle_tree_gf64(tree_id, &vals, width, dw).unwrap();
+                    let at = format!("{dw:?} tree={tree_id} width={width} leaves={leaves}");
+                    assert_eq!(gpu_tree.root(), cpu_tree.root(), "gf64 root, {at}");
+                    let height = leaves.trailing_zeros() as usize;
+                    let mut q: Vec<usize> = (0..leaves).filter(|i| *i == 0 || i % 11 == 3 || *i == leaves - 1).collect();
+                    q.sort_unstable();
+                    q.dedup();
+                    let cpu_sib = cpu_tree.open(&q);
+                    let gpu_sib = gpu_tree.open(&dev, &q).unwrap();
+                    assert_eq!(gpu_sib, cpu_sib, "gf64 merged opening, {at}");
+                    let leaf = |i: usize| suite.hash_field_leaf(tree_id, i as u64, &vals[i * width..(i + 1) * width]);
+                    let opened: Vec<_> = q.iter().map(|&i| (i, leaf(i))).collect();
+                    assert_eq!(suite.root_from_opening(tree_id, height, &opened, &gpu_sib), Some(cpu_tree.root()), "{at}");
+                    // Canopy and paths at depth min(height, 3).
+                    let depth = height.min(3);
+                    let canopy = gpu_tree.level(&dev, depth).unwrap();
+                    assert_eq!(canopy, cpu_tree.level(depth), "canopy, {at}");
+                    assert_eq!(suite.canopy_root(tree_id, height, &canopy), Some(cpu_tree.root()), "{at}");
+                    let drawn = vec![0usize, leaves - 1, 0];
+                    let gpu_paths = gpu_tree.paths(&dev, &drawn, depth).unwrap();
+                    let mut cpu_paths = Vec::new();
+                    for &idx in &drawn {
+                        cpu_paths.extend(cpu_tree.path(idx, depth));
+                    }
+                    assert_eq!(gpu_paths, cpu_paths, "paths, {at}");
+                    let path_len = height - depth;
+                    for (j, &idx) in drawn.iter().enumerate() {
+                        let climbed = suite.climb_path(tree_id, idx, leaf(idx), &gpu_paths[j * path_len..(j + 1) * path_len]);
+                        assert_eq!(climbed, canopy[idx >> path_len], "{at}");
+                    }
+                    assert!(canopy.iter().all(|d| dw.holds(d)), "digests are zero past their width, {at}");
                 }
             }
         }
+
+        // 4096 leaves (> CAP_NODES = 2048), GF2_64 and BinExt fibers: the gathered openings.
+        let big_leaves = 4096usize;
+        let gf_vals: Vec<GF2_64> = (0..big_leaves * 45).map(|_| GF2_64(rng.next_u64())).collect();
+        let cpu_big = suite.tree_of_gf64_fibers(TREE_SPLIT_TRACE, &gf_vals, 45);
+        let gpu_big = dev.bin_merkle_tree_gf64(TREE_SPLIT_TRACE, &gf_vals, 45, dw).unwrap();
+        assert_eq!(gpu_big.root(), cpu_big.root(), "{dw:?}");
+        let q_big = vec![0usize, 1, 13, 511, 2048, 3333, 4095];
+        assert_eq!(gpu_big.open(&dev, &q_big).unwrap(), cpu_big.open(&q_big), "{dw:?}");
+        assert_eq!(gpu_big.level(&dev, 11).unwrap(), cpu_big.level(11), "{dw:?}");
+
+        let ext_vals: Vec<BinExt> = (0..big_leaves * 8).map(|_| rand_ext(&mut rng)).collect();
+        let cpu_ext = suite.tree_of_ext_fibers(2, &ext_vals, 8);
+        let gpu_ext = dev.bin_merkle_tree_ext(2, &ext_vals, 8, dw).unwrap();
+        assert_eq!(gpu_ext.root(), cpu_ext.root(), "{dw:?}");
+        let ext_sib = gpu_ext.open(&dev, &q_big).unwrap();
+        assert_eq!(ext_sib, cpu_ext.open(&q_big), "{dw:?}");
+        let opened_ext: Vec<_> = q_big.iter().map(|&i| (i, suite.hash_field_leaf(2, i as u64, &ext_vals[i * 8..(i + 1) * 8]))).collect();
+        assert_eq!(suite.root_from_opening(2, 12, &opened_ext, &ext_sib), Some(cpu_ext.root()), "{dw:?}");
+        // Trees are separated by their id.
+        assert_ne!(suite.root_from_opening(3, 12, &opened_ext, &ext_sib), Some(cpu_ext.root()), "{dw:?}");
     }
-
-    // Exercise leaves = 4096 (> CAP_NODES = 2048) for BOTH GF2_64 and BinExt fibers so DownloadGather runs!
-    let big_leaves = 4096usize;
-    let gf_vals: Vec<GF2_64> = (0..big_leaves * 45).map(|_| GF2_64(rng.next_u64())).collect();
-    let cpu_big = tree_of_gf64_fibers(TREE_SPLIT_TRACE, &gf_vals, 45);
-    let gpu_big = dev.bin_merkle_tree_gf64(TREE_SPLIT_TRACE, &gf_vals, 45).unwrap();
-    assert_eq!(gpu_big.root(), cpu_big.root());
-    let q_big = vec![0usize, 1, 13, 511, 2048, 3333, 4095];
-    assert_eq!(gpu_big.open(&dev, &q_big).unwrap(), cpu_big.open(&q_big));
-    assert_eq!(gpu_big.level(&dev, 11).unwrap(), cpu_big.level(11));
-
-    let ext_vals: Vec<BinExt> = (0..big_leaves * 8).map(|_| rand_ext(&mut rng)).collect();
-    let cpu_ext = tree_of_ext_fibers(2, &ext_vals, 8);
-    let gpu_ext = dev.bin_merkle_tree_ext(2, &ext_vals, 8).unwrap();
-    assert_eq!(gpu_ext.root(), cpu_ext.root());
-    let ext_sib = gpu_ext.open(&dev, &q_big).unwrap();
-    assert_eq!(ext_sib, cpu_ext.open(&q_big));
-    let opened_ext: Vec<_> = q_big
-        .iter()
-        .map(|&i| (i, hash_leaf_ext(2, i as u64, &ext_vals[i * 8..(i + 1) * 8])))
-        .collect();
-    assert_eq!(bin_root_from_opening(2, 12, &opened_ext, &ext_sib), Some(cpu_ext.root()));
-    // Cross-tree domain separation tooth.
-    assert_ne!(
-        bin_root_from_opening(3, 12, &opened_ext, &ext_sib),
-        Some(cpu_ext.root())
-    );
-    let _ = BinMerkleTree::from_leaves(0, 1, |i| hash_leaf_gf64(0, i as u64, &[GF2_64::ONE]));
 }
 
 #[test]
@@ -250,14 +236,15 @@ fn binpcs_transparent_and_uniform_plan_bit_exact_parity() {
     let mut rng = SplitMix64::new(0xB10C_5001);
 
     // 1. Transparent `BinPcs` (Merged + CanopyPaths, Classical128 + Qrom128, multi-claim + WordClaim + BoundStatement).
-    for (bit_vars, target, encoding) in [
-        (16usize, BinTarget::Classical128, OpeningEncoding::Merged),
-        (18, BinTarget::Qrom128, OpeningEncoding::CanopyPaths),
-        (20, BinTarget::Classical128, OpeningEncoding::Merged),
-        (22, BinTarget::Qrom128, OpeningEncoding::Merged),
-        (22, BinTarget::Classical128, OpeningEncoding::CanopyPaths),
+    for (bit_vars, target, encoding, dw) in [
+        (16usize, BinTarget::Classical128, OpeningEncoding::Merged, DigestWidth::W32),
+        (18, BinTarget::Qrom128, OpeningEncoding::CanopyPaths, DigestWidth::W48),
+        (20, BinTarget::Classical128, OpeningEncoding::Merged, DigestWidth::W40),
+        (22, BinTarget::Qrom128, OpeningEncoding::Merged, DigestWidth::W32),
+        (22, BinTarget::Classical128, OpeningEncoding::CanopyPaths, DigestWidth::W32),
+        (20, BinTarget::Classical128, OpeningEncoding::CanopyPaths, DigestWidth::W48),
     ] {
-        let params = BinPcsParams::for_target(bit_vars, target).unwrap().with_encoding(encoding);
+        let params = BinPcsParams::for_target(bit_vars, target).unwrap().with_encoding(encoding).with_digest_width(dw);
         let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
         let z0: Vec<BinExt> = (0..bit_vars).map(|_| rand_ext(&mut rng)).collect();
         let z1: Vec<BinExt> = (0..bit_vars).map(|_| rand_ext(&mut rng)).collect();
@@ -284,8 +271,8 @@ fn binpcs_transparent_and_uniform_plan_bit_exact_parity() {
         assert_eq!(after.commits, before.commits + 1, "must run commit on GPU");
         assert_eq!(after.opens, before.opens + 1, "must run open on GPU");
 
-        assert_eq!(gpu_com, cpu_com, "commitment root mismatch bv={bit_vars} {target:?} {encoding:?}");
-        assert_eq!(gpu_pf.to_bytes(), cpu_pf.to_bytes(), "proof bytes mismatch bv={bit_vars} {target:?} {encoding:?}");
+        assert_eq!(gpu_com, cpu_com, "commitment root mismatch bv={bit_vars} {target:?} {encoding:?} {dw:?}");
+        assert_eq!(gpu_pf.to_bytes(), cpu_pf.to_bytes(), "proof bytes mismatch bv={bit_vars} {target:?} {encoding:?} {dw:?}");
         assert_eq!(t_gpu_state, *t_cpu.state(), "transcript state mismatch");
         pcs::verify_with_words(&params, &gpu_com, &claims, &wc, &gpu_pf, &mut BinTranscript::new(b"diff-binpcs"))
             .expect("CPU verifier accepts GPU proof");
@@ -374,7 +361,12 @@ fn prefix_binpcs_l36_l45_l64_transparent_hiding_and_split_bit_exact_parity() {
                 shipped.target,
                 0,
             )
-            .unwrap();
+            .unwrap()
+            .with_digest_width(match live_rows {
+                36 => DigestWidth::W32,
+                45 => DigestWidth::W40,
+                _ => DigestWidth::W48,
+            });
             let plan = PrefixBinPcs::new(params, live_rows).unwrap();
             let rw = plan.row_words();
             let live_words: Vec<u64> = (0..live_rows * rw).map(|_| rng.next_u64()).collect();

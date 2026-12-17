@@ -3,12 +3,12 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Phase-F 48-byte addressed binary Merkle internal node level (notes/wire.md 3.1,
-// dsig_binfield::merkle::bin_hash_node):
-//   nodes[p] = TurboSHAKE256(left(48) | right(48) | le64(tree) | le64(level) | le64(k), 0x1B, 48)
+// Addressed binary Merkle internal node level of w-byte digests, w = 8 W = 32, 40 or 48
+// (notes/wire.md 3.1, dsig_field::keccak::hash_addressed_node):
+//   nodes[p] = TurboSHAKE256(left[..w] | right[..w] | le64(tree) | le64(level) | le64(k), 0x1B, w)
 // for `p = first + k`, `k in 0..width`, `level >= 1` (`1` = parents of leaves, `height` = root).
-// Every digest is 6 contiguous little-endian u64 words (48 bytes, zero padding); one 12-round
-// Keccak-p[1600] permutation per node.
+// Every digest is 6 contiguous little-endian u64 words (48 bytes, zero past w); one 12-round
+// Keccak-p[1600] permutation per node (2 w + 24 < 136 rate bytes).
 
 #include "include/keccak.glsl"
 
@@ -21,34 +21,42 @@ layout(push_constant) uniform Push {
     uint width;
     uint tree_id;
     uint level;
+    // W: words of a digest, 4, 5 or 6.
+    uint digest_words;
 } pc;
 
 const uint64_t BIN_DOMAIN_NODE = 0x1Bul;
 const uint64_t BIN_PAD_END = 0x8000000000000000ul;
 
+// The node at `p` for a digest of W words: the state's lanes at static indices for each W.
+#define HASH_NODE(W)                                                    \
+    {                                                                   \
+        uint lb = (2u * p) * 6u;                                        \
+        uint rb = (2u * p + 1u) * 6u;                                   \
+        uint64_t a[25];                                                 \
+        [[unroll]] for (uint w = 0u; w < 25u; ++w) a[w] = 0ul;          \
+        [[unroll]] for (uint w = 0u; w < W; ++w) {                      \
+            a[w] = nodes[lb + w];                                       \
+            a[W + w] = nodes[rb + w];                                   \
+        }                                                               \
+        a[2u * W] = uint64_t(pc.tree_id);                               \
+        a[2u * W + 1u] = uint64_t(pc.level);                            \
+        a[2u * W + 2u] = uint64_t(k);                                   \
+        a[2u * W + 3u] = BIN_DOMAIN_NODE;                               \
+        a[16] = BIN_PAD_END;                                            \
+        keccak_p(a, 12u);                                               \
+        uint ob = p * 6u;                                               \
+        [[unroll]] for (uint w = 0u; w < 6u; ++w) {                     \
+            nodes[ob + w] = w < W ? a[w] : 0ul;                         \
+        }                                                               \
+    }
+
 void main() {
     uint stride = gl_NumWorkGroups.x * 64u;
     for (uint k = gl_GlobalInvocationID.x; k < pc.width; k += stride) {
         uint p = pc.first + k;
-        uint lb = (2u * p) * 6u;
-        uint rb = (2u * p + 1u) * 6u;
-        uint64_t a[25];
-        [[unroll]] for (uint w = 0u; w < 6u; ++w) {
-            a[w] = nodes[lb + w];
-            a[6u + w] = nodes[rb + w];
-        }
-        a[12] = uint64_t(pc.tree_id);
-        a[13] = uint64_t(pc.level);
-        a[14] = uint64_t(k);
-        a[15] = BIN_DOMAIN_NODE;
-        a[16] = BIN_PAD_END;
-        [[unroll]] for (uint w = 17u; w < 25u; ++w) {
-            a[w] = 0ul;
-        }
-        keccak_p(a, 12u);
-        uint ob = p * 6u;
-        [[unroll]] for (uint w = 0u; w < 6u; ++w) {
-            nodes[ob + w] = a[w];
-        }
+        if (pc.digest_words == 4u) HASH_NODE(4u)
+        else if (pc.digest_words == 5u) HASH_NODE(5u)
+        else HASH_NODE(6u)
     }
 }

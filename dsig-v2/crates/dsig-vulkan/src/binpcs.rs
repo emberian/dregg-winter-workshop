@@ -11,7 +11,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use dsig_binfield::merkle::{BIN_DIGEST_BYTES, BinDigest};
+use dsig_binfield::merkle::{BIN_DIGEST_BYTES, BinDigest, DigestWidth};
 use dsig_binfield::pcs::prefix::{
     AcceleratedPrefixProverState, PrefixBinPcs, PrefixBinPcsAccelerator, PrefixBinPcsProof,
     PrefixHidingError, PrefixOpeningCoins, PrefixProverState, SplitPrefixBinPcsProof,
@@ -312,6 +312,7 @@ pub(crate) fn append_bin_merkle_dispatches<'a>(
     leaf_words: usize,
     tree_id: u64,
     row_stride: usize,
+    digest: DigestWidth,
 ) -> Result<(), Error> {
     if tree_id >= 256 {
         return Err(Error::Shape(format!("binary Merkle tree_id {tree_id} >= 256")));
@@ -319,7 +320,8 @@ pub(crate) fn append_bin_merkle_dispatches<'a>(
     if leaves == 0 || !leaves.is_power_of_two() || leaf_words == 0 {
         return Err(Error::Shape(format!("invalid binary Merkle shape: leaves={leaves}, leaf_words={leaf_words}")));
     }
-    steps.push(Step::Dispatch(
+    let dw = digest.words() as u32;
+    steps.push(Step::Dispatch8(
         Kernel::BinMerkleLeaf,
         vec![rows, nodes],
         [
@@ -327,6 +329,10 @@ pub(crate) fn append_bin_merkle_dispatches<'a>(
             to_u32(leaf_words, "leaf_words")?,
             tree_id as u32,
             to_u32(row_stride, "row_stride")?,
+            dw,
+            0,
+            0,
+            0,
         ],
         groups_capped(dev, leaves.div_ceil(64))?,
     ));
@@ -334,10 +340,10 @@ pub(crate) fn append_bin_merkle_dispatches<'a>(
     let mut level = 1u32;
     while width >= 1 {
         let w32 = to_u32(width, "merkle width")?;
-        steps.push(Step::Dispatch(
+        steps.push(Step::Dispatch8(
             Kernel::BinMerkleNode,
             vec![nodes],
-            [w32, w32, tree_id as u32, level],
+            [w32, w32, tree_id as u32, level, dw, 0, 0, 0],
             groups_capped(dev, width.div_ceil(64))?,
         ));
         width /= 2;
@@ -484,6 +490,7 @@ impl Device {
         leaves: usize,
         leaf_words: usize,
         row_stride: usize,
+        digest: DigestWidth,
     ) -> Result<GpuBinMerkleTree, Error> {
         if leaves == 0 || !leaves.is_power_of_two() || leaf_words == 0 {
             return Err(Error::Shape(format!(
@@ -519,7 +526,7 @@ impl Device {
             Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
             Step::TimerStart,
         ];
-        append_bin_merkle_dispatches(self, &mut steps, rows, &nodes, leaves, leaf_words, tree_id, row_stride)?;
+        append_bin_merkle_dispatches(self, &mut steps, rows, &nodes, leaves, leaf_words, tree_id, row_stride, digest)?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes, 0, cap_bytes));
         let cap = self.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
@@ -534,6 +541,7 @@ impl Device {
         tree_id: u64,
         values: &[GF2_64],
         width: usize,
+        digest: DigestWidth,
     ) -> Result<GpuBinMerkleTree, Error> {
         if width == 0 || !values.len().is_multiple_of(width) {
             return Err(Error::Shape(format!("{} GF2_64s not divisible by width {width}", values.len())));
@@ -550,7 +558,7 @@ impl Device {
             Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
             Step::TimerStart,
         ];
-        append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width, tree_id, 0)?;
+        append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width, tree_id, 0, digest)?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes, 0, cap_bytes));
         let cap = self.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
@@ -565,6 +573,7 @@ impl Device {
         tree_id: u64,
         values: &[BinExt],
         width: usize,
+        digest: DigestWidth,
     ) -> Result<GpuBinMerkleTree, Error> {
         if width == 0 || !values.len().is_multiple_of(width) {
             return Err(Error::Shape(format!("{} BinExts not divisible by width {width}", values.len())));
@@ -581,7 +590,7 @@ impl Device {
             Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
             Step::TimerStart,
         ];
-        append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width * 5, tree_id, 0)?;
+        append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width * 5, tree_id, 0, digest)?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes, 0, cap_bytes));
         let cap = self.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
@@ -1093,7 +1102,7 @@ impl GpuBinProverState {
             [MODE_INTERLEAVE_EXT, to_u32(n_code, "n_code")?, 0, 0, 0, 0, 0, 0],
             groups_capped(&self.dev, n_code.div_ceil(256))?,
         ));
-        append_bin_merkle_dispatches(&self.dev, &mut steps, &code, &nodes, leaves, next_width * 5, tree_id, 0)?;
+        append_bin_merkle_dispatches(&self.dev, &mut steps, &code, &nodes, leaves, next_width * 5, tree_id, 0, params.digest_width())?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes, 0, cap_bytes));
         let cap = self.dev.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
@@ -1369,7 +1378,7 @@ impl GpuBinProverState {
                     canopies.push(tree_next.level(&self.dev, depth)?);
                 }
                 let root = tree_next.root();
-                t.absorb_digest(b"binpcs/inner_root", &root);
+                t.absorb_digest_at(b"binpcs/inner_root", &root, params.digest_width());
                 inner_roots.push(root);
                 inner_stages.push((code_next, tree_next, next_fold));
                 trace.lap(&self.stats, format_args!("open: stage {stage_idx}, {k_fold} code folds and tree {}", stage_idx + 1));
@@ -1945,8 +1954,8 @@ impl GpuBinPcsAccelerator {
         bit_words: &[u64],
     ) -> Result<(BinCommitment, GpuBinProverState), Error> {
         check_sg32(&self.dev)?;
-        if params.digest_width() != dsig_binfield::merkle::DigestWidth::W48 || params.uses_keccak_merkle() {
-            return Err(Error::Unsupported("the GPU Merkle shaders hash 48-byte TurboSHAKE256 digests"));
+        if params.uses_keccak_merkle() {
+            return Err(Error::Unsupported("the GPU Merkle shaders hash TurboSHAKE256 digests, not the Keccak suite"));
         }
         let Some(&fold0) = params.fold_schedule.first() else {
             return Err(Error::Shape("BinPcsParams fold_schedule is empty".into()));
@@ -2007,7 +2016,7 @@ impl GpuBinPcsAccelerator {
             d0,
         )?;
         let code_ref = if in_b { code_b.as_ref().unwrap() } else { &code_a };
-        append_bin_merkle_dispatches(&self.dev, &mut steps, code_ref, &nodes_buf, leaves, f0, 0, 0)?;
+        append_bin_merkle_dispatches(&self.dev, &mut steps, code_ref, &nodes_buf, leaves, f0, 0, 0, params.digest_width())?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes_buf, 0, cap_bytes));
 
@@ -2254,7 +2263,7 @@ fn commit_prefix_rows_gpu(
     )?;
     let code_ref = if in_b { code_b.as_ref().unwrap() } else { &code_a };
     // Row-major hashing directly over `code_ref` (`row_stride = n_leaves`), ZERO transpose!
-    append_bin_merkle_dispatches(dev, &mut steps, code_ref, &nodes_buf, n_leaves, num_rows, tree_id, n_leaves)?;
+    append_bin_merkle_dispatches(dev, &mut steps, code_ref, &nodes_buf, n_leaves, num_rows, tree_id, n_leaves, plan.params().digest_width())?;
     steps.push(Step::TimerStop);
     steps.push(Step::Download(&nodes_buf, 0, cap_bytes));
 
@@ -2676,6 +2685,7 @@ fn open_prefix_core_gpu(
             width1 * 5,
             1,
             0,
+            params.digest_width(),
         )?;
         csteps.push(Step::TimerStop);
         csteps.push(Step::Download(&nodes1_buf, 0, cap_bytes));
@@ -2896,7 +2906,7 @@ fn open_prefix_core_gpu(
                     groups_capped(dev, n_out.div_ceil(fibers_per_wg))?,
                 ),
             ];
-            append_bin_merkle_dispatches(dev, &mut fsteps, &dst_code, &nodes, leaves, next_width * 5, tree_id, 0)?;
+            append_bin_merkle_dispatches(dev, &mut fsteps, &dst_code, &nodes, leaves, next_width * 5, tree_id, 0, params.digest_width())?;
             fsteps.push(Step::TimerStop);
             fsteps.push(Step::Download(&nodes, 0, cap_bytes));
             let cap = dev.run_with(&fsteps, |slices| unpack_bin_digests(slices[0]))?;
