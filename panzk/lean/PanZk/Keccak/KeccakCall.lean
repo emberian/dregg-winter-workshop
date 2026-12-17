@@ -1,5 +1,6 @@
 import PanZk.Keccak.Keccak256Slab
 import Dsig.Compiler.SlabRun
+import Dsig.Compiler.SlabPiece
 
 /-!
 # `Keccak-f[1600]` as a declared coprocessor, and its 600-row slot as a gadget
@@ -195,6 +196,46 @@ theorem liftKeccak_run_eq (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = s
     (hw0 : ∀ i ∈ inputs, w0 i = w i) : ∀ k, k < c'.base.numWords → c'.run fns ds w0 k = w k :=
   Circuit.run_eq c' fns (fns_ok c c' h) inputs ds hok pubIo w w0 hs hw0
 
+/-! ## The lifted circuit as a piece -/
+
+/-- Every call block of a lifted circuit is the Keccak-f coprocessor. -/
+theorem liftKeccak_co (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c') :
+    ∀ b ∈ c'.calls, b.co = keccakFCo := by
+  unfold liftKeccak at h
+  cases hl : lift gadget (slotBases c) c with
+  | none => simp [hl] at h
+  | some c1 =>
+    rw [hl] at h
+    intro b hb
+    obtain ⟨b0, hb0, hco⟩ := compact_calls_co c1 c' h b hb
+    rw [hco, lift_calls_co gadget (slotBases c) c c1 hl b0 hb0]
+
+theorem liftKeccak_embedOk (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c') :
+    embedOk c' = true := by
+  unfold liftKeccak at h
+  cases hl : lift gadget (slotBases c) c with
+  | none => simp [hl] at h
+  | some c1 =>
+    rw [hl] at h
+    exact compact_embedOk c1 c' h (lift_embedOk gadget (slotBases c) c c1 hl)
+
+/-- **A theorem about a row circuit holds of its lifted form as a piece**
+(`Dsig.Compiler.SlabCall.Circuit.toPiece`): of every table whose segment satisfies the piece's
+word rows, whose calls are Keccak-f (`Circuit.registry`: the name `keccak-f1600` enforces
+`keccakFCo.Rel`) and whose statement words `x` are the published ones. Who discharges `h`: the
+emitter, which writes the piece of `c'` only when `liftKeccak` returns it; `hc` is the soundness
+of the prover that runs `keccak-f1600`. -/
+theorem liftKeccak_piece (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c') (v : Nat)
+    (seg : Nat → Dsig.Sheetpan.Seg) (x : Nat → UInt64) (Spec : Prop)
+    (hspec : ∀ w, c.Sat ((List.range c'.base.pubIoWords.length).map fun k => (x k).toBitVec) w → Spec)
+    (hw : (c'.toPiece v).WordsHold slabOps seg) (hc : (c'.toPiece v).Called c'.registry seg)
+    (hp : (c'.toPiece v).Published seg x) : Spec :=
+  toPiece_carries c' v (liftKeccak_embedOk c c' h) c'.registry
+    (agrees_registry c' fun b hb b' hb' _ _ => by
+      rw [liftKeccak_co c c' h b hb, liftKeccak_co c c' h b' hb'])
+    seg x Spec (fun w hs => liftKeccak_carries c c' h _ Spec hspec w hs) hw hc hp
+
 #assert_std_axioms gadget liftKeccak_carries liftKeccakWith_complete liftKeccak_run_eq
+  liftKeccak_piece
 
 end PanZk.Keccak.KeccakCall

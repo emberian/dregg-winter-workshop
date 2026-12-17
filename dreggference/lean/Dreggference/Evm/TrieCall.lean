@@ -62,7 +62,21 @@ theorem acct_root (U : AcctUpdate) (hU : U.ok = true) (hk : U.key.length = 64) (
   liftKeccak_carries _ c hc pubIo _
     (fun _ h => TrieCircuit.acct_root U hU hk hkn h T hT hv hroot) w hsat
 
-#assert_std_axioms update_proved update_root acct_root
+/-- `update_proved` for the storage write as a piece (`Circuit.toPiece`, the form a
+`dsig-sheetpan` key registers): of every table whose segment 0 satisfies the piece's word rows,
+whose calls are Keccak-f and whose statement words `x` are the published ones. `hc` and the
+hypotheses on the piece are those of `KeccakCall.liftKeccak_piece`. -/
+theorem update_piece (U : Update) (hU : U.ok = true) {c : Circuit} (hc : updateCalls U = some c)
+    (v : Nat) (seg : Nat → Dsig.Sheetpan.Seg) (x : Nat → UInt64)
+    (hw : (c.toPiece v).WordsHold slabOps seg) (hcl : (c.toPiece v).Called c.registry seg)
+    (hp : (c.toPiece v).Published seg x) :
+    ∃ pubIo : List (BitVec 64), pubIo = (List.range c.base.pubIoWords.length).map (fun k => (x k).toBitVec) ∧
+      ∃ P P' : Node, Wf true P ∧ P.isStub = false ∧ rootOf P = pubBytes pubIo 0 ∧
+        P.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
+        P.storeAll [(U.key, Sym.pubNat pubIo 3)] = some P' ∧ rootOf P' = pubBytes pubIo 1 :=
+  ⟨_, rfl, liftKeccak_piece _ c hc v seg x _ (fun _ h => TrieCircuit.update_proved U hU h) hw hcl hp⟩
+
+#assert_std_axioms update_proved update_root acct_root update_piece
 
 /-- Write `<dir>/<name>.slcl`, the circuit `c` with its Keccak permutations as calls
 (`SlabCall.encode` of `liftKeccak c`), and `<dir>/<name>.run`, its definitions in order
