@@ -23,9 +23,10 @@
 //!   segment in the `Authorization` header. The verifier recomputes the request and requires the
 //!   signed Hop-3 request to equal it byte for byte.
 //!
-//! [`datalog`] evaluates the stratified authorization program over the public facts; its
-//! `synthesized` premise is that byte equality. [`calltree::verify_calltree_receipt`]
-//! is the stranger's verifier.
+//! [`calltree::authorize`] checks the clauses of Lean's `Dsig.CallTree.Authorization.Authorized`
+//! that are about public values (the action kind is allowed, the dispute is open, the signed
+//! request is the synthesized one); `authorized_sound` says what they give with the proof.
+//! [`calltree::verify_calltree_receipt`] is the stranger's verifier.
 //!
 //! **What Hop 3 states, and what it does not.** The public bytes of an outbound request that
 //! verifies are a deterministic function of (template kind, `charge`, `amount`, `customer`,
@@ -46,7 +47,6 @@
 
 pub mod calltree;
 pub mod commit;
-pub mod datalog;
 pub mod descriptors;
 pub mod json;
 pub mod net;

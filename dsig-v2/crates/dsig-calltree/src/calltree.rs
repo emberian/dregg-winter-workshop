@@ -8,8 +8,8 @@
 //!   It never needs to run a ZK prover, and the signature does not cover the proof.
 //! * [`prepare_calltree`] is the pre-send gate: from the signed Hop-1 and Hop-2 transcripts and a
 //!   requested [`ActionKind`] it checks Hop 2 deterministically, computes the outbound request
-//!   with [`crate::synth::synthesize`] and evaluates the Datalog authorization program. The
-//!   request to send is its output; no request bytes are an input.
+//!   with [`crate::synth::synthesize`] and checks the public clauses of Lean's `Authorized`
+//!   ([`authorize`]). The request to send is its output; no request bytes are an input.
 //! * [`prove_calltree_receipt`] is the receipt prover: given a signed transcript and its
 //!   [`CallTreeWitness`] openings, it requires the signed Hop-3 request to be the synthesized one
 //!   and emits one HVZK proof, Hop 1 (`calltree_json`), proving in-circuit that the committed
@@ -17,8 +17,8 @@
 //! * [`verify_calltree_receipt`] is the stranger's verifier: it checks the XMSS header
 //!   signature, verifies the Hop-1 proof against the signed commitments and its Fiat–Shamir
 //!   transcript, checks Hop 2 deterministically via canonical dCBOR + digest + `zkPolicyAut`,
-//!   recomputes the Hop-3 request and compares it byte for byte with the signed one, and
-//!   evaluates the Datalog authorization program.
+//!   recomputes the Hop-3 request and compares it byte for byte with the signed one, and checks
+//!   the public clauses of Lean's `Authorized` ([`authorize`]).
 
 use dsig_agg::xmss::{self, XMSS_LEAVES, XmssKey, XmssPublicKey, XmssSignature};
 use dsig_field::Transcript;
@@ -29,7 +29,6 @@ use dsig_piop::{PiopDescriptor, PublicInputs, ZkPiopProof, ZkVerifyError, prove_
 
 use crate::CALLTREE_DOMAIN;
 use crate::commit::{CommitSpan, WordSalt, segment_commit};
-use crate::datalog::{Facts, Value, authorization_program, missing_premises};
 use crate::descriptors::{CallTreeDescriptors, TrustedPins};
 use crate::json::{self, DeltaRows, FieldValue, Hop1Error, JsonRun, RedactedView};
 use crate::policy::{self, ActionKind, Hop2Error, Manifest, PolicyRun};
@@ -331,51 +330,36 @@ fn canonical_outbound(
     synth::synthesize(kind, &declassified, manifest, call_id).map_err(ReceiptError::Hop3)
 }
 
-/// The EDB of the authorization program and its evaluation; `Ok` iff `authorized` holds for
-/// the action. `synthesized` is whether the Hop-3 request is byte-for-byte the canonical one.
+/// The clauses of `Dsig.CallTree.Authorization.Authorized` that are about public values, for an
+/// action synthesized from this record and manifest (`synthesized`: the signed Hop-3 request is
+/// byte for byte the synthesized one, the clause `request`). The others are checked where their
+/// values are: `call` and `proof` by the Hop-1 proof over the signed call id, `layout` by the
+/// statement's span layout, `policy` by the Hop-2 automaton, `customerId` and `chargeId` by
+/// [`crate::synth::synthesize`], and `action` by the caller comparing the synthesized action
+/// with the one it expects. `authorized_sound` says what all of them together give.
+///
+/// Refused clauses are named after the Lean fields: `kind`, `openDispute`, `request`.
 pub fn authorize(
     fields: &[json::Field],
     manifest: &Manifest,
     action: &PublicAction,
-    call_id: &[u8; 16],
     synthesized: bool,
 ) -> Result<(), ReceiptError> {
-    let mut edb = Facts::new();
-    let mut add = |p: &'static str, t: Vec<Value>| {
-        edb.entry(p).or_default().insert(t);
-    };
-    for f in fields {
-        match &f.value {
-            FieldValue::Text(t) => add("resp_text", vec![Value::Text(f.key.clone()), Value::Text(t.clone())]),
-            FieldValue::Uint(n) => add("resp_uint", vec![Value::Text(f.key.clone()), Value::Int(*n)]),
-            FieldValue::Redacted { .. } | FieldValue::Other => {}
-        }
+    let status = fields.iter().find_map(|f| match (&f.key[..], &f.value) {
+        (b"status", FieldValue::Text(t)) => Some(t.as_slice()),
+        _ => None,
+    });
+    let mut missing = Vec::new();
+    if !manifest.kinds.contains(&action.kind) {
+        missing.push("kind");
     }
-    add("policy_cap", vec![Value::Int(manifest.cap)]);
-    for k in &manifest.kinds {
-        add("policy_kind", vec![Value::Text(k.tag().to_vec())]);
+    if status != Some(b"needs_response".as_slice()) {
+        missing.push("openDispute");
     }
-    let a = vec![
-        Value::Text(action.kind.tag().to_vec()),
-        Value::Int(action.amount),
-        Value::Text(action.recipient.clone()),
-        Value::Text(action.charge.clone()),
-    ];
-    add("action", a.clone());
-    add("outbound", vec![Value::Text(hex(call_id))]);
-    if synthesized {
-        add("synthesized", vec![Value::Text(hex(call_id))]);
+    if !synthesized {
+        missing.push("request");
     }
-    let model = authorization_program().evaluate(edb);
-    if model.get("authorized").is_some_and(|s| s.contains(&a)) {
-        Ok(())
-    } else {
-        let mut missing = missing_premises(&model);
-        if missing.is_empty() {
-            missing.push("action kind is allowed; recipient and charge match the record");
-        }
-        Err(ReceiptError::NotAuthorized(missing))
-    }
+    if missing.is_empty() { Ok(()) } else { Err(ReceiptError::NotAuthorized(missing)) }
 }
 
 /// The Hop-1 circuit run and the request to send as Hop 3.
@@ -385,8 +369,8 @@ pub struct PreparedCallTree {
 }
 
 /// The pre-send gate. Validates the Hop-1 and Hop-2 statement, the openings, the Hop-1 JSON run
-/// and the Hop-2 policy automaton, synthesizes the outbound request of `kind`, and evaluates the
-/// Datalog authorization program for it.
+/// and the Hop-2 policy automaton, synthesizes the outbound request of `kind`, and checks the
+/// public clauses of `Authorized` for it.
 pub fn prepare_calltree(
     desc: &CallTreeDescriptors,
     pins: &TrustedPins,
@@ -425,7 +409,7 @@ pub fn prepare_calltree(
 
     // Hop 3 is the synthesis itself, so `synthesized` holds by construction.
     let outbound = canonical_outbound(kind, &fields, &manifest, call_id)?;
-    authorize(&fields, &manifest, &outbound.action, call_id, true)?;
+    authorize(&fields, &manifest, &outbound.action, true)?;
     Ok(PreparedCallTree { json_run, outbound })
 }
 
@@ -454,7 +438,7 @@ pub fn prove_calltree_receipt(
 ) -> Result<(Receipt, PublicAction), ReceiptError> {
     let prepared = prepare_calltree(desc, pins, &call_id, &hops[0], &hops[1], witness, kind)?;
     if outbound_template(&hops[2])? != prepared.outbound.template() {
-        return Err(ReceiptError::NotAuthorized(vec!["synthesized"]));
+        return Err(ReceiptError::NotAuthorized(vec!["request"]));
     }
     let mut t = hop1_transcript(&call_id, &signer_pk, &hops[0]);
     let proof = prove_json(&desc.json, &prepared.json_run, &mut t, rng)?;
@@ -523,7 +507,7 @@ pub(crate) fn verify_decoded(
 /// 2. Hop 2 deterministic canonical dCBOR + digest pin + Lean `zkPolicyAut` (`PolicyRun::honest`) + `read_manifest`.
 /// 3. Hop 3 recomputed by [`crate::synth::synthesize`] from the Hop-1 fields, the Hop-2 manifest,
 ///    the call id and the caller's action kind, and compared byte for byte with the signed request.
-/// 4. Action match + Datalog authorization program, whose `synthesized` premise is that comparison.
+/// 4. Action match and the public clauses of `Authorized`, whose `request` clause is that comparison.
 pub fn verify_statement(
     desc: &CallTreeDescriptors,
     trusted_pins: &TrustedPins,
@@ -544,14 +528,14 @@ pub fn verify_statement(
     if outbound.action != *public_action {
         return Err(ReceiptError::ActionMismatch);
     }
-    authorize(&fields, &manifest, &outbound.action, &r.call_id, template == outbound.template())?;
+    authorize(&fields, &manifest, &outbound.action, template == outbound.template())?;
     let charge_amount = fields
         .iter()
         .find_map(|f| match (&f.key[..], &f.value) {
             (b"amount", FieldValue::Uint(n)) => Some(*n),
             _ => None,
         })
-        .ok_or(ReceiptError::NotAuthorized(vec!["charge_amount"]))?;
+        .ok_or(ReceiptError::NotAuthorized(vec!["fields.amount"]))?;
     Ok(VerifiedCallTree {
         policy_request: r.hops[1].public_bytes(Role::Request)
             .ok_or(ReceiptError::Shape { hop: HOP_POLICY, what: "private policy request" })?,
