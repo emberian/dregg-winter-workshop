@@ -22,7 +22,9 @@ from urllib.parse import urlsplit
 
 from Crypto.Hash import TurboSHAKE256, keccak
 from eth_account import Account
+from eth_account.messages import encode_defunct
 from eth_account.typed_transactions import TypedTransaction
+from eth_keys.exceptions import BadSignature
 from hexbytes import HexBytes
 
 # Support python -I with a private, operator-owned sibling module.
@@ -727,6 +729,7 @@ class Collection(Relay):
 
     async def canSelect(self):
         return (not self.lease.closed
+                and _conditional_allows(self.path, self.lease, self.bank, self.tick)
                 and max(self.stamp, time.time()) + SUBMIT_MARGIN < self.lease.expiry)
 
     async def capacity(self):
@@ -824,6 +827,48 @@ def _present(path):
     except FileNotFoundError:
         return False
     return True
+
+
+def _conditional_allows(directory, lease, bank, tick):
+    """A prior payer mandate fences the worker's irreversible close decision.
+
+    The deputy never places its voucher here. A malformed or forged fence
+    fails closed. Existing claim reconciliation and safe-expiry accounting
+    remain available.
+    """
+    with _locked(directory):
+        fence = directory / "conditional.json"
+        if not _present(fence):
+            return True
+        with fence.open("rb") as file:
+            data = file.read(4097)
+        require(len(data) <= 4096)
+        try:
+            row = json.loads(data)
+            require(type(row) is dict and row.keys() == {"mandate"})
+            signed = row["mandate"]
+            require(type(signed) is dict and signed.keys() == {"body", "signature"})
+            body = signed["body"]
+            require(type(body) is dict and body["domain"] == "DWW/ETH/CONDITIONAL-PROJECTION/v1")
+            signature = bytes.fromhex(signed["signature"])
+            require(len(signature) == 65)
+            message = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+            payer = Account.recover_message(encode_defunct(primitive=message),
+                                            signature=signature)
+            require(payer.lower() == encode(lease.payer[12:])
+                    and body["payer"] == payer.lower()
+                    and body["channel"] == directory.name
+                    and body["scope"] == lease.scope.hex()
+                    and body["worker"] == bank.signer
+                    and body["model_sha256"] == bw.MODEL_SHA
+                    and body["price"] == bank.price
+                    and body["max_ticks"] == lease.ticks
+                    and body["lease_expiry"] == lease.expiry
+                    and type(body["tick"]) is int and 1 <= body["tick"] <= lease.ticks
+                    and type(body["deadline"]) is int and body["deadline"] <= lease.expiry)
+            return tick >= body["tick"]
+        except (ValueError, TypeError, KeyError, RecursionError, OverflowError, BadSignature):
+            raise Refused from None
 
 
 @contextmanager
