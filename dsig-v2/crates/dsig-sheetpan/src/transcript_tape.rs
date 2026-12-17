@@ -27,7 +27,6 @@
 //! data words occupy contiguous offsets `16*p + w` (`w in 0..16`), every multi-block witness or
 //! constant absorb remains strictly contiguous in stream word offsets!
 
-mod lifted;
 
 use crate::weight_sink::WeightSink;
 use std::collections::BTreeMap;
@@ -1664,6 +1663,46 @@ impl SqueezeCheckSpec {
         }
 
         scale * beta_gf64 * ((out_sel * lhs) ^ rhs)
+    }
+}
+
+
+fn bits(last: usize) -> usize {
+    usize::BITS as usize - last.leading_zeros() as usize
+}
+
+impl TranscriptCheckSpec {
+    /// The binary powers of the transcript coordinate a lifted query reads (`zeta` included):
+    /// enough bits for every stream word the schedule names. The regular recorder fits in
+    /// `16 * t_calls` words; explicit spans and constant tables may reach farther.
+    pub fn lift_width(&self) -> usize {
+        let mut end = self.t_calls.saturating_mul(BLOCK_WORDS);
+        for (base, words) in &self.const_runs {
+            end = end.max(base.saturating_add(words.len()));
+        }
+        let mut include = |base: usize, stride: usize, count: usize, len: usize| {
+            let extent = count.saturating_sub(1).saturating_mul(stride);
+            end = end.max(base.saturating_add(extent).saturating_add(len));
+        };
+        for s in &self.witness_spans {
+            include(s.stream_word_offset, s.stream_word_stride, s.count, s.words_per_lane());
+        }
+        if let Some(table) = &self.const_words_table {
+            for e in &table.entries {
+                for &(base, stride, count) in &e.occurrences {
+                    include(base, stride, count, e.word_len);
+                }
+            }
+        }
+        bits(end.saturating_sub(1))
+    }
+}
+
+impl SqueezeCheckSpec {
+    /// The binary powers of the squeeze coordinate a lifted query reads: enough bits for every
+    /// squeezed word (runs and destinations partition the same prefix).
+    pub fn lift_width(&self) -> usize {
+        bits(self.total_squeezed_words().saturating_sub(1))
     }
 }
 

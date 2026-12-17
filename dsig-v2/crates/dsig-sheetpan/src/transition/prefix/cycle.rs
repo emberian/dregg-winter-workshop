@@ -7,7 +7,6 @@ use super::super::{
 };
 use super::*;
 use crate::transcript_tape::SqueezeDstSpan;
-use crate::unified::Powers;
 use dsig_binfield::{BinExt as E, GF2_64, pcs::forest};
 
 const WIDTH: usize = 224;
@@ -190,6 +189,14 @@ impl<'a> Job<'a> {
         }
     }
 }
+/// The binary powers a fresh point carries, each ladder a tapped coordinate and its
+/// squarings: alpha, the transcript coordinate (as many as the registration's longest tape
+/// needs) and the squeeze coordinate.
+struct Powers {
+    alpha: [E; 8],
+    zeta: Vec<E>,
+    squeeze: [E; 16],
+}
 struct Maps {
     form: Form,
     base: Key,
@@ -308,25 +315,6 @@ impl Maps {
         );
         self.regs.lock().map_err(|_| "register pool")?.push(regs);
         out
-    }
-    /// Compare, at `x`, each key's `[correction, weight]` from
-    /// `Query::evaluate_at` with the compiled `KeyWeight` (`key_weight`),
-    /// before `at` runs the compiled one alone.
-    fn compiled_agrees(&self, x: &[E]) -> Result<(), String> {
-        let keys = [Some(&self.base), Some(&self.step), self.join.as_ref(), self.shared.as_ref()];
-        let ids = [self.base_id, self.step_id, self.join_id, self.shared_id];
-        for (i, ((k, id), kind)) in keys.into_iter().zip(ids).zip([ck::LEAF, ck::STEP, ck::JOIN, ck::SHARED]).enumerate() {
-            let Some(k) = k else { continue };
-            let rust = self.q.evaluate_at(&k.layout, &k.spec, id, &[], &x[..self.q.len()], None, Some(self.power(x)))?;
-            let lean = self.weigh(kind, x)?;
-            if rust != lean {
-                return Err(format!(
-                    "key {i}: evaluate_at gives correction {:?} weight {:?}, KeyWeightC gives {:?} {:?}",
-                    rust[0], rust[1], lean[0], lean[1]
-                ));
-            }
-        }
-        Ok(())
     }
     // The registered key of a receipt or child of kind `kind`.
     fn key(&self, kind: u64) -> Option<(&Key, [u8; 50])> {
@@ -1329,22 +1317,6 @@ impl Cycle {
             k.spec.transcript.as_ref().unwrap().t_calls,
             k.spec.word_regions.len() + k.spec.binext_regions.len(),
         )
-    }
-
-    /// Whether the compiled `KeyWeight` (`dsig-v2/lean/Dsig/Sheetpan/KeyWeightC.lean`) gives
-    /// every registered key the correction and weight `Query::evaluate_at` gives, at the zero
-    /// point and at `points` points drawn from `seed`.
-    pub fn compiled_key_weight_agrees(&self, seed: u64, points: usize) -> Result<(), String> {
-        let mut rng = dsig_field::rng::SplitMix64::new(seed);
-        let mut x = vec![E::ZERO; S];
-        self.maps.compiled_agrees(&x)?;
-        for _ in 0..points {
-            for v in &mut x {
-                *v = E(core::array::from_fn(|_| GF2_64(rng.next_u64())));
-            }
-            self.maps.compiled_agrees(&x)?;
-        }
-        Ok(())
     }
 
     pub fn link_dimensions(&self) -> (usize, usize, usize) {

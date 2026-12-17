@@ -3,14 +3,14 @@ import Dsig.Sheetpan.Shift
 
 /-! # The weight and correction of one recursion key at a lifted point
 
-`Query::evaluate_at` (`dsig-sheetpan/src/transition/prefix/query.rs`) with
-`lifted` set, as `Maps::at` (`transition/prefix/cycle.rs`) calls it for each
-key of a cycle registration: `UnifiedStepCo::linear_query` (`unified.rs`)
-with empty pins, no prior claims, four skipped scales, no supplied link
-value, no finals, zero FFT answers, and the alpha scales, the transcript's
-`zeta` and the squeeze's `zeta` replaced by independent power ladders. The
-result is the pair `(correction, weight)`; `Maps::at` blends `weight + b ·
-correction` over the keys.
+The public linear query of one cycle key (`UnifiedStepCo::linear_query` in
+`dsig-sheetpan/src/unified.rs`, with empty pins, no prior claims, four
+skipped scales, no supplied link value, no finals and zero FFT answers) with
+the alpha scales, the transcript's `zeta` and the squeeze's `zeta` replaced
+by independent power ladders. The result is the pair `(correction, weight)`;
+`Maps::at` (`transition/prefix/cycle.rs`) blends `weight + b · correction`
+over the keys. `Dsig.Sheetpan.KeyWeightC` is the scalar code `Maps::at`
+runs, equal to this definition by `PanZk.Zkvm.KeyWeightCMain.compiled_eq`.
 
 The evaluator is written over any type with `+`, `*`, `0` and `1`, for a
 ring of characteristic two (an equality factor is `1 + x`), and over the
@@ -30,13 +30,14 @@ One contribution per row of `docs/notes/cycle-degree.md`'s table:
 * `fftWeight`: the codeword and coefficient claims
   (`Radix4FftGkrSpec::eval_weight`);
 * `trWeight`, `trTarget`, `sqWeight`: transcript and squeeze schedules at
-  independent binary powers (`transcript_tape/lifted.rs`);
+  independent binary powers;
 * `scale`: the alpha scale of index `j`, the product of the ladder entries
   selected by the set bits of `j`.
 
-Where the Rust takes a faster route to the same polynomial (equality tables
-instead of products, the factored fixed-slot link sums, the sparse pruning
-of zero states), the definition here takes the direct one.
+Where `linear_query` takes a faster route to the same polynomial in the
+non-lifted verifier (equality tables instead of products, the factored
+fixed-slot link sums, the sparse pruning of zero states), the definition here
+takes the direct one.
 -/
 
 namespace PanZk.Zkvm.KeyWeight
@@ -326,7 +327,7 @@ structure Squeeze where
   spans : List DstSpan
   deriving Repr, Inhabited
 
-/-- What `evaluate_at` reads of a registered key (`Key` of `cycle.rs`: the
+/-- What the key weight reads of a registered key (`Key` of `cycle.rs`: the
     layout and the `UnifiedStepSpec`), with the lookup and ring Frobenius
     schedules absent and the FFT, transcript and squeeze present, as the
     lifted call requires. -/
@@ -399,7 +400,7 @@ def Key.regions (k : Key) : Nat := k.words.length + k.exts.length
 /-! ## The point -/
 
 /-- The point of one lifted evaluation, field by field in the order
-    `evaluate_at` draws them, and the three power ladders. -/
+    the query draws them, and the three power ladders. -/
 structure Point (R : Type) where
   outer : List R
   r0 : List R
@@ -751,8 +752,8 @@ end eval
 /-- `coords[a .. a + n]`. -/
 def slice {α : Type} (xs : List α) (a n : Nat) : List α := (xs.drop a).take n
 
-/-- How many query coordinates `evaluate_at` draws for `k` on a table of
-    `n` variables (it refuses any other length). -/
+/-- How many query coordinates the key weight draws for `k` on a table of
+    `n` variables (`sp_draws` refuses any other length). -/
 def Key.draws (k : Key) : Nat :=
   let (r, l, p) := k.linkDims
   k.maxOuter + k.fft.dFinal + k.fft.batchVars + k.fft.finalVars + k.layout.bitVars + 1 +
@@ -760,7 +761,7 @@ def Key.draws (k : Key) : Nat :=
     (if k.exts.isEmpty then 0 else 1 + 9 + k.maxSlot + k.maxLane) +
     6 + r + l + p + 2 + 2 + 1
 
-/-- The point of `evaluate_at`'s draws from `coords` with the ladders of
+/-- The point of the query's draws from `coords` with the ladders of
     `Maps::power`: `alpha[0]`, `zeta[0]` and `squeeze[0]` are the query's
     own coordinates at the three taps. A key without word (or extension)
     regions draws no word (or extension) gamma; its field is unused. -/
