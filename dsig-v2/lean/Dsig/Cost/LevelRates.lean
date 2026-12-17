@@ -115,7 +115,6 @@ def oneSize (n : Nat) : String :=
       fmt "1/2,1/8,1/32,.." (L ((List.range k).map fun j => min 9 (1 + 2*j))),
       fmt "1/4 then 1/16" (L (2 :: List.replicate (k-1) 4))]
 
-def table (ns : List Nat) : String := "
-".intercalate (ns.map oneSize)
+def table (ns : List Nat) : String := "\n".intercalate (ns.map oneSize)
 
 end Dsig.Cost.LevelRates
