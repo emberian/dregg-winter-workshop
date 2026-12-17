@@ -1,15 +1,28 @@
-//! Native `Circle-P256` coprocessor over `C(F_{p_256})`:
+//! The prime-field sidecar prover: curve relations proved in the curve's own base field, where a
+//! field multiplication is one native operation, and tied to the binary-field prover's words.
 //!
-//! Exploits `p_256 + 1 = 2^96 * (2^160 - 2^128 + 2^96 + 1)` (`v_2(p_256 + 1) = 96`) to run:
-//! * CIOS Montgomery `F_{p_256}` and Karatsuba `F_{p_256^2} = F[i]/(i^2 + 1)` arithmetic ([`fp256`]),
-//! * Twin-coset DIF Circle-FFT & lockstep fiber folding ([`circle`], Haböck–Levit–Papini 2024/278),
-//! * Interleaved Hiding BaseFold ([`basefold`]), one-round for single signatures and multi-round
-//!   for batches, shipping [`CircleP256Profile::Everyday80`]
-//!   (default: `>= 80`-bit QROM / `>= 128`-bit classical) and [`CircleP256Profile::Standard128`]
-//!   (`128`-bit `[CDHZ25]` QROM at `t = 2^64`, 400-bit TurboSHAKE256 Merkle, refereed `[BCIKS20]`
-//!   Thm 1.5 Johnson bound),
-//! * Zero-Knowledge Layered Quad-GKR ([`quad_gkr`]) + 3-rep `GF(2^128)` `MacLink` ([`mac_link`]),
-//! * Standalone and Passkey-Linked NIST P-256 ECDSA (`e*G + r*Q - s*R = O`, [`ecdsa`]).
+//! One prover, generic over the base field ([`field::PrimeField`], [`field::Scalar`]):
+//! * a zero-knowledge layered quadratic GKR ([`quad_gkr`]) over circuits compiled to
+//!   [`template::Template`]s, either emitted by Rust (the NIST P-256 ECDSA circuit, [`ecdsa`]) or
+//!   authored and proved in Lean and loaded from `QCR1` bytes ([`qcir`], `n` copies per proof:
+//!   [`sidecar`]);
+//! * a hiding BaseFold opening of the committed input ([`basefold`]), one round for a single
+//!   signature and multi-round for batches, over a folding domain ([`domain::FoldDomain`]):
+//!   the circle group for `p_256` (`2^96` divides `p_256 + 1`, [`circle`], Haböck–Levit–Papini
+//!   2024/278) and elliptic-curve FFT trees for primes without two-adic structure ([`ecfft`],
+//!   [`fields`]: `2^255 - 19`, secp256k1's prime, BLS12-381's base field). Every layer's code is
+//!   a (generalized) Reed–Solomon code, so one schedule algebra covers both
+//!   (`lean/Dsig/Crypto/CircleP256.lean`, `EcfftSchedules.lean`);
+//! * the link to the binary side: a 3-repetition `GF(2^128)` MAC over 768 shared bits and masks
+//!   ([`mac_link`], Frigo–shelat 2024/2010, used by the passkey's P-256 half), or, when the shared
+//!   values are public, both verifiers reading the same bytes ([`ed25519::verify_batch`]).
+//!
+//! Instances: P-256 ECDSA standalone and passkey-linked ([`ecdsa`]); Ed25519 batches
+//! ([`ed25519`], `Dsig.Sidecar.Ed25519`, concluding the same `Core` predicate as the binary
+//! circuit); secp256k1 ECDSA and key recovery ([`secp256k1`], `Dsig.Sidecar.Secp256k1`).
+//! Two profiles: [`CircleP256Profile::Everyday80`] (at least 80-bit QROM, 128-bit classical) and
+//! [`CircleP256Profile::Standard128`] (128-bit QROM at `t = 2^64`, 400-bit Merkle digests,
+//! challenges in the quadratic extension).
 
 #![deny(warnings)]
 
