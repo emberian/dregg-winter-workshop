@@ -63,6 +63,23 @@ theorem journal_sound (h : List Word → List Word) (s x t : List Word)
 
 #assert_std_axioms journal_sound
 
+open PanZk.Zkvm.CycleLanes (Lanes Block rollingFrom step_iff) in
+/-- **A step of the registered journal appends `copies` requests.** The Step
+    statement of `journalStep` with `journalPort` over `copies` lanes, the
+    registration `tests/cycle_journal.rs` proves with, relates frames `g`
+    and `f` only if `copies` consecutive appends lead from `g.state` to
+    `f.state`, each request rolled into the digest. -/
+theorem journal_step (h : List Word → List Word) (H : Compress) (copies : Nat)
+    (pos : 0 < copies) (g f : Frame)
+    (step : Lanes.Step h ⟨journalStep, journalPorts, [journalPort], copies⟩ H g f) :
+    ∃ es : List Entry, es.length = copies ∧ Executed (Appended h) g.state es f.state ∧
+      rollingFrom H g.digest es = f.digest := by
+  obtain ⟨es, len, run, dig, _⟩ :=
+    (step_iff h ⟨journalStep, journalPorts, [journalPort], copies⟩ H rfl pos g f).1 step
+  exact ⟨es, len, run.mono fun s x t rel => journal_sound h s x t rel, dig⟩
+
+#assert_std_axioms journal_step
+
 /-- The port as Rust reads it: twelve little-endian 32-bit word indices,
     inputs then outputs. -/
 def encodePort (p : HashPort) : ByteArray :=
