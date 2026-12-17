@@ -556,7 +556,7 @@ theorem zlIndMerkleFoldSrc_eval_sound
         BitVec.getLsbD_and, BitVec.getLsbD_allOnes, BitVec.getLsbD_zero]
       rcases he9 with ⟨hA, hB⟩
       rw [hA, hB]
-      exact he7
+      exact ⟨_, he7, rfl, rfl, rfl, rfl⟩
     · intro hdz
       sop_fire; sop_simp_all [hdz]
       refine ⟨?_, ?_⟩
@@ -589,7 +589,7 @@ theorem zlIndMerkleFoldSrc_eval_sound
       refine ⟨v106, ?_, ?_⟩
       · rcases he19 with ⟨hA, hB⟩
         rw [hA, hB]
-        exact he17
+        exact ⟨_, he17, rfl, rfl, rfl, rfl⟩
       · intro hge
         have hNotLt : ¬ ((a0.toNat >>> 8 &&& 255) < (a0.toNat >>> 16 &&& 255)) := by
           simpa [BitVec.toNat_and, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat] using hge
@@ -597,7 +597,9 @@ theorem zlIndMerkleFoldSrc_eval_sound
         refine ⟨v100, ?_⟩
         rcases he15 hgeN with ⟨hA, hB⟩
         rw [hA, hB]
-        simpa [hNotLt] using he13 hgeN
+        have hS := he13 hgeN
+        simp [hNotLt] at hS
+        exact ⟨_, hS, rfl, rfl, rfl, rfl⟩
     · intro hge
       have hNotLt : ¬ ((a0.toNat >>> 8 &&& 255) < (a0.toNat >>> 24 &&& 255)) := by
         simpa [BitVec.toNat_and, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat] using hge
@@ -985,7 +987,7 @@ theorem zlCustomIndRootSrc_eval_sound
             · simp [h1', h2, h3a] at hExp
     · rcases hf17 with ⟨h0, h1, h2, h3⟩
       rw [h0, h1, h2, h3] at hf16
-      exact hf16
+      exact ⟨_, hf16, rfl, rfl, rfl, rfl⟩
 
 /-- **In-Circuit Negative Tooth (`tooth_r23_low_indId_or_bad_recId_traps`):**
 At top-level entry (`modeArg = 0#64`), `R_23: zlCustomIndRootSrc` provably traps whenever
