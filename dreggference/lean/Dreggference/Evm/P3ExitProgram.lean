@@ -720,8 +720,14 @@ weights' extension as the regular rounds' closed forms
 kernel for the dummy ports (`P3ExitDummy.exit_close_kernel`), two registers of
 the ordinary tape (`P3ExitSound.exit_close_values`) and the masks' closed
 form (`P3MaskClosed.exitMaskMatrix_closed`), with no hypothesis about the
-concrete graph. That the evaluators compute these closed forms and run the two
-tapes is not proved here. -/
+concrete graph. The deployed evaluators compute them: the regular evaluator
+returns the regular rounds' closed forms plus the kernel's two registers
+(`P3ExitRegularRun.exit_frame`), the ordinary evaluator the ordinary tape's
+(`P3OrdinaryEvm.exitp_frame`), and the words the AIR contract combines from the
+two are the constant and the weights' extension minus the masks' closed form
+(`P3PaymentClosing.exit_closing`). Not proved: that the AIR contract's mask
+word is the masks' closed form, the Rust evaluators, and the rest of the
+verifier. -/
 theorem sound (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup) (basis : Nat → R)
     {pub : List (BitVec 64)} (hp : pub.length = 44) (w : Nat → BitVec 64)
     (z : Nat → R) (hz : logical z = bits w) (A : Strategy R) (O : Opening R)

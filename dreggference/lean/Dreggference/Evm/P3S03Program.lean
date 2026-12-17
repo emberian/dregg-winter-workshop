@@ -820,9 +820,13 @@ in the constant and the weights' extension. The other shares are in closed
 form: `P3S03Rounds.close_closed` states the constant and the weights'
 extension as the round gates' closed forms (`roundConst_closed`,
 `roundMatrix_closed`), the ordinary tape's two registers and the masks'
-closed form (`P3MaskClosed.maskMatrix_closed`). That the EVM and Rust
-evaluators compute the round gates' and the masks' closed forms, and the rest
-of the verifier, are not proved. -/
+closed form (`P3MaskClosed.maskMatrix_closed`). The deployed round evaluator
+returns the round gates' closed forms (`P3RegularS03Run.regular_frame`), so the
+words the AIR contract combines from the two evaluators are the constant and the
+weights' extension minus the masks' closed form
+(`P3PaymentClosing.s03_closing`). Not proved: that the AIR contract's mask word
+is the masks' closed form (`P3MaskClosed.maskClosed_contract` states the form
+it evaluates), the Rust evaluators, and the rest of the verifier. -/
 theorem sound (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup) (basis : Nat → R)
     {pub : List (BitVec 64)} (hp : pub.length = 44) (w : Nat → BitVec 64)
     (z : Nat → R) (hz : logical z = bits w) (A : Strategy R) (O : Opening R)
