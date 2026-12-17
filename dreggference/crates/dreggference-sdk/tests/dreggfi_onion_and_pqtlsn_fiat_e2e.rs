@@ -212,10 +212,8 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
             max_timestamp: notarized_at + 300,
         },
     };
-    let pin_digest50 = sem_bus_pin.digest();
-    let mut linked_ctx32 = [0u8; 32];
-    linked_ctx32.copy_from_slice(&pin_digest50[..32]);
-
+    // The order links no `PQMMRA02` proof (no verifying key proves a pqtlsn fact on chain): the
+    // fiat condition is the CoReceipt's `PqTlsnFact` pin below, which names the order by its id.
     let (maker_fill_secret, maker_nonce) = maker.derive_unlinkable_order_secrets(1).unwrap();
     let maker_terms = ShieldedCoReceiptTerms {
         sell_mint: usdc_asset,
@@ -230,7 +228,7 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
         receive_precommit: maker.owner_root(),
         owner_root: maker.owner_root(),
         predicate_vk_digest: [0u8; 32],
-        linked_context_digest: linked_ctx32,
+        linked_context_digest: [0u8; 32],
         nonce: maker_nonce,
     };
     let (maker_sub, maker_change) = maker
