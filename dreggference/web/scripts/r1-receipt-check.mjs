@@ -12,7 +12,7 @@ const [file, pin] = args;
 assert(file && args.length <= 2 && (pin === undefined || /^[0-9a-f]{64}$/.test(pin)),
   "expected RECEIPT.json [ISSUER_HEX] [--retained]");
 
-// Run the same verifier as Compute and Activity without loading a web build.
+// Run the same verifier as Inference and the receipt reader without loading a web build.
 const { outputFiles } = await build({
   entryPoints: [fileURLToPath(new URL("../src/flows/native-r1-receipt.ts", import.meta.url))],
   platform: "browser", bundle: true, write: false, format: "esm",

@@ -1,5 +1,7 @@
-// Pack the checked-in records, the tab program and local WASM verifiers.
-// No wallet state, session data, server credentials or remote connections.
+// Pack the offline edition: the recorded runs, the receipt reader, the
+// Inference reference terms and the local WASM verifiers in one HTML file.
+// No wallet state, session data, server credentials or remote connections;
+// everything else links to the hosted site.
 import { createHash } from "node:crypto";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
@@ -104,7 +106,7 @@ const content = `<!doctype html>
   <meta name="referrer" content="no-referrer">
   <meta name="theme-color" content="#f6f6f2">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:; connect-src data:; worker-src blob:; base-uri 'none'; form-action 'none'">
-  <title>Workshop · DreggFi</title>
+  <title>Recorded runs and local tools · DreggFi</title>
   <link rel="icon" href="${icon}">
   <script>${read("public/appearance.js")}</script>
   <style>${styles}</style>
@@ -114,8 +116,8 @@ const content = `<!doctype html>
     <a class="df-brand" href="#protocol"><img src="${icon}" width="30" height="30" alt="">DreggFi</a>
     <nav class="df-nav" aria-label="Main">
       <a href="#protocol">Recorded runs</a>
-      <a href="#buy">Compute</a>
-      <a href="#verify">Verify</a>
+      <a href="#buy">Inference</a>
+      <a href="#verify">Receipt</a>
       <a href="#network">Deployment</a>
     </nav>
     <div class="df-end">${appearance}Offline edition</div>
@@ -128,9 +130,9 @@ const content = `<!doctype html>
   </main>
   <footer class="df-footer">
     <span>DreggFi · Recorded runs and local tools</span>
-    <nav><a href="https://fi-demo.dregg.pro/#home" target="_blank" rel="noopener">Live demo ↗</a>
+    <nav><a href="https://fi-demo.dregg.pro/#desk" target="_blank" rel="noopener">Live demo ↗</a>
     <a href="https://fi-demo.dregg.pro/#wallet" target="_blank" rel="noopener">Wallet ↗</a>
-    <a href="https://fi-demo.dregg.pro/#lab" target="_blank" rel="noopener">Workshop ↗</a></nav>
+    <a href="https://fi-demo.dregg.pro/#proofs" target="_blank" rel="noopener">Proofs ↗</a></nav>
   </footer>
   <script>${entry}window.DREGG_FILES=${JSON.stringify(archive)};${outputFiles[0].text}</script>
 </body>
