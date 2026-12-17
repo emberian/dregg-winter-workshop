@@ -157,7 +157,8 @@ theorem nodup_eraseDups {α : Type} [BEq α] [LawfulBEq α] : ∀ l : List α, l
 termination_by l => l.length
 
 /-- `total_by_keys` with the distinct keys in order of first appearance. -/
-theorem total_by_eraseDups {α κ : Type} [DecidableEq κ] (key : α → κ) (f : α → R) (l : List α) :
+theorem total_by_eraseDups {α κ : Type} [BEq κ] [LawfulBEq κ] [DecidableEq κ] (key : α → κ) (f : α → R)
+    (l : List α) :
     total (l.map f) =
       total ((l.map key).eraseDups.map fun k => total ((l.filter fun a => key a = k).map f)) :=
   total_by_keys key f _ (nodup_eraseDups _) l fun _ ha =>
