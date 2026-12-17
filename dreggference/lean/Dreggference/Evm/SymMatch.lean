@@ -123,6 +123,21 @@ theorem readRange_bytes {env : Env} {mem : List (Nat × Expr)} {off len : Nat} {
     exact readWords_bytes mem _ off ws h
   · cases h
 
+theorem readSpan_bytes {env : Env} {mem : List (Nat × Expr)} {off len : Nat} {ws : Data}
+    (h : readSpan mem off len = some ws) :
+    (List.range len).map (fun k => memByte env mem (off + k)) = (ws.bytes env).take len := by
+  unfold readSpan at h
+  rw [← readWords_bytes mem _ off ws h, ← List.map_take, List.take_range,
+    Nat.min_eq_left (by omega)]
+
+/-- Jaune's read of a range of any length the lifter read. -/
+theorem read_of_match_span {env : Env} {σ : SymState} {m : Machine}
+    (hm : mb m.memory = memByte env σ.mem) {off len : Nat} {ws : Data}
+    (h : readSpan σ.mem off len = some ws) :
+    (m.memory.read off len).1 = (ws.bytes env).take len := by
+  rw [read_eq, hm]
+  exact readSpan_bytes h
+
 /-- Jaune's read of a range the lifter read. -/
 theorem read_of_match {env : Env} {σ : SymState} {m : Machine} (hm : mb m.memory = memByte env σ.mem)
     {off len : Nat} {ws : Data} (h : readRange σ.mem off len = some ws) :

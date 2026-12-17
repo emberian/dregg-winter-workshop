@@ -1,0 +1,144 @@
+//! A WETH9 `transfer` proved from the logic lifted out of its deployed bytecode.
+//!
+//! The circuit is `Dreggference.Evm.Weth9.transferCircuit`, emitted by `lake exe emit-evm-weth9`
+//! (`dreggference/lean/Dreggference/Evm/Weth9Emit.lean`) as `artifacts/evm/weth9_transfer.wprg`,
+//! together with the 52 public words of one transfer recorded on a local anvil node
+//! (`dreggference/fixtures/evm/weth9-transfer-anvil.json`). `Weth9Prove.transfer_proved` states
+//! what an accepted proof means: for the deployed WETH9 bytes on `transfer` call data whose call
+//! value, caller and call data words are public words 0-3, and whose token storage holds words 6
+//! and 7 at keys 4 and 5, Jaune's run either halts exceptionally or returns 1 and leaves storage
+//! with word 9 at key 8 and word 11 at key 10. The emitter checked those keys and words against
+//! the fixture's pre-state and post-state storage proofs with `Finality.Trie.lookup`.
+//!
+//! This test proves the circuit with the hiding word-bundle prover, verifies the proof, checks
+//! that a statement with a different written balance is refused, and prints proof bytes, prover
+//! and verifier time and peak RSS beside the opcode trace of the same transaction.
+
+use std::time::Instant;
+
+use panzk_zkvm::bundle::{
+    prove_word_bundle_zk, verify_word_bundle_zk, BinZkProfile, WordBundle, WordBundleSpec,
+    WordBundleStatement,
+};
+
+const WPRG: &[u8] = include_bytes!("../artifacts/evm/weth9_transfer.wprg");
+const PUB: &[u8] = include_bytes!("../artifacts/evm/weth9_transfer.pub");
+const FIXTURE: &str = include_str!("../../../fixtures/evm/weth9-transfer-anvil.json");
+
+fn pub_words() -> Vec<u64> {
+    PUB.chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")))
+        .collect()
+}
+
+/// Public 256-bit word `i` as 32 big-endian bytes.
+fn word_be(words: &[u64], i: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for limb in 0..4 {
+        out[32 - 8 * (limb + 1)..32 - 8 * limb].copy_from_slice(&words[4 * i + limb].to_be_bytes());
+    }
+    out
+}
+
+fn hex32(s: &str) -> [u8; 32] {
+    let raw = hex::decode(s.trim_start_matches("0x")).expect("hex");
+    let mut out = [0u8; 32];
+    out[32 - raw.len()..].copy_from_slice(&raw);
+    out
+}
+
+fn bundle() -> WordBundle {
+    let spec = WordBundleSpec {
+        name: "weth9_transfer".into(),
+        pub_input_words: (0..52).collect(),
+        sec_input_words: vec![],
+        pub_output_words: vec![],
+        muls: vec![],
+    };
+    WordBundle::from_wprg_bytes(spec, WPRG).expect("Lean-emitted WPRG loads")
+}
+
+#[test]
+fn weth9_transfer_public_words_are_the_recorded_transfer() {
+    let words = pub_words();
+    assert_eq!(words.len(), 52);
+    let fx: serde_json::Value = serde_json::from_str(FIXTURE).expect("fixture json");
+    // Words 0-3: call value, caller, amount, recipient word.
+    assert_eq!(word_be(&words, 0), hex32(fx["tx"]["value"].as_str().unwrap()));
+    assert_eq!(word_be(&words, 1), hex32(fx["tx"]["from"].as_str().unwrap()));
+    let input = hex::decode(fx["tx"]["input"].as_str().unwrap().trim_start_matches("0x")).unwrap();
+    assert_eq!(&input[..4], &[0xa9, 0x05, 0x9c, 0xbb]);
+    assert_eq!(word_be(&words, 2)[..], input[36..68]);
+    assert_eq!(word_be(&words, 3)[..], input[4..36]);
+    // Words 4-7: the two keys read and their values in the pre-state; 8-11: the writes.
+    let pre = fx["pre"]["storageProof"].as_array().unwrap();
+    let post = fx["post"]["storageProof"].as_array().unwrap();
+    for (j, (p, q)) in pre.iter().zip(post).enumerate() {
+        let key = hex32(p["key"].as_str().unwrap());
+        assert_eq!(word_be(&words, 4 + j), key);
+        assert_eq!(word_be(&words, 6 + j), hex32(p["value"].as_str().unwrap()));
+        assert_eq!(word_be(&words, 8 + 2 * j), key);
+        assert_eq!(word_be(&words, 9 + 2 * j), hex32(q["value"].as_str().unwrap()));
+    }
+    assert_eq!(word_be(&words, 12), {
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        one
+    });
+}
+
+#[test]
+fn weth9_transfer_proves_and_verifies() {
+    let rss_before = dreggference_node::dsketch::peak_rss_bytes();
+    let bundle = bundle();
+    let words = pub_words();
+
+    let t = Instant::now();
+    let (wit, outputs) = bundle.evaluate(&words, &[]).expect("the recorded transfer satisfies the circuit");
+    let witness_time = t.elapsed();
+    let stmt = WordBundleStatement { pub_inputs: words.clone(), pub_outputs: outputs };
+
+    let t = Instant::now();
+    let proof = prove_word_bundle_zk(&bundle, &stmt, &wit, BinZkProfile::Everyday80, [0x57; 32])
+        .expect("prove");
+    let prove_time = t.elapsed();
+
+    let t = Instant::now();
+    verify_word_bundle_zk(&bundle, &stmt, BinZkProfile::Everyday80, &proof).expect("verify");
+    let verify_time = t.elapsed();
+    let rss = dreggference_node::dsketch::peak_rss_bytes();
+
+    // A statement with a different balance written to the recipient is refused, by the
+    // verifier for this proof and by the circuit for any witness.
+    let mut other = words.clone();
+    other[4 * 11] ^= 1;
+    let other_stmt = WordBundleStatement { pub_inputs: other.clone(), pub_outputs: vec![] };
+    assert!(verify_word_bundle_zk(&bundle, &other_stmt, BinZkProfile::Everyday80, &proof).is_err());
+    assert!(bundle.evaluate(&other, &[]).is_err());
+
+    let fx: serde_json::Value = serde_json::from_str(FIXTURE).expect("fixture json");
+    let (bytes, parts) = proof.byte_len();
+    eprintln!(
+        "EVM_WETH9_TRANSFER | circuit {} words {} rows {} public words | proof {} B (opening {}, word {}, wiring {}) | witness {:.1} ms | prove {:.1} ms | verify {:.1} ms | peak RSS {:.0} MiB (before {:.0} MiB)",
+        bundle.system.word_count,
+        bundle.system.num_rows(),
+        words.len(),
+        bytes,
+        parts[0],
+        parts[1],
+        parts[3],
+        witness_time.as_secs_f64() * 1e3,
+        prove_time.as_secs_f64() * 1e3,
+        verify_time.as_secs_f64() * 1e3,
+        rss as f64 / 1048576.0,
+        rss_before as f64 / 1048576.0,
+    );
+    eprintln!(
+        "EVM_WETH9_TRANSFER_TRACE | same transaction executed: {} opcodes, {} KECCAK256, {} gas | pre storage root {} | post storage root {}",
+        fx["trace"]["opcodes"],
+        fx["trace"]["keccak256"],
+        fx["trace"]["gas"],
+        fx["pre"]["storageHash"].as_str().unwrap(),
+        fx["post"]["storageHash"].as_str().unwrap(),
+    );
+}

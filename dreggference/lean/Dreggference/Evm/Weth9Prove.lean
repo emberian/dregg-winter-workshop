@@ -17,7 +17,7 @@ set_option autoImplicit false
 
 /-- The outputs of a branch-free path: each write's key and value, then the returned words. -/
 def outsOf (t : Tree) : List Expr :=
-  (t.writes.flatMap fun (k, v) => [k, v]) ++ ((t.retData.map Data.toList).getD [])
+  (t.writes.flatMap fun (k, v) => [k, v]) ++ ((t.retData.map (·.1.toList)).getD [])
 
 def specOf (cs : List (Expr × Bool)) (t : Tree) : PathSpec :=
   let outs := outsOf t
@@ -51,12 +51,13 @@ set_option maxRecDepth 100000 in
 theorem transferSpec_shape : transferSpec.plan.loads.length = 2 ∧ transferSpec.conds = transferPath.1 ∧
     transferSpec.outs = (transferPath.2.writes.flatMap fun (k, v) => [k, v]) ++ [.lit 1] ∧
     transferPath.2.retData.isSome = true ∧ transferPath.2.writes.length = 2 ∧
-    ((transferPath.2.retData).map (·.bytes ⟨default, default⟩)).getD [] = (Nat.toU256 1).toBytes := by
+    transferPath.2.retData = some (.cons (.lit 1) .nil, 32) := by
   decide +kernel
 
 theorem retBytes (env : Env) :
-    ((transferPath.2.retData).map (·.bytes env)).getD [] = (Nat.toU256 1).toBytes := by
-  have h : transferPath.2.retData = some (.cons (.lit 1) .nil) := by decide +kernel
+    ((transferPath.2.retData).map fun (d, n) => (d.bytes env).take n).getD [] =
+      (Nat.toU256 1).toBytes := by
+  have h : transferPath.2.retData = some (.cons (.lit 1) .nil, 32) := by decide +kernel
   rw [h]
   rfl
 

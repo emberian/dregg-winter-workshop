@@ -105,12 +105,12 @@ theorem walk_run (env : Env) : ∀ (t : Tree) (ds : List Bool) (cs : List (Expr 
       rw [if_pos h0]
       exact ihz ds cs' t'' hw hrest e
     | [], h => simp [Tree.walk] at h
-  | ret d =>
+  | ret d n =>
     intro ds cs t' h _ e
     cases ds with
     | nil => simp only [Tree.walk, Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨_, rfl⟩ := h; rfl
     | cons _ _ => simp [Tree.walk] at h
-  | revert d =>
+  | revert d n =>
     intro ds cs t' h _ e
     cases ds with
     | nil => simp only [Tree.walk, Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨_, rfl⟩ := h; rfl
@@ -135,9 +135,9 @@ def Tree.writes : Tree → List (Expr × Expr)
   | _ => []
 
 /-- The data a tree returns. -/
-def Tree.retData : Tree → Option Data
+def Tree.retData : Tree → Option (Data × Nat)
   | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k => k.retData
-  | .ret d => some d
+  | .ret d n => some (d, n)
   | _ => none
 
 /-- Storage updated by writes, keys and values read in `env`. -/
@@ -237,7 +237,7 @@ theorem walk_noBranch : ∀ (t : Tree) (ds : List Bool) (cs : List (Expr × Bool
       simp only [Prod.mk.injEq] at he <;> obtain ⟨rfl, rfl⟩ := he
       · exact ihz ds cs' t'' hw
       · exact ihnz ds cs' t'' hw
-  | ret _ | revert _ | stop | invalid =>
+  | ret _ _ | revert _ _ | stop | invalid =>
     intro ds cs t' h
     cases ds with
     | nil => simp only [Tree.walk, Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨_, rfl⟩ := h; rfl
@@ -248,7 +248,7 @@ to the storage it started with, and it returned the leaf's data. -/
 theorem finished_linear (env : Env) : ∀ (t : Tree), t.noBranch = true →
     ∀ (e : Frame.State) (out : Bytes) (e' : Frame.State), t.run env e = .finished out e' →
       storeOf env.ctx e' = applyWrites env t.writes (storeOf env.ctx e) ∧
-      out = ((t.retData).map (·.bytes env)).getD [] := by
+      out = ((t.retData).map fun (d, n) => (d.bytes env).take n).getD [] := by
   intro t
   induction t with
   | charge n k ih =>
@@ -285,12 +285,12 @@ theorem finished_linear (env : Env) : ∀ (t : Tree), t.noBranch = true →
     · have := ih hb _ _ _ h
       rwa [storeOf_addLog] at this
   | branch _ _ _ _ _ => intro hb; cases hb
-  | ret d =>
+  | ret d n =>
     intro _ e out e' h
     simp only [Tree.run, Res.finished.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
     exact ⟨rfl, rfl⟩
-  | revert d => intro _ e out e' h; cases h
+  | revert d n => intro _ e out e' h; cases h
   | stop =>
     intro _ e out e' h
     simp only [Tree.run, Res.finished.injEq] at h

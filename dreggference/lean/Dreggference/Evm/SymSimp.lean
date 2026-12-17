@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.SymWord
+import Dreggference.Evm.SymSteps
 
 /-!
 # Transformations of a lifted tree, each with its equivalence
@@ -213,8 +214,8 @@ def Tree.simp : Tree → Tree
     match c.simp with
     | .lit n => if n % W = 0 then z.simp else nz.simp
     | c' => .branch c' nz.simp z.simp
-  | .ret d => .ret d.simp
-  | .revert d => .revert d.simp
+  | .ret d n => .ret d.simp n
+  | .revert d n => .revert d.simp n
   | .stop => .stop
   | .invalid => .invalid
 
@@ -278,15 +279,15 @@ theorem run_charged (env : Env) : ∀ (n : Nat) (t : Tree) (e : Frame.State),
       rw [run_charge, if_pos (Nat.zero_le _), Nat.sub_zero]
       rfl
     | succ n => rfl
-  | ret d =>
+  | ret d m =>
     intro e
     cases n with
-    | zero => show (Tree.ret d).run env e = _; rw [run_charge, if_pos (Nat.zero_le _)]; rfl
+    | zero => show (Tree.ret d m).run env e = _; rw [run_charge, if_pos (Nat.zero_le _)]; rfl
     | succ n => rfl
-  | revert d =>
+  | revert d m =>
     intro e
     cases n with
-    | zero => show (Tree.revert d).run env e = _; rw [run_charge, if_pos (Nat.zero_le _)]; rfl
+    | zero => show (Tree.revert d m).run env e = _; rw [run_charge, if_pos (Nat.zero_le _)]; rfl
     | succ n => rfl
   | stop =>
     intro e
@@ -359,8 +360,8 @@ theorem Tree.run_simp (env : Env) : ∀ (t : Tree) (e : Frame.State), t.simp.run
     · show (if c.simp.eval env = 0 then z.simp.run env e else nz.simp.run env e) =
         (if c.eval env = 0 then z.run env e else nz.run env e)
       rw [hc, ihz, ihnz]
-  | ret d => intro e; show Res.finished (d.simp.bytes env) e = _; rw [Data.bytes_simp]; rfl
-  | revert d => intro e; show Res.reverted (d.simp.bytes env) e = _; rw [Data.bytes_simp]; rfl
+  | ret d n => intro e; show Res.finished ((d.simp.bytes env).take n) e = _; rw [Data.bytes_simp]; rfl
+  | revert d n => intro e; show Res.reverted ((d.simp.bytes env).take n) e = _; rw [Data.bytes_simp]; rfl
   | stop => intro e; rfl
   | invalid => intro e; rfl
 
