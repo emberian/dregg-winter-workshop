@@ -134,7 +134,7 @@ comparison above was disabled throughout the proof run.
 ## Reproduction
 
 Use the workshop's shared build locks. The trial needs the native
-[emitter](../../panzk/lean/PanZk/Zkvm/FpPcsEmit.sh) and the
+emitter (`lake build panzk-fp-pcs-emit` in `panzk/lean`) and the
 [opening harness](../../panzk/crates/panzk-zkvm/src/fp_pcs.rs).
 The default planner is unchanged. The fixed public ceilings apply only
 in a test build with the explicit caps flag.
@@ -142,9 +142,9 @@ in a test build with the explicit caps flag.
 ```sh
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
 D=$(mktemp -d /tmp/fp-shape.XXXXXXXX)
-panzk/lean/PanZk/Zkvm/FpPcsEmit.sh "$D"
-"$D/emit-fp-pcs" "$D" 25 187
-"$D/emit-fp-pcs" "$D" 30 186
+(cd panzk/lean && lake build panzk-fp-pcs-emit)
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit "$D" 25 187
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit "$D" 30 186
 P=target/debug/examples/profile_recursive_shape
 "$P" "$D/q30.sembook" - envelope - - -
 

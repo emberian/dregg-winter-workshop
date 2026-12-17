@@ -130,12 +130,12 @@ uses the stronger recursive budget. Both operate on local test inputs.
 ```sh
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
 D=$(mktemp -d)
-panzk/lean/PanZk/Zkvm/FpPcsEmit.sh "$D"
+(cd panzk/lean && lake build panzk-fp-pcs-emit)
 cargo test --locked -j2 -p panzk-zkvm --lib --no-run
 # Set TEST_BINARY to the "unittests src/lib.rs" executable printed by Cargo.
 # Write each of the two "grammars" in tests/sem_payment/registration.json to
 # its own file, one entry per line, then emit the registry:
-"$D/emit-fp-pcs" --positional --journal "$D/registry" "$D/grammar0,$D/grammar1" 29/188
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --positional --journal "$D/registry" "$D/grammar0,$D/grammar1" 29/188
 shasum -a 256 "$D"/registry/* panzk/crates/panzk-zkvm/tests/sem_payment/payment.sembook
 "$TEST_BINARY" --exact lair::tests::journal::payment_fork_and_resume --nocapture --test-threads=1
 DWW_FP_PCS_INLINE="$D/registry" "$TEST_BINARY" --ignored --exact \

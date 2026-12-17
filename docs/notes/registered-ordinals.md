@@ -57,12 +57,8 @@ for n in 1 2 3 4; do
   mkdir "$O/$n"
   DWW_REGISTER=1 test_schedule "$n" "$n" || exit 1
 done
-overlay=$(find "$D" -type d -name 'build.*' | head -1)
-(cd panzk/lean && lake env sh -c 'LEAN_PATH="$1:$LEAN_PATH" lean -j2 --run \
-  PanZk/Zkvm/RegisteredOrdinals.lean "$2/1" "$2/2" "$2/3" "$2/4"' sh "$overlay" "$O")
+(cd panzk/lean && lake build panzk-registered-ordinals-emit)
+panzk/lean/.lake/build/bin/panzk-registered-ordinals-emit "$O/1" "$O/2" "$O/3" "$O/4"
 for n in 1 2 3 4; do test_schedule "$n" "$n" || exit 1; done
 DWW_OTHER_SCHEDULE=1 test_schedule 4 3
 ```
-
-If the book directory only contains emitted plans, set overlay to the
-corresponding private build directory from FpPcsEmit.sh.

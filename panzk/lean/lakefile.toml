@@ -26,6 +26,12 @@ root = "PancakeTooth"
 name = "panzk-zkvm-emit"
 root = "ZkvmEmit"
 
+# The SemVM state books panzk-zkvm embeds (tab_turn.semstate, tab_batch.semstate) and
+# state_book_digests.txt: `lake exe panzk-semstate-emit <panzk-zkvm/artifacts/sem_vm>`.
+[[lean_exe]]
+name = "panzk-semstate-emit"
+root = "SemStateEmit"
+
 [[lean_exe]]
 name = "panzk-xorand-emit"
 root = "XorAndEmit"
@@ -70,7 +76,8 @@ rev = "296709103ac728834a562b2f72ebd53415d8da29"
 subDir = "lean"
 
 # The SemVM payment fixture (panzk-zkvm/tests/sem_payment): the book whose encoding is
-# payment.sembook (`lake exe payment-book-emit` writes it) and its checkpoint arithmetic.
+# payment.sembook (`lake exe payment-book-emit ../crates/panzk-zkvm/tests/sem_payment/payment.sembook`
+# writes it) and its checkpoint arithmetic.
 [[lean_lib]]
 name = "SemPayment"
 srcDir = "../crates/panzk-zkvm/tests/sem_payment"
@@ -143,3 +150,76 @@ root = "PanZk.Zkvm.CycleSegmentEmit"
 [[lean_exe]]
 name = "capfold-emit"
 root = "CapFoldEmit"
+
+# Circuits and books whose modules define an emitter but no executable of their own (onion stamp,
+# prefix spine, uniform blind VC, Pool5 POI and JoinSplit SLBCs, the Futamura upgrade policy,
+# rv64im, pancake cap ring, defeasible policy, u64 roundtrip, the zkTLS HKDF and JSON gadgets):
+# `lake exe panzk-artifact-emit` lists the subcommands.
+[[lean_exe]]
+name = "panzk-artifact-emit"
+root = "ArtifactEmit"
+
+# The zkTLS HTTP/1.1 header-value byte gadget: `lake exe panzk-http-header-emit ../crates/panzk-zktls/artifacts`.
+[[lean_exe]]
+name = "panzk-http-header-emit"
+root = "PanZk.ZkTls.HttpHeaderValueEmit"
+
+# tab_step.ports, after checking tab_step.wprog in the same directory is tabStepWprg:
+# `lake exe panzk-cycle-tab-emit ../crates/panzk-zkvm/artifacts`.
+[[lean_exe]]
+name = "panzk-cycle-tab-emit"
+root = "PanZk.Zkvm.CycleTabEmit"
+
+# The bound opening books (PanZk.Zkvm.FpPcs); the registered q22 parallel book is
+# `lake exe panzk-fp-pcs-emit --positional --parallel DIR 22 148 grammar0.txt,grammar3.txt source.txt`.
+[[lean_exe]]
+name = "panzk-fp-pcs-emit"
+root = "PanZk.Zkvm.FpPcs"
+
+# The registered predecessor ordinal books (check.sembook beside each schedule):
+# `lake exe panzk-registered-ordinals-emit DIR...` (docs/notes/registered-ordinals.md).
+[[lean_exe]]
+name = "panzk-registered-ordinals-emit"
+root = "PanZk.Zkvm.RegisteredOrdinals"
+
+# fp_bank_entry_product.sembook: `lake exe panzk-fp-bank-product-emit ../crates/panzk-zkvm/artifacts/sem_vm`.
+[[lean_exe]]
+name = "panzk-fp-bank-product-emit"
+root = "PanZk.Zkvm.FpBankProduct"
+
+# fp_ragged.sembook: `lake exe panzk-fp-ragged-emit ../crates/panzk-zkvm/artifacts/sem_vm/fp_ragged.sembook`.
+[[lean_exe]]
+name = "panzk-fp-ragged-emit"
+root = "PanZk.Zkvm.FpRagged"
+
+# The recursive-counter, journal, payment and transition circuits of dsig-sheetpan/descriptors:
+# `lake exe <name> ../../dsig-v2/crates/dsig-sheetpan/descriptors`.
+[[lean_exe]]
+name = "cycle-count-emit"
+root = "PanZk.Zkvm.CycleCountEmit"
+
+[[lean_exe]]
+name = "cycle-journal-emit"
+root = "PanZk.Zkvm.CycleJournalEmit"
+
+[[lean_exe]]
+name = "cycle-payment-emit"
+root = "PanZk.Zkvm.CyclePaymentEmit"
+
+[[lean_exe]]
+name = "transition-examples-emit"
+root = "PanZk.Zkvm.TransitionExamples"
+
+[[lean_exe]]
+name = "transition-permutation-emit"
+root = "PanZk.Zkvm.TransitionPermutation"
+
+# The lean4export (0.1.4) text of the zkLean benchmark theorems and their Init cone
+# (benchmarks/zklean_reproducible): `lake exe zklean-bench-export
+# ../benchmarks/zklean_reproducible/BenchTheorems.lean OUT.export TARGET...`. The export follows
+# the toolchain's Init.
+[[lean_exe]]
+name = "zklean-bench-export"
+srcDir = "../benchmarks/zklean_reproducible"
+root = "ExportLean4"
+supportInterpreter = true

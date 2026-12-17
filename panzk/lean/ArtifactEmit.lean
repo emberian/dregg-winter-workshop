@@ -1,0 +1,75 @@
+import PanZk.Authmesh.OnionStampSlabEmit
+import PanZk.Authmesh.UniformBlindVcSlabEmit
+import PanZk.Bushel.PrefixSpineSlabEmit
+import PanZk.Bushel.DefeasibleReasonsAndIntention
+import PanZk.Pool.Pool5JoinSplitAndPoiSlabEmit
+import PanZk.ZkLean.ProofCompiler
+import PanZk.ZkLean.U64RoundtripFutamura
+import PanZk.Zkvm.Rv64ImGptMmap
+import PanZk.Zkvm.PancakeSemVmWeld
+import PanZk.ZkTls.HkdfSha256Emit
+import PanZk.ZkTls.JsonStringByteEmit
+
+/-! `panzk-artifact-emit`: the circuits and books whose modules define an emitter but no
+executable of their own. Each subcommand writes the bytes its consumer embeds.
+
+* `onion-stamp OUT.slbc`: `PanZk.Authmesh.OnionStamp.onionStampSlbc`
+  (`onion/crates/dregg-onion/descriptors/onion_stamp_d16.slbc`).
+* `prefix-spine OUT.slbc`: `PanZk.Bushel.PrefixSpine.prefixSpineSlbc`
+  (`panzk-zkvm/descriptors/prefix_spine_d4.slbc`).
+* `uniform-blind-vc C R H OUT.slbc`: `PanZk.Authmesh.UniformBlindVc.uniformBlindVcSlbc C R H`
+  (`panzk-zkvm/descriptors/uniform_blind_vc_c5_r5_h2.slbc` for `5 5 2`).
+* `pool5-poi D OUT.slbc`: `Pool5JoinSplitAndPoi.pool5AssociationProofSlbc D`
+  (`panzk-zkvm/descriptors/pool5_poi_d{2,6,12}.slbc`).
+* `pool5-joinsplit D OUT.slbc`: `Pool5JoinSplitAndPoi.pool5JoinSplitSlbc D`
+  (`panzk-zkvm/descriptors/pool5_joinsplit_d2.slbc` for `2`).
+* `futamura-upgrade-policy OUT.sembook`: `PanZk.ZkLean.ProofCompiler.upgradePolicySemBook`
+  (`panzk-zkvm/artifacts/zolean/futamura_upgrade_policy.sembook`).
+* `rv64im OUT.sembook`: `PanZk.Zkvm.Rv64ImGptMmap.rv64ImGptBook`
+  (`panzk-zkvm/artifacts/rv64im/rv64im_gpt_mmap.sembook`).
+* `pancake-cap-ring OUT.sembook`: `PanZk.Zkvm.PancakeSemVmWeld.pancakeCapRingBook`
+  (`panzk-zkvm/artifacts/sem_vm/pancake_cap_ring.sembook`).
+* `defeasible-policy OUT.sembook`: `DefeasibleReasonsAndIntention.defeasiblePolicyBook`
+  (`panzk-zkvm/artifacts/sem_vm/defeasible_policy.sembook`).
+* `u64-roundtrip OUT_DIR`: `u64_roundtrip_forall_symbolic.{sembook,wprog}` and the book's digest
+  line (`PanZk.ZkLean.U64RoundtripFutamura`, `benchmarks/zklean_reproducible`).
+* `zktls-hkdf OUT_DIR`: `sha256_compress.wprog` and `xor3.wprog`
+  (`PanZk.ZkTls.HkdfSha256Emit`, `panzk-zktls/artifacts`).
+* `zktls-json-string OUT_DIR`: `json_string_byte.wprog` (`PanZk.ZkTls.JsonStringByteEmit`). -/
+
+open PanZk.Pool.Pool5JoinSplitAndPoi
+
+def usage : String :=
+  "usage: panzk-artifact-emit onion-stamp OUT | prefix-spine OUT | uniform-blind-vc C R H OUT | " ++
+  "pool5-poi D OUT | pool5-joinsplit D OUT | futamura-upgrade-policy OUT | rv64im OUT | " ++
+  "pancake-cap-ring OUT | defeasible-policy OUT | u64-roundtrip DIR | zktls-hkdf DIR | " ++
+  "zktls-json-string DIR"
+
+def natArg (s : String) : IO Nat :=
+  match s.toNat? with
+  | some n => pure n
+  | none => throw (IO.userError s!"expected a natural number, got '{s}'")
+
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | ["onion-stamp", out] => PanZk.Authmesh.OnionStamp.emitMain [out]
+  | ["prefix-spine", out] => PanZk.Bushel.PrefixSpine.emitMain [out]
+  | ["uniform-blind-vc", c, r, h, out] =>
+    PanZk.Authmesh.UniformBlindVc.emitUniformBlindVcSlbc (← natArg c) (← natArg r) (← natArg h) out
+    return 0
+  | ["pool5-poi", d, out] => emitPool5AssociationProofSlbc (← natArg d) out; return 0
+  | ["pool5-joinsplit", d, out] => emitPool5JoinSplitSlbc (← natArg d) out; return 0
+  | ["futamura-upgrade-policy", out] =>
+    let bytes := PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook PanZk.ZkLean.ProofCompiler.upgradePolicySemBook
+    IO.FS.writeBinFile out bytes
+    IO.println s!"futamura_upgrade_policy.sembook bytes={bytes.size}"
+    return 0
+  | ["rv64im", out] => PanZk.Zkvm.Rv64ImGptMmap.emitRv64ImGptSemBook out; return 0
+  | ["pancake-cap-ring", out] => PanZk.Zkvm.PancakeSemVmWeld.emitPancakeCapRingSemBook out; return 0
+  | ["defeasible-policy", out] =>
+    PanZk.Bushel.DefeasibleReasonsAndIntention.emitDefeasiblePolicySemBook out
+    return 0
+  | ["u64-roundtrip", dir] => PanZk.ZkLean.U64RoundtripFutamura.emitU64RoundtripArtifacts dir; return 0
+  | ["zktls-hkdf", dir] => PanZk.ZkTls.HkdfSha256Emit.main [dir]
+  | ["zktls-json-string", dir] => PanZk.ZkTls.JsonStringByteEmit.main [dir]
+  | _ => IO.eprintln usage; return 2

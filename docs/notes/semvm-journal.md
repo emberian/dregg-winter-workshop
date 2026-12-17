@@ -133,7 +133,7 @@ t() { "$TEST_BINARY" --ignored --exact "fixed_point_recursion::journal::$1" --no
 # Register each item in order; the second sees the first item's head.
 DWW_OUT="$W/s1" DWW_ITEM="$W/leaves/pay1-Keccak256" t register
 DWW_OUT="$W/s2" DWW_ITEM="$W/leaves/pay2-Keccak256" DWW_PRIOR_HEAD="$W/s1/head" t register
-"$D/emit-fp-pcs" --positional --journal "$W/registry" "$W/s1/grammar,$W/s2/grammar" 29/188
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --positional --journal "$W/registry" "$W/s1/grammar,$W/s2/grammar" 29/188
 mkdir "$W/cold"; cp "$W/registry/fp_with_leaf.sembook" "$W/cold/"
 for i in 1 2; do
   item="$W/leaves/pay$i-Keccak256"

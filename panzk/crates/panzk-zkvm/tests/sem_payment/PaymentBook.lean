@@ -61,5 +61,8 @@ def paymentBook : SemBook :=
     hashKind := .keccak256
     srcs := [paymentRegion false, paymentRegion true] }
 
-def main : IO Unit :=
-  IO.FS.writeBinFile "../crates/panzk-zkvm/tests/sem_payment/payment.sembook" (encodeSemBook paymentBook)
+/-- `payment-book-emit OUT` writes the encoding of `paymentBook` to `OUT`
+(`panzk-zkvm/tests/sem_payment/payment.sembook`). -/
+def main (args : List String) : IO Unit := do
+  let [path] := args | throw (IO.userError "expected the output path")
+  IO.FS.writeBinFile path (encodeSemBook paymentBook)
