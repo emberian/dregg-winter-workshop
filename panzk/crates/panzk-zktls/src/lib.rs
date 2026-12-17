@@ -35,9 +35,7 @@ use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::Layout;
 use dsig_slab::hidden::{Coprocessor, HiddenProof};
-use dsig_slab::intmul::{
-    IntMulCo, IntMulInstance, IntMulMode, IntMulProof, clamp_poly1305_r, poly1305_steps,
-};
+use dsig_slab::intmul::{IntMulCo, IntMulProof, MulShape, clamp_poly1305_r, poly1305_steps};
 use dsig_slab::wiring::{Wiring, WiringProof};
 use dsig_slab::word_ops::{
     ShiftOp, WordAndCo, WordAndProof, WordSystem, WordSystemComposer, add32_pair_witness,
@@ -282,10 +280,15 @@ impl OracleQuote {
 
 const CHACHA_CONST_0: u64 = 0x6170_7865u64 | (0x3320_646eu64 << 32);
 const CHACHA_CONST_1: u64 = 0x7962_2d32u64 | (0x6b20_6574u64 << 32);
-const INTMUL_OFF_A: usize = 0;
-const INTMUL_OFF_B: usize = 130;
-const INTMUL_OFF_C: usize = 260;
 const MAX_GP_RETRIES: usize = 16;
+
+/// One Poly1305 multiplication `sum * r = p`, read in place from the word segment: `a` is the
+/// step's 130-bit block sum (three words, the low two bits of the third), `b` the clamped `r`
+/// (two words, `r < 2^128`), `c` the product's four words. `r` is the narrower operand because the
+/// coprocessor's mask segment has one slot per bit of `b`.
+const POLY1305_MUL: MulShape = MulShape { a_bits: 130, b_bits: 128, c_bits: 256 };
+/// Segment of the [`POLY1305_MUL`] coprocessor's mask.
+const POLY1305_MUL_MASK: &str = "poly_mulmask";
 
 /// Lean-emitted RFC 8439 ChaCha20 block-0 OTK CSR `WPRG` v1 (`PanZk.ZkTls.ChaChaPolyEmit.chacha20OtkProg`).
 pub const CHACHA20_OTK_WPROG: &[u8] = include_bytes!("../artifacts/chacha20_otk.wprog");
@@ -397,8 +400,8 @@ fn pinned_chacha_poly_gadgets() -> &'static PinnedChaChaPolyGadgets {
 /// * [`WordAndCo`]: 64-bit word-level ChaCha20 (176 rows/block) + Poly1305 `mod (2^130 - 5)`
 ///   additions, quotient reduction, canonical `< 2^130 - 5` check, and final `(acc + s) mod 2^128`
 ///   tag addition;
-/// * [`IntMulCo`] (`IntMulMode::FixedBase`): `GF(2^320)^*` 130×130-bit unsigned integer
-///   multiplication (1 `IntMul130` per 16-byte Poly1305 block, sharing one clamped `r`);
+/// * [`IntMulCo`]: `GF(2^320)^*` integer multiplication `sum * r = p` ([`POLY1305_MUL`]), one row
+///   per 16-byte Poly1305 block over the words in place, every row naming the same clamped `r`;
 /// * [`Wiring`]: pinning public `nonce`, `aad`, `ct`, `tag` and wiring ChaCha20 block-0 OTK
 ///   `(r, s)` into Poly1305 — ALL inside ONE unified hiding slab (`Uniform` `ZKU1`,
 ///   [`BinZkProfile::Everyday80`] or [`BinZkProfile::Standard128`]).
@@ -525,6 +528,10 @@ struct WordChaChaPolyLayout {
     schedule: Option<ScheduleLayout>,
     mac_data: Vec<u8>,
     poly_steps: Vec<PolyStepLayout>,
+    /// The clamped Poly1305 `r`, wired bit by bit from `otk[0..2]`.
+    poly_r: [usize; 2],
+    /// Step 0's block sum `mac_data[0..16] + 2^128`, pinned public.
+    poly_first_sum: [usize; 3],
     canon_u: [usize; 3],
     canon_uc: [usize; 2],
     tag_words: [usize; 2],
@@ -748,6 +755,10 @@ fn build_word_chacha_poly_system(
     ];
     comp.embed(&g.poly1305_finalize, &fin_map).expect("embed poly1305_finalize");
 
+    // The multiplications' operands that no gadget holds as words.
+    let poly_r = comp.alloc_words::<2>();
+    let poly_first_sum = comp.alloc_words::<3>();
+
     let sys = comp.finish().expect("composed word ChaCha20-Poly1305 system valid");
     let layout = WordChaChaPolyLayout {
         key,
@@ -760,6 +771,8 @@ fn build_word_chacha_poly_system(
         schedule,
         mac_data,
         poly_steps,
+        poly_r,
+        poly_first_sum,
         canon_u,
         canon_uc,
         tag_words,
@@ -768,10 +781,26 @@ fn build_word_chacha_poly_system(
     (sys, layout)
 }
 
+/// The record's spine layout: the word segment and the multiplication mask.
+fn word_spine_layout(word_sys: &WordSystem) -> Result<Layout, ZkTlsError> {
+    Layout::new(&[("word_aead", word_sys.segment_vars()), (POLY1305_MUL_MASK, POLY1305_MUL.mask_segment_vars())])
+        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))
+}
+
+/// One [`POLY1305_MUL`] row per Poly1305 step: `[sum, r, p]` in the word segment.
+fn poly_mul_co(spine_layout: &Layout, wlayout: &WordChaChaPolyLayout) -> Result<IntMulCo, ZkTlsError> {
+    let mut rows = Vec::with_capacity(9 * wlayout.poly_steps.len());
+    for step in &wlayout.poly_steps {
+        let sum = step.pre.as_ref().map_or(wlayout.poly_first_sum, |pre| pre.sum);
+        rows.extend(sum.iter().chain(&wlayout.poly_r).chain(&step.p).map(|&w| w as u32));
+    }
+    IntMulCo::new(spine_layout, "word_aead", POLY1305_MUL_MASK, POLY1305_MUL, rows)
+        .map_err(|e| ZkTlsError::Spine(format!("intmul: {e:?}")))
+}
+
 fn build_word_chacha_poly_wiring(
     spine_layout: &Layout,
     word_co: &WordAndCo<'_>,
-    intmul_co: &IntMulCo,
     wlayout: &WordChaChaPolyLayout,
     nonce: Option<&[u8; 12]>,
     ct: &[u8],
@@ -857,9 +886,10 @@ fn build_word_chacha_poly_wiring(
         }
     }
 
-    // 3. Wire ChaCha20 block-0 OTK `r_raw` (`otk[0..2]`) into clamped `IntMulCo` fixed base `a[0]`.
+    // 3. The clamped Poly1305 `r` (`poly_r`, the multiplications' `b`) is ChaCha20 block-0 OTK
+    //    `r_raw` (`otk[0..2]`) with the RFC 8439 clamp's bits zero.
     for j in 0..128 {
-        let dst = intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_A, j);
+        let dst = word_co.bit_position(spine_layout, wlayout.poly_r[j / 64], j % 64);
         if is_poly1305_r_bit_kept(j) {
             let src = word_co.bit_position(spine_layout, wlayout.otk[j / 64], j % 64);
             w.equal(src, dst);
@@ -867,55 +897,18 @@ fn build_word_chacha_poly_wiring(
             w.fix(dst, false);
         }
     }
-    w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_A, 128), false);
-    w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_A, 129), false);
 
-    // 4. Wire every Poly1305 step's public block words (when not aliased to `ct_words`),
-    //    `sum` (`b[k]`), and `prod` (`c[k]`) between `WordAndCo` and `IntMulCo`.
-    for (step_idx, step) in wlayout.poly_steps.iter().enumerate() {
-        if let Some(pre) = &step.pre {
-            if pre.blk_pinned {
-                w.fix_word(word_co.bit_position(spine_layout, pre.blk_words[0], 0), pre.blk[0], 64);
-                w.fix_word(word_co.bit_position(spine_layout, pre.blk_words[1], 0), pre.blk[1], 64);
-            }
-            for j in 0..64 {
-                w.equal(
-                    word_co.bit_position(spine_layout, pre.sum[0], j),
-                    intmul_co.bit_position(spine_layout, step_idx, INTMUL_OFF_B, j),
-                );
-                w.equal(
-                    word_co.bit_position(spine_layout, pre.sum[1], j),
-                    intmul_co.bit_position(spine_layout, step_idx, INTMUL_OFF_B, 64 + j),
-                );
-            }
-            for j in 0..2 {
-                w.equal(
-                    word_co.bit_position(spine_layout, pre.sum[2], j),
-                    intmul_co.bit_position(spine_layout, step_idx, INTMUL_OFF_B, 128 + j),
-                );
-            }
-        } else {
-            // Step 0 (`acc_0 = 0`): `b[0]` is directly the public first 16-byte `mac_data` block + `2^128`!
-            let b0 = u64::from_le_bytes(wlayout.mac_data[0..8].try_into().unwrap());
-            let b1 = u64::from_le_bytes(wlayout.mac_data[8..16].try_into().unwrap());
-            for j in 0..64 {
-                w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_B, j), ((b0 >> j) & 1) == 1);
-                w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_B, 64 + j), ((b1 >> j) & 1) == 1);
-            }
-            w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_B, 128), true);
-            w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_B, 129), false);
+    // 4. Every Poly1305 step's public block words (when not aliased to `ct_words`). Step 0
+    //    (`acc_0 = 0`) multiplies the public first 16-byte `mac_data` block plus `2^128`. The
+    //    other steps' sums and every product are read in place by the `IntMulCo` rows.
+    for step in &wlayout.poly_steps {
+        if let Some(pre) = step.pre.as_ref().filter(|pre| pre.blk_pinned) {
+            w.fix_word(word_co.bit_position(spine_layout, pre.blk_words[0], 0), pre.blk[0], 64);
+            w.fix_word(word_co.bit_position(spine_layout, pre.blk_words[1], 0), pre.blk[1], 64);
         }
-        for limb in 0..4 {
-            for j in 0..64 {
-                w.equal(
-                    word_co.bit_position(spine_layout, step.p[limb], j),
-                    intmul_co.bit_position(spine_layout, step_idx, INTMUL_OFF_C, 64 * limb + j),
-                );
-            }
-        }
-        for j in 256..260 {
-            w.fix(intmul_co.bit_position(spine_layout, step_idx, INTMUL_OFF_C, j), false);
-        }
+    }
+    for (&word, value) in wlayout.poly_first_sum.iter().zip(poly_first_sum(&wlayout.mac_data)) {
+        w.fix_word(word_co.bit_position(spine_layout, word, 0), value, 64);
     }
 
     // 5. Public 16-byte Poly1305 tag (`tag_words[0..2]`).
@@ -925,6 +918,15 @@ fn build_word_chacha_poly_wiring(
     w.fix_word(word_co.bit_position(spine_layout, wlayout.tag_words[1], 0), t1, 64);
 
     w
+}
+
+/// Step 0's block sum `mac_data[0..16] + 2^128` as three little-endian words.
+fn poly_first_sum(mac_data: &[u8]) -> [u64; 3] {
+    [
+        u64::from_le_bytes(mac_data[0..8].try_into().unwrap()),
+        u64::from_le_bytes(mac_data[8..16].try_into().unwrap()),
+        1,
+    ]
 }
 
 fn word_aead_statement_bytes(
@@ -1093,7 +1095,7 @@ fn check_printable_ranges(ranges: &[Range<usize>], pt_len: usize) -> Result<(), 
 }
 
 /// Prove an RFC 8439 / TLS 1.3 `ChaCha20-Poly1305` record natively on the unified word-spine
-/// (`WordAndCo` 64-bit ChaCha20 + Poly1305 reduction + `IntMulCo` `FixedBase` `IntMul130`
+/// (`WordAndCo` 64-bit ChaCha20 + Poly1305 reduction + `IntMulCo` Poly1305 multiplications
 /// + `Wiring`), hiding `(key, otk, pt)` under `profile` ([`BinZkProfile::Everyday80`] or
 /// [`BinZkProfile::Standard128`]). All word-spine proofs and verifications enforce
 /// [`WORD_MAX_CIPHERTEXT_BYTES`] and [`WORD_MAX_AAD_BYTES`].
@@ -1202,19 +1204,10 @@ pub(crate) fn prove_word_spine_with(
 
     let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct, printable, json_hidden, binding);
     let n_poly = wlayout.poly_steps.len();
-    let log_n = n_poly.max(4).next_power_of_two().trailing_zeros() as usize;
-    let intmul_mode = IntMulMode::FixedBase { log_n };
-
-    let spine_layout = Layout::new(&[
-        ("word_aead", word_sys.segment_vars()),
-        ("poly_intmul", intmul_mode.segment_vars()),
-    ])
-    .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
-
+    let spine_layout = word_spine_layout(&word_sys)?;
     let word_co = WordAndCo::new(&spine_layout, "word_aead", &word_sys)
         .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
-    let intmul_co = IntMulCo::new(&spine_layout, "poly_intmul", intmul_mode)
-        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    let intmul_co = poly_mul_co(&spine_layout, &wlayout)?;
 
     // Populate the committed 64-bit witness vector for `word_sys`.
     let read_u32 = |b: &[u8], i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
@@ -1290,15 +1283,20 @@ pub(crate) fn prove_word_spine_with(
         }
     }
 
-    // Poly1305 steps & `IntMul130` instances:
+    // Poly1305 steps and the multiplications' operands:
     let (r_clamped, steps, poly_tag) = poly1305_steps(&otk_bytes, &wlayout.mac_data);
     debug_assert_eq!(r_clamped, clamp_poly1305_r(otk_bytes[..16].try_into().unwrap()));
+    debug_assert_eq!(r_clamped[2], 0);
     debug_assert_eq!(&poly_tag, tag);
     debug_assert_eq!(steps.len(), n_poly);
+    words[wlayout.poly_r[0]] = r_clamped[0];
+    words[wlayout.poly_r[1]] = r_clamped[1];
+    for (&word, value) in wlayout.poly_first_sum.iter().zip(poly_first_sum(&wlayout.mac_data)) {
+        words[word] = value;
+    }
 
-    let mut intmul_insts: Vec<IntMulInstance> = Vec::with_capacity(1 << log_n);
     for (step_lay, step) in wlayout.poly_steps.iter().zip(&steps) {
-        intmul_insts.push(step.to_intmul_instance(r_clamped));
+        debug_assert!(step.to_intmul_instance(r_clamped).holds());
         if let Some(pre) = &step_lay.pre {
             if pre.blk_pinned {
                 words[pre.blk_words[0]] = pre.blk[0];
@@ -1351,9 +1349,6 @@ pub(crate) fn prove_word_spine_with(
         words[step_lay.pc[0]] = pc0;
         words[step_lay.pc[1]] = pc1;
         words[step_lay.pc[2]] = pc2;
-    }
-    while intmul_insts.len() < (1 << log_n) {
-        intmul_insts.push(IntMulInstance::from_ab(r_clamped, [0, 0, 0]));
     }
 
     // Final canonical check & tag addition witnesses:
@@ -1409,7 +1404,6 @@ pub(crate) fn prove_word_spine_with(
     let wiring = build_word_chacha_poly_wiring(
         &spine_layout,
         &word_co,
-        &intmul_co,
         &wlayout,
         binding.is_none().then_some(nonce),
         ct,
@@ -1420,7 +1414,7 @@ pub(crate) fn prove_word_spine_with(
 
     let mut data = vec![0u64; spine_layout.words()];
     word_co.fill(&spine_layout, &words, &mut data);
-    intmul_co.fill(&spine_layout, &intmul_insts, &mut data);
+    intmul_co.fill_mask(&spine_layout, &mut data, rng);
     debug_assert!(
         wiring.holds(&dsig_slab::Bits { layout: &spine_layout, words: &data }),
         "word-spine ChaCha20-Poly1305 wiring must hold on honest witness"
@@ -1542,24 +1536,13 @@ pub(crate) fn verify_word_spine_with(
     check_printable_ranges(printable, pt_len)?;
     check_printable_ranges(json_hidden, pt_len)?;
     let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct, printable, json_hidden, binding);
-    let n_poly = wlayout.poly_steps.len();
-    let log_n = n_poly.max(4).next_power_of_two().trailing_zeros() as usize;
-    let intmul_mode = IntMulMode::FixedBase { log_n };
-
-    let spine_layout = Layout::new(&[
-        ("word_aead", word_sys.segment_vars()),
-        ("poly_intmul", intmul_mode.segment_vars()),
-    ])
-    .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
-
+    let spine_layout = word_spine_layout(&word_sys)?;
     let word_co = WordAndCo::new(&spine_layout, "word_aead", &word_sys)
         .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
-    let intmul_co = IntMulCo::new(&spine_layout, "poly_intmul", intmul_mode)
-        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    let intmul_co = poly_mul_co(&spine_layout, &wlayout)?;
     let wiring = build_word_chacha_poly_wiring(
         &spine_layout,
         &word_co,
-        &intmul_co,
         &wlayout,
         binding.is_none().then_some(&stated_nonce),
         ct,
@@ -1605,12 +1588,6 @@ pub fn word_chacha_poly_stats(aad: &[u8], ct: &[u8]) -> Result<(usize, usize, us
     check_word_record_lengths(aad.len(), ct.len(), ct.len())?;
     let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct, &[], &[], None);
     let n_poly = wlayout.poly_steps.len();
-    let log_n = n_poly.max(4).next_power_of_two().trailing_zeros() as usize;
-    let intmul_mode = IntMulMode::FixedBase { log_n };
-    let spine_layout = Layout::new(&[
-        ("word_aead", word_sys.segment_vars()),
-        ("poly_intmul", intmul_mode.segment_vars()),
-    ])
-    .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    let spine_layout = word_spine_layout(&word_sys)?;
     Ok((word_sys.word_count, word_sys.num_rows(), n_poly, spine_layout.bit_vars()))
 }
