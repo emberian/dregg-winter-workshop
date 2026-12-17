@@ -60,6 +60,55 @@ theorem MintWords.mintAt {b : ByteArray} {h : Nat} {signer : Bool} {k : Svm.Pubk
     rw [r.key (8 * i) (by omega)]
     exact mw.key i hi
 
+theorem MintWords.congr {k : Svm.Pubkey} {a : Svm.Account} {w v : Nat → Word} {o : Nat}
+    (same : ∀ j, j < 21 → v (o + j) = w (o + j)) (mw : MintWords k a w o) : MintWords k a v o where
+  lamports := by rw [show v o = v (o + 0) from rfl, same 0 (by decide)]; exact mw.lamports
+  size := mw.size
+  data i hi := by
+    rw [show o + 1 + i = o + (1 + i) by omega, same (1 + i) (by omega),
+      show o + (1 + i) = o + 1 + i by omega]
+    exact mw.data i hi
+  tail := by rw [same 11 (by decide)]; exact mw.tail
+  executable := by rw [same 12 (by decide)]; exact mw.executable
+  owner i hi := by
+    rw [show o + 13 + i = o + (13 + i) by omega, same (13 + i) (by omega),
+      show o + (13 + i) = o + 13 + i by omega]
+    exact mw.owner i hi
+  key i hi := by
+    rw [show o + 17 + i = o + (17 + i) by omega, same (17 + i) (by omega),
+      show o + (17 + i) = o + 17 + i by omega]
+    exact mw.key i hi
+
+/-- **Circuit words that are an `Svm` mint account decode to the mapped
+    account** (`mintAccount`, `mintAddress`). -/
+theorem MintWords.account {k : Svm.Pubkey} {a : Svm.Account} {w : Nat → Word} {o : Nat}
+    (mw : MintWords k a w o) : mintAccount w o = ofSvm a ∧ mintAddress w o = keyOf k := by
+  have data : mintData w o = a.data.data.toList := by
+    unfold mintData
+    rw [Transfer.wordsBytes_read (b := a.data) (p := 0) (n := 10) (fun i hi => by
+        rw [Nat.zero_add]; exact mw.data i hi),
+      tail2_read a.data 80 _ mw.tail, show (80 : Nat) = 0 + 8 * 10 from rfl, Transfer.bytesAt_append,
+      ← bytesAt_all, mw.size]
+  have owner : Transfer.wordsBytes w (o + 13) 4 = a.owner.bytes.data.toList := by
+    rw [Transfer.wordsBytes_read (b := a.owner.bytes) (p := 0) (fun i hi => by
+        rw [Nat.zero_add]; exact mw.owner i hi), ← bytesAt_all, Svm.Pubkey.size_eq]
+  have key : Transfer.wordsBytes w (o + 17) 4 = k.bytes.data.toList := by
+    rw [Transfer.wordsBytes_read (b := k.bytes) (p := 0) (fun i hi => by
+        rw [Nat.zero_add]; exact mw.key i hi), ← bytesAt_all, Svm.Pubkey.size_eq]
+  refine ⟨?_, key⟩
+  have lam : (⟨w o⟩ : UInt64) = UInt64.ofNat a.lamports := by
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_ofNat', mw.lamports, Nat.mod_eq_of_lt (w o).isLt]
+    rfl
+  have exe : (w (o + 12) != 0#64) = a.executable := by
+    have e := mw.executable
+    cases hx : a.executable <;> rw [hx] at e <;> simp only [Bool.false_eq_true, ite_false, ite_true] at e
+    · have : w (o + 12) = 0#64 := BitVec.eq_of_toNat_eq e
+      rw [this]; rfl
+    · have : w (o + 12) = 1#64 := BitVec.eq_of_toNat_eq e
+      rw [this]; rfl
+  simp only [mintAccount, ofSvm, data, owner, lam, exe]
+
 /-- An owner `TransferChecked` in the runtime's instruction and transaction
     context: four account positions, none repeating an earlier one, resolving
     to the source `acc 0`, the mint `acc 1`, the destination `acc 2` and the
@@ -249,6 +298,34 @@ theorem checked_owners {s x tt : List Word} (rel : Relation checkedStep checkedP
   · rw [mint.owner i hi, ← programWord_token i hi, ← (checked_relation_program rel i hi).2.1]; rfl
   · rw [dst.owner i hi, ← programWord_token i hi, ← (checked_relation_program rel i hi).2.2]; rfl
 
+/-- The change a step publishes at token image `o`, when the words before and
+    after are the `Svm` accounts `a` and `a'` at address `k`. -/
+theorem checked_change {s x t : List Word} {o : Nat} (ho : o + 31 ≤ 83) {k : Svm.Pubkey}
+    {a a' : Svm.Account} (pre : AccountWords k a (checkedView s x) o)
+    (post : AccountWords k a' (checkedView t x) o) :
+    Transfer.change s t o = ⟨keyOf k, some (ofSvm a), some (ofSvm a')⟩ := by
+  have inState : ∀ (l : List Word) (j : Nat), j < 31 → Transfer.at! l (o + j) = checkedView l x (o + j) := by
+    intro l j hj
+    unfold checkedView
+    rw [ite_eq_left (by omega)]
+  obtain ⟨acc, key⟩ := (pre.congr (inState s)).account
+  obtain ⟨acc', -⟩ := (post.congr (inState t)).account
+  simp only [Transfer.change, acc, key, acc']
+
+/-- The change a step publishes at the mint, which the step reads and keeps:
+    the `Svm` account `a` at address `k`, before and after. -/
+theorem checked_mintChange {s x t : List Word} {k : Svm.Pubkey} {a : Svm.Account}
+    (pre : MintWords k a (checkedView s x) mintW)
+    (same : (mintChange s t mintW).old = (mintChange s t mintW).new) :
+    mintChange s t mintW = ⟨keyOf k, some (ofSvm a), some (ofSvm a)⟩ := by
+  have inState : ∀ j, j < 21 → Transfer.at! s (mintW + j) = checkedView s x (mintW + j) := by
+    intro j hj
+    unfold checkedView
+    rw [ite_eq_left (by omega)]
+  obtain ⟨acc, key⟩ := (pre.congr inState).account
+  simp only [mintChange, Option.some.injEq] at same ⊢
+  rw [← same, acc, key]
+
 set_option maxHeartbeats 2000000 in
 /-- **A step of the TransferChecked circuit is `Svm.bpfExecute` of the
     instruction.** For a step `(s, x, tt)` of the registered TransferChecked
@@ -256,7 +333,11 @@ set_option maxHeartbeats 2000000 in
     path's certificate, and an owner `TransferChecked` whose source, mint and
     destination are the images of `s`: `Svm.bpfExecute` succeeds, charges the
     heap cost and 105 compute units, and returns the transaction's accounts
-    written back from a buffer that holds the images of `tt`. -/
+    written back from a buffer that holds the images of `tt`. The effect the
+    circuit publishes for the step (`checkedEffect`) is the write-back's
+    change to the source, the mint and the destination: each account at its
+    address, before, and with its record's data after; the mint's record and
+    the authority's keep their data. -/
 theorem checked_bpfExecute {s x tt : List Word} (rel : Relation checkedStep checkedPorts s x tt)
     (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) (tc : SplToken.CheckedCertificate elf)
@@ -273,8 +354,11 @@ theorem checked_bpfExecute {s x tt : List Word} (rel : Relation checkedStep chec
       Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
         ⟨writeBack t instr B' acc instr.accounts.size, cu - Svm.heapCost env.heapSize - 105, .ok ()⟩ ∧
       CheckedInputs n B' tt x ∧
-      ∀ i, i < instr.accounts.size →
-        (recordData B' (recOff acc i) (acc i).data.size).size = (acc i).data.size := by
+      (∀ i, i < instr.accounts.size →
+        (recordData B' (recOff acc i) (acc i).data.size).size = (acc i).data.size) ∧
+      checkedEffect s tt = ⟨[leafChange acc key B' 0, leafChange acc key B' 1, leafChange acc key B' 2]⟩ ∧
+      recordData B' (recOff acc 1) (acc 1).data.size = (acc 1).data ∧
+      recordData B' (recOff acc 3) (acc 3).data.size = (acc 3).data := by
   have hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false := rc.progRel.vas
   obtain ⟨sr, ok, input, regions, layout, small, R, pre⟩ :=
     checked_input (Svm.SerializeCfg.ofFeatures env.features) hvas prog call src mint dst
@@ -354,11 +438,31 @@ theorem checked_bpfExecute {s x tt : List Word} (rel : Relation checkedStep chec
       · exact .inr (kept 1 hi (by rw [o₁]; omega) (by rw [o₁, mint.size]; omega))
       · exact .inl ⟨rules.writable₂, own₂.trans rules.program.symm⟩
       · exact .inr (kept 3 hi (by rw [o₃]; omega) (by rw [o₃]; omega)))
-  have post' : CheckedInputs n B' tt x := by
-    show CheckedInputs n (write64 (write64 sr.buffer 160 _) 21088 _) tt x
+  have post' : CheckedInputs n (write64 (write64 sr.buffer 160 (U (checkedView tt x 9))) 21088
+      (U (checkedView tt x 61))) tt x := by
     rw [← stores]; exact post
+  -- The images after, read off the records the program left.
+  have R₀ := R 0 (by omega)
+  have R₂ := R 2 (by omega)
+  rw [show recOff acc 0 = 8 from rfl] at R₀
+  rw [o₂] at R₂
+  have post₀ : AccountWords (key 0) { acc 0 with data := recordData B' 8 165 } (checkedView tt x) srcW :=
+    AccountWords.after R₀ _ _ post'.src (by rw [src.lamports]; exact (checkedView s x srcW).isLt)
+      src.size (by omega) (by omega) (by omega) (by omega)
+  have post₂ : AccountWords (key 2) { acc 2 with data := recordData B' 20936 165 } (checkedView tt x)
+      dstW :=
+    AccountWords.after R₂ _ _ post'.dst (by rw [dst.lamports]; exact (checkedView s x dstW).isLt)
+      dst.size (by omega) (by omega) (by omega) (by omega)
+  have kept₁ := kept 1 (by omega) (by rw [o₁]; omega) (by rw [o₁, mint.size]; omega)
+  have kept₃ := kept 3 (by omega) (by rw [o₃]; omega) (by rw [o₃]; omega)
+  obtain ⟨-, -, -, same, -⟩ := checked_relation_effect rel
+  have eff : checkedEffect s tt =
+      ⟨[leafChange acc key B' 0, leafChange acc key B' 1, leafChange acc key B' 2]⟩ := by
+    unfold checkedEffect leafChange
+    rw [checked_change (by decide) src post₀, checked_change (by decide) dst post₂,
+      checked_mintChange mint same, kept₁, show recOff acc 0 = 8 from rfl, o₂, src.size, dst.size]
   refine ⟨B', bpfExecute_of_run invoke env rc ok input regions small cu 105 hcu heap heapMax budget
-    size' run back, post', fun i hi => ?_⟩
+    size' run back, post', fun i hi => ?_, eff, kept₁, kept₃⟩
   have fits := (R i hi).fits
   unfold recordData
   rw [ByteArray.size_extract, size', show recOff acc i + Svm.AlignedRecord.dataOff = recOff acc i + 88 from rfl]
@@ -374,27 +478,39 @@ theorem CheckedCall.of_accounts {t t' : Svm.TxnCtx} {instr : Svm.InstrInfo} {acc
     hacc := fun i hi => by rw [ha]; exact call.hacc i hi
     hkey := fun i hi => by rw [hk]; exact call.hkey i hi }
 
-set_option maxHeartbeats 2000000 in
+set_option maxHeartbeats 4000000 in
 /-- **The TransferChecked leaf in the bank.** For a step `(s, x, tt)` of the
     registered TransferChecked relation and a transaction the runtime admits
-    against bank `b` (unseen by its status cache), whose only instruction is an
-    owner `TransferChecked` on the images of `s`, with a fee payer that
-    validates and accounts that load: `Svm.executeTxn` executes it without
-    error; the commit is a run of its changes from the bank's state to the next
-    bank's; the buffer the program left holds the images of `tt`; the bank
-    holds each of the instruction's accounts other than the fee payer before;
-    each such writable account's change is among the commit's; and every
-    change is the fee payer's, a no-op, or one of those.
+    against bank `b` (unseen by its status cache) whose instruction `m` is an
+    owner `TransferChecked` on the images of `s` and whose other instructions
+    are ComputeBudget instructions (the shape of real token transfers), with a
+    fee payer that validates and accounts that load:
 
-    The instance of `dataLeaf_commit` at `checked_bpfExecute`. The authority
-    may be the fee payer; otherwise `authLive` (it holds lamports) is a
-    hypothesis, discharged by the bank. -/
+    * `Svm.executeTxn` executes it without error, and the commit is a run of
+      its changes from the bank's state to the next bank's;
+    * the effect the circuit publishes (`checkedEffect`) is the write-back's
+      change to the source, the mint and the destination (`leafChange`), and
+      the bank holds those three accounts as the step's images before: so the
+      effect's accounts before are the bank's;
+    * the source's and the destination's changes are among the commit's;
+    * every change of the commit is one of the effect's, the fee payer's, or
+      leaves its account as it was (the mint, the authority, any other).
+
+    The instance of `dataLeaf_commit` at `checked_bpfExecute`. The source, the
+    mint and the destination are owned by the token program, so none is the
+    fee payer; the authority may be. Hypotheses beyond the leaf's
+    (`CheckedCall`, `CheckedRules`, `ProgramAccount`, discharged by the
+    transaction and the bank's program account): `hfee`, `hload`
+    (evaluations of `Svm.validateFeePayer` and `Svm.loadAccounts` on the
+    bank), `hsys` (no instructions sysvar among the keys), `budgetIxs` and
+    `room` (the transaction's other instructions), `authLive` (an authority
+    that does not pay holds lamports; the bank), and the compute budget's
+    limits. -/
 theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedPorts s x tt)
     (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {elf : ByteArray}
     (rc : RuntimeCertificate b.features elf) (tc : SplToken.CheckedCertificate elf)
     (admit : Svm.admitTxn b.toBank tx = .ok a)
-    (unseen : (a.nonce.isNone && b.toBank.alreadyProcessed tx) = false)
-    {ix : Svm.CompiledInstr} (hin : tx.instrs = #[ix]) {L : Nat}
+    (unseen : (a.nonce.isNone && b.toBank.alreadyProcessed tx) = false) {L : Nat}
     (hfee : (if tx.isWritableInMessage 0 then
         Svm.validateFeePayer b.toBank a.rent (a.before[0]?.getD Svm.emptyAccount)
           (min (tx.signatureFee + a.budget.priorityFee) (2 ^ 64 - 1))
@@ -402,6 +518,10 @@ theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedP
     (hload : (Svm.loadAccounts b.toBank tx a.keys (a.instructionContext tx L).accounts
       a.budget.loadedAccountsDataSizeLimit).2 = .ok ())
     (hsys : a.keys.findIdx? (· = Svm.Pubkey.sysvarInstructions) = none)
+    {ix : Svm.CompiledInstr} {m : Nat} (hix : tx.instrs[m]? = some ix)
+    (budgetIxs : ∀ j c, j ≠ m → tx.instrs[j]? = some c →
+      BudgetIx (a.instructionContext tx L) (tx.instrInfo a.writable c))
+    (room : tx.instrs.size ≤ Svm.maxInstructionTraceLength)
     {pk : Svm.Pubkey}
     (prog : (a.instructionContext tx L).programKey? (tx.instrInfo a.writable ix) = some pk)
     (pa : ProgramAccount (a.instructionContext tx L) (tx.instrInfo a.writable ix) elf)
@@ -415,31 +535,75 @@ theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedP
     (authLive : idxOf (tx.instrInfo a.writable ix) 3 ≠ 0 → (acc 3).lamports ≠ 0)
     (hcu : a.budget.unitLimit < 2 ^ 63) (heap : 32768 ≤ a.budget.heapSize)
     (heapMax : a.budget.heapSize ≤ Svm.heapMax)
-    (budget : Svm.heapCost a.budget.heapSize + 105 ≤ a.budget.unitLimit) :
-    ∃ (r : Svm.ExecutedTxn) (B' : ByteArray),
+    (budget : Svm.heapCost a.budget.heapSize + 105 + Svm.computeBudgetUnits * (tx.instrs.size - 1) ≤
+      a.budget.unitLimit) :
+    ∃ r : Svm.ExecutedTxn,
       Svm.executeTxn b.toBank tx = .ok (.executed r none) ∧
       PanZk.Solana.run (stateOf b.account) (txnChanges b r) =
         some (stateOf (b.commitAccounts tx.numSignatures (.executed r none)).account) ∧
-      CheckedInputs n B' tt x ∧
-      (∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
-        idxOf (tx.instrInfo a.writable ix) i ≠ 0 → b.account (key i) = some (acc i)) ∧
-      (∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
-        idxOf (tx.instrInfo a.writable ix) i ≠ 0 →
-        a.writable[idxOf (tx.instrInfo a.writable ix) i]? = some true →
-        leafChange acc key B' i ∈ txnChanges b r) ∧
-      (∀ c ∈ txnChanges b r, c.key = keyOf (a.keys.getD 0 default) ∨ c.old = c.new ∨
-        ∃ i, i < (tx.instrInfo a.writable ix).accounts.size ∧
-          idxOf (tx.instrInfo a.writable ix) i ≠ 0 ∧ c = leafChange acc key B' i) := by
+      (∃ B' : ByteArray, checkedEffect s tt =
+        ⟨[leafChange acc key B' 0, leafChange acc key B' 1, leafChange acc key B' 2]⟩) ∧
+      (∀ i, i < 3 → b.account (key i) = some (acc i)) ∧
+      Transfer.change s tt srcW ∈ txnChanges b r ∧ Transfer.change s tt dstW ∈ txnChanges b r ∧
+      (∀ c ∈ txnChanges b r, c ∈ (checkedEffect s tt).changes ∨
+        c.key = keyOf (a.keys.getD 0 default) ∨ c.old = c.new) := by
   have count := call.count
-  have rules' : CheckedRules (cleared (a.instructionContext tx L) (tx.instrInfo a.writable ix) 0)
+  have cb : Svm.computeBudgetUnits = 150 := rfl
+  have hm : m < tx.instrs.size := by
+    rcases Nat.lt_or_ge m tx.instrs.size with h | h
+    · exact h
+    · rw [Array.getElem?_eq_none h] at hix; cases hix
+  rw [cb] at budget
+  -- The transaction where the loop reaches the leaf.
+  obtain ⟨facc, fkeys, fres, -⟩ := ranFrom_fields tx a.writable (a.instructionContext tx L) 0 m
+  have call' := CheckedCall.of_accounts
+    (t' := cleared (ranFrom tx a.writable (a.instructionContext tx L) 0 m) (tx.instrInfo a.writable ix) m)
+    facc fkeys call
+  have rules' : CheckedRules
+      (cleared (ranFrom tx a.writable (a.instructionContext tx L) 0 m) (tx.instrInfo a.writable ix) m)
       (tx.instrInfo a.writable ix) pk acc :=
-    ⟨rules.writable₀, rules.writable₂, rules.program, rules.growth, rules.authLamports⟩
-  obtain ⟨B', run, post, sizes⟩ := checked_bpfExecute rel
+    ⟨rules.writable₀, rules.writable₂, rules.program,
+      by show (ranFrom tx a.writable (a.instructionContext tx L) 0 m).resizeDelta ≤ _
+         rw [fres]; exact rules.growth,
+      rules.authLamports⟩
+  have prog' : (cleared (ranFrom tx a.writable (a.instructionContext tx L) 0 m)
+      (tx.instrInfo a.writable ix) m).programKey? (tx.instrInfo a.writable ix) = some pk := by
+    show (ranFrom tx a.writable (a.instructionContext tx L) 0 m).keys[_]? = _
+    rw [fkeys]; exact prog
+  have heapEnv : (a.executionEnv b.toBank (a.instructionContext tx L).accounts).heapSize =
+      a.budget.heapSize := rfl
+  obtain ⟨B', run, -, sizes, eff, -, kept₃⟩ := checked_bpfExecute rel
     (Svm.executeInstrN 4 (a.executionEnv b.toBank (a.instructionContext tx L).accounts))
-    (a.executionEnv b.toBank (a.instructionContext tx L).accounts) rc tc
-    (t := cleared (a.instructionContext tx L) (tx.instrInfo a.writable ix) 0) prog
-    (CheckedCall.of_accounts (t := a.instructionContext tx L) rfl rfl call) src mint dst rules'
-    a.budget.unitLimit hcu heap heapMax budget
+    (a.executionEnv b.toBank (a.instructionContext tx L).accounts) rc tc prog' call' src mint dst rules'
+    (a.budget.unitLimit - Svm.computeBudgetUnits * m) (by omega) heap heapMax
+    (by rw [heapEnv, cb]; omega)
+  -- The fee payer is a system account; the three token accounts are not it.
+  obtain ⟨hk, hbefore, -⟩ := admitTxn_ok admit
+  have hsize : a.before.size = a.keys.size := by rw [hbefore, Array.size_map]
+  have payer : (a.before[0]?.getD Svm.emptyAccount).lamports ≠ 0 ∧
+      (a.before[0]?.getD Svm.emptyAccount).owner = Svm.Pubkey.systemProgram := by
+    split at hfee
+    · exact validateFeePayer_ok hfee
+    · cases hfee
+  have hpos : 0 < a.before.size := by
+    rcases Nat.eq_zero_or_pos a.before.size with e | p
+    · exfalso; apply payer.1; rw [Array.getElem?_eq_none (by omega)]; rfl
+    · exact p
+  have ctx := instructionContext_accounts a tx L hsize hsys
+  obtain ⟨own₀, own₁, own₂⟩ := checked_owners rel src mint dst
+  have notPayer : ∀ i, i < 4 → (acc i).owner = Svm.Pubkey.tokenProgram →
+      idxOf (tx.instrInfo a.writable ix) i ≠ 0 := by
+    intro i hi own e
+    have h := call.hacc i (by omega)
+    rw [e, ctx, set!_get? _ _ _ _ hpos, ite_eq_left rfl] at h
+    have := congrArg Svm.Account.owner (Option.some.inj h)
+    exact token_ne_system (own.symm.trans (this.symm.trans payer.2))
+  have token : ∀ i, i < 3 → idxOf (tx.instrInfo a.writable ix) i ≠ 0 := by
+    intro i hi
+    rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2) with rfl | rfl | rfl
+    · exact notPayer 0 (by decide) own₀
+    · exact notPayer 1 (by decide) own₁
+    · exact notPayer 2 (by decide) own₂
   have live : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
       idxOf (tx.instrInfo a.writable ix) i ≠ 0 → (acc i).lamports ≠ 0 := by
     obtain ⟨l₀, l₁, l₂⟩ := checked_relation_live rel
@@ -449,8 +613,31 @@ theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedP
     · rw [mint.lamports]; omega
     · rw [dst.lamports]; omega
     · exact authLive hne
-  obtain ⟨r, exec, runC, bank, mem, cls⟩ := dataLeaf_commit b tx a rc admit unseen hin hfee hload hsys
-    prog (rules.program ▸ token_not_precompile) pa call.fresh call.hacc call.hkey live sizes run
-  exact ⟨r, B', exec, runC, post, bank, mem, cls⟩
+  -- The source and destination are writable.
+  have ixs : 3 < ix.accounts.size := by
+    have := call.count; simp [Svm.Txn.instrInfo] at this; omega
+  have wr₀ := rules.writable₀
+  rw [instrInfo_writable tx a.writable ix 0 (by omega)] at wr₀
+  have wr₂ := rules.writable₂
+  rw [instrInfo_writable tx a.writable ix 2 (by omega)] at wr₂
+  obtain ⟨r, exec, runC, bank, mem, cls⟩ := dataLeaf_commit b tx a rc admit unseen hfee hload hsys hix
+    budgetIxs room prog (rules.program ▸ token_not_precompile) pa call.fresh call.hacc call.hkey live
+    sizes (by rw [cb]; omega) run (by rw [heapEnv, cb]; omega)
+  have effs := congrArg PanZk.Solana.Effect.changes eff
+  simp only [checkedEffect, List.cons.injEq] at effs
+  obtain ⟨e₀, -, e₂, -⟩ := effs
+  refine ⟨r, exec, runC, ⟨B', eff⟩, fun i hi => bank i (by omega) (token i hi), ?_, ?_, ?_⟩
+  · rw [e₀]; exact mem 0 (by omega) (token 0 (by decide)) (getD_true wr₀)
+  · rw [e₂]; exact mem 2 (by omega) (token 2 (by decide)) (getD_true wr₂)
+  · intro c hc
+    rcases cls c hc with h | h | ⟨i, hi, -, rfl⟩
+    · exact .inr (.inl h)
+    · exact .inr (.inr h)
+    · rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl
+      · left; rw [eff]; simp
+      · left; rw [eff]; simp
+      · left; rw [eff]; simp
+      · right; right
+        simp only [leafChange, kept₃]
 
 end SolanaLift.Refine
