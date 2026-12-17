@@ -85,13 +85,13 @@ def AcctS.b' (A : AcctS) (ins : List WWord) : List WWord := in4 ins (A.o + 20)
 def AcctS.c' (A : AcctS) (ins : List WWord) : List WWord := in4 ins (A.o + 24)
 def AcctS.s (A : AcctS) (ins : List WWord) : WVec 4 := vec4 (ins.drop (A.o + 28))
 
-/-- The block: the state trie before and after, its hole words from input `ho`, the leaves
-(bottom node `i` is account `i`), the number of input words, the node templates it uses with the
-number of instances of each. -/
+/-- The block: the state trie before and after (a hole's label is its first witness word,
+`TrieOpen.holeV`: the receiver labels each hole by the port of its parent's lane in the trie
+before, `BlockStateKey.labelHoles`), the leaves (bottom node `i` is account `i`), the number of
+input words, the node templates it uses with the number of instances of each. -/
 structure BlockS where
   tB : OT
   tA : OT
-  ho : Nat
   accts : List AcctS
   nIns : Nat
   lib : List (Tmpl × Nat)
@@ -130,14 +130,17 @@ def AcctS.ok (A : AcctS) : Bool :=
     | some T => T.tA.isNone
     | none => A.pre.isNone)
 
-/-- What the shape promises, checked on the constants and on symbols. -/
-def BlockS.ok (B : BlockS) : Bool :=
+/-- What the shape promises, checked on the constants and on symbols, with its lanes `L`. -/
+def BlockS.okWith (B : BlockS) (L : List Entry) : Bool :=
   (List.range B.accts.length).all (fun i => (B.acct i).ok) &&
   treeOk (some B.tB) (fun i => decide (i < B.accts.length) && ((B.acct i).extra || (B.acct i).pre.isSome)) &&
   treeOk (some B.tA) (fun i => decide (i < B.accts.length) && ((B.acct i).extra || (B.acct i).post.isSome)) &&
   SymOk (B.tB.build symHole B.lfB) (B.tA.build symHole B.lfA) B.ws B.reads &&
   (B.touched.map fun i => keyNibsOf (B.acct i).key).Nodup &&
-  B.lanes.all Entry.ok
+  L.all Entry.ok
+
+/-- What the shape promises. -/
+def BlockS.ok (B : BlockS) : Bool := B.okWith B.lanes
 
 /-! ## The circuit -/
 
@@ -209,8 +212,8 @@ def stateBody (B : BlockS) (L : List Entry) (pub : WVec 8) : SlabM Unit := do
   let ec ← litUse L 0 []
   let er ← litUse L 0 [0x80]
   let r ← acctsW B L ins ec er 0 B.accts
-  let rB ← digT L (baseOf ins B.ho) (fun i => ((r[i]?).map (·.dB)).getD ec) B.tB
-  let rA ← digT L (baseOf ins B.ho) (fun i => ((r[i]?).map (·.dA)).getD ec) B.tA
+  let rB ← digT L (fun i => ((r[i]?).map (·.dB)).getD ec) B.tB
+  let rA ← digT L (fun i => ((r[i]?).map (·.dA)).getD ec) B.tA
   emitRows (List.zipWith SlabAndRow.eqLin (linsOf rB.words) (linsOf (pub.words.take 4)))
   emitRows (List.zipWith SlabAndRow.eqLin (linsOf rA.words) (linsOf (pub.words.drop 4)))
 
@@ -275,8 +278,8 @@ theorem stateBody_noPub (B : BlockS) (L : List Entry) (pub : WVec 8) : Sym.NoPub
   Sym.NoPub.bind (litUse_noPub _ _ _) fun _ =>
   Sym.NoPub.bind (litUse_noPub _ _ _) fun _ =>
   Sym.NoPub.bind (acctsW_noPub _ _ _ _ _ _ _) fun _ =>
-  Sym.NoPub.bind (digT_noPub _ _ _ _) fun _ =>
-  Sym.NoPub.bind (digT_noPub _ _ _ _) fun _ =>
+  Sym.NoPub.bind (digT_noPub _ _ _) fun _ =>
+  Sym.NoPub.bind (digT_noPub _ _ _) fun _ =>
   Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.of fun _ => rfl
 
 /-! ## One account -/
@@ -465,7 +468,7 @@ theorem flatMap_congr' {α β : Type} : ∀ {l : List α} {f g : α → List β}
 
 theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) (L : List Entry) (hL : LanesHold w L)
     (pub : WVec 8) : SlabSound w (stateBody B L pub) (fun _ => StateOk B w (pub.words.map (·.val w))) := by
-  simp only [BlockS.ok, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq] at hB
+  simp only [BlockS.ok, BlockS.okWith, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq] at hB
   obtain ⟨⟨⟨⟨⟨hacc, htB⟩, htA⟩, hsym⟩, hnd⟩, _⟩ := hB
   obtain ⟨hnB, hhB, hbB⟩ := treeOk_some htB
   obtain ⟨hnA, hhA, hbA⟩ := treeOk_some htA
@@ -494,8 +497,7 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
     acctVal ((B.acct i).nA w ins) ((B.acct i).bA w ins) (wordBytes w (oAt i).sA.indices) ((B.acct i).cA w ins)
   let lfB : Nat → Node := fun i => .leaf (B.pB i) (valB i)
   let lfA : Nat → Node := fun i => .leaf (B.pA i) (valA i)
-  let sb := baseOf ins B.ho
-  apply (digT_sound w L hL sb _ lfB B.tB hnB (fun i hi => by
+  apply (digT_sound w L hL _ lfB B.tB hnB (fun i hi => by
     have h := hbB i hi
     simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true] at h
     simp only [hro i h.1, Option.map_some, Option.getD_some]
@@ -505,7 +507,7 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
       · exact ((hfo i h.1).2 hx).2.2.2.1 h'
     · exact ((hfo i h.1).1 hx).2.1)).step
   intro rB ⟨_, hHB⟩
-  apply (digT_sound w L hL sb _ lfA B.tA hnA (fun i hi => by
+  apply (digT_sound w L hL _ lfA B.tA hnA (fun i hi => by
     have h := hbA i hi
     simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true] at h
     simp only [hro i h.1, Option.map_some, Option.getD_some]
@@ -532,20 +534,20 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
     rw [List.take_of_length_le (by simp [hpl])]
   -- the relabelling
   let f : Raw → Raw := fun r => let k := Osaka.big r; if k % 2 = 0 then valB (k / 2) else valA (k / 2)
-  let g : Raw → Raw := holeOf w sb
+  let g : Raw → Raw := holeOf w
   have hfB : ∀ i, f (beBytes (2 * i)) = valB i := fun i => by
     simp only [f, (big_even i).1, (big_even i).2, ite_true]
   have hfA : ∀ i, f (beBytes (2 * i + 1)) = valA i := fun i => by
     simp only [f, (big_odd i).1, (big_odd i).2]; rfl
-  have hrelB : relabel f g (B.tB.build symHole B.lfB) = B.tB.build (holeRef w sb) lfB := by
+  have hrelB : relabel f g (B.tB.build symHole B.lfB) = B.tB.build (holeRef w) lfB := by
     rw [relabel_build]
     congr 1
-    · funext h; exact holeOf_sym w sb h
+    · funext h; exact holeOf_sym w h
     · funext i; simp only [BlockS.lfB, relabel, lfB, hfB]
-  have hrelA : relabel f g (B.tA.build symHole B.lfA) = B.tA.build (holeRef w sb) lfA := by
+  have hrelA : relabel f g (B.tA.build symHole B.lfA) = B.tA.build (holeRef w) lfA := by
     rw [relabel_build]
     congr 1
-    · funext h; exact holeOf_sym w sb h
+    · funext h; exact holeOf_sym w h
     · funext i
       simp only [BlockS.lfA, relabel, lfA]
       cases hx : (B.acct i).extra
@@ -600,10 +602,10 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
     | none => obtain ⟨a, b, c⟩ := h3 hp; simp [emptyW, a, b, c]
   have hmemL : ∀ A ∈ B.touched.map logAt, ∃ i ∈ B.touched, A = logAt i := fun A hA => by
     obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hA; exact ⟨i, hi, rfl⟩
-  refine ⟨B.touched.map logAt, B.tB.build (holeRef w sb) lfB, B.tA.build (holeRef w sb) lfA, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨B.touched.map logAt, B.tB.build (holeRef w) lfB, B.tA.build (holeRef w) lfA, ?_, ?_, ?_, ?_, ?_⟩
   · -- the openings
     refine ⟨?_, OT.build_not_stub _ lfB (fun _ => rfl) B.tB hhB, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · refine OT.wf_build _ lfB (holeRef_wf w sb) B.tB hnB fun i hi => .leaf ?_ ?_ ?_
+    · refine OT.wf_build _ lfB (holeRef_wf w) B.tB hnB fun i hi => .leaf ?_ ?_ ?_
       · exact fun a ha => keyNibs_nibs _ a (List.mem_of_mem_drop ha)
       · have hlt : i < B.accts.length := by
           have := hbB i hi; simp only [Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1
@@ -617,7 +619,7 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
       obtain ⟨i, hi, rfl⟩ := hmemL A hA
       obtain ⟨_, hkey, _⟩ := hT i hi
       have hg := hget _ (List.mem_map.mpr ⟨i, hi, rfl⟩)
-      show (B.tB.build (holeRef w sb) lfB).get (addrKey (addrOf w ((B.acct i).a ins))) = _
+      show (B.tB.build (holeRef w) lfB).get (addrKey (addrOf w ((B.acct i).a ins))) = _
       rw [hkey, hg]
       simp only [AcctLog.preLeaf, logAt]
       cases hp : (B.acct i).pre with
@@ -766,7 +768,7 @@ theorem state_proved (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} 
   obtain ⟨hio, hblk, hand, hmul, hrd⟩ := (sat_iff_blocks _ pubIo w).1 hsat.1
   have hok : ∀ e ∈ B.lanes, e.ok = true := by
     have := hB
-    simp only [BlockS.ok, Bool.and_eq_true, List.all_eq_true] at this
+    simp only [BlockS.ok, BlockS.okWith, Bool.and_eq_true, List.all_eq_true] at this
     exact this.2
   have hL : LanesHold w B.lanes :=
     lanesHold_of_blocks w (8 + B.nIns) B.lib hok (fun e he => hblk e.block (List.mem_map_of_mem he))

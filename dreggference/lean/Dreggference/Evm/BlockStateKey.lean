@@ -36,6 +36,7 @@ open Dreggference.Finality.History (Raw)
 open Dreggference.Evm.StateTrie Dreggference.Evm.TrieOpen Dreggference.Evm.TrieAcct
 open Dreggference.Evm.BlockLeaf Dreggference.Evm.BlockTrie Dreggference.Evm.BlockStor
 open Dreggference.Evm.NodeTmpl Dreggference.Evm.BlockState
+open Dsig.Compiler.SlabDsl
 set_option autoImplicit false
 
 def kidsOf : List (Nat × OT) → OKids
@@ -180,7 +181,7 @@ def getAcct : Rd AcctS := do
   let pre ← if f % 2 == 1 then (return some (clsOf (← getByte), clsOf (← getByte))) else pure none
   let post ← if f / 2 % 2 == 1 then (return some (clsOf (← getByte), clsOf (← getByte))) else pure none
   pure { key, o := 0, pre, post, why := f / 4 % 4, extra := f / 16 % 2 == 1,
-         sto := if f / 32 % 2 == 1 then some ⟨none, none, 0, []⟩ else none }
+         sto := if f / 32 % 2 == 1 then some ⟨none, none, []⟩ else none }
 
 /-- **The parts the bytes carry**: the accounts with their shapes, the trie before, each storage
 trie before with its slots; offsets, tries after and lanes are not yet there. -/
@@ -195,20 +196,16 @@ def decode (bs : ByteArray) : Except String BlockS := do
         let tB ← getTree true
         let k ← getVar 10
         let slots ← (List.range k).mapM fun _ => getSlot
-        pure { A with sto := some ⟨tB, none, 0, slots⟩ }
+        pure { A with sto := some ⟨tB, none, slots⟩ }
     if (← get).pos != bs.size then throw "bytes after the shape"
-    pure { tB, tA := tB, ho := 0, accts, nIns := 0, lib := [] }
+    pure { tB, tA := tB, accts, nIns := 0, lib := [] }
   (go.run bs |>.run {}).map (·.1)
 
 /-! ## What the receiver derives -/
 
-def holesOf : Option OT → Nat
-  | some t => t.holes.length
-  | none => 0
-
 /-- **Every input word's offset**: account `i` at `32 i`; then, in account order, each opened
-storage trie's slots (16 words each: slot word, word before, word after, four spare) and its hole
-words; then the state trie's hole words. -/
+storage trie's slots (16 words each: slot word, word before, word after, four spare). A hole has
+no input words: its words are the port of its parent's lane (`labelHoles`). -/
 def place (B : BlockS) : BlockS := Id.run do
   let n := B.accts.length
   let mut cur := 32 * n
@@ -220,12 +217,9 @@ def place (B : BlockS) : BlockS := Id.run do
       for S in T.slots do
         ss := ss.push { S with o := cur }
         cur := cur + 16
-      let ho := cur
-      cur := cur + 4 * holesOf T.tB
-      A := { A with sto := some { T with slots := ss.toList, ho } }
+      A := { A with sto := some { T with slots := ss.toList } }
     as := as.push A
-  let ho := cur
-  return { B with accts := as.toList, ho, nIns := ho + 4 * B.tB.holes.length }
+  return { B with accts := as.toList, nIns := cur }
 
 /-- The opened trie the symbolic writes leave, as a tree: symbols back to holes and leaves. -/
 partial def toOT : Node → Except String OT
@@ -381,20 +375,78 @@ def assignLanes (B : BlockS) : BlockS := Id.run do
     as := as.push A
   return { B with tB := tB.getD B.tB, tA := tA.getD B.tA, accts := as.toList, lib := s.lib.toList }
 
+/-! ## Holes at their parents' ports
+
+A hole's label is its first witness word (`TrieOpen.holeV`). The receiver labels each hole by the
+child port of its parent's lane in the trie before, so the hole's digest is a word of that lane
+and ties to it with no row (`NodeTmpl.linkNe`); the trie after names the same words. -/
+
+mutual
+/-- Each hole's port word, by its number. -/
+def portsOT (L : List Entry) (m : Std.HashMap Nat Nat) : OT → Std.HashMap Nat Nat
+  | .leaf _ => m
+  | .hole _ => m
+  | .ext r p c =>
+    let l := (hp p false).length
+    let m := match c, lane L (.ext l) r with
+      | .hole h, some (o, _) => m.insert h (o + pwN l)
+      | _, _ => m
+    portsOT L m c
+  | .br r kids => portsKids L (lane L (.br kids.idxs) r) 0 m kids
+def portsKids (L : List Entry) (ln : Option (Nat × WVec 4)) (k : Nat) (m : Std.HashMap Nat Nat) :
+    OKids → Std.HashMap Nat Nat
+  | .nil => m
+  | .cons _ t rest =>
+    let m := match t, ln with
+      | .hole h, some (o, _) => m.insert h (o + 4 * k)
+      | _, _ => m
+    portsKids L ln (k + 1) (portsOT L m t) rest
+end
+
+mutual
+def labelOT (f : Nat → Nat) : OT → OT
+  | .leaf i => .leaf i
+  | .hole h => .hole (f h)
+  | .ext r p c => .ext r p (labelOT f c)
+  | .br r kids => .br r (labelKids f kids)
+def labelKids (f : Nat → Nat) : OKids → OKids
+  | .nil => .nil
+  | .cons j t rest => .cons j (labelOT f t) (labelKids f rest)
+end
+
+/-- The tries before and after with each hole labelled by its port in the trie before. -/
+def labelPair (L : List Entry) (tB tA : Option OT) : Option OT × Option OT :=
+  let m := match tB with | some t => portsOT L {} t | none => {}
+  let f := fun h => m.getD h h
+  (tB.map (labelOT f), tA.map (labelOT f))
+
+def labelHoles (L : List Entry) (B : BlockS) : BlockS :=
+  let (tB, tA) := labelPair L (some B.tB) (some B.tA)
+  { B with tB := tB.getD B.tB, tA := tA.getD B.tA,
+           accts := B.accts.map fun A => match A.sto with
+             | some T => let (tB, tA) := labelPair L T.tB T.tA; { A with sto := some { T with tB, tA } }
+             | none => A }
+
 /-! ## The receiver -/
 
-/-- **Everything the receiver computes from the bytes**: the shape, or why there is none. -/
-def receive (bs : ByteArray) : Except String BlockS := do
+/-- **Everything the receiver computes from the bytes**: the shape and its template lanes, or why
+there is none. -/
+def receive (bs : ByteArray) : Except String (BlockS × List Entry) := do
   let B ← decode bs
   let B ← derive (place B)
   let B := assignLanes B
-  if B.ok then pure B else throw "BlockS.ok does not hold of the derived shape"
+  let L := B.lanes
+  let B := labelHoles L B
+  if B.okWith L then pure (B, L) else throw "BlockS.ok does not hold of the derived shape"
 
-/-- The receiver's circuit: `stateCircuit` of what it derives from the bytes. -/
-def stateKey (bs : ByteArray) : Except String Dsig.Compiler.SlabCall.Circuit := stateCircuit <$> receive bs
+/-- The receiver's circuit: `stateOf B L` of what it derives from the bytes. -/
+def stateKey (bs : ByteArray) : Except String Dsig.Compiler.SlabCall.Circuit :=
+  (fun (B, L) => stateOf B L) <$> receive bs
 
-/-- **What the receiver derives satisfies `BlockS.ok`.** -/
-theorem receive_ok {bs : ByteArray} {B : BlockS} (h : receive bs = .ok B) : B.ok = true := by
+/-- **What the receiver derives satisfies `BlockS.ok`**, and its lanes are the shape's, so
+`stateKey` is `stateCircuit` of it. -/
+theorem receive_ok {bs : ByteArray} {B : BlockS} {L : List Entry} (h : receive bs = .ok (B, L)) :
+    B.ok = true ∧ L = B.lanes := by
   unfold receive at h
   simp only [bind, Except.bind] at h
   split at h
@@ -402,15 +454,18 @@ theorem receive_ok {bs : ByteArray} {B : BlockS} (h : receive bs = .ok B) : B.ok
   · split at h
     · cases h
     · split at h
-      · next hok => cases h; exact hok
+      · next hok =>
+        simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        exact ⟨hok, rfl⟩
       · cases h
 
 #assert_std_axioms receive_ok
 
 /-- The input offsets of a shape, to compare the emitter's inputs with the receiver's. -/
 def offsets (B : BlockS) : List Nat :=
-  [B.ho, B.nIns] ++ B.accts.flatMap fun A => A.o :: match A.sto with
-    | some T => T.ho :: T.slots.map (·.o)
+  [B.nIns] ++ B.accts.flatMap fun A => A.o :: match A.sto with
+    | some T => T.slots.map (·.o)
     | none => []
 
 end Dreggference.Evm.BlockStateKey

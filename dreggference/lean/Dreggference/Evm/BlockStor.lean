@@ -66,12 +66,11 @@ structure SlotS where
   lA : Nat := 0
   deriving Repr, Inhabited
 
-/-- One account's storage trie: before and after (`none`: the empty trie), the hole words from
-input `ho`, the leaves (bottom node `i` is slot `i`). -/
+/-- One account's storage trie: before and after (`none`: the empty trie; a hole's label is its
+first witness word, `TrieOpen.holeV`), the leaves (bottom node `i` is slot `i`). -/
 structure StorS where
   tB : Option OT
   tA : Option OT
-  ho : Nat
   slots : List SlotS
 
 def StorS.slot (T : StorS) (i : Nat) : SlotS := T.slots.getD i default
@@ -138,20 +137,17 @@ def slotsW (L : List Entry) (T : StorS) (ins : List WWord) (dflt : WVec 4) :
     let r ← slotsW L T ins dflt (i + 1) Ss
     pure (d :: r)
 
-def optDigW (L : List Entry) (t : Option OT) (sb : Nat) (bots : Nat → WVec 4) (er : WVec 4) : SlabM (WVec 4) :=
+def optDigW (L : List Entry) (t : Option OT) (bots : Nat → WVec 4) (er : WVec 4) : SlabM (WVec 4) :=
   match t with
   | none => pure er
-  | some t => digT L sb bots t
-
-/-- The first word of input `o`. -/
-def baseOf (ins : List WWord) (o : Nat) : Nat := ((ins.drop o).headD default).idx
+  | some t => digT L bots t
 
 /-- The storage trie's roots before and after. `er` holds Keccak-256 of `0x80`, the empty trie's
 root. -/
 def storW (L : List Entry) (T : StorS) (ins : List WWord) (er : WVec 4) : SlabM (WVec 4 × WVec 4) := do
   let r ← slotsW L T ins er 0 T.slots
-  let rB ← optDigW L T.tB (baseOf ins T.ho) (fun i => ((r[i]?).map (·.1)).getD er) er
-  let rA ← optDigW L T.tA (baseOf ins T.ho) (fun i => ((r[i]?).map (·.2)).getD er) er
+  let rB ← optDigW L T.tB (fun i => ((r[i]?).map (·.1)).getD er) er
+  let rA ← optDigW L T.tA (fun i => ((r[i]?).map (·.2)).getD er) er
   pure (rB, rA)
 
 theorem cellLeafW_noPub (L : List Entry) (r : Nat) (p : List Nat) (len : Nat) (sm : Bool) (v : List WWord)
@@ -176,15 +172,15 @@ theorem slotsW_noPub (L : List Entry) (T : StorS) (ins : List WWord) (dflt : WVe
   | i, _ :: Ss => Sym.NoPub.bind (slotW_noPub _ _ _ _ _ _) fun _ =>
       Sym.NoPub.bind (slotsW_noPub L T ins dflt (i + 1) Ss) fun _ => Sym.NoPub.pure _
 
-theorem optDigW_noPub (L : List Entry) (t : Option OT) (sb : Nat) (bots : Nat → WVec 4) (er : WVec 4) :
-    Sym.NoPub (optDigW L t sb bots er) := by
+theorem optDigW_noPub (L : List Entry) (t : Option OT) (bots : Nat → WVec 4) (er : WVec 4) :
+    Sym.NoPub (optDigW L t bots er) := by
   cases t with
   | none => exact Sym.NoPub.pure _
-  | some t => exact digT_noPub L sb bots t
+  | some t => exact digT_noPub L bots t
 
 theorem storW_noPub (L : List Entry) (T : StorS) (ins : List WWord) (er : WVec 4) : Sym.NoPub (storW L T ins er) :=
-  Sym.NoPub.bind (slotsW_noPub _ _ _ _ _ _) fun _ => Sym.NoPub.bind (optDigW_noPub _ _ _ _ _) fun _ =>
-    Sym.NoPub.bind (optDigW_noPub _ _ _ _ _) fun _ => Sym.NoPub.pure _
+  Sym.NoPub.bind (slotsW_noPub _ _ _ _ _ _) fun _ => Sym.NoPub.bind (optDigW_noPub _ _ _ _) fun _ =>
+    Sym.NoPub.bind (optDigW_noPub _ _ _ _) fun _ => Sym.NoPub.pure _
 
 /-! ## Soundness of the leaves -/
 
@@ -284,9 +280,9 @@ def StorS.lfAR (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) (i : Nat) 
 
 /-- The storage tries the witness spells, before and after. -/
 def StorS.SB (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) : Node :=
-  optBuild (holeRef w (baseOf ins T.ho)) (T.lfBR w ins) T.tB
+  optBuild (holeRef w) (T.lfBR w ins) T.tB
 def StorS.SA (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) : Node :=
-  optBuild (holeRef w (baseOf ins T.ho)) (T.lfAR w ins) T.tA
+  optBuild (holeRef w) (T.lfAR w ins) T.tA
 
 /-- What an accepted storage piece says. -/
 def StorFacts (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) (rB rA : WVec 4) : Prop :=
@@ -303,14 +299,14 @@ theorem treeOk_some {t : OT} {ok : Nat → Bool} (h : treeOk (some t) ok = true)
 
 /-- A tree's root words and node: digest of the node it spells, or the empty trie's root. -/
 theorem optDigW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (t : Option OT) (ok : Nat → Bool)
-    (ht : treeOk t ok = true) (sb : Nat) (bots : Nat → WVec 4) (er : WVec 4) (her : wordBytes w er.indices = kec [0x80])
+    (ht : treeOk t ok = true) (bots : Nat → WVec 4) (er : WVec 4) (her : wordBytes w er.indices = kec [0x80])
     (lf : Nat → Node) (hb : ∀ i, ok i = true → Hashed w (bots i) (lf i)) :
-    SlabSound w (optDigW L t sb bots er) (fun d => rootOf (optBuild (holeRef w sb) lf t) = wordBytes w d.indices) := by
+    SlabSound w (optDigW L t bots er) (fun d => rootOf (optBuild (holeRef w) lf t) = wordBytes w d.indices) := by
   cases t with
   | none => exact SlabSound.pure w _ (by rw [her]; rfl)
   | some t =>
     obtain ⟨hn, hh, hbots⟩ := treeOk_some ht
-    refine (digT_sound w L hL sb bots lf t hn (fun i hi => hb i (hbots i hi))).weaken fun d h => ?_
+    refine (digT_sound w L hL bots lf t hn (fun i hi => hb i (hbots i hi))).weaken fun d h => ?_
     exact (h.2 hh).1.symm
 
 /-- The value relabelling of a storage trie: symbol `2 i` is slot `i`'s word before, `2 i + 1`
@@ -363,8 +359,7 @@ theorem storW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
     simpa using hr i (T.slot i) d h1 hd
   let lfB : Nat → Node := T.lfBR w ins
   let lfA : Nat → Node := T.lfAR w ins
-  let sb := baseOf ins T.ho
-  apply (optDigW_sound w L hL T.tB _ htB sb _ er her lfB (fun i hi => by
+  apply (optDigW_sound w L hL T.tB _ htB _ er her lfB (fun i hi => by
     simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, bne_iff_ne, ne_eq] at hi
     obtain ⟨d, hd, hf⟩ := hfact i hi.1
     simp only [hd, Option.map_some, Option.getD_some]
@@ -372,7 +367,7 @@ theorem storW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
     · exact (hf.2 hx).2.2.1 (by simpa [hx] using hi.2)
     · exact (hf.1 hx).1)).step
   intro rB hrB
-  apply (optDigW_sound w L hL T.tA _ htA sb _ er her lfA (fun i hi => by
+  apply (optDigW_sound w L hL T.tA _ htA _ er her lfA (fun i hi => by
     simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, bne_iff_ne, ne_eq] at hi
     obtain ⟨d, hd, hf⟩ := hfact i hi.1
     simp only [hd, Option.map_some, Option.getD_some]
@@ -383,16 +378,16 @@ theorem storW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
   apply SlabSound.pure
   -- the relabelling
   let f := T.valOfSym w ins
-  let g := holeOf w sb
-  have hrelB : relabel f g (optBuild symHole T.lfB T.tB) = optBuild (holeRef w sb) lfB T.tB := by
+  let g := holeOf w
+  have hrelB : relabel f g (optBuild symHole T.lfB T.tB) = optBuild (holeRef w) lfB T.tB := by
     rw [relabel_optBuild]
     congr 1
-    · funext h; exact holeOf_sym w sb h
+    · funext h; exact holeOf_sym w h
     · funext i; simp only [StorS.lfB, relabel, lfB, StorS.lfBR, f, valOfSym_B]
-  have hrelA : relabel f g (optBuild symHole T.lfA T.tA) = optBuild (holeRef w sb) lfA T.tA := by
+  have hrelA : relabel f g (optBuild symHole T.lfA T.tA) = optBuild (holeRef w) lfA T.tA := by
     rw [relabel_optBuild]
     congr 1
-    · funext h; exact holeOf_sym w sb h
+    · funext h; exact holeOf_sym w h
     · funext i
       simp only [StorS.lfA, relabel, lfA, StorS.lfAR]
       cases hx : (T.slot i).extra
@@ -410,13 +405,13 @@ theorem storW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
     obtain ⟨h1, h2, _, h4, _⟩ := hf.2 hx
     exact ⟨h1.symm, h2, h4⟩
   refine ⟨?_, ?_, hrB, hrA, ?_, ?_, ?_, ?_⟩
-  · show Wf true (optBuild (holeRef w sb) lfB T.tB)
+  · show Wf true (optBuild (holeRef w) lfB T.tB)
     cases htb : T.tB with
     | none => exact .empty true
     | some t =>
       rw [htb] at htB
       obtain ⟨hn, _, hbots⟩ := treeOk_some htB
-      refine OT.wf_build _ lfB (holeRef_wf w sb) t hn fun i hi => .leaf ?_ ?_ ?_
+      refine OT.wf_build _ lfB (holeRef_wf w) t hn fun i hi => .leaf ?_ ?_ ?_
       · exact fun a ha => keyNibs_nibs _ a (List.mem_of_mem_drop ha)
       · have hlt : i < T.slots.length := by
           have := hbots i hi; simp only [Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1
@@ -429,20 +424,20 @@ theorem storW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
           have := valOf_lt w (in4 ins ((T.slot i).o + 4)) (in4_length _ _); simpa [SlotS.vB] using this)
         have h2 := rlpBytes_length_le (beBytes ((T.slot i).vB w ins)) (by omega)
         omega
-  · show (optBuild (holeRef w sb) lfB T.tB).isStub = false
+  · show (optBuild (holeRef w) lfB T.tB).isStub = false
     cases htb : T.tB with
     | none => rfl
     | some t =>
       rw [htb] at htB
       exact OT.build_not_stub _ lfB (fun _ => rfl) t (treeOk_some htB).2.1
-  · intro h; show optBuild (holeRef w sb) lfB T.tB = .empty; simp [h, optBuild]
+  · intro h; show optBuild (holeRef w) lfB T.tB = .empty; simp [h, optBuild]
   · intro e he
     obtain ⟨i, hi, rfl⟩ := List.mem_map.mp he
     have hr := hget (keyNibsOf (T.slot i).key, if (T.slot i).len = 0 then none else some (beBytes (2 * i)))
       (List.mem_map.mpr ⟨i, hi, rfl⟩)
     obtain ⟨hk, hb, _⟩ := hkey i hi
     rw [hk] at hr
-    show (optBuild (holeRef w sb) lfB T.tB).get _ = _
+    show (optBuild (holeRef w) lfB T.tB).get _ = _
     rw [hr]
     congr 1
     split
@@ -450,7 +445,7 @@ theorem storW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
     · next h0 =>
       simp only [Option.map_some, f, valOfSym_B]
       exact cell_of _ _ hb ▸ by rw [if_neg h0]
-  · show setAll (optBuild (holeRef w sb) lfB T.tB) _ = some (optBuild (holeRef w sb) lfA T.tA)
+  · show setAll (optBuild (holeRef w) lfB T.tB) _ = some (optBuild (holeRef w) lfA T.tA)
     rw [← hset]
     congr 1
     simp only [StorS.ws, slotsLog, List.map_map]

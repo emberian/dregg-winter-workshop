@@ -674,6 +674,27 @@ theorem ref_congr {w : Nat → BitVec 64} {d d' : WVec 4} {n : Node} (h : d.vals
 def linkRows (xs ys : List WWord) : List SlabAndRow :=
   List.zipWith SlabAndRow.eqLin (xs.map (·.lin)) (ys.map (·.lin))
 
+/-- `linkRows` without the rows that tie a word to itself: a child whose words are its parent's
+port words (a hole, whose label is the port it sits in) needs none. -/
+def linkNe : List WWord → List WWord → List SlabAndRow
+  | x :: xs, y :: ys => (if x.idx = y.idx then [] else [SlabAndRow.eqLin x.lin y.lin]) ++ linkNe xs ys
+  | _, _ => []
+
+theorem linkNe_vals (w : Nat → BitVec 64) : ∀ (xs ys : List WWord), xs.length = ys.length →
+    (∀ r ∈ linkNe xs ys, r.Sat w) → xs.map (·.val w) = ys.map (·.val w)
+  | [], [], _, _ => rfl
+  | x :: xs, y :: ys, hl, h => by
+    simp only [linkNe, List.mem_append] at h
+    have hr := linkNe_vals w xs ys (by simpa using hl) (fun r hr => h r (.inr hr))
+    have hx : x.val w = y.val w := by
+      by_cases hxy : x.idx = y.idx
+      · cases x; cases y; simp only at hxy; subst hxy; rfl
+      · have h1 := h (SlabAndRow.eqLin x.lin y.lin) (.inl (by simp [hxy]))
+        rw [eqLin_sat_iff, WWord.eval_lin, WWord.eval_lin] at h1; exact h1
+    simp only [List.map_cons, hx, hr]
+  | [], _ :: _, hl, _ => by simp at hl
+  | _ :: _, [], hl, _ => by simp at hl
+
 /-- An unsatisfiable row: a lane the layout does not hold. -/
 def noLane : SlabM Unit := emitRow ⟨.const 1#64, .const 1#64, .zero⟩
 
@@ -712,14 +733,14 @@ theorem pathOk_lv (w : Nat → BitVec 64) (o : Nat) (bs : Raw)
 /-- Rows tying each child's words to a branch lane's ports, the first at word `k`. -/
 def kidLinks (o : Nat) : Nat → List (Nat × WVec 4) → List SlabAndRow
   | _, [] => []
-  | k, (_, d) :: ds => linkRows (laneWs o k 4) d.words ++ kidLinks o (k + 4) ds
+  | k, (_, d) :: ds => linkNe (laneWs o k 4) d.words ++ kidLinks o (k + 4) ds
 
 theorem kidLinks_rel (w : Nat → BitVec 64) (o : Nat) : ∀ (k : Nat) (ds : List (Nat × WVec 4)) (ns : List (Nat × Node)),
     (∀ r ∈ kidLinks o k ds, r.Sat w) → KidsRel w ds ns → KidsRel (lv w o) (kidPorts k (ds.map (·.1))) ns
   | _, [], [], _, _ => trivial
   | k, (j, d) :: ds, (j', n) :: ns, hr, ⟨hj, hd, hrest⟩ => by
     simp only [kidLinks, List.mem_append] at hr
-    have hv := eqRows_vals w (laneWs o k 4) d.words (by simp [laneWs, d.len_eq]) (fun r h => hr r (.inl h))
+    have hv := linkNe_vals w (laneWs o k 4) d.words (by simp [laneWs, d.len_eq]) (fun r h => hr r (.inl h))
     refine ⟨hj, ref_lv.2 (ref_congr ?_ hd), kidLinks_rel w o (k + 4) ds ns (fun r h => hr r (.inr h)) hrest⟩
     show d.words.map (·.val w) = ((ww4 k).map (shW o)).map (·.val w)
     rw [← vals_lv, ww4_vals, hv]
@@ -754,7 +775,7 @@ def extUse (L : List Entry) (r : Nat) (p : List Nat) (c : WVec 4) : SlabM (WVec 
   | none => do noLane; pure (wv4 0)
   | some (o, d) => do
     emitRows (eqConstRows (laneWs o 0 (pwN l)) (packW (hp p false)))
-    emitRows (linkRows (laneWs o (pwN l) 4) c.words)
+    emitRows (linkNe (laneWs o (pwN l) 4) c.words)
     pure (shV o d)
 
 theorem extUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (r : Nat) (p : List Nat)
@@ -769,7 +790,7 @@ theorem extUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w 
     apply (emitRows_sound w _).step; intro _ h1
     refine (emitRows_sound w _).step fun _ h2 => SlabSound.pure w _ fun n hn => ?_
     have hp1 := eqConstRows_vals w _ _ (by simp [laneWs, (packW_bytes _).2, pwN]) h1
-    have hp2 := eqRows_vals w (laneWs o (pwN (hp p false).length) 4) c.words (by simp [laneWs, c.len_eq]) h2
+    have hp2 := linkNe_vals w (laneWs o (pwN (hp p false).length) 4) c.words (by simp [laneWs, c.len_eq]) h2
     refine hashed_lv.1 (hf p n hnp (pathOk_lv w o _ hp1) (ref_lv.2 (ref_congr ?_ hn)))
     show c.words.map (·.val w) = ((ww4 _).map (shW o)).map (·.val w)
     rw [← vals_lv, ww4_vals, hp2]
@@ -980,59 +1001,59 @@ theorem skeyUse_noPub (L : List Entry) (r : Nat) (x : List WWord) (key : List (B
 
 mutual
 /-- The reference words of a tree's top: each extension and branch its template's lane `r`. -/
-def digT (L : List Entry) (sb : Nat) (bots : Nat → WVec 4) : OT → SlabM (WVec 4)
+def digT (L : List Entry) (bots : Nat → WVec 4) : OT → SlabM (WVec 4)
   | .leaf i => pure (bots i)
-  | .hole h => pure (holeV sb h)
+  | .hole h => pure (holeV h)
   | .ext r p c => do
-    let d ← digT L sb bots c
+    let d ← digT L bots c
     extUse L r p d
   | .br r kids => do
-    let ds ← digKids L sb bots kids
+    let ds ← digKids L bots kids
     brUse L r ds
-def digKids (L : List Entry) (sb : Nat) (bots : Nat → WVec 4) : OKids → SlabM (List (Nat × WVec 4))
+def digKids (L : List Entry) (bots : Nat → WVec 4) : OKids → SlabM (List (Nat × WVec 4))
   | .nil => pure []
   | .cons j t rest => do
-    let d ← digT L sb bots t
-    let r ← digKids L sb bots rest
+    let d ← digT L bots t
+    let r ← digKids L bots rest
     pure ((j, d) :: r)
 end
 
 mutual
 /-- **The reference words of an opened trie.** If every leaf of `t` is hashed by its parent with
-the words `bots i`, every accepted witness of `digT L sb bots t` whose lanes hold gives words that
-are the reference of the node `t` spells over the hole references `holeRef w sb`, and its digest
+the words `bots i`, every accepted witness of `digT L bots t` whose lanes hold gives words that
+are the reference of the node `t` spells over the hole references `holeRef w`, and its digest
 when the top is not a hole. -/
-theorem digT_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (sb : Nat)
+theorem digT_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L)
     (bots : Nat → WVec 4) (lf : Nat → Node) :
     ∀ t : OT, t.NibsOk → (∀ i ∈ t.bots, Hashed w (bots i) (lf i)) →
-      SlabSound w (digT L sb bots t) (fun d => Ref w d (t.build (holeRef w sb) lf) ∧
-        (t.isHole = false → Hashed w d (t.build (holeRef w sb) lf)))
+      SlabSound w (digT L bots t) (fun d => Ref w d (t.build (holeRef w) lf) ∧
+        (t.isHole = false → Hashed w d (t.build (holeRef w) lf)))
   | .leaf i, _, hb => SlabSound.pure w _ ⟨(hb i (by simp [OT.bots])).ref, fun _ => hb i (by simp [OT.bots])⟩
   | .hole h, _, _ => SlabSound.pure w _ ⟨rfl, fun h' => by simp [OT.isHole] at h'⟩
   | .ext r p c, hn, hb => by
     unfold digT
-    apply (digT_sound w L hL sb bots lf c hn.2.2 (fun i hi => hb i (by simpa [OT.bots] using hi))).step
+    apply (digT_sound w L hL bots lf c hn.2.2 (fun i hi => hb i (by simpa [OT.bots] using hi))).step
     intro d ⟨hd, _⟩
     refine (extUse_sound w L hL r p d hn.1).weaken fun out hout => ?_
-    have hH : Hashed w out (OT.build (holeRef w sb) lf (.ext r p c)) := hout _ hd
+    have hH : Hashed w out (OT.build (holeRef w) lf (.ext r p c)) := hout _ hd
     exact ⟨hH.ref, fun _ => hH⟩
   | .br r kids, hn, hb => by
     unfold digT
-    apply (digKids_sound w L hL sb bots lf kids hn (fun i hi => hb i (by simpa [OT.bots] using hi))).step
+    apply (digKids_sound w L hL bots lf kids hn (fun i hi => hb i (by simpa [OT.bots] using hi))).step
     intro ds hds
     refine (brUse_sound w L hL r ds).weaken fun out hout => ?_
-    have hH : Hashed w out (OT.build (holeRef w sb) lf (.br r kids)) := hout _ hds
+    have hH : Hashed w out (OT.build (holeRef w) lf (.br r kids)) := hout _ hds
     exact ⟨hH.ref, fun _ => hH⟩
-theorem digKids_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (sb : Nat)
+theorem digKids_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L)
     (bots : Nat → WVec 4) (lf : Nat → Node) :
     ∀ ks : OKids, ks.NibsOk → (∀ i ∈ ks.bots, Hashed w (bots i) (lf i)) →
-      SlabSound w (digKids L sb bots ks) (fun ds => KidsRel w ds (ks.build (holeRef w sb) lf))
+      SlabSound w (digKids L bots ks) (fun ds => KidsRel w ds (ks.build (holeRef w) lf))
   | .nil, _, _ => SlabSound.pure w _ trivial
   | .cons j t rest, hn, hb => by
     unfold digKids
-    apply (digT_sound w L hL sb bots lf t hn.1 (fun i hi => hb i (by simp [OKids.bots, hi]))).step
+    apply (digT_sound w L hL bots lf t hn.1 (fun i hi => hb i (by simp [OKids.bots, hi]))).step
     intro d hd
-    apply (digKids_sound w L hL sb bots lf rest hn.2 (fun i hi => hb i (by simp [OKids.bots, hi]))).step
+    apply (digKids_sound w L hL bots lf rest hn.2 (fun i hi => hb i (by simp [OKids.bots, hi]))).step
     intro r hr
     exact SlabSound.pure w _ ⟨rfl, hd.1, hr⟩
 end
@@ -1040,15 +1061,15 @@ end
 #assert_std_axioms digT_sound
 
 mutual
-theorem digT_noPub (L : List Entry) (sb : Nat) (bots : Nat → WVec 4) : ∀ t : OT, Sym.NoPub (digT L sb bots t)
+theorem digT_noPub (L : List Entry) (bots : Nat → WVec 4) : ∀ t : OT, Sym.NoPub (digT L bots t)
   | .leaf _ => Sym.NoPub.pure _
   | .hole _ => Sym.NoPub.pure _
-  | .ext _ _ c => Sym.NoPub.bind (digT_noPub L sb bots c) fun _ => extUse_noPub _ _ _ _
-  | .br _ kids => Sym.NoPub.bind (digKids_noPub L sb bots kids) fun _ => brUse_noPub _ _ _
-theorem digKids_noPub (L : List Entry) (sb : Nat) (bots : Nat → WVec 4) : ∀ k : OKids, Sym.NoPub (digKids L sb bots k)
+  | .ext _ _ c => Sym.NoPub.bind (digT_noPub L bots c) fun _ => extUse_noPub _ _ _ _
+  | .br _ kids => Sym.NoPub.bind (digKids_noPub L bots kids) fun _ => brUse_noPub _ _ _
+theorem digKids_noPub (L : List Entry) (bots : Nat → WVec 4) : ∀ k : OKids, Sym.NoPub (digKids L bots k)
   | .nil => Sym.NoPub.pure _
-  | .cons _ t rest => Sym.NoPub.bind (digT_noPub L sb bots t) fun _ =>
-      Sym.NoPub.bind (digKids_noPub L sb bots rest) fun _ => Sym.NoPub.pure _
+  | .cons _ t rest => Sym.NoPub.bind (digT_noPub L bots t) fun _ =>
+      Sym.NoPub.bind (digKids_noPub L bots rest) fun _ => Sym.NoPub.pure _
 end
 
 /-! ## Which template a node uses -/

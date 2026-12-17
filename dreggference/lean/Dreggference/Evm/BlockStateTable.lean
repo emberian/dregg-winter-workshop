@@ -90,14 +90,16 @@ theorem block_state_table (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 
 #assert_std_axioms block_state_table
 
 /-- **The circuit a receiver computes from the bytes it is sent.** `block_state_table` for
-`stateCircuit B` where `B` is what `BlockStateKey.receive` derives from the bytes `bs` (the
+`stateCircuit B` (which is `BlockStateKey.stateKey bs`: `L` is `B.lanes`) where `B` is what
+`BlockStateKey.receive` derives from the bytes `bs` (the
 encoded trie before, keys and leaf shapes; the trie after, the offsets and the lanes derived, and
 `BlockS.ok` checked by the receiver): no shape enters beyond the bytes.
 
 Who discharges the hypotheses: `hB` the receiver, by computing `receive bs`; `hsat` the state
 circuit's prover, through the verifier of a proof for `stateKey bs`; the rest as in
 `block_state_table`. -/
-theorem block_state_table_bytes (bs : ByteArray) {B : BlockS} (hB : BlockStateKey.receive bs = .ok B)
+theorem block_state_table_bytes (bs : ByteArray) {B : BlockS} {L : List NodeTmpl.Entry}
+    (hB : BlockStateKey.receive bs = .ok (B, L))
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (stateCircuit B).Sat pubIo w)
     {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List Jaune.Transaction}
     (hdec : blk.transactions.mapM (decodeTransaction (initBlockContext fork parent blk.header).rules) = .ok txs)
@@ -110,7 +112,7 @@ theorem block_state_table_bytes (bs : ByteArray) {B : BlockS} (hB : BlockStateKe
     (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0) :
     Collision ∨ ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
       ∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1 :=
-  block_state_table B (BlockStateKey.receive_ok hB) hsat hdec ss P0 hP0 hch ops hops hv T0 hT0 hr0
+  block_state_table B (BlockStateKey.receive_ok hB).1 hsat hdec ss P0 hP0 hch ops hops hv T0 hT0 hr0
 
 #assert_std_axioms block_state_table_bytes
 

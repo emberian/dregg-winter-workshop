@@ -237,7 +237,8 @@ def Ins.put (I : Ins) (ws : List UInt64) : Ins × Nat := (⟨I.words ++ ws.toArr
 
 /-- A storage trie's shape before and its inputs: open it at the touched slots (so that their writes
 go through on symbols); the trie after is the receiver's to derive (`BlockStateKey.derive`). -/
-def storShape (S0 : Node) (slots : Array (U256 × Nat × Nat)) (I : Ins) : Except String (StorS × Ins × Census) := do
+def storShape (S0 : Node) (slots : Array (U256 × Nat × Nat)) (I : Ins) :
+    Except String (StorS × Ins × Census × Array Raw) := do
   let keys := (slots.toList.zipIdx).map fun ((k, _, _), i) => (keyNibs (kec k.toBytes), i)
   let wsSym := (slots.toList.zipIdx).map fun ((k, _, v'), i) =>
     (keyNibs (kec k.toBytes), if lenOf v' = 0 then none else some (beBytes (2 * i + 1)))
@@ -247,7 +248,7 @@ def storShape (S0 : Node) (slots : Array (U256 × Nat × Nat)) (I : Ins) : Excep
       match openLoop S keys slots.size wsSym with
       | .ok (t, st) => pure (some t, st)
       | .error e => throw s!"storage before: {e}"
-  -- inputs: each touched slot (slot word, before, after), each extra leaf (its word), the holes
+  -- inputs: each touched slot (slot word, before, after), each extra leaf (its word)
   let mut I := I
   let mut ss : Array SlotS := #[]
   for (k, v, v') in slots do
@@ -259,10 +260,8 @@ def storShape (S0 : Node) (slots : Array (U256 × Nat × Nat)) (I : Ins) : Excep
     let (I', o) := I.put (List.replicate 4 0 ++ limbs v ++ List.replicate 8 0)
     I := I'
     ss := ss.push { key := kwOf (nibsBytes path), o, len := lenOf v, len' := lenOf v, extra := true, sm := decide (0 < v) && decide (v < 128), sm' := decide (0 < v) && decide (v < 128) }
-  let (I', ho) := I.put (st.holes.toList.flatMap leW)
-  I := I'
   let cB := match tB with | some t => censusOT t | none => {}
-  pure ({ tB, tA := none, ho, slots := ss.toList }, I, cB)
+  pure ({ tB, tA := none, slots := ss.toList }, I, cB, st.holes)
 
 /-- The real storage tries a storage shape spells, with the hole digests and the slot words. -/
 def storReal (T : StorS) (holes : Nat → Raw) (vB vA : Nat → Nat) : Node × Node :=
@@ -281,6 +280,10 @@ structure Built where
   input offsets (`BlockStateKey.offsets`) to compare with the receiver's. -/
   B : BlockS
   ins : Ins
+  /-- The hole digests of the state trie, and of each opened storage trie by account, in
+  preorder (the order `BlockStateKey.decode` numbers them). -/
+  holesA : Array Raw
+  holesS : Array (Nat × Array Raw)
   census : Census
   storCensus : Census
   extrasA : Nat
@@ -335,25 +338,38 @@ def blockShape (T0 : Node) (recs : Array AcctRec) : Except String Built := do
   -- storage tries
   let mut sc : Census := {}
   let mut extrasS := 0
+  let mut holesS : Array (Nat × Array Raw) := #[]
   for a in recs, i in [0:m] do
     match a.stor with
     | none => pure ()
     | some S0 =>
-      let (T, I', c) ← (storShape S0 a.slots I).mapError (s!"0x{a.addr.toHex}: " ++ ·)
+      let (T, I', c, hs) ← (storShape S0 a.slots I).mapError (s!"0x{a.addr.toHex}: " ++ ·)
       I := I'
+      holesS := holesS.push (i, hs)
       sc := sc + c
       extrasS := extrasS + (T.slots.filter (·.extra)).length
       accts := accts.set! i { accts[i]! with sto := some T }
-  let (I', ho) := I.put (st.holes.toList.flatMap leW)
-  I := I'
-  let B0 : BlockS := { tB, tA := tB, ho, accts := accts.toList, nIns := I.words.size, lib := [] }
+  let B0 : BlockS := { tB, tA := tB, accts := accts.toList, nIns := I.words.size, lib := [] }
   let inserts := (recs.filter fun a => a.pre.isNone && a.post.isSome).size
   let removals := (recs.filter fun a => a.pre.isSome && a.post.isNone).size
-  pure { B := B0, ins := I, census := censusOT tB, storCensus := sc, extrasA := st.extras.size,
+  pure { B := B0, ins := I, holesA := st.holes, holesS, census := censusOT tB, storCensus := sc, extrasA := st.extras.size,
          extrasS := extrasS, inserts := inserts, removals := removals }
 
-/-- The roots of the real tries the shape `B` spells with the input words `I`: before and after. -/
-def realRoots (B : BlockS) (I : Ins) : Raw × Raw :=
+/-- Each hole's label in the receiver's shape `B` with its digest: the labels of each trie before
+in preorder, beside the digests the opener recorded in the same order. -/
+def holeDigests (B : BlockS) (b : Built) : Array (Nat × Raw) := Id.run do
+  let mut out : Array (Nat × Raw) := (B.tB.holes.zip b.holesA.toList).toArray
+  for (i, hs) in b.holesS do
+    match (B.acct i).sto with
+    | some T => match T.tB with
+      | some t => out := out ++ (t.holes.zip hs.toList).toArray
+      | none => pure ()
+    | none => pure ()
+  return out
+
+/-- The roots of the real tries the shape `B` spells with the input words `I` and the hole digests
+`hd` (by label): before and after. -/
+def realRoots (B : BlockS) (I : Ins) (hd : Nat → Raw) : Raw × Raw :=
   let holeD (o : Nat) (h : Nat) : Raw := (List.range 4).flatMap fun k =>
     (List.range 8).map fun j => UInt8.ofNat ((I.words.getD (o + 4 * h + k) 0).toNat / 256 ^ j)
   let valOfAcct (A : AcctS) (after : Bool) (sroot : Raw) : Raw :=
@@ -364,15 +380,15 @@ def realRoots (B : BlockS) (I : Ins) : Raw × Raw :=
     let A := B.acct i
     match A.sto with
     | some T =>
-      let (SB, SA) := storReal T (holeD T.ho) (fun j => natAt I ((T.slot j).o + 4))
+      let (SB, SA) := storReal T hd (fun j => natAt I ((T.slot j).o + 4))
         (fun j => if (T.slot j).extra then natAt I ((T.slot j).o + 4) else natAt I ((T.slot j).o + 8))
       (rootOf SB, rootOf SA)
     | none =>
       let s := if A.pre.isSome then holeD (A.o + 28) 0 else kec [0x80]
       (s, s)
-  let PBr := B.tB.build (fun h => rlpBytes (holeD B.ho h)) fun i =>
+  let PBr := B.tB.build (fun h => rlpBytes (hd h)) fun i =>
     .leaf (B.pB i) (valOfAcct (B.acct i) false (sroots.getD i ([], [])).1)
-  let PAr := B.tA.build (fun h => rlpBytes (holeD B.ho h)) fun i =>
+  let PAr := B.tA.build (fun h => rlpBytes (hd h)) fun i =>
     .leaf (B.pA i) (valOfAcct (B.acct i) true (sroots.getD i ([], [])).2)
   (rootOf PBr, rootOf PAr)
 
@@ -446,13 +462,17 @@ structure Solved where
   badCalls : Nat
   badTmpls : Array String
 
-def solve (circ : Dsig.Compiler.SlabCall.Circuit) (L : List Entry) (ins : Array UInt64) : Solved := Id.run do
+def solve (circ : Dsig.Compiler.SlabCall.Circuit) (L : List Entry) (ins : Array UInt64) (pre : Array (Nat × UInt64)) :
+    Solved := Id.run do
   let n := circ.base.numWords
   let mut W : Array UInt64 := Array.replicate n 0
   let mut known : Array Bool := Array.replicate n false
   for i in [0:ins.size] do
     W := W.set! (8 + i) ins[i]!
     known := known.set! (8 + i) true
+  for (i, v) in pre do
+    W := W.set! i v
+    known := known.set! i true
   let es := L.toArray
   let scheds := es.map fun e => e.c.schedule (List.range e.t.nIn)
   let mut pendL : Array (Nat × Nat) := #[]
@@ -575,6 +595,8 @@ def receiveTimed (bytes : ByteArray) : IO (Option (BlockS × List Entry × Dsig.
     | Except.error e => e
   let Except.ok B2 := B2 | return none
   let B ← timed "assign lanes" (fun _ => assignLanes B2) fun B => s!"{B.lib.length} templates"
+  let L ← timed "template layout (lanes, each template lifted)" (fun _ => B.lanes) fun L => s!"{L.length} entries"
+  let B ← timed "label holes by their ports" (fun _ => labelHoles L B) fun B => s!"{B.tB.holes.length} holes in the state trie"
   let a1 ← timed "ok: accounts" (fun _ => (List.range B.accts.length).all (fun i => (B.acct i).ok)) toString
   let a2 ← timed "ok: trie before" (fun _ => treeOk (some B.tB) (fun i => decide (i < B.accts.length) &&
     ((B.acct i).extra || (B.acct i).pre.isSome))) toString
@@ -583,7 +605,6 @@ def receiveTimed (bytes : ByteArray) : IO (Option (BlockS × List Entry × Dsig.
   let a4 ← timed "ok: the writes on symbols (SymOk)" (fun _ =>
     SymOk (B.tB.build symHole B.lfB) (B.tA.build symHole B.lfA) B.ws B.reads) toString
   let a5 ← timed "ok: keys distinct" (fun _ => decide (B.touched.map fun i => keyNibsOf (B.acct i).key).Nodup) toString
-  let L ← timed "template layout (lanes, each template lifted)" (fun _ => B.lanes) fun L => s!"{L.length} entries"
   let a6 ← timed "ok: Entry.ok of every template" (fun _ => L.all Entry.ok) toString
   let ok := a1 && a2 && a3 && a4 && a5 && a6
   let circ ← timed "the circuit (stateOf B L)" (fun _ => stateOf B L) fun c =>
@@ -636,7 +657,9 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
   let ok := true
   if offsets B != offsets b.B then
     IO.println "the receiver's input offsets are not the emitter's"; return 1
-  let (rootBefore, rootAfter) := realRoots B b.ins
+  let hds := holeDigests B b
+  let hdm : Std.HashMap Nat Raw := hds.foldl (fun m (h, d) => m.insert h d) {}
+  let (rootBefore, rootAfter) := realRoots B b.ins (fun h => hdm.getD h [])
   IO.println s!"the circuit's trie before {if rootBefore = word32 r.preRoot then "has" else "does NOT have"} header N-1's state root; after {if rootAfter = word32 r.postRoot then "has" else "does NOT have"} header N's"
   let c := b.census + censusOT B.tA
   let s := b.storCensus + ((B.accts.filterMap (·.sto)).map fun T => match T.tA with
@@ -692,7 +715,8 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
     IO.FS.writeFile s!"{o}/block_state_templates.tsv" <| String.join <| L.map fun e =>
       s!"{repr e.t}\t{e.count}\t{e.n}\t{e.c.base.andRows.length}\t{calls e}\t{terms e}\n"
     let t1 ← IO.monoMsNow
-    let sv := solve circ L b.ins.words
+    let pre := hds.flatMap fun (h, d) => ((leW d).zipIdx.map fun (v, k) => (h + k, v)).toArray
+    let sv := solve circ L b.ins.words pre
     IO.println s!"witness: {sv.W.size} words solved in {(← IO.monoMsNow) - t1} ms; undefined {sv.undefined}, own rows failing {sv.badRows}, lane rows failing {sv.badLaneRows}, calls failing {sv.badCalls}"
     for m in sv.badTmpls.extract 0 12 do IO.println s!"  {m}"
     let pubW := sv.W.extract 0 8
