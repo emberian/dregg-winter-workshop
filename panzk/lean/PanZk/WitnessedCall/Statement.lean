@@ -220,9 +220,10 @@ def innerSplit (inner : Bytes) : Option (Bytes × Nat) :=
   | t :: revContent => some (revContent.reverse, t)
 
 /-- One direction's application data from its first application traffic secret: every record
-opens under the current key at its sequence number; a `KeyUpdate` handshake message (RFC 8446
-§4.6.3) moves to the next secret and restarts the count; the stream must end with the peer's
-`close_notify` alert and nothing after it. -/
+opens under the current key at its sequence number; a record holding one `KeyUpdate` handshake
+message (RFC 8446 §4.6.3, `request_update` 0 or 1) moves to the next secret and restarts the
+count; a record holding one `NewSessionTicket` (§4.6.1, which servers send after the handshake)
+is passed over; the stream must end with the peer's `close_notify` alert and nothing after it. -/
 def appStream (P : Primitives) : Bytes → Nat → List Bytes → Option Bytes
   | _, _, [] => none
   | secret, seq, rec :: rest =>
@@ -230,7 +231,9 @@ def appStream (P : Primitives) : Bytes → Nat → List Bytes → Option Bytes
     if rec.take 3 = [23, 3, 3] ∧ 5 + 16 ≤ rec.length then
       match P.chachaPolyOpen key (recordNonce iv seq) (rec.take 5) (rec.drop 5) >>= innerSplit with
       | some (content, 23) => (appStream P secret (seq + 1) rest).map (content ++ ·)
-      | some ([24, 0, 0, 1, _], 22) => appStream P (nextSecret P secret) 0 rest
+      | some ([24, 0, 0, 1, x], 22) => if x ≤ 1 then appStream P (nextSecret P secret) 0 rest else none
+      | some (4 :: l2 :: l1 :: l0 :: body, 22) =>
+        if 65536 * l2 + 256 * l1 + l0 = body.length then appStream P secret (seq + 1) rest else none
       | some ([1, 0], 21) => if rest = [] then some [] else none
       | _ => none
     else none
