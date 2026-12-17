@@ -31,12 +31,14 @@ and Fiat–Shamir soundness for that profile are still under study.
 | `dreggfi-bonsai-eth` | persvati | Verify the grant and funding, share the device lock with Solana, journal vouchers and collect against ETH escrow |
 | `dreggfi-lab` | workhorse | Isolated market, projection and tab operations with disposable inputs. The unit runs `protocol_lab_serve`, which is a cargo example of `dreggference-node`, not an installed binary target |
 | `dreggfi-relay` | hbox | Pool ledger, encrypted delivery, wallet submissions, native deposit and PayWord history reconciliation |
-| `dreggfi-sponsor` | hbox | Persistent submission journal, signature budget, verification stages and worker collection |
+| `dreggfi-sponsor` | hbox | `payword-settlement sponsor`: persistent submission journal, signature budget and worker collection; reports to the worker's sponsor routes with requests signed by the fee payer |
 | `dreggfi-model` | persvati | GGUF digest and optional client reports |
-| `dreggfi-bonsai` | persvati | One private lease at a time, encrypted GPU projections and durable vouchers |
+| `dreggfi-bonsai` | persvati | One private lease at a time, encrypted GPU projections and durable vouchers; serves the sponsor routes and records a settlement only after its own Devnet read |
 
 The [unit files and gateway](../../dreggference/web/ops) are in the workshop. Caddy lives in `dregg-infra/edge/anchor/Caddyfile`.
 Each network has one description under [ops/network](../../dreggference/web/ops/network): `devnet.json` holds the addresses of these four hosts and `local.json` a loopback stack. The gateway reads its `gateway` object, `market-node` its `market` object and `fi-stack` its `stack` object. No address is compiled into the gateway. The worker listens on loopback only and is reached by its iroh endpoint ID (see Reaching a worker). WSS terminates at the edge. The gateway can observe the grant, sizes and timing. The buyer retains the prompt, secret probes, decryption material and result. The worker learns the lease and encrypted requests. This transport provides no network anonymity guarantee.
+
+To run the market roles on one machine, `fi-stack up dreggference/web/ops/network/local.json NEW_RUN_DIR` starts the funding peer and the operator from `local.json` (see [Running separate roles](market-node.md#running-separate-roles)). The `fi_journey` test of `dreggference-node` walks a funded signed-replay purchase against that stack on the generated model. `local.json` starts only those two roles: it has no process entries for the gateway, the wallet relay or the lab.
 
 ## Sepolia installation
 
