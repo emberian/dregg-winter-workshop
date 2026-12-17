@@ -768,22 +768,32 @@ impl ArxProgram {
     /// [`ArxProgram::slot_weights`] for a group's rows of 128 bits with the bit weights `bitw`: the
     /// weights of the positions of the group's sub-slots A (`2^(sa + half)` entries, position
     /// `(h << sa) | bit` for the instance in half `h`) and B (`2^(sb + half)`, empty when the slot
-    /// is not split), and the constant.
-    fn group_weights(&self, bitw: &[BinExt; BITS], eq_k: &[BinExt], sides: [BinExt; 3]) -> (Vec<BinExt>, Vec<BinExt>, BinExt) {
+    /// is not split), and the constant. One entry per `(eq_k, sides)` of `each`; the walks of every
+    /// entry and half run as tasks of their own.
+    fn group_weights(&self, bitw: &[BinExt; BITS], each: &[(&[BinExt], [BinExt; 3])]) -> Vec<(Vec<BinExt>, Vec<BinExt>, BinExt)> {
         let hv = self.half_vars();
+        let per = self.per_word();
         let (sa, sb) = self.sub;
-        let mut out_a = vec![BinExt::ZERO; 1 << (sa + hv)];
-        let mut out_b = sb.map_or_else(Vec::new, |sb| vec![BinExt::ZERO; 1 << (sb + hv)]);
-        let mut cst = BinExt::ZERO;
-        for h in 0..self.per_word() {
-            let (ws, c) = self.slot_weights(bitw, h, eq_k, sides);
-            cst ^= c;
-            out_a[h << sa..(h + 1) << sa].copy_from_slice(&ws[..1 << sa]);
-            if let Some(sb) = sb {
-                out_b[h << sb..(h + 1) << sb].copy_from_slice(&ws[1 << sa..(1 << sa) + (1 << sb)]);
-            }
-        }
-        (out_a, out_b, cst)
+        let walks = par::map_range(each.len() * per, 1, |t| {
+            let (eq_k, sides) = each[t / per];
+            self.slot_weights(bitw, t % per, eq_k, sides)
+        });
+        walks
+            .chunks(per)
+            .map(|halves| {
+                let mut out_a = vec![BinExt::ZERO; 1 << (sa + hv)];
+                let mut out_b = sb.map_or_else(Vec::new, |sb| vec![BinExt::ZERO; 1 << (sb + hv)]);
+                let mut cst = BinExt::ZERO;
+                for (h, (ws, c)) in halves.iter().enumerate() {
+                    cst ^= *c;
+                    out_a[h << sa..(h + 1) << sa].copy_from_slice(&ws[..1 << sa]);
+                    if let Some(sb) = sb {
+                        out_b[h << sb..(h + 1) << sb].copy_from_slice(&ws[1 << sa..(1 << sa) + (1 << sb)]);
+                    }
+                }
+                (out_a, out_b, cst)
+            })
+            .collect()
     }
 
     /// The `C` side of a group's rows summed by column: `out[64 (k & 1) + h w + b] =
@@ -1488,8 +1498,11 @@ impl Coprocessor for ArxCo<'_> {
         let gamma = tx.draw_challenge();
         let bitw = skip::domain().bit_weights(out.lambda);
         let (s_k, s_g) = out.point.split_at(kv - 1);
-        let (ws_a, ws_b, _) = p.group_weights(&bitw, &eq_table(s_k), [BinExt::ONE, gamma, BinExt::ZERO]);
-        let (wt_a, wt_b, _) = p.group_weights(&bitw, &eq_tau_k, [BinExt::ZERO, BinExt::ZERO, BinExt::ONE]);
+        let eq_s_k = eq_table(s_k);
+        let mut weights = p
+            .group_weights(&bitw, &[(&eq_s_k, [BinExt::ONE, gamma, BinExt::ZERO]), (&eq_tau_k, [BinExt::ZERO, BinExt::ZERO, BinExt::ONE])])
+            .into_iter();
+        let ((ws_a, ws_b, _), (wt_a, wt_b, _)) = (weights.next().expect("two"), weights.next().expect("two"));
         let scal_s = self.part_scalars(gamma);
         let scal_t: Vec<BinExt> =
             skip::region_scalars(&tau, alpha, &self.region_vars()).into_iter().map(|r| gamma * gamma * r).collect();
@@ -1562,8 +1575,11 @@ impl Coprocessor for ArxCo<'_> {
         let bitw = skip::domain().bit_weights(zc.lambda);
         let (s_k, s_g) = zc.point.split_at(kv - 1);
         let tau_g = &tau[kv - 1..];
-        let (ws_a, ws_b, cst_s) = p.group_weights(&bitw, &eq_table(s_k), [BinExt::ONE, gamma, BinExt::ZERO]);
-        let (wt_a, wt_b, cst_t) = p.group_weights(&bitw, &eq_table(&tau[..kv - 1]), [BinExt::ZERO, BinExt::ZERO, BinExt::ONE]);
+        let (eq_s_k, eq_tau_k) = (eq_table(s_k), eq_table(&tau[..kv - 1]));
+        let mut weights = p
+            .group_weights(&bitw, &[(&eq_s_k, [BinExt::ONE, gamma, BinExt::ZERO]), (&eq_tau_k, [BinExt::ZERO, BinExt::ZERO, BinExt::ONE])])
+            .into_iter();
+        let ((ws_a, ws_b, cst_s), (wt_a, wt_b, cst_t)) = (weights.next().expect("two"), weights.next().expect("two"));
         let scal_s = self.part_scalars(gamma);
         let rs = skip::region_scalars(&tau, alpha, &region_vars);
         let gamma2 = gamma * gamma;
