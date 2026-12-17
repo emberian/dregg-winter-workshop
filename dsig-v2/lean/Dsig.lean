@@ -244,6 +244,8 @@ import Dsig.Sheetpan.Bs
 import Dsig.Sheetpan.BsSound
 import Dsig.Sheetpan.Chain
 import Dsig.Sheetpan.ChainSound
+import Dsig.Sheetpan.Blocks
+import Dsig.Sheetpan.BlocksSound
 import Dsig.Spine.Wiring
 import Dsig.Spine.WiringBlocks
 import Dsig.Spine.Circuit
@@ -334,6 +336,7 @@ import Dsig.Compiler.SlabCall
 import Dsig.Compiler.SlabCallArx
 import Dsig.Compiler.SlabBlock
 import Dsig.Compiler.SlabPiece
+import Dsig.Compiler.SlabProgramBlocks
 import Dsig.Compiler.SlabRun
 import Dsig.Compiler.FutamuraSlabEmit
 import Dsig.Compiler.SlabPiopSound
