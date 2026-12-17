@@ -76,6 +76,27 @@ pub struct Begin {
 pub struct Prompt {
     pub tokens: Vec<u32>,
     pub temperature: u32,
+    /// Serve the order as an open run ([`OpenRun`]); `None` for ordinary signed replay.
+    pub open: Option<OpenRun>,
+}
+
+/// An open run: the buyer fixes the lease every receipt names and both draw nonces of every
+/// step, so the worker chooses nothing. A buyer agent sends one under its spending grant: the
+/// operator admits the purchase (`market_authority::PurchaseBook::admit`) with `order` =
+/// the SHA-256 of `lease` and the reservation, and the reservation's amount.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OpenRun {
+    pub lease: [u8; 32],
+    /// `(client, server)` nonces of each step.
+    pub draws: Vec<([u8; 32], [u8; 32])>,
+    /// The buyer's spending grant to the agent (`dregg_authmesh::GrantRecord` bytes).
+    pub grant: Vec<u8>,
+    /// The pin of the buyer's principal, as the buyer's name resolves it.
+    pub buyer: [u8; 32],
+    /// The agent's ML-DSA-44 public key.
+    pub agent: Vec<u8>,
+    /// The agent's tag on its presentation of the grant for this purchase.
+    pub tag: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -134,6 +155,7 @@ private_debug!(
     Activation,
     Begin,
     Prompt,
+    OpenRun,
     Authenticate,
     Offer,
     Prove,
@@ -201,6 +223,7 @@ mod tests {
         let p = MarketProtocol::Prompt(Prompt {
             tokens: vec![145],
             temperature: 145,
+            open: None,
         });
         for request in [a, p] {
             assert!(!format!("{request:?}").contains("145"));

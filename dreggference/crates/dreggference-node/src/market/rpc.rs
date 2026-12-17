@@ -276,6 +276,11 @@ fn dispatch(
             return Err("invalid prompt length".into());
         }
         let temperature = m.inner.temperature;
+        let open = m
+            .inner
+            .open
+            .map(|o| open_run(&p.state, p.net, &r, &acceptance, o))
+            .transpose()?;
         let path = p
             .state
             .join("jobs")
@@ -289,6 +294,13 @@ fn dispatch(
         let mut input = temperature.to_le_bytes().to_vec();
         for t in &tokens {
             input.extend_from_slice(&t.to_le_bytes());
+        }
+        if let Some((lease, draws)) = &open {
+            input.extend_from_slice(lease);
+            for (client, server) in draws {
+                input.extend_from_slice(client);
+                input.extend_from_slice(server);
+            }
         }
         let job_digest = sha256(&[b"registered-resident-job/v1", &a.pin, &body, &input]);
         let journal =
@@ -304,7 +316,10 @@ fn dispatch(
             &p.state.join("rows"),
         )?
         .with_session_key(ReceiptPqKey::from_xi(&p.seed));
-        let worker = super::serving_profile(worker);
+        let worker = match open {
+            Some((lease, draws)) => worker.with_open_run(lease, draws),
+            None => super::serving_profile(worker),
+        };
         Ok((worker, file))
     })();
     let (mut worker, file) = match opened {
@@ -328,6 +343,43 @@ fn dispatch(
         &mut p.drop_once,
         &mut p.drop_payment,
     )
+}
+
+/// Admit a buyer agent's open run: its spending grant from the buyer must give the agent
+/// `PURCHASE` on this market's model, and the reservation's amount must fit what is left of the
+/// grant's cap after every purchase this operator has admitted under it (`PurchaseBook`, kept in
+/// `state/purchases.bin`). The purchase names the operator's acceptance as the offer and the
+/// run's lease with the reservation as the order, so one tag pays for one run of one order.
+/// Returns the lease and draws the worker serves.
+fn open_run(
+    state: &Path,
+    net: &dreggference_node::market_network::Deployment,
+    r: &ReservationRequest,
+    acceptance: &Acceptance,
+    o: wire::OpenRun,
+) -> super::Result<([u8; 32], Vec<([u8; 32], [u8; 32])>)> {
+    use dreggference_node::market_authority::PurchaseBook;
+    if o.draws.is_empty() || o.draws.len() > 4096 {
+        return Err("open run needs one draw per step".into());
+    }
+    let agent: [u8; dreggference_wire::mldsa44::MLDSA44_PK_LEN] =
+        o.agent.as_slice().try_into().map_err(|_| "agent key is not an ML-DSA-44 key")?;
+    let grant = dregg_authmesh::GrantRecord::from_bytes(&o.grant).map_err(|e| format!("spending grant: {e:?}"))?;
+    let purchase = super::open_run::OpenRunSpec::purchase(&o.lease, r, acceptance)?;
+    let path = state.join("purchases.bin");
+    let mut book: PurchaseBook = match fs::read(&path) {
+        Ok(bytes) => bincode::deserialize(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PurchaseBook::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let host = dreggference_wire::service_offer::authority::host_id(&net.domain.program, &net.domain.genesis);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    book.admit(&host, &o.buyer, &agent, &grant, &purchase, &o.tag, now)?;
+    let temp = path.with_extension("bin.tmp");
+    fs::write(&temp, bincode::serialize(&book)?)?;
+    File::open(&temp)?.sync_all()?;
+    fs::rename(&temp, &path)?;
+    Ok((o.lease, o.draws))
 }
 
 #[allow(clippy::too_many_arguments)]

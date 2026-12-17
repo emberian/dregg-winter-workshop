@@ -19,6 +19,7 @@ mod rpc_bids;
 mod rpc_client;
 mod rpc_start;
 mod notice;
+mod open_run;
 
 use dreggference_node::paid_service::compact::tree as compact_tree;
 mod operator_claim;
@@ -822,6 +823,13 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     }
     let mut local = None;
     let mut remote: Option<Box<dyn rpc::MarketPeer>> = None;
+    // A buyer agent's open run (`open_run`): its prompt carries the run and the agent's tag on
+    // its spending grant for this order.
+    let open_spec = open_run::OpenRunSpec::from_env()?;
+    let open_message = open_spec
+        .as_ref()
+        .map(|spec| spec.message(&reservation, &acceptance))
+        .transpose()?;
     let open_remote = |path: &std::path::Path, counter| -> Result<_> {
         // An exiting listener can accept connect() and then close before
         // replying. Keep authentication failures terminal. Every new socket
@@ -851,8 +859,11 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                         &lease,
                         &request.prompt,
                         request.temperature_q16,
+                        open_message.clone(),
                     )
                     .map(|(peer, session)| (Box::new(peer) as Box<dyn rpc::MarketPeer>, session))
+                } else if open_message.is_some() {
+                    Err("an open run is bought from an iroh operator".into())
                 } else {
                     resident::start(
                         path,
@@ -911,6 +922,8 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
             history = Some(tracked);
         }
         remote = Some(peer);
+    } else if open_spec.is_some() {
+        return Err("an open run is bought from an iroh operator".into());
     } else {
         purchase = draft.ok_or("missing local purchase")?;
         let operator = local_key.take().unwrap();
@@ -945,6 +958,9 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
             return Err("wrong worker passed authentication".into());
         }
         local = Some(serving_profile(worker.with_session_key(operator)));
+    }
+    if let Some(spec) = &open_spec {
+        purchase.set_open_run(spec.lease, spec.draws.clone())?;
     }
     let mut reconnects = 0u32;
     let mut counter = 3;

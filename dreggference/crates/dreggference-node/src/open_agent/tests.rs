@@ -364,3 +364,59 @@ fn registered_bonsai_thinks_about_its_mail() {
     );
     assert_eq!(agent.cortex.len(), 3);
 }
+
+/// A thought bought as an open run reads back as the same evidence the in-process worker gives:
+/// the receipts an operator signs with the episode's lease and fixed draws are the ones
+/// `OpenWorker::think` signs, and a keeper refuses receipts of another episode or step.
+#[test]
+fn a_thought_bought_as_an_open_run_is_the_episode_s_evidence() {
+    let weights = OpenModel::new(synth_bonsai_model(false, &mut 0x57A9_1ED1)).unwrap();
+    let key = ReceiptPqKey::from_xi(&[8; 32]);
+    let workers = BTreeMap::from([(BOND, (*key.pk(), 100))]);
+    let worker = OpenWorker { weights: &weights, key: &key };
+    let recomputing = OpenHost { workers: &workers, weights: Some(&weights) };
+    let mut agent = genesis(&weights, &[7u32, 8, 21], &[1, 2]);
+    agent.state.fund_mail_gas(3).unwrap();
+    let mail = vec![vec![9u32, 10, 11], vec![40]];
+    let inbox = anchor(&mail, 10, 0x88);
+    let gas = WakeupKind::ExternalMail { mail_gas_escrow: 3 };
+
+    // The order the agent places, served here by the same weights under the order's own lease,
+    // prompt, temperature and nonces, as a market operator serves an open run.
+    let episode = agent.episode(&inbox, &mail).unwrap();
+    let order = agent.open_run(&episode, 2);
+    let run = OpenRun {
+        model: &weights.model,
+        pin: weights.pin,
+        prompt: &order.tokens,
+        temperature: order.temperature_q16,
+        lease: order.lease,
+    };
+    let (_, receipts) = run.issue(2, |step| order.draws[step as usize], &key).unwrap();
+    let bought = BoughtThought { receipts: receipts.clone(), worker: *key.pk() };
+    let direct = agent.keeper_step(&worker, BOND, KEEPER, &inbox, &mail, gas, 0, 2, None).unwrap();
+    let step = agent.keeper_step(&bought, BOND, KEEPER, &inbox, &mail, gas, 0, 2, None).unwrap();
+    assert_eq!(step, direct);
+    agent.apply(&recomputing, inbox, &step).unwrap();
+
+    // Receipts of another episode, out of order, or too few, are not this thought.
+    let other = agent.episode(&anchor(&mail, 10, 0x89), &mail).unwrap();
+    let elsewhere = BoughtThought { receipts: run_receipts(&weights, &key, &agent.open_run(&other, 2)), worker: *key.pk() };
+    assert!(elsewhere.think(&agent.spec, &episode.canonical, &episode.seed, &episode.prompt, 2).is_err());
+    let swapped = BoughtThought { receipts: vec![receipts[1].clone(), receipts[0].clone()], worker: *key.pk() };
+    assert!(swapped.think(&agent.spec, &episode.canonical, &episode.seed, &episode.prompt, 2).is_err());
+    assert!(bought.think(&agent.spec, &episode.canonical, &episode.seed, &episode.prompt, 3).is_err());
+}
+
+fn run_receipts(weights: &OpenModel, key: &ReceiptPqKey, order: &OpenRunOrder) -> Vec<Vec<u8>> {
+    OpenRun {
+        model: &weights.model,
+        pin: weights.pin,
+        prompt: &order.tokens,
+        temperature: order.temperature_q16,
+        lease: order.lease,
+    }
+    .issue(order.draws.len(), |step| order.draws[step as usize], key)
+    .unwrap()
+    .1
+}

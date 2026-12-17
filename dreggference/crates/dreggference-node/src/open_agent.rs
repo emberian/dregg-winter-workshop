@@ -19,6 +19,13 @@
 //! because a receipt that differs from its recomputation was signed by the
 //! worker. Taking that receipt to the bond court is not built here.
 //!
+//! Where the thought comes from is a [`Thinker`]: a worker in process
+//! ([`OpenWorker`]), or the market ([`BoughtThought`]). To buy, the agent
+//! places [`OpenAgent::open_run`] as an ordinary market order (signed offer,
+//! registry, the operator's route) under its spending grant from its buyer;
+//! the operator serves it as an open run (`paid_service::market_rpc::OpenRun`)
+//! and the order's receipts are the thought's.
+//!
 //! The agent pays from its keyless vault. An accepted self-scheduled step
 //! hands its keeper a slice of the epoch's [`AuthGrant`] and opens the
 //! step's pay channel to the worker. The keeper holds the channel's PayWord
@@ -128,6 +135,76 @@ impl OpenWorker<'_> {
                 self.key,
             )
             .map_err(|e| e.to_string())
+    }
+}
+
+/// Where a keeper gets a thought: `count` tokens from `prompt` for the episode whose canonical
+/// prompt and beacon seed are given, with one signed receipt per token.
+pub trait Thinker {
+    fn think(
+        &self,
+        spec: &CommonsMindSpec,
+        canonical_prompt: &Digest50,
+        seed: &Digest50,
+        prompt: &OpenPrompt,
+        count: usize,
+    ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String>;
+}
+
+impl Thinker for OpenWorker<'_> {
+    fn think(
+        &self,
+        spec: &CommonsMindSpec,
+        canonical_prompt: &Digest50,
+        seed: &Digest50,
+        prompt: &OpenPrompt,
+        count: usize,
+    ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+        OpenWorker::think(self, spec, canonical_prompt, seed, prompt, count)
+    }
+}
+
+/// A thought bought from the market: the receipts of an order that a market operator served as
+/// an open run (`paid_service::market_rpc::OpenRun`), with the lease and draws of
+/// [`OpenAgent::open_run`] for this episode, read back from the buyer's order directory. The
+/// keeper takes the tokens the receipts sign after checking, under the worker's key, that every
+/// receipt names this episode's lease and prompt, its step and both nonces the beacon seed
+/// gives; the host then reads and, with weights, recomputes them as it does any thought.
+pub struct BoughtThought {
+    pub receipts: Vec<Vec<u8>>,
+    pub worker: [u8; MLDSA44_PK_LEN],
+}
+
+impl Thinker for BoughtThought {
+    fn think(
+        &self,
+        spec: &CommonsMindSpec,
+        canonical_prompt: &Digest50,
+        seed: &Digest50,
+        prompt: &OpenPrompt,
+        count: usize,
+    ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+        let asked = open::chain_of(&prompt.tokens()).prompt_digest();
+        if self.receipts.len() != count {
+            return Err(format!("bought {} receipts for a {count}-token thought", self.receipts.len()));
+        }
+        let lease = spec.open_weights_lease(canonical_prompt, seed);
+        let mut thought = Vec::with_capacity(count);
+        for (step, bytes) in self.receipts.iter().enumerate() {
+            let signed = open::read(bytes, &self.worker).map_err(|e| e.to_string())?;
+            let (client, server) = CommonsMindSpec::open_weights_draw(seed, step as u64);
+            if signed.lease != lease
+                || signed.prompt != asked
+                || signed.step != step as u64
+                || signed.client_nonce != client
+                || signed.server_nonce != server
+                || signed.temperature != spec.open_weights.temperature_q16
+            {
+                return Err(format!("receipt {step} is not this episode's step"));
+            }
+            thought.push(signed.token);
+        }
+        Ok((thought, self.receipts.clone()))
     }
 }
 
@@ -269,7 +346,55 @@ pub struct Accepted {
     pub keeper_fee: u64,
 }
 
+/// What a keeper buys for one episode: the canonical prompt digest, the beacon seed and the
+/// prompt every step of the thought is drawn from.
+pub struct Episode {
+    pub canonical: Digest50,
+    pub seed: Digest50,
+    pub prompt: OpenPrompt,
+}
+
+/// The order a buyer agent places for an episode's thought as an open run: the lease every
+/// receipt must name, the prompt as raw token ids and the `(client, server)` nonces of each
+/// step, all fixed by the episode so no party chooses a draw.
+pub struct OpenRunOrder {
+    pub lease: [u8; 32],
+    pub tokens: Vec<u32>,
+    pub temperature_q16: u32,
+    pub draws: Vec<([u8; 32], [u8; 32])>,
+}
+
 impl OpenAgent {
+    /// The episode a keeper's step for `inbox` and `mail` thinks about.
+    pub fn episode(&self, inbox: &HostInboxAnchor, mail: &[Vec<u32>]) -> Result<Episode, String> {
+        let spec = &self.spec;
+        let beacon = inbox.beacon.ok_or("open-weights step needs a beacon")?;
+        let pre_root = *self.state.current_tree_root();
+        let cortex_pre = cortex_digest(&self.cortex);
+        let episode_seq = self.state.episode_seq();
+        Ok(Episode {
+            canonical: spec.canonical_prompt_digest(&cortex_pre, &inbox.sealed_inbox_root, episode_seq),
+            seed: spec.open_weights_seed(&pre_root, &inbox.sealed_inbox_root, &beacon.value),
+            prompt: OpenPrompt {
+                constitution: self.constitution.clone(),
+                cortex: self.cortex.clone(),
+                mail: mail.to_vec(),
+            },
+        })
+    }
+
+    /// The open-run order for a `thought_tokens`-token thought about `episode`, which the agent
+    /// buys from the market like any buyer (signed offer, registry, operator route) under its
+    /// spending grant; [`BoughtThought`] reads the order's receipts back.
+    pub fn open_run(&self, episode: &Episode, thought_tokens: usize) -> OpenRunOrder {
+        OpenRunOrder {
+            lease: self.spec.open_weights_lease(&episode.canonical, &episode.seed),
+            tokens: episode.prompt.tokens(),
+            temperature_q16: self.spec.open_weights.temperature_q16,
+            draws: (0..thought_tokens as u64).map(|step| CommonsMindSpec::open_weights_draw(&episode.seed, step)).collect(),
+        }
+    }
+
     /// A keeper's step for mail the host sealed and the beacon it then read
     /// (both in `inbox`; `mail` is what the sealed root opens to). The
     /// keeper asks `worker` for `thought_tokens` tokens and steps the floor
@@ -277,7 +402,7 @@ impl OpenAgent {
     #[allow(clippy::too_many_arguments)]
     pub fn keeper_step(
         &self,
-        worker: &OpenWorker<'_>,
+        worker: &dyn Thinker,
         worker_bond_id: [u8; 32],
         keeper: PrincipalId,
         inbox: &HostInboxAnchor,
@@ -292,14 +417,7 @@ impl OpenAgent {
         let pre_root = *self.state.current_tree_root();
         let cortex_pre = cortex_digest(&self.cortex);
         let episode_seq = self.state.episode_seq();
-        let canonical =
-            spec.canonical_prompt_digest(&cortex_pre, &inbox.sealed_inbox_root, episode_seq);
-        let seed = spec.open_weights_seed(&pre_root, &inbox.sealed_inbox_root, &beacon.value);
-        let prompt = OpenPrompt {
-            constitution: self.constitution.clone(),
-            cortex: self.cortex.clone(),
-            mail: mail.to_vec(),
-        };
+        let Episode { canonical, seed, prompt } = self.episode(inbox, mail)?;
         let (thought, receipts) = worker.think(spec, &canonical, &seed, &prompt, thought_tokens)?;
         let after = next_cortex(&self.cortex, &thought, spec.open_weights.cortex_window);
         let post = self

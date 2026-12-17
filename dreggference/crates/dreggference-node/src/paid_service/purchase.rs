@@ -121,6 +121,13 @@ pub struct Purchase<'a> {
     recovery_required: bool,
 }
 impl<'a> Purchase<'a> {
+    /// Buy this order as an open run: every receipt names `lease`, and step `i` is drawn with
+    /// `draws[i] = (client, server)` (`market_rpc::OpenRun`). Set it on every opening of the
+    /// purchase, before its first step; it cannot change.
+    pub fn set_open_run(&mut self, lease: Word, draws: Vec<(Word, Word)>) -> Result<(), String> {
+        self.client.set_open_run(lease, draws)
+    }
+
     pub fn new(
         model: &'a PaidVerifier<'a>,
         request: &PurchaseRequest,
