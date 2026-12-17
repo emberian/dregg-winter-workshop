@@ -502,6 +502,76 @@ def step (m : Model) (T : Tables) (freqs : Array Nat) (st : State) (tok : Nat) :
   let logits := m.lmHead.applyQ16 c.block (rms c x c.d m.outNorm)
   return ({ pos := st.pos + 1, layers }, logits)
 
+/-! ## Census
+
+What one `step` computes, counted from the configuration and the layer kinds: the input of a
+proof's pricing. `macs` are trit products of the projections; `dense` the `binary32` products
+(the delta-net's `a`/`b` rows and the convolution); `tables` the reads of each table; `round16`
+the results rounded to `binary16` (each one remainder a proof range-checks), `roundFix` the other
+integer roundings (`q̂`, `k̂`, `δ`, the state entries, the logits); `state` the delta-net state
+entries rewritten; `exact` the other exact products of two values (state products, scores, the
+weighted values, the norms' and gates' products); `sqrts` the integer square roots. -/
+
+structure Census where
+  macs : Nat := 0
+  dense : Nat := 0
+  silu : Nat := 0
+  sigmoid : Nat := 0
+  softplus : Nat := 0
+  exp : Nat := 0
+  expQ24 : Nat := 0
+  round16 : Nat := 0
+  roundFix : Nat := 0
+  state : Nat := 0
+  exact : Nat := 0
+  sqrts : Nat := 0
+  deriving Repr
+
+def Census.add (a b : Census) : Census :=
+  { macs := a.macs + b.macs, dense := a.dense + b.dense, silu := a.silu + b.silu
+    sigmoid := a.sigmoid + b.sigmoid, softplus := a.softplus + b.softplus, exp := a.exp + b.exp
+    expQ24 := a.expQ24 + b.expQ24, round16 := a.round16 + b.round16
+    roundFix := a.roundFix + b.roundFix, state := a.state + b.state, exact := a.exact + b.exact
+    sqrts := a.sqrts + b.sqrts }
+
+/-- RMSNorm of `n` values in rows of `dim`, and a projection `k → n`. -/
+def Census.norm (n dim : Nat) : Census := { round16 := n, exact := n, sqrts := n / dim }
+def Census.proj (k n : Nat) : Census := { macs := k * n, round16 := n }
+
+/-- The SwiGLU block and its two residual adds. -/
+def Census.ffn (c : Config) : Census :=
+  (Census.norm c.d c.d).add <| (Census.proj c.d (2 * c.inter)).add <|
+    (({ silu := c.inter, round16 := c.inter, exact := c.inter } : Census).add <|
+      (Census.proj c.inter c.d).add { round16 := 2 * c.d })
+
+def Census.gdn (c : Config) : Census :=
+  let hd2 := c.hd * c.hd
+  (Census.norm c.d c.d).add <| (Census.proj c.d (c.qkvDim + c.vdim)).add <|
+  ({ dense := 2 * c.nv * c.d + c.qkvDim * c.convK, softplus := c.nv, expQ24 := c.nv,
+     sigmoid := c.nv, silu := c.qkvDim + c.vdim, round16 := 3 * c.nv + c.qkvDim + 2 * c.vdim,
+     roundFix := 2 * c.kdim + c.vdim + c.nv * hd2, state := c.nv * hd2,
+     exact := 2 * c.kdim + c.nv * (4 * hd2 + c.hd) + 2 * c.vdim, sqrts := 2 * c.nk + c.nv } : Census).add <|
+  (Census.proj c.vdim c.d).add (Census.ffn c)
+
+/-- An attention layer when the cache holds `len` positions after the write. -/
+def Census.attn (c : Config) (len : Nat) : Census :=
+  let qd := c.nh * c.ahd
+  let kd := c.nkv * c.ahd
+  let pairs := (c.nh + c.nkv) * (c.rotDim / 2)
+  (Census.norm c.d c.d).add <| (Census.proj c.d (2 * qd + 2 * kd)).add <|
+  (Census.norm qd c.ahd).add <| (Census.norm kd c.ahd).add <|
+  ({ round16 := 2 * pairs + c.nh * len + qd, exact := 4 * pairs + 2 * c.nh * len * c.ahd + qd,
+     exp := c.nh * len, sigmoid := qd } : Census).add <|
+  (Census.proj qd c.d).add (Census.ffn c)
+
+/-- One token at position `pos` (the cache then holds `pos + 1` positions). -/
+def Model.census (m : Model) (pos : Nat) : Census :=
+  let c := m.cfg
+  let body := m.layers.foldl (fun acc l => acc.add <| match l.mixer with
+    | .gdn .. => Census.gdn c
+    | .attn .. => Census.attn c (pos + 1)) ({ round16 := c.d } : Census)
+  body.add <| (Census.norm c.d c.d).add { macs := c.d * c.vocab, roundFix := c.vocab }
+
 /-! ## Checks -/
 
 -- The 64-bit rounding agrees with `Half.rneShrInt` on a sweep of both signs, and on ties.
