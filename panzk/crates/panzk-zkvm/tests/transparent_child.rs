@@ -267,12 +267,12 @@ fn transparent_leaf_trace_replays() {
     assert_eq!(starts.len(), trace.runs.len());
 }
 
-/// The q22 leaf's runs: its entry and regions, two field regions, the arena link, the two call
+/// The q22 leaf's runs: its regions batch (the entry's rows its region 0), two field regions, the arena link, the two call
 /// links of its carried-input calls (the root call is a wiring copy), the adjacent link, the
 /// in-place permutation, nine companion sponge tables, the aligned link and the wiring. It has
 /// no sponge table of its own.
 const RUN_NAMES: &[&str] = &[
-    "entry", "regions", "field", "field", "arena_link", "exec_link", "exec_link",
+    "regions", "field", "field", "arena_link", "exec_link", "exec_link",
     "adjacent_link", "perm", "companion", "companion", "companion", "companion", "companion", "companion",
     "companion", "companion", "companion", "aligned_link", "wiring",
 ];

@@ -1,9 +1,8 @@
-//! Differential test for the Lean bank product component using the actual
-//! SemVM entry WordSystems. The single-region fixture appends ClaimBatch
-//! immediately after the entry run, then draws the bank folding challenge.
-//! Set DWW_FP_BANK=1 during sequential_receipt_survives_prover_exit to
-//! compare the same equations against actual child WordClaims. Remaining
-//! coprocessor residuals are removed by the host for this differential.
+//! Differential test for the Lean bank product component over the SemVM
+//! entry WordSystems, each proved alone by one `WordAndCo` run. The
+//! single-region fixture appends ClaimBatch immediately after that run, then
+//! draws the bank folding challenge. (A SemVM child proves its entry rows as
+//! region 0 of its regions batch; `fp_ragged` follows that run.)
 
 use crate::fixed_point_recursion::lean_ties::tie;
 use crate::sem_vm::{SemOutcome, SemVmProgram};
@@ -20,10 +19,7 @@ use dsig_slab::claim_batch::{
 use dsig_slab::hidden::{Coprocessor, run_coprocessor_prover, run_coprocessor_verifier};
 use dsig_slab::word_ops::{WordAndCo, WordSystem};
 use dsig_slab::{Bits, Layout};
-use dsig_slab::{
-    claim_batch::ClaimBatchProof, hidden::HiddenProof, layout::ReservedLayout,
-    word_ops::WordAndProof,
-};
+use dsig_slab::{claim_batch::ClaimBatchProof, layout::ReservedLayout};
 
 #[test]
 fn entry_product_matches_native_sparse_bank() {
@@ -115,50 +111,6 @@ fn entry_product_matches_native_sparse_bank() {
             None,
         );
     }
-}
-
-/// Opt-in child differential. Re-run just the entry under a private tap
-/// and extract λ from the actual aligned final squeeze. Other coprocessor
-/// queries affect the exponent and are removed from the reference residual.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn check_child(
-    mut t: BinTranscript,
-    sys: &WordSystem,
-    layout: &Layout,
-    proof: &HiddenProof<WordAndProof>,
-    queries: &[SparseQuery],
-    batch: &ClaimBatchProof,
-    rhos: &[BinExt],
-    initial: BinExt,
-    weight: BinExt,
-    reserved: &ReservedLayout,
-    mask_base: usize,
-    bank: &WordClaim,
-    state: [u64; 25],
-) {
-    let co = WordAndCo::bound(layout, "entry", sys).unwrap();
-    let start = t.pending_len();
-    let (entry, tape) = with_duplex_tap(|| {
-        t.absorb_word(b"dsig-spine/zk/coprocessor", 0);
-        let (_, qs) = run_coprocessor_verifier(&co, layout, proof, 0, &mut t).unwrap();
-        t.align();
-        qs
-    });
-    assert_eq!(&entry, &queries[..4]);
-    let lambda = BinExt(core::array::from_fn(|i| GF2_64(state[i])));
-    check_view(
-        sys,
-        &tape,
-        start,
-        queries,
-        batch,
-        rhos,
-        initial,
-        weight,
-        mask_base,
-        lambda,
-        Some((reserved, bank)),
-    );
 }
 
 #[allow(clippy::too_many_arguments)]

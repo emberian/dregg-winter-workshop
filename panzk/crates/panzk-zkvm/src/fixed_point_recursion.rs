@@ -860,10 +860,10 @@ pub(super) fn ragged_points(
 ) -> Result<(Vec<BinExt>, Vec<BinExt>, BinExt), DagPcdError> {
     let bad = || DagPcdError::StatementMismatch("invalid ragged matrix transcript");
     let ragged = proof.inner();
-    // SemVM's regions are run 1. Its bound descriptor absorbs only the count
+    // SemVM's regions batch is run 0. Its bound descriptor absorbs only the count
     // before tau and alpha, which can occupy multiple squeeze blocks.
     let mut at = step.a_run_off;
-    if tap.absorbed.get(at..at + 2) != Some(&[1, ragged.inners.len() as u64][..]) {
+    if tap.absorbed.get(at..at + 2) != Some(&[0, ragged.inners.len() as u64][..]) {
         return Err(bad());
     }
     at += 2;
@@ -964,16 +964,17 @@ fn leaf_word_claims(
     ends: &[usize],
 ) -> Result<Vec<PublicMatrixClaim>, DagPcdError> {
     let bad = || DagPcdError::StatementMismatch("invalid ragged matrix layout");
-    let step = trace.coprocessors.get(1).filter(|s| s.family_tag == 1 && s.products > 0).ok_or_else(bad)?;
+    let step = trace.coprocessors.first().filter(|s| s.family_tag == 1 && s.products > 0).ok_or_else(bad)?;
     let ragged = proof.regions.inner();
     let (outer, inner, gamma) = ragged_points(tap, ends, step, &proof.regions)?;
     let selectors = side_selectors(gamma);
     let mut claims = Vec::with_capacity(2 * selectors.len() * ragged.inners.len());
     let mut cursor = 0;
-    let mut active = proof.trace_shape.region_lane_vars.iter().enumerate().filter(|(_, lv)| lv.is_some());
-    for rounds in &ragged.inners {
-        let (rk, _) = active.next().ok_or_else(bad)?;
-        let system = &program.regions()[rk].system;
+    let systems = program.regions_batch_systems(&proof.trace_shape, true);
+    if systems.len() != ragged.inners.len() {
+        return Err(bad());
+    }
+    for (rounds, &system) in ragged.inners.iter().zip(&systems) {
         let row = outer.get(..6 + system.transparent_row_vars()).ok_or_else(bad)?;
         if rounds.len() != system.transparent_segment_vars() {
             return Err(bad());
@@ -981,9 +982,6 @@ fn leaf_word_claims(
         let rho = &inner[cursor..cursor + rounds.len()];
         cursor += rounds.len();
         append_word_claims(&mut claims, system, row, rho, &selectors);
-    }
-    if active.next().is_some() {
-        return Err(bad());
     }
     Ok(claims)
 }
@@ -1036,7 +1034,7 @@ fn check_ragged_draws(pad: BinExt) {
     let pads = vec![pad; shape.slots()];
     let transcript = || {
         let mut t = BinTranscript::new(b"ragged-replay-test");
-        t.absorb_word(b"run", 1);
+        t.absorb_word(b"run", 0);
         t
     };
     let mut t = transcript();
@@ -1044,7 +1042,7 @@ fn check_ragged_draws(pad: BinExt) {
     let ((claims, step), mut tap) = with_duplex_tap(|| {
         let mut t = BinTranscript::new(b"ragged-replay-test");
         let a_run_off = duplex_tap_cursor().0 + t.pending_len();
-        t.absorb_word(b"run", 1);
+        t.absorb_word(b"run", 0);
         let (claims, _) = run_coprocessor_verifier(&co, &layout, &proof, 0, &mut t).unwrap();
         let (words, sq, _) = duplex_tap_cursor();
         (claims, ExtractedCoprocessorStep {

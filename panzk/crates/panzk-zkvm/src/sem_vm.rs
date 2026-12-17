@@ -87,7 +87,7 @@ use dsig_slab::wiring::{Wiring, WiringProof};
 use dsig_slab::hidden::{Coprocessor, HiddenProof};
 use dsig_slab::word_ops::{
     RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, ShiftOp,
-    SimdWordAndCo, SimdWordAndProof, WordAndCo, WordAndProof,
+    SimdWordAndCo, SimdWordAndProof, WordAndCo,
     WordCircuitBundle, WordSystem,
 };
 use dsig_slab::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
@@ -1220,7 +1220,7 @@ fn decode_state_entry(bytes: &[u8], oblivious: bool) -> Result<EntrySystem, SemV
 
 /// Load the pinned Lean-authored top-level `"entry"` settlement circuit and layout
 /// (`PanZk.Zkvm.SemVmRegionsEmit.entryCircuit`) for `(root_mode, oblivious)`.
-fn load_entry_system(root_mode: StateRootMode, oblivious: bool) -> EntrySystem {
+fn load_entry_system(root_mode: StateRootMode, oblivious: bool) -> &'static EntrySystem {
     static CACHE: [OnceLock<EntrySystem>; 4] = [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
     let (k, bytes, sha, label) = match (root_mode, oblivious) {
         (StateRootMode::RetWord, false) => (0, ENTRY_RETWORD_PLAIN_SEMENTRY, ENTRY_RETWORD_PLAIN_SHA256, "entry_retword_plain"),
@@ -1240,7 +1240,6 @@ fn load_entry_system(root_mode: StateRootMode, oblivious: bool) -> EntrySystem {
             decode_entry(bytes, root_mode, oblivious)
                 .unwrap_or_else(|e| panic!("pinned Lean entry artifact '{label}' failed decode: {e:?}"))
         })
-        .clone()
 }
 
 /// The entry's words for `stmt`. Under a state entry the pointer words are read from `arena` (the
@@ -2233,10 +2232,8 @@ pub struct SemVmProgram {
 /// Borrowed and owned coprocessors in a verifier plan. Construct them
 /// from the registered program and trace shape before examining the messages.
 struct HiddenCoprocessors<'a> {
-    entry: WordAndCo<'a>,
     regions: RaggedSimdWordAndCo<'a>,
     fields: Vec<SimdBinExtMulCo<'a>>,
-    keccak: Option<SimdWordAndCo<'static>>,
     intmul: Option<IntMulCo>,
     arena_link: Option<PointerLinkCo>,
     hash_link: Option<PointerLinkCo>,
@@ -2268,10 +2265,8 @@ pub(crate) const HIDDEN_FAMILY_COUNT: usize = 12;
 /// before zipping so neither a missing nor an extra run can disappear.
 macro_rules! visit_hidden {
     ($cos:ident, $proof:ident, $visit:ident) => {{
-        visit_hidden!(@one $visit, 0, &$cos.entry, &$proof.entry, "entry");
         visit_hidden!(@one $visit, 1, &$cos.regions, &$proof.regions, "regions");
         visit_hidden!(@group $cos, $proof, $visit, 2, fields, "field");
-        visit_hidden!(@group $cos, $proof, $visit, 6, keccak, "keccak");
         visit_hidden!(@group $cos, $proof, $visit, 11, intmul, "intmul");
         visit_hidden!(@group $cos, $proof, $visit, 3, arena_link, "arena_link");
         visit_hidden!(@group $cos, $proof, $visit, 3, hash_link, "hash_link");
@@ -2356,9 +2351,9 @@ impl SemVmProgram {
 
     /// The entry this program runs under: its own for a state book, else the pinned one of its
     /// root mode.
-    fn entry_system(&self, oblivious: bool) -> EntrySystem {
+    fn entry_system(&self, oblivious: bool) -> &EntrySystem {
         match &self.state_entries {
-            Some(e) => e[usize::from(oblivious)].clone(),
+            Some(e) => &e[usize::from(oblivious)],
             None => load_entry_system(self.root_mode, oblivious),
         }
     }
@@ -4312,12 +4307,37 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Layout(format!("keccak: {e:?}")))
     }
 
+    /// The word system of this program's plain (not oblivious) entry circuit.
+    pub(crate) fn plain_entry_system(&self) -> &WordSystem {
+        &self.entry_system(false).sys
+    }
+
+    /// The word systems of the regions batch in its order ([`Self::build_ragged_regions_co`]): the
+    /// plain entry circuit, every active region's, then, in a hiding proof with hashes, the
+    /// sponge's ([`keccak_zk_system`]).
+    pub(crate) fn regions_batch_systems(&self, shape: &SemTraceShape, hiding: bool) -> Vec<&WordSystem> {
+        let mut systems = vec![self.plain_entry_system()];
+        systems.extend(self.regions.iter().zip(&shape.region_lane_vars).filter(|(_, lv)| lv.is_some()).map(|(r, _)| &r.system));
+        if hiding && shape.hash_log_instances.is_some() {
+            systems.push(keccak_zk_system(self.hash_kind));
+        }
+        systems
+    }
+
+    /// The regions batch: one [`RaggedSimdWordAndCo`] over the entry's rows (region 0, one lane
+    /// of the entry circuit in the `"entry"` segment), every active region's lanes, and, for a
+    /// hiding proof with hashes (`sponge_lanes`, `lh`), the sponge's word rows in the `"keccak"`
+    /// segment (one lane of [`keccak_zk_system`] per hash instance). Their rows share one outer
+    /// sum-check; each keeps its own inner sum-check and claim.
     fn build_ragged_regions_co<'a>(
         &'a self,
         layout: &Layout,
         shape: &SemTraceShape,
+        entry: &'a EntrySystem,
+        sponge_lanes: Option<usize>,
     ) -> Result<RaggedSimdWordAndCo<'a>, SemVmError> {
-        let mut specs = Vec::new();
+        let entry_seg = layout.id("entry").ok_or_else(|| SemVmError::Layout("missing entry seg".into()))?;
+        let mut specs = vec![RaggedRegionSpec::new(entry_seg, 0, &entry.sys)];
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             if let Some(lv) = *opt_lv {
                 let seg = layout
@@ -4325,6 +4345,10 @@ impl SemVmProgram {
                     .ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")))?;
                 specs.push(RaggedRegionSpec::new(seg, lv, &self.regions[k].system));
             }
+        }
+        if let Some(lh) = sponge_lanes {
+            let seg = layout.id("keccak").ok_or_else(|| SemVmError::Layout("missing keccak seg".into()))?;
+            specs.push(RaggedRegionSpec::new(seg, lh, keccak_zk_system(self.hash_kind)));
         }
         RaggedSimdWordAndCo::bound(layout, &specs)
             .map_err(|e| SemVmError::Layout(format!("ragged regions: {e:?}")))
@@ -4461,12 +4485,7 @@ impl SemVmProgram {
         let parts: Vec<Vec<&[Axis]>> = specs.iter().map(|(_, p)| p.iter().map(Vec::as_slice).collect()).collect();
         let refs: Vec<(&str, &[&[Axis]])> = specs.iter().zip(&parts).map(|((n, _), p)| (n.as_str(), p.as_slice())).collect();
         let layout = Layout::tiled_parts(&refs).map_err(|e| SemVmError::Layout(format!("{e:?}")))?;
-        Ok(ZkPlan { entry, layout })
-    }
-
-    /// The hiding sponge of `2^lh` instances: the single-instance system, one lane per instance.
-    fn sponge_zk_co(&self, layout: &Layout, lh: usize) -> Result<SimdWordAndCo<'static>, SemVmError> {
-        SimdWordAndCo::new(layout, "keccak", keccak_zk_system(self.hash_kind), lh).map_err(|e| SemVmError::Layout(format!("keccak zk: {e:?}")))
+        Ok(ZkPlan { entry: entry.clone(), layout })
     }
 
     /// Cryptographically pin row-0 activation of every active chained region (`read_by_position`
@@ -4768,10 +4787,7 @@ impl SemVmProgram {
         t: &mut BinTranscript,
     ) -> Result<SemTransparentInner, SemVmError> {
         let entry = self.entry_system(false);
-        let entry_co = WordAndCo::bound(layout, "entry", &entry.sys)
-            .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
-        let entry_proof = sp.run_co("entry", &entry_co, rng, t)?;
-        let regions_co = self.build_ragged_regions_co(layout, shape)?;
+        let regions_co = self.build_ragged_regions_co(layout, shape, &entry, None)?;
         let regions = sp.run_co("regions", &regions_co, rng, t)?;
         let mut fields = Vec::new();
         for co in self.field_cos(layout, shape)? {
@@ -4823,7 +4839,6 @@ impl SemVmProgram {
             channels.push(sp.run_co("channel", &co, rng, t)?);
         }
         Ok(SemTransparentInner {
-            entry: entry_proof,
             regions,
             fields,
             arena_link,
@@ -4851,9 +4866,7 @@ impl SemVmProgram {
         t: &mut BinTranscript,
     ) -> Result<(), SemVmError> {
         let entry = self.entry_system(false);
-        let entry_co = WordAndCo::bound(layout, "entry", &entry.sys)
-            .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
-        let regions_co = self.build_ragged_regions_co(layout, shape)?;
+        let regions_co = self.build_ragged_regions_co(layout, shape, &entry, None)?;
         let field_cos = self.field_cos(layout, shape)?;
         let arena_link = self.build_link(LinkKind::Arena, layout, &entry, shape)?.filter(|_| !skip_check("arena"));
         let hash_link = self.build_link(LinkKind::Hash, layout, &entry, shape)?;
@@ -4866,7 +4879,7 @@ impl SemVmProgram {
         let channel_cos = self.channel_cos(layout, shape)?;
 
         let active_regions = shape.region_lane_vars.iter().filter(|x| x.is_some()).count();
-        if inner.regions.num_regions() != active_regions
+        if inner.regions.num_regions() != 1 + active_regions
             || inner.fields.len() != field_cos.len()
             || inner.arena_link.is_some() != arena_link.is_some()
             || inner.keccak.is_some() != shape.hash_log_instances.is_some()
@@ -4885,8 +4898,6 @@ impl SemVmProgram {
             });
         }
 
-        sv.run_co("entry", &entry_co, &inner.entry, t)?;
-        crate::transparent_child::run_shape("word_and", || entry_co.transparent_shape(layout));
         sv.run_co("regions", &regions_co, &inner.regions, t)?;
         crate::transparent_child::run_shape("ragged_word_and", || regions_co.transparent_shape(layout));
         for (co, p) in field_cos.iter().zip(&inner.fields) {
@@ -5404,11 +5415,10 @@ impl SemVmProgram {
         rng.rebind(schedule.protocol, &[], &[]);
         let mut data_words = vec![0u64; layout.words()];
 
-        // 1. Entry segment.
-        let entry_co = WordAndCo::bound(layout, "entry", &plan.entry.sys)
-            .map_err(|e| SemVmError::Prove(format!("entry zk: {e:?}")))?;
+        // 1. Entry segment: one lane of the entry circuit.
         let entry_w = fill_entry_witness(&plan.entry, &exec.statement, exec.post_root, fuel_envelope, &exec.arena_words);
-        entry_co.fill(layout, &entry_w, &mut data_words);
+        let entry_seg = layout.id("entry").ok_or_else(|| SemVmError::Layout("missing entry seg".into()))?;
+        data_words[layout.word_range(entry_seg)][..entry_w.len()].copy_from_slice(&entry_w);
 
         // 2. Active regions, evaluated in one pass by the SIMD JIT into their segments.
         let mut mul_rows: Vec<u64> = Vec::new();
@@ -5437,7 +5447,7 @@ impl SemVmProgram {
                 }
             }
         }
-        let regions_co = self.build_ragged_regions_co(layout, &shape)?;
+        let regions_co = self.build_ragged_regions_co(layout, &shape, &plan.entry, shape.hash_log_instances)?;
 
         // 3. Write-once ADT arena: its words, read by the arena pointer link.
         if let Some(a) = shape.arena {
@@ -5449,19 +5459,16 @@ impl SemVmProgram {
         }
 
         // 4. The sponge as word rows, one lane per hash op (zero messages pad the rest), read by
-        //    the hash pointer link.
-        let keccak_co = if let Some(lh) = shape.hash_log_instances {
+        //    the hash pointer link; the regions batch proves them.
+        if let Some(lh) = shape.hash_log_instances {
             let instances = 1usize << lh;
             if exec.hash_ops.len() > instances {
                 return Err(SemVmError::Prove("more hash ops than the sponge's instances".into()));
             }
             let msgs = (0..instances).map(|i| exec.hash_ops.get(i).map_or([0u64; 8], |op| op.0));
-            let k_co = self.sponge_zk_co(layout, lh)?;
-            fill_keccak_zk_witness(self.hash_kind, &mut data_words[layout.word_range(k_co.seg)], msgs);
-            Some(k_co)
-        } else {
-            None
-        };
+            let seg = layout.id("keccak").ok_or_else(|| SemVmError::Layout("missing keccak seg".into()))?;
+            fill_keccak_zk_witness(self.hash_kind, &mut data_words[layout.word_range(seg)], msgs);
+        }
 
         // 5. Aligned-sponge companion tables (`SimdWordAndCo` over `keccak_zk_system`) and optional
         //    `IntMulCo` (all driven hiding via `run_hidden`).
@@ -5494,13 +5501,9 @@ impl SemVmProgram {
 
         let wiring = self.build_zk_wiring(&plan, pub_stmt, &shape, fuel_envelope)?;
 
-        let mut shapes: Vec<Vec<Vec<usize>>> =
-            vec![entry_co.hidden_shape(layout).mask_shape(), regions_co.hidden_shape(layout).mask_shape()];
+        let mut shapes: Vec<Vec<Vec<usize>>> = vec![regions_co.hidden_shape(layout).mask_shape()];
         for fc in &field_cos {
             shapes.push(fc.hidden_shape(layout).mask_shape());
-        }
-        if let Some(kc) = &keccak_co {
-            shapes.push(kc.hidden_shape(layout).mask_shape());
         }
         if let Some(mc) = &mul_co {
             shapes.push(mc.hidden_shape(layout).mask_shape());
@@ -5549,16 +5552,11 @@ impl SemVmProgram {
             )
             .map_err(|e| SemVmError::Prove(format!("zk commit: {e:?}")))?;
 
-            let entry_p = sp.run_hidden(&entry_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("entry zk: {e:?}")))?;
             let regions_p = sp.run_hidden(&regions_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("regions zk: {e:?}")))?;
             let mut fields_p = Vec::with_capacity(field_cos.len());
             for fc in &field_cos {
                 fields_p.push(sp.run_hidden(fc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("field zk: {e:?}")))?);
             }
-            let keccak_p = keccak_co
-                .as_ref()
-                .map(|kc| sp.run_hidden(kc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("keccak zk: {e:?}"))))
-                .transpose()?;
             let intmul_p = mul_co
                 .as_ref()
                 .map(|mc| sp.run_hidden(mc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("intmul zk: {e:?}"))))
@@ -5607,10 +5605,8 @@ impl SemVmProgram {
             return Ok(SemVmZkProof {
                 trace_shape: shape,
                 opening,
-                entry: entry_p,
                 regions: regions_p,
                 fields: fields_p,
-                keccak: keccak_p,
                 intmul: intmul_p,
                 arena_link: arena_link_p,
                 hash_link: hash_link_p,
@@ -5663,11 +5659,8 @@ impl SemVmProgram {
         fuel_envelope: Option<u64>,
     ) -> Result<HiddenCoprocessors<'a>, SemVmError> {
         let layout = &plan.layout;
-        let entry_co = WordAndCo::bound(layout, "entry", &plan.entry.sys)
-            .map_err(|e| SemVmError::Layout(format!("entry zk: {e:?}")))?;
-        let regions_co = self.build_ragged_regions_co(layout, shape)?;
+        let regions_co = self.build_ragged_regions_co(layout, shape, &plan.entry, shape.hash_log_instances)?;
         let field_cos = self.field_cos(layout, shape)?;
-        let keccak_co = shape.hash_log_instances.map(|lh| self.sponge_zk_co(layout, lh)).transpose()?;
         let mul_co = shape
             .intmul_log_n
             .map(|lm| sem_mul_co(layout, lm))
@@ -5688,10 +5681,8 @@ impl SemVmProgram {
         let channel_cos = self.channel_cos(layout, shape)?;
 
         Ok(HiddenCoprocessors {
-            entry: entry_co,
             regions: regions_co,
             fields: field_cos,
-            keccak: keccak_co,
             intmul: mul_co,
             arena_link,
             hash_link,
@@ -5778,9 +5769,7 @@ impl SemVmProgram {
         let layout = self.build_plain_layout(shape)?;
         let pcs_params = policy.params(&layout).map_err(SemVmError::Opening)?;
         let entry = self.entry_system(false);
-        let entry_co = WordAndCo::bound(&layout, "entry", &entry.sys)
-            .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
-        let regions_co = self.build_ragged_regions_co(&layout, shape)?;
+        let regions_co = self.build_ragged_regions_co(&layout, shape, entry, None)?;
         let field_cos = self.field_cos(&layout, shape)?;
         let arena_link = self.build_link(LinkKind::Arena, &layout, &entry, shape)?;
         let hash_link = self.build_link(LinkKind::Hash, &layout, &entry, shape)?;
@@ -5806,7 +5795,6 @@ impl SemVmProgram {
         )
         .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
 
-        sv.run_co("entry", &entry_co, &proof.inner.entry, &mut t)?;
         let mut regions_advice = None;
         sv.run_custom(&mut t, |l, tr| {
             let (_, adv) = regions_co.collect_deferred_advice(l, &proof.inner.regions, &mut tr.clone())?;
@@ -5865,11 +5853,9 @@ impl SemVmProgram {
             oracles.push(Box::new(dsig_slab::carried_public::KeccakThetaRhoPiOracle::new()));
             oracles.push(Box::new(dsig_slab::carried_public::KeccakIotaOracle::new()));
         }
-        for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
-            if opt_lv.is_some() {
-                oracles.push(Box::new(dsig_slab::carried_public::WordSystemWiringOracle::new(&self.regions[k].system)));
-                oracles.push(Box::new(dsig_slab::carried_public::WordSystemConstOracle::new(&self.regions[k].system)));
-            }
+        for r in &regions_co.regions {
+            oracles.push(Box::new(dsig_slab::carried_public::WordSystemWiringOracle::new(r.system)));
+            oracles.push(Box::new(dsig_slab::carried_public::WordSystemConstOracle::new(r.system)));
         }
         Ok((
             SemVmDeferredAdvice {
@@ -5901,9 +5887,7 @@ impl SemVmProgram {
         let layout = self.build_plain_layout(shape)?;
         let pcs_params = policy.params(&layout).map_err(SemVmError::Opening)?;
         let entry = self.entry_system(false);
-        let entry_co = WordAndCo::bound(&layout, "entry", &entry.sys)
-            .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
-        let regions_co = self.build_ragged_regions_co(&layout, shape)?;
+        let regions_co = self.build_ragged_regions_co(&layout, shape, entry, None)?;
         let region_ids = regions_co.matrix_ids();
         let tiling_oracle = dsig_slab::carried_public::ClaimBatchTilingOracle::new(&layout);
         let tiling_id = dsig_slab::carried_public::PublicMatrixOracle::matrix_id(&tiling_oracle);
@@ -5939,7 +5923,6 @@ impl SemVmProgram {
         )
         .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
 
-        sv.run_co("entry", &entry_co, &proof.inner.entry, &mut t)?;
         sv.run_custom(&mut t, |l, tr| {
             regions_co.verify_deferred(l, &proof.inner.regions, &region_ids, &advice.regions, acc, tr)
         })
@@ -6003,11 +5986,9 @@ impl SemVmProgram {
             oracles.push(Box::new(dsig_slab::carried_public::KeccakThetaRhoPiOracle::new()));
             oracles.push(Box::new(dsig_slab::carried_public::KeccakIotaOracle::new()));
         }
-        for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
-            if opt_lv.is_some() {
-                oracles.push(Box::new(dsig_slab::carried_public::WordSystemWiringOracle::new(&self.regions[k].system)));
-                oracles.push(Box::new(dsig_slab::carried_public::WordSystemConstOracle::new(&self.regions[k].system)));
-            }
+        for r in &regions_co.regions {
+            oracles.push(Box::new(dsig_slab::carried_public::WordSystemWiringOracle::new(r.system)));
+            oracles.push(Box::new(dsig_slab::carried_public::WordSystemConstOracle::new(r.system)));
         }
         Ok((digest, oracles))
     }
@@ -6221,13 +6202,6 @@ impl SemVmProgram {
         let (_, _, calls_after_align) = dsig_field::duplex::duplex_tap_cursor();
         let snapshot_call_idx = calls_after_align - 1;
         let aligned_duplex_state = *t.state();
-        #[cfg(test)]
-        if let Some(start) = bank_start {
-            crate::fp_bank::check_child(start, &plan.entry.sys, layout, &proof.entry, &all_sparse,
-                &opening.batch, &rho, _batch_initial, batch_weight, &reserved, mask_base,
-                word_claim.as_ref().expect("batch has an unshared final pad"), aligned_duplex_state);
-        }
-
         #[cfg(test)]
         if let Some((start, pre_batch)) = ragged_check {
             crate::fp_ragged::check_child(start, pre_batch, &cos.regions, layout, &proof.regions,
@@ -6916,7 +6890,7 @@ impl backend::Backend for SemHidingPolicy<'_> {
 /// Shared transparent coprocessor proof payload used by both `BinPcs` and `Akita` modes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemTransparentInner {
-    pub entry: WordAndProof,
+    /// The entry's rows (region 0) and every active region's rows in one batch ([`RaggedSimdWordAndCo`]).
     pub regions: RaggedSimdWordAndProof,
     /// The field rows of each active region with a field system, in region order ([`SimdBinExtMulCo`]).
     pub fields: Vec<SimdBinExtMulProof>,
@@ -6985,7 +6959,6 @@ fn decode_opt<T>(opt: Option<&[u8]>, f: fn(&[u8]) -> Option<T>) -> Option<Option
 
 impl SemTransparentInner {
     fn write_to(&self, out: &mut Vec<u8>) {
-        write_blob(out, &self.entry.to_bytes());
         write_blob(out, &self.regions.to_bytes());
         out.extend_from_slice(&u32::try_from(self.fields.len()).expect("field proofs fit u32").to_le_bytes());
         for f in &self.fields {
@@ -7016,10 +6989,7 @@ impl SemTransparentInner {
     }
 
     fn read_from<'a>(bytes: &'a [u8]) -> Option<(Self, &'a [u8])> {
-        let (eb, mut rest) = read_blob(bytes)?;
-        let entry = WordAndProof::from_bytes(eb)?;
-        let (rb, rem) = read_blob(rest)?;
-        rest = rem;
+        let (rb, mut rest) = read_blob(bytes)?;
         let regions = RaggedSimdWordAndProof::from_bytes(rb)?;
         let (nb, rem) = rest.split_at_checked(4)?;
         rest = rem;
@@ -7089,7 +7059,6 @@ impl SemTransparentInner {
         };
         Some((
             Self {
-                entry,
                 regions,
                 fields,
                 arena_link,
@@ -7185,14 +7154,11 @@ impl SemVmAkitaProof {
 pub struct SemVmZkProof {
     pub trace_shape: SemTraceShape,
     pub opening: ZkSlabOpening,
-    /// The entry's rows ([`WordAndCo`], run hiding).
-    pub entry: HiddenProof<WordAndProof>,
-    /// Every active region's rows in one batch ([`RaggedSimdWordAndCo`], run hiding).
+    /// The entry's rows (region 0), every active region's rows and, with hashes, the sponge's
+    /// rows (one lane per instance) in one batch ([`RaggedSimdWordAndCo`], run hiding).
     pub regions: HiddenProof<RaggedSimdWordAndProof>,
     /// The field rows of each active region with a field system, in region order ([`SimdBinExtMulCo`], run hiding).
     pub fields: Vec<HiddenProof<SimdBinExtMulProof>>,
-    /// The sponge's rows, one lane per instance ([`SimdWordAndCo`], run hiding).
-    pub keccak: Option<HiddenProof<SimdWordAndProof>>,
     /// Optional 64×64 -> 128-bit integer multiplications ([`IntMulCo`], run hiding).
     pub intmul: Option<HiddenProof<IntMulProof>>,
     /// The arena lookups of every arena port ([`PointerLinkCo`], run hiding).
@@ -7230,12 +7196,9 @@ impl SemVmZkProof {
     }
 
     fn body_payload_len(&self) -> usize {
-        self.entry.inner().byte_len()
-            + self.entry.added_bytes()
-            + self.regions.inner().byte_len()
+        self.regions.inner().byte_len()
             + self.regions.added_bytes()
             + self.fields.iter().map(|f| f.inner().byte_len() + f.added_bytes()).sum::<usize>()
-            + self.keccak.as_ref().map_or(0, |k| k.inner().byte_len() + k.added_bytes())
             + self.intmul.as_ref().map_or(0, |m| m.inner().byte_len() + m.added_bytes())
             + self.arena_link.as_ref().map_or(0, |l| l.inner().byte_len() + l.added_bytes())
             + self.hash_link.as_ref().map_or(0, |l| l.inner().byte_len() + l.added_bytes())
@@ -7279,8 +7242,6 @@ impl SemVmZkProof {
         end("header_shape", w.len());
         write_aligned(&mut w, &ob);
         end("opening", w.len());
-        self.entry.write_with(&mut w, &self.entry.inner().to_bytes());
-        end("entry", w.len());
         self.regions.write_with(&mut w, &self.regions.inner().to_bytes());
         end("regions", w.len());
         w.count(self.fields.len());
@@ -7288,14 +7249,6 @@ impl SemVmZkProof {
             f.write_with(&mut w, &f.inner().to_bytes());
         }
         end("fields", w.len());
-        match &self.keccak {
-            None => w.flag(0),
-            Some(k) => {
-                w.flag(1);
-                k.write_with(&mut w, &k.inner().to_bytes());
-            }
-        }
-        end("keccak", w.len());
         match &self.intmul {
             None => w.flag(0),
             Some(m) => {
@@ -7391,18 +7344,12 @@ impl SemVmZkProof {
         }
         let ob = take_aligned(&mut r)?;
         let opening = ZkSlabOpening::from_bytes(ob)?;
-        let entry = HiddenProof::read_with(&mut r, WordAndProof::from_bytes)?;
         let regions = HiddenProof::read_with(&mut r, RaggedSimdWordAndProof::from_bytes)?;
         let n_fields = r.count_within(64, 1)?;
         let mut fields = Vec::with_capacity(n_fields);
         for _ in 0..n_fields {
             fields.push(HiddenProof::read_with(&mut r, SimdBinExtMulProof::from_bytes)?);
         }
-        let keccak = match r.flag()? {
-            0 => None,
-            1 => Some(HiddenProof::read_with(&mut r, SimdWordAndProof::from_bytes)?),
-            _ => return None,
-        };
         let intmul = match r.flag()? {
             0 => None,
             1 => Some(HiddenProof::read_with(&mut r, IntMulProof::from_bytes)?),
@@ -7461,10 +7408,8 @@ impl SemVmZkProof {
         Some(Self {
             trace_shape,
             opening,
-            entry,
             regions,
             fields,
-            keccak,
             intmul,
             arena_link,
             hash_link,
@@ -8051,7 +7996,8 @@ mod tests {
         };
         let honest = prove(None).unwrap();
         prog.verify(&exec.statement, &honest, &SemHidingPolicy::new(profile)).unwrap();
-        assert!(honest.keccak.is_some());
+        // The regions batch holds the entry, the one active region and the sponge's rows.
+        assert_eq!(honest.regions.inner().num_regions(), 3);
 
         // In `words` (one lane, one instance, the entry), the first bit 5 whose flip makes a row
         // of `sys` false: the word to lie about.
@@ -8086,10 +8032,10 @@ mod tests {
         }
 
         let changes: [(&str, &dyn Fn(&mut SemVmZkProof)); 7] = [
-            ("the entry's final", &|p| p.entry.tamper_for_test(|inner, _, _, _| inner.finals[0] += BinExt::ONE)),
-            ("a region's segment value", &|p| p.regions.tamper_for_test(|inner, _, _, _| inner.seg_vals[0] += BinExt::ONE)),
+            ("the entry's final", &|p| p.regions.tamper_for_test(|inner, _, _, _| inner.finals[0][0] += BinExt::ONE)),
+            ("a region's segment value", &|p| p.regions.tamper_for_test(|inner, _, _, _| inner.seg_vals[1] += BinExt::ONE)),
             ("an outer round of the regions", &|p| p.regions.tamper_for_test(|inner, _, _, _| inner.outer[2][0] += BinExt::ONE)),
-            ("the sponge's opened product value", &|p| p.keccak.as_mut().unwrap().tamper_for_test(|_, _, _, opened| opened[0] += BinExt::ONE)),
+            ("the sponge's opened product value", &|p| p.regions.tamper_for_test(|_, _, _, opened| *opened.last_mut().unwrap() += BinExt::ONE)),
             ("the arena link's rv", &|p| p.arena_link.as_mut().unwrap().tamper_for_test(|inner, _, _, _| inner.rv += BinExt::ONE)),
             ("the hash link's product", &|p| p.hash_link.as_mut().unwrap().tamper_for_test(|_, products, _, _| products[0] += BinExt::ONE)),
             ("the exec link's host share", &|p| p.exec_links[0].tamper_for_test(|inner, _, _, _| inner.hosts[0].en += BinExt::ONE)),
@@ -9317,7 +9263,7 @@ mod tests {
         assert!(full.squeezed.starts_with(&prefix.squeezed));
         assert!(full.absorbed.starts_with(&prefix.absorbed));
         let mut missing = proof.clone();
-        missing.keccak = None;
+        missing.hash_link = None;
         let mut extra = proof.clone();
         extra.exec_links.push(proof.hash_link.clone().unwrap());
         for wrong_shape in [missing, extra] {
@@ -9337,9 +9283,9 @@ mod tests {
 
         // Tampered proof components refused across coprocessors and opening.
         let changes: [(&str, &dyn Fn(&mut SemVmZkProof)); 6] = [
-            ("entry", &|p| p.entry.tamper_for_test(|inner, _, _, _| inner.finals[0] += BinExt::ONE)),
-            ("regions", &|p| p.regions.tamper_for_test(|inner, _, _, _| inner.seg_vals[0] += BinExt::ONE)),
-            ("keccak", &|p| p.keccak.as_mut().unwrap().tamper_for_test(|_, _, _, opened| opened[0] += BinExt::ONE)),
+            ("entry", &|p| p.regions.tamper_for_test(|inner, _, _, _| inner.finals[0][0] += BinExt::ONE)),
+            ("regions", &|p| p.regions.tamper_for_test(|inner, _, _, _| inner.seg_vals[1] += BinExt::ONE)),
+            ("keccak", &|p| p.regions.tamper_for_test(|_, _, _, opened| *opened.last_mut().unwrap() += BinExt::ONE)),
             ("exec_link", &|p| p.exec_links[0].tamper_for_test(|inner, _, _, _| inner.rv += BinExt::ONE)),
             ("wiring", &|p| p.wiring.tamper_for_test(|inner, _, _, _| inner.parts[0].sum += BinExt::ONE)),
             ("opening", &|p| {

@@ -54,10 +54,9 @@ def entrySegment : String := "entry"
 (`WordAndCo::segment_vars`); the layout header carries it after the segment's name. -/
 def entrySegmentVars : Nat := FpBank.entryRun.innerRounds
 
-/- `fp_child_plan_row` writes the entry run's family tag and product count in its expected entry
-descriptor as the row's shared constants zero and one. -/
-example : CoprocessorFamily.entryWordAnd.tag = 0 := rfl
-example : FpBank.entryRun.products = 1 := rfl
+/- A child's first run is its regions batch, whose region 0 is the entry segment's rows: the
+anchor of `fp_child_plan_row` reads that run's family tag in its descriptor. -/
+example : CoprocessorFamily.raggedSimdWordAnd.tag = 1 := rfl
 
 def domFpVk : BitVec 64 := tagWord "SEMFPVK1"
 def domFpSettled : BitVec 64 := tagWord "SEMFPST1"
@@ -540,32 +539,40 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
     ← neqWords [snap.getD 25 z, aParamsOff, aUnifOff, aProfOff, aRootOff]
       [expectedBounds, ← SP.addK streamStart 10#64, ← SP.add aParamsOff descLen,
        ← SP.addK (← SP.add aStmtHdrOff stmtTotalWords) 1#64, ← SP.addK aProfOff 1#64]]))
-  -- Bind this child's shape table to its first coprocessor. The
-  -- plain entry circuits both use four row and five word variables.
-  -- Run + segment, then 10*3 outer coefficients, three finals,
-  -- 11*2 inner coefficients and the masked segment evaluation.
-  -- The registered parallel leaf bank checker also follows these child
-  -- coprocessor descriptors, although its frontier is not sequential.
+  -- Bind this child's shape table to its first coprocessor, the regions
+  -- batch (`RaggedSimdWordAndCo`, the entry's rows its region 0): run and
+  -- segment words, then `sends` five-word sends, the last of them the last
+  -- region's masked segment value, then the run's products and cross values.
+  -- Its claims are the claim batch's first `products`, the last of them that
+  -- segment value. The registered parallel leaf bank checker also follows
+  -- these child coprocessor descriptors, although its frontier is not sequential.
   let (_, pCops) ← SP.consRead one (← SP.const 5#64)
   if let some sid := sourceId then
     let leafSource ← SP.and (← SP.isZero recMask) (← SP.isZero chainMode)
     let _ ← SP.callC leafSource (← SP.const (BitVec.ofNat 64 sid)) idx z
       [pGroups, nGroups, pAbsorbed, pSqueezed, pCops, cumCops, uw.getD 2 z, nClaims]
-  let entry ← readCells sequential (← SP.add pCops (← mul5NoMulSP cumCops)) 5
+  let regionsCop ← readCells sequential (← SP.add pCops (← mul5NoMulSP cumCops)) 5
+  let sends := regionsCop.getD 3 z; let products := regionsCop.getD 4 z
   let run ← SP.addK aRootOff 6#64
-  let segValOff ← SP.addK run (BitVec.ofNat 64 FpBank.entryRun.segValOff)
+  let fiveSends ← mul5NoMulSP sends; let fiveProducts ← mul5NoMulSP products
+  -- `run + 2 + 5 (sends - 1)`, `run + 2 + 5 sends + 5 products`, `cross + 10 products`.
+  let segValOff ← SP.subK (← SP.add run fiveSends) 3#64
+  let crossOff ← SP.add (← SP.addK run 2#64) (← SP.add fiveSends fiveProducts)
+  let runEnd ← SP.add crossOff (← SP.shl fiveProducts 1)
   let segVal ← arenaWordsDyn sequential (← SP.add pAbsorbed segValOff) 5
-  let firstClaim ← arenaWordsDyn sequential (← SP.addK (← SP.add pAbsorbed start) 1#64) 5
-  let entryShape ← neqWords ((entry.take 7) ++ entry.drop 8)
-    [one, z, z, ← SP.const (BitVec.ofNat 64 FpBank.entryRun.sends), one, run,
-      ← SP.addK run (BitVec.ofNat 64 FpBank.entryRun.crossOff),
-      ← SP.addK aUnifOff 2#64, ← SP.addK aParamsOff 1#64]
+  let lastClaim ← arenaWordsDyn sequential (← SP.subK (← SP.add (← SP.add pAbsorbed start) fiveProducts) 4#64) 5
+  let regionsShape ← orAll [
+    ← neqWords ((regionsCop.take 3) ++ [regionsCop.getD 5 z, regionsCop.getD 6 z] ++ regionsCop.drop 8)
+      [one, z, ← SP.const (BitVec.ofNat 64 CoprocessorFamily.raggedSimdWordAnd.tag), run, crossOff,
+        ← SP.addK aUnifOff 2#64, ← SP.addK aParamsOff 1#64],
+    ← SP.isZero sends, ← SP.isZero products,
+    ← SP.neZero (← SP.shr sends 24), ← SP.neZero (← SP.shr products 24)]
   let layoutHdr ← arenaWordsDyn sequential (← SP.add pAbsorbed shapeEnd) 5
   -- The first segment of every ordinary SemVM layout is `entry`.
   let layoutVars := layoutHdr.getD 0 z
   SP.trapIf (← SP.and sequential (← orAll [
-    entryShape, ← neqWords firstClaim segVal,
-    ← SP.ltu start (← SP.addK run (BitVec.ofNat 64 FpBank.entryRun.words)),
+    regionsShape, ← neqWords lastClaim segVal,
+    ← SP.ltu start runEnd,
     ← SP.ltu aStmtHdrOff (← SP.addK shapeEnd 7#64),
     ← SP.ltu layoutVars (← SP.const (BitVec.ofNat 64 entrySegmentVars)),
     ← SP.ltu (← SP.const 40#64) layoutVars,
@@ -1009,7 +1016,9 @@ def emitCounterStep (outDir : String) : IO Unit := do
 /-- Every constant of these books that Rust holds too, as `name value` lines of
 `fixed_point_semvm_verifier.ties`: numbers in decimal, labels as their text. The Rust test
 `fixed_point_recursion::lean_ties::lean_ties_match_rust` compares each with the Rust constant or
-computation it names, so a change on either side that the other does not follow fails there. -/
+computation it names, so a change on either side that the other does not follow fails there.
+The `entry_*` lines past the segment's name and variables describe the `WordAndCo` run of an
+entry circuit alone, the run of the bank fixture `fp_bank_entry_product`. -/
 def rustTies : List (String × String) :=
   let n (x : Nat) := toString x
   [ ("format_word", n Dsig.Spine.BinPcsVerify.Transcript.formatWord),

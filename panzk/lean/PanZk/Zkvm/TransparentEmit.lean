@@ -131,7 +131,7 @@ abbrev Family := List Nat → Option (VM Unit)
 /-- The families a book can be emitted with. -/
 def families : List (String × Family) :=
   [("pointer_link", TransparentLinks.family), ("field", TransparentMults.family),
-    ("adjacent_link", TransparentFlow.family), ("word_and", TransparentWords.family),
+    ("adjacent_link", TransparentFlow.family),
     ("ragged_word_and", TransparentWords.raggedFamily),
     ("sponge", TransparentHash.spongeFamily), ("perm", TransparentHash.permFamily),
     ("aligned_link", TransparentHash.alignedFamily), ("wiring", TransparentWiring.family)]

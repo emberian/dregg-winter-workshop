@@ -749,8 +749,7 @@ fn query_phase_carried_measure() {
         let stmt_bytes = r.prog.statement_bytes(&e.statement, trace_shape);
 
         let entry = load_entry_system(r.prog.root_mode, false);
-        let entry_co = WordAndCo::bound(&layout, "entry", &entry.sys).unwrap();
-        let regions_co = r.prog.build_ragged_regions_co(&layout, trace_shape).unwrap();
+        let regions_co = r.prog.build_ragged_regions_co(&layout, trace_shape, entry, None).unwrap();
         let field_cos = r.prog.field_cos(&layout, trace_shape).unwrap();
         let arena_link = r.prog.build_link(LinkKind::Arena, &layout, &entry, trace_shape).unwrap();
         let hash_link = r.prog.build_link(LinkKind::Hash, &layout, &entry, trace_shape).unwrap();
@@ -763,7 +762,6 @@ fn query_phase_carried_measure() {
         let mut t = BinTranscript::new(PROTOCOL_BINPCS);
         let b_total = snapshot();
         let mut sv = SlabVerifier::new_with_params(layout.clone(), &proof.opening.commitment, pcs_params.clone(), &stmt_bytes, &mut t).unwrap();
-        sv.run(&entry_co, &proof.inner.entry, &mut t).unwrap();
         let mut reg_advice_opt = None;
         let mut reg_eager = 0u64;
         sv.run_custom(&mut t, |l, tr| {
@@ -823,7 +821,6 @@ fn query_phase_carried_measure() {
         let mut te = BinTranscript::new(PROTOCOL_BINPCS);
         let b_eager_pre = snapshot();
         let mut sve = SlabVerifier::new_with_params(layout.clone(), &proof.opening.commitment, pcs_params.clone(), &stmt_bytes, &mut te).unwrap();
-        sve.run(&entry_co, &proof.inner.entry, &mut te).unwrap();
         sve.run(&regions_co, &proof.inner.regions, &mut te).unwrap();
         for (co, p) in field_cos.iter().zip(&proof.inner.fields) {
             sve.run(co, p, &mut te).unwrap();
@@ -859,7 +856,6 @@ fn query_phase_carried_measure() {
         let mut td = BinTranscript::new(PROTOCOL_BINPCS);
         let b_def_total = snapshot();
         let mut svd = SlabVerifier::new_with_params(layout.clone(), &proof.opening.commitment, pcs_params.clone(), &stmt_bytes, &mut td).unwrap();
-        svd.run(&entry_co, &proof.inner.entry, &mut td).unwrap();
         let b_reg_def = snapshot();
         svd.run_custom(&mut td, |l, tr| regions_co.verify_deferred(l, &proof.inner.regions, &region_ids, &reg_advice, &mut acc, tr))
             .unwrap();

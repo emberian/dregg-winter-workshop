@@ -78,7 +78,6 @@ fn links(verified: &[VerifiedReceipt]) -> Vec<ChainLink<'_>> {
 /// sibling count follows the Fiat-Shamir queries).
 fn silhouette(p: &SemVmZkProof) -> Vec<usize> {
     let mut s = vec![
-        p.entry.inner().byte_len(),
         p.regions.inner().byte_len(),
         p.wiring.inner().byte_len(),
         p.opening.batch_byte_len(),

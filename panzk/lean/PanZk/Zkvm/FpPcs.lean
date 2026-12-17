@@ -280,7 +280,7 @@ def checkTail (grammars : List Grammar) (route : Route) (mode : FixedPointSemVmV
           v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
         hits ← SP.add hits selected
       SP.trapIf (← SP.neZero (← SP.xor hits en))
-  -- The entry has earlier queries, so the batch exponent is positive.
+  -- The regions batch has earlier queries, so the batch exponent is positive.
   SP.trapIf (← SP.and en (← SP.xor (← extNonZero lambda)
     (← extNonZero (← SP.extFromWords scale))))
   let _ ← SP.callC en (← SP.const (BitVec.ofNat 64 tailId)) last v.bits
@@ -361,9 +361,11 @@ def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVeri
       (acc.getD 2 z) (acc.getD 3 z) d0 d1 d2 d3
     (List.range 4).mapM fun j => SP.mux enabled (extended.getD j z) (acc.getD j z)
   let sourceId := tailId + 1
+  let outerRounds := ((grammars.head?.bind (·.runs[0]?)).bind fun r =>
+    FpRaggedSourceRow.outerRoundsOf sourceSpecs r.sends).getD 0
   let sourceRows := if sourceSpecs.isEmpty then [] else
     [FpRaggedSourceRow.sourceRow sourceId
-      (grammars.map fun g => ⟨g.masks, g.claims⟩) sourceSpecs]
+      (grammars.map fun g => ⟨g.masks, g.claims⟩) sourceSpecs outerRounds]
   return { parent with
     name := match leafMode with
       | .upgrade _ => "fixed_point_with_upgrade_opening"
@@ -406,7 +408,7 @@ def grammar (s : String) : Option Grammar := do
       tag != FixedPointSemVmVerifier.CoprocessorFamily.twist.tag && header > 0 && row.all (· < 2^32))
     return (⟨tag,sends,products,claims,checks,header⟩ : FpBank.Run)
   let some first := runs.head? | none
-  guard (first.family == 0 && runs.length ≥ 2 && runs[1]?.map (·.family) == some 1)
+  guard (first.family == FixedPointSemVmVerifier.CoprocessorFamily.raggedSimdWordAnd.tag && runs.length ≥ 2)
   let g : Grammar := ⟨bits,queries,runs⟩
   guard (g.claims > 0 && g.claims < 2^32 && g.masks < 2^32)
   return g
@@ -488,13 +490,17 @@ def main (args : List String) : IO Unit := do
     PanZk.Zkvm.FpPcs.emit dest row (Nat.log2 (row.queries + 1) + 1) false true
     let some specs := PanZk.Zkvm.FpPcs.sourceSpecs (← IO.FS.readFile sourcePath)
       | throw (IO.userError s!"invalid receiver source table {sourcePath}")
-    unless specs.map (fun s => (s.programRegion, s.rowVars, s.segmentVars)) ==
-        [(0, 8, 15), (1, 7, 14), (2, 7, 13)] &&
+    -- Every registered grammar opens with the regions batch over the table's rows (the entry's,
+    -- then each region's), with one count of shared outer rounds.
+    let outer := (registered.head?.bind (·.runs[0]?)).bind fun r =>
+      PanZk.Zkvm.FpRaggedSourceRow.outerRoundsOf specs r.sends
+    unless !specs.isEmpty && outer.isSome &&
         specs.all (fun s => s.wiringId.length == 6 && s.constantsId.length == 6 &&
           (s.wiringId ++ s.constantsId).all (· < 2^64)) &&
         registered.all (fun g =>
-          match g.runs[1]? with
-          | some r => r.family == 1 && r.sends == 141 && r.products == 3
+          match g.runs[0]? with
+          | some r => r.family == 1 && r.products == specs.length &&
+              PanZk.Zkvm.FpRaggedSourceRow.outerRoundsOf specs r.sends == outer
           | none => false) do
       throw (IO.userError "q22 source table does not match registered ragged grammar")
     let book := PanZk.Zkvm.FpPcs.inlineBook row [] .parallel positional registered [row] specs

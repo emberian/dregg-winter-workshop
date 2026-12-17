@@ -17,7 +17,7 @@ open PanZk.Zkvm.SemVmQueryPhase
 
 set_option autoImplicit false
 
-/-- The first run of each non-oblivious SemVM proof uses `WordAndCo::bound`.
+/-- The fixture's run is `WordAndCo::bound` over a plain entry circuit alone.
 The run index and segment number consume two words before the first send. -/
 def entryProduct (runPtr sealPtr lambdaPtr : Nat) : SP (List Nat) := do
   let one ← SP.const 1#64
