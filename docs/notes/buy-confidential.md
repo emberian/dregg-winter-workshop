@@ -122,7 +122,9 @@ curl -fL --proto '=https' --proto-redir '=https' \
 The buyer checks the 429,183,456-byte GGUF against SHA-256
 `36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa`.
 The [buyer](../../dreggference/crates/dreggference-node/src/bin/buy-confidential.rs)
-compiles in the checkout's [worker and pool pins](../../dreggference/web/src/flows/service-pins.json).
+compiles in the checkout's [service terms](../../dreggference/web/src/flows/service-pins.json)
+(pool, model and price) and its [network description](../../dreggference/web/ops/network/devnet.json)
+(the registry program, cluster, RPC and serving root). No operator is pinned.
 
 ## Prepare privately
 
@@ -146,8 +148,11 @@ your own trusted machine. If a failed check retires a sketch, set
 Use a funded **Devnet-only** Solana keypair, a local JSON file with mode
 0600. Set `DEVNET_PAYER` to its actual path. Give the
 [Devnet faucet](https://faucet.solana.com/) only your public address.
-The buyer checks a fresh [offer](https://fi-demo.dregg.pro/v1/inference/offer)
-against the installed pins before each deposit. The worker can become
+The buyer reads a fresh [offer](https://fi-demo.dregg.pro/v1/inference/offer)
+before each deposit and accepts it only if the operator's registered key
+signed it, the Devnet registry lists that operator with an active bond, the
+model and the endpoint it names, and its terms are the installed ones. It
+pays the owner root and dials the endpoint the offer names. The worker can become
 busy before admission. Use a new purchase directory for each new order.
 
 For two paid tokens and one local token, set an eight-lamport service cap.
@@ -155,11 +160,11 @@ For two paid tokens and one local token, set an eight-lamport service cap.
 ```sh
 export DEVNET_PAYER="$HOME/.config/solana/devnet.json"
 buy-confidential buy "$JOB/prompt.txt" "$JOB/purchase" \
-  --devnet-payer "$DEVNET_PAYER" --tokens 2 --max-lamports 8 \
-  --worker-owner 1ee8420d7fa211d27f34b1403ae5e3e355976299f26b0b9b06393089eab69191
+  --devnet-payer "$DEVNET_PAYER" --tokens 2 --max-lamports 8
 ```
 
-Set `--max-lamports` to four times `--tokens`. Five paid tokens use a cap
+Add `--worker-owner HEX` to accept only the payee the Compute page showed
+for the offer it checked. Set `--max-lamports` to four times `--tokens`. Five paid tokens use a cap
 of 20 and two deposits of 16 and 4. The buyer waits up to ten minutes
 for the next offer after an acknowledged lease. It keeps its private
 model state across leases and uses fresh encryption for each token.
