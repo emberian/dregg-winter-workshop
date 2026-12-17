@@ -34,7 +34,7 @@ def limbs64 (n : Nat) : List (BitVec 64) := (List.range 4).map fun i => BitVec.o
 
 /-- 32 bytes as the four words whose little-endian bytes they are (`TxPlainTmpl.rawAt`). -/
 def rawLimbs (x : Raw) : List (BitVec 64) :=
-  (List.range 4).map fun i => BitVec.ofNat 64 (TxCallCircuit.pack8 ((x.drop (8 * i)).take 8))
+  (List.range 4).map fun i => BitVec.ofNat 64 (TrieCircuit.pack8 ((x.drop (8 * i)).take 8))
 
 def bytesOf (ws : List (BitVec 64)) : ByteArray := ws.foldl (fun b (x : BitVec 64) =>
   (List.range 8).foldl (fun b i => b.push (UInt8.ofNat (x.toNat / 256 ^ i))) b) ByteArray.empty

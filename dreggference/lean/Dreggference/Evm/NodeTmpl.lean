@@ -1,0 +1,748 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dreggference.Evm.BlockLeaf
+import Dsig.Compiler.SlabCall
+
+/-!
+# Merkle-Patricia nodes as a library of templates
+
+A block's state circuit hashes some 17,000 trie nodes. Their encodings fall into few shapes: a
+branch is fixed by which of its sixteen children are present, an extension by its path's length,
+a leaf by its path's length and its value's length classes. Each shape is a **template**: one
+`SlabCircuit` with no per-block data (`Tmpl.circ`), whose input words (its ports: the children's
+digest words, a path's hex-prefix bytes, a leaf's fields) come first and whose digest words are
+`Tmpl.out`. The library is the same for every block; a block uses `count` instances of each
+template it needs, side by side, as one uniform row block (`Entry.block`), and ties them together
+with rows of its own (`*Use`): a parent's child ports equal to its child's digest words, a path's
+words equal to the path's constant bytes, a leaf's field ports equal to the block's account and
+slot words.
+
+* `Tmpl`: `br js` (a branch whose present children are `js`), `ext l` (an extension whose path has
+  `l` hex-prefix bytes), `aleaf l cn cb` (an account leaf; `cn`, `cb` its nonce's and balance's
+  RLP shapes), `sleaf l L` (a storage leaf of an `L`-byte word), `akey` and `skey` (an address's
+  and a slot's key).
+* `Tmpl.Fact t v d`: what the template's rows say of its ports under the words `v`, its digest
+  words `d`; `Tmpl.circ_fact`: every witness of `t.circ` gives `t.Fact` at `t.out`. For a branch it
+  is `OT`'s one-level step: for any children whose references the ports hold, `d` is the digest of
+  the branch over them.
+* `layout s lib`: the templates of `lib` with their counts, instance `r` of an entry at words
+  `base + r * n`; `lanesHold_of_blocks`: when every entry's block holds (and `Entry.ok`: the
+  template's shape checks and its rows read its own words), every instance's `Fact` holds of the
+  words at its offset (`LanesHold`).
+* `brUse`, `extUse`, `aleafUse`, `sleafUse`, `akeyUse`, `skeyUse`: the rows that take one
+  instance, with the same statement as the gadget the instance runs (`TrieOpen.KidsRel` to
+  `Hashed`, `BlockLeaf.acctLeafW_sound`, ...). A lane the layout does not hold is one row no
+  witness satisfies.
+* `OT.digL`: an opened trie hashed by node templates, each extension and branch its lane `r`;
+  `OT.digL_sound`: its words are the reference of the node it spells.
+-/
+
+namespace Dreggference.Evm.NodeTmpl
+open Jaune
+open Dreggference.Finality
+open Dreggference.Finality.History (Raw)
+open Dreggference.Evm.StateTrie Dreggference.Evm.TrieKeccak Dreggference.Evm.TrieCircuit
+open Dreggference.Evm.TrieKey Dreggference.Evm.TrieAcct Dreggference.Evm.StateHolds
+open Dreggference.Evm.TrieOpen Dreggference.Evm.BlockLeaf
+open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
+open Dsig.Compiler.SlabKeccak
+set_option autoImplicit false
+
+/-! ## Ports -/
+
+/-- Four consecutive words from `o`. -/
+def ww4 (o : Nat) : List WWord := [⟨o⟩, ⟨o + 1⟩, ⟨o + 2⟩, ⟨o + 3⟩]
+def wv4 (o : Nat) : WVec 4 := ⟨ww4 o, rfl⟩
+
+/-- The words that hold `l` hex-prefix bytes. -/
+def pwN (l : Nat) : Nat := (l + 7) / 8
+
+/-- A branch's child ports: child `j` of `js` at four words from `o`, the next one four on. -/
+def kidPorts : Nat → List Nat → List (Nat × WVec 4)
+  | _, [] => []
+  | o, j :: js => (j, wv4 o) :: kidPorts (o + 4) js
+
+theorem kidPorts_fst : ∀ (o : Nat) (js : List Nat), (kidPorts o js).map (·.1) = js
+  | _, [] => rfl
+  | o, j :: js => by simp [kidPorts, kidPorts_fst (o + 4) js]
+
+/-- An extension's encoding, its path's `l` hex-prefix bytes from the words `pw`. -/
+def extSegsW (pw : List Nat) (l : Nat) (below : List Nat) : List Seg :=
+  listSegs (pathSegsW pw l ++ hashRef below)
+
+theorem extSegsW_len (pw : List Nat) (l : Nat) (below : List Nat) :
+    segsLen (extSegsW pw l below) = segsLen (extSegsW [] l z4) := by
+  simp [extSegsW, listSegs, segsLen, segsLen_append, pathSegsW_len, hashRef, Seg.len]
+
+/-! ## Templates -/
+
+/-- A node template. -/
+inductive Tmpl where
+  | br (js : List Nat)
+  | ext (l : Nat)
+  | aleaf (l : Nat) (cn cb : Cls)
+  | sleaf (l L : Nat)
+  | akey
+  | skey
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The number of input words, which come first. -/
+def Tmpl.nIn : Tmpl → Nat
+  | .br js => 4 * js.length
+  | .ext l => pwN l + 4
+  | .aleaf l _ _ => pwN l + 16
+  | .sleaf l _ => pwN l + 4
+  | .akey => 4
+  | .skey => 4
+
+/-- The template's rows over its input words: the gadget its node runs. -/
+def Tmpl.body : Tmpl → SlabM (WVec 4)
+  | .br js =>
+    let gs := brSegsO ((kidPorts 0 js).map fun e => (e.1, e.2.indices))
+    keccakLayW (segsLen gs) (segLay 0 gs)
+  | .ext l =>
+    let gs := extSegsW (List.range (pwN l)) l (wv4 (pwN l)).indices
+    keccakLayW (segsLen gs) (segLay 0 gs)
+  | .aleaf l cn cb => acctLeafW (List.range (pwN l)) l cn cb (ww4 (pwN l)) (ww4 (pwN l + 4))
+      (wv4 (pwN l + 8)).indices (wv4 (pwN l + 12)).indices
+  | .sleaf l L => slotLeafW (List.range (pwN l)) l L (ww4 (pwN l))
+  | .akey => addrKeyT (ww4 0)
+  | .skey => slotKeyT (ww4 0)
+
+def Tmpl.prog (t : Tmpl) : SlabM (WVec 4) := do
+  let _ ← allocPrivVec t.nIn
+  t.body
+
+/-- The template's circuit, the same for every block. -/
+def Tmpl.circ (t : Tmpl) : SlabCircuit := SlabM.build t.prog
+
+/-- Its digest (or key) words. -/
+def Tmpl.out (t : Tmpl) : WVec 4 := (t.prog.run SlabSt.empty).1
+
+/-- The shape facts each template's soundness needs, decided on its parameters. -/
+def Tmpl.ok : Tmpl → Bool
+  | .br js => decide (32 ≤ segsLen (brSegsO (js.map (·, z4))))
+  | .ext l => decide (1 ≤ l) && decide (l < 56) && decide (32 ≤ segsLen (extSegsW [] l z4))
+  | .aleaf l cn cb => acctLeafOk l cn cb
+  | .sleaf l L => slotLeafOk l L
+  | .akey => true
+  | .skey => true
+
+/-- What a template's rows say of its ports under the words `w`, its digest words `d`. -/
+def Tmpl.Fact (t : Tmpl) (w : Nat → BitVec 64) (d : WVec 4) : Prop :=
+  match t with
+  | .br js => ∀ ns : List (Nat × Node), KidsRel w (kidPorts 0 js) ns →
+      Hashed w d (.branch ((List.range 16).map fun j => (ns.lookup j).getD .empty))
+  | .ext l => ∀ (p : List Nat) (c : Node), Nibs p → PathOk w (List.range (pwN l)) l (hp p false) →
+      Ref w (wv4 (pwN l)) c → Hashed w d (.ext p c)
+  | .aleaf l _ _ => ∀ p, Nibs p → PathOk w (List.range (pwN l)) l (hp p true) →
+      Hashed w d (.leaf p (acctVal (valOf w (ww4 (pwN l))) (valOf w (ww4 (pwN l + 4)))
+        (wordBytes w (wv4 (pwN l + 8)).indices) (wordBytes w (wv4 (pwN l + 12)).indices)))
+  | .sleaf l _ => valOf w (ww4 (pwN l)) ≠ 0 ∧ ∀ p, Nibs p → PathOk w (List.range (pwN l)) l (hp p true) →
+      Hashed w d (.leaf p (rlpBytes (beBytes (valOf w (ww4 (pwN l))))))
+  | .akey => valOf w (ww4 0) < 2 ^ 160 ∧ (addrOf w (ww4 0)).toNat = valOf w (ww4 0) ∧
+      addrKey (addrOf w (ww4 0)) = keyNibs (wordBytes w d.indices)
+  | .skey => slotKey (slotOf w (ww4 0)).toNat = keyNibs (wordBytes w d.indices)
+
+theorem br_sound (w : Nat → BitVec 64) (js : List Nat) (h32 : 32 ≤ segsLen (brSegsO (js.map (·, z4)))) :
+    SlabSound w (Tmpl.br js).body ((Tmpl.br js).Fact w) := by
+  show SlabSound w (keccakLayW _ _) _
+  have hdl : ∀ e ∈ (kidPorts 0 js).map (fun e => (e.1, e.2.indices)), e.2.length = 4 := fun e he => by
+    obtain ⟨x, _, rfl⟩ := List.mem_map.mp he; exact WVec.indices_length _
+  have hok : segsOk w 0 (brSegsO ((kidPorts 0 js).map fun e => (e.1, e.2.indices))) := by
+    refine listSegs_ok w _ _ ?_
+    rw [segsOk_append]
+    exact ⟨flatMap_range_ok w _ (kidSegsO_ok w _ hdl) 16 _, ⟨trivial, trivial⟩⟩
+  refine (keccakLayW_bytes w _ hok).weaken fun out hout ns hds => ?_
+  have he : (brSegsO ((kidPorts 0 js).map fun e => (e.1, e.2.indices))).flatMap (Seg.eval w) =
+      (Node.branch ((List.range 16).map fun j => (ns.lookup j).getD .empty)).enc := by
+    simp only [brSegsO, Node.enc]
+    refine listSegs_eval w _ 0 ?_ _ ?_
+    · rw [segsOk_append]
+      exact ⟨flatMap_range_ok w _ (kidSegsO_ok w _ hdl) 16 _, ⟨trivial, trivial⟩⟩
+    · rw [List.flatMap_append, encKids_map, List.flatten_append, flatMap_range_assoc, List.map_map,
+        flatten_map]
+      simp only [List.flatMap_cons, List.flatMap_nil, Seg.eval, List.append_nil, List.flatten_cons,
+        List.flatten_nil]
+      congr 1
+      exact flatMap_range_congr _ _ 16 fun j _ => kidSegsO_eval w _ ns hds j
+  refine ⟨?_, rfl, ?_⟩
+  · show wordBytes w out.indices = kec _
+    rw [hout, he]
+  · rw [← he, eval_length w _ 0 hok, brSegsO_len]
+    have hi : ((kidPorts 0 js).map fun e => (e.1, e.2.indices)).map (fun e => (e.1, z4)) = js.map (·, z4) := by
+      conv => rhs; rw [← kidPorts_fst 0 js]
+      simp [List.map_map, Function.comp_def]
+    rw [hi]; exact h32
+
+theorem ext_sound (w : Nat → BitVec 64) (l : Nat) (hl1 : 1 ≤ l) (hl : l < 56)
+    (h32 : 32 ≤ segsLen (extSegsW [] l z4)) : SlabSound w (Tmpl.ext l).body ((Tmpl.ext l).Fact w) := by
+  show SlabSound w (keccakLayW _ _) _
+  by_cases hz : l ≤ 8 * (List.range (pwN l)).length ∧
+      ∀ j, l ≤ j → (wordBytes w (List.range (pwN l))).getD j 0 = 0
+  · have hps := pathSegsW_ok w _ l hz.1 hz.2
+    have hok : segsOk w 0 (extSegsW (List.range (pwN l)) l (wv4 (pwN l)).indices) := by
+      refine listSegs_ok w _ _ ?_
+      rw [segsOk_append]; exact ⟨hps _, hashRef_ok w _ (WVec.indices_length _) _⟩
+    refine (keccakLayW_bytes w _ hok).weaken fun d hd p c hnp hpo hc => ?_
+    have he : (extSegsW (List.range (pwN l)) l (wv4 (pwN l)).indices).flatMap (Seg.eval w) =
+        (Node.ext p c).enc := by
+      simp only [extSegsW, Node.enc]
+      refine listSegs_eval w _ 0 ?_ _ ?_
+      · rw [segsOk_append]; exact ⟨hps _, hashRef_ok w _ (WVec.indices_length _) _⟩
+      · rw [List.flatMap_append, pathSegsW_eval w _ l _ hpo hl1 hl (fun _ => hp_head_lt p hnp false),
+          hashRef_eval w _ (WVec.indices_length _)]
+        unfold Ref at hc
+        rw [← hc]
+        simp
+    refine ⟨?_, rfl, ?_⟩
+    · show wordBytes w d.indices = kec _
+      rw [hd, he]
+    · rw [← he, eval_length w _ 0 hok, extSegsW_len]; exact h32
+  · exact ⟨fun _ _ p c _ hpo _ => absurd ⟨hpo.2.1, hpo.2.2⟩ hz⟩
+
+theorem Tmpl.body_sound (w : Nat → BitVec 64) (t : Tmpl) (ht : t.ok = true) : SlabSound w t.body (t.Fact w) := by
+  cases t with
+  | br js => exact br_sound w js (by simpa [Tmpl.ok] using ht)
+  | ext l =>
+    simp only [Tmpl.ok, Bool.and_eq_true, decide_eq_true_eq] at ht
+    exact ext_sound w l ht.1.1 ht.1.2 ht.2
+  | aleaf l cn cb => exact acctLeafW_sound w _ l cn cb _ _ _ _ rfl rfl rfl rfl ht
+  | sleaf l L => exact slotLeafW_sound w _ l L _ rfl ht
+  | akey => exact addrKeyT_sound w _ rfl
+  | skey => exact slotKeyT_sound w _ rfl
+
+theorem Tmpl.body_noPub (t : Tmpl) : Sym.NoPub t.body := by
+  cases t with
+  | br _ => exact Sym.NoPub.of (keccakLayW_pubIoRev _ _)
+  | ext _ => exact Sym.NoPub.of (keccakLayW_pubIoRev _ _)
+  | aleaf _ _ _ => exact acctLeafW_noPub _ _ _ _ _ _ _ _
+  | sleaf _ _ => exact slotLeafW_noPub _ _ _ _
+  | akey => exact addrKeyT_noPub _
+  | skey => exact slotKeyT_noPub _
+
+theorem Tmpl.prog_noPub (t : Tmpl) : Sym.NoPub t.prog :=
+  Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => t.body_noPub
+
+theorem Tmpl.circ_pub (t : Tmpl) : t.circ.pubIoWords = [] := by
+  show (t.prog.run SlabSt.empty).2.pubIoRev.reverse = []
+  rw [t.prog_noPub SlabSt.empty]; rfl
+
+/-- **A template's rows give its `Fact`.** Every witness of `t.circ` (whose shape checks) gives
+`t.Fact` of its digest words. -/
+theorem Tmpl.circ_fact {t : Tmpl} (ht : t.ok = true) {v : Nat → BitVec 64} (hsat : t.circ.Sat [] v) :
+    t.Fact v t.out := by
+  have hspec : SlabSoundPub v t.prog (fun _ => []) (t.Fact v) :=
+    ⟨fun s => by rw [t.prog_noPub s]; simp, (allocPrivVec_sound v _).step fun _ _ => t.body_sound v ht⟩
+  exact (SlabM.run_sound hspec hsat).2
+
+#assert_std_axioms Tmpl.circ_fact
+
+/-! ## A block's lanes -/
+
+/-- One template of a block: its `count` instances, instance `r` at words `base + r * n`. -/
+structure Entry where
+  t : Tmpl
+  count : Nat
+  base : Nat
+  c : SlabCircuit
+  out : WVec 4
+
+def Entry.n (e : Entry) : Nat := e.c.numWords
+
+/-- The templates of `lib` with their counts, laid out from word `s` on. -/
+def layout (s : Nat) : List (Tmpl × Nat) → List Entry
+  | [] => []
+  | (t, k) :: rest =>
+    let r := t.prog.run SlabSt.empty
+    ⟨t, k, s, r.2.toCircuit, r.1⟩ :: layout (s + k * r.2.toCircuit.numWords) rest
+
+theorem mem_layout : ∀ {s : Nat} {lib : List (Tmpl × Nat)} {e : Entry}, e ∈ layout s lib →
+    e.c = e.t.circ ∧ e.out = e.t.out
+  | _, [], _, h => by simp [layout] at h
+  | s, (t, k) :: rest, e, h => by
+    simp only [layout, List.mem_cons] at h
+    rcases h with h | h
+    · subst h; exact ⟨rfl, rfl⟩
+    · exact mem_layout h
+
+/-- The words of every lane. -/
+def laneWords (L : List Entry) : Nat := (L.map fun e => e.count * e.n).sum
+
+/-- An entry's instances as a uniform row block. -/
+def Entry.block (e : Entry) : UniformRowBlock :=
+  ⟨e.count, 0, (List.range e.n).map fun k => .affine (e.base + k) e.n, e.c.andRows, []⟩
+
+/-- The template's shape checks, it has no multiplication rows, and its rows read its own words. -/
+def Entry.ok (e : Entry) : Bool :=
+  e.t.ok && e.c.mulRows.isEmpty && e.c.andRows.all fun r => (Dsig.Compiler.SlabCall.rowWords r).all (· < e.n)
+
+/-- The words of the lane at offset `o`. -/
+def lv (w : Nat → BitVec 64) (o : Nat) : Nat → BitVec 64 := fun k => w (o + k)
+
+/-- Every instance of every entry: its template's `Fact` of its words. -/
+def LanesHold (w : Nat → BitVec 64) (L : List Entry) : Prop :=
+  ∀ e ∈ L, ∀ r, r < e.count → e.t.Fact (lv w (e.base + r * e.n)) e.out
+
+theorem block_view (e : Entry) (r : Nat) (w : Nat → BitVec 64) {k : Nat} (hk : k < e.n) :
+    e.block.view r w k = lv w (e.base + r * e.n) k := by
+  simp only [UniformRowBlock.view, Entry.block, List.getElem?_map, List.getElem?_range hk,
+    Option.map_some, BlockRef.value, lv]
+  congr 1; omega
+
+/-- **The lanes hold when the blocks do.** -/
+theorem lanesHold_of_blocks (w : Nat → BitVec 64) (s : Nat) (lib : List (Tmpl × Nat))
+    (hok : ∀ e ∈ layout s lib, e.ok = true) (hb : ∀ e ∈ layout s lib, e.block.Sat [] w) :
+    LanesHold w (layout s lib) := by
+  intro e he r hr
+  obtain ⟨hc, ho⟩ := mem_layout he
+  have hk := hok e he
+  simp only [Entry.ok, Bool.and_eq_true, List.isEmpty_iff, List.all_eq_true, decide_eq_true_eq] at hk
+  obtain ⟨⟨ht, hmul⟩, hbd⟩ := hk
+  have hrows := (hb e he r hr).1
+  have hsat : e.t.circ.Sat [] (lv w (e.base + r * e.n)) := by
+    rw [← hc]
+    refine (sat_iff_pubIo _ _ _).2 ⟨?_, ?_, ?_, ?_⟩
+    · rw [hc, Tmpl.circ_pub]; rfl
+    · intro row hrow
+      have hrow' : row ∈ e.c.andRows := by
+        rw [hc] at hrow ⊢
+        simpa [SlabCircuit.allAndRows, Tmpl.circ, SlabM.build, SlabSt.toCircuit] using hrow
+      refine (Dsig.Compiler.SlabCall.row_sat_congr fun i hi => ?_).1 (hrows row hrow')
+      exact block_view e r w (hbd row hrow' i hi)
+    · intro row hrow; rw [hmul] at hrow; cases hrow
+    · intro rd hrd
+      rw [hc] at hrd
+      simp [SlabCircuit.allShoutReads, Tmpl.circ, SlabM.build, SlabSt.toCircuit] at hrd
+  rw [ho]
+  exact Tmpl.circ_fact ht hsat
+
+#assert_std_axioms lanesHold_of_blocks
+
+/-- Instance `r` of template `t`: its offset and digest words. -/
+def lane (L : List Entry) (t : Tmpl) (r : Nat) : Option (Nat × WVec 4) :=
+  match L.find? (·.t == t) with
+  | some e => if r < e.count then some (e.base + r * e.n, e.out) else none
+  | none => none
+
+theorem lane_fact {w : Nat → BitVec 64} {L : List Entry} (hL : LanesHold w L) {t : Tmpl} {r o : Nat}
+    {d : WVec 4} (h : lane L t r = some (o, d)) : t.Fact (lv w o) d := by
+  unfold lane at h
+  split at h
+  · next e he =>
+    have hm := List.mem_of_find?_eq_some he
+    have ht : e.t = t := by simpa using List.find?_some he
+    split at h
+    · next hr =>
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      rw [← ht]; exact hL e hm r hr
+    · cases h
+  · cases h
+
+/-! ## Words of a lane as the block's words -/
+
+def shW (o : Nat) (x : WWord) : WWord := ⟨o + x.idx⟩
+def shV (o : Nat) (d : WVec 4) : WVec 4 := ⟨d.words.map (shW o), by simp [d.len_eq]⟩
+
+theorem wordBytes_lv (w : Nat → BitVec 64) (o : Nat) (ks : List Nat) :
+    wordBytes (lv w o) ks = wordBytes w (ks.map (o + ·)) := by
+  show (ks.map (lv w o)).flatMap le8 = ((ks.map (o + ·)).map w).flatMap le8
+  rw [List.map_map]; rfl
+
+theorem shV_indices (o : Nat) (d : WVec 4) : (shV o d).indices = d.indices.map (o + ·) := by
+  simp [shV, WVec.indices, shW, List.map_map, Function.comp_def]
+
+theorem hashed_lv {w : Nat → BitVec 64} {o : Nat} {d : WVec 4} {n : Node} :
+    Hashed (lv w o) d n ↔ Hashed w (shV o d) n := by
+  unfold Hashed Digest; rw [wordBytes_lv, shV_indices]
+
+theorem ref_lv {w : Nat → BitVec 64} {o : Nat} {d : WVec 4} {n : Node} :
+    Ref (lv w o) d n ↔ Ref w (shV o d) n := by
+  unfold Ref; rw [wordBytes_lv, shV_indices]
+
+theorem vals_lv (w : Nat → BitVec 64) (o : Nat) (ws : List WWord) :
+    ws.map (·.val (lv w o)) = (ws.map (shW o)).map (·.val w) := by
+  simp [WWord.val, lv, shW, List.map_map, Function.comp_def]
+
+theorem valOf_congr {w w' : Nat → BitVec 64} {xs ys : List WWord} (h : xs.map (·.val w) = ys.map (·.val w')) :
+    valOf w xs = valOf w' ys := by
+  unfold valOf linsOf
+  rw [Sym.linsVal_eq_natLE, Sym.linsVal_eq_natLE, List.map_map, List.map_map]
+  simp only [Function.comp_def, WWord.eval_lin]
+  rw [h]
+
+theorem wordBytes_congr {w w' : Nat → BitVec 64} {xs ys : List WWord} (h : xs.map (·.val w) = ys.map (·.val w')) :
+    wordBytes w (xs.map (·.idx)) = wordBytes w' (ys.map (·.idx)) := by
+  unfold wordBytes
+  rw [List.map_map, List.map_map]
+  exact congrArg (List.flatMap le8) h
+
+theorem ref_congr {w : Nat → BitVec 64} {d d' : WVec 4} {n : Node} (h : d.vals w = d'.vals w) :
+    Ref w d n → Ref w d' n := by
+  unfold Ref; rw [wordBytes_vals, wordBytes_vals, h]; exact id
+
+/-- Rows saying the words `xs` and `ys` are equal, pairwise. -/
+def linkRows (xs ys : List WWord) : List SlabAndRow :=
+  List.zipWith SlabAndRow.eqLin (xs.map (·.lin)) (ys.map (·.lin))
+
+/-- An unsatisfiable row: a lane the layout does not hold. -/
+def noLane : SlabM Unit := emitRow ⟨.const 1#64, .const 1#64, .zero⟩
+
+theorem noLane_sound (w : Nat → BitVec 64) : SlabSound w noLane (fun _ => False) :=
+  (emitRow_sound w _).weaken fun _ h => by
+    simp [SlabAndRow.Sat, SlabLin.eval, SlabLin.const, SlabLin.zero] at h
+
+/-- The words of the lane at `o` from `k` on, `m` of them. -/
+def laneWs (o k m : Nat) : List WWord := (List.range m).map fun i => ⟨o + k + i⟩
+
+theorem laneWs_vals (w : Nat → BitVec 64) (o k m : Nat) :
+    (laneWs o k m).map (·.val w) = (List.range m).map fun i => lv w o (k + i) := by
+  unfold laneWs; rw [List.map_map]; apply List.map_congr_left; intro i _
+  show w (o + k + i) = w (o + (k + i)); rw [Nat.add_assoc]
+
+theorem ww4_vals (w : Nat → BitVec 64) (o k : Nat) :
+    (ww4 k).map (·.val (lv w o)) = (laneWs o k 4).map (·.val w) := by
+  rw [laneWs_vals]; rfl
+
+/-- The path words of a lane hold the path's bytes: the words equal `packW` of them. -/
+theorem pathOk_lv (w : Nat → BitVec 64) (o : Nat) (bs : Raw)
+    (h : (laneWs o 0 (pwN bs.length)).map (·.val w) = packW bs) :
+    PathOk (lv w o) (List.range (pwN bs.length)) bs.length bs := by
+  obtain ⟨hb, hl⟩ := packW_bytes bs
+  have hw : wordBytes (lv w o) (List.range (pwN bs.length)) = bs ++ List.replicate (8 * ((bs.length + 7) / 8) - bs.length) 0 := by
+    rw [← hb, ← h, laneWs_vals]
+    simp only [Nat.zero_add]; rfl
+  refine ⟨by rw [hw]; simp, by simp [pwN]; omega, fun j hj => ?_⟩
+  rw [hw, List.getD_eq_getElem?_getD]
+  by_cases hj' : j < bs.length + (8 * ((bs.length + 7) / 8) - bs.length)
+  · rw [List.getElem?_append_right (by omega), List.getElem?_replicate]; split <;> rfl
+  · rw [List.getElem?_eq_none (by simp; omega)]; rfl
+
+/-! ## Taking one instance -/
+
+/-- Rows tying each child's words to a branch lane's ports, the first at word `k`. -/
+def kidLinks (o : Nat) : Nat → List (Nat × WVec 4) → List SlabAndRow
+  | _, [] => []
+  | k, (_, d) :: ds => linkRows (laneWs o k 4) d.words ++ kidLinks o (k + 4) ds
+
+theorem kidLinks_rel (w : Nat → BitVec 64) (o : Nat) : ∀ (k : Nat) (ds : List (Nat × WVec 4)) (ns : List (Nat × Node)),
+    (∀ r ∈ kidLinks o k ds, r.Sat w) → KidsRel w ds ns → KidsRel (lv w o) (kidPorts k (ds.map (·.1))) ns
+  | _, [], [], _, _ => trivial
+  | k, (j, d) :: ds, (j', n) :: ns, hr, ⟨hj, hd, hrest⟩ => by
+    simp only [kidLinks, List.mem_append] at hr
+    have hv := eqRows_vals w (laneWs o k 4) d.words (by simp [laneWs, d.len_eq]) (fun r h => hr r (.inl h))
+    refine ⟨hj, ref_lv.2 (ref_congr ?_ hd), kidLinks_rel w o (k + 4) ds ns (fun r h => hr r (.inr h)) hrest⟩
+    show d.words.map (·.val w) = ((ww4 k).map (shW o)).map (·.val w)
+    rw [← vals_lv, ww4_vals, hv]
+  | _, [], _ :: _, _, h => absurd h id
+  | _, _ :: _, [], _, h => absurd h id
+
+/-- **A branch node, by its template.** Lane `r` of `.br` (the children's indices), its child
+ports tied to the words `ds`. -/
+def brUse (L : List Entry) (r : Nat) (ds : List (Nat × WVec 4)) : SlabM (WVec 4) :=
+  match lane L (.br (ds.map (·.1))) r with
+  | none => do noLane; pure (wv4 0)
+  | some (o, d) => do
+    emitRows (kidLinks o 0 ds)
+    pure (shV o d)
+
+theorem brUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (r : Nat) (ds : List (Nat × WVec 4)) :
+    SlabSound w (brUse L r ds) (fun d => ∀ ns, KidsRel w ds ns →
+      Hashed w d (.branch ((List.range 16).map fun j => (ns.lookup j).getD .empty))) := by
+  unfold brUse
+  split
+  · exact (noLane_sound w).step fun _ h => h.elim
+  · next o d he =>
+    have hf := lane_fact hL he
+    refine (emitRows_sound w _).step fun _ hr => SlabSound.pure w _ fun ns hds => ?_
+    exact hashed_lv.1 (hf ns (kidLinks_rel w o 0 ds ns hr hds))
+
+/-- **An extension node, by its template.** Lane `r` of `.ext` (its path's hex-prefix length), its
+path words the constant bytes of `p`, its child port tied to `c`. -/
+def extUse (L : List Entry) (r : Nat) (p : List Nat) (c : WVec 4) : SlabM (WVec 4) :=
+  let l := (hp p false).length
+  match lane L (.ext l) r with
+  | none => do noLane; pure (wv4 0)
+  | some (o, d) => do
+    emitRows (eqConstRows (laneWs o 0 (pwN l)) (packW (hp p false)))
+    emitRows (linkRows (laneWs o (pwN l) 4) c.words)
+    pure (shV o d)
+
+theorem extUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (r : Nat) (p : List Nat)
+    (c : WVec 4) (hnp : Nibs p) :
+    SlabSound w (extUse L r p c) (fun d => ∀ n, Ref w c n → Hashed w d (.ext p n)) := by
+  unfold extUse
+  dsimp only
+  split
+  · exact (noLane_sound w).step fun _ h => h.elim
+  · next o d he =>
+    have hf := lane_fact hL he
+    apply (emitRows_sound w _).step; intro _ h1
+    refine (emitRows_sound w _).step fun _ h2 => SlabSound.pure w _ fun n hn => ?_
+    have hp1 := eqConstRows_vals w _ _ (by simp [laneWs, (packW_bytes _).2, pwN]) h1
+    have hp2 := eqRows_vals w (laneWs o (pwN (hp p false).length) 4) c.words (by simp [laneWs, c.len_eq]) h2
+    refine hashed_lv.1 (hf p n hnp (pathOk_lv w o _ hp1) (ref_lv.2 (ref_congr ?_ hn)))
+    show c.words.map (·.val w) = ((ww4 _).map (shW o)).map (·.val w)
+    rw [← vals_lv, ww4_vals, hp2]
+
+/-- **An account leaf, by its template.** Lane `r` of `.aleaf`, its path words the constant
+bytes of `p`, its field ports tied to the nonce and balance limbs `n`, `b` and the storage root
+and code hash words `s`, `c`. -/
+def aleafUse (L : List Entry) (r : Nat) (p : List Nat) (cn cb : Cls) (n b : List WWord) (s c : List Nat) :
+    SlabM (WVec 4) :=
+  let l := (hp p true).length
+  match lane L (.aleaf l cn cb) r with
+  | none => do noLane; pure (wv4 0)
+  | some (o, d) => do
+    emitRows (eqConstRows (laneWs o 0 (pwN l)) (packW (hp p true)))
+    emitRows (linkRows (laneWs o (pwN l) 4) n)
+    emitRows (linkRows (laneWs o (pwN l + 4) 4) b)
+    emitRows (linkRows (laneWs o (pwN l + 8) 4) (s.map WWord.mk))
+    emitRows (linkRows (laneWs o (pwN l + 12) 4) (c.map WWord.mk))
+    pure (shV o d)
+
+theorem link4 (w : Nat → BitVec 64) (o k : Nat) (ys : List WWord) (hy : ys.length = 4)
+    (h : ∀ r ∈ linkRows (laneWs o k 4) ys, r.Sat w) : (ww4 k).map (·.val (lv w o)) = ys.map (·.val w) := by
+  rw [ww4_vals]; exact eqRows_vals w _ _ (by simp [laneWs, hy]) h
+
+theorem idx_map_mk (s : List Nat) : (s.map WWord.mk).map (·.idx) = s := by simp [Function.comp_def]
+
+theorem aleafUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (r : Nat) (p : List Nat)
+    (cn cb : Cls) (n b : List WWord) (s c : List Nat) (hn : n.length = 4) (hb : b.length = 4)
+    (hs : s.length = 4) (hc : c.length = 4) (hnp : Nibs p) :
+    SlabSound w (aleafUse L r p cn cb n b s c) (fun d =>
+      Hashed w d (.leaf p (acctVal (valOf w n) (valOf w b) (wordBytes w s) (wordBytes w c)))) := by
+  unfold aleafUse
+  dsimp only
+  split
+  · exact (noLane_sound w).step fun _ h => h.elim
+  · next o d he =>
+    have hf := lane_fact hL he
+    apply (emitRows_sound w _).step; intro _ h1
+    apply (emitRows_sound w _).step; intro _ h2
+    apply (emitRows_sound w _).step; intro _ h3
+    apply (emitRows_sound w _).step; intro _ h4
+    refine (emitRows_sound w _).step fun _ h5 => SlabSound.pure w _ ?_
+    have hp1 := eqConstRows_vals w _ _ (by simp [laneWs, (packW_bytes _).2, pwN]) h1
+    have h := hashed_lv.1 (hf p hnp (pathOk_lv w o _ hp1))
+    rw [valOf_congr (link4 w o _ n hn h2), valOf_congr (link4 w o _ b hb h3)] at h
+    have hS := wordBytes_congr (link4 w o _ (s.map WWord.mk) (by simp [hs]) h4)
+    have hC := wordBytes_congr (link4 w o _ (c.map WWord.mk) (by simp [hc]) h5)
+    rw [idx_map_mk] at hS hC
+    simpa only [WVec.indices, wv4, hS, hC] using h
+
+/-- **A storage leaf, by its template.** -/
+def sleafUse (L : List Entry) (r : Nat) (p : List Nat) (len : Nat) (v : List WWord) : SlabM (WVec 4) :=
+  let l := (hp p true).length
+  match lane L (.sleaf l len) r with
+  | none => do noLane; pure (wv4 0)
+  | some (o, d) => do
+    emitRows (eqConstRows (laneWs o 0 (pwN l)) (packW (hp p true)))
+    emitRows (linkRows (laneWs o (pwN l) 4) v)
+    pure (shV o d)
+
+theorem sleafUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (r : Nat) (p : List Nat)
+    (len : Nat) (v : List WWord) (hv : v.length = 4) (hnp : Nibs p) :
+    SlabSound w (sleafUse L r p len v) (fun d =>
+      valOf w v ≠ 0 ∧ Hashed w d (.leaf p (rlpBytes (beBytes (valOf w v))))) := by
+  unfold sleafUse
+  dsimp only
+  split
+  · exact (noLane_sound w).step fun _ h => h.elim
+  · next o d he =>
+    have hf := lane_fact hL he
+    apply (emitRows_sound w _).step; intro _ h1
+    refine (emitRows_sound w _).step fun _ h2 => SlabSound.pure w _ ?_
+    have hp1 := eqConstRows_vals w _ _ (by simp [laneWs, (packW_bytes _).2, pwN]) h1
+    have hv' := valOf_congr (link4 w o _ v hv h2)
+    rw [← hv']
+    exact ⟨hf.1, hashed_lv.1 (hf.2 p hnp (pathOk_lv w o _ hp1))⟩
+
+/-- **An address's key, by its template**: tied to the limbs `a` and to the constant key words. -/
+def akeyUse (L : List Entry) (r : Nat) (a : List WWord) (key : List (BitVec 64)) : SlabM Unit :=
+  match lane L .akey r with
+  | none => noLane
+  | some (o, d) => do
+    emitRows (linkRows (laneWs o 0 4) a)
+    emitRows (eqConstRows (shV o d).words key)
+
+theorem akeyUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (r : Nat) (a : List WWord)
+    (key : List (BitVec 64)) (ha : a.length = 4) (hk : key.length = 4) :
+    SlabSound w (akeyUse L r a key) (fun _ =>
+      valOf w a < 2 ^ 160 ∧ (addrOf w a).toNat = valOf w a ∧ addrKey (addrOf w a) = keyNibsOf key) := by
+  unfold akeyUse
+  split
+  · exact (noLane_sound w).weaken fun _ h => h.elim
+  · next o d he =>
+    have hf := lane_fact hL he
+    apply (emitRows_sound w _).step; intro _ h1
+    refine (emitRows_sound w _).weaken fun _ h2 => ?_
+    have hva := valOf_congr (link4 w o 0 a ha h1)
+    have hkv := eqConstRows_vals w _ key (by rw [(shV o d).len_eq, hk]) h2
+    obtain ⟨h1', h2', h3'⟩ := hf
+    have hao : addrOf (lv w o) (ww4 0) = addrOf w a := by unfold addrOf; rw [hva]
+    refine ⟨hva ▸ h1', by rw [← hao, ← hva]; exact h2', ?_⟩
+    rw [← hao, h3', wordBytes_lv, ← shV_indices, wordBytes_vals]
+    show keyNibs (((shV o d).words.map (·.val w)).flatMap le8) = _
+    rw [hkv]; rfl
+
+/-- **A slot's key, by its template.** -/
+def skeyUse (L : List Entry) (r : Nat) (x : List WWord) (key : List (BitVec 64)) : SlabM Unit :=
+  match lane L .skey r with
+  | none => noLane
+  | some (o, d) => do
+    emitRows (linkRows (laneWs o 0 4) x)
+    emitRows (eqConstRows (shV o d).words key)
+
+theorem skeyUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (r : Nat) (x : List WWord)
+    (key : List (BitVec 64)) (hx : x.length = 4) (hk : key.length = 4) :
+    SlabSound w (skeyUse L r x key) (fun _ => slotKey (slotOf w x).toNat = keyNibsOf key) := by
+  unfold skeyUse
+  split
+  · exact (noLane_sound w).weaken fun _ h => h.elim
+  · next o d he =>
+    have hf := lane_fact hL he
+    apply (emitRows_sound w _).step; intro _ h1
+    refine (emitRows_sound w _).weaken fun _ h2 => ?_
+    have hvx := link4 w o 0 x hx h1
+    have hkv := eqConstRows_vals w _ key (by rw [(shV o d).len_eq, hk]) h2
+    have hso : slotOf (lv w o) (ww4 0) = slotOf w x := by
+      unfold slotOf linsOf
+      rw [List.map_map, List.map_map]
+      simp only [Function.comp_def, WWord.eval_lin]
+      rw [hvx]
+    show slotKey (slotOf w x).toNat = keyNibs _
+    rw [← hso, hf, wordBytes_lv, ← shV_indices, wordBytes_vals]
+    show keyNibs (((shV o d).words.map (·.val w)).flatMap le8) = _
+    rw [hkv]
+
+#assert_std_axioms brUse_sound extUse_sound aleafUse_sound sleafUse_sound akeyUse_sound skeyUse_sound
+
+theorem brUse_noPub (L : List Entry) (r : Nat) (ds : List (Nat × WVec 4)) : Sym.NoPub (brUse L r ds) := by
+  unfold brUse; split
+  · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.pure _
+  · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.pure _
+
+theorem extUse_noPub (L : List Entry) (r : Nat) (p : List Nat) (c : WVec 4) : Sym.NoPub (extUse L r p c) := by
+  unfold extUse; dsimp only; split
+  · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.pure _
+  · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ =>
+      Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.pure _
+
+theorem aleafUse_noPub (L : List Entry) (r : Nat) (p : List Nat) (cn cb : Cls) (n b : List WWord) (s c : List Nat) :
+    Sym.NoPub (aleafUse L r p cn cb n b s c) := by
+  unfold aleafUse; dsimp only; split
+  · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.pure _
+  · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ =>
+      Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ =>
+      Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.pure _
+
+theorem sleafUse_noPub (L : List Entry) (r : Nat) (p : List Nat) (len : Nat) (v : List WWord) :
+    Sym.NoPub (sleafUse L r p len v) := by
+  unfold sleafUse; dsimp only; split
+  · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.pure _
+  · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ =>
+      Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.pure _
+
+theorem akeyUse_noPub (L : List Entry) (r : Nat) (a : List WWord) (key : List (BitVec 64)) :
+    Sym.NoPub (akeyUse L r a key) := by
+  unfold akeyUse; split
+  · exact Sym.NoPub.of fun _ => rfl
+  · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.of fun _ => rfl
+
+theorem skeyUse_noPub (L : List Entry) (r : Nat) (x : List WWord) (key : List (BitVec 64)) :
+    Sym.NoPub (skeyUse L r x key) := by
+  unfold skeyUse; split
+  · exact Sym.NoPub.of fun _ => rfl
+  · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.of fun _ => rfl
+
+/-! ## An opened trie, hashed by its node templates -/
+
+mutual
+/-- The reference words of a tree's top: each extension and branch its template's lane `r`. -/
+def digT (L : List Entry) (sb : Nat) (bots : Nat → WVec 4) : OT → SlabM (WVec 4)
+  | .leaf i => pure (bots i)
+  | .hole h => pure (holeV sb h)
+  | .ext r p c => do
+    let d ← digT L sb bots c
+    extUse L r p d
+  | .br r kids => do
+    let ds ← digKids L sb bots kids
+    brUse L r ds
+def digKids (L : List Entry) (sb : Nat) (bots : Nat → WVec 4) : OKids → SlabM (List (Nat × WVec 4))
+  | .nil => pure []
+  | .cons j t rest => do
+    let d ← digT L sb bots t
+    let r ← digKids L sb bots rest
+    pure ((j, d) :: r)
+end
+
+mutual
+/-- **The reference words of an opened trie.** If every leaf of `t` is hashed by its parent with
+the words `bots i`, every accepted witness of `digT L sb bots t` whose lanes hold gives words that
+are the reference of the node `t` spells over the hole references `holeRef w sb`, and its digest
+when the top is not a hole. -/
+theorem digT_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (sb : Nat)
+    (bots : Nat → WVec 4) (lf : Nat → Node) :
+    ∀ t : OT, t.NibsOk → (∀ i ∈ t.bots, Hashed w (bots i) (lf i)) →
+      SlabSound w (digT L sb bots t) (fun d => Ref w d (t.build (holeRef w sb) lf) ∧
+        (t.isHole = false → Hashed w d (t.build (holeRef w sb) lf)))
+  | .leaf i, _, hb => SlabSound.pure w _ ⟨(hb i (by simp [OT.bots])).ref, fun _ => hb i (by simp [OT.bots])⟩
+  | .hole h, _, _ => SlabSound.pure w _ ⟨rfl, fun h' => by simp [OT.isHole] at h'⟩
+  | .ext r p c, hn, hb => by
+    unfold digT
+    apply (digT_sound w L hL sb bots lf c hn.2.2 (fun i hi => hb i (by simpa [OT.bots] using hi))).step
+    intro d ⟨hd, _⟩
+    refine (extUse_sound w L hL r p d hn.1).weaken fun out hout => ?_
+    have hH : Hashed w out (OT.build (holeRef w sb) lf (.ext r p c)) := hout _ hd
+    exact ⟨hH.ref, fun _ => hH⟩
+  | .br r kids, hn, hb => by
+    unfold digT
+    apply (digKids_sound w L hL sb bots lf kids hn (fun i hi => hb i (by simpa [OT.bots] using hi))).step
+    intro ds hds
+    refine (brUse_sound w L hL r ds).weaken fun out hout => ?_
+    have hH : Hashed w out (OT.build (holeRef w sb) lf (.br r kids)) := hout _ hds
+    exact ⟨hH.ref, fun _ => hH⟩
+theorem digKids_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (sb : Nat)
+    (bots : Nat → WVec 4) (lf : Nat → Node) :
+    ∀ ks : OKids, ks.NibsOk → (∀ i ∈ ks.bots, Hashed w (bots i) (lf i)) →
+      SlabSound w (digKids L sb bots ks) (fun ds => KidsRel w ds (ks.build (holeRef w sb) lf))
+  | .nil, _, _ => SlabSound.pure w _ trivial
+  | .cons j t rest, hn, hb => by
+    unfold digKids
+    apply (digT_sound w L hL sb bots lf t hn.1 (fun i hi => hb i (by simp [OKids.bots, hi]))).step
+    intro d hd
+    apply (digKids_sound w L hL sb bots lf rest hn.2 (fun i hi => hb i (by simp [OKids.bots, hi]))).step
+    intro r hr
+    exact SlabSound.pure w _ ⟨rfl, hd.1, hr⟩
+end
+
+#assert_std_axioms digT_sound
+
+mutual
+theorem digT_noPub (L : List Entry) (sb : Nat) (bots : Nat → WVec 4) : ∀ t : OT, Sym.NoPub (digT L sb bots t)
+  | .leaf _ => Sym.NoPub.pure _
+  | .hole _ => Sym.NoPub.pure _
+  | .ext _ _ c => Sym.NoPub.bind (digT_noPub L sb bots c) fun _ => extUse_noPub _ _ _ _
+  | .br _ kids => Sym.NoPub.bind (digKids_noPub L sb bots kids) fun _ => brUse_noPub _ _ _
+theorem digKids_noPub (L : List Entry) (sb : Nat) (bots : Nat → WVec 4) : ∀ k : OKids, Sym.NoPub (digKids L sb bots k)
+  | .nil => Sym.NoPub.pure _
+  | .cons _ t rest => Sym.NoPub.bind (digT_noPub L sb bots t) fun _ =>
+      Sym.NoPub.bind (digKids_noPub L sb bots rest) fun _ => Sym.NoPub.pure _
+end
+
+/-! ## Which template a node uses -/
+
+mutual
+/-- The templates of a tree's extensions and branches, each with its lane. -/
+def lanesT : OT → List (Tmpl × Nat)
+  | .leaf _ => []
+  | .hole _ => []
+  | .ext r p c => (.ext (hp p false).length, r) :: lanesT c
+  | .br r kids => (.br kids.idxs, r) :: lanesKids kids
+def lanesKids : OKids → List (Tmpl × Nat)
+  | .nil => []
+  | .cons _ t rest => lanesT t ++ lanesKids rest
+end
+
+end Dreggference.Evm.NodeTmpl

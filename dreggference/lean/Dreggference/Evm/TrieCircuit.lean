@@ -504,6 +504,50 @@ theorem wordBytes_vals (w : Nat → BitVec 64) {k : Nat} (v : WVec k) :
     wordBytes w v.indices = (v.vals w).flatMap le8 := by
   rw [wordBytes, WVec.map_indices]
 
+/-! ## Constant bytes as words -/
+
+/-- Eight bytes as a little-endian number. -/
+def pack8 (bs : List UInt8) : Nat := bs.foldr (fun b acc => b.toNat + 256 * acc) 0
+
+theorem le8_pack8 (bs : List UInt8) (h : bs.length = 8) : le8 (BitVec.ofNat 64 (pack8 bs)) = bs := by
+  match bs, h with
+  | [b0, b1, b2, b3, b4, b5, b6, b7], _ =>
+    have h0 := b0.toNat_lt; have h1 := b1.toNat_lt; have h2 := b2.toNat_lt; have h3 := b3.toNat_lt
+    have h4 := b4.toNat_lt; have h5 := b5.toNat_lt; have h6 := b6.toNat_lt; have h7 := b7.toNat_lt
+    simp only [le8, byteOf, pack8, List.foldr, BitVec.toNat_ofNat, List.cons.injEq, and_true]
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> apply UInt8.toNat_inj.1 <;> simp <;> omega
+
+/-- Bytes as little-endian 64-bit words, eight to a word, the last one padded with zero bytes. -/
+def packW (bs : Raw) : List (BitVec 64) :=
+  if bs.isEmpty then [] else
+    BitVec.ofNat 64 (pack8 (bs.take 8 ++ List.replicate (8 - (bs.take 8).length) 0)) :: packW (bs.drop 8)
+termination_by bs.length
+decreasing_by cases bs <;> simp_all <;> omega
+
+theorem packW_bytes (bs : Raw) :
+    (packW bs).flatMap le8 = bs ++ List.replicate (8 * ((bs.length + 7) / 8) - bs.length) 0 ∧
+      (packW bs).length = (bs.length + 7) / 8 := by
+  induction bs using packW.induct with
+  | case1 bs h =>
+    simp only [List.isEmpty_iff] at h; subst h
+    simp [packW]
+  | case2 bs h ih =>
+    rw [packW, if_neg h, List.flatMap_cons, le8_pack8 _ (by simp; omega), ih.1, List.length_cons, ih.2]
+    have hne : bs ≠ [] := by simpa using h
+    have hl : 0 < bs.length := List.length_pos_iff.mpr hne
+    by_cases h8 : 8 ≤ bs.length
+    · have ht : (bs.take 8).length = 8 := by simp; omega
+      rw [ht, Nat.sub_self, List.replicate_zero, List.append_nil, List.length_drop,
+        ← List.append_assoc, List.take_append_drop,
+        show 8 * ((bs.length - 8 + 7) / 8) - (bs.length - 8) = 8 * ((bs.length + 7) / 8) - bs.length by omega]
+      exact ⟨rfl, by omega⟩
+    · have hd : bs.drop 8 = [] := List.drop_eq_nil_of_le (by omega)
+      rw [List.take_of_length_le (by omega), hd]
+      simp only [List.length_nil, Nat.zero_add, Nat.reduceDiv, Nat.mul_zero, Nat.zero_sub,
+        List.replicate_zero, List.append_nil, List.nil_append]
+      refine ⟨?_, by omega⟩
+      rw [show 8 - bs.length = 8 * ((bs.length + 7) / 8) - bs.length by omega]
+
 /-- The digest words of a node hold the 32 bytes of its Keccak-256. -/
 def Digest (w : Nat → BitVec 64) (v : WVec 4) (n : Node) : Prop := wordBytes w v.indices = kec n.enc
 

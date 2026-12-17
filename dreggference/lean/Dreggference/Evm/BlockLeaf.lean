@@ -8,20 +8,21 @@ import Dreggference.Evm.TxWords
 The pieces `BlockState` puts under the opened tries, each one a gadget over witness words whose
 soundness theorem says what node its digest words hash:
 
-* `slotLeafW p L v`: a storage leaf at the path `p` holding the word `v` (four limbs), whose
-  minimal big-endian bytes number `L` (`1 ≤ L ≤ 32`, checked on the word: `valCheckW`). The word
-  is not zero.
-* `acctLeafW p cn cb n b s c`: an account leaf at the path `p` holding `acctVal` of the nonce `n`
-  and balance `b` (limbs; the shapes of their RLP strings `cn`, `cb` are checked on the words:
-  `fieldCheckW`), the storage root and code hash held by `s` and `c` (four words of 32 bytes).
-* `addrKeyCW a key`: the address held by the limbs `a` is below `2 ^ 160`, and Keccak-256 of its
-  20 bytes, computed in the circuit, is the 32 bytes the constant words `key` hold.
-* `slotKeyCW x key`: Keccak-256 of the 32 big-endian bytes of the slot word `x`, computed in the
-  circuit, is the 32 bytes `key` holds.
+* `slotLeafW pw l L v`: a storage leaf holding the word `v` (four limbs), whose minimal big-endian
+  bytes number `L` (`1 ≤ L ≤ 32`, checked on the word: `valCheckW`), at any path whose `l`
+  hex-prefix bytes the words `pw` hold (`PathOk`). The word is not zero.
+* `acctLeafW pw l cn cb n b s c`: an account leaf at any path whose `l` hex-prefix bytes `pw`
+  holds, holding `acctVal` of the nonce `n` and balance `b` (limbs; the shapes of their RLP
+  strings `cn`, `cb` are checked on the words: `fieldCheckW`), the storage root and code hash held
+  by `s` and `c` (four words of 32 bytes).
+* `addrKeyT a`: the address held by the limbs `a` is below `2 ^ 160`; its key words, Keccak-256
+  of its 20 bytes computed in the circuit.
+* `slotKeyT x`: the key words of the slot word `x`, Keccak-256 of its 32 big-endian bytes.
 * `acctEmptyW`, `acctNotEmptyW`: an account's nonce, balance and code hash words are those of an
   empty account, or are not (by the one field the prover names).
 
-A path is constant: the circuit is emitted for one block, whose touched keys it knows.
+No gadget holds a path or a key as a constant: each is the same circuit for every block
+(`NodeTmpl` makes them templates), and a block's paths and keys are words.
 -/
 
 namespace Dreggference.Evm.BlockLeaf
@@ -54,8 +55,16 @@ def bytesOf (w : Nat → BitVec 64) (ws : List WWord) : Raw := wordBytes w (ws.m
 /-- The key nibbles of constant key words. -/
 def keyNibsOf (key : List (BitVec 64)) : List Nat := keyNibs (key.flatMap le8)
 
-/-- A leaf's path as a constant RLP string. -/
-def pathSegs (p : List Nat) : List Seg := [.c (rlpBytes (hp p true))]
+/-- The length of a path's RLP string of `l` hex-prefix bytes. -/
+def pathStrLen (l : Nat) : Nat := if l = 1 then 1 else l + 1
+
+/-- A path's RLP string, its `l` hex-prefix bytes the first bytes of the words `pw`. -/
+def pathSegsW (pw : List Nat) (l : Nat) : List Seg :=
+  if l = 1 then [.r pw 0 1] else [.c [UInt8.ofNat (128 + l)], .r pw 0 l]
+
+/-- The words `pw` hold the `l` bytes `bs`, then zeros. -/
+def PathOk (w : Nat → BitVec 64) (pw : List Nat) (l : Nat) (bs : Raw) : Prop :=
+  (wordBytes w pw).take l = bs ∧ l ≤ 8 * pw.length ∧ ∀ j, l ≤ j → (wordBytes w pw).getD j 0 = 0
 
 def zeros4 : List SlabLin := [.zero, .zero, .zero, .zero]
 
@@ -68,11 +77,46 @@ theorem valOf_lt (w : Nat → BitVec 64) (ws : List WWord) (h : ws.length = 4) :
 theorem bytesOf_length (w : Nat → BitVec 64) (ws : List WWord) (h : ws.length = 4) : (bytesOf w ws).length = 32 := by
   simp [bytesOf, wordBytes_length, h]
 
-theorem pathSegs_ok (w : Nat → BitVec 64) (p : List Nat) (pos : Nat) : segsOk w pos (pathSegs p) := ⟨trivial, trivial⟩
+theorem pathSegsW_len (pw : List Nat) (l : Nat) : segsLen (pathSegsW pw l) = pathStrLen l := by
+  unfold pathSegsW pathStrLen
+  split <;> simp [segsLen, Seg.len] <;> omega
 
-theorem pathSegs_eval (w : Nat → BitVec 64) (p : List Nat) :
-    (pathSegs p).flatMap (Seg.eval w) = rlpBytes (hp p true) := by
-  simp [pathSegs, Seg.eval]
+theorem pathSegsW_ok (w : Nat → BitVec 64) (pw : List Nat) (l : Nat) (hl : l ≤ 8 * pw.length)
+    (hz : ∀ j, l ≤ j → (wordBytes w pw).getD j 0 = 0) : ∀ pos, segsOk w pos (pathSegsW pw l) := by
+  intro pos
+  unfold pathSegsW
+  split
+  · next h => subst h; exact ⟨⟨Nat.zero_le _, by omega, fun j hj => hz j (by omega)⟩, trivial⟩
+  · exact ⟨trivial, ⟨Nat.zero_le _, by omega, fun j hj => hz j (by omega)⟩, trivial⟩
+
+theorem hp_head_lt (p : List Nat) (hn : Nibs p) (leaf : Bool) : ((hp p leaf).headD 0).toNat < 128 := by
+  have hx : p.headD 0 < 16 := by
+    cases p with
+    | nil => simp
+    | cons a _ => exact hn a (List.mem_cons_self ..)
+  have hx' : p.head?.getD 0 < 16 := by
+    cases p with
+    | nil => simp
+    | cons a _ => exact hn a (List.mem_cons_self ..)
+  cases leaf <;> by_cases ho : p.length % 2 = 1 <;>
+    simp only [hp, ho, ↓reduceIte, List.headD_cons, Bool.false_eq_true] <;>
+    simp [UInt8.ofNat, UInt8.toNat, BitVec.toNat_ofNat] <;> omega
+
+theorem pathSegsW_eval (w : Nat → BitVec 64) (pw : List Nat) (l : Nat) (bs : Raw) (h : PathOk w pw l bs)
+    (hl1 : 1 ≤ l) (hl : l < 56) (hb : l = 1 → (bs.headD 0).toNat < 128) :
+    (pathSegsW pw l).flatMap (Seg.eval w) = rlpBytes bs := by
+  obtain ⟨ht, hle, _⟩ := h
+  have hlen : bs.length = l := by rw [← ht, List.length_take, wordBytes_length]; omega
+  unfold pathSegsW rlpBytes
+  split
+  · next h1 =>
+    subst h1
+    simp only [List.flatMap_cons, List.flatMap_nil, Seg.eval, List.drop_zero, List.append_nil, ht]
+    rw [if_pos ⟨hlen, hb rfl⟩]
+  · next h1 =>
+    simp only [List.flatMap_cons, List.flatMap_nil, Seg.eval, List.drop_zero, List.append_nil, ht]
+    rw [if_neg (fun h => h1 (by rw [← hlen]; exact h.1))]
+    simp [rlpHeader, hlen, hl]
 
 theorem flatMap_le8_inj : ∀ {xs ys : List (BitVec 64)}, xs.length = ys.length →
     xs.flatMap le8 = ys.flatMap le8 → xs = ys
@@ -95,83 +139,97 @@ theorem eqConstRows_vals (w : Nat → BitVec 64) (xs : List WWord) (cs : List (B
 
 /-! ## A storage leaf -/
 
-/-- A storage leaf at path `p` holding the nonzero word `v` of `L` minimal bytes. -/
-def slotLeafW (p : List Nat) (L : Nat) (v : List WWord) : SlabM (WVec 4) := do
+/-- A storage leaf holding the nonzero word `v` of `L` minimal bytes, its path's `l` hex-prefix
+bytes in the words `pw`. -/
+def slotLeafW (pw : List Nat) (l L : Nat) (v : List WWord) : SlabM (WVec 4) := do
   let vm ← Sym.wordMsgW (linsOf v)
   valCheckW L vm
-  keccakLayW (segsLen (leafSegsG (pathSegs p) L (vm.map (·.idx))))
-    (segLay 0 (leafSegsG (pathSegs p) L (vm.map (·.idx))))
+  keccakLayW (segsLen (leafSegsG (pathSegsW pw l) L (vm.map (·.idx))))
+    (segLay 0 (leafSegsG (pathSegsW pw l) L (vm.map (·.idx))))
 
-/-- The shape facts of a storage leaf, decided on the constants. -/
-def slotLeafOk (p : List Nat) (L : Nat) : Bool :=
-  decide (1 ≤ L) && decide (L ≤ 32) && decide (32 - L ≤ leafValPosK (segsLen (pathSegs p)) L) &&
-    decide (32 ≤ leafLenK (segsLen (pathSegs p)) L)
+/-- The shape facts of a storage leaf, decided on its two sizes. -/
+def slotLeafOk (l L : Nat) : Bool :=
+  decide (1 ≤ l) && decide (l < 56) && decide (1 ≤ L) && decide (L ≤ 32) &&
+    decide (32 - L ≤ leafValPosK (pathStrLen l) L) && decide (32 ≤ leafLenK (pathStrLen l) L)
 
-theorem slotLeafW_noPub (p : List Nat) (L : Nat) (v : List WWord) : Sym.NoPub (slotLeafW p L v) :=
+theorem slotLeafW_noPub (pw : List Nat) (l L : Nat) (v : List WWord) : Sym.NoPub (slotLeafW pw l L v) :=
   Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ =>
     Sym.NoPub.bind (valCheckW_noPub _ _) fun _ => Sym.NoPub.of (keccakLayW_pubIoRev _ _)
 
-theorem slotLeafW_sound (w : Nat → BitVec 64) (p : List Nat) (L : Nat) (v : List WWord) (hv : v.length = 4)
-    (hok : slotLeafOk p L = true) :
-    SlabSound w (slotLeafW p L v) (fun d =>
-      valOf w v ≠ 0 ∧ Hashed w d (.leaf p (rlpBytes (beBytes (valOf w v))))) := by
+/-- The word is not zero, and the digest words name the leaf holding it at every nibble path
+whose hex-prefix bytes `pw` holds. -/
+theorem slotLeafW_sound (w : Nat → BitVec 64) (pw : List Nat) (l L : Nat) (v : List WWord) (hv : v.length = 4)
+    (hok : slotLeafOk l L = true) :
+    SlabSound w (slotLeafW pw l L v) (fun d => valOf w v ≠ 0 ∧
+      ∀ p, Nibs p → PathOk w pw l (hp p true) → Hashed w d (.leaf p (rlpBytes (beBytes (valOf w v))))) := by
   simp only [slotLeafOk, Bool.and_eq_true, decide_eq_true_eq] at hok
-  obtain ⟨⟨⟨hL1, hL⟩, hpos⟩, h32⟩ := hok
+  obtain ⟨⟨⟨⟨⟨hl1, hl56⟩, hL1⟩, hL⟩, hpos⟩, h32⟩ := hok
   unfold slotLeafW
   apply (wordMsg_bytes w _ (by simp [linsOf, hv])).step; intro vm ⟨hvm, hvmx⟩
   apply (valCheckW_sound w L hL1 hL vm hvm).step; intro _ hvo
   rw [hvmx] at hvo
   have hvl : (vm.map (·.idx)).length = 4 := by simp [hvm]
-  have he := leafSegsG_eval w (pathSegs p) (pathSegs_ok w p) p (pathSegs_eval w p) L _ hvl _ hvmx hL1 hL hpos hvo
-  have hok := leafSegsG_ok w (pathSegs p) (pathSegs_ok w p) L _ hvl hL hpos (hvmx ▸ hvo.zero)
-  refine (keccakLayW_digest w _ hok _ he).weaken fun d hd => ?_
   have hx : valOf w v = (u256Of ((linsOf v).map (·.eval w))).toNat :=
     (holds_u256Of w (linsOf v) (by simp [linsOf, hv])).2
-  have hne : (u256Of ((linsOf v).map (·.eval w))).toNat ≠ 0 := by
+  have hne : valOf w v ≠ 0 := by
+    rw [hx]
     intro h0
     have := beBytes_toBytes _ L hL1 hL hvo.zero hvo.lead
     rw [h0] at this
     have hl := congrArg List.length this
     simp [beBytes, Jaune.U256.length_toBytes] at hl
     omega
-  refine ⟨hx ▸ hne, ?_, rfl, ?_⟩
-  · rw [hx]; exact hd
-  · rw [hx]
-    show 32 ≤ (leafNode p _).enc.length
-    rw [← he, eval_length w _ 0 hok]
-    simpa only [leafSegsG, listSegs, segsLen, Seg.len, leafSegsG_body_len, leafLenK] using h32
+  by_cases hz : l ≤ 8 * pw.length ∧ ∀ j, l ≤ j → (wordBytes w pw).getD j 0 = 0
+  · have hps := pathSegsW_ok w pw l hz.1 hz.2
+    rw [← pathSegsW_len pw l] at hpos h32
+    have hok := leafSegsG_ok w (pathSegsW pw l) hps L _ hvl hL hpos (hvmx ▸ hvo.zero)
+    refine (keccakLayW_bytes w _ hok).weaken fun d hd => ⟨hne, fun p hnp hpo => ?_⟩
+    have he := leafSegsG_eval w (pathSegsW pw l) hps p
+      (pathSegsW_eval w pw l _ hpo hl1 hl56 (fun _ => hp_head_lt p hnp true)) L _ hvl _ hvmx hL1 hL hpos hvo
+    refine ⟨?_, rfl, ?_⟩
+    · show wordBytes w d.indices = kec (Node.leaf p _).enc
+      rw [hd, he, hx]; rfl
+    · rw [hx]
+      show 32 ≤ (leafNode p _).enc.length
+      rw [← he, eval_length w _ 0 hok]
+      simpa only [leafSegsG, listSegs, segsLen, Seg.len, leafSegsG_body_len, leafLenK] using h32
+  · exact ⟨fun _ _ => ⟨hne, fun p _ hpo => absurd ⟨hpo.2.1, hpo.2.2⟩ hz⟩⟩
 
 #assert_std_axioms slotLeafW_sound
 
 /-! ## An account leaf -/
 
-/-- An account leaf at path `p` holding `acctVal` of the nonce and balance limbs `n`, `b` (their
-RLP strings of shapes `cn`, `cb`) and the storage root and code hash words `s`, `c`. -/
-def acctLeafW (p : List Nat) (cn cb : Cls) (n b : List WWord) (s c : List Nat) : SlabM (WVec 4) := do
+/-- An account leaf holding `acctVal` of the nonce and balance limbs `n`, `b` (their RLP strings
+of shapes `cn`, `cb`) and the storage root and code hash words `s`, `c`, its path's `l`
+hex-prefix bytes in the words `pw`. -/
+def acctLeafW (pw : List Nat) (l : Nat) (cn cb : Cls) (n b : List WWord) (s c : List Nat) : SlabM (WVec 4) := do
   let nm ← Sym.wordMsgW (linsOf n)
   let bm ← Sym.wordMsgW (linsOf b)
   fieldCheckW nm cn
   fieldCheckW bm cb
-  keccakLayW (segsLen (acctLeafSegs (pathSegs p) cn cb (nm.map (·.idx)) (bm.map (·.idx)) s c))
-    (segLay 0 (acctLeafSegs (pathSegs p) cn cb (nm.map (·.idx)) (bm.map (·.idx)) s c))
+  keccakLayW (segsLen (acctLeafSegs (pathSegsW pw l) cn cb (nm.map (·.idx)) (bm.map (·.idx)) s c))
+    (segLay 0 (acctLeafSegs (pathSegsW pw l) cn cb (nm.map (·.idx)) (bm.map (·.idx)) s c))
 
-def acctLeafOk (p : List Nat) (cn cb : Cls) : Bool :=
-  cn.ok && cb.ok && decide (31 ≤ acctPos (segsLen (pathSegs p)) cn cb) &&
-    decide (32 ≤ acctLeafLen (segsLen (pathSegs p)) cn cb)
+def acctLeafOk (l : Nat) (cn cb : Cls) : Bool :=
+  decide (1 ≤ l) && decide (l < 56) && cn.ok && cb.ok && decide (31 ≤ acctPos (pathStrLen l) cn cb) &&
+    decide (32 ≤ acctLeafLen (pathStrLen l) cn cb)
 
-theorem acctLeafW_noPub (p : List Nat) (cn cb : Cls) (n b : List WWord) (s c : List Nat) :
-    Sym.NoPub (acctLeafW p cn cb n b s c) :=
+theorem acctLeafW_noPub (pw : List Nat) (l : Nat) (cn cb : Cls) (n b : List WWord) (s c : List Nat) :
+    Sym.NoPub (acctLeafW pw l cn cb n b s c) :=
   Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ =>
   Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ =>
   Sym.NoPub.bind (fieldCheckW_noPub _ _) fun _ =>
   Sym.NoPub.bind (fieldCheckW_noPub _ _) fun _ => Sym.NoPub.of (keccakLayW_pubIoRev _ _)
 
-theorem acctLeafW_sound (w : Nat → BitVec 64) (p : List Nat) (cn cb : Cls) (n b : List WWord) (s c : List Nat)
-    (hn : n.length = 4) (hb : b.length = 4) (hs : s.length = 4) (hc : c.length = 4) (hok : acctLeafOk p cn cb = true) :
-    SlabSound w (acctLeafW p cn cb n b s c) (fun d =>
+/-- The digest words name the account leaf at every nibble path whose hex-prefix bytes `pw`
+holds. -/
+theorem acctLeafW_sound (w : Nat → BitVec 64) (pw : List Nat) (l : Nat) (cn cb : Cls) (n b : List WWord)
+    (s c : List Nat) (hn : n.length = 4) (hb : b.length = 4) (hs : s.length = 4) (hc : c.length = 4)
+    (hok : acctLeafOk l cn cb = true) :
+    SlabSound w (acctLeafW pw l cn cb n b s c) (fun d => ∀ p, Nibs p → PathOk w pw l (hp p true) →
       Hashed w d (.leaf p (acctVal (valOf w n) (valOf w b) (wordBytes w s) (wordBytes w c)))) := by
   simp only [acctLeafOk, Bool.and_eq_true, decide_eq_true_eq] at hok
-  obtain ⟨⟨⟨hcn, hcb⟩, hpos⟩, h32⟩ := hok
+  obtain ⟨⟨⟨⟨⟨hl1, hl56⟩, hcn⟩, hcb⟩, hpos⟩, h32⟩ := hok
   unfold acctLeafW
   apply (wordMsg_bytes w _ (by simp [linsOf, hn])).step; intro nm ⟨hnm, hnmx⟩
   apply (wordMsg_bytes w _ (by simp [linsOf, hb])).step; intro bm ⟨hbm, hbmx⟩
@@ -179,17 +237,26 @@ theorem acctLeafW_sound (w : Nat → BitVec 64) (p : List Nat) (cn cb : Cls) (n 
   apply (fieldCheckW_sound w bm hbm _ hcb).step; intro _ hB
   rw [hnmx] at hN; rw [hbmx] at hB
   have hl4 : ∀ m : List WWord, m.length = 4 → (m.map (·.idx)).length = 4 := fun m h => by simp [h]
-  obtain ⟨hok, he⟩ := acctLeafSegs_eval w (pathSegs p) (pathSegs_ok w p) p (pathSegs_eval w p) cn cb hcn hcb
-    _ _ s c (hl4 _ hnm) (hl4 _ hbm) hs hc _ _ hnmx hbmx hN hB hpos
-  refine (keccakLayW_digest w _ hok _ he).weaken fun d hd => ?_
   have hxn : valOf w n = (u256Of ((linsOf n).map (·.eval w))).toNat :=
     (holds_u256Of w (linsOf n) (by simp [linsOf, hn])).2
   have hxb : valOf w b = (u256Of ((linsOf b).map (·.eval w))).toNat :=
     (holds_u256Of w (linsOf b) (by simp [linsOf, hb])).2
-  rw [hxn, hxb]
-  refine ⟨hd, rfl, ?_⟩
-  rw [← he, eval_length w _ 0 hok, acctLeafSegs_len]
-  exact h32
+  by_cases hex : ∃ p0, Nibs p0 ∧ PathOk w pw l (hp p0 true)
+  · obtain ⟨p0, hn0, hpo0⟩ := hex
+    have hps := pathSegsW_ok w pw l hpo0.2.1 hpo0.2.2
+    rw [← pathSegsW_len pw l] at hpos h32
+    have hev := fun p (hnp : Nibs p) (hpo : PathOk w pw l (hp p true)) =>
+      acctLeafSegs_eval w (pathSegsW pw l) hps p (pathSegsW_eval w pw l _ hpo hl1 hl56 (fun _ => hp_head_lt p hnp true))
+        cn cb hcn hcb _ _ s c (hl4 _ hnm) (hl4 _ hbm) hs hc _ _ hnmx hbmx hN hB hpos
+    refine (keccakLayW_bytes w _ (hev p0 hn0 hpo0).1).weaken fun d hd p hnp hpo => ?_
+    obtain ⟨hokp, he⟩ := hev p hnp hpo
+    rw [hxn, hxb]
+    refine ⟨?_, rfl, ?_⟩
+    · show wordBytes w d.indices = kec _
+      rw [hd, he]
+    · rw [← he, eval_length w _ 0 hokp, acctLeafSegs_len]
+      exact h32
+  · exact ⟨fun _ _ p hnp hpo => absurd ⟨p, hnp, hpo⟩ hex⟩
 
 #assert_std_axioms acctLeafW_sound
 
@@ -205,27 +272,21 @@ theorem linsVal_addrMax (w : Nat → BitVec 64) : linsVal w addrMax = 2 ^ 160 - 
 /-- The address the limbs `a` hold. -/
 def addrOf (w : Nat → BitVec 64) (a : List WWord) : Address := (valOf w a).toAddress
 
-/-- The address held by `a` is below `2 ^ 160` and Keccak-256 of its 20 bytes is the 32 bytes of
-`key`. -/
-def addrKeyCW (a : List WWord) (key : List (BitVec 64)) : SlabM Unit := do
+/-- The address held by `a` is below `2 ^ 160`; its key words: Keccak-256 of its 20 bytes. -/
+def addrKeyT (a : List WWord) : SlabM (WVec 4) := do
   leW (linsOf a) addrMax
-  let kw ← addrKeyW (linsOf a)
-  emitRows (eqConstRows kw.words key)
+  addrKeyW (linsOf a)
 
-theorem addrKeyCW_noPub (a : List WWord) (key : List (BitVec 64)) : Sym.NoPub (addrKeyCW a key) :=
-  Sym.NoPub.bind (leW_noPub _ _) fun _ =>
-    Sym.NoPub.bind (addrKeyW_noPub _) fun _ => Sym.NoPub.of fun _ => rfl
+theorem addrKeyT_noPub (a : List WWord) : Sym.NoPub (addrKeyT a) :=
+  Sym.NoPub.bind (leW_noPub _ _) fun _ => addrKeyW_noPub _
 
-theorem addrKeyCW_sound (w : Nat → BitVec 64) (a : List WWord) (key : List (BitVec 64)) (ha : a.length = 4)
-    (hk : key.length = 4) :
-    SlabSound w (addrKeyCW a key) (fun _ =>
-      valOf w a < 2 ^ 160 ∧ (addrOf w a).toNat = valOf w a ∧ addrKey (addrOf w a) = keyNibsOf key) := by
-  unfold addrKeyCW
+theorem addrKeyT_sound (w : Nat → BitVec 64) (a : List WWord) (ha : a.length = 4) :
+    SlabSound w (addrKeyT a) (fun kw => valOf w a < 2 ^ 160 ∧ (addrOf w a).toNat = valOf w a ∧
+      addrKey (addrOf w a) = keyNibs (wordBytes w kw.indices)) := by
+  unfold addrKeyT
   apply (leW_sound w _ _ (by simp [linsOf, ha, addrMax])).step; intro _ hle
   rw [linsVal_addrMax] at hle
-  apply (addrKeyW_sound w _ (by simp [linsOf, ha])).step; intro kw hkw
-  refine (emitRows_sound w _).weaken fun _ hr => ?_
-  have hv := eqConstRows_vals w kw.words key (by rw [kw.len_eq, hk]) hr
+  refine (addrKeyW_sound w _ (by simp [linsOf, ha])).weaken fun kw hkw => ?_
   have hlt : valOf w a < 2 ^ 160 := by
     have : (2 : Nat) ^ 160 - 1 < 2 ^ 160 := by decide
     unfold valOf; omega
@@ -234,26 +295,23 @@ theorem addrKeyCW_sound (w : Nat → BitVec 64) (a : List WWord) (key : List (Bi
   refine ⟨hlt, hto, ?_⟩
   have hx : (u256Of ((linsOf a).map (·.eval w))).toNat = (addrOf w a).toNat := by
     rw [hto]; exact ((holds_u256Of w (linsOf a) (by simp [linsOf, ha])).2).symm
-  rw [addrKey, ← addr_word_bytes _ _ hx, ← hkw, keyNibsOf, wordBytes_vals]
-  congr 2
+  rw [hkw, addr_word_bytes _ _ hx]
+  rfl
 
-/-- Keccak-256 of the slot word's 32 big-endian bytes is the 32 bytes of `key`. -/
-def slotKeyCW (x : List WWord) (key : List (BitVec 64)) : SlabM Unit := do
+/-- The key words of the slot word the limbs `x` hold: Keccak-256 of its 32 big-endian bytes. -/
+def slotKeyT (x : List WWord) : SlabM (WVec 4) := do
   let m ← Sym.wordMsgW (linsOf x)
-  let kw ← keccakLayW (segsLen [.r (m.map (·.idx)) 0 32]) (segLay 0 [.r (m.map (·.idx)) 0 32])
-  emitRows (eqConstRows kw.words key)
+  keccakLayW (segsLen [.r (m.map (·.idx)) 0 32]) (segLay 0 [.r (m.map (·.idx)) 0 32])
 
-theorem slotKeyCW_noPub (x : List WWord) (key : List (BitVec 64)) : Sym.NoPub (slotKeyCW x key) :=
-  Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ =>
-    Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ => Sym.NoPub.of fun _ => rfl
+theorem slotKeyT_noPub (x : List WWord) : Sym.NoPub (slotKeyT x) :=
+  Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ => Sym.NoPub.of (keccakLayW_pubIoRev _ _)
 
 /-- The slot word the limbs `x` hold. -/
 def slotOf (w : Nat → BitVec 64) (x : List WWord) : U256 := u256Of ((linsOf x).map (·.eval w))
 
-theorem slotKeyCW_sound (w : Nat → BitVec 64) (x : List WWord) (key : List (BitVec 64)) (hx : x.length = 4)
-    (hk : key.length = 4) :
-    SlabSound w (slotKeyCW x key) (fun _ => slotKey (slotOf w x).toNat = keyNibsOf key) := by
-  unfold slotKeyCW
+theorem slotKeyT_sound (w : Nat → BitVec 64) (x : List WWord) (hx : x.length = 4) :
+    SlabSound w (slotKeyT x) (fun kw => slotKey (slotOf w x).toNat = keyNibs (wordBytes w kw.indices)) := by
+  unfold slotKeyT
   apply (wordMsg_bytes w _ (by simp [linsOf, hx])).step; intro m ⟨hm, hmx⟩
   have hml : (m.map (·.idx)).length = 4 := by simp [hm]
   have hok : segsOk w 0 [.r (m.map (·.idx)) 0 32] := by
@@ -261,16 +319,12 @@ theorem slotKeyCW_sound (w : Nat → BitVec 64) (x : List WWord) (key : List (Bi
     rcases hj with hj | hj
     · omega
     · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [wordBytes_length, hml]; omega)]; rfl
-  apply (keccakLayW_bytes w _ hok).step; intro kw hkw
-  refine (emitRows_sound w _).weaken fun _ hr => ?_
-  have hv := eqConstRows_vals w kw.words key (by rw [kw.len_eq, hk]) hr
-  have h32 : (wordBytes w (m.map (·.idx))).length = 32 := by rw [wordBytes_length, hml]
+  refine (keccakLayW_bytes w _ hok).weaken fun kw hkw => ?_
   simp only [List.flatMap_cons, List.flatMap_nil, Seg.eval, List.drop_zero, List.append_nil, hmx] at hkw
   rw [List.take_of_length_le (by simp [Jaune.U256.length_toBytes])] at hkw
-  rw [slotOf, slotKey_eq, ← hkw, keyNibsOf, wordBytes_vals]
-  congr 2
+  rw [slotOf, slotKey_eq, hkw]
 
-#assert_std_axioms addrKeyCW_sound slotKeyCW_sound
+#assert_std_axioms addrKeyT_sound slotKeyT_sound
 
 /-! ## Empty accounts -/
 

@@ -13,12 +13,12 @@ checks that the writes take one to the other once, on symbols, for every witness
 
 * `OT`: an opened trie: leaves (numbered bottom nodes, whose encodings the caller's leaf pieces
   hash), holes (unopened subtrees, standing for four witness words each: `holeV sb h`),
-  extensions and branches (their opened children by index, the rest empty).
+  extensions and branches (their opened children by index, the rest empty), each extension and
+  branch with the number of the lane of its node template that hashes it (`NodeTmpl`).
 * `OT.build st lf`: the node it spells, holes as `.stub (st h)` and leaves as `lf i`.
-* `OT.digW sb bots`: the circuit: every extension and branch one Keccak-256 over its encoding,
-  whose child references are the children's digest words, a hole's words, or `0x80`.
-  `OT.digW_sound`: its output words name the node `build` spells, over the hole references
-  `holeRef w sb` and leaves hashed by `bots`.
+* `KidsRel`, `Ref`, `Hashed`: what the words a parent holds of its children say of them; the
+  segments `brSegsO`, `extSegsO` of a branch's and an extension's encoding. `NodeTmpl.OT.digL`
+  hashes an opened trie by its node templates.
 * `relabel f g`: a node with every leaf value `v` replaced by `f v` and every stub reference `r`
   by `g r`. Writes and reads never look at a value or inside a stub, so they commute with it
   (`relabel_get`, `relabel_setAll`), and a tree spelled over relabelled leaves and holes is the
@@ -284,12 +284,13 @@ theorem symOk_transport (f g : Raw → Raw) {PB PA : Node} {ws reads : List (Lis
 
 mutual
 /-- An opened trie: leaves (bottom node `i`), holes (an unopened subtree whose reference is
-witness words `h`), extensions, branches with their opened children by index. -/
+witness words `h`), extensions, branches with their opened children by index; an extension's
+and a branch's `r` is its template lane (`NodeTmpl`), which nothing here reads. -/
 inductive OT where
   | leaf (i : Nat)
   | hole (h : Nat)
-  | ext (p : List Nat) (c : OT)
-  | br (kids : OKids)
+  | ext (r : Nat) (p : List Nat) (c : OT)
+  | br (r : Nat) (kids : OKids)
 inductive OKids where
   | nil
   | cons (j : Nat) (t : OT) (rest : OKids)
@@ -300,8 +301,8 @@ mutual
 def OT.build (st : Nat → Raw) (lf : Nat → Node) : OT → Node
   | .leaf i => lf i
   | .hole h => .stub (st h)
-  | .ext p c => .ext p (c.build st lf)
-  | .br kids =>
+  | .ext _ p c => .ext p (c.build st lf)
+  | .br _ kids =>
     let ns := kids.build st lf
     .branch ((List.range 16).map fun j => (ns.lookup j).getD .empty)
 def OKids.build (st : Nat → Raw) (lf : Nat → Node) : OKids → List (Nat × Node)
@@ -313,8 +314,8 @@ mutual
 def OT.bots : OT → List Nat
   | .leaf i => [i]
   | .hole _ => []
-  | .ext _ c => c.bots
-  | .br kids => kids.bots
+  | .ext _ _ c => c.bots
+  | .br _ kids => kids.bots
 def OKids.bots : OKids → List Nat
   | .nil => []
   | .cons _ t rest => t.bots ++ rest.bots
@@ -325,8 +326,8 @@ mutual
 def OT.paths : OT → List (Nat × List Nat)
   | .leaf i => [(i, [])]
   | .hole _ => []
-  | .ext p c => c.paths.map fun e => (e.1, p ++ e.2)
-  | .br kids => kids.paths
+  | .ext _ p c => c.paths.map fun e => (e.1, p ++ e.2)
+  | .br _ kids => kids.paths
 def OKids.paths : OKids → List (Nat × List Nat)
   | .nil => []
   | .cons j t rest => t.paths.map (fun e => (e.1, j :: e.2)) ++ rest.paths
@@ -336,8 +337,8 @@ mutual
 def OT.holes : OT → List Nat
   | .leaf _ => []
   | .hole h => [h]
-  | .ext _ c => c.holes
-  | .br kids => kids.holes
+  | .ext _ _ c => c.holes
+  | .br _ kids => kids.holes
 def OKids.holes : OKids → List Nat
   | .nil => []
   | .cons _ t rest => t.holes ++ rest.holes
@@ -363,8 +364,8 @@ theorem relabel_build (f g : Raw → Raw) (st : Nat → Raw) (lf : Nat → Node)
     relabel f g (t.build st lf) = t.build (fun h => g (st h)) (fun i => relabel f g (lf i))
   | .leaf _ => rfl
   | .hole _ => rfl
-  | .ext p c => by simp only [OT.build, relabel, relabel_build f g st lf c]
-  | .br kids => by
+  | .ext _ p c => by simp only [OT.build, relabel, relabel_build f g st lf c]
+  | .br _ kids => by
     simp only [OT.build, relabel_branch, List.map_map]
     congr 1
     apply List.map_congr_left
@@ -404,41 +405,9 @@ def extSegsO (p : List Nat) (below : List Nat) : List Seg :=
   listSegs ([.c (rlpBytes (hp p false))] ++ hashRef below)
 
 mutual
-/-- The reference words of a tree's top, each extension and branch one Keccak-256. -/
-def OT.digW (sb : Nat) (bots : Nat → WVec 4) : OT → SlabM (WVec 4)
-  | .leaf i => pure (bots i)
-  | .hole h => pure (holeV sb h)
-  | .ext p c => do
-    let d ← c.digW sb bots
-    keccakLayW (segsLen (extSegsO p d.indices)) (segLay 0 (extSegsO p d.indices))
-  | .br kids => do
-    let ds ← kids.digW sb bots
-    let gs := brSegsO (ds.map fun e => (e.1, e.2.indices))
-    keccakLayW (segsLen gs) (segLay 0 gs)
-def OKids.digW (sb : Nat) (bots : Nat → WVec 4) : OKids → SlabM (List (Nat × WVec 4))
-  | .nil => pure []
-  | .cons j t rest => do
-    let d ← t.digW sb bots
-    let r ← rest.digW sb bots
-    pure ((j, d) :: r)
-end
-
-mutual
 def OKids.idxs : OKids → List Nat
   | .nil => []
   | .cons j _ rest => j :: rest.idxs
-end
-
-mutual
-/-- Every extension and branch is at least 32 bytes long, every child index below 16. -/
-def OT.Ok : OT → Bool
-  | .leaf _ => true
-  | .hole _ => true
-  | .ext p c => decide (32 ≤ segsLen (extSegsO p z4)) && c.Ok
-  | .br kids => decide (32 ≤ segsLen (brSegsO (kids.idxs.map (·, z4)))) && kids.Ok
-def OKids.Ok : OKids → Bool
-  | .nil => true
-  | .cons j t rest => decide (j < 16) && t.Ok && rest.Ok
 end
 
 mutual
@@ -446,8 +415,8 @@ mutual
 def OT.NibsOk : OT → Prop
   | .leaf _ => True
   | .hole _ => True
-  | .ext p c => Nibs p ∧ p.length < 2 ^ 32 ∧ c.NibsOk
-  | .br kids => kids.NibsOk
+  | .ext _ p c => Nibs p ∧ p.length < 2 ^ 32 ∧ c.NibsOk
+  | .br _ kids => kids.NibsOk
 def OKids.NibsOk : OKids → Prop
   | .nil => True
   | .cons _ t rest => t.NibsOk ∧ rest.NibsOk
@@ -542,86 +511,6 @@ theorem kidSegsO_eval (w : Nat → BitVec 64) (ds : List (Nat × WVec 4)) (ns : 
     simp only [Option.map_some, Option.getD_some]
     rw [hashRef_eval w _ (WVec.indices_length d), hh]
 
-mutual
-/-- **The reference words of an opened trie.** If every leaf of `t` is hashed by its parent with
-the words `bots i`, every accepted witness of `t.digW sb bots` gives words that are the reference
-of the node `t` spells over the hole references `holeRef w sb`, and its digest when the top is
-not a hole. -/
-theorem OT.digW_sound (w : Nat → BitVec 64) (sb : Nat) (bots : Nat → WVec 4) (lf : Nat → Node) :
-    ∀ t : OT, t.Ok = true → (∀ i ∈ t.bots, Hashed w (bots i) (lf i)) →
-      SlabSound w (t.digW sb bots) (fun d => Ref w d (t.build (holeRef w sb) lf) ∧
-        (t.isHole = false → Hashed w d (t.build (holeRef w sb) lf)))
-  | .leaf i, _, hb => SlabSound.pure w _ ⟨(hb i (by simp [OT.bots])).ref, fun _ => hb i (by simp [OT.bots])⟩
-  | .hole h, _, _ => SlabSound.pure w _ ⟨rfl, fun h' => by simp [OT.isHole] at h'⟩
-  | .ext p c, hok, hb => by
-    simp only [OT.Ok, Bool.and_eq_true, decide_eq_true_eq] at hok
-    unfold OT.digW
-    apply (OT.digW_sound w sb bots lf c hok.2 (fun i hi => hb i (by simpa [OT.bots] using hi))).step
-    intro d ⟨hd, _⟩
-    have hok' : segsOk w 0 (extSegsO p d.indices) := by
-      refine listSegs_ok w _ _ ?_
-      rw [segsOk_append]; exact ⟨⟨trivial, trivial⟩, hashRef_ok w _ (WVec.indices_length d) _⟩
-    have he : (extSegsO p d.indices).flatMap (Seg.eval w) = (OT.build (holeRef w sb) lf (.ext p c)).enc := by
-      simp only [extSegsO, OT.build, Node.enc]
-      refine listSegs_eval w _ 0 ?_ _ ?_
-      · rw [segsOk_append]; exact ⟨⟨trivial, trivial⟩, hashRef_ok w _ (WVec.indices_length d) _⟩
-      · simp only [List.flatMap_append, List.flatMap_cons, List.flatMap_nil, Seg.eval, List.append_nil,
-          hashRef_eval w _ (WVec.indices_length d), List.flatten_cons, List.flatten_nil]
-        rw [hd]
-    refine (keccakLayW_digest w _ hok' _ he).weaken fun out hout => ?_
-    have hH : Hashed w out (OT.build (holeRef w sb) lf (.ext p c)) := by
-      refine ⟨hout, rfl, ?_⟩
-      rw [← he, eval_length w _ 0 hok', extSegsO_len]
-      exact hok.1
-    exact ⟨hH.ref, fun _ => hH⟩
-  | .br kids, hok, hb => by
-    simp only [OT.Ok, Bool.and_eq_true, decide_eq_true_eq] at hok
-    unfold OT.digW
-    apply (OKids.digW_sound w sb bots lf kids hok.2 (fun i hi => hb i (by simpa [OT.bots] using hi))).step
-    intro ds hds
-    have hdl : ∀ e ∈ ds.map (fun e => (e.1, e.2.indices)), e.2.length = 4 := fun e he => by
-      obtain ⟨x, _, rfl⟩ := List.mem_map.mp he; exact WVec.indices_length _
-    have hok' : segsOk w 0 (brSegsO (ds.map fun e => (e.1, e.2.indices))) := by
-      refine listSegs_ok w _ _ ?_
-      rw [segsOk_append]
-      exact ⟨flatMap_range_ok w _ (kidSegsO_ok w _ hdl) 16 _, ⟨trivial, trivial⟩⟩
-    have he : (brSegsO (ds.map fun e => (e.1, e.2.indices))).flatMap (Seg.eval w) =
-        (OT.build (holeRef w sb) lf (.br kids)).enc := by
-      simp only [brSegsO, OT.build, Node.enc]
-      refine listSegs_eval w _ 0 ?_ _ ?_
-      · rw [segsOk_append]
-        exact ⟨flatMap_range_ok w _ (kidSegsO_ok w _ hdl) 16 _, ⟨trivial, trivial⟩⟩
-      · rw [List.flatMap_append, encKids_map, List.flatten_append, flatMap_range_assoc, List.map_map,
-          flatten_map]
-        simp only [List.flatMap_cons, List.flatMap_nil, Seg.eval, List.append_nil, List.flatten_cons,
-          List.flatten_nil]
-        congr 1
-        exact flatMap_range_congr _ _ 16 fun j _ => kidSegsO_eval w ds _ hds j
-    refine (keccakLayW_digest w _ hok' _ he).weaken fun out hout => ?_
-    have hH : Hashed w out (OT.build (holeRef w sb) lf (.br kids)) := by
-      refine ⟨hout, rfl, ?_⟩
-      rw [← he, eval_length w _ 0 hok', brSegsO_len]
-      have hi : (ds.map fun e => (e.1, e.2.indices)).map (fun e => (e.1, z4)) = kids.idxs.map (·, z4) := by
-        rw [List.map_map, ← OKids.build_idxs (holeRef w sb) lf kids, ← kidsRel_idxs w ds _ hds, List.map_map]
-        rfl
-      rw [hi]; exact hok.1
-    exact ⟨hH.ref, fun _ => hH⟩
-theorem OKids.digW_sound (w : Nat → BitVec 64) (sb : Nat) (bots : Nat → WVec 4) (lf : Nat → Node) :
-    ∀ ks : OKids, ks.Ok = true → (∀ i ∈ ks.bots, Hashed w (bots i) (lf i)) →
-      SlabSound w (ks.digW sb bots) (fun ds => KidsRel w ds (ks.build (holeRef w sb) lf))
-  | .nil, _, _ => SlabSound.pure w _ trivial
-  | .cons j t rest, hok, hb => by
-    simp only [OKids.Ok, Bool.and_eq_true, decide_eq_true_eq] at hok
-    unfold OKids.digW
-    apply (OT.digW_sound w sb bots lf t hok.1.2
-      (fun i hi => hb i (by simp [OKids.bots, hi]))).step; intro d hd
-    apply (OKids.digW_sound w sb bots lf rest hok.2
-      (fun i hi => hb i (by simp [OKids.bots, hi]))).step; intro r hr
-    exact SlabSound.pure w _ ⟨rfl, hd.1, hr⟩
-end
-
-#assert_std_axioms OT.digW_sound
-
 /-! ## Well formed, not a stub -/
 
 theorem getD_range_map (f : Nat → Node) {j : Nat} (hj : j < 16) : ((List.range 16).map f).getD j .empty = f j := by
@@ -634,8 +523,8 @@ theorem OT.wf_build (st : Nat → Raw) (lf : Nat → Node) (hst : ∀ h, ∃ d :
   | .hole h, _, _ => by
     obtain ⟨d, hd, he⟩ := hst h
     simp only [OT.build, he]; exact .stub hd
-  | .ext p c, hn, hl => .ext hn.1 hn.2.1 (OT.wf_build st lf hst c hn.2.2 (fun i hi => hl i (by simpa [OT.bots] using hi)))
-  | .br kids, hn, hl => by
+  | .ext _ p c, hn, hl => .ext hn.1 hn.2.1 (OT.wf_build st lf hst c hn.2.2 (fun i hi => hl i (by simpa [OT.bots] using hi)))
+  | .br _ kids, hn, hl => by
     refine .branch (by simp) fun m => ?_
     by_cases hm : m < 16
     · rw [getD_range_map _ hm]
@@ -664,8 +553,8 @@ theorem OT.build_not_stub (st : Nat → Raw) (lf : Nat → Node) (hlf : ∀ i, (
     ∀ t : OT, t.isHole = false → (t.build st lf).isStub = false
   | .leaf i, _ => hlf i
   | .hole _, h => by simp [OT.isHole] at h
-  | .ext _ _, _ => rfl
-  | .br _, _ => rfl
+  | .ext _ _ _, _ => rfl
+  | .br _ _, _ => rfl
 
 #assert_std_axioms OT.wf_build
 
@@ -696,8 +585,8 @@ mutual
 def OT.nibsB : OT → Bool
   | .leaf _ => true
   | .hole _ => true
-  | .ext p c => p.all (· < 16) && decide (p.length < 2 ^ 32) && c.nibsB
-  | .br kids => kids.nibsB
+  | .ext _ p c => p.all (· < 16) && decide (p.length < 2 ^ 32) && c.nibsB
+  | .br _ kids => kids.nibsB
 def OKids.nibsB : OKids → Bool
   | .nil => true
   | .cons _ t rest => t.nibsB && rest.nibsB
@@ -707,10 +596,10 @@ mutual
 theorem OT.nibsOk_of : ∀ t : OT, t.nibsB = true → t.NibsOk
   | .leaf _, _ => trivial
   | .hole _, _ => trivial
-  | .ext p c, h => by
+  | .ext _ p c, h => by
     simp only [OT.nibsB, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
     exact ⟨h.1.1, h.1.2, OT.nibsOk_of c h.2⟩
-  | .br kids, h => OKids.nibsOk_of kids h
+  | .br _ kids, h => OKids.nibsOk_of kids h
 theorem OKids.nibsOk_of : ∀ k : OKids, k.nibsB = true → k.NibsOk
   | .nil, _ => trivial
   | .cons _ t rest, h => by
@@ -718,18 +607,6 @@ theorem OKids.nibsOk_of : ∀ k : OKids, k.nibsB = true → k.NibsOk
     exact ⟨OT.nibsOk_of t h.1, OKids.nibsOk_of rest h.2⟩
 end
 
-
-mutual
-theorem OT.digW_noPub (sb : Nat) (bots : Nat → WVec 4) : ∀ t : OT, Sym.NoPub (t.digW sb bots)
-  | .leaf _ => Sym.NoPub.pure _
-  | .hole _ => Sym.NoPub.pure _
-  | .ext _ c => Sym.NoPub.bind (OT.digW_noPub sb bots c) fun _ => Sym.NoPub.of (keccakLayW_pubIoRev _ _)
-  | .br kids => Sym.NoPub.bind (OKids.digW_noPub sb bots kids) fun _ => Sym.NoPub.of (keccakLayW_pubIoRev _ _)
-theorem OKids.digW_noPub (sb : Nat) (bots : Nat → WVec 4) : ∀ k : OKids, Sym.NoPub (k.digW sb bots)
-  | .nil => Sym.NoPub.pure _
-  | .cons _ t rest => Sym.NoPub.bind (OT.digW_noPub sb bots t) fun _ =>
-      Sym.NoPub.bind (OKids.digW_noPub sb bots rest) fun _ => Sym.NoPub.pure _
-end
 
 
 end Dreggference.Evm.TrieOpen
