@@ -59,6 +59,11 @@ def dot : List Int → List Int → Int
   | m :: ms, x :: xs => m * x + dot ms xs
   | _, _ => 0
 
+/-- The first `r` rows of a row-major matrix with `c` columns. -/
+def matRows (c : Nat) : Nat → List Int → List (List Int)
+  | 0, _ => []
+  | r + 1, m => m.take c :: matRows c r (m.drop c)
+
 /-- `⌊√n⌋` for `n < 4^bits`, most significant bit first. -/
 def floorSqrtGo (n : Nat) : Nat → Nat → Nat
   | 0, r => r
@@ -74,7 +79,7 @@ def Instr.exec (tabs : List (List Int)) (reg : Array Int) (ins : List Int) : Ins
   | .const c => (reg.push c, ins)
   | .matvec r c m srcs =>
     let xs := srcs.map fun a => reg.getD a 0
-    (reg ++ ((List.range r).map fun i => dot ((m.drop (i * c)).take c) xs).toArray, ins)
+    (reg ++ ((matRows c r m).map fun row => dot row xs).toArray, ins)
   | .mul a b => (reg.push (reg.getD a 0 * reg.getD b 0), ins)
   | .shr a s _ => (reg.push (reg.getD a 0 / 2 ^ s), ins)
   | .clamp a lo n _ => (reg.push (clampInt lo (lo + 2 ^ n - 1) (reg.getD a 0)), ins)
@@ -131,7 +136,7 @@ def Instr.bounds (tabs : List (List Int)) (b : Array Bnd) : Instr → Option (Li
   | .matvec r c m srcs =>
     if m.length = r * c ∧ srcs.length = c ∧ srcs.all (· < b.size) then
       let bs := srcs.map fun a => b.getD a (0, 0)
-      let rows := (List.range r).map fun i => rowBnd ((m.drop (i * c)).take c) bs
+      let rows := (matRows c r m).map fun row => rowBnd row bs
       if rows.all inLimit then some rows else none
     else none
   | .mul x y =>
