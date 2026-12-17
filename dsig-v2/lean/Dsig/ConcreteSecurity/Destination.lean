@@ -10,9 +10,10 @@ A binary-field opening's row is chosen by where its proof is checked (`Dsig.Cost
   bytes against it at `Destination.psPerByte`.
 
 The tiers with rows by destination (`Target.everyday80`, `Target.common128`) carry one row set per
-destination; the others one row a size for both. `hidingDestination` is the destination a hiding
-table takes unless its protocol names another (Rust `dsig_binfield::pcs_plan::HIDING_DESTINATION`):
-`chain`, so a hiding opening is never bigger than the row it replaces.
+destination; the others one row a size for both. `defaultDestination` is the destination an
+opening, transparent or hiding, takes unless its protocol names another (Rust
+`dsig_binfield::pcs_plan::DEFAULT_DESTINATION`): `chain`, so an opening is never bigger than the row
+it replaces.
 -/
 
 namespace Dsig.ConcreteSecurity.BinPcsPlan
@@ -27,8 +28,8 @@ def Destination.code : Destination → String
   | .chain => "chain"
   | .offchain => "offchain"
 
-/-- The destination a hiding table's plan selection takes when its protocol names none (Rust
-`HIDING_DESTINATION`). -/
-def hidingDestination : Destination := .chain
+/-- The destination an opening's plan takes when its protocol names none (Rust
+`DEFAULT_DESTINATION`). -/
+def defaultDestination : Destination := .chain
 
 end Dsig.ConcreteSecurity.BinPcsPlan

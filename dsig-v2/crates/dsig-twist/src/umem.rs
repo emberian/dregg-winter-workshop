@@ -13,7 +13,7 @@
 
 use dsig_binfield::pcs::uniform::{MIN_UNIFORM_ROWS_128, UniformError, UniformPlan};
 use dsig_binfield::pcs::BinPcsParams;
-use dsig_binfield::pcs_plan::HIDING_DESTINATION;
+use dsig_binfield::pcs_plan::DEFAULT_DESTINATION;
 use dsig_binfield::pcs::{
     BinCommitment, BinPcsError, BinPcsProof, BinProverState, BinTarget, WORD_CLAIM_INDEX_BITS, WordClaim,
 };
@@ -89,11 +89,11 @@ pub fn umem_uniform_plan(log_k: usize, profile: BinZkProfile) -> Result<UmemUnif
 }
 
 /// The plans of `2^bv` bits a memory snapshot tries, in order: for a tier whose rows depend on the
-/// destination, its hiding rows at [`HIDING_DESTINATION`] (Lean `EverydayRows`); otherwise the
+/// destination, its hiding rows at [`DEFAULT_DESTINATION`] (Lean `EverydayRows`); otherwise the
 /// slab plan of the size.
 fn candidate_plans(bv: usize, target: BinTarget) -> Vec<UniformPlan> {
     if target.rows_by_destination() {
-        dsig_binfield::pcs_plan::hiding_plans(bv, target, HIDING_DESTINATION)
+        dsig_binfield::pcs_plan::hiding_plans(bv, target, DEFAULT_DESTINATION)
             .filter_map(|row| BinPcsParams::from_row(row).ok())
             .filter_map(|params| UniformPlan::from_params(params, MIN_UNIFORM_ROWS_128).ok())
             .collect()
