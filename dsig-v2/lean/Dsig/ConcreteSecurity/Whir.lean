@@ -184,9 +184,77 @@ def udMca (d : Nat) : Frac := overE (2 ^ d)
 /-- Bitwise integer square root: `fuel` bits from the top. -/
 def isqrtAux (x : Nat) : Nat → Nat → Nat
   | 0, r => r
-  | b + 1, r => isqrtAux x b (if (r + 2 ^ b) * (r + 2 ^ b) ≤ x then r + 2 ^ b else r)
+  | b + 1, r =>
+    bif Nat.ble ((r + 2 ^ b) * (r + 2 ^ b)) x then isqrtAux x b (r + 2 ^ b) else isqrtAux x b r
 
-def isqrt (x : Nat) : Nat := isqrtAux x (x.log2 / 2 + 1) 0
+/-- The bitwise integer square root, one bit per step from bit `log2 x / 2`. -/
+def isqrtBits (x : Nat) : Nat := isqrtAux x (x.log2 / 2 + 1) 0
+
+/-- Newton's step `y ↦ (y + n / y) / 2` from above, while it decreases. -/
+def isqrtNewton (n : Nat) : Nat → Nat → Nat
+  | 0, y => y
+  | k + 1, y => bif Nat.blt ((y + n / y) / 2) y then isqrtNewton n k ((y + n / y) / 2) else y
+
+/-- `log2 x` by halving shift distances, for Newton's starting point (`isqrt` checks the result,
+so nothing rests on this being exact). -/
+def log2Guess (x : Nat) : Nat → Nat → Nat
+  | 0, acc => acc
+  | k + 1, acc =>
+    bif Nat.beq (x >>> (acc + 2 ^ k)) 0 then log2Guess x k acc else log2Guess x k (acc + 2 ^ k)
+
+/-- The integer square root (`isqrt_spec`, `isqrt_eq_isqrtBits`): Newton's iteration, kept when
+it passes the defining check, else the bitwise root. The kernel evaluates thousands of these in
+`decide +kernel` over the schedules; Newton takes a few integer divisions where the bitwise root
+takes one step per bit and `Nat.log2` one per bit as well. -/
+def isqrt (x : Nat) : Nat :=
+  let r := isqrtNewton x 64 (2 ^ (log2Guess x 10 0 / 2 + 1))
+  bif Nat.ble (r * r) x && Nat.blt x ((r + 1) * (r + 1)) then r else isqrtBits x
+
+theorem isqrtAux_spec (x : Nat) : ∀ (b r : Nat), r * r ≤ x → x < (r + 2 ^ b) * (r + 2 ^ b) →
+    isqrtAux x b r * isqrtAux x b r ≤ x ∧ x < (isqrtAux x b r + 1) * (isqrtAux x b r + 1)
+  | 0, r, hA, hB => ⟨hA, by simpa [isqrtAux] using hB⟩
+  | b + 1, r, hA, hB => by
+    have e : r + 2 ^ (b + 1) = r + 2 ^ b + 2 ^ b := by rw [Nat.pow_succ]; omega
+    rw [e] at hB
+    unfold isqrtAux
+    cases h : Nat.ble ((r + 2 ^ b) * (r + 2 ^ b)) x with
+    | true =>
+      simp only [Bool.cond_true]
+      exact isqrtAux_spec x b (r + 2 ^ b) (Nat.le_of_ble_eq_true h) hB
+    | false =>
+      simp only [Bool.cond_false]
+      have h' : x < (r + 2 ^ b) * (r + 2 ^ b) :=
+        Nat.lt_of_not_le fun hle => by rw [Nat.ble_eq_true_of_le hle] at h; cases h
+      exact isqrtAux_spec x b r hA h'
+
+theorem isqrtBits_spec (x : Nat) :
+    isqrtBits x * isqrtBits x ≤ x ∧ x < (isqrtBits x + 1) * (isqrtBits x + 1) := by
+  refine isqrtAux_spec x _ 0 (by simp) ?_
+  rw [Nat.zero_add, ← Nat.pow_add]
+  exact Nat.lt_of_lt_of_le Nat.lt_log2_self (Nat.pow_le_pow_right (by decide) (by omega))
+
+theorem isqrt_spec (x : Nat) : isqrt x * isqrt x ≤ x ∧ x < (isqrt x + 1) * (isqrt x + 1) := by
+  unfold isqrt
+  dsimp only
+  generalize isqrtNewton x 64 (2 ^ (log2Guess x 10 0 / 2 + 1)) = r
+  cases h : (Nat.ble (r * r) x && Nat.blt x ((r + 1) * (r + 1))) with
+  | true =>
+    simp only [Bool.and_eq_true, Nat.ble_eq, Nat.blt_eq] at h
+    simp only [Bool.cond_true]
+    exact h
+  | false =>
+    simp only [Bool.cond_false]
+    exact isqrtBits_spec x
+
+/-- Two integer square roots of `x` are equal. -/
+theorem isqrt_unique {x r s : Nat} (hr : r * r ≤ x ∧ x < (r + 1) * (r + 1))
+    (hs : s * s ≤ x ∧ x < (s + 1) * (s + 1)) : r = s := by
+  have h1 : r < s + 1 := Nat.mul_self_lt_mul_self_iff.mp (Nat.lt_of_le_of_lt hr.1 hs.2)
+  have h2 : s < r + 1 := Nat.mul_self_lt_mul_self_iff.mp (Nat.lt_of_le_of_lt hs.1 hr.2)
+  omega
+
+theorem isqrt_eq_isqrtBits (x : Nat) : isqrt x = isqrtBits x :=
+  isqrt_unique (isqrt_spec x) (isqrtBits_spec x)
 
 /-- A fraction at most `sqrt rho` (certified by `roundCert`, not by this definition). -/
 def sqrtLo (rho : Frac) : Frac :=
