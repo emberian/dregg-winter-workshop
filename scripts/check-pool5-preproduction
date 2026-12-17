@@ -36,16 +36,36 @@ case "$1" in
     grep -q 'test result: ok. 1 passed; 0 failed' "$log"
     ;;
   exit)
-    : "${ATOMIC_PLAN:?Supply the local chain-31337 nonce-zero plan.json}"
-    : "${DREGGFI_WASM_OUT:?Supply a matching S03 browser module directory}"
-    [[ "$ATOMIC_PLAN" == /* ]] || { echo "Use an absolute plan path" >&2; exit 2; }
-    wasm=$(cd "$DREGGFI_WASM_OUT" && pwd)/dreggfi_vault.wasm
     out=$(mktemp -d)
     trap 'rm -rf -- "$out"' EXIT
-    scripts/build-pool5-private "$out/issuer"
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+    mkdir -p "$CARGO_TARGET_DIR"
+    CARGO_TARGET_DIR=$(cd "$CARGO_TARGET_DIR" && pwd)
+    if [[ -n ${DREGGFI_WASM_OUT:-} ]]; then
+      wasm=$(cd "$DREGGFI_WASM_OUT" && pwd)/dreggfi_vault.wasm
+    elif [[ ${POOL5_THREADS:-1} == 2 ]]; then
+      DREGGFI_WASM_OUT="$out/wallet" DREGGFI_EVM_P3=1 bash dreggference/web/scripts/build-wasm.sh
+      wasm="$out/wallet/dreggfi_vault.wasm"
+    else
+      RUSTFLAGS="-C target-feature=+simd128" cargo build --locked -j2 --release \
+        --manifest-path dreggference/web/wasm/Cargo.toml --target wasm32-unknown-unknown --features evm-p3
+      wasm="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/dreggfi_web_vault.wasm"
+    fi
+    test -s "$wasm"
+    if [[ ${POOL5_THREADS:-1} == 2 ]]; then
+      test -s "$(dirname "$wasm")/dreggfi_vault_mt.wasm"
+      export POOL5_CHROME=1
+    fi
+    cargo build --locked -j2 -p dreggference-p3 --bins
+    if [[ -z ${ATOMIC_PLAN:-} ]]; then
+      scripts/emit-pool5-s03 "$out/s03"
+      ATOMIC_PLAN="$out/plan.json"
+      "$CARGO_TARGET_DIR/debug/pool5-plan" "$out/s03" "$ATOMIC_PLAN"
+    fi
+    [[ "$ATOMIC_PLAN" == /* ]] || { echo "Use an absolute plan path" >&2; exit 2; }
     scripts/emit-pool5-private "$ATOMIC_PLAN" "$out/modules"
     cd dreggference/web
-    node scripts/p3-exit-private-fund.mjs "$ATOMIC_PLAN" "$wasm" "$out/issuer" "$out/modules" "$out/results.json"
+    node scripts/p3-exit-private-fund.mjs "$ATOMIC_PLAN" "$wasm" "$CARGO_TARGET_DIR/debug/pool5-private" "$out/modules" "$out/results.json"
     cat "$out/results.json"
     ;;
   *) echo "Expected wallet, market or exit" >&2; exit 2 ;;

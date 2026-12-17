@@ -352,9 +352,9 @@ impl WordResponses {
             }
             (levels, tail)
         };
-        #[cfg(p3_cosets)]
+        #[cfg(any(p3_cosets, all(workshop_p3, target_os = "wasi")))]
         let answers = dsig_field::par::map_range(64, 1, response).into_iter();
-        #[cfg(not(p3_cosets))]
+        #[cfg(not(any(p3_cosets, all(workshop_p3, target_os = "wasi"))))]
         let answers = (0..64).map(response);
         let (triangles, tails) = answers.unzip();
         Self {
@@ -496,9 +496,9 @@ fn filtered(
         }
         Ok(out)
     };
-    #[cfg(p3_cosets)]
+    #[cfg(any(p3_cosets, all(workshop_p3, target_os = "wasi")))]
     let blocks = dsig_field::par::map_range(16, 1, block).into_iter();
-    #[cfg(not(p3_cosets))]
+    #[cfg(not(any(p3_cosets, all(workshop_p3, target_os = "wasi"))))]
     let blocks = (0..16).map(block);
     let mut out = Vec::with_capacity(9216);
     for part in blocks {

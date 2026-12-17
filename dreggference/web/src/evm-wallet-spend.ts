@@ -1,14 +1,39 @@
 import { bytesToHex, hexToBytes, randomBytes, textBytes } from "./encoding";
 import { encodeScanMemo } from "./evm-scan-memo";
-import { encodeDeliveredSpend } from "./evm-delivered-exit";
+import { encodeDeliveredSpend, encodeExitP } from "./evm-delivered-exit";
 import { evmMemoHash, evmSpendDigest, type discoverUnspentEvmPayments } from "./evm-discovery";
+import type { SepoliaPins } from "./evm-snapshot";
 import type { EvmJoinSplit, EvmNote, VaultWasm, WalletDescriptor } from "./vault";
 
 type Payment = Awaited<ReturnType<typeof discoverUnspentEvmPayments>>[number];
 export type EvmRecipient = { descriptor: WalletDescriptor; amount: bigint };
-type Destination = { recipients: EvmRecipient[]; scan?: boolean } | { address: string; withdrawal?: bigint; scan?: boolean };
+export type EvmSpendDeployment = SepoliaPins & {
+  chainId: number; vault: string; profile: string; rate: number; atomicPublication?: true; exitP?: true;
+  contracts: { name: string; address: string; runtimeHash: string }[];
+};
+type Destination = { recipients: EvmRecipient[]; scan?: boolean } |
+  { address: string; withdrawal?: bigint; scan?: boolean; exitP?: EvmSpendDeployment };
 const hex = (bytes: Uint8Array) => "0x" + bytesToHex(bytes);
 const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+/** The caller authenticates the release record and checks each runtime at
+ * the discovery block. An atomic S03 router alone does not support ExitP. */
+export function checkExitPDeployment(d: EvmSpendDeployment) {
+  if (d.exitP !== true || d.atomicPublication !== true || d.chainId !== 31337 ||
+      d.profile !== "DWWP3S03" || d.rate !== 8)
+    throw new Error("ExitP requires a local deployment with the ExitP router.");
+  const pins = new Map(d.contracts.map(c => [c.name, c]));
+  if (pins.size !== d.contracts.length || pins.get("router")?.address !== d.verifier ||
+      pins.get("vault")?.address !== d.vault)
+    throw new Error("Inconsistent ExitP deployment addresses.");
+  const modules = ["ring", "transcript", "merkle", "fold", "constraints", "pcs", "regular", "book", "ordinary", "air"];
+  for (const name of ["router", "vault", ...modules.map(n => "exit_" + n)]) {
+    const c = pins.get(name);
+    if (!c || !/^0x[0-9a-f]{40}$/.test(c.address) || BigInt(c.address) === 0n ||
+        !/^0x[0-9a-f]{64}$/.test(c.runtimeHash) || BigInt(c.runtimeHash) === 0n)
+      throw new Error("Missing ExitP deployment pin for " + name + ".");
+  }
+}
 
 function payoutAddress(address: string, snapshot: Payment["snapshot"]) {
   const lower = address.toLowerCase();
@@ -41,22 +66,33 @@ function permuteDelivery(notes: EvmJoinSplit["outputs"], keys: [WalletDescriptor
   return keys;
 }
 
-/** Build an S03 spend from one or two explicitly selected, verified leaves.
+/** Build an S03 spend, or opt into ExitP for one full ETH withdrawal.
  * The caller pins the deployment before discovery and submits to its router.
  * The digest identifies the resulting Delivery event, including on cash-out. */
 export async function buildEvmSpend(vault: VaultWasm, descriptor: WalletDescriptor,
-  payment: Payment, destination: Destination, spendVkDigest: string, additional?: Payment): Promise<{ data: string; digest: string }> {
+  payment: Payment, target: Destination, spendVkDigest: string, additional?: Payment): Promise<{ data: string; digest: string }> {
   // Capture the entire review before yielding. In particular, a concurrent
   // rescan must not change the note, its membership path or the change amount.
   const [first, second] = structuredClone([payment, additional] as const);
   const { note, snapshot } = first;
   const sender = descriptor.raw.slice();
-  destination = structuredClone(destination);
+  const destination = structuredClone(target);
   if (("address" in destination && ("recipients" in destination || "descriptor" in destination || "amount" in destination)) ||
-      ("recipients" in destination && "withdrawal" in destination))
+      ("recipients" in destination && ("withdrawal" in destination || "exitP" in destination)))
     throw new Error("Choose either a private payment or a withdrawal.");
   const { poolScope, root, paths, indices, sepoliaPins } = snapshot;
   const key = spendVkDigest.toLowerCase();
+  const exitP = "exitP" in destination;
+  if (exitP) {
+    const d = destination.exitP;
+    if (!d) throw new Error("Missing ExitP deployment record.");
+    checkExitPDeployment(d);
+    if (sepoliaPins || BigInt(snapshot.chainId) !== BigInt(d.chainId) || snapshot.to !== d.vault ||
+        snapshot.scope !== d.scope || d.spendVkDigest !== key || destination.address.toLowerCase() === d.verifier)
+      throw new Error("Check the ExitP deployment and payout address.");
+    if (second || indices[1] !== 0 || (destination.withdrawal !== undefined && destination.withdrawal !== note.amount))
+      throw new Error("ExitP requires a full withdrawal from one ETH note.");
+  }
   if (!/^0x[0-9a-f]{64}$/.test(key) || BigInt(key) === 0n ||
       (sepoliaPins && (key !== sepoliaPins.spendVkDigest || snapshot.scope !== sepoliaPins.scope)) ||
       hex(await vault.evmProgramKey()) !== key)
@@ -136,11 +172,11 @@ export async function buildEvmSpend(vault: VaultWasm, descriptor: WalletDescript
     ],
   };
   const preview = await vault.previewEvm(spend);
-  const { statement, proofBytes, digest } = await vault.proveEvmDirect(spend);
+  const { statement, proofBytes, digest } = await (exitP ? vault.proveEvmExitP(spend) : vault.proveEvmDirect(spend));
   if (!same(statement, preview) || !same(digest, evmSpendDigest(statement)))
     throw new Error("The proof differs from the reviewed spend.");
-  const data = encodeDeliveredSpend(statement, memo, proofBytes);
-  // NativePayment.cashOut verifies the above statement but publishes absent
+  const data = exitP ? encodeExitP(statement, proofBytes) : encodeDeliveredSpend(statement, memo, proofBytes);
+  // Both withdrawal routes verify the above statement but publish absent
   // slots in place of its three empty-note commitments.
   const delivery = memo.length === 0 ? evmSpendDigest(statement.slice().fill(0, 128, 224)) : digest;
   return { data, digest: hex(delivery) };

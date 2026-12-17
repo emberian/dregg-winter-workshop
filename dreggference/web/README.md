@@ -240,14 +240,19 @@ Both `npm run dev` and `npm run build` compile the vaults into the local
 `public/` directory. To refresh just the Wasm files after editing Rust,
 run `npm run build:wasm`.
 
-For Ethereum test payments, [prepare the two Plonky3 targets](../../docs/notes/p3-native-browser.md#s03-wallet-build)
-and export `DREGGFI_P3_ST_TARGET` and `DREGGFI_P3_MT_TARGET` before the
-build. Pin the installed Sepolia manifest during the build with
-`VITE_ETHEREUM_DEPLOYMENT_SHA256=10012b2689d42d8a1f016629b41dde10996dcfe4817674cb884299f74a6f344a`.
-This digest belongs to the deployment in [the installation guide](../../docs/notes/fi-operations.md).
-Rebuild and verify any replacement against the chain before changing it.
-This adds the S03 rate-8 prover to both vaults. The default
-build omits S03, so the Ethereum wallet will decline deposits and spends.
+For the local Ethereum experiment, set `DREGGFI_EVM_P3=1` when building the
+vaults. The web Cargo lockfile pins Plonky3. The optional feature adds S03
+and ExitP inside the passkey vault. Use `DREGGFI_WASM_OUT` for private builds.
+The default wallet omits both provers. A supported chain-31337 atomic manifest
+must explicitly set `exitP: true` and pin the dual router and its ten additional
+modules before the wallet offers the experimental one-note full ETH withdrawal.
+Other spends use the ordinary S03 verifier. Neither prover has a ZK certification.
+
+For an isolated Chrome run, see [the Cargo and Lean settlement instructions](../crates/dreggference-p3/README.md).
+The existing [Sepolia installation guide](../../docs/notes/fi-operations.md)
+describes a different deployment. Its release manifest digest is
+`10012b2689d42d8a1f016629b41dde10996dcfe4817674cb884299f74a6f344a`.
+Never infer ExitP support from this digest or the S03 key.
 
 - `dreggfi_vault.wasm` (`wasm32-unknown-unknown`, `+simd128`) runs in the page on one thread, in any browser.
 - `dreggfi_vault_mt.wasm` (`wasm32-wasip1-threads`, `+simd128` on top of the target's atomics, bulk memory and mutable globals) is loaded when the page is cross-origin isolated. A module worker owns it and its shared memory, and starts `2 × threads + 2` thread workers before the first call, with `threads = min(navigator.hardwareConcurrency, 8)`. The provers' parallel stages run there: the `Pool5JoinSplit` encoding, Merkle and fold stages, the persistent worker pool, and the two PoI statements side by side. `src/wasi-threads.ts` supplies the few WASI calls the Rust standard library makes, plus `thread-spawn`. If the threaded vault fails to start, the page falls back to the single-threaded one. The status pill shows which vault is running (`MT · 8 threads` or `ST · SIMD128`).

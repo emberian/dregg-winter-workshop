@@ -1,0 +1,306 @@
+{
+  "date": "2026-12-16",
+  "network": "Local Osaka Anvil 31337",
+  "profile": "S03/ExitP, Plonky3 0d80373, Johnson opening target 104, rate 8, no grinding",
+  "units": {
+    "wallMs": "action elapsed, excludes startup and scan",
+    "memoryBytes": "Wasm linear memory after action",
+    "threadHighWater": "MT helper peak, ST reports calling thread"
+  },
+  "runs": [
+    {
+      "wallet": "ST",
+      "funding": {
+        "deposit": 154486,
+        "transfer": 11324123,
+        "laterDeposit": 88262
+      },
+      "paymentWei": 739,
+      "remainingWei": 271,
+      "matchingStatementBytes": 352,
+      "walletTiming": {
+        "sendAction": {
+          "wallMs": 22686,
+          "memoryBytes": 814219264,
+          "threadHighWater": 1
+        },
+        "s03Proof": {
+          "wallMs": 22255,
+          "memoryBytes": 814219264,
+          "threadHighWater": 1
+        },
+        "exitProofAfterS03": {
+          "wallMs": 3634,
+          "memoryBytes": 814219264,
+          "threadHighWater": 1
+        },
+        "exitAction": {
+          "wallMs": 3762,
+          "memoryBytes": 231014400,
+          "threadHighWater": 1
+        }
+      },
+      "withdrawals": {
+        "s03": {
+          "gas": 11104117,
+          "calldataBytes": 64260,
+          "intrinsic": 1043100,
+          "floor": 2576250,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "air": 4910963,
+            "regular": 733083,
+            "ordinary": 3516225,
+            "book": 8637,
+            "pcs": 5008129,
+            "transcript": 235948,
+            "ring": 1852925,
+            "merkle": 423811,
+            "fold": 1556843,
+            "constraints": 1123978,
+            "callback": 816,
+            "payout": 0
+          }
+        },
+        "exitP": {
+          "gas": 8478304,
+          "calldataBytes": 54084,
+          "intrinsic": 877536,
+          "floor": 2162340,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "exit_air": 3173388,
+            "exit_regular": 1217003,
+            "exit_ordinary": 1340334,
+            "exit_book": 2740,
+            "exit_pcs": 4289748,
+            "exit_transcript": 235135,
+            "exit_ring": 1805010,
+            "exit_merkle": 393674,
+            "exit_fold": 1015161,
+            "exit_constraints": 1030704,
+            "callback": 816,
+            "payout": 0
+          }
+        },
+        "exitWalletAction": {
+          "gas": 8468375,
+          "calldataBytes": 53636,
+          "intrinsic": 870656,
+          "floor": 2145140,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "exit_air": 3173388,
+            "exit_regular": 1217003,
+            "exit_ordinary": 1340334,
+            "exit_book": 2740,
+            "exit_pcs": 4286879,
+            "exit_transcript": 235135,
+            "exit_ring": 1805010,
+            "exit_merkle": 390972,
+            "exit_fold": 1015161,
+            "exit_constraints": 1030704,
+            "callback": 816,
+            "payout": 0
+          }
+        }
+      }
+    },
+    {
+      "wallet": "MT before parallel rank",
+      "funding": {
+        "deposit": 154486,
+        "transfer": 11337101,
+        "laterDeposit": 88262
+      },
+      "paymentWei": 739,
+      "remainingWei": 271,
+      "matchingStatementBytes": 352,
+      "walletTiming": {
+        "sendAction": {
+          "wallMs": 23163,
+          "memoryBytes": 813826048,
+          "threadHighWater": 0
+        },
+        "s03Proof": {
+          "wallMs": 22286,
+          "memoryBytes": 813826048,
+          "threadHighWater": 0
+        },
+        "exitProofAfterS03": {
+          "wallMs": 3633,
+          "memoryBytes": 813826048,
+          "threadHighWater": 0
+        },
+        "exitAction": {
+          "wallMs": 3786,
+          "memoryBytes": 230359040,
+          "threadHighWater": 0
+        }
+      },
+      "withdrawals": {
+        "s03": {
+          "gas": 11098021,
+          "calldataBytes": 64036,
+          "intrinsic": 1039456,
+          "floor": 2567140,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "air": 4910963,
+            "regular": 733083,
+            "ordinary": 3516225,
+            "book": 8637,
+            "pcs": 5005776,
+            "transcript": 235948,
+            "ring": 1852925,
+            "merkle": 421550,
+            "fold": 1556843,
+            "constraints": 1123978,
+            "callback": 816,
+            "payout": 0
+          }
+        },
+        "exitP": {
+          "gas": 8472014,
+          "calldataBytes": 53732,
+          "intrinsic": 872264,
+          "floor": 2149160,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "exit_air": 3173388,
+            "exit_regular": 1217003,
+            "exit_ordinary": 1340334,
+            "exit_book": 2740,
+            "exit_pcs": 4288872,
+            "exit_transcript": 235135,
+            "exit_ring": 1805010,
+            "exit_merkle": 392929,
+            "exit_fold": 1015161,
+            "exit_constraints": 1030704,
+            "callback": 816,
+            "payout": 0
+          }
+        },
+        "exitWalletAction": {
+          "gas": 8469633,
+          "calldataBytes": 53764,
+          "intrinsic": 872512,
+          "floor": 2149780,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "exit_air": 3173388,
+            "exit_regular": 1217003,
+            "exit_ordinary": 1340334,
+            "exit_book": 2740,
+            "exit_pcs": 4286230,
+            "exit_transcript": 235135,
+            "exit_ring": 1805010,
+            "exit_merkle": 390275,
+            "exit_fold": 1015161,
+            "exit_constraints": 1030704,
+            "callback": 816,
+            "payout": 0
+          }
+        }
+      }
+    },
+    {
+      "wallet": "MT",
+      "funding": {
+        "deposit": 154486,
+        "transfer": 11334599,
+        "laterDeposit": 88262
+      },
+      "paymentWei": 739,
+      "remainingWei": 271,
+      "matchingStatementBytes": 352,
+      "walletTiming": {
+        "sendAction": {
+          "wallMs": 15369,
+          "memoryBytes": 813826048,
+          "threadHighWater": 1
+        },
+        "s03Proof": {
+          "wallMs": 16322,
+          "memoryBytes": 813826048,
+          "threadHighWater": 1
+        },
+        "exitProofAfterS03": {
+          "wallMs": 3184,
+          "memoryBytes": 813826048,
+          "threadHighWater": 1
+        },
+        "exitAction": {
+          "wallMs": 3340,
+          "memoryBytes": 230359040,
+          "threadHighWater": 0
+        }
+      },
+      "withdrawals": {
+        "s03": {
+          "gas": 11101560,
+          "calldataBytes": 64196,
+          "intrinsic": 1041932,
+          "floor": 2573330,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "air": 4910963,
+            "regular": 733083,
+            "ordinary": 3516225,
+            "book": 8637,
+            "pcs": 5006768,
+            "transcript": 235948,
+            "ring": 1852925,
+            "merkle": 422476,
+            "fold": 1556843,
+            "constraints": 1123978,
+            "callback": 816,
+            "payout": 0
+          }
+        },
+        "exitP": {
+          "gas": 8470314,
+          "calldataBytes": 53796,
+          "intrinsic": 873456,
+          "floor": 2152140,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "exit_air": 3173388,
+            "exit_regular": 1217003,
+            "exit_ordinary": 1340334,
+            "exit_book": 2740,
+            "exit_pcs": 4285954,
+            "exit_transcript": 235135,
+            "exit_ring": 1805010,
+            "exit_merkle": 389987,
+            "exit_fold": 1015161,
+            "exit_constraints": 1030704,
+            "callback": 816,
+            "payout": 0
+          }
+        },
+        "exitWalletAction": {
+          "gas": 8459296,
+          "calldataBytes": 53348,
+          "intrinsic": 865760,
+          "floor": 2132900,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "exit_air": 3173388,
+            "exit_regular": 1217003,
+            "exit_ordinary": 1340334,
+            "exit_book": 2740,
+            "exit_pcs": 4282812,
+            "exit_transcript": 235135,
+            "exit_ring": 1805010,
+            "exit_merkle": 387012,
+            "exit_fold": 1015161,
+            "exit_constraints": 1030704,
+            "callback": 816,
+            "payout": 0
+          }
+        }
+      }
+    }
+  ]
+}

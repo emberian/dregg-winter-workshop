@@ -1,5 +1,5 @@
 // Run from web/ with Playwright, Chrome and Foundry after building both vaults
-// with DREGGFI_P3_ST_TARGET and DREGGFI_P3_MT_TARGET. The test accepts an
+// with DREGGFI_EVM_P3=1. The test accepts an
 // optional prebuilt chain-31337 nonce-0 plan and an alternate WASM directory.
 // node scripts/ethereum-wallet-check.mjs [plan.json [wasm-directory [lazy-control-plan.json]]]
 import assert from "node:assert/strict";
