@@ -1,0 +1,368 @@
+import PanZk.Bushel.ClockPad
+import Dsig.Tactics.StdAxioms
+
+/-!
+# A kit for cell classes
+
+A cell class is a step function on words and the `BushelProg` that computes
+it. This file is what every class shares, so that a class is a table of
+operations and nothing else.
+
+The step. An operation is an `Arm`: its checks in order, each with the
+reason it refuses for, and the result of a call that passes them all.
+`gate` runs the checks; `step` picks the arm a call's tag names. A refused
+call is a result like any other (`refuse`), so a history records it.
+
+The program. A guard is a `G`: comparisons of words joined by `and` and
+`or`, with `G.val` its value and `G.exp` its word expression
+(`G.eval_exp`). An operation of the program is a `PArm`: tag, guards, body.
+`Shape` ties a class's two sides together: its signature, where its refusal
+code lives, and how calls, states and results are laid out in words.
+
+* `guards_run`: a chain of guards is `gate` on the guards' values;
+* `arm_run`: an arm computes an operation once its guards' values are the
+  operation's checks and its body writes the accepted result's cells, two
+  equations that `kernel_rfl` closes by evaluation;
+* `dispatch_run`: a table of arms computes `step`.
+
+So a class proves `run = step` with two evaluations per operation, and its
+theorems are about `step`.
+-/
+
+namespace PanZk.Bushel.Kit
+
+open PanZk.Bushel
+open PanZk.Pancake (boolWord wordCmp)
+
+set_option autoImplicit false
+
+abbrev W := BitVec 64
+
+/-! ## Checks -/
+
+/-- Run a list of checks in order: the first that fails refuses with its reason. -/
+def gate {Y α : Type} (refuse : Y → α) : List (Bool × Y) → α → α
+  | [], ok => ok
+  | ch :: rest, ok => if ch.1 then gate refuse rest ok else refuse ch.2
+
+theorem gate_cases {Y α : Type} (f : Y → α) (chs : List (Bool × Y)) (ok : α) :
+    (gate f chs ok = ok ∧ ∀ ch ∈ chs, ch.1 = true) ∨ ∃ y, gate f chs ok = f y := by
+  induction chs with
+  | nil => exact .inl ⟨rfl, fun _ h => by cases h⟩
+  | cons ch rest ih =>
+    cases hc : ch.1 with
+    | false => exact .inr ⟨ch.2, by simp [gate, hc]⟩
+    | true =>
+      rcases ih with ⟨e, all⟩ | ⟨y, e⟩
+      · refine .inl ⟨by simp [gate, hc, e], fun x hx => ?_⟩
+        rcases List.mem_cons.mp hx with rfl | hx
+        · exact hc
+        · exact all x hx
+      · exact .inr ⟨y, by simp [gate, hc, e]⟩
+
+theorem gate_map {Y α β : Type} (g : α → β) (f : Y → α) (chs : List (Bool × Y)) (ok : α) :
+    g (gate f chs ok) = gate (fun y => g (f y)) chs (g ok) := by
+  induction chs with
+  | nil => rfl
+  | cons ch rest ih =>
+    cases hc : ch.1 <;> simp [gate, hc, ih]
+
+/-! ## Comparisons on words -/
+
+def ltW (a b : W) : Bool := decide (a.toNat < b.toNat)
+def leW (a b : W) : Bool := !decide (b.toNat < a.toNat)
+
+@[simp] theorem ltW_iff (a b : W) : ltW a b = true ↔ a.toNat < b.toNat := by simp [ltW]
+@[simp] theorem leW_iff (a b : W) : leW a b = true ↔ a.toNat ≤ b.toNat := by
+  simp [leW, Nat.not_lt]
+
+/-- The word with every bit set. -/
+def maxW : W := 18446744073709551615#64
+
+/-- The product `m * f` fits a word, for `m` below `2 ^ 32`: the high half of
+    `f` times `m` fits thirty-two bits, and adding the low half's product
+    does not carry (`mulFitsW_iff`). -/
+def mulFitsW (m f : W) : Bool :=
+  (m * (f >>> 32)) >>> 32 == 0 &&
+    leW ((m * (f >>> 32)) <<< 32) ((m * (f >>> 32)) <<< 32 + m * ((f <<< 32) >>> 32))
+
+theorem mulFitsW_iff (m f : W) (hm : m.toNat < 2 ^ 32) :
+    mulFitsW m f = true ↔ m.toNat * f.toNat < 2 ^ 64 := by
+  have hf := f.isLt
+  have split : f.toNat = f.toNat / 4294967296 * 4294967296 + f.toNat % 4294967296 := by omega
+  have hh : f.toNat / 4294967296 < 4294967296 := by omega
+  have hl : f.toNat % 4294967296 < 4294967296 := by omega
+  have hX : m.toNat * (f.toNat / 4294967296) < 4294967296 * 4294967296 :=
+    Nat.mul_lt_mul'' hm hh
+  have hY : m.toNat * (f.toNat % 4294967296) < 4294967296 * 4294967296 :=
+    Nat.mul_lt_mul'' hm hl
+  have prod : m.toNat * f.toNat =
+      m.toNat * (f.toNat / 4294967296) * 4294967296 + m.toNat * (f.toNat % 4294967296) := by
+    conv => lhs; rw [split]
+    rw [Nat.mul_add, Nat.mul_assoc]
+  have lo : ((f <<< 32) >>> 32).toNat = f.toNat % 4294967296 := by
+    simp only [BitVec.toNat_ushiftRight, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq,
+      Nat.shiftRight_eq_div_pow]
+    omega
+  have hi : (f >>> 32).toNat = f.toNat / 4294967296 := by
+    simp only [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  have z : (0 : W).toNat = 0 := rfl
+  unfold mulFitsW
+  generalize f >>> 32 = fh at hi ⊢
+  generalize (f <<< 32) >>> 32 = fl at lo ⊢
+  simp only [Bool.and_eq_true, beq_iff_eq, leW_iff, ← BitVec.toNat_inj,
+    BitVec.toNat_ushiftRight, BitVec.toNat_shiftLeft, BitVec.toNat_add, BitVec.toNat_mul,
+    Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, hi, lo, z, Nat.reducePow]
+  rw [prod]
+  generalize m.toNat * (f.toNat / 4294967296) = X at hX ⊢
+  generalize m.toNat * (f.toNat % 4294967296) = Y at hY ⊢
+  omega
+
+/-- When the product fits, the word product is the product. -/
+theorem mul_toNat_of_fits (m f : W) (h : m.toNat * f.toNat < 2 ^ 64) :
+    (m * f).toNat = m.toNat * f.toNat := by
+  rw [BitVec.toNat_mul]
+  exact Nat.mod_eq_of_lt h
+
+/-! ## Operations and the step -/
+
+/-- One operation of a class with calls `C`, states `S`, results `R` and
+    reasons `Y`: its checks in order, each with the reason it refuses for,
+    and the result of a call that passes them all. -/
+structure Arm (C S R Y : Type) where
+  checks : C → S → List (Bool × Y)
+  ok : C → S → R
+
+variable {C S R Y : Type}
+
+def Arm.run (refuse : S → Y → R) (a : Arm C S R Y) (c : C) (s : S) : R :=
+  gate (refuse s) (a.checks c s) (a.ok c s)
+
+theorem Arm.run_cases (refuse : S → Y → R) (a : Arm C S R Y) (c : C) (s : S) :
+    (a.run refuse c s = a.ok c s ∧ ∀ ch ∈ a.checks c s, ch.1 = true) ∨
+      ∃ y, a.run refuse c s = refuse s y :=
+  gate_cases _ _ _
+
+/-- The step of a class: the result of the operation the call's tag names,
+    or `none` when it names none. -/
+def step (tag : C → W) (refuse : S → Y → R) (arms : List (W × Arm C S R Y)) (c : C) (s : S) :
+    Option R :=
+  (arms.find? fun a => tag c == a.1).map fun a => a.2.run refuse c s
+
+theorem step_some {tag : C → W} {refuse : S → Y → R} {arms : List (W × Arm C S R Y)} {c : C}
+    {s : S} {r : R} (h : step tag refuse arms c s = some r) :
+    ∃ a, (tag c, a) ∈ arms ∧ r = a.run refuse c s := by
+  unfold step at h
+  cases hf : arms.find? fun a => tag c == a.1 with
+  | none => rw [hf] at h; cases h
+  | some a =>
+    rw [hf] at h
+    have t : tag c = a.1 := by simpa using List.find?_some hf
+    refine ⟨a.2, ?_, (Option.some.inj h).symm⟩
+    rw [t]
+    exact List.mem_of_find?_eq_some hf
+
+/-! ## Guards -/
+
+/-- A guard: comparisons of words joined by `and` and `or`. -/
+inductive G where
+  | cmp (c : PanZk.Pancake.Cmp) (a b : BExp)
+  | and (a b : G)
+  | or (a b : G)
+
+namespace G
+
+abbrev eq (a b : BExp) : G := .cmp .Equal a b
+abbrev ne (a b : BExp) : G := .cmp .NotEqual a b
+/-- Unsigned `a < b`. -/
+abbrev ltu (a b : BExp) : G := .cmp .Lower a b
+/-- Unsigned `a ≤ b`. -/
+abbrev le (a b : BExp) : G := .cmp .NotLower b a
+
+/-- The word expression of a guard: `1` when it holds, `0` when not. -/
+def exp : G → BExp
+  | .cmp c a b => .cmp c a b
+  | .and a b => .and a.exp b.exp
+  | .or a b => .or a.exp b.exp
+
+/-- Whether a guard holds in an environment. -/
+def val (e : List W) : G → Bool
+  | .cmp c a b => wordCmp c (a.eval e) (b.eval e)
+  | .and a b => a.val e && b.val e
+  | .or a b => a.val e || b.val e
+
+/-- The guard's word is the value of the guard. -/
+theorem eval_exp (e : List W) : ∀ g : G, g.exp.eval e = boolWord (g.val e)
+  | .cmp _ _ _ => rfl
+  | .and a b => by
+    show a.exp.eval e &&& b.exp.eval e = _
+    rw [eval_exp e a, eval_exp e b]
+    show _ = boolWord (a.val e && b.val e)
+    cases a.val e <;> cases b.val e <;> rfl
+  | .or a b => by
+    show a.exp.eval e ||| b.exp.eval e = _
+    rw [eval_exp e a, eval_exp e b]
+    show _ = boolWord (a.val e || b.val e)
+    cases a.val e <;> cases b.val e <;> rfl
+
+/-- The conjunction of guards, nested as `&&` nests. -/
+def all : List G → G
+  | [] => .cmp .Equal (.lit 0) (.lit 0)
+  | g :: r => r.foldl .and g
+
+/-- The disjunction of guards, nested as `||` nests. -/
+def any : List G → G
+  | [] => .cmp .NotEqual (.lit 0) (.lit 0)
+  | g :: r => r.foldl .or g
+
+/-- `m * f` fits a word (`mulFitsW`). -/
+def mulFits (m f : BExp) : G :=
+  all [eq (.shr (.mul m (.shr f 32)) 32) (.lit 0),
+    le (.shl (.mul m (.shr f 32)) 32)
+      (.add (.shl (.mul m (.shr f 32)) 32) (.mul m (.shr (.shl f 32) 32)))]
+
+end G
+
+/-- The checks a chain of guards makes in an environment. -/
+def checksOf (gs : List (G × Y)) (e : List W) : List (Bool × Y) :=
+  gs.map fun g => (g.1.val e, g.2)
+
+/-- Assign slots in order. -/
+def sets : List (Nat × BExp) → BBody
+  | [] => .skip
+  | a :: r => .seq (.set a.1 a.2) (sets r)
+
+/-- One operation of a class's program: its tag, its guards and the body of
+    an accepted call. -/
+structure PArm (Y : Type) where
+  tag : Nat
+  gs : List (G × Y)
+  body : BBody
+
+open Lean Elab Tactic Meta in
+/-- Close an equation by reflexivity, checked by the kernel alone. The
+    equations of a class evaluate a program on a symbolic state of many
+    slots; the kernel does that at once and the elaborator's unifier does
+    not. A wrong equation is reported when the declaration is checked. -/
+elab "kernel_rfl" : tactic => do
+  let goal ← getMainGoal
+  let t ← goal.getType'
+  let some (α, lhs, _) := t.eq? | throwError "kernel_rfl: the goal is not an equation"
+  goal.assign (mkApp2 (mkConst ``Eq.refl [← getLevel α]) α lhs)
+
+/-- Two lists related entry by entry. -/
+inductive Linked {α β : Type} (P : α → β → Prop) : List α → List β → Prop where
+  | nil : Linked P [] []
+  | cons {a b l m} : P a b → Linked P l m → Linked P (a :: l) (b :: m)
+
+/-! ## A class's two sides -/
+
+/-- How a class is laid out in words: the signature of its program, the slot
+    of its refusal code, the code of each reason, the environment a call on
+    a state starts from, the cells of a result, the result of a refusal, and
+    the tag of a call. `tag_env`: slot `0` holds the tag. `refuse_cells`:
+    writing a reason's code into the starting environment gives the cells of
+    that refusal. -/
+structure Shape (C S R Y : Type) where
+  sg : ProgSig
+  why : Nat
+  code : Y → W
+  env : C → S → List W
+  cells : R → List W
+  refuse : S → Y → R
+  tag : C → W
+  tag_env : ∀ c s, (env c s).getD 0 0 = tag c
+  refuse_cells : ∀ c s y, cellsOf sg ((env c s).set why (code y)) = cells (refuse s y)
+
+variable (K : Shape C S R Y)
+
+/-- Write a refusal code and accept: a refused call is a recorded result. -/
+def refuseP (y : Y) : BushelProg := .block (.set K.why (.const (K.code y))) .accept
+
+/-- A chain of guards: the first that does not hold refuses with its
+    reason, and a call that passes them all continues with `k`. -/
+def guards : List (G × Y) → BushelProg → BushelProg
+  | [], k => k
+  | g :: gs, k => .ite g.1.exp (guards gs k) (refuseP K g.2)
+
+/-- **A chain of guards is `gate` on its checks**: the first failing check's
+    refusal cells, or the continuation's result. -/
+theorem guards_run (gs : List (G × Y)) (k : BushelProg) (e : List W) :
+    ((guards K gs k).run K.sg e).1 =
+      gate (fun y => some (cellsOf K.sg (e.set K.why (K.code y)))) (checksOf gs e)
+        (k.run K.sg e).1 := by
+  induction gs with
+  | nil => rfl
+  | cons g gs ih =>
+    show (if g.1.exp.eval e = 0 then (refuseP K g.2).run K.sg e
+      else (guards K gs k).run K.sg e).1 = gate _ ((g.1.val e, g.2) :: checksOf gs e) _
+    rw [G.eval_exp]
+    cases hb : g.1.val e with
+    | false =>
+      have z : boolWord false = 0 := rfl
+      rw [z, ite_eq_left rfl]
+      simp only [gate, Bool.false_eq_true, ↓reduceIte]
+      rfl
+    | true =>
+      have o : ¬ boolWord true = 0 := by decide
+      rw [ite_eq_right o, ih]
+      simp only [gate, ↓reduceIte]
+
+def PArm.prog (a : PArm Y) : BushelProg := guards K a.gs (.block a.body .accept)
+
+/-- The arm whose tag the call names, or `reject`. -/
+def dispatch : List (PArm Y) → BushelProg
+  | [] => .reject
+  | a :: r => .ite (.eq (.var 0) (.lit a.tag)) (a.prog K) (dispatch r)
+
+/-- **One arm computes one operation**: its guards make the operation's
+    checks at the call's environment, and its body writes the cells of the
+    accepted result. -/
+theorem arm_run (pa : PArm Y) (sa : Arm C S R Y) (c : C) (s : S)
+    (gl : checksOf pa.gs (K.env c s) = sa.checks c s)
+    (bl : cellsOf K.sg (pa.body.run (K.env c s)).1 = K.cells (sa.ok c s)) :
+    ((pa.prog K).run K.sg (K.env c s)).1 = some (K.cells (sa.run K.refuse c s)) := by
+  unfold PArm.prog Arm.run
+  rw [guards_run, gl]
+  refine Eq.trans ?_
+    (gate_map (fun r : R => some (K.cells r)) (K.refuse s) (sa.checks c s) (sa.ok c s)).symm
+  have refused : (fun y : Y => some (cellsOf K.sg ((K.env c s).set K.why (K.code y)))) =
+      fun y => some (K.cells (K.refuse s y)) :=
+    funext fun y => congrArg some (K.refuse_cells c s y)
+  show gate (fun y => some (cellsOf K.sg ((K.env c s).set K.why (K.code y)))) _
+      (some (cellsOf K.sg (pa.body.run (K.env c s)).1)) =
+    gate (fun y => some (K.cells (K.refuse s y))) _ (some (K.cells (sa.ok c s)))
+  rw [refused, bl]
+
+/-- **A table of arms computes the step.** When the arms carry the tags of
+    the operations in order and each computes its operation, the dispatch
+    computes `step`. -/
+theorem dispatch_run (pas : List (PArm Y)) (sas : List (W × Arm C S R Y)) (c : C) (s : S)
+    (link : Linked (fun pa sa => BitVec.ofNat 64 pa.tag = sa.1 ∧
+      ((pa.prog K).run K.sg (K.env c s)).1 = some (K.cells (sa.2.run K.refuse c s))) pas sas) :
+    ((dispatch K pas).run K.sg (K.env c s)).1 = (step K.tag K.refuse sas c s).map K.cells := by
+  unfold step
+  induction link with
+  | nil => rfl
+  | @cons pa sa pas sas h _ ih =>
+    obtain ⟨tag, run⟩ := h
+    show (if boolWord ((K.env c s).getD 0 0 == BitVec.ofNat 64 pa.tag) = 0
+      then (dispatch K pas).run K.sg (K.env c s) else (pa.prog K).run K.sg (K.env c s)).1 = _
+    rw [K.tag_env, tag, List.find?_cons]
+    cases hb : K.tag c == sa.1 with
+    | false =>
+      have z : boolWord false = 0 := rfl
+      rw [z, ite_eq_left rfl, ih]
+    | true =>
+      have o : ¬ boolWord true = 0 := by decide
+      rw [ite_eq_right o, run]
+      rfl
+
+/-- Prove one row of a class's table: the guards and the body, each by
+    evaluation. -/
+macro "arm_link" K:term : tactic =>
+  `(tactic| exact arm_run $K _ _ _ _ (by kernel_rfl) (by kernel_rfl))
+
+#assert_std_axioms mulFitsW_iff guards_run arm_run dispatch_run
+
+end PanZk.Bushel.Kit

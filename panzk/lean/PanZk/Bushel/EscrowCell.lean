@@ -33,6 +33,7 @@ verified for the call whose digest the header carries. The hash claims of
 namespace PanZk.Bushel.Escrow
 
 open PanZk.Bushel
+open PanZk.Bushel.Kit (W)
 open PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.CycleSound
 

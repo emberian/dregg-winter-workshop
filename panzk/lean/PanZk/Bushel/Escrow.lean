@@ -1,4 +1,4 @@
-import Dsig.Tactics.StdAxioms
+import PanZk.Bushel.ClassKit
 
 /-!
 # The escrow class: one cell's whole lifecycle as one step function
@@ -45,9 +45,9 @@ finality of a freeze are claims of the same kind (`PinClaim`,
 
 namespace PanZk.Bushel.Escrow
 
-set_option autoImplicit false
+open PanZk.Bushel.Kit
 
-abbrev W := BitVec 64
+set_option autoImplicit false
 
 /-- A 32-byte digest as four words. -/
 structure D4 where
@@ -95,7 +95,7 @@ theorem Name.is_iff (x : Name) (a b c d e f g : W) :
 
 /-- The object a cell is: the word of its class and its 50-byte name. -/
 structure Ident where
-  bushel : W
+  cls : W
   name : Name
   deriving DecidableEq
 
@@ -137,7 +137,7 @@ def St.cells (s : St) : List W :=
    s.pwId.a, s.pwId.b, s.pwId.c, s.pwId.d,
    s.pwChain.a, s.pwChain.b, s.pwChain.c, s.pwChain.d,
    s.pwTip.a, s.pwTip.b, s.pwTip.c, s.pwTip.d,
-   s.self.bushel, s.self.name.a, s.self.name.b, s.self.name.c, s.self.name.d, s.self.name.e,
+   s.self.cls, s.self.name.a, s.self.name.b, s.self.name.c, s.self.name.d, s.self.name.e,
    s.self.name.f, s.self.name.g]
 
 /-- The state whose cells are `g 0 .. g 50`. -/
@@ -316,106 +316,15 @@ def Result.cells (r : Result) : List W := r.st.cells ++ r.results
 /-- A refused call: the state as it was, no delta, the reason's code. -/
 def refuse (s : St) (y : Why) : Result := ⟨s, 0, 0, y.code, 0⟩
 
-/-- Run a list of checks in order: the first that fails refuses with its reason. -/
-def gate {α : Type} (refuse : Why → α) : List (Bool × Why) → α → α
-  | [], ok => ok
-  | ch :: rest, ok => if ch.1 then gate refuse rest ok else refuse ch.2
-
-theorem gate_cases {α : Type} (f : Why → α) (chs : List (Bool × Why)) (ok : α) :
-    (gate f chs ok = ok ∧ ∀ ch ∈ chs, ch.1 = true) ∨ ∃ y, gate f chs ok = f y := by
-  induction chs with
-  | nil => exact .inl ⟨rfl, fun _ h => by cases h⟩
-  | cons ch rest ih =>
-    cases hc : ch.1 with
-    | false => exact .inr ⟨ch.2, by simp [gate, hc]⟩
-    | true =>
-      rcases ih with ⟨e, all⟩ | ⟨y, e⟩
-      · refine .inl ⟨by simp [gate, hc, e], fun x hx => ?_⟩
-        rcases List.mem_cons.mp hx with rfl | hx
-        · exact hc
-        · exact all x hx
-      · exact .inr ⟨y, by simp [gate, hc, e]⟩
-
-theorem gate_map {α β : Type} (g : α → β) (f : Why → α) (chs : List (Bool × Why)) (ok : α) :
-    g (gate f chs ok) = gate (fun y => g (f y)) chs (g ok) := by
-  induction chs with
-  | nil => rfl
-  | cons ch rest ih =>
-    cases hc : ch.1 <;> simp [gate, hc, ih]
-
-/-! ## Comparisons on words -/
-
-def ltW (a b : W) : Bool := decide (a.toNat < b.toNat)
-def leW (a b : W) : Bool := !decide (b.toNat < a.toNat)
-
-@[simp] theorem ltW_iff (a b : W) : ltW a b = true ↔ a.toNat < b.toNat := by simp [ltW]
-@[simp] theorem leW_iff (a b : W) : leW a b = true ↔ a.toNat ≤ b.toNat := by
-  simp [leW, Nat.not_lt]
-
-/-- The word with every bit set: the last sequence number. -/
-def maxW : W := 18446744073709551615#64
-
 /-- The largest PayWord allowance, in ticks (`dregg_tab::MAX_ALLOWANCE_TICKS`). -/
 def maxTicks : W := 1048576#64
 
-/-- The product `m * f` fits a word, for `m` below `2 ^ 32`: the high half of
-    `f` times `m` fits thirty-two bits, and adding the low half's product
-    does not carry (`mulFitsW_iff`). -/
-def mulFitsW (m f : W) : Bool :=
-  (m * (f >>> 32)) >>> 32 == 0 &&
-    leW ((m * (f >>> 32)) <<< 32) ((m * (f >>> 32)) <<< 32 + m * ((f <<< 32) >>> 32))
-
-theorem mulFitsW_iff (m f : W) (hm : m.toNat < 2 ^ 32) :
-    mulFitsW m f = true ↔ m.toNat * f.toNat < 2 ^ 64 := by
-  have hf := f.isLt
-  have split : f.toNat = f.toNat / 4294967296 * 4294967296 + f.toNat % 4294967296 := by omega
-  have hh : f.toNat / 4294967296 < 4294967296 := by omega
-  have hl : f.toNat % 4294967296 < 4294967296 := by omega
-  have hX : m.toNat * (f.toNat / 4294967296) < 4294967296 * 4294967296 :=
-    Nat.mul_lt_mul'' hm hh
-  have hY : m.toNat * (f.toNat % 4294967296) < 4294967296 * 4294967296 :=
-    Nat.mul_lt_mul'' hm hl
-  have prod : m.toNat * f.toNat =
-      m.toNat * (f.toNat / 4294967296) * 4294967296 + m.toNat * (f.toNat % 4294967296) := by
-    conv => lhs; rw [split]
-    rw [Nat.mul_add, Nat.mul_assoc]
-  have lo : ((f <<< 32) >>> 32).toNat = f.toNat % 4294967296 := by
-    simp only [BitVec.toNat_ushiftRight, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq,
-      Nat.shiftRight_eq_div_pow]
-    omega
-  have hi : (f >>> 32).toNat = f.toNat / 4294967296 := by
-    simp only [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
-  have z : (0 : W).toNat = 0 := rfl
-  unfold mulFitsW
-  generalize f >>> 32 = fh at hi ⊢
-  generalize (f <<< 32) >>> 32 = fl at lo ⊢
-  simp only [Bool.and_eq_true, beq_iff_eq, leW_iff, ← BitVec.toNat_inj,
-    BitVec.toNat_ushiftRight, BitVec.toNat_shiftLeft, BitVec.toNat_add, BitVec.toNat_mul,
-    Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, hi, lo, z, Nat.reducePow]
-  rw [prod]
-  generalize m.toNat * (f.toNat / 4294967296) = X at hX ⊢
-  generalize m.toNat * (f.toNat % 4294967296) = Y at hY ⊢
-  omega
-
-/-- When the product fits, the word product is the product. -/
-theorem mul_toNat_of_fits (m f : W) (h : m.toNat * f.toNat < 2 ^ 64) :
-    (m * f).toNat = m.toNat * f.toNat := by
-  rw [BitVec.toNat_mul]
-  exact Nat.mod_eq_of_lt h
-
 /-! ## The operations -/
 
-/-- One operation: its checks in order, each with the reason it refuses
-    for, and the result of a call that passes them all. -/
-structure Arm where
-  checks : Call → St → List (Bool × Why)
-  ok : Call → St → Result
-
-def Arm.run (a : Arm) (c : Call) (s : St) : Result := gate (refuse s) (a.checks c s) (a.ok c s)
-
-theorem Arm.run_cases (a : Arm) (c : Call) (s : St) :
-    (a.run c s = a.ok c s ∧ ∀ ch ∈ a.checks c s, ch.1 = true) ∨ ∃ y, a.run c s = refuse s y :=
-  gate_cases _ _ _
+/-- One operation of the escrow (`Kit.Arm`): its checks in order, each with
+    the reason it refuses for, and the result of a call that passes them
+    all. -/
+abbrev Arm := Kit.Arm Call St Result Why
 
 /-- What every operation on an open cell checks first: the cell is open, the
     call was signed at its sequence number, that number has a successor, and
@@ -570,20 +479,11 @@ def arms : List (W × Arm) :=
 
 /-- **The escrow's step.** The result of call `c` on state `s`, or `none`
     when the tag names no operation. -/
-def step (c : Call) (s : St) : Option Result :=
-  (arms.find? fun a => c.tag == a.1).map fun a => a.2.run c s
+def step (c : Call) (s : St) : Option Result := Kit.step Call.tag refuse arms c s
 
 theorem step_some {c : Call} {s : St} {r : Result} (h : step c s = some r) :
-    ∃ a, (c.tag, a) ∈ arms ∧ r = a.run c s := by
-  unfold step at h
-  cases hf : arms.find? fun a => c.tag == a.1 with
-  | none => rw [hf] at h; cases h
-  | some a =>
-    rw [hf] at h
-    have tag : c.tag = a.1 := by simpa using List.find?_some hf
-    refine ⟨a.2, ?_, (Option.some.inj h).symm⟩
-    rw [tag]
-    exact List.mem_of_find?_eq_some hf
+    ∃ a, (c.tag, a) ∈ arms ∧ r = a.run refuse c s :=
+  Kit.step_some h
 
 set_option hygiene false in
 /-- Split a membership in `arms` into its eleven operations; `tag` names the call's tag. -/
@@ -606,7 +506,7 @@ def Accepted (c : Call) (s : St) (r : Result) : Prop := step c s = some r ∧ r.
 theorem Accepted.arm {c : Call} {s : St} {r : Result} (h : Accepted c s r) :
     ∃ a, (c.tag, a) ∈ arms ∧ (∀ ch ∈ a.checks c s, ch.1 = true) ∧ r = a.ok c s := by
   obtain ⟨a, mem, rfl⟩ := step_some h.1
-  rcases a.run_cases c s with ⟨e, all⟩ | ⟨y, e⟩
+  rcases a.run_cases refuse c s with ⟨e, all⟩ | ⟨y, e⟩
   · exact ⟨a, mem, all, e⟩
   · have := h.2
     rw [e] at this
@@ -617,7 +517,7 @@ theorem Accepted.arm {c : Call} {s : St} {r : Result} (h : Accepted c s r) :
 theorem step_refused {c : Call} {s : St} {r : Result} (h : step c s = some r) (code : r.why ≠ 0) :
     r.st = s ∧ r.n = 0 ∧ r.dAsset = 0 ∧ r.dDelta = 0 := by
   obtain ⟨a, mem, rfl⟩ := step_some h
-  rcases a.run_cases c s with ⟨e, _⟩ | ⟨y, e⟩
+  rcases a.run_cases refuse c s with ⟨e, _⟩ | ⟨y, e⟩
   · rw [e] at code
     exact absurd (ok_why mem c s) code
   · rw [e]
@@ -658,7 +558,7 @@ theorem accepted_seq {c : Call} {s : St} {r : Result} (h : Accepted c s r) :
 /-- **No operation writes the cell's name.** -/
 theorem step_self {c : Call} {s : St} {r : Result} (h : step c s = some r) : r.st.self = s.self := by
   obtain ⟨a, mem, rfl⟩ := step_some h
-  rcases a.run_cases c s with ⟨e, _⟩ | ⟨y, e⟩
+  rcases a.run_cases refuse c s with ⟨e, _⟩ | ⟨y, e⟩
   · rw [e]
     each_arm mem <;> rfl
   · rw [e]; rfl
@@ -670,7 +570,7 @@ theorem step_terms {c : Call} {s : St} {r : Result} (h : step c s = some r) (ope
     r.st.asset = s.asset ∧ r.st.budget = s.budget ∧ r.st.grace = s.grace ∧
       r.st.payer = s.payer ∧ r.st.payee = s.payee ∧ r.st.controller = s.controller := by
   obtain ⟨a, mem, rfl⟩ := step_some h
-  rcases a.run_cases c s with ⟨e, all⟩ | ⟨y, e⟩
+  rcases a.run_cases refuse c s with ⟨e, all⟩ | ⟨y, e⟩
   · rw [e]
     each_arm mem
     case _ => exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
@@ -774,7 +674,7 @@ theorem step_conserves {c : Call} {s : St} {r : Result} (h : step c s = some r) 
     Inv r.st ∧ (escrowed r.st : Int) = escrowed s + net r := by
   obtain ⟨a, mem, rfl⟩ := step_some h
   have one : (1 : W) ≠ 0 := by decide
-  rcases a.run_cases c s with ⟨e, all⟩ | ⟨y, e⟩
+  rcases a.run_cases refuse c s with ⟨e, all⟩ | ⟨y, e⟩
   · rw [e]
     have next : ∀ x : W, x ≠ maxW → x + 1 ≠ 0 := by
       intro x hx e
@@ -1064,7 +964,7 @@ private def movedCalls : List Call :=
   some (⟨11, 12, 13, 14, 15, 16, 17⟩, 0, 400)
 #guard step (.of 11 0 0 0) vacantCell |>.isNone
 
-#assert_std_axioms mulFitsW_iff step_refused accepted_seq step_self step_terms accepted_authority
+#assert_std_axioms step_refused accepted_seq step_self step_terms accepted_authority
 #assert_std_axioms accepted_frozen accepted_held step_conserves accepted_voucher voucher_chain
 #assert_std_axioms pin_chained
 

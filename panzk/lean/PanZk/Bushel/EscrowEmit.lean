@@ -15,17 +15,17 @@ more, and their bodies with the stores of the cells they write bring the
 circuit to 1,194,914 rows, against about 15,700 for the tab step's twelve
 cells. The artifacts are not checked in at that size. -/
 
-open PanZk.Bushel PanZk.Bushel.Escrow PanZk.Zkvm.WordCompile
+open PanZk.Bushel PanZk.Bushel.Kit PanZk.Bushel.Escrow PanZk.Zkvm.WordCompile
 
 /-- The and-row count of the circuit of a program over the escrow's cells. -/
 def rowsOf (p : BushelProg) : Nat := (progCircuit sg (padProg .small p)).andRows.length
 
 /-- `panzk-escrow-emit sizes`: what each part of the class costs in rows. -/
 def sizes : IO Unit := do
-  IO.println s!"no arm (load, reject): {rowsOf (dispatch [])}"
+  IO.println s!"no arm (load, reject): {rowsOf (dispatch shape [])}"
   for a in parms do
-    IO.println s!"arm {a.tag} alone: {rowsOf (dispatch [a])} ({a.gs.length} guards)"
-  IO.println s!"every arm, guards only: {rowsOf (dispatch (parms.map fun a => { a with body := .skip }))}"
+    IO.println s!"arm {a.tag} alone: {rowsOf (dispatch shape [a])} ({a.gs.length} guards)"
+  IO.println s!"every arm, guards only: {rowsOf (dispatch shape (parms.map fun a => { a with body := .skip }))}"
   IO.println s!"every arm: {rowsOf escrowProg}"
 
 def main (args : List String) : IO Unit := do
