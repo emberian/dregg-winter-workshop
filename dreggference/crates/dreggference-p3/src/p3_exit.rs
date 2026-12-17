@@ -51,6 +51,9 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{fs, path::Path, time::Instant};
 
 const WORDS: usize = 1 << 14;
+/// Committed words of one share: the logical words, then a half no gate
+/// reads, which gives the screen before release its free blocks.
+const TABLE: usize = 1 << 15;
 #[cfg(not(exit_private))]
 const KECCAK_LANES: usize = 25;
 const STATE_STRIDE: usize = 32;
@@ -378,20 +381,34 @@ impl Circuit {
     }
 }
 
-// WHIR folds 6, then 3, and sends the last 6 variables: two trees. The
-// first fold group covers a 64-word block, which is the split the screen
-// before release needs (P3ExitGraph.lean, "Layout and the screen").
+// Two shares of `TABLE` words: 22 bit variables, 16 packed. WHIR folds 7,
+// then 3, and sends the last 6 variables: two trees, 27 queries on 17-bit
+// and 17 on 19-bit indices. The first fold group covers a 128-word block,
+// which is the split the screen before release needs (P3ExitGraph.lean,
+// "Layout and the screen before release").
 fn pcs<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(seed: [u8; 32]) -> Pcs<H> {
     let params = CommitmentParams {
         security_bits: 104,
         query_grinding: 0,
         log_inv_rate: 8,
-        first_folding: 6,
+        first_folding: 7,
         first_reduction: 2,
         folding: 3,
         commitment_ood: true,
     };
-    Pcs::new(21, &params, 1, salted::factory(seed)).unwrap()
+    Pcs::new(22, &params, 1, salted::factory(seed)).unwrap()
+}
+/// The logical shares the wiring reads: the first `WORDS` of each share.
+fn logical_shares(table: &[u64]) -> Vec<u64> {
+    [&table[..WORDS], &table[TABLE..TABLE + WORDS]].concat()
+}
+/// The opening's claim point from the wiring point (least significant
+/// coordinate first, share selector last): most significant first, with the
+/// committed word variable the wiring does not read at 0.
+fn claim_point(mut point: Vec<F>) -> Vec<F> {
+    point.reverse();
+    point.insert(1, ZERO);
+    point
 }
 fn claim(point: &[F], value: F) -> WeightedClaim<F> {
     WeightedClaim {
@@ -481,8 +498,8 @@ fn gate_rows(cs: &Circuit, logical: &[u64]) -> Vec<[u64; 3]> {
 }
 
 /// What the prover commits for one withdrawal: the gate rows, the gate
-/// masks, the two XOR shares of the logical table, and the seed of the
-/// commitment's leaf salts.
+/// masks, the two XOR shares of the committed table (`TABLE` words each, the
+/// logical words first), and the seed of the commitment's leaf salts.
 struct Committed {
     cs: Circuit,
     gates: Vec<[u64; 3]>,
@@ -522,12 +539,12 @@ fn committed(
             *x = rng.random();
         }
     }
-    words.resize_with(2 * WORDS, || rng.random());
+    words.resize_with(2 * TABLE, || rng.random());
     let masks: Vec<_> = (0..5 + 3 * ROUNDS)
         .map(|i| F::new(std::array::from_fn(|j| K::new(words[MASK_AT + 4 * i + j]))))
         .collect();
-    for i in 0..WORDS {
-        words[i] ^= words[i + WORDS];
+    for i in 0..TABLE {
+        words[i] ^= words[i + TABLE];
     }
     let salts = rng.random();
     Ok(Committed {
@@ -571,13 +588,13 @@ fn attempt(
     let gamma = tape.draw(&abc);
     let eta = tape.draw(&[]);
     let mut point = Vec::new();
-    let y = wire::prove_terms(cs.terms(&u, gamma, eta), &words, |msg| {
+    let y = wire::prove_terms(cs.terms(&u, gamma, eta), &logical_shares(&words), |msg| {
         let t = tape.draw(msg);
         point.push(t);
         t
     })?;
     point.rotate_left(1);
-    point.reverse();
+    let point = claim_point(point);
     let proof = pcs
         .open(data, &[claim(&point, y)], &[], &mut ch)
         .map_err(|e| format!("{e:?}"))?;
@@ -607,7 +624,7 @@ fn prove(
 }
 
 /// The S03 rank screen at ExitP's shape (`p3_native_hiding::EXIT`): one fold
-/// group of 6 below the high positions and three kernel vectors.
+/// group of 7 below the high positions and two kernel vectors.
 #[cfg(workshop_p3)]
 fn screen(
     plan: &Permutation,
@@ -618,7 +635,7 @@ fn screen(
     use crate::p3_native::p3_native_hiding as hiding;
     let recorder = p3_exit_wire::Recorder::default();
     let verified = verify(plan, public, packet, recorder.clone())?;
-    let (draws, words) = p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 3], 6)
+    let (draws, words) = p3_native_ring::extract(&recorder.recorded(), [27, 17], [7, 3], 6)
         .ok_or("unexpected opening transcript")?;
     let tape = hiding::exit_tape(verified.meta, &draws, &words).map_err(|e| format!("{e:?}"))?;
     let sides = |emit: &mut dyn FnMut(usize, usize, &[Term])| forms(cs, emit);
@@ -690,7 +707,7 @@ fn verify<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(
     if base + scale * constant != weight * y {
         return Err("wire terminal".into());
     }
-    point.reverse();
+    let point = claim_point(point);
     let (opening, remaining): (salted::Proof, _) =
         postcard::take_from_bytes(&packet[OUTER_BYTES..]).map_err(|_| "opening codec")?;
     if !remaining.is_empty() || postcard::to_allocvec(&opening).unwrap() != packet[OUTER_BYTES..] {
@@ -1040,7 +1057,7 @@ mod measured {
         let recorder = Recorder::default();
         let verified = verify(plan, &public, &packet, recorder.clone()).unwrap();
         let (draws, index) =
-            p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 3], 6).unwrap();
+            p3_native_ring::extract(&recorder.recorded(), [27, 17], [7, 3], 6).unwrap();
         let tape = hiding::exit_tape(verified.meta.clone(), &draws, &index).unwrap();
         let root: [u8; 32] = packet[..32].try_into().unwrap();
         let ctx = context(&public, plan);
@@ -1085,7 +1102,7 @@ mod measured {
         let recorder = Recorder::default();
         let verified = verify(&KECCAK, &public, &packet, recorder.clone()).unwrap();
         let (draws, index) =
-            p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 3], 6).unwrap();
+            p3_native_ring::extract(&recorder.recorded(), [27, 17], [7, 3], 6).unwrap();
         let tape = hiding::exit_tape(verified.meta, &draws, &index).unwrap();
         let ranks = hiding::high_ranks(&hiding::EXIT, used(&cs), &tape);
         let sides = |emit: &mut dyn FnMut(usize, usize, &[Term])| forms(&cs, emit);

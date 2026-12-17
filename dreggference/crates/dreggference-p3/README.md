@@ -190,9 +190,10 @@ What is established, and how:
 * **A screen on each S03 and ExitP packet.** `prove_s03` and `prove_exit` refuse
   to release a packet whose tape fails the rank conditions. The screen reads
   public data only. It is not linked to the Lean certificate. Natively it takes
-  0.43 s of a 4.6 s S03 proof. ExitP runs the same screen at its own shape: WHIR
-  folds 6 then 3, so the low side is one fold group over 64-word blocks, and
-  three kernel vectors cover its 7,488 wiring bits
+  0.43 s of a 4.6 s S03 proof. ExitP runs the same screen at its own shape: it
+  commits 2^15 words per share, the upper half read by no gate, and WHIR folds
+  7 then 3, so the low side is one fold group over 128-word blocks, the upper
+  half gives 128 free blocks, and two kernel vectors cover its 7,488 wiring bits
   ([P3ExitGraph.lean](../../lean/Dreggference/Evm/P3ExitGraph.lean), "Layout and
   the screen before release", has the counts).
 * **Fresh coins.** The wallet passes 32 bytes from WebCrypto on every attempt.
