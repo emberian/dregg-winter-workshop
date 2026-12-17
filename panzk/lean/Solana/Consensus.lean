@@ -2,6 +2,7 @@
 import Solana.Chain
 import Dsig.Curves.Ed25519
 import Dsig.Bls12381.Pairing
+import Dsig.Sidecar.Bls.Verify
 
 /-!
 # Which bank hash consensus finalizes, under each of Solana's regimes
@@ -46,9 +47,11 @@ The regimes:
 What each hypothesis stands for, and who discharges it:
 * `HonestSigners`, `Votor.HonestVotes` and the fault bounds: the consensus assumption (honest
   stake, unforgeable signatures). Nothing proves it; it is what a light client of any chain takes.
-* `blsVerify` is computed, not assumed: a receiver runs it, or (once the `sidecar` lane's BLS
-  pairing circuit exists) checks a proof of it, whose soundness theorem instantiates
-  `Dsig.Bls12381.blsVerify_of_statement`.
+* `blsVerify` is computed, not assumed: a receiver runs it (`alpenglow`), or checks proofs of the
+  two sidecar circuits (`alpenglowCircuit`: `Dsig.Sidecar.Bls.Accepts`), whose acceptance implies
+  it (`circuit_bls`, from `Dsig.Sidecar.Bls.accepts_sound`), so `alpenglowCircuit_safe` follows from
+  `alpenglow_safe`. That implication takes `Dsig.Bls12381.EndoG1`, `G1` membership by the
+  endomorphism test, proved from Mathlib in `DsigReal.Bls12381Group.endoG1`.
 * `opens` (the BlockId opening to the footer's bank hash) and `Votor.Binding`: the footer tree of
   `consensus/src/footer.rs`, not yet a Lean definition.
 * `votesFor` of the tower regime: the vote transaction's message decoded as a `TowerSync` naming
@@ -236,6 +239,64 @@ theorem alpenglow_safe {opens : Votor.Target → Prop} {transition : Schedule �
   intro e e' slot x y ⟨t, rt, st, ht⟩ ⟨t', rt', st', ht'⟩
   have := Votor.unique_received_given_honest rt rt' (st.trans st'.symm) canonical binding discipline
   rw [ht, ht', this]
+
+/-! ## Alpenglow with BLS checked by circuits -/
+
+/-- The Votor checks of `checks` with the BLS check made by proofs of the two sidecar circuits:
+an aggregate passes when the key circuit and the pairing circuit accept it, linked, on the vote's
+wire payload, the selected ranks' 48-byte keys and the 96-byte signature
+(`Dsig.Sidecar.Bls.Accepts`). The footer opening and the succession are `checks`'. -/
+noncomputable def circuitChecks (opens : Votor.Target → Prop)
+    (transition : Schedule → Schedule → Prop) : Votor.Checks := by
+  classical
+  exact { checks opens transition with
+    bls := fun v keys sig => decide (∃ msg, v.payload = some msg ∧
+      Dsig.Sidecar.Bls.Accepts msg (keys.map (PanZk.Passkey.beBytes 48)) (PanZk.Passkey.beBytes 96 sig)) }
+
+/-- Alpenglow as a receiver of circuit proofs runs it: `alpenglow` with `circuitChecks`. -/
+noncomputable def alpenglowCircuit (opens : Votor.Target → Prop)
+    (transition : Schedule → Schedule → Prop) : Regime where
+  Held := Schedule × List Schedule
+  Evidence := Votor.Certificate × Votor.Footer
+  Finalizes held e slot hash := ∃ t,
+    Votor.receive (circuitChecks opens transition) held.1 held.2 e.1 e.2 = some t ∧ t.slot = slot ∧
+      hash = PanZk.Passkey.beBytes 32 t.bank
+
+/-- An aggregate the circuits accept passes `blsVerify`. `hE` is `G1` membership by the
+endomorphism test, which the key circuit checks; `DsigReal.Bls12381Group.endoG1` proves it from
+Mathlib's group law (in the `dsig_real` project, which this one does not require). -/
+theorem circuit_bls (hE : Dsig.Bls12381.EndoG1) {opens : Votor.Target → Prop}
+    {transition : Schedule → Schedule → Prop} (v : Votor.Vote) (keys : List Nat) (sig : Nat)
+    (ok : (circuitChecks opens transition).bls v keys sig = true) :
+    (checks opens transition).bls v keys sig = true := by
+  simp only [circuitChecks, decide_eq_true_eq] at ok
+  obtain ⟨msg, hp, acc⟩ := ok
+  simp only [checks, hp, Option.map_some, Option.getD_some]
+  exact Dsig.Sidecar.Bls.accepts_sound hE acc
+
+/-- **What the circuits finalize, Alpenglow finalizes.** A certificate whose aggregates the BLS
+circuits accept, received against the held schedules, finalizes under `alpenglow` the bank hash
+it finalizes under `alpenglowCircuit`. -/
+theorem alpenglowCircuit_finalizes (hE : Dsig.Bls12381.EndoG1) {opens : Votor.Target → Prop}
+    {transition : Schedule → Schedule → Prop} {held : Schedule × List Schedule}
+    {e : Votor.Certificate × Votor.Footer} {slot : Nat} {hash : Bytes}
+    (fin : (alpenglowCircuit opens transition).Finalizes held e slot hash) :
+    (alpenglow opens transition).Finalizes held e slot hash := by
+  obtain ⟨t, rt, st, ht⟩ := fin
+  exact ⟨t, Votor.receive_mono (circuit_bls hE) rfl rfl rt, st, ht⟩
+
+/-- **Alpenglow with circuit-checked BLS is safe** under `alpenglow_safe`'s premises, which are
+stated of the BLS check `blsVerify` itself. -/
+theorem alpenglowCircuit_safe (hE : Dsig.Bls12381.EndoG1) {opens : Votor.Target → Prop}
+    {transition : Schedule → Schedule → Prop} {held : Schedule × List Schedule}
+    (canonical : Votor.Canonical (checks opens transition))
+    (binding : Votor.Binding (checks opens transition))
+    (discipline : ∀ b, Votor.Chain (checks opens transition) held.1 held.2 b →
+      ∃ bad : Voter → Bool, 5 * weight ((ranks b).filter bad) < weight (ranks b) ∧
+        Votor.HonestVotes (checks opens transition) b bad) :
+    (alpenglowCircuit opens transition).Safe held := fun e e' slot x y fx fy =>
+  alpenglow_safe canonical binding discipline e e' slot x y
+    (alpenglowCircuit_finalizes hE fx) (alpenglowCircuit_finalizes hE fy)
 
 /-! ## Stake and epochs -/
 
