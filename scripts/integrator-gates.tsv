@@ -74,7 +74,7 @@ pyret-g5b	dreggference-node	example:private_step	-	delivery::tests	light	-	-
 pyret-g5b	dreggference-sdk	example:private_purchase	-	tender::tests	light	-	-
 semvm	panzk-zkvm	test:sem_vm_state	-	-	light	-	--test-threads=1 --nocapture
 semvm-cert	panzk-zkvm	test:zkhol_library_theorem	-	-	heavy	-	--include-ignored --nocapture --test-threads=1
-semvm-trace	panzk-zkvm	test:transparent_child	-	-	light	-	--nocapture
+semvm-words	panzk-zkvm	test:transparent_child	-	-	light	-	--nocapture
 sp-cleanup	dsig-sheetpan	lib	-	transition::	light	-	-
 sp-cleanup	dsig-sheetpan	test:cycle	-	-	light	-	--nocapture
 sp-hiding	dsig-slab	lib	-	keccak::hidden_tests	light	-	-
@@ -94,7 +94,7 @@ sp-ssp1	panzk-zkvm	lib	-	word_ivc::tests spined::transition	light	DSIG_THREADS=4
 wibe	dreggference-sdk	test:mesh_release	-	role_and_two_seats_deliver_one_bounded_delegation vm_and_role_keys_agree_on_canonical_scopes	light	-	-
 wibe	dsig-dark-coord	lib	-	authmesh_gate	light	-	-
 pyret-g2	dreggference-sdk	test:personal_continuation	-	fill_evidence_on_local_osaka	heavy	-	--ignored --exact --nocapture
-hiding	dreggference-p3	lib	-	ordinary_tape_matches_the_ordinary_terms forms_are_the_lean_gates exit_forms_are_the_lean_gates	light	-	-
+hiding	dreggference-p3	lib	-	ordinary_tape_matches_the_ordinary_terms exit_tape_matches_the_ordinary_terms exit_kernel_matches_the_dummy_rounds forms_are_the_lean_gates exit_forms_are_the_lean_gates	light	-	-
 hiding	dreggference-p3	test:payment	-	transfer_then_recipient_exit	heavy	-	--nocapture
 hiding	dreggference-p3	lib	-	s03_packet_and_screen_report_at_a_fixed_seed	heavy	-	--nocapture
 keygate-authmesh	keygate-broker	test:tooth	-	tooth_edited_tokens_are_refused_and_narrowing_binds tooth_token_spend_cap_is_cumulative_across_attenuations tooth_provider_and_service_tables_are_disjoint tooth_unix_socket_protocol_end_to_end tooth_http_gateway_bearer_forward_and_sse git_land_reconciles_lost_replies_and_retries_only_with_the_original_cas tooth_uid_binding_and_seat_revocation	light	-	-
@@ -108,7 +108,6 @@ authmesh	dsig-calltree	test:tamper_matrix	-	t07_any	light	-	-
 authmesh	dsig-calltree	test:tamper_matrix	-	t14_	light	-	-
 authmesh	dsig-calltree	test:tamper_matrix	-	t15_	light	-	-
 mesh-reach	dreggference-node	test:fi_journey_relay	-	funded_purchase_settles_with_every_endpoint_behind_a_relay	light	-	--nocapture
-semvm-links	panzk-zkvm	test:transparent_child	-	emitted_run_regions_follow_the_trace	light	-	--exact --nocapture
 mesh-offers	dreggference-lease	bin:fi-roles	-	offer	light	-	-
 mesh-offers	dreggference-lease	bin:gateway	-	worker_routes_and_unavailable_fallback	light	-	-
 mesh-assoc	dreggference-node	bin:dreggfi-devnetd	-	fresh_pool_checks_all_five_frozen_pins_and_rejects_host_joinsplit layerless_spine_joinsplit_outputs_keep_pool5_parity failed_spine_joinsplit_commit_rolls_back discovery_v3_overlapping_spine_appends cross_layer_l1_nullifiers_are_refused e2e_wibe_deposit_onion_claim_joinsplit_sweep http_e2e_hardened_routes_fiat_onion_swap	light	-	-
@@ -177,9 +176,16 @@ mesh-assoc	path:dreggference/crates/dreggference-fiat	lib	-	linked_decisions_mat
 certcall-records	panzk-zkvm	test:witnessed_call_records	-	one_direction_opens_in_a_hiding_proof_and_verifies a_statement_for_other_records_or_another_secret_is_not_this_proofs	heavy	-	--nocapture
 zkinfer	dsig-hypergraph	test:clear_infer	-	measure_a_model_file	heavy	DSIG_CLEAR_INFER_BUNDLE=tests/measure/nano16.cbor	--ignored --nocapture
 hashco	panzk-zkvm	test:hash_cost	-	-	heavy	HASH_COST_DIR=/home/hbox/lanes/dww-integ/hash-cost DSIG_THREADS=16 RAYON_NUM_THREADS=16	--ignored --nocapture --test-threads=1
-sidecar	dsig-circle-p256	lib	-	roundtrip fft_matches low_degree eq_table mac_link gkr montgomery_fields qcr1 rfc6979	light	-	-
+sidecar	dsig-circle-p256	lib	-	roundtrip fft_matches low_degree eq_table mac_link gkr montgomery_fields qcr1 rfc6979 ed25519_sidecar	light	-	-
 sidecar	dsig-circle-p256	test:lean_concrete_security	-	deployed_params	light	-	-
 sidecar	dsig-circle-p256	test:measure	-	measure_circle_p256	heavy	-	--ignored --nocapture --test-threads=1
 sidecar	dsig-circle-p256	test:measure	-	ecfft_search	heavy	-	--ignored --nocapture --test-threads=1
+sidecar	dsig-circle-p256	test:measure	-	measure_ed25519_batch	heavy	ED25519_N=1,16,64,256	--ignored --nocapture --test-threads=1
 hashco	dsig-slab	lib	-	arx::	light	-	--nocapture
 intmul	dsig-slab	lib	-	intmul::tests::	light	-	-
+mesh-agent	dreggference-wire	lib	std,pq-sign	service_offer::	light	-	-
+mesh-agent	dreggference-sdk	lib	-	provider_market::	light	-	-
+mesh-agent	dreggference-node	lib	-	market_authority:: worker_discovery::full_pass paid_service::r1 paid_service::purchase	light	-	-
+mesh-agent	dreggference-sdk	example:service_network	-	grant	light	-	-
+certcall-receipt	panzk-zktls	test:witnessed_call_receipt	-	witnessed_call_receipt_verifies_and_its_records_reproduce_the_signed_commitments other_seat_pins_are_not_accepted	light	-	-
+certcall-receipt	panzk-zktls	test:witnessed_call_receipt	-	a_changed_response_record_byte_no_longer_matches_the_signed_commitment	light	-	-
