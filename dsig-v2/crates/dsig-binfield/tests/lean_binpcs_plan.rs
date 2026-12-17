@@ -7,10 +7,13 @@
 //! bits, proximity witnesses (`theta`, `m`, `D`) and query counts, and the same challenge-round count `k` (Lean's `Row.challengeRounds`
 //! against `BinPcsParams::challenge_rounds`).
 
+use dsig_binfield::pcs::uniform::{MIN_UNIFORM_ROWS_128, UniformPlan};
+use dsig_binfield::pcs_plan::hiding_rows::HIDING_ROWS;
 use dsig_binfield::pcs_plan::rows::BIN_PLANS;
 use dsig_binfield::{BinPcsParams, BinTarget};
 
 const LEAN: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/BinPcsShipped.lean");
+const LEAN_HIDING: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/HidingRows.lean");
 
 /// The lines of `/-- ... -/` docblocks immediately followed by `#guard_msgs in`.
 fn guard_msgs_lines(src: &str) -> Vec<&str> {
@@ -64,5 +67,20 @@ fn every_table_row_is_pinned_in_lean() {
     assert_eq!(lean.len(), rust.len(), "row count");
     for (l, r) in lean.iter().zip(&rust) {
         assert_eq!(*l, r);
+    }
+}
+
+/// The hiding rows (`HIDING_ROWS`) are Lean's (`Dsig.ConcreteSecurity.HidingRows`), line for line,
+/// and each is a plan `UniformPlan::from_params` accepts: canonical parameters (the accounting's
+/// witness and least query count for the shape) and a layout `validate` admits.
+#[test]
+fn every_hiding_row_is_pinned_in_lean_and_is_a_valid_plan() {
+    let lean = guard_msgs_lines(LEAN_HIDING);
+    let params: Vec<BinPcsParams> = HIDING_ROWS.iter().map(|row| BinPcsParams::from_row(row).unwrap()).collect();
+    assert!(!params.is_empty());
+    assert_eq!(lean.len(), params.len(), "row count");
+    for (l, p) in lean.iter().zip(&params) {
+        assert_eq!(*l, line(p));
+        UniformPlan::from_params(p.clone(), MIN_UNIFORM_ROWS_128).unwrap_or_else(|e| panic!("{l}: {e:?}"));
     }
 }

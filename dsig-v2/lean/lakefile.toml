@@ -80,3 +80,8 @@ root = "ArxEmit"
 [[lean_exe]]
 name = "sidecar-emit"
 root = "SidecarEmit"
+
+# The cost model of the proof system (Dsig.Cost): pinned rows re-sized, hiding plans by first fold.
+[[lean_exe]]
+name = "cost-model"
+root = "CostMain"
