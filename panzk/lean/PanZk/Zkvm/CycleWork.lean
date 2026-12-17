@@ -256,6 +256,25 @@ theorem hashed_lane (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : 
       exact ofBitVec_word _
     rw [e1, this, portHash, e2, List.map_take]
 
+/-! ## Rows a key enforces besides the work template's
+
+A key may enforce rows of the program through another template over the
+same work segment (`Dsig.Sheetpan.Blocks`, the uniform blocks of a program).
+`step_sound_with` and `join_sound_with` state the key's relation for the
+circuit with such rows `E` added, given that `E` holds on every lane;
+`step_sound` and `join_sound` are the case of no such rows. -/
+
+/-- `c` with the rows `E` added. -/
+def withRows (c : WordCircuit) (E : List WordAndRow) : WordCircuit := { c with andRows := c.andRows ++ E }
+
+theorem withRows_nil (c : WordCircuit) : withRows c [] = c := by
+  simp [withRows]
+
+theorem hashed_withRows {h : List Word → List Word} {c : WordCircuit} {p : Ports} {hs : List HashPort}
+    {w : Nat → Word} (H : Hashed h c p hs w) (E : List WordAndRow) (hE : ∀ q ∈ E, q.Sat w) :
+    Hashed h (withRows c E) p hs w :=
+  ⟨⟨fun r hr => (List.mem_append.1 hr).elim (H.1.1 r) (hE r), H.1.2⟩, H.2⟩
+
 /-! ## The Step key -/
 
 /-- **A Step key relates the child's frame to the statement as the lane
@@ -274,9 +293,16 @@ theorem hashed_lane (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : 
     seventeen output words) and `Program::repeated` check. `hW` is discharged by
     `StructuredWordCo`, `hL` by `StructuredLinkCo`, `hX` by the statement's
     binding of `dynamic_positions`, and `hP` by the Keccak coprocessor over
-    the tree segment, with `perm := keccakP12`. -/
-theorem step_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Ports)
+    the tree segment, with `perm := keccakP12`.
+
+    Besides them: `E` are rows the key enforces through another template
+    over the work segment, and `hE`, that they hold on every lane, is
+    discharged by that template's theorem
+    (`CycleBlocks.blocks_lanes` for uniform blocks). -/
+theorem step_sound_with (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Ports)
     (hs : List HashPort) (y : Layout) (seg : Nat → Seg) (x : Nat → UInt64)
+    (E : List WordAndRow)
+    (hE : ∀ l < y.copies, ∀ q ∈ E, q.Sat fun i => word (lane y.wordVars (seg 0) l i))
     (hmul : c.mulRows = []) (hk : 0 < y.copies) (hs0 : 0 < p.stateOut.length)
     (hlen : p.stateIn.length = p.stateOut.length)
     (hports : ∀ q ∈ hs, q.output.length ≤ 17)
@@ -284,7 +310,7 @@ theorem step_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : P
     (hL : (template.piece (reg c p hs false y).params).Linked seg)
     (hP : (template.piece (reg c p hs false y).params).Permuted perm seg)
     (hX : (template.piece (reg c p hs false y).params).Published seg x) :
-    Lanes.Step (portHash perm) ⟨c, p, hs, y.copies⟩ (stepDigest perm)
+    Lanes.Step (portHash perm) ⟨withRows c E, p, hs, y.copies⟩ (stepDigest perm)
       (pinFrame (seg 2) y.pinWord y.pos p.stateOut.length p.pub.length y.pad)
       (statementFrame x y.pos p.stateOut.length p.pub.length y.pad) ∧
     ∀ j < y.pad, x (y.pos + p.stateOut.length + p.pub.length + j) = 0 := by
@@ -295,8 +321,8 @@ theorem step_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : P
   let d : Nat → Hash := fun l => toHash (entering (reg c p hs false y) seg l)
   have hsr : (reg c p hs false y).s = p.stateOut.length := rfl
   have hown : (reg c p hs false y).own = p.pub.length := rfl
-  refine ⟨⟨w, d, ⟨fun l hl => hashed_lane perm c p hs false y seg hmul hports Mrows Mfixed Mhash l hl, ?_⟩,
-    ?_, ?_, ?_, ?_, ?_, ?_⟩, Mpad⟩
+  refine ⟨⟨w, d, ⟨fun l hl => hashed_withRows (hashed_lane perm c p hs false y seg hmul hports Mrows Mfixed Mhash l hl)
+      E (hE l hl), ?_⟩, ?_, ?_, ?_, ?_, ?_, ?_⟩, Mpad⟩
   · -- carried state
     intro l hl q hq
     obtain ⟨j, hj, e⟩ := List.mem_iff_getElem.1 hq
@@ -349,6 +375,24 @@ theorem step_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : P
     rw [show y.pos + p.stateOut.length + p.pub.length + y.pad = (reg c p hs false y).pinned from rfl, Mdig i i.isLt]
     rfl
 
+/-- `step_sound_with` for a key that enforces the program's rows through
+    the work template alone. Hypotheses as there. -/
+theorem step_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Ports)
+    (hs : List HashPort) (y : Layout) (seg : Nat → Seg) (x : Nat → UInt64)
+    (hmul : c.mulRows = []) (hk : 0 < y.copies) (hs0 : 0 < p.stateOut.length)
+    (hlen : p.stateIn.length = p.stateOut.length)
+    (hports : ∀ q ∈ hs, q.output.length ≤ 17)
+    (hW : (template.piece (reg c p hs false y).params).WordsHold ops seg)
+    (hL : (template.piece (reg c p hs false y).params).Linked seg)
+    (hP : (template.piece (reg c p hs false y).params).Permuted perm seg)
+    (hX : (template.piece (reg c p hs false y).params).Published seg x) :
+    Lanes.Step (portHash perm) ⟨c, p, hs, y.copies⟩ (stepDigest perm)
+      (pinFrame (seg 2) y.pinWord y.pos p.stateOut.length p.pub.length y.pad)
+      (statementFrame x y.pos p.stateOut.length p.pub.length y.pad) ∧
+    ∀ j < y.pad, x (y.pos + p.stateOut.length + p.pub.length + j) = 0 := by
+  have h := step_sound_with perm c p hs y seg x [] (fun _ _ _ hq => by cases hq) hmul hk hs0 hlen hports hW hL hP hX
+  rwa [withRows_nil] at h
+
 /-- **One copy: the `R`/`H` part of `CycleSound.Residual.step`.** With one
     copy, a table satisfying the Step template relates the child's pinned
     state to the statement by the registered relation (with hash ports) and
@@ -394,9 +438,12 @@ theorem ofHash_pin (w : Seg) (pw pos s own pad : Nat) :
     `Program::join_from_lean_wprg`/`Program::new`, `hk1` by `work::join`; `hW`
     by `StructuredWordCo`, `hL` by `StructuredLinkCo`, `hX` by the statement
     binding, `hP` by the Keccak coprocessor over the tree segment with
-    `perm := keccakP12`. -/
-theorem join_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Ports)
+    `perm := keccakP12`. `E` and `hE` are as in `step_sound_with`: rows the
+    key enforces through another template, holding on the lane. -/
+theorem join_sound_with (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Ports)
     (hs : List HashPort) (y : Layout) (seg : Nat → Seg) (x : Nat → UInt64)
+    (E : List WordAndRow)
+    (hE : ∀ q ∈ E, q.Sat fun i => word (lane y.wordVars (seg 0) 0 i))
     (hmul : c.mulRows = []) (hk1 : y.copies = 1) (hs0 : 0 < p.stateOut.length)
     (hlen : p.stateIn.length = 2 * p.stateOut.length)
     (hports : ∀ q ∈ hs, q.output.length ≤ 17)
@@ -409,7 +456,7 @@ theorem join_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : P
     let gL := pinFrame (seg 2) y.pinWord y.pos s own y.pad
     let gR := pinFrame (seg 3) y.pinWord y.pos s own y.pad
     let f := statementFrame x y.pos s own y.pad
-    Hashed.Relation (portHash perm) c p hs (gL.state ++ gR.state) f.pub f.state ∧
+    Hashed.Relation (portHash perm) (withRows c E) p hs (gL.state ++ gR.state) f.pub f.state ∧
     joinDigest perm gL.digest gR.digest f.pub f.state = f.digest ∧
     ∀ j < y.pad, x (y.pos + s + own + j) = 0 := by
   intro s own gL gR f
@@ -434,7 +481,7 @@ theorem join_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : P
     have := Mout j (by simpa [Work.Reg.s, reg] using hj)
     simp only [reg, hk0] at this
     exact congrArg word this
-  refine ⟨⟨w0, hashed_lane perm c p hs true y seg hmul hports Mrows Mfixed Mhash 0 (by omega), ?_,
+  refine ⟨⟨w0, hashed_withRows (hashed_lane perm c p hs true y seg hmul hports Mrows Mfixed Mhash 0 (by omega)) E hE, ?_,
     hpub.symm, hstate.symm⟩, ?_, Mpad⟩
   · -- both children's states
     apply List.ext_getElem (by simp [gL, gR, pinFrame, hlen, s]; omega)
@@ -467,6 +514,28 @@ theorem join_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : P
     have hc : (reg c p hs true y).copies = 0 + 1 := by simp [reg, hk1]
     rw [hc, Mdigest 0 (by simp [reg, hk1]), hdom, hmsg]
     rfl
+
+/-- `join_sound_with` for a key that enforces the program's rows through
+    the work template alone. Hypotheses as there. -/
+theorem join_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Ports)
+    (hs : List HashPort) (y : Layout) (seg : Nat → Seg) (x : Nat → UInt64)
+    (hmul : c.mulRows = []) (hk1 : y.copies = 1) (hs0 : 0 < p.stateOut.length)
+    (hlen : p.stateIn.length = 2 * p.stateOut.length)
+    (hports : ∀ q ∈ hs, q.output.length ≤ 17)
+    (hW : (template.piece (reg c p hs true y).params).WordsHold ops seg)
+    (hL : (template.piece (reg c p hs true y).params).Linked seg)
+    (hP : (template.piece (reg c p hs true y).params).Permuted perm seg)
+    (hX : (template.piece (reg c p hs true y).params).Published seg x) :
+    let s := p.stateOut.length
+    let own := p.pub.length
+    let gL := pinFrame (seg 2) y.pinWord y.pos s own y.pad
+    let gR := pinFrame (seg 3) y.pinWord y.pos s own y.pad
+    let f := statementFrame x y.pos s own y.pad
+    Hashed.Relation (portHash perm) c p hs (gL.state ++ gR.state) f.pub f.state ∧
+    joinDigest perm gL.digest gR.digest f.pub f.state = f.digest ∧
+    ∀ j < y.pad, x (y.pos + s + own + j) = 0 := by
+  have h := join_sound_with perm c p hs y seg x [] (fun _ hq => by cases hq) hmul hk1 hs0 hlen hports hW hL hP hX
+  rwa [withRows_nil] at h
 
 /-! ## The Base key -/
 
@@ -537,7 +606,7 @@ theorem base_sound (c : WordCircuit) (p : Ports) (tip : Bool) (start : List Word
       by omega, Bzero (pad + i) (by omega)]
     rfl
 
-#assert_std_axioms step_sound step_one join_sound base_sound
+#assert_std_axioms step_sound_with step_sound step_one join_sound_with join_sound base_sound
 
 /-! ## `Program::params` is `reg`'s `Reg.params`
 
