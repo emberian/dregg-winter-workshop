@@ -2189,7 +2189,7 @@ mod tests {
         let (statement, _, words) = super::super::sample_transfer().build_quarter_trace().unwrap();
         let public: [u8; 352] = statement.fields().concat().try_into().unwrap();
         let seeds: u16 = std::env::var("S03_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
-        let (mut released, mut proofs, mut rows_ms) = (0, Vec::new(), Vec::new());
+        let (mut released, mut proofs, mut rows_ms, mut screens) = (0, Vec::new(), Vec::new(), Vec::new());
         for seed in 0..seeds {
             let entropy: [u8; 32] = core::array::from_fn(|i| (seed >> (8 * (i % 2))) as u8 ^ 0x5a);
             let start = std::time::Instant::now();
@@ -2214,16 +2214,22 @@ mod tests {
                 .filter(|p| p.0.contains("make_rows") || p.0.contains("word responses"))
                 .map(|p| p.1)
                 .sum();
+            let screen: f64 = phases.iter().map(|p| p.1).sum();
             rows_ms.push(rows);
-            eprintln!("S03 seed {seed}: {ms:.0} ms, parts {}, correction rows {rows:.1} ms", report.parts);
+            screens.push(screen);
+            eprintln!(
+                "S03 seed {seed}: {ms:.0} ms, parts {}, screen {screen:.1} ms, correction rows {rows:.1} ms",
+                report.parts
+            );
         }
         let median = |v: &mut Vec<f64>| {
             v.sort_by(f64::total_cmp);
             v.get(v.len() / 2).copied().unwrap_or(0.0)
         };
         eprintln!(
-            "S03 over {seeds} seeds: released {released}, median proof {:.0} ms, median correction rows {:.1} ms",
+            "S03 over {seeds} seeds: released {released}, median proof {:.0} ms, median screen {:.1} ms, median correction rows {:.1} ms",
             median(&mut proofs),
+            median(&mut screens),
             median(&mut rows_ms)
         );
     }
