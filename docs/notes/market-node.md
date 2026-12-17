@@ -12,7 +12,7 @@ Follow a payment through the code.
 
 The [open-weight audit](#verify-a-private-open-weight-prefill) below is a separate offline capability. It has no Powercall, voucher or withdrawal. A completed native purchase retains the controller's response digest after acknowledgment. That digest cannot reconstruct the original proof bytes or establish that a later OWP1 archive came from the paid worker.
 
-The [compute pilot](compute-service.md) adds Python orchestration for discovery, transport and vault recovery. The [older service demo](market-launch.md) uses a Python approval and billing launcher. Neither is required to run the native path above.
+The [older service demo](market-launch.md) uses a Python approval and billing launcher. It is not required to run the native path above.
 
 The registered buyer and operator speak typed irpc over an authenticated iroh connection. A separate funding peer checks the local D12 host. The operator receives a private channel opening only after it signs the reservation and QUIC channel binding. It receives the prompt only after the funding check and buyer authorization succeed. A deployment can keep the operator and ledger directories on separate machines.
 
