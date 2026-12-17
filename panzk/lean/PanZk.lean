@@ -241,4 +241,5 @@ import PanZk.Bushel.ProtocolClassElab
 import PanZk.Bushel.Pool5CellBridge
 import PanZk.Bushel.Soonvar
 import PanZk.Bushel.Lair
+import PanZk.Bushel.Cell
 import PanZk.ZkLean.InductiveKernelCheck
