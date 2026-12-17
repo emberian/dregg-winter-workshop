@@ -178,7 +178,7 @@ impl Tape {
         l.terms.iter().map(|&(i, _)| self.wire_depth[i as usize]).max().unwrap_or(0)
     }
 
-    fn mul_w(&mut self, a: Lin, b: Lin) -> Lin {
+    pub(crate) fn mul_w(&mut self, a: Lin, b: Lin) -> Lin {
         let depth = self.lin_depth(&a).max(self.lin_depth(&b)) + 1;
         let dst = self.num_wires as u32;
         self.num_wires += 1;

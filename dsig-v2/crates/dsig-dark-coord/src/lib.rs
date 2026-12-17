@@ -23,6 +23,7 @@ pub mod lwe_estimator;
 pub mod pq_adaptor_sig;
 pub mod pq_ptlc;
 pub mod pq_vdf;
+pub mod prefix_market;
 mod proof;
 pub mod proof_workpool;
 pub mod rlwe_ipfe;

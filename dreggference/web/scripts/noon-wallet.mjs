@@ -79,8 +79,9 @@ async function spend({vault:address, router, assetId, salt, next, send, destinat
 }
 
 export async function runNoon({rpc,transact,rows,reopen,vault,sig,word}) {
-  const [issuer,alice,bob,relay,worker,stranger] = await rpc("eth_accounts");
-  const holders = [alice,worker,stranger];
+  const [issuer,alice,bob,relay,worker,stranger,aliasTwo,aliasOne] = await rpc("eth_accounts");
+  const denominations = process.env.NOON_DENOMINATIONS==="1";
+  const holders = denominations?[alice,aliasTwo,aliasOne]:[alice,worker,stranger];
   const amounts = [7n,2n,1n];
   const {verifier:router} = rows;
   const program = fileURLToPath(new URL("../../evm/test/NoonSeries.sol",import.meta.url));
@@ -181,7 +182,8 @@ export async function runNoon({rpc,transact,rows,reopen,vault,sig,word}) {
   const sendSplit = async name => {
     const accepted = record(name,await tx(relay,router,packets[name]));
     await refuse(relay,router,packets[name]);
-    record(name+"Publish",await tx(name==="first"?worker:stranger,vault,sig("commitRoot()")));
+    const publisher = denominations?relay:(name==="first"?worker:stranger);
+    record(name+"Publish",await tx(publisher,vault,sig("commitRoot()")));
     assert.equal(await bal(series,vault),10n);
     return accepted;
   };
@@ -353,13 +355,35 @@ export async function runNoon({rpc,transact,rows,reopen,vault,sig,word}) {
     await advance(due);
     for(const i of [2,1,0]) {
       await tx(holders[i],router,packets["exit"+i]);
-      await checkPaid(holders[i],series,redeem(amounts[i]),amounts[i]);
+      const r = await checkPaid(holders[i],series,redeem(amounts[i]),amounts[i]);
+      if (denominations) record("burn"+i,r);
     }
     await invariant(0n);
     const result = {mode,locked,firstGas,limits,capped,redemptionOrders:orders.length,lateExits:3};
     results.push(result);
     console.log(JSON.stringify(result));
   };
+  if(denominations) {
+    await restore(beforeSale);
+    record("protectedBuy",await tx(alice,series,protectedBuy));
+    assert.equal(await call(series,"requireDirect()"),1n);
+    const {routeDenominations} = await import("./noon-denominations.mjs");
+    const report = await routeDenominations({
+      scope:word(await call(vault,"poolScope()")),vault,router,series,due,salt,alice,
+      users,wallet,holders,named:[worker,stranger],prove,sendSplit,snapshot,restore,
+      costs,proofStats,packets,
+      exercise:async()=>{ await test("protected"); return results.at(-1); },
+      linked:async names=>{
+        const start = await snapshot();
+        for (const name of names) await tx(relay,router,packets[name]);
+        const balances = [Number(await bal(series,worker)),Number(await bal(series,stranger))];
+        await restore(start);
+        return balances;
+      }
+    });
+    console.log(JSON.stringify({noon:true,denominations:report}));
+    return;
+  }
   if(process.env.NOON_TOGETHER==="1") {
     await restore(beforeSale);
     record("protectedBuy",await tx(alice,series,protectedBuy));

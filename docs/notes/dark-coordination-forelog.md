@@ -54,3 +54,7 @@ Keep the [DCR/LPN dictionary](syndropil/hexagon.md) as an arithmetic lead. Our p
 ## The larger wager
 
 A computation can improve the future options available to independent holders by changing the realization of their existing obligations. The three checks are whether the improvement is constructive from each holder's view, whether it preserves the joint possibilities and disclosure rights, and whether the gain survives contact with the costs of keeping that promise alive. The proposed series is a test instrument. It is one possible outcome of compiling a promise, not an assumption about what all markets must look like.
+
+## After the meeting
+
+[Standing instructions, priced advances and private routing](../Coordination/README.md) connects the signed 64-slot native market to the new Lake proofs and the four noon wallet assignments. Run `scripts/check-market-sessions` and optionally `scripts/check-noon-delivery --denominations`. The ledger uses synthetic funded accounts, a local writer, trusted time and retained wallet material. The S03 wallet is separate and proof hiding remains unproven. The reserve calculation priced an advance without issuing it. The two metered collaborative runs each moved about 1.36 GB of socket payload for a roughly 337 KB receipt.
