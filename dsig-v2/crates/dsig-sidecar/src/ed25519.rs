@@ -64,6 +64,37 @@ pub fn public_bits(key: &[u8; 32], sig: &[u8; 64], k: &[u8; 32]) -> Vec<bool> {
     out
 }
 
+/// `L = 2^252 + 27742317777372353535851937790883648493`, little-endian 64-bit limbs.
+const ELL: [u64; 5] = [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0, 0x1000_0000_0000_0000, 0];
+
+/// The challenge `k = SHA-512(R || A || msg) mod L` (RFC 8032 section 5.1.7), 32 little-endian
+/// bytes: what the receiver of a standalone batch computes from each message.
+pub fn challenge(key: &[u8; 32], sig: &[u8; 64], msg: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha512};
+    let h = Sha512::new().chain_update(&sig[..32]).chain_update(key).chain_update(msg).finalize();
+    // Bit by bit from the most significant (the digest is a little-endian integer): r = 2 r + bit,
+    // then r - L when r >= L, so r < L < 2^253 throughout.
+    let mut r = [0u64; 5];
+    for t in (0..512).rev() {
+        let mut carry = u64::from((h[t / 8] >> (t % 8)) & 1);
+        for limb in r.iter_mut() {
+            let top = *limb >> 63;
+            *limb = (*limb << 1) | carry;
+            carry = top;
+        }
+        if (0..5).rev().find(|&i| r[i] != ELL[i]).is_none_or(|i| r[i] > ELL[i]) {
+            let mut borrow = 0u64;
+            for (x, &l) in r.iter_mut().zip(&ELL) {
+                let (d, b1) = x.overflowing_sub(l);
+                let (d, b2) = d.overflowing_sub(borrow);
+                *x = d;
+                borrow = u64::from(b1 | b2);
+            }
+        }
+    }
+    core::array::from_fn(|i| (r[i / 8] >> (8 * (i % 8))) as u8)
+}
+
 /// Verify a batch proof against the signatures: per signature the 32-byte key, the 64-byte
 /// signature `R || S` and the 32-byte little-endian challenge `k = SHA-512(R || A || msg) mod L`,
 /// which the verifier computes from the message (or reads from the binary-side hash circuit,
@@ -96,6 +127,14 @@ mod tests {
 
     fn hex32(h: &str) -> [u8; 32] {
         core::array::from_fn(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    fn hex64(h: &str) -> [u8; 64] {
+        core::array::from_fn(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    fn unhex(h: &str) -> Vec<u8> {
+        (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()).collect()
     }
 
     fn prove_three<S: Scalar<Base = Fp25519>>(profile: CircleP256Profile) {
@@ -140,6 +179,29 @@ mod tests {
         let mut bad = copies;
         bad[2][900] += <Fp25519 as PrimeField>::ONE;
         assert!(matches!(sc.prove::<S>(&bad, &mut rng), Err(SidecarError::Witness(_))));
+    }
+
+    /// `challenge` is the `k` the Lean witness generator (`Dsig.Curves.Spec.challenge`) wrote into
+    /// each vector's public bits: RFC 8032 test 1 (empty message), the mainnet signature and
+    /// `TEST SHA(abc)`.
+    #[test]
+    fn challenge_is_the_witness_k() {
+        let copies = parse_witnesses(VECTORS_WIT).unwrap();
+        let tv1_key = hex32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        let tv1_sig = hex64("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+        let main_key = hex32("aef8393c06d3b045a9071f237def201a60572a2bd620057ec5fad7aff9388d4a");
+        let main_msg = unhex("01000103aef8393c06d3b045a9071f237def201a60572a2bd620057ec5fad7aff9388d4a8e19d6490e8744874bdbb235b4238919213ad0a2e7558d5c4ab301896c7d3aa6000000000000000000000000000000000000000000000000000000000000000063bde822657e0fd826dff4800505298c6f451472aecd70e21cec1caaa870b16101020200010c02000000466a2c0100000000");
+        let main_sig = hex64("edf6eb48764f28246db961a22584d7519185c890f78964fb47df97c42980c1bb578e73a17cd98d2ce6bb5bc7240548c515b3281518901e6a4e8fcd6382cde104");
+        let abc_key = hex32("ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf");
+        let abc_msg = unhex("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+        let abc_sig = hex64("dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704");
+        let ks = [challenge(&tv1_key, &tv1_sig, &[]), challenge(&main_key, &main_sig, &main_msg), challenge(&abc_key, &abc_sig, &abc_msg)];
+        for (copy, k) in copies.iter().zip(&ks) {
+            // Copy slots drop the one: k's 256 bits are slots 513.. of the circuit, 512.. here.
+            let bits: Vec<bool> = copy[512..768].iter().map(|x| *x == <Fp25519 as PrimeField>::ONE).collect();
+            assert_eq!(bits, public_bits(&[0; 32], &[0; 64], k)[512..768]);
+        }
+        assert_ne!(ks[1], challenge(&main_key, &main_sig, &main_msg[1..]));
     }
 
     #[test]
