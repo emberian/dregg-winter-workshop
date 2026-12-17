@@ -81,9 +81,15 @@ of median savings come from the opening. Both schedules spend 35,304 B
 elsewhere. Compact20 expands the code domain to 2²³ base symbols and
 trades 4.4× proving time for a 35.4% smaller proof. The dynamic test
 reconstructs the ELF execution and checks its statement against the
-certificate. Even its SemVM component alone exceeds the Compact20 limit
+certificate. Even its SemVM component alone exceeded the Compact20 limit
 of 9,216 words for data and aligned masks (`TableSize`). The size win
-currently applies only to the lifted fixture here.
+applied only to the lifted fixture here.
+
+Since December 17 the policy is `SemHidingPolicy::Compact`, with rows at
+2¹⁹, 2²⁰ and 2²¹ bits (the 2²⁰ row is the Compact20 shape; the largest
+holds 21,504 words), and the default schedule opens a table of up to 2²¹
+bits at rate 1/64 instead of 1/8 ([what changed](../../panzk/docs/WORKLOADS.md#where-a-small-turns-proof-goes)).
+The sizes and times in this section predate both.
 
 ## Can a larger compact schedule fit the interpreter?
 

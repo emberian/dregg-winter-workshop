@@ -18,7 +18,9 @@
 //! by section and the opening's by item, and the median prove and decode-and-verify times over
 //! `SEM_COST_RUNS` runs (default 5). The traces named in the command print each phase's time.
 //! The byte counts are functions of the shape and the fixed seed; the test asserts only that every
-//! proof verifies and that the itemized bytes add up to the proof.
+//! proof verifies and that the itemized bytes add up to the proof. The peak resident set printed
+//! with a proof is the process's since that proof's first run began (what the allocator had
+//! already kept from earlier workloads is included).
 
 use dsig_binfield::pcs::OpenedCounts;
 use dsig_binfield::pcs::uniform::{MIN_UNIFORM_ROWS_128, UniformPlan};
@@ -43,6 +45,12 @@ fn peak_rss_mib() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
     Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
+}
+
+/// Start the peak resident set again from the current one (Linux; a no-op elsewhere), so the
+/// next [`peak_rss_mib`] is of the work since.
+fn reset_peak_rss() {
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
 }
 
 fn median(mut xs: Vec<f64>) -> f64 {
@@ -101,6 +109,7 @@ fn opening_report(book: &SemVmProgram, exec: &SemExecution, policy: &SemHidingPo
 fn proof_report(book: &SemVmProgram, exec: &SemExecution, policy: SemHidingPolicy<'_>, label: &str) {
     let options = SemProveOptions::with_fixed_seed_for_testing(policy, [0x5C; 32]);
     let stmt = &exec.statement;
+    reset_peak_rss();
     // One run to fault in the tables, then the timed ones.
     let proof = match book.prove(exec, &options) {
         Ok(proof) => proof,
