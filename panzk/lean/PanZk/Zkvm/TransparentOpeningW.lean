@@ -608,4 +608,323 @@ theorem tri_frob8Words (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) :
 
 #assert_std_axioms tri_frob8Words
 
+set_option maxHeartbeats 8000000 in
+/-- **A lane of the weight region** (`wProg`), from its carried words, its first term `ip0` a multiple
+of `8` below `320`, its term counter `b0 = ip0 mod 5` and the Frobenius tables at its codeword cell
+`p0`: `WLane`. -/
+theorem tri_wProg (E : Env) (rid : Nat) (fd : FdShape) (la : AdvLay) (ip0 b0 p0 : BitVec 64)
+    (hip : ip0.toNat % 8 = 0) (hip2 : ip0.toNat < 320) (hb0 : b0.toNat = ip0.toNat % 5)
+    (hfrob : FrobAt E.heap p0 la (extW (heapStream E.heap 0#64) fd.alpha)) :
+    Tri E (fun n _ => 14 + 5 * fd.wv ≤ n ∧ E.w 0 = ip0 ∧ E.w (2 + (5 * fd.wv + 10)) = b0 ∧
+      E.w (2 + (5 * fd.wv + 11)) = p0) (wProg rid fd la {}) (fun _ _ _ => WLane E rid fd la) := by
+  let W := heapStream E.heap 0#64
+  let α := extW W fd.alpha
+  let wv := fd.wv
+  unfold wProg
+  dsimp only
+  refine tri_bind E (tri_const E _ 1#64) fun one => ?_
+  refine tri_bind E (tri_const E _ 0#64) fun z => ?_
+  refine tri_bind E (tri_const E _ (BitVec.ofNat 64 rid)) fun selfId => ?_
+  let B : Nat → Nat → Prop := fun n _ => 14 + 5 * fd.wv ≤ n ∧ E.w 0 = ip0 ∧ E.w (2 + (5 * fd.wv + 10)) = b0 ∧
+    E.w (2 + (5 * fd.wv + 11)) = p0 ∧ one < n ∧ E.w one = 1#64 ∧ z < n ∧ E.w z = 0#64 ∧ selfId < n ∧
+    E.w selfId = BitVec.ofNat 64 rid ∧ 2 + (5 * fd.wv + 11) < one
+  have hB : Mono B := fun _ _ _ _ h _ ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11⟩ =>
+    ⟨by omega, h2, h3, h4, by omega, h6, by omega, h8, by omega, h10, h11⟩
+  refine tri_conseq E (P := B) ?_ (fun n e ⟨⟨⟨⟨h14, h0, hb, hp⟩, h1, hw1⟩, h2, hw2⟩, h3, hw3⟩ =>
+    ⟨by omega, h0, hb, hp, by omega, hw1, by omega, hw2, by omega, hw3, by omega⟩) fun _ _ _ h => h
+  have hone : ∀ n e, B n e → one < n ∧ E.w one = 1#64 := fun _ _ h => ⟨h.2.2.2.2.1, h.2.2.2.2.2.1⟩
+  refine tri_pure_bind E ?_
+  refine tri_pure_bind E ?_
+  -- the carried values
+  refine tri_bind E (tri_carryExts E B hB (List.range fd.wv) fun n e h t ht => by
+    have := List.mem_range.mp ht; have := h.1; omega) fun zf => ?_
+  let B1 : Nat → Nat → Prop := fun n e => B n e ∧ zf.length = fd.wv ∧ (∀ y ∈ zf, y < e) ∧
+    ∀ t < fd.wv, E.x (zf.getD t 0) = carriedExt E (5 * t)
+  have hB1 : Mono B1 := fun n e n' e' hn he ⟨h1, h2, h3, h4⟩ =>
+    ⟨hB n e n' e' hn he h1, h2, fun y hy => by have := h3 y hy; omega, h4⟩
+  refine tri_conseq E (P := B1) ?_ (fun n e ⟨h, hl, hy, hk⟩ => ⟨h, by simpa using hl, hy, fun t ht => by
+    rw [hk t (by simpa using ht), List.getElem_range]⟩) fun _ _ _ h => h
+  refine tri_bind E (tri_carryOff E B1 (5 * fd.wv) (List.range 5)) fun wfw => ?_
+  refine tri_bind E (tri_extFromWords E _ wfw) fun wf => ?_
+  refine tri_bind E (tri_carryOff E _ (5 * fd.wv + 5) (List.range 5)) fun accw => ?_
+  refine tri_bind E (tri_extFromWords E _ accw) fun acc0 => ?_
+  let B2 : Nat → Nat → Prop := fun n e => B1 n e ∧ wf < e ∧ acc0 < e ∧ E.x wf = carriedExt E (5 * fd.wv) ∧
+    E.x acc0 = carriedExt E (5 * fd.wv + 5)
+  have hB2 : Mono B2 := fun n e n' e' hn he ⟨h1, h2, h3, h4⟩ =>
+    ⟨hB1 n e n' e' hn he h1, by omega, by omega, h4⟩
+  refine tri_conseq E (P := B2) ?_ (fun n e ⟨⟨⟨⟨hB1', hwfw⟩, he1, hwf⟩, haccw⟩, he2, hacc⟩ => ?_) fun _ _ _ h => h
+  rotate_left
+  · have h14 := hB1'.1.1
+    have hw : ∀ o, o + 5 ≤ 5 * fd.wv + 10 → ∀ i ∈ (List.range 5).map (fun k => 2 + (o + k)), i < n := fun o ho i hi => by
+      simp only [List.mem_map, List.mem_range] at hi
+      obtain ⟨k, hk, rfl⟩ := hi; omega
+    refine ⟨hB1 n wf n e (Nat.le_refl _) (by omega) hB1', by omega, by omega, ?_, ?_⟩
+    · rw [hwf (by rw [hwfw]; exact hw _ (by omega)), hwfw, List.map_map]; rfl
+    · rw [hacc (by rw [haccw]; exact hw _ (by omega)), haccw, List.map_map]; rfl
+  refine tri_pure_bind E ?_
+  refine tri_pure_bind E ?_
+  -- the coins
+  refine tri_bind E (PanZk.Zkvm.TransparentOpeningFe.tri_streamExts E B2 hB2 one fd.rp
+    (fun n e h => hone n e h.1.1) (List.range fd.wv)) fun rp => ?_
+  let B3 : Nat → Nat → Prop := fun n e => B2 n e ∧ rp.length = fd.wv ∧ (∀ y ∈ rp, y < e) ∧
+    ∀ t < fd.wv, E.x (rp.getD t 0) = extW W (fd.rp t)
+  have hB3 : Mono B3 := fun n e n' e' hn he ⟨h1, h2, h3, h4⟩ =>
+    ⟨hB2 n e n' e' hn he h1, h2, fun y hy => by have := h3 y hy; omega, h4⟩
+  refine tri_conseq E (P := B3) ?_ (fun n e ⟨h, hl, hy, hk⟩ => ⟨h, by simpa using hl, hy, fun t ht => by
+    rw [hk t (by simpa using ht), List.getElem_range]⟩) fun _ _ _ h => h
+  -- the table cells
+  refine tri_bind E (tri_const E _ 63#64) fun m63 => ?_
+  refine tri_bind E (PanZk.Zkvm.TransparentOpeningFe.tri_and E _ 0 m63) fun a => ?_
+  let B4 : Nat → Nat → Prop := fun n e => B3 n e ∧ a < n ∧ (E.w a).toNat = ip0.toNat % 64
+  have hB4 : Mono B4 := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hB3 n e n' e' hn he h1, by omega, h3⟩
+  refine tri_conseq E (P := B4) ?_ (fun n e ⟨⟨hB3', hm, hmw⟩, hn, hw⟩ => ⟨hB3 m63 e n e (by omega) (Nat.le_refl _) hB3', by omega, by
+      have h14 := hB3'.1.1.1.1
+      rw [hw (by omega) (by omega), hmw, toNat_and63, hB3'.1.1.1.2.1]⟩) fun _ _ _ h => h
+  refine tri_bind E (tri_conseq E (tri_addC E B4 hB4 _ la.sTab) (fun n e h => ⟨h, by have := h.1.1.1.1.1; omega⟩)
+    fun _ _ _ h => h) fun sb => ?_
+  refine tri_bind E (tri_conseq E (tri_idx3v E _ (fun n e n' e' hn he ⟨h1, h2, h3⟩ =>
+      (⟨hB4 n e n' e' hn he h1, by omega, h3⟩ : B4 n' e' ∧ sb < n' ∧ _)) sb a)
+    (fun n e h => ⟨h, h.2.1, h.1.2.1⟩) fun _ _ _ h => h) fun sa => ?_
+  let B5 : Nat → Nat → Prop := fun n e => B4 n e ∧ sa < n ∧
+    E.w sa = p0 + BitVec.ofNat 64 la.sTab + BitVec.ofNat 64 (3 * (ip0.toNat % 64))
+  have hB5 : Mono B5 := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hB4 n e n' e' hn he h1, by omega, h3⟩
+  refine tri_conseq E (P := B5) ?_ (fun n e ⟨⟨hB4', hsb, hsbw⟩, hsa, hsaw⟩ => ⟨hB4', hsa, by
+    rw [hsaw, hsbw, hB4'.2.2, hB4'.1.1.1.1.2.2.2.1]⟩) fun _ _ _ h => h
+  refine tri_bind E (tri_conseq E (tri_addC E B5 hB5 _ la.tTab) (fun n e h => ⟨h, by have := h.1.1.1.1.1.1; omega⟩)
+    fun _ _ _ h => h) fun tb => ?_
+  refine tri_bind E (tri_conseq E (tri_idx3v E _ (fun n e n' e' hn he ⟨h1, h2, h3⟩ =>
+      (⟨hB5 n e n' e' hn he h1, by omega, h3⟩ : B5 n' e' ∧ tb < n' ∧ _)) tb _)
+    (fun n e h => ⟨h, h.2.1, by have := h.1.1.1.1.1.1.1; omega⟩) fun _ _ _ h => h) fun ta => ?_
+  let B6 : Nat → Nat → Prop := fun n e => B5 n e ∧ ta < n ∧
+    E.w ta = p0 + BitVec.ofNat 64 la.tTab + BitVec.ofNat 64 (3 * (ip0.toNat % 5))
+  have hB6 : Mono B6 := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hB5 n e n' e' hn he h1, by omega, h3⟩
+  refine tri_conseq E (P := B6) ?_ (fun n e ⟨⟨hB5', htb, htbw⟩, hta, htaw⟩ => ⟨hB5', hta, by
+    have hB0 := hB5'.1.1.1.1.1
+    rw [htaw, htbw, hB0.2.2.1, hB0.2.2.2.1, hb0]⟩) fun _ _ _ h => h
+  -- the table values the eight terms read
+  have hsT : ∀ k < 8, advVal E.heap (p0 + BitVec.ofNat 64 la.sTab + BitVec.ofNat 64 (3 * (ip0.toNat % 64)) +
+      BitVec.ofNat 64 (3 * k)) = sT α ((ip0.toNat + k) % 64) := fun k hk => by
+    rw [BitVec.add_assoc (p0 + _), BitVec.ofNat_add_ofNat, ← Nat.mul_add, hfrob.1 _ (by omega)]
+    congr 1; omega
+  have htT : ∀ k < 8, advVal E.heap (p0 + BitVec.ofNat 64 la.tTab + BitVec.ofNat 64 (3 * (ip0.toNat % 5)) +
+      BitVec.ofNat 64 (3 * k)) = tT α ((ip0.toNat + k) % 5) := fun k hk => by
+    rw [BitVec.add_assoc (p0 + _), BitVec.ofNat_add_ofNat, ← Nat.mul_add, hfrob.2 _ (by omega)]
+    congr 1; omega
+  -- the eight terms
+  let rpf : Nat → BinExt320 := fun t => extW W (fd.rp t)
+  let zff : Nat → BinExt320 := fun t => carriedExt E (5 * t)
+  let K : Nat → Nat → Nat → Nat → Prop := fun k acc n e => B6 n e ∧ acc < e ∧
+    E.x acc = wSum α fd.wv rpf zff (carriedExt E (5 * fd.wv)) (carriedExt E (5 * fd.wv + 5)) ip0.toNat k
+  have hK : ∀ k acc, Mono (K k acc) := fun k acc n e n' e' hn he ⟨h1, h2, h3⟩ =>
+    ⟨hB6 n e n' e' hn he h1, by omega, h3⟩
+  refine tri_bind E (tri_conseq E (tri_forIn E (List.range 8) _ K ?_ acc0)
+    (fun n e h => ⟨h, h.1.1.1.1.2.2.1, h.1.1.1.1.2.2.2.2⟩) fun _ _ _ h => h) fun acc => ?_
+  · intro k hk acc
+    simp only [List.length_range] at hk
+    simp only [List.getElem_range]
+    have hKk := hK k acc
+    refine tri_bind E (tri_conseq E (tri_addC E _ hKk sa (3 * k)) (fun n e h => ⟨h, h.1.1.2.1⟩)
+      fun _ _ _ h => h) fun sc => ?_
+    refine tri_bind E (tri_conseq E (TransparentOpeningField.tri_readVal1 E _ (fun n e n' e' hn he ⟨h1, h2, h3⟩ =>
+        (⟨hKk n e n' e' hn he h1, by omega, h3⟩ : K k acc n' e' ∧ sc < n' ∧ _)) one sc
+        (fun n e h => hone n e h.1.1.1.1.1.1.1.1)) (fun n e h => ⟨h, h.2.1⟩) fun _ _ _ h => h) fun sv => ?_
+    let K1 : Nat → Nat → Prop := fun n e => K k acc n e ∧ sv < e ∧ E.x sv = sT α ((ip0.toNat + k) % 64)
+    have hK1 : Mono K1 := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hKk n e n' e' hn he h1, by omega, h3⟩
+    refine tri_conseq E (P := K1) ?_ (fun n e ⟨⟨hK', hsc, hscw⟩, hsv, hsvx⟩ => ⟨hK', hsv, by
+      rw [hsvx, hscw, hK'.1.1.2.2, hsT k hk]⟩) fun _ _ _ h => h
+    refine tri_bind E (tri_conseq E (tri_addC E _ hK1 ta (3 * k)) (fun n e h => ⟨h, h.1.1.2.1⟩)
+      fun _ _ _ h => h) fun tc => ?_
+    refine tri_bind E (tri_conseq E (TransparentOpeningField.tri_readVal1 E _ (fun n e n' e' hn he ⟨h1, h2, h3⟩ =>
+        (⟨hK1 n e n' e' hn he h1, by omega, h3⟩ : K1 n' e' ∧ tc < n' ∧ _)) one tc
+        (fun n e h => hone n e h.1.1.1.1.1.1.1.1.1)) (fun n e h => ⟨h, h.2.1⟩) fun _ _ _ h => h) fun tv => ?_
+    let K2 : Nat → Nat → Prop := fun n e => K1 n e ∧ tv < e ∧ E.x tv = tT α ((ip0.toNat + k) % 5)
+    have hK2 : Mono K2 := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hK1 n e n' e' hn he h1, by omega, h3⟩
+    refine tri_conseq E (P := K2) ?_ (fun n e ⟨⟨hK1', htc, htcw⟩, htv, htvx⟩ => ⟨hK1', htv, by
+      rw [htvx, htcw, hK1'.1.1.2.2, htT k hk]⟩) fun _ _ _ h => h
+    have hB2of : ∀ n e, K2 n e → B2 n e := fun n e h => h.1.1.1.1.1.1.1
+    refine tri_bind E (tri_extLinC E K2 0 [(wf, k, 1)]) fun p => ?_
+    let J : Nat → Nat → Nat → Nat → Prop := fun t p n e => K2 n e ∧ p < e ∧
+      E.x p = wP t rpf zff k (carriedExt E (5 * fd.wv))
+    have hJ : ∀ t p, Mono (J t p) := fun t p n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hK2 n e n' e' hn he h1, by omega, h3⟩
+    refine tri_bind E (tri_conseq E (tri_forIn E (List.range fd.wv) _ J ?_ p)
+      (fun n e ⟨hK2', he, hp⟩ => ⟨hK2 n p n e (Nat.le_refl _) (by omega) hK2', by omega, by
+        rw [hp fun t ht => by rw [List.mem_singleton.mp ht]; exact (hB2of n p hK2').2.1, linVal_frob1,
+          (hB2of n p hK2').2.2.2.1, ← PanZk.Zkvm.BinExtRecursion.frob_eq_npow]
+        rfl⟩) fun _ _ _ h => h) fun pr => ?_
+    · intro t ht pr
+      simp only [List.length_range] at ht
+      simp only [List.getElem_range]
+      refine tri_bind E (tri_extLinC E _ 1 _) fun f => ?_
+      refine tri_bind E (tri_extMul E _ pr f) fun pr' => ?_
+      refine tri_ret E _ fun n e ⟨⟨⟨hK2', hpr, hprx⟩, he1, hf⟩, he2, hpr'⟩ => ⟨_, rfl, ?_⟩
+      have hB3' := hK2'.1.1.1.1.1.1
+      have hrp : rp.getD t 0 < f := hB3'.2.2.1 _ (getD_mem (by rw [hB3'.2.1]; exact ht))
+      have hzf : zf.getD t 0 < f := hB3'.1.1.2.2.1 _ (getD_mem (by rw [hB3'.1.1.2.1]; exact ht))
+      refine ⟨hK2 n f n e (Nat.le_refl _) (by omega) hK2', by omega, ?_⟩
+      rw [hpr' (by omega) (by omega), hprx, hf (fun t' ht' => by
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at ht'
+          rcases ht' with rfl | rfl
+          · exact hrp
+          · exact hzf),
+        wP_succ]
+      show CommRingOps.mul _ (CommRingOps.add (CommRingOps.add CommRingOps.one
+        (CommRingOps.mul CommRingOps.one (frob 0 (E.x (rp.getD t 0)))))
+        (CommRingOps.mul CommRingOps.one (frob k (E.x (zf.getD t 0))))) = _
+      rw [LawfulCommRing.one_mul, LawfulCommRing.one_mul, hB3'.2.2.2 t ht, hB3'.1.1.2.2.2 t ht]
+      rfl
+    simp only [List.length_range]
+    refine tri_bind E (tri_extMul E _ sv tv) fun st => ?_
+    refine tri_bind E (tri_extMul E _ st pr) fun term => ?_
+    refine tri_bind E (tri_extAdd E _ acc term) fun acc' => ?_
+    refine tri_ret E _ fun n e ⟨⟨⟨⟨hK2', hpr, hprx⟩, he1, hst⟩, he2, hterm⟩, he3, hacc'⟩ => ⟨_, rfl, ?_⟩
+    obtain ⟨⟨hK', hsv, hsvx⟩, htv, htvx⟩ := hK2'
+    refine ⟨hB6 n st n e (Nat.le_refl _) (by omega) hK'.1, by omega, ?_⟩
+    rw [hacc' (by have := hK'.2.1; omega) (by omega), hterm (by omega) (by omega), hst (by omega) (by omega),
+      hK'.2.2, hsvx, htvx, hprx, wSum_succ]
+    rfl
+  -- the next lane's arguments
+  simp only [List.length_range]
+  let D0 : Nat → Nat → Prop := K 8 acc
+  have hD0 : Mono D0 := hK 8 acc
+  have hBof : ∀ n e, D0 n e → B n e := fun n e h => h.1.1.1.1.1.1.1
+  refine tri_bind E (tri_addK E D0 0 _) fun ipn => ?_
+  let D1 : Nat → Nat → Prop := fun n e => D0 n e ∧ ipn < n ∧ E.w ipn = E.w 0 + BitVec.ofNat 64 8
+  have hD1 : Mono D1 := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hD0 n e n' e' hn he h1, by omega, h3⟩
+  refine tri_conseq E (P := D1) ?_ (fun n e ⟨⟨b, hDb, hb⟩, hn, hw⟩ =>
+    ⟨hD0 b e n e (by omega) (Nat.le_refl _) hDb, by omega, hw (by have := (hBof b e hDb).1; omega)⟩)
+    fun _ _ _ h => h
+  refine tri_bind E (tri_const E _ 320#64) fun c320 => ?_
+  refine tri_bind E (PanZk.Zkvm.TransparentOpeningFe.tri_ltu E _ ipn c320) fun more => ?_
+  let D2 : Nat → Nat → Prop := fun n e => D1 n e ∧ more < n ∧
+    E.w more = maskOf (decide ((E.w 0 + BitVec.ofNat 64 8).toNat < 320))
+  have hD2 : Mono D2 := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hD1 n e n' e' hn he h1, by omega, h3⟩
+  refine tri_conseq E (P := D2) ?_ (fun n e ⟨⟨hD1', hc, hcw⟩, hn, hw⟩ =>
+    ⟨hD1 more e n e (by omega) (Nat.le_refl _) (hD1 c320 e more e (by omega) (Nat.le_refl _) hD1'), by omega, by
+      rw [hw (by have := hD1'.2.1; omega) (by omega), hD1'.2.2, hcw]; rfl⟩) fun _ _ _ h => h
+  refine tri_bind E (PanZk.Zkvm.TransparentOpeningFe.tri_not E D2 more) fun fin => ?_
+  let D3 : Nat → Nat → Prop := fun n e => D2 n e ∧ fin < n ∧ E.w fin = ~~~E.w more
+  have hD3 : Mono D3 := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hD2 n e n' e' hn he h1, by omega, h3⟩
+  refine tri_conseq E (P := D3) ?_ (fun n e ⟨hD2', hn, hw⟩ =>
+    ⟨hD2 fin e n e (by omega) (Nat.le_refl _) hD2', by omega, hw hD2'.2.1⟩) fun _ _ _ h => h
+  refine tri_bind E (tri_addK E D3 _ _) fun b4 => ?_
+  refine tri_bind E (tri_const E _ 5#64) fun c5 => ?_
+  refine tri_bind E (PanZk.Zkvm.TransparentOpeningFe.tri_ltu E _ b4 c5) fun lt5 => ?_
+  refine tri_bind E (tri_sub E _ b4 c5) fun b5 => ?_
+  refine tri_bind E (tri_mux E _ lt5 b4 b5) fun bn => ?_
+  let D4 : Nat → Nat → Prop := fun n e => D3 n e ∧ bn < n ∧ E.w bn = bNext b0
+  have hD4 : Mono D4 := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hD3 n e n' e' hn he h1, by omega, h3⟩
+  refine tri_conseq E (P := D4) ?_ (fun n e ⟨⟨⟨⟨⟨⟨b, hDb, hb⟩, hn4, hw4⟩, hc5, hw5⟩, hnl, hwl⟩, hn5, hw5'⟩, hn, hw⟩ => ?_)
+    fun _ _ _ h => h
+  rotate_left
+  · have hB' := hBof b e hDb.1.1.1
+    have h4 : E.w b4 = b0 + 3#64 := by
+      rw [hw4 (by omega), hB'.2.2.1]; rfl
+    refine ⟨hD3 b e n e (by omega) (Nat.le_refl _) hDb, by omega, ?_⟩
+    rw [hw (by omega) (by omega) (by omega), hwl (by omega) (by omega), hw5' (by omega) (by omega), hw5, h4,
+      PanZk.Zkvm.TransparentReplay.maskOf_bit]
+    unfold bNext
+    by_cases hlt : (b0 + 3#64).toNat < 5
+    · simp [hlt]
+    · simp [hlt]
+  -- the carried values raised to the `2^8`
+  refine tri_bind E (tri_frob8Words E D4 hD4 zf fun n e h x hx => h.1.1.1.1.1.1.1.1.1.1.2.2.1 x hx) fun zfn => ?_
+  let D5 : Nat → Nat → Prop := fun n e => D4 n e ∧ (∀ y ∈ zfn.flatten, y < n) ∧
+    zfn.map (fun w => w.map E.w) = zf.map fun x => limbs (frob 8 (E.x x))
+  have hD5 : Mono D5 := fun n e n' e' hn he ⟨h1, h2, h3⟩ =>
+    ⟨hD4 n e n' e' hn he h1, fun y hy => by have := h2 y hy; omega, h3⟩
+  refine tri_bind E (tri_extLinC E D5 0 [(wf, wPer, 1)]) fun wfn => ?_
+  refine tri_bind E (tri_conseq E (tri_extToWords E _ wfn) (fun _ _ h => h)
+    (Q' := fun w n e => D5 n e ∧ (∀ y ∈ w, y < n) ∧ w.map E.w = limbs (frob 8 (carriedExt E (5 * fd.wv))))
+    fun w n e ⟨a, ⟨hDa, he, hy⟩, hw, hn, hlim⟩ => ?_) fun wfnw => ?_
+  · have hB2' := hDa.1.1.1.1.1.1.1.1.1.1
+    have hval := hy fun t ht => by rw [List.mem_singleton.mp ht]; exact hB2'.2.1
+    refine ⟨hD5 a wfn n e (by omega) (by omega) hDa, fun y' hy' => by rw [hw] at hy'; simp at hy'; omega, ?_⟩
+    rw [hw, PanZk.Zkvm.TransparentOpeningFe.map_limbs E a _ (hlim (by omega)), hval, linVal_frob1, hB2'.2.2.2.1,
+      PanZk.Zkvm.BinExtRecursion.frob_eq_npow]
+    rfl
+  refine tri_bind E (tri_extToWords E _ acc) fun accnw => ?_
+  let D6 : Nat → Nat → Prop := fun n e => D5 n e ∧ (∀ y ∈ wfnw, y < n) ∧
+    wfnw.map E.w = limbs (frob 8 (carriedExt E (5 * fd.wv))) ∧ (∀ y ∈ accnw, y < n) ∧
+    accnw.map E.w = limbs (wV E fd)
+  have hD6 : Mono D6 := fun n e n' e' hn he ⟨h1, h2, h3, h4, h5⟩ =>
+    ⟨hD5 n e n' e' hn he h1, fun y hy => by have := h2 y hy; omega, h3, fun y hy => by have := h4 y hy; omega, h5⟩
+  refine tri_conseq E (P := D6) ?_ (fun n e ⟨a, ⟨hDa, hw1, hw2⟩, hacw, hn, hlim⟩ => ?_) fun _ _ _ h => h
+  rotate_left
+  · have hK8 := hDa.1.1.1.1.1
+    refine ⟨hD5 a e n e (by omega) (Nat.le_refl _) hDa, fun y hy => by have := hw1 y hy; omega, hw2,
+      fun y hy => by rw [hacw] at hy; simp at hy; omega, ?_⟩
+    rw [hacw, PanZk.Zkvm.TransparentOpeningFe.map_limbs E a _ (hlim (by have := hK8.2.1; omega)), hK8.2.2]
+    unfold wV
+    rw [(hBof _ _ hK8).2.1]
+  -- the last lane's check
+  have hD6B : ∀ n e, D6 n e → B n e := fun n e h => hBof n e h.1.1.1.1.1.1
+  refine tri_bind E (tri_conseq E (tri_addC E D6 hD6 _ la.w) (fun n e h => ⟨h, by
+    have := (hD6B _ _ h).1; omega⟩) fun _ _ _ h => h) fun wb => ?_
+  refine tri_bind E (tri_conseq E (tri_idx3v E _ (fun n e n' e' hn he ⟨h1, h2, h3⟩ =>
+      (⟨hD6 n e n' e' hn he h1, by omega, h3⟩ : D6 n' e' ∧ wb < n' ∧ _)) wb 1)
+    (fun n e h => ⟨h, h.2.1, by have := (hD6B _ _ h.1).1; omega⟩) fun _ _ _ h => h) fun wa => ?_
+  let D7 : Nat → Nat → Prop := fun n e => D6 n e ∧ wa < n ∧
+    E.w wa = p0 + BitVec.ofNat 64 la.w + BitVec.ofNat 64 (3 * (E.w 1).toNat)
+  have hD7 : Mono D7 := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hD6 n e n' e' hn he h1, by omega, h3⟩
+  refine tri_conseq E (P := D7) ?_ (fun n e ⟨⟨hD6', hwb, hwbw⟩, hwa, hwaw⟩ => ⟨hD6', hwa, by
+    rw [hwaw, hwbw, (hD6B _ _ hD6').2.2.2.1]⟩) fun _ _ _ h => h
+  refine tri_bind E (tri_conseq E (PanZk.Zkvm.TransparentOpeningFe.tri_valBadC E D7 hD7 fin wa acc)
+    (fun n e h => ⟨h, h.1.1.1.1.2.1, h.2.1, h.1.1.1.1.1.1.1.2.1⟩) fun _ _ _ h => h) fun bad0 => ?_
+  refine tri_bind E (PanZk.Zkvm.TransparentOpeningFe.tri_and E _ bad0 fin) fun bad => ?_
+  refine tri_bind E (tri_trapIf E _ bad) fun _ => ?_
+  let Fin : Prop := ¬ (E.w 0 + BitVec.ofNat 64 8).toNat < 320 → advVal E.heap (E.w (2 + (5 * fd.wv + 11)) +
+    BitVec.ofNat 64 la.w + BitVec.ofNat 64 (3 * (E.w 1).toNat)) = wV E fd
+  let G : Nat → Nat → Prop := fun n e => D6 n e ∧ Fin
+  have hG : Mono G := fun n e n' e' hn he ⟨h1, h2⟩ => ⟨hD6 n e n' e' hn he h1, h2⟩
+  refine tri_conseq E (P := G) ?_ (fun n e ⟨⟨⟨hD7', hb0', hval⟩, hn, hbw⟩, htr⟩ => ?_) fun _ _ _ h => h
+  rotate_left
+  · obtain ⟨hD6', hwa, hwaw⟩ := hD7'
+    refine ⟨hD6 bad e n e (by omega) (Nat.le_refl _) hD6', fun hge => ?_⟩
+    have hD3' := hD6'.1.1.1
+    have hfin : (E.w fin).getLsbD 0 = true := by
+      rw [hD3'.2.2, PanZk.Zkvm.TransparentOpeningSig.getLsbD_not0, hD3'.1.2.2,
+        PanZk.Zkvm.TransparentReplay.maskOf_bit, decide_eq_false hge]; rfl
+    have hbad := htr (by omega)
+    rw [hbw (by omega) (by omega), BitVec.getLsbD_and, hfin, Bool.and_true] at hbad
+    have hacc := hD6'.2.2.2.2
+    rw [(hD6B _ _ hD6').2.2.2.1, ← hwaw, hval hfin hbad, hD6'.1.1.1.1.1.1.2.2]
+    unfold wV
+    rw [(hD6B _ _ hD6').2.1]
+  -- the call of the next lane
+  refine tri_bind E (tri_conseq E (tri_calledNext E G hG more selfId ipn 1
+    (zfn.flatten ++ wfnw ++ accnw ++ [bn, 2 + (5 * fd.wv + 11)])) (fun n e h => ?_) fun _ _ _ h => h) fun _ => ?_
+  · have hB' := hD6B _ _ h.1
+    have hD4' := h.1.1.1
+    refine ⟨h, hD4'.1.1.2.1, hB'.2.2.2.2.2.2.2.2.1, hD4'.1.1.1.2.1, by have := hB'.1; omega, fun i hi => ?_⟩
+    simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hi
+    rcases hi with ((hi | hi) | hi) | hi | hi
+    · exact h.1.1.2.1 i hi
+    · exact h.1.2.1 i hi
+    · exact h.1.2.2.2.1 i hi
+    · rw [hi]; exact hD4'.2.1
+    · rw [hi]; have := hB'.2.2.2.2.2.2.2.2.2.2; have := hB'.2.2.2.2.1; omega
+  refine tri_conseq E (tri_grows E (SpGrows.grows_mux ..) _ (fun _ _ _ _ _ _ h => h : Mono fun _ _ => WLane E rid fd la))
+    (fun n e h => ?_) fun _ _ _ h => h
+  obtain ⟨⟨hD6', hFin⟩, hcall⟩ := h
+  have hB' := hD6B _ _ hD6'
+  have hD4' := hD6'.1.1
+  have hD1' := hD4'.1.1.1
+  refine ⟨fun hlt => ?_, hFin⟩
+  have hmb : (E.w more).getLsbD 0 = true := by
+    rw [hD4'.1.1.2.2, PanZk.Zkvm.TransparentReplay.maskOf_bit]; exact decide_eq_true hlt
+  have hc := hcall hmb
+  have hB1' := hD1'.1.1.1.1.1.1.1
+  have hcs : (zfn.flatten ++ wfnw ++ accnw ++ [bn, 2 + (5 * fd.wv + 11)]).map E.w =
+      ((List.range fd.wv).flatMap fun t => limbs (frob 8 (carriedExt E (5 * t)))) ++
+      limbs (frob 8 (carriedExt E (5 * fd.wv))) ++ limbs (wV E fd) ++
+      [bNext (E.w (2 + (5 * fd.wv + 10))), E.w (2 + (5 * fd.wv + 11))] := by
+    rw [List.map_append, List.map_append, List.map_append, List.map_flatten, hD6'.1.2.2, hD6'.2.2.1, hD6'.2.2.2.2,
+      TransparentOpeningField.map_eq_range zf (fun x => limbs (frob 8 (E.x x))) _ fd.wv hB1'.2.1
+        (fun t ht => by rw [hB1'.2.2.2 t ht]), List.map_cons, List.map_cons, List.map_nil, hD4'.2.2, hB'.2.2.1]
+    rfl
+  rw [hB'.2.2.2.2.2.2.2.2.2.1, hD1'.2.2, hcs] at hc
+  exact hc
+
+#assert_std_axioms tri_wProg
+
 end PanZk.Zkvm.TransparentOpeningW
