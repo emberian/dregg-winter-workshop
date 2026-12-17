@@ -22,8 +22,8 @@
 //! ```
 //! optionally paired with a post-quantum `DRGTAB01` [`TabVoucherBinding`] (`184 B` carrying a
 //! `108 B` `DVCH0001` [`TabTickVoucher`] backed by [`dregg_tab`], plus `(chain_id, pay_root,
-//! max_ticks, unit_price)`) whose `tab_id == scope.channel_id`, whose maximum tab deposit
-//! `max_ticks * unit_price <= scope.spend_cap`, and whose preimage satisfies
+//! max_ticks, unit_price)`) whose whole deposit `max_ticks * unit_price` the scope's grant admits
+//! on the voucher's escrow ([`ChannelDelegationScope::admits_tab_voucher`]), and whose preimage satisfies
 //! `H^{tick}(preimage) == pay_root` with zero Ed25519 per-voucher signatures. Neither
 //! `credentialId`, `commitment_blind`, nor any `WebAuthn prf` secret appears in the bundle.
 //!
@@ -31,6 +31,25 @@
 //! one leg of an authorization, not a custody root on its own: `keygate` admits a delegation
 //! (a root custody action) only when the same `challenge` is also signed by the post-quantum
 //! `Baggy` key enrolled with the pinned root (`keygate_solana_policy::passkey::verify_root_authorization`).
+//!
+//! **The scope is an Authmesh grant** (`PanZk.Passkey.DelegationGrant`). A
+//! [`ChannelDelegationScope`] is the public statement of the grant
+//! [`ChannelDelegationScope::grant`]: root the passkey ([`passkey_principal`]), holder the channel
+//! key ([`channel_key_principal`]), scope the channel's object ([`channel_target`]), spending
+//! only ([`SPEND_OP`]), the units `[0, spend_cap)`, until `expiry_epoch`. Whether a delegation is
+//! live at its epoch and whether it admits a tab voucher are the linked decisions of
+//! `dregg-authmesh` on that grant's words ([`ChannelDelegationScope::live_at`],
+//! [`ChannelDelegationScope::admits_spend`]); this module holds no comparison of its own.
+//! `liveAt_iff` and `admitsSpend_eq_old_or_collision` state what they decide: `epoch <=
+//! expiry_epoch`, and a deposit within `spend_cap` on the escrow named as the channel.
+//!
+//! **Where the principals come from.** The root is the principal of the passkey's `COSE_Key`
+//! ([`dregg_authmesh::PrincipalGenesis::of_key`] of [`es256_cose_key`]): a verifier names it from
+//! the credential it pinned or opened a commitment to, never from a bundle's `key_commitment` or
+//! blind, which the presenter chooses. The holder is the principal of `pk_chan`, the key the
+//! passkey's signature is over, so a presenter without the passkey cannot choose it. The
+//! `COSE_Key` bytes carry the key type, algorithm and curve, and the digest is length-framed, so
+//! no P-256 key shares a principal with a key of another kind.
 
 pub use dregg_tab::{
     CheckpointedTabPayer, DEFAULT_MAX_STEP_TICKS, Digest32, MAX_ALLOWANCE_TICKS,
@@ -39,6 +58,8 @@ pub use dregg_tab::{
     TabVoucherError, ct_eq_32, keccak256_single_block, payword_input, payword_iterate,
     payword_step,
 };
+use dregg_authmesh::word::{self, SpendWords};
+use dregg_authmesh::{AuthGrant, GrantScope, PrincipalGenesis, PrincipalId, Target, digest50};
 use dsig_realcrypto::sha256::sha256;
 
 use crate::PasskeyError;
@@ -97,59 +118,151 @@ pub const POOL_DELEGATION_BUNDLE_VERSION: u8 = 4;
 /// Default memory base used by browser and node passkey statements (`1 MiB`).
 pub const DEFAULT_STATEMENT_BASE: u64 = 1 << 20;
 
+/// The operation bit of spending a channel's deposit (`PanZk.Passkey.Delegation.spendBit`).
+pub const SPEND_OP: u32 = 0;
+
+/// The operations a delegation grants: spending and nothing else (`spendMask`).
+pub const SPEND_MASK: u64 = 1 << SPEND_OP;
+
+/// Domain of [`channel_target`].
+pub const CHANNEL_TARGET_DOMAIN: &[u8] = b"panzk-passkey.channel.v1";
+
+/// The Authmesh object of the `DRGTAB01` escrow at `channel_id`: the first two little-endian
+/// words of the 50-byte digest of the address under [`CHANNEL_TARGET_DOMAIN`]. An escrow address
+/// is 32 bytes and an object name two words, so a voucher on another escrow passes a channel's
+/// scope only by a second preimage of 128 bits of the digest (`admitsSpend_eq_old_or_collision`).
+pub fn channel_target(channel_id: &[u8; 32]) -> Target {
+    let d = digest50(CHANNEL_TARGET_DOMAIN, &[channel_id]);
+    let word = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().expect("eight bytes"));
+    (word(0), word(8))
+}
+
+/// The principal of the P-256 passkey `(qx, qy)`: [`PrincipalGenesis::of_key`] of its `COSE_Key`.
+pub fn passkey_principal(qx: &[u8; 32], qy: &[u8; 32]) -> PrincipalId {
+    PrincipalGenesis::of_key(&es256_cose_key(qx, qy)).id()
+}
+
+/// The principal of the verifying key with canonical bytes `key` ([`PrincipalGenesis::of_key`]).
+pub fn key_principal(key: &[u8]) -> PrincipalId {
+    PrincipalGenesis::of_key(key).id()
+}
+
+/// The principal of the channel key `pk_chan`.
+pub fn channel_key_principal(pk_chan: &[u8; 32]) -> PrincipalId {
+    key_principal(pk_chan)
+}
+
+/// The grant a custody root holds on itself for the channels it enrolls (`custodyGrant`): every
+/// object, spending, the units `[0, ceiling)`, no expiry, no caveat. A channel enrolled under the
+/// root is within its ceiling when the channel's grant attenuates this one
+/// (`grant_attenuates_custody_iff`: exactly when `spend_cap <= ceiling`).
+pub fn custody_grant(root: PrincipalId, ceiling: u64) -> AuthGrant {
+    AuthGrant {
+        root,
+        holder: root,
+        scope: GrantScope::Any,
+        ops_mask: SPEND_MASK,
+        offset: 0,
+        cap: ceiling,
+        expiry_era: u64::MAX,
+        caveats: Vec::new(),
+    }
+}
+
+/// Whether a channel of `scope`, delegated by `root` to the channel key `pk_chan`, is within
+/// the root's `ceiling`: its grant attenuates the root's [`custody_grant`]
+/// (`grant_attenuates_custody_iff`).
+pub fn within_ceiling(root: PrincipalId, pk_chan: &[u8; 32], scope: &ChannelDelegationScope, ceiling: u64) -> bool {
+    scope.grant(root, channel_key_principal(pk_chan)).attenuates(&custody_grant(root, ceiling))
+}
+
 /// Explicit `DRGTAB01` escrow authority scope bound into every `DRGDEL02` delegation challenge so
-/// one passkey tap can never be replayed across escrows, inflate a spend cap, or outlive its expiry.
+/// one passkey tap can never be replayed across escrows, inflate a spend cap, or outlive its
+/// expiry. It is the statement of an Authmesh grant ([`Self::grant`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelDelegationScope {
     /// Target `DRGTAB01` escrow PDA `tab_id` (`["pqtab", payer, nonce]`, `32` bytes, non-zero).
     pub channel_id: [u8; 32],
-    /// Maximum cumulative spend (lamports / atomic mint units) authorized on this escrow.
+    /// The grant's slice length: maximum cumulative spend (lamports / atomic mint units).
     pub spend_cap: u64,
-    /// Inclusive final epoch authorized by this delegation (`expiry_epoch >= epoch`).
+    /// The grant's expiry: the last epoch at which the delegation is live.
     pub expiry_epoch: u64,
 }
 
 impl ChannelDelegationScope {
-    /// Check structural invariants of the scope against the bundle's `epoch`.
-    pub fn validate(&self, epoch: u64) -> Result<(), PasskeyError> {
+    /// The grant's scope: the channel's object.
+    pub fn object_scope(&self) -> GrantScope {
+        let (bushel, instance) = channel_target(&self.channel_id);
+        GrantScope::Object(bushel, instance)
+    }
+
+    fn spend_words(&self) -> SpendWords {
+        SpendWords {
+            scope: self.object_scope(),
+            ops_mask: SPEND_MASK,
+            cap: self.spend_cap,
+            expiry_era: self.expiry_epoch,
+        }
+    }
+
+    /// The grant this scope states (`ChannelDelegationScope.grant`): on the channel, `holder` may
+    /// act for `root` on spending, the units `[0, spend_cap)`, until `expiry_epoch`.
+    pub fn grant(&self, root: PrincipalId, holder: PrincipalId) -> AuthGrant {
+        AuthGrant {
+            root,
+            holder,
+            scope: self.object_scope(),
+            ops_mask: SPEND_MASK,
+            offset: 0,
+            cap: self.spend_cap,
+            expiry_era: self.expiry_epoch,
+            caveats: Vec::new(),
+        }
+    }
+
+    /// Whether the grant is live at `epoch` (`liveAt_iff`: `epoch <= expiry_epoch`).
+    pub fn live_at(&self, epoch: u64) -> bool {
+        word::live(epoch, self.expiry_epoch)
+    }
+
+    /// Whether the grant admits a tab of total deposit `amount` on escrow `tab_id` at `epoch`
+    /// (`admitsSpend_iff`): live, the escrow named as the channel, `amount <= spend_cap`.
+    pub fn admits_spend(&self, epoch: u64, tab_id: &[u8; 32], amount: u64) -> bool {
+        word::spend_admits(&self.spend_words(), epoch, channel_target(tab_id), u64::from(SPEND_OP), 0, amount)
+    }
+
+    /// A delegation of this scope at `epoch`: a non-zero channel, and the grant live at `epoch`.
+    pub fn check_live(&self, epoch: u64) -> Result<(), PasskeyError> {
         if self.channel_id == [0u8; 32] {
             return Err(PasskeyError::Rejected {
                 coprocessor: "delegation-scope",
                 reason: "channel_id in delegation scope must be non-zero".into(),
             });
         }
-        if epoch > self.expiry_epoch {
+        if !self.live_at(epoch) {
             return Err(PasskeyError::Rejected {
                 coprocessor: "delegation-scope",
-                reason: format!(
-                    "delegation epoch {epoch} exceeds scope expiry_epoch {}",
-                    self.expiry_epoch
-                ),
+                reason: format!("delegation expired at epoch {}, before epoch {epoch}", self.expiry_epoch),
             });
         }
         Ok(())
     }
 
-    /// Check that a `DRGTAB01` [`TabVoucherBinding`] (`DVCH0001` PayWord commitment + voucher)
-    /// matches this delegated escrow and stays strictly inside `self.spend_cap`.
-    pub fn admits_tab_voucher(&self, binding: &TabVoucherBinding) -> Result<(), PasskeyError> {
+    /// A `DRGTAB01` [`TabVoucherBinding`] under this scope at `epoch`: well-formed terms, and a
+    /// tab whose whole deposit `max_ticks * unit_price` the grant admits on the voucher's escrow.
+    pub fn admits_tab_voucher(&self, epoch: u64, binding: &TabVoucherBinding) -> Result<(), PasskeyError> {
         binding.validate_terms()?;
-        if binding.voucher.tab_id != self.channel_id {
-            return Err(PasskeyError::Rejected {
-                coprocessor: "delegation-scope",
-                reason: "tab voucher tab_id does not match delegated scope.channel_id".into(),
-            });
-        }
         let max_spend = binding.max_spend().ok_or_else(|| PasskeyError::Rejected {
             coprocessor: "delegation-scope",
             reason: "tab voucher max_ticks * unit_price overflows u64".into(),
         })?;
-        if max_spend > self.spend_cap {
+        if !self.admits_spend(epoch, &binding.voucher.tab_id, max_spend) {
             return Err(PasskeyError::Rejected {
                 coprocessor: "delegation-scope",
                 reason: format!(
-                    "tab max spend {max_spend} exceeds delegated spend_cap {}",
-                    self.spend_cap
+                    "tab of deposit {max_spend} at epoch {epoch} is outside the delegated grant \
+                     (channel, spend_cap {}, expiry_epoch {})",
+                    self.spend_cap, self.expiry_epoch
                 ),
             });
         }
@@ -536,7 +649,7 @@ impl DelegationBundle {
         let spend_cap = u64::from_le_bytes(take_fixed::<8>(&mut rest, "scope.spend_cap")?);
         let expiry_epoch = u64::from_le_bytes(take_fixed::<8>(&mut rest, "scope.expiry_epoch")?);
         let scope = ChannelDelegationScope { channel_id, spend_cap, expiry_epoch };
-        scope.validate(epoch)?;
+        scope.check_live(epoch)?;
         let proof_bytes = take_bytes(&mut rest, "proof")?;
         let proof = ZkSpinePasskeyProof::from_bytes(proof_bytes)?;
         if proof.profile != profile {
@@ -549,7 +662,7 @@ impl DelegationBundle {
                 let raw = take_fixed::<TAB_VOUCHER_BINDING_LEN>(&mut rest, "tab_voucher")?;
                 let binding = TabVoucherBinding::decode(&raw)
                     .ok_or_else(|| err("invalid DVCH0001 DRGTAB01 voucher binding"))?;
-                scope.admits_tab_voucher(&binding)?;
+                scope.admits_tab_voucher(epoch, &binding)?;
                 Some(binding)
             }
             _ => return Err(err("non-canonical has_voucher tag")),
@@ -592,7 +705,7 @@ impl DelegationBundle {
     }
 
     fn verify_statement(&self, stmt: Statement) -> Result<Option<TabVoucherBinding>, PasskeyError> {
-        self.scope.validate(self.epoch)?;
+        self.scope.check_live(self.epoch)?;
         if self.proof.profile != self.profile {
             return Err(PasskeyError::Rejected {
                 coprocessor: "profile",
@@ -604,7 +717,7 @@ impl DelegationBundle {
         match &self.voucher {
             None => Ok(None),
             Some(v) => {
-                self.scope.admits_tab_voucher(v)?;
+                self.scope.admits_tab_voucher(self.epoch, v)?;
                 v.verify_payword()?;
                 Ok(Some(*v))
             }
@@ -743,7 +856,7 @@ impl PoolDelegationBundle {
         seed: [u8; 32],
         voucher: Option<TabVoucherBinding>,
     ) -> Result<Self, PasskeyError> {
-        scope.validate(epoch)?;
+        scope.check_live(epoch)?;
         if pool_id == [0u8; 32] {
             return Err(PasskeyError::Rejected {
                 coprocessor: "pool-statement",
@@ -757,7 +870,7 @@ impl PoolDelegationBundle {
             });
         }
         if let Some(v) = &voucher {
-            scope.admits_tab_voucher(v)?;
+            scope.admits_tab_voucher(epoch, v)?;
         }
         let depth = pool_witness.merkle_sibs.len();
         if depth == 0 || depth > MAX_POOL_DEPTH || pool_witness.merkle_dirs.len() != depth {
@@ -887,7 +1000,7 @@ impl PoolDelegationBundle {
         let spend_cap = u64::from_le_bytes(take_fixed::<8>(&mut rest, "scope.spend_cap")?);
         let expiry_epoch = u64::from_le_bytes(take_fixed::<8>(&mut rest, "scope.expiry_epoch")?);
         let scope = ChannelDelegationScope { channel_id, spend_cap, expiry_epoch };
-        scope.validate(epoch)?;
+        scope.check_live(epoch)?;
 
         let [depth_u8] = take_fixed::<1>(&mut rest, "pool.depth")?;
         let depth = usize::from(depth_u8);
@@ -933,7 +1046,7 @@ impl PoolDelegationBundle {
                 let raw = take_fixed::<TAB_VOUCHER_BINDING_LEN>(&mut rest, "tab_voucher")?;
                 let binding = TabVoucherBinding::decode(&raw)
                     .ok_or_else(|| err("invalid DVCH0001 DRGTAB01 voucher binding"))?;
-                scope.admits_tab_voucher(&binding)?;
+                scope.admits_tab_voucher(epoch, &binding)?;
                 Some(binding)
             }
             _ => return Err(err("non-canonical has_voucher tag")),
@@ -985,7 +1098,7 @@ impl PoolDelegationBundle {
         expected_pool_id: &[u8; 32],
         stmt: Statement,
     ) -> Result<Option<TabVoucherBinding>, PasskeyError> {
-        self.scope.validate(self.epoch)?;
+        self.scope.check_live(self.epoch)?;
         if expected_depth == 0 || expected_depth > MAX_POOL_DEPTH {
             return Err(PasskeyError::Rejected {
                 coprocessor: "pool-statement",
@@ -1045,7 +1158,7 @@ impl PoolDelegationBundle {
         match &self.voucher {
             None => Ok(None),
             Some(v) => {
-                self.scope.admits_tab_voucher(v)?;
+                self.scope.admits_tab_voucher(self.epoch, v)?;
                 v.verify_payword()?;
                 Ok(Some(*v))
             }
@@ -1297,15 +1410,11 @@ mod tests {
     }
 
     #[test]
-    fn scope_validation_rejects_zero_channel_expired_epoch_and_out_of_scope_vouchers() {
+    fn the_scope_grant_decides_liveness_channel_and_cap_as_the_lean_states() {
         let scope = sample_scope();
-        assert!(scope.validate(12).is_ok());
-        assert!(scope.validate(13).is_err());
-        assert!(
-            ChannelDelegationScope { channel_id: [0; 32], ..scope }
-                .validate(1)
-                .is_err()
-        );
+        assert!(scope.check_live(12).is_ok());
+        assert!(scope.check_live(13).is_err());
+        assert!(ChannelDelegationScope { channel_id: [0; 32], ..scope }.check_live(1).is_err());
 
         let allowance_id = [0xA1; 32];
         let chain_id = drgtab_chain_id(&scope.channel_id, &allowance_id, &[0xB2; 32], &[0xC3; 32], &[0xD4; 32]);
@@ -1324,13 +1433,45 @@ mod tests {
             max_ticks: 40,
             unit_price: 2_500, // 40 * 2_500 = 100_000 == scope.spend_cap
         };
-        assert!(scope.admits_tab_voucher(&good_voucher).is_ok());
+        assert!(scope.admits_tab_voucher(12, &good_voucher).is_ok());
+        // The expiry is inclusive: live at `expiry_epoch`, not after.
+        assert!(scope.admits_tab_voucher(13, &good_voucher).is_err());
 
         let mut wrong_tab = good_voucher;
         wrong_tab.voucher.tab_id = [0xC5; 32];
-        assert!(scope.admits_tab_voucher(&wrong_tab).is_err());
+        assert!(scope.admits_tab_voucher(12, &wrong_tab).is_err());
 
         let over_cap = TabVoucherBinding { unit_price: 2_501, ..good_voucher };
-        assert!(scope.admits_tab_voucher(&over_cap).is_err());
+        assert!(scope.admits_tab_voucher(12, &over_cap).is_err());
+
+        // `admitsSpend_iff` on the linked decision, at the edges of each clause.
+        let tab = scope.channel_id;
+        assert!(scope.admits_spend(12, &tab, 100_000));
+        assert!(scope.admits_spend(0, &tab, 0));
+        assert!(!scope.admits_spend(12, &tab, 100_001));
+        assert!(!scope.admits_spend(13, &tab, 1));
+        assert!(!scope.admits_spend(12, &[0xC5; 32], 1));
+        assert!(!scope.admits_spend(u64::MAX, &tab, 1));
+    }
+
+    #[test]
+    fn the_grant_a_scope_states_is_the_lean_grant() {
+        let scope = sample_scope();
+        let (qx, qy) = ([0x33; 32], [0x44; 32]);
+        let root = passkey_principal(&qx, &qy);
+        let holder = channel_key_principal(&[0x11; 32]);
+        assert_ne!(root, holder);
+        let g = scope.grant(root, holder);
+        assert_eq!(g.scope, scope.object_scope());
+        assert!(g.scope.covers(channel_target(&scope.channel_id)));
+        assert!(!g.scope.covers(channel_target(&[0xC5; 32])));
+        assert!(g.permits(SPEND_OP) && !g.permits(SPEND_OP + 1));
+        assert_eq!((g.offset, g.cap, g.expiry_era), (0, scope.spend_cap, scope.expiry_epoch));
+        assert!(g.live(12) && !g.live(13));
+        // A custody root's own grant of [0, ceiling): the channel's attenuates it exactly when
+        // `spend_cap <= ceiling` (`grant_attenuates_custody_iff`).
+        let custody = |ceiling| custody_grant(root, ceiling);
+        assert!(g.attenuates(&custody(100_000)));
+        assert!(!g.attenuates(&custody(99_999)));
     }
 }

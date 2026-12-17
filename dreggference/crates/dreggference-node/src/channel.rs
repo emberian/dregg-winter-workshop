@@ -2195,7 +2195,7 @@ impl AnonPoolLedger {
         }
         bundle
             .scope
-            .validate(bundle.epoch)
+            .check_live(bundle.epoch)
             .map_err(|e| AnonPoolOpenError::InvalidBundle(format!("{e:?}")))?;
 
         // Fail-closed pool pinning checks BEFORE expensive proof verification.
@@ -2253,7 +2253,9 @@ impl AnonPoolLedger {
         if !baggy_verify(&ANON_POOL_PQ_PARAMS, pq_key, &pq_msg, &pq_sig) {
             return Err(AnonPoolOpenError::PqLegBadSignature);
         }
-        if bundle.scope.spend_cap == 0 || bundle.scope.spend_cap > denomination {
+        // The channel's grant spends a positive part of the deposit: a debit of `spend_cap` from a
+        // fresh meter on the deposit's slice `[0, denomination)` (`debit64_ne_zero_iff`).
+        if !dregg_authmesh::Meter::default().debit_within(denomination, bundle.scope.spend_cap) {
             return Err(AnonPoolOpenError::DenominationMismatch {
                 expected: denomination,
                 got: bundle.scope.spend_cap,

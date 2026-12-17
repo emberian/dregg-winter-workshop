@@ -40,7 +40,8 @@ pub use channel::{
 
 pub use passkey::{
     anon_pool_pq_leg_message, blake3_pair, blinded_key_commitment, channel_key_commitment,
-    custody_root_id, delegation_challenge, derive_commitment_blind, derive_nullifier_key,
+    channel_key_principal, custody_grant, custody_root_id, delegation_challenge, key_principal,
+    passkey_principal, within_ceiling, derive_commitment_blind, derive_nullifier_key,
     derive_pool_nullifier_key, drgtab_chain_id, es256_cose_key, pool_chan_nym, pool_id_leaf,
     pool_merkle_root, pool_nullifier, pool_pk_hash, pool_pq_bind, redelegation_ticket_nonce,
     root_pq_leg_message, spend_ticket_nonce, verify_anon_pool_spend_zk_bundle,
