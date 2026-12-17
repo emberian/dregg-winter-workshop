@@ -5,19 +5,19 @@ import Dreggference.Evm.P3ExitSound
 # The ExitP extra kernel computes the forms read off the dummy rounds
 
 `P3ExitTape.kernel` is the straight-line program `P3ExitRegular.extra` runs
-after the round evaluator: operation `k` writes register `121 + k`, and the
+after the round evaluator: operation `k` writes register `119 + k`, and the
 result registers `offset` and `linearAt` are added to the round evaluator's
 constant and matrix. This file proves what those two registers hold.
 
-* `kernelRegs u v g` is what the 121 input registers must hold for a gate
+* `kernelRegs u v g` is what the 119 input registers must hold for a gate
   point `u` (20 coordinates), table point `v` (20) and `gamma`: zero, one,
-  `u`, `v`, `gamma` at 2 to 42; the lane weights 25 to 29 of `u[6:11]` and
-  of `v[6:11]` at 43 to 52; the 64 rotation correlations
-  `Σ_i U[(i + s) % 64] V[i]` of the bit points at 53 to 116; and four
-  contractions over the round coordinates `u[13:18]`, `v[13:18]`, rounds 0
-  to 23: `Σ_r U_r V_r` (117), `Σ_r U_r V_next(r)` with the successor of
-  round 23 at row 31 (118), `Σ_r U_r` (119), and `Σ_r U_r` times the bit
-  weights of round constant `r` on `u[0:6]` (120).
+  `u`, `v`, `gamma` at 2 to 42; the offset weights 25 to 28 of `u[6:11]` and
+  of `v[6:11]` at 43 to 50; the 64 rotation correlations
+  `Σ_i U[(i + s) % 64] V[i]` of the bit points at 51 to 114; and four
+  contractions over the dummy ports' rows `r + 3`, `r < 24`, of the round
+  coordinates `u[15:20]`, `v[15:20]`: `Σ_r U_{r+3} V_{r+3}` (115),
+  `Σ_r U_{r+3} V_{r+4}` (116), `Σ_r U_{r+3}` (117), and `Σ_r U_{r+3}` times
+  the bit weights of round constant `r` on `u[0:6]` (118).
 * `kernel_registers`: for any input values with zero and one in registers 0
   and 1, the two result registers of `kernel` hold `kernelNaive` evaluated on
   the inputs and the two equality tables of `kernelPoints`, in every
@@ -26,8 +26,8 @@ constant and matrix. This file proves what those two registers hold.
 
 `P3ExitDummy.kernel_dummy` proves that at `kernelRegs` the
 two registers are the share of the round gates of ports 22 and 23 in
-`exitRoundConst` and `exitRoundMatrix`. That the EVM fills registers 117 to
-120 as `kernelRegs` says is not proved here.
+`exitRoundConst` and `exitRoundMatrix`. That the EVM fills registers 115 to
+118 as `kernelRegs` says is not proved here.
 -/
 namespace Dreggference.Evm.P3ExitTape
 set_option autoImplicit false
@@ -112,25 +112,27 @@ variable {R : Type} [LawfulIntegralDomain R]
 def bitsOn (c : BitVec 64) (pt : List R) : R :=
   total ((List.range 64).map fun b => mul (bitVal (c.getLsbD b)) (tab pt b))
 
-/-- **The 121 kernel inputs** for a gate point `u`, a table point `v` and
-`gamma`, as `P3ExitRegular.extra` must place them. Registers 117 to 120 are
-the round contractions over `u[13:18]` and `v[13:18]`, rounds 0 to 23. -/
+/-- **The 119 kernel inputs** for a gate point `u`, a table point `v` and
+`gamma`, as `P3ExitRegular.extra` must place them. Registers 115 to 118 are
+the round contractions over the dummy rows `r + 3` of `u[15:20]` and
+`v[15:20]`, rounds 0 to 23. -/
 def kernelRegs (u v : List R) (g : R) (n : Nat) : R :=
-  let U := tab ((u.drop 13).take 5)
-  let V := tab ((v.drop 13).take 5)
+  let U := tab ((u.drop 15).take 5)
+  let V := tab ((v.drop 15).take 5)
   if n = 0 then zero
   else if n = 1 then one
   else if n < 22 then u.getD (n - 2) zero
   else if n < 42 then v.getD (n - 22) zero
   else if n = 42 then g
-  else if n < 48 then tab ((u.drop 6).take 5) (25 + (n - 43))
-  else if n < 53 then tab ((v.drop 6).take 5) (25 + (n - 48))
-  else if n < 117 then
-    total ((List.range 64).map fun i => mul (tab (u.take 6) ((i + (n - 53)) % 64)) (tab (v.take 6) i))
-  else if n = 117 then total ((List.range 24).map fun r => mul (U r) (V r))
-  else if n = 118 then total ((List.range 24).map fun r => mul (U r) (V (next r)))
-  else if n = 119 then total ((List.range 24).map U)
-  else if n = 120 then total ((List.range 24).map fun r => mul (U r) (bitsOn (rcAt 22 r) (u.take 6)))
+  else if n < 47 then tab ((u.drop 6).take 5) (25 + (n - 43))
+  else if n < 51 then tab ((v.drop 6).take 5) (25 + (n - 47))
+  else if n < 115 then
+    total ((List.range 64).map fun i => mul (tab (u.take 6) ((i + (n - 51)) % 64)) (tab (v.take 6) i))
+  else if n = 115 then total ((List.range 24).map fun r => mul (U (r + 3)) (V (r + 3)))
+  else if n = 116 then total ((List.range 24).map fun r => mul (U (r + 3)) (V (r + 4)))
+  else if n = 117 then total ((List.range 24).map fun r => U (r + 3))
+  else if n = 118 then
+    total ((List.range 24).map fun r => mul (U (r + 3)) (bitsOn (rcAt 22 r) (u.take 6)))
   else zero
 
 theorem kernelRegs_lawful (u v : List R) (g : R) : Inputs (kernelRegs u v g) := ⟨rfl, rfl⟩

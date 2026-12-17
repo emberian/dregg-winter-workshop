@@ -375,11 +375,12 @@ mod tests {
 
     /// The extra kernel `P3ExitRegular.privateProfile` runs returns the
     /// constant and matrix of the 1,200 round gates of the two dummy-note
-    /// ports, which sit in lanes 25 to 29 of other ports' cells, from the
-    /// registers `P3ExitRegular` fills: zero, one, `u`, `v`, `gamma`, the
-    /// lane weights 25 to 29 of `u[6:11]` and `v[6:11]`, the 64 rotation
-    /// correlations of the bit points and four sums over rounds 0 to 23 of
-    /// the round weights of `u[13:18]` and `v[13:18]`.
+    /// ports, which sit in words 25 to 28 of other ports' cells
+    /// (`P3ExitGraph.sparse`), from the registers `P3ExitRegular` fills:
+    /// zero, one, `u`, `v`, `gamma`, the offset weights 25 to 28 of
+    /// `u[6:11]` and `v[6:11]`, the 64 rotation correlations of the bit
+    /// points and four sums over the dummy rows `r + 3`, rounds 0 to 23, of
+    /// the round weights of `u[15:20]` and `v[15:20]`.
     #[test]
     fn exit_kernel_matches_the_dummy_rounds() {
         let book = book();
@@ -396,8 +397,9 @@ mod tests {
             for round in 0..24 {
                 for lane in 0..25 {
                     let (y, x) = (lane / 5, lane % 5);
-                    let cell = 128 * (1 + y / 2) + 4 * round + 2 * (y % 2) + port;
-                    dummy.push(32 * cell + 25 + x);
+                    let (offset, group) = if x < 4 { (x, y) } else { (y % 4, 5 + y / 4) };
+                    let cell = 16 * (round + 3) + 8 * port + group;
+                    dummy.push(32 * cell + 25 + offset);
                 }
             }
         }
@@ -410,7 +412,7 @@ mod tests {
             let gamma = rng.draw();
             let (ub, vb) = (wire::eq(&u[..6]), wire::eq(&v[..6]));
             let (ul, vl) = (wire::eq(&u[6..11]), wire::eq(&v[6..11]));
-            let (ur, vr) = (wire::eq(&u[13..18]), wire::eq(&v[13..18]));
+            let (ur, vr) = (wire::eq(&u[15..20]), wire::eq(&v[15..20]));
             let rot: Vec<F> = (0..64)
                 .map(|s| (0..64).fold(ZERO, |a, i| a + ub[(i + s) % 64] * vb[i]))
                 .collect();
@@ -418,16 +420,16 @@ mod tests {
             let rc = |r: usize| (0..64).filter(|b| KECCAK.rc[r] >> b & 1 == 1).fold(ZERO, |a, b| a + ub[b]);
             let mut regs = vec![ZERO, ONE];
             regs.extend(u.iter().chain(&v).copied().chain([gamma]));
-            regs.extend(&ul[25..30]);
-            regs.extend(&vl[25..30]);
+            regs.extend(&ul[25..29]);
+            regs.extend(&vl[25..29]);
             regs.extend(&rot);
             regs.extend([
-                sum(&|r| ur[r] * vr[r]),
-                sum(&|r| ur[r] * vr[if r < 23 { r + 1 } else { 31 }]),
-                sum(&|r| ur[r]),
-                sum(&|r| ur[r] * rc(r)),
+                sum(&|r| ur[r + 3] * vr[r + 3]),
+                sum(&|r| ur[r + 3] * vr[r + 4]),
+                sum(&|r| ur[r + 3]),
+                sum(&|r| ur[r + 3] * rc(r)),
             ]);
-            assert_eq!(regs.len(), 121);
+            assert_eq!(regs.len(), 119);
             for &[op, x, y] in &ops {
                 regs.push(if op == 1 { regs[x] * regs[y] } else { regs[x] + regs[y] });
             }

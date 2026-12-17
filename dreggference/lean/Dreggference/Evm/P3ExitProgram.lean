@@ -25,7 +25,7 @@ No fact about the concrete graph is assumed. `gates_fit` proves from the
 graph's structure that every gate index is below 2^14 and every gate reads
 table words below 2^14, and `gates_nodup` that the gate indices are
 distinct (`lane_inj`: the cells of the round states are distinct, and the
-two dummy ports sit in the spare words 25 to 29 of other ports' cells), for
+two dummy ports sit in the spare words 25 to 28 of other ports' cells), for
 every statement. `P3ExitGraph.fits` still checks the emitted graph on every
 build for the Rust reader's sake.
 -/
@@ -100,6 +100,11 @@ def RowFits (r : SlabAndRow) : Prop := SideFits r.a ∧ SideFits r.b ∧ SideFit
 theorem stateList_lt (i : Nat) : [508, 509, 506, 507, 510, 511].getD i 0 < 512 := by
   rcases i with _ | _ | _ | _ | _ | _ | i <;> simp
 
+/-- A dummy lane's offset and group. -/
+theorem lane_slot {j : Nat} (hj : j < 25) : laneOff j < 4 ∧ laneGroup j < 7 := by
+  unfold laneOff laneGroup
+  split <;> omega
+
 /-- Every lane of a Keccak state of the graph, the output states included,
 is a table word. -/
 theorem lane_fits {p r j : Nat} (hp : p < 24) (hr : r ≤ roundsOf p) (hj : j < 25) :
@@ -120,7 +125,8 @@ theorem lane_fits {p r j : Nat} (hp : p < 24) (hr : r ≤ roundsOf p) (hj : j < 
     · rename_i hne
       split <;> split <;> omega
   · simp only [b, ite_false]
-    split <;> omega
+    have := lane_slot hj
+    omega
 
 theorem bAt_fits {src : Nat → Nat} (h : ∀ x, x < 25 → src x < 16384) (i : Nat) : SideFits (bAt src i) := by
   intro t ht
@@ -384,50 +390,34 @@ theorem state_cases {p r : Nat} (hp : p < 22) (hr : r < roundsOf p) :
         rw [ite_eq_right a, ite_eq_right hne, ite_eq_right c, ite_eq_right b]
         omega
 
-theorem sparse_eq (q r j : Nat) (hr : r < 24) :
-    sparse q r j = 32 * (128 * (1 + j / 5 / 2) + 4 * r + 2 * (j / 5 % 2) + q) + 25 + j % 5 := by
-  unfold sparse
-  rw [ite_eq_right (show ¬ r = 24 by omega)]
-
 /-- The fields of a dummy lane's index. -/
-theorem sparse_field (a r b q c : Nat) (hb : b < 2) (hq : q < 2) (hc : c < 5) (hr : r < 32) :
-    (32 * (128 * a + 4 * r + 2 * b + q) + 25 + c) % 32 = 25 + c ∧
-      (32 * (128 * a + 4 * r + 2 * b + q) + 25 + c) / 32 % 2 = q ∧
-      (32 * (128 * a + 4 * r + 2 * b + q) + 25 + c) / 64 % 2 = b ∧
-      (32 * (128 * a + 4 * r + 2 * b + q) + 25 + c) / 128 % 32 = r ∧
-      (32 * (128 * a + 4 * r + 2 * b + q) + 25 + c) / 4096 = a :=
-  ⟨by omega, by omega, by omega, by omega, by omega⟩
+theorem sparse_field (a q b c : Nat) (hq : q < 2) (hb : b < 8) (hc : c < 4) :
+    (32 * (16 * a + 8 * q + b) + 25 + c) % 32 = 25 + c ∧
+      (32 * (16 * a + 8 * q + b) + 25 + c) / 32 % 8 = b ∧
+      (32 * (16 * a + 8 * q + b) + 25 + c) / 256 % 2 = q ∧
+      (32 * (16 * a + 8 * q + b) + 25 + c) / 512 = a :=
+  ⟨by omega, by omega, by omega, by omega⟩
 
-theorem sparse_inj {q r j q' r' j' : Nat} (hq : q < 2) (hr : r < 24) (hj : j < 25) (hq' : q' < 2)
-    (hr' : r' < 24) (hj' : j' < 25) (h : sparse q r j = sparse q' r' j') : q = q' ∧ r = r' ∧ j = j' := by
-  rw [sparse_eq _ _ _ hr, sparse_eq _ _ _ hr'] at h
-  have ej : j = 5 * (2 * (j / 5 / 2) + j / 5 % 2) + j % 5 := by omega
-  have ej' : j' = 5 * (2 * (j' / 5 / 2) + j' / 5 % 2) + j' % 5 := by omega
-  generalize j / 5 / 2 = A at h ej
-  generalize j' / 5 / 2 = A' at h ej'
-  generalize hB : j / 5 % 2 = B at h ej
-  generalize hB' : j' / 5 % 2 = B' at h ej'
-  generalize hC : j % 5 = C at h ej
-  generalize hC' : j' % 5 = C' at h ej'
-  obtain ⟨f1, f2, f3, f4, f5⟩ := sparse_field (1 + A) r B q C (by omega) hq (by omega) (by omega)
-  obtain ⟨g1, g2, g3, g4, g5⟩ := sparse_field (1 + A') r' B' q' C' (by omega) hq' (by omega) (by omega)
-  rw [h] at f1 f2 f3 f4 f5
-  rw [f1] at g1
-  rw [f2] at g2
-  rw [f3] at g3
-  rw [f4] at g4
-  rw [f5] at g5
-  clear h f1 f2 f3 f4 f5
-  subst ej ej'
-  refine ⟨g2, g4, ?_⟩
-  omega
+theorem slot_inj {j j' : Nat} (hj : j < 25) (hj' : j' < 25) (h1 : laneOff j = laneOff j')
+    (h2 : laneGroup j = laneGroup j') : j = j' := by
+  unfold laneOff laneGroup at *
+  by_cases a : j % 5 < 4 <;> by_cases a' : j' % 5 < 4 <;>
+    simp only [a, a', ite_true, ite_false] at h1 h2 <;> omega
+
+theorem sparse_inj {q r j q' r' j' : Nat} (hq : q < 2) (hj : j < 25) (hq' : q' < 2) (hj' : j' < 25)
+    (h : sparse q r j = sparse q' r' j') : q = q' ∧ r = r' ∧ j = j' := by
+  unfold sparse at h
+  have s := lane_slot hj
+  have s' := lane_slot hj'
+  obtain ⟨f1, f2, f3, f4⟩ := sparse_field (r + 3) q (laneGroup j) (laneOff j) hq (by omega) s.1
+  obtain ⟨g1, g2, g3, g4⟩ := sparse_field (r' + 3) q' (laneGroup j') (laneOff j') hq' (by omega) s'.1
+  rw [h] at f1 f2 f3 f4
+  exact ⟨by omega, by omega, slot_inj hj hj' (by omega) (by omega)⟩
 
 /-- **Distinct round lanes have distinct indices.** -/
 theorem lane_inj {p r j p' r' j' : Nat} (hp : p < 24) (hr : r < roundsOf p) (hj : j < 25) (hp' : p' < 24)
     (hr' : r' < roundsOf p') (hj' : j' < 25) (h : lane p r j = lane p' r' j') :
     p = p' ∧ r = r' ∧ j = j' := by
-  have r24 : r < 24 := by unfold roundsOf at hr; split at hr <;> omega
-  have r24' : r' < 24 := by unfold roundsOf at hr'; split at hr' <;> omega
   unfold lane at h
   by_cases a : p < 22 <;> by_cases a' : p' < 22 <;> simp only [a, a', ite_true, ite_false] at h
   · have hs := state_cases a hr
@@ -435,16 +425,19 @@ theorem lane_inj {p r j p' r' j' : Nat} (hp : p < 24) (hr : r < roundsOf p) (hj 
     generalize state p r = s at h hs
     generalize state p' r' = s' at h hs'
     omega
-  · rw [sparse_eq _ _ _ r24'] at h
+  · unfold sparse at h
+    have := lane_slot hj'
     omega
-  · rw [sparse_eq _ _ _ r24] at h
+  · unfold sparse at h
+    have := lane_slot hj
     omega
-  · obtain ⟨e1, e2, e3⟩ := sparse_inj (by omega) r24 hj (by omega) r24' hj' h
+  · obtain ⟨e1, e2, e3⟩ := sparse_inj (by omega) hj (by omega) hj' h
     exact ⟨by omega, e2, e3⟩
 
 
 /-- A lane of a Keccak state below the output of any port sits in a cell of
-at most 479, below the ordinary gates. -/
+at most 479 (the dummy ports' in cells of at most 430), below the ordinary
+gates. -/
 theorem lane_lt {p r j : Nat} (hp : p < 24) (hr : r < roundsOf p) (hj : j < 25) :
     lane p r j < ordinaryAt := by
   have h1 : r < 24 := by unfold roundsOf at hr; split at hr <;> omega
@@ -461,7 +454,8 @@ theorem lane_lt {p r j : Nat} (hp : p < 24) (hr : r < roundsOf p) (hj : j < 25) 
   by_cases b : p < 22
   · simp only [b, a, h3, ite_true, ite_false]
     split <;> split <;> omega
-  · simp only [b, ite_false, show r ≠ 24 by omega]
+  · simp only [b, ite_false]
+    have := lane_slot hj
     omega
 
 /-- Every Keccak round gate sits below the ordinary gates. -/

@@ -12,7 +12,7 @@ of the 22 dense ports (`evaluatePoint`) and adds the extra kernel's two forms (`
 
 * `evaluate_spec`: from memory holding the points where `readPoints` leaves them, and zero words
   at `0xa00` and `0xa20`, `evaluatePoint` leaves `krConstClosed exitCells` at `0xa80`,
-  `krMatrixClosed exitCells` at `0xc40` and the 121 kernel inputs `kernelRegs u v g` where `extra`
+  `krMatrixClosed exitCells` at `0xc40` and the 119 kernel inputs `kernelRegs u v g` where `extra`
   reads them (`KIn`). Stage by stage: the lane weights (`eqs_spec`), the two round blocks
   (`wide_spec`, `narrow_spec`), the constant tail (`constantTail_run`), the shift table
   (`shifts_spec`), the lanes' stencil (`lanes_run`) and the closing block; the blocks' sums over
@@ -34,7 +34,8 @@ open Dreggference.Evm.P3GateField (F)
 open Dreggference.Evm.P3WideField (rep rep_lt rep_inj rep_add)
 open Dreggference.Evm.P3WideLine (Fx Ln Good)
 open Dreggference.Evm.P3RegularS03Run
-open Dreggference.Evm.P3ExitBlocksRun (EPts rw mB portsW hi2 portsN sameR nextR extraN BlockOut wide_spec narrow_spec)
+open Dreggference.Evm.P3ExitBlocksRun (EPts rw mB portsW hi2 portsN sameR nextR extraN BlockOut WideOut
+  dummySame dummyNext wide_spec narrow_spec)
 open Dreggference.Evm.P3OrdinaryTape
 open scoped Dreggference.Evm.P3OrdinaryTape
 open Dreggference.Evm.P3PolyNorm (Px toPx lsub ln_px two_F)
@@ -52,7 +53,8 @@ theorem lanesX_apart : P3RoundLanes.Apart 0x1000 0x1400 0x2a00 0x2200 0x900 0xa6
   constructor <;> (try simp only [P3RoundLanes.Scr]) <;> decide
 
 def ST : List Nat := (List.range 20).map (fun e => 0x400 + 32 * e) ++ (List.range 32).map (fun e => 0x1000 + 32 * e) ++
-  (List.range 24).map (fun e => 0x3400 + 32 * e) ++ (List.range 32).map (fun e => 0x2c00 + 32 * e) ++ [0x3820] ++ [0x920]
+  (List.range 24).map (fun e => 0x3400 + 32 * e) ++ (List.range 32).map (fun e => 0x2c00 + 32 * e) ++
+  (List.range 24).map (fun e => 0x3840 + 32 * e) ++ [0x3820] ++ [0x920]
 def SL : List Nat := (List.range 32).map (fun e => 0x1000 + 32 * e) ++ (List.range 32).map (fun e => 0x1400 + 32 * e) ++
   (List.range 64).map (fun e => 0x2200 + 32 * e) ++ [0x900]
 def SC : List Nat := [0xa60] ++ [0xa00] ++ [0xa20] ++ [0x920] ++ [0xa40] ++ [0x2200]
@@ -65,13 +67,13 @@ theorem okT : P3ExitRegular.constantTail.ok ST = true := by decide +kernel
 theorem okL : lanesX.ok SL = true := by decide +kernel
 theorem okC : P3ExitRegular.close.ok SC = true := by decide +kernel
 
-theorem outT : 0xa80 ∈ P3ExitRegular.constantTail.out ST ∧ 0x4000 + 32 * 119 ∈ P3ExitRegular.constantTail.out ST ∧
-    0x4000 + 32 * 120 ∈ P3ExitRegular.constantTail.out ST := by decide +kernel
+theorem outT : 0xa80 ∈ P3ExitRegular.constantTail.out ST ∧ 0x4000 + 32 * 117 ∈ P3ExitRegular.constantTail.out ST ∧
+    0x4000 + 32 * 118 ∈ P3ExitRegular.constantTail.out ST := by decide +kernel
 theorem outL : 0xa60 ∈ lanesX.out SL ∧ 0xa40 ∈ lanesX.out SL := by decide +kernel
 theorem outC : 0xc40 ∈ P3ExitRegular.close.out SC := by decide +kernel
 
 theorem writesT : ∀ b ∈ P3ExitRegular.constantTail.writes, b = 0xa80 ∨ (0x1800 ≤ b ∧ b + 32 ≤ 0x18e0) ∨
-    (0xc00 ≤ b ∧ b + 32 ≤ 0xce0) ∨ (0x3400 ≤ b ∧ b + 32 ≤ 0x3700) ∨ b = 0x4ee0 ∨ b = 0x4f00 := by decide +kernel
+    (0xc00 ≤ b ∧ b + 32 ≤ 0xce0) ∨ (0x3400 ≤ b ∧ b + 32 ≤ 0x3700) ∨ b = 0x4ea0 ∨ b = 0x4ec0 := by decide +kernel
 theorem writesL : ∀ b ∈ lanesX.writes,
     (0x2a00 ≤ b ∧ b + 32 ≤ 0x2aa0) ∨ b = 0xc00 ∨ b = 0xc20 ∨ b = 0xc40 ∨ b = 0xa60 ∨ b = 0xa40 := by decide +kernel
 theorem writesC : ∀ b ∈ P3ExitRegular.close.writes, 0xc00 ≤ b ∧ b + 32 ≤ 0xc60 := by decide +kernel
@@ -102,7 +104,7 @@ theorem closeX_matrix (ρ : Nat → F) (cs : List (Nat × Nat × BitVec 64)) (U 
 /-! ## The kernel's inputs -/
 
 section Regs
-open Dreggference.Evm.P3ExitTape (kernelRegs bitsOn next)
+open Dreggference.Evm.P3ExitTape (kernelRegs bitsOn)
 open Dsig.Piop.Twist (sumTo sumTo_congr sum_eq_mul_eq_mle)
 variable (u v : List F) (g : F)
 
@@ -123,51 +125,56 @@ theorem kr_v (i : Nat) (hi : i < 20) : kernelRegs u v g (2 + (20 + i)) = v.getD 
 
 theorem kr_g : kernelRegs u v g (2 + 40) = g := rfl
 
-theorem kr_lu (i : Nat) (hi : i < 5) : kernelRegs u v g (43 + i) = tab ((u.drop 6).take 5) (25 + i) := by
+theorem kr_lu (i : Nat) (hi : i < 4) : kernelRegs u v g (43 + i) = tab ((u.drop 6).take 5) (25 + i) := by
   unfold kernelRegs
   rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega),
     if_pos (by omega), show 43 + i - 43 = i by omega]
 
-theorem kr_lv (i : Nat) (hi : i < 5) : kernelRegs u v g (48 + i) = tab ((v.drop 6).take 5) (25 + i) := by
+theorem kr_lv (i : Nat) (hi : i < 4) : kernelRegs u v g (47 + i) = tab ((v.drop 6).take 5) (25 + i) := by
   unfold kernelRegs
   rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega),
-    if_neg (by omega), if_pos (by omega), show 48 + i - 48 = i by omega]
+    if_neg (by omega), if_pos (by omega), show 47 + i - 47 = i by omega]
 
 theorem kr_corr (hu : u.length = 20) (hv : v.length = 20) (i : Nat) (hi : i < 64) :
-    kernelRegs u v g (53 + i) = P3RoundShifts.corrC (u.take 6) (v.take 6) i := by
+    kernelRegs u v g (51 + i) = P3RoundShifts.corrC (u.take 6) (v.take 6) i := by
   unfold kernelRegs
   rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega),
-    if_neg (by omega), if_neg (by omega), if_pos (by omega), show 53 + i - 53 = i by omega, total_range]
+    if_neg (by omega), if_neg (by omega), if_pos (by omega), show 51 + i - 51 = i by omega, total_range]
   unfold P3RoundShifts.corrC
   rw [show (u.take 6).length = 6 by simp [hu]]
 
-theorem kr_117 : kernelRegs u v g 117 = sameR u v 13 := rfl
-theorem kr_119 : kernelRegs u v g 119 = total ((List.range 24).map (rw u 13)) := rfl
-
-theorem kr_118 : kernelRegs u v g 118 = nextR u v 13 31 := by
-  show total ((List.range 24).map fun r => mul (rw u 13 r) (rw v 13 (next r))) = _
-  unfold nextR
-  rw [total_range_succ 23 (fun r => mul (rw u 13 r) (rw v 13 (next r))),
-    total_range_succ 23 (fun r => mul (rw u 13 r) (rw v 13 (r + 1))),
-    total_map_congr (g := fun r => mul (rw u 13 r) (rw v 13 (r + 1)))
-    fun r hr => by
-      have := List.mem_range.1 hr
-      unfold next; rw [if_neg (by omega)]]
-  exact P3PolyNorm.px_eq two_F (fun i => [total ((List.range 23).map fun r => mul (rw u 13 r) (rw v 13 (r + 1))),
-      rw u 13 23, rw v 13 24, rw v 13 31].getD i zero)
-    (.a (.v 0) (.m (.v 1) (.v 3))) (.a (.a (.v 0) (.m (.v 1) (.v 2))) (.m (.v 1) (.a (.v 2) (.v 3))))
+/-- Rows 3 to 26 are rows 0 to 23 with rows 0 to 2 and 24 to 26 added, in characteristic two. -/
+theorem rows_shift (f : Nat → F) :
+    total ((List.range 24).map fun r => f (r + 3)) =
+      add (total ((List.range 24).map f)) (total (P3ExitRegular.dummyRows.map f)) := by
+  have h := P3PolyNorm.px_eq two_F f (P3PolyNorm.Px.sum ((List.range 24).map fun r => .v (r + 3)))
+    (.a (P3PolyNorm.Px.sum ((List.range 24).map .v)) (P3PolyNorm.Px.sum (P3ExitRegular.dummyRows.map .v)))
     (by decide +kernel)
+  rw [P3PolyNorm.eval_sum, List.map_map] at h
+  show _ = add _ _
+  refine h.trans ?_
+  show add ((P3PolyNorm.Px.sum _).eval f) ((P3PolyNorm.Px.sum _).eval f) = _
+  rw [P3PolyNorm.eval_sum, P3PolyNorm.eval_sum, List.map_map, List.map_map]
+  rfl
 
-theorem kr_120 (hu : u.length = 20) : kernelRegs u v g 120 =
-    total ((List.range 24).map fun k => mul (rw u 13 k) (bitsVal (u.take 6) (rcF k))) := by
-  show total ((List.range 24).map fun r => mul (rw u 13 r) (bitsOn (P3ExitGraph.rcAt 22 r) (u.take 6))) = _
+theorem kr_115 : kernelRegs u v g 115 = dummySame u v :=
+  rows_shift fun r => mul (rw u 15 r) (rw v 15 r)
+
+theorem kr_116 : kernelRegs u v g 116 = dummyNext u v :=
+  rows_shift fun r => mul (rw u 15 r) (rw v 15 (r + 1))
+
+theorem kr_117 : kernelRegs u v g 117 = total ((List.range 24).map fun k => rw u 15 (k + 3)) := rfl
+
+theorem kr_118 (hu : u.length = 20) : kernelRegs u v g 118 =
+    total ((List.range 24).map fun k => mul (rw u 15 (k + 3)) (bitsVal (u.take 6) (rcF k))) := by
+  show total ((List.range 24).map fun r => mul (rw u 15 (r + 3)) (bitsOn (P3ExitGraph.rcAt 22 r) (u.take 6))) = _
   refine total_map_congr fun r _ => ?_
   rw [bitsVal_on (u.take 6) (by simp [hu]),
     show P3ExitGraph.rcAt 22 r = rcF r by unfold P3ExitGraph.rcAt; simp [P3ExitGraph.short]]
 
 end Regs
 
-#assert_std_axioms bitsVal_on kr_u kr_v kr_lu kr_lv kr_corr kr_118 kr_120
+#assert_std_axioms bitsVal_on kr_u kr_v kr_lu kr_lv kr_corr rows_shift kr_115 kr_116 kr_118
 
 /-! ## The evaluator -/
 
@@ -176,7 +183,7 @@ open Dreggference.Evm.P3ExitTape (kernelRegs exitCells)
 open Dreggference.Evm.P3ExitCellSums (cells_one cells_iota cells_same cells_next)
 
 /-- After the constant part: the points, the lane weights, the cells' two agreements, the round
-gates' constant and the four saved round contractions. -/
+gates' constant and the dummy ports' four round sums. -/
 structure AfterConst (u v : List F) (g : F) (G : Nat → UInt8) : Prop where
   pts : EPts u v g G
   ul : Words G 0x1000 32 (tab ((u.drop 6).take 5))
@@ -184,7 +191,7 @@ structure AfterConst (u v : List F) (g : F) (G : Nat → UInt8) : Prop where
   sr : val G 0xa00 = rep (total (exitCells.map fun x => mul (tab (u.drop 11) x.1) (tab (v.drop 11) x.1)))
   nr : val G 0xa20 = rep (total (exitCells.map fun x => mul (tab (u.drop 11) x.1) (tab (v.drop 11) x.2.1)))
   off : val G 0xa80 = rep (krConstClosed exitCells (u.take 6) ((u.drop 6).take 5) (u.drop 11) g)
-  saved : ∀ i, i < 4 → val G (0x4000 + 32 * (117 + i)) = rep (kernelRegs u v g (117 + i))
+  saved : ∀ i, i < 4 → val G (0x4000 + 32 * (115 + i)) = rep (kernelRegs u v g (115 + i))
 
 variable {u v : List F} {g : F}
 variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
@@ -193,7 +200,7 @@ variable (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide
 include hR hE hfn hrank
 
 /-- **ExitP's constant part**: the two round blocks and the constant tail leave the cells' two
-agreements at `0xa00` and `0xa20`, the round gates' constant at `0xa80` and registers 117 to 120. -/
+agreements at `0xa00` and `0xa20`, the round gates' constant at `0xa80` and registers 115 to 118. -/
 theorem constant_spec (hu : u.length = 20) (hv : v.length = 20) {M : Nat → UInt8} (h0 : EPts u v g M)
     (ul0 : Words M 0x1000 32 (tab ((u.drop 6).take 5))) (vl0 : Words M 0x1400 32 (tab ((v.drop 6).take 5)))
     (hz0 : val M 0xa00 = rep zero) (hz1 : val M 0xa20 = rep zero) :
@@ -201,23 +208,27 @@ theorem constant_spec (hu : u.length = 20) (hv : v.length = 20) {M : Nat → UIn
       P3ExitRegular.constantPart := by
   show EvmHoare _ _ _ _ _ _ _ (.seq (P3ExitRegular.blockRounds true) (.seq (P3ExitRegular.blockRounds false)
     P3ExitRegular.constantTail.stmt))
-  refine hoare_seq (wide_spec hR hE hfn hrank hu hv h0 hz0 hz1) (hoare_lift fun G3 ⟨p3, s3, n3, wt3, k3⟩ => ?_)
-  have ul3 := ul0.keep k3 (by decide) fun e he => by unfold BlockOut; omega
-  have vl3 := vl0.keep k3 (by decide) fun e he => by unfold BlockOut; omega
+  refine hoare_seq (wide_spec hR hE hfn hrank hu hv h0 hz0 hz1)
+    (hoare_lift fun G3 ⟨p3, s3, n3, wt3, r115, r116, du3, k3⟩ => ?_)
+  have ul3 := ul0.keep k3 (by decide) fun e he => by unfold WideOut; omega
+  have vl3 := vl0.keep k3 (by decide) fun e he => by unfold WideOut; omega
   refine hoare_seq (narrow_spec hR hE hfn hrank hu hv p3 s3 n3 wt3)
-    (hoare_lift fun G4 ⟨p4, s4, n4, wt4, tu4, a4, r117, r118, k4⟩ => ?_)
+    (hoare_lift fun G4 ⟨p4, s4, n4, wt4, tu4, a4, k4⟩ => ?_)
   have ul4 := ul3.keep k4 (by decide) fun e he => by unfold BlockOut; omega
   have vl4 := vl3.keep k4 (by decide) fun e he => by unfold BlockOut; omega
+  have du4 := du3.keep k4 (by decide) fun e he => by unfold BlockOut; omega
+  have r115' := one_keep r115 k4 (by decide) (by unfold BlockOut; omega)
+  have r116' := one_keep r116 k4 (by decide) (by unfold BlockOut; omega)
   refine hoare_weaken (fun _ h => h) (fun t ⟨G5, ht, o5, k5⟩ => ⟨G5, ht, ?_⟩) (fun _ h => h)
     (ln_at hR hfn hrank P3ExitRegular.constantTail ST goodT okT
-      (ex_app (ex_app (ex_app (ex_app (ex_app (ex_words p4.u) (ex_words ul4)) (ex_words wt4)) (ex_words tu4))
-        (ex_one a4)) (ex_one p4.g2)))
+      (ex_app (ex_app (ex_app (ex_app (ex_app (ex_app (ex_words p4.u) (ex_words ul4)) (ex_words wt4)) (ex_words tu4))
+        (ex_words du4)) (ex_one a4)) (ex_one p4.g2)))
   have tr := P3ExitTailRun.constantTail_run (vals G4) u hu (tab ((u.drop 6).take 5))
-    (fun k => add (rw u 15 k) (mul (rw u 13 k) (hi2 u))) (rw u 13) (hi2 u) (mul g g)
+    (fun k => add (rw u 15 k) (mul (rw u 13 k) (hi2 u))) (rw u 13) (fun k => rw u 15 (k + 3)) (hi2 u) (mul g g)
     (fun i hi => vals_words p4.u hi) (fun j hj => vals_words ul4 (by omega)) (fun k hk => vals_words wt4 hk)
-    (fun k hk => vals_words tu4 (by omega)) (vals_of a4) (vals_of p4.g2)
+    (fun k hk => vals_words tu4 (by omega)) (fun k hk => vals_words du4 hk) (vals_of a4) (vals_of p4.g2)
   have w5 : ∀ a, (a + 32 ≤ 0xa80 ∨ (0xaa0 ≤ a ∧ a + 32 ≤ 0xc00) ∨ (0xce0 ≤ a ∧ a + 32 ≤ 0x1800) ∨
-      (0x18e0 ≤ a ∧ a + 32 ≤ 0x3400) ∨ (0x3700 ≤ a ∧ a + 32 ≤ 0x4ee0)) →
+      (0x18e0 ≤ a ∧ a + 32 ≤ 0x3400) ∨ (0x3700 ≤ a ∧ a + 32 ≤ 0x4ea0)) →
       ∀ b ∈ P3ExitRegular.constantTail.writes, a + 32 ≤ b ∨ b + 32 ≤ a := fun a ha b hb => by
     have := writesT b hb; omega
   refine ⟨p4.keep k5 fun a h1 h2 => w5 a (.inl (by omega)),
@@ -228,17 +239,17 @@ theorem constant_spec (hu : u.length = 20) (hv : v.length = 20) {M : Nat → UIn
   · rw [o5 _ outT.1, tr.1, krConstClosed, cells_one u hu, cells_iota u hu, mul_comm (total ((List.range 25).map _))]
   · intro i hi
     rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl
-    · rw [one_keep r117 k5 (by decide) (w5 _ (.inr (.inr (.inr (.inr ⟨by decide, by decide⟩))))), kr_117]
-    · rw [one_keep r118 k5 (by decide) (w5 _ (.inr (.inr (.inr (.inr ⟨by decide, by decide⟩))))), kr_118]
-    · rw [o5 _ outT.2.1, tr.2.1, kr_119]
-    · rw [o5 _ outT.2.2, tr.2.2, kr_120 u v g hu]
+    · rw [one_keep r115' k5 (by decide) (w5 _ (.inr (.inr (.inr (.inr ⟨by decide, by decide⟩))))), kr_115]
+    · rw [one_keep r116' k5 (by decide) (w5 _ (.inr (.inr (.inr (.inr ⟨by decide, by decide⟩))))), kr_116]
+    · rw [o5 _ outT.2.1, tr.2.1, kr_117]
+    · rw [o5 _ outT.2.2, tr.2.2, kr_118 u v g hu]
 
 #assert_std_axioms constant_spec
 
 /-- **ExitP's evaluator stages.** From memory holding the gate point, the table point, `γ` and
 `γ²` where `readPoints` puts them, and zero words at `0xa00` and `0xa20`, `evaluatePoint` leaves the
 round gates' constant at `0xa80` and their matrix reading at `0xc40`, both in closed form, and the
-kernel's 121 inputs where `extra` reads them; or halts exceptionally. -/
+kernel's 119 inputs where `extra` reads them; or halts exceptionally. -/
 theorem evaluate_spec (hu : u.length = 20) (hv : v.length = 20) {M : Nat → UInt8} (h0 : EPts u v g M)
     (hz0 : val M 0xa00 = rep zero) (hz1 : val M 0xa20 = rep zero) :
     EvmHoare fns ctx rank hidden (Line w M [])
@@ -290,7 +301,7 @@ theorem evaluate_spec (hu : u.length = 20) (hv : v.length = 20) {M : Nat → UIn
   have off6 := one_keep c5.off k6 (by decide) ⟨.inl (by decide), .inl (by decide), .inl (by decide)⟩
   have sr6 := one_keep c5.sr k6 (by decide) ⟨.inl (by decide), .inl (by decide), .inl (by decide)⟩
   have nr6 := one_keep c5.nr k6 (by decide) ⟨.inl (by decide), .inl (by decide), .inl (by decide)⟩
-  have sv6 : ∀ i, i < 4 → val G6 (0x4000 + 32 * (117 + i)) = rep (kernelRegs u v g (117 + i)) := fun i hi =>
+  have sv6 : ∀ i, i < 4 → val G6 (0x4000 + 32 * (115 + i)) = rep (kernelRegs u v g (115 + i)) := fun i hi =>
     one_keep (c5.saved i hi) k6 (by omega) ⟨.inr (by omega), .inr (by omega), .inr (by omega)⟩
   -- the lanes' stencil
   refine hoare_seq (ln_at hR hfn hrank lanesX SL goodL okL
@@ -324,7 +335,7 @@ theorem evaluate_spec (hu : u.length = 20) (hv : v.length = 20) {M : Nat → UIn
   have off7 := one_keep off6 k7 (by decide) (w7 _ (.inr (.inl rfl)))
   have sr7 := one_keep sr6 k7 (by decide) (w7 _ (.inl ⟨by decide, by decide⟩))
   have nr7 := one_keep nr6 k7 (by decide) (w7 _ (.inl ⟨by decide, by decide⟩))
-  have sv7 : ∀ i, i < 4 → val G7 (0x4000 + 32 * (117 + i)) = rep (kernelRegs u v g (117 + i)) := fun i hi =>
+  have sv7 : ∀ i, i < 4 → val G7 (0x4000 + 32 * (115 + i)) = rep (kernelRegs u v g (115 + i)) := fun i hi =>
     one_keep (sv6 i hi) k7 (by omega) (w7 _ (.inr (.inr (.inr (by omega)))))
   -- the closing word
   refine hoare_weaken (fun _ h => h) (fun t ⟨G8, ht, o8, k8⟩ => ⟨G8, ht, ?_, ?_, ?_⟩) (fun _ h => h)
