@@ -1,5 +1,11 @@
 # What survives a handoff?
 
+**Scope correction.** The wallet experiments below use a Python
+controller for custody, signing, reservations and reconciliation. The
+history and archive readers also make decisions in Python. Lean and
+Rust check specific parts. The [native handoff audit](consensus-native.md)
+identifies each boundary and the separate Rust market-to-Lair path.
+
 16 December 2026. Private workshop runs on hbox, with two CPU threads
 per build or verifier and at most 10 GiB per heavy job. These are
 independent local exercises. Only the wallet controller submits

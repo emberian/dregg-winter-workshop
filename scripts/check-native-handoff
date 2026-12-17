@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Build the existing Rust node test executable. The selected consumers,
+# including the children of the sponsor interruption test, run without PATH.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 DSIG_THREADS=2
+export SWARM_MEM_MAX=${SWARM_MEM_MAX:-10G} CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
+runner=()
+if command -v swarm-build >/dev/null; then runner=(swarm-build); fi
+"${runner[@]}" lean +leanprover/lean4:v4.37.0-rc2 -j2 docs/notes/MarketAllocation.lean
+exe=$("${runner[@]}" cargo test --offline --locked -j2 -p dreggference-node --lib \
+    --no-run --message-format=json-render-diagnostics |
+    jq -ers '[.[] | select(.reason == "compiler-artifact" and
+        .target.name == "dreggference_node" and .profile.test and .executable != null)
+        | .executable] | if length == 1 then .[0] else error("expected node tests") end')
+run() {
+    "${runner[@]}" env -i PATH=/nonexistent RAYON_NUM_THREADS=2 DSIG_THREADS=2 \
+        "$exe" --test-threads=1 "$@"
+}
+suite=worker_discovery::full_pass
+case_name=$suite::decision::tests::two_native_holds_survive_owner_exit_and_interrupted_publication
+run --list --exact "$case_name" | grep -Fx "$case_name: test"
+run "$suite::" chain::payword::tests::
+broker=$("${runner[@]}" cargo build --offline --locked -j2 --profile test \
+    -p dreggference-sdk --example shared_service --message-format=json-render-diagnostics |
+    jq -ers '[.[] | select(.reason == "compiler-artifact" and
+        .target.name == "shared_service" and .executable != null)
+        | .executable] | if length == 1 then .[0] else error("expected shared broker") end')
+"${runner[@]}" env -i PATH=/nonexistent RAYON_NUM_THREADS=2 DSIG_THREADS=2 "$broker" --synthetic
+if [[ -n "${DREGG_BONSAI_2B_GGUF:-}" ]]; then
+    model_case=$suite::queue::disruption::registered_worker_reopens_without_rebooking
+    run --list --exact "$model_case" | grep -Fx "$model_case: test"
+    "${runner[@]}" env -i PATH=/nonexistent RAYON_NUM_THREADS=2 DSIG_THREADS=2 \
+        DREGG_BONSAI_2B_GGUF="$DREGG_BONSAI_2B_GGUF" \
+        "$exe" --exact --ignored "$model_case"
+fi
