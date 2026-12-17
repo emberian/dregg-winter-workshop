@@ -93,18 +93,23 @@ and costs a little over twice a Step.
 
 Keccak rows of each key, from `Cycle::hash_rows` (the Merkle-path rows are
 reserved for every key of a registration, whether it verifies a child or
-not). The tree rows are from the run of 2026-12-17 10:16 on the tree at
-`009e5ec7d`, in which a fold's stream is its two answers and its quotient
-and a tree has four keys; before that change a tree's Step took 1,441
-transcript calls and its Join 3,048. The chain rows were measured before
-it and should each have about 210 fewer transcript calls now.
+not). The tree rows are from the run of 2026-12-17 14:39 on the tree at
+`08e284d91` (payment trees, test `cycle_merge` and `cycle_shared`): a
+fold's stream is its two answers and its quotient, a tree has four keys,
+and a child's statement and prior claims enter its transcript once. The
+chain rows were measured before both changes and should each have about
+320 fewer transcript calls now.
 
 | Registration | Rows | Merkle paths | Transcript calls | Free |
 |---|---:|---:|---:|---:|
 | Chain, 27 variables, Step (before) | 8,192 | 5,092 | 1,372 | 1,727 |
 | Chain, 28 variables, Step (before) | 16,384 | 5,307 | 1,390 | 9,686 |
-| Tree, Step | 16,384 | 10,614 | 1,231 | 4,538 |
-| Tree, Join and the fourth key | 16,384 | 10,614 | 2,490 | 3,279 |
+| Tree of two, Step | 16,384 | 10,614 | 1,125 | 4,644 |
+| Tree of two, Join | 16,384 | 10,614 | 2,278 | 3,491 |
+| Tree of two, the fourth key | 16,384 | 10,614 | 2,080 | 3,689 |
+| Tree of four, Step | 16,384 | 11,571 | 1,175 | 3,637 |
+| Tree of four, Join | 16,384 | 11,571 | 2,378 | 2,434 |
+| Tree of four, the fourth key | 16,384 | 11,571 | 4,184 | 626 |
 
 The times in the first table predate the prover-core seat's work. In that
 10:16 run (four threads, load average 12) the payment tree's leaf proved
@@ -125,46 +130,74 @@ statement of its own).
 
 The fourth key of a tree (kind 3) verifies one opening of both its
 children's tables in circuit (`Cycle::join_shared`, `panzk-zkvm` test
-`cycle_shared`). Its transcript is 2,292 Keccak rows against the Join
-key's 2,490, on the same 10,614 rows reserved for paths (it uses 7,395 of
-them). Measured on hbox on 2026-12-17 12:10, four threads, load average
-about 50 on 24 threads, so the times are indicative; the whole test
-process peaked at 2.62 GB:
+`cycle_shared`). Its transcript is 2,080 Keccak rows against the Join
+key's 2,278 and a Step's 1,125, on the same 10,614 rows reserved for paths
+(it uses 7,395 of them). These counts are after `08e284d91`: a child's
+statement and its four prior claims enter its transcript once, which took
+109 calls per child off every recursive key (a Step had 1,234, a Join
+2,496, the fourth key 2,298). Measured on hbox on 2026-12-17 14:43 in a
+quiet window, four threads, load average 9 to 10 on 24 threads; the whole
+test process peaked at 2.73 GB:
 
 | | Shared Join (kind 3) | Verifier Join of the same two children |
 |---|---:|---:|
-| Children | held in 4.09 s + 4.92 s | closed in 5.60 s + 5.47 s |
-| Join | 9.28 s | 6.84 s |
-| Total prove | 18.29 s | 17.91 s |
-| Receipt bytes | 351,560 | 349,976 |
-| Verify | 63 ms | 65 ms |
+| Children | held in 1.59 s + 1.57 s | closed in 2.91 s + 1.89 s |
+| Join | 3.71 s | 2.44 s |
+| Receipt bytes | 347,664 | 351,632 |
+| Verify | 23 ms | 24 ms |
 
-At two children the shared Join saves the children's openings and pays one
-opening of two tables, so the totals are about equal; its purpose is a
-node of four children, which an opening per child does not fit.
+The first closed child includes the process's first proof. At two children
+the shared Join saves the children's openings and pays one opening of two
+tables, so the totals are about equal; its purpose is a node of four
+children, which an opening per child does not fit.
 
 A tree whose fourth key takes four children (`Cycle::register_tree_with`)
 has child slots of one-table size for the third and fourth child: data at
-21 variables, paths for the first tree only, fibers at 23. Measured for
-the payment tree on hbox on 2026-12-17 (registration only): every key has
-124 regions (of 128), link dimensions 32 (of 43) and 26 outer variables (of
-31); the paths reserve 11,571 of the 16,384 Keccak rows, leaving 4,813; and
-the fourth key's transcript is 4,620 permutation calls:
+21 variables, paths for the first tree only, fibers at 23. For the payment
+tree every key has 124 regions (of 128), link dimensions 32 (of 43) and 26
+outer variables (of 31); 2,453,504 of the table's 2^28 bits are free
+(87,408,640 in a tree of two); the paths reserve 11,571 of the 16,384
+Keccak rows, leaving 4,813; a Step's transcript is 1,175 permutation
+calls, a Join's 2,378 and the fourth key's 4,184:
 
 | Part of the fourth key's transcript | Calls |
 |---|---:|
 | a child's statement | 91 |
 | a child's Keccak argument | 467 |
 | a child's lookup | 82 |
-| a child's unified argument, at 124 regions | 396 |
-| each child, with one call to align | 1,037 |
+| a child's unified argument, at 124 regions | 287 |
+| each child, with one call to align | 928 |
 | the one opening of four tables | 291 |
 | four links and three merges | 182 |
 
-It does not register: a key's tape is at most 4,096 calls, the 2^16 stream
-words that the fresh point's sixteen transcript powers index. A
-seventeenth power lifts that limit, and the rows then fit with about 190 to
-spare for the join program's digest blocks and hashes.
+That tape is past the 4,096 calls that sixteen binary powers of the
+transcript coordinate index, so the fresh claims of this registration
+carry seventeen (`Cycle::transcript_powers`; the number is registration
+data, sized from the longest tape, `a221849c0`). The fourth key has 626
+Keccak rows left for the join program's digest blocks and hashes over its
+three applications, a Step key 3,637.
+
+Four held Steps joined in one node, beside the same four Steps closed and
+joined by three verifier Joins of the same registration (`cycle_shared`
+test `four_held_payment_nodes_join_under_one_opening`; hbox, 2026-12-17
+14:41, quiet window, four threads, load average 10 on 24 threads;
+registration 1.87 s; the whole test process peaked at 4.70 GB):
+
+| | One shared Join of four | Three verifier Joins |
+|---|---:|---:|
+| Children | held in 1.64, 1.66, 1.83, 1.81 s | closed in 2.33, 2.20, 2.18, 2.08 s |
+| Joins | 5.36 s | 2.61 + 2.98 + 2.79 s |
+| Total prove | 12.30 s | 17.17 s |
+| Nodes | 1 | 3 |
+| Receipt bytes | 352,400 | 354,408 |
+| Verify | 35 ms | 26 ms |
+
+In the tree of two, the same four Steps closed and joined by three verifier
+Joins take about 4 x 1.9 s + 3 x 2.4 s = 14.9 s from the rows above (not
+run as one test), so the node of four is about a sixth less proving than
+the fastest alternative, in one node instead of three; a receiver pays
+about 10 ms more for the longer tape. What a tree of four costs is room:
+its table is nearly full, so its programs must be small.
 
 ## Reproduce
 
