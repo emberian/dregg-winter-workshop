@@ -571,4 +571,111 @@ theorem chunk_weight_outside (ulo uhi : List F) (e k L R j : Nat) (hk : uhi.leng
     prodAt_bitPairs _ _ _ hRb, ite_eq_right_of_eq_false _ _ (eq_false hj)]
   grind
 
+/-! ## Chained copies
+
+`sidecar.rs`, `ChainPin`: copy `c` takes a running value from copy `c - 1`. For each chained
+pair of input slots `(ins_j, outs_j)`, public start `init_j` and public end `fin_j`, over the
+`N = 2^k` blocks of the batch, the verifier adds two weight terms under the product table
+`geoPairs σ k` on the copy bits (entry `c` is `σ^c`, `prodAt_geoPairs`; at a placed slot the term
+weighs copy `c` by `σ^c`, `chain_weight_placed`): slot `ins_j` with scale `1` and slot `outs_j`
+with scale `-σ`, and sets their claim to `init_j - σ^N fin_j`. `chain_claim`: when copy `0`'s
+ins are `init`, each copy's ins are the previous copy's outs and the last block's outs are `fin`,
+that is the value of the terms, so the honest prover's claim holds; it fills the padding blocks'
+ins and outs with `fin`. A separate single-copy pin (`bitPairs k (n - 1)` on the copy bits) sets
+copy `n - 1`'s outs to `fin`.
+
+The converse, that an accepted claim at a transcript-drawn `σ` gives the relations for every
+block, reads `chain_telescope` as a polynomial identity of degree `N` in `σ` and is the
+Schwartz–Zippel step of the proof system's soundness, which this module does not state. -/
+
+/-- The pairs of `σ^c` on `k` copy bits: bit `t` contributes `1` or `σ^(2^t)`. -/
+def geoPairs (σ : F) : Nat → List (F × F)
+  | 0 => []
+  | k + 1 => (1, σ) :: geoPairs (σ * σ) k
+
+@[simp] theorem geoPairs_length (σ : F) : ∀ k : Nat, (geoPairs σ k).length = k
+  | 0 => rfl
+  | k + 1 => by simp [geoPairs, geoPairs_length _ k]
+
+theorem pow_sq_eq (σ : F) : ∀ m : Nat, (σ * σ) ^ m = σ ^ (2 * m)
+  | 0 => by rw [Nat.mul_zero, Semiring.pow_zero, Semiring.pow_zero]
+  | m + 1 => by
+    rw [Semiring.pow_succ, pow_sq_eq σ m, show 2 * (m + 1) = 2 * m + 1 + 1 by omega,
+      Semiring.pow_succ, Semiring.pow_succ]
+    grind
+
+/-- **Entry `c` of the geometric table is `σ^c`.** -/
+theorem prodAt_geoPairs (σ : F) : ∀ (k c : Nat), c < 2 ^ k → prodAt (geoPairs σ k) c = σ ^ c
+  | 0, c, h => by
+    have : c = 0 := by simpa using h
+    subst this; simp only [geoPairs, prodAt, ↓reduceIte, Semiring.pow_zero]
+  | k + 1, c, h => by
+    simp only [geoPairs, prodAt]
+    rw [prodAt_geoPairs (σ * σ) k (c / 2) (by rw [Nat.pow_succ] at h; omega), pow_sq_eq]
+    rcases Nat.mod_two_eq_zero_or_one c with hc | hc
+    · rw [show σ ^ c = σ ^ (2 * (c / 2)) by congr 1; omega]
+      simp only [hc, show ¬ (0 = 1) by decide, ↓reduceIte]; grind
+    · rw [show σ ^ c = σ ^ (2 * (c / 2) + 1) by congr 1; omega, Semiring.pow_succ]
+      simp only [hc, ↓reduceIte]; grind
+
+/-- **A chain term at a placed slot.** The term on slot `x` of a region of `2^e` slots per copy at
+`R` in `2^L` slots, with `geoPairs σ k` on the copy bits and the region's index above, weighs the
+slot holding copy `c`'s value by `s σ^c`. -/
+theorem chain_weight_placed (σ s : F) (e k L R x c : Nat) (hR : R % 2 ^ (e + k) = 0)
+    (hRL : R < 2 ^ L) (hL : e + k ≤ L) (hx : x < 2 ^ e) (hc : c < 2 ^ k) :
+    termVal e [(x, s)] (geoPairs σ k ++ bitPairs (L - (e + k)) (R / 2 ^ (e + k))) (R + x + 2 ^ e * c) =
+      s * σ ^ c := by
+  obtain ⟨Q, rfl⟩ : ∃ Q, R = 2 ^ (e + k) * Q := ⟨_, (Nat.mul_div_cancel' (Nat.dvd_of_mod_eq_zero hR)).symm⟩
+  have hQ : 2 ^ (e + k) * Q / 2 ^ (e + k) = Q := Nat.mul_div_cancel_left _ (Nat.two_pow_pos _)
+  have hQL : Q < 2 ^ (L - (e + k)) := by
+    rw [← hQ, Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _), ← Nat.pow_add, Nat.sub_add_cancel hL]; exact hRL
+  have hj : 2 ^ (e + k) * Q + x + 2 ^ e * c = x + 2 ^ e * (c + 2 ^ (geoPairs σ k).length * Q) := by
+    simp only [geoPairs_length]
+    rw [Nat.pow_add, Nat.mul_add, ← Nat.mul_assoc]; grind
+  unfold termVal
+  rw [hQ, hj, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hx, Nat.add_mul_div_left _ _ (Nat.two_pow_pos e),
+    Nat.div_eq_of_lt hx, Nat.zero_add, prodAt_append _ _ _ _ (by simpa using hc), prodAt_bitPairs _ _ _ hQL,
+    prodAt_geoPairs σ k c hc]
+  simp only [lsum_cons, lsum_nil, ↓reduceIte]
+  grind
+
+/-- **Telescoping**, with `N = M + 1`. -/
+theorem chain_telescope_succ (σ : F) (a b : Nat → F) : ∀ M : Nat,
+    lsum (List.range (M + 1)) (fun c => σ ^ c * a c) - σ * lsum (List.range (M + 1)) (fun c => σ ^ c * b c) =
+      (a 0 - σ ^ (M + 1) * b M) + lsum (List.range M) (fun c => σ ^ (c + 1) * (a (c + 1) - b c))
+  | 0 => by
+    simp only [List.range_one, lsum_cons, lsum_nil, List.range_zero, Semiring.pow_zero, Nat.zero_add,
+      Semiring.pow_one]
+    grind
+  | M + 1 => by
+    have ih := chain_telescope_succ σ a b M
+    rw [lsum_range_succ (fun c => σ ^ c * a c) (M + 1), lsum_range_succ (fun c => σ ^ c * b c) (M + 1),
+      lsum_range_succ (fun c => σ ^ (c + 1) * (a (c + 1) - b c)) M]
+    rw [show σ ^ (M + 1 + 1) = σ ^ (M + 1) * σ from Semiring.pow_succ _ _]
+    grind
+
+/-- **The geometric chain sum telescopes**: for any `a b : Nat → F` and `N ≥ 1`,
+`Σ_{c<N} σ^c a c - σ Σ_{c<N} σ^c b c` is `a 0 - σ^N b (N - 1)` plus
+`Σ_{c < N - 1} σ^(c+1) (a (c + 1) - b c)`. -/
+theorem chain_telescope (σ : F) (a b : Nat → F) (N : Nat) (hN : 1 ≤ N) :
+    lsum (List.range N) (fun c => σ ^ c * a c) - σ * lsum (List.range N) (fun c => σ ^ c * b c) =
+      (a 0 - σ ^ N * b (N - 1)) + lsum (List.range (N - 1)) (fun c => σ ^ (c + 1) * (a (c + 1) - b c)) := by
+  obtain ⟨M, rfl⟩ : ∃ M, N = M + 1 := ⟨N - 1, by omega⟩
+  rw [Nat.add_sub_cancel]
+  exact chain_telescope_succ σ a b M
+
+/-- **The chain claim.** If block `0`'s chained value `a 0` is `i`, each block's `a (c + 1)` is the
+previous block's `b c`, and the last block's `b (N - 1)` is `f`, the verifier's two terms sum to
+`i - σ^N f`. The prover discharges the hypotheses: `Sidecar::prove_chained` checks them on the
+real copies and writes `f` into both slots of every padding block. -/
+theorem chain_claim (σ i f : F) (a b : Nat → F) (N : Nat) (hN : 1 ≤ N) (h0 : a 0 = i)
+    (hlink : ∀ c, c + 1 < N → a (c + 1) = b c) (hfin : b (N - 1) = f) :
+    lsum (List.range N) (fun c => σ ^ c * a c) - σ * lsum (List.range N) (fun c => σ ^ c * b c) =
+      i - σ ^ N * f := by
+  rw [chain_telescope σ a b N hN,
+    lsum_congr _ (fun _ => (0 : F)) _ fun c hc => by
+      rw [hlink c (by have := List.mem_range.1 hc; omega)]; grind,
+    lsum_zero, h0, hfin]
+  grind
+
 end Dsig.Sidecar.Succinct
