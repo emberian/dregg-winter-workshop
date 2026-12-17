@@ -187,12 +187,34 @@ The same Merkle-climb book at four depths, default schedule:
 Twenty times the work adds 28 KB, and of that 24 KB is the step to the next
 table size; the part outside the opening grows by 4.2 KB. Within a size class
 a further step is close to free in bytes: mask slots grow with the logarithm
-of the lane count. So many small turns proved together cost one opening. The
-2²¹-bit row leaves about 14,400 words beside a 4,000-word bank: sixteen tab
-turns at about 850 words each, near 134 KB for all, 8.4 KB a turn against
-105 KB alone. That is the table's arithmetic; no book that loops over tab
-turns exists yet to measure. The prover of such a batch holds every turn's
-witness, and nothing is settled between its turns.
+of the lane count. So many small turns proved together cost one opening.
+
+The batch book (`SemVmProgram::embedded_tab_batch`, Lean
+[`SemVmTabBatch`](../lean/PanZk/Zkvm/SemVmTabBatch.lean), `tab_batch_sound`)
+proves `n` tab escrow calls under one call context: the escrow is opened
+against `pre_root` once, each call is one lane of a loop region that carries
+the eight cells and three totals to the next by an adjacent call, and the
+last lane hashes the cells into the post-state root. The operations are
+read from the arena and are not public; the totals (accepted calls, asset,
+sum of deltas) are. `what_a_turn_costs_in_a_batch` in the cost test, hbox,
+`DSIG_THREADS=4`, December 17, load average 30 to 56 (times are not quiet;
+bytes are exact):
+
+| Calls | Data words | Mask slots | Table | Default | Per call | Everyday80 per call | Compact per call | Prove per call |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 979 | 971 | 2²¹ bits, rate 1/64 | 141,264 B | 141,264 B | 123,024 B | 112,200 B | 127 ms |
+| 12 | 3,079 | 1,033 | 2²¹ bits, rate 1/64 | 144,840 B | 12,070 B | 10,394 B | 9,541 B | 11.7 ms |
+| 90 | 18,951 | 1,132 | 2²² bits, plan table | 219,816 B | 2,442 B | 2,283 B | none | 1.2 ms |
+
+A further call costs about 200 data words and 325 bytes inside a size class.
+The single-call book is the cheaper proof of one call (104,544 B): the batch
+book's root call carries eighteen words into the loop, which costs a wide
+exec link and an adjacent link, 335 mask slots, and puts even a batch of one
+in the 2²¹-bit class. About 60 calls fit the 2²¹-bit row (near 2.4 KB a
+call); 90 pass it and fall to the plan table's 2²²-bit shape, whose opening
+is 173 KB where the 2²² row below would be 126 KB (near 1.9 KB a call).
+Peak resident memory stayed at 55 MiB to 58 MiB. The prover of a batch holds
+every call's witness, and nothing is settled between its calls.
 
 Past 2²¹ bits the proof falls back to the plan table and more than doubles.
 The sweep covers 2²² to 2²⁴ bits. Against the plan table's shapes at those
