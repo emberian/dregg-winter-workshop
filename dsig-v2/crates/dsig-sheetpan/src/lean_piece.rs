@@ -73,6 +73,8 @@ pub const LINE_ANSWERS: &[u8] = include_bytes!("../descriptors/line_answers.spg"
 pub const LINE_PUBLISH: &[u8] = include_bytes!("../descriptors/line_publish.spg");
 /// `Dsig.Sheetpan.Line.Merge.template`: a Join's merge fold reads the folded claims it merges.
 pub const LINE_MERGE: &[u8] = include_bytes!("../descriptors/line_merge.spg");
+/// `Dsig.Sheetpan.Line.Fixed.template`: the registered Base digest words of a gate, and zero words past it.
+pub const LINE_FIXED: &[u8] = include_bytes!("../descriptors/line_fixed.spg");
 
 /// Install template `bytes` at parameter words `ps` with piece-local
 /// segment `i` at `segs[i]`, decoding it once per `cache`.

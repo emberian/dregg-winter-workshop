@@ -14,8 +14,12 @@ table carries, besides the child verifier, these Lean pieces and circuits:
   block chain `stepDigest perm` of the child's;
 * the gate `CycleCounter.quadStepGate` over the counter segment
   (`cycle_key::build` lowers `quad_step_gate.wprg` row for row):
-  `quadStepGate_sound` states the kind is 0 to 3, the new size is the old
-  plus one and the selector words are the kind's two bits;
+  `quadStepGate_sound` states the kind is 0 to 3, the digest the child is
+  verified under is `pick4` of the kind among the Base and carried
+  digests, the new size is the old plus one and the selector words are
+  the kind's two bits;
+* `Line.Fixed` (`cycle_key::build`): the gate's Base digest words are the
+  registered Base digest and its unused words zero: `LineSound.fixed_words`;
 * `Line.template` (`line_gate::build`), the fold's rows:
   `LineSound.eqs`;
 * `Line.Bind` (`cycle::prepare`): the child's pinned kind and size are
@@ -24,8 +28,9 @@ table carries, besides the child verifier, these Lean pieces and circuits:
   `flagged`;
 * `Line.Answers` (`cycle::prepare`): the proposed weight and correction are
   the child verifier's: `LineSound.answered`;
-* `Line.Publish` (`cycle::publish`): the statement's size and carry are
-  the gate's new size and the folded claim: `LineSound.published`.
+* `Line.Publish` (`cycle::publish`): the statement's kind, carried
+  digests, size and carry are the gate's kind, carried digest words, new
+  size and the folded claim: `LineSound.published`, `published_digests`.
 
 A table on which they all hold is `StepKey.Holds`. The Step shells of the
 experiment `stepped e k p perm sk` are, by definition, the statements of
@@ -34,7 +39,11 @@ whose coins `t` and `b` are the table's fold challenge and projection
 challenge, where the strategy `p` played the fresh point with the proposed
 answers at `past` and the fold of the pinned carry with the fresh claim at
 `b :: past`, and where the child's pinned statement, the fresh point and
-the proposed answers were recorded for verification (`e.pending`). The
+the proposed answers were recorded for verification (`e.pending`) under
+the digest the gate selects for the child (`selected`), the seven words
+the child verifier's statement header is linked to. A statement read as
+`Cycle::read` reads it carries the registration's Step, Join and Shared
+digests (`carries`: `Cycle::public` writes them). The
 coins are drawn by the key's transcript after the child's statement, the
 fresh point, the proposed answers and the quotient are absorbed
 (`Fold::record`, `close`); that a Step receipt the Slab verifier accepts is
@@ -44,9 +53,10 @@ and Fiat–Shamir for its transcript, the assumptions outside `Residual`.
 `step_field` is `Residual.step` for that experiment, with
 `R := Hashed.Relation (portHash perm) sk.c sk.p sk.hs` and
 `H := stepDigest perm`: every row fact of the field (the line fold `Rows`,
-the selector coordinates, the size, `R`, `H`, and that the old claim, the
+the selector coordinates, the size, `R`, `H`, that the old claim, the
 size, the kind and the frame are the child's pinned statement and the
-proposed answers the child verifier's) is a theorem about the emitted
+proposed answers the child verifier's, and that the selected digest is
+`k.digest` of the child's kind, `select`) is a theorem about the emitted
 pieces above; the play, the tape and `pending` are what the experiment's
 shells are. `base_field` is `CycleBase.base_field` on the same experiment
 with Base shells `CycleBase.baseShell`, so one experiment has both fields
@@ -57,8 +67,7 @@ and `shared`; `resolve` and `resolve2` remain assumed.
 Not covered here: that the child verifier's equations hold at the pinned
 statement, the queried coordinates (which `LineSound.bound` ties to the
 fresh point's first coordinates) and the proposed answers, which is what
-`pending` records and `resolve` consumes; that the gate's selected digest
-is the registered digest of the child's kind; and the chain registration's
+`pending` records and `resolve` consumes; and the chain registration's
 Step key (`stepGate`, one selector), which a `Keys` with two selector
 coordinates does not describe.
 -/
@@ -131,15 +140,25 @@ def StepKey.bind (k : StepKey) : Piece := Line.Bind.template.piece k.bindParams
 def StepKey.answers (k : StepKey) : Piece := Line.Answers.template.piece [k.static, k.weight]
 
 /-- `cycle::publish` for a tree Step key: the gate's kind word 46 and new
-    size 41. -/
-def StepKey.publish (k : StepKey) : Piece := Line.Publish.template.piece [k.base, 46, 41, 27, 224]
+    size 41, the carried digests at counter words 0, 7 and 14. -/
+def StepKey.publish (k : StepKey) : Piece := Line.Publish.template.piece [k.base, 46, 41, 27, 224, 1, 0, 7, 14]
+
+/-- `cycle_key::build`'s parameters for `Line.Fixed` on a tree gate of
+    `words` words (counter word variables 7, Base digest words from 21) and
+    the registered Base digest `kb`. -/
+def fixedPs (words : Nat) (kb : Digest) : List Nat :=
+  [7, 21, words] ++ (List.range 7).map fun m => if h : m < 7 then (kb ⟨m, h⟩).toNat else 0
+
+/-- What a key fixes in its counter segment besides its gate's rows. -/
+def fixed (words : Nat) (kb : Digest) : Piece := Line.Fixed.template.piece (fixedPs words kb)
 
 /-- A table on which the Step key's pieces and gate hold, with statement
-    words `x`. -/
-def StepKey.Holds (perm : List UInt64 → List UInt64) (k : StepKey) (s : Segs) (x : Nat → UInt64) : Prop :=
+    words `x` and registered Base digest `kb`. -/
+def StepKey.Holds (perm : List UInt64 → List UInt64) (k : StepKey) (kb : Digest) (s : Segs) (x : Nat → UInt64) :
+    Prop :=
   k.work.WordsHold ops (segsOf [s.work, s.tree, s.main]) ∧ k.work.Linked (segsOf [s.work, s.tree, s.main]) ∧
   k.work.Permuted perm (segsOf [s.work, s.tree, s.main]) ∧ k.work.Published (segsOf [s.work, s.tree, s.main]) x ∧
-  quadStepGate.Sat (fun i => word (s.counter i)) ∧
+  quadStepGate.Sat (fun i => word (s.counter i)) ∧ (fixed 70 kb).WordsHold ops (segsOf [s.counter]) ∧
   fold.Holds reading (segsOf [s.line]) ∧
   k.bind.Holds reading (segsOf [s.main, s.counter, s.line]) ∧
   k.bind.WordsHold ops (segsOf [s.main, s.counter, s.line]) ∧
@@ -194,20 +213,33 @@ def corrOf : E := ext5 s.pin k.static
 
 end StepKey
 
+/-- The statement words from `base + 1` are the registration's Step, Join
+    and Shared key digests: `Cycle::public` writes them into the statement
+    a receipt is verified against. -/
+def carries (k : Keys ι) (x : Nat → UInt64) (base : Nat) : Prop :=
+  ∀ m : Fin 7, word (x (base + 1 + m.val)) = k.step m ∧ word (x (base + 8 + m.val)) = k.join m ∧
+    word (x (base + 15 + m.val)) = k.shared m
+
+/-- The digest the gate selects for a child from counter word `sel`: the
+    seven words the child verifier's statement header is linked to
+    (`dynamic_header::record`). -/
+def selected (counter : Seg) (sel : Nat) : Digest := fun m => word (counter (sel + m.val))
+
 /-- The Step shells: the statement of a table on which the Step key's
-    pieces hold, at the tape whose last two coins are the table's
-    challenges, where `play` played the table's fresh point and fold and
-    the child's pinned statement was recorded for verification under the
-    key its kind names. -/
+    pieces hold, read as `Cycle::read` reads it, at the tape whose last two
+    coins are the table's challenges, where `play` played the table's fresh
+    point and fold and the child's pinned statement was recorded for
+    verification under the digest the gate selects for it. -/
 def stepShell {A : Type} (e : Experiment A ι) (k : Keys ι) (play : Play ι) (perm : List UInt64 → List UInt64)
     (sk : StepKey) : List E → A → Frame → Counter → Carry ι → Prop :=
-  fun tape a f n y => ∃ (s : Segs) (x : Nat → UInt64) (past : List E), sk.Holds perm s x ∧
+  fun tape a f n y => ∃ (s : Segs) (x : Nat → UInt64) (past : List E), sk.Holds perm k.base s x ∧
     f = statementFrame x sk.y.pos sk.p.stateOut.length sk.p.pub.length sk.y.pad ∧
-    n = countOf x (sk.base + 22) ∧ y = carryOf x (sk.base + 27) ∧
+    n = countOf x (sk.base + 22) ∧ y = carryOf x (sk.base + 27) ∧ carries k x sk.base ∧
     tape = s.t :: s.b :: past ∧
     play past.reverse = .leaf s.point (sk.weightOf s) (sk.corrOf s) ∧
     play (s.b :: past).reverse = .fold (sk.prev s) s.fresh ⟨s.quotient⟩ s.quotient_length ∧
-    e.pending past (k.digest (sk.kind s)) a (sk.child s) (sk.old s) (sk.prev s) s.point (sk.weightOf s) (sk.corrOf s)
+    e.pending past (selected s.counter 34) a (sk.child s) (sk.old s) (sk.prev s) s.point (sk.weightOf s)
+      (sk.corrOf s)
 
 /-- The experiment `e` whose shells under key digest `kd` are `sh`. -/
 def withShell {A : Type} (e : Experiment A ι) (kd : Digest)
@@ -251,6 +283,59 @@ theorem selector {b : Prop} [Decidable b] (w : Seg) (l : Nat) (u : UInt64) (h0 :
   · simp only [hb, ite_false] at hu ⊢
     obtain rfl := word_eq (n := 0) hu; exact ofWords_zero
 
+/-- The registered Base digest at the gate's Base words: what `Line.Fixed`
+    at `fixedPs words kb` gives, for every table satisfying its word rows. -/
+theorem fixed_base (words : Nat) (kb : Digest) (c : Seg) (hW : (fixed words kb).WordsHold ops (segsOf [c])) :
+    ∀ m : Fin 7, word (c (21 + m.val)) = kb m := by
+  intro m
+  have h := (Dsig.Sheetpan.LineSound.fixed_words ops ops_zero _ _ hW).1 m.val m.isLt
+  have e : (fixedPs words kb).getD (3 + m.val) 0 = (kb m).toNat := by
+    rw [show 3 + m.val = m.val + 1 + 1 + 1 by omega]
+    simp [fixedPs, List.getD_eq_getElem?_getD]
+  have e1 : (fixedPs words kb).getD 1 0 = 21 := rfl
+  rw [e, e1] at h
+  have h' : c (21 + m.val) = UInt64.ofNat (kb m).toNat := h
+  change (c (21 + m.val)).toBitVec = kb m
+  rw [h']
+  simp
+
+/-- The digest `pick4` selects by a kind word 0 to 3 among four digests is
+    the one `Kind.pick` selects by the kind that word names. -/
+theorem pick_kind (v : UInt64) (kinds : word v = 0#64 ∨ word v = 1#64 ∨ word v = 2#64 ∨ word v = 3#64)
+    (b s j f : Digest) (m : Fin 7) : pick4 (word v) (b m) (s m) (j m) (f m) = (kindOf v).pick b s j f m := by
+  rcases kinds with h | h | h | h <;> rw [h] <;> rw [word_eq h] <;> simp [kindOf, pick4, Kind.pick] <;> decide
+
+/-- **The selected digest is the registered digest of the child's kind.**
+    For every gate trace `w` whose words from `sel` are `pick4` of a kind
+    word `v` (0 to 3) among the Base words from 21 and the carried Step,
+    Join and Shared words from 0, 7 and 14, when the Base words are the
+    registered Base digest (`Line.Fixed`) and the carried words the
+    registered Step, Join and Shared digests (`Line.Publish` and the
+    statement `Cycle::public` writes), the seven words from `sel` are
+    `k.digest (kindOf v)`. -/
+theorem select (k : Keys ι) (w : Nat → Word) (v : UInt64) (sel : Nat)
+    (kinds : word v = 0#64 ∨ word v = 1#64 ∨ word v = 2#64 ∨ word v = 3#64)
+    (hsel : ∀ i < 7, w (sel + i) = pick4 (word v) (w (21 + i)) (w i) (w (7 + i)) (w (14 + i)))
+    (hb : ∀ m : Fin 7, w (21 + m.val) = k.base m) (hs : ∀ m : Fin 7, w m.val = k.step m)
+    (hj : ∀ m : Fin 7, w (7 + m.val) = k.join m) (hf : ∀ m : Fin 7, w (14 + m.val) = k.shared m) :
+    (fun m : Fin 7 => w (sel + m.val)) = k.digest (kindOf v) := by
+  funext m
+  rw [hsel m.val m.isLt, hb m, hs m, hj m, hf m, pick_kind v kinds]
+  rfl
+
+/-- The carried digest words of a Step or Join key's counter are the
+    statement's (`Line.Publish` at a tree key's parameters), hence the
+    registered ones on a statement `carries` describes. -/
+theorem carried (k : Keys ι) (c : Seg) (x : Nat → UInt64) (base : Nat) (hc : carries k x base)
+    (hd : (∀ m < 7, x (base + 1 + m) = c (0 + m)) ∧
+      ((1 : Nat) ≠ 0 → ∀ m < 7, x (base + 8 + m) = c (7 + m) ∧ x (base + 15 + m) = c (14 + m))) :
+    (∀ m : Fin 7, word (c m.val) = k.step m) ∧ (∀ m : Fin 7, word (c (7 + m.val)) = k.join m) ∧
+      ∀ m : Fin 7, word (c (14 + m.val)) = k.shared m := by
+  refine ⟨fun m => ?_, fun m => ?_, fun m => ?_⟩
+  · rw [← (hc m).1, hd.1 m.val m.isLt, Nat.zero_add]
+  · rw [← (hc m).2.1, ((hd.2 (by decide)) m.val m.isLt).1]
+  · rw [← (hc m).2.2, ((hd.2 (by decide)) m.val m.isLt).2]
+
 /-- **`Residual.step` for the registered Step key.** Every Step shell of
     `stepped e k p perm sk` is on a tape `t :: b :: past` and exposes the
     child's pinned frame `g`, size `old`, kind `κ` and carry `prev`, the
@@ -276,9 +361,9 @@ theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
         stepDigest perm g.digest f.pub f.state = f.digest ∧
         (stepped e k p perm sk).pending past (k.digest κ) a g old prev x w c := by
   intro tape a f new out hsh
-  rcases hsh with ⟨-, s, x, past, hH, rfl, rfl, rfl, htape, hleaf, hfold, hpend⟩ | ⟨hne, -⟩
+  rcases hsh with ⟨-, s, x, past, hH, rfl, rfl, rfl, hcar, htape, hleaf, hfold, hpend⟩ | ⟨hne, -⟩
   case inr => exact absurd rfl hne
-  obtain ⟨hW, hL, hP, hX, hG, hF, hB, hBW, hA, hPub⟩ := hH
+  obtain ⟨hW, hL, hP, hX, hG, hFx, hF, hB, hBW, hA, hPub⟩ := hH
   have rel := step_one perm sk.c sk.p sk.hs sk.y (segsOf [s.work, s.tree, s.main]) x hmul hk1 hs0 hlen hports
     hW hL hP hX
   have eqs : Dsig.Sheetpan.LineSound.Eqs s.C 224 80 :=
@@ -286,7 +371,9 @@ theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
   have bnd := Dsig.Sheetpan.LineSound.bound (ps := sk.bindParams) _ hB.2
   have flg := Dsig.Sheetpan.LineSound.flagged (ps := sk.bindParams) ops ops_zero _ hBW
   have ans := Dsig.Sheetpan.LineSound.answered [sk.static, sk.weight] _ hA
-  have pub := Dsig.Sheetpan.LineSound.published [sk.base, 46, 41, 27, 224] _ x hPub
+  have pub := Dsig.Sheetpan.LineSound.published [sk.base, 46, 41, 27, 224, 1, 0, 7, 14] _ x hPub
+  have dig := carried k s.counter x sk.base hcar
+    (Dsig.Sheetpan.LineSound.published_digests [sk.base, 46, 41, 27, 224, 1, 0, 7, 14] _ x hPub)
   have gate := quadStepGate_sound _ hG
   -- What the pieces tie, at this key's parameters.
   have bCarry : ∀ j < 224, ∀ i < 5, s.line (8 * j + i) = s.main (pinAt sk.y.pinWord (sk.base + 27 + (5 * j + i))) :=
@@ -371,6 +458,14 @@ theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
     rw [hkind] at kinds
     generalize s.pins sk.y.pinWord sk.base = v at kinds ⊢
     rcases kinds with h | h | h | h <;> rw [word_eq h] <;> simp [kindOf, Kind.lo, Kind.hi, word] <;> decide
+  -- The digest the gate selects for the child.
+  have hsel : selected s.counter 34 = k.digest (sk.kind s) := by
+    obtain ⟨kinds, sel, -⟩ := gate
+    have hkw : word (s.counter 28) = word (s.pins sk.y.pinWord sk.base) := hkind
+    rw [hkw] at kinds sel
+    exact select k (fun i => word (s.counter i)) _ 34 kinds sel (fixed_base 70 k.base s.counter hFx)
+      dig.1 dig.2.1 dig.2.2
+  rw [hsel] at hpend
   exact ⟨s.t, s.b, past, sk.child s, sk.old s, sk.kind s, sk.prev s, s.point, sk.weightOf s, sk.corrOf s, htape,
     ⟨flag, hleaf, s.fresh, s.quotient, s.quotient_length, fun i => s.C (Line.horner + i), s.C Line.line, rfl, rfl,
       rows, hfold⟩, size, rel.1, rel.2, hpend⟩

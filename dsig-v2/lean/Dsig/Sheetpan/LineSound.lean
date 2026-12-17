@@ -27,7 +27,9 @@ ones zero.
 `merged`: a merge fold's old and fresh claims are the folded claims of the
 two lines `Line.Merge` names.
 `published`: the statement carries the gate's kind and new size and the
-folded claim's limbs.
+folded claim's limbs; `published_digests`: and the carried digests the
+gate selects among. `fixed_words`: the gate's Base digest words are the
+registered ones and the counter words past the gate are zero.
 -/
 
 namespace Dsig.Sheetpan.LineSound
@@ -462,6 +464,76 @@ theorem published (ps : List Nat) (seg : Nat → Seg) (x : Nat → UInt64)
       (mem_range_one _ _ _ 5 _ k (by simpa using hk)))
     simpa [pairInst, p0, head, P, Ex.eval] using this
 
+/-- **The carried digests of a Step or Join statement.** For every table
+    whose statement words satisfy `Line.publish` at
+    `[p0, kind, new, head, width, tree, step, join, shared]`: the seven words
+    after the kind word are the counter's from `step`, and with `tree` the
+    next fourteen are the counter's from `join` and from `shared`. `hX` as
+    in `published`. -/
+theorem published_digests (ps : List Nat) (seg : Nat → Seg) (x : Nat → UInt64)
+    (hX : (Line.Publish.template.piece ps).Published seg x) :
+    (∀ m < 7, x (ps.getD 0 0 + 1 + m) = seg 0 (ps.getD 6 0 + m)) ∧
+    (ps.getD 5 0 ≠ 0 → ∀ m < 7,
+      x (ps.getD 0 0 + 8 + m) = seg 0 (ps.getD 7 0 + m) ∧ x (ps.getD 0 0 + 15 + m) = seg 0 (ps.getD 8 0 + m)) := by
+  have pd := hX (digestT.inst ps []) (publish_mem (by simp [Tmpl.piece, Line.Publish.template, Many.eval, TItem.inst]))
+  simp only [digestT, TPublish.inst, Publish.Holds, eval_ofNat] at pd
+  refine ⟨fun m hm => ?_, fun ht m hm => ?_⟩
+  · simpa [pairInst, p0, stepWord, P, Ex.eval] using
+      pd _ (List.mem_append_left _ (mem_range_one _ _ _ 7 _ m (by simpa using hm)))
+  · have ht' : tree.eval ps [] ≠ 0 := by simpa [tree, P, Ex.eval] using ht
+    have hB : ∀ q ∈ Many.eval pairInst ps []
+        ((Many.range 7 (.one (p0 + 8 + .var 0, joinWord + .var 0))).app
+          (Many.range 7 (.one (p0 + 15 + .var 0, sharedWord + .var 0)))), x q.1 = seg 0 q.2 := by
+      intro q hq
+      refine pd q (List.mem_append_right _ ?_)
+      simp only [Many.eval, ht', ite_false]
+      simpa [Many.eval] using hq
+    constructor
+    · simpa [pairInst, p0, joinWord, P, Ex.eval] using
+        hB _ (List.mem_append_left _ (mem_range_one _ _ _ 7 _ m (by simpa using hm)))
+    · simpa [pairInst, p0, sharedWord, P, Ex.eval] using
+        hB _ (List.mem_append_right _ (mem_range_one _ _ _ 7 _ m (by simpa using hm)))
+
 end publish
+
+section fixed
+
+open Line.Fixed
+
+/-- **What a key fixes in its counter segment.** For every reading of shift
+    codes in which code `0` is the identity and every table whose word rows
+    satisfy `Line.Fixed` at `[wordVars, base, words, d0, …, d6]`: the seven
+    words from `base` are `d0, …, d6`, and every word from `words` below
+    `2 ^ wordVars` is zero. `hW` is discharged by `StructuredWordCo` on the
+    key `cycle_key::build` registers. -/
+theorem fixed_words (ops : Nat → UInt64 → UInt64) (hid : ∀ v, ops 0 v = v) (ps : List Nat) (seg : Nat → Seg)
+    (hW : (Line.Fixed.template.piece ps).WordsHold ops seg) :
+    (∀ m < 7, seg 0 (ps.getD 1 0 + m) = UInt64.ofNat (ps.getD (3 + m) 0)) ∧
+    ∀ m, ps.getD 2 0 ≤ m → m < 2 ^ ps.getD 0 0 → seg 0 m = 0 := by
+  have hr := hW (Fixed.region.inst ps []) (word_mem (by simp [Tmpl.piece, Line.Fixed.template, Many.eval, TItem.inst]))
+  simp only [Fixed.region, TWRegion.inst, WRegion.Holds, eval_ofNat] at hr
+  refine ⟨fun m hm => ?_, fun m h1 h2 => ?_⟩
+  · have := hr (fixed.inst ps [m]) (by
+      simp only [Many.eval, List.mem_append]
+      exact .inl (mem_range_one _ _ _ 7 _ m (by simpa using hm))) 0 (by simp [fixed, TWRow.inst])
+      (by simp [fixed, TWRow.inst])
+    simp only [fixed, TWRow.inst, one_term ops hid, lin_zero, WRow.crossVal, Option.map, Ex.eval,
+      UInt64.zero_xor, UInt64.and_zero, UInt64.xor_zero, Nat.zero_mul, Nat.zero_add, digest, baseWord, P,
+      List.getD_cons_zero, eval_ofNat] at this
+    have e := UInt64.xor_eq_zero_iff.mp this
+    simpa using e.symm
+  · have := hr (unused.inst ps [m - ps.getD 2 0]) (by
+      simp only [Many.eval, List.mem_append]
+      exact .inr (mem_range_one _ _ _ _ _ (m - ps.getD 2 0)
+        (by simp only [Ex.eval, eval_sub, words, wordVars, P, List.getD_eq_getElem?_getD] at h1 h2 ⊢; omega)))
+      0 (by simp [unused, TWRow.inst])
+      (by simp [unused, TWRow.inst])
+    simp only [unused, TWRow.inst, one_term ops hid, lin_zero, WRow.crossVal, Option.map, Ex.eval,
+      UInt64.zero_xor, UInt64.and_zero, UInt64.xor_zero, Nat.zero_mul, Nat.zero_add, words, P,
+      List.getD_cons_zero, eval_ofNat] at this
+    rw [show ps.getD 2 0 + (m - ps.getD 2 0) = m by omega] at this
+    simpa using this
+
+end fixed
 
 end Dsig.Sheetpan.LineSound

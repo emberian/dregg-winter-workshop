@@ -41,7 +41,12 @@ piece-local segments `0` (child 0's line or the previous merge's) and `1`
 (the next child's line) are the old and fresh claims of segment `2`, the
 merge's line (`cycle::publish`). `publish` is the
 head and carry of a Step or Join statement (`cycle::publish`, piece-local
-`0` the counter segment, `1` the line segment).
+`0` the counter segment, `1` the line segment): its kind, carried
+digests and size from the counter segment, its carry from the folded
+claim. `Fixed` is what a key fixes in its counter segment besides its
+gate's rows (`cycle_key::build`, piece-local `0` the counter segment): the
+gate's Base digest words are the registered Base digest, and every word
+past the gate's is zero.
 
 `Dsig.Sheetpan.LineSound` states what a table satisfying each holds.
 -/
@@ -217,6 +222,31 @@ def template : Tmpl := .app (.one (.link correction)) (.one (.link weighted))
 
 end Answers
 
+namespace Fixed
+
+/-- Word variables of the counter segment (one lane). -/
+def wordVars : Ex := P 0
+/-- The gate's first Base digest word. -/
+def baseWord : Ex := P 1
+/-- The gate's words: every word from here on is unused. -/
+def words : Ex := P 2
+/-- Word `m` of the registered Base digest. -/
+def digest (m : Ex) : Ex := .param (3 + m)
+
+/-- Base digest word `m` is the registered one. -/
+def fixed : TWRow := { start := 0, count := 1, c := { terms := .one { word := baseWord + .var 0 }, const := digest (.var 0) } }
+
+/-- A word past the gate's is zero. -/
+def unused : TWRow := { start := 0, count := 1, c := { terms := .one { word := words + .var 0 } } }
+
+def region : TWRegion :=
+  { seg := 0, laneVars := 0, wordVars := wordVars,
+    rows := .app (.range 7 (.one fixed)) (.range (.shl 1 wordVars - words) (.one unused)) }
+
+def template : Tmpl := .one (.word region)
+
+end Fixed
+
 namespace Merge
 
 /-- The fields of the claims a Join merges. -/
@@ -254,6 +284,12 @@ def kindWord : Ex := P 1
 def newWord : Ex := P 2
 def head : Ex := P 3
 def width : Ex := P 4
+/-- 1 in a tree registration: three carried digests. -/
+def tree : Ex := P 5
+/-- Counter words of the carried Step, Join and Shared digests. -/
+def stepWord : Ex := P 6
+def joinWord : Ex := P 7
+def sharedWord : Ex := P 8
 
 def counterT : TPublish :=
   { seg := 0, pairs := .app (.one (p0, kindWord)) (.range 5 (.one (p0 + head - 5 + .var 0, newWord + .var 0))) }
@@ -261,7 +297,14 @@ def counterT : TPublish :=
 def lineT : TPublish :=
   { seg := 1, pairs := .range width (.range 5 (.one (p0 + head + 5 * .var 1 + .var 0, .lit (8 * out) + 8 * .var 1 + .var 0))) }
 
-def template : Tmpl := .app (.one (.publish counterT)) (.one (.publish lineT))
+/-- The carried digests, from the counter words the gate selects among. -/
+def digestT : TPublish :=
+  { seg := 0,
+    pairs := .app (.range 7 (.one (p0 + 1 + .var 0, stepWord + .var 0)))
+      (.when tree (.app (.range 7 (.one (p0 + 8 + .var 0, joinWord + .var 0)))
+        (.range 7 (.one (p0 + 15 + .var 0, sharedWord + .var 0))))) }
+
+def template : Tmpl := .app (.one (.publish counterT)) (.app (.one (.publish lineT)) (.one (.publish digestT)))
 
 end Publish
 

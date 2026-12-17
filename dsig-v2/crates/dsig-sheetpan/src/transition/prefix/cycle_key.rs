@@ -19,8 +19,9 @@
 //!   of two children, the size is the sum of the two sizes plus one with
 //!   no wrap, and the key's own kind word is 2 or 3.
 //!
-//! This module adds only the equalities fixing the Base digest words and
-//! the unused words of the segment, and computes the assignment.
+//! The equalities fixing the Base digest words and the unused words of the
+//! segment are `Dsig.Sheetpan.Line.Fixed` (`LineSound.fixed_words`). This
+//! module computes the assignment.
 use crate::structured::{StructWordLin as W, StructWordRegion, StructWordTerm as T};
 use crate::unified::UnifiedStepSpec;
 use dsig_slab::{Layout, SegId, word_ops::WordSystem};
@@ -271,12 +272,6 @@ pub fn build(
     w.fill(0);
     let (b, s, j, f) = (unpack(base), unpack(step), unpack(join), unpack(shared));
     let at = gate.base_word();
-    for (i, &v) in b.iter().enumerate() {
-        reg.push_xor(0, 1, W::same((at + i) as u32).with_const(v));
-    }
-    for i in gate.words()..w.len() {
-        reg.push_xor(0, 1, W::same(i as u32));
-    }
     w[STEP_WORD..STEP_WORD + 7].copy_from_slice(&s);
     w[at..at + 7].copy_from_slice(&b);
     w[gate.one_word()] = 1;
@@ -332,7 +327,13 @@ pub fn build(
         }
     }
     spec.word_regions.push(reg);
-    Ok(())
+    // The registered Base digest at the gate's Base words and zero words
+    // past the gate's: `Dsig.Sheetpan.Line.Fixed`
+    // (`LineSound.fixed_words`).
+    static FIXED: std::sync::OnceLock<Result<crate::lean_piece::Template, String>> = std::sync::OnceLock::new();
+    let mut ps = vec![(gate.vars() - 6) as u64, at as u64, gate.words() as u64];
+    ps.extend(b);
+    crate::lean_piece::install_with(&FIXED, crate::lean_piece::LINE_FIXED, &ps, layout, &[seg], words, spec)
 }
 
 #[cfg(test)]
