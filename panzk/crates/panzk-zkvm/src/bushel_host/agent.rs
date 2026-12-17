@@ -5,6 +5,8 @@
 
 mod snapshot;
 mod live;
+mod charge;
+use charge::Consent;
 pub use live::{AgentCallStatus, agent_handler_message};
 use live::covers;
 
@@ -427,6 +429,16 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         hole_id: Option<&Digest50>,
         fill: &ToolFill,
     ) -> Result<(Digest50, ResumeOutcome), HostError> {
+        self.resume_authorized_hole(target, hole_id, fill, Consent::Owner)
+    }
+
+    fn resume_authorized_hole(
+        &mut self,
+        target: Target,
+        hole_id: Option<&Digest50>,
+        fill: &ToolFill,
+        consent: Consent<'_>,
+    ) -> Result<(Digest50, ResumeOutcome), HostError> {
         let Some((digest, form)) = self.agents.slots.get(&target).and_then(|s| match hole_id {
             Some(id) => s.pending_holes.get(id).map(|f| (*id, f.clone())),
             None => s.pending_holes.iter().next().map(|(id, f)| (*id, f.clone())),
@@ -445,13 +457,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if slot.parked.get(&digest).is_some_and(|e| e != &fill.evidence) {
             return no("different reply already parked");
         }
-        if !self.verify_tag(
-            form.owner,
-            &resume_message(&form, &fill.evidence, fill.action.as_ref()),
-            &fill.resume_tag,
-        ) {
-            return no("resume tag");
-        }
+        self.check_resume_consent(&form, fill, consent)?;
         let mut outcome =
             verify_resume(&form, fill, &self.agents.kernels, &self.caps, self.anchor.root_era)
                 .map_err(|e| refused(&e))?;
