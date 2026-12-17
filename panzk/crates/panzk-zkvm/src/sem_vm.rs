@@ -99,6 +99,8 @@ use crate::simd_jit::CompiledWordWitness;
 
 pub(crate) const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v8";
 const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v8";
+/// Lean `FixedPointSemVmVerifier.semVmZkProtocol` holds the same label: a sequential recursive
+/// parent checks its child's transcript prefix against it, so a new version changes both.
 const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v11";
 const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v11";
 const PROTOCOL_ZK_COMPACT: &[u8] = b"panzk-zkvm/sem-vm/zk-compact/v2";
