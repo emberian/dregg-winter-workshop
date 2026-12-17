@@ -44,6 +44,14 @@ establish a fixed-size tree proof or joint hiding. The receipts are
 transparent and rely on the registered component soundness and
 Fiat–Shamir assumptions.
 
+The retained inner PCS has a different plan. Two leaves use a 28-bit
+Classical128 table with `[6,3,3]`, final width 10 and 116 draws. Its
+leaf and path work already needs 6,728 Keccak instances. Together with
+roughly 3,100 reserved transcript calls this exceeds the current 8,192
+instance tree. Three leaves use a 29-bit, four-stage `[6,3,3,2]` plan
+with 117 draws. Moving these openings inside a proof requires a larger
+or shared tree allocation and a four-stage route and selector.
+
 For a local reproduction, issue SFJ1 with `folded_journal --project
 --leaves N wrap-tree`. Give a fresh directory only `wrapped`, the
 checkpoint `image` and trusted `pin`, then run `outer-tree`. A third
