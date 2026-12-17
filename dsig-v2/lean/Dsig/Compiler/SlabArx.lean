@@ -28,21 +28,17 @@ Consumers replace a row-by-row hash circuit's soundness lemma by `sha256_sound` 
 shape of `PanZk.Passkey.Sha256Slab.compressRows_sound`, with `u x = UInt32.ofBitVec
 (x.setWidth 32)` spelled out) or `sha512_sound`.
 
-## Encoding (`SLAX` v1), as `LoadedSlabCircuit::from_slax_bytes` reads it
+## Encoding
 
-Little-endian `u32`s:
-
-    "SLAX"  u32 1  u32 n  <n bytes: encodeSlabCircuitSlbc base>  u32 blocks
-    per block:     u32 m  <m bytes: Arx.encode prog>  u32 instances
-    per instance:  u32 input word  (prog.inputs times)  u32 output word  (prog.outputs.length times)
-
-The width is the program's (inside its `ARXP` bytes). The statement a proof binds is the digest of
-all of these bytes, so it covers the blocks.
+A circuit with arx blocks is written as `SLCL` bytes: `SlabCall.encode (SlabCall.ofSlabArx c)`
+(`Dsig.Compiler.SlabCallArx`), each block the call of the coprocessor `arx` with the program's
+`ARXP` bytes as its parameters. `SlabCall.ofSlabArx_sat` says the two have the same satisfying
+witnesses.
 -/
 
 namespace Dsig.Compiler.SlabArx
 
-open Dsig.Compiler.SlabCircuit (SlabCircuit encodeSlabCircuitSlbc)
+open Dsig.Compiler.SlabCircuit (SlabCircuit)
 open Dsig.Emit.RealCrypto (sha256Compress)
 
 set_option autoImplicit false
@@ -150,19 +146,6 @@ theorem sha512_sound (insts : List (List Nat × List Nat)) (w : Nat → BitVec 6
     rw [← List.map_append, List.take_append_drop]
   rw [e]
   exact Dsig.Curves.Sha512Arx.prog_eval _ _ (by simp [hin]) (by simp [hin])
-
-/-! ## Encoding -/
-
-def encodeBlock (b : ArxBlock) : List UInt8 :=
-  let p := (Arx.encode b.prog).data.toList
-  Arx.u32le p.length ++ p ++ Arx.u32le b.instances.length ++
-    b.instances.flatMap fun x => x.1.flatMap Arx.u32le ++ x.2.flatMap Arx.u32le
-
-/-- `SLAX` v1 (module docs). -/
-def encode (c : SlabArxCircuit) : ByteArray :=
-  let s := (encodeSlabCircuitSlbc c.base).data.toList
-  ⟨("SLAX".toUTF8.toList ++ Arx.u32le 1 ++ Arx.u32le s.length ++ s ++ Arx.u32le c.arx.length ++
-    c.arx.flatMap encodeBlock).toArray⟩
 
 /-! ## A small circuit: one SHA-256 compression with public outputs -/
 
