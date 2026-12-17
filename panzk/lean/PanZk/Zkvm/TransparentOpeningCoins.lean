@@ -982,4 +982,27 @@ theorem coins_eq (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (ks : K
 
 #assert_std_axioms cursorRun_inst absorbs_inst mkCoins_congr toNat_and_mask coins_eq
 
+/-! ## The proof's shape -/
+
+open PanZk.Zkvm.TransparentOpening (shapeChecked claimWord)
+open PanZk.Zkvm.TransparentOpeningSound (claimAt)
+
+/-- **The open lemma `shape`.** On a row whose plan the emitter checks (`shapeChecked`), the claim
+the arena holds is well formed and the proof the arena holds has the row's shape: one claim's
+lanes, `wordVars` sum-check messages, an inner root per stage but the last, `totalFolds` fold
+round terms, a final polynomial of `2 ^ finalVars + 1` values and an opening per stage. -/
+theorem obligations_shape (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64)
+    (hs : shapeChecked r (openingPlan r) = true) :
+    Dsig.Spine.BinPcsVerify.claimsBad r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] = false ∧
+      Dsig.Spine.BinPcsVerify.shapeBad r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars]
+        (arenaProof r heap) = false := by
+  simp only [shapeChecked, Bool.and_eq_true, beq_iff_eq] at hs
+  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := hs
+  refine ⟨by simp [Dsig.Spine.BinPcsVerify.claimsBad, claimAt], ?_⟩
+  have hst : (SemVmQueryPhase.qpStages r (openingPlan r)).length = r.folds.length := by
+    simp [SemVmQueryPhase.qpStages]
+  simp [Dsig.Spine.BinPcsVerify.shapeBad, arenaProof, h1, h2, h3, h4, hst]
+
+#assert_std_axioms obligations_shape
+
 end PanZk.Zkvm.TransparentOpeningCoins
