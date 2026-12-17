@@ -8,7 +8,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [features]
-# Private single-threaded experiment. Existing MicroVOLE exports remain unchanged.
+# Private single-threaded and threaded experiment. Existing MicroVOLE exports remain unchanged.
 poi-pair-lab = []
 
 [dependencies]
