@@ -116,7 +116,7 @@ theorem witness {hs : List History} {catalog : List Field}
     refine ⟨view catalog h, rfl, ⟨h, hm, rfl⟩, blocked hm ?_⟩
     simpa using miss
 
-theorem triple_table :
+example :
     synthesize triple [] = none ∧ conflict triple [] = some [] ∧
     synthesize triple [bitField] = some [bitField] ∧
     cells triple [bitField] = [([0], 1), ([1], 0)] ∧
@@ -134,7 +134,7 @@ private def funding : List History :=
    ⟨[1,2], fun k => if k == 0 then 0 else 1⟩,
    ⟨[3], fun k => if k == 2 then 2 else 0⟩]
 
-theorem funding_control :
+example :
     synthesize (funding.take 2) [] = some [] ∧
     cells (funding.take 2) [] = [([],2)] ∧
     synthesize funding [⟨0,1⟩] = none ∧

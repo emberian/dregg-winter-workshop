@@ -47,24 +47,13 @@ def possible (q : Exit.Request) (complete : Bool) (mode : Exit.Mode) (cash : Nat
   | none => false
   | some n => decide (n ≤ cash)
 
-private theorem repeated (a : RecoveryRights.Action) (role : a.role = 0)
-    (n : Nat) (p : RecoveryRights.Plan) :
-    Exit.single ((List.replicate n a).foldr RecoveryRights.Plan.act p) = Exit.single p := by
-  induction n with
-  | zero => rfl
-  | succ n ih => simp [List.replicate_succ, Exit.single, role, ih]
-
-theorem one_role (q : Exit.Request) (complete : Bool) (mode : Exit.Mode) :
-    Exit.single (Exit.program q complete mode) = true := by
-  cases mode <;> simp [Exit.program, Exit.branch, Exit.single, Exit.requireKeys, repeated]
-
 /-- The actual decision reads the verified quote, retaining all capability
 and time guards. Missing inputs cannot be repaired by cash alone. -/
 theorem possible_exact (q : Exit.Request) (complete : Bool) (mode : Exit.Mode) (cash : Nat)
     (bounds : 0 < q.turns ∧ q.turns ≤ 36 ∧ 0 < q.latency ∧ q.latency ≤ 1000) :
     possible q complete mode cash = true ↔ q.fee ≤ cash ∧
       RecoveryRights.runs (Exit.program q complete mode) (Exit.context q) (Exit.funds (cash-q.fee)) := by
-  rw [← Exit.quote_exact q complete mode cash bounds (one_role _ _ _)]
+  rw [← Exit.quote_exact q complete mode cash bounds]
   unfold possible
   cases Exit.quote q complete mode <;> simp
 
@@ -276,7 +265,7 @@ theorem reversed_idle_exact (capacity a b : Nat) :
   unfold reversedIdle
   split <;> simp only [Option.some.injEq] <;> omega
 
-theorem split_controls :
+example :
     reversedIdle 15 3 8 = some 9 ∧ reversedIdle 15 8 3 = some 9 ∧
     reversedIdle 15 6 6 = some 3 ∧ reversedIdle 10 3 8 = none := by decide
 

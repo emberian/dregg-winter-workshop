@@ -241,7 +241,7 @@ theorem checked_sound (now : Nat) (h : History) (ok : checked now h) : Covered n
 private def exampleHistory (middle : Nat) : History :=
   [⟨0,20000,14400⟩, ⟨20000,24000,middle⟩, ⟨24000,60000,14400⟩]
 
-theorem endpoints_miss :
+example :
     latest 1000 (exampleHistory 14400) = some 15400 ∧
     latest 1000 (exampleHistory 24000) = some 24000 ∧
     cutoff 60000 (exampleHistory 14400) = 6570 ∧
@@ -249,7 +249,7 @@ theorem endpoints_miss :
     checked 60000 (exampleHistory 14400) = true ∧
     checked 60000 (exampleHistory 24000) = true := by decide
 
-theorem boundary_controls :
+example :
     latest 10 [⟨0,0,16⟩] = some 0 ∧ latest 11 [⟨0,0,16⟩] = none ∧
     checked 60000 [⟨20970,24000,20000⟩, ⟨24002,60000,14400⟩] = false ∧
     checked 60000 [⟨20970,24000,20000⟩, ⟨24001,60000,14400⟩] = true := by decide

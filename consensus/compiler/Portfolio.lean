@@ -106,6 +106,14 @@ theorem restrict {rights : List Nat} {small large : List Scenario} {cash : Nat}
     Covered rights small cash :=
   ⟨hne, fun s hs => live.2 s (incl hs)⟩
 
+/-- A quote computed on fewer scenarios never exceeds the quote for more.
+A price taken from observed outcomes is a lower bound, never a reserve. -/
+theorem reserve_mono {rights : List Nat} {small large : List Scenario} {q : Nat}
+    (result : reserve rights large = some q) (hne : small ≠ []) (incl : small ⊆ large) :
+    ∃ p, reserve rights small = some p ∧ p ≤ q :=
+  (reserve_exact rights small q).mp
+    (restrict ((reserve_exact rights large q).mpr ⟨q, result, Nat.le_refl _⟩) hne incl)
+
 /-- Charge this purse for one funding transaction and enough to operate
 the receiver's fresh key. Only the operator benefits from incoming credits. -/
 def fund (job right fee : Nat) (ts : List ExitLiquidity.Turn) : Claim :=
@@ -140,15 +148,15 @@ def eitherOnePays : List Scenario :=
 def bothMayPay : List Scenario :=
   eitherOnePays ++ [[payment 1 101, payment 2 102]]
 
-theorem observed_quote : reserve rights observed = some 2979000 := by decide +kernel
-theorem exclusive_quote : reserve rights eitherOnePays = some 2979000 := by decide +kernel
-theorem robust_quote : reserve rights bothMayPay = some 4156240 := by decide +kernel
+example : reserve rights observed = some 2979000 := by decide +kernel
+example : reserve rights eitherOnePays = some 2979000 := by decide +kernel
 
 /-- A tempting historical price would leave the simultaneous case uncovered. -/
-theorem shortfall : ¬Covered rights bothMayPay 2979000 := by
-  simp [reserve_exact, robust_quote]
+example : reserve rights bothMayPay = some 4156240 ∧ ¬Covered rights bothMayPay 2979000 := by
+  have robust : reserve rights bothMayPay = some 4156240 := by decide +kernel
+  exact ⟨robust, by simp [reserve_exact, robust]⟩
 
-theorem same_right_uninsurable (cash : Nat) :
+example (cash : Nat) :
     ¬Covered rights [[payment 1 101, payment 2 101]] cash := by
   have rejected : reserve rights [[payment 1 101, payment 2 101]] = none := by decide +kernel
   simp [reserve_exact, rejected]

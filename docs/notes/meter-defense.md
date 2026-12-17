@@ -129,9 +129,9 @@ order as filtering an archive that never compacted. Total frame bytes
 copied by successful rewrites plus final frame bytes are bounded by
 initial bytes plus all appends. A third theorem proves the adjusted
 slot implements the configured window formula above. The proofs use only
-the standard three Lean axioms. The measured boundary example and a counterexample
-with a one-slot clock overstatement reduce without axioms. This models
-the policy. It assumes faithful frame copying and excludes failed I/O
+the standard three Lean axioms. The measured boundary and a counterexample
+with a one-slot clock overstatement are `example`s checked by `decide`.
+This models the policy. Nothing links it to the Rust journal, and it assumes faithful frame copying and excludes failed I/O
 costs, reads, file headers and filesystem overhead.
 
 The meter and court tests use two spacings. At 4,098 slots the first

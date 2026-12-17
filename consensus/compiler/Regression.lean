@@ -134,7 +134,7 @@ private def alternatives : IO Unit := do
 /-- Evidence is duplicable but spending its associated right is linear.
 The consumer authenticates the abstract labels. Grant = 1, expected
 record = 2, unrelated record = 3. -/
-theorem evidence_and_authority (b : Funds) (enough : 1 ≤ b 0) :
+example (b : Funds) (enough : 1 ≤ b 0) :
     let settle := {Exit.requireKeys [1,2] with fee := 1, loses := [1]}
     let once := Plan.act settle .done
     runs once ⟨0,[1,2,2]⟩ b ∧
