@@ -491,13 +491,25 @@ def sideSum (len : Nat) (S : Skel) (b i : Nat) : Nat := sideAcc len S b + 2 * i 
 /-- The first word after the side. -/
 def sideEnd (len : Nat) (S : Skel) (b : Nat) : Nat := sideAcc len S b + 2048
 
+/-- The new accumulator of a side: coordinate `i` at `sideSum len S b i`. -/
+def sideSumAcc (len : Nat) (S : Skel) (b : Nat) : Nat × Nat := (sideAcc len S b + 1, 2)
+
+theorem accAt_sideSumAcc (len : Nat) (S : Skel) (b : Nat) (i : Fin 1024) :
+    accAt (sideSumAcc len S b) i = sideSum len S b i.val := by
+  simp only [accAt, sideSumAcc, sideSum]; omega
+
+/-- The AND rows of one side that are not the accumulation. -/
+def sideFixed (len : Nat) (S : Skel) (cvb b : Nat) : List SlabAndRow := constRows b ++ (sideOf len S cvb b).rows
+
+/-- Its accumulation into the accumulator `A` as one block (`accBlock`). -/
+def sideBlock (len : Nat) (S : Skel) (add : Bool) (A : Nat × Nat) (b : Nat) : UniformRowBlock :=
+  accBlock add A (sideRoot b) (sideAcc len S b)
+
 /-- The AND rows of one side added (`add`) to or subtracted from the accumulator whose
-coordinate `i` is word `accIn i`. -/
-def sideRows (len : Nat) (S : Skel) (cvb : Nat) (add : Bool) (accIn : Fin 1024 → Nat) (b : Nat) :
+coordinate `i` is word `accAt A i`: the fixed rows and the block's rows. -/
+def sideRows (len : Nat) (S : Skel) (cvb : Nat) (add : Bool) (A : Nat × Nat) (b : Nat) :
     List SlabAndRow :=
-  constRows b ++ (sideOf len S cvb b).rows ++
-    (List.finRange 1024).flatMap fun i =>
-      accRows add (accIn i) (coordLin (sideRoot b) i.val) (sideAcc len S b + 2 * i.val) (sideSum len S b i.val)
+  sideFixed len S cvb b ++ (sideBlock len S add A b).unrollAnd
 
 /-- Its BLAKE3 compressions: the opening's by kind, then the 32 root compressions. -/
 def sideInsts (len : Nat) (S : Skel) (cvb b : Nat) : List (List Nat × List Nat) :=
@@ -540,14 +552,14 @@ fits the image and is not closed at the root, the opening the trace holds has th
 and each output coordinate is the input coordinate plus (`add`) or minus coordinate `i` of the
 lattice hash of the opening's output, modulo `2^16`. -/
 theorem sideRows_sound (len : Nat) (S : Skel) (cvb : Nat) (hl : 0 < len) (hc : chunks len ≤ 2 ^ 32)
-    (hS : S.Fits (chunks len)) (hroot : S ≠ .closed) (add : Bool) (accIn : Fin 1024 → Nat) (b : Nat)
-    (w : Nat → BitVec 64) (h : ∀ r ∈ sideRows len S cvb add accIn b, r.Sat w)
+    (hS : S.Fits (chunks len)) (hroot : S ≠ .closed) (add : Bool) (A : Nat × Nat) (b : Nat)
+    (w : Nat → BitVec 64) (h : ∀ r ∈ sideRows len S cvb add A b, r.Sat w)
     (hb : ∀ x ∈ sideInsts len S cvb b, InstSat w x) :
     ((sideOf len S cvb b).tree w).Fits len (chunks len) 0 ∧
     ∃ o, ((sideOf len S cvb b).tree w).out (chunks len) 0 = some o ∧
       OutInv w (sideOf len S cvb b).loc.outLoc o ∧ ∀ i : Fin 1024, ((w (sideSum len S b i.val)).toNat % 65536 : Int) =
-        (((w (accIn i)).toNat % 65536 : Int) + (if add then 1 else -1) * ((o.lat i).val : Int)) % 65536 := by
-  simp only [sideRows, List.mem_append] at h
+        (((w (accAt A i)).toNat % 65536 : Int) + (if add then 1 else -1) * ((o.lat i).val : Int)) % 65536 := by
+  simp only [sideRows, sideFixed, List.mem_append] at h
   have k := consts_of b w (fun r hr => h r (.inl (.inl hr)))
   have e := emit_sound w b len (sideLay len S b) k hl hc S true (chunks len) 0 0 0 cvb hS (by omega)
     (fun r hr => h r (.inl (.inr hr))) (fun x hx => hb x (List.mem_append_left _ hx))
@@ -561,9 +573,8 @@ theorem sideRows_sound (len : Nat) (S : Skel) (cvb : Nat) (hl : 0 < len) (hc : c
   have hroot' := rootInsts_sound w b k _ o (sideRoot b)
     (fun x hx => hb x (List.mem_append_right _ hx)) inv.cv inv.msg inv.len inv.flags inv.lenLe inv.rootLt
   intro ⟨i, hi⟩
-  have acc := accRows_sound add (accIn ⟨i, hi⟩) (coordLin (sideRoot b) i) (sideAcc len S b + 2 * i)
-    (sideSum len S b i) w (fun r hr => h r (.inr (List.mem_flatMap.2 ⟨⟨i, hi⟩, List.mem_finRange _, hr⟩)))
-  rw [acc]
+  have acc := accBlock_sound add A (sideRoot b) (sideAcc len S b) w (fun r hr => h r (.inr hr)) ⟨i, hi⟩
+  rw [show sideSum len S b i = sideAcc len S b + 2 * i + 1 from rfl, acc]
   have word := hroot' (i / 32) (by omega) ⟨(i % 32) / 2, by omega⟩
   have x := congrArg UInt32.toNat word
   rw [u_toNat] at x

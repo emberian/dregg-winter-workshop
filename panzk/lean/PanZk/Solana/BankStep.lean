@@ -324,22 +324,22 @@ def orderRows (p q : Placed) : List SlabAndRow :=
     [SlabAndRow.eqLin (sr63 p.ob) (SlabLin.const 1#64)]
 
 /-- One side's lattice term from the accumulator `acc`, and the accumulator after it. -/
-def termAt (add : Bool) (acc : Fin 1024 → Nat) : Option (Nat × Nat) → List SlabAndRow × (Fin 1024 → Nat)
+def termAt (add : Bool) (acc : Nat × Nat) : Option (Nat × Nat) → List SlabAndRow × (Nat × Nat)
   | none => ([], acc)
-  | some (l, b) => (termRows l add acc b, fun i => sumLoc l b i.val)
+  | some (l, b) => (termRows l add acc b, sumAcc l b)
 
 /-- One side's BLAKE3 compression instances. -/
 def termInstsAt : Option (Nat × Nat) → List (List Nat × List Nat)
   | none => []
   | some (l, b) => termInsts l b
 
-def changeRows (acc : Fin 1024 → Nat) (p : Placed) : List SlabAndRow × (Fin 1024 → Nat) :=
+def changeRows (acc : Nat × Nat) (p : Placed) : List SlabAndRow × (Nat × Nat) :=
   let o := termAt false acc p.old
   let n := termAt true o.2 p.new
   (o.1 ++ n.1 ++ keyRows p ++ p.sides.flatMap liveRows ++ diffRows p, n.2)
 
 /-- All changes from the accumulator `acc`: their rows, and the final accumulator. -/
-def stepRows : List Placed → (Fin 1024 → Nat) → List SlabAndRow × (Fin 1024 → Nat)
+def stepRows : List Placed → Nat × Nat → List SlabAndRow × (Nat × Nat)
   | [], acc => ([], acc)
   | p :: ps, acc =>
     let c := changeRows acc p
@@ -349,6 +349,63 @@ def stepRows : List Placed → (Fin 1024 → Nat) → List SlabAndRow × (Fin 10
 /-- The BLAKE3 compression instances of all changes. -/
 def stepInsts (ps : List Placed) : List (List Nat × List Nat) :=
   ps.flatMap fun p => termInstsAt p.old ++ termInstsAt p.new
+
+/-! ### The same rows as fixed rows and uniform row blocks -/
+
+def termAtFixed : Option (Nat × Nat) → List SlabAndRow
+  | none => []
+  | some (l, b) => termFixed l b
+
+def termAtBlocks (add : Bool) (acc : Nat × Nat) : Option (Nat × Nat) → List UniformRowBlock
+  | none => []
+  | some (l, b) => [termBlock l add acc b]
+
+def changeFixed (p : Placed) : List SlabAndRow :=
+  termAtFixed p.old ++ termAtFixed p.new ++ keyRows p ++ p.sides.flatMap liveRows ++ diffRows p
+
+def changeBlocks (acc : Nat × Nat) (p : Placed) : List UniformRowBlock :=
+  termAtBlocks false acc p.old ++ termAtBlocks true (termAt false acc p.old).2 p.new
+
+def stepFixed : List Placed → Nat × Nat → List SlabAndRow
+  | [], _ => []
+  | p :: ps, acc =>
+    changeFixed p ++ (match ps with | [] => [] | q :: _ => orderRows p q) ++
+      stepFixed ps (changeRows acc p).2
+
+def stepBlocks : List Placed → Nat × Nat → List UniformRowBlock
+  | [], _ => []
+  | p :: ps, acc => changeBlocks acc p ++ stepBlocks ps (changeRows acc p).2
+
+theorem termAt_cov (add : Bool) (acc : Nat × Nat) (x : Option (Nat × Nat)) :
+    ∀ r ∈ (termAt add acc x).1, Cov (termAtFixed x) (termAtBlocks add acc x) r := by
+  intro r hr
+  match x with
+  | none => simp [termAt] at hr
+  | some (l, b) => exact termRows_cov l add acc b r hr
+
+theorem changeRows_cov (acc : Nat × Nat) (p : Placed) :
+    ∀ r ∈ (changeRows acc p).1, Cov (changeFixed p) (changeBlocks acc p) r := by
+  intro r hr
+  simp only [changeRows, List.mem_append] at hr
+  rcases hr with (((h | h) | h) | h) | h
+  · exact (termAt_cov _ _ _ r h).mono (fun x hx => by simp [changeFixed, hx])
+      (fun b hb => by simp [changeBlocks, hb])
+  · exact (termAt_cov _ _ _ r h).mono (fun x hx => by simp [changeFixed, hx])
+      (fun b hb => by simp [changeBlocks, hb])
+  all_goals exact .inl (by simp [changeFixed, h])
+
+/-- **The rows of all changes are the fixed rows and the blocks.** -/
+theorem stepRows_cov : ∀ (ps : List Placed) (acc : Nat × Nat),
+    ∀ r ∈ (stepRows ps acc).1, Cov (stepFixed ps acc) (stepBlocks ps acc) r
+  | [], _, r, hr => by simp [stepRows] at hr
+  | p :: ps, acc, r, hr => by
+    simp only [stepRows, List.mem_append] at hr
+    rcases hr with (h | h) | h
+    · exact (changeRows_cov acc p r h).mono (fun x hx => by simp [stepFixed, hx])
+        (fun b hb => by simp [stepBlocks, hb])
+    · exact .inl (by simp only [stepFixed, List.mem_append]; exact .inl (.inr h))
+    · exact (stepRows_cov ps _ r h).mono (fun x hx => by simp [stepFixed, hx])
+        (fun b hb => by simp [stepBlocks, hb])
 
 /-! ## What the rows of one change say -/
 
@@ -385,25 +442,25 @@ def latOpt (x : Option Bytes) (i : Fin 1024) : Int :=
   | none => 0
   | some img => (Blake3.lattice img i).val
 
-theorem termRows_consts {l : Nat} {add : Bool} {acc : Fin 1024 → Nat} {b : Nat} {w : Nat → BitVec 64}
+theorem termRows_consts {l : Nat} {add : Bool} {acc : Nat × Nat} {b : Nat} {w : Nat → BitVec 64}
     (h : ∀ r ∈ termRows l add acc b, r.Sat w) :
     Consts w b ∧ ∀ r ∈ maskRows (imageBase b) l, r.Sat w := by
-  simp only [termRows, List.mem_append] at h
+  simp only [termRows, termFixed, List.mem_append] at h
   exact ⟨consts_of b w (fun r hr => h r (.inl (.inl (.inl hr)))),
     fun r hr => h r (.inl (.inl (.inr hr)))⟩
 
-theorem termAt_sound (w : Nat → BitVec 64) (add : Bool) (acc : Fin 1024 → Nat) (x : Option (Nat × Nat))
+theorem termAt_sound (w : Nat → BitVec 64) (add : Bool) (acc : Nat × Nat) (x : Option (Nat × Nat))
     (hx : ∀ l b, x = some (l, b) → 73 ≤ l ∧ l ≤ maxImage) (h : ∀ r ∈ (termAt add acc x).1, r.Sat w)
     (hb : ∀ y ∈ termInstsAt x, InstSat w y) :
-    ∀ i : Fin 1024, ((w ((termAt add acc x).2 i)).toNat % 65536 : Int) =
-      (((w (acc i)).toNat % 65536 : Int) + (if add then 1 else -1) * latOpt (sideImage w x) i) % 65536 := by
+    ∀ i : Fin 1024, ((w (accAt (termAt add acc x).2 i)).toNat % 65536 : Int) =
+      (((w (accAt acc i)).toNat % 65536 : Int) + (if add then 1 else -1) * latOpt (sideImage w x) i) % 65536 := by
   intro i
   match x, hx, h, hb with
   | none, _, _, _ => simp only [termAt, sideImage, latOpt]; omega
   | some (l, b), hx, h, hb =>
     have := hx l b rfl
     have t := termRows_sound l (by omega) (by unfold maxImage at this; omega) add acc b w h hb i
-    simpa [termAt, sideImage, latOpt] using t
+    simpa [termAt, sideImage, latOpt, accAt_sumAcc] using t
 
 theorem keyOf_image (w : Nat → BitVec 64) (ib l : Nat) (hl : 32 ≤ l) :
     keyOf (imageOf w ib l) = (List.range 32).map fun i => UInt8.ofNat (imgByte w ib (l - 32 + i)) := by
@@ -507,11 +564,11 @@ theorem differ_of (w : Nat → BitVec 64) (l b b' j : Nat) (hj : 4 * j < l)
   simp at cr
 
 theorem changeRows_sound (w : Nat → BitVec 64) (c : Change) (hc : c.WF) (more : Bool) (b : Nat)
-    (acc : Fin 1024 → Nat) (h : ∀ r ∈ (changeRows acc (placeOne c more b)).1, r.Sat w)
+    (acc : Nat × Nat) (h : ∀ r ∈ (changeRows acc (placeOne c more b)).1, r.Sat w)
     (hb : ∀ y ∈ termInstsAt (placeOne c more b).old ++ termInstsAt (placeOne c more b).new, InstSat w y) :
     ChangeOk w (placeOne c more b) ∧
-    ∀ i : Fin 1024, ((w ((changeRows acc (placeOne c more b)).2 i)).toNat % 65536 : Int) =
-      (((w (acc i)).toNat % 65536 : Int) +
+    ∀ i : Fin 1024, ((w (accAt (changeRows acc (placeOne c more b)).2 i)).toNat % 65536 : Int) =
+      (((w (accAt acc i)).toNat % 65536 : Int) +
         (latOpt ((placeOne c more b).newImage w) i - latOpt ((placeOne c more b).oldImage w) i)) % 65536 := by
   let p := placeOne c more b
   simp only [changeRows, List.mem_append] at h
@@ -609,8 +666,8 @@ theorem changeRows_sound (w : Nat → BitVec 64) (c : Change) (hc : c.WF) (more 
     have a := termAt_sound w false acc p.old lo ho (fun y hy => hb y (List.mem_append_left _ hy)) i
     have a' := termAt_sound w true _ p.new ln hn (fun y hy => hb y (List.mem_append_right _ hy)) i
     simp only [Bool.false_eq_true, ↓reduceIte] at a a'
-    change ((w ((termAt true (termAt false acc p.old).2 p.new).2 i)).toNat % 65536 : Int) =
-      (((w (acc i)).toNat % 65536 : Int) + (latOpt (sideImage w p.new) i - latOpt (sideImage w p.old) i)) % 65536
+    change ((w (accAt (termAt true (termAt false acc p.old).2 p.new).2 i)).toNat % 65536 : Int) =
+      (((w (accAt acc i)).toNat % 65536 : Int) + (latOpt (sideImage w p.new) i - latOpt (sideImage w p.old) i)) % 65536
     omega
 
 /-! ## All changes -/
@@ -644,12 +701,12 @@ theorem order_sound (w : Nat → BitVec 64) (p q : Placed) (hp : ∀ i, i < 32 �
   rw [keyWords_toNat w p hp, keyWords_toNat w q hq]
   exact lt
 
-theorem stepRows_sound (w : Nat → BitVec 64) : ∀ (s : List Change) (b : Nat) (acc : Fin 1024 → Nat),
+theorem stepRows_sound (w : Nat → BitVec 64) : ∀ (s : List Change) (b : Nat) (acc : Nat × Nat),
     (∀ c ∈ s, c.WF) → (∀ r ∈ (stepRows (place s b) acc).1, r.Sat w) →
     (∀ y ∈ stepInsts (place s b), InstSat w y) →
     (∀ p ∈ place s b, ChangeOk w p) ∧ Increasing ((place s b).map (keyWords w)) ∧
-    ∀ i : Fin 1024, ((w ((stepRows (place s b) acc).2 i)).toNat % 65536 : Int) =
-      (((w (acc i)).toNat % 65536 : Int) +
+    ∀ i : Fin 1024, ((w (accAt (stepRows (place s b) acc).2 i)).toNat % 65536 : Int) =
+      (((w (accAt acc i)).toNat % 65536 : Int) +
         ((place s b).map fun p => latOpt (p.newImage w) i - latOpt (p.oldImage w) i).sum) % 65536
   | [], b, acc, _, _, _ => by
     refine ⟨by simp [place], trivial, fun i => ?_⟩
@@ -688,8 +745,15 @@ def parentAcc (i : Fin 1024) : Nat := BankSlab.bankWords + i.val
 /-- The changes start after the parent vector. -/
 def changesBase : Nat := BankSlab.bankWords + 1024
 
+/-- The parent's vector as an accumulator: coordinate `i` at `parentAcc i`. -/
+def parentAccA : Nat × Nat := (BankSlab.bankWords, 1)
+
+theorem accAt_parentAccA (i : Fin 1024) : accAt parentAccA i = parentAcc i := by
+  simp [accAt, parentAccA, parentAcc]
+
 def stepCircuitRows (s : List Change) : List SlabAndRow × (Fin 1024 → Nat) :=
-  stepRows (place s changesBase) parentAcc
+  let r := stepRows (place s changesBase) parentAccA
+  (r.1, accAt r.2)
 
 /-! ### The parent's vector, opened from the parent's bank hash
 
@@ -760,7 +824,9 @@ def stepCircuit (s : List Change) : SlabArxCircuit where
     { numWords := openBase s + 800
       pubIoWords := (List.range 18).map (BankSlab.innerMsg 0) ++
         (List.range 8).map (BankSlab.digestBase 0 + ·)
-      andRows := (stepCircuitRows s).1 ++ BankSlab.bankRows (stepCircuitRows s).2 0 ++ openRows s }
+      andRows := stepFixed (place s changesBase) parentAccA ++ BankSlab.bankRows (stepCircuitRows s).2 0 ++
+        openRows s
+      blocks := stepBlocks (place s changesBase) parentAccA }
   arx := [⟨32, Blake3Arx.prog, stepInsts (place s changesBase)⟩,
     ⟨32, Dsig.Curves.Sha256Arx.prog, BankSlab.bankInsts 0 ++ openInsts s⟩]
 
@@ -781,10 +847,11 @@ theorem stepCircuit_sound (s : List Change) (hs : ∀ c ∈ s, c.WF) (pubIo : Li
         BankSlab.serialize (BankSlab.rawOf w (stepCircuitRows s).2)) := by
   have rows : ∀ r ∈ (stepCircuit s).base.andRows, r.Sat w := fun r hr =>
     h.1.2.2.1 r (List.mem_append_right _ hr)
-  have st := stepRows_sound w s changesBase parentAcc hs
-    (fun r hr => rows r (List.mem_append_left _ (List.mem_append_left _ hr)))
+  have st := stepRows_sound w s changesBase parentAccA hs
+    (fun r hr => SlabCircuit.sat_cov h.1.2.2.1 (fun x hx => List.mem_append_left _ (List.mem_append_left _ hx))
+      (fun b hb => hb) (stepRows_cov _ _ r hr))
     (h.2 _ (List.mem_cons_self ..))
-  exact ⟨st.1, st.2.1, st.2.2,
+  exact ⟨st.1, st.2.1, fun i => by rw [← accAt_parentAccA]; exact st.2.2 i,
     BankSlab.bankRows_sound _ 0 w
       (fun r hr => rows r (List.mem_append_left _ (List.mem_append_right _ hr)))
       (fun x hx => (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _))) x
