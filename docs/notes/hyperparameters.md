@@ -224,6 +224,144 @@ by 1.5 (Classical128) to 2.06 (Qrom128). It is the honest statement of 128 bits 
 adversary that hashes, and the per-round form is what `opening_fs_sound` consumes. **keep**;
 **cannot say** which target each deployment needs without ember's threat model (finding 6).
 
+## Ember's decisions on this audit (2026-12-17) and what followed
+
+Ember: use the parameterization other people use (the `2^64` query budget was a guess); cut the
+digests; bytes on chain hurt more than prover speed gains; take the data-capacity win; take the
+affine-combiner result; protocol changes are allowed. What that became (b125aac91):
+
+### The common profile, from what deployed systems and the public requirement use
+
+| source | what it states |
+|---|---|
+| Ethereum Foundation, "zkEVM security foundations" (2025-12-18, blog.ethereum.org/2025/12/18/zkevm-security-foundations) | milestones: soundcalc integration (Feb 2026); **100-bit provable** security and final proof <= 600 KiB (Glamsterdam, May 2026); **128-bit provable** security and final proof <= **300 KiB**, with a formal argument for the recursion (H-star, end of 2026). "Provable" = as estimated by soundcalc; conjectured regimes do not count. The root's recollection was right; the 600 KiB step was the interim. |
+| `ethereum/soundcalc` (README, reports) | regimes UDR (unique decoding) and JBR (Johnson bound) only; the capacity-conjecture regime was removed. A level per round (round-by-round), **total = the least level over the rounds**, which "roughly" is the BCS-transformed argument's security for classical adversaries. Reports list `hash size (bits): 256`, grinding bits on the query phase (ZisK: 24), **no term for adversary hash queries and no collision term**. Summary (late 2026): ZisK 128 (JBR) 240 KiB; Venus 128 (JBR) 268 KiB; Pico 128 292 KiB; zkDTVM 128 200 KiB; OpenVM2 100 270 KiB; SP1 6.1 100 (UDR) 524 KiB. |
+| SP1 docs (docs.succinct.xyz, security model) | Turbo: 100 bits **conjectured**, `num_queries = 100 / log_blowup`, 16 grinding bits. Hypercube: no proximity-gap conjectures, unique-decoding theorems. Poseidon2 Merkle. |
+| RISC Zero docs (dev.risczero.com, security model) | 96 bits (RISC-V prover), 99 (recursion), under the random-oracle model and the "toy problem" conjecture: conjectured. |
+| Plonky3 (recursion book, soundness chapter) | security is `-log2(eps_FRI) + query_pow_bits` with `eps_FRI` from a proven bound; `queries x log_blowup` is not a bound. Its own printout at the tree's pin: 100 conjectured / 59 proven for the default STARK config. |
+| Stwo (S-two book) | counts `log_blowup x n_queries` (+ grinding): a conjectured figure. Not verified further. |
+| WHIR paper (ePrint 2024/1586) | 100- and 128-bit parameter sets, unique-decoding / Johnson (proven) and capacity (conjectured) regimes, grinding per round. Parameter table not re-read here. |
+| Flock (Plonky3's `p3-flock`) | 100 bits per its paper, rate 1/2. |
+
+So the common profile is: **every round's round-by-round error at most `2^-128`** (100 in the
+interim profile), in a **proven regime** (unique decoding or Johnson), **grinding added in full on
+the query round**, **256-bit digests**, **no hash-query budget and no collision term** charged
+against the level, and the interactive-to-non-interactive step taken as "the least round level".
+In Lean that is `Target.common128` (`Dsig.ConcreteSecurity.BinPcsPlan`): `rbrBits = 128`, grinding
+credited in full, `Target.digestBytes = 32`, `soundness = rbr`. Ours sits in the Johnson regime
+through the `[CWYZ26]` affine fold. `classical128`, `qrom128`, `qrom148` stay as stricter options.
+A 100-bit interim target is not a Lean target (it would break the tree-wide `2^-128` statement of
+`Row.soundness_le_of_levelOk`); at 100 bits the query counts are about 0.78 of these.
+
+Per term, what each number rests on:
+
+| term | accounting |
+|---|---|
+| fold rounds (`[CWYZ26]` Thm 4.10 numerators), list bound | cited theorem; conditional in Lean (`Row.OpeningSound` under `CWYZ26_AffineBaseFoldSound`; `FoldRoundSound`, `QueryRoundSound` not discharged in the tree) |
+| query round at the Johnson radius with the affine fold's agreement | cited theorem, same condition |
+| ring switch, batching, sum-check rounds | proved in Lean (`OpeningRbr`, `ring_switch_split`) |
+| grinding credit | proved in Lean (`binPcs_pow_opening_sound`) |
+| level: every round at most `2^-128` at the row's query count, and one query fewer misses | kernel-checked per row (`CommonRows.*_check`) |
+| interactive to non-interactive | at `common128`: the convention ("least round level"), no theorem charged. `opening_fs_sound` would give `(Q + rounds) 2^-128 + 4 (Q + calls)^2 / 2^(8 digest)` for `Q` hash queries, under `RbrFiatShamir` |
+| bytes | Lean byte model, within 2% of 52 measured proofs at 48-byte digests; the 32-byte figure is the same formula with the constant changed, not yet a measured proof |
+| prover time | `Dsig.Cost.Timing` fit: measured at 2^24-2^30 bits and rates 1/2-1/64, extrapolated below 2^24 and at rates 1/128-1/512 |
+| Solana compute units and transactions | `solcost` run16 prices (one run; opening part only: queries x trees x 4,307 + uploads) |
+| EVM gas | calldata only (16 gas a byte); the binary-field verifier's work per query on the EVM is not modelled |
+
+### Rows by destination (`Dsig.Cost.Profile`, `Dsig.ConcreteSecurity.CommonRows`)
+
+`Destination.chain` values one-core proving at 10 ms a kilobyte (bytes first), `offchain` at 0.3 ms
+a kilobyte (prover first); `bestFor d n target` minimises expected bytes plus prover time at that
+exchange over rates 1/2 to 1/512, the grinding levels and every schedule. Consumers pick by
+destination: `commonChainRows` / `commonHidingChainRows` for proofs posted to or verified on a
+chain; `commonOffchainRows` / `commonHidingOffchainRows` for proofs only folded or joined off
+chain. `cost-model profile <lo> <hi>` prints the table; transparent, one claim, opening only:
+
+| bits | today, Classical128 (48 B) | common128, chain | common128, off chain |
+|---|---|---|---|
+| 2^18 | 1/8 q134 51 KB 1 ms, 0.59M CU 14 tx | 1/256 q29 25 KB 18 ms, 0.13M CU 7 tx | 1/16 q60 32 KB 1 ms, 0.27M CU 9 tx |
+| 2^20 | 1/8 q127 82 KB 4 ms, 0.56M CU 22 tx | 1/128 q33 41 KB 38 ms, 0.15M CU 11 tx | 1/8 q80 57 KB 4 ms, 0.36M CU 16 tx |
+| 2^22 | 1/4 q181 156 KB 24 ms, 1.59M CU 41 tx | 1/64 q38 58 KB 93 ms, 0.34M CU 16 tx | 1/8 q80 85 KB 17 ms, 0.71M CU 23 tx |
+| 2^24 | 1/8 q120 186 KB 85 ms, 1.07M CU 49 tx | 1/32 q46 85 KB 206 ms, 0.61M CU 23 tx | 1/4 q121 146 KB 54 ms, 1.59M CU 39 tx |
+| 2^26 | 1/16 q88 207 KB 527 ms, 1.18M CU 55 tx | 1/16 q57 122 KB 493 ms, 0.76M CU 33 tx | 1/2 q246 307 KB 178 ms, 4.30M CU 81 tx |
+| 2^28 | 1/8 q116 309 KB 1.47 s, 1.56M CU 82 tx | 1/8 q76 181 KB 1.30 s, 1.35M CU 48 tx | 1/2 q234 392 KB 0.73 s, 4.11M CU 103 tx |
+| 2^30 | 1/8 q116 378 KB 6.07 s, 2.07M CU 100 tx | 1/4 q113 288 KB 3.80 s, 2.49M CU 76 tx | 1/2 q234 497 KB 2.97 s, 5.14M CU 131 tx |
+
+Prover times include the expected grinding (today's 2^30 row grinds 24 bits: 0.58 s of its 6.07 s).
+Calldata gas is 16 gas a byte of the column's bytes. The whole table 2^18-2^30 with the hiding
+leads is `cost-model profile 18 30`. The chain rows halve today's bytes up to 2^26 at the same or
+more prover time; from 2^27 they are 59-76% of today's bytes at less prover time. Every chain row
+from 2^18 to 2^30 is under the 300 KiB of the Ethereum requirement.
+
+### 32-byte digests, priced
+
+Digest alone (same row, 48 against 32 bytes): the common chain rows lose 15-20% (2^20: 45.8 to
+41.0 KB; 2^26: 144.7 to 122.0 KB; 2^30: 360.0 to 288.4 KB); today's rows would lose 8-18% (2^26:
+207.2 to 170.6 KB). Of the 2^26 saving from 207 to 122 KB, the target and row choice give 207 to
+145 and the digest 145 to 122.
+
+- Solana: the pool's wire already carries 32-byte Keccak digests (`dsig-solana-wire` `DIGEST32`);
+  no change in compute units there. Its 48-byte mode (`DIGEST48`) goes.
+- EVM: `dsig-binfield`'s Keccak Merkle mode builds a 48-byte digest from **two** `keccak256` calls
+  a node and a leaf (`merkle/hash_mode.rs`, 32 bytes of branch 0 and 16 of branch 1). At 32 bytes
+  it is one call: half the Merkle hashing of an EVM verifier of the binary-field opening, and 64
+  instead of 96 bytes of input a node.
+- Recursion: a TurboSHAKE node absorbs two digests and its address in one rate block (136 bytes) at
+  either width, so the in-circuit permutation count per node does not change; the absorbed words
+  and the receipt's sibling bytes fall by a third. **cannot say** the row count exactly without the
+  recursion lane's per-node rows.
+
+Where the width is fixed (the switch seat's work list, a big-bang):
+
+1. Rust constant: `dsig-binfield/src/merkle.rs` `BIN_DIGEST_BYTES = DIGEST48_BYTES` and `BinDigest`;
+   `merkle/hash_mode.rs` (`keccak_digest`: drop the second branch); `dsig-field/src/keccak.rs`
+   (`DIGEST48_BYTES`, the 48-byte TurboSHAKE squeeze at lines ~1005) and `keccak/simd.rs`;
+   `dsig-field/src/merkle.rs`.
+2. Users of `BIN_DIGEST_BYTES` / `Digest48` (by count): `dsig-sheetpan` (`clock_wheel.rs` 28,
+   `stateless_gap.rs` 10, `circuit_layout.rs`, `step.rs`), `dsig-solana-wire` (`transcript.rs`,
+   `prover.rs`, `slab.rs`, `pcs.rs`, `keccak.rs`: delete the `DIGEST48` instances, keep `DIGEST32`),
+   `dsig-binfield` (`zoda.rs`, `cosnark_zoda.rs`, `pcs.rs`, `wire.rs`, `zk_pcs.rs`, `pcs_prefix.rs`,
+   `pcs/merged_budget.rs`, `pcs_verify_kat.rs`), `panzk-zkvm` (`rv64im_gpt.rs`, `co_receipt.rs`,
+   `anchor_powercall.rs`, `zolean.rs`, `sem_vm.rs`, `sem_vm_pcs_advice.rs`, `residual_membrane.rs`
+   and tests), `dsig-slab` (`carried_public.rs`, `zk.rs`), `dsig-twist/src/params.rs`,
+   `dsig-agg` (`qrom_agg.rs`, `envelope.rs`), `dsig-keccak-gkr`, `dsig-ring-switch`,
+   `dsig-vulkan` (`merkle.rs` `DIGEST_WORDS = 7`, shaders), `dreggference-wire/src/evm_joinsplit.rs`.
+3. Rust target: `BinTarget::Common128` (transcript tag 4) with its `accounting::meets` (round level
+   `2^-128`, no envelope, grinding in full), rows from `CommonRows.lean` (extend
+   `cost-model profile-rows-write` to write the Rust table as `hiding-rows-write` does, and
+   `tests/lean_binpcs_plan.rs` to hold it to the Lean lines), and a destination argument where a
+   caller picks a plan (`pcs_plan`, `select_uniform_plan`, `SemHidingPolicy`).
+4. Lean: `Target.digestBytes` is the one constant the cost model reads. The statements with the
+   width in them: `Dsig/Spine/Batch.lean` (`classicalRomEnvelope`, `qromEnvelope`: `/ 2^384`),
+   `Dsig/Spine/FiatShamir.lean` (`romEnvelopeAt`), `Dsig/Spine/OpeningFs.lean` (`fsBound`'s
+   `4 (Q + calls)^2 / 2^384`: make the digest a parameter of the bound), `Dsig/Spine/BinPcsVerify.lean`
+   and `BinPcsPaths.lean`, `OpeningIop.lean`, `UniformZkByteVerify.lean` (byte parsers),
+   `Dsig/ConcreteSecurity/BinZkPlan.lean` (`qromEnvelopeAt ... digest`), `Whir.lean`
+   (`merkle400CollisionBound`), `DagPcdQromUnionBound.lean`, `QuarterRowBound.lean`; the recursion's
+   emitted circuits (`Dsig.Spine.SheetpanReceiptSlabEmit` and the sheetpan layout) and every pinned
+   artifact hash that contains a proof or a root.
+5. Verifiers: the Solana program (`dsig-solana-sbf`, already 32) and the EVM verifier modules of the
+   binary-field opening (`dreggference-wire/src/evm_joinsplit.rs` and its Lean emitters).
+6. Stays as it is: application digests (`Digest50`, `dsig_field::keccak::DIGEST_BYTES = 50`:
+   `qsag-agg`, `panzk-voleith`, `dsig-whir` schedules), SPHINCS (`dsig-agg/src/sphincs`), the
+   wiring's 16-byte tags (`dsig-agg/src/wiring.rs`), the payment proofs' Plonky3 Keccak (already 32).
+   No reason found to change them.
+
+### Data capacity: who still takes the transparent row for a hiding table
+
+- `dsig-slab` `select_uniform_plan`: switched (`arxfloor`, 8d18849e8): every slab proof without a
+  pinned plan, which includes the SemVM's tables above its own rows and the recursion's
+  `commit_uniform`.
+- SemVM `SMALL_TABLE_ROWS` / `COMPACT_TABLE_ROWS`: already rows of their own (first fold 5-6).
+- Recursion: Lean pins `sheetpanRow = <28, classical128, 3, [6, 4], 12, 20, ..>`
+  (`Dsig/Spine/SheetpanIvcBridge.lean`); the prover now takes the hiding row of the size from the
+  table, so the pinned Lean row and the row that runs must be reconciled by the recursion lane.
+- Twist memory (`dsig-twist/src/umem.rs`, `UniformPlan::for_slab_128`): its block must sit inside
+  row 0, so a larger first fold makes it fit worse, not better. **keep.**
+- The Solana pool (`dsig-solana-wire/src/pcs.rs`): not a `UniformPlan` at all: its own BaseFold
+  constants (`NUM_QUERIES` 195, unique-decoding accounting, its own fold shapes). Moving it to the
+  affine-combiner rows is a change of the on-chain wire and verifier constants: the Solana lane's.
+
 ## What would move these verdicts
 
 - The per-level soundness argument (`levelrate`) and its measured rows.
