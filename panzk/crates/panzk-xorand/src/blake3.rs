@@ -495,7 +495,7 @@ impl Blake3SpineProof {
 }
 
 /// Zero-knowledge binary-spine proof that a hidden 64-byte block compresses under BLAKE3 to `digest`
-/// (`run_hidden` + `ZkPcsMode::Uniform`, zero `b = 1` blinding rows).
+/// (`run_hidden` + `ZKU1`, zero `b = 1` blinding rows).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Blake3ZkSpineProof {
     pub co_proof: XorAndHiddenProof,
@@ -607,7 +607,7 @@ fn zk_blake3_layout() -> Result<Layout, String> {
 }
 
 /// Prove one BLAKE3 compression in zero knowledge (`XorAndCo` + `Wiring` via `run_hidden` under
-/// `ZkPcsMode::Uniform`, `Everyday80 -> Classical128`), keeping the 64-byte block witness hidden.
+/// `ZKU1`, `Everyday80 -> Classical128`), keeping the 64-byte block witness hidden.
 pub fn prove_blake3_compress_zk(
     cv: &[u32; 8],
     secret_block: &[u8; 64],

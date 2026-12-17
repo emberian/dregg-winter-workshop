@@ -30,7 +30,6 @@ use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
-use dsig_slab::zk::ZkPcsMode;
 
 use crate::sem_vm::{SemOutcome, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof, SemHidingPolicy, SemProveOptions};
 
@@ -1275,12 +1274,11 @@ pub fn capture_membrane(
     capture_membrane_with_slbc(tables, spec, public_policy_static, slbc_bytes, hidden_owner_state, membrane_salt)
 }
 
-/// Prove a counterparty membrane fill under an explicit [`ZkPcsMode`] via `dsig_slab::slab_circuit`.
-pub fn prove_membrane_fill_with_mode(
+/// Prove a counterparty fill against a captured membrane over hiding `ZkSlab` (`dsig_slab::slab_circuit`).
+pub fn prove_membrane_fill(
     captured: &CapturedMembrane,
     counterparty_holes: &[u64],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<(MembraneFillStatement, MembraneFillProof), MembraneError> {
     let vk = &captured.vk_residual;
@@ -1302,17 +1300,17 @@ pub fn prove_membrane_fill_with_mode(
             reason: format!("operating-system entropy unavailable: {e}"),
         })?;
     let mut rng = XofRng::from_seed(fresh);
-    let proof = prove_slab_circuit(&vk.circuit, &pub_io, &witness, &membrane_context(&stmt), profile, mode, &mut rng)
+    let proof = prove_slab_circuit(&vk.circuit, &pub_io, &witness, &membrane_context(&stmt), profile, &mut rng)
         .map_err(MembraneError::Circuit)?;
     Ok((stmt, proof))
 }
 
-/// Verify a counterparty membrane fill proof under an explicit [`ZkPcsMode`] via `dsig_slab::slab_circuit`.
-pub fn verify_membrane_fill_with_mode(
+/// Verify a counterparty membrane fill proof against public `(vk_residual, stmt, profile)` over
+/// hiding `ZkSlab` (`dsig_slab::slab_circuit`).
+pub fn verify_membrane_fill(
     vk: &ResidualCircuitVk,
     stmt: &MembraneFillStatement,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     proof: &MembraneFillProof,
 ) -> Result<(), MembraneError> {
     if stmt.vk_digest != vk.vk_digest {
@@ -1330,30 +1328,8 @@ pub fn verify_membrane_fill_with_mode(
             reason: "outputs arity mismatch".into(),
         });
     }
-    verify_slab_circuit(&vk.circuit, &membrane_pub_io(stmt), &membrane_context(stmt), profile, mode, proof)
+    verify_slab_circuit(&vk.circuit, &membrane_pub_io(stmt), &membrane_context(stmt), profile, proof)
         .map_err(MembraneError::Circuit)
-}
-
-/// **Prove a Counterparty Fill Against a Captured Membrane (`prove_membrane_fill`)** over hiding
-/// `ZkSlab` (`dsig_slab::slab_circuit`).
-pub fn prove_membrane_fill(
-    captured: &CapturedMembrane,
-    counterparty_holes: &[u64],
-    profile: BinZkProfile,
-    seed: [u8; 32],
-) -> Result<(MembraneFillStatement, MembraneFillProof), MembraneError> {
-    prove_membrane_fill_with_mode(captured, counterparty_holes, profile, ZkPcsMode::Uniform, seed)
-}
-
-/// **Verify a Counterparty Membrane Fill Proof (`verify_membrane_fill`)** against public
-/// `(vk_residual, stmt, profile)` over hiding `ZkSlab` (`dsig_slab::slab_circuit`).
-pub fn verify_membrane_fill(
-    vk: &ResidualCircuitVk,
-    stmt: &MembraneFillStatement,
-    profile: BinZkProfile,
-    proof: &MembraneFillProof,
-) -> Result<(), MembraneError> {
-    verify_membrane_fill_with_mode(vk, stmt, profile, ZkPcsMode::Uniform, proof)
 }
 
 // =================================================================================================
@@ -1811,20 +1787,18 @@ mod tests {
         verify_membrane_fill(&captured.vk_residual, &stmt, BinZkProfile::Everyday80, &proof).unwrap();
 
         // Also exercise Standard128 + Uniform PCS mode!
-        let (stmt_std, proof_std) = prove_membrane_fill_with_mode(
+        let (stmt_std, proof_std) = prove_membrane_fill(
             &captured,
             &holes_active,
             BinZkProfile::Standard128,
-            ZkPcsMode::Uniform,
             [0xA2; 32],
         )
         .unwrap();
         assert_eq!(stmt_std.outputs, vec![1, 325]);
-        verify_membrane_fill_with_mode(
+        verify_membrane_fill(
             &captured.vk_residual,
             &stmt_std,
             BinZkProfile::Standard128,
-            ZkPcsMode::Uniform,
             &proof_std,
         )
         .unwrap();

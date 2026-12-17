@@ -1,5 +1,5 @@
 //! Reproducible `zkLean` benchmark (`one_add_one` + `u64_roundtrip`) over Lean 4 kernel `.export`
-//! files, timing hiding proofs (`ZkPcsMode::Uniform`, `Standard128` / `Everyday80`, `Qrom128`).
+//! files, timing hiding proofs (`ZKU1`, `Standard128` / `Everyday80`, `Qrom128`).
 //!
 //! Every row prints what its proof establishes and what it takes on trust. In short:
 //!
@@ -143,7 +143,7 @@ fn assert_uniform_zk(cert: &ZoleanCert) {
             &cert.proof,
             ZoleanProof::Zk(pf) if matches!(pf.opening, ZkSlabOpening::Uniform(_))
         ),
-        "expected ZkPcsMode::Uniform hiding proof"
+        "expected a proof with the uniform hiding opening"
     );
 }
 

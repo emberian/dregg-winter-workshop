@@ -96,7 +96,6 @@ use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
 use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_field::keccak::digest50_framed;
 use dsig_slab::slab_circuit::SlabBatchProof;
-use dsig_slab::zk::ZkPcsMode;
 
 use crate::bushel_host::{
     Amplification, AmplifyRule, AnchorView, AuthGrant, BushelHost, BushelId, CallAuthenticator, CallAuthority,
@@ -911,9 +910,7 @@ fn put_applied_checkpoint(out: &mut Vec<u8>, applied: &AppliedCheckpoint) {
     put_u64(out, dpwt.fee_burned);
     put_u64(out, applied.proofs.height);
     out.push(applied.proofs.profile.id());
-    out.push(match applied.proofs.mode {
-        ZkPcsMode::Uniform => 2,
-    });
+    out.push(dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG);
     out.extend_from_slice(&applied.proofs.transcript);
     put_u64(out, applied.proofs.turns as u64);
     put_u64(out, applied.proofs.batched_turns as u64);
@@ -949,10 +946,9 @@ fn get_applied_checkpoint(d: &mut Dec<'_>) -> Result<AppliedCheckpoint, SpinedEr
     };
     let proof_height = d.u64()?;
     let profile = BinZkProfile::from_id(d.u8()?).ok_or(SpinedError::Malformed("proof profile"))?;
-    let mode = match d.u8()? {
-        2 => ZkPcsMode::Uniform,
-        _ => return Err(SpinedError::Malformed("PCS mode")),
-    };
+    if d.u8()? != dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG {
+        return Err(SpinedError::Malformed("PCS mode"));
+    }
     let transcript = d.arr()?;
     let turns = d.u64()? as usize;
     let batched_turns = d.u64()? as usize;
@@ -979,7 +975,6 @@ fn get_applied_checkpoint(d: &mut Dec<'_>) -> Result<AppliedCheckpoint, SpinedEr
         proofs: BlockProofCertificate {
             height: proof_height,
             profile,
-            mode,
             transcript,
             turns,
             batched_turns,
@@ -1071,7 +1066,7 @@ pub struct SpinedGenesisWorker {
 }
 
 /// Everything a daemon's genesis state is a function of. The proof profile is fixed at
-/// [`BinZkProfile::Standard128`] over [`ZkPcsMode::Uniform`].
+/// [`BinZkProfile::Standard128`] over `ZKU1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpinedGenesis {
     /// Optional public, permissionless WPRG application selected at node creation.
@@ -1167,7 +1162,6 @@ impl SpinedGenesis {
             nft_depth: self.nft_depth as usize,
             tct_log2_capacity: self.tct_log2_capacity,
             zk_profile: BinZkProfile::Standard128,
-            zk_pcs_mode: ZkPcsMode::Uniform,
         }
     }
 
@@ -3329,14 +3323,12 @@ mod tests {
             7,
             None,
             BinZkProfile::Standard128,
-            ZkPcsMode::Uniform,
             |tag| crate::bushel_host::digest50(b"spined.test.commit", &[&[tag]]),
         );
         let single_edges = four_party_ring_edges(
             1,
             Some(2),
             BinZkProfile::Standard128,
-            ZkPcsMode::Uniform,
             |tag| crate::bushel_host::digest50(b"spined.test.single", &[&[tag]]),
         )
         .0;
@@ -3417,7 +3409,6 @@ mod tests {
         let shared_proof = prove_permuted_conservation_k4_batch(
             &members,
             BinZkProfile::Standard128,
-            ZkPcsMode::Uniform,
             [0x53; 32],
         )
         .unwrap();

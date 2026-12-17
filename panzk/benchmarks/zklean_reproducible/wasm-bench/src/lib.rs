@@ -201,7 +201,7 @@ pub unsafe extern "C" fn zk_compile_theorem(name_ptr: *const u8, name_len: usize
     rows
 }
 
-/// Prove the last compiled theorem in hiding post-quantum ZK (`ZkPcsMode::Uniform`) inside WASM
+/// Prove the last compiled theorem in hiding post-quantum ZK (`ZKU1`) inside WASM
 /// (`tier = 0`: `Everyday80`, `tier = 1`: `Standard128`). Returns serialized `.zolean` byte length.
 #[unsafe(no_mangle)]
 pub extern "C" fn zk_prove_compiled(tier: u32, seed_byte: u32) -> i32 {
@@ -225,7 +225,7 @@ pub extern "C" fn zk_prove_compiled(tier: u32, seed_byte: u32) -> i32 {
         ZoleanProof::Zk(pf) if matches!(pf.opening, ZkSlabOpening::Uniform(_))
     );
     if !is_uniform {
-        return set_err("proof did not use ZkPcsMode::Uniform");
+        return set_err("proof did not use the uniform hiding opening");
     }
     let bytes = cert.to_bytes();
     let len = bytes.len();

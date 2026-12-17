@@ -14,7 +14,7 @@ use dsig_slab::hidden::Coprocessor;
 use dsig_slab::layout::Layout;
 use dsig_slab::wiring::Wiring;
 use dsig_slab::word_ops::{WordAndCo, WordCircuitBundle, WordSystem};
-use dsig_slab::zk::{ZkPcsMode, ZkSlabError, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier};
 
 /// Exact `WPRG` v1 bytes emitted by Lean (`PanZk.Layerless.WprgEmit.conservationKernelWprg`).
 const CONSERVATION_K4_WPROG: &[u8] =
@@ -84,7 +84,6 @@ fn run_zk_slab_roundtrip(
     inputs: &[u64; 25],
     witness: &[u64],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<(), String> {
     let sys = &bundle.and_system;
@@ -111,13 +110,12 @@ fn run_zk_slab_roundtrip(
         let mut out = None;
         for _ in 0..16 {
             let mut tp = BinTranscript::new(PROTOCOL);
-            let mut sp = ZkSlabProver::commit_with_mode(
+            let mut sp = ZkSlabProver::commit_uniform(
                 layout.clone(),
                 &data,
                 &shapes,
                 &stmt,
                 profile,
-                mode,
                 &mut rng,
                 &mut tp,
             )
@@ -137,13 +135,12 @@ fn run_zk_slab_roundtrip(
     };
 
     let mut tv = BinTranscript::new(PROTOCOL);
-    let mut sv = ZkSlabVerifier::new_with_mode(
+    let mut sv = ZkSlabVerifier::new_for_opening(
         layout,
         &shapes,
         &opening,
         &stmt,
         profile,
-        mode,
         &mut tv,
     )
     .map_err(|e| format!("verifier init: {e:?}"))?;
@@ -232,7 +229,7 @@ fn lean_conservation_k4_zk_slab_accepts_honest_and_rejects_split_and_wrap_forger
     let honest_wit = solve_causal_wprg_witness(&bundle, &HONEST_ENV);
     assert_eq!(honest_wit[bundle.output_offset + 4], 1, "honest 2-asset conservation yields verdict 1");
     for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
-        run_zk_slab_roundtrip(&bundle, &HONEST_ENV, &honest_wit, profile, ZkPcsMode::Uniform, [0x11; 32])
+        run_zk_slab_roundtrip(&bundle, &HONEST_ENV, &honest_wit, profile, [0x11; 32])
             .expect("honest 2-asset conservation proof must verify");
     }
 
@@ -252,7 +249,6 @@ fn lean_conservation_k4_zk_slab_accepts_honest_and_rejects_split_and_wrap_forger
         &carry_env,
         &carry_wit,
         BinZkProfile::Everyday80,
-        ZkPcsMode::Uniform,
         [0x12; 32],
     )
     .expect("128-bit carry-exercising honest turn must verify");
@@ -275,7 +271,6 @@ fn lean_conservation_k4_zk_slab_accepts_honest_and_rejects_split_and_wrap_forger
             env,
             &wit,
             BinZkProfile::Everyday80,
-            ZkPcsMode::Uniform,
             [0x40 + idx as u8; 32],
         )
         .unwrap_err();
@@ -293,7 +288,6 @@ fn lean_conservation_k4_zk_slab_accepts_honest_and_rejects_split_and_wrap_forger
             env,
             &forged_wit,
             BinZkProfile::Everyday80,
-            ZkPcsMode::Uniform,
             [0x50 + idx as u8; 32],
         )
         .unwrap_err();

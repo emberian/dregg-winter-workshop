@@ -20,7 +20,6 @@ use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, digest50_to_words, turboshake256};
 use dsig_sheetpan::block::SheetpanSpineBlock;
 use dsig_slab::slab_circuit::SlabCircuitProof;
-use dsig_slab::zk::ZkPcsMode;
 use dsig_twist::{UmemBoundary as TwistUmemBoundary, UmemRoot};
 
 use crate::bushel_host::{
@@ -972,7 +971,6 @@ pub enum VerifiedUmemTransition {
         statement: PrivSpineStatement,
         context: Vec<u8>,
         profile: BinZkProfile,
-        mode: ZkPcsMode,
         proof: Box<SlabCircuitProof>,
     },
 }
@@ -1004,11 +1002,11 @@ impl VerifiedUmemTransition {
     pub fn verify(&self) -> Result<(), PrefixUmemError> {
         match self {
             Self::PublicClimb(spine) => spine.verify_climb(),
-            Self::HiddenPrivSpine { statement, context, profile, mode, proof, .. } => {
+            Self::HiddenPrivSpine { statement, context, profile, proof, .. } => {
                 let circuit = PrivSpineCircuit::load()
                     .map_err(|e| PrefixUmemError::VerifierRejected(format!("{e}")))?;
                 circuit
-                    .verify(statement, context, *profile, *mode, proof)
+                    .verify(statement, context, *profile, proof)
                     .map_err(|e| PrefixUmemError::VerifierRejected(format!("{e}")))
             }
         }

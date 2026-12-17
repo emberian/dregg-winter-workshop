@@ -6043,7 +6043,7 @@ mod tests {
         let co = WordAndCo::new(&layout, "chacha", &sys).unwrap();
         let mut data = vec![0u64; layout.words()];
         co.fill(&layout, &witness, &mut data);
-        harness::run(&layout, &data, &co, ZkPcsMode::Uniform, Cheat::default()).unwrap();
+        harness::run(&layout, &data, &co, Cheat::default()).unwrap();
 
         // Flipping a bit in any intermediate sum, keystream, or ciphertext word must be rejected!
         for bad_word in [ch_layout.intermediates[17], ch_layout.keystream[3], ch_layout.ciphertext[7]] {
@@ -6053,7 +6053,7 @@ mod tests {
             let mut bad_data = vec![0u64; layout.words()];
             co.fill(&layout, &bad_w, &mut bad_data);
             assert!(
-                harness::run(&layout, &bad_data, &co, ZkPcsMode::Uniform, Cheat::default()).is_err(),
+                harness::run(&layout, &bad_data, &co, Cheat::default()).is_err(),
                 "corrupted word {bad_word} must be rejected"
             );
         }
@@ -7055,7 +7055,7 @@ mod tests {
         let co = WordAndCo::new(&layout, "w", &zk_sys).unwrap();
         let mut data = vec![0u64; layout.words()];
         co.fill(&layout, &witness, &mut data);
-        harness::run(&layout, &data, &co, ZkPcsMode::Uniform, Cheat::default()).unwrap();
+        harness::run(&layout, &data, &co, Cheat::default()).unwrap();
 
         // Tamper one bit in the last block instance -> rejected!
         let mut bad_w = witness;
@@ -7063,7 +7063,7 @@ mod tests {
         assert!(!zk_sys.eval_check(&bad_w));
         let mut bad_data = vec![0u64; layout.words()];
         co.fill(&layout, &bad_w, &mut bad_data);
-        assert!(harness::run(&layout, &bad_data, &co, ZkPcsMode::Uniform, Cheat::default()).is_err());
+        assert!(harness::run(&layout, &bad_data, &co, Cheat::default()).is_err());
     }
 
     // --------------------------------------------------------------------------------------------
@@ -7071,7 +7071,6 @@ mod tests {
     // --------------------------------------------------------------------------------------------
 
     use crate::hidden::harness::{self, Cheat};
-    use crate::zk::ZkPcsMode;
 
     /// The 5-word system of the SIMD test: a 32-bit pair addition and one shifted AND.
     fn add_shift_system() -> WordSystem {
@@ -7161,10 +7160,9 @@ mod tests {
         let plain_bytes = |layout: &Layout, table: &[u64], prove: &dyn Fn(&Bits<'_>, &mut BinTranscript) -> usize| {
             prove(&Bits { layout, words: table }, &mut BinTranscript::new(b"plain"))
         };
-        let mode = ZkPcsMode::Uniform;
         {
             let (layout, table, co) = one_lane(&sys, 1);
-            let proof = harness::run(&layout, &table, &co, mode, Cheat::default()).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            let proof = harness::run(&layout, &table, &co, Cheat::default()).unwrap_or_else(|e| panic!("{e}"));
             let sent = sent_one(&proof.inner.outer, &proof.inner.finals, &proof.inner.inner, proof.inner.seg_val);
             assert_eq!((sent.len(), 1), (co.hidden_shape(&layout).sends, co.hidden_shape(&layout).products));
             assert_eq!((proof.products.len(), proof.cross.len(), proof.opened.len()), (1, 1, 1));
@@ -7172,7 +7170,7 @@ mod tests {
             assert_eq!(proof.inner.to_bytes().len(), plain);
 
             let (layout, table, co) = sixteen_lanes(&sys, 2);
-            let proof = harness::run(&layout, &table, &co, mode, Cheat::default()).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            let proof = harness::run(&layout, &table, &co, Cheat::default()).unwrap_or_else(|e| panic!("{e}"));
             let sent = sent_one(&proof.inner.outer, &proof.inner.finals, &proof.inner.inner, proof.inner.seg_val);
             assert_eq!(sent.len(), co.hidden_shape(&layout).sends);
             assert_eq!(proof.products.len(), 1);
@@ -7180,7 +7178,7 @@ mod tests {
             assert_eq!(proof.inner.to_bytes().len(), plain);
 
             let (layout, table, co) = two_regions(&sys, &pair, 3);
-            let proof = harness::run(&layout, &table, &co, mode, Cheat::default()).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            let proof = harness::run(&layout, &table, &co, Cheat::default()).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(sent_ragged(&proof.inner).len(), co.hidden_shape(&layout).sends);
             assert_eq!((proof.products.len(), co.hidden_shape(&layout).products), (2, 2));
             let plain = plain_bytes(&layout, &table, &|bits, t| co.prove(bits, &mut XofRng::from_seed([1; 32]), t).unwrap().0.to_bytes().len());
@@ -7226,10 +7224,9 @@ mod tests {
             ("the segment's value", &|p| p.inner.seg_val += BinExt::ONE),
             ("a product's opened value", &|p| p.opened[0] += BinExt::ONE),
         ];
-        let mode = ZkPcsMode::Uniform;
         for (what, change) in changes {
-            let verdict = harness::run_tampered(&layout, &table, &co, mode, Cheat::default(), change).map(|_| ()).unwrap_err();
-            assert!(verdict.starts_with("finish: "), "{mode:?}, {what}: {verdict}");
+            let verdict = harness::run_tampered(&layout, &table, &co, Cheat::default(), change).map(|_| ()).unwrap_err();
+            assert!(verdict.starts_with("finish: "), "{what}: {verdict}");
         }
     }
 

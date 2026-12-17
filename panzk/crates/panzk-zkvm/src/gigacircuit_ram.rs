@@ -24,7 +24,6 @@ use dsig_slab::twist::{
     UmemChainProof, params as twist_params, prove_umem_chain, segments as twist_segments,
     verify_umem_chain,
 };
-use dsig_slab::zk::ZkPcsMode;
 use dsig_twist::{Init, Op as TwistOp, TwistParams, TwistWitness, UmemRoot};
 
 use crate::dag_pcd::{DagPcdError, DagPcdSecurityBudget};
@@ -443,7 +442,7 @@ impl GigacircuitSparseRamSharder {
 
     /// Prove one parallel mutable-RAM shard in hiding `Qrom148` (or `budget`-certified) ZK:
     /// 1. Proves local mutable RAM execution `(init_local_mem -> final_local_mem)` via hiding
-    ///    [`UmemTwistCo`] (`prove_umem_chain` under `ZkPcsMode::Uniform`),
+    ///    [`UmemTwistCo`] (`prove_umem_chain` under `ZKU1`),
     /// 2. Proves `gigacircuit_sparse_ram_shard.sembook` in hiding `SemVmZkProof`, enforcing strict
     ///    ascending address order (`prev_addr < addr`), local RMW consistency, `UmemRoot` binding,
     ///    `GF(2^320)` UFD rational accumulator `Acc_s * P_pre == P_post`, and salted 48-byte
@@ -583,7 +582,6 @@ impl GigacircuitSparseRamSharder {
             &[twist_wit],
             vec![final_mem],
             profile,
-            ZkPcsMode::Uniform,
             &mut twist_rng,
         )
         .map_err(|e| DagPcdError::SemVm(SemVmError::Prove(format!("UmemTwistCo prove: {e:?}"))))?;
@@ -941,7 +939,7 @@ impl GigacircuitSparseRamSharder {
             let seg_refs: Vec<(&str, usize)> = segs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
             let layout = Layout::new(&seg_refs)
                 .map_err(|e| DagPcdError::SemVm(SemVmError::Layout(format!("{e:?}"))))?;
-            verify_umem_chain(&layout, "ram", &tp, &leaf.umem_chain, profile, ZkPcsMode::Uniform)
+            verify_umem_chain(&layout, "ram", &tp, &leaf.umem_chain, profile)
                 .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("UmemTwistCo verify: {e:?}"))))?;
             if leaf.umem_chain.roots.len() != 2
                 || leaf.umem_chain.roots[0] != leaf.pre_umem_root

@@ -853,7 +853,6 @@ mod lane_passes {
 mod hiding {
     use super::*;
     use crate::hidden::harness::{self, Cheat};
-    use crate::zk::ZkPcsMode;
     use dsig_binfield::BIN_EXT_BYTES;
 
     fn sent_in_order(proof: &PointerLinkProof) -> Vec<BinExt> {
@@ -901,11 +900,11 @@ mod hiding {
         let f = fixture(2);
         let b = fixture(92);
         let co = f.co.experimental_shared_batches();
-        let proof = harness::run(&f.layout, &f.words, &co, ZkPcsMode::Uniform, Cheat::default()).unwrap();
+        let proof = harness::run(&f.layout, &f.words, &co, Cheat::default()).unwrap();
         assert_eq!(sent_for(&proof.inner, true).len(), co.hidden_shape(&f.layout).sends);
         harness::one_view_two_witnesses(&f.layout, &co, &f.words, &b.words, &|p| sent_for(p, true));
         let err = harness::run_tampered(
-            &f.layout, &f.words, &co, ZkPcsMode::Uniform, Cheat::default(),
+            &f.layout, &f.words, &co, Cheat::default(),
             &|p| p.inner.hosts[0].host_batch.rounds[0][0] ^= BinExt::ONE,
         ).unwrap_err();
         assert!(err.starts_with("finish: "), "{err}");
@@ -916,20 +915,20 @@ mod hiding {
         let f = fixture(1);
         let r = records::rec_fixture();
         let p = parts::fixture();
-        for mode in [ZkPcsMode::Uniform] {
+        {
             for (name, layout, words, co) in [
                 ("indexed", &f.layout, &f.words, &f.co),
                 ("records", &r.layout, &r.words, &r.co),
                 ("parts", &p.layout, &p.words, &p.co),
             ] {
-                let proof = harness::run(layout, words, co, mode, Cheat::default())
-                    .unwrap_or_else(|e| panic!("{name} {mode:?}: {e}"));
+                let proof = harness::run(layout, words, co, Cheat::default())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
                 let shape = co.hidden_shape(layout);
-                assert_eq!(proof.added_bytes(), 3 * BIN_EXT_BYTES * shape.products, "{name} {mode:?}");
-                assert_eq!(sent_in_order(&proof.inner).len(), shape.sends, "{name} {mode:?}");
+                assert_eq!(proof.added_bytes(), 3 * BIN_EXT_BYTES * shape.products, "{name}");
+                assert_eq!(sent_in_order(&proof.inner).len(), shape.sends, "{name}");
                 let bits = Bits { layout, words };
                 let (plain, _) = co.prove(&bits, &mut XofRng::from_seed([1; 32]), &mut BinTranscript::new(b"p")).unwrap();
-                assert_eq!(plain.to_bytes().len(), proof.inner.to_bytes().len(), "{name} {mode:?}");
+                assert_eq!(plain.to_bytes().len(), proof.inner.to_bytes().len(), "{name}");
             }
         }
     }
@@ -1001,10 +1000,10 @@ mod hiding {
             ("product wire", &|p| p.products[0] += BinExt::ONE),
             ("opened z", &|p| p.opened[0] += BinExt::ONE),
         ];
-        for mode in [ZkPcsMode::Uniform] {
+        {
             for (what, tamper) in tampers {
-                let err = harness::run_tampered(&f.layout, &f.words, &f.co, mode, Cheat::default(), tamper).unwrap_err();
-                assert!(err.starts_with("finish: "), "{mode:?} {what}: {err}");
+                let err = harness::run_tampered(&f.layout, &f.words, &f.co, Cheat::default(), tamper).unwrap_err();
+                assert!(err.starts_with("finish: "), "{what}: {err}");
             }
         }
     }

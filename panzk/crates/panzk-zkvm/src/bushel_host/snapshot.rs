@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dsig_binfield::BinZkProfile;
-use dsig_slab::zk::ZkPcsMode;
 
 use super::*;
 use crate::residual_membrane::ResidualCircuitVk;
@@ -482,9 +481,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
         };
         out.extend_from_slice(&self.host_id);
         out.push(self.zk_profile.id());
-        out.push(match self.zk_pcs_mode {
-            ZkPcsMode::Uniform => 2,
-        });
+        out.push(dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG);
         put_u64(&mut out, self.anchor.root_era);
         put_u64(&mut out, self.anchor.now_era);
         put_domain(&mut out, &self.home);
@@ -648,13 +645,11 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
         out.host_id = d.arr()?;
         out.zk_profile = BinZkProfile::from_id(d.u8()?)
             .ok_or(SpinedError::Malformed("snapshot proof profile"))?;
-        out.zk_pcs_mode = match d.u8()? {
-            2 => ZkPcsMode::Uniform,
-            _ => return Err(SpinedError::Malformed("snapshot PCS mode")),
-        };
+        if d.u8()? != dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG {
+            return Err(SpinedError::Malformed("snapshot PCS mode"));
+        }
         if out.host_id != base.host_id
             || out.zk_profile != base.zk_profile
-            || out.zk_pcs_mode != base.zk_pcs_mode
         {
             return Err(SpinedError::Malformed(
                 "bushel snapshot deployment or proof floor differs from genesis",

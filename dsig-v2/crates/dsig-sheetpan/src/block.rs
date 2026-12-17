@@ -50,7 +50,6 @@ use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabBatchItem, SlabBatchProof, SlabCircuitError, prove_slab_circuit_batch,
     verify_slab_circuit_batch,
 };
-use dsig_slab::zk::ZkPcsMode;
 
 use crate::circuit::{StepError, StepVk};
 use crate::nft_step::{SheetpanNftBlockProof, prove_sheetpan_nft_block, verify_sheetpan_nft_block};
@@ -121,9 +120,8 @@ pub struct SpineParams<'a> {
     pub genesis: ReceiptChainTip,
     /// Security target of the nullifier-tree block proofs.
     pub nft_target: BinTarget,
-    /// Profile and commitment mode of the object batch proofs.
+    /// Profile of the object batch proofs.
     pub inner_profile: BinZkProfile,
-    pub inner_mode: ZkPcsMode,
     /// The object circuits the chain admits. A receipt whose `vk_digest` is none of their
     /// digests cannot be in a block.
     pub circuits: &'a [&'a LoadedSlabCircuit],
@@ -585,7 +583,7 @@ pub fn verify_block_body(
     match (&body.inner, items.is_empty()) {
         (None, true) => {}
         (Some(inner), false) => {
-            verify_slab_circuit_batch(&items, params.inner_profile, params.inner_mode, inner).map_err(BlockError::Inner)?;
+            verify_slab_circuit_batch(&items, params.inner_profile, inner).map_err(BlockError::Inner)?;
         }
         _ => return Err(BlockError::Statement("an object batch proof exactly when the block has object receipts")),
     }
@@ -717,7 +715,7 @@ pub fn prove_block_body(
     } else {
         let witnesses: Vec<&[u64]> = objects.iter().map(|o| o.witness).collect();
         Some(
-            prove_slab_circuit_batch(&obligations.items(), &witnesses, params.inner_profile, params.inner_mode, rng)
+            prove_slab_circuit_batch(&obligations.items(), &witnesses, params.inner_profile, rng)
                 .map_err(BlockError::Inner)?,
         )
     };
@@ -876,7 +874,6 @@ mod tests {
             genesis: spine_genesis_tip(&CHAIN, &tree.state_digest(), NFT_DEPTH),
             nft_target: BinTarget::Classical128,
             inner_profile: BinZkProfile::default(),
-            inner_mode: ZkPcsMode::default(),
             circuits: &circuits,
         };
         let mut rng = XofRng::from_seed([0x42; 32]);

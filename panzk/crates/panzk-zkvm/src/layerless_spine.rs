@@ -55,7 +55,7 @@ use dsig_slab::slab_circuit::{
 };
 use dsig_slab::wiring::{Wiring, WiringProof};
 use dsig_slab::word_ops::{WordAndCo, WordAndProof, WordCircuitBundle};
-use dsig_slab::zk::{ZkPcsMode, ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
 
 use crate::bundle::{WordBundleStatement, WordBundleZkProof};
 use crate::bushel_host::{
@@ -212,12 +212,12 @@ pub enum SpineError {
     /// The turn carries a lattice-based proof and the host takes hash-based proofs only, or takes
     /// them at a tier below its hash-based profile.
     LatticeProofRefused { turn_idx: usize },
-    /// The turn names a hash-based profile or backend other than the host's. The host verifies
-    /// every turn at `SpineParams::{zk_profile, zk_pcs_mode}`; a proof does not choose its own.
+    /// The turn names a hash-based profile other than the host's. The host verifies every turn at
+    /// `SpineParams::zk_profile`; a proof does not choose its own.
     ProofProfileMismatch {
         turn_idx: usize,
-        expected: (BinZkProfile, ZkPcsMode),
-        got: (BinZkProfile, ZkPcsMode),
+        expected: BinZkProfile,
+        got: BinZkProfile,
     },
     /// The block's shared hash-based proof is missing, unexpected or does not verify.
     PureHashBatchRejected(String),
@@ -855,7 +855,6 @@ pub struct SpineParams {
     /// The commitment accumulator holds at most `2^tct_log2_capacity` commitments.
     pub tct_log2_capacity: u32,
     pub zk_profile: BinZkProfile,
-    pub zk_pcs_mode: ZkPcsMode,
 }
 
 impl SpineParams {
@@ -1911,7 +1910,6 @@ pub fn prove_conservation_k4_proof(
     fee: u64,
     legs: [ConservationK4Leg; 4],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<ConservationK4Proof, SpineError> {
     let fresh = crate::fresh_zk_seed(b"panzk-zkvm/layerless/conservation_k4/fresh-seed/v1", seed)
@@ -1927,7 +1925,6 @@ pub fn prove_conservation_k4_proof(
         fee,
         legs,
         profile,
-        mode,
         fresh,
     )
 }
@@ -1945,7 +1942,6 @@ pub fn prove_conservation_k4_proof_with_fixed_seed_for_testing(
     fee: u64,
     legs: [ConservationK4Leg; 4],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<ConservationK4Proof, SpineError> {
     let bundle = pinned_conservation_k4_bundle()?;
@@ -1973,8 +1969,8 @@ pub fn prove_conservation_k4_proof_with_fixed_seed_for_testing(
     const MAX_GP_RETRIES: usize = 16;
     for attempt in 0..MAX_GP_RETRIES {
         let mut tp = BinTranscript::new(PROTOCOL_CONSERVATION_K4);
-        let mut sp = ZkSlabProver::commit_with_mode(
-            layout.clone(), &data, &shapes, &stmt, profile, mode, &mut rng, &mut tp,
+        let mut sp = ZkSlabProver::commit_uniform(
+            layout.clone(), &data, &shapes, &stmt, profile, &mut rng, &mut tp,
         )
         .map_err(|e| SpineError::Circuit(format!("commit: {e:?}")))?;
         let word_proof = sp
@@ -2012,7 +2008,6 @@ pub fn verify_conservation_k4_proof(
     cms: &[Digest50],
     expiry_era: Option<u64>,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
 ) -> Result<(), SpineError> {
     let bundle = pinned_conservation_k4_bundle()?;
     let inputs = ConservationK4Proof::input_words(proof.native_asset, proof.fee, &proof.legs);
@@ -2036,13 +2031,12 @@ pub fn verify_conservation_k4_proof(
         &inputs,
     );
     let mut tv = BinTranscript::new(PROTOCOL_CONSERVATION_K4);
-    let mut sv = ZkSlabVerifier::new_with_mode(
+    let mut sv = ZkSlabVerifier::new_for_opening(
         layout,
         &shapes,
         &proof.opening,
         &stmt,
         profile,
-        mode,
         &mut tv,
     )
     .map_err(|e| SpineError::Circuit(format!("verifier init: {e:?}")))?;
@@ -2208,7 +2202,6 @@ pub fn prove_permuted_conservation_k4_proof(
     target: [u64; 3],
     unsorted_legs: [PermutedRawLeg; 8],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<PermutedConservationK4Proof, SpineError> {
     let circuit = pinned_permuted_conservation_k4_circuit()?;
@@ -2218,7 +2211,7 @@ pub fn prove_permuted_conservation_k4_proof(
     let fresh = crate::fresh_zk_seed(b"panzk-zkvm/layerless/permuted_k4/fresh-seed/v1", seed)
         .map_err(|e| SpineError::Circuit(format!("operating-system entropy unavailable: {e}")))?;
     let mut rng = XofRng::from_seed(fresh);
-    let slab_proof = prove_slab_circuit(circuit, &pub_io, &witness, &ctx, profile, mode, &mut rng)?;
+    let slab_proof = prove_slab_circuit(circuit, &pub_io, &witness, &ctx, profile, &mut rng)?;
     Ok(PermutedConservationK4Proof { anchor_tct_root, target, unsorted_legs, slab_proof })
 }
 
@@ -2232,12 +2225,11 @@ pub fn verify_permuted_conservation_k4_proof(
     cms: &[Digest50],
     expiry_era: Option<u64>,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
 ) -> Result<(), SpineError> {
     let circuit = pinned_permuted_conservation_k4_circuit()?;
     let pub_io = PermutedConservationK4Proof::pub_io(proof.target, &proof.unsorted_legs);
     let ctx = permuted_conservation_context(&proof.anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era);
-    verify_slab_circuit(circuit, &pub_io, &ctx, profile, mode, &proof.slab_proof)?;
+    verify_slab_circuit(circuit, &pub_io, &ctx, profile, &proof.slab_proof)?;
     Ok(())
 }
 
@@ -2292,7 +2284,6 @@ impl PermutedBatchMember<'_> {
 pub fn prove_permuted_conservation_k4_batch(
     members: &[PermutedBatchMember<'_>],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<SlabBatchProof, SpineError> {
     let circuit = pinned_permuted_conservation_k4_circuit()?;
@@ -2320,7 +2311,7 @@ pub fn prove_permuted_conservation_k4_batch(
     let fresh = crate::fresh_zk_seed(b"panzk-zkvm/layerless/permuted_k4_batch/fresh-seed/v1", seed)
         .map_err(|e| SpineError::Circuit(format!("operating-system entropy unavailable: {e}")))?;
     let mut rng = XofRng::from_seed(fresh);
-    Ok(prove_slab_circuit_batch(&items, &witness_refs, profile, mode, &mut rng)?)
+    Ok(prove_slab_circuit_batch(&items, &witness_refs, profile, &mut rng)?)
 }
 
 /// Prove an unsorted 8-leg conservation turn directly on Lean's pinned `permuted_conservation_k4.slbc`
@@ -2527,7 +2518,6 @@ pub struct BlockProofCertificate {
     pub height: u64,
     /// The hash-based profile and backend every hash-based proof of the block was checked at.
     pub profile: BinZkProfile,
-    pub mode: ZkPcsMode,
     /// The fold of `(turn index, proof system, proof digest)` over the block's turns in order,
     /// closed with the commitment root of the shared proof when the block has batched turns.
     pub transcript: Digest50,
@@ -2731,7 +2721,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         bushel_host.set_anchor(AnchorView { root_era: 1, now_era: 1 });
         // The object host answers for this spine: its tags are made for `chain_id`, and its own
         // entry points verify at the profile the spine's turn arms verify at.
-        bushel_host.adopt_spine_domain(chain_id, params.zk_profile, params.zk_pcs_mode);
+        bushel_host.adopt_spine_domain(chain_id, params.zk_profile);
 
         let tct = MmrPeaks::new();
         let nullifier_validator = StatelessSpineNullifierValidator::new(
@@ -2828,7 +2818,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                 };
                 items.push(SlabBatchItem { circuit, pub_io: &anchored.pub_io, context: &anchored.context });
             }
-            verify_slab_circuit_batch(&items, self.params.zk_profile, self.params.zk_pcs_mode, proof)
+            verify_slab_circuit_batch(&items, self.params.zk_profile, proof)
                 .map_err(|e| SpineError::PureHashBatchRejected(format!("{e:?}")))?;
         }
         for key in turns {
@@ -2837,12 +2827,11 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         Ok(())
     }
 
-    /// A turn whose proof names its own hash-based profile and backend is verified only when
-    /// they are the host's.
-    fn check_carried_profile(&self, turn_idx: usize, profile: BinZkProfile, mode: ZkPcsMode) -> Result<(), SpineError> {
-        let expected = (self.params.zk_profile, self.params.zk_pcs_mode);
-        if (profile, mode) != expected {
-            return Err(SpineError::ProofProfileMismatch { turn_idx, expected, got: (profile, mode) });
+    /// A turn whose proof names its own hash-based profile is verified only when it is the host's.
+    fn check_carried_profile(&self, turn_idx: usize, profile: BinZkProfile) -> Result<(), SpineError> {
+        let expected = self.params.zk_profile;
+        if profile != expected {
+            return Err(SpineError::ProofProfileMismatch { turn_idx, expected, got: profile });
         }
         Ok(())
     }
@@ -3354,7 +3343,6 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         &turn.cms,
                         turn.expiry_era,
                         self.params.zk_profile,
-                        self.params.zk_pcs_mode,
                     )
                     .map_err(|e| SpineError::TurnProofRejected {
                         turn_idx,
@@ -3422,7 +3410,6 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         &turn.cms,
                         turn.expiry_era,
                         self.params.zk_profile,
-                        self.params.zk_pcs_mode,
                     )
                     .map_err(|e| SpineError::TurnProofRejected {
                         turn_idx,
@@ -3537,7 +3524,6 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         &turn.cms,
                         turn.expiry_era,
                         self.params.zk_profile,
-                        self.params.zk_pcs_mode,
                     )
                     .map_err(|e| SpineError::TurnProofRejected {
                         turn_idx,
@@ -3610,7 +3596,6 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         &turn.cms,
                         turn.expiry_era,
                         self.params.zk_profile,
-                        self.params.zk_pcs_mode,
                     )
                     .map_err(|e| SpineError::TurnProofRejected {
                         turn_idx,
@@ -3627,7 +3612,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                             reason: "CoReceipt expiry_era mismatch with TurnEnvelope".into(),
                         });
                     }
-                    self.check_carried_profile(turn_idx, assembled.co_receipt.profile, assembled.co_receipt.mode)?;
+                    self.check_carried_profile(turn_idx, assembled.co_receipt.profile)?;
                     let staged_bushel = staged_bushel.get_or_insert_with(stage_bushel);
                     self.check_co_receipt_envelope(
                         staged_bushel, turn_idx, turn, &assembled.nfs(), &assembled.cms(), pinned_tct_root, expected_fee,
@@ -3654,7 +3639,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         });
                     }
                     for edge in &batch.edges {
-                        self.check_carried_profile(turn_idx, edge.co_receipt.profile, edge.co_receipt.mode)?;
+                        self.check_carried_profile(turn_idx, edge.co_receipt.profile)?;
                     }
                     let staged_bushel = staged_bushel.get_or_insert_with(stage_bushel);
                     self.check_co_receipt_envelope(
@@ -3697,7 +3682,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                     .iter()
                     .map(|(pub_io, context)| SlabBatchItem { circuit, pub_io, context })
                     .collect();
-                verify_slab_circuit_batch(&items, self.params.zk_profile, self.params.zk_pcs_mode, proof)
+                verify_slab_circuit_batch(&items, self.params.zk_profile, proof)
                     .map_err(|e| SpineError::PureHashBatchRejected(format!("{e:?}")))?;
                 proof_fold = digest50_tagged(
                     b"layerless.block.proof_fold.batch.v1",
@@ -3708,7 +3693,6 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         let proofs = BlockProofCertificate {
             height: post_height,
             profile: self.params.zk_profile,
-            mode: self.params.zk_pcs_mode,
             transcript: proof_fold,
             turns: block.turns.len(),
             batched_turns: batched.len(),
@@ -4372,7 +4356,6 @@ mod tests {
             nft_depth: 6,
             tct_log2_capacity: 8,
             zk_profile: BinZkProfile::Everyday80,
-            zk_pcs_mode: ZkPcsMode::Uniform,
         }
     }
 
@@ -4433,7 +4416,6 @@ mod tests {
             [1, 0, 2],
             honest_legs,
             BinZkProfile::Everyday80,
-            ZkPcsMode::Uniform,
             [0x33; 32],
         )
         .expect("unsorted 8-leg 128-bit-carry honest turn must prove on Lean SLBC");
@@ -4445,7 +4427,6 @@ mod tests {
             &cms,
             None,
             BinZkProfile::Everyday80,
-            ZkPcsMode::Uniform,
         )
         .expect("unsorted 8-leg proof must verify");
 
@@ -4580,7 +4561,6 @@ mod tests {
             fee0,
             legs0,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x10; 32],
         )
         .unwrap();
@@ -4619,7 +4599,6 @@ mod tests {
             [NATIVE_ASSET, 0, fee0],
             perm_legs1,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x20; 32],
         )
         .unwrap();
@@ -4698,7 +4677,6 @@ mod tests {
             fee0,
             legs2,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x31; 32],
         )
         .unwrap();
@@ -4840,7 +4818,6 @@ mod tests {
             fee0,
             legs0,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x40; 32],
         )
         .unwrap();
@@ -4999,7 +4976,6 @@ mod tests {
             fee0,
             legs,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x61; 32],
         )
         .unwrap();
@@ -5117,7 +5093,6 @@ mod tests {
             [NATIVE_ASSET, 1, fee0 + 1],
             perm_legs,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x63; 32],
         )
         .unwrap();
@@ -5226,7 +5201,7 @@ mod tests {
         };
         let turns: Vec<TurnEnvelope> = members.iter().map(envelope).collect();
         let batch =
-            prove_permuted_conservation_k4_batch(&members, params.zk_profile, params.zk_pcs_mode, [0x71; 32]).unwrap();
+            prove_permuted_conservation_k4_batch(&members, params.zk_profile, [0x71; 32]).unwrap();
         assert_eq!(batch.members.len(), 3);
 
         let nft_proof = host.prepare_nft_witness(&turns).unwrap();
@@ -5245,7 +5220,7 @@ mod tests {
 
         // No shared proof; a proof of two of the three turns; the turns in another order.
         assert!(rejected(host.apply_checkpoint_block(&block(turns.clone()))));
-        let two = prove_permuted_conservation_k4_batch(&members[..2], params.zk_profile, params.zk_pcs_mode, [0x72; 32])
+        let two = prove_permuted_conservation_k4_batch(&members[..2], params.zk_profile, [0x72; 32])
             .unwrap();
         assert!(rejected(host.apply_checkpoint_block_batched(&block(turns.clone()), &two)));
         let reordered = vec![turns[1].clone(), turns[0].clone(), turns[2].clone()];
@@ -5293,12 +5268,11 @@ mod tests {
         let mut block_only = genesis.build_host().unwrap();
         let params = genesis.spine_params();
         assert_eq!(params.zk_profile, BinZkProfile::Standard128);
-        assert_eq!(params.zk_pcs_mode, ZkPcsMode::Uniform);
         let anchor = pinned(warm.state()).0;
         let era = era_tag(warm.state());
 
         let (mut singles, _) = four_party_ring_edges(
-            1, Some(2), params.zk_profile, params.zk_pcs_mode, |i| fresh_nf(20 + i),
+            1, Some(2), params.zk_profile, |i| fresh_nf(20 + i),
         );
         let edge = singles.remove(0);
         let single_turn: TurnEnvelope = assemble_co_receipt_turn(
@@ -5306,7 +5280,7 @@ mod tests {
         ).unwrap();
         let TurnProof::CoReceipt(single) = single_turn.proof else { panic!("expected single receipt") };
         let (edges, clearing) = four_party_ring_edges(
-            TAB_BUSHEL, None, params.zk_profile, params.zk_pcs_mode, |i| fresh_nf(60 + i),
+            TAB_BUSHEL, None, params.zk_profile, |i| fresh_nf(60 + i),
         );
         let ring_turn: TurnEnvelope = assemble_batch_co_receipts(
             edges, clearing, anchor, era, NATIVE_ASSET, 0, [0x52; 32],
@@ -5332,7 +5306,7 @@ mod tests {
             unsorted_legs: burning_legs(fee),
         }];
         let proof = prove_permuted_conservation_k4_batch(
-            &members, params.zk_profile, params.zk_pcs_mode, [0x53; 32],
+            &members, params.zk_profile, [0x53; 32],
         ).unwrap();
         let turns = vec![TurnEnvelope {
             nfs: members[0].nfs.to_vec(),
@@ -5442,9 +5416,9 @@ mod tests {
             unsorted_legs: burning_legs(fee0),
         };
         let other = PermutedBatchMember { cms: &nfs, ..member };
-        let wrong = prove_permuted_conservation_k4_batch(&[other], params.zk_profile, params.zk_pcs_mode, [0x74; 32]).unwrap();
+        let wrong = prove_permuted_conservation_k4_batch(&[other], params.zk_profile, [0x74; 32]).unwrap();
         assert!(matches!(relay.reanchor_pure_hash(&[(1, 0)], &wrong), Err(SpineError::PureHashBatchRejected(_))));
-        let hash = prove_permuted_conservation_k4_batch(&[member], params.zk_profile, params.zk_pcs_mode, [0x75; 32]).unwrap();
+        let hash = prove_permuted_conservation_k4_batch(&[member], params.zk_profile, [0x75; 32]).unwrap();
         assert_eq!(
             relay.reanchor_pure_hash(&[(1, 0), (1, 0)], &hash),
             Err(SpineError::NotLatticeAnchored { height: 1, turn_idx: 0 })
@@ -5684,7 +5658,6 @@ mod tests {
             fee0,
             legs,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x70; 32],
         )
         .unwrap();
@@ -5729,7 +5702,6 @@ mod tests {
             fee0,
             legs,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x71; 32],
         )
         .unwrap();
@@ -5775,7 +5747,6 @@ mod tests {
             fee0,
             legs,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x72; 32],
         )
         .unwrap();
@@ -5852,7 +5823,6 @@ mod tests {
             fee1,
             dup_legs,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x73; 32],
         )
         .unwrap();
@@ -5910,7 +5880,6 @@ mod tests {
             fee2,
             rep_legs,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x74; 32],
         )
         .unwrap();
@@ -5992,7 +5961,6 @@ mod tests {
             fee0,
             legs0,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x81; 32],
         )
         .unwrap();
@@ -6024,7 +5992,6 @@ mod tests {
             fee0,
             legs1,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x82; 32],
         )
         .unwrap();
@@ -6166,7 +6133,6 @@ mod tests {
             HolePredicate::default(),
             Some(1),
             params.zk_profile,
-            params.zk_pcs_mode,
             [0x91; 32],
         )
         .unwrap();
@@ -6300,7 +6266,6 @@ mod tests {
                 10,
                 legs,
                 params.zk_profile,
-                params.zk_pcs_mode,
                 [seed; 32],
             )
             .unwrap();
@@ -6437,7 +6402,6 @@ mod tests {
             fee0,
             legs,
             params.zk_profile,
-            params.zk_pcs_mode,
             [0xD1; 32],
         )
         .unwrap();
@@ -6546,7 +6510,7 @@ mod tests {
         let era0 = era_tag(host.state());
         let fee = host.current_fee(EnvelopeBucket::Large);
         let (edges, clearing) =
-            four_party_ring_edges(TAB_BUSHEL, Some(1), params.zk_profile, params.zk_pcs_mode, |t| fresh_nf(190 + t));
+            four_party_ring_edges(TAB_BUSHEL, Some(1), params.zk_profile, |t| fresh_nf(190 + t));
         let turn = assemble_batch_co_receipts(edges, clearing, anchor0, era0, params.native_asset, fee, [0x97; 32])
             .expect("matcher assembles the four-party ring");
         assert_eq!(turn.silhouette(), (EnvelopeBucket::Large, 8, 8, era0, Some(1)));
@@ -6639,7 +6603,6 @@ mod tests {
             fee,
             legs,
             weak,
-            params.zk_pcs_mode,
             [0x28; 32],
         )
         .unwrap();
@@ -6667,7 +6630,7 @@ mod tests {
 
         // A four-party batch whose co-receipts name `Everyday80` as the profile to verify them at.
         let fee = host.current_fee(EnvelopeBucket::Large);
-        let (edges, clearing) = four_party_ring_edges(TAB_BUSHEL, Some(1), weak, params.zk_pcs_mode, |t| fresh_nf(190 + t));
+        let (edges, clearing) = four_party_ring_edges(TAB_BUSHEL, Some(1), weak, |t| fresh_nf(190 + t));
         let turn = assemble_batch_co_receipts(edges, clearing, anchor0, era0, params.native_asset, fee, [0x29; 32])
             .expect("matcher assembles the four-party ring");
         let (nft_proof, mortal_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
@@ -6685,8 +6648,8 @@ mod tests {
             refused.map(|_| ()),
             Err(SpineError::ProofProfileMismatch {
                 turn_idx: 0,
-                expected: (BinZkProfile::Standard128, params.zk_pcs_mode),
-                got: (weak, params.zk_pcs_mode),
+                expected: BinZkProfile::Standard128,
+                got: weak,
             })
         );
         assert_eq!(host.state(), &snap);
@@ -6718,7 +6681,7 @@ mod tests {
         let prove_fixed = || {
             prove_conservation_k4_proof_with_fixed_seed_for_testing(
                 anchor, 1, EnvelopeBucket::Small, &nfs, &cms, None, NATIVE_ASSET, 10, legs(0),
-                BinZkProfile::Everyday80, ZkPcsMode::Uniform, [0x10; 32],
+                BinZkProfile::Everyday80, [0x10; 32],
             )
             .unwrap()
         };
@@ -6726,7 +6689,7 @@ mod tests {
         let prove_fresh = || {
             prove_conservation_k4_proof(
                 anchor, 1, EnvelopeBucket::Small, &nfs, &cms, None, NATIVE_ASSET, 10, legs(0),
-                BinZkProfile::Everyday80, ZkPcsMode::Uniform, [0x10; 32],
+                BinZkProfile::Everyday80, [0x10; 32],
             )
             .unwrap()
         };
@@ -6925,7 +6888,7 @@ mod tests {
                 prove_conservation_k4_proof(
                     anchor0, era0, EnvelopeBucket::Small,
                     &[shared_nf, fresh_nf(211)], &[fresh_nf(212), fresh_nf(213)],
-                    Some(2), NATIVE_ASSET, fee0, legs, params.zk_profile, params.zk_pcs_mode, [0x91; 32],
+                    Some(2), NATIVE_ASSET, fee0, legs, params.zk_profile, [0x91; 32],
                 ).unwrap(),
             )),
         };
@@ -6939,7 +6902,7 @@ mod tests {
                 prove_conservation_k4_proof(
                     anchor0, era0, EnvelopeBucket::Small,
                     &[shared_nf, fresh_nf(214)], &[fresh_nf(215), fresh_nf(216)],
-                    Some(4), NATIVE_ASSET, fee0, legs, params.zk_profile, params.zk_pcs_mode, [0x92; 32],
+                    Some(4), NATIVE_ASSET, fee0, legs, params.zk_profile, [0x92; 32],
                 ).unwrap(),
             )),
         };
@@ -6960,7 +6923,7 @@ mod tests {
                 prove_conservation_k4_proof(
                     anchor0, era0, EnvelopeBucket::Small,
                     &[shared_nf, fresh_nf(217)], &[fresh_nf(218), fresh_nf(219)],
-                    None, NATIVE_ASSET, fee0, legs, params.zk_profile, params.zk_pcs_mode, [0x93; 32],
+                    None, NATIVE_ASSET, fee0, legs, params.zk_profile, [0x93; 32],
                 ).unwrap(),
             )),
         };

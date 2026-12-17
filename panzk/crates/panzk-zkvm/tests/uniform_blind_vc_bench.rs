@@ -129,7 +129,7 @@ fn uniform_blind_vc_e2e_teeth_bushel_host_and_benchmarks() {
     wit_range.range_lo = 30;
     assert_eq!(circuit.witness(&wit_range, &registry).unwrap_err(), UniformBlindVcError::RangeViolated);
 
-    // 3. Live UniformPlan (`run_hidden` + `ZkPcsMode::Uniform`) proof size & verify ms benchmarks!
+    // 3. Live UniformPlan (`run_hidden` + `ZKU1`) proof size & verify ms benchmarks!
     let cap_root = root_cap.cap_id();
     let cred_root = cred_tree.root();
     let reg_root = registry.root();

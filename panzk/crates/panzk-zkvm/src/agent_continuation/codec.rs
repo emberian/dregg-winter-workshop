@@ -406,7 +406,7 @@ impl AgentPendingForm {
             w.raw(&parent);
         }
         w.u8(self.profile.id());
-        w.u8(match self.mode { ZkPcsMode::Uniform => 2 });
+        w.u8(dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG);
         finish(w)
     }
 
@@ -448,14 +448,13 @@ impl AgentPendingForm {
         let expiry_era = r.flag()?.then(|| r.u64()).transpose()?;
         let parent = r.flag()?.then(|| r.arr()).transpose()?;
         let profile = get_profile(&mut r)?;
-        if r.u8()? != 2 {
+        if r.u8()? != dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG {
             return Err(WireError::Invalid("agent PCS mode"));
         }
         r.end()?;
         Ok(Self {
             owner, bushel_id, instance_id, pre_boundary, tool_use_id, spec, result_cell,
             membrane_vk, hole_predicate, bounds, expiry_era, parent, profile,
-            mode: ZkPcsMode::Uniform,
         })
     }
 }

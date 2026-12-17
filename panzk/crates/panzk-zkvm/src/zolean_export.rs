@@ -9440,7 +9440,7 @@ impl<'a> PureM1Optimizer<'a> {
 impl ZoleanCert {
     /// Link two exported `#THM` `.zolean` certificates (`cert_imp : ⊢ P -> Q` and `cert_hyp : ⊢ P`)
     /// over a shared [`HolographicEnv`] (`env_root`) into a hiding `.zolean` certificate for `⊢ Q`
-    /// (`ZkPcsMode::Uniform`) via `R_8: BusImportHyp` + `R_10: ModusPonens` ($O(1)$ `bvarRange == 0`),
+    /// (`ZKU1`) via `R_8: BusImportHyp` + `R_10: ModusPonens` ($O(1)$ `bvarRange == 0`),
     /// without re-proving `cert_hyp` or revealing either private proof witness!
     #[allow(clippy::too_many_arguments)]
     pub fn prove_modus_ponens_link(
@@ -9571,7 +9571,7 @@ mod tests {
                 &cert.proof,
                 ZoleanProof::Zk(pf) if matches!(pf.opening, dsig_slab::zk::ZkSlabOpening::Uniform(_))
             ),
-            "ZoleanCert must use ZkPcsMode::Uniform"
+            "ZoleanCert must use the uniform hiding opening"
         );
     }
 
@@ -9628,7 +9628,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("execute {thm_name} failed: {e:?}"));
             assert_eq!(goal_h, compiled.goal_expr_hash);
 
-            // Prove & verify hiding `.zolean` (`ZkPcsMode::Uniform`) on BOTH Everyday80 and Standard128!
+            // Prove & verify hiding `.zolean` (`ZKU1`) on BOTH Everyday80 and Standard128!
             let t0 = Instant::now();
             let cert_e80 = ZoleanCert::prove_zklean_zk(
                 &env.holo,

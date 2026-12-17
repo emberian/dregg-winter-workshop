@@ -2,7 +2,7 @@
 //!
 //! Single-source Lean 4 circuit (`PanZk.Authmesh.UniformBlindVc.uniformBlindVcCircuit 5 5 2`),
 //! emitted as `SLBC` v2 bytes ([`UNIFORM_BLIND_VC_SLBC`]) and proved/verified solely through
-//! `dsig_slab::slab_circuit` (`run_hidden` + `ZkPcsMode::Uniform`, zero Poseidon2):
+//! `dsig_slab::slab_circuit` (`run_hidden` + `ZKU1`, zero Poseidon2):
 //!
 //! - **1-Block `TurboSHAKE256` Blinded Attribute Leaf** (`133 B <= 135 B`): binds
 //!   `(schema_id, issuer_epoch, issuer_pk_digest, attrs[0..6], holder_blind[0..3])` and authenticates
@@ -29,7 +29,6 @@ use dsig_sheetpan::stateless_gap::{GapWitness, StatelessGapError};
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
-use dsig_slab::zk::ZkPcsMode;
 use qsag_cred::tab::{PartyId, PqSignature, PqVerifierKey, TabError, TabSigner};
 
 mod wire;
@@ -1401,7 +1400,7 @@ impl UniformBlindVcCircuit {
         self.circuit.check_witness(&statement.pub_io(), witness).map_err(UniformBlindVcError::Circuit)
     }
 
-    /// Prove in zero knowledge under `run_hidden` + `ZkPcsMode::Uniform` (`profile` = `Standard128`
+    /// Prove in zero knowledge under `run_hidden` + `ZKU1` (`profile` = `Standard128`
     /// or `Everyday80`) and bind the presentation with the leaf holder's `ML-DSA-44` signature.
     pub fn present(
         &self,
@@ -1427,7 +1426,6 @@ impl UniformBlindVcCircuit {
             &witness,
             &proof_context(context),
             profile,
-            ZkPcsMode::Uniform,
             &mut rng,
         )
         .map_err(UniformBlindVcError::Circuit)?;
@@ -1449,7 +1447,7 @@ impl UniformBlindVcCircuit {
     /// 3. Capability expiry (`H2`): `policy.current_slot <= statement.eff_expiry`,
     /// 4. Pinned `cap_root_digest` and `reg_root` match verifier state,
     /// 5. Leaf holder `ML-DSA-44` signature over `(context, statement)` is valid,
-    /// 6. Zero-knowledge `UniformPlan` (`ZkPcsMode::Uniform`) `SlabCircuitProof` verifies at `expected_profile`.
+    /// 6. Zero-knowledge `UniformPlan` (`ZKU1`) `SlabCircuitProof` verifies at `expected_profile`.
     pub fn verify_at_context(
         &self,
         pres: &UniformBlindVcPresentation,
@@ -1510,7 +1508,6 @@ impl UniformBlindVcCircuit {
             &st.pub_io(),
             &proof_context(policy.context),
             policy.expected_profile,
-            ZkPcsMode::Uniform,
             &pres.proof,
         )
         .map_err(UniformBlindVcError::Circuit)?;

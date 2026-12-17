@@ -23,7 +23,7 @@ use dsig_slab::slab_circuit::{
 };
 use dsig_slab::wiring::WiringProof;
 use dsig_slab::word_ops::{SimdWordAndProof, WordAndProof};
-use dsig_slab::zk::{ZkPcsMode, ZkSlabOpening, ZkUniformOpening};
+use dsig_slab::zk::{ZkSlabOpening, ZkUniformOpening};
 use dsig_slab::SlabOpening;
 
 use crate::bundle::{WordBundleStatement, WordBundleZkProof};
@@ -139,17 +139,15 @@ fn get_profile(r: &mut WireReader<'_>) -> Result<BinZkProfile, WireError> {
     BinZkProfile::from_id(r.u8()?).ok_or(WireError::Invalid("proof profile"))
 }
 
-fn put_mode(out: &mut WireWriter, mode: ZkPcsMode) {
-    out.u8(match mode {
-        ZkPcsMode::Uniform => 2,
-    });
+fn put_opening_tag(out: &mut WireWriter) {
+    out.u8(dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG);
 }
 
-fn get_mode(r: &mut WireReader<'_>) -> Result<ZkPcsMode, WireError> {
-    match r.u8()? {
-        2 => Ok(ZkPcsMode::Uniform),
-        _ => invalid("PCS mode"),
+fn check_opening_tag(r: &mut WireReader<'_>) -> Result<(), WireError> {
+    if r.u8()? != dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG {
+        return invalid("PCS mode");
     }
+    Ok(())
 }
 
 fn put_slab_proof(out: &mut WireWriter, proof: &SlabCircuitProof) {
@@ -301,7 +299,7 @@ fn put_co_receipt(out: &mut WireWriter, co: &CoReceipt) {
         out.blob(&pin.to_wire_bytes());
     }
     put_profile(out, co.profile);
-    put_mode(out, co.mode);
+    put_opening_tag(out);
 }
 
 fn get_co_receipt(r: &mut WireReader<'_>) -> Result<CoReceipt, WireError> {
@@ -329,7 +327,7 @@ fn get_co_receipt(r: &mut WireReader<'_>) -> Result<CoReceipt, WireError> {
         None
     };
     let profile = get_profile(r)?;
-    let mode = get_mode(r)?;
+    check_opening_tag(r)?;
     Ok(CoReceipt {
         owner_a,
         bushel_id,
@@ -348,7 +346,6 @@ fn get_co_receipt(r: &mut WireReader<'_>) -> Result<CoReceipt, WireError> {
         cap_handoff,
         sem_bus_pin,
         profile,
-        mode,
     })
 }
 

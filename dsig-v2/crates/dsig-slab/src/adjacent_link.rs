@@ -1543,7 +1543,6 @@ mod tests {
     // --- The hiding mode: this coprocessor has no hiding twin; `crate::hidden` runs it hidden. ---
 
     use crate::hidden::harness::{self, Cheat};
-    use crate::zk::ZkPcsMode;
 
     fn local_link(layout: &Layout, lv: usize, shift: usize) -> AdjacentLinkCo {
         host_link(layout, lv, shift, false)
@@ -1560,14 +1559,14 @@ mod tests {
     /// link's proof and of what the hiding run added. `drop` is the check each party skips
     /// (prover, verifier): a prover that skips a check is one that ignores it, since the honest
     /// prover refuses a witness that fails a check.
-    fn hidden_run_dropping(layout: &Layout, table: &[u64], co: &AdjacentLinkCo, mode: ZkPcsMode, drop: (Option<usize>, Option<usize>)) -> Result<(usize, usize), String> {
+    fn hidden_run_dropping(layout: &Layout, table: &[u64], co: &AdjacentLinkCo, drop: (Option<usize>, Option<usize>)) -> Result<(usize, usize), String> {
         let cheat = Cheat { prover_drops: drop.0, verifier_drops: drop.1, keeps_false: false };
-        let proof = harness::run(layout, table, co, mode, cheat)?;
+        let proof = harness::run(layout, table, co, cheat)?;
         Ok((proof.inner.to_bytes().len(), dsig_binfield::BIN_EXT_BYTES * (proof.products.len() + proof.cross.len() + proof.opened.len())))
     }
 
-    fn hidden_run(layout: &Layout, table: &[u64], co: &AdjacentLinkCo, mode: ZkPcsMode) -> Result<(usize, usize), String> {
-        hidden_run_dropping(layout, table, co, mode, (None, None))
+    fn hidden_run(layout: &Layout, table: &[u64], co: &AdjacentLinkCo) -> Result<(usize, usize), String> {
+        hidden_run_dropping(layout, table, co, (None, None))
     }
 
     /// The one-segment table of a host of `2^lv` lanes.
@@ -1578,29 +1577,29 @@ mod tests {
         (layout, table)
     }
 
-    fn hidden_local_dropping(lv: usize, shift: usize, words: &[u64], mode: ZkPcsMode, drop: (Option<usize>, Option<usize>)) -> Result<(usize, usize), String> {
+    fn hidden_local_dropping(lv: usize, shift: usize, words: &[u64], drop: (Option<usize>, Option<usize>)) -> Result<(usize, usize), String> {
         let (layout, table) = host_table(lv, words);
-        hidden_run_dropping(&layout, &table, &local_link(&layout, lv, shift), mode, drop)
+        hidden_run_dropping(&layout, &table, &local_link(&layout, lv, shift), drop)
     }
 
-    fn hidden_local(lv: usize, shift: usize, words: &[u64], mode: ZkPcsMode) -> Result<(usize, usize), String> {
-        hidden_local_dropping(lv, shift, words, mode, (None, None))
+    fn hidden_local(lv: usize, shift: usize, words: &[u64]) -> Result<(usize, usize), String> {
+        hidden_local_dropping(lv, shift, words, (None, None))
     }
 
     /// The link, hiding, on both openings: chains and strides are accepted; the transparent
     /// proof's bytes are the hiding proof's bytes plus three field elements per port.
     #[test]
     fn the_hiding_link_accepts_what_the_transparent_link_accepts() {
-        for mode in [ZkPcsMode::Uniform] {
-            let (inner, added) = hidden_local(4, 1, &chains(4, &[3, 5, 1, 4]), mode).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        {
+            let (inner, added) = hidden_local(4, 1, &chains(4, &[3, 5, 1, 4])).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(added, 3 * dsig_binfield::BIN_EXT_BYTES, "one product, for the one port");
             // The transparent proof of the same table has the same shape.
             let (layout, words) = host_table(4, &chains(4, &[3, 5, 1, 4]));
             let bits = Bits { layout: &layout, words: &words };
             let (plain, _) = local_link(&layout, 4, 1).prove(&bits, &mut XofRng::from_seed([1; 32]), &mut BinTranscript::new(b"p")).unwrap();
             assert_eq!(plain.to_bytes().len(), inner);
-            hidden_local(3, 1, &chains(3, &[3, 5]), mode).unwrap();
-            hidden_local(4, 3, &strided(4, 3), mode).unwrap();
+            hidden_local(3, 1, &chains(3, &[3, 5])).unwrap();
+            hidden_local(4, 3, &strided(4, 3)).unwrap();
         }
     }
 
@@ -1609,17 +1608,17 @@ mod tests {
     /// prover ignores the shift check, and accepted when both parties drop that check.
     #[test]
     fn the_hiding_chain_host_refuses_a_second_chain() {
-        for mode in [ZkPcsMode::Uniform] {
+        {
             let (layout, table) = host_table(4, &chains(4, &[9]));
-            let (_, added) = hidden_run(&layout, &table, &host_link(&layout, 4, 1, true), mode).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            let (_, added) = hidden_run(&layout, &table, &host_link(&layout, 4, 1, true)).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(added, 6 * dsig_binfield::BIN_EXT_BYTES, "two products: the port's and the chain term's");
             let (layout, table) = host_table(4, &chains(4, &[3, 5]));
             let co = host_link(&layout, 4, 1, true);
-            assert_eq!(hidden_run(&layout, &table, &co, mode).unwrap_err(), "prove: Masks", "{mode:?}");
-            let cheat = hidden_run_dropping(&layout, &table, &co, mode, (Some(0), None)).unwrap_err();
-            assert!(cheat.starts_with("finish: "), "{mode:?}: {cheat}");
-            hidden_run_dropping(&layout, &table, &co, mode, (Some(0), Some(0))).unwrap_or_else(|e| panic!("{mode:?}: without the shift check: {e}"));
-            hidden_run(&layout, &table, &host_link(&layout, 4, 1, false), mode).unwrap_or_else(|e| panic!("{mode:?}: without the chain term: {e}"));
+            assert_eq!(hidden_run(&layout, &table, &co).unwrap_err(), "prove: Masks");
+            let cheat = hidden_run_dropping(&layout, &table, &co, (Some(0), None)).unwrap_err();
+            assert!(cheat.starts_with("finish: "), "{cheat}");
+            hidden_run_dropping(&layout, &table, &co, (Some(0), Some(0))).unwrap_or_else(|e| panic!("without the shift check: {e}"));
+            hidden_run(&layout, &table, &host_link(&layout, 4, 1, false)).unwrap_or_else(|e| panic!("without the chain term: {e}"));
         }
     }
 
@@ -1637,27 +1636,27 @@ mod tests {
         last[8 * 7 + 4] = u64::MAX;
         // Check 0 is the shift check's (`ShiftFinal`); 1 and 2 are the lane and word batches'.
         let shift_check = Some(0);
-        for mode in [ZkPcsMode::Uniform] {
+        {
             for (lv, shift, words) in [(4, 1, &lie), (3, 1, &last), (4, 4, &strided(4, 3))] {
-                let honest = hidden_local(lv, shift, words, mode).unwrap_err();
-                assert_eq!(honest, "prove: Masks", "{mode:?}");
-                let cheat = hidden_local_dropping(lv, shift, words, mode, (shift_check, None)).unwrap_err();
-                assert!(cheat.starts_with("finish: "), "{mode:?}: {cheat}");
-                hidden_local_dropping(lv, shift, words, mode, (shift_check, shift_check))
-                    .unwrap_or_else(|e| panic!("{mode:?}: the lie without the shift check: {e}"));
+                let honest = hidden_local(lv, shift, words).unwrap_err();
+                assert_eq!(honest, "prove: Masks");
+                let cheat = hidden_local_dropping(lv, shift, words, (shift_check, None)).unwrap_err();
+                assert!(cheat.starts_with("finish: "), "{cheat}");
+                hidden_local_dropping(lv, shift, words, (shift_check, shift_check))
+                    .unwrap_or_else(|e| panic!("the lie without the shift check: {e}"));
                 // A prover that makes every check on the false table and goes on: the verifier refuses.
                 let (layout, table) = host_table(lv, words);
-                harness::false_checks_are_refused(&layout, &table, &local_link(&layout, lv, shift), mode)
-                    .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+                harness::false_checks_are_refused(&layout, &table, &local_link(&layout, lv, shift))
+                    .unwrap_or_else(|e| panic!("{e}"));
             }
         }
         // A true table: a prover that drops a check the verifier makes is refused whichever check
         // it is (the two parties' queries differ), and accepted when both drop it.
         for i in 0..5 {
             let words = chains(3, &[3, 5]);
-            let one_sided = hidden_local_dropping(3, 1, &words, ZkPcsMode::Uniform, (Some(i), None)).unwrap_err();
+            let one_sided = hidden_local_dropping(3, 1, &words, (Some(i), None)).unwrap_err();
             assert!(one_sided.starts_with("finish: "), "check {i}: {one_sided}");
-            hidden_local_dropping(3, 1, &words, ZkPcsMode::Uniform, (Some(i), Some(i))).unwrap();
+            hidden_local_dropping(3, 1, &words, (Some(i), Some(i))).unwrap();
         }
     }
 
@@ -1673,7 +1672,7 @@ mod tests {
             table[layout.word_range(SegId(1))].copy_from_slice(src);
             let port = LinkPort { en_word: 3, addr_word: None, val_words: vec![3, 5, 6] };
             let h = AdjacentHost { seg: SegId(0), lane_vars: lva, stride_vars: 9, target, source, record: vec![0, 1, 2], ports: vec![port], chain: false };
-            hidden_run(&layout, &table, &AdjacentLinkCo::new(&layout, vec![h]).unwrap(), ZkPcsMode::Uniform)
+            hidden_run(&layout, &table, &AdjacentLinkCo::new(&layout, vec![h]).unwrap())
         };
         for (lva, lvb, target) in [(3, 4, StaticTarget::Shift(5)), (4, 3, StaticTarget::Shift(2)), (4, 3, StaticTarget::Row(6))] {
             let src = source(lvb);
@@ -1723,7 +1722,7 @@ mod tests {
 
     /// Multi-port (`P = 3` for `chain = false`; `P = 2` for `chain = true`, while `P = 3` with
     /// `chain = true` is rejected with `AdjacentLinkError::Port` because `1 + 1 + 1 = 1` in GF(2))
-    /// ports-as-rows tests: local shift, `ZkPcsMode::Uniform` hiding mode, char-2 two-ports-enabled
+    /// ports-as-rows tests: local shift, `ZKU1` hiding mode, char-2 two-ports-enabled
     /// chain rejection, and second-chain rejection.
     #[test]
     fn multi_port_ports_as_rows_and_char2_chain() {
@@ -1790,17 +1789,17 @@ mod tests {
         };
         prove_verify(&co_plain, &words).expect("honest 3-port chain passes without chain flag");
         prove_verify(&co_chain, &words2).expect("honest 2-port chain passes with chain flag");
-        // Hiding mode under `ZkPcsMode::Uniform` for multi-port host (3-port `chain = false`, 2-port `chain = true`)!
-        let (_, added_plain) = hidden_run(&layout, &words, &co_plain, ZkPcsMode::Uniform).expect("Uniform 3-port plain");
+        // Hiding mode under `ZKU1` for multi-port host (3-port `chain = false`, 2-port `chain = true`)!
+        let (_, added_plain) = hidden_run(&layout, &words, &co_plain).expect("Uniform 3-port plain");
         assert_eq!(added_plain, 3 * dsig_binfield::BIN_EXT_BYTES, "still 1 hidden product for 3 ports");
-        let (_, added_chain) = hidden_run(&layout, &words2, &co_chain, ZkPcsMode::Uniform).expect("Uniform 2-port chain");
+        let (_, added_chain) = hidden_run(&layout, &words2, &co_chain).expect("Uniform 2-port chain");
         assert_eq!(added_chain, 6 * dsig_binfield::BIN_EXT_BYTES, "2 hidden products for 2-port chain");
 
         // Lie in port 2 (non-zero port index) of lane 2 is refused!
         let mut lie = words.clone();
         lie[2 * lw + 5 + 3 * 2] ^= 1 << 17;
         assert!(prove_verify(&co_plain, &lie).is_err(), "lie in port 2 must be rejected");
-        assert_eq!(hidden_run(&layout, &lie, &co_plain, ZkPcsMode::Uniform).unwrap_err(), "prove: Masks");
+        assert_eq!(hidden_run(&layout, &lie, &co_plain).unwrap_err(), "prove: Masks");
 
         // Characteristic-2 two-ports-enabled check: in lane 1 (before active lane 2), enable BOTH
         // port 0 and port 1 holding the honest next record (`1 + 1 = 0 != 1` in GF(2)).
@@ -1813,7 +1812,7 @@ mod tests {
         prove_verify(&co_plain, &two_enabled).expect("two honest enabled ports satisfy shift check");
         let err = prove_verify(&co_chain, &two_enabled).expect_err("char-2 sum 1+1=0 must fail chain check");
         assert!(err.contains("ShiftFinal"), "expected ShiftFinal, got {err}");
-        assert_eq!(hidden_run(&layout, &two_enabled, &co_chain, ZkPcsMode::Uniform).unwrap_err(), "prove: Masks");
+        assert_eq!(hidden_run(&layout, &two_enabled, &co_chain).unwrap_err(), "prove: Masks");
 
         // Zero ports enabled before active lane 3 (second chain) fails `co_chain` and passes `co_plain`.
         let mut gap = words2.clone();
@@ -1884,14 +1883,14 @@ mod tests {
                     }],
                 )
                 .unwrap();
-                hidden_run(&layout, &table, &co, ZkPcsMode::Uniform)
+                hidden_run(&layout, &table, &co)
                     .unwrap_or_else(|e| panic!("5-port static {target:?}: {e}"));
                 let mut lie = table.clone();
                 let off = layout.word_range(SegId(0)).start + 8 + 4 * nc + (nc - 1);
                 // Lane 2 enables port 4 (`(2 + 2) % 5 == 4`).
                 lie[off + 2 * lw] ^= 1 << 9;
                 assert_eq!(
-                    hidden_run(&layout, &lie, &co, ZkPcsMode::Uniform).unwrap_err(),
+                    hidden_run(&layout, &lie, &co).unwrap_err(),
                     "prove: Masks",
                     "5-port static lie {target:?}"
                 );

@@ -1227,7 +1227,6 @@ mod tests {
     #[test]
     fn self_shout_co_runs_hiding_across_all_pcs_modes_and_tuples() {
         use crate::hidden::harness::{self, Cheat};
-        use crate::zk::ZkPcsMode;
 
         for (base, log_k, log_n, vbv, tw) in [
             (ShoutDigitBase::Base4, 4, 3, 6, 1),
@@ -1259,15 +1258,14 @@ mod tests {
             let wa = fill_pair(0x31 ^ (tw as u8));
             let wb = fill_pair(0x79 ^ (tw as u8));
 
-            let pcs_mode = ZkPcsMode::Uniform;
-            let proof = harness::run(&layout, &wa, &co, pcs_mode, Cheat::default())
-                .unwrap_or_else(|e| panic!("{base:?} tw={tw} {pcs_mode:?}: {e}"));
+            let proof = harness::run(&layout, &wa, &co, Cheat::default())
+                .unwrap_or_else(|e| panic!("{base:?} tw={tw}: {e}"));
             assert_eq!(self_shout_sent_in_order(proof.inner()).len(), co.hidden_shape(&layout).sends);
-            let err = harness::run_tampered(&layout, &wa, &co, pcs_mode, Cheat::default(), &|p| {
+            let err = harness::run_tampered(&layout, &wa, &co, Cheat::default(), &|p| {
                 p.tamper_for_test(|inner, _, _, _| inner.t_val ^= BinExt::ONE);
             })
             .unwrap_err();
-            assert!(err.starts_with("finish: "), "{base:?} tw={tw} {pcs_mode:?}: {err}");
+            assert!(err.starts_with("finish: "), "{base:?} tw={tw}: {err}");
 
             // Two-witness view-equivalence under shifted pads (including chained digit products!).
             harness::one_view_two_witnesses(&layout, &co, &wa, &wb, &self_shout_sent_in_order);

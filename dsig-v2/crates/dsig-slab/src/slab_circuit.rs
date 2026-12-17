@@ -49,7 +49,7 @@ use crate::wiring::{Wiring, WiringError, WiringProof};
 use crate::word_ops::{
     ShiftOp, UniformWordBlock, WordAndCo, WordAndProof, WordBlockRef, WordLin, WordOpsError, WordSystem,
 };
-use crate::zk::{ZkPcsMode, ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
+use crate::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
 
 const SLBC_MAGIC: &[u8; 4] = b"SLBC";
 const SLBC_V1: usize = 1;
@@ -62,9 +62,7 @@ const TRANSCRIPT_TAG: &[u8] = b"dsig-slab/slab-circuit/transcript/v1";
 const PROVER_RNG_TAG: &[u8] = b"dsig-slab/slab-circuit/prover-rng/v1";
 /// Canonical Fiat-Shamir transcript domain tag for [`LoadedSlabCircuit`] proofs.
 pub const SLAB_CIRCUIT_TRANSCRIPT_TAG: &[u8] = TRANSCRIPT_TAG;
-/// Default PCS backend mode for unpinned [`LoadedSlabCircuit`] proofs (`Uniform` J=16 hiding).
-pub const SLAB_CIRCUIT_DEFAULT_PCS_MODE: ZkPcsMode = ZkPcsMode::Uniform;
-/// Maximum header-restart attempts when [`ZkPcsMode::Uniform`] general-position coin check aborts.
+/// Maximum header-restart attempts when `ZKU1` general-position coin check aborts.
 const MAX_GP_RETRIES: usize = 16;
 const MAX_ADDR_BITS: usize = 32;
 /// Bit offsets of `a`, `b` and `c` inside one [`IntMulCo`] instance slot, and their widths.
@@ -1128,7 +1126,7 @@ impl SlabCircuitProof {
 /// Prove `SlabCircuit.Sat pub_io witness` for the `numWords`-word Lean witness, binding
 /// `(digest50, pub_io, context)` before the first challenge. Refuses an unsatisfying witness.
 ///
-/// Under [`ZkPcsMode::Uniform`], automatically retries from a fresh commitment with newly drawn
+/// Under `ZKU1`, automatically retries from a fresh commitment with newly drawn
 /// uniform words and mask pads if the opening's general-position coin check aborts.
 pub fn prove_slab_circuit(
     circuit: &LoadedSlabCircuit,
@@ -1136,10 +1134,9 @@ pub fn prove_slab_circuit(
     witness: &[u64],
     context: &[u8],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     rng: &mut XofRng,
 ) -> Result<SlabCircuitProof, SlabCircuitError> {
-    prove_slab_circuit_layout(false, circuit, pub_io, witness, context, profile, mode, rng)
+    prove_slab_circuit_layout(false, circuit, pub_io, witness, context, profile, rng)
 }
 
 /// Equivalent to [`prove_slab_circuit`] with [`LoadedSlabCircuit::build_tiled_plan`].
@@ -1150,10 +1147,9 @@ pub fn prove_slab_circuit_tiled(
     witness: &[u64],
     context: &[u8],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     rng: &mut XofRng,
 ) -> Result<SlabCircuitProof, SlabCircuitError> {
-    prove_slab_circuit_layout(true, circuit, pub_io, witness, context, profile, mode, rng)
+    prove_slab_circuit_layout(true, circuit, pub_io, witness, context, profile, rng)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1164,7 +1160,6 @@ fn prove_slab_circuit_layout(
     witness: &[u64],
     context: &[u8],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     rng: &mut XofRng,
 ) -> Result<SlabCircuitProof, SlabCircuitError> {
     circuit.check_witness(pub_io, witness)?;
@@ -1176,7 +1171,7 @@ fn prove_slab_circuit_layout(
     for _ in 0..MAX_GP_RETRIES {
         let mut t = BinTranscript::new(TRANSCRIPT_TAG);
         let mut prover =
-            ZkSlabProver::commit_with_mode(plan.layout.clone(), &data, &shapes, &statement, profile, mode, rng, &mut t)
+            ZkSlabProver::commit_uniform(plan.layout.clone(), &data, &shapes, &statement, profile, rng, &mut t)
                 .map_err(SlabCircuitError::Slab)?;
         let and_proof =
             prover.run_hidden(&plan.word_co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
@@ -1206,10 +1201,9 @@ pub fn verify_slab_circuit(
     pub_io: &[u64],
     context: &[u8],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     proof: &SlabCircuitProof,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_layout(false, circuit, pub_io, context, profile, mode, proof)
+    verify_slab_circuit_layout(false, circuit, pub_io, context, profile, proof)
 }
 
 /// Equivalent to [`verify_slab_circuit`] with [`LoadedSlabCircuit::build_tiled_plan`].
@@ -1219,10 +1213,9 @@ pub fn verify_slab_circuit_tiled(
     pub_io: &[u64],
     context: &[u8],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     proof: &SlabCircuitProof,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_layout(true, circuit, pub_io, context, profile, mode, proof)
+    verify_slab_circuit_layout(true, circuit, pub_io, context, profile, proof)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1232,7 +1225,6 @@ fn verify_slab_circuit_layout(
     pub_io: &[u64],
     context: &[u8],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     proof: &SlabCircuitProof,
 ) -> Result<(), SlabCircuitError> {
     let plan = circuit.build_instance_plan(pub_io, tiled)?;
@@ -1242,7 +1234,7 @@ fn verify_slab_circuit_layout(
     let mut t = BinTranscript::new(TRANSCRIPT_TAG);
     let statement = circuit.statement_bytes(pub_io, context);
     let mut verifier =
-        ZkSlabVerifier::new_with_mode(plan.layout.clone(), &plan.shapes(), &proof.opening, &statement, profile, mode, &mut t)
+        ZkSlabVerifier::new_for_opening(plan.layout.clone(), &plan.shapes(), &proof.opening, &statement, profile, &mut t)
             .map_err(SlabCircuitError::Slab)?;
     verifier
         .run_hidden(&plan.word_co, &proof.and_proof, &mut t)
@@ -1378,13 +1370,12 @@ fn batch_statement(items: &[SlabBatchItem<'_>]) -> Vec<u8> {
 /// Prove every instance of `items` (instance `i` with witness `witnesses[i]`) under one
 /// commitment. Refuses an unsatisfying witness.
 ///
-/// Under [`ZkPcsMode::Uniform`], automatically retries from a fresh commitment with newly drawn
+/// Under `ZKU1`, automatically retries from a fresh commitment with newly drawn
 /// uniform words and mask pads if the opening's general-position coin check aborts.
 pub fn prove_slab_circuit_batch(
     items: &[SlabBatchItem<'_>],
     witnesses: &[&[u64]],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     rng: &mut XofRng,
 ) -> Result<SlabBatchProof, SlabCircuitError> {
     check_wire_count(items.len(), "too many batch members for wire format")?;
@@ -1406,7 +1397,7 @@ pub fn prove_slab_circuit_batch(
     for _ in 0..MAX_GP_RETRIES {
         let mut t = BinTranscript::new(BATCH_TRANSCRIPT_TAG);
         let mut prover =
-            ZkSlabProver::commit_with_mode(plan.layout.clone(), &data, &shapes, &statement, profile, mode, rng, &mut t)
+            ZkSlabProver::commit_uniform(plan.layout.clone(), &data, &shapes, &statement, profile, rng, &mut t)
                 .map_err(SlabCircuitError::Slab)?;
         let mut members = Vec::with_capacity(plan.members.len());
         for (word_co, mul_co, shout_cos) in &plan.members {
@@ -1441,7 +1432,6 @@ pub fn prove_slab_circuit_batch(
 pub fn verify_slab_circuit_batch(
     items: &[SlabBatchItem<'_>],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     proof: &SlabBatchProof,
 ) -> Result<(), SlabCircuitError> {
     let plan = build_batch_plan(items)?;
@@ -1456,7 +1446,7 @@ pub fn verify_slab_circuit_batch(
     let mut t = BinTranscript::new(BATCH_TRANSCRIPT_TAG);
     let statement = batch_statement(items);
     let mut verifier =
-        ZkSlabVerifier::new_with_mode(plan.layout.clone(), &plan.shapes(), &proof.opening, &statement, profile, mode, &mut t)
+        ZkSlabVerifier::new_for_opening(plan.layout.clone(), &plan.shapes(), &proof.opening, &statement, profile, &mut t)
             .map_err(SlabCircuitError::Slab)?;
     for ((word_co, mul_co, shout_cos), member) in plan.members.iter().zip(&proof.members) {
         verifier
@@ -1805,12 +1795,12 @@ mod tests {
     fn slab_circuit_all_coprocessors_prove_and_verify_in_every_mode() {
         let c = LoadedSlabCircuit::from_slbc_bytes(&kat_bytes()).unwrap();
         let (pub_io, w) = kat_witness();
-        for (profile, mode) in [
-            (BinZkProfile::Everyday80, ZkPcsMode::Uniform),
-            (BinZkProfile::Standard128, ZkPcsMode::Uniform),
+        for profile in [
+            BinZkProfile::Everyday80,
+            BinZkProfile::Standard128,
         ] {
             let mut rng = XofRng::from_seed([0x5C ^ profile.id(); 32]);
-            let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, mode, &mut rng).unwrap();
+            let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, &mut rng).unwrap();
             let wire = proof.to_wire_bytes();
             assert_eq!(SlabCircuitProof::from_wire_bytes(&wire), Ok(proof.clone()));
             let mut trailing = wire.clone();
@@ -1818,21 +1808,21 @@ mod tests {
             assert!(SlabCircuitProof::from_wire_bytes(&trailing).is_err());
             assert!(SlabCircuitProof::from_wire_bytes(&wire[..wire.len() - 1]).is_err());
             assert_eq!(proof.shout_proofs.len(), 2, "one shared-address SelfShoutCo per read table");
-            assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &proof), Ok(()));
+            assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &proof), Ok(()));
 
-            assert!(verify_slab_circuit(&c, &[pub_io[0] ^ 1, pub_io[1]], b"ctx", profile, mode, &proof).is_err());
-            assert!(verify_slab_circuit(&c, &pub_io, b"other", profile, mode, &proof).is_err());
+            assert!(verify_slab_circuit(&c, &[pub_io[0] ^ 1, pub_io[1]], b"ctx", profile, &proof).is_err());
+            assert!(verify_slab_circuit(&c, &pub_io, b"other", profile, &proof).is_err());
             let mut no_mul = proof.clone();
             no_mul.mul_proof = None;
             assert_eq!(
-                verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &no_mul),
+                verify_slab_circuit(&c, &pub_io, b"ctx", profile, &no_mul),
                 Err(SlabCircuitError::ProofShape)
             );
 
             // Tampering any of the four coprocessor proofs must be rejected.
             let mut bad_and = proof.clone();
             bad_and.and_proof.tamper_for_test(|inner, _, _, _| inner.seg_val ^= BinExt::ONE);
-            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &bad_and).is_err());
+            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &bad_and).is_err());
 
             let mut bad_mul = proof.clone();
             bad_mul
@@ -1840,15 +1830,15 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .tamper_for_test(|inner, _, _, _| inner.seg_val ^= BinExt::ONE);
-            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &bad_mul).is_err());
+            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &bad_mul).is_err());
 
             let mut bad_shout = proof.clone();
             bad_shout.shout_proofs[1].tamper_for_test(|inner, _, _, _| inner.value ^= BinExt::ONE);
-            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &bad_shout).is_err());
+            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &bad_shout).is_err());
 
             let mut bad_wiring = proof.clone();
             bad_wiring.wiring_proof.tamper_for_test(|inner, _, _, _| inner.parts[0].value ^= BinExt::ONE);
-            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &bad_wiring).is_err());
+            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &bad_wiring).is_err());
         }
     }
 
@@ -1861,19 +1851,18 @@ mod tests {
         let (pub_io, w_a) = kat_witness();
         let w_b = kat_witness_b(&pub_io);
         assert_eq!(c.check_witness(&pub_io, &w_b), Ok(()));
-        let mode = ZkPcsMode::Uniform;
         {
             let prove = |wit: &[u64]| {
-                prove_slab_circuit(&c, &pub_io, wit, b"ctx", BinZkProfile::Everyday80, mode, &mut XofRng::from_seed([0x5D; 32]))
+                prove_slab_circuit(&c, &pub_io, wit, b"ctx", BinZkProfile::Everyday80, &mut XofRng::from_seed([0x5D; 32]))
                     .unwrap()
             };
             let p_a1 = prove(&w_a);
             let p_a2 = prove(&w_a);
             let p_b = prove(&w_b);
-            assert_eq!(p_a1, p_a2, "one seed, one witness: one proof ({mode:?})");
-            assert_ne!(p_a1.opening, p_b.opening, "distinct witnesses draw distinct commitments ({mode:?})");
-            assert_ne!(p_a1.and_proof, p_b.and_proof, "distinct witnesses draw distinct mask pads ({mode:?})");
-            assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", BinZkProfile::Everyday80, mode, &p_b), Ok(()));
+            assert_eq!(p_a1, p_a2, "one seed, one witness: one proof");
+            assert_ne!(p_a1.opening, p_b.opening, "distinct witnesses draw distinct commitments");
+            assert_ne!(p_a1.and_proof, p_b.and_proof, "distinct witnesses draw distinct mask pads");
+            assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", BinZkProfile::Everyday80, &p_b), Ok(()));
         }
     }
 
@@ -1885,15 +1874,15 @@ mod tests {
         let items: Vec<SlabBatchItem<'_>> =
             contexts.iter().map(|ctx| SlabBatchItem { circuit: &c, pub_io: &pub_io, context: ctx }).collect();
         let witnesses: Vec<&[u64]> = vec![w.as_slice(); 3];
-        for (profile, mode) in [
-            (BinZkProfile::Everyday80, ZkPcsMode::Uniform),
-            (BinZkProfile::Standard128, ZkPcsMode::Uniform),
+        for profile in [
+            BinZkProfile::Everyday80,
+            BinZkProfile::Standard128,
         ] {
             let mut rng = XofRng::from_seed([0xB7 ^ profile.id(); 32]);
-            if mode == ZkPcsMode::Uniform && profile == BinZkProfile::Everyday80 {
+            if profile == BinZkProfile::Everyday80 {
                 crate::zk::set_force_general_position_fails_for_test(2);
             }
-            let proof = prove_slab_circuit_batch(&items, &witnesses, profile, mode, &mut rng).unwrap();
+            let proof = prove_slab_circuit_batch(&items, &witnesses, profile, &mut rng).unwrap();
             assert_eq!(proof.members.len(), 3);
             let wire = proof.to_wire_bytes();
             assert_eq!(SlabBatchProof::from_wire_bytes(&wire), Ok(proof.clone()));
@@ -1904,35 +1893,35 @@ mod tests {
             let mut bomb = wire.clone();
             bomb[8..16].copy_from_slice(&(u32::MAX as u64).to_le_bytes());
             assert!(SlabBatchProof::from_wire_bytes(&bomb).is_err());
-            assert_eq!(verify_slab_circuit_batch(&items, profile, mode, &proof), Ok(()));
+            assert_eq!(verify_slab_circuit_batch(&items, profile, &proof), Ok(()));
 
             // One opening for three instances costs less than three single proofs.
-            let single = prove_slab_circuit(&c, &pub_io, &w, contexts[0], profile, mode, &mut rng).unwrap();
+            let single = prove_slab_circuit(&c, &pub_io, &w, contexts[0], profile, &mut rng).unwrap();
             assert!(proof.byte_len() < 3 * single.byte_len());
 
             // Fewer instances, another order of contexts, another context, other public words.
-            assert!(verify_slab_circuit_batch(&items[..2], profile, mode, &proof).is_err());
+            assert!(verify_slab_circuit_batch(&items[..2], profile, &proof).is_err());
             let swapped = [items[1], items[0], items[2]];
-            assert!(verify_slab_circuit_batch(&swapped, profile, mode, &proof).is_err());
+            assert!(verify_slab_circuit_batch(&swapped, profile, &proof).is_err());
             let mut other_ctx = items.clone();
             other_ctx[2].context = b"turn-9";
-            assert!(verify_slab_circuit_batch(&other_ctx, profile, mode, &proof).is_err());
+            assert!(verify_slab_circuit_batch(&other_ctx, profile, &proof).is_err());
             let bad_pub = [pub_io[0] ^ 1, pub_io[1]];
             let mut other_pub = items.clone();
             other_pub[1].pub_io = &bad_pub;
-            assert!(verify_slab_circuit_batch(&other_pub, profile, mode, &proof).is_err());
+            assert!(verify_slab_circuit_batch(&other_pub, profile, &proof).is_err());
 
             // A member's proof moved to another slot, and a profile the verifier did not ask for.
             let mut moved = proof.clone();
             moved.members.swap(0, 1);
-            let moved_ok = verify_slab_circuit_batch(&items, profile, mode, &moved).is_ok();
+            let moved_ok = verify_slab_circuit_batch(&items, profile, &moved).is_ok();
             assert_eq!(moved_ok, proof.members[0] == proof.members[1]);
             let other_profile = if profile == BinZkProfile::Everyday80 {
                 BinZkProfile::Standard128
             } else {
                 BinZkProfile::Everyday80
             };
-            assert!(verify_slab_circuit_batch(&items, other_profile, mode, &proof).is_err());
+            assert!(verify_slab_circuit_batch(&items, other_profile, &proof).is_err());
         }
         // An unsatisfying witness for one instance refuses the whole batch.
         let mut bad = w.clone();
@@ -1940,15 +1929,15 @@ mod tests {
         let bad_witnesses: Vec<&[u64]> = vec![w.as_slice(), bad.as_slice(), w.as_slice()];
         let mut rng = XofRng::from_seed([1; 32]);
         assert!(
-            prove_slab_circuit_batch(&items, &bad_witnesses, BinZkProfile::Everyday80, ZkPcsMode::Uniform, &mut rng)
+            prove_slab_circuit_batch(&items, &bad_witnesses, BinZkProfile::Everyday80, &mut rng)
                 .is_err()
         );
         // A batch of no instances is not a proof of anything.
         let one =
-            prove_slab_circuit(&c, &pub_io, &w, b"x", BinZkProfile::Everyday80, ZkPcsMode::Uniform, &mut rng).unwrap();
+            prove_slab_circuit(&c, &pub_io, &w, b"x", BinZkProfile::Everyday80, &mut rng).unwrap();
         let empty = SlabBatchProof { members: Vec::new(), wiring_proof: one.wiring_proof, opening: one.opening };
         assert_eq!(
-            verify_slab_circuit_batch(&[], BinZkProfile::Everyday80, ZkPcsMode::Uniform, &empty),
+            verify_slab_circuit_batch(&[], BinZkProfile::Everyday80, &empty),
             Err(SlabCircuitError::ProofShape)
         );
     }
@@ -1958,7 +1947,7 @@ mod tests {
         let bytes = kat_bytes();
         let c = LoadedSlabCircuit::from_slbc_bytes(&bytes).unwrap();
         let (pub_io, w) = kat_witness();
-        let (profile, mode) = (BinZkProfile::Everyday80, ZkPcsMode::Uniform);
+        let profile = BinZkProfile::Everyday80;
         let mut rng = XofRng::from_seed([0x7E; 32]);
 
         // Relaxed circuit: the mul row's right operand constant 1 becomes 0 (byte offset of the
@@ -1972,10 +1961,10 @@ mod tests {
         let prod = u128::from(w[0]) * u128::from(w[1]);
         (w_relaxed[2], w_relaxed[3]) = (prod as u64, (prod >> 64) as u64);
         let forged_pub = [w_relaxed[2], pub_io[1]];
-        let forged = prove_slab_circuit(&relaxed, &forged_pub, &w_relaxed, b"ctx", profile, mode, &mut rng).unwrap();
-        assert!(verify_slab_circuit(&c, &forged_pub, b"ctx", profile, mode, &forged).is_err());
+        let forged = prove_slab_circuit(&relaxed, &forged_pub, &w_relaxed, b"ctx", profile, &mut rng).unwrap();
+        assert!(verify_slab_circuit(&c, &forged_pub, b"ctx", profile, &forged).is_err());
         assert_eq!(
-            prove_slab_circuit(&c, &forged_pub, &w_relaxed, b"ctx", profile, mode, &mut rng),
+            prove_slab_circuit(&c, &forged_pub, &w_relaxed, b"ctx", profile, &mut rng),
             Err(SlabCircuitError::MulRowUnsatisfied(0))
         );
     }
@@ -1992,12 +1981,11 @@ mod tests {
             &w,
             b"gp-retry",
             BinZkProfile::Everyday80,
-            ZkPcsMode::Uniform,
             &mut rng,
         )
         .unwrap();
         assert_eq!(
-            verify_slab_circuit(&c, &pub_io, b"gp-retry", BinZkProfile::Everyday80, ZkPcsMode::Uniform, &proof),
+            verify_slab_circuit(&c, &pub_io, b"gp-retry", BinZkProfile::Everyday80, &proof),
             Ok(())
         );
     }
@@ -2038,14 +2026,13 @@ mod tests {
         assert_eq!(&data[..6176], &witness);
         assert!(data[6176..].iter().all(|&w| w == 0));
         let profile = BinZkProfile::Standard128;
-        let mode = ZkPcsMode::Uniform;
         let context = b"tiled-words";
-        let proof = prove_slab_circuit_tiled(&c, &io, &witness, context, profile, mode, &mut rng).unwrap();
+        let proof = prove_slab_circuit_tiled(&c, &io, &witness, context, profile, &mut rng).unwrap();
         let proof = SlabCircuitProof::from_wire_bytes(&proof.to_wire_bytes()).unwrap();
-        assert_eq!(verify_slab_circuit_tiled(&c, &io, context, profile, mode, &proof), Ok(()));
-        assert!(verify_slab_circuit(&c, &io, context, profile, mode, &proof).is_err());
-        assert!(verify_slab_circuit_tiled(&c, &[io[0], io[1], io[2] ^ 1], context, profile, mode, &proof).is_err());
-        assert!(verify_slab_circuit_tiled(&c, &io, b"wrong context", profile, mode, &proof).is_err());
+        assert_eq!(verify_slab_circuit_tiled(&c, &io, context, profile, &proof), Ok(()));
+        assert!(verify_slab_circuit(&c, &io, context, profile, &proof).is_err());
+        assert!(verify_slab_circuit_tiled(&c, &[io[0], io[1], io[2] ^ 1], context, profile, &proof).is_err());
+        assert!(verify_slab_circuit_tiled(&c, &io, b"wrong context", profile, &proof).is_err());
     }
 
     #[test]
@@ -2060,18 +2047,18 @@ mod tests {
         assert!(c.pure_and_system().is_some());
         let w = vec![0xAAAA_5555_1234_5678u64, 0xF0F0_0F0F_8765_4321u64, 0xAAAA_5555_1234_5678u64 & 0xF0F0_0F0F_8765_4321u64];
         let mut rng = XofRng::from_seed([0x3A; 32]);
-        let proof = prove_slab_circuit(&c, &[], &w, b"pure-and", BinZkProfile::Everyday80, ZkPcsMode::Uniform, &mut rng).unwrap();
+        let proof = prove_slab_circuit(&c, &[], &w, b"pure-and", BinZkProfile::Everyday80, &mut rng).unwrap();
         assert!(proof.wiring_proof.inner().parts.is_empty());
         let wire = proof.to_wire_bytes();
         assert_eq!(SlabCircuitProof::from_wire_bytes(&wire), Ok(proof.clone()));
-        assert_eq!(verify_slab_circuit(&c, &[], b"pure-and", BinZkProfile::Everyday80, ZkPcsMode::Uniform, &proof), Ok(()));
+        assert_eq!(verify_slab_circuit(&c, &[], b"pure-and", BinZkProfile::Everyday80, &proof), Ok(()));
         let mut tampered = proof;
         tampered.and_proof.tamper_for_test(|inner, _, _, _| inner.seg_val ^= BinExt::ONE);
-        assert!(verify_slab_circuit(&c, &[], b"pure-and", BinZkProfile::Everyday80, ZkPcsMode::Uniform, &tampered).is_err());
+        assert!(verify_slab_circuit(&c, &[], b"pure-and", BinZkProfile::Everyday80, &tampered).is_err());
     }
 
     /// Whole-proof zero knowledge for a full [`LoadedSlabCircuit`] (`WordAndCo` + `IntMulCo` +
-    /// two `SelfShoutCo`s + `Wiring`) under [`ZkPcsMode::Uniform`]: two distinct valid witnesses
+    /// two `SelfShoutCo`s + `Wiring`) under `ZKU1`: two distinct valid witnesses
     /// sharing the same `pub_io` produce the EXACT SAME complete proof view (every coprocessor's
     /// padded inner proof and product-check wires, padded claim-batch rounds, clear `m~(r)`,
     /// folded `WordClaim`, and `UniformPlan::open_bound` PCS opening) under shifted bank slots and
@@ -2644,23 +2631,22 @@ mod tests {
         let unrolled = LoadedSlabCircuit::from_slbc_bytes(&unrolled_bytes()).unwrap();
         let (pub_io, w) = blocked_witness();
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::Uniform;
         {
             let mut rng = XofRng::from_seed([0xB2; 32]);
-            let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, mode, &mut rng).unwrap();
-            assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &proof), Ok(()));
-            assert!(verify_slab_circuit(&c, &[pub_io[0] ^ 1], b"ctx", profile, mode, &proof).is_err());
-            assert!(verify_slab_circuit(&c, &pub_io, b"other", profile, mode, &proof).is_err());
+            let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, &mut rng).unwrap();
+            assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &proof), Ok(()));
+            assert!(verify_slab_circuit(&c, &[pub_io[0] ^ 1], b"ctx", profile, &proof).is_err());
+            assert!(verify_slab_circuit(&c, &pub_io, b"other", profile, &proof).is_err());
 
             // Same constraints, different pinned bytes: the digest keeps the two statements apart.
-            let flat_proof = prove_slab_circuit(&unrolled, &pub_io, &w, b"ctx", profile, mode, &mut rng).unwrap();
-            assert_eq!(verify_slab_circuit(&unrolled, &pub_io, b"ctx", profile, mode, &flat_proof), Ok(()));
-            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &flat_proof).is_err());
+            let flat_proof = prove_slab_circuit(&unrolled, &pub_io, &w, b"ctx", profile, &mut rng).unwrap();
+            assert_eq!(verify_slab_circuit(&unrolled, &pub_io, b"ctx", profile, &flat_proof), Ok(()));
+            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &flat_proof).is_err());
 
             let mut broken = w.clone();
             broken[14] ^= 1;
             assert_eq!(
-                prove_slab_circuit(&c, &pub_io, &broken, b"ctx", profile, mode, &mut rng),
+                prove_slab_circuit(&c, &pub_io, &broken, b"ctx", profile, &mut rng),
                 Err(SlabCircuitError::ShoutReadUnsatisfied(2))
             );
         }

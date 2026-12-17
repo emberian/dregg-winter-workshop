@@ -8,7 +8,7 @@ use dsig_field::rng::XofRng;
 use dsig_slab::Layout;
 use dsig_slab::hidden::Coprocessor;
 use dsig_slab::twist::{TwistCo, params, segments};
-use dsig_slab::zk::{ZkPcsMode, ZkSlabError, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier};
 use dsig_twist::{ColumnId, Init, Op, TwistWitness};
 
 const LOG_K: usize = 4;
@@ -42,7 +42,7 @@ fn ops() -> Vec<Op> {
     ops
 }
 
-fn run(layout: &Layout, prover: &TwistCo, verifier: &TwistCo, words: &[u64], mode: ZkPcsMode) -> Result<(), String> {
+fn run(layout: &Layout, prover: &TwistCo, verifier: &TwistCo, words: &[u64]) -> Result<(), String> {
     let shapes = vec![prover.hidden_shape(layout).mask_shape()];
     let mut rng = XofRng::from_seed([1; 32]);
     const MAX_GP_RETRIES: usize = 16;
@@ -50,13 +50,12 @@ fn run(layout: &Layout, prover: &TwistCo, verifier: &TwistCo, words: &[u64], mod
         let mut out = None;
         for _ in 0..MAX_GP_RETRIES {
             let mut t = BinTranscript::new(b"twist-zk-spine");
-            let mut p = ZkSlabProver::commit_with_mode(
+            let mut p = ZkSlabProver::commit_uniform(
                 layout.clone(),
                 words,
                 &shapes,
                 b"ram",
                 BinZkProfile::Everyday80,
-                mode,
                 &mut rng,
                 &mut t,
             )
@@ -74,13 +73,12 @@ fn run(layout: &Layout, prover: &TwistCo, verifier: &TwistCo, words: &[u64], mod
         out.ok_or_else(|| "open: GeneralPosition".to_string())?
     };
     let mut t = BinTranscript::new(b"twist-zk-spine");
-    let mut v = ZkSlabVerifier::new_with_mode(
+    let mut v = ZkSlabVerifier::new_for_opening(
         layout.clone(),
         &shapes,
         &opening,
         b"ram",
         BinZkProfile::Everyday80,
-        mode,
         &mut t,
     )
     .map_err(|e| format!("{e:?}"))?;
@@ -100,21 +98,20 @@ fn a_consistent_trace_verifies_in_zero_knowledge_and_forgeries_do_not() {
     let (w, _) = TwistWitness::execute_ops(&co.params, &co.init, &ops()).unwrap();
     let words = table(&layout, &co, &w);
 
-    let mode = ZkPcsMode::Uniform;
     {
-        run(&layout, &co, &co, &words, mode).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        run(&layout, &co, &co, &words).unwrap_or_else(|e| panic!("{e}"));
 
         // Cycle 20 reads cell 4, written with 0x0505...; one bit of the read value flipped.
         let mut bad = words.clone();
         let p = co.position(&layout, ColumnId::Rv, 20, 3);
         bad[p / 64] ^= 1 << (p % 64);
-        let e = run(&layout, &co, &co, &bad, mode).unwrap_err();
-        assert!(e.starts_with("prover: Masks"), "{mode:?}: honest prover refuses false trace: {e}");
+        let e = run(&layout, &co, &co, &bad).unwrap_err();
+        assert!(e.starts_with("prover: Masks"), "honest prover refuses false trace: {e}");
 
         // The verifier's statement says memory starts at a different image than the prover's.
         let (_, forged) = system(Init::Image((0..16).map(|k| k as u64 + 1).collect()));
-        let e = run(&layout, &co, &forged, &words, mode).unwrap_err();
-        assert!(e.starts_with("twist") || e.starts_with("finish"), "{mode:?}: {e}");
+        let e = run(&layout, &co, &forged, &words).unwrap_err();
+        assert!(e.starts_with("twist") || e.starts_with("finish"), "{e}");
     }
 
     // Tampering one padded proof element under `Uniform` is refused at opening verification.
@@ -198,12 +195,11 @@ fn umem_twist_zk_chains_two_turns_and_rejects_one_bit_suspend_resume_tamper() {
         &[w1.clone(), w2.clone()],
         vec![mem1.clone(), mem2.clone()],
         BinZkProfile::Everyday80,
-        ZkPcsMode::Uniform,
         &mut rng,
     )
     .unwrap();
     assert_eq!(chain.turns[0].boundary.final_root, chain.turns[1].boundary.init_root);
-    verify_umem_chain(&layout, "ram", &p, &chain, BinZkProfile::Everyday80, ZkPcsMode::Uniform).unwrap();
+    verify_umem_chain(&layout, "ram", &p, &chain, BinZkProfile::Everyday80).unwrap();
 
     // Negative refuter 1: tamper 1 bit of memory between Turn 1 suspend and Turn 2 resume ->
     // Turn 1's committed final memory disagrees with Turn 1's trace and MUST be refused/rejected.
@@ -218,12 +214,11 @@ fn umem_twist_zk_chains_two_turns_and_rejects_one_bit_suspend_resume_tamper() {
         &[w1, w2_tampered],
         vec![mem1_tampered, mem2_tampered],
         BinZkProfile::Everyday80,
-        ZkPcsMode::Uniform,
         &mut rng,
     );
     assert!(
         forged.is_err()
-            || verify_umem_chain(&layout, "ram", &p, forged.as_ref().unwrap(), BinZkProfile::Everyday80, ZkPcsMode::Uniform).is_err(),
+            || verify_umem_chain(&layout, "ram", &p, forged.as_ref().unwrap(), BinZkProfile::Everyday80).is_err(),
         "tampering 1 bit between Turn 1 suspend and Turn 2 resume must be rejected"
     );
 
@@ -231,7 +226,7 @@ fn umem_twist_zk_chains_two_turns_and_rejects_one_bit_suspend_resume_tamper() {
     let mut broken_link = chain;
     broken_link.turns[1].boundary.init_root = broken_link.roots[0];
     assert_eq!(
-        verify_umem_chain(&layout, "ram", &p, &broken_link, BinZkProfile::Everyday80, ZkPcsMode::Uniform),
+        verify_umem_chain(&layout, "ram", &p, &broken_link, BinZkProfile::Everyday80),
         Err(UmemChainError::BoundaryLinkMismatch { turn: 1 })
     );
 }

@@ -1,4 +1,4 @@
-//! The zero-knowledge hiding spine end to end (`ZkPcsMode::Uniform`, `ZKU1`, `run_hidden`) on a
+//! The zero-knowledge hiding spine end to end (`ZKU1`, `run_hidden`) on a
 //! word system with its wiring: honest proofs verify under both `Everyday80` (`Classical128`) and
 //! `Standard128` (`QROM-128`), and a wrong wire, wrong public input, tampered batch value, swapped
 //! commitment, swapped PCS opening, bad PoW nonce, flipped Merkle fiber/sibling, and profile

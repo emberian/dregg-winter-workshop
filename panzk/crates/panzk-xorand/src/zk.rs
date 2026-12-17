@@ -3,7 +3,7 @@
 //! [`crate::XorAndCo`] implements [`dsig_slab::hidden::Coprocessor`] directly with zero `b = 1`
 //! blinding rows, zero blinding wires, and no separate hiding twin. Under
 //! [`dsig_slab::zk::ZkSlabProver::run_hidden`] / [`dsig_slab::zk::ZkSlabVerifier::run_hidden`]
-//! (paired with [`dsig_slab::zk::ZkPcsMode::Uniform`]):
+//! (paired with `ZKU1`):
 //!
 //! * Every sumcheck round message, the three outer finals `(a~(rho), b~(rho), c~(rho))`, and the
 //!   segment claim `m~(rho')` are one-time padded by committed slots of the mask bank.
@@ -25,7 +25,7 @@ pub type XorAndHiddenProof = HiddenProof<XorAndHiddenPayload>;
 const _: () = dsig_slab::zk::assert_hiding::<XorAndHiddenProof>();
 
 /// Maximum retries on [`dsig_slab::zk::ZkSlabError::GeneralPosition`] when opening under
-/// [`dsig_slab::zk::ZkPcsMode::Uniform`] (per-attempt failure probability `< 2^-252`).
+/// `ZKU1` (per-attempt failure probability `< 2^-252`).
 pub const MAX_GP_RETRIES: usize = 16;
 
 /// `m~(point)` of the segment bits `m` (tests and distinguishers).

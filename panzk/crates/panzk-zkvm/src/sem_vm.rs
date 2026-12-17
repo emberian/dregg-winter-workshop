@@ -8825,7 +8825,7 @@ mod tests {
         }
     }
 
-    /// End-to-end `ZkPcsMode::Uniform` (`hiding.md` §8 item 5) on `sem_vm`:
+    /// End-to-end `ZKU1` (`hiding.md` §8 item 5) on `sem_vm`:
     /// - lazy Merkle loop (`entry`, `regions`, `keccak`, `arena_link`, `hash_link`, `exec_link`, `wiring`),
     /// - recursive tree (with public-count tiled hiding layout),
     /// - static reads + wide carried-input exec links (`adjacent_link` + `wide_exec_links`),
@@ -8965,7 +8965,7 @@ mod tests {
     ///   header (`256` rows -> `256` consumed `(arg0, arg1)` tuples), plus untaken `R_5` (`0` rows)
     ///   on both sides to exercise `OnePad_ν` unequal-depth ragged GKR + `ChannelPort::inactive`.
     /// - Asserts **zero** extra committed layout bits in both transparent `BinPcs` and hiding
-    ///   `ZkPcsMode::Uniform`.
+    ///   `ZKU1`.
     /// - Verifies roundtrip, wire codec, tamper rejection, and unbalanced double-emit rejection.
     #[test]
     fn sem_vm_zero_column_channel_linear_caps_transparent_and_uniform_zk() {
@@ -9030,7 +9030,7 @@ mod tests {
         bad_bp.inner.channels[0].emit[0].port_prod ^= BinExt::ONE;
         assert!(ch_prog.verify(&exec.statement, &bad_bp, &SemBinPcsPolicy::new(BinTarget::Classical128)).is_err());
 
-        // 3. Hiding ZkPcsMode::Uniform roundtrip + wire codec + tamper rejection.
+        // 3. Hiding `ZKU1` roundtrip + wire codec + tamper rejection.
         let profile = BinZkProfile::Everyday80;
         let zp = ch_prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0xC2; 32])).unwrap();
         assert_eq!(zp.channels.len(), 1);

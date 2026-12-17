@@ -1910,7 +1910,7 @@ mod tests {
     };
     use crate::slab_circuit::{prove_slab_circuit, verify_slab_circuit};
     use crate::word_ops::{UniformWordBlock, WordLin};
-    use crate::zk::{ZkPcsMode, assert_hiding};
+    use crate::zk::assert_hiding;
     use dsig_binfield::BinZkProfile;
     use dsig_field::keccak::digest50_to_words;
     use std::time::Instant;
@@ -2129,10 +2129,10 @@ mod tests {
         for zk_prof in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
             let mut rng = XofRng::from_seed([0x55 ^ zk_prof.id(); 32]);
             let t0 = Instant::now();
-            let up = prove_slab_circuit(&buyer, &pub_io, &w_buyer, b"bench-port", zk_prof, ZkPcsMode::Uniform, &mut rng).unwrap();
+            let up = prove_slab_circuit(&buyer, &pub_io, &w_buyer, b"bench-port", zk_prof, &mut rng).unwrap();
             let dt_p = t0.elapsed();
             let t1 = Instant::now();
-            verify_slab_circuit(&buyer, &pub_io, b"bench-port", zk_prof, ZkPcsMode::Uniform, &up).unwrap();
+            verify_slab_circuit(&buyer, &pub_io, b"bench-port", zk_prof, &up).unwrap();
             let dt_v = t1.elapsed();
             let sz = up.to_wire_bytes().len();
             eprintln!(

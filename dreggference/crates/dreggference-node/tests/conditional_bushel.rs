@@ -162,7 +162,6 @@ fn park(dir: &Path, capture: &Path) {
         expiry_era: Some(5),
         parent: None,
         profile: host.zk_profile(),
-        mode: host.zk_pcs_mode(),
     };
     let tag = keys
         .tag(OWNER, &host.signing_message(&form.digest()))

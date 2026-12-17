@@ -497,7 +497,7 @@ fn boundary_opening_transcript(root_idx: usize, root: dsig_twist::UmemRoot) -> B
 const UMEM_MAX_GP_RETRIES: usize = 16;
 
 /// Prove one standalone `ZkSlab` turn of a `umem` continuation between `init_state` and `final_state`
-/// via [`UmemTwistCo`] + `run_hidden` + [`crate::zk::ZkPcsMode::Uniform`].
+/// via [`UmemTwistCo`] + `run_hidden` + `ZKU1`.
 ///
 /// Leaves both `init_state` and `final_state` unconsumed so a suspended turn can wait for an
 /// external tool call (e.g. `zkML` or `zkTLS`) and resume Turn 2 from `final_state` before
@@ -512,7 +512,6 @@ pub fn prove_umem_turn(
     init_state: &dsig_twist::UmemUniformState,
     final_state: &dsig_twist::UmemUniformState,
     profile: dsig_binfield::BinZkProfile,
-    mode: crate::zk::ZkPcsMode,
     rng: &mut XofRng,
 ) -> Result<UmemTurnProof, UmemChainError> {
     let boundary = dsig_twist::UmemBoundary { init_root: init_state.root(), final_root: final_state.root() };
@@ -535,13 +534,12 @@ pub fn prove_umem_turn(
     let shapes = vec![co.hidden_shape(layout).mask_shape()];
     for _ in 0..UMEM_MAX_GP_RETRIES {
         let mut t = turn_transcript(turn_idx, &boundary);
-        let mut prover = crate::zk::ZkSlabProver::commit_with_mode(
+        let mut prover = crate::zk::ZkSlabProver::commit_uniform(
             layout.clone(),
             &words,
             &shapes,
             &boundary.to_bytes(),
             profile,
-            mode,
             rng,
             &mut t,
         )
@@ -576,7 +574,6 @@ pub fn verify_umem_turn(
     turn_idx: usize,
     turn: &UmemTurnProof,
     profile: dsig_binfield::BinZkProfile,
-    mode: crate::zk::ZkPcsMode,
 ) -> Result<(), UmemChainError> {
     if turn.twist.final_root != turn.boundary.final_root {
         return Err(UmemChainError::Shape);
@@ -595,13 +592,12 @@ pub fn verify_umem_turn(
     )?;
     let shapes = vec![co.hidden_shape(layout).mask_shape()];
     let mut t = turn_transcript(turn_idx, &turn.boundary);
-    let mut verifier = crate::zk::ZkSlabVerifier::new_with_mode(
+    let mut verifier = crate::zk::ZkSlabVerifier::new_for_opening(
         layout.clone(),
         &shapes,
         &turn.opening,
         &turn.boundary.to_bytes(),
         profile,
-        mode,
         &mut t,
     )
     .map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
@@ -621,7 +617,6 @@ pub fn prove_umem_chain(
     turn_traces: &[TwistWitness],
     post_mems: Vec<Vec<u64>>,
     profile: dsig_binfield::BinZkProfile,
-    mode: crate::zk::ZkPcsMode,
     rng: &mut XofRng,
 ) -> Result<UmemChainProof, UmemChainError> {
     let n_turns = turn_traces.len();
@@ -634,7 +629,7 @@ pub fn prove_umem_chain(
             let (_, state) = dsig_twist::commit_umem_uniform(params.log_k, mem.clone(), profile, rng)?;
             states.push(state);
         }
-        match prove_umem_chain_from_states(layout, prefix, params, states, turn_traces, mode, rng) {
+        match prove_umem_chain_from_states(layout, prefix, params, states, turn_traces, rng) {
             Err(UmemChainError::Umem(dsig_twist::UmemError::GeneralPosition)) => continue,
             result => return result,
         }
@@ -653,7 +648,6 @@ pub fn prove_umem_chain_from_states(
     params: &TwistParams,
     states: Vec<dsig_twist::UmemUniformState>,
     turn_traces: &[TwistWitness],
-    mode: crate::zk::ZkPcsMode,
     rng: &mut XofRng,
 ) -> Result<UmemChainProof, UmemChainError> {
     let n_turns = turn_traces.len();
@@ -667,7 +661,7 @@ pub fn prove_umem_chain_from_states(
     let roots: Vec<_> = states.iter().map(|st| st.root()).collect();
     let mut turns = Vec::with_capacity(n_turns);
     for (s, trace) in turn_traces.iter().enumerate() {
-        let turn = prove_umem_turn(layout, prefix, params, s, trace, &states[s], &states[s + 1], profile, mode, rng)?;
+        let turn = prove_umem_turn(layout, prefix, params, s, trace, &states[s], &states[s + 1], profile, rng)?;
         turns.push(turn);
     }
     let mut boundary_openings = Vec::with_capacity(n_turns + 1);
@@ -698,7 +692,6 @@ pub fn verify_umem_chain(
     params: &TwistParams,
     proof: &UmemChainProof,
     profile: dsig_binfield::BinZkProfile,
-    mode: crate::zk::ZkPcsMode,
 ) -> Result<(), UmemChainError> {
     let n_turns = proof.turns.len();
     if n_turns == 0 || proof.roots.len() != n_turns + 1 || proof.boundary_openings.len() != n_turns + 1 {
@@ -709,7 +702,7 @@ pub fn verify_umem_chain(
         if b.init_root != proof.roots[s] || b.final_root != proof.roots[s + 1] {
             return Err(UmemChainError::BoundaryLinkMismatch { turn: s });
         }
-        verify_umem_turn(layout, prefix, params, s, &proof.turns[s], profile, mode)?;
+        verify_umem_turn(layout, prefix, params, s, &proof.turns[s], profile)?;
     }
     for s in 0..=n_turns {
         let claims = boundary_claims(&proof.turns, s)?;
@@ -733,7 +726,6 @@ mod cutclaim;
 mod tests {
     use super::*;
     use crate::hidden::harness::{self, Cheat};
-    use crate::zk::ZkPcsMode;
     use dsig_twist::Op;
 
     fn twist_sent_in_order(p: &TwistProof) -> Vec<BinExt> {
@@ -783,16 +775,15 @@ mod tests {
         co.fill(&layout, &wa_tr, &mut wa).unwrap();
         co.fill(&layout, &wb_tr, &mut wb).unwrap();
 
-        let mode = ZkPcsMode::Uniform;
-        let proof = harness::run(&layout, &wa, &co, mode, Cheat::default())
-            .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        let proof = harness::run(&layout, &wa, &co, Cheat::default())
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(twist_sent_in_order(proof.inner()).len(), co.hidden_shape(&layout).sends);
         assert_eq!(proof.products().len(), co.hidden_shape(&layout).products);
-        let err = harness::run_tampered(&layout, &wa, &co, mode, Cheat::default(), &|hp| {
+        let err = harness::run_tampered(&layout, &wa, &co, Cheat::default(), &|hp| {
             hp.tamper_for_test(|inner, _, _, _| inner.inc_eval2 ^= BinExt::ONE);
         })
         .unwrap_err();
-        assert!(err.starts_with("finish: "), "{mode:?}: {err}");
+        assert!(err.starts_with("finish: "), "{err}");
 
         // Two-witness view-equivalence under shifted pads (exercises 4-digit chained products!).
         harness::one_view_two_witnesses(&layout, &co, &wa, &wb, &twist_sent_in_order);

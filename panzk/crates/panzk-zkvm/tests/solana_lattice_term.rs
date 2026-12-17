@@ -25,7 +25,7 @@
 //! ```
 use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SLAB_CIRCUIT_DEFAULT_PCS_MODE, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, prove_slab_circuit, verify_slab_circuit};
 use panzk_zkvm::simd_jit::CompiledWordWitness;
 use std::time::Instant;
 
@@ -71,31 +71,30 @@ fn marker_image_lattice_term_proves_on_a_captured_bank() {
     }
     circuit.check_witness(&io, &witness).unwrap();
 
-    let (profile, mode) = (BinZkProfile::Everyday80, SLAB_CIRCUIT_DEFAULT_PCS_MODE);
+    let profile = BinZkProfile::Everyday80;
     let mut rng = XofRng::from_seed([0x5A; 32]);
     let t = Instant::now();
-    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, mode, &mut rng).unwrap();
+    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap();
     let prove_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    verify_slab_circuit(&circuit, &io, CONTEXT, profile, mode, &proof).unwrap();
+    verify_slab_circuit(&circuit, &io, CONTEXT, profile, &proof).unwrap();
     let verify_ms = t.elapsed().as_secs_f64() * 1e3;
 
     // The proof binds the public coordinates: the same proof under a different claimed output
     // coordinate does not verify.
     let mut other = io.clone();
     other[1024 + 7] ^= 1;
-    assert!(verify_slab_circuit(&circuit, &other, CONTEXT, profile, mode, &proof).is_err());
+    assert!(verify_slab_circuit(&circuit, &other, CONTEXT, profile, &proof).is_err());
 
     let plan = circuit.build_plan(&io).unwrap();
     println!(
         "lattice term, 174-byte image (34 BLAKE3 compressions): {} words, {} rows, table 2^{} bits; \
          witness {solve_ms:.1} ms, prove {prove_ms:.1} ms, verify {verify_ms:.1} ms, proof {} B \
-         (Everyday80, {:?}, threads {:?}, DSIG_THREADS {:?})",
+         (Everyday80, threads {:?}, DSIG_THREADS {:?})",
         circuit.num_words(),
         circuit.word_system().num_rows(),
         plan.layout.bit_vars(),
         proof.byte_len(),
-        mode,
         std::thread::available_parallelism().map(|n| n.get()).ok(),
         std::env::var("DSIG_THREADS").ok(),
     );
@@ -122,18 +121,18 @@ fn bank_hash_proves_agaves_frozen_bank_hash() {
     assert_eq!(digest, frozen, "circuit output is Agave's frozen bank hash");
     circuit.check_witness(&io, &witness).unwrap();
 
-    let (profile, mode) = (BinZkProfile::Everyday80, SLAB_CIRCUIT_DEFAULT_PCS_MODE);
+    let profile = BinZkProfile::Everyday80;
     let mut rng = XofRng::from_seed([0xB4; 32]);
     let t = Instant::now();
-    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, mode, &mut rng).unwrap();
+    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap();
     let prove_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    verify_slab_circuit(&circuit, &io, CONTEXT, profile, mode, &proof).unwrap();
+    verify_slab_circuit(&circuit, &io, CONTEXT, profile, &proof).unwrap();
     let verify_ms = t.elapsed().as_secs_f64() * 1e3;
     let mut other = io.clone();
     let last = other.len() - 1;
     other[last] ^= 1;
-    assert!(verify_slab_circuit(&circuit, &other, CONTEXT, profile, mode, &proof).is_err());
+    assert!(verify_slab_circuit(&circuit, &other, CONTEXT, profile, &proof).is_err());
     let plan = circuit.build_plan(&io).unwrap();
     println!(
         "bank hash (35 SHA-256 compressions + 2048 byte links): {} words, {} rows, table 2^{} bits; \

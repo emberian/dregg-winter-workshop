@@ -458,7 +458,6 @@ mod tests {
     use dsig_field::rng::SplitMix64;
     use dsig_slab::Layout;
     use dsig_slab::twist::{params as twist_params, prove_umem_turn, segments, verify_umem_turn};
-    use dsig_slab::zk::ZkPcsMode;
     use dsig_twist::{
         Init, Op as TwistOp, TwistWitness, UmemRoot, commit_umem_uniform, open_umem_uniform,
         verify_umem_uniform,
@@ -685,11 +684,10 @@ mod tests {
             &st0,
             &st1,
             BinZkProfile::Everyday80,
-            ZkPcsMode::Uniform,
             &mut rng,
         )
         .unwrap();
-        verify_umem_turn(&layout, "ram", &tp, 0, &turn1, BinZkProfile::Everyday80, ZkPcsMode::Uniform).unwrap();
+        verify_umem_turn(&layout, "ram", &tp, 0, &turn1, BinZkProfile::Everyday80).unwrap();
         let suspended_boundary = turn1.boundary;
         assert_eq!(suspended_boundary, UmemBoundary { init_root: r0, final_root: r1 });
 
@@ -915,12 +913,11 @@ mod tests {
             &st1,
             &st2,
             BinZkProfile::Everyday80,
-            ZkPcsMode::Uniform,
             &mut rng,
         )
         .unwrap();
         assert_eq!(turn1.boundary.final_root, turn2.boundary.init_root);
-        verify_umem_turn(&layout, "ram", &tp, 1, &turn2, BinZkProfile::Everyday80, ZkPcsMode::Uniform).unwrap();
+        verify_umem_turn(&layout, "ram", &tp, 1, &turn2, BinZkProfile::Everyday80).unwrap();
 
         // Discharge every boundary root ONCE (`r1` opens both Turn 1's `final_claim` and Turn 2's `init_claim`).
         let c0 = vec![turn1.twist.init_claim.clone().unwrap()];

@@ -47,7 +47,6 @@ use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
 use dsig_slab::word_ops::WordSystem;
-use dsig_slab::zk::ZkPcsMode;
 
 use crate::stmt::{BATCH_LANE_WORDS, digest_to_words, words_to_digest};
 
@@ -526,7 +525,6 @@ impl ReceiptStepStmt {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReceiptStepParams {
     pub profile: BinZkProfile,
-    pub mode: ZkPcsMode,
 }
 
 /// Check a batch against `prev` and fill the witness of the standalone 400-bit step circuit.
@@ -588,7 +586,7 @@ pub fn prove_bushel_receipt_step(
     rng: &mut XofRng,
 ) -> Result<ReceiptStepProof, ReceiptStepError> {
     let (stmt, witness) = synthesize_receipt_step_witness(params, prev, receipts)?;
-    let proof = prove_slab_circuit(circuit, &stmt.pub_io(), &witness, context, proving.profile, proving.mode, rng)
+    let proof = prove_slab_circuit(circuit, &stmt.pub_io(), &witness, context, proving.profile, rng)
         .map_err(ReceiptStepError::Circuit)?;
     Ok(ReceiptStepProof { stmt, proof })
 }
@@ -600,7 +598,7 @@ pub fn verify_bushel_receipt_step(
     step: &ReceiptStepProof,
     context: &[u8],
 ) -> Result<(), ReceiptStepError> {
-    verify_slab_circuit(circuit, &step.stmt.pub_io(), context, proving.profile, proving.mode, &step.proof)
+    verify_slab_circuit(circuit, &step.stmt.pub_io(), context, proving.profile, &step.proof)
         .map_err(ReceiptStepError::Circuit)
 }
 

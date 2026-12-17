@@ -9,7 +9,6 @@ use dsig_sheetpan::{
     BlockError, ReceiptChainParams, SEAL_LANE, SheetpanSpineBlock, SpineParams, StepVk, VerifiedBlockBundle,
     export_sheetpan_akita_tip, prove_sheetpan_block, spine_genesis_tip, verify_sheetpan_block, verify_sheetpan_chain,
 };
-use dsig_slab::zk::ZkPcsMode;
 
 const NFT_DEPTH: usize = 10;
 const CHAIN: ReceiptChainParams = ReceiptChainParams { asset_id: 0xA55E7, anchor_era: 77, nullifier_floor: [0u8; 50] };
@@ -22,7 +21,6 @@ fn two_spine_blocks_verify_from_genesis_and_cannot_be_recombined() {
         genesis: spine_genesis_tip(&CHAIN, &tree.state_digest(), NFT_DEPTH),
         nft_target: BinTarget::Classical128,
         inner_profile: BinZkProfile::default(),
-        inner_mode: ZkPcsMode::default(),
         circuits: &[],
     };
     let mut rng = XofRng::from_seed([7; 32]);

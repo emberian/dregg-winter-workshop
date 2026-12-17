@@ -95,7 +95,6 @@ use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::blinded_port::{digest50_pub_words, salt_words, turboshake12_commit_trace};
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
-use dsig_slab::zk::ZkPcsMode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -1376,7 +1375,6 @@ pub struct ClassTurn {
     pub next_commit: Digest50,
     pub pub_io: Vec<u64>,
     pub profile: BinZkProfile,
-    pub mode: ZkPcsMode,
     pub proof: SlabCircuitProof,
 }
 
@@ -1438,15 +1436,14 @@ pub fn prove_class_turn(
     pub_io: Vec<u64>,
     witness: &[u64],
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<ClassTurn, HostError> {
     let method_circuit = *circuit.digest50();
     let ctx = class_turn_context(bushel_id, instance_id, &under_vk, &method_circuit, &nullifier, &next_commit);
     let mut rng = proof_rng(b"bushel.class_turn.rng.v1", &seed, &ctx, &pub_io, witness)?;
-    let proof = prove_slab_circuit(circuit, &pub_io, witness, &ctx, profile, mode, &mut rng)
+    let proof = prove_slab_circuit(circuit, &pub_io, witness, &ctx, profile, &mut rng)
         .map_err(|e| HostError::Circuit(format!("class turn prove: {e:?}")))?;
-    Ok(ClassTurn { bushel_id, instance_id, under_vk, method_circuit, nullifier, next_commit, pub_io, profile, mode, proof })
+    Ok(ClassTurn { bushel_id, instance_id, under_vk, method_circuit, nullifier, next_commit, pub_io, profile, proof })
 }
 
 /// Why a host refuses a [`ClassTurn`].
@@ -2374,8 +2371,6 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     /// The one profile this host verifies co-receipt, batch, class-turn and off-spine step
     /// proofs at. A proof that names another is refused before it is verified.
     zk_profile: BinZkProfile,
-    /// The one commitment backend this host verifies class-turn proofs under.
-    zk_pcs_mode: ZkPcsMode,
     /// The genesis bound to each principal, bushel and instance index ([`identity`]).
     identities: identity::IdentityRegistry,
     /// Whether indices must be those of bound genesis commitments
@@ -2430,7 +2425,6 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             agents: agent::AgentTable::default(),
             host_id: DEFAULT_LOCAL_HOST_ID,
             zk_profile: BinZkProfile::Standard128,
-            zk_pcs_mode: ZkPcsMode::Uniform,
             identities: identity::IdentityRegistry::default(),
             content_addressed: false,
         }
@@ -2549,17 +2543,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         self
     }
 
-    /// This host verifying class-turn proofs under `mode` instead of `Ligero`.
-    pub fn with_zk_pcs_mode(mut self, mode: ZkPcsMode) -> Self {
-        self.zk_pcs_mode = mode;
-        self
-    }
-
-    /// Put this host under the spine of `chain_id` that verifies at `profile` under `mode`.
-    pub(crate) fn adopt_spine_domain(&mut self, chain_id: HostId, profile: BinZkProfile, mode: ZkPcsMode) {
+    /// Put this host under the spine of `chain_id` that verifies at `profile`.
+    pub(crate) fn adopt_spine_domain(&mut self, chain_id: HostId, profile: BinZkProfile) {
         self.host_id = chain_id;
         self.zk_profile = profile;
-        self.zk_pcs_mode = mode;
     }
 
     pub fn host_id(&self) -> &HostId {
@@ -2568,10 +2555,6 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
 
     pub fn zk_profile(&self) -> BinZkProfile {
         self.zk_profile
-    }
-
-    pub fn zk_pcs_mode(&self) -> ZkPcsMode {
-        self.zk_pcs_mode
     }
 
     /// The bytes a principal tags so that this host takes `message` from it.
@@ -4026,9 +4009,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         expected_traded_amount: u64,
         discharges: &[crate::co_receipt::IssuerHookDischarge],
         profile: BinZkProfile,
-        mode: ZkPcsMode,
     ) -> Result<Vec<(BushelId, dsig_binfield::BinDigest)>, HostError> {
-        let ZkPcsMode::Uniform = mode;
         let mut checked_assets = BTreeSet::new();
         let mut used_dedicated = Vec::new();
         for d in deltas {
@@ -4087,7 +4068,6 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         deltas: &[AssetDelta],
         discharges: &[crate::co_receipt::IssuerHookDischarge],
         profile: BinZkProfile,
-        mode: ZkPcsMode,
     ) -> Result<(), HostError> {
         let mut raw = Vec::with_capacity(deltas.len() * 16);
         let mut amt = 0u64;
@@ -4105,7 +4085,6 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             amt,
             discharges,
             profile,
-            mode,
         )?;
         Ok(())
     }
@@ -4382,7 +4361,6 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             traded_amount,
             &fill.issuer_hook_discharges,
             co.profile,
-            co.mode,
         )?;
 
         // Pre-validate optional CapHandoff before mutating any state or journal (all-or-nothing atomicity).
@@ -4591,9 +4569,6 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if turn.profile != self.zk_profile {
             return Err(ClassTurnRefusal::ProfileMismatch);
         }
-        if turn.mode != self.zk_pcs_mode {
-            return Err(ClassTurnRefusal::ModeMismatch);
-        }
         let key = (turn.bushel_id, turn.instance_id);
         let recorded = *self.class_instances.get(&key).ok_or(ClassTurnRefusal::UnknownInstance)?;
         let (pre, post) = class_turn_states(&turn.pub_io).ok_or(ClassTurnRefusal::StateNotBound)?;
@@ -4601,7 +4576,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             return Err(ClassTurnRefusal::StateNotBound);
         }
         let ctx = class_turn_context(turn.bushel_id, turn.instance_id, &turn.under_vk, &turn.method_circuit, &turn.nullifier, &turn.next_commit);
-        if verify_slab_circuit(circuit, &turn.pub_io, &ctx, self.zk_profile, self.zk_pcs_mode, &turn.proof).is_err() {
+        if verify_slab_circuit(circuit, &turn.pub_io, &ctx, self.zk_profile, &turn.proof).is_err() {
             return Err(ClassTurnRefusal::BadProof);
         }
         self.class_turn_nullifiers.insert(turn.nullifier);
@@ -4693,7 +4668,6 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 traded_amount,
                 &e.fill.issuer_hook_discharges,
                 e.co_receipt.profile,
-                e.co_receipt.mode,
             )?;
             if hooks.into_iter().any(|key| !used_hooks.insert(key)) {
                 return Err(HostError::PeerDisagrees { what: "issuer transfer hook reused within batch" });
@@ -5836,7 +5810,6 @@ impl SaltedSparseMerkleObject {
         credit: u64,
         fresh_salt: LeafSalt,
         profile: BinZkProfile,
-        mode: ZkPcsMode,
         seed: [u8; 32],
     ) -> Result<Result<SaltedCellTurn, SparseRefusal>, HostError> {
         let Some(path) = self.path(index) else {
@@ -5861,11 +5834,11 @@ impl SaltedSparseMerkleObject {
         let pre_root = self.root();
         let context = salted_cell_context(self.depth, &pre_root, &post_root, &entry, debit, credit);
         let mut rng = proof_rng(b"bushel.salted_cell_turn.rng.v1", &seed, &context, &pub_io, &witness)?;
-        let proof = prove_slab_circuit(circuit, &pub_io, &witness, &context, profile, mode, &mut rng)
+        let proof = prove_slab_circuit(circuit, &pub_io, &witness, &context, profile, &mut rng)
             .map_err(|e| HostError::Circuit(format!("salted cell prove: {e:?}")))?;
         *self = staged;
         secrets.insert(index, new_value, fresh_salt);
-        Ok(Ok(SaltedCellTurn { entry, post_root, debit, credit, profile, mode, proof }))
+        Ok(Ok(SaltedCellTurn { entry, post_root, debit, credit, profile, proof }))
     }
 }
 
@@ -5965,7 +5938,6 @@ pub struct SaltedCellTurn {
     pub debit: u64,
     pub credit: u64,
     pub profile: BinZkProfile,
-    pub mode: ZkPcsMode,
     pub proof: SlabCircuitProof,
 }
 
@@ -6027,9 +5999,8 @@ pub fn apply_salted_sparse_turn_zk(
     pre_root: &Digest50,
     turn: &SaltedCellTurn,
     expected_profile: BinZkProfile,
-    expected_mode: ZkPcsMode,
 ) -> Result<Result<Digest50, SparseRefusal>, HostError> {
-    if turn.profile != expected_profile || turn.mode != expected_mode {
+    if turn.profile != expected_profile {
         return Ok(Err(SparseRefusal::BadZkProof));
     }
     let Some(root) = salted_sparse_verify(depth, pre_root, std::slice::from_ref(&turn.entry)) else {
@@ -6040,7 +6011,7 @@ pub fn apply_salted_sparse_turn_zk(
     }
     let circuit = pinned_salted_cell_op_circuit()?;
     let context = salted_cell_context(depth, pre_root, &root, &turn.entry, turn.debit, turn.credit);
-    if verify_slab_circuit(circuit, &turn.pub_io(), &context, expected_profile, expected_mode, &turn.proof).is_err() {
+    if verify_slab_circuit(circuit, &turn.pub_io(), &context, expected_profile, &turn.proof).is_err() {
         return Ok(Err(SparseRefusal::BadZkProof));
     }
     Ok(Ok(root))
@@ -9575,7 +9546,6 @@ mod tests {
     }
 
     const SALTED_PROFILE: BinZkProfile = BinZkProfile::Everyday80;
-    const SALTED_MODE: ZkPcsMode = ZkPcsMode::Uniform;
 
     #[test]
     fn sparse_written_slots_stay_inside_the_cell_map() {
@@ -9637,10 +9607,10 @@ mod tests {
 
         // Alice withdraws 30 from cell 0: her new balance 70 and both salts stay hers.
         let turn_a = alice_view
-            .execute_salted_cell_turn_zk(&mut alice, 0, 30, 0, [0xA2; 32], SALTED_PROFILE, SALTED_MODE, [1; 32])
+            .execute_salted_cell_turn_zk(&mut alice, 0, 30, 0, [0xA2; 32], SALTED_PROFILE, [1; 32])
             .unwrap()
             .unwrap();
-        let root1 = apply_salted_sparse_turn_zk(depth, &root0, &turn_a, SALTED_PROFILE, SALTED_MODE).unwrap().unwrap();
+        let root1 = apply_salted_sparse_turn_zk(depth, &root0, &turn_a, SALTED_PROFILE).unwrap().unwrap();
         assert_eq!(root1, turn_a.post_root);
         assert_eq!(alice.get(0).map(|(v, _)| v), Some(70));
         let public = turn_a.pub_io();
@@ -9665,31 +9635,31 @@ mod tests {
 
         // Bob's own hidden turn on cell 1 against the new root: pays 5, receives 20.
         let turn_b = bob_view
-            .execute_salted_cell_turn_zk(&mut bob, 1, 5, 20, [0xB2; 32], SALTED_PROFILE, SALTED_MODE, [2; 32])
+            .execute_salted_cell_turn_zk(&mut bob, 1, 5, 20, [0xB2; 32], SALTED_PROFILE, [2; 32])
             .unwrap()
             .unwrap();
-        let root2 = apply_salted_sparse_turn_zk(depth, &root1, &turn_b, SALTED_PROFILE, SALTED_MODE).unwrap().unwrap();
+        let root2 = apply_salted_sparse_turn_zk(depth, &root1, &turn_b, SALTED_PROFILE).unwrap().unwrap();
         assert_eq!(bob.get(1).map(|(v, _)| v), Some(65));
         sync_from_public_leaf_deltas(&mut alice_view, &root2, &[turn_b.public_delta()]).unwrap();
         assert_eq!(alice_view.root(), root2);
 
         // Teeth. A turn replayed against a later root is refused.
-        assert_eq!(apply_salted_sparse_turn_zk(depth, &root2, &turn_a, SALTED_PROFILE, SALTED_MODE).unwrap(), Err(SparseRefusal::BadUpdate { entry: 0 }));
+        assert_eq!(apply_salted_sparse_turn_zk(depth, &root2, &turn_a, SALTED_PROFILE).unwrap(), Err(SparseRefusal::BadUpdate { entry: 0 }));
         // A changed public amount does not verify.
         let mut forged_amount = turn_b.clone();
         forged_amount.debit = 0;
-        assert_eq!(apply_salted_sparse_turn_zk(depth, &root1, &forged_amount, SALTED_PROFILE, SALTED_MODE).unwrap(), Err(SparseRefusal::BadZkProof));
+        assert_eq!(apply_salted_sparse_turn_zk(depth, &root1, &forged_amount, SALTED_PROFILE).unwrap(), Err(SparseRefusal::BadZkProof));
         // A new leaf other than the proved one does not verify.
         let mut forged_leaf = turn_b.clone();
         forged_leaf.entry.new_leaf = salted_leaf(10_000, &[0xB2; 32]);
         let mut fake = bob_view.clone();
         fake.set_leaf(1, forged_leaf.entry.new_leaf);
         forged_leaf.post_root = fake.root();
-        assert_eq!(apply_salted_sparse_turn_zk(depth, &root1, &forged_leaf, SALTED_PROFILE, SALTED_MODE).unwrap(), Err(SparseRefusal::BadZkProof));
+        assert_eq!(apply_salted_sparse_turn_zk(depth, &root1, &forged_leaf, SALTED_PROFILE).unwrap(), Err(SparseRefusal::BadZkProof));
         // An overdraft has no witness: the holder refuses it and keeps its state.
         let before = alice_view.root();
         assert_eq!(
-            alice_view.execute_salted_cell_turn_zk(&mut alice, 0, 71, 0, [0xA3; 32], SALTED_PROFILE, SALTED_MODE, [3; 32]).unwrap(),
+            alice_view.execute_salted_cell_turn_zk(&mut alice, 0, 71, 0, [0xA3; 32], SALTED_PROFILE, [3; 32]).unwrap(),
             Err(SparseRefusal::StepRefused)
         );
         assert_eq!((alice_view.root(), alice.get(0).map(|(v, _)| v)), (before, Some(70)));
@@ -9728,7 +9698,7 @@ mod tests {
         let (pre, cm) = (salted_leaf(40, &salt), salted_leaf(0, &[0x5B; 32]));
         assert_eq!(class_turn_states(&pub_io), Some((pre, cm)));
         let nf = digest50(b"test.exit.nf", &[&[1]]);
-        let exit = prove_class_turn(circuit, TAB_BUSHEL, 3, floor, nf, cm, pub_io.clone(), &witness, SALTED_PROFILE, SALTED_MODE, [9; 32]).unwrap();
+        let exit = prove_class_turn(circuit, TAB_BUSHEL, 3, floor, nf, cm, pub_io.clone(), &witness, SALTED_PROFILE, [9; 32]).unwrap();
         h.open_class_instance(TAB_BUSHEL, 3, pre).unwrap();
         assert_eq!(h.open_class_instance(TAB_BUSHEL, 3, cm), Err(ClassTurnRefusal::Replayed));
 
@@ -9751,9 +9721,7 @@ mod tests {
         let h = h.with_zk_profile(SALTED_PROFILE);
         let relabelled = ClassTurn { profile: BinZkProfile::Standard128, ..exit.clone() };
         assert_eq!(h.clone().accept_class_turn(&relabelled).unwrap_err(), ClassTurnRefusal::ProfileMismatch);
-        // The backend is the host's (`Uniform`).
-        assert_eq!(h.zk_pcs_mode(), ZkPcsMode::Uniform);
-        let mut h = h.with_zk_pcs_mode(SALTED_MODE);
+        let mut h = h;
         // An instance nobody opened takes no turn; once opened, a proof moved to it does not verify.
         let moved = ClassTurn { instance_id: 4, ..exit.clone() };
         assert_eq!(h.accept_class_turn(&moved).unwrap_err(), ClassTurnRefusal::UnknownInstance);
@@ -9787,8 +9755,7 @@ mod tests {
         let genesis = MetaState { vk: floor, floor_spec: floor, method_table: floor_table.clone(), ..class(Vec::new()) };
         // The host never registers the floor table nor any method circuit.
         let mut h = BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 })
-            .with_zk_profile(SALTED_PROFILE)
-            .with_zk_pcs_mode(SALTED_MODE);
+            .with_zk_profile(SALTED_PROFILE);
         let reg = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis, cert: floor.to_vec() });
         assert!(h.register_bushel(&reg).unwrap().accepted().is_some());
         let withheld = [0x77u8; 50];
@@ -9805,7 +9772,7 @@ mod tests {
         let (pre, cm) = (salted_leaf(40, &salt), salted_leaf(0, &[0x5B; 32]));
         let nf = digest50(b"test.carried_exit.nf", &[&[1]]);
         let circuit = pinned_salted_cell_op_circuit().unwrap();
-        let exit = prove_class_turn(circuit, TAB_BUSHEL, 3, floor, nf, cm, pub_io, &witness, SALTED_PROFILE, SALTED_MODE, [9; 32]).unwrap();
+        let exit = prove_class_turn(circuit, TAB_BUSHEL, 3, floor, nf, cm, pub_io, &witness, SALTED_PROFILE, [9; 32]).unwrap();
         h.open_class_instance(TAB_BUSHEL, 3, pre).unwrap();
 
         // The operator withholds both tables: the plain path is refused.
@@ -9866,7 +9833,7 @@ mod tests {
         let (pub_io2, witness2, _) = salted_cell_witness(40, &salt, 40, 0, &[0x5C; 32]).unwrap().unwrap();
         let cm2 = salted_leaf(0, &[0x5C; 32]);
         let nf2 = digest50(b"test.carried_exit.nf", &[&[2]]);
-        let second = prove_class_turn(circuit, TAB_BUSHEL, 4, floor, nf2, cm2, pub_io2, &witness2, SALTED_PROFILE, SALTED_MODE, [9; 32]).unwrap();
+        let second = prove_class_turn(circuit, TAB_BUSHEL, 4, floor, nf2, cm2, pub_io2, &witness2, SALTED_PROFILE, [9; 32]).unwrap();
         assert_eq!(h.accept_class_turn(&second).unwrap().accepted().map(|r| r.next_commit), Some(cm2));
         assert!(h.verify_log());
     }
@@ -10095,7 +10062,6 @@ mod tests {
                 &balanced_hooked,
                 &[],
                 BinZkProfile::Everyday80,
-                ZkPcsMode::Uniform,
             ),
             Err(HostError::PeerDisagrees {
                 what: "missing issuer transfer hook discharge for hook-pinned asset",
@@ -10113,7 +10079,6 @@ mod tests {
                 &free_deltas,
                 &[],
                 BinZkProfile::Everyday80,
-                ZkPcsMode::Uniform,
             )
             .is_ok());
 
@@ -10168,7 +10133,6 @@ mod tests {
                 &balanced_hooked,
                 &[discharge.clone()],
                 BinZkProfile::Everyday80,
-                ZkPcsMode::Uniform,
             )
             .is_ok());
 
@@ -10181,7 +10145,6 @@ mod tests {
                 &balanced_hooked,
                 &[wrong_action],
                 BinZkProfile::Everyday80,
-                ZkPcsMode::Uniform,
             )
             .is_err());
 
@@ -10192,7 +10155,6 @@ mod tests {
                 &balanced_hooked,
                 &[wrong_amount],
                 BinZkProfile::Everyday80,
-                ZkPcsMode::Uniform,
             )
             .is_err());
 
@@ -10203,7 +10165,6 @@ mod tests {
                 &balanced_hooked,
                 &[tampered_commit],
                 BinZkProfile::Everyday80,
-                ZkPcsMode::Uniform,
             )
             .is_err());
 
@@ -10214,7 +10175,6 @@ mod tests {
                 &balanced_hooked,
                 &[wrong_book],
                 BinZkProfile::Everyday80,
-                ZkPcsMode::Uniform,
             )
             .is_err());
 
@@ -10224,7 +10184,6 @@ mod tests {
                 &balanced_hooked,
                 &[discharge],
                 BinZkProfile::Everyday80,
-                ZkPcsMode::Uniform,
             ),
             Err(HostError::PeerDisagrees {
                 what: "issuer transfer hook discharge already consumed (replay)",
@@ -10376,7 +10335,6 @@ mod tests {
             expiry_era: Some(exp),
             parent: None,
             profile: BinZkProfile::Standard128,
-            mode: ZkPcsMode::Uniform,
         };
 
         // Register TWO concurrent pending holes in different clock-wheel buckets (exp 20 -> bucket 0, exp 130 -> bucket 2)!

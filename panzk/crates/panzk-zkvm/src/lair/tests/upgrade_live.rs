@@ -59,7 +59,6 @@ fn calls<F: FloorChecker>(
         expiry_era: Some(expiry),
         parent: None,
         profile: host.zk_profile(),
-        mode: host.zk_pcs_mode(),
     };
     [form(1, 1), form(2, 100)]
 }

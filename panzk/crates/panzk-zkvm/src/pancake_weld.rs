@@ -25,7 +25,6 @@ use dsig_slab::twist::{
     UmemChainError, UmemChainProof, params as twist_params, prove_umem_chain,
     segments as twist_segments, verify_umem_chain,
 };
-use dsig_slab::zk::ZkPcsMode;
 use dsig_twist::{Init, Op as TwistOp, TwistError, TwistParams, TwistWitness, UmemRoot};
 
 use crate::sem_vm::{
@@ -876,7 +875,6 @@ pub fn prove_pancake_cap_ring_weld(
         &[twist_wit],
         vec![trace.final_mem.to_vec()],
         profile,
-        ZkPcsMode::Uniform,
         &mut twist_rng,
     )?;
     let pre_umem_root = umem_chain.roots[0];
@@ -979,7 +977,7 @@ pub fn verify_pancake_cap_ring_weld(
 
     // 1. Verify hiding `UmemTwistCo` boundary continuation (`pre_umem_root -> post_umem_root`):
     let (tp, layout) = cap_ring_twist_layout()?;
-    verify_umem_chain(&layout, "ram", &tp, &cert.umem_chain, profile, ZkPcsMode::Uniform)?;
+    verify_umem_chain(&layout, "ram", &tp, &cert.umem_chain, profile)?;
     if cert.umem_chain.roots.len() != 2
         || cert.umem_chain.roots[0] != cert.pre_umem_root
         || cert.umem_chain.roots[1] != cert.post_umem_root

@@ -21,7 +21,7 @@
 //! - **Unlinkable Zero-Knowledge Spend (128-bit QROM Soundness):**
 //!   At spend time the client reveals only `(root, batch_id, root_sig, nullifier, zk_proof)` where
 //!   `nullifier = TurboSHAKE256("DRGSTMP2/NULLIF/v1" || epoch || relay_tier || auth_ticks || secret)`
-//!   and `zk_proof` is a `SlabCircuitProof` (`BinZkProfile::Standard128`, `ZkPcsMode::Uniform`)
+//!   and `zk_proof` is a `SlabCircuitProof` (`BinZkProfile::Standard128`, `ZKU1`)
 //!   proving that a hidden 256-bit `secret` and 16-level Merkle path open to `root` and derive
 //!   `nullifier` under the public `(epoch, relay_id, tier, auth_ticks)`. By the Lean theorems
 //!   `onionStamp_batch_sound`, `onionStamp_distinct_nullifiers_collision`, and
@@ -79,7 +79,6 @@ use dsig_slab::blinded_port::{digest50_pub_words, turboshake12_commit_trace};
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
-use dsig_slab::zk::ZkPcsMode;
 use qsag_cred::fips204_ntt::{
     MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, ml_dsa_verify,
 };
@@ -138,7 +137,6 @@ const ZK_CONTEXT_TAG: &[u8] = b"DRGSTMP2/ZK/v1";
 
 /// 128-bit QROM post-quantum soundness profile and polylogarithmic verifier PCS.
 const STAMP_ZK_PROFILE: BinZkProfile = BinZkProfile::Standard128;
-const STAMP_ZK_PCS_MODE: ZkPcsMode = ZkPcsMode::Uniform;
 
 /// Circuit layout constants matching `PanZk.Authmesh.OnionStampSlabEmit`.
 const LF_C: usize = 14;
@@ -989,7 +987,6 @@ impl PqMintPublicKey {
             &w,
             &ctx,
             STAMP_ZK_PROFILE,
-            STAMP_ZK_PCS_MODE,
             &mut rng,
         )
         .map_err(StampError::Circuit)?;
@@ -1071,7 +1068,6 @@ impl PqMintPublicKey {
             &pub_io,
             &zk_ctx,
             STAMP_ZK_PROFILE,
-            STAMP_ZK_PCS_MODE,
             &stamp.zk_proof,
         )
         .is_ok()

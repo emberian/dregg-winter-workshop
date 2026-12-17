@@ -1,5 +1,5 @@
 //! `BushelHost` upgrades gated by floor checkers that verify hiding zero-knowledge `.zolean`
-//! proofs (`ZkPcsMode::Uniform`): ZkLean proofs of `PanZk.ZkLean.UpgradeFloor.FloorStatement code`
+//! proofs (`ZKU1`): ZkLean proofs of `PanZk.ZkLean.UpgradeFloor.FloorStatement code`
 //! on `zklean_semvm.sembook` + `UpgradeFloorGate` (`R_15: reflect_upgrade`), and universal
 //! rule-hiding zkHOL proofs of the same gate's case table on `zkhol_semvm.sembook`.
 
@@ -7,7 +7,6 @@ use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
 use dsig_hypergraph::kernel_receipt::{pinned, prove_compute};
 use dsig_hypergraph::pancake_catena_weld::Val;
-use dsig_slab::zk::ZkPcsMode;
 use panzk_zkvm::agent_continuation::{AgentPendingForm, ToolCallSpec, ToolEvidence, UmemBoundary, resume_message};
 use panzk_zkvm::bushel_host::*;
 use panzk_zkvm::co_receipt::HolePredicate;
@@ -77,7 +76,6 @@ fn assert_uniform_zk(cert: &FloorCert) {
     let ZoleanProof::Zk(ref pf) = cert.proof.proof else {
         panic!("expected hiding Zk proof in FloorCert");
     };
-    assert_eq!(pf.opening.mode(), ZkPcsMode::Uniform, "floor cert must use ZkPcsMode::Uniform (ZKU1)");
     assert!(
         pf.trace_shape.region_lane_vars.iter().all(Option::is_some),
         "padded floor cert must activate every region so rule presence never leaks"
@@ -145,7 +143,6 @@ fn pending_upgrade<F: FloorChecker>(
         expiry_era: Some(expiry),
         parent: None,
         profile: FLOOR_PROFILE,
-        mode: ZkPcsMode::Uniform,
     };
     let old = form(1, 1);
     let future = form(2, 100);
@@ -383,7 +380,7 @@ fn zklean_upgrade_gate_trace_satisfies_pinned_circuit() {
 }
 
 /// The full upgrade flow on the real ZkLean gate (`zklean_semvm.sembook` + `UpgradeFloorGate` on
-/// `ZkPcsMode::Uniform`): a class registered with the floor's own code, upgraded to the new code.
+/// `ZKU1`): a class registered with the floor's own code, upgraded to the new code.
 #[test]
 fn zklean_floor_gates_bushel_upgrades() {
     let floor = ZkLeanFloor::upgrade_gate().unwrap();
@@ -481,7 +478,7 @@ fn zklean_floor_checker_refuses_a_certificate_of_another_profile() {
 }
 
 /// The full upgrade flow with universal rule-hiding zkHOL proofs (`zkhol_semvm.sembook` on
-/// `ZkPcsMode::Uniform`) of the gate's case table.
+/// `ZKU1`) of the gate's case table.
 #[test]
 fn zkhol_floor_gates_bushel_upgrades() {
     let floor = ZkHolFloor::upgrade_gate().expect("universal zkHOL gate");

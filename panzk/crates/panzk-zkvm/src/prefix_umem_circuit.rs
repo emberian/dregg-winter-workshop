@@ -31,7 +31,6 @@ use dsig_slab::blinded_port::{TURBOSHAKE12_COMMIT_WORDS, turboshake12_commit_tra
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
-use dsig_slab::zk::ZkPcsMode;
 
 use crate::bushel_host::Digest50;
 use crate::prefix_umem::{
@@ -54,7 +53,6 @@ pub const UMEM_BIND_TAG: &[u8] = b"PZK.UMEM.BIND/v1";
 const CONTEXT_TAG: &[u8] = b"panzk-zkvm/prefix-spine/v1";
 /// The default proof parameters of a `PrivLeg` frame.
 pub const PRIV_SPINE_PROFILE: BinZkProfile = BinZkProfile::Standard128;
-pub const PRIV_SPINE_PCS_MODE: ZkPcsMode = ZkPcsMode::Uniform;
 
 // Word layout of `prefixSpineSlabCircuit` (Lean `leafW`, `saltW`, `sC`, `bC`, `lvBase`, `lvlW`,
 // `sdB` and the per-side offsets).
@@ -264,11 +262,10 @@ impl PrivSpineCircuit {
         opening: &PrivSpineOpening,
         context: &[u8],
         profile: BinZkProfile,
-        mode: ZkPcsMode,
         rng: &mut XofRng,
     ) -> Result<(PrivSpineStatement, SlabCircuitProof), PrivSpineError> {
         let (w, statement) = self.witness(opening)?;
-        let proof = prove_slab_circuit(&self.circuit, &statement.pub_io(), &w, &proof_context(context), profile, mode, rng)
+        let proof = prove_slab_circuit(&self.circuit, &statement.pub_io(), &w, &proof_context(context), profile, rng)
             .map_err(PrivSpineError::Circuit)?;
         Ok((statement, proof))
     }
@@ -280,10 +277,9 @@ impl PrivSpineCircuit {
         statement: &PrivSpineStatement,
         context: &[u8],
         profile: BinZkProfile,
-        mode: ZkPcsMode,
         proof: &SlabCircuitProof,
     ) -> Result<(), PrivSpineError> {
-        verify_slab_circuit(&self.circuit, &statement.pub_io(), &proof_context(context), profile, mode, proof)
+        verify_slab_circuit(&self.circuit, &statement.pub_io(), &proof_context(context), profile, proof)
             .map_err(PrivSpineError::Circuit)
     }
 }
@@ -381,10 +377,10 @@ mod tests {
         }
         // A real zero-knowledge proof of one payout, and its refusal for another statement.
         let mut rng = XofRng::from_seed([4; 32]);
-        let proof = prove_slab_circuit(c.circuit(), &claim.public_words(&program), &w, b"outbox", PRIV_SPINE_PROFILE, PRIV_SPINE_PCS_MODE, &mut rng).unwrap();
-        verify_slab_circuit(c.circuit(), &claim.public_words(&program), b"outbox", PRIV_SPINE_PROFILE, PRIV_SPINE_PCS_MODE, &proof).unwrap();
+        let proof = prove_slab_circuit(c.circuit(), &claim.public_words(&program), &w, b"outbox", PRIV_SPINE_PROFILE, &mut rng).unwrap();
+        verify_slab_circuit(c.circuit(), &claim.public_words(&program), b"outbox", PRIV_SPINE_PROFILE, &proof).unwrap();
         let richer = SpineOutboxClaim { amount_lamports: 1_000_000, ..claim };
-        assert!(verify_slab_circuit(c.circuit(), &richer.public_words(&program), b"outbox", PRIV_SPINE_PROFILE, PRIV_SPINE_PCS_MODE, &proof).is_err());
+        assert!(verify_slab_circuit(c.circuit(), &richer.public_words(&program), b"outbox", PRIV_SPINE_PROFILE, &proof).is_err());
     }
 
     #[test]
@@ -440,20 +436,20 @@ mod tests {
         let (opening, pre, post) = step(&[false, true, true]);
         let ctx = b"bushel(9,1) epoch 4";
         let mut rng = XofRng::from_seed([0x51; 32]);
-        let (statement, proof) = c.prove(&opening, ctx, PRIV_SPINE_PROFILE, PRIV_SPINE_PCS_MODE, &mut rng).unwrap();
+        let (statement, proof) = c.prove(&opening, ctx, PRIV_SPINE_PROFILE, &mut rng).unwrap();
         assert_eq!((statement.pre_tree_root, statement.post_tree_root), (pre.root(), post.root()));
-        c.verify(&statement, ctx, PRIV_SPINE_PROFILE, PRIV_SPINE_PCS_MODE, &proof).unwrap();
+        c.verify(&statement, ctx, PRIV_SPINE_PROFILE, &proof).unwrap();
 
         let mut wrong = statement;
         wrong.pre_tree_root[3] ^= 1;
-        assert!(c.verify(&wrong, ctx, PRIV_SPINE_PROFILE, PRIV_SPINE_PCS_MODE, &proof).is_err());
+        assert!(c.verify(&wrong, ctx, PRIV_SPINE_PROFILE, &proof).is_err());
         let mut wrong = statement;
         wrong.post_tree_root = pre.root();
-        assert!(c.verify(&wrong, ctx, PRIV_SPINE_PROFILE, PRIV_SPINE_PCS_MODE, &proof).is_err());
+        assert!(c.verify(&wrong, ctx, PRIV_SPINE_PROFILE, &proof).is_err());
         let mut wrong = statement;
         wrong.binding[0] ^= 1;
-        assert!(c.verify(&wrong, ctx, PRIV_SPINE_PROFILE, PRIV_SPINE_PCS_MODE, &proof).is_err());
-        assert!(c.verify(&statement, b"another context", PRIV_SPINE_PROFILE, PRIV_SPINE_PCS_MODE, &proof).is_err());
+        assert!(c.verify(&wrong, ctx, PRIV_SPINE_PROFILE, &proof).is_err());
+        assert!(c.verify(&statement, b"another context", PRIV_SPINE_PROFILE, &proof).is_err());
 
         // A prover holding a tampered witness gets no proof at all.
         let (mut w, st) = c.witness(&opening).unwrap();
@@ -464,7 +460,6 @@ mod tests {
             &w,
             &proof_context(ctx),
             PRIV_SPINE_PROFILE,
-            PRIV_SPINE_PCS_MODE,
             &mut rng,
         );
         assert!(refused.is_err());

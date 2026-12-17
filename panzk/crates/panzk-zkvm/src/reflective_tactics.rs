@@ -377,7 +377,7 @@ impl PreparedReflectiveRun {
         Ok(exec)
     }
 
-    /// Prove in hiding `ZkPcsMode::Uniform` ZK using fresh operating-system CSPRNG entropy.
+    /// Prove in hiding `ZKU1` ZK using fresh operating-system CSPRNG entropy.
     pub fn prove_zk(
         &self,
         fuel_limit: u64,
@@ -416,7 +416,7 @@ impl PreparedReflectiveRun {
     }
 }
 
-/// Verify a standalone or bus-exporting `reflective_tactics.sembook` ZK proof (`ZkPcsMode::Uniform`).
+/// Verify a standalone or bus-exporting `reflective_tactics.sembook` ZK proof (`ZKU1`).
 pub fn verify_reflective_zk(
     stmt: &SemVmStatement,
     profile: BinZkProfile,
@@ -429,7 +429,7 @@ pub fn verify_reflective_zk(
     }
     if !matches!(proof.opening, ZkSlabOpening::Uniform(_)) {
         return Err(SemVmError::Opening(
-            "expected hiding ZkPcsMode::Uniform opening".into(),
+            "expected the uniform hiding opening".into(),
         ));
     }
     reflective_tactics_program().verify(stmt, proof, &SemHidingPolicy::new(profile))
@@ -738,7 +738,7 @@ pub struct ReflectiveLinkedZoleanBundle {
 }
 
 impl ReflectiveLinkedZoleanBundle {
-    /// Total serialized proof payload size across both hiding `ZkPcsMode::Uniform` proofs.
+    /// Total serialized proof payload size across both hiding `ZKU1` proofs.
     pub fn total_bytes(&self) -> usize {
         self.reflective_proof.to_bytes().len() + self.zolean_cert.to_bytes().len()
     }
@@ -807,7 +807,7 @@ impl ReflectiveLinkedZoleanBundle {
             ZoleanProof::Zk(pf) if matches!(pf.opening, ZkSlabOpening::Uniform(_))
         ) {
             return Err(ZoleanError::InvalidWitness(
-                "expected ZkPcsMode::Uniform opening on zolean_cert".into(),
+                "expected the uniform hiding opening on zolean_cert".into(),
             ));
         }
         self.zolean_cert.verify_with_open_imports(profile, target)
@@ -1029,7 +1029,7 @@ pub fn build_reflective_bus_zolean_linker(
 }
 
 /// Prove `∀ (x : UInt64), u64_roundtrip x` via `R_lrat_rup` (`reflective_tactics.sembook`) +
-/// `DRGLINK/BUS/v1` `.zolean` linking (`zklean_semvm.sembook`) under hiding `ZkPcsMode::Uniform`.
+/// `DRGLINK/BUS/v1` `.zolean` linking (`zklean_semvm.sembook`) under hiding `ZKU1`.
 ///
 /// When `fixed_seed_for_testing` is `None`, fresh operating-system CSPRNG entropy is used for all
 /// ZK masks/blinds and `DRGLINK/BUS/v1` salts.

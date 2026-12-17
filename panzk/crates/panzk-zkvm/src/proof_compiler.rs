@@ -17,7 +17,7 @@
 //!   Public-predicate First-Futamura specialization to `PanZk.Zkvm.SemDsl` (`upgradePolicySemBook`,
 //!   `44` `WordAnd` rows `< 50`, `0` `IntMul` rows) + one-time hiding `.zolean` meta-implication
 //!   `(FastCheckOk -> Goal)` linked via [`ZoleanCert::prove_modus_ponens_link`] over
-//!   `DRGLINK/BUS/v1` (`ZkPcsMode::Uniform`).
+//!   `DRGLINK/BUS/v1` (`ZKU1`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -1742,7 +1742,7 @@ impl UpgradePolicyPubInput {
 }
 
 /// Zero-knowledge `sem_vm` proof of the specialized First-Futamura `SemDsl` predicate
-/// `futamura_upgrade_policy.sembook` (`44` `WordAnd` rows `< 50`, `ZkPcsMode::Uniform`).
+/// `futamura_upgrade_policy.sembook` (`44` `WordAnd` rows `< 50`, `ZKU1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpecializedPolicyZkCert {
     pub book_digest: BinDigest,
@@ -1752,7 +1752,7 @@ pub struct SpecializedPolicyZkCert {
 
 impl SpecializedPolicyZkCert {
     /// Execute `futamura_upgrade_policy_program()` natively on `(pub_word, secret_batch)` (`< 50` rows)
-    /// and prove satisfaction in hiding zero-knowledge (`ZkPcsMode::Uniform`).
+    /// and prove satisfaction in hiding zero-knowledge (`ZKU1`).
     pub fn prove_raw_word_zk(
         pub_word: u64,
         secret_batch: u64,
@@ -1819,7 +1819,7 @@ pub struct LinkedFutamuraBundle {
 
 /// **One-Time `.zolean` First-Futamura Bridge** (`PanZk.ZkLean.ProofCompiler.futamura_modusPonens_zolean_bridge_sound`):
 /// 1. Proves the meta-implication `⊢ FastCheckOk(code) -> FloorStatement(code)` **once** per target
-///    code family as a reusable hiding [`ZoleanCert`] (`ZkPcsMode::Uniform`) exporting on `DRGLINK/BUS/v1`;
+///    code family as a reusable hiding [`ZoleanCert`] (`ZKU1`) exporting on `DRGLINK/BUS/v1`;
 /// 2. For arbitrarily many dynamic policy instances `(pub_i, secret_batch_i)`, runs & proves the
 ///    44-row specialized `SemDsl` circuit `futamura_upgrade_policy.sembook` at native word speed and
 ///    links it via [`ZoleanCert::prove_modus_ponens_link`] into a verified `.zolean` theorem certificate!
@@ -1840,7 +1840,7 @@ const FAST_OK_FLOOR_AX_ID: u64 = 84;
 
 impl OneTimeFutamuraBridge {
     /// Setup and prove the **one-time** reusable meta-implication `.zolean` certificates
-    /// (`⊢ FastCheckOk(code) -> FloorStatement(code)`) in hiding ZK (`ZkPcsMode::Uniform`).
+    /// (`⊢ FastCheckOk(code) -> FloorStatement(code)`) in hiding ZK (`ZKU1`).
     pub fn setup_once(profile: BinZkProfile, seed_base: u8) -> Result<Self, ZoleanError> {
         use crate::zolean::{
             UPGRADE_ACT_IDS, UPGRADE_CODE_MK_ID, UPGRADE_FLOOR_HEAD_ID,
@@ -2073,7 +2073,7 @@ impl OneTimeFutamuraBridge {
         target: BinTarget,
         seed_tag: u8,
     ) -> Result<(LinkedFutamuraBundle, SemExecution), ZoleanError> {
-        // 1. Run & prove the 44-row specialized First-Futamura `SemDsl` book (`ZkPcsMode::Uniform`)!
+        // 1. Run & prove the 44-row specialized First-Futamura `SemDsl` book (`ZKU1`)!
         //    Any invalid policy (`DEAD_CODE`, `BAD_CODE`, `max_batch == 0`, `secret_batch == 0`,
         //    `secret_batch > max_batch`) traps right here in 44 rows!
         let (specialized_zk, sem_exec) =
@@ -3375,7 +3375,7 @@ mod tests {
             [q_orig_idx as usize]
             .expr_hash;
 
-        // Baseline uncompiled execution & hiding ZK `.zolean` proof (`ZkPcsMode::Uniform`):
+        // Baseline uncompiled execution & hiding ZK `.zolean` proof (`ZKU1`):
         let t_raw_exec = Instant::now();
         let (exec_raw, goal_hash_raw) = raw_wit.execute(&env).expect("raw witness executes");
         let raw_exec_ms = t_raw_exec.elapsed().as_secs_f64() * 1000.0;
@@ -3432,7 +3432,7 @@ mod tests {
         .expect("prove 4-pass compiled witness in ZK");
         let opt_zk_ms = t_opt_zk.elapsed().as_secs_f64() * 1000.0;
 
-        // Verify cryptographic invariance: identical `book_digest`, `env_root`, `goal_expr_hash`, and `ZkPcsMode::Uniform`!
+        // Verify cryptographic invariance: identical `book_digest`, `env_root`, `goal_expr_hash`, and `ZKU1`!
         assert_eq!(cert_opt.book_digest, cert_raw.book_digest);
         assert_eq!(cert_opt.book_digest, *zklean_semvm_program().book_digest());
         assert_eq!(cert_opt.env_root, cert_raw.env_root);

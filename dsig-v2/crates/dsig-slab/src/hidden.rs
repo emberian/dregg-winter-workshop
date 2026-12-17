@@ -1236,7 +1236,7 @@ thread_local! {
 #[cfg(test)]
 pub(crate) mod harness {
     use super::*;
-    use crate::zk::{ZkPcsMode, ZkSlabProver, ZkSlabVerifier};
+    use crate::zk::{ZkSlabProver, ZkSlabVerifier};
     use dsig_binfield::BinZkProfile;
 
     /// What a refusal test changes of an honest run.
@@ -1252,11 +1252,11 @@ pub(crate) mod harness {
 
     /// Commit `table`, run `co` hiding, open, verify. An error names its step: `prove` (the
     /// prover's run or opening), `run` (the verifier's replay) or `finish` (the opening's check).
-    pub(crate) fn run<C: Coprocessor>(layout: &Layout, table: &[u64], co: &C, mode: ZkPcsMode, cheat: Cheat) -> Result<HiddenProof<C::Proof>, String>
+    pub(crate) fn run<C: Coprocessor>(layout: &Layout, table: &[u64], co: &C, cheat: Cheat) -> Result<HiddenProof<C::Proof>, String>
     where
         C::Error: core::fmt::Debug,
     {
-        run_tampered(layout, table, co, mode, cheat, &|_| ())
+        run_tampered(layout, table, co, cheat, &|_| ())
     }
 
     /// [`run`], with the coprocessor's proof changed by `tamper` between the prover and the verifier.
@@ -1264,7 +1264,6 @@ pub(crate) mod harness {
         layout: &Layout,
         table: &[u64],
         co: &C,
-        mode: ZkPcsMode,
         cheat: Cheat,
         tamper: &dyn Fn(&mut HiddenProof<C::Proof>),
     ) -> Result<HiddenProof<C::Proof>, String>
@@ -1279,7 +1278,7 @@ pub(crate) mod harness {
             let mut res = None;
             for _ in 0..MAX_GP_RETRIES {
                 let mut t = BinTranscript::new(b"hidden-run");
-                let mut sp = ZkSlabProver::commit_with_mode(layout.clone(), table, &shapes, b"stmt", profile, mode, &mut rng, &mut t)
+                let mut sp = ZkSlabProver::commit_uniform(layout.clone(), table, &shapes, b"stmt", profile, &mut rng, &mut t)
                     .map_err(|e| format!("prove: {e:?}"))?;
                 DROP_CHECK.set(cheat.prover_drops);
                 KEEP_FALSE.set(cheat.keeps_false);
@@ -1300,7 +1299,7 @@ pub(crate) mod harness {
         };
         tamper(&mut proof);
         let mut t = BinTranscript::new(b"hidden-run");
-        let mut sv = ZkSlabVerifier::new_with_mode(layout.clone(), &shapes, &opening, b"stmt", profile, mode, &mut t)
+        let mut sv = ZkSlabVerifier::new_for_opening(layout.clone(), &shapes, &opening, b"stmt", profile, &mut t)
             .map_err(|e| format!("run: {e:?}"))?;
         DROP_CHECK.set(cheat.verifier_drops);
         let ran = sv.run_hidden(co, &proof, &mut t);
@@ -1315,12 +1314,12 @@ pub(crate) mod harness {
     /// verifier's refusal is direct in every build. The Ligero prover checks its own combined
     /// query under `debug_assertions` and stops there; without them it opens and the verifier
     /// refuses. `Ok(())` when the false table was refused in the way the build allows.
-    pub(crate) fn false_checks_are_refused<C: Coprocessor>(layout: &Layout, table: &[u64], co: &C, mode: ZkPcsMode) -> Result<(), String>
+    pub(crate) fn false_checks_are_refused<C: Coprocessor>(layout: &Layout, table: &[u64], co: &C) -> Result<(), String>
     where
         C::Error: core::fmt::Debug,
     {
         let cheat = Cheat { keeps_false: true, ..Cheat::default() };
-        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(layout, table, co, mode, cheat)));
+        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(layout, table, co, cheat)));
         DROP_CHECK.set(None);
         KEEP_FALSE.set(false);
         match verdict {
@@ -1341,15 +1340,14 @@ pub(crate) mod harness {
     where
         C::Error: core::fmt::Debug,
     {
-        let mode = ZkPcsMode::Uniform;
-        let honest = run(layout, table, co, mode, Cheat::default()).map(|_| ()).unwrap_err();
-        assert_eq!(honest, "prove: Masks", "{mode:?}");
+        let honest = run(layout, table, co, Cheat::default()).map(|_| ()).unwrap_err();
+        assert_eq!(honest, "prove: Masks");
         let alone = Cheat { prover_drops: Some(check), ..Cheat::default() };
-        let refused = run(layout, table, co, mode, alone).map(|_| ()).unwrap_err();
-        assert!(refused.starts_with("finish: "), "{mode:?}: {refused}");
+        let refused = run(layout, table, co, alone).map(|_| ()).unwrap_err();
+        assert!(refused.starts_with("finish: "), "{refused}");
         let both = Cheat { prover_drops: Some(check), verifier_drops: Some(check), keeps_false: false };
-        run(layout, table, co, mode, both).map(|_| ()).unwrap_or_else(|e| panic!("{mode:?}: the false table without check {check}: {e}"));
-        false_checks_are_refused(layout, table, co, mode).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        run(layout, table, co, both).map(|_| ()).unwrap_or_else(|e| panic!("the false table without check {check}: {e}"));
+        false_checks_are_refused(layout, table, co).unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// Everything a hiding run shows before the opening, and the pads it ran under.

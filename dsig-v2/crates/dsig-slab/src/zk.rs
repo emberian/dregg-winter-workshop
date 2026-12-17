@@ -1,4 +1,4 @@
-//! Zero-knowledge hiding mode of the binary slab spine (`ZkPcsMode::Uniform`, `ZKU1`).
+//! Zero-knowledge hiding mode of the binary slab spine (`ZKU1`).
 //!
 //! Every coprocessor has ONE implementation ([`crate::hidden::Coprocessor`], run via
 //! [`ZkSlabProver::run_hidden`] / [`ZkSlabVerifier::run_hidden`]):
@@ -44,16 +44,13 @@ pub(crate) const LABEL_RUN: &[u8] = b"dsig-spine/zk/coprocessor";
 /// The label under which [`ZkSlabProver::commit_uniform`] rekeys the prover's generator.
 const LABEL_PROVER_RNG: &[u8] = b"dsig-spine/zk/prover-rng/v1";
 
-/// Polynomial commitment scheme backend for [`ZkSlabProver`] / [`ZkSlabVerifier`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ZkPcsMode {
-    /// Single coset `BinPcs` opening with `J = 16` uniform rows, per-row pad blocks, padded claim
-    /// batch, and folded bank [`WordClaim`] (`ZKU1`).
-    #[default]
-    Uniform,
-}
+/// The byte a wire format writes for the hiding opening it carries: the uniform opening (`ZKU1`,
+/// a single coset `BinPcs` opening with `J = 16` uniform rows, per-row pad blocks, padded claim
+/// batch and folded bank [`WordClaim`]), the only one. Encoders write it and decoders refuse any
+/// other byte.
+pub const UNIFORM_OPENING_WIRE_TAG: u8 = 2;
 
-/// The [`BinTarget`] enforced by [`ZkPcsMode::Uniform`] for a [`BinZkProfile`]:
+/// The [`BinTarget`] enforced by the uniform opening (`ZKU1`) for a [`BinZkProfile`]:
 /// `Everyday80` upgrades to 128-bit classical ROM (`Classical128`, 48-byte digests),
 /// `Standard128` maps to 128-bit QROM (`Qrom128`, 48-byte digests), and `Qrom148` maps to
 /// 148-bit QROM (`Qrom148`, `+20`-bit headroom for `<= 2^20`-node recursive `DagPcd` cones).
@@ -71,7 +68,7 @@ thread_local! {
     static FORCE_GP_FAILS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-/// Test-only hook: force the next `count` calls to [`ZkPcsMode::Uniform`] opening to return
+/// Test-only hook: force the next `count` calls to the uniform opening (`ZKU1`) opening to return
 /// [`ZkSlabError::GeneralPosition`] so callers' header-restart loops can be tested deterministically.
 #[cfg(any(test, feature = "test-tamper"))]
 #[doc(hidden)]
@@ -92,7 +89,7 @@ pub enum ZkSlabError<E> {
     /// verifier's claims are not the prover's.
     Masks,
     Batch,
-    /// The logical table failed padding conformance when tiled under [`ZkPcsMode::Uniform`].
+    /// The logical table failed padding conformance when tiled under the uniform opening (`ZKU1`).
     Padding(PaddingError),
     /// The [`UniformPlan`] general-position coin check failed; the prover must redraw fresh
     /// uniform words and restart cleanly from the header's commitment root.
@@ -171,20 +168,13 @@ impl ZkUniformOpening {
     }
 }
 
-/// Zero-knowledge slab opening (`ZkPcsMode::Uniform`, `ZKU1`).
+/// Zero-knowledge slab opening (`ZKU1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZkSlabOpening {
     Uniform(ZkUniformOpening),
 }
 
 impl ZkSlabOpening {
-    #[inline]
-    pub const fn mode(&self) -> ZkPcsMode {
-        match self {
-            Self::Uniform(_) => ZkPcsMode::Uniform,
-        }
-    }
-
     #[inline]
     pub fn profile(&self) -> BinZkProfile {
         match self {
@@ -363,7 +353,7 @@ pub(crate) fn encode_shapes_words(shapes: &[Vec<Vec<usize>>]) -> Vec<u64> {
     out
 }
 
-/// The statement both sides bind for [`ZkPcsMode::Uniform`]: mode tag, opening descriptor words,
+/// The statement both sides bind for the uniform opening (`ZKU1`): mode tag, opening descriptor words,
 /// uniform layout words `(uniform_rows, pad_bits, num_masks)`, full ordered coprocessor `shapes`,
 /// logical layout words, application statement, profile, and **last** the 48-byte commitment root,
 /// returning the [`BoundStatement`] handed to [`UniformPlan::open_bound`] /
@@ -524,7 +514,7 @@ impl ZkSlabProver {
         self.uniform.pcs_state.commitment().root.to_vec()
     }
 
-    /// Commit with the default [`BinZkProfile::Everyday80`] profile under [`ZkPcsMode::Uniform`].
+    /// Commit with the default [`BinZkProfile::Everyday80`] profile under the uniform opening (`ZKU1`).
     pub fn commit(
         layout: Layout,
         data: &[u64],
@@ -536,7 +526,7 @@ impl ZkSlabProver {
         Self::commit_uniform(layout, data, shapes, statement, BinZkProfile::Everyday80, rng, t)
     }
 
-    /// Commit under `profile` and [`ZkPcsMode::Uniform`].
+    /// Commit under `profile` and the uniform opening (`ZKU1`).
     pub fn commit_with_profile(
         layout: Layout,
         data: &[u64],
@@ -549,7 +539,7 @@ impl ZkSlabProver {
         Self::commit_uniform(layout, data, shapes, statement, profile, rng, t)
     }
 
-    /// Commit under the single-opening coset `BinPcs` uniform-rows backend ([`ZkPcsMode::Uniform`]).
+    /// Commit under the single-opening coset `BinPcs` uniform-rows backend (`ZKU1`).
     pub fn commit_uniform(
         layout: Layout,
         data: &[u64],
@@ -559,22 +549,6 @@ impl ZkSlabProver {
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::commit_with_mode(layout, data, shapes, statement, profile, ZkPcsMode::Uniform, rng, t)
-    }
-
-    /// Commit under `(profile, mode)` ([`ZkPcsMode::Uniform`]).
-    #[allow(clippy::too_many_arguments)]
-    pub fn commit_with_mode(
-        layout: Layout,
-        data: &[u64],
-        shapes: &[Vec<Vec<usize>>],
-        statement: &[u8],
-        profile: BinZkProfile,
-        mode: ZkPcsMode,
-        rng: &mut XofRng,
-        t: &mut BinTranscript,
-    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        let ZkPcsMode::Uniform = mode;
         Self::commit_uniform_with_params(layout, data, shapes, statement, profile, None, rng, t)
     }
 
@@ -859,7 +833,7 @@ pub struct ZkSlabVerifier {
 
 impl ZkSlabVerifier {
     /// Create a verifier enforcing the default [`BinZkProfile::Everyday80`] profile under
-    /// [`ZkPcsMode::Uniform`].
+    /// the uniform opening (`ZKU1`).
     pub fn new(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
@@ -870,7 +844,7 @@ impl ZkSlabVerifier {
         Self::new_uniform(layout, shapes, opening, statement, BinZkProfile::Everyday80, t)
     }
 
-    /// Create a verifier enforcing `profile` under [`ZkPcsMode::Uniform`].
+    /// Create a verifier enforcing `profile` under the uniform opening (`ZKU1`).
     pub fn new_with_profile(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
@@ -883,7 +857,7 @@ impl ZkSlabVerifier {
     }
 
     /// Create a verifier enforcing `profile` under the single-opening coset `BinPcs` uniform-rows
-    /// backend ([`ZkPcsMode::Uniform`]).
+    /// backend (`ZKU1`).
     pub fn new_uniform(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
@@ -968,17 +942,16 @@ impl ZkSlabVerifier {
         })
     }
 
-    /// Create a verifier enforcing `(profile, mode)` against a [`ZkSlabOpening`].
-    pub fn new_with_mode(
+    /// Create a verifier enforcing `profile` against a [`ZkSlabOpening`].
+    pub fn new_for_opening(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
         opening: &ZkSlabOpening,
         statement: &[u8],
         profile: BinZkProfile,
-        mode: ZkPcsMode,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        let (ZkPcsMode::Uniform, ZkSlabOpening::Uniform(o)) = (mode, opening);
+        let ZkSlabOpening::Uniform(o) = opening;
         Self::new_uniform(layout, shapes, o, statement, profile, t)
     }
 
@@ -1264,7 +1237,7 @@ mod tests {
 
             // Honest verification succeeds.
             let mut tv = BinTranscript::new(b"uniform-rt");
-            let mut sv = ZkSlabVerifier::new_with_mode(layout.clone(), &shapes, &unified, b"stmt", profile, ZkPcsMode::Uniform, &mut tv).unwrap();
+            let mut sv = ZkSlabVerifier::new_for_opening(layout.clone(), &shapes, &unified, b"stmt", profile, &mut tv).unwrap();
             sv.run_hidden(&co, &wp, &mut tv).unwrap();
             sv.run_hidden(&wiring, &wrp, &mut tv).unwrap();
             sv.finish_slab(&unified, &mut tv).unwrap();
@@ -1272,7 +1245,7 @@ mod tests {
             // Profile mismatch refused before opening.
             let other_profile = if profile == BinZkProfile::Everyday80 { BinZkProfile::Standard128 } else { BinZkProfile::Everyday80 };
             assert_eq!(
-                ZkSlabVerifier::new_with_mode(layout.clone(), &shapes, &unified, b"stmt", other_profile, ZkPcsMode::Uniform, &mut BinTranscript::new(b"uniform-rt")).err(),
+                ZkSlabVerifier::new_for_opening(layout.clone(), &shapes, &unified, b"stmt", other_profile, &mut BinTranscript::new(b"uniform-rt")).err(),
                 Some(ZkSlabError::ProfileMismatch)
             );
 
@@ -1310,7 +1283,7 @@ mod tests {
             assert!(sv.finish_uniform(&opening, &mut tv).is_err());
         }
 
-        // Refusal teeth + check-off control on a false witness table under `ZkPcsMode::Uniform`.
+        // Refusal teeth + check-off control on a false witness table under the uniform opening.
         let mut false_data = data.clone();
         false_data[layout.word_range(wseg).start + 2] ^= 1;
         let run_false = |p_drop: Option<usize>, v_drop: Option<usize>, keep_false: bool| -> Result<(), String> {

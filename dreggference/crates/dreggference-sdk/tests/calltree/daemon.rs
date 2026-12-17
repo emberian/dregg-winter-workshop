@@ -1,7 +1,7 @@
 //! Exercise AgentContinuation.resume_no_action_moves_nothing through the
 //! ordinary Spined RPC. A valid refund proposal can fill an observation
 //! hole. The resumed owner has not requested a debit or sent a refund.
-use super::{calltree_spec, key, producer, roles::Roles, AGENT, ERA, MODE, PROFILE};
+use super::{calltree_spec, key, producer, roles::Roles, AGENT, ERA, PROFILE};
 use dreggference_sdk::dreggfi_router::draw_os_bytes;
 use dreggference_wire::receipt::sha256;
 use dsig_calltree::TranscriptSigner;
@@ -241,7 +241,6 @@ fn complete_notice(settled: Option<(String, u64)>) {
         expiry_era: Some(ERA),
         parent: None,
         profile: PROFILE,
-        mode: MODE,
     };
     let hole = form.digest();
     let bushel = form.bushel_id;

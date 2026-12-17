@@ -28,7 +28,6 @@ use dsig_slab::blinded_port::{digest50_pub_words, salt_words, turboshake12_commi
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
-use dsig_slab::zk::ZkPcsMode;
 
 /// 16-byte word-aligned ASCII prefix for the 50-byte `TurboShake12` upgrade VK commitment.
 pub const UPGRADE_COMMIT_DOMAIN_TAG: &[u8] = b"SYM_BISIM_UPG_V1";
@@ -160,7 +159,6 @@ pub struct SymbolicUpgradeFloorSpec {
     /// `(new_limit, init_hot, init_cold, exit_live, salt_256)`.
     pub upgrade_commit: [u8; UPGRADE_COMMIT_BYTES],
     pub profile: BinZkProfile,
-    pub mode: ZkPcsMode,
 }
 
 /// One private transition / coupling witness row of the upgraded split vault.
@@ -548,7 +546,7 @@ fn prove_with_circuit(
     }
     let trace = turboshake12_commit_trace(&preimage, UPGRADE_COMMIT_DOMAIN_BYTE).expect("an 80-byte preimage is one block");
     let witness = [gate_words, &salt_words(&wit.salt_256), &trace].concat();
-    prove_slab_circuit(gate, &gate_pub_io(spec), &witness, &gate_context(spec), spec.profile, spec.mode, rng)
+    prove_slab_circuit(gate, &gate_pub_io(spec), &witness, &gate_context(spec), spec.profile, rng)
         .map_err(SymbolicUpgradeError::Circuit)
 }
 
@@ -572,7 +570,7 @@ pub fn verify_symbolic_upgrade_gate(
     proof: &SymbolicUpgradeGateProof,
 ) -> Result<(), SymbolicUpgradeError> {
     let gate = load_upgrade_gate(spec.num_rows, spec.chain_rows)?;
-    verify_slab_circuit(&gate, &gate_pub_io(spec), &gate_context(spec), spec.profile, spec.mode, proof)
+    verify_slab_circuit(&gate, &gate_pub_io(spec), &gate_context(spec), spec.profile, proof)
         .map_err(SymbolicUpgradeError::Circuit)
 }
 
@@ -596,7 +594,7 @@ mod tests {
     ) {
         let relaxed = LoadedSlabCircuit::from_slbc_bytes(fixture).expect("relaxed fixture loads");
         let forged = prove_with_circuit(spec, &relaxed, wit, words, rng).expect("prover succeeds under the relaxed circuit");
-        verify_slab_circuit(&relaxed, &gate_pub_io(spec), &gate_context(spec), spec.profile, spec.mode, &forged)
+        verify_slab_circuit(&relaxed, &gate_pub_io(spec), &gate_context(spec), spec.profile, &forged)
             .expect("and the proof verifies against the relaxed circuit");
         assert!(verify_symbolic_upgrade_gate(spec, &forged).is_err(), "the real verifier rejects it");
         let real = load_upgrade_gate(spec.num_rows, spec.chain_rows).unwrap();
@@ -654,9 +652,9 @@ mod tests {
         )
         .expect("honest split-vault upgrade satisfies floor and ready-exit liveness");
 
-        for (profile, mode) in [
-            (BinZkProfile::Everyday80, ZkPcsMode::Uniform),
-            (BinZkProfile::Standard128, ZkPcsMode::Uniform),
+        for profile in [
+            BinZkProfile::Everyday80,
+            BinZkProfile::Standard128,
         ] {
             let spec = SymbolicUpgradeFloorSpec {
                 floor_limit,
@@ -665,7 +663,6 @@ mod tests {
                 chain_rows: true,
                 upgrade_commit,
                 profile,
-                mode,
             };
             let mut rng = XofRng::from_seed([0x44 ^ profile.id(); 32]);
             let proof = prove_symbolic_upgrade_gate(&spec, &wit, &mut rng)
@@ -702,7 +699,6 @@ mod tests {
             chain_rows: true,
             upgrade_commit,
             profile: BinZkProfile::Everyday80,
-            mode: ZkPcsMode::Uniform,
         };
 
         // 1. Honest witness simulator refuses `new_limit = floor_limit + 1`.
@@ -766,7 +762,6 @@ mod tests {
             chain_rows: true,
             upgrade_commit,
             profile: BinZkProfile::Everyday80,
-            mode: ZkPcsMode::Uniform,
         };
 
         // 1. Honest simulator refuses `u64` wraparound deposit `(u64::MAX - 10) + 20`.
@@ -831,7 +826,6 @@ mod tests {
             chain_rows: true,
             upgrade_commit: dead_commit,
             profile: BinZkProfile::Everyday80,
-            mode: ZkPcsMode::Uniform,
         };
         let dead_wit = SymbolicUpgradeWitness {
             new_limit,

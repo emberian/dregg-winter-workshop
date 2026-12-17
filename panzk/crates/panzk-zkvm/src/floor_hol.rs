@@ -1,6 +1,6 @@
 //! The bushel upgrade gate of `PanZk.ZkLean.UpgradeFloor`, stated in HOL with no axioms, and its
 //! primitive-rule derivation, proved through the universal rule-hiding `ZkHolSemVm` verifier
-//! ([`crate::zolean`], `zkhol_semvm.sembook`) under `ZkPcsMode::Uniform`.
+//! ([`crate::zolean`], `zkhol_semvm.sembook`) under `ZKU1`.
 //!
 //! **What HOL without axioms can state.** Its theorems are equations true under every
 //! interpretation of the constants. There is no `∃` (it is defined from `ε`), no `∨`, no
@@ -57,7 +57,7 @@ impl HolGateStatement {
     }
 
     /// Prove that step `target` of `d` derives this statement in rule-hiding zero knowledge on
-    /// `zkhol_semvm.sembook` (`ZkPcsMode::Uniform`).
+    /// `zkhol_semvm.sembook` (`ZKU1`).
     pub fn prove(
         &self,
         d: &Dag,
@@ -327,7 +327,6 @@ pub fn upgrade_gate_dag(step: GateStep) -> Result<(Dag, u32), String> {
 mod tests {
     use super::*;
     use crate::zkhol::{check_dag, sample_dag};
-    use dsig_slab::zk::ZkPcsMode;
 
     #[test]
     fn floor_hol_gate_derives_and_the_regression_does_not() {
@@ -348,8 +347,7 @@ mod tests {
         let cert = gate
             .prove(&d, target, BinZkProfile::Standard128, [0x42; 32])
             .expect("prove HOL upgrade gate on zkhol_semvm.sembook");
-        let ZoleanProof::Zk(ref pf) = cert.proof else { panic!("expected hiding Zk proof") };
-        assert_eq!(pf.opening.mode(), ZkPcsMode::Uniform);
+        assert!(matches!(cert.proof, ZoleanProof::Zk(_)), "expected hiding Zk proof");
         let wire = cert.to_bytes();
         println!("floor hol universal zkhol_semvm cert (Standard128 Uniform): {} B", wire.len());
         let dec = ZoleanCert::from_bytes(&wire).expect("decode .zolean HOL cert");

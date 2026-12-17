@@ -33,7 +33,6 @@ use dsig_field::keccak::{digest50_framed as digest50, sha3_256};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::{hmac_sha256, sha256};
 use dsig_slab::blinded_port::sample_port_salt;
-use dsig_slab::zk::ZkPcsMode;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_passkey::prf_custody::NoteDiscoveryEnvelope;
 use panzk_zktls::aead::chacha20_poly1305_encrypt;
@@ -492,7 +491,6 @@ fn build_notary_committee(height: u8) -> (PqTlsnCommittee, Vec<JortsEv80SigningK
 #[test]
 fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
     let profile = BinZkProfile::Everyday80;
-    let mode = ZkPcsMode::Uniform;
 
     // 1. Setup post-quantum `(2, 3)` notary committee, Maker & Taker wallets, DRGPOOL5 shielded
     //    USDC pool, BushelHost, and 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) blind ingress!
@@ -611,7 +609,6 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
         Some(10),
         sem_bus_pin.clone(),
         profile,
-        mode,
         draw_os_bytes::<32>().unwrap(),
     )
     .expect("Maker creates CoReceipt gated by SemBusPredicateKind::PqTlsnFact");
@@ -945,7 +942,6 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
 #[test]
 fn pqtlsn_fiat_negative_refuters_wrong_recipient_underpaid_forged_notary_downgrade_and_replay() {
     let profile = BinZkProfile::Everyday80;
-    let mode = ZkPcsMode::Uniform;
 
     let (committee, signers, scheme) = build_notary_committee(4);
     let leaf_spki_hash = sha256(&test_server::leaf_der());
@@ -1133,7 +1129,7 @@ fn pqtlsn_fiat_negative_refuters_wrong_recipient_underpaid_forged_notary_downgra
         },
     };
     assert!(
-        forged_discharge.verify(&pin, 100, profile, mode).is_err(),
+        forged_discharge.verify(&pin, 100, profile).is_err(),
         "forged notary key on SemBusPredicateDischarge MUST be rejected"
     );
 

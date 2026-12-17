@@ -67,9 +67,7 @@ fn put_params(out: &mut Vec<u8>, params: &SpineParams) {
     put_u64(out, params.nft_depth as u64);
     put_u32(out, params.tct_log2_capacity);
     out.push(params.zk_profile.id());
-    out.push(match params.zk_pcs_mode {
-        ZkPcsMode::Uniform => 2,
-    });
+    out.push(dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG);
 }
 
 fn get_params(d: &mut Dec<'_>) -> Result<SpineParams, SpinedError> {
@@ -89,11 +87,10 @@ fn get_params(d: &mut Dec<'_>) -> Result<SpineParams, SpinedError> {
         tct_log2_capacity: d.u32()?,
         zk_profile: BinZkProfile::from_id(d.u8()?)
             .ok_or(SpinedError::Malformed("spine snapshot profile"))?,
-        zk_pcs_mode: match d.u8()? {
-            2 => ZkPcsMode::Uniform,
-            _ => return Err(SpinedError::Malformed("spine snapshot PCS mode")),
-        },
     };
+    if d.u8()? != dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG {
+        return Err(SpinedError::Malformed("spine snapshot PCS mode"));
+    }
     params
         .validate()
         .map_err(|_| SpinedError::Malformed("invalid spine snapshot parameters"))?;
