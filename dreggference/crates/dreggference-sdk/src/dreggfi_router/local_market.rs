@@ -19,6 +19,9 @@ use std::{
 mod retained;
 #[path = "ordered_funding.rs"]
 mod ordered_funding;
+#[cfg(test)]
+#[path = "retained_tests.rs"]
+mod retained_tests;
 pub use ordered_funding::FundingAward;
 pub use retained::{
     circulation_binding, circulation_digest, private_payment_binding, reserved_exit_digest,

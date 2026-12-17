@@ -16,15 +16,13 @@ the separate later redemption.
 
 ## What ran
 
-Run `DSIG_THREADS=2 scripts/check-pool5-claim-only` at the repository
-root. The [runner](../../scripts/check-pool5-claim-only) needs rustc
-compatible with the warm native `dreggference_wire` rlib with alloc,
-`ml_dsa` and their dependencies under `target/debug/deps`. Set
-`DREGG_CLAIM_DEPS` for another warm dependency directory. It runs a
-single temporary Rust executable without a workspace rebuild.
+```sh
+cargo test --locked -j4 -p dreggference-sdk --lib retained_tests
+```
 
-The [differential](../../dreggference/scripts/pool5_claim_only.rs) checks
-four synthetic leases, each reserving eight quote units at two per tick.
+The [tests](../../dreggference/crates/dreggference-sdk/src/dreggfi_router/retained_tests.rs)
+`retained_claim_*` check four synthetic leases, each reserving eight
+quote units at two per tick.
 Real tick issuance and verification precede the [D12 witness](../../dreggference/crates/dreggference-wire/src/pool5_payword.rs)
 construction. The witness checks authorization, path, tick preimage and
 amounts. Each claim trace has 12,814 words. The buyer's competing refund
@@ -54,19 +52,19 @@ Changed bindings, wrong signatures, stale predecessors and repeat
 submissions fail. Marker pressure and malformed ledger extensions are
 also tested, including malformed states with recomputed checksums.
 
-**Execution boundary.** The runner projects the relevant [router](../../dreggference/crates/dreggference-sdk/src/dreggfi_router.rs)
-methods into a small executable including the state mutation after
-`settle_payword` verification. It imports the current retained, ledger,
-envelope and ordered market code. The adapter supplies local error
-types and temporary-file entropy, and uses hex snapshot filenames.
-Framed ciphertexts are synthetic. The immediate-withdrawal comparator
-uses synthetic spend fields. This check reaches witness generation,
-signature checks and ordered state changes. It does not run the
-application RPC, ZK proof generation or verification, decryption, reserve
-backing or SBF dispatch. The separate [supplier experiment](pool5-supplier.md)
-covers wallet proofs and openings. [Community capital](../../community_press/check-capital)
-also reruns the SDK effect comparison, using its own unreserved ledger
-model and replacement schedule.
+**Execution boundary.** The tests are unit tests of the SDK crate. The
+ledger effect is `apply_verified_payword`, the state change
+[`settle_payword`](../../dreggference/crates/dreggference-sdk/src/dreggfi_router.rs)
+applies once the proof and bindings are checked. Framed ciphertexts are
+synthetic. The immediate-withdrawal comparator uses synthetic spend
+fields. The tests reach witness generation, signature checks and ordered
+state changes. They do not run the application RPC, ZK proof generation
+or verification, decryption, reserve backing or SBF dispatch. The
+separate [supplier experiment](pool5-supplier.md) covers wallet proofs
+and openings. The `replacement_capital_*` tests in the same module fund a
+supplier from two retained claims and a replacement lease from its
+change, waiting for a refund, at once, or with the buyer's timeout
+winning, and conserve 250 units at every snapshot.
 
 ## Authorization and recovery
 
@@ -81,7 +79,7 @@ model and replacement schedule.
    `DREGGFI/RETAIN-EFFECT/v1`. It binds the exact predecessor, funded
    position, channel burn, reservation, asset, reserved and earned
    amounts, tick count, ordered outputs, resulting root and memo hash.
-   Keep the [signed decision](compute-retention.md) before submission.
+   Keep the signed decision before submission.
 3. Verify the expensive proof outside the writer lock and reacquire
    the same head. `LocalMarket::commit_retained` compares the complete
    candidate against deterministic replay on the locked predecessor,
@@ -132,38 +130,3 @@ transfer of the ticket, gas budget or inclusion guarantee is assumed.
 A [Solana sponsor](solana-payword-rpc.md) still needs an independent
 fee journal, authorization and publication path.
 
-## Private compute observer
-
-The [observer](../../scripts/compute_service/observer.py) now reads both
-checkpoint formats. Use `request(job, "retain")` for a signed observation
-of a retained collection. A separate challenge and receipt tag prevent
-the existing immediate-payout check from accepting that observation as
-a cash withdrawal. The terminal is the **first** accepted channel spend.
-The `retained` result describes that historical decision. It does not
-state that the operator still holds a ticket or an unspent note.
-
-For collection the observer checks one channel burn, no reserve change,
-the exact output and frame shapes for the requested tick, refund offsets
-and a new capacity ticket. It checks canonical ticket ordering, both
-capacity bounds and continuity of every earlier ticket. A redemption
-removes one ticket and requires three leaves, two burns, no additional
-delivery or refund and one positive quote debit. The operator and host
-remain responsible for the signed effect, proof and private amounts.
-Observation of a ticket commitment cannot by itself establish who
-signed it or link a later debit to a particular private input.
-
-```sh
-python3 -B -m unittest scripts.compute_service.test_observer.Observer scripts.compute_service.test_runtime.OperatorDecisions
-DSIG_THREADS=2 scripts/check-pool5-claim-only --observer
-```
-
-The [tests](../../scripts/compute_service/test_observer.py) exercise
-synthetic grants and signed cold-process recovery after a lost reply
-and subsequent redemption. The second command separately checks all 21
-actual SDK checkpoints across five local histories, including concurrent
-tickets and reverse-order exits. It checks the checkpoint and ticket
-transitions. Those SDK deposits do not supply compute grants. To replay
-a completed two-worker retained order, set `DREGG_OBSERVER_FIXTURE` to
-its private directory and `DREGG_OBSERVER_MODE=retain` for the optional
-`RealOrder` test. This change does not select a retained payout endpoint
-for the long-running compute daemon.
