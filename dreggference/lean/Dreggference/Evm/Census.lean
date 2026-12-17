@@ -234,7 +234,7 @@ def stretchEnv (fr : FrameRec) (start : Nat) (r : Frame.Running) : Env :=
 def resKey : Res → String
   | .finished out s => s!"finished {out.length} {(Bytes.keccak out).toNat} gas {s.machine.gasLeft}"
   | .reverted out s => s!"reverted {out.length} {(Bytes.keccak out).toNat} gas {s.machine.gasLeft}"
-  | .halted => "halted"
+  | .halted .. => "halted"
   | .fault => "fault"
   | .off => "off"
 
@@ -296,6 +296,73 @@ def stretches (cfg : Cfg) (c : Code) (fr : FrameRec) : IO (Array Stretch) := do
       if verbose then IO.eprintln s!"stops at {j} {stopText st}, {(← IO.monoMsNow) - t0} ms"
       start := j + 1
   return out
+
+/-! ## Path templates -/
+
+mutual
+/-- A hash of an expression; with `erase`, every literal hashes alike. -/
+def exprKey (erase : Bool) : Sym.Expr → UInt64
+  | .lit n => if erase then 11 else mixHash 11 (hash n)
+  | .arg o => mixHash 12 (hash o)
+  | .env e => mixHash 13 (hash e.ctorIdx)
+  | .obs i => mixHash 14 (hash i)
+  | .op1 o a => mixHash (mixHash 15 (hash o.ctorIdx)) (exprKey erase a)
+  | .op2 o a b => mixHash (mixHash (mixHash 16 (hash o.ctorIdx)) (exprKey erase a)) (exprKey erase b)
+  | .op3 o a b c =>
+    mixHash (mixHash (mixHash (mixHash 17 (hash o.ctorIdx)) (exprKey erase a)) (exprKey erase b))
+      (exprKey erase c)
+  | .keccak ws => mixHash 18 (dataKey erase ws)
+  | .load h k => mixHash (mixHash 19 (storeKey erase h)) (exprKey erase k)
+  | .word d => mixHash 20 (dataKey erase d)
+  | .rdsize j => mixHash 21 (hash j)
+/-- A hash of a byte string; with `erase`, literal bytes hash by their number. -/
+def dataKey (erase : Bool) : Sym.Data → UInt64
+  | .nil => 31
+  | .cons w ws => mixHash (mixHash 32 (exprKey erase w)) (dataKey erase ws)
+  | .part e s l ws => mixHash (mixHash (mixHash 33 (exprKey erase e)) (hash (s, l))) (dataKey erase ws)
+  | .cd o l ws => mixHash (mixHash 34 (hash (o, l))) (dataKey erase ws)
+  | .lit bs ws => mixHash (mixHash 35 (if erase then hash bs.length else hash bs)) (dataKey erase ws)
+  | .rd j o l ws => mixHash (mixHash 36 (hash (j, o, l))) (dataKey erase ws)
+  | .zeros l ws => mixHash (mixHash 37 (hash l)) (dataKey erase ws)
+/-- A hash of a store. -/
+def storeKey (erase : Bool) : Sym.Store → UInt64
+  | .init => 41
+  | .write h k v => mixHash (mixHash (mixHash 42 (storeKey erase h)) (exprKey erase k)) (exprKey erase v)
+end
+
+/-- A hash of a tree, from `acc`. With `erase` (the tree's shape), every literal and every gas
+charge hashes alike: the words a trace guards to literals (offsets, lengths, jump targets,
+exponent sizes) and what they cost are data, while the nodes, the branch conditions and their
+sides, the expressions' operations and the byte strings' layout are kept. -/
+def treeKey (erase : Bool) (acc : UInt64) : Tree → UInt64
+  | .charge n k => treeKey erase (mixHash (mixHash acc 51) (if erase then 0 else hash n)) k
+  | .sload key k => treeKey erase (mixHash (mixHash acc 52) (exprKey erase key)) k
+  | .sstore key v k =>
+    treeKey erase (mixHash (mixHash (mixHash acc 53) (exprKey erase key)) (exprKey erase v)) k
+  | .log ts d k =>
+    treeKey erase (ts.foldl (fun a t => mixHash a (exprKey erase t)) (mixHash (mixHash acc 54) (dataKey erase d))) k
+  | .branch c nz z => treeKey erase (treeKey erase (mixHash (mixHash acc 55) (exprKey erase c)) nz) z
+  | .guard c d k => treeKey erase (mixHash (mixHash (mixHash acc 56) (exprKey erase c)) (hash d)) k
+  | .eff op args out k =>
+    treeKey erase (args.foldl (fun a e => mixHash a (exprKey erase e))
+      (mixHash (mixHash (mixHash acc 57) (hash (opName (.next (.plain op))))) (hash out))) k
+  | .call op args msize input i n k =>
+    treeKey erase (args.foldl (fun a e => mixHash a (exprKey erase e))
+      (mixHash (mixHash (mixHash (mixHash acc 58) (hash (opName (.next (.message op)))))
+        (dataKey erase input)) (hash (if erase then (i, 0, 0) else (i, msize, n))))) k
+  | .ret d l => mixHash (mixHash (mixHash acc 59) (dataKey erase d)) (hash l)
+  | .revert d l => mixHash (mixHash (mixHash acc 60) (dataKey erase d)) (hash l)
+  | .stop => mixHash acc 61
+  | .invalid => mixHash acc 62
+
+/-- A frame that lifts whole, for the templates: its code's hash, its selector, its tree's hash
+and its shape's hash, and the gas its instructions spent. -/
+structure Whole where
+  code : Nat
+  selector : Nat
+  exact : UInt64
+  shape : UInt64
+  gas : Nat
 
 /-! ## Tables -/
 
@@ -361,6 +428,7 @@ structure Totals where
   sizes : Std.HashMap (Address × Nat) (Array Nat) := {}
   tables : Std.HashMap Nat Code := {}
   txs : Array TxCensus := #[]
+  wholes : Array Whole := #[]
 
 /-- Lift every frame of one transaction and add it to the totals. -/
 def censusTx (cfg : Cfg) (receipts : Array RecReceipt) (tot : Totals) (t : TxRun) (acc : Acc) :
@@ -416,6 +484,9 @@ def censusTx (cfg : Cfg) (receipts : Array RecReceipt) (tot : Totals) (t : TxRun
       tc := { tc with wholeFrames := tc.wholeFrames + 1, wholeGas := tc.wholeGas + frameGas }
       if let some s0 := fr.runs[0]? then
         wholes := wholes.insert fr.frame (t, stretchEnv fr 0 s0)
+      let sel := if fr.ctx.calldata.length ≥ 4 then Bytes.toNat (fr.ctx.calldata.take 4) else 0
+      let w : Whole := ⟨h, sel, treeKey false 7 t, treeKey true 7 t, frameGas⟩
+      tot := { tot with wholes := tot.wholes.push w }
     tc := { tc with execGas := tc.execGas + frameGas, liftedGas := tc.liftedGas + lifted }
     let sel := if fr.ctx.calldata.length ≥ 4 then Bytes.toNat (fr.ctx.calldata.take 4) else 0
     let row := (tot.codes[h]?).getD { address := fr.codeAddress, initcode := fr.message.kind == .create }
@@ -609,13 +680,48 @@ def run (dir contracts : System.FilePath) : IO UInt32 := do
     IO.println s!"{v.gas}\t{v.frames}\t{v.txs}\t{v.first}\t{v.firstGas}\t{k}"
   -- Code.
   let codes := tot.codes.toArray.qsort fun a b => a.2.gas > b.2.gas
-  IO.println s!"\n== code by the gas its frames spent ({codes.size} codes): gas | lifted | frames | \
-    address | name | top selectors =="
+  IO.println s!"\n== code by the gas its frames spent ({codes.size} codes): gas | lifted gas | \
+    lifted | frames | code hash | address | name | top selectors =="
   for (h, row) in codes.extract 0 40 do
     let sels := (row.selectors.toArray.qsort fun a b => a.2 > b.2).extract 0 3
     let selText := sels.toList.map fun (s, c) => s!"{hexOf s 8}×{c}"
-    IO.println s!"{row.gas}\t{pct row.lifted row.gas}\t{row.frames}\t{addrHex row.address}\t\
+    IO.println s!"{row.gas}\t{row.lifted}\t{pct row.lifted row.gas}\t{row.frames}\t\
+      {(hexOf h 64).take 14}\t{addrHex row.address}\t\
       {(names[h]?).getD (if row.initcode then "(initcode)" else "-")}\t{selText}"
+  let liftedAll := sumBy codes (·.2.lifted)
+  IO.println s!"all {codes.size} codes: {liftedAll} of {sumBy codes (·.2.gas)} gas lifted"
+  -- Path templates.
+  let ws := tot.wholes
+  let wgas := sumBy ws (·.gas)
+  IO.println s!"\n== path templates: the {ws.size} frames that lift whole ({wgas} gas), keyed by \
+    (code hash, selector, tree) =="
+  let group (f : Whole → UInt64) : Array ((Nat × Nat × UInt64) × Nat × Nat) :=
+    let m : Std.HashMap (Nat × Nat × UInt64) (Nat × Nat) := ws.foldl (fun m w =>
+      let k := (w.code, w.selector, f w)
+      let (c, g) := m.getD k (0, 0)
+      m.insert k (c + 1, g + w.gas)) {}
+    m.toArray.qsort fun a b => a.2.2 > b.2.2
+  for (name, f) in [("trees", fun (w : Whole) => w.exact), ("shapes (literal words and charges erased)",
+      fun (w : Whole) => w.shape)] do
+    let gs := group f
+    let reused := gs.filter (·.2.1 ≥ 2)
+    let mut need : List Nat := []
+    for q in [50, 90, 99, 100] do
+      let mut acc := 0
+      let mut k := 0
+      for (_, _, g) in gs do
+        if acc * 100 ≥ wgas * q then break
+        acc := acc + g
+        k := k + 1
+      need := need ++ [k]
+    IO.println s!"{name}: {gs.size} distinct; {reused.size} seen in two or more frames, covering \
+      {sumBy reused (·.2.2)} gas ({pct (sumBy reused (·.2.2)) wgas}) in {sumBy reused (·.2.1)} frames; \
+      the largest by gas cover 50%, 90%, 99% and 100% of the gas with {need} of them"
+  IO.println "the largest shapes by gas: gas | frames | address | name | selector"
+  for ((h, sel, _), c, g) in (group (·.shape)).extract 0 20 do
+    let row := tot.codes[h]?
+    IO.println s!"{g}\t{c}\t{(row.map (addrHex ·.address)).getD "?"}\t\
+      {(names[h]?).getD "-"}\t{hexOf sel 8}"
   -- Precompiles and creations.
   IO.println "\n== precompile calls: address | name | calls | gas =="
   for (a, (c, g)) in tot.precompiles.toArray.qsort (fun a b => a.1 < b.1) do
