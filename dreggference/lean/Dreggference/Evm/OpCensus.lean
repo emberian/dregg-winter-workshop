@@ -140,6 +140,41 @@ def notes (s : TxShape) : List String :=
   (if s.blob then ["blob"] else []) ++ (if s.sameST then ["target = sender"] else []) ++
   (if s.coinbaseST then ["coinbase = sender or target"] else [])
 
+/-- A set-code transaction's authorizations as Jaune's `authorizationStep` reads them, in order:
+whether each applies or why it is skipped, its authority's words before, and whether the account
+is in the state's map (the authorization refund reads that). -/
+def authDetail (block : BlockContext) (st : State) (tx : Jaune.Transaction) : List String := Id.run do
+  let mut w := st
+  let mut out : List String := []
+  for auth in tx.authorizationList do
+    if auth.chainId != block.chainId.toU256 && auth.chainId != 0 then
+      out := out ++ ["  auth: skip (chain id)"]
+    else if auth.nonce = UInt64.max then
+      out := out ++ ["  auth: skip (nonce max)"]
+    else match recoverAuthority auth with
+      | .error _ => out := out ++ ["  auth: skip or fault (recovery)"]
+      | .ok a =>
+        let acc := w.get a
+        let codeKind := if acc.code.isEmpty then "no code" else if decide (isValidDelegation acc.code) then "designator"
+          else "other code"
+        let words := s!"authority 0x{a.toHex} nonce {acc.nonce.toNat} balance {acc.balance.toNat} {codeKind}, in map {(w[a]?).isSome}"
+        if !(acc.code.isEmpty || decide (isValidDelegation acc.code)) then
+          out := out ++ [s!"  auth: skip (code) {words}"]
+        else if acc.nonce != auth.nonce then
+          out := out ++ [s!"  auth: skip (nonce) {words}"]
+        else
+          out := out ++ [s!"  auth: applies, to 0x{auth.address.toHex}, {words}"]
+          let code := if auth.address = 0 then .empty else (eoaDelegationMarker ++ auth.address.toBytes).toByteArray
+          w := (w.setCode a code).incrementNonce a
+  let t := tx.type.to?
+  let snd := (recoverSender block.chainId tx).toOption
+  out := out ++ [s!"  sender {snd.map (·.toHex)}, target {t.map (·.toHex)}, target code after: " ++
+    (match t with
+     | some x => if (w.getCode x).isEmpty then "none" else if decide (isValidDelegation (w.getCode x)) then "designator"
+       else "code"
+     | none => "-")]
+  return out
+
 def run (dir : System.FilePath) : IO UInt32 := do
   let r ← load dir
   let state ← liftE "pre-state" (preState r)
@@ -168,6 +203,8 @@ def run (dir : System.FilePath) : IO UInt32 := do
           let k := form ++ " with " ++ n
           noteT := noteT.insert k ((noteT.getD k 0) + 1)
       IO.println s!"{opName op} ({txKind tx}): {row}"
+      if s.auth then
+        for l in authDetail block p.state tx do IO.println l
       let (cert, _) := (FastRun.runTransaction (m := StateM Unit) (fun _ => pure ()) (fun _ => pure ())
         block p.state p.toBlockOutput tx i s!"tx{i}").run ()
       match cert.value with
