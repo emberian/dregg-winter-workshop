@@ -3,14 +3,16 @@
 16 December 2026 · hbox · pinned Ternary-Bonsai-2-2B-PTQ1_0.gguf
 · Vulkan RX 6750 XT, CPU scan · R1 Everyday80 · local D12 Pool5
 
-With the workshop binaries configured, submit one order.
+With matching workshop binaries configured, submit one order. The
+[native R1 path](native-r1.md) now runs the Bushel and D12 checks for
+ordinary noncompact managed orders. Invoke the Rust command directly.
 
 ```sh
-scripts/buy-confidential buy-local "$PWD/order-001"
+"$MARKET_NODE" buy-encrypted "$PWD/order-001"
 ```
 
-The launcher invokes [market-node buy-encrypted](../../dreggference/crates/dreggference-node/src/market/encrypted.rs)
-once. The node runs the initial purchase, settles its verified work,
+The [node](../../dreggference/crates/dreggference-node/src/market/encrypted.rs)
+runs the initial purchase, settles its verified work,
 selects a successor if necessary, settles the remaining work and verifies
 the result. The private directory identifies the order. To retry after
 an interruption, use the **same directory**. A new directory starts
