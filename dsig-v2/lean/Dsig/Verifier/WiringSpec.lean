@@ -34,10 +34,14 @@ The theorems:
   expanded list's weight `W_r = wiringWeight W.constraints r`, so (`weightAt_eq_mle`) the block sums
   are the multilinear extension of the weight table at `ρ`.
 * `target_eq`: `W.target r = wiringTarget W.constraints r`.
-* `sum_ne_target_count`: if the lists fail on a table, the drawn `r` at which
+* `sum_eq_target_count`: if the lists fail on a table, the drawn `r` at which
   `Σ_x W_r(x) m(x)` equals the target the verifier computes are at most `μ / |S|` of `S^μ`
   (`wiring_zero_test` and `wiring_rearrangement` at the expanded list, every hypothesis
-  discharged).
+  discharged from `W.ok`). The per-block step (`wiring_blocks_sound`) needs the layout's cover
+  and the fact that `W_r` vanishes off the touched blocks; neither is stated here yet.
+
+`W.ok` is decidable, so a verifier can check it; the Rust checks it in `validate_bounds` and
+`place_compact_blocks` (which also refuse a recipe-bound legacy key, not modelled here).
 
 Where this and the Rust differ in form: the Rust evaluates word kinds as
 `eq(r_<6, ρ_<6) · Σ_k e_k eq(ρ_≥6, word)`, subword runs through `eval_bit_run_dp`, strided sides
@@ -1218,6 +1222,302 @@ theorem target_eq (h2 : Char2 F) (W : Wiring) (hok : W.ok) (r : List F)
   exact sumIdx_congr _ _ _ fun k u _ => by rw [run_ctgt]
 
 end Main
+
+/-! ## What the lists say, and what the expanded constraints say -/
+
+section Holds
+
+variable {F : Type} [LawfulCommRing F]
+
+/-- What a run says of a table of bits at its bit `b`. -/
+def Run.bitHolds (m : Nat → Bool) (u : Run) (b : Nat) : Prop :=
+  match u.dst with
+  | some d => m (u.pos + b) = m (d + b)
+  | none => m (u.pos + b) = u.value.testBit b
+
+/-- What a run says of a table of bits. -/
+def Run.HoldsB (m : Nat → Bool) (u : Run) : Prop := ∀ b, b < u.width → u.bitHolds m b
+
+theorem bitVal_inj (h01 : (one : F) ≠ zero) (a b : Bool) :
+    (bitVal a : F) = bitVal b ↔ a = b := by
+  cases a <;> cases b <;> simp [bitVal, h01, Ne.symm h01]
+
+theorem at_holds (h01 : (one : F) ≠ zero) (m : Nat → Bool) (u : Run) (b : Nat) (hb : b < u.width) :
+    (u.at b : Constraint F).Holds (fun x => bitVal (m x)) ↔ u.bitHolds m b := by
+  obtain ⟨pos, dst, width, value⟩ := u
+  have hb' : b < width := hb
+  cases dst with
+  | some d =>
+    simp only [Run.at, hb', ↓reduceIte, Constraint.Holds, Run.bitHolds]
+    exact bitVal_inj h01 _ _
+  | none =>
+    simp only [Run.at, hb', ↓reduceIte, Constraint.Holds, Run.bitHolds]
+    exact bitVal_inj h01 _ _
+
+/-- The expanded constraints hold exactly when every run of every placed block does. -/
+theorem constraints_holds_iff (h01 : (one : F) ≠ zero) (W : Wiring) (hok : W.ok) (m : Nat → Bool) :
+    (∀ c ∈ W.constraints (F := F), c.Holds (fun x => bitVal (m x))) ↔
+      ∀ P ∈ W.place.1, ∀ u ∈ W.runs P.kind, u.HoldsB m := by
+  constructor
+  · intro h P hP u hu b hb
+    obtain ⟨_, _, hlen, hwidth, _⟩ := place_facts W hok P hP
+    obtain ⟨k, hk⟩ := List.mem_iff_getElem?.mp hu
+    have hklt : k < (W.runs P.kind).length := (List.getElem?_eq_some_iff.mp hk).1
+    have hw := hwidth u hu
+    have hpos : 0 < 2 ^ P.bVars := Nat.pow_pos (by decide : 0 < 2)
+    have hbb : b < 2 ^ P.bVars := by omega
+    have hy : b + 2 ^ P.bVars * k < 2 ^ P.vars := by
+      have h1 : 2 ^ P.bVars * (k + 1) ≤ 2 ^ P.bVars * 2 ^ P.kVars :=
+        Nat.mul_le_mul_left _ (by omega)
+      rw [Nat.mul_add, Nat.mul_one] at h1
+      show _ < 2 ^ (P.bVars + P.kVars)
+      rw [Nat.pow_add]
+      omega
+    have hmem : (u.at b : Constraint F) ∈ W.constraints := by
+      unfold Wiring.constraints
+      apply List.mem_append_left
+      refine List.mem_flatMap.mpr ⟨P, hP, ?_⟩
+      simp only [Wiring.blockList, List.mem_map, List.mem_range]
+      refine ⟨b + 2 ^ P.bVars * k, hy, ?_⟩
+      have hd : (b + 2 ^ P.bVars * k) / 2 ^ P.bVars = k := by
+        rw [Nat.add_mul_div_left _ _ hpos, Nat.div_eq_of_lt hbb, Nat.zero_add]
+      have hm : (b + 2 ^ P.bVars * k) % 2 ^ P.bVars = b := by
+        rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hbb]
+      unfold Wiring.localAt
+      rw [hd, hm, hk]
+    exact (at_holds h01 m u b hb).mp (h _ hmem)
+  · intro h c hc
+    unfold Wiring.constraints at hc
+    rcases List.mem_append.mp hc with hc | hc
+    · obtain ⟨P, hP, hc⟩ := List.mem_flatMap.mp hc
+      simp only [Wiring.blockList, List.mem_map] at hc
+      obtain ⟨y, _, rfl⟩ := hc
+      unfold Wiring.localAt
+      cases hu : (W.runs P.kind)[y / 2 ^ P.bVars]? with
+      | none => exact rfl
+      | some u =>
+        by_cases hb : y % 2 ^ P.bVars < u.width
+        · exact (at_holds h01 m u _ hb).mpr (h P hP u (List.mem_of_getElem? hu) _ hb)
+        · have h0 : (u.at (y % 2 ^ P.bVars) : Constraint F) = .equal 0 0 := by
+            unfold Run.at
+            exact ite_eq_right hb
+          show (u.at (y % 2 ^ P.bVars) : Constraint F).Holds _
+          rw [h0]
+          exact rfl
+    · rw [(List.mem_replicate.mp hc).2]
+      exact rfl
+
+theorem testBit_ite_zero (c : Bool) : Nat.testBit (if c then 1 else 0) 0 = c := by
+  cases c <;> rfl
+
+/-- The lists' meaning gives every run's. -/
+theorem holds_runs (W : Wiring) (m : Nat → Bool) (h : W.Holds m) :
+    ∀ K, ∀ u ∈ W.runs K, u.HoldsB m := by
+  obtain ⟨heq, hfx, hwc, hfw, hsc, hsf, hstc, hstz, hsl⟩ := h
+  intro K u hu b hb
+  cases K with
+  | flat =>
+    simp only [Wiring.runs, List.mem_append, List.mem_map] at hu
+    rcases hu with ⟨e, he, rfl⟩ | ⟨e, he, rfl⟩
+    · have : b = 0 := by simp only [copyRun] at hb; omega
+      subst this
+      exact heq e he
+    · have : b = 0 := by simp only [constRun] at hb; omega
+      subst this
+      show m e.1 = Nat.testBit (if e.2 then 1 else 0) 0
+      rw [testBit_ite_zero]; exact hfx e he
+  | legacyEqual =>
+    simp only [Wiring.runs, List.mem_map] at hu
+    obtain ⟨e, he, rfl⟩ := hu
+    have : b = 0 := by simp only [copyRun] at hb; omega
+    subst this
+    exact heq e he
+  | legacyFixed =>
+    simp only [Wiring.runs, List.mem_map] at hu
+    obtain ⟨e, he, rfl⟩ := hu
+    have : b = 0 := by simp only [constRun] at hb; omega
+    subst this
+    show m e.1 = Nat.testBit (if e.2 then 1 else 0) 0
+    rw [testBit_ite_zero]; exact hfx e he
+  | wordCopies =>
+    simp only [Wiring.runs, List.mem_map] at hu
+    obtain ⟨e, he, rfl⟩ := hu
+    exact hwc e he b hb
+  | fixedWords =>
+    simp only [Wiring.runs, List.mem_map] at hu
+    obtain ⟨e, he, rfl⟩ := hu
+    exact hfw e he b hb
+  | subwordCopies =>
+    simp only [Wiring.runs, List.mem_map] at hu
+    obtain ⟨e, he, rfl⟩ := hu
+    exact hsc e he b hb
+  | subwordFixed =>
+    simp only [Wiring.runs, List.mem_map] at hu
+    obtain ⟨e, he, rfl⟩ := hu
+    exact hsf e he b hb
+  | stridedCopy i =>
+    simp only [Wiring.runs] at hu
+    cases hs : W.stridedCopies[i]? with
+    | none => rw [hs] at hu; simp at hu
+    | some s =>
+      rw [hs] at hu
+      simp only [List.mem_map, List.mem_range] at hu
+      obtain ⟨k, hk, rfl⟩ := hu
+      exact hstc s (List.mem_of_getElem? hs) k hk b hb
+  | stridedZero i =>
+    simp only [Wiring.runs] at hu
+    cases hs : W.stridedZeros[i]? with
+    | none => rw [hs] at hu; simp at hu
+    | some s =>
+      rw [hs] at hu
+      simp only [List.mem_map, List.mem_range] at hu
+      obtain ⟨k, hk, rfl⟩ := hu
+      show m (s.start + k * s.stride + b) = Nat.testBit 0 b
+      rw [Nat.zero_testBit]
+      exact hstz s (List.mem_of_getElem? hs) k hk b hb
+  | slice i =>
+    simp only [Wiring.runs] at hu
+    cases hs : W.slices[i]? with
+    | none => rw [hs] at hu; simp at hu
+    | some s =>
+      rw [hs] at hu
+      simp only [List.mem_map, List.mem_range] at hu
+      obtain ⟨k, hk, rfl⟩ := hu
+      show m (s.start / 64 * 64 + k * (s.strideWords * 64) + b) = (s.values.getD k 0).testBit b
+      have hpos : (s.start / 64 + k * s.strideWords) * 64 = s.start / 64 * 64 + k * (s.strideWords * 64) := by
+        rw [Nat.add_mul, Nat.mul_assoc]
+      rw [← hpos]
+      exact hsl s (List.mem_of_getElem? hs) k hk b hb
+
+theorem isEmpty_false_of_mem {α : Type} {a : α} {l : List α} (h : a ∈ l) : l.isEmpty = false := by
+  cases l with
+  | nil => simp at h
+  | cons _ _ => rfl
+
+/-- Every run of every planned block gives the lists' meaning: a list with an entry has a
+block in the plan. -/
+theorem runs_holds (W : Wiring) (m : Nat → Bool)
+    (h : ∀ it ∈ W.plan, ∀ u ∈ W.runs it.kind, u.HoldsB m) : W.Holds m := by
+  unfold Wiring.plan at h
+  by_cases hl : W.legacyFlat = true
+  · simp only [hl, ↓reduceIte, List.mem_singleton, forall_eq] at h
+    simp only [Wiring.legacyFlat, Bool.and_eq_true, List.isEmpty_iff] at hl
+    obtain ⟨⟨⟨⟨⟨⟨hwc, hfw⟩, hsc⟩, hsf⟩, hstc⟩, hstz⟩, hsl⟩ := hl
+    refine ⟨fun e he => ?_, fun e he => ?_, by simp [hwc], by simp [hfw], by simp [hsc],
+      by simp [hsf], by simp [hstc], by simp [hstz], by simp [hsl]⟩
+    · exact h (copyRun e.1 e.2 1)
+        (by simp only [Wiring.runs, List.mem_append, List.mem_map]; exact Or.inl ⟨e, he, rfl⟩)
+        0 (by simp [copyRun])
+    · have := h (constRun e.1 (if e.2 then 1 else 0) 1)
+        (by simp only [Wiring.runs, List.mem_append, List.mem_map]; exact Or.inr ⟨e, he, rfl⟩)
+        0 (by simp [constRun])
+      change m e.1 = Nat.testBit (if e.2 then 1 else 0) 0 at this
+      rw [testBit_ite_zero] at this
+      exact this
+  · simp only [hl, Bool.false_eq_true, ↓reduceIte] at h
+    have h' : ∀ it ∈ W.items, ∀ u ∈ W.runs it.kind, u.HoldsB m := fun it hit =>
+      h it ((List.mergeSort_perm _ _).mem_iff.mpr hit)
+    rw [forall_mem_items] at h'
+    obtain ⟨heq, hfx, hwc, hfw, hsc, hsf, hstc, hstz, hsl⟩ := h'
+    refine ⟨fun e he => ?_, fun e he => ?_, fun e he b hb => ?_, fun e he b hb => ?_,
+      fun e he b hb => ?_, fun e he b hb => ?_, fun s hs k hk b hb => ?_,
+      fun s hs k hk b hb => ?_, fun s hs k hk b hb => ?_⟩
+    · exact heq (isEmpty_false_of_mem he) (copyRun e.1 e.2 1)
+        (List.mem_map.mpr ⟨e, he, rfl⟩) 0 (by simp [copyRun])
+    · have := hfx (isEmpty_false_of_mem he) (constRun e.1 (if e.2 then 1 else 0) 1)
+        (List.mem_map.mpr ⟨e, he, rfl⟩) 0 (by simp [constRun])
+      change m e.1 = Nat.testBit (if e.2 then 1 else 0) 0 at this
+      rw [testBit_ite_zero] at this
+      exact this
+    · exact hwc (isEmpty_false_of_mem he) _ (List.mem_map.mpr ⟨e, he, rfl⟩) b hb
+    · exact hfw (isEmpty_false_of_mem he) _ (List.mem_map.mpr ⟨e, he, rfl⟩) b hb
+    · exact hsc (isEmpty_false_of_mem he) _ (List.mem_map.mpr ⟨e, he, rfl⟩) b hb
+    · exact hsf (isEmpty_false_of_mem he) _ (List.mem_map.mpr ⟨e, he, rfl⟩) b hb
+    · obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp hs
+      refine hstc i s hi ⟨by omega, by omega⟩
+        (copyRun (s.src + k * s.srcStride) (s.dst + k * s.dstStride) s.width) ?_ b hb
+      simp only [Wiring.runs, hi]
+      exact List.mem_map.mpr ⟨k, List.mem_range.mpr hk, rfl⟩
+    · obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp hs
+      have := hstz i s hi ⟨by omega, by omega⟩ (constRun (s.start + k * s.stride) 0 s.width)
+        (by simp only [Wiring.runs, hi]; exact List.mem_map.mpr ⟨k, List.mem_range.mpr hk, rfl⟩) b hb
+      change m (s.start + k * s.stride + b) = Nat.testBit 0 b at this
+      rw [Nat.zero_testBit] at this
+      exact this
+    · obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp hs
+      have hne : s.values ≠ [] := fun h => by simp [h] at hk
+      have := hsl i s hi hne
+        (constRun (s.start / 64 * 64 + k * (s.strideWords * 64)) (s.values.getD k 0) 64)
+        (by simp only [Wiring.runs, hi]; exact List.mem_map.mpr ⟨k, List.mem_range.mpr hk, rfl⟩) b hb
+      change m (s.start / 64 * 64 + k * (s.strideWords * 64) + b) = (s.values.getD k 0).testBit b at this
+      have hpos : (s.start / 64 + k * s.strideWords) * 64 =
+          s.start / 64 * 64 + k * (s.strideWords * 64) := by
+        rw [Nat.add_mul, Nat.mul_assoc]
+      rw [hpos]
+      exact this
+
+/-- **The lists hold of a table exactly when the expanded constraints hold of it.** For a table
+of bits `m`, read in the field as `0`/`1` (`h01`: the field's `1 ≠ 0`), under `hok`. -/
+theorem holds_iff (h01 : (one : F) ≠ zero) (W : Wiring) (hok : W.ok) (m : Nat → Bool) :
+    W.Holds m ↔ ∀ c ∈ W.constraints (F := F), c.Holds (fun x => bitVal (m x)) := by
+  rw [constraints_holds_iff h01 W hok m]
+  constructor
+  · intro h P _ u hu
+    exact holds_runs W m h P.kind u hu
+  · intro h
+    apply runs_holds W m
+    intro it hit u hu
+    obtain ⟨P, hP, hk⟩ := mem_layoutFrom W.plan 0 it hit
+    exact h P hP u (hk ▸ hu)
+
+end Holds
+
+/-! ## The weighting test at the expanded list -/
+
+section Count
+
+variable {F : Type} [LawfulIntegralDomain F] [DecidableEq F]
+
+/-- **If the lists fail on a table, the verifier's target meets the true weighted sum at few
+points.** For a table of bits `m` on which `W.Holds` fails, the draws `r ∈ S^μ` at which
+`Σ_{x < 2^bitVars} W_r(x) m(x)` equals the target the verifier computes (`W.target r`) are at
+most `μ · |S|^(μ-1)`: `wiring_zero_test` at `W.constraints` through `wiring_rearrangement`,
+`target_eq` and `holds_iff`. `h2`: characteristic two; `hS`: the challenge set has no repeats;
+`hok`: the receiver's checks. At every other `r` the block shares that pass the total check
+`Σ_B s_B = target` include a false one (`Dsig.Spine.Wiring.wiring_blocks_sound`, given the
+layout's cover). -/
+theorem sum_eq_target_count (h2 : Char2 F) (S : List F) (hS : S.Nodup) (W : Wiring) (hok : W.ok)
+    (m : Nat → Bool) (hfail : ¬ W.Holds m) :
+    ((tuples S W.place.2).filter fun r =>
+        decide (sumTo (fun x => mul (wiringWeight W.constraints r x) (bitVal (m x)))
+          (2 ^ W.bitVars) = W.target r)).length * S.length
+      ≤ W.place.2 * S.length ^ W.place.2 := by
+  have h01 : (one : F) ≠ zero := fun h => LawfulIntegralDomain.zero_ne_one h.symm
+  have hbad : ∃ c ∈ W.constraints (F := F), ¬ c.Holds (fun x => bitVal (m x)) := by
+    apply Classical.byContradiction
+    intro hno
+    apply hfail
+    rw [holds_iff h01 W hok m]
+    intro c hc
+    exact Classical.byContradiction fun hn => hno ⟨c, hc, hn⟩
+  have hcount := wiring_zero_test S hS (fun x => bitVal (m x)) W.constraints W.place.2
+    (by rw [length_constraints W hok]; exact Nat.le_refl _) hbad
+  have hfilter : ((tuples S W.place.2).filter fun r =>
+        decide (sumTo (fun x => mul (wiringWeight W.constraints r x) (bitVal (m x)))
+          (2 ^ W.bitVars) = W.target r)) =
+      (tuples S W.place.2).filter fun r =>
+        decide (mle (defects (fun x => bitVal (m x)) W.constraints) r = zero) := by
+    apply List.filter_congr
+    intro r hr
+    have hlen := length_of_mem_tuples S _ r hr
+    rw [wiring_rearrangement _ W.constraints r (2 ^ W.bitVars)
+        (by rw [length_constraints W hok, hlen]; exact Nat.le_refl _) (constraints_inBounds W hok),
+      target_eq h2 W hok r hlen]
+    exact decide_eq_decide.mpr ⟨fun h => by rw [h, sub_self], fun h => eq_of_sub_eq_zero h⟩
+  rw [hfilter]
+  exact hcount
+
+end Count
 
 end Dsig.Verifier.WiringSpec
 
