@@ -53,8 +53,9 @@ here are listed with the owner of each hypothesis.
 ExitP has the same construction at other sizes. Its prover runs the same
 screen before release at ExitP's shape, its two measurements are the tests
 `exitp_opening_ignores_the_modeled_kernel` and
-`exitp_sampled_views_are_real_prover_outputs`, and `P3HidingMaps.exitWire` is
-its `W`. No theorem here has an ExitP instance.
+`exitp_sampled_views_are_real_prover_outputs`, and `s03_tape` is stated for
+any number of gate messages. `P3HidingOpening.exit_hiding` is its instance at
+one tape, with `P3HidingMaps.exitWire` as `W`.
 
 `shares_cancel` and `share_alone_exposes` record what the XOR share does not
 do. A reading taken on both shares determines the same reading of the logical
@@ -67,21 +68,22 @@ open P3Privacy P3GateField P3GatePrivacy Dsig.Piop.CommRingOps
 
 /-! ## One fixed tape -/
 
-/-- S03 at one tape. `plain`, `messages` and `offset` carry the statement and
-the witness and are arbitrary. The right-hand sampler reads none of them: 71
-uniform gate fields, the opening measurements of a uniform table and 43
-uniform wiring fields. -/
-theorem s03_tape {b v h q k : Nat} {t : F} (h₀ : t ≠ zero) (h₁ : t ≠ one)
+/-- One tape of S03 or ExitP. `plain`, `messages` and `offset` carry the
+statement and the witness and are arbitrary. The right-hand sampler reads none
+of them: `3 + n` uniform gate fields (S03 71, ExitP 65), the opening
+measurements of a uniform table and the uniform wiring fields (S03 43,
+ExitP 39). -/
+theorem s03_tape {b v h q k n : Nat} {t : F} (h₀ : t ≠ zero) (h₁ : t ≠ one)
     (cert : RankColumns b v q k)
     (embed : BitVec b → BitVec v) (H : BitVec v → BitVec h) (W : BitVec v → BitVec q)
     (linE : ∀ x y, embed (x ^^^ y) = embed x ^^^ embed y)
     (linH : ∀ x y, H (x ^^^ y) = H x ^^^ H y)
     (linW : ∀ x y, W (x ^^^ y) = W x ^^^ W y)
     (ok : cert.check embed H W = true)
-    (plain : Vec 3) (messages : Vec 3 → Vec 68)
-    (offset : Fields (192*3) (192*68) → BitVec v)
-    {O : Type} (observe : View (192*3) (192*68) h q → O)
-    (coins : List (Coins (192*3) (192*68) b v q))
+    (plain : Vec 3) (messages : Vec 3 → Vec n)
+    (offset : Fields (192*3) (192*n) → BitVec v)
+    {O : Type} (observe : View (192*3) (192*n) h q → O)
+    (coins : List (Coins (192*3) (192*n) b v q))
     (distinct : coins.Nodup) (full : ∀ c, c ∈ coins) :
     List.Perm
       (coins.map fun c =>
