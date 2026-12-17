@@ -43,10 +43,12 @@ private def reduceLine (line : String) : Option String := do
   let watermark := min now (k + 53430)
   return s!"{k} {watermark} {decide (k ≤ issued)} {decide (watermark - issued ≤ 53430)}"
 
-private def run : IO Unit := do
+-- Read the caller's cases at execution time. Compiling the module in Lake
+-- must neither require a capture nor cache answers for another caller.
+def run : IO Unit := do
   let some file ← IO.getEnv "DWW_RETENTION_CASES" | throw (IO.userError "missing cases")
   let cases ← IO.FS.readFile file
   for line in cases.splitOn "\n" do
     if !line.isEmpty then IO.println ((reduceLine line).getD "refused")
-#eval run
+
 end RetentionTree

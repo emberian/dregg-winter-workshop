@@ -4,6 +4,8 @@
 
 [Follow-up on live and advance consent](noon-together.md) compares the original two payments with a single transfer agreed by the recipients.
 
+**Privacy limit.** The wallets encrypt the delivery memos. The [S03 Plonky3 prover](../../dreggference/scripts/p3_native.rs#L2) uses experimental blinding. Proof hiding is unproven. Successful settlement and recovery do not establish zero knowledge or anonymity.
+
 The question was whether a worker could spend a future payment *before* the institution knew who would ultimately supply the backing. On local Osaka Anvil, the worker received three units and paid one onward. After that, the issuer changed how the vault would meet the liability. None of the three holders needed to sign the change, replace a note or produce another proof.
 
 Changing the backing did change what one of the holders had to do. Whoever arrived first could be made responsible for collecting a second payment on behalf of everyone. A limit on that holder's resources turned a nominally solvent replacement into a change in the service.
@@ -14,7 +16,7 @@ X is a test wei on Anvil. A capped test token Y starts with 40 units in Alice's 
 
 Alice's fresh browser wallet proves a split into seven for herself and three for a worker. The worker discovers the encrypted delivery from the ledger in a new context and proves a split into two for themselves and one for a stranger. Both use the existing salted S03 delivery circuit. A recipient pays to publish each pending root after the relay has submitted the transfer. This exercises the gap between acceptance and publication. The sender does not have to finish that step.
 
-Each holder then opens a new wallet from its own test seed, scans the pinned ledger history, and proves a full withdrawal of the series asset to its own account. A holder can withdraw the token before T but cannot redeem it for X early. The wallet rejects a pin from before the split. A spent parent cannot be spent again. At maturity, a separate call burns the token for X. The test checks native balances net of transaction fees and tests repeat collection, overdraw, a failed claim under a gas cap and all six redemption orders. A second path waits until maturity even to leave the shielded pool.
+Each holder then opens a new wallet from its own test seed, scans the pinned ledger history, and proves a full withdrawal of the series asset to its own account. A holder can withdraw the token before T but cannot redeem it for X early. The wallet rejects a pin from before the split. A spent parent cannot be spent again. At maturity, a separate call burns the token for X. The test checks native balances net of transaction fees and tests repeat collection, overdraw, a failed claim under a gas cap and all six redemption orders. A second path waits until maturity even to leave the pool.
 
 ## What the issuer can change
 
@@ -51,11 +53,13 @@ The five proofs took 43.481 seconds of measured browser proving in total. The fi
 ## What remains open
 
 * **Resources.** Assignment releases 6 X earlier than separate collection, saving 6 times the time remaining until U in locked unit-time relative to leaving both escrows idle. A fresh supplier contributes 6 X and receives 24 Y. Relative to no supplier, 10 X remain locked either way. An ordinary bilateral assignment can also release collateral. No capital advantage over that baseline is established.
-* **Darkness.** Internal transfer statements set public asset and withdrawal to zero. Counterparties know their own transfers. Issuance, purchase policy, reserve changes, gas payers, timing, cash-out amounts, recipients and redemptions are public. The only funded series is obvious. A closed cohort of three exiting with distinct amounts offers little anonymity. Opening the series asset does not expose a previous holder's private key or require the private transfer history from the sender.
+* **Observed disclosures.** Internal transfer statements set public asset and withdrawal to zero. Counterparties know their own transfers. Issuance, purchase policy, reserve changes, gas payers, timing, cash-out amounts, recipients and redemptions are public. The only funded series is obvious. Holders recovered without requesting a previous holder's key or transfer history. This list is a lower bound on disclosures because S03 proof hiding remains unproven.
 * **Availability.** The harness controls every synthetic identity, uses separate browser contexts and relies on honest complete Anvil history, a trusted current block pin, root publication, gas and transaction inclusion. It simulates a missing relay after a send by making the recipient publish. It does not test a network partition, durable server restart, an independently operated ledger or power loss. Public exits use distinct gas accounts. A production receiver must also validate the series terms before treating a note as payment.
 * **Next comparison.** Keep payment rights, gas caps, late collection and observer access fixed. Compare a direct bilateral assignment with an institution that privately finds a compatible earlier obligation across issuers. Measure the interval of collateral released, whose active consent the search required, and what a failed search disclosed. If bilateral assignment does as well, the proposed clearing institution has yet to earn its place.
 
 ## Reproduce
+
+Run `(cd docs && LEAN_NUM_THREADS=2 lake build Noon)` for the budget and meeting theorems alone. `NoonDelivery.refuse_deferred_collection` checks the 55,000 limit against the two measured thresholds. The local browser exercise supplies those measurements separately.
 
 Use the workshop's [combined S03 wallet](p3-native-browser.md), Lean dependencies and vault artifacts, local Chrome, Playwright resolvable from the web project, and Foundry with Osaka Anvil. Set SOLC to the 0.8.30 compiler if it is outside PATH and the default macOS svm location. From the repository root run
 

@@ -7,7 +7,7 @@ stored consents. A query can stand for a question to a particular party.
 Assume reliable, repeatable, jointly obtainable answers. A tree can choose
 the next query adaptively. Its safety requirement is one sided. It may
 decline a legal proposal. No claim about fairness or the cost of finding
-the tree. Run with lean +v4.37.0-rc2 -j2 docs/notes/MeetingRights.lean.
+the tree. From the repository root run (cd docs && lake build Noon).
 -/
 namespace MeetingRights
 variable {World Query Reply : Type}

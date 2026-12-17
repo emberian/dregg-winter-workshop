@@ -2,6 +2,8 @@
 
 [Noon delivery](noon-delivery.md) · [Browser experiment](../../dreggference/web/scripts/noon-together.mjs) · [Observation model](MeetingRights.lean) · [Local measurements](noon-together.json)
 
+**Privacy limit.** The delivery envelopes are encrypted. The [S03 Plonky3 prover](../../dreggference/scripts/p3_native.rs#L2) uses experimental blinding and its proof hiding is unproven. The observations below describe messages supplied to the participants. They do not bound everything an observer might learn from a proof.
+
 A worker is owed three units of a funded claim. They intend to use one to pay someone else. There are two different things the worker might still own. One is the three units. The other is the decision whether, when and where to forward one of them.
 
 We compared three schedules starting from the same ten-unit purchase on isolated Anvil forks. The final recipient prepares an encrypted invoice for one and closes their wallet. This person never has to meet Alice. Each positive payment uses the same recipient-generated opening and encrypted memo slot across the comparisons. The three final commitments are identical.
@@ -38,9 +40,9 @@ Same funded purchase, same protected extension of backing and same withdrawal se
 | Live approval | 1 | 8.848 s | 70,148 B | 11,354,582 |
 | Advance permission | 1 | 8.897 s | 70,564 B | 11,365,178 |
 
-Adding the three shielded withdrawals changes the ordinary and live gas totals to 55,951,427 and 44,641,697. The saving falls from 49.9% to 20.2%. Deployment, purchase, substitution, final burns and off-chain messages are excluded. The browser timings measure proof generation. The harness prepared four invoices in 1.673 s, obtained the advance source preview in 1.509 s and spent 0.877 s preparing the live proposal including negative controls. These are local measurements that include browser setup in the preparation steps, with no WAN or human response times. The same process prepares several mutually exclusive alternatives for comparison. These figures do not time a deployed service.
+Adding the three S03 pool withdrawals changes the ordinary and live gas totals to 55,951,427 and 44,641,697. The saving falls from 49.9% to 20.2%. Deployment, purchase, substitution, final burns and off-chain messages are excluded. The browser timings measure proof generation. The harness prepared four invoices in 1.673 s, obtained the advance source preview in 1.509 s and spent 0.877 s preparing the live proposal including negative controls. These are local measurements that include browser setup in the preparation steps, with no WAN or human response times. The same process prepares several mutually exclusive alternatives for comparison. These figures do not time a deployed service.
 
-Each route passed all six redemption orders and all three late exits. The minimum limit for the first token burn was 48,178 gas throughout. A submitted alternative spend against a consumed parent failed. The worker's session refused a different job and an output permutation. The application refused to credit an otherwise accepted payment without the worker's approval. The existing ledger has no knowledge of these job signatures. It enforces the shielded payment and input consumption. Even a valid signed proposal gives no guarantee Alice submits, that the input stays available, or that a relay publishes the root. Someone must check actual settlement before treating the work as paid.
+Each route passed all six redemption orders and all three late exits. The minimum limit for the first token burn was 48,178 gas throughout. A submitted alternative spend against a consumed parent failed. The worker's session refused a different job and an output permutation. The application refused to credit an otherwise accepted payment without the worker's approval. The existing ledger has no knowledge of these job signatures. It enforces the note transfer and input consumption. Even a valid signed proposal gives no guarantee Alice submits, that the input stays available, or that a relay publishes the root. Someone must check actual settlement before treating the work as paid.
 
 ## Which part of being online mattered?
 
@@ -58,7 +60,7 @@ Use the [noon environment](noon-delivery.md#reproduce) and run from the reposito
 
 ```sh
 scripts/check-noon-delivery --together
-lean +v4.37.0-rc2 -j2 docs/notes/MeetingRights.lean
+(cd docs && LEAN_NUM_THREADS=2 lake build Noon)
 ```
 
 An optional combined wallet path follows `--together`. Omit the flag to exercise the original seven backing histories.

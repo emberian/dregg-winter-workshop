@@ -1,0 +1,76 @@
+name = "workshopProofs"
+version = "0.1.0"
+defaultTargets = ["Noon", "Coordination", "Permissions", "WorkshopNotes", "Retention"]
+
+# Preserve the original module names for the paper's source bundle and
+# the standalone Lean clients in activities and consensus/compiler.
+[[lean_lib]]
+name = "Noon"
+srcDir = "notes"
+roots = ["ExitLiquidity", "RecoveryRights", "NoonDelivery", "MeetingRights"]
+
+[[lean_lib]]
+name = "ActivityCore"
+srcDir = "../activities"
+roots = ["Core"]
+
+[[lean_lib]]
+name = "Bonsai"
+srcDir = "../hfhss/lean/Hfhss"
+roots = ["BonsaiContinuation", "BonsaiEvidence"]
+
+[[lean_lib]]
+name = "Coordination"
+srcDir = "notes"
+roots = [
+  "BoundedMenu", "BranchRights", "ChoiceEffects", "ChoiceResource", "ClippedSignal",
+  "CommonPlan", "DarkLadder", "DecisionInterface", "DecisionRefinement", "DecisionTube",
+  "EpochInclusion", "FillBoundary", "FusedDecision", "GlobalMinimum", "HostileScore",
+  "IndependentCover", "JointObservation", "LocalChoice", "MarketAllocation", "OneSeam",
+  "OpenMarket", "PositionCross", "PrefixNet", "ProximalBudget", "SaturatedDecision",
+  "SlotPrivacy", "SwitchChoice"
+]
+
+[[lean_lib]]
+name = "Permissions"
+srcDir = "papers/unresolved/artifacts/protocol"
+roots = ["PermissionCircuit"]
+
+# These four modules are independent of the EVM compiler and its Git package.
+[[lean_lib]]
+name = "VaultLemmas"
+srcDir = "../dreggference/lean"
+roots = ["Dreggference.Tactics", "Dreggference.VaultInvariants", "Dreggference.TabEscrow",
+         "Dreggference.Evm.P3Privacy"]
+
+[[require]]
+name = "dsig"
+path = "../dsig-v2/lean"
+
+[[require]]
+name = "panzk"
+path = "../panzk/lean"
+
+[[lean_lib]]
+name = "WorkshopNotes"
+srcDir = "notes"
+roots = [
+  "ActionCut", "AtomicPayouts", "BinaryInner", "BoundaryReuse", "BranchBudget",
+  "CarryFusion", "ClusterPacking", "CounterContinuity", "CounterSheetpan", "CursorReplay",
+  "DelegatedChoice", "DurableEffect", "EndpointInduction", "EscrowVectors", "EscrowWindow",
+  "FinalityCut", "HistoryQuery", "LeasePartition", "MergedFrame", "MergedSiblingTape",
+  "MeterRecovery", "MinimalRecovery", "ObservationBatch", "OrderRecovery", "ParticipantRecovery",
+  "PreparedExit", "PrivateRender", "Provenance", "QuantizerRelation", "ReadProjection",
+  "RecursiveContinuity", "ResumedSettlement", "SheetpanDag", "ShortReceipt",
+  "TransitionPacking", "TransitionSheetpan", "«p3-salted-simulation»"
+]
+
+[[lean_lib]]
+name = "History"
+srcDir = "../consensus/compiler"
+roots = ["PolicyHistory"]
+
+[[lean_lib]]
+name = "Retention"
+srcDir = "notes/proof-retention"
+roots = ["RetentionTree", "Run"]
