@@ -259,10 +259,6 @@ theorem change_wf {s t : List Word} {o : Nat} (img : Image (at! s) o)
       exact img.program i hi }
   refine ⟨{
     key := by simp [change, imageKey, wordsBytes_length]
-    changed := by
-      intro eq
-      simp only [change, Option.some.injEq] at eq
-      exact moved (Transfer.balance_of_data (congrArg Account.data eq)).symm
     old := fun a ha => by
       simp only [change, Option.some.injEq] at ha
       exact ha ▸ img.wf

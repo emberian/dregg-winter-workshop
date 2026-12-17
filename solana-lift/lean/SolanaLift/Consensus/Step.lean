@@ -273,32 +273,36 @@ theorem executeBlock_step (b : Svm.SlotBank) (h : ByteArray) (slot : Nat) (blk :
     · rfl
     · rw [frame.hardForks, frame.parentSlot, frame.slot]
       exact noFork
-  refine ⟨⟨?_, ?_, ?_⟩, ?_, ?_, ?_⟩
+  refine ⟨⟨?_, ?_, ?_, ?_⟩, ?_, ?_, ?_⟩
   · -- Every row is well-formed.
     intro c hc
     obtain ⟨k, hk, rfl⟩ := List.mem_map.1 hc
     have hk' := (memS k).1 hk
-    refine ⟨Refine.keyOf_length k, ?_, ?_, ?_⟩
-    · intro e
-      apply hk'
-      have side := okSide k hk'
-      cases hb' : b.account k with
-      | none =>
-        cases ho : o.bank.account k with
-        | none => rfl
-        | some a => simp [changeAt, hb', ho] at e
-      | some a =>
-        cases ho : o.bank.account k with
-        | none => simp [changeAt, hb', ho] at e
-        | some a' =>
-          simp only [changeAt, hb', ho, Option.map_some, Option.some.injEq] at e
-          rw [Refine.ofSvm_injective (side _ (.inr ho.symm) a' rfl).2.1 (side _ (.inl hb'.symm) a rfl).2.1 e.symm]
+    refine ⟨Refine.keyOf_length k, ?_, ?_⟩
     · intro a' ha'
       obtain ⟨x, hx, rfl⟩ := Option.map_eq_some_iff.1 ha'
       exact wf_ofSvm x (okSide k hk' _ (.inl rfl) x hx)
     · intro a' ha'
       obtain ⟨x, hx, rfl⟩ := Option.map_eq_some_iff.1 ha'
       exact wf_ofSvm x (okSide k hk' _ (.inr rfl) x hx)
+  · -- Every row is a change.
+    intro c hc
+    obtain ⟨k, hk, rfl⟩ := List.mem_map.1 hc
+    have hk' := (memS k).1 hk
+    intro e
+    apply hk'
+    have side := okSide k hk'
+    cases hb' : b.account k with
+    | none =>
+      cases ho : o.bank.account k with
+      | none => rfl
+      | some a => simp [changeAt, hb', ho] at e
+    | some a =>
+      cases ho : o.bank.account k with
+      | none => simp [changeAt, hb', ho] at e
+      | some a' =>
+        simp only [changeAt, hb', ho, Option.map_some, Option.some.injEq] at e
+        rw [Refine.ofSvm_injective (side _ (.inr ho.symm) a' rfl).2.1 (side _ (.inl hb'.symm) a rfl).2.1 e.symm]
   · -- Addresses strictly increase.
     rw [List.map_map, show PanZk.Solana.Change.key ∘ changeAt b o.bank = keyOf from rfl]
     exact increasing_of (sorted_keys L) (by

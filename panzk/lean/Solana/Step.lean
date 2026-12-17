@@ -460,7 +460,7 @@ theorem shape_of_table {cs : List PanZk.Solana.Change} (ok : PanZk.Solana.Table.
     have same := eq_of_key' pw hg hg' ((post_side g hg x e).2.symm.trans (pre_side g' hg' x e').2)
     subst same
     have wf := ok.wf g hg
-    apply wf.changed
+    apply ok.changed g hg
     obtain ⟨a, ha, ia⟩ := Option.map_eq_some_iff.1 e'
     obtain ⟨b, hb, ib⟩ := Option.map_eq_some_iff.1 e
     have := PanZk.Solana.image_injective wf.key wf.key (wf.old a ha).owner (wf.new b hb).owner

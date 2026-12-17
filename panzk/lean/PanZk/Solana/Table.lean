@@ -8,8 +8,9 @@ the definitions the circuits compute (`Blake3.lattice` through `BankStep.latOpt`
 `BankSlab.bankHash`), so that both the runtime side and the receiver side can state it:
 
 * `Ok cs`: the change table has the bank proof's shape: every row well-formed (`Change.WF`: a
-  32-byte address, an account that differs before and after, live accounts with 32-byte owners
-  and at most 10 MiB of data), addresses strictly increasing, at most 65,536 rows.
+  32-byte address, live accounts with 32-byte owners and at most 10 MiB of data) and a change (an
+  account that differs before and after; a leaf's reads, `old = new`, are not rows of a bank),
+  addresses strictly increasing, at most 65,536 rows.
 * `advance r cs`: the child's lattice vector, each coordinate the parent's plus the lattice hash of
   every new image minus that of every old image, modulo `2^16` (SIMD-0215).
 * `Step`: a parent bank hash and vector, a signature count, a last blockhash of 32 bytes and an
@@ -35,6 +36,7 @@ abbrev Bytes := List UInt8
 /-- A change table with the bank proof's shape. -/
 structure Ok (cs : List Change) : Prop where
   wf : ∀ c ∈ cs, c.WF
+  changed : ∀ c ∈ cs, c.old ≠ c.new
   increasing : Increasing (cs.map Change.key)
   size : cs.length ≤ 65536
 
