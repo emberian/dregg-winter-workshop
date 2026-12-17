@@ -12,7 +12,7 @@ module gives the same for the two other call types a block holds: access-list tr
 checks. Both take the sender's code either empty or, on a fork that admits delegated senders
 (EIP-7702), a delegation designator (`TxEnvelope.sender_ok`).
 
-Who discharges the hypotheses of `admit_eip2930` and `admit_eip4844`: `hrec` is the signature
+Who discharges the hypotheses of `admit_eip2930`, `admit_eip4844` and `admit_eip7702`: `hrec` is the signature
 circuit (`TxSig`); the block's gas and blob gas used are the chained words
 (`BlockLog.OutW.Holds`); the rest are comparisons of published words.
 -/
@@ -131,6 +131,50 @@ theorem admit_eip4844 {block : BlockContext} {state : State} {bout : BlockOutput
   · unfold checkTransactionReceiver Transaction.isEip4844; rw [htype]; rfl
   · unfold checkTransactionAuthorizationList; rw [htype]
 
-#assert_std_axioms admit_eip2930 admit_eip4844
+/-- **Admission of a set-code call (EIP-7702), from checks on words.** As `admit_eip1559`, for an
+EIP-7702 transaction to `t` with a nonempty authorization list `auths` (its per-tuple intrinsic
+gas is in `Transaction.intrinsicGas`). -/
+theorem admit_eip7702 {block : BlockContext} {state : State} {bout : BlockOutput}
+    {tx : Jaune.Transaction} {index : Nat} {chainId : UInt64} {prio maxFee : Nat} {t : Address}
+    {al : AccessList} {auths : List Authorization} {s : Address}
+    (hsg : block.rules.stateGas = none)
+    (htype : tx.type = .eip7702 chainId prio maxFee t al auths) (hne : auths ≠ [])
+    (hchain : chainId = block.chainId)
+    (hrec : recoverSender block.chainId tx = .ok s)
+    (hblock : tx.gasLimit ≤ block.gasLimit - bout.blockGasUsed)
+    (hig : (Transaction.intrinsicGas block.rules tx 0).1 ≤ tx.gasLimit)
+    (hfl : (Transaction.intrinsicGas block.rules tx 0).2 ≤ tx.gasLimit)
+    (hcap : ∀ m, block.rules.tx.maxGas = some m → tx.gasLimit ≤ m)
+    (hnmax : tx.nonce ≠ UInt64.max)
+    (hprio : prio ≤ maxFee) (hbase : block.baseFeePerGas ≤ maxFee)
+    (hover : tx.gasLimit * maxFee ≤ U256.max.toNat)
+    (hnonce : (state.get s).nonce = tx.nonce)
+    (hbal : tx.gasLimit * maxFee + tx.value ≤ (state.get s).balance.toNat)
+    (hcode : (state.get s).code.size = 0 ∨
+      (block.rules.delegationEnabled = true ∧ isValidDelegation (state.get s).code)) :
+    Transaction.admit block state bout tx index =
+      .ok ⟨{bout with
+              transactionsTrie := bout.transactionsTrie.insert (Rlp.Item.bytes index.toBytes).toBytes tx},
+            s, min prio (maxFee - block.baseFeePerGas) + block.baseFeePerGas, [], 0,
+            (Transaction.intrinsicGas block.rules tx 0).1, (Transaction.intrinsicGas block.rules tx 0).2⟩ := by
+  have hto : tx.type.to? = some t := by rw [htype]; rfl
+  have hbg : getTotalBlobGas tx = 0 := by simp [getTotalBlobGas, htype]
+  refine admit_core hsg (validate_ok hsg hto hig hfl hcap hnmax)
+    (hbg ▸ limits_ok (bout := {bout with transactionsTrie := _}) hsg hblock (by rw [hbg]; omega))
+    ?_ hrec (mg := tx.gasLimit * maxFee) (mc := tx.gasLimit * maxFee) ?_ ?_ ?_ ?_ (sender_ok hnonce hbal hcode)
+  · unfold checkTransactionChainId; rw [htype]; simp [hchain]
+  · unfold checkTransactionGasFee checkTransactionDynamicGasFee
+    rw [htype]
+    dsimp only
+    rw [ite_eq_right_of_eq_false _ _ (eq_false (by omega)), ite_eq_right_of_eq_false _ _ (eq_false (by omega)),
+      ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
+  · unfold checkTransactionBlobData; rw [htype]
+  · unfold checkTransactionReceiver Transaction.isEip4844; rw [htype]; rfl
+  · unfold checkTransactionAuthorizationList; rw [htype]
+    cases auths with
+    | nil => exact absurd rfl hne
+    | cons _ _ => rfl
+
+#assert_std_axioms admit_eip2930 admit_eip4844 admit_eip7702
 
 end Dreggference.Evm.TxAdmit
