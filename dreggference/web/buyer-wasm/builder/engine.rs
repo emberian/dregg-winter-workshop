@@ -69,7 +69,9 @@ use crate::bonsai_engine::{BonsaiGgufModel, BonsaiRunConfig};
 use dreggference_wire::receipt::sha256;
 use std::{fs, io::Cursor, path::Path};
 "#,
-            paid.through("REGISTERED", "hex"),
+            paid.through("REGISTERED", "SHA256"),
+            paid.item("config"),
+            paid.item("hex"),
             "pub struct PaidModel(BonsaiGgufModel); impl PaidModel {",
             paid.method("PaidModel", "load"),
             "fn from_weights(model: BonsaiGgufModel) -> Self { Self(model) }
