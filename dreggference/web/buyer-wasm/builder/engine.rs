@@ -58,6 +58,7 @@ use serde::{Deserialize, Serialize};
         engine.through("public_balanced_radix_plan_i16_raw", "public_balanced_radix_plan_i16"),
         engine.item("split_balanced_radix_i16"),
         engine.through("run_projection", "generate_greedy_verifiable"),
+        &format!("pub mod probe {{\n{}\n}}", b.read("bonsai_engine/probe")),
     ].join("\n"));
 
     let paid = b.parse("paid_service");
