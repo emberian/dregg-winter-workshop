@@ -3,18 +3,13 @@ import SolanaLift.Refine.Syscalls
 /-!
 # The memory and log syscalls, key by key
 
-Each `*_keyRel` is `KeyRel` for one key of trjitt's
+Each `*_keyRel` is `KeyRelOn StackLow` for one key of trjitt's
 `solanaBuiltinSyscallHandler` against the runtime's `Svm.syscallHandler`,
-for every feature set and invoker: whenever trjitt's handler continues, the
-runtime's syscall body runs to completion on the related state, charges the
-same units, reads and writes the same bytes, sets `r0 = 0` and leaves the
-context as it was.
-
-The hypotheses `p.vasAdjust = false` and `p.stackGaps = false` are those of
-`SolanaLift.Refine.Syscalls`: the first is `ProgRel.vas`; the second holds
-for every program loaded without stack-frame gaps (sBPF v1 and later) and is
-where a gapped (v0) program still needs trjitt's slice helpers to translate
-the stack as its loads do.
+for every feature set and invoker: whenever trjitt's handler continues from
+a related state whose stack has no gaps or is one frame long, the runtime's
+syscall body runs to completion on the related state, charges the same
+units, reads and writes the same bytes, sets `r0 = 0` and leaves the context
+as it was. `p.vasAdjust = false` is `ProgRel.vas`.
 -/
 
 namespace SolanaLift.Refine
@@ -62,10 +57,11 @@ theorem absDiff_toNat (a b : UInt64) :
     rw [ite_eq_right h, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega))]
 
 /-- **`sol_memcpy_`.** -/
-theorem memcpy_keyRel {p : Svm.Program} (hv : p.vasAdjust = false) (hg : p.stackGaps = false)
-    (f : Svm.FeatureSet) (invoke : Svm.Invoker) :
-    KeyRel p Eq SYS_SOL_MEMCPY solanaBuiltinSyscallHandler (Svm.syscallHandler f p.memCfg invoke) := by
-  intro j s env hs
+theorem memcpy_keyRel {p : Svm.Program} (hv : p.vasAdjust = false) (f : Svm.FeatureSet)
+    (invoke : Svm.Invoker) :
+    KeyRelOn (StackLow p) p Eq SYS_SOL_MEMCPY solanaBuiltinSyscallHandler
+      (Svm.syscallHandler f p.memCfg invoke) := by
+  intro j s env hs hg
   rw [memcpy_eq]
   cases h1 : consumeCu j (memOpCuCost (j.getReg 3)) with
   | none => trivial
@@ -92,7 +88,7 @@ theorem memcpy_keyRel {p : Svm.Program} (hv : p.vasAdjust = false) (hg : p.stack
   have r3 : s.getReg 3 = j.getReg 3 := hs.arg 3 (by decide)
   have hcu := hs.cu_toInt
   have hcfg : p.memCfg.vasAdjust = false := hv
-  have hgaps : p.memCfg.stackGaps = false := hg
+  have hgaps : p.memCfg.stackGaps = false ∨ j.mem.stack.data.size ≤ 4096 := hg
   rw [memOpCuCost_toNat] at e3
   have hc : max 10 ((j.getReg 3).toNat / 250) ≤ s.cu := by omega
   let st0 : Svm.SysState := { vm := s, ctx := env, memCfg := p.memCfg }
@@ -179,10 +175,10 @@ theorem logCost_toNat (x : UInt64) : (if x ≥ 100 then x else 100).toNat = max 
 
 /-- **`sol_log_`.** The message bytes trjitt checks are the bytes `Svm` reads,
     and trjitt's UTF-8 check implies Lean's (`Utf8.validateUTF8_of_slice`). -/
-theorem log_keyRel {p : Svm.Program} (hg : p.stackGaps = false) (f : Svm.FeatureSet)
-    (invoke : Svm.Invoker) :
-    KeyRel p Eq SYS_SOL_LOG solanaBuiltinSyscallHandler (Svm.syscallHandler f p.memCfg invoke) := by
-  intro j s env hs
+theorem log_keyRel {p : Svm.Program} (f : Svm.FeatureSet) (invoke : Svm.Invoker) :
+    KeyRelOn (StackLow p) p Eq SYS_SOL_LOG solanaBuiltinSyscallHandler
+      (Svm.syscallHandler f p.memCfg invoke) := by
+  intro j s env hs hg
   rw [log_eq]
   cases h1 : consumeCu j (if j.getReg 2 ≥ 100 then j.getReg 2 else 100) with
   | none => trivial
@@ -203,7 +199,7 @@ theorem log_keyRel {p : Svm.Program} (hg : p.stackGaps = false) (f : Svm.Feature
   have r1 : s.getReg 1 = j.getReg 1 := hs.arg 1 (by decide)
   have r2 : s.getReg 2 = j.getReg 2 := hs.arg 2 (by decide)
   have hcu := hs.cu_toInt
-  have hgaps : p.memCfg.stackGaps = false := hg
+  have hgaps : p.memCfg.stackGaps = false ∨ j.mem.stack.data.size ≤ 4096 := hg
   rw [logCost_toNat] at e3
   have hc : max (j.getReg 2).toNat 100 ≤ s.cu := by omega
   let st0 : Svm.SysState := { vm := s, ctx := env, memCfg := p.memCfg }

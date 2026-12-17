@@ -1,5 +1,5 @@
 import SolanaLift.Refine.Records
-import SolanaLift.Refine.NoSyscalls
+import SolanaLift.Refine.Syscalls
 import SolanaLift.Refine.Leaf
 import SolanaLift.Accounts
 import Svm.Spec.Runtime.Executor
@@ -17,10 +17,11 @@ images of `t`.
 
 The proof joins the pieces of this directory: `transfer_input` (the buffer
 `serializeParameters` builds is the leaf's input), `start_rel` and
-`runRefinesWithoutSyscalls` (the lifted run is a completed `Svm.run`),
-`run_any_handler` and `run_resize` (under the runtime's syscall handler, with
-the growth total untouched), and `abiV1Step_data` three times (the read-back
-writes the two changed data fields and nothing else).
+`run_keyRel` (the lifted run is a completed `Svm.run` under the runtime's
+syscall handler, with the growth total untouched; `bpfExecute_of_runWith`
+takes any trjitt handler whose keys meet `KeyRel`), and `abiV1Step_data`
+three times (the read-back writes the two changed data fields and nothing
+else).
 -/
 
 namespace SolanaLift.Refine
@@ -281,24 +282,30 @@ set_option maxHeartbeats 1000000 in
     (`ok`, `input`, `regions`; for the aligned layout with copied data,
     `serialize_legacy`). If, from the state the runtime starts the program in
     and for whatever instruction-data address it passes, trjitt's machine
-    runs the certified program without syscalls to a successful exit after
-    `N` instructions, returning 0 and leaving the input region holding `B'`
-    of the same size, and the runtime's read-back of `B'` gives `t'`, then
-    `Svm.bpfExecute` succeeds with `t'` and charges the heap cost and `N`.
+    runs the certified program under the handler `sysJ` to a successful exit
+    after `N` instructions, returning 0 and leaving the input region holding
+    `B'` of the same size, and the runtime's read-back of `B'` gives `t'`,
+    then `Svm.bpfExecute` succeeds with `t'` and charges the heap cost and `N`.
 
-    Program-independent: each leaf supplies its layout, its run (from its
-    path certificate, transported by `RuntimeCertificate.same`) and its
-    read-back (`deserialize_frame`). -/
-theorem bpfExecute_of_run (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
-    (rc : RuntimeCertificate env.features elf) {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
-    {sr : Svm.Serialized}
+    `hk` is what each key of `sysJ` must meet against the runtime's handler:
+    `keyRel_default` for a run without syscalls (`bpfExecute_of_run`), the
+    per-key lemmas of `SolanaLift.Refine.SyscallKeys` for the memory and log
+    syscalls (`SolanaLift.Refine.bpfExecute_of_path`). Program-independent:
+    each leaf supplies its layout, its run (from its path certificate,
+    transported by `RuntimeCertificate.same`) and its read-back
+    (`deserialize_frame`). -/
+theorem bpfExecute_of_runWith (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
+    (rc : RuntimeCertificate env.features elf) {sysJ : SyscallHandler}
+    (hk : ∀ key, KeyRel (rc.loaded.toProgram env.features) Eq key sysJ
+      (Svm.syscallHandler env.features (rc.loaded.toProgram env.features).memCfg invoke))
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {sr : Svm.Serialized}
     (ok : Svm.serializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false = .ok sr)
     (input : sr.inputRegions t instr = #[wholeInput sr.buffer])
     (regions : sr.regions = #[wholeRegion sr.buffer.size]) (small : sr.buffer.size < 2 ^ 32)
     (cu N : Nat) (hcu : cu < 2 ^ 63) (heap : 32768 ≤ env.heapSize)
     (heapMax : env.heapSize ≤ Svm.heapMax) (budget : Svm.heapCost env.heapSize + N ≤ cu)
     {B' : ByteArray} {t' : Svm.TxnCtx} (size : B'.size = sr.buffer.size)
-    (run : ∀ r2 : UInt64, ∃ out : VmState, ∃ F : Nat, runFuel rc.prog defaultSyscallHandler F
+    (run : ∀ r2 : UInt64, ∃ out : VmState, ∃ F : Nat, runFuel rc.prog sysJ F
         (MainnetBench.scenarioVm rc.image rc.prog sr.buffer
           (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) r2) = .halt .ok out ∧
       out.getReg 0 = 0 ∧
@@ -316,12 +323,15 @@ theorem bpfExecute_of_run (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : Byte
   have start := start_rel rc (cu - cost) (by omega) env.heapSize heap
     (by unfold Svm.heapMax at heapMax; omega) (wholeInput sr.buffer) sr.buffer rfl rfl rfl
     (Nat.le_refl _) small r2 t.resizeDelta
-  obtain ⟨sv', hrun, hs'⟩ :=
-    runRefinesWithoutSyscalls rc.prog _ Svm.noSyscalls _ _ out _ () rc.progRel start hrun₀
-  have resize := run_resize hrun rc.progRel.vas
+  let ctx : Svm.InvokeCtx :=
+    { features := env.features, txn := t, instr := instr, isDeprecated := false
+      sysvars := env.sysvars, epochStakes := env.epochStakes, accMetas := sr.metas
+      regions := sr.regions }
+  obtain ⟨sv', c', any, hc', hs', resize⟩ := run_keyRel rc.progRel hk (I := (· = ctx))
+    (fun a b ha hb => hb ▸ ha) start rfl hrun₀
+  subst hc'
+  simp only [ctx] at any
   obtain ⟨r', hin, -, hdata, -⟩ := hs'.mem.input
-  have any := run_any_handler hrun
-    (Svm.syscallHandler env.features (rc.loaded.toProgram env.features).memCfg invoke)
   have status : (sv'.getReg 0).toNat = 0 := by
     rw [← hs'.reg 0 (by decide)]
     exact congrArg UInt64.toNat r0
@@ -340,6 +350,31 @@ theorem bpfExecute_of_run (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : Byte
     show ¬ env.heapSize > Svm.heapMax by omega, ite_false, input, hr2, any, Svm.bpfReturn, pull,
     status, ne_eq, not_true_eq_false, after, back, left']
   rfl
+
+/-- **`Svm.bpfExecute` of a certified program, from one run without
+    syscalls**: `bpfExecute_of_runWith` at trjitt's handler that stops at
+    every syscall. -/
+theorem bpfExecute_of_run (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
+    (rc : RuntimeCertificate env.features elf) {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
+    {sr : Svm.Serialized}
+    (ok : Svm.serializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false = .ok sr)
+    (input : sr.inputRegions t instr = #[wholeInput sr.buffer])
+    (regions : sr.regions = #[wholeRegion sr.buffer.size]) (small : sr.buffer.size < 2 ^ 32)
+    (cu N : Nat) (hcu : cu < 2 ^ 63) (heap : 32768 ≤ env.heapSize)
+    (heapMax : env.heapSize ≤ Svm.heapMax) (budget : Svm.heapCost env.heapSize + N ≤ cu)
+    {B' : ByteArray} {t' : Svm.TxnCtx} (size : B'.size = sr.buffer.size)
+    (run : ∀ r2 : UInt64, ∃ out : VmState, ∃ F : Nat, runFuel rc.prog defaultSyscallHandler F
+        (MainnetBench.scenarioVm rc.image rc.prog sr.buffer
+          (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) r2) = .halt .ok out ∧
+      out.getReg 0 = 0 ∧
+      out.cu = Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int) - OfNat.ofNat N ∧
+      out.mem.input.data = B')
+    (back : Svm.deserializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false
+      sr.preLens B' = (.ok (), t')) :
+    Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
+      ⟨t', cu - Svm.heapCost env.heapSize - N, .ok ()⟩ :=
+  bpfExecute_of_runWith invoke env rc (keyRel_default _ _ · _) ok input regions small cu N hcu heap
+    heapMax budget size run back
 
 /-! ## The instruction -/
 
