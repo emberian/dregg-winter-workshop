@@ -601,3 +601,29 @@ fn the_fold_is_the_weighed_sum_of_the_slots() {
         assert_eq!(co.fold_instances(&seg, sv, &r), by_def, "sv {sv} n {n}");
     }
 }
+
+/// The lane run writes the slots of [`ArxProgram::slot`], for every program and part shape.
+#[test]
+fn the_lane_run_writes_the_honest_slots() {
+    let programs = [mini(32), mini(64), products(), ArxProgram::from_bytes(BLAKE3).unwrap(), ArxProgram::from_bytes(SHA256).unwrap(), ArxProgram::from_bytes(SHA512).unwrap()];
+    let mut rng = dsig_field::rng::SplitMix64::new(37);
+    for p in &programs {
+        for count in [2usize, 6, 18, 40] {
+            if !p.mul_pairs().is_empty() && !count.is_power_of_two() {
+                continue;
+            }
+            let n = ArxCo::capacity(p, count);
+            let layout = layout_for(p, n, &[]);
+            let co = ArxCo::in_layout(p, &layout, "arx", n).unwrap();
+            let ins: Vec<Vec<u64>> = (0..n)
+                .map(|_| (0..p.inputs).map(|_| match rng.next_u64() % 4 { 0 => 0, 1 => u64::MAX, _ => rng.next_u64() } & mask(p.width)).collect())
+                .collect();
+            let mut by_lanes: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
+            let mut by_slot = by_lanes.clone();
+            co.fill(&layout, &ins, &mut by_lanes);
+            let slots: Vec<Vec<u64>> = ins.iter().map(|x| p.slot(x)).collect();
+            co.write_slots(&layout, &mut by_slot, &slots);
+            assert_eq!(by_lanes, by_slot, "w {} n {n}", p.width);
+        }
+    }
+}
