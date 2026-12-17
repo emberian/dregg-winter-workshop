@@ -6,10 +6,12 @@
 //!   key, `n` copies in one proof, chained by the sidecar's chain pin ([`ChainPin`],
 //!   `Dsig.Sidecar.Succinct.chain_claim`). Copy `c` reads a 48-byte ZCash-compressed key and its
 //!   inclusion bit, decodes the key to a point `P` of `G1` (flags, `x < p`, `y² = x³ + 4`, the sign
-//!   bit, `[r] P = O`: `Key.smul_r`), and carries the running sum `(f, X, Y)` (`O` when `f = 1`)
-//!   from copy `c - 1`, adding `P` when the inclusion bit is one (`Key.sum_step`). The chain starts
-//!   at `O` (`init = (1, 0, 0)`) and ends at `fin = (0, apk.x, apk.y)`: the last copy's sum out is
-//!   the aggregate key `apk` of the included keys.
+//!   bit, and the `G1` test `[|z|] ([|z|] P) = -endo P` by two 64-bit ladders: `Key.endo_test`,
+//!   which gives `[r] P = O` by `DsigReal.Bls12381Group.endoG1`), and carries the running sum
+//!   `(f, X, Y)` (`O` when `f = 1`) from copy `c - 1`, adding `P` when the inclusion bit is one
+//!   (`Key.sum_step`). The chain starts at `O` (`init = (1, 0, 0)`) and ends at
+//!   `fin = (0, apk.x, apk.y)`: the last copy's sum out is the aggregate key `apk` of the included
+//!   keys.
 //! * **the pairing** (`Dsig.Sidecar.Bls.PairingCircuit`, `circuits/bls_pairing.qcir`): one copy
 //!   per aggregate. Its committed `H`, `apk` are its public bits packed (`packs_sound`), and the
 //!   Miller-loop product `e(apk, H) · e(-g1, S)` has a residue witness, so its final exponentiation

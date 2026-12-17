@@ -21,8 +21,8 @@ BLS12-381's base field), `bls_pairing_sepolia.wit` its input vector for the Sepo
 sync-committee aggregate of `Dsig.Bls12381.Vectors` (elements of 48 little-endian bytes).
 `bls_key.qcir` is the BLS12-381 key copy circuit (`Dsig.Sidecar.Bls.Key`); `bls_keys_sepolia.wit`
 the input vectors of the 512 Sepolia committee keys with their participation bits, chained from
-the identity (3584 elements of 48 bytes per copy; 88 MB, not committed: `circuits/.gitignore`),
-and `bls_keys_sepolia8.wit` its first eight copies; `bls_keys_1000.wit` (172 MB, not committed)
+the identity (1970 elements of 48 bytes per copy; 48 MB, not committed: `circuits/.gitignore`),
+and `bls_keys_sepolia8.wit` its first eight copies; `bls_keys_1000.wit` (95 MB, not committed)
 the 1,000-key measurement batch (the 512 committee keys, then the first 488 again, all included).
 Before writing them the emitter checks that every copy satisfies the circuit and that each chain
 ends at the aggregate of its included keys. -/

@@ -5,7 +5,7 @@ import Dsig.Bls12381.Vectors
 /-!
 # `Dsig.Sidecar.Bls.KeyWitness` — the input vectors of `Key.circuit` for a chain of keys
 
-`copy key b S` fills the 3584 input slots of one copy (`Dsig.Sidecar.Bls.Key`, layout table
+`copy key b S` fills the 1970 input slots of one copy (`Dsig.Sidecar.Bls.Key`, layout table
 there) for the 48-byte compressed key `key`, inclusion bit `b` and running sum in `S`, and
 returns the running sum out; it is `none` when the key does not decode to an affine point.
 `chain keys bits` runs the copies one after another from the identity, each copy's sum in the
@@ -39,24 +39,24 @@ def repOf : Pt Fp → Fp × Fp × Fp
 /-- `a⁻¹`, `0` at `0`. -/
 def inv0 (a : Fp) : Fp := if a = 0 then 0 else Fp.inv a
 
-/-- The steps of `[r] P`: per step `j`, the doubling's and (on a set bit, before the last step)
-the addition's slope, inverse, `x`, `y`. -/
+/-- The steps of the two ladders by `xAbs`: per step `j`, the doubling's slope, `x`, `y`, and
+on a set bit the addition's slope, inverse, `x`, `y`, adding the ladder's start (`P`, then
+`[xAbs] P` from step 63). -/
 def putSteps (a : Array Fp) (x y : Fp) : Array Fp :=
-  ((List.range nSteps).foldl (fun (st : Array Fp × Fp × Fp) j =>
-    let (a, xq, yq) := st
-    let b := stepBase j
-    let i := inv0 (yq + yq)
-    let l := 3 * (xq * xq) * i
+  ((List.range nSteps).foldl (fun (st : Array Fp × Nat × Fp × Fp × Fp × Fp) j =>
+    let (a, b, xq, yq, xb, yb) := st
+    let (xb, yb) := if j = ladder then (xq, yq) else (xb, yb)
+    let l := 3 * (xq * xq) * inv0 (yq + yq)
     let xd := l * l - xq - xq
     let yd := l * (xq - xd) - yq
-    let a := (((a.set! b l).set! (b + 1) i).set! (b + 2) xd).set! (b + 3) yd
-    if rb j && j + 1 < nSteps then
-      let i := inv0 (x - xd)
-      let l := (y - yd) * i
-      let x3 := l * l - xd - x
+    let a := ((a.set! b l).set! (b + 1) xd).set! (b + 2) yd
+    if zb j then
+      let i := inv0 (xb - xd)
+      let l := (yb - yd) * i
+      let x3 := l * l - xd - xb
       let y3 := l * (xd - x3) - yd
-      ((((a.set! (b + 4) l).set! (b + 5) i).set! (b + 6) x3).set! (b + 7) y3, x3, y3)
-    else (a, xd, yd)) (a, x, y)).1
+      ((((a.set! (b + 3) l).set! (b + 4) i).set! (b + 5) x3).set! (b + 6) y3, b + 7, x3, y3, xb, yb)
+    else (a, b + 3, xd, yd, xb, yb)) (a, stepBase 0, x, y, x, y)).1
 
 /-- **One copy**: the input vector for key `key`, inclusion bit `b` and running sum in `S`, and
 the running sum out; `none` when the key does not decode to an affine point. -/
@@ -140,6 +140,6 @@ def copy1 : Option (Array Fp × Pt Fp) := copy0.bind fun c => copy key1 true c.2
 #guard (copy0.map fun c => checksVanish circuit (c.1.set! 1 ((1 : Fp) - c.1[1]!))) == some false
 #guard (copy0.map fun c => (encodeWitness c.1).size) == some (inSize * 48)
 #guard (sepolia8.map fun c => c.1.all (checksVanish circuit)) == some true
-#guard (sepolia8.map fun c => fnv1a64 (encodeAll c.1)) == some 1787353244168292769
+#guard (sepolia8.map fun c => fnv1a64 (encodeAll c.1)) == some 14753369942374909262
 
 end Dsig.Sidecar.Bls.Key.Witness

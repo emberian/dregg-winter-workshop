@@ -16,7 +16,10 @@ systems' soundness:
   public signature bits spell `sig`;
 * `keys` are the key copies' public 48-byte keys whose inclusion bit is set, in order.
 
-`accepts_sound`: `Accepts msg keys sig → blsVerify msg keys sig = true`, through
+`accepts_sound`: given `Dsig.Bls12381.EndoG1` (the key circuit's `G1` test implies `[r] P = O`;
+proved from Mathlib's group law of `E1` in `DsigReal.Bls12381Group.endoG1`, and
+`DsigReal.Bls.accepts_sound` states this theorem without the hypothesis),
+`Accepts msg keys sig → blsVerify msg keys sig = true`, through
 `Dsig.Bls12381.blsVerify_of_witness`: `Key.keyBatch_sound` gives the keys' decodings, their
 subgroup membership and `aggregate pks = apk`; `PairingCircuit.sig_sound` with
 `Dsig.Bls12381.decodeG2_eq` gives `decodeG2 sig = some S` and `InG2 S`; `core_sound` gives the
@@ -45,13 +48,14 @@ def Accepts (msg : List UInt8) (keys : List (List UInt8)) (sig : List UInt8) : P
     keys = ((List.range n).filter fun c => decide (Key.blk kin c Key.incl = 1)).map
       fun c => Key.keyBytes (Key.blk kin c)
 
-/-- **Soundness of BLS aggregate verification by the two sidecar circuits.** For every message,
-key list and signature: if the key proof and the pairing proof hold, linked as `Accepts` says,
-then `blsVerify msg keys sig = true`. -/
-theorem accepts_sound {msg : List UInt8} {keys : List (List UInt8)} {sig : List UInt8}
-    (h : Accepts msg keys sig) : blsVerify msg keys sig = true := by
+/-- **Soundness of BLS aggregate verification by the two sidecar circuits.** Given `EndoG1`
+(discharged by `DsigReal.Bls12381Group.endoG1`), for every message, key list and signature: if
+the key proof and the pairing proof hold, linked as `Accepts` says, then
+`blsVerify msg keys sig = true`. -/
+theorem accepts_sound (hE : EndoG1) {msg : List UInt8} {keys : List (List UInt8)}
+    {sig : List UInt8} (h : Accepts msg keys sig) : blsVerify msg keys sig = true := by
   obtain ⟨n, kin, pin, hn, hk, hones, hstart, hlink, hend, hp, hH, hsig, hkeys⟩ := h
-  obtain ⟨-, pks, hdec, hg1, hagg⟩ := Key.keyBatch_sound n hn hk hones hstart hlink
+  obtain ⟨-, pks, hdec, hg1, hagg⟩ := Key.keyBatch_sound hE n hn hk hones hstart hlink
   have happ : aggregate pks = PairingCircuit.apkOf pin := by
     rw [hagg]
     simp only [Key.chainOuts, List.map_cons, List.map_nil, List.cons.injEq] at hend
