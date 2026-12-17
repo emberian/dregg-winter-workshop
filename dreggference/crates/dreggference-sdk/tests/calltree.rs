@@ -57,7 +57,7 @@ const INSTANCE: u64 = 17;
 const ASSET: u64 = 0xA55E_0001;
 const LIMIT: u64 = 12;
 const AMOUNT: u64 = 3;
-const TARGET: (u64, u64) = (ASSET, 1);
+const TARGET: dregg_authmesh::Target = dregg_authmesh::Target::index(ASSET, 1);
 type PublicKey = [u8; MLDSA44_PK_LEN];
 
 fn calltree_spec(

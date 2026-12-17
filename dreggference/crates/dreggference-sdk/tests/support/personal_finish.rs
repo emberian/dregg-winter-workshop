@@ -62,7 +62,7 @@ fn public_service(
         holder_key,
         slot: 3,
         host_id: kernel,
-        target: (u64::from_le_bytes(*b"FINISH01"), id),
+        target: dregg_authmesh::Target::index(u64::from_le_bytes(*b"FINISH01"), id),
     };
     (host, right)
 }

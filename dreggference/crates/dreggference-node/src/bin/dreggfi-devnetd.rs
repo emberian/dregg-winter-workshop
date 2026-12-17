@@ -6602,7 +6602,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
         }
     }
     let (status, resp) = match (method, path) {
-        ("GET", "/health") => (200, json!({"ok": true, "network": "solana-devnet"})),
+        ("GET", "/health") => (200, json!({"ok": true, "network": state.lock().unwrap().cfg.network.clone()})),
         ("GET", "/v1/status") => handle_status(&state),
         ("GET", "/v1/inference/status") => (200, inference_status::read()),
         ("GET", "/v1/sync") => {
@@ -6863,6 +6863,12 @@ fn cmd_serve(
     let fiat_committee = fiat::FiatCommittee::load(state_dir, &pqtlsn_seats, cfg.pqtlsn_seat_pins_hex.is_some())?;
     let admin_token = load_or_init_admin_token(state_dir)?;
     let publisher = association::load_or_init_publisher(state_dir)?;
+    // A relay started from another relay's public config.json (with its own relayer key and
+    // association_publisher removed) publishes association roots under a key of its own.
+    if cfg.association_publisher.is_none() {
+        cfg.association_publisher = Some(publisher.pubkey().to_string());
+        pool_deployment::save_config(state_dir, &cfg)?;
+    }
     if cfg.association_publisher.as_deref() != Some(publisher.pubkey().to_string().as_str()) {
         return Err("config.json association_publisher is not the key in association_publisher.key".into());
     }
@@ -6905,7 +6911,8 @@ fn cmd_serve(
 
     let listener = TcpListener::bind(bind).map_err(|e| format!("bind {bind}: {e}"))?;
     eprintln!(
-        "[dreggfi-devnetd] LIVE on http://{bind} | network=solana-devnet | min_tier={min_tier:?} | program={} | verifier={} | pool5={} | amm={}",
+        "[dreggfi-devnetd] LIVE on http://{bind} | network={} | min_tier={min_tier:?} | program={} | verifier={} | pool5={} | amm={}",
+        cfg.network,
         cfg.dreggfi_program_id,
         cfg.dsig_verifier_program_id,
         cfg.pool5_pda,
@@ -7375,7 +7382,7 @@ mod tests {
             panic!("an authmesh_presentation witness");
         };
         assert_eq!(keys, vec![root_key]);
-        assert_eq!((claim.caller, claim.target, claim.tag.as_slice()), (9, (71, 42), &[3u8; 4][..]));
+        assert_eq!((claim.caller, claim.target, claim.tag.as_slice()), (9, dregg_authmesh::Target::index(71, 42), &[3u8; 4][..]));
         let CallAuthority::Chain(links) = &claim.authority else {
             panic!("a chain");
         };

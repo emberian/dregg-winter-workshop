@@ -159,7 +159,7 @@ fn only_a_current_named_solver_can_endorse_an_order() {
         ..terms
     };
     let other = SolverService {
-        target: (51, 18),
+        target: dregg_authmesh::Target::index(51, 18),
         ..service()
     };
     let foreign = SolverService {
