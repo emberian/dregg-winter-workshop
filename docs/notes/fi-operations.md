@@ -23,18 +23,19 @@ and Fiat–Shamir soundness for that profile are still under study.
 | Process | Host | Responsibility |
 |---|---|---|
 | Caddy | anchor | HTTPS and WSS, with separate control and compute paths per network |
-| `dreggfi-demo-gateway` | workhorse | Static web, bounded wallet RPC, lab routing, model and offer reads |
+| `dreggfi-demo-gateway` | workhorse | Static web, bounded wallet RPC, lab routing, model and offer reads. Runs `gateway --config /opt/dreggfi-demo/network.json` |
 | `dreggfi-bonsai-proxy.socket` | workhorse | Pass the two streams to the private operator via Tailscale |
 | `dreggfi-bonsai-eth-proxy.socket` | workhorse | Pass Sepolia control and compute via Tailscale |
 | `dreggfi-eth-activity.timer` | workhorse | Refresh the public Sepolia receipt cache every 24 seconds after completion |
 | `dreggfi-bonsai-eth` | persvati | Verify the grant and funding, share the device lock with Solana, journal vouchers and collect against ETH escrow |
-| `dreggfi-lab` | workhorse | Isolated market, projection and tab operations with disposable inputs |
+| `dreggfi-lab` | workhorse | Isolated market, projection and tab operations with disposable inputs. The unit runs `protocol_lab_serve`, which is a cargo example of `dreggference-node`, not an installed binary target |
 | `dreggfi-relay` | hbox | Pool ledger, encrypted delivery, wallet submissions, native deposit and PayWord history reconciliation |
 | `dreggfi-sponsor` | hbox | Persistent submission journal, signature budget, verification stages and worker collection |
 | `dreggfi-model` | persvati | GGUF digest and optional client reports |
 | `dreggfi-bonsai` | persvati | One private lease at a time, encrypted GPU projections and durable vouchers |
 
-The [unit files and gateway](../../dreggference/web/ops) are in the workshop. Caddy lives in `dregg-infra/edge/anchor/Caddyfile`. The relay and worker have private listeners. WSS terminates at the edge. The gateway can observe the grant, sizes and timing. The buyer retains the prompt, secret probes, decryption material and result. The worker learns the lease and encrypted requests. This transport provides no network anonymity guarantee.
+The [unit files and gateway](../../dreggference/web/ops) are in the workshop. Caddy lives in `dregg-infra/edge/anchor/Caddyfile`.
+Each network has one description under [ops/network](../../dreggference/web/ops/network): `devnet.json` holds the addresses of these four hosts and `local.json` a loopback stack. The gateway reads its `gateway` object, `market-node` its `market` object and `fi-stack` its `stack` object. No address is compiled into the gateway. The relay and worker have private listeners. WSS terminates at the edge. The gateway can observe the grant, sizes and timing. The buyer retains the prompt, secret probes, decryption material and result. The worker learns the lease and encrypted requests. This transport provides no network anonymity guarantee.
 
 ## Sepolia installation
 
