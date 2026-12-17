@@ -1,5 +1,4 @@
 import RvLift.Isa.Decode
-import Std.Tactic.BVDecide
 
 /-!
 # Decoding inverts encoding
@@ -14,48 +13,104 @@ names.
 
 namespace RvLift.Isa
 
+/-- Field equations, compared as numbers: every operand's value below its bound. -/
+macro "fields_nat" : tactic => `(tactic| (
+  simp only [opcode, rdF, funct3, rs1F, rs2F, funct7, immI, immS, immB, immU, immJ,
+    BitVec.extractLsb'_toNat, BitVec.toNat_append_eq_mul_add, Nat.shiftRight_eq_div_pow,
+    Nat.reducePow, Nat.div_one, Nat.pow_zero, BitVec.ofNat_eq_ofNat, BitVec.toNat_ofNat,
+    Nat.reduceMod] at *))
+
 theorem fields_R (f7 : BitVec 7) (b c : BitVec 5) (f3 : BitVec 3) (d : BitVec 5) (o : BitVec 7) :
     opcode (f7 ++ b ++ c ++ f3 ++ d ++ o) = o ∧ rdF (f7 ++ b ++ c ++ f3 ++ d ++ o) = d ∧
     funct3 (f7 ++ b ++ c ++ f3 ++ d ++ o) = f3 ∧ rs1F (f7 ++ b ++ c ++ f3 ++ d ++ o) = c ∧
     rs2F (f7 ++ b ++ c ++ f3 ++ d ++ o) = b ∧ funct7 (f7 ++ b ++ c ++ f3 ++ d ++ o) = f7 := by
-  simp only [opcode, rdF, funct3, rs1F, rs2F, funct7]; bv_decide
+  have := f7.isLt; have := b.isLt; have := c.isLt; have := f3.isLt; have := d.isLt; have := o.isLt
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> apply BitVec.eq_of_toNat_eq <;> fields_nat <;> omega
 
 theorem fields_I (imm : BitVec 12) (c : BitVec 5) (f3 : BitVec 3) (d : BitVec 5) (o : BitVec 7) :
     opcode (imm ++ c ++ f3 ++ d ++ o) = o ∧ rdF (imm ++ c ++ f3 ++ d ++ o) = d ∧
     funct3 (imm ++ c ++ f3 ++ d ++ o) = f3 ∧ rs1F (imm ++ c ++ f3 ++ d ++ o) = c ∧
     immI (imm ++ c ++ f3 ++ d ++ o) = imm := by
-  simp only [opcode, rdF, funct3, rs1F, immI]; bv_decide
+  have := imm.isLt; have := c.isLt; have := f3.isLt; have := d.isLt; have := o.isLt
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> apply BitVec.eq_of_toNat_eq <;> fields_nat <;> omega
 
 theorem fields_S (imm : BitVec 12) (b c : BitVec 5) (f3 : BitVec 3) (o : BitVec 7) :
     let w := imm.extractLsb' 5 7 ++ b ++ c ++ f3 ++ imm.extractLsb' 0 5 ++ o
     opcode w = o ∧ funct3 w = f3 ∧ rs1F w = c ∧ rs2F w = b ∧ immS w = imm := by
-  simp only [opcode, funct3, rs1F, rs2F, immS]; bv_decide
+  have := b.isLt; have := c.isLt; have := f3.isLt; have := o.isLt
+  obtain ⟨q, r, hr, hq, e⟩ : ∃ q r, r < 32 ∧ q < 128 ∧ imm.toNat = 32 * q + r :=
+    ⟨imm.toNat / 32, imm.toNat % 32, by omega, by omega, by omega⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> apply BitVec.eq_of_toNat_eq <;> fields_nat <;> rw [e] at * <;> omega
+
+/-- The B immediate reassembled from its four fields and a zero low bit. -/
+theorem immB_parts (imm : BitVec 13) (h : imm.extractLsb' 0 1 = 0) :
+    imm.extractLsb' 12 1 ++ imm.extractLsb' 11 1 ++ imm.extractLsb' 5 6 ++ imm.extractLsb' 1 4 ++
+      (0 : BitVec 1) = imm := by
+  have h' := congrArg BitVec.toNat h
+  apply BitVec.eq_of_toNat_eq; fields_nat; omega
 
 theorem fields_B (imm : BitVec 13) (b c : BitVec 5) (f3 : BitVec 3) (o : BitVec 7)
     (h : imm.extractLsb' 0 1 = 0) :
     let w := imm.extractLsb' 12 1 ++ imm.extractLsb' 5 6 ++ b ++ c ++ f3 ++ imm.extractLsb' 1 4 ++
       imm.extractLsb' 11 1 ++ o
     opcode w = o ∧ funct3 w = f3 ∧ rs1F w = c ∧ rs2F w = b ∧ immB w = imm := by
-  simp only [opcode, funct3, rs1F, rs2F, immB]; bv_decide
+  have hp := immB_parts imm h
+  generalize imm.extractLsb' 12 1 = A at *
+  generalize imm.extractLsb' 11 1 = D at *
+  generalize imm.extractLsb' 5 6 = B6 at *
+  generalize imm.extractLsb' 1 4 = C4 at *
+  subst hp
+  have := A.isLt; have := D.isLt; have := B6.isLt; have := C4.isLt
+  have := b.isLt; have := c.isLt; have := f3.isLt; have := o.isLt
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  rotate_left 4
+  · simp only [immB]
+    congr 1; congr 1; congr 1; congr 1
+    all_goals apply BitVec.eq_of_toNat_eq; fields_nat; omega
+  all_goals apply BitVec.eq_of_toNat_eq; fields_nat; omega
 
 theorem fields_U (imm : BitVec 20) (d : BitVec 5) (o : BitVec 7) :
     opcode (imm ++ d ++ o) = o ∧ rdF (imm ++ d ++ o) = d ∧ immU (imm ++ d ++ o) = imm := by
-  simp only [opcode, rdF, immU]; bv_decide
+  have := imm.isLt; have := d.isLt; have := o.isLt
+  refine ⟨?_, ?_, ?_⟩ <;> apply BitVec.eq_of_toNat_eq <;> fields_nat <;> omega
+
+/-- The J immediate reassembled from its four fields and a zero low bit. -/
+theorem immJ_parts (imm : BitVec 21) (h : imm.extractLsb' 0 1 = 0) :
+    imm.extractLsb' 20 1 ++ imm.extractLsb' 12 8 ++ imm.extractLsb' 11 1 ++ imm.extractLsb' 1 10 ++
+      (0 : BitVec 1) = imm := by
+  have h' := congrArg BitVec.toNat h
+  apply BitVec.eq_of_toNat_eq; fields_nat; omega
 
 theorem fields_J (imm : BitVec 21) (d : BitVec 5) (o : BitVec 7) (h : imm.extractLsb' 0 1 = 0) :
     let w := imm.extractLsb' 20 1 ++ imm.extractLsb' 1 10 ++ imm.extractLsb' 11 1 ++
       imm.extractLsb' 12 8 ++ d ++ o
     opcode w = o ∧ rdF w = d ∧ immJ w = imm := by
-  simp only [opcode, rdF, immJ]; bv_decide
+  have hp := immJ_parts imm h
+  generalize imm.extractLsb' 20 1 = A at *
+  generalize imm.extractLsb' 12 8 = D8 at *
+  generalize imm.extractLsb' 11 1 = C at *
+  generalize imm.extractLsb' 1 10 = B10 at *
+  subst hp
+  have := A.isLt; have := D8.isLt; have := C.isLt; have := B10.isLt; have := d.isLt; have := o.isLt
+  refine ⟨?_, ?_, ?_⟩
+  rotate_left 2
+  · simp only [immJ]
+    congr 1; congr 1; congr 1; congr 1
+    all_goals apply BitVec.eq_of_toNat_eq; fields_nat; omega
+  all_goals apply BitVec.eq_of_toNat_eq; fields_nat; omega
 
 theorem toFin_rbits (r : Reg) : (rbits r).toFin = r := rfl
 
 theorem shift_fields (f6 : BitVec 6) (sh : BitVec 6) :
-    (f6 ++ sh).extractLsb' 6 6 = f6 ∧ (f6 ++ sh).extractLsb' 0 6 = sh := by bv_decide
+    (f6 ++ sh).extractLsb' 6 6 = f6 ∧ (f6 ++ sh).extractLsb' 0 6 = sh := by
+  have := f6.isLt; have := sh.isLt
+  refine ⟨?_, ?_⟩ <;> apply BitVec.eq_of_toNat_eq <;> fields_nat <;> omega
 
 theorem shiftw_fields (f6 : BitVec 6) (sh : BitVec 5) :
     (f6 ++ (0 : BitVec 1) ++ sh).extractLsb' 5 7 = f6 ++ (0 : BitVec 1) ∧
-    (f6 ++ (0 : BitVec 1) ++ sh).extractLsb' 0 5 = sh := by bv_decide
+    (f6 ++ (0 : BitVec 1) ++ sh).extractLsb' 0 5 = sh := by
+  have := f6.isLt; have := sh.isLt
+  refine ⟨?_, ?_⟩ <;> apply BitVec.eq_of_toNat_eq <;> fields_nat <;> omega
 
 /-- An instruction `encode` can express: B and J offsets are even. -/
 def Instr.Encodable : Instr → Prop
