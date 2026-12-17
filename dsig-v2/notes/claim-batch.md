@@ -1,7 +1,7 @@
 # Claim batch: the slab's claims reduced to one before the opening
 
 `crates/dsig-slab/src/claim_batch.rs`, used by `SlabProver::open*` / `SlabVerifier::finish*`
-whenever a proof has two claims or more, and by `dsig-compress` (Akita wrap, LaBinius71), whose
+whenever a proof has two claims or more, and by `dsig-compress` (OuterLab71 wrap, LaBinius71), whose
 own dense `batch.rs` it replaces. Lean: `Dsig/Spine/ClaimBatch.lean` (spec-locked).
 
 ## 1. Why

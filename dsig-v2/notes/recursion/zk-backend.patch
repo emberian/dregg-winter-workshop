@@ -239,7 +239,7 @@ diff -ru -x examples m/panzk/crates/panzk-zkvm/src/sem_vm.rs b/panzk/crates/panz
 +        r
      }
  
-     /// Unified proving entry point across all three opening backends (`BinPcs`, `Akita`, `Zk`).
+     /// Unified proving entry point across all three opening backends (`BinPcs`, `OuterLab71`, `Zk`).
 @@ -3165,7 +3185,7 @@
  #[derive(Clone, Debug, PartialEq, Eq)]
  pub struct SemVmZkProof {

@@ -166,7 +166,7 @@ The native `paid-inference` tool also pairs a local worker with a replaying buye
 
 == Sharing a weight evaluation across positions
 
-The registered service uses per-matrix `Standard128` Akita openings. To see where time goes, isolate the projection. Suppose the same matrix acts on $T$ rows. Zero-pad each dimension to a power of two and write a tilde for multilinear extension. Bind $X$ and $Y$ before drawing token and output points $bold(r)_t, bold(r)_n$ in the degree-five extension of $FF_p$. If $d=ceil(log_2 K)$, the claim is
+The registered service uses per-matrix `Standard128` OuterLab71 openings. To see where time goes, isolate the projection. Suppose the same matrix acts on $T$ rows. Zero-pad each dimension to a power of two and write a tilde for multilinear extension. Bind $X$ and $Y$ before drawing token and output points $bold(r)_t, bold(r)_n$ in the degree-five extension of $FF_p$. If $d=ceil(log_2 K)$, the claim is
 
 $ tilde(Y)(bold(r)_t, bold(r)_n) = sum_(k in {0,1}^d)
  tilde(X)(bold(r)_t, k) tilde(W)(bold(r)_n, k). $
@@ -206,7 +206,7 @@ This transform example uses generated weights and operates in a field. The node 
 
 == A verifier without the weight file
 
-Separate Akita openings at $T=1$ on the benchmark shapes cost 355 ms to prove and 38.3 ms to verify for attention, 998 ms and 69.6 ms for the MLP, including the projection proof. A checkpoint lets one proximity proof serve several projection claims. It changes both the commitment and what the verifier must have in hand.
+Separate OuterLab71 openings at $T=1$ on the benchmark shapes cost 355 ms to prove and 38.3 ms to verify for attention, 998 ms and 69.6 ms for the MLP, including the projection proof. A checkpoint lets one proximity proof serve several projection claims. It changes both the commitment and what the verifier must have in hand.
 
 === One table for a set of projections
 
@@ -289,7 +289,7 @@ The test `vrf_inverse_cdf_boundary_tamper_after_batched_block_is_rejected` uses 
 
 === What batching costs
 
-The projection benchmark excludes computing the supplied products. It ran with `--release` on a 12-core desktop CPU (P-cores only, AVX2). It uses Bonsai-2B shapes with synthetic `PTQ1_0` effective weights (random trits and `f16` group-128 scales), and both matrices share one $2^(25)$-cell checkpoint. Times are the best of five runs, in milliseconds. Machine load rose during the last rows. The one-time checkpoint commit took `4,836 ms`, against `254 ms` and `645 ms` for the two per-matrix `Akita` commits.
+The projection benchmark excludes computing the supplied products. It ran with `--release` on a 12-core desktop CPU (P-cores only, AVX2). It uses Bonsai-2B shapes with synthetic `PTQ1_0` effective weights (random trits and `f16` group-128 scales), and both matrices share one $2^(25)$-cell checkpoint. Times are the best of five runs, in milliseconds. Machine load rose during the last rows. The one-time checkpoint commit took `4,836 ms`, against `254 ms` and `645 ms` for the two per-matrix `OuterLab71` commits.
 
 #{
   set text(size: 7.6pt)

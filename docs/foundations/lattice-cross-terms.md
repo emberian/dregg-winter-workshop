@@ -137,7 +137,7 @@ a specified last false diagonal, the number of accepting n-coin tuples
 times |C| is at most (n + 1) |C|ⁿ. The mixed message may be any function
 of the earlier coins. The result assumes a duplicate-free challenge list.
 
-### Does the same fold help Akita?
+### Does the same fold help OuterLab71?
 
 [OuterLab](../../dsig-v2/crates/dsig-lattice-pcs/src/outer_lab.rs)
 knows the sum of the diagonals. For a linear round of arity r, keep the
@@ -149,4 +149,4 @@ this models 1,068–2,136 B per proof. Committed rounds pay for an image
 of the terms and carry their digits. At r = 12 replacing five committed
 elements by 22 direct elements would add 9,078 B to that message.
 Revisit the schedule, grinding retries and extraction together. The
-sequential experiment has no effect on existing Akita or BinPcs receipts.
+sequential experiment has no effect on existing OuterLab71 or BinPcs receipts.

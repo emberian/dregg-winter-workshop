@@ -29,7 +29,7 @@ with a 128-bit sound `Ring71` lattice commitment and opening:
 
 One Fiat-Shamir sponge runs end-to-end. Both commitment blinder seeds and bridge masks are
 sampled from the OS CSPRNG (`XofRng::from_os()`); `prove_wrapped_with_rng` is available for
-deterministic tests. `WrapParams` caches expanded `AkitaParams` in a process-wide `OnceLock`
+deterministic tests. `WrapParams` caches expanded `OuterLab71Params` in a process-wide `OnceLock`
 keyed by `(bit_vars, mask_counts)`, reducing repeated setup/verify CRS cost from `~74–99 ms`
 to `0.000 ms`.
 
@@ -220,4 +220,4 @@ planes), the int8/int16 path avoids NTT transforms completely.
   residual, pre-tail `8 L B_ext` binding norm, and 128-bit tier ranks, while the JL lemma itself
   is cited (`[BS23, Lemma 2.2]`) and the full recursive extractor remains a hypothesis of
   `wrap_end_to_end_sound`.
-- **Tables above `2^26` bits** (`88` signatures) remain outside `AkitaShape`.
+- **Tables above `2^26` bits** (`88` signatures) remain outside `OuterLab71Shape`.

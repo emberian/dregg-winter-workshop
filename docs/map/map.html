@@ -1038,7 +1038,7 @@ bitmap512.<span class="fn">consume_strict_at_most_once</span>(tick_seq)?; <span 
     <div class="flow-header">
       <div>
         <h3>(D) Confidential AI: 1-Server FHE/PIR vs. <code>(t, N)</code> Multi-Custodian MPC + <code>0-of-N</code> ZK</h3>
-        <div class="flow-sub">Two complementary confidentiality regimes with zero leaked prompts or activations: single-server RLWE/FHE (<code>BsgsSubringEngine</code> EpochPIR, <code>C127</code> <code>Celeritas/Argand</code>, <code>0</code>-round <code>RLWE-IPFE</code>) and <code>(t, N)</code> malicious MPC (<code>Algebraic3</code> Silent-PCG <code>2B</code> + <code>1 TiB MaliciousTreeRam</code> DORAM) welded into a standalone <code>coAkita71</code> <code>0-of-N</code> ZK receipt.</div>
+        <div class="flow-sub">Two complementary confidentiality regimes with zero leaked prompts or activations: single-server RLWE/FHE (<code>BsgsSubringEngine</code> EpochPIR, <code>C127</code> <code>Celeritas/Argand</code>, <code>0</code>-round <code>RLWE-IPFE</code>) and <code>(t, N)</code> malicious MPC (<code>Algebraic3</code> Silent-PCG <code>2B</code> + <code>1 TiB MaliciousTreeRam</code> DORAM) welded into a standalone <code>coOuterLab71</code> <code>0-of-N</code> ZK receipt.</div>
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
         <span class="badge b-mpc">0-of-N Public ZK Receipt</span>
@@ -1087,7 +1087,7 @@ bitmap512.<span class="fn">consume_strict_at_most_once</span>(tick_seq)?; <span 
             <line x1="188" y1="270" x2="226" y2="246" stroke="var(--teal)" stroke-width="1.8" marker-end="url(#arr-acc)"/>
 
             <rect x="232" y="192" width="136" height="88" rx="6" fill="var(--violet-soft)" stroke="var(--violet)"/>
-            <text x="300" y="211" text-anchor="middle" font-size="10.1" font-weight="700" fill="var(--violet)" font-family="var(--font-mono)">coAkita71 Weld</text>
+            <text x="300" y="211" text-anchor="middle" font-size="10.1" font-weight="700" fill="var(--violet)" font-family="var(--font-mono)">coOuterLab71 Weld</text>
             <text x="300" y="227" text-anchor="middle" font-size="9.2" fill="var(--fg-soft)">40b smudged Z lift</text>
             <text x="300" y="242" text-anchor="middle" font-size="9.2" fill="var(--fg-soft)">0 MPC hashes commit</text>
             <text x="300" y="257" text-anchor="middle" font-size="9.2" fill="var(--fg-soft)">Pre-open Ext5 gate</text>
@@ -1108,7 +1108,7 @@ bitmap512.<span class="fn">consume_strict_at_most_once</span>(tick_seq)?; <span 
           <span class="badge b-std128">0-of-N Public Soundness</span>
         </div>
       </div>
-      <pre><span class="cm">// Track 2: (t, N) Confidential MPC + 0-of-N Standalone coAkita71 Receipt</span>
+      <pre><span class="cm">// Track 2: (t, N) Confidential MPC + 0-of-N Standalone coOuterLab71 Receipt</span>
 <span class="cm">// (hfhss/crates/bonsai-model/src/co_stapled_mpc.rs + dark-ram/src/malicious_tree.rs)</span>
 
 <span class="cm">// 1. Encrypted KV/Memory Recall (3 rounds/tree Direct-RSS DPF/DCF)</span>
@@ -1121,8 +1121,8 @@ bitmap512.<span class="fn">consume_strict_at_most_once</span>(tick_seq)?; <span 
 <span class="cm">// 3. Zero-wire public projection + 40-bit smudged Z-lift (0 mod-p61 wrap)</span>
 <span class="kw">let</span> [otp_blinded] = <span class="fn">local_ternary_project</span>(P_pub_seed, [h_final]) + [client_lhl_otp];
 
-<span class="cm">// 4. Collaborative coAkita71 (0 MPC hashes in Ajtai commit, Standard128 beta>=499)</span>
-<span class="kw">let</span> receipt: <span class="ty">ConfidentialStapledReceipt</span> = <span class="fn">prove_co_akita71_audited</span>(
+<span class="cm">// 4. Collaborative coOuterLab71 (0 MPC hashes in Ajtai commit, Standard128 beta>=499)</span>
+<span class="kw">let</span> receipt: <span class="ty">ConfidentialStapledReceipt</span> = <span class="fn">prove_co_outerlab71_audited</span>(
   [otp_blinded], model_weights_digest, prompt_cm, encrypted_out_cm,
 )?; <span class="cm">// Phase-0 pre-open Ext5 gate: 0 commitments opened on invalid witness!</span>
 
@@ -1253,7 +1253,7 @@ bitmap512.<span class="fn">consume_strict_at_most_once</span>(tick_seq)?; <span 
             <rect x="366" y="42" width="152" height="104" rx="6" fill="var(--bg-card)" stroke="var(--violet)"/>
             <text x="376" y="59" font-size="10" font-weight="700" fill="var(--fg)" font-family="var(--font-mono)">P3: Blind (t, N) Seats</text>
             <text x="376" y="75" font-size="9.1" fill="var(--fg-soft)">· DiversityPolicy &lt;= t/k</text>
-            <text x="376" y="90" font-size="9.1" fill="var(--fg-soft)">· coAkita71 / coZoda</text>
+            <text x="376" y="90" font-size="9.1" fill="var(--fg-soft)">· coOuterLab71 / coZoda</text>
             <text x="376" y="105" font-size="9.1" fill="var(--fg-soft)">· Identifiable slash</text>
             <text x="376" y="120" font-size="9.1" fill="var(--emerald)">· N-way adaptor settle</text>
             <text x="376" y="135" font-size="8.9" fill="var(--muted)">Secret witness hidden</text>
@@ -1568,7 +1568,7 @@ vc.<span class="fn">verify_with_positive_era_heartbeat</span>(&amp;heartbeat_32b
     <ul class="list-tight" style="margin-top:0;">
       <li><strong>Single-Source Law #1 &amp; EVM Weld:</strong> <code>UniformZkByteVerify.lean</code> executes bit-for-bit on Rust <code>ZKU1</code> bytes; <code>emberian/jaune</code> emits the EVM contracts from Lean (<code>4,226/4,226</code> <code>Dreggference</code>+<code>Evm</code> AxiomGate theorems, <code>0</code> Mathlib, <code>0 solc</code>); <code>SLBC</code>/<code>WPRG</code>/<code>SVB6</code> artifacts are checked by <code>slab_law1_ast_gate</code> (<code>10/10</code> PASS). Outside emitted bytecode/circuits and Aeneas extraction (<code>qsag</code>), Rust host drivers agree with Lean models via compiled KATs and differential tests.</li>
       <li><strong>Different settlement claims.</strong> Solana <code>Op 91</code> consumes a verified stage. Its accumulator mode also requires a distinct whole-tip stage. The EVM bridge checks an admitted key and calls <code>verifyReceipt</code>. The direct <code>Jsp2WhirPublic</code> experiment checks a polynomial opening and public inputs for 2,594,318 gas on local Osaka Anvil. The private JoinSplit constraints and settlement are outside that measurement. See <a href="../../dreggference/evm/COMPARISON.md">the comparison tracker</a>.</li>
-      <li><strong>Active Verification Boundaries:</strong> In <code>co_akita71.rs</code>, tightening aggregate 32-bit range rings pushed the conservative <code>nv = 8</code> estimator slightly above 64 KiB (<code>67,193 B</code>; <code>nv = 6</code> stays <code>62,613 B &lt; 64 KiB</code>), and in <code>dark-ram/src/malicious_tree.rs</code> the <code>n_bits = 20</code> multi-limb test currently exceeds <code>dark-3pc-core</code>'s <code>64 MiB</code> single-frame transport cap — both tracked explicitly for tightening without weakening assertions.</li>
+      <li><strong>Active Verification Boundaries:</strong> In <code>co_outerlab71.rs</code>, tightening aggregate 32-bit range rings pushed the conservative <code>nv = 8</code> estimator slightly above 64 KiB (<code>67,193 B</code>; <code>nv = 6</code> stays <code>62,613 B &lt; 64 KiB</code>), and in <code>dark-ram/src/malicious_tree.rs</code> the <code>n_bits = 20</code> multi-limb test currently exceeds <code>dark-3pc-core</code>'s <code>64 MiB</code> single-frame transport cap — both tracked explicitly for tightening without weakening assertions.</li>
       <li><strong>Next-Pass Mycelial Integration Seams:</strong> See <strong>Tab 5 · Mycelial Seams</strong> for two proof integrations awaiting settlement and seven further integrations (Cipherclerk UI for onion/WIBE/RABE/BLE/naming, <code>CapTpVat ↔ Pool5CellPort &amp; Onion SURB</code>, <code>bushel_host.rs</code> decomposition, and L1 mounting of <code>96 B DRGBLE1</code> / <code>forced_box</code> / <code>StatelessGap</code>).</li>
     </ul>
   </div>
@@ -1817,13 +1817,13 @@ const CONSTRUCTIONS = [
     name: "(t,N) MPC + 1 TiB DORAM + ZK",
     subsys: "hfhss",
     layer: "apps",
-    archPos: { x: 336, y: 124, w: 296, h: 74, sub: "1.88s 2B · 121 MiB (363x) · coAkita71", color: "var(--sky)" },
-    algebra: "Algebraic3 Silent-PCG (2,3) RSS & 2-Seat MPC + FLIOP Ext3M61 + Direct-RSS 3-rd/tree DORAM + co_stapled_mpc -> coAkita71",
+    archPos: { x: 336, y: 124, w: 296, h: 74, sub: "1.88s 2B · 121 MiB (363x) · coOuterLab71", color: "var(--sky)" },
+    algebra: "Algebraic3 Silent-PCG (2,3) RSS & 2-Seat MPC + FLIOP Ext3M61 + Direct-RSS 3-rd/tree DORAM + co_stapled_mpc -> coOuterLab71",
     tier: "MPC",
     tierText: "t-of-N Privacy + 0-of-N Std128 ZK",
     metrics: "Bonsai-2B (d=2048, ffn=6144): 1.88 s, 121.24 MiB 24L prep (363x cut), 197,706 FLIOP · 1 TiB DORAM >220,000x vs scan · 7/8 malicious_tree pass (n_bits=20 frame-split tracked)",
     leanDepth: "proto",
-    leanSummary: "MaliciousTreeDoram.lean (15/15 #assert_std_axioms: 3-rd/tree, 1 TiB bound, VeriFSS thermometer soundness, 0-bit selective-failure immunity) + CoAkita71.lean",
+    leanSummary: "MaliciousTreeDoram.lean (15/15 #assert_std_axioms: 3-rd/tree, 1 TiB bound, VeriFSS thermometer soundness, 0-bit selective-failure immunity) + CoOuterLab71.lean",
     role: "High-throughput multi-custodian confidential inference with encrypted sublinear KV/RAG memory, WOTS+ blame, and publicly verifiable 0-of-N ZK integrity receipts.",
     theorems: [
       "directRss_saves_T_plus_3_rounds & maliciousTree_sublinear_and_1tib_bounds",
@@ -2048,7 +2048,7 @@ const CONSTRUCTIONS = [
     subsys: "dsig-v2",
     layer: "bus",
     archPos: { x: 648, y: 334, w: 296, h: 74, sub: "Hedged Lease · 0-Gas Ring71 Swap", color: "var(--teal)" },
-    algebra: "Commit-bound PQ VRF weighted leases, Ring71 tightened-box pq_adaptor_sig (k=23, m=50, beta=770), diverse (t, N) coAkita71/coZoda blind seats",
+    algebra: "Commit-bound PQ VRF weighted leases, Ring71 tightened-box pq_adaptor_sig (k=23, m=50, beta=770), diverse (t, N) coOuterLab71/coZoda blind seats",
     tier: "Standard128",
     tierText: "Standard128 (beta=770 Adaptor)",
     metrics: "0 aborts on honest adaptor adapt · 0 on-chain ZK verifier gas · automatic hedged backup promotion at t0+ttl · 4/4 workpool suites PASS",
@@ -2296,16 +2296,16 @@ const CONSTRUCTIONS = [
   },
   {
     id: "cosnarks",
-    name: "coAkita71 & coZoda (+RMFE)",
+    name: "coOuterLab71 & coZoda (+RMFE)",
     subsys: "dsig-v2",
     layer: "proofs",
     archPos: { x: 768, y: 590, w: 240, h: 74, sub: "0-of-N Std128 · RmfeBinExt320", color: "var(--emerald)" },
-    algebra: "Ring71 additive Ajtai + Ext5 BDOZ IT-MACs (coAkita71); GF(2^64)/BinExt320 IT-MACs + (96,320)_2 RMFE (coZoda)",
+    algebra: "Ring71 additive Ajtai + Ext5 BDOZ IT-MACs (coOuterLab71); GF(2^64)/BinExt320 IT-MACs + (96,320)_2 RMFE (coZoda)",
     tier: "Standard128",
     tierText: "Standard128 / Qrom128 + t-of-N ZK",
-    metrics: "coAkita71 Std128 nv=6: 62.6 KiB (nv=8 est 67.2 KiB tracked) · coZoda: 0.22-0.24 s E2E · RmfeBinExt320: 36/36 #assert_std_axioms + bit-exact Rust<->Lean KAT",
+    metrics: "coOuterLab71 Std128 nv=6: 62.6 KiB (nv=8 est 67.2 KiB tracked) · coZoda: 0.22-0.24 s E2E · RmfeBinExt320: 36/36 #assert_std_axioms + bit-exact Rust<->Lean KAT",
     leanDepth: "proto",
-    leanSummary: "CoAkita71.lean (shifted-box conditioned pRHL + 32b signed range gate + pre-open Ext5 gate), RmfeBinExt320.lean (36/36 #assert_std_axioms, algebraic interpolation uniqueness + 10 Rust<->Lean KATs)",
+    leanSummary: "CoOuterLab71.lean (shifted-box conditioned pRHL + 32b signed range gate + pre-open Ext5 gate), RmfeBinExt320.lean (36/36 #assert_std_axioms, algebraic interpolation uniqueness + 10 Rust<->Lean KATs)",
     role: "General (t, N) dishonest-majority collaborative SNARKs producing standalone single-verifier 0-of-N ZK receipts with Phase-0 pre-opening witness gates and IdentifiableAbort.",
     theorems: [
       "shifted_box_conditioned_prhl_zero_loss & signed_subset_range_gate_sound",
@@ -2313,9 +2313,9 @@ const CONSTRUCTIONS = [
       "k64F2_5EquivBinExt, psi_96_320_mul_phi_96_320 & rmfe_96_320_rust_lean_kat (36/36)"
     ],
     paths: [
-      "dsig-v2/crates/dsig-lattice-pcs/src/co_akita71.rs",
+      "dsig-v2/crates/dsig-lattice-pcs/src/co_outerlab71.rs",
       "dsig-v2/crates/dsig-binfield/src/{cosnark_zoda.rs,rmfe.rs}",
-      "dsig-v2/lean/Dsig/Crypto/{CoAkita71.lean,RmfeBinExt320.lean}"
+      "dsig-v2/lean/Dsig/Crypto/{CoOuterLab71.lean,RmfeBinExt320.lean}"
     ],
     flows: ["flow-d", "flow-f"]
   },

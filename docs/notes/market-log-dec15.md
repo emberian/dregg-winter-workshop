@@ -101,7 +101,7 @@ Medians of 11 fresh hbox test processes on cores 6 and 7. Each measured the refe
 
 * [Exit proofs](market-exit-cost.md) halved bytes for two compatible earnings in one wallet. A worker with repeated payouts can consider pairing them and should retain an immediate exit option.
 * [CoZoda](market-cosnark.md) benefited from reusing committed trees from the first opening. The measurements include setup, sibling extraction and authenticated partials.
-* [Prefix BinPCS](market-sparse.md) favored late weights on sparse, low-claim jobs. At eight hiding claims the general-position check dominated. Paid inference uses Akita, so this does not measure token latency.
+* [Prefix BinPCS](market-sparse.md) favored late weights on sparse, low-claim jobs. At eight hiding claims the general-position check dominated. Paid inference uses OuterLab71, so this does not measure token latency.
 
 ### Review results
 

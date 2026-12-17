@@ -1,6 +1,6 @@
-# Exact Akita setup decisions by row fragments
+# Exact OuterLab71 setup decisions by row fragments
 
-A [standalone probe](paired-matrix-factor.rs) on the [deferred Ring71 verifier](akita-setup-deferral.md) made the final setup decision **4.5–5.4× faster** in an initial hbox run. After counting the inner verifier as well, verification took about as long as the original direct path. The useful result is a cheaper independent decision when the transcript must run elsewhere. Retain the direct default. There is no change to the receipt or its proof size.
+A [standalone probe](paired-matrix-factor.rs) on the [deferred Ring71 verifier](outerlab-setup-deferral.md) made the final setup decision **4.5–5.4× faster** in an initial hbox run. After counting the inner verifier as well, verification took about as long as the original direct path. The useful result is a cheaper independent decision when the transcript must run elsewhere. Retain the direct default. There is no change to the receipt or its proof size.
 
 ## Where the saving came from
 

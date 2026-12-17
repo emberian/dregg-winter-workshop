@@ -29,7 +29,7 @@ unmasked counts. This experiment does not prove these constraints.
 Run from the repository root:
 
     cargo run --release -p dsig-binfield --example row_parity
-    DSIG_THREADS=2 cargo run --release -p dsig-lattice-pcs --example bench_akita -- --row-control
+    DSIG_THREADS=2 cargo run --release -p dsig-lattice-pcs --example bench_outerlab -- --row-control
 
 One release run on the synthetic shape took 6.49 ms for exact scalar
 constraint generation and checking, including weight products. All 320
@@ -38,10 +38,10 @@ single-bit changes to σ were rejected. Random probes of the entire Y took
 Neither timing includes a lattice proof or evaluation of a batched
 prime-field dual by a succinct verifier.
 
-The Standard128 Akita capacity control on 2^20 dense bits verified a regular
+The Standard128 OuterLab71 capacity control on 2^20 dense bits verified a regular
 prime-field MLE. Its body cost 121,839 B, setup 109 ms, commitment 276 ms,
 proving 314 ms, verification 49 ms. It does not establish the parity
-relation or its hiding. Akita packs 64 data bits per ring, so the raw
+relation or its hiding. OuterLab71 packs 64 data bits per ring, so the raw
 30 × 456 table uses 13,680 rings before padding. Try a dedicated linear
 relation with late private carries and measure the commitment and terminal
 proof together. Compare with the entire native opening it would replace.

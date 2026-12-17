@@ -606,10 +606,10 @@ From `~/paperbin` (helper digest, theorem numbers checked) [R]:
 ### 2.5 Lattice folding
 
 `PikkuFold` (`dsig-lattice-pcs/src/pikkufold.rs`, Lean `Dsig/Crypto/PikkuFoldSound.lean`) folds
-Ajtai commitments over `Z_q49[X]/(X^256 + 1)`, and the Akita wrap opens one linear form on a
+Ajtai commitments over `Z_q49[X]/(X^256 + 1)`, and the OuterLab71 wrap opens one linear form on a
 `Ring71` root (`dsig-v2/notes/compress.md`). Both are integer-lattice arithmetic: inside a
 binary-field circuit every operation is non-native, and neither commits our bit table. Not a
-recursion route for `sem_vm`; Akita stays what it is, a tip wrap.
+recursion route for `sem_vm`; OuterLab71 stays what it is, a tip wrap.
 
 ## 3. Routes
 
@@ -861,7 +861,7 @@ own segment.
 * **Test book** (Lean-authored, emitted to `panzk/crates/panzk-zkvm/artifacts/sem_vm/`): one
   region that checks one degree-2 sum-check round and draws nothing (`g(0) + g(1) = claim`, `next
   = g(r)`) and a caller that runs `2^k` rounds by self-calls: the inner loop of every verifier
-  above. Round trip in transparent and Akita modes; refusals: a wrong product in one lane, a
+  above. Round trip in transparent and OuterLab71 modes; refusals: a wrong product in one lane, a
   nonzero tail word, a slot whose words were changed after the field rows saw them.
 * **Measured**: committed bits and prove time per multiplication at `2^12`, `2^14`, `2^16` rounds
   on bb2 (8 threads, `bb2-bench`), against bare `BinExtMulCo` (23-24 µs and 512 bits per product

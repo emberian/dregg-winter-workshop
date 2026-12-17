@@ -156,7 +156,7 @@ The Manual has no Dark-PoUW chapter; ch14 mentions only a local helper binary.
 | RISC-V lift | missing (Lean ISA semantics just started) | | `~/.dww-xbus/rvlift/STATE.md` |
 | fp16 Lean inference reference | measured | 2.3 to 4.0 s per token on the Mac | `dsig-v2/lean/Dsig/Infer/Reference.lean`; `~/.dww-xbus/zkreplay/STATE.md` |
 | Priced proof, "1.5 min per token for a 2B model on 24 cores" | no source found in the tree, the lane STATE files or the bus | | |
-| Lattice PCS (Akita) | measured | 62,669 B at 2^20 (Everyday80) | `docs/notes/lattice-akita.md:63-88` |
+| Lattice PCS (OuterLab71) | measured | 62,669 B at 2^20 (Everyday80) | `docs/notes/lattice-akita.md` §2 "Measured sizes" |
 
 ### 2.4 Payments, cells, transport
 

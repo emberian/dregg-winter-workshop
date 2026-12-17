@@ -77,5 +77,5 @@ dsig-keccak-gkr, the dsig-vulkan CPU reference and the dsig-agg threshold signer
 One `Fp` and one `Ext5`. `dsig-certs` uses them under its Lean-mirror names `P61`, `Fp61`.
 `Dsig.Piop.BitVecReducer` proves `reduce122` (for `x < 2^122`), `reduce128` (for every
 `u128`), the RTL reducer and the hfhss reducer equal to `x % p61`. The GLSL port in
-`dsig-vulkan/shaders/include/fp61.glsl` is not covered by those proofs; the ring-NTT and Akita
+`dsig-vulkan/shaders/include/fp61.glsl` is not covered by those proofs; the ring-NTT and OuterLab71
 kernels that use it are checked against the CPU where a device is present.

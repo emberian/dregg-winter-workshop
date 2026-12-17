@@ -209,12 +209,12 @@ whose real absorbs are the six `u64`s at `:260-266`; `dsig-slab/src/twist.rs:566
 | src/jl.rs | prime | 1 | 4 | 0 | **BYTES**(1): 174 b"lab/jl" <- `&round_label(rnd, rep)` |
 | src/lnp_lite.rs | prime | 8 | 5 | 0 | **BYTES**(4): 915 label <- `&e.to_wire_bytes()`; 924 label <- `&buf`; 1326 LABEL_SHAPE <- `&shape.descriptor()` … / **VEC?**(2): 1337 LABEL_TAU <- `&cm.tau`; 1700 LABEL_TAU <- `&proof.tau` / **SPONGE**(3): 1332 clone; 1373 clone; 1461 clone / **BIGABS?**(2): 1326 LABEL_SHAPE <- `&shape.descriptor()`; 1698 LABEL_SHAPE <- `&shape.descriptor()` |
 | src/outer_lab.rs | prime | 42 | 4 | 0 | **BYTES**(36): 496 domain <- `&buf`; 505 domain <- `&hdr`; 513 domain <- `&buf` … / **SPONGE**(1): 1560 clone / **POW**(1): 924 b"olab/fold-nonce" |
-| src/pcs_tests.rs | prime | 13 | 0 | 0 | **VEC?**(1): 278 b"akita71/test-eq-point" <- `&self.point` |
-| src/prover.rs | prime | 18 | 5 | 0 | **BYTES**(10): 67 b"akita71/params" <- `&params.transcript_descriptor()`; 68 b"akita71/kind" <- `&[kind.tag()]`; 69 b"akita71/root" <- `&root.to_wire_bytes()` … / **VEC?**(4): 70 b"akita71/point" <- `point`; 84 b"akita71/dense-weights" <- `self` … / **SPONGE**(1): 318 clone / **POW**(1): 319 b"akita71/row-fold-nonce" / **BIGABS?**(2): 67 b"akita71/params" <- `&params.transcript_descriptor()`; 98 b"akita71/params" <- `&params.transcript_descriptor()` |
+| src/pcs_tests.rs | prime | 13 | 0 | 0 | **VEC?**(1): 278 b"outerlab71/test-eq-point" <- `&self.point` |
+| src/prover.rs | prime | 18 | 5 | 0 | **BYTES**(10): 67 b"outerlab71/params" <- `&params.transcript_descriptor()`; 68 b"outerlab71/kind" <- `&[kind.tag()]`; 69 b"outerlab71/root" <- `&root.to_wire_bytes()` … / **VEC?**(4): 70 b"outerlab71/point" <- `point`; 84 b"outerlab71/dense-weights" <- `self` … / **SPONGE**(1): 318 clone / **POW**(1): 319 b"outerlab71/row-fold-nonce" / **BIGABS?**(2): 67 b"outerlab71/params" <- `&params.transcript_descriptor()`; 98 b"outerlab71/params" <- `&params.transcript_descriptor()` |
 | src/ring71.rs | prime | 4 | 10 | 0 | **BYTES**(4): 874 domain <- `label`; 945 domain <- `label`; 1011 b"ring71/uniform" <- `label` … |
-| src/sumcheck.rs | prime | 4 | 2 | 0 | **VEC?**(3): 109 b"akita/sc_round" <- `&msg.0`; 111 b"akita/sc_p4" <- `&[evals[4]]` … |
+| src/sumcheck.rs | prime | 4 | 2 | 0 | **VEC?**(3): 109 b"outerlab/sc_round" <- `&msg.0`; 111 b"outerlab/sc_p4" <- `&[evals[4]]` … |
 | src/ternary_bonsai.rs | prime | 4 | 0 | 0 | **BYTES**(1): 411 b"bonsai-tiled/root" <- `&r.to_wire_bytes()` / **VEC?**(1): 413 b"bonsai-tiled/point" <- `full_point` |
-| src/verifier.rs | prime | 6 | 1 | 0 | **BYTES**(2): 200 b"akita71/u_v" <- `&e.to_wire_bytes()`; 202 b"akita71/row-fold-nonce" <- `&[proof.row_fold_nonce]` / **VEC?**(1): 193 b"akita71/row_evals" <- `&proof.row_evals` / **POW**(1): 202 b"akita71/row-fold-nonce" |
+| src/verifier.rs | prime | 6 | 1 | 0 | **BYTES**(2): 200 b"outerlab71/u_v" <- `&e.to_wire_bytes()`; 202 b"outerlab71/row-fold-nonce" <- `&[proof.row_fold_nonce]` / **VEC?**(1): 193 b"outerlab71/row_evals" <- `&proof.row_evals` / **POW**(1): 202 b"outerlab71/row-fold-nonce" |
 
 ### dsig-v2/dsig-piop
 
@@ -228,7 +228,7 @@ whose real absorbs are the six `u64`s at `:260-266`; `dsig-slab/src/twist.rs:566
 | src/sumcheck.rs | prime | 0 | 2 | 0 |  |
 | src/verifier.rs | prime | 0 | 6 | 0 |  |
 | src/zk.rs | prime | 42 | 22 | 0 | **BYTES**(16): 1872 LABEL_PHASE2_EXTERNAL <- `external`; 1939 LABEL_PHASE2_COMMIT <- `&commit.to_bytes()`; 2038 b"dsig-piop/zk/batch-commit" <- `&batch_commit.to_bytes()` … / **VEC?**(16): 1577 b"dsig-piop/zk/sc-round" <- `&msg`; 1589 b"dsig-piop/zk/libra-evals" <- `&mask_evals` … / **SPONGE**(8): 1770 clone; 2522 clone; 2556 clone; 2567 clone … / **BIGABS?**(8): 1939 LABEL_PHASE2_COMMIT <- `&commit.to_bytes()`; 2038 b"dsig-piop/zk/batch-commit" <- `&batch_commit.to_bytes()`; 2046 b"dsig-piop/zk/batch-rem-commit" <- `&rc.to_bytes()` … |
-| src/zk/ring71_tail.rs | prime | 7 | 4 | 0 | **BYTES**(5): 168 b"dsig-piop/zk/ring71-tail-form/v1" <- `&self.binding_digest`; 235 b"dsig-piop/zk/ring71-tail/v1" <- `&[plan.akita.shape.num_vars as u8]`; 236 b"dsig-piop/zk/ring71-crs" <- `&plan.akita.transcript_descriptor()` … / **BIGABS?**(1): 236 b"dsig-piop/zk/ring71-crs" <- `&plan.akita.transcript_descriptor()` |
+| src/zk/ring71_tail.rs | prime | 7 | 4 | 0 | **BYTES**(5): 168 b"dsig-piop/zk/ring71-tail-form/v1" <- `&self.binding_digest`; 235 b"dsig-piop/zk/ring71-tail/v1" <- `&[plan.outerlab.shape.num_vars as u8]`; 236 b"dsig-piop/zk/ring71-crs" <- `&plan.outerlab.transcript_descriptor()` … / **BIGABS?**(1): 236 b"dsig-piop/zk/ring71-crs" <- `&plan.outerlab.transcript_descriptor()` |
 | src/zk/unified.rs | prime | 25 | 23 | 3 | **BYTES**(5): 641 b"dsig-piop/zk/psi-commit" <- `&comm.to_bytes()`; 1740 super::LABEL_OPEN_PAIR_PHASE2 <- `&[]`; 1830 b"dsig-piop/zk/batch-commit" <- `&proof.batch_commit.to_bytes()` … / **VEC?**(15): 1050 b"dsig-piop/zk/collapse-bus" <- `msg`; 1063 b"dsig-piop/zk/collapse-bus-y" <- `&factor_evals` … / **SPONGE**(1): 1739 clone / **BIGABS?**(4): 641 b"dsig-piop/zk/psi-commit" <- `&comm.to_bytes()`; 1830 b"dsig-piop/zk/batch-commit" <- `&proof.batch_commit.to_bytes()`; 1838 super::LABEL_PHASE2_COMMIT <- `&p2_open.commit.to_bytes()` … |
 | tests/piop_zk_verifier_kat.rs | prime | 0 | 1 | 0 |  |
 
@@ -658,7 +658,7 @@ Line estimates are mine, marked "est.".
 `dsig-agg`: `dsig-agg/symphony-tick/v1`, `symphony-wired-tick/v2`, `symphony-zk-wired-tick/v2` (`symphony_tick.rs:72-74`),
 `dsig-agg/wiring/v2` (`wiring.rs:74`), `dsig-agg/leanxmss-aggregate/v1` (`leanxmss.rs:337`), `dsig-agg/quasi*` (`quasi.rs:106-108`),
 `dsig-agg/guardrail/*` (`guardrail_envelope.rs:425,544,747,806`; prime-field transcript).
-`panzk-zkvm`: `panzk-zkvm/sem-vm/binpcs/v8`, `akita/v8`, `zk/v10`, `zk-oblivious/v10` (`sem_vm.rs:91-94`); the many
+`panzk-zkvm`: `panzk-zkvm/sem-vm/binpcs/v8`, `outerlab/v8`, `zk/v10`, `zk-oblivious/v10` (`sem_vm.rs:91-94`); the many
 `bushel.*.v<n>` strings in `panzk-zkvm` are application hash labels (not listed).
 `panzk-xorand`: `panzk-xorand/blake3-zk-spine/prover-rng/v1` (`blake3.rs:457`), `panzk-xorand/chacha20-poly1305-zk-spine/prover-rng/v1` (`chacha20.rs:505`).
 Lean copies of these strings: `dsig-binpcs/v3` (`BinPcsVerify.lean:229`), `dsig-v2/bin-transcript` (`:132`, `SemVmTranscript.lean:97`), `binpcs-kat/<shape>` protocol labels (`SemVmTranscript.lean:526`, `SemVmQueryPhase.lean:1832-1833`).

@@ -1,4 +1,4 @@
-"""Size model of the LaBRADOR part of an Akita opening (see notes/compress.md)."""
+"""Size model of the LaBRADOR part of an OuterLab71 opening (see notes/compress.md)."""
 # Opening size for a 2^20-bit bit column under the present protocol shape (tiers, then
 # commit-and-fold with block commitments sent every round), in two rings.
 from math import ceil, log2

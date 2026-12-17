@@ -77,32 +77,32 @@ Local names used throughout:
   (1.0045 is the 86-bit-quantum Everyday80 tier) and Lean `OuterLabSound` header item 5 ("~86
   bits quantum / ~98 bits classical") [R]. See Observations.
 
-### 1.2 Akita: the 2-tier `Ring71` commitment with its linear-form opening
+### 1.2 OuterLab71: the 2-tier `Ring71` commitment with its linear-form opening
 
 * **What**: commits a column (bits, ternary, sparse one-hot, or general Fp61) as
   `tier1 = A · leaf_row` per row, then `root = B · (digits(tier1) || blinders || masks)`, and
   proves a linear form `sum_x b(x) W(x) = v` (plus booleanity / ternary range) on it
   [R `commit.rs:1-7`, `fold_rel.rs:1-13`, `sumcheck.rs:1-3`, `state-across-proofs.md:150-158`].
-* **Where**: `dsig-lattice-pcs/src/{params.rs (AkitaShape, AkitaParams::setup*, :117-579),
-  commit.rs (AkitaCommitment, commit_bits_packed_with_mask :208, commit_fp_*),
-  prover.rs (AkitaProof, prove_open_linear_with_mask :168), verifier.rs
+* **Where**: `dsig-lattice-pcs/src/{params.rs (OuterLab71Shape, OuterLab71Params::setup*, :117-579),
+  commit.rs (OuterLab71Commitment, commit_bits_packed_with_mask :208, commit_fp_*),
+  prover.rs (OuterLab71Proof, prove_open_linear_with_mask :168), verifier.rs
   (verify_open_linear_with_mask :95), fold_rel.rs, sumcheck.rs (opening sum-check over Ext5),
   jl.rs, wire.rs, golomb_rice.rs, ajtai_int8.rs, gpu.rs}` [R].
 * **Layer**: commitment+opening. **Proof system**: Ring71 lattice (Module-SIS binding; opening
   sum-check over `Ext5 = GF(2^320)`) [R `sumcheck.rs:1-3`].
-* **Interface**: consumes a column and a CRS seed; produces `AkitaCommitment` (root rings) and
-  `AkitaProof`; the claim is a linear form over Fp61 with weights supplied by the caller. Not a
+* **Interface**: consumes a column and a CRS seed; produces `OuterLab71Commitment` (root rings) and
+  `OuterLab71Proof`; the claim is a linear form over Fp61 with weights supplied by the caller. Not a
   multilinear-evaluation PCS by itself: a `GF(2^320)` claim must first cross through the bridge
   (1.8) or a ring switch (1.10) [R `wrap.rs:1-10`].
-* **Security**: `AkitaParams::setup`, `setup_norm1`, `setup_norm1_with_mask` all default to
+* **Security**: `OuterLab71Params::setup`, `setup_norm1`, `setup_norm1_with_mask` all default to
   `SecurityTier::Everyday80` [R `params.rs:480-495`]; `*_for_tier` variants take Standard128.
-  The opening publishes the table's exact Hamming weight (`AkitaProof.weight`) [R `bridge.rs:11`].
+  The opening publishes the table's exact Hamming weight (`OuterLab71Proof.weight`) [R `bridge.rs:11`].
   Binding only; not hiding as used by the wrap [R `compress/src/lib.rs:25-26`].
 * **Lean**: knowledge soundness of the lattice opening is **not** in Lean; `OuterWrap`
   takes it as hypothesis `extractor` in `wrap_end_to_end_sound` (`OuterWrap.lean:675`) [R header
   "What is assumed"].
-* **Used by**: `dsig-compress::wrap` (1.9) [R]; benches [R `examples/bench_akita.rs`].
-* **Overlaps**: `commit_raw_r243_leaves` Tier-0 in LaBinius71 replaces the Akita bit-table commit
+* **Used by**: `dsig-compress::wrap` (1.9) [R]; benches [R `examples/bench_outerlab.rs`].
+* **Overlaps**: `commit_raw_r243_leaves` Tier-0 in LaBinius71 replaces the OuterLab71 bit-table commit
   [R `labinius71.rs:4-6`].
 * **State**: compress.md says `ring64.rs, lab_ring64.rs, challenge.rs` are kept under
   `cfg(test)` and `labrador.rs` was removed (`compress.md:68-72`); only `ring64.rs` exists [R
@@ -134,7 +134,7 @@ Local names used throughout:
   `outer_lab.rs::build_next_lane`; the deployed plans are fed as concrete numbers, so the plan
   check is about the shipped constants, the algebra about a hand mirror [I]. Not proved: the
   JL lemma, rewinding/forking.
-* **Used by**: Akita (1.2), LNP-Lite tail (1.4), LaBinius71 SLB1/SLBZ/SLBA (1.10-1.12),
+* **Used by**: OuterLab71 (1.2), LNP-Lite tail (1.4), LaBinius71 SLB1/SLBZ/SLBA (1.10-1.12),
   `qsag-cred::cap_fold` via SLBZ [R grep].
 * **Overlaps**: none inside the area (the only LaBRADOR).
 * **State**: no change 2026-12-10/11 seen in this crate [I from `git log`].
@@ -200,7 +200,7 @@ Local names used throughout:
 
 ### 1.7 Ternary-Bonsai weight commitment and `ajtai_int8` kernels
 
-* **What**: norm-1 Akita commitment of ternary model weights `{-1,0,1}` with additions only, the
+* **What**: norm-1 OuterLab71 commitment of ternary model weights `{-1,0,1}` with additions only, the
   PTQ1_0 codec, and parameter analysis [R `ternary_bonsai.rs:1-22`]; `ajtai_int8` is the INT8/INT16
   GEMM form of Ajtai products used by `commit_fp` [R `ajtai_int8.rs:1-20`].
 * **Layer**: commitment (kernel). **Proof system**: Ring71 (doc still says `Ring64` elements of 64
@@ -217,7 +217,7 @@ Local names used throughout:
   `BridgeProof`, `prove_bridge`, `prove_bridge_with_masks`, `sample_bridge_masks`,
   `verify_bridge` [R `lib.rs:36-39`].
 * **Layer**: claim reduction. **Proof system**: crosses binary slab (`GF(2^320)`) to Ring71.
-* **Interface**: needs the masks `m` committed in the same Akita root before `eta`; the mask
+* **Interface**: needs the masks `m` committed in the same OuterLab71 root before `eta`; the mask
   check `sum eta^i m_i = mask_eval` rides OuterLab round 0's `ExtraTrace` [R `bridge.rs:20-24`].
 * **Security**: forged counts pass with `< (320·2^l2 - 1)/|Ext5| < 2^-290` [R `bridge.rs:26-29`].
   Leakage: masks are finite, so counts near range boundaries leak; the Hamming weight is public
@@ -231,34 +231,34 @@ Local names used throughout:
 * **Overlaps**: LaBinius71's ring switch to `GF(2^162)` replaces it (1.10) [R
   `labinius71.rs:4-6`].
 
-### 1.9 The Akita wrap: `WrappedProof` (leanXMSS) and `SlabAkitaProof` (`SPA1`)
+### 1.9 The OuterLab71 wrap: `WrappedProof` (leanXMSS) and `SlabOuterLabProof` (`SPA1`)
 
-* **What**: replaces a slab's `BinPcs` commitment and opening by an Akita commitment plus
+* **What**: replaces a slab's `BinPcs` commitment and opening by an OuterLab71 commitment plus
   `claim_batch` + bridge + one Ring71 opening; the inner transcripts (Keccak-GKR, coprocessors,
   wiring) ship as they are. It is not recursion: nothing is verified inside another proof [R
   `compress/src/lib.rs:1-26`].
 * **Where**: `dsig-compress/src/wrap.rs` (861 lines): `WrapParams` (`:74`), `WrappedProof`,
-  `prove_wrapped`/`verify_wrapped` (`:353-419`), `SlabAkitaParams::{new, for_layout,
-  with_bridge_l2}` (`:460-487`), `SlabAkitaProver::{commit, run, push_claims, open}`
-  (`:751-804`), `SlabAkitaVerifier`, `SlabAkitaProof` (magic `SPA1`, `:52`),
-  `verify_slab_akita_in<V: ClaimView>`; `leanxmss.rs` (the leanXMSS aggregate over it) [R].
+  `prove_wrapped`/`verify_wrapped` (`:353-419`), `SlabOuterLabParams::{new, for_layout,
+  with_bridge_l2}` (`:460-487`), `SlabOuterLabProver::{commit, run, push_claims, open}`
+  (`:751-804`), `SlabOuterLabVerifier`, `SlabOuterLabProof` (magic `SPA1`, `:52`),
+  `verify_slab_outerlab_in<V: ClaimView>`; `leanxmss.rs` (the leanXMSS aggregate over it) [R].
   CRS expansion cached in a process `OnceLock` keyed by `(bit_vars, mask_counts)` (`:60-70`) [R].
 * **Layer**: wrap. **Proof system**: binary slab front (`GF(2^64)` table, `GF(2^320)` claims,
   `BinTranscript`) + Ring71 back.
-* **Interface**: `SlabAkitaProver` is a drop-in for `SlabProver`: same `Layout`, same coprocessors
+* **Interface**: `SlabOuterLabProver` is a drop-in for `SlabProver`: same `Layout`, same coprocessors
   (`run`), claims collected and batched by `dsig_slab::claim_batch` [R `step.rs:409-464`]. Size
   at `2^20` bits: 63.3 KiB outer vs BinPcs [R `compress.md:29-30`].
-* **Security**: `cached_akita` calls `AkitaParams::setup_norm1_with_mask`, i.e. **Everyday80**
+* **Security**: `cached_outerlab` calls `OuterLab71Params::setup_norm1_with_mask`, i.e. **Everyday80**
   (`wrap.rs:67`, `params.rs:492-495`) [R], while `wrap.rs:9-10` and `compress.md:16-17` state
   "`>= 128`-bit Module-SIS soundness" [R]. Not zero knowledge [R `lib.rs:25-26`,
   `leanxmss.rs:5-6`].
-* **Lean**: `OuterWrap` (1.8). Nothing ties the Rust `SlabAkitaVerifier` to the Lean model [I].
-* **Used by**: `dsig-sheetpan::step::prove_sheetpan_akita_tip` (1.15);
+* **Lean**: `OuterWrap` (1.8). Nothing ties the Rust `SlabOuterLabVerifier` to the Lean model [I].
+* **Used by**: `dsig-sheetpan::step::prove_sheetpan_outerlab_tip` (1.15);
   `panzk-zkvm/src/sem_vm.rs:56-62` as a backend of `sem_vm` [R grep]; tests
-  `dsig-compress/tests/{wrap,slab_akita_tiled}.rs`, `dsig-slab/tests/slab_law1_ast_gate.rs` [R].
+  `dsig-compress/tests/{wrap,slab_outerlab_tiled}.rs`, `dsig-slab/tests/slab_law1_ast_gate.rs` [R].
 * **Overlaps**: SLB1 (1.10) and SLBZ (1.11) are successors with a different Tier-0 and a ring
   switch instead of the bridge.
-* **State**: `e59677d1` (2026-12-11) "compare Akita with BinPcs above their crossover" (test).
+* **State**: `e59677d1` (2026-12-11) "compare OuterLab71 with BinPcs above their crossover" (test).
 
 ### 1.10 LaBinius71 `SLB1`: `R_243` Tier-0 + ring switch + Ring71 OuterLab weld
 
@@ -393,18 +393,18 @@ Local names used throughout:
   constant is 28 [R]. Measured 45-53 s/step, 670 KB/proof (earlier logs) and 32.3 s on bb2 [R
   `state-across-proofs.md:68-71`, `recursion.md:55-57`].
 
-### 1.15 Sheetpan Akita tip (`SSA1` wire, inner `SPA1`)
+### 1.15 Sheetpan OuterLab71 tip (`SSA1` wire, inner `SPA1`)
 
-* **What**: the chain-tip step proved with `SlabAkitaProver` instead of `SlabProver`, still
+* **What**: the chain-tip step proved with `SlabOuterLabProver` instead of `SlabProver`, still
   verifying a pure-Keccak parent in-circuit; replaces only the last opening [R `step.rs:407-464`].
-* **Where**: `step.rs`: `SheetpanAkitaTipProof` (`:161`), `prove_sheetpan_akita_tip` (`:409`),
-  `verify_sheetpan_akita_tip` (`:467`); `block.rs::export_sheetpan_akita_tip` (`:781`) [R].
+* **Where**: `step.rs`: `SheetpanOuterLabTipProof` (`:161`), `prove_sheetpan_outerlab_tip` (`:409`),
+  `verify_sheetpan_outerlab_tip` (`:467`); `block.rs::export_sheetpan_outerlab_tip` (`:781`) [R].
 * **Layer**: wrap. **Proof system**: binary slab + Ring71 Everyday80 (1.9).
 * **Interface**: `UnifiedStepCo` gets `prior_claims: &[]` here, while the transparent step passes
-  the 5 collected claims; the Akita prover batches claims itself [R `step.rs:330 vs 447`; I].
-* **Used by**: `export_sheetpan_akita_tip` only after the block verifier passes [R `lib.rs:37-41`].
+  the 5 collected claims; the OuterLab71 prover batches claims itself [R `step.rs:330 vs 447`; I].
+* **Used by**: `export_sheetpan_outerlab_tip` only after the block verifier passes [R `lib.rs:37-41`].
 * **State**: the step magic is `SSA1` (`step.rs:28`); `lib.rs:11` and `step.rs:2,159` call the
-  tip `SPA1`, which is the inner `SlabAkitaProof` magic (`wrap.rs:52`) [R]. Cosmetic.
+  tip `SPA1`, which is the inner `SlabOuterLabProof` magic (`wrap.rs:52`) [R]. Cosmetic.
 
 ### 1.16 Sorted-gap nullifier tree batch insertion, and its weld with receipts (`SNB1`)
 
@@ -446,7 +446,7 @@ Local names used throughout:
   `VerifiedBlockBundle` (`:168`, private fields), `SpineHeader`, `SpineTip`, `SheetpanSpineBlock`,
   `verify_block_body` (`:484`), `verify_sheetpan_block` (`:598`), `verify_sheetpan_chain`
   (`:626`), `prove_block_body` (`:654`), `prove_sheetpan_block` (`:750`),
-  `export_sheetpan_akita_tip` (`:781`); `const _ = assert_hiding::<SlabBatchProof>()` (`:90`) [R].
+  `export_sheetpan_outerlab_tip` (`:781`); `const _ = assert_hiding::<SlabBatchProof>()` (`:90`) [R].
 * **Layer**: host protocol. **Proof system**: binary slab (step: transparent; objects: hiding).
 * **Interface**: what the step proof alone proves is the receipt chain; tree insertion and object
   proofs are verified per block, so a verifier without a verified tip replays every block [R
@@ -642,7 +642,7 @@ Local names used throughout:
    across transactions → `OP_FINALIZE_EPHEMERAL_CLOSE` (receipt `PQVERF02`) or
    `OP_FINALIZE_APPEND_MMR`. In production code the one circuit on this path is
    `prefixSpineSlabCircuit 4` (outbox payouts of `dreggference`'s `ZkSpineVault`).
-2. **Off-chain slab proofs, SLBZ/Akita wraps, sheetpan step proofs and Hem aggregates never reach
+2. **Off-chain slab proofs, SLBZ/OuterLab71 wraps, sheetpan step proofs and Hem aggregates never reach
    the chain.** The sheetpan chain reaches Solana only optimistically: an asserter posts a
    `SpineTip` (hash of fields), and fraud proofs re-check one thing on chain: the header fold,
    one sorted-gap insertion step (re-implemented with keccak256, 32-byte keys), or one lane's
@@ -659,7 +659,7 @@ Edges:
   `SolanaKeccakSlab`). Seam: the `SLBC` byte format; the Solana side has its own decoder with
   narrower limits (`addr_bits <= 8`, `<= 2^13` words/rows, `<= 64` public words). A circuit that
   is valid off chain may be refused at `OP_FREEZE_VK` [I].
-* **Slab → Akita wrap**: `SlabAkitaProver::commit(params, layout, words, stmt, rng, t)` takes the
+* **Slab → OuterLab71 wrap**: `SlabOuterLabProver::commit(params, layout, words, stmt, rng, t)` takes the
   same `Layout` and coprocessors as `SlabProver`; claims are `GF(2^320)` evaluation points on the
   packed table, batched by `dsig_slab::claim_batch::prove_claim_batch` into one `T~(r) = v`, then
   `bridge::prove_bridge` → Fp61 linear form → `prove_open_linear_with_mask` (`wrap.rs:1-10`).
@@ -720,7 +720,7 @@ Constants that two places must agree on, with or without a check:
 2. **No recursion or wrap reaches the chain.** The sheetpan chain is bridged optimistically with
    fraud proofs that re-implement the nullifier tree in a different hash and key width
    (`spine_vault.rs:45-50`); the 670 KB step proof and the Ring71 tip are verified only off chain.
-   The "compression" constructions (Akita, SLB1, SLBZ, SLBA, PikkuFold) all live in Fp61/`q49`
+   The "compression" constructions (OuterLab71, SLB1, SLBZ, SLBA, PikkuFold) all live in Fp61/`q49`
    rings with no Solana verifier; PikkuFold was designed for a Solana PDA and has no caller [R;
    I].
 3. **The recursion's own verifier is the weakest link.** `ScopedSheetpan: receipt_contract` assumes
@@ -732,8 +732,8 @@ Constants that two places must agree on, with or without a check:
    `lib.rs:4-5`, `params.rs:5-6`, `outer_lab.rs:3-4`, `dsig-compress/src/wrap.rs:9-10` and
    `notes/compress.md:16-17` say `delta_0 <= 1.0045` is `>= 128`-bit Module-SIS; `ring71.rs:1106-1111`
    and `OuterLabSound.lean` say 1.0045 is Everyday80 (86.1-bit quantum, 97.8-bit classical Core-SVP).
-   `SlabAkitaParams` always uses that tier (`wrap.rs:67` → `setup_norm1_with_mask`), so the
-   sheetpan Akita tip and `sem_vm`'s Akita backend are Everyday80 lattice proofs on top of a
+   `SlabOuterLabParams` always uses that tier (`wrap.rs:67` → `setup_norm1_with_mask`), so the
+   sheetpan OuterLab71 tip and `sem_vm`'s OuterLab71 backend are Everyday80 lattice proofs on top of a
    Classical128 binary front. The OuterLab fold is also `2^-123` under 64-trial grinding, not the
    `2^-129.33` the module header states (`LaBinius71Reduction.outerLab_grind64_not_below_2_124`)
    [R].
@@ -744,11 +744,11 @@ Constants that two places must agree on, with or without a check:
    `BinPcsAffine.lean` covers `dsig-binfield`'s accounting, not these sheetpan theorems [R]. Once
    the edit lands, the sheetpan Lean describes a verifier that no longer exists unless it is
    restated [I].
-6. **Many wraps, one with users.** Akita `SPA1` (users: sheetpan tip, `sem_vm` backend), SLB1
+6. **Many wraps, one with users.** OuterLab71 `SPA1` (users: sheetpan tip, `sem_vm` backend), SLB1
    (tests only), SLBZ/`SLZ2` (users: panzk zklean/zkhol/layerless spine/settlement wire,
    qsag-cred cap_fold), SLBA (tests only), `fold_ring71` (cfg(test)), PikkuFold (no caller). Five
    magics (`SPA1`, `SLB1`, `SLBZ`, `SLZ2`, `SLBA`) plus `SSA1` around one idea (replace the
-   table's opening with a lattice one). SLBZ supersedes SLB1; Akita's bridge leaks the Hamming
+   table's opening with a lattice one). SLBZ supersedes SLB1; OuterLab71's bridge leaks the Hamming
    weight and is not hiding [R §1.9-1.12; I].
 7. **Three lattice folding designs, none proved knowledge-sound end to end.** `fold_ring71`
    (Lean: extraction of the short openings explicitly not proved, determinant barrier at

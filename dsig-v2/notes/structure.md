@@ -466,7 +466,7 @@ their label alone (`WordAndCo::bound`, `SimdWordAndCo::bound`, `RaggedSimdWordAn
 `AlignedLinkCo`, `KeccakInPlaceCo`). Other users of those coprocessors keep what they absorbed.
 The hiding link (`pointer_link_zk.rs`) still absorbs its description. `wire.md` 2.3 puts the
 digest in the header after the layout and before the public values, which is where it is.
-Protocol labels `sem-vm/binpcs/v8`, `akita/v8`,
+Protocol labels `sem-vm/binpcs/v8`, `outerlab/v8`,
 `zk/v10`, `zk-oblivious/v10`; the proof's bytes have the layout they had.
 
 **What a verifier that holds only the digest must be given.** Everything its checks read from

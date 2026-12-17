@@ -11,7 +11,7 @@ DSIG_THREADS=2 cargo run --offline --locked --profile test -j2 -p dreggference-s
 
 The [loader](../../dreggference/crates/dreggference-sdk/examples/funded_inference/model.rs) checks the 429,183,456-byte GGUF on both sides against SHA-256 `36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa`, the 24-layer, 2048-wide configuration and the vocabulary for “The capital of France is”. The buyer prepares 97 projection commitments including the language model head before serving the page. Cold setup takes minutes. The worker prepares its own row cache and checks its aggregate root on reload. Pass `-- --registered` to reuse the pinned buyer commitment and reconstruct local scales. Both modes check model identity.
 
-**The worker sees the prompt.** This example uses cleartext verified replay with sampled output. The [confidential 2B benchmark](../../dreggference/README.md) uses a separate encrypted backend and a local head. Everyday80 selects the pool proof tier here. The replay weight commitments use Standard128 Akita.
+**The worker sees the prompt.** This example uses cleartext verified replay with sampled output. The [confidential 2B benchmark](../../dreggference/README.md) uses a separate encrypted backend and a local head. Everyday80 selects the pool proof tier here. The replay weight commitments use Standard128 OuterLab71.
 
 To run a quick greedy FP32 check of the installed file, use
 

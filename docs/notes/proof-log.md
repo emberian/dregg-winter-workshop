@@ -275,7 +275,7 @@ We have no basis for claiming superiority over Mina.
 | Close bank and matrix derivation | Cover ragged regions, pointer links, channels and remaining producers. Derive absolute predecessor ordinals and compare every source and coefficient to native verification, including zero challenges. |
 | Select routes before issuance | Compute the [complete successor budget](successor.md) before spending prover time. Refuse a same-width substitution with the wrong layout, query schedule or slot capacity. |
 | Compile proof sharing | Connect [spine certificates](math-unification.md), [rewrite chains](math-rewrite.md) and projected substitutions to a real article. Measure whether crossing a padding boundary repays the extra checked lookups. |
-| Keep setup deferral honest | [Akita setup deferral](akita-setup-deferral.md) shifted work but lost on native time. Count the final exact decision and retained state. Different challenge weights and witnesses forbid simply summing both sides. |
+| Keep setup deferral honest | [OuterLab71 setup deferral](outerlab-setup-deferral.md) shifted work but lost on native time. Count the final exact decision and retained state. Different challenge weights and witnesses forbid simply summing both sides. |
 | Test receiver economics | Compare a direct bundle, downloaded sealed inputs, one recursive result and cached dependencies for the same deliverables. Include recovery traffic, registry reuse and settlement costs. Keep [direct payment settlement](direct-p3-payment.md) as a separate control. |
 | Replace assumptions with proven exports | Pin elaborated types, dependency closure, theory and selected policy across releases. Recheck affected dependents when an assumption is discharged or a bridge changes. |
 

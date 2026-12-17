@@ -25,7 +25,7 @@ All four use the 429,183,456-byte PTQ1_0 GGUF pinned by
 arithmetic. [Stapled replay](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs)
 uses packed i128 products and group-scale dequantization for the proved
 output, registered ordered 97-weight commitment and sampled selection.
-Akita weight commitments use Standard128. Rechecking needs the authentic
+OuterLab71 weight commitments use Standard128. Rechecking needs the authentic
 pins, expected inputs, sampling context and retained response.
 
 [Private step](../../dreggference/crates/dreggference-node/examples/private_step.rs)

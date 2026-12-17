@@ -1,6 +1,6 @@
-# Akita’s cost for a dense bit opening
+# OuterLab71’s cost for a dense bit opening
 
-The [benchmark](../../dsig-v2/crates/dsig-lattice-pcs/examples/bench_akita.rs)
+The [benchmark](../../dsig-v2/crates/dsig-lattice-pcs/examples/bench_outerlab.rs)
 opens the same dense 2²⁰-bit column at the same prime-field MLE point in both
 runs. Both use Standard128. The second uses the existing one-limb setup for
 bits and ternary values. It gives up general Fp columns under the same key.
@@ -9,8 +9,8 @@ serialized length. The fixed coins make the final witness length reproducible.
 
 ```sh
 export DSIG_THREADS=2
-cargo run --release -p dsig-lattice-pcs --example bench_akita -- --row-control
-cargo run --release -p dsig-lattice-pcs --example bench_akita -- --row-control --norm1
+cargo run --release -p dsig-lattice-pcs --example bench_outerlab -- --row-control
+cargo run --release -p dsig-lattice-pcs --example bench_outerlab -- --row-control --norm1
 ```
 
 | Component in bytes | General setup | One limb |
@@ -47,10 +47,10 @@ aggregation. The proof must constrain both sets of bits and link the 320
 equations to those commitments. Compare their combined wire cost with
 the native opening and root they replace.
 
-Akita publishes the weight and row evaluations. Its
+OuterLab71 publishes the weight and row evaluations. Its
 [OuterLab](../../dsig-v2/crates/dsig-lattice-pcs/src/outer_lab.rs) tail
 exposes projections and folded witness data. A hidden construction needs
-a simulatable tail input. A single Akita MLE point also lacks the arbitrary
+a simulatable tail input. A single OuterLab71 MLE point also lacks the arbitrary
 coefficient vectors of the parity equations.
 
 The second command also calls the [LNP-Lite planner](../../dsig-v2/crates/dsig-lattice-pcs/src/lnp_lite.rs)

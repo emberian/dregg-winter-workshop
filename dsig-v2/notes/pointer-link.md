@@ -32,7 +32,7 @@ query table, no copy constraints.
   Tests (`pointer_link/tests.rs`) include the attack the mirror term exists for: a weight-three
   low chunk `{k^1, k^2, k^3}` against an arena holding the port's value at all three cells, which
   satisfies the lookup identity exactly and is rejected at `RowFinal`.
-* `sem_vm` transparent and Akita modes use it for every arena port of the entry and of each active
+* `sem_vm` transparent and OuterLab71 modes use it for every arena port of the entry and of each active
   region. Segments `arena_q` and `arena_p`, the arena channel and the arena wiring are gone; each
   host with arena ports has a pointer segment `p_entry` / `p{k}` (one word per lane and port).
   The two modes now share one coprocessor sequence (`prove_transparent` / `verify_transparent`).
@@ -46,7 +46,7 @@ query table, no copy constraints.
   has no coverage condition: the channel's multiset balance also demanded that every instance be
   read exactly once, which the region's semantics never needed.
 * `Wiring` sum-checks only the blocks of the layout its constraints touch (item 4 of section 6).
-* Wire and transcript: `SVM3` / `SVA3`, `panzk-zkvm/sem-vm/{binpcs,akita}/v3`.
+* Wire and transcript: `SVM3` / `SVA3`, `panzk-zkvm/sem-vm/{binpcs,outerlab}/v3`.
 * The hiding mode links both kinds of port with `PointerLinkZkCo` (`pointer_link_zk.rs`,
   section 4). Gone from it: `arena_q`, `arena_p`, `hash_p`, the arena and hash `ChannelZkCo`s, the
   bridge wiring, `SelfShoutZkCo` (still used by `slab_circuit.rs`) and `port_bridge_system`.
@@ -71,7 +71,7 @@ Proof sizes: tree 684,225 -> 636,156 B; merkle 823,912 -> 627,142 B (table 2^25 
 
 Arena reads cost 26 ms (tree) and 40 ms (merkle) in `PointerLinkCo`, against 175 ms and 313 ms
 for SelfShout, the bridge and the channel. On the 4-step Merkle path of `sem_vm_v2` scenario 5 the
-Akita opening went from 51,586 B to 46,638 B and the `BinPcs` opening from 221,750 B to 123,058 B.
+OuterLab71 opening went from 51,586 B to 46,638 B and the `BinPcs` opening from 221,750 B to 123,058 B.
 
 ## 4. The hiding link (`PointerLinkZkCo`, 2026-12-09)
 
@@ -412,7 +412,7 @@ call port reads it.
   * `dispatch`'s first call port holds the same `(ret0, fuel_out, status)` oracle words, with its
     pointer at the free lane's entry. Each region circuit holds, every lookup holds, and the entry returns a
     value computed from `999` instead of `arg0 + 0x1111`.
-  * The transparent and Akita modes use `lanes = lv` and are not affected.
+  * The transparent and OuterLab71 modes use `lanes = lv` and are not affected.
 * **Fixed 2026-12-11.** `exec_parts` gives every part exactly the `2^lv` constrained lanes, in
   every mode. A part may be smaller than its segment's lane space (`TargetPart::fits` only asks
   `seg.vars >= s + w`; the column points read the first `2^lv` lanes of the data half). Hosts keep

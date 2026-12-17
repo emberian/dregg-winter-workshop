@@ -33,7 +33,7 @@ written in the stated order:
 1. The format word separates this wire from its predecessor.
 2. The length-prefixed application context separates protocols. The four production SemVM entry
    points already use four distinct contexts at `panzk/crates/panzk-zkvm/src/sem_vm.rs:91-94`:
-   plain PCS, Akita, hiding, and oblivious hiding.
+   plain PCS, OuterLab71, hiding, and oblivious hiding.
 3. The word descriptor separates target, rate, query count, grinding, final size, fold schedule,
    opening encoding, and domain offset. Thus two PCS shapes cannot collide merely because they
    happen to have the same number of transcript calls, and merged and canopy proofs cannot be

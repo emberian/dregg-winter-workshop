@@ -46,7 +46,7 @@ After verification, consuming $s$ is still a host operation. The checkpoint prot
 
 A region has a `WordSystem` and effect ports for operations such as calls, Arena access, one-block hashing, $64 times 64$ integer products and arithmetic in $FF_(2^320)$. An activation uses the width of its own region. A rarely invoked sponge therefore need not widen every arithmetic row. The public shape can reveal which regions were used.
 
-For $n_k > 0$ calls of region $k$, the prover groups the activations into lanes and pads to a power of two with disabled lanes. Untaken regions need no witness rows. The transparent and Akita paths use a common `RaggedSimdWordAndCo` argument across the active regions. A rank-one reduction lets the verifier check each active region's static equations once, with additional work logarithmic in the lane count. Initialization, opening checks and links have their own costs.
+For $n_k > 0$ calls of region $k$, the prover groups the activations into lanes and pads to a power of two with disabled lanes. Untaken regions need no witness rows. The transparent and OuterLab71 paths use a common `RaggedSimdWordAndCo` argument across the active regions. A rank-one reduction lets the verifier check each active region's static equations once, with additional work logarithmic in the lane count. Initialization, opening checks and links have their own costs.
 
 === What ties a reply to a call?
 
@@ -76,7 +76,7 @@ The RV64 experiment runs a small ELF guest through `rv64im_gpt_mmap.sembook`. Gu
 
 == Hiding an execution
 
-A transparent `BinPcs` opening, an Akita wrapper and a hiding slab proof have distinct verifier interfaces. The hiding interface runs the word, field and link checks over committed segments. The receiver selects the protocol and parameters before decoding. A smaller receipt is useful only if it opens the same requested relation under an acceptable profile.
+A transparent `BinPcs` opening, an OuterLab71 wrapper and a hiding slab proof have distinct verifier interfaces. The hiding interface runs the word, field and link checks over committed segments. The receiver selects the protocol and parameters before decoding. A smaller receipt is useful only if it opens the same requested relation under an acceptable profile.
 
 === Padding in characteristic two
 
@@ -254,7 +254,7 @@ The arithmetic behind the interface affects both prover cost and the verifier a 
   [*Substrate*], [*Arithmetic*], [*Example use*],
   [Binary tower], [$F = FF_2[X] slash (X^64 + X^4 + X^3 + X + 1)$\ $E = F[Y] slash (Y^5 + Y^2 + 1)$], [SemVM uses XOR for addition. An extension element has five 64-bit limbs. Carryless multiplication helps compute base-field products.],
   [Goldilocks], [$p = 2^64 - 2^32 + 1$\ $E = FF_p[X] slash (X^5 - 3)$], [The QSAG quintic extension supports diagonal Frobenius and out-of-domain blinding.],
-  [`Fp61` and `Ring71`], [$p = 127 dot 2^54 + 1$\ $FF_p[X] slash (X^5 - X - 5)$\ $FF_p[X] slash Phi_71(X)$], [Akita and matrix checks use the transform-friendly arithmetic. The cyclotomic quotient supports lattice constructions and adaptor protocols.],
+  [`Fp61` and `Ring71`], [$p = 127 dot 2^54 + 1$\ $FF_p[X] slash (X^5 - X - 5)$\ $FF_p[X] slash Phi_71(X)$], [OuterLab71 and matrix checks use the transform-friendly arithmetic. The cyclotomic quotient supports lattice constructions and adaptor protocols.],
   [Other rings], [BabyBear $15 dot 2^27 + 1$\ Mersenne $2^61 - 1$\ Pikku uses 49-bit lanes.], [Examples include matrix proof experiments, tree RAM and packed EVM arithmetic respectively.],
 )
 

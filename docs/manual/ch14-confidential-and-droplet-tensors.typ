@@ -483,9 +483,9 @@ Some programs must read memory at a secret address: an embedding row selected by
 
 A committee that computed on shares often has to prove something about the result: that every activation lies in range, or that a committed table satisfies a public linear constraint. The naive answer is to reconstruct the witness at one prover, which hands that prover everything the sharing protected. Running a hash-based prover generically inside MPC avoids reconstruction but pays for every hash as a circuit.
 
-=== Adding linear commitments with coAkita71
+=== Adding linear commitments with coOuterLab71
 
-`coAkita71` (`dsig-lattice-pcs/src/co_akita71.rs`) works with the lattice PCS over $"Ring"_(71) = ZZ_(p_(61))[X] \/ Phi_(71)(X)$. Because $p_(61)$ has order 70 modulo 71, $Phi_(71)$ is irreducible and the ring is the field $FF_(p_(61)^(70))$ (#link(<appC-mlwe-msis>)[Appendix C] covers Ajtai commitments). An Ajtai commitment is linear, so $N$ principals ($2 <= N <= 256$, any threshold $1 <= t < N$, including dishonest majority) can each commit their share and add the commitments: $t_x = sum_i t_(x, i)$, with no hashing inside MPC. The output is one receipt under 64 KiB at `Standard128` that an ordinary single verifier checks; the tests assert that bound for live receipts up to 256 activations.
+`coOuterLab71` (`dsig-lattice-pcs/src/co_outerlab71.rs`) works with the lattice PCS over $"Ring"_(71) = ZZ_(p_(61))[X] \/ Phi_(71)(X)$. Because $p_(61)$ has order 70 modulo 71, $Phi_(71)$ is irreducible and the ring is the field $FF_(p_(61)^(70))$ (#link(<appC-mlwe-msis>)[Appendix C] covers Ajtai commitments). An Ajtai commitment is linear, so $N$ principals ($2 <= N <= 256$, any threshold $1 <= t < N$, including dishonest majority) can each commit their share and add the commitments: $t_x = sum_i t_(x, i)$, with no hashing inside MPC. The output is one receipt under 64 KiB at `Standard128` that an ordinary single verifier checks; the tests assert that bound for live receipts up to 256 activations.
 
 The guardrails are where the design lives. The 40-bit smudged integer shares fit four base-$2^(11)$ limbs, so their sum over $ZZ$ never wraps modulo $p_(61)$ for $N <= 256$. Each principal commits to its commitment share before any are summed, because the gadget inverse $G^(-1)$ is nonlinear and a rushing principal could otherwise choose its share after seeing the others'. A pre-opening gate checks a batched random linear relation over $"Ext"_5$ with pairwise IT-MACs, so a corrupt seat is identified before anything opens.
 
@@ -539,11 +539,11 @@ Lattice proofs reveal $z = y + c x$, where $y$ is a mask uniform on $[-M, M)$ an
   caption: [The shifted-box leak at $M = 4$, $B = 1$. With the window equal to the mask range, the acceptance count and the boundary value both depend on the witness-dependent shift; shrinking the window by $B$ makes the accepted distribution identical for every admissible shift.],
 ) <fig-shifted-box>
 
-In a committee the leak has more routes. Summing per-seat boxes produces an Irwin–Hall distribution that is not flat, and retrying after a clear opening leaks share signs. `coAkita71` therefore evaluates the tightened box check on shares and reveals only a one-bit accept before any coordinate of $z$ opens. The acceptance probability is $(2 A \/ 2 M_"box")^D$, independent of the witness.
+In a committee the leak has more routes. Summing per-seat boxes produces an Irwin–Hall distribution that is not flat, and retrying after a clear opening leaks share signs. `coOuterLab71` therefore evaluates the tightened box check on shares and reveals only a one-bit accept before any coordinate of $z$ opens. The acceptance probability is $(2 A \/ 2 M_"box")^D$, independent of the witness.
 
 === Range proofs by signed subset sums
 
-To show $abs(w) <= "max_abs"$ for a shared $w$, `coAkita71` commits to 32 Boolean bits $b_i$ and public weights $W_i$ with $sum_i W_i = 2 dot "max_abs"$, then checks booleanity and $w = sum_i b_i W_i - "max_abs"$ (`signed_subset_range_gate_sound`, for $"max_abs" <= 2^(30)$). The weights are $1, 2, 4, ...$ up to the largest power that fits, then a remainder, then zeros, so every subset sum from 0 to the span is reachable and nothing beyond it is. For $"max_abs" = 5$ the span is 10 and the weights are $(1, 2, 4, 3, 0, ...)$. Their subset sums are exactly ${0, ..., 10}$, so $w$ ranges over $[-5, 5]$.
+To show $abs(w) <= "max_abs"$ for a shared $w$, `coOuterLab71` commits to 32 Boolean bits $b_i$ and public weights $W_i$ with $sum_i W_i = 2 dot "max_abs"$, then checks booleanity and $w = sum_i b_i W_i - "max_abs"$ (`signed_subset_range_gate_sound`, for $"max_abs" <= 2^(30)$). The weights are $1, 2, 4, ...$ up to the largest power that fits, then a remainder, then zeros, so every subset sum from 0 to the span is reachable and nothing beyond it is. For $"max_abs" = 5$ the span is 10 and the weights are $(1, 2, 4, 3, 0, ...)$. Their subset sums are exactly ${0, ..., 10}$, so $w$ ranges over $[-5, 5]$.
 
 === Sharing binary field elements with coZoda
 
@@ -584,11 +584,11 @@ To show $abs(w) <= "max_abs"$ for a shared $w$, `coAkita71` commits to 32 Boolea
 
 #spec-card(
   "Committee proofs over shared witnesses",
-  tag: "co_akita71 / cosnark_zoda",
+  tag: "co_outerlab71 / cosnark_zoda",
   purpose: [Produce one ordinary succinct proof from a witness that no single party holds.],
-  inputs: [$N$ seats with integer shares (`coAkita71`, $2 <= N <= 256$) or XOR shares in $"GF"(2^(64))$ (`coZoda`); public statement; anti-rushing commitments.],
-  outputs: [`coAkita71` receipt under 64 KiB at `Standard128`; a standard `Qrom128` ZODA or `BinPcs` proof for `coZoda`.],
+  inputs: [$N$ seats with integer shares (`coOuterLab71`, $2 <= N <= 256$) or XOR shares in $"GF"(2^(64))$ (`coZoda`); public statement; anti-rushing commitments.],
+  outputs: [`coOuterLab71` receipt under 64 KiB at `Standard128`; a standard `Qrom128` ZODA or `BinPcs` proof for `coZoda`.],
   law: [Commitments add homomorphically; the tightened box has zero pRHL loss; signed subset-sum range gate is sound for $"max_abs" <= 2^(30)$; soundness holds even if all seats collude.],
   refusals: [Pre-opening gate failure (`InvalidWitnessRelation`), MAC failure with identified seat, constraints outside the data region in hiding mode.],
-  proof: [dsig-v2/lean/Dsig/Crypto/CoAkita71.lean (shifted-box zero loss, no-wrap of bounded shares, range gate, pre-open check at $1 \/ p_(61)^5$)],
+  proof: [dsig-v2/lean/Dsig/Crypto/CoOuterLab71.lean (shifted-box zero loss, no-wrap of bounded shares, range gate, pre-open check at $1 \/ p_(61)^5$)],
 )
