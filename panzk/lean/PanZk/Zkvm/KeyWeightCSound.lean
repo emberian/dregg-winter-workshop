@@ -748,6 +748,20 @@ def decLane (w : UInt64 → UInt64) (o : UInt64) : Dsig.Sheetpan.LaneRef :=
   else if tag == 3 then .stride4 d
   else .fixed (w (o + 2)).toNat
 
+/-- The offset a lane reference adds (zero for `same` and `fixed`). -/
+def laneMag : Dsig.Sheetpan.LaneRef → Nat
+  | .shift d => d.natAbs
+  | .child d => d.natAbs
+  | .stride4 d => d.natAbs
+  | _ => 0
+
+theorem laneMag_decLane (w : UInt64 → UInt64) (o : UInt64) (h : (w o == 1 || w o == 2 || w o == 3) = true) :
+    laneMag (decLane w o) = (w (o + 2)).toNat := by
+  unfold decLane
+  simp only [Bool.or_eq_true] at h
+  rcases h with (h | h) | h <;> simp only [beq_iff_eq] at h <;> simp only [h] <;>
+    simp <;> split <;> simp [laneMag]
+
 theorem offset_toNat (l sign mag : UInt64) (h : l.toNat + mag.toNat < 2 ^ 64) :
     (offset l sign mag).toNat =
       ((l.toNat : Int) + (if sign == 0 then (mag.toNat : Int) else -(mag.toNat : Int))).toNat := by
@@ -765,21 +779,46 @@ theorem mul_small (k a : UInt64) (hk : k.toNat ≤ 4) (ha : a.toNat < 2 ^ 30) : 
     at word `o`. -/
 theorem laneWeight_eq (o rb rn hb hn start count : UInt64) (hrn : rn.toNat < 32)
     (hhn : hn.toNat < 2 ^ 32) (hS : start.toNat < 2 ^ 29) (hC : count.toNat < 2 ^ 31)
-    (hM : (env.w (o + 2)).toNat < 2 ^ 29) :
+    (hM' : laneMag (decLane env.w o) < 2 ^ 29) :
     (laneWeight (H := Model env) o rb rn hb hn start count : E) =
       KeyWeight.laneWeight (decLane env.w o) (pv env.x rb rn rn) (pv env.x hb hn hn)
         start.toNat count.toNat := by
+  have hMd : env.w o = 0 ∨ 4 ≤ (env.w o).toNat ∨ (env.w (o + 2)).toNat < 2 ^ 29 := by
+    by_cases h0 : env.w o = 0
+    · exact Or.inl h0
+    by_cases h4 : 4 ≤ (env.w o).toNat
+    · exact Or.inr (Or.inl h4)
+    right; right
+    rw [← laneMag_decLane env.w o (by
+      simp only [Bool.or_eq_true, beq_iff_eq, ← UInt64.toNat_inj, UInt64.reduceToNat] at h0 ⊢; omega)]
+    exact hM'
   unfold laneWeight decLane
   have h2 : ((2 : UInt64) * start).toNat = 2 * start.toNat := mul_small 2 start (by decide) (by omega)
   have h4 : ((4 : UInt64) * start).toNat = 4 * start.toNat := mul_small 4 start (by decide) (by omega)
-  have o1 := offset_toNat start (env.w (o + 1)) (env.w (o + 2)) (by omega)
-  have o2 := offset_toNat (2 * start) (env.w (o + 1)) (env.w (o + 2)) (by rw [h2]; omega)
-  have o4 := offset_toNat (4 * start) (env.w (o + 1)) (env.w (o + 2)) (by rw [h4]; omega)
-  rw [h2] at o2; rw [h4] at o4
   have hrd : ∀ i, rd (Model env) i = env.w i := fun _ => rfl
   simp only [hrd]
   split
   · exact shifted_eq' _ _ _ _ _ _ _ _ _ hrn (by omega) (by omega) (by omega)
+  rename_i ht0
+  have ht0' : env.w o ≠ 0 := fun e => ht0 (by rw [e]; rfl)
+  by_cases hge4 : 4 ≤ (env.w o).toNat
+  · have n1 : (env.w o == 1) = false := by
+      simp only [beq_eq_false_iff_ne, ne_eq, ← UInt64.toNat_inj]; have : (1 : UInt64).toNat = 1 := rfl; omega
+    have n2 : (env.w o == 2) = false := by
+      simp only [beq_eq_false_iff_ne, ne_eq, ← UInt64.toNat_inj]; have : (2 : UInt64).toNat = 2 := rfl; omega
+    have n3 : (env.w o == 3) = false := by
+      simp only [beq_eq_false_iff_ne, ne_eq, ← UInt64.toNat_inj]; have : (3 : UInt64).toNat = 3 := rfl; omega
+    simp only [n1, n2, n3, Bool.false_eq_true, ite_false]
+    rw [mul_def, rangeSum_eq _ _ _ _ (by omega) (by omega), eqIdx_def]; rfl
+  have hM : (env.w (o + 2)).toNat < 2 ^ 29 := by
+    rcases hMd with h | h | h
+    · exact absurd h ht0'
+    · exact absurd h hge4
+    · exact h
+  have o1 := offset_toNat start (env.w (o + 1)) (env.w (o + 2)) (by omega)
+  have o2 := offset_toNat (2 * start) (env.w (o + 1)) (env.w (o + 2)) (by rw [h2]; omega)
+  have o4 := offset_toNat (4 * start) (env.w (o + 1)) (env.w (o + 2)) (by rw [h4]; omega)
+  rw [h2] at o2; rw [h4] at o4
   split
   · rw [shifted_eq' _ _ _ _ _ _ _ _ _ hrn (by omega) (by rw [o1]; omega) (by omega), o1]; rfl
   split

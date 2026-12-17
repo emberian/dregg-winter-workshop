@@ -497,8 +497,8 @@ decreasing_by exact sub_succ_lt h
   let n := pow2 lv
   let ts := min (rd H (g + 5)) n
   let te := if rd H (g + 6) == 0 then n else min (rd H (g + 7)) n
-  let lanes := if ts == 0 && te - ts == n then eqPair tlb tln tln hlb hln hln
-    else shifted tlb tln tln hlb hln hln ts ts (te - ts)
+  let lanes := if ts == 0 && sub0 te ts == n then eqPair tlb tln tln hlb hln hln
+    else shifted tlb tln tln hlb hln hln ts ts (sub0 te ts)
   rows ⊞ gamma ⊠ gamma ⊠ gamma ⊠ slots ⊠ lanes ⊠ eqPair tbb (min 6 tbn) (min 6 tbn) hb (min 6 hbn) (min 6 hbn) ⊠ high
 
 /-- `KeyWeight.extConst` of the region at word `g`. -/
