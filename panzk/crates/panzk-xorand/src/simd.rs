@@ -932,7 +932,7 @@ mod tests {
     #[test]
     fn rollup_batch_rejects_each_lie() {
         let bt = batch();
-        let target = BinTarget::Classical128;
+        let target = BinTarget::Everyday80;
         let honest = prove_batch(&bt, target);
 
         // A different public digest: the statement differs, so the wiring's fixed bits do too.
@@ -1002,7 +1002,7 @@ mod tests {
     #[test]
     fn wiring_proof_codec_is_strict() {
         let bt = batch();
-        let p = prove_batch(&bt, BinTarget::Classical128);
+        let p = prove_batch(&bt, BinTarget::Everyday80);
         let w = WiringProof::from_bytes(&p.wiring).unwrap();
         assert_eq!(w.to_bytes(), p.wiring);
         assert_eq!(w.wire_len(), p.wiring.len());

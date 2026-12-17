@@ -887,7 +887,7 @@ mod zk_rng_tests {
 }
 
 /// Prove an entire RFC 8439 ChaCha20-Poly1305 AEAD encryption + Poly1305 tag in zero knowledge
-/// (`XorAndCo` + `Wiring` via `run_hidden` under `ZKU1`, `Everyday80 -> Classical128`),
+/// (`XorAndCo` + `Wiring` via `run_hidden` under `ZKU1`, `Everyday80`),
 /// keeping `(key, plaintext, otk)` hidden.
 pub fn prove_chacha20_poly1305_zk(
     key: &[u8; 32],

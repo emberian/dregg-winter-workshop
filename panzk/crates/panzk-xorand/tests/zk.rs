@@ -2,8 +2,8 @@
 //! (`run_hidden`) + `ZKU1`.
 //!
 //! * The zero-knowledge spine proves a compression with a public digest and a secret block on the
-//!   transparent segment geometry (zero `b = 1` blinding rows), under both `Everyday80 ->
-//!   Classical128` and `Standard128 -> Qrom128`.
+//!   transparent segment geometry (zero `b = 1` blinding rows), under both `Everyday80` and
+//!   `Standard128 -> Qrom128`.
 //! * Refuses a flipped internal wire, tampered padded messages / product-check wires, and a wrong
 //!   digest, and cleanly retries on `ZkSlabError::GeneralPosition`.
 //! * Plain mode reveals which of two blocks was hashed; hiding mode produces the exact same
