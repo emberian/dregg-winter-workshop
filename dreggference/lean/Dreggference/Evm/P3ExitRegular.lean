@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.Zku1SemVmVerifier
 import Dreggference.Evm.P3Wide
+import Dreggference.Evm.P3WideEqs
 
 /-!
 Exit2 round-major wiring. State indices 16r+p cover 16 paths.
@@ -15,6 +16,7 @@ Returns the packed affine offset and weight over the hash gates.
 namespace Dreggference.Evm.P3ExitRegular
 set_option autoImplicit false
 open Dreggference.Evm EvmDsl
+open Dreggference.Evm.P3EqTable (eqs)
 
 private def c := pushNat
 private def ld (a : Nat) := eMload (c a)
@@ -59,17 +61,7 @@ private def readPoints := seqList [
     mstore (t 1) (P3Wide.readF table (t 0)), inc (tmp 0) 24, inc (tmp 1) 32]),
   put g2 (mul (ld gamma) (ld gamma))]
 
--- Build multilinear equality weights using one product per internal node.
-private def eqs (src dst n : Nat) := seqList [
-  put dst (c 1),
-  seqList ((List.range n).map fun i =>
-    let step := 32*2^i
-    seqList [
-      set 0 (c dst),
-      whileDo (eLt (t 0) (c (dst+step))) (seqList [
-        set 1 (eMload (t 0)), set 2 (mul (t 1) (get src i)),
-        mstore (t 0) (plus (t 1) (t 2)),
-        mstore (eAdd (t 0) (c step)) (t 2), inc (tmp 0) 32])])]
+-- The multilinear equality weights: P3EqTable.eqs (P3WideEqs), eqs_spec.
 
 -- C(s) = sum_z eq(u,z+s mod 64) eq(v,z) over the six bit coordinates.
 -- For shift 2s+1 the low bit can carry into the next old position.
