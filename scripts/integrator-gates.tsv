@@ -182,3 +182,4 @@ sidecar	dsig-circle-p256	test:lean_concrete_security	-	deployed_params	light	-	-
 sidecar	dsig-circle-p256	test:measure	-	measure_circle_p256	heavy	-	--ignored --nocapture --test-threads=1
 sidecar	dsig-circle-p256	test:measure	-	ecfft_search	heavy	-	--ignored --nocapture --test-threads=1
 hashco	dsig-slab	lib	-	arx::	light	-	--nocapture
+intmul	dsig-slab	lib	-	intmul::tests::	light	-	-
