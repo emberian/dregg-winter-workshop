@@ -1,0 +1,731 @@
+-- SPDX-License-Identifier: Apache-2.0 OR MIT
+import Dreggference.Evm.StateHolds
+import Dreggference.Evm.TxWords
+import Dreggference.Evm.TxPlain
+
+/-!
+# A plain value transfer as one circuit between two state roots
+
+`plainTxCircuit S` checks one EIP-1559 transfer with no call data and no access list to an
+account without code, between the state root before and the state root after it. Its 48 public
+words, as twelve 256-bit values of four little-endian limbs (`Sym.pubNat pubIo i`; the two
+roots as 32 bytes, `pubBytes pubIo 0` and `1`):
+
+| `i` | value |
+| --- | --- |
+| 0, 1 | state root before, after |
+| 2, 3, 4 | sender, recipient, block coinbase (addresses) |
+| 5 | value |
+| 6, 7 | the fee cap and priority fee per gas |
+| 8 | the block's base fee |
+| 9, 10, 11 | nonce, gas limit, gas used |
+
+Three account pieces (`TrieAcct.acctBodyK`) are chained over one witness: the sender's leaf from
+the root before to a root `R1`, the recipient's from `R1` to `R2`, the coinbase's from `R2` to the
+root after; each key is Keccak-256 of the address word's 20 bytes, computed in the circuit
+(`addrKeyW`), and the sender's and recipient's code hash is Keccak-256 of the empty string,
+computed in the circuit. The arithmetic is the transaction's, on words (`TxWords`):
+
+* admission: the nonce is the sender's and not `2^64 − 1`; the gas limit is at least 21,000 and
+  below `2^24` (Osaka's cap, which every earlier fork's limit allows); the priority fee and the
+  base fee are at most the fee cap; `gasLimit × feeCap` is below `2^256`, and with the value at
+  most the sender's balance;
+* the effective price `min(priority, feeCap − baseFee) + baseFee`; gas used 21,000;
+* the sender's nonce plus one and balance less `21,000 × price` and the value; the recipient's
+  balance plus the value; the coinbase's balance plus `21,000 × (price − baseFee)`;
+* the three addresses differ and the recipient is not below `2^16` (no precompile is).
+
+`plain_root` states Jaune's run: for every Jaune `State` held by a trie with the published root
+before (`StateHolds.Holds`), every block and every EIP-1559 transaction with the published words
+whose signature recovers to the published sender, `Transaction.run` succeeds, uses the
+published gas, writes a receipt with status 1 and no logs, and every trie holding the state after
+it has the published root after; or Keccak-256 has a collision.
+-/
+
+namespace Dreggference.Evm.TxPlainCircuit
+open Jaune
+open Dreggference.Finality
+open Dreggference.Finality.History (Raw)
+open Dreggference.Evm.StateTrie Dreggference.Evm.TrieKeccak Dreggference.Evm.TrieCircuit
+open Dreggference.Evm.TrieKey Dreggference.Evm.TrieAcct Dreggference.Evm.StateHolds Dreggference.Evm.TxWords
+open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
+open PanZk.Zkvm.Word256 Dsig.Compiler.SlabKeccak
+set_option autoImplicit false
+
+/-! ## The circuit -/
+
+/-- The three account updates: sender, recipient, coinbase. -/
+structure PlainShape where
+  snd : AcctK
+  rcp : AcctK
+  cb : AcctK
+  deriving Repr
+
+def PlainShape.ok (S : PlainShape) : Bool := S.snd.ok && S.rcp.ok && S.cb.ok
+
+/-- The four limbs of a constant below `2 ^ 64`. -/
+def constLins (n : Nat) : List SlabLin := [SlabLin.const (BitVec.ofNat 64 n), .zero, .zero, .zero]
+
+/-- Words `4 j ..< 4 j + 4` as indices. -/
+def si (v : List WWord) (j : Nat) : List Nat := ((v.drop (4 * j)).take 4).map (·.idx)
+
+/-- The rows after the public words. The prover's words come first: the roots between the
+pieces, the sender's balance and storage root, the recipient's nonce, balance and storage root,
+the coinbase's nonce, balance, storage root and code hash, then the child digests of each path. -/
+def plainBody (S : PlainShape) (pub : WVec 48) : SlabM Unit := do
+  let mid ← allocPrivVec 8
+  let sA ← allocPrivVec 8
+  let tA ← allocPrivVec 12
+  let cA ← allocPrivVec 16
+  let stS ← allocPrivVec (64 * S.snd.shape.length)
+  let stT ← allocPrivVec (64 * S.rcp.shape.length)
+  let stC ← allocPrivVec (64 * S.cb.shape.length)
+  let P := pub.words
+  neW (Sym.chunk P 9) (constLins (2 ^ 64 - 1))
+  leW (Sym.chunk P 10) (constLins (2 ^ 24 - 1))
+  leW (constLins 21000) (Sym.chunk P 10)
+  eqW (Sym.chunk P 11) (constLins 21000)
+  leW (Sym.chunk P 7) (Sym.chunk P 6)
+  leW (Sym.chunk P 8) (Sym.chunk P 6)
+  leW (constLins 65536) (Sym.chunk P 3)
+  neW (Sym.chunk P 2) (Sym.chunk P 3)
+  neW (Sym.chunk P 2) (Sym.chunk P 4)
+  neW (Sym.chunk P 3) (Sym.chunk P 4)
+  let n1 ← addExactW (Sym.chunk P 9) (constLins 1)
+  let d ← subExactW (Sym.chunk P 6) (Sym.chunk P 8)
+  let f ← subW (Sym.chunk P 7) d
+  let e0 ← Sym.selectW f.2 (Sym.chunk P 7) d
+  let e ← addExactW e0 (Sym.chunk P 8)
+  let m ← mulSmallW (P.getD 40 default) 24 (Sym.chunk P 6 ++ [SlabLin.zero])
+  eqW [m.getD 4 SlabLin.zero] [SlabLin.zero]
+  let sm ← addExactW (m.take 4) (Sym.chunk P 5)
+  leW sm (Sym.chunk sA.words 0)
+  let c1 ← mulSmallW (P.getD 44 default) 24 (e ++ [SlabLin.zero])
+  eqW [c1.getD 4 SlabLin.zero] [SlabLin.zero]
+  let bs1 ← subExactW (Sym.chunk sA.words 0) (c1.take 4)
+  let bs' ← subExactW bs1 (Sym.chunk P 5)
+  let pe ← subExactW e (Sym.chunk P 8)
+  let c2 ← mulSmallW (P.getD 44 default) 24 (pe ++ [SlabLin.zero])
+  eqW [c2.getD 4 SlabLin.zero] [SlabLin.zero]
+  let bc' ← addExactW (Sym.chunk cA.words 1) (c2.take 4)
+  let bt' ← addExactW (Sym.chunk tA.words 1) (Sym.chunk P 5)
+  let ks ← addrKeyW (Sym.chunk P 2)
+  let kt ← addrKeyW (Sym.chunk P 3)
+  let kc ← addrKeyW (Sym.chunk P 4)
+  let ec ← keccakLayW (segsLen []) (segLay 0 [])
+  acctBodyK S.snd ⟨P.take 4, mid.words.take 4, Sym.chunk P 9, Sym.chunk sA.words 0, n1, bs',
+    si sA.words 1, ec.indices, si sA.words 1, ec.indices⟩ ks stS
+  acctBodyK S.rcp ⟨mid.words.take 4, (mid.words.drop 4).take 4, Sym.chunk tA.words 0, Sym.chunk tA.words 1,
+    Sym.chunk tA.words 0, bt', si tA.words 2, ec.indices, si tA.words 2, ec.indices⟩ kt stT
+  acctBodyK S.cb ⟨(mid.words.drop 4).take 4, (P.drop 4).take 4, Sym.chunk cA.words 0, Sym.chunk cA.words 1,
+    Sym.chunk cA.words 0, bc', si cA.words 2, si cA.words 3, si cA.words 2, si cA.words 3⟩ kc stC
+
+def plainM (S : PlainShape) : SlabM (WVec 48) := do
+  let pub ← allocPubVec 48
+  plainBody S pub
+  return pub
+
+def plainTxCircuit (S : PlainShape) : SlabCircuit := SlabM.build (plainM S)
+
+theorem plainBody_noPub (S : PlainShape) (pub : WVec 48) : Sym.NoPub (plainBody S pub) := by
+  unfold plainBody
+  refine Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine Sym.NoPub.bind (neW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (leW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (leW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (eqW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (leW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (leW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (leW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (neW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (neW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (neW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (addExactW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (subExactW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of (subW_pubIoRev _ _)) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.selectW_noPub _ _ _) fun _ => ?_
+  refine Sym.NoPub.bind (addExactW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (mulSmallW_noPub _ _ _) fun _ => ?_
+  refine Sym.NoPub.bind (eqW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (addExactW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (leW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (mulSmallW_noPub _ _ _) fun _ => ?_
+  refine Sym.NoPub.bind (eqW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (subExactW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (subExactW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (subExactW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (mulSmallW_noPub _ _ _) fun _ => ?_
+  refine Sym.NoPub.bind (eqW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (addExactW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (addExactW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (addrKeyW_noPub _) fun _ => ?_
+  refine Sym.NoPub.bind (addrKeyW_noPub _) fun _ => ?_
+  refine Sym.NoPub.bind (addrKeyW_noPub _) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ => ?_
+  refine Sym.NoPub.bind (acctBodyK_noPub _ _ _ _) fun _ => ?_
+  refine Sym.NoPub.bind (acctBodyK_noPub _ _ _ _) fun _ => ?_
+  exact acctBodyK_noPub _ _ _ _
+
+/-! ## What an accepted circuit says, on numbers and bytes -/
+
+/-- The trie key of the address held in a word. -/
+def keyOfNat (v : Nat) : List Nat := keyNibs (kec ((Nat.toU256 v).toBytes.drop 12))
+
+/-- The effective price per gas. -/
+def effPrice (pubIo : List (BitVec 64)) : Nat :=
+  min (Sym.pubNat pubIo 7) (Sym.pubNat pubIo 6 - Sym.pubNat pubIo 8) + Sym.pubNat pubIo 8
+
+/-- The values the witness chooses. -/
+structure PlainWit where
+  R1 : Raw
+  R2 : Raw
+  bs : Nat
+  ss : Raw
+  nt : Nat
+  bt : Nat
+  st : Raw
+  nc : Nat
+  bc : Nat
+  sc : Raw
+  cc : Raw
+  P1 : Node
+  P1' : Node
+  P2 : Node
+  P2' : Node
+  P3 : Node
+  P3' : Node
+
+/-- One account piece's conclusion: an opened path with root `r` holding `v` at `k`, on which
+putting `v'` gives a path with root `r'`. -/
+def Step (P P' : Node) (r r' : Raw) (k : List Nat) (v v' : Raw) : Prop :=
+  Wf true P ∧ P.isStub = false ∧ P'.isStub = false ∧ rootOf P = r ∧ rootOf P' = r' ∧
+    P.get k = some (some v) ∧ P.put k v' = some P'
+
+/-- What an accepted `plainTxCircuit` says. -/
+structure PlainOk (pubIo : List (BitVec 64)) (z : PlainWit) : Prop where
+  nonce : Sym.pubNat pubIo 9 ≠ 2 ^ 64 - 1
+  gasLe : Sym.pubNat pubIo 10 ≤ 2 ^ 24 - 1
+  gasGe : 21000 ≤ Sym.pubNat pubIo 10
+  used : Sym.pubNat pubIo 11 = 21000
+  prio : Sym.pubNat pubIo 7 ≤ Sym.pubNat pubIo 6
+  base : Sym.pubNat pubIo 8 ≤ Sym.pubNat pubIo 6
+  rcpBig : 65536 ≤ Sym.pubNat pubIo 3
+  dst : Sym.pubNat pubIo 2 ≠ Sym.pubNat pubIo 3
+  dsc : Sym.pubNat pubIo 2 ≠ Sym.pubNat pubIo 4
+  dtc : Sym.pubNat pubIo 3 ≠ Sym.pubNat pubIo 4
+  over : Sym.pubNat pubIo 10 * Sym.pubNat pubIo 6 < 2 ^ 256
+  cover : Sym.pubNat pubIo 10 * Sym.pubNat pubIo 6 + Sym.pubNat pubIo 5 ≤ z.bs
+  pay : 21000 * effPrice pubIo + Sym.pubNat pubIo 5 ≤ z.bs
+  rcpFit : z.bt + Sym.pubNat pubIo 5 < 2 ^ 256
+  cbFit : z.bc + 21000 * (effPrice pubIo - Sym.pubNat pubIo 8) < 2 ^ 256
+  lens : z.R1.length = 32 ∧ z.R2.length = 32 ∧ z.ss.length = 32 ∧ z.st.length = 32 ∧ z.sc.length = 32 ∧
+    z.cc.length = 32
+  small : z.bs < 2 ^ 256 ∧ z.nt < 2 ^ 256 ∧ z.bt < 2 ^ 256 ∧ z.nc < 2 ^ 256 ∧ z.bc < 2 ^ 256
+  snd : Step z.P1 z.P1' (pubBytes pubIo 0) z.R1 (keyOfNat (Sym.pubNat pubIo 2))
+    (acctVal (Sym.pubNat pubIo 9) z.bs z.ss (kec []))
+    (acctVal (Sym.pubNat pubIo 9 + 1) (z.bs - 21000 * effPrice pubIo - Sym.pubNat pubIo 5) z.ss (kec []))
+  rcp : Step z.P2 z.P2' z.R1 z.R2 (keyOfNat (Sym.pubNat pubIo 3))
+    (acctVal z.nt z.bt z.st (kec [])) (acctVal z.nt (z.bt + Sym.pubNat pubIo 5) z.st (kec []))
+  cb : Step z.P3 z.P3' z.R2 (pubBytes pubIo 1) (keyOfNat (Sym.pubNat pubIo 4))
+    (acctVal z.nc z.bc z.sc z.cc)
+    (acctVal z.nc (z.bc + 21000 * (effPrice pubIo - Sym.pubNat pubIo 8)) z.sc z.cc)
+
+/-! ### Small facts about limbs -/
+
+theorem linsVal_append_zero (w : Nat → BitVec 64) : ∀ xs : List SlabLin,
+    linsVal w (xs ++ [SlabLin.zero]) = linsVal w xs
+  | [] => by simp [linsVal, eval_zero]
+  | x :: xs => by simp [linsVal, linsVal_append_zero w xs]
+
+theorem linsVal_five (w : Nat → BitVec 64) (m : List SlabLin) (h : m.length = 5) :
+    linsVal w m = linsVal w (m.take 4) + 2 ^ 256 * linsVal w [m.getD 4 SlabLin.zero] := by
+  match m, h with
+  | [a, b, c, d, e], _ => simp [linsVal]; omega
+
+theorem linsVal_constLins (w : Nat → BitVec 64) (n : Nat) (hn : n < 2 ^ 64) : linsVal w (constLins n) = n := by
+  simp only [constLins, linsVal, eval_const, eval_zero, BitVec.toNat_ofNat]
+  simp; omega
+
+theorem constLins_length (n : Nat) : (constLins n).length = 4 := rfl
+
+theorem take4 {α : Type} (d : α) (l : List α) (h : 4 ≤ l.length) :
+    l.take 4 = [l.getD 0 d, l.getD 1 d, l.getD 2 d, l.getD 3 d] := by
+  match l, h with
+  | a :: b :: c :: e :: _, _ => rfl
+
+/-- The low limb of a public value below `2 ^ 24` is that value. -/
+theorem low_limb (w : Nat → BitVec 64) (P : List WWord) (hP : P.length = 48) (i : Nat) (hi : i < 12)
+    (h : linsVal w (Sym.chunk P i) < 2 ^ 24) :
+    ((P.getD (4 * i) default).val w).toNat % 2 ^ 24 = linsVal w (Sym.chunk P i) := by
+  have hc : Sym.chunk P i = [(P.getD (4 * i) default).lin, (P.getD (4 * i + 1) default).lin,
+      (P.getD (4 * i + 2) default).lin, (P.getD (4 * i + 3) default).lin] := by
+    unfold Sym.chunk
+    rw [take4 default _ (by simp; omega)]
+    simp [List.getD_eq_getElem?_getD, List.getElem?_drop]
+  rw [hc] at h ⊢
+  simp only [linsVal, WWord.eval_lin] at h ⊢
+  omega
+
+theorem chunk_len (P : List WWord) (n i : Nat) (hP : P.length = n) (hi : 4 * i + 4 ≤ n) :
+    (Sym.chunk P i).length = 4 := Sym.chunk_length _ _ (by omega)
+
+theorem si_len (P : List WWord) (n i : Nat) (hP : P.length = n) (hi : 4 * i + 4 ≤ n) :
+    (si P i).length = 4 := by simp [si]; omega
+
+theorem si_bytes (w : Nat → BitVec 64) (P : List WWord) (i : Nat) :
+    wordBytes w (si P i) = pubBytes (P.map (·.val w)) i := by
+  rw [si, wordBytes_idx, pubBytes, List.map_take, List.map_drop]
+
+theorem pubBytes_len (vs : List (BitVec 64)) (n i : Nat) (h : vs.length = n) (hi : 4 * i + 4 ≤ n) :
+    (pubBytes vs i).length = 32 := by
+  unfold pubBytes; rw [flatMap_le8_length]; simp; omega
+
+theorem key_of_word (w : Nat → BitVec 64) (a : List SlabLin) (ha : a.length = 4) (kw : WVec 4)
+    (h : wordBytes w kw.indices = kec ((u256Of (a.map (·.eval w))).toBytes.drop 12)) :
+    keyNibs (wordBytes w kw.indices) = keyOfNat (linsVal w a) := by
+  rw [h, keyOfNat, (holds_u256Of w a ha).2, toU256_toNat]
+
+theorem bound24 (x : Nat) (hx : x < 2 ^ 256) : 2 ^ 24 * x < 2 ^ (64 * 5) :=
+  calc 2 ^ 24 * x < 2 ^ 24 * 2 ^ 256 := Nat.mul_lt_mul_of_pos_left hx (Nat.two_pow_pos _)
+    _ ≤ 2 ^ (64 * 5) := by rw [← Nat.pow_add]; exact Nat.pow_le_pow_right (by decide) (by decide)
+
+theorem lt256 (w : Nat → BitVec 64) (xs : List SlabLin) (h : xs.length = 4) : linsVal w xs < 2 ^ 256 := by
+  have := linsVal_lt w xs; rwa [h] at this
+
+theorem min_of_flag (w : Nat → BitVec 64) (f : SlabLin) (hf : CarryBit w f) (a b : Nat) (ha : a < 2 ^ 256)
+    (hb : b < 2 ^ 256) (hv : (f.eval w).toNat = if a < b then 1 else 0) :
+    (if bit0 w f = 1 then Nat.toU256 a else Nat.toU256 b).toNat = min a b := by
+  rcases carryBit_cases hf with ⟨he, hb0⟩ | ⟨he, hb0⟩
+  · rw [he] at hv
+    have : ¬ a < b := by intro h; rw [if_pos h] at hv; exact absurd hv (by decide)
+    rw [hb0, if_neg (by decide), U256.toNat_toU256_of_lt hb]; omega
+  · rw [he] at hv
+    have : a < b := Decidable.byContradiction fun h => by rw [if_neg h] at hv; exact absurd hv (by decide)
+    rw [hb0, if_pos rfl, U256.toNat_toU256_of_lt ha]; omega
+
+theorem plainBody_sound (w : Nat → BitVec 64) (S : PlainShape) (hS : S.ok = true) (pub : WVec 48) :
+    SlabSound w (plainBody S pub) (fun _ => ∃ z, PlainOk (pub.words.map (·.val w)) z) := by
+  simp only [PlainShape.ok, Bool.and_eq_true] at hS
+  obtain ⟨⟨hA1, hA2⟩, hA3⟩ := hS
+  have hPl : pub.words.length = 48 := pub.len_eq
+  have hc : ∀ i, i < 12 → (Sym.chunk pub.words i).length = 4 := fun i hi => chunk_len _ 48 i hPl (by omega)
+  have hv : ∀ i, linsVal w (Sym.chunk pub.words i) = Sym.pubNat (pub.words.map (·.val w)) i :=
+    Sym.linsVal_chunk w pub.words
+  unfold plainBody
+  apply (allocPrivVec_sound w _).step; intro mid _
+  apply (allocPrivVec_sound w _).step; intro sA _
+  apply (allocPrivVec_sound w _).step; intro tA _
+  apply (allocPrivVec_sound w _).step; intro cA _
+  apply (allocPrivVec_sound w _).step; intro stS _
+  apply (allocPrivVec_sound w _).step; intro stT _
+  apply (allocPrivVec_sound w _).step; intro stC _
+  have hml := mid.len_eq
+  have hsl := sA.len_eq
+  have htl := tA.len_eq
+  have hcl := cA.len_eq
+  have hs0 : (Sym.chunk sA.words 0).length = 4 := chunk_len _ 8 0 hsl (by omega)
+  have ht0 : (Sym.chunk tA.words 0).length = 4 := chunk_len _ 12 0 htl (by omega)
+  have ht1 : (Sym.chunk tA.words 1).length = 4 := chunk_len _ 12 1 htl (by omega)
+  have hc0 : (Sym.chunk cA.words 0).length = 4 := chunk_len _ 16 0 hcl (by omega)
+  have hc1 : (Sym.chunk cA.words 1).length = 4 := chunk_len _ 16 1 hcl (by omega)
+  apply (neW_sound w _ _ (by rw [hc 9 (by decide)]; rfl)).step; intro _ hnN
+  apply (leW_sound w _ _ (by rw [hc 10 (by decide)]; rfl)).step; intro _ hGle
+  apply (leW_sound w _ _ (by rw [hc 10 (by decide)]; rfl)).step; intro _ hGge
+  apply (eqW_sound w _ _ (by rw [hc 11 (by decide)]; rfl)).step; intro _ hU
+  apply (leW_sound w _ _ (by rw [hc 7 (by decide), hc 6 (by decide)])).step; intro _ hPF
+  apply (leW_sound w _ _ (by rw [hc 8 (by decide), hc 6 (by decide)])).step; intro _ hBF
+  apply (leW_sound w _ _ (by rw [hc 3 (by decide)]; rfl)).step; intro _ hT16
+  apply (neW_sound w _ _ (by rw [hc 2 (by decide), hc 3 (by decide)])).step; intro _ hd23
+  apply (neW_sound w _ _ (by rw [hc 2 (by decide), hc 4 (by decide)])).step; intro _ hd24
+  apply (neW_sound w _ _ (by rw [hc 3 (by decide), hc 4 (by decide)])).step; intro _ hd34
+  apply (addExactW_sound w _ _ (by rw [hc 9 (by decide)]; rfl)).step; intro n1 ⟨hn1l, hn1⟩
+  apply (subExactW_sound w _ _ (by rw [hc 6 (by decide), hc 8 (by decide)])).step; intro d ⟨hdl, hdle, hd⟩
+  apply (subW_sound w _ d (by rw [hc 7 (by decide), hdl, hc 6 (by decide)])).step; intro f ⟨_, _, hfc, hfv⟩
+  rw [hc 6 (by decide)] at hdl
+  apply (Sym.selectW_sound w f.2 _ d (Nat.toU256 (linsVal w (Sym.chunk pub.words 7)))
+    (Nat.toU256 (linsVal w d)) hfc
+    ⟨hc 7 (by decide), (U256.toNat_toU256_of_lt (lt256 w _ (hc 7 (by decide)))).symm⟩
+    ⟨hdl, (U256.toNat_toU256_of_lt (lt256 w _ hdl)).symm⟩).step; intro e0 ⟨he0l, he0⟩
+  rw [min_of_flag w f.2 hfc _ _ (lt256 w _ (hc 7 (by decide))) (lt256 w _ hdl) hfv] at he0
+  apply (addExactW_sound w e0 _ (by rw [he0l, hc 8 (by decide)])).step; intro e ⟨hel, he⟩
+  rw [he0l] at hel
+  apply (mulSmallW_sound w _ 24 (by decide) _ (by
+    rw [linsVal_append_zero, List.length_append, hc 6 (by decide)]
+    exact bound24 _ (lt256 w _ (hc 6 (by decide))))).step; intro m ⟨hmlen, hm⟩
+  rw [List.length_append, hc 6 (by decide)] at hmlen
+  apply (eqW_sound w [m.getD 4 SlabLin.zero] [SlabLin.zero] rfl).step; intro _ hm4
+  have hm4l : (m.take 4).length = 4 := by simp [hmlen]
+  apply (addExactW_sound w (m.take 4) _ (by rw [hm4l, hc 5 (by decide)])).step; intro sm ⟨hsml, hsm⟩
+  apply (leW_sound w sm _ (by rw [hsml, hm4l, hs0])).step; intro _ hcover
+  apply (mulSmallW_sound w _ 24 (by decide) (e ++ [SlabLin.zero]) (by
+    rw [linsVal_append_zero, List.length_append, hel]
+    exact bound24 _ (lt256 w _ hel))).step; intro c1 ⟨hc1len, hc1v⟩
+  rw [List.length_append, hel] at hc1len
+  apply (eqW_sound w [c1.getD 4 SlabLin.zero] [SlabLin.zero] rfl).step; intro _ hc14
+  have hc14l : (c1.take 4).length = 4 := by simp [hc1len]
+  apply (subExactW_sound w _ (c1.take 4) (by rw [hs0, hc14l])).step; intro bs1 ⟨hbs1l, hle1, hbs1⟩
+  apply (subExactW_sound w bs1 _ (by rw [hbs1l, hs0, hc 5 (by decide)])).step; intro bs' ⟨hbs'l, hle2, hbs'⟩
+  apply (subExactW_sound w e _ (by rw [hel, hc 8 (by decide)])).step; intro pe ⟨hpel, hle3, hpe⟩
+  rw [hel] at hpel
+  apply (mulSmallW_sound w _ 24 (by decide) (pe ++ [SlabLin.zero]) (by
+    rw [linsVal_append_zero, List.length_append, hpel]
+    exact bound24 _ (lt256 w _ hpel))).step; intro c2 ⟨hc2len, hc2v⟩
+  rw [List.length_append, hpel] at hc2len
+  apply (eqW_sound w [c2.getD 4 SlabLin.zero] [SlabLin.zero] rfl).step; intro _ hc24
+  have hc24l : (c2.take 4).length = 4 := by simp [hc2len]
+  apply (addExactW_sound w (Sym.chunk cA.words 1) (c2.take 4) (by rw [hc1, hc24l])).step
+  intro bc' ⟨hbc'l, hbc'⟩
+  apply (addExactW_sound w (Sym.chunk tA.words 1) _ (by rw [ht1, hc 5 (by decide)])).step
+  intro bt' ⟨hbt'l, hbt'⟩
+  apply (addrKeyW_sound w _ (hc 2 (by decide))).step; intro ks hks
+  apply (addrKeyW_sound w _ (hc 3 (by decide))).step; intro kt hkt
+  apply (addrKeyW_sound w _ (hc 4 (by decide))).step; intro kc hkc
+  apply (keccakLayW_bytes w [] trivial).step; intro ec hec
+  simp only [List.flatMap_nil] at hec
+  have hecl : ec.indices.length = 4 := WVec.indices_length ec
+  have hmidA : (mid.words.take 4).length = 4 := by simp [hml]
+  have hmidB : ((mid.words.drop 4).take 4).length = 4 := by simp [hml]
+  have hP0 : (pub.words.take 4).length = 4 := by simp [hPl]
+  have hP1 : ((pub.words.drop 4).take 4).length = 4 := by simp [hPl]
+  apply (acctBodyK_sound w _ hA1 _ ⟨hP0, hmidA, hc 9 (by decide), hs0, by rw [hn1l, hc 9 (by decide)],
+    by rw [hbs'l, hbs1l, hs0], si_len _ 8 1 hsl (by omega), hecl, si_len _ 8 1 hsl (by omega), hecl⟩
+    ks stS).step; intro _ h1
+  apply (acctBodyK_sound w _ hA2 _ ⟨hmidA, hmidB, ht0, ht1, ht0, by rw [hbt'l, ht1],
+    si_len _ 12 2 htl (by omega), hecl, si_len _ 12 2 htl (by omega), hecl⟩ kt stT).step; intro _ h2
+  refine (acctBodyK_sound w _ hA3 _ ⟨hmidB, hP1, hc0, hc1, hc0, by rw [hbc'l, hc1],
+    si_len _ 16 2 hcl (by omega), si_len _ 16 3 hcl (by omega), si_len _ 16 2 hcl (by omega),
+    si_len _ 16 3 hcl (by omega)⟩ kc stC).weaken fun _ h3 => ?_
+  -- the numbers
+  rw [hv, linsVal_constLins w _ (by decide)] at hnN hGle hU
+  rw [hv, linsVal_constLins w _ (by decide)] at hGge hT16
+  rw [hv, hv] at hPF hBF hd23 hd24 hd34
+  rw [hv, linsVal_constLins w _ (by decide)] at hn1
+  rw [hv, hv] at hd hdle
+  rw [hv] at he0
+  rw [hv] at he
+  have hlin4 : ∀ (xs : List SlabLin) (hx : xs.length = 5),
+      linsVal w [xs.getD 4 SlabLin.zero] = linsVal w [SlabLin.zero] → linsVal w (xs.take 4) = linsVal w xs := by
+    intro xs hx h0
+    rw [linsVal_five w xs hx, h0]; simp [linsVal, eval_zero]
+  have hGlow := low_limb w pub.words hPl 10 (by decide) (by rw [hv]; omega)
+  have hUlow := low_limb w pub.words hPl 11 (by decide) (by rw [hv, hU]; decide)
+  rw [show 4 * 10 = 40 from rfl, hv] at hGlow
+  rw [show 4 * 11 = 44 from rfl, hv, hU] at hUlow
+  rw [hGlow, linsVal_append_zero, hv] at hm
+  rw [hUlow, linsVal_append_zero] at hc1v hc2v
+  have hmv := (hlin4 m hmlen hm4).trans hm
+  have hc1v' := (hlin4 c1 hc1len hc14).trans hc1v
+  have hc2v' := (hlin4 c2 hc2len hc24).trans hc2v
+  rw [hmv, hv] at hsm
+  rw [hc1v'] at hle1 hbs1
+  rw [hv] at hle2 hbs'
+  rw [hv] at hle3 hpe
+  rw [hc2v', hpe] at hbc'
+  rw [hv] at hbt'
+  have heff : linsVal w e = effPrice (pub.words.map (·.val w)) := by rw [he, he0, hd]; rfl
+  have hover : Sym.pubNat (pub.words.map (·.val w)) 10 * Sym.pubNat (pub.words.map (·.val w)) 6 < 2 ^ 256 := by
+    rw [← hmv]; exact lt256 w _ hm4l
+  -- the pieces
+  obtain ⟨P1, P1', w1, s1, s1', r1, r1', g1, u1⟩ := h1
+  obtain ⟨P2, P2', w2, s2, s2', r2, r2', g2, u2⟩ := h2
+  obtain ⟨P3, P3', w3, s3, s3', r3, r3', g3, u3⟩ := h3
+  rw [key_of_word w _ (hc 2 (by decide)) ks hks, hv] at g1 u1
+  rw [key_of_word w _ (hc 3 (by decide)) kt hkt, hv] at g2 u2
+  rw [key_of_word w _ (hc 4 (by decide)) kc hkc, hv] at g3 u3
+  simp only [hec, si_bytes] at g1 u1 g2 u2 g3 u3
+  rw [hv] at g1
+  rw [hn1, hbs', hbs1, heff] at u1
+  rw [hbt'] at u2
+  rw [hbc', heff] at u3
+  have hb0 : wordBytes w ((pub.words.take 4).map (·.idx)) = pubBytes (pub.words.map (·.val w)) 0 := by
+    rw [wordBytes_idx, pubBytes]; simp [List.map_take]
+  have hb1 : wordBytes w (((pub.words.drop 4).take 4).map (·.idx)) = pubBytes (pub.words.map (·.val w)) 1 := by
+    rw [wordBytes_idx, pubBytes]; simp [List.map_take, List.map_drop]
+  rw [hb0] at r1
+  rw [hb1] at r3'
+  have hlen32 : ∀ xs : List Nat, xs.length = 4 → (wordBytes w xs).length = 32 := fun xs h => by
+    rw [wordBytes_length, h]
+  have hpl : (pub.words.map (·.val w)).length = 48 := by simp [hPl]
+  have hsm' := hsm
+  refine ⟨⟨wordBytes w ((mid.words.take 4).map (·.idx)), wordBytes w (((mid.words.drop 4).take 4).map (·.idx)),
+    linsVal w (Sym.chunk sA.words 0), pubBytes (sA.words.map (·.val w)) 1,
+    linsVal w (Sym.chunk tA.words 0), linsVal w (Sym.chunk tA.words 1), pubBytes (tA.words.map (·.val w)) 2,
+    linsVal w (Sym.chunk cA.words 0), linsVal w (Sym.chunk cA.words 1), pubBytes (cA.words.map (·.val w)) 2,
+    pubBytes (cA.words.map (·.val w)) 3, P1, P1', P2, P2', P3, P3'⟩, ?_⟩
+  have hcov : Sym.pubNat (pub.words.map (·.val w)) 10 * Sym.pubNat (pub.words.map (·.val w)) 6 +
+      Sym.pubNat (pub.words.map (·.val w)) 5 ≤ linsVal w (Sym.chunk sA.words 0) := by
+    rw [← hsm]; exact hcover
+  have hpay : 21000 * effPrice (pub.words.map (·.val w)) + Sym.pubNat (pub.words.map (·.val w)) 5 ≤
+      linsVal w (Sym.chunk sA.words 0) := by
+    rw [← heff]; omega
+  have hrfit : linsVal w (Sym.chunk tA.words 1) + Sym.pubNat (pub.words.map (·.val w)) 5 < 2 ^ 256 := by
+    rw [← hbt']; exact lt256 w _ (hbt'l.trans ht1)
+  have hcfit : linsVal w (Sym.chunk cA.words 1) +
+      21000 * (effPrice (pub.words.map (·.val w)) - Sym.pubNat (pub.words.map (·.val w)) 8) < 2 ^ 256 := by
+    rw [← heff, ← hbc']; exact lt256 w _ (hbc'l.trans hc1)
+  have hs1 : (pubBytes (sA.words.map (·.val w)) 1).length = 32 := pubBytes_len _ 8 1 (by simp [hsl]) (by omega)
+  have ht2 : (pubBytes (tA.words.map (·.val w)) 2).length = 32 := pubBytes_len _ 12 2 (by simp [htl]) (by omega)
+  have hc2' : (pubBytes (cA.words.map (·.val w)) 2).length = 32 := pubBytes_len _ 16 2 (by simp [hcl]) (by omega)
+  have hc3' : (pubBytes (cA.words.map (·.val w)) 3).length = 32 := pubBytes_len _ 16 3 (by simp [hcl]) (by omega)
+  exact ⟨hnN, by omega, hGge, hU, hPF, hBF, hT16, hd23, hd24, hd34, hover, hcov, hpay, hrfit, hcfit,
+    ⟨hlen32 _ (by simp [hml]), hlen32 _ (by simp [hml]), hs1, ht2, hc2', hc3'⟩,
+    ⟨lt256 w _ hs0, lt256 w _ ht0, lt256 w _ ht1, lt256 w _ hc0, lt256 w _ hc1⟩,
+    ⟨w1, s1, s1', r1, r1', g1, u1⟩, ⟨w2, s2, s2', r2, r2', g2, u2⟩, ⟨w3, s3, s3', r3, r3', g3, u3⟩⟩
+
+theorem plainM_sound (w : Nat → BitVec 64) (S : PlainShape) (hS : S.ok = true) :
+    SlabSoundPub w (plainM S) (fun pub => pub.vals w) (fun pub => ∃ z, PlainOk (pub.words.map (·.val w)) z) := by
+  unfold plainM
+  refine SlabSoundPub.then_priv (allocPubVec_pubSound w 48) ?_ (fun _ _ => ?_) ?_
+  · intro pub s
+    exact (Sym.NoPub.bind (plainBody_noPub S pub) fun _ => Sym.NoPub.pure _) s
+  · simp only [SlabM.run_bind, SlabM.run_pure]
+  · intro pub _
+    exact (plainBody_sound w S hS pub).step fun _ h =>
+      SlabSound.pure w pub (P := fun r : WVec 48 => ∃ z, PlainOk (r.words.map (·.val w)) z) h
+
+/-- **What an accepted plain-transfer circuit says, on its public words.** Who discharges
+`hS`: `decide` on the concrete shape. -/
+theorem plain_proved (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : (plainTxCircuit S).Sat pubIo w) : ∃ z, PlainOk pubIo z := by
+  obtain ⟨hpub, h⟩ := SlabM.run_sound (plainM_sound w S hS) hsat
+  rw [hpub]; exact h
+
+#assert_std_axioms plain_proved
+
+/-! ## From the circuit to Jaune's run -/
+
+/-- **One account piece on a whole trie.** An accepted piece whose root before is the root of a
+trie `T` in Ethereum's shape storing short values: either Keccak-256 has a collision, or `T`
+holds the leaf before at the key, and `T` with the leaf after put there is a trie in that shape,
+storing short values, with the root after. -/
+theorem step_root {T P P' : Node} {r r' : Raw} {k : List Nat} {v v' : Raw}
+    (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = r) (hk : k.length = 64) (hkn : Nibs k)
+    (hv' : v'.length < 2 ^ 32) (h : Step P P' r r' k v v') :
+    Collision ∨ (T.get k = some (some v) ∧ ∃ T', CanonRoot 64 T' ∧ Vals T' ∧ rootOf T' = r' ∧
+      ∀ k', k'.length = 64 → T'.get k' = if k' = k then some (some v') else T.get k') := by
+  obtain ⟨hwf, hst, hst', hr, hr', hg, hs⟩ := h
+  rcases put_root hwf hst hst' hT hv (hr.trans hroot.symm) hk hkn hg hs with hc | ⟨hTg, hroots⟩
+  · exact .inl hc
+  obtain ⟨T', hput, hsh, hget⟩ := put_get (canonRoot_shaped hT) k v' hk hkn
+  have hc : CanonRoot 64 T' := by
+    rcases hT with rfl | hc
+    · simp [Node.put] at hput; subst hput; exact .inr (.leaf hk hkn)
+    · exact .inr (put_canon hc k v' T' hk hkn hput)
+  refine .inr ⟨hTg, T', hc, fun k'' x hx => ?_, by rw [hroots T' hc hget, hr'], hget⟩
+  have hl := shaped_get_length hsh k'' x hx
+  rw [hget k'' hl] at hx
+  split at hx
+  · cases hx; exact hv'
+  · exact hv k'' x hx
+
+theorem addr_toBytes_inj {a b : Address} (h : a.toBytes = b.toBytes) : a = b := by
+  apply Address.toU256_inj
+  have hb : a.toU256.toBytes = b.toU256.toBytes := by rw [addr_toU256_toBytes, addr_toU256_toBytes, h]
+  rw [← toU256_toNat a.toU256, ← toU256_toNat b.toU256, ← big_toBytes, ← big_toBytes, hb]
+
+theorem addrKey_inj {a b : Address} (h : addrKey a = addrKey b) : a = b ∨ Collision := by
+  have hk := keyNibs_inj h
+  by_cases hab : a.toBytes = b.toBytes
+  · exact .inl (addr_toBytes_inj hab)
+  · exact .inr ⟨_, _, hab, hk⟩
+
+theorem addrKey_shape (a : Address) : (addrKey a).length = 64 ∧ Nibs (addrKey a) :=
+  ⟨by rw [addrKey, keyNibs_length, kec_length], keyNibs_nibs _⟩
+
+theorem keyOfNat_addr (a : Address) : keyOfNat a.toNat = addrKey a := by
+  rw [keyOfNat, ← addr_toU256_toNat, toU256_toNat, addr_toU256_toBytes, addrKey]
+  simp
+
+theorem pre_small (f : Fork) : ∀ a ∈ f.ruleSet.precompiles, a.toNat < 65536 := by
+  cases f <;> decide
+
+theorem maxGas_ge (f : Fork) (h : f ≠ .amsterdam) (m : Nat) (hm : f.ruleSet.tx.maxGas = some m) :
+    16777215 ≤ m := by
+  cases f <;> simp only [Fork.ruleSet] at hm <;>
+    first | exact absurd rfl h | (cases hm; done) | (cases hm; omega)
+
+theorem code_empty {acc : Account} (h : kec acc.code.data.toList = kec []) (hc : ¬ Collision) :
+    acc.code.size = 0 := by
+  by_cases he : acc.code.data.toList = []
+  · rcases acc with ⟨_, _, _, ⟨d⟩⟩
+    show d.size = 0
+    rw [← Array.length_toList, show d.toList = [] from he]; rfl
+  · exact absurd ⟨_, _, he, h⟩ hc
+
+theorem not_empty_of {acc acc' : Account} (h : ¬ acc.isEmpty) (hn : acc'.nonce = acc.nonce)
+    (hc : acc'.code = acc.code) (hb : acc.balance.toNat ≤ acc'.balance.toNat) : ¬ acc'.isEmpty := by
+  rintro ⟨h1, h2, h3⟩
+  apply h
+  refine ⟨hc ▸ h1, hn ▸ h2, ?_⟩
+  have : acc'.balance.toNat = 0 := by rw [h3]; rfl
+  rw [← toU256_toNat acc.balance, show acc.balance.toNat = 0 by omega]; rfl
+
+/-- **A plain value transfer between two state roots, as Jaune runs it.** Let a witness satisfy
+`plainTxCircuit S` with public words `pubIo`. For every block on a fork without state gas, every
+Jaune `State` held by a trie `T` whose root is the published root before, and every EIP-1559
+transaction to an address `t` with no call data and no access list whose fields, sender, block
+base fee and coinbase are the published words and whose signature recovers to the published
+sender: either two distinct byte strings have one Keccak-256 digest, or `Transaction.run`
+succeeds, uses the published gas (21,000), writes a receipt with status 1 and no logs, and every
+trie holding the state after it has the published root after.
+
+Who discharges the hypotheses: `hS` is `decide` on the shape; `hsat` is the proof's
+verification; `hrec` is the signature (the `sidecar` lane's secp256k1 circuit over the
+transaction's signing hash); `hblock` is the block statement's running gas count; `htype`,
+`hdata` and the word equations are the block statement's decoding of the transaction it commits
+to, and of its header (base fee, coinbase, chain id); `hT` and `hroot` are the chain's state at
+the root before. -/
+theorem plain_root (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : (plainTxCircuit S).Sat pubIo w)
+    {block : BlockContext} {state : State} {bout : BlockOutput} {tx : Jaune.Transaction} {index : Nat}
+    {snd t : Address} {prio maxFee : Nat}
+    (hfork : block.fork ≠ .amsterdam)
+    (htype : tx.type = .eip1559 block.chainId prio maxFee (some t) [])
+    (hdata : tx.data = [])
+    (hrec : recoverSender block.chainId tx = .ok snd)
+    (hblock : tx.gasLimit ≤ block.gasLimit - bout.blockGasUsed)
+    (hs : Sym.pubNat pubIo 2 = snd.toNat) (ht : Sym.pubNat pubIo 3 = t.toNat)
+    (hcb : Sym.pubNat pubIo 4 = block.coinbase.toNat) (hval : Sym.pubNat pubIo 5 = tx.value)
+    (hF : Sym.pubNat pubIo 6 = maxFee) (hP : Sym.pubNat pubIo 7 = prio)
+    (hB : Sym.pubNat pubIo 8 = block.baseFeePerGas) (hN : Sym.pubNat pubIo 9 = tx.nonce.toNat)
+    (hG : Sym.pubNat pubIo 10 = tx.gasLimit)
+    (T : Node) (hT : Holds T state) (hroot : rootOf T = pubBytes pubIo 0) :
+    Collision ∨ ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
+      r.gasSettlement.gasUsed = Sym.pubNat pubIo 11 ∧
+      r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + Sym.pubNat pubIo 11) [] ∧
+      ∀ U, Holds U r.state → rootOf U = pubBytes pubIo 1 := by
+  obtain ⟨z, ok⟩ := plain_proved S hS hsat
+  by_cases hcol : Collision
+  · exact .inl hcol
+  right
+  have kdist : ∀ a b : Address, a ≠ b → addrKey a ≠ addrKey b := fun a b hab he =>
+    (addrKey_inj he).elim hab hcol
+  have hts : t ≠ snd := fun h => ok.dst (by rw [hs, ht, h])
+  have hsc : snd ≠ block.coinbase := fun h => ok.dsc (by rw [hs, hcb, h])
+  have htc : t ≠ block.coinbase := fun h => ok.dtc (by rw [ht, hcb, h])
+  have snd1 := ok.snd; rw [hs, keyOfNat_addr] at snd1
+  have rcp1 := ok.rcp; rw [ht, keyOfNat_addr] at rcp1
+  have cb1 := ok.cb; rw [hcb, keyOfNat_addr] at cb1
+  obtain ⟨lR1, lR2, lss, lst, lsc, lcc⟩ := ok.lens
+  obtain ⟨sbs, snt, sbt, snc, sbc⟩ := ok.small
+  have hN64 : Sym.pubNat pubIo 9 < 2 ^ 64 := by rw [hN]; exact tx.nonce.toNat_lt_size
+  have hk0 : (kec []).length = 32 := kec_length _
+  -- the three steps on the whole trie
+  rcases step_root hT.1 (holds_vals hT) hroot (addrKey_shape snd).1 (addrKey_shape snd).2
+    (acctVal_small _ _ _ _ (by omega) (by omega) lss hk0) snd1 with hc | ⟨hTs, T1, c1, v1, r1, g1⟩
+  · exact absurd hc hcol
+  rcases step_root c1 v1 r1 (addrKey_shape t).1 (addrKey_shape t).2
+    (acctVal_small _ _ _ _ snt ok.rcpFit lst hk0) rcp1 with hc | ⟨hT1t, T2, c2, v2, r2, g2⟩
+  · exact absurd hc hcol
+  rcases step_root c2 v2 r2 (addrKey_shape block.coinbase).1 (addrKey_shape block.coinbase).2
+    (acctVal_small _ _ _ _ snc ok.cbFit lsc lcc) cb1 with hc | ⟨hT2c, T3, c3, _, r3, g3⟩
+  · exact absurd hc hcol
+  rw [g1 _ (addrKey_shape t).1, if_neg (kdist _ _ hts)] at hT1t
+  rw [g2 _ (addrKey_shape block.coinbase).1, if_neg (kdist _ _ (Ne.symm htc)), g1 _ (addrKey_shape block.coinbase).1,
+    if_neg (kdist _ _ hsc.symm)] at hT2c
+  -- the accounts before
+  have held : ∀ a : Address, ∀ v, T.get (addrKey a) = some (some v) → ¬ (state.get a).isEmpty ∧ AcctHeld (state.get a) v := by
+    intro a v hv
+    by_cases he : (state.get a).isEmpty
+    · rw [hT.2.1 a he] at hv; cases hv
+    · obtain ⟨v', hv', hav⟩ := hT.2.2.1 a he
+      rw [hv] at hv'; cases hv'
+      exact ⟨he, hav⟩
+  obtain ⟨hsE, hsH⟩ := held snd _ hTs
+  obtain ⟨hsn, hsb, hss, hsc'⟩ := acctHeld_fields (by omega) sbs lss hk0 hsH
+  obtain ⟨htE, htH⟩ := held t _ hT1t
+  obtain ⟨htn, htb, hts', htc'⟩ := acctHeld_fields snt sbt lst hk0 htH
+  obtain ⟨hcE, hcH⟩ := held block.coinbase _ hT2c
+  obtain ⟨hcn, hcbl, hcs, hcc⟩ := acctHeld_fields snc sbc lsc lcc hcH
+  -- admission
+  have hsg : block.rules.stateGas = none := TxEnvelope.stateGas_none block.fork hfork
+  have hto : tx.type.to? = some t := by rw [htype]; rfl
+  have hal : tx.accessList = [] := by unfold Transaction.accessList; rw [htype]; rfl
+  have hauth : tx.authorizationList = [] := by unfold Transaction.authorizationList; rw [htype]
+  have hbare := TxPlain.intrinsicGas_bare hsg hto hdata hal hauth
+  have hbase21 : block.rules.gas.txBase = 21000 := TxPlain.txBase block.fork hfork
+  have hnmax : tx.nonce ≠ UInt64.max := fun h => ok.nonce (by rw [hN, h]; rfl)
+  have hadm := TxEnvelope.admit_eip1559 (index := index) hsg htype rfl hrec hblock
+    (by rw [hbare, hbase21]; have := ok.gasGe; omega)
+    (by rw [hbare, hbase21]; have := ok.gasGe; split <;> omega)
+    (fun m hm => by have := maxGas_ge block.fork hfork m hm; have := ok.gasLe; omega)
+    hnmax (by rw [← hP, ← hF]; exact ok.prio) (by rw [← hB, ← hF]; exact ok.base)
+    (by rw [show U256.max.toNat = 2 ^ 256 - 1 by decide, ← hG, ← hF]; have := ok.over; omega)
+    (UInt64.toNat_inj.mp (by rw [hsn, hN]))
+    (by rw [hsb, ← hG, ← hF, ← hval]; exact ok.cover)
+    (code_empty hsc' hcol)
+  have hgas := TxPlain.plain_gasUsed (index := index) hfork hto hdata hal hauth hadm
+  have hpre : ¬ block.rules.isPrecompile t := fun h => by
+    have := pre_small block.fork t h; have := ok.rcpBig; omega
+  obtain ⟨r, out', hrun, hgu, hn', hb', hcode', hstor', htb', htn', htc'', hcb', hcn', hcc', hoth, hstorage,
+      hrec', _, _, _⟩ := TxPlain.plain_transfer hsg hto hauth hpre hadm (code_empty htc' hcol) hts hsc htc
+  simp only at hgas hgu hn' hb' hcb' hrec'
+  rw [hgas] at hgu hb' hcb' hrec'
+  have hblob : TxEnvelope.blobFee block tx = 0 := by
+    unfold TxEnvelope.blobFee; simp [Transaction.isEip4844, htype]
+  have heff : min prio (maxFee - block.baseFeePerGas) + block.baseFeePerGas = effPrice pubIo := by
+    rw [effPrice, hP, hF, hB]
+  rw [heff, hblob] at hb'
+  rw [heff] at hcb'
+  refine ⟨r, out', hrun, by rw [hgu, ok.used], by rw [hrec', ok.used], fun U hU => ?_⟩
+  -- the state after is held by the trie after the three steps
+  have hsnE : ¬ (r.state.get snd).isEmpty := fun h => TxEnvelope.nonce_succ_ne_zero hnmax (hn' ▸ h.2.1)
+  have htbal : (r.state.get t).balance.toNat = z.bt + Sym.pubNat pubIo 5 := by
+    rw [htb', ← hval, ← htb]; exact U256.toNat_add_toU256_of_lt (by rw [htb]; exact ok.rcpFit)
+  have hcbal : (r.state.get block.coinbase).balance.toNat =
+      z.bc + 21000 * (effPrice pubIo - Sym.pubNat pubIo 8) := by
+    rw [hcb', ← hB, ← hcbl]; exact U256.toNat_add_toU256_of_lt (by rw [hcbl]; exact ok.cbFit)
+  have htnE : ¬ (r.state.get t).isEmpty := not_empty_of htE htn' htc'' (by rw [htbal, htb]; omega)
+  have hcnE : ¬ (r.state.get block.coinbase).isEmpty := not_empty_of hcE hcn' hcc' (by rw [hcbal, hcbl]; omega)
+  have hnonce' : (r.state.get snd).nonce.toNat = Sym.pubNat pubIo 9 + 1 := by
+    rw [hn', UInt64.toNat_add, hN]
+    have := tx.nonce.toNat_lt_size
+    have hne : tx.nonce.toNat ≠ 2 ^ 64 - 1 := fun h => hnmax (UInt64.toNat_inj.mp (by rw [h]; rfl))
+    show (tx.nonce.toNat + 1) % 2 ^ 64 = _
+    rw [Nat.mod_eq_of_lt (by have : UInt64.size = 2 ^ 64 := rfl; omega)]
+  have hG3 : ∀ k, k.length = 64 → T3.get k =
+      if k = addrKey block.coinbase then some (some (acctVal z.nc (z.bc + 21000 * (effPrice pubIo - Sym.pubNat pubIo 8)) z.sc z.cc))
+      else if k = addrKey t then some (some (acctVal z.nt (z.bt + Sym.pubNat pubIo 5) z.st (kec [])))
+      else if k = addrKey snd then some (some (acctVal (Sym.pubNat pubIo 9 + 1)
+        (z.bs - 21000 * effPrice pubIo - Sym.pubNat pubIo 5) z.ss (kec [])))
+      else T.get k := by
+    intro k hk; rw [g3 k hk, g2 k hk, g1 k hk]
+  have h3 : Holds T3 r.state := by
+    refine ⟨c3, fun a he => ?_, fun a hne => ?_, fun k hk hnot => ?_⟩
+    · have hs' : a ≠ snd := fun h => hsnE (h ▸ he)
+      have ht' : a ≠ t := fun h => htnE (h ▸ he)
+      have hc' : a ≠ block.coinbase := fun h => hcnE (h ▸ he)
+      rw [hG3 _ (addrKey_shape a).1, if_neg (kdist _ _ hc'), if_neg (kdist _ _ ht'), if_neg (kdist _ _ hs')]
+      exact hT.2.1 a (hoth a hs' ht' hc' ▸ he)
+    · by_cases hac : a = block.coinbase
+      · subst hac
+        rw [hG3 _ (addrKey_shape _).1, if_pos rfl]
+        refine ⟨_, rfl, z.sc, hstorage _ hne ▸ hcs, ?_⟩
+        rw [hcn', hcbal, hcc', hcc, hcn]
+      by_cases hat : a = t
+      · subst hat
+        rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ hac), if_pos rfl]
+        refine ⟨_, rfl, z.st, hstorage _ hne ▸ hts', ?_⟩
+        rw [htn', htbal, htc'', htc', htn]
+      by_cases has : a = snd
+      · subst has
+        rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ hac), if_neg (kdist _ _ hat), if_pos rfl]
+        refine ⟨_, rfl, z.ss, hstor' ▸ hss, ?_⟩
+        rw [hnonce', hb', hcode', hsc', hsb, Nat.sub_zero, hval]
+      · rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ hac), if_neg (kdist _ _ hat), if_neg (kdist _ _ has)]
+        rw [hoth a has hat hac] at hne ⊢
+        exact hT.2.2.1 a hne
+    · rw [hG3 k hk, if_neg (fun h => hnot _ h.symm), if_neg (fun h => hnot _ h.symm),
+        if_neg (fun h => hnot _ h.symm)]
+      exact hT.2.2.2 k hk hnot
+  rw [← holds_unique h3 hU, r3]
+
+#assert_std_axioms plain_root
+
+end Dreggference.Evm.TxPlainCircuit
