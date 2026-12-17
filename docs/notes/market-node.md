@@ -1,5 +1,7 @@
 # Market node
 
+For independently running operators, automatic payout and direct private LAN transport, see [the compute service pilot](compute-service.md).
+
 For a private local purchase with automatic worker recovery, see [buy-local](compute-automatic.md). It accepts local text or exact token IDs and uses fixture funds.
 
 The registered buyer and operator speak typed irpc over an authenticated iroh connection. A separate funding peer checks the local D12 host. The operator receives a private channel opening only after it signs the reservation and QUIC channel binding. It receives the prompt only after the funding check and buyer authorization succeed. A deployment can keep the operator and ledger directories on separate machines.

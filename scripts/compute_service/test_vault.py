@@ -12,7 +12,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import vault
+if __package__:
+    from . import vault
+else:
+    import vault
 
 
 def flip(data):
