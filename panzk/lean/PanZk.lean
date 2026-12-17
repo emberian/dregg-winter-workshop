@@ -148,6 +148,7 @@ import PanZk.Layerless.SpineTransition
 import PanZk.Layerless.DpwtForkChoice
 import PanZk.Layerless.FarkasSlackness
 import PanZk.Layerless.Mmr
+import PanZk.Layerless.ChainBlock
 import PanZk.Bushel.Authmesh
 import PanZk.Bushel.DelegatedOracle
 import PanZk.Bushel.CapGraph
