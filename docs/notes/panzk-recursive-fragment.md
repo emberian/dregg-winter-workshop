@@ -1,7 +1,6 @@
 # A recursive BLAKE3 chunk consumed as a bank fragment
 
 15 December 2026 · [relation](../../panzk/research/bank/src/chunk_relation.rs)
-· [driver](../../panzk/research/bank/recursive_demo.py)
 · [batch union](panzk-reuse.md)
 
 Two gaps have executable implementations now. A cold bank reader can
@@ -123,21 +122,16 @@ LtHash and transparency assumptions remain unchanged.
 ## Reproduce
 
 Use the private hbox build lane, the cached Rust dependencies and the
-existing public Consensus fixture. From panzk/research/bank, choose a new
-output directory. The recursive feature is optional.
+existing public Consensus fixture, from panzk/research/bank. The
+recursive feature is optional.
 
     export DSIG_THREADS=2 RAYON_NUM_THREADS=2 SWARM_MEM_MAX=2G
     swarm-build cargo build --release --locked --offline -j2 --features recursive --bins
     swarm-build cargo test --release --locked --offline -j2 --features recursive --bins
-    swarm-build python3 -B recursive_demo.py produce /tmp/chunk-run
-    swarm-build python3 -B recursive_demo.py receive /tmp/chunk-run
-    swarm-build python3 -B recursive_demo.py ancestry /tmp/chunk-run
-    swarm-build python3 -B recursive_demo.py mixed /tmp/chunk-run --banks /tmp/reuse-example
 
-The banks directory is produced by reuse_demo.py. Each action accepts
---cert for the local fast-certificate executable. The receiver action
-opens only claim.json and final.ssp. Producer scratch is unnecessary for
-acceptance; ancestry uses it deliberately to construct the negative case.
+The receiver opened only claim.json and final.ssp. Producer scratch is
+unnecessary for acceptance; the ancestry control used it deliberately to
+construct the negative case.
 
 The next architectural decision is economic. Recursive chunk issuance
 removes old witness dependence, but costs far more than the native batch

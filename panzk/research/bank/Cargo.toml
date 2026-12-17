@@ -17,6 +17,9 @@ hex="0.4"
 solana-pubkey={version="4",features=["curve25519"]}
 [profile.release]
 overflow-checks=true
+# The unit tests run the prover.
+[profile.test]
+opt-level=3
 
 [features]
 # Experimental joint bank suite. Keep existing entry points unchanged.

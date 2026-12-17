@@ -65,13 +65,12 @@ The bank suite is its own locked Cargo workspace in
 cd panzk/research/bank && cargo test --release --locked -j4 --features evm-trace
 ```
 
-Fresh proofs, separate-reader reopening and the signed local Osaka calls
-for both bank orders come from that directory's own drivers. The
-[baseline](../solana-bank-keccak.json) fixes the packet hashes,
+The [Keccak baseline](../solana-bank-keccak.json) and the
+[joint measurements](../solana-bank-joint.json) are frozen records,
+measured by the retired bank drivers; nothing currently produces them.
+The baseline fixed the packet hashes,
 replay sizes, refusal list, order set and gas floors. The native and
-Keccak transcripts intentionally differ. Inspect the semantic and cost
-delta before updating the fixture. Do not regenerate an expected result
-as part of the test.
+Keccak transcripts intentionally differ.
 
 ## Separate tests with additional dependencies
 

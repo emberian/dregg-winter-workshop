@@ -80,8 +80,7 @@ The comparison had no concurrent build in this lane. With concurrent
 jobs, the slot 5 medians were 408, 321 and 129 ms. Run10 columns took
 22.46 s to prove at 284,908 KiB. Its certified result matched the paid
 record. The same schedule re-proved run7 credit and both expiries, with
-350,652 and 344,108 byte archives. Reuse the commands below with
-`frozen.py columns` or add `--schedule columns` to settled.py.
+350,652 and 344,108 byte archives.
 
 The independent GLM review led to scattering tests across bases,
 strides, counts and fresh points. The Kimi review questioned producer
@@ -207,7 +206,7 @@ words of 64 lanes, retaining individual pins where a word has holes.
 CVs use one strided link and each u16 sum gets a separate strided
 link since the last bit has no outgoing carry. The verifier checks
 the stride from the circuit. The proof schedule is distinct. Existing
-joined archives still verify. In six alternating rounds of receive()
+joined archives still verify. In six alternating rounds of the receiver
 on the pinned export the medians were 4.74 ms native, 246.31 ms joined
 and 196.75 ms packed, including process launch and JSON handoff.
 Hash and vector update alone took 0.33 ms in the initial trace.
@@ -215,8 +214,8 @@ The checked-in fixture is a test pin, not independent finality.
 
 ## From the footer to the actual consumer
 
-[receive.py](../../panzk/research/bank/receive.py) takes the caller's
-slot, version and block ID. It extracts the bank and tick from the
+The receiver opens the [footer](../../consensus/src/footer.rs) at the caller's
+slot, version and block ID and then runs `bank-xof accept`. It extracts the bank and tick from the
 shreds, discarding the sender's bank, tick and record assertions.
 The bank check binds the parent inner digest and raw vector, signature
 count and final vector under the ordinary SHA256 formula. The route
@@ -227,7 +226,7 @@ feed the existing Origin.bank_proof convention. A proof can serve
 multiple orders in one bank. Its public statement is independent of
 the selected subset. Pin the requested routes separately.
 
-[certified.py](../../panzk/research/bank/certified.py) adds Consensus's
+[Consensus's bank reader](../../consensus/src/bank.rs) adds the
 single-validator fast certificate, party pins and creation or later
 credit checks. Run4 exposed an important distinction. The fill used
 1797379921 from the parent Clock. The footer and new Clock advanced to
@@ -244,7 +243,7 @@ byte-for-byte with the proof files used in E's local settlement run.
 | Slot 11, both expiries | 551656 | 7.92 | 3719604 | 243 and 241 separately |
 
 Each archive covers 18 live images and 2,906 compression calls.
-[settled.py](../../panzk/research/bank/settled.py) matched all three
+The [bank replay](../../consensus/src/bin/bank-replay.rs) matched all three
 actual checkpoints, approved terms and singleton roots in Origin.finish
 results, one paid and two refunded. The same expiry archive gave the
 two-leaf root `3b47732488cb03348253c8762e622a64f3b9bb30db70a94c74163d4493f618a6`.
@@ -281,45 +280,27 @@ workshop files. It needs hardened parsing before serving untrusted traffic.
 
 ## Reproduce
 
-From `panzk/research/bank` on hbox in a private checkout, with Python 3.11+
-and the cached crates. The nested project has its own Cargo.lock.
+From `panzk/research/bank` on hbox in a private checkout with the cached
+crates. The nested project has its own Cargo.lock.
 
 ```sh
 export DSIG_THREADS=2 RAYON_NUM_THREADS=2 SWARM_MEM_MAX=6G
 swarm-build cargo build --locked --offline --release -j2
 swarm-build cargo test --locked --offline --release -j2
-swarm-build python3 -B check.py
-swarm-build python3 -B frozen.py joined /tmp/f-slot5.bin
-swarm-build python3 -B receive.py fixtures/fill.policy.json fixtures/fill.json.gz \
-  --schedule joined --proof /tmp/f-slot5.bin
-swarm-build python3 -B receive.py fixtures/fill.policy.json fixtures/fill.json.gz --native
 ```
 
-Use a fresh output path. Joined archive SHA256
+The receiver checks are [Consensus's bank reader](../../consensus/src/bank.rs)
+and the [bank replay](../../consensus/src/bin/bank-replay.rs).
+
+The joined slot 5 archive had SHA256
 `4fcf4f0e1b927d5909da780f8e16fc0c11bf7bf30c1ee7bd48dfd87256b2e8b0`.
-Change joined to prefix, shared, wide, packed or single for the sweep. The original single
-run used a 10 GiB cap. E's [agave fixtures](../../consensus/agave/) are a
-second, funded capture. From the bank project, build the separate
-certificate checker and reconstruct the published inputs from those files.
-Choose a new P. The cold second command reuses only the two archives
-and fixtures.
-
-```sh
-E=../../../consensus/agave
-swarm-build cargo build --manifest-path "$E/Cargo.toml" --locked --offline -j2
-P=/tmp/f-funded-replay
-swarm-build python3 -B settled.py "$E" "$P" --generate
-swarm-build python3 -B settled.py "$E" "$P"
-```
-
+The original single run used a 10 GiB cap. E's [agave fixtures](../../consensus/agave/)
+are a second, funded capture; the [bank replay](frozen-bank.md) checks them.
 With run7 changes.json.gz SHA256
 `14f8af03768804317f30f2b72bf36488f99c43db5369af883010e761b01e425b`,
 the regenerated 547,144 B credit archive and 554,016 B expiry archive
 matched E's respective slot 10 and 11 files byte for byte. The three
-singleton checks and paired projection used no creation proof. Wrong
-proof and damaged certificate controls print deliberate errors. Check
-the overall command exit status. No validator, RPC endpoint or private
-key is required for either replay.
+singleton checks and paired projection used no creation proof.
 
 ## Independent checks and limits
 
