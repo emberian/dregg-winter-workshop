@@ -892,21 +892,23 @@ impl<'a> BlockView<'a> {
         (SLIR_ROW_WORK + SLIR_INDEX_TERM_WORK * idx, SLIR_ROW_WORK + SLIR_AFFINE_TERM_WORK * aff)
     }
 
-    /// End of the template-row run a crank sub-step starting at `t_cur` takes in `phase`
-    /// (`0` constants, `1` weights): at most `max_rows` rows and [`SLIR_STEP_WORK`] units, at least one row.
-    pub fn row_run_end(&self, t_cur: usize, max_rows: usize, phase: usize) -> usize {
+    /// The template-row run a crank sub-step starting at `t_cur` takes in `phase` (`0` constants,
+    /// `1` weights): at most `max_rows` rows and `max_work` units, at least one row. Returns the
+    /// run's end and its work. A fixed crank passes [`SLIR_STEP_WORK`]; a counted one what its
+    /// budget still affords.
+    pub fn row_run_end(&self, t_cur: usize, max_rows: usize, phase: usize, max_work: usize) -> (usize, usize) {
         let mut end = t_cur;
         let mut work = 0usize;
         while end < self.n_rows && end - t_cur < max_rows {
             let w = self.row_work(end);
             let w = if phase == 0 { w.0 } else { w.1 };
-            if end > t_cur && work + w > SLIR_STEP_WORK {
+            if end > t_cur && work + w > max_work {
                 break;
             }
             work += w;
             end += 1;
         }
-        end
+        (end, work)
     }
 
     fn offset(&self, lin: usize) -> Option<usize> {

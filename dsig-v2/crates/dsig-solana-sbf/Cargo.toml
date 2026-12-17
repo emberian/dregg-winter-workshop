@@ -13,6 +13,7 @@ crate-type = ["cdylib", "lib"]
 
 [features]
 row-verifier = ["dsig-solana-wire/row-verifier"]
+meter-log = ["dsig-solana-wire/meter-log"]
 default = []
 std = ["dsig-solana-wire/std"]
 

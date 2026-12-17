@@ -2,6 +2,7 @@
 //! Homogeneous verifier progress only. No wallet operation is batched or re-signed.
 use super::*;
 use dsig_solana_wire::{
+    meter::METER,
     slab::{STEP_INNER_EQ, STEP_OUTER_EQ, STEP_WPRG_WEIGHTS},
     wire::{
         STAGE_CRANK_STEP, STAGE_ROW_CURSOR, STAGE_STATE_OFF,
@@ -42,11 +43,24 @@ pub(super) fn retryable(method: &str, err: &Value) -> bool {
         || (method == "sendTransaction" && preflight(err, "BlockhashNotFound"))
 }
 
-/// How many identical metered cranks to send in one window: the cranks the current row phase
-/// still needs at about 1.3M compute units each (equality parents about 860 units, weight rows
-/// about 4,300 on the largest key), at least one and at most six. A crank that finds its phase
-/// finished works on the next one, and one that finds the stage verified returns at once.
-fn window_width(data: &[u8], rows: usize, words: usize) -> usize {
+/// What the verifier's meter charges for one weight row of `view`, on average over its rows.
+fn weight_row_price(view: &VkView<'_>) -> u64 {
+    let rows = view.wprg.num_and_rows;
+    let terms: usize = (0..rows)
+        .flat_map(|i| (0..3).map(move |side| (i, side)))
+        .map(|(i, side)| {
+            let (lo, hi) = view.wprg.row_term_range(i, side);
+            hi - lo
+        })
+        .sum();
+    METER.weight_row + METER.weight_term * terms as u64 / rows.max(1) as u64
+}
+
+/// How many identical counted cranks to send in one window: the cranks the current row phase
+/// still needs at the meter's prices and budget (`meter::METER`), at least one and at most six.
+/// A crank that finds its phase finished works on the next one, and one that finds the stage
+/// verified returns at once.
+fn window_width(data: &[u8], rows: usize, words: usize, row_price: u64) -> usize {
     if data.len() < STAGE_STATE_OFF {
         return 1;
     }
@@ -55,13 +69,13 @@ fn window_width(data: &[u8], rows: usize, words: usize) -> usize {
             .try_into()
             .unwrap(),
     ) as usize;
-    let (end, cost) = match data[STAGE_CRANK_STEP] {
-        STEP_WPRG_WEIGHTS => (rows, 4_300),
-        STEP_OUTER_EQ => (rows, 860),
-        STEP_INNER_EQ => (words, 860),
+    let (end, price) = match data[STAGE_CRANK_STEP] {
+        STEP_WPRG_WEIGHTS => (rows, row_price),
+        STEP_OUTER_EQ => (rows, METER.eq_parent),
+        STEP_INNER_EQ => (words, METER.eq_parent),
         _ => return 1,
     };
-    (end.saturating_sub(at) * cost).div_ceil(1_300_000).clamp(1, 6)
+    (end.saturating_sub(at) as u64 * price).div_ceil(METER.budget).clamp(1, 6) as usize
 }
 
 fn send_window(url: &str, mut pending: Vec<(String, String)>) -> Result<u64, String> {
@@ -129,6 +143,7 @@ pub(super) fn advance(
     label: &str,
 ) -> Result<(), String> {
     let serial = std::env::var_os("DREGGFI_SERIAL_CRANKS").is_some();
+    let row_price = weight_row_price(view);
     let mut sequence = 0;
     let mut slot = 0;
     let mut windows = 0;
@@ -158,7 +173,7 @@ pub(super) fn advance(
         let width = if serial {
             1
         } else {
-            window_width(&data, view.wprg.num_and_rows, view.wprg.num_words)
+            window_width(&data, view.wprg.num_and_rows, view.wprg.num_words, row_price)
         };
         let ix = ix_zk_verify_crank_auto(verifier, vk, stage);
         let hash = get_latest_blockhash(url)?;
@@ -206,16 +221,18 @@ mod tests {
     }
 
     #[test]
-    fn window_width_follows_the_rows_left_in_a_row_phase() {
+    fn window_width_follows_the_work_left_in_a_row_phase() {
         let mut header = [0; STAGE_STATE_OFF];
         header[STAGE_CRANK_STEP] = STEP_WPRG_WEIGHTS;
-        assert_eq!(window_width(&header, 13_081, 12_992), 6);
-        assert_eq!(window_width(&header, 270, 270), 1);
+        let row = METER.budget / 300;
+        assert_eq!(window_width(&header, 13_081, 12_992, row), 6);
+        assert_eq!(window_width(&header, 270, 270, row), 1);
         header[STAGE_ROW_CURSOR..STAGE_ROW_CURSOR + 4].copy_from_slice(&12_500u32.to_le_bytes());
-        assert_eq!(window_width(&header, 13_081, 12_992), 2);
+        assert_eq!(window_width(&header, 13_081, 12_992, row), 2);
         header[STAGE_CRANK_STEP] = STEP_INNER_EQ;
-        assert_eq!(window_width(&header, 13_081, 12_992), 1);
+        let words = 12_500 + (2 * METER.budget / METER.eq_parent) as usize;
+        assert_eq!(window_width(&header, 13_081, words, row), 2);
         header[STAGE_CRANK_STEP] = 9;
-        assert_eq!(window_width(&header, 13_081, 12_992), 1);
+        assert_eq!(window_width(&header, 13_081, 12_992, row), 1);
     }
 }

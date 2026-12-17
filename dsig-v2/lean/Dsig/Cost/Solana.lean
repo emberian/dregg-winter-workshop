@@ -18,10 +18,17 @@ dominates, and an opening part:
 
 `SolInputs.cu` is that sum; `SolInputs.txs` counts the uploads (the last also freezes and runs the
 first crank), each phase packed at 1.37M CU, and the application. The prices are `solcost`'s
-measurement of one run (run16, 2026-12-17: local Agave 4.5.0, Devnet feature set, Pool5 JoinSplit
-opcode 103, flat D12 key, 13,081 AND rows, 12,992 words; BaseFold at Everyday80, rate 1/8, 195
-queries, 7 trees, 16 grinding bits, 32-byte Keccak digests; proof 258,377 B; 159 transactions,
-90,564,307 CU), so the run itself reproduces in-sample; a second circuit or opening is the test.
+measurement of one run (run16, 2026-12-17: local Agave 4.5.0 with every feature active, the
+default of `solana-test-validator`, not Devnet's feature set; Pool5 JoinSplit opcode 103, flat D12
+key, 13,081 AND rows, 12,992 words; BaseFold at Everyday80, rate 1/8, 195 queries, 7 trees, 16
+grinding bits, 32-byte Keccak digests; proof 258,377 B; 159 transactions, 90,564,307 CU), so the
+run itself reproduces in-sample; a second circuit or opening is the test. The compute a program
+consumes for the same work does not depend on the feature set here; what Devnet refuses (the
+`sol_remaining_compute_units` syscall) is why cranks are counted by `meter` below.
+
+`meter` holds the prices of the verifier's counted crank meter (`dsig-solana-wire` `meter.rs`
+`METER`): a counted crank carries a compute budget, charges each unit of work its price before
+running it, and stops when the next unit would pass the budget.
 -/
 
 namespace Dsig.Cost.Solana
@@ -113,5 +120,88 @@ def costsOf (prices : Dsig.Cost.Circuit.Prices) (s : Dsig.Cost.Circuit.Shape) (o
   let i := SolInputs.of s o overhead
   { bytes := i.proofBytes, proverPs := Dsig.Cost.Circuit.proverPs prices s,
     verifierPs := Dsig.Cost.Circuit.verifierPs prices s, solanaCu := i.cu, solanaTxs := i.txs }
+
+/-- Compute-unit prices of the verifier's counted crank meter, in the order of `dsig-solana-wire`
+`meter::MeterPrices`. `budget` is what a crank alone in its transaction passes; `crank` is charged
+to every crank; each metered sub-step pays its start (`*Setup`) and then its units: an
+equality-table parent, a chunk of 400 constant work units, a weight row and each of its wiring
+terms, a folded shift bucket, an `SLIR` work unit of a template-row run (`slirUnit`) or of a static
+block (`slirStatic`), a closing `SLIR` sub-step (`slirTail`); a block the rotation kernel contracts
+whole pays per term, per reference and per reference and instance, plus `rotFill` when its
+template and instance tables change and `rotKernel` when a run of rotation blocks starts. The
+rest price whole sub-steps.
+
+Calibrated on 2026-12-17 against each sub-step's consumed compute (the verifier's `meter-log`
+feature logs both) on a local Agave 4.5.0 validator with Devnet's feature set, cranking the banked
+D12 JoinSplit key (640,801 B) with the opening of `baf26878d` (98 queries); each price is at or
+above every measured sub-step it covers. `slirUnit` and `slirTail` (template-row runs and closing
+steps, which that key does not take) keep the `slbc.rs` estimate of about 350 CU a unit; `shout`
+is not measured and equals the budget, so a `ShoutRead` step runs only as a crank's first unit. -/
+structure MeterPrices where
+  budget : Nat := 1250000
+  crank : Nat := 6000
+  eqSetup : Nat := 8000
+  eqParent : Nat := 890
+  constSetup : Nat := 15000
+  constChunk : Nat := 24000
+  weightSetup : Nat := 15000
+  weightRow : Nat := 2450
+  weightTerm : Nat := 220
+  foldSetup : Nat := 85000
+  foldOp : Nat := 16000
+  slirSetup : Nat := 20000
+  slirUnit : Nat := 350
+  slirStatic : Nat := 125
+  slirTail : Nat := 300000
+  rotSetup : Nat := 110000
+  rotTerm : Nat := 160
+  rotRef : Nat := 1700
+  rotRefCount : Nat := 24
+  rotFill : Nat := 80000
+  rotKernel : Nat := 280000
+  outer : Nat := 200000
+  shout : Nat := 1250000
+  pubInner : Nat := 255000
+  innerFinal : Nat := 90000
+  ringSwitch : Nat := 480000
+  bfSumcheck : Nat := 690000
+  bfWfinal : Nat := 800000
+  tree0Leaves : Nat := 870000
+  tree0Merkle : Nat := 590000
+  innerTree : Nat := 1020000
+  finalCheck : Nat := 300000
+  deriving Repr
+
+def meter : MeterPrices := {}
+
+/-- The transaction compute limit a crank is signed with. -/
+def txLimit : Nat := 1400000
+
+/-- The budget leaves at least a tenth of the limit for what the prices do not count. -/
+example : meter.budget * 10 ≤ txLimit * 9 := by decide
+
+/-- Every measured whole sub-step fits a crank's budget, so a crank that starts with it can also
+continue into it. -/
+example : [meter.outer, meter.pubInner, meter.innerFinal, meter.ringSwitch, meter.bfSumcheck,
+    meter.bfWfinal, meter.tree0Leaves, meter.tree0Merkle, meter.innerTree,
+    meter.finalCheck].all (fun p => meter.crank + p ≤ meter.budget) := by decide
+
+def MeterPrices.line (m : MeterPrices) : String :=
+  s!"solmeter budget={m.budget} crank={m.crank} eqSetup={m.eqSetup} eqParent={m.eqParent} " ++
+  s!"constSetup={m.constSetup} constChunk={m.constChunk} weightSetup={m.weightSetup} " ++
+  s!"weightRow={m.weightRow} weightTerm={m.weightTerm} foldSetup={m.foldSetup} foldOp={m.foldOp} " ++
+  s!"slirSetup={m.slirSetup} slirUnit={m.slirUnit} slirStatic={m.slirStatic} slirTail={m.slirTail} " ++
+  s!"rotSetup={m.rotSetup} rotTerm={m.rotTerm} rotRef={m.rotRef} rotRefCount={m.rotRefCount} " ++
+  s!"rotFill={m.rotFill} rotKernel={m.rotKernel} " ++
+  s!"outer={m.outer} shout={m.shout} pubInner={m.pubInner} innerFinal={m.innerFinal} " ++
+  s!"ringSwitch={m.ringSwitch} bfSumcheck={m.bfSumcheck} bfWfinal={m.bfWfinal} " ++
+  s!"tree0Leaves={m.tree0Leaves} tree0Merkle={m.tree0Merkle} innerTree={m.innerTree} " ++
+  s!"finalCheck={m.finalCheck}"
+
+/--
+info: solmeter budget=1250000 crank=6000 eqSetup=8000 eqParent=890 constSetup=15000 constChunk=24000 weightSetup=15000 weightRow=2450 weightTerm=220 foldSetup=85000 foldOp=16000 slirSetup=20000 slirUnit=350 slirStatic=125 slirTail=300000 rotSetup=110000 rotTerm=160 rotRef=1700 rotRefCount=24 rotFill=80000 rotKernel=280000 outer=200000 shout=1250000 pubInner=255000 innerFinal=90000 ringSwitch=480000 bfSumcheck=690000 bfWfinal=800000 tree0Leaves=870000 tree0Merkle=590000 innerTree=1020000 finalCheck=300000
+-/
+#guard_msgs in
+#eval IO.println meter.line
 
 end Dsig.Cost.Solana

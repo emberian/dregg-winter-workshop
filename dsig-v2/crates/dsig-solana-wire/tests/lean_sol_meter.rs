@@ -1,0 +1,64 @@
+//! Gate between the verifier's crank meter and the Lean cost model.
+//!
+//! `lean/Dsig/Cost/Solana.lean` holds the counted meter's prices (`meter : MeterPrices`) and prints
+//! them in one `solmeter` line, pinned by `#guard_msgs`. This test requires that line to be exactly
+//! the one `meter::METER` gives, field for field and in order.
+
+use dsig_solana_wire::meter::{METER, MeterPrices};
+
+const LEAN: &str = include_str!("../../../lean/Dsig/Cost/Solana.lean");
+
+/// The `solmeter` lines of `/-- ... -/` docblocks immediately followed by `#guard_msgs in`.
+fn guard_msgs_lines(src: &str) -> Vec<&str> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "/--" {
+            let mut end = i + 1;
+            while end < lines.len() && lines[end].trim() != "-/" {
+                end += 1;
+            }
+            if end + 1 < lines.len() && lines[end + 1].trim() == "#guard_msgs in" {
+                out.extend(
+                    lines[i + 1..end]
+                        .iter()
+                        .map(|l| l.trim().trim_start_matches("info: "))
+                        .filter(|l| l.starts_with("solmeter ")),
+                );
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn line(m: &MeterPrices) -> String {
+    let MeterPrices {
+        budget, crank, eq_setup, eq_parent, const_setup, const_chunk, weight_setup, weight_row,
+        weight_term, fold_setup, fold_op, slir_setup, slir_unit, slir_static, slir_tail, rot_setup,
+        rot_term, rot_ref, rot_ref_count, rot_fill, rot_kernel, outer, shout, pub_inner,
+        inner_final, ring_switch, bf_sumcheck, bf_wfinal, tree0_leaves, tree0_merkle, inner_tree,
+        final_check,
+    } = m;
+    format!(
+        "solmeter budget={budget} crank={crank} eqSetup={eq_setup} eqParent={eq_parent} \
+         constSetup={const_setup} constChunk={const_chunk} weightSetup={weight_setup} \
+         weightRow={weight_row} weightTerm={weight_term} foldSetup={fold_setup} foldOp={fold_op} \
+         slirSetup={slir_setup} slirUnit={slir_unit} slirStatic={slir_static} slirTail={slir_tail} \
+         rotSetup={rot_setup} rotTerm={rot_term} rotRef={rot_ref} rotRefCount={rot_ref_count} \
+         rotFill={rot_fill} rotKernel={rot_kernel} \
+         outer={outer} shout={shout} pubInner={pub_inner} innerFinal={inner_final} \
+         ringSwitch={ring_switch} bfSumcheck={bf_sumcheck} bfWfinal={bf_wfinal} \
+         tree0Leaves={tree0_leaves} tree0Merkle={tree0_merkle} innerTree={inner_tree} \
+         finalCheck={final_check}"
+    )
+}
+
+#[test]
+fn the_meter_prices_are_leans() {
+    let lean = guard_msgs_lines(LEAN);
+    assert_eq!(lean, [line(&METER).as_str()]);
+}
