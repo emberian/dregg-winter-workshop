@@ -185,7 +185,8 @@ def pairsOut (ps : List (Nat × Nat)) : ByteArray :=
 
 /-- Write the example run into `outDir/witnessed_run_example/`: `call<k>.request.bin`,
 `call<k>.private` (offset and length, 8 little-endian bytes each), `call<k>.layout`,
-`call<k>.salts`, `call<k>.response.bin` for `k = 0, 1, 2`; `run.id`; `context.kat` (the 32 bytes of
+`call<k>.salts`, `call<k>.response.bin`, `call<k>.answer_salt` (the salt of the answer's commitment,
+`saltAnswer k`) for `k = 0, 1, 2`; `run.id`; `context.kat` (the 32 bytes of
 `Run.context runId 1 katPrev zero32`). -/
 def emitRunExample (outDir : String) : IO Unit := do
   let dir := s!"{outDir}/witnessed_run_example"
@@ -196,6 +197,7 @@ def emitRunExample (outDir : String) : IO Unit := do
     IO.FS.writeBinFile s!"{dir}/call{k}.layout" (wordsLE (layoutBlocks views (pieces k)).flatten)
     IO.FS.writeBinFile s!"{dir}/call{k}.salts" (bytesOut (runSalts k).flatten)
     IO.FS.writeBinFile s!"{dir}/call{k}.response.bin" (bytesOut (response k))
+    IO.FS.writeBinFile s!"{dir}/call{k}.answer_salt" (bytesOut (saltAnswer k))
     IO.println s!"RUN EXAMPLE call {k}: request {(request k).length} B, {(privateRanges k).length} private runs, response {(response k).length} B, answer {(answer k).length} B"
   IO.FS.writeBinFile s!"{dir}/run.id" (bytesOut runId)
   IO.FS.writeBinFile s!"{dir}/context.kat" (bytesOut (Run.context runId 1 katPrev zero32))

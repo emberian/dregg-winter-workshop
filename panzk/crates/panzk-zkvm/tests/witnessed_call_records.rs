@@ -20,6 +20,7 @@ use panzk_zkvm::witnessed_call::{
     CallSide, Direction, call_program, check_call_statement, check_statement, execute_call, execute_direction, records_program,
     secret_commitment,
 };
+use panzk_zkvm::witnessed_response::value_commitment;
 use panzk_zkvm::witnessed_text::{REQUEST_EXAMPLE_BYTES, REQUEST_EXAMPLE_LAYOUT, REQUEST_EXAMPLE_SALTS, layout_blocks, run_salts};
 
 /// The witnessed-call fixture: a real `pqtlsn-receipt/6` (`panzk_zktls::pqtlsn_receipt`).
@@ -62,14 +63,27 @@ impl Sealer {
     }
 }
 
+/// A chunked `text/event-stream` response, one event a chunk.
+fn event_stream(events: &[(&str, &str)]) -> Vec<u8> {
+    let mut http = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    for (name, data) in events {
+        let ev = format!("event: {name}\ndata: {data}\n\n");
+        http.extend_from_slice(format!("{:x}\r\n{ev}\r\n", ev.len()).as_bytes());
+    }
+    http.extend_from_slice(b"0\r\n\r\n");
+    http
+}
+
 /// A server's response direction: ticket, event-stream data in uneven records, a key update,
 /// more data, `close_notify`.
 fn session() -> ([u8; 32], Vec<Vec<u8>>, Vec<u8>) {
     let secret: [u8; 32] = core::array::from_fn(|i| (7 * i + 3) as u8);
     let mut s = Sealer::new(secret);
-    let body = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n\
-        5a\r\nevent: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\"}}\n\n\r\n\
-        44\r\nevent: content_block_delta\ndata: {\"delta\":{\"text\":\"\\u00e9t\\u00e9\"}}\n\n\r\n0\r\n\r\n";
+    let body = &event_stream(&[
+        ("message_start", r#"{"type":"message_start","message":{"model":"m"}}"#),
+        ("content_block_delta", r#"{"delta":{"text":"été, \"later\""}}"#),
+        ("message_delta", r#"{"delta":{"stop_reason":"end_turn"}}"#),
+    ]);
     let mut ticket = vec![4u8, 0, 0, 12];
     ticket.extend_from_slice(&[0x42; 12]);
     let mut records = vec![s.seal(&ticket, 22, 0)];
@@ -216,6 +230,7 @@ fn one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof() {
     let (req_secret, req_records) = request_side();
     let (resp_secret, resp_records, body) = session();
     let blocks = layout_blocks(REQUEST_EXAMPLE_LAYOUT).unwrap();
+    let text_salt: [u8; 32] = core::array::from_fn(|i| (13 * i + 1) as u8);
     let t = Instant::now();
     let run = execute_call(
         &prog,
@@ -223,20 +238,32 @@ fn one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof() {
         CallSide { secret: &resp_secret, records: &resp_records },
         &blocks,
         &run_salts(REQUEST_EXAMPLE_SALTS).unwrap(),
+        text_salt,
     )
     .unwrap();
     let exec_time = t.elapsed();
     assert_eq!(run.execution.statement.outcome, SemOutcome::Ok);
     assert_eq!(run.request, REQUEST_EXAMPLE_BYTES);
     assert_eq!(run.response, body);
+    // The response's reveals: the model and the stop reason shown, the answer's escaped text committed.
+    let reveals = &run.reveals;
+    assert_eq!((reveals.model.as_slice(), reveals.stop.as_slice()), (&b"\"m\""[..], &b"\"end_turn\""[..]));
+    assert_eq!(reveals.text_commitment, value_commitment(&text_salt, "été, \\\"later\\\"".as_bytes()));
     let cats = secret_commitment(Direction::Request, &req_secret);
     let sats = secret_commitment(Direction::Response, &resp_secret);
-    check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks).unwrap();
-    // Another template's layout, or the secrets' commitments swapped, is not this statement.
+    check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, reveals).unwrap();
+    // Another template's layout, the secrets' commitments swapped, another stop reason or the
+    // answer's commitment under another salt is not this statement.
     let mut other = blocks.clone();
     other[0][1] += 1;
-    assert!(check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &other).is_err());
-    assert!(check_call_statement(&run.execution.statement, (&sats, &req_records), (&cats, &resp_records), &blocks).is_err());
+    assert!(check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &other, reveals).is_err());
+    assert!(check_call_statement(&run.execution.statement, (&sats, &req_records), (&cats, &resp_records), &blocks, reveals).is_err());
+    let mut stop = reveals.clone();
+    stop.stop = b"\"max_tokens\"".to_vec();
+    assert!(check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, &stop).is_err());
+    let mut salted = reveals.clone();
+    salted.text_commitment = value_commitment(&[0; 32], "été, \\\"later\\\"".as_bytes());
+    assert!(check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, &salted).is_err());
 
     let t = Instant::now();
     let proof = prog

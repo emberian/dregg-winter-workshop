@@ -24,6 +24,7 @@ struct CallFiles {
     layout: &'static [u8],
     salts: &'static [u8],
     request: &'static [u8],
+    answer_salt: &'static [u8],
 }
 
 macro_rules! call_files {
@@ -34,6 +35,7 @@ macro_rules! call_files {
             layout: include_bytes!(concat!("../artifacts/sem_vm/witnessed_run_example/call", $k, ".layout")),
             salts: include_bytes!(concat!("../artifacts/sem_vm/witnessed_run_example/call", $k, ".salts")),
             request: include_bytes!(concat!("../artifacts/sem_vm/witnessed_run_example/call", $k, ".request.bin")),
+            answer_salt: include_bytes!(concat!("../artifacts/sem_vm/witnessed_run_example/call", $k, ".answer_salt")),
         }
     };
 }
@@ -70,16 +72,18 @@ fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
     let calls: Vec<RunCall<'_>> = witnesses
         .iter()
         .zip(&layouts)
-        .map(|(w, (blocks, salts))| RunCall {
+        .zip(&files)
+        .map(|((w, (blocks, salts)), f)| RunCall {
             request: CallSide { secret: &w.cats, records: &w.request_records },
             response: CallSide { secret: &w.sats, records: &w.response_records },
             blocks,
             salts,
+            text_salt: f.answer_salt.try_into().expect("a 32-byte salt"),
         })
         .collect();
     let prog = run_program().unwrap();
     let t = Instant::now();
-    let execution = execute_run(&prog, RUN_ID, &calls).unwrap();
+    let (execution, reveals) = execute_run(&prog, RUN_ID, &calls).unwrap();
     let exec_time = t.elapsed();
     assert_eq!(execution.statement.outcome, SemOutcome::Ok);
     let t = Instant::now();
@@ -96,11 +100,22 @@ fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
     let roots: Vec<[u64; 4]> = verified
         .iter()
         .zip(&layouts)
-        .map(|(v, (blocks, _))| {
+        .zip(&reveals)
+        .map(|((v, (blocks, _)), r)| {
             let core = &v.statement.core;
-            call_settled_root((&core.cats_commit, &v.receipt.request_records), (&core.sats_commit, &v.receipt.response_records), blocks).unwrap()
+            call_settled_root((&core.cats_commit, &v.receipt.request_records), (&core.sats_commit, &v.receipt.response_records), blocks, r)
+                .unwrap()
         })
         .collect();
+    // The carries (Lean `Run.CarryOk`, a check on public data): each answer's commitment, which the
+    // proof binds in its call's root, is the commitment of a hole in every later request's layout.
+    for (j, r) in reveals.iter().enumerate() {
+        let c: Vec<u64> = r.text_commitment.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
+        for (blocks, _) in &layouts[j + 1..] {
+            let words: Vec<u64> = blocks.iter().flatten().copied().collect();
+            assert!(words.windows(4).any(|w| w == c.as_slice()), "answer {j} is carried into every later request");
+        }
+    }
     check_run_statement(&statement, RUN_ID, &roots).unwrap();
     prog.verify(&statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
     let verify_time = t.elapsed();
@@ -122,6 +137,9 @@ fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
         .iter()
         .map(|v| v.statement_bytes.len() + v.receipt.request_records.iter().chain(&v.receipt.response_records).map(Vec::len).sum::<usize>())
         .sum();
+    for r in &reveals {
+        assert_eq!((r.model.as_slice(), r.stop.as_slice()), (&b"\"claude-opus-4-5\""[..], &b"\"end_turn\""[..]));
+    }
     println!(
         "run of {} calls: receipt {} B; statements and records a verifier holds {public} B; lanes per region {:?}; native run {exec_time:?}; prove {prove_time:?}; verify (chain, roots, proof) {verify_time:?}",
         calls.len(),

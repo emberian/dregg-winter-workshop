@@ -29,6 +29,7 @@ use panzk_zktls::pqtlsn_receipt::PqtlsnKeccak;
 use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::digest::{cats_commitment, sats_commitment};
 
 use crate::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement};
+use crate::witnessed_response::{ResponseReveal, Revealed};
 
 pub mod run;
 
@@ -156,13 +157,15 @@ pub fn records_program() -> Result<SemVmProgram, SemVmError> {
 pub(crate) struct Arena(pub(crate) Vec<u64>);
 
 impl Arena {
-    /// The arena with the text regions' transition table at cell 0 and zero cells up to
-    /// [`ROOT_ADVICE`].
-    pub(crate) fn with_table(prog: &SemVmProgram) -> Result<Self, SemVmError> {
-        let table = crate::witnessed_text::transition_table(prog)?;
-        let mut ar = Arena(vec![0; 2 * ROOT_ADVICE as usize]);
-        for (v, next) in table.iter().enumerate() {
-            ar.0[2 * (crate::witnessed_text::TABLE_CELL as usize + v)] = *next;
+    /// The arena of the call book (and of the run book over it): the string automaton's table
+    /// (region [`STR_TABLE_REGION`]) at cell 0, the response automaton's (region
+    /// [`RESP_TABLE_REGION`]) at cell 4096, zero cells up to [`CALL_ADVICE`].
+    pub(crate) fn with_tables(prog: &SemVmProgram) -> Result<Self, SemVmError> {
+        let mut ar = Arena(vec![0; 2 * CALL_ADVICE as usize]);
+        for (region, base) in [(STR_TABLE_REGION, crate::witnessed_text::TABLE_CELL), (RESP_TABLE_REGION, crate::witnessed_text::RESPONSE_TABLE2_CELL)] {
+            for (v, next) in crate::witnessed_response::table_rows(prog, region)?.iter().enumerate() {
+                ar.0[2 * (base as usize + v)] = *next;
+            }
         }
         Ok(ar)
     }
@@ -240,6 +243,9 @@ fn append_direction(ar: &mut Arena, secret: &[u8; 32], records: &[Vec<u8>]) -> R
         b[..c.len()].copy_from_slice(c);
         ar.cell(le_word(&b[..8]), le_word(&b[8..]));
     }
+    // Two zero cells after the stream: the response check reads a few bytes past it.
+    ar.cell(0, 0);
+    ar.cell(0, 0);
     // The root advice.
     let s = words4(secret);
     let (k0, iv0) = traffic_key_and_iv(secret);
@@ -269,12 +275,52 @@ pub fn execute_direction(prog: &SemVmProgram, dir: Direction, secret: &[u8; 32],
 }
 
 /// The composed book of one witnessed call (Lean `PanZk.WitnessedCall.RecordBook.callBook`): both
-/// directions' record regions and the request check in `call_body` (region 14), entry `call_root`,
-/// which makes the call's row-0 calls and returns what `call_body` returns on its advice.
+/// directions' record regions, the request check and the response check (regions 14 .. 40) in
+/// `call_body` (region 41), entry `call_root`, which makes the call's row-0 calls (the two
+/// automata's tables) and returns what `call_body` returns on its advice.
 pub const WITNESSED_CALL_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call.sembook");
 
 /// The entry region of [`WITNESSED_CALL_SEMBOOK`].
 pub const CALL_ROOT: u64 = 5;
+
+/// The call book's table regions: the string automaton's (Lean `callTextIds.table`) and the
+/// response automaton's (`callStreamIds.table2`).
+pub const STR_TABLE_REGION: u64 = 8;
+pub const RESP_TABLE_REGION: u64 = 15;
+
+/// The cell of the call advice (`call_root`'s `arg0`), past the two tables.
+pub const CALL_ADVICE: u64 = 8192;
+
+/// The reveals the call book checks of the response, in its order (Lean `callStreamIds`): the
+/// model of the `message_start` event and the stop reason of the `message_delta` event, shown, and
+/// the text of the deltas, committed under `text_salt`.
+pub fn call_reveals(text_salt: [u8; 32]) -> Vec<ResponseReveal<'static>> {
+    vec![
+        ResponseReveal::First(vec![b"message", b"model"]),
+        ResponseReveal::First(vec![b"delta", b"stop_reason"]),
+        ResponseReveal::Text(vec![b"delta", b"text"], text_salt),
+    ]
+}
+
+/// What a verifier is told of a call's response: the shown model and stop reason (their
+/// canonical serializations) and the commitment of the answer's text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallReveals {
+    pub model: Vec<u8>,
+    pub stop: Vec<u8>,
+    pub text_commitment: [u8; 32],
+}
+
+impl CallReveals {
+    fn of(revealed: &[Revealed]) -> Result<Self, SemVmError> {
+        match revealed {
+            [Revealed::Shown(model), Revealed::Shown(stop), Revealed::Committed { commitment, .. }] => {
+                Ok(CallReveals { model: model.clone(), stop: stop.clone(), text_commitment: *commitment })
+            }
+            _ => Err(SemVmError::InvalidProgram("the call's reveals are two shown values and a committed text".into())),
+        }
+    }
+}
 
 /// The composed book, loaded.
 pub fn call_program() -> Result<SemVmProgram, SemVmError> {
@@ -287,34 +333,39 @@ pub struct CallSide<'a> {
     pub records: &'a [Vec<u8>],
 }
 
-/// A run of the composed book on one call, with each direction's application data.
+/// A run of the composed book on one call, with each direction's application data and what the
+/// response reveals.
 pub struct CallRun {
     pub execution: SemExecution,
     pub request: Vec<u8>,
     pub response: Vec<u8>,
+    pub reveals: CallReveals,
 }
 
-/// Lay out the composed book's arena and run it natively: the text regions' transition table at
-/// cell 0, the call advice at [`ROOT_ADVICE`] (`(respAdv, reqAdv)`, `(lay, 0)`), the response and
-/// request areas, the request layout (`blocks`, Lean `RequestRegions.layoutBlocks` of the call
-/// template, with each run's salt from `salts`, `witnessed_text::append_layout`).
+/// Lay out the composed book's arena and run it natively: the two tables ([`Arena::with_tables`]),
+/// the call advice at [`CALL_ADVICE`], then [`append_call`]'s areas. `blocks` and `salts` are the
+/// request layout (Lean `RequestRegions.layoutBlocks` of the call template, each run's salt,
+/// `witnessed_text::append_layout`); `text_salt` salts the answer's commitment.
 pub fn execute_call(
     prog: &SemVmProgram,
     request: CallSide<'_>,
     response: CallSide<'_>,
     blocks: &[[u64; 4]],
     salts: &[[u8; 32]],
+    text_salt: [u8; 32],
 ) -> Result<CallRun, SemVmError> {
-    let mut ar = Arena::with_table(prog)?;
-    let (call, req_stream, resp_stream) = append_call(&mut ar, prog, request, response, blocks, salts)?;
-    debug_assert_eq!(call, ROOT_ADVICE);
+    let mut ar = Arena::with_tables(prog)?;
+    let (call, request, response, reveals) = append_call(&mut ar, prog, request, response, blocks, salts, text_salt)?;
+    debug_assert_eq!(call, CALL_ADVICE);
     let execution = prog.execute(CALL_ROOT, call, 0, FUEL, [0; 4], ar.0)?;
-    Ok(CallRun { execution, request: req_stream, response: resp_stream })
+    Ok(CallRun { execution, request, response, reveals })
 }
 
-/// Append one call's area to the arena: its call advice (two cells), the response and request
-/// areas and the request layout. Returns the call advice cell (`call_root`'s `arg0`) and the
-/// request's and the response's application data.
+/// Append one call's area to the arena: its call advice (three cells: `(respAdv, reqAdv)`,
+/// `(lay, ra)`, `(pub, zs)`), the response and request directions, the request layout, the
+/// response check's cells over the response direction's stream ([`crate::witnessed_response::append_response`])
+/// and the zero salt of the shown values' commitments. Returns the call advice cell
+/// (`call_body`'s `arg0`), the request's and the response's application data, and the reveals.
 pub(crate) fn append_call(
     ar: &mut Arena,
     prog: &SemVmProgram,
@@ -322,35 +373,58 @@ pub(crate) fn append_call(
     response: CallSide<'_>,
     blocks: &[[u64; 4]],
     salts: &[[u8; 32]],
-) -> Result<(u64, Vec<u8>, Vec<u8>), SemVmError> {
+    text_salt: [u8; 32],
+) -> Result<(u64, Vec<u8>, Vec<u8>, CallReveals), SemVmError> {
     let call = ar.cell(0, 0);
     ar.cell(0, 0);
-    let (resp_adv, resp_stream, _) = append_direction(ar, response.secret, response.records)?;
+    ar.cell(0, 0);
+    let (resp_adv, resp_stream, resp_base) = append_direction(ar, response.secret, response.records)?;
     let (req_adv, req_stream, _) = append_direction(ar, request.secret, request.records)?;
     let lay = crate::witnessed_text::append_layout(&mut ar.0, prog.hash_kind(), blocks, salts)?;
+    let part = crate::witnessed_response::append_response(&mut ar.0, resp_base, &resp_stream, &call_reveals(text_salt))?;
+    let zs = ar.cell(0, 0);
+    ar.cell(0, 0);
+    ar.cell(0, 0);
     ar.set(call, resp_adv, req_adv);
-    ar.set(call + 1, lay, 0);
-    Ok((call, req_stream, resp_stream))
+    ar.set(call + 1, lay, part.ra);
+    ar.set(call + 2, part.pub_cell, zs);
+    Ok((call, req_stream, resp_stream, CallReveals::of(&part.revealed)?))
 }
 
-/// The composed book's settled root: the book sponge's hash of the two directions' roots
-/// ([`settled_root`] of each secret's commitment and its records' chain digest), then of that and
-/// the request layout's digest.
-pub fn call_settled_root(request: (&[u8; 32], &[Vec<u8>]), response: (&[u8; 32], &[Vec<u8>]), blocks: &[[u64; 4]]) -> Result<[u64; 4], SemVmError> {
+/// The composed book's settled root (Lean `CallHolds.callRootWords`, the root `CallCheck` has a
+/// verifier recompute): `H(H(H(respRoot ‖ reqRoot) ‖ layoutDigest) ‖ H(H(vModel ‖ vStop) ‖ c))`,
+/// each direction's root [`settled_root`] of its secret's commitment and its records' chain
+/// digest, `vModel` and `vStop` the value commitments of the shown model and stop reason under 32
+/// zero bytes, `c` the answer's commitment.
+pub fn call_settled_root(
+    request: (&[u8; 32], &[Vec<u8>]),
+    response: (&[u8; 32], &[Vec<u8>]),
+    blocks: &[[u64; 4]],
+    reveals: &CallReveals,
+) -> Result<[u64; 4], SemVmError> {
+    let h = |a: [u64; 4], b: [u64; 4]| SPONGE.hash64([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]);
     let r = settled_root(response.0, &chain_digest(response.1)?);
     let q = settled_root(request.0, &chain_digest(request.1)?);
-    let d = SPONGE.hash64([r[0], r[1], r[2], r[3], q[0], q[1], q[2], q[3]]);
     let l = crate::witnessed_text::layout_digest(SPONGE, [0; 4], blocks);
-    Ok(SPONGE.hash64([d[0], d[1], d[2], d[3], l[0], l[1], l[2], l[3]]))
+    let vm = words4(&crate::witnessed_response::value_commitment(&[0; 32], &reveals.model));
+    let vs = words4(&crate::witnessed_response::value_commitment(&[0; 32], &reveals.stop));
+    Ok(h(h(h(r, q), l), h(h(vm, vs), words4(&reveals.text_commitment))))
 }
 
 /// What a verifier checks of a call's statement beside the proof: the entry `call_root` on the
 /// call advice ended `Ok` and settled the root of the statement's `cats_commit` and
-/// `sats_commit` (`request.0`, `response.0`), the records it holds, and the template's layout.
-pub fn check_call_statement(stmt: &SemVmStatement, request: (&[u8; 32], &[Vec<u8>]), response: (&[u8; 32], &[Vec<u8>]), blocks: &[[u64; 4]]) -> Result<(), SemVmError> {
-    let want = call_settled_root(request, response, blocks)?;
+/// `sats_commit` (`request.0`, `response.0`), the records it holds, the template's layout and the
+/// response's reveals.
+pub fn check_call_statement(
+    stmt: &SemVmStatement,
+    request: (&[u8; 32], &[Vec<u8>]),
+    response: (&[u8; 32], &[Vec<u8>]),
+    blocks: &[[u64; 4]],
+    reveals: &CallReveals,
+) -> Result<(), SemVmError> {
+    let want = call_settled_root(request, response, blocks, reveals)?;
     if stmt.entry_region != CALL_ROOT
-        || stmt.arg0 != ROOT_ADVICE
+        || stmt.arg0 != CALL_ADVICE
         || stmt.arg1 != 0
         || stmt.fuel_limit != FUEL
         || stmt.pre_root != [0; 4]
