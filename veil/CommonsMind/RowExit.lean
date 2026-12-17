@@ -66,7 +66,7 @@ safety [principal] outstanding + idle + recalled = 2
 safety [three_turn_exit] turns = 3 → recalled = 2
 
 #gen_spec
-#model_check interpreted {} { latch := true }
+#model_check interpreted {} { latch := true } (sequential := true)
 /--
 error: ❌ Violation: safety_failure (violates: three_turn_exit)
   Theory:
@@ -83,13 +83,13 @@ error: ❌ Violation: safety_failure (violates: three_turn_exit)
     recalled = 0
     turns = 1
     delayed = false
-  State 2 (via sponsor_turn):
-    outstanding = 0
-    idle = 2
+  State 2 (via reopen):
+    outstanding = 2
+    idle = 0
     recalled = 0
-    turns = 2
+    turns = 1
     delayed = false
-  State 3 (via reopen):
+  State 3 (via sponsor_turn):
     outstanding = 1
     idle = 1
     recalled = 0
@@ -103,5 +103,5 @@ error: ❌ Violation: safety_failure (violates: three_turn_exit)
     delayed = false
 -/
 #guard_msgs in
-#model_check interpreted {} { latch := false }
+#model_check interpreted {} { latch := false } (sequential := true)
 end RowExit

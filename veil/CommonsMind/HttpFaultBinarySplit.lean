@@ -209,7 +209,7 @@ temporal [poison_isolated_and_honest_executes]
   binary_split_enabled := true,
   poison_quorum_m := 2,
   max_fault_events := 1
-}
+} (sequential := true)
 
 #temporal_check [poison_isolated_and_honest_executes] { keeper := Fin 2, mail := Fin 3 } {
   mail_idx := fun m => m.val,
@@ -259,13 +259,13 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
     forfeited_fee_count = 0
     cred_fault_count = 0
     transient_5xx_count = 0
-  State 2 (via acquire_lease(k=1)):
+  State 2 (via acquire_lease(k=0)):
     mail_status = {0 ↦ mQueued, 1 ↦ mQueued, 2 ↦ mQueued}
     batch_active = true
     batch_lo = 0
     batch_hi = 2
     lease_active = true
-    lease_holder = 1
+    lease_holder = 0
     obs400 = {}
     obs400_count = 0
     fee_forfeited = {}
@@ -278,21 +278,21 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
     batch_lo = 0
     batch_hi = 2
     lease_active = false
-    lease_holder = 1
-    obs400 = {1}
+    lease_holder = 0
+    obs400 = {0}
     obs400_count = 1
     fee_forfeited = {}
     forfeited_fee_count = 0
     cred_fault_count = 0
     transient_5xx_count = 0
-  State 4 (via acquire_lease(k=0)):
+  State 4 (via acquire_lease(k=1)):
     mail_status = {0 ↦ mQueued, 1 ↦ mQueued, 2 ↦ mQueued}
     batch_active = true
     batch_lo = 0
     batch_hi = 2
     lease_active = true
-    lease_holder = 0
-    obs400 = {1}
+    lease_holder = 1
+    obs400 = {0}
     obs400_count = 1
     fee_forfeited = {}
     forfeited_fee_count = 0
@@ -304,7 +304,7 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
     batch_lo = 0
     batch_hi = 2
     lease_active = false
-    lease_holder = 0
+    lease_holder = 1
     obs400 = {0, 1}
     obs400_count = 2
     fee_forfeited = {}
@@ -317,7 +317,7 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
     batch_lo = 0
     batch_hi = 2
     lease_active = false
-    lease_holder = 0
+    lease_holder = 1
     obs400 = {}
     obs400_count = 0
     fee_forfeited = {}
@@ -333,7 +333,7 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
   binary_split_enabled := false,
   poison_quorum_m := 2,
   max_fault_events := 0
-}
+} (sequential := true)
 
 -- Attack B2: Unpinning `Authorization: Bearer ` header template (`pin_auth_header_template := false`)
 -- lets Sybil keepers elicit fake 400s on an ALL-HONEST inbox and censor honest mail!
@@ -372,13 +372,13 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
     forfeited_fee_count = 0
     cred_fault_count = 0
     transient_5xx_count = 0
-  State 2 (via acquire_lease(k=1)):
+  State 2 (via acquire_lease(k=0)):
     mail_status = {0 ↦ mQueued, 1 ↦ mQueued}
     batch_active = true
     batch_lo = 0
     batch_hi = 1
     lease_active = true
-    lease_holder = 1
+    lease_holder = 0
     obs400 = {}
     obs400_count = 0
     fee_forfeited = {}
@@ -391,21 +391,21 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
     batch_lo = 0
     batch_hi = 1
     lease_active = false
-    lease_holder = 1
-    obs400 = {1}
+    lease_holder = 0
+    obs400 = {0}
     obs400_count = 1
     fee_forfeited = {}
     forfeited_fee_count = 0
     cred_fault_count = 0
     transient_5xx_count = 0
-  State 4 (via acquire_lease(k=0)):
+  State 4 (via acquire_lease(k=1)):
     mail_status = {0 ↦ mQueued, 1 ↦ mQueued}
     batch_active = true
     batch_lo = 0
     batch_hi = 1
     lease_active = true
-    lease_holder = 0
-    obs400 = {1}
+    lease_holder = 1
+    obs400 = {0}
     obs400_count = 1
     fee_forfeited = {}
     forfeited_fee_count = 0
@@ -417,7 +417,7 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
     batch_lo = 0
     batch_hi = 1
     lease_active = false
-    lease_holder = 0
+    lease_holder = 1
     obs400 = {0, 1}
     obs400_count = 2
     fee_forfeited = {}
@@ -430,20 +430,20 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
     batch_lo = 0
     batch_hi = 0
     lease_active = false
-    lease_holder = 0
+    lease_holder = 1
     obs400 = {}
     obs400_count = 0
     fee_forfeited = {}
     forfeited_fee_count = 0
     cred_fault_count = 0
     transient_5xx_count = 0
-  State 7 (via acquire_lease(k=1)):
+  State 7 (via acquire_lease(k=0)):
     mail_status = {0 ↦ mQueued, 1 ↦ mQueued}
     batch_active = true
     batch_lo = 0
     batch_hi = 0
     lease_active = true
-    lease_holder = 1
+    lease_holder = 0
     obs400 = {}
     obs400_count = 0
     fee_forfeited = {}
@@ -456,21 +456,21 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
     batch_lo = 0
     batch_hi = 0
     lease_active = false
-    lease_holder = 1
-    obs400 = {1}
+    lease_holder = 0
+    obs400 = {0}
     obs400_count = 1
     fee_forfeited = {}
     forfeited_fee_count = 0
     cred_fault_count = 0
     transient_5xx_count = 0
-  State 9 (via acquire_lease(k=0)):
+  State 9 (via acquire_lease(k=1)):
     mail_status = {0 ↦ mQueued, 1 ↦ mQueued}
     batch_active = true
     batch_lo = 0
     batch_hi = 0
     lease_active = true
-    lease_holder = 0
-    obs400 = {1}
+    lease_holder = 1
+    obs400 = {0}
     obs400_count = 1
     fee_forfeited = {}
     forfeited_fee_count = 0
@@ -482,7 +482,7 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
     batch_lo = 0
     batch_hi = 0
     lease_active = false
-    lease_holder = 0
+    lease_holder = 1
     obs400 = {0, 1}
     obs400_count = 2
     fee_forfeited = {}
@@ -495,7 +495,7 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
     batch_lo = 0
     batch_hi = 0
     lease_active = false
-    lease_holder = 0
+    lease_holder = 1
     obs400 = {}
     obs400_count = 0
     fee_forfeited = {}
@@ -511,7 +511,7 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
   binary_split_enabled := true,
   poison_quorum_m := 2,
   max_fault_events := 0
-}
+} (sequential := true)
 
 /-! ### 3. Symbolic SMT Traces (`sat trace` & `unsat trace`) -/
 

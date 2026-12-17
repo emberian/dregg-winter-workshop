@@ -115,7 +115,7 @@ safety [processed_subset_inbox] ∀ m, processed m → inbox m
   max_epochs := 2,
   mail_pays_own_gas := true,
   enforce_floor_reserve := true
-}
+} (sequential := true)
 
 /-! ### 2. Mutation Attacks Verified Live by `#model_check` (`#guard_msgs`) -/
 
@@ -171,7 +171,7 @@ error: ❌ Violation: safety_failure (violates: mail_pump_zero_treasury_drain)
   max_epochs := 2,
   mail_pays_own_gas := false,
   enforce_floor_reserve := true
-}
+} (sequential := true)
 
 -- Attack C2: Disabling `enforce_floor_reserve` allows self-wakeups to breach `floor_reserve`!
 /--
@@ -194,14 +194,14 @@ error: ❌ Violation: safety_failure (violates: floor_reserve_intact)
     unscheduled_spend_occurred = false
     inbox = {}
     processed = {}
-  State 1 (via step_self_scheduled_wakeup(spend_two=true, schedule_next=false)):
+  State 1 (via step_self_scheduled_wakeup(spend_two=true, schedule_next=true)):
     epoch = 0
     epoch_spent = 2
     treasury = 1
     treasury_spent = 2
     treasury_spent_on_mail = 0
     mail_gas_escrow = 0
-    self_wakeup_pending = false
+    self_wakeup_pending = true
     unscheduled_spend_occurred = false
     inbox = {}
     processed = {}
@@ -214,7 +214,7 @@ error: ❌ Violation: safety_failure (violates: floor_reserve_intact)
   max_epochs := 2,
   mail_pays_own_gas := true,
   enforce_floor_reserve := false
-}
+} (sequential := true)
 
 /-! ### 3. Symbolic SMT Traces -/
 sat trace [exploit_mail_pump_drains_treasury] {

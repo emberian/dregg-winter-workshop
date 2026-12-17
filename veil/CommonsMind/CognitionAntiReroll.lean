@@ -222,7 +222,7 @@ a single enclave CANNOT forge `200 OK`, CANNOT peek pre-commit, and CANNOT grind
   ordinary_sampling := true,
   deferred_decryption := true,
   max_episodes := 2
-}
+} (sequential := true)
 
 /-! ### 2. Mutation Attacks Verified Live by `#model_check` (`#guard_msgs`) -/
 
@@ -284,7 +284,7 @@ error: ❌ Violation: safety_failure (violates: no_forged_200_accepted)
   ordinary_sampling := true,
   deferred_decryption := true,
   max_episodes := 2
-}
+} (sequential := true)
 
 -- Attack A2: Pinning `temperature = 0` (`ordinary_sampling := false`) enables shadow-preview peeking!
 /--
@@ -343,7 +343,7 @@ error: ❌ Violation: safety_failure (violates: no_precommit_peek)
   ordinary_sampling := false,
   deferred_decryption := true,
   max_episodes := 2
-}
+} (sequential := true)
 
 -- Attack A3: Disabling deferred decryption (`deferred_decryption := false`) enables early SATS_0 peek!
 /--
@@ -417,7 +417,7 @@ error: ❌ Violation: safety_failure (violates: no_precommit_peek, sats0_only_af
   ordinary_sampling := true,
   deferred_decryption := false,
   max_episodes := 2
-}
+} (sequential := true)
 
 -- Attack A4: Disabling 2-phase seal (`require_seal_before_beacon := false`) enables frontier grinding!
 /--
@@ -463,11 +463,11 @@ error: ❌ Violation: safety_failure (violates: no_frontier_grinding)
     completed_open = false
     completed_frontier = false
     bond_forfeited = {}
-  State 2 (via ow_seal_inbox_frontier(b=1)):
+  State 2 (via ow_seal_inbox_frontier(b=0)):
     substrate = subOpenWeights
     phase = epSealed
     episode_seq = 0
-    sealed_batch = 1
+    sealed_batch = 0
     beacon_bit = false
     lease_holder = 0
     quorum_committed = false
@@ -482,7 +482,7 @@ error: ❌ Violation: safety_failure (violates: no_frontier_grinding)
     substrate = subOpenWeights
     phase = epBeaconDrawn
     episode_seq = 0
-    sealed_batch = 1
+    sealed_batch = 0
     beacon_bit = true
     lease_holder = 0
     quorum_committed = false
@@ -493,11 +493,11 @@ error: ❌ Violation: safety_failure (violates: no_frontier_grinding)
     completed_open = false
     completed_frontier = false
     bond_forfeited = {}
-  State 4 (via adv_ow_grind_frontier(b'=0)):
+  State 4 (via adv_ow_grind_frontier(b'=1)):
     substrate = subOpenWeights
     phase = epBeaconDrawn
     episode_seq = 0
-    sealed_batch = 0
+    sealed_batch = 1
     beacon_bit = true
     lease_holder = 0
     quorum_committed = false
@@ -521,7 +521,7 @@ error: ❌ Violation: safety_failure (violates: no_frontier_grinding)
   ordinary_sampling := true,
   deferred_decryption := true,
   max_episodes := 2
-}
+} (sequential := true)
 
 -- Attack A5: Compromising >= t rollback notaries (`corrupt_notaries := 2, notary_threshold := 2`)
 -- breaks both forgery resistance and deferred decryption!
@@ -581,7 +581,7 @@ error: ❌ Violation: safety_failure (violates: no_forged_200_accepted)
   ordinary_sampling := true,
   deferred_decryption := true,
   max_episodes := 2
-}
+} (sequential := true)
 
 /-! ### 3. Symbolic SMT Traces (`sat trace` & `unsat trace`) -/
 
