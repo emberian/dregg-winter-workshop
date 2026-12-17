@@ -4,16 +4,27 @@ import Dreggference.Evm.P3NativeOrdinary
 import Dreggference.Evm.P3OrdinaryTape
 
 /-!
-# The ordinary interpreter, instruction by instruction
+# The ordinary interpreter, one run at a time
 
 `P3NativeOrdinary.progLayout` runs the tape of `P3OrdinaryTape.encode`. This file proves what
-one tape instruction does. An instruction is four tape bytes, two big-endian 16-bit register
-numbers; `decode_hi` and `decode_lo` show that `operand` recovers each number (below `2^15`)
-times 32 from the word `MLOAD` reads at the instruction. `step_xor` and `step_mul` state, for
-each of the sixteen slots of the unrolled run body, that `step kind i` writes the `XOR` or the
-`P3Wide.times` product of the two registers the instruction names into register
-`dst + 32 i`, changing no other memory than that register and, for a product, the 96 bytes of
-scratch `times` uses.
+one run of the tape does.
+
+* An instruction is four tape bytes, two big-endian 16-bit register numbers. `decode_hi` and
+  `decode_lo` show that `operand` recovers each number (below `2^15`) times 32 from the word
+  `MLOAD` reads at the instruction; `val_hdr` reads a run header.
+* `step_xor` and `step_mul`: for each of the sixteen slots of the unrolled body,
+  `step kind i` writes the `XOR`, or the `P3Wide.times` product, of the two registers the
+  instruction names into register `dst + 32 i`, and changes no other memory than that register
+  and, for a product, the 96 scratch bytes of `times`.
+* `At` is the state after `j` instructions of a run of `len` operations of one kind that start
+  at register `m0` (`Seg`: each reads registers below its own): registers below `m0 + j` hold
+  the packed words of `den`, `pos` and `dst` point at instruction and register `j`.
+  `rest_loop` (the one-at-a-time loop) and `wide_loop` (sixteen at a time) keep it;
+  `run_spec` composes the header with both loops: `run kind` from `Ready` (`pos` at a header
+  holding `4 len`) ends with all `len` instructions done.
+
+Every statement is at any hidden stack depth and allows any exceptional halt; `HaltOk R` and
+`∀ e, R (.error e)` are the caller's (the fuel `evalStmt` gives a loop is an internal fault).
 -/
 
 namespace Dreggference.Evm.P3OrdinaryRun
@@ -307,6 +318,557 @@ theorem step_mul (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank 
   exact hoare_seq (times_words hR hfn hrank (val_lt _ _) (val_lt _ _) (prun_sound hR _ ea)
     (prun_sound hR _ eb)) (prun_sound hR _ et)
 
-#assert_std_axioms decode_hi decode_lo step_xor step_mul
+
+/-! ## Memory agreement -/
+
+theorem rd_congr {F G : Nat → UInt8} {q n : Nat} (h : ∀ k, q ≤ k → k < q + n → G k = F k) :
+    rd G q n = rd F q n := by
+  unfold rd
+  apply List.map_congr_left
+  intro k hk
+  rw [List.mem_range] at hk
+  exact h _ (by omega) (by omega)
+
+theorem val_congr {F G : Nat → UInt8} {q : Nat} (h : ∀ k, q ≤ k → k < q + 32 → G k = F k) :
+    val G q = val F q := by
+  unfold val; rw [rd_congr h]
+
+theorem upd_apart (F : Nat → UInt8) (i : Nat) (bs : List UInt8) {k : Nat}
+    (h : k < i ∨ i + bs.length ≤ k) : upd F i bs k = F k := by
+  unfold upd; rw [ite_eq_right (by omega)]
+
+theorem val_word (F : Nat → UInt8) (i : Nat) {v : Nat} (hv : v < 2 ^ 256) :
+    val (upd F i (word v)) i = v := val_upd_same F i hv
+
+/-! ## Runs -/
+
+open Dreggference.Evm.P3OrdinaryTape (den inputCount regBase opVal)
+open Dreggference.Evm.P3GateField (F)
+open Dreggference.Evm.P3WideField (rep rep_add product_rep rep_lt)
+open Dsig.Piop CommRingOps
+
+section Runs
+variable (ops : Array (Bool × Nat × Nat)) (inp : Nat → F)
+
+theorem den_at {n : Nat} {k : Bool} {a b : Nat} (hn : inputCount ≤ n)
+    (h : ops[n - inputCount]? = some (k, a, b)) (ha : a < n) (hb : b < n) :
+    den ops inp n = opVal k (den ops inp a) (den ops inp b) := by
+  rw [den, ite_eq_right (by omega), h]
+  simp only
+  rw [ite_eq_left ⟨ha, hb⟩]
+
+/-- Agreement from the tape start on. -/
+def Above (F G : Nat → UInt8) : Prop := ∀ k, 0x30000 ≤ k → G k = F k
+
+/-- The `len` operations from register `m0` on are a run of `kind`, each reading registers below
+its own, and their instructions are written at `P0`. -/
+structure Seg (kind : Bool) (F : Nat → UInt8) (P0 m0 len : Nat) : Prop where
+  base : inputCount ≤ m0
+  hP : 0x30000 ≤ P0
+  ins : ∀ j, j < len → ∃ a b, ops[m0 + j - inputCount]? = some (kind, a, b) ∧ a < m0 + j ∧
+    b < m0 + j ∧ regBase + a < 2 ^ 15 ∧ regBase + b < 2 ^ 15 ∧
+    rd F (P0 + 4 * j) 4 = u16 (regBase + a) ++ u16 (regBase + b)
+
+theorem Seg.above {kind : Bool} {F G : Nat → UInt8} {P0 m0 len : Nat} (h : Seg ops kind F P0 m0 len)
+    (hG : Above F G) : Seg ops kind G P0 m0 len := by
+  refine ⟨h.base, h.hP, fun j hj => ?_⟩
+  obtain ⟨a, b, e, ha, hb, ha', hb', hc⟩ := h.ins j hj
+  refine ⟨a, b, e, ha, hb, ha', hb', ?_⟩
+  rw [rd_congr (fun k hk _ => hG k (by have := h.hP; omega)), hc]
+
+/-- The interpreter after `j` instructions of a run: registers below `m0 + j` hold their values,
+`pos` is at instruction `j`, `dst` at register `m0 + j`, `endRun` at the end of the run. -/
+structure At (kind : Bool) (F : Nat → UInt8) (P0 m0 len j : Nat) : Prop where
+  seg : Seg ops kind F P0 m0 len
+  regs : ∀ r, r < m0 + j → val F (regAt r) = rep (den ops inp r)
+  pos : val F 0x400 = P0 + 4 * j
+  dst : val F 0x420 = regAt (m0 + j)
+  endr : val F 0x440 = P0 + 4 * len
+  hj : j ≤ len
+  top : P0 + 4 * len + 64 < 2 ^ 256
+  room : regAt (m0 + len) ≤ 0x30000
+
+/-- What one instruction does to the registers: register `r` set to `v`, nothing else at or
+above byte 96 changed. -/
+structure Sets (F G : Nat → UInt8) (r v : Nat) : Prop where
+  val : val G (regAt r) = v
+  rest : ∀ k, 96 ≤ k → (k < regAt r ∨ regAt r + 32 ≤ k) → G k = F k
+
+theorem sets_xor (F : Nat → UInt8) (r x : Nat) (hx : x < 2 ^ 256) :
+    Sets F (upd F (regAt r) (word x)) r x :=
+  ⟨val_word F _ hx, fun k _ h => upd_apart F _ _ (by rw [word_length]; omega)⟩
+
+theorem sets_mul (F : Nat → UInt8) (r x y : Nat) (_hr : 96 ≤ regAt r) :
+    Sets F (upd (scratch F x y) (regAt r) (word (productNat x y))) r (productNat x y) :=
+  ⟨val_word _ _ (productNat_lt x y), fun k hk h => by
+    rw [upd_apart _ _ _ (by rw [word_length]; omega), scratch_frame _ _ _ _ hk]⟩
+
+theorem regAt_ge (r : Nat) : 8352 ≤ regAt r := by unfold regAt regBase; omega
+
+/-- The value an instruction of `kind` computes from the words of its two registers. -/
+def kval (kind : Bool) (x y : Nat) : Nat := if kind then productNat x y else x ^^^ y
+
+theorem kval_rep (kind : Bool) (x y : F) : kval kind (rep x) (rep y) = rep (opVal kind x y) := by
+  cases kind
+  · show rep x ^^^ rep y = rep (add x y); rw [rep_add]
+  · show productNat (rep x) (rep y) = rep (mul x y); rw [product_rep]
+
+/-- One instruction, at the memory level: after `Sets` for the next register, `pos` advanced by
+4 and `dst` by 32, the run is one instruction further. -/
+theorem At.next {kind : Bool} {F G : Nat → UInt8} {P0 m0 len j : Nat}
+    (h : At ops inp kind F P0 m0 len j) (hj : j < len) {a b : Nat}
+    (hop : ops[m0 + j - inputCount]? = some (kind, a, b)) (ha : a < m0 + j) (hb : b < m0 + j)
+    (hG : Sets F G (m0 + j) (kval kind (val F (regAt a)) (val F (regAt b)))) :
+    At ops inp kind
+      (upd (upd G 0x400 (word ((val G 0x400 + 4) % 2 ^ 256))) 0x420
+        (word ((val (upd G 0x400 (word ((val G 0x400 + 4) % 2 ^ 256))) 0x420 + 32) % 2 ^ 256)))
+      P0 m0 len (j + 1) := by
+  have room := h.room
+  have rge := regAt_ge (m0 + j)
+  have rlt : regAt (m0 + j) + 32 ≤ 0x30000 := by
+    have : regAt (m0 + j) + 32 ≤ regAt (m0 + len) := by unfold regAt regBase; omega
+    omega
+  -- `G` agrees with `F` on the slots and the tape
+  have g400 : val G 0x400 = val F 0x400 := val_congr fun k h1 h2 => hG.rest k (by omega) (by omega)
+  have g420 : val G 0x420 = val F 0x420 := val_congr fun k h1 h2 => hG.rest k (by omega) (by omega)
+  have g440 : val G 0x440 = val F 0x440 := val_congr fun k h1 h2 => hG.rest k (by omega) (by omega)
+  have hpos : (val G 0x400 + 4) % 2 ^ 256 = P0 + 4 * (j + 1) := by
+    rw [g400, h.pos, Nat.mod_eq_of_lt (by have := h.top; omega)]; omega
+  rw [hpos]
+  have v420 : val (upd G 0x400 (word (P0 + 4 * (j + 1)))) 0x420 = regAt (m0 + j) := by
+    rw [val_upd_apart _ _ (word_length _) (by omega), g420, h.dst]
+  rw [v420, show (regAt (m0 + j) + 32) % 2 ^ 256 = regAt (m0 + (j + 1)) by
+    rw [Nat.mod_eq_of_lt (by omega)]; unfold regAt regBase; omega]
+  have up (H : Nat → UInt8) (a1 : Nat) (v : Nat) (k : Nat) (hk : k < a1 ∨ a1 + 32 ≤ k) :
+      upd H a1 (word v) k = H k := upd_apart H a1 (word v) (by rw [word_length]; exact hk)
+  refine ⟨h.seg.above ops ?_, ?_, ?_, ?_, ?_, by omega, h.top, h.room⟩
+  · intro k hk
+    rw [up _ _ _ k (by omega), up _ _ _ k (by omega), hG.rest k (by omega) (by omega)]
+  · intro r hr
+    rw [val_upd_apart _ _ (word_length _) (by unfold regAt regBase; omega),
+      val_upd_apart _ _ (word_length _) (by unfold regAt regBase; omega)]
+    by_cases e : r = m0 + j
+    · subst e
+      rw [hG.val, h.regs a ha, h.regs b hb, kval_rep,
+        den_at ops inp (by have := h.seg.base; omega) hop ha hb]
+    · rw [val_congr fun k h1 h2 => hG.rest k (by unfold regAt regBase at *; omega)
+          (by unfold regAt regBase at *; omega), h.regs r (by omega)]
+  · rw [val_upd_apart _ _ (word_length _) (by omega), val_word _ _ (by omega)]
+  · exact val_word _ _ (by unfold regAt regBase at *; omega)
+  · rw [val_upd_apart _ _ (word_length _) (by omega), val_upd_apart _ _ (word_length _) (by omega),
+      g440, h.endr]
+
+end Runs
+
+/-! ## The parts of a run -/
+
+/-- Statement `n` of a `seq` spine (the last one for `n` past the end). -/
+def part : Nat → EvmStmt → EvmStmt
+  | 0, .seq a _ => a
+  | n + 1, .seq _ r => part n r
+  | _, s => s
+
+def cnd : EvmStmt → EvmStmt
+  | .whileNz c _ => c
+  | s => s
+
+def bdy : EvmStmt → EvmStmt
+  | .whileNz _ b => b
+  | s => s
+
+theorem run_eq (kind : Bool) : P3NativeOrdinary.run kind =
+    .seq (part 0 (P3NativeOrdinary.run kind)) (.seq (part 1 (P3NativeOrdinary.run kind))
+      (.seq (part 2 (P3NativeOrdinary.run kind))
+        (.seq (.whileNz (cnd (part 3 (P3NativeOrdinary.run kind))) (bdy (part 3 (P3NativeOrdinary.run kind))))
+          (.whileNz (cnd (part 4 (P3NativeOrdinary.run kind))) (bdy (part 4 (P3NativeOrdinary.run kind))))))) :=
+  rfl
+
+set_option maxRecDepth 100000 in
+theorem rest_cond_run (cd : Bytes) (kind : Bool) (F : Nat → UInt8) (st : List Nat) :
+    prun cd (cnd (part 4 (P3NativeOrdinary.run kind))) (F, st) =
+      some (F, (if val F 0x400 < val F 0x440 then 1 else 0) :: st) := by
+  cases kind <;> rfl
+
+theorem rest_body_eq (kind : Bool) : bdy (part 4 (P3NativeOrdinary.run kind)) =
+    .seq (P3NativeOrdinary.step kind 0) (.seq (P3NativeOrdinary.inc P3NativeOrdinary.pos 4)
+      (P3NativeOrdinary.inc P3NativeOrdinary.dst 32)) := by
+  cases kind <;> rfl
+
+set_option maxRecDepth 100000 in
+theorem incs_run (cd : Bytes) (G : Nat → UInt8) (st : List Nat) :
+    prun cd (.seq (P3NativeOrdinary.inc P3NativeOrdinary.pos 4) (P3NativeOrdinary.inc P3NativeOrdinary.dst 32))
+      (G, st) =
+    some (upd (upd G 0x400 (word ((val G 0x400 + 4) % 2 ^ 256))) 0x420
+        (word ((val (upd G 0x400 (word ((val G 0x400 + 4) % 2 ^ 256))) 0x420 + 32) % 2 ^ 256)), st) := by
+  rfl
+
+theorem hoare_ex {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
+    {R : Except Fault Frame.Exit → Prop} {α : Type} {P : α → Frame.State → Prop}
+    {Q : Frame.State → Prop} {s : EvmStmt} (h : ∀ x, EvmHoare fns ctx rank hidden (P x) Q R s) :
+    EvmHoare fns ctx rank hidden (fun t => ∃ x, P x t) Q R s := fun t ⟨x, hx⟩ => h x t hx
+
+/-- A condition that pushes `c`: `Branch` holds when the facts for each outcome hold. -/
+theorem branch_of_line {w : World} {F : Nat → UInt8} {c : Nat} {Ib Q : Frame.State → Prop}
+    (hb : c ≠ 0 → ∀ t, Line w F [] t → Ib t) (hq : c = 0 → ∀ t, Line w F [] t → Q t)
+    {s : Frame.State} (hs : Line w F [c] s) : Branch Ib Q s := by
+  obtain ⟨x, rest, hl, hx, hr⟩ := map_cons1 hs.2.2
+  refine ⟨x, rest, hl, fun t k e => ⟨fun hc => hb ?_ t ?_, fun hc => hq ?_ t ?_⟩⟩
+  · intro h0; apply hc; apply U256.toNat_inj; rw [hx, h0]; rfl
+  · exact ⟨k.1.trans hs.1, k.2.trans hs.2.1, by rw [e, hr]⟩
+  · rw [← hx, hc]; rfl
+  · exact ⟨k.1.trans hs.1, k.2.trans hs.2.1, by rw [e, hr]⟩
+
+section Loops
+variable (ops : Array (Bool × Nat × Nat)) (inp : Nat → F)
+variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
+  {R : Except Fault Frame.Exit → Prop} {w : World}
+
+/-- One instruction of a run with its `pos` and `dst` increments, as a Hoare triple. -/
+theorem one_instr (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank : 0 < rank)
+    {kind : Bool} {F : Nat → UInt8} {P0 m0 len j : Nat} (h : At ops inp kind F P0 m0 len j)
+    (hj : j < len) :
+    EvmHoare fns ctx rank hidden (Line w F [])
+      (fun s => ∃ G, Line w G [] s ∧ At ops inp kind G P0 m0 len (j + 1)) R
+      (.seq (P3NativeOrdinary.step kind 0) (.seq (P3NativeOrdinary.inc P3NativeOrdinary.pos 4)
+        (P3NativeOrdinary.inc P3NativeOrdinary.dst 32))) := by
+  obtain ⟨a, b, hop, ha, hb, ha', hb', hc⟩ := h.seg.ins j hj
+  have slot : Slot F 0 a b :=
+    ⟨by rw [h.pos]; have := h.top; omega, by rw [h.pos, Nat.mul_zero, Nat.add_zero]; exact hc, ha', hb'⟩
+  have hd : addr (val F 0x420) (32 * 0) = regAt (m0 + j) := by rw [h.dst]; rfl
+  have rge := regAt_ge (m0 + j)
+  cases kind
+  · have st := step_xor (fns := fns) (ctx := ctx) (rank := rank) (hidden := hidden) (w := w) hR
+      (i := 0) (by decide) slot []
+    rw [hd] at st
+    refine hoare_seq st ?_
+    have e := incs_run ctx.calldata (upd F (regAt (m0 + j)) (word (val F (regAt a) ^^^ val F (regAt b)))) []
+    refine Tactics.hoare_weaken (fun _ h => h) (fun t ht => ⟨_, ht, ?_⟩) (fun _ h => h) (prun_sound hR _ e)
+    exact h.next ops inp hj hop ha hb (sets_xor F _ _ (Nat.xor_lt_two_pow (val_lt _ _) (val_lt _ _)))
+  · have st := step_mul (fns := fns) (ctx := ctx) (rank := rank) (hidden := hidden) (w := w) hR hfn
+      hrank (i := 0) (by decide) slot []
+    rw [hd] at st
+    refine hoare_seq st ?_
+    have e := incs_run ctx.calldata (upd (scratch F (val F (regAt a)) (val F (regAt b))) (regAt (m0 + j))
+      (word (productNat (val F (regAt a)) (val F (regAt b))))) []
+    refine Tactics.hoare_weaken (fun _ h => h) (fun t ht => ⟨_, ht, ?_⟩) (fun _ h => h) (prun_sound hR _ e)
+    exact h.next ops inp hj hop ha hb (sets_mul F _ _ _ (by omega))
+
+/-- **The remainder loop of a run** finishes the run: from any number `j` of instructions done,
+`whileDo (pos < endRun) (step 0; pos += 4; dst += 32)` ends with all `len` done. -/
+theorem rest_loop (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
+    (hrank : 0 < rank) (kind : Bool) (P0 m0 len : Nat) :
+    EvmHoare fns ctx rank hidden (fun s => ∃ F j, Line w F [] s ∧ At ops inp kind F P0 m0 len j)
+      (fun s => ∃ F, Line w F [] s ∧ At ops inp kind F P0 m0 len len) R
+      (.whileNz (cnd (part 4 (P3NativeOrdinary.run kind))) (bdy (part 4 (P3NativeOrdinary.run kind)))) := by
+  refine hoare_while hR hE (Ib := fun s => ∃ F j, Line w F [] s ∧ At ops inp kind F P0 m0 len j ∧ j < len)
+    (fun s t ⟨F, j, hs, ha⟩ k e => ⟨F, j, line_stable w F [] s t hs k e, ha⟩) ?_ ?_
+  · refine hoare_ex fun F => hoare_ex fun j => ?_
+    intro s ⟨hs, ha⟩
+    have spec := prun_sound (fns := fns) (rank := rank) (hidden := hidden) (w := w) hR _
+      (rest_cond_run ctx.calldata kind F []) s hs
+    revert spec
+    cases evalStmt fns ctx rank (cnd (part 4 (P3NativeOrdinary.run kind))) hidden s with
+    | halt out => exact id
+    | cont s' =>
+      intro spec
+      refine branch_of_line (fun hc t ht => ⟨F, j, ht, ha, ?_⟩) (fun hc t ht => ⟨F, ht, ?_⟩) spec
+      · rw [ha.pos, ha.endr] at hc
+        by_cases h' : P0 + 4 * j < P0 + 4 * len
+        · omega
+        · rw [ite_eq_right h'] at hc; exact absurd rfl hc
+      · rw [ha.pos, ha.endr] at hc
+        have hj : len ≤ j := by
+          by_cases h' : P0 + 4 * j < P0 + 4 * len
+          · rw [ite_eq_left h'] at hc; exact absurd hc (by decide)
+          · omega
+        have := ha.hj
+        obtain rfl : j = len := by omega
+        exact ha
+  · rw [rest_body_eq]
+    refine hoare_ex fun F => hoare_ex fun j => ?_
+    intro s ⟨hs, ha, hj⟩
+    exact Tactics.hoare_weaken (fun _ h => h) (fun t ⟨G, ht, hg⟩ => ⟨G, j + 1, ht, hg⟩) (fun _ h => h)
+      (one_instr ops inp hR hfn hrank ha hj) s hs
+
+/-- Inside the sixteen-wide body: `j` instructions done before it, `i` of its slots done. -/
+structure Mid (kind : Bool) (F : Nat → UInt8) (P0 m0 len j i : Nat) : Prop where
+  seg : Seg ops kind F P0 m0 len
+  regs : ∀ r, r < m0 + j + i → val F (regAt r) = rep (den ops inp r)
+  pos : val F 0x400 = P0 + 4 * j
+  dst : val F 0x420 = regAt (m0 + j)
+  endr : val F 0x440 = P0 + 4 * len
+  hji : j + 16 ≤ len
+  hi : i ≤ 16
+  top : P0 + 4 * len + 64 < 2 ^ 256
+  room : regAt (m0 + len) ≤ 0x30000
+
+theorem Mid.step {kind : Bool} {F G : Nat → UInt8} {P0 m0 len j i : Nat}
+    (h : Mid ops inp kind F P0 m0 len j i) (hi : i < 16) {a b : Nat}
+    (hop : ops[m0 + j + i - inputCount]? = some (kind, a, b)) (ha : a < m0 + j + i)
+    (hb : b < m0 + j + i)
+    (hG : Sets F G (m0 + j + i) (kval kind (val F (regAt a)) (val F (regAt b)))) :
+    Mid ops inp kind G P0 m0 len j (i + 1) := by
+  have room := h.room
+  have rge := regAt_ge (m0 + j + i)
+  have rlt : regAt (m0 + j + i) + 32 ≤ 0x30000 := by
+    have : regAt (m0 + j + i) + 32 ≤ regAt (m0 + len) := by
+      have := h.hji; unfold regAt regBase; omega
+    omega
+  have sl (q : Nat) (hq0 : 96 ≤ q) (hq : q + 32 ≤ 8352) : val G q = val F q :=
+    val_congr fun k h1 h2 => hG.rest k (by omega) (by omega)
+  refine ⟨h.seg.above ops fun k hk => hG.rest k (by omega) (by omega), ?_,
+    by rw [sl _ (by decide) (by decide), h.pos], by rw [sl _ (by decide) (by decide), h.dst],
+    by rw [sl _ (by decide) (by decide), h.endr], h.hji, by omega, h.top, h.room⟩
+  intro r hr
+  by_cases e : r = m0 + j + i
+  · subst e
+    rw [hG.val, h.regs a ha, h.regs b hb, kval_rep,
+      den_at ops inp (by have := h.seg.base; omega) hop ha hb]
+  · rw [val_congr fun k h1 h2 => hG.rest k (by unfold regAt regBase at *; omega)
+        (by unfold regAt regBase at *; omega), h.regs r (by omega)]
+
+theorem dst_addr {F : Nat → UInt8} {D i : Nat} (hD : val F 0x420 = regAt D) (hr : regAt (D + i) < 2 ^ 256) :
+    addr (val F 0x420) (32 * i) = regAt (D + i) := by
+  rw [hD]; unfold addr
+  split
+  · rename_i h; have : i = 0 := by omega
+    subst this; rfl
+  · rw [Nat.mod_eq_of_lt (by unfold regAt regBase at *; omega)]; unfold regAt regBase; omega
+
+/-- Slot `i` of the sixteen-wide body as a Hoare triple. -/
+theorem slot_hoare (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank : 0 < rank)
+    (kind : Bool) (P0 m0 len j i : Nat) (hi : i < 16) :
+    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Mid ops inp kind F P0 m0 len j i)
+      (fun s => ∃ G, Line w G [] s ∧ Mid ops inp kind G P0 m0 len j (i + 1)) R
+      (P3NativeOrdinary.step kind i) := by
+  refine hoare_ex fun F => ?_
+  intro s ⟨hs, h⟩
+  have hji := h.hji
+  obtain ⟨a, b, hop, ha, hb, ha', hb', hc⟩ := h.seg.ins (j + i) (by omega)
+  have slot : Slot F i a b :=
+    ⟨by rw [h.pos]; have := h.top; omega,
+     by rw [h.pos, show P0 + 4 * j + 4 * i = P0 + 4 * (j + i) by omega]; exact hc, ha', hb'⟩
+  have hd : addr (val F 0x420) (32 * i) = regAt (m0 + j + i) :=
+    dst_addr h.dst (by have := h.room; unfold regAt regBase at *; omega)
+  have rge := regAt_ge (m0 + j + i)
+  have hop' : ops[m0 + j + i - inputCount]? = some (kind, a, b) := by rw [Nat.add_assoc]; exact hop
+  cases kind
+  · have st := step_xor (fns := fns) (ctx := ctx) (rank := rank) (hidden := hidden) (w := w) hR hi slot []
+    rw [hd] at st
+    exact Tactics.hoare_weaken (fun _ h => h) (fun t ht => ⟨_, ht, h.step ops inp hi hop'
+      (by omega) (by omega) (sets_xor F _ _ (Nat.xor_lt_two_pow (val_lt _ _) (val_lt _ _)))⟩)
+      (fun _ h => h) st s hs
+  · have st := step_mul (fns := fns) (ctx := ctx) (rank := rank) (hidden := hidden) (w := w) hR hfn
+      hrank hi slot []
+    rw [hd] at st
+    exact Tactics.hoare_weaken (fun _ h => h) (fun t ht => ⟨_, ht, h.step ops inp hi hop'
+      (by omega) (by omega) (sets_mul F _ _ _ (by omega))⟩) (fun _ h => h) st s hs
+
+theorem chain (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank : 0 < rank)
+    (kind : Bool) (P0 m0 len j : Nat) : ∀ n i, i + n = 16 → 0 < n →
+    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Mid ops inp kind F P0 m0 len j i)
+      (fun s => ∃ G, Line w G [] s ∧ Mid ops inp kind G P0 m0 len j 16) R
+      (EvmDsl.seqList ((List.range' i n).map (P3NativeOrdinary.step kind)))
+  | 0, _, _, h => absurd h (by decide)
+  | 1, i, h, _ => by
+    obtain rfl : i = 15 := by omega
+    exact slot_hoare ops inp hR hfn hrank kind P0 m0 len j 15 (by decide)
+  | n + 2, i, h, _ =>
+    hoare_seq (slot_hoare ops inp hR hfn hrank kind P0 m0 len j i (by omega))
+      (chain hR hfn hrank kind P0 m0 len j (n + 1) (i + 1) (by omega) (by omega))
+
+set_option maxRecDepth 100000 in
+theorem wide_cond_run (cd : Bytes) (kind : Bool) (F : Nat → UInt8) (st : List Nat) :
+    prun cd (cnd (part 3 (P3NativeOrdinary.run kind))) (F, st) =
+      some (F, (if (if val F 0x440 < (val F 0x400 + 64) % 2 ^ 256 then 1 else 0) = 0 then 1 else 0) :: st) := by
+  cases kind <;> rfl
+
+theorem wide_body_eq (kind : Bool) : bdy (part 3 (P3NativeOrdinary.run kind)) =
+    .seq (EvmDsl.seqList ((List.range' 0 16).map (P3NativeOrdinary.step kind)))
+      (.seq (P3NativeOrdinary.inc P3NativeOrdinary.pos 64) (P3NativeOrdinary.inc P3NativeOrdinary.dst 512)) := by
+  cases kind <;> rfl
+
+set_option maxRecDepth 100000 in
+theorem wide_incs_run (cd : Bytes) (G : Nat → UInt8) (st : List Nat) :
+    prun cd (.seq (P3NativeOrdinary.inc P3NativeOrdinary.pos 64) (P3NativeOrdinary.inc P3NativeOrdinary.dst 512))
+      (G, st) =
+    some (upd (upd G 0x400 (word ((val G 0x400 + 64) % 2 ^ 256))) 0x420
+        (word ((val (upd G 0x400 (word ((val G 0x400 + 64) % 2 ^ 256))) 0x420 + 512) % 2 ^ 256)), st) := by
+  rfl
+
+theorem Mid.of_at {kind : Bool} {F : Nat → UInt8} {P0 m0 len j : Nat} (h : At ops inp kind F P0 m0 len j)
+    (hj : j + 16 ≤ len) : Mid ops inp kind F P0 m0 len j 0 :=
+  ⟨h.seg, fun r hr => h.regs r (by omega), h.pos, h.dst, h.endr, hj, by decide, h.top, h.room⟩
+
+theorem Mid.close {kind : Bool} {F : Nat → UInt8} {P0 m0 len j : Nat} (h : Mid ops inp kind F P0 m0 len j 16) :
+    At ops inp kind
+      (upd (upd F 0x400 (word ((val F 0x400 + 64) % 2 ^ 256))) 0x420
+        (word ((val (upd F 0x400 (word ((val F 0x400 + 64) % 2 ^ 256))) 0x420 + 512) % 2 ^ 256)))
+      P0 m0 len (j + 16) := by
+  have room := h.room
+  have hji := h.hji
+  have top := h.top
+  have hpos : (val F 0x400 + 64) % 2 ^ 256 = P0 + 4 * (j + 16) := by
+    rw [h.pos, Nat.mod_eq_of_lt (by omega)]; omega
+  rw [hpos]
+  have v420 : val (upd F 0x400 (word (P0 + 4 * (j + 16)))) 0x420 = regAt (m0 + j) := by
+    rw [val_upd_apart _ _ (word_length _) (by omega), h.dst]
+  rw [v420, show (regAt (m0 + j) + 512) % 2 ^ 256 = regAt (m0 + (j + 16)) by
+    rw [Nat.mod_eq_of_lt (by unfold regAt regBase at *; omega)]; unfold regAt regBase; omega]
+  have up (H : Nat → UInt8) (a1 : Nat) (v : Nat) (k : Nat) (hk : k < a1 ∨ a1 + 32 ≤ k) :
+      upd H a1 (word v) k = H k := upd_apart H a1 (word v) (by rw [word_length]; exact hk)
+  refine ⟨h.seg.above ops ?_, ?_, ?_, ?_, ?_, by omega, h.top, h.room⟩
+  · intro k hk; rw [up _ _ _ k (by omega), up _ _ _ k (by omega)]
+  · intro r hr
+    have := regAt_ge r
+    rw [val_upd_apart _ _ (word_length _) (by omega), val_upd_apart _ _ (word_length _) (by omega),
+      h.regs r (by omega)]
+  · rw [val_upd_apart _ _ (word_length _) (by omega), val_word _ _ (by omega)]
+  · exact val_word _ _ (by unfold regAt regBase at *; omega)
+  · rw [val_upd_apart _ _ (word_length _) (by omega), val_upd_apart _ _ (word_length _) (by omega),
+      h.endr]
+
+/-- **The sixteen-wide loop of a run**: from `j` instructions done it ends with fewer than
+sixteen left. -/
+theorem wide_loop (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
+    (hrank : 0 < rank) (kind : Bool) (P0 m0 len : Nat) :
+    EvmHoare fns ctx rank hidden (fun s => ∃ F j, Line w F [] s ∧ At ops inp kind F P0 m0 len j)
+      (fun s => ∃ F j, Line w F [] s ∧ At ops inp kind F P0 m0 len j) R
+      (.whileNz (cnd (part 3 (P3NativeOrdinary.run kind))) (bdy (part 3 (P3NativeOrdinary.run kind)))) := by
+  refine hoare_while hR hE
+    (Ib := fun s => ∃ F j, Line w F [] s ∧ At ops inp kind F P0 m0 len j ∧ j + 16 ≤ len)
+    (fun s t ⟨F, j, hs, ha⟩ k e => ⟨F, j, line_stable w F [] s t hs k e, ha⟩) ?_ ?_
+  · refine hoare_ex fun F => hoare_ex fun j => ?_
+    intro s ⟨hs, ha⟩
+    have spec := prun_sound (fns := fns) (rank := rank) (hidden := hidden) (w := w) hR _
+      (wide_cond_run ctx.calldata kind F []) s hs
+    revert spec
+    cases evalStmt fns ctx rank (cnd (part 3 (P3NativeOrdinary.run kind))) hidden s with
+    | halt out => exact id
+    | cont s' =>
+      intro spec
+      refine branch_of_line (fun hc t ht => ⟨F, j, ht, ha, ?_⟩) (fun _ t ht => ⟨F, j, ht, ha⟩) spec
+      rw [ha.pos, ha.endr] at hc
+      have top := ha.top
+      have hj := ha.hj
+      rw [Nat.mod_eq_of_lt (by omega)] at hc
+      by_cases h' : P0 + 4 * len < P0 + 4 * j + 64
+      · rw [ite_eq_left h', ite_eq_right (by decide)] at hc; exact absurd rfl hc
+      · omega
+  · rw [wide_body_eq]
+    refine hoare_ex fun F => hoare_ex fun j => ?_
+    intro s ⟨hs, ha, hj⟩
+    refine (hoare_seq (M := fun s => ∃ G, Line w G [] s ∧ Mid ops inp kind G P0 m0 len j 16) ?_ ?_) s hs
+    · exact Tactics.hoare_weaken (fun t ht => ⟨F, ht, Mid.of_at ops inp ha hj⟩) (fun _ h => h)
+        (fun _ h => h) (chain ops inp hR hfn hrank kind P0 m0 len j 16 0 rfl (by decide))
+    · refine hoare_ex fun G => ?_
+      intro t ⟨ht, hm⟩
+      exact Tactics.hoare_weaken (fun _ h => h) (fun u hu => ⟨_, j + 16, hu, hm.close ops inp⟩)
+        (fun _ h => h) (prun_sound hR _ (wide_incs_run ctx.calldata G [])) t ht
+
+set_option maxRecDepth 100000 in
+theorem head_run (cd : Bytes) (kind : Bool) (F : Nat → UInt8) (st : List Nat) :
+    prun cd (part 0 (P3NativeOrdinary.run kind)) (F, st) =
+      some (upd F 0x440 (word (val F (val F 0x400) >>> 240)), st) := by
+  cases kind <;> rfl
+
+set_option maxRecDepth 100000 in
+theorem head1_run (cd : Bytes) (kind : Bool) (F : Nat → UInt8) (st : List Nat) :
+    prun cd (part 1 (P3NativeOrdinary.run kind)) (F, st) =
+      some (upd F 0x400 (word ((val F 0x400 + 2) % 2 ^ 256)), st) := by
+  cases kind <;> rfl
+
+set_option maxRecDepth 100000 in
+theorem head2_run (cd : Bytes) (kind : Bool) (F : Nat → UInt8) (st : List Nat) :
+    prun cd (part 2 (P3NativeOrdinary.run kind)) (F, st) =
+      some (upd F 0x440 (word ((val F 0x440 + val F 0x400) % 2 ^ 256)), st) := by
+  cases kind <;> rfl
+
+/-- The run header: two big-endian bytes read as `MLOAD >> 240`. -/
+theorem val_hdr {F : Nat → UInt8} {p L : Nat} (h : rd F p 2 = u16 L) (hL : L < 2 ^ 16) :
+    val F p >>> 240 = L := by
+  have hr := Bytes.toNat_lt (rd F (p + 2) 30)
+  rw [rd_length] at hr
+  rw [val, show (32 : Nat) = 2 + 30 from rfl, rd_split, toNat_append, h, rd_length,
+    Nat.shiftRight_eq_div_pow]
+  have hu : Bytes.toNat (u16 L) = L := by
+    simp only [u16, toNat_cons', List.length_cons, List.length_nil, UInt8.toNat_ofNat']
+    simp [Bytes.toNat, Bytes.toNat.go]; omega
+  rw [hu, show (2 : Nat) ^ 240 = 256 ^ 30 by decide, Nat.mul_comm, Nat.mul_add_div (by decide),
+    Nat.div_eq_of_lt hr, Nat.add_zero]
+
+/-- What a run needs before its header: `pos` at the header, `dst` at register `m0`, the header
+the run length in bytes, the instructions after it, the registers below `m0`. -/
+structure Ready (kind : Bool) (F : Nat → UInt8) (P m0 len : Nat) : Prop where
+  pos : val F 0x400 = P
+  dst : val F 0x420 = regAt m0
+  hdr : rd F P 2 = u16 (4 * len)
+  hlen : 4 * len < 2 ^ 16
+  seg : Seg ops kind F (P + 2) m0 len
+  regs : ∀ r, r < m0 → val F (regAt r) = rep (den ops inp r)
+  top : P + 2 + 4 * len + 64 < 2 ^ 256
+  room : regAt (m0 + len) ≤ 0x30000
+
+/-- **One run**: `P3NativeOrdinary.run kind` executes the `len` instructions after its header,
+leaving registers below `m0 + len` holding their values and `pos` after the run. -/
+theorem run_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
+    (hrank : 0 < rank) (kind : Bool) (P m0 len : Nat) :
+    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Ready ops inp kind F P m0 len)
+      (fun s => ∃ F, Line w F [] s ∧ At ops inp kind F (P + 2) m0 len len) R
+      (P3NativeOrdinary.run kind) := by
+  rw [run_eq]
+  refine hoare_ex fun F => ?_
+  intro s ⟨hs, h⟩
+  have hseg := h.seg
+  have top := h.top
+  have room := h.room
+  have rge := regAt_ge 0
+  have hL := val_hdr h.hdr h.hlen
+  -- after the header
+  let F1 := upd F 0x440 (word (val F (val F 0x400) >>> 240))
+  let F2 := upd F1 0x400 (word ((val F1 0x400 + 2) % 2 ^ 256))
+  let F3 := upd F2 0x440 (word ((val F2 0x440 + val F2 0x400) % 2 ^ 256))
+  have e1 : val F1 0x400 = P := by
+    show val (upd F 0x440 _) 0x400 = P; rw [val_upd_apart _ _ (word_length _) (by omega), h.pos]
+  have e2 : val F2 0x400 = P + 2 := by
+    show val (upd F1 0x400 _) 0x400 = P + 2
+    rw [val_word _ _ (Nat.mod_lt _ (by decide)), e1, Nat.mod_eq_of_lt (by omega)]
+  have e2' : val F2 0x440 = 4 * len := by
+    show val (upd F1 0x400 _) 0x440 = _
+    rw [val_upd_apart _ _ (word_length _) (by omega)]
+    show val (upd F 0x440 _) 0x440 = _
+    rw [h.pos, hL, val_word _ _ (by omega)]
+  have at0 : At ops inp kind F3 (P + 2) m0 len 0 := by
+    have up (H : Nat → UInt8) (a1 : Nat) (v : Nat) (k : Nat) (hk : k < a1 ∨ a1 + 32 ≤ k) :
+        upd H a1 (word v) k = H k := upd_apart H a1 (word v) (by rw [word_length]; exact hk)
+    refine ⟨hseg.above ops fun k hk => ?_, fun r hr => ?_, ?_, ?_, ?_, by omega, top, by omega⟩
+    · show upd F2 0x440 _ k = F k
+      rw [up _ _ _ k (by omega)]; show upd F1 0x400 _ k = F k
+      rw [up _ _ _ k (by omega)]; show upd F 0x440 _ k = F k
+      rw [up _ _ _ k (by omega)]
+    · have := regAt_ge r
+      show val (upd F2 0x440 _) _ = _
+      rw [val_upd_apart _ _ (word_length _) (by omega)]; show val (upd F1 0x400 _) _ = _
+      rw [val_upd_apart _ _ (word_length _) (by omega)]; show val (upd F 0x440 _) _ = _
+      rw [val_upd_apart _ _ (word_length _) (by omega), h.regs r (by omega)]
+    · show val (upd F2 0x440 _) 0x400 = _
+      rw [val_upd_apart _ _ (word_length _) (by omega), e2]
+    · show val (upd F2 0x440 _) 0x420 = _
+      rw [val_upd_apart _ _ (word_length _) (by omega)]; show val (upd F1 0x400 _) 0x420 = _
+      rw [val_upd_apart _ _ (word_length _) (by omega)]; show val (upd F 0x440 _) 0x420 = _
+      rw [val_upd_apart _ _ (word_length _) (by omega), h.dst, Nat.add_zero]
+    · show val (upd F2 0x440 _) 0x440 = _
+      rw [e2', e2, val_word _ _ (Nat.mod_lt _ (by decide)), Nat.mod_eq_of_lt (by omega)]
+      omega
+  refine (hoare_seq (prun_sound hR _ (head_run ctx.calldata kind F []))
+    (hoare_seq (prun_sound hR _ (head1_run ctx.calldata kind F1 []))
+      (hoare_seq (prun_sound hR _ (head2_run ctx.calldata kind F2 [])) ?_))) s hs
+  refine hoare_seq (Tactics.hoare_weaken (fun t ht => ⟨F3, 0, ht, at0⟩) (fun _ h => h) (fun _ h => h)
+    (wide_loop ops inp hR hE hfn hrank kind (P + 2) m0 len)) ?_
+  exact rest_loop ops inp hR hE hfn hrank kind (P + 2) m0 len
+
+end Loops
+
+#assert_std_axioms decode_hi decode_lo step_xor step_mul rest_loop wide_loop run_spec
 
 end Dreggference.Evm.P3OrdinaryRun
