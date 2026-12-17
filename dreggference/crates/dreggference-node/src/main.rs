@@ -55,20 +55,18 @@ use dreggference_node::verified_receipt::{
     sketch_verify_direct, ReceiptExpectation, VerifiedReceipt,
 };
 use dreggference_node::worker_ed448::{WorkerQueryAuth, DEFAULT_SIGNER_CACHE_CAPACITY};
-use dreggference_sdk::ed448_slash::{
-    ix_finalize_node_id, ix_register_operator_node_id, ix_step_ed448, node_id_pda,
-    plan_node_id_registration, pop_job_pda, register_node_id_args, NodeIdRegistrationStep,
-};
+use dreggference_node::operator_enrolment::{register_identity, EnrolmentReport};
+use dreggference_sdk::ed448_slash::{node_id_pda, register_node_id_args};
 use dreggference_sdk::pay_channel::{
     ix_close_vault, ix_open_pay_channel, ix_open_vault, pay_channel_pda, user_vault_pda,
 };
 use dreggference_sdk::pq_tab::{ix_finalize_tab_expiry, ix_initiate_tab_expiry, tab_token, TabToken};
 use dreggference_sdk::{
-    dregg_mint_address, ix_bond_operator, ix_close_operator, ix_compute_unit_limit, ix_init_config,
+    dregg_mint_address, ix_bond_operator, ix_close_operator, ix_init_config,
     ix_register_model, ix_register_stream_model, ix_request_unbond, ix_withdraw_unbond,
     token_2022_program_address,
 };
-use dreggference_wire::ed448_slash::{Ed448Job, OperatorNodeIdentity, NODE_ID_DISC};
+use dreggference_wire::ed448_slash::{OperatorNodeIdentity, NODE_ID_DISC};
 use dreggference_node::settlement::settle_pay_channel_ixs;
 use dreggference_wire::pay_channel::{
     channel_payer, channel_verifier, release_commitment, ChannelTerms, OpenVaultArgs, PayChannel,
@@ -126,6 +124,11 @@ ON-CHAIN ADMIN, PREFLIGHT, USERVAULT/PAYCHANNEL & DRGTAB01 ESCROWS:
                          prove possession of it (--keypair KP [--ed448-key FILE --x448-pk HEX --ed448-pq-root HEX];
                          omitting --ed448-key derives Ed448 + X448 + pq_root + ML-DSA-44 deterministically from --keypair;
                          resumes an interrupted registration from the chain; an all-zero pq_root is refused)
+  enrol                  From nothing to listed in the registry: register the model if absent, bond $DREGG,
+                         register and prove the node identity, publish the endpoint record (DRGOPEP1)
+                         (--keypair KP --offer-url https://… --session-url wss://… [--session-url …]
+                         [--bond ATOMS] [--dregg-account ATA] [--model-id N] [register-node-id key flags]
+                         [register-model flags, used only when the model record is absent]; resumable)
   open-vault             Open a dynamic UserVault PDA (DRGUVLT1) in SOL or Token-2022 $DREGG/SPL
                          (--keypair KP --deposit ATOMS [--mint MINT [--owner-token ATA] --decimals D] [--nonce HEX64])
   open-channel           Open a PayChannel PDA (DRGPCHN1) backed by Merkle PayWord ticks against a UserVault
@@ -379,6 +382,7 @@ fn run() -> Result<(), String> {
         "withdraw-unbond" => cmd_withdraw_unbond(&mut rpc, program_id, &mut p),
         "close-operator" => cmd_close_operator(&mut rpc, program_id, &mut p),
         "register-node-id" => cmd_register_node_id(&mut rpc, program_id, &mut p),
+        "enrol" => cmd_enrol(&mut rpc, program_id, &mut p),
         "open-vault" => cmd_open_vault(&mut rpc, program_id, &mut p),
         "open-channel" => cmd_open_channel(&mut rpc, program_id, &mut p),
         "settle-channel" => cmd_settle_channel(&mut rpc, program_id, &mut p),
@@ -1510,12 +1514,6 @@ fn escrow_token(rpc: &RpcChainClient, escrow: &TabEscrow) -> Result<Option<TabTo
     Ok(tab_token(escrow, &owner))
 }
 
-/// Most `STEP_ED448_FRAUD_SLASH` cranks one proof-of-possession verification may take.
-const MAX_POP_STEPS: usize = 64;
-/// Consecutive failed sends `register-node-id` retries (re-reading the chain after each) before it
-/// stops; a rerun resumes from the chain either way.
-const MAX_REGISTER_SEND_FAILURES: usize = 3;
-
 /// `--ed448-pq-root HEX`, refusing the all-zero root: it commits to no key, so every receipt the
 /// worker signs would fail `NodeIdentityInvalid` when disputed (GLM-PE-O-10). The program refuses
 /// it too.
@@ -1596,123 +1594,184 @@ fn cmd_close_operator(
     Ok(())
 }
 
+/// `--ed448-key`, `--x448-pk` and `--ed448-pq-root` of `register-node-id` and `enrol`: the node
+/// keys an operator registers, signed into a proof of possession for `operator`.
+#[derive(Default)]
+struct NodeKeyFlags {
+    ed448_key: Option<PathBuf>,
+    x448_hex: Option<String>,
+    pq_root_hex: Option<String>,
+}
+
+impl NodeKeyFlags {
+    /// Take one node-key flag; `false` if `flag` is not one.
+    fn take(&mut self, flag: &str, p: &mut ArgParser) -> Result<bool, String> {
+        match flag {
+            "--ed448-key" => self.ed448_key = Some(PathBuf::from(p.take_val("--ed448-key")?)),
+            "--x448-pk" => self.x448_hex = Some(p.take_val("--x448-pk")?),
+            "--ed448-pq-root" => self.pq_root_hex = Some(p.take_val("--ed448-pq-root")?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn args(self, kp: &solana_keypair::Keypair) -> Result<dreggference_wire::ed448_slash::RegisterNodeIdArgs, String> {
+        let (ed448_sk, x448_pk, pq_root, mldsa44_pk_hash) = match self.ed448_key {
+            Some(path) => {
+                let ed448_sk = load_ed448_signing_key(&path)?;
+                let x448_pk = parse_hex_fixed::<56>(self.x448_hex.as_deref().ok_or("missing --x448-pk")?, "x448-pk")?;
+                let pq_root = parse_pq_root(self.pq_root_hex.as_deref().ok_or("missing --ed448-pq-root")?)?;
+                let mldsa44_pk_hash = dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&ed448_sk).pk_hash();
+                (ed448_sk, x448_pk, pq_root, mldsa44_pk_hash)
+            }
+            None => {
+                let derived = derive_operator_keys_from_keypair(kp);
+                let x448_pk = match self.x448_hex {
+                    Some(h) => parse_hex_fixed::<56>(&h, "x448-pk")?,
+                    None => derived.x448_public_key().0,
+                };
+                let pq_root = match self.pq_root_hex {
+                    Some(h) => parse_pq_root(&h)?,
+                    None => derived.pq_root,
+                };
+                let mldsa44_pk_hash = derived.mldsa44_pk_hash();
+                (derived.ed448, x448_pk, pq_root, mldsa44_pk_hash)
+            }
+        };
+        Ok(register_node_id_args(&kp.pubkey(), &ed448_sk, x448_pk, pq_root, mldsa44_pk_hash))
+    }
+}
+
 fn cmd_register_node_id(
     rpc: &mut RpcChainClient,
     program_id: Address,
     p: &mut ArgParser,
 ) -> Result<(), String> {
     let mut kp_path: Option<PathBuf> = None;
-    let mut ed448_key_path: Option<PathBuf> = None;
-    let mut x448_hex: Option<String> = None;
-    let mut pq_root_hex: Option<String> = None;
+    let mut keys = NodeKeyFlags::default();
     while let Some(flag) = p.next() {
-        match flag.as_str() {
-            "--keypair" => kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
-            "--ed448-key" => ed448_key_path = Some(PathBuf::from(p.take_val("--ed448-key")?)),
-            "--x448-pk" => x448_hex = Some(p.take_val("--x448-pk")?),
-            "--ed448-pq-root" => pq_root_hex = Some(p.take_val("--ed448-pq-root")?),
-            other => return Err(format!("unknown flag for register-node-id: {other}")),
+        if flag == "--keypair" {
+            kp_path = Some(PathBuf::from(p.take_val("--keypair")?));
+        } else if !keys.take(&flag, p)? {
+            return Err(format!("unknown flag for register-node-id: {flag}"));
         }
     }
     let kp = load_keypair_file(kp_path.as_deref().ok_or("missing --keypair")?)
         .map_err(|e| e.to_string())?;
-    let (ed448_sk, x448_pk, pq_root, mldsa44_pk_hash) = match ed448_key_path {
-        Some(path) => {
-            let ed448_sk = load_ed448_signing_key(&path)?;
-            let x448_pk =
-                parse_hex_fixed::<56>(x448_hex.as_deref().ok_or("missing --x448-pk")?, "x448-pk")?;
-            let pq_root = parse_pq_root(pq_root_hex.as_deref().ok_or("missing --ed448-pq-root")?)?;
-            let mldsa44_pk_hash =
-                dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&ed448_sk).pk_hash();
-            (ed448_sk, x448_pk, pq_root, mldsa44_pk_hash)
-        }
-        None => {
-            let derived = derive_operator_keys_from_keypair(&kp);
-            let x448_pk = match x448_hex {
-                Some(h) => parse_hex_fixed::<56>(&h, "x448-pk")?,
-                None => derived.x448_public_key().0,
-            };
-            let pq_root = match pq_root_hex {
-                Some(h) => parse_pq_root(&h)?,
-                None => derived.pq_root,
-            };
-            let mldsa44_pk_hash = derived.mldsa44_pk_hash();
-            (derived.ed448, x448_pk, pq_root, mldsa44_pk_hash)
-        }
-    };
-    let operator = kp.pubkey();
-    let args = register_node_id_args(&operator, &ed448_sk, x448_pk, pq_root, mldsa44_pk_hash);
-    // Registration and every proof-of-possession step run Ed448 field arithmetic on chain, far
-    // past the default 200,000 CU of a transaction.
-    let budget = ix_compute_unit_limit(1_400_000);
-    let node_id = node_id_pda(&program_id, &operator).0;
-    let job = pop_job_pda(&program_id, &operator);
-    // Up to 66 transactions: each is chosen from what is on chain, so a run interrupted anywhere
-    // (a dropped connection, a confirm timeout, a crash) resumes at the first one that did not
-    // land when rerun, and a send that failed but landed anyway is not repeated.
-    let (mut cu, mut sent, mut failures, mut last_sig) = (0u64, 0usize, 0usize, String::new());
-    loop {
-        let identity = rpc
-            .get_account_data(&node_id)
-            .map_err(|e| e.to_string())?
-            .map(|d| OperatorNodeIdentity::unpack(&d).ok_or("OperatorNodeIdentity does not decode"))
-            .transpose()?;
-        let pop_job = rpc
-            .get_account_data(&job)
-            .map_err(|e| e.to_string())?
-            .map(|d| Ed448Job::read_header(&d).ok_or("proof-of-possession job does not decode"))
-            .transpose()?;
-        let step = plan_node_id_registration(identity.as_ref(), pop_job.as_ref(), &args)?;
-        let ix = match step {
-            NodeIdRegistrationStep::Done => break,
-            NodeIdRegistrationStep::Register if sent > 0 => {
-                // Only a finalized rejection takes the identity away after this run sent anything.
-                return Err("the Ed448 proof of possession was rejected on chain (identity closed)".into());
-            }
-            NodeIdRegistrationStep::Register => ix_register_operator_node_id(&program_id, &operator, &args),
-            NodeIdRegistrationStep::Step => ix_step_ed448(&program_id, &operator, &job, None),
-            NodeIdRegistrationStep::Finalize { .. } => ix_finalize_node_id(&program_id, &operator, &operator),
-        };
-        if sent >= MAX_POP_STEPS + 2 {
-            return Err(format!(
-                "registration did not finish within {sent} transactions; rerun register-node-id to resume"
-            ));
-        }
-        eprintln!("register-node-id | {step:?} (transaction {})", sent + 1);
-        match rpc.send_and_confirm(&[budget.clone(), ix], &kp, &[&kp]) {
-            Ok(tx) => {
-                cu += tx.compute_units;
-                last_sig = tx.signature;
-                sent += 1;
-                failures = 0;
-                if step == (NodeIdRegistrationStep::Finalize { accepted: false }) {
-                    return Err("the Ed448 proof of possession was rejected on chain (identity closed)".into());
-                }
-            }
-            Err(e) => {
-                failures += 1;
-                if failures >= MAX_REGISTER_SEND_FAILURES {
-                    return Err(format!(
-                        "{step:?} failed {failures} times ({e}); rerun register-node-id to resume from the chain"
-                    ));
-                }
-                eprintln!("register-node-id | {step:?} failed ({e}); re-reading the chain");
-            }
-        }
-    }
+    let args = keys.args(&kp)?;
+    let mut report = EnrolmentReport::default();
+    register_identity(rpc, &program_id, &kp, &args, &mut report, &mut |line| {
+        eprintln!("register-node-id | {line}")
+    })?;
+    print_identity("register-node-id", rpc, &program_id, &kp.pubkey(), &report)
+}
+
+fn print_identity(
+    command: &str,
+    rpc: &RpcChainClient,
+    program_id: &Address,
+    operator: &Address,
+    report: &EnrolmentReport,
+) -> Result<(), String> {
     let id = rpc
-        .get_account_data(&node_id)
+        .get_account_data(&node_id_pda(program_id, operator).0)
         .map_err(|e| e.to_string())?
         .and_then(|d| OperatorNodeIdentity::unpack(&d))
         .ok_or("OperatorNodeIdentity missing after finalize")?;
     println!(
-        "register-node-id OK | operator={operator} operator_id={} ed448_pk={} mldsa44_pk_hash={} verified={} transactions={sent} cu={cu} sig={last_sig}",
+        "{command} OK | operator={operator} operator_id={} ed448_pk={} mldsa44_pk_hash={} verified={} identity_transactions={} cu={}",
         hex_of(&id.operator_id),
         hex_of(&id.ed448_pk),
         hex_of(&id.mldsa44_pk_hash),
         id.verified,
+        report.identity_transactions,
+        report.compute_units,
     );
     Ok(())
+}
+
+/// `enrol`: from nothing to listed in the registry, resumable at any point
+/// ([`dreggference_node::operator_enrolment`]). Flags: `--keypair` (the operator's Solana key,
+/// which owns the bond), `--bond ATOMS` (least `$DREGG` bonded), `--dregg-account`, the
+/// `register-node-id` key flags, `--offer-url https://…` and one or more `--session-url wss://…`
+/// (the endpoint record), `--model-id N`; any other flags are `register-model`'s and are used
+/// only when the model record is absent.
+fn cmd_enrol(rpc: &mut RpcChainClient, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
+    use dreggference_wire::operator_endpoint::{kind, push_entry};
+    let mut kp_path: Option<PathBuf> = None;
+    let mut keys = NodeKeyFlags::default();
+    let mut bond: Option<u64> = None;
+    let mut dregg_account = None;
+    let mut model_id: u64 = 1;
+    let mut offer_url: Option<String> = None;
+    let mut sessions: Vec<String> = Vec::new();
+    let mut model_flags: Vec<String> = Vec::new();
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--keypair" => kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--bond" => bond = Some(p.take_val("--bond")?.parse().map_err(|e| format!("--bond: {e}"))?),
+            "--dregg-account" => dregg_account = Some(parse_addr(&p.take_val("--dregg-account")?, "dregg-account")?),
+            "--offer-url" => offer_url = Some(p.take_val("--offer-url")?),
+            "--session-url" => sessions.push(p.take_val("--session-url")?),
+            "--model-id" => {
+                let v = p.take_val("--model-id")?;
+                model_id = v.parse().map_err(|e| format!("--model-id: {e}"))?;
+                model_flags.extend(["--model-id".to_string(), v]);
+            }
+            _ if keys.take(&flag, p)? => {}
+            _ => {
+                model_flags.push(flag);
+                if let Some(v) = p.peek().filter(|v| !v.starts_with("--")) {
+                    model_flags.push(v.to_string());
+                    p.next();
+                }
+            }
+        }
+    }
+    let kp = load_keypair_file(kp_path.as_deref().ok_or("missing --keypair")?).map_err(|e| e.to_string())?;
+    let offer_url = offer_url.ok_or("missing --offer-url")?;
+    if !offer_url.starts_with("https://") || sessions.is_empty() || !sessions.iter().all(|s| s.starts_with("wss://")) {
+        return Err("--offer-url must be https:// and at least one --session-url wss:// is required".into());
+    }
+    let mut endpoints = Vec::new();
+    push_entry(&mut endpoints, kind::OFFER, offer_url.as_bytes()).ok_or("--offer-url is empty or over 255 bytes")?;
+    for s in &sessions {
+        push_entry(&mut endpoints, kind::SESSION, s.as_bytes()).ok_or("--session-url is empty or over 255 bytes")?;
+    }
+    let register_model = if rpc.fetch_model(&program_id, model_id).is_err() && model_flags.len() > 2 {
+        let mut ignored = None;
+        let mut replay = ArgParser::new(model_flags);
+        Some(build_register_model_instruction(program_id, kp.pubkey(), &mut replay, &mut ignored)?.ix)
+    } else {
+        None
+    };
+    let cfg = rpc.fetch_config(&program_id).map_err(|e| e.to_string())?;
+    let want = dreggference_node::operator_enrolment::Enrolment {
+        model_id,
+        register_model,
+        bond: bond.unwrap_or(cfg.min_operator_bond),
+        dregg_account,
+        node: keys.args(&kp)?,
+        endpoints,
+    };
+    let report = dreggference_node::operator_enrolment::enrol(rpc, &program_id, &kp, &want, &mut |line| {
+        eprintln!("enrol | {line}")
+    })?;
+    let model = rpc.fetch_model(&program_id, model_id).map_err(|e| e.to_string())?;
+    // The supervisor's offer.json names the registry entry its offers are checked against.
+    println!(
+        "enrol offer.json | {{\"program_id\":\"{}\",\"cluster_genesis\":\"{}\",\"operator\":\"{}\",\"model_id\":{model_id},\"model_root\":\"{}\",\"session_url\":\"{}\"}}",
+        hex_of(&program_id.to_bytes()),
+        hex_of(&rpc.verify_not_mainnet().map_err(|e| e.to_string())?.parse::<Address>().map_err(|e| e.to_string())?.to_bytes()),
+        hex_of(&kp.pubkey().to_bytes()),
+        hex_of(&model.ptq1_merkle_root),
+        sessions[0],
+    );
+    eprintln!(
+        "enrol | registered_model={} bonded={} published_endpoint={}",
+        report.registered_model, report.bonded, report.published_endpoint
+    );
+    print_identity("enrol", rpc, &program_id, &kp.pubkey(), &report)
 }
 
 fn cmd_operator_keys(p: &mut ArgParser) -> Result<(), String> {

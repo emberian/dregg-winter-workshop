@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use dreggference_sdk::ed448_slash::node_id_pda;
-use dreggference_wire::ed448_slash::OperatorNodeIdentity;
+use dreggference_wire::ed448_slash::{OperatorNodeIdentity, NODE_ID_DISC};
 use dreggference_wire::mldsa44::{mldsa44_verify, MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
 use dreggference_wire::protocol::{ModelRecord, OperatorBond};
 use dreggference_wire::receipt::sha256;
@@ -315,6 +315,69 @@ pub fn fetch_operator_chain_state(
         bond: chain.fetch_operator_bond(program_id, operator)?,
         model: chain.fetch_model(program_id, model_id)?,
     })
+}
+
+/// An operator the program's registry admits right now: a verified `OperatorNodeIdentity` with
+/// an `ML-DSA-44` receipt key on record, and an active bond that is not unbonding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegisteredOperator {
+    /// Solana key that owns the bond and the identity.
+    pub operator: [u8; 32],
+    pub operator_id: [u8; 32],
+    /// `SHA-256` of the operator's `ML-DSA-44` receipt key: the key hash a
+    /// `provider_market::WorkerPin` names.
+    pub mldsa44_pk_hash: [u8; 32],
+    pub bonded_amount: u64,
+}
+
+/// The roster the chain itself supplies: every identity account of `program_id` that passes the
+/// admission rules of [`WorkerClusterDirectory::verify_advert`] (verified identity, receipt key on
+/// record, bond active, not unbonding, at least `min_bond`), in operator-key order.
+///
+/// An identity whose bond account is missing or does not unpack is left out. Any other read
+/// failure fails the whole call, so a partial RPC answer never passes for the full roster. The
+/// result is as trustworthy as `chain`: a caller on a public cluster pins the cluster's genesis
+/// first and reads at the commitment `chain` uses.
+pub fn registered_operators(
+    chain: &dyn ChainClient,
+    program_id: &Address,
+    min_bond: u64,
+) -> Result<Vec<RegisteredOperator>, ChainError> {
+    let mut roster = BTreeMap::new();
+    for account in chain.get_program_accounts(program_id, &NODE_ID_DISC)? {
+        let Some(identity) = OperatorNodeIdentity::unpack(&account.data) else { continue };
+        let operator = Address::new_from_array(identity.operator);
+        // The identity lives at its operator's PDA; an account elsewhere with the same bytes is
+        // not the registry's record of that operator.
+        if account.address != node_id_pda(program_id, &operator).0
+            || identity.verified != 1
+            || identity.mldsa44_pk_hash == [0u8; 32]
+        {
+            continue;
+        }
+        let bond = match chain.fetch_operator_bond(program_id, &operator) {
+            Ok(bond) => bond,
+            Err(ChainError::AccountNotFound(_) | ChainError::Decode(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if bond.operator != identity.operator
+            || bond.active == 0
+            || bond.unbonding_amount != 0
+            || bond.bonded_amount < min_bond
+        {
+            continue;
+        }
+        roster.insert(
+            identity.operator,
+            RegisteredOperator {
+                operator: identity.operator,
+                operator_id: identity.operator_id,
+                mldsa44_pk_hash: identity.mldsa44_pk_hash,
+                bonded_amount: bond.bonded_amount,
+            },
+        );
+    }
+    Ok(roster.into_values().collect())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

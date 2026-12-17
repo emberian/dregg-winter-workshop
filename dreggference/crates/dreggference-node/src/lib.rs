@@ -27,6 +27,7 @@ pub mod mtp_conveyor;
 pub mod network;
 pub mod onion_transport;
 pub mod open_agent;
+pub mod operator_enrolment;
 pub mod operator_keys;
 pub mod paid_service;
 pub mod paychannel;
@@ -35,6 +36,7 @@ pub mod preflight;
 pub mod protocol_lab;
 pub mod receipt_pq;
 pub mod row_bucket;
+pub mod service_offer;
 pub mod settlement;
 #[cfg(unix)]
 pub mod signer_daemon;
