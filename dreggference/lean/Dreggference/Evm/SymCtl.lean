@@ -1,0 +1,334 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dreggference.Evm.SymMem
+
+/-!
+# Jumps, halts and logs as `Cont` steps
+
+`JUMPDEST`, `JUMP` and `JUMPI` to a literal destination that the caller has shown to be a jump
+destination, `JUMPI` on a symbolic condition as a `branch`, `STOP`, `RETURN` and `REVERT` of a
+range of whole symbolic words, an undefined instruction, and `LOG0`–`LOG4`.
+-/
+
+namespace Dreggference.Evm.Sym
+open Jaune
+set_option autoImplicit false
+
+/-! ## Frame-state primitives with a known stack -/
+
+theorem state_chargeGas (s : Frame.State) (c : Nat) :
+    s.chargeGas c = if c ≤ s.machine.gasLeft
+      then .ok (s.withMachine { s.machine with gasLeft := s.machine.gasLeft - c })
+      else .error (.outOfGas .none, s) := by
+  unfold Frame.State.chargeGas Frame.State.liftMachine Machine.chargeGas safeSub
+  by_cases h : c ≤ s.machine.gasLeft
+  · rw [if_pos h, if_pos h]
+  · rw [if_neg h, if_neg h]; rfl
+
+theorem state_pop (s : Frame.State) {x : U256} {rest : List U256} (hs : s.machine.stack = x :: rest) :
+    s.pop = .ok (x, s.withMachine { s.machine with stack := rest }) := by
+  unfold Frame.State.pop Frame.State.liftMachineValue Machine.pop
+  rw [hs]
+
+theorem state_popToNat (s : Frame.State) {x : U256} {rest : List U256}
+    (hs : s.machine.stack = x :: rest) :
+    s.popToNat = .ok (x.toNat, s.withMachine { s.machine with stack := rest }) := by
+  unfold Frame.State.popToNat Frame.State.liftMachineValue Machine.popToNat Machine.pop
+  rw [hs]
+
+@[simp] theorem strip_gasLeft (s : Frame.State) : (strip s).machine.gasLeft = s.machine.gasLeft := rfl
+
+/-- A frame state that is `σ'` after a charge. -/
+theorem cont_after {env : Env} {σ σ' : SymState} {k : Tree} {s : Frame.State}
+    (hm : Match env σ s) (hk : Cont env σ' k)
+    (hmem : σ'.mem = σ.mem) (hsize : σ'.msize = σ.msize) (hstore : σ'.store = σ.store)
+    (hlen : σ'.stack.length ≤ 1024) (g : Nat) :
+    Res.of (Frame.run ⟨σ'.pc, env.ctx, s.withMachine { s.machine with
+      stack := σ'.stack.map (Expr.eval env), gasLeft := g }⟩) = k.run env (setGas (strip s) g) := by
+  rw [hk _ ⟨rfl, hlen, by rw [hmem]; exact hm.mem, by rw [hsize]; exact hm.size,
+    by rw [hsize]; exact hm.aligned, fun key => by rw [hstore]; exact hm.store key⟩]
+  rfl
+
+/-- The outcome of a jump-class instruction. -/
+def Res.jcont (ctx : CallContext) :
+    Except (ExceptionalHalt × Frame.State) (Nat × Frame.State) → Res
+  | .error _ => .halted
+  | .ok (pc, s) => Res.of (Frame.run ⟨pc, ctx, s⟩)
+
+theorem res_jump {r : Frame.Running} {j : JumpOp} (h : JumpOp.At r.context.code r.pc j) :
+    Res.of (Frame.run r) = Res.jcont r.context (JumpOp.stepCore r.pc r.context r.state j) := by
+  have hs : step r = .ok (Step.ofJump (JumpOp.step r j)) := by
+    unfold step; rw [show r.getOp = some (.jump j) from h]
+  unfold JumpOp.step at hs
+  cases hc : JumpOp.stepCore r.pc r.context r.state j with
+  | error e =>
+    obtain ⟨reason, t⟩ := e
+    rw [hc] at hs
+    rw [run_exit (e := .halted reason t) hs]; rfl
+  | ok p =>
+    obtain ⟨pc, t⟩ := p
+    rw [hc] at hs
+    rw [run_next hs]; rfl
+
+theorem jumpdest_cont {env : Env} {σ : SymState} {k : Tree}
+    (hat : JumpOp.At env.ctx.code σ.pc .jumpdest)
+    (hk : Cont env { σ with pc := σ.pc + 1 } k) : Cont env σ (.charge Gas.jumpdest k) := by
+  intro s hm
+  rw [res_jump (r := ⟨σ.pc, env.ctx, s⟩) hat]
+  simp only [JumpOp.stepCore, bind, Except.bind, state_chargeGas]
+  by_cases hg : Gas.jumpdest ≤ s.machine.gasLeft
+  · simp only [hg, ite_true, Tree.run, strip_gasLeft, Res.jcont, pure, Except.pure]
+    have := cont_after (σ' := { σ with pc := σ.pc + 1 }) hm hk rfl rfl rfl hm.len
+      (s.machine.gasLeft - Gas.jumpdest)
+    rw [← hm.stack] at this
+    exact this
+  · simp only [hg, ite_false, Tree.run, strip_gasLeft, Res.jcont]
+
+theorem jump_cont {env : Env} {σ : SymState} {k : Tree}
+    (hat : JumpOp.At env.ctx.code σ.pc .jump)
+    {d : Nat} {rest : List Expr} (hσ : σ.stack = .lit d :: rest) (hlen : σ.stack.length ≤ 1024)
+    (hj : jumpable env.ctx.code (d % W) = true)
+    (hk : Cont env { σ with pc := d % W, stack := rest } k) : Cont env σ (.charge Gas.mid k) := by
+  intro s hm
+  have hs : s.machine.stack = Nat.toU256 d :: rest.map (Expr.eval env) := by rw [hm.stack, hσ]; rfl
+  rw [res_jump (r := ⟨σ.pc, env.ctx, s⟩) hat]
+  simp only [JumpOp.stepCore, bind, Except.bind, state_pop _ hs, state_chargeGas, lit_toNat,
+    Frame.State.withMachine]
+  by_cases hg : Gas.mid ≤ s.machine.gasLeft
+  · simp only [hg, ite_true, Tree.run, strip_gasLeft, hj, Except.assert, Res.jcont, pure, Except.pure]
+    have := cont_after (σ' := { σ with pc := d % W, stack := rest }) hm hk rfl rfl rfl
+      (by rw [hσ] at hlen; simp at hlen ⊢; omega) (s.machine.gasLeft - Gas.mid)
+    exact this
+  · simp only [hg, ite_false, Tree.run, strip_gasLeft, Res.jcont]
+
+theorem jumpi_lit_cont {env : Env} {σ : SymState} {k : Tree}
+    (hat : JumpOp.At env.ctx.code σ.pc .jumpi)
+    {d c : Nat} {rest : List Expr} (hσ : σ.stack = .lit d :: .lit c :: rest)
+    (hlen : σ.stack.length ≤ 1024)
+    (hj : c % W ≠ 0 → jumpable env.ctx.code (d % W) = true)
+    (hk : Cont env { σ with pc := if c % W = 0 then σ.pc + 1 else d % W, stack := rest } k) :
+    Cont env σ (.charge Gas.high k) := by
+  intro s hm
+  have hs : s.machine.stack = Nat.toU256 d :: Nat.toU256 c :: rest.map (Expr.eval env) := by
+    rw [hm.stack, hσ]; rfl
+  have hc0 : (Nat.toU256 c = 0) ↔ c % W = 0 := by
+    constructor
+    · intro h; rw [← lit_toNat, h]; rfl
+    · intro h; apply U256.toNat_inj; rw [lit_toNat, h]; rfl
+  have hl : rest.length ≤ 1024 := by rw [hσ] at hlen; simp at hlen ⊢; omega
+  rw [res_jump (r := ⟨σ.pc, env.ctx, s⟩) hat]
+  simp only [JumpOp.stepCore, bind, Except.bind, state_pop _ hs, Frame.State.withMachine]
+  rw [state_pop (s := { s with machine := { s.machine with stack := Nat.toU256 c :: rest.map (Expr.eval env) } }) rfl]
+  simp only [state_chargeGas, Tree.run, strip_gasLeft, Frame.State.withMachine]
+  by_cases hg : Gas.high ≤ s.machine.gasLeft
+  · simp only [hg, ite_true]
+    have := cont_after (σ' := { σ with pc := if c % W = 0 then σ.pc + 1 else d % W, stack := rest })
+      hm hk rfl rfl rfl hl (s.machine.gasLeft - Gas.high)
+    by_cases h0 : c % W = 0
+    · simp only [hc0.mpr h0, ite_true, pure, Except.pure, Res.jcont]
+      simp only [h0, ite_true] at this
+      exact this
+    · have hne : ¬ Nat.toU256 c = 0 := fun h => h0 (hc0.mp h)
+      simp only [hne, ite_false, lit_toNat, hj h0, Except.assert, ite_true, bind, Except.bind,
+        pure, Except.pure, Res.jcont]
+      simp only [h0, ite_false] at this
+      exact this
+  · simp only [hg, ite_false, Res.jcont]
+
+theorem jumpi_branch_cont {env : Env} {σ : SymState} {knz kz : Tree}
+    (hat : JumpOp.At env.ctx.code σ.pc .jumpi)
+    {d : Nat} {c : Expr} {rest : List Expr} (hσ : σ.stack = .lit d :: c :: rest)
+    (hlen : σ.stack.length ≤ 1024)
+    (hj : jumpable env.ctx.code (d % W) = true)
+    (hnz : Cont env { σ with pc := d % W, stack := rest } knz)
+    (hz : Cont env { σ with pc := σ.pc + 1, stack := rest } kz) :
+    Cont env σ (.charge Gas.high (.branch c knz kz)) := by
+  intro s hm
+  have hs : s.machine.stack = Nat.toU256 d :: c.eval env :: rest.map (Expr.eval env) := by
+    rw [hm.stack, hσ]; rfl
+  have hl : rest.length ≤ 1024 := by rw [hσ] at hlen; simp at hlen ⊢; omega
+  rw [res_jump (r := ⟨σ.pc, env.ctx, s⟩) hat]
+  simp only [JumpOp.stepCore, bind, Except.bind, state_pop _ hs, Frame.State.withMachine]
+  rw [state_pop (s := { s with machine := { s.machine with stack := c.eval env :: rest.map (Expr.eval env) } }) rfl]
+  simp only [state_chargeGas, Tree.run, strip_gasLeft, Frame.State.withMachine]
+  by_cases hg : Gas.high ≤ s.machine.gasLeft
+  · simp only [hg, ite_true]
+    by_cases h0 : c.eval env = 0
+    · simp only [h0, ite_true, pure, Except.pure, Res.jcont]
+      exact cont_after (σ' := { σ with pc := σ.pc + 1, stack := rest }) hm hz rfl rfl rfl hl _
+    · simp only [h0, ite_false, lit_toNat, hj, Except.assert, ite_true, bind, Except.bind,
+        pure, Except.pure, Res.jcont]
+      exact cont_after (σ' := { σ with pc := d % W, stack := rest }) hm hnz rfl rfl rfl hl _
+  · simp only [hg, ite_false, Res.jcont]
+
+/-! ## Halts -/
+
+theorem res_halt {r : Frame.Running} {l : HaltOp} {e : Frame.Exit}
+    (h : HaltOp.At r.context.code r.pc l) (he : HaltOp.step r.context r.state l = .ok e) :
+    Res.of (Frame.run r) = Res.of (.ok e) := by
+  have hs := step_of_halt (r := r) h
+  rw [he] at hs
+  rw [run_exit hs]
+
+theorem stop_cont {env : Env} {σ : SymState} (hat : HaltOp.At env.ctx.code σ.pc .stop) :
+    Cont env σ .stop := by
+  intro s _
+  rw [res_halt (r := ⟨σ.pc, env.ctx, s⟩) hat rfl]
+  rfl
+
+theorem invalid_cont {env : Env} {σ : SymState} (hop : env.ctx.code.getOp σ.pc = none) :
+    Cont env σ .invalid := by
+  intro s _
+  have hs : step ⟨σ.pc, env.ctx, s⟩ = .ok (.exit (.halted (.invalidOpcode .none) s)) := by
+    unfold step; rw [show Frame.Running.getOp ⟨σ.pc, env.ctx, s⟩ = none from hop]
+  rw [run_exit hs]
+  rfl
+
+/-- `RETURN` and `REVERT` of whole symbolic words. -/
+theorem data_cont {env : Env} {σ : SymState} {l : HaltOp}
+    (mkExit : Bytes → Frame.State → Frame.Exit) (mkRes : Bytes → Frame.State → Res)
+    (leaf : Data → Tree)
+    (hstep : ∀ s : Frame.State, HaltOp.step env.ctx s l = Frame.Exit.catchHalt (do
+      let (start, s) ← s.popToNat
+      let (size, s) ← s.popToNat
+      let s ← s.chargeGas (s.memoryExpansionCost [(start, size)])
+      let (output, s) := s.readMemory start size
+      return .ok (mkExit output s)))
+    (hres : ∀ out s, Res.of (.ok (mkExit out s)) = mkRes out (strip s))
+    (hleaf : ∀ ws e, (leaf ws).run env e = mkRes (ws.bytes env) e)
+    (hat : HaltOp.At env.ctx.code σ.pc l)
+    {off len : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: rest)
+    {ws : Data} (hws : readRange σ.mem (off % W) (len % W) = some ws) :
+    Cont env σ (.charge (expCost σ.msize (off % W) (len % W)) (leaf ws)) := by
+  intro s hm
+  have hs : s.machine.stack = Nat.toU256 off :: Nat.toU256 len :: rest.map (Expr.eval env) := by
+    rw [hm.stack, hσ]; rfl
+  have he := hstep s
+  simp only [bind, Except.bind, state_popToNat _ hs, Frame.State.withMachine] at he
+  rw [state_popToNat (s := { s with machine := { s.machine with
+    stack := Nat.toU256 len :: rest.map (Expr.eval env) } }) rfl] at he
+  simp only [state_chargeGas, lit_toNat, Frame.State.withMachine, Frame.State.memoryExpansionCost,
+    expansion_one, hm.size] at he
+  simp only [Tree.run, strip_gasLeft]
+  by_cases hg : expCost σ.msize (off % W) (len % W) ≤ s.machine.gasLeft
+  · simp only [hg, ite_true, pure, Except.pure, Frame.Exit.catchHalt, Frame.State.readMemory,
+      Machine.readMemory] at he ⊢
+    rw [res_halt (r := ⟨σ.pc, env.ctx, s⟩) hat he, hres, hleaf]
+    congr 1
+    · show (s.machine.memory.read (off % W) (len % W)).1 = _
+      exact read_of_match hm.mem hws
+  · simp only [hg, ite_false, Frame.Exit.catchHalt] at he ⊢
+    rw [res_halt (r := ⟨σ.pc, env.ctx, s⟩) hat he]
+    try rfl
+
+theorem return_cont {env : Env} {σ : SymState} (hat : HaltOp.At env.ctx.code σ.pc .return_)
+    {off len : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: rest)
+    {ws : Data} (hws : readRange σ.mem (off % W) (len % W) = some ws) :
+    Cont env σ (.charge (expCost σ.msize (off % W) (len % W)) (.ret ws)) :=
+  data_cont .finished .finished .ret (fun _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl) hat hσ hws
+
+theorem revert_cont {env : Env} {σ : SymState} (hat : HaltOp.At env.ctx.code σ.pc .revert)
+    {off len : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: rest)
+    {ws : Data} (hws : readRange σ.mem (off % W) (len % W) = some ws) :
+    Cont env σ (.charge (expCost σ.msize (off % W) (len % W)) (.revert ws)) :=
+  data_cont .reverted .reverted .revert (fun _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl) hat hσ hws
+
+/-! ## Logs -/
+
+theorem takeLits_spec : ∀ (n : Nat) (more ts rest : List Expr), takeLits n more = some (ts, rest) →
+    more = ts ++ rest ∧ ts.length = n := by
+  intro n
+  induction n with
+  | zero => intro more ts rest h; simp only [takeLits, Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨rfl, rfl⟩ := h; simp
+  | succ n ih =>
+    intro more ts rest h
+    cases more with
+    | nil => cases h
+    | cons x more =>
+      simp only [takeLits] at h
+      split at h
+      · rename_i ts' r' h'
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        obtain ⟨e1, e2⟩ := ih more ts' r' h'
+        exact ⟨by rw [e1]; rfl, by simp [e2]⟩
+      · cases h
+
+theorem log_cont {env : Env} {σ : SymState} {k : Tree} {n : Fin 5}
+    (hat : PlainOp.At env.ctx.code σ.pc (.log n))
+    {off len : Nat} {more topics rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: more)
+    (hlen : σ.stack.length ≤ 1024)
+    (ht : takeLits n.val more = some (topics, rest))
+    {ws : Data} (hws : readRange σ.mem (off % W) (len % W) = some ws)
+    (hk : Cont env { σ with pc := σ.pc + 1, stack := rest
+                            msize := memorySizeAfterAccess σ.msize (off % W) (len % W) } k) :
+    Cont env σ (.charge (Gas.log + Gas.logData * (len % W) + Gas.logTopic * n.val +
+      expCost σ.msize (off % W) (len % W)) (.log topics ws k)) := by
+  intro s hm
+  obtain ⟨hmore, htl⟩ := takeLits_spec _ _ _ _ ht
+  have hs : s.machine.stack = Nat.toU256 off :: Nat.toU256 len ::
+      (topics.map (Expr.eval env) ++ rest.map (Expr.eval env)) := by
+    rw [hm.stack, hσ, hmore, List.map_cons, List.map_cons, List.map_append]; rfl
+  have hl : rest.length ≤ 1024 := by
+    rw [hσ, hmore] at hlen; simp at hlen; omega
+  have hstep : step ⟨σ.pc, env.ctx, s⟩ = .ok (Step.ofHalt (σ.pc + 1)
+      (s.liftLog (LogRow.step { topics := n } env.ctx s.machine))) := by
+    rw [step_of_next (r := ⟨σ.pc, env.ctx, s⟩) (n := .plain (.log n)) hat]
+    rfl
+  rw [res_ofHalt hstep]
+  have hcost : ∀ m : Machine, m.memory = s.machine.memory →
+      LogRow.cost { topics := n } m (Nat.toU256 off).toNat (Nat.toU256 len).toNat =
+      Gas.log + Gas.logData * (len % W) + Gas.logTopic * n.val +
+        expCost σ.msize (off % W) (len % W) := by
+    intro m hmm
+    unfold LogRow.cost
+    rw [lit_toNat, lit_toNat, expansion_one, hmm, hm.size]
+  simp only [Tree.run]
+  cases hr : LogRow.step { topics := n } env.ctx s.machine with
+  | error e =>
+    obtain ⟨reason, m'⟩ := e
+    simp only [Frame.State.liftLog, hr, Res.cont]
+    rcases LogRow.step_error hr with ⟨_, hshort, _⟩ | ⟨o, sz, tp, rs, hst, _, hlt, _⟩ |
+      ⟨o, sz, tp, rs, hst, _, hle, hstatic, _⟩
+    · rw [hs] at hshort; simp at hshort; omega
+    · rw [hs] at hst
+      injection hst with h1 hst; injection hst with h2 _
+      subst h1 h2
+      rw [hcost s.machine rfl] at hlt
+      rw [strip_gasLeft, ite_eq_right (by intro hc; omega)]
+    · rw [hs] at hst
+      injection hst with h1 hst; injection hst with h2 _
+      subst h1 h2
+      rw [hcost s.machine rfl] at hle
+      rw [strip_gasLeft, ite_eq_left hle]
+      simp only [hstatic, ite_true]
+  | ok p =>
+    obtain ⟨m', lg⟩ := p
+    simp only [Frame.State.liftLog, hr, Res.cont]
+    obtain ⟨hstatic, o, sz, tp, rs, hst, htp, hle, hlg, hm'⟩ := LogRow.step_ok hr
+    rw [hs] at hst
+    injection hst with h1 hst; injection hst with h2 hst
+    subst h1 h2
+    have htl' : (topics.map (Expr.eval env)).length = tp.length := by simp [htl, htp]
+    obtain ⟨rfl, rfl⟩ := List.append_inj hst htl'
+    have hc := hcost s.machine rfl
+    rw [hc] at hm'
+    rw [hc] at hle
+    rw [strip_gasLeft, ite_eq_left hle]
+    simp only [hstatic, Bool.false_eq_true, ite_false]
+    subst hm' hlg
+    refine Eq.trans (hk _ ?hm) ?_
+    case hm =>
+      refine ⟨rfl, by simpa using hl, ?_, ?_, ?_, hm.store⟩
+      · show mb (s.machine.memory.read _ _).2 = _
+        rw [lit_toNat, lit_toNat]
+        exact (mb_extend _ _ _).trans hm.mem
+      · show memorySizeAfterAccess s.machine.memory.size _ _ = memorySizeAfterAccess σ.msize _ _
+        rw [lit_toNat, lit_toNat, hm.size]
+      · exact MemoryEffect.memorySizeAfterAccess_dvd _ _ hm.aligned
+    congr 1
+    show _ = (setGas (strip s) _).addLog ⟨env.ctx.recipient, topics.map (Expr.eval env),
+      ws.bytes env⟩
+    rw [lit_toNat, lit_toNat, read_of_match hm.mem hws]
+    rfl
+
+end Dreggference.Evm.Sym
