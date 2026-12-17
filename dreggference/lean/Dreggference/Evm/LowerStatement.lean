@@ -37,14 +37,101 @@ set_option autoImplicit false
 
 /-! ## The spec of a path -/
 
+/-- The words of a byte string up to its first part that is not a whole word. -/
+def Data.toList : Data → List Expr
+  | .cons w ws => w :: ws.toList
+  | _ => []
+
+/-- The byte string is whole words. -/
+def Data.whole : Data → Bool
+  | .nil => true
+  | .cons _ ws => ws.whole
+  | _ => false
+
 /-- The outputs of a branch-free path: each write's key and value, then the leaf's data words. -/
 def outsOf (t : Tree) : List Expr :=
   (t.writes.flatMap fun (k, v) => [k, v]) ++ ((t.leaf.map (·.2.1.toList)).getD [])
 
-/-- The circuit spec of a path with conditions `cs` and branch-free tree `t`. -/
+/-- The observations a tree's state-reading instructions and calls bind. -/
+def Tree.bound : Tree → List Nat
+  | .eff _ _ out k => out ++ k.bound
+  | .call _ _ _ _ i _ k => i :: k.bound
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k => k.bound
+  | .branch _ nz z => nz.bound ++ z.bound
+  | .ret _ _ | .revert _ _ | .stop | .invalid => []
+
+/-- The definition a condition makes: `obs i = e` taken, for an observation `i` that no
+instruction binds and no earlier guard defines (`dfd`). -/
+def defOf? (bound dfd : List Nat) : Expr × Bool → Option (Nat × Expr)
+  | (.op2 .eq (.obs i) e, true) => if i ∈ bound ∨ i ∈ dfd then none else some (i, e)
+  | _ => none
+
+/-- A path's conditions split into the observations its guards define and the conditions the
+circuit checks, each in order. -/
+def splitConds (bound : List Nat) : List Nat → List (Expr × Bool) →
+    List (Nat × Expr) × List (Expr × Bool)
+  | _, [] => ([], [])
+  | dfd, c :: cs => match defOf? bound dfd c with
+    | some (i, e) => let r := splitConds bound (i :: dfd) cs; ((i, e) :: r.1, r.2)
+    | none => let r := splitConds bound dfd cs; (r.1, c :: r.2)
+
+theorem defOf?_holds {bound dfd : List Nat} {c : Expr × Bool} {i : Nat} {e : Expr}
+    (h : defOf? bound dfd c = some (i, e)) (env : Env) (he : env.obs i = e.eval env) :
+    decide (c.1.eval env ≠ 0) = c.2 := by
+  match c, h with
+  | (.op2 .eq (.obs i') e', true), h =>
+    simp only [defOf?] at h
+    split at h
+    · cases h
+    · simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨h1, h2⟩ := h
+      subst h1 h2
+      show decide (U256.eqCheck (env.obs i') (e'.eval env) ≠ 0) = true
+      rw [he]
+      exact decide_eq_true (U256.eqCheck_ne_zero_iff.mpr rfl)
+
+theorem splitConds_cover (bound : List Nat) (env : Env) : ∀ (dfd : List Nat) (cs : List (Expr × Bool)),
+    CondsHold env (splitConds bound dfd cs).2 → DefsHold env (splitConds bound dfd cs).1 →
+      CondsHold env cs
+  | _, [], _, _ => fun _ h => by cases h
+  | dfd, c :: cs, hc, hd => by
+    unfold splitConds at hc hd
+    cases hdef : defOf? bound dfd c with
+    | none =>
+      rw [hdef] at hc hd
+      intro x hx
+      rcases List.mem_cons.mp hx with rfl | hx
+      · exact hc _ List.mem_cons_self
+      · exact splitConds_cover bound env dfd cs (fun y hy => hc y (List.mem_cons_of_mem _ hy)) hd x hx
+    | some p =>
+      obtain ⟨i, e⟩ := p
+      rw [hdef] at hc hd
+      intro x hx
+      rcases List.mem_cons.mp hx with rfl | hx
+      · exact defOf?_holds hdef env (hd i e List.mem_cons_self)
+      · exact splitConds_cover bound env (i :: dfd) cs hc
+          (fun i' e' h => hd i' e' (List.mem_cons_of_mem _ h)) x hx
+
+/-- The circuit spec of a path with conditions `cs` and branch-free tree `t`: the observations
+its guards define, the conditions it checks, its outputs, and the atoms and entry reads of all
+of them, each distinct node planned once. -/
 def specOf (cs : List (Expr × Bool)) (t : Tree) : PathSpec :=
   let outs := outsOf t
-  { plan := (cs.map Prod.fst ++ outs).foldl (fun p e => e.plan p) {}, conds := cs, outs := outs }
+  let sp := splitConds t.bound [] cs
+  let dfd := sp.1.map Prod.fst
+  let roots := sp.1.map Prod.snd ++ sp.2.map Prod.fst ++ outs
+  { plan := (roots.foldl (fun st e => e.planS dfd st) (({} : Plan), ([] : List Expr))).1,
+    defs := sp.1, conds := sp.2, outs := outs }
+
+/-- What the checked conditions and the definitions give: every condition of the path. -/
+def CondsCover (P : PathSpec) (cs : List (Expr × Bool)) : Prop :=
+  ∀ env, CondsHold env P.conds → DefsHold env P.defs → CondsHold env cs
+
+theorem CondsCover.of_eq {P : PathSpec} {cs : List (Expr × Bool)} (h : P.conds = cs) :
+    CondsCover P cs := fun _ hc _ => h ▸ hc
+
+theorem specOf_cover (cs : List (Expr × Bool)) (t : Tree) : CondsCover (specOf cs t) cs :=
+  fun env hc hd => splitConds_cover t.bound env [] cs hc hd
 
 /-- The path of `t` along the branch directions `ds`. -/
 def pathOf (t : Tree) (ds : List Bool) : List (Expr × Bool) × Tree := (t.walk ds).getD ([], .invalid)
@@ -56,32 +143,6 @@ theorem walk_pathOf {t : Tree} {ds : List Bool} (h : (t.walk ds).isSome = true) 
   unfold pathOf
   obtain ⟨p, hp⟩ := Option.isSome_iff_exists.mp h
   rw [hp]; rfl
-
-deriving instance DecidableEq for Plan
-deriving instance DecidableEq for PathSpec
-
-/-- Little-endian limbs as a natural. -/
-def natLE : List (BitVec 64) → Nat
-  | [] => 0
-  | x :: xs => x.toNat + 2 ^ 64 * natLE xs
-
-/-- Public 256-bit word `i`. -/
-def pubNat (vs : List (BitVec 64)) (i : Nat) : Nat := natLE ((vs.drop (4 * i)).take 4)
-
-theorem linsVal_eq_natLE (w : Nat → BitVec 64) : ∀ ls : List SlabLin,
-    linsVal w ls = natLE (ls.map (·.eval w))
-  | [] => rfl
-  | l :: ls => by simp only [linsVal, List.map_cons, natLE, linsVal_eq_natLE w ls]
-
-theorem linsVal_chunk (w : Nat → BitVec 64) (pub : List WWord) (i : Nat) :
-    linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := by
-  rw [linsVal_eq_natLE]
-  unfold chunk pubNat
-  simp only [List.map_map, List.map_take, List.map_drop]
-  congr 3
-  apply List.map_congr_left
-  intro x _
-  exact WWord.eval_lin x w
 
 theorem mkIns_get {pub : List WWord} : ∀ {i : Nat} {es : List Expr} {e : Expr} {c : List SlabLin},
     (e, c) ∈ mkIns pub i es → ∃ j, es[j]? = some e ∧ c = chunk pub (i + j)
@@ -134,24 +195,6 @@ theorem mkLoads_of_get {pub : List WWord} : ∀ {ks vs : Nat} {ls : List Expr} {
     rw [show ks + (j + 1) = ks + 1 + j by omega, show vs + (j + 1) = vs + 1 + j by omega]
     exact this
 
-theorem natLE_lt : ∀ xs : List (BitVec 64), natLE xs < 2 ^ (64 * xs.length)
-  | [] => by simp [natLE]
-  | x :: xs => by
-    have ih := natLE_lt xs
-    have hx : x.toNat < 18446744073709551616 := x.isLt
-    show x.toNat + 2 ^ 64 * natLE xs < 2 ^ (64 * (xs.length + 1))
-    rw [Nat.mul_add, Nat.mul_one, Nat.pow_add]
-    generalize 2 ^ (64 * xs.length) = A at ih ⊢
-    rw [show (2 : Nat) ^ 64 = 18446744073709551616 from rfl]
-    omega
-
-/-- A public 256-bit word is below `2 ^ 256`. -/
-theorem pubNat_lt (vs : List (BitVec 64)) (i : Nat) : pubNat vs i < 2 ^ 256 := by
-  unfold pubNat
-  have h := natLE_lt ((vs.drop (4 * i)).take 4)
-  have hl : 64 * ((vs.drop (4 * i)).take 4).length ≤ 256 := by simp; omega
-  exact Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) hl)
-
 /-- Writes given by published words: pairs of (key, value) at consecutive public words. -/
 def pubWrites (vs : List (BitVec 64)) (off : Nat) : Nat → List (U256 × U256)
   | 0 => []
@@ -190,9 +233,10 @@ theorem flatMap_pair_length : ∀ ws : List (Expr × Expr),
 storage are those words, the tree runs as its path does, and the path's conclusion holds (its
 published keys are the keys read, its published outputs the writes and returned words). -/
 theorem path_run_concl {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t' : Tree}
-    (hw : t.walk ds = some (cs, t')) (P : PathSpec) (hcs : P.conds = cs)
+    (hw : t.walk ds = some (cs, t')) (P : PathSpec) (hcs : CondsCover P cs)
     {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.length = P.size)
     (hP : ∀ env, PathHyp w env P pub → PathConcl w env P pub) (env : Env)
+    (hdefs : DefsHold env P.defs)
     (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat (pub.map (·.val w)) j = (e.eval env).toNat)
     (hreads : ∀ j, j < P.nl → (env.store (Nat.toU256 (pubNat (pub.map (·.val w)) (P.nb + j)))).toNat =
       pubNat (pub.map (·.val w)) (P.nb + P.nl + j)) :
@@ -200,7 +244,7 @@ theorem path_run_concl {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
   have hsize : P.size = 4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length) := rfl
   have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
   have hyp : PathHyp w env P pub := by
-    refine ⟨fun e' c hm => ?_, fun k kc vc hm => ?_⟩
+    refine ⟨fun e' c hm => ?_, fun k kc vc hm => ?_, hdefs⟩
     · obtain ⟨j, hj, rfl⟩ := mkIns_get hm
       have hjl : j < P.plan.base.length := (List.getElem?_eq_some_iff.mp hj).1
       refine ⟨chunk_length _ _ (by rw [hlen, hsize]; omega), ?_⟩
@@ -212,7 +256,7 @@ theorem path_run_concl {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
       exact hreads j hjl
   have hc := hP env hyp
   have hrun : ∀ e0, t.run env e0 = t'.run env e0 :=
-    walk_run env t ds cs t' hw (hcs ▸ hc.conds)
+    walk_run env t ds cs t' hw (hcs env hc.conds hdefs)
   exact ⟨hrun, hc⟩
 
 /-- **What a path circuit's conclusion says about the run.** The words `pub` of a path circuit
@@ -221,13 +265,15 @@ environment agreeing with them the path's conclusion holds (`hP`, which `lowerPa
 gives), then for an environment whose atoms and entry storage are those words, the tree's run
 halts exceptionally or ends as the path's leaf with the words' writes. `hw`, `hcs`, `houts` and
 `hleaf` are facts about the lifted tree, which an instance proves by kernel evaluation;
-`hatoms` and `hreads` relate the words to the call and to the entry storage. -/
+`hdefs` holds for the environment of a run (see `path_statement`); `hatoms` and `hreads` relate
+the words to the call and to the entry storage. -/
 theorem path_statement_of {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t' : Tree}
-    (hw : t.walk ds = some (cs, t')) (P : PathSpec) (hcs : P.conds = cs)
+    (hw : t.walk ds = some (cs, t')) (P : PathSpec) (hcs : CondsCover P cs)
     (rd : List Expr) (houts : P.outs = (t'.writes.flatMap fun (k, v) => [k, v]) ++ rd)
     {o : Ending} {d : Data} {n : Nat} (hleaf : t'.leaf = some (o, d, n))
     {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.length = P.size)
     (hP : ∀ env, PathHyp w env P pub → PathConcl w env P pub) (env : Env)
+    (hdefs : DefsHold env P.defs)
     (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat (pub.map (·.val w)) j = (e.eval env).toNat)
     (hreads : ∀ j, j < P.nl → (env.store (Nat.toU256 (pubNat (pub.map (·.val w)) (P.nb + j)))).toNat =
       pubNat (pub.map (·.val w)) (P.nb + P.nl + j))
@@ -235,7 +281,7 @@ theorem path_statement_of {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)}
     t.run env e = .halted ∨ ∃ e', t.run env e = o.res ((d.bytes env).take n) e' ∧
       storeOf env.ctx e' = applyPairs (pubWrites (pub.map (·.val w)) (P.nb + 2 * P.nl) t'.writes.length)
         env.store := by
-  obtain ⟨hrun, hc⟩ := path_run_concl hw P hcs pub hlen hP env hatoms hreads
+  obtain ⟨hrun, hc⟩ := path_run_concl hw P hcs pub hlen hP env hdefs hatoms hreads
   have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
   rw [hrun]
   rcases run_linear env t' hleaf e with h | ⟨e', h, hs⟩
@@ -252,27 +298,30 @@ theorem path_statement_of {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)}
     rw [← hch]
     exact hc.outs ex _ hmem
 
-/-- **An accepted path circuit pins the run.** `hw`, `hcs`, `houts`, `hleaf` and `hok` are facts
-about the lifted tree and the path's spec, which an instance proves by kernel evaluation
-(`Weth9Prove`); `hsat` is the proof's verification; `hatoms` and `hreads` are what the verifier
-checks of the published words against the call and against the pre-state storage openings. -/
+/-- **An accepted path circuit pins the run.** `hw`, `houts` and `hleaf` are facts about the
+lifted tree and the path's spec, which an instance proves by kernel evaluation (`Weth9Prove`) or
+by running the lifter; `hcs` is `specOf_cover` for a spec `specOf` built; `hsat` is the proof's
+verification; `hdefs` holds for the environment of a run, whose guard-defined observations are
+the values the lifter's `trace` named (`trace` takes them so); `hatoms` and `hreads` are what
+the verifier checks of the published words against the call and against the pre-state storage
+openings. -/
 theorem path_statement {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t' : Tree}
-    (hw : t.walk ds = some (cs, t')) (P : PathSpec) (hcs : P.conds = cs)
+    (hw : t.walk ds = some (cs, t')) (P : PathSpec) (hcs : CondsCover P cs)
     (rd : List Expr) (houts : P.outs = (t'.writes.flatMap fun (k, v) => [k, v]) ++ rd)
-    {o : Ending} {d : Data} {n : Nat} (hleaf : t'.leaf = some (o, d, n)) (hok : P.Ok = true)
+    {o : Ending} {d : Data} {n : Nat} (hleaf : t'.leaf = some (o, d, n))
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
-    (hsat : (SlabM.build (lowerPath P)).Sat pubIo w) (env : Env)
+    (hsat : (SlabM.build (lowerPath P)).Sat pubIo w) (env : Env) (hdefs : DefsHold env P.defs)
     (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat pubIo j = (e.eval env).toNat)
     (hreads : ∀ j, j < P.nl →
       (env.store (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j))
     (e : Frame.State) (hst : storeOf env.ctx e = env.store) :
     t.run env e = .halted ∨ ∃ e', t.run env e = o.res ((d.bytes env).take n) e' ∧
       storeOf env.ctx e' = applyPairs (pubWrites pubIo (P.nb + 2 * P.nl) t'.writes.length) env.store := by
-  obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w P hok) hsat
+  obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w P) hsat
   generalize ((lowerPath P).run SlabSt.empty).1 = pub at hpub hP
   have hvals : pubIo = pub.words.map (·.val w) := hpub
   subst hvals
-  exact path_statement_of hw P hcs rd houts hleaf pub.words pub.len_eq hP env hatoms hreads e hst
+  exact path_statement_of hw P hcs rd houts hleaf pub.words pub.len_eq hP env hdefs hatoms hreads e hst
 
 #assert_std_axioms path_run_concl path_statement_of path_statement
 

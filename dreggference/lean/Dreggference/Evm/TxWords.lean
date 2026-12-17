@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Evm.LowerPath
-import Dreggference.Evm.LowerStatement
+import Dreggference.Evm.LowerBase
 
 /-!
 # Exact word arithmetic for a transaction's envelope

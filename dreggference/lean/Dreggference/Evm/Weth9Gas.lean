@@ -81,7 +81,8 @@ theorem transfer_slots {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.le
     match j, hj with
     | 0, _ => exact hreadA
     | 1, _ => exact hreadB
-  obtain ⟨_, hc⟩ := path_run_concl hw transferSpec hcs pub hlen hP { ctx, store := storeOf ctx s } hatoms hreads
+  obtain ⟨_, hc⟩ := path_run_concl hw transferSpec (CondsCover.of_eq hcs) pub hlen hP { ctx, store := storeOf ctx s }
+    (DefsHold.of_nil transferSpec_defs) hatoms hreads
   have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
   have hload : ∀ j, j < 2 → (transferSpec.plan.loads.getD j (.lit 0)).eval { ctx, store := storeOf ctx s } =
       Nat.toU256 (pubNat (pub.map (·.val w)) (4 + j)) := by
@@ -168,9 +169,10 @@ theorem transfer_of_gas {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.l
   have hreads' : ∀ j, j < transferSpec.nl →
       (({ ctx, store := storeOf ctx s } : Env).store (Nat.toU256 (pubNat (pub.map (·.val w)) (transferSpec.nb + j)))).toNat =
         pubNat (pub.map (·.val w)) (transferSpec.nb + transferSpec.nl + j) := by rw [hvs]; exact hreads
-  obtain ⟨hrun, hc⟩ := path_run_concl hw transferSpec hcs pub hlen hP { ctx, store := storeOf ctx s } hatoms' hreads'
-  have hstmt := path_statement_of hw transferSpec hcs [.lit 1] houts hleaf pub hlen hP
-    { ctx, store := storeOf ctx s } hatoms' hreads' (strip s) rfl
+  obtain ⟨hrun, hc⟩ := path_run_concl hw transferSpec (CondsCover.of_eq hcs) pub hlen hP
+    { ctx, store := storeOf ctx s } (DefsHold.of_nil transferSpec_defs) hatoms' hreads'
+  have hstmt := path_statement_of hw transferSpec (CondsCover.of_eq hcs) [.lit 1] houts hleaf pub hlen hP
+    { ctx, store := storeOf ctx s } (DefsHold.of_nil transferSpec_defs) hatoms' hreads' (strip s) rfl
   rw [hvs] at hstmt
   rw [transfer_rel ctx hcode args hargs hcd s hs hm]
   obtain ⟨wa, wb, hwr⟩ : ∃ a b, transferPath.2.writes = [a, b] := by

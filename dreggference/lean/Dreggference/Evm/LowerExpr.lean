@@ -2,19 +2,23 @@
 import Dreggference.Evm.SymSimp
 import Dreggference.Evm.LowerArith
 import Dreggference.Evm.LowerBits
+import Dreggference.Evm.LowerKeccak
 
 /-!
 # Lowering lifted EVM expressions to word-circuit limbs
 
-`compileE ins e` builds, in `SlabM`, the four little-endian 64-bit limbs of the 256-bit value of
-`e`. The atoms of a relation (call data words, context words, storage words at entry) are given
-in `ins` as limbs the circuit already holds (its public inputs); everything else is computed:
-literals as constants, `ADD`/`SUB` through the carry chain, `LT`/`GT` from the subtraction's
-borrow, `EQ`/`ISZERO` through the zero test, `AND`/`OR`/`XOR`/`NOT` limb-wise, the
-multiplicative operations through the multiplier (`LowerArith`: `MUL`, `DIV`, `MOD`, `SDIV`,
+`compileE L ins e` builds, in `SlabM`, the four little-endian 64-bit limbs of the 256-bit value
+of `e`. The atoms of a relation (call data words, context words, observed words) are given in
+`ins` as limbs the circuit already holds (its public inputs); the storage words read at entry
+are given in `L`, each with the limbs of its published key and word; everything else is
+computed: literals as constants, `ADD`/`SUB` through the carry chain, `LT`/`GT` from the
+subtraction's borrow, `EQ`/`ISZERO` through the zero test, `AND`/`OR`/`XOR`/`NOT` limb-wise,
+the multiplicative operations through the multiplier (`LowerArith`: `MUL`, `DIV`, `MOD`, `SDIV`,
 `SMOD`, `ADDMOD`, `MULMOD`, `EXP` by a literal), the bit operations (`LowerBits`: `SHL`, `SHR`,
 `SAR`, `BYTE`, `SIGNEXTEND` as wiring when the amount or index is a literal, through its bits
-otherwise; `SLT`, `SGT`, `CLZ`), and a storage read after writes as a select on key equality.
+otherwise; `SLT`, `SGT`, `CLZ`), a storage read at entry as its published word with its key
+checked against the published key, a storage read after writes as a select on key equality, and
+Keccak-256 of whole words through `keccakMsgW`.
 
 `ins` is also the memo. `compileE` returns the limbs and `ins` extended by every node it
 computed, newest first, so a subterm that occurs again (the lifter's expressions share subterms:
@@ -22,14 +26,18 @@ computed, newest first, so a subterm that occurs again (the lifter's expressions
 exponential as trees) is found by `Inputs.find` and lowered once. `Inputs.find` compares through
 `Expr.decEqP`, which answers at once for two pointers to the same node.
 
-`compileE_sound`: when every entry of `ins` holds its expression's value in `env`, the returned
-limbs hold `e.eval env`, every entry of the returned memo holds, and its keys include `ins`'s, for
-every expression `Supported` accepts. Keccak-256 is lowered in `LowerKeccak`.
+What the lowering does not take (an atom missing from `ins`, a storage key missing from `L`,
+`EXP` by an operand, `BLOCKHASH`, `BLOBHASH`, a Keccak-256 of bytes that are not whole words,
+`MLOAD` of composed bytes, the return data size) emits `failRow`, a row no witness satisfies.
+So the decision "everything on the path is lowered" is made during the one memoised lowering
+(`lowered`: the circuit holds no `failRow`), and `compileE_sound` needs no hypothesis about
+which operations occur: when every entry of `ins` and `L` holds in `env`, the returned limbs
+hold `e.eval env`, every entry of the returned memo holds, and its keys include `ins`'s.
 -/
 
 namespace Dreggference.Evm.Sym
 open Jaune
-open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
+open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl Dsig.Compiler.SlabKeccak
 open PanZk.Zkvm.Word256
 set_option autoImplicit false
 
@@ -158,93 +166,51 @@ def Expr.litOf? : Expr → Option Nat
 theorem Expr.litOf?_some {e : Expr} {n : Nat} (h : e.litOf? = some n) : e = .lit n := by
   cases e <;> simp [Expr.litOf?] at h; rw [h]
 
-/-- The one-operand operations `compileE` lowers. -/
-def Op1.lowered : Op1 → Bool
-  | .iszero | .not | .clz => true
-  | _ => false
+/-! ## What is not lowered -/
 
-/-- The two-operand operations `compileE` lowers, given the second operand: `EXP` needs a
-literal exponent. -/
-def Op2.lowered : Op2 → Expr → Bool
-  | .exp, .lit _ => true
-  | .exp, _ => false
-  | _, _ => true
+/-- A row no witness satisfies: `0 & 0 = 1`. -/
+def failRow : SlabAndRow := ⟨SlabLin.zero, SlabLin.zero, SlabLin.const 1#64⟩
 
-mutual
-/-- The operations `compileE` lowers, given the atom expressions `keys`. -/
-def Supported (keys : List Expr) : Expr → Bool
-  | .lit _ => true
-  | .op1 o a => o.lowered && Supported keys a
-  | .op2 o a b => o.lowered b && Supported keys a && Supported keys b
-  | .op3 _ a b c => Supported keys a && Supported keys b && Supported keys c
-  | e@(.load h x) => decide (e ∈ keys) || (Supported keys x && supLoad keys h x)
-  | e => decide (e ∈ keys)
-/-- A read of `x` through the writes of `h` that `compileE` can select. -/
-def supLoad (keys : List Expr) : Store → Expr → Bool
-  | .init, _ => false
-  | .write h k v, x => Supported keys k && Supported keys v &&
-      (decide (Expr.load h x ∈ keys) || supLoad keys h x)
-end
+theorem failRow_unsat (w : Nat → BitVec 64) : ¬ failRow.Sat w := by
+  simp [failRow, SlabAndRow.Sat, eval_zero, eval_const]
 
-theorem supported_load (keys : List Expr) (h : Store) (x : Expr) :
-    Supported keys (.load h x) = (decide (Expr.load h x ∈ keys) || (Supported keys x && supLoad keys h x)) := by
-  rw [Supported]
+/-- An operation the lowering does not take: the circuit becomes unsatisfiable. -/
+def failW : SlabM Unit := emitRow failRow
 
-theorem supported_load_write {keys : List Expr} {h : Store} {k v x : Expr}
-    (hs : Supported keys (.load (.write h k v) x) = true) :
-    Expr.load (.write h k v) x ∈ keys ∨
-      (Supported keys (.load h x) = true ∧ Supported keys k = true ∧ Supported keys v = true ∧
-        Supported keys x = true) := by
-  rw [supported_load] at hs
-  simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true] at hs
-  rcases hs with hm | ⟨hx, hsl⟩
-  · exact Or.inl hm
-  · rw [supLoad] at hsl
-    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hsl
-    obtain ⟨⟨hk, hv⟩, hr⟩ := hsl
-    refine Or.inr ⟨?_, hk, hv, hx⟩
-    rw [supported_load]
-    simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true]
-    rcases hr with hr | hr
-    · exact Or.inl hr
-    · exact Or.inr ⟨hx, hr⟩
+theorem failW_sound (w : Nat → BitVec 64) : SlabSound w failW (fun _ => False) :=
+  (emitRow_sound w failRow).weaken fun _ h => failRow_unsat w h
 
-mutual
-/-- More keys support at least as much. -/
-theorem Supported_mono {keys keys' : List Expr} (hk : keys ⊆ keys') : ∀ e : Expr,
-    Supported keys e = true → Supported keys' e = true
-  | .lit _, _ => by simp [Supported]
-  | .op1 o a, h => by
-    simp only [Supported, Bool.and_eq_true] at h ⊢
-    exact ⟨h.1, Supported_mono hk a h.2⟩
-  | .op2 o a b, h => by
-    simp only [Supported, Bool.and_eq_true] at h ⊢
-    exact ⟨⟨h.1.1, Supported_mono hk a h.1.2⟩, Supported_mono hk b h.2⟩
-  | .op3 o a b c, h => by
-    simp only [Supported, Bool.and_eq_true] at h ⊢
-    exact ⟨⟨Supported_mono hk a h.1.1, Supported_mono hk b h.1.2⟩, Supported_mono hk c h.2⟩
-  | .load hh x, h => by
-    rw [supported_load] at h ⊢
-    simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true] at h ⊢
-    rcases h with hm | ⟨hx, hl⟩
-    · exact Or.inl (hk hm)
-    · exact Or.inr ⟨Supported_mono hk x hx, supLoad_mono hk hh x hl⟩
-  | .arg _, h | .env _, h | .obs _, h | .keccak _, h | .word _, h
-  | .rdsize _, h => by
-    simp only [Supported, decide_eq_true_eq] at h ⊢
-    exact hk h
-theorem supLoad_mono {keys keys' : List Expr} (hk : keys ⊆ keys') : ∀ (h : Store) (x : Expr),
-    supLoad keys h x = true → supLoad keys' h x = true
-  | .init, _, h => by simp [supLoad] at h
-  | .write hh k v, x, h => by
-    rw [supLoad] at h ⊢
-    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h ⊢
-    obtain ⟨⟨hk', hv⟩, hr⟩ := h
-    refine ⟨⟨Supported_mono hk k hk', Supported_mono hk v hv⟩, ?_⟩
-    rcases hr with hr | hr
-    · exact Or.inl (hk hr)
-    · exact Or.inr (supLoad_mono hk hh x hr)
-end
+theorem failW_noPub : NoPub failW := NoPub.of (emitRow_pubIoRev _)
+
+/-- Every operation of the circuit is lowered: it holds no `failRow`. -/
+def lowered (c : SlabCircuit) : Bool := !c.andRows.contains failRow
+
+/-! ## Storage words read at entry -/
+
+/-- The storage words read at entry that a circuit holds: the key's expression, and the limbs of
+the key and of the word it publishes for it. -/
+abbrev Loads := List (Expr × List SlabLin × List SlabLin)
+
+def Loads.find (L : Loads) (k : Expr) : Option (List SlabLin × List SlabLin) :=
+  (L.find? fun p => p.1.beqP k).map (·.2)
+
+theorem Loads.find_mem {L : Loads} {k : Expr} {kc vc : List SlabLin}
+    (h : L.find k = some (kc, vc)) : (k, kc, vc) ∈ L := by
+  unfold Loads.find at h
+  obtain ⟨⟨k', kc', vc'⟩, hf, he⟩ := Option.map_eq_some_iff.mp h
+  simp only [Prod.mk.injEq] at he
+  obtain ⟨rfl, rfl⟩ := he
+  have hm := List.mem_of_find?_eq_some hf
+  have hp := List.find?_some hf
+  simp only [Expr.beqP_eq, decide_eq_true_eq] at hp
+  subst hp
+  exact hm
+
+/-- What the published words of `L` claim of `env`: storage at entry holds each published word
+at its published key. -/
+def LoadsHold (w : Nat → BitVec 64) (env : Env) (L : Loads) : Prop :=
+  ∀ k kc vc, (k, kc, vc) ∈ L → kc.length = 4 ∧ vc.length = 4 ∧
+    (env.store (Nat.toU256 (linsVal w kc))).toNat = linsVal w vc
 
 /-! ## One node over its operands' limbs -/
 
@@ -255,10 +221,10 @@ def op1L : Op1 → List SlabLin → SlabM (List SlabLin)
     return flagLins f
   | .not, x => pure (notLins x)
   | .clz, x => clzL x
-  | .blobhash, _ | .blockhash, _ => pure (litLins 0)
+  | .blobhash, _ | .blockhash, _ => do failW; pure (litLins 0)
 
 /-- A two-operand operation of `a` and `b` on their limbs `x` and `y`. A literal shift amount or
-byte index is wiring; `EXP` takes a literal exponent. -/
+byte index is wiring; `EXP` by an operand that is not a literal is not lowered (`failW`). -/
 def op2L : Op2 → Expr → Expr → List SlabLin → List SlabLin → SlabM (List SlabLin)
   | .add, _, _, x, y => addW x y
   | .sub, _, _, x, y => do
@@ -289,7 +255,7 @@ def op2L : Op2 → Expr → Expr → List SlabLin → List SlabLin → SlabM (Li
   | .smod, _, _, x, y => smodL x y
   | .exp, _, b, x, _ => match b with
     | .lit n => expK x (Nat.toU256 n).toNat
-    | _ => pure (litLins 0)
+    | _ => do failW; pure (litLins 0)
   | .shl, a, _, x, y => match a.litOf? with
     | some n => shlK n y
     | none => shlL x y
@@ -321,37 +287,58 @@ def readThroughW (key k v old : List SlabLin) : SlabM (List SlabLin) := do
 
 /-! ## The lowering -/
 
-def compileE (ins : Inputs) (e : Expr) : SlabM (List SlabLin × Inputs) :=
+mutual
+def compileE (L : Loads) (ins : Inputs) (e : Expr) : SlabM (List SlabLin × Inputs) :=
   match ins.find e with
   | some ls => pure (ls, ins)
   | none => match e with
     | .lit n => pure (litLins n, ins)
     | .op1 o a => do
-      let ra ← compileE ins a
+      let ra ← compileE L ins a
       let r ← op1L o ra.1
       return (r, (.op1 o a, r) :: ra.2)
     | .op2 o a b => do
-      let ra ← compileE ins a
-      let rb ← compileE ra.2 b
+      let ra ← compileE L ins a
+      let rb ← compileE L ra.2 b
       let r ← op2L o a b ra.1 rb.1
       return (r, (.op2 o a b, r) :: rb.2)
     | .op3 o a b c => do
-      let ra ← compileE ins a
-      let rb ← compileE ra.2 b
-      let rc ← compileE rb.2 c
+      let ra ← compileE L ins a
+      let rb ← compileE L ra.2 b
+      let rc ← compileE L rb.2 c
       let r ← op3L o ra.1 rb.1 rc.1
       return (r, (.op3 o a b c, r) :: rc.2)
+    | .load .init k => match L.find k with
+      | some (kc, vc) => do
+        let rk ← compileE L ins k
+        assertLins rk.1 kc
+        return (vc, (.load .init k, vc) :: rk.2)
+      | none => do failW; pure (litLins 0, ins)
     | .load (.write h k v) x => do
-      let rx ← compileE ins x
-      let rk ← compileE rx.2 k
-      let rv ← compileE rk.2 v
-      let ro ← compileE rv.2 (.load h x)
+      let rx ← compileE L ins x
+      let rk ← compileE L rx.2 k
+      let rv ← compileE L rk.2 v
+      let ro ← compileE L rv.2 (.load h x)
       let r ← readThroughW rx.1 rk.1 rv.1 ro.1
       return (r, (.load (.write h k v) x, r) :: ro.2)
-    | _ => pure (litLins 0, ins)
+    | .keccak d => do
+      let rd ← compileData L ins d
+      let r ← keccakMsgW rd.1
+      return (r, (.keccak d, r) :: rd.2)
+    | _ => do failW; pure (litLins 0, ins)
 termination_by sizeOf e
-
-/-! ## Soundness -/
+/-- The message words of a byte string of whole words: each word's limbs byte swapped. -/
+def compileData (L : Loads) (ins : Inputs) (d : Data) : SlabM (List WWord × Inputs) :=
+  match d with
+  | .nil => pure ([], ins)
+  | .cons x xs => do
+    let r ← compileE L ins x
+    let m ← wordMsgW r.1
+    let rs ← compileData L r.2 xs
+    return (m ++ rs.1, rs.2)
+  | _ => do failW; pure ([], ins)
+termination_by sizeOf d
+end
 
 /-- Every entry's limbs hold its expression's value. -/
 def InputsHold (w : Nat → BitVec 64) (env : Env) (ins : Inputs) : Prop :=
@@ -388,7 +375,7 @@ theorem Compiled.node {w : Nat → BitVec 64} {env : Env} {ins m : Inputs} {e : 
   ⟨hr, hm.cons hr, List.subset_cons_of_subset _ hk⟩
 
 theorem op1L_sound (w : Nat → BitVec 64) (env : Env) (o : Op1) (a : Expr) {x : List SlabLin}
-    (hx : Holds w x (a.eval env)) (ho : o.lowered = true) :
+    (hx : Holds w x (a.eval env)) :
     SlabSound w (op1L o x) (fun r => Holds w r ((Expr.op1 o a).eval env)) := by
   cases o with
   | iszero =>
@@ -408,11 +395,10 @@ theorem op1L_sound (w : Nat → BitVec 64) (env : Env) (o : Op1) (a : Expr) {x :
     show linsVal w (notLins x) = (~~~ a.eval env).toNat
     rw [linsVal_notLins, hx.1, hx.2, U256.toNat_complement]
   | clz => exact clzL_sound w _ _ hx
-  | blobhash | blockhash => simp [Op1.lowered] at ho
+  | blobhash | blockhash => rw [op1L]; exact (failW_sound w).step fun _ h => h.elim
 
 theorem op2L_sound (w : Nat → BitVec 64) (env : Env) (o : Op2) (a b : Expr)
-    {x y : List SlabLin} (hx : Holds w x (a.eval env)) (hy : Holds w y (b.eval env))
-    (ho : o.lowered b = true) :
+    {x y : List SlabLin} (hx : Holds w x (a.eval env)) (hy : Holds w y (b.eval env)) :
     SlabSound w (op2L o a b x y) (fun r => Holds w r ((Expr.op2 o a b).eval env)) := by
   cases o with
   | add =>
@@ -508,7 +494,7 @@ theorem op2L_sound (w : Nat → BitVec 64) (env : Env) (o : Op2) (a b : Expr)
       refine (expK_sound w hx _).weaken fun r hr => ?_
       show Holds w r (U256.exp (a.eval env) (Nat.toU256 n))
       rw [← expK_exp]; exact hr
-    | _ => simp [Op2.lowered] at ho
+    | _ => simp only [op2L]; exact (failW_sound w).step fun _ h => h.elim
   | shl =>
     rw [op2L]
     cases hl : a.litOf? with
@@ -581,93 +567,202 @@ theorem readThroughW_sound (w : Nat → BitVec 64) {key k' v' old : List SlabLin
   · rw [if_pos (hb.mpr hxk)] at hr; rw [if_pos hxk]; exact hr
   · rw [if_neg (fun h' => hxk (hb.mp h'))] at hr; rw [if_neg hxk]; exact hr
 
-theorem compileE_cases (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
+
+theorem compileE_cases (w : Nat → BitVec 64) (env : Env) (L : Loads) (ins : Inputs)
     (hins : InputsHold w env ins) (e : Expr)
-    (hnode : ins.find e = none → SlabSound w (compileE ins e) (Compiled w env ins e)) :
-    SlabSound w (compileE ins e) (Compiled w env ins e) := by
+    (hnode : ins.find e = none → SlabSound w (compileE L ins e) (Compiled w env ins e)) :
+    SlabSound w (compileE L ins e) (Compiled w env ins e) := by
   cases hf : ins.find e with
   | some ls =>
-    unfold compileE
-    rw [hf]
+    rw [compileE.eq_def, hf]
     exact SlabSound.pure w _ ⟨hins e ls (Inputs.find_mem hf), hins, List.Subset.refl _⟩
   | none => exact hnode hf
 
-/-- **The lowering of an expression.** From a memo whose entries hold, for every expression
-`Supported` by its keys: the returned limbs hold the expression's value, every entry of the
-returned memo holds, and its keys include the memo's. -/
-theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
-    (hins : InputsHold w env ins) (e : Expr) (hs : Supported (ins.map Prod.fst) e = true) :
-    SlabSound w (compileE ins e) (Compiled w env ins e) := by
-  match e, hs with
-  | .lit n, _ =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    rw [compileE, hf]
+/-- What `compileData ins d` returns: message words whose bytes are `d`'s, and a memo whose
+entries hold and whose keys include `ins`'s. -/
+def DataCompiled (w : Nat → BitVec 64) (env : Env) (ins : Inputs) (d : Data)
+    (r : List WWord × Inputs) : Prop :=
+  (r.1.map (·.val w)).flatMap le8 = d.bytes env ∧ InputsHold w env r.2 ∧
+    ins.map Prod.fst ⊆ r.2.map Prod.fst
+
+mutual
+/-- **The lowering of an expression.** From a memo and entry reads whose entries hold in `env`:
+the returned limbs hold the expression's value, every entry of the returned memo holds, and its
+keys include the memo's. -/
+theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L)
+    (ins : Inputs) (hins : InputsHold w env ins) (e : Expr) :
+    SlabSound w (compileE L ins e) (Compiled w env ins e) := by
+  refine compileE_cases w env L ins hins e (fun hf => ?_)
+  match e with
+  | .lit n =>
+    rw [compileE.eq_def, hf]
     exact SlabSound.pure w _ ⟨⟨rfl, linsVal_litLins w n⟩, hins, List.Subset.refl _⟩
-  | .op1 o a, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    rw [compileE, hf]
-    simp only [Supported, Bool.and_eq_true] at hs
-    apply (compileE_sound w env ins hins a hs.2).step; intro ra ha
-    apply (op1L_sound w env o a ha.holds hs.1).step; intro r hr
+  | .op1 o a =>
+    rw [compileE.eq_def, hf]
+    apply (compileE_sound w env L hL ins hins a).step; intro ra ha
+    apply (op1L_sound w env o a ha.holds).step; intro r hr
     exact SlabSound.pure w _ (Compiled.node ha.memo ha.keys hr)
-  | .op2 o a b, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    rw [compileE, hf]
-    simp only [Supported, Bool.and_eq_true] at hs
-    apply (compileE_sound w env ins hins a hs.1.2).step; intro ra ha
-    apply (compileE_sound w env ra.2 ha.memo b (Supported_mono ha.keys b hs.2)).step
-    intro rb hb
-    apply (op2L_sound w env o a b ha.holds hb.holds hs.1.1).step; intro r hr
+  | .op2 o a b =>
+    rw [compileE.eq_def, hf]
+    apply (compileE_sound w env L hL ins hins a).step; intro ra ha
+    apply (compileE_sound w env L hL ra.2 ha.memo b).step; intro rb hb
+    apply (op2L_sound w env o a b ha.holds hb.holds).step; intro r hr
     exact SlabSound.pure w _ (Compiled.node hb.memo (ha.keys.trans hb.keys) hr)
-  | .op3 o a b c, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    rw [compileE, hf]
-    simp only [Supported, Bool.and_eq_true] at hs
-    apply (compileE_sound w env ins hins a hs.1.1).step; intro ra ha
-    apply (compileE_sound w env ra.2 ha.memo b (Supported_mono ha.keys b hs.1.2)).step
-    intro rb hb
-    apply (compileE_sound w env rb.2 hb.memo c
-      (Supported_mono (ha.keys.trans hb.keys) c hs.2)).step
-    intro rc hc
+  | .op3 o a b c =>
+    rw [compileE.eq_def, hf]
+    apply (compileE_sound w env L hL ins hins a).step; intro ra ha
+    apply (compileE_sound w env L hL ra.2 ha.memo b).step; intro rb hb
+    apply (compileE_sound w env L hL rb.2 hb.memo c).step; intro rc hc
     apply (op3L_sound w env o a b c ha.holds hb.holds hc.holds).step; intro r hr
     exact SlabSound.pure w _ (Compiled.node hc.memo ((ha.keys.trans hb.keys).trans hc.keys) hr)
-  | .load (.write h k v) x, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    rw [compileE, hf]
-    rcases supported_load_write hs with hm | ⟨hh, hk, hv, hx⟩
-    · exact absurd hm (Inputs.not_mem_of_find hf)
-    apply (compileE_sound w env ins hins x hx).step; intro rx hrx
-    apply (compileE_sound w env rx.2 hrx.memo k (Supported_mono hrx.keys k hk)).step
-    intro rk hrk
+  | .load .init k =>
+    rw [compileE.eq_def, hf]
+    dsimp only
+    rcases hk : L.find k with _ | ⟨kc, vc⟩
+    · exact (failW_sound w).step fun _ h => h.elim
+    · obtain ⟨hkl, hvl, hst⟩ := hL k kc vc (Loads.find_mem hk)
+      apply (compileE_sound w env L hL ins hins k).step; intro rk hrk
+      apply (assertLins_sound w rk.1 kc (by rw [hrk.holds.1, hkl])).step; intro _ heq
+      apply SlabSound.pure
+      refine Compiled.node hrk.memo hrk.keys ⟨hvl, ?_⟩
+      show linsVal w vc = (env.store (k.eval env)).toNat
+      rw [← hst, ← heq, hrk.holds.2, toU256_toNat]
+  | .load (.write h k v) x =>
+    rw [compileE.eq_def, hf]
+    apply (compileE_sound w env L hL ins hins x).step; intro rx hrx
+    apply (compileE_sound w env L hL rx.2 hrx.memo k).step; intro rk hrk
     have k2 := hrx.keys.trans hrk.keys
-    apply (compileE_sound w env rk.2 hrk.memo v (Supported_mono k2 v hv)).step
-    intro rv hrv
+    apply (compileE_sound w env L hL rk.2 hrk.memo v).step; intro rv hrv
     have k3 := k2.trans hrv.keys
-    apply (compileE_sound w env rv.2 hrv.memo (.load h x) (Supported_mono k3 _ hh)).step
-    intro ro hro
+    apply (compileE_sound w env L hL rv.2 hrv.memo (.load h x)).step; intro ro hro
     apply (readThroughW_sound w hrx.holds hrk.holds hrv.holds hro.holds).step; intro r hr
     exact SlabSound.pure w _ (Compiled.node hro.memo (k3.trans hro.keys) hr)
-  | .arg _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Inputs.not_mem_of_find hf] at hs
-  | .env _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Inputs.not_mem_of_find hf] at hs
-  | .obs _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Inputs.not_mem_of_find hf] at hs
-  | .keccak _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Inputs.not_mem_of_find hf] at hs
-  | .word _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Inputs.not_mem_of_find hf] at hs
-  | .rdsize _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Inputs.not_mem_of_find hf] at hs
-  | .load .init _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, supLoad, Inputs.not_mem_of_find hf] at hs
+  | .keccak d =>
+    rw [compileE.eq_def, hf]
+    apply (compileData_sound w env L hL ins hins d).step; intro rd ⟨hb, hm, hk⟩
+    apply (keccakMsgW_sound w rd.1 (d.bytes env) hb).step; intro r hr
+    exact SlabSound.pure w _ (Compiled.node hm hk hr)
+  | .arg _ | .env _ | .obs _ | .word _ | .rdsize _ =>
+    rw [compileE.eq_def, hf]
+    exact (failW_sound w).step fun _ h => h.elim
 termination_by sizeOf e
+/-- The lowering of a byte string of whole words. -/
+theorem compileData_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L)
+    (ins : Inputs) (hins : InputsHold w env ins) (d : Data) :
+    SlabSound w (compileData L ins d) (DataCompiled w env ins d) := by
+  match d with
+  | .nil =>
+    rw [compileData.eq_def]
+    exact SlabSound.pure w _ ⟨rfl, hins, List.Subset.refl _⟩
+  | .cons x xs =>
+    rw [compileData.eq_def]
+    apply (compileE_sound w env L hL ins hins x).step; intro r hr
+    apply (wordMsgW_sound w r.1 _ hr.holds).step; intro m hm
+    apply (compileData_sound w env L hL r.2 hr.memo xs).step; intro rs ⟨hrs, hmemo, hkeys⟩
+    apply SlabSound.pure
+    refine ⟨?_, hmemo, hr.keys.trans hkeys⟩
+    rw [List.map_append, List.flatMap_append, hm, hrs]
+    rfl
+  | .part .. | .cd .. | .lit .. | .rd .. | .zeros .. =>
+    rw [compileData.eq_def]
+    exact (failW_sound w).step fun _ h => h.elim
+termination_by sizeOf d
+end
+
+/-! ## Public words -/
+
+theorem op1L_noPub (o : Op1) (x : List SlabLin) : NoPub (op1L o x) := by
+  cases o with
+  | iszero => exact NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => NoPub.pure _
+  | not => exact NoPub.pure _
+  | clz => exact NoPub.of (fun s => by simp [op1L, clzL])
+  | blobhash | blockhash => exact NoPub.bind failW_noPub fun _ => NoPub.pure _
+
+theorem op2L_noPub (o : Op2) (a b : Expr) (x y : List SlabLin) : NoPub (op2L o a b x y) := by
+  cases o <;> simp only [op2L]
+  case add => exact NoPub.of (addW_pubIoRev _ _)
+  case sub | lt | gt =>
+    exact NoPub.bind (NoPub.of (subW_pubIoRev _ _)) fun _ => NoPub.pure _
+  case eq => exact NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => NoPub.pure _
+  case and => exact NoPub.of (andW_pubIoRev _ _)
+  case xor => exact NoPub.pure _
+  case or => exact NoPub.bind (NoPub.of (andW_pubIoRev _ _)) fun _ => NoPub.pure _
+  case mul => exact NoPub.of (mulL_pubIoRev _ _)
+  case div | mod => exact NoPub.bind (NoPub.of (divModL_pubIoRev _ _)) fun _ => NoPub.pure _
+  case sdiv => exact NoPub.of (sdivL_pubIoRev _ _)
+  case smod => exact NoPub.of (smodL_pubIoRev _ _)
+  case exp =>
+    split
+    · exact NoPub.of (expK_pubIoRev _ _)
+    · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
+  case shl =>
+    split
+    · exact NoPub.of (shlK_pubIoRev _ _)
+    · exact NoPub.of (shlL_pubIoRev _ _)
+  case shr =>
+    split
+    · exact NoPub.of (shrK_pubIoRev _ _)
+    · exact NoPub.of (shrL_pubIoRev _ _)
+  case sar =>
+    split
+    · exact NoPub.of (sarK_pubIoRev _ _)
+    · exact NoPub.of (sarL_pubIoRev _ _)
+  case byte =>
+    split
+    · exact NoPub.of (byteK_pubIoRev _ _)
+    · exact NoPub.of (byteL_pubIoRev _ _)
+  case signextend =>
+    split
+    · exact NoPub.of (signextendK_pubIoRev _ _)
+    · exact NoPub.of (signextendL_pubIoRev _ _)
+  case slt => exact NoPub.of (fun s => by simp [sltL])
+  case sgt => exact NoPub.of (fun s => by simp [sgtL, sltL])
+
+theorem op3L_noPub (o : Op3) (x y z : List SlabLin) : NoPub (op3L o x y z) := by
+  cases o with
+  | addmod => exact NoPub.of (addmodL_pubIoRev _ _ _)
+  | mulmod => exact NoPub.of (mulmodL_pubIoRev _ _ _)
+
+theorem readThroughW_noPub (key k v old : List SlabLin) : NoPub (readThroughW key k v old) :=
+  NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => selectW_noPub _ _ _
+
+mutual
+theorem compileE_noPub (L : Loads) (ins : Inputs) (e : Expr) : NoPub (compileE L ins e) := by
+  rw [compileE.eq_def]
+  split
+  · exact NoPub.pure _
+  · split
+    · exact NoPub.pure _
+    · exact NoPub.bind (compileE_noPub L ins _) fun _ =>
+        NoPub.bind (op1L_noPub _ _) fun _ => NoPub.pure _
+    · exact NoPub.bind (compileE_noPub L ins _) fun ra =>
+        NoPub.bind (compileE_noPub L ra.2 _) fun _ =>
+        NoPub.bind (op2L_noPub _ _ _ _ _) fun _ => NoPub.pure _
+    · exact NoPub.bind (compileE_noPub L ins _) fun ra =>
+        NoPub.bind (compileE_noPub L ra.2 _) fun rb =>
+        NoPub.bind (compileE_noPub L rb.2 _) fun _ =>
+        NoPub.bind (op3L_noPub _ _ _ _) fun _ => NoPub.pure _
+    · split
+      · exact NoPub.bind (compileE_noPub L ins _) fun _ =>
+          NoPub.bind (NoPub.of (assertLins_pubIoRev _ _)) fun _ => NoPub.pure _
+      · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
+    · exact NoPub.bind (compileE_noPub L ins _) fun rx =>
+        NoPub.bind (compileE_noPub L rx.2 _) fun rk =>
+        NoPub.bind (compileE_noPub L rk.2 _) fun rv =>
+        NoPub.bind (compileE_noPub L rv.2 _) fun _ =>
+        NoPub.bind (readThroughW_noPub _ _ _ _) fun _ => NoPub.pure _
+    · exact NoPub.bind (compileData_noPub L ins _) fun _ =>
+        NoPub.bind (keccakMsgW_noPub _) fun _ => NoPub.pure _
+    · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
+termination_by sizeOf e
+theorem compileData_noPub (L : Loads) (ins : Inputs) (d : Data) : NoPub (compileData L ins d) := by
+  rw [compileData.eq_def]
+  split
+  · exact NoPub.pure _
+  · exact NoPub.bind (compileE_noPub L ins _) fun r => NoPub.bind (wordMsgW_noPub _) fun _ =>
+      NoPub.bind (compileData_noPub L r.2 _) fun _ => NoPub.pure _
+  · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
+termination_by sizeOf d
+end
 
 end Dreggference.Evm.Sym
