@@ -23,8 +23,8 @@
     {"kernel": "ring64_ntt_forward", "rings": 4096, "gpu_ms": 1.4920, "gpu_kernel_ms": 0.1071, "cpu_ms": 1.0561, "speedup": 0.7078, "speedup_kernel_only": 9.8628, "match": true},
     {"kernel": "ring64_ntt_forward", "rings": 16384, "gpu_ms": 4.4868, "gpu_kernel_ms": 0.3672, "cpu_ms": 4.1379, "speedup": 0.9222, "speedup_kernel_only": 11.2675, "match": true},
     {"kernel": "ring64_ntt_forward", "rings": 65536, "gpu_ms": 35.1231, "gpu_kernel_ms": 1.4167, "cpu_ms": 23.7874, "speedup": 0.6773, "speedup_kernel_only": 16.7910, "match": true},
-    {"kernel": "akita_tier1_commit_fp", "num_vars": 16, "gpu_ms": 2.9099, "gpu_kernel_ms": 0.7392, "cpu_ms": 1.5318, "speedup": 0.5264, "speedup_kernel_only": 2.0723, "match": true},
-    {"kernel": "akita_tier1_commit_fp", "num_vars": 18, "gpu_ms": 4.0695, "gpu_kernel_ms": 0.8288, "cpu_ms": 5.2868, "speedup": 1.2991, "speedup_kernel_only": 6.3791, "match": true},
-    {"kernel": "akita_tier1_commit_fp", "num_vars": 20, "gpu_ms": 6.2922, "gpu_kernel_ms": 1.8106, "cpu_ms": 24.6406, "speedup": 3.9160, "speedup_kernel_only": 13.6091, "match": true}
+    {"kernel": "outerlab_tier1_commit_fp", "num_vars": 16, "gpu_ms": 2.9099, "gpu_kernel_ms": 0.7392, "cpu_ms": 1.5318, "speedup": 0.5264, "speedup_kernel_only": 2.0723, "match": true},
+    {"kernel": "outerlab_tier1_commit_fp", "num_vars": 18, "gpu_ms": 4.0695, "gpu_kernel_ms": 0.8288, "cpu_ms": 5.2868, "speedup": 1.2991, "speedup_kernel_only": 6.3791, "match": true},
+    {"kernel": "outerlab_tier1_commit_fp", "num_vars": 20, "gpu_ms": 6.2922, "gpu_kernel_ms": 1.8106, "cpu_ms": 24.6406, "speedup": 3.9160, "speedup_kernel_only": 13.6091, "match": true}
   ]
 }

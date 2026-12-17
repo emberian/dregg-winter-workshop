@@ -17,7 +17,7 @@ use dsig_field::fp::{Fp, P};
 use dsig_field::keccak::State;
 use dsig_field::rng::SplitMix64;
 use dsig_keccak_gkr::Variant;
-use dsig_lattice_pcs::params::{AkitaParams, GENERAL_LIMBS};
+use dsig_lattice_pcs::params::{OuterLab71Params, GENERAL_LIMBS};
 use dsig_lattice_pcs::ring71::{CRT71_LEN, DEG71, Ring71Acc, Ring71Coeff};
 use dsig_vulkan::{Device, cpu};
 
@@ -154,9 +154,9 @@ fn main() {
         rows.push(Row { kernel: "ring71_crt_forward", size_label: "rings", size: rings, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched: g == c });
     }
 
-    // (c) Ring71 Akita tier-1 commitment of a general Fp column using VRAM-cached `GpuCrs`.
+    // (c) Ring71 OuterLab71 tier-1 commitment of a general Fp column using VRAM-cached `GpuCrs`.
     for nv in pick(&[16, 18, 20], &[12]) {
-        let params = AkitaParams::setup(nv, [7; 32]).unwrap();
+        let params = OuterLab71Params::setup(nv, [7; 32]).unwrap();
         let s = params.shape;
         let cols = GENERAL_LIMBS * s.n_col;
         let mut mat = Vec::with_capacity(s.kappa_1 * cols * CRT71_LEN);
@@ -165,7 +165,7 @@ fn main() {
                 mat.extend_from_slice(&params.a_ntt[r][c].0.map(Fp::value));
             }
         }
-        let crs = dev.upload_akita_crs_raw(s.m_rows, s.n_col, s.kappa_1, &mat).unwrap();
+        let crs = dev.upload_outerlab_crs_raw(s.m_rows, s.n_col, s.kappa_1, &mat).unwrap();
         let mut rng = SplitMix64::new(nv as u64);
         let evals: Vec<Fp> = (0..1usize << nv).map(|_| rng.fp()).collect();
         let reduce = |words: &[u64]| -> Vec<Vec<Ring71Coeff>> {
@@ -180,13 +180,13 @@ fn main() {
                 })
                 .collect()
         };
-        let (gpu_ms, g) = time(reps, || reduce(&dev.akita_tier1_crt_fp(&crs, &evals).unwrap()));
+        let (gpu_ms, g) = time(reps, || reduce(&dev.outerlab_tier1_crt_fp(&crs, &evals).unwrap()));
         let gk = kernel_ms(&dev, reps, || {
-            let _ = dev.akita_tier1_crt_fp(&crs, &evals).unwrap();
+            let _ = dev.outerlab_tier1_crt_fp(&crs, &evals).unwrap();
         });
         let (cpu_ms, c) = time(cpu_reps, || dsig_lattice_pcs::commit::commit_fp(&params, &evals, [1; 32]).tier1);
         let matched = g == c;
-        rows.push(Row { kernel: "ring71_akita_tier1_commit_fp", size_label: "num_vars", size: nv, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
+        rows.push(Row { kernel: "ring71_outerlab_tier1_commit_fp", size_label: "num_vars", size: nv, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
     }
 
     // (d) WHIR Reed-Solomon LDE (rate 1/4, fold_k = 4) + VRAM 50B 400-bit Merkle commitment + Octopus opening,

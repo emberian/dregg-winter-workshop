@@ -1,5 +1,5 @@
 //! `Ring71 = Z_{p61}[X] / Phi_71(X)` on the GPU: batched 144-slot CRT forward transforms and
-//! Akita tier-1 leaf commitments of `commit_fp` (balanced base-`2^11` decomposition, CRT NTT,
+//! OuterLab71 tier-1 leaf commitments of `commit_fp` (balanced base-`2^11` decomposition, CRT NTT,
 //! dynamic-rank `A_ntt` Ajtai accumulate), bit-identical to `dsig_lattice_pcs::ring71` and
 //! `dsig_lattice_pcs::commit::commit_fp`. Inputs are validated on the device: a word `>= p`
 //! makes the call return [`Error::NonCanonical`].
@@ -19,7 +19,7 @@ pub const DEG71: usize = 70;
 pub const CRT71_LEN: usize = 144;
 /// Upper CRT lane count (`16`) per transformed `Ring71` element.
 pub const CRT71_HI: usize = 16;
-/// Balanced base-`2^11` leaf limbs for general `Fp61` Akita commitments.
+/// Balanced base-`2^11` leaf limbs for general `Fp61` OuterLab71 commitments.
 pub const GENERAL_LIMBS: usize = 6;
 /// Base-field scalars packed into one `Ring71` leaf polynomial.
 pub const LEAF_SCALARS_PER_RING: usize = 64;
@@ -51,7 +51,7 @@ pub fn ntt_tables() -> Vec<u64> {
     out
 }
 
-/// Pre-uploaded `Ring71` Akita tier-1 Ajtai CRS matrix `A_ntt` resident in VRAM.
+/// Pre-uploaded `Ring71` OuterLab71 tier-1 Ajtai CRS matrix `A_ntt` resident in VRAM.
 pub struct GpuCrs {
     pub(crate) a_buf: Buffer,
     pub m_rows: usize,
@@ -119,7 +119,7 @@ impl Device {
 
     /// Upload a flattened `kappa_1 x (GENERAL_LIMBS * n_col) x CRT71_LEN` `A_ntt` matrix to VRAM
     /// once as a reusable [`GpuCrs`].
-    pub fn upload_akita_crs_raw(
+    pub fn upload_outerlab_crs_raw(
         &self,
         m_rows: usize,
         n_col: usize,
@@ -127,17 +127,17 @@ impl Device {
         a_ntt_words: &[u64],
     ) -> Result<GpuCrs, Error> {
         if m_rows == 0 || n_col == 0 || kappa_1 == 0 {
-            return Err(Error::Shape("Akita CRS dimensions must be positive".into()));
+            return Err(Error::Shape("OuterLab71 CRS dimensions must be positive".into()));
         }
-        let rings = m_rows.checked_mul(n_col).ok_or_else(|| Error::Shape("Akita rings overflow".into()))?;
-        let cols = GENERAL_LIMBS.checked_mul(n_col).ok_or_else(|| Error::Shape("Akita cols overflow".into()))?;
+        let rings = m_rows.checked_mul(n_col).ok_or_else(|| Error::Shape("OuterLab71 rings overflow".into()))?;
+        let cols = GENERAL_LIMBS.checked_mul(n_col).ok_or_else(|| Error::Shape("OuterLab71 cols overflow".into()))?;
         let num_scalars = rings
             .checked_mul(LEAF_SCALARS_PER_RING)
-            .ok_or_else(|| Error::Shape("Akita scalars overflow".into()))?;
+            .ok_or_else(|| Error::Shape("OuterLab71 scalars overflow".into()))?;
         let expected_words = kappa_1
             .checked_mul(cols)
             .and_then(|x| x.checked_mul(CRT71_LEN))
-            .ok_or_else(|| Error::Shape("Akita matrix size overflow".into()))?;
+            .ok_or_else(|| Error::Shape("OuterLab71 matrix size overflow".into()))?;
         if a_ntt_words.len() != expected_words {
             return Err(Error::Shape(format!(
                 "A_ntt matrix has {} words, expected {expected_words}",
@@ -152,7 +152,7 @@ impl Device {
 
     /// Tier-1 leaf commitments over raw evaluation words using a VRAM-cached [`GpuCrs`],
     /// returning `m_rows * kappa_1 * CRT71_LEN` canonical CRT evaluation words (`Ring71Acc` slots).
-    pub fn akita_tier1_crt_words(&self, crs: &GpuCrs, evals: &[u64]) -> Result<Vec<u64>, Error> {
+    pub fn outerlab_tier1_crt_words(&self, crs: &GpuCrs, evals: &[u64]) -> Result<Vec<u64>, Error> {
         if evals.len() != crs.num_scalars {
             return Err(Error::Shape(format!("{} evaluations, CRS expects {}", evals.len(), crs.num_scalars)));
         }
@@ -163,20 +163,20 @@ impl Device {
         let err = self.buffer(8)?;
         let out_len = (crs.m_rows * crs.kappa_1 * CRT71_LEN * 8) as u64;
         let obuf = self.buffer(out_len)?;
-        // akita_ajtai.comp: 2 ranks per workgroup, one workgroup per 64-slot CRT chunk (3 per rank group).
+        // outerlab_ajtai.comp: 2 ranks per workgroup, one workgroup per 64-slot CRT chunk (3 per rank group).
         let groups_per_row = crs.kappa_1.div_ceil(2);
         let steps = [
             Step::Upload(&ebuf, in_bytes),
             Step::Upload(&err, &ERR_FLAG_INIT),
             Step::TimerStart,
             Step::Dispatch(
-                Kernel::AkitaDecomposeNtt,
+                Kernel::OuterLab71DecomposeNtt,
                 vec![&ebuf, &limbs, tbuf, &err],
                 [crate::to_u32(crs.rings, "rings")?, crate::to_u32(crs.n_col, "n_col")?, 0, 0],
                 crate::to_u32(crs.rings, "rings")?,
             ),
             Step::Dispatch(
-                Kernel::AkitaAjtai,
+                Kernel::OuterLab71Ajtai,
                 vec![&crs.a_buf, &limbs, &obuf],
                 [
                     crate::to_u32(crs.m_rows, "m_rows")?,
@@ -196,9 +196,9 @@ impl Device {
         })?
     }
 
-    /// [`Self::akita_tier1_crt_words`] over canonical `Fp` evaluations.
-    pub fn akita_tier1_crt_fp(&self, crs: &GpuCrs, evals: &[Fp]) -> Result<Vec<u64>, Error> {
-        self.with_fp_words(evals, |words| self.akita_tier1_crt_words(crs, words))
+    /// [`Self::outerlab_tier1_crt_words`] over canonical `Fp` evaluations.
+    pub fn outerlab_tier1_crt_fp(&self, crs: &GpuCrs, evals: &[Fp]) -> Result<Vec<u64>, Error> {
+        self.with_fp_words(evals, |words| self.outerlab_tier1_crt_words(crs, words))
     }
 }
 

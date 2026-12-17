@@ -11,7 +11,7 @@
 //!   including VRAM-resident [`merkle::GpuMerkleTree`] and [`merkle::GpuSaltedMerkleTree`] that
 //!   download only the root/cap on commit and gather only deduplicated Octopus siblings on open;
 //! * [`ring`]: batched `Ring71` (`Z_{p61}[X]/Phi_71(X)`) 144-slot CRT forward transforms and
-//!   Akita tier-1 commitments backed by VRAM-cached [`ring::GpuCrs`];
+//!   OuterLab71 tier-1 commitments backed by VRAM-cached [`ring::GpuCrs`];
 //! * [`binpcs`]: Phase-F 48-byte addressed `BinMerkleTree`, `GF(2^64)` Möbius + Lin–Chung–Han
 //!   additive Reed–Solomon coset encoder, VRAM-resident BaseFold lockstep sumcheck + codeword
 //!   folding (`GF(2^64) -> GF(2^320)` & `GF(2^320) -> GF(2^320)`), and bit-exact GPU provers for
@@ -132,8 +132,8 @@ pub(crate) enum Kernel {
     MerkleNode = 2,
     KeccakGkrGrid = 3,
     RingNtt = 4,
-    AkitaDecomposeNtt = 5,
-    AkitaAjtai = 6,
+    OuterLab71DecomposeNtt = 5,
+    OuterLab71Ajtai = 6,
     WhirLde = 7,
     WhirFold = 8,
     SaltedMerkleLeaf = 9,
@@ -170,8 +170,8 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 33] = [
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
     (include_bytes!("../shaders/keccak_gkr_grid.spv"), 4, None, false, false),
     (include_bytes!("../shaders/ring_ntt.spv"), 4, None, false, false),
-    (include_bytes!("../shaders/akita_decompose_ntt.spv"), 4, None, false, false),
-    (include_bytes!("../shaders/akita_ajtai.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/outerlab_decompose_ntt.spv"), 4, None, false, false),
+    (include_bytes!("../shaders/outerlab_ajtai.spv"), 3, None, false, false),
     (include_bytes!("../shaders/whir_lde.spv"), 3, None, false, false),
     (include_bytes!("../shaders/whir_fold.spv"), 4, None, false, false),
     (include_bytes!("../shaders/salted_merkle_leaf.spv"), 2, None, false, false),
