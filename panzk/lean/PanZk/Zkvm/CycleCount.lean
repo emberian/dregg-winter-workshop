@@ -75,7 +75,7 @@ theorem counted_run {s t : List Word} {es : List Entry}
 
 #assert_std_axioms counted_run
 
-open PanZk.Zkvm.CycleLanes (Lanes Block rollingFrom step_iff) in
+open PanZk.Zkvm.CycleLanes (Lanes Block step_iff) in
 /-- **A step of the registered counter counts `copies` times.** The Step
     statement of `counterStep` over `copies` lanes, no hash ports, relates
     frames `g` and `f` only if `copies` consecutive counts lead from
@@ -86,7 +86,7 @@ theorem counter_step (h : List Word → List Word) (H : Compress) (copies : Nat)
     (step : Lanes.Step h ⟨counterStep, counterPorts, [], copies⟩ H g f) :
     ∃ es : List Entry, es.length = copies ∧
       Executed (fun s _ t => Counted s t) g.state es f.state ∧
-      rollingFrom H g.digest es = f.digest := by
+      rolling H g.digest es = f.digest := by
   obtain ⟨es, len, run, dig, _⟩ :=
     (step_iff h ⟨counterStep, counterPorts, [], copies⟩ H rfl pos g f).1 step
   refine ⟨es, len, run.mono fun s x t rel => ?_, dig⟩

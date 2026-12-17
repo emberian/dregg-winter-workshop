@@ -74,7 +74,7 @@ def wordCtx (caller actor floor ceil era : BitVec 64) : AuthCtx where
   caller := caller
   grant := ⟨actor, caller, .any, 18446744073709551615#64, floor, ceilOf floor ceil - floor,
     18446744073709551615#64, []⟩
-  target := ⟨0#64, 0#64⟩
+  target := ⟨0, 0⟩
   verifiedEra := era
   amplifier := none
   discharges := []
@@ -656,36 +656,37 @@ theorem Calls.conserved {init final : TabState} {es : List Entry} (h : Calls ini
     simp only [List.map_cons, List.sum_cons]
     omega
 
-variable {A ι : Type} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : CycleCounter.Counter} {coins : List LineFold.E}
 
 /-- **The tab cycle**, as the instance of `CycleSound.reaches_chain` at the
     relation of the emitted circuit under the registered ports, for a
     registration without a Join key. Outside the failure event, an
-    accepted receipt of size `n` whose registered start is the cells of
-    `init` has a history of exactly `n` escrow calls from `init` to the
-    state it publishes, and the rolling digest of the words those calls
-    published and the cells they left is the receipt's digest.
+    accepted receipt of size `n` under a registration whose only start is
+    the cells of `init` has a history of exactly `n` escrow calls from
+    `init` to the state it publishes, and the rolling digest from the leaf
+    digest of those cells of the words those calls published and the cells
+    they left is the receipt's digest.
 
     Undischarged premise: `Residual` (see its docstring for who discharges
     each field). `start` is the receiver's reading of its own registered
-    start state. Nothing here says who authorized a call: each call is
+    start state: the receiver's registration discharges it. Nothing here says who authorized a call: each call is
     `tabStep` at the context its published words spell, and
     `Call.at_context` carries it to a context the receiver holds. -/
 theorem tabs
-    (res : Residual (Relation circuit ports) (fun _ _ _ _ => False) H G k p e)
+    (res : Residual (Relation circuit ports) (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (Relation circuit ports) (fun _ _ _ _ => False) H G k p κ
+    (clean : ¬ Failure A (Relation circuit ports) (fun _ _ _ _ => False) L H G k p κ
       count coins)
-    (init : TabState) (start : e.start a = tabCells init) :
-    e.sfq a ∧ ∃ (es : List Entry) (final : TabState),
+    (init : TabState) (start : ∀ s, e.start a s → s = tabCells init) :
+    ∃ (es : List Entry) (final : TabState),
       es.length = CycleCounter.value count ∧ f.state = tabCells final ∧
-      Calls init es final ∧ rolling H es = f.digest := by
-  obtain ⟨sfq, es, n, exec, roll⟩ := reaches_chain res ok clean
-  rw [start] at exec
+      Calls init es final ∧ rolling H (L (tabCells init)) es = f.digest := by
+  obtain ⟨s, es, st, n, exec, roll⟩ := reaches_chain res ok clean
+  obtain rfl := start s st
   obtain ⟨final, eq, calls⟩ := executed_calls exec
-  exact ⟨sfq, es, final, n, eq, calls, roll⟩
+  exact ⟨es, final, n, eq, calls, roll⟩
 
 /-- **Conservation for an accepted receipt.** With a registered start
     whose settled amount is within its budget (a fact about the start the
@@ -693,19 +694,19 @@ theorem tabs
     and the units still escrowed in the published state add up to the
     units escrowed at the start. Undischarged premise: `Residual`. -/
 theorem tabs_conserved
-    (res : Residual (Relation circuit ports) (fun _ _ _ _ => False) H G k p e)
+    (res : Residual (Relation circuit ports) (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (Relation circuit ports) (fun _ _ _ _ => False) H G k p κ
+    (clean : ¬ Failure A (Relation circuit ports) (fun _ _ _ _ => False) L H G k p κ
       count coins)
-    (init : TabState) (start : e.start a = tabCells init)
+    (init : TabState) (start : ∀ s, e.start a s → s = tabCells init)
     (within : init.settled.toNat ≤ init.budget.toNat) :
     ∃ (es : List Entry) (final : TabState),
       es.length = CycleCounter.value count ∧ f.state = tabCells final ∧
-      rolling H es = f.digest ∧
+      rolling H (L (tabCells init)) es = f.digest ∧
       (es.map fun e => paid e.pub).sum + remaining final = remaining init ∧
       final.asset = init.asset ∧ final.budget = init.budget ∧
       final.payer = init.payer ∧ final.payee = init.payee := by
-  obtain ⟨_, es, final, n, eq, calls, roll⟩ := tabs res ok clean init start
+  obtain ⟨es, final, n, eq, calls, roll⟩ := tabs res ok clean init start
   obtain ⟨sum, _, asset, budget, _, payer, payee⟩ := calls.conserved within
   exact ⟨es, final, n, eq, roll, sum, asset, budget, payer, payee⟩
 

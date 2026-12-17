@@ -15,12 +15,14 @@ experiment whose Base shells are exactly such tables:
 
 * `baseShell`: the statement words `x` of a table on which both pieces
   hold, read as a frame, a size and a carry;
-* `registered e kb start sh`: the experiment `e` with constant start
-  `start`, no anchor to check, and Base shells `sh` under key digest `kb`;
-* `base_field`: `Residual.base` for `registered e k.base start baseShell`,
-  with exactly the type of that field, so an instance of `Residual` for
-  this experiment is `⟨base_field …, step, join, shared, resolve, resolve2⟩`
-  with the other five fields still to discharge.
+* `registered e kb St sh`: the experiment `e` admitting the starts `St`
+  under every anchor, with Base shells `sh` under key digest `kb`;
+* `base_field`: `Residual.base` for `registered e k.base (· = b.start)
+  (baseShell b)`, the constant start, at the leaf digest this template
+  publishes (zero, whatever the start), with exactly the type of that
+  field, so an instance of `Residual` for this experiment is
+  `⟨base_field …, step, join, shared, resolve, resolve2⟩` with the other
+  five fields still to discharge.
 
 What `base_field` does not cover, and who does: that a Base receipt the
 Slab verifier accepts has a table satisfying the key's registered rows
@@ -96,13 +98,13 @@ def baseShell {A : Type} (b : BaseKey) : List E → A → Frame → Counter → 
     f = statementFrame x b.pos b.p.stateOut.length b.p.pub.length b.pad ∧
     n = countOf x (sizeAt b.leaf) ∧ y = carryOf x (carryAt b.leaf)
 
-/-- The experiment `e` for a registration with constant start `start`: no
-    anchor to check, and the shells under key digest `kb` are `sh`. -/
-def registered {A : Type} (e : Experiment A ι) (kb : Digest) (start : List Word)
+/-- The experiment `e` for a registration admitting the starts `St` under
+    every anchor, whose shells under key digest `kb` are `sh`. A constant
+    start is `St := (· = start)`. -/
+def registered {A : Type} (e : Experiment A ι) (kb : Digest) (St : List Word → Prop)
     (sh : List E → A → Frame → Counter → Carry ι → Prop) : Experiment A ι :=
   { e with
-    start := fun _ => start
-    sfq := fun _ => True
+    start := fun _ => St
     shell := fun tape d a f n y => (d = kb ∧ sh tape a f n y) ∨ (d ≠ kb ∧ e.shell tape d a f n y) }
 
 theorem ext5_zero (x : Nat → UInt64) (pos0 : Nat) (h : ∀ j < 5, x (pos0 + j) = 0) : ext5 x pos0 = 0 := by
@@ -112,24 +114,26 @@ theorem ext5_zero (x : Nat → UInt64) (pos0 : Nat) (h : ∀ j < 5, x (pos0 + j)
   simp only [ext5, h0, h1, h2, h3, h4, UInt64.toNat_zero]
   decide +kernel
 
-/-- **`Residual.base` for the registered Base key.** Every Base shell of
-    `registered e k.base b.start (baseShell b)` is at the registered start,
-    with the empty digest, size zero and the neutral carry, and needs no
-    anchor. `hlen` is checked by `work::base` (the start has one word per
+/-- **`Residual.base` for the registered Base key with a constant start.**
+    Every Base shell of `registered e k.base (· = b.start) (baseShell b)`
+    states the start `b.start`, with the digest `Work.Base.template`
+    publishes for a leaf (zero, so the leaf digest is `fun _ _ => 0`), size
+    zero and the neutral carry. `hlen` is checked by `work::base` (the start has one word per
     state word); `hwidth` holds because `cycle::base_bind` passes `WIDTH`
     = 224 as the leaf's width. -/
 theorem base_field {A : Type} (e : Experiment A ι) (k : Keys ι) (b : BaseKey)
     (hlen : b.start.length = b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) :
-    ∀ tape a f n y, (registered e k.base b.start (baseShell b)).shell tape k.base a f n y →
-      (registered e k.base b.start (baseShell b)).sfq a ∧
-      f.state = (registered e k.base b.start (baseShell b)).start a ∧
-      f.digest = (fun _ => 0) ∧ value n = 0 ∧ y = neutral := by
+    ∀ tape a f n y,
+      (registered e k.base (· = b.start) (baseShell b)).shell tape k.base a f n y →
+      ∃ s, (registered e k.base (· = b.start) (baseShell b)).start a s ∧ f.state = s ∧
+        f.digest = (fun (_ : List Word) (_ : Fin 4) => (0 : Word)) s ∧ value n = 0 ∧
+        y = neutral := by
   intro tape a f n y hs
   obtain ⟨-, seg, segL, x, ⟨hW, hL, hX, hW', hX'⟩, rfl, rfl, rfl⟩ | ⟨hne, -⟩ := hs
   · obtain ⟨hst, -, hdig, -⟩ :=
       base_sound b.c b.p false b.start 0 b.pinWord b.pad b.pos b.wordVars seg x (fun _ => hlen) hW hL hX
     obtain ⟨-, hsize, hcarry⟩ := LeafSound.leaf_holds ops b.leaf segL x ops_zero hW' hX'
-    refine ⟨trivial, by simpa [registered] using hst, hdig, ?_, ?_⟩
+    refine ⟨b.start, rfl, by simpa using hst, hdig, ?_, ?_⟩
     · have hz : ∀ i : Fin 5, countOf x (sizeAt b.leaf) i = 0 := fun i => by
         simp only [countOf, sizeAt, hsize i.val i.isLt, word]; rfl
       simp [value, hz]
@@ -151,8 +155,8 @@ example {A : Type} {R : List Word → List Word → List Word → Prop}
     {J : List Word → List Word → List Word → List Word → Prop} {H : Compress} {G : Combine}
     (e : Experiment A ι) (k : Keys ι) (p : Play ι) (b : BaseKey)
     (hlen : b.start.length = b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0)
-    (h : Residual R J H G k p (registered e k.base b.start (baseShell b))) :
-    Residual R J H G k p (registered e k.base b.start (baseShell b)) :=
+    (h : Residual R J (fun _ _ => 0) H G k p (registered e k.base (· = b.start) (baseShell b))) :
+    Residual R J (fun _ _ => 0) H G k p (registered e k.base (· = b.start) (baseShell b)) :=
   { h with base := base_field e k b hlen hwidth }
 
 end PanZk.Zkvm.CycleBase
