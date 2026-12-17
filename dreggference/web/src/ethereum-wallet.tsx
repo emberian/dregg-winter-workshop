@@ -621,8 +621,9 @@ export function EthereumWallet(props: Props) {
   return <div class="eth-wallet">
     <header>
       <div><h1>Portfolio</h1>
-        <div class="eth-chain"><EthCoin/>{network()} <a href="#wallet">Open Solana wallet →</a></div>
-        <p>Use test ETH and a dedicated test passkey.</p>
+        <div class="eth-chain"><EthCoin/>{network()} · test assets</div>
+        <p>Your notes are encrypted to a passkey on this device and your browser makes each proof. You send the
+          transactions from your own Ethereum account, so it pays the gas and is public. Use test ETH and a dedicated test passkey.</p>
       </div>
       <div class="eth-row">
         <Show when={session()} fallback={<Show when={props.controls}>
@@ -904,7 +905,7 @@ export function EthereumWallet(props: Props) {
           <p>The provider sees requests for public vault history. Your browser checks ownership and spent notes locally.</p>
           <div class="eth-tools"><a href="#lab/vault">Inspect a vault →</a>
             <a href="#lab/prover">Benchmark the prover →</a>
-            <Show when={sepolia()}><a href="#ethereum">Ethereum explorer →</a></Show></div>
+            <Show when={sepolia()}><a href="#ethereum">Ethereum proofs →</a></Show></div>
         </section>
       </div>
     </div>
