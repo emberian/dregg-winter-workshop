@@ -18,7 +18,7 @@
 use crate::basefold::CircleP256Profile;
 use crate::field::{PrimeField, Scalar};
 use crate::fields::FpSecp256k1;
-use crate::sidecar::{Sidecar, SidecarError};
+use crate::sidecar::{Opening, Sidecar, SidecarError};
 
 /// The circuit, `QCR1` bytes (FNV-1a-64 5318099407062752957, pinned by `#guard` in Lean).
 pub const SECP256K1_QCIR: &[u8] = include_bytes!("../circuits/secp256k1_ecdsa.qcir");
@@ -85,7 +85,7 @@ pub fn batch<S: Scalar<Base = FpSecp256k1>>(
 /// A prover for one signature in linked mode ([`crate::linked`]): `Q_x | Q_y | e` (the circuit's
 /// `linkRange`) tied to the binary prover by the MAC, `v`, `r`, `s` pinned.
 pub fn linked<S: Scalar<Base = FpSecp256k1>>(profile: CircleP256Profile) -> Result<Sidecar<FpSecp256k1>, SidecarError> {
-    Sidecar::new_linked::<S>(SECP256K1_QCIR, profile)
+    Sidecar::new_linked::<S>(SECP256K1_QCIR, profile, Opening::Batch)
 }
 
 #[cfg(test)]
