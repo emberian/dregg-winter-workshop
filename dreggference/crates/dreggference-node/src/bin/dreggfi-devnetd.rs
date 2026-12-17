@@ -2547,7 +2547,7 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
     let dregg_id = Address::from_str(&dregg_cfg.mint).unwrap().to_bytes();
     let mut status = json!({
             "network": network,
-            "rpc_url": DEFAULT_RPC_URL,
+            "rpc_url": rpc_url,
             "min_security_tier": min_tier_label,
             "dreggfi_program_id": dreggfi_program_id,
             "dsig_verifier_program_id": dsig_verifier_program_id,
