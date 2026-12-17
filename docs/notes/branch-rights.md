@@ -76,7 +76,7 @@ A durable grant that consumes its exercise only at commit may silently allow its
 
 This connects to [joint observations](JointObservation.lean) and [archival privacy](archival-privacy.md). A migration can preserve every one-branch law while changing what someone with both old and new views can establish. An external observer's actual history survives rewriting the effective upgrade history.
 
-One other distinction concerns renewing evidence. Adding an accepted archival predicate about x alone leaves the old acceptance relation on its witnesses unchanged. This does not give a cryptographic security reduction. Preserving an old digest and preserving the authority of an offline claimant to open it uniquely are different goals. Compare [RFC 4998 §5](https://www.rfc-editor.org/rfc/rfc4998.html#section-5) on timestamp versus hash-tree renewal.
+One other distinction concerns renewing evidence. `same_payload` is an elementary logical identity. Adding an accepted archival predicate about x alone leaves the old acceptance relation on its witnesses unchanged. This does not give a cryptographic security reduction. Preserving an old digest and preserving the authority of an offline claimant to open it uniquely are different goals. Compare [RFC 4998 §5](https://www.rfc-editor.org/rfc/rfc4998.html#section-5) on timestamp versus hash-tree renewal.
 
 ## Reproduce
 

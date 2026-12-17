@@ -412,6 +412,14 @@ theorem used_once (p : V → Bool) (s : Option C) (e : Offer V) :
   | some c =>
     by_cases h : hit draw p e c = true <;> simp [tryOffer,Activity.run,answer,h]
 
+-- An outer statement accepting an unchanged inner object cannot remove
+-- alternatives among its old witnesses. Abstract, without security claims.
+theorem same_payload {Payload Witness Stamp : Type}
+    (accept : Payload → Witness → Prop) (archive : Stamp → Payload → Prop)
+    (s : Stamp) (x : Payload) (ok : archive s x) :
+    (fun w => archive s x ∧ accept x w) = accept x := by
+  funext w; exact propext (and_iff_right ok)
+
 
 namespace Examples
 

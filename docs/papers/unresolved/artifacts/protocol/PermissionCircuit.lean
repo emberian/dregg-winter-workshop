@@ -92,4 +92,14 @@ theorem greatest (roster : List I) (all : ∀ i, i ∈ roster) (p : Gates I) :
   have := falls roster all p _ h
   omega
 
+-- One unit is either returned to the payer or credited to the recipient.
+theorem conservation (x : State I) (legs : List I) :
+    (legs.map (fun i => (x i).toNat)).sum +
+    (legs.map (fun i => (!x i).toNat)).sum = legs.length := by
+  induction legs with
+  | nil => rfl
+  | cons i l ih =>
+    simp only [List.map_cons, List.sum_cons, List.length_cons]
+    cases x i <;> simp <;> omega
+
 end PermissionCircuit
