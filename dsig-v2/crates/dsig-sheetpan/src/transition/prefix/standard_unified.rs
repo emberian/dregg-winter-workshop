@@ -1,6 +1,14 @@
 //! Transcript and chained sumchecks of a child's one-table unified argument.
 //! The caller links the four prior claims, binds the initial and final
 //! evaluations and supplies the outer, lookup and FFT terminal equations.
+//!
+//! The child is a Slab proof whose statement header holds its pinned words
+//! and whose prior claims its Keccak and lookup arguments made on the same
+//! transcript, so its unified argument absorbs neither again
+//! (`UnifiedStepCo::bound`) and this recorder absorbs neither: the pins of
+//! the child's unified segment are tied to the absorbed header words by
+//! `Dsig.Sheetpan.Header.template`, and the prior-claim cells to the Keccak
+//! and lookup cells by `standard_claims::prepare_tuple`.
 use crate::bshout::BinExtShoutProof;
 use crate::fft_gkr::{Radix4FftGkrProof, Radix4FftLayerProof};
 use crate::gadgets::{
@@ -410,7 +418,6 @@ fn record_core(
             w[at..at + chunk.len()].copy_from_slice(chunk);
             let start = layout.word_range(main).start + at;
             spec.dynamic_positions.extend(start..start + chunk.len());
-            rec.absorb_witness_words(main, at, chunk);
         }
     } else {
         for (i, &pin) in pins.iter().enumerate() {
@@ -418,7 +425,6 @@ fn record_core(
             Region::write_slot(w, 0, at / 8, 0, E::from_gf64(GF2_64(pin)));
             spec.dynamic_positions
                 .push(layout.word_range(main).start + at);
-            rec.absorb_witness_words(main, at, &[pin]);
         }
         for j in 0..pins.len().min(8) {
             reg.push_lin(
@@ -438,8 +444,9 @@ fn record_core(
     };
     for (i, (z, v)) in prior.iter().enumerate() {
         let start = (PRIOR_WORD + 256 * i) / 8;
-        wr.absorb(start, z);
-        wr.absorb(start + dim, &[*v]);
+        for (j, &x) in z.iter().chain([v]).enumerate() {
+            wr.put(start + j, x);
+        }
     }
     let mut s = Slots::default();
     s.tau_outer = wr.draws(n);
@@ -668,6 +675,7 @@ fn compact_unified_transcript_matches_native() {
             vk_digest: child.spec_digest(),
             dynamic_values: &pins,
             prior_claims: &prior,
+            bound: true,
         };
         let mut native = BinTranscript::new(DOMAIN);
         let (target, _) = co

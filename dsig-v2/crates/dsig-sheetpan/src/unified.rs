@@ -538,6 +538,13 @@ pub struct UnifiedStepCo<'a> {
     pub dynamic_values: &'a [u64],
     /// Prior coprocessor claims folded into this coprocessor's single table sumcheck.
     pub prior_claims: &'a [Claim],
+    /// The transcript this argument runs on already holds the statement words and the prior
+    /// claims, and the argument absorbs neither again: a Slab proof whose statement carries
+    /// the words (`transition::wrap::opening::Key::statement`, absorbed at its head) and whose
+    /// prior claims are those of coprocessors run on the same transcript before this one, each
+    /// point drawn from it and each value absorbed into it by the coprocessor that made the
+    /// claim. Elsewhere the argument absorbs the words and every prior claim itself.
+    pub bound: bool,
 }
 
 impl<'a> UnifiedStepCo<'a> {
@@ -554,13 +561,18 @@ impl<'a> UnifiedStepCo<'a> {
     fn bind_public(&self, h: &mut PublicHeader<'_>) {
         h.absorb_app_digest(LABEL_UNI_BIND, &self.spec.spec_digest());
         h.absorb_app_digest(LABEL_UNI_VK, &self.vk_digest);
-        h.absorb_words(LABEL_UNI_STMT, self.dynamic_values);
+        if !self.bound {
+            h.absorb_words(LABEL_UNI_STMT, self.dynamic_values);
+        }
         h.absorb_count(LABEL_UNI_PRIOR, self.prior_claims.len());
     }
 
     // The prior claims are a transparent run's: their values are public there. A hiding run
     // leaves every claim to the slab's own batch and has none.
     fn absorb_prior(&self, t: &mut BinTranscript) {
+        if self.bound {
+            return;
+        }
         for (z, v) in self.prior_claims {
             t.absorb_ext(LABEL_UNI_PRIOR, z);
             t.absorb_ext(LABEL_UNI_PRIOR, &[*v]);
@@ -2026,7 +2038,7 @@ mod tests {
             let k_proof = sp.run(&keccak_co, &mut xrng, &mut tp).unwrap();
             let prior = sp.take_claims();
             assert_eq!(prior.len(), 2);
-            let uni = UnifiedStepCo { spec: &spec, vk_digest, dynamic_values: &[dyn_val], prior_claims: &prior };
+            let uni = UnifiedStepCo { spec: &spec, vk_digest, dynamic_values: &[dyn_val], prior_claims: &prior, bound: false };
             let bits = Bits { layout: &layout, words: &reference_words };
             let mut old_t = tp.clone();
             let mut new_t = tp.clone();
@@ -2049,7 +2061,7 @@ mod tests {
             let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Classical128, b"u", &mut tv).unwrap();
             sv.run(&keccak_co, &k_proof, &mut tv).map_err(|_| ())?;
             let v_prior = sv.take_claims();
-            let v_uni = UnifiedStepCo { spec: &spec, vk_digest, dynamic_values: &[dyn_val], prior_claims: &v_prior };
+            let v_uni = UnifiedStepCo { spec: &spec, vk_digest, dynamic_values: &[dyn_val], prior_claims: &v_prior, bound: false };
             sv.run(&v_uni, &u_proof, &mut tv).map_err(|_| ())?;
             sv.finish(&op, &mut tv).map_err(|_| ())
         };
@@ -2080,7 +2092,7 @@ mod tests {
         sp.run(&f.keccak_co, &mut rng, &mut tp).unwrap();
         let prior = sp.take_claims();
         for prior_claims in [&prior[..], &[][..]] {
-            let uni = UnifiedStepCo { spec: &f.spec, vk_digest: [7; 50], dynamic_values: &[f.pub_word_val], prior_claims };
+            let uni = UnifiedStepCo { spec: &f.spec, vk_digest: [7; 50], dynamic_values: &[f.pub_word_val], prior_claims, bound: false };
             let (mut a, mut b) = (tp.clone(), tp.clone());
             let (pa, ca) = CoProver::prove(&uni, &bits, &mut rng, &mut a).unwrap();
             let (pb, cb) = uni.prove_in(&bits, &mut rng, &mut Tx::plain(&mut b)).unwrap();
@@ -2131,7 +2143,7 @@ mod tests {
         }
 
         fn co<'a>(spec: &'a UnifiedStepSpec, values: &'a [u64], prior_claims: &'a [Claim]) -> UnifiedStepCo<'a> {
-            UnifiedStepCo { spec, vk_digest: [7; 50], dynamic_values: values, prior_claims }
+            UnifiedStepCo { spec, vk_digest: [7; 50], dynamic_values: values, prior_claims, bound: false }
         }
 
         #[test]
@@ -2190,7 +2202,7 @@ mod tests {
                 transcript: None,
                 squeeze: None,
             };
-            let uni = UnifiedStepCo { spec: &spec, vk_digest: [9; 50], dynamic_values: &[], prior_claims: &[] };
+            let uni = UnifiedStepCo { spec: &spec, vk_digest: [9; 50], dynamic_values: &[], prior_claims: &[], bound: false };
             assert_eq!(uni.hidden_shape(&layout), HiddenShape { sends: fg.sends() + 2 * layout.bit_vars() + 1, products: 0 });
             hidden(&layout, &words, &uni, &uni).unwrap();
             // One codeword position that is not the transform of the coefficients.
@@ -2242,7 +2254,7 @@ mod tests {
                 transcript: None,
                 squeeze: None,
             };
-            let uni = UnifiedStepCo { spec: &spec, vk_digest: [9; 50], dynamic_values: &[], prior_claims: &[] };
+            let uni = UnifiedStepCo { spec: &spec, vk_digest: [9; 50], dynamic_values: &[], prior_claims: &[], bound: false };
             dsig_slab::hidden::two_views::one_view_two_witnesses(&layout, &uni, &table(0x0ff7), &table(0x51ed), &|p: &dsig_slab::hidden::FieldPayload| {
                 p.as_slice().to_vec()
             });

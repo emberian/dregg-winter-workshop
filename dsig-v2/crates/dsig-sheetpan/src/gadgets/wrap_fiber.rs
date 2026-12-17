@@ -729,7 +729,7 @@ mod tests {
             let mut sp = SlabProver::commit(layout.clone(), w, BinTarget::Classical128, b"w", &mut tp).unwrap();
             let kp = sp.run(&keccak, &mut rng, &mut tp).unwrap();
             let prior = sp.take_claims();
-            let uni = UnifiedStepCo { spec: &spec, vk_digest: spec.spec_digest(), dynamic_values: &public, prior_claims: &prior };
+            let uni = UnifiedStepCo { spec: &spec, vk_digest: spec.spec_digest(), dynamic_values: &public, prior_claims: &prior, bound: false };
             let up = sp.run(&uni, &mut rng, &mut tp).unwrap();
             let opening = sp.open(&mut tp).unwrap();
             if stage.q_count > 1 {
