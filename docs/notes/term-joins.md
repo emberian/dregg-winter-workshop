@@ -1,9 +1,8 @@
 # What the Agave fill identifies
 
-Run `uv run --no-project docs/notes/term-joins.py` at the workshop root.
-The [control](term-joins.py) reads the [slot 5 policy](../../panzk/research/bank/fixtures/fill.policy.json)
-and its compressed edge offline. It checks representation agreement. It
-assumes the two files and the public test invoice inputs in
+An offline control read the [slot 5 policy](../../panzk/research/bank/fixtures/fill.policy.json)
+and its compressed edge and checked representation agreement. It
+assumed the two files and the public test invoice inputs in
 `consensus/src/bin/bank-capture.rs`. Bank authentication,
 EVM execution and wallet approval remain separate obligations.
 

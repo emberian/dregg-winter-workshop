@@ -85,16 +85,10 @@ claim. Keep masks and access patterns private on nonpublic inputs.
 ## Reproduce
 
 Use the local well-formed articles from OpenTheory revision
-`7a51b621eacd1bfa75600dac3827f1a1f6a89978`. The [launcher](hol-support.py)
-reuses the existing article reader and builds only a temporary rustc probe.
+`7a51b621eacd1bfa75600dac3827f1a1f6a89978`. A temporary rustc probe
+reused the existing article reader and the in-tree kernel.
 
-```sh
-export DSIG_THREADS=2
-python3 -B docs/notes/hol-support.py
-python3 -B docs/notes/hol-support.py ~/dev/opentheory/data/theories/natural-prime-thm/natural-prime-thm.art
-```
-
-Both runs test a forced bit collision, duplicate keys, identity shadowing,
+Both runs tested a forced bit collision, duplicate keys, identity shadowing,
 and a forged cross-environment reference whose proposed destination agrees
 with the wrong row. They reject a bad output, an unjustified identity,
 a self-reference and an omitted root on the replayed fixtures.

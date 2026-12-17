@@ -1,4 +1,5 @@
-// Run via hol-support.py. The original kernel checks the reference DAG.
+// Measured by splicing the article reader of panzk-zkvm/examples/hol_library.rs
+// ahead of this file; see hol-support.md. The original kernel checks the reference DAG.
 // The alternative checker sees only the arena, environments and obligations.
 type Pair = (u32, u32);
 const SAME: u32 = u32::MAX;

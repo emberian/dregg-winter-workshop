@@ -42,7 +42,7 @@ scripts/board reply proof 3 'The initial scalar still comes from Rust. See docs/
 scripts/board inbox settlement
 scripts/board ack settlement 4
 scripts/board update settlement 2 blocked 'Need the initial scalar derivation in Lean'
-scripts/board post proof all 'The 12-region book changed the candidate routes. Rerun docs/notes/static-routes.py.'
+scripts/board post proof all 'The 12-region book changed the candidate routes. See docs/notes/static-routes.md.'
 scripts/board history proof
 ```
 

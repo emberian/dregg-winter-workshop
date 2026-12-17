@@ -5,15 +5,10 @@ Live Image ML kernel let one update through and refused the other. A
 [receiver written in Res](live-image-cut.res) caught the first one. The
 difference between the forks was a keypress that the counter ignored.
 
-## Run it
+## What ran
 
-From the workshop, point the [driver](live-image-cut.py) at a Live Image ML
-checkout with a locally built `res/build/ressim`. Omit the path for
-`~/dev/live-image-ml`. Add `--trace` for every Res command and answer.
-
-```sh
-python3 docs/notes/live-image-cut.py ~/dev/live-image-ml
-```
+Two `ressim` console sessions, live and revoked, loaded the receiver into a
+Live Image ML image and printed:
 
 ```text
 live | cut = 11 | ["mismatch", "deliver", "duplicate"] | deliveries 1
@@ -23,8 +18,7 @@ revoked | cut = 11 | ["revoked"] | deliveries 0
 I ran the existing arm64 simulator alongside checkout
 `30353fd292c4859453001c778094d74ac063c992`. It runs the listener, keeper,
 counter and outbox from `res/programs/{system.res,residents.res,store.res}`
-and the workshop receiver. Python sends console commands and checks the
-transcript. The receiver makes its decisions inside the image.
+and the workshop receiver. The receiver makes its decisions inside the image.
 
 ## What stayed put
 

@@ -1,6 +1,6 @@
 # Factoring eleven HOL constant checks into 1,687 products
 
-15 December 2026. [Executable experiment](product-provenance.py) on the [checked two-goal HOL parent](p3-panzk.md). The original 8,192-row product harness fit only nine of eleven constant checks. All eleven fit in 2,048 rows after exact factoring. This measures the new arithmetic schedule. The [shared opening](p3-wrapper.md) has its own shape, cost and obligations.
+15 December 2026. Experiment on the [checked two-goal HOL parent](p3-panzk.md). The original 8,192-row product harness fit only nine of eleven constant checks. All eleven fit in 2,048 rows after exact factoring. This measures the new arithmetic schedule. The [shared opening](p3-wrapper.md) has its own shape, cost and obligations.
 
 ## Why this works
 
@@ -45,21 +45,9 @@ The byte reader reconstructs the registers independently from the serialized map
 
 This host replay reads every row. The verifier must independently reconstruct or authenticate the program, the packet and the parent. Checking a digest supplied alongside an untrusted map proves no link to the registered constants. A future proof must bind the *same* row commitment to both relations and account for all padding. Neither obligating a translator to hash a packet nor submitting these rows to the existing product kernel alone establishes the linear relation. The eleven wiring-matrix claims in the parent, other guest checks, transcript, public inputs and hiding are separate obligations. No additional theorem admission or payment is authorized.
 
-## Replay and export
+## Export
 
-Use the original verified fixture. Set `work` to a fresh directory and `lib` to the matching warm PanZK library. Use the ordinary [host reproduction](p3-panzk.md) first to verify the source pair. The probe pins SHA-256 of this particular receipt and registry export. It accepts both the original export and the [reader](../../dreggference/scripts/p3_panzk.rs) with its additional width field, which is dropped before comparing the registry digest.
-
-```sh
-work=$(mktemp -d)
-cp /tmp/dww-p3-evm/panzk-input/{rows.bin,packet.bin} "$work/"
-cp /tmp/dww-guest.wfehhcuC/hol/recursive-guest-vjyip_v5/cold/pair.fp "$work/"
-cp /tmp/dww-p3-evm/pan-constants.bin "$work/"
-# Alternatively regenerate the last file using the matching warm reader
-# rustc --edition=2024 -C codegen-units=1 -L "dependency=$(dirname "$lib")" \
-#   --extern "panzk_zkvm=$lib" dreggference/scripts/p3_panzk.rs -o "$work/read"
-# "$work/read" > "$work/pan-constants.bin"
-DSIG_THREADS=2 RAYON_NUM_THREADS=2 python3 -B docs/notes/product-provenance.py "$work" --out "$work/export"
-```
+The experiment started from the original verified fixture and the [host reproduction](p3-panzk.md). It pinned SHA-256 of that receipt and registry export.
 
 The experiment writes only new files. Integers are little endian.
 

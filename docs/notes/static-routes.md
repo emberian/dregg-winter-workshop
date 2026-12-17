@@ -2,7 +2,7 @@
 
 **Five of the ten wide call widths could leave PointerLink.** The entry region calls each of five chain heads once at most. Each destination has only that one external caller and one adjacent self-loop. The first physical lane is therefore predictable when enabled. This is a compiler candidate for this particular entry point. The census makes no change to execution or proof bytes.
 
-Run `python3 docs/notes/static-routes.py` from the repository root. The [script](static-routes.py) reads the actual [Lean-emitted SVB6 book](../../panzk/crates/panzk-zkvm/artifacts/sem_vm/fixed_point_semvm_verifier.sembook), 189,909 bytes, SHA-256 `354ae5663c77d792d4aaed9c090ecf15e9ae5779bbb3a3c065ee6b6685d3447a`. It cross-checks effect sites against the six port lists and record widths, and propagates constants through WPRG v1 AND/XOR rows including the implicit left-shift recurrence in `add64Row`. Counts are per compiled site, before lane replication. The wrapper's entry call and added VP token channel sit outside the book.
+The census read the actual [Lean-emitted SVB6 book](../../panzk/crates/panzk-zkvm/artifacts/sem_vm/fixed_point_semvm_verifier.sembook), 189,909 bytes, SHA-256 `354ae5663c77d792d4aaed9c090ecf15e9ae5779bbb3a3c065ee6b6685d3447a`. It cross-checked effect sites against the six port lists and record widths, and propagated constants through WPRG v1 AND/XOR rows including the implicit left-shift recurrence in `add64Row`. Counts are per compiled site, before lane replication. The wrapper's entry call and added VP token channel sit outside the book.
 
 ## Which row does each call hit?
 
