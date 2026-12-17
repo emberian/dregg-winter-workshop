@@ -68,10 +68,12 @@ one list of public words (`bankPub`), read by the same lemmas (`inner_eq`, `chil
   structure with the block, so a commitment to it is not something a verifier can evaluate
   against; what varies is the shape, and the shape is the claim.
 
-What is proved for the whole-image key is refinement of the *statement* in both directions, and
-of the *key* in one: a proof under `bankKey s` establishes the fold's statement. That every bank
-the fold accepts has a satisfying trace of `stepCircuit` at its shape is the circuit's
-completeness, which no theorem in `PanZk.Solana` states yet.
+What is proved here for the whole-image key is refinement of the *statement* in both directions,
+and of the *key* in one: a proof under `bankKey s` establishes the fold's statement. The other
+direction of the key, that every bank the fold accepts has a satisfying trace of `stepCircuit` at
+the shape of its table, is `Solana.BankComplete.stepCircuit_complete`, with `fold_iff_key` the two
+directions together; it assumes `TermComplete.TreeFill` (every image's BLAKE3 compressions can be
+filled in), which `ArxFill.treeFill_of_order` reduces to the run order of `termInsts`.
 
 ## The tree-opened key beside the whole-image statement
 
