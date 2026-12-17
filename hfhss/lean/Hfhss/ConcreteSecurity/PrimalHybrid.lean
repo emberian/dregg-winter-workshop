@@ -241,6 +241,16 @@ theorem phBlocksCheck_sound {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {g
       exact ⟨⟨of_decide_eq_true h1, of_decide_eq_true h2, of_decide_eq_true h3, h4, of_decide_eq_true h5⟩,
         ih h6⟩
 
+/-- A certificate whose first block falls short of the cost is rejected; the scan of that block is not
+    needed to see it. -/
+theorem phBlocksCheck_false_of_cost {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {gb : Int}
+    {g₀ X g₁ X' : Nat} {rest : List (Nat × Nat)} (h : decide (PhCost C Tnum Tden gb g₀ X) = false) :
+    phBlocksCheck P C Tnum Tden gb ((g₀, X) :: (g₁, X') :: rest) = false := by
+  show (decide (g₀ < g₁) && decide (g₁ ≤ P.n + 1) && decide (50 ≤ X) &&
+      allFrom (primalExcluded (P.drop (g₁ - 1)) C.kannan) 50 (X - 50) &&
+      decide (PhCost C Tnum Tden gb g₀ X) && phBlocksCheck P C Tnum Tden gb ((g₁, X') :: rest)) = false
+  rw [h]; simp
+
 /-- `PhBlocks` built one block at a time, so that a row proves each block's `allFrom` scan as its own
     kernel evaluation. -/
 theorem phBlocks_cons {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {gb : Int} {g₀ X g₁ X' : Nat}
@@ -260,32 +270,108 @@ theorem phBlocks_cons_fast {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {gb
     PhBlocks P C Tnum Tden gb ((g₀, X) :: (g₁, X') :: rest) :=
   ⟨⟨h1, h2, h3, (primalScanFast_eq (P.drop (g₁ - 1)) C.kannan 50 (X - 50)).symm ▸ h4, h5⟩, hr⟩
 
-/-- Pair table `(Iv.log2 s, ivW s)` for `s, …, s + k - 1`, sharing forced `ivLogPi`, `ivLogE`. -/
-def lwTableA (lpi le : Iv) : Nat → Nat → List (Iv × Iv)
-  | _, 0 => []
-  | s, k + 1 =>
-    forceIv (Iv.log2 s) fun lb =>
-      forceIv ((lpi.add lb).add ((((lb.sub (Iv.const 1)).sub lpi).sub le).smul s)) fun wβ =>
-        (lb, wβ) :: lwTableA lpi le (s + 1) k
+/-- `(lb, ivWL lpi le β lb)` along enclosures `lb` of `log2 s, log2 (s + 1), …`. -/
+def lwOfLogs (lpi le : Iv) : Nat → List Iv → List (Iv × Iv)
+  | _, [] => []
+  | s, lb :: l => forceNat s fun s' => forceIv lb fun lb' => forceIv (ivWL lpi le s' lb') fun wβ =>
+    (lb', wβ) :: lwOfLogs lpi le (s' + 1) l
+
+/-- Pair table `(Iv.log2 s, ivW s)` for `s, …, s + k - 1`, with `log2 β` read from `log2LoTab`. -/
+def lwTableA (lpi le : Iv) (s k : Nat) : List (Iv × Iv) := lwOfLogs lpi le s (ivLog2Range s k)
+
+theorem lwTableA_zero (s : Nat) : lwTableA ivLogPi ivLogE s 0 = [] := by
+  unfold lwTableA; rw [ivLog2Range_eq]; rfl
+
+theorem lwTableA_succ (s m : Nat) :
+    lwTableA ivLogPi ivLogE s (m + 1) = (Iv.log2 s, ivW s) :: lwTableA ivLogPi ivLogE (s + 1) m := by
+  unfold lwTableA
+  rw [ivLog2Range_eq, ivLog2Range_eq, List.range'_succ, List.map_cons]
+  simp only [lwOfLogs, forceNat_eq, forceIv_eq]
+  rfl
+
+/-- The primal test at block size `β` from `lb = log2 β` and `wβ = ivW β`, in natural numbers
+    (`primalOneN_eq`): the positive and negative parts of the signed enclosures enter separately, so
+    the kernel evaluates no `Int` operation beyond reading them. -/
+def primalOneN (n : AtomsN) (a2lo β : Nat) (lb wβ : Iv) : Bool :=
+  forceNat wβ.lo.toNat fun wl => forceNat wβ.hi.toNat fun whp => forceNat (-wβ.hi).toNat fun whn =>
+  forceNat lb.lo.toNat fun lbp => forceNat (-lb.lo).toNat fun lbn =>
+  forceNat (2 * whp + (β - 1) * (2 * n.lqp + n.lEn + lbn)) fun Py =>
+  forceNat (2 * whn + (β - 1) * (2 * n.lqn + n.lEp + lbp)) fun Ny =>
+    Nat.blt 0 wl && Nat.blt 0 a2lo &&
+      (Nat.ble Py Ny || Nat.blt (β * (Py - Ny) * (Py - Ny)) (4 * (β - 1) * a2lo * wl))
+
+theorem primal_lt_cast (β d al wl : Nat) :
+    ((β : Int) * d * d < 4 * ((β : Int) - 1) * al * wl) ↔ β * d * d < 4 * (β - 1) * al * wl := by
+  cases β with
+  | zero =>
+    have : (0 : Int) ≤ (al : Int) * wl := Int.mul_nonneg (Int.natCast_nonneg _) (Int.natCast_nonneg _)
+    simp only [Nat.zero_sub, Nat.mul_zero, Nat.zero_mul, Nat.lt_irrefl, iff_false]
+    intro h
+    have e : 4 * (((0 : Nat) : Int) - 1) * al * wl = -(4 * ((al : Int) * wl)) := by
+      simp only [Int.natCast_zero, Int.zero_sub, Int.mul_assoc]; omega
+    rw [e] at h
+    simp only [Int.natCast_zero, Int.zero_mul] at h
+    omega
+  | succ b =>
+    have e : ((b + 1 : Nat) : Int) - 1 = (b : Int) := by omega
+    rw [e, Nat.add_sub_cancel, ← Int.ofNat_lt]
+    simp only [Int.natCast_mul, Int.cast_ofNat_Int]
+
+theorem primalOneN_eq (a : Atoms) (a2 : Iv) (β : Nat) (lb wβ : Iv) :
+    primalOneN (atomsN a) a2.lo.toNat β lb wβ
+      = (forceIv ((wβ.smul 2).add (((((a.lq).smul 2).sub a.lE).sub lb).smul (β - 1))) fun yβ =>
+          decide (0 < wβ.lo) && decide (0 < a2.lo) &&
+            (decide (yβ.hi ≤ 0) || decide ((β : Int) * yβ.hi * yβ.hi < 4 * ((β : Int) - 1) * a2.lo * wβ.lo))) := by
+  have hw := Int.toNat_sub_toNat_neg wβ.hi
+  have hq := Int.toNat_sub_toNat_neg a.lq.hi
+  have hE := Int.toNat_sub_toNat_neg a.lE.lo
+  have hb := Int.toNat_sub_toNat_neg lb.lo
+  have hX : 2 * a.lq.hi - a.lE.lo - lb.lo
+      = ((2 * a.lq.hi.toNat + (-a.lE.lo).toNat + (-lb.lo).toNat : Nat) : Int)
+        - ((2 * (-a.lq.hi).toNat + a.lE.lo.toNat + lb.lo.toNat : Nat) : Int) := by
+    simp only [Int.natCast_add, Int.natCast_mul, Int.cast_ofNat_Int]; omega
+  have hy : ((wβ.smul 2).add ((((a.lq.smul 2).sub a.lE).sub lb).smul (β - 1))).hi
+      = ((2 * wβ.hi.toNat + (β - 1) * (2 * a.lq.hi.toNat + (-a.lE.lo).toNat + (-lb.lo).toNat) : Nat) : Int)
+        - ((2 * (-wβ.hi).toNat + (β - 1) * (2 * (-a.lq.hi).toNat + a.lE.lo.toNat + lb.lo.toNat) : Nat) : Int) := by
+    show 2 * wβ.hi + ((β - 1 : Nat) : Int) * (2 * a.lq.hi - a.lE.lo - lb.lo) = _
+    rw [hX, Int.mul_sub]
+    simp only [Int.natCast_add, Int.natCast_mul, Int.cast_ofNat_Int]
+    omega
+  simp only [primalOneN, forceNat_eq, forceIv_eq, atomsN]
+  rw [hy]
+  generalize (2 * wβ.hi.toNat + (β - 1) * (2 * a.lq.hi.toNat + (-a.lE.lo).toNat + (-lb.lo).toNat)) = Py
+  generalize (2 * (-wβ.hi).toNat + (β - 1) * (2 * (-a.lq.hi).toNat + a.lE.lo.toNat + lb.lo.toNat)) = Ny
+  rw [Bool.eq_iff_iff]
+  simp only [Bool.and_eq_true, Bool.or_eq_true, Nat.blt_eq, Nat.ble_eq, decide_eq_true_eq]
+  by_cases hpos : 0 < wβ.lo ∧ 0 < a2.lo
+  · have ew : ((wβ.lo.toNat : Nat) : Int) = wβ.lo := Int.toNat_of_nonneg (by omega)
+    have ea : ((a2.lo.toNat : Nat) : Int) = a2.lo := Int.toNat_of_nonneg (by omega)
+    rcases Nat.lt_or_ge Ny Py with hlt | hge
+    · have ed : (Py : Int) - Ny = ((Py - Ny : Nat) : Int) := (Int.ofNat_sub (Nat.le_of_lt hlt)).symm
+      rw [ed, ← ew, ← ea, primal_lt_cast]
+      constructor
+      · rintro ⟨_, h⟩; exact ⟨⟨by omega, by omega⟩, h.elim (fun h => absurd h (by omega)) Or.inr⟩
+      · rintro ⟨_, h⟩; exact ⟨⟨by omega, by omega⟩, h.elim (fun h => absurd h (by omega)) Or.inr⟩
+    · constructor
+      · intro _; exact ⟨hpos, Or.inl (by omega)⟩
+      · intro _; exact ⟨⟨by omega, by omega⟩, Or.inl hge⟩
+  · constructor
+    · rintro ⟨⟨h1, h2⟩, _⟩; exact absurd ⟨by omega, by omega⟩ hpos
+    · rintro ⟨h, _⟩; exact absurd h hpos
 
 def allLwPrefix (a : Atoms) (a2 : Iv) : Nat → Nat → List (Iv × Iv) → Bool
   | _, 0, _ => true
   | _, _ + 1, [] => false
   | s, k + 1, (lb, wβ) :: rest =>
-    forceNat s fun β =>
-      forceIv ((wβ.smul 2).add (((((a.lq).smul 2).sub a.lE).sub lb).smul (β - 1))) fun yβ =>
-        (decide (0 < wβ.lo) && decide (0 < a2.lo) &&
-          (decide (yβ.hi ≤ 0) ||
-            decide ((β : Int) * yβ.hi * yβ.hi < 4 * ((β : Int) - 1) * a2.lo * wβ.lo))) &&
-          allLwPrefix a a2 (β + 1) k rest
+    forceNat s fun β => primalOneN (atomsN a) a2.lo.toNat β lb wβ && allLwPrefix a a2 (β + 1) k rest
 
 theorem allLwPrefix_sound (P : LweParams) (kannan : Bool) :
     ∀ (m k s : Nat), allLwPrefix (atomsOf P) (primalA2 P kannan) s k (lwTableA ivLogPi ivLogE s m) = true →
       allFrom (primalExcluded P kannan) s k = true
   | _, 0, _, _ => rfl
-  | 0, _ + 1, _, h => Bool.noConfusion h
+  | 0, _ + 1, s, h => by rw [lwTableA_zero] at h; exact Bool.noConfusion h
   | m + 1, k + 1, s, h => by
-    rw [lwTableA, forceIv_eq, forceIv_eq, allLwPrefix, forceNat_eq, forceIv_eq, Bool.and_eq_true] at h
+    rw [lwTableA_succ, allLwPrefix, forceNat_eq, primalOneN_eq, forceIv_eq, Bool.and_eq_true] at h
     rw [allFrom, Bool.and_eq_true]
     exact ⟨h.1, allLwPrefix_sound P kannan m k (s + 1) h.2⟩
 
@@ -300,20 +386,87 @@ def phBlocksTabCheck (n : Nat) (C : CostModel) (Tnum Tden : Nat) (gb : Int) (a :
       decide (PhCost C Tnum Tden gb g₀ X) &&
       phBlocksTabCheck n C Tnum Tden gb a tab ((g₁, X') :: rest)
 
-def forceLwList {α : Type} : List (Iv × Iv) → (List (Iv × Iv) → α) → α
+/-- The block-independent part of the primal test at `β`: whether `wβ.lo > 0`, whether `yβ.hi ≤ 0`,
+    `β yβ.hi²` and `4 (β - 1) wβ.lo` (`primalOneN_split`). -/
+def primalRowN (n : AtomsN) (β : Nat) (lb wβ : Iv) : Bool × Bool × Nat × Nat :=
+  forceNat wβ.lo.toNat fun wl => forceNat wβ.hi.toNat fun whp => forceNat (-wβ.hi).toNat fun whn =>
+  forceNat lb.lo.toNat fun lbp => forceNat (-lb.lo).toNat fun lbn =>
+  forceNat (2 * whp + (β - 1) * (2 * n.lqp + n.lEn + lbn)) fun Py =>
+  forceNat (2 * whn + (β - 1) * (2 * n.lqn + n.lEp + lbp)) fun Ny =>
+    (Nat.blt 0 wl, Nat.ble Py Ny, β * (Py - Ny) * (Py - Ny), 4 * (β - 1) * wl)
+
+/-- The primal test of one block at one block size, from its row and `a2.lo⁺`. -/
+def primalTestN (a2lo : Nat) (r : Bool × Bool × Nat × Nat) : Bool :=
+  r.1 && Nat.blt 0 a2lo && (r.2.1 || Nat.blt r.2.2.1 (r.2.2.2 * a2lo))
+
+theorem primalOneN_split (n : AtomsN) (a2lo β : Nat) (lb wβ : Iv) :
+    primalOneN n a2lo β lb wβ = primalTestN a2lo (primalRowN n β lb wβ) := by
+  simp only [primalOneN, primalRowN, primalTestN, forceNat_eq]
+  rw [Nat.mul_right_comm (4 * (β - 1)) a2lo]
+
+/-- The rows of a table of `(log2 β, ivW β)` from `β = s`. -/
+def primalRows (n : AtomsN) : Nat → List (Iv × Iv) → List (Bool × Bool × Nat × Nat)
+  | _, [] => []
+  | s, (lb, wβ) :: l => forceNat s fun s' => primalRowN n s' lb wβ :: primalRows n (s' + 1) l
+
+def forceBool {α : Type} (b : Bool) (k : Bool → α) : α :=
+  match b with
+  | true => k true
+  | false => k false
+
+theorem forceBool_eq {α : Type} (b : Bool) (k : Bool → α) : forceBool b k = k b := by cases b <;> rfl
+
+def forceRows {α : Type} : List (Bool × Bool × Nat × Nat) → (List (Bool × Bool × Nat × Nat) → α) → α
   | [], k => k []
-  | (x, y) :: l, k => forceIv x fun x' => forceIv y fun y' => forceLwList l fun l' => k ((x', y') :: l')
+  | (b, c, x, y) :: l, k => forceBool b fun b' => forceBool c fun c' => forceNat x fun x' => forceNat y fun y' =>
+    forceRows l fun l' => k ((b', c', x', y') :: l')
 
-theorem forceLwList_eq {α : Type} : ∀ (l : List (Iv × Iv)) (k : List (Iv × Iv) → α), forceLwList l k = k l
+theorem forceRows_eq {α : Type} :
+    ∀ (l : List (Bool × Bool × Nat × Nat)) (k : List (Bool × Bool × Nat × Nat) → α), forceRows l k = k l
   | [], _ => rfl
-  | (x, y) :: l, k => by simp [forceLwList, forceIv_eq, forceLwList_eq l]
+  | (b, c, x, y) :: l, k => by simp [forceRows, forceBool_eq, forceNat_eq, forceRows_eq l]
 
-/-- Single-table primal-hybrid certificate check: evaluates `(Iv.log2 β, ivW β)` once for `β ∈ [50, Xmax)`. -/
+/-- `allLwPrefix` over precomputed rows. -/
+def allLwPrefixN (a2lo : Nat) : Nat → List (Bool × Bool × Nat × Nat) → Bool
+  | 0, _ => true
+  | _ + 1, [] => false
+  | k + 1, r :: rest => primalTestN a2lo r && allLwPrefixN a2lo k rest
+
+theorem allLwPrefixN_eq (a : Atoms) (a2 : Iv) : ∀ (k s : Nat) (tab : List (Iv × Iv)),
+    allLwPrefixN a2.lo.toNat k (primalRows (atomsN a) s tab) = allLwPrefix a a2 s k tab
+  | 0, _, _ => rfl
+  | _ + 1, _, [] => rfl
+  | k + 1, s, (lb, wβ) :: rest => by
+    simp only [primalRows, allLwPrefixN, allLwPrefix, forceNat_eq, primalOneN_split,
+      allLwPrefixN_eq a a2 k (s + 1) rest]
+
+/-- `phBlocksTabCheck` over precomputed rows. -/
+def phBlocksTabCheckN (n : Nat) (C : CostModel) (Tnum Tden : Nat) (gb : Int) (a : Atoms)
+    (rows : List (Bool × Bool × Nat × Nat)) : List (Nat × Nat) → Bool
+  | [] => false
+  | (g₀, _) :: [] => decide (PhCost C Tnum Tden gb g₀ 0)
+  | (g₀, X) :: (g₁, X') :: rest =>
+    decide (g₀ < g₁) && decide (g₁ ≤ n + 1) && decide (50 ≤ X) &&
+      forceNat (primalA2A a (n - (g₁ - 1)) C.kannan).lo.toNat (fun a2lo => allLwPrefixN a2lo (X - 50) rows) &&
+      decide (PhCost C Tnum Tden gb g₀ X) &&
+      phBlocksTabCheckN n C Tnum Tden gb a rows ((g₁, X') :: rest)
+
+theorem phBlocksTabCheckN_eq (n : Nat) (C : CostModel) (Tnum Tden : Nat) (gb : Int) (a : Atoms)
+    (tab : List (Iv × Iv)) : ∀ l : List (Nat × Nat),
+      phBlocksTabCheckN n C Tnum Tden gb a (primalRows (atomsN a) 50 tab) l = phBlocksTabCheck n C Tnum Tden gb a tab l
+  | [] => rfl
+  | [(_, _)] => rfl
+  | (g₀, X) :: (g₁, X') :: rest => by
+    simp only [phBlocksTabCheckN, phBlocksTabCheck, forceNat_eq, forceIv_eq, allLwPrefixN_eq,
+      phBlocksTabCheckN_eq n C Tnum Tden gb a tab ((g₁, X') :: rest)]
+
+/-- Single-table primal-hybrid certificate check: evaluates `(Iv.log2 β, ivW β)` and the
+    block-independent part of the primal test once for `β ∈ [50, Xmax)`. -/
 def phBlocksCheckFast (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (gb : Int) (Xmax : Nat)
     (blocks : List (Nat × Nat)) : Bool :=
   forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi => forceIv ivLogE fun le =>
-    forceLwList (lwTableA lpi le 50 (Xmax - 50)) fun tab =>
-      phBlocksTabCheck P.n C Tnum Tden gb a tab blocks
+    forceAtomsN (atomsN a) fun an => forceRows (primalRows an 50 (lwTableA lpi le 50 (Xmax - 50))) fun rows =>
+      phBlocksTabCheckN P.n C Tnum Tden gb a rows blocks
 
 theorem phBlocksTabCheck_sound {P : LweParams} {C : CostModel} {Tnum Tden Xmax : Nat} {gb : Int} :
     ∀ (l : List (Nat × Nat)),
@@ -343,7 +496,7 @@ theorem primalHybridOK_of_fast {P : LweParams} {C : CostModel} {Tnum Tden Xmax :
     {blocks : List (Nat × Nat)} (hT : 0 < Tden) (hW : 0 < w.sum) (hm : 0 < wmax w)
     (hgb : GuessRateOK C w gb) (hgb0 : 0 ≤ gb) (hs : PrimalSlope P) (hhead : blocks.head?.map Prod.fst = some 0)
     (hbl : phBlocksCheckFast P C Tnum Tden gb Xmax blocks = true) : PrimalHybridOK P C Tnum Tden w gb blocks := by
-  simp only [phBlocksCheckFast, forceAtoms_eq, forceIv_eq, forceLwList_eq] at hbl
+  simp only [phBlocksCheckFast, forceAtoms_eq, forceIv_eq, forceAtomsN_eq, forceRows_eq, phBlocksTabCheckN_eq] at hbl
   exact ⟨hT, hW, hm, hgb, hgb0, hs, hhead, phBlocksTabCheck_sound blocks hbl⟩
 
 /-- A certificate from evaluated checks. Each hypothesis is about closed data in a shipped row and is
