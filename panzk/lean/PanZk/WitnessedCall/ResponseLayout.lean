@@ -330,7 +330,7 @@ theorem sseGo_data (v : JVal) (rest : List Bytes) :
   have e4 : ascii "data" = [100, 97, 116, 97] := by decide +kernel
   have e5 : ascii "data:" = [100, 97, 116, 97, 58] := by decide +kernel
   rw [sseGo, dataPrefix]
-  simp [isDataField, e4, e5, dataPrefix, sseGo]
+  simp [isDataField, e4, e5, sseGo]
 
 theorem sseGo_events (evs : List (Bytes × JVal)) (h : ∀ e ∈ evs, PreOk e.1) :
     sseGo false (evs.flatMap eventLines) = some (evs.map fun e => ser e.2) := by

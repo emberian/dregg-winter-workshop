@@ -1,0 +1,440 @@
+//! The witness of a witnessed call's response check: the arena the Lean-emitted response book
+//! (`witnessed_text::response_stream_program`, Lean `PanZk.WitnessedCall.Resp.Stream.book`) reads.
+//!
+//! The book checks; this module only lays out what it checks, from the response's bytes. Nothing
+//! here decides whether a response is acceptable: a layout the bytes do not support makes the
+//! run trap, and Lean `Stream.book_sound` says what a run with outcome `Ok` establishes on any heap.
+//!
+//! **The arena** (Lean `ResponseBody`, `ResponseJson`, `ResponseTree`, `ResponseReveal`).
+//!
+//! * Cells `0 .. 4096`: the string automaton's table (`str_table`, Lean `TextScan.strScanStep`);
+//!   cells `4096 .. 8192`: the second automaton's (Lean `ResponseTree.respStep`). Each row's first
+//!   word is the next state, taken from the public table the book's table region carries.
+//! * The response advice `ra` (the entry's `arg0`): `(plaintext cell, plaintext length)`,
+//!   `(reason length, header list cell)`, `(chunk list cell, body advice cell)`. A header cell is
+//!   `(name length, next)` then `(value length, 0)`, two zero cells ending the list; a chunk cell is
+//!   `(size line length, data length)` then `(next, body offset)`, the last chunk's data length
+//!   `0` and its offset the body's length (Lean `ResponseHttp`).
+//! * The body advice `adv`: `(body stream cell, body length)`; `adv + 1`: `(event list cell, 0)`;
+//!   `adv + 2 + i` for the text reveal `i`: `(text stream cell, salt cell)`.
+//! * The public cells `pub + i`: for a shown reveal `(value stream cell, value length)`, the
+//!   value's canonical serialization; for the committed text `(commitment cell, 0)`, the cell
+//!   holding the commitment's four little-endian words in two cells.
+//! * The body stream (`witnessed_text::stream_words`), the event list (two cells an event:
+//!   `(node, next)` and `(length of the line before its data, 0)`, then two zero cells), and each
+//!   event's parse tree: a value node is two cells `(start, end)` and `(kind, child)` with positions
+//!   in the body stream; an array's child a list of cells `(node, next)` ended by a zero cell; an
+//!   object's child a list of member cells `(node, next)`, `(key start, key length)` ended by two
+//!   zero cells. Kinds: `0` null, `1` true, `2` false, `3` number, `4` string, `5` array, `6`
+//!   object.
+//! * The text stream holds the escaped bytes of the committed text and the salt stream its 32
+//!   bytes.
+
+use crate::sem_vm::{SemEffect, SemVmError, SemVmProgram};
+use crate::witnessed_text::{RESPONSE_TABLE2_CELL, TABLE_CELL, TABLE_ROWS, stream_words};
+
+fn bad<T>(msg: impl Into<String>) -> Result<T, SemVmError> {
+    Err(SemVmError::InvalidProgram(msg.into()))
+}
+
+/// The rows of the public table that the table region with id `region` carries (first word of
+/// each row: the next state).
+pub fn table_rows(prog: &SemVmProgram, region: u64) -> Result<Vec<u64>, SemVmError> {
+    let r = prog.regions().iter().find(|r| r.region_id == region).ok_or_else(|| SemVmError::InvalidProgram(format!("no region {region}")))?;
+    let port = r
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            SemEffect::TableRead(p) => Some(p),
+            _ => None,
+        })
+        .ok_or_else(|| SemVmError::InvalidProgram(format!("region {region} reads no public table")))?;
+    let rows: Vec<u64> = port.rows().map(|r| r[0]).collect();
+    if rows.len() != TABLE_ROWS {
+        return bad(format!("table of region {region} has {} rows", rows.len()));
+    }
+    Ok(rows)
+}
+
+/// One step of a path into a document: an object's key.
+pub type Key<'a> = &'a [u8];
+
+/// A reveal of the book, as the advice and public cells carry it.
+#[derive(Clone, Debug)]
+pub enum ResponseReveal<'a> {
+    /// The first event where the path leads to a value: that value, shown.
+    First(Vec<Key<'a>>),
+    /// The strings the path leads to in the events, concatenated: committed under a salt.
+    Text(Vec<Key<'a>>, [u8; 32]),
+}
+
+/// What a reveal shows or commits, as laid out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Revealed {
+    /// The shown value's canonical serialization.
+    Shown(Vec<u8>),
+    /// The committed text's escaped bytes and its commitment
+    /// (`TurboSHAKE256(salt ‖ escaped text, 0x2A)[0..32]`).
+    Committed { escaped: Vec<u8>, commitment: [u8; 32] },
+}
+
+/// The arena of a response check and where its entry's arguments point.
+pub struct ResponseArena {
+    pub arena: Vec<u64>,
+    /// The response advice cell (the entry's `arg0`).
+    pub ra: u64,
+    /// The body advice cell.
+    pub adv: u64,
+    /// The dechunked body.
+    pub body: Vec<u8>,
+    /// The first public cell (the entry's `arg1`).
+    pub pub_cell: u64,
+    /// What each reveal shows or commits, in order.
+    pub revealed: Vec<Revealed>,
+}
+
+/// A parsed value with its byte span in the body.
+struct Val {
+    kind: u64,
+    start: usize,
+    end: usize,
+    /// Array elements (no key) or object members (`(key start, key length)` of the escaped key).
+    items: Vec<(Option<(usize, usize)>, Val)>,
+}
+
+struct Parser<'a> {
+    b: &'a [u8],
+}
+
+impl Parser<'_> {
+    fn at(&self, p: usize) -> Result<u8, SemVmError> {
+        self.b.get(p).copied().ok_or_else(|| SemVmError::InvalidProgram(format!("the body ends at {p} inside a value")))
+    }
+
+    /// The end of the string whose opening quote is at `p`.
+    fn string_end(&self, mut p: usize) -> Result<usize, SemVmError> {
+        p += 1;
+        loop {
+            match self.at(p)? {
+                b'"' => return Ok(p + 1),
+                b'\\' => p += 2,
+                _ => p += 1,
+            }
+        }
+    }
+
+    fn value(&self, p: usize) -> Result<Val, SemVmError> {
+        let leaf = |kind, end| Ok(Val { kind, start: p, end, items: vec![] });
+        match self.at(p)? {
+            b'n' => leaf(0, p + 4),
+            b't' => leaf(1, p + 4),
+            b'f' => leaf(2, p + 5),
+            b'"' => leaf(4, self.string_end(p)?),
+            b'[' => {
+                let mut items = vec![];
+                let mut q = p + 1;
+                if self.at(q)? != b']' {
+                    loop {
+                        let v = self.value(q)?;
+                        q = v.end;
+                        items.push((None, v));
+                        match self.at(q)? {
+                            b',' => q += 1,
+                            b']' => break,
+                            c => return bad(format!("byte {c} at {q} in an array")),
+                        }
+                    }
+                }
+                Ok(Val { kind: 5, start: p, end: q + 1, items })
+            }
+            b'{' => {
+                let mut items = vec![];
+                let mut q = p + 1;
+                if self.at(q)? != b'}' {
+                    loop {
+                        if self.at(q)? != b'"' {
+                            return bad(format!("no key at {q}"));
+                        }
+                        let ke = self.string_end(q)?;
+                        if self.at(ke)? != b':' {
+                            return bad(format!("no colon at {ke}"));
+                        }
+                        let v = self.value(ke + 1)?;
+                        let key = (q + 1, ke - q - 2);
+                        q = v.end;
+                        items.push((Some(key), v));
+                        match self.at(q)? {
+                            b',' => q += 1,
+                            b'}' => break,
+                            c => return bad(format!("byte {c} at {q} in an object")),
+                        }
+                    }
+                }
+                Ok(Val { kind: 6, start: p, end: q + 1, items })
+            }
+            _ => {
+                let mut q = p;
+                while q < self.b.len() && matches!(self.b[q], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                    q += 1;
+                }
+                if q == p {
+                    return bad(format!("no value at {p}"));
+                }
+                leaf(3, q)
+            }
+        }
+    }
+}
+
+impl Val {
+    /// The member with the escaped key `k`, first one first.
+    fn get<'v>(&'v self, body: &[u8], k: &[u8]) -> Option<&'v Val> {
+        if self.kind != 6 {
+            return None;
+        }
+        self.items.iter().find(|(key, _)| key.is_some_and(|(s, l)| &body[s..s + l] == k)).map(|(_, v)| v)
+    }
+
+    fn at<'v>(&'v self, body: &[u8], path: &[Key<'_>]) -> Option<&'v Val> {
+        path.iter().try_fold(self, |v, k| v.get(body, k))
+    }
+}
+
+/// The arena words, cell by cell.
+struct Cells(Vec<u64>);
+
+impl Cells {
+    fn alloc(&mut self, n: usize) -> u64 {
+        let c = (self.0.len() / 2) as u64;
+        self.0.resize(self.0.len() + 2 * n, 0);
+        c
+    }
+
+    fn set(&mut self, c: u64, a: u64, b: u64) {
+        self.0[2 * c as usize] = a;
+        self.0[2 * c as usize + 1] = b;
+    }
+
+    /// A byte stream at a fresh cell, with two zero cells after it (the book reads a few bytes
+    /// past a stream's end where a list ends).
+    fn stream(&mut self, bytes: &[u8]) -> u64 {
+        let c = self.alloc(0);
+        self.0.extend(stream_words(bytes));
+        self.alloc(2);
+        c
+    }
+
+    /// Lay out the tree of `v`; its node cell.
+    fn tree(&mut self, v: &Val) -> u64 {
+        let t = self.alloc(2);
+        let child = match v.kind {
+            5 => {
+                let cells: Vec<u64> = (0..=v.items.len()).map(|_| self.alloc(1)).collect();
+                for (i, (_, x)) in v.items.iter().enumerate() {
+                    let node = self.tree(x);
+                    self.set(cells[i], node, cells[i + 1]);
+                }
+                cells[0]
+            }
+            6 => {
+                let cells: Vec<u64> = (0..=v.items.len()).map(|_| self.alloc(2)).collect();
+                for (i, (key, x)) in v.items.iter().enumerate() {
+                    let node = self.tree(x);
+                    let (ks, kl) = key.expect("a member has a key");
+                    self.set(cells[i], node, cells[i + 1]);
+                    self.set(cells[i] + 1, ks as u64, kl as u64);
+                }
+                cells[0]
+            }
+            _ => 0,
+        };
+        self.set(t, v.start as u64, v.end as u64);
+        self.set(t + 1, v.kind, child);
+        t
+    }
+}
+
+/// `TurboSHAKE256(salt ‖ value, 0x2A)[0..32]` (Lean `valueCommitBytes`).
+pub fn value_commitment(salt: &[u8; 32], value: &[u8]) -> [u8; 32] {
+    let mut msg = salt.to_vec();
+    msg.extend_from_slice(value);
+    let mut out = [0u8; 32];
+    dsig_field::keccak::turboshake256(&msg, 0x2A, &mut out);
+    out
+}
+
+/// The events of an event-stream body in the form the book reads: an optional line before the
+/// data (`(start, length)`), then `data: `, a JSON value, and an empty line.
+fn events(body: &[u8]) -> Result<Vec<(usize, Val)>, SemVmError> {
+    let p = Parser { b: body };
+    let mut out = vec![];
+    let mut q = 0;
+    while q < body.len() {
+        let pre = if body[q..].starts_with(b"data: ") {
+            0
+        } else {
+            body[q..].iter().position(|&c| c == b'\n').ok_or_else(|| SemVmError::InvalidProgram(format!("no line end after {q}")))?
+        };
+        let d = if pre == 0 { q } else { q + pre + 1 };
+        if !body[d..].starts_with(b"data: ") {
+            return bad(format!("no data line at {d}"));
+        }
+        let v = p.value(d + 6)?;
+        if !body[v.end..].starts_with(b"\n\n") {
+            return bad(format!("no empty line after the event's data at {}", v.end));
+        }
+        q = v.end + 2;
+        out.push((pre, v));
+    }
+    Ok(out)
+}
+
+/// The head and chunks of a chunked HTTP/1.1 response: the reason phrase's length, each header
+/// line's name and value lengths, each chunk's size line and data lengths (the last chunk's data
+/// length `0`). A witness helper: the book's own reading is what a proof establishes.
+struct Framing {
+    reason: usize,
+    headers: Vec<(usize, usize)>,
+    chunks: Vec<(usize, usize)>,
+    body: Vec<u8>,
+}
+
+fn crlf_at(b: &[u8], from: usize) -> Result<usize, SemVmError> {
+    b[from..].windows(2).position(|w| w == b"\r\n").map(|i| from + i).ok_or_else(|| SemVmError::InvalidProgram(format!("no CRLF after {from}")))
+}
+
+fn framing(http: &[u8]) -> Result<Framing, SemVmError> {
+    if !http.starts_with(b"HTTP/1.1 200 ") {
+        return bad("not an HTTP/1.1 200 status line");
+    }
+    let reason = crlf_at(http, 13)? - 13;
+    let mut q = 15 + reason;
+    let mut headers = vec![];
+    loop {
+        let e = crlf_at(http, q)?;
+        if e == q {
+            q += 2;
+            break;
+        }
+        let nl = http[q..e].windows(2).position(|w| w == b": ").ok_or_else(|| SemVmError::InvalidProgram(format!("no colon in the header at {q}")))?;
+        headers.push((nl, e - q - nl - 2));
+        q = e + 2;
+    }
+    let mut chunks = vec![];
+    let mut body = vec![];
+    loop {
+        let e = crlf_at(http, q)?;
+        let n = usize::from_str_radix(std::str::from_utf8(&http[q..e]).unwrap_or("?"), 16)
+            .map_err(|_| SemVmError::InvalidProgram(format!("chunk size at {q}")))?;
+        chunks.push((e - q, n));
+        q = e + 2;
+        if n == 0 {
+            return Ok(Framing { reason, headers, chunks, body });
+        }
+        body.extend_from_slice(&http[q..q + n]);
+        q += n + 2;
+    }
+}
+
+/// The arena of a run of the response book on the plaintext `http` of a chunked event-stream
+/// response, with the reveals `reveals` in the book's order: the tables at cells `0` and `4096`
+/// from the book's table regions `table` and `table2`, then the advice, the public cells, the
+/// plaintext, its head and chunk cells, the body and its trees.
+pub fn response_arena(
+    prog: &SemVmProgram,
+    (table, table2): (u64, u64),
+    http: &[u8],
+    reveals: &[ResponseReveal<'_>],
+) -> Result<ResponseArena, SemVmError> {
+    let mut cells = Cells(vec![0; 2 * 2 * TABLE_ROWS]);
+    for (rows, base) in [(table_rows(prog, table)?, TABLE_CELL), (table_rows(prog, table2)?, RESPONSE_TABLE2_CELL)] {
+        for (v, next) in rows.iter().enumerate() {
+            cells.set(base + v as u64, *next, 0);
+        }
+    }
+    let fr = framing(http)?;
+    let body = &fr.body[..];
+    let ra = cells.alloc(3);
+    let adv = cells.alloc(2 + reveals.len());
+    let pub_cell = cells.alloc(reveals.len());
+    let pt = cells.stream(http);
+    let hcells: Vec<u64> = (0..=fr.headers.len()).map(|_| cells.alloc(2)).collect();
+    for (i, &(nl, vl)) in fr.headers.iter().enumerate() {
+        cells.set(hcells[i], nl as u64, hcells[i + 1]);
+        cells.set(hcells[i] + 1, vl as u64, 0);
+    }
+    let ccells: Vec<u64> = fr.chunks.iter().map(|_| cells.alloc(2)).collect();
+    let mut boff = 0u64;
+    for (i, &(sl, dl)) in fr.chunks.iter().enumerate() {
+        cells.set(ccells[i], sl as u64, dl as u64);
+        cells.set(ccells[i] + 1, ccells.get(i + 1).copied().unwrap_or(0), boff);
+        boff += dl as u64;
+    }
+    let bb = cells.stream(body);
+    cells.set(ra, pt, http.len() as u64);
+    cells.set(ra + 1, fr.reason as u64, hcells[0]);
+    cells.set(ra + 2, ccells[0], adv);
+    cells.set(adv, bb, body.len() as u64);
+
+    let evs = events(body)?;
+    let list: Vec<u64> = (0..=evs.len()).map(|_| cells.alloc(2)).collect();
+    for (i, (pre, v)) in evs.iter().enumerate() {
+        let node = cells.tree(v);
+        cells.set(list[i], node, list[i + 1]);
+        cells.set(list[i] + 1, *pre as u64, 0);
+    }
+    cells.set(adv + 1, list[0], 0);
+
+    let mut revealed = vec![];
+    for (i, r) in reveals.iter().enumerate() {
+        let i = i as u64;
+        match r {
+            ResponseReveal::First(path) => {
+                let v = evs
+                    .iter()
+                    .find_map(|(_, e)| e.at(body, path))
+                    .ok_or_else(|| SemVmError::InvalidProgram(format!("reveal {i}: no event has the path")))?;
+                let ser = body[v.start..v.end].to_vec();
+                let pv = cells.stream(&ser);
+                cells.set(pub_cell + i, pv, ser.len() as u64);
+                revealed.push(Revealed::Shown(ser));
+            }
+            ResponseReveal::Text(path, salt) => {
+                let mut escaped = vec![];
+                for (_, e) in &evs {
+                    if let Some(v) = e.at(body, path).filter(|v| v.kind == 4) {
+                        escaped.extend_from_slice(&body[v.start + 1..v.end - 1]);
+                    }
+                }
+                let commitment = value_commitment(salt, &escaped);
+                let ts = cells.stream(&escaped);
+                let sp = cells.stream(salt);
+                cells.set(adv + 2 + i, ts, sp);
+                let cw = cells.alloc(2);
+                let w: [u64; 4] = core::array::from_fn(|k| u64::from_le_bytes(commitment[8 * k..8 * k + 8].try_into().unwrap()));
+                cells.set(cw, w[0], w[1]);
+                cells.set(cw + 1, w[2], w[3]);
+                cells.set(pub_cell + i, cw, 0);
+                revealed.push(Revealed::Committed { escaped, commitment });
+            }
+        }
+    }
+    Ok(ResponseArena { arena: cells.0, ra, adv, body: fr.body.clone(), pub_cell, revealed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tree_lays_out_nodes_with_spans_and_kinds() {
+        let body = br#"{"a":[1,"x"],"b":null}"#;
+        let v = Parser { b: body }.value(0).unwrap();
+        assert_eq!((v.kind, v.start, v.end), (6, 0, body.len()));
+        let a = v.get(body, b"a").unwrap();
+        assert_eq!((a.kind, a.items.len()), (5, 2));
+        assert_eq!(&body[a.items[1].1.start..a.items[1].1.end], b"\"x\"");
+        assert_eq!(v.at(body, &[b"b"]).unwrap().kind, 0);
+        assert!(v.at(body, &[b"c"]).is_none());
+    }
+}

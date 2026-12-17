@@ -42,6 +42,7 @@ mod fp_bank;
 #[cfg(test)]
 mod fp_ragged;
 pub mod gigacircuit_ram;
+pub mod infer_cycle;
 #[cfg(feature = "full")]
 pub mod lair;
 #[cfg(feature = "full")]
@@ -86,6 +87,7 @@ pub mod uniform_blind_vc;
 pub mod wire;
 #[cfg(feature = "full")]
 pub mod witnessed_call;
+pub mod witnessed_response;
 pub mod witnessed_text;
 pub mod word_ivc;
 pub mod zkhol;
