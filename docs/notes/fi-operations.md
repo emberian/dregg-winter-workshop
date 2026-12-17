@@ -31,9 +31,9 @@ and Fiat–Shamir soundness for that profile are still under study.
 | `dreggfi-bonsai-eth` | persvati | Verify the grant and funding, share the device lock with Solana, journal vouchers and collect against ETH escrow |
 | `dreggfi-lab` | workhorse | Isolated market, projection and tab operations with disposable inputs. The unit runs `protocol_lab_serve`, which is a cargo example of `dreggference-node`, not an installed binary target |
 | `dreggfi-relay` | hbox | Pool ledger, encrypted delivery, wallet submissions, native deposit and PayWord history reconciliation |
-| `dreggfi-sponsor` | hbox | `payword-settlement sponsor`: persistent submission journal, signature budget and worker collection; polls the operator supervisor over Tailscale with requests signed by the fee payer |
+| `dreggfi-sponsor` | hbox | Persistent submission journal, signature budget, verification stages and worker collection |
 | `dreggfi-model` | persvati | GGUF digest and optional client reports |
-| `dreggfi-bonsai` | persvati | One private lease at a time, encrypted GPU projections and durable vouchers; serves the sponsor routes and records a settlement only after its own Devnet read |
+| `dreggfi-bonsai` | persvati | One private lease at a time, encrypted GPU projections and durable vouchers |
 
 The [unit files and gateway](../../dreggference/web/ops) are in the workshop. Caddy lives in `dregg-infra/edge/anchor/Caddyfile`.
 Each network has one description under [ops/network](../../dreggference/web/ops/network): `devnet.json` holds the addresses of these four hosts and `local.json` a loopback stack. The gateway reads its `gateway` object, `market-node` its `market` object and `fi-stack` its `stack` object. No address is compiled into the gateway. The worker listens on loopback only and is reached by its iroh endpoint ID (see Reaching a worker). WSS terminates at the edge. The gateway can observe the grant, sizes and timing. The buyer retains the prompt, secret probes, decryption material and result. The worker learns the lease and encrypted requests. This transport provides no network anonymity guarantee.
@@ -352,51 +352,6 @@ Steps, after the bring-up created the program and pool:
 
 ### Spine settlement on chain
 
-What changed. The relay settles every JoinSplit of `DRGPOOL5` notes with
-opcode 103 (proof consumed on chain, both nullifier markers created, both
-outputs appended), the WIBE sweep included. It creates no `ZkSpineVault`
-and sends none of its instructions; that program is the operatorless
-agent's. A sweep request now carries an SBF-form proof, its bound
-`recipient` and `output_tree: pool5_l1`. A JoinSplit
-asking for `layerless_spine` with `DRGPOOL5` inputs is refused. The
-relay's Dark CoW order book is retired: `/v1/intent/swap` accepts only
-`atomic_flash_swap`, and two wallets trading with each other prove both
-legs under RFQ (opcode 115). The relay holds no maker's fill secret.
-
-What stays with one trusted party: `pqtlsn` fiat escrows. An escrow is a
-CoReceipt note that the relay releases against the notary committee's
-endorsement of a fiat payment; until a program arm checks that
-endorsement on chain, the escrow, its change, its proceeds and the
-`DRGPOOL5` nullifiers its funding spent live only in the relay's ledger
-(the spine tree), and are lost or respendable on `DRGPOOL5` if
-`ledger.json` is lost. Putting only the funding on chain would let the
-maker cancel the escrow on chain (opcode 101) after an off-chain release.
-
-The relayer's note key is `relayer_note.key` in the state directory, 32
-random bytes, `0600`. The program gains opcodes 120 (a publisher appends a pair of association
-roots to its own account of a pool) and 121 (a batch of two association
-proofs checked against those roots, in the transaction of the 103 whose
-links they answer). The relay does not send 120 or 121 yet.
-
-On the fresh deployment, after the relay starts as in Installation:
-
-1. Check the note key: `stat -c %a <state dir>/relayer_note.key` prints
-   `600`, and `relayer_owner_root` in `/v1/status` is that key's owner
-   root (the relay derives it at every start). Add `relayer_note.key` to
-   the key backups; without it the relay's own notes cannot be spent.
-2. Check the routes: a `layerless_spine` request spending `DRGPOOL5`
-   notes answers 400, a `direct_l1` send settles and its signature shows
-   opcode 103 on the explorer, and `/v1/intent/swap` with
-   `settlement_mode: dark_cow_netting` answers 400.
-3. Back up `ledger.json` with the keys: it is the only record of fiat
-   escrows (above).
-
-A second relay can settle `DRGPOOL5` JoinSplits on the same pool: it needs
-the pool's `config.json`, its own funded fee payer and its own note key;
-the verifier keys are on chain, and its `DRGPOOL5` mirror rebuilds from
-the pool's `DRGLEAF1`/`DRGMEMO1` logs. It cannot serve the first relay's
-fiat escrows: they exist only in that relay's ledger.
-
 ### Enrolling an operator
 
 An operator is whoever the program's registry lists: a verified node
@@ -556,6 +511,66 @@ or change a session.
 
 ### Names and grants
 
+Every party in the market is the principal of an ML-DSA-44 key: an
+operator is the key that signs its offers (the key its registry identity
+pins), a buyer and its agent are their own keys. An operator may sell a
+model only under a grant from the deployment's serving root, and an agent
+may spend only under a capped grant from its buyer. `dregg-authmesh` checks
+both grants. The supervisor checks before it signs an offer, the gateway
+checks before it relays one, a native buyer checks before it pays, and the
+counterparty checks each of an agent's purchases
+(`dreggference_node::market_authority`). Grants are `market-grant` files.
+`market-grant` is a `dreggference-node` binary. Eras are UNIX seconds.
+`$P` and `$G` are the program id and cluster genesis from the network
+description.
+
+1. Serving root. On the owner's machine, run
+   `market-grant key --out serving-root.key`. It writes a 32-byte seed
+   (mode 0600) and prints `pin` and `public_key`. Keep the file offline.
+   Check: `market-grant show --key serving-root.key` prints the same pin.
+   Way back: nothing depends on the key until step 2.
+2. Pin it. Add `"authority": {"serve_root": "<pin>"}` to
+   `web/ops/network/devnet.json`. Install that file as the gateway's
+   `network.json` and restart the gateway. Without the key, the gateway
+   relays no worker report as available. Check: the gateway starts, and
+   `/v1/inference/offer` reads `"available":false` until step 4. Way back:
+   remove the key, and every offer is withheld.
+3. Operator key. On the operator host, run
+   `market-grant show --worker-key worker.key`. The printed `public_key` is
+   the offer key, the same key the registry identity pins. Send it to the
+   owner. Check: SHA-256 of those bytes equals the `mldsa44_pk_hash` that
+   `enrol` printed.
+4. Serving grant. The owner runs
+   `market-grant serve --root-key serving-root.key --operator <public_key>
+   --program $P --genesis $G --model-id 1 --expires <UNIX s>
+   --out serve.grant`. The operator installs it as
+   `<operator root>/serve.grant` (mode 0600), adds
+   `"serve_root": "<pin>"` to `offer.json` and restarts the supervisor.
+   Check: the supervisor's `/v1/inference/offer` is `ready` and carries
+   `offer` and `serve_grant`, and the same report passes the gateway. A
+   grant for another key, model, root or deployment leaves the supervisor
+   `offline`. Renewal: before the expiry, issue a new grant, replace the
+   file and restart. Way back: stop the supervisor. Its offers lapse 60 s
+   after its last bank check.
+5. An agent's allowance. The buyer runs `market-grant key --out agent.key`
+   for its agent. The agent's host keeps that key. The buyer then runs
+   `market-grant spend --buyer-key buyer.key --agent <agent public_key>
+   --program $P --genesis $G --model-id 1 --cap <base units>
+   --expires <UNIX s> --out agent.grant` and gives `agent.grant` to the
+   agent. Fund the agent's allowance notes with exactly the cap, under the
+   ledger's allowance step. Check: the agent's first purchase is admitted
+   and the counterparty's book shows its amount. A purchase that would pass
+   the cap, or that comes after the expiry, is refused. Way back: the buyer
+   spends the allowance notes back with the key it also holds.
+
+Names: a scoped name's record pins one of these keys
+(`owner_cap_commit = principal_pin(public_key)`), and a reader checks the
+offer key, or the buyer's and agent's keys, against the name it resolved.
+Registering the operator's, buyer's and agent's names needs a published
+name directory. None is deployed: the relay's directory holds only WIBE
+gate names, and the lab directory registers only its own keys. So there is
+no registration step yet.
+
 ### Sepolia redeploy
 
 Every Ethereum contract is deployed fresh from what the tree builds now; nothing
@@ -602,11 +617,10 @@ lists each operator's escrow terms: `[{"worker": signer address,
    failure. Way back: a failed CREATE spends its nonce and moves every later
    address; start again at step 1.
 6. **Records.** After the last escrow receipt is safe:
-   `cargo run --locked --release -p dreggference-p3 --bin eth-deploy -- verify "$work/plan.json" "$RPC" "$BOOTSTRAP_TX" "$EXITP_TX" "$LAST_ESCROW_TX" "$work/records" dreggference/web/ops/network/devnet.json https://ethereum-sepolia-rpc.publicnode.com dreggference/web/src/flows/eth-service-pins.json`.
+   `cargo run --locked --release -p dreggference-p3 --bin eth-deploy -- verify "$work/plan.json" "$RPC" "$BOOTSTRAP_TX" "$EXITP_TX" "$LAST_ESCROW_TX" "$work/records" dreggference/web/ops/network/devnet.json https://ethereum-sepolia-rpc.publicnode.com`.
    It writes `ethereum-deployment.json` and `inference-deployment.json` and
-   rewrites the description's `ethereum` section,
-   `deployment.ethereum_created` and the buyer's `eth-service-pins.json`
-   (first operator's escrow, worker, kernel, price, code hash). Check: it exits 0.
+   rewrites the description's `ethereum` section and
+   `deployment.ethereum_created`. Check: it exits 0.
 7. **Site and services.** Copy both records over
    `dreggference/web/public/`, rebuild the site (fidemo's build reads the
    records and the description), install both records under

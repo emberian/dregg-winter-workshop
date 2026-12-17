@@ -6,6 +6,7 @@ use dreggference_wire::{
     mldsa44::{mldsa44_verify, MLDSA44_PK_LEN, MLDSA44_SIG_LEN as SIG},
     receipt::sha256,
 };
+use dregg_authmesh::Meter;
 use panzk_zkvm::{
     bushel_host::{
         cap_digest, cap_turn_message, host_bound_message, table_digest, AnchorView, AuthGrant,
@@ -186,8 +187,9 @@ pub(super) fn check(home: &Home, amount: u64) -> Result<()> {
     let held = caps
         .invoke_via_slot(AGENT, HELD, object(host.host_id()), RESERVE)
         .map_err(|e| format!("reserve authority unavailable: {e:?}"))?;
-    if amount == 0
-        || amount > held.cap
+    // One exercise spends the grant, so its meter starts empty: `debit64` admits a positive
+    // amount within the cap.
+    if !Meter::at(0).debit(held, amount)
         || held != &grant(host.host_id(), AGENT, held.cap)
         || caps.slot(OWNER, SOURCE).is_some()
         || caps.slot(OWNER, ROUTE).is_some()
