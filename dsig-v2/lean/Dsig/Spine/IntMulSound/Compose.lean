@@ -113,29 +113,33 @@ root claims. -/
 def toTree1 (co : ColC R) (_ : List R) : Option (BT R × ColC R) :=
   some ((co.2.1, fun k => co.2.2.getD k zero, fun k => (co.2.1, co.2.2.getD k zero)), co)
 
-/-- The segment's runs: global run `ρ` is run `r` of group `g` for `(g, r) = runOf ρ`; `a_k` in
-claim `kOff g + k` at the point `r3` of its base tree's leaf claim, `b_k` in claim
-`K + G + kOff g + k` at `r2`, `c_j` in claim `K + g` at the point `r4_g` of the group's linear
-tree's leaf claim. -/
+/-- The claim of run `r` of group `g`: `a_k` in claim `kOff g + k`, `b_k` in claim
+`K + G + kOff g + k`, `c_j` in claim `K + g`. -/
+def segGrp (g r : Nat) : Nat :=
+  if r < 2 * (P.grp g).K then
+    (if r % 2 = 0 then P.kOff g + r / 2 else P.K + P.G + P.kOff g + r / 2)
+  else P.K + g
+
+/-- The coefficient of bit `s` of run `r` of group `g`. -/
+def segCoef (y : LeafC R) (g r s : Nat) : R :=
+  if r < 2 * (P.grp g).K then
+    (if r % 2 = 0 then
+      (P.grp g).coefA gen ((y.1.2.2 (P.kOff g + r / 2)).1.drop P.n) (r / 2) s
+     else P.coefB y g (r / 2) s)
+  else (P.grp g).coefC gen (((lcBt0 y).2.2 (2 * g + 1)).1.drop P.n) (r - 2 * (P.grp g).K) s
+
+/-- The row point of run `r` of group `g`: `a_k` at the point `r3` of its base tree's leaf
+claim, `b_k` at `r2`, `c_j` at the point `r4_g` of the group's linear tree's leaf claim. -/
+def segPts (y : LeafC R) (g r : Nat) : List R :=
+  if r < 2 * (P.grp g).K then
+    (if r % 2 = 0 then (y.1.2.2 (P.kOff g + r / 2)).1.take P.n else lcR2 y)
+  else ((lcBt0 y).2.2 (2 * g + 1)).1.take P.n
+
+/-- The segment's runs: global run `ρ` is run `r` of group `g` for `(g, r) = runOf ρ`. -/
 def segRuns : Runs (LeafC R) R where
-  grp ρ :=
-    if (P.runOf ρ).2 < 2 * (P.grp (P.runOf ρ).1).K then
-      (if (P.runOf ρ).2 % 2 = 0 then P.kOff (P.runOf ρ).1 + (P.runOf ρ).2 / 2
-       else P.K + P.G + P.kOff (P.runOf ρ).1 + (P.runOf ρ).2 / 2)
-    else P.K + (P.runOf ρ).1
-  coef y ρ s :=
-    if (P.runOf ρ).2 < 2 * (P.grp (P.runOf ρ).1).K then
-      (if (P.runOf ρ).2 % 2 = 0 then
-        (P.grp (P.runOf ρ).1).coefA gen
-          ((y.1.2.2 (P.kOff (P.runOf ρ).1 + (P.runOf ρ).2 / 2)).1.drop P.n) ((P.runOf ρ).2 / 2) s
-       else P.coefB y (P.runOf ρ).1 ((P.runOf ρ).2 / 2) s)
-    else (P.grp (P.runOf ρ).1).coefC gen (((lcBt0 y).2.2 (2 * (P.runOf ρ).1 + 1)).1.drop P.n)
-      ((P.runOf ρ).2 - 2 * (P.grp (P.runOf ρ).1).K) s
-  pts y ρ :=
-    if (P.runOf ρ).2 < 2 * (P.grp (P.runOf ρ).1).K then
-      (if (P.runOf ρ).2 % 2 = 0 then (y.1.2.2 (P.kOff (P.runOf ρ).1 + (P.runOf ρ).2 / 2)).1.take P.n
-       else lcR2 y)
-    else ((lcBt0 y).2.2 (2 * (P.runOf ρ).1 + 1)).1.take P.n
+  grp ρ := P.segGrp (P.runOf ρ).1 (P.runOf ρ).2
+  coef y ρ s := P.segCoef gen y (P.runOf ρ).1 (P.runOf ρ).2 s
+  pts y ρ := P.segPts y (P.runOf ρ).1 (P.runOf ρ).2
 
 /-- The mask's runs: run `2 c` is column `c`'s part of the mask claim `A_g` of its group
 (coefficient `eq(ρ_g, i) basis_t` on bit `t`, `(g, i) = colOf c`), run `2 c + 1` its part of `C`

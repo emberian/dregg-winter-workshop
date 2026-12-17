@@ -257,7 +257,7 @@ import Dsig.Spine.BinPcsPaths
 import Dsig.Spine.SheetpanIvcBridge
 import Dsig.Spine.SheetpanReceiptSlabEmit
 import Dsig.Spine.IntMulOrder
-import Dsig.Spine.IntMulSound.Compose
+import Dsig.Spine.IntMulSound.Sound
 import Dsig.BinField.Poly
 import Dsig.BinField.Algebra
 import Dsig.BinField.Quot
