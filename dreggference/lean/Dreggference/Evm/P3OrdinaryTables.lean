@@ -19,7 +19,7 @@ rests on, in any commutative ring:
   `mono i w` multiplies are the weight of row `i` times the weight of word
   `w`;
 * `entries_bounds`: every row and word an ordinary gate side reads fits
-  those tables, from `P3S03Program.Layout`, `words_length`, `moveRow_fits`,
+  those tables, from `P3S03Program.layout`, `words_length`, `moveRow_fits`,
   `checkpoint_lt` and `address_lt`.
 -/
 namespace Dreggference.Evm.P3OrdinaryTape
@@ -541,10 +541,10 @@ theorem side_fits {row : SlabAndRow} (h : P3S03Program.RowFits row) {l : SlabLin
 
 /-- Every (side, shift, row, word) an ordinary gate side reads has side
 below three, row below 2^14 and word below 2^16. -/
-theorem entries_bounds (lay : P3S03Program.Layout) :
+theorem entries_bounds :
     ∀ e ∈ entries, e.1 < 3 ∧ e.2.2.1 < 16384 ∧ e.2.2.2 < 65536 := by
   have hwl := P3S03Program.words_length
-  have lay' : copies.length ≤ 512 := lay
+  have lay' : copies.length ≤ 512 := P3S03Program.layout
   have hc : copyRow = 4096 := rfl
   have hp : publicRow = 4608 := rfl
   have hs : start = 49152 := rfl

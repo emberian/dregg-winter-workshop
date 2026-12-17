@@ -29,8 +29,8 @@ for the rest (`s03_returns`, `exitp_returns`: from memory holding `tape S` at `0
 after the fetch returns those words), and `Tactics.hoare_to_jaune_run` (on
 `evmCompile_sound_jaune_exit`) carries the result to the bytes.
 
-Hypotheses, and who discharges them: `tight S = true`, and for S03 `P3S03Program.Layout`, are
-evaluated on every build (`#assert_pinned_tape` in `P3GraphPins`, `P3S03Graph.fits`); the
+Hypotheses, and who discharges them: `tight S = true` is evaluated on every build
+(`#assert_pinned_tape` in `P3GraphPins`); the
 lengths of the points and the call-data layout `Calldata` (the transcript's points and `gamma` as
 field elements, then the statement words, or for ExitP the 20 statement projections
 `exitWords pub`) are the calling verifier's; `hc`, `hCode` say the frame runs the compiled
@@ -187,14 +187,14 @@ theorem inputs_scalar (u v : List F) (g : F) (pub : List (BitVec 64)) (hu : u.le
 the packed words of the ordinary S03 gates' constant `ordConst pub u g` and matrix reading
 `ordMatrix pub u g (v.take 22)`, for the gate point `u`, the table point `v`, `gamma` and the 44
 statement words in the call data. -/
-theorem s03_returns (ht : tight s03 = true) (lay : P3S03Program.Layout) (u v : List F) (g : F)
+theorem s03_returns (ht : tight s03 = true) (u v : List F) (g : F)
     (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) (hpub : pub.length = 44)
     (T : Nat → UInt8) (htape : P3OrdinaryProg.Holds T 0x30000 (bs (tape s03))) (hcd : Calldata ctx.calldata (u ++ v ++ [g]) pub)
     (addr : Nat) :
     EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (fun s => ∃ F, Line w F [] s ∧ Above T F) (fun _ => False)
       (Returns (word (rep (ordConst pub u g)) ++ word (rep (ordMatrix pub u g (v.take 22)))))
       (rest 3 (P3NativeOrdinary.progLayout addr (plan s03) 1104 1456).main) := by
-  obtain ⟨hc, hm⟩ := program_ordinary two lay u v g pub hu hv
+  obtain ⟨hc, hm⟩ := program_ordinary two u v g pub hu hv
   rw [← hc, ← hm]
   have hlen : (u ++ v ++ [g]).length = 46 := by simp [hu, hv]
   have hi : Inputs (inputs u v g pub) := inputs_lawful u v g pub
@@ -227,7 +227,7 @@ theorem s03_returns (ht : tight s03 = true) (lay : P3S03Program.Layout) (u v : L
 contract `P3LocalLink` deploys, `progLayout addr (plan s03) 1104 1456`) returns the packed words
 of the ordinary S03 gates' constant and matrix reading, or halts exceptionally or reverts,
 whatever the code at `addr`, unless the tape `tape s03` has an explicit Keccak-256 collision. -/
-theorem whole_s03 (ht : tight s03 = true) (lay : P3S03Program.Layout) (u v : List F) (g : F)
+theorem whole_s03 (ht : tight s03 = true) (u v : List F) (g : F)
     (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) (hpub : pub.length = 44)
     (hcd : Calldata ctx.calldata (u ++ v ++ [g]) pub) (addr : Nat)
     (hk : ¬ Collides (bs (tape s03))) :
@@ -238,14 +238,14 @@ theorem whole_s03 (ht : tight s03 = true) (lay : P3S03Program.Layout) (u v : Lis
   rw [show s03.inputCount = 92 from rfl, show pubStart s03 = 48 from rfl] at hf
   have wf : WF (program s03) 92 48 := ⟨program_reads s03_ok, hf⟩
   exact whole_of_rest wf hk addr 1104 1456 fun w T htape =>
-    s03_returns ht lay u v g pub hu hv hpub T htape hcd addr (w := w)
+    s03_returns ht u v g pub hu hv hpub T htape hcd addr (w := w)
 
 /-- **S03 on the deployed bytes.** For the bytes `code` that `EvmProg.compile` gives for
 `P3NativeOrdinary.prog addr (plan s03)`, a Jaune frame running `code` from the first byte on an
 empty stack, with the call data laid out as `Calldata`, returns exactly
 `word (rep (ordConst pub u g)) ++ word (rep (ordMatrix pub u g (v.take 22)))` if it returns
 normally, or else `tape s03` has an explicit Keccak-256 collision (`Collides`). -/
-theorem s03_frame (ht : tight s03 = true) (lay : P3S03Program.Layout) (u v : List F) (g : F)
+theorem s03_frame (ht : tight s03 = true) (u v : List F) (g : F)
     (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) (hpub : pub.length = 44)
     (hcd : Calldata ctx.calldata (u ++ v ++ [g]) pub) (addr : Nat) (code : ByteArray)
     (hc : (P3NativeOrdinary.prog addr (plan s03)).compile = .ok code) (hCode : ctx.code = code)
@@ -255,7 +255,7 @@ theorem s03_frame (ht : tight s03 = true) (lay : P3S03Program.Layout) (u v : Lis
   by_cases hk : Collides (bs (tape s03))
   · exact .inr hk
   · exact .inl (Tactics.hoare_to_jaune_run hc hCode (returns_obs _) (fun _ h => h.elim)
-      (whole_s03 ht lay u v g pub hu hv hpub hcd addr hk) s hEmpty hEmpty)
+      (whole_s03 ht u v g pub hu hv hpub hcd addr hk) s hEmpty hEmpty)
 
 #assert_std_axioms whole_s03 s03_frame
 

@@ -23,16 +23,17 @@ neighbouring files prove about it:
 
 `program_ordinary` is the first three together and `close_values` adds the
 fourth. Both hold in every integral domain of characteristic two, for every
-statement and every point, under `P3S03Program.Layout` (the copies fit
-before the statement gates; `P3S03Graph.fits` evaluates it on every build).
+statement and every point, with no hypothesis about the graph.
+`P3S03Rounds.close_closed` restates `close_values` with the round gates' and
+the masks' parts in closed form.
 
 What these theorems are about is `den s03.inputCount (program s03).ops`, the
 value of a register of the operation list. `P3OrdinaryEvm.s03_frame` proves
 that the compiled EVM interpreter `P3NativeOrdinary.prog`, with its inputs
 placed as `inputs` says, returns the packed words of those two registers from
-its first byte, unless the tape has an explicit Keccak-256 collision. How the
-round gates' and the masks' parts (`roundConst`, `roundMatrix`, `maskMatrix`)
-are evaluated, on the EVM or in Rust, is not proved.
+its first byte, unless the tape has an explicit Keccak-256 collision. That the
+EVM and Rust evaluators compute the closed forms of the round gates' and the
+masks' parts (`roundConst`, `roundMatrix`, `maskMatrix`) is not proved.
 -/
 namespace Dreggference.Evm.P3OrdinaryTape
 set_option autoImplicit false
@@ -47,24 +48,23 @@ theorem inputs_lawful (u v : List R) (g : R) (pub : List (BitVec 64)) :
 /-- **The two result registers of the ordinary tape's program hold the
 constant and the matrix reading of the ordinary S03 gates**, for the gate
 point `u`, the table point `v` (share selector last), `g` and the statement
-`pub`, with the 92 inputs placed by `inputs`. `Layout` is evaluated by
-`P3S03Graph.fits`. -/
-theorem program_ordinary (two : ∀ x : R, add x x = zero) (lay : Layout) (u v : List R) (g : R)
+`pub`, with the 92 inputs placed by `inputs`. -/
+theorem program_ordinary (two : ∀ x : R, add x x = zero) (u v : List R) (g : R)
     (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) :
     den s03.inputCount (program s03).ops (inputs u v g pub) (program s03).constant =
         ordConst pub u g ∧
       den s03.inputCount (program s03).ops (inputs u v g pub) (program s03).matrix =
         ordMatrix pub u g (v.take 22) := by
   have h := program_den s03_ok two (inputs u v g pub) (inputs_lawful u v g pub)
-  exact ⟨by rw [h.1, constantForm_s03 two _ lay, constantVal_spec two lay u v g pub hu],
-    by rw [h.2.1, matrixForm_eval two s03_ok (s03_bounded lay), matrixVal_spec two lay u v g pub hu hv]⟩
+  exact ⟨by rw [h.1, constantForm_s03 two _, constantVal_spec two u v g pub hu],
+    by rw [h.2.1, matrixForm_eval two s03_ok s03_bounded, matrixVal_spec two u v g pub hu hv]⟩
 
 /-- **The two values the verifier's last check uses, with the tape's
 registers in them.** For the S03 program of a statement, the constant is the
 round gates' constant plus the tape's constant register, and the extension
 of the weights at the logical point (share selector first) is the round
 gates' matrix, plus the tape's matrix register, plus the masks' matrix. -/
-theorem close_values (two : ∀ x : R, add x x = zero) (lay : Layout) (basis : Nat → R)
+theorem close_values (two : ∀ x : R, add x x = zero) (basis : Nat → R)
     (u v : List R) (g e : R) (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) :
     (system basis pub).program.constant u g e =
         add (roundConst pub u g) (den s03.inputCount (program s03).ops (inputs u v g pub)
@@ -73,7 +73,7 @@ theorem close_values (two : ∀ x : R, add x x = zero) (lay : Layout) (basis : N
         add (add (roundMatrix pub u g (v.take 22))
           (den s03.inputCount (program s03).ops (inputs u v g pub) (program s03).matrix))
           (maskMatrix basis u g e (v.take 22)) := by
-  obtain ⟨hc, hm⟩ := program_ordinary two lay u v g pub hu hv
+  obtain ⟨hc, hm⟩ := program_ordinary two u v g pub hu hv
   rw [hc, hm]
   exact ⟨constant_split basis pub u g e, weight_split basis pub u g e _ _⟩
 

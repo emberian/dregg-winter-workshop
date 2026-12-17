@@ -19,7 +19,7 @@ gives the plain sums over the shape's lists of `P3OrdinaryMeaning`:
   at the same rows.
 
 For S03, `fixedForm_eval` evaluates its `fixed` form to `fixedVal`, and
-`s03_bounded` gives the bounds from `P3S03Program.Layout`
+`s03_bounded` gives the bounds from `P3S03Program.layout`
 (`entries_bounds`, `constEntries_bounds`). The optimizer's proposals enter
 only through `Form.checked` (`Form.checked_eval`), the shift selectors
 through their shape tests (`selector_eval`); the graph's lists and
@@ -370,10 +370,10 @@ theorem rowForms_take (n : Nat) :
 /-- **The fixed gates**: the all-ones left sides of the copies and of the
 statement and zero gates, and the projected statement words on the right
 sides of the statement gates. -/
-theorem fixedForm_eval (lay : P3S03Program.Layout) : fixedForm.eval (tableVal s03 inp) = fixedVal inp := by
+theorem fixedForm_eval : fixedForm.eval (tableVal s03 inp) = fixedVal inp := by
   have hg : (P3OrdinaryTape.inp gammaNode).eval (tableVal s03 inp) = inp s03.gammaNode :=
     eval_gamma s03_ok inp
-  have lay' : copies.length ≤ 512 := lay
+  have lay' : copies.length ≤ 512 := P3S03Program.layout
   have hc : copyRow = 4096 := rfl
   have hp : publicRow = 4608 := rfl
   have e9 : (2 : Nat) ^ 9 = 512 := rfl
@@ -475,14 +475,13 @@ theorem constantForm_eval {S : Shape} (hS : S.Ok) (hB : S.Bounded) (inp : Nat �
     show total (S.constEntries.map (constVal S inp)) = _ from hr]
 
 omit two in
-/-- The S03 sides are below three and its rows and words fit the tables, by
-`P3S03Program.Layout`. -/
-theorem s03_bounded (lay : P3S03Program.Layout) : s03.Bounded := by
+/-- The S03 sides are below three and its rows and words fit the tables. -/
+theorem s03_bounded : s03.Bounded := by
   have h14 : 2 ^ s03.rowBits = 16384 := by decide
   have h16 : 2 ^ s03.wordBits = 65536 := by decide
   refine ⟨fun e he => ?_, fun e he => ?_⟩
   · rw [h14, h16]
-    exact entries_bounds lay e he
+    exact entries_bounds e he
   · rw [h14]
     have hc : s03.constEntries = constEntries := by simp only [s03]
     rw [hc] at he
@@ -490,10 +489,10 @@ theorem s03_bounded (lay : P3S03Program.Layout) : s03.Bounded := by
     exact ⟨this.1, Nat.lt_trans this.2 (by decide)⟩
 
 /-- `constantForm_eval` for S03, its `fixed` form evaluated to `fixedVal`. -/
-theorem constantForm_s03 (inp : Nat → R) (lay : P3S03Program.Layout) :
+theorem constantForm_s03 (inp : Nat → R) :
     (constantForm s03).eval (tableVal s03 inp) = constantVal s03 inp (fixedVal inp) := by
-  rw [constantForm_eval two s03_ok (s03_bounded lay) inp]
-  exact congrArg (constantVal s03 inp) (fixedForm_eval two inp lay)
+  rw [constantForm_eval two s03_ok s03_bounded inp]
+  exact congrArg (constantVal s03 inp) (fixedForm_eval two inp)
 
 end Two
 

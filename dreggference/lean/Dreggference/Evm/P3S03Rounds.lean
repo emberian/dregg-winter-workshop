@@ -212,8 +212,8 @@ point (share coordinate `v[22]` lowest) is the round gates' closed form, plus
 the tape's matrix register, plus the masks' closed form
 (`P3MaskClosed.maskClosed`, 22 rounds, masks from word 65024). What the
 closing check still needs is that each evaluator computes these closed forms
-and runs the tape. `lay` is evaluated by `P3S03Graph.fits` on every build. -/
-theorem close_closed (two : ∀ x : R, add x x = zero) (lay : P3S03Program.Layout) (basis : Nat → R)
+and runs the tape. Nothing about the concrete graph is assumed. -/
+theorem close_closed (two : ∀ x : R, add x x = zero) (basis : Nat → R)
     (u v : List R) (g e : R) (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) :
     (P3S03Program.system basis pub).program.constant u g e =
         add (krConstClosed s03Cells (u.take 6) ((u.drop 6).take 5) (u.drop 11) g)
@@ -227,7 +227,7 @@ theorem close_closed (two : ∀ x : R, add x x = zero) (lay : P3S03Program.Layou
             ((v.take 22).drop 6)) := by
   rw [← roundConst_closed two pub u g hu, ← roundMatrix_closed two pub u (v.take 22) g hu (by simp [hv]),
     ← P3MaskClosed.maskMatrix_closed two basis u (v.take 22) g e hu (by simp [hv])]
-  exact close_values two lay basis u v g e pub hu hv
+  exact close_values two basis u v g e pub hu hv
 
 end Ring
 

@@ -20,10 +20,12 @@ import Dreggference.Evm.P3S03Graph
   applies to it.
 * `sound` puts these together with `native_or_pcs`.
 
-`Layout` is the one fact about the graph these proofs take as a hypothesis:
-the copies fit before the statement gates. `P3S03Graph.fits` evaluates it on
-every build and the Rust parser accepts exactly 384 copies, but no proof
-term establishes it. `words_length` proves the matching fact for the rows.
+No fact about the concrete graph is assumed. `layout` proves from the
+structure of the checkpoints that the copies fit before the statement gates
+(at most 384 of the 512 rows: only the eight capacity lanes of each port's
+first state can be copies), and `words_length` the matching fact for the
+rows. `P3S03Graph.fits` still checks the emitted graph on every build for the
+Rust reader's sake.
 -/
 namespace Dreggference.Evm.P3S03Program
 set_option autoImplicit false
@@ -249,15 +251,244 @@ set_option maxRecDepth 100000 in
 /-- The 2,195 relocated rows end before the copies. -/
 theorem words_length : words.length = 2195 := by decide +kernel
 
-/-- The copies end before the statement gates. The kernel runs out of memory
-deciding this, so it stays a hypothesis: `P3S03Graph.fits` evaluates it in
-compiled code on every build of that file (the count is 384), and the Rust
-parser reads exactly 384 copies from the pinned bytes. -/
-def Layout : Prop := copies.length ≤ publicAt - copyAt
-
 theorem ports : portCount = 48 := by
   unfold portCount
   rw [layout_sizes.1, layout_sizes.2.1]
+
+/-! ## The copies fit before the statement gates
+
+A checkpoint lane is a copy when its word lives elsewhere. `address` puts a
+word above the zero word at the first lane that carries it, so a lane is not a
+copy when no earlier lane carries its word. The words of all lanes but the
+eight capacity lanes of each port's first state are distinct (`lane_index`),
+and a capacity lane carries the zero word or a capacity output of the port
+before (`lane_index_capacity`). So only those 8 · 48 = 384 lanes can be
+copies, and they fit in the 512 rows from `copyAt`. -/
+
+private theorem kc : kCount = 42 := layout_sizes.1
+
+/-- The physical word of logical word `kBase s + j` of a Keccak-256 port. -/
+private theorem physical_k {s j : Nat} (hs : s < 42) (hj : j < 625) :
+    physical (kBase s + j) =
+      if j < 17 then kStart s + j
+      else if j < 25 then (if kSecond s then kStart (s - 1) + 42 + j else zeroWord)
+      else if 300 ≤ j ∧ j < 325 then kStart s + 17 + (j - 300)
+      else if 600 ≤ j then kStart s + 42 + (j - 600)
+      else wordCount := by
+  have e1 : ¬ kBase s + j < kBase 0 := by unfold kBase; omega
+  have e2 : kBase s + j < tBase 0 := by unfold tBase kBase; rw [kc]; omega
+  have e3 : (kBase s + j - kBase 0) / 625 = s := by unfold kBase; omega
+  have e4 : (kBase s + j - kBase 0) % 625 = j := by unfold kBase; omega
+  unfold physical
+  rw [ite_eq_right e1, ite_eq_left e2]
+  simp only [e3, e4, Bool.and_eq_true, decide_eq_true_eq]
+
+/-- The physical word of logical word `tBase s + j` of a TurboSHAKE port. -/
+private theorem physical_t {s j : Nat} (hs : s < 6) (hj : j < 325) :
+    physical (tBase s + j) =
+      if j < 17 then tStart s + j
+      else if j < 25 then zeroWord
+      else if 300 ≤ j then tStart s + 17 + (j - 300)
+      else wordCount := by
+  have e1 : ¬ tBase s + j < kBase 0 := by unfold tBase kBase; omega
+  have e2 : ¬ tBase s + j < tBase 0 := by unfold tBase; omega
+  have e3 : (tBase s + j - tBase 0) / 325 = s := by unfold tBase; omega
+  have e4 : (tBase s + j - tBase 0) % 325 = j := by unfold tBase; omega
+  unfold physical
+  rw [ite_eq_right e1, ite_eq_right e2]
+  simp only [e3, e4]
+
+/-- The word index of every checkpoint lane outside the eight capacity lanes
+of a port's first state, in closed form. -/
+theorem lane_index {p off j : Nat} (hp : p < 48) (ho : off ∈ quarterOffsets p) (hj : j < 25)
+    (hn : ¬ (off = 0 ∧ 17 ≤ j)) :
+    (p < 42 ∧ off = 0 ∧ quarterIndex p off j = 860 + 67 * p + j) ∨
+    (p < 42 ∧ off = 150 ∧ quarterIndex p off j = 3926 + 50 * p + j) ∨
+    (p < 42 ∧ off = 300 ∧ quarterIndex p off j = 877 + 67 * p + j) ∨
+    (p < 42 ∧ off = 450 ∧ quarterIndex p off j = 3951 + 50 * p + j) ∨
+    (p < 42 ∧ off = 600 ∧ quarterIndex p off j = 902 + 67 * p + j) ∨
+    (42 ≤ p ∧ off = 0 ∧ quarterIndex p off j = 3674 + 42 * (p - 42) + j) ∨
+    (42 ≤ p ∧ off = 150 ∧ quarterIndex p off j = 6026 + 25 * (p - 42) + j) ∨
+    (42 ≤ p ∧ off = 300 ∧ quarterIndex p off j = 3691 + 42 * (p - 42) + j) := by
+  have wc : wordCount = 3926 := layout_sizes.2.2
+  have q : ∀ o, o ≠ 150 → o ≠ 450 → quarterIndex p o j =
+      physical ((if p < 42 then kBase p else tBase (p - 42)) + o + j) := by
+    intro o h1 h2
+    unfold quarterIndex portIndex
+    rw [kc, ite_eq_right h1, ite_eq_right h2]
+  have q150 : quarterIndex p 150 j =
+      if p < 42 then wordCount + 50 * p + j else wordCount + 50 * 42 + 25 * (p - 42) + j := by
+    unfold quarterIndex
+    rw [kc, ite_eq_left rfl]
+  have q450 : quarterIndex p 450 j = wordCount + 50 * p + 25 + j := by
+    unfold quarterIndex
+    rw [ite_eq_right (by decide), ite_eq_left rfl]
+  unfold quarterOffsets at ho
+  rw [kc] at ho
+  by_cases k : p < 42
+  · rw [ite_eq_left k] at ho
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ho
+    rcases ho with rfl | rfl | rfl | rfl | rfl
+    · have h : quarterIndex p 0 j = 860 + 67 * p + j := by
+        rw [q 0 (by decide) (by decide), ite_eq_left k, Nat.add_zero, physical_k k (by omega),
+          ite_eq_left (by omega)]
+        unfold kStart zeroWord; omega
+      omega
+    · rw [q150, ite_eq_left k]; omega
+    · have h : quarterIndex p 300 j = 877 + 67 * p + j := by
+        rw [q 300 (by decide) (by decide), ite_eq_left k, Nat.add_assoc, physical_k k (by omega),
+          ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
+        unfold kStart zeroWord; omega
+      omega
+    · rw [q450]; omega
+    · have h : quarterIndex p 600 j = 902 + 67 * p + j := by
+        rw [q 600 (by decide) (by decide), ite_eq_left k, Nat.add_assoc, physical_k k (by omega),
+          ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+          ite_eq_left (by omega)]
+        unfold kStart zeroWord; omega
+      omega
+  · rw [ite_eq_right k] at ho
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ho
+    rcases ho with rfl | rfl | rfl
+    · have h : quarterIndex p 0 j = 3674 + 42 * (p - 42) + j := by
+        rw [q 0 (by decide) (by decide), ite_eq_right k, Nat.add_zero, physical_t (by omega) (by omega),
+          ite_eq_left (by omega)]
+        have := kc; unfold tStart kStart zeroWord; omega
+      omega
+    · rw [q150, ite_eq_right k]; omega
+    · have h : quarterIndex p 300 j = 3691 + 42 * (p - 42) + j := by
+        rw [q 300 (by decide) (by decide), ite_eq_right k, Nat.add_assoc, physical_t (by omega) (by omega),
+          ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
+        have := kc; unfold tStart kStart zeroWord; omega
+      omega
+
+/-- The eight capacity lanes of a port's first state read the zero word or,
+for a second block, the capacity output of the port before. -/
+theorem lane_index_capacity {p j : Nat} (hp : p < 48) (hj : j < 25) (h17 : 17 ≤ j) :
+    quarterIndex p 0 j = zeroWord ∨
+    (1 ≤ p ∧ p < 42 ∧ quarterIndex p 0 j = 902 + 67 * (p - 1) + j) := by
+  have q : quarterIndex p 0 j = physical ((if p < 42 then kBase p else tBase (p - 42)) + j) := by
+    unfold quarterIndex portIndex
+    rw [kc, ite_eq_right (by decide), ite_eq_right (by decide), Nat.add_zero]
+  by_cases k : p < 42
+  · have h : quarterIndex p 0 j = if kSecond p then kStart (p - 1) + 42 + j else zeroWord := by
+      rw [q, ite_eq_left k, physical_k k (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
+    cases e : kSecond p
+    · rw [e] at h
+      exact Or.inl h
+    · rw [e, ite_eq_left rfl] at h
+      have : p ≠ 0 := by rintro rfl; exact absurd e (by decide)
+      have hz : zeroWord = 859 := rfl
+      unfold kStart at h
+      omega
+  · have h : quarterIndex p 0 j = zeroWord := by
+      rw [q, ite_eq_right k, physical_t (by omega) (by omega), ite_eq_right (by omega),
+        ite_eq_left (by omega)]
+    exact Or.inl h
+
+/-- The checkpoint lanes of port `p`. -/
+private def portLanes (p : Nat) : List (Nat × Nat) :=
+  (quarterOffsets p).flatMap fun off =>
+    (List.range 25).map fun j => (quarterIndex p off j, cell p (firstRound p + off / 25) j)
+
+private theorem checkpoints_eq : checkpoints = (List.range 48).flatMap portLanes := by
+  unfold checkpoints portLanes
+  rw [ports]
+
+/-- **A checkpoint lane outside the eight capacity lanes of a port's first
+state lives at its own word's address**: no earlier lane carries its word,
+because the other lanes' words are distinct (`lane_index`) and a capacity lane
+carries the zero word or a word of an earlier port (`lane_index_capacity`). -/
+theorem address_lane {p off j : Nat} (hp : p < 48) (ho : off ∈ quarterOffsets p) (hj : j < 25)
+    (hn : ¬ (off = 0 ∧ 17 ≤ j)) :
+    address (quarterIndex p off j) = cell p (firstRound p + off / 25) j := by
+  have hi := lane_index hp ho hj hn
+  have hz : zeroWord = 859 := rfl
+  unfold address
+  rw [ite_eq_right (by omega), checkpoints_eq, show 48 = (p + 1) + (47 - p) by omega, List.range_add,
+    List.flatMap_append, List.find?_append]
+  have mem : (quarterIndex p off j, cell p (firstRound p + off / 25) j) ∈
+      (List.range (p + 1)).flatMap portLanes :=
+    List.mem_flatMap.2 ⟨p, List.mem_range.2 (by omega),
+      List.mem_flatMap.2 ⟨off, ho, List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩⟩⟩
+  cases hx : ((List.range (p + 1)).flatMap portLanes).find? (·.1 == quarterIndex p off j) with
+  | none => exact absurd (List.find?_eq_none.1 hx _ mem) (by simp)
+  | some x =>
+    rw [Option.some_or]
+    have he := List.find?_some hx
+    obtain ⟨a, ha, hx'⟩ := List.mem_flatMap.1 (List.mem_of_find?_eq_some hx)
+    obtain ⟨off', ho', hx'⟩ := List.mem_flatMap.1 hx'
+    obtain ⟨j', hj', rfl⟩ := List.mem_map.1 hx'
+    have ha := List.mem_range.1 ha
+    have hj' := List.mem_range.1 hj'
+    have he : quarterIndex a off' j' = quarterIndex p off j := by simpa using he
+    by_cases hn' : off' = 0 ∧ 17 ≤ j'
+    · obtain ⟨rfl, h17⟩ := hn'
+      have hc := lane_index_capacity (p := a) (by omega) hj' h17
+      omega
+    · have hi' := lane_index (p := a) (by omega) ho' hj' hn'
+      obtain ⟨rfl, rfl, rfl⟩ : a = p ∧ off' = off ∧ j' = j := by omega
+      rfl
+
+private theorem filter_flatMap_le {α β : Type} (P : β → Bool) (G : α → List β) (k : Nat) :
+    ∀ l : List α, (∀ a ∈ l, ((G a).filter P).length ≤ k) → ((l.flatMap G).filter P).length ≤ k * l.length
+  | [], _ => Nat.zero_le _
+  | a :: l, h => by
+    rw [List.flatMap_cons, List.filter_append, List.length_append, List.length_cons, Nat.mul_succ]
+    have := filter_flatMap_le P G k l fun b hb => h b (List.mem_cons_of_mem a hb)
+    have := h a List.mem_cons_self
+    omega
+
+/-- Only the eight capacity lanes of a port's first state can be copies. -/
+private theorem port_copies {p : Nat} (hp : p < 48) :
+    ((portLanes p).filter fun c => address c.1 != c.2).length ≤ 8 := by
+  have own : ∀ off j, off ∈ quarterOffsets p → j < 25 → ¬ (off = 0 ∧ 17 ≤ j) →
+      (address (quarterIndex p off j) != cell p (firstRound p + off / 25) j) = false := by
+    intro off j ho hj hn
+    rw [address_lane hp ho hj hn]
+    exact bne_self_eq_false _
+  have offs : quarterOffsets p = 0 :: (if p < kCount then [150, 300, 450, 600] else [150, 300]) := by
+    unfold quarterOffsets
+    split <;> rfl
+  unfold portLanes
+  have r0 : ((List.range 17).map fun j => (quarterIndex p 0 j, cell p (firstRound p + 0 / 25) j)).filter
+      (fun c => address c.1 != c.2) = [] := by
+    refine List.filter_eq_nil_iff.2 fun c hc => ?_
+    obtain ⟨j, hj, rfl⟩ := List.mem_map.1 hc
+    have hj := List.mem_range.1 hj
+    rw [own 0 j (by rw [offs]; exact List.mem_cons_self) (by omega) (by omega)]
+    decide
+  have rest : (((if p < kCount then [150, 300, 450, 600] else [150, 300]).flatMap fun off =>
+      (List.range 25).map fun j => (quarterIndex p off j, cell p (firstRound p + off / 25) j)).filter
+      (fun c => address c.1 != c.2)) = [] := by
+    refine List.filter_eq_nil_iff.2 fun c hc => ?_
+    obtain ⟨off, ho, hc⟩ := List.mem_flatMap.1 hc
+    obtain ⟨j, hj, rfl⟩ := List.mem_map.1 hc
+    have hj := List.mem_range.1 hj
+    have h0 : off ≠ 0 := by
+      split at ho <;> simp only [List.mem_cons, List.not_mem_nil, or_false] at ho <;> omega
+    rw [own off j (by rw [offs]; exact List.mem_cons_of_mem _ ho) (by omega) (by omega)]
+    decide
+  have r25 : List.range 25 = List.range 17 ++ (List.range 8).map (17 + ·) :=
+    List.range_add (n := 17) (m := 8)
+  rw [offs, List.flatMap_cons, List.filter_append, List.length_append, rest, r25, List.map_append,
+    List.filter_append, List.length_append, r0]
+  have := List.length_filter_le (fun c : Nat × Nat => address c.1 != c.2)
+    ((List.map (fun x => 17 + x) (List.range 8)).map fun j =>
+      (quarterIndex p 0 j, cell p (firstRound p + 0 / 25) j))
+  simp only [List.length_map, List.length_range] at this
+  simp only [List.length_nil]
+  omega
+
+/-- **The 384 checkpoint copies fit in the 512 rows before the statement
+gates**, for the concrete graph, by its structure. -/
+theorem layout : copies.length ≤ publicAt - copyAt := by
+  unfold copies
+  rw [List.length_map, checkpoints_eq]
+  have := filter_flatMap_le (fun c => address c.1 != c.2) portLanes 8 (List.range 48)
+    fun a ha => port_copies (List.mem_range.1 ha)
+  rw [List.length_range] at this
+  exact Nat.le_trans this (by decide)
 
 private theorem sizes : P3S03Graph.start = 49152 ∧ copyAt = 53248 ∧ publicAt = 53760 ∧
     gateCount = 65536 := ⟨rfl, rfl, rfl, rfl⟩
@@ -296,12 +527,12 @@ theorem rowAt_zero (pub : List (BitVec 64)) : rowAt pub (publicAt + 44) = zeroGa
     ite_eq_right (by omega), ite_eq_left rfl]
 
 /-- Every listed gate is the gate at its index, and its index is a gate. -/
-theorem rowAt_mem {pub : List (BitVec 64)} (hp : pub.length = 44) (lay : Layout)
+theorem rowAt_mem {pub : List (BitVec 64)} (hp : pub.length = 44)
     {g : Nat × SlabAndRow} (hg : g ∈ gates pub) : rowAt pub g.1 = g.2 ∧ g.1 < gateCount := by
   have hports := ports
   obtain ⟨hs, hc, hq, hn⟩ := sizes
   have l1 : words.length ≤ copyAt - P3S03Graph.start := by rw [words_length, hc, hs]; decide
-  have l2 : copies.length ≤ publicAt - copyAt := lay
+  have l2 : copies.length ≤ publicAt - copyAt := layout
   unfold gates at hg
   simp only [List.mem_append, List.mem_singleton] at hg
   rcases hg with (((hg | hg) | hg) | hg) | hg
@@ -552,11 +783,11 @@ private theorem bool_gate (a b c : Bool)
 satisfies the S03 graph.** `hz` says the committed shares add up to the bits
 of `w`. -/
 theorem sat_of_defect (two : ∀ x : R, add x x = zero) (basis : Nat → R)
-    {pub : List (BitVec 64)} (hp : pub.length = 44) (lay : Layout) (w : Nat → BitVec 64)
+    {pub : List (BitVec 64)} (hp : pub.length = 44) (w : Nat → BitVec 64)
     (z : Nat → R) (hz : logical z = bits w)
     (h : ∀ i, i < 2 ^ 22 → defect (system basis pub).program z i = zero) : Sat pub w := by
   refine ⟨hp, fun g hg => ?_⟩
-  obtain ⟨e, lt⟩ := rowAt_mem hp lay hg
+  obtain ⟨e, lt⟩ := rowAt_mem hp hg
   have hn : gateCount = 65536 := rfl
   show (g.2.a.eval w &&& g.2.b.eval w) ^^^ g.2.c.eval w = 0#64
   apply BitVec.eq_of_getLsbD_eq
@@ -577,8 +808,7 @@ two. If the committed bit table does not satisfy the S03 gates for the
 statement, at most `137 |S|^68` challenge tuples pass every check with an
 authenticated opening, plus those on which the opening itself is false.
 
-Hypotheses and who owes them: `lay` is evaluated by `P3S03Graph.fits`.
-`hz`, that the committed table is a table of bits, is a property of the
+Hypotheses and who owes them: `hz`, that the committed table is a table of bits, is a property of the
 binary commitment. `O` is any opening procedure, and its error is the last
 term. That the verifier's final evaluation is the multilinear extension of
 `(system basis pub).program.weight` is a statement about the Rust and EVM
@@ -594,13 +824,13 @@ closed form (`P3MaskClosed.maskMatrix_closed`). That the EVM and Rust
 evaluators compute the round gates' and the masks' closed forms, and the rest
 of the verifier, are not proved. -/
 theorem sound (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup) (basis : Nat → R)
-    {pub : List (BitVec 64)} (hp : pub.length = 44) (lay : Layout) (w : Nat → BitVec 64)
+    {pub : List (BitVec 64)} (hp : pub.length = 44) (w : Nat → BitVec 64)
     (z : Nat → R) (hz : logical z = bits w) (A : Strategy R) (O : Opening R)
     (bad : ¬ Sat pub w) :
     ((tuples S 69).filter (authenticated (system basis pub).program A O)).length * S.length ≤
       137 * S.length ^ 69 + ((tuples S 69).filter (falseOpening z O)).length * S.length :=
   native_or_pcs two hS (laws two basis pub z) A O (Classical.byContradiction fun none =>
-    bad (sat_of_defect two basis hp lay w z hz fun i hi =>
+    bad (sat_of_defect two basis hp w z hz fun i hi =>
       Classical.byContradiction fun ne => none ⟨i, hi, ne⟩))
 
 /-- The same bound when the table carries no valid JoinSplit for the
@@ -610,7 +840,7 @@ at least `2 ^ 63` (`ValidEvmJsInput.hdummyZero`, `hdummyIdx`), so a table
 whose dummy input carried a tree slot's index is among those the bound
 covers. -/
 theorem sound_joinsplit (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup)
-    (basis : Nat → R) (lay : Layout)
+    (basis : Nat → R)
     (poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient memoHash :
       List (BitVec 64))
     (h1 : poolScope.length = 4) (h2 : poolRoot.length = 4) (h3 : nf0.length = 4)
@@ -626,7 +856,7 @@ theorem sound_joinsplit (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.N
       recipient memoHash
     ((tuples S 69).filter (authenticated (system basis pub).program A O)).length * S.length ≤
       137 * S.length ^ 69 + ((tuples S 69).filter (falseOpening z O)).length * S.length :=
-  sound two hS basis (by simp [mkEvmJsPubIo, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11]) lay w z
+  sound two hS basis (by simp [mkEvmJsPubIo, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11]) w z
     hz A O fun sat => bad (valid poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut
       recipient memoHash h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 w sat)
 
@@ -634,3 +864,6 @@ end Dreggference.Evm.P3S03Program
 
 #print axioms Dreggference.Evm.P3S03Program.laws
 #print axioms Dreggference.Evm.P3S03Program.sound_joinsplit
+
+open Dreggference.Evm.P3S03Program in
+#assert_std_axioms layout address_lane
