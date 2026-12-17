@@ -124,6 +124,56 @@ theorem spendAdmits64_iff (g : AuthGrant) (t : Target) (era : BitVec 64) (bit sp
   simp only [spendAdmits64, Bool.and_eq_true, live64_iff, covers64_eq, permits64_grant,
     chargeFits64_iff, w_toNat, and_assoc]
 
+/-- **The linked refusal names the first kernel condition that fails.** `spendClause64` on the
+words of a grant and a target is `1` when the grant expired before `era`, else `2` when its scope
+does not cover the target, else `3` when it does not permit operation `bit`, else `4` when
+`amount` more units after `spent` pass its slice length, else `0`; and `0` exactly when
+`spendAdmits64` admits the charge. -/
+theorem spendClause64_eq (g : AuthGrant) (t : Target) (era : BitVec 64) (bit spent amount : UInt64) :
+    spendClause64 (w era) (w g.expiryEra) (scopeTag g.scope) (scopeB g.scope) (scopeI g.scope)
+        (w t.bushelId) (w t.instanceId) (w g.opsMask) bit (w g.cap) spent amount =
+      if g.expiryEra.toNat < era.toNat then 1
+      else if g.scope.covers t = false then 2
+      else if g.permits bit.toNat = false then 3
+      else if g.cap.toNat < spent.toNat + amount.toNat then 4
+      else 0 := by
+  have hl : live64 (w era) (w g.expiryEra) = decide (era.toNat ≤ g.expiryEra.toNat) := by
+    rw [Bool.eq_iff_iff, live64_iff, decide_eq_true_iff]
+  have hf : chargeFits64 (w g.cap) spent amount =
+      decide (spent.toNat + amount.toNat ≤ g.cap.toNat) := by
+    rw [Bool.eq_iff_iff, chargeFits64_iff, decide_eq_true_iff]
+    exact Iff.rfl
+  unfold spendClause64
+  rw [hl, covers64_eq, permits64_grant, hf]
+  by_cases a : g.expiryEra.toNat < era.toNat
+  · simp [a, Nat.not_le.mpr a]
+  · have a' : era.toNat ≤ g.expiryEra.toNat := Nat.not_lt.mp a
+    by_cases b : g.scope.covers t = false
+    · simp [a, a', b]
+    · by_cases c : g.permits bit.toNat = false
+      · simp [a, a', b, c]
+      · by_cases d : g.cap.toNat < spent.toNat + amount.toNat
+        · simp [a, a', b, c, d, Nat.not_le.mpr d]
+        · simp [a, a', b, c, d, Nat.not_lt.mp d]
+
+theorem spendClause64_eq_zero_iff (g : AuthGrant) (t : Target) (era : BitVec 64)
+    (bit spent amount : UInt64) :
+    spendClause64 (w era) (w g.expiryEra) (scopeTag g.scope) (scopeB g.scope) (scopeI g.scope)
+        (w t.bushelId) (w t.instanceId) (w g.opsMask) bit (w g.cap) spent amount = 0 ↔
+      spendAdmits64 (w era) (w g.expiryEra) (scopeTag g.scope) (scopeB g.scope) (scopeI g.scope)
+        (w t.bushelId) (w t.instanceId) (w g.opsMask) bit (w g.cap) spent amount = true := by
+  rw [spendClause64_eq, spendAdmits64_iff]
+  by_cases a : g.expiryEra.toNat < era.toNat
+  · simp [a] <;> omega
+  · by_cases b : g.scope.covers t = false
+    · simp [a, b]
+    · by_cases c : g.permits bit.toNat = false
+      · simp [a, b, c]
+      · by_cases d : g.cap.toNat < spent.toNat + amount.toNat
+        · simp [a, b, c, d] <;> omega
+        · simp only [Bool.not_eq_false] at b c
+          simp [a, b, c, d] <;> omega
+
 /-! ## Attenuation -/
 
 /-- The word part of `Attenuates child parent`, on the words of the two grants. -/
@@ -619,6 +669,8 @@ end PanZk.Authmesh
   PanZk.Authmesh.satisfiedBy_iff
   PanZk.Authmesh.TagsBind.link_delegated
   PanZk.Authmesh.links_checked_sound
+  PanZk.Authmesh.spendClause64_eq
+  PanZk.Authmesh.spendClause64_eq_zero_iff
   PanZk.Authmesh.Decision.chargeFits64_iff
   PanZk.Authmesh.Decision.debit64_ne_zero_iff
   PanZk.Authmesh.Decision.debit64_toNat
