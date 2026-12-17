@@ -27,15 +27,18 @@ verified in zero knowledge over `TurboSHAKE256` (12 rounds, 50-byte `Digest50`, 
 * `onionStampSlabCircuit_sat_implies_member`: every satisfying trace yields a 4-word `secret`
   and a 16-level path from `leafHash epoch relayTier authTicks secret` to `root`, with
   `nullifier = nullifierHash epoch relayTier authTicks secret`. No hash assumption.
-* `onionStamp_batch_sound`: against any mint batch `batch` with root `batchRootOf batch`,
-  satisfaction yields either a `TurboSHAKE256` collision (`Dsig.Digest50.Collision`), an empty-leaf
-  preimage, or an admitted slot `j < 2^16` whose leaf equals `leafHash epoch relayTier authTicks secret`
-  and whose deterministic nullifier equals `nullifierHash epoch relayTier authTicks secret`.
+  `onionStampSlabCircuit_sat_implies_path` names the secret and path: the trace's own.
+* `onionStamp_batch_sound`: against any mint batch `batch` with root `batchRootOf batch`, a
+  satisfying trace either exhibits a collision between two node calls of its own path check
+  (`QueryCollision (pathQueries ...)`: the path's node messages and the tree's beside them), or
+  its leaf hashing to the empty leaf, or an admitted slot `j < 2^16` whose leaf equals
+  `leafHash epoch relayTier authTicks secret` and whose deterministic nullifier equals
+  `nullifierHash epoch relayTier authTicks secret`.
 * `onionStamp_distinct_nullifiers_collision`: two distinct nullifiers opening the same admitted
-  leaf under the same `(epoch, relayTier, authTicks)` exhibit a `TurboSHAKE256` collision.
+  leaf under the same `(epoch, relayTier, authTicks)` are a collision between those two leaf calls.
 * `onionStamp_cross_context_collision`: opening the same admitted leaf under two distinct
   `(epoch, relayTier, authTicks)` contexts (e.g. two different relays or two different tiers)
-  exhibits a `TurboSHAKE256` collision.
+  is a collision between those two leaf calls.
 -/
 
 namespace PanZk.Authmesh.OnionStamp
@@ -301,18 +304,17 @@ theorem pathOf_sib (w : Nat → BitVec 64) (t : Nat) :
 
 /-! ## Circuit Soundness -/
 
-/-- **Circuit soundness (no hash assumption).** A satisfying trace on
-`root ++ [epoch, relayTier, authTicks] ++ nf` yields a 4-word `secret` such that
-`nf = nullifierHash epoch relayTier authTicks secret` and
-`StampMember root (leafHash epoch relayTier authTicks secret)`. -/
-theorem onionStampSlabCircuit_sat_implies_member
+/-- **Circuit soundness with the trace's secret and path named (no hash assumption).** A satisfying
+trace `w` on `root ++ [epoch, relayTier, authTicks] ++ nf` has `nf` the nullifier of its secret
+words and its own path `pathOf w stampDepth` climbing from their leaf to `root`. -/
+theorem onionStampSlabCircuit_sat_implies_path
     (root nf : List (BitVec 64)) (epoch relayTier authTicks : BitVec 64)
     (hroot : root.length = 7) (_hnf : nf.length = 7)
     (w : Nat → BitVec 64)
     (h : onionStampSlabCircuit.Sat (root ++ [epoch, relayTier, authTicks] ++ nf) w) :
-    ∃ secret : List (BitVec 64), secret.length = 4 ∧
-      nf = nullifierHash epoch relayTier authTicks secret ∧
-      StampMember root (leafHash epoch relayTier authTicks secret) := by
+    nf = nullifierHash epoch relayTier authTicks (secretWords.map w) ∧
+      pathRoot (pathOf w stampDepth) (leafHash epoch relayTier authTicks (secretWords.map w)) =
+        root := by
   rw [sat_iff_pubIo] at h
   obtain ⟨hio, hand, -, -⟩ := h
   simp only [onionStampSlabCircuit, pubWords, List.map_append] at hio
@@ -347,30 +349,52 @@ theorem onionStampSlabCircuit_sat_implies_member
     unfold rootRow at hrk
     rw [eqLin_sat_iff, eval_word, eval_word] at hrk
     exact hrk
-  refine ⟨secretWords.map w, by simp [secretWords], hnull,
-    pathOf w stampDepth, pathOf_length w _, pathOf_sib w _, ?_⟩
+  refine ⟨hnull, ?_⟩
   rw [← hleaf, ← cur_path w hlv stampDepth (Nat.le_refl _), htop]
+
+/-- **Circuit soundness (no hash assumption).** A satisfying trace on
+`root ++ [epoch, relayTier, authTicks] ++ nf` yields a 4-word `secret` such that
+`nf = nullifierHash epoch relayTier authTicks secret` and
+`StampMember root (leafHash epoch relayTier authTicks secret)`. -/
+theorem onionStampSlabCircuit_sat_implies_member
+    (root nf : List (BitVec 64)) (epoch relayTier authTicks : BitVec 64)
+    (hroot : root.length = 7) (hnf : nf.length = 7)
+    (w : Nat → BitVec 64)
+    (h : onionStampSlabCircuit.Sat (root ++ [epoch, relayTier, authTicks] ++ nf) w) :
+    ∃ secret : List (BitVec 64), secret.length = 4 ∧
+      nf = nullifierHash epoch relayTier authTicks secret ∧
+      StampMember root (leafHash epoch relayTier authTicks secret) := by
+  obtain ⟨hnull, hpath⟩ :=
+    onionStampSlabCircuit_sat_implies_path root nf epoch relayTier authTicks hroot hnf w h
+  exact ⟨secretWords.map w, by simp [secretWords], hnull,
+    pathOf w stampDepth, pathOf_length w _, pathOf_sib w _, hpath⟩
 
 /-! ## Batch Accumulator Soundness -/
 
-def wordDigest (tag : List UInt8) (ws : List (BitVec 64)) : Dsig.Digest50 :=
-  turboShake256Block50Digest (tag ++ ws.flatMap le8) stampDomain
+/-- A hash call: a domain tag and a word message. -/
+abbrev HashQuery := List UInt8 × List (BitVec 64)
 
-theorem wordDigest_eq_of_wordHash {tag : List UInt8} {a b : List (BitVec 64)}
-    (h : wordHash tag a = wordHash tag b) : wordDigest tag a = wordDigest tag b := by
-  simp only [wordHash, turboShake256Block50, List.cons.injEq] at h
-  obtain ⟨h0, h1, h2, h3, h4, h5, h6, -⟩ := h
-  simp only [wordDigest, turboShake256Block50Digest, Dsig.Digest50.ofWords]
-  rw [h0, h1, h2, h3, h4, h5, h6]
+/-- Two distinct messages under one tag with equal `wordHash`, **both drawn from the listed calls**
+`qs`. The pair comes from a finite list fixed by the trace and the batch, never from the whole
+message space, so this is false whenever the listed calls have pairwise distinct digests. -/
+def QueryCollision (qs : List HashQuery) : Prop :=
+  ∃ (tag : List UInt8) (a b : List (BitVec 64)),
+    (tag, a) ∈ qs ∧ (tag, b) ∈ qs ∧ a ≠ b ∧ wordHash tag a = wordHash tag b
 
-/-- A `Dsig.Digest50.Collision` of `wordDigest` under some domain tag. -/
-def TurboShakeCollision : Prop :=
-  ∃ tag : List UInt8, Nonempty (Dsig.Digest50.Collision (wordDigest tag))
+theorem QueryCollision.mono {qs qs' : List HashQuery} (hsub : ∀ q ∈ qs, q ∈ qs')
+    (h : QueryCollision qs) : QueryCollision qs' := by
+  obtain ⟨tag, a, b, ha, hb, hne, heq⟩ := h
+  exact ⟨tag, a, b, hsub _ ha, hsub _ hb, hne, heq⟩
+
+theorem QueryCollision.pair {tag : List UInt8} {a b : List (BitVec 64)} (hne : a ≠ b)
+    (heq : wordHash tag a = wordHash tag b) : QueryCollision [(tag, a), (tag, b)] :=
+  ⟨tag, a, b, List.mem_cons_self .., List.mem_cons_of_mem _ (List.mem_cons_self ..), hne, heq⟩
+
+theorem not_queryCollision_nil : ¬ QueryCollision [] := by
+  rintro ⟨_, _, _, ha, -⟩
+  exact nomatch ha
 
 def emptyLeaf : List (BitVec 64) := List.replicate 7 0#64
-
-/-- A leaf preimage hashing to the zero empty leaf. -/
-def EmptyPreimage : Prop := ∃ a, wordHash leafTag a = emptyLeaf
 
 def treeNode (lf : Nat → List (BitVec 64)) : Nat → Nat → List (BitVec 64)
   | 0, j => lf j
@@ -408,34 +432,59 @@ theorem pathIdx_lt : ∀ (ps : List (Bool × List (BitVec 64))) (j : Nat),
     show pathIdx ps (2 * j + b.toNat) < (j + 1) * 2 ^ (ps.length + 1)
     omega
 
+/-- The message a path hashes one level up from `cur`: `cur` is the right child when `b`. -/
+def climbMsg (b : Bool) (sib cur : List (BitVec 64)) : List (BitVec 64) :=
+  if b then sib ++ cur else cur ++ sib
+
+theorem climbStep_eq (b : Bool) (sib cur : List (BitVec 64)) :
+    climbStep b sib cur = wordHash nodeTag (climbMsg b sib cur) := by
+  cases b <;> rfl
+
+/-- The node calls of checking a path against the tree over `lf` from node `j`: at each level the
+message the path hashes and the message the tree hashes at that position. -/
+def pathQueries (lf : Nat → List (BitVec 64)) :
+    List (Bool × List (BitVec 64)) → List (BitVec 64) → Nat → List HashQuery
+  | [], _, _ => []
+  | (b, s) :: ps, L, j =>
+    [(nodeTag, climbMsg b s (pathRoot ps L)),
+     (nodeTag, treeNode lf ps.length (2 * j) ++ treeNode lf ps.length (2 * j + 1))] ++
+      pathQueries lf ps L (2 * j + b.toNat)
+
+/-- **Path extraction.** A path whose root is node `j` of the tree either leads to the tree's
+leaf at `pathIdx ps j`, or two of the node calls along that path (the path's own message and the
+tree's message at the same position) collide. -/
 theorem pathRoot_extract (lf : Nat → List (BitVec 64)) (hlf : ∀ j, (lf j).length = 7) :
     ∀ (ps : List (Bool × List (BitVec 64))) (L : List (BitVec 64)) (j : Nat),
       L.length = 7 → (∀ p ∈ ps, p.2.length = 7) → pathRoot ps L = treeNode lf ps.length j →
-      TurboShakeCollision ∨ L = lf (pathIdx ps j)
+      QueryCollision (pathQueries lf ps L j) ∨ L = lf (pathIdx ps j)
   | [], L, j, _, _, h => Or.inr h
   | (b, s) :: ps, L, j, hL, hs, h => by
     have hs0 : s.length = 7 := hs _ (List.mem_cons_self ..)
     have hps : ∀ p ∈ ps, p.2.length = 7 := fun p hp => hs p (List.mem_cons_of_mem _ hp)
     have hX := pathRoot_length ps L hL
     have hT := treeNode_length lf hlf ps.length
-    simp only [pathRoot, List.length_cons, treeNode, climbStep, nodeHash] at h
-    cases b with
-    | false =>
-      simp only [Bool.false_eq_true, ite_false] at h
-      by_cases heq : pathRoot ps L ++ s =
-          treeNode lf ps.length (2 * j) ++ treeNode lf ps.length (2 * j + 1)
-      · have hx := (List.append_inj heq (by rw [hX, hT])).1
-        have := pathRoot_extract lf hlf ps L (2 * j) hL hps hx
-        simpa [pathIdx] using this
-      · exact Or.inl ⟨nodeTag, ⟨⟨_, _, heq, wordDigest_eq_of_wordHash h⟩⟩⟩
-    | true =>
-      simp only [ite_true] at h
-      by_cases heq : s ++ pathRoot ps L =
-          treeNode lf ps.length (2 * j) ++ treeNode lf ps.length (2 * j + 1)
-      · have hx := (List.append_inj heq (by rw [hs0, hT])).2
-        have := pathRoot_extract lf hlf ps L (2 * j + 1) hL hps hx
-        simpa [pathIdx] using this
-      · exact Or.inl ⟨nodeTag, ⟨⟨_, _, heq, wordDigest_eq_of_wordHash h⟩⟩⟩
+    have h' : wordHash nodeTag (climbMsg b s (pathRoot ps L)) =
+        wordHash nodeTag (treeNode lf ps.length (2 * j) ++ treeNode lf ps.length (2 * j + 1)) := by
+      rw [← climbStep_eq]
+      exact h
+    have hhead : QueryCollision [(nodeTag, climbMsg b s (pathRoot ps L)),
+        (nodeTag, treeNode lf ps.length (2 * j) ++ treeNode lf ps.length (2 * j + 1))] →
+        QueryCollision (pathQueries lf ((b, s) :: ps) L j) :=
+      QueryCollision.mono fun q hq => List.mem_append_left _ hq
+    have htail : QueryCollision (pathQueries lf ps L (2 * j + b.toNat)) ∨
+        L = lf (pathIdx ps (2 * j + b.toNat)) →
+        QueryCollision (pathQueries lf ((b, s) :: ps) L j) ∨ L = lf (pathIdx ((b, s) :: ps) j) :=
+      fun hr => hr.imp_left (QueryCollision.mono fun q hq => List.mem_append_right _ hq)
+    by_cases heq : climbMsg b s (pathRoot ps L) =
+        treeNode lf ps.length (2 * j) ++ treeNode lf ps.length (2 * j + 1)
+    · cases b with
+      | false =>
+        have hx := (List.append_inj heq (by rw [hX, hT])).1
+        exact htail (pathRoot_extract lf hlf ps L (2 * j) hL hps hx)
+      | true =>
+        have hx := (List.append_inj heq (by rw [hs0, hT])).2
+        exact htail (pathRoot_extract lf hlf ps L (2 * j + 1) hL hps hx)
+    · exact Or.inl (hhead (QueryCollision.pair heq h'))
 
 theorem batchLeaf_length (batch : StampBatch) (hbatch : ∀ j d, batch j = some d → d.length = 7)
     (j : Nat) : (batchLeaf batch j).length = 7 := by
@@ -445,75 +494,81 @@ theorem batchLeaf_length (batch : StampBatch) (hbatch : ∀ j d, batch j = some 
   | some d => exact hbatch j d hj
 
 /-- **Main Soundness Theorem (`DRGSTMP2`).** Against any mint batch `batch` with root
-`batchRootOf batch`, a satisfying proof yields either a `TurboSHAKE256` collision, an empty-leaf
-preimage, or an admitted slot `j < 2^16` whose leaf equals
-`leafHash epoch relayTier authTicks secret` and whose nullifier equals
-`nullifierHash epoch relayTier authTicks secret`. -/
+`batchRootOf batch`, a satisfying trace `w` either exhibits, in its own path check, a collision
+between two node calls of that check (`QueryCollision (pathQueries ...)` of the trace's path
+`pathOf w stampDepth` from the leaf of its secret words), or its leaf hashing to the empty leaf,
+or an admitted slot `j < 2^16` whose leaf equals `leafHash epoch relayTier authTicks secret` for
+the trace's secret, whose nullifier is `nf`. -/
 theorem onionStamp_batch_sound (batch : StampBatch)
     (hbatch : ∀ j d, batch j = some d → d.length = 7)
     (epoch relayTier authTicks : BitVec 64) (nf : List (BitVec 64)) (hnf : nf.length = 7)
     (w : Nat → BitVec 64)
     (h : onionStampSlabCircuit.Sat
       (batchRootOf batch ++ [epoch, relayTier, authTicks] ++ nf) w) :
-    TurboShakeCollision ∨ EmptyPreimage ∨
+    QueryCollision (pathQueries (batchLeaf batch) (pathOf w stampDepth)
+        (leafHash epoch relayTier authTicks (secretWords.map w)) 0) ∨
+      leafHash epoch relayTier authTicks (secretWords.map w) = emptyLeaf ∨
       ∃ (j : Nat) (secret : List (BitVec 64)),
         j < 2 ^ stampDepth ∧ secret.length = 4 ∧
         batch j = some (leafHash epoch relayTier authTicks secret) ∧
         nf = nullifierHash epoch relayTier authTicks secret := by
   have hroot_len : (batchRootOf batch).length = 7 :=
     treeNode_length (batchLeaf batch) (batchLeaf_length batch hbatch) stampDepth 0
-  obtain ⟨secret, hsec, hnull, ps, hlen, hs, hroot⟩ :=
-    onionStampSlabCircuit_sat_implies_member (batchRootOf batch) nf epoch relayTier authTicks
+  obtain ⟨hnull, hroot⟩ :=
+    onionStampSlabCircuit_sat_implies_path (batchRootOf batch) nf epoch relayTier authTicks
       hroot_len hnf w h
-  rw [batchRootOf, ← hlen] at hroot
-  rcases pathRoot_extract (batchLeaf batch) (batchLeaf_length batch hbatch) ps _ 0
-    (wordHash_length _ _) hs hroot with hc | hl
+  have hlen : (pathOf w stampDepth).length = stampDepth := pathOf_length w _
+  have hroot' : pathRoot (pathOf w stampDepth) (leafHash epoch relayTier authTicks (secretWords.map w)) =
+      treeNode (batchLeaf batch) (pathOf w stampDepth).length 0 :=
+    hroot.trans (congrArg (fun k => treeNode (batchLeaf batch) k 0) hlen.symm)
+  rcases pathRoot_extract (batchLeaf batch) (batchLeaf_length batch hbatch) _ _ 0
+    (wordHash_length _ _) (pathOf_sib w _) hroot' with hc | hl
   · exact Or.inl hc
-  · have hidx : pathIdx ps 0 < 2 ^ stampDepth := by
-      have := pathIdx_lt ps 0
+  · have hidx : pathIdx (pathOf w stampDepth) 0 < 2 ^ stampDepth := by
+      have := pathIdx_lt (pathOf w stampDepth) 0
       rw [hlen] at this
       simpa using this
     unfold batchLeaf at hl
-    cases hj : batch (pathIdx ps 0) with
+    cases hj : batch (pathIdx (pathOf w stampDepth) 0) with
     | none =>
       rw [hj] at hl
-      dsimp only at hl
-      exact Or.inr (Or.inl ⟨_, hl⟩)
+      exact Or.inr (Or.inl hl)
     | some d =>
       rw [hj] at hl
       dsimp only at hl
       rw [← hl] at hj
-      exact Or.inr (Or.inr ⟨pathIdx ps 0, secret, hidx, hsec, hj, hnull⟩)
+      exact Or.inr (Or.inr ⟨_, secretWords.map w, hidx, by simp [secretWords], hj, hnull⟩)
 
 /-- **Single-spend / deterministic-nullifier soundness:** opening the same admitted leaf under the
-same `(epoch, relayTier, authTicks)` with two distinct nullifiers exhibits a `TurboSHAKE256`
-collision. -/
+same `(epoch, relayTier, authTicks)` with two distinct nullifiers is a collision between the two
+leaf calls. -/
 theorem onionStamp_distinct_nullifiers_collision
     (epoch relayTier authTicks : BitVec 64) (s1 s2 : List (BitVec 64))
     (hleaf : leafHash epoch relayTier authTicks s1 = leafHash epoch relayTier authTicks s2)
     (hne : nullifierHash epoch relayTier authTicks s1 ≠ nullifierHash epoch relayTier authTicks s2) :
-    TurboShakeCollision := by
+    QueryCollision [(leafTag, [epoch, relayTier, authTicks] ++ s1),
+      (leafTag, [epoch, relayTier, authTicks] ++ s2)] := by
   have hseq : [epoch, relayTier, authTicks] ++ s1 ≠ [epoch, relayTier, authTicks] ++ s2 := by
     intro heq
     have hs : s1 = s2 := List.append_cancel_left heq
     subst hs
     exact hne rfl
-  exact ⟨leafTag, ⟨⟨_, _, hseq, wordDigest_eq_of_wordHash hleaf⟩⟩⟩
+  exact QueryCollision.pair hseq hleaf
 
 /-- **Relay-binding & tier-binding soundness:** opening the same admitted leaf under two distinct
-`(epoch, relayTier, authTicks)` tuples (different relay, epoch, tier, or denomination) exhibits a
-`TurboSHAKE256` collision. -/
+`(epoch, relayTier, authTicks)` tuples (different relay, epoch, tier, or denomination) is a
+collision between the two leaf calls. -/
 theorem onionStamp_cross_context_collision
     (e1 rt1 at1 e2 rt2 at2 : BitVec 64) (s1 s2 : List (BitVec 64))
     (hleaf : leafHash e1 rt1 at1 s1 = leafHash e2 rt2 at2 s2)
     (hne : (e1, rt1, at1) ≠ (e2, rt2, at2)) :
-    TurboShakeCollision := by
+    QueryCollision [(leafTag, [e1, rt1, at1] ++ s1), (leafTag, [e2, rt2, at2] ++ s2)] := by
   have hmsg : [e1, rt1, at1] ++ s1 ≠ [e2, rt2, at2] ++ s2 := by
     intro heq
     simp only [List.cons_append, List.cons.injEq] at heq
     obtain ⟨he, hrt, hat, -⟩ := heq
     exact hne (by rw [he, hrt, hat])
-  exact ⟨leafTag, ⟨⟨_, _, hmsg, wordDigest_eq_of_wordHash hleaf⟩⟩⟩
+  exact QueryCollision.pair hmsg hleaf
 
 /-! ## Emission -/
 

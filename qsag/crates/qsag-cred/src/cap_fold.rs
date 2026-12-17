@@ -8,8 +8,10 @@
 //! expiry and operations, and each with a [`CAP_REGISTRY_DEPTH`]-level `TurboSHAKE256` Merkle path
 //! from its unrevoked leaf to the public registry root, and a leaf whose holder and caveats are
 //! public. `capFold_registry_sound` turns that, for a root built as [`CapRegistry`] builds it, into
-//! "every grant is admitted and unrevoked in the registry, or the trace exhibits a `TurboSHAKE256`
-//! collision or a preimage of the empty leaf". Its `SLBC` v1 bytes are emitted by Lean and
+//! "every grant is admitted and unrevoked in the registry, or some hop's own membership check
+//! exhibits a `TurboSHAKE256` collision between two of its hash calls (the path's node messages,
+//! the tree's beside them, the hop's leaf and the registry's leaf at that slot) or the hop's leaf
+//! hashing to the empty leaf". Its `SLBC` v1 bytes are emitted by Lean and
 //! checked in as [`CAP_ATTENUATION_D4_SLBC`]; [`dsig_slab::slab_circuit`] proves and verifies them.
 //! This file builds no constraint: it fills the witness and assembles the public statement.
 //!
