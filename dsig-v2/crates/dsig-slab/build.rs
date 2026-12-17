@@ -1,5 +1,5 @@
-//! Link the wiring evaluator compiled from dsig-v2/lean/Dsig/Verifier/WiringC.lean (proved equal
-//! to `Dsig.Verifier.WiringSpec`'s weight and target by `Dsig.Verifier.WiringCEval`), which the
+//! Link the wiring receiver compiled from dsig-v2/lean/Dsig/Verifier/WiringC.lean (its weight and
+//! target proved equal to `Dsig.Verifier.WiringSpec`'s by `Dsig.Verifier.WiringCEval`), which the
 //! wiring verifier runs, the claim batch's receiver compiled from
 //! dsig-v2/lean/Dsig/Verifier/ClaimBatchC.lean (its weight proved equal to
 //! `Dsig.Verifier.ClaimBatchSpec`'s by `Dsig.Verifier.ClaimBatchCSound`), and the multiplier's receiver compiled from
@@ -24,6 +24,7 @@ fn main() {
             ("sw_wiring_mu", "uint64_t %(uint64_t)"),
             ("sw_wiring_weight", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
             ("sw_wiring_target", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
+            ("sw_wiring_receive", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
         ],
         "slab_wiring",
     );

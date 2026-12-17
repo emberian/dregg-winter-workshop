@@ -1,30 +1,40 @@
-//! The wiring verifier's evaluator: the Lean definition compiled to C
-//! (`dsig-v2/lean/Dsig/Verifier/WiringC.lean`, linked by `build.rs`). [`Wiring`]'s receiver draws
-//! its `mu` challenges from [`Arena::mu`] and checks the target ([`Arena::target`]) and every
-//! touched block's `W~` ([`Arena::weight`]) through it; a failed evaluation is a refusal.
+//! The wiring verifier: the Lean definitions compiled to C
+//! (`dsig-v2/lean/Dsig/Verifier/WiringC.lean`, linked by `build.rs`). [`receive`] runs
+//! `WiringC.receive`, the whole receiver after the statement's header (`Wiring::verify_bound`):
+//! it draws the `mu` challenges, receives the block shares, checks the target, runs every touched
+//! block's rounds and checks its final claim against `W~` at the block's point; a failed
+//! evaluation is a refusal. The prover draws the same challenges through [`Arena::mu`], and the
+//! tests evaluate the weight and the target alone ([`Arena::weight`], [`Arena::target`]).
 //! `Dsig.Verifier.WiringCEval` proves the compiled `muOf`, target and weight equal to
 //! `Dsig.Verifier.WiringSpec`'s for words that satisfy `WordsOk` and decode to a wiring with `ok`
 //! (`Wiring::check_evaluable` and `validate_bounds` check those in Rust).
 //!
 //! What binds the words to the transcript today: the receiver absorbs
 //! `Wiring::bind_explicit`'s byte string of the nine lists (the flat lists' bytes for a flat
-//! wiring; for a generated one, the 32-byte statement key from which it derives the lists), and
-//! the evaluator reads [`words`], built by Rust from the same `Wiring` value. Both are functions of
-//! that one value, but nothing proved relates the absorbed bytes to the evaluated words. The
-//! intended end is that the transcript absorbs exactly the words the evaluator reads, so that "it
-//! evaluates what it absorbed" holds by construction; that changes proof bytes and the semantic
-//! VM's child-verifier book (`panzk/lean/PanZk/Zkvm/TransparentWiring.lean`, `compactBytes`, and
-//! its fixture), and is that lane's change.
+//! wiring; for a generated one, the 32-byte statement key from which it derives the lists) before
+//! the compiled receiver runs, and the evaluator reads [`words`], built by Rust from the same
+//! `Wiring` value. Both are functions of that one value, but nothing proved relates the absorbed
+//! bytes to the evaluated words. The intended end is that the transcript absorbs exactly the
+//! words the evaluator reads, so that "it evaluates what it absorbed" holds by construction; that
+//! changes proof bytes and the semantic VM's child-verifier book
+//! (`panzk/lean/PanZk/Zkvm/TransparentWiring.lean`, `compactBytes`, and its fixture), and is that
+//! lane's change.
 //!
 //! The compiled code works on `u64` handles and on tokens of a scratch list; this module supplies
 //! the operations it calls (`sw_mul`, `sw_add`, `sw_zero`, `sw_one`, `sw_is_zero`, `sw_coord`,
-//! `sw_eq`, `sw_word`, `sw_push`, `sw_get`, and the fused `sw_add_eq_mul`) over a
-//! [`crate::lean_arena::Arena`], whose module documentation states what they must do for
-//! `Dsig.Verifier.WiringCSound`'s model of them (the field's own operations, a scratch list that is
-//! a list) to describe a run.
-use dsig_binfield::BinExt;
+//! `sw_eq`, `sw_word`, `sw_push`, `sw_get`, the fused `sw_add_eq_mul`, and the receiver's
+//! `sw_recv`, `sw_draw`, `sw_assert_zero`) over one of two arenas behind the address the code
+//! carries: the evaluator's [`crate::lean_arena::Arena`] (whose module documentation states what
+//! the evaluator's operations must do for `Dsig.Verifier.WiringCSound`'s model to describe a run;
+//! it has no transcript, and a receiver operation fails the evaluation), and for the receiver the
+//! multiplier's [`crate::intmul_lean::Arena`] in the mode of an [`Algebra`], whose kernel contract
+//! is `crate::intmul_lean`'s, with `coord(i)` the `i`-th challenge drawn, `eq(b, n, i)` read on
+//! them and the labels of [`LABELS`].
+use dsig_binfield::{BinExt, BinTranscript};
 
-use crate::lean_arena::{Arena, arena_ops};
+use crate::hidden::Algebra;
+use crate::intmul_lean::{Arena as RecvArena, Labels};
+use crate::lean_arena::Arena;
 use crate::wiring::Wiring;
 
 unsafe extern "C" {
@@ -33,16 +43,232 @@ unsafe extern "C" {
         cx: u64, t: u64, rkb: u64, k: u64, rbb: u64, b: u64, wb: u64, n: u64, start: u64, stride: u64, count: u64, width: u64,
     ) -> u64;
     fn sw_wiring_mu(cx: u64) -> u64;
+    #[cfg(test)]
     fn sw_wiring_weight(cx: u64, t: u64, mu: u64, n: u64) -> u64;
+    #[cfg(test)]
     fn sw_wiring_target(cx: u64, t: u64, mu: u64) -> u64;
+    fn sw_wiring_receive(cx: u64, t: u64, bw: u64, nb: u64) -> u64;
 }
 
-arena_ops!(sw_mul, sw_add, sw_is_zero, sw_zero, sw_one, sw_coord, sw_eq, sw_word, sw_push, sw_get);
+/// The messages of `WiringC.receive` by tag: the block shares (`0`), the rounds `[c0, c2]` (`1`)
+/// and each block's value (`2`), all carried by the mode.
+pub(crate) const LABELS: Labels = &[
+    Some((crate::wiring::LABEL_PARTS, false)),
+    Some((crate::wiring::LABEL_ROUND, false)),
+    Some((crate::wiring::LABEL_VALUE, false)),
+];
 
-/// `a + h * eq(b, n, i)` (`WiringC.Ops.addEqMul`) as one value ([`Arena::op_add_eq_mul`]).
+/// The operations of one evaluation, behind the address the compiled code carries.
+trait SwOps {
+    fn op_mul(&mut self, a: u64, b: u64) -> u64;
+    fn op_add(&mut self, a: u64, b: u64) -> u64;
+    fn op_is_zero(&mut self, h: u64) -> u8;
+    fn op_zero(&mut self) -> u64;
+    fn op_one(&mut self) -> u64;
+    fn op_coord(&mut self, i: u64) -> u64;
+    fn op_eq(&mut self, b: u64, n: u64, i: u64) -> u64;
+    fn op_word(&mut self, i: u64) -> u64;
+    fn op_push(&mut self, tk: u64, h: u64) -> u64;
+    fn op_get(&mut self, tk: u64, i: u64) -> u64;
+    fn op_add_eq_mul(&mut self, a: u64, h: u64, b: u64, n: u64, i: u64) -> u64;
+    fn op_recv(&mut self, tk: u64, tag: u64, k: u64) -> u64;
+    fn op_draw(&mut self, tk: u64) -> u64;
+    fn op_assert_zero(&mut self, tk: u64, h: u64) -> u64;
+}
+
+impl SwOps for Arena {
+    fn op_mul(&mut self, a: u64, b: u64) -> u64 {
+        Arena::op_mul(self, a, b)
+    }
+    fn op_add(&mut self, a: u64, b: u64) -> u64 {
+        Arena::op_add(self, a, b)
+    }
+    fn op_is_zero(&mut self, h: u64) -> u8 {
+        Arena::op_is_zero(self, h)
+    }
+    fn op_zero(&mut self) -> u64 {
+        Arena::op_zero(self)
+    }
+    fn op_one(&mut self) -> u64 {
+        Arena::op_one(self)
+    }
+    fn op_coord(&mut self, i: u64) -> u64 {
+        Arena::op_coord(self, i)
+    }
+    fn op_eq(&mut self, b: u64, n: u64, i: u64) -> u64 {
+        Arena::op_eq(self, b, n, i)
+    }
+    fn op_word(&mut self, i: u64) -> u64 {
+        Arena::op_word(self, i)
+    }
+    fn op_push(&mut self, tk: u64, h: u64) -> u64 {
+        Arena::op_push(self, tk, h)
+    }
+    fn op_get(&mut self, tk: u64, i: u64) -> u64 {
+        Arena::op_get(self, tk, i)
+    }
+    fn op_add_eq_mul(&mut self, a: u64, h: u64, b: u64, n: u64, i: u64) -> u64 {
+        Arena::op_add_eq_mul(self, a, h, b, n, i)
+    }
+    fn op_recv(&mut self, tk: u64, _tag: u64, _k: u64) -> u64 {
+        self.failed = true;
+        tk
+    }
+    fn op_draw(&mut self, tk: u64) -> u64 {
+        self.failed = true;
+        tk
+    }
+    fn op_assert_zero(&mut self, tk: u64, _h: u64) -> u64 {
+        self.failed = true;
+        tk
+    }
+}
+
+impl<A: Algebra> SwOps for RecvArena<'_, A> {
+    fn op_mul(&mut self, a: u64, b: u64) -> u64 {
+        self.mul(a, b)
+    }
+    fn op_add(&mut self, a: u64, b: u64) -> u64 {
+        self.add(a, b)
+    }
+    fn op_is_zero(&mut self, h: u64) -> u8 {
+        self.is_zero(h)
+    }
+    fn op_zero(&mut self) -> u64 {
+        crate::intmul_lean::ZERO_H
+    }
+    fn op_one(&mut self) -> u64 {
+        crate::intmul_lean::ONE_H
+    }
+    fn op_coord(&mut self, i: u64) -> u64 {
+        self.coord(i)
+    }
+    fn op_eq(&mut self, b: u64, n: u64, i: u64) -> u64 {
+        self.coord_eq(b, n, i)
+    }
+    fn op_word(&mut self, i: u64) -> u64 {
+        self.word(i)
+    }
+    fn op_push(&mut self, tk: u64, h: u64) -> u64 {
+        self.push(tk, h)
+    }
+    fn op_get(&mut self, tk: u64, i: u64) -> u64 {
+        self.entry(tk, i)
+    }
+    fn op_add_eq_mul(&mut self, a: u64, h: u64, b: u64, n: u64, i: u64) -> u64 {
+        self.add_eq_mul(a, h, b, n, i)
+    }
+    fn op_recv(&mut self, tk: u64, tag: u64, k: u64) -> u64 {
+        self.recv(tk, tag, k)
+    }
+    fn op_draw(&mut self, tk: u64) -> u64 {
+        self.draw(tk)
+    }
+    fn op_assert_zero(&mut self, tk: u64, h: u64) -> u64 {
+        self.assert_zero(tk, h)
+    }
+}
+
+/// Run `f` with the address the operations below take as `cx`.
+fn call(ops: &mut dyn SwOps, f: impl FnOnce(u64) -> u64) -> u64 {
+    let mut ops: &mut dyn SwOps = ops;
+    let cx = &mut ops as *mut &mut dyn SwOps as usize as u64;
+    f(cx)
+}
+
+/// The operations an evaluation's compiled code was given.
+///
+/// # Safety
+/// `cx` is the address [`call`] passed for the duration of its call into the compiled code, and
+/// nothing else borrows the arena meanwhile.
+unsafe fn ops<'b>(cx: u64) -> &'b mut dyn SwOps {
+    unsafe { &mut **(cx as usize as *mut &mut dyn SwOps) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_mul(cx: u64, a: u64, b: u64) -> u64 {
+    unsafe { ops(cx) }.op_mul(a, b)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_add(cx: u64, a: u64, b: u64) -> u64 {
+    unsafe { ops(cx) }.op_add(a, b)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_is_zero(cx: u64, h: u64) -> u8 {
+    unsafe { ops(cx) }.op_is_zero(h)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_zero(cx: u64) -> u64 {
+    unsafe { ops(cx) }.op_zero()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_one(cx: u64) -> u64 {
+    unsafe { ops(cx) }.op_one()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_coord(cx: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_coord(i)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_eq(cx: u64, b: u64, n: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_eq(b, n, i)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_word(cx: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_word(i)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_push(cx: u64, t: u64, h: u64) -> u64 {
+    unsafe { ops(cx) }.op_push(t, h)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_get(cx: u64, t: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_get(t, i)
+}
+/// `a + h * eq(b, n, i)` (`WiringC.Ops.addEqMul`) as one value.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sw_add_eq_mul(cx: u64, a: u64, h: u64, b: u64, n: u64, i: u64) -> u64 {
-    unsafe { crate::lean_arena::arena(cx) }.op_add_eq_mul(a, h, b, n, i)
+    unsafe { ops(cx) }.op_add_eq_mul(a, h, b, n, i)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_recv(cx: u64, t: u64, tag: u64, k: u64) -> u64 {
+    unsafe { ops(cx) }.op_recv(t, tag, k)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_draw(cx: u64, t: u64) -> u64 {
+    unsafe { ops(cx) }.op_draw(t)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_assert_zero(cx: u64, t: u64, h: u64) -> u64 {
+    unsafe { ops(cx) }.op_assert_zero(t, h)
+}
+
+/// Run `WiringC.receive` on `words` (the statement's [`words`], then from word `bw` each of the
+/// `blocks` touched blocks as its offset and variables) and the proof's values `sent` (the block
+/// shares, then per block its rounds' `[c0, c2]` and its value), absorbing and drawing on `tx` in
+/// the mode of `alg`. The point it drew (`r`, then each block's challenges) and each block's value
+/// as the mode carries it; `None` when the evaluation failed: words or blocks the code refuses, a
+/// check that did not hold, a proof of too few or too many values.
+pub(crate) fn receive<A: Algebra>(
+    alg: &mut A,
+    tx: &mut BinTranscript,
+    words: &[u64],
+    bw: usize,
+    blocks: usize,
+    sent: &[BinExt],
+) -> Option<(Vec<BinExt>, Vec<A::V>)> {
+    let mut arena = RecvArena::new(alg, tx, LABELS, sent, words);
+    arena.set_point([]);
+    // SAFETY: the compiled code reaches the arena only through the operations above, each given
+    // `cx`; the arena is not otherwise used until the call returns.
+    let t = call(&mut arena, |cx| unsafe { sw_wiring_receive(cx, 0, bw as u64, blocks as u64) });
+    if arena.failed() || !arena.all_received() || t != arena.scratch().len() as u64 || (t as usize) < blocks {
+        return None;
+    }
+    let handles = arena.scratch()[t as usize - blocks..].to_vec();
+    let values: Vec<A::V> = handles.into_iter().map(|h| arena.carried(h)).collect();
+    let point = arena.point().to_vec();
+    (!arena.failed()).then_some((point, values))
 }
 
 /// `sum_{k < count} sum_{b < width} eq(r_k, k) eq(r_b, b) eq(rho, start + k stride + b)`
@@ -64,10 +290,11 @@ pub(crate) fn strided_side(
     }
     arena.reset(r_k.iter().chain(r_b).chain(rho).copied());
     let (k, b, n) = (r_k.len() as u64, r_b.len() as u64, rho.len() as u64);
-    let cx = arena.cx();
     // SAFETY: the compiled code reaches the arena only through the operations above, each given
     // `cx`; `arena` is not otherwise used until the call returns.
-    let t = unsafe { sw_strided_side(cx, 0, 0, k, k, b, k + b, n, start as u64, stride as u64, count as u64, width as u64) };
+    let t = call(arena, |cx| unsafe {
+        sw_strided_side(cx, 0, 0, k, k, b, k + b, n, start as u64, stride as u64, count as u64, width as u64)
+    });
     arena.result(t)
 }
 
@@ -117,36 +344,35 @@ impl Arena {
     /// `WiringSpec.Wiring.mu`); `None` when its blocks cannot be placed.
     pub(crate) fn mu(&mut self) -> Option<usize> {
         self.reset([]);
-        let cx = self.cx();
-        // SAFETY: as in `strided_side`.
-        let mu = unsafe { sw_wiring_mu(cx) };
+        // SAFETY: as in `receive`.
+        let mu = call(self, |cx| unsafe { sw_wiring_mu(cx) });
         (mu < 64).then_some(mu as usize)
     }
 
     /// `W~(rho)` at the constraint point `r` (`WiringC.evalAt false`,
     /// `WiringSpec.Wiring.weightAt`); `None` when `r` is not `mu` challenges, `rho` has more
     /// than 64 coordinates or the evaluation failed.
+    #[cfg(test)]
     pub(crate) fn weight(&mut self, mu: usize, r: &[BinExt], rho: &[BinExt]) -> Option<BinExt> {
         if r.len() != mu || rho.len() > 64 {
             return None;
         }
         self.reset(r.iter().chain(rho).copied());
-        let cx = self.cx();
-        // SAFETY: as in `strided_side`.
-        let t = unsafe { sw_wiring_weight(cx, 0, mu as u64, rho.len() as u64) };
+        // SAFETY: as in `receive`.
+        let t = call(self, |cx| unsafe { sw_wiring_weight(cx, 0, mu as u64, rho.len() as u64) });
         self.result(t)
     }
 
     /// The target at the constraint point `r` (`WiringC.evalAt true`,
     /// `WiringSpec.Wiring.target`).
+    #[cfg(test)]
     pub(crate) fn target(&mut self, mu: usize, r: &[BinExt]) -> Option<BinExt> {
         if r.len() != mu {
             return None;
         }
         self.reset(r.iter().copied());
-        let cx = self.cx();
-        // SAFETY: as in `strided_side`.
-        let t = unsafe { sw_wiring_target(cx, 0, mu as u64) };
+        // SAFETY: as in `receive`.
+        let t = call(self, |cx| unsafe { sw_wiring_target(cx, 0, mu as u64) });
         self.result(t)
     }
 }
@@ -200,32 +426,36 @@ mod tests {
     #[test]
     fn a_stale_token_or_an_unwritten_entry_fails_the_evaluation() {
         let mut arena = Arena::default();
-        let cx = arena.cx();
-        let fresh = |arena: &mut Arena| arena.reset([BinExt::ONE]);
-        // SAFETY: `cx` is the arena's address and nothing else uses the arena during the calls.
+        let ap: *mut Arena = &mut arena;
+        // SAFETY: `ops` and the reads of `arena` below go through the one pointer `ap`, and nothing
+        // else uses the arena during the calls.
+        let mut ops: &mut dyn SwOps = unsafe { &mut *ap };
+        let cx = &mut ops as *mut &mut dyn SwOps as usize as u64;
+        let fresh = |ap: *mut Arena| unsafe { (*ap).reset([BinExt::ONE]) };
+        // SAFETY: as above.
         unsafe {
-            fresh(&mut arena);
+            fresh(ap);
             let (zero, one) = (sw_zero(cx), sw_one(cx));
             let t1 = sw_push(cx, 0, zero);
-            assert_eq!((t1, arena.failed), (1, false));
-            assert_eq!((sw_get(cx, t1, 0), arena.failed), (zero, false));
+            assert_eq!((t1, (*ap).failed), (1, false));
+            assert_eq!((sw_get(cx, t1, 0), (*ap).failed), (zero, false));
             sw_push(cx, 0, one);
-            assert!(arena.failed, "a second push through the token 0");
+            assert!((*ap).failed, "a second push through the token 0");
 
-            fresh(&mut arena);
+            fresh(ap);
             let t1 = sw_push(cx, 0, sw_one(cx));
             sw_get(cx, t1, 1);
-            assert!(arena.failed, "a read at the reader's token");
+            assert!((*ap).failed, "a read at the reader's token");
 
-            fresh(&mut arena);
+            fresh(ap);
             let t1 = sw_push(cx, 0, sw_one(cx));
             sw_push(cx, t1, sw_one(cx));
             sw_get(cx, 3, 1);
-            assert!(arena.failed, "a read through a token past the list");
+            assert!((*ap).failed, "a read through a token past the list");
 
-            fresh(&mut arena);
+            fresh(ap);
             sw_push(cx, 0, 1 << 40);
-            assert!(arena.failed, "a handle that names no value");
+            assert!((*ap).failed, "a handle that names no value");
         }
     }
 }

@@ -210,6 +210,20 @@ impl<'a, A: Algebra> Arena<'a, A> {
         self.pubv(v)
     }
 
+    /// `a + h · eq(coords[b .. b + n], i)` (the wiring evaluator's fused `addEqMul`); `a` when `h`
+    /// or the `eq` factor is zero, `eq` not read when `h` is.
+    pub(crate) fn add_eq_mul(&mut self, a: u64, h: u64, b: u64, n: u64, i: u64) -> u64 {
+        if self.is_zero(h) == 1 {
+            return a;
+        }
+        let e = self.coord_eq(b, n, i);
+        if self.is_zero(e) == 1 {
+            return a;
+        }
+        let p = self.mul(h, e);
+        self.add(a, p)
+    }
+
     /// Absorb the value of handle `h` as the mode binds it (`Val::public_part`) under the label of
     /// message `tag`; a tag the receiver does not use fails the evaluation.
     pub(crate) fn absorb(&mut self, tk: u64, tag: u64, h: u64) -> u64 {
