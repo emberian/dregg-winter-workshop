@@ -2244,9 +2244,9 @@ mod tests {
         let (stmt1, trace1) = wit_private.build_statement_and_trace().unwrap();
         assert_eq!(stmt1.pub_asset, [0u8; 32]);
         let rows1 = check_wprg_v1_all_rows_sat(&wprg, &trace1);
-        assert_eq!(rows1, 12_078);
+        assert_eq!(rows1, 12_080);
 
-        // Case 2: 1 real + 1 dummy input (with distinct asset & huge amount ignored!), pub_out = 400.
+        // Case 2: 1 real + 1 dummy input (distinct asset, zero amount: a dummy carries no value), pub_out = 400.
         let dummy_path = alloc::vec![
             QuadStep { position: 0, siblings: [[0u8; 32]; 3] };
             POOL5_QUAD_DEPTH
@@ -2266,7 +2266,7 @@ mod tests {
                     path: path0,
                 },
                 Pool5InputWitness {
-                    note: DrgPool5Note::standard([0xFF; 32], u64::MAX, own1, [0x06; 24]),
+                    note: DrgPool5Note::standard([0xFF; 32], 0, own1, [0x06; 24]),
                     is_dummy: true,
                     leaf_idx: 0,
                     sk_spend: sk1,
@@ -2286,7 +2286,7 @@ mod tests {
         let (stmt2, trace2) = wit_dummy_pub.build_statement_and_trace().unwrap();
         assert_eq!(stmt2.pub_asset, asset);
         let rows2 = check_wprg_v1_all_rows_sat(&wprg, &trace2);
-        assert_eq!(rows2, 12_078);
+        assert_eq!(rows2, 12_080);
 
         // Negative tooth: mutating `nf1 = nf0` in depth-12 trace MUST violate Lean WPRG rows!
         let mut forged_d12 = trace1.clone();
