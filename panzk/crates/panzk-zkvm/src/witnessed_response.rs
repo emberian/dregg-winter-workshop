@@ -1,6 +1,7 @@
 //! The witness of a witnessed call's response check: the arena the response regions of the call
 //! book read (`resp_check` and its callees, Lean `PanZk.WitnessedCall.Resp.StreamIds.srcs`, ids
-//! 14 .. 40 of `RecordBook.callBook`).
+//! 14 .. 42 of `RecordBook.callBook`; for a body that is one JSON document `resp_check_json` and
+//! `resp_body_json`, ids 46 and 47, [`append_response_json`]).
 //!
 //! The book checks; this module only lays out what it checks, from the response's bytes. Nothing
 //! here decides whether a response is acceptable: a layout the bytes do not support makes the
@@ -443,6 +444,53 @@ fn framing(http: &[u8]) -> Result<Framing, SemVmError> {
     }
 }
 
+/// The head and chunk cells of `fr` and the body stream, with the response advice `ra` (the
+/// plaintext at cell `pt`, `len` bytes) and the body advice's first cell `adv` set (Lean
+/// `ResponseStream.entryProg`, `ResponseHttp`).
+fn head(cells: &mut Cells<'_>, fr: &Framing, ra: u64, adv: u64, pt: u64, len: usize) {
+    let hcells: Vec<u64> = (0..=fr.headers.len()).map(|_| cells.alloc(2)).collect();
+    for (i, &(nl, vl)) in fr.headers.iter().enumerate() {
+        cells.set(hcells[i], nl as u64, hcells[i + 1]);
+        cells.set(hcells[i] + 1, vl as u64, 0);
+    }
+    let ccells: Vec<u64> = fr.chunks.iter().map(|_| cells.alloc(2)).collect();
+    let mut boff = 0u64;
+    for (i, &(sl, dl)) in fr.chunks.iter().enumerate() {
+        cells.set(ccells[i], sl as u64, dl as u64);
+        cells.set(ccells[i] + 1, ccells.get(i + 1).copied().unwrap_or(0), boff);
+        boff += dl as u64;
+    }
+    let bb = cells.stream(&fr.body);
+    cells.set(ra, pt, len as u64);
+    cells.set(ra + 1, fr.reason as u64, hcells[0]);
+    cells.set(ra + 2, ccells[0], adv);
+    cells.set(adv, bb, fr.body.len() as u64);
+}
+
+/// Append to the call arena `arena` the cells of `resp_check_json` (Lean
+/// `ResponseJsonBody`) for the response direction's plaintext `http`, laid out as a stream at cell
+/// `pt`: a chunked HTTP/1.1 response whose body is one JSON document. The advice and the head and
+/// chunk cells are [`append_response`]'s; the body advice `adv` is `(body stream, length)` and
+/// `adv + 1` `(node, canonical stream)`: the body rewritten by the lexer ([`json_lex`], body mode:
+/// line feeds and carriage returns between tokens are whitespace) and the document's tree over it
+/// from position `0`. Nothing is revealed and the public cell is `0`.
+pub fn append_response_json(arena: &mut Vec<u64>, pt: u64, http: &[u8]) -> Result<ResponsePart, SemVmError> {
+    let mut cells = Cells(arena);
+    let fr = framing(http)?;
+    let ra = cells.alloc(3);
+    let adv = cells.alloc(2);
+    head(&mut cells, &fr, ra, adv, pt, http.len());
+    let canon = json_lex(&fr.body)?;
+    let v = Parser { b: &canon }.value(0)?;
+    if v.end != canon.len() {
+        return bad(format!("the body's document ends at {} of {} canonical bytes", v.end, canon.len()));
+    }
+    let cb = cells.stream(&canon);
+    let node = cells.tree(&v);
+    cells.set(adv + 1, node, cb);
+    Ok(ResponsePart { ra, adv, body: fr.body, pub_cell: 0, revealed: vec![] })
+}
+
 /// Append to the call arena `arena` (two words a cell) the response check's cells for the
 /// response direction's plaintext `http`, already laid out as a stream at cell `pt` (the
 /// direction's stream base, which `call_body` requires `resp_check`'s plaintext cell to be), with
@@ -456,23 +504,7 @@ pub fn append_response(arena: &mut Vec<u64>, pt: u64, http: &[u8], reveals: &[Re
     let ra = cells.alloc(3);
     let adv = cells.alloc(2 + reveals.len());
     let pub_cell = cells.alloc(reveals.len());
-    let hcells: Vec<u64> = (0..=fr.headers.len()).map(|_| cells.alloc(2)).collect();
-    for (i, &(nl, vl)) in fr.headers.iter().enumerate() {
-        cells.set(hcells[i], nl as u64, hcells[i + 1]);
-        cells.set(hcells[i] + 1, vl as u64, 0);
-    }
-    let ccells: Vec<u64> = fr.chunks.iter().map(|_| cells.alloc(2)).collect();
-    let mut boff = 0u64;
-    for (i, &(sl, dl)) in fr.chunks.iter().enumerate() {
-        cells.set(ccells[i], sl as u64, dl as u64);
-        cells.set(ccells[i] + 1, ccells.get(i + 1).copied().unwrap_or(0), boff);
-        boff += dl as u64;
-    }
-    let bb = cells.stream(body);
-    cells.set(ra, pt, http.len() as u64);
-    cells.set(ra + 1, fr.reason as u64, hcells[0]);
-    cells.set(ra + 2, ccells[0], adv);
-    cells.set(adv, bb, body.len() as u64);
+    head(&mut cells, &fr, ra, adv, pt, http.len());
 
     let evs = events(body)?;
     let mut canon = vec![];

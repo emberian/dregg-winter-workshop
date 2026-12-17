@@ -17,8 +17,8 @@ use panzk_zktls::key_schedule::{hkdf_expand_label, record_nonce, traffic_key_and
 use panzk_zktls::pqtlsn_receipt::{open_stream, verify_receipt, witness};
 use panzk_zkvm::sem_vm::{SemHidingPolicy, SemOutcome, SemProveOptions};
 use panzk_zkvm::witnessed_call::{
-    CallSide, Direction, call_program, check_call_statement, check_statement, execute_call, execute_direction, records_program,
-    secret_commitment,
+    CallReveals, CallSide, Direction, RespShape, ResponseKind, call_program, check_call_statement, check_statement, execute_call,
+    execute_direction, records_program, secret_commitment,
 };
 use panzk_zkvm::witnessed_response::value_commitment;
 use panzk_zkvm::witnessed_text::{REQUEST_EXAMPLE_BYTES, REQUEST_EXAMPLE_LAYOUT, REQUEST_EXAMPLE_SALTS, layout_blocks, run_salts};
@@ -240,7 +240,7 @@ fn one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof() {
         CallSide { secret: &resp_secret, records: &resp_records },
         &blocks,
         &run_salts(REQUEST_EXAMPLE_SALTS).unwrap(),
-        text_salt,
+        ResponseKind::ModelApi { text_salt },
     )
     .unwrap();
     let exec_time = t.elapsed();
@@ -248,24 +248,26 @@ fn one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof() {
     assert_eq!(run.request, REQUEST_EXAMPLE_BYTES);
     assert_eq!(run.response, body);
     // The response's reveals: the model and the stop reason shown, the answer's escaped text committed.
-    let reveals = &run.reveals;
+    let reveals = run.shape.model_api().expect("a model API's response");
     assert_eq!((reveals.model.as_slice(), reveals.stop.as_slice()), (&b"\"m\""[..], &b"\"end_turn\""[..]));
     assert_eq!(reveals.text_commitment, value_commitment(&text_salt, "été, \\\"later\\\"".as_bytes()));
     let cats = secret_commitment(Direction::Request, &req_secret);
     let sats = secret_commitment(Direction::Response, &resp_secret);
-    check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, reveals).unwrap();
-    // Another template's layout, the secrets' commitments swapped, another stop reason or the
-    // answer's commitment under another salt is not this statement.
+    check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, &run.shape).unwrap();
+    // Another template's layout, the secrets' commitments swapped, another stop reason, the
+    // answer's commitment under another salt or another shape is not this statement.
     let mut other = blocks.clone();
     other[0][1] += 1;
-    assert!(check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &other, reveals).is_err());
-    assert!(check_call_statement(&run.execution.statement, (&sats, &req_records), (&cats, &resp_records), &blocks, reveals).is_err());
-    let mut stop = reveals.clone();
-    stop.stop = b"\"max_tokens\"".to_vec();
-    assert!(check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, &stop).is_err());
-    let mut salted = reveals.clone();
-    salted.text_commitment = value_commitment(&[0; 32], "été, \\\"later\\\"".as_bytes());
-    assert!(check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, &salted).is_err());
+    let check = |blocks: &[[u64; 4]], cats: &[u8; 32], sats: &[u8; 32], shape: &RespShape| {
+        check_call_statement(&run.execution.statement, (cats, &req_records), (sats, &resp_records), blocks, shape)
+    };
+    assert!(check(&other, &cats, &sats, &run.shape).is_err());
+    assert!(check(&blocks, &sats, &cats, &run.shape).is_err());
+    let stop = CallReveals { stop: b"\"max_tokens\"".to_vec(), ..reveals.clone() };
+    assert!(check(&blocks, &cats, &sats, &RespShape::ModelApi(stop)).is_err());
+    let salted = CallReveals { text_commitment: value_commitment(&[0; 32], "été, \\\"later\\\"".as_bytes()), ..reveals.clone() };
+    assert!(check(&blocks, &cats, &sats, &RespShape::ModelApi(salted)).is_err());
+    assert!(check(&blocks, &cats, &sats, &RespShape::Json).is_err());
 
     let t = Instant::now();
     let proof = prog
@@ -280,6 +282,73 @@ fn one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof() {
          hiding proof {} B, prove {prove_time:?}, verify {:?}",
         run.request.len(),
         req_records.len(),
+        run.response.len(),
+        resp_records.len(),
+        run.execution.activation_counts,
+        bytes.len(),
+        t.elapsed()
+    );
+}
+
+/// A tool's answer: a chunked response whose body is one JSON document, pretty-printed with the
+/// line feeds, carriage returns and tabs RFC 8259 allows between tokens and an escape the lexer
+/// rewrites, in uneven records.
+fn json_session() -> ([u8; 32], Vec<Vec<u8>>, Vec<u8>) {
+    let secret: [u8; 32] = core::array::from_fn(|i| (5 * i + 9) as u8);
+    let mut s = Sealer::new(secret);
+    let doc = "{\r\n\t\"id\": \"note-7\",\n  \"saved\": true,\n  \"tags\": [ \"a\", \"\\u00e9\" ],\n  \"size\": 1024\n}\n";
+    let (a, b) = doc.split_at(19);
+    let mut http = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    for part in [a, b] {
+        http.extend_from_slice(format!("{:x}\r\n{part}\r\n", part.len()).as_bytes());
+    }
+    http.extend_from_slice(b"0\r\n\r\n");
+    let (x, y) = http.split_at(61);
+    let records = vec![s.seal(x, 23, 0), s.seal(y, 23, 3), s.seal(&[1, 0], 21, 0)];
+    (secret, records, http)
+}
+
+#[test]
+fn a_json_body_call_is_checked_in_one_hiding_proof_under_its_shape() {
+    let prog = call_program().unwrap();
+    let (req_secret, req_records) = request_side();
+    let (resp_secret, resp_records, http) = json_session();
+    let blocks = layout_blocks(REQUEST_EXAMPLE_LAYOUT).unwrap();
+    let t = Instant::now();
+    let run = execute_call(
+        &prog,
+        CallSide { secret: &req_secret, records: &req_records },
+        CallSide { secret: &resp_secret, records: &resp_records },
+        &blocks,
+        &run_salts(REQUEST_EXAMPLE_SALTS).unwrap(),
+        ResponseKind::Json,
+    )
+    .unwrap();
+    let exec_time = t.elapsed();
+    assert_eq!(run.execution.statement.outcome, SemOutcome::Ok);
+    assert_eq!(run.response, http);
+    assert_eq!(run.shape, RespShape::Json);
+    let cats = secret_commitment(Direction::Request, &req_secret);
+    let sats = secret_commitment(Direction::Response, &resp_secret);
+    let check = |shape: &RespShape| {
+        check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, shape)
+    };
+    check(&RespShape::Json).unwrap();
+    // A model API's shape, whatever it reveals, is not this call's statement.
+    let model = CallReveals { model: b"\"m\"".to_vec(), stop: b"\"end_turn\"".to_vec(), text_commitment: [0; 32] };
+    assert!(check(&RespShape::ModelApi(model)).is_err());
+
+    let t = Instant::now();
+    let proof = prog
+        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x63; 32]))
+        .unwrap();
+    let prove_time = t.elapsed();
+    let bytes = proof.to_bytes();
+    let t = Instant::now();
+    prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
+    println!(
+        "one JSON-body call: response {} B in {} records, lanes per region {:?}, native run {exec_time:?}, hiding proof {} B, \
+         prove {prove_time:?}, verify {:?}",
         run.response.len(),
         resp_records.len(),
         run.execution.activation_counts,
