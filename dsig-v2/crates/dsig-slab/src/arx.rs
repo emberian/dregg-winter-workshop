@@ -53,47 +53,49 @@
 //!   `mulhi i j`, and `i`, `j` are committed words: inputs or registers of `mul`, `mulhi`, `copy`;
 //! * output `m` holding register `o`: `A = B = 0`, `C = out_m ^ r_o`.
 //!
-//! The prover evaluates the registers from the committed slot (never from a fresh run), packs
-//! the operand words into rows `k + K g` (`K = 2^k_vars` constraints per group; a group is one
-//! instance for `w = 64` and two instances side by side, in the low and high halves, for
-//! `w = 32`), and runs the shared Binius64-style zerocheck ([`crate::word_ops::prove_mixed_zerocheck_in`])
-//! over `(bit, row)`, one region per part: a smaller part's rows are zero beyond its own groups,
-//! and the regions are weighed by the powers of a challenge `alpha`. It ends at a point
-//! `(r_j, r_k, r_g)` with each part's claimed `A~, B~, C~` at its prefix of the point; the instance
-//! point `r_i` is `r_g` (with the half bit `r_j[5]` below it when `w = 32`), a part of `2^l`
-//! instances having the instance point `r_i[..l]`, and the bit point `r_b` the low `log2 w`
-//! coordinates of `r_j`. The verifier's final check weighs part `p`'s `A~ B~ + C~` by `alpha^p`
-//! and `prod_j (1 + r_j)` over the variables of the point beyond the part's own.
+//! **Rows.** The prover evaluates the registers from the committed slot (never from a fresh
+//! run) and packs the `A` and `B` words into rows `k + K g` of 64 bits (`K = 2^k_vars`
+//! constraints per group; a group is one instance for `w = 64` and two instances side by side,
+//! in the low and high halves, for `w = 32`), one region per part.
 //!
-//! **The transpose.** With `gamma`, `A~ + gamma B~ + gamma^2 C~` is
-//! `sum_pos W[pos] X~(r_i, pos) + const`, `X` the segment and `W` the weights
-//! `eq(r_k, k) eq(r_b, b)` of every operand bit carried back through the program to the slot: a
-//! register's weight passes to the registers and advice words it is affine in, in reverse op order
-//! (an addition hands its weight to both operands and, shifted down one bit, to its carries; a
-//! rotation hands it back rotated). Prover and verifier both run it, in `O(ops * w)` field
-//! additions and `O(K w)` multiplications, independent of the number of instances. This is the
-//! Keccak coprocessor's linear-map transpose ([`dsig_keccak_gkr::wiring_vector_sides`]) for a
-//! program, and Flock's (Succinct, arXiv 2607.27491, section 4.5) walk of an AND-only circuit.
+//! **The zerocheck** is [`crate::skip`]'s (Flock, arXiv 2607.27491, sections 4.2 to 4.4): the
+//! row point `tau` has its first eight coordinates pinned to public constants and the rest
+//! drawn; the 64 bits of a row are the values of a polynomial of degree below 64 on a subspace
+//! `S`, and one message of 128 field elements (the `C` side's weighted column sums on `S`, the
+//! weighted products `A B` on a coset) replaces six rounds over the bit variables. After the
+//! challenge `lambda` the row rounds (degree 3, over the constraint and group variables) end at
+//! a row point `s` with each part's `A~, B~` there: the extensions of its rows at the bit
+//! weights `L_j(lambda)` and at its prefix of `s`. The `C` side has no table: it is the linear
+//! claim `P_c(lambda)` at the bit weights `L_j(lambda)` and the row point `tau`.
 //!
-//! **The positions.** `W` is indexed by the committed slot position `c w + b` (`2^slot_vars`
-//! entries); `W_A` is its first `2^sa` entries and `W_B` the `2^sb` after them. One degree-2
-//! sumcheck over A's `sa` variables of `W_A(x) X_A~(r_i, x) + W_B'(x) X_B'~(r_i, x)`, with B
-//! zero-extended to `sa` variables (`W_B'(x) = W_B(x_low) [x_high = 0]`, likewise `X_B'`), ends at
-//! `rho`. The prover sends `v_A = X_A~(r_i, rho)` and `v_B = X_B~(r_i, rho[..sb])`, the
-//! coprocessor's two claims on the table, and the verifier checks the sumcheck's final claim is
-//! `W_A~(rho) v_A + W_B~(rho[..sb]) z^2 v_B`, `z = prod_{j >= sb} (1 + rho_j)`, from its own `W`
-//! (both zero-extended factors carry `z`: the sumcheck's final claim is the product of their
-//! extensions). Without
-//! a sub-slot B this is one product `W X~` and one claim. With several parts, `W` is the same for
-//! all of them (it depends on `r_b`, `r_k` and `gamma` only), so the sum-check runs once on
-//! `X = sum_p gamma^(3p) X_p(r_i[..l_p], .)`, part `p`'s sides being weighed by
-//! `gamma^(3p), gamma^(3p+1), gamma^(3p+2)`; the prover sends every part's one or two values and
-//! the verifier checks the final claim against their sum weighed the same way.
+//! **The transpose.** With `gamma`, each part's `A~ + gamma B~` is
+//! `sum_pos W_s[pos] X~(s_g, pos) + const` and its share of `P_c(lambda)` is
+//! `sum_pos W_tau[pos] X~(tau_g, pos) + const`: `X` the part's segment, `pos` a position of a
+//! group's slots (the half, then the slot bit), `s_g` and `tau_g` the group coordinates of `s`
+//! and `tau`, and `W` the weights `eq(. , k) L_j(lambda)` of every operand bit carried back
+//! through the program to the slot: a register's weight passes to the registers and advice
+//! words it is affine in, in reverse op order (an addition hands its weight to both operands
+//! and, shifted down one bit, to its carries; a rotation hands it back rotated). Prover and
+//! verifier both run it, in `O(ops * w)` field additions and `O(K w)` multiplications,
+//! independent of the number of instances. This is the Keccak coprocessor's linear-map transpose
+//! ([`dsig_keccak_gkr::wiring_vector_sides`]) for a program, and Flock's (section 4.5) walk of
+//! an AND-only circuit.
 //!
-//! Soundness: the zerocheck's (`3 (6 + k_vars + g_vars)` over `|E| = 2^320`, plus the parts less
-//! one for `alpha`), the batching (`3 parts - 1`), the positions sumcheck's (`2 sa`). Hiding: one
-//! product of hidden values (`A~ B~`) per part, everything else linear, the values included
-//! ([`crate::hidden`]).
+//! **The positions.** One degree-2 sum-check over the positions of a group's sub-slot A
+//! (`sa` variables, and the half for `w = 32`) of
+//! `W_s(x) X_s(x) + W_tau(x) X_tau(x)`, with `X_s = sum_p gamma^(3p) X_p~(s_g, .)` and
+//! `X_tau = gamma^2 sum_p rho_p X_p~(tau_g, .)` (`rho_p` the zerocheck's scalar of part `p`),
+//! and the same two products for sub-slot B zero-extended to A's variables, ends at `rho`. The
+//! prover sends every part's `X~` at `(rho, s_g)` and `(rho, tau_g)` for each sub-slot, the
+//! coprocessor's claims on the table (two per sub-slot and part), and the verifier checks the
+//! sum-check's final claim against them from its own `W` (a zero-extended product carries
+//! `z^2`, `z = prod (1 + rho_j)` over the variables B lacks).
+//!
+//! Soundness, round by round over `|E| = 2^320` (Lean `Dsig.Compiler.ArxSkip.pinned_independent`
+//! for the pinned coordinates): the drawn coordinates of `tau` (`V - min(8, V)`, `V` the row
+//! variables) and the parts less one for `alpha`, `127` for `lambda`, `3 V` for the row rounds,
+//! `3 parts - 1` for `gamma`, `2 (sa + half)` for the positions. Hiding: one product of hidden
+//! values (`A~ B~`) per part, everything else linear, the values included ([`crate::hidden`]).
 //!
 //! # Running it as a separate hash-only proof
 //!
@@ -104,7 +106,7 @@
 //! [`ArxCo::word_position`].
 
 use dsig_binfield::ext::dot;
-use dsig_binfield::poly::{WordBitMap, eq_eval, eq_table, transpose64};
+use dsig_binfield::poly::{WordBitMap, eq_table, transpose64};
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::par;
@@ -113,18 +115,18 @@ use dsig_field::rng::XofRng;
 use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
-use crate::word_ops::prove_mixed_zerocheck_in;
+use crate::skip::{self, BITS, SkipProof, SkipRegion};
 
 const LABEL_PROGRAM: &[u8] = b"dsig-spine/arx/program";
 const LABEL_PARAMS: &[u8] = b"dsig-spine/arx/params";
-const LABEL_OUTER: &[u8] = b"dsig-spine/arx/outer";
+const LABEL_SKIP: &[u8] = b"dsig-spine/arx/skip";
+const LABEL_ROWS: &[u8] = b"dsig-spine/arx/rows";
 const LABEL_FINALS: &[u8] = b"dsig-spine/arx/finals";
 const LABEL_POSITIONS: &[u8] = b"dsig-spine/arx/positions";
 const LABEL_VALUE: &[u8] = b"dsig-spine/arx/value";
 
 const MAGIC: &[u8; 4] = b"ARXP";
 const VERSION: u32 = 1;
-const BIT_VARS: usize = 6;
 
 /// A term's shift (Lean `Sh`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,7 +166,7 @@ pub enum ArxError {
     /// are not the count's binary digits, or a segment missing or of the wrong size.
     InstanceCount,
     ProofShape,
-    /// The zerocheck does not end at `eq * (A B + C)`: some AND relation fails.
+    /// The row rounds do not end at `eq * A B`: some AND relation fails.
     OuterFinal,
     /// The positions sumcheck does not end at `W~(rho) X~(r_i, rho)`.
     PositionsFinal,
@@ -422,7 +424,7 @@ impl ArxProgram {
             return (full, None);
         }
         let sa = full - 1;
-        let sb = ((bits - (1 << sa)).next_power_of_two().trailing_zeros() as usize).max(BIT_VARS);
+        let sb = ((bits - (1 << sa)).next_power_of_two().trailing_zeros() as usize).max(6);
         if sb >= sa { (full, None) } else { (sa, Some(sb)) }
     }
 
@@ -612,13 +614,15 @@ impl ArxProgram {
         }
     }
 
-    /// The slot weights `W` and the constant of `A~ + gamma B~ + gamma^2 C~` at `(r_b, r_k)`:
-    /// `A~ + gamma B~ + gamma^2 C~ = sum_pos W[pos] X~(r_i, pos) + const`, `pos` the committed
-    /// position `committed_index(k) w + b` of slot word `k`, bit `b`.
-    fn slot_weights(&self, eq_b: &[BinExt], eq_k: &[BinExt], gamma: BinExt) -> (Vec<BinExt>, BinExt) {
+    /// The slot weights `W` and the constant of `sides . (A~, B~, C~)` of one instance at the bit
+    /// weights `eq_b` (`w` of them) and the constraint weights `eq_k`:
+    /// `sides[0] A~ + sides[1] B~ + sides[2] C~ = sum_pos W[pos] X(pos) + const` with
+    /// `A~ = sum_k eq_k[k] sum_b eq_b[b] A_k[b]` (likewise `B~`, `C~`) and `X` the instance's slot
+    /// bits, `pos` the committed position `committed_index(k) w + b` of slot word `k`, bit `b`.
+    fn slot_weights(&self, eq_b: &[BinExt], eq_k: &[BinExt], sides: [BinExt; 3]) -> (Vec<BinExt>, BinExt) {
         let w = self.width;
         debug_assert_eq!(eq_b.len(), w);
-        let (sa, sb, sc) = (BinExt::ONE, gamma, gamma * gamma);
+        let [sa, sb, sc] = sides;
         let regs = self.inputs + self.ops.len();
         let mut wr = vec![BinExt::ZERO; regs * w];
         let mut ws = vec![BinExt::ZERO; 1 << self.slot_vars()];
@@ -739,6 +743,145 @@ impl ArxProgram {
         }
         (ws, cst)
     }
+
+    /// Variable of the half of a group's row an instance occupies: one for `w = 32` (two
+    /// instances to a row), none for `w = 64`.
+    fn half_vars(&self) -> usize {
+        self.per_word().trailing_zeros() as usize
+    }
+
+    /// [`ArxProgram::slot_weights`] for a group's row of 64 bits with the bit weights `bitw`: the
+    /// weights of the positions of the group's sub-slots A (`2^(sa + half)` entries, position
+    /// `(h << sa) | bit` for the instance in half `h`) and B (`2^(sb + half)`, empty when the slot
+    /// is not split), and the constant.
+    fn group_weights(&self, bitw: &[BinExt; BITS], eq_k: &[BinExt], sides: [BinExt; 3]) -> (Vec<BinExt>, Vec<BinExt>, BinExt) {
+        let w = self.width;
+        let hv = self.half_vars();
+        let (sa, sb) = self.sub;
+        let mut out_a = vec![BinExt::ZERO; 1 << (sa + hv)];
+        let mut out_b = sb.map_or_else(Vec::new, |sb| vec![BinExt::ZERO; 1 << (sb + hv)]);
+        let mut cst = BinExt::ZERO;
+        for h in 0..self.per_word() {
+            let (ws, c) = self.slot_weights(&bitw[h * w..(h + 1) * w], eq_k, sides);
+            cst ^= c;
+            out_a[h << sa..(h + 1) << sa].copy_from_slice(&ws[..1 << sa]);
+            if let Some(sb) = sb {
+                out_b[h << sb..(h + 1) << sb].copy_from_slice(&ws[1 << sa..(1 << sa) + (1 << sb)]);
+            }
+        }
+        (out_a, out_b, cst)
+    }
+
+    /// The `C` side of a group's rows summed by column: `out[h w + b] = sum_k eq_k[k] C_k[b]` for
+    /// the instance in half `h`, with `C_k` evaluated as an affine function on field-valued slot
+    /// bits: `xa`, `xb` are the group's sub-slots as [`ArxProgram::group_weights`] indexes them
+    /// (for the prover, a part's segments folded over its groups), and `one` is what a constant
+    /// bit is worth (the sum of the fold's weights). The registers are run forward from the slot
+    /// bits as [`ArxProgram::lin_registers`] runs them on words.
+    fn c_columns(&self, xa: &[BinExt], xb: &[BinExt], eq_k: &[BinExt], one: BinExt) -> [BinExt; BITS] {
+        let w = self.width;
+        let (sa, sb) = self.sub;
+        let mut out = [BinExt::ZERO; BITS];
+        let n_regs = self.inputs + self.ops.len();
+        let mut slot = vec![BinExt::ZERO; self.slot_words() * w];
+        let mut regs = vec![BinExt::ZERO; n_regs * w];
+        let mut col = vec![BinExt::ZERO; w];
+        let bit_of = |c: u64, b: usize| if (c >> b) & 1 == 1 { one } else { BinExt::ZERO };
+        for h in 0..self.per_word() {
+            for k in 0..self.slot_words() {
+                let bit = self.committed_index(k) * w;
+                let src = match sb {
+                    Some(sb) if bit >= 1 << sa => &xb[(h << sb) + bit - (1 << sa)..][..w],
+                    _ => &xa[(h << sa) + bit..][..w],
+                };
+                slot[k * w..(k + 1) * w].copy_from_slice(src);
+            }
+            regs[..self.inputs * w].copy_from_slice(&slot[..self.inputs * w]);
+            let out_h = &mut out[h * w..(h + 1) * w];
+            for (n, op) in self.ops.iter().enumerate() {
+                let a = self.advice_of[n];
+                let (lo, hi) = regs.split_at_mut((self.inputs + n) * w);
+                let r = &mut hi[..w];
+                let reg = |i: usize| &lo[i * w..(i + 1) * w];
+                let adv = |a: usize| &slot[(self.inputs + a) * w..(self.inputs + a + 1) * w];
+                // The carry word shifted up one bit.
+                let carry = |a: usize, b: usize| if b == 0 { BinExt::ZERO } else { adv(a)[b - 1] };
+                match op {
+                    ArxOp::Add(i, j) => {
+                        for b in 0..w {
+                            r[b] = reg(*i)[b] ^ reg(*j)[b] ^ carry(a, b);
+                            col[b] = adv(a)[b] ^ carry(a, b);
+                        }
+                    }
+                    ArxOp::AddC(i, c) => {
+                        for b in 0..w {
+                            r[b] = reg(*i)[b] ^ bit_of(*c, b) ^ carry(a, b);
+                            col[b] = adv(a)[b] ^ carry(a, b);
+                        }
+                    }
+                    ArxOp::Lin(c, ts) => {
+                        for b in 0..w {
+                            r[b] = bit_of(*c, b);
+                        }
+                        for &(src, sh) in ts {
+                            let x = reg(src);
+                            match sh {
+                                Sh::Id => r.iter_mut().zip(x).for_each(|(o, &v)| *o ^= v),
+                                Sh::Rotr(k) => {
+                                    let k = k as usize % w;
+                                    for b in 0..w {
+                                        r[b] ^= x[(b + k) % w];
+                                    }
+                                }
+                                Sh::Shr(k) => {
+                                    let k = k as usize;
+                                    for b in 0..w.saturating_sub(k) {
+                                        r[b] ^= x[b + k];
+                                    }
+                                }
+                                Sh::Shl(k) => {
+                                    let k = k as usize;
+                                    for b in k.min(w)..w {
+                                        r[b] ^= x[b - k];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ArxOp::AndX(_, _, k) => {
+                        for b in 0..w {
+                            r[b] = adv(a)[b] ^ reg(*k)[b];
+                            col[b] = adv(a)[b];
+                        }
+                    }
+                    ArxOp::Copy(i) => {
+                        for b in 0..w {
+                            r[b] = adv(a)[b];
+                            col[b] = adv(a)[b] ^ reg(*i)[b];
+                        }
+                    }
+                    ArxOp::Mul(..) | ArxOp::MulHi(..) => {
+                        r.copy_from_slice(adv(a));
+                        col.fill(BinExt::ZERO);
+                    }
+                }
+                if a != usize::MAX && eq_k[a] != BinExt::ZERO {
+                    add_scaled(&col, eq_k[a], out_h);
+                }
+            }
+            let outs = &slot[(self.inputs + self.advice) * w..];
+            for (q, &o) in self.outputs.iter().enumerate() {
+                let ek = eq_k[self.advice + q];
+                if ek == BinExt::ZERO {
+                    continue;
+                }
+                for b in 0..w {
+                    out_h[b] ^= ek * (outs[q * w + b] ^ regs[o * w + b]);
+                }
+            }
+        }
+        out
+    }
 }
 
 /// One part of an [`ArxCo`]: a power of two of instances, sub-slot A of each in segment `seg`
@@ -765,18 +908,23 @@ pub struct ArxCo<'a> {
 /// The messages of one run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArxProof {
-    pub outer: Vec<Vec<BinExt>>,
-    /// `(A~, B~, C~)` of each part at its prefix of the zerocheck point.
-    pub finals: Vec<[BinExt; 3]>,
+    /// The zerocheck: the skip message and the row rounds.
+    pub skip: SkipProof,
+    /// `(A~, B~)` of each part at the bit weights of the skip challenge and its prefix of the
+    /// row point.
+    pub finals: Vec<[BinExt; 2]>,
     pub positions: Vec<Vec<BinExt>>,
-    /// Per part `X_A~(r_i, rho)`, then `X_B~(r_i, rho[..sb])` when the slot is split.
+    /// Per part `X_A~(rho, s_g)`, `X_A~(rho, tau_g)`, then the same two for sub-slot B when the
+    /// slot is split.
     pub values: Vec<BinExt>,
 }
 
 impl ArxProof {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.rounds(&self.outer);
+        w.count(self.skip.skip.len());
+        w.exts(&self.skip.skip);
+        w.rounds(&self.skip.rows);
         w.count(self.finals.len());
         for f in &self.finals {
             w.exts(f);
@@ -789,28 +937,32 @@ impl ArxProof {
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
-        let outer = r.rounds()?;
+        if r.count()? != 2 * BITS {
+            return None;
+        }
+        let skip = r.exts(2 * BITS)?;
+        let rows = r.rounds()?;
         let parts = r.count()?;
         if !(1..=usize::BITS as usize).contains(&parts) {
             return None;
         }
-        let finals = (0..parts).map(|_| r.exts(3).map(|f| [f[0], f[1], f[2]])).collect::<Option<Vec<_>>>()?;
+        let finals = (0..parts).map(|_| r.exts(2).map(|f| [f[0], f[1]])).collect::<Option<Vec<_>>>()?;
         let positions = r.rounds()?;
         let n = r.count()?;
-        if n != parts && n != 2 * parts {
+        if n != 2 * parts && n != 4 * parts {
             return None;
         }
         let values = r.exts(n)?;
         r.finish()?;
-        Some(Self { outer, finals, positions, values })
+        Some(Self { skip: SkipProof { skip, rows }, finals, positions, values })
     }
 
     /// Field elements carried.
     pub(crate) fn field_count(&self) -> Option<usize> {
-        if !self.outer.iter().all(|m| m.len() == 3) || !self.positions.iter().all(|m| m.len() == 2) {
+        if !self.skip.rows.iter().all(|m| m.len() == 3) || !self.positions.iter().all(|m| m.len() == 2) {
             return None;
         }
-        Some(3 * self.outer.len() + 3 * self.finals.len() + 2 * self.positions.len() + self.values.len())
+        Some(self.skip.skip.len() + 3 * self.skip.rows.len() + 2 * self.finals.len() + 2 * self.positions.len() + self.values.len())
     }
 }
 
@@ -1051,7 +1203,8 @@ impl<'a> ArxCo<'a> {
         }
     }
 
-    /// The zerocheck's point `tau` and the scalar `alpha` whose powers weigh the parts.
+    /// The zerocheck's row point `tau` (its pinned prefix, then the drawn coordinates) and the
+    /// scalar `alpha` whose powers weigh the parts.
     fn bind(&self, layout: &Layout, h: &mut PublicHeader<'_>) -> Result<(Vec<BinExt>, BinExt), ArxError> {
         self.check_layout(layout)?;
         h.absorb_header(LABEL_PROGRAM, self.program.bytes());
@@ -1063,50 +1216,39 @@ impl<'a> ArxCo<'a> {
                 h.absorb_word(LABEL_PARAMS, seg_b.0 as u64);
             }
         }
-        let mut tau = h.draw_challenges(BIT_VARS + self.row_vars() + 1);
-        let alpha = tau.pop().expect("one challenge at least");
-        Ok((tau, alpha))
+        let vars = self.row_vars();
+        let mut drawn = h.draw_challenges(vars - vars.min(skip::PINNED) + 1);
+        let alpha = drawn.pop().expect("one challenge at least");
+        Ok((skip::domain().tau(vars, &drawn), alpha))
     }
 
-    /// Variables of a part's region of the zerocheck: bits, constraints, the part's groups.
-    fn region_vars(&self, part: &ArxPart) -> usize {
-        BIT_VARS + self.program.k_vars() + part.instances.trailing_zeros() as usize - (self.program.per_word() - 1)
+    /// Group variables of a part: its instances over the instances of a row.
+    fn group_vars(&self, part: &ArxPart) -> usize {
+        part.instances.trailing_zeros() as usize - self.program.half_vars()
     }
 
-    /// `(r_b, r_k, r_i)` from the zerocheck point, `r_i` the largest part's instance point; a
-    /// part of `2^l` instances has the instance point `r_i[..l]`.
-    fn split_point(&self, r: &[BinExt]) -> (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>) {
-        let kv = self.program.k_vars();
-        let r_j = &r[..BIT_VARS];
-        let r_k = r[BIT_VARS..BIT_VARS + kv].to_vec();
-        let r_g = &r[BIT_VARS + kv..];
-        if self.program.width == 64 {
-            (r_j.to_vec(), r_k, r_g.to_vec())
-        } else {
-            let mut r_i = vec![r_j[5]];
-            r_i.extend_from_slice(r_g);
-            (r_j[..5].to_vec(), r_k, r_i)
-        }
+    /// Row variables of each part's region of the zerocheck: constraints, then the part's groups.
+    fn region_vars(&self) -> Vec<usize> {
+        self.parts.iter().map(|p| self.program.k_vars() + self.group_vars(p)).collect()
     }
 
     /// The operand words of a part of `instances` runs, rows `k + K g`, from its sub-slot
     /// segments.
-    fn operand_tables(&self, instances: usize, seg_a: &[u64], seg_b: &[u64]) -> [Vec<u64>; 3] {
+    fn operand_tables(&self, instances: usize, seg_a: &[u64], seg_b: &[u64]) -> [Vec<u64>; 2] {
         let p = self.program;
         let kp = 1usize << p.k_vars();
         let groups = instances / p.per_word();
         let rows = kp * groups;
         let mut a = vec![0u64; rows];
         let mut b = vec![0u64; rows];
-        let mut c = vec![0u64; rows];
         let per = p.per_word();
-        let parts: Vec<Vec<[u64; 3]>> = par::map_range(groups, 4, |g| {
-            let mut words = vec![[0u64; 3]; kp];
+        let parts: Vec<Vec<[u64; 2]>> = par::map_range(groups, 4, |g| {
+            let mut words = vec![[0u64; 2]; kp];
             let mut ops = vec![[0u64; 3]; p.constraints()];
             for h in 0..per {
                 p.operands(&self.read_slot(seg_a, seg_b, g * per + h), &mut ops);
                 for (k, o) in ops.iter().enumerate() {
-                    for s in 0..3 {
+                    for s in 0..2 {
                         words[k][s] |= o[s] << (h * p.width);
                     }
                 }
@@ -1117,14 +1259,14 @@ impl<'a> ArxCo<'a> {
             for (k, wd) in words.into_iter().enumerate() {
                 a[g * kp + k] = wd[0];
                 b[g * kp + k] = wd[1];
-                c[g * kp + k] = wd[2];
             }
         }
-        [a, b, c]
+        [a, b]
     }
 
-    /// `X~(r_i, pos)` for every position of a sub-slot of `2^sv` bits: a part's segment folded at
-    /// its instance point.
+    /// `X~(r_i, pos)` for every position of a block of `2^sv` bits: a part's segment folded over
+    /// its blocks at `r_i` (a block is an instance's sub-slot, or a group's: then `sv` counts the
+    /// half as well and `r_i` is the group point).
     fn fold_instances(&self, seg: &[u64], sv: usize, r_i: &[BinExt]) -> Vec<BinExt> {
         let slot_bits = 1usize << sv;
         let eq_i = eq_table(r_i);
@@ -1185,29 +1327,48 @@ impl<'a> ArxCo<'a> {
         out
     }
 
-    fn eq_b(&self, r_b: &[BinExt]) -> Vec<BinExt> {
-        eq_table(r_b)
+    /// Each part's sub-slots folded over its groups at its prefix of the group point `point`:
+    /// per part the positions of a group's sub-slot A, and of its sub-slot B (empty when the slot
+    /// is not split).
+    fn fold_groups(&self, segs_a: &[&[u64]], segs_b: &[&[u64]], point: &[BinExt]) -> (Vec<Vec<BinExt>>, Vec<Vec<BinExt>>) {
+        let hv = self.program.half_vars();
+        let (sa, sb) = self.program.sub;
+        let fold = |segs: &[&[u64]], sv: usize| -> Vec<Vec<BinExt>> {
+            self.parts.iter().zip(segs).map(|(p, s)| self.fold_instances(s, sv + hv, &point[..self.group_vars(p)])).collect()
+        };
+        let a = fold(segs_a, sa);
+        let b = sb.map_or_else(|| vec![Vec::new(); self.parts.len()], |sb| fold(segs_b, sb));
+        (a, b)
     }
 
-    /// The claims of the positions step, per part: sub-slot A at `(rho, r_i)` and, when split,
-    /// sub-slot B at `(rho[..sb], r_i)`, `r_i` the part's prefix of the instance point.
-    fn claims<V: Clone>(&self, layout: &Layout, rho: &[BinExt], r_i: &[BinExt], values: &[V]) -> Vec<(Vec<BinExt>, V)> {
-        let per = 1 + self.program.sub.1.is_some() as usize;
+    /// The claims of the positions step, per part: sub-slot A at `(rho, s_g)` and `(rho, tau_g)`
+    /// and, when split, sub-slot B at `(rho[..sb + half], s_g)` and `(rho[..sb + half], tau_g)`,
+    /// with `s_g`, `tau_g` the part's prefixes of the two group points. `values` holds them in
+    /// that order.
+    fn claims<V: Clone>(&self, layout: &Layout, rho: &[BinExt], s_g: &[BinExt], tau_g: &[BinExt], values: &[V]) -> Vec<(Vec<BinExt>, V)> {
+        let hv = self.program.half_vars();
+        let per = self.values_per_part();
         let mut out = Vec::with_capacity(per * self.parts.len());
         for (part, vals) in self.parts.iter().zip(values.chunks(per)) {
-            let r_i = &r_i[..part.instances.trailing_zeros() as usize];
-            let a: Vec<BinExt> = rho.iter().chain(r_i).copied().collect();
-            out.push((layout.lift(part.seg, &a), vals[0].clone()));
+            let gl = self.group_vars(part);
+            let at = |slot: &[BinExt], g: &[BinExt]| -> Vec<BinExt> { slot.iter().chain(&g[..gl]).copied().collect() };
+            out.push((layout.lift(part.seg, &at(rho, s_g)), vals[0].clone()));
+            out.push((layout.lift(part.seg, &at(rho, tau_g)), vals[1].clone()));
             if let (Some(seg_b), Some(sb)) = (part.seg_b, self.program.sub.1) {
-                let b: Vec<BinExt> = rho[..sb].iter().chain(r_i).copied().collect();
-                out.push((layout.lift(seg_b, &b), vals[1].clone()));
+                out.push((layout.lift(seg_b, &at(&rho[..sb + hv], s_g)), vals[2].clone()));
+                out.push((layout.lift(seg_b, &at(&rho[..sb + hv], tau_g)), vals[3].clone()));
             }
         }
         out
     }
 
-    /// The scalar of part `p` in the positions step: `gamma^(3p)`, so the parts' sides
-    /// `A~, B~, C~` are weighed by successive powers of `gamma`.
+    /// Values a part sends in the positions step: two per sub-slot.
+    fn values_per_part(&self) -> usize {
+        2 * (1 + self.program.sub.1.is_some() as usize)
+    }
+
+    /// The scalar of part `p` in the positions step: `gamma^(3p)`, so the parts' sides `A~, B~`
+    /// are weighed by the powers `gamma^(3p), gamma^(3p + 1)` and the `C` side by `gamma^2`.
     fn part_scalars(&self, gamma: BinExt) -> Vec<BinExt> {
         let cube = gamma * gamma * gamma;
         let mut s = BinExt::ONE;
@@ -1219,22 +1380,6 @@ impl<'a> ArxCo<'a> {
                 out
             })
             .collect()
-    }
-
-    /// `W_A~(rho)` and, when split, `W_B~(rho[..sb]) z^2` with `z = prod_{j >= sb} (1 + rho_j)`,
-    /// once for each zero-extended factor (`W_B'` and `X_B'`): the weights of
-    /// the values in the positions sum-check's final claim.
-    fn value_weights(&self, ws: &[BinExt], rho: &[BinExt]) -> Vec<BinExt> {
-        let (sa, sb) = self.program.sub;
-        match sb {
-            None => vec![dot(&ws[..1 << sa], &eq_table(rho))],
-            Some(sb) => {
-                let wa = dot(&ws[..1 << sa], &eq_table(rho));
-                let zero_ext = rho[sb..].iter().fold(BinExt::ONE, |acc, &r| acc * (BinExt::ONE + r));
-                let wb = dot(&ws[1 << sa..(1 << sa) + (1 << sb)], &eq_table(&rho[..sb])) * zero_ext * zero_ext;
-                vec![wa, wb]
-            }
-        }
     }
 }
 
@@ -1256,86 +1401,99 @@ impl CoVerifier for ArxCo<'_> {
     }
 }
 
-/// One implementation for both modes ([`crate::hidden`]): in the hiding mode the round messages,
-/// the finals and the values are padded, and `A~ B~` is the one product of hidden values.
+/// One implementation for both modes ([`crate::hidden`]): in the hiding mode the skip message,
+/// the round messages, the finals and the values are padded, and `A~ B~` is the one product of
+/// hidden values per part.
 impl Coprocessor for ArxCo<'_> {
     type Proof = ArxProof;
     type Error = ArxError;
 
     fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
-        let (sa, sb) = self.program.sub;
         let parts = self.parts.len();
-        let values = (1 + sb.is_some() as usize) * parts;
-        HiddenShape { sends: 3 * (BIT_VARS + self.row_vars()) + 3 * parts + 2 * sa + values, products: parts }
+        let positions = self.program.sub.0 + self.program.half_vars();
+        HiddenShape {
+            sends: 2 * BITS + 3 * self.row_vars() + 2 * parts + 2 * positions + self.values_per_part() * parts,
+            products: parts,
+        }
     }
 
     fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(ArxProof, Vec<Claim>), ArxError> {
         let (tau, alpha) = tx.bind_public_header(|h| self.bind(table.layout, h))?;
         let mut phase = crate::slab::PhaseTimer::start();
-        let segs_a: Vec<&[u64]> = self.parts.iter().map(|p| table.segment(p.seg)).collect();
-        let segs_b: Vec<&[u64]> = self.parts.iter().map(|p| p.seg_b.map_or(&[][..], |s| table.segment(s))).collect();
-        let tables =
-            self.parts.iter().zip(segs_a.iter().zip(&segs_b)).map(|(p, (a, b))| self.operand_tables(p.instances, a, b)).collect();
-        phase.lap("arx: operand words");
-        let (outer, r, finals) = prove_mixed_zerocheck_in(&tau, alpha, tables, Vec::new(), LABEL_OUTER, tx);
+        let p = self.program;
+        let (kv, hv) = (p.k_vars(), p.half_vars());
+        let (sa, sb) = p.sub;
+        let segs_a: Vec<&[u64]> = self.parts.iter().map(|part| table.segment(part.seg)).collect();
+        let segs_b: Vec<&[u64]> = self.parts.iter().map(|part| part.seg_b.map_or(&[][..], |s| table.segment(s))).collect();
+        // The `C` side: each part's segments folded at tau's group point, and the column sums of
+        // `C` on them.
+        let eq_tau_k = eq_table(&tau[..kv]);
+        let (ta, tb) = self.fold_groups(&segs_a, &segs_b, &tau[kv..]);
+        phase.lap("arx: sub-slots folded at the zerocheck point");
+        let regions: Vec<SkipRegion> = self
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(m, part)| {
+                let [a, b] = self.operand_tables(part.instances, segs_a[m], segs_b[m]);
+                SkipRegion { a, b, c_s: p.c_columns(&ta[m], &tb[m], &eq_tau_k, BinExt::ONE) }
+            })
+            .collect();
+        phase.lap("arx: operand words and the C columns");
+        let (skip_proof, out) = skip::prove(&tau, alpha, regions, LABEL_SKIP, LABEL_ROWS, tx);
         phase.lap("arx: zerocheck");
-        let finals: Vec<[BinExt; 3]> =
-            finals.iter().map(|fin| tx.send(LABEL_FINALS, fin).try_into().expect("three finals sent")).collect();
+        let finals: Vec<[BinExt; 2]> =
+            out.finals.iter().map(|fin| tx.send(LABEL_FINALS, fin).try_into().expect("two finals sent")).collect();
         let gamma = tx.draw_challenge();
-        let (r_b, r_k, r_i) = self.split_point(&r);
-        let (mut ws, _) = self.program.slot_weights(&self.eq_b(&r_b), &eq_table(&r_k), gamma);
-        let (sa, sb) = self.program.sub;
-        let scalars = self.part_scalars(gamma);
+        let bitw = skip::domain().bit_weights(out.lambda);
+        let (s_k, s_g) = out.point.split_at(kv);
+        let (ws_a, ws_b, _) = p.group_weights(&bitw, &eq_table(s_k), [BinExt::ONE, gamma, BinExt::ZERO]);
+        let (wt_a, wt_b, _) = p.group_weights(&bitw, &eq_tau_k, [BinExt::ZERO, BinExt::ZERO, BinExt::ONE]);
+        let scal_s = self.part_scalars(gamma);
+        let scal_t: Vec<BinExt> =
+            skip::region_scalars(&tau, alpha, &self.region_vars()).into_iter().map(|r| gamma * gamma * r).collect();
         phase.lap("arx: slot weights");
-        // Per part its sub-slots folded at its instance point, and their sum over the parts
-        // weighed by `scalars`: the one table the positions sum-check runs on.
-        let fold = |sv: usize, segs: &[&[u64]]| -> (Vec<Vec<BinExt>>, Vec<BinExt>) {
-            let each: Vec<Vec<BinExt>> = self
-                .parts
-                .iter()
-                .zip(segs)
-                .map(|(p, s)| self.fold_instances(s, sv, &r_i[..p.instances.trailing_zeros() as usize]))
-                .collect();
-            let mut sum = each[0].clone();
-            for (x, &s) in each.iter().zip(&scalars).skip(1) {
+        let (xs_a, xs_b) = self.fold_groups(&segs_a, &segs_b, s_g);
+        phase.lap("arx: sub-slots folded at the row point");
+        // One sum-check over the positions of a group's sub-slot A of
+        // `W_s X_s + W_tau X_tau`, and the same for sub-slot B zero-extended.
+        let combine = |each: &[Vec<BinExt>], scal: &[BinExt]| -> Vec<BinExt> {
+            let mut sum = vec![BinExt::ZERO; each[0].len()];
+            for (x, &s) in each.iter().zip(scal) {
                 add_scaled(x, s, &mut sum);
             }
-            (each, sum)
+            sum
         };
-        let (xa_each, xa) = fold(sa, &segs_a);
-        phase.lap("arx: sub-slot A folded at the instance point");
-        let mut positions = Vec::with_capacity(sa);
-        let (rho, values): (Vec<BinExt>, Vec<BinExt>) = match sb {
-            None => {
-                ws.truncate(1 << sa);
-                let (rho, _) = dsig_field::sumcheck::prove_product_with(vec![ws, xa], tx.rounds(LABEL_POSITIONS, &mut positions));
-                let eq_rho = eq_table(&rho);
-                let values = xa_each.iter().map(|x| dot(x, &eq_rho)).collect();
-                (rho, values)
+        let n_a = 1usize << (sa + hv);
+        let mut tables = vec![ws_a, combine(&xs_a, &scal_s), wt_a, combine(&ta, &scal_t)];
+        if sb.is_some() {
+            for mut t in [ws_b, combine(&xs_b, &scal_s), wt_b, combine(&tb, &scal_t)] {
+                t.resize(n_a, BinExt::ZERO);
+                tables.push(t);
             }
-            // One sum-check over A's variables of `W_A X_A + W_B' X_B'`, B zero-extended from `sb`
-            // to `sa` variables.
-            Some(sb) => {
-                let (xb_each, mut xb) = fold(sb, &segs_b);
-                let mut wb = ws[1 << sa..(1 << sa) + (1 << sb)].to_vec();
-                wb.resize(1 << sa, BinExt::ZERO);
-                xb.resize(1 << sa, BinExt::ZERO);
-                ws.truncate(1 << sa);
-                let (rho, _) = dsig_field::sumcheck::prove_multivariate_with(
-                    vec![ws, xa, wb, xb],
-                    2,
-                    |t| t[0] * t[1] + t[2] * t[3],
-                    tx.rounds(LABEL_POSITIONS, &mut positions),
-                );
-                let (eq_a, eq_b) = (eq_table(&rho), eq_table(&rho[..sb]));
-                let values = xa_each.iter().zip(&xb_each).flat_map(|(a, b)| [dot(a, &eq_a), dot(b, &eq_b)]).collect();
-                (rho, values)
+        }
+        let mut positions = Vec::with_capacity(sa + hv);
+        let (rho, _) = dsig_field::sumcheck::prove_multivariate_with(
+            tables,
+            2,
+            |t| t.chunks_exact(2).fold(BinExt::ZERO, |acc, pair| acc + pair[0] * pair[1]),
+            tx.rounds(LABEL_POSITIONS, &mut positions),
+        );
+        let eq_a = eq_table(&rho);
+        let eq_b = sb.map(|sb| eq_table(&rho[..sb + hv]));
+        let mut values = Vec::with_capacity(self.values_per_part() * self.parts.len());
+        for m in 0..self.parts.len() {
+            values.push(dot(&xs_a[m], &eq_a));
+            values.push(dot(&ta[m], &eq_a));
+            if let Some(eq_b) = &eq_b {
+                values.push(dot(&xs_b[m], eq_b));
+                values.push(dot(&tb[m], eq_b));
             }
-        };
+        }
         let sent_values = tx.send(LABEL_VALUE, &values);
-        phase.lap("arx: sub-slot B folded, positions sum-check, values");
-        let proof = ArxProof { outer, finals, positions, values: sent_values };
-        Ok((proof, self.claims(table.layout, &rho, &r_i, &values)))
+        phase.lap("arx: positions sum-check and values");
+        let proof = ArxProof { skip: skip_proof, finals, positions, values: sent_values };
+        Ok((proof, self.claims(table.layout, &rho, s_g, &tau[kv..], &values)))
     }
 
     fn verify_in<A: Algebra>(
@@ -1346,50 +1504,70 @@ impl Coprocessor for ArxCo<'_> {
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, ArxError> {
         let (tau, alpha) = self.bind(layout, &mut PublicHeader::new(t))?;
-        let vars = BIT_VARS + self.row_vars();
-        if proof.finals.len() != self.parts.len() {
+        let p = self.program;
+        let (kv, hv) = (p.k_vars(), p.half_vars());
+        let (sa, sb) = p.sub;
+        let parts = self.parts.len();
+        if proof.finals.len() != parts {
             return Err(ArxError::ProofShape);
         }
-        let (r, f_outer) = hidden::verify_rounds(a, t, LABEL_OUTER, A::V::from(BinExt::ZERO), &proof.outer, vars, 3)
-            .ok_or(ArxError::ProofShape)?;
-        // Part `p`'s region is zero beyond its own variables: its gate is weighed by `alpha^p`
-        // and `prod_{j >= region_vars} (1 + r_j)`.
-        let mut gates = A::V::from(BinExt::ZERO);
-        let mut fins = Vec::with_capacity(self.parts.len());
-        let mut weight = BinExt::ONE;
-        for (part, fin) in self.parts.iter().zip(&proof.finals) {
+        let region_vars = self.region_vars();
+        let zc = skip::verify(a, t, self.row_vars(), &proof.skip, LABEL_SKIP, LABEL_ROWS).ok_or(ArxError::ProofShape)?;
+        // The row rounds end at `eq(tau, s) sum_p alpha^p prod (1 + s_q) A~_p B~_p`.
+        let mut fins = Vec::with_capacity(parts);
+        let mut products = Vec::with_capacity(parts);
+        for fin in &proof.finals {
             let fin = a.recv(t, LABEL_FINALS, fin);
-            let gate = a.mul(fin[0].clone(), fin[1].clone()) + fin[2].clone();
-            let zero_ext = r[self.region_vars(part)..].iter().fold(BinExt::ONE, |acc, &x| acc * (BinExt::ONE + x));
-            gates = gates + gate * (weight * zero_ext);
-            weight *= alpha;
+            products.push(a.mul(fin[0].clone(), fin[1].clone()));
             fins.push(fin);
         }
-        if !a.zero(f_outer + gates * eq_eval(&tau, &r)) {
+        let weights = skip::final_weights(&tau, alpha, &zc.point, &region_vars);
+        if !a.zero(zc.reduced + skip::final_claim(&weights, products)) {
             return Err(ArxError::OuterFinal);
         }
         let gamma = t.challenge_ext();
-        let (r_b, r_k, r_i) = self.split_point(&r);
-        let (ws, cst) = self.program.slot_weights(&self.eq_b(&r_b), &eq_table(&r_k), gamma);
-        let scalars = self.part_scalars(gamma);
-        let target = fins.iter().zip(&scalars).fold(A::V::from(BinExt::ZERO), |acc, (fin, &s)| {
-            acc + (fin[0].clone() + fin[1].clone() * gamma + fin[2].clone() * (gamma * gamma) + A::V::from(cst)) * s
+        let bitw = skip::domain().bit_weights(zc.lambda);
+        let (s_k, s_g) = zc.point.split_at(kv);
+        let tau_g = &tau[kv..];
+        let (ws_a, ws_b, cst_s) = p.group_weights(&bitw, &eq_table(s_k), [BinExt::ONE, gamma, BinExt::ZERO]);
+        let (wt_a, wt_b, cst_t) = p.group_weights(&bitw, &eq_table(&tau[..kv]), [BinExt::ZERO, BinExt::ZERO, BinExt::ONE]);
+        let scal_s = self.part_scalars(gamma);
+        let rs = skip::region_scalars(&tau, alpha, &region_vars);
+        let gamma2 = gamma * gamma;
+        let scal_t: Vec<BinExt> = rs.iter().map(|&r| gamma2 * r).collect();
+        // `sum_p gamma^(3p) (A~_p + gamma B~_p) + gamma^2 P_c(lambda)`, less the constants.
+        let consts = scal_s.iter().fold(BinExt::ZERO, |acc, &s| acc + s * cst_s) + scal_t.iter().fold(BinExt::ZERO, |acc, &s| acc + s * cst_t);
+        let target = fins.iter().zip(&scal_s).fold(zc.c_at_lambda * gamma2 + A::V::from(consts), |acc, (fin, &s)| {
+            acc + (fin[0].clone() + fin[1].clone() * gamma) * s
         });
-        let sa = self.program.sub.0;
         let (rho, reduced) =
-            hidden::verify_rounds(a, t, LABEL_POSITIONS, target, &proof.positions, sa, 2).ok_or(ArxError::ProofShape)?;
-        let weights = self.value_weights(&ws, &rho);
-        if proof.values.len() != weights.len() * self.parts.len() {
+            hidden::verify_rounds(a, t, LABEL_POSITIONS, target, &proof.positions, sa + hv, 2).ok_or(ArxError::ProofShape)?;
+        let per = self.values_per_part();
+        if proof.values.len() != per * parts {
             return Err(ArxError::ProofShape);
         }
+        // The weights of a part's values: `W~` of each product at `rho`, a zero-extended product
+        // with `z^2`.
+        let eq_a = eq_table(&rho);
+        let mut value_weights = vec![dot(&ws_a, &eq_a), dot(&wt_a, &eq_a)];
+        if let Some(sb) = sb {
+            let eq_b = eq_table(&rho[..sb + hv]);
+            let z = rho[sb + hv..].iter().fold(BinExt::ONE, |acc, &r| acc * (BinExt::ONE + r));
+            value_weights.push(dot(&ws_b, &eq_b) * z * z);
+            value_weights.push(dot(&wt_b, &eq_b) * z * z);
+        }
         let values = a.recv(t, LABEL_VALUE, &proof.values);
-        let sum = values.chunks(weights.len()).zip(&scalars).fold(reduced, |acc, (vals, &s)| {
-            vals.iter().zip(&weights).fold(acc, |acc, (v, &w)| acc + v.clone() * (w * s))
-        });
+        let mut sum = reduced;
+        for (m, vals) in values.chunks(per).enumerate() {
+            for (j, v) in vals.iter().enumerate() {
+                let scal = if j % 2 == 0 { scal_s[m] } else { scal_t[m] };
+                sum = sum + v.clone() * (value_weights[j] * scal);
+            }
+        }
         if !a.zero(sum) {
             return Err(ArxError::PositionsFinal);
         }
-        Ok(self.claims(layout, &rho, &r_i, &values))
+        Ok(self.claims(layout, &rho, s_g, tau_g, &values))
     }
 }
 

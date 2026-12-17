@@ -66,6 +66,7 @@ pub mod micro_voleith;
 pub mod piop;
 pub mod pointer_link;
 pub mod self_shout;
+pub mod skip;
 pub mod slab;
 pub mod slab_circuit;
 pub mod streaming_vole;

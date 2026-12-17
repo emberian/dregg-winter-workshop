@@ -3448,8 +3448,10 @@ const DENSE_PAIRS: usize = 1 << 11;
 /// high factor: `eq(tau, x) = lo(x mod 2^k) hi(x / 2^k)`.
 const DENSE_EQ_LO: usize = 12;
 
-/// A dense region's tables: the packed words read through a byte table of `eq(rho, .)` before the
-/// first dense round binds, field elements after.
+/// A dense region's tables: the packed words read through a byte table of the bit weights
+/// (`eq(rho, .)` after six bit rounds, the Lagrange weights of a univariate skip) before the first
+/// dense round binds, field elements after. A region without a `C` side
+/// ([`DenseRegion::product`]) keeps `c` empty in both forms: its summand is `A B`.
 enum DenseTables {
     Words { lut: crate::bit_stream::ByteLut, eq6: [BinExt; 64], a: Vec<u64>, b: Vec<u64>, c: Vec<u64> },
     Field([Vec<BinExt>; 3]),
@@ -3703,6 +3705,28 @@ impl DenseRegion {
         region
     }
 
+    /// A region of `sum_x k eq(tau_rows, x) A(x) B(x)` with no `C` side, whose bit variables are
+    /// already bound: `A(x) = sum_j bitw[j] a[x]_j` (bit `j` of the packed word), likewise `B`.
+    /// `u_claim` is the sum without `k`.
+    fn product(bitw: &[BinExt; 64], tau_rows: Vec<BinExt>, k: BinExt, u_claim: BinExt, a: Vec<u64>, b: Vec<u64>) -> Self {
+        assert!(a.len() == b.len() && a.len() == 1 << tau_rows.len());
+        let rows = a.len();
+        let lut = crate::bit_stream::ByteLut::new(bitw);
+        let mut region = Self {
+            tables: DenseTables::Words { lut, eq6: *bitw, a, b, c: Vec::new() },
+            weight: DenseWeight::Eq { tau_rows, k },
+            round: 0,
+            u_claim,
+            cur_t: [BinExt::ZERO; 3],
+            msg: [BinExt::ZERO; 4],
+        };
+        if rows >= 2 {
+            let sums = region.words_message();
+            region.set_message(sums);
+        }
+        region
+    }
+
     /// The tables' length.
     fn len(&self) -> usize {
         match &self.tables {
@@ -3714,8 +3738,8 @@ impl DenseRegion {
     /// `[A, B, C]` at the region's point, once its tables are one entry.
     fn finals(&self) -> [BinExt; 3] {
         match &self.tables {
-            DenseTables::Words { lut, a, b, c, .. } => [lut.eval(a[0]), lut.eval(b[0]), lut.eval(c[0])],
-            DenseTables::Field(t) => [t[0][0], t[1][0], t[2][0]],
+            DenseTables::Words { lut, a, b, c, .. } => [lut.eval(a[0]), lut.eval(b[0]), c.first().map_or(BinExt::ZERO, |&w| lut.eval(w))],
+            DenseTables::Field(t) => [t[0][0], t[1][0], t[2].first().copied().unwrap_or(BinExt::ZERO)],
         }
     }
 
@@ -3740,11 +3764,13 @@ impl DenseRegion {
         let pairs = self.len() / 2;
         match &self.tables {
             DenseTables::Words { lut, a, b, c, .. } => (0..pairs).fold(BinExt::ZERO, |acc, j| {
-                let (a1, b1, c1) = (lut.eval(a[2 * j + 1]), lut.eval(b[2 * j + 1]), lut.eval(c[2 * j + 1]));
+                let (a1, b1) = (lut.eval(a[2 * j + 1]), lut.eval(b[2 * j + 1]));
+                let c1 = c.get(2 * j + 1).map_or(BinExt::ZERO, |&w| lut.eval(w));
                 acc ^ (eq.eval_at(j) * ((a1 * b1) ^ c1))
             }),
             DenseTables::Field(t) => (0..pairs).fold(BinExt::ZERO, |acc, j| {
-                acc ^ (eq.eval_at(j) * ((t[0][2 * j + 1] * t[1][2 * j + 1]) ^ t[2][2 * j + 1]))
+                let c1 = t[2].get(2 * j + 1).copied().unwrap_or(BinExt::ZERO);
+                acc ^ (eq.eval_at(j) * ((t[0][2 * j + 1] * t[1][2 * j + 1]) ^ c1))
             }),
         }
     }
@@ -3789,7 +3815,8 @@ impl DenseRegion {
         let DenseTables::Words { lut, a, b, c, .. } = &self.tables else { unreachable!("the words before the first fold") };
         let rows = a.len();
         let len = (2 * DENSE_PAIRS).min(rows);
-        dsig_field::traffic::stream(3 * rows * 8 + if matches!(self.weight, DenseWeight::Table(_)) { rows * BIN_EXT_BYTES } else { 0 }, 0);
+        let sides = if c.is_empty() { 2 } else { 3 };
+        dsig_field::traffic::stream(sides * rows * 8 + if matches!(self.weight, DenseWeight::Table(_)) { rows * BIN_EXT_BYTES } else { 0 }, 0);
         let factors = match &self.weight {
             DenseWeight::Eq { tau_rows, .. } => Some(Self::eq_factors(tau_rows, self.round)),
             DenseWeight::Table(_) => None,
@@ -3820,7 +3847,10 @@ impl DenseRegion {
                 let at = blk * len;
                 unpack(&a[at..at + len], &mut t[0]);
                 unpack(&b[at..at + len], &mut t[1]);
-                unpack(&c[at..at + len], &mut t[2]);
+                // Without a `C` side `t[2]` stays the zeros it was made with.
+                if !c.is_empty() {
+                    unpack(&c[at..at + len], &mut t[2]);
+                }
                 let part = dense_block_sums(&t[0], &t[1], &t[2], self.block_weight(factors.as_ref(), at / 2, len / 2, at), &mut s);
                 (add_sums(acc, part), t, s)
             },
@@ -3862,14 +3892,23 @@ impl DenseRegion {
             (DenseWeight::Eq { tau_rows, .. }, true) => Some(Self::eq_factors(tau_rows, self.round)),
             _ => None,
         };
+        // Sides written: `A`, `B`, and `C` unless the region has none; then a weight table.
+        let has_c = match &self.tables {
+            DenseTables::Words { c, .. } => !c.is_empty(),
+            DenseTables::Field(t) => !t[2].is_empty(),
+        };
+        let sides = if has_c { 3 } else { 2 };
         let src_bytes = match &self.tables {
-            DenseTables::Words { a, .. } => 3 * a.len() * 8,
-            DenseTables::Field(t) => 3 * t[0].len() * BIN_EXT_BYTES,
+            DenseTables::Words { a, .. } => sides * a.len() * 8,
+            DenseTables::Field(t) => sides * t[0].len() * BIN_EXT_BYTES,
         } + e_old.as_ref().map_or(0, |e| e.len() * BIN_EXT_BYTES);
-        let tables_out = if e_old.is_some() { 4 } else { 3 };
+        // Table `i` of `out` is written when `live[i]`: `out[2]` is `C`, `out[3]` the weight table.
+        let live = [true, true, has_c, e_old.is_some()];
+        let tables_out = live.iter().filter(|&&l| l).count();
         dsig_field::traffic::stream(src_bytes, tables_out * h * BIN_EXT_BYTES);
-        let mut out: [Vec<BinExt>; 4] = core::array::from_fn(|i| if i < tables_out { Vec::with_capacity(h) } else { Vec::new() });
-        let dst: Vec<par::DisjointOut<BinExt>> = out.iter_mut().take(tables_out).map(|v| par::DisjointOut::new(v, h)).collect();
+        let mut out: [Vec<BinExt>; 4] = core::array::from_fn(|i| if live[i] { Vec::with_capacity(h) } else { Vec::new() });
+        let dst: Vec<Option<par::DisjointOut<BinExt>>> =
+            out.iter_mut().zip(live).map(|(v, l)| l.then(|| par::DisjointOut::new(v, h))).collect();
         // From the words: `(1 + r) eq(rho, w_lo) + r eq(rho, w_hi)` through two 2.5 KiB `WordBitMap`s.
         let word_luts = match &self.tables {
             DenseTables::Words { eq6, .. } => {
@@ -3887,7 +3926,7 @@ impl DenseRegion {
                 let at = blk * len;
                 match (&this.tables, &word_luts) {
                     (DenseTables::Words { a, b, c, .. }, Some((l0, l1))) => {
-                        for (side, words) in [a, b, c].into_iter().enumerate() {
+                        for (side, words) in [a, b, c].into_iter().enumerate().take(sides) {
                             let mut chunks = t[side].chunks_exact_mut(8);
                             let mut i = 0usize;
                             for chunk in &mut chunks {
@@ -3918,7 +3957,7 @@ impl DenseRegion {
                         }
                     }
                     (DenseTables::Field(src), _) => {
-                        for side in 0..3 {
+                        for side in 0..sides {
                             fold_slice(&src[side][2 * at..2 * (at + len)], r, &mut t[side]);
                         }
                     }
@@ -3928,8 +3967,10 @@ impl DenseRegion {
                     fold_slice(&e[2 * at..2 * (at + len)], r, &mut t[3]);
                 }
                 for (i, d) in dst.iter().enumerate() {
-                    // SAFETY: block `blk` alone writes entries `at .. at + len <= h` of table `i`.
-                    unsafe { d.put(at, &t[i]) };
+                    if let Some(d) = d {
+                        // SAFETY: block `blk` alone writes entries `at .. at + len <= h` of table `i`.
+                        unsafe { d.put(at, &t[i]) };
+                    }
                 }
                 let part = if has_next {
                     let weight = match &factors {
@@ -3949,9 +3990,11 @@ impl DenseRegion {
             |(x, t, s), (y, _, _)| (add_sums(x, y), t, s),
         )
         .0;
-        for v in out.iter_mut().take(tables_out) {
-            // SAFETY: the blocks tile `0 .. h` and every one was written.
-            unsafe { v.set_len(h) };
+        for (v, l) in out.iter_mut().zip(live) {
+            if l {
+                // SAFETY: the blocks tile `0 .. h` and every one was written.
+                unsafe { v.set_len(h) };
+            }
         }
         let [a, b, c, e] = out;
         if e_old.is_some() {
@@ -4462,6 +4505,109 @@ fn prove_joint_outer(
         }
     }
     phase.lap("zerocheck: dense rounds");
+    (rounds, challenges, finals)
+}
+
+/// One region of [`prove_product_rows`]: `2^v` rows of packed words `a`, `b`, its scalar
+/// `weight`, and `claim = sum_x eq(tau[..v], x) A(x) B(x)` (without `weight` and the zero-suffix
+/// factor), which the honest prover knows from the step before.
+pub(crate) struct ProductRegion {
+    pub weight: BinExt,
+    pub claim: BinExt,
+    pub a: Vec<u64>,
+    pub b: Vec<u64>,
+}
+
+/// The row rounds of a zerocheck whose bit variables were bound by a univariate skip
+/// ([`crate::skip`]): the sum-check of
+///
+/// ```text
+/// sum_m weight_m sum_{x in {0,1}^V} chi_m(x_{v_m..}) eq(tau, x) A_m(x_{<v_m}) B_m(x_{<v_m}),
+/// A_m(x) = sum_j bitw[j] a_m[x]_j,   chi_m(y) = prod_q (1 + y_q)
+/// ```
+///
+/// over the `V = tau.len()` row variables, largest region first (`v_0 = V`); a region with fewer
+/// variables is zero beyond its own rows. Degree three; `V` messages as sent, the point, and each
+/// region's `(A_m, B_m)` at its prefix of the point. The receiver's last check is that the
+/// reduced claim is `eq(tau, r) sum_m weight_m prod_{q >= v_m} (1 + r_q) A_m B_m`.
+pub(crate) fn prove_product_rows(
+    tau: &[BinExt],
+    bitw: &[BinExt; 64],
+    regions: Vec<ProductRegion>,
+    label: &[u8],
+    tx: &mut Tx<'_>,
+) -> (Vec<Vec<BinExt>>, Vec<BinExt>, Vec<[BinExt; 2]>) {
+    let vars = tau.len();
+    let x2 = BinExt::domain_node(2);
+    let x3 = BinExt::domain_node(3);
+    // `suf[q] = prod_{j >= q} (1 + tau_j)`: what a region's missing variables contribute while
+    // it is active; once finished it contributes `eq(tau_j, r_j) (1 + r_j)` per later variable.
+    let mut suf = vec![BinExt::ONE; vars + 1];
+    for q in (0..vars).rev() {
+        suf[q] = suf[q + 1] * (BinExt::ONE ^ tau[q]);
+    }
+    let mut finals = vec![[BinExt::ZERO; 2]; regions.len()];
+    let mut finished = BinExt::ZERO;
+    let mut active: Vec<(usize, BinExt, BinExt, DenseRegion)> = Vec::with_capacity(regions.len());
+    let mut finish = |m: usize, weight: BinExt, dense: &DenseRegion| {
+        let fin = dense.finals();
+        finals[m] = [fin[0], fin[1]];
+        weight * dense.final_weight() * fin[0] * fin[1]
+    };
+    let mut made: Vec<(usize, BinExt, usize, Option<ProductRegion>, Option<DenseRegion>)> = regions
+        .into_iter()
+        .enumerate()
+        .map(|(m, reg)| {
+            let v = reg.a.len().trailing_zeros() as usize;
+            assert!(reg.a.len() == 1 << v && reg.b.len() == reg.a.len() && v <= vars, "a region of at most 2^V rows");
+            (m, reg.weight, v, Some(reg), None)
+        })
+        .collect();
+    on_regions(
+        &mut made,
+        |(_, _, v, _, _)| 1usize << *v,
+        |(_, _, v, reg, dense)| {
+            let reg = reg.take().expect("each region once");
+            *dense = Some(DenseRegion::product(bitw, tau[..*v].to_vec(), BinExt::ONE, reg.claim, reg.a, reg.b));
+        },
+    );
+    for (m, weight, v, _, dense) in made {
+        let dense = dense.expect("every region made dense");
+        if v == 0 {
+            finished ^= finish(m, weight, &dense);
+        } else {
+            active.push((m, weight, weight * suf[v], dense));
+        }
+    }
+    let mut rounds = Vec::with_capacity(vars);
+    let mut challenges = Vec::with_capacity(vars);
+    for round_idx in 0..vars {
+        let mut sums = [BinExt::ZERO; 4];
+        let one_plus_tau = BinExt::ONE ^ tau[round_idx];
+        let scale = finished * suf[round_idx + 1];
+        sums[0] ^= scale * one_plus_tau;
+        sums[2] ^= scale * (one_plus_tau ^ x2) * (BinExt::ONE ^ x2);
+        sums[3] ^= scale * (one_plus_tau ^ x3) * (BinExt::ONE ^ x3);
+        for (_, _, scale, dense) in &active {
+            for (sum, value) in sums.iter_mut().zip(dense.msg) {
+                *sum ^= *scale * value;
+            }
+        }
+        let msg = encode_round_evals(&sums);
+        rounds.push(tx.send(label, &msg));
+        let r = tx.draw_challenge();
+        challenges.push(r);
+        finished *= (one_plus_tau ^ r) * (BinExt::ONE ^ r);
+        on_regions(&mut active, |(_, _, _, dense)| dense.len(), |(_, _, _, dense)| dense.bind(r));
+        active.retain(|(m, weight, _, dense)| {
+            if dense.len() == 1 {
+                finished ^= finish(*m, *weight, dense);
+                false
+            } else {
+                true
+            }
+        });
+    }
     (rounds, challenges, finals)
 }
 
