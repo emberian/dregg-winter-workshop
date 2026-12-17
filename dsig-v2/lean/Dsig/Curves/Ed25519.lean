@@ -198,70 +198,106 @@ theorem constWords_sound (w : Nat → BitVec 64) : ∀ (cs : List (BitVec 64)) (
     intro i _
     simp [Function.comp, Nat.add_assoc, Nat.add_comm 1 i]
 
+/-- Hint 3: `q` (outputs 0..4) and `k` (outputs 5..8) of the division of the eight words by `L`.
+Hint 4: block word `k` of the caller's padded messages. -/
+def divHint : Nat := 3
+def blockHint : Nat := 4
+
+/-- `x` byte-swapped equals word `t`: gadget words `g .. g + 3`. -/
+def bswapTo (x g t : Nat) : Piece :=
+  bswapPiece x g ++ ⟨[SlabAndRow.eqLin (SlabLin.word t) (bswapLin g)], [], []⟩
+
+/-! ## Hashing `R ‖ A ‖ M` and reducing modulo `L`, at any word layout
+
+`HashLayout.piece n` hashes `n` blocks whose first eight words are the byte-swapped encodings of
+`R` and `A`, and reduces the digest modulo `L` into the four words of `k`. The Ed25519 circuit
+uses it at `layout n`; `Dsig.Curves.HashCircuit` places one per signature. -/
+
+/-- Where the hashing words are. -/
+structure HashLayout where
+  /-- The four words of the encoding of `A`. -/
+  a : Nat
+  /-- The four words of the encoding of `R`. -/
+  r : Nat
+  /-- The four words of `k`. -/
+  k : Nat
+  /-- The first of the `16 n` block words. -/
+  b : Nat
+  /-- The first scratch word. -/
+  g : Nat
+  /-- The index of the first block word among the caller's block words (`blockHint`). -/
+  off : Nat
+
+namespace HashLayout
+
+variable (L : HashLayout) (n : Nat)
+
+def I0 : Nat := L.g + 32
+def S0 : Nat := L.I0 + 8
+def ivWords : List Nat := (List.range 8).map fun i => L.I0 + i
+
+def chain : Piece × List Nat × Nat := shaChain Sha512.compressProg L.b L.S0 L.ivWords n
+
+def D0 : Nat := (L.chain n).2.2
+def hWords : List Nat := (List.range 8).map fun i => L.D0 n + 5 * i + 4
+def qWords : List Nat := (List.range 5).map fun i => L.D0 n + 40 + i
+def kWords : List Nat := [L.k, L.k + 1, L.k + 2, L.k + 3]
+/-- The first word after the hashing. -/
+def hashEnd : Nat := L.D0 n + 109
+
+/-- The block words are inputs: only witness steps. -/
+def blockIn : Piece :=
+  ⟨[], [], (List.range (16 * n)).map fun j => (L.b + j, WitOp.hint blockHint [] (L.off + j))⟩
+
+/-- The first eight block words are `bswap` of the encodings of `R` and `A`. -/
+def raPiece : Piece :=
+  (List.range 4).foldr (fun t acc => bswapTo (L.r + t) (L.g + 4 * t) (L.b + t) ++ acc) Piece.empty ++
+    (List.range 4).foldr (fun t acc => bswapTo (L.a + t) (L.g + 16 + 4 * t) (L.b + 4 + t) ++ acc) Piece.empty
+
+/-- Digest word `i` byte-swapped into word `D0 + 5 i + 4`. -/
+def digestPiece : Piece :=
+  (List.range 8).foldr (fun i acc =>
+    bswapTo ((L.chain n).2.1.getD i 0) (L.D0 n + 5 * i) (L.D0 n + 5 * i + 4) ++
+      ⟨[], [], [(L.D0 n + 5 * i + 4, .lin (bswapLin (L.D0 n + 5 * i)))]⟩ ++ acc) Piece.empty
+
+def divSteps : Piece :=
+  ⟨[], [], (List.range 5).map (fun i => (L.D0 n + 40 + i, WitOp.hint divHint (wordsLin (L.hWords n)) i)) ++
+    (List.range 4).map (fun i => (L.k + i, WitOp.hint divHint (wordsLin (L.hWords n)) (5 + i)))⟩
+
+def piece : Piece :=
+  L.blockIn n ++ L.raPiece ++ constWords Sha512.IV L.I0 ++ (L.chain n).1 ++ L.digestPiece n ++ L.divSteps n ++
+    ModL.modL (L.hWords n) (L.qWords n) L.kWords (L.D0 n + 45) ++
+    (ltPiece L.kWords ModL.ellNat (L.D0 n + 105)).1
+
+end HashLayout
+
 section Circuit
 
 variable (n : Nat)
 
 def B0 : Nat := verifyWords
 def G0 : Nat := B0 + 16 * n
-def I0 : Nat := G0 n + 32
-def S0 : Nat := I0 n + 8
-def ivWords : List Nat := (List.range 8).map fun i => I0 n + i
-
-def chain : Piece × List Nat × Nat := shaChain Sha512.compressProg B0 (S0 n) (ivWords n) n
-
-def D0 : Nat := (chain n).2.2
-def hWords : List Nat := (List.range 8).map fun i => D0 n + 5 * i + 4
-def qWords : List Nat := (List.range 5).map fun i => D0 n + 40 + i
 def kWords : List Nat := [4, 5, 6, 7]
 
-/-- Hint 3: `q` (outputs 0..4) and `k` (outputs 5..8) of the division of the eight words by `L`.
-Hint 4: block word `k` of the caller's padded message. -/
-def divHint : Nat := 3
-def blockHint : Nat := 4
+/-- The Ed25519 circuit's hashing words: `A` 8..11, `R` 12..15, `k` 4..7, the blocks from
+`verifyWords`, scratch after them. -/
+def layout : HashLayout := ⟨8, 12, 4, B0, G0 n, 0⟩
 
-/-- The block words are inputs: only witness steps. -/
-def blockIn : Piece :=
-  ⟨[], [], (List.range (16 * n)).map fun j => (B0 + j, WitOp.hint blockHint [] j)⟩
+/-- `A`, then `R`, not of small order: words from the end of the hashing. -/
+def strictA : Piece := Strict.strictPoint xAw yAw ((layout n).hashEnd n)
+def strictR : Piece := Strict.strictPoint xRw yRw (Strict.strictEnd xAw yAw ((layout n).hashEnd n))
 
-/-- `x` byte-swapped equals word `t`: gadget words `g .. g + 3`. -/
-def bswapTo (x g t : Nat) : Piece :=
-  bswapPiece x g ++ ⟨[SlabAndRow.eqLin (SlabLin.word t) (bswapLin g)], [], []⟩
-
-/-- The first eight block words are `bswap` of the encodings of `R` (words 12..15) and `A` (8..11). -/
-def raPiece : Piece :=
-  (List.range 4).foldr (fun t acc => bswapTo (12 + t) (G0 n + 4 * t) (B0 + t) ++ acc) Piece.empty ++
-    (List.range 4).foldr (fun t acc => bswapTo (8 + t) (G0 n + 16 + 4 * t) (B0 + 4 + t) ++ acc) Piece.empty
-
-/-- Digest word `i` byte-swapped into word `D0 + 5 i + 4`. -/
-def digestPiece : Piece :=
-  (List.range 8).foldr (fun i acc =>
-    bswapTo ((chain n).2.1.getD i 0) (D0 n + 5 * i) (D0 n + 5 * i + 4) ++
-      ⟨[], [], [(D0 n + 5 * i + 4, .lin (bswapLin (D0 n + 5 * i)))]⟩ ++ acc) Piece.empty
-
-def divSteps : Piece :=
-  ⟨[], [], (List.range 5).map (fun i => (D0 n + 40 + i, WitOp.hint divHint (wordsLin (hWords n)) i)) ++
-    (List.range 4).map (fun i => (4 + i, WitOp.hint divHint (wordsLin (hWords n)) (5 + i)))⟩
-
-def hashPiece : Piece :=
-  blockIn n ++ raPiece n ++ constWords Sha512.IV (I0 n) ++ (chain n).1 ++ digestPiece n ++ divSteps n ++
-    ModL.modL (hWords n) (qWords n) kWords (D0 n + 45) ++ (ltPiece kWords ModL.ellNat (D0 n + 105)).1
-
-/-- `A`, then `R`, not of small order: words from `D0 + 109`. -/
-def strictA : Piece := Strict.strictPoint xAw yAw (D0 n + 109)
-def strictR : Piece := Strict.strictPoint xRw yRw (Strict.strictEnd xAw yAw (D0 n + 109))
-
-def ed25519Words : Nat := Strict.strictEnd xRw yRw (Strict.strictEnd xAw yAw (D0 n + 109))
+def ed25519Words : Nat := Strict.strictEnd xRw yRw (Strict.strictEnd xAw yAw ((layout n).hashEnd n))
 
 /-- Public words: `S` (0..3), the encodings of `A` and `R` (8..15), the `16 n` block words. -/
 def pubWords : List Nat := [0, 1, 2, 3] ++ (List.range 8).map (· + 8) ++ (List.range (16 * n)).map (B0 + ·)
 
 /-- **The Ed25519 verification circuit** for a message hashed as `n` SHA-512 blocks. -/
 def ed25519Circuit : Circuits.CurveCircuit :=
-  Circuits.ofPiece (ed25519Words n) (pubWords n) (hashPiece n ++ verifyPiece ++ strictA n ++ strictR n)
+  Circuits.ofPiece (ed25519Words n) (pubWords n) ((layout n).piece n ++ verifyPiece ++ strictA n ++ strictR n)
 
 def ed25519Recipe : ByteArray :=
-  Circuits.encodeRecipe (ed25519Words n) 16 (hashPiece n ++ verifyPiece ++ strictA n ++ strictR n).steps
+  Circuits.encodeRecipe (ed25519Words n) 16 ((layout n).piece n ++ verifyPiece ++ strictA n ++ strictR n).steps
 
 end Circuit
 
@@ -289,6 +325,43 @@ theorem limbVal_digest (w : Nat → BitVec 64) : ∀ (ws : List Nat) (H : List (
     rw [← ih]; rfl
   | [], _ :: _, hl, _ => by simp at hl
   | _ :: _, [], hl, _ => by simp at hl
+
+/-- **Soundness of the hashing, at any layout.** On every trace satisfying `L.piece n`, with
+`blocks` the `n` sixteen-word blocks from `L.b`: the first eight block words are the
+byte-swapped words of the encodings of `R` and `A`, and `k` is `SHA-512` of the blocks, read
+little-endian, modulo `L`. -/
+theorem HashLayout.piece_sound (L : HashLayout) (n : Nat) {w : Nat → BitVec 64} (h : (L.piece n).Sat w) :
+    (∀ t, t < 4 → w (L.b + t) = bswap (w (L.r + t)) ∧ w (L.b + 4 + t) = bswap (w (L.a + t))) ∧
+      limbVal w (wordsLin L.kWords) =
+        digestLE (hashBlocks ((List.range n).map fun j => (blockRegs L.b j).map w)) % ModL.ellNat := by
+  simp only [HashLayout.piece, Piece.sat_append] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨_, hra⟩, hiv⟩, hch⟩, hdg⟩, _⟩, hml⟩, hlt⟩ := h
+  obtain ⟨hraR, hraA⟩ := Piece.sat_append.1 hra
+  refine ⟨fun t ht => ⟨bswapTo_sound (foldr_sat _ w _ hraR t (List.mem_range.2 ht)),
+    bswapTo_sound (foldr_sat _ w _ hraA t (List.mem_range.2 ht))⟩, ?_⟩
+  have hIV : L.ivWords.map w = Sha512.IV := constWords_sound w Sha512.IV L.I0 hiv
+  obtain ⟨hl8, hH⟩ := shaChain_sound L.b L.S0 L.ivWords w hIV (by simp [HashLayout.ivWords]) n hch
+  have hd : ∀ i, i < 8 → w (L.D0 n + 5 * i + 4) = bswap (w ((L.chain n).2.1.getD i 0)) := by
+    intro i hi
+    have := foldr_sat _ w _ hdg i (List.mem_range.2 hi)
+    exact bswapTo_sound (Piece.sat_append.1 this).1
+  have hhv : limbVal w (wordsLin (L.hWords n)) =
+      digestLE (hashBlocks ((List.range n).map fun j => (blockRegs L.b j).map w)) := by
+    rw [← hH]
+    apply limbVal_digest w (L.hWords n) ((L.chain n).2.1.map w) (by simp [HashLayout.hWords, HashLayout.chain, hl8])
+    intro i hi
+    have hi8 : i < 8 := by simpa [HashLayout.hWords] using hi
+    have e1 : (L.hWords n).getD i 0 = L.D0 n + 5 * i + 4 := by
+      simp [HashLayout.hWords, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hi8]
+    have e2 : ((L.chain n).2.1.map w).getD i 0 = w ((L.chain n).2.1.getD i 0) := by
+      have hlt : i < (L.chain n).2.1.length := by simp only [HashLayout.chain]; rw [hl8]; exact hi8
+      simp [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hlt]
+    rw [e1, e2, hd i hi8]
+  have hmod := ModL.modL_sound w (h := L.hWords n) (q := L.qWords n) (k := L.kWords) (base := L.D0 n + 45)
+    (by simp [HashLayout.hWords]) (by simp [HashLayout.qWords]) rfl hml
+  have hk := ltPiece_sound (x := L.kWords) (c := ModL.ellNat) (base := L.D0 n + 105) rfl (by decide)
+    (by decide) hlt
+  rw [← hhv, hmod, Nat.mul_comm, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hk]
 
 /-- What `Verify.verifyPiece` establishes (see `Verify.verifyPiece_sound`). -/
 def VerifyStatement (w : Nat → BitVec 64) : Prop :=
@@ -322,35 +395,8 @@ theorem ed25519Circuit_sound (n : Nat) {pubIo : List (BitVec 64)} {w : Nat → B
     have := Circuits.ofPiece_sat h
     simp only [Piece.sat_append] at this
     exact this
-  simp only [hashPiece, Piece.sat_append] at hh
-  obtain ⟨⟨⟨⟨⟨⟨⟨_, hra⟩, hiv⟩, hch⟩, hdg⟩, _⟩, hml⟩, hlt⟩ := hh
-  obtain ⟨hraR, hraA⟩ := Piece.sat_append.1 hra
-  refine ⟨fun t ht => ⟨bswapTo_sound (foldr_sat _ w _ hraR t (List.mem_range.2 ht)),
-    bswapTo_sound (foldr_sat _ w _ hraA t (List.mem_range.2 ht))⟩, ?_, verifyPiece_sound hv,
+  exact ⟨((layout n).piece_sound n hh).1, ((layout n).piece_sound n hh).2, verifyPiece_sound hv,
     Strict.strictPoint_sound xAw yAw _ rfl rfl hsA, Strict.strictPoint_sound xRw yRw _ rfl rfl hsR⟩
-  -- the hash
-  have hIV : (ivWords n).map w = Sha512.IV := constWords_sound w Sha512.IV (I0 n) hiv
-  obtain ⟨hl8, hH⟩ := shaChain_sound B0 (S0 n) (ivWords n) w hIV (by simp [ivWords]) n hch
-  have hd : ∀ i, i < 8 → w (D0 n + 5 * i + 4) = bswap (w ((chain n).2.1.getD i 0)) := by
-    intro i hi
-    have := foldr_sat _ w _ hdg i (List.mem_range.2 hi)
-    exact bswapTo_sound (Piece.sat_append.1 this).1
-  have hhv : limbVal w (wordsLin (hWords n)) =
-      digestLE (hashBlocks ((List.range n).map fun j => (blockRegs B0 j).map w)) := by
-    rw [← hH]
-    apply limbVal_digest w (hWords n) ((chain n).2.1.map w) (by simp [hWords, chain, hl8])
-    intro i hi
-    have hi8 : i < 8 := by simpa [hWords] using hi
-    have e1 : (hWords n).getD i 0 = D0 n + 5 * i + 4 := by
-      simp [hWords, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hi8]
-    have e2 : ((chain n).2.1.map w).getD i 0 = w ((chain n).2.1.getD i 0) := by
-      have hlt : i < (chain n).2.1.length := by simp only [chain]; rw [hl8]; exact hi8
-      simp [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hlt]
-    rw [e1, e2, hd i hi8]
-  have hmod := ModL.modL_sound w (h := hWords n) (q := qWords n) (k := kWords) (base := D0 n + 45)
-    (by simp [hWords]) (by simp [qWords]) rfl hml
-  have hk := ltPiece_sound (x := kWords) (c := ModL.ellNat) (base := D0 n + 105) rfl (by decide) (by decide) hlt
-  rw [← hhv, hmod, Nat.mul_comm, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hk]
 
 /-! ## The statement on bytes -/
 
