@@ -170,23 +170,6 @@ theorem M_bind_ok {α β : Type} (x : Svm.Deserialize.M α) (g : α → Svm.Dese
     ExceptT.bindCont] at h ⊢
   rw [h]
 
-/-- Three steps that each succeed and continue. -/
-theorem forIn_three {β : Type} (f : Nat → β → Svm.Deserialize.M (ForInStep β)) {b₀ b₁ b₂ b₃ : β}
-    {t₀ t₁ t₂ t₃ : Svm.TxnCtx} (h₀ : (f 0 b₀).run.run t₀ = (.ok (.yield b₁), t₁))
-    (h₁ : (f 1 b₁).run.run t₁ = (.ok (.yield b₂), t₂))
-    (h₂ : (f 2 b₂).run.run t₂ = (.ok (.yield b₃), t₃)) :
-    (forIn [0:3] b₀ f).run.run t₀ = (.ok b₃, t₃) := by
-  rw [Std.Legacy.Range.forIn_eq_forIn_range']
-  rw [show List.range' ([0:3] : Std.Legacy.Range).start ([0:3] : Std.Legacy.Range).size
-    ([0:3] : Std.Legacy.Range).step = [0, 1, 2] from rfl]
-  simp only [List.forIn_cons, List.forIn_nil]
-  rw [M_bind_ok _ _ h₀]
-  simp only []
-  rw [M_bind_ok _ _ h₁]
-  simp only []
-  rw [M_bind_ok _ _ h₂]
-  rfl
-
 /-! ## One step of the walk -/
 
 /-- The `len` data bytes of the record at `base`. -/

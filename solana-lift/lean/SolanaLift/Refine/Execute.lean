@@ -1,4 +1,4 @@
-import SolanaLift.Refine.Return
+import SolanaLift.Refine.Records
 import SolanaLift.Refine.NoSyscalls
 import SolanaLift.Refine.Leaf
 import SolanaLift.Accounts
@@ -36,34 +36,6 @@ theorem Seg.after {b : ByteArray} {off : Nat} {x : ByteArray} (h : Seg b off x) 
     Seg (write64 (write64 b 160 y) 10664 z) off x :=
   ⟨by rw [write64_size, write64_size]; exact h.fits, fun i hi => by
     rw [get_after _ _ _ _ (by omega) (by omega)]; exact h.get i hi⟩
-
-/-- A record whose header the stores do not touch still carries its account's
-    lamports, data length and owner, as the read-back loads them. -/
-theorem record_after {b : ByteArray} {h : Nat} {signer : Bool} {k : Svm.Pubkey} {a : Svm.Account}
-    (r : RecordAt b h signer k a) (y z : UInt64) (lam : a.lamports < 2 ^ 64)
-    (sz : a.data.size < 2 ^ 64) (d₁ : h + 88 ≤ 160 ∨ 168 ≤ h) (d₂ : h + 88 ≤ 10664 ∨ 10672 ≤ h) :
-    Svm.loadLE (write64 (write64 b 160 y) 10664 z) (h + Svm.AlignedRecord.lamportsOff) 8 =
-        a.lamports ∧
-      Svm.loadLE (write64 (write64 b 160 y) 10664 z) (h + Svm.AlignedRecord.dataLenOff) 8 =
-        a.data.size ∧
-      h + Svm.AlignedRecord.dataOff + a.data.size ≤ (write64 (write64 b 160 y) 10664 z).size ∧
-      (write64 (write64 b 160 y) 10664 z).extract (h + Svm.AlignedRecord.ownerOff)
-        (h + Svm.AlignedRecord.ownerOff + 32) = a.owner.bytes := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · show Svm.loadLE _ (h + 72) 8 = _
-    rw [loadLE8, read_after _ _ _ _ (by omega) (by omega), r.lamports, UInt64.toNat_ofNat',
-      Nat.mod_eq_of_lt lam]
-  · show Svm.loadLE _ (h + 80) 8 = _
-    rw [loadLE8, read_after _ _ _ _ (by omega) (by omega), r.len, UInt64.toNat_ofNat',
-      Nat.mod_eq_of_lt sz]
-  · show h + 88 + a.data.size ≤ _
-    rw [write64_size, write64_size]
-    have := r.fits
-    omega
-  · have := (r.ownerSeg.after y z (by rw [Svm.Pubkey.size_eq]; omega)
-      (by rw [Svm.Pubkey.size_eq]; omega)).extract
-    rw [Svm.Pubkey.size_eq] at this
-    exact this
 
 /-- The account whose record sits at `h` of a buffer, with the record's data
     bytes as its data, is the image the buffer's layout names. -/
@@ -194,18 +166,6 @@ def transferred (t : Svm.TxnCtx) (instr : Svm.InstrInfo) (a₀ a₁ : Svm.Accoun
   (t.setAccount (instr.accounts.getD 0 default).indexInTxn { a₀ with data := d₀ }).setAccount
     (instr.accounts.getD 1 default).indexInTxn { a₁ with data := d₁ }
 
-theorem contains_one (x y : Nat) (h : x ≠ y) : ((#[] : Array Nat).push x).contains y = false := by
-  simp; omega
-
-theorem contains_two (x₁ x₂ y : Nat) (h₁ : x₁ ≠ y) (h₂ : x₂ ≠ y) :
-    (((#[] : Array Nat).push x₁).push x₂).contains y = false := by
-  simp; omega
-
-theorem getD_get? {α : Type} [Inhabited α] (xs : Array α) (j : Nat) (h : j < xs.size) :
-    xs[j]? = some (xs.getD j default) := by
-  rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem h]
-  rfl
-
 set_option maxHeartbeats 1000000 in
 /-- **The read-back of the Transfer buffer.** From the buffer the program
     left (the serialized input with the two balance words stored), the
@@ -224,66 +184,76 @@ theorem transfer_deserialize (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = fals
         (write64 (write64 b 160 y) 10664 z) =
       (.ok (), transferred t instr a₀ a₁ (recordData (write64 (write64 b 160 y) 10664 z) 8 165)
         (recordData (write64 (write64 b 160 y) 10664 z) 10512 165)) := by
-  generalize hb' : write64 (write64 b 160 y) 10664 z = b'
   have count := call.count
-  have ia₀ := getD_get? instr.accounts 0 (by omega)
-  have ia₁ := getD_get? instr.accounts 1 (by omega)
-  have ia₂ := getD_get? instr.accounts 2 (by omega)
-  have ne₀₁ := fresh_ne instr.accounts 1 0 (by decide) (by omega) (call.fresh 1 (by decide))
-  have ne₀₂ := fresh_ne instr.accounts 2 0 (by decide) (by omega) (call.fresh 2 (by decide))
-  have ne₁₂ := fresh_ne instr.accounts 2 1 (by decide) (by omega) (call.fresh 2 (by decide))
-  have big : (165 : Nat) ≤ Svm.maxPermittedDataLength := by decide
+  let a : Nat → Svm.Account := fun i => match i with | 0 => a₀ | 1 => a₁ | _ => a₂
+  have off₁ : recOff a 1 = 10512 := by
+    show 8 + (Layout.aligned a₀.data.size + 10336) = 10512
+    rw [src.size]; rfl
+  have off₂ : recOff a 2 = 21016 := by
+    show 8 + (Layout.aligned a₀.data.size + 10336) + (Layout.aligned a₁.data.size + 10336) = 21016
+    rw [src.size, dst.size]; rfl
+  have below : ∀ i, i < instr.accounts.size → i = 0 ∨ i = 1 ∨ i = 2 := fun i hi => by omega
+  have hacc : ∀ i, i < instr.accounts.size → t.accounts[idxOf instr i]? = some (a i) := by
+    intro i hi
+    rcases below i hi with rfl | rfl | rfl
+    · exact call.acc₀
+    · exact call.acc₁
+    · exact call.acc₂
   have authSize := call.authSize
-  have lam₀ : a₀.lamports < 2 ^ 64 := by rw [src.lamports]; exact (w srcW).isLt
-  have lam₁ : a₁.lamports < 2 ^ 64 := by rw [dst.lamports]; exact (w dstW).isLt
-  obtain ⟨l₀, n₀, f₀, o₀⟩ := record_after R₀ y z lam₀ (by rw [src.size]; decide) (by omega) (by omega)
-  obtain ⟨l₁, n₁, f₁, o₁⟩ := record_after R₁ y z lam₁ (by rw [dst.size]; decide) (by omega) (by omega)
-  obtain ⟨l₂, n₂, f₂, o₂⟩ := record_after R₂ y z rules.authLamports
-    (by unfold Svm.maxPermittedDataLength at authSize; omega) (by omega) (by omega)
-  rw [hb'] at l₀ n₀ f₀ o₀ l₁ n₁ f₁ o₁ l₂ n₂ f₂ o₂
-  -- The states between the steps.
-  let t₁ := t.setAccount (instr.accounts.getD 0 default).indexInTxn
-    { a₀ with data := recordData b' 8 165 }
-  let t₂ := t₁.setAccount (instr.accounts.getD 1 default).indexInTxn
-    { a₁ with data := recordData b' 10512 165 }
-  have acc₁ : t₁.accounts[(instr.accounts.getD 1 default).indexInTxn]? = some a₁ := by
-    rw [setAccount_get _ call.acc₀, ite_eq_right ne₀₁]; exact call.acc₁
-  have acc₂' : t₁.accounts[(instr.accounts.getD 2 default).indexInTxn]? = some a₂ := by
-    rw [setAccount_get _ call.acc₀, ite_eq_right ne₀₂]; exact call.acc₂
-  have acc₂ : t₂.accounts[(instr.accounts.getD 2 default).indexInTxn]? = some a₂ := by
-    rw [setAccount_get _ acc₁, ite_eq_right ne₁₂]; exact acc₂'
-  have step₀ := abiV1Step_data cfg hc instr #[165, 165, a₂.data.size] b' 0 8 #[] t _ a₀ ia₀
-    call.acc₀ (by simp) (by rw [src.size]; rfl) l₀ n₀ (by rw [src.size]; exact big) f₀ o₀
-    (.inl (canResize_ok ia₀ call.acc₀ prog rules.writable₀ owner₀
-      (by rw [src.size]; exact big) rules.growth))
-  rw [src.size, show 8 + Svm.AlignedRecord.dataOff + (Svm.maxPermittedDataIncrease + 165 +
-    (Svm.Bytes.alignUp 165 Svm.bpfAlignOfU128 - 165)) + Svm.AlignedRecord.rentEpochSize = 10512
-    from rfl] at step₀
-  have step₁ := abiV1Step_data cfg hc instr #[165, 165, a₂.data.size] b' 1 10512
-    (#[].push (instr.accounts.getD 0 default).indexInTxn) t₁ _ a₁ ia₁ acc₁
-    (contains_one _ _ ne₀₁) (by rw [dst.size]; rfl) l₁ n₁
-    (by rw [dst.size]; exact big) f₁ o₁
-    (.inl (canResize_ok (t := t₁) ia₁ acc₁ prog rules.writable₁ owner₁
-      (by rw [dst.size]; exact big) rules.growth))
-  rw [dst.size, show 10512 + Svm.AlignedRecord.dataOff + (Svm.maxPermittedDataIncrease + 165 +
-    (Svm.Bytes.alignUp 165 Svm.bpfAlignOfU128 - 165)) + Svm.AlignedRecord.rentEpochSize = 21016
-    from rfl] at step₁
-  have data₂ : recordData b' 21016 a₂.data.size = a₂.data := by
-    have := (R₂.dataSeg.after y z (by omega) (by omega)).extract
-    rw [hb'] at this
-    exact this
-  have step₂ := abiV1Step_data cfg hc instr #[165, 165, a₂.data.size] b' 2 21016
-    ((#[].push (instr.accounts.getD 0 default).indexInTxn).push
-      (instr.accounts.getD 1 default).indexInTxn) t₂ _ a₂ ia₂ acc₂
-    (contains_two _ _ _ ne₀₂ ne₁₂) rfl l₂ n₂ authSize f₂ o₂
-    (.inr data₂)
-  rw [data₂, setAccount_self acc₂] at step₂
-  have loop := forIn_three (Svm.Deserialize.abiV1Step cfg instr #[165, 165, a₂.data.size] b')
-    step₀ step₁ step₂
-  unfold Svm.deserializeParameters
-  simp only [Bool.false_eq_true, ite_false]
-  unfold Svm.Deserialize.abiV1
-  rw [count, M_bind_ok _ _ loop]
+  unfold Svm.maxPermittedDataLength at authSize
+  have data₂ : recordData (write64 (write64 b 160 y) 10664 z) 21016 a₂.data.size = a₂.data :=
+    (R₂.dataSeg.after y z (by omega) (by omega)).extract
+  have fresh : ∀ i, i < instr.accounts.size →
+      Svm.Serialize.duplicateOf instr.accounts i (instr.accounts.getD i default) = none :=
+    fun i hi => call.fresh i (by omega)
+  have hres := deserialize_frame cfg hc t instr #[165, 165, a₂.data.size] b
+    (write64 (write64 b 160 y) 10664 z) a prog rules.growth fresh hacc
+    (fun i hi => by
+      rcases below i hi with rfl | rfl | rfl
+      · show (165 : Nat) = a₀.data.size; rw [src.size]
+      · show (165 : Nat) = a₁.data.size; rw [dst.size]
+      · rfl)
+    (fun i hi => by
+      rcases below i hi with rfl | rfl | rfl
+      · exact ⟨_, _, R₀⟩
+      · exact ⟨_, _, by rw [off₁]; exact R₁⟩
+      · exact ⟨_, _, by rw [off₂]; exact R₂⟩)
+    (fun i hi => by
+      rcases below i hi with rfl | rfl | rfl
+      · show a₀.lamports < 2 ^ 64; rw [src.lamports]; exact (w srcW).isLt
+      · show a₁.lamports < 2 ^ 64; rw [dst.lamports]; exact (w dstW).isLt
+      · exact rules.authLamports)
+    (fun i hi => by
+      unfold Svm.maxPermittedDataLength
+      rcases below i hi with rfl | rfl | rfl
+      · show a₀.data.size ≤ _; rw [src.size]; decide
+      · show a₁.data.size ≤ _; rw [dst.size]; decide
+      · exact authSize)
+    (by rw [write64_size, write64_size])
+    (fun j hj => by
+      have h₀ : ¬ (8 + 88 ≤ j ∧ j < 8 + 88 + a₀.data.size) := hj 0 (by omega)
+      have h₁ : ¬ (recOff a 1 + 88 ≤ j ∧ j < recOff a 1 + 88 + a₁.data.size) := hj 1 (by omega)
+      rw [src.size] at h₀
+      rw [off₁, dst.size] at h₁
+      exact get_after _ _ _ _ (by omega) (by omega))
+    (fun i hi => by
+      rcases below i hi with rfl | rfl | rfl
+      · exact .inl ⟨rules.writable₀, owner₀⟩
+      · exact .inl ⟨rules.writable₁, owner₁⟩
+      · exact .inr (by rw [off₂]; exact data₂))
+  rw [hres, count]
+  have acc₂ : (writeBack t instr (write64 (write64 b 160 y) 10664 z) a 2).accounts[idxOf instr 2]? =
+      some a₂ :=
+    writeBack_get hacc (fresh_distinct fresh) 2 2 (Nat.le_refl 2) (by omega)
+  have eta : ({ a₂ with data := a₂.data } : Svm.Account) = a₂ := rfl
+  show (Prod.mk (Except.ok ()) (Svm.TxnCtx.setAccount
+    (writeBack t instr (write64 (write64 b 160 y) 10664 z) a 2) (idxOf instr 2)
+    { a₂ with data := recordData (write64 (write64 b 160 y) 10664 z) (recOff a 2) a₂.data.size })) = _
+  rw [off₂, data₂, eta, setAccount_self acc₂]
+  show (Prod.mk (Except.ok ()) (Svm.TxnCtx.setAccount (Svm.TxnCtx.setAccount t (idxOf instr 0)
+    { a₀ with data := recordData (write64 (write64 b 160 y) 10664 z) 8 a₀.data.size }) (idxOf instr 1)
+    { a₁ with data := recordData (write64 (write64 b 160 y) 10664 z) (recOff a 1) a₁.data.size })) = _
+  rw [off₁, src.size, dst.size]
   rfl
 
 /-- The image after the stores of an account whose record's header and
