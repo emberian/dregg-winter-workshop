@@ -2945,10 +2945,90 @@ private partial def buildOpsBWPProof
     else
       throwError s!"sop_bvcgen: unhandled SOp '{op}'"
 
-/-- **`sop_bvcgen` — $O(N \log N)$ Single-Pass `MetaM` Symbolic Execution Tactic Over `OpsBWP`!**
-Steps through an arbitrary 250+ instruction `SP.region` / `SemSrc` in one `MetaM` pass with zero
-`omega` calls, zero intermediate `MVarId` goals, and zero expression blowup (`let`-shared SSA wires). -/
-elab "sop_bvcgen" : tactic => withMainContext do
+/-- `e` in weak head normal form by the kernel's reducer, which shares the work of a region's
+`SP` program run where `Meta.whnf` repeats it. -/
+private def kernelWhnf (e : Expr) : MetaM Expr := do
+  match Kernel.whnf (← getEnv) (← getLCtx) e with
+  | .ok r => pure r
+  | .error ex => throwError m!"sop_bvcgen (kernel): kernel whnf failed: {ex.toMessageData (← getOptions)}"
+
+private def kernelNat (e : Expr) : MetaM Nat := do
+  let r ← kernelWhnf e
+  if let some k := r.rawNatLit? then return k
+  else if r.isConstOf ``Nat.zero then return 0
+  else throwError s!"sop_bvcgen (kernel): expected a closed Nat, got {r}"
+
+private partial def kernelNatList (e : Expr) : MetaM (Array Nat) := do
+  let mut cur := e
+  let mut out : Array Nat := #[]
+  while true do
+    cur ← kernelWhnf cur
+    if cur.isAppOfArity ``List.nil 1 then
+      break
+    else if cur.isAppOfArity ``List.cons 3 then
+      out := out.push (← kernelNat cur.getAppArgs[1]!)
+      cur := cur.getAppArgs[2]!
+    else
+      throwError s!"sop_bvcgen (kernel): non-concrete Nat list {cur}"
+  return out
+
+/-- An argument of an `SOp` constructor of type `ty` as a closed literal: numbers, lists of numbers,
+booleans, words (`BitVec.ofNat w n`) and shift operations; other arguments (a hosted circuit, a
+static position, a table) are kept. -/
+private def kernelOpArg (ty a : Expr) : MetaM Expr := do
+  if ty.isConstOf ``Nat then
+    return mkNatLit (← kernelNat a)
+  else if ty.isAppOfArity ``List 1 && ty.appArg!.isConstOf ``Nat then
+    return mkListExpr (mkConst ``Nat) ((← kernelNatList a).map mkNatLit)
+  else if ty.isConstOf ``Bool then
+    kernelWhnf a
+  else if ty.isAppOfArity ``BitVec 1 then
+    let w := ty.appArg!
+    let n ← kernelNat (mkApp2 (mkConst ``BitVec.toNat) w a)
+    return mkApp2 (mkConst ``BitVec.ofNat) w (mkNatLit n)
+  else if ty.isConstOf ``ShiftOp then
+    let r ← kernelWhnf a
+    if r.isAppOfArity ``ShiftOp.id 0 then return r
+    let k ← kernelNat (mkApp (mkConst ``UInt8.toNat) r.appArg!)
+    return mkApp r.appFn! (← mkNumeral (mkConst ``UInt8) k)
+  else
+    return a
+
+/-- The operation list of `e` with every operation's arguments as literals (`kernelOpArg`), read
+by the kernel's reducer. -/
+private partial def kernelOpList (e : Expr) : MetaM (Array Expr) := do
+  let mut cur := e
+  let mut out : Array Expr := #[]
+  while true do
+    cur ← kernelWhnf cur
+    if cur.isAppOfArity ``List.nil 1 then
+      break
+    else if cur.isAppOfArity ``List.cons 3 then
+      let hd ← kernelWhnf cur.getAppArgs[1]!
+      let some ctor := hd.getAppFn.constName? | throwError s!"sop_bvcgen (kernel): SOp head {hd}"
+      let mut ty ← inferType (mkConst ctor)
+      let mut args : Array Expr := #[]
+      for a in hd.getAppArgs do
+        let ty' ← whnf ty
+        let .forallE _ dom body _ := ty' | throwError s!"sop_bvcgen (kernel): constructor type {ty'}"
+        args := args.push (← kernelOpArg dom a)
+        ty := body.instantiate1 a
+      out := out.push (mkAppN (mkConst ctor) args)
+      cur := cur.getAppArgs[2]!
+    else
+      throwError s!"sop_bvcgen (kernel): non-concrete SOp list {cur}"
+  return out
+
+/-- `Post` with each closed index `k` of a `ValEnv.get _ k` as a literal, read by the kernel. -/
+private def kernelPostIdx (post : Expr) : MetaM Expr :=
+  Core.transform post (pre := fun sub => do
+    if sub.isAppOfArity ``ValEnv.get 2 then
+      let k := sub.appArg!
+      if !k.hasLooseBVars && !k.hasFVar && !k.hasMVar && k.rawNatLit?.isNone then
+        return .done (mkApp2 (mkConst ``ValEnv.get) sub.appFn!.appArg! (mkNatLit (← kernelNat k)))
+    return .continue)
+
+private def sopBvcgenCore (useKernel : Bool) : TacticM Unit := withMainContext do
   let goal ← getMainGoal
   let tgt := (← instantiateMVars (← goal.getType)).consumeMData
   unless tgt.isAppOfArity ``OpsBWP 8 do
@@ -2961,10 +3041,10 @@ elab "sop_bvcgen" : tactic => withMainContext do
   let tInit := gArgs[4]!
   let nInit ← evalConcreteNat gArgs[5]!
   let fuelInit := gArgs[6]!
-  let postInit := gArgs[7]!
+  let postInit ← if useKernel then kernelPostIdx gArgs[7]! else pure gArgs[7]!
 
   -- 1. Extract concrete `[op_0, ..., op_{m-1}]` once and prebuild suffix lists `tailsArr[i] = ops[i+1..]`.
-  let opsArr ← evalConcreteOpList opsExpr
+  let opsArr ← if useKernel then kernelOpList opsExpr else evalConcreteOpList opsExpr
   let sopTy := mkConst ``SOp
   let nilOps := mkApp (mkConst ``List.nil [Level.zero]) sopTy
   let mut tailsRev : Array Expr := #[]
@@ -2990,6 +3070,18 @@ elab "sop_bvcgen" : tactic => withMainContext do
       0 normT nInit fuelInit initVars {}
     goal'.assign pf
     replaceMainGoal [finalGoal]
+
+/-- **`sop_bvcgen` — $O(N \log N)$ Single-Pass `MetaM` Symbolic Execution Tactic Over `OpsBWP`!**
+Steps through an arbitrary 250+ instruction `SP.region` / `SemSrc` in one `MetaM` pass with zero
+`omega` calls, zero intermediate `MVarId` goals, and zero expression blowup (`let`-shared SSA wires). -/
+elab "sop_bvcgen" : tactic => sopBvcgenCore false
+
+/-- `sop_bvcgen` reading the operation list (and the closed indices the postcondition reads, such as
+`src.ret`) with the kernel's reducer, each operation's arguments as literals. For regions whose
+`SP` program `Meta.whnf` cannot run within memory (hundreds of operations built through loops and
+hosted circuits, e.g. `RecordBook.kdfSrc`); the kernel checks that the literal list is the
+region's. -/
+elab "sop_bvcgen" "(" &"kernel" ")" : tactic => sopBvcgenCore true
 
 end SopBvcgenElab
 
