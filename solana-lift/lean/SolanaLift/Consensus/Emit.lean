@@ -11,9 +11,12 @@ import Dsig.Compiler.SlabCallArx
 What `solana-consensus-emit` (`SolanaConsensusEmit.lean`) writes. The circuits are the Lean values
 the theorems are about (`LatticeSlab.termCircuit`, `BankSlab.bankCircuit`, `BankStep.stepCircuit`,
 `FoldJoin.joinCircuit`). A slab circuit is written as `SLCL` (`Dsig.Compiler.SlabCall.encode` of
-`SlabCall.ofSlabArx`, which has the same satisfying witnesses: `ofSlabArx_sat`), the Join program as
-`WPRG`. A vector places a bank's data at the words
-the circuit's layout names: the Rust tests solve the remaining words from it.
+`SlabCall.ofSlabArx`, which has the same satisfying witnesses: `ofSlabArx_sat`). The fold's Step
+and Join programs are written by `solana-fold-blocks` (panzk), with their compressions as one block
+each; a vector here places a bank's data at the words of the program written out
+(`FoldJoin.joinCircuit`), which the Rust tests carry into the blocked layout by its word map. A
+vector places a bank's data at the words the circuit's layout names: the Rust tests solve the
+remaining words from it.
 
 Everything here is bytes in, bytes out. A bank is read once into `ByteArray`s (`Bank.load`); an
 account image is one `ByteArray`; its lattice hash is `Svm.Crypto.Blake3.hashXof` and the bank hash
@@ -326,14 +329,13 @@ def emitStep (dir : System.FilePath) (b : Bank) : IO Unit := do
 
 open PanZk.Solana.FoldJoin in
 open PanZk.Solana.Fold (stateWords tagAt h0At hAt kAt nAt firstAt lastAt accAt) in
-/-- `FoldJoin.joinCircuit` as `WPRG` and a close of the bank: the left state is the chain begun
+/-- A close of the bank for `FoldJoin.joinCircuit`: the left state is the chain begun
 at the parent bank hash, the right state the bank's run of changes (their number, first and last
 address, the sum of their lattice contributions), the joined state the chain of one bank ending at
 the frozen bank hash. Then the selectors, the shared adder, the opened parent vector and the
 message words of the opening and of the bank hash; then the frozen bank hash. -/
 def emitJoin (dir : System.FilePath) (b : Bank) : IO Unit := do
   let c := joinCircuit
-  IO.FS.writeBinFile (dir / "solana_fold_join.wprg") (PanZk.Zkvm.WordCompile.encodeWordCircuitWprg c)
   let (some first, some last) := (b.changes[0]?, b.changes.back?)
     | throw (IO.userError "a bank with no change has no run to close")
   let delta := addLanes b.child b.parent (sub := true)
