@@ -1,5 +1,7 @@
-//! Sponsor side of scripts/check-proof-delivery --paid. Keep an escrow alive
-//! across search, courier pickup and reconstruction. The repository CLI and
+//! Sponsor side of the paid proof delivery in docs/notes/proof-delivery.md.
+//! Keep an escrow alive across search, courier pickup and reconstruction:
+//! it prints `funded`, then `awarded`, and waits for the courier to echo
+//! each line on stdin before reading the next file. The repository CLI and
 //! sponsor independently check the same pinned HOL request and public sizes.
 use dreggference_node::chain::artifact_bounty::ArtifactBounty;
 use dsig_realcrypto::sha256::sha256;
@@ -61,7 +63,7 @@ fn main() -> Result<(), String> {
         .map(PathBuf::from)
         .collect::<Vec<_>>()
         .try_into()
-        .expect("use scripts/check-proof-delivery --paid");
+        .expect("proof_bounty POLICY DIRECT ALTERNATE RECOVERED");
     let request = prime::prime_claim(prime::requested_goal(&[2026]), &prime::budgets(1, true));
     let theorem = identity::theorem(&request);
     let producer = Keypair::new();

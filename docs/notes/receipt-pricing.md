@@ -20,7 +20,7 @@ Only each winner was saved. An obligation can name one exact realization in a de
 
 ## Two searches on the same goal
 
-These are observations from the two unpriced four-way runs of [check-proof-delivery](../../scripts/check-proof-delivery), distinct from its paid run. Times are from [the producer and median of five local checks](../../panzk/crates/panzk-zkvm/examples/math_support/mod.rs), in milliseconds. Randomized proofs can have different sizes each time. The first full race took 4,106.049 ms and the second took 4,831.380 ms.
+These are observations from the two unpriced four-way runs of the proof delivery experiment ([proof delivery](proof-delivery.md)), distinct from its paid run. Times are from [the producer and median of five local checks](../../panzk/crates/panzk-zkvm/examples/math_support/mod.rs), in milliseconds. Randomized proofs can have different sizes each time. The first full race took 4,106.049 ms and the second took 4,831.380 ms.
 
 | Recipe | First produce | Check | Bytes | Second produce | Check | Bytes |
 |---|---:|---:|---:|---:|---:|---:|

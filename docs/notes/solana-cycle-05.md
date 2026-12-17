@@ -268,7 +268,7 @@ fees lost on failed attempts, capital at peak and final balances by role.
 | D12 and RFQ | SDK test `pool5_payword102_and_relayer_litesvm`, filters `joinsplit_d12_banked`, `payword_d12_sbf_collection_and_timeout` with ignored tests enabled | Freeze at each legal byte frontier, then independently prove both RFQ legs |
 | Seller | SDK test `funded_pool5`, filter `partial_fill_reopens_both_assets` | Buyer and seller see the right assets and close out all liabilities |
 | Origin | SDK test `solana_origin`, filter `open_solver_or_timeout` | Same bank, both orders, plus withheld checkpoint and restart |
-| Paid artifacts | `scripts/check-proof-delivery` and node test filter `flappy_bounty_route_verifies` | Separate authenticated delivery, successful verification and funded re-spend |
+| Paid artifacts | `dead_drop_daemon`, `chain::artifact_bounty` and node test filter `flappy_bounty_route_verifies` | Separate authenticated delivery, successful verification and funded re-spend |
 
 The portfolio cost script is a forecast. Keep its deadline comparison
 separate from the 71.55-second source calculation above. Neither
