@@ -21,7 +21,16 @@ in slot 7 of lane `t3 + k`:
     next = t3 r + c0
 
 Parameter words: `0` the region's lane variables, `1` start, `2` count,
-`3` the first lane of `t3`. A chain of no rounds has no rows. `Dsig.Sheetpan.ChainSound.deg4_chain` states
+`3` the first lane of `t3`. A chain of no rounds has no rows.
+
+`deg2`: the degree-two rounds `[c0, c2]` (`structured::quad_next_claim`,
+`gadgets::emit_sumcheck_deg2_rows`). Lane `start + k` holds
+`0: claim, 1: c0, 2: c2, 3: r, 4: t`:
+
+    t = r c2
+    next = r (claim + c2 + t) + c0
+
+Parameter words: `0` lane variables, `1` start, `2` count. `Dsig.Sheetpan.ChainSound.deg4_chain` states
 what a satisfying table holds.
 -/
 
@@ -56,5 +65,16 @@ def deg4Region : TRegion :=
   { seg := 0, laneVars := P 0, slotVars := 3, rows := .when (P 2) (ofList deg4Rows) }
 
 def deg4 : Tmpl := .one (.region deg4Region)
+
+/-- The two rows of `count` degree-two rounds from `start`. -/
+def deg2Rows : List TRow :=
+  [row [s 3] [s 2] [s 4],
+   row [s 3] [s 0, s 2, s 4] [s 1, next]]
+
+/-- The rows, none when `count` is zero. -/
+def deg2Region : TRegion :=
+  { seg := 0, laneVars := P 0, slotVars := 3, rows := .when (P 2) (ofList deg2Rows) }
+
+def deg2 : Tmpl := .one (.region deg2Region)
 
 end Dsig.Sheetpan.Chain
