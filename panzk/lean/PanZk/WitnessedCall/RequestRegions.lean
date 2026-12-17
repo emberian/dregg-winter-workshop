@@ -1370,8 +1370,10 @@ theorem main_satisfies (sponge : SpongeRel) :
     List.map_cons, List.map_nil, hzv, hbv, hlv] at hc
   exact hc htab
 
-set_option maxRecDepth 100000 in
-theorem reqBook_anchors : checkBookAnchors reqBook 0 = true := by decide +kernel
+/-- The book passes the anchor gate and makes one row-0 call a target, decided over its regions'
+facts (`SemBookFacts.anchors_of_facts`), which compile no region. -/
+theorem reqBook_anchors : checkBookAnchors reqBook 0 = true ∧ row0Once reqBook 0 = true :=
+  PanZk.Zkvm.SemBookFacts.anchors_of_facts _ _ (by decide +kernel)
 
 set_option maxRecDepth 8000 in
 /-- **Soundness of the request book.** On any heap, every run of the entry `req_main` on
@@ -1385,7 +1387,7 @@ theorem reqBook_checked (mem : Heap) (sponge : SpongeRel)
     (rec : SRec) (hsem : BookSem reqBook mem sponge rec) (hentry : rec.region = 0#64)
     (hcarry : rec.carry = []) (hst : rec.status = 0#64) :
     rec.ret = rec.arg1 + 4#64 ∧ ReqChecked sponge mem rec.arg0 rec.arg1 := by
-  have h := prove_sembook_sound reqBook 0 reqBook_anchors sponge (reqContracts sponge)
+  have h := prove_sembook_sound reqBook 0 reqBook_anchors.1 sponge (reqContracts sponge)
     (by
       intro src hsrc
       have hA := reqContracts_agrees sponge
@@ -1838,7 +1840,11 @@ def runSalts : List Bytes :=
 
 theorem pieces_ok : LayoutOk pieces := by decide +kernel
 
-#guard fillAll Example.σ cred pieces == request
+/-- The example's layout filled is its request (`requestPieces_fill`: every hole's run is as long
+as its escaped value, which holds for these lengths by their definition). -/
+example : fillAll Example.σ cred pieces = request :=
+  requestPieces_fill _ _ _ _ _ _ _ _ _ _ fun i _ => by cases i <;> rfl
+
 #guard piecesLen pieces == request.length
 #guard request.length == 521 && (cred 0).length == 75 && (salt 0).length == 32
 #guard (skelHoles Example.chatTemplate.skel).all fun i => decide (ViewOk views i)
