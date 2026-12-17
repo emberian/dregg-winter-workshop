@@ -974,10 +974,8 @@ def frobTabsF (pows : List Nat) (pow64 : List Nat) : SP (List Nat × List Nat) :
 
 #assert_std_axioms frobTabs_eq_frobTabsF
 
-/-- Claims region (`colsOk`, combined lane prefix tables, starts each claim's `W` chain).
-`pP` and `pL` are arena word offsets (no byte shifts). -/
-def colsSrc (rid wId : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
-    SP.regionC rid "binpcs_claims" 1 8 do
+/-- The claims region's program (`colsSrc`). -/
+def colsProg (rid wId : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let selfId ← SP.const (BitVec.ofNat 64 rid)
@@ -1028,6 +1026,11 @@ def colsSrc (rid wId : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSr
   SP.trapIf bad
   let r ← SP.callNext more selfId i1 kk ([pPn, pLn] ++ epnw ++ [pFC])
   SP.mux more r i1
+
+/-- Claims region (`colsOk`, combined lane prefix tables, starts each claim's `W` chain).
+`pP` and `pL` are arena word offsets (no byte shifts). -/
+def colsSrc (rid wId : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+  SP.regionC rid "binpcs_claims" 1 8 (colsProg rid wId fd la ck)
 
 def wPer : Nat := 8
 
