@@ -428,8 +428,8 @@ def exampleW (i : UInt64) : UInt64 := exampleWords.getD i.toNat 0
 
 /-- Steps, products and sums of a program. -/
 def counts (p : Array Step) : Nat × Nat × Nat :=
-  (p.size, (p.filter fun s => match s with | .mul .. => true | _ => false).size,
-    (p.filter fun s => match s with | .add .. => true | _ => false).size)
+  (p.size, (p.filter fun s => match s with | .op .mul .. => true | _ => false).size,
+    (p.filter fun s => match s with | .op .add .. => true | _ => false).size)
 
 /- `exampleKey`'s `W~` at its 12 table coordinates: 510 steps, of which 387 products, 101 sums and
    22 inputs (21 coordinates and the constant one). -/

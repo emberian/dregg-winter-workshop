@@ -48,10 +48,12 @@ theorem weightRows_spec {F : Type} [CommRing F] {d : Decode F} {seg : Seg} (ps :
     fval d seg ((weightRows w n inp maxT n0).forms.getD (recordWeight w n).2 Form.zero) =
       @Wiring.weightAt F (lawful F) (decode w) (@vec F (lawful F) x 0 (muOf (TreeOf w)))
         (@vec F (lawful F) x (muOf (TreeOf w)) n) := by
-  let I : Interp F := ⟨fun i => X d seg (inp (.coord i)), fun k => X d seg (inp (.recv k)),
-    fun k => X d seg (inp (.draw k))⟩
+  let I : Interp F := ⟨fun i => X d seg (inp (.coord i)), fun tag e i => X d seg (inp (.recv tag e i)),
+    fun e => X d seg (inp (.draw e)), fun k a b => X d seg (inp (.cst k a b))⟩
   have hI : @AtPoint F (lawful F) I x := hx
-  rw [weightRows, rows_spec ps hd hone inp maxT I (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) n0 _ h]
+  have hin : ∀ l, isInput l = true → X d seg (inp l) = @Leaf.eval F (lawful F) I l := by
+    intro l hl; cases l <;> first | rfl | cases hl
+  rw [weightRows, rows_spec ps hd hone inp maxT I hin n0 _ h]
   exact @record_eval F (lawful F) I x hI w hw hok n hn6 hn
 
 #assert_std_axioms weightRows_spec
