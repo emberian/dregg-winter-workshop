@@ -117,12 +117,16 @@ theorem previous_threshold :
     Frac.twoNeg 128 < qromEnvelope 0 (({ full with threshold := 12447 } : Plan).sampling * Frac.twoNeg credit) := by
   decide +kernel
 
+/-- Arithmetic on a free fraction `acceptance`: the union bound `hunion` and the term
+bounds `hf`, `hc`, `hs` are hypotheses that nothing in the repository discharges. -/
 theorem interactive_bound {fold checks sample acceptance : Frac}
     (hf : fold ≤ full.foldError) (hc : checks ≤ full.checksError) (hs : sample ≤ full.sampling)
     (hunion : acceptance ≤ fold + checks + sample) :
     acceptance ≤ Frac.twoNeg 258 :=
   Frac.le_trans (full.interactive_le hf hc hs hunion) numerical.1
 
+/-- As `interactive_bound`, plus the round-by-round reduction `hrbr` and the QROM
+reduction `hrom` as undischarged hypotheses. -/
 theorem qrom_bound {fold checks sample rbr advantage : Frac} {rounds : Nat}
     (hf : fold ≤ full.foldError) (hc : checks ≤ full.checksError) (hs : sample ≤ full.sampling)
     (hrbr : rbr ≤ fold + checks + sample * Frac.twoNeg credit)
@@ -152,6 +156,7 @@ theorem everyday_numerical :
     everyday.valid ∧ everyday.budget 0 ≤ Frac.twoNeg 192 ∧
     Frac.twoNeg 192 < ({ everyday with queries := 41 } : Plan).sampling := by decide +kernel
 
+/-- Arithmetic only, as `interactive_bound`: `hunion`, `hf`, `hc` and `hs` are hypotheses. -/
 theorem everyday_interactive_bound {fold checks sample acceptance : Frac}
     (hf : fold ≤ everyday.foldError) (hc : checks ≤ everyday.checksError)
     (hs : sample ≤ everyday.sampling) (hunion : acceptance ≤ fold + checks + sample) :
@@ -182,12 +187,14 @@ theorem projected_numerical :
     (projected.budget credit)^100 < Frac.twoNeg 26527 ∧
     (qromEnvelope 64 (projected.budget credit))^25 < Frac.twoNeg 3223 := by decide +kernel
 
+/-- Arithmetic only, as `interactive_bound`: `hunion`, `hf`, `hc` and `hs` are hypotheses. -/
 theorem projected_interactive_bound {fold checks sample acceptance : Frac}
     (hf : fold ≤ projected.foldError) (hc : checks ≤ projected.checksError)
     (hs : sample ≤ projected.sampling) (hunion : acceptance ≤ fold + checks + sample) :
     acceptance ≤ Frac.twoNeg 256 :=
   Frac.le_trans (projected.interactive_le hf hc hs hunion) projected_numerical.1
 
+/-- As `qrom_bound` at the projected plan: `hrbr` and `hrom` are undischarged hypotheses. -/
 theorem projected_qrom_bound {fold checks sample rbr advantage : Frac} {rounds : Nat}
     (hf : fold ≤ projected.foldError) (hc : checks ≤ projected.checksError)
     (hs : sample ≤ projected.sampling)
