@@ -266,11 +266,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(rows) = &lean {
         let mut tally = Tally::default();
         let mut agree = None;
+        let mut quarters = [Tally::default(), Tally::default(), Tally::default(), Tally::default()];
         for (i, (r, l)) in reference.iter().zip(rows).enumerate() {
             tally.add(r, l);
+            quarters[(4 * i / reference.len()).min(3)].add(r, l);
             if agree.is_none() && i + 1 >= PROMPT.len() && sample(l, draw(i)) != seq[i + 1] {
                 agree = Some(i + 1 - PROMPT.len());
+                // Where the draw falls: the reference token's CDF interval under both logits.
+                let cdf = |l: &[f32], tok: u32| {
+                    let lp = log_softmax(l);
+                    let lo: f64 = lp[..tok as usize].iter().map(|v| v.exp()).sum();
+                    (lo, lo + lp[tok as usize].exp())
+                };
+                let (rl, rh) = cdf(r, seq[i + 1]);
+                let (cl, ch) = cdf(l, seq[i + 1]);
+                eprintln!(
+                    "first difference at position {i}: draw {:.9}, reference token {} interval [{rl:.9}, {rh:.9}) (candidate [{cl:.9}, {ch:.9})), distance of the draw to the nearer reference boundary {:.2e}",
+                    draw(i),
+                    seq[i + 1],
+                    (draw(i) - rl).abs().min((draw(i) - rh).abs())
+                );
             }
+        }
+        for (q, t) in quarters.iter().enumerate() {
+            eprintln!(
+                "quarter {q}: positions {} mean |logit error| {:.5} max {:.4} mean KL {:.3e}",
+                t.n,
+                t.abs_sum / t.n as f64,
+                t.abs_max,
+                t.kl_sum / t.n as f64
+            );
         }
         let p = tally.n as f64;
         println!(
