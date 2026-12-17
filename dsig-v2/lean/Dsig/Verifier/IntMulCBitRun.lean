@@ -345,4 +345,116 @@ theorem bT19_eq : bT19 env t3 = St.mk ((bT18 env t3).s ++
 
 end BitTokens
 
+/-! ## The segment's gather: its rounds, `ρ_w` and the segment value -/
+
+section Seg
+
+variable (env)
+
+noncomputable def bT20 (t3 : Tok env) : Tok env :=
+  IntMulC.quadRounds (H := Model env) (bT19 env t3)
+    ((IntMulC.Ops.get (bT19 env t3) (IntMulC.Ops.len (H := Model env) (bT17 env t3) - 1) : Model env) ⊟
+      IntMulC.Ops.get (bT19 env t3) (IntMulC.Ops.len (H := Model env) (bT18 env t3)))
+    (IntMulC.mOf (Model env)) 17
+
+noncomputable def bT21 (t3 : Tok env) : Tok env :=
+  IntMulC.pointOf (H := Model env) (bT20 env t3) (IntMulC.Ops.len (H := Model env) (bT19 env t3)) 4 (IntMulC.mOf (Model env))
+
+noncomputable def bT22 (t3 : Tok env) : Tok env := IntMulC.Ops.recv (H := Model env) (bT21 env t3) 18 1
+
+/-- The mask part `f_mask`, message `19`. -/
+noncomputable def fmv (t3 : Tok env) : F := (env.P (env.ch.take ((b2Fn env t3).d + 7)) 19).getD 0 zero
+
+/-- The segment gather's claim `f - f_mask`. -/
+noncomputable def fsv (t3 : Tok env) : F := sub (scRunC (bitQ env t3) 2 [] (tgtC env t3) (thv env t3)) (fmv env t3)
+
+/-- `ρ_w`: the segment gather's challenges. -/
+noncomputable def rwv (t3 : Tok env) : List F := (env.ch.drop ((b2Fn env t3).d + 7)).take (decode env.w).m
+
+/-- The segment gather's rounds as `roundsSt` pushes them. -/
+noncomputable def segQ (t3 : Tok env) : List F → List F := fun p => stratAt env ((b2Fn env t3).d + 7) p 17
+
+end Seg
+
+section SegTokens
+
+variable (hW : WordsOk env.w) (t3 : Tok env) (hL : (b2Fn env t3).s.length < 2 ^ 40)
+  (hN : (b2Fn env t3).d + 7 + (decode env.w).m ≤ env.ch.length)
+include hW hL hN
+
+theorem bT19_len : (bT19 env t3).s.length = (bT17 env t3).s.length + 7 := by
+  rw [bT19_eq hW t3 hL (by omega), bT18_eq hW t3 hL (by omega)]; simp [thv_length hW t3 hL (by omega)]
+
+theorem bT20_claim_eq : (IntMulC.Ops.sub (H := Model env) (T := Tok env)
+      (IntMulC.Ops.get (H := Model env) (bT19 env t3) (IntMulC.Ops.len (H := Model env) (bT17 env t3) - 1))
+      (IntMulC.Ops.get (H := Model env) (bT19 env t3) (IntMulC.Ops.len (H := Model env) (bT18 env t3))) : F) = fsv env t3 := by
+  have hK := K_lt20 hW; have hG := G_lt hW
+  have l17 := bT17_len hW t3 hL (by omega)
+  have l16 := bT16_len hW t3 hL (by omega)
+  have e19 := bT19_eq hW t3 hL (by omega)
+  have e18 := bT18_eq hW t3 hL (by omega)
+  have hth := thv_length hW t3 hL (by omega)
+  rw [sub_def, get_def, get_def, len_def, len_def, u_sub (by rw [u_ofNat (by omega)]; simp; omega),
+    u_ofNat (by omega), u_ofNat (by rw [e18]; simp; omega), show (1 : UInt64).toNat = 1 from rfl, e19, e18,
+    List.append_assoc, getD_left _ _ _ (by omega), show (bT17 env t3).s.length - 1 = (bT16 env t3).s.length + 4 * 6 by omega,
+    bT17_claim hW t3 hL (by omega), show ((bT17 env t3).s ++ thv env t3).length = (bT17 env t3).s.length + 6 by simp [hth],
+    show (bT17 env t3).s.length + 6 = ((bT17 env t3).s ++ thv env t3).length + 0 by simp [hth], ← List.append_assoc, getD_mid]
+  rfl
+
+/-- **The segment's gather**: `m` compiled quadratic rounds of message `17` from `f - f_mask`. -/
+theorem bT20_s : (bT20 env t3).s = (bT19 env t3).s ++ fsv env t3 :: rBlock (segQ env t3) 2 [] (fsv env t3) (rwv env t3) := by
+  have hm := m_le hW; have hK := K_lt20 hW; have hG := G_lt hW
+  have l19 := bT19_len hW t3 hL hN
+  have l17 := bT17_len hW t3 hL (by omega)
+  have l16 := bT16_len hW t3 hL (by omega)
+  unfold bT20
+  rw [mOf_eq, quadRounds_eq _ _ _ _ (by rw [bT19_eq hW t3 hL (by omega)]; exact hN) (by omega)]
+  simp only [roundsSt, List.take_take, Nat.min_self]
+  rw [bT20_claim_eq hW t3 hL hN, bT19_eq hW t3 hL (by omega)]
+  rfl
+
+theorem rwv_length : (rwv env t3).length = (decode env.w).m := by unfold rwv; simp; omega
+
+theorem bT20_len : (bT20 env t3).s.length = (bT19 env t3).s.length + 1 + 4 * (decode env.w).m := by
+  rw [bT20_s hW t3 hL hN]; simp [rBlock_length, rwv_length hW t3 hL hN]; omega
+
+/-- The segment gather's last claim. -/
+theorem bT20_claim : (bT20 env t3).s.getD ((bT19 env t3).s.length + 4 * (decode env.w).m) zero
+    = scRunC (segQ env t3) 2 [] (fsv env t3) (rwv env t3) := by
+  rw [bT20_s hW t3 hL hN, getD_mid, ← rBlock_claim, rwv_length hW t3 hL hN]
+
+theorem bT20_d : (bT20 env t3).d = (b2Fn env t3).d + 7 + (decode env.w).m := by
+  have hm := m_le hW; have hK := K_lt20 hW; have hG := G_lt hW
+  have l19 := bT19_len hW t3 hL hN
+  have l17 := bT17_len hW t3 hL (by omega)
+  have l16 := bT16_len hW t3 hL (by omega)
+  unfold bT20
+  rw [mOf_eq, quadRounds_eq _ _ _ _ (by rw [bT19_eq hW t3 hL (by omega)]; exact hN) (by omega)]
+  simp only [roundsSt, bT19_eq hW t3 hL (by omega)]
+
+theorem bT20_ok : (bT20 env t3).ok = (b2Fn env t3).ok := by
+  unfold bT20; rw [quadRounds_ok, bT19_eq hW t3 hL (by omega)]
+
+/-- **`ρ_w`**: `pointOf` reads the segment gather's challenges. -/
+theorem bT21_eq : bT21 env t3 = St.mk ((bT20 env t3).s ++ rwv env t3) (bT20 env t3).d (bT20 env t3).ok := by
+  have hm := m_le hW; have hK := K_lt20 hW; have hG := G_lt hW
+  have hr := rwv_length hW t3 hL hN
+  have l19 := bT19_len hW t3 hL hN
+  have l17 := bT17_len hW t3 hL (by omega)
+  have l16 := bT16_len hW t3 hL (by omega)
+  unfold bT21
+  rw [len_def, mOf_eq, show (4 : UInt64) = UInt64.ofNat (2 + 2) from rfl, ← hr]
+  exact pointOf_rounds _ (bT19 env t3).s [] (segQ env t3) 2 [] _ _ (by rw [bT20_s hW t3 hL hN, List.append_nil])
+    (by rw [bT20_len hW t3 hL hN, hr]; omega)
+
+/-- **The segment value**: the one value of message `18`. -/
+theorem bT22_eq : bT22 env t3 = St.mk ((bT21 env t3).s ++
+    [(env.P (env.ch.take ((b2Fn env t3).d + 7 + (decode env.w).m)) 18).getD 0 zero])
+    ((b2Fn env t3).d + 7 + (decode env.w).m) (b2Fn env t3).ok := by
+  unfold bT22
+  rw [recv_def, bT21_eq hW t3 hL hN, bT20_d hW t3 hL hN, bT20_ok hW t3 hL hN]
+  rfl
+
+end SegTokens
+
 end Dsig.Verifier.IntMulCBitRun
