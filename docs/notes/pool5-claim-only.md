@@ -110,9 +110,7 @@ retains its original DRGPLD01 bytes when T is zero. DRGPLD02 appends a
 nonempty ordered map from channel marker to a commitment to the
 approving public key and effect. The complete table participates in the
 authenticated checkpoint. The head and backing store remain trusted
-against rollback. V1-only observers, including
-[the compute observer](../../scripts/compute_service/observer.py), need
-a separate format and policy update before reading this mode.
+against rollback. A reader that only accepts V1 must refuse this mode.
 
 In the shared-capacity test two operators initially see 8,183 leaves.
 The first claim adds one and reserves three. The other stale candidate
@@ -129,3 +127,39 @@ Lost signing keys and unredeemed tickets can leave space idle. No expiry,
 transfer of the ticket, gas budget or inclusion guarantee is assumed.
 A [Solana sponsor](solana-payword-rpc.md) still needs an independent
 fee journal, authorization and publication path.
+
+## Private compute observer
+
+The [observer](../../scripts/compute_service/observer.py) now reads both
+checkpoint formats. Use `request(job, "retain")` for a signed observation
+of a retained collection. A separate challenge and receipt tag prevent
+the existing immediate-payout check from accepting that observation as
+a cash withdrawal. The terminal is the **first** accepted channel spend.
+The `retained` result describes that historical decision. It does not
+state that the operator still holds a ticket or an unspent note.
+
+For collection the observer checks one channel burn, no reserve change,
+the exact output and frame shapes for the requested tick, refund offsets
+and a new capacity ticket. It checks canonical ticket ordering, both
+capacity bounds and continuity of every earlier ticket. A redemption
+removes one ticket and requires three leaves, two burns, no additional
+delivery or refund and one positive quote debit. The operator and host
+remain responsible for the signed effect, proof and private amounts.
+Observation of a ticket commitment cannot by itself establish who
+signed it or link a later debit to a particular private input.
+
+```sh
+python3 -B -m unittest scripts.compute_service.test_observer.Observer scripts.compute_service.test_runtime.OperatorDecisions
+DSIG_THREADS=2 scripts/check-pool5-claim-only --observer
+```
+
+The [tests](../../scripts/compute_service/test_observer.py) exercise
+synthetic grants and signed cold-process recovery after a lost reply
+and subsequent redemption. The second command separately checks all 21
+actual SDK checkpoints across five local histories, including concurrent
+tickets and reverse-order exits. It checks the checkpoint and ticket
+transitions. Those SDK deposits do not supply compute grants. To replay
+a completed two-worker retained order, set `DREGG_OBSERVER_FIXTURE` to
+its private directory and `DREGG_OBSERVER_MODE=retain` for the optional
+`RealOrder` test. This change does not select a retained payout endpoint
+for the long-running compute daemon.

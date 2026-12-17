@@ -19,6 +19,10 @@ QUERY = struct.Struct("<8s32sQ32s32sI32sB32s")
 SEEN = struct.Struct("<8s32sQI32s32s32s32s")
 Q = b"DRGOBS01"
 R = b"DRGSEEN1"
+# Retained means a historical collection with a reserved exit. It must
+# never be presented to a client expecting a public withdrawal receipt.
+Q_RETAIN = b"DRGOBSR1"
+R_RETAIN = b"DRGSEENR"
 DOMAIN = b"dreggference/private-witness/v1"
 FINAL = b"dreggference/encrypted-final/v1"
 ZERO = bytes(32)
@@ -126,15 +130,18 @@ def _job(job, payout):
 
 
 def request(job, phase):
-    require(phase in ("activate", "payout"), "unknown observation")
-    values, _ = _job(job, phase == "payout")
-    return QUERY.pack(Q, secrets.token_bytes(32), int(time.time()), *values)
+    """Use retain for an operator's claim-only receipt, payout for immediate cash.
+    Both refer to the first accepted channel spend, even after later exits.
+    """
+    require(phase in ("activate", "payout", "retain"), "unknown observation")
+    values, _ = _job(job, phase != "activate")
+    return QUERY.pack(Q_RETAIN if phase == "retain" else Q, secrets.token_bytes(32), int(time.time()), *values)
 
 
 def _query(data):
     require(len(data) == QUERY.size, "bad observation length")
     magic, nonce, issued, pin, leaf, index, binding, tick, frame = QUERY.unpack(data)
-    require(magic == Q and ZERO not in (nonce, leaf, pin, binding) and tick <= 4 and
+    require((magic == Q or (magic == Q_RETAIN and tick)) and ZERO not in (nonce, leaf, pin, binding) and tick <= 4 and
             bool(tick) == (frame != digest(b"")) and index < 8192, "malformed challenge")
     require(-3 <= time.time() - issued <= WINDOW, "stale observation challenge")
     return pin, leaf, index, binding, tick, frame
@@ -146,7 +153,9 @@ def funding(query):
 
 def _snapshot(ledger, pin):
     raw = _read(ledger / ("market-ledger-" + _address(pin)), 8 << 20, maximum=True)
-    require(raw.startswith(b"DRGPLD01" + CHAIN) and digest(b"DREGGFI/SOLANA-D12/LEDGER/v1", raw) == pin,
+    reserved = raw[:8] == b"DRGPLD02"
+    require((reserved or raw[:8] == b"DRGPLD01") and raw[8:104] == CHAIN
+            and digest(b"DREGGFI/SOLANA-D12/LEDGER/v1", raw) == pin,
             "wrong deployment or snapshot")
     pos = 168
 
@@ -171,14 +180,69 @@ def _snapshot(ledger, pin):
     spent = set(table(32, 16384))
     locks = set(table(32, len(leaves)//2))
     assets = table(40, 1024)
-    refunds = table(40, 8192)
-    memos = [digest(take(number(65536))) for _ in range(number(min(len(leaves), 2048)))]
+    refunds = table(40, min(len(leaves), 2048))
+    memos = []
+    for _ in range(number(min(len(leaves), 2048))):
+        raw_frame = take(number(2136))
+        part = None
+        if len(raw_frame) == 2136 and raw_frame[:9] == b"DRGJSM03\0":
+            part = raw_frame[9]
+        inner = raw_frame[10:] if part is not None else raw_frame
+        require(len(inner) == 2126 and inner[:8] == b"DRGDISC2"
+                and inner[-516:-512] == struct.pack("<I", 512)
+                and part in (None, 0, 1), "malformed delivery")
+        require(bool(memos and memos[-1][0] == 0) == (part == 1), "wrong frame order")
+        memos.append((part, digest(raw_frame)))
+    require(not memos or memos[-1][0] != 0, "unpaired delivery")
+    tickets = table(64, len(refunds)) if reserved else {}
+    require(bool(tickets) == reserved and ZERO not in tickets.values()
+            and tickets.keys() <= refunds.keys()
+            and len(leaves) + 3*len(tickets) <= 8192
+            and len(spent) + 2*len(tickets) <= 16384, "invalid exit reservation")
     require(pos == len(raw) and ASSET in assets and ZERO not in spent | locks
-            and refunds.keys() <= spent, "inconsistent ledger tables")
-    return leaves, spent, locks, assets, refunds, memos
+            and ZERO not in leaves and refunds.keys() <= spent and len(refunds) <= len(memos),
+            "inconsistent ledger tables")
+    refs = [struct.unpack("<II", value) for value in refunds.values() if value != b"\xff"*8]
+    require(len({i for i, _ in refs}) == len({j for _, j in refs}) == len(refs)
+            and all(i < len(leaves) and j < len(memos) and
+                    (memos[j][0] is None or (i > 0 and memos[j][0] == 1)) for i, j in refs),
+            "bad refund placement")
+    return leaves, spent, locks, assets, refunds, memos, tickets
 
 
-def _history(ledger, pins, funding_pin, leaf, index, nf, tick, capacity):
+def _debit(before, after):
+    require(before.keys() == after.keys() and
+            all(after[k] == value for k, value in before.items() if k != ASSET),
+            "unrelated asset change")
+    return int.from_bytes(before[ASSET], "little") - int.from_bytes(after[ASSET], "little")
+
+
+def _tickets(old, current):
+    """Verify the SDK reservation state machine on each private order append.
+    The host authenticates the ticket owner and the proofs. The observer
+    cannot derive an operator's opening or independently verify a signature
+    from a commitment to its key and effect alone.
+    """
+    leaves, spent, locks, assets, refunds, memos, tickets = current
+    added = tickets.keys() - old[6].keys()
+    removed = old[6].keys() - tickets.keys()
+    require(all(tickets[k] == old[6][k] for k in tickets.keys() & old[6].keys())
+            and len(added) + len(removed) <= 1, "replaced exit reservation")
+    if added:
+        nf, = added
+        n = len(leaves)-len(old[0])
+        require(n in (1, 2) and locks == old[2] and assets == old[3]
+                and spent - old[1] == {nf} and refunds.keys() - old[4].keys() == {nf}
+                and [kind for kind, _ in memos[len(old[5]):]] == ([None] if n == 1 else [0, 1])
+                and refunds[nf] == (b"\xff"*8 if n == 1 else struct.pack("<II", len(old[0])+1, len(old[5])+1)),
+                "wrong reserved collection")
+    if removed:
+        require(len(leaves) == len(old[0])+3 and len(spent - old[1]) == 2
+                and locks == old[2] and refunds == old[4] and memos == old[5]
+                and _debit(old[3], assets) > 0, "wrong reserved exit")
+
+
+def _history(ledger, pins, funding_pin, leaf, index, nf, tick, capacity, *, retain=False):
     old, terminal, funded = None, ZERO, False
     # Refuse oversized archives instead of holding the writer lock
     # indefinitely. This service uses a dedicated order ledger.
@@ -187,12 +251,15 @@ def _history(ledger, pins, funding_pin, leaf, index, nf, tick, capacity):
         budget -= (ledger / ("market-ledger-" + _address(pin))).lstat().st_size
         require(budget >= 0, "observer replay limit")
         current = _snapshot(ledger, pin)
-        leaves, spent, locks, assets, refunds, memos = current
+        leaves, spent, locks, assets, refunds, memos, tickets = current
         if old:
             require(len(leaves) > len(old[0]) and leaves[:len(old[0])] == old[0]
                     and old[1] <= spent and old[2] <= locks and old[3].keys() <= assets.keys()
                     and old[4].items() <= refunds.items() and memos[:len(old[5])] == old[5],
                     "replacement of existing ledger history")
+            _tickets(old, current)
+        else:
+            require(not tickets, "missing retained predecessor")
         if pin == funding_pin:
             require(index + 3 == len(leaves) and leaves[index] == leaf and nf not in spent
                     and (not old or index >= len(old[0])), "funding leaf or position mismatch")
@@ -201,10 +268,12 @@ def _history(ledger, pins, funding_pin, leaf, index, nf, tick, capacity):
             require(funded and tick and old and nf in refunds, "spent before admission")
             deliveries = 1 if tick == capacity else 2
             refund = b"\xff"*8 if deliveries == 1 else struct.pack("<II", len(old[0])+1, len(old[5])+1)
-            require(refunds[nf] == refund and len(spent - old[1]) == 3
-                    and len(leaves) == len(old[0]) + deliveries + 3
-                    and len(memos) == len(old[5]) + deliveries and len(refunds) == len(old[4])+1
-                    and int.from_bytes(old[3][ASSET], "little") - int.from_bytes(assets[ASSET], "little") == tick*2,
+            require((nf in tickets) == retain and refunds[nf] == refund
+                    and len(spent - old[1]) == (1 if retain else 3)
+                    and len(leaves) == len(old[0]) + deliveries + (0 if retain else 3)
+                    and [m[0] for m in memos[len(old[5]):]] == ([None] if deliveries == 1 else [0, 1])
+                    and len(refunds) == len(old[4])+1
+                    and locks == old[2] and _debit(old[3], assets) == (0 if retain else tick*2),
                     "wrong first spend effect")
             terminal = pin
         old = current
@@ -263,10 +332,11 @@ def _observe(ledger, state, query):
         require(retained[:32] == grant_hash and retained[32:] in (ZERO, digest(seal)),
                 "grant or payment decision changed")
 
-    terminal = _history(ledger, pins, pin, leaf, index, nf, tick, capacity)
+    retain = query[:8] == Q_RETAIN
+    terminal = _history(ledger, pins, pin, leaf, index, nf, tick, capacity, retain=retain)
     _retain(state, "anchor", struct.pack("<I32s", len(pins), digest(raw)))
     _retain(state, ref, grant_hash + (digest(seal) if seal else ZERO))
-    return SEEN.pack(R, digest(query), int(time.time()), len(pins), pins[-1], grant_hash,
+    return SEEN.pack(R_RETAIN if retain else R, digest(query), int(time.time()), len(pins), pins[-1], grant_hash,
                      final_hash, terminal)
 
 
@@ -305,7 +375,8 @@ def verify(public_pem, query, reply, job=None):
     statement, sig = reply[:-64], reply[-64:]
     _signature(public_pem, statement, sig)
     magic, challenge, observed, height, head, grant, final, terminal = SEEN.unpack(statement)
-    require(magic == R and challenge == digest(query) and 0 < height <= 8193
+    retain = query[:8] == Q_RETAIN
+    require(magic == (R_RETAIN if retain else R) and challenge == digest(query) and 0 < height <= 8193
             and -3 <= time.time() - observed <= WINDOW and ZERO not in (head, grant),
             "invalid or stale witness")
     if job is not None:
@@ -317,4 +388,5 @@ def verify(public_pem, query, reply, job=None):
     else:
         require(final == ZERO and terminal == ZERO, "closed before service")
     return dict(height=height, head=head.hex(), tick=tick, spent=terminal != ZERO,
+                retained=retain and terminal != ZERO,
                 terminal=terminal.hex() if terminal != ZERO else None)

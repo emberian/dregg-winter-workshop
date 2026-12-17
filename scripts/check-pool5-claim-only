@@ -7,7 +7,11 @@ from pathlib import Path
 import json
 import os
 import subprocess
+import sys
 import tempfile
+
+if sys.argv[1:] not in ([], ["--observer"]):
+    raise SystemExit("Usage: scripts/check-pool5-claim-only [--observer]")
 
 repo = Path(__file__).resolve().parents[1]
 deps = Path(os.environ.get('DREGG_CLAIM_DEPS',repo/'target/debug/deps')).resolve()
@@ -71,3 +75,7 @@ with tempfile.TemporaryDirectory(prefix='d12-retained-') as d:
                     '--extern',lib('ml_dsa'),repo/'dreggference/scripts/pool5_claim_only.rs',
                     '-o',out/'check'],check=True,cwd=build_root)
     subprocess.run([out/'check',out/'market'],check=True)
+    if sys.argv[1:]:
+        subprocess.run([sys.executable, '-B', '-m', 'unittest',
+                        'scripts.compute_service.test_observer.SdkCheckpoints'], cwd=repo,
+                       env={**os.environ, 'DREGG_OBSERVER_SDK': str(out/'market')}, check=True)
