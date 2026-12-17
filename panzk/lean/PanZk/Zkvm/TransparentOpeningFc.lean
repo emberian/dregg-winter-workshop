@@ -1,0 +1,116 @@
+import PanZk.Zkvm.TransparentOpeningW
+
+/-! # The opening's final codeword: `finalCodeword` layer by layer
+
+`BinPcsVerify.finalCodeword` encodes the final polynomial on the coset domain of `2^dF` points,
+`dF = V + C` (`V = finalVars + 1` variables, `2^C` cosets), by `V` butterfly layers (`fcLayer`). Two
+regions compute it: `fcaSrc` runs the first `A` layers lane by lane, one lane per coset and low
+coefficient block, into the advice table `i1`, and `fcbSrc` runs the last `B = V - A` layers from
+`i1` into the codeword table at the cell `pFC`.
+
+Here the layers are functions of the index (`layerF`, `fcS`): after `k` layers the value of
+coefficient-order position `c` of coset `β` sits at index `fcIdx C k β c`, whose bits are, from the
+top, `c`'s bits above `k`, `β`, and `c`'s low `k` bits reversed. A layer pairs positions `c` and
+`c + 2^k` and its twiddle index is `β` above the reversed low bits (`fcS_step`), which is how both
+regions address their butterflies. -/
+
+namespace PanZk.Zkvm.TransparentOpeningFc
+
+open Dsig.BinField (BinExt320 GF2_64)
+open Dsig.Piop (CommRingOps LawfulCommRing)
+open Dsig.Spine.BinPcsVerify (E Subspaces twiddle fcLayer finalCodeword bitRev mulG)
+
+set_option autoImplicit false
+
+/-! ## The layers as functions of the index -/
+
+/-- `fcLayer` on a function of the index. -/
+def layerF (tws : Subspaces) (step half : Nat) (f : Nat → E) (i : Nat) : E :=
+  let base := i / (2 * half) * (2 * half)
+  let p := i % (2 * half)
+  let j := p / 2
+  let o := f (base + half + j)
+  let lo := CommRingOps.add (f (base + j)) (mulG o (twiddle tws step j))
+  if p % 2 = 0 then lo else CommRingOps.add lo o
+
+theorem fcLayer_size (tws : Subspaces) (step half : Nat) (cur : Array E) :
+    (fcLayer tws step half cur).size = cur.size := by
+  simp [fcLayer]
+
+theorem fcLayer_getD (tws : Subspaces) (step half : Nat) (cur : Array E) (i : Nat) (hi : i < cur.size) :
+    (fcLayer tws step half cur).getD i CommRingOps.zero = layerF tws step half (fun k => cur.getD k CommRingOps.zero) i := by
+  simp [fcLayer, layerF, Array.getD, hi]
+
+/-- A layer whose blocks divide `n` reads only below `n`. -/
+theorem layerF_congr (tws : Subspaces) (step half n : Nat) (f g : Nat → E) (hh : 2 * half ∣ n)
+    (h : ∀ k < n, f k = g k) (i : Nat) (hi : i < n) : layerF tws step half f i = layerF tws step half g i := by
+  obtain ⟨m, rfl⟩ := hh
+  have h0 : 0 < 2 * half := Nat.pos_of_ne_zero fun h0 => by rw [h0, Nat.zero_mul] at hi; omega
+  have hq : i / (2 * half) < m := (Nat.div_lt_iff_lt_mul h0).mpr (by rw [Nat.mul_comm]; exact hi)
+  have hb : i / (2 * half) * (2 * half) + 2 * half ≤ 2 * half * m := by
+    rw [← Nat.succ_mul, Nat.mul_comm]; exact Nat.mul_le_mul_left _ hq
+  have hp : i % (2 * half) / 2 < half := by
+    have := Nat.mod_lt i h0; omega
+  unfold layerF
+  dsimp only
+  rw [h _ (by omega), h _ (by omega)]
+
+/-- The codeword after `k` of the `V` layers, `2^C` cosets: layer `k` is `finalCodeword`'s step
+`tf + V - 1 - k`, of half `2^(C + k)`. -/
+def fcS (tws : Subspaces) (tf V C : Nat) (f0 : Nat → E) : Nat → Nat → E
+  | 0 => f0
+  | k + 1 => layerF tws (tf + (V - 1 - k)) (2 ^ (C + k)) (fcS tws tf V C f0 k)
+
+theorem fcS_congr (tws : Subspaces) (tf V C : Nat) (f g : Nat → E) (h : ∀ k < 2 ^ (V + C), f k = g k) :
+    ∀ n, n ≤ V → ∀ i < 2 ^ (V + C), fcS tws tf V C f n i = fcS tws tf V C g n i
+  | 0, _ => h
+  | n + 1, hn => fun i hi => layerF_congr tws _ _ (2 ^ (V + C)) _ _ ⟨2 ^ (V - 1 - n), by
+      rw [← Nat.pow_succ', ← Nat.pow_add]; congr 1; omega⟩ (fcS_congr tws tf V C f g h n (by omega)) i hi
+
+theorem foldl_layers (tws : Subspaces) (tf V C : Nat) (cur0 : Array E) (hsz : cur0.size = 2 ^ (V + C)) :
+    ∀ n, n ≤ V → (((List.range n).map fun k => V - 1 - k).foldl
+        (fun cur s => fcLayer tws (tf + s) (2 ^ (V + C - s - 1)) cur) cur0).size = 2 ^ (V + C) ∧
+      ∀ i < 2 ^ (V + C), (((List.range n).map fun k => V - 1 - k).foldl
+        (fun cur s => fcLayer tws (tf + s) (2 ^ (V + C - s - 1)) cur) cur0).getD i CommRingOps.zero =
+        fcS tws tf V C (fun k => cur0.getD k CommRingOps.zero) n i
+  | 0, _ => ⟨hsz, fun _ _ => rfl⟩
+  | n + 1, hn => by
+    obtain ⟨hs, hv⟩ := foldl_layers tws tf V C cur0 hsz n (by omega)
+    rw [List.range_succ, List.map_append, List.foldl_append]
+    simp only [List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil]
+    have hh : V + C - (V - 1 - n) - 1 = C + n := by omega
+    rw [hh]
+    refine ⟨by rw [fcLayer_size, hs], fun i hi => ?_⟩
+    rw [fcLayer_getD _ _ _ _ _ (by rw [hs]; exact hi)]
+    show _ = layerF tws (tf + (V - 1 - n)) (2 ^ (C + n)) (fcS tws tf V C _ n) i
+    refine layerF_congr tws _ _ (2 ^ (V + C)) _ _ ⟨2 ^ (V - 1 - n), ?_⟩ hv i hi
+    rw [← Nat.pow_succ', ← Nat.pow_add]
+    congr 1
+    omega
+
+/-- **`finalCodeword` as functions of the index**: with `V = finalVars + 1` variables and
+`dF = finalVars + logInvRate = V + C`, its value at `i < 2^dF` is `fcS … V i` on the bit-reversed
+coefficients. -/
+theorem finalCodeword_fcS (r : Dsig.ConcreteSecurity.BinPcsPlan.Row) (tws : Subspaces) (fc : List E) (C : Nat)
+    (hC : r.finalVars + r.logInvRate = r.finalVars + 1 + C) (i : Nat)
+    (hi : i < 2 ^ (r.finalVars + r.logInvRate)) :
+    (finalCodeword r tws fc).getD i CommRingOps.zero =
+      fcS tws (Dsig.Spine.BinPcsVerify.totalFolds r) (r.finalVars + 1) C
+        (fun k => fc.toArray.getD (bitRev (k / 2 ^ C) (r.finalVars + 1)) CommRingOps.zero) (r.finalVars + 1) i := by
+  unfold finalCodeword
+  dsimp only
+  rw [hC] at hi ⊢
+  rw [show r.finalVars + 1 + C - (r.finalVars + 1) = C by omega,
+    show (List.range (r.finalVars + 1)).reverse = (List.range (r.finalVars + 1)).map fun k => r.finalVars + 1 - 1 - k by
+      apply List.ext_getElem (by simp)
+      intro k h1 h2
+      simp only [List.getElem_reverse, List.getElem_range, List.getElem_map, List.length_range]]
+  have hsz : ((List.range (2 ^ (r.finalVars + 1 + C))).toArray.map fun i =>
+      fc.toArray.getD (bitRev (i / 2 ^ C) (r.finalVars + 1)) CommRingOps.zero).size = 2 ^ (r.finalVars + 1 + C) := by
+    simp
+  rw [(foldl_layers tws _ _ C _ hsz _ (Nat.le_refl _)).2 i hi]
+  exact fcS_congr tws _ _ C _ _ (fun k hk => by simp [hk]) _ (Nat.le_refl _) i hi
+
+#assert_std_axioms fcLayer_size fcLayer_getD layerF_congr fcS_congr foldl_layers finalCodeword_fcS
+
+end PanZk.Zkvm.TransparentOpeningFc
