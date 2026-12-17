@@ -39,6 +39,12 @@
 //! step's pay channel to the worker. The keeper holds the channel's PayWord
 //! seed and releases a tick per token it has recomputed.
 //!
+//! An episode's thought also decides the agent's tool calls ([`tool_episode`],
+//! `PanZk.ToolCall.Episode`): each token that indexes an intent of the agent's pinned plan is
+//! one call to a web2 service under the agent's own tool grant, made through keygate's desk
+//! (`ToolDesk::episode`) and checked by a receiver of the accepted step
+//! (`keygate_witness::verify_episode`).
+//!
 //! [`AuthGrant`]: panzk_zkvm::bushel_host::AuthGrant
 use crate::{
     bonsai_engine::{
@@ -358,6 +364,33 @@ pub struct Accepted {
 }
 
 pub use panzk_zkvm::commons_mind::ProvedHost;
+
+/// The tool-call episode of an accepted open-weights keeper step (`PanZk.ToolCall.Episode`): the
+/// agent, the step's canonical prompt digest and beacon seed, its thought and sealed mail, its
+/// epoch (also the era its calls are decided at), and the tool grant's meter `start` before it.
+/// `None` for a step whose cognition is not open-weights.
+pub fn tool_episode(
+    spec: &CommonsMindSpec,
+    bundle: &KeeperStepBundle,
+    start: u64,
+) -> Option<dregg_toolcall::Episode> {
+    let (CognitionEvidence::DreggWorkerScanSlash { prompt_digest, sealed_beacon, prompt, thought, .. }
+    | CognitionEvidence::OpenWeightsProved { prompt_digest, sealed_beacon, prompt, thought, .. }) =
+        &bundle.cognition
+    else {
+        return None;
+    };
+    Some(dregg_toolcall::Episode {
+        agent: spec.instance_id,
+        canonical: *prompt_digest,
+        seed: sealed_beacon.derived_seed,
+        thought: thought.clone(),
+        mail: prompt.mail.clone(),
+        epoch: bundle.epoch,
+        start,
+        era: bundle.epoch,
+    })
+}
 
 /// What a keeper buys for one episode: the canonical prompt digest, the beacon seed and the
 /// prompt every step of the thought is drawn from.
