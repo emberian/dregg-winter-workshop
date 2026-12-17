@@ -10,7 +10,7 @@ Theorem 1 gives **one-hop levelled** encryption under specified subexponential h
 
 ## A concrete stop test
 
-[Run the integer count](../../../scripts/epoch27/syndropil/hexagon_cost.py) with Python 3. For the published example template (9/2, 4, 3/5) take v = ceil(log₂(λ+2)). These are diagnostic inputs to a construction parameter. They are **not** achieved security levels. For each field r count at most one nonzero indicator per coordinate, as in [Lemma 6.3](https://hexagonmath.org/pdf/2612.02770v2#page=51). The dictionary size for a transition is
+The integer count works as follows. For the published example template (9/2, 4, 3/5) take v = ceil(log₂(λ+2)). These are diagnostic inputs to a construction parameter. They are **not** achieved security levels. For each field r count at most one nonzero indicator per coordinate, as in [Lemma 6.3](https://hexagonmath.org/pdf/2612.02770v2#page=51). The dictionary size for a transition is
 
     J = ∏ᵣ Σⱼ₌₀…gᵣ binom(dᵣ, j) (r−1)ʲ.
 
@@ -27,11 +27,11 @@ The two rows matched the [authors' parameter helper](https://github.com/sragavan
 
 The [64-decision proof](prefix-receipt.md) compiles a public sufficient predicate for a fixed answer. Every prefix of length k is a product of k literals of the private signs. Instead of encrypting every low-degree monomial, register the **mutually exclusive** leaves of a public depth-D binary prefix tree. This is a prototype for public verification of a private adapter. It uses hiding commitments and proofs, with no encrypted gate evaluation.
 
-The [implementation](../../../scripts/epoch27/syndropil/decision_dictionary.py) starts from the enrolled sign commitments. For each i below 2ᴰ, commit to a bit ℓᵢ with fresh randomness and prove it is a bit. Prove that Σℓᵢ = 1 and that Σiℓᵢ equals the big-endian integer in the first D enrolled signs. Both checks are linear Schnorr relations after subtracting public constants or the corresponding sign commitments. Each honest witness is the difference of blinding factors. The bit, sum and index conditions force one hot leaf under the registration and group assumptions, since the relevant integer ranges are below the scalar modulus. The verifier adds children to obtain every internal node.
+The prototype starts from the enrolled sign commitments. For each i below 2ᴰ, commit to a bit ℓᵢ with fresh randomness and prove it is a bit. Prove that Σℓᵢ = 1 and that Σiℓᵢ equals the big-endian integer in the first D enrolled signs. Both checks are linear Schnorr relations after subtracting public constants or the corresponding sign commitments. Each honest witness is the difference of blinding factors. The bit, sum and index conditions force one hot leaf under the registration and group assumptions, since the relevant integer ranges are below the scalar modulus. The verifier adds children to obtain every internal node.
 
 For each new public answer, derive disjoint sufficient prefixes from independently replayed features. Ignore unsupported prefixes longer than D. Sum the node commitments for the remaining cases and prove that the sum opens to one. The statement binds the job, model, original registration, table and public predicate. This yields **one 64-byte proof regardless of the number of retained prefixes**. A provider cannot simply send one opening scalar, since repeated linear disclosures require separate analysis. The experiment uses fresh Schnorr randomness. It does not prove composable zero knowledge or protect the client's input.
 
-Run `python3 -B scripts/epoch27/syndropil/decision_dictionary.py --full`. The test uses the numerical subsets of the two archived 64-position public reranker runs. D was chosen after seeing the fixtures. Terms present in the release are independent of the prompt. The match rate on new requests is unknown.
+The test used the numerical subsets of the two archived 64-position public reranker runs. D was chosen after seeing the fixtures. Terms present in the release are independent of the prompt. The match rate on new requests is unknown.
 
 | Fixture | D | Extra enrollment | Build / check | Receipt | Warm issue / check |
 |---|---:|---:|---:|---:|---:|

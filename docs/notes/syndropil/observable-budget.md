@@ -8,7 +8,7 @@ of the remaining 120 or 114 signs produces the same decisions. The
 argument uses the public features of the actual prefixes. It does not
 predict which signs will matter on another prompt.
 
-The [executable](../../../scripts/epoch27/syndropil/observable_budget.py)
+The calculation
 also solves the inverse problem. For each **fixed answer**, it derives a
 small Boolean predicate on all 128 signs. The literal 15-step decision
 rule uses 11 and 206 binary branch nodes. This could remove thousands
@@ -223,22 +223,20 @@ these observed pair changes imply E of at least about 0.00015668 and
 cannot remove either change. Later teacher-forced agreement does not
 repair the divergence.
 
-## Reproduction
+## Numerical fixture
 
-Run `python3 -B scripts/epoch27/syndropil/observable_budget.py` with
-NumPy. The [numerical fixture](../../../scripts/epoch27/syndropil/observable_budget.json)
+The [numerical fixture](../../../scripts/epoch27/syndropil/observable_budget.json)
 contains each adapter's chosen ID, rank and 128 public feature bytes as
 signed integers. The stock entries contain chosen ID and the printed
-ten-decimal gap scaled by 10¹⁰. The test subtracts one unit before using
+ten-decimal gap scaled by 10¹⁰. The calculation subtracts one unit before using
 a margin, checks every greedy ID and reproduces all [menu threshold
 counts](../../../scripts/epoch27/decision_menu.json) for draws with a
 challenger. Neither a copied feature file nor this numerical fixture
 authenticates a live model run.
 
-To compare the reduction directly, append
-`--compare BUYER_V1 BUYER_V2 STATIC_CSV ORACLE_CSV` using the two
+A direct comparison of the reduction used the two
 [pinned replay files](bonsai-engine.md#reproduction) and the [entropy
-experiment](../entropy-head.md) outputs from `entropy_head.rs` with
-and without cluster files. This checks the two full SHA-256 pins and
+experiment](../entropy-head.md) outputs with and without cluster
+files. It checked the two full SHA-256 pins and
 agreement of the greedy results in all five arms before comparing the
 reduced bytes. The archived files passed this check on the Mac.

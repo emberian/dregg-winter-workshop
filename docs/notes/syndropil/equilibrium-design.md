@@ -1,6 +1,6 @@
 # One equilibrium residual with changing feedback
 
-[Executable](../../../scripts/epoch27/syndropil/equilibrium_design.py) · [One-state gap](../equilibrium-gap.md) · [Integer fast path](../signal-machine.md) · [Attention and memory](attention-dynamics.md)
+[One-state gap](../equilibrium-gap.md) · [Integer fast path](../signal-machine.md) · [Attention and memory](attention-dynamics.md)
 
 **Transport the proposed solution and its error bound, then decide the gates again.** One evaluation of an eight-dimensional operator covered 64 decisions and 1,269 changes of binary gates in a synthetic 64-layer recurrence. Holding the initial gates fixed gave 55 wrong IDs, starting with the second. This requires designing the slow input channel. It gives no shortcut for the existing [Bonsai trajectory](../trajectory.md).
 
@@ -32,7 +32,7 @@ There are two distinct failure modes.
 
 ## Closed-loop control
 
-Run `python3 -B scripts/epoch27/syndropil/equilibrium_design.py`. It imports the workshop's width-eight skew example and its independent rational active-set oracle, plus the 128-amplitude Walsh recurrence. It uses 44 ticks per unit. In units, b₀ = M(5,…,12)ᵀ. The proposal perturbs the first coordinate by two ticks, giving RᵀR = 44 ticks squared. The two columns of U are alternating ±1 and Mᵀe₀/11. The latter maps to e₀ since MMᵀ = 11I.
+The control uses the workshop's width-eight skew example and its independent rational active-set oracle, plus the 128-amplitude Walsh recurrence. It uses 44 ticks per unit. In units, b₀ = M(5,…,12)ᵀ. The proposal perturbs the first coordinate by two ticks, giving RᵀR = 44 ticks squared. The two columns of U are alternating ±1 and Mᵀe₀/11. The latter maps to e₀ since MMᵀ = 11I.
 
 Let k be the previous ID, s the sum of the first outputs of all 64 preceding layers, initially zero. Use c = (((s+k) mod 9)−4, A((k mod 3)−1)). For each threshold 5.5 through 12.5, test all eight coordinates in order. Gate j reverses the sign of the first mixer input of layer j when true. The old token rotation and lowest-index greedy rule remain. The sign flip preserves the fast energy exactly.
 
@@ -64,6 +64,6 @@ The fixture is plaintext. For receipt privacy let one provider and its machine o
 
 [Astrocytic attention](https://pubmed.ncbi.nlm.nih.gov/37579149/) motivates shared modulation and [FiLM](https://arxiv.org/abs/1709.07871) gives an architectural precedent for conditional gains. The uniqueness assumption comes from [monotone equilibrium networks](https://arxiv.org/abs/2006.08591). [Chen et al.](https://arxiv.org/abs/2106.01453) study robustness and propagation through semialgebraic ReLU equilibria. Here the uncertainty comes from an untrusted solver at an authenticated input. The [Based study](https://arxiv.org/abs/2402.18668) motivates retaining a separate fast local memory and measuring recall as the shared channel shrinks.
 
-The [WikiText-2 control](../../../scripts/epoch27/syndropil/training.py) shows why a redesign matters. Its fixed embeddings feed four copies of this skew block. Across 1,024 held-out windows of 64 contexts the median numerical rank of the changes in b was 32 of 32. The median adjacent pair changed support on 15 coordinates. Even starting from the exact anchor solution, adding M⁻¹(b−b₀) was feasible in just 580 of 64,512 comparisons, all repeats of the anchor context. Zero of 63,932 changed contexts passed this particular feasibility test. The comparison uses observed text contexts, not sampled rollouts.
+The WikiText-2 control shows why a redesign matters. Its fixed embeddings feed four copies of this skew block. Across 1,024 held-out windows of 64 contexts the median numerical rank of the changes in b was 32 of 32. The median adjacent pair changed support on 15 coordinates. Even starting from the exact anchor solution, adding M⁻¹(b−b₀) was feasible in just 580 of 64,512 comparisons, all repeats of the anchor context. Zero of 63,932 changed contexts passed this particular feasibility test. The comparison uses observed text contexts, not sampled rollouts.
 
 Test a trained model with an explicit narrow B and a separate fast path. Compare quality, drive rank, feasible translated proposals, uninterrupted prefixes and fallback counts against unconstrained drives at equal width. A full-rank change in b or frequent crossings of the orthant boundary can erase the proposed savings before any cryptography enters.

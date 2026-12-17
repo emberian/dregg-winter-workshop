@@ -1,6 +1,6 @@
 # A client without Bonsai
 
-I would prove a sealed **cohort** of independent public jobs under a single authenticated private release. Reuse one projected weight vector per matrix across the cohort. Move four output bits into each row commitment to reduce the client's group work. Keep the exact first-ID decision but replace the five-digit gap lookup with three digits. The [executable](../../../scripts/epoch27/syndropil/private_prover.py) checks the new commitment layout on small examples and prices the [64-token fixture](../trajectory-replay.json). **There is no full private Bonsai prover here.** The 9,632-byte weight opening below omits most of the proof.
+I would prove a sealed **cohort** of independent public jobs under a single authenticated private release. Reuse one projected weight vector per matrix across the cohort. Move four output bits into each row commitment to reduce the client's group work. Keep the exact first-ID decision but replace the five-digit gap lookup with three digits. The toy checks the new commitment layout on small examples and prices the [64-token fixture](../trajectory-replay.json). **There is no full private Bonsai prover here.** The 9,632-byte weight opening below omits most of the proof.
 
 ## What to check
 
@@ -63,11 +63,6 @@ The replay still has 1,784,256,921,600 dense MACs per job, 151,388,160 trunk i16
 
 * [CPU replay](fast-head.md) took 18.641 and 18.927 s for the 64 decisions on six shared Ryzen threads, including 0.173 and 0.167 s for the packed head. The [72-draw control](../trajectory-fold.md) on one Ryzen core used 4.057 s setup and 34.238 s joint folds for four base lanes with five digits. It supplied direct oracle access and used three 24-draw groups. Neither measures a hidden consumer.
 * The [native GPU run](schedule.md) took 6.420 s for another arithmetic contract and prompt. Its batched checker changed some answers. [Sable and zk-Sable](proof-systems.md) measure different models, lengths, weight exposure and arithmetic. No measured CPU/GPU comparison supports a speed estimate for this proof.
-* The mixed-width toy accepted one 704-byte Ristretto opening on 48×3 and 32×5 synthetic matrices, checked both scalar values against direct evaluation, and rejected a shifted tile, reversed query and changed request. A [separate Dalek microbenchmark](../../../scripts/epoch27/syndropil/private_prover.rs) took 1.736, 1.695 and 1.714 s in the first run and 2.145, 1.967 and 2.160 s on rerun on this M2 Max for **one** 537,760-term variable-time multiscalar product with synthetic public scalars and decompressed points. It excludes point preparation, transcript, other proof terms and consumer. No measured full verifier latency follows.
-
-Run from the repository root with libsodium and cached Cargo dependencies.
-
-    python3 -B scripts/epoch27/syndropil/private_prover.py --toy
-    cargo +nightly -Zscript run --release --offline -j 2 --manifest-path scripts/epoch27/syndropil/private_prover.rs
+* The mixed-width toy accepted one 704-byte Ristretto opening on 48×3 and 32×5 synthetic matrices, checked both scalar values against direct evaluation, and rejected a shifted tile, reversed query and changed request. A separate Dalek microbenchmark took 1.736, 1.695 and 1.714 s in the first run and 2.145, 1.967 and 2.160 s on rerun on this M2 Max for **one** 537,760-term variable-time multiscalar product with synthetic public scalars and decompressed points. It excludes point preparation, transcript, other proof terms and consumer. No measured full verifier latency follows.
 
 The next useful test is one complete hidden 64-draw head on authenticated hidden readout inputs. Compare 14- and 19-bit digits including table preparation, openings and peak memory. Substitute a legal runner-up, drop the sentinel, replay a valid opening on a different hidden input and alter a dot without changing its rounded result. Require rejection under the full relation. Then time one complete recurrent layer with rescaling and cache linkage. The raw workload counts make those two missing measurements more consequential than another reduction in weight packet size.

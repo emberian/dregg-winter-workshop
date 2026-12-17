@@ -2,7 +2,7 @@
 
 **Yes on an enumerable character model.** At a fixed eight solver steps, a new readout raises certified coverage on held-out WikiText-2 from **13.61% to 42.87%** while preserving the teacher's greedy choice at every possible history. Doubling every weight and bias gives exactly the original 13.61%. Dropping the agreement requirement lets coverage reach 69.59% but changes 155 of 729 decisions. This is a test of training objectives. For this tiny domain, a registered table of 729 single-byte winners suffices.
 
-[Experiment](../../../scripts/epoch27/syndropil/training.py) · [Counts](training.json) · [Equilibrium bound](../equilibrium-gap.md) · [Research contract](brief.md)
+[Counts](training.json) · [Equilibrium bound](../equilibrium-gap.md) · [Research contract](brief.md)
 
 ## A fixed operator, a learned readout
 
@@ -53,7 +53,7 @@ At λ=.3, the local radius adds 2.58 percentage points over the mean-radius cont
 
 For the projected students, exact agreement extends inductively to every greedy continuation because the full successor state is determined by the old context and the winner. The probability law changes. To measure whole answers, start at each test context and feed back the model's own choices for 64 draws, using the exact winner on abstention. At 16 steps, the teacher certifies all 64 draws for 0% of starts and the λ=1 projected head for **73.12%**. These paths visit just **5.97 distinct contexts on average**. Cycles dominate this statistic.
 
-On the first 1,024 non-overlapping windows of 64 observed contexts, the median numerical rank of the input differences from each window's first input is 32. Consecutive exact supports change by a median 15 coordinates. The [transport idea](../../../scripts/epoch27/syndropil/equilibrium_design.py) needs feasibility. Of 64,512 shifts x₀* + M⁻¹(bᵢ−b₀), only 580 were nonnegative, precisely the repeated contexts.
+On the first 1,024 non-overlapping windows of 64 observed contexts, the median numerical rank of the input differences from each window's first input is 32. Consecutive exact supports change by a median 15 coordinates. The transport idea needs feasibility. Of 64,512 shifts x₀* + M⁻¹(bᵢ−b₀), only 580 were nonnegative, precisely the repeated contexts.
 
 ## Cost and limits
 
@@ -61,12 +61,8 @@ The clear solver takes eight or sixteen block-diagonal matrix applications. Give
 
 All values are local and clear. A plain verifier reading y and the model learns both. A private service would have to bind the embeddings, operator, teacher, substitute head, equivalence check, input, decoding rule and consecutive contexts before accepting witness-dependent claims. An authenticated hidden computation would also have to enforce ranges, model lookups, the fallback and every connection. No proof sizes, network rounds or confidential timings were measured. Equivalence by enumeration stops being practical as history grows. A more discriminating next test would hold out entire histories and require a structural proof of equivalence or register the student as its own model.
 
-## Reproduce
+## Data and preprocessing
 
-Use the two raw parquet files for train and test from [WikiText-2 at the pinned revision](https://huggingface.co/datasets/Salesforce/wikitext/tree/b08601e04326c79dfdd32d625aee71d232d685c3/wikitext-2-raw-v1) ([Merity et al.](https://arxiv.org/abs/1609.07843)). The script checks both hashes and reads the local snapshot by default. Pass the directory containing the files as the optional argument.
-
-```sh
-python3 -B scripts/epoch27/syndropil/training.py
-```
+The experiment used the two raw parquet files for train and test from [WikiText-2 at the pinned revision](https://huggingface.co/datasets/Salesforce/wikitext/tree/b08601e04326c79dfdd32d625aee71d232d685c3/wikitext-2-raw-v1) ([Merity et al.](https://arxiv.org/abs/1609.07843)), checked against both hashes.
 
 Join text rows with spaces, lowercase, replace runs outside a–z by a single space, then trim. Train on 9,939,509 positions. Counts aggregate identical contexts. The λ=.3 comparison was explored on validation before test. The projected variant was added after the unconstrained test. Python 3.13.12, NumPy 2.5.0 and PyArrow 24.0.0 took about 4.7 seconds for the whole local experiment with numerical libraries limited to one thread. The training trajectory uses floating point and can depend on the platform.

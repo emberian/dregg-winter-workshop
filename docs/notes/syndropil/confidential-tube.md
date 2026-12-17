@@ -8,7 +8,6 @@ exact dots** per decision then suffice. The provider can run one fixed
 scan without learning the contenders. The client must have the exact
 hidden input and scale.
 
-[Runnable calculation and small controls](../../../scripts/epoch27/syndropil/confidential_tube.py) ·
 [One-provider masking](mask-preparation.md) · [Decision tube](../trajectory-tube.md)
 
 ## A bound the client can compute before asking
@@ -42,7 +41,7 @@ generation even when the initial coarse winner is wrong.
 
 ## One private scan
 
-Use the [buyer](../../../scripts/epoch27/buyer.rs) split with a changed
+Use the [buyer split](../epoch27-service.md) with a changed
 prime and packed wire format. The buyer generates independent uniform
 one-use pads a and trusted Wa locally. Burn a slot before transmitting
 q = h + a. For z = Wq require exact length and canonical field residues.
@@ -72,9 +71,8 @@ its own ciphertext modulus, checks, noise analysis and slot ledger.
 These are derived from the deterministic arms of the public fixture,
 5,120 inputs and 248,320 outputs. The six-bit totals by sequence are
 61, 49 and 83. The energy intersection can only lower these counts.
-The raw activations remain private on the measurement host. Running
-`python3 -B scripts/epoch27/syndropil/confidential_tube.py` reads the
-published summaries and separately exercises masking, malformed replies,
+The raw activations remain private on the measurement host. The
+calculation reads the published summaries and separately exercises masking, malformed replies,
 ties and both bounds on 2,601 synthetic two-coordinate cases. There were
 284 coarse errors and 56 tied maxima. All refined decisions matched,
 with 4,028 exact rows for the box and 3,524 for the intersection.

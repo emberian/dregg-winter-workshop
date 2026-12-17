@@ -17,7 +17,7 @@ this sample. The broader direct proof certified a third request. The
 failure of every method on the fourth request was a compiler abstention,
 not an incorrect model output.
 
-[Public timing records](reuse.jsonl) · [Accounting check](../../../scripts/epoch27/syndropil/reuse_report.py)
+[Public timing records](reuse.jsonl)
 
 | Prompt | Public cases / depth ≤14 | One | Two | All | Table | Replay process |
 |---|---:|---:|---:|---:|---:|---:|
@@ -50,7 +50,7 @@ should not be interpreted as an isolated speed comparison.
 
 ## Test fixed before generation
 
-The [driver](../../../scripts/epoch27/syndropil/reuse_trial.py) enrolls
+The trial enrolls
 the second reproducible sign vector once, checks all bit proofs and
 registers a depth-14 dictionary before starting inference. It selects the
 first four non-coffee prompts in [the earlier varied set](../epoch27-vulkan-varied.json).
@@ -60,7 +60,8 @@ prompt token sequence, job nonce, features, model and pin. The tests
 require the two 41,216-byte feature records to match. For every accepted
 receipt the verifier also rejects a different prompt with the same
 features, a new nonce and a shortened proof. Only hashes, public
-measurement data and tokenized prompts are retained.
+measurement data and tokenized prompts are retained. The live test used
+Linux CPUs 0–5 and 6–11.
 
 The [case compiler](prefix-receipt.md) uses two extra levels of subdivision
 for every method. One and two denote the corresponding number of shortest
@@ -79,7 +80,6 @@ privacy or provide a proof of the compiler or of a fully hidden model.
 
 ## A smaller dictionary for two cases
 
-[Executable](../../../scripts/epoch27/syndropil/pair_dictionary.py).
 Let b be the registered zero/one vector. For a sign prefix a, define
 
     Eₐ(b) = Σᵢ<|a| 2ⁱ (bᵢ − [aᵢ > 0]).
@@ -128,23 +128,3 @@ A separate replay-file control on the four earlier coffee releases
 accepted 64-byte pair proofs for the same two-case statements as the
 128-byte direct proofs. The pair method was developed after the varied
 trial began. Its timings are separate from the live experiment.
-
-
-## Reproduction
-
-Build the [portable replay engine](../trajectory-replay.md#reproduction)
-with the adapter and head sources in the same directory. Its adapter
-modes accept an optional comma-separated public prompt after the output
-path. Omitting this argument preserves the original coffee prompt.
-
-Run with Python 3.11+ and libsodium. The live test uses Linux CPUs 0–5
-and 6–11. The other two commands use only local fixtures. The summary
-checks the recorded outcomes and sizes, not cryptographic validity of
-the original runs.
-
-```sh
-export SWARM_MEM_MAX=40G RAYON_NUM_THREADS=6
-swarm-build python3 -B scripts/epoch27/syndropil/reuse_trial.py "$engine" "$model" >trial.jsonl
-python3 -B scripts/epoch27/syndropil/reuse_report.py docs/notes/syndropil/reuse.jsonl
-python3 -B scripts/epoch27/syndropil/pair_dictionary.py
-```

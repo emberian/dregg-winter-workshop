@@ -38,20 +38,16 @@ A review questioned whether adding the modulus to a response would bypass range 
 
 ## Reproduce
 
-Use the original [build and run instructions](window.md#reproduce), with a new private directory and `EPOCH_PHASE32=1` on the window run. Leave the variable unset for a full-width client. The preferred fresh-window GPU path enrolls V2 records for both modes. The non-GPU preparation selects V2 when the flag is enabled. Previously enrolled V1 records cannot be compressed by inferring seeds.
+The measured runs set `EPOCH_PHASE32=1` on the window run; leaving it unset gives a full-width client. The preferred fresh-window GPU path enrolls V2 records for both modes. The non-GPU preparation selects V2 when the flag is enabled. Previously enrolled V1 records cannot be compressed by inferring seeds.
 
 ```sh
 cargo test --offline --locked -p dark-pouw --lib -- stream_reinspire::window_client stream_reinspire::phase32 stream_reinspire::epoch_client stream_reinspire::tests::bsgs
 (cd hfhss/lean && LEAN_NUM_THREADS=2 lake build Hfhss.Phase32)
-EPOCH_PHASE32=1 scripts/epoch27/run "$bin" "$model" "$new_private_directory" window
-python3 -B scripts/epoch27/report.py "$new_private_directory"
 ```
 
-The [reporter](../../../scripts/epoch27/report.py) now also checks the window arm, including all 256 preparation rows, all five cursors, live bytes, alternate-key comparisons, ordinary projection counts and the clear transcript. Original split preparation logs are concatenated into prepare.log for this check.
+The run reporter also checked the window arm, including all 256 preparation rows, all five cursors, live bytes, alternate-key comparisons, ordinary projection counts and the clear transcript. Original split preparation logs were concatenated into prepare.log for this check.
 
-Recompute the two reports from the [wide](phase32/wide) and
-[compact](phase32/compact) timing records with
-`python3 -B scripts/epoch27/report.py docs/notes/syndropil/phase32/compact`
-or the analogous command for `wide`. The selected logs omit command
-lines, paths and unrelated counters. The parser also rejected modified
+The two reports come from the [wide](phase32/wide) and
+[compact](phase32/compact) timing records. The selected logs omit command
+lines, paths and unrelated counters. The reporter also rejected modified
 controls, a repeated cursor, wrong byte counts and a missing retirement.
