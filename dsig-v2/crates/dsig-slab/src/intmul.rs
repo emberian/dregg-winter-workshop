@@ -2708,7 +2708,7 @@ mod tests {
     fn prove_plain(layout: &Layout, co: &IntMulCo, words: &[u64]) -> Result<(IntMulProof, crate::slab::SlabOpening), String> {
         let mut rng = XofRng::from_seed([7; 32]);
         let mut t = BinTranscript::new(b"test-intmul");
-        let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Classical128, b"m", &mut t).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Everyday80, b"m", &mut t).unwrap();
         let proof = sp.run(co, &mut rng, &mut t).map_err(|e| format!("{e:?}"))?;
         let opening = sp.open(&mut t).map_err(|e| format!("{e:?}"))?;
         Ok((proof, opening))
@@ -2716,7 +2716,7 @@ mod tests {
 
     fn verify_plain(layout: &Layout, co: &IntMulCo, proof: &IntMulProof, opening: &crate::slab::SlabOpening) -> Result<(), String> {
         let mut t = BinTranscript::new(b"test-intmul");
-        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"m", &mut t).unwrap();
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"m", &mut t).unwrap();
         sv.run(co, proof, &mut t).map_err(|e| format!("{e:?}"))?;
         sv.finish(opening, &mut t).map_err(|e| format!("{e:?}"))
     }

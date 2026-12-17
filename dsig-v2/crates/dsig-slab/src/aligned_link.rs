@@ -438,7 +438,7 @@ mod tests {
     fn run(lv: usize, forge: impl Fn(&mut [u64]), check: bool) -> Result<(), String> {
         let (layout, words, co, kco) = setup(lv, forge);
         let mut t = BinTranscript::new(b"aligned");
-        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Classical128, b"", &mut t).map_err(|e| format!("{e:?}"))?;
+        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, b"", &mut t).map_err(|e| format!("{e:?}"))?;
         let mut rng = XofRng::from_seed([2; 32]);
         let kp = sp.run(&kco, &mut rng, &mut t).map_err(|e| format!("{e:?}"))?;
         // `check = false` is the mutation: the aligned link is run by neither side.
@@ -446,7 +446,7 @@ mod tests {
         let opening = sp.open(&mut t).map_err(|e| format!("{e:?}"))?;
         let proof = proof.map(|p| AlignedLinkProof::from_bytes(&p.to_bytes()).unwrap());
         let mut t = BinTranscript::new(b"aligned");
-        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Classical128, b"", &mut t).map_err(|e| format!("{e:?}"))?;
+        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Everyday80, b"", &mut t).map_err(|e| format!("{e:?}"))?;
         sv.run(&kco, &kp, &mut t).map_err(|e| format!("{e:?}"))?;
         if let Some(proof) = &proof {
             sv.run(&co, proof, &mut t).map_err(|e| format!("{e:?}"))?;

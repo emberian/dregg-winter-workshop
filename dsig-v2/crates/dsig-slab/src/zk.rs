@@ -1257,7 +1257,7 @@ mod tests {
 
         let shapes = vec![co.hidden_shape(&layout).mask_shape(), wiring.hidden_shape(&layout).mask_shape()];
 
-        // Round-trip under both `Everyday80` (Classical128, 2^19 rate-1/16) and `Standard128` (Qrom128, 2^20).
+        // Round-trip under both `Everyday80` (its own rows, 32-byte digests) and `Standard128` (Qrom128).
         for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
             let mut rng = XofRng::from_seed([0x21 ^ profile.id(); 32]);
             let mut tp = BinTranscript::new(b"uniform-rt");

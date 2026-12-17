@@ -11,7 +11,7 @@
 //! ```text
 //! ARX_FLOOR=blake3:14,sha256:13,keccak:12   primitive:log2(instances), comma separated
 //! ARX_FLOOR_MODE=transparent|hiding         SlabProver, or ZkSlabProver at Everyday80
-//! ARX_FLOOR_TARGET=classical128|conventional128   transparent mode's opening target
+//! ARX_FLOOR_TARGET=everyday80|classical128|conventional128   transparent mode's opening target (default everyday80)
 //! ARX_FLOOR_RATE=1..4                       transparent mode: code rate 2^-r instead of the plan's
 //! ARX_FLOOR_OPEN=direct|batch               transparent mode: the claims go straight to the opening
 //!                                           (SlabProver::open_direct, the default) or through the claim batch
@@ -84,7 +84,8 @@ fn config() -> Config {
         Some(other) => panic!("ARX_FLOOR_MODE={other}"),
     };
     let target = match env("ARX_FLOOR_TARGET").as_deref() {
-        None | Some("classical128") => BinTarget::Classical128,
+        None | Some("everyday80") => BinTarget::Everyday80,
+        Some("classical128") => BinTarget::Classical128,
         #[cfg(feature = "comparison-params")]
         Some("conventional128") => BinTarget::Conventional128,
         Some(other) => panic!("ARX_FLOOR_TARGET={other} (conventional128 needs the comparison-params feature)"),

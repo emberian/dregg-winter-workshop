@@ -1126,7 +1126,7 @@ mod tests {
     fn run(s: &Setup, words: &[u64]) -> (Outcome, usize) {
         let mut rng = XofRng::from_seed([3; 32]);
         let mut tp = BinTranscript::new(b"self-shout-test");
-        let mut sp = SlabProver::commit(s.layout.clone(), words.to_vec(), BinTarget::Classical128, b"st", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(s.layout.clone(), words.to_vec(), BinTarget::Everyday80, b"st", &mut tp).unwrap();
         let proof = sp.run(&s.co, &mut rng, &mut tp).unwrap();
         let opening = sp.open(&mut tp).unwrap();
 
@@ -1137,7 +1137,7 @@ mod tests {
         assert!(SelfShoutProof::from_bytes(&bytes[..bytes.len() - 1]).is_none(), "short");
 
         let mut tv = BinTranscript::new(b"self-shout-test");
-        let mut sv = SlabVerifier::new(s.layout.clone(), &opening.commitment, BinTarget::Classical128, b"st", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(s.layout.clone(), &opening.commitment, BinTarget::Everyday80, b"st", &mut tv).unwrap();
         let outcome = sv.run(&s.co, &decoded, &mut tv).and_then(|()| sv.finish(&opening, &mut tv).map_err(SlabError::from));
         (outcome, bytes.len())
     }
