@@ -420,3 +420,55 @@ fn run_receipts(weights: &OpenModel, key: &ReceiptPqKey, order: &OpenRunOrder) -
     .unwrap()
     .1
 }
+
+/// An agent whose constitution pins the Lean-emitted integer model takes a step on a proof: the
+/// keeper proves the thought, the host holds the model file and checks one certificate, and no
+/// worker or bond appears anywhere in the step.
+#[test]
+fn a_thought_is_kept_on_its_proof_with_no_worker() {
+    use panzk_zkvm::commons_mind::proved_pin;
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../dsig-v2/crates/dsig-hypergraph/descriptors/clear_infer_nano.dsig.cbor"
+    );
+    let model = clear_infer::Model::load_pinned(
+        &std::fs::read(path).unwrap(),
+        clear_infer::CLEAR_INFER_NANO_PIN,
+    )
+    .unwrap();
+    // The spec of `genesis` with the integer model's pin: two prompt tokens, three of thought.
+    let weights = OpenModel::new(synth_bonsai_model(false, &mut 0x57A9_1ED1)).unwrap();
+    let mut agent = genesis(&weights, &[7], &[]);
+    agent.spec.open_weights = proved_pin(&model, 65_536, 3, 6);
+    agent.state = CommonsMindState::new(&agent.spec, agent.tree.root(), 0, agent.vault.free_balance, 0);
+    let mail = vec![vec![9u32]];
+    let inbox = anchor(&mail, 10, 0x88);
+    let step = agent
+        .keeper_step_proved(&model, KEEPER, &inbox, &mail, WakeupKind::SelfScheduledWakeup, 2, 3)
+        .unwrap();
+    let CognitionEvidence::OpenWeightsProved { thought, certificate, .. } = &step.cognition else {
+        unreachable!()
+    };
+    let (thought, certificate_len) = (thought.clone(), certificate.len());
+    assert_eq!(thought.len(), 3);
+    let host = ProvedHost { model: &model };
+
+    // A step that lists another thought with the same certificate is refused and changes nothing.
+    let mut other = step.clone();
+    if let CognitionEvidence::OpenWeightsProved { thought, .. } = &mut other.cognition {
+        thought[2] = (thought[2] + 1) % 16;
+    }
+    let before = (agent.cortex.clone(), agent.vault.free_balance, *agent.state.current_tree_root());
+    assert!(agent.apply(&host, inbox, &other).is_err());
+    assert_eq!((agent.cortex.clone(), agent.vault.free_balance, *agent.state.current_tree_root()), before);
+    // A host that reads signed replay has nothing to read in a proved step.
+    let workers = BTreeMap::new();
+    let replay_host = OpenHost { workers: &workers, weights: Some(&weights) };
+    assert!(agent.apply(&replay_host, inbox, &step).is_err());
+
+    let accepted = agent.apply(&host, inbox, &step).unwrap();
+    assert_eq!(agent.cortex, thought);
+    assert!(accepted.channel.is_none());
+    assert_eq!(accepted.keeper_fee, 2);
+    eprintln!("proved thought {thought:?}: certificate {certificate_len} B");
+}

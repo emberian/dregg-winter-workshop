@@ -19,7 +19,15 @@
 //! because a receipt that differs from its recomputation was signed by the
 //! worker. Taking that receipt to the bond court is not built here.
 //!
-//! Where the thought comes from is a [`Thinker`]: a worker in process
+//! A thought can instead be proved. [`OpenAgent::keeper_step_proved`] runs
+//! the constitution's integer model (`dsig_hypergraph::clear_infer`) on the
+//! same prompt under the beacon seed's draws and attaches one certificate
+//! that the model samples exactly that thought. A host holding the model
+//! file ([`ProvedHost`]) accepts the step on the certificate: no worker, no
+//! bond, no recomputation. Signed replay stays the fast path and is not a
+//! proof.
+//!
+//! Where a signed thought comes from is a [`Thinker`]: a worker in process
 //! ([`OpenWorker`]), or the market ([`BoughtThought`]). To buy, the agent
 //! places [`OpenAgent::open_run`] as an ordinary market order (signed offer,
 //! registry, the operator's route) under its spending grant from its buyer;
@@ -49,7 +57,8 @@ use dreggference_wire::{
 use panzk_zkvm::{
     bushel_host::{Digest50, PrincipalId},
     commons_mind::{
-        cortex_digest, decide_open_worker, next_cortex, CanaryRefutation, CognitionEvidence,
+        clear_infer, cortex_digest, decide_open_worker, next_cortex, prove_thought,
+        CanaryRefutation, CognitionEvidence,
         CommonsMindCognitionVerifier, CommonsMindError, CommonsMindSpec, CommonsMindState,
         CommonsMindTreasuryAdapter, DeprecationClaim, HostInboxAnchor, KeeperStepBundle,
         KeeperStepCheck, OpenPrompt, OpenReceiptFacts, OpenWeightsPin, SealedBeaconWitness,
@@ -346,6 +355,8 @@ pub struct Accepted {
     pub keeper_fee: u64,
 }
 
+pub use panzk_zkvm::commons_mind::ProvedHost;
+
 /// What a keeper buys for one episode: the canonical prompt digest, the beacon seed and the
 /// prompt every step of the thought is drawn from.
 pub struct Episode {
@@ -412,14 +423,90 @@ impl OpenAgent {
         thought_tokens: usize,
         pay_channel_terms: Option<ChannelTerms>,
     ) -> Result<KeeperStepBundle, String> {
-        let spec = &self.spec;
-        let beacon = inbox.beacon.ok_or("open-weights step needs a beacon")?;
-        let pre_root = *self.state.current_tree_root();
-        let cortex_pre = cortex_digest(&self.cortex);
-        let episode_seq = self.state.episode_seq();
         let Episode { canonical, seed, prompt } = self.episode(inbox, mail)?;
-        let (thought, receipts) = worker.think(spec, &canonical, &seed, &prompt, thought_tokens)?;
-        let after = next_cortex(&self.cortex, &thought, spec.open_weights.cortex_window);
+        let (thought, receipts) = worker.think(&self.spec, &canonical, &seed, &prompt, thought_tokens)?;
+        let sealed_beacon = self.sealed_beacon(inbox, seed)?;
+        self.step_to(
+            keeper,
+            inbox,
+            wakeup,
+            proposed_spend,
+            pay_channel_terms,
+            &thought.clone(),
+            CognitionEvidence::DreggWorkerScanSlash {
+                worker_bond_id,
+                prompt_digest: canonical,
+                sealed_beacon,
+                prompt,
+                thought,
+                receipts,
+            },
+        )
+    }
+
+    /// A keeper's step whose thought is proved instead of signed: the keeper runs `model`, the
+    /// integer model the constitution pins, on the episode's prompt under the beacon seed's
+    /// draws, and the step carries one certificate that the model samples exactly that thought.
+    /// The step names no worker; a [`ProvedHost`] accepts it on the certificate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn keeper_step_proved(
+        &self,
+        model: &clear_infer::Model,
+        keeper: PrincipalId,
+        inbox: &HostInboxAnchor,
+        mail: &[Vec<u32>],
+        wakeup: WakeupKind,
+        proposed_spend: u64,
+        thought_tokens: u32,
+    ) -> Result<KeeperStepBundle, String> {
+        let Episode { canonical, seed, prompt } = self.episode(inbox, mail)?;
+        let (thought, certificate) =
+            prove_thought(&self.spec, model, &seed, &prompt, thought_tokens).map_err(|e| e.to_string())?;
+        let sealed_beacon = self.sealed_beacon(inbox, seed)?;
+        self.step_to(
+            keeper,
+            inbox,
+            wakeup,
+            proposed_spend,
+            None,
+            &thought.clone(),
+            CognitionEvidence::OpenWeightsProved {
+                prompt_digest: canonical,
+                sealed_beacon,
+                prompt,
+                thought,
+                certificate,
+            },
+        )
+    }
+
+    fn sealed_beacon(&self, inbox: &HostInboxAnchor, seed: Digest50) -> Result<SealedBeaconWitness, String> {
+        let beacon = inbox.beacon.ok_or("open-weights step needs a beacon")?;
+        Ok(SealedBeaconWitness {
+            sealed_inbox_root: inbox.sealed_inbox_root,
+            seal_slot: inbox.seal_slot,
+            beacon_slot: beacon.slot,
+            state_root: *self.state.current_tree_root(),
+            beacon: beacon.value,
+            derived_seed: seed,
+        })
+    }
+
+    /// The step that appends `thought` to the cortex on the floor page, with `cognition` as its
+    /// evidence.
+    #[allow(clippy::too_many_arguments)]
+    fn step_to(
+        &self,
+        keeper: PrincipalId,
+        inbox: &HostInboxAnchor,
+        wakeup: WakeupKind,
+        proposed_spend: u64,
+        pay_channel_terms: Option<ChannelTerms>,
+        thought: &[u32],
+        cognition: CognitionEvidence,
+    ) -> Result<KeeperStepBundle, String> {
+        let spec = &self.spec;
+        let after = next_cortex(&self.cortex, thought, spec.open_weights.cortex_window);
         let post = self
             .tree
             .set_at(
@@ -433,27 +520,13 @@ impl OpenAgent {
         Ok(KeeperStepBundle {
             keeper,
             epoch: self.state.current_epoch(),
-            episode_seq,
+            episode_seq: self.state.episode_seq(),
             wakeup,
-            pre_tree_root: pre_root,
+            pre_tree_root: *self.state.current_tree_root(),
             post_tree_root: post.root(),
-            cortex_pre_root: cortex_pre,
+            cortex_pre_root: cortex_digest(&self.cortex),
             sealed_inbox_root: inbox.sealed_inbox_root,
-            cognition: CognitionEvidence::DreggWorkerScanSlash {
-                worker_bond_id,
-                prompt_digest: canonical,
-                sealed_beacon: SealedBeaconWitness {
-                    sealed_inbox_root: inbox.sealed_inbox_root,
-                    seal_slot: inbox.seal_slot,
-                    beacon_slot: beacon.slot,
-                    state_root: pre_root,
-                    beacon: beacon.value,
-                    derived_seed: seed,
-                },
-                prompt,
-                thought,
-                receipts,
-            },
+            cognition,
             proposed_spend,
             blind_frame,
             pay_channel_terms,
@@ -466,11 +539,13 @@ impl OpenAgent {
     /// the cortex and the vault together. A refused step changes nothing.
     pub fn apply(
         &mut self,
-        host: &OpenHost<'_>,
+        host: &dyn CommonsMindCognitionVerifier,
         inbox: HostInboxAnchor,
         bundle: &KeeperStepBundle,
     ) -> Result<Accepted, CommonsMindError> {
-        let CognitionEvidence::DreggWorkerScanSlash { thought, .. } = &bundle.cognition else {
+        let (CognitionEvidence::DreggWorkerScanSlash { thought, .. }
+        | CognitionEvidence::OpenWeightsProved { thought, .. }) = &bundle.cognition
+        else {
             return Err(rejected("this host reads open-weights evidence only"));
         };
         let spec = &self.spec;
