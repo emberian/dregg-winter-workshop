@@ -2,18 +2,11 @@
 
 15 December 2026. In a public HOL example, choosing the slower-to-produce recipe in advance paid for itself after **77 readers**. Paying for the entire four-candidate search took **4,995 readers** against the same baseline. Those are modeled crossovers at a hypothetical transfer charge of 80 ns per byte. The second search favored the same recipe even at one reader. **Price a recipe, a search and an already available receipt separately.**
 
-The [planner](receipt-pricing.py) replays the two measured [delivery searches](proof-delivery.md). Run from the workshop root with Python 3. No network, model, build or transaction needed.
-
-```sh
-python3 docs/notes/receipt-pricing.py --test
-python3 docs/notes/receipt-pricing.py --sweep
-python3 docs/notes/receipt-pricing.py --mode produce --readers 77 --ns-per-byte 80
-python3 docs/notes/receipt-pricing.py --mode checkout --route coded --ns-per-byte 80 --cache group --run 2
-```
+The model below replays the two measured [delivery searches](proof-delivery.md).
 
 ## One fixed request
 
-The requester wants a closed proof of the existence of a prime at least 2026, under the pinned [HOL library](../../panzk/crates/panzk-zkvm/examples/math_support/prime.rs). The [theorem ID](../../panzk/crates/panzk-zkvm/examples/repository/identity.rs) binds domain, verifier book, library and goal. The verifier permits two public Everyday80 envelopes, called `standard` and `small`. Both use the same profile. The shape called standard does **not** mean Standard128. The planner prints the measured theorem and permit IDs. Restrict the options with `--shape small` or `--shape standard`. An unrecognized theorem, unavailable digest or empty permitted set fails. The planner never admits a certificate. That requires [independent verification](math-certificates.md).
+The requester wants a closed proof of the existence of a prime at least 2026, under the pinned [HOL library](../../panzk/crates/panzk-zkvm/examples/math_support/prime.rs). The [theorem ID](../../panzk/crates/panzk-zkvm/examples/repository/identity.rs) binds domain, verifier book, library and goal. The verifier permits two public Everyday80 envelopes, called `standard` and `small`. Both use the same profile. The shape called standard does **not** mean Standard128. Pricing never admits a certificate. That requires [independent verification](math-certificates.md).
 
 | Mode | Cost charged once | Available choices |
 |---|---|---|
@@ -23,7 +16,7 @@ The requester wants a closed proof of the existence of a prime at least 2026, un
 | `posted` | None | What if all those candidates are already on the board? |
 | `checkout` | None | Two observed saved receipts, assuming both still reachable |
 
-Only each winner was saved. Use `--receipt SHA256` for an obligation to recover one exact realization in a delivery mode. An equivalent theorem proof cannot satisfy that obligation. Neither a theorem ID nor a ticket guarantees access. For a locally retained object, keep the receipt or validated coded group keyed by its full digest and manifest. In the planner `--cache receipt` or `--cache group` applies only to the selected run's saved artifact. No other proof receives the discount.
+Only each winner was saved. An obligation can name one exact realization in a delivery mode. An equivalent theorem proof cannot satisfy that obligation. Neither a theorem ID nor a ticket guarantees access. For a locally retained object, keep the receipt or validated coded group keyed by its full digest and manifest. A cache discount applies only to the selected run's saved artifact. No other proof receives it.
 
 ## Two searches on the same goal
 
@@ -52,7 +45,7 @@ At 80 ns/B, choosing trans/small over eq_mp/small saves 6,208 posting bytes once
 
 Both saved receipts use trans/small. At 80 ns/B and one check, the second receipt wins whole delivery by 0.109 ms because it is shorter. A second local check favors the first by 0.049 ms total. On coded pickup the first wins by 0.157 ms because their groups cost the same to retrieve. These differences are small enough for timing noise to change the order.
 
-Now assume the recipient retained one authenticated group of the second receipt. It saves 524,634 bytes, or 41.97 ms in this model. That second receipt wins coded checkout by 41.81 ms at one check. With a complete retained receipt, it needs no pickup. An independently trusted, already verified result may eliminate the need for any work at all if local policy allows reuse. The planner prices a request for **at least one new verification**. It assumes the public verifier and expected theorem are loaded. For the more general case of assembling several conclusions, charge only the [missing dependencies](math-sharing.md).
+Now assume the recipient retained one authenticated group of the second receipt. It saves 524,634 bytes, or 41.97 ms in this model. That second receipt wins coded checkout by 41.81 ms at one check. With a complete retained receipt, it needs no pickup. An independently trusted, already verified result may eliminate the need for any work at all if local policy allows reuse. The model prices a request for **at least one new verification**. It assumes the public verifier and expected theorem are loaded. For the more general case of assembling several conclusions, charge only the [missing dependencies](math-sharing.md).
 
 ## Where matching classes erase a preference
 

@@ -58,7 +58,6 @@ DSIG_THREADS=2 cargo build --offline --locked --profile test -j2 -p dreggference
 python3 scripts/check-service-recovery.py
 python3 scripts/check-service-recovery.py --tier Standard128
 python3 scripts/test_service_recovery.py
-python3 docs/notes/market-interruption-costs.py
 ```
 
 The [settlement sensitivity study](market-interruption-costs.md) prices a different service. In the archived width-16 rate-8 transfer case, three successful shared completions cover the shared certificate. One stale attempt raises the threshold to four. Even one direct fallback erases the margin under the 8M average target. These are conditional costs based on archived measurements. They do not establish a live fallback probability.

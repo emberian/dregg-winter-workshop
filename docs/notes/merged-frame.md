@@ -41,8 +41,6 @@ together. This is a worst case over possible draw lists. It makes no
 claim that a specific Fiat–Shamir transcript realizes that list.
 
 The byte model takes the fixed parts, widths and one elided extension
-symbol per base result from the profile. Run
-`python3 docs/notes/merged-frame-budget.py` to check the pinned capture
-and fixed remainder. The Lean proof covers opening counts and budget
+symbol per base result from the profile. The Lean proof covers opening counts and budget
 arithmetic. Rust serialization, hash security, and frame selection by
 the receiver remain separate. Canopy-path openings use a different rule.

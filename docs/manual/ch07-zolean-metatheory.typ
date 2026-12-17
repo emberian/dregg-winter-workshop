@@ -450,7 +450,7 @@ For $R$ readers each checking $K$ times, let $A$ include one production or the w
 $ A + R (K V + t B + D). $
 For a posted receipt, production and publication are sunk costs. A retained authenticated group can reduce $B$ for one realization only.
 
-In a separate `Everyday80` search for $P(2026)$, small transitivity cost 51.26 ms more to produce than small equality transport and saved 0.1605 ms per check. At a hypothetical 80 ns per byte with whole-object slots sized to each proof, choosing transitivity in advance broke even at 77 readers. Paying for all four trials took 4,995 readers against the same baseline. A second run favored transitivity at one reader. `python3 docs/notes/receipt-pricing.py --sweep` reproduces the model. Public shapes, timing, repeated commitments and selection across trials can disclose information. Hiding of an individual witness supplies no joint privacy argument for the search.
+In a separate `Everyday80` search for $P(2026)$, small transitivity cost 51.26 ms more to produce than small equality transport and saved 0.1605 ms per check. At a hypothetical 80 ns per byte with whole-object slots sized to each proof, choosing transitivity in advance broke even at 77 readers. Paying for all four trials took 4,995 readers against the same baseline. A second run favored transitivity at one reader. Public shapes, timing, repeated commitments and selection across trials can disclose information. Hiding of an individual witness supplies no joint privacy argument for the search.
 
 === Paying for a theorem and recovering its bytes
 

@@ -131,10 +131,9 @@ do not promise monotone addresses. Do not assume a single forward pass.
 
 ### The frame ceiling
 
-Run `python3 docs/notes/merged-frame-budget.py` at the root. The
-[diagnostic](merged-frame-budget.py) pins and parses the archived frame.
-It does not verify a proof. The native verifier separately accepted that
-capture. For a binary tree of height h and **exactly** q distinct leaves,
+The archived frame is
+[payment-32.ssp1](../../dreggference/web/src/flows/payment-32.ssp1). The
+native verifier accepted that capture. For a binary tree of height h and **exactly** q distinct leaves,
 let k = ceil(log₂ q). The sharp maximum sibling count is
 
     (2^k − q) + q(h − k).

@@ -52,7 +52,7 @@ The harness assumes honest client encoding, valid escrow, passive roles, authent
 
 [A synthetic experiment](epoch-privacy.py) has eight persistent trader directions and overlapping known windows. An observer collecting LP settlement changes uniquely identifies 8 of 256 possible vectors from two daily payouts, or 176 of 256 from four half-day payouts. This is a counterexample to inferring anonymity from headcount. Timing resolution, public prices, predictable amounts, side information and repeated eligibility all matter. The experiment models linked exact net reports. A public price is a different signal. Neither experiment measures real-world anonymity.
 
-[An independent recovery model](epoch-recovery.py) tested 21,600 redemption orders on each branch across 900 books. It publishes a full vector of salted commitments on mandatory terminal close, allowing a wallet to recover by enumerating bounded possible outcomes. Publishing the same data for a continuing LP would expose its running balance to that LP. The model runs in clear and uses different execution semantics. It is not integrated into the MPC.
+An independent recovery model tested 21,600 redemption orders on each branch across 900 books. It publishes a full vector of salted commitments on mandatory terminal close, allowing a wallet to recover by enumerating bounded possible outcomes. Publishing the same data for a continuing LP would expose its running balance to that LP. The model runs in clear and uses different execution semantics. It is not integrated into the MPC.
 
 ## Reproduce
 
@@ -64,4 +64,3 @@ From the repository root with Lean 4.37.0-rc2 and Python with NumPy and HPKE sup
     python3 -B docs/notes/epoch-mpc/check_positions.py
     python3 -B docs/notes/epoch-mpc/fork.py
     python3 -B docs/notes/epoch-privacy.py
-    python3 -B docs/notes/epoch-recovery.py

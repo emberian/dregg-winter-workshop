@@ -2,7 +2,7 @@
 
 **A relay can recover the cost of shared work long before it can deliver the advertised average.** In the width-16 [DirectP3Lab run](p3-joint.md), three completed rows would have covered the certificate at the observed prices. All sixteen were needed to average at most 8M gas for the phase. One wallet paying directly instead would erase the headroom. These are two decisions a scheduler needs to make separately.
 
-The [offline calculator](market-interruption-costs.py) checks the receipt arithmetic, then models interruptions. The funded worker example and the registered-model restart below answer different questions in quote units and elapsed seconds. There is no conversion between their evidence, money or proof profiles.
+The tables below check the receipt arithmetic, then model interruptions. The funded worker example and the registered-model restart below answer different questions in quote units and elapsed seconds. There is no conversion between their evidence, money or proof profiles.
 
 ## Before paying for a certificate
 
@@ -51,15 +51,3 @@ Of 140 recovered quote units, 120 stay outside the two leases. Stopping at the i
 The separate [registered 2B run](controller-restart.md#registered-2b-result) on hbox spent 549.41 seconds through the first resolved callback. After interruption the worker retained a 26,050,627-byte response. Its buyer retained a 1,740-byte controller and client checkpoint in addition to the other recovery material. Rechecking and delivering one payment took 38.71 seconds. Reopening after acceptance and reconciling the lost acknowledgement took another 3.43 seconds with zero additional ticks.
 
 At the first cut, 42.14 seconds remained in this particular two-interruption trace. At the second, only 3.43 remained. Record which cut occurred before estimating a retry. Repeating the whole first phase would repeat startup and verification as well as proving. There is no measured fresh failover time for a second registered worker. This pre-review run used fixture slots and gives no live deadline guarantee.
-
-## Reproduce offline
-
-From the checkout, run `python3 -B docs/notes/market-interruption-costs.py`. It checks the paired archive, the two tables here, the threshold boundaries and mutation controls. Vary `--chance 1/4 --delay-price 200000` to price a different waiting scenario.
-
-On hbox the local wave retained three extra logs. From that wave directory run
-
-```sh
-python3 -B docs/notes/market-interruption-costs.py --archive disruption/base/docs/notes/p3-joint.json --hbox .
-```
-
-The optional checks compare the service sizes and cold intervals against the source logs. They require `next/converged-Everyday80.log`, `next/converged-Standard128.log` and `cold/2b.log`. The calculator pins their hashes and the paired receipt archive. A different run requires reviewing the correspondence of the rows and refreshing the recorded sample. No chain client or prover is launched.

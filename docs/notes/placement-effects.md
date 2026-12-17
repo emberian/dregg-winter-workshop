@@ -6,15 +6,12 @@ a different slot of the same vault. Its storage branch points directly
 to a missing leaf whose bytes the reader can reconstruct from the
 publication. The reader still checks the storage proof.
 
-Run the [experiment](placement-effects.py) from the workshop root with
-uv, Anvil, cast and the Lean vault artifacts. Optionally append the
-`base.txt` emitted by [the lifter](../../dreggference/research/evm-read/Emit.lean).
-The default is the observed mapping base 100. The Osaka experiment
-creates and stops a private node. A separate Rust test reads a frozen
-Agave bank offline.
+The Osaka experiment ran against a private Anvil node with the Lean vault
+artifacts and the observed mapping base 100 from
+[the lifter](../../dreggference/research/evm-read/Emit.lean). A Rust test
+reads a frozen Agave bank offline.
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 uv run --python 3.13 docs/notes/placement-effects.py
 swarm-build cargo test --manifest-path consensus/Cargo.toml --locked -j2 --lib delta::tests::placement_effects -- --nocapture
 ```
 
@@ -36,8 +33,8 @@ The 1,619-byte direct route wins for freshness alone. When the fill is
 independently required, sending it once suffices. The observed minima
 are exact within the supplied raw-node dictionary and fixed reconstruction
 rule. Each deterministic trie lookup reads nodes by hash. Removing nodes
-cannot enable it. The script removes redundant nodes, reruns the checks,
-then drops each survivor individually with all other nodes restored.
+cannot enable it. The experiment removed redundant nodes, reran the checks,
+then dropped each survivor individually with all other nodes restored.
 Prices omit framing, the pinned runtime, query inputs, CPU and consensus.
 No exchange rate between work and bytes is assumed.
 
