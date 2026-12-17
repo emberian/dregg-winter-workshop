@@ -29,15 +29,16 @@
 //! request || verdict)` and the lab's ML-DSA-44 signature on it under context
 //! [`TURN_CONTEXT`], so a receipt names the turn before it and a reader holding the receipt
 //! key checks each one. In a grant, `root` and `holder` are cast handles (`1`..`4`, exact in
-//! JSON); the record the verifier reads (`record_hex`, `AMGRANT1`) carries the 64-bit
-//! principal ids and the keys that signed each link.
+//! JSON); the record the verifier reads (`record_hex`, `AMGRANT2`) carries the 64-bit
+//! principal ids and the keys that signed each link. A tool is the object named by its compact
+//! index (`ObjectName::index`) in the bench's bushel.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use dregg_authmesh::{
     digest50, words_bytes, AuthFailure, AuthGrant, CallAuthority, CallEvidence, ConsumedDischarges, Digest50,
-    GrantRecord, GrantScope, HostId, Meter, NoTranscript, Presentation, PrincipalGenesis, PrincipalId, Target,
+    GrantRecord, GrantScope, HostId, Meter, NoTranscript, ObjectName, Presentation, PrincipalGenesis, PrincipalId, Target,
     Verifier, MLDSA44_AUTH_CONTEXT,
 };
 use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
@@ -47,7 +48,7 @@ use super::{bad_request, bool_field, hex, str_field};
 use crate::receipt_pq::ReceiptPqKey;
 
 /// The deployment the bench's signatures are bound to.
-const HOST_ID: HostId = *b"dregg-lab-grants-bench-host-v2..";
+pub(super) const HOST_ID: HostId = *b"dregg-lab-grants-bench-host-v2..";
 /// The context of the lab's signature on a turn receipt.
 pub const TURN_CONTEXT: &[u8] = b"dregg.lab.grants.turn.v1";
 /// The cast: the handle a request names a principal by, and its name.
@@ -72,7 +73,7 @@ struct Member {
     key: ReceiptPqKey,
 }
 
-struct Bench {
+pub(super) struct Bench {
     cast: Vec<Member>,
     receipts: ReceiptPqKey,
     era: u64,
@@ -141,7 +142,41 @@ impl Bench {
     }
 }
 
-fn bench() -> MutexGuard<'static, Bench> {
+/// What `toolcalls` reads of the bench: a cast member's key, the agent's tag, the era, a
+/// presented chain, and the JSON of a grant and of a principal.
+impl Bench {
+    pub(super) fn member_key(&self, handle: u64) -> Option<&[u8; MLDSA44_PK_LEN]> {
+        self.member(handle).map(|m| m.key.pk())
+    }
+
+    /// The tag of cast member `handle` on `message`, under the deployment's authentication
+    /// context.
+    pub(super) fn sign_as(&self, handle: u64, message: &Digest50) -> Vec<u8> {
+        self.member(handle).map(|m| self.sign(m.id, message)).unwrap_or_default()
+    }
+
+    pub(super) fn era(&self) -> u64 {
+        self.era
+    }
+
+    pub(super) fn principal_of(&self, v: &Value, key: &str) -> Result<PrincipalId, String> {
+        principal(self, v, key)
+    }
+
+    pub(super) fn record_of(&self, root: PrincipalId, v: &Value) -> Result<GrantRecord, String> {
+        record(self, root, v)
+    }
+
+    pub(super) fn grant_json(&self, g: &AuthGrant) -> Value {
+        grant_json(self, g)
+    }
+
+    pub(super) fn handle_json(&self, id: PrincipalId) -> Value {
+        self.handle_of(id)
+    }
+}
+
+pub(super) fn bench() -> MutexGuard<'static, Bench> {
     static BENCH: OnceLock<Mutex<Bench>> = OnceLock::new();
     BENCH.get_or_init(|| Mutex::new(Bench::new())).lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -155,21 +190,44 @@ fn principal(b: &Bench, v: &Value, key: &str) -> Result<PrincipalId, String> {
     b.member(handle).map(|m| m.id).ok_or_else(|| format!("{key:?} is not a principal of the cast"))
 }
 
+/// A bushel word: an integer exact in JSON, or any 64-bit word as a decimal string (a tool's
+/// host is a full word).
+fn bushel_word(v: &Value) -> Result<u64, String> {
+    match v.get("bushel") {
+        Some(Value::String(d)) => d.parse().map_err(|_| "\"bushel\" as a string is a decimal 64-bit word".into()),
+        _ => word(v, "bushel"),
+    }
+}
+
 fn scope(v: &Value) -> Result<GrantScope, String> {
     let s = v.get("scope").ok_or("missing \"scope\"")?;
     match str_field(s, "kind") {
         Some("any") => Ok(GrantScope::Any),
-        Some("bushel") => Ok(GrantScope::Bushel(word(s, "bushel")?)),
-        Some("object") => Ok(GrantScope::Object(word(s, "bushel")?, word(s, "instance")?)),
+        Some("bushel") => Ok(GrantScope::Bushel(bushel_word(s)?)),
+        Some("object") => {
+            let name = match str_field(s, "instance_hex") {
+                Some(h) => unhex(h).and_then(|b| ObjectName::from_bytes(&b)).ok_or("\"instance_hex\" is a name of at most 50 bytes in hex")?,
+                None => ObjectName::index(word(s, "instance")?),
+            };
+            Ok(GrantScope::Object(bushel_word(s)?, name))
+        }
         _ => Err("scope.kind must be any | bushel | object".into()),
     }
+}
+
+/// A bushel word as JSON: a number when it is exact in JSON, else its decimal string.
+fn bushel_json(b: u64) -> Value {
+    if b <= MAX_WORD { json!(b) } else { json!(b.to_string()) }
 }
 
 fn scope_json(scope: &GrantScope) -> Value {
     match *scope {
         GrantScope::Any => json!({"kind": "any"}),
-        GrantScope::Bushel(b) => json!({"kind": "bushel", "bushel": b}),
-        GrantScope::Object(b, i) => json!({"kind": "object", "bushel": b, "instance": i}),
+        GrantScope::Bushel(b) => json!({"kind": "bushel", "bushel": bushel_json(b)}),
+        GrantScope::Object(b, i) => match i.as_index() {
+            Some(n) => json!({"kind": "object", "bushel": bushel_json(b), "instance": n}),
+            None => json!({"kind": "object", "bushel": bushel_json(b), "instance_hex": hex(i.as_bytes())}),
+        },
     }
 }
 
@@ -348,7 +406,7 @@ fn call(b: &mut Bench, body: &Value) -> Result<Value, String> {
     let caller = principal(b, body, "caller")?;
     let rec = record(b, root, body)?;
     let t = body.get("target").ok_or("missing \"target\"")?;
-    let target: Target = (word(t, "bushel")?, word(t, "instance")?);
+    let target = Target::index(word(t, "bushel")?, word(t, "instance")?);
     let op = u32::try_from(word(body, "op")?).ok().filter(|bit| *bit < 64).ok_or("\"op\" is an operation bit from 0 through 63")?;
     let amount = word(body, "amount")?;
     let caller_key: [u8; MLDSA44_PK_LEN] = *b.by_id(caller).expect("caller is a cast member").key.pk();

@@ -30,6 +30,7 @@ pub mod lair;
 mod market;
 pub mod naming;
 pub mod poa;
+mod toolcalls;
 mod projection;
 mod tab;
 pub mod zolean;
@@ -73,6 +74,7 @@ pub const LAB_ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/lab/naming/directory", "the lab directory as published: roots, epoch, and each occupied slot's key"),
     ("POST", "/v1/lab/ble/demo", "DRGBLE1 depth-12 ternary Cuckoo BLE: register, encrypt, prove, decrypt, roommate isolation"),
     ("POST", "/v1/lab/grants/step", "Authmesh grants: delegate, narrow, present a chain for a call; refusals name the clause"),
+    ("POST", "/v1/lab/toolcalls/step", "Tool calls under a bench grant: keygate releases the credential into one pqtlsn-witnessed call; refusals name the clause"),
     ("POST", "/v1/lab/lair/step", "PrefixRadixUmem blind frames, Soonvar pipelining + LVar narrowing, reactive triggers, RatchetOptimize trials"),
     ("POST", "/v1/lab/poa/step", "Public Operatorless Agent (CommonsMind) state machine steps"),
     ("POST", "/v1/lab/zolean/prove", "reflective tactic runs on the SemVm prover with negative traps"),
@@ -103,6 +105,7 @@ pub fn handle_lab_request(method: &str, path: &str, raw_body: &[u8]) -> Option<(
         "/v1/lab/naming/directory" => naming::handle_directory,
         "/v1/lab/ble/demo" => ble::handle_demo,
         "/v1/lab/grants/step" => grants::handle_step,
+        "/v1/lab/toolcalls/step" => toolcalls::handle_step,
         "/v1/lab/lair/step" => lair::handle_step,
         "/v1/lab/poa/step" => poa::handle_step,
         "/v1/lab/zolean/prove" => zolean::handle_prove,
