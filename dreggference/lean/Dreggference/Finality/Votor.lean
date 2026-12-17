@@ -283,15 +283,17 @@ theorem honest_intersection (bad : Voter → Bool) (vs : List Voter) (p q : List
     · rfl)
   omega
 
-/-- Strictly less than 20% is material for the three-fifths intersection rule. -/
+/-- The strict fault bound of `honest_intersection` cannot be relaxed to
+`≤`: with bad stake exactly one fifth, two three-fifths selections can
+share only bad voters. -/
 theorem at_limit :
-    let x : Voter := ⟨1, 1, 1, 40⟩
-    let y : Voter := ⟨2, 2, 2, 40⟩
-    let z : Voter := ⟨3, 3, 3, 20⟩
-    let vs := [x,y,z]
-    threshold vs [true,false,true] 3 = true ∧
-    threshold vs [false,true,true] 3 = true ∧
-    select vs [true,false,true] = [x,z] ∧ select vs [false,true,true] = [y,z] := by decide
+    ∃ (vs : List Voter) (p q : List Bool) (bad : Voter → Bool),
+      5 * weight (vs.filter bad) = weight vs ∧
+      3 * weight vs ≤ 5 * weight (select vs p) ∧
+      3 * weight vs ≤ 5 * weight (select vs q) ∧
+      ∀ v ∈ select vs p, v ∈ select vs q → bad v = true :=
+  ⟨[⟨1, 1, 1, 40⟩, ⟨2, 2, 2, 40⟩, ⟨3, 3, 3, 20⟩], [true,false,true], [false,true,true],
+    fun v => v.key == 3, by decide⟩
 
 theorem notarized {h : Checks} {s : Schedule} {c : Certificate}
     (ok : quorum h s c = true) :
