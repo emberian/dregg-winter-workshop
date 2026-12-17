@@ -577,34 +577,27 @@ theorem toNat_eq_zero {x : Word} : x.toNat = 0 ↔ x = 0#64 := by
 
 /-! ## A stage: every state word through one select row -/
 
-/-- Word `B' + i` is `nw (reg i) i` under the mask of register `reg i`, word `B + i` otherwise. -/
-def stageRows (mask : Reg → SlabLin) (nw : Reg → Nat → SlabLin) (B B' : Nat) : List SlabAndRow :=
-  (List.range stateWords).map fun i => selRow (mask (reg i)) (nw (reg i) i) (B + i) (B' + i)
+/-- Word `B' + i` is `nw (reg i) i` under the mask `mask (reg i) i`, word `B + i` otherwise. -/
+def stageRows (mask nw : Reg → Nat → SlabLin) (B B' : Nat) : List SlabAndRow :=
+  (List.range stateWords).map fun i => selRow (mask (reg i) i) (nw (reg i) i) (B + i) (B' + i)
 
-
-/-- **A stage writes the registers its masks select.** -/
-theorem stage_sound {w : Nat → BitVec 64} {mask : Reg → SlabLin} {nw : Reg → Nat → SlabLin} {B B' : Nat}
-    (h : ∀ r ∈ stageRows mask nw B B', r.Sat w) (M : Reg → Bool)
-    (hM : ∀ r, Mask ((mask r).eval w) (M r)) :
-    decF (view w B') = decR fun r => bif M r then (fun i => (nw r i).eval w) else view w B := by
+/-- **A stage writes the words its masks select.** -/
+theorem stage_sound {w : Nat → BitVec 64} {mask nw : Reg → Nat → SlabLin} {B B' : Nat}
+    (h : ∀ r ∈ stageRows mask nw B B', r.Sat w) (M : Reg → Nat → Bool)
+    (hM : ∀ i, i < stateWords → Mask ((mask (reg i) i).eval w) (M (reg i) i)) :
+    decF (view w B') = decR fun r i => bif M r i then (nw r i).eval w else view w B i := by
   rw [← decF_updR]
   apply decF_congr
   intro i hi
-  have := selRow_sound (h _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩)) (hM (reg i))
+  have := selRow_sound (h _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩)) (hM i hi)
   simp only [view, this, updR]
-  cases M (reg i) <;> rfl
-
-/-- A stage whose masks are all off copies its input. -/
-theorem stage_off {w : Nat → BitVec 64} {mask : Reg → SlabLin} {nw : Reg → Nat → SlabLin} {B B' : Nat}
-    (h : ∀ r ∈ stageRows mask nw B B', r.Sat w) (hM : ∀ r, Mask ((mask r).eval w) false) :
-    decF (view w B') = decF (view w B) := by
-  rw [stage_sound h (fun _ => false) hM]
-  rfl
+  cases M (reg i) i <;> rfl
 
 theorem mask_zero (w : Nat → BitVec 64) : Mask (SlabLin.zero.eval w) false := rfl
 
 /-- The mask `m` on the registers `regs`, zero on the others. -/
-def regMask (regs : Reg → Bool) (m : SlabLin) (r : Reg) : SlabLin := if regs r then m else SlabLin.zero
+def regMask (regs : Reg → Bool) (m : SlabLin) (r : Reg) (_ : Nat) : SlabLin :=
+  if regs r then m else SlabLin.zero
 
 /-- **A stage gated by one mask**: off, it copies its input; on, it writes the registers `regs`. -/
 theorem stage_regs {w : Nat → BitVec 64} {regs : Reg → Bool} {m : SlabLin} {nw : Reg → Nat → SlabLin}
@@ -612,11 +605,14 @@ theorem stage_regs {w : Nat → BitVec 64} {regs : Reg → Bool} {m : SlabLin} {
     (hm : Mask (m.eval w) b) :
     decF (view w B') = bif b then decR (fun r => bif regs r then (fun i => (nw r i).eval w) else view w B)
       else decF (view w B) := by
-  rw [stage_sound h (fun r => b && regs r) (fun r => by
-    unfold regMask; cases regs r <;> simp only [Bool.and_true, Bool.and_false, ↓reduceIte, Bool.false_eq_true]
+  rw [stage_sound h (fun r _ => b && regs r) (fun i _ => by
+    unfold regMask; cases regs (reg i) <;> simp only [Bool.and_true, Bool.and_false, ↓reduceIte, Bool.false_eq_true]
     · exact mask_zero w
     · exact hm)]
-  cases b <;> simp only [Bool.false_and, Bool.true_and, Bool.cond_false, Bool.cond_true] <;> rfl
+  cases b
+  · rfl
+  · simp only [Bool.true_and, Bool.cond_true]
+    congr 1; funext r i; cases regs r <;> rfl
 
 /-! ## BLAKE3 compressions -/
 
