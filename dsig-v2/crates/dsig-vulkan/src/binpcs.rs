@@ -1433,6 +1433,7 @@ impl GpuBinProverState {
                     openings,
                     pow_nonce,
                     canopies: path_canopies,
+                    digest_width: params.digest_width(),
                 },
                 ext_pow,
                 canopies,
@@ -1495,6 +1496,7 @@ impl GpuBinProverState {
                 openings,
                 pow_nonce,
                 canopies: Vec::new(),
+                digest_width: params.digest_width(),
             },
             ext_pow,
             canopies,
@@ -1943,6 +1945,9 @@ impl GpuBinPcsAccelerator {
         bit_words: &[u64],
     ) -> Result<(BinCommitment, GpuBinProverState), Error> {
         check_sg32(&self.dev)?;
+        if params.digest_width() != dsig_binfield::merkle::DigestWidth::W48 || params.uses_keccak_merkle() {
+            return Err(Error::Unsupported("the GPU Merkle shaders hash 48-byte TurboSHAKE256 digests"));
+        }
         let Some(&fold0) = params.fold_schedule.first() else {
             return Err(Error::Shape("BinPcsParams fold_schedule is empty".into()));
         };

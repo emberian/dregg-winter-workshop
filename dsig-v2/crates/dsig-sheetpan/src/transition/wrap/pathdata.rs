@@ -1,6 +1,7 @@
 //! Witness expansion for the ThreeStage merged opening. The sort and
 //! deduplication below affect only assignment generation. Every original
 //! draw gets a separate payload and a path from the leaf to the root.
+use dsig_binfield::merkle::DigestWidth;
 use super::authenticated::PathLayout;
 use dsig_binfield::{
     BinDigest, BinExt, BinPcsParams, BinPcsProof,
@@ -238,7 +239,7 @@ fn expand(
                     (other, node.digest)
                 };
                 let index = node.index >> 1;
-                let digest = bin_hash_node(tree as u64, level as u32 + 1, index as u64, &l, &r);
+                let digest = bin_hash_node(DigestWidth::W48, tree as u64, level as u32 + 1, index as u64, &l, &r);
                 layer[write] = Node { index, digest, end };
             }
             write += 1;
@@ -344,7 +345,7 @@ fn compact_paths_restore_elided_symbols_and_repeated_draws() {
             .enumerate()
             .map(|(i, row)| {
                 let bytes: Vec<_> = row.iter().flat_map(|w| w.to_le_bytes()).collect();
-                dsig_binfield::merkle::bin_hash_leaf(stage as u64, i as u64, &bytes)
+                dsig_binfield::merkle::bin_hash_leaf(dsig_binfield::merkle::DigestWidth::W48, stage as u64, i as u64, &bytes)
             })
             .collect();
         let tree = BinMerkleTree::new(stage as u64, leaves);

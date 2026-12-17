@@ -10,7 +10,7 @@
 //! 48-byte siblings from the leaf level up. A `ZKU1` receipt is not verified here: see the module
 //! documentation of `Zku1SemVmVerifier.lean` for what the full verifier needs beyond these.
 
-use dsig_field::binmerkle::{bin_hash_leaf_words, bin_root_from_path};
+use dsig_field::binmerkle::{DigestWidth, bin_hash_leaf_words, bin_root_from_path};
 use dsig_field::keccak::Digest48;
 use dsig_field::Duplex;
 
@@ -90,7 +90,7 @@ pub fn bin_hash_leaf_wire(tree: u64, index: u64, leaf: &[u8]) -> Option<Digest48
     for (w, c) in words.iter_mut().zip(leaf.chunks_exact(8)) {
         *w = u64::from_le_bytes(c.try_into().ok()?);
     }
-    Some(bin_hash_leaf_words(tree, index, &words[..leaf.len() / 8]))
+    Some(bin_hash_leaf_words(DigestWidth::W48, tree, index, &words[..leaf.len() / 8]))
 }
 
 /// The root a one-leaf opening climbs to (`binPathRoot`): `None` for a malformed leaf or path, or
@@ -104,7 +104,7 @@ pub fn bin_path_root(tree: u64, index: u64, leaf: &[u8], path: &[u8]) -> Option<
     for (s, c) in sibs.iter_mut().zip(path.chunks_exact(48)) {
         s.copy_from_slice(c);
     }
-    bin_root_from_path(tree, index as usize, leaf_digest, &sibs[..path.len() / 48])
+    bin_root_from_path(DigestWidth::W48, tree, index as usize, leaf_digest, &sibs[..path.len() / 48])
 }
 
 /// Whether a one-leaf opening reaches `root` (`binVerifyPath`).
@@ -287,7 +287,7 @@ mod tests {
 
         let left: [u8; 48] = core::array::from_fn(|_| splitmix(&mut s) as u8);
         let right: [u8; 48] = core::array::from_fn(|_| splitmix(&mut s) as u8);
-        let node = bin_hash_node(3, 7, 21, &left, &right);
+        let node = bin_hash_node(DigestWidth::W48, 3, 7, 21, &left, &right);
         j.push(format!(
             "\"node\":{{\"tree\":3,\"level\":7,\"index\":21,\"children\":\"0x{}{}\",\"digest\":\"0x{}\"}}",
             hex(&left),

@@ -2,6 +2,7 @@
 //! canopies. Only the roots cross the commitment boundary. The two
 //! canopy reads and the fold selector share one BinExtShout argument.
 
+use dsig_binfield::merkle::DigestWidth;
 use super::*;
 use crate::bshout::{BinExtShoutSpec, BinExtShoutValRange};
 use crate::circuit_layout::SW_W_POS1;
@@ -332,7 +333,7 @@ impl WrapAuth {
                 }
                 state = hash(self.ext_blocks()[b] + q, state);
             }
-            squeeze_bin_digest(&state, &mut digests[self.ext_blocks()[4] + q - self.start]);
+            digests[self.ext_blocks()[4] + q - self.start] = squeeze_bin_digest(&state, DigestWidth::W48);
         }
         let mut addr = vec![[0u64; 5]; PATHS * n + NODES];
         let mut node = |lane: usize, tree: usize, level: usize, child: usize, left: BinDigest, right: BinDigest| {
@@ -345,9 +346,7 @@ impl WrapAuth {
             state[15] = DOMAIN_NODE as u64;
             state[16] = 1 << 63;
             addr[lane - self.paths()] = [child as u64, (child as u64) << 63, state[12], state[13], state[14]];
-            let mut d = [0; 48];
-            squeeze_bin_digest(&hash(lane, state), &mut d);
-            d
+            squeeze_bin_digest(&hash(lane, state), DigestWidth::W48)
         };
         for tree in 0..2 {
             let mut layer = BTreeMap::new();
@@ -365,7 +364,7 @@ impl WrapAuth {
                     }
                     let other = layer.get(&(idx ^ 1)).or_else(|| siblings.next()).ok_or(BinPcsError::Shape)?;
                     let (l, r) = if idx & 1 == 0 { (d, *other) } else { (*other, d) };
-                    let parent = bin_hash_node(tree as u64, level as u32 + 1, (idx >> 1) as u64, &l, &r);
+                    let parent = bin_hash_node(DigestWidth::W48, tree as u64, level as u32 + 1, (idx >> 1) as u64, &l, &r);
                     next.insert(idx >> 1, parent);
                     pairs.insert(idx >> 1, (l, r));
                 }

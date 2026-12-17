@@ -1,16 +1,28 @@
 use super::*;
 use dsig_field::keccak::{DOMAIN_NODE, keccak256};
 
-/// The addressed hash used at every level of a binary Merkle commitment.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum BinMerkleHash {
+/// Which permutation-based hash a binary Merkle commitment uses at every level.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum MerkleKind {
+    /// `TurboSHAKE256` with the `(tree, level, index)` address after the data
+    /// (`dsig_field::binmerkle`).
     #[default]
     TurboShake,
-    /// Ethereum Keccak-256 over `domain || be64(tree) || be64(level) || be64(index)
-    /// || branch || payload`. Leaves have level zero and field payloads use their
-    /// canonical little-endian encodings. Nodes concatenate the left and right digests.
-    /// The digest joins all 32 bytes from branch 0 and the first 16 bytes from branch 1.
+    /// Ethereum Keccak-256 over `domain || be64(tree) || be64(level) || be64(index) || branch ||
+    /// payload`. Leaves have level zero and field payloads use their canonical little-endian
+    /// encodings; nodes concatenate the left and right digests (`w` bytes each). A 32-byte digest
+    /// is one call (branch 0); a 40- or 48-byte digest joins the 32 bytes of branch 0 with the
+    /// first `w - 32` bytes of branch 1.
     Keccak,
+}
+
+/// A binary Merkle commitment's hash suite: the hash and the digest width (`w` bytes, held in a
+/// [`BinDigest`] whose bytes from `w` on are zero). The security tier fixes the width
+/// ([`crate::pcs::BinTarget::digest_width`]).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct BinMerkleHash {
+    pub kind: MerkleKind,
+    pub width: DigestWidth,
 }
 
 const HEADER_BYTES: usize = 26;
@@ -25,18 +37,22 @@ fn keccak_header(domain: u8, tree: u64, level: u32, index: u64) -> [u8; HEADER_B
     header
 }
 
-fn keccak_digest(input: &mut [u8]) -> BinDigest {
+fn keccak_digest(width: DigestWidth, input: &mut [u8]) -> BinDigest {
+    let w = width.bytes();
     input[BRANCH_OFFSET] = 0;
     let first = keccak256(input);
-    input[BRANCH_OFFSET] = 1;
-    let second = keccak256(input);
     let mut out = [0; BIN_DIGEST_BYTES];
     out[..32].copy_from_slice(&first);
-    out[32..].copy_from_slice(&second[..16]);
+    if w > 32 {
+        input[BRANCH_OFFSET] = 1;
+        let second = keccak256(input);
+        out[32..w].copy_from_slice(&second[..w - 32]);
+    }
     out
 }
 
 fn keccak_field_leaf<F: Field>(
+    width: DigestWidth,
     input: &mut Vec<u8>,
     tree: u64,
     index: u64,
@@ -47,28 +63,45 @@ fn keccak_field_leaf<F: Field>(
     for value in values {
         value.append_bytes(input);
     }
-    keccak_digest(input)
+    keccak_digest(width, input)
 }
 
 impl BinMerkleHash {
+    /// `TurboSHAKE256` at 48 bytes: the suite of [`BinMerkleTree::new`] and the other free
+    /// functions of [`crate::merkle`].
+    pub const TURBOSHAKE48: Self = Self::turboshake(DigestWidth::W48);
+
+    pub const fn turboshake(width: DigestWidth) -> Self {
+        Self { kind: MerkleKind::TurboShake, width }
+    }
+
+    pub const fn keccak(width: DigestWidth) -> Self {
+        Self { kind: MerkleKind::Keccak, width }
+    }
+
+    /// Bytes of a digest.
+    pub const fn digest_bytes(self) -> usize {
+        self.width.bytes()
+    }
+
     /// Hash the supplied bytes as a leaf at `(tree, 0, index)`.
     pub fn hash_leaf(self, tree: u64, index: u64, payload: &[u8]) -> BinDigest {
-        match self {
-            Self::TurboShake => bin_hash_leaf(tree, index, payload),
-            Self::Keccak => {
+        match self.kind {
+            MerkleKind::TurboShake => bin_hash_leaf(self.width, tree, index, payload),
+            MerkleKind::Keccak => {
                 let mut input = Vec::with_capacity(HEADER_BYTES + payload.len());
                 input.extend_from_slice(&keccak_header(DOMAIN_LEAF, tree, 0, index));
                 input.extend_from_slice(payload);
-                keccak_digest(&mut input)
+                keccak_digest(self.width, &mut input)
             }
         }
     }
 
     /// Hash the canonical little-endian encodings as a leaf at `(tree, 0, index)`.
     pub fn hash_field_leaf<F: Field>(self, tree: u64, index: u64, values: &[F]) -> BinDigest {
-        match self {
-            Self::TurboShake => bin_hash_field_leaf(tree, index, values),
-            Self::Keccak => keccak_field_leaf(&mut Vec::new(), tree, index, values),
+        match self.kind {
+            MerkleKind::TurboShake => bin_hash_field_leaf(self.width, tree, index, values),
+            MerkleKind::Keccak => keccak_field_leaf(self.width, &mut Vec::new(), tree, index, values),
         }
     }
 
@@ -81,10 +114,11 @@ impl BinMerkleHash {
         left: &BinDigest,
         right: &BinDigest,
     ) -> BinDigest {
-        match self {
-            Self::TurboShake => bin_hash_node(tree, level, index, left, right),
-            Self::Keccak => {
+        match self.kind {
+            MerkleKind::TurboShake => bin_hash_node(self.width, tree, level, index, left, right),
+            MerkleKind::Keccak => {
                 debug_assert!(level >= 1, "internal Merkle node level must be >= 1");
+                let w = self.width.bytes();
                 let mut input = [0; HEADER_BYTES + 2 * BIN_DIGEST_BYTES];
                 input[..HEADER_BYTES].copy_from_slice(&keccak_header(
                     DOMAIN_NODE,
@@ -92,9 +126,9 @@ impl BinMerkleHash {
                     level,
                     index,
                 ));
-                input[HEADER_BYTES..HEADER_BYTES + BIN_DIGEST_BYTES].copy_from_slice(left);
-                input[HEADER_BYTES + BIN_DIGEST_BYTES..].copy_from_slice(right);
-                keccak_digest(&mut input)
+                input[HEADER_BYTES..HEADER_BYTES + w].copy_from_slice(&left[..w]);
+                input[HEADER_BYTES + w..HEADER_BYTES + 2 * w].copy_from_slice(&right[..w]);
+                keccak_digest(self.width, &mut input[..HEADER_BYTES + 2 * w])
             }
         }
     }
@@ -107,11 +141,11 @@ impl BinMerkleHash {
         children: &[BinDigest],
         parents: &mut [BinDigest],
     ) {
-        match self {
-            Self::TurboShake => {
-                hash_addressed_nodes48_batch(tree, level, offset, children, parents)
+        match self.kind {
+            MerkleKind::TurboShake => {
+                hash_addressed_nodes_batch(self.width, tree, level, offset, children, parents)
             }
-            Self::Keccak => {
+            MerkleKind::Keccak => {
                 debug_assert_eq!(children.len(), parents.len() * 2);
                 for (i, (parent, pair)) in
                     parents.iter_mut().zip(children.chunks_exact(2)).enumerate()
@@ -130,8 +164,8 @@ impl BinMerkleHash {
         mut node: BinDigest,
         path: &[BinDigest],
     ) -> BinDigest {
-        if self == Self::TurboShake {
-            return bin_climb_path(tree, index, node, path);
+        if self.kind == MerkleKind::TurboShake {
+            return bin_climb_path(self.width, tree, index, node, path);
         }
         for (step, sibling) in path.iter().enumerate() {
             let level = (step + 1) as u32;
@@ -173,9 +207,9 @@ impl BinMerkleHash {
         width: usize,
         out: &mut [BinDigest],
     ) {
-        match self {
-            Self::TurboShake => hash_leaves_gf64_into(tree, values, width, out),
-            Self::Keccak => hash_keccak_leaves_into(tree, values, width, out),
+        match self.kind {
+            MerkleKind::TurboShake => hash_gf64_columns(self.width, tree, width, out, |col, row| values[col * width + row]),
+            MerkleKind::Keccak => hash_keccak_leaves_into(self.width, tree, values, width, out),
         }
     }
 
@@ -187,36 +221,44 @@ impl BinMerkleHash {
         width: usize,
         out: &mut [BinDigest],
     ) {
-        match self {
-            Self::TurboShake => hash_leaves_ext_into(tree, values, width, out),
-            Self::Keccak => hash_keccak_leaves_into(tree, values, width, out),
+        match self.kind {
+            MerkleKind::TurboShake => hash_ext_fibers(self.width, tree, values, width, out),
+            MerkleKind::Keccak => hash_keccak_leaves_into(self.width, tree, values, width, out),
         }
     }
 
     /// Build a tree over consecutive GF64 fibers.
     pub fn tree_of_gf64_fibers(self, tree: u64, values: &[GF2_64], width: usize) -> BinMerkleTree {
-        match self {
-            Self::TurboShake => tree_of_gf64_fibers(tree, values, width),
-            Self::Keccak => tree_of_keccak_fibers(tree, values, width),
-        }
+        self.tree_of_fibers(tree, values, width, |out| self.hash_leaves_gf64_into(tree, values, width, out))
     }
 
     /// Build a tree over consecutive BinExt fibers.
     pub fn tree_of_ext_fibers(self, tree: u64, values: &[BinExt], width: usize) -> BinMerkleTree {
-        match self {
-            Self::TurboShake => tree_of_ext_fibers(tree, values, width),
-            Self::Keccak => tree_of_keccak_fibers(tree, values, width),
-        }
+        self.tree_of_fibers(tree, values, width, |out| self.hash_leaves_ext_into(tree, values, width, out))
+    }
+
+    fn tree_of_fibers<T>(self, tree: u64, values: &[T], width: usize, leaves: impl FnOnce(&mut [BinDigest])) -> BinMerkleTree {
+        assert!(width > 0 && values.len().is_multiple_of(width));
+        let count = values.len() / width;
+        assert!(count.is_power_of_two());
+        let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * count];
+        leaves(&mut nodes[count..]);
+        dsig_field::traffic::stream(
+            core::mem::size_of_val(values) + count * self.digest_bytes(),
+            2 * count * self.digest_bytes(),
+        );
+        BinMerkleTree::from_heap_nodes_with_hash(self, tree, nodes)
     }
 }
 
-fn hash_keccak_leaves_into<F: Field>(tree: u64, values: &[F], width: usize, out: &mut [BinDigest]) {
+fn hash_keccak_leaves_into<F: Field>(digest: DigestWidth, tree: u64, values: &[F], width: usize, out: &mut [BinDigest]) {
     assert!(width > 0 && values.len() == out.len() * width);
     par::for_each_chunk_mut(out, 256, |offset, chunk| {
         let mut input = Vec::new();
-        for (i, digest) in chunk.iter_mut().enumerate() {
+        for (i, leaf) in chunk.iter_mut().enumerate() {
             let index = offset + i;
-            *digest = keccak_field_leaf(
+            *leaf = keccak_field_leaf(
+                digest,
                 &mut input,
                 tree,
                 index as u64,
@@ -224,19 +266,6 @@ fn hash_keccak_leaves_into<F: Field>(tree: u64, values: &[F], width: usize, out:
             );
         }
     });
-}
-
-fn tree_of_keccak_fibers<F: Field>(tree: u64, values: &[F], width: usize) -> BinMerkleTree {
-    assert!(width > 0 && values.len().is_multiple_of(width));
-    let count = values.len() / width;
-    assert!(count.is_power_of_two());
-    let mut nodes = vec![[0; BIN_DIGEST_BYTES]; 2 * count];
-    hash_keccak_leaves_into(tree, values, width, &mut nodes[count..]);
-    dsig_field::traffic::stream(
-        core::mem::size_of_val(values) + count * BIN_DIGEST_BYTES,
-        2 * count * BIN_DIGEST_BYTES,
-    );
-    BinMerkleTree::from_heap_nodes_with_hash(BinMerkleHash::Keccak, tree, nodes)
 }
 
 #[cfg(test)]
@@ -253,7 +282,7 @@ mod tests {
 
     #[test]
     fn ethereum_address_and_payload_encoding() {
-        let hash = BinMerkleHash::Keccak;
+        let hash = BinMerkleHash::keccak(DigestWidth::W48);
         let tree = 0x0102_0304_0506_0708;
         let index = 0xf1e2_d3c4_b5a6_9788;
         let leaf_message = [
@@ -296,9 +325,38 @@ mod tests {
         );
     }
 
+    /// A Keccak node of 32-byte digests is one `keccak256` of `header | left[..32] | right[..32]`;
+    /// at 40 bytes it adds the first 8 bytes of branch 1.
+    #[test]
+    fn keccak_node_is_one_call_at_32_bytes() {
+        let (left, right) = ([0x09u8; BIN_DIGEST_BYTES], [0x43u8; BIN_DIGEST_BYTES]);
+        let mut message = keccak_header(DOMAIN_NODE, 7, 3, 11).to_vec();
+        message.extend_from_slice(&left[..32]);
+        message.extend_from_slice(&right[..32]);
+        let mut l32 = left;
+        let mut r32 = right;
+        l32[32..].fill(0);
+        r32[32..].fill(0);
+        let mut want = [0u8; BIN_DIGEST_BYTES];
+        want[..32].copy_from_slice(&keccak256(&message));
+        assert_eq!(BinMerkleHash::keccak(DigestWidth::W32).hash_node(7, 3, 11, &l32, &r32), want);
+
+        let mut message40 = keccak_header(DOMAIN_NODE, 7, 3, 11).to_vec();
+        message40.extend_from_slice(&left[..40]);
+        message40.extend_from_slice(&right[..40]);
+        let mut want40 = [0u8; BIN_DIGEST_BYTES];
+        want40[..32].copy_from_slice(&keccak256(&message40));
+        message40[25] = 1;
+        want40[32..40].copy_from_slice(&keccak256(&message40)[..8]);
+        let (mut l40, mut r40) = (left, right);
+        l40[40..].fill(0);
+        r40[40..].fill(0);
+        assert_eq!(BinMerkleHash::keccak(DigestWidth::W40).hash_node(7, 3, 11, &l40, &r40), want40);
+    }
+
     #[test]
     fn ethereum_tree_opens_at_all_canopy_depths() {
-        let hash = BinMerkleHash::Keccak;
+        let hash = BinMerkleHash::keccak(DigestWidth::W48);
         let tree_id = 82;
         let height = 11;
         let count = 1 << height;
@@ -324,7 +382,7 @@ mod tests {
             Some(tree.root())
         );
         assert_ne!(
-            bin_root_from_opening(tree_id, height, &leaves, &siblings),
+            BinMerkleHash::TURBOSHAKE48.root_from_opening(tree_id, height, &leaves, &siblings),
             Some(tree.root())
         );
         assert_eq!(

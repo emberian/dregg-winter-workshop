@@ -28,7 +28,7 @@ use dsig_binfield::pcs::{
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery};
 use dsig_binfield::zk_sumcheck::Char2Mask;
-use dsig_binfield::{BIN_DIGEST_BYTES, BinExt, BinTarget, BinTranscript, BinZkProfile, GF2_64};
+use dsig_binfield::{BinExt, BinTarget, BinTranscript, BinZkProfile, GF2_64};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
@@ -126,7 +126,7 @@ impl ZkUniformOpening {
     pub fn byte_len(&self) -> usize {
         COUNT_BYTES
             + COUNT_BYTES
-            + BIN_DIGEST_BYTES
+            + self.pcs.digest_width.bytes()
             + COUNT_BYTES
             + self.batch.byte_len()
             + self.pcs.to_bytes().len()
@@ -136,11 +136,11 @@ impl ZkUniformOpening {
     pub fn to_bytes(&self) -> Vec<u8> {
         let pcs_bytes = self.pcs.to_bytes();
         let mut w = Writer::with_capacity(
-            COUNT_BYTES + COUNT_BYTES + BIN_DIGEST_BYTES + COUNT_BYTES + self.batch.byte_len() + pcs_bytes.len(),
+            COUNT_BYTES + COUNT_BYTES + self.pcs.digest_width.bytes() + COUNT_BYTES + self.batch.byte_len() + pcs_bytes.len(),
         );
         w.tag(Self::WIRE_TAG);
         w.flag(self.profile.id());
-        w.digest(&self.commitment.root);
+        w.digest_at(self.pcs.digest_width, &self.commitment.root);
         w.count(self.batch.rounds.len());
         self.batch.write_to(&mut w);
         w.part(&pcs_bytes);
@@ -153,13 +153,14 @@ impl ZkUniformOpening {
         let mut r = Reader::new(bytes);
         r.tag(Self::WIRE_TAG)?;
         let profile = BinZkProfile::from_id(r.flag()?)?;
-        let commitment = BinCommitment { root: r.digest()? };
+        let width = uniform_target(profile).digest_width();
+        let commitment = BinCommitment { root: r.digest_at(width)? };
         let rounds = r.count()?;
         if !(1..=40).contains(&rounds) {
             return None;
         }
         let batch = ClaimBatchProof::read_from(&mut r, rounds)?;
-        let pcs = BinPcsProof::from_bytes(r.rest())?;
+        let pcs = BinPcsProof::from_bytes(r.rest(), width)?;
         Some(Self { profile, commitment, batch, pcs })
     }
 }
@@ -1369,7 +1370,7 @@ mod tests {
         let first = |backend: UniformBackend, params, profile, byte| {
             let mut t = BinTranscript::new(b"same outer protocol");
             let (plan, _) = backend.prepare(&layout, 0, profile, params, &mut t)?;
-            let commitment = BinCommitment { root: [byte; BIN_DIGEST_BYTES] };
+            let commitment = BinCommitment { root: [byte; dsig_binfield::BIN_DIGEST_BYTES] };
             bind_uniform_statement(&mut t, &plan, &[], 40, b"stmt", &layout, profile, &commitment);
             Ok::<_, ZkSlabError<core::convert::Infallible>>(t.challenge_ext())
         };

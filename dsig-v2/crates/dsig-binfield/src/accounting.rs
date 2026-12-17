@@ -698,6 +698,21 @@ pub fn meets_common(eps: &Rat) -> bool {
     eps.le(&Rat::two_neg(128))
 }
 
+/// Whether a round-by-round error meets `Everyday80` at `k` challenge rounds: at most `2^-168`
+/// round by round, the `[CDHZ25]` QROM envelope at `2^40` queries and 256-bit digests at most
+/// `2^-80`, and the classical envelope at `2^64` queries and 256-bit digests at most `2^-104`
+/// (Lean `Row.levelOk` at `Target.everyday80`: `everyday80Envelope = max(qrom, 2^24 classical)`).
+pub fn meets_everyday80(eps: &Rat, k: usize) -> bool {
+    eps.le(&Rat::two_neg(168))
+        && qrom_envelope_at(40, k, 256, eps).le(&Rat::two_neg(80))
+        && classical_envelope_at(256, eps).le(&Rat::two_neg(104))
+}
+
+/// The least query count meeting `Everyday80` ([`meets_everyday80`]), searched up to 4096.
+pub fn least_everyday80_queries(p: &Proximity, credit: u32, claims: usize, k: usize) -> Option<usize> {
+    least_queries_by(|t| meets_everyday80(&rbr(p, t, credit, claims), k))
+}
+
 /// The least query count `t` with `ok(t)`, searched up to 4096; `ok` is monotone in `t`.
 fn least_queries_by(ok: impl Fn(usize) -> bool) -> Option<usize> {
     const MAX_QUERIES: usize = 4096;

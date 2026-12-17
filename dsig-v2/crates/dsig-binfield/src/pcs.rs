@@ -33,7 +33,7 @@
 //!    trajectories. An opened fiber after stage 0 omits the symbols the verifier folds from the
 //!    stage before.
 
-use crate::merkle::{BIN_DIGEST_BYTES, BinDigest, BinMerkleHash};
+use crate::merkle::{BIN_DIGEST_BYTES, BinDigest, BinMerkleHash, DigestWidth, MerkleKind};
 use crate::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_field::par;
 
@@ -43,10 +43,7 @@ use crate::ext::{
     mul_gf64_add_slice, scale_slice,
 };
 use crate::gf64::GF2_64;
-use crate::merkle::{
-    BinMerkleTree, bin_canopy_root, bin_climb_path, hash_leaf_ext,
-    hash_leaf_gf64,
-};
+use crate::merkle::BinMerkleTree;
 use crate::poly::{StreamingEq, WordBitMap, eq_table, mobius_gf64, transpose64};
 use crate::transcript::BinTranscript;
 
@@ -114,8 +111,13 @@ pub enum BinTarget {
     /// round-by-round error at most `2^-128` at the Johnson radius with the `[CWYZ26]` affine fold,
     /// grinding credited in full, no adversary query budget ([`accounting::meets_common`]; Lean
     /// `Target.common128`). Its rows depend on where the proof goes
-    /// ([`crate::pcs_plan::Destination`], [`BinPcsParams::for_destination`]).
+    /// ([`crate::pcs_plan::Destination`], [`BinPcsParams::for_destination`]). Comparison profile.
     Common128,
+    /// The default hiding tier: `[CDHZ25]` QROM soundness `2^-80` at `2^40` quantum queries and
+    /// classical ROM soundness `2^-104` at `2^64` (`168` bits round by round, grinding credited at
+    /// half), 32-byte digests ([`accounting::meets_everyday80`]; Lean `Target.everyday80`). Its rows
+    /// depend on where the proof goes, as [`BinTarget::Common128`]'s.
+    Everyday80,
     /// **For comparison only. Not a security target of this crate; never deploy it.**
     ///
     /// The accounting most hash-based proof systems quote as "128-bit": round-by-round
@@ -145,6 +147,18 @@ impl BinTarget {
             BinTarget::Conventional128 => 2,
             BinTarget::Qrom148 => 3,
             BinTarget::Common128 => 4,
+            BinTarget::Everyday80 => 5,
+        }
+    }
+
+    /// The Merkle digest width of the tier's openings: 32 bytes at [`BinTarget::Everyday80`] and
+    /// [`BinTarget::Common128`], whose collision terms leave `2^-123` at their query budgets or
+    /// charge none; 48 bytes at the targets that hold `2^64` queries to `2^-128` or more (Lean
+    /// `Target.digestBytes`).
+    pub const fn digest_width(self) -> DigestWidth {
+        match self {
+            BinTarget::Everyday80 | BinTarget::Common128 => DigestWidth::W32,
+            _ => DigestWidth::W48,
         }
     }
 
@@ -152,7 +166,7 @@ impl BinTarget {
     /// stands for a security claim. `false` only for the comparison-only target.
     pub const fn is_deployable(self) -> bool {
         match self {
-            BinTarget::Classical128 | BinTarget::Qrom128 | BinTarget::Qrom148 | BinTarget::Common128 => true,
+            BinTarget::Classical128 | BinTarget::Qrom128 | BinTarget::Qrom148 | BinTarget::Common128 | BinTarget::Everyday80 => true,
             #[cfg(feature = "comparison-params")]
             BinTarget::Conventional128 => false,
         }
@@ -364,7 +378,7 @@ impl BinPcsParams {
     /// the QROM (Grover).
     fn credit(target: BinTarget, pow_bits: u32) -> u32 {
         match target {
-            BinTarget::Qrom128 | BinTarget::Qrom148 => pow_bits / 2,
+            BinTarget::Qrom128 | BinTarget::Qrom148 | BinTarget::Everyday80 => pow_bits / 2,
             _ => pow_bits,
         }
     }
@@ -410,6 +424,9 @@ impl BinPcsParams {
             (None, BinTarget::Common128) => {
                 accounting::least_common_queries(&prox, credit, MAX_CLAIMS).ok_or(BinPcsError::Size)?
             }
+            (None, BinTarget::Everyday80) => {
+                accounting::least_everyday80_queries(&prox, credit, MAX_CLAIMS, rounds).ok_or(BinPcsError::Size)?
+            }
             (None, _) => accounting::least_affine_queries(&prox, credit, MAX_CLAIMS, qrom_rounds).ok_or(BinPcsError::Size)?,
         };
         let rbr = accounting::rbr(&prox, queries, credit, MAX_CLAIMS);
@@ -429,7 +446,7 @@ impl BinPcsParams {
             pow_bits,
             domain_offset: 1u64 << d0,
             encoding: OpeningEncoding::Merged,
-            merkle: BinMerkleHash::TurboShake,
+            merkle: BinMerkleHash::turboshake(target.digest_width()),
             agreement: prox.agreement,
             mca_m: prox.m,
             mca_d: prox.big_d,
@@ -599,16 +616,28 @@ impl BinPcsParams {
         self
     }
 
-    /// Experimental two-branch Keccak-256 with merged openings. This
-    /// reuses the query geometry, without a security claim for the suite.
+    /// Keccak-256 Merkle trees with merged openings, at the parameters' digest width (one
+    /// `keccak256` a node at 32 bytes, two at 40 or 48): the hash a chain computes natively.
     pub fn with_keccak_merkle(mut self) -> Self {
-        self.merkle = BinMerkleHash::Keccak;
+        self.merkle = BinMerkleHash::keccak(self.merkle.width);
         self.encoding = OpeningEncoding::Merged;
         self
     }
 
     pub const fn uses_keccak_merkle(&self) -> bool {
-        matches!(self.merkle, BinMerkleHash::Keccak)
+        matches!(self.merkle.kind, MerkleKind::Keccak)
+    }
+
+    /// These parameters with digests of `width` instead of the tier's
+    /// ([`BinTarget::digest_width`]). The descriptor binds the width.
+    pub fn with_digest_width(mut self, width: DigestWidth) -> Self {
+        self.merkle.width = width;
+        self
+    }
+
+    /// The digest width of these parameters' trees.
+    pub const fn digest_width(&self) -> DigestWidth {
+        self.merkle.width
     }
 
     pub(crate) const fn merkle_hash(&self) -> BinMerkleHash {
@@ -679,8 +708,9 @@ impl BinPcsParams {
             self.target.transcript_tag() as u64,
             self.pow_bits as u64,
             self.final_vars as u64,
-            // 0 and 1 keep both existing path formats byte-identical.
-            self.encoding.descriptor_tag() + 2 * u64::from(self.uses_keccak_merkle()),
+            // 0 and 1 keep both existing path formats byte-identical; the digest width's code is
+            // 0 at 48 bytes.
+            self.encoding.descriptor_tag() + 2 * u64::from(self.uses_keccak_merkle()) + 4 * self.merkle.width.code(),
             self.domain_offset,
             self.fold_schedule.len() as u64,
         ]);
@@ -1437,9 +1467,20 @@ pub struct BinPcsProof {
     /// In the canopy-path encoding, per stage the `2^c` canopy nodes left to right; empty in the
     /// merged encoding.
     pub canopies: Vec<Vec<BinDigest>>,
+    /// The width of every digest above ([`BinPcsParams::digest_width`]); the wire carries `w`
+    /// bytes a digest and not the width, which the parameters' descriptor binds.
+    pub digest_width: DigestWidth,
 }
 
 impl BinPcsProof {
+    /// Every digest of the proof is zero past [`Self::digest_width`], as the wire reads them.
+    pub fn digests_hold_width(&self) -> bool {
+        let w = self.digest_width;
+        self.inner_roots.iter().all(|d| w.holds(d))
+            && self.openings.iter().all(|o| o.siblings.iter().all(|d| w.holds(d)))
+            && self.canopies.iter().all(|c| c.iter().all(|d| w.holds(d)))
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.count(self.lane_evals.len());
@@ -1449,7 +1490,7 @@ impl BinPcsProof {
         w.count(self.fold_terms.len());
         self.fold_terms.iter().for_each(|e| w.exts(e));
         w.count(self.inner_roots.len());
-        w.digests(&self.inner_roots);
+        w.digests_at(self.digest_width, &self.inner_roots);
         w.count(self.final_coeffs.len());
         w.exts(&self.final_coeffs);
         w.count(self.openings.len());
@@ -1459,19 +1500,21 @@ impl BinPcsProof {
             w.count(op.ext_fibers.len());
             w.exts(&op.ext_fibers);
             w.count(op.siblings.len());
-            w.digests(&op.siblings);
+            w.digests_at(self.digest_width, &op.siblings);
         }
         w.word(self.pow_nonce);
         w.count(self.canopies.len());
         for canopy in &self.canopies {
             w.count(canopy.len());
-            w.digests(canopy);
+            w.digests_at(self.digest_width, canopy);
         }
         w.finish()
     }
 
-    /// Every vector must fit both its protocol limit and its remaining wire footprint.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// Every vector must fit both its protocol limit and its remaining wire footprint; digests are
+    /// `digest_width` bytes ([`BinPcsParams::digest_width`]).
+    pub fn from_bytes(bytes: &[u8], digest_width: DigestWidth) -> Option<Self> {
+        let db = digest_width.bytes();
         let mut r = Reader::new(bytes);
         let pairs = |r: &mut Reader<'_>, n: usize| -> Option<Vec<[BinExt; 2]>> {
             (0..n).map(|_| Some([r.ext()?, r.ext()?])).collect()
@@ -1484,8 +1527,8 @@ impl BinPcsProof {
         let sumcheck = pairs(&mut r, n_rounds)?;
         let n_fold = r.count_within(64, 2 * BIN_EXT_BYTES)?;
         let fold_terms = pairs(&mut r, n_fold)?;
-        let n_roots = r.count_within(64, BIN_DIGEST_BYTES)?;
-        let inner_roots = r.digests(n_roots)?;
+        let n_roots = r.count_within(64, db)?;
+        let inner_roots = r.digests_at(digest_width, n_roots)?;
         let n_final = r.count_within(4097, BIN_EXT_BYTES)?;
         let final_coeffs = r.exts(n_final)?;
         let n_open = r.count_within(64, 3 * COUNT_BYTES)?;
@@ -1495,22 +1538,22 @@ impl BinPcsProof {
             let base_fibers = r.gf64s(nb)?;
             let ne = r.count_within(1 << 20, BIN_EXT_BYTES)?;
             let ext_fibers = r.exts(ne)?;
-            let ns = r.count_within(1 << 20, BIN_DIGEST_BYTES)?;
-            let siblings = r.digests(ns)?;
+            let ns = r.count_within(1 << 20, db)?;
+            let siblings = r.digests_at(digest_width, ns)?;
             openings.push(TreeOpening { base_fibers, ext_fibers, siblings });
         }
         let pow_nonce = r.word()?;
-        let n_can = r.count_within(64, COUNT_BYTES + BIN_DIGEST_BYTES)?;
+        let n_can = r.count_within(64, COUNT_BYTES + db)?;
         let mut canopies = Vec::with_capacity(n_can);
         for _ in 0..n_can {
-            let n = r.count_within(1 << 20, BIN_DIGEST_BYTES)?;
+            let n = r.count_within(1 << 20, db)?;
             if n == 0 {
                 return None;
             }
-            canopies.push(r.digests(n)?);
+            canopies.push(r.digests_at(digest_width, n)?);
         }
         r.finish()?;
-        Some(Self { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce, canopies })
+        Some(Self { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce, canopies, digest_width })
     }
 }
 
@@ -1954,7 +1997,7 @@ impl BoundStatement {
         absorb_before_params(t);
         t.absorb_words(params_label, &params.descriptor_words());
         absorb_between(t);
-        t.absorb_digest(root_label, &commitment.root);
+        t.absorb_digest_at(root_label, &commitment.root, params.digest_width());
         Self { params: params.clone(), root: commitment.root }
     }
 
@@ -2049,7 +2092,7 @@ fn bind_pcs_statement(
         t.absorb_words(b"binpcs/word_terms", &terms);
         t.absorb_ext(b"binpcs/word_value", &[wc.value]);
     }
-    t.absorb_digest(b"binpcs/root0", &commitment.root);
+    t.absorb_digest_at(b"binpcs/root0", &commitment.root, params.digest_width());
     Ok(())
 }
 
@@ -2897,7 +2940,7 @@ fn open_pre_and_post(
                 canopies.push(tree.level(depth).to_vec());
             }
             let root = tree.root();
-            t.absorb_digest(b"binpcs/inner_root", &root);
+            t.absorb_digest_at(b"binpcs/inner_root", &root, params.digest_width());
             inner_roots.push(root);
             inner_trees.push((code_ext, tree, next_fold));
             trace.lap(format_args!("open: tree {}", stage_idx + 1));
@@ -2932,7 +2975,7 @@ fn open_pre_and_post(
         let (openings, paths_canopies) = canopy_path_openings(params, state, &inner_trees, &drawn);
         trace.lap(format_args!("open: queries"));
         return Ok((
-            BinPcsProof { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce, canopies: paths_canopies },
+            BinPcsProof { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce, canopies: paths_canopies, digest_width: params.digest_width() },
             ext_pow,
             canopies,
             coins,
@@ -2973,7 +3016,7 @@ fn open_pre_and_post(
     trace.lap(format_args!("open: queries"));
 
     Ok((
-        BinPcsProof { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce, canopies: Vec::new() },
+        BinPcsProof { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce, canopies: Vec::new(), digest_width: params.digest_width() },
         ext_pow,
         canopies,
         coins,
@@ -3144,6 +3187,8 @@ fn verify_inner(
         || proof.fold_terms.len() != total_folds
         || proof.final_coeffs.len() != (1 << params.final_vars) + 1
         || proof.openings.len() != n_stages
+        || proof.digest_width != params.digest_width()
+        || !proof.digests_hold_width()
     {
         return Err(BinPcsError::Shape);
     }
@@ -3194,7 +3239,7 @@ fn verify_inner(
             fold_challenges.push((alpha, beta));
         }
         if stage_idx + 1 < n_stages {
-            t.absorb_digest(b"binpcs/inner_root", &proof.inner_roots[stage_idx]);
+            t.absorb_digest_at(b"binpcs/inner_root", &proof.inner_roots[stage_idx], params.digest_width());
         }
     }
     t.absorb_ext(b"binpcs/final", &proof.final_coeffs);
@@ -3389,7 +3434,7 @@ fn verify_canopy_paths(
         }
         fiber_len.push(len);
         let expected = if s == 0 { commitment.root } else { proof.inner_roots[s - 1] };
-        if check_on("canopy root") && bin_canopy_root(s as u64, h, &proof.canopies[s]) != Some(expected) {
+        if check_on("canopy root") && params.merkle_hash().canopy_root(s as u64, h, &proof.canopies[s]) != Some(expected) {
             return Err(BinPcsError::Merkle { tree: s });
         }
     }
@@ -3407,13 +3452,13 @@ fn verify_canopy_paths(
         for (s, stage) in fibers.stages.iter().enumerate() {
             let at = stage.queries[0];
             let leaf = if s == 0 {
-                hash_leaf_gf64(0, at as u64, &one[0].base_fibers)
+                params.merkle_hash().hash_field_leaf(0, at as u64, &one[0].base_fibers)
             } else {
-                hash_leaf_ext(s as u64, at as u64, &stage.fibers)
+                params.merkle_hash().hash_field_leaf(s as u64, at as u64, &stage.fibers)
             };
             let path_len = heights[s] - params.canopy_depth(heights[s]);
             let path = &proof.openings[s].siblings[j * path_len..(j + 1) * path_len];
-            if check_on("canopy path") && bin_climb_path(s as u64, at, leaf, path) != proof.canopies[s][at >> path_len] {
+            if check_on("canopy path") && params.merkle_hash().climb_path(s as u64, at, leaf, path) != proof.canopies[s][at >> path_len] {
                 return Err(BinPcsError::Merkle { tree: s });
             }
         }
@@ -3656,8 +3701,73 @@ mod fiber_pads;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::merkle::bin_canopy_root;
     use crate::poly::mle_eval_bits;
     use dsig_field::rng::SplitMix64;
+
+    /// At each digest width, TurboSHAKE and Keccak trees: an opening commits, opens and
+    /// verifies; every digest is zero past the width; the wire carries `w` bytes a digest and
+    /// reads back to the proof. A changed sibling, a byte past the width, and a verifier holding
+    /// another width each refuse it.
+    #[test]
+    fn every_digest_width_round_trips_and_refuses_a_changed_sibling() {
+        let mut rng = SplitMix64::new(0xD16E_5732);
+        let n = 16;
+        let words: Vec<u64> = (0..1usize << (n - 6)).map(|_| rng.next_u64()).collect();
+        let z: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+        let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
+        for keccak in [false, true] {
+            let mut rest_len = None;
+            for width in DigestWidth::ALL {
+                let mut params = BinPcsParams::for_target(n, BinTarget::Classical128).unwrap().with_digest_width(width);
+                if keccak {
+                    params = params.with_keccak_merkle();
+                }
+                assert_eq!(params.canonical().unwrap(), params);
+                let ctx = b"digest-width";
+                let (comm, state) = commit(&params, &words);
+                assert!(width.holds(&comm.root));
+                let proof = open(&params, &state, &claims, &mut BinTranscript::new(ctx)).unwrap();
+                assert_eq!(proof.digest_width, width);
+                assert!(proof.digests_hold_width());
+                verify(&params, &comm, &claims, &proof, &mut BinTranscript::new(ctx)).unwrap();
+
+                let wire = proof.to_bytes();
+                assert_eq!(BinPcsProof::from_bytes(&wire, width).as_ref(), Some(&proof));
+                let digests = proof.inner_roots.len() + proof.openings.iter().map(|o| o.siblings.len()).sum::<usize>();
+                let rest = wire.len() - digests * width.bytes();
+                assert_eq!(*rest_len.get_or_insert(rest), rest, "{width:?}: only the digests change size");
+
+                let mut bad = proof.clone();
+                let op = bad.openings.iter_mut().find(|o| !o.siblings.is_empty()).expect("a sibling");
+                op.siblings[0][width.bytes() - 1] ^= 1;
+                assert!(verify(&params, &comm, &claims, &bad, &mut BinTranscript::new(ctx)).is_err(), "{width:?} keccak={keccak}");
+
+                if width != DigestWidth::W48 {
+                    let mut past = proof.clone();
+                    let op = past.openings.iter_mut().find(|o| !o.siblings.is_empty()).unwrap();
+                    op.siblings[0][width.bytes()] = 1;
+                    assert_eq!(verify(&params, &comm, &claims, &past, &mut BinTranscript::new(ctx)), Err(BinPcsError::Shape));
+                }
+                for other in DigestWidth::ALL.into_iter().filter(|&o| o != width) {
+                    let q = params.clone().with_digest_width(other);
+                    assert!(verify(&q, &comm, &claims, &proof, &mut BinTranscript::new(ctx)).is_err(), "{width:?} read at {other:?}");
+                    assert_ne!(q.descriptor_words(), params.descriptor_words());
+                }
+            }
+        }
+    }
+
+    /// The tier fixes the width: 32 bytes at `Everyday80` and `Common128`, 48 at the others.
+    #[test]
+    fn tiers_take_their_digest_width() {
+        assert_eq!(BinTarget::Everyday80.digest_width(), DigestWidth::W32);
+        assert_eq!(BinTarget::Common128.digest_width(), DigestWidth::W32);
+        for t in [BinTarget::Classical128, BinTarget::Qrom128, BinTarget::Qrom148] {
+            assert_eq!(t.digest_width(), DigestWidth::W48);
+            assert_eq!(BinPcsParams::for_target(20, t).unwrap().digest_width(), DigestWidth::W48);
+        }
+    }
 
     fn rand_ext(rng: &mut SplitMix64) -> BinExt {
         BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))
@@ -3986,7 +4096,7 @@ mod tests {
             ];
             let proof = open(&params, &state, &claims, &mut BinTranscript::new(b"pcs-test")).unwrap();
             let encoded = proof.to_bytes();
-            let decoded = BinPcsProof::from_bytes(&encoded).expect("canonical decode");
+            let decoded = BinPcsProof::from_bytes(&encoded, params.digest_width()).expect("canonical decode");
             assert_eq!(decoded, proof);
             verify(&params, &comm, &claims, &decoded, &mut BinTranscript::new(b"pcs-test")).unwrap();
 
@@ -3999,7 +4109,7 @@ mod tests {
             let mut bad_bytes = encoded.clone();
             let mid = bad_bytes.len() / 2;
             bad_bytes[mid] ^= 1;
-            if let Some(p) = BinPcsProof::from_bytes(&bad_bytes) {
+            if let Some(p) = BinPcsProof::from_bytes(&bad_bytes, params.digest_width()) {
                 assert!(verify(&params, &comm, &claims, &p, &mut BinTranscript::new(b"pcs-test")).is_err());
             }
         }
@@ -4033,10 +4143,10 @@ mod tests {
             let symbol_bytes = if stage == 0 { 8 } else { BIN_EXT_BYTES };
             assert!(witness.leaves.iter().all(|(_, payload)| payload.len() == symbol_bytes << params.fold_schedule[stage]));
             let leaves: Vec<_> = witness.leaves.iter().map(|(q, payload)| {
-                (*q, BinMerkleHash::Keccak.hash_leaf(witness.tree_id, *q as u64, payload))
+                (*q, BinMerkleHash::keccak(DigestWidth::W48).hash_leaf(witness.tree_id, *q as u64, payload))
             }).collect();
             assert_eq!(
-                BinMerkleHash::Keccak.root_from_opening(witness.tree_id, witness.height, &leaves, &witness.siblings),
+                BinMerkleHash::keccak(DigestWidth::W48).root_from_opening(witness.tree_id, witness.height, &leaves, &witness.siblings),
                 Some(witness.root)
             );
         }
@@ -4177,7 +4287,7 @@ mod tests {
         let proof = open(&params, &state, &claims, &mut BinTranscript::new(ctx)).unwrap();
         assert_eq!(proof.canopies.len(), params.fold_schedule.len());
         let bytes = proof.to_bytes();
-        assert_eq!(BinPcsProof::from_bytes(&bytes).as_ref(), Some(&proof));
+        assert_eq!(BinPcsProof::from_bytes(&bytes, proof.digest_width).as_ref(), Some(&proof));
         let check = |p: &BinPcsProof| verify(&params, &comm, &claims, p, &mut BinTranscript::new(ctx));
         check(&proof).unwrap();
 
@@ -4434,7 +4544,7 @@ mod tests {
             );
         }
         let wire = proof.to_bytes();
-        assert_eq!(BinPcsProof::from_bytes(&wire).unwrap(), proof);
+        assert_eq!(BinPcsProof::from_bytes(&wire, proof.digest_width).unwrap(), proof);
         verify(&params, &comm, &claims, &proof, &mut BinTranscript::new(b"pow-int")).unwrap();
 
         // Tampered pow_nonce must fail with BinPcsError::Pow.

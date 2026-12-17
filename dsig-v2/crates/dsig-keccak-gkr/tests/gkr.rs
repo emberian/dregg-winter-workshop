@@ -192,7 +192,7 @@ fn committed_gkr_plus_binpcs_end_to_end() {
         let (outs, proof) = prove_committed(Variant::Keccak24, &inputs, target, &mut transcript()).unwrap();
         assert_eq!(outs.len(), 64);
         let bytes = proof.to_bytes();
-        let decoded = BatchCommitProof::from_bytes(&bytes).expect("round-trip decode");
+        let decoded = BatchCommitProof::from_bytes(&bytes, proof.pcs.digest_width).expect("round-trip decode");
         verify_committed_with_target(Variant::Keccak24, 64, target, &decoded.commitment, &decoded, &mut transcript()).unwrap();
         if target == BinTarget::Classical128 {
             // A Classical128 proof MUST be rejected by mandatory Qrom128 `verify_committed`!
@@ -203,7 +203,7 @@ fn committed_gkr_plus_binpcs_end_to_end() {
 
         let mut bad = bytes.clone();
         bad[60] ^= 1;
-        if let Some(p) = BatchCommitProof::from_bytes(&bad) {
+        if let Some(p) = BatchCommitProof::from_bytes(&bad, proof.pcs.digest_width) {
             assert!(verify_committed_with_target(Variant::Keccak24, 64, target, &decoded.commitment, &p, &mut transcript()).is_err());
         }
     }
@@ -241,7 +241,7 @@ fn turboshake_matches_hash_node() {
     assert!(tables.failing(&claims).is_empty());
     for ((tree, level, index, l, r), out) in pairs.iter().zip(&states.outputs) {
         let bytes: Vec<u8> = out.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(&bytes[..BIN_DIGEST_BYTES], &bin_hash_node(*tree, *level, *index, l, r)[..]);
+        assert_eq!(&bytes[..BIN_DIGEST_BYTES], &bin_hash_node(dsig_binfield::merkle::DigestWidth::W48, *tree, *level, *index, l, r)[..]);
     }
 }
 

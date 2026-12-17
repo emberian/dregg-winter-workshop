@@ -3,6 +3,7 @@
 //! system and state links. The default is the conservation receipt chain.
 //! [`crate::transition`] registers a caller-defined word relation.
 
+use dsig_binfield::merkle::DigestWidth;
 use std::collections::BTreeMap;
 
 use dsig_binfield::merkle::{bin_hash_node, bin_leaf_addr, hash_leaf_ext, hash_leaf_gf64};
@@ -3470,7 +3471,7 @@ fn reconstruct_octopus_siblings(
                 if (idx & 1) == 0 { (d, sd, sd) } else { (sd, d, sd) }
             };
             let _ = sib_d;
-            next.push((idx >> 1, bin_hash_node(tree, (lvl + 1) as u32, (idx >> 1) as u64, &left, &right)));
+            next.push((idx >> 1, bin_hash_node(DigestWidth::W48, tree, (lvl + 1) as u32, (idx >> 1) as u64, &left, &right)));
         }
         layer = next;
     }

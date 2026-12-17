@@ -186,7 +186,7 @@ enum Forge {
 }
 
 fn replay_with(k: &Kat, params: &BinPcsParams, forge: Forge) -> (ReplayOut, Vec<Vec<u64>>) {
-    let pf = BinPcsProof::from_bytes(&k.proof).expect("a proof");
+    let pf = BinPcsProof::from_bytes(&k.proof, params.digest_width()).expect("a proof");
     let mut d = match k.bound_state {
         Some(st) => WordDuplex::from_aligned(st),
         None => WordDuplex::new(&k.proto),

@@ -86,7 +86,7 @@ impl ForestProof {
             w.count(op.base_fibers.len());
             w.gf64s(&op.base_fibers);
             w.count(op.siblings.len());
-            w.digests(&op.siblings);
+            w.digests_at(self.rest.digest_width, &op.siblings);
         }
         let rest = self.rest.to_bytes();
         w.count(rest.len());
@@ -94,7 +94,8 @@ impl ForestProof {
         w.finish()
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// Digests are `digest_width` bytes ([`BinPcsParams::digest_width`]).
+    pub fn from_bytes(bytes: &[u8], digest_width: crate::merkle::DigestWidth) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let n = r.count_within(MAX_TABLES, 2 * COUNT_BYTES)?;
         let mut lane_evals = Vec::with_capacity(n);
@@ -113,12 +114,12 @@ impl ForestProof {
         for _ in 0..trees {
             let nb = r.count_within(1 << 20, 8)?;
             let base_fibers = r.gf64s(nb)?;
-            let ns = r.count_within(1 << 20, BIN_DIGEST_BYTES)?;
-            let siblings = r.digests(ns)?;
+            let ns = r.count_within(1 << 20, digest_width.bytes())?;
+            let siblings = r.digests_at(digest_width, ns)?;
             stage0.push(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings });
         }
         let len = r.count()?;
-        let rest = BinPcsProof::from_bytes(r.part(len)?)?;
+        let rest = BinPcsProof::from_bytes(r.part(len)?, digest_width)?;
         r.finish()?;
         Some(Self { lane_evals, index_rounds, stage0, rest })
     }
@@ -149,7 +150,7 @@ fn bind(params: &BinPcsParams, roots: &[BinDigest], claims: &[&Claims], bound: b
     if !bound {
         t.absorb_words(b"binpcs/params", &params.descriptor_words());
         for (root, table) in roots.iter().zip(claims) {
-            t.absorb_digest(b"binpcs/root0", root);
+            t.absorb_digest_at(b"binpcs/root0", root, params.digest_width());
             t.absorb_count(b"binpcs/num_claims", table.len());
             for (z, v) in table.iter() {
                 t.absorb_ext(b"binpcs/point", z);
@@ -367,7 +368,7 @@ pub fn open(
             let next_fold = params.fold_schedule[stage_idx + 1];
             let tree = params.merkle_hash().tree_of_ext_fibers((stage_idx + 1) as u64, &code_ext, 1 << next_fold);
             let root = tree.root();
-            t.absorb_digest(b"binpcs/inner_root", &root);
+            t.absorb_digest_at(b"binpcs/inner_root", &root, params.digest_width());
             inner_roots.push(root);
             inner_trees.push((code_ext, tree, next_fold));
         }
@@ -427,6 +428,7 @@ pub fn open(
             openings,
             pow_nonce,
             canopies: Vec::new(),
+            digest_width: params.digest_width(),
         },
     })
 }
@@ -498,7 +500,7 @@ pub fn verify(
             fold_challenges.push((alpha, beta));
         }
         if stage_idx + 1 < n_stages {
-            t.absorb_digest(b"binpcs/inner_root", &rest.inner_roots[stage_idx]);
+            t.absorb_digest_at(b"binpcs/inner_root", &rest.inner_roots[stage_idx], params.digest_width());
         }
     }
     t.absorb_ext(b"binpcs/final", &rest.final_coeffs);
@@ -672,7 +674,7 @@ mod tests {
             let claims: Vec<Vec<(Vec<BinExt>, BinExt)>> = tables.iter().map(|t| t.claims.clone()).collect();
             let (proof, roots) = run(&params, &tables);
             assert_eq!(check(&params, &roots, &claims, &proof), Ok(()));
-            assert_eq!(ForestProof::from_bytes(&proof.to_bytes()).as_ref(), Some(&proof));
+            assert_eq!(ForestProof::from_bytes(&proof.to_bytes(), proof.rest.digest_width).as_ref(), Some(&proof));
 
             let mut other = claims.clone();
             other[1][0].1 ^= BinExt::ONE;

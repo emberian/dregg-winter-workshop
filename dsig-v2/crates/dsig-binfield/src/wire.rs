@@ -8,7 +8,7 @@
 //! transcript `rounds: &[Vec<BinExt>]` is the count of rounds, the width, then the rounds' elements
 //! round by round; the width is `0` exactly when there are no rounds.
 
-use crate::merkle::{BIN_DIGEST_BYTES, BinDigest};
+use crate::merkle::{BIN_DIGEST_BYTES, BinDigest, DigestWidth};
 use crate::{BIN_EXT_BYTES, BinExt, GF2_64};
 
 /// The bytes of a count or a length.
@@ -64,6 +64,16 @@ impl Writer {
 
     pub fn digests(&mut self, ds: &[BinDigest]) {
         ds.iter().for_each(|d| self.digest(d));
+    }
+
+    /// A Merkle digest of `width` (its first `width.bytes()` bytes; the rest are zero).
+    pub fn digest_at(&mut self, width: DigestWidth, d: &BinDigest) {
+        debug_assert!(width.holds(d), "a digest is zero past its width");
+        self.0.extend_from_slice(&d[..width.bytes()]);
+    }
+
+    pub fn digests_at(&mut self, width: DigestWidth, ds: &[BinDigest]) {
+        ds.iter().for_each(|d| self.digest_at(width, d));
     }
 
     /// Panics on rounds of unequal width, which no prover in the tree emits.
@@ -164,6 +174,20 @@ impl<'a> Reader<'a> {
             return None;
         }
         (0..n).map(|_| self.digest()).collect()
+    }
+
+    /// A Merkle digest of `width`: `width.bytes()` bytes, zero-padded.
+    pub fn digest_at(&mut self, width: DigestWidth) -> Option<BinDigest> {
+        let mut d = [0u8; BIN_DIGEST_BYTES];
+        d[..width.bytes()].copy_from_slice(self.take(width.bytes())?);
+        Some(d)
+    }
+
+    pub fn digests_at(&mut self, width: DigestWidth, n: usize) -> Option<Vec<BinDigest>> {
+        if self.0.len() < n.checked_mul(width.bytes())? {
+            return None;
+        }
+        (0..n).map(|_| self.digest_at(width)).collect()
     }
 
     pub fn rounds(&mut self) -> Option<Vec<Vec<BinExt>>> {

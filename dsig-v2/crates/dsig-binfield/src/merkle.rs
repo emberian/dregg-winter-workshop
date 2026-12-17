@@ -1,35 +1,38 @@
-//! The binary proof system's 48-byte addressed Merkle digests, trees and leaf hashers (`notes/wire.md` 3.1).
+//! The binary proof system's addressed Merkle digests, trees and leaf hashers (`notes/wire.md` 3.1).
 //!
-//! Every hash of a binary-system 48-byte tree binds its `(tree, level, index)` address:
+//! A digest is `w` bytes, `w` the suite's [`DigestWidth`] (32, 40 or 48; the security tier fixes
+//! it), held in a [`BinDigest`] whose bytes from `w` on are zero. Every hash binds its
+//! `(tree, level, index)` address:
 //! - **Internal node** at `level >= 1` (height above leaves, where leaves are level 0), horizontal
 //!   `index` (`0` leftmost), in stage `tree`:
-//!   `TurboSHAKE256(left[0..48] | right[0..48] | le64(tree) | le64(level as u64) | le64(index), 0x1B, 48)`
-//!   (120 data bytes = words `0..15`, domain byte `0x1B` at byte 120 = word 15, one permutation).
+//!   `TurboSHAKE256(left[..w] | right[..w] | le64(tree) | le64(level as u64) | le64(index), 0x1B, w)`
+//!   (`2w + 24` data bytes, one permutation).
 //! - **Leaf** at horizontal `index` (`< 2^56`) of stage `tree` (`< 256`), level 0 (separated from
 //!   `level >= 1` by `DOMAIN_LEAF = 0x1A != DOMAIN_NODE = 0x1B`):
-//!   `TurboSHAKE256(data | le64((tree << 56) | index), 0x1A, 48)` (one trailing address word).
+//!   `TurboSHAKE256(data | le64((tree << 56) | index), 0x1A, w)` (one trailing address word).
+//!
+//! An opening's trees use its parameters' suite ([`crate::pcs::BinPcsParams::merkle_hash`]); the
+//! free functions here are the 48-byte `TurboSHAKE256` suite ([`BinMerkleHash::TURBOSHAKE48`]).
 //!
 //! Application digests (`Digest50`) and prime-field trees are untouched.
 
 use dsig_field::Field;
-use dsig_field::keccak::{
-    DOMAIN_LEAF, Sponge, State, hash_addressed_nodes48_batch,
-    keccak_p12_batch,
-};
+use dsig_field::keccak::{DOMAIN_LEAF, Sponge, State, hash_addressed_nodes_batch, keccak_p12_batch};
 use dsig_field::par;
 
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
 
 mod hash_mode;
-pub use hash_mode::BinMerkleHash;
+pub use dsig_field::binmerkle::DigestWidth;
+pub use hash_mode::{BinMerkleHash, MerkleKind};
 
-/// The width in bytes of every digest of the binary proof system's Merkle trees: commitment
-/// roots, siblings, inner roots, the hiding openings' `Standard128` trees, Twist's memory roots
-/// (`notes/wire.md` 4.1, class B). Application digests (`Digest50`) and the prime-field systems
-/// keep [`dsig_field::keccak::DIGEST_BYTES`].
+/// The bytes that hold a digest of the binary proof system's Merkle trees: the widest
+/// [`DigestWidth`]. A narrower digest is zero from its width on (`notes/wire.md` 4.1, class B).
+/// Application digests (`Digest50`) and the prime-field systems keep
+/// [`dsig_field::keccak::DIGEST_BYTES`].
 pub const BIN_DIGEST_BYTES: usize = dsig_field::keccak::DIGEST48_BYTES;
-/// A digest of the binary proof system's Merkle trees.
+/// A digest of the binary proof system's Merkle trees, zero-padded to 48 bytes.
 pub type BinDigest = [u8; BIN_DIGEST_BYTES];
 
 /// The allocation-free leaf address, node, leaf and path hashes live in `dsig_field::binmerkle`,
@@ -37,16 +40,16 @@ pub type BinDigest = [u8; BIN_DIGEST_BYTES];
 pub use dsig_field::binmerkle::{bin_climb_path, bin_hash_leaf, bin_hash_node, bin_leaf_addr};
 
 /// The binary system's addressed leaf hash over a slice of field elements:
-/// `TurboSHAKE256(field_bytes | le64((tree << 56) | index), DOMAIN_LEAF, 48)`.
+/// `TurboSHAKE256(field_bytes | le64((tree << 56) | index), DOMAIN_LEAF, w)`.
 #[inline]
-pub fn bin_hash_field_leaf<F: Field>(tree: u64, index: u64, values: &[F]) -> BinDigest {
+pub fn bin_hash_field_leaf<F: Field>(width: DigestWidth, tree: u64, index: u64, values: &[F]) -> BinDigest {
     let mut sponge = Sponge::new(12);
     for v in values {
         v.absorb_bytes(&mut sponge);
     }
     sponge.absorb_u64(bin_leaf_addr(tree, index));
     let mut out = [0u8; BIN_DIGEST_BYTES];
-    sponge.finalize_into(DOMAIN_LEAF, &mut out);
+    sponge.finalize_into(DOMAIN_LEAF, &mut out[..width.bytes()]);
     out
 }
 
@@ -65,7 +68,7 @@ pub fn bin_hash_leaves(
     out
 }
 
-/// Heap-ordered addressed 48-byte Merkle tree of stage `tree`.
+/// Heap-ordered addressed Merkle tree of stage `tree`.
 pub struct BinMerkleTree {
     tree: u64,
     nodes: Vec<BinDigest>,
@@ -113,7 +116,7 @@ impl BinMerkleTree {
     /// Build an addressed Merkle tree for stage `tree` from a pre-allocated `2 * leaves` buffer
     /// whose second half (`nodes[leaves..]`) holds the leaf digests.
     pub fn from_heap_nodes(tree: u64, nodes: Vec<BinDigest>) -> Self {
-        Self::from_heap_nodes_with_hash(BinMerkleHash::TurboShake, tree, nodes)
+        Self::from_heap_nodes_with_hash(BinMerkleHash::TURBOSHAKE48, tree, nodes)
     }
 
     /// Build a tree from a heap buffer whose second half contains prehashed leaves.
@@ -127,7 +130,7 @@ impl BinMerkleTree {
 
     /// Build an addressed Merkle tree for stage `tree` over `count` leaves hashed in parallel.
     pub fn from_leaves(tree: u64, count: usize, leaf: impl Fn(usize) -> BinDigest + Sync) -> Self {
-        Self::from_leaves_with_hash(BinMerkleHash::TurboShake, tree, count, leaf)
+        Self::from_leaves_with_hash(BinMerkleHash::TURBOSHAKE48, tree, count, leaf)
     }
 
     /// Build a tree from leaves hashed in parallel with the caller's leaf function.
@@ -219,9 +222,7 @@ pub fn bin_root_from_opening(
     leaves: &[(usize, BinDigest)],
     siblings: &[BinDigest],
 ) -> Option<BinDigest> {
-    root_from_opening_with(height, leaves, siblings, |level, index, left, right| {
-        bin_hash_node(tree, level, index, left, right)
-    })
+    BinMerkleHash::TURBOSHAKE48.root_from_opening(tree, height, leaves, siblings)
 }
 
 pub(crate) fn root_from_opening_with(
@@ -269,7 +270,7 @@ pub(crate) fn root_from_opening_with(
 /// Hash the `2^c` canopy digests (at depth `c <= height` below the root, i.e. height `height - c`
 /// above the leaves) of stage `tree` up to the commitment root at `level = height, index = 0`.
 pub fn bin_canopy_root(tree: u64, height: usize, canopy: &[BinDigest]) -> Option<BinDigest> {
-    BinMerkleHash::TurboShake.canopy_root(tree, height, canopy)
+    BinMerkleHash::TURBOSHAKE48.canopy_root(tree, height, canopy)
 }
 
 fn canopy_root_with(
@@ -300,21 +301,23 @@ fn canopy_root_with(
 
 #[inline]
 pub fn hash_leaf_gf64(tree: u64, index: u64, values: &[GF2_64]) -> BinDigest {
-    bin_hash_field_leaf(tree, index, values)
+    bin_hash_field_leaf(DigestWidth::W48, tree, index, values)
 }
 
 #[inline]
 pub fn hash_leaf_ext(tree: u64, index: u64, values: &[BinExt]) -> BinDigest {
-    bin_hash_field_leaf(tree, index, values)
+    bin_hash_field_leaf(DigestWidth::W48, tree, index, values)
 }
 
-/// The first [`BIN_DIGEST_BYTES`] bytes of a permuted state, little-endian by word: the digest a
-/// leaf or node hash squeezes from one block.
+/// The first `width` bytes of a permuted state, little-endian by word and zero-padded: the
+/// digest a leaf or node hash squeezes from one block.
 #[inline(always)]
-pub fn squeeze_bin_digest(s: &State, out: &mut BinDigest) {
-    for (chunk, w) in out.chunks_mut(8).zip(s) {
-        chunk.copy_from_slice(&w.to_le_bytes()[..chunk.len()]);
+pub fn squeeze_bin_digest(s: &State, width: DigestWidth) -> BinDigest {
+    let mut out = [0u8; BIN_DIGEST_BYTES];
+    for (chunk, w) in out[..width.bytes()].chunks_mut(8).zip(s) {
+        chunk.copy_from_slice(&w.to_le_bytes());
     }
+    out
 }
 
 /// Hash `values.len() / width` contiguous `GF2_64` fibers of stage `tree` into 48-byte addressed
@@ -330,12 +333,13 @@ pub fn hash_leaves_gf64_batch(tree: u64, values: &[GF2_64], width: usize) -> Vec
 /// [`BinMerkleTree::from_heap_nodes`] buffer.
 pub fn hash_leaves_gf64_into(tree: u64, values: &[GF2_64], width: usize, out: &mut [BinDigest]) {
     assert!(width > 0 && values.len() == out.len() * width);
-    hash_gf64_columns(tree, width, out, |col, row| values[col * width + row]);
+    hash_gf64_columns(DigestWidth::W48, tree, width, out, |col, row| values[col * width + row]);
 }
 
 /// Read one word from each leaf in a batch before moving to the next row.
 /// The same sponge handles interleaved fibers and untransposed row codewords.
-fn hash_gf64_columns(
+pub(super) fn hash_gf64_columns(
+    digest: DigestWidth,
     tree: u64,
     width: usize,
     out: &mut [BinDigest],
@@ -378,7 +382,7 @@ fn hash_gf64_columns(
             }
             keccak_p12_batch(&mut states[..take]);
             for k in 0..take {
-                squeeze_bin_digest(&states[k], &mut chunk[i + k]);
+                chunk[i + k] = squeeze_bin_digest(&states[k], digest);
             }
             i += take;
         }
@@ -391,7 +395,7 @@ fn tree_of_gf64_columns(tree: u64, rows: &[Vec<GF2_64>]) -> BinMerkleTree {
     let count = rows[0].len();
     assert!(count.is_power_of_two() && rows.iter().all(|row| row.len() == count));
     let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * count];
-    hash_gf64_columns(tree, rows.len(), &mut nodes[count..], |col, row| rows[row][col]);
+    hash_gf64_columns(DigestWidth::W48, tree, rows.len(), &mut nodes[count..], |col, row| rows[row][col]);
     BinMerkleTree::from_heap_nodes(tree, nodes)
 }
 
@@ -406,6 +410,10 @@ pub fn hash_leaves_ext_batch(tree: u64, values: &[BinExt], width: usize) -> Vec<
 
 /// [`hash_leaves_ext_batch`] into `out` (one digest per fiber).
 pub fn hash_leaves_ext_into(tree: u64, values: &[BinExt], width: usize, out: &mut [BinDigest]) {
+    hash_ext_fibers(DigestWidth::W48, tree, values, width, out);
+}
+
+pub(super) fn hash_ext_fibers(digest: DigestWidth, tree: u64, values: &[BinExt], width: usize, out: &mut [BinDigest]) {
     const RATE_LANES: usize = 17;
     const BATCH: usize = 8;
     assert!(tree < 256, "binary Merkle tree id out of range");
@@ -446,7 +454,7 @@ pub fn hash_leaves_ext_into(tree: u64, values: &[BinExt], width: usize, out: &mu
             }
             keccak_p12_batch(&mut states[..take]);
             for k in 0..take {
-                squeeze_bin_digest(&states[k], &mut chunk[i + k]);
+                chunk[i + k] = squeeze_bin_digest(&states[k], digest);
             }
             i += take;
         }
@@ -455,26 +463,12 @@ pub fn hash_leaves_ext_into(tree: u64, values: &[BinExt], width: usize, out: &mu
 
 /// The addressed Merkle tree for stage `tree` over the `GF2_64` fibers of `width` words of `values`.
 pub fn tree_of_gf64_fibers(tree: u64, values: &[GF2_64], width: usize) -> BinMerkleTree {
-    let count = values.len() / width;
-    let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * count];
-    hash_leaves_gf64_into(tree, values, width, &mut nodes[count..]);
-    dsig_field::traffic::stream(
-        core::mem::size_of_val(values) + count * BIN_DIGEST_BYTES,
-        2 * count * BIN_DIGEST_BYTES,
-    );
-    BinMerkleTree::from_heap_nodes(tree, nodes)
+    BinMerkleHash::TURBOSHAKE48.tree_of_gf64_fibers(tree, values, width)
 }
 
 /// [`tree_of_gf64_fibers`] for `BinExt` fibers.
 pub fn tree_of_ext_fibers(tree: u64, values: &[BinExt], width: usize) -> BinMerkleTree {
-    let count = values.len() / width;
-    let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * count];
-    hash_leaves_ext_into(tree, values, width, &mut nodes[count..]);
-    dsig_field::traffic::stream(
-        core::mem::size_of_val(values) + count * BIN_DIGEST_BYTES,
-        2 * count * BIN_DIGEST_BYTES,
-    );
-    BinMerkleTree::from_heap_nodes(tree, nodes)
+    BinMerkleHash::TURBOSHAKE48.tree_of_ext_fibers(tree, values, width)
 }
 
 /// Reverse the low `bits` of `x`; a zero-width reversal is zero.
@@ -557,10 +551,10 @@ mod tests {
         node_block[112..120].copy_from_slice(&index.to_le_bytes());
         let mut want_node = [0u8; BIN_DIGEST_BYTES];
         turboshake256(&node_block, DOMAIN_NODE, &mut want_node);
-        assert_eq!(bin_hash_node(tree, level, index, &left, &right), want_node);
-        assert_ne!(bin_hash_node(tree + 1, level, index, &left, &right), want_node);
-        assert_ne!(bin_hash_node(tree, level + 1, index, &left, &right), want_node);
-        assert_ne!(bin_hash_node(tree, level, index + 1, &left, &right), want_node);
+        assert_eq!(bin_hash_node(DigestWidth::W48, tree, level, index, &left, &right), want_node);
+        assert_ne!(bin_hash_node(DigestWidth::W48, tree + 1, level, index, &left, &right), want_node);
+        assert_ne!(bin_hash_node(DigestWidth::W48, tree, level + 1, index, &left, &right), want_node);
+        assert_ne!(bin_hash_node(DigestWidth::W48, tree, level, index + 1, &left, &right), want_node);
 
         let payload: Vec<u8> = (0..73u8).map(|b| b ^ 0xA5).collect();
         let addr_word: u64 = (tree << 56) | index;
@@ -568,22 +562,22 @@ mod tests {
         leaf_in.extend_from_slice(&addr_word.to_le_bytes());
         let mut want_leaf = [0u8; BIN_DIGEST_BYTES];
         turboshake256(&leaf_in, DOMAIN_LEAF, &mut want_leaf);
-        assert_eq!(bin_hash_leaf(tree, index, &payload), want_leaf);
-        assert_ne!(bin_hash_leaf(tree + 1, index, &payload), want_leaf);
-        assert_ne!(bin_hash_leaf(tree, index + 1, &payload), want_leaf);
+        assert_eq!(bin_hash_leaf(DigestWidth::W48, tree, index, &payload), want_leaf);
+        assert_ne!(bin_hash_leaf(DigestWidth::W48, tree + 1, index, &payload), want_leaf);
+        assert_ne!(bin_hash_leaf(DigestWidth::W48, tree, index + 1, &payload), want_leaf);
     }
 
     #[test]
     fn bin_merkle_tree_round_trips_and_refuses_relocated_subtree_or_wrong_tree() {
         // Height-0 single-leaf edge case.
-        let leaf0 = bin_hash_leaf(2, 0, b"single");
-        let one = BinMerkleTree::from_leaves(2, 1, |i| bin_hash_leaf(2, i as u64, b"single"));
+        let leaf0 = bin_hash_leaf(DigestWidth::W48, 2, 0, b"single");
+        let one = BinMerkleTree::from_leaves(2, 1, |i| bin_hash_leaf(DigestWidth::W48, 2, i as u64, b"single"));
         assert_eq!(one.tree(), 2);
         assert_eq!(one.root(), leaf0);
         assert_eq!(bin_root_from_opening(2, 0, &[(0, leaf0)], &[]), Some(one.root()));
         assert_eq!(bin_canopy_root(2, 0, &[leaf0]), Some(one.root()));
         // Wrong tree id on leaf fails even at height 0 because leaf binds `(tree << 56) | index`.
-        assert_ne!(bin_hash_leaf(3, 0, b"single"), one.root());
+        assert_ne!(bin_hash_leaf(DigestWidth::W48, 3, 0, b"single"), one.root());
 
         // Full 64-leaf tree (height 6): merged openings and canopy paths at every canopy depth `0..=6`.
         let tree_id = 4u64;
@@ -596,10 +590,10 @@ mod tests {
             })
             .collect();
         let leaves: Vec<BinDigest> = (0..64)
-            .map(|i| bin_hash_leaf(tree_id, i as u64, &payloads[i]))
+            .map(|i| bin_hash_leaf(DigestWidth::W48, tree_id, i as u64, &payloads[i]))
             .collect();
         let tree = BinMerkleTree::new(tree_id, leaves.clone());
-        let tree_from = BinMerkleTree::from_leaves(tree_id, 64, |i| bin_hash_leaf(tree_id, i as u64, &payloads[i]));
+        let tree_from = BinMerkleTree::from_leaves(tree_id, 64, |i| bin_hash_leaf(DigestWidth::W48, tree_id, i as u64, &payloads[i]));
         assert_eq!(tree.root(), tree_from.root());
 
         for set in [vec![0usize], vec![0, 1], vec![5], vec![3, 9, 10, 11, 40, 63], (0..64).collect()] {
@@ -619,7 +613,7 @@ mod tests {
             for idx in [0usize, 1, 17, 32, 63] {
                 let path = tree.path(idx, c);
                 assert_eq!(path.len(), 6 - c);
-                let climbed = bin_climb_path(tree_id, idx, leaves[idx], &path);
+                let climbed = bin_climb_path(DigestWidth::W48, tree_id, idx, leaves[idx], &path);
                 assert_eq!(climbed, canopy[idx >> (6 - c)], "climb c={c} idx={idx}");
             }
         }
@@ -651,7 +645,7 @@ mod tests {
         // 2. Addressed BinMerkleTree: refuses both `(2, leaf_0_digest)` AND `(2, rehashed_leaf_2)` with index-0 siblings!
         {
             let addr_leaves: Vec<BinDigest> = (0..4)
-                .map(|i| bin_hash_leaf(0, i as u64, &sym_payloads[i]))
+                .map(|i| bin_hash_leaf(DigestWidth::W48, 0, i as u64, &sym_payloads[i]))
                 .collect();
             let addr_tree = BinMerkleTree::new(0, addr_leaves.clone());
             let sib_for_0 = addr_tree.open(&[0]);

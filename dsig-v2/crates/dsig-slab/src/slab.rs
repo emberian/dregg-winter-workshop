@@ -8,6 +8,7 @@
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState, BoundStatement};
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
+use dsig_binfield::merkle::DigestWidth;
 use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 
@@ -185,11 +186,18 @@ impl Deferred {
 }
 
 impl SlabOpening {
-    const WIRE_TAG: &'static [u8; 4] = b"SPO2";
+    /// The wire tag names the digest width: `SPO2` at 48 bytes, `SP32` and `SP40` at 32 and 40.
+    const fn wire_tag(width: DigestWidth) -> &'static [u8; 4] {
+        match width {
+            DigestWidth::W48 => b"SPO2",
+            DigestWidth::W32 => b"SP32",
+            DigestWidth::W40 => b"SP40",
+        }
+    }
 
     pub fn byte_len(&self) -> usize {
         COUNT_BYTES
-            + dsig_binfield::BIN_DIGEST_BYTES
+            + self.pcs.digest_width.bytes()
             + COUNT_BYTES
             + self.batch.as_ref().map_or(0, ClaimBatchProof::byte_len)
             + self.pcs.to_bytes().len()
@@ -197,8 +205,8 @@ impl SlabOpening {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::with_capacity(self.byte_len());
-        w.tag(Self::WIRE_TAG);
-        w.digest(&self.commitment.root);
+        w.tag(Self::wire_tag(self.pcs.digest_width));
+        w.digest_at(self.pcs.digest_width, &self.commitment.root);
         w.count(self.batch.as_ref().map_or(0, |b| b.rounds.len()));
         if let Some(b) = &self.batch {
             b.write_to(&mut w);
@@ -209,8 +217,8 @@ impl SlabOpening {
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
-        r.tag(Self::WIRE_TAG)?;
-        let commitment = BinCommitment { root: r.digest()? };
+        let width = DigestWidth::ALL.into_iter().find(|&w| r.optional_tag(Self::wire_tag(w)))?;
+        let commitment = BinCommitment { root: r.digest_at(width)? };
         let rounds = r.count()?;
         let batch = match rounds {
             0 => None,
@@ -218,7 +226,7 @@ impl SlabOpening {
             1..=40 => Some(ClaimBatchProof::read_from(&mut r, rounds)?),
             _ => return None,
         };
-        let pcs = BinPcsProof::from_bytes(r.rest())?;
+        let pcs = BinPcsProof::from_bytes(r.rest(), width)?;
         Some(Self { commitment, batch, pcs })
     }
 }

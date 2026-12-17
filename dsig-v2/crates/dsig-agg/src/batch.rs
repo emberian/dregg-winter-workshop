@@ -97,7 +97,7 @@ mod tests {
                 return false;
             };
             let count = (entries.len() * VERIFY_PERMUTATIONS).next_power_of_two().max(4);
-            let Some(bp) = BatchCommitProof::from_bytes(proof_bytes) else {
+            let Some(bp) = BatchCommitProof::from_bytes(proof_bytes, BinTarget::Qrom128.digest_width()) else {
                 return false;
             };
             let expected_comm = BinCommitment { root: *boundary_root };
@@ -170,7 +170,7 @@ mod tests {
             t.absorb_app_digest(b"envelope-binding", &env.binding_digest());
             verify_committed(Variant::Keccak24, count, &BinCommitment { root: *boundary_root }, &bp, &mut t)
                 .expect("direct verify_committed");
-            assert_eq!(BatchCommitProof::from_bytes(&env.proof_bytes).as_ref(), Some(&bp));
+            assert_eq!(BatchCommitProof::from_bytes(&env.proof_bytes, BinTarget::Qrom128.digest_width()).as_ref(), Some(&bp));
         }
         // Succinct verification takes ZERO signature sidecars!
         verify_sphincs_keccak_batch(&anchor, &vk, &env).unwrap();

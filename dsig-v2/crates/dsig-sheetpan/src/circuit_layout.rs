@@ -1,13 +1,14 @@
 //! Static `bit_vars = 26` segment map, slot allocator, and deterministic parent-transcript
 //! recorder shared identically between `StepVk::build()` and `synthesize_step_witness()`.
 
+use dsig_binfield::merkle::DigestWidth;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use dsig_binfield::merkle::{bin_hash_node, bin_leaf_addr};
 use dsig_binfield::pcs::{BinCommitment, BinPcsParams, BinPcsProof, TreeOpening};
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinTarget, GF2_64};
-use dsig_field::keccak::{DOMAIN_LEAF, Digest, hash_addressed_nodes48_batch, keccak_p12, keccak_p12_batch};
+use dsig_field::keccak::{DOMAIN_LEAF, Digest, hash_addressed_nodes_batch, keccak_p12, keccak_p12_batch};
 use dsig_field::par;
 use dsig_keccak_gkr::{GkrProof, Variant};
 use dsig_slab::self_shout::{SelfShoutCo, SelfShoutProof, ShoutDigitBase};
@@ -962,7 +963,7 @@ fn build_zero_subtree_nodes(tree: u64, top: usize, subtree_levels: usize) -> Vec
         let half = width / 2;
         let base_idx = (base_leaf >> level) as u64;
         let (upper, lower) = nodes.split_at_mut(width);
-        hash_addressed_nodes48_batch(tree, level, base_idx, &lower[..width], &mut upper[half..width]);
+        hash_addressed_nodes_batch(DigestWidth::W48, tree, level, base_idx, &lower[..width], &mut upper[half..width]);
         width = half;
         level += 1;
     }
@@ -1006,7 +1007,7 @@ fn genesis_zero_trees() -> &'static (BinDigest, Vec<BinDigest>, BinDigest, Vec<B
             while cur.len() > 1 {
                 let mut next = vec![[0u8; BIN_DIGEST_BYTES]; cur.len() / 2];
                 for i in 0..next.len() {
-                    next[i] = bin_hash_node(tree, lvl, i as u64, &cur[2 * i], &cur[2 * i + 1]);
+                    next[i] = bin_hash_node(DigestWidth::W48, tree, lvl, i as u64, &cur[2 * i], &cur[2 * i + 1]);
                 }
                 cur = next;
                 lvl += 1;
@@ -1117,6 +1118,7 @@ pub(crate) fn genesis_dummy_for_batch(step_vk_digest: Digest, lane_vars: usize) 
             ],
             pow_nonce: 0,
             canopies: Vec::new(),
+            digest_width: dsig_binfield::merkle::DigestWidth::W48,
         },
     };
 

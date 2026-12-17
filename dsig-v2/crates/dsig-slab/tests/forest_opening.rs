@@ -160,7 +160,7 @@ fn two_children_share_one_opening() {
     receive(&layout, &both, &proof).unwrap();
     let forest_verify = start.elapsed();
     let wire = proof.to_bytes();
-    assert_eq!(forest::ForestProof::from_bytes(&wire).as_ref(), Some(&proof));
+    assert_eq!(forest::ForestProof::from_bytes(&wire, proof.rest.digest_width).as_ref(), Some(&proof));
     let batch_bytes: usize = children.iter().map(|c| c.deferred.batch.as_ref().map_or(0, |b| b.to_bytes().len())).sum();
     let (stage0, later) = forest::unshared_hash_calls(&p, 128);
     assert_eq!((stage0, later), (2001, 3045));
