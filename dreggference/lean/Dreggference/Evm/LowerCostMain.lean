@@ -6,12 +6,11 @@ import Dreggference.Evm.LowerCost
 # `evm-lower-cost`: what the lowering of a recorded block's lifted paths costs
 
 For the chosen transactions of a recorded block (`consensus/ethcap/mainnet/<N>`), every frame
-that runs code is lifted along its own execution in stretches, as the census does
-(`Census.stretches`): from the frame's first instruction, and again after each instruction where
-the lifter stops. A stretch that reaches the frame's end gives its tree. A stretch that stops at
-instruction `j` is lifted again with `STOP` in place of the instruction at `j`'s program counter,
-which gives the tree of the instructions before it (the "prefix"; the lifter returns no tree
-when it stops). Each tree's path (its guards and outputs, `pathRoots`) is measured by
+that runs code is lifted along its own execution in stretches by the census (`Census.stretches`):
+from the frame's first instruction, and again after each instruction where the lifter stops. A
+stretch that reaches the frame's end gives its tree; a stretch that stops at instruction `j` gives
+the tree of the instructions before it (the "prefix", `Stuck.pre` with `STOP` in place of the
+rest). Each tree's path (its guards and outputs, `pathRoots`) is measured by
 `LowerCost.sharedCost`: the AND and multiplication rows `compileE` emits (`tree`) and the rows
 with each shared subterm lowered once (`shared`), the Keccak permutations, the entry storage
 reads and the operations not lowered yet, against the gas the stretch's instructions took in
@@ -33,79 +32,20 @@ structure Row where
   gas : Nat
   sc : SharedCost
 
-/-- The tree of a stretch, `STOP` replacing the instruction at `stopPc` when given. -/
-def liftStretch (cfg : Cfg) (c : Code) (e : Ev) (fuel : Nat) (σ : SymState) (stopPc : Option Nat) :
-    Except Stuck Tree :=
-  let getOp := fun pc => if some pc = stopPc then some (Op.halt .stop) else c.getOp pc
-  trace cfg getOp c.jumpOk e.ev fuel σ
-
 def measureFrame (cfg : Cfg) (tx : Nat) (c : Code) (fr : FrameRec) : IO (Array Row) := do
   let n := fr.runs.size
-  let obs := observations fr
   let gas := fr.instrGas
   let mut out : Array Row := #[]
-  let mut start := 0
-  for _ in [0:n + 1] do
-    let some s0 := fr.runs[start]? | break
-    let σ := if start == 0 then SymState.entry else restartState s0
-    let env := stretchEnv fr obs start s0
-    let e ← evOf env
-    let fuel := min (n - start + 16) stepCap
-    let r := liftStretch cfg c e fuel σ none
-    if ← e.over (tag r) then
-      -- An operand at instruction `j` is over the census's evaluation budget: measure the
-      -- instructions before it, and restart after it.
-      let mut lo := 1
-      let mut hi := fuel
-      for _ in [0:64] do
-        if lo ≥ hi then break
-        let mid := (lo + hi) / 2
-        e.reset
-        if ← e.over (tag (liftStretch cfg c e mid σ none)) then hi := mid else lo := mid + 1
-      let j := start + lo - 1
-      e.reset
-      match liftStretch cfg c e fuel σ (fr.runs[j]?.map (·.pc)) with
-      | .ok t =>
-        if !(← e.over (tag (.ok t))) then
-          match t.walk [] with
-          | some (cs, t') =>
-            let g := (gas.extract start j).foldl (· + ·) 0
-            out := out.push ⟨tx, fr.frame, addrHex fr.codeAddress, start, j, true, g,
-              sharedCost (pathRoots cs t')⟩
-          | none => pure ()
-      | .error _ => pure ()
-      start := j + 1
-      continue
-    let measure (t : Tree) (stop : Nat) (pfx : Bool) : IO (Option Row) := do
-      match t.walk [] with
-      | some (cs, t') =>
-        let sc := sharedCost (pathRoots cs t')
-        let g := (gas.extract start stop).foldl (· + ·) 0
-        let row : Row := ⟨tx, fr.frame, addrHex fr.codeAddress, start, stop, pfx, g, sc⟩
-        pure (some row)
-      | none => pure none
-    match r with
-    | .ok t =>
-      if let some row ← measure t n false then out := out.push row
-      break
-    | .error st =>
-      if st.why == .fuel then
-        start := start + fuel
-        continue
-      let mut lo := 1
-      let mut hi := fuel
-      for _ in [0:64] do
-        if lo ≥ hi then break
-        let mid := (lo + hi) / 2
-        match liftStretch cfg c e mid σ none with
-        | .error st' => if st'.why == .fuel then lo := mid + 1 else hi := mid
-        | .ok _ => hi := mid
-      let j := start + lo - 1
-      let stopPc := (fr.runs[j]?.map (·.pc))
-      match liftStretch cfg c e fuel σ stopPc with
-      | .ok t => if let some row ← measure t j true then out := out.push row
-      | .error _ => pure ()
-      start := j + 1
+  for p in ← stretches { cfg with code := some c } c fr do
+    let (start, stop, pfx, t) : Nat × Nat × Bool × Tree := match p with
+      | .toEnd s t _ _ => (s, n, false, t)
+      | .stop s j st => (s, j, true, st.pre .stop)
+    match t.walk [] with
+    | some (cs, t') =>
+      let g := (gas.extract start stop).foldl (· + ·) 0
+      out := out.push ⟨tx, fr.frame, addrHex fr.codeAddress, start, stop, pfx, g,
+        sharedCost (pathRoots cs t')⟩
+    | none => pure ()
   return out
 
 def kindsText (xs : List (String × Nat)) : String :=

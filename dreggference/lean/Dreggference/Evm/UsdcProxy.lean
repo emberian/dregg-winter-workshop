@@ -13,8 +13,9 @@ with one `call` node; the implementation's `balanceOf(address)` lifts with `trac
 the `DELEGATECALL` gives it (the proxy's address and storage, the implementation's code).
 
 On a frame written down (both accounts, 1,000,000 gas), the `#guard`s check: Jaune's run of the
-proxy returns the balance word; the proxy's tree, read in the environment of that run (the `GAS`
-word, status 1, the return data), ends the same way with Jaune's child run in its `call` node;
+proxy returns the balance word; both trees are traced along Jaune's runs (`frameSteps`); the
+proxy's tree, read in the environment of its run (`Env.ofRuns`: the `GAS` word, status 1, the
+return data), ends the same way with Jaune's child run in its `call` node;
 and the composed run `Tree.runWith (calleeSub …)`, with the implementation's tree in place of the
 child's `Frame.run`, ends the same way too. That composed run is what `compose` (SymCallLink.lean)
 equates with the proxy's `Frame.run` once the callee statement is sound, which
@@ -593,23 +594,14 @@ def proxyCtx : CallContext :=
 implementation's code on the call data. -/
 def implCtx : CallContext := { proxyCtx with code := ⟨⟨implBytes⟩⟩ }
 
-def proxyEnv : Env := { ctx := proxyCtx, store := proxyStore }
-def implEnv : Env := { ctx := implCtx, store := proxyStore }
 
 /-- What the implementation's code needs of the fork (Prague, the default block's). -/
 def implCfg : Cfg := { features := [.shifts, .push0, .chainId, .baseFee] }
 
-def implTraced : Except Stuck Tree :=
-  trace implCfg implTable.getOp implTable.jumpOk (fun e => (e.eval implEnv).toNat) 3000 .entry
-
 #guard proxyBytes.length == 2186
 #guard implBytes.length == 23464
--- The implementation's `balanceOf` lifts on the child's context.
-#guard implTraced.toOption.isSome
 
 /-! ## The two statements composed, on a frame written down -/
-
-def implTree : Tree := implTraced.toOption.getD .invalid
 
 /-- The proxy's and the implementation's accounts, nothing warm, 1,000,000 gas. -/
 def frame0 : Frame.State :=
@@ -623,29 +615,30 @@ def frame0 : Frame.State :=
                   accessedStorageKeys := ∅ },
     trail := { createdAccounts := ∅ } }
 
-/-- The gas left when Jaune's run of the proxy reaches its `GAS` instruction (the word that
-instruction observes is this less its price). -/
-def gasAtGas : Frame.Running → Nat → Option Nat
-  | _, 0 => none
-  | r, f + 1 =>
-    match r.getOp with
-    | some (.next (.plain .gas)) => some r.state.machine.gasLeft
-    | _ => match step r with
-      | .ok (.next pc s) => gasAtGas ⟨pc, r.context, s⟩ f
-      | _ => none
+/-- Jaune's run of the proxy's frame, and of the implementation's code on the child's context: the
+running frame before each instruction. -/
+def proxyRuns : Array Frame.Running := frameSteps ⟨0, proxyCtx, frame0⟩
+def implRuns : Array Frame.Running := frameSteps ⟨0, implCtx, frame0⟩
 
-def gasWord : U256 := Nat.toU256 (((gasAtGas ⟨0, proxyCtx, frame0⟩ 400).getD 0) - Gas.base)
+/-- The proxy's observations in this run (the `GAS` word, the call's status, the return data
+sizes after it) and the call's return data, as `trace` numbers them (`Env.ofRuns`). -/
+def runEnv : Env := Env.ofRuns proxyCtx proxyStore proxyRuns 0
 
-/-- The proxy's observations in this run: the `GAS` word, the call's status 1, and the return
-data's length 32 for the `RETURNDATASIZE`s after it; the call's return data is the balance word
-(the holder has none). -/
-def runEnv : Env :=
-  { proxyEnv with obs := fun i => if i = 0 then gasWord else if i = 1 then 1 else Nat.toU256 32,
-                  rd := fun _ => (Nat.toU256 0).toBytes }
+/-- The implementation's run's environment. -/
+def implRunEnv : Env := Env.ofRuns implCtx proxyStore implRuns 0
+
+/-- The implementation's `balanceOf` traced along its run on the child's context. -/
+def implTraced : Except Stuck Tree :=
+  trace implCfg implTable.getOp implTable.jumpOk (Steps.ofRuns implRuns 0) 3000 .entry
+
+-- The implementation's `balanceOf` lifts on the child's context.
+#guard implTraced.toOption.isSome
+
+def implTree : Tree := implTraced.toOption.getD .invalid
 
 /-- The proxy's fallback traced along this run. -/
 def proxyTraced : Except Stuck Tree :=
-  trace {} proxyTable.getOp proxyTable.jumpOk (fun e => (e.eval runEnv).toNat) 400 .entry
+  trace {} proxyTable.getOp proxyTable.jumpOk (Steps.ofRuns proxyRuns 0) 400 .entry
 
 -- The proxy's fallback lifts, through its `DELEGATECALL`, as one `call` node.
 #guard proxyTraced.toOption.isSome
@@ -655,7 +648,7 @@ def proxyTree : Tree := proxyTraced.toOption.getD .invalid
 
 /-- The callee statement: the implementation's traced tree, for a child that runs its code. -/
 def implCallee (t : Tree) : Callees := fun _ cr =>
-  if cr.context.code.data.toList == implBytes then some (t, entryEnv cr (fun _ => 0) (fun _ => []))
+  if cr.context.code.data.toList == implBytes then some (t, entryEnv cr implRunEnv.obs implRunEnv.rd)
   else none
 
 def resOutput : Res → Option (Bool × Bytes)

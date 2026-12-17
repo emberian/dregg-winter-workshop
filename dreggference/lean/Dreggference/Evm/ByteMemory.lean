@@ -135,15 +135,27 @@ def proxyTable : Code := Code.ofBytes 6 proxyBytes
 def proxyCall : CallContext :=
   { (default : CallContext) with calldata := [0xa9, 0x05, 0x9c, 0xbb, 1, 2, 3], code := ⟨⟨proxyBytes⟩⟩ }
 
-/-- Before any call a frame's return data is empty: the observations of `RETURNDATASIZE` are 0. -/
-def proxyEnv : Env := { ctx := proxyCall, store := fun _ => 0, obs := fun _ => 0 }
+/-- The stack words of one run of the proxy on that call data whose child returns 32 bytes with
+status 1 (instruction `n`, position `p`, top first): `CALLDATACOPY` of 7 bytes at instruction 3,
+the `DELEGATECALL`'s input range at 11, `RETURNDATACOPY` of 32 bytes at 15, the `JUMPI` to `0x2b`
+on status 1 at 20, `RETURN` of 32 bytes at 22; every other word read is zero. -/
+def proxySteps : Steps where
+  word n p :=
+    if n = 3 ∧ p = 2 then 7 else if n = 11 ∧ p = 3 then 7 else if n = 15 ∧ p = 2 then 32
+    else if n = 20 ∧ p = 0 then 0x2b else if n = 20 ∧ p = 1 then 1 else if n = 22 ∧ p = 1 then 32
+    else 0
+  rdsize n := if n = 11 then 32 else 0
 
 set_option maxRecDepth 100000 in
 /-- The whole proxy lifts with `trace`: `CALLDATACOPY` of all its call data, the `DELEGATECALL`
-(a `call` node), `RETURNDATACOPY` of the call's return data and the `RETURN` or `REVERT` on its
-status. -/
-example : (trace {} proxyTable.getOp proxyTable.jumpOk
-    (fun e => (e.eval proxyEnv).toNat) 100 .entry).toOption.isSome = true := by
+(a `call` node), `RETURNDATACOPY` of the call's return data and the `RETURN` on its status. -/
+example : (trace {} proxyTable.getOp proxyTable.jumpOk proxySteps 100 .entry).toOption.isSome = true := by
   decide +kernel
+
+-- Along that run the tree has its one `call` node and one branch, `RETURNDATACOPY`'s exceptional
+-- halt past the return data's end.
+#guard match trace {} proxyTable.getOp proxyTable.jumpOk proxySteps 100 .entry with
+  | .ok t => t.census.calls == 1 && t.census.branches == 1
+  | .error _ => false
 
 end Dreggference.Evm.ByteMemory

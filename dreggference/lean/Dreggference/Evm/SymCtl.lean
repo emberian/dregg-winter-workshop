@@ -177,8 +177,8 @@ theorem lit_ne_zero (n : Nat) : decide (Nat.toU256 n ≠ 0) = (n % W != 0) := by
   · simp [h, e]
 
 /-- The guard on a `JUMPI` condition, or nothing for a literal. -/
-theorem guardCond_cont {env : Env} {σ : SymState} {ev : Option (Expr → Nat)} {c : Expr} {b : Bool}
-    {k : Tree} (ht : taken ev c = some b) (hk : decide (c.eval env ≠ 0) = b → Cont env σ k) :
+theorem guardCond_cont {env : Env} {σ : SymState} {v : Option Nat} {c : Expr} {b : Bool}
+    {k : Tree} (ht : taken v c = some b) (hk : decide (c.eval env ≠ 0) = b → Cont env σ k) :
     Cont env σ (guardCond c b k) := by
   cases c with
   | lit n =>
@@ -194,8 +194,8 @@ theorem eqCheck_ne_zero {x y : U256} (h : decide (U256.eqCheck x y ≠ 0) = true
   · rw [if_neg e] at h; simp at h
 
 /-- A literal from `litOf`: the run is described only where the operand has it. -/
-theorem litOf_cont {env : Env} {σ : SymState} {ev : Option (Expr → Nat)} {e : Expr}
-    {g : Tree → Tree} {d : Nat} (h : litOf ev e = some (g, d)) {k : Tree}
+theorem litOf_cont {env : Env} {σ : SymState} {v : Option Nat} {e : Expr}
+    {g : Tree → Tree} {d : Nat} (h : litOf v e = some (g, d)) {k : Tree}
     (hk : e.eval env = Nat.toU256 d → Cont env σ k) : Cont env σ (g k) := by
   unfold litOf at h
   split at h

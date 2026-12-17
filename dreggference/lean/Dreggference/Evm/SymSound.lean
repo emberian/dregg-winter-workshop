@@ -48,7 +48,7 @@ theorem map_set_eval {env : Env} : ∀ (l : List Expr) (p : Nat) (e x : Expr), l
     simp only [List.set_cons_succ, List.map_cons, map_set_eval l p e x h hx]
 
 /-- **Making operands literal.** `conc` changes only the stack, and only where its guards hold. -/
-theorem conc_cont {env : Env} {ev : Option (Expr → Nat)} :
+theorem conc_cont {env : Env} {ev : Option Steps} :
     ∀ (ps : List Nat) (σ : SymState) {g : Tree → Tree} {σ₁ : SymState}, conc ev ps σ = (g, σ₁) →
       (∃ st, σ₁ = { σ with stack := st } ∧ st.length = σ.stack.length) ∧
       ∀ k, Cont env σ₁ k → Cont env σ (g k)
@@ -82,7 +82,7 @@ theorem conc_cont {env : Env} {ev : Option (Expr → Nat)} :
       · exact step ⟨σ.stack, rfl, rfl⟩ (fun _ hk => hk) h
     · exact step ⟨σ.stack, rfl, rfl⟩ (fun _ hk => hk) h
 
-theorem conc_at {ev : Option (Expr → Nat)} {ps : List Nat} {σ σ₁ : SymState} {g : Tree → Tree}
+theorem conc_at {ev : Option Steps} {ps : List Nat} {σ σ₁ : SymState} {g : Tree → Tree}
     (h : conc ev ps σ = (g, σ₁)) : σ₁.pc = σ.pc ∧ σ₁.stack.length = σ.stack.length := by
   obtain ⟨⟨st, rfl, hl⟩, _⟩ := conc_cont (env := ⟨default, fun _ => 0, fun _ => 0, fun _ => []⟩) ps σ h
   exact ⟨rfl, hl⟩
@@ -124,7 +124,7 @@ theorem expGuards_cont {env : Env} {σ : SymState} {x : Expr} {n : Nat} (hn : n 
 
 /-! ## One instruction -/
 
-theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : Option (Expr → Nat)}
+theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : Option Steps}
     {σ σ' : SymState} {op : PlainOp} {node : Tree → Tree}
     (h : plainStep cfg ev σ op = .ok (node, σ'))
     (hat : PlainOp.At env.ctx.code σ.pc op) (hlen : σ.stack.length ≤ 1024)
@@ -346,6 +346,56 @@ theorem Except.map_eq_ok {ε α β : Type} {f : α → β} {x : Except ε α} {b
   | error e => cases h
   | ok a => exact ⟨a, rfl, by cases h; rfl⟩
 
+theorem Match.withObs {env : Env} {σ : SymState} {s : Frame.State} (h : Match env σ s) (n : Nat) :
+    Match env { σ with obs := n } s :=
+  ⟨h.stack, h.len, h.mem, h.size, h.aligned, h.store, h.rd⟩
+
+/-- **Sharing a subterm.** The guard `share` adds makes the observation the word it replaces, so a
+state after `share` is the state before it wherever the guard holds. -/
+theorem share_cont {env : Env} {ev : Option Steps} {n : Nat} {σ σ'' : SymState} {h : Tree → Tree}
+    (hs : share ev n σ = (h, σ'')) {k : Tree} (hk : Cont env σ'' k) : Cont env σ (h k) := by
+  unfold share at hs
+  split at hs
+  · cases hs; exact hk
+  · rename_i e rest hst
+    split at hs
+    · cases hs; exact fun s hm => hk s (hm.withObs _)
+    · cases hs
+      refine guard_cont fun hg s hm => hk s ⟨?_, ?_, hm.mem, hm.size, hm.aligned, hm.store, hm.rd⟩
+      · have he : env.obs n = e.eval env := eqCheck_ne_zero hg
+        rw [hm.stack, hst]
+        simp only [List.map_cons, Expr.eval, he]
+      · have := hm.len
+        rw [hst] at this
+        simpa using this
+  · cases hs; exact fun s hm => hk s (hm.withObs _)
+
+theorem wrap_eq_ok {f : Tree → Tree} {r : Except Stuck Tree} {t : Tree} (h : wrap f r = .ok t) :
+    ∃ a, r = .ok a ∧ f a = t := by
+  cases r with
+  | error _ => cases h
+  | ok a => exact ⟨a, rfl, by cases h; rfl⟩
+
+theorem wrap_eq_error {f : Tree → Tree} {r : Except Stuck Tree} {st : Stuck} (h : wrap f r = .error st) :
+    ∃ e, r = .error e ∧ st = { e with pre := f ∘ e.pre } := by
+  cases r with
+  | error e => exact ⟨e, rfl, by cases h; rfl⟩
+  | ok _ => cases h
+
+theorem andThen_ok {ev : Option Steps} {n : Nat} {σ' : SymState} {k : SymState → Except Stuck Tree}
+    {f : Tree → Tree} {t : Tree} (h : andThen ev n σ' k f = .ok t) :
+    ∃ g σ'' t', share ev n σ' = (g, σ'') ∧ k σ'' = .ok t' ∧ f (g t') = t := by
+  unfold andThen at h
+  obtain ⟨t', ht', rfl⟩ := wrap_eq_ok h
+  exact ⟨_, _, t', rfl, ht', rfl⟩
+
+theorem andThen_error {ev : Option Steps} {n : Nat} {σ' : SymState} {k : SymState → Except Stuck Tree}
+    {f : Tree → Tree} {st : Stuck} (h : andThen ev n σ' k f = .error st) :
+    ∃ g σ'' e, share ev n σ' = (g, σ'') ∧ k σ'' = .error e ∧ st = { e with pre := (f ∘ g) ∘ e.pre } := by
+  unfold andThen at h
+  obtain ⟨e, he, rfl⟩ := wrap_eq_error h
+  exact ⟨_, _, e, rfl, he, rfl⟩
+
 /-- **The lifted tree agrees with the frame's run.** Whatever `lift` returns, from any symbolic
 state, in either mode: for every environment whose call context has the lifted code (`Reads`)
 and satisfies the configuration (`Cfg.Holds`), every frame state that matches the symbolic state
@@ -354,7 +404,7 @@ runs as the tree does wherever the tree is not `off`. Who discharges the hypothe
 call data and the fork. Nothing is assumed of `ev`. -/
 theorem lift_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
     {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Reads env.ctx.code getOp jumpOk)
-    (ev : Option (Expr → Nat)) :
+    (ev : Option Steps) :
     ∀ (fuel : Nat) (σ : SymState) (t : Tree), lift cfg getOp jumpOk ev fuel σ = .ok t →
       Cont env σ t := by
   intro fuel
@@ -378,7 +428,7 @@ theorem lift_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
         | mk g σ₁ =>
           rw [hcc] at h
           simp only at h
-          obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
+          obtain ⟨t', ht', rfl⟩ := wrap_eq_ok h
           obtain ⟨hpc, _⟩ := conc_at hcc
           exact (conc_cont _ σ hcc).2 _ (haltStep_cont ht' (by rw [hpc]; exact hat))
       · cases n with
@@ -391,9 +441,9 @@ theorem lift_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
             obtain ⟨hpc, hl⟩ := conc_at hcc
             split at h
             · rename_i node σ' hp
-              obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
+              obtain ⟨_, _, t', hs, ht', rfl⟩ := andThen_ok h
               exact (conc_cont _ σ hcc).2 _
-                (plainStep_cont hcfg hp (by rw [hpc]; exact hat) (by rw [hl]; exact hlen) (ih σ' t' ht'))
+                (plainStep_cont hcfg hp (by rw [hpc]; exact hat) (by rw [hl]; exact hlen) (share_cont hs (ih _ t' ht')))
             · cases h
         | push bs le =>
           simp only at h
@@ -402,8 +452,8 @@ theorem lift_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
           · rename_i hok
             split at h
             · rename_i hroom
-              obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
-              exact push_cont hcfg hat hok hroom (ih _ t' ht')
+              obtain ⟨_, _, t', hs, ht', rfl⟩ := andThen_ok h
+              exact push_cont hcfg hat hok hroom (share_cont hs (ih _ t' ht'))
             · cases h
         | message x =>
           simp only at h
@@ -423,9 +473,9 @@ theorem lift_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
                 obtain ⟨hpc, _⟩ := conc_at hcc
                 split at h
                 · rename_i node σ' hp
-                  obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
+                  obtain ⟨_, _, t', hs, ht', rfl⟩ := andThen_ok h
                   exact (conc_cont _ σ hcc).2 _
-                    (createStep_cont hy hp (by rw [hpc]; exact hat) (ih σ' t' ht'))
+                    (createStep_cont hy hp (by rw [hpc]; exact hat) (share_cont hs (ih _ t' ht')))
                 · cases h
           | some m =>
             rw [hx] at h
@@ -437,9 +487,9 @@ theorem lift_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
               obtain ⟨hpc, _⟩ := conc_at hcc
               split at h
               · rename_i node σ' hp
-                obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
+                obtain ⟨_, _, t', hs, ht', rfl⟩ := andThen_ok h
                 exact (conc_cont _ σ hcc).2 _
-                  (callStep_cont hx hp (by rw [hpc]; exact hat) (ih σ' t' ht'))
+                  (callStep_cont hx hp (by rw [hpc]; exact hat) (share_cont hs (ih _ t' ht')))
               · cases h
         | dupn _ => cases h
         | swapn _ => cases h
@@ -447,8 +497,8 @@ theorem lift_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
       · cases j with
         | jumpdest =>
           simp only at h
-          obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
-          exact jumpdest_cont hat (ih _ t' ht')
+          obtain ⟨_, _, t', hs, ht', rfl⟩ := andThen_ok h
+          exact jumpdest_cont hat (share_cont hs (ih _ t' ht'))
         | jump =>
           simp only at h
           split at h
@@ -457,9 +507,9 @@ theorem lift_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
             · rename_i g d hl
               split at h
               · rename_i hj
-                obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
+                obtain ⟨_, _, t', hs, ht', rfl⟩ := andThen_ok h
                 exact litOf_cont hl fun hd =>
-                  jump_cont hat heq hlen hd (hc.jump _ hj) (ih _ t' ht')
+                  jump_cont hat heq hlen hd (hc.jump _ hj) (share_cont hs (ih _ t' ht'))
               · cases h
             · cases h
           · cases h
@@ -469,17 +519,17 @@ theorem lift_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
           · rename_i dx c rest heq
             split at h
             · rename_i ht
-              obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
+              obtain ⟨_, _, t', hs, ht', rfl⟩ := andThen_ok h
               exact guardCond_cont ht fun hb =>
-                jumpi_cont hat heq hlen hb (d := 0) (fun h => by cases h) (ih _ t' ht')
+                jumpi_cont hat heq hlen hb (d := 0) (fun h => by cases h) (share_cont hs (ih _ t' ht'))
             · rename_i ht
               split at h
               · rename_i g d hl
                 split at h
                 · rename_i hj
-                  obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
+                  obtain ⟨_, _, t', hs, ht', rfl⟩ := andThen_ok h
                   exact guardCond_cont ht fun hb => litOf_cont hl fun hd =>
-                    jumpi_cont hat heq hlen hb (fun _ => ⟨hd, hc.jump _ hj⟩) (ih _ t' ht')
+                    jumpi_cont hat heq hlen hb (fun _ => ⟨hd, hc.jump _ hj⟩) (share_cont hs (ih _ t' ht'))
                 · cases h
               · cases h
             · rename_i ht
@@ -490,12 +540,215 @@ theorem lift_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
                   split at h
                   · rename_i nz z hnz hz
                     cases h
-                    exact jumpi_branch_cont hat heq hlen (hc.jump _ hj) (ih _ nz hnz) (ih _ z hz)
+                    obtain ⟨_, _, t₁, hs₁, ht₁, rfl⟩ := andThen_ok hnz
+                    obtain ⟨_, _, t₂, hs₂, ht₂, rfl⟩ := andThen_ok hz
+                    exact jumpi_branch_cont hat heq hlen (hc.jump _ hj) (share_cont hs₁ (ih _ t₁ ht₁))
+                      (share_cont hs₂ (ih _ t₂ ht₂))
                   · cases h
                   · cases h
                 · cases h
               · cases h
           · cases h
+
+/-! ## Where the lifter stops -/
+
+theorem plainStep_stuck {cfg : Cfg} {ev : Option Steps} {σ : SymState} {op : PlainOp} {e : Stuck}
+    (h : plainStep cfg ev σ op = .error e) : e.state = σ ∧ e.pre = id := by
+  unfold plainStep at h
+  dsimp only at h
+  split at h <;> (repeat' split at h) <;> (try cases h) <;> exact ⟨rfl, rfl⟩
+
+theorem callStep_stuck {ev : Option Steps} {σ : SymState} {op : MessageOp} {m : Nat} {e : Stuck}
+    (h : callStep ev σ op m = .error e) : e.state = σ ∧ e.pre = id := by
+  unfold callStep at h
+  dsimp only at h
+  split at h <;> (repeat' split at h) <;> (try cases h) <;> exact ⟨rfl, rfl⟩
+
+theorem createStep_stuck {σ : SymState} {op : MessageOp} {m : Nat} {e : Stuck}
+    (h : createStep σ op m = .error e) : e.state = σ ∧ e.pre = id := by
+  unfold createStep at h
+  dsimp only at h
+  split at h <;> (repeat' split at h) <;> (try cases h) <;> exact ⟨rfl, rfl⟩
+
+theorem haltStep_stuck {σ : SymState} {l : HaltOp} {e : Stuck}
+    (h : haltStep σ l = .error e) : e.state = σ ∧ e.pre = id := by
+  unfold haltStep at h
+  dsimp only at h
+  split at h <;> (repeat' split at h) <;> (try cases h) <;> exact ⟨rfl, rfl⟩
+
+/-- **The tree lifted before a stop.** Where `lift` stops, in either mode and from any symbolic
+state, the tree it lifted until there (`Stuck.pre`) agrees with the frame's run from where it
+started, with any tree in place of the rest that agrees with the run from the symbolic state at
+the stop (`Stuck.state`). Who discharges the hypotheses: `Reads` and `Cfg.Holds` as for
+`lift_cont`; the tree `k` from the stop by `lift_cont` or `lift_stuck` for a lift from
+`Stuck.state` (so stretches lifted one after another compose), or by any other statement about
+the run from there. -/
+theorem lift_stuck {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
+    {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Reads env.ctx.code getOp jumpOk)
+    (ev : Option Steps) :
+    ∀ (fuel : Nat) (σ : SymState) (st : Stuck), lift cfg getOp jumpOk ev fuel σ = .error st →
+      ∀ k, Cont env st.state k → Cont env σ (st.pre k) := by
+  intro fuel
+  induction fuel with
+  | zero => intro σ st h k hk; cases h; exact hk
+  | succ fuel ih =>
+    intro σ st h k hk
+    refine Cont.of_len fun hlen => ?_
+    simp only [lift] at h
+    cases hop : getOp σ.pc with
+    | none => rw [hop] at h; cases h
+    | some o =>
+      rw [hop] at h
+      have hat : env.ctx.code.getOp σ.pc = some o := (hc.getOp σ.pc).symm.trans hop
+      rcases o with l | n | j
+      · simp only at h
+        cases hcc : conc ev (haltLits l) σ with
+        | mk g σ₁ =>
+          rw [hcc] at h
+          simp only at h
+          obtain ⟨e, he, rfl⟩ := wrap_eq_error h
+          obtain ⟨hs, hp⟩ := haltStep_stuck he
+          subst hs
+          exact (conc_cont _ _ hcc).2 _ (by rw [hp]; exact hk)
+      · cases n with
+        | plain op =>
+          simp only at h
+          cases hcc : conc ev (plainLits op) σ with
+          | mk g σ₁ =>
+            rw [hcc] at h
+            simp only at h
+            obtain ⟨hpc, hl⟩ := conc_at hcc
+            split at h
+            · rename_i node σ' hp
+              obtain ⟨_, _, e, hs, he, rfl⟩ := andThen_error h
+              exact (conc_cont _ σ hcc).2 _
+                (plainStep_cont hcfg hp (by rw [hpc]; exact hat) (by rw [hl]; exact hlen)
+                  (share_cont hs (ih _ e he k hk)))
+            · rename_i e hp
+              obtain ⟨e', he', rfl⟩ := wrap_eq_error h
+              cases he'
+              obtain ⟨hs, hpre⟩ := plainStep_stuck hp
+              subst hs
+              exact (conc_cont _ _ hcc).2 _ (by rw [hpre]; exact hk)
+        | push bs le =>
+          simp only at h
+          split at h
+          · cases h; exact hk
+          · rename_i hok
+            split at h
+            · rename_i hroom
+              obtain ⟨_, _, e, hs, he, rfl⟩ := andThen_error h
+              exact push_cont hcfg hat hok hroom (share_cont hs (ih _ e he k hk))
+            · cases h; exact hk
+        | message x =>
+          simp only at h
+          cases hx : callArity x with
+          | none =>
+            rw [hx] at h
+            simp only at h
+            cases hy : createArity x with
+            | none => rw [hy] at h; cases h; exact hk
+            | some m =>
+              rw [hy] at h
+              simp only at h
+              cases hcc : conc ev [1, 2] σ with
+              | mk g σ₁ =>
+                rw [hcc] at h
+                simp only at h
+                obtain ⟨hpc, _⟩ := conc_at hcc
+                split at h
+                · rename_i node σ' hp
+                  obtain ⟨_, _, e, hs, he, rfl⟩ := andThen_error h
+                  exact (conc_cont _ σ hcc).2 _
+                    (createStep_cont hy hp (by rw [hpc]; exact hat) (share_cont hs (ih _ e he k hk)))
+                · rename_i e hp
+                  obtain ⟨e', he', rfl⟩ := wrap_eq_error h
+                  cases he'
+                  obtain ⟨hs, hpre⟩ := createStep_stuck hp
+                  subst hs
+                  exact (conc_cont _ _ hcc).2 _ (by rw [hpre]; exact hk)
+          | some m =>
+            rw [hx] at h
+            simp only at h
+            cases hcc : conc ev [m - 4, m - 3, m - 2, m - 1] σ with
+            | mk g σ₁ =>
+              rw [hcc] at h
+              simp only at h
+              obtain ⟨hpc, _⟩ := conc_at hcc
+              split at h
+              · rename_i node σ' hp
+                obtain ⟨_, _, e, hs, he, rfl⟩ := andThen_error h
+                exact (conc_cont _ σ hcc).2 _
+                  (callStep_cont hx hp (by rw [hpc]; exact hat) (share_cont hs (ih _ e he k hk)))
+              · rename_i e hp
+                obtain ⟨e', he', rfl⟩ := wrap_eq_error h
+                cases he'
+                obtain ⟨hs, hpre⟩ := callStep_stuck hp
+                subst hs
+                exact (conc_cont _ _ hcc).2 _ (by rw [hpre]; exact hk)
+        | dupn _ => cases h; exact hk
+        | swapn _ => cases h; exact hk
+        | exchange _ => cases h; exact hk
+      · cases j with
+        | jumpdest =>
+          simp only at h
+          obtain ⟨_, _, e, hs, he, rfl⟩ := andThen_error h
+          exact jumpdest_cont hat (share_cont hs (ih _ e he k hk))
+        | jump =>
+          simp only at h
+          split at h
+          · rename_i dx rest heq
+            split at h
+            · rename_i g d hl
+              split at h
+              · rename_i hj
+                obtain ⟨_, _, e, hs, he, rfl⟩ := andThen_error h
+                exact litOf_cont hl fun hd =>
+                  jump_cont hat heq hlen hd (hc.jump _ hj) (share_cont hs (ih _ e he k hk))
+              · cases h; exact hk
+            · cases h; exact hk
+          · cases h; exact hk
+        | jumpi =>
+          simp only at h
+          split at h
+          · rename_i dx c rest heq
+            split at h
+            · rename_i ht
+              obtain ⟨_, _, e, hs, he, rfl⟩ := andThen_error h
+              exact guardCond_cont ht fun hb =>
+                jumpi_cont hat heq hlen hb (d := 0) (fun h => by cases h) (share_cont hs (ih _ e he k hk))
+            · rename_i ht
+              split at h
+              · rename_i g d hl
+                split at h
+                · rename_i hj
+                  obtain ⟨_, _, e, hs, he, rfl⟩ := andThen_error h
+                  exact guardCond_cont ht fun hb => litOf_cont hl fun hd =>
+                    jumpi_cont hat heq hlen hb (fun _ => ⟨hd, hc.jump _ hj⟩) (share_cont hs (ih _ e he k hk))
+                · cases h; exact hk
+              · cases h; exact hk
+            · rename_i ht
+              split at h
+              · rename_i d
+                split at h
+                · rename_i hj
+                  split at h
+                  · cases h
+                  · rename_i e _ hnz
+                    obtain ⟨e', he', rfl⟩ := wrap_eq_error h
+                    cases he'
+                    obtain ⟨_, _, e₀, hs, he₀, rfl⟩ := andThen_error hnz
+                    exact guard_cont fun hb =>
+                      jumpi_cont hat heq hlen hb (fun _ => ⟨rfl, hc.jump _ hj⟩) (share_cont hs (ih _ e₀ he₀ k hk))
+                  · rename_i _ e _ hz
+                    obtain ⟨e', he', rfl⟩ := wrap_eq_error h
+                    cases he'
+                    obtain ⟨_, _, e₀, hs, he₀, rfl⟩ := andThen_error hz
+                    exact guard_cont fun hb =>
+                      jumpi_cont hat heq hlen hb (d := 0) (fun h => by cases h) (share_cont hs (ih _ e₀ he₀ k hk))
+                · cases h; exact hk
+              · cases h; exact hk
+          · cases h; exact hk
 
 theorem exec_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
     {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Reads env.ctx.code getOp jumpOk)
@@ -505,7 +758,7 @@ theorem exec_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
 
 theorem trace_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
     {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Reads env.ctx.code getOp jumpOk)
-    (ev : Expr → Nat) (fuel : Nat) (σ : SymState) (t : Tree)
+    (ev : Steps) (fuel : Nat) (σ : SymState) (t : Tree)
     (h : trace cfg getOp jumpOk ev fuel σ = .ok t) : Cont env σ t :=
   lift_cont hcfg hc (some ev) fuel σ t h
 
@@ -594,7 +847,7 @@ theorem run_entry {cfg : Cfg} {getOp : Nat → Option Op} {jumpOk : Nat → Bool
 /-- **One execution from the first instruction.** A frame at its first instruction, with an empty
 stack and empty memory, runs as the tree `trace` lifted from the entry state wherever that tree
 describes the run, read against the recipient's storage at entry and any observations. -/
-theorem trace_entry {cfg : Cfg} {getOp : Nat → Option Op} {jumpOk : Nat → Bool} {ev : Expr → Nat}
+theorem trace_entry {cfg : Cfg} {getOp : Nat → Option Op} {jumpOk : Nat → Bool} {ev : Steps}
     {fuel : Nat} {t : Tree} (h : trace cfg getOp jumpOk ev fuel .entry = .ok t)
     (ctx : CallContext) (hc : Reads ctx.code getOp jumpOk) (hcfg : cfg.Holds ctx)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty)

@@ -13,12 +13,13 @@ world: `totalSupply_run` states the same with the balance as the environment's o
 an agreement (`Res.Agrees`): the tree describes every run in which the observation is the word
 `BALANCE` returns.
 
-`trace` lifts one execution of a call written down here (`callOf`, `frameAt`), with no fact
-assumed about the call (`Cfg` empty: the dispatch on the selector, the value check and the
-string length are guarded). For `decimals()`, `name()`, `symbol()` and `totalSupply()` the traced
-tree's guards hold in that call's environment (`trace_described`), so the trees without
-observations are never `off` there; the `#guard`s check that each traced tree's run on the frame
-written down is Jaune's own run of the call, output for output.
+`trace` lifts one execution of a call written down here (`callOf`, `frameAt`), along Jaune's own
+run of it (`frameSteps`), with no fact assumed about the call (`Cfg` empty: the dispatch on the
+selector, the value check and the string length are guarded). For `decimals()`, `name()`,
+`symbol()` and `totalSupply()` the `#guard`s check that every guard of the traced tree holds in the
+run's environment (`Env.ofRuns`) and in the one `Tree.canon` builds from its definitions, so the
+trees without observations are never `off` there (`traced_ne_off`), and that each traced tree's
+run on the frame written down is Jaune's own run of the call, output for output.
 
 `withdraw(uint256)` lifts through its `CALL` (program counter 2724) as a `call` node
 in both modes. `name()` stops in `exec` at an `MSTORE` whose offset depends on the stored
@@ -128,12 +129,24 @@ def balanceAt : U256 := Nat.toU256 2717000000000000000000000
 def callOf (cd : Bytes) : CallContext :=
   { (default : CallContext) with recipient := tokenAddr, calldata := cd, code := code }
 
-/-- What the expressions are in the call written down; the observation is the token's balance. -/
-def envAt (cd : Bytes) : Env := { ctx := callOf cd, store := storeAt, obs := fun _ => balanceAt }
+/-- The frame written down: the token's slots and balance, 100,000 gas, nothing warm. -/
+def frameAt : Frame.State :=
+  { machine := { stack := [], memory := .empty, gasLeft := 100000, returnData := [] },
+    world :=
+      { state := ((((∅ : Jaune.State).setStorageValue tokenAddr 0 (Nat.toU256 nameWord)).setStorageValue
+          tokenAddr 1 (Nat.toU256 symbolWord)).setStorageValue tokenAddr 2 (Nat.toU256 18)).setBalance
+          tokenAddr balanceAt
+        transientStorage := ∅ },
+    substate := { logs := [], refund := 0, selfDestructs := ∅, accessedAddresses := ∅,
+                  accessedStorageKeys := ∅ },
+    trail := { createdAccounts := ∅ } }
 
-def evAt (cd : Bytes) : Expr → Nat := fun e => (e.eval (envAt cd)).toNat
+/-- Jaune's run of the call written down: the running frame before each instruction. -/
+def runsAt (cd : Bytes) : Array Frame.Running := frameSteps ⟨0, callOf cd, frameAt⟩
 
-theorem evAt_of (cd : Bytes) : EvOf (envAt cd) (evAt cd) := fun _ => rfl
+/-- The run's environment: its observations are the words its instructions left on top of the
+stack (`Env.ofRuns`). -/
+def envAt (cd : Bytes) : Env := Env.ofRuns (callOf cd) storeAt (runsAt cd) 0
 
 def decimalsCd : Bytes := [0x31, 0x3c, 0xe5, 0x67]
 def nameCd : Bytes := [0x06, 0xfd, 0xde, 0x03]
@@ -141,9 +154,10 @@ def symbolCd : Bytes := [0x95, 0xd8, 0x9b, 0x41]
 def totalSupplyCd : Bytes := [0x18, 0x16, 0x0d, 0xdd]
 def withdrawCd : Bytes := [0x2e, 0x1a, 0x7d, 0x4d] ++ (Nat.toU256 0).toBytes
 
-/-- The tree `trace` lifts for a call written down, assuming nothing about the call. -/
+/-- The tree `trace` lifts along Jaune's run of a call written down, assuming nothing about the
+call. -/
 def traced (cd : Bytes) (fuel : Nat) : Except Stuck Tree :=
-  trace {} table.getOp table.jumpOk (evAt cd) fuel .entry
+  trace {} table.getOp table.jumpOk (Steps.ofRuns (runsAt cd) 0) fuel .entry
 
 def tracedTree (cd : Bytes) (fuel : Nat) : Tree := (traced cd fuel).toOption.getD .invalid
 
@@ -161,65 +175,47 @@ theorem traced_ok {cd : Bytes} {fuel : Nat} (h : tracedEffFree cd fuel = true) :
   | error _ => rw [ht] at h; cases h
   | ok t => rw [ht] at h; exact ⟨rfl, h⟩
 
-/-- A traced tree without observations is never `off` in the environment it was traced from. -/
-theorem traced_ne_off {cd : Bytes} {fuel : Nat} (h : tracedEffFree cd fuel = true) (e : Frame.State) :
-    (tracedTree cd fuel).run (envAt cd) e ≠ .off :=
-  Tree.run_ne_off_of_described _ _ (trace_described (evAt_of cd) (traced_ok h).1) (traced_ok h).2 e
+/-- A traced tree without observations whose guards hold in an environment is never `off` there.
+Who discharges the hypotheses: `tracedEffFree` and `Tree.holds` by evaluation (the `#guard`s
+below), or `Tree.described_canon` for the environment `Tree.canon` builds. -/
+theorem traced_ne_off {cd : Bytes} {fuel : Nat} {env : Env} (h : tracedEffFree cd fuel = true)
+    (hd : (tracedTree cd fuel).holds env = true) (e : Frame.State) :
+    (tracedTree cd fuel).run env e ≠ .off :=
+  Tree.run_ne_off_of_described _ _ ((Tree.holds_iff _ _).mp hd) (traced_ok h).2 e
 
-set_option maxRecDepth 100000 in
-example : tracedEffFree decimalsCd 300 = true ∧ (tracedTree decimalsCd 300).census.guards = 8 := by
-  decide +kernel
+/-- The traced tree has no observations, its definitions read only earlier observations, and its
+guards hold in the run's environment and in the one `canon` builds from it. -/
+def tracedHolds (cd : Bytes) (fuel : Nat) : Bool :=
+  let t := tracedTree cd fuel
+  tracedEffFree cd fuel && t.fresh 0 && t.holds (envAt cd) && t.holds (t.canon (envAt cd) 0)
 
-set_option maxRecDepth 100000 in
-example : tracedEffFree nameCd 2000 = true := by decide +kernel
-
-set_option maxRecDepth 100000 in
-example : tracedEffFree symbolCd 2000 = true := by decide +kernel
-
-set_option maxRecDepth 100000 in
-/-- `decimals()`, `name()` and `symbol()` traced on the call written down: never `off` there. -/
-example (e : Frame.State) : (tracedTree decimalsCd 300).run (envAt decimalsCd) e ≠ .off :=
-  traced_ne_off (by decide +kernel) e
-
-set_option maxRecDepth 100000 in
-example (e : Frame.State) : (tracedTree nameCd 2000).run (envAt nameCd) e ≠ .off :=
-  traced_ne_off (by decide +kernel) e
-
-set_option maxRecDepth 100000 in
-example (e : Frame.State) : (tracedTree symbolCd 2000).run (envAt symbolCd) e ≠ .off :=
-  traced_ne_off (by decide +kernel) e
-
-set_option maxRecDepth 100000 in
-/-- `totalSupply()` traced: its guards hold where it was traced; its one observation is
-`BALANCE`. -/
-example : (traced totalSupplyCd 300).toOption.isSome = true ∧
-    (tracedTree totalSupplyCd 300).census.effs = 1 := by
-  decide +kernel
-
-set_option maxRecDepth 100000 in
-example : (tracedTree totalSupplyCd 300).Described (envAt totalSupplyCd) := by
-  have h : traced totalSupplyCd 300 = .ok (tracedTree totalSupplyCd 300) := by
-    unfold tracedTree
-    cases ht : traced totalSupplyCd 300 with
-    | error _ =>
-      have : (traced totalSupplyCd 300).toOption.isSome = true := by decide +kernel
-      rw [ht] at this; cases this
-    | ok _ => rfl
-  exact trace_described (evAt_of _) h
+-- `decimals()`, `name()` and `symbol()` traced along Jaune's run of the call written down.
+#guard tracedHolds decimalsCd 300
+#guard tracedHolds nameCd 2000
+#guard tracedHolds symbolCd 2000
+-- `totalSupply()`: one observation, `BALANCE`; its guards hold in the run's environment.
+#guard (tracedTree totalSupplyCd 300).census.effs == 1
+#guard (tracedTree totalSupplyCd 300).holds (envAt totalSupplyCd)
 
 /-! ## Where the lifter stops -/
 
 set_option maxRecDepth 100000 in
 /-- `withdraw(uint256)` lifts through its `CALL` (program counter 2724), which sends the ether to
-the caller, in both modes. -/
+the caller, in `exec`. -/
 example : (exec { selector := some 0x2e1a7d4d, cdsize := some 36 }
-    table.getOp table.jumpOk 600 .entry).toOption.isSome = true ∧
-    (traced withdrawCd 600).toOption.isSome = true := by
+    table.getOp table.jumpOk 600 .entry).toOption.isSome = true := by
   decide +kernel
+
+-- and in `trace`, along Jaune's run of `withdraw(0)`.
+#guard (traced withdrawCd 600).toOption.isSome
 
 /-- Stopped at the program counter `pc` at an `MSTORE` whose offset is not a literal. -/
 def stuckAtMstore (pc : Nat) : Except Stuck Tree → Bool
-  | .error ⟨p, some (.next (.plain .mstore)), .literal 0⟩ => p == pc
+  | .error st =>
+    st.pc == pc && st.why == .literal 0 &&
+      match st.op with
+      | some (.next (.plain .mstore)) => true
+      | _ => false
   | _ => false
 
 set_option maxRecDepth 100000 in
@@ -229,18 +225,6 @@ example : stuckAtMstore 217 (exec { selector := some 0x06fdde03, cdsize := some 
   decide +kernel
 
 /-! ## The traced trees run as Jaune runs the call -/
-
-/-- The frame written down: the token's slots and balance, 100,000 gas, nothing warm. -/
-def frameAt : Frame.State :=
-  { machine := { stack := [], memory := .empty, gasLeft := 100000, returnData := [] },
-    world :=
-      { state := ((((∅ : Jaune.State).setStorageValue tokenAddr 0 (Nat.toU256 nameWord)).setStorageValue
-          tokenAddr 1 (Nat.toU256 symbolWord)).setStorageValue tokenAddr 2 (Nat.toU256 18)).setBalance
-          tokenAddr balanceAt
-        transientStorage := ∅ },
-    substate := { logs := [], refund := 0, selfDestructs := ∅, accessedAddresses := ∅,
-                  accessedStorageKeys := ∅ },
-    trail := { createdAccounts := ∅ } }
 
 /-- The kind and output of a result. -/
 def resOutput : Res → Option (Bool × Bytes)
@@ -264,15 +248,15 @@ def sameAsJaune (cd : Bytes) (fuel : Nat) : Bool :=
 #guard resOutput ((tracedTree totalSupplyCd 300).run (envAt totalSupplyCd) (strip frameAt)) ==
   some (true, balanceAt.toBytes)
 
--- `withdraw(0)` traced through its `CALL`: read with the call's status word 1 and its empty
--- return data, the tree's run is Jaune's run of the call, whose child (the caller's empty code)
--- Jaune runs inside the `call` node; read with another status word, it is `off`.
-def withdrawEnv : Env := { envAt withdrawCd with obs := fun _ => 1 }
+-- `withdraw(0)` traced through its `CALL`: read with the run's words (the call's status word 1
+-- and its empty return data), the tree's run is Jaune's run of the call, whose child (the
+-- caller's empty code) Jaune runs inside the `call` node; read with another status word, it is
+-- `off`.
 #guard (tracedTree withdrawCd 600).census.calls == 1
 #guard (resOutput (Res.of (Frame.run ⟨0, callOf withdrawCd, frameAt⟩))).isSome
-#guard resOutput ((tracedTree withdrawCd 600).run withdrawEnv (strip frameAt)) ==
+#guard resOutput ((tracedTree withdrawCd 600).run (envAt withdrawCd) (strip frameAt)) ==
   resOutput (Res.of (Frame.run ⟨0, callOf withdrawCd, frameAt⟩))
-#guard match (tracedTree withdrawCd 600).run { withdrawEnv with obs := fun _ => 0 } (strip frameAt) with
+#guard match (tracedTree withdrawCd 600).run { envAt withdrawCd with obs := fun _ => 0 } (strip frameAt) with
   | .off => true
   | _ => false
 

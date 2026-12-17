@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Recording
-import Dreggference.Evm.Sym
+import Dreggference.Evm.SymCallLink
 
 /-!
 # `evm-census`: what the lifter lifts on a real block, and where it stops
@@ -14,17 +14,22 @@ lifter lifts, weighted by gas.
 frame that runs code the census keeps the running frame before each instruction, and the gas each
 child frame consumed; an instruction's gas is the drop in gas left to the next instruction less
 what a child it opened consumed. It lifts each frame along its own execution with `Sym.trace`,
-with `ev e = (e.eval env).toNat` for the frame's environment `env` (its call, the recipient's
-storage, the words its observing instructions pushed). Where `trace` stops at an instruction, the
-census starts again from the concrete state after that instruction (`restartState`: the stack and
-memory as literals, the storage as it is then), so one `CALL` does not hide the rest of the frame;
-a stretch longer than `stepCap` instructions is cut there and the next starts from the concrete
-state. A stretch that lifts to the frame's end is run as a tree (`Tree.run`) from the state it
-started at and compared with Jaune's run of the frame from the same state (outcome, output, gas
-left).
+given the run's stack words (`Steps.ofRuns`), with the frame's own code for `CODECOPY`; the lifter
+evaluates nothing. A long stretch is lifted in chunks of `chunk` instructions, each continuing from
+the symbolic state where the last stopped (`Stuck.state`, `lift_stuck`), so a stretch is one tree
+however long. Where `trace` stops at an instruction, the census starts again from the concrete
+state after that instruction (`restartState`: the stack and memory as literals, the storage as it
+is then), so one stop does not hide the rest of the frame. A stretch that lifts to the frame's
+end is run as a tree (`Tree.run`, a child's run inside its `call` node by Jaune) in the run's
+environment (`Env.ofRuns`) from the state it started at and compared with Jaune's run of the frame
+from the same state (outcome, output, gas left); the census also checks that every guard of the
+tree holds in that environment (`Tree.holds`). A frame that lifts whole and whose children that
+run code lift whole is run once more with its children's trees in place of their runs
+(`Tree.runWith`, `calleeSub`: the statement `compose` makes) and compared with Jaune's run.
 
-It prints per transaction the gas its instructions spent and the part spent in lifted stretches;
-the totals by count and by gas (transactions whose every frame lifts whole, plain value transfers,
+It prints per transaction the gas its instructions spent, the part spent in lifted stretches and
+the part in frames that lift whole; the totals by count and by gas (transactions whose every frame
+lifts whole, those whose frames also compose with their children's trees, plain value transfers,
 the gas-weighted lifted fraction of the block); the stop classes (instruction and reason) by the
 gas of the instructions they stop, with the frames and transactions they stop and the
 transactions they first stop; the codes that carry the block's gas (code hash, address, the
@@ -50,13 +55,12 @@ def opName : Op → String
   | .jump j => j.toString
   | .halt h => h.toString
 
-/-- A frame is lifted along at most this many instructions at a time (the lifter recurses once per
-instruction). A longer stretch stops at `fuel` and the next one starts from the concrete state
-there. -/
-def stepCap : Nat := 10000
+/-- A stretch is lifted this many instructions at a time (the lifter recurses once per
+instruction); the next chunk continues from the symbolic state where the last ran out of fuel. -/
+def chunk : Nat := 4096
 
 def whyName : Stuck.Why → String
-  | .fuel => s!"fuel (frames are lifted for at most {stepCap} instructions)"
+  | .fuel => "fuel"
   | .outside => "outside the lifter"
   | .literal p => s!"operand {p} not a literal"
   | .stack => "stack"
@@ -69,9 +73,6 @@ def stopKey (s : Stuck) : String :=
 
 def stopText (s : Stuck) : String :=
   s!"pc {s.pc} {(s.op.map opName).getD "undecodable"} ({repr s.why})"
-
-/-- The class of an instruction whose operand the census could not evaluate within `evalBudget`. -/
-def heavyKey : String := "operand evaluation over the census budget"
 
 def hexOf (n : Nat) (width : Nat) : String :=
   let d := String.ofList (Nat.toDigits 16 n)
@@ -212,111 +213,7 @@ def FrameRec.instrGas (fr : FrameRec) : Array Nat := Id.run do
     out := out.push (before - after - child.getD i 0)
   return out
 
-/-! ## Evaluating shared expressions -/
-
-/-- Values of evaluated subterms, by the address of the subterm; each entry holds its subterm, so
-no other term takes that address while the cache lives. With it, the subterms one call evaluated. -/
-abbrev EvalCache := Std.HashMap USize (Sym.Expr × U256) × Nat
-
-/-- The subterms one question to `ev` may evaluate. Past it the census gives up on the stretch's
-instruction (`evStop`) instead of waiting. -/
-def evalBudget : Nat := 1000000
-
-/-- `Expr.eval` through a cache of subterm values: an expression the lifter built by duplicating
-stack entries is a DAG, and evaluating it as a tree takes time exponential in its depth of sharing,
-and a stretch asks for many expressions that share most of their subterms. Past `evalBudget` new
-subterms it answers zero, and the caller discards the answer. -/
-unsafe def evalCached (env : Env) (e : Sym.Expr) : StateM EvalCache U256 :=
-  goE e
-where
-  goE (e : Sym.Expr) : StateM EvalCache U256 := do
-    let k := ptrAddrUnsafe e
-    let (m, n) ← get
-    if let some (_, v) := m[k]? then return v
-    if n > evalBudget then return 0
-    set (m, n + 1)
-    let v ← match e with
-      | .lit n => pure n.toU256
-      | .arg off => pure (Bytes.toU256 (env.ctx.calldata.sliceD off 32 0))
-      | .env o => pure (o.read env.ctx)
-      | .obs i => pure (env.obs i)
-      | .op1 o a => return o.fn env.ctx (← goE a)
-      | .op2 o a b => return o.fn (← goE a) (← goE b)
-      | .op3 o a b c => return o.fn (← goE a) (← goE b) (← goE c)
-      | .keccak ws => return (← goD ws).keccak
-      | .load h k => do goS h (← goE k)
-      | .word d => return Bytes.toU256 (← goD d)
-      | .rdsize j => pure (env.rd j).length.toU256
-    modify fun (m, n) => (m.insert k (e, v), n)
-    return v
-  goD : Data → StateM EvalCache Bytes
-    | .nil => pure []
-    | .cons w ws => return (← goE w).toBytes ++ (← goD ws)
-    | .part e s l ws => return (← goE e).toBytes.sliceD s l 0 ++ (← goD ws)
-    | .cd o l ws => return env.ctx.calldata.sliceD o l 0 ++ (← goD ws)
-    | .lit bs ws => return bs ++ (← goD ws)
-    | .rd j o l ws => return (env.rd j).sliceD o l 0 ++ (← goD ws)
-    | .zeros l ws => return List.replicate l 0 ++ (← goD ws)
-  goS : Store → U256 → StateM EvalCache U256
-    | .init, x => pure (env.store x)
-    | .write h k v, x => do if x = (← goE k) then goE v else goS h x
-
-/-- A stretch's `ev` and what it has cost: whether a question ran past `evalBudget`, and the
-subterms evaluated so far. -/
-structure Ev where
-  ev : Sym.Expr → Nat
-  /-- Whether a question since the last `reset` ran past the budget. The argument is a value
-  computed from the lifter's result, so that the lifter has run when this is asked. -/
-  over : Nat → IO Bool
-  reset : IO Unit
-  work : IO Nat
-
-unsafe def evOfImpl (env : Env) : IO Ev := do
-  let ref ← IO.mkRef (({} : Std.HashMap USize (Sym.Expr × U256)), (0 : Nat))
-  let over ← IO.mkRef false
-  return {
-    ev := fun e => unsafeBaseIO do
-      let (m, total) ← ref.modifyGet fun s => (s, ({}, 0))
-      let (v, (m, n)) := (evalCached env e).run (m, 0)
-      if n > evalBudget then over.set true
-      ref.set (m, total + n)
-      return v.toNat
-    over := fun _ => over.get
-    reset := over.set false
-    work := do return (← ref.get).2 }
-
-/-- What each expression is in `env`: `(e.eval env).toNat`, compiled as `evOfImpl`, which keeps
-one cache of subterm values for every expression its `ev` is asked about. -/
-@[implemented_by evOfImpl]
-def evOf (env : Env) : IO Ev :=
-  pure { ev := fun e => (e.eval env).toNat, over := fun _ => pure false, reset := pure (),
-         work := pure 0 }
-
-/-- The tree runs a child frame (`Tree.call`). Its `Tree.run` then runs Jaune's `Frame.run`, which
-runs the table-driven driver only where `SymCall` is compiled with `FastRun` in scope; until then
-the census does not run such a tree for the comparison. -/
-def hasCall : Tree → Bool
-  | .call .. => true
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k => hasCall k
-  | .branch _ nz z => hasCall nz || hasCall z
-  | _ => false
-
-/-- A number that depends on the lifter's whole result. -/
-def tag : Except Stuck Tree → Nat
-  | .ok _ => 0
-  | .error st => st.pc + 1
-
-/-- A stretch whose evaluation took more subterms than this is not run as a tree for the
-comparison with Jaune: `Tree.run` evaluates without sharing. -/
-def compareBudget : Nat := 100000
-
-
 /-! ## Lifting a frame in stretches -/
-
-/-- The plain instructions whose pushed word the lifter reads as an observation (`Sym.effSpec`):
-`BALANCE`, `EXTCODESIZE`, `EXTCODEHASH`, `TLOAD`, `SELFBALANCE`, `GAS`, `RETURNDATASIZE`. -/
-def observes (b : UInt8) : Bool :=
-  b == 0x31 || b == 0x3b || b == 0x3f || b == 0x5c || b == 0x47 || b == 0x5a || b == 0x3d
 
 /-- The symbolic state of a concrete running frame: its stack and memory words as literals, the
 recipient's storage as it is then (`Store.init`, read through the environment). The memory is
@@ -328,27 +225,10 @@ def restartState (r : Frame.Running) : SymState :=
   { pc := r.pc, stack := r.state.machine.stack.map (Sym.Expr.lit ·.toNat), mem := words,
     msize := m.size, store := .init, obs := 0 }
 
-/-- The words a frame's observing instructions pushed, in order, and for each instruction index
-the number of observing instructions before it. -/
-def observations (fr : FrameRec) : Array U256 × Array Nat := Id.run do
-  let mut words := #[]
-  let mut before := Array.mkEmpty (fr.runs.size + 1)
-  for i in [0:fr.runs.size] do
-    before := before.push words.size
-    let b := match fr.runs[i]? with
-      | some ri => if ri.pc < ri.context.code.size then ri.context.code.get! ri.pc else 0
-      | none => 0
-    if observes b then
-      words := words.push ((fr.runs[i + 1]?.bind (·.state.machine.stack.head?)).getD 0)
-  return (words, before.push words.size)
-
 /-- The environment of a stretch that starts at instruction `start`: the frame's call, the
-recipient's storage then, and the words the observing instructions from there push. -/
-def stretchEnv (fr : FrameRec) (obs : Array U256 × Array Nat) (start : Nat) (r : Frame.Running) :
-    Env :=
-  let first := obs.2.getD start 0
-  { ctx := fr.ctx, store := fun k => (r.state.world.state.get fr.ctx.recipient).storage.get k,
-    obs := fun i => obs.1.getD (first + i) 0 }
+recipient's storage then, and the run's words and return data numbered from `start`. -/
+def stretchEnv (fr : FrameRec) (start : Nat) (r : Frame.Running) : Env :=
+  Env.ofRuns fr.ctx (fun k => (r.state.world.state.get fr.ctx.recipient).storage.get k) fr.runs start
 
 /-- A frame's outcome as `Res`, compared by kind, output and gas left. -/
 def resKey : Res → String
@@ -358,81 +238,63 @@ def resKey : Res → String
   | .fault => "fault"
   | .off => "off"
 
+/-- Jaune's run of the frame from its running state before instruction `start`. -/
+def realFrom (fr : FrameRec) (s0 : Frame.Running) : Res :=
+  Res.of (FastRun.runFrame (m := Id) (fun _ => pure ()) fr.message s0 ⟨"", 0, 1⟩ 1).value
+
 /-- What lifting one stretch gave. -/
 inductive Stretch where
-  /-- Instructions `[start, stop)` lift and the frame ends there; whether the tree's run from the
-  stretch's state equals Jaune's. -/
-  | toEnd (start : Nat) (agrees : Option Bool)
-  /-- Instructions `[start, j)` lift and instruction `j` stops the lifter. -/
+  /-- Instructions `[start, end)` lift to the frame's end as `t`, which runs in the stretch's
+  environment from the stretch's state as Jaune does (`agrees`) and whose guards all hold there
+  (`holds`). -/
+  | toEnd (start : Nat) (t : Tree) (agrees holds : Bool)
+  /-- Instructions `[start, j)` lift and instruction `j` stops the lifter; `st.pre` is the tree of
+  the instructions before it. -/
   | stop (start j : Nat) (st : Stuck)
-  /-- Instructions `[start, j)` lift and the stretch reached the census's step cap. -/
-  | cap (start j : Nat)
-  /-- Instructions `[start, j)` lift and instruction `j` asked for an operand whose evaluation ran
-  past `evalBudget`. -/
-  | heavy (start j : Nat)
+
+/-- Lift from `σ` along the stretch's run in chunks of `chunk` instructions, each continuing from
+the symbolic state where the last ran out of fuel; at most `limit` chunks. -/
+def liftChunks (cfg : Cfg) (c : Code) (ev : Steps) (σ : SymState) (limit : Nat) :
+    Except Stuck Tree := Id.run do
+  let mut σ := σ
+  let mut pres : Array (Tree → Tree) := #[]
+  for _ in [0:limit] do
+    match trace cfg c.getOp c.jumpOk ev chunk σ with
+    | .ok t => return .ok (pres.foldr (fun p acc => p acc) t)
+    | .error st =>
+      if st.why == .fuel then
+        pres := pres.push st.pre
+        σ := st.state
+      else
+        return .error { st with pre := fun k => pres.foldr (fun p acc => p acc) (st.pre k) }
+  return .error (σ.stuck (c.getOp σ.pc) .fuel)
 
 /-- The frame's stretches: lift from the frame's first instruction along its execution; where the
-lifter stops at instruction `j`, start again from the concrete state after `j`; at the step cap,
-from the concrete state at the cap. -/
+lifter stops at instruction `j`, start again from the concrete state after `j`. In `trace` the
+stop's observation index is the number of instructions lifted before it. -/
 def stretches (cfg : Cfg) (c : Code) (fr : FrameRec) : IO (Array Stretch) := do
   let n := fr.runs.size
-  let obs := observations fr
   let verbose := (← IO.getEnv "EVM_CENSUS_VERBOSE").isSome
   let mut out : Array Stretch := #[]
   let mut start := 0
   for _ in [0:n + 1] do
     let some s0 := fr.runs[start]? | break
     let σ := if start == 0 then SymState.entry else restartState s0
-    let env := stretchEnv fr obs start s0
-    let e ← evOf env
-    let fuel := min (n - start + 16) stepCap
+    let env := stretchEnv fr start s0
     let t0 ← IO.monoMsNow
     if verbose then IO.eprint s!"frame {fr.frame} at {start} of {n}: "
-    let r := trace cfg c.getOp c.jumpOk e.ev fuel σ
-    if ← e.over (tag r) then
-      -- An operand cost more than the budget: the least fuel at which that happens is one more
-      -- than the instructions before the instruction that asked.
-      let mut lo := 1
-      let mut hi := fuel
-      for _ in [0:64] do
-        if lo ≥ hi then break
-        let mid := (lo + hi) / 2
-        e.reset
-        if ← e.over (tag (trace cfg c.getOp c.jumpOk e.ev mid σ)) then hi := mid else lo := mid + 1
-      let j := start + lo - 1
-      out := out.push (.heavy start j)
-      if verbose then IO.eprintln s!"an operand at {j} is over the evaluation budget, {(← IO.monoMsNow) - t0} ms"
-      start := j + 1
-      continue
-    match r with
+    match liftChunks cfg c (Steps.ofRuns fr.runs start) σ ((n - start) / chunk + 2) with
     | .ok t =>
-      let agrees ← if (← e.work) ≤ compareBudget && !hasCall t then
-          let mine := t.run env (strip s0.state)
-          let real := Res.of (FastRun.runFrame (m := Id) (fun _ => pure ()) fr.message s0 ⟨"", 0, 1⟩ 1).value
-          pure (some (resKey mine == resKey real))
-        else pure none
-      out := out.push (.toEnd start agrees)
+      let mine := t.run env (strip s0.state)
+      let agrees := resKey mine == resKey (realFrom fr s0)
+      out := out.push (.toEnd start t agrees (t.holds env))
       if verbose then IO.eprintln s!"lifts to the end, {(← IO.monoMsNow) - t0} ms"
       break
     | .error st =>
-      if st.why == .fuel then
-        out := out.push (.cap start (start + fuel))
-        start := start + fuel
-      else
-        -- The instruction the lifter stopped at: the least fuel with which `trace` stops other
-        -- than for fuel is one more than the instructions it lifted (fuel counts instructions).
-        let mut lo := 1
-        let mut hi := fuel
-        for _ in [0:64] do
-          if lo ≥ hi then break
-          let mid := (lo + hi) / 2
-          match trace cfg c.getOp c.jumpOk e.ev mid σ with
-          | .error st' => if st'.why == .fuel then lo := mid + 1 else hi := mid
-          | .ok _ => hi := mid
-        let j := start + lo - 1
-        out := out.push (.stop start j st)
-        if verbose then IO.eprintln s!"stops at {j} {stopText st}, {(← IO.monoMsNow) - t0} ms"
-        start := j + 1
+      let j := start + st.state.obs
+      out := out.push (.stop start j st)
+      if verbose then IO.eprintln s!"stops at {j} {stopText st}, {(← IO.monoMsNow) - t0} ms"
+      start := j + 1
   return out
 
 /-! ## Tables -/
@@ -479,13 +341,17 @@ structure TxCensus where
   wholeFrames : Nat := 0
   /-- The gas of the frames that lift whole from their entry. -/
   wholeGas : Nat := 0
-  agreeing : Nat := 0
+  /-- Stretches lifted to the frame's end; of them, those whose run equals Jaune's, and those
+  whose guards all hold in the run's environment. -/
   ends : Nat := 0
+  agreeing : Nat := 0
+  holding : Nat := 0
+  /-- Frames lifting whole whose children that run code lift whole, run with their children's
+  trees (`Tree.runWith`); of them, those whose run equals Jaune's. -/
+  composed : Nat := 0
+  composedAgree : Nat := 0
   /-- Each stop: frame, class, place, gas of the stopped instruction. -/
   stops : Array (Nat × String × String × Nat) := #[]
-  heavy : Nat := 0
-  compared : Nat := 0
-  caps : Nat := 0
 
 structure Totals where
   codes : Std.HashMap Nat CodeRow := {}
@@ -503,6 +369,8 @@ def censusTx (cfg : Cfg) (receipts : Array RecReceipt) (tot : Totals) (t : TxRun
   let prev := if t.index = 0 then 0 else (receipts[t.index - 1]?.map (·.cumulativeGasUsed)).getD 0
   let mut tc : TxCensus := { index := t.index, gas := cum - prev }
   let mut tot := tot
+  -- The trees of the frames that lift whole from their entry, with their environments.
+  let mut wholes : Std.HashMap Nat (Tree × Env) := {}
   if let some e := t.rejected then
     return (tot, { tc with kind := s!"rejected by Jaune: {e}" })
   for fr in acc.frames do
@@ -537,24 +405,17 @@ def censusTx (cfg : Cfg) (receipts : Array RecReceipt) (tot : Totals) (t : TxRun
     let mut lifted := 0
     for p in parts do
       match p with
-      | .toEnd s ok =>
+      | .toEnd s _ ok holds =>
         lifted := lifted + (gas.extract s gas.size).foldl (· + ·) 0
-        let agree := if ok == some true then 1 else 0
-        let cmp := if ok.isSome then 1 else 0
-        tc := { tc with ends := tc.ends + 1, agreeing := tc.agreeing + agree, compared := tc.compared + cmp }
+        tc := { tc with ends := tc.ends + 1, agreeing := tc.agreeing + (if ok then 1 else 0),
+                        holding := tc.holding + (if holds then 1 else 0) }
       | .stop s j st =>
         lifted := lifted + (gas.extract s j).foldl (· + ·) 0
         tc := { tc with stops := tc.stops.push (fr.frame, stopKey st, stopText st, gas.getD j 0) }
-      | .heavy s j =>
-        lifted := lifted + (gas.extract s j).foldl (· + ·) 0
-        let pc := (fr.runs[j]?.map (·.pc)).getD 0
-        let entry := (fr.frame, heavyKey, s!"pc {pc} ({heavyKey})", gas.getD j 0)
-        tc := { tc with heavy := tc.heavy + 1, stops := tc.stops.push entry }
-      | .cap s j =>
-        lifted := lifted + (gas.extract s j).foldl (· + ·) 0
-        tc := { tc with caps := tc.caps + 1 }
-    if parts.size == 1 && (match parts[0]? with | some (Stretch.toEnd 0 _) => true | _ => false) then
+    if let some (Stretch.toEnd 0 t _ _) := parts[0]? then
       tc := { tc with wholeFrames := tc.wholeFrames + 1, wholeGas := tc.wholeGas + frameGas }
+      if let some s0 := fr.runs[0]? then
+        wholes := wholes.insert fr.frame (t, stretchEnv fr 0 s0)
     tc := { tc with execGas := tc.execGas + frameGas, liftedGas := tc.liftedGas + lifted }
     let sel := if fr.ctx.calldata.length ≥ 4 then Bytes.toNat (fr.ctx.calldata.take 4) else 0
     let row := (tot.codes[h]?).getD { address := fr.codeAddress, initcode := fr.message.kind == .create }
@@ -564,13 +425,28 @@ def censusTx (cfg : Cfg) (receipts : Array RecReceipt) (tot : Totals) (t : TxRun
       frames := row.frames + 1
       selectors := row.selectors.insert sel (row.selectors.getD sel 0 + 1) }
     tot := { tot with codes := tot.codes.insert h row }
+  -- Each frame that lifts whole and whose children that run code lift whole, run with its
+  -- children's trees in place of their runs (`compose`), against Jaune's run of the frame.
+  for fr in acc.frames do
+    let some (t, env) := wholes[fr.frame]? | continue
+    let kids := acc.frames.filter fun k =>
+      (k.parent.map (·.1)) == some fr.frame && k.ranCode && k.ctx.code.size != 0
+    if kids.isEmpty || !(kids.all fun k => wholes.contains k.frame) then continue
+    let some s0 := fr.runs[0]? | continue
+    let callee : Callees := fun child cr =>
+      (kids.find? fun k => k.message.gas == child.message.gas &&
+          k.ctx.calldata == child.message.context.calldata &&
+          k.ctx.recipient == child.message.context.recipient).bind fun k =>
+        (wholes[k.frame]?).map fun (kt, kenv) => (kt, entryEnv cr kenv.obs kenv.rd)
+    let ok := resKey (t.runWith (calleeSub callee) env (strip s0.state)) == resKey (realFrom fr s0)
+    tc := { tc with composed := tc.composed + 1, composedAgree := tc.composedAgree + (if ok then 1 else 0) }
   let top := acc.frames[0]?
   let kind :=
     if tc.codeFrames == 0 then
       match top with
       | some fr => if fr.ctx.calldata.isEmpty then "value transfer" else "no code run"
       | none => "no frame"
-    else if tc.stops.isEmpty && tc.caps == 0 then "lifts" else "stops"
+    else if tc.stops.isEmpty then "lifts" else "stops"
   tc := { tc with kind }
   -- The stop classes of this transaction.
   let mut seen : Std.HashSet String := {}
@@ -669,8 +545,9 @@ def run (dir contracts : System.FilePath) : IO UInt32 := do
     totRef.set tot
     let first := tc.stops[0]?.map fun (f, _, txt, _) => s!"; first stop: frame {f} {txt}"
     IO.println s!"tx {tc.index}: {tc.kind}, gas {tc.gas}, instructions' gas {tc.execGas}, \
-      lifted {tc.liftedGas} ({pct tc.liftedGas tc.execGas}); code frames {tc.codeFrames}, \
-      lifting whole {tc.wholeFrames}; {tc.stops.size} stops{first.getD ""}"
+      lifted {tc.liftedGas} ({pct tc.liftedGas tc.execGas}), in frames lifting whole {tc.wholeGas} \
+      ({pct tc.wholeGas tc.execGas}); code frames {tc.codeFrames}, lifting whole {tc.wholeFrames}, \
+      composed {tc.composedAgree}/{tc.composed}; {tc.stops.size} stops{first.getD ""}"
     (← IO.getStdout).flush
   let tot ← totRef.get
   let txs := tot.txs
@@ -686,8 +563,10 @@ def run (dir contracts : System.FilePath) : IO UInt32 := do
   let whole := sumBy txs (·.wholeFrames)
   let ends := sumBy txs (·.ends)
   let agreeing := sumBy txs (·.agreeing)
-  let compared := sumBy txs (·.compared)
-  let heavy := sumBy txs (·.heavy)
+  let holding := sumBy txs (·.holding)
+  let composed := sumBy txs (·.composed)
+  let composedAgree := sumBy txs (·.composedAgree)
+  let composes (tc : TxCensus) := tc.kind == "lifts" && tc.composedAgree == tc.composed
   IO.println s!"\n== totals: {n} transactions, block gas {blockGas} =="
   IO.println s!"gas spent by instructions: {execGas} ({pct execGas blockGas} of the block's gas; \
     the rest is intrinsic gas, less refunds)"
@@ -702,9 +581,26 @@ def run (dir contracts : System.FilePath) : IO UInt32 := do
   IO.println s!"transactions with a stop: {cnt "stops"} ({pct (cnt "stops") n}), {gasK "stops"} gas \
     ({pct (gasK "stops") blockGas}); other: {n - cnt "lifts" - cnt "value transfer" - cnt "stops"}"
   IO.println s!"code-running frames: {frames}; lifting whole from entry: {whole} ({pct whole frames}); \
-    stretches lifted to the frame's end: {ends}; of the {compared} run as a tree from the \
-    stretch's state, {agreeing} equal Jaune's run (outcome, output, gas left); instructions whose \
-    operand the census could not evaluate within its budget: {heavy}"
+    stretches lifted to the frame's end: {ends}, of which {agreeing} run as a tree from the \
+    stretch's state equal Jaune's run (outcome, output, gas left) and {holding} have every guard \
+    holding in the run's environment"
+  IO.println s!"frames lifting whole with children that lift whole, run with the children's \
+    trees in place of their runs (compose): {composed}, of which {composedAgree} equal Jaune's run; \
+    transactions whose every frame lifts whole and composes: {(txs.filter composes).size}, \
+    {sumBy (txs.filter composes) (·.gas)} gas ({pct (sumBy (txs.filter composes) (·.gas)) blockGas} \
+    of the block's gas)"
+  -- Per transaction: the share of its instructions' gas in frames that lift whole.
+  let buckets : List (String × (TxCensus → Bool)) :=
+    [("100%", fun tc => tc.execGas > 0 && tc.wholeGas == tc.execGas),
+     ("90-99%", fun tc => tc.execGas > 0 && tc.wholeGas < tc.execGas && tc.wholeGas * 10 ≥ tc.execGas * 9),
+     ("50-89%", fun tc => tc.wholeGas * 10 < tc.execGas * 9 && tc.wholeGas * 2 ≥ tc.execGas),
+     ("1-49%", fun tc => tc.wholeGas * 2 < tc.execGas && tc.wholeGas > 0),
+     ("0%", fun tc => tc.execGas > 0 && tc.wholeGas == 0)]
+  IO.println "transactions that run code, by the share of their instructions' gas in frames that \
+    lift whole: share | transactions | their gas"
+  for (name, f) in buckets do
+    let xs := txs.filter f
+    IO.println s!"  {name}\t{xs.size}\t{sumBy xs (·.gas)}"
   -- Stops.
   let rows := tot.stops.toArray.qsort fun a b => a.2.gas > b.2.gas || (a.2.gas == b.2.gas && a.1 < b.1)
   IO.println "\n== where lifting stops, by the gas of the instructions it stops \
