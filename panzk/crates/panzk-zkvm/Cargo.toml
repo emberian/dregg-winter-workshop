@@ -33,6 +33,8 @@ qsag-cred = { path = "../../../qsag/crates/qsag-cred", features = ["cap-fold"], 
 getrandom = { workspace = true, features = ["custom"] }
 
 [dev-dependencies]
+# The Accounts Lattice Hash computed independently of the Lean rows (cycle_spl_transfer).
+blake3 = { workspace = true }
 # Test-only tamper hook on `dsig_slab::hidden::HiddenProof` for verifier refusal tests.
 dsig-slab = { workspace = true, features = ["test-tamper"] }
 # The fixed test server identity (`key_schedule::test_server`), so the session tests run the
