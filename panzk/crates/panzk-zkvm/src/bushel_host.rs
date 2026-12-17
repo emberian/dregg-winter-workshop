@@ -1930,7 +1930,7 @@ fn vacant_commit(bushel_id: BushelId, instance_id: InstanceId) -> Digest50 {
 /// `tag x caller actor floor ceil era` (`tabSg`).
 pub const TAB_NARGS: usize = 7;
 const TAB_NCELLS: usize = 10;
-const TAB_FUEL: u64 = 4;
+pub(crate) const TAB_FUEL: u64 = 4;
 
 /// Exact Lean-emitted `WPRG` v1 bytes for `PanZk.Bushel.Examples.tabProg` (`645,622 B`),
 /// emitted by `panzk-zkvm-emit bushel-tab`.
