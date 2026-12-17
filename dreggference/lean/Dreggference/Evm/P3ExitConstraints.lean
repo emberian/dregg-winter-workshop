@@ -171,11 +171,16 @@ private def batch (count valEnd pointEnd : Nat) :=
 
 -- Check every remaining STIR claim on the 64 coefficients. The
 -- direct evaluation uses a + x*b. The final multilinear evaluation
--- uses a + x*(a+b) on exactly the same vector.
-private def stirCache := seqList ((List.range 16).map fun k => seqList (
-  (List.range 6).flatMap fun i => (List.range 3).map fun j =>
-    put (table+608*k+32*(3*i+j))
-      (eAnd (eShr (g (poly+128*k+32*(j+1))) (c i)) (c mask))))
+-- uses a + x*(a+b) on exactly the same vector. Both walk the
+-- coefficients in loops: unrolled over 64 coefficients the kernel
+-- exceeds the 24,576-byte EIP-170 limit.
+private def stirCache := seqList [
+  put src (c poly), put dst (c table),
+  whileDo (eLt (g dst) (c (table+608*16))) (seqList [
+    seqList ((List.range 6).flatMap fun i => (List.range 3).map fun j =>
+      mstore (eAdd (g dst) (c (32*(3*i+j))))
+        (eAnd (eShr (eMload (eAdd (g src) (c (32*(j+1))))) (c i)) (c mask))),
+    inc src 128, inc dst 608])]
 
 private def stirPairFn : EvmFn := { name := "_stirPair", body := seqList [
   pairedProduct (c 0),
@@ -202,11 +207,12 @@ private def finalSTIR (valEnd pointEnd count : Nat) := seqList [
           put (buf+32*i) (plus (g (buf+64*i)) (scale (g (buf+64*i+32)) (g x))))]),
     dec lastVal 32, need (eEq (g buf) (eCalldataLoad (g lastVal)))])]
 
-private def finalMLE := seqList ((List.range 6).map fun j =>
-  seqList ((List.range (32 / 2^j)).map fun i =>
-    let a := g (poly+64*i)
-    let b := g (poly+64*i+32)
-    put (poly+32*i) (plus a (times (g (r (10+j))) (plus a b)))))
+private def finalMLE := seqList ((List.range 6).map fun j => seqList [
+  put src (c poly), put dst (c poly),
+  whileDo (eLt (g dst) (c (poly+32*(32 / 2^j)))) (seqList [
+    put x (eMload (g src)), put y (eMload (eAdd (g src) (c 32))),
+    mstore (g dst) (plus (g x) (times (g (r (10+j))) (plus (g x) (g y)))),
+    inc src 64, inc dst 32])])
 
 def prog : EvmProg :=
   let (n0,n1) := (27,18)
@@ -225,6 +231,8 @@ def prog : EvmProg :=
       rounds 10 6, finalSTIR positions size n1, finalMLE,
       need (eEq (g sigma) (times (g weight) (g poly))),
       returnWords [c 1]] }
+
+#guard match prog.compile with | .ok code => code.size ≤ 24576 | .error _ => false
 
 theorem prog_refines (code : ByteArray)
     (hc : prog.compile = .ok code)
