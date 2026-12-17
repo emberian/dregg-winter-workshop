@@ -16,7 +16,11 @@ use panzk_zktls::aead::chacha20_poly1305_encrypt;
 use panzk_zktls::key_schedule::{hkdf_expand_label, record_nonce, traffic_key_and_iv};
 use panzk_zktls::pqtlsn_receipt::{open_stream, verify_receipt, witness};
 use panzk_zkvm::sem_vm::{SemHidingPolicy, SemOutcome, SemProveOptions};
-use panzk_zkvm::witnessed_call::{Direction, check_statement, execute_direction, records_program, secret_commitment};
+use panzk_zkvm::witnessed_call::{
+    CallSide, Direction, call_program, check_call_statement, check_statement, execute_call, execute_direction, records_program,
+    secret_commitment,
+};
+use panzk_zkvm::witnessed_text::{REQUEST_EXAMPLE_BYTES, REQUEST_EXAMPLE_LAYOUT, layout_blocks};
 
 /// The witnessed-call fixture: a real `pqtlsn-receipt/6` (`panzk_zktls::pqtlsn_receipt`).
 const RECEIPT: &[u8] = include_bytes!("../../panzk-zktls/tests/fixtures/pqtlsn/witnessed-call.pqtlsn");
@@ -195,4 +199,61 @@ fn the_notarized_call_opens_in_both_directions_against_its_signed_commitments() 
             t.elapsed()
         );
     }
+}
+
+/// The client's direction of a session: the example request (`RequestRegions.ReqExample`) in two
+/// records, no `close_notify`.
+fn request_side() -> ([u8; 32], Vec<Vec<u8>>) {
+    let secret: [u8; 32] = core::array::from_fn(|i| (11 * i + 5) as u8);
+    let mut s = Sealer::new(secret);
+    let (a, b) = REQUEST_EXAMPLE_BYTES.split_at(200);
+    (secret, vec![s.seal(a, 23, 3), s.seal(b, 23, 0)])
+}
+
+#[test]
+fn one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof() {
+    let prog = call_program().unwrap();
+    let (req_secret, req_records) = request_side();
+    let (resp_secret, resp_records, body) = session();
+    let blocks = layout_blocks(REQUEST_EXAMPLE_LAYOUT).unwrap();
+    let t = Instant::now();
+    let run = execute_call(
+        &prog,
+        CallSide { secret: &req_secret, records: &req_records },
+        CallSide { secret: &resp_secret, records: &resp_records },
+        &blocks,
+    )
+    .unwrap();
+    let exec_time = t.elapsed();
+    assert_eq!(run.execution.statement.outcome, SemOutcome::Ok);
+    assert_eq!(run.request, REQUEST_EXAMPLE_BYTES);
+    assert_eq!(run.response, body);
+    let cats = secret_commitment(Direction::Request, &req_secret);
+    let sats = secret_commitment(Direction::Response, &resp_secret);
+    check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks).unwrap();
+    // Another template's layout, or the secrets' commitments swapped, is not this statement.
+    let mut other = blocks.clone();
+    other[0][1] += 1;
+    assert!(check_call_statement(&run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &other).is_err());
+    assert!(check_call_statement(&run.execution.statement, (&sats, &req_records), (&cats, &resp_records), &blocks).is_err());
+
+    let t = Instant::now();
+    let proof = prog
+        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x62; 32]))
+        .unwrap();
+    let prove_time = t.elapsed();
+    let bytes = proof.to_bytes();
+    let t = Instant::now();
+    prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
+    println!(
+        "one call: request {} B in {} records, response {} B in {} records, lanes per region {:?}, native run {exec_time:?}, \
+         hiding proof {} B, prove {prove_time:?}, verify {:?}",
+        run.request.len(),
+        req_records.len(),
+        run.response.len(),
+        resp_records.len(),
+        run.execution.activation_counts,
+        bytes.len(),
+        t.elapsed()
+    );
 }

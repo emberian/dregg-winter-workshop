@@ -99,13 +99,20 @@ pub fn layout_digest(kind: HashSpongeKind, h: [u64; 4], blocks: &[[u64; 4]]) -> 
 /// blocks, two cells a block (Lean `RequestRegions`, "The layout in the arena").
 pub fn request_arena(prog: &SemVmProgram, request: &[u8], blocks: &[[u64; 4]]) -> Result<(Vec<u64>, u64), SemVmError> {
     let mut arena = text_arena(prog, request)?;
+    let lay = append_layout(&mut arena, prog.hash_kind(), blocks);
+    Ok((arena, lay))
+}
+
+/// Append a layout to an arena at the next even cell, which it returns: its header block, the
+/// digest after the literal rows and the final digest (two cells each), then the rest of the
+/// blocks, two cells a block.
+pub fn append_layout(arena: &mut Vec<u64>, kind: HashSpongeKind, blocks: &[[u64; 4]]) -> u64 {
     if arena.len() % 4 != 0 {
         arena.extend([0, 0]);
     }
     let lay = (arena.len() / 2) as u64;
     let header = blocks[0];
     let nl = header[2] as usize;
-    let kind = prog.hash_kind();
     let mid = layout_digest(kind, [0; 4], &blocks[..1 + nl]);
     let end = layout_digest(kind, [0; 4], blocks);
     arena.extend(header);
@@ -114,7 +121,7 @@ pub fn request_arena(prog: &SemVmProgram, request: &[u8], blocks: &[[u64; 4]]) -
     for b in &blocks[1..] {
         arena.extend(b);
     }
-    Ok((arena, lay))
+    lay
 }
 
 /// The automaton's transition table as the book carries it: entry `256 s + b` is the state after

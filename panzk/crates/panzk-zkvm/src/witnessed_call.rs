@@ -13,6 +13,10 @@
 //! no constraint: it computes the advice the book checks (keys, content lengths and types) by the
 //! reference functions of `panzk_zktls`.
 //!
+//! The composed book of one call ([`WITNESSED_CALL_SEMBOOK`], Lean `callBook`) runs both
+//! directions and the request check against the call template's layout from one root
+//! ([`execute_call`], [`check_call_statement`]).
+//!
 //! In this cut the record ciphertexts are public: the verifier holds them (it recomputes
 //! pqtlsn's record commitment from them through pqtlsn's functions) and recomputes the chain
 //! digest the book returns. A verifier therefore learns the records and their lengths, not the
@@ -167,13 +171,11 @@ fn next_secret(secret: &[u8; 32]) -> [u8; 32] {
     hkdf_expand_label(secret, b"traffic upd", b"", 32)
 }
 
-/// Lay out the arena for one direction and run the book on it natively. `secret` is the
-/// direction's first application traffic secret, `records` its protected records in order (for
-/// the response the last is the server's `close_notify`; the request may end without one).
-pub fn execute_direction(prog: &SemVmProgram, dir: Direction, secret: &[u8; 32], records: &[Vec<u8>]) -> Result<DirectionRun, SemVmError> {
-    let mut ar = Arena(vec![0; 2 * ROOT_ADVICE as usize]);
+/// Append one direction's area to the arena: its root advice (`dir_root`'s eleven cells), the
+/// records, a zero cell, the per-record advice and the stream. Returns the root advice cell, the
+/// direction's application data and its stream base.
+fn append_direction(ar: &mut Arena, secret: &[u8; 32], records: &[Vec<u8>]) -> Result<(u64, Vec<u8>, u64), SemVmError> {
     let root = ar.cell(0, 0);
-    debug_assert_eq!(root, ROOT_ADVICE);
     for _ in 1..11 {
         ar.cell(0, 0);
     }
@@ -236,8 +238,93 @@ pub fn execute_direction(prog: &SemVmProgram, dir: Direction, secret: &[u8; 32],
         [rec_ptr, stream_base], [stream.len() as u64, adv_ptr], [d[0], d[1]], [d[2], d[3]],
     ];
     for (i, r) in rows.iter().enumerate() {
-        ar.set(ROOT_ADVICE + i as u64, r[0], r[1]);
+        ar.set(root + i as u64, r[0], r[1]);
     }
+    Ok((root, stream, stream_base))
+}
+
+/// Lay out the arena for one direction and run the book on it natively. `secret` is the
+/// direction's first application traffic secret, `records` its protected records in order (for
+/// the response the last is the server's `close_notify`; the request may end without one).
+pub fn execute_direction(prog: &SemVmProgram, dir: Direction, secret: &[u8; 32], records: &[Vec<u8>]) -> Result<DirectionRun, SemVmError> {
+    let mut ar = Arena(vec![0; 2 * ROOT_ADVICE as usize]);
+    let (root, stream, stream_base) = append_direction(&mut ar, secret, records)?;
+    debug_assert_eq!(root, ROOT_ADVICE);
     let execution = prog.execute(0, ROOT_ADVICE, dir as u64, FUEL, [0; 4], ar.0)?;
     Ok(DirectionRun { execution, stream, stream_base })
+}
+
+/// The composed book of one witnessed call (Lean `PanZk.WitnessedCall.RecordBook.callBook`): both
+/// directions' record regions and the request check, entry `call_root`.
+pub const WITNESSED_CALL_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call.sembook");
+
+/// The entry region of [`WITNESSED_CALL_SEMBOOK`].
+pub const CALL_ROOT: u64 = 5;
+
+/// The composed book, loaded.
+pub fn call_program() -> Result<SemVmProgram, SemVmError> {
+    SemVmProgram::from_lean_book_bytes(WITNESSED_CALL_SEMBOOK)
+}
+
+/// One direction of a call: its first application traffic secret and its records.
+pub struct CallSide<'a> {
+    pub secret: &'a [u8; 32],
+    pub records: &'a [Vec<u8>],
+}
+
+/// A run of the composed book on one call, with each direction's application data.
+pub struct CallRun {
+    pub execution: SemExecution,
+    pub request: Vec<u8>,
+    pub response: Vec<u8>,
+}
+
+/// Lay out the composed book's arena and run it natively: the text regions' transition table at
+/// cell 0, the call advice at [`ROOT_ADVICE`] (`(respAdv, reqAdv)`, `(lay, 0)`), the response and
+/// request areas, the request layout (`blocks`, Lean `RequestRegions.layoutBlocks` of the call
+/// template).
+pub fn execute_call(prog: &SemVmProgram, request: CallSide<'_>, response: CallSide<'_>, blocks: &[[u64; 4]]) -> Result<CallRun, SemVmError> {
+    let table = crate::witnessed_text::transition_table(prog)?;
+    let mut ar = Arena(vec![0; 2 * ROOT_ADVICE as usize]);
+    for (v, next) in table.iter().enumerate() {
+        ar.0[2 * (crate::witnessed_text::TABLE_CELL as usize + v)] = *next;
+    }
+    let call = ar.cell(0, 0);
+    ar.cell(0, 0);
+    let (resp_adv, resp_stream, _) = append_direction(&mut ar, response.secret, response.records)?;
+    let (req_adv, req_stream, _) = append_direction(&mut ar, request.secret, request.records)?;
+    let lay = crate::witnessed_text::append_layout(&mut ar.0, prog.hash_kind(), blocks);
+    ar.set(call, resp_adv, req_adv);
+    ar.set(call + 1, lay, 0);
+    let execution = prog.execute(CALL_ROOT, call, 0, FUEL, [0; 4], ar.0)?;
+    Ok(CallRun { execution, request: req_stream, response: resp_stream })
+}
+
+/// The composed book's settled root: the book sponge's hash of the two directions' roots
+/// ([`settled_root`] of each secret's commitment and its records' chain digest), then of that and
+/// the request layout's digest.
+pub fn call_settled_root(request: (&[u8; 32], &[Vec<u8>]), response: (&[u8; 32], &[Vec<u8>]), blocks: &[[u64; 4]]) -> Result<[u64; 4], SemVmError> {
+    let r = settled_root(response.0, &chain_digest(response.1)?);
+    let q = settled_root(request.0, &chain_digest(request.1)?);
+    let d = SPONGE.hash64([r[0], r[1], r[2], r[3], q[0], q[1], q[2], q[3]]);
+    let l = crate::witnessed_text::layout_digest(SPONGE, [0; 4], blocks);
+    Ok(SPONGE.hash64([d[0], d[1], d[2], d[3], l[0], l[1], l[2], l[3]]))
+}
+
+/// What a verifier checks of a call's statement beside the proof: the entry `call_root` on the
+/// call advice ended `Ok` and settled the root of the statement's `cats_commit` and
+/// `sats_commit` (`request.0`, `response.0`), the records it holds, and the template's layout.
+pub fn check_call_statement(stmt: &SemVmStatement, request: (&[u8; 32], &[Vec<u8>]), response: (&[u8; 32], &[Vec<u8>]), blocks: &[[u64; 4]]) -> Result<(), SemVmError> {
+    let want = call_settled_root(request, response, blocks)?;
+    if stmt.entry_region != CALL_ROOT
+        || stmt.arg0 != ROOT_ADVICE
+        || stmt.arg1 != 0
+        || stmt.fuel_limit != FUEL
+        || stmt.pre_root != [0; 4]
+        || stmt.outcome != SemOutcome::Ok
+        || stmt.settled_root != want
+    {
+        return Err(SemVmError::InvalidStatement("not the witnessed-call statement of these records and template".into()));
+    }
+    Ok(())
 }

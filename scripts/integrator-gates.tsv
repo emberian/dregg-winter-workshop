@@ -96,6 +96,7 @@ sp-ssp1	panzk-zkvm	lib	-	word_ivc::arena::tests::hol_env_entry_receipt	heavy	DSI
 sp-ssp1	panzk-zkvm	lib	-	word_ivc::arena::projection::tests::false_route_receipt	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-ssp1	panzk-zkvm	lib	-	word_ivc::arena::projection::tests::same_observation_two_receipts	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-ssp1	panzk-zkvm	lib	-	word_ivc::arena::projection::requests::tests::mixed_arity_and_policy	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	panzk-zkvm	lib	-	word_ivc::sem::tests lair::tests::journal::induction::registration	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 wibe	dreggference-sdk	test:mesh_release	-	role_and_two_seats_deliver_one_bounded_delegation vm_and_role_keys_agree_on_canonical_scopes	light	-	-
 wibe	dsig-dark-coord	lib	-	authmesh_gate	light	-	-
 pyret-g2	dreggference-sdk	test:personal_continuation	-	fill_evidence_on_local_osaka	heavy	-	--ignored --exact --nocapture
@@ -141,7 +142,7 @@ sp-join	dsig-sheetpan	lib	-	two_duplexes_share_one_tape lifted_transcript_matche
 curves	dsig-curves	test:fieldmul	-	fieldmul	light	-	--nocapture
 curves	dsig-curves	test:ed25519	-	ed25519_accepts ed25519_rejects	light	-	--nocapture
 intmul	dsig-curves	test:unit_costs	-	measure_mul_rows measure_wide_mul_rows measure_carry_rows measure_field_multiplications	heavy	DSIG_SLAB_TRACE=1	--ignored --nocapture --test-threads=1
-curves	dsig-curves	test:ed25519	-	measure_ed25519_proof	heavy	-	--ignored --nocapture
+intmul	dsig-curves	test:ed25519	-	measure_ed25519_proof	heavy	DSIG_SLAB_TRACE=1	--ignored --nocapture
 mesh-offers	dreggference-node	example:offer_fixture	-	signed_fixture_offers_meet_the_registry_the_fixture_packs	light	-	-
 mesh-ledger	dreggference-sdk	test:pool5_ledger_litesvm	-	retained_ticket_reserves_room_and_releases_with_its_spend	light	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 mesh-ledger	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	litesvm_sbfv3_opcode102	light	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
@@ -177,16 +178,15 @@ solana-lift	panzk-zkvm	test:cycle_spl_transfer	-	step_program_matches_the_refere
 certcall-text	panzk-zkvm	test:witnessed_text	-	str_check_ req_check_	light	-	--nocapture
 certcall-text	panzk-zkvm	lib	-	witnessed_text::	light	-	-
 sp-join	panzk-zkvm	test:cycle_merge	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
-sp-join	dsig-sheetpan	lib	-	cycle_key:: uniform:: work::tests dynamic_header	light	-	-
+sp-join	dsig-sheetpan	lib	-	cycle_key:: uniform:: work::tests dynamic_header line_quotient	light	-	-
 wibe	dreggference-node	bin:dreggfi-devnetd	-	authmesh_gate_and_presentation_json_decode_to_the_seat_shapes	light	-	-
 mesh-fiat	path:dreggference/crates/dreggference-fiat	lib	-	linked_decisions_match_the_lean_evaluation	light	-	-
-certcall-records	panzk-zkvm	test:witnessed_call_records	-	one_direction_opens_in_a_hiding_proof_and_verifies a_statement_for_other_records_or_another_secret_is_not_this_proofs the_notarized_call_opens_in_both_directions_against_its_signed_commitments	heavy	-	--nocapture
-zkinfer	dsig-hypergraph	test:clear_infer	-	measure_a_model_file	heavy	DSIG_CLEAR_INFER_BUNDLE=tests/measure/nano16.cbor	--ignored --nocapture
+certcall-records	panzk-zkvm	test:witnessed_call_records	-	one_direction_opens_in_a_hiding_proof_and_verifies a_statement_for_other_records_or_another_secret_is_not_this_proofs the_notarized_call_opens_in_both_directions_against_its_signed_commitments one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof	heavy	-	--nocapture
+zkinfer	dsig-hypergraph	test:clear_infer	-	measure_a_model_file	heavy	DSIG_CLEAR_INFER_BUNDLE=tests/measure/small.cbor	--ignored --nocapture
 hashco	panzk-zkvm	test:hash_cost	-	-	heavy	HASH_COST_DIR=/home/hbox/lanes/dww-integ/hash-cost DSIG_THREADS=16 RAYON_NUM_THREADS=16	--ignored --nocapture --test-threads=1
-sidecar	dsig-circle-p256	lib	-	roundtrip fft_matches low_degree eq_table mac_link gkr montgomery_fields qcr1 rfc6979 ed25519_sidecar secp256k1_sidecar ecfft_25519 multi_round batch_params	light	-	-
+sidecar	dsig-circle-p256	lib	-	roundtrip fft_matches low_degree eq_table mac_link gkr montgomery_fields qcr1 rfc6979 ed25519_sidecar secp256k1_sidecar ecfft_25519 multi_round batch_params pinned_ecfft	light	-	-
 sidecar	dsig-circle-p256	test:lean_concrete_security	-	deployed_params	light	-	-
 sidecar	dsig-circle-p256	test:measure	-	measure_circle_p256	heavy	-	--ignored --nocapture --test-threads=1
-sidecar	dsig-circle-p256	test:measure	-	ecfft_search	heavy	ECFFT_TARGET=22	--ignored --nocapture --test-threads=1
 sidecar	dsig-circle-p256	test:measure	-	measure_ed25519_batch	heavy	ED25519_N=1,16,64,256	--ignored --nocapture --test-threads=1
 hashco	dsig-slab	lib	-	arx::	light	-	--nocapture
 intmul	dsig-slab	lib	-	intmul::tests::	light	-	-
@@ -216,3 +216,7 @@ provercore	dsig-binfield	test:kernel_bench	-	-	light	DSIG_THREADS=1	--ignored --
 solcons-join	panzk-zkvm	test:solana_fold_join	-	join_closes_a_captured_bank_at_agaves_frozen_bank_hash	light	-	--nocapture
 provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	light	-	-
 provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	light	DSIG_CLMUL=portable	-
+zkinfer	dreggference-node	lib	-	open_agent::tests::a_thought_is_kept_on_its_proof_with_no_worker open_agent::tests::mail_is_sealed_thought_about_paid_for_and_kept	light	-	--nocapture
+zkinfer	dsig-hypergraph	test:clear_infer	-	measure_a_model_file	heavy	DSIG_CLEAR_INFER_BUNDLE=tests/measure/small-2-7.cbor	--ignored --nocapture
+zkinfer	dsig-hypergraph	test:clear_infer	-	measure_a_model_file	heavy	DSIG_CLEAR_INFER_BUNDLE=tests/measure/tiny.cbor	--ignored --nocapture
+certcall-receipt-zkvm	dsig-dark-coord	lib	-	drgwibe1_	heavy	-	-
