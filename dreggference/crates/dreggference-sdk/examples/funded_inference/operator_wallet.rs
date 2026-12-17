@@ -191,3 +191,77 @@ pub(crate) fn for_payout(id: u8) -> Result<Zeroizing<Word>> {
         None => Ok(Zeroizing::new(super::worker_prf()?)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn scratch() -> Scratch {
+        let name = draw_os_bytes::<8>().unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let root = env::temp_dir().canonicalize().unwrap().join(format!("r1-wallet-{name}"));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        Scratch(root)
+    }
+
+    /// The custody file controls: initialization never replaces a key, a
+    /// lost reply re-exports the same descriptor, and the private key is
+    /// refused under another operator ID, group or world permissions, a
+    /// second link or trailing bytes.
+    #[test]
+    fn payout_key_is_created_once_and_read_only_when_private() {
+        let s = scratch();
+        let dir = s.0.join("43");
+        assert!(init(43, Path::new("relative")).is_err());
+        assert!(init(44, &s.0.join("44")).is_err());
+        init(43, &dir).unwrap();
+        let prf = dir.join("prf");
+        let first = descriptor(*open(&prf, 43).unwrap()).unwrap();
+        assert!(init(43, &dir).is_err());
+        assert!(descriptor(*open(&prf, 43).unwrap()).unwrap() == first);
+        assert!(open(&prf, 45).is_err());
+
+        fs::set_permissions(&prf, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(open(&prf, 43).is_err());
+        fs::set_permissions(&prf, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(open(&prf, 43).is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = s.0.join("link");
+        fs::hard_link(&prf, &link).unwrap();
+        assert!(open(&prf, 43).is_err());
+        fs::remove_file(&link).unwrap();
+        assert!(descriptor(*open(&prf, 43).unwrap()).unwrap() == first);
+        File::options().append(true).open(&prf).unwrap().write_all(b"!").unwrap();
+        assert!(open(&prf, 43).is_err());
+    }
+
+    /// A public roster entry is accepted only for its own operator ID, in
+    /// the exact length, and never for a fixture payout identity.
+    #[test]
+    fn roster_entries_bind_their_operator_and_shape() {
+        let s = scratch();
+        init(43, &s.0.join("43")).unwrap();
+        let d = descriptor(*open(&s.0.join("43/prf"), 43).unwrap()).unwrap();
+        let roster = s.0.join("roster");
+        fs::DirBuilder::new().mode(0o700).create(&roster).unwrap();
+        let entry = encode(43, &d);
+        fs::write(roster.join("43.wallet"), &entry).unwrap();
+        assert!(public(&roster, 43).unwrap() == d);
+        assert!(public(&roster, 45).is_err());
+        fs::write(roster.join("45.wallet"), &entry).unwrap();
+        assert!(public(&roster, 45).is_err());
+        fs::write(roster.join("43.wallet"), [entry.as_slice(), b"!"].concat()).unwrap();
+        assert!(public(&roster, 43).is_err());
+        fs::write(roster.join("43.wallet"), &entry[..entry.len() - 1]).unwrap();
+        assert!(public(&roster, 43).is_err());
+        fs::write(roster.join("43.wallet"), encode(43, &descriptor([43; 32]).unwrap())).unwrap();
+        assert!(public(&roster, 43).is_err());
+    }
+}

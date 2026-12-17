@@ -62,9 +62,7 @@ Run with the [compact order environment](market-node.md), absolute
 executable paths and fresh short directory names.
 
 ```sh
-swarm-build taskset -c 6,7 scripts/compute-custody-check custody-check
-DREGG_TEST_OPERATOR_WALLETS=1 swarm-build taskset -c 4,5 scripts/check-compact-order custody-finish finish
-DREGG_TEST_OPERATOR_WALLETS=1 swarm-build taskset -c 4,5 scripts/check-compact-order custody-twice twice
+cargo test --locked -j4 -p dreggference-sdk --example private_purchase operator_wallet
 ```
 
 The decisive negative control uses a **different valid wallet with the

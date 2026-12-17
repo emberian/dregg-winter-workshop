@@ -99,21 +99,6 @@ fn validate(r: &ReservationRequest, channel: &Channel) -> Result<()> {
     Ok(())
 }
 
-fn retain_activation(
-    dir: &Path,
-    r: &ReservationRequest,
-    channel: &Channel,
-    sig: &Acceptance,
-) -> Result<()> {
-    let key = Zeroizing::new(sha256(&[
-        b"private-link/key/v2",
-        &channel[..],
-        &r.to_bytes()?,
-        sig,
-    ]));
-    retain(dir, "activation.key", &key[..])
-}
-
 pub(super) fn check_saved(dir: &Path, r: &ReservationRequest, pin: &Public) -> Result<()> {
     r1::check(r, pin, &exact(&dir.join("acceptance"), true)?)?;
     validate(r, &Zeroizing::new(exact(&dir.join("channel"), true)?))
@@ -150,8 +135,6 @@ pub(super) fn accept(signer: &Signer, mut socket: UnixStream) -> Result<()> {
         return Err("lost earned channel".into());
     }
     retain(&dir, "channel", &channel[..])?;
-    retain_activation(&dir, &r, &channel, &acceptance)?;
-    retain(&dir, "activation.pin", &channel[56..88])?;
     let ack = sha256(&[ACK, &challenge, &channel[..]]);
     socket.write_all(
         &signer
@@ -233,7 +216,6 @@ pub(crate) fn provision(
         &r,
         &channel,
     )?;
-    retain_activation(dir, &r, &channel, &sig)?;
     Ok((r, sig))
 }
 
