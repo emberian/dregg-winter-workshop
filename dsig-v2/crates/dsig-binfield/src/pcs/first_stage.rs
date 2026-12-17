@@ -47,7 +47,7 @@
 
 use super::{
     BinExt, BinTranscript, GF2_64, OpeningCoins, PhiLut, RoundMessage, StreamingEq, WordClaim, block_message, dot, dot_gf64,
-    extract_bits, fold_challenge, lane_evals_by, mul_add_slice, par, times_y_odd_ext, xor_messages,
+    extract_bits, fold_challenge, lane_evals_by, lane_evals_multi, mul_add_slice, par, times_y_odd_ext, xor_messages,
 };
 
 /// The passes of the first stage over the committed coefficients `p` (`2^n` `GF(2^64)` words),
@@ -59,6 +59,11 @@ pub trait StageCoeffs {
     /// The block lanes `lanes[b][u] = sum_h bit_u(p(h, b)) hi(h)` for each `b < 2^k`, `hi` the
     /// weights of the `2^(n-k)` blocks.
     fn banks(&self, hi: &StreamingEq, k: usize) -> Vec<[BinExt; 64]>;
+    /// [`Self::banks`] for several weights (`out[i]` under `his[i]`), in one pass where the
+    /// state can share it.
+    fn banks_many(&self, his: &[&StreamingEq], k: usize) -> Vec<Vec<[BinExt; 64]>> {
+        his.iter().map(|hi| self.banks(hi, k)).collect()
+    }
     /// `out[h] = sum_(from <= b < 2^k) row[b] p(h, b)` for each block `h` (`row.len() = 2^k`).
     fn block_dots(&self, row: &[BinExt], from: usize, k: usize) -> Vec<BinExt>;
     /// The words of the blocks `h <= mask_hi` (every set bit of `h` set in `mask_hi`), in
@@ -73,6 +78,10 @@ impl StageCoeffs for [GF2_64] {
 
     fn banks(&self, hi: &StreamingEq, k: usize) -> Vec<[BinExt; 64]> {
         lane_evals_by(self.len() >> k, 1 << k, |c| self[c].0, hi)
+    }
+
+    fn banks_many(&self, his: &[&StreamingEq], k: usize) -> Vec<Vec<[BinExt; 64]>> {
+        lane_evals_multi(self.len() >> k, 1 << k, |c| self[c].0, his)
     }
 
     fn block_dots(&self, row: &[BinExt], from: usize, k: usize) -> Vec<BinExt> {
@@ -113,6 +122,19 @@ impl ClaimBanks {
         let hi = StreamingEq::new_monomial(&z[6 + k..]);
         let lanes = coeffs.banks(&hi, k);
         Self { lanes, lo: crate::poly::monomial_table(&z[6..6 + k]), hi }
+    }
+
+    /// [`Self::new`] for several claims at once: one pass over the words for all of them
+    /// ([`StageCoeffs::banks_many`]).
+    pub fn many<C: StageCoeffs + ?Sized>(coeffs: &C, zs: &[&[BinExt]], k: usize) -> Vec<Self> {
+        let his: Vec<StreamingEq> = zs.iter().map(|z| StreamingEq::new_monomial(&z[6 + k..])).collect();
+        let refs: Vec<&StreamingEq> = his.iter().collect();
+        let lanes = if zs.is_empty() { Vec::new() } else { coeffs.banks_many(&refs, k) };
+        zs.iter()
+            .zip(his)
+            .zip(lanes)
+            .map(|((z, hi), lanes)| Self { lanes, lo: crate::poly::monomial_table(&z[6..6 + k]), hi })
+            .collect()
     }
 
     /// The lanes the transcript absorbs: `s_u = sum_b z_lo^b lanes[b][u]`.
@@ -385,7 +407,7 @@ impl<C: StageCoeffs + ?Sized> StageColumns for HostColumns<'_, C> {
             }
         });
         let tau = &self.tau;
-        let lanes = his.iter().map(|hi| lane_evals_by(h_len, 5, |w| tau[w / 5].0[w % 5].0, hi)).collect();
+        let lanes = if his.is_empty() { Vec::new() } else { lane_evals_multi(h_len, 5, |w| tau[w / 5].0[w % 5].0, his) };
         Column { last: l_tab[h_len - 1], lanes, at: at.iter().map(|&h| tau[h]).collect() }
     }
 

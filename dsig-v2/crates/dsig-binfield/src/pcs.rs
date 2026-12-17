@@ -1422,6 +1422,13 @@ impl first_stage::StageCoeffs for BinProverState {
         }
     }
 
+    fn banks_many(&self, his: &[&StreamingEq], k: usize) -> Vec<Vec<[BinExt; 64]>> {
+        match &self.accel {
+            Some(accel) => accel.with(|a| his.iter().map(|hi| a.banks(hi, k)).collect()),
+            None => self.coeffs[..].banks_many(his, k),
+        }
+    }
+
     fn block_dots(&self, row: &[BinExt], from: usize, k: usize) -> Vec<BinExt> {
         match &self.accel {
             Some(accel) => accel.with(|a| a.block_dots(row, from, k)),
@@ -2653,19 +2660,41 @@ pub fn lane_evals_strided(
 /// [`lane_evals_strided`] with the row weights of `eq_hi` (`eq(z_hi, .)`, or the monomials
 /// `z_hi^c` for rows of coefficients).
 fn lane_evals_by(n_rows: usize, stride: usize, word: impl Fn(usize) -> u64 + Sync, eq_hi: &StreamingEq) -> Vec<[BinExt; 64]> {
-    assert_eq!(n_rows, eq_hi.total_len(), "one row per point of the high cube");
+    lane_evals_multi(n_rows, stride, word, &[eq_hi]).pop().expect("one weight")
+}
+
+/// [`lane_evals_by`] for several row weights at once (`eqs`, one split of the cube): one pass
+/// over the words for as many weights as a block's partial sums keep in cache, each group of 64
+/// rows read and transposed once for all of them; `out[i][q]` are the lanes of word `q` of a row
+/// under `eqs[i]`.
+pub(crate) fn lane_evals_multi(n_rows: usize, stride: usize, word: impl Fn(usize) -> u64 + Sync, eqs: &[&StreamingEq]) -> Vec<Vec<[BinExt; 64]>> {
+    assert!(!eqs.is_empty(), "one weight at least");
+    assert!(eqs.iter().all(|e| e.total_len() == n_rows), "one row per point of the high cube");
     assert!(stride >= 1, "at least one word per row");
-    let lo = eq_hi.lo_table();
-    let lo_len = lo.len();
+    // A block's partial sums of all the weights stay in a core's L2 (256 KiB): more weights than
+    // that go in several passes.
+    let per_weight = stride * 64 * core::mem::size_of::<BinExt>();
+    let fit = ((256usize << 10) / per_weight).max(1);
+    eqs.chunks(fit).flat_map(|group| lane_evals_group(n_rows, stride, &word, group)).collect()
+}
+
+/// [`lane_evals_multi`] for one group of weights, in one pass.
+fn lane_evals_group(n_rows: usize, stride: usize, word: &(impl Fn(usize) -> u64 + Sync), eqs: &[&StreamingEq]) -> Vec<Vec<[BinExt; 64]>> {
+    let los: Vec<&[BinExt]> = eqs.iter().map(|e| e.lo_table()).collect();
+    let lo_len = los[0].len();
+    assert!(los.iter().all(|l| l.len() == lo_len), "the weights split the cube alike");
+    let ne = eqs.len();
     if lo_len < 8 {
-        let mut acc = vec![[BinExt::ZERO; 64]; stride];
+        let mut acc = vec![vec![[BinExt::ZERO; 64]; stride]; ne];
         for y in 0..n_rows {
-            let e = eq_hi.eval_at(y);
-            for (q, a) in acc.iter_mut().enumerate() {
-                let mut w = word(y * stride + q);
-                while w != 0 {
-                    a[w.trailing_zeros() as usize] ^= e;
-                    w &= w - 1;
+            for (eq_hi, acc) in eqs.iter().zip(acc.iter_mut()) {
+                let e = eq_hi.eval_at(y);
+                for (q, a) in acc.iter_mut().enumerate() {
+                    let mut w = word(y * stride + q);
+                    while w != 0 {
+                        a[w.trailing_zeros() as usize] ^= e;
+                        w &= w - 1;
+                    }
                 }
             }
         }
@@ -2674,28 +2703,35 @@ fn lane_evals_by(n_rows: usize, stride: usize, word: impl Fn(usize) -> u64 + Syn
     dsig_field::traffic::stream(n_rows * stride * core::mem::size_of::<u64>(), 0);
     let g_rows = lo_len.min(64);
     let groups = lo_len / g_rows;
-    let maps: Vec<WordBitMap> = (0..groups)
-        .map(|g| {
-            let mut wts = [BinExt::ZERO; 64];
-            wts[..g_rows].copy_from_slice(&lo[g * g_rows..(g + 1) * g_rows]);
-            WordBitMap::new(&wts)
+    // `maps[i][g]`: weight `i`'s low weights of group `g` of a block.
+    let maps: Vec<Vec<WordBitMap>> = los
+        .iter()
+        .map(|lo| {
+            (0..groups)
+                .map(|g| {
+                    let mut wts = [BinExt::ZERO; 64];
+                    wts[..g_rows].copy_from_slice(&lo[g * g_rows..(g + 1) * g_rows]);
+                    WordBitMap::new(&wts)
+                })
+                .collect()
         })
         .collect();
-    // Per worker: the running sums, and one block's partial sums with their nonzero flags.
-    let fresh = || (vec![[BinExt::ZERO; 64]; stride], vec![[BinExt::ZERO; 64]; stride], vec![false; stride]);
+    // Per worker: the running sums and one block's partial sums (per weight, per word of a
+    // row), and the words with a nonzero bit in the block.
+    let fresh = || (vec![vec![[BinExt::ZERO; 64]; stride]; ne], vec![vec![[BinExt::ZERO; 64]; stride]; ne], vec![false; stride]);
     let (acc, _, _) = par::fold_range(
         n_rows / lo_len,
         1,
         fresh,
         |(mut acc, mut part, mut any), blk| {
-            let scale = eq_hi.block_scale(blk);
-            if scale == BinExt::ZERO {
+            let scales: Vec<BinExt> = eqs.iter().map(|e| e.block_scale(blk)).collect();
+            if scales.iter().all(|&x| x == BinExt::ZERO) {
                 return (acc, part, any);
             }
             let base = blk * lo_len;
-            part.iter_mut().for_each(|p| *p = [BinExt::ZERO; 64]);
+            part.iter_mut().flatten().for_each(|p| *p = [BinExt::ZERO; 64]);
             any.iter_mut().for_each(|a| *a = false);
-            for (g, map) in maps.iter().enumerate() {
+            for g in 0..groups {
                 let row = base + g_rows * g;
                 for q in 0..stride {
                     let mut planes = [0u64; 64];
@@ -2710,29 +2746,41 @@ fn lane_evals_by(n_rows: usize, stride: usize, word: impl Fn(usize) -> u64 + Syn
                     }
                     any[q] = true;
                     transpose64(&mut planes);
-                    let dst = &mut part[q];
                     for c in 0..8usize {
                         let chunk: &[u64; 8] = planes[8 * c..8 * c + 8].try_into().expect("8 planes");
                         if chunk.iter().any(|&x| x != 0) {
-                            let vals = map.eval8(chunk);
-                            for i in 0..8 {
-                                dst[8 * c + i] ^= vals[i];
+                            for (i, maps) in maps.iter().enumerate() {
+                                if scales[i] == BinExt::ZERO {
+                                    continue;
+                                }
+                                let vals = maps[g].eval8(chunk);
+                                let dst = &mut part[i][q];
+                                for t in 0..8 {
+                                    dst[8 * c + t] ^= vals[t];
+                                }
                             }
                         }
                     }
                 }
             }
-            for q in 0..stride {
-                if any[q] {
-                    mul_add_slice(scale, &part[q], &mut acc[q]);
+            for (i, &scale) in scales.iter().enumerate() {
+                if scale == BinExt::ZERO {
+                    continue;
+                }
+                for q in 0..stride {
+                    if any[q] {
+                        mul_add_slice(scale, &part[i][q], &mut acc[i][q]);
+                    }
                 }
             }
             (acc, part, any)
         },
         |(mut a, p, f), (b, _, _)| {
-            for (x, y) in a.iter_mut().zip(&b) {
-                for u in 0..64 {
-                    x[u] ^= y[u];
+            for (xs, ys) in a.iter_mut().zip(&b) {
+                for (x, y) in xs.iter_mut().zip(ys) {
+                    for u in 0..64 {
+                        x[u] ^= y[u];
+                    }
                 }
             }
             (a, p, f)
@@ -2971,7 +3019,8 @@ fn open_pre_and_post(
     //    positions is `s^(i)`.
     let coeffs = &state.coeffs[..];
     let k0 = params.fold_schedule[0];
-    let banks: Vec<first_stage::ClaimBanks> = claims.iter().map(|(z, _)| first_stage::ClaimBanks::new(coeffs, z, k0)).collect();
+    let zs: Vec<&[BinExt]> = claims.iter().map(|(z, _)| &z[..]).collect();
+    let banks = first_stage::ClaimBanks::many(coeffs, &zs, k0);
     let mut lane_evals = Vec::with_capacity(claims.len());
     for bank in &banks {
         let s_vec = bank.lanes();
@@ -4116,6 +4165,37 @@ mod tests {
         let (q3, v3) = plain_fold(&q2, &v2, r, None);
         assert!(p3 == q3 && w3 == v3);
         assert_eq!(msg3, message(&q3, &v3, None));
+    }
+
+    /// Lanes under several weights in one pass are each weight's lanes alone: one and five words a
+    /// row, cubes split below and above 64 rows a group, a weight whose high blocks are zero.
+    #[test]
+    fn lanes_of_several_weights_are_each_weights_lanes() {
+        let mut rng = SplitMix64::new(0x1A7E);
+        for (vars, stride) in [(2usize, 1usize), (9, 5), (12, 1), (14, 5), (16, 3)] {
+            let words: Vec<u64> = (0..stride << vars).map(|i| if i % 7 == 3 { 0 } else { rng.next_u64() }).collect();
+            let mut zs: Vec<Vec<BinExt>> = (0..3).map(|_| (0..vars).map(|_| rand_ext(&mut rng)).collect()).collect();
+            zs[2][vars - 1] = BinExt::ZERO;
+            let eqs: Vec<StreamingEq> = zs.iter().enumerate().map(|(i, z)| if i == 0 { StreamingEq::new(z) } else { StreamingEq::new_monomial(z) }).collect();
+            let refs: Vec<&StreamingEq> = eqs.iter().collect();
+            let many = lane_evals_multi(1 << vars, stride, |c| words[c], &refs);
+            for (i, e) in eqs.iter().enumerate() {
+                let one = lane_evals_by(1 << vars, stride, |c| words[c], e);
+                let mut alone = vec![[BinExt::ZERO; 64]; stride];
+                for y in 0..1usize << vars {
+                    let w = e.eval_at(y);
+                    for q in 0..stride {
+                        for u in 0..64 {
+                            if words[y * stride + q] >> u & 1 == 1 {
+                                alone[q][u] ^= w;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(many[i], alone, "vars {vars} stride {stride} weight {i}");
+                assert_eq!(one, alone, "vars {vars} stride {stride} weight {i} alone");
+            }
+        }
     }
 
     /// The commitment's two tile chains ([`commit_tables`]) give the coefficients, the code and the
