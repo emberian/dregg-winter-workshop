@@ -127,6 +127,16 @@ dreggference/posters/*.pdf
 dreggference/web/public/*.wasm
 
 # emit-all (small): written by scripts/emit-all, listed in scripts/artifacts.tsv
+/rvlift/guests/elf/rv64/fib
+/rvlift/guests/elf/rv64/sha2chain
+/rvlift/guests/elf/rv64/keccakchain
+/rvlift/guests/elf/rv64/ed25519
+/rvlift/guests/elf/rv64/ecdsa
+/rvlift/guests/elf/rv32/fib
+/rvlift/guests/elf/rv32/sha2chain
+/rvlift/guests/elf/rv32/keccakchain
+/rvlift/guests/elf/rv32/ed25519
+/rvlift/guests/elf/rv32/ecdsa
 /onion/crates/dregg-onion/descriptors/onion_stamp_d16.slbc
 /solana-lift/artifacts/spl_token_transfer_checked.wprg
 /solana-lift/artifacts/spl_token_transfer_checked_elim.slbc
