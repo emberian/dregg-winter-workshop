@@ -105,7 +105,7 @@ fn prove_one(p: &Plain) -> (usize, f64, f64) {
 
 #[test]
 fn mainnet_plain_transfers_prove_and_verify() {
-    let all = [plain!("plain_24"), plain!("plain_34"), plain!("plain_35")];
+    let all = [plain!("plain_24"), plain!("plain_34"), plain!("plain_35"), plain!("plain_40")];
     let (mut bytes, mut prove, mut verify) = (0usize, 0f64, 0f64);
     for p in &all {
         let (b, pt, vt) = prove_one(p);

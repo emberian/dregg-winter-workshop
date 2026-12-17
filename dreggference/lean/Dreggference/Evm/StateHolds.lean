@@ -14,8 +14,8 @@ What it is for a Merkle-Patricia trie to hold Jaune's world state, account by ac
   its storage and the Keccak-256 of its code.
 * `Holds T st`: `T` is in Ethereum's shape; at the key of every address (`addrKey`, the nibbles
   of Keccak-256 of its 20 bytes) it holds nothing when Jaune's account there is empty (no code,
-  nonce and balance zero; an absent account reads as empty) and the account's leaf value
-  otherwise; and nothing at a key no address hashes to.
+  nonce and balance zero; an absent account reads as empty), whose storage is then empty, and
+  the account's leaf value otherwise; and nothing at a key no address hashes to.
 
 `holds_unique`: two tries holding one state are the same trie, so they have one root.
 `holds_vals`: the values a holding trie stores are short (`StateTrie.Vals`), which
@@ -47,7 +47,7 @@ def AcctHeld (acc : Account) (v : Raw) : Prop :=
 
 def Holds (T : Node) (st : State) : Prop :=
   CanonRoot 64 T ∧
-    (∀ a : Address, (st.get a).isEmpty → T.get (addrKey a) = some none) ∧
+    (∀ a : Address, (st.get a).isEmpty → T.get (addrKey a) = some none ∧ StorageTrie .empty (st.get a).storage) ∧
     (∀ a : Address, ¬ (st.get a).isEmpty → ∃ v, T.get (addrKey a) = some (some v) ∧ AcctHeld (st.get a) v) ∧
     ∀ k, k.length = 64 → (∀ a : Address, addrKey a ≠ k) → T.get k = some none
 
@@ -78,7 +78,7 @@ theorem holds_unique {T U : Node} {st : State} (hT : Holds T st) (hU : Holds U s
   by_cases hx : ∃ a : Address, addrKey a = k
   · obtain ⟨a, rfl⟩ := hx
     by_cases he : (st.get a).isEmpty
-    · rw [hT.2.1 a he, hU.2.1 a he]
+    · rw [(hT.2.1 a he).1, (hU.2.1 a he).1]
     · obtain ⟨v, hv, hav⟩ := hT.2.2.1 a he
       obtain ⟨v', hv', hav'⟩ := hU.2.2.1 a he
       rw [hv, hv', acctHeld_fun hav hav']
@@ -184,7 +184,7 @@ theorem holds_vals {T : Node} {st : State} (h : Holds T st) : Vals T := by
   by_cases hx : ∃ a : Address, addrKey a = k
   · obtain ⟨a, rfl⟩ := hx
     by_cases he : (st.get a).isEmpty
-    · rw [h.2.1 a he] at hk; cases hk
+    · rw [(h.2.1 a he).1] at hk; cases hk
     · obtain ⟨v', hv', hav⟩ := h.2.2.1 a he
       rw [hk] at hv'; cases hv'
       exact acctHeld_small hav
@@ -222,8 +222,13 @@ theorem addr_word_bytes (a : Address) (x : U256) (h : x.toNat = a.toNat) : x.toB
 
 /-! ## Instances -/
 
+theorem storageTrie_empty : StorageTrie .empty Storage.empty :=
+  ⟨.inl rfl, fun x => by simp [cell, Storage.get, Storage.empty]; decide, fun _ _ _ => by simp⟩
+
 example : Holds .empty ∅ := by
-  refine ⟨.inl rfl, fun _ _ => by simp, fun a ha => absurd ?_ ha, fun _ _ _ => by simp⟩
+  have he : ∀ a : Address, State.get ∅ a = Account.nil := fun _ => rfl
+  refine ⟨.inl rfl, fun a _ => ⟨by simp, by rw [he]; exact storageTrie_empty⟩, fun a ha => absurd ?_ ha,
+    fun _ _ _ => by simp⟩
   show (State.get ∅ a).isEmpty
   simp [State.get, Account.isEmpty, Account.nil]; rfl
 

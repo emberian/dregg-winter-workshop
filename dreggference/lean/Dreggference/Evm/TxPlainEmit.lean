@@ -19,14 +19,14 @@ when Jaune left it empty), so the trie's root is the state root after every tran
 root after the last step is checked against header `N`'s state root.
 
 For every transaction it classifies whether it is a plain transfer in `plainTxCircuit`'s case
-(EIP-1559, no call data, no access list, a recipient without code that exists, not below
-`2 ^ 16`, the sender, recipient and coinbase distinct and existing, a gas limit below `2 ^ 24`)
+(EIP-1559, no call data, no access list, a recipient without code, existing or new with a
+nonzero value and a key that ends at an empty child of a branch, not below `2 ^ 16`, the sender, recipient and coinbase distinct and existing, a gas limit below `2 ^ 24`)
 and, for each that is, computes the circuit's shape and its public and private input words from
 the trie before it: the three accounts' leaves and the child digests along their paths, the
 roots between the three updates. It checks the root after the three updates is the trie's root
 after Jaune's run of the transaction.
 
-The first `count` (default 3) are written as `<outDir>/plain_<index>.slcl`, `.run`
+The first `count` (default 3), and the first to a new account, are written as `<outDir>/plain_<index>.slcl`, `.run`
 (`TrieCall.emitCalls`, the Keccak permutations as coprocessor calls), `.pub` (the 48 public
 words) and `.sec` (the private inputs), and every one's shape and size is printed.
 -/
@@ -126,6 +126,17 @@ def pathShape : Node → List Nat → Option (List (List Bool))
   | .leaf p _, k => if p = k then some [] else none
   | _, _ => none
 
+/-- For a key the trie lacks: the child patterns of the branches above the branch whose child
+at the key's nibble is empty, that branch's pattern and the nibble; `none` when the path meets a
+leaf (a leaf split), an extension or a stub. -/
+def insShape : Node → List Nat → Option (List (List Bool) × List Bool × Nat)
+  | .branch cs, i :: k =>
+    if (cs.getD i .empty).isEmpty then some ([], cs.map (fun c => !c.isEmpty), i)
+    else do
+      let (u, ks, j) ← insShape (cs.getD i .empty) k
+      return ((cs.map fun c => !c.isEmpty) :: u, ks, j)
+  | _, _ => none
+
 /-- The account at `key` in `T`, decoded. -/
 def accountAt (T : Node) (key : List Nat) : Except String TrieAccount := do
   match T.get key with
@@ -155,7 +166,7 @@ def notPlain (block : BlockContext) (s : State) (tx : Jaune.Transaction) (snd : 
     else if t.toNat < 65536 then some "plain, to an address below 2^16"
     else if t == snd || t == block.coinbase || snd == block.coinbase then some "plain, two of the three accounts the same"
     else if (s.get snd).code.size != 0 then some "plain, from a sender with a delegation designator"
-    else if decide (s.get t).isEmpty then some "plain, to a new account"
+    else if decide (s.get t).isEmpty && tx.value == 0 then some "plain, value zero to an absent account"
     else if decide (s.get block.coinbase).isEmpty then some "plain, coinbase absent"
     else if tx.gasLimit ≥ 2 ^ 24 then some "plain, gas limit at least 2^24"
     else none
@@ -183,26 +194,36 @@ def plainWords (block : BlockContext) (tx : Jaune.Transaction) (snd : Address) (
   let ss := word32 aS.storageRoot
   let bs' := aS.balance - 21000 * eff - tx.value
   let uS ← update T ks (acctVal (aS.nonce + 1) bs' ss (kec []))
-  let aT ← accountAt uS.after kt
-  let st := word32 aT.storageRoot
-  let bt' := aT.balance + tx.value
-  let uT ← update uS.after kt (acctVal aT.nonce bt' st (kec []))
-  let aC ← accountAt uT.after kc
+  let (rcp, tWords, tKids, afterT) ← match uS.after.get kt with
+    | some none => do
+      let some (upper, ks, i) := insShape uS.after kt | throw "a new recipient's key meets another leaf (a leaf split)"
+      let v' := acctVal 0 tx.value (kec [0x80]) (kec [])
+      let some T' := uS.after.put kt v' | throw "the insert meets a stub"
+      pure (RcpShape.new ⟨upper, ks, i, Cls.zero, Cls.of tx.value⟩, List.replicate 12 (0 : UInt64),
+        Weth9Trie.kidWords uS.after kt (upper ++ [ks]), T')
+    | _ => do
+      let aT ← accountAt uS.after kt
+      let st := word32 aT.storageRoot
+      let bt' := aT.balance + tx.value
+      let uT ← update uS.after kt (acctVal aT.nonce bt' st (kec []))
+      pure (RcpShape.old ⟨uT.shape, Cls.of aT.nonce, Cls.of aT.balance, Cls.of aT.nonce, Cls.of bt'⟩,
+        limbs aT.nonce ++ limbs aT.balance ++ leWs st, uT.kids, uT.after)
+  let aC ← accountAt afterT kc
   let sc := word32 aC.storageRoot
   let cc := word32 aC.codeHash
   let bc' := aC.balance + 21000 * (eff - base)
-  let uC ← update uT.after kc (acctVal aC.nonce bc' sc cc)
+  let uC ← update afterT kc (acctVal aC.nonce bc' sc cc)
   let S : PlainShape :=
     { snd := ⟨uS.shape, Cls.of aS.nonce, Cls.of aS.balance, Cls.of (aS.nonce + 1), Cls.of bs'⟩
-      rcp := ⟨uT.shape, Cls.of aT.nonce, Cls.of aT.balance, Cls.of aT.nonce, Cls.of bt'⟩
+      rcp := rcp
       cb := ⟨uC.shape, Cls.of aC.nonce, Cls.of aC.balance, Cls.of aC.nonce, Cls.of bc'⟩ }
   unless S.ok do throw "the shape is not one the circuit takes"
   let pub := leWs (rootOf T) ++ leWs (rootOf uC.after) ++ limbs snd.toNat ++ limbs t.toNat ++ limbs cb.toNat ++
     limbs tx.value ++ limbs maxFee ++ limbs prio ++ limbs base ++ limbs tx.nonce.toNat ++
     limbs tx.gasLimit ++ limbs 21000
-  let sec := leWs (rootOf uS.after) ++ leWs (rootOf uT.after) ++ limbs aS.balance ++ leWs ss ++
-    limbs aT.nonce ++ limbs aT.balance ++ leWs st ++ limbs aC.nonce ++ limbs aC.balance ++ leWs sc ++ leWs cc ++
-    uS.kids ++ uT.kids ++ uC.kids
+  let sec := leWs (rootOf uS.after) ++ leWs (rootOf afterT) ++ limbs aS.balance ++ leWs ss ++
+    tWords ++ limbs aC.nonce ++ limbs aC.balance ++ leWs sc ++ leWs cc ++
+    uS.kids ++ tKids ++ uC.kids
   return (S, pub, sec, uC.after)
 
 def bytesOf (ws : List UInt64) : ByteArray := ws.foldl (fun b (x : UInt64) =>
@@ -234,6 +255,8 @@ def run (dir out : String) (count : Nat) : IO UInt32 := do
   IO.FS.createDirAll out
   let mut accepted := 0
   let mut emitted := 0
+  let mut emittedNew := 0
+  let mut plainNew := 0
   let mut plain := 0
   let mut reasons : Std.HashMap String Nat := {}
   for raw in r.transactions, i in [0:r.transactions.size] do
@@ -254,20 +277,17 @@ def run (dir out : String) (count : Nat) : IO UInt32 := do
       match notPlain block before tx snd with
       | some why => reasons := reasons.insert why (reasons.getD why 0 + 1)
       | none =>
-        let (shape, pub, sec, after) ← liftE s!"tx {i}" (plainWords block tx snd T)
+        match plainWords block tx snd T with
+        | .error why => reasons := reasons.insert s!"plain: {why}" (reasons.getD s!"plain: {why}" 0 + 1)
+        | .ok (shape, pub, sec, after) =>
         unless rootOf after = rootOf T' do
-          let changed := r.touched.filter fun t => !(before.get t.address).nonce.toNat.beq (p.state.get t.address).nonce.toNat ||
-            !(before.get t.address).balance.toNat.beq (p.state.get t.address).balance.toNat
-          let show1 (a : Address) := s!"0x{a.toHex} n {(before.get a).nonce.toNat}->{(p.state.get a).nonce.toNat} b {(before.get a).balance.toNat}->{(p.state.get a).balance.toNat}"
-          let ts := match tx.type with | .eip1559 _ _ _ (some t) _ => [snd, t, block.coinbase] | _ => [snd]
-          let diff := ts.map fun a => (a.toHex, (after.get (accountKey a)).map (·.map Bytes.toHex), (T'.get (accountKey a)).map (·.map Bytes.toHex))
-          IO.eprintln s!"{diff}"
-          throw (IO.userError s!"tx {i}: the three updates do not give the trie after Jaune's run; sender 0x{snd.toHex}, value {tx.value}, limit {tx.gasLimit}; changed: {changed.toList.map (show1 ·.address)}")
+          throw (IO.userError s!"tx {i}: the three updates do not give the trie after Jaune's run")
         unless res.gasSettlement.gasUsed = 21000 do throw (IO.userError s!"tx {i}: gas used is not 21000")
         plain := plain + 1
-        let depths := (shape.snd.shape.length, shape.rcp.shape.length, shape.cb.shape.length)
-        IO.println s!"tx {i}: plain transfer, depths {depths}, nonce/balance shapes {repr shape.snd.n}/{repr shape.snd.b} {repr shape.rcp.n}/{repr shape.rcp.b} {repr shape.cb.n}/{repr shape.cb.b}, {sec.length} private input words"
-        if emitted < count then
+        let isNew := shape.rcp.isNew
+        if isNew then plainNew := plainNew + 1
+        IO.println s!"tx {i}: plain transfer, sender {repr shape.snd}, recipient {repr shape.rcp}, coinbase depth {shape.cb.shape.length}, {sec.length} private input words"
+        if emitted < count || (isNew && emittedNew == 0) then
           let c := plainTxCircuit shape
           let name := s!"plain_{i}"
           IO.FS.writeBinFile s!"{out}/{name}.pub" (bytesOf pub)
@@ -275,6 +295,7 @@ def run (dir out : String) (count : Nat) : IO UInt32 := do
           IO.println s!"{name}: circuit words {c.numWords}, rows {c.andRows.length}"
           TrieCall.emitCalls out name c (48 + sec.length)
           emitted := emitted + 1
+          if isNew then emittedNew := emittedNew + 1
       T := T'
       S := S'
   let before := p.state
@@ -285,7 +306,7 @@ def run (dir out : String) (count : Nat) : IO UInt32 := do
       p ← stepOrThrow block p op "request calls"
   (T, S) ← liftE "withdrawals and requests" (applyStep r.touched before p.state T S)
   let ok := rootOf T = word32 r.postRoot
-  IO.println s!"{r.transactions.size} transactions: {plain} plain transfers in the circuit's case, {emitted} emitted; the rest: {reasons.toList}"
+  IO.println s!"{r.transactions.size} transactions: {plain} plain transfers in the circuit's case ({plainNew} to a new account), {emitted} emitted; the rest: {reasons.toList}"
   IO.println s!"the trie after the block {if ok then "has" else "does NOT have"} header N's state root"
   return if ok then 0 else 1
 
