@@ -402,6 +402,9 @@ pub(super) fn admit(r: &ReservationRequest, a: &Activate) -> Result<(LiveLease, 
     if slot >= terms.expiry_slot {
         return Err("lease expired before activation".into());
     }
+    // The session the lease opens is checked at the market clock, whose last slot read may
+    // not have reached the bank the funding was just read at.
+    net().clock()?.witness(slot);
     // The observation's pin is the pool root the grant's opening reaches, which
     // the admission just read on the cluster.
     let root = dreggference_wire::pool_spend::quad_path_root(&grant.opening.commitment.0, &grant.path());
