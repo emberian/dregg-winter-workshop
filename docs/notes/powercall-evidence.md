@@ -122,12 +122,14 @@ These are separate decisions and controls. The delivery figures exclude
 registration and restoration. The small difference between them is within
 the observed variation across runs. Direct delivery is sufficient when a
 single host controls its own history. The extra work buys a decision shared by controllers that
-use the same portal. The producer stored one proof alongside 2,874 and
-5,204 bytes for the parked and installed images. Both restores still
-require the proof. The port supplies neither proof availability nor a
-recursive certificate.
+use the same portal. The native Lair archive retains 48,705 and
+51,035 bytes for the parked and installed images, each containing the
+45,868-byte proof. The port supplies neither proof availability nor
+a recursive certificate.
 
-The supervisor pins authenticate the full expanded images. The example
+The Rust restart test follows the AnchorPortal's decisions, authenticates
+the corresponding archive bodies, and supplies a SHA-256 pin for each
+image to the independent Powercall process. The example
 projects only the Bushel snapshots and accepts their historical clock
 and class installation. It has no upgrade authority and does not check
 the intervening payment or latch. Public fixture MAC keys, test clocks
@@ -140,36 +142,15 @@ current heads and a recovery protocol for the actor and portal together.
 
 Use the warm full-feature library test binary and certificate directory
 from [the original rehearsal](funded-upgrade.md#reproduce) as
-`TEST_BINARY` and `CERTS`. Set `EXAMPLE` to the built `powercall_evidence`
-binary (the full-feature `panzk-zkvm` example). Run from the workspace
-root. The script saves each supervisor head as it is issued and uses
-the existing storage reader to expand the matching image. The private temporary directory retains the test run.
+`TEST_BINARY` and `CERTS`. After the paid restart audit the
+[Rust test](../../panzk/crates/panzk-zkvm/src/lair/tests/funded_upgrade/native_recovery.rs)
+hands the parked, installed and delivered checkpoints to the example,
+then removes its temporary fixture directory.
 
 ```sh
 set -eu
 export DSIG_THREADS=2 RAYON_NUM_THREADS=2
-work=$(mktemp -d)
-for stage in 1 2 3
-do
-  scripts/check-funded-upgrade "$TEST_BINARY" --certs "$CERTS" \
-    --restart "$work/store" --through "$stage"
-  cp "$work/store/head" "$work/head$stage"
-done
-python3 - "$work" "$EXAMPLE" <<'PY'
-from pathlib import Path
-from runpy import run_path
-import subprocess, sys
-
-work = Path(sys.argv[1])
-read = run_path("scripts/check-funded-upgrade")["read_image"]
-pins = []
-for stage in (1, 2, 3):
-    head = (work / f"head{stage}").read_bytes()
-    assert len(head) == 33 and head[0] == stage
-    pin = head[1:]
-    image = read(work / "store/images", pin)
-    (work / pin.hex()).write_bytes(image)
-    pins.append(pin.hex())
-subprocess.run([sys.argv[2], work, *pins], check=True)
-PY
+cargo build --offline --locked -j2 --profile test -p panzk-zkvm --example powercall_evidence
+scripts/check-funded-upgrade "$TEST_BINARY" --certs "$CERTS" --restart \
+  --powercall target/debug/examples/powercall_evidence
 ```
