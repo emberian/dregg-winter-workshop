@@ -291,7 +291,9 @@ pub enum GateCondition {
     /// `Authmesh` policy gate (`PanZk.Bushel.AuthmeshPolicyGate`): unlocks for a claimant who
     /// presents a grant from the pinned root key and acts for that root, on an object the gate's
     /// scope covers, for every required operation, at a seat whose era is at most `max_era`
-    /// ([`AuthmeshGate::check`]).
+    /// ([`AuthmeshGate::check`]). A gate requires at least one operation
+    /// (`AuthmeshPolicyGate.RequiresOps`); one that requires none would admit a context whatever
+    /// its root, and is not a condition.
     AuthmeshPolicy(AuthmeshGate),
 }
 
@@ -350,7 +352,12 @@ impl GateCondition {
                     return Err(GateReleaseError::InvalidParameters);
                 }
             }
-            Self::TheoremVerified { .. } | Self::AttestedWebFact { .. } | Self::AuthmeshPolicy(_) => {}
+            Self::AuthmeshPolicy(gate) => {
+                if !gate.policy().requires_ops() {
+                    return Err(GateReleaseError::InvalidParameters);
+                }
+            }
+            Self::TheoremVerified { .. } | Self::AttestedWebFact { .. } => {}
         }
         Ok(())
     }
@@ -5742,6 +5749,10 @@ mod tests {
             at_payer.check(&m.keys, &good, action, MESH_MAX_ERA, &ConsumedDischarges::default()),
             Err(AuthmeshRefusal::RootKeyNotPinned)
         );
+        // A gate that requires no operation is not a condition: no seat checks a claim on it.
+        let any_root = AuthmeshGate { required_ops_mask: 0, ..m.gate };
+        assert_eq!(GateCondition::AuthmeshPolicy(any_root).validate(), Err(GateReleaseError::InvalidParameters));
+        assert_eq!(extract(&params, 0, &any_root, &good), Err(GateReleaseError::InvalidParameters));
         // A seat with a predicate hook does not take this path.
         let hooked = params.clone().with_predicate_verifier(Arc::new(|_, _| true));
         assert_eq!(extract(&hooked, 0, &m.gate, &good), refused(AuthmeshRefusal::HookNotConsulted));

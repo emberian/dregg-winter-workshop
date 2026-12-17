@@ -139,6 +139,7 @@ unsafe extern "C" {
         era: u64,
         max_era: u64,
     ) -> u8;
+    safe fn dww_authmesh_gate_requires_ops(mask: u64) -> u8;
     safe fn dww_authmesh_debit(cap: u64, spent: u64, amount: u64) -> u64;
     safe fn dww_authmesh_charge_fits(cap: u64, spent: u64, amount: u64) -> u8;
     safe fn dww_authmesh_spend_admits(
@@ -290,6 +291,13 @@ pub fn acts_for_self(on: Target, asked: Target, caller: u64, root: u64, mask: u6
 pub fn gate_frame(scope: &GrantScope, asked: Target, on: Target, era: u64, max_era: u64) -> bool {
     let [gtag, gb, gi] = scope.words();
     dww_authmesh_gate_frame(gtag, gb, gi, asked.0, asked.1, on.0, on.1, era, max_era) != 0
+}
+
+/// `gateRequiresOps64` (`gateRequiresOps64_iff`): a gate whose required-operations mask is
+/// `mask` requires an operation (`AuthmeshPolicyGate.RequiresOps`), so only a context acting
+/// for its root satisfies it (`satisfiedBy_actsFor_root`).
+pub fn gate_requires_ops(mask: u64) -> bool {
+    dww_authmesh_gate_requires_ops(mask) != 0
 }
 
 /// The words of a grant a spend is decided on: its scope, operations, slice length and expiry.

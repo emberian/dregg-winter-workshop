@@ -261,6 +261,13 @@ impl PolicyGate {
         v
     }
 
+    /// Whether the gate requires an operation ([`word::gate_requires_ops`]). A gate that
+    /// requires none is satisfied by a context whatever its root (`satisfiedBy_root_irrelevant`);
+    /// a consumer refuses to pin one.
+    pub fn requires_ops(&self) -> bool {
+        word::gate_requires_ops(self.required_ops_mask)
+    }
+
     /// `AuthmeshPolicyGate.satisfiedBy` without its consumption clause (`satisfiedBy_iff`): the
     /// context is on `target`, the gate's scope covers it, the context is no later than
     /// `max_era`, each of the 64 operation bits the gate requires is done for the gate's root,
