@@ -1,0 +1,705 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! The paid journey on the local stack, as separate processes.
+//!
+//! `fi-stack up` starts the roles of `dreggference/web/ops/network/local.json`
+//! (a funding peer and an operator). This test then runs the buyer and the
+//! settlement commands of `market-node` as child processes and reads what
+//! they print and retain. Nothing here needs a GPU or the 429 MB registered
+//! model: the description selects the generated four-layer model, and every
+//! role derives its registration (commitment and plan) from the same seed.
+//! The profile is `DREGG_INFERENCE_PROFILE=signed-replay`: the operator
+//! signs each step and the buyer recomputes it in full before paying.
+//!
+//! The steps, and what each stands in for on a public network:
+//!
+//! 1. **Bring-up.** `fi-stack` starts `funding-peer` and `operator` on
+//!    loopback iroh endpoints of one host. Deployed, each role is its own
+//!    systemd unit on its own machine, and the operator's `provider` entry
+//!    reaches buyers through a roster. Here the test copies that entry to
+//!    the roster file the description names.
+//! 2. **Funds arrive in a shielded wallet.** `prepare-buy` settles the local
+//!    auction fixture for the fixed buyer wallet 42 and finds 140 quote
+//!    units in its shielded notes. On a public network these would be the
+//!    proceeds of a settled auction or a deposit to the pool.
+//! 3. **A lease is paid for.** The same command accepts the operator's
+//!    signed offer, funds a 3-tick channel of 9 units and orders that
+//!    funding on the ledger. The ledger is the ordered local D12 ledger in
+//!    the run directory, with a manual clock at slot 20. It stands in for
+//!    the pool program on a chain and that chain's slots.
+//! 4. **A second buyer is turned away while the lease is live.** The
+//!    operator serves one lease at a time and answers wallet 44 with no
+//!    offer. Before the first lease it answers the same question with one.
+//!    The funded order has no result yet, and reopening it under the
+//!    stapled profile is refused: an order keeps the profile it was funded
+//!    under.
+//! 5. **Inference is bought.** `resume-buy` sends the prompt, replays the
+//!    operator's signed step with its own weights and pays one tick. The
+//!    test replays the retained receipt in-process with the same weights
+//!    and reads the same token.
+//! 6. **The worker withdraws.** With serving stopped, the operator's compact
+//!    wallet claims its 3 units through a payout host on the ledger. The
+//!    pool's vault falls by exactly 3. On a public network the claim would
+//!    be a transaction to the pool program and the vault its token account.
+//! 7. **The buyer recovers its change.** `recover-balance` finds the
+//!    accepted close in the ordered history: 3 paid, 6 of the reservation
+//!    refunded, 131 change, 137 left of the 140.
+//! 8. **The buyer exports and checks a receipt.** `export-notice` writes a
+//!    `.notice` file and prints its SHA-256. The test checks the digest and
+//!    verifies the file with `dsig_calltree::notice::verify`, the function
+//!    the web Activity tab runs (as `dregg_notice.wasm`). The same file with
+//!    one byte changed does not verify.
+//!
+//! Identities are fixtures throughout: wallets 42, 43 and 44 are fixed
+//! seeds, and the deployment scope, asset and expected proceeds are the
+//! workshop constants of the description.
+#![cfg(unix)]
+
+use dreggference_node::{paid_service::PaidModel, receipt_pq::ReceiptPqKey};
+use dreggference_sdk::{
+    calltree_delivery::issuer::notice, dreggfi_router::local_market::LocalMarket,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+const NODE: &str = env!("CARGO_BIN_EXE_market-node");
+const STACK: &str = env!("CARGO_BIN_EXE_fi-stack");
+const LOCAL: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../web/ops/network/local.json"
+);
+const PROMPT: [u32; 2] = [3, 4];
+const ASSET: [u8; 32] = [9; 32];
+
+/// Variables a caller's shell may carry that change what a role does.
+const CLEARED: &[&str] = &[
+    "DREGG_FUNDING_PEER",
+    "DREGG_LISTEN",
+    "DREGG_ADVERTISE",
+    "DREGG_LOCAL_BUYER",
+    "DREGG_LOCAL_WORKER",
+    "DREGG_DROP_FIRST_RESPONSE",
+    "DREGG_STOP_AFTER_RESPONSE",
+    "DREGG_DROP_FIRST_PAYMENT",
+    "DREGG_OPERATOR_DIR",
+    "DREGG_OPERATOR_PAYMENT",
+    "DREGG_OPERATOR_PIN",
+    "DREGG_CUT_BUYER_ADMISSION",
+    "DREGG_TEST_FUNDING_CUT",
+    "DREGG_CUT_PAYOUT_COMMIT",
+    "DREGG_CUT_PAYOUT_INTENT",
+    "DREGG_MARKET_ROOT",
+    "DREGG_BUYER_HEAD",
+    "DREGG_AUCTION_TIER",
+    "DREGG_INFERENCE_STATUS",
+    "DREGG_NETWORK",
+    "FI_RUN",
+    "EARNED_EXIT",
+];
+
+fn base(exe: &str) -> Command {
+    let mut command = Command::new(exe);
+    for name in CLEARED {
+        command.env_remove(name);
+    }
+    command
+        .env("DREGG_INFERENCE_PROFILE", "signed-replay")
+        .env("RAYON_NUM_THREADS", "2")
+        .env("DSIG_THREADS", "2")
+        .stdin(Stdio::null());
+    command
+}
+
+fn alive(pid: u32) -> bool {
+    // SAFETY: signal 0 delivers nothing. It only reports whether the pid exists.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+fn wait_within(child: &mut Child, limit: Duration, what: &str) -> ExitStatus {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what} did not finish within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A running `fi-stack up`. Dropping it stops the stack through the one
+/// process this test started and holds.
+struct Stack {
+    child: Child,
+    lines: Arc<Mutex<Vec<String>>>,
+    errors: Arc<Mutex<String>>,
+}
+
+impl Stack {
+    fn up(description: &Path, run: &Path) -> Self {
+        let mut child = base(STACK)
+            .arg("up")
+            .arg(description)
+            .arg(run)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let errors = Arc::new(Mutex::new(String::new()));
+        let (out, sink) = (child.stdout.take().unwrap(), lines.clone());
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                sink.lock().unwrap().push(line);
+            }
+        });
+        let (mut err, sink) = (child.stderr.take().unwrap(), errors.clone());
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = err.read_to_string(&mut text);
+            *sink.lock().unwrap() = text;
+        });
+        Self {
+            child,
+            lines,
+            errors,
+        }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+
+    /// Wait for a printed line, or for the supervisor to exit.
+    fn wait_line(&mut self, prefix: &str, limit: Duration) -> Result<String, Option<i32>> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(line) = self.lines().into_iter().find(|l| l.starts_with(prefix)) {
+                return Ok(line);
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                // The reader threads finish with the pipes.
+                std::thread::sleep(Duration::from_millis(200));
+                if let Some(line) = self.lines().into_iter().find(|l| l.starts_with(prefix)) {
+                    return Ok(line);
+                }
+                return Err(status.code());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fi-stack printed no {prefix:?} line within {limit:?}: {:?}",
+                self.lines()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Ask the supervisor to stop and return its exit code.
+    fn stop(&mut self) -> Option<i32> {
+        // SAFETY: the pid is this test's own unwaited child.
+        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+        wait_within(&mut self.child, Duration::from_secs(30), "fi-stack stop").code()
+    }
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            // SAFETY: as in `stop`.
+            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// A child of this test that is stopped when dropped.
+struct Held(Child);
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Output {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: String,
+    elapsed: Duration,
+}
+
+impl Output {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&self.stdout)))
+    }
+}
+
+/// One role on the funding host: its working directory and environment.
+struct Role<'a> {
+    run: &'a Path,
+    dir: PathBuf,
+    env: Vec<(&'static str, String)>,
+}
+
+impl Role<'_> {
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = base(NODE);
+        command
+            .args(args)
+            .current_dir(&self.dir)
+            .env("DREGG_NETWORK", LOCAL)
+            .env("FI_RUN", self.run)
+            .envs(self.env.iter().map(|(k, v)| (*k, v.as_str())));
+        command
+    }
+
+    fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> Output {
+        let start = Instant::now();
+        let mut child = self
+            .command(args)
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(bytes) = stdin {
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+        }
+        let mut out = child.stdout.take().unwrap();
+        let mut err = child.stderr.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            out.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let errors = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = err.read_to_string(&mut text);
+            text
+        });
+        let status = wait_within(&mut child, Duration::from_secs(900), args[0]);
+        let output = Output {
+            status,
+            stdout: reader.join().unwrap(),
+            stderr: errors.join().unwrap(),
+            elapsed: start.elapsed(),
+        };
+        eprintln!(
+            "[{:>7.2?}] market-node {} -> {}",
+            output.elapsed,
+            args.join(" "),
+            output.status
+        );
+        output
+    }
+
+    fn ok(&self, args: &[&str], stdin: Option<&[u8]>) -> Output {
+        let output = self.run(args, stdin);
+        assert!(
+            output.status.success(),
+            "market-node {} failed: {}",
+            args.join(" "),
+            output.stderr
+        );
+        output
+    }
+}
+
+fn last_word(log: &str, marker: &str) -> String {
+    log.lines()
+        .find(|l| l.contains(marker))
+        .and_then(|l| l.split_whitespace().last())
+        .unwrap_or_else(|| panic!("no {marker:?} in:\n{log}"))
+        .to_owned()
+}
+
+fn wait_file(path: &Path, owner: &mut Child, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while !fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+        assert!(
+            owner.try_wait().unwrap().is_none(),
+            "process exited before writing {}",
+            path.display()
+        );
+        assert!(Instant::now() < deadline, "no {}", path.display());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+#[test]
+pub fn funded_signed_replay_purchase_settles_on_the_local_stack() {
+    let started = Instant::now();
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().canonicalize().unwrap().join("run");
+    let description: Value = serde_json::from_slice(&fs::read(LOCAL).unwrap()).unwrap();
+    let seed = description["market"]["model"]["synthetic"]["seed"]
+        .as_u64()
+        .expect("local.json selects the synthetic model");
+
+    // The description is complete: every variable in every section resolves.
+    let check = base(STACK)
+        .args(["check", LOCAL, text(&run)])
+        .env("FI_WEB_ROOT", tmp.path())
+        .output()
+        .unwrap();
+    let listed = String::from_utf8(check.stdout).unwrap();
+    assert!(check.status.success(), "{listed}");
+    assert!(listed.contains("process funding-peer after []"), "{listed}");
+    assert!(
+        listed.contains("process operator after [\"funding-peer\"]"),
+        "{listed}"
+    );
+
+    // 1. Bring-up.
+    let mut stack = Stack::up(Path::new(LOCAL), &run);
+    if let Err(code) = stack.wait_line("up local ", Duration::from_secs(300)) {
+        panic!(
+            "fi-stack exited with {code:?}: {:?}\n{}\noperator log:\n{}",
+            stack.lines(),
+            stack.errors.lock().unwrap(),
+            fs::read_to_string(run.join("logs/operator.log")).unwrap_or_default()
+        );
+    }
+    eprintln!("[{:>7.2?}] stack is up", started.elapsed());
+    let record: Value = serde_json::from_slice(&fs::read(run.join("stack.json")).unwrap()).unwrap();
+    let roles = record["processes"].as_array().unwrap();
+    assert_eq!(
+        roles
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["funding-peer", "operator"]
+    );
+    let pids: Vec<u32> = roles
+        .iter()
+        .map(|p| p["pid"].as_u64().unwrap() as u32)
+        .collect();
+    assert!(pids.iter().all(|&pid| alive(pid)));
+    let provider = fs::read_to_string(run.join("operator/provider")).unwrap();
+    let [endpoint, operator_hash, _payee] = provider.split_whitespace().collect::<Vec<_>>()[..]
+    else {
+        panic!("unexpected provider entry {provider:?}");
+    };
+    assert!(endpoint.starts_with("iroh://"), "{provider}");
+    // The roster a buyer trusts. A registry or an operator's page elsewhere.
+    let directory = run.join("directory");
+    fs::write(&directory, &provider).unwrap();
+
+    fs::create_dir(run.join("keys")).unwrap();
+    fs::create_dir(run.join("buyer")).unwrap();
+    let buyer = Role {
+        run: &run,
+        dir: run.join("buyer"),
+        env: vec![("DREGG_BUYER_HEAD", text(&run.join("keys/head")).into())],
+    };
+    let second = Role {
+        run: &run,
+        dir: run.join("buyer"),
+        env: vec![
+            ("DREGG_BUYER_HEAD", text(&run.join("keys/second")).into()),
+            ("DREGG_LOCAL_BUYER", "44".into()),
+        ],
+    };
+    // `-` as DIRECTORY reads the roster file the description names.
+    assert_eq!(
+        description["market"]["roster"]["file"], "${RUN}/directory",
+        "local.json names the roster this test publishes"
+    );
+    let roster = "-";
+
+    // Before any lease the operator quotes 3 ticks at 3 units to wallet 44.
+    let quoted = second.ok(&["quotes", "3", "6", "12", roster], None).json();
+    assert_eq!(quoted["held"], false, "{quoted}");
+    let offers = quoted["offers"].as_array().unwrap();
+    assert_eq!(offers.len(), 1, "{quoted}");
+    assert_eq!(offers[0]["operator"], operator_hash);
+    assert_eq!(offers[0]["unit_price"], 3);
+    assert_eq!(offers[0]["reserved"], 9);
+
+    // 2 and 3. Funds arrive and pay for a 3-tick lease.
+    let prepared = buyer.ok(
+        &["prepare-buy", "-", "order", "3,4", "1", "3", "6", "12", roster],
+        None,
+    );
+    let pin = last_word(&prepared.stderr, "Retain ledger pin");
+    let leaf = last_word(&prepared.stderr, "Channel leaf");
+    assert!(
+        prepared.stderr.contains("at 3 quote per step"),
+        "{}",
+        prepared.stderr
+    );
+    let reserve = buyer.ok(&["check-reserve", "order"], None).json();
+    assert_eq!(reserve["operation"], "funded_reservation", "{reserve}");
+    assert_eq!(reserve["recovered"], 140, "{reserve}");
+    assert_eq!(reserve["reserved"], 9, "{reserve}");
+    assert_eq!(reserve["change"], 131, "{reserve}");
+    assert_eq!(reserve["capacity"], 3, "{reserve}");
+    assert_eq!(reserve["price"], 3, "{reserve}");
+
+    // 4. While that lease is live the operator has nothing for a second buyer.
+    let head = fs::read(run.join("ledger/market-head")).unwrap();
+    let capacity = fs::read(run.join("operator/capacity.v2")).unwrap();
+    let refused = second.run(
+        &["prepare-buy", "-", "second", "3,4", "1", "3", "6", "12", roster],
+        None,
+    );
+    assert!(!refused.status.success());
+    assert!(
+        refused
+            .stderr
+            .contains("no pinned provider offered the complete lease"),
+        "{}",
+        refused.stderr
+    );
+    assert!(refused.stdout.is_empty());
+    assert!(!run.join("buyer/second").exists());
+    assert!(!run.join("keys/second").exists());
+    assert_eq!(fs::read(run.join("ledger/market-head")).unwrap(), head);
+    assert_eq!(fs::read(run.join("operator/capacity.v2")).unwrap(), capacity);
+
+    // The funded order is not yet a result, and it keeps the profile it was
+    // funded under: reopening it as the stapled profile is refused.
+    let early = buyer.run(&["recover-result", "-", "order"], None);
+    assert!(!early.status.success() && early.stdout.is_empty());
+    let stapled = Role {
+        run: &run,
+        dir: run.join("buyer"),
+        env: vec![
+            ("DREGG_BUYER_HEAD", text(&run.join("keys/head")).into()),
+            ("DREGG_INFERENCE_PROFILE", "stapled".into()),
+        ],
+    };
+    let downgraded = stapled.run(&["check-reserve", "order"], None);
+    assert!(!downgraded.status.success() && downgraded.stdout.is_empty());
+    assert!(
+        downgraded.stderr.contains("changed order or wallet"),
+        "{}",
+        downgraded.stderr
+    );
+
+    // 5. Inference: one verified token for the prompt.
+    let bought = buyer.ok(&["resume-buy", "-", "order"], None);
+    let result = bought.json();
+    assert_eq!(result["profile"], "signed-replay", "{result}");
+    assert_eq!(result["funding"], "local_auction");
+    assert_eq!(result["budget"], 12);
+    assert_eq!(result["prompt"], serde_json::json!(PROMPT));
+    let tokens: Vec<u32> = serde_json::from_value(result["tokens"].clone()).unwrap();
+    assert_eq!(tokens.len(), 1, "{result}");
+    assert!(
+        bought
+            .stderr
+            .contains("Verified step 1 of 1; earned 3 quote units"),
+        "{}",
+        bought.stderr
+    );
+    let projected = &result["projected_accounting"];
+    assert_eq!(projected["workers"][0]["paid"], 3, "{result}");
+    assert_eq!(
+        projected["buyer"],
+        serde_json::json!({"recovered": 140, "reserved": 9, "change": 131, "paid": 3,
+            "fees": 0, "refunded": 6, "remaining": 137}),
+        "{result}"
+    );
+    assert_eq!(
+        fs::read(run.join("buyer/order/result.json")).unwrap(),
+        serde_json::to_vec_pretty(&result).unwrap()
+    );
+
+    // The buyer retained the operator's signed step. A holder of the weights
+    // replays it: same registration, same prompt, same nonces, same token.
+    let receipt = fs::read(
+        run.join("buyer/order")
+            .join(format!("buyer-{operator_hash}.step-0.receipt")),
+    )
+    .unwrap();
+    assert_eq!(receipt.len(), 2732);
+    assert!(receipt.starts_with(b"DRGRPL01"));
+    let operator_key = ReceiptPqKey::from_xi(
+        &<[u8; 32]>::try_from(fs::read(run.join("operator/operator.key")).unwrap()).unwrap(),
+    );
+    assert_eq!(
+        bs58::encode(operator_key.pk_hash()).into_string(),
+        operator_hash
+    );
+    let model = PaidModel::synthetic(seed).unwrap();
+    let (replayed, _lease) = model
+        .recompute_receipts(&PROMPT, 65536, &[receipt.clone()], operator_key.pk())
+        .unwrap();
+    assert_eq!(replayed, tokens);
+    let mut altered = receipt.clone();
+    altered[300] ^= 1;
+    assert!(model
+        .recompute_receipts(&PROMPT, 65536, &[altered], operator_key.pk())
+        .is_err());
+    // A cold process recovers the same answer from the retained controller.
+    let recovered = buyer.ok(&["recover-result", "-", "order"], None).json();
+    assert_eq!(recovered["source"], "retained_controller", "{recovered}");
+    assert_eq!(recovered["verified_steps"], 1);
+    assert_eq!(recovered["tokens"], result["tokens"]);
+    eprintln!("[{:>7.2?}] inference verified", started.elapsed());
+
+    // Serving stops before payout. The supervisor ends both roles it started.
+    assert_eq!(stack.stop(), Some(0), "{}", stack.errors.lock().unwrap());
+    let lines = stack.lines();
+    assert!(lines.contains(&"stopped operator".to_owned()), "{lines:?}");
+    assert!(
+        lines.contains(&"stopped funding-peer".to_owned()),
+        "{lines:?}"
+    );
+    assert!(pids.iter().all(|&pid| !alive(pid)));
+
+    // 6. The worker withdraws through a payout host on the same ledger.
+    let host = Role {
+        run: &run,
+        dir: run.clone(),
+        env: vec![],
+    };
+    let payout_log = fs::File::create(run.join("logs/payout-host.log")).unwrap();
+    let mut payout_host = Held(
+        host.command(&["compact-payout-host", "127.0.0.1:0", text(&run.join("payout"))])
+            .stdout(payout_log.try_clone().unwrap())
+            .stderr(payout_log)
+            .spawn()
+            .unwrap(),
+    );
+    let payout_peer = run.join("payout/provider");
+    wait_file(&payout_peer, &mut payout_host.0, Duration::from_secs(120));
+    let operator = Role {
+        run: &run,
+        dir: run.join("operator"),
+        env: vec![],
+    };
+    let operator_state = run.join("operator");
+    let withdraw = [
+        "compact-payout",
+        text(&operator_state),
+        leaf.as_str(),
+        "1",
+        text(&payout_peer),
+    ];
+    let terminal = operator.ok(&withdraw, None).stdout;
+    assert_eq!(terminal.len(), 32);
+    assert_eq!(operator.ok(&withdraw, None).stdout, terminal);
+    let terminal_pin: [u8; 32] = terminal.clone().try_into().unwrap();
+    {
+        let market = LocalMarket::open(&run.join("ledger")).unwrap();
+        let before = market
+            .snapshot(market.predecessor(terminal_pin).unwrap().unwrap())
+            .unwrap();
+        let after = market.snapshot(terminal_pin).unwrap();
+        assert_eq!(
+            before.vault_balance(&ASSET) - after.vault_balance(&ASSET),
+            3,
+            "the vault falls by what the worker earned"
+        );
+    }
+    eprintln!("[{:>7.2?}] worker withdrew", started.elapsed());
+
+    // 7. The buyer recovers its change and the unused reservation.
+    let settle = |command: &'static str, file: Option<&'static str>| {
+        let mut args = vec![command, "order", "3", "3", "1", pin.as_str()];
+        args.extend(file);
+        args
+    };
+    let cold = buyer.ok(&settle("recover-balance", None), None);
+    let bill = cold.json();
+    assert_eq!(bill["settlement"], "local_worker_withdrawn", "{bill}");
+    assert_eq!(bill["unit"], "verified_token");
+    assert_eq!(
+        bill["accounting"]["workers"][0],
+        serde_json::json!({"lease": 1, "ticks": 1, "unit_price": 3, "reserved": 9,
+            "paid": 3, "refunded": 6}),
+        "{bill}"
+    );
+    // 131 change from funding plus 6 unused of the 9 reserved.
+    assert_eq!(bill["accounting"], *projected, "{bill}");
+    let told = buyer.ok(&settle("balance", None), Some(&terminal));
+    assert_eq!(told.stdout, cold.stdout);
+
+    // 8. The buyer exports a receipt and checks it as the Activity tab does.
+    let exported = buyer
+        .ok(&settle("export-notice", Some("order.notice")), None)
+        .json();
+    let bytes = fs::read(run.join("buyer/order.notice")).unwrap();
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(exported["sha256"], digest, "{exported}");
+    assert_eq!(exported["bytes"], bytes.len());
+    assert_eq!(exported["paid"], 3);
+    assert_eq!(exported["charge"], bill["charge"]);
+    let Ok(verified) = notice::verify(&bytes) else {
+        panic!("the exported notice does not verify");
+    };
+    assert_eq!(verified.manifest.cap, 3);
+    for at in [notice::HEADER_BYTES, bytes.len() / 2, bytes.len() - 1] {
+        let mut changed = bytes.clone();
+        changed[at] ^= 1;
+        assert!(
+            notice::verify(&changed).is_err(),
+            "notice with byte {at} changed still verifies"
+        );
+    }
+    eprintln!("[{:>7.2?}] journey complete", started.elapsed());
+}
+
+#[test]
+fn stack_stops_the_other_roles_when_one_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let description = dir.join("net.json");
+    fs::write(
+        &description,
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "dreggfi-network/1",
+            "network": "failing",
+            "stack": { "processes": [
+                { "name": "idle", "exe": "/bin/sleep", "args": ["600"] },
+                { "name": "failing", "exe": "${BIN}/market-node", "args": ["no-such-command"] },
+            ]},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut stack = Stack::up(&description, &dir.join("run"));
+    let idle = stack
+        .wait_line("started idle pid ", Duration::from_secs(30))
+        .unwrap();
+    let pid: u32 = idle.split_whitespace().nth(3).unwrap().parse().unwrap();
+    let status = wait_within(&mut stack.child, Duration::from_secs(60), "fi-stack");
+    assert_eq!(status.code(), Some(1));
+    std::thread::sleep(Duration::from_millis(200));
+    let lines = stack.lines();
+    assert!(lines.contains(&"stopped idle".to_owned()), "{lines:?}");
+    assert!(!alive(pid), "idle role {pid} outlived its supervisor");
+    let errors = stack.errors.lock().unwrap().clone();
+    assert!(errors.contains("failing failed"), "{errors}");
+    let log = fs::read_to_string(dir.join("run/logs/failing.log")).unwrap();
+    assert!(log.contains("market-node:"), "{log}");
+}
