@@ -19,8 +19,10 @@ and written, and register 0. The context `Svm.InvokeCtx` is left as it was.
 
 What the two sides need to agree:
 
-* `p.vasAdjust = false` (a hypothesis of each key that writes): a write
-  never grows an account region, so `Svm.Memory.growForWrite` changes nothing.
+* Nothing about `virtual_address_space_adjustments`: a write trjitt completes
+  is one the runtime translates, and a store that translates grows no region
+  (`growForWrite_of_translate`), so `Svm.Memory.growForWrite` changes nothing
+  whether the feature is on or off.
 * The same stack layout (`CfgRel`, from `ProgRel.gaps` and `ProgRel.frame`):
   trjitt's slice helpers translate a stack slice as the runtime does
   (`MemRegion.sliceOffset`, the 4 KiB gap frames of a v0 stack squeezed out),
@@ -150,44 +152,40 @@ theorem Ret.sliceLd {vaddr align sz : Nat} {s : SysState} {l : Loc} (hsz : sz �
   unfold Sys.sliceLd
   exact Ret.ite_neg (by omega) (Ret.ite_neg hz (Ret.bind (Ret.ld hsz ht hu ha) (Ret.pure _ _)))
 
-/-- With `virtual_address_space_adjustments` off a write grows nothing. -/
-theorem growForWrite_off {cfg : MemCfg} (hv : cfg.vasAdjust = false) (m : Memory) (vaddr : U64)
-    (n : Nat) : m.growForWrite cfg vaddr n = m := by
-  unfold Memory.growForWrite
-  simp [hv]
-
-theorem Ret.touchSt {vaddr sz : Nat} {s : SysState} {l : Loc} (hv : s.memCfg.vasAdjust = false)
+/-- A store that translates grows nothing (`growForWrite_of_translate`), with or without
+    `virtual_address_space_adjustments`, so the touch leaves the state as it was. -/
+theorem Ret.touchSt {vaddr sz : Nat} {s : SysState} {l : Loc}
     (ht : s.vm.mem.translate s.memCfg (UInt64.ofNat vaddr) sz true = some l)
     (hu : l.region ≠ .unmapped) : Ret (Sys.touchSt vaddr sz) s () s := by
   unfold Sys.touchSt
   refine Ret.bind (Ret.get _) ?_
-  simp only [growForWrite_off hv]
+  simp only [growForWrite_of_translate ht]
   refine Ret.bind (Ret.setMem _ _) ?_
   rw [withMem_self, ht]
   exact Ret.ite_neg (fun h => hu h.1) (Ret.pure _ _)
 
-theorem Ret.st {vaddr align sz : Nat} {s : SysState} {l : Loc} (hv : s.memCfg.vasAdjust = false)
+theorem Ret.st {vaddr align sz : Nat} {s : SysState} {l : Loc}
     (hsz : sz ≤ longMax) (ht : s.vm.mem.translate s.memCfg (UInt64.ofNat vaddr) sz true = some l)
     (hu : l.region ≠ .unmapped) (ha : s.ctx.isDeprecated = false → s.vm.mem.hostAddr l % align = 0) :
     Ret (Sys.st vaddr align sz) s l s := by
   unfold Sys.st
   refine Ret.ite_neg (by omega) (Ret.bind (Ret.get _) ?_)
-  simp only [growForWrite_off hv]
+  simp only [growForWrite_of_translate ht]
   refine Ret.bind (Ret.setMem _ _) ?_
   rw [withMem_self, ht]
   exact Ret.finishTranslate hu ha
 
-theorem Ret.sliceSt {vaddr align sz : Nat} {s : SysState} {l : Loc} (hv : s.memCfg.vasAdjust = false)
+theorem Ret.sliceSt {vaddr align sz : Nat} {s : SysState} {l : Loc}
     (hsz : sz ≤ longMax) (hz : sz ≠ 0)
     (ht : s.vm.mem.translate s.memCfg (UInt64.ofNat vaddr) sz true = some l)
     (hu : l.region ≠ .unmapped) (ha : s.ctx.isDeprecated = false → s.vm.mem.hostAddr l % align = 0) :
     Ret (Sys.sliceSt vaddr align sz) s (some l) s := by
   unfold Sys.sliceSt
-  exact Ret.ite_neg (by omega) (Ret.ite_neg hz (Ret.bind (Ret.st hv hsz ht hu ha) (Ret.pure _ _)))
+  exact Ret.ite_neg (by omega) (Ret.ite_neg hz (Ret.bind (Ret.st hsz ht hu ha) (Ret.pure _ _)))
 
 /-- `translateMut` of one nonempty slice with alignment 1. -/
 theorem Ret.translateMut_slice {vaddr sz : Nat} {s : SysState} {l : Loc}
-    (hv : s.memCfg.vasAdjust = false) (hsz : sz ≤ longMax) (hz : sz ≠ 0)
+    (hsz : sz ≤ longMax) (hz : sz ≠ 0)
     (ht : s.vm.mem.translate s.memCfg (UInt64.ofNat vaddr) sz true = some l)
     (hu : l.region ≠ .unmapped) :
     Ret (Sys.translateMut [{ vaddr, align := 1, sz, isSlice := true }]) s [some l] s := by
@@ -198,8 +196,22 @@ theorem Ret.translateMut_slice {vaddr sz : Nat} {s : SysState} {l : Loc}
     unfold Sys.translateMut
     simp [hz]
   rw [e]
-  exact Ret.bind (Ret.touchSt hv ht hu)
-    (Ret.bind (Ret.sliceSt hv hsz hz ht hu (fun _ => Nat.mod_one _)) (Ret.pure _ _))
+  exact Ret.bind (Ret.touchSt ht hu)
+    (Ret.bind (Ret.sliceSt hsz hz ht hu (fun _ => Nat.mod_one _)) (Ret.pure _ _))
+
+/-- `translateMut` of one value (not a slice) that translates for writing and is aligned. -/
+theorem Ret.translateMut_one {vaddr align sz : Nat} {s : SysState} {l : Loc}
+    (hsz : sz ≤ longMax) (ht : s.vm.mem.translate s.memCfg (UInt64.ofNat vaddr) sz true = some l)
+    (hu : l.region ≠ .unmapped) (ha : s.ctx.isDeprecated = false → s.vm.mem.hostAddr l % align = 0) :
+    Ret (Sys.translateMut [{ vaddr, align, sz, isSlice := false }]) s [some l] s := by
+  have e : Sys.translateMut [{ vaddr, align, sz, isSlice := false }] = (do
+      Sys.touchSt vaddr sz
+      let l ← Sys.st vaddr align sz
+      Pure.pure [some l]) := by
+    unfold Sys.translateMut
+    simp
+  rw [e]
+  exact Ret.bind (Ret.touchSt ht hu) (Ret.bind (Ret.st hsz ht hu ha) (Ret.pure _ _))
 
 theorem Ret.readBytes (l : Loc) (n : Nat) (s : SysState) :
     Ret (Sys.readBytes l n) s ((s.vm.mem.bytes l.region).extract l.off (l.off + n)) s := rfl
@@ -235,7 +247,7 @@ theorem Ret.memmoveCore_zero (dst src : Nat) (s : SysState) : Ret (Sys.memmoveCo
   exact Ret.ite_pos rfl (Ret.pure _ _)
 
 theorem Ret.memmoveCore {dst src sz : Nat} {s : SysState} {ld ls : Loc}
-    (hv : s.memCfg.vasAdjust = false) (hsz : sz ≤ longMax) (hz : sz ≠ 0)
+    (hsz : sz ≤ longMax) (hz : sz ≠ 0)
     (htd : s.vm.mem.translate s.memCfg (UInt64.ofNat dst) sz true = some ld) (hud : ld.region ≠ .unmapped)
     (hts : s.vm.mem.translate s.memCfg (UInt64.ofNat src) sz false = some ls)
     (hus : ls.region ≠ .unmapped) :
@@ -243,7 +255,7 @@ theorem Ret.memmoveCore {dst src sz : Nat} {s : SysState} {ld ls : Loc}
       (withMem s (s.vm.mem.setBytes ld.region
         ((moved s ls sz).copySlice 0 (s.vm.mem.bytes ld.region) ld.off (moved s ls sz).size))) := by
   unfold Sys.memmoveCore
-  refine Ret.ite_neg hz (Ret.bind (Ret.translateMut_slice hv hsz hz htd hud) ?_)
+  refine Ret.ite_neg hz (Ret.bind (Ret.translateMut_slice hsz hz htd hud) ?_)
   refine Ret.bind (Ret.ld hsz hts hus (fun _ => Nat.mod_one _)) ?_
   exact Ret.bind (Ret.readBytes _ _ _) (Ret.writeBytes _ _ _)
 
@@ -399,38 +411,39 @@ theorem read_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg.
     · rw [bytes_inputAt hm hi]; rfl
   · cases h
 
-/-- **Writes.** A slice trjitt's handler writes is a slice `Svm` translates
-    for writing, at the same offset of a buffer whose bytes trjitt's region
-    shows; two rewrites of the two buffers that agree on trjitt's bytes keep
-    the memories related. -/
+/-- **Writes.** A slice trjitt's handler writes, in any region (the further input regions
+    included), is a slice `Svm` translates for writing, at the same offset of a buffer whose bytes
+    trjitt's region shows; two rewrites of the two buffers that agree on trjitt's bytes keep the
+    memories related. -/
 theorem write_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg.stackGaps)
     (hfs : cfgT.stackFrameSize = 4096) (hm : MemRel cfg j s) {vaddr len : UInt64}
-    (hz : len ≠ 0) {rid : MemRegionId} {off : Nat}
-    (hl : Decompile.Contract.locate cfgT j vaddr len = some (rid, off))
-    (hw : Decompile.Contract.writable j rid = true) :
+    (hz : len ≠ 0) {dst : SliceDst} {off : Nat}
+    (hl : locateWrite cfgT j vaddr len = some (dst, off))
+    (hw : (dst.region j).writable = true) :
     ∃ l : Svm.Loc, s.translate cfg vaddr len.toNat true = some l ∧ l.region ≠ .unmapped ∧
-      l.off = off ∧ off + len.toNat ≤ (getRegion j rid).data.size ∧
-      (getRegion j rid).data.size ≤ (s.bytes l.region).size ∧ (s.bytes l.region).size ≤ 2 ^ 32 ∧
-      (∀ i, i < (getRegion j rid).data.size → (getRegion j rid).data.get! i = (s.bytes l.region).get! i) ∧
-      ∀ d d' : ByteArray, d.size = (getRegion j rid).data.size → d'.size = (s.bytes l.region).size →
+      l.off = off ∧ off + len.toNat ≤ (dst.region j).data.size ∧
+      (dst.region j).data.size ≤ (s.bytes l.region).size ∧ (s.bytes l.region).size ≤ 2 ^ 32 ∧
+      (∀ i, i < (dst.region j).data.size → (dst.region j).data.get! i = (s.bytes l.region).get! i) ∧
+      (∀ d d' : ByteArray, d.size = (dst.region j).data.size → d'.size = (s.bytes l.region).size →
         (∀ i, i < d.size → d.get! i = d'.get! i) →
-        MemRel cfg (Decompile.Contract.setData j rid d) (s.setBytes l.region d') := by
+        MemRel cfg (j.setSlice dst d) (s.setBytes l.region d')) ∧
+      (dst = .stack ∨ dst = .heap → s.hostAddr l = off) := by
   have hlen := toNat_pos hz
-  obtain ⟨-, hfit', hst, hoth⟩ := Decompile.Contract.locate_some hl
-  cases rid with
+  obtain ⟨hfit', hst, hoth⟩ := Decompile.Contract.locate_some hl
+  cases dst with
   | stack =>
     obtain ⟨ht, -⟩ := translate_stack_slice hgap hfs hm true hlen (hst rfl)
     refine ⟨_, ht, nofun, rfl, hfit',
-      by have := hm.stack.fits; simp only [getRegion, Svm.Memory.bytes]; omega,
+      by have := hm.stack.fits; simp only [SliceDst.region, Svm.Memory.bytes]; omega,
       by have := hm.stack.small; simp only [Svm.Memory.bytes]; omega,
       fun i hi => by
-        simp only [getRegion, Svm.Memory.bytes] at hi ⊢
-        rw [hm.stack.bytes i hi, Nat.zero_add], fun d d' hd hd' hb => ?_⟩
+        simp only [SliceDst.region, Svm.Memory.bytes] at hi ⊢
+        rw [hm.stack.bytes i hi, Nat.zero_add], fun d d' hd hd' hb => ?_, fun _ => rfl⟩
     refine { hm with stack := ⟨hm.stack.vaddr, ?_, ?_, ?_⟩, stackSmall := ?_ }
     · show 0 + d.size ≤ d'.size
       have := hm.stack.fits
       simp only [Svm.Memory.bytes] at hd'
-      simp only [getRegion] at hd
+      simp only [SliceDst.region] at hd
       omega
     · show d'.size ≤ 2 ^ 32
       have := hm.stack.small
@@ -449,16 +462,16 @@ theorem write_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg
     obtain ⟨hreg, hoff, hfit⟩ := window_addr hm.heap (R := 3) rfl (by decide) ho hlen
     rw [Nat.zero_add] at hoff
     refine ⟨_, translate_heap cfg s true hreg hoff (by omega), nofun, rfl, hfit',
-      by have := hm.heap.fits; simp only [getRegion, Svm.Memory.bytes]; omega,
+      by have := hm.heap.fits; simp only [SliceDst.region, Svm.Memory.bytes]; omega,
       by have := hm.heap.small; simp only [Svm.Memory.bytes]; omega,
       fun i hi => by
-        simp only [getRegion, Svm.Memory.bytes] at hi ⊢
-        rw [hm.heap.bytes i hi, Nat.zero_add], fun d d' hd hd' hb => ?_⟩
+        simp only [SliceDst.region, Svm.Memory.bytes] at hi ⊢
+        rw [hm.heap.bytes i hi, Nat.zero_add], fun d d' hd hd' hb => ?_, fun _ => rfl⟩
     refine { hm with heap := ⟨hm.heap.vaddr, ?_, ?_, ?_⟩ }
     · show 0 + d.size ≤ d'.size
       have := hm.heap.fits
       simp only [Svm.Memory.bytes] at hd'
-      simp only [getRegion] at hd
+      simp only [SliceDst.region] at hd
       omega
     · show d'.size ≤ 2 ^ 32
       have := hm.heap.small
@@ -475,17 +488,42 @@ theorem write_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg
     have hr := hm.input 0 h0
     have hsm := hr.small
     have hdat : j.input.data = s.input[0].data := hr.data
-    refine ⟨_, ht, nofun, rfl, hfit', ?_, ?_, ?_, fun d d' hd hd' hb => ?_⟩
+    refine ⟨_, ht, nofun, rfl, hfit', ?_, ?_, ?_, fun d d' hd hd' hb => ?_, fun h => by simp at h⟩
     · rw [bytes_inputAt hm h0]; exact Nat.le_refl _
     · rw [bytes_inputAt hm h0]; show j.input.data.size ≤ 2 ^ 32; rw [hdat]; omega
     · intro i _; rw [bytes_inputAt hm h0]; rfl
     · rw [bytes_inputAt hm h0] at hd'
-      simp only [getRegion] at hd
+      simp only [SliceDst.region] at hd
       have hs : d'.size = d.size := by rw [hd', hd]; rfl
       have e : d' = d := ba_ext hs (fun i hi => (hb i (by omega)).symm)
       subst e
       exact hm.setInput h0 d' (by rw [hs, hd, ← hdat])
-  | rodata => cases hw
+  | ext k =>
+    have ho : (inputAt j (k + 1)).offsetOf vaddr len = some off := hoth (by simp)
+    have hk : k < j.extRegions.size := by
+      rcases Nat.lt_or_ge k j.extRegions.size with h | h
+      · exact h
+      · have e : j.extRegions[k]! = default := by simp [getElem!_def, Array.getElem?_eq_none h]
+        simp only [SliceDst.region, e] at hfit'
+        have : (default : MemRegion).data.size = 0 := rfl
+        omega
+    have hi : k + 1 < s.input.size := by rw [hm.count]; omega
+    obtain ⟨ht, hfit⟩ := translate_inputAt hm hi ho hlen true (fun _ => hw)
+    have hr := hm.input (k + 1) hi
+    have hsm := hr.small
+    have hdat : (inputAt j (k + 1)).data = s.input[k + 1].data := hr.data
+    refine ⟨_, ht, nofun, rfl, hfit', ?_, ?_, ?_, fun d d' hd hd' hb => ?_, fun h => by simp at h⟩
+    · rw [bytes_inputAt hm hi]; exact Nat.le_refl _
+    · rw [bytes_inputAt hm hi]; show (inputAt j (k + 1)).data.size ≤ 2 ^ 32; rw [hdat]; omega
+    · intro i _; rw [bytes_inputAt hm hi]; rfl
+    · rw [bytes_inputAt hm hi] at hd'
+      have hs : d'.size = d.size := by rw [hd', hd]; rfl
+      have e : d' = d := ba_ext hs (fun i hi => (hb i (by omega)).symm)
+      subst e
+      have hset : j.setSlice (.ext k) d' = setInputAt j (k + 1) d' := by
+        simp [setInputAt, GuestMem.setSlice]
+      rw [hset]
+      exact hm.setInput hi d' (by rw [hs, hd, ← hdat]; rfl)
 
 end memory
 
