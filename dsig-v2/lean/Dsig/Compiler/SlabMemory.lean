@@ -1,7 +1,7 @@
 import Dsig.Compiler.SlabCall
 import Dsig.Compiler.SlabGadgets
 import Dsig.Compiler.ArxRows
-import Dsig.Piop.MemCheck
+import Dsig.Piop.MemBatch
 
 /-!
 # `Dsig.Compiler.SlabMemory` — read/write memory as words of a circuit: a multiset call and rows
@@ -27,6 +27,16 @@ them) and gives the construction that makes them so (`MemLayout.holds_of_sat`):
 A tuple field is a whole word or one 32-bit half of it (`Sel`), so a pair's times and `src`
 words are fields of shared words; `dsig_slab::channel::ChannelPort` reads a field of fewer bits
 the same way.
+
+**Spans as batches** (`MemLayout.spans`, `fresh`; `MemBatch`). A span writes `n` cells at one
+time; its tokens are BATCH PORTS of the same call (`MsetBatch`, `dsig_slab::channel::ChannelBatch`):
+`n` rows, every one enabled, whose fields are a public key `base + (i <<< sl)`, a broadcast word
+(the time, the earlier writer's time) or a run's words at an offset (the written words, the words
+read), so no tuple is committed per cell. A span over cells written at one earlier time
+(`SpanPorts`) emits `(key, wr, time)` and receives `(key, rd, src)` per row; a span over fresh
+cells (`fresh`) only emits, its reads of zero at time `0` cancelling the cells' initial tokens
+(`MemBatch.balanced_fresh`), so the fresh cells join the initial memory (`allInit`). One
+`gtRows src gap time` per span orders all its rows.
 
 The tokens are those of `MemCheck`: an initial entry emits `(key, value)` (its time word is
 absent, so zero), an access emits `(key, wr, time)` and receives `(key, rd, src)`, a final entry
@@ -65,11 +75,6 @@ def pad (W : Nat) (l : List Word) : List Word := l ++ List.replicate (W - l.leng
 enable word is set, none otherwise. -/
 def tupleOf (W : Nat) (p : Word × List Word) : Option (List Word) :=
   if p.1.getLsbD 0 then some (pad W p.2) else none
-
-/-- **The multiset relation on values**: the enabled emitted tuples are a permutation of the
-enabled received tuples. -/
-def MsetVals (W : Nat) (emit recv : List (Word × List Word)) : Prop :=
-  List.Perm (emit.filterMap (tupleOf W)) (recv.filterMap (tupleOf W))
 
 /-- Which bits of a word a tuple field carries: all 64, or one 32-bit half (`lo` bits `0 .. 31`,
 `hi` bits `32 .. 63`), zero-extended. -/
@@ -112,9 +117,131 @@ def MsetPort.raw (w : Nat → Word) (p : MsetPort) : Word × List Word := (w p.e
 /-- The port's field selectors. -/
 def MsetPort.shape (p : MsetPort) : List Sel := p.words.map (·.2)
 
-/-- **The multiset relation on a circuit's words.** -/
-def MsetSat (W : Nat) (emit recv : List MsetPort) (w : Nat → Word) : Prop :=
-  MsetVals W (emit.map (·.val w)) (recv.map (·.val w))
+/-! ### Batch ports: rows whose fields are public keys, a broadcast word or a run's words -/
+
+/-- A field of a batch port (`dsig_slab::channel::BatchField`): at row `i` the public word
+`base + (i <<< sl)` (mod `2 ^ 64`), the word `ix` on every row, or the word `start + i`. -/
+inductive BField where
+  | key (base : Word) (sl : Nat)
+  | word (ix : Nat)
+  | run (start : Nat)
+  deriving DecidableEq, Repr
+
+/-- Row `i`'s value of a field. -/
+def BField.val (w : Nat → Word) (i : Nat) : BField → Word
+  | .key base sl => base + BitVec.ofNat 64 (i <<< sl)
+  | .word ix => w ix
+  | .run start => w (start + i)
+
+/-- What the coprocessor's parameters hold of a field: a key's base and shift, or its kind. -/
+inductive BKind where
+  | key (base : Word) (sl : Nat)
+  | word
+  | run
+  deriving DecidableEq, Repr
+
+def BField.kind : BField → BKind
+  | .key base sl => .key base sl
+  | .word _ => .word
+  | .run _ => .run
+
+/-- The input words of a field of an `n`-row batch: none for a key, the broadcast word, or the
+run's `n` words. -/
+def BField.ins (n : Nat) : BField → List Nat
+  | .key _ _ => []
+  | .word ix => [ix]
+  | .run start => (List.range n).map (start + ·)
+
+def BKind.len (n : Nat) : BKind → Nat
+  | .key _ _ => 0
+  | .word => 1
+  | .run => n
+
+/-- Row `i`'s value of a field of this kind, from the field's input words. -/
+def BKind.row (i : Nat) : BKind → List Word → Word
+  | .key base sl, _ => base + BitVec.ofNat 64 (i <<< sl)
+  | .word, c => c.headD 0#64
+  | .run, c => c.getD i 0#64
+
+theorem BField.ins_length (n : Nat) : ∀ f : BField, (f.ins n).length = f.kind.len n
+  | .key _ _ => rfl
+  | .word _ => rfl
+  | .run _ => by simp [BField.ins, BField.kind, BKind.len]
+
+theorem BField.row_ins (w : Nat → Word) {n i : Nat} (hi : i < n) :
+    ∀ f : BField, f.kind.row i ((f.ins n).map w) = f.val w i
+  | .key _ _ => rfl
+  | .word _ => rfl
+  | .run s => by simp [BField.kind, BKind.row, BField.ins, BField.val, hi]
+
+/-- A batch's input words split into its fields' input words. -/
+def chunk (n : Nat) : List BKind → List Word → List (List Word) × List Word
+  | [], l => ([], l)
+  | k :: ks, l => ((l.take (k.len n)) :: (chunk n ks (l.drop (k.len n))).1, (chunk n ks (l.drop (k.len n))).2)
+
+/-- A batch port's shape: its row count and its fields' kinds. -/
+structure BShape where
+  n : Nat
+  kinds : List BKind
+  deriving DecidableEq, Repr
+
+/-- The rows of a batch of this shape read from input words, and the words left. -/
+def BShape.rowsOf (s : BShape) (l : List Word) : List (List Word) × List Word :=
+  ((List.range s.n).map fun i => List.zipWith (BKind.row i) s.kinds (chunk s.n s.kinds l).1,
+    (chunk s.n s.kinds l).2)
+
+def batchRows : List BShape → List Word → List (List Word) × List Word
+  | [], l => ([], l)
+  | s :: ss, l => ((s.rowsOf l).1 ++ (batchRows ss (s.rowsOf l).2).1, (batchRows ss (s.rowsOf l).2).2)
+
+/-- A **batch port**: `n` rows, every one enabled, row `i`'s tuple the fields' values at `i`. -/
+structure MsetBatch where
+  n : Nat
+  fields : List BField
+  deriving DecidableEq, Repr
+
+def MsetBatch.shape (b : MsetBatch) : BShape := ⟨b.n, b.fields.map BField.kind⟩
+
+/-- The batch's input words: its fields' in order. -/
+def MsetBatch.flat (b : MsetBatch) : List Nat := b.fields.flatMap (BField.ins b.n)
+
+/-- The batch's tuples. -/
+def MsetBatch.rows (w : Nat → Word) (b : MsetBatch) : List (List Word) :=
+  (List.range b.n).map fun i => b.fields.map (BField.val w i)
+
+theorem chunk_flat (n : Nat) (w : Nat → Word) : ∀ (fs : List BField) (rest : List Word),
+    chunk n (fs.map BField.kind) ((fs.flatMap (BField.ins n)).map w ++ rest) =
+      (fs.map fun f => (f.ins n).map w, rest)
+  | [], rest => rfl
+  | f :: fs, rest => by
+    have hl : ((f.ins n).map w).length = f.kind.len n := by simp [BField.ins_length]
+    simp only [List.map_cons, List.flatMap_cons, List.map_append, List.append_assoc, chunk, ← hl,
+      List.drop_left, List.take_left, chunk_flat n w fs rest]
+
+theorem zipWith_map_map {α β γ δ : Type} (g : β → γ → δ) (a : α → β) (b : α → γ) :
+    ∀ l : List α, List.zipWith g (l.map a) (l.map b) = l.map fun x => g (a x) (b x)
+  | [] => rfl
+  | x :: l => by simp only [List.map_cons, List.zipWith_cons_cons, zipWith_map_map g a b l]
+
+theorem MsetBatch.rowsOf_flat (w : Nat → Word) (b : MsetBatch) (rest : List Word) :
+    b.shape.rowsOf (b.flat.map w ++ rest) = (b.rows w, rest) := by
+  simp only [BShape.rowsOf, MsetBatch.shape, MsetBatch.flat, chunk_flat, zipWith_map_map, MsetBatch.rows]
+  refine Prod.ext (List.map_congr_left fun i hi => List.map_congr_left fun f _ => ?_) rfl
+  exact BField.row_ins w (List.mem_range.1 hi) f
+
+theorem batchRows_flat (w : Nat → Word) : ∀ (bs : List MsetBatch) (rest : List Word),
+    batchRows (bs.map MsetBatch.shape) ((bs.flatMap MsetBatch.flat).map w ++ rest) =
+      (bs.flatMap (·.rows w), rest)
+  | [], rest => rfl
+  | b :: bs, rest => by
+    simp only [List.map_cons, List.flatMap_cons, List.map_append, List.append_assoc, batchRows,
+      b.rowsOf_flat, batchRows_flat w bs rest]
+
+/-- **The multiset relation on a circuit's words**: the enabled tuples of the emit ports and the
+emit batches' rows are, padded, a permutation of those of the receive ports and batches. -/
+def MsetSat (W : Nat) (emit recv : List MsetPort) (be br : List MsetBatch) (w : Nat → Word) : Prop :=
+  List.Perm ((emit.map (·.val w)).filterMap (tupleOf W) ++ (be.flatMap (·.rows w)).map (pad W))
+    ((recv.map (·.val w)).filterMap (tupleOf W) ++ (br.flatMap (·.rows w)).map (pad W))
 
 /-- Split a flat list of words into `(enable, words)` pairs of the given tuple lengths. -/
 def split : List Nat → List Word → List (Word × List Word) × List Word
@@ -165,37 +292,58 @@ def u32le (n : Nat) : List UInt8 :=
 /-- A port's shape as bytes: its field count, then each field's selector. -/
 def shapeBytes (s : List Sel) : List UInt8 := u32le s.length ++ s.map Sel.code
 
-/-- **The multiset coprocessor.** Parameters: the width `W`, the number of emit ports, each emit
-port's shape (field count and selectors), the number of receive ports, each receive port's
-shape. One instance's input ports are `flatWords emit ++ flatWords recv`; it has no outputs. -/
-def msetCo (W : Nat) (emitSh recvSh : List (List Sel)) : Coprocessor where
+/-- Little-endian `u64` bytes of a word. -/
+def u64le (x : Word) : List UInt8 := (List.range 8).map fun j => (x.toNat >>> (8 * j)).toUInt8
+
+def BKind.bytes : BKind → List UInt8
+  | .key base sl => 0 :: u64le base ++ [sl.toUInt8]
+  | .word => [1]
+  | .run => [2]
+
+/-- A batch shape as bytes: rows, field count, each field's kind (a key with its base and shift). -/
+def BShape.bytes (s : BShape) : List UInt8 := u32le s.n ++ u32le s.kinds.length ++ s.kinds.flatMap BKind.bytes
+
+/-- A batch shape's input word count. -/
+def BShape.ins (s : BShape) : Nat := (s.kinds.map (BKind.len s.n)).sum
+
+/-- **The multiset coprocessor.** Parameters: the width `W`, the emit ports' shapes (field
+count and selectors), the receive ports' shapes, the emit batches' shapes, the receive batches'
+shapes. One instance's input words are `flatWords emit ++ flatWords recv` and then each batch's
+`flat` words; it has no outputs. -/
+def msetCo (W : Nat) (emitSh recvSh : List (List Sel)) (bEmit bRecv : List BShape) : Coprocessor where
   tag := "multiset"
   params := u32le W ++ u32le emitSh.length ++ emitSh.flatMap shapeBytes ++ u32le recvSh.length ++
-    recvSh.flatMap shapeBytes
-  ins := (emitSh.map (·.length + 1)).sum + (recvSh.map (·.length + 1)).sum
+    recvSh.flatMap shapeBytes ++ u32le bEmit.length ++ bEmit.flatMap BShape.bytes ++
+    u32le bRecv.length ++ bRecv.flatMap BShape.bytes
+  ins := (emitSh.map (·.length + 1)).sum + (recvSh.map (·.length + 1)).sum +
+    (bEmit.map BShape.ins).sum + (bRecv.map BShape.ins).sum
   outs := 0
   Rel := fun ins _ =>
-    let (e, rest) := split (emitSh.map (·.length)) ins
-    MsetVals W (applySels emitSh e) (applySels recvSh (split (recvSh.map (·.length)) rest).1)
+    let e := split (emitSh.map (·.length)) ins
+    let r := split (recvSh.map (·.length)) e.2
+    let be := batchRows bEmit r.2
+    List.Perm ((applySels emitSh e.1).filterMap (tupleOf W) ++ be.1.map (pad W))
+      ((applySels recvSh r.1).filterMap (tupleOf W) ++ (batchRows bRecv be.2).1.map (pad W))
 
-/-- A multiset call as a call block: one instance on the ports' words. -/
-def msetBlock (W : Nat) (emit recv : List MsetPort) : CallBlock :=
-  ⟨msetCo W (emit.map (·.shape)) (recv.map (·.shape)),
-    [Family.one (flatWords emit ++ flatWords recv) []]⟩
+/-- A multiset call as a call block: one instance on the ports' and batches' words. -/
+def msetBlock (W : Nat) (emit recv : List MsetPort) (be br : List MsetBatch) : CallBlock :=
+  ⟨msetCo W (emit.map (·.shape)) (recv.map (·.shape)) (be.map (·.shape)) (br.map (·.shape)),
+    [Family.one (flatWords emit ++ flatWords recv ++ be.flatMap (·.flat) ++ br.flatMap (·.flat)) []]⟩
 
 theorem shape_lengths (ps : List MsetPort) : (ps.map (·.shape)).map (·.length) = ps.map (·.words.length) := by
   simp [MsetPort.shape, Function.comp_def]
 
 /-- **The call block means the multiset relation.** -/
-theorem msetBlock_sat (W : Nat) (emit recv : List MsetPort) (w : Nat → Word) :
-    (msetBlock W emit recv).Sat w ↔ MsetSat W emit recv w := by
+theorem msetBlock_sat (W : Nat) (emit recv : List MsetPort) (be br : List MsetBatch) (w : Nat → Word) :
+    (msetBlock W emit recv be br).Sat w ↔ MsetSat W emit recv be br w := by
   unfold CallBlock.Sat msetBlock
   simp only [List.mem_singleton, forall_eq]
-  have key : (msetCo W (emit.map (·.shape)) (recv.map (·.shape))).Rel
-      ((flatWords emit ++ flatWords recv).map w) [] ↔ MsetSat W emit recv w := by
-    simp only [msetCo, List.map_append]
-    rw [shape_lengths, split_flat w emit, ← List.append_nil ((flatWords recv).map w), shape_lengths,
-      split_flat w recv, applySels_raw, applySels_raw]
+  have key : (msetCo W (emit.map (·.shape)) (recv.map (·.shape)) (be.map (·.shape)) (br.map (·.shape))).Rel
+      ((flatWords emit ++ flatWords recv ++ be.flatMap (·.flat) ++ br.flatMap (·.flat)).map w) [] ↔
+        MsetSat W emit recv be br w := by
+    simp only [msetCo, List.map_append, List.append_assoc]
+    rw [shape_lengths, split_flat w emit, shape_lengths, split_flat w recv, batchRows_flat w be,
+      ← List.append_nil ((br.flatMap (·.flat)).map w), batchRows_flat w br, applySels_raw, applySels_raw]
     rfl
   constructor
   · intro h
@@ -513,8 +661,31 @@ structure FinPorts where
   time : Nat
   deriving DecidableEq, Repr
 
+/-- **A span's write side**: `n` accesses at one time, row `i` of key fields `key` and written
+fields `wr` (batch fields: a public key `base + 8 i`, a broadcast word, a run's words), at the
+publisher's time word `time`, ordered by `gtRows src gap time` on the words `src` and `gap`. -/
+structure SpanW where
+  n : Nat
+  key : List BField
+  time : Nat
+  wr : List BField
+  src : Nat
+  gap : Nat
+  deriving DecidableEq, Repr
+
+/-- **A span over cells written at one earlier time**: its write side, and row `i`'s read fields
+`rd`, written at the time in the word `src` (the earlier span's own time word, or a checker word).
+Its order check is the write side's, one per span. -/
+structure SpanPorts where
+  span : SpanW
+  rd : List BField
+  deriving DecidableEq, Repr
+
 /-- A memory of `kw`-word keys and `vw`-word values in a circuit's words: accesses ordered one
-by one (`acc`) and accesses ordered two at a time (`pairs`). -/
+by one (`acc`), accesses ordered two at a time (`pairs`), spans over cells written at one earlier
+time (`spans`), and spans over fresh cells (`fresh`: cells first written by the span, which read
+zero at time `0`; neither their initial tokens nor their reads are in the call, `MemBatch.
+balanced_fresh`). -/
 structure MemLayout where
   kw : Nat
   vw : Nat
@@ -522,7 +693,26 @@ structure MemLayout where
   acc : List AccPorts
   pairs : List PairPorts
   fin : List FinPorts
+  spans : List SpanPorts := []
+  fresh : List SpanW := []
   deriving DecidableEq, Repr
+
+/-- A span's emitted batch: row `i` is `key ++ wr ++ [time]`. -/
+def SpanW.emit (s : SpanW) : MsetBatch := ⟨s.n, s.key ++ s.wr ++ [.word s.time]⟩
+
+/-- A span's received batch: row `i` is `key ++ rd ++ [src]`. -/
+def SpanPorts.recv (p : SpanPorts) : MsetBatch := ⟨p.span.n, p.span.key ++ p.rd ++ [.word p.span.src]⟩
+
+/-- A span's accesses as a `MemBatch.Batch`: row `i` of key `key` at `i`, written `wr` at `i`,
+at the time word's value, reading `rd i` written at `src`. -/
+def SpanW.batch (w : Nat → Word) (s : SpanW) (src : Nat) (rd : Nat → List Word) :
+    Dsig.Piop.MemBatch.Batch (List Word) (List Word) :=
+  ⟨s.n, fun i => s.key.map (BField.val w i), (w s.time).toNat, fun _ => src, rd,
+    fun i => s.wr.map (BField.val w i)⟩
+
+/-- A span over earlier cells as a batch: it read its `rd` fields written at the word `src`. -/
+def SpanPorts.batch (w : Nat → Word) (p : SpanPorts) : Dsig.Piop.MemBatch.Batch (List Word) (List Word) :=
+  p.span.batch w (w p.span.src).toNat fun i => p.rd.map (BField.val w i)
 
 /-- An access as fields: its words, and its time and `src` fields. -/
 structure AccF where
@@ -554,11 +744,16 @@ variable (L : MemLayout)
 /-- Every access as fields. -/
 def accs : List AccF := L.acc.map AccPorts.toF ++ L.pairs.flatMap PairPorts.accs
 
+/-- Every span's write side. -/
+def writes : List SpanW := L.spans.map (·.span) ++ L.fresh
+
 /-- Every key, value and time list has the layout's widths. -/
 def WF : Prop :=
   (∀ e ∈ L.init, e.key.length = L.kw ∧ e.val.length = L.vw) ∧
   (∀ a ∈ L.accs, a.core.key.length = L.kw ∧ a.core.rd.length = L.vw ∧ a.core.wr.length = L.vw) ∧
-  (∀ f ∈ L.fin, f.key.length = L.kw ∧ f.val.length = L.vw)
+  (∀ f ∈ L.fin, f.key.length = L.kw ∧ f.val.length = L.vw) ∧
+  (∀ s ∈ L.writes, s.key.length = L.kw ∧ s.wr.length = L.vw) ∧
+  (∀ p ∈ L.spans, p.rd.length = L.vw)
 
 /-- The tuple width. -/
 def width : Nat := L.kw + L.vw + 1
@@ -571,12 +766,17 @@ def recvPorts : List MsetPort :=
   L.accs.map (fun a => ⟨a.core.en, fulls (a.core.key ++ a.core.rd) ++ [a.src]⟩) ++
     L.fin.map (fun f => ⟨f.en, fulls (f.key ++ f.val ++ [f.time])⟩)
 
-/-- The multiset call of the memory. -/
-def call : CallBlock := msetBlock L.width L.emitPorts L.recvPorts
+def emitBatches : List MsetBatch := L.writes.map SpanW.emit
 
-/-- The order rows: two per access ordered alone, two per pair. -/
+def recvBatches : List MsetBatch := L.spans.map SpanPorts.recv
+
+/-- The multiset call of the memory. -/
+def call : CallBlock := msetBlock L.width L.emitPorts L.recvPorts L.emitBatches L.recvBatches
+
+/-- The order rows: two per access ordered alone, two per pair, two per span. -/
 def orderRows : List SlabAndRow :=
-  L.acc.flatMap (fun a => gtRows a.src a.gap a.time) ++ L.pairs.flatMap fun p => pairRows p.t p.x p.c
+  L.acc.flatMap (fun a => gtRows a.src a.gap a.time) ++ L.pairs.flatMap (fun p => pairRows p.t p.x p.c) ++
+    L.writes.flatMap fun s => gtRows s.src s.gap s.time
 
 def on (w : Nat → Word) (en : Nat) : Bool := (w en).getLsbD 0
 
@@ -593,12 +793,30 @@ def records (w : Nat → Word) : List (Access (List Word) (List Word)) :=
 def finTokens (w : Nat → Word) : List (List Word × List Word × Nat) :=
   (L.fin.filter fun f => on w f.en).map fun f => (f.key.map w, f.val.map w, (w f.time).toNat)
 
-/-- **The words are consistent memory**: for distinct initial keys, every enabled read returns
-the latest earlier enabled write of its key or its initial value, and the enabled final entries
-hold the last values (`MemCheck.Valid`). -/
+/-- The value of a fresh cell: `vw` zero words. -/
+def zeroVal : List Word := List.replicate L.vw 0#64
+
+/-- A span over fresh cells as a batch: it read zero written at time `0`. -/
+def freshBatch (w : Nat → Word) (s : SpanW) : Dsig.Piop.MemBatch.Batch (List Word) (List Word) :=
+  s.batch w 0 fun _ => L.zeroVal
+
+/-- The initial memory: the enabled initial entries, then the fresh spans' cells at zero. -/
+def freshCells (w : Nat → Word) : List (List Word × List Word) :=
+  (L.fresh.map (L.freshBatch w)).flatMap fun b => b.cells L.zeroVal b.n
+
+def allInit (w : Nat → Word) : List (List Word × List Word) := L.initEntries w ++ L.freshCells w
+
+/-- Every access: the enabled scalar accesses, the spans' over earlier cells, the fresh spans'. -/
+def allRecords (w : Nat → Word) : List (Access (List Word) (List Word)) :=
+  L.records w ++ (L.spans.map (·.batch w)).flatMap Dsig.Piop.MemBatch.Batch.accesses ++
+    (L.fresh.map (L.freshBatch w)).flatMap Dsig.Piop.MemBatch.Batch.accesses
+
+/-- **The words are consistent memory**: for distinct initial keys (the enabled initial entries'
+and the fresh spans' cells'), every enabled read returns the latest earlier write of its key or
+its initial value, and the enabled final entries hold the last values (`MemCheck.Valid`). -/
 def Holds (w : Nat → Word) : Prop :=
-  ((L.initEntries w).map (·.1)).Nodup →
-    Valid (L.initEntries w) (L.records w) (finVals (L.finTokens w))
+  ((L.allInit w).map (·.1)).Nodup →
+    Valid (L.allInit w) (L.allRecords w) (finVals (L.finTokens w))
 
 /-! ### Tokens as tuples -/
 
@@ -703,7 +921,7 @@ theorem recv_tuples (hwf : L.WF) (w : Nat → Word) :
   · refine (filterMap_ports L.width w L.fin (·.en) (fun f => fulls (f.key ++ f.val ++ [f.time]))
       (fun f => (f.key.map w, f.val.map w, (w f.time).toNat)) enc fun f hf => ?_).trans
       (by simp [Function.comp_def, on])
-    obtain ⟨hk, hv⟩ := hwf.2.2 f hf
+    obtain ⟨hk, hv⟩ := hwf.2.2.1 f hf
     rw [fulls_val, pad_full _ (by simp [hk, hv, width, Nat.add_assoc])]
     simp [enc]
 
@@ -713,27 +931,122 @@ theorem ordered_of_rows (w : Nat → Word) (hrows : ∀ r ∈ L.orderRows, r.Sat
   intro a ha
   rcases List.mem_append.1 ha with ha | ha
   · obtain ⟨a0, ha0, rfl⟩ := List.mem_map.1 ha
-    exact gtRows_sound fun r hr => hrows r (List.mem_append.2 (.inl (List.mem_flatMap.2 ⟨a0, ha0, hr⟩)))
+    exact gtRows_sound fun r hr =>
+      hrows r (List.mem_append.2 (.inl (List.mem_append.2 (.inl (List.mem_flatMap.2 ⟨a0, ha0, hr⟩)))))
   · obtain ⟨p, hp, hap⟩ := List.mem_flatMap.1 ha
     have hpr : ∀ r ∈ pairRows p.t p.x p.c, r.Sat w := fun r hr =>
-      hrows r (List.mem_append.2 (.inr (List.mem_flatMap.2 ⟨p, hp, hr⟩)))
+      hrows r (List.mem_append.2 (.inl (List.mem_append.2 (.inr (List.mem_flatMap.2 ⟨p, hp, hr⟩)))))
     simp only [PairPorts.accs, List.mem_cons, List.not_mem_nil, or_false] at hap
     rcases hap with rfl | rfl
     · simp only [fval, Sel.ap, sel_half_toNat]; exact pairRows_sound hpr false
     · simp only [fval, Sel.ap, sel_half_toNat]; exact pairRows_sound hpr true
 
+/-- Every span's order rows give `src < time` on its words. -/
+theorem span_ordered (w : Nat → Word) (hrows : ∀ r ∈ L.orderRows, r.Sat w) :
+    ∀ s ∈ L.writes, (w s.src).toNat < (w s.time).toNat := fun s hs =>
+  gtRows_sound fun r hr => hrows r (List.mem_append.2 (.inr (List.mem_flatMap.2 ⟨s, hs, hr⟩)))
+
+theorem batch_acc_eq {K V : Type} (b : Dsig.Piop.MemBatch.Batch K V) : ∀ n,
+    b.acc n = (List.range n).map fun i => (⟨b.key i, b.time, b.src i, b.rd i, b.wr i⟩ : Access K V)
+  | 0 => rfl
+  | n + 1 => by rw [Dsig.Piop.MemBatch.Batch.acc, batch_acc_eq b n, List.range_succ, List.map_append]; rfl
+
+/-- A span's emitted rows are its accesses' written tokens. -/
+theorem span_emit_rows (w : Nat → Word) (s : SpanW) (hs : s.key.length = L.kw ∧ s.wr.length = L.vw)
+    (src : Nat) (rd : Nat → List Word) :
+    (s.emit.rows w).map (pad L.width) =
+      ((s.batch w src rd).accesses.map fun a => (a.key, a.wr, a.time)).map enc := by
+  simp only [MsetBatch.rows, SpanW.emit, Dsig.Piop.MemBatch.Batch.accesses, SpanW.batch, batch_acc_eq,
+    List.map_map]
+  refine List.map_congr_left fun i _ => ?_
+  simp only [Function.comp_apply, List.map_append, List.map_cons, List.map_nil, BField.val]
+  rw [pad_full _ (by simp [hs.1, hs.2, width, Nat.add_assoc])]
+  simp [enc]
+
+/-- A span's received rows are its accesses' read tokens. -/
+theorem span_recv_rows (w : Nat → Word) (p : SpanPorts) (hk : p.span.key.length = L.kw)
+    (hr : p.rd.length = L.vw) :
+    (p.recv.rows w).map (pad L.width) = ((p.batch w).accesses.map fun a => (a.key, a.rd, a.src)).map enc := by
+  simp only [MsetBatch.rows, SpanPorts.recv, SpanPorts.batch, Dsig.Piop.MemBatch.Batch.accesses, SpanW.batch,
+    batch_acc_eq, List.map_map]
+  refine List.map_congr_left fun i _ => ?_
+  simp only [Function.comp_apply, List.map_append, List.map_cons, List.map_nil, BField.val]
+  rw [pad_full _ (by simp [hk, hr, width, Nat.add_assoc])]
+  simp [enc]
+
+theorem rows_flat {ι : Type} (w : Nat → Word) (W : Nat) (bs : List ι) (eb : ι → MsetBatch)
+    (ba : ι → Dsig.Piop.MemBatch.Batch (List Word) (List Word))
+    (tok : Access (List Word) (List Word) → List Word × List Word × Nat)
+    (h : ∀ x ∈ bs, ((eb x).rows w).map (pad W) = ((ba x).accesses.map tok).map enc) :
+    ((bs.map eb).flatMap (·.rows w)).map (pad W) =
+      (((bs.map ba).flatMap Dsig.Piop.MemBatch.Batch.accesses).map tok).map enc := by
+  induction bs with
+  | nil => rfl
+  | cons x bs ih =>
+    simp only [List.map_cons, List.flatMap_cons, List.map_append]
+    rw [h x (List.mem_cons_self ..), ih fun y hy => h y (List.mem_cons_of_mem _ hy)]
+
+/-- A span's tokens have the layout's widths. -/
+theorem fits_batch (w : Nat → Word) (s : SpanW) (hs : s.key.length = L.kw ∧ s.wr.length = L.vw)
+    (src : Nat) (rd : Nat → List Word) (hsrc : src < 2 ^ 64) (hrd : ∀ i, (rd i).length = L.vw) :
+    ∀ a ∈ (s.batch w src rd).accesses, L.Fits (a.key, a.wr, a.time) ∧ L.Fits (a.key, a.rd, a.src) := by
+  intro a ha
+  rw [Dsig.Piop.MemBatch.Batch.accesses, batch_acc_eq] at ha
+  obtain ⟨i, _, rfl⟩ := List.mem_map.1 ha
+  exact ⟨⟨by simp [SpanW.batch, hs.1], by simp [SpanW.batch, hs.2], (w s.time).isLt⟩,
+    ⟨by simp [SpanW.batch, hs.1], hrd i, hsrc⟩⟩
+
 /-- **The memory construction is sound.** For a layout of the stated widths, a witness that
-satisfies the multiset call and the order rows makes the words consistent memory. -/
+satisfies the multiset call and the order rows makes the words consistent memory: the scalar
+accesses, the pairs and the spans together (`MemBatch.balanced_fresh` for the fresh spans,
+`MemCheck.valid_of_checks`). -/
 theorem holds_of_sat (hwf : L.WF) (w : Nat → Word) (hcall : L.call.Sat w)
     (hrows : ∀ r ∈ L.orderRows, r.Sat w) : L.Holds w := by
   intro hinit
-  have hm : MsetSat L.width L.emitPorts L.recvPorts w := (msetBlock_sat _ _ _ w).1 hcall
-  unfold MsetSat MsetVals at hm
+  have hws := hwf.2.2.2.1
+  have hrd := hwf.2.2.2.2
+  have hm : MsetSat L.width L.emitPorts L.recvPorts L.emitBatches L.recvBatches w :=
+    (msetBlock_sat _ _ _ _ _ w).1 hcall
+  unfold MsetSat at hm
   rw [L.emit_tuples hwf w, L.recv_tuples hwf w] at hm
-  have hbal : Balanced (L.initEntries w) (L.records w) (L.finTokens w) := by
-    refine L.perm_of_enc ?_ ?_ hm
-    · intro t ht
-      rcases List.mem_append.1 ht with ht | ht
+  have hS : ∀ p ∈ L.spans, p.span ∈ L.writes := fun p hp => List.mem_append.2 (.inl (List.mem_map.2 ⟨p, hp, rfl⟩))
+  have hF : ∀ s ∈ L.fresh, s ∈ L.writes := fun s hs => List.mem_append.2 (.inr hs)
+  have he : (L.emitBatches.flatMap (·.rows w)).map (pad L.width) =
+      (((L.spans.map (·.batch w)).flatMap Dsig.Piop.MemBatch.Batch.accesses ++
+        (L.fresh.map (L.freshBatch w)).flatMap Dsig.Piop.MemBatch.Batch.accesses).map
+          fun a => (a.key, a.wr, a.time)).map enc := by
+    rw [emitBatches, writes, List.map_append, List.flatMap_append, List.map_append, List.map_map,
+      List.map_append, List.map_append,
+      rows_flat w L.width L.spans (SpanW.emit ∘ (·.span)) (·.batch w) _ fun p hp =>
+        L.span_emit_rows w p.span (hws _ (hS p hp)) _ _,
+      rows_flat w L.width L.fresh SpanW.emit (L.freshBatch w) _ fun s hs => L.span_emit_rows w s (hws _ (hF s hs)) _ _]
+  have hr : (L.recvBatches.flatMap (·.rows w)).map (pad L.width) =
+      (((L.spans.map (·.batch w)).flatMap Dsig.Piop.MemBatch.Batch.accesses).map
+          fun a => (a.key, a.rd, a.src)).map enc := by
+    rw [recvBatches]
+    exact rows_flat w L.width L.spans _ (·.batch w) _ fun p hp =>
+      L.span_recv_rows w p (hws _ (hS p hp)).1 (hrd p hp)
+  rw [he, hr, ← List.map_append, ← List.map_append] at hm
+  have hfit : ∀ b ∈ L.spans.map (·.batch w) ++ L.fresh.map (L.freshBatch w), ∀ a ∈ b.accesses,
+      L.Fits (a.key, a.wr, a.time) ∧ L.Fits (a.key, a.rd, a.src) := by
+    intro b hb
+    rcases List.mem_append.1 hb with hb | hb
+    · obtain ⟨p, hp, rfl⟩ := List.mem_map.1 hb
+      exact L.fits_batch w p.span (hws _ (hS p hp)) _ _ (w p.span.src).isLt fun i => by simp [hrd p hp]
+    · obtain ⟨s, hs, rfl⟩ := List.mem_map.1 hb
+      exact L.fits_batch w s (hws _ (hF s hs)) _ _ (Nat.two_pow_pos 64) fun _ => by simp [zeroVal]
+  have hfitA : ∀ a ∈ (L.spans.map (·.batch w)).flatMap Dsig.Piop.MemBatch.Batch.accesses ++
+      (L.fresh.map (L.freshBatch w)).flatMap Dsig.Piop.MemBatch.Batch.accesses,
+      L.Fits (a.key, a.wr, a.time) ∧ L.Fits (a.key, a.rd, a.src) := by
+    intro a ha
+    rw [← List.flatMap_append] at ha
+    obtain ⟨b, hb, hab⟩ := List.mem_flatMap.1 ha
+    exact hfit b hb a hab
+  have h2 := L.perm_of_enc ?_ ?_ hm
+  rotate_left
+  · intro t ht
+    rcases List.mem_append.1 ht with ht | ht
+    · rcases List.mem_append.1 ht with ht | ht
       · obtain ⟨e, he, rfl⟩ := List.mem_map.1 ht
         obtain ⟨e0, he0, rfl⟩ := List.mem_map.1 he
         obtain ⟨hk, hv⟩ := hwf.1 e0 (List.mem_filter.1 he0).1
@@ -742,19 +1055,42 @@ theorem holds_of_sat (hwf : L.WF) (w : Nat → Word) (hcall : L.call.Sat w)
         obtain ⟨a0, ha0, rfl⟩ := List.mem_map.1 ha
         obtain ⟨hk, _, hw⟩ := hwf.2.1 a0 (List.mem_filter.1 ha0).1
         exact ⟨by simp [hk], by simp [hw], (fval w a0.time).isLt⟩
-    · intro t ht
-      rcases List.mem_append.1 ht with ht | ht
+    · obtain ⟨a, ha, rfl⟩ := List.mem_map.1 ht
+      exact (hfitA a ha).1
+  · intro t ht
+    rcases List.mem_append.1 ht with ht | ht
+    · rcases List.mem_append.1 ht with ht | ht
       · obtain ⟨a, ha, rfl⟩ := List.mem_map.1 ht
         obtain ⟨a0, ha0, rfl⟩ := List.mem_map.1 ha
         obtain ⟨hk, hr, _⟩ := hwf.2.1 a0 (List.mem_filter.1 ha0).1
         exact ⟨by simp [hk], by simp [hr], (fval w a0.src).isLt⟩
       · obtain ⟨f0, hf0, rfl⟩ := List.mem_map.1 ht
-        obtain ⟨hk, hv⟩ := hwf.2.2 f0 (List.mem_filter.1 hf0).1
+        obtain ⟨hk, hv⟩ := hwf.2.2.1 f0 (List.mem_filter.1 hf0).1
         exact ⟨by simp [hk], by simp [hv], (w f0.time).isLt⟩
-  have hord : Ordered (L.records w) := by
+    · obtain ⟨a, ha, rfl⟩ := List.mem_map.1 ht
+      exact (hfitA a (List.mem_append.2 (.inl ha))).2
+  have hbal : Balanced (L.allInit w) (L.allRecords w) (L.finTokens w) := by
+    refine Dsig.Piop.MemBatch.balanced_fresh L.zeroVal (fun b hb i _ => ?_) ?_
+    · obtain ⟨s, _, rfl⟩ := List.mem_map.1 hb
+      exact ⟨rfl, rfl⟩
+    · simp only [List.map_append, List.append_assoc] at h2 ⊢
+      exact h2.trans (List.Perm.append_left _ List.perm_append_comm)
+  have hord : Ordered (L.allRecords w) := by
     intro a ha
-    obtain ⟨a0, ha0, rfl⟩ := List.mem_map.1 ha
-    exact L.ordered_of_rows w hrows a0 (List.mem_filter.1 ha0).1
+    simp only [allRecords, List.mem_append] at ha
+    rcases ha with (ha | ha) | ha
+    · obtain ⟨a0, ha0, rfl⟩ := List.mem_map.1 ha
+      exact L.ordered_of_rows w hrows a0 (List.mem_filter.1 ha0).1
+    · obtain ⟨b, hb, hab⟩ := List.mem_flatMap.1 ha
+      obtain ⟨p, hp, rfl⟩ := List.mem_map.1 hb
+      rw [Dsig.Piop.MemBatch.Batch.accesses, batch_acc_eq] at hab
+      obtain ⟨i, _, rfl⟩ := List.mem_map.1 hab
+      exact L.span_ordered w hrows p.span (hS p hp)
+    · obtain ⟨b, hb, hab⟩ := List.mem_flatMap.1 ha
+      obtain ⟨s, hs, rfl⟩ := List.mem_map.1 hb
+      rw [Dsig.Piop.MemBatch.Batch.accesses, batch_acc_eq] at hab
+      obtain ⟨i, _, rfl⟩ := List.mem_map.1 hab
+      exact Nat.lt_of_le_of_lt (Nat.zero_le _) (L.span_ordered w hrows s (hF s hs))
   exact (valid_of_checks hinit hbal hord).1
 
 /-! ### Initial cells the table supplies itself -/
@@ -775,7 +1111,9 @@ def zeroEntry (vw z : Nat) (p : ZeroPort) : EntryPorts := ⟨p.en, [p.key], List
 distinct (`zero_nodup_of_sorted` from flat `sortedRows`, or `zero_nodup_of_lane_rows` from one
 lane per cell) and carry the field `c` (`fieldRow`). Who discharges the rest: the publishers, that
 their enabled keys are distinct and none is one word with field `c` (a stack or heap address is
-not an input-region address). -/
+not an input-region address); the layout, that the fresh spans' cells are distinct and none is an
+initial entry's key (`hfresh`: their keys are public intervals, checked disjoint and without
+wraparound where the layout is built, and outside the publishers' and the zero cells' key fields). -/
 theorem valid_of_sat_zero (hwf : L.WF) (w : Nat → Word) (hcall : L.call.Sat w)
     (hrows : ∀ r ∈ L.orderRows, r.Sat w) (pub : List EntryPorts) (z : Nat) (zp : List ZeroPort)
     (sh : UInt8) (hs : sh.toNat < 64) (mask c : Word)
@@ -783,9 +1121,13 @@ theorem valid_of_sat_zero (hwf : L.WF) (w : Nat → Word) (hcall : L.call.Sat w)
     (hz : (zp.map fun p => w p.key).Nodup)
     (hfield : ∀ p ∈ zp, (fieldRow p.key sh mask c).Sat w)
     (hpub : ((pub.filter fun e => on w e.en).map fun e => e.key.map w).Nodup)
-    (hdisj : ∀ e ∈ pub, on w e.en = true → ∀ x, e.key.map w = [x] → (x >>> sh.toNat) &&& mask ≠ c) :
-    Valid (L.initEntries w) (L.records w) (finVals (L.finTokens w)) := by
+    (hdisj : ∀ e ∈ pub, on w e.en = true → ∀ x, e.key.map w = [x] → (x >>> sh.toNat) &&& mask ≠ c)
+    (hfresh : ((L.freshCells w).map (·.1)).Nodup ∧
+      ∀ a ∈ (L.initEntries w).map (·.1), ∀ b ∈ (L.freshCells w).map (·.1), a ≠ b) :
+    Valid (L.allInit w) (L.allRecords w) (finVals (L.finTokens w)) := by
   apply L.holds_of_sat hwf w hcall hrows
+  rw [allInit, List.map_append]
+  refine List.nodup_append.2 ⟨?_, hfresh.1, hfresh.2⟩
   unfold initEntries
   rw [hinit, List.filter_append, List.map_append, List.map_append, List.map_map, List.map_map]
   refine List.nodup_append.2 ⟨?_, ?_, ?_⟩
