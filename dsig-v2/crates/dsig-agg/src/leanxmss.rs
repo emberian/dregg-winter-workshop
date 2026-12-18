@@ -560,7 +560,7 @@ pub fn prove_aggregate_traced(stmt: &AggregateStatement, hints: Vec<Hint>, input
     }
     let calls = stmt.calls(&hints)?;
     let mut t = stmt.transcript(&hints);
-    let (batch, wiring) = prove_wired_calls_at(&calls, inputs, target, &mut t)?;
+    let (batch, wiring) = prove_wired_calls_at(&calls, inputs, target, dsig_binfield::Destination::Offchain, &mut t)?;
     Ok(AggregateProof { hints, batch, wiring })
 }
 
@@ -576,7 +576,7 @@ pub fn verify_aggregate(stmt: &AggregateStatement, proof: &AggregateProof) -> Re
 pub fn verify_aggregate_at(stmt: &AggregateStatement, proof: &AggregateProof, target: BinTarget) -> Result<(), AggregateError> {
     let calls = stmt.calls(&proof.hints)?;
     let mut t = stmt.transcript(&proof.hints);
-    Ok(verify_wired_calls_at(&calls, stmt.padded_permutations(), target, &proof.batch, &proof.wiring, &mut t)?)
+    Ok(verify_wired_calls_at(&calls, stmt.padded_permutations(), target, dsig_binfield::Destination::Offchain, &proof.batch, &proof.wiring, &mut t)?)
 }
 
 /// Hiding Libra-masked leanXMSS aggregate proof (hiding `Keccak-GKR` + Libra-masked wiring over
