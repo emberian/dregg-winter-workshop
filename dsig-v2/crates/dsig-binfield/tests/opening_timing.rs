@@ -18,6 +18,10 @@
 //! instruction count as a difference.
 //!
 //! `CALIB_CLAIMS=<k>` opens `k` claims at independent random points (default one).
+//!
+//! A `plan n=<bits> target=<code> dest=chain|offchain` line measures the row the opening deploys at
+//! that size, tier and destination (`BinPcsParams::for_destination`), so a price per committed bit
+//! can be read at the shipped rows of every tier.
 
 use std::time::Instant;
 
@@ -58,7 +62,7 @@ fn opening_time_at_the_calibration_rows() {
         Err(_) => LEAN.to_string(),
     };
     let lines: Vec<&str> =
-        source.lines().map(|l| l.trim().trim_start_matches("info: ")).filter(|l| l.starts_with("binpcs ")).collect();
+        source.lines().map(|l| l.trim().trim_start_matches("info: ")).filter(|l| l.starts_with("binpcs ") || l.starts_with("plan ")).collect();
     assert!(!lines.is_empty());
     // `CALIB_DIGEST=32|40|48` measures every row at that digest width instead of its tier's.
     let digest = std::env::var("CALIB_DIGEST").ok().map(|s| {
@@ -76,21 +80,31 @@ fn opening_time_at_the_calibration_rows() {
             "e80" => BinTarget::Everyday80,
             t => panic!("unknown target {t}: {line}"),
         };
-        let folds: Vec<usize> = field(line, "folds").split(',').map(|x| x.parse().unwrap()).collect();
-        let params = BinPcsParams::new_with_schedule(
-            n,
-            field(line, "rate").parse().unwrap(),
-            folds,
-            field(line, "final").parse().unwrap(),
-            target,
-            field(line, "pow").parse().unwrap(),
-        )
-        .unwrap();
+        let params = if line.starts_with("plan ") {
+            let dest = match field(line, "dest") {
+                "chain" => dsig_binfield::Destination::Chain,
+                "offchain" => dsig_binfield::Destination::Offchain,
+                d => panic!("unknown destination {d}: {line}"),
+            };
+            BinPcsParams::for_destination(n, target, dest).unwrap_or_else(|e| panic!("{line}: {e:?}"))
+        } else {
+            let folds: Vec<usize> = field(line, "folds").split(',').map(|x| x.parse().unwrap()).collect();
+            let params = BinPcsParams::new_with_schedule(
+                n,
+                field(line, "rate").parse().unwrap(),
+                folds,
+                field(line, "final").parse().unwrap(),
+                target,
+                field(line, "pow").parse().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(params.queries, field(line, "q").parse::<usize>().unwrap(), "{line}");
+            params
+        };
         let params = match digest {
             Some(w) => params.with_digest_width(w),
             None => params,
         };
-        assert_eq!(params.queries, field(line, "q").parse::<usize>().unwrap(), "{line}");
         let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
         let claims: Vec<_> = (0..claim_count)
             .map(|_| {
@@ -132,10 +146,10 @@ fn opening_time_at_the_calibration_rows() {
         println!(
             "calib\t{n}\t{}\t{}\t{}\t{}\t{}\t{}\t{commit_ms:.2}\t{open_ms:.2}\t{verify_ms:.3}\t{}\t{}\t{}",
             field(line, "target"),
-            field(line, "rate"),
-            field(line, "folds"),
-            field(line, "final"),
-            field(line, "pow"),
+            params.log_inv_rate,
+            params.fold_schedule.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(","),
+            params.final_vars,
+            params.pow_bits,
             params.queries,
             proof.to_bytes().len(),
             proof.pow_nonce,
