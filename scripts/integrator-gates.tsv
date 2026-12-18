@@ -363,3 +363,4 @@ f192-rust	dsig-binfield	lib	-	ext::k192::tests	light	-	-
 f192-rust	dsig-binfield	lib	-	ext::k192::tests	light	DSIG_CLMUL=portable	-
 f192-rust	dsig-binfield	lib	-	pcs::tests::opening_at_192_verifies_and_refuses_a_changed_claim pcs::tests::ring_weight_matches_its_dense_sum_at_192 pcs::tests::ring_switch_dual_bases_at_both_fields	light	-	-
 lv-flat	dsig-slab	test:slab_arx_circuit	-	transparent_proof_of_the_arx_circuits	light	-	--nocapture
+lv-flat	dsig-slab	lib	-	slab_circuit::tests::transparent_batched_ending_runs_the_compiled_claim_batch	light	-	--nocapture
