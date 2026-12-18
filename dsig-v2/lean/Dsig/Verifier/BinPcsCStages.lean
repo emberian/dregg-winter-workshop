@@ -124,7 +124,7 @@ theorem foldsGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_
     (c0 k step : Nat) (fc : Array (E × E)) (hk : k ≤ 16)
     (hstep : step + k + 1 < 2 ^ 20) (hc0 : c0 + 3 + 2 * (step + k) < 2 ^ 40)
     (qb fb : Nat) (Q : List Nat) (F : Nat → List E) (hQ : ∀ q ∈ Q, q * 2 ^ k < 2 ^ 64)
-    (hF : ∀ j < Q.length, (F j).length = 2 ^ k) (hqb : qb + Q.length < 2 ^ 40)
+    (hF : ∀ j < Q.length, (F j).length = 2 ^ k) (hqb : qb + Q.length < 2 ^ 56)
     (hfb : fb + Q.length * 2 ^ k < 2 ^ 40) :
     ∀ (n i : Nat) (t : Tok) (X : List UInt64), i + n = Q.length →
       t.ws = pre ++ rowWords d L ++ X → qb + Q.length ≤ t.ws.length →
@@ -134,7 +134,7 @@ theorem foldsGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_
       (∀ r, step ≤ r → r < step + k → c0 + 3 + 2 * r < t.s.length ∧
         t.s.getD (c0 + 2 + 2 * r) zero = (fc.getD r (zero, zero)).1 ∧
         t.s.getD (c0 + 3 + 2 * r) zero = (fc.getD r (zero, zero)).2) →
-      t.s.length + n * 2 ^ (k + 1) + 2 ^ (k + 1) < 2 ^ 40 → t.ws.length + n < 2 ^ 40 →
+      t.s.length + n * 2 ^ (k + 1) + 2 ^ (k + 1) < 2 ^ 40 → t.ws.length + n < 2 ^ 56 →
       ∃ s' ws', ws'.length = n ∧ s'.length ≤ n * 2 ^ (k + 1) ∧
         foldsGo (H := W) (UInt64.ofNat c0) (UInt64.ofNat pre.length) (UInt64.ofNat d) (UInt64.ofNat L.length)
           (UInt64.ofNat k) (UInt64.ofNat step) (UInt64.ofNat qb) (UInt64.ofNat fb) (UInt64.ofNat i)
@@ -216,7 +216,7 @@ theorem foldsGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_
 previous stage's indices `P` on the word list of `t0` from `pre.length`, the compiled `nextQGo` from
 index `i` pushes the shifted indices of `P.drop i` without adjacent repeats. -/
 theorem nextQGo_model (t0 : Tok) (pre P X : List UInt64) (hws : t0.ws = pre ++ P ++ X) (k : Nat) (hk : k < 64)
-    (hl : pre.length + P.length < 2 ^ 40) :
+    (hl : pre.length + P.length < 2 ^ 56) :
     ∀ (n i : Nat) (tk : Tok), i + n = P.length →
       nextQGo (H := W) t0 (UInt64.ofNat pre.length) (UInt64.ofNat P.length) (UInt64.ofNat k) (UInt64.ofNat i)
           (UInt64.ofNat n) tk =

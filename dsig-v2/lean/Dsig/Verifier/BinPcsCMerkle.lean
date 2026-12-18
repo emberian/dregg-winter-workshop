@@ -167,9 +167,9 @@ def leafTok (tk : Tok) (dv : Bytes) (q : UInt64) : Tok :=
 /-- **The compiled leaves, from query `A.length`**: per queried fiber index `q` (the words `qs`
 after `pre ++ A` on `t0`'s word list) the pair (`q`, a handle of `leafDig … q i`). -/
 theorem leaves_go (t0 : Tok) (tree fb k : Nat) (pre X : List UInt64) (htree : tree < 2 ^ 64) (hk : k < 64)
-    (ht0 : t0.ws.length < 2 ^ 40) :
+    (ht0 : t0.ws.length < 2 ^ 56) :
     ∀ (qs A : List UInt64) (tk : Tok), t0.ws = pre ++ A ++ qs ++ X →
-      fb + (A.length + qs.length) * 2 ^ k < 2 ^ 64 → tk.ds.length + qs.length < 2 ^ 40 →
+      fb + (A.length + qs.length) * 2 ^ k < 2 ^ 64 → tk.ds.length + qs.length < 2 ^ 56 →
       ∃ ws' ds', leaves (H := W) t0 (UInt64.ofNat tree) (UInt64.ofNat pre.length) (UInt64.ofNat fb)
           (UInt64.ofNat k) (UInt64.ofNat A.length) (UInt64.ofNat qs.length) tk =
           { tk with ws := tk.ws ++ ws', ds := tk.ds ++ ds' } ∧
@@ -219,8 +219,8 @@ theorem leaves_go (t0 : Tok) (tree fb k : Nat) (pre X : List UInt64) (htree : tr
 
 /-- **`leaves` from query `0`** (`merkleStage`'s call): the pairs of `leafsAt … qs 0`. -/
 theorem leaves_model (tree fb k : Nat) (pre qs X : List UInt64) (tk : Tok) (hws : tk.ws = pre ++ qs ++ X)
-    (htree : tree < 2 ^ 64) (hk : k < 64) (hl : tk.ws.length < 2 ^ 40) (hfb : fb + qs.length * 2 ^ k < 2 ^ 64)
-    (hd : tk.ds.length + qs.length < 2 ^ 40) :
+    (htree : tree < 2 ^ 64) (hk : k < 64) (hl : tk.ws.length < 2 ^ 56) (hfb : fb + qs.length * 2 ^ k < 2 ^ 64)
+    (hd : tk.ds.length + qs.length < 2 ^ 56) :
     ∃ ws' ds', leaves (H := W) tk (UInt64.ofNat tree) (UInt64.ofNat pre.length) (UInt64.ofNat fb) (UInt64.ofNat k)
         0 (UInt64.ofNat qs.length) tk = { tk with ws := tk.ws ++ ws', ds := tk.ds ++ ds' } ∧
       Rep (tk.ds ++ ds') (leafsAt (leafDig (suiteW words) pf tk.s tree fb k) qs 0) ws' ∧ ds'.length = qs.length := by
@@ -240,7 +240,7 @@ fiber indices `qs` the word list holds after `pre`, the evaluation keeps its ver
 theorem merkleStage_model (tree hh k fb : Nat) (htree : tree < 2 ^ 64) (hh32 : hh < 2 ^ 32) (hk : k < 64)
     (hns : (sibsOf pf tree).length < 2 ^ 32) (pre qs X : List UInt64) (tk : Tok) (hws : tk.ws = pre ++ qs ++ X)
     (hq24 : qs.length < 2 ^ 24) (hfb : fb + qs.length * 2 ^ k < 2 ^ 64)
-    (hb : tk.ws.length + tk.ds.length + 70 * 2 ^ 26 < 2 ^ 39) (eh : UInt64) (heh : eh.toNat < tk.ds.length) :
+    (hb : tk.ws.length + tk.ds.length + 70 * 2 ^ 26 < 2 ^ 55) (eh : UInt64) (heh : eh.toNat < tk.ds.length) :
     ∃ ws' ds', merkleStage (H := W) (UInt64.ofNat tree) (UInt64.ofNat hh) (UInt64.ofNat pre.length)
         (UInt64.ofNat qs.length) (UInt64.ofNat fb) (UInt64.ofNat k) eh tk =
       { tk with ok := tk.ok && decide (stageRootOk words pf tree hh fb k qs tk.s (tk.ds.getD eh.toNat [])), ws := tk.ws ++ ws', ds := tk.ds ++ ds' } ∧

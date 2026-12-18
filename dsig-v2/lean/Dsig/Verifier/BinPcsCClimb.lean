@@ -167,7 +167,7 @@ abbrev cg (t0 : Tok) (tree lvl half lb s i n sc : Nat) (tk : Tok) : Tok :=
     (UInt64.ofNat s) (UInt64.ofNat (sibsOf pf s).length) (UInt64.ofNat i) (UInt64.ofNat n) (UInt64.ofNat sc) tk
 
 theorem getW_at (t0 : Tok) (A l B : List UInt64) (hws : t0.ws = A ++ l ++ B) (j : Nat) (hj : j < l.length)
-    (hb : t0.ws.length < 2 ^ 40) : Ops.getW (H := W) t0 (UInt64.ofNat (A.length + j)) = l.getD j 0 := by
+    (hb : t0.ws.length < 2 ^ 56) : Ops.getW (H := W) t0 (UInt64.ofNat (A.length + j)) = l.getD j 0 := by
   rw [m_getW, toNat_small (by rw [hws] at hb; simp at hb; omega), hws, getD_append_at _ _ _ _ _ hj]
 
 /-- The token after a node's step: two digests pushed, then the parent's index and the handle
@@ -196,12 +196,12 @@ theorem lone_step (t0 : Tok) (tree lvl half lb s : Nat) (htree : tree < 2 ^ 64) 
     (n0 : Nat) (d : Bytes) (tl : List (Nat × Bytes)) (i sc : Nat) (A rest B : List UInt64) (h : UInt64) (tk : Tok)
     (hws : t0.ws = A ++ (UInt64.ofNat n0 :: h :: rest) ++ B) (hA : A.length = lb + 2 * i)
     (hhl : h.toNat < tk.ds.length) (hhd : tk.ds.getD h.toNat [] = d) (hrep : Rep tk.ds tl rest)
-    (hn0 : 2 * half ≤ n0 ∧ n0 < 2 ^ 64) (ht0 : t0.ws.length < 2 ^ 40)
-    (hds : tk.ds.length + 2 * (tl.length + 1) < 2 ^ 40) (hsc : sc ≤ (sibsOf pf s).length)
+    (hn0 : 2 * half ≤ n0 ∧ n0 < 2 ^ 64) (ht0 : t0.ws.length < 2 ^ 56)
+    (hds : tk.ds.length + 2 * (tl.length + 1) < 2 ^ 56) (hsc : sc ≤ (sibsOf pf s).length)
     (hnotpair : (decide (1 < UInt64.ofNat (tl.length + 1)) &&
       Ops.getW (H := W) t0 (UInt64.ofNat (A.length + 2)) == UInt64.ofNat (n0 ^^^ 1)) = false)
     (hnp : ∀ m e r, tl = (m, e) :: r → m ≠ n0 ^^^ 1)
-    (IH : ∀ tk1 : Tok, tk1.ds.length + 2 * tl.length < 2 ^ 40 → sc + 1 ≤ (sibsOf pf s).length →
+    (IH : ∀ tk1 : Tok, tk1.ds.length + 2 * tl.length < 2 ^ 56 → sc + 1 ≤ (sibsOf pf s).length →
       Rep tk1.ds tl rest →
       ClimbOut (sibsOf pf s) half tl.length tk1 (cg words pf claims t0 tree lvl half lb s (i + 1) tl.length (sc + 1) tk1)
         (climb (suiteW words) tree lvl half tl ((sibsOf pf s).drop (sc + 1)))) :
@@ -277,9 +277,9 @@ theorem pair_step (t0 : Tok) (tree lvl half lb s : Nat) (htree : tree < 2 ^ 64) 
     (tk : Tok) (hws : t0.ws = A ++ (UInt64.ofNat n0 :: h :: UInt64.ofNat m :: h' :: wr) ++ B)
     (hA : A.length = lb + 2 * i) (hhd : tk.ds.getD h.toNat [] = d)
     (hhd' : tk.ds.getD h'.toNat [] = e) (hrep : Rep tk.ds rest wr)
-    (hn0 : 2 * half ≤ n0 ∧ n0 < 2 ^ 64) (hm : m = n0 ^^^ 1) (ht0 : t0.ws.length < 2 ^ 40)
-    (hds : tk.ds.length + 2 * (rest.length + 2) < 2 ^ 40)
-    (IH : ∀ tk1 : Tok, tk1.ds.length + 2 * rest.length < 2 ^ 40 → Rep tk1.ds rest wr →
+    (hn0 : 2 * half ≤ n0 ∧ n0 < 2 ^ 64) (hm : m = n0 ^^^ 1) (ht0 : t0.ws.length < 2 ^ 56)
+    (hds : tk.ds.length + 2 * (rest.length + 2) < 2 ^ 56)
+    (IH : ∀ tk1 : Tok, tk1.ds.length + 2 * rest.length < 2 ^ 56 → Rep tk1.ds rest wr →
       ClimbOut (sibsOf pf s) half rest.length tk1 (cg words pf claims t0 tree lvl half lb s (i + 2) rest.length sc tk1)
         (climb (suiteW words) tree lvl half rest ((sibsOf pf s).drop sc))) :
     ClimbOut (sibsOf pf s) half (rest.length + 2) tk (cg words pf claims t0 tree lvl half lb s i (rest.length + 2) sc tk)
@@ -336,10 +336,10 @@ theorem pair_step (t0 : Tok) (tree lvl half lb s : Nat) (htree : tree < 2 ^ 64) 
 after the siblings used, or a refusal. The level's entries are heap indices of nodes at least
 twice `half` (`climbAll`'s at every level of an opening `rootFromOpening` takes). -/
 theorem climbGo_model (t0 : Tok) (tree lvl half lb s : Nat) (htree : tree < 2 ^ 64) (hlvl : lvl < 2 ^ 64)
-    (hs : s < 2 ^ 64) (hns : (sibsOf pf s).length < 2 ^ 32) (ht0 : t0.ws.length < 2 ^ 40) :
+    (hs : s < 2 ^ 64) (hns : (sibsOf pf s).length < 2 ^ 32) (ht0 : t0.ws.length < 2 ^ 56) :
     ∀ (L : List (Nat × Bytes)) (i sc : Nat) (A wsL B : List UInt64) (tk : Tok),
       t0.ws = A ++ wsL ++ B → A.length = lb + 2 * i → Rep tk.ds L wsL →
-      (∀ e ∈ L, 2 * half ≤ e.1 ∧ e.1 < 2 ^ 64) → tk.ds.length + 2 * L.length < 2 ^ 40 →
+      (∀ e ∈ L, 2 * half ≤ e.1 ∧ e.1 < 2 ^ 64) → tk.ds.length + 2 * L.length < 2 ^ 56 →
       sc ≤ (sibsOf pf s).length →
       ClimbOut (sibsOf pf s) half L.length tk (cg words pf claims t0 tree lvl half lb s i L.length sc tk)
         (climb (suiteW words) tree lvl half L ((sibsOf pf s).drop sc))
@@ -429,7 +429,7 @@ theorem climbAll_model (tree s : Nat) (htree : tree < 2 ^ 64) (hs : s < 2 ^ 64)
     (hns : (sibsOf pf s).length < 2 ^ 32) :
     ∀ (rem lvl : Nat) (L : List (Nat × Bytes)) (sc : Nat) (A wsL B : List UInt64) (tk : Tok),
       tk.ws = A ++ wsL ++ B → Rep tk.ds L wsL → L ≠ [] → L.length < 2 ^ 24 → rem < 64 → lvl + rem < 2 ^ 32 →
-      (∀ e ∈ L, 2 ^ rem ≤ e.1 ∧ e.1 < 2 ^ 64) → tk.ws.length + tk.ds.length + (rem + 1) * 2 ^ 26 < 2 ^ 39 →
+      (∀ e ∈ L, 2 ^ rem ≤ e.1 ∧ e.1 < 2 ^ 64) → tk.ws.length + tk.ds.length + (rem + 1) * 2 ^ 26 < 2 ^ 55 →
       sc ≤ (sibsOf pf s).length →
       AllOut (sibsOf pf s) ((rem + 1) * 2 ^ 26) tk
         (climbAllC (H := W) (UInt64.ofNat tree) (UInt64.ofNat s) (UInt64.ofNat (sibsOf pf s).length)
@@ -520,7 +520,7 @@ theorem Rep.at {ds : List Bytes} : ∀ {L : List (Nat × Bytes)} {ws : List UInt
     simpa only [List.getD_cons_succ, List.getD_cons_succ] using this
 
 /-- The compiled check that the pairs' indices increase is `BinPcsVerify.increasing`. -/
-theorem incrGo_model (t0 : Tok) (lb : Nat) (ht0 : t0.ws.length < 2 ^ 40) (ds : List Bytes) :
+theorem incrGo_model (t0 : Tok) (lb : Nat) (ht0 : t0.ws.length < 2 ^ 56) (ds : List Bytes) :
     ∀ (x : Nat × Bytes) (tl : List (Nat × Bytes)) (i : Nat) (A wsL B : List UInt64),
       t0.ws = A ++ wsL ++ B → A.length = lb + 2 * i → Rep ds (x :: tl) wsL → (∀ e ∈ x :: tl, e.1 < 2 ^ 64) →
       incrGo (H := W) t0 (UInt64.ofNat lb) (UInt64.ofNat i) (UInt64.ofNat tl.length) =
@@ -548,7 +548,7 @@ theorem incrGo_model (t0 : Tok) (lb : Nat) (ht0 : t0.ws.length < 2 ^ 40) (ds : L
       decide_eq_decide.2 (lt_ofNat (hb (n, d) (by simp)) (hb (m, e) (by simp)))]
 
 /-- The compiled heap indices of the leaves: `2^hh` added to each index. -/
-theorem pushHeap_model (t0 : Tok) (lb hh : Nat) (hhh : hh < 64) (ht0 : t0.ws.length < 2 ^ 40) (ds : List Bytes) :
+theorem pushHeap_model (t0 : Tok) (lb hh : Nat) (hhh : hh < 64) (ht0 : t0.ws.length < 2 ^ 56) (ds : List Bytes) :
     ∀ (L : List (Nat × Bytes)) (i : Nat) (A wsL B : List UInt64) (tk : Tok),
       t0.ws = A ++ wsL ++ B → A.length = lb + 2 * i → Rep ds L wsL → (∀ e ∈ L, e.1 < 2 ^ hh) →
       ∃ ws', pushHeap (H := W) t0 (UInt64.ofNat lb) (UInt64.ofNat (2 ^ hh)) (UInt64.ofNat i) (UInt64.ofNat L.length) tk =
@@ -639,7 +639,7 @@ is the digest `eh` names; it only appends to both lists. -/
 theorem rootCheck_model (tree hh : Nat) (htree : tree < 2 ^ 64) (hh32 : hh < 2 ^ 32)
     (hns : (sibsOf pf tree).length < 2 ^ 32) (L : List (Nat × Bytes)) (A wsL B : List UInt64) (tk : Tok)
     (hws : tk.ws = A ++ wsL ++ B) (hR : Rep tk.ds L wsL) (hL : ∀ e ∈ L, e.1 < 2 ^ 64) (hL24 : L.length < 2 ^ 24)
-    (hb : tk.ws.length + tk.ds.length + 66 * 2 ^ 26 < 2 ^ 39) (eh : UInt64) (heh : eh.toNat < tk.ds.length) :
+    (hb : tk.ws.length + tk.ds.length + 66 * 2 ^ 26 < 2 ^ 55) (eh : UInt64) (heh : eh.toNat < tk.ds.length) :
     ∃ ws' ds', rootCheck (H := W) (UInt64.ofNat tree) (UInt64.ofNat hh) (UInt64.ofNat A.length)
         (UInt64.ofNat L.length) eh tk =
       { tk with ok := tk.ok && decide (rootFromOpening (suiteW words) tree hh L (sibsOf pf tree) =
