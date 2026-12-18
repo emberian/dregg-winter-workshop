@@ -16,6 +16,7 @@ of them (`Holds`), for every witness that satisfies the rows it emits:
 | `ADDMOD`    | `addmodL`  | 20                  | the 257-bit sum, then `divModW` by the modulus          |
 | `MULMOD`    | `mulmodL`  | 48                  | the 512-bit product (`mulW`), then `divModW`            |
 | `EXP` `e`   | `expK e`   | ≤ 20 per bit of `e` | square and multiply for a literal exponent              |
+| checked `MUL` test | `chkMulL` | 16           | `(x*y)/x == y` as the 512-bit product's high half zero  |
 
 A zero divisor or modulus gives `0`, as Jaune defines it, forced by the rows (`divModW`).
 -/
@@ -427,5 +428,116 @@ theorem smodL_sound (w : Nat → BitVec 64) {xs ys : List SlabLin} {x y : U256}
 #assert_std_axioms expK_sound
 #assert_std_axioms sdivL_sound
 #assert_std_axioms smodL_sound
+
+/-! ## Checked `MUL` -/
+
+/-- The value of Solidity's checked-multiplication test `(x * y) / x == y`: `1` exactly when the
+product is below `2^256` and not `x = 0` with `y ≠ 0`. -/
+theorem chkMul_val (x y : U256) :
+    U256.eqCheck ((x * y) / x) y =
+      if x.toNat * y.toNat < 2 ^ 256 ∧ ¬(x.toNat = 0 ∧ y.toNat ≠ 0) then 1 else 0 := by
+  unfold U256.eqCheck
+  have e : (x * y) / x = y ↔ x.toNat * y.toNat < 2 ^ 256 ∧ ¬(x.toNat = 0 ∧ y.toNat ≠ 0) := by
+    rw [show ((x * y) / x = y) ↔ ((x * y) / x).toNat = y.toNat from
+      ⟨congrArg U256.toNat, U256.toNat_inj _ _⟩, toNat_div_all, U256.toNat_mul_mod]
+    have hy := U256.toNat_lt y
+    generalize x.toNat = X at *
+    generalize y.toNat = Y at *
+    by_cases hX : X = 0
+    · subst hX; simp; exact eq_comm
+    · by_cases hlt : X * Y < 2 ^ 256
+      · rw [Nat.mod_eq_of_lt hlt, Nat.mul_div_cancel_left _ (Nat.pos_of_ne_zero hX)]
+        simp [hlt, hX]
+      · simp only [hlt, false_and, iff_false]
+        intro h
+        have h1 := Nat.div_mul_le_self (X * Y % 2 ^ 256) X
+        rw [h] at h1
+        have h2 := Nat.mod_lt (X * Y) (show 0 < 2 ^ 256 by decide)
+        rw [Nat.mul_comm] at h1
+        omega
+  by_cases h : x.toNat * y.toNat < 2 ^ 256 ∧ ¬(x.toNat = 0 ∧ y.toNat ≠ 0)
+  · rw [if_pos h]; exact if_pos (e.mpr h)
+  · rw [if_neg h]; exact if_neg (fun h' => h (e.mp h'))
+
+/-- **Checked multiplication's test.** Solidity's `y == (x * y) / x` from the full product `x·y`
+(`mulW`, 16 multiplication rows): its low half is the `MUL` word, and the test is `1` exactly when
+the high half is zero and not `x = 0` with `y ≠ 0` (`chkMul_val`): three zero tests and two AND
+rows in place of the quotient's 16 multiplication rows and its remainder bound. -/
+def chkMulL (xs ys : List SlabLin) : SlabM (List SlabLin × List SlabLin) := do
+  let p ← mulW xs ys
+  let hz ← isZeroW (p.drop 4)
+  let xz ← isZeroW xs
+  let yz ← isZeroW ys
+  let u ← allocPrivWord
+  emitRow ⟨xz, yz.xor (SlabLin.const 1#64), u.lin⟩
+  let v ← allocPrivWord
+  emitRow ⟨hz, u.lin.xor (SlabLin.const 1#64), v.lin⟩
+  return (p.take 4, flagLins v.lin)
+
+@[simp] theorem chkMulL_pubIoRev (xs ys : List SlabLin) (s : SlabSt) :
+    ((chkMulL xs ys).run s).2.pubIoRev = s.pubIoRev := by
+  simp [chkMulL]
+
+theorem flag01 {w : Nat → BitVec 64} {f : SlabLin} {b : Prop} [Decidable b]
+    (h : (f.eval w).toNat = if b then 1 else 0) : f.eval w = if b then 1#64 else 0#64 := by
+  apply BitVec.eq_of_toNat_eq
+  rw [h]; split <;> rfl
+
+theorem chkMulL_sound (w : Nat → BitVec 64) {xs ys : List SlabLin} {x y : U256}
+    (hx : Holds w xs x) (hy : Holds w ys y) :
+    SlabSound w (chkMulL xs ys) (fun r =>
+      Holds w r.1 (x * y) ∧ Holds w r.2 (U256.eqCheck ((x * y) / x) y)) := by
+  unfold chkMulL
+  apply (mulW_sound w xs ys).step; intro p ⟨hpl, hpv⟩
+  apply (isZeroW_sound w (p.drop 4)).step; intro hz ⟨_, hhz⟩
+  apply (isZeroW_sound w xs).step; intro xz ⟨_, hxz⟩
+  apply (isZeroW_sound w ys).step; intro yz ⟨_, hyz⟩
+  apply (allocPrivWord_sound w).step; intro u _
+  apply (emitRow_sound w _).step; intro _ hru
+  apply (allocPrivWord_sound w).step; intro v _
+  apply (emitRow_sound w _).step; intro _ hrv
+  apply SlabSound.pure
+  rw [hx.1, hy.1] at hpl
+  have htl : (p.take 4).length = 4 := by simp [hpl]
+  have hsplit : linsVal w p = linsVal w (p.take 4) + 2 ^ 256 * linsVal w (p.drop 4) := by
+    conv => lhs; rw [← List.take_append_drop 4 p]
+    rw [linsVal_append, htl]
+  have hlo := linsVal_lt w (p.take 4)
+  rw [htl] at hlo
+  rw [hx.2, hy.2] at hpv
+  have hW : (2 : Nat) ^ (64 * 4) = 2 ^ 256 := rfl
+  rw [hW] at hlo
+  have hlo' : linsVal w (p.take 4) = x.toNat * y.toNat % 2 ^ 256 := by
+    rw [← hpv, hsplit, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlo]
+  have hhi : linsVal w (p.drop 4) = 0 ↔ x.toNat * y.toNat < 2 ^ 256 := by
+    rw [← hpv, hsplit]; constructor
+    · intro h; rw [h]; omega
+    · intro h; rcases Nat.eq_zero_or_pos (linsVal w (p.drop 4)) with h' | h'
+      · exact h'
+      · exfalso; have := Nat.mul_le_mul_left (2 ^ 256) h'; omega
+  refine ⟨⟨htl, by rw [hlo', U256.toNat_mul_mod]⟩, ?_⟩
+  rw [chkMul_val]
+  have hu : u.val w = xz.eval w &&& (yz.eval w ^^^ 1#64) := by
+    have := hru
+    simp only [SlabAndRow.Sat, WWord.eval_lin, eval_xor, eval_const] at this
+    exact (BitVec.xor_eq_zero_iff.1 this).symm
+  have hv : v.val w = hz.eval w &&& (u.val w ^^^ 1#64) := by
+    have := hrv
+    simp only [SlabAndRow.Sat, WWord.eval_lin, eval_xor, eval_const] at this
+    exact (BitVec.xor_eq_zero_iff.1 this).symm
+  rw [hx.2] at hxz
+  rw [hy.2] at hyz
+  have ex := flag01 hxz
+  have ey := flag01 hyz
+  have eh := flag01 hhz
+  have key : (v.lin.eval w).toNat = if (x.toNat * y.toNat < 2 ^ 256 ∧ ¬(x.toNat = 0 ∧ y.toNat ≠ 0))
+      then 1 else 0 := by
+    rw [WWord.eval_lin, hv, hu, ex, ey, eh]
+    by_cases h1 : linsVal w (p.drop 4) = 0 <;> by_cases h2 : x.toNat = 0 <;>
+      by_cases h3 : y.toNat = 0 <;> simp_all <;> decide
+  refine ⟨rfl, ?_⟩
+  rw [linsVal_flagLins, key]
+  split <;> rfl
+#assert_std_axioms chkMulL_sound
 
 end Dreggference.Evm.Sym
