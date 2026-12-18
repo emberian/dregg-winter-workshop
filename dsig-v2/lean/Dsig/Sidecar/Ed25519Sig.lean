@@ -353,6 +353,13 @@ structure RowOk (lam : Nat) (input : Nat → Fin p) (r : Nat) : Prop where
 theorem mem_bool {s : Nat} (h : s ∈ bitSlots lam) : Gadget.bool s ∈ gadgets lam := by
   unfold gadgets; simp only [List.mem_append, List.mem_map]; left; left; left; left; left; left; exact ⟨s, h, rfl⟩
 
+/-- **The bit slots hold bits** on every input on which a pair copy holds: both rows' `R_enc`, `k`,
+`z` and the bits of `x_R`. -/
+theorem pair_bits {link : Nat × Nat} {pub : List Nat} {extra : List G} {n : Nat}
+    (h : (pairCircuit lam link pub extra n).Holds input) : Bits input (bitSlots lam) := fun s hm =>
+  val_le_one (Dsig.Sidecar.Prime.fin_idem Dsig.Sidecar.Prime.p25519_prime
+    (compile_sound _ _ _ _ _ input h (.bool s) (List.mem_append_left _ (mem_bool hm))))
+
 theorem mem_row {g : G} {r : Nat} (hr : r < 2) (h : g ∈ row lam r) : g ∈ gadgets lam := by
   unfold gadgets; simp only [List.mem_append]
   rcases (show r = 0 ∨ r = 1 by omega) with rfl | rfl
