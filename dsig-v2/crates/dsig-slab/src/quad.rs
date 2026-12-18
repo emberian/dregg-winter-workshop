@@ -308,15 +308,16 @@ pub(crate) fn gpu_rounds_on_streams(
     })
 }
 
-/// The rounds of a packed wiring block's sum-check on the device that holds the block
-/// ([`crate::gpu::maybe_wiring_block`]): `w` built there from its entries at the group `scales`,
+/// The rounds of packed wiring block `slot`'s sum-check on the device that holds it
+/// ([`crate::gpu::maybe_wiring_count`]): `w` built there from its entries at the group `scales`,
 /// `m` its words at `eq6`, each message sent on `tx` under `label` and its challenge appended to
 /// `rounds` and `point`. `w` gives the weights on the host for an automatic session's CPU finish.
 /// Returns `m` at the point, or `None` (nothing sent) when the session could not start.
 #[cfg(feature = "vulkan")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_c02_rounds_on_wiring_block(
-    block: crate::gpu::WiringBlockGpu,
+    gpu: &crate::gpu::WiringGpu,
+    slot: usize,
     scales: &[BinExt],
     words: &[u64],
     eq6: &[BinExt; 64],
@@ -326,7 +327,7 @@ pub(crate) fn prove_c02_rounds_on_wiring_block(
     rounds: &mut Vec<[BinExt; 2]>,
     point: &mut Vec<BinExt>,
 ) -> Option<BinExt> {
-    let session = crate::gpu::maybe_start_wiring_sumcheck(block, scales, eq6)?;
+    let session = crate::gpu::maybe_start_wiring_sumcheck(gpu, slot, scales, eq6)?;
     let vars = words.len().trailing_zeros() as usize;
     let mut round = |msg| {
         rounds.push(tx.send_pair(label, msg));

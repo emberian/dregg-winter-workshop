@@ -476,84 +476,72 @@ impl PackedRecord {
         out
     }
 
-    /// The entries as `(word, a, b)` triples of factor indices, group by group, and each group's
-    /// first triple (with the end last); `ab(src)` gives an entry's two factors.
+    /// The host's entries for the device ([`crate::gpu::BlockPlan`]): each group's `(word, a, b)`
+    /// triples under its raw group ([`Self::raw_groups`]), in increasing raw order; `ab(src)`
+    /// gives an entry's two factors.
     #[cfg(feature = "vulkan")]
-    fn triples(&self, ab: impl Fn(u64) -> (u32, u32) + Sync) -> (Vec<u32>, Vec<u32>) {
-        let mut offsets = Vec::with_capacity(self.by_group.len() + 1);
-        let mut n = 0usize;
-        for (words, _) in &self.by_group {
-            offsets.push(n as u32);
-            n += words.len();
-        }
-        offsets.push(n as u32);
-        let mut out = vec![0u32; 3 * n];
-        for (g, (words, srcs)) in self.by_group.iter().enumerate() {
-            let at = 3 * offsets[g] as usize;
-            dsig_field::par::for_each_chunk_mut(&mut out[at..at + 3 * words.len()], 3 << 12, |off, part| {
-                for (i, x) in part.iter_mut().enumerate() {
-                    let (k, slot) = ((off + i) / 3, (off + i) % 3);
-                    *x = match slot {
-                        0 => words[k],
-                        1 => ab(srcs[k]).0,
-                        _ => ab(srcs[k]).1,
-                    };
+    fn host_groups(&self, ab: impl Fn(u64) -> (u32, u32) + Sync) -> Vec<(u32, Vec<u32>)> {
+        let raw = self.raw_groups();
+        let mut out: Vec<(u32, Vec<u32>)> = dsig_field::par::map_range(self.by_group.len(), 1, |g| {
+            let (words, srcs) = &self.by_group[g];
+            let mut t = Vec::with_capacity(3 * words.len());
+            for (&word, &src) in words.iter().zip(srcs) {
+                let (a, b) = ab(src);
+                t.extend([word, a, b]);
+            }
+            (raw[g], t)
+        });
+        out.retain(|(_, t)| !t.is_empty());
+        out.sort_unstable_by_key(|&(r, _)| r);
+        out
+    }
+
+    /// Each group's raw group on the device ([`dsig_vulkan::wiring`]): a bit is its own, a run
+    /// shape `(o, len, 64)` (weighed by `eq(r[..6], .)`) is `64 + 65 o + len`, and the other
+    /// shapes follow [`crate::gpu::RAW_OTHER`] in order.
+    #[cfg(feature = "vulkan")]
+    fn raw_groups(&self) -> Vec<u32> {
+        let mut other = crate::gpu::RAW_OTHER;
+        (0..self.by_group.len())
+            .map(|g| {
+                if g < 64 {
+                    return g as u32;
                 }
-            });
-        }
-        (out, offsets)
+                match self.shapes[g - 64].0 {
+                    (o, len, 64) => (64 + 65 * o + len) as u32,
+                    _ => {
+                        other += 1;
+                        other - 1
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// The run shapes of the device's groups `raw` (bits first, then raw groups from 64 on):
+    /// `(o, len, 64)` weighs `eq6[..len]`, a raw group from [`crate::gpu::RAW_OTHER`] on is this
+    /// record's shape.
+    #[cfg(feature = "vulkan")]
+    fn raw_shapes(&self, raw: &[u32], eq6: &[BinExt]) -> Vec<(RunShape, Vec<BinExt>)> {
+        let other: Vec<&(RunShape, Vec<BinExt>)> = self.shapes.iter().filter(|(shape, _)| shape.2 != 64).collect();
+        raw[64..]
+            .iter()
+            .map(|&r| {
+                if r < crate::gpu::RAW_OTHER {
+                    let key = (r - 64) as usize;
+                    let (o, len) = (key / 65, key % 65);
+                    ((o, len, 64), eq6[..len].to_vec())
+                } else {
+                    other[(r - crate::gpu::RAW_OTHER) as usize].clone()
+                }
+            })
+            .collect()
     }
 
     /// The block's `64 x 64` matrix `T[b][j] = sum W(64 word + b) bit_j(words[word])` over the
-    /// entries: each group's 64 sums of the coefficients of its entries whose word has bit `j`
-    /// set (on the device when a backend applies, which keeps the block for its sum-check, else
-    /// across the pool); a bit's sums are its row, and a run shape's bit weights spread its sums
-    /// over its rows.
-    fn cross(&self, words: &[u64], sources: &Sources) -> (Vec<BinExt>, Option<Resident>) {
-        #[cfg(feature = "vulkan")]
-        let device = {
-            let mut factors = Factors::new(sources);
-            let hi_at: Vec<u32> = sources
-                .hi
-                .iter()
-                .map(|hi| {
-                    factors.table.extend_from_slice(hi);
-                    (factors.table.len() - hi.len()) as u32
-                })
-                .collect();
-            let factors = factors.close(self.values.clone());
-            let (triples, offsets) = self.triples(|src| {
-                if src & EXPLICIT_INDEX != 0 {
-                    (factors.explicit_at + (src & !EXPLICIT_INDEX) as u32, factors.one_at)
-                } else {
-                    let (b, lo, hi) = sources.split(src);
-                    (hi_at[b] + hi as u32, factors.lo_at[b] + lo as u32)
-                }
-            });
-            crate::gpu::maybe_wiring_block(words, &factors.table, &triples, &offsets)
-        };
-        #[cfg(not(feature = "vulkan"))]
-        let device: Option<(Vec<BinExt>, Resident)> = None;
-        let (sums, resident) = match device {
-            Some((sums, block)) => (sums, Some(block)),
-            None => (self.cross_sums(words, sources), None),
-        };
-        let mut t = vec![BinExt::ZERO; 64 * 64];
-        for (row, col) in t.chunks_exact_mut(64).zip(sums.chunks_exact(64)) {
-            row.copy_from_slice(col);
-        }
-        for (s, ((o, _, _), weights)) in self.shapes.iter().enumerate() {
-            let Some(col) = sums.get(64 * (64 + s)..64 * (65 + s)) else { continue };
-            for (b, &x) in weights.iter().enumerate() {
-                if x != BinExt::ZERO {
-                    let row = &mut t[(o + b) * 64..][..64];
-                    for (j, &sum) in col.iter().enumerate() {
-                        row[j] ^= x * sum;
-                    }
-                }
-            }
-        }
-        (t, resident)
+    /// entries, across the pool ([`matrix`]).
+    fn cross(&self, words: &[u64], sources: &Sources) -> Vec<BinExt> {
+        matrix(&self.cross_sums(words, sources), &self.shapes)
     }
 
     /// Each group's 64 cross sums across the pool.
@@ -583,11 +571,11 @@ impl PackedRecord {
         sums
     }
 
-    /// Each group's weight at `eq = eq(point, .)` of the six bit variables: a bit `b` weighs
-    /// `eq[b]`, a run shape `sum_b weights[b] eq[o + b]`.
+    /// Each group's weight at `eq = eq(point, .)` of the six bit variables ([`group_scales`]).
     fn scales(&self, eq: &[BinExt; 64]) -> Vec<BinExt> {
-        let shapes = self.shapes.iter().map(|&((o, len, _), ref w)| dot(w, &eq[o..o + len]));
-        eq.iter().copied().chain(shapes).take(self.by_group.len()).collect()
+        let mut scales = group_scales(eq, &self.shapes);
+        scales.truncate(self.by_group.len());
+        scales
     }
 
     /// One weight per word of a block of `n_words` words at `eq = eq(point, .)` of the six bit
@@ -669,11 +657,104 @@ impl PackedRecord {
     }
 }
 
-/// A packed block's entries kept on the device from its cross sums to its sum-check.
+/// Each group's weight at `eq = eq(point, .)` of the six bit variables: a bit `b` weighs
+/// `eq[b]`, a run shape `sum_b weights[b] eq[o + b]` (bits first, then `shapes` in order).
+fn group_scales(eq: &[BinExt; 64], shapes: &[(RunShape, Vec<BinExt>)]) -> Vec<BinExt> {
+    eq.iter().copied().chain(shapes.iter().map(|&((o, len, _), ref w)| dot(w, &eq[o..o + len]))).collect()
+}
+
+/// A packed block's `64 x 64` matrix from its groups' 64 cross sums each (bits first, then
+/// `shapes` in order): a bit's sums are its row, and a run shape's bit weights spread its sums
+/// over its rows.
+fn matrix(sums: &[BinExt], shapes: &[(RunShape, Vec<BinExt>)]) -> Vec<BinExt> {
+    let mut t = vec![BinExt::ZERO; 64 * 64];
+    for (row, col) in t.chunks_exact_mut(64).zip(sums.chunks_exact(64)) {
+        row.copy_from_slice(col);
+    }
+    for (s, ((o, _, _), weights)) in shapes.iter().enumerate() {
+        let Some(col) = sums.get(64 * (64 + s)..64 * (65 + s)) else { continue };
+        for (b, &x) in weights.iter().enumerate() {
+            if x != BinExt::ZERO {
+                let row = &mut t[(o + b) * 64..][..64];
+                for (j, &sum) in col.iter().enumerate() {
+                    row[j] ^= x * sum;
+                }
+            }
+        }
+    }
+    t
+}
+
+/// The factor table of a proof's packed blocks on the device: every compact block's low table,
+/// then every high table, then one, then each packed block's explicit values.
 #[cfg(feature = "vulkan")]
-type Resident = crate::gpu::WiringBlockGpu;
+struct SharedFactors {
+    table: Vec<BinExt>,
+    lo_at: Vec<u32>,
+    hi_at: Vec<u32>,
+    one_at: u32,
+    explicit_at: Vec<u32>,
+}
+
+#[cfg(feature = "vulkan")]
+impl SharedFactors {
+    fn new<'a>(sources: &Sources, explicit: impl Iterator<Item = &'a [BinExt]>) -> Self {
+        let (lo_at, hi_at) = Self::layout(sources);
+        let mut table = Vec::new();
+        sources.lo.iter().for_each(|t| table.extend_from_slice(t));
+        sources.hi.iter().for_each(|t| table.extend_from_slice(t));
+        let one_at = table.len() as u32;
+        table.push(BinExt::ONE);
+        let explicit_at = explicit
+            .map(|v| {
+                table.extend_from_slice(v);
+                (table.len() - v.len()) as u32
+            })
+            .collect();
+        assert!(table.len() <= u32::MAX as usize, "factor tables indexed by u32");
+        Self { table, lo_at, hi_at, one_at, explicit_at }
+    }
+
+    /// Where each compact block's low and high tables start.
+    fn layout(sources: &Sources) -> (Vec<u32>, Vec<u32>) {
+        let mut at = 0usize;
+        let mut starts = |tables: &[Vec<BinExt>]| -> Vec<u32> {
+            tables
+                .iter()
+                .map(|t| {
+                    at += t.len();
+                    (at - t.len()) as u32
+                })
+                .collect()
+        };
+        let lo_at = starts(&sources.lo);
+        let hi_at = starts(&sources.hi);
+        (lo_at, hi_at)
+    }
+
+    /// The two factors of an entry of packed block `slot` with source `src`.
+    #[inline(always)]
+    fn ab(&self, slot: usize, src: u64, sources: &Sources) -> (u32, u32) {
+        if src & EXPLICIT_INDEX != 0 {
+            (self.explicit_at[slot] + (src & !EXPLICIT_INDEX) as u32, self.one_at)
+        } else {
+            let (b, lo, hi) = sources.split(src);
+            (self.hi_at[b] + hi as u32, self.lo_at[b] + lo as u32)
+        }
+    }
+}
+
+/// A packed block the device holds: the proof's blocks there, its slot among them and its run
+/// shapes in the device's group order.
+#[cfg(feature = "vulkan")]
+struct OnDevice<'a> {
+    gpu: &'a crate::gpu::WiringGpu,
+    slot: usize,
+    shapes: Vec<(RunShape, Vec<BinExt>)>,
+}
+
 #[cfg(not(feature = "vulkan"))]
-enum Resident {}
+type OnDevice<'a> = (core::convert::Infallible, core::marker::PhantomData<&'a ()>);
 
 /// The weights `e_i = eq(r, i)` of [`Wiring`], as the product of two half tables
 /// (`O(2^(mu/2))` field elements instead of `2^mu`).
@@ -1371,6 +1452,62 @@ impl Wiring {
         }
     }
 
+    /// Constraint `k`'s weight `hi_scale eq(r_k, k)` in compact block `b`, with its source for a
+    /// packed record.
+    #[inline(always)]
+    fn coef(ch: &WiringChallenges, b: usize, k: usize) -> Coef {
+        let lv = ch.sources.lo_vars[b];
+        let e = ch.sources.lo[b][k & ((1 << lv) - 1)] * ch.sources.hi[b][k >> lv];
+        if k >> 32 == 0 && b >> 31 == 0 { Coef { e, src: ((b as u64) << 32) | k as u64 } } else { Coef::explicit(e) }
+    }
+
+    /// The word copies and subword copies for the device ([`crate::gpu::CopyLists`]), each with
+    /// its compact block's factors in [`SharedFactors`]; a list whose block weighs nothing is
+    /// empty. Positions fit 32 bits in a table of at most `2^32` bits.
+    #[cfg(feature = "vulkan")]
+    fn copy_lists(&self, ch: &WiringChallenges) -> (Vec<u32>, Vec<u32>, [(u32, u32, u32); 2]) {
+        let (lo_at, hi_at) = SharedFactors::layout(&ch.sources);
+        let block = |kind: BlockKind| ch.blocks.iter().position(|b| b.kind == kind && b.hi_scale != BinExt::ZERO);
+        let factors = |b: Option<usize>| b.map_or((0, 0, 0), |b| (lo_at[b], hi_at[b], ch.sources.lo_vars[b]));
+        let (bw, bs) = (block(BlockKind::WordCopies), block(BlockKind::SubwordCopies));
+        let mut words = vec![0u32; if bw.is_some() { 2 * self.word_copies.len() } else { 0 }];
+        let mut subwords = vec![0u32; if bs.is_some() { 3 * self.subword_copies.len() } else { 0 }];
+        par::for_each_chunk_mut(&mut words, 2 << 14, |off, part| {
+            for (i, x) in part.iter_mut().enumerate() {
+                let (p, q) = self.word_copies[(off + i) / 2];
+                *x = if (off + i) % 2 == 0 { p as u32 } else { q as u32 };
+            }
+        });
+        par::for_each_chunk_mut(&mut subwords, 3 << 14, |off, part| {
+            for (i, x) in part.iter_mut().enumerate() {
+                let (p, q, len) = self.subword_copies[(off + i) / 3];
+                *x = match (off + i) % 3 {
+                    0 => p as u32,
+                    1 => q as u32,
+                    _ => len as u32,
+                };
+            }
+        });
+        (words, subwords, [factors(bw), factors(bs)])
+    }
+
+    /// One run of a copy the device left to the host: list `0` (word copies) or `1` (subword
+    /// copies), side `0` (the first position) or `1`, constraint `k`, as
+    /// [`Self::for_each_weight_in`] sends it.
+    fn copy_run(&self, ch: &WiringChallenges, list: u8, side: u8, k: usize, eq_r6: Option<&[BinExt]>, target: &mut impl WeightTarget) {
+        let eq6 = eq_r6.expect("six challenges");
+        let kind = if list == 0 { BlockKind::WordCopies } else { BlockKind::SubwordCopies };
+        let b = ch.blocks.iter().position(|b| b.kind == kind).expect("a copy list's compact block");
+        let e = Self::coef(ch, b, k);
+        if list == 0 {
+            let (wp, wq) = self.word_copies[k];
+            target.run((if side == 0 { wp } else { wq }) << 6, 64, e, eq6);
+        } else {
+            let (p, q, len) = self.subword_copies[k];
+            send_run(target, if side == 0 { p } else { q }, len as usize, e, eq6);
+        }
+    }
+
     /// [`Self::for_each_weight_split`] on constraints `ks` of block `b` of `ch` (compact
     /// numbering); `eq_r6` is `eq(r[..6], .)`.
     fn for_each_weight_in(
@@ -1386,13 +1523,7 @@ impl Wiring {
             return;
         }
         let r_b = &ch.r[..blk.b_vars];
-        // Constraint `k`'s weight `hi_scale eq(r_k, k)`, and its source for a packed record.
-        let (src_b, lv) = ((b as u64) << 32, ch.sources.lo_vars[b]);
-        let (lo, hi) = (&ch.sources.lo[b], &ch.sources.hi[b]);
-        let coef = |k: usize| {
-            let e = lo[k & ((1 << lv) - 1)] * hi[k >> lv];
-            if k >> 32 == 0 && b >> 31 == 0 { Coef { e, src: src_b | k as u64 } } else { Coef::explicit(e) }
-        };
+        let coef = |k: usize| Self::coef(ch, b, k);
         match blk.kind {
             BlockKind::LegacyEqual => {
                 for (k, &(p, q)) in self.equal.iter().enumerate().take(ks.end).skip(ks.start) {
@@ -1467,7 +1598,7 @@ impl Wiring {
     // The block's weights then come from `record`, bound at the six rounds' point: equal
     // positions add, including cancellations.
     fn packed_sumcheck_in(
-        words: &[u64], mut cross: Vec<BinExt>, resident: Option<Resident>, record: PackedRecord, sources: &Sources, tx: &mut Tx<'_>,
+        words: &[u64], mut cross: Vec<BinExt>, device: Option<OnDevice<'_>>, record: PackedRecord, sources: &Sources, tx: &mut Tx<'_>,
     ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
         assert!(words.len().is_power_of_two());
         let n = words.len().trailing_zeros() as usize + 6;
@@ -1497,11 +1628,12 @@ impl Wiring {
         }
         let eq: [BinExt; 64] = eq_table(&point).try_into().unwrap();
         let mut phase = crate::slab::PhaseTimer::start();
-        if let Some(block) = resident {
+        if let Some(device) = device {
             #[cfg(feature = "vulkan")]
             if let Some(value) = crate::quad::prove_c02_rounds_on_wiring_block(
-                block,
-                &record.scales(&eq),
+                device.gpu,
+                device.slot,
+                &group_scales(&eq, &device.shapes),
                 words,
                 &eq,
                 || record.bind(&eq, words.len(), sources),
@@ -1514,7 +1646,7 @@ impl Wiring {
                 return (rounds, point, value);
             }
             #[cfg(not(feature = "vulkan"))]
-            match block {}
+            match device.0 {}
         }
         let w = record.bind(&eq, words.len(), sources);
         phase.lap("wiring block: bound weights");
@@ -1792,15 +1924,52 @@ impl Wiring {
             last: 0,
             stray: false,
         };
+        // The packed blocks in order, and each one's slot among them.
+        let packed_js: Vec<usize> = (0..blocks.len()).filter(|&j| packed[blocks[j]]).collect();
+        let mut pslot = vec![usize::MAX; blocks.len()];
+        for (p, &j) in packed_js.iter().enumerate() {
+            pslot[j] = p;
+        }
+        let eq_r6 = (ch.r.len() >= 6).then(|| eq_table(&ch.r[..6]));
+        // With a device, it counts the copy lists' runs into the packed blocks and, inside an
+        // explicit scope, builds their entries itself; the host walks the other constraints and
+        // the runs the device left to it ([`crate::gpu::maybe_wiring_count`]).
+        #[cfg(feature = "vulkan")]
+        let mut gpu = if ch.legacy_e.is_none() && !packed_js.is_empty() && n <= 32 {
+            let words = packed_js.iter().map(|&j| 1usize << cover[blocks[j]].1.saturating_sub(6)).max().unwrap_or(0);
+            let cover32: Vec<(u32, u32, Option<u32>)> = cover
+                .iter()
+                .enumerate()
+                .map(|(i, &(off, vars))| {
+                    let p = (slot[i] != usize::MAX && packed[i]).then(|| pslot[slot[i]] as u32);
+                    (off as u32, (off + (1 << vars) - 1) as u32, p)
+                })
+                .collect();
+            let gpu = crate::gpu::maybe_wiring_count(words, || self.copy_lists(&ch), &cover32, packed_js.len());
+            phase.lap("wiring: copy runs counted on the device");
+            gpu
+        } else {
+            None
+        };
+        #[cfg(feature = "vulkan")]
+        let device_lists: Option<Vec<(u8, u8, u32)>> = match gpu.as_mut() {
+            Some((g, counts)) if g.lists => counts.overflow.take().map(|o| o.into_iter().map(|x| (x.list, x.side, x.k)).collect()),
+            _ => None,
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let device_lists: Option<Vec<(u8, u8, u32)>> = None;
         let parts: Vec<Sort<'_>> = if ch.legacy_e.is_some() {
             let mut sort = new_sort();
             self.for_each_weight_split(&ch, &mut sort);
             vec![sort]
         } else {
             // Ranges of about equal numbers of constraints, a block split where a range ends.
-            let eq_r6 = (ch.r.len() >= 6).then(|| eq_table(&ch.r[..6]));
-            let lens: Vec<usize> =
-                ch.blocks.iter().map(|b| if b.hi_scale == BinExt::ZERO { 0 } else { self.block_len(b.kind) }).collect();
+            let on_device = |kind: BlockKind| device_lists.is_some() && matches!(kind, BlockKind::WordCopies | BlockKind::SubwordCopies);
+            let lens: Vec<usize> = ch
+                .blocks
+                .iter()
+                .map(|b| if b.hi_scale == BinExt::ZERO || on_device(b.kind) { 0 } else { self.block_len(b.kind) })
+                .collect();
             let per = lens.iter().sum::<usize>().div_ceil(4 * par::threads()).max(1 << 12);
             let mut pieces: Vec<Vec<(usize, core::ops::Range<usize>)>> = vec![Vec::new()];
             let mut room = per;
@@ -1816,13 +1985,24 @@ impl Wiring {
                     }
                 }
             }
-            par::map_range(pieces.len(), 1, |t| {
+            let mut parts = par::map_range(pieces.len(), 1, |t| {
                 let mut sort = new_sort();
                 for (b, ks) in &pieces[t] {
                     self.for_each_weight_in(&ch, *b, ks.clone(), eq_r6.as_deref(), &mut sort);
                 }
                 sort
-            })
+            });
+            if let Some(over) = &device_lists {
+                const CHUNK: usize = 1 << 14;
+                parts.extend(par::map_range(over.len().div_ceil(CHUNK), 1, |t| {
+                    let mut sort = new_sort();
+                    for &(list, side, k) in &over[t * CHUNK..((t + 1) * CHUNK).min(over.len())] {
+                        self.copy_run(&ch, list, side, k as usize, eq_r6.as_deref(), &mut sort);
+                    }
+                    sort
+                }));
+            }
+            parts
         };
         phase.lap("wiring: weight walk");
         let stray = parts.iter().any(|p| p.stray);
@@ -1854,24 +2034,42 @@ impl Wiring {
         });
         drop((w_parts, rec_parts));
         phase.lap("wiring: records merged");
-        let (mut w, records): (Vec<Vec<BinExt>>, Vec<PackedRecord>) = summed.into_iter().unzip();
-        let mut resident: Vec<Option<Resident>> = (0..blocks.len()).map(|_| None).collect();
-        for (((wb, record), r), &i) in w.iter_mut().zip(&records).zip(&mut resident).zip(&blocks) {
-            if packed[i] {
-                let (off, vars) = cover[i];
-                (*wb, *r) = record.cross(&table.words[off >> 6..(off + (1 << vars)) >> 6], &ch.sources);
-            }
-        }
         if stray {
             // `touched_blocks` and `for_each_weight` disagree: a bug here, never the prover's input.
             return Err(WiringError::Shape);
         }
-        phase.lap("wiring: block matrices");
-
+        let (mut w, records): (Vec<Vec<BinExt>>, Vec<PackedRecord>) = summed.into_iter().unzip();
         let block_words = |i: usize| {
             let (off, vars) = cover[i];
             &table.words[off >> 6..(off + (1 << vars)) >> 6]
         };
+        // Each packed block's run shapes in its device group order, once the device holds it.
+        #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
+        let mut device_shapes: Vec<Option<Vec<(RunShape, Vec<BinExt>)>>> = (0..blocks.len()).map(|_| None).collect();
+        #[cfg(feature = "vulkan")]
+        if let Some((g, _)) = &gpu {
+            let factors = SharedFactors::new(&ch.sources, packed_js.iter().map(|&j| records[j].values.as_slice()));
+            let plans: Vec<crate::gpu::BlockPlan<'_>> = packed_js
+                .iter()
+                .enumerate()
+                .map(|(p, &j)| crate::gpu::BlockPlan { words: block_words(blocks[j]), host: records[j].host_groups(|src| factors.ab(p, src, &ch.sources)) })
+                .collect();
+            if let Some(placed) = crate::gpu::wiring_place(g, plans, &factors.table) {
+                let eq6 = eq_r6.as_deref().unwrap_or(&[]);
+                for (&j, block) in packed_js.iter().zip(placed) {
+                    let shapes = records[j].raw_shapes(&block.raw, eq6);
+                    w[j] = matrix(&block.sums, &shapes);
+                    device_shapes[j] = Some(shapes);
+                }
+            }
+        }
+        for (j, &i) in blocks.iter().enumerate() {
+            if packed[i] && device_shapes[j].is_none() {
+                w[j] = records[j].cross(block_words(i), &ch.sources);
+            }
+        }
+        phase.lap("wiring: block matrices");
+
         let sums: Vec<BinExt> = blocks
             .iter()
             .zip(&w)
@@ -1895,10 +2093,17 @@ impl Wiring {
 
         let mut parts = Vec::with_capacity(blocks.len());
         let mut claims = Vec::with_capacity(blocks.len());
-        for ((((&i, wb), record), r), sent_sum) in blocks.iter().zip(w).zip(records).zip(resident).zip(sent_sums) {
+        for (j, ((((&i, wb), record), shapes), sent_sum)) in blocks.iter().zip(w).zip(records).zip(device_shapes).zip(sent_sums).enumerate() {
             let (off, vars) = cover[i];
             let (rounds, point, value) = if packed[i] {
-                Self::packed_sumcheck_in(block_words(i), wb, r, record, &ch.sources, tx)
+                #[cfg(feature = "vulkan")]
+                let device = shapes.map(|shapes| OnDevice { gpu: &gpu.as_ref().expect("a placed block's device").0, slot: pslot[j], shapes });
+                #[cfg(not(feature = "vulkan"))]
+                let device: Option<OnDevice> = {
+                    let _ = (j, shapes);
+                    None
+                };
+                Self::packed_sumcheck_in(block_words(i), wb, device, record, &ch.sources, tx)
             } else {
                 Self::block_sumcheck_in(block_words(i), wb, tx)
             };

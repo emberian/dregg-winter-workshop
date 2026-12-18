@@ -66,7 +66,7 @@ pub struct SumcheckStats {
 }
 
 #[inline(always)]
-fn check_sg32(dev: &Device) -> Result<(), Error> {
+pub(crate) fn check_sg32(dev: &Device) -> Result<(), Error> {
     if !dev.info().has_subgroup_size_control_32 {
         return Err(Error::Unsupported(
             "VK_EXT_subgroup_size_control (compute subgroup size 32) not supported on this GPU",
@@ -282,135 +282,6 @@ impl WeightStreams {
             w[i as usize] += v;
         }
         w
-    }
-}
-
-/// A packed block of public weights (`dsig_slab::wiring`) on the device, from its cross sums to
-/// its sum-check: its words, its entries as `(word, a, b)` triples of indices into `tables`,
-/// grouped by group (group `g` holds entries `offsets[g] .. offsets[g + 1]`), and the tables,
-/// uploaded once. [`Self::start`] returns the cross sums (`slab_claim_weights.comp` mode 3): for
-/// each group the 64 sums `sum_{entries with bit j of words[word] set} tables[a] tables[b]`.
-/// [`Self::sumcheck`] then builds the weights `w[word] = sum (tables[a] tables[b]) scales[g]`
-/// (mode 2) and the words at a point of their bit variables in VRAM, and starts the block's
-/// `[c0, 0, c2]` sum-check on them.
-pub struct WiringBlock<D: Deref<Target = Device>> {
-    dev: D,
-    /// The words (two `u32` a word), the group offsets, then room for a scale per group.
-    routes: Buffer,
-    prods: Buffer,
-    tables: Buffer,
-    words: usize,
-    entries: usize,
-    groups: usize,
-}
-
-impl<D: Deref<Target = Device>> WiringBlock<D> {
-    /// Upload the block and compute its cross sums (`64 * groups` elements, group by group).
-    pub fn start(dev: D, words: &[u64], tables: &[BinExt], products: &[u32], offsets: &[u32]) -> Result<(Self, Vec<BinExt>), Error> {
-        check_sg32(&dev)?;
-        let groups = offsets.len().checked_sub(1).ok_or_else(|| Error::Shape("a wiring block needs group offsets".into()))?;
-        let entries = products.len() / 3;
-        if products.len() % 3 != 0 || offsets[0] != 0 || offsets[groups] as usize != entries || offsets.windows(2).any(|o| o[0] > o[1]) {
-            return Err(Error::Shape("a wiring block's products are triples and its offsets partition them".into()));
-        }
-        if words.len() < 2 || !words.len().is_power_of_two() {
-            return Err(Error::Shape(format!("a wiring block has a power-of-two number of words >= 2, got {}", words.len())));
-        }
-        let offsets_at = 2 * words.len();
-        let routes = dev.buffer(((offsets_at + offsets.len() + 10 * groups) * 4) as u64)?;
-        let prods = dev.buffer((products.len().max(1) * 4) as u64)?;
-        let tables_buf = dev.buffer((tables.len().max(1) * BIN_EXT_BYTES) as u64)?;
-        let out_bytes = (groups.max(1) * 64 * BIN_EXT_BYTES) as u64;
-        let out = dev.buffer(out_bytes)?;
-        let mut steps = vec![
-            Step::Upload(&routes, words_as_bytes(words)),
-            Step::UploadAt(&routes, (offsets_at * 4) as u64, u32s_as_bytes(offsets)),
-            Step::Upload(&prods, u32s_as_bytes(products)),
-            Step::Upload(&tables_buf, binexts_as_bytes(tables)),
-            Step::Zero(&out, out_bytes),
-        ];
-        if entries > 0 {
-            steps.extend([
-                Step::TimerStart,
-                Step::Dispatch(
-                    Kernel::SlabClaimWeights,
-                    vec![&prods, &routes, &tables_buf, &out],
-                    [to_u32(entries, "entries")?, to_u32(groups, "groups")?, to_u32(offsets_at, "offsets")?, 3],
-                    (entries.div_ceil(2048).div_ceil(4)).clamp(1, 4096) as u32,
-                ),
-                Step::TimerStop,
-            ]);
-        }
-        let sums = if groups == 0 {
-            dev.run_with(&steps, |_| Vec::new())?
-        } else {
-            steps.push(Step::Download(&out, 0, (groups * 64 * BIN_EXT_BYTES) as u64));
-            dev.run_with(&steps, |slices| copy_bytes_to_binexts(slices[0]))?
-        };
-        drop(steps);
-        drop(out);
-        Ok((Self { dev, routes, prods, tables: tables_buf, words: words.len(), entries, groups }, sums))
-    }
-
-    /// The block's sum-check of `sum_x w(x) m(x)`, `[c0, 0, c2]` a round: `w[word]` the sum of its
-    /// entries' `tables[a] tables[b] scales[g]`, `m[word] = sum_b bit_b(words[word]) eq6[b]`, both
-    /// built in VRAM; only the scales and `eq6` cross the bus.
-    pub fn sumcheck(self, scales: &[BinExt], eq6: &[BinExt; 64], tail_threshold: usize) -> Result<GpuDenseSumcheck<D>, Error> {
-        if scales.len() != self.groups {
-            return Err(Error::Shape(format!("a wiring block of {} groups takes as many scales, got {}", self.groups, scales.len())));
-        }
-        let n = self.words;
-        let bytes = (n as u64) * (BIN_EXT_BYTES as u64);
-        let w_cur = self.dev.buffer(bytes)?;
-        let m_cur = self.dev.buffer(bytes)?;
-        let eq_buf = self.dev.buffer(64 * BIN_EXT_BYTES as u64)?;
-        let offsets_at = 2 * n;
-        let mut steps = vec![
-            Step::UploadAt(&self.routes, ((offsets_at + self.groups + 1) * 4) as u64, binexts_as_bytes(scales)),
-            Step::Upload(&eq_buf, binexts_as_bytes(eq6)),
-            Step::Zero(&w_cur, bytes),
-            Step::TimerStart,
-            Step::Dispatch(
-                Kernel::SlabWordValues,
-                vec![&self.routes, &eq_buf, &m_cur],
-                [to_u32(n, "words")?, 0, 0, 0],
-                n.div_ceil(256).min(4096) as u32,
-            ),
-        ];
-        if self.entries > 0 {
-            steps.push(Step::Dispatch(
-                Kernel::SlabClaimWeights,
-                vec![&self.prods, &self.routes, &self.tables, &w_cur],
-                [to_u32(self.entries, "entries")?, to_u32(self.groups, "groups")?, to_u32(offsets_at, "offsets")?, 2],
-                self.entries.div_ceil(128).min(4096) as u32,
-            ));
-        }
-        steps.push(Step::TimerStop);
-        let threshold = tail_threshold.max(2);
-        if n <= threshold {
-            steps.push(Step::Download(&w_cur, 0, bytes));
-            steps.push(Step::Download(&m_cur, 0, bytes));
-            let (w, m) = self.dev.run_with(&steps, |slices| (copy_bytes_to_binexts(slices[0]), copy_bytes_to_binexts(slices[1])))?;
-            drop(steps);
-            return Ok(GpuDenseSumcheck {
-                dev: self.dev,
-                state: DenseState::Cpu { w, m },
-                tail_threshold: threshold,
-                stats: SumcheckStats::default(),
-            });
-        }
-        self.dev.run_with(&steps, |_| ())?;
-        drop(steps);
-        let stats = SumcheckStats { gpu_kernel_ms: self.dev.last_kernel_ms().unwrap_or(0.0), ..SumcheckStats::default() };
-        let half_bytes = ((n / 2) as u64) * (BIN_EXT_BYTES as u64);
-        let (w_next, m_next, aux) = (self.dev.buffer(half_bytes)?, self.dev.buffer(half_bytes)?, self.dev.buffer(160)?);
-        let Self { dev, .. } = self;
-        Ok(GpuDenseSumcheck {
-            dev,
-            state: DenseState::Gpu { w_cur, m_cur, w_next, m_next, aux, len: n, skip_c1: true, pending_c012: None },
-            tail_threshold: threshold,
-            stats,
-        })
     }
 }
 
@@ -656,6 +527,24 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
             tail_threshold: threshold,
             stats,
         })
+    }
+
+    /// A `[c0, 0, c2]` session on `n`-entry tables `w`, `m` already in VRAM (`kernel_ms` the device
+    /// time that built them).
+    pub(crate) fn on_device(dev: D, w_cur: Buffer, m_cur: Buffer, n: usize, tail_threshold: usize, kernel_ms: f64) -> Result<Self, Error> {
+        let half_bytes = ((n / 2) as u64) * (BIN_EXT_BYTES as u64);
+        let (w_next, m_next, aux) = (dev.buffer(half_bytes)?, dev.buffer(half_bytes)?, dev.buffer(160)?);
+        Ok(Self {
+            dev,
+            state: DenseState::Gpu { w_cur, m_cur, w_next, m_next, aux, len: n, skip_c1: true, pending_c012: None },
+            tail_threshold: tail_threshold.max(2),
+            stats: SumcheckStats { gpu_kernel_ms: kernel_ms, ..SumcheckStats::default() },
+        })
+    }
+
+    /// A session whose tables are small enough to run every round on the host.
+    pub(crate) fn on_host(dev: D, w: Vec<BinExt>, m: Vec<BinExt>, tail_threshold: usize) -> Self {
+        Self { dev, state: DenseState::Cpu { w, m }, tail_threshold: tail_threshold.max(2), stats: SumcheckStats::default() }
     }
 
     /// Upload `(w, m)` zero-copy to VRAM AND fuse round 0's `pair_products` (`[c0, 0, c2]`,
