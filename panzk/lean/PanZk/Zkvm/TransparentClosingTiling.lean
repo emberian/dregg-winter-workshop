@@ -18,7 +18,18 @@ instantiates `TransparentClosingSpec.TilingSpec`.
   else 1 + z_i)` (`eqKj`), also when it stops early on a constant coordinate
   that differs from its bit; `eqKj_eqAt`: that product is `Tiling.eqAt` for
   `k < 2 ^ |z|`.
-* `prefixEq_spec`: `prefixEq` stands for `Tiling.prefixW` and `Tiling.eqAt`. -/
+* `prefixEq_spec`: `prefixEq` stands for `Tiling.prefixW` and `Tiling.eqAt`.
+* `pieceSelectors_spec`: each piece's register holds `eq(ρ_{≥ vars}, sel)`.
+* `pieceWeight_spec`, `loop_model`: a piece's coefficient and point are
+  `Tiling.pieceWeight` and `Tiling.piecePoint` of its axes and covers.
+* `tilingWeight_spec`: the program stands for `twVal`, per segment its
+  factor times, per piece, its weight, the shared lane factor
+  `eq(z_{<6}, ρ_{<6})`, `eq` of its point and its selector factor, with the
+  segments and pieces whose constant factor is zero skipped.
+* `twVal_eq`: **`twVal` is `Shape.weight` of `shape C`**, the layout the
+  parameters spell, when `Closing.ok` accepts them; `closingTiling` is then
+  `TilingSpec` for that weight, and `shape_wf` the layout's well-formedness
+  that `ClaimBatchSpec.shape_claim_batch_sound` requires. -/
 
 namespace PanZk.Zkvm.TransparentClosingTiling
 
@@ -842,7 +853,291 @@ theorem tilingWeight_spec {s : St} (h : Inv S s) (tiling : Option (List TSeg)) {
         rintro q s3 hE3 ⟨hq1, hq2, hc3, he3⟩
         exact Spec.pure hE3.inv _ ⟨q.1, q.2, rfl, hq1, by unfold segV; exact hq2, hc3.trans hc2, he3.trans he2⟩
 
+/-! ## The layout the parameters spell, and its weight -/
+
+/-- A piece placed in the committed table: its axes above the word with their covers, and its selector. -/
+def convPlaced (seg : TSeg) (p : Piece) : Dsig.Verifier.ClaimBatchSpec.Placed := ⟨convL (axesOf seg p), p.sel⟩
+
+/-- A segment of the logical table: its first bit is its index times its size. -/
+def convSeg (seg : TSeg) : Dsig.Verifier.ClaimBatchSpec.Seg := ⟨seg.sel * 2 ^ seg.vars, seg.vars, seg.pieces.map (convPlaced seg)⟩
+
+/-- **The layout the closing parameters spell**, as `ClaimBatchSpec` reads a
+`dsig_slab::layout::Layout`. -/
+def shape (C : Closing) : Dsig.Verifier.ClaimBatchSpec.Shape :=
+  ⟨C.claimVars, C.committedVars, C.tiling.isSome, (C.tiling.getD []).map convSeg⟩
+
+theorem eqP_eqPt : ∀ (z ρ : List BinExt320), eqP z ρ = ClaimBatch.eqPt z ρ
+  | [], _ => rfl
+  | _ :: _, [] => rfl
+  | x :: z, r :: ρ => by
+    show (1 + x + r) * eqP z ρ = ((1 - x) * (1 - r) + x * r) * ClaimBatch.eqPt z ρ
+    rw [eqP_eqPt z ρ]; grind
+
+theorem eqP_nil_right : ∀ (u : List BinExt320), eqP u [] = 1
+  | [] => rfl
+  | _ :: _ => rfl
+
+theorem eqP_append : ∀ (u v ρ : List BinExt320), eqP (u ++ v) ρ = eqP u ρ * eqP v (ρ.drop u.length)
+  | [], v, ρ => by
+    rw [List.nil_append, List.length_nil, List.drop_zero]; show _ = 1 * _; grind
+  | x :: u, v, [] => by
+    simp only [List.drop_nil, eqP_nil_right]; grind
+  | x :: u, v, r :: ρ => by
+    show (1 + x + r) * eqP (u ++ v) ρ = ((1 + x + r) * eqP u ρ) * eqP v ((r :: ρ).drop (u.length + 1))
+    rw [List.drop_succ_cons, eqP_append u v ρ]; grind
+
+theorem eqP_take : ∀ (u ρ : List BinExt320) (n : Nat), u.length ≤ n → eqP u (ρ.take n) = eqP u ρ
+  | [], _, _, _ => rfl
+  | _ :: _, [], _, _ => by rw [List.take_nil]
+  | _ :: _, _ :: _, 0, h => by simp at h
+  | x :: u, r :: ρ, n + 1, h => by
+    rw [List.take_succ_cons]
+    show (1 + x + r) * eqP u (ρ.take n) = (1 + x + r) * eqP u ρ
+    rw [eqP_take u ρ n (by simp at h; omega)]
+
+/-- A selector's bits against the point: `eq(bits(k), ρ) = eqKj k ρ`. -/
+theorem eqP_lsbBits (k : Nat) : ∀ (ρ : List BinExt320) (j : Nat),
+    eqP ((lsbBits ρ.length (k / 2 ^ j)).map Dsig.Category.bit) ρ = eqKj k ρ j
+  | [], _ => rfl
+  | r :: ρ, j => by
+    have hd : k / 2 ^ j / 2 = k / 2 ^ (j + 1) := by rw [Nat.div_div_eq_div_mul, Nat.pow_succ]
+    rw [List.length_cons, lsbBits, List.map_cons, hd]
+    show (1 + Dsig.Category.bit (decide (k / 2 ^ j % 2 = 1)) + r) * eqP _ ρ = _
+    rw [eqP_lsbBits k ρ (j + 1), eqKj, Nat.testBit_eq_decide_div_mod_eq]
+    by_cases h1 : k / 2 ^ j % 2 = 1
+    · simp only [h1, decide_true, ↓reduceIte]
+      show (1 + 1 + r) * _ = r * _; grind
+    · simp only [h1, decide_false, Bool.false_eq_true, ↓reduceIte]
+      show (1 + 0 + r) * _ = (1 + r) * _; grind
+
+theorem termsPt_append (ρ : List BinExt320) : ∀ (a b : List (BinExt320 × ClaimBatch.Weight BinExt320)),
+    ClaimBatch.termsPt (a ++ b) ρ = ClaimBatch.termsPt a ρ + ClaimBatch.termsPt b ρ
+  | [], b => by show _ = 0 + _; grind
+  | (c, w) :: a, b => by
+    show c * ClaimBatch.weightPt w ρ + ClaimBatch.termsPt (a ++ b) ρ =
+      (c * ClaimBatch.weightPt w ρ + ClaimBatch.termsPt a ρ) + _
+    rw [termsPt_append ρ a b]; grind
+
+theorem termsPt_map {α : Type} (ρ : List BinExt320) (g : α → BinExt320 × ClaimBatch.Weight BinExt320) :
+    ∀ (l : List α), ClaimBatch.termsPt (l.map g) ρ = sumL (l.map fun x => (g x).1 * ClaimBatch.weightPt (g x).2 ρ)
+  | [] => rfl
+  | x :: l => by
+    show (g x).1 * ClaimBatch.weightPt (g x).2 ρ + ClaimBatch.termsPt (l.map g) ρ = _ + sumL _
+    rw [termsPt_map ρ g l]
+
+theorem termsPt_flatMap {α : Type} (ρ : List BinExt320) (g : α → List (BinExt320 × ClaimBatch.Weight BinExt320)) :
+    ∀ (l : List α), ClaimBatch.termsPt (l.flatMap g) ρ = sumL (l.map fun x => ClaimBatch.termsPt (g x) ρ)
+  | [] => rfl
+  | x :: l => by
+    rw [List.flatMap_cons, termsPt_append, termsPt_flatMap ρ g l]; rfl
+
+/-- What `Closing.ok` requires of a piece of `seg`, in a committed table of `nc` variables. -/
+def PieceOk (nc : Nat) (seg : TSeg) (p : Piece) : Prop :=
+  6 + (seg.parts.getD p.part []).sum = seg.vars ∧ (seg.parts.getD p.part []).length = p.covers.length ∧
+    p.vars = 6 + (p.covers.map Cover.free).sum ∧ p.vars ≤ nc ∧ ∀ ac ∈ axesOf seg p, AxisOk ac
+
+/-- What `Closing.ok` requires of a segment, for claims of `cw` variables. -/
+def SegOk (cw nc : Nat) (seg : TSeg) : Prop :=
+  6 ≤ seg.vars ∧ seg.vars ≤ cw ∧ seg.sel < 2 ^ (cw - seg.vars) ∧ ∀ p ∈ seg.pieces, PieceOk nc seg p
+
+theorem ok_claimVars {C : Closing} (hok : C.ok = true) : 6 ≤ C.claimVars := by
+  simp only [Closing.ok, Bool.and_eq_true, decide_eq_true_eq] at hok
+  exact hok.1.1.2
+
+theorem ok_untiled {C : Closing} (hok : C.ok = true) (ht : C.tiling = none) : C.claimVars = C.committedVars := by
+  simp only [Closing.ok, ht, Bool.and_eq_true, beq_iff_eq] at hok
+  exact hok.2
+
+theorem ok_segs {C : Closing} (hok : C.ok = true) {segs : List TSeg} (ht : C.tiling = some segs) :
+    ∀ seg ∈ segs, SegOk C.claimVars C.committedVars seg := by
+  simp only [Closing.ok, ht, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, beq_iff_eq] at hok
+  intro seg hseg
+  obtain ⟨⟨⟨⟨h6, hv⟩, hsel⟩, hparts⟩, hpieces⟩ := hok.2 seg hseg
+  refine ⟨h6, hv, hsel, fun p hp => ?_⟩
+  obtain ⟨⟨⟨hp6, hpn⟩, hpv⟩, hm⟩ := hpieces p hp
+  cases hax : seg.parts[p.part]? with
+  | none => simp [hax] at hm
+  | some axes =>
+    simp only [hax, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at hm
+    have hg : seg.parts.getD p.part [] = axes := by simp [List.getD_eq_getElem?_getD, hax]
+    have hmem : axes ∈ seg.parts := List.mem_of_getElem? hax
+    refine ⟨by rw [hg]; exact hparts axes hmem, by rw [hg]; exact hm.1, hpv, hpn, fun ac hac => ?_⟩
+    have hac' : ac ∈ axes.zip p.covers := by rw [← hg]; exact hac
+    have := hm.2 ac hac'
+    obtain ⟨a, cov⟩ := ac
+    cases cov with
+    | block f off =>
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at this
+      exact this
+    | «repeat» _ => trivial
+
+/-- The free variables of the converted covers. -/
+theorem freeVars_convL : ∀ (L : List (Nat × Cover)),
+    Dsig.Verifier.ClaimBatchSpec.freeVars (convL L) = (L.map fun ac => ac.2.free).sum
+  | [] => rfl
+  | (a, .block f off) :: L => by
+    show f + Dsig.Verifier.ClaimBatchSpec.freeVars (convL L) = _
+    rw [freeVars_convL L]; simp [Cover.free]
+  | (a, .repeat live) :: L => by
+    show Dsig.Verifier.ClaimBatchSpec.freeVars (convL L) = _
+    rw [freeVars_convL L]; simp [Cover.free]
+
+theorem loopPt_length (zv : List BinExt320) : ∀ (L : List (Nat × Cover)) (pos : Nat), (∀ ac ∈ L, AxisOk ac) →
+    pos + (L.map (·.1)).sum ≤ zv.length → (loopPt zv pos L).length = (L.map fun ac => ac.2.free).sum
+  | [], _, _, _ => rfl
+  | (a, cov) :: L, pos, hok, hlen => by
+    have hl : pos + a + (L.map (·.1)).sum ≤ zv.length := by simp at hlen; omega
+    have ih := loopPt_length zv L (pos + a) (fun ac h => hok ac (List.mem_cons_of_mem _ h)) hl
+    have ha := hok (a, cov) (List.mem_cons_self ..)
+    rw [show loopPt zv pos ((a, cov) :: L) = coverPt zv pos a cov ++ loopPt zv (pos + a) L from rfl,
+      List.length_append, ih, List.map_cons, List.sum_cons]
+    congr 1
+    cases cov with
+    | block f off =>
+      obtain ⟨hf, -⟩ := ha
+      simp only [coverPt, List.length_take, List.length_drop, Cover.free]
+      have : min f (min a (zv.length - pos)) = f := by simp at hlen; omega
+      rw [this]
+    | «repeat» _ => rfl
+
+/-- **One segment's terms are what the program adds for it.** -/
+theorem seg_terms (cw nc : Nat) (zv ρ : List BinExt320) (hzv : zv.length = cw) (hρ : ρ.length = nc)
+    (seg : TSeg) (hseg : SegOk cw nc seg) :
+    ClaimBatch.termsPt ((convSeg seg).terms nc zv) ρ = segV zv ρ seg := by
+  obtain ⟨h6, hv, hsel, hps⟩ := hseg
+  unfold Dsig.Verifier.ClaimBatchSpec.Seg.terms Tiling.tiledTerms Dsig.Verifier.ClaimBatchSpec.Seg.tiles
+  rw [show (convSeg seg).pieces = seg.pieces.map (convPlaced seg) from rfl]
+  simp only [List.map_map]
+  rw [termsPt_map]
+  unfold segV
+  congr 1
+  refine List.map_congr_left fun p hp => ?_
+  obtain ⟨hsum, hlen, hpv, hpn, hax⟩ := hps p hp
+  have hselc : (convSeg seg).sel = seg.sel := Nat.mul_div_cancel _ (Nat.two_pow_pos _)
+  have hzl : (zv.take seg.vars).length = seg.vars := by simp [hzv]; omega
+  have hLsum : ((axesOf seg p).map (·.1)).sum = (seg.parts.getD p.part []).sum := by
+    unfold axesOf; rw [List.map_fst_zip (by omega)]
+  have hLfree : ((axesOf seg p).map fun ac => ac.2.free).sum = (p.covers.map Cover.free).sum := by
+    unfold axesOf
+    rw [show ((seg.parts.getD p.part []).zip p.covers).map (fun ac => ac.2.free) =
+      (((seg.parts.getD p.part []).zip p.covers).map Prod.snd).map Cover.free by rw [List.map_map]; rfl,
+      List.map_snd_zip (by omega)]
+  have hcov : 6 + ((axesOf seg p).map (·.1)).sum ≤ (zv.take seg.vars).length := by rw [hLsum, hzl]; omega
+  obtain ⟨hpw, hpp⟩ := loop_model (zv.take seg.vars) (axesOf seg p) 6 hax hcov
+  have hptl : (loopPt (zv.take seg.vars) 6 (axesOf seg p)).length = (p.covers.map Cover.free).sum := by
+    rw [loopPt_length _ _ 6 hax hcov, hLfree]
+  have hfv : Tiling.eqAt (zv.drop seg.vars) seg.sel = fv zv seg := by
+    have := eqKj_eqAt seg.sel (zv.drop seg.vars) 0 (by simp [hzv]; exact hsel)
+    rw [Nat.pow_zero, Nat.div_one] at this
+    exact this.symm
+  have hdrop6 : ((zv.take seg.vars).take 6).drop 6 = [] := List.drop_eq_nil_of_le (by simp only [List.length_take]; omega)
+  have htake6 : (zv.take seg.vars).take 6 = zv.take 6 := by rw [List.take_take, Nat.min_eq_left h6]
+  have hpv' : Dsig.Verifier.ClaimBatchSpec.Placed.vars (convPlaced seg p) = p.vars := by
+    show 6 + Dsig.Verifier.ClaimBatchSpec.freeVars (convL (axesOf seg p)) = p.vars
+    rw [freeVars_convL, hLfree, hpv]
+  have hsb := eqP_lsbBits p.sel (ρ.drop p.vars) 0
+  rw [Nat.pow_zero, Nat.div_one, List.length_drop, hρ] at hsb
+  show Dsig.Piop.CommRingOps.mul (Tiling.eqAt (zv.drop seg.vars) (convSeg seg).sel)
+      (Tiling.pieceWeight (Dsig.Verifier.ClaimBatchSpec.wordAxis :: convL (axesOf seg p)) (zv.take seg.vars)) *
+    ClaimBatch.weightPt (ClaimBatch.eqPairs (Tiling.piecePoint (Dsig.Verifier.ClaimBatchSpec.wordAxis ::
+      convL (axesOf seg p)) (zv.take seg.vars) ++ (lsbBits (nc - Dsig.Verifier.ClaimBatchSpec.Placed.vars
+        (convPlaced seg p)) p.sel).map Dsig.Category.bit)) ρ = fv zv seg * pieceV zv ρ seg p
+  rw [ClaimBatch.weightPt_eqPairs, ← eqP_eqPt, hselc, hfv, hpv']
+  show fv zv seg * (Tiling.eqAt (((zv.take seg.vars).take 6).drop 6) 0 *
+      Tiling.pieceWeight (convL (axesOf seg p)) ((zv.take seg.vars).drop 6)) *
+    eqP ((((zv.take seg.vars).take 6).take 6 ++ Tiling.piecePoint (convL (axesOf seg p)) ((zv.take seg.vars).drop 6)) ++
+      (lsbBits (nc - p.vars) p.sel).map Dsig.Category.bit) ρ = _
+  rw [hdrop6, ← hpw, ← hpp, htake6, List.take_take, Nat.min_self, eqP_append, eqP_append, List.length_append,
+    hptl, List.length_take, hzv, Nat.min_eq_left (Nat.le_trans h6 hv), ← hpv, hsb, ← eqP_take (zv.take 6) ρ 6 (by simp only [List.length_take]; omega)]
+  unfold pieceV selVal laneV
+  show fv zv seg * (1 * _) * _ = _
+  grind
+
+/-- **The program's weight is the layout's**: for parameters `Closing.ok`
+accepts, a claim point of `claimVars` values and a batch point of
+`committedVars`, `twVal` is `Shape.weight` of `shape C`. -/
+theorem twVal_eq (C : Closing) (hok : C.ok = true) (zv ρ : List BinExt320) (hzv : zv.length = C.claimVars)
+    (hρ : ρ.length = C.committedVars) : twVal zv ρ C.tiling = (shape C).weight zv ρ := by
+  unfold Dsig.Verifier.ClaimBatchSpec.Shape.weight Dsig.Verifier.ClaimBatchSpec.Shape.terms
+  cases ht : C.tiling with
+  | none =>
+    have hti : (shape C).tiled = false := by simp [shape, ht]
+    rw [hti]
+    show eqP zv ρ = 1 * ClaimBatch.weightPt (ClaimBatch.eqPairs zv) ρ + 0
+    rw [ClaimBatch.weightPt_eqPairs, ← eqP_eqPt]; grind
+  | some segs =>
+    have hti : (shape C).tiled = true := by simp [shape, ht]
+    rw [hti]
+    simp only [↓reduceIte]
+    rw [show (shape C).segs = segs.map convSeg by simp [shape, ht], termsPt_flatMap, List.map_map]
+    show sumL (segs.map (segV zv ρ)) = _
+    congr 1
+    refine List.map_congr_left fun seg hseg => ?_
+    exact (seg_terms C.claimVars C.committedVars zv ρ hzv hρ seg (ok_segs hok ht seg hseg)).symm
+
+/-- **`pieceSelectors` and `tilingWeight` compute the layout's tiling weight**:
+`TransparentClosingSpec.TilingSpec` for `Shape.weight` of `shape C`, for
+parameters `Closing.ok` accepts (which `TransparentClosing.parse` requires
+before the emitter builds the step). -/
+def closingTiling (S : Streams) (C : Closing) (hok : C.ok = true) :
+    TilingSpec S C (fun z ρ => (shape C).weight z ρ) where
+  Sel ρ sels s := Sels S (C.tiling.getD []) ρ sels s
+  mono _ _ _ _ _ hE h := Sels.mono hE h
+  sel _ _ _ h hp _ := pieceSelectors_spec h _ hp
+  weight _ _ _ ρ _ zv h hs hp hρ hz hzv := by
+    have := tilingWeight_spec h C.tiling hz hp hs
+    rw [twVal_eq C hok zv ρ hzv hρ] at this
+    exact this
+
+theorem ok_claims {C : Closing} (hok : C.ok = true) : 2 ≤ C.claims.length := by
+  simp only [Closing.ok, Bool.and_eq_true, decide_eq_true_eq] at hok
+  exact hok.1.1.1.1
+
+theorem pieceWF_convL : ∀ (L : List (Nat × Cover)), (∀ ac ∈ L, AxisOk ac) → Tiling.Piece.WF (convL L)
+  | [], _ => trivial
+  | (a, .block f off) :: L, h => ⟨(h (a, .block f off) (List.mem_cons_self ..)).1,
+      pieceWF_convL L fun ac hac => h ac (List.mem_cons_of_mem _ hac)⟩
+  | (_, .repeat _) :: L, h => pieceWF_convL L fun ac hac => h ac (List.mem_cons_of_mem _ hac)
+
+theorem pieceVars_convL (L : List (Nat × Cover)) : Tiling.Piece.vars (convL L) = (L.map (·.1)).sum := by
+  unfold Tiling.Piece.vars convL
+  rw [List.map_map, ← List.sum_eq_foldr]
+  rfl
+
+/-- **The layout is well formed** (`ClaimBatchSpec.Shape.WF`, a hypothesis of
+`shape_claim_batch_sound`) for parameters `Closing.ok` accepts. -/
+theorem shape_wf (C : Closing) (hok : C.ok = true) : (shape C).WF := by
+  refine ⟨fun hti => ?_, fun s hs => ?_⟩
+  · have ht : C.tiling = none := by
+      cases h : C.tiling with
+      | none => rfl
+      | some _ => simp [shape, h] at hti
+    exact (ok_untiled hok ht).symm
+  · cases ht : C.tiling with
+    | none => simp [shape, ht] at hs
+    | some segs =>
+      simp only [shape, ht, Option.getD_some, List.mem_map] at hs
+      obtain ⟨seg, hseg, rfl⟩ := hs
+      obtain ⟨h6, hv, -, hps⟩ := ok_segs hok ht seg hseg
+      refine ⟨h6, hv, fun pl hpl => ?_⟩
+      simp only [convSeg, List.mem_map] at hpl
+      obtain ⟨p, hp, rfl⟩ := hpl
+      obtain ⟨hsum, hlen, hpv, hpn, hax⟩ := hps p hp
+      have hLsum : ((axesOf seg p).map (·.1)).sum = (seg.parts.getD p.part []).sum := by
+        unfold axesOf; rw [List.map_fst_zip (by omega)]
+      have hLfree : ((axesOf seg p).map fun ac => ac.2.free).sum = (p.covers.map Cover.free).sum := by
+        unfold axesOf
+        rw [show ((seg.parts.getD p.part []).zip p.covers).map (fun ac => ac.2.free) =
+          (((seg.parts.getD p.part []).zip p.covers).map Prod.snd).map Cover.free by rw [List.map_map]; rfl,
+          List.map_snd_zip (by omega)]
+      refine ⟨pieceWF_convL _ hax, ?_, ?_⟩
+      · show 6 + Tiling.Piece.vars (convL (axesOf seg p)) = seg.vars
+        rw [pieceVars_convL, hLsum, hsum]
+      · show 6 + Dsig.Verifier.ClaimBatchSpec.freeVars (convL (axesOf seg p)) ≤ C.committedVars
+        rw [freeVars_convL, hLfree, ← hpv]; exact hpn
+
 #assert_std_axioms coMul_spec coAdd_spec coEqV_spec eqBits_spec eqKj_eqAt prefixEq_spec selector_spec
-  pieceSelectors_spec eqP_loop eqP_foldlM pieceWeight_spec loop_model tilingWeight_spec
+  pieceSelectors_spec eqP_loop eqP_foldlM pieceWeight_spec loop_model tilingWeight_spec seg_terms twVal_eq
+  shape_wf
 
 end PanZk.Zkvm.TransparentClosingTiling
