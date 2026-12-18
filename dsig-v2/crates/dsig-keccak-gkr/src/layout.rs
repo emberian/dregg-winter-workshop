@@ -21,8 +21,8 @@ pub const MIN_BLOCK_VARS: usize = 4;
 /// binary digits of `count` rounded up to a multiple of `2^g`, `g = max(MIN_BLOCK_VARS,
 /// floor(log2 count) - 7)`, in decreasing size, so every offset is a multiple of its block's size.
 /// One block of `count` when `count` is a power of two; otherwise at most eight blocks and fewer
-/// than `max(16, count / 128)` padding instances (293,020 permutations: `2^18 + 2^15 + 2^11`,
-/// 3,940 padding, where one power of two pads 231,268).
+/// than `max(16, count / 128)` padding instances (293,020 permutations: `2^18 + 2^15`, 1,892
+/// padding, where one power of two pads 231,268).
 pub fn instance_blocks(count: usize) -> Vec<(usize, usize)> {
     assert!(count > 0, "a batch has a permutation");
     let padded = if count.is_power_of_two() {
