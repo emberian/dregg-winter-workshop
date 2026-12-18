@@ -1,13 +1,12 @@
 //! Throughput of the GPU's `GF(2^320)` product of two witness elements, measured on its own
-//! (`shaders/binext_mul_bench_*.comp`, the product of `include/binext_bitsliced.glsl` and the forms
-//! measured against it).
+//! (`shaders/binext_mul_bench_*.comp`, one kernel per form in [`FORMS`]).
 //!
-//! Element `e` of a dispatch is bit `e mod 32` of a 32-invocation subgroup. Mode [`MulRate::Chain`]
+//! Element `e` of a dispatch is invocation `e mod 32` of a 32-invocation subgroup. Mode [`MulRate::Chain`]
 //! gives `a[e] b[e]^reps` (a chain of reduced products); mode [`MulRate::Accumulate`] gives
 //! `sum_{k < reps} a_k[e] b[e]`, with `a_k` equal to `a` except that the low 32 bits of limb 0 are
 //! complemented when bit `e mod 32` of `k` is set (products added unreduced and reduced once);
 //! mode [`MulRate::Shared`] gives `a[e] b[0]^reps`, a product by one element every invocation shares.
-//! [`binext_mul_rate_reference`] computes both on the CPU.
+//! [`binext_mul_rate_reference`] computes each on the CPU.
 
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, GF2_64};
 
@@ -24,19 +23,36 @@ pub enum MulRate {
     Shared,
 }
 
-/// The product forms the kernel can measure.
-pub const FORMS: [&str; 4] = ["bitsliced", "lds-window-table", "lds-table-pingpong", "lds-table-rolled-comb"];
+/// The product forms the kernel can measure, by name: the 32-invocation subgroup-bitsliced product
+/// (`include/binext_bitsliced.glsl`, every mode); one element per invocation with per-invocation
+/// LDS window tables (`include/binext_tab.glsl`, two table slots an invocation and one; modes
+/// [`MulRate::Chain`] and [`MulRate::Accumulate`]); and the workgroup's table of a shared factor
+/// (`include/binext_ctab.glsl`, mode [`MulRate::Shared`]).
+pub const FORMS: [&str; 4] = ["bitsliced", "table", "table-one-slot", "shared-table"];
 
-const FORM_KERNELS: [Kernel; 4] = [Kernel::BinextMulBench0, Kernel::BinextMulBench1, Kernel::BinextMulBench2, Kernel::BinextMulBench3];
+const FORM_KERNELS: [(Kernel, &[MulRate]); 4] = [
+    (Kernel::BinextMulBitsliced, &[MulRate::Chain, MulRate::Accumulate, MulRate::Shared]),
+    (Kernel::BinextMulTable, &[MulRate::Chain, MulRate::Accumulate]),
+    (Kernel::BinextMulTable1, &[MulRate::Chain, MulRate::Accumulate]),
+    (Kernel::BinextMulShared, &[MulRate::Shared]),
+];
+
+/// Whether product form `form` computes `mode`.
+pub fn form_runs(form: usize, mode: MulRate) -> bool {
+    FORM_KERNELS.get(form).is_some_and(|(_, modes)| modes.contains(&mode))
+}
 
 impl Device {
     /// Run `reps` products per element of `a`, `b` (length a multiple of 64) with product form
     /// `form` (an index of [`FORMS`]); returns the results and the kernel's GPU time in ms.
     pub fn binext_mul_rate(&self, form: usize, mode: MulRate, a: &[BinExt], b: &[BinExt], reps: u32) -> Result<(Vec<BinExt>, f64), Error> {
-        let Some(&kernel) = FORM_KERNELS.get(form) else {
+        let Some(&(kernel, modes)) = FORM_KERNELS.get(form) else {
             return Err(Error::Shape(format!("product form {form}, {} exist", FORMS.len())));
         };
-        if !self.info().has_subgroup_size_control_32 {
+        if !modes.contains(&mode) {
+            return Err(Error::Unsupported("this product form does not compute that mode"));
+        }
+        if kernel == Kernel::BinextMulBitsliced && !self.info().has_subgroup_size_control_32 {
             return Err(Error::Unsupported("VK_EXT_subgroup_size_control (compute subgroup size 32) not supported on this GPU"));
         }
         if a.len() != b.len() || a.is_empty() || !a.len().is_multiple_of(64) {

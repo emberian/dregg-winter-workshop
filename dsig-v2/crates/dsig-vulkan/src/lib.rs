@@ -168,10 +168,10 @@ pub(crate) enum Kernel {
     SlabZerocheckBitsliced = 35,
     SkipProducts = 36,
     SlabClaimWeights = 37,
-    BinextMulBench0 = 38,
-    BinextMulBench1 = 39,
-    BinextMulBench2 = 40,
-    BinextMulBench3 = 41,
+    BinextMulBitsliced = 38,
+    BinextMulTable = 39,
+    BinextMulTable1 = 40,
+    BinextMulShared = 41,
 }
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
@@ -209,16 +209,16 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 42] = [
     (include_bytes!("../shaders/keccak_gkr_table.spv"), 3, None, false, false),
     (include_bytes!("../shaders/binpcs_first_stage.spv"), 4, Some(32), true, false),
     (include_bytes!("../shaders/keccak_gkr_tail.spv"), 4, Some(32), true, false),
-    (include_bytes!("../shaders/keccak_gkr_fold.spv"), 3, Some(32), true, false),
+    (include_bytes!("../shaders/keccak_gkr_fold.spv"), 3, None, false, false),
     (include_bytes!("../shaders/keccak_gkr_linear.spv"), 3, None, false, false),
     (include_bytes!("../shaders/slab_word_values.spv"), 3, None, false, false),
     (include_bytes!("../shaders/slab_zerocheck_bitsliced.spv"), 4, Some(32), true, false),
     (include_bytes!("../shaders/skip_products.spv"), 4, Some(32), true, false),
     (include_bytes!("../shaders/slab_claim_weights.spv"), 4, Some(32), true, false),
-    (include_bytes!("../shaders/binext_mul_bench_v0.spv"), 3, Some(32), true, false),
-    (include_bytes!("../shaders/binext_mul_bench_v2.spv"), 3, Some(32), true, false),
-    (include_bytes!("../shaders/binext_mul_bench_v3.spv"), 3, Some(32), true, false),
-    (include_bytes!("../shaders/binext_mul_bench_v4.spv"), 3, Some(32), true, false),
+    (include_bytes!("../shaders/binext_mul_bench_bitsliced.spv"), 3, Some(32), true, false),
+    (include_bytes!("../shaders/binext_mul_bench_table.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/binext_mul_bench_table1.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/binext_mul_bench_shared.spv"), 3, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {

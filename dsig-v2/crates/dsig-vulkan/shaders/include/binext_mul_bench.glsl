@@ -1,6 +1,6 @@
 // Body of the GF(2^320) product throughput kernels (binext_mul_bench_*.comp). The including file
-// defines the product under test:
-//   BENCH_MUL(al, ah, bl, bh, ol, oh)          reduced product of bitsliced a, b
+// defines the product under test, for modes 0 and 1:
+//   BENCH_MUL(al, ah, bl, bh, ol, oh)          reduced product of a, b
 //   BENCH_ACC_DECL                              declares the lazy accumulator `acc`
 //   BENCH_MUL_ACC(al, ah, bl, bh)               acc += a b, unreduced
 //   BENCH_ACC_REDUCE(ol, oh)                    reduce acc into (ol, oh)
@@ -9,7 +9,8 @@
 // Mode 1: out[e] = sum_{k < reps} a_k[e] b[e], a_k = a with the low 32 bits of limb 0 complemented
 // when bit (e mod 32) of k is set (products added unreduced, reduced once). Mode 2:
 // out[e] = a[e] r^reps for r = b[0], shared by every invocation (BENCH_SHARED_CHAIN(al, ah, rl, rh,
-// reps) replaces (al, ah) by a r^reps for natural-layout r).
+// reps) replaces (al, ah) by a r^reps for natural-layout r). A mode whose macros a kernel leaves
+// undefined returns `a` unchanged (field_bench.rs refuses it on the host).
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -35,6 +36,7 @@ void main() {
     bs_transpose_binext(al, ah);
     bs_transpose_binext(bl, bh);
 #endif
+#ifdef BENCH_MUL
     if (pc.mode == 0u) {
         for (uint r = 0u; r < pc.reps; ++r) {
             BENCH_MUL(al, ah, bl, bh, ol, oh);
@@ -43,14 +45,7 @@ void main() {
                 ah[c] = oh[c];
             }
         }
-    } else if (pc.mode == 2u) {
-        uint rl[5], rh[5];
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-            rl[c] = b_w[2u * c];
-            rh[c] = b_w[2u * c + 1u];
-        }
-        BENCH_SHARED_CHAIN(al, ah, rl, rh, pc.reps);
-    } else {
+    } else if (pc.mode == 1u) {
         BENCH_ACC_DECL;
         for (uint k = 0u; k < pc.reps; ++k) {
             uint kl[5];
@@ -66,6 +61,17 @@ void main() {
         }
         BENCH_ACC_REDUCE(al, ah);
     }
+#endif
+#ifdef BENCH_SHARED_CHAIN
+    if (pc.mode == 2u) {
+        uint rl[5], rh[5];
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            rl[c] = b_w[2u * c];
+            rh[c] = b_w[2u * c + 1u];
+        }
+        BENCH_SHARED_CHAIN(al, ah, rl, rh, pc.reps);
+    }
+#endif
 #ifndef BENCH_NATURAL
     bs_transpose_binext(al, ah);
 #endif

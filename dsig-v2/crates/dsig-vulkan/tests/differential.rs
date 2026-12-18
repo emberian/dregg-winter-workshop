@@ -776,3 +776,51 @@ fn bitsliced_binext_mul_and_sumcheck_match_cpu_bit_for_bit() {
         );
     }
 }
+
+#[test]
+fn every_binext_product_form_has_the_cpu_products() {
+    use dsig_binfield::{BinExt, GF2_64};
+    use dsig_vulkan::field_bench::{FORMS, MulRate, binext_mul_rate_reference, form_runs};
+
+    let Some(dev) = gpu("binext_product_forms") else { return };
+    let edges = [
+        BinExt::ZERO,
+        BinExt::ONE,
+        BinExt::Y,
+        BinExt([GF2_64(1u64 << 63), GF2_64::ZERO, GF2_64::ZERO, GF2_64::ZERO, GF2_64::ZERO]),
+        BinExt([GF2_64::ZERO, GF2_64::ZERO, GF2_64::ZERO, GF2_64::ZERO, GF2_64(1u64 << 63)]),
+        BinExt([GF2_64(u64::MAX); 5]),
+        BinExt([GF2_64(0xE000_0000_0000_0001); 5]),
+        BinExt([GF2_64(1u64 << 31), GF2_64(1u64 << 32), GF2_64(0x5555_5555_5555_5555), GF2_64(0xAAAA_AAAA_AAAA_AAAA), GF2_64(0x1b)]),
+    ];
+    let mut rng = SplitMix64::new(0xF0_4315);
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for &x in &edges {
+        for &y in &edges {
+            a.push(x);
+            b.push(y);
+        }
+    }
+    while a.len() < 4096 {
+        a.push(BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))));
+        b.push(BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))));
+    }
+    for (form, name) in FORMS.iter().enumerate() {
+        for mode in [MulRate::Chain, MulRate::Accumulate, MulRate::Shared] {
+            if !form_runs(form, mode) {
+                continue;
+            }
+            let (out, _) = match dev.binext_mul_rate(form, mode, &a, &b, 5) {
+                Err(Error::Unsupported(why)) => {
+                    eprintln!("binext_product_forms: {name} skipped ({why})");
+                    continue;
+                }
+                r => r.unwrap(),
+            };
+            for e in 0..a.len() {
+                let f = if mode == MulRate::Shared { b[0] } else { b[e] };
+                assert_eq!(out[e], binext_mul_rate_reference(mode, e, a[e], f, 5), "{name} {mode:?} element {e}");
+            }
+        }
+    }
+}

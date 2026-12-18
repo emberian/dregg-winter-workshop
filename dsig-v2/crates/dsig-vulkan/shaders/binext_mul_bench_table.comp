@@ -6,9 +6,10 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
-#include "include/binext_bitsliced.glsl"
+// GF(2^320) product throughput of two witness factors: include/binext_tab.glsl with two table
+// slots an invocation.
+
 #define BX_LANES 64u
-#define BX_COMB_LOOP [[dont_unroll]]
 #include "include/binext_tab.glsl"
 
 void bx_mul_u(uint al[5], uint ah[5], uint bl[5], uint bh[5], out uint ol[5], out uint oh[5]) {
@@ -48,24 +49,5 @@ void bx_reduce_u(BxAcc acc, out uint ol[5], out uint oh[5]) {
 #define BENCH_MUL_ACC(al, ah, bl, bh) bx_mul_accum_u(al, ah, bl, bh, acc)
 #define BENCH_ACC_REDUCE(ol, oh) bx_reduce_u(acc, ol, oh)
 
-#include "include/binext_ctab.glsl"
-
-void bench_shared_chain(inout uint al[5], inout uint ah[5], uint rl[5], uint rh[5], uint reps) {
-    uint64_t r[5], x[5], o[5];
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        r[c] = packUint2x32(uvec2(rl[c], rh[c]));
-        x[c] = packUint2x32(uvec2(al[c], ah[c]));
-    }
-    bxc_build(r);
-    for (uint q = 0u; q < reps; ++q) {
-        bxc_mul(x, o);
-        x = o;
-    }
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        al[c] = uint(x[c]);
-        ah[c] = uint(x[c] >> 32);
-    }
-}
-#define BENCH_SHARED_CHAIN(al, ah, rl, rh, reps) bench_shared_chain(al, ah, rl, rh, reps)
 
 #include "include/binext_mul_bench.glsl"

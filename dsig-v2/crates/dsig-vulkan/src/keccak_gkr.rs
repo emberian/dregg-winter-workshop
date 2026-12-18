@@ -4,8 +4,10 @@
 //! (product sums and mixed points from one GF(2) bit-matrix product over the layer's linear image,
 //! `keccak_gkr_linear` + `keccak_gkr_scale` + `keccak_gkr_grid` + `keccak_gkr_reduce`), forms its
 //! table in VRAM (`keccak_gkr_lut` + `keccak_gkr_table`) and runs the remaining pack rounds there,
-//! each folding at the previous round's challenge first (`keccak_gkr_fold` + `keccak_gkr_tail`,
-//! bitsliced, one job a round), so only one 1600-element row per layer comes back. The top claim
+//! each folding at the previous round's challenge first (`keccak_gkr_fold` + `keccak_gkr_tail`, one
+//! job a round; one element per invocation, products by LDS window tables:
+//! `include/binext_ctab.glsl` for the fold challenge, `include/binext_tab.glsl` for the rows'
+//! products), so only one 1600-element row per layer comes back. The top claim
 //! and the bottom reduction contract the output and input layers the same way (table and folds).
 //! The definitions are in [`dsig_keccak_gkr::accel`]; every value is a sum of the same field
 //! products the CPU forms, so a proof made inside [`dsig_keccak_gkr::with_keccak_gkr_accelerator`]
