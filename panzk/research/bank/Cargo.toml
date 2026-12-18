@@ -35,3 +35,11 @@ optional = true
 name = "chunk-recursion"
 path = "src/chunk_recursion.rs"
 required-features = ["recursive"]
+
+# Timings: the test profile at opt-level 3 without debug assertions, which `cargo test` binaries keep
+# and production does not; overflow checks stay on, as in release (root Cargo.toml says why).
+[profile.measure]
+inherits = "test"
+opt-level = 3
+debug-assertions = false
+overflow-checks = true
