@@ -119,17 +119,17 @@ theorem permutation_decode :
   apply decodeWordCircuitWprg_encode
   unfold WordCircuit.FitsU32
   refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
-    by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
-  intro lin hlin term hterm
+    by decide +kernel, by decide +kernel, by decide +kernel, ?_, ?_⟩ <;>
+  intro lin hlin term hterm <;>
   simp only [circuit, WordCircuit.allLins, List.flatMap_nil, List.append_nil,
-    List.mem_flatMap, List.mem_map, List.mem_range] at hlin
-  obtain ⟨row, ⟨i, hi, rfl⟩, hrow⟩ := hlin
-  simp only [List.mem_cons, List.not_mem_nil, or_false] at hrow
+    List.mem_flatMap, List.mem_map, List.mem_range] at hlin <;>
+  obtain ⟨row, ⟨i, hi, rfl⟩, hrow⟩ := hlin <;>
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hrow <;>
   rcases hrow with rfl | rfl | rfl <;>
-    simp [gate, word, shift, WordLin.xor] at hterm
-  · subst term; omega
-  · subst term; omega
-  · rcases hterm with rfl | rfl | rfl <;> omega
+    simp [gate, word, shift, WordLin.xor] at hterm <;>
+  first
+    | (subst term; first | omega | rfl)
+    | (rcases hterm with rfl | rfl | rfl <;> first | omega | rfl)
 
 #assert_std_axioms exact
 #assert_std_axioms rewind_run

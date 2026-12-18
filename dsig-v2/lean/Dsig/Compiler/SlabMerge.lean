@@ -55,7 +55,7 @@ set_option autoImplicit false
 
 /-- A linear form as numbers, appended to `acc`: an injective code for hashing. -/
 def linCode (l : SlabLin) (acc : Array Nat) : Array Nat :=
-  l.terms.foldl (fun acc t => (acc.push t.1).push (t.2.toPair.1.toNat + 256 * t.2.toPair.2.toNat))
+  l.terms.foldl (fun acc t => (acc.push t.1).push t.2.pack)
     ((acc.push l.constWord.toNat).push l.terms.length)
 
 def rowCode (r : SlabAndRow) : Array Nat := linCode r.c (linCode r.b (linCode r.a #[]))

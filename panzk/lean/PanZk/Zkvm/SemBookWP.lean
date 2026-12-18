@@ -2296,7 +2296,7 @@ def _root_.PanZk.Zkvm.WordCompile.ShiftOp.litCode : ShiftOp → List Nat
   | .sll32 s => [6, s.toNat]
   | .srl32 s => [7, s.toNat]
   | .laneRot32 srcHi dstHi rotr sll1 => [8, srcHi.toNat, dstHi.toNat, rotr.toNat, sll1.toNat]
-  | .sll16 s => [9, s.toNat]
+  | .rsm r a m => [9, r.val, a.val, m.k.val, m.start.val, m.lenm1.val]
 
 /-- A static position as numbers: `0, s` for `shift s`, `1, r` for `row r`. -/
 def _root_.PanZk.Zkvm.SemVmRegionsEmit.StaticAt.litCode : StaticAt → List Nat
@@ -3094,7 +3094,16 @@ private def codeShift : CodeM Expr := do
     let r ← codeU8
     let c ← codeBool
     return mkApp4 (mkConst ``ShiftOp.laneRot32) a b r c
-  else if tag == 9 then return mkApp (mkConst ``ShiftOp.sll16) (← codeU8)
+  else if tag == 9 then
+    let fin (n v : Nat) : Expr :=
+      mkApp3 (mkConst ``Fin.ofNat) (mkNatLit n) (mkApp (mkConst ``Nat.instNeZeroSucc) (mkNatLit (n - 1))) (mkNatLit v)
+    let r ← codeNext
+    let a ← codeNext
+    let k ← codeNext
+    let st ← codeNext
+    let l ← codeNext
+    return mkApp3 (mkConst ``ShiftOp.rsm) (fin 64 r) (fin 64 a)
+      (mkApp3 (mkConst ``Dsig.Compiler.SlabCircuit.MaskCode.mk) (fin 7 k) (fin 64 st) (fin 64 l))
   else throwError s!"sop_bvcgen (kernel): shift code {tag}"
 
 private def codeStaticAt : CodeM Expr := do

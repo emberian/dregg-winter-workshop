@@ -128,7 +128,7 @@ pub use streaming_vole::{
 };
 pub use wiring::{Wiring, WiringError, WiringPart, WiringProof, WordWiring, WordWiringProof};
 pub use word_ops::{
-    PackedWordTerm, RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, SimdWordAndCo,
+    MaskCode, PackedWordTerm, RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, SimdWordAndCo,
     SimdWordAndProof, UniformWordBlock, WordAndCo, WordAndProof, WordBlockRef, WordSystem,
     WordSystemComposer,
 };

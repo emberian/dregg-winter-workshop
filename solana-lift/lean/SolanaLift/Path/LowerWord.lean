@@ -1,4 +1,5 @@
 import PanZk.Zkvm.Word256Mul
+import Dsig.Compiler.SlabMask
 
 /-!
 # One-word gadgets for lowering sBPF expressions
@@ -10,16 +11,18 @@ no word and no row. A word is committed only for the result of a relation that i
 | gadget              | words | AND rows | multiplication rows | value                           |
 |---------------------|-------|----------|---------------------|---------------------------------|
 | `shiftW op l`       | 0 (1) | 0 (1)    | 0                   | `op` applied to `l`             |
-| `andL a b`          | 1     | 1        | 0                   | `a &&& b`                       |
+| `andL a b`          | 1 (0) | 1 (0)    | 0                   | `a &&& b`                       |
 | `orL a b`           | 1     | 1        | 0                   | `a ||| b`                       |
 | `addL a b cin`      | 1     | 1        | 0                   | `a + b + cin` and its carry out |
 | `mulL a b`          | 2     | 0        | 1                   | the low and high product words  |
-| `zextL t`           | 1     | 1        | 0                   | low 32 bits of `t`, zero-filled |
-| `sextL t`           | 1     | 1        | 0                   | low 32 bits of `t`, sign-filled |
+| `zextL t`           | 0 (1) | 0 (1)    | 0                   | low 32 bits of `t`, zero-filled |
+| `sextL t`           | 0 (1) | 0 (1)    | 0                   | low 32 bits of `t`, sign-filled |
 
-`shiftW` commits a word (the parenthesized cost) only when its operand has a term that is
-already shifted, since a shift op applies to a witness word and two shifts do not compose into
-one op. `sextL` costs that word when its operand is a bare-word form.
+An AND with a constant side, zero and sign extension, and a shift of a form whose terms are
+shifted are selections of bits: each term's operation followed by them is one operation
+(`Dsig.Compiler.SlabMask`: `SlabLin.andConst?`, `SlabLin.shift?`, `SlabShiftOp.sext32`) whenever
+the selection is a rotation or signed field masked by a periodic run, and then they cost nothing.
+Only otherwise is a word committed (the parenthesized cost).
 
 `NoPub` says a builder publishes nothing; every gadget here satisfies it, so a path circuit can
 allocate its public words first and know where they are.
@@ -102,24 +105,31 @@ theorem eval_shiftBy (w : Nat → BitVec 64) (op : SlabShiftOp) (hop : ShiftLine
 /-- `op` applied to the value of `l`: termwise when every term of `l` is a bare word, else on
 one committed word holding `l`. -/
 def shiftW (op : SlabShiftOp) (l : SlabLin) : SlabM SlabLin :=
-  if idTerms l then pure (shiftBy op l) else do
-    let i ← asWordW l
-    return SlabLin.shift i op
+  if idTerms l then pure (shiftBy op l) else
+    match l.shift? op with
+    | some l' => pure l'
+    | none => do
+      let i ← asWordW l
+      return SlabLin.shift i op
 
 theorem shiftW_sound (w : Nat → BitVec 64) (op : SlabShiftOp) (hop : ShiftLinear op)
     (l : SlabLin) : SlabSound w (shiftW op l) (fun r => r.eval w = op.eval (l.eval w)) := by
   unfold shiftW
   split
   · exact SlabSound.pure w _ (eval_shiftBy w op hop l (by assumption))
-  · apply (asWordW_sound w l).step; intro i hi
-    apply SlabSound.pure
-    rw [eval_shift, hi]
+  · split
+    · exact SlabSound.pure w _ (SlabLin.shift?_eval (by assumption) w)
+    · apply (asWordW_sound w l).step; intro i hi
+      apply SlabSound.pure
+      rw [eval_shift, hi]
 
 theorem shiftW_noPub (op : SlabShiftOp) (l : SlabLin) : NoPub (shiftW op l) := by
   unfold shiftW
   split
   · exact NoPub.pure _
-  · exact NoPub.bind (noPub_asWordW l) fun _ => NoPub.pure _
+  · split
+    · exact NoPub.pure _
+    · exact NoPub.bind (noPub_asWordW l) fun _ => NoPub.pure _
 
 theorem uint8_ofNat_toNat {r : Nat} (h : r < 256) : (UInt8.ofNat r).toNat = r := by
   rw [UInt8.toNat_ofNat']; exact Nat.mod_eq_of_lt h
@@ -142,23 +152,70 @@ theorem eval_sar' {s : Nat} (h : s < 64) (x : BitVec 64) :
 
 /-! ## AND and OR -/
 
-/-- A committed word holding `a &&& b`. -/
-def andL (a b : SlabLin) : SlabM SlabLin := do
-  let v ← allocPrivWord
-  emitRow ⟨a, b, v.lin⟩
-  return v.lin
+/-- `a &&& b` as a form when one side is a constant: the other side's terms masked
+(`SlabLin.andConst?`). -/
+def andConstForm? (a b : SlabLin) : Option SlabLin :=
+  if b.terms.isEmpty then a.andConst? b.constWord
+  else if a.terms.isEmpty then b.andConst? a.constWord
+  else none
+
+theorem eval_of_isEmpty {l : SlabLin} (h : l.terms.isEmpty = true) (w : Nat → BitVec 64) :
+    l.eval w = l.constWord := by
+  rcases l with ⟨c, ts⟩
+  cases ts with
+  | nil => rfl
+  | cons => cases h
+
+theorem andConstForm?_eval {a b l : SlabLin} (h : andConstForm? a b = some l) (w : Nat → BitVec 64) :
+    l.eval w = a.eval w &&& b.eval w := by
+  unfold andConstForm? at h
+  split at h
+  · rename_i hb
+    rw [SlabLin.andConst?_eval h w, eval_of_isEmpty (l := b) hb w]
+  · split at h
+    · rename_i ha
+      rw [SlabLin.andConst?_eval h w, eval_of_isEmpty (l := a) ha w, BitVec.and_comm]
+    · cases h
+
+theorem andConstForm?_terms {a b l : SlabLin} (h : andConstForm? a b = some l) :
+    ∀ t ∈ l.terms, ∃ t0 ∈ a.terms ++ b.terms, t0.1 = t.1 := by
+  unfold andConstForm? at h
+  split at h
+  · intro t ht
+    obtain ⟨t0, h0, he⟩ := SlabLin.andConst?_terms h t ht
+    exact ⟨t0, List.mem_append_left _ h0, he⟩
+  · split at h
+    · intro t ht
+      obtain ⟨t0, h0, he⟩ := SlabLin.andConst?_terms h t ht
+      exact ⟨t0, List.mem_append_right _ h0, he⟩
+    · cases h
+
+/-- `a &&& b`: with a constant side, the other side's terms masked and no word
+(`andConstForm?`); else a committed word. -/
+def andL (a b : SlabLin) : SlabM SlabLin :=
+  match andConstForm? a b with
+  | some l => pure l
+  | none => do
+    let v ← allocPrivWord
+    emitRow ⟨a, b, v.lin⟩
+    return v.lin
 
 theorem andL_sound (w : Nat → BitVec 64) (a b : SlabLin) :
     SlabSound w (andL a b) (fun r => r.eval w = a.eval w &&& b.eval w) := by
   unfold andL
-  apply (allocPrivWord_sound w).step; intro v _
-  apply (emitRow_sound w _).step; intro _ h
-  apply SlabSound.pure
-  simp only [SlabAndRow.Sat, WWord.eval_lin] at h ⊢
-  exact (BitVec.xor_eq_zero_iff.1 h).symm
+  split
+  · exact SlabSound.pure w _ (andConstForm?_eval (by assumption) w)
+  · apply (allocPrivWord_sound w).step; intro v _
+    apply (emitRow_sound w _).step; intro _ h
+    apply SlabSound.pure
+    simp only [SlabAndRow.Sat, WWord.eval_lin] at h ⊢
+    exact (BitVec.xor_eq_zero_iff.1 h).symm
 
-theorem andL_noPub (a b : SlabLin) : NoPub (andL a b) :=
-  NoPub.bind noPub_alloc fun _ => NoPub.bind (noPub_emitRow _) fun _ => NoPub.pure _
+theorem andL_noPub (a b : SlabLin) : NoPub (andL a b) := by
+  unfold andL
+  split
+  · exact NoPub.pure _
+  · exact NoPub.bind noPub_alloc fun _ => NoPub.bind (noPub_emitRow _) fun _ => NoPub.pure _
 
 /-- `a ||| b` as `a ⊕ b ⊕ (a &&& b)`: one committed word. -/
 def orL (a b : SlabLin) : SlabM SlabLin := do
@@ -310,7 +367,7 @@ theorem sext_eq (t : BitVec 64) : (t <<< 32).sshiftRight 32 = (t.setWidth 32).si
   · simp [h, hi, BitVec.msb, BitVec.getMsbD, show ¬ (32 + i < 64) by omega,
       show ¬ (64 ≤ i) by omega]
 
-/-- The low 32 bits of `t`, zero-extended: one AND row. -/
+/-- The low 32 bits of `t`, zero-extended: `t`'s terms masked (`andL` with a constant side). -/
 def zextL (t : SlabLin) : SlabM SlabLin := andL t (SlabLin.const 0xFFFFFFFF#64)
 
 theorem zextL_noPub (t : SlabLin) : NoPub (zextL t) := andL_noPub _ _
@@ -319,19 +376,29 @@ theorem zextL_sound (w : Nat → BitVec 64) (t : SlabLin) :
     SlabSound w (zextL t) (fun r => r.eval w = ((t.eval w).setWidth 32).setWidth 64) :=
   (andL_sound w _ _).weaken fun r h => by rw [h, eval_const, zext_eq]
 
-/-- The low 32 bits of `t`, sign-extended: `t` shifted to the top half, committed, shifted back
+/-- The low 32 bits of `t`, sign-extended: each term followed by `SlabShiftOp.sext32` as one
+operation when it is one; else `t` shifted to the top half, committed, shifted back
 arithmetically. -/
-def sextL (t : SlabLin) : SlabM SlabLin := do
-  let u ← shiftW (.sll 32) t
-  let i ← asWordW u
-  return SlabLin.shift i (.sar 32)
+def sextL (t : SlabLin) : SlabM SlabLin :=
+  match t.shift? .sext32 with
+  | some l => pure l
+  | none => do
+    let u ← shiftW (.sll 32) t
+    let i ← asWordW u
+    return SlabLin.shift i (.sar 32)
 
-theorem sextL_noPub (t : SlabLin) : NoPub (sextL t) :=
-  NoPub.bind (shiftW_noPub _ _) fun _ => NoPub.bind (noPub_asWordW _) fun _ => NoPub.pure _
+theorem sextL_noPub (t : SlabLin) : NoPub (sextL t) := by
+  unfold sextL
+  split
+  · exact NoPub.pure _
+  · exact NoPub.bind (shiftW_noPub _ _) fun _ => NoPub.bind (noPub_asWordW _) fun _ => NoPub.pure _
 
 theorem sextL_sound (w : Nat → BitVec 64) (t : SlabLin) :
     SlabSound w (sextL t) (fun r => r.eval w = ((t.eval w).setWidth 32).signExtend 64) := by
   unfold sextL
+  split
+  · rename_i l hl
+    exact SlabSound.pure w _ (by rw [SlabLin.shift?_eval hl w, SlabShiftOp.sext32_eval])
   apply (shiftW_sound w _ (sll_linear 32) t).step; intro u hu
   apply (asWordW_sound w u).step; intro i hi
   apply SlabSound.pure

@@ -76,6 +76,15 @@ theorem LinLt.shift {n i : Nat} (op : SlabShiftOp) (h : i < n) : LinLt n (SlabLi
   intro j hj; simp only [linWords, SlabLin.shift, List.map_cons, List.map_nil,
     List.mem_singleton] at hj; omega
 
+/-- A form whose terms read only words that `l`'s terms read is scoped as `l` is. -/
+theorem LinLt.of_terms {n : Nat} {l l' : SlabLin} (h : LinLt n l)
+    (ht : ∀ t ∈ l'.terms, ∃ t0 ∈ l.terms, t0.1 = t.1) : LinLt n l' := by
+  intro i hi
+  simp only [linWords, List.mem_map] at hi
+  obtain ⟨t, htm, rfl⟩ := hi
+  obtain ⟨t0, h0, he⟩ := ht t htm
+  exact he ▸ h t0.1 (List.mem_map.2 ⟨t0, h0, rfl⟩)
+
 theorem LinLt.word {n i : Nat} (h : i < n) : LinLt n (SlabLin.word i) := by
   intro j hj; simp only [linWords, SlabLin.word, List.map_cons, List.map_nil,
     List.mem_singleton] at hj; omega
@@ -335,8 +344,17 @@ theorem sub64_comp (a b : SlabLin) :
     fun n _ h => ⟨h.1, h.2.not, LinLt.const n _⟩).bind' fun _ => SlabComp.pure' _ fun _ _ h => h
 
 theorem andL_comp (a b : SlabLin) :
-    SlabComp (andL a b) (fun n _ => LinLt n a ∧ LinLt n b) (fun n _ r => LinLt n r) :=
-  SlabComp.alloc (fun v => [⟨a, b, SlabLin.word v⟩]) (fun v => SlabLin.word v) (fun _ => rfl)
+    SlabComp (andL a b) (fun n _ => LinLt n a ∧ LinLt n b) (fun n _ r => LinLt n r) := by
+  unfold andL
+  split
+  · rename_i l hl
+    exact SlabComp.pure' _ fun n _ h => LinLt.of_terms (l := ⟨0#64, a.terms ++ b.terms⟩)
+      (fun i hi => by
+        simp only [linWords, List.map_append, List.mem_append] at hi
+        rcases hi with hi | hi
+        · exact h.1 i hi
+        · exact h.2 i hi) (andConstForm?_terms hl)
+  exact SlabComp.alloc (fun v => [⟨a, b, SlabLin.word v⟩]) (fun v => SlabLin.word v) (fun _ => rfl)
     (fun w => a.eval w &&& b.eval w)
     (fun n _ h r hr => by
       rw [List.mem_singleton.1 hr]
@@ -599,8 +617,11 @@ theorem shiftW_comp (op : SlabShiftOp) (l : SlabLin) :
   unfold shiftW
   split
   · exact SlabComp.pure' _ fun _ _ h => h.shiftBy op
-  · exact SlabComp.bind' (asWordW_comp l) fun i =>
-      SlabComp.pure' _ fun _ _ h => LinLt.shift op h
+  · split
+    · rename_i l' hl'
+      exact SlabComp.pure' _ fun _ _ h => h.of_terms (SlabLin.shift?_terms hl')
+    · exact SlabComp.bind' (asWordW_comp l) fun i =>
+        SlabComp.pure' _ fun _ _ h => LinLt.shift op h
 
 theorem orL_comp (a b : SlabLin) :
     SlabComp (orL a b) (fun n _ => LinLt n a ∧ LinLt n b) (fun n _ r => LinLt n r) :=
@@ -903,6 +924,9 @@ theorem zextL_comp (t : SlabLin) :
 theorem sextL_comp (t : SlabLin) :
     SlabComp (sextL t) (fun n _ => LinLt n t) (fun n _ r => LinLt n r) := by
   unfold sextL
+  split
+  · rename_i l hl
+    exact SlabComp.pure' _ fun _ _ h => h.of_terms (SlabLin.shift?_terms hl)
   exact SlabComp.bind' (shiftW_comp _ t) fun u => SlabComp.bind' (asWordW_comp u) fun i =>
     SlabComp.pure' _ fun _ _ h => LinLt.shift _ h
 

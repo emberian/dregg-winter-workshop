@@ -122,7 +122,7 @@ use crate::layout::{Axis, Layout, LayoutError, SegId};
 use crate::self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, ShoutDigitBase};
 use crate::wiring::{Wiring, WiringError, WiringProof};
 use crate::word_ops::{
-    ShiftOp, UniformWordBlock, WordAndCo, WordAndProof, WordBlockRef, WordLin, WordOpsError, WordSystem,
+    MaskCode, ShiftOp, UniformWordBlock, WordAndCo, WordAndProof, WordBlockRef, WordLin, WordOpsError, WordSystem,
 };
 use crate::slab::{OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier};
 use crate::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
@@ -743,7 +743,14 @@ impl Reader<'_> {
                 (5, s) => ShiftOp::Rotr64(s),
                 (6, s) => ShiftOp::Sll32(s),
                 (7, s) => ShiftOp::Srl32(s),
-                (16, s) => ShiftOp::Sll16(s),
+                // `rsm`: `[0x80, rot, ash, k, start, lenm1]` (Lean `SlabShiftOp.bytes`).
+                (0x80, rot) => {
+                    let (ash, k, start, lenm1) = (self.u8()?, self.u8()?, self.u8()?, self.u8()?);
+                    if rot >= 64 || ash >= 64 || k >= 7 || start >= 64 || lenm1 >= 64 {
+                        return Err(SlabCircuitError::Malformed("rsm field out of range"));
+                    }
+                    ShiftOp::Rsm { rot, ash, mask: MaskCode { k, start, lenm1 } }
+                }
                 _ => return Err(SlabCircuitError::Malformed("unknown shift op")),
             };
             terms.push((idx, op));

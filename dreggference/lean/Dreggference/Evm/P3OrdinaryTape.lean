@@ -374,7 +374,7 @@ def mono (i w : Nat) : Form :=
     (.mul (.atom tMid (((i >>> 3) % 16) <<< 2 ||| (w >>> 3) % 4))
       (.mul (.atom tHiR (i >>> 7)) (.mul (.atom tHiHi (w >>> 10)) (.atom tHiLo ((w >>> 5) % 32)))))
 
-def shiftKey (op : SlabShiftOp) : Nat × Nat := (op.toPair.1.toNat, op.toPair.2.toNat)
+def shiftKey (op : SlabShiftOp) : Nat × Nat := (op.pack % 256, op.pack / 256)
 
 /-- The high (row, word) pairs and middle indices of each upper factor, and
 for each key of the matrix its low and upper outer products. -/

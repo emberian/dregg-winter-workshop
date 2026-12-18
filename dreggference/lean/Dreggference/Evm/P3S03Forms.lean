@@ -22,7 +22,7 @@ open Dsig.Compiler.SlabCircuit Dreggference.Evm.P3S03Graph
 open Dsig.Emit.MlDsa (keccakF)
 
 def side (gate tag : Nat) (buf : ByteArray) (l : SlabLin) : ByteArray :=
-  l.terms.foldl (fun acc t => ((pushU32LE acc t.1).push t.2.toPair.1).push t.2.toPair.2)
+  l.terms.foldl (fun acc t => t.2.bytes.foldl ByteArray.push (pushU32LE acc t.1))
     ((pushU64LE ((pushU32LE buf gate).push (UInt8.ofNat tag)) l.constWord).push
       (UInt8.ofNat l.terms.length))
 

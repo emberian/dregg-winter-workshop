@@ -74,7 +74,41 @@ const WPRG_VERSION: u32 = 1;
 const WPRG_HEADER_BYTES: usize = 20;
 const LEAN_WPRG_HEADER_BYTES: usize = 36;
 
-/// Bit-level shift or rotation applied to a 64-bit word (or parallel 32-bit half-words).
+/// A periodic cyclic run of ones (Lean `Dsig.Compiler.SlabCircuit.MaskCode`): in every block of
+/// `2^k` bits (`k <= 6`), the `lenm1 + 1` bits from bit `start` of the block on, wrapping within
+/// the block. `start` and `lenm1` are below 64.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MaskCode {
+    pub k: u8,
+    pub start: u8,
+    pub lenm1: u8,
+}
+
+impl MaskCode {
+    /// Bit `i < 64` of the mask (Lean `MaskCode.bit`).
+    #[inline]
+    pub const fn bit(self, i: usize) -> bool {
+        let p = 1usize << self.k;
+        (i + 64 - self.start as usize) % p <= self.lenm1 as usize
+    }
+
+    /// The mask as a word (Lean `MaskCode.bits`).
+    #[inline]
+    pub const fn bits(self) -> u64 {
+        let mut m = 0u64;
+        let mut i = 0;
+        while i < 64 {
+            if self.bit(i) {
+                m |= 1u64 << i;
+            }
+            i += 1;
+        }
+        m
+    }
+}
+
+/// Bit-level shift or rotation applied to a 64-bit word (or parallel 32-bit half-words), or a word
+/// rotated, shifted arithmetically and masked (`Rsm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ShiftOp {
     /// Identity (`x`).
@@ -96,12 +130,19 @@ pub enum ShiftOp {
     /// Extract one 32-bit lane (`src_hi`), rotate right by `rotr & 31`, optionally shift left by 1
     /// within the 32-bit lane (`sll1`), and place in destination 32-bit lane (`dst_hi`).
     LaneRot32 { src_hi: bool, dst_hi: bool, rotr: u8, sll1: bool },
-    /// Four parallel 16-bit logical left shifts (no bit crosses from one 16-bit lane into the
-    /// next): Lean `SlabShiftOp.sll16`, tag `16`.
-    Sll16(u8),
+    /// `((x rotr rot) >>a ash) & mask.bits()` with `rot, ash < 64`: Lean `SlabShiftOp.rsm`. Zero
+    /// and sign extension, an AND with a constant run, a field extract and the 16-bit lane shift
+    /// (`ShiftOp::sll16`) are each one `Rsm`.
+    Rsm { rot: u8, ash: u8, mask: MaskCode },
 }
 
 impl ShiftOp {
+    /// Four parallel 16-bit logical left shifts by `s < 16` (Lean `SlabShiftOp.sll16`).
+    pub const fn sll16(s: u8) -> Self {
+        assert!(s < 16);
+        ShiftOp::Rsm { rot: (64 - s) & 63, ash: 0, mask: MaskCode { k: 4, start: s, lenm1: 15 - s } }
+    }
+
     /// Pack this shift operation canonically into 4 bytes (`u32`).
     #[inline]
     pub const fn pack(self) -> u32 {
@@ -118,7 +159,13 @@ impl ShiftOp {
                 let flags = (src_hi as u32) | ((dst_hi as u32) << 1) | ((sll1 as u32) << 2);
                 8 | ((rotr as u32) << 8) | (flags << 16)
             }
-            ShiftOp::Sll16(s) => 16 | ((s as u32) << 8),
+            ShiftOp::Rsm { rot, ash, mask } => {
+                0x80 | (mask.k as u32)
+                    | ((rot as u32) << 8)
+                    | ((ash as u32) << 14)
+                    | ((mask.start as u32) << 20)
+                    | ((mask.lenm1 as u32) << 26)
+            }
         }
     }
 
@@ -144,7 +191,15 @@ impl ShiftOp {
                 rotr: arg,
                 sll1: (hi & 4) != 0,
             }),
-            16 if hi == 0 => Some(ShiftOp::Sll16(arg)),
+            0x80..=0x86 => Some(ShiftOp::Rsm {
+                rot: ((bits >> 8) & 63) as u8,
+                ash: ((bits >> 14) & 63) as u8,
+                mask: MaskCode {
+                    k: (tag - 0x80) as u8,
+                    start: ((bits >> 20) & 63) as u8,
+                    lenm1: ((bits >> 26) & 63) as u8,
+                },
+            }),
             _ => None,
         }
     }
@@ -166,7 +221,7 @@ impl ShiftOp {
             ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1 } => {
                 Some((8 | (src_hi as u8) | ((dst_hi as u8) << 1) | ((sll1 as u8) << 2), rotr))
             }
-            ShiftOp::Sll16(s) => Some((16, s)),
+            ShiftOp::Rsm { .. } => None,
         }
     }
 
@@ -189,7 +244,6 @@ impl ShiftOp {
                 rotr: arg,
                 sll1: tag & 4 != 0,
             }),
-            16 => Some(ShiftOp::Sll16(arg)),
             _ => None,
         }
     }
@@ -233,14 +287,8 @@ impl ShiftOp {
                 }
                 if dst_hi { (lane as u64) << 32 } else { lane as u64 }
             }
-            ShiftOp::Sll16(s) => {
-                if s >= 16 {
-                    return 0;
-                }
-                // Each lane shifted within the word, then the bits that crossed into the next
-                // lane cleared.
-                let keep = (0xFFFFu64 << s) & 0xFFFF;
-                (x << s) & (keep * 0x0001_0001_0001_0001)
+            ShiftOp::Rsm { rot, ash, mask } => {
+                (((x.rotate_right((rot & 63) as u32) as i64) >> (ash & 63)) as u64) & mask.bits()
             }
         }
     }
@@ -292,9 +340,8 @@ impl ShiftOp {
                 let src_lane_bit = (lane_bit + (rotr as usize & 31)) & 31;
                 Some(src_lane_bit + if src_hi { 32 } else { 0 })
             }
-            ShiftOp::Sll16(s) => {
-                let s = s as usize;
-                (dst_bit & 15 >= s).then(|| dst_bit - s)
+            ShiftOp::Rsm { rot, ash, mask } => {
+                mask.bit(dst_bit).then(|| ((dst_bit + ash as usize).min(63) + rot as usize) & 63)
             }
         }
     }
@@ -6111,6 +6158,49 @@ mod tests {
     use crate::zk::{ZkSlabProver, ZkSlabVerifier};
     use dsig_binfield::BinTarget;
     use dsig_field::sumcheck::verify_rounds;
+
+    /// Every `Rsm` the decoders accept: `apply` copies exactly the bits `src_bit` names, the
+    /// packed form roundtrips, `sll16` is the four-lane shift, and the zero and sign extensions
+    /// (Lean `MaskCode.low32`, `SlabShiftOp.sext32`) are what they say.
+    #[test]
+    fn rsm_apply_matches_src_bit_and_packs() {
+        let xs = [0x8123_4567_89AB_CDEFu64, 0x7FFF_0000_FFFF_0001, u64::MAX, 1, 0x8000_0000_0000_0000];
+        for k in 0..7u8 {
+            let p = 1u8 << k;
+            for (start, lenm1) in [(0, 0), (0, p - 1), (p - 1, 0), (p / 2, p / 2), (1 % p, p.saturating_sub(2))] {
+                let mask = MaskCode { k, start, lenm1 };
+                for (rot, ash) in [(0, 0), (1, 0), (63, 0), (32, 32), (7, 13), (0, 63)] {
+                    let op = ShiftOp::Rsm { rot, ash, mask };
+                    assert_eq!(ShiftOp::unpack(op.pack()), Some(op));
+                    assert_eq!(op.encode_lean_tag(), None);
+                    for &x in &xs {
+                        let y = op.apply(x);
+                        for d in 0..64 {
+                            let want = op.src_bit(d).map_or(false, |s| (x >> s) & 1 == 1);
+                            assert_eq!((y >> d) & 1 == 1, want, "{op:?} x={x:#x} bit {d}");
+                        }
+                    }
+                }
+            }
+        }
+        for s in 0..16u8 {
+            let keep = ((0xFFFFu64 << s) & 0xFFFF) * 0x0001_0001_0001_0001;
+            for &x in &xs {
+                assert_eq!(ShiftOp::sll16(s).apply(x), (x << s) & keep);
+            }
+        }
+        let zext = ShiftOp::Rsm { rot: 0, ash: 0, mask: MaskCode { k: 6, start: 0, lenm1: 31 } };
+        let sext = ShiftOp::Rsm { rot: 32, ash: 32, mask: MaskCode { k: 0, start: 0, lenm1: 0 } };
+        for &x in &xs {
+            assert_eq!(zext.apply(x), x & 0xFFFF_FFFF);
+            assert_eq!(sext.apply(x), x as u32 as i32 as i64 as u64);
+        }
+        // Lean `SlabShiftOp.pack (.rsm 61 0 ⟨6, 3, 28⟩)`: 128 + 6 + 256·61 + 2^20·3 + 2^26·28.
+        let op = ShiftOp::Rsm { rot: 61, ash: 0, mask: MaskCode { k: 6, start: 3, lenm1: 28 } };
+        assert_eq!(op.pack(), 128 + 6 + 256 * 61 + (1 << 20) * 3 + (1 << 26) * 28);
+        // Tags 0x87 and above, and `k = 7`, name no operation.
+        assert_eq!(ShiftOp::unpack(0x87), None);
+    }
 
     #[test]
     fn add32_pair_handles_carries_without_cross_lane_leak() {

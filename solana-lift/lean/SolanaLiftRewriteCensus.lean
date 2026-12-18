@@ -262,6 +262,11 @@ structure G where
   dead : Cost := {}
   /-- executed multiplications by a constant, by constant (live or not) -/
   mulConsts : Std.HashMap UInt64 Nat := {}
+  /-- executed AND/OR with a constant, narrow reloads and 32-bit zero extensions, by the mask a
+  linear-form term would carry (`x AND m`; `x OR c` is `(x AND NOT c) XOR c`) -/
+  maskConsts : Std.HashMap UInt64 Nat := {}
+  /-- executed 32-bit results extended (zero, sign) -/
+  exts : Nat × Nat := (0, 0)
   /-- per run: (tx, run) and the modelled cost, for the comparison with the lowered circuits -/
   perRun : Array (String × Cost) := #[]
   /-- per (program, segment start): instructions, pure (no memory, call or syscall), written registers -/
@@ -522,8 +527,11 @@ def loadVal (g : G) (rs : RS) (cx : Ctx2) (st : VmState) (va : UInt64) (w : Nat)
         let (rs, v) := rs.fresh (8 * w) { op := 4000 + w, a := .s id }
         let rs := { rs with vn := rs.vn.insert key (vId v) }
         let rs := { rs with cur := some (vId v) }
-        -- a narrower reload of one stored value is `mkCat`'s mask: one AND row and word now
-        let c : Cost := { rows := 1, words := 1 }
+        -- a narrower reload of one stored value is `mkCat`'s mask, priced with the lowering's
+        -- `andL` on one word (a masked term, no row, when the mask is a run)
+        let m : UInt64 := (1 <<< (8 * w).toUInt64) - 1
+        let c : Cost := slabCost (SolanaLift.Path.andL (SlabLin.word 0) (SlabLin.const (BitVec.ofNat 64 m.toNat)))
+        let g := { g with maskConsts := g.maskConsts.insert m (g.maskConsts.getD m 0 + 1) }
         let (g, rs) := charge g rs 9 c
         let (g, rs) := tagEv g rs 6 pc cx.ph c c
         let rs := { rs with cur := none }
@@ -1084,11 +1092,16 @@ def runOne (g0 : G) (tx0 : TxS) (d : RunDump.Run) : Except String (G × TxS) := 
             let (g2, c64) := cachedAlu g ver false imm op aC bC
             g := g2
             let ext := if op == .mov then cost else (cost - c64).pos
-            if ext.rows > 0 || ext.words > 0 then (g, rs) := tagEv g rs 5 pc cx.ph ext ext
+            if ext.rows > 0 || ext.words > 0 then
+              (g, rs) := tagEv g rs 5 pc cx.ph ext ext
+              g := { g with exts := if signExt then (g.exts.1, g.exts.2 + 1) else (g.exts.1 + 1, g.exts.2) }
           if (op == .and || op == .or) && oneConst.isSome then
             let (g2, c64) := cachedAlu g ver false imm op aC bC
             g := g2
             (g, rs) := tagEv g rs 6 pc cx.ph c64 c64
+            if let some c := oneConst then
+              let m := (if op == .and then c else ~~~c) &&& (if w32 then 0xFFFFFFFF else 0xFFFFFFFFFFFFFFFF)
+              g := { g with maskConsts := g.maskConsts.insert m (g.maskConsts.getD m 0 + 1) }
           let ident := match oneConst with
             | some c => ((op == .add || op == .sub || op == .or || op == .xor || op == .lsh ||
                 op == .rsh || op == .arsh) && c == 0) || ((op == .mul || op == .div) && c == 1) ||
@@ -1331,6 +1344,19 @@ def hist (a : Array Nat) : String :=
 def constStr (p : UInt64 × Nat) : String :=
   "0x" ++ String.mk (Nat.toDigits 16 p.1.toNat) ++ " x" ++ toString p.2 ++ " (bits " ++ toString (popc p.1) ++ ", naf " ++ toString (mulDigits 64 p.1).length ++ ")"
 
+/-- How a mask is described in fewest bits: `range` (one run of ones, `(low, width)`), `lanes p`
+(a run of ones repeated every `p` bits, `p` 8, 16 or 32), else `other`. -/
+def maskClass (m : UInt64) : String := Id.run do
+  let isRun (x : UInt64) : Bool :=
+    x != 0 && (let y := x >>> (x &&& (0 - x)).log2; y &&& (y + 1) == 0)
+  if m == 0 || isRun m then return "range"
+  for p in [8, 16, 32] do
+    let chunk := m &&& ((1 <<< p.toUInt64) - 1)
+    let mut rep : UInt64 := 0
+    for k in [0:64 / p] do rep := rep ||| (chunk <<< (k * p).toUInt64)
+    if rep == m && isRun chunk then return s!"lanes {p}"
+  return "other"
+
 /-- Numbers after `key` in `s`: "circuit: 8 words, 2 public, 14 AND rows, 0 multiplication rows". -/
 def numsAfter (s key : String) : List Nat :=
   match s.splitOn key with
@@ -1400,6 +1426,16 @@ def replayMain (dir : System.FilePath) (tsv : Option System.FilePath := none) : 
   for (c, n) in mc do byP := byP.modify (popc c) (· + n)
   IO.println s!"MUL BY CONSTANT by set bits: {hist byP}"
   IO.println s!"MUL BY CONSTANT top constants (value, executions, set bits, NAF weight): {(mc.extract 0 20).toList.map constStr}"
+  let mk := g.maskConsts.toArray.qsort (fun a b => a.2 > b.2)
+  let mut byClass : Std.HashMap String (Nat × Nat) := {}
+  for (m, n) in mk do
+    let k := maskClass m
+    let (d, e) := byClass.getD k (0, 0)
+    byClass := byClass.insert k (d + 1, e + n)
+  IO.println s!"MASKS (AND/OR with a constant, narrow reloads) by class: class: distinct masks, executions: {byClass.toList}"
+  IO.println s!"MASKS 32-bit extensions executed: zero {g.exts.1}, sign {g.exts.2}"
+  IO.println s!"MASKS top masks (value, executions, class): {(mk.extract 0 30).toList.map fun p => constStr p ++ " " ++ maskClass p.1}"
+  IO.println s!"MASKS other-class masks: {(mk.filter fun p => maskClass p.1 == "other").toList.map constStr}"
   if let some t := tsv then checkLifted g t
   return 0
 

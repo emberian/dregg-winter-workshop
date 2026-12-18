@@ -162,24 +162,7 @@ theorem shr32_xor (a b : BitVec 32) (n : Nat) : (a ^^^ b) >>> n = a >>> n ^^^ b 
   apply BitVec.eq_of_getLsbD_eq
   intro i hi
   simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_xor]
-theorem SlabShiftOp.eval_xor (op : SlabShiftOp) (a b : BitVec 64) :
-    op.eval (a ^^^ b) = op.eval a ^^^ op.eval b := by
-  cases op with
-  | id => rfl
-  | sll s => simp only [SlabShiftOp.eval]; split <;> simp [shl_xor]
-  | srl s => simp only [SlabShiftOp.eval]; split <;> simp [shr_xor]
-  | sar s => simp only [SlabShiftOp.eval]; exact sar_xor a b _
-  | rotr32 s => simp only [SlabShiftOp.eval]; rw [extract_xor, extract_xor, rotr32_xor, rotr32_xor, append_xor]
-  | rotr64 s => exact rotr_xor a b _
-  | sll32 s => simp only [SlabShiftOp.eval]; split <;> simp [extract_xor, shl32_xor, append_xor']
-  | srl32 s => simp only [SlabShiftOp.eval]; split <;> simp [extract_xor, shr32_xor, append_xor']
-  | sll16 s =>
-    by_cases hs : s.toNat < 16
-    · apply BitVec.eq_of_getLsbD_eq
-      intro i hi
-      simp only [BitVec.getLsbD_xor, SlabShiftOp.sll16_getLsbD s hs _ i hi]
-      cases decide (s.toNat ≤ i % 16) <;> simp
-    · simp only [SlabShiftOp.eval, show s.toNat ≥ 16 by omega, ↓reduceIte, BitVec.zero_xor]
+/- `SlabShiftOp.eval_xor` is proved for every operation in `SlabCircuit` (`getLsbD_eval`). -/
 
 theorem SlabShiftOp.eval_zero (op : SlabShiftOp) : op.eval 0#64 = 0#64 := by
   have h := SlabShiftOp.eval_xor op 0#64 0#64
