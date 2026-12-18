@@ -380,7 +380,7 @@ theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat}
     have hvals : pubIo = pub.words.map (·.val w) := hpub
     subst hvals
     obtain ⟨hrun, hconc⟩ := path_run_concl hw p.spec hcs pub.words pub.len_eq hP env hyp.defs
-      hyp.atoms hyp.reads hyp.cds hyp.mems
+      hyp.atoms hyp.reads hyp.cds hyp.mems hyp.reqs
     have hc : Reads env.ctx.code (codeTable code).getOp (codeTable code).jumpOk :=
       hcode ▸ codeTable_reads env.ctx.code
     have hcfg : (keyCfg feats code).Holds env.ctx := hcode ▸ keyCfg_holds hf
@@ -408,9 +408,13 @@ structure KeyRest (P : PathSpec) (pubIo : List (BitVec 64)) (env : Env) : Prop w
   reads : ∀ j, j < P.nl →
     (env.store (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j)
   cds : CdsHold P pubIo env
+  /-- The range requests' answers: Keccak-256 of the memory's range at the published offset and
+  length. Discharged outside the circuit: the frame's read/write table shows the range's words at
+  the request's time and a Keccak sponge hashes them (not yet a theorem of `SegMem`). -/
+  reqs : ReqsHold P pubIo env
 
 theorem KeyRest.hyp {P : PathSpec} {pubIo : List (BitVec 64)} {env : Env} (r : KeyRest P pubIo env)
-    (m : MemsHold P pubIo env) : KeyHyp P pubIo env := ⟨r.defs, r.atoms, r.reads, r.cds, m⟩
+    (m : MemsHold P pubIo env) : KeyHyp P pubIo env := ⟨r.defs, r.atoms, r.reads, r.cds, m, r.reqs⟩
 
 /-- **A segment template's staged checks.** If a witness satisfies the template's path circuit `segPath feats code start` with
 public words `pubIo`, the key was built from the plan `p`, and for every environment whose call runs
@@ -446,7 +450,7 @@ theorem segKey_staged {feats : List Feature} {code : ByteArray} {start : Nat}
     generalize ((lowerPath p.spec).run SlabSt.empty).1 = pub at hpub hP
     have hvals : pubIo = pub.words.map (·.val w) := hpub
     subst hvals
-    have hc := path_staged p.spec pub.words pub.len_eq hP env T hr.defs hr.atoms hr.reads hr.cds hm
+    have hc := path_staged p.spec pub.words pub.len_eq hP env T hr.defs hr.atoms hr.reads hr.cds hm hr.reqs
     refine ⟨fun j s e hj hs he => ?_, hc.bases⟩
     rw [← linsVal_chunk w pub.words]
     exact hc.outs j s e hj hs he

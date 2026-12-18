@@ -166,7 +166,7 @@ its definitions and its atoms load (`SymLoads`), and every record key. -/
 def keyLoads (P : PathSpec) (path : Tree) (pubIo : List (BitVec 64)) (env : Env) : List U256 :=
   path.loads env ++ Expr.loadsAll env (P.defs.map Prod.snd) ++ Expr.loadsAll env P.plan.base ++
     (List.range P.nl).map (fun j => (pubNat pubIo (P.nb + j)).toU256) ++
-    P.plan.mems.flatMap fun x => x.1.loads env
+    (P.plan.mems.flatMap fun x => x.1.loads env) ++ P.plan.reqs.flatMap fun x => x.1.loads env
 
 open Classical in
 /-- **The statement of a path template**: for a running frame at its first instruction, with
@@ -197,11 +197,13 @@ storage agrees with the published one at every key the statement loads. -/
 theorem KeyHyp.of_store {P : PathSpec} {path : Tree} {pubIo : List (BitVec 64)} {env : Env}
     {σ : U256 → U256} (hyp : KeyHyp P pubIo env) (hσ : StoreAt env σ (keyLoads P path pubIo env)) :
     KeyHyp P pubIo { env with store := σ } := by
-  have hdefs : StoreAt env σ (Expr.loadsAll env (P.defs.map Prod.snd)) := hσ.left.left.left.right
-  have hbase : StoreAt env σ (Expr.loadsAll env P.plan.base) := hσ.left.left.right
-  have hrec : StoreAt env σ ((List.range P.nl).map fun j => (pubNat pubIo (P.nb + j)).toU256) := hσ.left.right
-  have hmem : StoreAt env σ (P.plan.mems.flatMap fun x => x.1.loads env) := hσ.right
-  refine ⟨fun i e hm => ?_, fun j e hj => ?_, fun j hj => ?_, hyp.cds, fun j h be d hj ha => ?_⟩
+  have hdefs : StoreAt env σ (Expr.loadsAll env (P.defs.map Prod.snd)) := hσ.left.left.left.left.right
+  have hbase : StoreAt env σ (Expr.loadsAll env P.plan.base) := hσ.left.left.left.right
+  have hrec : StoreAt env σ ((List.range P.nl).map fun j => (pubNat pubIo (P.nb + j)).toU256) := hσ.left.left.right
+  have hmem : StoreAt env σ (P.plan.mems.flatMap fun x => x.1.loads env) := hσ.left.right
+  have hreq : StoreAt env σ (P.plan.reqs.flatMap fun x => x.1.loads env) := hσ.right
+  refine ⟨fun i e hm => ?_, fun j e hj => ?_, fun j hj => ?_, hyp.cds, fun j h be d hj ha => ?_,
+    fun j h x l hj => ?_⟩
   · rw [Expr.eval_store env σ e (fun k hk => hdefs k (List.mem_flatMap.mpr
       ⟨e, List.mem_map.mpr ⟨(i, e), hm, rfl⟩, hk⟩))]
     exact hyp.defs i e hm
@@ -218,6 +220,12 @@ theorem KeyHyp.of_store {P : PathSpec} {path : Tree} {pubIo : List (BitVec 64)} 
       unfold memWord memBytes; rw [hb]
     rw [e]
     exact hyp.mems j h be d hj ha
+  · have hb := Mem.byte_store env σ h (fun k hk => hreq k (List.mem_flatMap.mpr
+      ⟨(h, x, l), List.mem_of_getElem? hj, hk⟩))
+    have e : ∀ p n, memBytes { env with store := σ } h p n = memBytes env h p n := by
+      intro p n; unfold memBytes; rw [hb]
+    rw [e]
+    exact hyp.reqs j h x l hj
 
 /-- **An accepted key is a sound frame statement.** Who discharges `hacc`: the proof of the
 frame's path circuit, verified against `pathKey feats code sh`, which the receiver computes from
@@ -244,7 +252,7 @@ theorem keyStmt_sound {feats : List Feature} {code : ByteArray} {sh : Shape} {pu
     have hctxR : envR.ctx = cr.context := hctx
     have h1 := (hstmt envR (by rw [hctxR]; exact hcode) (by rw [hctxR]; exact hf)
       (KeyHyp.of_store hyp hσ)).2 cr.state hs hm (by show storeOf _ _ = _; rw [hctxR])
-    rw [Tree.run_store envP _ p.path _ hσ.left.left.left.left] at h1
+    rw [Tree.run_store envP _ p.path _ hσ.left.left.left.left.left] at h1
     have hrun : Frame.run cr = Frame.run ⟨0, envR.ctx, cr.state⟩ := by
       rw [hctxR]
       obtain ⟨pc, c, st⟩ := cr

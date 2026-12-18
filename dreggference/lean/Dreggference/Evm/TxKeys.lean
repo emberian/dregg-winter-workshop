@@ -63,7 +63,8 @@ def frameEnv (P : PathSpec) (cr : Frame.Running) (obs : Nat → U256) (rd : Nat 
   { base with obs := fun j => tbl.getD j (obs j) }
 
 /-- `KeyHyp` of a plan's spec, the words and an environment, decided: the definitions hold, the
-atoms are the words, the entry reads are the words. -/
+atoms are the words, the entry reads are the words, the memory records and the range requests'
+answers are the memory's. -/
 def keyHypB (P : PathSpec) (pubV : List (BitVec 64)) (env : Env) : Bool :=
   (P.defs.all fun (i, e) => env.obs i == e.eval env) &&
   ((List.range P.plan.base.length).all fun j =>
@@ -80,6 +81,12 @@ def keyHypB (P : PathSpec) (pubV : List (BitVec 64)) (env : Env) : Bool :=
   ((List.range P.nm).all fun j =>
     match P.plan.mems[j]? with
     | some (h, _, _) => (memWord env h (pubNat pubV (P.nmb + j))).toNat == pubNat pubV (P.nmb + P.nm + j)
+    | none => true) &&
+  ((List.range P.nr).all fun j =>
+    match P.plan.reqs[j]? with
+    | some (h, _, _) =>
+      (Bytes.keccak (memBytes env h (pubNat pubV (P.nrb + j)) (pubNat pubV (P.nrb + P.nr + j)))).toNat ==
+        pubNat pubV (P.nrb + 2 * P.nr + j)
     | none => true)
 
 /-- One frame as a path template. -/
