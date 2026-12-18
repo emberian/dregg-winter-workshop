@@ -25,15 +25,14 @@ pub enum MulRate {
 
 /// The product forms the kernel can measure, by name: the 32-invocation subgroup-bitsliced product
 /// (`include/binext_bitsliced.glsl`, every mode); one element per invocation with per-invocation
-/// LDS window tables (`include/binext_tab.glsl`, two table slots an invocation and one; modes
-/// [`MulRate::Chain`] and [`MulRate::Accumulate`]); and the workgroup's table of a shared factor
+/// LDS window tables (`include/binext_tab.glsl`; modes [`MulRate::Chain`] and
+/// [`MulRate::Accumulate`]); and the workgroup's table of a shared factor
 /// (`include/binext_ctab.glsl`, mode [`MulRate::Shared`]).
-pub const FORMS: [&str; 4] = ["bitsliced", "table", "table-one-slot", "shared-table"];
+pub const FORMS: [&str; 3] = ["bitsliced", "table", "shared-table"];
 
-const FORM_KERNELS: [(Kernel, &[MulRate]); 4] = [
+const FORM_KERNELS: [(Kernel, &[MulRate]); 3] = [
     (Kernel::BinextMulBitsliced, &[MulRate::Chain, MulRate::Accumulate, MulRate::Shared]),
     (Kernel::BinextMulTable, &[MulRate::Chain, MulRate::Accumulate]),
-    (Kernel::BinextMulTable1, &[MulRate::Chain, MulRate::Accumulate]),
     (Kernel::BinextMulShared, &[MulRate::Shared]),
 ];
 
