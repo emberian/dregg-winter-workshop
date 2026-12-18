@@ -2473,6 +2473,10 @@ fn verify_transparent_opened(
         return verify_transparent_rust(&plan, &statement, params, proof, direct);
     }
     let layout = &plan.layout;
+    // What `SlabVerifier::new_with_params` checks of the opening's parameters before binding them.
+    if !params.target.is_deployable() || params.canonical().ok().as_ref() != Some(&params) || params.bit_vars != layout.committed_vars() {
+        return Err(SlabCircuitError::Transparent(SlabError::Pcs(dsig_binfield::pcs::BinPcsError::Shape)));
+    }
     let commitment = &proof.opening.commitment;
     let mut runs = vec![plan.word_co.flat_run(layout, &proof.word_proof).map_err(SlabCircuitError::WordOps)?];
     for (co, x) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
