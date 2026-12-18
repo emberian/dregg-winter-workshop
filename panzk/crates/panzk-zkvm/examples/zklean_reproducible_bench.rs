@@ -591,14 +591,14 @@ fn run_regime2_futamura(skip_prove: bool, run_e80: bool) {
     for (label, profile, seed_base) in profiles {
         let ts0 = Instant::now();
         let sem_pf = fut_prog
-            .prove(&exec_ok, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [seed_base; 32]))
+            .prove(&exec_ok, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [seed_base; 32]))
             .expect("prove the lane-partition run");
         let sem_prove_ms = ts0.elapsed().as_secs_f64() * 1e3;
         assert!(matches!(sem_pf.opening, ZkSlabOpening::Uniform(_)));
         let sem_bytes = sem_pf.to_bytes();
         let tsv0 = Instant::now();
         fut_prog
-            .verify(&exec_ok.statement, &sem_pf, &SemHidingPolicy::new(profile))
+            .verify(&exec_ok.statement, &sem_pf, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain))
             .expect("verify the lane-partition run");
         let sem_ver_ms = tsv0.elapsed().as_secs_f64() * 1e3;
 

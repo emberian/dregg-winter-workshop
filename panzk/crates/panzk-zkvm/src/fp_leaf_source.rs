@@ -228,7 +228,7 @@ fn q22_registered_grammars() {
     for shard in [0usize, 3] {
         let exec = crate::gigacircuit_ram::q22_registered_leaf_execution(shard).unwrap();
         let proof = program
-            .prove(&exec, &crate::sem_vm::SemProveOptions::new(crate::sem_vm::SemHidingPolicy::new(profile), [0x42; 32]))
+            .prove(&exec, &crate::sem_vm::SemProveOptions::new(crate::sem_vm::SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain), [0x42; 32]))
             .unwrap();
         let grammar = program.registered_grammar(&exec.statement, &proof, profile).unwrap();
         std::fs::write(dir.join(format!("grammar{shard}.txt")), grammar).unwrap();

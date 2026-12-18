@@ -916,6 +916,7 @@ pub fn prove_zero_reveal_action_with_rng(
                 &witness,
                 &ctx,
                 profile,
+                dsig_binfield::Destination::Offchain,
                 rng,
             )?;
             ZeroRevealProof::UniformPlan {
@@ -969,7 +970,7 @@ pub fn verify_zero_reveal_action(
                 .map_err(|e| NamingError::ProofVerificationFailed(format!("MicroVoleith: {e:?}")))
         }
         ZeroRevealProof::UniformPlan { profile, proof } => {
-            verify_slab_circuit(circuit, &pub_io, &ctx, *profile, proof)
+            verify_slab_circuit(circuit, &pub_io, &ctx, *profile, dsig_binfield::Destination::Offchain, proof)
                 .map_err(|e| NamingError::ProofVerificationFailed(format!("UniformPlan: {e:?}")))
         }
     }

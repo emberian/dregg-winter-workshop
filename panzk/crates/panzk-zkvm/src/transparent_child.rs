@@ -388,13 +388,13 @@ pub struct TransparentChild<'a> {
 /// ([`crate::gigacircuit_ram::q22_registered_fixture`]) as a transparent child: the leaf book's
 /// execution proved at the default tier, [`BinTarget::Everyday80`]. A recursion child is
 /// verified inside a recursion node, so its opening takes the chain row of its size
-/// (`BinPcsParams::for_target`, at `pcs_plan::DEFAULT_DESTINATION`) and that tier's Merkle suite,
+/// (`BinPcsParams::for_destination` at `Destination::Chain`) and that tier's Merkle suite,
 /// TurboSHAKE256 at 32 bytes. Merged opening encoding, every seed fixed, so the proof is the same
 /// in every process.
 pub fn q22_leaf_child() -> Result<TransparentChild<'static>, DagPcdError> {
     let program = embedded_gigacircuit_shard_program()?;
     let exec = q22_registered_leaf_execution(0)?;
-    let policy = SemBinPcsPolicy::new(BinTarget::Everyday80);
+    let policy = SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Chain);
     let proof = program.prove(&exec, &SemProveOptions::new(policy, [0x71; 32]))?;
     Ok(TransparentChild { program, statement: exec.statement, policy, proof })
 }
@@ -410,7 +410,7 @@ impl TransparentChild<'_> {
     }
 
     fn pcs_params(&self, layout: &dsig_slab::Layout) -> Result<BinPcsParams, SemVmError> {
-        Ok(BinPcsParams::for_target(layout.committed_vars(), self.policy.target)
+        Ok(BinPcsParams::for_destination(layout.committed_vars(), self.policy.target, self.policy.dest)
             .map_err(|e| SemVmError::Opening(format!("params: {e:?}")))?
             .with_encoding(self.policy.encoding))
     }

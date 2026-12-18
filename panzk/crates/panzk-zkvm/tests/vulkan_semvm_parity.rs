@@ -44,18 +44,18 @@ fn sem_vm_zolean_zk_uniform_and_binpcs_gpu_matches_cpu_bit_for_bit() {
 
     // Warm up Vulkan pipelines once before timing.
     let _ = prog
-        .prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x01; 32]).on_vulkan(dev.clone()))
+        .prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128, dsig_binfield::Destination::Offchain), [0x01; 32]).on_vulkan(dev.clone()))
         .expect("warmup binpcs vulkan");
 
     // 1. `SemVmProgram::prove` under a `SemBinPcsPolicy` on the Vulkan device vs the CPU (`Qrom128`, `SPO2`):
     let t_cpu_b = Instant::now();
     let cpu_binpcs = prog
-        .prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Qrom128), [0x11; 32]))
+        .prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Qrom128, dsig_binfield::Destination::Offchain), [0x11; 32]))
         .expect("CPU BinPcs prove");
     let cpu_binpcs_ms = t_cpu_b.elapsed().as_secs_f64() * 1e3;
 
     let t_gpu_b = Instant::now();
-    let gpu_options = SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Qrom128), [0x11; 32]).on_vulkan(dev.clone());
+    let gpu_options = SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Qrom128, dsig_binfield::Destination::Offchain), [0x11; 32]).on_vulkan(dev.clone());
     let gpu_binpcs = prog.prove(&exec, &gpu_options).expect("GPU BinPcs prove");
     let stats_b = gpu_options.vulkan_stats().expect("Vulkan options");
     let gpu_binpcs_ms = t_gpu_b.elapsed().as_secs_f64() * 1e3;
@@ -67,7 +67,7 @@ fn sem_vm_zolean_zk_uniform_and_binpcs_gpu_matches_cpu_bit_for_bit() {
     assert!(stats_b.pointer_link_batch_sessions >= 1, "PointerLinkCo batches must execute on GPU");
     assert!(stats_b.pointer_link_row_sessions >= 1, "PointerLinkCo row sumchecks must execute on GPU");
     assert_eq!(gpu_binpcs.to_bytes(), cpu_binpcs.to_bytes(), "SemVm BinPcs proof bytes differ!");
-    prog.verify(&exec.statement, &gpu_binpcs, &SemBinPcsPolicy::new(BinTarget::Qrom128))
+    prog.verify(&exec.statement, &gpu_binpcs, &SemBinPcsPolicy::new(BinTarget::Qrom128, dsig_binfield::Destination::Offchain))
         .expect("CPU verifier accepts GPU proof");
     eprintln!(
         "[sem_vm zkLean BinPcs Qrom128] parity=EXACT | CPU={cpu_binpcs_ms:.2} ms | GPU={gpu_binpcs_ms:.2} ms (pcs_kern={:.2} ms, pow_kern={:.2} ms [{}], dense_kern={:.2} ms [{}], pl_row_kern={:.2} ms [{}], gf64_rank_kern={:.2} ms [{}]) | proof={} B",
@@ -90,11 +90,11 @@ fn sem_vm_zolean_zk_uniform_and_binpcs_gpu_matches_cpu_bit_for_bit() {
         ("Qrom148", BinZkProfile::Qrom148),
     ] {
         let t_cpu_z = Instant::now();
-        let cpu_zk = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x22; 32])).expect("CPU prove_zk");
+        let cpu_zk = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0x22; 32])).expect("CPU prove_zk");
         let cpu_zk_ms = t_cpu_z.elapsed().as_secs_f64() * 1e3;
 
         let t_gpu_z = Instant::now();
-        let gpu_options = SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x22; 32]).on_vulkan(dev.clone());
+        let gpu_options = SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0x22; 32]).on_vulkan(dev.clone());
         let gpu_zk = prog.prove(&exec, &gpu_options).expect("GPU hiding prove");
         let stats_z = gpu_options.vulkan_stats().expect("Vulkan options");
         let gpu_zk_ms = t_gpu_z.elapsed().as_secs_f64() * 1e3;
@@ -111,7 +111,7 @@ fn sem_vm_zolean_zk_uniform_and_binpcs_gpu_matches_cpu_bit_for_bit() {
             cpu_zk.to_bytes(),
             "SemVm ZK Uniform ({label}) proof bytes differ!"
         );
-        prog.verify(&exec.statement, &gpu_zk, &SemHidingPolicy::new(profile))
+        prog.verify(&exec.statement, &gpu_zk, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain))
             .expect("CPU verify_zk accepts GPU proof");
         eprintln!(
             "[sem_vm zkLean ZK Uniform ({label})] parity=EXACT | CPU={cpu_zk_ms:.2} ms | GPU={gpu_zk_ms:.2} ms (pcs_kern={:.2} ms, pow_kern={:.2} ms [{}], gf64_rank_kern={:.2} ms [{}], dense_kern={:.2} ms [{}], pl_row_kern={:.2} ms [{}]) | proof={} B",

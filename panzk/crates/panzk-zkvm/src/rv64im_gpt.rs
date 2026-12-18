@@ -1604,7 +1604,7 @@ pub fn commit_rv64_ram(
     caller_entropy: [u8; 32],
 ) -> Result<(UmemRoot, UmemUniformState), Rv64GptError> {
     let mut rng = XofRng::from_seed(os_fresh_seed(SEED_DOM_INIT_RAM, caller_entropy)?);
-    dsig_twist::commit_umem_uniform(RV64_TWIST_LOG_K, ram.to_vec(), profile, &mut rng)
+    dsig_twist::commit_umem_uniform(RV64_TWIST_LOG_K, ram.to_vec(), profile, dsig_binfield::Destination::Offchain, &mut rng)
         .map_err(|e| Rv64GptError::UmemChain(e.into()))
 }
 
@@ -1761,7 +1761,7 @@ pub fn prove_rv64_elf_gpt_mmap_zk(
     }
     let mut twist_rng = XofRng::from_seed(os_fresh_seed(SEED_DOM_TWIST, caller_entropy)?);
     let (_, post_state) = dsig_twist::commit_umem_uniform(
-        tp.log_k, twist_final, profile, &mut twist_rng,
+        tp.log_k, twist_final, profile, dsig_binfield::Destination::Offchain, &mut twist_rng,
     ).map_err(UmemChainError::from)?;
     let umem_chain = prove_umem_chain_from_states(
         &twist_layout,
@@ -1805,7 +1805,7 @@ pub fn prove_rv64_elf_gpt_mmap_zk(
         return Err(Rv64GptError::SettledRootMismatch);
     }
     let sem_seed = os_fresh_seed(SEED_DOM_SEMVM, caller_entropy)?;
-    let sem_proof = prog.prove(&sem_exec, &SemProveOptions::new(SemHidingPolicy::new(profile), sem_seed))?;
+    let sem_proof = prog.prove(&sem_exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), sem_seed))?;
 
     // 4. Prove hiding `.zolean` certificate exporting `⊢ CertifiedMmapProofObj(dLo)` over `mmap_bus_commit48`:
     let zenv = build_certified_mmap_zolean_env(&mmap_proof_words8)?;
@@ -1868,7 +1868,7 @@ pub fn verify_rv64_elf_gpt_mmap_zk(
         return Err(Rv64GptError::BusPortLinkMismatch("UmemTwistCo boundary roots mismatch"));
     }
 
-    verify_umem_chain(&twist_layout, "rv64_ram", &tp, &cert.umem_chain, profile)?;
+    verify_umem_chain(&twist_layout, "rv64_ram", &tp, &cert.umem_chain, profile, dsig_binfield::Destination::Offchain)?;
 
     // 2. Verify `settled_root` cryptographically pins `(pre_mem, post_mem, program_gpt_digest, ev_acc, final_a0, mmap_c48, portal_c48)`:
     let pre_mem = compress_rv64_umem_root(cert.pre_umem_root);
@@ -1887,7 +1887,7 @@ pub fn verify_rv64_elf_gpt_mmap_zk(
     }
 
     // 3. Verify Lean-emitted `rv64im_gpt_mmap.sembook` hiding `UniformPlan` proof:
-    prog.verify(&cert.sem_statement, &cert.sem_proof, &SemHidingPolicy::new(profile))?;
+    prog.verify(&cert.sem_statement, &cert.sem_proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain))?;
 
     // 4. Verify hiding `.zolean` proof-object certificate & exact 48-byte `DRGLINK/BUS/v1` match:
     if cert.zolean_mmap_cert.domain != ZoleanDomain::ZkLean
@@ -1935,7 +1935,7 @@ pub fn prove_static_lifted_bb_zk(
         return Err(Rv64GptError::CircuitTrapped(exec.statement.outcome));
     }
     let seed = os_fresh_seed(SEED_DOM_SEMVM, caller_entropy)?;
-    let proof = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), seed))?;
+    let proof = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), seed))?;
     Ok((exec.statement, proof))
 }
 
@@ -2197,7 +2197,7 @@ mod tests {
             .expect("static lifted basic block R_8 must prove in Standard128");
         let prove = start.elapsed();
         let start = std::time::Instant::now();
-        prog.verify(&stmt, &proof, &SemHidingPolicy::new(BinZkProfile::Standard128))
+        prog.verify(&stmt, &proof, &SemHidingPolicy::new(BinZkProfile::Standard128, dsig_binfield::Destination::Offchain))
             .expect("static lifted basic block R_8 must verify in Standard128");
 
         let verify = start.elapsed();

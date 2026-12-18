@@ -164,7 +164,7 @@ fn main() {
             let joint_proving = t.elapsed().as_micros();
             let t = Instant::now();
             let decoded = SlabBatchProof::from_wire_bytes(&wire).unwrap();
-            verify_slab_circuit_batch(&items[..n], profile, &decoded).unwrap();
+            verify_slab_circuit_batch(&items[..n], profile, dsig_binfield::Destination::Offchain, &decoded).unwrap();
             let joint_verifying = t.elapsed().as_micros();
             println!(
                 "{profile:?},{n},{separate},{openings},{},{},{proving},{verifying},{joint_proving},{joint_verifying}",

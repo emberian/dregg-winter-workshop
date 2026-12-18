@@ -80,9 +80,9 @@ fn alice(layout: &Layout, p: &TwistParams) -> Result<(UmemBoundary, Vec<u8>), Um
         .map(|i| if i < 32 { Op::Write(i, 0x1111_0000_0000_0000 | u64::from(i)) } else { Op::Read(i % 32) })
         .collect();
     let (trace, post) = TwistWitness::execute_ops(p, &Init::Image(data.clone()), &ops)?;
-    let (init_root, initial) = commit_umem_uniform(p.log_k, data, PROFILE, &mut rng)?;
-    let (final_root, cut) = commit_umem_uniform(p.log_k, post, PROFILE, &mut XofRng::from_seed(seed))?;
-    let turn = prove_umem_turn(layout, "ram", p, 0, &trace, &initial, &cut, PROFILE, &mut rng)?;
+    let (init_root, initial) = commit_umem_uniform(p.log_k, data, PROFILE, dsig_binfield::Destination::Offchain, &mut rng)?;
+    let (final_root, cut) = commit_umem_uniform(p.log_k, post, PROFILE, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed(seed))?;
+    let turn = prove_umem_turn(layout, "ram", p, 0, &trace, &initial, &cut, PROFILE, dsig_binfield::Destination::Offchain, &mut rng)?;
     let claims = boundary_claims(std::slice::from_ref(&turn), 0)?;
     let opening = open_umem_uniform(initial, &claims, &mut boundary_opening_transcript(0, init_root))?;
     let elapsed = start.elapsed();
@@ -109,7 +109,7 @@ fn restore(p: &TwistParams, pinned: UmemRoot, private: &[u8]) -> Result<UmemUnif
         return Err(UmemError::Shape);
     }
     let data = words.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
-    let (root, state) = commit_umem_uniform(p.log_k, data, PROFILE, &mut XofRng::from_seed(*seed))?;
+    let (root, state) = commit_umem_uniform(p.log_k, data, PROFILE, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed(*seed))?;
     if root != pinned {
         return Err(UmemError::BoundaryMismatch);
     }
@@ -129,7 +129,7 @@ fn bob(layout: &Layout, p: &TwistParams, pins: UmemBoundary, packet: &[u8]) -> R
     let replay = Instant::now();
     let cut = restore(p, pins.final_root, private)?;
     let replay = replay.elapsed();
-    verify_umem_turn(layout, "ram", p, 0, &first, PROFILE)?;
+    verify_umem_turn(layout, "ram", p, 0, &first, PROFILE, dsig_binfield::Destination::Offchain)?;
     let claims = boundary_claims(std::slice::from_ref(&first), 0)?;
     verify_umem_uniform(
         p.log_k,
@@ -137,6 +137,7 @@ fn bob(layout: &Layout, p: &TwistParams, pins: UmemBoundary, packet: &[u8]) -> R
         &claims,
         &initial,
         PROFILE,
+        dsig_binfield::Destination::Offchain,
         &mut boundary_opening_transcript(0, pins.init_root),
     )?;
     let mem = cut.memory();
@@ -164,8 +165,8 @@ fn bob(layout: &Layout, p: &TwistParams, pins: UmemBoundary, packet: &[u8]) -> R
         .collect();
     let (trace, post) = TwistWitness::execute_ops(p, &Init::Image(mem.data.clone()), &ops)?;
     assert_eq!(&trace.rv[..32], &mem.data);
-    let (end, last) = commit_umem_uniform(p.log_k, post, PROFILE, &mut rng)?;
-    let second = prove_umem_turn(layout, "ram", p, 1, &trace, &cut, &last, PROFILE, &mut rng)?;
+    let (end, last) = commit_umem_uniform(p.log_k, post, PROFILE, dsig_binfield::Destination::Offchain, &mut rng)?;
+    let second = prove_umem_turn(layout, "ram", p, 1, &trace, &cut, &last, PROFILE, dsig_binfield::Destination::Offchain, &mut rng)?;
     let turns = vec![first, second];
     let prove = start.elapsed();
     let start = Instant::now();
@@ -187,7 +188,7 @@ fn bob(layout: &Layout, p: &TwistParams, pins: UmemBoundary, packet: &[u8]) -> R
     let chain = decode_receipt(p, &receipt).ok_or(UmemChainError::Shape)?;
     assert_eq!(chain.roots, [pins.init_root, pins.final_root, end]);
     let start = Instant::now();
-    verify_umem_chain(layout, "ram", p, &chain, PROFILE)?;
+    verify_umem_chain(layout, "ram", p, &chain, PROFILE, dsig_binfield::Destination::Offchain)?;
     let verify = start.elapsed();
     let sizes: Vec<_> = chain.boundary_openings.iter().map(|o| o.to_bytes().len()).collect();
     eprintln!("Bob prove={prove:?} openings={openings:?} verify_chain={verify:?}");

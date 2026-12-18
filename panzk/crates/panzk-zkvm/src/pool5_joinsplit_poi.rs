@@ -738,7 +738,7 @@ pub fn prove_poi_uniform(
     let pub_io = stmt.public_words();
     let seed = fresh_zk_seed(POI_MV_CONTEXT, caller_entropy).map_err(|_| Pool5PoiError::OsEntropy)?;
     let mut rng = XofRng::from_seed(seed);
-    let proof = prove_slab_circuit(circ, &pub_io, &trace, POI_MV_CONTEXT, profile, &mut rng)?;
+    let proof = prove_slab_circuit(circ, &pub_io, &trace, POI_MV_CONTEXT, profile, dsig_binfield::Destination::Chain, &mut rng)?;
     Ok((stmt, proof))
 }
 
@@ -751,7 +751,7 @@ pub fn verify_poi_uniform(
 ) -> Result<(), Pool5PoiError> {
     let circ = loaded_poi_circuit(depth)?;
     let pub_io = stmt.public_words();
-    verify_slab_circuit(circ, &pub_io, POI_MV_CONTEXT, profile, proof)?;
+    verify_slab_circuit(circ, &pub_io, POI_MV_CONTEXT, profile, dsig_binfield::Destination::Chain, proof)?;
     Ok(())
 }
 

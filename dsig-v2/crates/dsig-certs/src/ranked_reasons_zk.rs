@@ -705,7 +705,7 @@ pub fn prove_gl_slab_with_witness(
     let pub_io = gl_pub_io(model);
     let stmt = GlStatement { program_pin: prog.program_pin(), model: model.to_vec() };
     let mut rng = XofRng::from_seed(seed);
-    let proof = prove_slab_circuit(circuit, &pub_io, &witness, &gl_context(&stmt), profile, &mut rng)
+    let proof = prove_slab_circuit(circuit, &pub_io, &witness, &gl_context(&stmt), profile, dsig_binfield::Destination::Offchain, &mut rng)
         .map_err(map_prove_err)?;
     Ok((stmt, proof))
 }
@@ -725,7 +725,7 @@ pub fn verify_gl_slab_equilibrium(
     if stmt.model.len() != prog.num_atoms {
         return Err(ReasonsZkError::Rejected { coprocessor: "statement", reason: "model length mismatch".into() });
     }
-    verify_slab_circuit(circuit, &gl_pub_io(&stmt.model), &gl_context(stmt), profile, proof)
+    verify_slab_circuit(circuit, &gl_pub_io(&stmt.model), &gl_context(stmt), profile, dsig_binfield::Destination::Offchain, proof)
         .map_err(ReasonsZkError::Circuit)
 }
 
@@ -817,7 +817,7 @@ pub fn prove_wfs_slab_with_witness(
     let pub_io = wfs_pub_io(statuses);
     let stmt = WfsStatement { program_pin: prog.program_pin(), statuses: statuses.to_vec() };
     let mut rng = XofRng::from_seed(seed);
-    let proof = prove_slab_circuit(circuit, &pub_io, &witness, &wfs_context(&stmt), profile, &mut rng)
+    let proof = prove_slab_circuit(circuit, &pub_io, &witness, &wfs_context(&stmt), profile, dsig_binfield::Destination::Offchain, &mut rng)
         .map_err(map_prove_err)?;
     Ok((stmt, proof))
 }
@@ -837,7 +837,7 @@ pub fn verify_wfs_slab(
     if stmt.statuses.len() != prog.num_atoms {
         return Err(ReasonsZkError::Rejected { coprocessor: "statement", reason: "statuses length mismatch".into() });
     }
-    verify_slab_circuit(circuit, &wfs_pub_io(&stmt.statuses), &wfs_context(stmt), profile, proof)
+    verify_slab_circuit(circuit, &wfs_pub_io(&stmt.statuses), &wfs_context(stmt), profile, dsig_binfield::Destination::Offchain, proof)
         .map_err(ReasonsZkError::Circuit)
 }
 

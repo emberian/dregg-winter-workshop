@@ -766,9 +766,9 @@ fn umem_uniform_two_turn_chain_verifies_and_rejects_one_bit_handoff_tamper() {
     let (w1_data, mem1) = TwistWitness::execute(&params, &Init::Image(mem0.clone()), &random_cycles(&params, 501)).unwrap();
     let (w2_data, mem2) = TwistWitness::execute(&params, &Init::Image(mem1.clone()), &random_cycles(&params, 502)).unwrap();
 
-    let (r0, st0) = commit_umem_uniform(params.log_k, mem0.clone(), BinZkProfile::Everyday80, &mut rng).unwrap();
-    let (r1, st1) = commit_umem_uniform(params.log_k, mem1.clone(), BinZkProfile::Everyday80, &mut rng).unwrap();
-    let (r2, st2) = commit_umem_uniform(params.log_k, mem2.clone(), BinZkProfile::Everyday80, &mut rng).unwrap();
+    let (r0, st0) = commit_umem_uniform(params.log_k, mem0.clone(), BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
+    let (r1, st1) = commit_umem_uniform(params.log_k, mem1.clone(), BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
+    let (r2, st2) = commit_umem_uniform(params.log_k, mem2.clone(), BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
 
     let b1 = UmemBoundary { init_root: r0, final_root: r1 };
     let b2 = UmemBoundary { init_root: r1, final_root: r2 };
@@ -829,19 +829,19 @@ fn umem_uniform_two_turn_chain_verifies_and_rejects_one_bit_handoff_tamper() {
     let op1 = open_umem_uniform(st1, &c1_claims, &mut BinTranscript::new(b"open-1")).unwrap();
     let op2 = open_umem_uniform(st2, &c2_claims, &mut BinTranscript::new(b"open-2")).unwrap();
 
-    verify_umem_uniform(params.log_k, r0, &c0_claims, &op0, BinZkProfile::Everyday80, &mut BinTranscript::new(b"open-0")).unwrap();
-    verify_umem_uniform(params.log_k, r1, &c1_claims, &op1, BinZkProfile::Everyday80, &mut BinTranscript::new(b"open-1")).unwrap();
-    verify_umem_uniform(params.log_k, r2, &c2_claims, &op2, BinZkProfile::Everyday80, &mut BinTranscript::new(b"open-2")).unwrap();
+    verify_umem_uniform(params.log_k, r0, &c0_claims, &op0, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut BinTranscript::new(b"open-0")).unwrap();
+    verify_umem_uniform(params.log_k, r1, &c1_claims, &op1, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut BinTranscript::new(b"open-1")).unwrap();
+    verify_umem_uniform(params.log_k, r2, &c2_claims, &op2, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut BinTranscript::new(b"open-2")).unwrap();
 
     // Negative refuter: tamper 1 bit of `mem1` before Turn 2 resume -> Turn 2's init claim fails to open under `r1`!
     let mut mem1_tampered = mem1;
     mem1_tampered[7] ^= 1;
     let (r1_tampered, st1_tampered) =
-        commit_umem_uniform(params.log_k, mem1_tampered.clone(), BinZkProfile::Everyday80, &mut rng).unwrap();
+        commit_umem_uniform(params.log_k, mem1_tampered.clone(), BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
     assert_ne!(r1_tampered, r1);
     let (w2_bad_data, mem2_bad) =
         TwistWitness::execute(&params, &Init::Image(mem1_tampered.clone()), &random_cycles(&params, 502)).unwrap();
-    let (r2_bad, st2_bad) = commit_umem_uniform(params.log_k, mem2_bad, BinZkProfile::Everyday80, &mut rng).unwrap();
+    let (r2_bad, st2_bad) = commit_umem_uniform(params.log_k, mem2_bad, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
     let bw2_bad = ZkBoundaryWitness {
         init_data: st1_tampered.memory().data.clone(),
         init_blind: st1_tampered.memory().blind.clone(),
@@ -862,7 +862,7 @@ fn umem_uniform_two_turn_chain_verifies_and_rejects_one_bit_handoff_tamper() {
     // Claim derived from tampered `mem1_tampered` cannot open against Turn 1's honest `r1` commitment.
     let bad_c1_claims = vec![bc1.final_mem, bc2_bad.init.unwrap()];
     assert!(
-        verify_umem_uniform(params.log_k, r1, &bad_c1_claims, &op1, BinZkProfile::Everyday80, &mut BinTranscript::new(b"open-1"))
+        verify_umem_uniform(params.log_k, r1, &bad_c1_claims, &op1, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut BinTranscript::new(b"open-1"))
             .is_err()
     );
 }

@@ -230,7 +230,7 @@ mod chain_tests {
         let exec = leaf
             .execute(0, 0, 0, 1 << 20, [0; 4], state(n - 1).to_vec())
             .unwrap();
-        let proof = leaf.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), [n as u8; 32])).unwrap();
+        let proof = leaf.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain), [n as u8; 32])).unwrap();
         let mut children = vec![];
         if let Some(p) = &prev {
             children.push(Child::Recursive {

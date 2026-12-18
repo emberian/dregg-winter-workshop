@@ -207,7 +207,7 @@ fn four_chained_calls_with_a_tool_call_fold_into_one_receipt_a_fresh_verifier_ch
     assert_ne!(wider.envelope, envelope_v.envelope);
     let wider_statement = wider.statement(&prog, RUN_ID, &roots, &blocks, &reveals).unwrap();
     assert!(prog.verify(&wider_statement, &proof, &wider.policy(PROFILE)).is_err());
-    assert!(prog.verify(&statement, &proof, &SemHidingPolicy::new(PROFILE)).is_err());
+    assert!(prog.verify(&statement, &proof, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).is_err());
     let mut reordered = links(&verified);
     reordered.swap(1, 2);
     assert!(check_chain(RUN_ID, &reordered).is_err());
@@ -261,10 +261,10 @@ fn four_chained_calls_with_a_tool_call_fold_into_one_receipt_a_fresh_verifier_ch
     prog.verify(&agent.statement(&prog, RUN_ID, &roots, &blocks, &reveals).unwrap(), &proof_agent, &agent.policy(PROFILE)).unwrap();
     let verify_agent = t.elapsed();
     let t = Instant::now();
-    let proof_plain = prog.prove(&execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x74; 32])).unwrap();
+    let proof_plain = prog.prove(&execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain), [0x74; 32])).unwrap();
     let prove_plain = t.elapsed();
     let t = Instant::now();
-    prog.verify(&execution.statement, &proof_plain, &SemHidingPolicy::new(PROFILE)).unwrap();
+    prog.verify(&execution.statement, &proof_plain, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).unwrap();
     let verify_plain = t.elapsed();
     println!(
         "agent turn: lanes per region (log2) {:?}, arena 2^{}, sponge table 2^{}; receipt {} B, prove {prove_agent:?}, verify {verify_agent:?}",

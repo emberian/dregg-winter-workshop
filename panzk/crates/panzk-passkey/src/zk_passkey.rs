@@ -803,6 +803,7 @@ impl ZkPasskeySystem {
                         &shapes,
                         &stmt_bytes,
                         profile.bin_profile(),
+                        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
                         &mut bin_rng,
                         &mut tr,
                     )
@@ -897,6 +898,7 @@ impl ZkPasskeySystem {
             &proof.bin_opening,
             &stmt_bytes,
             profile.bin_profile(),
+            &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
             &mut tr,
         )
         .map_err(|e| PasskeyError::Rejected { coprocessor: "bin-spine", reason: format!("{e:?}") })?;

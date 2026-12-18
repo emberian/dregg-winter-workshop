@@ -60,7 +60,7 @@ fn items(words: &[[u64; 18]; 2]) -> Result<[SlabBatchItem<'_>; 2], String> {
 
 fn verify(words: &[[u64; 18]; 2], bytes: &[u8]) -> Result<(), String> {
     let proof = SlabBatchProof::from_wire_bytes(bytes).map_err(|e| format!("Invalid SLB1: {e:?}"))?;
-    verify_slab_circuit_batch(&items(words)?, PROFILE, &proof)
+    verify_slab_circuit_batch(&items(words)?, PROFILE, dsig_binfield::Destination::Offchain, &proof)
         .map_err(|e| format!("Pair verification failed: {e:?}"))
 }
 
@@ -105,7 +105,7 @@ pub unsafe extern "C" fn dw_prove_poi_pair(ptr: *const u8, len: usize) -> i32 {
         }
         let words = policy.words([link0, link1])?;
         let mut rng = XofRng::bound(*seed0, CONTEXT, &[seed1.as_slice()], &[]);
-        let proof = prove_slab_circuit_batch(&items(&words)?, &[&trace0, &trace1], PROFILE, &mut rng)
+        let proof = prove_slab_circuit_batch(&items(&words)?, &[&trace0, &trace1], PROFILE, dsig_binfield::Destination::Offchain, &mut rng)
             .map_err(|e| format!("Pair proof failed: {e:?}"))?;
         let wire = proof.to_wire_bytes();
         verify(&words, &wire)?;

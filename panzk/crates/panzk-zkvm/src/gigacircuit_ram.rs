@@ -461,7 +461,7 @@ impl GigacircuitSparseRamSharder {
         )?;
         let run = Self::leaf_shard_run(spec, profile, twist_seed, export_salt)?;
         let sem_seed = derive_node_seed(b"panzk-zkvm/gigacircuit/leaf-semvm/v1", spec.shard_index as u64, caller_entropy)?;
-        let sem_zk_proof = embedded_gigacircuit_shard_program()?.prove(&run.exec, &SemProveOptions::new(SemHidingPolicy::new(profile), sem_seed))?;
+        let sem_zk_proof = embedded_gigacircuit_shard_program()?.prove(&run.exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), sem_seed))?;
 
         let wit = GigacircuitNodeWitness {
             start_idx: spec.shard_index,
@@ -582,6 +582,7 @@ impl GigacircuitSparseRamSharder {
             &[twist_wit],
             vec![final_mem],
             profile,
+            dsig_binfield::Destination::Offchain,
             &mut twist_rng,
         )
         .map_err(|e| DagPcdError::SemVm(SemVmError::Prove(format!("UmemTwistCo prove: {e:?}"))))?;
@@ -799,7 +800,7 @@ impl GigacircuitSparseRamSharder {
         }
         debug_assert_eq!(exec.statement.settled_root, settled_root);
         let sem_seed = derive_node_seed(b"panzk-zkvm/gigacircuit/merge-semvm/v1", node_tag, caller_entropy)?;
-        let sem_zk_proof = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), sem_seed))?;
+        let sem_zk_proof = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), sem_seed))?;
 
         let out_wit = GigacircuitNodeWitness {
             start_idx: left.start_idx,
@@ -939,7 +940,7 @@ impl GigacircuitSparseRamSharder {
             let seg_refs: Vec<(&str, usize)> = segs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
             let layout = Layout::new(&seg_refs)
                 .map_err(|e| DagPcdError::SemVm(SemVmError::Layout(format!("{e:?}"))))?;
-            verify_umem_chain(&layout, "ram", &tp, &leaf.umem_chain, profile)
+            verify_umem_chain(&layout, "ram", &tp, &leaf.umem_chain, profile, dsig_binfield::Destination::Offchain)
                 .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("UmemTwistCo verify: {e:?}"))))?;
             if leaf.umem_chain.roots.len() != 2
                 || leaf.umem_chain.roots[0] != leaf.pre_umem_root
@@ -954,7 +955,7 @@ impl GigacircuitSparseRamSharder {
             if st.outcome != SemOutcome::Ok || st.entry_region != 0 || st.arg0 != 0 || st.arg1 != 0 || st.settled_root != want_settled {
                 return Err(DagPcdError::StatementMismatch("leaf shard statement pins or settled_root mismatch"));
             }
-            shard_prog.verify(st, &leaf.sem_zk_proof, &SemHidingPolicy::new(profile))?;
+            shard_prog.verify(st, &leaf.sem_zk_proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain))?;
             cur_frontier.push((i, i + 1, leaf.export_bus_port.clone()));
         }
 
@@ -991,7 +992,7 @@ impl GigacircuitSparseRamSharder {
                     if st.outcome != SemOutcome::Ok || st.entry_region != 0 || st.arg0 != 0 || st.arg1 != 0 || st.settled_root != want_settled {
                         return Err(DagPcdError::StatementMismatch("merge node settled_root mismatch"));
                     }
-                    merge_prog.verify(st, &mpf.sem_zk_proof, &SemHidingPolicy::new(profile))?;
+                    merge_prog.verify(st, &mpf.sem_zk_proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain))?;
                     next_frontier.push((mpf.start_idx, mpf.end_idx, mpf.export_bus_port.clone()));
                 } else {
                     next_frontier.push(pair[0].clone());

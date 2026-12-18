@@ -56,11 +56,11 @@ fn uniswap_v3_swap_proves_and_verifies() {
 
     let t = Instant::now();
     let proof = prove_slab_circuit(&circuit, &pub_io, &witness, b"evm-uniswap-v3-swap",
-        BinZkProfile::Everyday80, &mut XofRng::from_seed([0x5b; 32]))
+        BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([0x5b; 32]))
     .expect("prove");
     let prove_time = t.elapsed();
     let t = Instant::now();
-    verify_slab_circuit(&circuit, &pub_io, b"evm-uniswap-v3-swap", BinZkProfile::Everyday80, &proof)
+    verify_slab_circuit(&circuit, &pub_io, b"evm-uniswap-v3-swap", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof)
         .expect("verify");
     let verify_time = t.elapsed();
 
@@ -69,6 +69,7 @@ fn uniswap_v3_swap_proves_and_verifies() {
         let mut other = pub_io.clone();
         other[i] ^= 1;
         assert!(verify_slab_circuit(&circuit, &other, b"evm-uniswap-v3-swap", BinZkProfile::Everyday80,
+            dsig_binfield::Destination::Offchain,
             &proof).is_err());
     }
 

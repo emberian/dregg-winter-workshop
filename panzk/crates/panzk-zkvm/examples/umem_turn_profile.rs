@@ -64,11 +64,11 @@ impl Stats {
         }
         let start = Instant::now();
         let chain = prove_umem_chain(
-            &layout, "ram", &p, initial, &witnesses, snapshots, PROFILE, rng,
+            &layout, "ram", &p, initial, &witnesses, snapshots, PROFILE, dsig_binfield::Destination::Offchain, rng,
         )?;
         self.prove += start.elapsed();
         let start = Instant::now();
-        verify_umem_chain(&layout, "ram", &p, &chain, PROFILE)?;
+        verify_umem_chain(&layout, "ram", &p, &chain, PROFILE, dsig_binfield::Destination::Offchain)?;
         self.verify += start.elapsed();
         assert_eq!(chain.turns.len(), trace.len() / fuse);
         assert_eq!(chain.boundary_openings.len(), chain.turns.len() + 1);

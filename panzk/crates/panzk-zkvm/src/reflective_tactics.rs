@@ -391,7 +391,7 @@ impl PreparedReflectiveRun {
                 exec.statement.outcome
             )));
         }
-        let pf = reflective_tactics_program().prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), caller_entropy))?;
+        let pf = reflective_tactics_program().prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), caller_entropy))?;
         Ok((exec, pf))
     }
 
@@ -411,7 +411,7 @@ impl PreparedReflectiveRun {
             )));
         }
         let pf = reflective_tactics_program()
-            .prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), seed))?;
+            .prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), seed))?;
         Ok((exec, pf))
     }
 }
@@ -432,7 +432,7 @@ pub fn verify_reflective_zk(
             "expected the uniform hiding opening".into(),
         ));
     }
-    reflective_tactics_program().verify(stmt, proof, &SemHidingPolicy::new(profile))
+    reflective_tactics_program().verify(stmt, proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain))
 }
 
 // ============================================================================

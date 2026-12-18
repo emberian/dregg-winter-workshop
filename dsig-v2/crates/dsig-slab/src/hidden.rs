@@ -256,7 +256,7 @@ impl HiddenShape {
         self.sends + 3 * self.products
     }
 
-    /// The shape to give [`crate::zk::ZkSlabProver::commit`] and the verifier for this
+    /// The shape to give [`crate::zk::ZkSlabProver::commit_uniform`] and the verifier for this
     /// coprocessor: one block of `slots` uniform bank slots.
     pub fn mask_shape(&self) -> Vec<Vec<usize>> {
         vec![vec![self.slots().max(1) - 1]]
@@ -1315,7 +1315,7 @@ pub(crate) mod harness {
             let mut res = None;
             for _ in 0..MAX_GP_RETRIES {
                 let mut t = BinTranscript::new(b"hidden-run");
-                let mut sp = ZkSlabProver::commit_uniform(layout.clone(), table, &shapes, b"stmt", profile, &mut rng, &mut t)
+                let mut sp = ZkSlabProver::commit_uniform(layout.clone(), table, &shapes, b"stmt", profile, &crate::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut rng, &mut t)
                     .map_err(|e| format!("prove: {e:?}"))?;
                 DROP_CHECK.set(variant.prover_drops);
                 KEEP_FALSE.set(variant.keeps_false);
@@ -1336,7 +1336,7 @@ pub(crate) mod harness {
         };
         change(&mut proof);
         let mut t = BinTranscript::new(b"hidden-run");
-        let mut sv = ZkSlabVerifier::new_for_opening(layout.clone(), &shapes, &opening, b"stmt", profile, &mut t)
+        let mut sv = ZkSlabVerifier::new_for_opening(layout.clone(), &shapes, &opening, b"stmt", profile, &crate::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut t)
             .map_err(|e| format!("run: {e:?}"))?;
         DROP_CHECK.set(variant.verifier_drops);
         let ran = sv.run_hidden(co, &proof, &mut t);

@@ -2,7 +2,7 @@
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams};
 use dsig_binfield::poly::{eq_eval, eq_table, mle_eval};
-use dsig_binfield::{BinExt, BinTarget, BinTranscript};
+use dsig_binfield::{BinExt, BinTarget, BinTranscript, Destination};
 use dsig_field::keccak::RC;
 
 use crate::layer::{GkrAlgebra, Shape, mix_iota, verify_layer_deferred, verify_layer_with};
@@ -681,6 +681,7 @@ pub fn verify_committed(
         variant,
         num_instances,
         BinTarget::Qrom128,
+        dsig_binfield::Destination::Offchain,
         expected_commitment,
         proof,
         transcript,
@@ -694,11 +695,12 @@ pub fn verify_committed_with_target(
     variant: Variant,
     num_instances: usize,
     target: BinTarget,
+    dest: Destination,
     expected_commitment: &BinCommitment,
     proof: &BatchCommitProof,
     transcript: &mut BinTranscript,
 ) -> Result<(), GkrError> {
-    verify_committed_with(variant, num_instances, target, expected_commitment, proof, transcript, |_| Ok(Vec::new()))
+    verify_committed_with(variant, num_instances, target, dest, expected_commitment, proof, transcript, |_| Ok(Vec::new()))
 }
 
 /// Verifier of [`crate::prove_committed_with`]: after the GKR, `extra(transcript)` replays the
@@ -709,6 +711,7 @@ pub fn verify_committed_with<E: From<GkrError>>(
     variant: Variant,
     num_instances: usize,
     target: BinTarget,
+    dest: Destination,
     expected_commitment: &BinCommitment,
     proof: &BatchCommitProof,
     transcript: &mut BinTranscript,
@@ -725,7 +728,7 @@ pub fn verify_committed_with<E: From<GkrError>>(
     }
     let log_b = num_instances.trailing_zeros() as usize;
     let bit_vars = ROW_VARS + log_b + 1;
-    let pcs_params = BinPcsParams::for_target(bit_vars, target).map_err(GkrError::Pcs)?;
+    let pcs_params = BinPcsParams::for_destination(bit_vars, target, dest).map_err(GkrError::Pcs)?;
 
     transcript.absorb_small(b"keccak-bin-gkr/target", &[target.transcript_tag()]);
     let claims = verify(variant, num_instances, &expected_commitment.root, &proof.gkr, transcript)?;

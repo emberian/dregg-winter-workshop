@@ -59,11 +59,12 @@ fn plain_transfers_one_template_prove_and_verify() {
 
     let t = Instant::now();
     let proof = prove_slab_circuit(&circuit, &pub_io, &witness, b"evm-plain-tmpl", BinZkProfile::Everyday80,
+        dsig_binfield::Destination::Offchain,
         &mut XofRng::from_seed([0x5c; 32]))
     .expect("prove");
     let prove_time = t.elapsed();
     let t = Instant::now();
-    verify_slab_circuit(&circuit, &pub_io, b"evm-plain-tmpl", BinZkProfile::Everyday80, &proof).expect("verify");
+    verify_slab_circuit(&circuit, &pub_io, b"evm-plain-tmpl", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof).expect("verify");
     let verify_time = t.elapsed();
 
     // The proof is for these public words: another value of the first instance, or another
@@ -71,7 +72,7 @@ fn plain_transfers_one_template_prove_and_verify() {
     for i in [0usize, pub_io.len() - 8] {
         let mut other = pub_io.clone();
         other[i] ^= 1;
-        assert!(verify_slab_circuit(&circuit, &other, b"evm-plain-tmpl", BinZkProfile::Everyday80, &proof).is_err());
+        assert!(verify_slab_circuit(&circuit, &other, b"evm-plain-tmpl", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof).is_err());
     }
 
     let rss = dreggference_node::dsketch::peak_rss_bytes();

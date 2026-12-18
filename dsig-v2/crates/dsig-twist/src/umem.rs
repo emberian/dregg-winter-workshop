@@ -13,7 +13,7 @@
 
 use dsig_binfield::pcs::uniform::{MIN_UNIFORM_ROWS_128, UniformError, UniformPlan};
 use dsig_binfield::pcs::BinPcsParams;
-use dsig_binfield::pcs_plan::DEFAULT_DESTINATION;
+use dsig_binfield::pcs_plan::Destination;
 use dsig_binfield::pcs::{
     BinCommitment, BinPcsError, BinPcsProof, BinProverState, BinTarget, WORD_CLAIM_INDEX_BITS, WordClaim,
 };
@@ -57,14 +57,14 @@ pub struct UmemUniformLayout {
 /// Resolve the smallest 128-bit hiding [`UniformPlan`] (`J = 16`) that holds `[M || B]`
 /// (`2^(log_k + 1)` words) as a single aligned block plus `2 * bv` `BinExt` pad slots (`10 * bv`
 /// words) inside row 0 outside the plan's pad block.
-pub fn umem_uniform_plan(log_k: usize, profile: BinZkProfile) -> Result<UmemUniformLayout, UmemError> {
+pub fn umem_uniform_plan(log_k: usize, profile: BinZkProfile, dest: Destination) -> Result<UmemUniformLayout, UmemError> {
     if !(1..=28).contains(&log_k) {
         return Err(UmemError::Shape);
     }
     let mem_words = 1usize << (log_k + 1);
     let min_bits = (umem_bit_vars(log_k) + 1).max(16);
     let target = umem_target(profile);
-    for plan in (min_bits..=40).flat_map(|bv| candidate_plans(bv, target)) {
+    for plan in (min_bits..=40).flat_map(|bv| candidate_plans(bv, target, dest)) {
         let bv = plan.params.bit_vars;
         if plan.check_shape(1, plan.params.queries).is_none() {
             continue;
@@ -89,11 +89,11 @@ pub fn umem_uniform_plan(log_k: usize, profile: BinZkProfile) -> Result<UmemUnif
 }
 
 /// The plans of `2^bv` bits a memory snapshot tries, in order: for a tier whose rows depend on the
-/// destination, its hiding rows at [`DEFAULT_DESTINATION`] (Lean `EverydayRows`); otherwise the
-/// slab plan of the size.
-fn candidate_plans(bv: usize, target: BinTarget) -> Vec<UniformPlan> {
+/// destination, its hiding rows at `dest` (Lean `EverydayRows`); otherwise the slab plan of the
+/// size.
+fn candidate_plans(bv: usize, target: BinTarget, dest: Destination) -> Vec<UniformPlan> {
     if target.rows_by_destination() {
-        dsig_binfield::pcs_plan::hiding_plans(bv, target, DEFAULT_DESTINATION)
+        dsig_binfield::pcs_plan::hiding_plans(bv, target, dest)
             .filter_map(|row| BinPcsParams::from_row(row).ok())
             .filter_map(|params| UniformPlan::from_params(params, MIN_UNIFORM_ROWS_128).ok())
             .collect()
@@ -301,6 +301,7 @@ fn bank_word_claim(layout: &UmemUniformLayout, slot_coeffs: &[BinExt], rhs: BinE
 pub struct UmemUniformState {
     memory: UmemMemory,
     profile: BinZkProfile,
+    dest: Destination,
     layout: UmemUniformLayout,
     committed_table: Vec<u64>,
     pads: Vec<BinExt>,
@@ -323,6 +324,12 @@ impl UmemUniformState {
     pub fn profile(&self) -> BinZkProfile {
         self.profile
     }
+
+    /// The destination whose rows the snapshot's plan was chosen from.
+    #[inline]
+    pub fn dest(&self) -> Destination {
+        self.dest
+    }
 }
 
 /// Commit a `umem` memory snapshot `data` (`2^log_k` words) under hiding `UniformPlan` (`BinPcs`).
@@ -330,10 +337,11 @@ pub fn commit_umem_uniform(
     log_k: usize,
     data: Vec<u64>,
     profile: BinZkProfile,
+    dest: Destination,
     rng: &mut XofRng,
 ) -> Result<(UmemRoot, UmemUniformState), UmemError> {
     let memory = UmemMemory::random(log_k, data, rng)?;
-    let layout = umem_uniform_plan(log_k, profile)?;
+    let layout = umem_uniform_plan(log_k, profile, dest)?;
     let packed = memory.packed_words();
     let pads: Vec<BinExt> = (0..layout.bank_slots)
         .map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))))
@@ -361,7 +369,7 @@ pub fn commit_umem_uniform(
         w
     });
     let root = UmemRoot::of_digest(layout.plan.params.digest_width(), &comm.root).ok_or(UmemError::Shape)?;
-    Ok((root, UmemUniformState { memory, profile, layout, committed_table: table, pads, root, pcs }))
+    Ok((root, UmemUniformState { memory, profile, dest, layout, committed_table: table, pads, root, pcs }))
 }
 
 /// Open one or two boundary claims on a committed `umem` memory snapshot in ONE hiding
@@ -507,6 +515,7 @@ pub fn verify_umem_uniform(
     claims: &[BoundaryClaim],
     proof: &UmemOpening,
     profile: BinZkProfile,
+    dest: Destination,
     t: &mut BinTranscript,
 ) -> Result<(), UmemError> {
     let vars = umem_bit_vars(log_k);
@@ -516,7 +525,7 @@ pub fn verify_umem_uniform(
     {
         return Err(UmemError::Shape);
     }
-    let layout = umem_uniform_plan(log_k, profile)?;
+    let layout = umem_uniform_plan(log_k, profile, dest)?;
     let Some(digest) = root.digest_at(layout.plan.params.digest_width()) else {
         return Err(UmemError::BoundaryMismatch);
     };

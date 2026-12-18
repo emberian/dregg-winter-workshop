@@ -314,7 +314,7 @@ fn prove_inner(
     ];
     for _ in 0..16 {
         let mut t = BinTranscript::new(DOMAIN);
-        let mut p = ZkSlabProver::commit_uniform_with_plan(
+        let mut p = ZkSlabProver::commit_uniform(
             layout.clone(),
             &data,
             &shapes,
@@ -364,7 +364,7 @@ fn verify_inner(cohort: Cohort<'_>, payment: &Payment, proof: &[u8]) -> Option<(
         hash.hidden_shape(&layout).mask_shape(),
     ];
     let mut t = BinTranscript::new(DOMAIN);
-    let mut v = ZkSlabVerifier::new_uniform_with_plan(
+    let mut v = ZkSlabVerifier::new_uniform(
         layout,
         &shapes,
         &opening,

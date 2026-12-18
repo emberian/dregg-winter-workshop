@@ -875,6 +875,7 @@ pub fn prove_pancake_cap_ring_weld(
         &[twist_wit],
         vec![trace.final_mem.to_vec()],
         profile,
+        dsig_binfield::Destination::Offchain,
         &mut twist_rng,
     )?;
     let pre_umem_root = umem_chain.roots[0];
@@ -931,7 +932,7 @@ pub fn prove_pancake_cap_ring_weld(
     }
 
     let sem_seed = os_fresh_seed(SEED_DOMAIN_SEMVM, caller_entropy)?;
-    let sem_proof = prog.prove(&sem_exec, &SemProveOptions::new(SemHidingPolicy::new(profile), sem_seed))?;
+    let sem_proof = prog.prove(&sem_exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), sem_seed))?;
 
     // 4. Prove linked hiding `.zolean` certificate deriving `⊢ CapRingSafetyInvariant(post_mem_root)`
     //    via `BusImportHyp` over the EXACT 48-byte `DRGLINK/BUS/v1` `bus_commit48`:
@@ -977,7 +978,7 @@ pub fn verify_pancake_cap_ring_weld(
 
     // 1. Verify hiding `UmemTwistCo` boundary continuation (`pre_umem_root -> post_umem_root`):
     let (tp, layout) = cap_ring_twist_layout()?;
-    verify_umem_chain(&layout, "ram", &tp, &cert.umem_chain, profile)?;
+    verify_umem_chain(&layout, "ram", &tp, &cert.umem_chain, profile, dsig_binfield::Destination::Offchain)?;
     if cert.umem_chain.roots.len() != 2
         || cert.umem_chain.roots[0] != cert.pre_umem_root
         || cert.umem_chain.roots[1] != cert.post_umem_root
@@ -997,7 +998,7 @@ pub fn verify_pancake_cap_ring_weld(
     }
 
     // 3. Verify Lean-emitted `pancake_cap_ring.sembook` hiding `UniformPlan` proof:
-    prog.verify(&cert.sem_statement, &cert.sem_proof, &SemHidingPolicy::new(profile))?;
+    prog.verify(&cert.sem_statement, &cert.sem_proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain))?;
 
     // 4. Verify `.zolean` safety certificate and EXACT 48-byte `DRGLINK/BUS/v1` bus-port match:
     if cert.zolean_cert.domain != ZoleanDomain::ZkLean

@@ -280,7 +280,7 @@ mod tests {
             .execute(0, 0, 0, 1 << 20, [0; 4], vec![0, 17, 23, 41])
             .unwrap();
         let profile = DagPcdSecurityBudget::ZERO_LOSS_128_1M.node_zk_profile().unwrap();
-        let options = SemProveOptions::new(SemHidingPolicy::new(profile), [0x42; 32]);
+        let options = SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain), [0x42; 32]);
         let proof = prog.prove(&exec, &options).unwrap();
         let grammar = prog.registered_grammar(&exec.statement, &proof, profile).unwrap();
         std::fs::write(dir.join("counter.txt"), grammar).unwrap();
@@ -301,17 +301,17 @@ mod tests {
         let cos = prog.hidden_coprocessors(&plan, stmt, shape, None)?;
         let shapes = cos.mask_shapes(layout, proof)?;
         let ZkSlabOpening::Uniform(opening) = &proof.opening;
-        let schedule = SemZkSchedule::standard(opening.profile, false);
+        let schedule = SemZkSchedule::standard(opening.profile, dsig_binfield::Destination::Chain, false);
         let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
         let pinned = schedule.opening_plan(layout, cop_slots).unwrap().pinned;
         let mut t = BinTranscript::new(PROTOCOL_ZK);
-        let _verifier = ZkSlabVerifier::new_uniform_with_plan(
+        let _verifier = ZkSlabVerifier::new_uniform(
             layout.clone(),
             &shapes,
             opening,
             &prog.statement_bytes(stmt, shape),
             opening.profile,
-            &dsig_slab::zk::PlanChoice::pinned_or_default(pinned),
+            &dsig_slab::zk::PlanChoice::pinned_or(pinned, dsig_binfield::Destination::Chain),
             &mut t,
         )
         .unwrap();

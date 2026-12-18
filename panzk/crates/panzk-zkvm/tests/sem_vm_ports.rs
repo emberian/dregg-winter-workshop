@@ -34,8 +34,8 @@ fn merkle_path(arena: &mut Vec<u64>, depth: usize) -> (u64, u64) {
 }
 
 fn prove_verify(prog: &SemVmProgram, e: &SemExecution) -> Result<(), SemVmError> {
-    let proof = prog.prove(e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [3; 32]))?;
-    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80))
+    let proof = prog.prove(e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [3; 32]))?;
+    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain))
 }
 
 /// The Merkle walk three ways (lookups; the hash aligned and the loop adjacent; the digest carried
@@ -221,10 +221,10 @@ fn adjacent_field_and_aligned_ports_prove_and_verify_hiding_zk() {
     for prog in [SemVmProgram::embedded_fc_butterfly_rows().unwrap(), SemVmProgram::embedded_fc_butterfly().unwrap()] {
         let exec = prog.execute(0, 4, 0x0123_4567_89ab_cdef, 1 << 40, [0; 4], vec![]).unwrap();
         assert_eq!(exec.statement.outcome, SemOutcome::Ok);
-        let proof = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), [0x71; 32])).unwrap();
+        let proof = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain), [0x71; 32])).unwrap();
         assert!(proof.adjacent.is_some());
         assert!(!proof.fields.is_empty());
-        prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(BinZkProfile::Everyday80)).unwrap();
+        prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain)).unwrap();
     }
 
     // 1. `perm_chain`: 50-word aligned Keccak-p ports proved hiding via `KeccakInPlaceCo::run_hidden`
@@ -233,16 +233,16 @@ fn adjacent_field_and_aligned_ports_prove_and_verify_hiding_zk() {
     let exec_perm = perm.execute(0, 3, 0, 1 << 20, [0; 4], vec![]).unwrap();
     assert_eq!(exec_perm.statement.outcome, SemOutcome::Ok);
     for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
-        let pf = perm.prove(&exec_perm, &SemProveOptions::new(SemHidingPolicy::new(profile), [0x72; 32])).unwrap();
+        let pf = perm.prove(&exec_perm, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0x72; 32])).unwrap();
         assert!(pf.perm.is_some());
         assert!(pf.aligned.is_none());
         let decoded = SemVmZkProof::from_bytes(&pf.to_bytes()).expect("perm_chain SVZ7 roundtrip");
         assert_eq!(decoded, pf);
-        perm.verify(&exec_perm.statement, &decoded, &SemHidingPolicy::new(profile)).unwrap();
+        perm.verify(&exec_perm.statement, &decoded, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).unwrap();
 
         let mut bad_stmt = exec_perm.statement.clone();
         bad_stmt.ret0 ^= 1;
-        assert!(perm.verify(&bad_stmt, &pf, &SemHidingPolicy::new(profile)).is_err());
+        assert!(perm.verify(&bad_stmt, &pf, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).is_err());
     }
 
     // 2. `digest50_climb`: 50-word aligned TurboSHAKE12 permutations + carried digest by adjacency.
@@ -250,10 +250,10 @@ fn adjacent_field_and_aligned_ports_prove_and_verify_hiding_zk() {
     let (arena_d50, leaf_d50, head_d50, _) = digest50_path(4, None);
     let exec_climb = climb.execute(0, leaf_d50, head_d50, 1 << 30, [0; 4], arena_d50).unwrap();
     assert_eq!((exec_climb.statement.outcome, exec_climb.statement.ret0), (SemOutcome::Ok, 1));
-    let climb_pf = climb.prove(&exec_climb, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Everyday80), [0x73; 32])).unwrap();
+    let climb_pf = climb.prove(&exec_climb, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain), [0x73; 32])).unwrap();
     assert!(climb_pf.perm.is_some());
     assert!(climb_pf.adjacent.is_some());
-    climb.verify(&exec_climb.statement, &climb_pf, &SemHidingPolicy::new(BinZkProfile::Everyday80)).unwrap();
+    climb.verify(&exec_climb.statement, &climb_pf, &SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain)).unwrap();
 
     // 3. `lazy_merkle_adjacent` & `lazy_merkle_carried`: 12-word aligned sponge ports proved hiding
     //    via `AlignedLinkCo::run_hidden` + hiding companion sponge!
@@ -265,7 +265,7 @@ fn adjacent_field_and_aligned_ports_prove_and_verify_hiding_zk() {
         let (leaf, head) = merkle_path(&mut arena, 3);
         let exec = prog.execute(0, leaf, head, 1 << 30, [5, 6, 7, 8], arena).unwrap();
         assert_eq!(exec.statement.outcome, SemOutcome::Ok);
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Standard128), [0x74; 32])).unwrap();
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Standard128, dsig_binfield::Destination::Offchain), [0x74; 32])).unwrap();
         assert!(pf.aligned.is_some());
         // Its batch: the entry, the active regions, the sponge's rows if it hashes, and the companion.
         let shape = &pf.trace_shape;
@@ -275,10 +275,10 @@ fn adjacent_field_and_aligned_ports_prove_and_verify_hiding_zk() {
         );
         let dec = SemVmZkProof::from_bytes(&pf.to_bytes()).expect("aligned SVZ7 roundtrip");
         assert_eq!(dec, pf);
-        prog.verify(&exec.statement, &dec, &SemHidingPolicy::new(BinZkProfile::Standard128)).unwrap();
+        prog.verify(&exec.statement, &dec, &SemHidingPolicy::new(BinZkProfile::Standard128, dsig_binfield::Destination::Offchain)).unwrap();
 
         let mut bad_stmt = exec.statement.clone();
         bad_stmt.settled_root[0] ^= BinExt::ONE.0[0].0;
-        assert!(prog.verify(&bad_stmt, &pf, &SemHidingPolicy::new(BinZkProfile::Standard128)).is_err());
+        assert!(prog.verify(&bad_stmt, &pf, &SemHidingPolicy::new(BinZkProfile::Standard128, dsig_binfield::Destination::Offchain)).is_err());
     }
 }

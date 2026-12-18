@@ -823,12 +823,13 @@ fn prove_single_slab_chunk(
 
     for _attempt in 0..16usize {
         let mut tr = BinTranscript::new(b"DRG/PQVDF/ZKSLAB-TR/v1");
-        let mut prover = ZkSlabProver::commit_with_profile(
+        let mut prover = ZkSlabProver::commit_uniform(
             layout.clone(),
             table_words,
             &shapes,
             &stmt,
             BinZkProfile::Standard128,
+            &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
             &mut rng,
             &mut tr,
         )
@@ -866,12 +867,13 @@ fn verify_single_slab_chunk(
     let (layout, keccak_co, wiring, shapes, stmt) =
         build_vdf_chunk_zk_slab_plan(domain_tag, chunk_idx, chunk_steps, &cp.start, &cp.end)?;
     let mut tr = BinTranscript::new(b"DRG/PQVDF/ZKSLAB-TR/v1");
-    let mut verifier = ZkSlabVerifier::new_with_profile(
+    let mut verifier = ZkSlabVerifier::new_uniform(
         layout,
         &shapes,
         &cp.opening,
         &stmt,
         BinZkProfile::Standard128,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
         &mut tr,
     )
     .map_err(|_| PqVdfError::SuccinctSlabProofInvalid { chunk_idx })?;

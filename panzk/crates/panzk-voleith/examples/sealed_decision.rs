@@ -409,6 +409,7 @@ impl<'a> Slab<'a> {
                 &shapes,
                 DOMAIN,
                 PROFILE,
+                &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
                 &mut rng,
                 &mut t,
             )
@@ -448,6 +449,7 @@ impl<'a> Slab<'a> {
             &opening,
             DOMAIN,
             PROFILE,
+            &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
             &mut t,
         )
         .ok()?;

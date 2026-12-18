@@ -540,7 +540,7 @@ fn the_transparent_rule_bites_on_code_and_not_on_the_hiding_prover() {
         fn leak(w: Vec<u64>) { let p = SlabProver::commit(l, w, t, d, s, &mut tr); }
         fn leak2(w: Vec<u64>) { let p = dsig_slab::SlabProver::commit_with_params(l, w, pp, s, &mut tr); }
         fn tip(w: Vec<u64>) { let p = SlabOuterLabProver::commit(a, l, w, s, &mut r, &mut tr); }
-        fn hide(w: &[u64]) { let p = ZkSlabProver::commit(l, w, &sh, s, &mut r, &mut tr); }
+        fn hide(w: &[u64]) { let p = ZkSlabProver::commit_uniform(l, w, &sh, s, dsig_binfield::BinZkProfile::Everyday80, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut r, &mut tr); }
         // SlabProver::commit(l, w, t, d, s, &mut tr) in prose
         #[cfg(test)]
         mod tests { fn fixture() { SlabProver::commit(l, w, t, d, s, &mut tr); } }

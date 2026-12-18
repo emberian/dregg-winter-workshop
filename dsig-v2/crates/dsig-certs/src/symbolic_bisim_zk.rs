@@ -546,7 +546,7 @@ fn prove_with_circuit(
     }
     let trace = turboshake12_commit_trace(&preimage, UPGRADE_COMMIT_DOMAIN_BYTE).expect("an 80-byte preimage is one block");
     let witness = [gate_words, &salt_words(&wit.salt_256), &trace].concat();
-    prove_slab_circuit(gate, &gate_pub_io(spec), &witness, &gate_context(spec), spec.profile, rng)
+    prove_slab_circuit(gate, &gate_pub_io(spec), &witness, &gate_context(spec), spec.profile, dsig_binfield::Destination::Offchain, rng)
         .map_err(SymbolicUpgradeError::Circuit)
 }
 
@@ -570,7 +570,7 @@ pub fn verify_symbolic_upgrade_gate(
     proof: &SymbolicUpgradeGateProof,
 ) -> Result<(), SymbolicUpgradeError> {
     let gate = load_upgrade_gate(spec.num_rows, spec.chain_rows)?;
-    verify_slab_circuit(&gate, &gate_pub_io(spec), &gate_context(spec), spec.profile, proof)
+    verify_slab_circuit(&gate, &gate_pub_io(spec), &gate_context(spec), spec.profile, dsig_binfield::Destination::Offchain, proof)
         .map_err(SymbolicUpgradeError::Circuit)
 }
 
@@ -594,7 +594,7 @@ mod tests {
     ) {
         let relaxed = LoadedSlabCircuit::from_slbc_bytes(fixture).expect("relaxed fixture loads");
         let forged = prove_with_circuit(spec, &relaxed, wit, words, rng).expect("prover succeeds under the relaxed circuit");
-        verify_slab_circuit(&relaxed, &gate_pub_io(spec), &gate_context(spec), spec.profile, &forged)
+        verify_slab_circuit(&relaxed, &gate_pub_io(spec), &gate_context(spec), spec.profile, dsig_binfield::Destination::Offchain, &forged)
             .expect("and the proof verifies against the relaxed circuit");
         assert!(verify_symbolic_upgrade_gate(spec, &forged).is_err(), "the real verifier rejects it");
         let real = load_upgrade_gate(spec.num_rows, spec.chain_rows).unwrap();

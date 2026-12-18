@@ -268,7 +268,7 @@ pub fn prove_blinded_port_leg(
     let trace =
         turboshake12_commit_trace(&preimage, BLIND_PORT_DOMAIN_BYTE).ok_or(BlindedPortError::InvalidPortWidth)?;
     let witness = [inner_witness, &salt_words(r_port_256), &trace].concat();
-    prove_slab_circuit(spec.circuit, &spec.pub_io(c_port), &witness, &spec.context(), spec.profile, rng)
+    prove_slab_circuit(spec.circuit, &spec.pub_io(c_port), &witness, &spec.context(), spec.profile, dsig_binfield::Destination::Offchain, rng)
         .map_err(BlindedPortError::Circuit)
 }
 
@@ -280,7 +280,7 @@ pub fn verify_blinded_port_leg(
     proof: &BlindedPortLegProof,
 ) -> Result<(), BlindedPortError> {
     spec.inner_words()?;
-    verify_slab_circuit(spec.circuit, &spec.pub_io(c_port), &spec.context(), spec.profile, proof)
+    verify_slab_circuit(spec.circuit, &spec.pub_io(c_port), &spec.context(), spec.profile, dsig_binfield::Destination::Offchain, proof)
         .map_err(BlindedPortError::Circuit)
 }
 

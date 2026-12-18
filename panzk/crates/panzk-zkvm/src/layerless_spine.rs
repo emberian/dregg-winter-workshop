@@ -2006,7 +2006,7 @@ pub fn prove_conservation_k4_proof_with_fixed_seed_for_testing(
     for attempt in 0..MAX_GP_RETRIES {
         let mut tp = BinTranscript::new(PROTOCOL_CONSERVATION_K4);
         let mut sp = ZkSlabProver::commit_uniform(
-            layout.clone(), &data, &shapes, &stmt, profile, &mut rng, &mut tp,
+            layout.clone(), &data, &shapes, &stmt, profile, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut rng, &mut tp,
         )
         .map_err(|e| SpineError::Circuit(format!("commit: {e:?}")))?;
         let word_proof = sp
@@ -2073,6 +2073,7 @@ pub fn verify_conservation_k4_proof(
         &proof.opening,
         &stmt,
         profile,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
         &mut tv,
     )
     .map_err(|e| SpineError::Circuit(format!("verifier init: {e:?}")))?;
@@ -2247,7 +2248,7 @@ pub fn prove_permuted_conservation_k4_proof(
     let fresh = crate::fresh_zk_seed(b"panzk-zkvm/layerless/permuted_k4/fresh-seed/v1", seed)
         .map_err(|e| SpineError::Circuit(format!("operating-system entropy unavailable: {e}")))?;
     let mut rng = XofRng::from_seed(fresh);
-    let slab_proof = prove_slab_circuit(circuit, &pub_io, &witness, &ctx, profile, &mut rng)?;
+    let slab_proof = prove_slab_circuit(circuit, &pub_io, &witness, &ctx, profile, dsig_binfield::Destination::Offchain, &mut rng)?;
     Ok(PermutedConservationK4Proof { anchor_tct_root, target, unsorted_legs, slab_proof })
 }
 
@@ -2265,7 +2266,7 @@ pub fn verify_permuted_conservation_k4_proof(
     let circuit = pinned_permuted_conservation_k4_circuit()?;
     let pub_io = PermutedConservationK4Proof::pub_io(proof.target, &proof.unsorted_legs);
     let ctx = permuted_conservation_context(&proof.anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era);
-    verify_slab_circuit(circuit, &pub_io, &ctx, profile, &proof.slab_proof)?;
+    verify_slab_circuit(circuit, &pub_io, &ctx, profile, dsig_binfield::Destination::Offchain, &proof.slab_proof)?;
     Ok(())
 }
 
@@ -2347,7 +2348,7 @@ pub fn prove_permuted_conservation_k4_batch(
     let fresh = crate::fresh_zk_seed(b"panzk-zkvm/layerless/permuted_k4_batch/fresh-seed/v1", seed)
         .map_err(|e| SpineError::Circuit(format!("operating-system entropy unavailable: {e}")))?;
     let mut rng = XofRng::from_seed(fresh);
-    Ok(prove_slab_circuit_batch(&items, &witness_refs, profile, &mut rng)?)
+    Ok(prove_slab_circuit_batch(&items, &witness_refs, profile, dsig_binfield::Destination::Offchain, &mut rng)?)
 }
 
 /// Prove an unsorted 8-leg conservation turn directly on Lean's pinned `permuted_conservation_k4.slbc`
@@ -2857,7 +2858,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                 };
                 items.push(SlabBatchItem { circuit, pub_io: &anchored.pub_io, context: &anchored.context });
             }
-            verify_slab_circuit_batch(&items, self.params.zk_profile, proof)
+            verify_slab_circuit_batch(&items, self.params.zk_profile, dsig_binfield::Destination::Offchain, proof)
                 .map_err(|e| SpineError::PureHashBatchRejected(format!("{e:?}")))?;
         }
         for key in turns {
@@ -3743,7 +3744,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                     .iter()
                     .map(|(pub_io, context)| SlabBatchItem { circuit, pub_io, context })
                     .collect();
-                verify_slab_circuit_batch(&items, self.params.zk_profile, proof)
+                verify_slab_circuit_batch(&items, self.params.zk_profile, dsig_binfield::Destination::Offchain, proof)
                     .map_err(|e| SpineError::PureHashBatchRejected(format!("{e:?}")))?;
                 proof_fold = digest50_tagged(
                     b"layerless.block.proof_fold.batch.v1",

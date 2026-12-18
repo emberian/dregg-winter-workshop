@@ -241,7 +241,7 @@ pub fn prove_keccak_bitz(
     t: &mut BinTranscript,
 ) -> Result<(Ext5, BitzKeccakProof), SeamError> {
     let params = bitz_keccak_params(inputs.len())?;
-    let (_, batch, (v_p, bitz)) = prove_committed_with(variant, inputs, BinTarget::Qrom128, t, |t, words, _| {
+    let (_, batch, (v_p, bitz)) = prove_committed_with(variant, inputs, BinTarget::Qrom128, dsig_binfield::Destination::Offchain, t, |t, words, _| {
         let (v_p, bitz, claim) = bitz_bridge::prove(&params, words, r_p, rng, t)?;
         Ok::<_, SeamError>((vec![claim], (v_p, bitz)))
     })?;
@@ -258,7 +258,7 @@ pub fn verify_keccak_bitz(
     t: &mut BinTranscript,
 ) -> Result<(), SeamError> {
     let params = bitz_keccak_params(instances)?;
-    verify_committed_with(variant, instances, BinTarget::Qrom128, &proof.batch.commitment, &proof.batch, t, |t| {
+    verify_committed_with(variant, instances, BinTarget::Qrom128, dsig_binfield::Destination::Offchain, &proof.batch.commitment, &proof.batch, t, |t| {
         Ok::<_, SeamError>(vec![bitz_bridge::verify(&params, r_p, v_p, &proof.bitz, t)?])
     })
 }

@@ -260,10 +260,10 @@ fn key_held_by_verifier() {
     );
 
     let (prove_ms, proof) = least(1, || {
-        prove_slab_circuit(&circuit, &pub_io, &witness, CONTEXT, profile, &mut XofRng::from_seed([0x5b; 32])).expect("prove")
+        prove_slab_circuit(&circuit, &pub_io, &witness, CONTEXT, profile, dsig_binfield::Destination::Chain, &mut XofRng::from_seed([0x5b; 32])).expect("prove")
     });
     let (verify_ms, ()) =
-        least(reps, || verify_slab_circuit(&circuit, &pub_io, CONTEXT, profile, &proof).expect("verify"));
+        least(reps, || verify_slab_circuit(&circuit, &pub_io, CONTEXT, profile, dsig_binfield::Destination::Chain, &proof).expect("verify"));
 
     // `verify_slab_circuit`, step by step, timed.
     let mut best = [f64::INFINITY; 8];
@@ -278,7 +278,7 @@ fn key_held_by_verifier() {
         let statement = circuit.statement_bytes(&pub_io, CONTEXT);
         mark(0, &mut lap);
         let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
-        let mut v = ZkSlabVerifier::new_for_opening(plan.layout.clone(), &plan.shapes(), &proof.opening, &statement, profile, &mut t)
+        let mut v = ZkSlabVerifier::new_for_opening(plan.layout.clone(), &plan.shapes(), &proof.opening, &statement, profile, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Chain), &mut t)
             .expect("verifier");
         mark(1, &mut lap);
         v.run_hidden(&plan.word_co, &proof.and_proof, &mut t).expect("AND rows");

@@ -404,7 +404,7 @@ fn association_pair_batch_receiver_checks() {
         let Ok(proof) = SlabBatchProof::from_wire_bytes(bytes) else {
             return false;
         };
-        verify_slab_circuit_batch(&items(&request.statements()), PROFILE, &proof).is_ok()
+        verify_slab_circuit_batch(&items(&request.statements()), PROFILE, dsig_binfield::Destination::Chain, &proof).is_ok()
     }
     fn prove(request: &Request, witnesses: &[Pool5PoiWitness; 2], seed: u8) -> Vec<u8> {
         let words = request.statements();
@@ -416,6 +416,7 @@ fn association_pair_batch_receiver_checks() {
             &items(&words),
             &[&traces[0].1, &traces[1].1],
             PROFILE,
+            dsig_binfield::Destination::Chain,
             &mut XofRng::from_seed([seed; 32]),
         )
         .unwrap()
@@ -472,8 +473,8 @@ fn association_pair_batch_receiver_checks() {
 
     let mut other = items(&ordered);
     other[1].context = b"other application";
-    assert!(verify_slab_circuit_batch(&other, PROFILE, &decoded).is_err());
-    assert!(verify_slab_circuit_batch(&items(&ordered), BinZkProfile::Everyday80, &decoded).is_err());
+    assert!(verify_slab_circuit_batch(&other, PROFILE, dsig_binfield::Destination::Chain, &decoded).is_err());
+    assert!(verify_slab_circuit_batch(&items(&ordered), BinZkProfile::Everyday80, dsig_binfield::Destination::Chain, &decoded).is_err());
 
     let mut reversed = req;
     reversed.links.swap(0, 1);
@@ -486,7 +487,7 @@ fn association_pair_batch_receiver_checks() {
         for k in 0..2 {
             let mut wrong = req.statements();
             wrong[k][i] ^= 1;
-            assert!(verify_slab_circuit_batch(&items(&wrong), PROFILE, &decoded).is_err());
+            assert!(verify_slab_circuit_batch(&items(&wrong), PROFILE, dsig_binfield::Destination::Chain, &decoded).is_err());
         }
     }
     assert!(!check(&req, &batch[1..]));

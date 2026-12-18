@@ -953,6 +953,7 @@ pub fn prove_chacha20_poly1305_zk(
             &shapes,
             &stmt,
             BinZkProfile::Everyday80,
+            &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
             rng,
             &mut t,
         )
@@ -1037,6 +1038,7 @@ pub fn verify_chacha20_poly1305_zk(
         &proof.opening,
         &stmt,
         BinZkProfile::Everyday80,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
         &mut t,
     )
     .map_err(|e| format!("{e:?}"))?;

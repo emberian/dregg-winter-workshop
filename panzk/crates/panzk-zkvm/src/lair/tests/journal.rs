@@ -67,7 +67,7 @@ fn exercise(recursive: bool) {
             call.statement(&program, before, root(after))
         );
         program
-            .prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(policy.profile().unwrap()), [0; 32]))
+            .prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(policy.profile().unwrap(), dsig_binfield::Destination::Offchain), [0; 32]))
             .unwrap()
     };
     let p1 = issue(genesis, first, mid);

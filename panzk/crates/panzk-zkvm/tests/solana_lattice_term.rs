@@ -119,17 +119,17 @@ fn prove_term(name: &str, slcl: &[u8], vec: &[u8], seed: u8) {
     let profile = BinZkProfile::Everyday80;
     let mut rng = XofRng::from_seed([seed; 32]);
     let t = Instant::now();
-    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap();
+    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
     let prove_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    verify_slab_circuit(&circuit, &io, CONTEXT, profile, &proof).unwrap();
+    verify_slab_circuit(&circuit, &io, CONTEXT, profile, dsig_binfield::Destination::Offchain, &proof).unwrap();
     let verify_ms = t.elapsed().as_secs_f64() * 1e3;
 
     // The proof binds the public coordinates: the same proof under a different claimed output
     // coordinate does not verify.
     let mut other = io.clone();
     other[256 + 7] ^= 1;
-    assert!(verify_slab_circuit(&circuit, &other, CONTEXT, profile, &proof).is_err());
+    assert!(verify_slab_circuit(&circuit, &other, CONTEXT, profile, dsig_binfield::Destination::Offchain, &proof).is_err());
 
     let plan = circuit.build_plan(&io).unwrap();
     println!(
@@ -178,15 +178,15 @@ fn prove_bank_hash(name: &str, vec: &[u8], seed: u8) {
     let profile = BinZkProfile::Everyday80;
     let mut rng = XofRng::from_seed([seed; 32]);
     let t = Instant::now();
-    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap();
+    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
     let prove_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    verify_slab_circuit(&circuit, &io, CONTEXT, profile, &proof).unwrap();
+    verify_slab_circuit(&circuit, &io, CONTEXT, profile, dsig_binfield::Destination::Offchain, &proof).unwrap();
     let verify_ms = t.elapsed().as_secs_f64() * 1e3;
     let mut other = io.clone();
     let last = other.len() - 1;
     other[last] ^= 1;
-    assert!(verify_slab_circuit(&circuit, &other, CONTEXT, profile, &proof).is_err());
+    assert!(verify_slab_circuit(&circuit, &other, CONTEXT, profile, dsig_binfield::Destination::Offchain, &proof).is_err());
     let plan = circuit.build_plan(&io).unwrap();
     println!(
         "bank hash, {name} (35 SHA-256 compressions, 2048 byte links): {} words, {} rows, table 2^{} bits; \
@@ -255,7 +255,7 @@ fn bank_step_on_vulkan_has_the_cpu_proof_bytes() {
     let prove = || {
         let mut rng = XofRng::from_seed([0xB5; 32]);
         let t = Instant::now();
-        let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap();
+        let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
         (proof, t.elapsed().as_secs_f64() * 1e3)
     };
     let (cpu, cpu_ms) = prove();
@@ -269,7 +269,7 @@ fn bank_step_on_vulkan_has_the_cpu_proof_bytes() {
         let ((proof, gpu_ms), stats) = try_with_gpu(&gpu, prove).expect("a GPU scope");
         let moved = gpu.transfer_stats().since(&transfers);
         assert!(proof.to_bytes() == cpu_bytes, "GPU proof bytes differ from the CPU proof's");
-        verify_slab_circuit(&circuit, &io, CONTEXT, profile, &proof).unwrap();
+        verify_slab_circuit(&circuit, &io, CONTEXT, profile, dsig_binfield::Destination::Offchain, &proof).unwrap();
         println!(
             "  GPU proof {rep}: prove {gpu_ms:.1} ms, bytes identical; device: {} commits, {} opens, pcs kernels {:.1} ms, \
              {} dense sessions ({} rounds, {:.1} ms), {} pow grinds ({:.1} ms), {} rank calls ({:.1} ms), {} CPU fallbacks; \
@@ -316,7 +316,7 @@ fn bank_step_queue_on_cpu_and_vulkan() {
     let profile = BinZkProfile::Everyday80;
     let prove = || {
         let mut rng = XofRng::from_seed([0xB5; 32]);
-        prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap().to_bytes()
+        prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap().to_bytes()
     };
     let reference = prove();
     let service = GpuService::start().expect("a Vulkan device with subgroup-32 compute");
@@ -408,7 +408,7 @@ fn solana_package_on_vulkan_has_the_cpu_proof_bytes() {
     let prove = |circuit: &LoadedSlabCircuit, io: &[u64], witness: &[u64], seed: u8| {
         let mut rng = XofRng::from_seed([seed; 32]);
         let t = Instant::now();
-        let proof = prove_slab_circuit(circuit, io, witness, CONTEXT, profile, &mut rng).unwrap().to_bytes();
+        let proof = prove_slab_circuit(circuit, io, witness, CONTEXT, profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap().to_bytes();
         (proof, t.elapsed().as_secs_f64() * 1e3)
     };
     let load = || std::fs::read_to_string("/proc/loadavg").ok().map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
@@ -512,15 +512,15 @@ fn prove_bank_step(stem: &str, label: &str) {
     let profile = BinZkProfile::Everyday80;
     let mut rng = XofRng::from_seed([0xB5; 32]);
     let t = Instant::now();
-    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap();
+    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
     let prove_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    verify_slab_circuit(&circuit, &io, CONTEXT, profile, &proof).unwrap();
+    verify_slab_circuit(&circuit, &io, CONTEXT, profile, dsig_binfield::Destination::Offchain, &proof).unwrap();
     let verify_ms = t.elapsed().as_secs_f64() * 1e3;
     let mut other = io.clone();
     let last = other.len() - 1;
     other[last] ^= 1;
-    assert!(verify_slab_circuit(&circuit, &other, CONTEXT, profile, &proof).is_err());
+    assert!(verify_slab_circuit(&circuit, &other, CONTEXT, profile, dsig_binfield::Destination::Offchain, &proof).is_err());
     let plan = circuit.build_plan(&io).unwrap();
     // A 64-bit FNV-1a checksum of the proof's wire bytes: the proof is a function of the fixed
     // seed, so a prover change that should keep every byte compares it before and after.
@@ -574,10 +574,10 @@ fn bank_step_transparent_offchain_and_hiding() {
         if std::env::var("SOLANA_STEP_HIDING").is_ok() {
             let mut rng = XofRng::from_seed([0xB6; 32]);
             let t = Instant::now();
-            let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, BinZkProfile::Everyday80, &mut rng).unwrap();
+            let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
             let p = t.elapsed().as_secs_f64() * 1e3;
             let t = Instant::now();
-            verify_slab_circuit(&circuit, &io, CONTEXT, BinZkProfile::Everyday80, &proof).unwrap();
+            verify_slab_circuit(&circuit, &io, CONTEXT, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof).unwrap();
             println!(
                 "{stem} hiding Everyday80 default rows: prove {p:.1} ms, verify {:.1} ms, proof {} B",
                 t.elapsed().as_secs_f64() * 1e3,
@@ -676,10 +676,10 @@ fn bank_step_and_term_with_deferred_arx_tables() {
     let profile = BinZkProfile::Everyday80;
     let mut rng = XofRng::from_seed([0xD3; 32]);
     let t0 = Instant::now();
-    let batch = prove_slab_circuit_batch(&items, &[&step_w, &term_w], profile, &mut rng).unwrap();
+    let batch = prove_slab_circuit_batch(&items, &[&step_w, &term_w], profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
     let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
     let t0 = Instant::now();
-    verify_slab_circuit_batch(&items, profile, &batch).unwrap();
+    verify_slab_circuit_batch(&items, profile, dsig_binfield::Destination::Offchain, &batch).unwrap();
     let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
     println!(
         "hiding batch (bank step, 174-byte term), {} arx programs: prove {prove_ms:.1} ms, verify {verify_ms:.1} ms, \
@@ -689,7 +689,7 @@ fn bank_step_and_term_with_deferred_arx_tables() {
         std::env::var("DSIG_THREADS").ok(),
     );
     let changed = [SlabBatchItem { circuit: &step, pub_io: &other, context: CONTEXT }, items[1]];
-    assert!(verify_slab_circuit_batch(&changed, profile, &batch).is_err());
+    assert!(verify_slab_circuit_batch(&changed, profile, dsig_binfield::Destination::Offchain, &batch).is_err());
 }
 
 /// What a receiver is given for one bank: the shape of its change table (as
@@ -740,7 +740,7 @@ fn prove_named_bank(dir: &str, name: &str, seed: u8) -> (BankClaim, f64) {
 
     let mut rng = XofRng::from_seed([seed; 32]);
     let t = Instant::now();
-    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, BinZkProfile::Everyday80, &mut rng).unwrap();
+    let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
     let prove_ms = t.elapsed().as_secs_f64() * 1e3;
 
     // `BankStep.stepCircuit` has two arx blocks: every lattice term's BLAKE3 compressions, then the
@@ -796,7 +796,7 @@ fn receive(claims: &[BankClaim], key: &dyn Fn(&[u8]) -> Vec<u8>) -> Result<Recei
         let key_ms = t.elapsed().as_secs_f64() * 1e3;
         let proof = SlabCircuitProof::from_bytes(&c.proof).ok_or(format!("bank {k}: the proof bytes do not decode"))?;
         let t = Instant::now();
-        verify_slab_circuit(&circuit, &c.io, CONTEXT, BinZkProfile::Everyday80, &proof)
+        verify_slab_circuit(&circuit, &c.io, CONTEXT, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof)
             .map_err(|e| format!("bank {k}: {e:?}"))?;
         costs.push((slcl.len(), key_ms, t.elapsed().as_secs_f64() * 1e3));
         if let Some(next) = claims.get(k + 1) {

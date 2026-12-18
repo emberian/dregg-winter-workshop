@@ -159,7 +159,7 @@ impl Trace {
 
 fn report(label: &str, layout: &Layout, cop_slots: usize) -> Result<usize> {
     let (plan, reserved) =
-        resolve_uniform_plan(layout, cop_slots, TARGET).map_err(|e| format!("{e:?}"))?;
+        resolve_uniform_plan(layout, cop_slots, TARGET, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Chain)).map_err(|e| format!("{e:?}"))?;
     let n = plan.params.bit_vars;
     let live = layout.committed_data_bits() / 64;
     println!(

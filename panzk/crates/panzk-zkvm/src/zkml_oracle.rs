@@ -673,8 +673,8 @@ mod tests {
             .map(|j| if j < 8 { TwistOp::Write(j as u32, 100 + j as u64) } else { TwistOp::Read((j % 32) as u32) })
             .collect();
         let (w1, mem1) = TwistWitness::execute_ops(&tp, &Init::Image(mem0.clone()), &ops1).unwrap();
-        let (r0, st0) = commit_umem_uniform(tp.log_k, mem0, BinZkProfile::Everyday80, &mut rng).unwrap();
-        let (r1, st1) = commit_umem_uniform(tp.log_k, mem1.clone(), BinZkProfile::Everyday80, &mut rng).unwrap();
+        let (r0, st0) = commit_umem_uniform(tp.log_k, mem0, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
+        let (r1, st1) = commit_umem_uniform(tp.log_k, mem1.clone(), BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
         let turn1 = prove_umem_turn(
             &layout,
             "ram",
@@ -684,10 +684,11 @@ mod tests {
             &st0,
             &st1,
             BinZkProfile::Everyday80,
+            dsig_binfield::Destination::Offchain,
             &mut rng,
         )
         .unwrap();
-        verify_umem_turn(&layout, "ram", &tp, 0, &turn1, BinZkProfile::Everyday80).unwrap();
+        verify_umem_turn(&layout, "ram", &tp, 0, &turn1, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain).unwrap();
         let suspended_boundary = turn1.boundary;
         assert_eq!(suspended_boundary, UmemBoundary { init_root: r0, final_root: r1 });
 
@@ -903,7 +904,7 @@ mod tests {
             })
             .collect();
         let (w2, mem2) = TwistWitness::execute_ops(&tp, &Init::Image(mem1), &ops2).unwrap();
-        let (r2, st2) = commit_umem_uniform(tp.log_k, mem2, BinZkProfile::Everyday80, &mut rng).unwrap();
+        let (r2, st2) = commit_umem_uniform(tp.log_k, mem2, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
         let turn2 = prove_umem_turn(
             &layout,
             "ram",
@@ -913,11 +914,12 @@ mod tests {
             &st1,
             &st2,
             BinZkProfile::Everyday80,
+            dsig_binfield::Destination::Offchain,
             &mut rng,
         )
         .unwrap();
         assert_eq!(turn1.boundary.final_root, turn2.boundary.init_root);
-        verify_umem_turn(&layout, "ram", &tp, 1, &turn2, BinZkProfile::Everyday80).unwrap();
+        verify_umem_turn(&layout, "ram", &tp, 1, &turn2, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain).unwrap();
 
         // Discharge every boundary root ONCE (`r1` opens both Turn 1's `final_claim` and Turn 2's `init_claim`).
         let c0 = vec![turn1.twist.init_claim.clone().unwrap()];
@@ -926,8 +928,8 @@ mod tests {
         let op0 = open_umem_uniform(st0, &c0, &mut dsig_binfield::BinTranscript::new(b"b0")).unwrap();
         let op1 = open_umem_uniform(st1, &c1, &mut dsig_binfield::BinTranscript::new(b"b1")).unwrap();
         let op2 = open_umem_uniform(st2, &c2, &mut dsig_binfield::BinTranscript::new(b"b2")).unwrap();
-        verify_umem_uniform(tp.log_k, r0, &c0, &op0, BinZkProfile::Everyday80, &mut dsig_binfield::BinTranscript::new(b"b0")).unwrap();
-        verify_umem_uniform(tp.log_k, r1, &c1, &op1, BinZkProfile::Everyday80, &mut dsig_binfield::BinTranscript::new(b"b1")).unwrap();
-        verify_umem_uniform(tp.log_k, r2, &c2, &op2, BinZkProfile::Everyday80, &mut dsig_binfield::BinTranscript::new(b"b2")).unwrap();
+        verify_umem_uniform(tp.log_k, r0, &c0, &op0, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut dsig_binfield::BinTranscript::new(b"b0")).unwrap();
+        verify_umem_uniform(tp.log_k, r1, &c1, &op1, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut dsig_binfield::BinTranscript::new(b"b1")).unwrap();
+        verify_umem_uniform(tp.log_k, r2, &c2, &op2, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut dsig_binfield::BinTranscript::new(b"b2")).unwrap();
     }
 }

@@ -80,7 +80,7 @@ mod tests {
         let mut t = BinTranscript::new(b"dsig-v2/sphincs-keccak-batch/v1");
         t.absorb_app_digest(b"envelope-binding", &binding);
         let (_, batch_proof) =
-            prove_committed(Variant::Keccak24, &inputs, BinTarget::Qrom128, &mut t).map_err(|_| BatchError::GkrPcs)?;
+            prove_committed(Variant::Keccak24, &inputs, BinTarget::Qrom128, dsig_binfield::Destination::Offchain, &mut t).map_err(|_| BatchError::GkrPcs)?;
         debug_assert_eq!(batch_proof.commitment.root, comm.root);
         env.proof_bytes = batch_proof.to_bytes();
         Ok((env, batch_proof))

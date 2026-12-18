@@ -189,11 +189,11 @@ fn tampered_messages_are_caught_where_they_are_checked() {
 fn committed_gkr_plus_binpcs_end_to_end() {
     let inputs = random_states(64, 99);
     for target in [BinTarget::Classical128, BinTarget::Qrom128] {
-        let (outs, proof) = prove_committed(Variant::Keccak24, &inputs, target, &mut transcript()).unwrap();
+        let (outs, proof) = prove_committed(Variant::Keccak24, &inputs, target, dsig_binfield::Destination::Offchain, &mut transcript()).unwrap();
         assert_eq!(outs.len(), 64);
         let bytes = proof.to_bytes();
         let decoded = BatchCommitProof::from_bytes(&bytes, proof.pcs.digest_width).expect("round-trip decode");
-        verify_committed_with_target(Variant::Keccak24, 64, target, &decoded.commitment, &decoded, &mut transcript()).unwrap();
+        verify_committed_with_target(Variant::Keccak24, 64, target, dsig_binfield::Destination::Offchain, &decoded.commitment, &decoded, &mut transcript()).unwrap();
         if target == BinTarget::Classical128 {
             // A Classical128 proof MUST be rejected by mandatory Qrom128 `verify_committed`!
             assert!(verify_committed(Variant::Keccak24, 64, &decoded.commitment, &decoded, &mut transcript()).is_err());
@@ -204,7 +204,7 @@ fn committed_gkr_plus_binpcs_end_to_end() {
         let mut bad = bytes.clone();
         bad[60] ^= 1;
         if let Some(p) = BatchCommitProof::from_bytes(&bad, proof.pcs.digest_width) {
-            assert!(verify_committed_with_target(Variant::Keccak24, 64, target, &decoded.commitment, &p, &mut transcript()).is_err());
+            assert!(verify_committed_with_target(Variant::Keccak24, 64, target, dsig_binfield::Destination::Offchain, &decoded.commitment, &p, &mut transcript()).is_err());
         }
     }
 }

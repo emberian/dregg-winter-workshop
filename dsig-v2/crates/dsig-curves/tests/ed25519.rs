@@ -117,11 +117,11 @@ fn measure_ed25519_proof() {
     let mut rng = XofRng::from_seed([1; 32]);
     let t0 = std::time::Instant::now();
     let proof =
-        prove_slab_circuit(&c, &io, &w, b"ed25519", BinZkProfile::Everyday80, &mut rng)
+        prove_slab_circuit(&c, &io, &w, b"ed25519", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut rng)
             .unwrap();
     let prove = t0.elapsed();
     let t1 = std::time::Instant::now();
-    verify_slab_circuit(&c, &io, b"ed25519", BinZkProfile::Everyday80, &proof).unwrap();
+    verify_slab_circuit(&c, &io, b"ed25519", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof).unwrap();
     println!(
         "ed25519: prove {:.2} s, verify {:.2} s, proof {} B",
         prove.as_secs_f64(),

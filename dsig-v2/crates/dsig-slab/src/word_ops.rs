@@ -6799,14 +6799,14 @@ mod tests {
             wiring.hidden_shape(&layout).mask_shape(),
         ];
         let mut tp_zk = BinTranscript::new(b"test-lean-wprg-zk");
-        let mut sp_zk = ZkSlabProver::commit(layout.clone(), &data_zk, &shapes, b"wprg-zk", &mut rng, &mut tp_zk).unwrap();
+        let mut sp_zk = ZkSlabProver::commit_uniform(layout.clone(), &data_zk, &shapes, b"wprg-zk", dsig_binfield::BinZkProfile::Everyday80, &crate::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut rng, &mut tp_zk).unwrap();
         let wp_zk = sp_zk.run_hidden(&word_co, &mut rng, &mut tp_zk).unwrap();
         let mp_zk = sp_zk.run_hidden(&mul_co, &mut rng, &mut tp_zk).unwrap();
         let wire_zk_p = sp_zk.run_hidden(&wiring, &mut rng, &mut tp_zk).unwrap();
         let open_zk = sp_zk.open_uniform(&mut tp_zk).unwrap();
 
         let mut tv_zk = BinTranscript::new(b"test-lean-wprg-zk");
-        let mut sv_zk = ZkSlabVerifier::new(layout.clone(), &shapes, &open_zk, b"wprg-zk", &mut tv_zk).unwrap();
+        let mut sv_zk = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &open_zk, b"wprg-zk", dsig_binfield::BinZkProfile::Everyday80, &crate::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut tv_zk).unwrap();
         sv_zk.run_hidden(&word_co, &wp_zk, &mut tv_zk).unwrap();
         sv_zk.run_hidden(&mul_co, &mp_zk, &mut tv_zk).unwrap();
         sv_zk.run_hidden(&wiring, &wire_zk_p, &mut tv_zk).unwrap();
@@ -6815,7 +6815,7 @@ mod tests {
         // The hiding prover refuses the false product.
         let bad_zk = fill(&false_ext, &mut rng);
         let mut tp_zk_bad = BinTranscript::new(b"test-lean-wprg-zk-bad");
-        let mut sp_zk_bad = ZkSlabProver::commit(layout.clone(), &bad_zk, &shapes, b"wprg-zk", &mut rng, &mut tp_zk_bad).unwrap();
+        let mut sp_zk_bad = ZkSlabProver::commit_uniform(layout.clone(), &bad_zk, &shapes, b"wprg-zk", dsig_binfield::BinZkProfile::Everyday80, &crate::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut rng, &mut tp_zk_bad).unwrap();
         let _ = sp_zk_bad.run_hidden(&word_co, &mut rng, &mut tp_zk_bad).unwrap();
         assert!(sp_zk_bad.run_hidden(&mul_co, &mut rng, &mut tp_zk_bad).is_err(), "a false product is refused in the hiding mode");
     }

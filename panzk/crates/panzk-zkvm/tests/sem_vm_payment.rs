@@ -136,7 +136,7 @@ fn verify(book: &SemVmProgram, before: Root, order: Order, receipt: &Receipt) ->
     let stmt = statement(order, before, receipt.next);
     let started = std::time::Instant::now();
     let proof = SemVmZkProof::from_bytes(&receipt.proof)?;
-    book.verify(&stmt, &proof, &SemHidingPolicy::new(PROFILE)).ok()?;
+    book.verify(&stmt, &proof, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).ok()?;
     eprintln!(
         "default decode + verify {} B: {:?}",
         receipt.proof.len(),
@@ -149,7 +149,7 @@ fn prove(book: &SemVmProgram, exec: &SemExecution, next: Root, seed: u8) -> Rece
     let started = std::time::Instant::now();
     // Reproducible measurements only. The fixed seed is unsuitable for live privacy.
     let proof = book
-        .prove(exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [seed; 32]))
+        .prove(exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain), [seed; 32]))
         .unwrap();
     eprint!("default {:?} ", started.elapsed());
     encode(exec, next, proof)
@@ -300,7 +300,7 @@ fn fallback_does_not_authenticate_the_initial_heap() {
     assert_eq!(exec.statement, expected);
     let receipt = prove(&book, &exec, new_balance.root(), 4);
     let proof = SemVmZkProof::from_bytes(&receipt.proof).unwrap();
-    book.verify(&exec.statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
+    book.verify(&exec.statement, &proof, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).unwrap();
     assert_eq!(verify(&book, MID.root(), SECOND, &receipt), None);
 }
 

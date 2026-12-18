@@ -102,8 +102,8 @@ fn run(prog: &SemVmProgram, blocks: &[Block], wrong: Option<(usize, usize)>) -> 
 }
 
 fn prove_verify(prog: &SemVmProgram, e: &SemExecution) -> Result<usize, SemVmError> {
-    let proof = prog.prove(e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x2c; 32]))?;
-    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80))?;
+    let proof = prog.prove(e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [0x2c; 32]))?;
+    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain))?;
     Ok(proof.to_bytes().len())
 }
 
@@ -189,8 +189,8 @@ fn chacha_block_forged_round_word_refused_by_region_rows() {
         tbl
     };
     // The first round sum of lane 0 altered: refused, by the regions coprocessor.
-    let p = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: forged() }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x5a; 32])).unwrap();
-    match prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Everyday80)) {
+    let p = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: forged() }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [0x5a; 32])).unwrap();
+    match prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)) {
         Err(SemVmError::Rejected { coprocessor, .. }) => assert_eq!(coprocessor, "regions"),
         other => panic!("forged block word accepted or refused elsewhere: {other:?}"),
     }
@@ -245,10 +245,10 @@ fn chacha_block_cost() {
         let r1 = tbl.layout.id("r1").unwrap();
         let r1_bits = 64 * tbl.layout.word_range(r1).len();
         let t0 = std::time::Instant::now();
-        let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x2c; 32])).unwrap();
+        let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [0x2c; 32])).unwrap();
         let t_prove = t0.elapsed();
         let t1 = std::time::Instant::now();
-        prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
+        prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).unwrap();
         let t_verify = t1.elapsed();
         println!(
             "blocks {n}: table 2^{} bits ({total_bits}), chacha_block segment {r1_bits} bits = {} per block, \

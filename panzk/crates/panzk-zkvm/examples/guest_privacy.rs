@@ -96,7 +96,7 @@ fn main() {
         .iter()
         .map(|m| m.slots)
         .sum();
-    let (plan, reserved) = resolve_uniform_plan(&layout, cop, BinTarget::Qrom148).unwrap();
+    let (plan, reserved) = resolve_uniform_plan(&layout, cop, BinTarget::Qrom148, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain)).unwrap();
     let width = 1 << plan.row_bits();
     let pads = 1 << plan.pad_bits;
     let slots = reserved.bank_words() / 5;

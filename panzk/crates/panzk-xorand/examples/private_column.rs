@@ -200,7 +200,7 @@ impl Statement {
         let mut rng = XofRng::from_seed(random());
         let mut t = self.transcript(g);
         let mut p =
-            ZkSlabProver::commit_uniform(layout, &data, &shapes, DOMAIN, PROFILE, &mut rng, &mut t)
+            ZkSlabProver::commit_uniform(layout, &data, &shapes, DOMAIN, PROFILE, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut rng, &mut t)
                 .unwrap();
         let gate = p.run_hidden(&co, &mut rng, &mut t).unwrap().to_bytes();
         let pins = p.run_hidden(&wiring, &mut rng, &mut t).unwrap();
@@ -228,7 +228,7 @@ impl Statement {
         let opening = ZkUniformOpening::from_bytes(r.rest())?;
         let mut t = self.transcript(&g);
         let mut v =
-            ZkSlabVerifier::new_uniform(layout, &shapes, &opening, DOMAIN, PROFILE, &mut t).ok()?;
+            ZkSlabVerifier::new_uniform(layout, &shapes, &opening, DOMAIN, PROFILE, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut t).ok()?;
         v.run_hidden(&co, &gate, &mut t).ok()?;
         v.run_hidden(&wiring, &pins, &mut t).ok()?;
         v.finish_uniform(&opening, &mut t).ok()

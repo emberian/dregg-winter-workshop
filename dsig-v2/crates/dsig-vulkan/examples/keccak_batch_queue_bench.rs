@@ -31,7 +31,7 @@ fn main() {
     let inputs = states(1 << log, log as u64);
     let prove = || {
         let (_, proof) =
-            prove_committed(Variant::Keccak24, &inputs, target, &mut BinTranscript::new(b"gkr-bench")).expect("prove");
+            prove_committed(Variant::Keccak24, &inputs, target, dsig_binfield::Destination::Offchain, &mut BinTranscript::new(b"gkr-bench")).expect("prove");
         proof.to_bytes()
     };
     let reference = prove();

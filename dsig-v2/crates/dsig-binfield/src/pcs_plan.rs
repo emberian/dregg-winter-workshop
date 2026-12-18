@@ -45,9 +45,6 @@ pub enum Destination {
     Offchain,
 }
 
-/// The destination of the callers that do not name one yet; it goes when the last caller moves.
-pub const DEFAULT_DESTINATION: Destination = Destination::Chain;
-
 /// The transparent rows of `target` for `dest`, every size.
 fn transparent_table(target: BinTarget, dest: Destination) -> &'static [BinPlan] {
     match (target, dest) {

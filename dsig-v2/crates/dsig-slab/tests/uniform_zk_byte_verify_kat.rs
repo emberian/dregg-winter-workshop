@@ -136,18 +136,18 @@ fn make_case(
     seed: u8,
 ) -> ProofKat {
     let mut rng = XofRng::from_seed([seed; 32]);
-    let proof = prove_slab_circuit(circuit, pub_io, witness, b"", profile, &mut rng)
+    let proof = prove_slab_circuit(circuit, pub_io, witness, b"", profile, dsig_binfield::Destination::Chain, &mut rng)
         .expect("honest prove");
     let wire = proof.to_wire_bytes();
     let decoded = SlabCircuitProof::from_wire_bytes(&wire).expect("canonical decode");
     assert_eq!(decoded, proof);
-    verify_slab_circuit(circuit, pub_io, b"", profile, &decoded)
+    verify_slab_circuit(circuit, pub_io, b"", profile, dsig_binfield::Destination::Chain, &decoded)
         .expect("honest verify");
 
     // 1. PubIo 1-bit flip must fail in Rust.
     let mut bad_pub = pub_io.to_vec();
     bad_pub[0] ^= 1;
-    assert!(verify_slab_circuit(circuit, &bad_pub, b"", profile, &decoded).is_err());
+    assert!(verify_slab_circuit(circuit, &bad_pub, b"", profile, dsig_binfield::Destination::Chain, &decoded).is_err());
 
     // 2. ZKU1 magic offset (locate `b"ZKU1\0\0\0\0"`).
     let off_zku1_magic = wire
@@ -164,7 +164,7 @@ fn make_case(
     b_outer[off_outer_sc] ^= 1;
     let p_outer = SlabCircuitProof::from_wire_bytes(&b_outer).expect("tampered outer decodes");
     assert_ne!(p_outer.and_proof.inner().outer[0][0], proof.and_proof.inner().outer[0][0]);
-    assert!(verify_slab_circuit(circuit, pub_io, b"", profile, &p_outer).is_err());
+    assert!(verify_slab_circuit(circuit, pub_io, b"", profile, dsig_binfield::Destination::Chain, &p_outer).is_err());
 
     // 4. Inner degree-2 sumcheck coefficient 1-bit flip.
     let outer_rounds = proof.and_proof.inner().outer.len();
@@ -173,7 +173,7 @@ fn make_case(
     b_inner[off_inner_sc] ^= 1;
     let p_inner = SlabCircuitProof::from_wire_bytes(&b_inner).expect("tampered inner decodes");
     assert_ne!(p_inner.and_proof.inner().inner[0][0], proof.and_proof.inner().inner[0][0]);
-    assert!(verify_slab_circuit(circuit, pub_io, b"", profile, &p_inner).is_err());
+    assert!(verify_slab_circuit(circuit, pub_io, b"", profile, dsig_binfield::Destination::Chain, &p_inner).is_err());
 
     // 5. Wiring sumcheck coefficient 1-bit flip, at the one place the wire holds the first
     // round's first coefficient.
@@ -189,7 +189,7 @@ fn make_case(
     b_wir[off_wiring_sc] ^= 1;
     let p_wir = SlabCircuitProof::from_wire_bytes(&b_wir).expect("tampered wiring decodes");
     assert_ne!(p_wir.wiring_proof.inner().parts[0].rounds[0][0], proof.wiring_proof.inner().parts[0].rounds[0][0]);
-    assert!(verify_slab_circuit(circuit, pub_io, b"", profile, &p_wir).is_err());
+    assert!(verify_slab_circuit(circuit, pub_io, b"", profile, dsig_binfield::Destination::Chain, &p_wir).is_err());
 
     // 6. ClaimBatch degree-2 sumcheck coefficient 1-bit flip (`ZKU1` [8] + `profile` [8] + `root` [48] + `rounds` [8]).
     let off_batch_sc = off_zku1_magic + 72;
@@ -197,7 +197,7 @@ fn make_case(
     b_batch[off_batch_sc] ^= 1;
     let p_batch = SlabCircuitProof::from_wire_bytes(&b_batch).expect("tampered batch decodes");
     assert_ne!(p_batch.opening, proof.opening);
-    assert!(verify_slab_circuit(circuit, pub_io, b"", profile, &p_batch).is_err());
+    assert!(verify_slab_circuit(circuit, pub_io, b"", profile, dsig_binfield::Destination::Chain, &p_batch).is_err());
 
     // 7. BinPcs stage-0 base query fiber 1-bit flip.
     let mut p_fiber = proof.clone();
@@ -208,7 +208,7 @@ fn make_case(
     }
     let (off_pcs_fiber, mask) = find_first_diff(&wire, &p_fiber.to_wire_bytes());
     assert_eq!(mask, 1);
-    assert!(verify_slab_circuit(circuit, pub_io, b"", profile, &p_fiber).is_err());
+    assert!(verify_slab_circuit(circuit, pub_io, b"", profile, dsig_binfield::Destination::Chain, &p_fiber).is_err());
 
     ProofKat {
         name: name.to_string(),

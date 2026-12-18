@@ -70,7 +70,7 @@ use std::sync::OnceLock;
 
 use dsig_binfield::pcs::uniform::{MIN_UNIFORM_ROWS_128, UniformPlan};
 use dsig_binfield::pcs::{FiberWire, OpeningEncoding, WORD_CLAIM_INDEX_BITS};
-use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinPcsParams, BinTarget, BinTranscript, BinZkProfile};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinPcsParams, BinTarget, BinTranscript, BinZkProfile, Destination};
 use dsig_compress::{SlabOuterLabParams, SlabOuterLabProof, SlabOuterLabProver, SlabOuterLabVerifier};
 use dsig_field::keccak::{DOMAIN_SEM_BOOK, RC, State as DuplexState, keccak_p, round as keccak_round};
 use dsig_field::rng::XofRng;
@@ -161,11 +161,13 @@ pub const SMALL_TABLE_ROWS: [SmallTableRow; 6] = [
 pub const COMPACT_TABLE_ROWS: [SmallTableRow; 3] =
     [SmallTableRow::new(19, 9, &[5], 8, 16), SmallTableRow::new(20, 9, &[6], 8, 18), SmallTableRow::new(21, 9, &[6], 9, 16)];
 
-/// Local policy, never supplied by the proof: the profile, the small-table openings tried before
-/// the slab's plan table, and the protocol label.
+/// Local policy, never supplied by the proof: the profile, the destination whose plan table a
+/// table that fits no small-table row takes, the small-table openings tried before that table,
+/// and the protocol label.
 #[derive(Clone)]
 struct SemZkSchedule {
     profile: BinZkProfile,
+    dest: Destination,
     rows: Vec<SmallTableRow>,
     /// Whether a table that fits no row may fall back to the slab's plan table.
     plan_table: bool,
@@ -183,15 +185,23 @@ pub(crate) struct SemOpeningPlan {
 }
 
 impl SemZkSchedule {
-    fn standard(profile: BinZkProfile, oblivious: bool) -> Self {
+    fn standard(profile: BinZkProfile, dest: Destination, oblivious: bool) -> Self {
         let protocol = if oblivious { PROTOCOL_ZK_OBLIVIOUS } else { PROTOCOL_ZK };
         // `Qrom148` has no Lean rows beside the plan table's.
         let rows = if profile == BinZkProfile::Qrom148 { Vec::new() } else { SMALL_TABLE_ROWS.to_vec() };
-        Self { profile, rows, plan_table: true, protocol }
+        Self { profile, dest, rows, plan_table: true, protocol }
     }
 
+    /// The compact schedule never takes the plan table; its rows are the EVM JoinSplit's
+    /// (`Dsig.ConcreteSecurity.BinPcsPlan.evmJoinSplit`), chosen for a chain verifier.
     fn compact() -> Self {
-        Self { profile: BinZkProfile::Standard128, rows: COMPACT_TABLE_ROWS.to_vec(), plan_table: false, protocol: PROTOCOL_ZK_COMPACT }
+        Self {
+            profile: BinZkProfile::Standard128,
+            dest: Destination::Chain,
+            rows: COMPACT_TABLE_ROWS.to_vec(),
+            plan_table: false,
+            protocol: PROTOCOL_ZK_COMPACT,
+        }
     }
 
     /// The opening of a table with `layout` and `cop_slots` coprocessor mask slots: the first row
@@ -225,7 +235,7 @@ impl SemZkSchedule {
         if !self.plan_table {
             return Err(SemVmError::Prove("zk commit: TableSize".into()));
         }
-        let (plan, reserved) = dsig_slab::zk::resolve_uniform_plan(layout, cop_slots, target)
+        let (plan, reserved) = dsig_slab::zk::resolve_uniform_plan(layout, cop_slots, target, &dsig_slab::zk::PlanChoice::Table(self.dest))
             .map_err(|e| SemVmError::Layout(format!("uniform plan: {e:?}")))?;
         Ok(SemOpeningPlan { plan, reserved, pinned: None, wire: FiberWire::Full })
     }
@@ -5215,8 +5225,8 @@ impl SemVmProgram {
     /// public shape, for sizing and reports. Nothing is proved.
     pub fn zk_opening_shape(&self, exec: &SemExecution, policy: &SemHidingPolicy<'_>) -> Result<SemOpeningShape, SemVmError> {
         let (shape, schedule) = match *policy {
-            SemHidingPolicy::Standard { profile, envelope: None } => (self.compute_shape(exec, true, false), SemZkSchedule::standard(profile, false)),
-            SemHidingPolicy::Standard { profile, envelope: Some(envelope) } => (envelope.to_trace_shape(self)?, SemZkSchedule::standard(profile, true)),
+            SemHidingPolicy::Standard { profile, dest, envelope: None } => (self.compute_shape(exec, true, false), SemZkSchedule::standard(profile, dest, false)),
+            SemHidingPolicy::Standard { profile, dest, envelope: Some(envelope) } => (envelope.to_trace_shape(self)?, SemZkSchedule::standard(profile, dest, true)),
             SemHidingPolicy::Compact => (self.compute_shape(exec, true, false), SemZkSchedule::compact()),
         };
         self.validate_shape(&shape, true)?;
@@ -5292,16 +5302,16 @@ impl SemVmProgram {
         seed: [u8; 32],
     ) -> Result<SemVmZkProof, SemVmError> {
         match *policy {
-            SemHidingPolicy::Standard { profile, envelope: None } => {
+            SemHidingPolicy::Standard { profile, dest, envelope: None } => {
                 let shape = self.compute_shape(exec, true, false);
-                self.prove_zk_with_shape(exec, &exec.statement, shape, None, SemZkSchedule::standard(profile, false), seed, None)
+                self.prove_zk_with_shape(exec, &exec.statement, shape, None, SemZkSchedule::standard(profile, dest, false), seed, None)
             }
-            SemHidingPolicy::Standard { profile, envelope: Some(envelope) } => {
+            SemHidingPolicy::Standard { profile, dest, envelope: Some(envelope) } => {
                 envelope.check_execution_fits_for(self, exec)?;
                 let shape = envelope.to_trace_shape(self)?;
                 let bucket = envelope.resolved_fuel_bucket(self);
                 let pub_stmt = envelope.quantize_statement(self, &exec.statement);
-                self.prove_zk_with_shape(exec, &pub_stmt, shape, Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, true), seed, None)
+                self.prove_zk_with_shape(exec, &pub_stmt, shape, Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, dest, true), seed, None)
             }
             SemHidingPolicy::Compact => {
                 let shape = self.compute_shape(exec, true, false);
@@ -5365,10 +5375,10 @@ impl SemVmProgram {
         let profile = BinZkProfile::Standard128;
         let target = dsig_slab::zk::uniform_target(profile);
         let start = std::time::Instant::now();
-        let baseline = self.prove(exec, &SemProveOptions::new(SemHidingPolicy::new(profile), [0x90; 32])).unwrap();
+        let baseline = self.prove(exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0x90; 32])).unwrap();
         let prove = start.elapsed();
         let start = std::time::Instant::now();
-        self.verify(&exec.statement, &baseline, &SemHidingPolicy::new(profile)).unwrap();
+        self.verify(&exec.statement, &baseline, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).unwrap();
         let verify = start.elapsed();
         eprintln!("RV64 default proof={} opening={} prove={prove:.2?} verify={verify:.2?}",
             baseline.to_bytes().len(), baseline.opening.to_bytes().len());
@@ -5556,13 +5566,13 @@ impl SemVmProgram {
         const MAX_GP_RETRIES: usize = 16;
         for _ in 0..MAX_GP_RETRIES {
             let mut t = BinTranscript::new(schedule.protocol);
-            let mut sp = ZkSlabProver::commit_uniform_with_plan(
+            let mut sp = ZkSlabProver::commit_uniform(
                 layout.clone(),
                 &data_words,
                 &shapes,
                 &stmt_bytes,
                 schedule.profile,
-                &dsig_slab::zk::PlanChoice::pinned_or_default(opening_plan.pinned.clone()),
+                &dsig_slab::zk::PlanChoice::pinned_or(opening_plan.pinned.clone(), schedule.dest),
                 &mut rng,
                 &mut t,
             )
@@ -5643,10 +5653,10 @@ impl SemVmProgram {
         proof: &SemVmZkProof,
     ) -> Result<(), SemVmError> {
         match *policy {
-            SemHidingPolicy::Standard { profile, envelope: None } => {
-                self.verify_zk_inner(stmt, None, None, SemZkSchedule::standard(profile, false), proof)
+            SemHidingPolicy::Standard { profile, dest, envelope: None } => {
+                self.verify_zk_inner(stmt, None, None, SemZkSchedule::standard(profile, dest, false), proof)
             }
-            SemHidingPolicy::Standard { profile, envelope: Some(envelope) } => {
+            SemHidingPolicy::Standard { profile, dest, envelope: Some(envelope) } => {
                 let expected_shape = envelope.to_trace_shape(self)?;
                 let bucket = envelope.resolved_fuel_bucket(self);
                 let expected_fuel_out = stmt.fuel_limit.saturating_sub(bucket.fuel_envelope);
@@ -5656,7 +5666,7 @@ impl SemVmProgram {
                         stmt.fuel_out
                     )));
                 }
-                self.verify_zk_inner(stmt, Some(&expected_shape), Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, true), proof)
+                self.verify_zk_inner(stmt, Some(&expected_shape), Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, dest, true), proof)
             }
             SemHidingPolicy::Compact => self.verify_zk_inner(stmt, None, None, SemZkSchedule::compact(), proof),
         }
@@ -5734,13 +5744,13 @@ impl SemVmProgram {
         let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
         let opening_plan = verify_traced("opening plan", || schedule.opening_plan(layout, cop_slots))?;
         let mut sv = verify_traced("bind", || {
-            ZkSlabVerifier::new_uniform_with_plan(
+            ZkSlabVerifier::new_uniform(
                 layout.clone(),
                 &shapes,
                 opening,
                 &stmt_bytes,
                 schedule.profile,
-                &dsig_slab::zk::PlanChoice::pinned_or_default(opening_plan.pinned),
+                &dsig_slab::zk::PlanChoice::pinned_or(opening_plan.pinned, schedule.dest),
                 &mut t,
             )
         })
@@ -6070,7 +6080,7 @@ impl SemVmProgram {
             return Err(SemVmError::Opening("profile mismatch".into()));
         }
         let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
-        let SemOpeningPlan { plan: uplan, reserved, wire, pinned } = SemZkSchedule::standard(profile, false).opening_plan(layout, cop_slots)?;
+        let SemOpeningPlan { plan: uplan, reserved, wire, pinned } = SemZkSchedule::standard(profile, Destination::Chain, false).opening_plan(layout, cop_slots)?;
         if pinned.is_some() && inline.is_some() {
             // A registered book that consumes the opening verifies the plan table's shapes only:
             // its children are proved at `Qrom148` (`DagPcdSecurityBudget::node_zk_profile` under
@@ -6676,13 +6686,16 @@ impl SemVerifyPolicy for SemHidingPolicy<'_> {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SemBinPcsPolicy {
     pub target: BinTarget,
+    /// Where the proof goes, which picks `target`'s row (`BinPcsParams::for_destination`).
+    pub dest: Destination,
     pub encoding: OpeningEncoding,
 }
 
 impl SemBinPcsPolicy {
-    /// `target` under [`OpeningEncoding::Merged`], for proofs a native verifier reads.
-    pub fn new(target: BinTarget) -> Self {
-        Self { target, encoding: OpeningEncoding::Merged }
+    /// `target`'s row for `dest` under [`OpeningEncoding::Merged`], for proofs a native verifier
+    /// reads.
+    pub fn new(target: BinTarget, dest: Destination) -> Self {
+        Self { target, dest, encoding: OpeningEncoding::Merged }
     }
 
     /// The same target under `encoding` ([`OpeningEncoding::CanopyPaths`] for proofs a program
@@ -6693,7 +6706,7 @@ impl SemBinPcsPolicy {
 
     /// The opening parameters of a table with this layout.
     fn params(&self, layout: &Layout) -> Result<BinPcsParams, String> {
-        Ok(BinPcsParams::for_target(layout.committed_vars(), self.target)
+        Ok(BinPcsParams::for_destination(layout.committed_vars(), self.target, self.dest)
             .map_err(|e| format!("params: {e:?}"))?
             .with_encoding(self.encoding))
     }
@@ -6721,7 +6734,9 @@ pub enum SemHidingPolicy<'a> {
     /// With an envelope the proof is control-flow oblivious: padded to the public
     /// [`CondSClkEnvelope`], its remaining fuel quantized to the envelope's bucket. Its receiver
     /// verifies against `envelope.quantize_statement(program, &exec.statement)`.
-    Standard { profile: BinZkProfile, envelope: Option<&'a CondSClkEnvelope> },
+    ///
+    /// `dest` picks the plan table's rows for a table that fits no small-table row.
+    Standard { profile: BinZkProfile, dest: Destination, envelope: Option<&'a CondSClkEnvelope> },
     /// The compact `Standard128` schedule: the first of [`COMPACT_TABLE_ROWS`] that holds the
     /// table, a code eight times that of [`Self::Standard`] for the fewest proof bytes, under its
     /// own protocol label, so the receiver of one schedule refuses a proof of the other. The data
@@ -6731,14 +6746,16 @@ pub enum SemHidingPolicy<'a> {
 }
 
 impl<'a> SemHidingPolicy<'a> {
-    /// The standard schedule at `profile`, publishing the trace's size classes.
-    pub fn new(profile: BinZkProfile) -> Self {
-        Self::Standard { profile, envelope: None }
+    /// The standard schedule at `profile` for a proof that goes to `dest`, publishing the trace's
+    /// size classes.
+    pub fn new(profile: BinZkProfile, dest: Destination) -> Self {
+        Self::Standard { profile, dest, envelope: None }
     }
 
-    /// The standard schedule at `profile`, padded to the public `envelope`.
-    pub fn oblivious(profile: BinZkProfile, envelope: &'a CondSClkEnvelope) -> Self {
-        Self::Standard { profile, envelope: Some(envelope) }
+    /// The standard schedule at `profile` for a proof that goes to `dest`, padded to the public
+    /// `envelope`.
+    pub fn oblivious(profile: BinZkProfile, dest: Destination, envelope: &'a CondSClkEnvelope) -> Self {
+        Self::Standard { profile, dest, envelope: Some(envelope) }
     }
 }
 
@@ -7522,19 +7539,19 @@ mod tests {
         let target = BinTarget::Everyday80;
         assert_eq!(stmt.outcome, SemOutcome::Ok);
         for encoding in [OpeningEncoding::Merged, OpeningEncoding::CanopyPaths] {
-            let proof = program.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(target).with_encoding(encoding), [29; 32])).unwrap();
-            program.verify(stmt, &proof, &SemBinPcsPolicy::new(target).with_encoding(encoding)).unwrap();
-            let (params, claims, state) = program.binpcs_opening_input(stmt, &SemBinPcsPolicy::new(target).with_encoding(encoding), &proof).unwrap();
+            let proof = program.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain).with_encoding(encoding), [29; 32])).unwrap();
+            program.verify(stmt, &proof, &SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain).with_encoding(encoding)).unwrap();
+            let (params, claims, state) = program.binpcs_opening_input(stmt, &SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain).with_encoding(encoding), &proof).unwrap();
             let expected = binpcs_opening_stmt_digest(&params, &state, &proof.opening.commitment.root, &claims);
-            let (advice, _) = program.collect_binpcs_deferred_advice(stmt, &SemBinPcsPolicy::new(target).with_encoding(encoding), &proof).unwrap();
+            let (advice, _) = program.collect_binpcs_deferred_advice(stmt, &SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain).with_encoding(encoding), &proof).unwrap();
             if encoding == OpeningEncoding::Merged {
-                assert_eq!(program.collect_binpcs_deferred_advice(stmt, &SemBinPcsPolicy::new(target), &proof).unwrap().0, advice);
+                assert_eq!(program.collect_binpcs_deferred_advice(stmt, &SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain), &proof).unwrap().0, advice);
             } else {
-                assert!(program.collect_binpcs_deferred_advice(stmt, &SemBinPcsPolicy::new(target), &proof).is_err());
+                assert!(program.collect_binpcs_deferred_advice(stmt, &SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain), &proof).is_err());
             }
             for opening_now in [false, true] {
                 let mut acc = CarriedMatrixAccumulator::new();
-                let (digest, oracles) = program.verify_binpcs_deferred(stmt, &SemBinPcsPolicy::new(target).with_encoding(encoding), &proof, &advice, opening_now, &mut acc).unwrap();
+                let (digest, oracles) = program.verify_binpcs_deferred(stmt, &SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain).with_encoding(encoding), &proof, &advice, opening_now, &mut acc).unwrap();
                 assert_eq!(digest, expected);
                 assert!(!acc.is_empty());
                 let mut pending = acc.into_grouped_by_matrix();
@@ -7678,8 +7695,8 @@ mod tests {
 
         let run = |e: &SemExecution| -> Result<(), String> {
             let tbl = prog.assemble_plain_table(e, false).map_err(|x| format!("{x:?}"))?;
-            let proof = prog.prove(SemProveInput::PlainTable { statement: &e.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [3; 32])).map_err(|x| format!("{x:?}"))?;
-            prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).map_err(|x| format!("{x:?}"))
+            let proof = prog.prove(SemProveInput::PlainTable { statement: &e.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [3; 32])).map_err(|x| format!("{x:?}"))?;
+            prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).map_err(|x| format!("{x:?}"))
         };
         // The exec links alone on the assembled table (the same table `run` proves).
         let link_only = |e: &SemExecution| -> Result<(), String> {
@@ -7809,8 +7826,8 @@ mod tests {
         arena.extend([0, 5]);
         let exec = prog.execute(0, root, 0, 1 << 20, [1, 2, 3, 4], arena).unwrap();
         assert_eq!(exec.statement.outcome, SemOutcome::Ok);
-        let honest = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [9; 32])).unwrap();
-        prog.verify(&exec.statement, &honest, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
+        let honest = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [9; 32])).unwrap();
+        prog.verify(&exec.statement, &honest, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).unwrap();
 
         // The root activation is lane 0 of region 0 (its chain is laid out first).
         let r0 = &prog.regions[0];
@@ -7826,8 +7843,8 @@ mod tests {
         assert_eq!((lane[port.en_word], lane[port.addr_word.unwrap()]), (u64::MAX, far));
 
         let tbl = prog.assemble_plain_table(&lie, false).unwrap();
-        let forged = prog.prove(SemProveInput::PlainTable { statement: &lie.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [9; 32])).unwrap();
-        let err = format!("{:?}", prog.verify(&lie.statement, &forged, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap_err());
+        let forged = prog.prove(SemProveInput::PlainTable { statement: &lie.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [9; 32])).unwrap();
+        let err = format!("{:?}", prog.verify(&lie.statement, &forged, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).unwrap_err());
         assert!(err.contains("arena_link"), "{err}");
     }
 
@@ -7845,8 +7862,8 @@ mod tests {
         assert_eq!(exec.statement.outcome, SemOutcome::Ok);
         assert_eq!(exec.activation_counts, vec![1, 1, 0, 2]);
         let profile = BinZkProfile::Everyday80;
-        let honest = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [5; 32])).unwrap();
-        prog.verify(&exec.statement, &honest, &SemHidingPolicy::new(profile)).unwrap();
+        let honest = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [5; 32])).unwrap();
+        prog.verify(&exec.statement, &honest, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).unwrap();
 
         // The root lane (`dispatch`, region 0) and its call into `branch_even` (region 1): one
         // activation, so the callee's segment is that one lane and holds no other word.
@@ -7937,10 +7954,10 @@ mod tests {
         // Verifier-side refusal: mutating `exec_link` in the honest hiding proof is refused.
         let mut bad_link = honest.clone();
         bad_link.exec_links[0].tamper_for_test(|inner, _, _, _| inner.rv += BinExt::ONE);
-        assert!(prog.verify(&exec.statement, &bad_link, &SemHidingPolicy::new(profile)).is_err());
+        assert!(prog.verify(&exec.statement, &bad_link, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).is_err());
         let mut bad_prod = honest;
         bad_prod.exec_links[0].tamper_for_test(|_, products, _, _| products[0] += BinExt::ONE);
-        assert!(prog.verify(&exec.statement, &bad_prod, &SemHidingPolicy::new(profile)).is_err());
+        assert!(prog.verify(&exec.statement, &bad_prod, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).is_err());
     }
 
     /// The word rows of the hiding mode (the entry's, the regions', the sponge's) at the level of
@@ -7987,7 +8004,7 @@ mod tests {
             prog.prove_zk_with_shape(&exec, &exec.statement, shape.clone(), None, SemZkSchedule::standard(profile, false), [7; 32], tamper)
         };
         let honest = prove(None).unwrap();
-        prog.verify(&exec.statement, &honest, &SemHidingPolicy::new(profile)).unwrap();
+        prog.verify(&exec.statement, &honest, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).unwrap();
         // The regions batch holds the entry, the one active region and the sponge's rows.
         assert_eq!(honest.regions.inner().num_regions(), 3);
 
@@ -8035,7 +8052,7 @@ mod tests {
         for (what, change) in changes {
             let mut bad = honest.clone();
             change(&mut bad);
-            match prog.verify(&exec.statement, &bad, &SemHidingPolicy::new(profile)) {
+            match prog.verify(&exec.statement, &bad, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)) {
                 Err(SemVmError::Opening(_)) | Err(SemVmError::Rejected { .. }) => {}
                 other => panic!("{what}: {other:?}"),
             }
@@ -8048,9 +8065,9 @@ mod tests {
         SKIP_CHECK.with(|c| c.set(skip));
         let out = (|| {
             let tbl = prog.assemble_plain_table(e, false).map_err(|x| format!("{x:?}"))?;
-            let proof = prog.prove(SemProveInput::PlainTable { statement: &e.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [7; 32])).map_err(|x| format!("{x:?}"))?;
+            let proof = prog.prove(SemProveInput::PlainTable { statement: &e.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [7; 32])).map_err(|x| format!("{x:?}"))?;
             let proof = SemVmBinPcsProof::from_bytes(&proof.to_bytes()).ok_or("codec")?;
-            prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).map_err(|x| format!("{x:?}"))
+            prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).map_err(|x| format!("{x:?}"))
         })();
         SKIP_CHECK.with(|c| c.set(""));
         out
@@ -9039,22 +9056,22 @@ mod tests {
         let first = |e: &SemExecution| prog.zk_prover_rng(e, &e.statement, &shape, None, seed).next_u64();
         assert_eq!(first(&a), first(&a));
         assert_ne!(first(&a), first(&b), "one seed, two executions");
-        let pa = prog.prove(&a, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), seed)).unwrap();
+        let pa = prog.prove(&a, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain), seed)).unwrap();
         assert_eq!(
             pa,
-            prog.prove(&a, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), seed)).unwrap(),
+            prog.prove(&a, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain), seed)).unwrap(),
             "one fixed seed, one execution: one proof"
         );
         // The default entry point draws operating-system entropy: one caller value and one
         // execution give two unrelated proofs, both accepted.
         let (fa, fb) = (
-            prog.prove(&a, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Everyday80), seed)).unwrap(),
-            prog.prove(&a, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Everyday80), seed)).unwrap(),
+            prog.prove(&a, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain), seed)).unwrap(),
+            prog.prove(&a, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain), seed)).unwrap(),
         );
         assert_ne!(fa.opening.commitment_root(), fb.opening.commitment_root(), "fresh entropy per proof");
         assert_ne!(fa.opening.commitment_root(), pa.opening.commitment_root(), "never the fixed-seed proof");
-        prog.verify(&a.statement, &fa, &SemHidingPolicy::new(BinZkProfile::Everyday80)).unwrap();
-        prog.verify(&a.statement, &fb, &SemHidingPolicy::new(BinZkProfile::Everyday80)).unwrap();
+        prog.verify(&a.statement, &fa, &SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain)).unwrap();
+        prog.verify(&a.statement, &fb, &SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain)).unwrap();
     }
 
     /// A statement names its program by the book's digest. A proof made for one book is refused
@@ -9082,10 +9099,10 @@ mod tests {
             let out = (|| {
                 let tbl = a.assemble_plain_table(&exec, false).map_err(|x| format!("prove: {x:?}"))?;
                 let proof = a
-                    .prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [7; 32]))
+                    .prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [7; 32]))
                     .map_err(|x| format!("prove: {x:?}"))?;
-                a.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).map_err(|x| format!("own book: {x:?}"))?;
-                b.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).map_err(|x| format!("{x:?}"))
+                a.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).map_err(|x| format!("own book: {x:?}"))?;
+                b.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).map_err(|x| format!("{x:?}"))
             })();
             SKIP_CHECK.with(|c| c.set(""));
             out
@@ -9095,9 +9112,9 @@ mod tests {
         cross("book").expect("without the digest nothing tells the two books apart");
 
         // The hiding mode binds the program the same way.
-        let zk = a.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), [8; 32])).unwrap();
-        a.verify(&exec.statement, &zk, &SemHidingPolicy::new(BinZkProfile::Everyday80)).unwrap();
-        assert!(b.verify(&exec.statement, &zk, &SemHidingPolicy::new(BinZkProfile::Everyday80)).is_err());
+        let zk = a.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain), [8; 32])).unwrap();
+        a.verify(&exec.statement, &zk, &SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain)).unwrap();
+        assert!(b.verify(&exec.statement, &zk, &SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain)).is_err());
     }
 
     /// Rust's digest of every embedded book is the one Lean computes (`SemVmBookDigest.bookDigest`,
@@ -9148,10 +9165,10 @@ mod tests {
         assert_eq!(exec.statement.ret0, static_reads_ref(n, s0));
 
         let profile = BinZkProfile::Everyday80;
-        let proof = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x41; 32])).unwrap();
+        let proof = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0x41; 32])).unwrap();
         assert!(proof.adjacent.is_some());
         assert!(proof.exec_links.len() <= 1, "both carried-input chain heads are row-0 anchored in adjacent_link: no lookup of a wider record");
-        prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile)).unwrap();
+        prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).unwrap();
 
         // Lies consistent with every region's own rows: refused specifically by `adjacent_link`.
         for (what, lie) in [
@@ -9159,14 +9176,14 @@ mod tests {
             ("broadcast", static_reads_lie(&prog, n, s0, (2, 1, 0, 6, 1))),
             ("forged_chain", static_reads_forged_chain(&prog, n, s0, s1)),
         ] {
-            let err = format!("{:?}", prog.prove(&lie, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x42; 32])).expect_err(what));
+            let err = format!("{:?}", prog.prove(&lie, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0x42; 32])).expect_err(what));
             assert!(err.contains("adjacent_link") && err.contains("Masks"), "{what}: {err}");
         }
 
         // Tampered `adjacent` proof rejected by `verify_zk`.
         let mut bad_adj = proof;
         bad_adj.adjacent.as_mut().unwrap().tamper_for_test(|inner, _, _, _| inner.hosts[0].shift_vals[0] += BinExt::ONE);
-        assert!(prog.verify(&exec.statement, &bad_adj, &SemHidingPolicy::new(profile)).is_err());
+        assert!(prog.verify(&exec.statement, &bad_adj, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).is_err());
     }
 
     /// Public-table reads (`SemEffect::TableRead` -> `AdjacentLinkCo` with `RecordSource::Public`)
@@ -9192,18 +9209,18 @@ mod tests {
                 target,
                 table: table.clone(),
             }));
-            let proof = prog.prove(&honest, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x43; 32])).unwrap();
+            let proof = prog.prove(&honest, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0x43; 32])).unwrap();
             assert!(proof.adjacent.is_some());
-            prog.verify(&honest.statement, &proof, &SemHidingPolicy::new(profile)).unwrap();
+            prog.verify(&honest.statement, &proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).unwrap();
 
             // A lane holding a different `arg1` disagrees with the public table -> refused at `adjacent_link`.
-            let err = format!("{:?}", prog.prove(&lie, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x44; 32])).expect_err("wrong public-table value"));
+            let err = format!("{:?}", prog.prove(&lie, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0x44; 32])).expect_err("wrong public-table value"));
             assert!(err.contains("adjacent_link") && err.contains("Masks"), "{target:?}: {err}");
 
             // Tampered proof rejected by `verify_zk`.
             let mut bad = proof;
             bad.adjacent.as_mut().unwrap().tamper_for_test(|_, products, _, _| products[0] += BinExt::ONE);
-            assert!(prog.verify(&honest.statement, &bad, &SemHidingPolicy::new(profile)).is_err());
+            assert!(prog.verify(&honest.statement, &bad, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).is_err());
         }
     }
 
@@ -9247,13 +9264,13 @@ mod tests {
         let tiled_layout = prog.zk_layout(&exec).unwrap();
         assert!(tiled_layout.is_tiled());
 
-        let proof = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0xA1; 32])).unwrap();
+        let proof = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain), [0xA1; 32])).unwrap();
         assert_eq!(proof.opening.profile(), profile);
 
         // Both verifiers must consume exactly the same pre-opening
         // transcript, including every squeeze and full permutation state.
         use dsig_field::duplex::with_duplex_tap;
-        let (native, full) = with_duplex_tap(|| prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile)));
+        let (native, full) = with_duplex_tap(|| prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain)));
         native.unwrap();
         let (recorded, prefix) = with_duplex_tap(|| prog.verify_zk_and_record(&exec.statement, profile, &proof));
         let trace = recorded.unwrap();
@@ -9271,7 +9288,7 @@ mod tests {
         let mut extra = proof.clone();
         extra.exec_links.push(proof.hash_link.clone().unwrap());
         for wrong_shape in [missing, extra] {
-            assert!(matches!(prog.verify(&exec.statement, &wrong_shape, &SemHidingPolicy::new(profile)),
+            assert!(matches!(prog.verify(&exec.statement, &wrong_shape, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)),
                 Err(SemVmError::Rejected { coprocessor, .. }) if coprocessor == "shape"));
             let (bad, tap) = with_duplex_tap(|| prog.verify_zk_and_record(&exec.statement, profile, &wrong_shape));
             assert!(matches!(bad, Err(SemVmError::Rejected { coprocessor, .. }) if coprocessor == "shape"));
@@ -9279,11 +9296,11 @@ mod tests {
         }
 
         // Profile mismatch refused.
-        assert!(prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(BinZkProfile::Standard128)).is_err());
+        assert!(prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(BinZkProfile::Standard128, dsig_binfield::Destination::Offchain)).is_err());
         // Wrong statement refused.
         let mut wrong_stmt = exec.statement.clone();
         wrong_stmt.ret0 ^= 1;
-        assert!(prog.verify(&wrong_stmt, &proof, &SemHidingPolicy::new(profile)).is_err());
+        assert!(prog.verify(&wrong_stmt, &proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).is_err());
 
         // Tampered proof components refused across coprocessors and opening.
         let changes: [(&str, &dyn Fn(&mut SemVmZkProof)); 6] = [
@@ -9300,7 +9317,7 @@ mod tests {
         for (what, change) in changes {
             let mut bad = proof.clone();
             change(&mut bad);
-            assert!(prog.verify(&exec.statement, &bad, &SemHidingPolicy::new(profile)).is_err(), "{what} tamper must be refused");
+            assert!(prog.verify(&exec.statement, &bad, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).is_err(), "{what} tamper must be refused");
         }
 
         // False witness row refused by honest prover (`Masks`).
@@ -9317,28 +9334,28 @@ mod tests {
         // Forced `GeneralPosition` restart: attempt 0 aborts on GP, attempt 1 draws fresh uniform words
         // producing a DIFFERENT commitment root at header item #7 and verifies cleanly!
         dsig_slab::zk::set_force_general_position_fails_for_test(1);
-        let restarted = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0xA1; 32])).unwrap();
+        let restarted = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0xA1; 32])).unwrap();
         assert_ne!(
             restarted.opening.commitment_root(),
             proof.opening.commitment_root(),
             "GP restart draws fresh uniform words -> new root at item #7"
         );
-        prog.verify(&exec.statement, &restarted, &SemHidingPolicy::new(profile)).unwrap();
+        prog.verify(&exec.statement, &restarted, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).unwrap();
 
         // 2. Field rows (`fc_butterfly_rows` with 2-part tiled `FieldBlock`) + static reads under `Uniform`!
         let fb_prog = SemVmProgram::from_lean_book_bytes(FC_BUTTERFLY_ROWS_SEMBOOK).unwrap();
         let fb_exec = fb_prog.execute(0, 4, 7, 1 << 20, [0; 4], vec![]).unwrap();
         assert_eq!(fb_exec.statement.outcome, SemOutcome::Ok);
-        let fb_proof = fb_prog.prove(&fb_exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0xA3; 32])).unwrap();
+        let fb_proof = fb_prog.prove(&fb_exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0xA3; 32])).unwrap();
         assert!(!fb_proof.fields.is_empty());
-        fb_prog.verify(&fb_exec.statement, &fb_proof, &SemHidingPolicy::new(profile)).unwrap();
+        fb_prog.verify(&fb_exec.statement, &fb_proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).unwrap();
 
         // 3. Static reads (`adjacent_link`) under `Uniform`!
         let sr_prog = SemVmProgram::from_lean_book_bytes(STATIC_READS_SEMBOOK).unwrap();
         let sr_exec = sr_prog.execute(0, 5, 0x1234, 1 << 20, [0; 4], vec![]).unwrap();
-        let sr_proof = sr_prog.prove(&sr_exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0xA4; 32])).unwrap();
+        let sr_proof = sr_prog.prove(&sr_exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0xA4; 32])).unwrap();
         assert!(sr_proof.adjacent.is_some());
-        sr_prog.verify(&sr_exec.statement, &sr_proof, &SemHidingPolicy::new(profile)).unwrap();
+        sr_prog.verify(&sr_exec.statement, &sr_proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).unwrap();
     }
 
     /// End-to-end zero-column `ChannelCo` linear capabilities in `SemVmProgram`:
@@ -9398,32 +9415,32 @@ mod tests {
         );
 
         // 2. Transparent BinPcs roundtrip + wire codec + tamper rejection.
-        let bp = ch_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0xC1; 32])).unwrap();
+        let bp = ch_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [0xC1; 32])).unwrap();
         assert_eq!(bp.inner.channels.len(), 1);
-        ch_prog.verify(&exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
+        ch_prog.verify(&exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).unwrap();
         let bp_bytes = bp.to_bytes();
         let bp_dec = SemVmBinPcsProof::from_bytes(&bp_bytes).expect("binpcs channel proof decodes");
         assert_eq!(bp_dec, bp);
-        ch_prog.verify(&exec.statement, &bp_dec, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
+        ch_prog.verify(&exec.statement, &bp_dec, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).unwrap();
 
         // Tampered channel proof rejected in transparent mode.
         let mut bad_bp = bp.clone();
         bad_bp.inner.channels[0].emit[0].port_prod ^= BinExt::ONE;
-        assert!(ch_prog.verify(&exec.statement, &bad_bp, &SemBinPcsPolicy::new(BinTarget::Everyday80)).is_err());
+        assert!(ch_prog.verify(&exec.statement, &bad_bp, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).is_err());
 
         // 3. Hiding `ZKU1` roundtrip + wire codec + tamper rejection.
         let profile = BinZkProfile::Everyday80;
-        let zp = ch_prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0xC2; 32])).unwrap();
+        let zp = ch_prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0xC2; 32])).unwrap();
         assert_eq!(zp.channels.len(), 1);
-        ch_prog.verify(&exec.statement, &zp, &SemHidingPolicy::new(profile)).unwrap();
+        ch_prog.verify(&exec.statement, &zp, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).unwrap();
         let zp_bytes = zp.to_bytes();
         let zp_dec = SemVmZkProof::from_bytes(&zp_bytes).expect("zk channel proof decodes");
         assert_eq!(zp_dec, zp);
-        ch_prog.verify(&exec.statement, &zp_dec, &SemHidingPolicy::new(profile)).unwrap();
+        ch_prog.verify(&exec.statement, &zp_dec, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).unwrap();
 
         let mut bad_zp = zp.clone();
         bad_zp.channels[0].tamper_for_test(|inn, _, _, _| inn.emit[0].port_prod ^= BinExt::ONE);
-        assert!(ch_prog.verify(&exec.statement, &bad_zp, &SemHidingPolicy::new(profile)).is_err());
+        assert!(ch_prog.verify(&exec.statement, &bad_zp, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).is_err());
 
         // 4. Unbalanced double-emit channel (`5` active emits vs `1` recv) rejected in BOTH modes!
         let mut dbl_emit = emit_ports.clone();
@@ -9436,18 +9453,18 @@ mod tests {
                 recv: recv_ports,
             })
             .unwrap();
-        let unbal_bp = bad_ch_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0xC3; 32])).unwrap();
+        let unbal_bp = bad_ch_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [0xC3; 32])).unwrap();
         assert!(
-            bad_ch_prog.verify(&exec.statement, &unbal_bp, &SemBinPcsPolicy::new(BinTarget::Everyday80)).is_err(),
+            bad_ch_prog.verify(&exec.statement, &unbal_bp, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).is_err(),
             "unbalanced double-emit channel must be rejected in transparent mode"
         );
         let unbal_zk_err = bad_ch_prog
-            .prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0xC4; 32]))
+            .prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0xC4; 32]))
             .expect_err("unbalanced double-emit channel must be refused under Uniform ZK");
         assert!(format!("{unbal_zk_err:?}").contains("Masks"), "{unbal_zk_err:?}");
 
         // 5. Empty-channel program stays wire-compatible (no trailing channel bytes).
-        let base_bp = base_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0xC5; 32])).unwrap();
+        let base_bp = base_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [0xC5; 32])).unwrap();
         assert!(base_bp.inner.channels.is_empty());
         assert_eq!(SemVmBinPcsProof::from_bytes(&base_bp.to_bytes()).unwrap(), base_bp);
     }

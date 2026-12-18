@@ -56,6 +56,7 @@ fn run(layout: &Layout, prover: &TwistCo, verifier: &TwistCo, words: &[u64]) -> 
                 &shapes,
                 b"ram",
                 BinZkProfile::Everyday80,
+                &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
                 &mut rng,
                 &mut t,
             )
@@ -79,6 +80,7 @@ fn run(layout: &Layout, prover: &TwistCo, verifier: &TwistCo, words: &[u64]) -> 
         &opening,
         b"ram",
         BinZkProfile::Everyday80,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
         &mut t,
     )
     .map_err(|e| format!("{e:?}"))?;
@@ -124,6 +126,7 @@ fn a_consistent_trace_verifies_in_zero_knowledge_and_forgeries_do_not() {
         &shapes,
         b"ram",
         BinZkProfile::Everyday80,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
         &mut rng,
         &mut tp,
     )
@@ -144,6 +147,7 @@ fn a_consistent_trace_verifies_in_zero_knowledge_and_forgeries_do_not() {
         &opening,
         b"ram",
         BinZkProfile::Everyday80,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
         &mut tv,
     )
     .unwrap();
@@ -195,11 +199,12 @@ fn umem_twist_zk_chains_two_turns_and_rejects_one_bit_suspend_resume_tamper() {
         &[w1.clone(), w2.clone()],
         vec![mem1.clone(), mem2.clone()],
         BinZkProfile::Everyday80,
+        dsig_binfield::Destination::Offchain,
         &mut rng,
     )
     .unwrap();
     assert_eq!(chain.turns[0].boundary.final_root, chain.turns[1].boundary.init_root);
-    verify_umem_chain(&layout, "ram", &p, &chain, BinZkProfile::Everyday80).unwrap();
+    verify_umem_chain(&layout, "ram", &p, &chain, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain).unwrap();
 
     // Negative refuter 1: tamper 1 bit of memory between Turn 1 suspend and Turn 2 resume ->
     // Turn 1's committed final memory disagrees with Turn 1's trace and MUST be refused/rejected.
@@ -214,11 +219,12 @@ fn umem_twist_zk_chains_two_turns_and_rejects_one_bit_suspend_resume_tamper() {
         &[w1, w2_tampered],
         vec![mem1_tampered, mem2_tampered],
         BinZkProfile::Everyday80,
+        dsig_binfield::Destination::Offchain,
         &mut rng,
     );
     assert!(
         forged.is_err()
-            || verify_umem_chain(&layout, "ram", &p, forged.as_ref().unwrap(), BinZkProfile::Everyday80).is_err(),
+            || verify_umem_chain(&layout, "ram", &p, forged.as_ref().unwrap(), BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain).is_err(),
         "tampering 1 bit between Turn 1 suspend and Turn 2 resume must be rejected"
     );
 
@@ -226,7 +232,7 @@ fn umem_twist_zk_chains_two_turns_and_rejects_one_bit_suspend_resume_tamper() {
     let mut broken_link = chain;
     broken_link.turns[1].boundary.init_root = broken_link.roots[0];
     assert_eq!(
-        verify_umem_chain(&layout, "ram", &p, &broken_link, BinZkProfile::Everyday80),
+        verify_umem_chain(&layout, "ram", &p, &broken_link, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain),
         Err(UmemChainError::BoundaryLinkMismatch { turn: 1 })
     );
 }

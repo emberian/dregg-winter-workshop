@@ -308,7 +308,7 @@ fn hidden(p: &ArxProgram, n: usize, words: &[u64], layout: &Layout, co: &ArxCo<'
     let _ = (p, n);
     for _ in 0..16 {
         let mut t = BinTranscript::new(b"arx-hidden");
-        let mut zp = ZkSlabProver::commit_uniform(layout.clone(), words, &shapes, b"stmt", BinZkProfile::Everyday80, &mut rng, &mut t)
+        let mut zp = ZkSlabProver::commit_uniform(layout.clone(), words, &shapes, b"stmt", BinZkProfile::Everyday80, &crate::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut rng, &mut t)
             .map_err(|e| format!("{e:?}"))?;
         let proof = zp.run_hidden(co, &mut rng, &mut t).map_err(|e| format!("{e:?}"))?;
         let opening = match zp.open_uniform(&mut t) {
@@ -317,7 +317,7 @@ fn hidden(p: &ArxProgram, n: usize, words: &[u64], layout: &Layout, co: &ArxCo<'
             Err(e) => return Err(format!("{e:?}")),
         };
         let mut t = BinTranscript::new(b"arx-hidden");
-        let mut zv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", BinZkProfile::Everyday80, &mut t)
+        let mut zv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", BinZkProfile::Everyday80, &crate::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut t)
             .map_err(|e| format!("{e:?}"))?;
         zv.run_hidden(co, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
         return zv.finish_uniform(&opening, &mut t).map_err(|e| format!("{e:?}"));

@@ -237,7 +237,7 @@ fn prove_table_with_params(
 ) -> Result<Vec<u8>, String> {
     let (schedule, tag, domain) = protocol.envelope();
     let commit = match protocol {
-        Protocol::Uniform(_) => ZkSlabProver::commit_uniform_with_plan,
+        Protocol::Uniform(_) => ZkSlabProver::commit_uniform,
         #[cfg(feature = "row-lab")]
         Protocol::RowLab(..) => ZkSlabProver::commit_row_lab,
     };
@@ -258,7 +258,7 @@ fn prove_table_with_params(
             &shapes,
             &statement,
             protocol.profile(),
-            &PlanChoice::pinned_or_default(params()),
+            &PlanChoice::pinned_or(params(), dsig_binfield::Destination::Chain),
             rng,
             &mut t,
         )
@@ -317,7 +317,7 @@ fn verify_with_params(
 ) -> Option<()> {
     let (schedule, tag, domain) = protocol.envelope();
     let verifier = match protocol {
-        Protocol::Uniform(_) => ZkSlabVerifier::new_uniform_with_plan,
+        Protocol::Uniform(_) => ZkSlabVerifier::new_uniform,
         #[cfg(feature = "row-lab")]
         Protocol::RowLab(..) => ZkSlabVerifier::new_row_lab,
     };
@@ -342,7 +342,7 @@ fn verify_with_params(
         &opening,
         &statement,
         protocol.profile(),
-        &PlanChoice::pinned_or_default(params()),
+        &PlanChoice::pinned_or(params(), dsig_binfield::Destination::Chain),
         &mut t,
     )
     .ok()?;
@@ -495,7 +495,7 @@ mod tests {
         let (plan, co, _) = rel.plan(&public);
         let mut slots: Vec<_> = plan.hidden_shapes().iter().map(|s| s.slots()).collect();
         slots.push(co.hidden_shape(&plan.layout).slots());
-        let (uniform, _) = resolve_uniform_plan(&plan.layout, slots.iter().sum(), uniform_target(PROFILE)).unwrap();
+        let (uniform, _) = resolve_uniform_plan(&plan.layout, slots.iter().sum(), uniform_target(PROFILE), &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Chain)).unwrap();
         let mut r = Reader::new(&bytes);
         r.tag(b"JSPF").unwrap();
         HiddenProof::read_with(&mut r, WordAndProof::from_bytes).unwrap();

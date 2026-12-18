@@ -586,7 +586,7 @@ pub fn prove_bushel_receipt_step(
     rng: &mut XofRng,
 ) -> Result<ReceiptStepProof, ReceiptStepError> {
     let (stmt, witness) = synthesize_receipt_step_witness(params, prev, receipts)?;
-    let proof = prove_slab_circuit(circuit, &stmt.pub_io(), &witness, context, proving.profile, rng)
+    let proof = prove_slab_circuit(circuit, &stmt.pub_io(), &witness, context, proving.profile, dsig_binfield::Destination::Chain, rng)
         .map_err(ReceiptStepError::Circuit)?;
     Ok(ReceiptStepProof { stmt, proof })
 }
@@ -598,7 +598,7 @@ pub fn verify_bushel_receipt_step(
     step: &ReceiptStepProof,
     context: &[u8],
 ) -> Result<(), ReceiptStepError> {
-    verify_slab_circuit(circuit, &step.stmt.pub_io(), context, proving.profile, &step.proof)
+    verify_slab_circuit(circuit, &step.stmt.pub_io(), context, proving.profile, dsig_binfield::Destination::Chain, &step.proof)
         .map_err(ReceiptStepError::Circuit)
 }
 

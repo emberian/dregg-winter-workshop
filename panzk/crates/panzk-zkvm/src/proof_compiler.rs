@@ -1764,7 +1764,7 @@ impl SpecializedPolicyZkCert {
         if exec.statement.outcome != SemOutcome::Ok || exec.statement.ret0 != 1 {
             return Err(ZoleanError::ExecutionTrapped(exec.statement.outcome));
         }
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), seed))?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), seed))?;
         Ok((
             Self {
                 book_digest: *prog.book_digest(),
@@ -1801,7 +1801,7 @@ impl SpecializedPolicyZkCert {
                 "specialized First-Futamura statement mismatch".into(),
             )));
         }
-        prog.verify(&self.statement, &self.proof, &SemHidingPolicy::new(profile))?;
+        prog.verify(&self.statement, &self.proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain))?;
         Ok(())
     }
 }

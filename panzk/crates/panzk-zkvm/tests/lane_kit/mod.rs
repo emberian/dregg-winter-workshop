@@ -719,7 +719,7 @@ where
     let mut rng = XofRng::from_seed([0x5c; 32]);
     let mut t = BinTranscript::new(STATEMENT);
     let s = Instant::now();
-    let mut zp = ZkSlabProver::commit(layout.clone(), &words, &shapes, STATEMENT, &mut rng, &mut t).map_err(|e| format!("commit {e:?}"))?;
+    let mut zp = ZkSlabProver::commit_uniform(layout.clone(), &words, &shapes, STATEMENT, dsig_binfield::BinZkProfile::Everyday80, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut rng, &mut t).map_err(|e| format!("commit {e:?}"))?;
     drop(words);
     cost.commit = s.elapsed();
     let s = Instant::now();
@@ -754,7 +754,7 @@ where
 
     let s = Instant::now();
     let mut tv = BinTranscript::new(STATEMENT);
-    let mut zv = ZkSlabVerifier::new(layout.clone(), &shapes, &opening, STATEMENT, &mut tv).map_err(|e| format!("verify {e:?}"))?;
+    let mut zv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, STATEMENT, dsig_binfield::BinZkProfile::Everyday80, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut tv).map_err(|e| format!("verify {e:?}"))?;
     zv.run_hidden(co, &lanes, &mut tv).map_err(|e| format!("verify lanes {e:?}"))?;
     if let (Some(m), Some(proof)) = (mul, &muls) {
         zv.run_hidden(m, proof, &mut tv).map_err(|e| format!("verify mul {e:?}"))?;

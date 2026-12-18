@@ -72,18 +72,19 @@ fn prove_one(p: &Plain) -> (usize, f64, f64) {
 
     let t = Instant::now();
     let proof = prove_slab_circuit(&circuit, &pub_io, &witness, b"evm-plain", BinZkProfile::Everyday80,
+        dsig_binfield::Destination::Offchain,
         &mut XofRng::from_seed([0x5a; 32]))
     .expect("prove");
     let prove_time = t.elapsed();
     let t = Instant::now();
-    verify_slab_circuit(&circuit, &pub_io, b"evm-plain", BinZkProfile::Everyday80, &proof).expect("verify");
+    verify_slab_circuit(&circuit, &pub_io, b"evm-plain", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof).expect("verify");
     let verify_time = t.elapsed();
 
     // Another root after, or another value, is refused by the verifier for this proof.
     for i in [4usize, 20] {
         let mut other = pub_io.clone();
         other[i] ^= 1;
-        assert!(verify_slab_circuit(&circuit, &other, b"evm-plain", BinZkProfile::Everyday80, &proof).is_err());
+        assert!(verify_slab_circuit(&circuit, &other, b"evm-plain", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof).is_err());
     }
 
     let bytes = proof.byte_len();

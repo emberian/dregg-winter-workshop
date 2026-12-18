@@ -61,12 +61,12 @@ fn run(book: &SemVmProgram, advice: Cells, pre: Root, call: Call) -> SemExecutio
 }
 
 fn prove(book: &SemVmProgram, exec: &SemExecution, seed: u8) -> SemVmZkProof {
-    let options = SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [seed; 32]);
+    let options = SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain), [seed; 32]);
     book.prove(exec, &options).expect("the turn proves")
 }
 
 fn accepts(book: &SemVmProgram, stmt: &SemVmStatement, proof: &SemVmZkProof) -> bool {
-    book.verify(stmt, proof, &SemHidingPolicy::new(PROFILE)).is_ok()
+    book.verify(stmt, proof, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).is_ok()
 }
 
 #[test]
