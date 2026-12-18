@@ -49,7 +49,7 @@ use dsig_field::duplex::{DuplexTap, PowGrindAccelerator, swap_duplex_tap};
 use dsig_field::keccak::State;
 use dsig_keccak_gkr::rmfe::PRODUCT_BITS;
 use dsig_keccak_gkr::{DeviceTrace, KeccakGkrAccelerator, Variant};
-use dsig_sidecar::accel::{CommitJob, DeviceCodeword, DeviceGkr, DeviceOpening, DomainWords, GkrJob, GkrWiring, SidecarAccelerator};
+use dsig_sidecar::accel::{CommitJob, DeviceCodeword, DeviceGkr, DeviceOpening, DomainSource, DomainWords, EcfftWords, GkrJob, GkrWiring, SidecarAccelerator};
 
 use crate::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 use crate::keccak_gkr::{GpuKeccakGkrAccelerator, GpuKeccakTrace, KeccakGkrGpuStats};
@@ -1146,8 +1146,16 @@ impl SidecarAccelerator for ServiceBaseFold {
     fn commit(&self, job: &CommitJob<'_>) -> Result<(Vec<u8>, Box<dyn DeviceCodeword>), String> {
         let field = job.field;
         let (key, log_size) = (job.domain.key, job.domain.log_size);
-        let tw0: Vec<Lent<u64>> = job.domain.tw0.iter().map(|t| Lent::new(t)).collect();
-        let tw1: Option<Vec<Lent<u64>>> = job.domain.tw1.as_ref().map(|t| t.iter().map(|x| Lent::new(x)).collect());
+        enum Source {
+            Twiddles(Vec<Lent<u64>>, Option<Vec<Lent<u64>>>),
+            Ecfft(EcfftWords),
+        }
+        let source = match &job.domain.source {
+            DomainSource::Twiddles { tw0, tw1 } => {
+                Source::Twiddles(tw0.iter().map(|t| Lent::new(t)).collect(), tw1.as_ref().map(|t| t.iter().map(|x| Lent::new(x)).collect()))
+            }
+            DomainSource::Ecfft(plan) => Source::Ecfft((*plan).clone()),
+        };
         let (coeffs, mask, salts) = (Lent::new(job.coeffs), Lent::new(job.mask), Lent::new(job.salts));
         let (layer, slots, fiber_log, mask_slots, salt_bytes, prefix, digest_bytes) =
             (job.layer, job.slots, job.fiber_log, job.mask_slots, job.salt_bytes, job.prefix, job.digest_bytes);
@@ -1159,8 +1167,13 @@ impl SidecarAccelerator for ServiceBaseFold {
                     domain: DomainWords {
                         key,
                         log_size,
-                        tw0: tw0.iter().map(|t| t.get()).collect(),
-                        tw1: tw1.as_ref().map(|t| t.iter().map(|x| x.get()).collect()),
+                        source: match &source {
+                            Source::Twiddles(tw0, tw1) => DomainSource::Twiddles {
+                                tw0: tw0.iter().map(|t| t.get()).collect(),
+                                tw1: tw1.as_ref().map(|t| t.iter().map(|x| x.get()).collect()),
+                            },
+                            Source::Ecfft(plan) => DomainSource::Ecfft(plan),
+                        },
                     },
                     layer,
                     coeffs: coeffs.get(),

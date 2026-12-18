@@ -131,6 +131,35 @@ fn fp25519_product_rate() {
     }
 }
 
+/// The elliptic-curve FFT domain of 2^255 - 19 built on the GPU from its plan (coset tables,
+/// bit-reversed layer 0, isogeny layers) has the host domain's twiddles at every layer: one coset
+/// (2^12, 2^16) and two cosets of the 2^22-point tree (2^23).
+#[test]
+fn ecfft_domain_built_on_vulkan_is_the_host_domain() {
+    use dsig_sidecar::accel::{DomainSource, DomainWords};
+    let Some(dev) = gpu("ecfft_domain") else { return };
+    let gb = sidecar::GpuBaseFold::new(std::rc::Rc::new(dev));
+    let field = Fp25519::device_field().unwrap();
+    for m in [12usize, 16, 23] {
+        let plan = Fp25519::device_domain(m).expect("an ECFFT field");
+        let key = (field.name, m);
+        let t = Instant::now();
+        gb.domain(&field, &DomainWords { key, log_size: m, source: DomainSource::Ecfft(plan) }).unwrap();
+        let dev_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        let host = Fp25519::domain(m);
+        let host_ms = t.elapsed().as_secs_f64() * 1e3;
+        let tw1 = host.tw1.as_ref().expect("a general domain");
+        assert_eq!(host.tw0.len(), plan.layers);
+        for s in 0..plan.layers {
+            let (d0, d1) = gb.domain_twiddles(key, s).unwrap();
+            assert_eq!(d0, words(&host.tw0[s]), "m {m} layer {s} tw0");
+            assert_eq!(d1, words(&tw1[s]), "m {m} layer {s} tw1");
+        }
+        println!("ecfft domain 2^{m}: GPU {dev_ms:.1} ms, host {host_ms:.1} ms");
+    }
+}
+
 /// A BaseFold commitment and opening at the Ed25519 batch schedule, through the GPU service:
 /// the same root and the same proof as the host's, for every size from 2^11 to 2^15.
 #[test]
@@ -201,7 +230,7 @@ fn ed25519_batch_on_vulkan_has_the_cpu_proof_bytes() {
     assert_eq!(dev, host);
     sc.verify(&dev_pubs, &dev).unwrap();
     println!(
-        "ed25519 n={n} log_deg {}: host prove {host_ms:.1} ms (first {cold_ms:.1} ms with the domain), GPU prove {dev_ms:.1} ms (first {dev_cold_ms:.1} ms with the twiddle upload); {:?}; {:?}",
+        "ed25519 n={n} log_deg {}: host prove {host_ms:.1} ms (first {cold_ms:.1} ms with the domain), GPU prove {dev_ms:.1} ms (first {dev_cold_ms:.1} ms with the domain built on the device); {:?}; {:?}",
         sc.params.log_deg,
         client.sidecar_stats(),
         client.sidecar_gkr_stats()

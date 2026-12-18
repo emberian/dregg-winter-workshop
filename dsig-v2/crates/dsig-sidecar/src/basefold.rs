@@ -51,8 +51,8 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
-use crate::accel::{SidecarAccelerator, CommitJob, DeviceCodeword, DomainWords};
-use crate::domain::{FoldDomain, PairTwiddles, fold_scalar_in_place};
+use crate::accel::{CommitJob, DeviceCodeword, DomainSource, DomainWords, SidecarAccelerator};
+use crate::domain::{PairTwiddles, fold_scalar_in_place};
 use crate::field::{PrimeField, Scalar};
 use crate::linear_form::LinearForm;
 
@@ -790,7 +790,6 @@ pub struct CircleCommitment {
 
 pub struct CircleProverState<S: Scalar> {
     pub params: CircleBaseFoldParams,
-    pub domain: &'static FoldDomain<S::Base>,
     pub coeffs: Vec<S::Base>,
     pub mask_r: Vec<S>,
     salts: Vec<u8>,
@@ -816,18 +815,26 @@ impl<S: Scalar> CircleProverState<S> {
     }
 }
 
-/// The twiddles of `domain` in device words.
-fn domain_words<B: PrimeField>(domain: &'static FoldDomain<B>) -> Result<DomainWords<'static>, BaseFoldError> {
-    let words = |v: &'static [B]| B::device_words(v).ok_or_else(|| device_field_error::<B>());
-    Ok(DomainWords {
-        key: domain as *const FoldDomain<B> as usize,
-        log_size: domain.log_size,
-        tw0: domain.tw0.iter().map(|t| words(t)).collect::<Result<_, _>>()?,
-        tw1: match &domain.tw1 {
-            None => None,
-            Some(tw1) => Some(tw1.iter().map(|t| words(t)).collect::<Result<_, _>>()?),
-        },
-    })
+/// The domain of `2^log_size` points for the device: built there when it is an elliptic-curve
+/// FFT tree ([`PrimeField::device_domain`]; the host never builds it), otherwise the host's
+/// twiddles.
+fn domain_words<B: PrimeField>(log_size: usize) -> Result<DomainWords<'static>, BaseFoldError> {
+    let field = B::device_field().ok_or_else(|| device_field_error::<B>())?;
+    let source = match B::device_domain(log_size) {
+        Some(plan) => DomainSource::Ecfft(plan),
+        None => {
+            let domain = B::domain(log_size);
+            let words = |v: &'static [B]| B::device_words(v).ok_or_else(|| device_field_error::<B>());
+            DomainSource::Twiddles {
+                tw0: domain.tw0.iter().map(|t| words(t)).collect::<Result<_, _>>()?,
+                tw1: match &domain.tw1 {
+                    None => None,
+                    Some(tw1) => Some(tw1.iter().map(|t| words(t)).collect::<Result<_, _>>()?),
+                },
+            }
+        }
+    };
+    Ok(DomainWords { key: (field.name, log_size), log_size, source })
 }
 
 fn device_field_error<B: PrimeField>() -> BaseFoldError {
@@ -856,7 +863,7 @@ fn scalars_of_words<S: Scalar>(words: &[u64]) -> Result<Vec<S>, BaseFoldError> {
 #[allow(clippy::too_many_arguments)]
 fn device_commit<B: PrimeField>(
     accel: &dyn SidecarAccelerator,
-    domain: &'static FoldDomain<B>,
+    log_size: usize,
     layer: usize,
     coeffs: &[B],
     slots: usize,
@@ -875,7 +882,7 @@ fn device_commit<B: PrimeField>(
     let (coeffs, mask) = (words(coeffs)?, words(mask)?);
     let job = CommitJob {
         field,
-        domain: domain_words(domain)?,
+        domain: domain_words::<B>(log_size)?,
         layer,
         coeffs: &coeffs,
         slots,
@@ -1160,7 +1167,7 @@ pub fn commit<S: Scalar>(
     phase.mark("merkle");
     phase.print_as(|| format!("sidecar commit log_deg={} log_domain={} leaves={num_leaves}", params.log_deg, params.log_domain()));
     let codeword = Codeword::Host { code0, code_r, tree };
-    let state = CircleProverState { params: *params, domain, coeffs, mask_r, salts, codeword };
+    let state = CircleProverState { params: *params, coeffs, mask_r, salts, codeword };
     Ok((state.commitment(), state))
 }
 
@@ -1173,14 +1180,12 @@ fn commit_on_device<S: Scalar>(
     rng: &mut XofRng,
 ) -> Result<(CircleCommitment, CircleProverState<S>), BaseFoldError> {
     let mut phase = crate::sidecar::Phases::new();
-    let domain = <S::Base as PrimeField>::domain(params.log_domain());
-    phase.mark("domain");
     let mask_r: Vec<S> = (0..params.folded_deg()).map(|_| S::sample_rng(rng)).collect();
     let salts = sample_salts(rng, params.num_leaves() * params.salt_bytes);
     phase.mark("salts");
     let (root, resident) = device_commit(
         accel,
-        domain,
+        params.log_domain(),
         0,
         &coeffs,
         1,
@@ -1194,7 +1199,7 @@ fn commit_on_device<S: Scalar>(
     )?;
     phase.mark("device");
     phase.print_as(|| format!("sidecar commit (device) log_deg={} log_domain={}", params.log_deg, params.log_domain()));
-    let state = CircleProverState { params: *params, domain, coeffs, mask_r, salts, codeword: Codeword::Device { root, resident } };
+    let state = CircleProverState { params: *params, coeffs, mask_r, salts, codeword: Codeword::Device { root, resident } };
     Ok((state.commitment(), state))
 }
 
@@ -1377,7 +1382,7 @@ fn open_with<S: Scalar>(
             Some(accel) => {
                 let (root, resident) = device_commit(
                     &**accel,
-                    state.domain,
+                    params.log_domain(),
                     layer,
                     &base_slots(&g),
                     S::BASE_SLOTS,
@@ -1392,7 +1397,7 @@ fn open_with<S: Scalar>(
                 (root, RoundCodeword::Device(resident))
             }
             None => {
-                let mut code = state.domain.fft_folded_scalar(&g, layer);
+                let mut code = <S::Base as PrimeField>::domain(params.log_domain()).fft_folded_scalar(&g, layer);
                 if shifted_round == Some(j) {
                     for v in &mut code {
                         *v += S::ONE;

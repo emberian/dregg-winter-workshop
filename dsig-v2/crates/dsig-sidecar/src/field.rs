@@ -16,7 +16,7 @@ use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use dsig_field::Transcript;
 use dsig_field::rng::XofRng;
 
-use crate::accel::DeviceField;
+use crate::accel::{DeviceField, EcfftWords};
 use crate::domain::{FoldDomain, PathTwiddles};
 
 /// A prime field the committed input vector lives in.
@@ -120,6 +120,11 @@ pub trait PrimeField:
     }
     /// The elements whose Montgomery words are `words` (`None` if one is not below the modulus).
     fn from_device_words(_words: &[u64]) -> Option<Vec<Self>> {
+        None
+    }
+    /// How a device builds [`Self::domain`]`(log_size)` itself, for fields whose domain is an
+    /// elliptic-curve FFT tree.
+    fn device_domain(_log_size: usize) -> Option<&'static EcfftWords> {
         None
     }
 }
@@ -862,6 +867,28 @@ impl<const N: usize, P: MontParams<N>> PrimeField for MontFp<N, P> {
     fn device_words(vals: &[Self]) -> Option<&[u64]> {
         // SAFETY: `MontFp` is `repr(transparent)` over `[u64; N]` (its other field is a ZST).
         Some(unsafe { core::slice::from_raw_parts(vals.as_ptr().cast::<u64>(), vals.len() * N) })
+    }
+    fn device_domain(log_size: usize) -> Option<&'static EcfftWords> {
+        use std::any::TypeId;
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<(TypeId, usize), &'static EcfftWords>>> = OnceLock::new();
+        P::ECFFT?;
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (TypeId::of::<P>(), log_size);
+        if let Some(&w) = cache.lock().unwrap().get(&key) {
+            return Some(w);
+        }
+        let plan = crate::ecfft::device_plan(&Self::ecfft_params(), log_size);
+        let words = |v: Vec<Self>| -> Vec<u64> { v.iter().flat_map(|x| x.0).collect() };
+        let w: &'static EcfftWords = Box::leak(Box::new(EcfftWords {
+            layers: plan.layers,
+            a2: words(vec![plan.a2]),
+            steps: words(plan.steps.iter().flat_map(|&(x, y)| [x, y]).collect()),
+            offsets: words(plan.offsets.iter().flat_map(|&(x, y)| [x, y]).collect()),
+            isos: words(plan.isos.iter().flat_map(|&(a, b, c)| [a, b, c]).collect()),
+        }));
+        Some(*cache.lock().unwrap().entry(key).or_insert(w))
     }
     fn from_device_words(words: &[u64]) -> Option<Vec<Self>> {
         if !words.len().is_multiple_of(N) {

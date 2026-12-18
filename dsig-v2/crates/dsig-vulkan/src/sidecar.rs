@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use dsig_sidecar::PrimeField;
-use dsig_sidecar::accel::{CommitJob, DeviceField, DeviceOpening, GkrJob};
+use dsig_sidecar::accel::{CommitJob, DeviceField, DeviceOpening, DomainSource, DomainWords, EcfftWords, GkrJob};
 
 use crate::merkle::{check_open_indices, octopus_sibling_nodes};
 use crate::{Buffer, Device, Error, Kernel, Step, to_u32, u32s_as_bytes, words_as_bytes};
@@ -38,6 +38,8 @@ struct FieldKernels {
     gkr_weights: Kernel,
     gkr_phase: Kernel,
     gkr_fold: Kernel,
+    ecfft_points: Kernel,
+    ecfft_psi: Kernel,
     /// `a + b` on the host (the GKR's partial sums).
     add: fn(&[u64], &[u64]) -> Result<Vec<u64>, Error>,
 }
@@ -54,6 +56,8 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
             gkr_weights: Kernel::SidecarGkrWeightsFp25519,
             gkr_phase: Kernel::SidecarGkrPhaseFp25519,
             gkr_fold: Kernel::SidecarGkrFoldFp25519,
+            ecfft_points: Kernel::SidecarEcfftPointsFp25519,
+            ecfft_psi: Kernel::SidecarEcfftPsiFp25519,
             add: add_words::<dsig_sidecar::fields::Fp25519>,
         });
     }
@@ -100,8 +104,11 @@ fn groups(dev: &Device, threads: usize) -> Result<u32, Error> {
     to_u32(threads.div_ceil(64).clamp(1, cap), "workgroups")
 }
 
+/// Elements of one `psi` dispatch of the device domain build, log2 (its scratch).
+const PSI_SLICE_LOG: usize = 22;
+
 /// A domain's twiddles in VRAM, one buffer per layer.
-struct ResidentDomain {
+pub struct ResidentDomain {
     log_size: usize,
     tw0: Vec<Buffer>,
     /// `None` for a symmetric domain.
@@ -114,8 +121,10 @@ pub struct BaseFoldGpuStats {
     pub commits: u64,
     /// Device time of the encodes and trees (GPU timestamps).
     pub kernel_ms: f64,
-    /// Wall time of the uploads (coefficients, masks, salts, and twiddles once per domain).
+    /// Wall time of the coefficient, mask and salt uploads.
     pub upload_ms: f64,
+    /// Wall time of making domains resident (built on the device, or uploaded), once each.
+    pub domain_ms: f64,
     pub upload_bytes: u64,
     pub openings: u64,
     pub open_ms: f64,
@@ -124,7 +133,7 @@ pub struct BaseFoldGpuStats {
 /// The sidecar's BaseFold kernels on one device, with each domain's twiddles uploaded once.
 pub struct GpuBaseFold {
     dev: Rc<Device>,
-    domains: RefCell<HashMap<usize, Rc<ResidentDomain>>>,
+    domains: RefCell<HashMap<(&'static str, usize), Rc<ResidentDomain>>>,
     stats: RefCell<BaseFoldGpuStats>,
 }
 
@@ -153,33 +162,116 @@ impl GpuBaseFold {
     }
 
     fn resident_domain(&self, job: &CommitJob<'_>) -> Result<Rc<ResidentDomain>, Error> {
-        if let Some(d) = self.domains.borrow().get(&job.domain.key) {
+        self.domain(&job.field, &job.domain)
+    }
+
+    /// The resident twiddles of `domain`: uploaded, or built on the device from an
+    /// elliptic-curve FFT plan; once per domain.
+    pub fn domain(&self, field: &DeviceField, domain: &DomainWords<'_>) -> Result<Rc<ResidentDomain>, Error> {
+        if let Some(d) = self.domains.borrow().get(&domain.key) {
             return Ok(d.clone());
         }
         let t = Instant::now();
         let mut bytes = 0u64;
-        let mut upload = |layers: &[&[u64]]| -> Result<Vec<Buffer>, Error> {
-            layers
-                .iter()
-                .map(|w| {
-                    let data = words_as_bytes(w);
-                    let buf = self.dev.buffer(data.len().max(8) as u64)?;
-                    for (k, part) in data.chunks(UPLOAD_BYTES).enumerate() {
-                        self.dev.run_with(&[Step::UploadAt(&buf, (k * UPLOAD_BYTES) as u64, part)], |_| ())?;
-                    }
-                    bytes += data.len() as u64;
-                    Ok(buf)
-                })
-                .collect()
+        let d = match &domain.source {
+            DomainSource::Twiddles { tw0, tw1 } => {
+                let mut upload = |layers: &[&[u64]]| -> Result<Vec<Buffer>, Error> {
+                    layers
+                        .iter()
+                        .map(|w| {
+                            let data = words_as_bytes(w);
+                            let buf = self.dev.buffer(data.len().max(8) as u64)?;
+                            for (k, part) in data.chunks(UPLOAD_BYTES).enumerate() {
+                                self.dev.run_with(&[Step::UploadAt(&buf, (k * UPLOAD_BYTES) as u64, part)], |_| ())?;
+                            }
+                            bytes += data.len() as u64;
+                            Ok(buf)
+                        })
+                        .collect()
+                };
+                let tw0 = upload(tw0)?;
+                let tw1 = tw1.as_ref().map(|t| upload(t)).transpose()?;
+                ResidentDomain { log_size: domain.log_size, tw0, tw1 }
+            }
+            DomainSource::Ecfft(plan) => self.build_ecfft(field, domain.log_size, plan)?,
         };
-        let tw0 = upload(&job.domain.tw0)?;
-        let tw1 = job.domain.tw1.as_ref().map(|t| upload(t)).transpose()?;
-        let d = Rc::new(ResidentDomain { log_size: job.domain.log_size, tw0, tw1 });
+        let d = Rc::new(d);
         let mut st = self.stats.borrow_mut();
-        st.upload_ms += t.elapsed().as_secs_f64() * 1e3;
+        st.domain_ms += t.elapsed().as_secs_f64() * 1e3;
         st.upload_bytes += bytes;
-        self.domains.borrow_mut().insert(job.domain.key, d.clone());
+        self.domains.borrow_mut().insert(domain.key, d.clone());
         Ok(d)
+    }
+
+    /// Build the elliptic-curve FFT domain of `2^m` points from its plan
+    /// ([`dsig_sidecar::ecfft::DevicePlan`]): each coset by doubling its table of points, its
+    /// coordinates in bit-reversed order as layer 0, each next layer by the isogeny's `psi`.
+    fn build_ecfft(&self, field: &DeviceField, m: usize, plan: &EcfftWords) -> Result<ResidentDomain, Error> {
+        let k = kernels_for(field)?;
+        let limbs = k.limbs32 / 2;
+        let eb = (k.limbs32 * 4) as u64;
+        let layers = plan.layers;
+        let cosets = plan.offsets.len() / (2 * limbs);
+        if layers == 0 || layers > m || cosets << layers != 1usize << m || plan.steps.len() != 2 * limbs * layers || plan.isos.len() != 3 * limbs * (layers - 1) {
+            return Err(Error::Shape("an ECFFT plan of another size".into()));
+        }
+        let tw0: Vec<Buffer> = (0..layers).map(|s| self.dev.buffer(eb << (m - 1 - s))).collect::<Result<_, _>>()?;
+        let tw1: Vec<Buffer> = (0..layers).map(|s| self.dev.buffer(eb << (m - 1 - s))).collect::<Result<_, _>>()?;
+        let pts = self.dev.buffer(2 * eb << layers)?;
+        let scratch = self.dev.buffer(eb << PSI_SLICE_LOG.max(layers - 1))?;
+        let mut consts = plan.a2.clone();
+        consts.extend_from_slice(&plan.steps);
+        let cbuf = self.dev.buffer((consts.len() * 8) as u64)?;
+        let ibuf = self.dev.buffer((plan.isos.len() * 8).max(64) as u64)?;
+        let mut up = vec![Step::Upload(&cbuf, words_as_bytes(&consts))];
+        if !plan.isos.is_empty() {
+            up.push(Step::Upload(&ibuf, words_as_bytes(&plan.isos)));
+        }
+        self.dev.run_with(&up, |_| ())?;
+        let split = |count: usize| -> (usize, usize) {
+            let chunk = (count / 16384).clamp(1, 64);
+            (count.div_ceil(chunk), chunk)
+        };
+        for c in 0..cosets {
+            let offset = &plan.offsets[2 * limbs * c..2 * limbs * (c + 1)];
+            let mut steps = vec![Step::Upload(&pts, words_as_bytes(offset))];
+            for t in 0..layers {
+                let count = 1usize << t;
+                let (threads, chunk) = split(count);
+                let push = [0, to_u32(count, "points")?, t as u32, to_u32(threads, "threads")?, chunk as u32, 0, 0, 0];
+                steps.push(Step::Dispatch8(k.ecfft_points, vec![&pts, &scratch, &cbuf, &tw0[0], &tw1[0]], push, groups(&self.dev, threads)?));
+            }
+            let push = [1, layers as u32, to_u32(c << layers, "position")?, 0, 0, 0, 0, 0];
+            steps.push(Step::Dispatch8(k.ecfft_points, vec![&pts, &scratch, &cbuf, &tw0[0], &tw1[0]], push, groups(&self.dev, 1 << layers)?));
+            self.dev.run_with(&steps, |_| ())?;
+        }
+        let mut steps = Vec::new();
+        for s in 0..layers - 1 {
+            let n = 1usize << (m - 1 - s);
+            let mut base = 0;
+            while base < n {
+                let len = (n - base).min(1 << PSI_SLICE_LOG);
+                let (threads, chunk) = split(len);
+                let push = [to_u32(len, "pairs")?, s as u32, to_u32(threads, "threads")?, chunk as u32, to_u32(base, "base")?, 0, 0, 0];
+                steps.push(Step::Dispatch8(k.ecfft_psi, vec![&tw0[s], &scratch, &ibuf, &tw0[s + 1], &tw1[s + 1]], push, groups(&self.dev, threads)?));
+                base += len;
+            }
+        }
+        if !steps.is_empty() {
+            self.dev.run_with(&steps, |_| ())?;
+        }
+        Ok(ResidentDomain { log_size: m, tw0, tw1: Some(tw1) })
+    }
+
+    /// Layer `layer`'s resident twiddles `(tw0, tw1)` of a domain already made resident (the
+    /// differential tests compare them with the host's domain).
+    pub fn domain_twiddles(&self, key: (&'static str, usize), layer: usize) -> Result<(Vec<u64>, Vec<u64>), Error> {
+        let d = self.domains.borrow().get(&key).cloned().ok_or_else(|| Error::Shape("no such resident domain".into()))?;
+        let t0 = d.tw0.get(layer).ok_or_else(|| Error::Shape("no such layer".into()))?;
+        let t1 = d.tw1.as_ref().map_or(t0, |t| &t[layer]);
+        self.dev.run_with(&[Step::Download(t0, 0, t0.size()), Step::Download(t1, 0, t1.size())], |s| {
+            (crate::copy_bytes_to_words(s[0]), crate::copy_bytes_to_words(s[1]))
+        })
     }
 
     /// The encoding of `2^live` scalars (`slots` elements each, already in `bufs` block 0 of

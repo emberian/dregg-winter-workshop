@@ -273,6 +273,63 @@ pub fn ecfft_domain<B: PrimeField + Scalar<Base = B>>(params: &EcfftParams<B>, m
     dom
 }
 
+/// What a device needs to build [`ecfft_domain`]`(params, m)` itself: the curve after the walk
+/// down (its `a2`), the steps `[2^t] g'` of the coset tables, the coset offsets `[2c + 1] P'`, and
+/// the isogeny of each layer to the next as `(xk, A, B)` (`psi(x) = X + A + B / X`, `X = x - xk`).
+/// The device then forms each coset `P' + [j] g'` by doubling its table (`[2^t] g'` added to the
+/// first `2^t` points), takes the `x`-coordinates in bit-reversed order as layer 0, and each next
+/// layer as `psi` of the previous layer's first pair members: the twiddles of [`ecfft_domain`].
+#[derive(Clone, Debug)]
+pub struct DevicePlan<B: PrimeField> {
+    pub layers: usize,
+    pub a2: B,
+    pub steps: Vec<(B, B)>,
+    pub offsets: Vec<(B, B)>,
+    pub isos: Vec<(B, B, B)>,
+}
+
+/// The [`DevicePlan`] of [`ecfft_domain`]`(params, m)`: `O(log^2 N)` curve operations.
+pub fn device_plan<B: PrimeField + Scalar<Base = B>>(params: &EcfftParams<B>, m: usize) -> DevicePlan<B> {
+    assert!(m >= 1, "empty domain");
+    assert!(params.check(), "pinned ECFFT parameters fail their check");
+    let k = m.min(params.log_order);
+    let mut curve = params.curve;
+    let mut g = Some(params.g);
+    let mut p = Some(params.p);
+    let mut order = params.log_order;
+    while order > k {
+        let kx = curve.dbl_n(g, order - 1).expect("order-2 point").0;
+        let iso = Iso2::new(&curve, kx);
+        g = iso.map(g);
+        p = iso.map(p);
+        curve = iso.image();
+        order -= 1;
+    }
+    let a2 = curve.a2;
+    let mut steps = Vec::with_capacity(k);
+    let mut step = g;
+    for _ in 0..k {
+        steps.push(step.expect("g has order at least 2^k"));
+        step = curve.dbl(step);
+    }
+    let p2 = curve.dbl(p);
+    let mut offsets = Vec::with_capacity(1usize << (m - k));
+    let mut offset = p;
+    for _ in 0..1usize << (m - k) {
+        offsets.push(offset.expect("coset offset"));
+        offset = curve.add(offset, p2);
+    }
+    let mut isos = Vec::with_capacity(k.saturating_sub(1));
+    for s in 0..k.saturating_sub(1) {
+        let kx = curve.dbl_n(g, k - s - 1).expect("order-2 point").0;
+        let iso = Iso2::new(&curve, kx);
+        isos.push((iso.xk, iso.a, iso.b));
+        g = iso.map(g);
+        curve = iso.image();
+    }
+    DevicePlan { layers: k, a2, steps, offsets, isos }
+}
+
 /// Assert that the layer-0 coordinates `a ++ b` are pairwise distinct: their canonical encodings
 /// are split by their first byte into 256 buckets, each sorted on its own thread by the next 16
 /// bytes, encodings compared whole within each run where those agree.
