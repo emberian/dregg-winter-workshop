@@ -146,6 +146,12 @@ decreasing_by exact sub_succ_lt h
 /-- `ceil_log2`. -/
 @[inline] def clog (x : UInt64) : UInt64 := if x ≤ 1 then 0 else UInt64.log2 (x - 1) + 1
 
+/-- `Dsig.Sheetpan.rsmSrc` with `64` for `none`. -/
+@[inline] def rsmSrc (op dst period : UInt64) : UInt64 :=
+  if (dst + 64 - op / 1048576 % 64) % period ≤ op / 67108864 % 64 then
+    (min (dst + op / 16384 % 64) 63 + op / 256 % 64) % 64
+  else 64
+
 /-- `ShiftOp::unpack` then `ShiftOp::src_bit` (`Dsig.Sheetpan.srcBit`), `64` for none. -/
 @[inline] def srcBit (op dst : UInt64) : UInt64 :=
   let tag := op % 256
@@ -167,7 +173,7 @@ decreasing_by exact sub_succ_lt h
       else
         let lane := if bit hi 2 then lane - 1 else lane
         (lane + s % 32) % 32 + (if bit hi 0 then 32 else 0)
-  else if tag == 16 then (if hi == 0 && dst % 16 ≥ s then dst - s else 64)
+  else if 128 ≤ tag && tag ≤ 134 && op < 4294967296 then rsmSrc op dst (1 <<< (tag - 128))
   else 64
 
 section ops

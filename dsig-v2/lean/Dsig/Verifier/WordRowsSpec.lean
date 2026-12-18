@@ -430,7 +430,13 @@ theorem srcBit_lt {op dst s : Nat} (hd : dst < 64) (h : srcBit op dst = some s) 
   generalize op % 256 = tag at h
   generalize op / 256 % 256 = a at h
   generalize op / 65536 = hi at h
-  rcases tag with _ | _ | _ | _ | _ | _ | _ | _ | _ | tag <;>
+  rcases tag with _ | _ | _ | _ | _ | _ | _ | _ | _ | tag
+  rotate_right
+  · simp only at h
+    split at h
+    · exact Dsig.Sheetpan.rsmSrc_lt h
+    · cases h
+  all_goals
     simp only [Nat.reduceAdd] at h <;> (repeat' split at h) <;>
     simp only [Option.some.injEq, reduceCtorEq] at h <;> (try split at h) <;>
     (try simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at *) <;> omega
