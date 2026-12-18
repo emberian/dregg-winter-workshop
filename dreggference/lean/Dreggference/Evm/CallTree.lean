@@ -3,6 +3,7 @@ import Dreggference.Evm.PathKey
 import Dreggference.Evm.SegChain
 import Dreggference.Evm.SymCallLink
 import Dreggference.Evm.TxAccess
+import Dreggference.Evm.SymLoads
 
 /-!
 # A transaction's call tree: frame statements linked through their call records
@@ -151,12 +152,28 @@ theorem Env.withDefs_ctx (env : Env) (defs : List (Nat × Expr)) :
   rw [Env.withDefs_eq]
   exact ⟨rfl, rfl, rfl⟩
 
+/-- **The entry storage a path's published records give**: at record `j`'s key (word `nb + j`),
+record `j`'s read (word `nb + nl + j`), the first record of that key; zero at every other key. -/
+def recStore (P : PathSpec) (pubIo : List (BitVec 64)) : U256 → U256 := fun k =>
+  match (List.range P.nl).find? (fun j => decide ((pubNat pubIo (P.nb + j)).toU256 = k)) with
+  | some j => (pubNat pubIo (P.nb + P.nl + j)).toU256
+  | none => 0
+
+/-- The keys of the entry storage a path statement reads, in its environment: every key its tree,
+its definitions and its atoms load (`SymLoads`), and every record key. -/
+def keyLoads (P : PathSpec) (path : Tree) (pubIo : List (BitVec 64)) (env : Env) : List U256 :=
+  path.loads env ++ Expr.loadsAll env (P.defs.map Prod.snd) ++ Expr.loadsAll env P.plan.base ++
+    (List.range P.nl).map fun j => (pubNat pubIo (P.nb + j)).toU256
+
 open Classical in
 /-- **The statement of a path template**: for a running frame at its first instruction, with
-empty stack and memory, that runs `code` at a fork with the extensions `feats`, and whose words
-are `pubIo` in the environment of its context, its recipient's storage at entry, the observations
-`obs` and the return data `rd` (with the plan's definitions set, `Env.withDefs`), the template's
-path tree in that environment. -/
+empty stack and memory, that runs `code` at a fork with the extensions `feats`, the template's
+path tree in the environment of its context, the observations `obs`, the return data `rd` and the
+entry storage its published records give (`recStore`; the plan's definitions set, `Env.withDefs`),
+where the published words are `pubIo` in that environment (`KeyHyp`) and the frame's state holds
+the published entry storage at every key the statement loads (`keyLoads`). The environment is a
+function of the published words and the frame's context; the state enters only through the
+recipient's storage at the keys `keyLoads` lists. -/
 noncomputable def keyStmt (feats : List Feature) (code : ByteArray) (sh : Shape)
     (pubIo : List (BitVec 64)) (obs : Nat → U256) (rd : Nat → Bytes) :
     Frame.Running → Option (Tree × Env) := fun cr =>
@@ -164,12 +181,32 @@ noncomputable def keyStmt (feats : List Feature) (code : ByteArray) (sh : Shape)
   | none => none
   | some p =>
     let env : Env :=
-      Env.withDefs { ctx := cr.context, store := storeOf cr.context cr.state, obs, rd } p.spec.defs
+      Env.withDefs { ctx := cr.context, store := recStore p.spec pubIo, obs, rd } p.spec.defs
     if cr.pc = 0 ∧ cr.state.machine.stack = [] ∧ cr.state.machine.memory = .empty ∧
         cr.context.code = code ∧ (∀ f ∈ feats, f.get cr.context.block.rules.opcodes = true) ∧
-        KeyHyp p.spec pubIo env then
+        KeyHyp p.spec pubIo env ∧
+        StoreAt env (storeOf cr.context cr.state) (keyLoads p.spec p.path pubIo env) then
       some (p.path, env)
     else none
+
+/-- The published words hold in the environment of the frame's own entry storage when that
+storage agrees with the published one at every key the statement loads. -/
+theorem KeyHyp.of_store {P : PathSpec} {path : Tree} {pubIo : List (BitVec 64)} {env : Env}
+    {σ : U256 → U256} (hyp : KeyHyp P pubIo env) (hσ : StoreAt env σ (keyLoads P path pubIo env)) :
+    KeyHyp P pubIo { env with store := σ } := by
+  have hdefs : StoreAt env σ (Expr.loadsAll env (P.defs.map Prod.snd)) := hσ.left.left.right
+  have hbase : StoreAt env σ (Expr.loadsAll env P.plan.base) := hσ.left.right
+  have hrec : StoreAt env σ ((List.range P.nl).map fun j => (pubNat pubIo (P.nb + j)).toU256) := hσ.right
+  refine ⟨fun i e hm => ?_, fun j e hj => ?_, fun j hj => ?_, hyp.cds⟩
+  · rw [Expr.eval_store env σ e (fun k hk => hdefs k (List.mem_flatMap.mpr
+      ⟨e, List.mem_map.mpr ⟨(i, e), hm, rfl⟩, hk⟩))]
+    exact hyp.defs i e hm
+  · rw [Expr.eval_store env σ e (fun k hk => hbase k (List.mem_flatMap.mpr
+      ⟨e, List.mem_of_getElem? hj, hk⟩))]
+    exact hyp.atoms j e hj
+  · show (σ _).toNat = _
+    rw [hrec _ (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩)]
+    exact hyp.reads j hj
 
 /-- **An accepted key is a sound frame statement.** Who discharges `hacc`: the proof of the
 frame's path circuit, verified against `pathKey feats code sh`, which the receiver computes from
@@ -186,16 +223,19 @@ theorem keyStmt_sound {feats : List Feature} {code : ByteArray} {sh : Shape} {pu
   dsimp only at h
   split at h
   · rename_i hc
-    obtain ⟨hpc, hs, hm, hcode, hf, hyp⟩ := hc
+    obtain ⟨hpc, hs, hm, hcode, hf, hyp, hσ⟩ := hc
     simp only [Option.some.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
-    obtain ⟨hctx, hstore, _⟩ := Env.withDefs_ctx
-      { ctx := cr.context, store := storeOf cr.context cr.state, obs, rd } p.spec.defs
-    let env' := Env.withDefs { ctx := cr.context, store := storeOf cr.context cr.state, obs, rd } p.spec.defs
-    have h1 := (hstmt env' (by rw [hctx]; exact hcode) (by rw [hctx]; exact hf) hyp).2 cr.state hs hm
-      (by rw [hstore, hctx])
-    have hrun : Frame.run cr = Frame.run ⟨0, env'.ctx, cr.state⟩ := by
-      rw [hctx]
+    obtain ⟨hctx, _, _⟩ := Env.withDefs_ctx
+      { ctx := cr.context, store := recStore p.spec pubIo, obs, rd } p.spec.defs
+    let envP := Env.withDefs { ctx := cr.context, store := recStore p.spec pubIo, obs, rd } p.spec.defs
+    let envR : Env := { envP with store := storeOf cr.context cr.state }
+    have hctxR : envR.ctx = cr.context := hctx
+    have h1 := (hstmt envR (by rw [hctxR]; exact hcode) (by rw [hctxR]; exact hf)
+      (KeyHyp.of_store hyp hσ)).2 cr.state hs hm (by show storeOf _ _ = _; rw [hctxR])
+    rw [Tree.run_store envP _ p.path _ hσ.left.left.left] at h1
+    have hrun : Frame.run cr = Frame.run ⟨0, envR.ctx, cr.state⟩ := by
+      rw [hctxR]
       obtain ⟨pc, c, st⟩ := cr
       simp only at hpc
       subst hpc
