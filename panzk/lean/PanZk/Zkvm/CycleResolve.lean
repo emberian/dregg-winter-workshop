@@ -213,7 +213,8 @@ theorem chain_reaches {G : Combine} (perm : List UInt64 → List UInt64) (V : Ch
     `resolve2` field (the shared opening's split, together with each
     child's); the others as in `CycleJoin`'s tree example (`hd` the four
     digests distinct, `hst`, `hs`, `hwidth` of the Base key, `hsel` the tree
-    selectors, the Step key's `hmul`, `hk1`, `hs0`, `hlen`, `hports`, the
+    selectors after `pre` and `hps`, `hp2`, `hp4` placing `pre` in each key's zero
+    coordinates, the Step key's `hmul`, `hk1`, `hs0`, `hlen`, `hports`, the
     join program's `jmul`, `js0`, `jlen`, `jports`, the Join keys' copies
     `hk2`, `hk4` and arities `h2`, `h4`); `hgs`, `hgj`, `hRs`, `hRj` as `hg`,
     `hR` in `chain_residual`, for the Step key and the Join key. -/
@@ -221,7 +222,8 @@ theorem tree_residual (perm : List UInt64 → List UInt64) (e : Experiment A ι)
     (k : KeyList ι) (play : Play ι) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey) (t : Tree)
     (R : Records A)
     (hd : Distinct k) (hst : ∀ s, b.Allows perm s → St s)
-    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (hsel : k.sel = treeSel)
+    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (pre : List ι)
+    (hsel : k.sel = pre ++ treeSel) (hps : sk.geo.Below pre) (hp2 : t.j2.geo.Below pre) (hp4 : t.j4.geo.Below pre)
     (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
     (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
     (jmul : t.j2.c.mulRows = []) (js0 : 0 < t.j2.p.stateOut.length)
@@ -241,11 +243,11 @@ theorem tree_residual (perm : List UInt64 → List UInt64) (e : Experiment A ι)
   base := base_of_neutral (lift hd.base_shared (lift hd.base_join
     (CycleStep.base_field perm _ k play b sk R St hst hs hwidth hd.base_step)))
   step := fun _ => lift hd.step_shared (lift hd.step_join
-    (CycleStep.step_field perm _ k play sk R hsel hmul hk1 hs0 hlen hports hgs hRs))
-  join := fun _ => lift hd.join_shared (join_field perm _ k play t.j2 R hsel h2 jmul js0 jlen jports hk2 hgj hRj)
+    (CycleStep.step_field perm _ k play sk R pre hsel hps hmul hk1 hs0 hlen hports hgs hRs))
+  join := fun _ => lift hd.join_shared (join_field perm _ k play t.j2 R pre hsel hp2 h2 jmul js0 jlen jports hk2 hgj hRj)
   shared := fun _ => by
     rw [← t.same_J perm]
-    exact shared_field perm _ k play t.j4 hsel h4 (by rw [t.same_c]; exact jmul) (by rw [t.same_p]; exact js0)
+    exact shared_field perm _ k play t.j4 pre hsel hp4 h4 (by rw [t.same_c]; exact jmul) (by rw [t.same_p]; exact js0)
       (by rw [t.same_p]; exact jlen) (by rw [t.same_hs]; exact jports) hk4
   resolve := resolve_field k V _ rfl split ext
   resolve2 := r2

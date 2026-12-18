@@ -100,7 +100,7 @@ conjuncts are still recorded rather than read from rows is listed there.
 namespace PanZk.Zkvm.CycleStep
 
 open PanZk.Zkvm.CycleSound PanZk.Zkvm.CycleCounter PanZk.Zkvm.CycleWork PanZk.Zkvm.CycleLanes
-open PanZk.Zkvm.CycleKeyList (Selects selects_one selects_two)
+open PanZk.Zkvm.CycleKeyList (Selects selects_one selects_two selects_append)
 open PanZk.Zkvm.LineFold
 open PanZk.Zkvm.CycleBase (ι countOf ext5 carryOf)
 open PanZk.Zkvm.CyclePieces (reading reading_lawful)
@@ -363,6 +363,13 @@ structure Fits : Prop where
   nq : g.nq ≤ 222
   ladders : g.taps + 7 + (g.lift - 1) + 15 ≤ 222
   lift : 1 ≤ g.lift
+
+/-- Selector coordinates `pre` lie between the queried coordinates and the
+    ladders, where `Line.Bind` makes every fresh point zero: the third
+    selector of a key list that holds deferred maps (`cycle.rs` `Form`). -/
+def Below (pre : List ι) : Prop := ∀ z ∈ pre, g.nq ≤ z.val ∧ z.val < g.taps
+
+theorem below_nil : g.Below [] := fun _ h => nomatch h
 
 end Geo
 
@@ -762,6 +769,26 @@ theorem fresh_of_bind (g : Geo) (hg : g.Fits) (pre slots : List Nat) (hpre : pre
     rw [co _ hf, co _ ht]
     exact hl k hk
 
+/-- **The zero coordinates of a fresh point.** On every table whose rows
+    satisfy `Line.Bind` at a geometry's parameters, the fresh point's
+    coordinates from the last queried one up to the ladders are zero. -/
+theorem zero_of_bind (g : Geo) (pre slots : List Nat) (hpre : pre.length = 14)
+    (hn : slots.length = g.nq) (seg : Nat → Seg)
+    (h : (Line.Bind.template.piece (pre ++ [g.taps, g.tap0, g.tap1, g.tap2, slots.length, 7, g.lift - 1, 15] ++
+      slots)).Holds reading seg) :
+    ∀ j, g.nq ≤ j → j < g.taps → lane (seg 2) (Line.fresh + j) = 0 := by
+  have lad := Dsig.Sheetpan.LineSound.ladders reading_lawful seg h
+  generalize hps : pre ++ [g.taps, g.tap0, g.tap1, g.tap2, slots.length, 7, g.lift - 1, 15] ++ slots = ps at lad
+  have gd : ∀ i, ps.getD (14 + i) 0 =
+      ([g.taps, g.tap0, g.tap1, g.tap2, slots.length, 7, g.lift - 1, 15] ++ slots).getD i 0 := by
+    intro i
+    rw [← hps, List.append_assoc, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD,
+      List.getElem?_append_right (by omega), hpre, Nat.add_sub_cancel_left]
+  have h18 : ps.getD 18 0 = g.nq := by rw [show 18 = 14 + 4 from rfl, gd 4, ← hn]; rfl
+  have h14 : ps.getD 14 0 = g.taps := by rw [show 14 = 14 + 0 from rfl, gd 0]; rfl
+  intro j h1 h2
+  exact lad.zeros j (by rw [h18]; exact h1) (by rw [h14]; exact h2)
+
 /-- **`Residual.step` for the registered tree Step key.** Every Step shell
     of `stepped e k p perm sk` is on a tape `t :: b :: past` and exposes the
     child's pinned frame `g`, size `old`, kind `κ` and carry `prev`, the
@@ -773,7 +800,10 @@ theorem fresh_of_bind (g : Geo) (hg : g.Fits) (pre slots : List Nat) (hpre : pre
     geometry over the recorded queried coordinates (`fresh_of_bind`).
 
     Hypotheses: `hsel` says the key list's selector coordinates are the
-    tree registration's (`cycle.rs` `Form::hi`, `Form::lo`); `hmul`, `hk1`,
+    tree registration's (`cycle.rs` `Form::hi`, `Form::lo`) after `pre`,
+    which `hpre` places in the key's zero coordinates (`Geo.Below`): `[]`
+    for a registration of four keys, one selector for one with deferred
+    maps; `hmul`, `hk1`,
     `hs0`, `hlen` and `hports` are what `Program::from_bundle`,
     `Program::new` and the Step key's one copy (`work::step`) check, as in
     `CycleWork.step_one`; `hg` is the registration's geometry
@@ -782,7 +812,8 @@ theorem fresh_of_bind (g : Geo) (hg : g.Fits) (pre slots : List Nat) (hpre : pre
     `CycleUnified.Parts.reads`; for any `e`, `R := fun … q w c => ∀ x,
     Fresh sk.geo q x → e.pending … x w c` satisfies it). -/
 theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι)
-    (p : Play ι) (sk : StepKey) (R : Records A) (hsel : k.sel = treeSel)
+    (p : Play ι) (sk : StepKey) (R : Records A) (pre : List ι) (hsel : k.sel = pre ++ treeSel)
+    (hpre : sk.geo.Below pre)
     (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
     (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
     (hg : sk.geo.Fits) (hR : Reads sk.geo R e.pending) :
@@ -849,7 +880,8 @@ theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
     have f := flag_of s.line (s.counter 28) _ _ bLo bHi fLo fHi kinds hl hh
     rw [bKind] at f
     rw [hsel]
-    exact f
+    exact selects_append pre (fun z hz => zero_of_bind sk.geo [sk.y.pinWord, sk.base, 27, 224, 1, 28, 29, 50, 47,
+      220, 221, 0, 7, 14] sk.slots rfl rfl (segsOf [s.main, s.counter, s.line]) hB z.val (hpre z hz).1 (hpre z hz).2) f
   -- The digest the child verifier absorbs is the one the gate selects for the child.
   have hsel' : headerDigest s.header sk.npins = k.digest (sk.kind s) := by
     rw [header_selected 34 sk.npins sk.hvars sk.y.pinWord s.counter s.main s.header hHL]
@@ -907,7 +939,7 @@ example {A : Type} {J : List Word → List Word → List Word → List Word → 
       (stepped (CycleBase.registered e (k.digest .base) (fun _ => True) (CycleBase.baseShell perm b)) k p perm sk R) :=
   { h with
     base := base_of_neutral (base_field perm e k p b sk R _ (fun _ _ => trivial) hs hwidth hne)
-    step := fun _ => step_field perm _ k p sk R hsel hmul hk1 hs0 hlen hports hg hR }
+    step := fun _ => step_field perm _ k p sk R [] hsel (Geo.below_nil _) hmul hk1 hs0 hlen hports hg hR }
 
 /-! ## The Step key of a chain registration -/
 
@@ -1108,6 +1140,6 @@ example {A : Type} {G : Combine} (perm : List UInt64 → List UInt64) (e : Exper
     shared := fun has => absurd has (chain_no_join k hsel .shared) }
 
 #assert_std_axioms fold_rowsq fold_rows merge_rows rows_pad flag_of flag_one fixed_base select select_one
-  header_selected fresh_of_bind step_field base_field chain_step_field chain_base_field chain_no_join
+  header_selected fresh_of_bind zero_of_bind Geo.below_nil step_field base_field chain_step_field chain_base_field chain_no_join
 
 end PanZk.Zkvm.CycleStep
