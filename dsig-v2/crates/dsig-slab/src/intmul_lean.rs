@@ -313,6 +313,16 @@ impl<'a, A: Algebra> Arena<'a, A> {
         (self.hids.len() - 1) as u64 | HID
     }
 
+    /// A handle of the carried value `v`, not pushed onto the scratch list.
+    pub(crate) fn carry(&mut self, v: A::V) -> u64 {
+        self.push_hid(v)
+    }
+
+    /// The mode the evaluation runs in.
+    pub(crate) fn alg(&mut self) -> &mut A {
+        self.alg
+    }
+
     pub(crate) fn pubv(&mut self, x: BinExt) -> u64 {
         if x == BinExt::ZERO {
             return ZERO_H;

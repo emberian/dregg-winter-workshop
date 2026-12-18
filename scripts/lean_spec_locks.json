@@ -746,7 +746,10 @@
       ],
       "models": "Every operation at Dsig.Verifier.FlatCModel.model: the transcript as FlatFS's log, each run the receiver's compiled Lean receive at its logging instance (FlatFS.wiring_st and siblings: on st it is the receiver's model run).",
       "leaves_to_rust": [
-        {"source": "dsig-v2/crates/dsig-slab/src/flat_lean.rs", "text": "The flat statement's words are the Rust caller's: the binding words (transparent_binding), each run's header words (its coprocessor's public header in recording mode), its receiver's statement words and proof values, and its claims' descriptors (each coprocessor's flat_run). That they are the plan's is a precondition of the caller, as each receiver's header is."}
+        {
+          "source": "dsig-v2/crates/dsig-slab/src/flat_lean.rs",
+          "text": "The flat statement's words are the Rust caller's: the binding words (transparent_binding), each run's header words (its coprocessor's public header in recording mode), its receiver's statement words and proof values, and its claims' descriptors (each coprocessor's flat_run). That they are the plan's is a precondition of the caller, as each receiver's header is."
+        }
       ],
       "ops": [
         {"lean": "cWord", "symbol": "fl_word", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_word", "member": "Dsig.Verifier.FlatC.Ops.word", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "word i of the flat statement (the binding words, the run table, each run's record), zero past them"},
@@ -756,6 +759,31 @@
         {"lean": "cClaim", "symbol": "fl_claim", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_claim", "member": "Dsig.Verifier.FlatC.Ops.claim", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "append the last run's scratch entry j from the end as a claim at the n run draws that start b before its last draw, then the n' that start b' before it, then the low m bits of sel"},
         {"lean": "cBatch", "symbol": "fl_batch", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_batch", "member": "Dsig.Verifier.FlatC.Ops.batch", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "the compiled claim batch (cb_receive, not deferred) on every claim collected, claim points as its point and values as its scratch; refused unless each point has the view's bit_vars coordinates"},
         {"lean": "cFail", "symbol": "fl_fail", "rust": "dsig-v2/crates/dsig-slab/src/flat_lean.rs::fl_fail", "member": "Dsig.Verifier.FlatC.Ops.fail", "model": "Dsig.Verifier.FlatCModel.model", "meaning": "mark the evaluation failed"}
+      ]
+    },
+    "dsig-v2/lean/Dsig/Verifier/SealC.lean": {
+      "namespace": "Dsig.Verifier.SealC",
+      "linked_by": "dsig-v2/crates/dsig-slab/build.rs",
+      "model_files": [
+        "dsig-v2/lean/Dsig/Verifier/SealCModel.lean"
+      ],
+      "models": "Every operation at Dsig.Verifier.SealCModel.model: each handle's value under the mask bank (a factor's value, a slot's pad, the proof's messages, the drawn e); check_ok says the check accepts iff each product's two facts are zero there.",
+      "leaves_to_rust": [
+        {
+          "source": "dsig-v2/crates/dsig-slab/src/seal_lean.rs",
+          "text": "That the run received exactly its `sends` values and made exactly its `p` products is checked by the caller (`Recorder::seal_verifier`) before the check runs."
+        }
+      ],
+      "ops": [
+        {"lean": "cMul", "symbol": "se_mul", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_mul", "member": "Dsig.Verifier.SealC.Ops.mul", "model": "Dsig.Verifier.SealCModel.model", "meaning": "the product in GF(2^320); a carried value times a public one is the carried value scaled (Arena::mul)"},
+        {"lean": "cAdd", "symbol": "se_add", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_add", "member": "Dsig.Verifier.SealC.Ops.add", "model": "Dsig.Verifier.SealCModel.model", "meaning": "the sum; a sum with a carried value is carried (Arena::add)"},
+        {"lean": "cWord", "symbol": "se_word", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_word", "member": "Dsig.Verifier.SealC.Ops.word", "model": "Dsig.Verifier.SealCModel.model", "meaning": "word i of the run's words [base, sends, p], zero past them"},
+        {"lean": "cGet", "symbol": "se_get", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_get", "member": "Dsig.Verifier.SealC.Ops.get", "model": "Dsig.Verifier.SealCModel.model", "meaning": "scratch entry i below the token (Arena::entry); a read at or past it fails the evaluation"},
+        {"lean": "cRecv", "symbol": "se_recv", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_recv", "member": "Dsig.Verifier.SealC.Ops.recv", "model": "Dsig.Verifier.SealCModel.model", "meaning": "the next k values of message tag (0 products, 1 cross terms, 2 opened values), absorbed in the clear and pushed; the model pushes the proof's message"},
+        {"lean": "cDraw", "symbol": "se_draw", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_draw", "member": "Dsig.Verifier.SealC.Ops.draw", "model": "Dsig.Verifier.SealCModel.model", "meaning": "the transcript's next challenge e, pushed"},
+        {"lean": "cAssertZero", "symbol": "se_assert_zero", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_assert_zero", "member": "Dsig.Verifier.SealC.Ops.assertZero", "model": "Dsig.Verifier.SealCModel.model", "meaning": "Algebra::zero of the value: a carried value records the bank query; a public nonzero fails the evaluation; the model accumulates whether its value is zero"},
+        {"lean": "cFactor", "symbol": "se_factor", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_factor", "member": "Dsig.Verifier.SealC.Ops.factor", "model": "Dsig.Verifier.SealCModel.model", "meaning": "factor i of the run's product j as the recorder holds it (Recorder::factor); the model is its value under the bank"},
+        {"lean": "cSlot", "symbol": "se_slot", "rust": "dsig-v2/crates/dsig-slab/src/seal_lean.rs::se_slot", "member": "Dsig.Verifier.SealC.Ops.slot", "model": "Dsig.Verifier.SealCModel.model", "meaning": "Hid::slot(s): bank slot s alone; the model is the bank's value at s"}
       ]
     }
   }
