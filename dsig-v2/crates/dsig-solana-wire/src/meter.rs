@@ -48,13 +48,17 @@ pub struct MeterPrices {
     pub slir_static: u64,
     /// One closing `SLIR` sub-step: an index-bit sum, an unstrided gather or a carry-automaton cluster.
     pub slir_tail: u64,
-    /// Blocks the rotation kernel contracts whole: the sub-step's start, then per block each term,
-    /// each reference and each reference per instance, the template and instance tables when they
-    /// change, the kernel when a run of rotation blocks starts.
+    /// Rotation classes (blocks with one template the rotation kernel contracts together): the
+    /// sub-step's start; per class each template term and each reference once; per block of the
+    /// class its start and each instance of each 16-word strip it computes (an instance table
+    /// costs its entries at the same price); each later block the class scan reads; the template
+    /// table when it changes; the kernel when the sub-step finds it stale.
     pub rot_setup: u64,
     pub rot_term: u64,
     pub rot_ref: u64,
-    pub rot_ref_count: u64,
+    pub rot_strip: u64,
+    pub rot_member: u64,
+    pub rot_scan: u64,
     pub rot_fill: u64,
     pub rot_kernel: u64,
     /// Whole fixed sub-steps (`Everyday80`). The `ShoutRead` steps are not measured: priced at the
@@ -105,7 +109,9 @@ pub const METER: MeterPrices = MeterPrices {
     rot_setup: 80_000,
     rot_term: 160,
     rot_ref: 2_000,
-    rot_ref_count: 30,
+    rot_strip: 1_000,
+    rot_member: 30_000,
+    rot_scan: 1_500,
     rot_fill: 80_000,
     rot_kernel: 280_000,
     outer: 200_000,
