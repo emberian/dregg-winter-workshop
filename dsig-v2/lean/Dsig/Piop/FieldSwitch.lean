@@ -233,6 +233,14 @@ theorem filter_tuples_le (S : List R) (n : Nat) (p : List R → Bool) :
   rw [countLive_eq_filter_length] at h
   simpa using h
 
+/-- The batched verifier on `(α, r)`: the rounds from `c0 + α c1` pass and end at
+`batchEq z0 z1 α r · (stack v0 v1)~(r)`. -/
+def batchAccepts (z0 z1 : List R) (v0 v1 : Nat → R) (P : R → List R → UniPoly R) (c0 c1 : R) :
+    List R → Bool
+  | [] => false
+  | α :: rs => decide (scRun (P α) (fun _ => 2) [] (add c0 (mul α c1)) rs
+      = some (mul (batchEq z0 z1 α rs) (mle (stack z0.length v0 v1) rs)))
+
 /-- **Soundness of the batched switch.** If `c0 ≠ v0~(z0)` or `c1 ≠ v1~(z1)`, then for any
 prover strategy `P` (its rounds may depend on `α`), the verifier accepts (the rounds from
 `c0 + α c1` pass and end at `batchEq z0 z1 α r · (stack v0 v1)~(r)`) on at most a
@@ -241,19 +249,14 @@ Hypotheses: `hS` (no repeated challenge), `hz` (both points have `n` coordinates
 theorem batch_sound (S : List R) (hS : S.Nodup) (z0 z1 : List R) (hz : z1.length = z0.length)
     (v0 v1 : Nat → R) (P : R → List R → UniPoly R) (c0 c1 : R)
     (hfalse : c0 ≠ mle v0 z0 ∨ c1 ≠ mle v1 z1) :
-    ((tuples S (z0.length + 2)).filter (fun ars => match ars with
-        | [] => false
-        | α :: rs => decide (scRun (P α) (fun _ => 2) [] (add c0 (mul α c1)) rs
-            = some (mul (batchEq z0 z1 α rs) (mle (stack z0.length v0 v1) rs))))).length
-        * S.length
+    ((tuples S (z0.length + 2)).filter (batchAccepts z0 z1 v0 v1 P c0 c1)).length * S.length
       ≤ switchErrorNumerator z0.length * S.length ^ (z0.length + 2) := by
   let n := z0.length
   let acc : R → List R → Bool := fun α rs => decide (scRun (P α) (fun _ => 2) [] (add c0 (mul α c1)) rs
     = some (mul (batchEq z0 z1 α rs) (mle (stack n v0 v1) rs)))
   let f : R → Nat := fun α => ((tuples S (n + 1)).filter (acc α)).length
-  have hsum : ((tuples S (n + 2)).filter (fun ars => match ars with
-        | [] => false
-        | α :: rs => acc α rs)).length = (S.map f).sum := by
+  have hsum : ((tuples S (n + 2)).filter (batchAccepts z0 z1 v0 v1 P c0 c1)).length
+      = (S.map f).sum := by
     show ((S.flatMap (fun α => (tuples S (n + 1)).map (fun rs => α :: rs))).filter _).length = _
     rw [length_filter_flatMap]
     congr 1
