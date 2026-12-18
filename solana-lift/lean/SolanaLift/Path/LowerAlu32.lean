@@ -11,8 +11,10 @@ row) for the bitwise operations, `neg`, shifts, quotients and from version 2 the
 sign-filled (`sextL`) for the arithmetic ones before version 2. A right shift and a division read
 only the low half, so they zero-extend the operands first.
 
-Not lowered: `lsh`, `rsh` by a register; `arsh`; `sdiv`, `smod` (`uhmul`, `shmul`, `hor64` have no
-32-bit form).
+A shift by a value is `shiftAmtW` with five stages; `arsh` sign-extends the low half first
+(`sextL`, free on a bare-word form), shifts arithmetically and zero-extends the result.
+
+Not lowered: `sdiv`, `smod` (`uhmul`, `shmul`, `hor64` have no 32-bit form).
 -/
 
 namespace SolanaLift.Path
@@ -90,9 +92,6 @@ theorem shr32_val (a c : UInt32) :
 
 /-! ## The lowering -/
 
-/-- The shift amount of a 32-bit shift by the constant `c`. -/
-def sh32 (bk : Option UInt64) : Nat := ((bk.getD 0).toUInt32 &&& 31).toNat
-
 def alu32W (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin) (ak bk : Option UInt64) :
     SlabM SlabLin :=
   let sx := !ver.explicitSignExt
@@ -119,17 +118,17 @@ def alu32W (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin) (ak bk : Op
     if y.terms = [] then andL x (SlabLin.const (y.constWord &&& 0xFFFFFFFF#64))
     else do let t ← andL x y; zextL t
   | .xor => zextL (x.xor y)
-  | .lsh => do let u ← shiftW (.sll (UInt8.ofNat (sh32 bk))) x; zextL u
-  | .rsh => do let v ← zextL x; shiftW (.srl (UInt8.ofNat (sh32 bk))) v
+  | .lsh => do let u ← shiftAmtW sllSh 5 bk x y; zextL u
+  | .rsh => do let v ← zextL x; shiftAmtW srlSh 5 bk v y
+  | .arsh => do let t ← sextL x; let u ← shiftAmtW sarSh 5 bk t y; zextL u
   | .neg => do let t ← sub64 SlabLin.zero x; zextL t
   | .mov => if !imm && ver.explicitSignExt then sextL y else zextL y
   | _ => pure SlabLin.zero
 
-/-- The operations `alu32W` lowers, given the second operand's constant. -/
-def alu32Lowered (op : AluOp) (bk : Option UInt64) : Bool :=
+/-- The operations `alu32W` lowers. -/
+def alu32Lowered (op : AluOp) : Bool :=
   match op with
-  | .lsh | .rsh => bk.isSome
-  | .add | .sub | .mul | .div | .mod | .or | .and | .xor | .neg | .mov => true
+  | .add | .sub | .mul | .div | .mod | .or | .and | .xor | .neg | .mov | .lsh | .rsh | .arsh => true
   | _ => false
 
 theorem alu32W_noPub (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
@@ -149,8 +148,8 @@ theorem alu32W_noPub (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
   · split
     · exact andL_noPub _ _
     · exact NoPub.bind (andL_noPub _ _) fun _ => zextL_noPub _
-  · exact NoPub.bind (shiftW_noPub _ _) fun _ => zextL_noPub _
-  · exact NoPub.bind (zextL_noPub _) fun _ => shiftW_noPub _ _
+  · exact NoPub.bind (shiftAmtW_noPub _ _ _ _ _) fun _ => zextL_noPub _
+  · exact NoPub.bind (zextL_noPub _) fun _ => shiftAmtW_noPub _ _ _ _ _
   · exact NoPub.bind (sub64_noPub _ _) fun _ => zextL_noPub _
   · exact NoPub.bind (zextL_noPub _) fun _ => NoPub.bind (zextL_noPub _) fun _ =>
       NoPub.bind (divMod1_noPub _ _) fun _ => NoPub.pure _
@@ -158,12 +157,14 @@ theorem alu32W_noPub (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
   · split
     · exact sextL_noPub _
     · exact zextL_noPub _
+  · exact NoPub.bind (sextL_noPub _) fun _ => NoPub.bind (shiftAmtW_noPub _ _ _ _ _) fun _ =>
+      zextL_noPub _
   all_goals exact NoPub.pure _
 
 theorem alu32W_sound (w : Nat → BitVec 64) (ver : Version) (imm : Bool) (op : AluOp)
     (x y : SlabLin) (a b : UInt64) (ak bk : Option UInt64) (hx : x.eval w = a.toBitVec)
     (hy : y.eval w = b.toBitVec) (hak : ∀ c, ak = some c → a = c)
-    (hbk : ∀ c, bk = some c → b = c) (hs : alu32Lowered op bk = true) :
+    (hbk : ∀ c, bk = some c → b = c) (hs : alu32Lowered op = true) :
     SlabSound w (alu32W ver imm op x y ak bk)
       (fun r => r.eval w = ((evalAlu32 ver op imm a b).getD 0).toBitVec) := by
   cases op with
@@ -250,25 +251,23 @@ theorem alu32W_sound (w : Nat → BitVec 64) (ver : Version) (imm : Bool) (op : 
     rw [hr, eval_xor, hx, hy, BitVec.setWidth_xor, UInt32.toBitVec_toUInt64, UInt32.toBitVec_xor,
       lo32, lo32]
   | lsh =>
-    obtain ⟨c, hc⟩ := Option.isSome_iff_exists.mp (by simpa [alu32Lowered] using hs)
-    have hb := hbk c hc
-    subst hb
-    have hsh : sh32 bk = (b.toUInt32 &&& 31).toNat := by simp [sh32, hc]
-    apply (shiftW_sound w _ (sll_linear _) x).step; intro u hu
+    apply (sllW_sound w 5 (by decide) bk x y b hy hbk).step; intro u hu
     refine (zextL_sound w u).weaken fun r hr => ?_
     simp only [evalAlu32, Option.getD_some]
-    rw [hr, hu, hsh, eval_sll' (Nat.lt_trans (and31_lt _) (by decide)), hx, setWidth_shl32,
-      UInt32.toBitVec_toUInt64, shl32_val, lo32]
+    rw [hr, hu, ← toUInt32_and31_toNat, hx, setWidth_shl32, UInt32.toBitVec_toUInt64, shl32_val,
+      lo32]
   | rsh =>
-    obtain ⟨c, hc⟩ := Option.isSome_iff_exists.mp (by simpa [alu32Lowered] using hs)
-    have hb := hbk c hc
-    subst hb
-    have hsh : sh32 bk = (b.toUInt32 &&& 31).toNat := by simp [sh32, hc]
     apply (zextL_sound w x).step; intro v hv
-    refine (shiftW_sound w _ (srl_linear _) v).weaken fun r hr => ?_
+    refine (srlW_sound w 5 (by decide) bk v y b hy hbk).weaken fun r hr => ?_
     simp only [evalAlu32, Option.getD_some]
-    rw [hr, hv, hsh, eval_srl' (Nat.lt_trans (and31_lt _) (by decide)), hx,
-      ← BitVec.setWidth_ushiftRight (by decide), UInt32.toBitVec_toUInt64, shr32_val, lo32]
+    rw [hr, hv, ← toUInt32_and31_toNat, hx, ← BitVec.setWidth_ushiftRight (by decide),
+      UInt32.toBitVec_toUInt64, shr32_val, lo32]
+  | arsh =>
+    apply (sextL_sound w x).step; intro t ht
+    apply (sarW_sound w 5 (by decide) bk t y b hy hbk).step; intro u hu
+    refine (zextL_sound w u).weaken fun r hr => ?_
+    simp only [evalAlu32, Option.getD_some]
+    rw [hr, hu, ht, hx, sext_sar_lo, arsh32_val]
   | neg =>
     apply (sub64_sound w _ x).step; intro t ht
     refine (zextL_sound w t).weaken fun r hr => ?_
@@ -282,6 +281,6 @@ theorem alu32W_sound (w : Nat → BitVec 64) (ver : Version) (imm : Bool) (op : 
       rw [Option.getD_some, hr, hy, sext32_val, lo32]
     · refine (zextL_sound w y).weaken fun r hr => ?_
       rw [Option.getD_some, hr, hy, UInt32.toBitVec_toUInt64, lo32]
-  | sdiv | smod | uhmul | shmul | hor64 | arsh => simp [alu32Lowered] at hs
+  | sdiv | smod | uhmul | shmul | hor64 => simp [alu32Lowered] at hs
 
 end SolanaLift.Path

@@ -1,5 +1,5 @@
 import SolanaLift.Path.LowerBytes
-import SolanaLift.Path.LowerMul
+import SolanaLift.Path.LowerShift
 import Dsig.Compiler.SlabDiv
 
 /-!
@@ -7,7 +7,7 @@ import Dsig.Compiler.SlabDiv
 
 `alu64W ver imm op x y ak bk` lowers `evalAlu64 ver op imm a b` for operand forms `x`, `y` holding
 `a`, `b`; `ak`, `bk` are `a`, `b` when the operand is a constant (`constOf`). `alu64W_sound` states
-the result for every witness satisfying the emitted rows, when `alu64Lowered op bk`.
+the result for every witness satisfying the emitted rows, when `alu64Lowered op`.
 
 | op            | cost                                     |
 |---------------|------------------------------------------|
@@ -17,10 +17,11 @@ the result for every witness satisfying the emitted rows, when `alu64Lowered op 
 | `div`, `mod`  | `Dsig.Compiler.SlabDiv.divW` (8 words, 9 AND rows, 1 multiplication row; advice quotient and remainder, `q d + r = n`, `r < d`, a zero divisor gives `0` as `getD 0` does) |
 | `and`, `or`   | 1 word, 1 AND row                        |
 | `xor`, `mov`  | nothing                                  |
-| `lsh`, `rsh` by a constant | nothing on a bare-word form, else 1 word and 1 row |
+| `lsh`, `rsh`, `arsh` by a constant | nothing on a bare-word form, else 1 word and 1 row |
+| `lsh`, `rsh`, `arsh` by a register | `shiftAmtW`: 6 stages, each 1 word and 1 AND row |
 | `hor64`       | 1 word, 1 AND row                        |
 
-Not lowered: `lsh`, `rsh` by a register; `arsh`; `sdiv`, `smod`, `shmul`.
+Not lowered: `sdiv`, `smod`, `shmul`.
 -/
 
 namespace SolanaLift.Path
@@ -155,8 +156,9 @@ def alu64W (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin) (ak bk : Op
   | .or => orL x y
   | .and => andL x y
   | .xor => pure (x.xor y)
-  | .lsh => shiftW (.sll (UInt8.ofNat ((bk.getD 0) &&& 63).toNat)) x
-  | .rsh => shiftW (.srl (UInt8.ofNat ((bk.getD 0) &&& 63).toNat)) x
+  | .lsh => shiftAmtW sllSh 6 bk x y
+  | .rsh => shiftAmtW srlSh 6 bk x y
+  | .arsh => shiftAmtW sarSh 6 bk x y
   | .neg => sub64 SlabLin.zero x
   | .mov => pure y
   | .uhmul => do
@@ -166,11 +168,10 @@ def alu64W (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin) (ak bk : Op
   | .hor64 => do let u ← shiftW (.sll 32) y; orL x u
   | _ => pure SlabLin.zero
 
-/-- The operations `alu64W` lowers, given the second operand's constant. -/
-def alu64Lowered (op : AluOp) (bk : Option UInt64) : Bool :=
+/-- The operations `alu64W` lowers. -/
+def alu64Lowered (op : AluOp) : Bool :=
   match op with
-  | .lsh | .rsh => bk.isSome
-  | .sdiv | .smod | .shmul | .arsh => false
+  | .sdiv | .smod | .shmul => false
   | _ => true
 
 theorem alu64W_noPub (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
@@ -185,14 +186,14 @@ theorem alu64W_noPub (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
       NoPub.bind (divMod1_noPub _ _) fun _ => NoPub.pure _
   · exact orL_noPub _ _
   · exact andL_noPub _ _
-  · exact shiftW_noPub _ _
-  · exact shiftW_noPub _ _
+  · exact shiftAmtW_noPub _ _ _ _ _
+  · exact shiftAmtW_noPub _ _ _ _ _
   · exact sub64_noPub _ _
   · exact NoPub.bind (zextIf_noPub _ _) fun _ =>
       NoPub.bind (divMod1_noPub _ _) fun _ => NoPub.pure _
   · exact NoPub.pure _
   · exact NoPub.pure _
-  · exact NoPub.pure _
+  · exact shiftAmtW_noPub _ _ _ _ _
   · exact NoPub.pure _
   · exact NoPub.pure _
   · exact NoPub.bind (zextIf_noPub _ _) fun _ => NoPub.bind (mulL_noPub _ _) fun _ => NoPub.pure _
@@ -202,7 +203,7 @@ theorem alu64W_noPub (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
 theorem alu64W_sound (w : Nat → BitVec 64) (ver : Version) (imm : Bool) (op : AluOp)
     (x y : SlabLin) (a b : UInt64) (ak bk : Option UInt64) (hx : x.eval w = a.toBitVec)
     (hy : y.eval w = b.toBitVec) (hak : ∀ c, ak = some c → a = c)
-    (hbk : ∀ c, bk = some c → b = c) (hs : alu64Lowered op bk = true) :
+    (hbk : ∀ c, bk = some c → b = c) (hs : alu64Lowered op = true) :
     SlabSound w (alu64W ver imm op x y ak bk)
       (fun r => r.eval w = ((evalAlu64 ver op imm a b).getD 0).toBitVec) := by
   cases op with
@@ -234,21 +235,17 @@ theorem alu64W_sound (w : Nat → BitVec 64) (ver : Version) (imm : Bool) (op : 
   | and => exact (andL_sound w x y).weaken fun r h => by rw [h, hx, hy]; rfl
   | xor => exact SlabSound.pure w _ (by rw [eval_xor, hx, hy]; rfl)
   | lsh =>
-    obtain ⟨c, hc⟩ := Option.isSome_iff_exists.mp (by simpa [alu64Lowered] using hs)
-    have hb := hbk c hc
-    subst hb
-    refine (shiftW_sound w _ (sll_linear _) x).weaken fun r h => ?_
-    simp only [hc, Option.getD_some] at h
+    refine (sllW_sound w 6 (by decide) bk x y b hy hbk).weaken fun r h => ?_
     simp only [evalAlu64, Option.getD_some]
-    rw [h, eval_sll' (and63_lt _), hx, shl_val]
+    rw [h, hx, shl_val, and63_toNat]
   | rsh =>
-    obtain ⟨c, hc⟩ := Option.isSome_iff_exists.mp (by simpa [alu64Lowered] using hs)
-    have hb := hbk c hc
-    subst hb
-    refine (shiftW_sound w _ (srl_linear _) x).weaken fun r h => ?_
-    simp only [hc, Option.getD_some] at h
+    refine (srlW_sound w 6 (by decide) bk x y b hy hbk).weaken fun r h => ?_
     simp only [evalAlu64, Option.getD_some]
-    rw [h, eval_srl' (and63_lt _), hx, shr_val]
+    rw [h, hx, shr_val, and63_toNat]
+  | arsh =>
+    refine (sarW_sound w 6 (by decide) bk x y b hy hbk).weaken fun r h => ?_
+    simp only [evalAlu64, Option.getD_some]
+    rw [h, hx, arsh64_val]
   | neg => exact (sub64_sound w _ x).weaken fun r h => by rw [h, hx, eval_zero]; rfl
   | mov => exact SlabSound.pure w _ hy
   | uhmul =>
@@ -265,6 +262,6 @@ theorem alu64W_sound (w : Nat → BitVec 64) (ver : Version) (imm : Bool) (op : 
     simp only [evalAlu64, Option.getD_some]
     rw [h, hu, hx, hy, hor64_val, eval_sll _ _ (by decide)]
     rfl
-  | sdiv | smod | shmul | arsh => simp [alu64Lowered] at hs
+  | sdiv | smod | shmul => simp [alu64Lowered] at hs
 
 end SolanaLift.Path

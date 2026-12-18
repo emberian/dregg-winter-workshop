@@ -1,4 +1,4 @@
-import SolanaLift.Path.LowerWord
+import SolanaLift.Path.LowerMul
 import SolanaLift.Path.Lift
 
 /-!
@@ -15,8 +15,10 @@ word as well. Everything a path does with bytes is wiring over them:
   and no row (`readBytes_val`).
 * A byte select `bsel i v` is a shift of `v` and one AND row (`bselW`).
 * `le16`/`le32` are one AND row, `le64` nothing (`endianW`). The byte swaps `be16`/`be32`/`be64`
-  are not lowered yet: they are the concatenation of `2`/`4`/`8` byte selects in reverse order,
-  and what is missing is the bit-level proof that `bswap16`/`bswap32`/`bswap64` equal it.
+  are wiring (`swapW`): byte `j` of the result is byte `n - 1 - j` of the operand, one `rsm` term
+  per byte (`byteMove`: a rotation masked to one byte), so on a form whose terms are bare words
+  they cost no word and no row; any other form is committed once (`bareW`). `bswap16_swap`,
+  `bswap32_swap`, `bswap64_swap` state that trjitt's `bswap16`/`bswap32`/`bswap64` are those XORs.
 
 `catVal_bit` is the one bit-level fact the rest reduce to.
 -/
@@ -357,34 +359,220 @@ theorem cat_val (ρ : Env) (wd : MemWidth) (bs : List E) (hl : bs.length = 8) :
     | 7, _ => simp [hr]
   · simp [h1]
 
+/-! ## Byte swaps -/
+
+set_option linter.unusedSimpArgs false
+
+theorem maskBit (k j : Nat) :
+    (BitVec.ofNat 64 ((2 ^ 8 - 1) * 2 ^ k)).getLsbD j =
+      (decide (j < 64) && decide (k ≤ j) && decide (j < k + 8)) := by
+  rw [BitVec.getLsbD_ofNat, Nat.testBit_mul_two_pow, Nat.testBit_two_pow_sub_one]
+  by_cases h1 : j < 64 <;> by_cases h2 : k ≤ j <;> simp [h1, h2] <;> omega
+
+theorem getLsbD_bswap32 (x : UInt64) (i : Nat) (hi : i < 64) :
+    (bswap32 x).toBitVec.getLsbD i =
+      (decide (i < 32) && x.toBitVec.getLsbD (8 * (3 - i / 8) + i % 8)) := by
+  have c0 : (0x000000FF : UInt64).toBitVec = BitVec.ofNat 64 ((2 ^ 8 - 1) * 2 ^ 0) := rfl
+  have c1 : (0x0000FF00 : UInt64).toBitVec = BitVec.ofNat 64 ((2 ^ 8 - 1) * 2 ^ 8) := rfl
+  have c2 : (0x00FF0000 : UInt64).toBitVec = BitVec.ofNat 64 ((2 ^ 8 - 1) * 2 ^ 16) := rfl
+  have c3 : (0xFF000000 : UInt64).toBitVec = BitVec.ofNat 64 ((2 ^ 8 - 1) * 2 ^ 24) := rfl
+  have s8 : ((8 : UInt64).toBitVec % 64).toNat = 8 := rfl
+  have s24 : ((24 : UInt64).toBitVec % 64).toNat = 24 := rfl
+  simp only [bswap32, UInt64.toBitVec_or, UInt64.toBitVec_and, UInt64.toBitVec_shiftLeft,
+    UInt64.toBitVec_shiftRight, BitVec.shiftLeft_eq', BitVec.ushiftRight_eq', s8, s24, c0, c1, c2,
+    c3, BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft,
+    BitVec.getLsbD_ushiftRight, maskBit]
+  rcases (by omega : i < 8 ∨ (8 ≤ i ∧ i < 16) ∨ (16 ≤ i ∧ i < 24) ∨ (24 ≤ i ∧ i < 32) ∨ 32 ≤ i)
+    with h | h | h | h | h
+  · rw [show 8 * (3 - i / 8) + i % 8 = 24 + i by omega]
+    simp (disch := omega) only [decide_eq_true, decide_eq_false, Bool.true_and, Bool.and_true,
+      Bool.false_and, Bool.and_false, Bool.not_true, Bool.not_false, Bool.or_false, Bool.false_or]
+  · rw [show 8 * (3 - i / 8) + i % 8 = 8 + i by omega]
+    simp (disch := omega) only [decide_eq_true, decide_eq_false, Bool.true_and, Bool.and_true,
+      Bool.false_and, Bool.and_false, Bool.not_true, Bool.not_false, Bool.or_false, Bool.false_or]
+  · rw [show 8 * (3 - i / 8) + i % 8 = i - 8 by omega]
+    simp (disch := omega) only [decide_eq_true, decide_eq_false, Bool.true_and, Bool.and_true,
+      Bool.false_and, Bool.and_false, Bool.not_true, Bool.not_false, Bool.or_false, Bool.false_or]
+  · rw [show 8 * (3 - i / 8) + i % 8 = i - 24 by omega]
+    simp (disch := omega) only [decide_eq_true, decide_eq_false, Bool.true_and, Bool.and_true,
+      Bool.false_and, Bool.and_false, Bool.not_true, Bool.not_false, Bool.or_false, Bool.false_or]
+  · simp (disch := omega) only [decide_eq_true, decide_eq_false, Bool.true_and, Bool.and_true,
+      Bool.false_and, Bool.and_false, Bool.not_true, Bool.not_false, Bool.or_false, Bool.false_or]
+
+theorem getLsbD_bswap64 (x : UInt64) (i : Nat) (hi : i < 64) :
+    (bswap64 x).toBitVec.getLsbD i = x.toBitVec.getLsbD (8 * (7 - i / 8) + i % 8) := by
+  have s32 : ((32 : UInt64).toBitVec % 64).toNat = 32 := rfl
+  have cl : (0xFFFFFFFF : UInt64).toBitVec = BitVec.ofNat 64 (2 ^ 32 - 1) := rfl
+  simp only [bswap64, UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft, BitVec.shiftLeft_eq', s32,
+    BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]
+  rw [getLsbD_bswap32 _ (i - 32) (by omega), getLsbD_bswap32 _ i hi]
+  simp only [UInt64.toBitVec_and, UInt64.toBitVec_shiftRight, BitVec.ushiftRight_eq', s32, cl,
+    BitVec.getLsbD_and, BitVec.getLsbD_ofNat, Nat.testBit_two_pow_sub_one,
+    BitVec.getLsbD_ushiftRight]
+  by_cases h : i < 32
+  · rw [show 8 * (7 - i / 8) + i % 8 = 32 + (8 * (3 - i / 8) + i % 8) by omega]
+    simp (disch := omega) only [decide_eq_true, decide_eq_false, Bool.true_and, Bool.and_true,
+      Bool.false_and, Bool.and_false, Bool.not_true, Bool.not_false, Bool.or_false, Bool.false_or]
+  · rw [show 8 * (7 - i / 8) + i % 8 = 8 * (3 - (i - 32) / 8) + (i - 32) % 8 by omega]
+    simp (disch := omega) only [decide_eq_true, decide_eq_false, Bool.true_and, Bool.and_true,
+      Bool.false_and, Bool.and_false, Bool.not_true, Bool.not_false, Bool.or_false, Bool.false_or]
+
+/-- Byte `k` of a word moved to byte `j`, every other byte zero. -/
+def byteMove (j k : Nat) : SlabShiftOp :=
+  .rsm ⟨(64 + 8 * k - 8 * j) % 64, Nat.mod_lt _ (by decide)⟩ 0
+    ⟨⟨6, by decide⟩, ⟨8 * j % 64, Nat.mod_lt _ (by decide)⟩, ⟨7, by decide⟩⟩
+
+theorem getLsbD_byteMove {j k : Nat} (hj : j < 8) (hk : k < 8) (X : BitVec 64) (i : Nat)
+    (hi : i < 64) :
+    ((byteMove j k).eval X).getLsbD i =
+      (decide (8 * j ≤ i ∧ i < 8 * j + 8) && X.getLsbD (8 * k + i % 8)) := by
+  rw [SlabShiftOp.getLsbD_eval _ _ _ hi]
+  simp only [byteMove, SlabShiftOp.src, MaskCode.bit, MaskCode.period, Fin.val_zero, Nat.add_zero]
+  by_cases h : 8 * j ≤ i ∧ i < 8 * j + 8
+  · have hb : (i + 64 - 8 * j % 64) % 2 ^ 6 ≤ 7 := by simp only [Nat.reducePow]; omega
+    simp only [hb, decide_true, ↓reduceIte, Option.elim, decide_eq_true h, Bool.true_and]
+    congr 1
+    omega
+  · have hb : ¬ (i + 64 - 8 * j % 64) % 2 ^ 6 ≤ 7 := by simp only [Nat.reducePow]; omega
+    simp only [hb, decide_false, Bool.false_eq_true, ↓reduceIte, Option.elim, decide_eq_false h,
+      Bool.false_and]
+
+/-- The byte swap of the low `n` bytes: byte `j` takes byte `n - 1 - j`. -/
+def swapOps (n : Nat) : List SlabShiftOp := (List.range n).map fun j => byteMove j (n - 1 - j)
+
+/-- The XOR of `op b` over `ops`, each a form over `b`'s words. -/
+def xorShifts (ops : List SlabShiftOp) (b : SlabLin) : SlabLin :=
+  ops.foldl (fun acc op => acc.xor (shiftBy op b)) SlabLin.zero
+
+theorem eval_foldl_xorShifts (w : Nat → BitVec 64) (b : SlabLin) (hb : idTerms b = true) :
+    ∀ (ops : List SlabShiftOp) (acc : SlabLin),
+      (ops.foldl (fun acc op => acc.xor (shiftBy op b)) acc).eval w =
+        ops.foldl (fun acc op => acc ^^^ op.eval (b.eval w)) (acc.eval w)
+  | [], _ => rfl
+  | op :: ops, acc => by
+    simp only [List.foldl_cons]
+    rw [eval_foldl_xorShifts w b hb ops, eval_xor,
+      eval_shiftBy w op (fun x y => op.eval_xor x y) b hb]
+
+theorem eval_xorShifts (w : Nat → BitVec 64) (ops : List SlabShiftOp) (b : SlabLin)
+    (hb : idTerms b = true) :
+    (xorShifts ops b).eval w = ops.foldl (fun acc op => acc ^^^ op.eval (b.eval w)) 0#64 :=
+  eval_foldl_xorShifts w b hb ops _
+
+macro "bit_cases" : tactic => `(tactic| simp (disch := omega) only [decide_eq_true, decide_eq_false,
+  Bool.true_and, Bool.and_true, Bool.false_and, Bool.and_false, Bool.false_xor, Bool.xor_false,
+  Bool.not_true, Bool.not_false, Bool.or_false, Bool.false_or])
+
+macro "swap_unfold" : tactic => `(tactic| (
+  simp only [swapOps, List.range_succ, List.range_zero, List.nil_append, List.cons_append,
+    List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil, BitVec.getLsbD_xor,
+    BitVec.getLsbD_zero, Nat.reduceSub, Bool.false_xor]
+  simp (disch := omega) only [getLsbD_byteMove]))
+
+theorem getLsbD_swap2 (X : BitVec 64) (i : Nat) (hi : i < 64) :
+    ((swapOps 2).foldl (fun acc op => acc ^^^ op.eval X) 0#64).getLsbD i =
+      (decide (i < 16) && X.getLsbD (8 * (1 - i / 8) + i % 8)) := by
+  swap_unfold
+  rcases (by omega : i / 8 = 0 ∨ i / 8 = 1 ∨ 2 ≤ i / 8) with h | h | h
+  all_goals first | (rw [h]; simp only [Nat.reduceSub]; bit_cases) | bit_cases
+
+theorem getLsbD_swap4 (X : BitVec 64) (i : Nat) (hi : i < 64) :
+    ((swapOps 4).foldl (fun acc op => acc ^^^ op.eval X) 0#64).getLsbD i =
+      (decide (i < 32) && X.getLsbD (8 * (3 - i / 8) + i % 8)) := by
+  swap_unfold
+  rcases (by omega : i / 8 = 0 ∨ i / 8 = 1 ∨ i / 8 = 2 ∨ i / 8 = 3 ∨ 4 ≤ i / 8)
+    with h | h | h | h | h
+  all_goals first | (rw [h]; simp only [Nat.reduceSub]; bit_cases) | bit_cases
+
+theorem getLsbD_swap8 (X : BitVec 64) (i : Nat) (hi : i < 64) :
+    ((swapOps 8).foldl (fun acc op => acc ^^^ op.eval X) 0#64).getLsbD i =
+      X.getLsbD (8 * (7 - i / 8) + i % 8) := by
+  swap_unfold
+  rcases (by omega : i / 8 = 0 ∨ i / 8 = 1 ∨ i / 8 = 2 ∨ i / 8 = 3 ∨ i / 8 = 4 ∨ i / 8 = 5 ∨
+    i / 8 = 6 ∨ i / 8 = 7) with h | h | h | h | h | h | h | h
+  all_goals (rw [h]; simp only [Nat.reduceSub]; bit_cases)
+
+theorem getLsbD_bswap16 (x : UInt64) (i : Nat) (hi : i < 64) :
+    (bswap16 x).toBitVec.getLsbD i =
+      (decide (i < 16) && x.toBitVec.getLsbD (8 * (1 - i / 8) + i % 8)) := by
+  have c0 : (0x00FF : UInt64).toBitVec = BitVec.ofNat 64 ((2 ^ 8 - 1) * 2 ^ 0) := rfl
+  have c1 : (0xFF00 : UInt64).toBitVec = BitVec.ofNat 64 ((2 ^ 8 - 1) * 2 ^ 8) := rfl
+  have s8 : ((8 : UInt64).toBitVec % 64).toNat = 8 := rfl
+  simp only [bswap16, UInt64.toBitVec_or, UInt64.toBitVec_and, UInt64.toBitVec_shiftLeft,
+    UInt64.toBitVec_shiftRight, BitVec.shiftLeft_eq', BitVec.ushiftRight_eq', s8, c0, c1,
+    BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight,
+    maskBit]
+  rcases (by omega : i < 8 ∨ (8 ≤ i ∧ i < 16) ∨ 16 ≤ i) with h | h | h
+  · rw [show 8 * (1 - i / 8) + i % 8 = 8 + i by omega]; bit_cases
+  · rw [show 8 * (1 - i / 8) + i % 8 = i - 8 by omega]; bit_cases
+  · bit_cases
+
+theorem bswap16_swap (x : UInt64) :
+    (bswap16 x).toBitVec = (swapOps 2).foldl (fun acc op => acc ^^^ op.eval x.toBitVec) 0#64 :=
+  BitVec.eq_of_getLsbD_eq fun i hi => by rw [getLsbD_bswap16 x i hi, getLsbD_swap2 _ i hi]
+
+theorem bswap32_swap (x : UInt64) :
+    (bswap32 x).toBitVec = (swapOps 4).foldl (fun acc op => acc ^^^ op.eval x.toBitVec) 0#64 :=
+  BitVec.eq_of_getLsbD_eq fun i hi => by rw [getLsbD_bswap32 x i hi, getLsbD_swap4 _ i hi]
+
+theorem bswap64_swap (x : UInt64) :
+    (bswap64 x).toBitVec = (swapOps 8).foldl (fun acc op => acc ^^^ op.eval x.toBitVec) 0#64 :=
+  BitVec.eq_of_getLsbD_eq fun i hi => by rw [getLsbD_bswap64 x i hi, getLsbD_swap8 _ i hi]
+
+/-- `x` as a form whose terms are bare words, with its value (`bareW`). -/
+theorem bareW_idTerms (w : Nat → BitVec 64) (x : SlabLin) :
+    SlabSound w (bareW x) (fun r => r.eval w = x.eval w ∧ idTerms r = true) := by
+  unfold bareW
+  split
+  · exact SlabSound.pure w _ ⟨rfl, by assumption⟩
+  · apply (asWordW_sound w x).step; intro i hi
+    exact SlabSound.pure w _ ⟨by rw [eval_word, hi], rfl⟩
+
+/-- The low `n` bytes of `x` in reverse order: wiring over `x` as bare words. -/
+def swapW (n : Nat) (x : SlabLin) : SlabM SlabLin := do
+  let b ← bareW x
+  return xorShifts (swapOps n) b
+
+theorem swapW_noPub (n : Nat) (x : SlabLin) : NoPub (swapW n x) :=
+  NoPub.bind (bareW_noPub x) fun _ => NoPub.pure _
+
+theorem swapW_sound (w : Nat → BitVec 64) (n : Nat) (x : SlabLin) :
+    SlabSound w (swapW n x)
+      (fun r => r.eval w = (swapOps n).foldl (fun acc op => acc ^^^ op.eval (x.eval w)) 0#64) := by
+  unfold swapW
+  apply (bareW_idTerms w x).step; intro b ⟨hb, hid⟩
+  exact SlabSound.pure w _ (by rw [eval_xorShifts w _ b hid, hb])
+
 /-! ## Endianness -/
 
-/-- An endianness conversion to little-endian of `x`; the big-endian ones are not lowered. -/
+/-- An endianness conversion of `x`: a mask to little-endian, a byte swap to big-endian. -/
 def endianW (k : EndianKind) (x : SlabLin) : SlabM SlabLin :=
   match k with
   | .le16 => andL x (SlabLin.const 0xFFFF#64)
   | .le32 => andL x (SlabLin.const 0xFFFFFFFF#64)
-  | _ => pure x
-
-/-- The conversions `endianW` lowers. -/
-def endianLowered : EndianKind → Bool
-  | .le16 | .le32 | .le64 => true
-  | _ => false
+  | .le64 => pure x
+  | .be16 => swapW 2 x
+  | .be32 => swapW 4 x
+  | .be64 => swapW 8 x
 
 theorem endianW_noPub (k : EndianKind) (x : SlabLin) : NoPub (endianW k x) := by
-  unfold endianW
-  split
+  cases k
   · exact andL_noPub _ _
   · exact andL_noPub _ _
   · exact NoPub.pure _
+  · exact swapW_noPub _ _
+  · exact swapW_noPub _ _
+  · exact swapW_noPub _ _
 
-theorem endianW_sound (w : Nat → BitVec 64) (k : EndianKind) (hk : endianLowered k = true)
-    (x : SlabLin) (v : UInt64) (hx : x.eval w = v.toBitVec) :
+theorem endianW_sound (w : Nat → BitVec 64) (k : EndianKind) (x : SlabLin) (v : UInt64)
+    (hx : x.eval w = v.toBitVec) :
     SlabSound w (endianW k x) (fun r => r.eval w = (evalEndian k v).toBitVec) := by
   cases k with
   | le16 => exact (andL_sound w _ _).weaken fun r h => by rw [h, hx, eval_const]; rfl
   | le32 => exact (andL_sound w _ _).weaken fun r h => by rw [h, hx, eval_const]; rfl
   | le64 => exact SlabSound.pure w _ hx
-  | be16 | be32 | be64 => simp [endianLowered] at hk
+  | be16 => exact (swapW_sound w 2 x).weaken fun r h => by rw [h, hx, evalEndian, bswap16_swap]
+  | be32 => exact (swapW_sound w 4 x).weaken fun r h => by rw [h, hx, evalEndian, bswap32_swap]
+  | be64 => exact (swapW_sound w 8 x).weaken fun r h => by rw [h, hx, evalEndian, bswap64_swap]
 
 end SolanaLift.Path
