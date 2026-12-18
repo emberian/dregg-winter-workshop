@@ -30,27 +30,31 @@ byte-compatible with the Rust that writes `ZKU1` (`dsig-slab/src/zk.rs`).
   inside the four bits above it) and one two-step fold of the high half.
 * `extMul(uint256[5],uint256[5])`: `GF(2^320) = GF(2^64)[Y] / (Y^5 + Y^2 + 1)` (`BinExt::mul`,
   `Dsig.BinField.BinExt320`).
-* `binHashLeaf(uint256,uint256,bytes)`, `binHashNode(uint256,uint256,uint256,bytes)`: the
-  48-byte addressed `TurboSHAKE256` leaf (`0x1A`) and node (`0x1B`) hashes of the binary system's
-  Merkle trees (`dsig_binfield::merkle`, `Dsig.Spine.BinPcsVerify.hashLeafExt` / `hashNode`).
-* `binPathRoot(uint256,uint256,bytes,bytes)`, `binVerifyPath(uint256,uint256,bytes,bytes,bytes)`:
-  a single-leaf `bin_root_from_opening` (leaf data as wire bytes, siblings as 48-byte wire
-  digests), and its comparison against a commitment root.
+* The Merkle trees in the Keccak suite at 32-byte digests (`BinMerkleHash::keccak(W32)`,
+  `Dsig.Spine.BinPcsVerify.MerkleSuite.keccak 32`), each node ONE native `KECCAK256` of the
+  26-byte header `domain | be64 tree | be64 level | be64 index | 0` and the children:
+  `binHashNode(uint256,uint256,uint256,bytes32,bytes32)` (`hashNode (.keccak 32)`, domain `0x1B`),
+  `binHashLeaf(uint256,uint256,bytes)` (`hashLeaf (.keccak 32)`, domain `0x1A`, level `0`, the leaf's
+  wire bytes as the payload), `binPathRoot(uint256,uint256,bytes,bytes)` (a single-leaf
+  `rootFromOpening`, the siblings as 32-byte digests from the leaf level up) and
+  `binVerifyPath(uint256,uint256,bytes,bytes,bytes32)` (its comparison against a root). Tree, level
+  and index are below `2^64`, a leaf at most `kMaxLeaf` bytes, a path at most `kMaxPath` siblings.
 * `binPcsRoundChain(uint256[25],uint256[5],uint256[],bytes)`: the `BinPcs` sum-check rounds
   (`fold_challenge`, `sumcheck_challenge`) from the 25 duplex state words after `alpha` and the
   initial claim `sigma`, driven by a plan over the wire bytes in transcript order: `1` a fold round
   (absorb `(c0, c2, e0, e1)`, draw `(alpha, beta)`), `2` a tail round (absorb `(c0, c2)`, draw `r`),
-  `3` an inner root, `4 + 256 n` the `n` coefficients of the final polynomial. The claim becomes
+  `3 + 256 k` an inner root of `k` little-endian words (`6` at 48 bytes, `4` at 32), `4 + 256 n` the
+  `n` coefficients of the final polynomial. The claim becomes
   `c0 + a (claim + c2 + a c2)` (plus `beta (e0 + a e1)` in a fold round); returns the final claim,
   the left side of the verifier's `P_low~(r_tail) W~(r') ` check. The round messages carry no
   separate consistency check (`q(0) + q(1) = claim` holds by the encoding, `BinPcsVerify.qOf_sum`):
   a changed message is caught only through that final value.
 
-Measured on the KATs below (Foundry, `forge test --match-contract Zku1SemVmVerifierTest`): a
-one-permutation entry point (`binHashNode`) costs about 48k gas, `gf64Mul` about 10k and `extMul`
-about 26k per call, a height-5 `binVerifyPath` about 224k, and the round chain of a real
-`2^17`-bit opening (five fold rounds, an inner root, 65 final coefficients, six tail rounds) about
-2.0M.
+Measured with Foundry (`lastCallGas`, execution gas of the call): `binHashNode` 35,080 gas in the
+`TurboSHAKE256` suite at 48 bytes it replaces, `gf64Mul` about 10k and `extMul` about 26k per call,
+and the round chain of a real `2^17`-bit opening (five fold rounds, an inner root, 65 final
+coefficients, six tail rounds) about 2.0M. The Keccak suite's numbers are in
+`Zku1SemVmVerifier.t.sol` (`test_KeccakMerkleGas`).
 
 ## What it does not check
 
@@ -149,12 +153,6 @@ def mRC : Nat := 0x2e00
 def mPEND : Nat := 0x3000
 def mSAVE : Nat := 0x3200
 
-/-- Sponge input words (at most `hwCap`), the digest, the climbing node. -/
-def mHW : Nat := 0x3600
-def hwCap : Nat := 256
-def mDIG : Nat := 0x5600
-def mCUR : Nat := 0x5700
-
 /-- Return buffer. -/
 def mOUT : Nat := 0x6000
 
@@ -163,6 +161,29 @@ def maxOps : Nat := 4096
 
 def m64 : Nat := 2 ^ 64 - 1
 def m128 : Nat := 2 ^ 128 - 1
+
+/-- Keccak Merkle words, below the other variables so a Merkle call touches little memory (the
+selector word stays at `0`): the current digest, the children, the node's address, the leaf
+index, the climb's step and length, the siblings' calldata pointer, a scratch word and the leaf's
+calldata pointer and length. -/
+def kCUR : Nat := 0x20
+def kL : Nat := 0x40
+def kR : Nat := 0x60
+def kTREE : Nat := 0x80
+def kLVL : Nat := 0xa0
+def kPIDX : Nat := 0xc0
+def kIDX : Nat := 0xe0
+def kI : Nat := 0x100
+def kN : Nat := 0x120
+def kPTR : Nat := 0x140
+def kA : Nat := 0x160
+def kLP : Nat := 0x180
+def kLL : Nat := 0x1a0
+/-- The `KECCAK256` input: the 26-byte header, then the payload or the two children. -/
+def kBUF : Nat := 0x1c0
+/-- Most bytes of one leaf, and most siblings of one path. -/
+def kMaxLeaf : Nat := 2048
+def kMaxPath : Nat := 56
 
 private def ld (a : Nat) : EvmStmt := eMload (pushNat a)
 private def sw (a : Nat) (v : EvmStmt) : EvmStmt := mstore (pushNat a) v
@@ -202,9 +223,9 @@ def fnDxAlign : Nat := 6
 def fnClmul2 : Nat := 7
 def fnRed : Nat := 8
 def fnExtMul : Nat := 9
-def fnSponge : Nat := 10
+def fnKNode : Nat := 10
 def fnLdLe : Nat := 11
-def fnClimb : Nat := 12
+def fnKClimb : Nat := 12
 def fnLdExt : Nat := 13
 def fnRoundChain : Nat := 14
 
@@ -408,23 +429,35 @@ private def fExtMul : EvmFn := {
       sw vRX (ld (mED + 32 * i)), .callFn fnRed, sw (mER + 32 * i) (ld vRY)]))
 }
 
-/-- `fn 10`: `TurboSHAKE256(words(mHW[0..vHN]), vHDOM, 48)` into `mDIG` (six words), keeping the
-duplex state. -/
-private def fSponge : EvmFn := {
-  name := "_turboshake48"
-  body := seqList (
-    [mcopy (pushNat mSAVE) (pushNat mST) (pushNat 800)] ++
-    ((List.range 25).map fun i => sw (lane i) (pushNat 0)) ++
-    [sw vHPOS (pushNat 0), sw vHI (pushNat 0),
-     whileDo (eLt (ld vHI) (ld vHN)) (seqList [
-       swI mST (ld vHPOS) (eXor (ldI mST (ld vHPOS)) (ldI mHW (ld vHI))),
-       inc vHPOS, inc vHI,
-       whenDo (eEq (ld vHPOS) (pushNat 17)) (seqList [.callFn fnPermute, sw vHPOS (pushNat 0)])]),
-     swI mST (ld vHPOS) (eXor (ldI mST (ld vHPOS)) (ld vHDOM)),
-     xorInto (lane 16) (pushNat (0x80 <<< 56)),
-     .callFn fnPermute,
-     mcopy (pushNat mDIG) (pushNat mST) (pushNat 192),
-     mcopy (pushNat mST) (pushNat mSAVE) (pushNat 800)])
+/-- Public forms of the word helpers, for the Keccak suite's entry points and their theorems. -/
+def kld (a : Nat) : EvmStmt := eMload (pushNat a)
+def ksw (a : Nat) (v : EvmStmt) : EvmStmt := mstore (pushNat a) v
+def kcd (off : EvmStmt) : EvmStmt := eCalldataLoad off
+def kneed (c : EvmStmt) : EvmStmt := require c "InvalidTerms()"
+def klt64 (v : EvmStmt) : EvmStmt := eIsZero (eShr v (pushNat 64))
+/-- A route that refuses value, as `nonPayable`. -/
+def kPay (h : EvmStmt) : EvmStmt := seqList [kneed (eIsZero eCallvalue), h]
+
+/-- The Keccak suite's header word at `kBUF`: `domain | be64 tree | be64 level | be64 index`, the
+branch byte `0` and six zero bytes after it (`BinPcsVerify.keccakHeader domain tree level index 0`
+for `tree, level, index < 2^64`). -/
+def kHeader (dom : Nat) (tree lvl idx : EvmStmt) : EvmStmt :=
+  eOr (eOr (pushNat (dom <<< 248)) (eShl tree (pushNat 184)))
+    (eOr (eShl lvl (pushNat 120)) (eShl idx (pushNat 56)))
+
+/-- The leaf header word (`0x1A`, level `0`). -/
+def kLeafHeader (tree idx : EvmStmt) : EvmStmt :=
+  eOr (eOr (pushNat (0x1A <<< 248)) (eShl tree (pushNat 184))) (eShl idx (pushNat 56))
+
+/-- `fn 10`: the node `(kTREE, kLVL, kPIDX)` over the children `kL | kR` into `kCUR`: one
+`KECCAK256` of the 90 bytes `header | kL | kR` (`hashNode (.keccak 32)`). -/
+def fKNode : EvmFn := {
+  name := "_kmerkle_node"
+  body := seqList [
+    mstore (pushNat kBUF) (kHeader 0x1B (kld kTREE) (kld kLVL) (kld kPIDX)),
+    mstore (pushNat (kBUF + 26)) (kld kL),
+    mstore (pushNat (kBUF + 58)) (kld kR),
+    ksw kCUR (eKeccakMem (pushNat kBUF) (pushNat 90))]
 }
 
 /-- `fn 11`: the little-endian `u64` at calldata offset `vLDOFF` into `vBY`. -/
@@ -433,32 +466,23 @@ private def fLdLe : EvmFn := {
   body := seqList [sw vBX (eShr (cd (ld vLDOFF)) (pushNat 192)), .callFn fnBswap]
 }
 
-/-- Six little-endian words of a 48-byte wire digest at calldata `off` into `base` (`off` must not
-read `vLDOFF`, which the loads overwrite). -/
-def ldDigest (off : EvmStmt) (base : Nat) : EvmStmt :=
-  seqList ((List.range 6).flatMap fun i =>
-    [sw vLDOFF (eAdd off (pushNat (8 * i))), .callFn fnLdLe, sw (base + 32 * i) (ld vBY)])
-
-/-- `fn 12`: climb `mCUR` from leaf `vCIDX` of tree `vCT` with the `vCH` 48-byte siblings at
-calldata `vCPTR` (`bin_climb_path`). -/
-private def fClimb : EvmFn := {
-  name := "_climb"
+/-- `fn 12`: climb `kCUR` from leaf `kIDX` of tree `kTREE` over the `kN` 32-byte siblings at
+calldata `kPTR`: at step `i` the node `(i + 1, kIDX >> (i + 1))`, the current digest on the side
+bit `i` of the index names. The side is chosen without a branch: `a = bit (cur ^ sib)`,
+`(kL, kR) = (cur ^ a, sib ^ a)`. -/
+def fKClimb : EvmFn := {
+  name := "_kmerkle_climb"
   body := seqList [
-    sw vCS (pushNat 0),
-    whileDo (eLt (ld vCS) (ld vCH)) (seqList [
-      ifThenElse (eAnd (eShr (ld vCIDX) (ld vCS)) (pushNat 1))
-        (seqList [ldDigest (eAdd (ld vCPTR) (eMul (ld vCS) (pushNat 48))) mHW,
-          mcopy (pushNat (mHW + 192)) (pushNat mCUR) (pushNat 192)])
-        (seqList [mcopy (pushNat mHW) (pushNat mCUR) (pushNat 192),
-          ldDigest (eAdd (ld vCPTR) (eMul (ld vCS) (pushNat 48))) (mHW + 192)]),
-      sw (mHW + 32 * 12) (ld vCT),
-      sw (mHW + 32 * 13) (eAdd (ld vCS) (pushNat 1)),
-      sw (mHW + 32 * 14) (eShr (ld vCIDX) (eAdd (ld vCS) (pushNat 1))),
-      sw vHN (pushNat 15), sw vHDOM (pushNat 0x1B),
-      .callFn fnSponge,
-      mcopy (pushNat mCUR) (pushNat mDIG) (pushNat 192),
-      inc vCS])
-  ]
+    ksw kI (pushNat 0),
+    whileDo (eLt (kld kI) (kld kN)) (seqList [
+      ksw kLVL (eAdd (kld kI) (pushNat 1)),
+      ksw kPIDX (eShr (kld kIDX) (kld kLVL)),
+      ksw kR (kcd (eAdd (kld kPTR) (eShl (kld kI) (pushNat 5)))),
+      ksw kA (eMul (eAnd (eShr (kld kIDX) (kld kI)) (pushNat 1)) (eXor (kld kCUR) (kld kR))),
+      ksw kL (eXor (kld kCUR) (kld kA)),
+      ksw kR (eXor (kld kR) (kld kA)),
+      .callFn fnKNode,
+      ksw kI (kld kLVL)])]
 }
 
 /-- `fn 13`: the `GF(2^320)` element (five little-endian words) at calldata `vLDOFF` into the five
@@ -508,9 +532,9 @@ private def roundStep : EvmStmt := seqList ([
     sw vEI (pushNat (mMSG + 480)), .callFn fnLdExt])] ++ claimStep)
 
 /-- `fn 14`: run the `vNR` plan words at calldata `vP1` on the duplex state at `mST` and the claim
-at `mCLAIM`, reading wire bytes from calldata `vLDOFF`: `1` a fold round, `2` a tail round, `3`
-absorb a 48-byte digest (an inner root), `4 + 256 n` absorb `n` `GF(2^320)` elements (the final
-polynomial). -/
+at `mCLAIM`, reading wire bytes from calldata `vLDOFF`: `1` a fold round, `2` a tail round,
+`3 + 256 k` absorb a digest of `k` little-endian words (an inner root), `4 + 256 n` absorb `n`
+`GF(2^320)` elements (the final polynomial). -/
 private def fRoundChain : EvmFn := {
   name := "_round_chain"
   body := seqList [
@@ -521,8 +545,12 @@ private def fRoundChain : EvmFn := {
       ifThenElse (eLt (ld vT3) (pushNat 3))
         (seqList [sw vT1 (eEq (ld vT3) (pushNat 1)), roundStep])
         (ifThenElse (eEq (ld vT3) (pushNat 3))
-          (seqList [sw vT4 (ld vLDOFF), ldDigest (ld vT4) mHW, sw vLDOFF (eAdd (ld vT4) (pushNat 48)),
-            seqList ((List.range 6).flatMap fun i => [sw vW (ld (mHW + 32 * i)), .callFn fnDxAbsorb])])
+          (seqList [
+            sw vT4 (eShr (ld vT2) (pushNat 8)),
+            whileDo (ld vT4) (seqList [
+              .callFn fnLdLe, sw vW (ld vBY), .callFn fnDxAbsorb,
+              sw vLDOFF (eAdd (ld vLDOFF) (pushNat 8)),
+              sw vT4 (eSub (ld vT4) (pushNat 1))])])
           (seqList [
             sw vT4 (eShr (ld vT2) (pushNat 8)),
             whileDo (ld vT4) (seqList [
@@ -548,49 +576,43 @@ private def bytesArg (k : Nat) (pv lv : Nat) (maxLen : Nat) : EvmStmt := seqList
 private def retWords (base n : Nat) : EvmStmt :=
   seqList [pushNat (32 * n), pushNat base, .halt .returnOp]
 
-/-- Return the six digest words at `base` as ABI `bytes` of length 48 (the wire digest). -/
-private def retDigest (base : Nat) : EvmStmt :=
-  let packWord (lanes : List Nat) : EvmStmt := seqList (
-    [sw vT0 (pushNat 0)] ++
-    (lanes.zipIdx.flatMap fun (l, j) =>
-      [sw vBX (ld (base + 32 * l)), .callFn fnBswap,
-       sw vT0 (eOr (ld vT0) (eShl (ld vBY) (pushNat (192 - 64 * j))))]))
-  seqList [
-    sw mOUT (pushNat 0x20), sw (mOUT + 32) (pushNat 48),
-    packWord [0, 1, 2, 3], sw (mOUT + 64) (ld vT0),
-    packWord [4, 5], sw (mOUT + 96) (ld vT0),
-    retWords mOUT 4]
+/-- Return the word at `a`. -/
+def retWord (a : Nat) : EvmStmt := seqList [pushNat 32, pushNat a, .halt .returnOp]
 
-/-- Hash the leaf whose wire bytes are `vL0` bytes at calldata `vP0`, at `(vCT, vCIDX)`, into
-`mDIG` (`bin_hash_field_leaf`). -/
-def leafHash : EvmStmt := seqList [
-  need (eIsZero (eAnd (ld vL0) (pushNat 7))),
-  sw vHN (eShr (ld vL0) (pushNat 3)),
-  sw vT1 (pushNat 0),
-  whileDo (eLt (ld vT1) (ld vHN)) (seqList [
-    sw vLDOFF (eAdd (ld vP0) (eShl (ld vT1) (pushNat 3))), .callFn fnLdLe,
-    swI mHW (ld vT1) (ld vBY), inc vT1]),
-  swI mHW (ld vHN) (eOr (eShl (ld vCT) (pushNat 56)) (ld vCIDX)),
-  inc vHN, sw vHDOM (pushNat 0x1A),
-  .callFn fnSponge]
+/-- A `bytes` argument whose offset is head word `k`, with the Keccak scratch word: data pointer
+into `pv`, length into `lv`. -/
+def kBytesArg (k : Nat) (pv lv : Nat) (maxLen : Nat) : EvmStmt := seqList [
+  ksw kA (kcd (pushNat (4 + 32 * k))),
+  kneed (eLt (kld kA) (pushNat (2 ^ 32))),
+  kneed (eLe (eAdd (kld kA) (pushNat 36)) eCalldataSize),
+  ksw lv (kcd (eAdd (kld kA) (pushNat 4))),
+  kneed (eLe (kld lv) (pushNat maxLen)),
+  ksw pv (eAdd (kld kA) (pushNat 36)),
+  kneed (eLe (eAdd (kld pv) (kld lv)) eCalldataSize)]
 
-private def treeIndexArgs : EvmStmt := seqList [
-  sw vCT (cd (pushNat 4)), sw vCIDX (cd (pushNat 36)),
-  need (eLt (ld vCT) (pushNat 256)), need (eLt (ld vCIDX) (pushNat (2 ^ 56)))]
+/-- Head words 0 and 1: the tree and the leaf index, each below `2^64`. -/
+def kTreeIndex : EvmStmt := seqList [
+  ksw kTREE (kcd (pushNat 4)), ksw kIDX (kcd (pushNat 36)),
+  kneed (klt64 (eOr (kld kTREE) (kld kIDX)))]
 
-/-- The single-leaf opening root (`bin_root_from_opening` with one leaf) into `mCUR`. -/
-private def pathRoot : EvmStmt := seqList [
-  treeIndexArgs,
-  bytesArg 2 vP0 vL0 (8 * (hwCap - 1)),
-  bytesArg 3 vP1 vL1 (48 * 56),
-  need (eIsZero (eMod (ld vL1) (pushNat 48))),
-  sw vCH (eDiv (ld vL1) (pushNat 48)),
-  need (eIsZero (eShr (ld vCIDX) (ld vCH))),
-  .callFn fnInit,
-  leafHash,
-  mcopy (pushNat mCUR) (pushNat mDIG) (pushNat 192),
-  sw vCPTR (ld vP1),
-  .callFn fnClimb]
+/-- The leaf `(kTREE, kIDX)` over the `kLL` bytes at calldata `kLP` into `kCUR`: one `KECCAK256`
+of the leaf header and the bytes (`hashLeaf (.keccak 32)`). -/
+def kLeaf : EvmStmt := seqList [
+  mstore (pushNat kBUF) (kLeafHeader (kld kTREE) (kld kIDX)),
+  calldataCopy (pushNat (kBUF + 26)) (kld kLP) (kld kLL),
+  ksw kCUR (eKeccakMem (pushNat kBUF) (eAdd (kld kLL) (pushNat 26)))]
+
+/-- The single-leaf opening root (`rootFromOpening (.keccak 32)` with one leaf) into `kCUR`: the
+leaf bytes are head word 2, the siblings head word 3, a tree of height their count. -/
+def kPathRoot : EvmStmt := seqList [
+  kTreeIndex,
+  kBytesArg 2 kLP kLL kMaxLeaf,
+  kBytesArg 3 kPTR kN (32 * kMaxPath),
+  kneed (eIsZero (eAnd (kld kN) (pushNat 31))),
+  ksw kN (eShr (kld kN) (pushNat 5)),
+  kneed (eIsZero (eShr (kld kIDX) (kld kN))),
+  kLeaf,
+  .callFn fnKClimb]
 
 private def hKeccakP12 : EvmStmt := seqList [
   need (eGe eCalldataSize (pushNat (4 + 32 * 25))),
@@ -637,45 +659,38 @@ private def hExtMul : EvmStmt := seqList (
     sw (mEB + 32 * i) (cd (pushNat (164 + 32 * i))), need (lt64 (ld (mEB + 32 * i)))]) ++
   [.callFn fnInit, .callFn fnExtMul, mcopy (pushNat mOUT) (pushNat mER) (pushNat 160), retWords mOUT 5])
 
-private def hBinHashLeaf : EvmStmt := seqList [
-  need (eGe eCalldataSize (pushNat 100)),
-  treeIndexArgs,
-  bytesArg 2 vP0 vL0 (8 * (hwCap - 1)),
-  .callFn fnInit, leafHash, retDigest mDIG]
+/-- `binHashLeaf(uint256 tree, uint256 index, bytes leaf) -> bytes32`. -/
+def hKLeaf : EvmStmt := seqList [
+  kneed (eGe eCalldataSize (pushNat 100)),
+  kTreeIndex,
+  kBytesArg 2 kLP kLL kMaxLeaf,
+  kLeaf, retWord kCUR]
 
-private def hBinHashNode : EvmStmt := seqList [
-  need (eGe eCalldataSize (pushNat 132)),
-  sw vCT (cd (pushNat 4)), sw vT3 (cd (pushNat 36)), sw vCIDX (cd (pushNat 68)),
-  need (lt64 (ld vCT)), need (lt64 (ld vCIDX)),
-  need (eAnd (eGe (ld vT3) (pushNat 1)) (eLt (ld vT3) (pushNat (2 ^ 32)))),
-  bytesArg 3 vP0 vL0 96,
-  need (eEq (ld vL0) (pushNat 96)),
-  .callFn fnInit,
-  ldDigest (ld vP0) mHW, ldDigest (eAdd (ld vP0) (pushNat 48)) (mHW + 192),
-  sw (mHW + 32 * 12) (ld vCT), sw (mHW + 32 * 13) (ld vT3), sw (mHW + 32 * 14) (ld vCIDX),
-  sw vHN (pushNat 15), sw vHDOM (pushNat 0x1B),
-  .callFn fnSponge, retDigest mDIG]
+/-- `binHashNode(uint256 tree, uint256 level, uint256 index, bytes32 left, bytes32 right) ->
+bytes32`. -/
+def hKNode : EvmStmt := seqList [
+  kneed (eGe eCalldataSize (pushNat 164)),
+  ksw kTREE (kcd (pushNat 4)), ksw kLVL (kcd (pushNat 36)), ksw kPIDX (kcd (pushNat 68)),
+  kneed (klt64 (eOr (eOr (kld kTREE) (kld kLVL)) (kld kPIDX))),
+  ksw kL (kcd (pushNat 100)), ksw kR (kcd (pushNat 132)),
+  .callFn fnKNode, retWord kCUR]
 
-private def hBinPathRoot : EvmStmt := seqList [
-  need (eGe eCalldataSize (pushNat 132)), pathRoot, retDigest mCUR]
+/-- `binPathRoot(uint256 tree, uint256 index, bytes leaf, bytes path) -> bytes32`. -/
+def hKPathRoot : EvmStmt := seqList [
+  kneed (eGe eCalldataSize (pushNat 132)), kPathRoot, retWord kCUR]
 
-private def hBinVerifyPath : EvmStmt := seqList [
-  need (eGe eCalldataSize (pushNat 164)),
-  pathRoot,
-  bytesArg 4 vP2 vL2 48,
-  need (eEq (ld vL2) (pushNat 48)),
-  ldDigest (ld vP2) mHW,
-  sw mOUT (List.foldl (fun acc i => eAnd acc (eEq (ld (mHW + 32 * i)) (ld (mCUR + 32 * i))))
-    (eEq (ld mHW) (ld mCUR)) [1, 2, 3, 4, 5]),
-  retWords mOUT 1]
+/-- `binVerifyPath(uint256 tree, uint256 index, bytes leaf, bytes path, bytes32 root) -> bool`. -/
+def hKVerifyPath : EvmStmt := seqList [
+  kneed (eGe eCalldataSize (pushNat 164)), kPathRoot,
+  ksw kL (eEq (kld kCUR) (kcd (pushNat 132))), retWord kL]
 
-/-- Wire bytes a plan word reads: `160` a fold round, `80` a tail round, `48` a digest, `40 n`
-`n` elements; `2^20` for a word that is not a plan op. -/
+/-- Wire bytes a plan word reads: `160` a fold round, `80` a tail round, `8 k` a digest of `k`
+words, `40 n` `n` elements; `2^20` for a word that is not a plan op. -/
 private def planBytes (w : EvmStmt) : EvmStmt :=
-  -- (op = 1) * 160 + (op = 2) * 80 + (op = 3) * 48 + (op = 4) * 40 * (w >> 8) + (op > 4) * 2^20
+  -- (op = 1) * 160 + (op = 2) * 80 + (op = 3) * 8 * (w >> 8) + (op = 4) * 40 * (w >> 8) + (op > 4) * 2^20
   let op := eAnd w (pushNat 0xff)
   List.foldl eAdd (pushNat 0) [eMul (eEq op (pushNat 1)) (pushNat 160), eMul (eEq op (pushNat 2)) (pushNat 80),
-    eMul (eEq op (pushNat 3)) (pushNat 48),
+    eMul (eEq op (pushNat 3)) (eMul (pushNat 8) (eShr w (pushNat 8))),
     eMul (eEq op (pushNat 4)) (eMul (pushNat 40) (eShr w (pushNat 8))),
     eMul (eOr (eIsZero op) (eGt op (pushNat 4))) (pushNat (2 ^ 20))]
 
@@ -716,16 +731,16 @@ private def nonPayable (h : EvmStmt) : EvmStmt :=
 /-- The structured program of `Zku1SemVmVerifier`. -/
 def zku1Prog : EvmProg := {
   fns := #[fInit, fBswap, fPermute, fDxCall, fDxAbsorb, fDxDraw, fDxAlign, fClmul2, fRed,
-    fExtMul, fSponge, fLdLe, fClimb, fLdExt, fRoundChain]
+    fExtMul, fKNode, fLdLe, fKClimb, fLdExt, fRoundChain]
   main := selectorDispatch [
+    ("binHashNode(uint256,uint256,uint256,bytes32,bytes32)", kPay hKNode),
+    ("binHashLeaf(uint256,uint256,bytes)", kPay hKLeaf),
+    ("binPathRoot(uint256,uint256,bytes,bytes)", kPay hKPathRoot),
+    ("binVerifyPath(uint256,uint256,bytes,bytes,bytes32)", kPay hKVerifyPath),
     ("keccakP12(uint256[25])", nonPayable hKeccakP12),
     ("duplexRun(uint256[])", nonPayable hDuplexRun),
     ("gf64Mul(uint256,uint256)", nonPayable hGf64Mul),
     ("extMul(uint256[5],uint256[5])", nonPayable hExtMul),
-    ("binHashLeaf(uint256,uint256,bytes)", nonPayable hBinHashLeaf),
-    ("binHashNode(uint256,uint256,uint256,bytes)", nonPayable hBinHashNode),
-    ("binPathRoot(uint256,uint256,bytes,bytes)", nonPayable hBinPathRoot),
-    ("binVerifyPath(uint256,uint256,bytes,bytes,bytes)", nonPayable hBinVerifyPath),
     ("binPcsRoundChain(uint256[25],uint256[5],uint256[],bytes)", nonPayable hRoundChain)
   ] bad
 }
@@ -793,16 +808,23 @@ def callGf64 (a b : Nat) : Option Nat :=
   (runOut (sel "gf64Mul(uint256,uint256)" ++ w32 a ++ w32 b)).bind fun o => (outWords o).head?
 def callExt (a b : List Nat) : Option (List Nat) :=
   (runOut (sel "extMul(uint256[5],uint256[5])" ++ a.flatMap w32 ++ b.flatMap w32)).map outWords
-def callNode (tree lvl idx : Nat) (children : List UInt8) : Option (List UInt8) :=
-  (runOut (sel "binHashNode(uint256,uint256,uint256,bytes)" ++ abiEnc [tree, lvl, idx] [bytesArgOf children])).map outBytes
+/-- The first word of a successful output, as 32 bytes. -/
+def outWord (o : List UInt8) : List UInt8 := o.take 32
+def callNode (tree lvl idx : Nat) (l r : List UInt8) : Option (List UInt8) :=
+  (runOut (sel "binHashNode(uint256,uint256,uint256,bytes32,bytes32)" ++ w32 tree ++ w32 lvl ++
+    w32 idx ++ l ++ r)).map outWord
 def callLeaf (tree idx : Nat) (leaf : List UInt8) : Option (List UInt8) :=
-  (runOut (sel "binHashLeaf(uint256,uint256,bytes)" ++ abiEnc [tree, idx] [bytesArgOf leaf])).map outBytes
+  (runOut (sel "binHashLeaf(uint256,uint256,bytes)" ++ abiEnc [tree, idx] [bytesArgOf leaf])).map outWord
 def callPathRoot (tree idx : Nat) (leaf path : List UInt8) : Option (List UInt8) :=
   (runOut (sel "binPathRoot(uint256,uint256,bytes,bytes)" ++
-    abiEnc [tree, idx] [bytesArgOf leaf, bytesArgOf path])).map outBytes
+    abiEnc [tree, idx] [bytesArgOf leaf, bytesArgOf path])).map outWord
+/-- `binVerifyPath`'s head is `tree, index, leaf offset, path offset, root`: the root is a static
+word after the two offsets. -/
 def callVerifyPath (tree idx : Nat) (leaf path root : List UInt8) : Option Nat :=
-  (runOut (sel "binVerifyPath(uint256,uint256,bytes,bytes,bytes)" ++
-    abiEnc [tree, idx] [bytesArgOf leaf, bytesArgOf path, bytesArgOf root])).bind fun o => (outWords o).head?
+  let pathOff := 160 + 32 + (pad32 leaf).length
+  (runOut (sel "binVerifyPath(uint256,uint256,bytes,bytes,bytes32)" ++ w32 tree ++ w32 idx ++
+    w32 160 ++ w32 pathOff ++ root ++ w32 leaf.length ++ pad32 leaf ++ w32 path.length ++
+    pad32 path)).bind fun o => (outWords o).head?
 def callRoundChain (st claim plan : List Nat) (wire : List UInt8) : Option (List Nat) :=
   (runOut (sel "binPcsRoundChain(uint256[25],uint256[5],uint256[],bytes)" ++
     abiEnc (st ++ claim) [wordsArgOf plan, bytesArgOf wire])).map outWords
@@ -862,7 +884,7 @@ open Dsig.Spine.BinPcsVerify Dsig.Spine.BinPcsVerifyKat Dsig.BinField Dsig.Piop 
       let (c0, c2) := pf.sumcheck.getD (i0 + j) (zero, zero)
       let (e0, e1) := pf.terms.getD (i0 + j) (zero, zero)
       (1, extsBytes [c0, c2, e0, e1])) ++
-    (if s + 1 < nStages then [(3, pf.roots.getD s [])] else [])
+    (if s + 1 < nStages then [(3 + 256 * ((pf.roots.getD s []).length / 8), pf.roots.getD s [])] else [])
   let finPart := [(4 + 256 * pf.final.length, extsBytes pf.final)]
   let tailPart := (List.range r.finalVars).map fun j =>
     let (c0, c2) := pf.sumcheck.getD (tf + j) (zero, zero)
@@ -908,19 +930,20 @@ def katChecks (_ : Unit) : List (String × Bool) := [
     callGf64 a b == some c && Dsig.BinField.GF64.rmul a b == c),
   ("ext products", ((chunk 5 Kat.extA).zip ((chunk 5 Kat.extB).zip (chunk 5 Kat.extC))).all fun (a, b, c) =>
     callExt a b == some c && extModel a b == c),
-  -- Addressed Merkle node and one-leaf openings: the Rust digests and roots, which are also
-  -- `BinPcsVerify.hashNode` / `rootFromOpening`'s.
-  ("merkle node: Rust digest", callNode 3 7 21 (unhex Kat.nodeChildren) == some (unhex Kat.nodeDigest)),
-  ("merkle node: Lean model", callNode 3 7 21 (unhex Kat.nodeChildren) ==
-    some (Dsig.Spine.BinPcsVerify.hashNode (.turboShake 48) 3 7 21 ((unhex Kat.nodeChildren).take 48) ((unhex Kat.nodeChildren).drop 48))),
+  -- The Keccak suite at 32 bytes: a node, a leaf and one-leaf openings, the Rust digests and roots,
+  -- which are also `BinPcsVerify.hashNode` / `hashLeaf` / `rootFromOpening`'s at `.keccak 32`.
+  ("merkle node: Rust digest", callNode 3 7 21 (unhex Kat.nodeLeft) (unhex Kat.nodeRight) == some (unhex Kat.nodeDigest)),
+  ("merkle node: Lean model", callNode 3 7 21 (unhex Kat.nodeLeft) (unhex Kat.nodeRight) ==
+    some (Dsig.Spine.BinPcsVerify.hashNode (.keccak 32) 3 7 21 (unhex Kat.nodeLeft) (unhex Kat.nodeRight))),
   ("merkle paths", Kat.pathKats.all fun (tree, idx, leaf, path, root) =>
     let (l, p, r) := (unhex leaf, unhex path, unhex root)
-    let model := Dsig.Spine.BinPcsVerify.rootFromOpening (.turboShake 48) tree (p.length / 48)
-      [(idx, Dsig.Emit.turboShake256List (l ++ Dsig.Spine.BinPcsVerify.leafAddr tree idx) 0x1A 48)]
-      ((List.range (p.length / 48)).map fun i => (p.drop (48 * i)).take 48)
+    let model := Dsig.Spine.BinPcsVerify.rootFromOpening (.keccak 32) tree (p.length / 32)
+      [(idx, Dsig.Spine.BinPcsVerify.hashLeaf (.keccak 32) tree idx l)]
+      ((List.range (p.length / 32)).map fun i => (p.drop (32 * i)).take 32)
+    callLeaf tree idx l == some (Dsig.Spine.BinPcsVerify.hashLeaf (.keccak 32) tree idx l) &&
     callPathRoot tree idx l p == some r && model == some r && callVerifyPath tree idx l p r == some 1),
-  -- Teeth: a mutated sibling, a mutated root, a mutated leaf limb, a neighbouring index and another
-  -- stage are refused; an index outside the tree reverts.
+  -- A changed sibling, root or leaf byte, a neighbouring index and another tree give another root;
+  -- an index outside the tree reverts.
   ("merkle paths: changed inputs", Kat.pathKats.all fun (tree, idx, leaf, path, root) =>
     let (l, p, r) := (unhex leaf, unhex path, unhex root)
     callVerifyPath tree idx l (flipByte p 17 1) r == some 0 &&
@@ -928,7 +951,7 @@ def katChecks (_ : Unit) : List (String × Bool) := [
     callVerifyPath tree idx (flipByte l 3 4) p r == some 0 &&
     callVerifyPath tree (idx ^^^ 1) l p r == some 0 &&
     callVerifyPath (tree + 1) idx l p r == some 0 &&
-    callVerifyPath tree (idx + 2 ^ (p.length / 48)) l p r == none),
+    callVerifyPath tree (idx + 2 ^ (p.length / 32)) l p r == none),
   -- One stage (`c13`) and four stages with inner roots (`c17`).
   ("round chain c13", roundChainAgrees "c13/honest"),
   ("round chain c17", roundChainAgrees "c17/honest"),

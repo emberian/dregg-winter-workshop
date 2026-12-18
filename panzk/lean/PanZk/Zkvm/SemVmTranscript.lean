@@ -48,11 +48,12 @@ def OpeningEncoding.tag : OpeningEncoding → Nat
   | .merged => 0
   | .canopyPaths => 1
 
-/-- `BinPcsParams::descriptor_words` at row `r` with encoding `enc` and canonical coset offset `2^d0`. -/
+/-- `BinPcsParams::descriptor_words` at row `r` with encoding `enc`, TurboSHAKE256 Merkle trees at the
+target's digest width (the encoding word carries `4 · widthCode`), and canonical coset offset `2^d0`. -/
 def descriptorWordsEnc (r : Row) (enc : OpeningEncoding) : List Nat :=
   [Dsig.Spine.BinPcsVerify.descriptorVersion, r.bitVars, r.logInvRate, r.queries,
     Dsig.Spine.BinPcsVerify.tag r.target, r.powBits, r.finalVars,
-    enc.tag, 2 ^ r.shape.d0, r.folds.length] ++ r.folds
+    enc.tag + 4 * Dsig.Spine.BinPcsVerify.widthCode r.target.digestBytes, 2 ^ r.shape.d0, r.folds.length] ++ r.folds
 
 /-- Where the opening's transcript starts:
 * `.fresh proto enc`: bare opening starting from `BinTranscript::new(proto)` and absorbing
@@ -112,6 +113,16 @@ structure Chal where
   n : Nat
   deriving Repr
 
+/-- The words of a Merkle digest at row `r`'s target: its TurboSHAKE256 trees' digest width
+(`Target.digestBytes`, `48` or `32` bytes) in 64-bit words. -/
+def digestWords (r : Row) : Nat := r.target.digestBytes / 8
+
+theorem digestWords_bytes (r : Row) : 8 * digestWords r = r.target.digestBytes := by
+  unfold digestWords Dsig.ConcreteSecurity.BinPcsPlan.Target.digestBytes; cases r.target <;> rfl
+
+theorem digestWords_le (r : Row) : 4 ≤ digestWords r ∧ digestWords r ≤ 6 := by
+  unfold digestWords Dsig.ConcreteSecurity.BinPcsPlan.Target.digestBytes; cases r.target <;> decide
+
 /-- The word-duplex events of `BinPcsVerify.coins` (bare or bound) for row `r`, start `start` and
 `nClaims` claims, together with the exact word offsets of every absorbed item in `A`. -/
 def txEvents (r : Row) (start : TxStart) (nClaims : Nat) : List Ev × StreamOffsets := Id.run do
@@ -139,8 +150,8 @@ def txEvents (r : Row) (start : TxStart) (nClaims : Nat) : List Ev × StreamOffs
       evs := evs.push (.abs (List.replicate 5 .d))
       cur := cur + 5
     rootPos := some cur
-    evs := evs.push (.abs (List.replicate 6 .d))
-    cur := cur + 6
+    evs := evs.push (.abs (List.replicate (digestWords r) .d))
+    cur := cur + digestWords r
   | .bound _ => pure ()
   for _ in List.range nClaims do
     lanes := lanes.push cur
@@ -162,8 +173,8 @@ def txEvents (r : Row) (start : TxStart) (nClaims : Nat) : List Ev × StreamOffs
       evs := evs.push (.draw "beta_j" 5)
     if s + 1 < nStages then
       innerRoots := innerRoots.push cur
-      evs := evs.push (.abs (List.replicate 6 .d))
-      cur := cur + 6
+      evs := evs.push (.abs (List.replicate (digestWords r) .d))
+      cur := cur + digestWords r
   let finalPos := cur
   let finWords := 5 * (2 ^ r.finalVars + 1)
   evs := evs.push (.abs (List.replicate finWords .d))

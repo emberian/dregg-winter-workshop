@@ -336,7 +336,6 @@ def emit (dir : String) : IO Unit := do
     | _ => throw (IO.userError s!"calls.txt: bad line {r}")
   let some [rootPos, rootLen] := shapeLine shape ["header", "root"]
     | throw (IO.userError "shape.txt: expected header root <first word> <count>")
-  unless rootLen == 6 do throw (IO.userError s!"shape.txt: a root of {rootLen} words")
   let some desc := shapeLine shape ["opening_descriptor"]
     | throw (IO.userError "shape.txt: no opening_descriptor line")
   let some first := cursors.head? | throw (IO.userError "cursors.txt is empty")
@@ -430,6 +429,8 @@ def emit (dir : String) : IO Unit := do
     | throw (IO.userError s!"no plan-table row has the opening descriptor {desc}")
   unless r.bitVars == cv do
     throw (IO.userError s!"the opening is over {r.bitVars} variables, the claim batch's point has {cv}")
+  unless rootLen == SemVmTranscript.digestWords r do
+    throw (IO.userError s!"shape.txt: a root of {rootLen} words, the opening's digests take {SemVmTranscript.digestWords r}")
   let p := TransparentOpening.openingPlan r
   let laneCalls := p.lanes.map fun l => (l.inLen, l.squeezeIdx.isSome)
   unless laneCalls == allCalls.drop openStart.ncalls do
@@ -437,7 +438,8 @@ def emit (dir : String) : IO Unit := do
   unless p.stream.size == close.cur.apos - openStart.cur.apos && p.nSqueeze == close.cur.sblocks - openStart.cur.sblocks do
     throw (IO.userError s!"the opening absorbs {p.stream.size} words and draws {p.nSqueeze} blocks, the transcript after opening_start {close.cur.apos - openStart.cur.apos} and {close.cur.sblocks - openStart.cur.sblocks}")
   let op : Opening := ⟨TransparentOpening.bindProg (TransparentOpening.bindPairs (drawnWords calls) rootPos claimOff cv
-      (TransparentOpening.stateWord r) (TransparentOpening.rootWord r) (TransparentOpening.claimWord r)),
+      (TransparentOpening.stateWord r) (TransparentOpening.rootWord r) (TransparentOpening.claimWord r)
+      (SemVmTranscript.digestWords r)),
     TransparentOpening.openingBook r desc (4 + nRegions steps), p, r⟩
   -- `bookChecked steps calls op`, by `bookCheckedWith_eq`, on the book built once.
   let book := book steps calls op

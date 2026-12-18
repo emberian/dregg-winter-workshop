@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! The on-chain sub-verifiers of the hiding `ZKU1` opening that `Zku1SemVmVerifier.bin`
-//! (`dreggference/lean/Dreggference/Evm/Zku1SemVmVerifier.lean`) runs, for no_std hosts and
-//! Solana programs: the word duplex transcript (`dsig_field::Duplex`), `Keccak-p[1600, 12]`, and the
-//! 48-byte addressed Merkle openings (`dsig_field::binmerkle`, which `dsig_binfield::merkle`
-//! re-exports). Every function here composes those no_std primitives; none restates them.
-//!
-//! The wire conventions are the EVM entry points': duplex ops are `w < 2^64` (absorb `w`),
-//! [`OP_DRAW`], [`OP_ALIGN`]; a leaf is its wire bytes (little-endian `u64` limbs), a path is its
-//! 48-byte siblings from the leaf level up. A `ZKU1` receipt is not verified here: see the module
-//! documentation of `Zku1SemVmVerifier.lean` for what the full verifier needs beyond these.
+//! The duplex schedule format of `Zku1SemVmVerifier.bin`
+//! (`dreggference/lean/Dreggference/Evm/Zku1SemVmVerifier.lean`), for no_std hosts: the word
+//! duplex transcript (`dsig_field::Duplex`) driven by op words `w < 2^64` (absorb `w`),
+//! [`OP_DRAW`], [`OP_ALIGN`]. The tests write the contract's known answers (`kat_files`) from
+//! `dsig_field` and `dsig_binfield`, the Merkle ones in the Keccak suite at 32-byte digests
+//! (`BinMerkleHash::keccak(DigestWidth::W32)`), which the contract's Merkle entry points compute
+//! with one native `KECCAK256` a node. A `ZKU1` receipt is not verified here: see the module
+//! documentation of `Zku1SemVmVerifier.lean` for what the full verifier needs.
 
-use dsig_field::binmerkle::{DigestWidth, bin_hash_leaf_words, bin_root_from_path};
-use dsig_field::keccak::Digest48;
 use dsig_field::Duplex;
 
-pub use dsig_field::binmerkle::bin_hash_node;
 pub use dsig_field::keccak::keccak_p12;
 
 /// The op word that draws one word.
@@ -23,10 +18,6 @@ pub const OP_DRAW: u128 = 1 << 64;
 pub const OP_ALIGN: u128 = (1 << 64) + 1;
 /// Most ops one `duplexRun` call takes.
 pub const MAX_OPS: usize = 4096;
-/// Most little-endian words of one leaf (the address word is the 256th).
-pub const MAX_LEAF_WORDS: usize = 255;
-/// Most siblings of one path.
-pub const MAX_PATH: usize = 56;
 
 /// One step of a duplex schedule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,45 +71,32 @@ pub fn duplex_run(ops: &[DuplexOp], out: &mut [u64]) -> Option<usize> {
     Some(n)
 }
 
-/// The leaf digest of wire bytes `leaf` (a multiple of 8 bytes, at most [`MAX_LEAF_WORDS`] words)
-/// at `(tree, index)`.
-pub fn bin_hash_leaf_wire(tree: u64, index: u64, leaf: &[u8]) -> Option<Digest48> {
-    if tree >= 256 || index >= 1 << 56 || leaf.len() % 8 != 0 || leaf.len() / 8 > MAX_LEAF_WORDS {
-        return None;
-    }
-    let mut words = [0u64; MAX_LEAF_WORDS];
-    for (w, c) in words.iter_mut().zip(leaf.chunks_exact(8)) {
-        *w = u64::from_le_bytes(c.try_into().ok()?);
-    }
-    Some(bin_hash_leaf_words(DigestWidth::W48, tree, index, &words[..leaf.len() / 8]))
-}
-
-/// The root a one-leaf opening climbs to (`binPathRoot`): `None` for a malformed leaf or path, or
-/// an `index` outside a tree of height `path.len() / 48`.
-pub fn bin_path_root(tree: u64, index: u64, leaf: &[u8], path: &[u8]) -> Option<Digest48> {
-    if path.len() % 48 != 0 || path.len() / 48 > MAX_PATH {
-        return None;
-    }
-    let leaf_digest = bin_hash_leaf_wire(tree, index, leaf)?;
-    let mut sibs = [[0u8; 48]; MAX_PATH];
-    for (s, c) in sibs.iter_mut().zip(path.chunks_exact(48)) {
-        s.copy_from_slice(c);
-    }
-    bin_root_from_path(DigestWidth::W48, tree, index as usize, leaf_digest, &sibs[..path.len() / 48])
-}
-
-/// Whether a one-leaf opening reaches `root` (`binVerifyPath`).
-pub fn bin_verify_path(tree: u64, index: u64, leaf: &[u8], path: &[u8], root: &Digest48) -> bool {
-    bin_path_root(tree, index, leaf, path).is_some_and(|r| &r == root)
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
 
     use super::*;
-    use dsig_binfield::merkle::{hash_leaf_ext, hash_leaf_gf64, BinMerkleTree};
+    use dsig_binfield::merkle::{BinDigest, BinMerkleHash, BinMerkleTree, DigestWidth};
     use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+
+    /// The suite of the contract's Merkle entry points.
+    const K32: BinMerkleHash = BinMerkleHash::keccak(DigestWidth::W32);
+
+    fn d32(d: &BinDigest) -> [u8; 32] {
+        d[..32].try_into().unwrap()
+    }
+
+    fn digest_of(b: &[u8]) -> BinDigest {
+        let mut d = [0u8; 48];
+        d[..32].copy_from_slice(b);
+        d
+    }
+
+    fn uint256(n: usize) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[24..].copy_from_slice(&(n as u64).to_be_bytes());
+        b
+    }
     use std::string::String;
     use std::vec::Vec;
     use std::{format, vec};
@@ -195,35 +173,83 @@ mod tests {
         index: u64,
         leaf: Vec<u8>,
         path: Vec<u8>,
-        root: [u8; 48],
+        root: [u8; 32],
     }
 
     fn path_kats() -> Vec<PathKat> {
         let mut s = 99u64;
         // Stage 0: a height-5 tree of four-element `GF(2^64)` fibers.
         let fibers0: Vec<Vec<GF2_64>> = (0..32).map(|_| (0..4).map(|_| GF2_64(splitmix(&mut s))).collect()).collect();
-        let t0 = BinMerkleTree::from_leaves(0, 32, |i| hash_leaf_gf64(0, i as u64, &fibers0[i]));
+        let t0 = BinMerkleTree::from_leaves_with_hash(K32, 0, 32, |i| K32.hash_field_leaf(0, i as u64, &fibers0[i]));
         // Stage 2: a height-3 tree of two-element `GF(2^320)` fibers.
         let fibers2: Vec<Vec<BinExt>> =
             (0..8).map(|_| (0..2).map(|_| ext_of(core::array::from_fn(|_| splitmix(&mut s)))).collect()).collect();
-        let t2 = BinMerkleTree::from_leaves(2, 8, |i| hash_leaf_ext(2, i as u64, &fibers2[i]));
+        let t2 = BinMerkleTree::from_leaves_with_hash(K32, 2, 8, |i| K32.hash_field_leaf(2, i as u64, &fibers2[i]));
         let mut out = Vec::new();
         for idx in [11usize, 0, 31] {
             out.push(PathKat {
                 tree: 0,
                 index: idx as u64,
                 leaf: fibers0[idx].iter().flat_map(|g| g.0.to_le_bytes()).collect(),
-                path: t0.path(idx, 0).concat(),
-                root: t0.root(),
+                path: t0.path(idx, 0).iter().flat_map(d32).collect(),
+                root: d32(&t0.root()),
             });
         }
         out.push(PathKat {
             tree: 2,
             index: 5,
             leaf: ext_bytes(&fibers2[5]),
-            path: t2.path(5, 0).concat(),
-            root: t2.root(),
+            path: t2.path(5, 0).iter().flat_map(d32).collect(),
+            root: d32(&t2.root()),
         });
+        for k in &out {
+            // A field leaf's payload is its wire bytes.
+            let fiber_leaf = if k.tree == 0 {
+                K32.hash_field_leaf(0, k.index, &fibers0[k.index as usize])
+            } else {
+                K32.hash_field_leaf(2, k.index, &fibers2[k.index as usize])
+            };
+            assert_eq!(K32.hash_leaf(k.tree, k.index, &k.leaf), fiber_leaf);
+        }
+        out
+    }
+
+    /// Merged openings of tree 0 at height 17 over 512-byte leaves at `q` indices, in the format of
+    /// `Jsp2Tree.binVerifyJsp2Tree`: the 32-byte root, the count as a big-endian word, the
+    /// `(index word, leaf)` records in index order, the 32-byte siblings in `BinMerkleTree::open`
+    /// order. The leaves away from the queries are arbitrary digests.
+    fn jsp2_openings() -> Vec<(usize, Vec<u8>)> {
+        let n = 1usize << 17;
+        let mut s = 0x1517_u64;
+        let mut out = Vec::new();
+        for q in [1usize, 16, 58] {
+            let span = n / q;
+            let idx: Vec<usize> = (0..q).map(|k| k * span + (splitmix(&mut s) as usize) % span).collect();
+            let leaves: Vec<Vec<u8>> = (0..q).map(|_| (0..512).map(|_| splitmix(&mut s) as u8).collect()).collect();
+            let fill = splitmix(&mut s);
+            let t = BinMerkleTree::from_leaves_with_hash(K32, 0, n, |i| match idx.binary_search(&i) {
+                Ok(k) => K32.hash_leaf(0, i as u64, &leaves[k]),
+                Err(_) => {
+                    let mut st = fill ^ i as u64;
+                    let w: [u8; 32] = core::array::from_fn(|_| splitmix(&mut st) as u8);
+                    digest_of(&w)
+                }
+            });
+            let sibs = t.open(&idx);
+            let opened: Vec<(usize, BinDigest)> =
+                idx.iter().zip(&leaves).map(|(&i, l)| (i, K32.hash_leaf(0, i as u64, l))).collect();
+            assert_eq!(K32.root_from_opening(0, 17, &opened, &sibs), Some(t.root()));
+            let mut o = d32(&t.root()).to_vec();
+            o.extend_from_slice(&uint256(q));
+            for (&i, l) in idx.iter().zip(&leaves) {
+                o.extend_from_slice(&uint256(i));
+                o.extend_from_slice(l);
+            }
+            for d in &sibs {
+                o.extend_from_slice(&d[..32]);
+            }
+            out.push((q, o));
+        }
         out
     }
 
@@ -285,16 +311,17 @@ mod tests {
         l.push(format!("def extB : List Nat := {}", lean_words(eb)));
         l.push(format!("def extC : List Nat := {}", lean_words(ec)));
 
-        let left: [u8; 48] = core::array::from_fn(|_| splitmix(&mut s) as u8);
-        let right: [u8; 48] = core::array::from_fn(|_| splitmix(&mut s) as u8);
-        let node = bin_hash_node(DigestWidth::W48, 3, 7, 21, &left, &right);
+        let left: [u8; 32] = core::array::from_fn(|_| splitmix(&mut s) as u8);
+        let right: [u8; 32] = core::array::from_fn(|_| splitmix(&mut s) as u8);
+        let node = d32(&K32.hash_node(3, 7, 21, &digest_of(&left), &digest_of(&right)));
         j.push(format!(
-            "\"node\":{{\"tree\":3,\"level\":7,\"index\":21,\"children\":\"0x{}{}\",\"digest\":\"0x{}\"}}",
+            "\"node\":{{\"tree\":3,\"level\":7,\"index\":21,\"left\":\"0x{}\",\"right\":\"0x{}\",\"digest\":\"0x{}\"}}",
             hex(&left),
             hex(&right),
             hex(&node)
         ));
-        l.push(format!("def nodeChildren : String := \"{}{}\"", hex(&left), hex(&right)));
+        l.push(format!("def nodeLeft : String := \"{}\"", hex(&left)));
+        l.push(format!("def nodeRight : String := \"{}\"", hex(&right)));
         l.push(format!("def nodeDigest : String := \"{}\"", hex(&node)));
 
         let kats = path_kats();
@@ -312,6 +339,14 @@ mod tests {
             lp.push(format!("  ({}, {}, \"{}\", \"{}\", \"{}\")", k.tree, k.index, hex(&k.leaf), hex(&k.path), hex(&k.root)));
         }
         j.push(format!("\"paths\":[{}]", jp.join(",")));
+        let jsp2 = jsp2_openings();
+        let jq: Vec<String> = jsp2.iter().map(|(q, o)| format!("\"q{q}\":\"0x{}\"", hex(o))).collect();
+        j.push(format!("\"jsp2\":{{{}}}", jq.join(",")));
+        let (_, q16) = jsp2.iter().find(|(q, _)| *q == 16).unwrap();
+        l.push(format!(
+            "/-- A merged opening of tree 0 at height 17, 16 queries, in `binVerifyJsp2Tree`'s format. -/\ndef jsp2Q16 : String := \"{}\"",
+            hex(q16)
+        ));
         l.push(format!(
             "/-- `(tree, index, leaf wire bytes, siblings, root)`. -/\ndef pathKats : List (Nat × Nat × String × String × String) := [\n{}]",
             lp.join(",\n")
@@ -321,8 +356,8 @@ mod tests {
         let lean = format!(
             "/-\n# `Dreggference.Evm.Zku1SemVmVerifierKatData` — known answers for `Zku1SemVmVerifier`\n\n\
              Written by `dreggference-wire` `zku1_sub::tests::kat_files_are_current`\n\
-             (`ZKU1_SUB_WRITE_KATS=1`) from `dsig_field` (`keccak_p12`, `Duplex`, `binmerkle`) and\n\
-             `dsig_binfield` (`GF2_64`, `BinExt`, `BinTranscript`, `BinMerkleTree`); do not edit.\n-/\n\
+             (`ZKU1_SUB_WRITE_KATS=1`) from `dsig_field` (`keccak_p12`, `Duplex`) and `dsig_binfield`\n\
+             (`GF2_64`, `BinExt`, `BinTranscript`, `BinMerkleTree` in the Keccak suite at 32 bytes); do not edit.\n-/\n\
              namespace Dreggference.Evm.Zku1.Kat\n\n{}\n\nend Dreggference.Evm.Zku1.Kat\n",
             l.join("\n\n")
         );
@@ -352,25 +387,29 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&lp).unwrap(), lean, "Zku1SemVmVerifierKatData.lean is stale");
     }
 
+    /// The root `binPathRoot` returns: the leaf of the wire bytes climbed over the 32-byte siblings.
+    fn one_leaf_root(tree: u64, index: u64, leaf: &[u8], path: &[u8]) -> Option<[u8; 32]> {
+        let sibs: Vec<BinDigest> = path.chunks_exact(32).map(digest_of).collect();
+        let opened = [(index as usize, K32.hash_leaf(tree, index, leaf))];
+        K32.root_from_opening(tree, sibs.len(), &opened, &sibs).map(|r| d32(&r))
+    }
+
     #[test]
-    fn paths_verify_and_refuse_mutations() {
+    fn keccak_paths_reach_their_roots_and_moved_inputs_do_not() {
         for k in path_kats() {
-            assert_eq!(bin_path_root(k.tree, k.index, &k.leaf, &k.path), Some(k.root));
-            assert!(bin_verify_path(k.tree, k.index, &k.leaf, &k.path, &k.root));
+            assert_eq!(one_leaf_root(k.tree, k.index, &k.leaf, &k.path), Some(k.root));
             let mut sib = k.path.clone();
             sib[17] ^= 1;
-            assert!(!bin_verify_path(k.tree, k.index, &k.leaf, &sib, &k.root), "mutated sibling");
-            let mut root = k.root;
-            root[0] ^= 0x80;
-            assert!(!bin_verify_path(k.tree, k.index, &k.leaf, &k.path, &root), "mutated root");
+            assert_ne!(one_leaf_root(k.tree, k.index, &k.leaf, &sib), Some(k.root), "changed sibling");
             let mut leaf = k.leaf.clone();
             leaf[3] ^= 4;
-            assert!(!bin_verify_path(k.tree, k.index, &leaf, &k.path, &k.root), "mutated leaf");
-            assert!(!bin_verify_path(k.tree, k.index ^ 1, &k.leaf, &k.path, &k.root), "moved leaf");
-            assert!(!bin_verify_path(k.tree + 1, k.index, &k.leaf, &k.path, &k.root), "other stage");
-            let short = &k.path[..k.path.len() - 48];
-            assert!(!bin_verify_path(k.tree, k.index, &k.leaf, short, &k.root), "short path");
-            assert_eq!(bin_path_root(k.tree, k.index | (1 << 40), &k.leaf, &k.path), None, "index outside the tree");
+            assert_ne!(one_leaf_root(k.tree, k.index, &leaf, &k.path), Some(k.root), "changed leaf");
+            assert_ne!(one_leaf_root(k.tree, k.index ^ 1, &k.leaf, &k.path), Some(k.root), "moved leaf");
+            assert_ne!(one_leaf_root(k.tree + 1, k.index, &k.leaf, &k.path), Some(k.root), "other tree");
+            let short = &k.path[..k.path.len() - 32];
+            assert_ne!(one_leaf_root(k.tree, k.index, &k.leaf, short), Some(k.root), "short path");
+            let height = k.path.len() / 32;
+            assert_eq!(one_leaf_root(k.tree, k.index + (1 << height), &k.leaf, &k.path), None, "index outside the tree");
         }
     }
 

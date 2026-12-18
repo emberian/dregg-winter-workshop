@@ -2,22 +2,19 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_shuffle : require
-#extension GL_KHR_shader_subgroup_ballot : require
 
 // Fold the Keccak GKR's table rows (`row` elements each) in pairs at x = xs[xi]
 // (dsig_keccak_gkr::layer::fold_rows): dst[a row + j] = r0 + x (r0 + r1), r0 = src[2 a row + j],
-// r1 = src[(2 a + 1) row + j]. Bitsliced by a uniform scalar across a 32-invocation subgroup;
-// n = pairs * row is a multiple of 32.
+// r1 = src[(2 a + 1) row + j]. One element per invocation; the workgroup's table of x
+// (include/binext_ctab.glsl) makes each product 80 table reads.
 
-#include "include/binext_bitsliced.glsl"
+#include "include/binext_ctab.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer Src { uint src[]; };
-layout(std430, set = 0, binding = 1) readonly buffer X { uint xs[]; };
-layout(std430, set = 0, binding = 2) writeonly buffer Dst { uint dst[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint64_t src[]; };
+layout(std430, set = 0, binding = 1) readonly buffer X { uint64_t xs[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Dst { uint64_t dst[]; };
 
 layout(push_constant) uniform Push {
     uint n;
@@ -26,27 +23,25 @@ layout(push_constant) uniform Push {
 } pc;
 
 void main() {
+    uint64_t x[5];
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        x[c] = xs[5u * pc.xi + c];
+    }
+    bxc_build(x);
     uint e = gl_GlobalInvocationID.x;
-    bool live = e < pc.n;
+    if (e >= pc.n) {
+        return;
+    }
     uint a = e / pc.row;
     uint j = e - pc.row * a;
     uint i0 = 2u * a * pc.row + j;
-    uint r0l[5], r0h[5], dl[5], dh[5], xl[5], xh[5], pl[5], ph[5];
+    uint64_t r0[5], d[5], p[5];
     [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        r0l[c] = live ? src[10u * i0 + 2u * c] : 0u;
-        r0h[c] = live ? src[10u * i0 + 2u * c + 1u] : 0u;
-        dl[c] = r0l[c] ^ (live ? src[10u * (i0 + pc.row) + 2u * c] : 0u);
-        dh[c] = r0h[c] ^ (live ? src[10u * (i0 + pc.row) + 2u * c + 1u] : 0u);
-        xl[c] = xs[10u * pc.xi + 2u * c];
-        xh[c] = xs[10u * pc.xi + 2u * c + 1u];
+        r0[c] = src[5u * i0 + c];
+        d[c] = r0[c] ^ src[5u * (i0 + pc.row) + c];
     }
-    bs_transpose_binext(dl, dh);
-    bs_binext_mul_scalar(dl, dh, xl, xh, pl, ph);
-    bs_transpose_binext(pl, ph);
-    if (live) {
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-            dst[10u * e + 2u * c] = r0l[c] ^ pl[c];
-            dst[10u * e + 2u * c + 1u] = r0h[c] ^ ph[c];
-        }
+    bxc_mul(d, p);
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        dst[5u * e + c] = r0[c] ^ p[c];
     }
 }

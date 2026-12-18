@@ -25,9 +25,10 @@ words, the exports and the opening's arena):
   stream after the drawn words, which the replay chain's hand-off
   (`TransparentReplay.finishSrc`) requires to be the duplex state after the
   calls before the opening;
-* its commitment root (6 words at cell `boundRootCell`) is the root the
-  child's header absorbed (words `290 .. 295` of the absorbed stream for the
-  q22 leaf, read from `shape.txt`);
+* its commitment root (the row's `digestWords` words at cell `boundRootCell`)
+  is the root the child's header absorbed (read from `shape.txt`); the binding
+  compares five-word blocks, so the root slot holds the absorbed stream's
+  words from the root's first, `max 5 dw` of them (`rootOffs`);
 * its claim (a point of `committedVars` coordinates and a value at cell
   `boundClaimsCell`) is the claim the closing step exported, the last
   `5 (committedVars + 1)` words of its part of the exports stream.
@@ -35,11 +36,12 @@ words, the exports and the opening's arena):
 `bind_accepts` states what an accepting run of `bindProg` gives: those words
 are equal.
 
-The opening's parameters are the child's: `openingRow` takes the plan-table
-row of the descriptor's width at `qrom128` with the descriptor's number of
-queries (a `Qrom148` row reuses the `Qrom128` row's folds), and the emitter
-requires the row's descriptor words, with the descriptor's target tag, to be
-the descriptor the child's header absorbs. The statement digest the program
+The opening's parameters are the child's: `openingRow` takes the row among
+every destination tier's rows (`BinPcsVerify.descriptorRows`) whose descriptor
+words, at its target's TurboSHAKE256 digest width, are the descriptor the
+child's header absorbs (a `Qrom148` descriptor names the `Qrom128` row whose
+folds it reuses). The Merkle suite of the opening is then the row's,
+`.turboShake r.target.digestBytes`, and its digests take `digestWords r` words. The statement digest the program
 checks binds the descriptor words themselves (`paramsWordsOf`). -/
 
 namespace PanZk.Zkvm.TransparentOpening
@@ -62,12 +64,15 @@ def paramsWordsOf (desc : List Nat) : List (BitVec 64) :=
 
 /-- The plan-table row of a child's opening descriptor
 `[version, bitVars, logInvRate, queries, target, powBits, finalVars, encoding, 2^d0, stages, folds..]`:
-the `qrom128` row of its width with its number of queries, when that row's
-descriptor (merged encoding), with the descriptor's target tag, is `desc`. -/
-def openingRow (desc : List Nat) : Option Row := do
-  let base ← shippedRow (desc.getD 1 0) .qrom128
-  let r := { base with queries := desc.getD 3 0 }
-  if (descriptorWordsEnc r .merged).set 4 (desc.getD 4 0) == desc then some r else none
+among the rows of its width in every destination tier (`BinPcsVerify.descriptorRows`), with the
+descriptor's number of queries, the first whose descriptor (merged encoding, TurboSHAKE256 at the
+row's digest width) is `desc`, else the first `qrom128` row whose descriptor with `desc`'s target
+tag is `desc` (a `Qrom148` opening on its `Qrom128` row's folds). -/
+def openingRow (desc : List Nat) : Option Row :=
+  let cands := (Dsig.Spine.BinPcsVerify.descriptorRows.filter fun r => r.bitVars == desc.getD 1 0).map
+    fun r => { r with queries := desc.getD 3 0 }
+  (cands.find? fun r => descriptorWordsEnc r .merged == desc) <|>
+    cands.find? fun r => r.target == .qrom128 && (descriptorWordsEnc r .merged).set 4 (desc.getD 4 0) == desc
 
 /-- The opening's transcript plan: one claim, resuming from an aligned state. -/
 def openingPlan (r : Row) : TxPlan := txPlan r (.bound .merged) 1
@@ -153,10 +158,10 @@ def tailRoundO (offs : StreamOffsets) (i : Nat) : List OEv := pairO offs.sumchec
 def roundsO {α : Type} (f : Nat → List α) : Nat → Nat → List α
   | _, 0 => []
   | i, n + 1 => f i ++ roundsO f (i + 1) n
-def stagesO (offs : StreamOffsets) (nStages : Nat) : List Nat → Nat → Nat → List OEv
+def stagesO (dw : Nat) (offs : StreamOffsets) (nStages : Nat) : List Nat → Nat → Nat → List OEv
   | [], _, _ => []
   | k :: ks, s, i => roundsO (foldRoundO offs) i k ++
-      (if s + 1 < nStages then wordsO offs.innerRoots[s]? 6 else []) ++ stagesO offs nStages ks (s + 1) (i + k)
+      (if s + 1 < nStages then wordsO offs.innerRoots[s]? dw else []) ++ stagesO dw offs nStages ks (s + 1) (i + k)
 def lanesO (offs : StreamOffsets) : List OEv :=
   offs.lanes.flatMap fun o => (List.range 64).flatMap fun u => wordsO (some (o + 5 * u)) 5
 def finalO (r : Row) (offs : StreamOffsets) : List OEv :=
@@ -164,7 +169,7 @@ def finalO (r : Row) (offs : StreamOffsets) : List OEv :=
 
 /-- **The opening's transcript over its arena.** -/
 def coinsO (r : Row) (offs : StreamOffsets) : List OEv :=
-  lanesO offs ++ drawsO 10 ++ stagesO offs r.folds.length r.folds 0 0 ++ finalO r offs ++
+  lanesO offs ++ drawsO 10 ++ stagesO (digestWords r) offs r.folds.length r.folds 0 0 ++ finalO r offs ++
     roundsO (tailRoundO offs) (Dsig.Spine.BinPcsVerify.totalFolds r) r.finalVars ++ [.abs (some offs.noncePos), .draw] ++
       drawsO r.queries
 
@@ -287,14 +292,18 @@ def claimWord (r : Row) : Nat := 2 * boundClaimsCell (openingPlan r).arena r.fol
 words each. -/
 abbrev Pair := Nat × Nat × Nat × Nat
 
+/-- The offsets of the five-word blocks that cover a root of `dw ≤ 10` words: `0`, and `dw - 5`
+past five words (`0` and `1` at six). -/
+def rootOffs (dw : Nat) : List Nat := if dw ≤ 5 then [0] else [0, dw - 5]
+
 /-- The pairs of five-word blocks the book binds, stream `3` being the
 opening's arena: the 25 words after `qTail` of the drawn stream and the start
-state; words `rootPos .. rootPos + 5` and `rootPos + 1 .. rootPos + 6` of the
-absorbed stream and the root; the `cv + 1` field values from `claimOff` of the
+state; the blocks of the absorbed stream from `rootPos + j` and of the root from
+`rootW + j`, `j ∈ rootOffs dw`; the `cv + 1` field values from `claimOff` of the
 exports (six words apart, `TransparentVm.exportWords`) and the claim. -/
-def bindPairs (qTail rootPos claimOff cv stateW rootW claimW : Nat) : List Pair :=
+def bindPairs (qTail rootPos claimOff cv stateW rootW claimW dw : Nat) : List Pair :=
   (List.range 5).map (fun j => (1, qTail + 5 * j, 3, stateW + 5 * j)) ++
-    [(0, rootPos, 3, rootW), (0, rootPos + 1, 3, rootW + 1)] ++
+    (rootOffs dw).map (fun j => (0, rootPos + j, 3, rootW + j)) ++
     (List.range (cv + 1)).map (fun j => (2, claimOff + 6 * j, 3, claimW + 5 * j))
 
 /-- The program of one pair `k`: its two field values (registers `3 k`,

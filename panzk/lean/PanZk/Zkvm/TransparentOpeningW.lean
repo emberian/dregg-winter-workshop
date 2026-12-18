@@ -1275,7 +1275,7 @@ opening's source `3 + 2 · stages + j` are that source. -/
 theorem opening_srcAt (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
-      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+      (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
     (hchk : bookChecked steps calls op = true) (j : Nat) (X : SemSrc)
     (hX : (openingBook r desc (4 + nRegions steps)).srcs[3 + 2 * r.folds.length + j]? = some X) :
     ∀ src ∈ (book steps calls op).srcs, BitVec.ofNat 64 src.regionId =
@@ -1308,7 +1308,7 @@ terms, which is `wEvalOf` (`wEvalOf_gSum`), with the sum-check's coins the arena
 theorem obligations_w (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
-      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+      (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
     (hchk : bookChecked steps calls op = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
     (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)

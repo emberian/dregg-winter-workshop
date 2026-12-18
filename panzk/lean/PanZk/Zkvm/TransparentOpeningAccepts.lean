@@ -53,7 +53,7 @@ hypotheses: `hop` and `hchk` are how `TransparentEmit.emit` builds and checks th
 theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat × Bool))
     (op : TransparentEmit.Opening) (r : Row) (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
-      (stateWord r) (rootWord r) (claimWord r)), TransparentOpening.openingBook r desc (4 + TransparentEmit.nRegions steps),
+      (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), TransparentOpening.openingBook r desc (4 + TransparentEmit.nRegions steps),
       openingPlan r, r⟩)
     (hchk : TransparentEmit.bookChecked steps calls op = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : PanZk.Zkvm.SemVmRefine.SRec)

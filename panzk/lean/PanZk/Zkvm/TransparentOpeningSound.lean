@@ -251,8 +251,9 @@ def extW (W : Nat → BitVec 64) (o : Nat) : Dsig.BinField.BinExt320 :=
   Dsig.BinField.BinExt320.ofWords (W o).toNat (W (o + 1)).toNat (W (o + 2)).toNat (W (o + 3)).toNat
     (W (o + 4)).toNat
 
-/-- The 48-byte digest of the six words from word `o`. -/
-def digestW (W : Nat → BitVec 64) (o : Nat) : List UInt8 := (List.range 6).flatMap fun i => le64 (W (o + i)).toNat
+/-- The `8 dw`-byte digest of the `dw` words from word `o`. -/
+def digestW (dw : Nat) (W : Nat → BitVec 64) (o : Nat) : List UInt8 :=
+  (List.range dw).flatMap fun i => le64 (W (o + i)).toNat
 
 /-- A claim of `cv` coordinates and a value, field values `stride` words apart from word `o`. -/
 def claimAt (W : Nat → BitVec 64) (o stride cv : Nat) : List Dsig.BinField.BinExt320 × Dsig.BinField.BinExt320 :=
@@ -268,7 +269,7 @@ sent symbol `i` from the word address `2 pSym + 5 i` computed in 64-bit words (`
 shifted, plus `5 i`), so its position wraps at `2 ^ 64`; the cells of the base fibers and the
 siblings are addressed in cells, as `heapStream` addresses them. -/
 def stageOpening (r : Row) (W : Nat → BitVec 64) (K k s : Nat) : Opening :=
-  let sibs := (List.range (hdrWord r W s 2)).map fun i => digestW W (2 * (hdrWord r W s 3 + 3 * i))
+  let sibs := (List.range (hdrWord r W s 2)).map fun i => digestW (digestWords r) W (2 * (hdrWord r W s 3 + 3 * i))
   if s = 0 then
     ⟨(List.range (K * 2 ^ k)).map fun i => Dsig.BinField.GF2_64.ofNat (W (2 * hdrWord r W 0 4 + i)).toNat, [], sibs⟩
   else
@@ -284,7 +285,7 @@ def arenaProof (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) : Proof :
   { lanes := offs.lanes.map fun o => (List.range 64).map fun u => extW W (o + 5 * u)
     sumcheck := offs.sumcheck.map fun o => (extW W o, extW W (o + 5))
     terms := offs.terms.map fun o => (extW W o, extW W (o + 5))
-    roots := offs.innerRoots.map (digestW W)
+    roots := offs.innerRoots.map (digestW (digestWords r) W)
     final := (List.range (2 ^ r.finalVars + 1)).map fun i => extW W (offs.finalPos + 5 * i)
     openings := (qpStages r p).zipIdx.map fun (st, s) => stageOpening r W K st.k s
     nonce := (W offs.noncePos).toNat
@@ -323,10 +324,11 @@ def StagesOk (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (L : Nat �
   let op0 := pf.openings.headD default
   V 0 = ((L 0).zip (chunks (2 ^ f0) op0.base)).map (fun (q, f) =>
       foldFiber tws fc q f0 0 (f.map Dsig.Crypto.RingSwitchSubfield.ofLimb0)) ∧
-    rootFromOpening (.turboShake 48) 0 (d0 r - f0) (((L 0).zip (chunks (2 ^ f0) op0.base)).map fun (q, f) => (q, hashLeafGf (.turboShake 48) 0 q f))
-      op0.sibs = some (digestW W (rootWord r)) ∧
+    rootFromOpening (.turboShake r.target.digestBytes) 0 (d0 r - f0) (((L 0).zip (chunks (2 ^ f0) op0.base)).map
+      fun (q, f) => (q, hashLeafGf (.turboShake r.target.digestBytes) 0 q f))
+      op0.sibs = some (digestW (digestWords r) W (rootWord r)) ∧
     LaterOk tws fc pf L V r.folds.tail 1 f0 ∧
-    MerkleLater pf r.folds.tail 1 (d0 r - f0) (stagesOf pf L V r.folds.tail 1) ∧
+    MerkleLater (.turboShake r.target.digestBytes) pf r.folds.tail 1 (d0 r - f0) (stagesOf pf L V r.folds.tail 1) ∧
     ((L r.folds.tail.length).zip (V r.folds.tail.length)).all (fun (pos, f) =>
       (finalCodeword r tws pf.final).getD pos Dsig.Piop.CommRingOps.zero == f) = true
 
@@ -340,7 +342,7 @@ def StagesLater (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (L : Nat
   let fc := ((coinsAt r W).rs.take (totalFolds r)).toArray
   let f0 := r.folds.headD 0
   LaterOk tws fc pf L V r.folds.tail 1 f0 ∧
-    MerkleLater pf r.folds.tail 1 (d0 r - f0) (stagesOf pf L V r.folds.tail 1) ∧
+    MerkleLater (.turboShake r.target.digestBytes) pf r.folds.tail 1 (d0 r - f0) (stagesOf pf L V r.folds.tail 1) ∧
     ((L r.folds.tail.length).zip (V r.folds.tail.length)).all (fun (pos, f) =>
       (finalCodeword r tws pf.final).getD pos Dsig.Piop.CommRingOps.zero == f) = true
 
@@ -351,9 +353,10 @@ theorem stagesOk_of_later (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64
       (fun (q, f) => foldFiber (twBases (d0 r) (wordVars r + 1))
         (((coinsAt r (heapStream heap 0#64)).rs.take (totalFolds r)).toArray) q (r.folds.headD 0) 0
         (f.map Dsig.Crypto.RingSwitchSubfield.ofLimb0)))
-    (hroot : rootFromOpening (.turboShake 48) 0 (d0 r - r.folds.headD 0) (((L 0).zip (chunks (2 ^ r.folds.headD 0)
-      ((arenaProof r heap).openings.headD default).base)).map fun (q, f) => (q, hashLeafGf (.turboShake 48) 0 q f))
-      ((arenaProof r heap).openings.headD default).sibs = some (digestW (heapStream heap 0#64) (rootWord r)))
+    (hroot : rootFromOpening (.turboShake r.target.digestBytes) 0 (d0 r - r.folds.headD 0) (((L 0).zip
+      (chunks (2 ^ r.folds.headD 0) ((arenaProof r heap).openings.headD default).base)).map
+        fun (q, f) => (q, hashLeafGf (.turboShake r.target.digestBytes) 0 q f))
+      ((arenaProof r heap).openings.headD default).sibs = some (digestW (digestWords r) (heapStream heap 0#64) (rootWord r)))
     (h : StagesLater r heap L V) : StagesOk r heap L V :=
   ⟨hV0, hroot, h.1, h.2.1, h.2.2⟩
 
@@ -364,7 +367,8 @@ theorem queryPhase_of_stages (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec
     (hsum : r.folds.sum = totalFolds r)
     (hq : queryList r heap = dedupSorted ((coinsAt r (heapStream heap 0#64)).qIdx.mergeSort (· ≤ ·)))
     (h : ∃ L V, L 0 = queryList r heap ∧ StagesOk r heap L V) :
-    queryPhase (.turboShake 48) r (digestW (heapStream heap 0#64) (rootWord r)) (arenaProof r heap)
+    queryPhase (.turboShake r.target.digestBytes) r (digestW (digestWords r) (heapStream heap 0#64) (rootWord r))
+      (arenaProof r heap)
       ((coinsAt r (heapStream heap 0#64)).rs.take (totalFolds r)) (arenaProof r heap).final
       (coinsAt r (heapStream heap 0#64)).qIdx = .ok () := by
   obtain ⟨L, V, hL0, hV0, hroot, hlater, hmerkle, hfin⟩ := h
@@ -373,7 +377,7 @@ theorem queryPhase_of_stages (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec
   have hop0 : (arenaProof r heap).openings.headD default = stageOpening r (heapStream heap 0#64)
       (heap (BitVec.ofNat 64 (openingPlan r).arena.kCell)).1.toNat k0 0 := by
     simp [arenaProof, qpStages, hks, List.range_succ_eq_map]
-  refine TransparentQueryModel.queryPhase_ok_of r _ _ _ _ _ L V (by simp [arenaProof, hst]) ?_ (hL0.trans hq)
+  refine TransparentQueryModel.queryPhase_ok_of _ r _ _ _ _ _ L V (by simp [arenaProof, hst]) ?_ (hL0.trans hq)
     ?_ ?_ hV0 hroot hlater hmerkle hfin
   · simp only [coinsAt, TransparentOpening.mkCoins, List.length_take, List.length_append, List.length_map,
       List.length_range, hsum]
@@ -428,7 +432,7 @@ theorem verifyBound_of_stages (r : Row) (heap : BitVec 64 → BitVec 64 × BitVe
     (hq : queryList r heap = dedupSorted ((coinsAt r (heapStream heap 0#64)).qIdx.mergeSort (· ≤ ·)))
     (hshape : claimsBad r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] = false ∧
       shapeBad r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) = false)
-    (hcoins : coinsBound (.turboShake 48) r (arenaProof r heap) t = coinsAt r (heapStream heap 0#64))
+    (hcoins : coinsBound (.turboShake r.target.digestBytes) r (arenaProof r heap) t = coinsAt r (heapStream heap 0#64))
     (hpow : (coinsAt r (heapStream heap 0#64)).powWord % 2 ^ r.powBits = 0)
     (hnonce : r.powBits = 0 → (arenaProof r heap).nonce = 0)
     (hcols : colsOk [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) = true)
@@ -438,11 +442,12 @@ theorem verifyBound_of_stages (r : Row) (heap : BitVec 64 → BitVec 64 × BitVe
       ((arenaProof r heap).openings.headD default).base)).map (fun (q, f) =>
         foldFiber (twBases (d0 r) (wordVars r + 1)) (((coinsAt r (heapStream heap 0#64)).rs.take (totalFolds r)).toArray)
           q (r.folds.headD 0) 0 (f.map Dsig.Crypto.RingSwitchSubfield.ofLimb0)))
-    (hroot0 : rootFromOpening (.turboShake 48) 0 (d0 r - r.folds.headD 0) (((queryList r heap).zip (chunks (2 ^ r.folds.headD 0)
-      ((arenaProof r heap).openings.headD default).base)).map fun (q, f) => (q, hashLeafGf (.turboShake 48) 0 q f))
-      ((arenaProof r heap).openings.headD default).sibs = some (digestW (heapStream heap 0#64) (rootWord r)))
+    (hroot0 : rootFromOpening (.turboShake r.target.digestBytes) 0 (d0 r - r.folds.headD 0) (((queryList r heap).zip
+      (chunks (2 ^ r.folds.headD 0) ((arenaProof r heap).openings.headD default).base)).map
+        fun (q, f) => (q, hashLeafGf (.turboShake r.target.digestBytes) 0 q f))
+      ((arenaProof r heap).openings.headD default).sibs = some (digestW (digestWords r) (heapStream heap 0#64) (rootWord r)))
     (hlater : ∃ L V, L 0 = queryList r heap ∧ V 0 = fold0Tab r heap ∧ StagesLater r heap L V) :
-    verifyBound (.turboShake 48) r (digestW (heapStream heap 0#64) (rootWord r))
+    verifyBound (.turboShake r.target.digestBytes) r (digestW (digestWords r) (heapStream heap 0#64) (rootWord r))
       [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) t = .ok () := by
   rw [verifyBound_ok_iff, hcoins]
   obtain ⟨L, V, hL0, hV0, hlater⟩ := hlater

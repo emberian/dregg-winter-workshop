@@ -10,9 +10,13 @@ import Dsig.Spine.BinPcsPaths
   labels; either `.fresh proto enc` for a bare opening or `.bound enc` resuming from an aligned
   25-word `DuplexState` under `Binding::InProof`).
 * Canonical coset domain `X^d0 + span(1, ..., X^(d0 - 1))` (`BinPcsVerify.Subspaces`).
-* Addressed 48-byte (6-word) Merkle trees:
-  - leaves (`0x1A`): `TurboSHAKE256(fiber_words || le64(((tree & 0xff) << 56) | index), 0x1A, 48)`;
-  - internal nodes (`0x1B`): `TurboSHAKE256(left[6] || right[6] || tree || level || index, 0x1B, 48)`.
+* Addressed Merkle trees at the row's digest width (`SemVmTranscript.digestWords`: `dw` words, `48` or
+  `32` bytes, `QpStage.dw`):
+  - leaves (`0x1A`): `TurboSHAKE256(fiber_words || le64(((tree & 0xff) << 56) | index), 0x1A, 8 dw)`;
+  - internal nodes (`0x1B`): `TurboSHAKE256(left[dw] || right[dw] || tree || level || index, 0x1B, 8 dw)`.
+  A digest the transcript absorbs takes `dw` words of the stream; one the program only reads (a
+  sibling, a canopy node, the bound root) sits in a slot of three cells, room for the widest
+  digest, and a queue item `(index, digest)` in a slot of four cells.
 * Two Merkle opening encodings sharing the same commitment and field half:
   - `OpeningEncoding.merged` (encoding `0`): sorted, deduplicated queries (`qSrc`), merged leaf
     chains (`leaf0Src`, `leafSrc`), and queue-based climb (`climbSrc`, proved equivalent to
@@ -24,13 +28,13 @@ import Dsig.Spine.BinPcsPaths
     data-dependent activation counts.
 * Final codeword (`fcaSrc`, `fcbSrc`), ring-switching & sum-check field half (`colsSrc`, `wSrc`,
   `frobSrc`, `sigSrc`, `feSrc`, `finSrc`), and 32-byte statement digest (`stmtDigest pre root claims`
-  with 6-word `root`, zero padding removed). -/
+  with the `dw`-word `root`, no zero padding). -/
 
 namespace PanZk.Zkvm.SemVmQueryPhase
 
 open PanZk.Zkvm.SemVmRegionsEmit
 open PanZk.Zkvm.SemVmTranscript
-open Dsig.Spine.BinPcsVerify (lbl le64 Bytes Subspaces hashNode climbOne climb climbAll rootFromOpening increasing)
+open Dsig.Spine.BinPcsVerify (lbl le64 Bytes Subspaces MerkleSuite hashNode climbOne climb climbAll rootFromOpening increasing)
 open Dsig.Spine.BinPcsPaths (climbPath pairUp canopyRootAt canopyRoot queryOk rootFromPaths)
 open Dsig.ConcreteSecurity.BinPcsPlan (Row)
 open Dsig.BinField (GF2_64 BinExt320)
@@ -46,7 +50,8 @@ def canopyDepth (queries height : Nat) : Nat :=
 
 /-- A stage: its fold `k`, tree height `h`, canopy depth `canopy`, cumulative shift from stage 0
 for later-stage canopy fiber indices (`prevShift`), arena word offset of its root (`rootPos`),
-fold-round offset `step`, and arena word offsets of its fold challenges `(alpha_j, beta_j)`. -/
+fold-round offset `step`, arena word offsets of its fold challenges `(alpha_j, beta_j)`, and the
+words of its Merkle digests (`dw`). -/
 structure QpStage where
   k : Nat
   h : Nat
@@ -55,6 +60,7 @@ structure QpStage where
   rootPos : Nat
   step : Nat
   ab : List (Nat × Nat)
+  dw : Nat
   deriving Repr, Inhabited
 
 /-- The query phase's header starts at the cell immediately after the transcript's arena. -/
@@ -68,7 +74,7 @@ def stmtCell (ar : TxArena) (nStages : Nat) : Nat := (qpHdr ar + 4 * nStages + 2
 `stmtCell`. -/
 def spCell (ar : TxArena) (nStages : Nat) : Nat := stmtCell ar nStages + 2
 
-/-- A bound opening's 6-word commitment root: 3 cells right after `spCell`. -/
+/-- A bound opening's commitment root: a digest slot of 3 cells right after `spCell`. -/
 def boundRootCell (ar : TxArena) (nStages : Nat) : Nat := spCell ar nStages + 13
 
 /-- A bound opening's claims `(z_i, v_i)`: immediately after `boundRootCell`. -/
@@ -93,7 +99,7 @@ def qpStages (r : Row) (p : TxPlan) : List QpStage :=
     let c := canopyDepth r.queries h
     let prevShift := if i = 0 then 0 else ((r.folds.drop 1).take (i - 1)).foldl (· + ·) 0
     ⟨k, h, c, prevShift, roots.getD i 0, step,
-      (List.range k).map fun l => (as.getD (step + l) 0, bs.getD (step + l) 0)⟩
+      (List.range k).map fun l => (as.getD (step + l) 0, bs.getD (step + l) 0), digestWords r⟩
 
 /-- Which checks the program makes (all enabled by default; tests disable one at a time to show
 that each refusal comes from its own check). -/
@@ -117,7 +123,7 @@ structure QpChecks where
   query : Bool := true
   deriving DecidableEq, Repr
 
-/-! ## 2. Word-aligned pieces and addressed 48-byte Merkle hashing -/
+/-! ## 2. Word-aligned pieces and addressed Merkle hashing -/
 
 /-- The `2 n` words of cells `c .. c + n - 1` (`c` a value), read under `en`. -/
 def readCells (en c n : Nat) : SP (List Nat) := do
@@ -139,7 +145,7 @@ def orAll (xs : List Nat) : SP Nat := do
   let z ← SP.const 0#64
   xs.foldlM (fun a d => SP.or a d) z
 
-/-- `base + 3 i` (cells of 5-word field values or 6-word 48-byte digests). -/
+/-- `base + 3 i` (slots of 3 cells: 5-word field values or digests of at most six words). -/
 def idx3 (base i : Nat) : SP Nat := do
   let i2 ← SP.shl i 1
   let i3 ← SP.add i2 i
@@ -177,10 +183,14 @@ def spongeState (m : List Nat) (dom : UInt8) : SP (List Nat) := do
     st ← SP.perm inp
   return st
 
-/-- The 48-byte (6-word) digest of `spongeState`: no partial-word masking. -/
-def spongeWords48 (m : List Nat) (dom : UInt8) : SP (List Nat) := do
+/-- The cells a digest of `dw` words takes, and those of a queue item `(index, digest)`. -/
+def dCells (dw : Nat) : Nat := (dw + 1) / 2
+def qCells (dw : Nat) : Nat := (dw + 2) / 2
+
+/-- The `dw`-word (`8 dw`-byte) digest of `spongeState`: no partial-word masking. -/
+def spongeWords (dw : Nat) (m : List Nat) (dom : UInt8) : SP (List Nat) := do
   let st ← spongeState m dom
-  return st.take 6
+  return st.take dw
 
 /-- The 1-word trailing leaf address `((tree & 0xff) << 56) | q` (`q < 2^56`). -/
 def leafAddrWord (tree q : Nat) : SP Nat :=
@@ -189,15 +199,16 @@ def leafAddrWord (tree q : Nat) : SP Nat :=
     let c ← SP.const (BitVec.ofNat 64 ((tree % 256) <<< 56))
     SP.xor c q
 
-/-- Addressed 48-byte internal Merkle node (`0x1B`):
-`s[0..6] = l`, `s[6..12] = r`, `s[12] = tree`, `s[13] = lvl`, `s[14] = idx`, `s[15] = 0x1B`,
-`s[16] = 0x80 << 56`, `s[17..25] = 0`; one permutation, 6 output words. -/
-def nodeHash48 (tree lvl idx : Nat) (l r : List Nat) : SP (List Nat) := do
+/-- Addressed internal Merkle node (`0x1B`) of `dw ≤ 6` words:
+`s[0..dw] = l`, `s[dw..2 dw] = r`, `s[2 dw] = tree`, `s[2 dw + 1] = lvl`, `s[2 dw + 2] = idx`,
+`s[2 dw + 3] = 0x1B`, `s[16] = 0x80 << 56`, the other words `0`; one permutation, `dw` output words. -/
+def nodeHash (dw tree lvl idx : Nat) (l r : List Nat) : SP (List Nat) := do
   let dom ← SP.const 0x1B#64
   let last ← SP.const 0x8000000000000000#64
   let z ← SP.const 0#64
-  let out ← SP.perm (l.take 6 ++ r.take 6 ++ [tree, lvl, idx, dom, last] ++ List.replicate 8 z)
-  return out.take 6
+  let out ← SP.perm (l.take dw ++ r.take dw ++ [tree, lvl, idx, dom] ++ List.replicate (12 - 2 * dw) z ++
+    [last] ++ List.replicate 8 z)
+  return out.take dw
 
 /-- The `n` arena words starting at compile-time word offset `w0`, read under `en` (no byte shifts). -/
 def arenaWordsAt (en w0 n : Nat) : SP (List Nat) := do
@@ -216,8 +227,8 @@ def arenaWordsDyn (en wa n : Nat) (par : Option Nat := none) : SP (List Nat) := 
   | some p => return (ws.drop p).take n
   | none => (List.range n).mapM fun i => SP.mux wa (ws.getD (i + 1) z) (ws.getD i z)
 
-/-- A 48-byte (6-word) digest at compile-time arena word offset `w0`, read under `en`. -/
-def streamDigest (en w0 : Nat) : SP (List Nat) := arenaWordsAt en w0 6
+/-- A `dw`-word digest at compile-time arena word offset `w0`, read under `en`. -/
+def streamDigest (dw en w0 : Nat) : SP (List Nat) := arenaWordsAt en w0 dw
 
 /-- A `GF(2^320)` element (5 words) at compile-time arena word offset `w0`, read under `en`. -/
 def streamExt (en w0 : Nat) : SP Nat := do
@@ -281,8 +292,8 @@ def foldBad (pF i f : Nat) : SP Nat := do
 /-! ## 3. Query-phase regions: `OpeningEncoding.merged` -/
 
 /-- Stage `0`'s leaf lane `j` of `K = arg1` (region `o + 3`, merged encoding): hashes `fib ++ [q]`
-under `0x1A` (6 words), checks queue item `j` = `(2^h + q, d)` (7 words in 4 cells), and checks
-the fiber's fold against `F[j]` (or `FC[q]` when `last`). -/
+under `0x1A` (`dw` words), checks queue item `j` = `(2^h + q, d)` (`1 + dw` words of a 4-cell slot),
+and checks the fiber's fold against `F[j]` (or `FC[q]` when `last`). -/
 def leaf0Prog (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) (o : Nat := 0) :
     SP Nat := do
   let one ← SP.const 1#64
@@ -299,12 +310,12 @@ def leaf0Prog (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (ck 
   let fc ← SP.add pSym off
   let fib ← readCells one fc (2 ^ (st.k - 1))
   let addr ← leafAddrWord 0 q
-  let d ← spongeWords48 (fib ++ [addr]) 0x1A
+  let d ← spongeWords st.dw (fib ++ [addr]) 0x1A
   let n ← SP.addK q (BitVec.ofNat 64 (2 ^ st.h))
   let qo ← SP.shl j 2
   let qc ← SP.add pQ qo
-  let item ← readCells one qc 4
-  let bad ← neqWords (item.take 7) (n :: d)
+  let item ← readCells one qc (qCells st.dw)
+  let bad ← neqWords (item.take (st.dw + 1)) (n :: d)
   let chs ← stageChals one st
   let syms ← fib.mapM fun w => SP.extFromWords [w, z, z, z, z]
   let f ← foldSP tws st.step st.k st.h q chs syms
@@ -321,7 +332,7 @@ def leaf0Src (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (ck :
 
 /-- A later stage's leaf lane `j` (region `rid`, merged encoding, stage `tree`):
 rebuilds the fiber from `F` and sent symbols, hashes `syms ++ [leafAddr s q]` under `0x1A`
-(6 words), checks queue item `j` = `(2^h + q, d)`, and checks the fold. -/
+(`dw` words), checks queue item `j` = `(2^h + q, d)`, and checks the fold. -/
 def leafProg (rid tree : Nat) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) : SP Nat := do
   let one ← SP.const 1#64
   let selfId ← SP.const (BitVec.ofNat 64 rid)
@@ -367,12 +378,12 @@ def leafProg (rid tree : Nat) (tws : Subspaces) (st : QpStage) (last : Bool) (ck
     pp ← SP.sub pp hit
     ep ← SP.sub ep miss
   let addr ← leafAddrWord tree q
-  let d ← spongeWords48 (syms ++ [addr]) 0x1A
+  let d ← spongeWords st.dw (syms ++ [addr]) 0x1A
   let n ← SP.addK q (BitVec.ofNat 64 (2 ^ st.h))
   let qo ← SP.shl j 2
   let qc ← SP.add pQ qo
-  let item ← readCells one qc 4
-  let badQ ← neqWords (item.take 7) (n :: d)
+  let item ← readCells one qc (qCells st.dw)
+  let badQ ← neqWords (item.take (st.dw + 1)) (n :: d)
   let more ← SP.ltu pp kp
   let fin ← SP.not more
   let badE0 ← neqWords [ep] [nExt]
@@ -394,8 +405,8 @@ def leafSrc (rid tree : Nat) (tws : Subspaces) (st : QpStage) (last : Bool) (ck 
 /-- A climb lane (region `rid`, merged encoding, stage `tree`): `hp = arg0`, `tp = arg1`,
 carried `sp, pQ, pSib, nsib, lvl, half` (initial `lvl = 1, half = 2^(h - 1)`). Whenever
 `parent = n / 2 < half`, the queue has advanced to the next tree level (`curLvl = lvl + 1`,
-`curHalf = half / 2`), and horizontal index is `idx = parent - curHalf`. Siblings are 6 words
-(3 cells at `pSib + 3 * sp`), hashed with `nodeHash48 tree curLvl idx l r`. -/
+`curHalf = half / 2`), and horizontal index is `idx = parent - curHalf`. Siblings are `dw` words
+(in the 3-cell slot at `pSib + 3 * sp`), hashed with `nodeHash dw tree curLvl idx l r`. -/
 def climbProg (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SP Nat := do
   let one ← SP.const 1#64
   let selfId ← SP.const (BitVec.ofNat 64 rid)
@@ -411,11 +422,11 @@ def climbProg (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SP Nat := do
   let half ← SP.carryIn 5
   let h4 ← SP.shl hp 2
   let ha ← SP.add pQ h4
-  let a ← readCells one ha 4
+  let a ← readCells one ha (qCells st.dw)
   let hp1 ← SP.addK hp 1#64
   let hasB ← SP.ltu hp1 tp
   let hb ← SP.addK ha 4#64
-  let b ← readCells hasB hb 4
+  let b ← readCells hasB hb (qCells st.dw)
   let n := a.getD 0 z
   let n1 ← SP.xor n one
   let same ← SP.eq (b.getD 0 z) n1
@@ -425,15 +436,15 @@ def climbProg (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SP Nat := do
   let nsOk ← SP.not sOk
   let badS1 ← SP.and single nsOk
   let sa ← idx3 pSib sp
-  let s ← readCells single sa 3
+  let s ← readCells single sa (dCells st.dw)
   let odd ← SP.bit0 n
-  let ad := (a.drop 1).take 6
-  let bd := (b.drop 1).take 6
-  let sd := s.take 6
-  let l ← (List.range 6).mapM fun i => do
+  let ad := (a.drop 1).take st.dw
+  let bd := (b.drop 1).take st.dw
+  let sd := s.take st.dw
+  let l ← (List.range st.dw).mapM fun i => do
     let x ← SP.mux odd (sd.getD i z) (ad.getD i z)
     SP.mux merge (ad.getD i z) x
-  let r ← (List.range 6).mapM fun i => do
+  let r ← (List.range st.dw).mapM fun i => do
     let x ← SP.mux odd (ad.getD i z) (sd.getD i z)
     SP.mux merge (bd.getD i z) x
   let on ← SP.shr n 1
@@ -443,17 +454,17 @@ def climbProg (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SP Nat := do
   let curLvl ← SP.mux upLvl lvl1 lvl
   let curHalf ← SP.mux upLvl half2 half
   let idx ← SP.sub on curHalf
-  let out ← nodeHash48 treeC curLvl idx l r
+  let out ← nodeHash st.dw treeC curLvl idx l r
   let t4 ← SP.shl tp 2
   let ta ← SP.add pQ t4
-  let t ← readCells one ta 4
-  let badT ← neqWords (t.take 7) (on :: out)
+  let t ← readCells one ta (qCells st.dw)
+  let badT ← neqWords (t.take (st.dw + 1)) (on :: out)
   let fin ← SP.eq on one
   let more ← SP.not fin
   let hpn ← SP.sub hp1 merge
   let spn ← SP.sub sp single
   let tp1 ← SP.addK tp 1#64
-  let root ← streamDigest fin st.rootPos
+  let root ← streamDigest st.dw fin st.rootPos
   let badR ← neqWords root out
   let badN ← neqWords [spn] [nsib]
   let badF0 ← SP.or badR (if ck.sib then badN else z)
@@ -491,13 +502,13 @@ def canopySrc (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SemSrc :=
   let idx ← SP.sub node curHalf
   let lNode ← SP.shl node 1
   let rNode ← SP.addK lNode 1#64
-  let exp ← readCells one (← idx3 pCan node) 3
-  let l ← readCells one (← idx3 pCan lNode) 3
-  let r ← readCells one (← idx3 pCan rNode) 3
-  let out ← nodeHash48 treeC curLvl idx l r
+  let exp ← readCells one (← idx3 pCan node) (dCells st.dw)
+  let l ← readCells one (← idx3 pCan lNode) (dCells st.dw)
+  let r ← readCells one (← idx3 pCan rNode) (dCells st.dw)
+  let out ← nodeHash st.dw treeC curLvl idx l r
   let badN ← neqWords exp out
   let isRoot ← SP.eq node one
-  let root ← streamDigest isRoot st.rootPos
+  let root ← streamDigest st.dw isRoot st.rootPos
   let badR0 ← neqWords root out
   let badR ← SP.and badR0 isRoot
   let bad ← SP.or badN badR
@@ -508,11 +519,11 @@ def canopySrc (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SemSrc :=
   SP.mux more rr one
 
 /-- Canopy path climber (stage `tree`, `pathLen = h - c > 0`, `nq * pathLen` fixed lanes):
-`step = arg0` (`0 .. pathLen - 1`), `j = arg1`, carried `[curIdx, cur[0..5], sibCell, pCan]`.
-Climbs one sibling per lane via `nodeHash48 tree (step + 1) (curIdx >> 1)` and on the final step
+`step = arg0` (`0 .. pathLen - 1`), `j = arg1`, carried `[curIdx, cur[0..dw], sibCell, pCan]`.
+Climbs one sibling per lane via `nodeHash dw tree (step + 1) (curIdx >> 1)` and on the final step
 checks equality with `heap[2^c + (curIdx >> 1)]`. -/
 def canopyPathSrc (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SemSrc :=
-    SP.regionC rid s!"binpcs_cpath{tree}" 1 9 do
+    SP.regionC rid s!"binpcs_cpath{tree}" 1 (st.dw + 3) do
   let one ← SP.const 1#64
   let selfId ← SP.const (BitVec.ofNat 64 rid)
   let treeC ← SP.const (BitVec.ofNat 64 tree)
@@ -520,23 +531,23 @@ def canopyPathSrc (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SemSrc :=
   let step ← SP.arg0
   let j ← SP.arg1
   let curIdx ← SP.carryIn 0
-  let cur ← (List.range 6).mapM fun i => SP.carryIn (1 + i)
-  let sibCell ← SP.carryIn 7
-  let pCan ← SP.carryIn 8
-  let sib ← readCells one sibCell 3
+  let cur ← (List.range st.dw).mapM fun i => SP.carryIn (1 + i)
+  let sibCell ← SP.carryIn (st.dw + 1)
+  let pCan ← SP.carryIn (st.dw + 2)
+  let sib ← readCells one sibCell (dCells st.dw)
   let odd ← SP.bit0 curIdx
-  let l ← (List.range 6).mapM fun i => SP.mux odd (sib.getD i z) (cur.getD i z)
-  let r ← (List.range 6).mapM fun i => SP.mux odd (cur.getD i z) (sib.getD i z)
+  let l ← (List.range st.dw).mapM fun i => SP.mux odd (sib.getD i z) (cur.getD i z)
+  let r ← (List.range st.dw).mapM fun i => SP.mux odd (cur.getD i z) (sib.getD i z)
   let step1 ← SP.addK step 1#64
   let parentIdx ← SP.shr curIdx 1
-  let nxt ← nodeHash48 treeC step1 parentIdx l r
+  let nxt ← nodeHash st.dw treeC step1 parentIdx l r
   let pathLen := st.h - st.canopy
   let plC ← SP.const (BitVec.ofNat 64 pathLen)
   let more ← SP.ltu step1 plC
   let fin ← SP.not more
   let canSlot ← SP.addK parentIdx (BitVec.ofNat 64 (2 ^ st.canopy))
   let canCell ← idx3 pCan canSlot
-  let exp ← readCells fin canCell 3
+  let exp ← readCells fin canCell (dCells st.dw)
   let bad0 ← neqWords exp nxt
   let bad ← SP.and bad0 fin
   SP.trapIf (if ck.climb then bad else z)
@@ -545,7 +556,7 @@ def canopyPathSrc (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SemSrc :=
   SP.mux more rr one
 
 /-- Stage `0`'s canopy leaf lane `j` of `nq` (fixed `nq` lanes): reads drawn query `q = ar.qW[j]`,
-base fiber of `2^k` words from `baseCell`, computes leaf digest `spongeWords48 (fib ++ [q]) 0x1A`,
+base fiber of `2^k` words from `baseCell`, computes leaf digest `spongeWords dw (fib ++ [q]) 0x1A`,
 verifies the path (via `pathId`, or directly against `heap[2^c + q]` when `pathLen = 0`), and
 checks the fiber's fold against `F[j]` (or `FC[q]` when `last`). -/
 def canopyLeaf0Src (rid : Nat) (pathId : Option Nat) (ar : TxArena) (tws : Subspaces) (st : QpStage)
@@ -562,7 +573,7 @@ def canopyLeaf0Src (rid : Nat) (pathId : Option Nat) (ar : TxArena) (tws : Subsp
   let pF ← SP.carryIn 3
   let q ← readWord one ar.qW j
   let fib ← readCells one baseCell (2 ^ (st.k - 1))
-  let d ← spongeWords48 (fib ++ [q]) 0x1A
+  let d ← spongeWords st.dw (fib ++ [q]) 0x1A
   let pathLen := st.h - st.canopy
   let badL ← match pathId with
     | some pid => do
@@ -572,7 +583,7 @@ def canopyLeaf0Src (rid : Nat) (pathId : Option Nat) (ar : TxArena) (tws : Subsp
     | none => do
       let canSlot ← SP.addK q (BitVec.ofNat 64 (2 ^ st.canopy))
       let canCell ← idx3 pCan canSlot
-      let exp ← readCells one canCell 3
+      let exp ← readCells one canCell (dCells st.dw)
       neqWords exp d
   let chs ← stageChals one st
   let syms ← fib.mapM fun w => SP.extFromWords [w, z, z, z, z]
@@ -629,7 +640,7 @@ def canopyLeafSrc (rid tree : Nat) (pathId : Option Nat) (ar : TxArena) (tws : S
         SP.mux isEq (prevFold.getD i z) e
     syms := syms ++ sym
   let addr ← leafAddrWord tree q
-  let d ← spongeWords48 (syms ++ [addr]) 0x1A
+  let d ← spongeWords st.dw (syms ++ [addr]) 0x1A
   let pathLen := st.h - st.canopy
   let badL ← match pathId with
     | some pid => do
@@ -639,7 +650,7 @@ def canopyLeafSrc (rid tree : Nat) (pathId : Option Nat) (ar : TxArena) (tws : S
     | none => do
       let canSlot ← SP.addK q (BitVec.ofNat 64 (2 ^ st.canopy))
       let canCell ← idx3 pCan canSlot
-      let exp ← readCells one canCell 3
+      let exp ← readCells one canCell (dCells st.dw)
       neqWords exp d
   let chs ← stageChals one st
   let fs ← (List.range w).mapM fun t => SP.extFromWords ((syms.drop (5 * t)).take 5)
@@ -1279,7 +1290,7 @@ def finProg (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
 def finSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
   SP.regionC rid "binpcs_sumcheck_end" 1 0 (finProg fd la ck)
 
-/-! ## 5. The statement (6-word root, no zero padding), entries, and `vpBook` -/
+/-! ## 5. The statement (`dw`-word root, no zero padding), entries, and `vpBook` -/
 
 def paramsDomain : UInt8 := 0x2D
 def stmtDomain : UInt8 := 0x2E
@@ -1300,7 +1311,7 @@ def paramsDigestWords (r : Row) (enc : OpeningEncoding) : List (BitVec 64) :=
     BitVec.ofNat 64 (Dsig.Spine.BinPcsVerify.leNat c)
 
 /-- The bytes the statement digest hashes: 32-byte `paramsDigest`, `pre` (empty for `.fresh`,
-200-byte aligned `DuplexState` for `.bound`), 48-byte `root` (six words, no zero padding), and
+200-byte aligned `DuplexState` for `.bound`), the `8 dw`-byte `root` (no zero padding), and
 each claim's `(z, v)` bytes. -/
 def stmtBytes (paramsDig pre root : Bytes) (claims : List (List Dsig.Spine.BinPcsVerify.E × Dsig.Spine.BinPcsVerify.E)) :
     Bytes :=
@@ -1314,12 +1325,12 @@ def stmtDigest (r : Row) (enc : OpeningEncoding) (pre root : Bytes)
   Dsig.Emit.turboShake256List (stmtBytes (paramsDigest r enc) pre root claims) stmtDomain 32
 
 /-- The statement digest's four words, computed from compile-time `pws = paramsDigestWords r enc`,
-`sp` (empty for `.fresh`, 25 words for `.bound`), the 6-word root at `rootPos`, and the claims at
+`sp` (empty for `.fresh`, 25 words for `.bound`), the `dw`-word root at `rootPos`, and the claims at
 `fd.points`/`fd.values`. -/
-def stmtWords (pws : List (BitVec 64)) (fd : FdShape) (rootPos : Nat) (sp : List Nat) : SP (List Nat) := do
+def stmtWords (pws : List (BitVec 64)) (fd : FdShape) (dw rootPos : Nat) (sp : List Nat) : SP (List Nat) := do
   let one ← SP.const 1#64
   let pConsts ← pws.mapM SP.const
-  let root ← streamDigest one rootPos
+  let root ← streamDigest dw one rootPos
   let mut m := pConsts ++ sp ++ root
   for i in List.range fd.K do
     let pw ← arenaWordsAt one (fd.points.getD i 0) (5 * fd.bitVars)
@@ -1358,7 +1369,7 @@ def qpEntryMerged (pws : List (BitVec 64)) (ar : TxArena) (sts : List QpStage) (
   let hdr := qpHdr ar
   let dc ← SP.const (BitVec.ofNat 64 (stmtCell ar sts.length))
   let dw ← readCells one dc 2
-  let sw ← stmtWords pws fd ((sts.headD default).rootPos) sp
+  let sw ← stmtWords pws fd (sts.headD default).dw (sts.headD default).rootPos sp
   let badD ← neqWords dw sw
   let nc ← SP.const (BitVec.ofNat 64 (hdr + 4 * sts.length))
   let (_, pFC) ← SP.consRead one nc
@@ -1436,7 +1447,7 @@ def qpEntryCanopy (pws : List (BitVec 64)) (ar : TxArena) (sts : List QpStage) (
   let hdr := qpHdr ar
   let dc ← SP.const (BitVec.ofNat 64 (stmtCell ar sts.length))
   let dw ← readCells one dc 2
-  let sw ← stmtWords pws fd ((sts.headD default).rootPos) sp
+  let sw ← stmtWords pws fd (sts.headD default).dw (sts.headD default).rootPos sp
   let badD ← neqWords dw sw
   let nc ← SP.const (BitVec.ofNat 64 (hdr + 4 * sts.length))
   let (_, pFC) ← SP.consRead one nc
@@ -1474,8 +1485,8 @@ def qpEntryCanopy (pws : List (BitVec 64)) (ar : TxArena) (sts : List QpStage) (
     | none =>
       -- `c = 0`: the single canopy digest sits at heap slot 1 (`pCan + 3`) and must equal `root`
       let can1 ← addC pCan 3
-      let d ← readCells qOn can1 3
-      let root ← streamDigest qOn st.rootPos
+      let d ← readCells qOn can1 (dCells st.dw)
+      let root ← streamDigest st.dw qOn st.rootPos
       let b0 ← neqWords d root
       let b0q ← SP.and b0 qOn
       if ck.canopy then badCan0 := badCan0 ++ [b0q]
@@ -1546,6 +1557,10 @@ def vpBook (name : String) (r : Row) (p : TxPlan) (ck : QpChecks := {}) (o : Nat
 
 abbrev Item := Nat × Bytes
 
+section SuiteModel
+
+variable (ms : MerkleSuite)
+
 /-- One addressed climb lane: updates `(lvl, half)` when `p = n / 2 < half`, then merges with
 partner or climbs with the next sibling at `(tree, curLvl, p - curHalf)`. -/
 def qstep (tree lvl half : Nat) : List Item → List Bytes → Option (List Item × Item × List Bytes × Nat × Nat)
@@ -1553,17 +1568,17 @@ def qstep (tree lvl half : Nat) : List Item → List Bytes → Option (List Item
   | [(n, d)], sibs =>
     let p := n / 2
     let (curLvl, curHalf) := if p < half then (lvl + 1, half / 2) else (lvl, half)
-    (climbOne (.turboShake 48) tree curLvl curHalf n d sibs).map fun (x, s) => ([], x, s, curLvl, curHalf)
+    (climbOne ms tree curLvl curHalf n d sibs).map fun (x, s) => ([], x, s, curLvl, curHalf)
   | (n, d) :: (m, e) :: rest, sibs =>
     let p := n / 2
     let (curLvl, curHalf) := if p < half then (lvl + 1, half / 2) else (lvl, half)
-    if m == n ^^^ 1 then some (rest, (p, hashNode (.turboShake 48) tree curLvl (p - curHalf) d e), sibs, curLvl, curHalf)
-    else (climbOne (.turboShake 48) tree curLvl curHalf n d sibs).map fun (x, s) => ((m, e) :: rest, x, s, curLvl, curHalf)
+    if m == n ^^^ 1 then some (rest, (p, hashNode ms tree curLvl (p - curHalf) d e), sibs, curLvl, curHalf)
+    else (climbOne ms tree curLvl curHalf n d sibs).map fun (x, s) => ((m, e) :: rest, x, s, curLvl, curHalf)
 
 /-- The addressed climb chain: lanes until a node of index `1`, carrying `(lvl, half)`. -/
 def qrun (tree : Nat) : Nat → Nat → Nat → List Item → List Bytes → Option (Bytes × List Bytes)
   | 0, _, _, _, _ => none
-  | f + 1, lvl, half, q, sibs => match qstep tree lvl half q sibs with
+  | f + 1, lvl, half, q, sibs => match qstep ms tree lvl half q sibs with
     | none => none
     | some (rest, x, s, curLvl, curHalf) =>
       if x.1 = 1 then some (x.2, s) else qrun tree f curLvl curHalf (rest ++ [x]) s
@@ -1602,7 +1617,7 @@ theorem lvlStep_ready {lvl j lvlIn halfIn : Nat} (p : Nat)
     omega
 
 theorem qrun_mono (tree : Nat) : ∀ (f g lvl half : Nat) (q : List Item) (s : List Bytes) (r : Bytes × List Bytes),
-    qrun tree f lvl half q s = some r → qrun tree (f + g) lvl half q s = some r
+    qrun ms tree f lvl half q s = some r → qrun ms tree (f + g) lvl half q s = some r
   | 0, _, _, _, _, _, _, h => by simp [qrun] at h
   | f + 1, g, lvl, half, q, s, r, h => by
     rw [show f + 1 + g = (f + g) + 1 by omega]
@@ -1615,7 +1630,7 @@ theorem qrun_mono (tree : Nat) : ∀ (f g lvl half : Nat) (q : List Item) (s : L
       · simp only [*, ↓reduceIte]; exact qrun_mono tree f g curLvl curHalf _ _ _ h
 
 theorem climbOne_fst {tree lvl half n : Nat} {d : Bytes} {sibs : List Bytes} {x : Item} {s : List Bytes}
-    (h : climbOne (.turboShake 48) tree lvl half n d sibs = some (x, s)) : x.1 = n / 2 := by
+    (h : climbOne ms tree lvl half n d sibs = some (x, s)) : x.1 = n / 2 := by
   cases sibs with
   | nil => simp [climbOne] at h
   | cons t ts =>
@@ -1625,15 +1640,15 @@ theorem climbOne_fst {tree lvl half n : Nat} {d : Bytes} {sibs : List Bytes} {x 
 /-- **A level's addressed climb lanes equal `climb tree lvl (2^j)`.** -/
 theorem qrun_climb (tree lvl j : Nat) (hj : 1 ≤ j) : ∀ (L R : List Item) (sibs : List Bytes) (L' : List Item)
     (s : List Bytes) (f lvlIn halfIn : Nat), InLvl (j + 1) L → InLvl j R → L ≠ [] →
-    LvlReady lvl j lvlIn halfIn → climb (.turboShake 48) tree lvl (2 ^ j) L sibs = some (L', s) →
-    qrun tree (f + L'.length) lvlIn halfIn (L ++ R) sibs = qrun tree f lvl (2 ^ j) (R ++ L') s
+    LvlReady lvl j lvlIn halfIn → climb ms tree lvl (2 ^ j) L sibs = some (L', s) →
+    qrun ms tree (f + L'.length) lvlIn halfIn (L ++ R) sibs = qrun ms tree f lvl (2 ^ j) (R ++ L') s
   | [], _, _, _, _, _, _, _, _, _, hne, _, _ => absurd rfl hne
   | [(n, d)], R, sibs, L', s, f, lvlIn, halfIn, hL, hR, _, hr, h => by
     simp only [climb, Option.map_eq_some_iff] at h
     obtain ⟨⟨x, s1⟩, hc, he⟩ := h
     simp only [Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he
     have hn := hL (n, d) (by simp)
-    have hx := climbOne_fst hc
+    have hx := climbOne_fst ms hc
     have hp : 2 ^ (j + 1) = 2 * 2 ^ j := by rw [Nat.pow_succ]; omega
     have hp2 : 2 ^ (j + 1 + 1) = 2 * 2 ^ (j + 1) := by rw [Nat.pow_succ]; omega
     have h2 : 2 ≤ 2 ^ j := by
@@ -1664,13 +1679,13 @@ theorem qrun_climb (tree lvl j : Nat) (hj : 1 ≤ j) : ∀ (L R : List Item) (si
     · simp only [hm, ↓reduceIte, Option.map_eq_some_iff] at h
       obtain ⟨⟨l, s1⟩, hc, he⟩ := h
       simp only [Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he
-      have hR' : InLvl j (R ++ [(n / 2, hashNode (.turboShake 48) tree lvl (n / 2 - 2 ^ j) d e)]) := by
+      have hR' : InLvl j (R ++ [(n / 2, hashNode ms tree lvl (n / 2 - 2 ^ j) d e)]) := by
         intro x hx; simp only [List.mem_append, List.mem_singleton] at hx
         rcases hx with hx | rfl
         · exact hR x hx
         · simp only; omega
       have hx1 : n / 2 ≠ 1 := by omega
-      rw [show f + ((n / 2, hashNode (.turboShake 48) tree lvl (n / 2 - 2 ^ j) d e) :: l).length = (f + l.length) + 1 by simp; omega]
+      rw [show f + ((n / 2, hashNode ms tree lvl (n / 2 - 2 ^ j) d e) :: l).length = (f + l.length) + 1 by simp; omega]
       simp only [List.cons_append, qrun, qstep, hstep, hm, ↓reduceIte, hx1]
       cases rest with
       | nil =>
@@ -1678,11 +1693,11 @@ theorem qrun_climb (tree lvl j : Nat) (hj : 1 ≤ j) : ∀ (L R : List Item) (si
         obtain ⟨rfl, rfl⟩ := hc
         simp
       | cons a rest' =>
-        have ih := qrun_climb tree lvl j hj (a :: rest') (R ++ [(n / 2, hashNode (.turboShake 48) tree lvl (n / 2 - 2 ^ j) d e)])
+        have ih := qrun_climb tree lvl j hj (a :: rest') (R ++ [(n / 2, hashNode ms tree lvl (n / 2 - 2 ^ j) d e)])
           sibs l s1 f lvl (2 ^ j) hLr hR' (by simp) (Or.inl ⟨rfl, rfl⟩) hc
         rw [List.append_assoc, ih]; simp
     · simp only [hm, Bool.false_eq_true, ↓reduceIte] at h
-      cases hc1 : climbOne (.turboShake 48) tree lvl (2 ^ j) n d sibs with
+      cases hc1 : climbOne ms tree lvl (2 ^ j) n d sibs with
       | none => simp [hc1] at h
       | some p =>
         obtain ⟨x, s1⟩ := p
@@ -1690,7 +1705,7 @@ theorem qrun_climb (tree lvl j : Nat) (hj : 1 ≤ j) : ∀ (L R : List Item) (si
         simp only [Option.map_eq_some_iff] at h
         obtain ⟨⟨l, s2⟩, hc, he⟩ := h
         simp only [Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he
-        have hx := climbOne_fst hc1
+        have hx := climbOne_fst ms hc1
         have hR' : InLvl j (R ++ [x]) := by
           intro y hy; simp only [List.mem_append, List.mem_singleton] at hy
           rcases hy with hy | rfl
@@ -1709,7 +1724,7 @@ theorem qrun_climb (tree lvl j : Nat) (hj : 1 ≤ j) : ∀ (L R : List Item) (si
 /-- A level `climb` refuses (missing sibling) is refused by `qrun`. -/
 theorem qrun_climb_none (tree lvl j : Nat) (hj : 1 ≤ j) : ∀ (L R : List Item) (sibs : List Bytes)
     (f lvlIn halfIn : Nat), InLvl (j + 1) L → InLvl j R → LvlReady lvl j lvlIn halfIn →
-    climb (.turboShake 48) tree lvl (2 ^ j) L sibs = none → qrun tree f lvlIn halfIn (L ++ R) sibs = none
+    climb ms tree lvl (2 ^ j) L sibs = none → qrun ms tree f lvlIn halfIn (L ++ R) sibs = none
   | [], _, _, _, _, _, _, _, _, h => by simp [climb] at h
   | [(n, d)], R, sibs, f, lvlIn, halfIn, hL, hR, hr, h => by
     simp only [climb, Option.map_eq_none_iff] at h
@@ -1747,7 +1762,7 @@ theorem qrun_climb_none (tree lvl j : Nat) (hj : 1 ≤ j) : ∀ (L R : List Item
     simp only [climb] at h
     by_cases hm : (m == n ^^^ 1) = true
     · simp only [hm, ↓reduceIte, Option.map_eq_none_iff] at h
-      have hR' : InLvl j (R ++ [(n / 2, hashNode (.turboShake 48) tree lvl (n / 2 - 2 ^ j) d e)]) := by
+      have hR' : InLvl j (R ++ [(n / 2, hashNode ms tree lvl (n / 2 - 2 ^ j) d e)]) := by
         intro x hx; simp only [List.mem_append, List.mem_singleton] at hx
         rcases hx with hx | rfl
         · exact hR x hx
@@ -1758,13 +1773,13 @@ theorem qrun_climb_none (tree lvl j : Nat) (hj : 1 ≤ j) : ∀ (L R : List Item
       exact qrun_climb_none tree lvl j hj rest _ sibs f lvl (2 ^ j) hLr hR' (Or.inl ⟨rfl, rfl⟩) h
     · have hm' : (m == n ^^^ 1) = false := by simpa using hm
       simp only [hm', Bool.false_eq_true, ↓reduceIte] at h
-      cases hc1 : climbOne (.turboShake 48) tree lvl (2 ^ j) n d sibs with
+      cases hc1 : climbOne ms tree lvl (2 ^ j) n d sibs with
       | none => simp [List.cons_append, qrun, qstep, hstep, hm', hc1]
       | some p =>
         obtain ⟨x, s1⟩ := p
         rw [hc1] at h
         simp only [Option.map_eq_none_iff] at h
-        have hx := climbOne_fst hc1
+        have hx := climbOne_fst ms hc1
         have hR' : InLvl j (R ++ [x]) := by
           intro y hy; simp only [List.mem_append, List.mem_singleton] at hy
           rcases hy with hy | rfl
@@ -1784,7 +1799,7 @@ theorem increasing_cons (a : Nat) (l : List Nat) :
   | cons b l => simp [increasing]
 
 theorem climb_shape (tree lvl j : Nat) (hj : 1 ≤ j) : ∀ (L : List Item) (sibs : List Bytes) (L' : List Item)
-    (s : List Bytes), InLvl (j + 1) L → increasing (L.map (·.1)) = true → climb (.turboShake 48) tree lvl (2 ^ j) L sibs = some (L', s) →
+    (s : List Bytes), InLvl (j + 1) L → increasing (L.map (·.1)) = true → climb ms tree lvl (2 ^ j) L sibs = some (L', s) →
     InLvl j L' ∧ increasing (L'.map (·.1)) = true ∧ L'.head?.map (·.1) = L.head?.map (·.1 / 2)
   | [], sibs, L', s, _, _, h => by
     simp only [climb, Option.some.injEq, Prod.mk.injEq] at h
@@ -1794,7 +1809,7 @@ theorem climb_shape (tree lvl j : Nat) (hj : 1 ≤ j) : ∀ (L : List Item) (sib
     obtain ⟨⟨x, s1⟩, hc, he⟩ := h
     simp only [Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he
     have hn := hL (n, d) (by simp)
-    have hx := climbOne_fst hc
+    have hx := climbOne_fst ms hc
     have hp : 2 ^ (j + 1) = 2 * 2 ^ j := by rw [Nat.pow_succ]; omega
     have hp2 : 2 ^ (j + 1 + 1) = 2 * 2 ^ (j + 1) := by rw [Nat.pow_succ]; omega
     refine ⟨fun y hy => ?_, by simp [increasing], by simp [hx]⟩
@@ -1834,7 +1849,7 @@ theorem climb_shape (tree lvl j : Nat) (hj : 1 ≤ j) : ∀ (L : List Item) (sib
           have := hmr p.1 (by simp)
           omega
     · simp only [hm, Bool.false_eq_true, ↓reduceIte] at h
-      cases hc1 : climbOne (.turboShake 48) tree lvl (2 ^ j) n d sibs with
+      cases hc1 : climbOne ms tree lvl (2 ^ j) n d sibs with
       | none => simp [hc1] at h
       | some p =>
         obtain ⟨x, s1⟩ := p
@@ -1842,7 +1857,7 @@ theorem climb_shape (tree lvl j : Nat) (hj : 1 ≤ j) : ∀ (L : List Item) (sib
         simp only [Option.map_eq_some_iff] at h
         obtain ⟨⟨l, s2⟩, hc, he⟩ := h
         simp only [Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he
-        have hx := climbOne_fst hc1
+        have hx := climbOne_fst ms hc1
         obtain ⟨ih1, ih2, ih3⟩ := climb_shape tree lvl j hj ((m, e) :: rest) s1 l s2 hLt
           (by simp only [List.map_cons]; exact hinc2) hc
         have hne : m ≠ 2 * (n / 2) + (1 - n % 2) := by rw [← xor_one]; simpa using hm
@@ -1860,8 +1875,8 @@ theorem climb_shape (tree lvl j : Nat) (hj : 1 ≤ j) : ∀ (L : List Item) (sib
 theorem qrun_iff_climbAll (tree : Nat) : ∀ (j : Nat), 1 ≤ j → ∀ (lvl lvlIn halfIn : Nat)
     (L : List Item) (sibs : List Bytes) (root : Bytes),
     InLvl j L → L ≠ [] → increasing (L.map (·.1)) = true → LvlReady lvl (j - 1) lvlIn halfIn →
-    ((∃ f, qrun tree f lvlIn halfIn L sibs = some (root, [])) ↔
-      ∃ L', climbAll (.turboShake 48) tree j lvl L sibs = some (L', []) ∧ (L'.headD (0, [])).2 = root)
+    ((∃ f, qrun ms tree f lvlIn halfIn L sibs = some (root, [])) ↔
+      ∃ L', climbAll ms tree j lvl L sibs = some (L', []) ∧ (L'.headD (0, [])).2 = root)
   | 0, hj, _, _, _, _, _, _, _, _, _, _ => absurd hj (by decide)
   | 1, _, lvl, lvlIn, halfIn, L, sibs, root, hL, hne, hinc, hr => by
     obtain ⟨a, rest, rfl⟩ : ∃ a rest, L = a :: rest := by
@@ -1877,7 +1892,7 @@ theorem qrun_iff_climbAll (tree : Nat) : ∀ (j : Nat), 1 ≤ j → ∀ (lvl lvl
     cases rest with
     | nil =>
       simp only [climbAll, climb, Nat.pow_zero]
-      cases hc : climbOne (.turboShake 48) tree lvl 1 n d sibs with
+      cases hc : climbOne ms tree lvl 1 n d sibs with
       | none =>
         simp only [Option.map_none]
         constructor
@@ -1888,7 +1903,7 @@ theorem qrun_iff_climbAll (tree : Nat) : ∀ (j : Nat), 1 ≤ j → ∀ (lvl lvl
         · rintro ⟨L', hL', _⟩; simp at hL'
       | some p =>
         obtain ⟨x, s⟩ := p
-        have hx := climbOne_fst hc
+        have hx := climbOne_fst ms hc
         simp only [Option.map_some]
         constructor
         · rintro ⟨f, hf⟩
@@ -1932,44 +1947,44 @@ theorem qrun_iff_climbAll (tree : Nat) : ∀ (j : Nat), 1 ≤ j → ∀ (lvl lvl
           simp only [qrun, qstep, show (2 : Nat) / 2 = 1 from rfl, hstep, hx, ↓reduceIte,
             Option.some.injEq, Prod.mk.injEq] at hf
           obtain ⟨rfl, rfl⟩ := hf
-          exact ⟨[(1, hashNode (.turboShake 48) tree lvl (1 - 1) d e)], by simp [climbAll, climb], rfl⟩
+          exact ⟨[(1, hashNode ms tree lvl (1 - 1) d e)], by simp [climbAll, climb], rfl⟩
       · rintro ⟨L', hL', hr'⟩
         simp only [climbAll, climb, Nat.pow_zero, hx, ↓reduceIte, Option.map_some,
           Option.some.injEq, Prod.mk.injEq] at hL'
         obtain ⟨rfl, rfl⟩ := hL'
         exact ⟨1, by simp [qrun, qstep, show (2 : Nat) / 2 = 1 from rfl, hstep, ← hr']⟩
   | j + 2, _, lvl, lvlIn, halfIn, L, sibs, root, hL, hne, hinc, hr => by
-    have hca : climbAll (.turboShake 48) tree (j + 2) lvl L sibs =
-        match climb (.turboShake 48) tree lvl (2 ^ (j + 1)) L sibs with
-        | some (level, sibs) => climbAll (.turboShake 48) tree (j + 1) (lvl + 1) level sibs
+    have hca : climbAll ms tree (j + 2) lvl L sibs =
+        match climb ms tree lvl (2 ^ (j + 1)) L sibs with
+        | some (level, sibs) => climbAll ms tree (j + 1) (lvl + 1) level sibs
         | none => none := rfl
     rw [hca]
     have hr' : LvlReady lvl (j + 1) lvlIn halfIn := hr
-    cases hc : climb (.turboShake 48) tree lvl (2 ^ (j + 1)) L sibs with
+    cases hc : climb ms tree lvl (2 ^ (j + 1)) L sibs with
     | none =>
       simp only
       constructor
       · rintro ⟨f, hf⟩
-        have := qrun_climb_none tree lvl (j + 1) (by omega) L [] sibs f lvlIn halfIn hL (by simp [InLvl]) hr' hc
+        have := qrun_climb_none ms tree lvl (j + 1) (by omega) L [] sibs f lvlIn halfIn hL (by simp [InLvl]) hr' hc
         simp at this; rw [this] at hf; exact absurd hf (by simp)
       · rintro ⟨_, h, _⟩; exact absurd h (by simp)
     | some p =>
       obtain ⟨L', s⟩ := p
       simp only
-      obtain ⟨h1, h2, h3⟩ := climb_shape tree lvl (j + 1) (by omega) L sibs L' s hL hinc hc
+      obtain ⟨h1, h2, h3⟩ := climb_shape ms tree lvl (j + 1) (by omega) L sibs L' s hL hinc hc
       have hne' : L' ≠ [] := by
         intro h0; rw [h0] at h3
         cases L with
         | nil => exact hne rfl
         | cons a l => simp at h3
-      have hrun := fun f => qrun_climb tree lvl (j + 1) (by omega) L [] sibs L' s f lvlIn halfIn hL
+      have hrun := fun f => qrun_climb ms tree lvl (j + 1) (by omega) L [] sibs L' s f lvlIn halfIn hL
         (by simp [InLvl]) hne hr' hc
       simp only [List.append_nil, List.nil_append] at hrun
       have hrNext : LvlReady (lvl + 1) j lvl (2 ^ (j + 1)) := Or.inr ⟨rfl, rfl⟩
       rw [← qrun_iff_climbAll tree (j + 1) (by omega) (lvl + 1) lvl (2 ^ (j + 1)) L' s root h1 hne' h2 hrNext]
       constructor
       · rintro ⟨f, hf⟩
-        exact ⟨f, by rw [← hrun]; exact qrun_mono tree f _ _ _ _ _ _ hf⟩
+        exact ⟨f, by rw [← hrun]; exact qrun_mono ms tree f _ _ _ _ _ _ hf⟩
       · rintro ⟨f, hf⟩
         exact ⟨f + L'.length, by rw [hrun]; exact hf⟩
 
@@ -1985,8 +2000,8 @@ theorem increasing_map_add (c : Nat) : ∀ (l : List Nat), increasing l = true �
 theorem qrun_iff_rootFromOpening (tree h : Nat) (h0 : 0 < h) (h64 : h < 64) (leaves : List Item)
     (sibs : List Bytes) (root : Bytes) (hne : leaves ≠ []) (hinc : increasing (leaves.map (·.1)) = true)
     (hlt : ∀ x ∈ leaves, x.1 < 2 ^ h) :
-    (∃ f, qrun tree f 1 (2 ^ (h - 1)) (leaves.map fun (i, d) => (2 ^ h + i, d)) sibs = some (root, [])) ↔
-      rootFromOpening (.turboShake 48) tree h leaves sibs = some root := by
+    (∃ f, qrun ms tree f 1 (2 ^ (h - 1)) (leaves.map fun (i, d) => (2 ^ h + i, d)) sibs = some (root, [])) ↔
+      rootFromOpening ms tree h leaves sibs = some root := by
   have hlast : ((leaves.getLast?.map (·.1)).getD 0) >>> h = 0 := by
     rw [Nat.shiftRight_eq_div_pow]
     cases hl : leaves.getLast? with
@@ -2006,7 +2021,7 @@ theorem qrun_iff_rootFromOpening (tree h : Nat) (h0 : 0 < h) (h64 : h < 64) (lea
     have : (leaves.map fun (i, d) => (2 ^ h + i, d)).map (·.1) = (leaves.map (·.1)).map (2 ^ h + ·) := by
       simp only [List.map_map]; rfl
     rw [this]; exact increasing_map_add _ _ hinc
-  rw [qrun_iff_climbAll tree h h0 1 1 (2 ^ (h - 1)) _ sibs root hL hne' hinc' (Or.inl ⟨rfl, rfl⟩)]
+  rw [qrun_iff_climbAll ms tree h h0 1 1 (2 ^ (h - 1)) _ sibs root hL hne' hinc' (Or.inl ⟨rfl, rfl⟩)]
   have hemp : leaves.isEmpty = false := by simpa using hne
   simp only [rootFromOpening, hemp, hinc, Bool.not_true, Bool.or_false, Bool.false_eq_true, ↓reduceIte,
     show h ≠ 0 by omega, show ¬ 64 ≤ h by omega, hlast, ne_eq, not_true_eq_false, or_self]
@@ -2018,15 +2033,15 @@ theorem qrun_iff_rootFromOpening (tree h : Nat) (h0 : 0 < h) (h64 : h < 64) (lea
     · exact absurd hc (by simp)
 
 theorem qrun_satisfiable (tree : Nat) (d s : Bytes) :
-    qrun tree 1 1 (2 ^ 0) ([(0, d)].map fun (i, d) => (2 ^ 1 + i, d)) [s] = some (hashNode (.turboShake 48) tree 1 0 d s, []) ∧
-      rootFromOpening (.turboShake 48) tree 1 [(0, d)] [s] = some (hashNode (.turboShake 48) tree 1 0 d s) := by
+    qrun ms tree 1 1 (2 ^ 0) ([(0, d)].map fun (i, d) => (2 ^ 1 + i, d)) [s] = some (hashNode ms tree 1 0 d s, []) ∧
+      rootFromOpening ms tree 1 [(0, d)] [s] = some (hashNode ms tree 1 0 d s) := by
   constructor
   · simp [qrun, qstep, climbOne]
   · simp [rootFromOpening, increasing, climbAll, climb, climbOne]
 
 theorem tooth_qrun_needs_increasing (tree : Nat) (d e s : Bytes) :
-    qrun tree 1 1 (2 ^ 0) ([(0, d), (0, e)].map fun (i, d) => (2 ^ 1 + i, d)) [s] = some (hashNode (.turboShake 48) tree 1 0 d s, []) ∧
-      rootFromOpening (.turboShake 48) tree 1 [(0, d), (0, e)] [s] = none := by
+    qrun ms tree 1 1 (2 ^ 0) ([(0, d), (0, e)].map fun (i, d) => (2 ^ 1 + i, d)) [s] = some (hashNode ms tree 1 0 d s, []) ∧
+      rootFromOpening ms tree 1 [(0, d), (0, e)] [s] = none := by
   constructor
   · simp [qrun, qstep, climbOne]
   · simp [rootFromOpening, increasing]
@@ -2038,7 +2053,7 @@ theorem tooth_qrun_needs_increasing (tree : Nat) (d e s : Bytes) :
 def CanopyHeapOk (tree h c : Nat) (canopy : List Bytes) (root : Bytes) (heap : Nat → Bytes) : Prop :=
   (∀ i < 2 ^ c, heap (2 ^ c + i) = canopy.getD i []) ∧
   (∀ d < c, ∀ idx < 2 ^ d,
-    heap (2 ^ d + idx) = hashNode (.turboShake 48) tree (h - d) idx (heap (2 * (2 ^ d + idx))) (heap (2 * (2 ^ d + idx) + 1))) ∧
+    heap (2 ^ d + idx) = hashNode ms tree (h - d) idx (heap (2 * (2 ^ d + idx))) (heap (2 * (2 ^ d + idx) + 1))) ∧
   heap 1 = root
 
 theorem canopy_slice_split {α : Type} (l : List α) (idx k : Nat) :
@@ -2069,10 +2084,10 @@ theorem heap_eq_canopyRootAt (tree h c : Nat) (hc : c ≤ h) (canopy : List Byte
     (hlen : canopy.length = 2 ^ c) (heap : Nat → Bytes)
     (hLeaf : ∀ i < 2 ^ c, heap (2 ^ c + i) = canopy.getD i [])
     (hNode : ∀ d < c, ∀ idx < 2 ^ d,
-      heap (2 ^ d + idx) = hashNode (.turboShake 48) tree (h - d) idx (heap (2 * (2 ^ d + idx))) (heap (2 * (2 ^ d + idx) + 1))) :
+      heap (2 ^ d + idx) = hashNode ms tree (h - d) idx (heap (2 * (2 ^ d + idx))) (heap (2 * (2 ^ d + idx) + 1))) :
     ∀ k ≤ c, ∀ idx < 2 ^ (c - k),
       heap (2 ^ (c - k) + idx) =
-        canopyRootAt (.turboShake 48) tree (h - c) idx k ((canopy.drop (idx * 2 ^ k)).take (2 ^ k)) := by
+        canopyRootAt ms tree (h - c) idx k ((canopy.drop (idx * 2 ^ k)).take (2 ^ k)) := by
   intro k
   induction k with
   | zero =>
@@ -2122,18 +2137,18 @@ theorem heap_eq_canopyRootAt (tree h c : Nat) (hc : c ≤ h) (canopy : List Byte
 /-- **The canopy heap + path climber accepts exactly `Dsig.Spine.BinPcsPaths.rootFromPaths`.** -/
 theorem canopy_iff_rootFromPaths (tree h c : Nat) (hc : c ≤ h) (canopy : List Bytes)
     (hlen : canopy.length = 2 ^ c) (queries : List (Nat × Bytes × List Bytes)) (root : Bytes) :
-    (∃ heap, CanopyHeapOk tree h c canopy root heap ∧
+    (∃ heap, CanopyHeapOk ms tree h c canopy root heap ∧
       queries.all (fun q => q.1 < 2 ^ h && q.2.2.length == h - c &&
-        heap (2 ^ c + (q.1 >>> (h - c))) == climbPath (.turboShake 48) tree 0 q.1 q.2.1 q.2.2) = true) ↔
-      rootFromPaths (.turboShake 48) tree h c canopy queries = some root := by
+        heap (2 ^ c + (q.1 >>> (h - c))) == climbPath ms tree 0 q.1 q.2.1 q.2.2) = true) ↔
+      rootFromPaths ms tree h c canopy queries = some root := by
   constructor
   · rintro ⟨heap, ⟨hLeaf, hNode, hRoot⟩, hQ⟩
-    have hTop := heap_eq_canopyRootAt tree h c hc canopy hlen heap hLeaf hNode c (Nat.le_refl c) 0 (by simp)
+    have hTop := heap_eq_canopyRootAt ms tree h c hc canopy hlen heap hLeaf hNode c (Nat.le_refl c) 0 (by simp)
     simp only [Nat.sub_self, Nat.pow_zero, Nat.add_zero, Nat.zero_mul, List.drop_zero] at hTop
     rw [← hlen, List.take_length] at hTop
-    have hCanRoot : canopyRoot (.turboShake 48) tree (h - c) c canopy = root := by
+    have hCanRoot : canopyRoot ms tree (h - c) c canopy = root := by
       unfold canopyRoot; rw [← hTop, hRoot]
-    have hAll : queries.all (queryOk (.turboShake 48) tree h c canopy) = true := by
+    have hAll : queries.all (queryOk ms tree h c canopy) = true := by
       rw [List.all_eq_true] at hQ ⊢
       intro q hq
       have hq' := hQ q hq
@@ -2160,7 +2175,7 @@ theorem canopy_iff_rootFromPaths (tree h c : Nat) (hc : c ≤ h) (canopy : List 
         else if node < 2 ^ c then
           let d := Nat.log2 node
           let idx := node - 2 ^ d
-          canopyRootAt (.turboShake 48) tree (h - c) idx (c - d) ((canopy.drop (idx * 2 ^ (c - d))).take (2 ^ (c - d)))
+          canopyRootAt ms tree (h - c) idx (c - d) ((canopy.drop (idx * 2 ^ (c - d))).take (2 ^ (c - d)))
         else canopy.getD (node - 2 ^ c) []
       have hLeaf : ∀ i < 2 ^ c, heap (2 ^ c + i) = canopy.getD i [] := by
         intro i hi
@@ -2177,7 +2192,7 @@ theorem canopy_iff_rootFromPaths (tree h c : Nat) (hc : c ≤ h) (canopy : List 
           omega
         omega
       have hNode : ∀ d < c, ∀ idx < 2 ^ d,
-          heap (2 ^ d + idx) = hashNode (.turboShake 48) tree (h - d) idx (heap (2 * (2 ^ d + idx))) (heap (2 * (2 ^ d + idx) + 1)) := by
+          heap (2 ^ d + idx) = hashNode ms tree (h - d) idx (heap (2 * (2 ^ d + idx))) (heap (2 * (2 ^ d + idx) + 1)) := by
         intro d hd idx hidx
         have hpow_lt : 2 ^ d + idx < 2 ^ c := by
           have : 2 ^ (d + 1) ≤ 2 ^ c := Nat.pow_le_pow_right (by decide) (by omega)
@@ -2193,7 +2208,7 @@ theorem canopy_iff_rootFromPaths (tree h c : Nat) (hc : c ≤ h) (canopy : List 
             _ = 2 ^ c := by rw [Nat.add_sub_of_le (by omega)]
         have hEvalChild : ∀ (b : Nat) (hb : b < 2),
             heap (2 * (2 ^ d + idx) + b) =
-              canopyRootAt (.turboShake 48) tree (h - c) (2 * idx + b) (c - (d + 1))
+              canopyRootAt ms tree (h - c) (2 * idx + b) (c - (d + 1))
                 ((canopy.drop ((2 * idx + b) * 2 ^ (c - (d + 1)))).take (2 ^ (c - (d + 1)))) := by
           intro b hb
           have hch : 2 * (2 ^ d + idx) + b = 2 ^ (d + 1) + (2 * idx + b) := by rw [Nat.pow_succ]; omega
@@ -2273,16 +2288,16 @@ theorem canopy_iff_rootFromPaths (tree h c : Nat) (hc : c ≤ h) (canopy : List 
 
 /-- Satisfiable: height 2, canopy depth 1, one leaf at index 0. -/
 theorem canopy_satisfiable (tree : Nat) (d s c1 : Bytes) :
-    let c0 := hashNode (.turboShake 48) tree 1 0 d s
-    let root := hashNode (.turboShake 48) tree 2 0 c0 c1
-    rootFromPaths (.turboShake 48) tree 2 1 [c0, c1] [(0, d, [s])] = some root := by
+    let c0 := hashNode ms tree 1 0 d s
+    let root := hashNode ms tree 2 0 c0 c1
+    rootFromPaths ms tree 2 1 [c0, c1] [(0, d, [s])] = some root := by
   simp [rootFromPaths, queryOk, climbPath, canopyRoot, canopyRootAt, pairUp]
 
 /-- Tooth: changing a sibling causes `rootFromPaths` to refuse when the digest differs. -/
 theorem tooth_canopy_refuses_bad_sibling (tree : Nat) (d s s' c1 : Bytes)
-    (hne : hashNode (.turboShake 48) tree 1 0 d s ≠ hashNode (.turboShake 48) tree 1 0 d s') :
-    let c0 := hashNode (.turboShake 48) tree 1 0 d s
-    rootFromPaths (.turboShake 48) tree 2 1 [c0, c1] [(0, d, [s'])] = none := by
+    (hne : hashNode ms tree 1 0 d s ≠ hashNode ms tree 1 0 d s') :
+    let c0 := hashNode ms tree 1 0 d s
+    rootFromPaths ms tree 2 1 [c0, c1] [(0, d, [s'])] = none := by
   simp [rootFromPaths, queryOk, climbPath, hne]
 
 #assert_std_axioms qrun_iff_rootFromOpening qrun_satisfiable tooth_qrun_needs_increasing
@@ -2294,26 +2309,26 @@ open Dsig.Spine.BinPcsVerify (verify claimsBad shapeBad colsOk sumcheckOk coins 
   Transcript totalFolds E) in
 theorem verify_ok_iff (r : Row) (root : Bytes) (claims : List (List E × E)) (pf : Proof)
     (t : Transcript) :
-    verify (.turboShake 48) r root claims pf t = .ok () ↔
+    verify ms r root claims pf t = .ok () ↔
       claimsBad r claims = false ∧ shapeBad r claims pf = false ∧ colsOk claims pf = true ∧
-      sumcheckOk r claims pf (coins (.turboShake 48) r root claims pf t) = true ∧
+      sumcheckOk r claims pf (coins ms r root claims pf t) = true ∧
       ¬(r.powBits = 0 ∧ pf.nonce ≠ 0) ∧
-      (coins (.turboShake 48) r root claims pf t).powWord % 2 ^ r.powBits = 0 ∧
+      (coins ms r root claims pf t).powWord % 2 ^ r.powBits = 0 ∧
       pf.canopies.isEmpty = true ∧
-      queryPhase (.turboShake 48) r root pf ((coins (.turboShake 48) r root claims pf t).rs.take (totalFolds r)) pf.final
-        (coins (.turboShake 48) r root claims pf t).qIdx = .ok () := by
+      queryPhase ms r root pf ((coins ms r root claims pf t).rs.take (totalFolds r)) pf.final
+        (coins ms r root claims pf t).qIdx = .ok () := by
   unfold verify
   dsimp only
   by_cases h1 : claimsBad r claims <;> simp only [h1] <;> try simp
   by_cases h2 : shapeBad r claims pf <;> simp only [h2] <;> try simp
   by_cases h3 : colsOk claims pf <;> simp only [h3] <;> try simp
-  by_cases h4 : sumcheckOk r claims pf (coins (.turboShake 48) r root claims pf t) <;> simp [h4]
+  by_cases h4 : sumcheckOk r claims pf (coins ms r root claims pf t) <;> simp [h4]
   by_cases h5 : r.powBits = 0 ∧ pf.nonce ≠ 0
   · simp [h5]
   · have h5' : r.powBits = 0 → pf.nonce = 0 := fun h =>
       Classical.byContradiction fun hn => h5 ⟨h, hn⟩
     simp only [h5, ↓reduceIte]
-    by_cases h6 : (coins (.turboShake 48) r root claims pf t).powWord % 2 ^ r.powBits = 0
+    by_cases h6 : (coins ms r root claims pf t).powWord % 2 ^ r.powBits = 0
     · simp only [h6, ↓reduceIte, true_and]
       by_cases h7 : pf.canopies = []
       · simp only [h7, ↓reduceIte, true_and]
@@ -2322,6 +2337,8 @@ theorem verify_ok_iff (r : Row) (root : Bytes) (claims : List (List E × E)) (pf
     · simp [h6]
 
 #assert_std_axioms verify_ok_iff
+
+end SuiteModel
 
 /-! ## 7b. In-Circuit Child Sumcheck & `CarriedMatrixClaim` RLC Folding Book (`recursiveClaimFoldBook`)
 
