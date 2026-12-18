@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.PathKey
-import Dreggference.Evm.SegChain
+import Dreggference.Evm.SegFrame
 import Dreggference.Evm.SymCallLink
 import Dreggference.Evm.TxAccess
 import Dreggference.Evm.SymLoads
@@ -30,7 +30,9 @@ the environment the frame's context, entry storage, the observations and return 
 gives the template's path tree. `keyStmt_sound`: a key some witness satisfies gives a sound
 statement. A frame may instead be supplied as its executed basic blocks, each an instance of its
 template keyed by the code and the block's start pc (`FrameKey.segs`, `Seg.segStmt`,
-`Seg.segStmt_sound`: the instances linked through their route maps compose to the frame's run).
+`Seg.segStmt_sound`: the instances linked through their route maps compose to the frame's run;
+their published words are held to `KeyRest` and their memory accesses to the frame's part of the
+block's read/write table, `KeyFrame.mtab`, `Seg.MemTable.Holds`).
 A call tree of accepted frames, of either form, is therefore sound (`keyTree_sound`), and the root
 frame of the transaction runs as the linked result of its frames' trees.
 
@@ -273,6 +275,9 @@ structure KeyFrame where
   mem : Nat → Nat → UInt8 := fun _ _ => 0
   msize : Nat → Nat := fun _ => 0
   words : BlockLog.Words := {}
+  /-- The frame's part of the block's read/write table of memory, where its instances' memory
+  accesses are records (`Seg.MemTable`). -/
+  mtab : Seg.MemTable := {}
 
 /-- The frame's circuits accept the published words: the path's key, or every instance's template
 key. -/
@@ -284,16 +289,16 @@ def KeyFrame.Accepted (k : KeyFrame) : Prop :=
 noncomputable def KeyFrame.stmt (k : KeyFrame) : Frame.Running → Option (Tree × Env) :=
   match k.key with
   | .path sh pubIo => keyStmt k.feats k.code sh pubIo k.obs k.rd
-  | .segs stages => Seg.segStmt k.feats k.code stages k.obs k.rd k.mem k.msize
+  | .segs stages => Seg.segStmt k.feats k.code stages k.obs k.rd k.mem k.msize k.mtab
 
 /-- **An accepted frame's statement is its frame's.** Who discharges `hk`: the verification of the
 frame's proof against its path key, or of every instance's proof against its template's key. -/
 theorem KeyFrame.stmt_sound {k : KeyFrame} (hk : k.Accepted) :
     ∀ cr t env, k.stmt cr = some (t, env) → (Res.of (Frame.run cr)).Agrees (t.run env (strip cr.state)) := by
-  obtain ⟨feats, code, key, obs, rd, mem, msize, words⟩ := k
+  obtain ⟨feats, code, key, obs, rd, mem, msize, words, mtab⟩ := k
   cases key with
   | path sh pubIo => exact keyStmt_sound hk obs rd
-  | segs stages => exact Seg.segStmt_sound hk obs rd mem msize
+  | segs stages => exact Seg.segStmt_sound hk obs rd mem msize mtab
 
 /-- A path statement is read in its frame's context. -/
 theorem keyStmt_env {feats : List Feature} {code : ByteArray} {sh : Shape} {pubIo : List (BitVec 64)}
@@ -312,7 +317,7 @@ theorem keyStmt_env {feats : List Feature} {code : ByteArray} {sh : Shape} {pubI
 /-- A frame's statement is read in its frame's context. -/
 theorem keyFrame_env {k : KeyFrame} {cr : Frame.Running} {t : Tree} {env : Env}
     (h : k.stmt cr = some (t, env)) : env.ctx = cr.context := by
-  obtain ⟨feats, code, key, obs, rd, mem, msize, words⟩ := k
+  obtain ⟨feats, code, key, obs, rd, mem, msize, words, mtab⟩ := k
   cases key with
   | path sh pubIo => exact keyStmt_env h
   | segs stages => exact Seg.segStmt_env h

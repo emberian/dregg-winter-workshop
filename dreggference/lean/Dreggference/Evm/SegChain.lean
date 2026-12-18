@@ -11,18 +11,18 @@ the next (`Handoff`: the next block follows the cut, or the cut is a `JUMP`, or 
 jumps or falls through). Each stage is an accepted instance of its template `segKey feats code
 start` (`segKey_inst`); the templates are a function of the code and the start pc alone.
 
-`chain_cont`: when the receiver's checks hold (`SegChain`), the composed tree (`chainTree`: each
-instance's tree before its cut, the jump node, the next instance's tree, and the last instance's
-tree that ends the frame) describes the frame's run from the first stage's entry. `chain_entry`,
-`chain_run`: a chain whose first stage is the block at pc 0 with no words, entered with an empty
-memory, gives the frame statement `CallTree` reads (`Cont env .entry t`) and Jaune's `Frame.run`
-from pc 0 agrees with the composed tree. `segStmt` is that as a frame statement (`segStmt_sound`), the
-counterpart of `keyStmt` for a frame supplied as basic-block instances.
+`chain_cont`: when the receiver's checks hold (`SegChain`) and every instance's memory records hold
+(`MemsOk`), the composed tree (`chainTree`: each instance's tree before its cut, the jump node, the
+next instance's tree, and the last instance's tree that ends the frame) describes the frame's run
+from the first stage's entry. The frame statement built on it, with `MemsOk` discharged by the
+frame's read/write table, is `SegFrame` (`chain_run`, `segStmt`).
 
 What the receiver checks and who discharges it (`SegChain`):
 * `Accepted` (apart from `SegChain`): the proof of each instance verifies against its template's key.
-* `Inst.hyp`: each instance's published words, read in the frame's environment at its base
-  (`KeyHyp` under `env.comap (base + ·)`): its atoms, call data records and definitions.
+* `Inst.rest`: each instance's published words, read in the frame's environment at its base
+  (`KeyRest` under `env.comap (base + ·)`): its atoms, storage reads, call data records and
+  definitions. Its memory records (`MemsHold`, the rest of `KeyHyp`) are `MemsOk`, which the
+  frame's read/write table discharges (`Seg.chain_mems`).
 * `Inst.deep`, `Inst.room`, `Link.code`, `Link.len`: the code table and the stages' pcs and depths,
   which the receiver computes (`Handoff.codeOk`: the instruction at the cut, `jumpOk` of the code's
   table for a jump target, the fall-through pc).
@@ -245,8 +245,9 @@ def Accepted (feats : List Feature) (code : ByteArray) (ss : List Stage) : Prop 
 
 /-- What the receiver checks of one instance's words and depth. -/
 structure Inst (feats : List Feature) (code : ByteArray) (env : Env) (s : Stage) (p : SegPlan) : Prop where
-  /-- The instance's published words, read in the frame's environment at its base. -/
-  hyp : KeyHyp p.spec s.pubIo (env.comap (s.base + ·))
+  /-- The instance's published words, read in the frame's environment at its base, but for its
+  memory records, which the frame's read/write table discharges (`chain_mems`). -/
+  rest : KeyRest p.spec s.pubIo (env.comap (s.base + ·))
   /-- The frame's stack at the block holds the words the block reaches. -/
   deep : p.depth ≤ s.depth
   /-- And leaves room for the block's words. -/
@@ -292,16 +293,23 @@ def chainTree (feats : List Feature) (code : ByteArray) : List Stage → Option 
       | .ok _ => none
     | _, _ => none
 
+/-- Every instance's memory records hold: each published entry memory word is its snapshot's word
+(`MemsHold`). The frame's read/write table gives it for a frame entered with an empty memory
+(`chain_mems`, `SegFrame.chain_run`). -/
+def MemsOk (feats : List Feature) (code : ByteArray) (env : Env) (ss : List Stage) : Prop :=
+  ∀ s ∈ ss, ∀ p, segPlan feats code s.start = some p → MemsHold p.spec s.pubIo (env.comap (s.base + ·))
+
 /-- **A chain of instances describes the frame's run from its first entry.** For every environment
 of a frame that runs `code` at a fork with `feats`, if the receiver's checks hold (`SegChain`; who
-discharges each is in the module doc), the composed tree describes the run from the first stage's
-instance entry. -/
+discharges each is in the module doc) and every instance's memory records hold (`MemsOk`, from the
+frame's read/write table), the composed tree describes the run from the first stage's instance
+entry. -/
 theorem chain_cont {feats : List Feature} {code : ByteArray} {env : Env} (hcode : env.ctx.code = code)
     (hf : ∀ f ∈ feats, f.get env.ctx.block.rules.opcodes = true) :
     ∀ (rest : List Stage) (s : Stage) (t : Tree), Accepted feats code (s :: rest) →
-      SegChain feats code env (s :: rest) →
+      SegChain feats code env (s :: rest) → MemsOk feats code env (s :: rest) →
       chainTree feats code (s :: rest) = some t → Cont env (segEntryAt s.base s.start s.depth) t
-  | [], s, t, hacc, h, ht => by
+  | [], s, t, hacc, h, hms, ht => by
     obtain ⟨p, hp, hi, hcut⟩ := h
     simp only [chainTree, hp, Option.map_some, Option.some.injEq] at ht
     subst ht
@@ -309,17 +317,17 @@ theorem chain_cont {feats : List Feature} {code : ByteArray} {env : Env} (hcode 
     obtain ⟨p', hp', -, hall⟩ := segKey_inst hsat
     rw [hp, Option.some.injEq] at hp'
     subst hp'
-    have hc := (hall s.base env hcode hf hi.hyp).2
+    have hc := (hall s.base env hcode hf (hi.rest.hyp (hms s List.mem_cons_self p hp))).2
     rw [hcut] at hc
     have h2 := hc (s.depth - p.depth) (by have := hi.deep; have := hi.room; omega)
     rwa [Nat.add_sub_cancel' hi.deep] at h2
-  | s' :: rest, s, t, hacc, h, ht => by
+  | s' :: rest, s, t, hacc, h, hms, ht => by
     obtain ⟨p, hp, hi, st, hcut, hl, hrest⟩ := h
     obtain ⟨w, hsat⟩ := hacc s List.mem_cons_self
     obtain ⟨p', hp', -, hall⟩ := segKey_inst hsat
     rw [hp, Option.some.injEq] at hp'
     subst hp'
-    obtain ⟨hout, hc⟩ := hall s.base env hcode hf hi.hyp
+    obtain ⟨hout, hc⟩ := hall s.base env hcode hf (hi.rest.hyp (hms s List.mem_cons_self p hp))
     rw [hcut] at hc
     obtain ⟨st', hst', hs', -, hcont⟩ := hc
     cases hk : chainTree feats code (s' :: rest) with
@@ -340,109 +348,11 @@ theorem chain_cont {feats : List Feature} {code : ByteArray} {env : Env} (hcode 
         (by simp only [hroute]; exact hl.words)
         (by rw [hs']; show _ = (st.state.mem.rename _).byte env; rw [Mem.byte_rename]; exact hl.mem)
         (by rw [hs']; show _ = (st.state.msize.rename _).eval env; rw [Size.eval_rename]; exact hl.size)
-        (chain_cont hcode hf rest s' k (fun x hx => hacc x (List.mem_cons_of_mem _ hx)) hrest hk)
+        (chain_cont hcode hf rest s' k (fun x hx => hacc x (List.mem_cons_of_mem _ hx)) hrest
+          (fun x hx => hms x (List.mem_cons_of_mem _ hx)) hk)
       have h2 := hcont (s.depth - p.depth) (by have := hi.deep; have := hi.room; omega) _ hh
       rwa [Nat.add_sub_cancel' hi.deep] at h2
 
-/-- **A frame of instances from its first instruction.** A chain whose first stage is the block at
-pc 0 with no words, entered with an empty memory (the read/write table's first snapshot), gives the
-frame statement `CallTree` reads: the composed tree describes the run from the frame's entry. -/
-theorem chain_entry {feats : List Feature} {code : ByteArray} {env : Env} (hcode : env.ctx.code = code)
-    (hf : ∀ f ∈ feats, f.get env.ctx.block.rules.opcodes = true) {s : Stage} {rest : List Stage}
-    {t : Tree} (hacc : Accepted feats code (s :: rest)) (h : SegChain feats code env (s :: rest))
-    (ht : chainTree feats code (s :: rest) = some t)
-    (h0 : s.start = 0) (hd0 : s.depth = 0) (hmem : env.mem s.base = fun _ => 0)
-    (hsize : env.msize s.base = 0) : Cont env .entry t := by
-  have hc := chain_cont hcode hf rest s t hacc h ht
-  rw [h0, hd0] at hc
-  exact entry_cont hc hmem hsize
-
-/-- **Jaune's run of a frame of instances.** On every frame state at pc 0 with an empty stack and
-empty memory, Jaune's `Frame.run` agrees with the composed tree, whatever the environment's
-storage: every instance enters with the recipient's storage read as observations (`called`), so
-no word of it is read from `env.store`. Hypotheses as for `chain_entry`. -/
-theorem chain_run {feats : List Feature} {code : ByteArray} {env : Env} (hcode : env.ctx.code = code)
-    (hf : ∀ f ∈ feats, f.get env.ctx.block.rules.opcodes = true) {s : Stage} {rest : List Stage}
-    {t : Tree} (hacc : Accepted feats code (s :: rest)) (h : SegChain feats code env (s :: rest))
-    (ht : chainTree feats code (s :: rest) = some t)
-    (h0 : s.start = 0) (hd0 : s.depth = 0) (hmem : env.mem s.base = fun _ => 0)
-    (hsize : env.msize s.base = 0) (s0 : Frame.State) (hs : s0.machine.stack = [])
-    (hm : s0.machine.memory = .empty) :
-    (Res.of (Frame.run ⟨0, env.ctx, s0⟩)).Agrees (t.run env (strip s0)) := by
-  have hc := chain_cont hcode hf rest s t hacc h ht
-  rw [h0, hd0] at hc
-  exact hc s0 (entry_match (by rw [hs]; rfl) (fun j hj => absurd hj (Nat.not_lt_zero _))
-    (by rw [hmem, hm]; rfl) (by rw [hsize, hm]; rfl) (by rw [hm]; exact ⟨0, rfl⟩) (by decide))
-
-/-! ## The frame statement -/
-
-open Classical in
-/-- **The statement of a frame of instances** (the counterpart of `keyStmt` for a frame supplied
-as basic-block instances): for a running frame at its first instruction, with empty stack and
-memory, that runs `code` at a fork with `feats`, in the environment of its context, the
-observations `obs`, return data `rd` and memory snapshots
-`mem` / `msize`, where the receiver's checks hold (`SegChain`; the first stage the block at pc 0
-with no words, its snapshot the empty memory), the composed tree in that environment. The
-environment holds no storage: instances read the recipient's storage as observed words (their
-entry is `called`), which the call tree's observations and the read/write table tie to the
-state, so the statement is a function of the context and the published words alone. -/
-noncomputable def segStmt (feats : List Feature) (code : ByteArray) (stages : List Stage)
-    (obs : Nat → U256) (rd : Nat → Bytes) (mem : Nat → Nat → UInt8) (msize : Nat → Nat) :
-    Frame.Running → Option (Tree × Env) := fun cr =>
-  let env : Env := { ctx := cr.context, store := fun _ => 0, obs, rd, mem, msize }
-  match stages, chainTree feats code stages with
-  | s :: rest, some t =>
-    if cr.pc = 0 ∧ cr.state.machine.stack = [] ∧ cr.state.machine.memory = .empty ∧
-        cr.context.code = code ∧ (∀ f ∈ feats, f.get cr.context.block.rules.opcodes = true) ∧
-        s.start = 0 ∧ s.depth = 0 ∧ mem s.base = (fun _ => 0) ∧ msize s.base = 0 ∧
-        SegChain feats code env (s :: rest) then
-      some (t, env)
-    else none
-  | _, _ => none
-
-/-- **Accepted instances give a sound frame statement.** Who discharges `hacc`: the verification
-of every instance's proof against its template's key, which the receiver computes from the code
-it knows by hash and the stage's start pc. -/
-theorem segStmt_sound {feats : List Feature} {code : ByteArray} {stages : List Stage}
-    (hacc : Accepted feats code stages) (obs : Nat → U256) (rd : Nat → Bytes)
-    (mem : Nat → Nat → UInt8) (msize : Nat → Nat) :
-    ∀ cr t env, segStmt feats code stages obs rd mem msize cr = some (t, env) →
-      (Res.of (Frame.run cr)).Agrees (t.run env (strip cr.state)) := by
-  intro cr t env h
-  unfold segStmt at h
-  split at h
-  · rename_i s rest t' ht
-    dsimp only at h
-    split at h
-    · rename_i hc
-      obtain ⟨hpc, hs, hm, hcode, hf, h0, hd0, hmem, hsize, hch⟩ := hc
-      simp only [Option.some.injEq, Prod.mk.injEq] at h
-      obtain ⟨rfl, rfl⟩ := h
-      have hrun : Frame.run cr = Frame.run ⟨0, cr.context, cr.state⟩ := by
-        obtain ⟨pc, c, st⟩ := cr
-        simp only at hpc
-        subst hpc
-        rfl
-      rw [hrun]
-      exact chain_run hcode hf hacc hch ht h0 hd0 hmem hsize cr.state hs hm
-    · cases h
-  · cases h
-
-/-- A statement of instances is read in its frame's context. -/
-theorem segStmt_env {feats : List Feature} {code : ByteArray} {stages : List Stage}
-    {obs : Nat → U256} {rd : Nat → Bytes} {mem : Nat → Nat → UInt8} {msize : Nat → Nat}
-    {cr : Frame.Running} {t : Tree} {env : Env}
-    (h : segStmt feats code stages obs rd mem msize cr = some (t, env)) : env.ctx = cr.context := by
-  unfold segStmt at h
-  split at h
-  · dsimp only at h
-    split at h
-    · simp only [Option.some.injEq, Prod.mk.injEq] at h
-      obtain ⟨_, rfl⟩ := h
-      rfl
-    · cases h
-  · cases h
-
-#assert_std_axioms hand_cont cutPub_eval chain_cont chain_entry chain_run segStmt_sound segStmt_env
+#assert_std_axioms hand_cont cutPub_eval chain_cont
 
 end Dreggference.Evm.Seg
