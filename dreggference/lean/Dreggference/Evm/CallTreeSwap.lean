@@ -26,10 +26,6 @@ set_option autoImplicit false
 
 /-! ## The original state -/
 
-/-- A call context whose transaction's original state is `O`. -/
-def reCtx (O : State) (ctx : CallContext) : CallContext :=
-  { ctx with tx := { ctx.tx with originalState := O } }
-
 /-- **No plain instruction but `SSTORE` reads the original state.** -/
 theorem stepCore_reCtx (O : State) (pc : Nat) (ctx : CallContext) (s : Frame.State) (op : PlainOp)
     (hop : op ≠ .sstore) : PlainOp.stepCore pc (reCtx O ctx) s op = PlainOp.stepCore pc ctx s op := by
