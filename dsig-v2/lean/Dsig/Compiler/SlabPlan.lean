@@ -71,7 +71,9 @@ its witness produced by `planKey_complete` from the instances' witnesses.
 * Rows that read an input port are written per instance. A run of one template whose input is
   the previous instance's output reads an affine word, so such a row could join the block; it is
   not done here.
-* The receiver's evaluator of the wiring value is `hw` of `plan_received`.
+* The receiver's evaluator of the wiring value is `hw` of `plan_received`;
+  `Dsig.Compiler.SlabPlanWeight` discharges it for the word rows (`plan_received_words`) and
+  counts what it evaluates (`planKey_evalCount`).
 * Memory between instances: a hand-off through memory goes through a read/write table whose
   records are ordinary ports of the instances, linked like any other word.
 -/
@@ -675,6 +677,84 @@ theorem glayout_has : ∀ (b : Nat) (gs : List (Tmpl × List Nat)) (g₀ : Tmpl 
     · exact ⟨b, List.mem_cons_self⟩
     · obtain ⟨b', hb'⟩ := glayout_has _ gs g₀ h
       exact ⟨b', List.mem_cons_of_mem _ hb'⟩
+
+theorem addTo_keys (k : Nat) (tm : Tmpl) : ∀ (gs : List (Tmpl × List Nat)),
+    ∀ g ∈ addTo k tm gs, (∃ g₀ ∈ gs, g₀.1 = g.1) ∨ g.1 = tm
+  | [], g, hg => by
+    simp only [addTo, List.mem_singleton] at hg
+    exact .inr (by rw [hg])
+  | g₀ :: gs, g, hg => by
+    simp only [addTo] at hg
+    split at hg
+    · rcases List.mem_cons.1 hg with rfl | hg
+      · exact .inl ⟨g₀, List.mem_cons_self, rfl⟩
+      · exact .inl ⟨g, List.mem_cons_of_mem _ hg, rfl⟩
+    · rcases List.mem_cons.1 hg with rfl | hg
+      · exact .inl ⟨g, List.mem_cons_self, rfl⟩
+      · rcases addTo_keys k tm gs g hg with ⟨g₁, hg₁, he⟩ | h
+        · exact .inl ⟨g₁, List.mem_cons_of_mem _ hg₁, he⟩
+        · exact .inr h
+
+theorem addTo_groups (k : Nat) (tm : Tmpl) : ∀ (gs : List (Tmpl × List Nat)),
+    (gs.map (·.1)).Nodup → (∀ g ∈ gs, g.2 ≠ []) →
+      ((addTo k tm gs).map (·.1)).Nodup ∧ ∀ g ∈ addTo k tm gs, g.2 ≠ []
+  | [], _, _ => ⟨by simp [addTo], by simp [addTo]⟩
+  | g₀ :: gs, hnd, hne => by
+    simp only [addTo]
+    split
+    · refine ⟨by simpa using hnd, fun g hg => ?_⟩
+      rcases List.mem_cons.1 hg with rfl | hg
+      · simp
+      · exact hne g (List.mem_cons_of_mem _ hg)
+    · next hne₀ =>
+      rw [List.map_cons, List.nodup_cons] at hnd
+      obtain ⟨ih₁, ih₂⟩ := addTo_groups k tm gs hnd.2 fun g hg => hne g (List.mem_cons_of_mem _ hg)
+      refine ⟨List.nodup_cons.2 ⟨fun hm => ?_, ih₁⟩, fun g hg => ?_⟩
+      · obtain ⟨g, hg, he⟩ := List.mem_map.1 hm
+        rcases addTo_keys k tm gs g hg with ⟨g₁, hg₁, he₁⟩ | h
+        · exact hnd.1 (List.mem_map.2 ⟨g₁, hg₁, he₁.trans he⟩)
+        · exact hne₀ (he.symm.trans h)
+      · rcases List.mem_cons.1 hg with rfl | hg
+        · exact hne _ List.mem_cons_self
+        · exact ih₂ g hg
+
+theorem groupsFrom_groups : ∀ (k₀ : Nat) (tms : List Tmpl) (gs : List (Tmpl × List Nat)),
+    (gs.map (·.1)).Nodup → (∀ g ∈ gs, g.2 ≠ []) →
+      ((groupsFrom k₀ tms gs).map (·.1)).Nodup ∧ ∀ g ∈ groupsFrom k₀ tms gs, g.2 ≠ []
+  | _, [], _, hnd, hne => ⟨hnd, hne⟩
+  | k₀, tm :: tms, gs, hnd, hne => by
+    obtain ⟨h₁, h₂⟩ := addTo_groups k₀ tm gs hnd hne
+    exact groupsFrom_groups (k₀ + 1) tms _ h₁ h₂
+
+theorem glayout_keys : ∀ (b : Nat) (gs : List (Tmpl × List Nat)),
+    (glayout b gs).map (·.1) = gs.map (·.1) ∧ ∀ g ∈ glayout b gs, ∃ g₀ ∈ gs, g.2.1 = g₀.2
+  | _, [] => ⟨rfl, fun _ h => by cases h⟩
+  | b, g₀ :: gs => by
+    obtain ⟨h₁, h₂⟩ := glayout_keys (b + g₀.2.length * g₀.1.free.length) gs
+    refine ⟨by simp [glayout, h₁], fun g hg => ?_⟩
+    simp only [glayout, List.mem_cons] at hg
+    rcases hg with rfl | hg
+    · exact ⟨g₀, List.mem_cons_self, rfl⟩
+    · obtain ⟨g₁, hg₁, he⟩ := h₂ g hg
+      exact ⟨g₁, List.mem_cons_of_mem _ hg₁, he⟩
+
+/-- **One group per distinct template, each with an instance.** -/
+theorem parts_groups {T : Type} {lib : T → Option Tmpl} {insts : List (Inst T)}
+    {L : List (Tmpl × List Nat × Nat)} {ss : List Slot} (h : planParts lib insts = some (L, ss)) :
+    (L.map (·.1)).Nodup ∧ ∀ g ∈ L, g.2.1 ≠ [] := by
+  unfold planParts at h
+  obtain ⟨L', hL, hp⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨ss', _, he⟩ := Option.map_eq_some_iff.1 hp
+  simp only [Prod.mk.injEq] at he
+  obtain ⟨rfl, rfl⟩ := he
+  unfold planLayout at hL
+  obtain ⟨tms, _, rfl⟩ := Option.map_eq_some_iff.1 hL
+  obtain ⟨hnd, hne⟩ := groupsFrom_groups 0 tms [] (by simp) (by simp)
+  obtain ⟨hk, hm⟩ := glayout_keys (constPool insts).length (groupsOf tms)
+  refine ⟨by rw [hk]; exact hnd, fun g hg => ?_⟩
+  obtain ⟨g₀, hg₀, he⟩ := hm g hg
+  rw [he]
+  exact hne g₀ hg₀
 
 theorem posOf_of_mem {α : Type} [DecidableEq α] (x : α) :
     ∀ (l : List α), x ∈ l → ∃ p, posOf x l = some p
@@ -1508,6 +1588,7 @@ end Dsig.Compiler.SlabPlan
   Dsig.Compiler.SlabPlan.Tier.sumLib Dsig.Compiler.SlabPlan.renForm_sat
   Dsig.Compiler.SlabPlan.eqConst_sat Dsig.Compiler.SlabPlan.planKey_sat
   Dsig.Compiler.SlabPlan.planKey_complete Dsig.Compiler.SlabPlan.slot_wit
+  Dsig.Compiler.SlabPlan.parts_groups
   Dsig.Compiler.SlabPlan.planCanon Dsig.Compiler.SlabPlan.plan_received
   Dsig.Compiler.SlabPlan.Small.xorTmpl_rel Dsig.Compiler.SlabPlan.Small.xorTmpl_rel_of
   Dsig.Compiler.SlabPlan.Small.tierSum Dsig.Compiler.SlabPlan.Small.canon
