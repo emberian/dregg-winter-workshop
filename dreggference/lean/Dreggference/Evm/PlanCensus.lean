@@ -148,7 +148,8 @@ structure W where
   instrs : Nat := 0
   /-- Frames whose basic blocks are not as many as the walker's `bb` segments. -/
   misaligned : Nat := 0
-  /-- Instructions other than moves and their operand reads (the one-instruction end). -/
+  /-- Instructions other than moves that read an operand, and their operand reads (the
+  one-instruction end). -/
   readers : Nat := 0
   reads : Nat := 0
 deriving Inhabited
@@ -263,7 +264,7 @@ def stepFrame (feats : List Sym.Feature) (w : W) (fr : FrameRec) : W := Id.run d
         pure ()
       else
         let (ar, p) := (arity b).getD (0, 0)
-        readers := readers + 1
+        if ar > 0 then readers := readers + 1
         reads := reads + ar
         for o in [0:ar] do
           let mut s := stack[n - 1 - o]!
