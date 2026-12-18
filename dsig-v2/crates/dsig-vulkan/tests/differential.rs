@@ -552,8 +552,8 @@ fn dense_session_on_words_has_the_cpu_messages() {
 }
 
 /// A session whose `w` the device builds from streams (blocks of `2^11` entries, streams over
-/// several blocks, partial last rows) and points (repeated indices, a run at one index) has the
-/// messages of the same table built on the host.
+/// several blocks, partial last rows), points (repeated indices, a run at one index) and products
+/// of table entries has the messages of the same table built on the host.
 #[test]
 fn dense_session_on_streams_and_points_has_the_cpu_messages() {
     use dsig_binfield::poly::{WordBitMap, fold};
@@ -595,7 +595,16 @@ fn dense_session_on_streams_and_points_has_the_cpu_messages() {
         let mut points: Vec<u32> = (0..3000).map(|_| (rng.next_u64() % n as u64) as u32).collect();
         points.extend([7, 7, 7, (n - 1) as u32, 7]);
         let point_values: Vec<BinExt> = points.iter().map(|_| rand_ext(&mut rng)).collect();
-        let streams = WeightStreams { desc, routes, tables, block_log: 11, blocks: (n / block) as u32, points, point_values };
+        // Products of two factor tables (a partial last subgroup, repeated entries and factors).
+        let (fa, fb) = (tables.len(), tables.len() + 40);
+        tables.extend((0..40 + 9).map(|_| rand_ext(&mut rng)));
+        let mut products = Vec::new();
+        for k in 0..5003u64 {
+            let at = if k % 7 == 0 { 7 } else { rng.next_u64() % n as u64 };
+            products.extend([at as u32, (fa as u64 + rng.next_u64() % 40) as u32, (fb as u64 + rng.next_u64() % 9) as u32]);
+        }
+        let streams =
+            WeightStreams { desc, routes, tables, block_log: 11, blocks: (n / block) as u32, points, point_values, products };
         let eq6: [BinExt; 64] = core::array::from_fn(|_| rand_ext(&mut rng));
         let words: Vec<u64> = (0..n).map(|i| if i % 3 == 0 { 0 } else { rng.next_u64() }).collect();
         let map = WordBitMap::new(&eq6);
@@ -612,6 +621,53 @@ fn dense_session_on_streams_and_points_has_the_cpu_messages() {
         }
         assert_eq!(session.final_wm(), Some((w_cpu[0], m_cpu[0])), "final log_n={log_n}");
     }
+}
+
+/// The cross sums of a packed wiring block on the device equal the host's: groups of every size
+/// (empty, one entry, runs that start inside a subgroup and cross spans), repeated words and
+/// factors, words with no bit or every bit set.
+#[test]
+fn wiring_cross_sums_have_the_cpu_sums() {
+    use dsig_binfield::{BinExt, GF2_64};
+
+    let Some(dev) = gpu("wiring_cross_sums") else { return };
+    if !dev.info().has_subgroup_size_control_32 {
+        eprintln!("wiring_cross_sums: skipped (no subgroup size 32 control)");
+        return;
+    }
+    let mut rng = SplitMix64::new(0xC2055_u64);
+    let ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    let n_words = 1usize << 12;
+    let words: Vec<u64> = (0..n_words)
+        .map(|i| match i % 11 {
+            0 => 0,
+            1 => u64::MAX,
+            _ => rng.next_u64(),
+        })
+        .collect();
+    let tables: Vec<BinExt> = (0..300).map(|_| ext(&mut rng)).collect();
+    let sizes = [0usize, 1, 37, 2048, 0, 5000, 3, 31, 4100, 1];
+    let mut offsets = vec![0u32];
+    let mut products = Vec::new();
+    for &size in &sizes {
+        for _ in 0..size {
+            let w = if rng.next_u64() % 5 == 0 { 9 } else { rng.next_u64() % n_words as u64 };
+            products.extend([w as u32, (rng.next_u64() % 300) as u32, (rng.next_u64() % 17) as u32]);
+        }
+        offsets.push((products.len() / 3) as u32);
+    }
+    let mut want = vec![BinExt::ZERO; 64 * sizes.len()];
+    for g in 0..sizes.len() {
+        for k in offsets[g] as usize..offsets[g + 1] as usize {
+            let e = tables[products[3 * k + 1] as usize] * tables[products[3 * k + 2] as usize];
+            for j in 0..64 {
+                if words[products[3 * k] as usize] >> j & 1 == 1 {
+                    want[64 * g + j] += e;
+                }
+            }
+        }
+    }
+    assert_eq!(dev.wiring_cross(&words, &tables, &products, &offsets).unwrap(), want);
 }
 
 #[test]

@@ -30,13 +30,15 @@ pub struct SparseWeights {
     tables: Vec<BinExt>,
     points: Vec<u32>,
     values: Vec<BinExt>,
+    /// `(i, a, b)` triples: `tables[a] tables[b]` added at entry `i`.
+    products: Vec<u32>,
 }
 
 impl SparseWeights {
     /// The zero table of `n` entries.
     pub fn new(n: usize) -> Self {
         assert!(n <= u32::MAX as usize, "SparseWeights indexes entries by u32");
-        Self { n, streams: Vec::new(), tables: Vec::new(), points: Vec::new(), values: Vec::new() }
+        Self { n, streams: Vec::new(), tables: Vec::new(), points: Vec::new(), values: Vec::new(), products: Vec::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -90,9 +92,33 @@ impl SparseWeights {
         }
     }
 
-    /// The streams and points: `(streams, table entries, points)`.
-    pub fn counts(&self) -> (usize, usize, usize) {
-        (self.streams.len(), self.tables.len(), self.points.len())
+    /// Add `factors[a] factors[b]` at entry `i` for every triple `(i, a, b)` of `triples` (repeated
+    /// entries add up): a weight that is the product of two entries of small tables, which the
+    /// device multiplies out itself.
+    pub fn products(&mut self, factors: &[BinExt], mut triples: Vec<u32>) {
+        assert_eq!(triples.len() % 3, 0, "products come in triples");
+        debug_assert!(triples.chunks_exact(3).all(|t| (t[0] as usize) < self.n && (t[1] as usize) < factors.len() && (t[2] as usize) < factors.len()));
+        let at = u32::try_from(self.tables.len() + factors.len()).map(|_| self.tables.len() as u32).expect("u32 table indices");
+        self.tables.extend_from_slice(factors);
+        if at != 0 {
+            dsig_field::par::for_each_chunk_mut(&mut triples, 3 << 12, |off, part| {
+                for (i, x) in part.iter_mut().enumerate() {
+                    if (off + i) % 3 != 0 {
+                        *x += at;
+                    }
+                }
+            });
+        }
+        if self.products.is_empty() {
+            self.products = triples;
+        } else {
+            self.products.extend_from_slice(&triples);
+        }
+    }
+
+    /// The streams, points and products: `(streams, table entries, points, products)`.
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        (self.streams.len(), self.tables.len(), self.points.len(), self.products.len() / 3)
     }
 
     /// The table, written once by the workers into an arena buffer: each chunk applies the streams
@@ -118,6 +144,12 @@ impl SparseWeights {
         });
         for (&i, &v) in self.points.iter().zip(&self.values) {
             w[i as usize] ^= v;
+        }
+        let products = dsig_field::par::map_range(self.products.len() / 3, 1 << 12, |k| {
+            self.tables[self.products[3 * k + 1] as usize] * self.tables[self.products[3 * k + 2] as usize]
+        });
+        for (t, v) in self.products.chunks_exact(3).zip(products) {
+            w[t[0] as usize] ^= v;
         }
         w
     }
@@ -151,6 +183,7 @@ impl SparseWeights {
             blocks: blocks as u32,
             points: self.points,
             point_values: self.values,
+            products: self.products,
         }
     }
 }
@@ -320,8 +353,8 @@ pub fn c02_rounds_on_weights(w: SparseWeights, words: &[u64], eq6: &[BinExt; 64]
     assert_eq!(w.len(), words.len());
     assert!(w.len().is_power_of_two());
     if crate::slab::trace_enabled() {
-        let (streams, entries, points) = w.counts();
-        eprintln!("sparse weights: {streams} streams ({entries} table entries), {points} points, {} entries", w.len());
+        let (streams, entries, points, products) = w.counts();
+        eprintln!("sparse weights: {streams} streams ({entries} table entries), {points} points, {products} products, {} entries", w.len());
     }
     #[cfg(feature = "vulkan")]
     let w = {
