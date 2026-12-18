@@ -5,7 +5,9 @@
 //! with `variant` one of `keccak24`, `checkpointed`, `turboshake12` (default `keccak24 12 14 17 3`).
 //! Thread count from `DSIG_THREADS`. `gkr_bench field` times the field instead, and
 //! `gkr_bench committed [e80|classical|qrom] [log2 instances, or a count above 40...] [reps]` the whole committed proof of
-//! `Keccak24` ([`prove_committed`]: trace, commitment of `Input || Output`, GKR, `BinPcs` opening).
+//! `Keccak24` ([`prove_committed`]: trace, commitment of `Input || Output`, GKR, `BinPcs` opening);
+//! `gkr_bench padded [e80|classical|qrom] <count> [reps]` proves `count` permutations and the same
+//! batch padded by zero states, interleaved, and checks the two proofs are the same bytes.
 //!
 //! The test binary (`cargo test --example gkr_bench`, as the integrator builds it) takes the same
 //! words in `GKR_BENCH`.
@@ -18,7 +20,7 @@ use std::time::Instant;
 
 use dsig_binfield::{BinExt, BinTarget, BinTranscript, GF2_64};
 use dsig_field::rng::SplitMix64;
-use dsig_keccak_gkr::{State, Variant, WORDS_PER_STATE, instance_blocks, prove, prove_committed, verify, verify_committed_with_target};
+use dsig_keccak_gkr::{State, Variant, WORDS_PER_STATE, prove, prove_committed, table_instances, verify, verify_committed_with_target};
 
 fn states(count: usize, seed: u64) -> Vec<State> {
     let mut rng = SplitMix64::new(seed);
@@ -79,7 +81,7 @@ fn field() {
 }
 
 /// The whole committed proof of `Keccak24` at `target`, of `2^n` permutations for each size
-/// `n <= 40` and of `n` permutations for a larger one (its GKR blocks: [`instance_blocks`]).
+/// `n <= 40` and of `n` permutations for a larger one (padded to [`table_instances`]).
 fn committed(target: BinTarget, sizes: &[usize], reps: usize) {
     println!("committed Keccak24, {target:?}, threads {}, reps {reps} (min)", dsig_field::par::threads());
     for &n in sizes {
@@ -97,8 +99,8 @@ fn committed(target: BinTarget, sizes: &[usize], reps: usize) {
             verify_s = verify_s.min(t.elapsed().as_secs_f64());
         }
         println!(
-            "{count} perms (blocks {:?}): prove {:9.2} ms ({:10.0} perm/s, {:7.2} us/perm), verify {:7.2} ms, proof {bytes} B, committed {} bits/perm",
-            instance_blocks(count).iter().map(|&(_, v)| v).collect::<Vec<_>>(),
+            "{count} perms (padded to {}): prove {:9.2} ms ({:10.0} perm/s, {:7.2} us/perm), verify {:7.2} ms, proof {bytes} B, committed {} bits/perm",
+            table_instances(count),
             prove_s * 1e3,
             count as f64 / prove_s,
             prove_s * 1e6 / count as f64,
@@ -106,6 +108,36 @@ fn committed(target: BinTarget, sizes: &[usize], reps: usize) {
             2 * 64 * WORDS_PER_STATE,
         );
     }
+}
+
+/// `count` permutations proved as they are (the prover visits the live blocks and one block of
+/// pads) and as the batch padded to [`table_instances`] by zero states, interleaved `reps` times:
+/// both times, and the proofs' bytes, which must be equal.
+fn padded(target: BinTarget, count: usize, reps: usize) {
+    let total = table_instances(count);
+    println!("padded Keccak24, {target:?}, threads {}, {count} of {total}, reps {reps}", dsig_field::par::threads());
+    let inputs = states(count, count as u64);
+    let mut full = inputs.clone();
+    full.resize(total, [0; 25]);
+    let dest = dsig_binfield::Destination::Offchain;
+    let (mut live_s, mut full_s) = (f64::MAX, f64::MAX);
+    for _ in 0..reps {
+        let t = Instant::now();
+        let (_, a) = prove_committed(Variant::Keccak24, &inputs, target, dest, &mut BinTranscript::new(b"gkr-bench")).expect("prove");
+        live_s = live_s.min(t.elapsed().as_secs_f64());
+        let t = Instant::now();
+        let (_, b) = prove_committed(Variant::Keccak24, &full, target, dest, &mut BinTranscript::new(b"gkr-bench")).expect("prove");
+        full_s = full_s.min(t.elapsed().as_secs_f64());
+        let (a, b) = (a.to_bytes(), b.to_bytes());
+        assert_eq!(a, b, "the proof of {count} is the padded batch's");
+        println!("rep: live {:9.2} ms, padded {:9.2} ms, proof {} B, bytes identical", live_s * 1e3, full_s * 1e3, a.len());
+    }
+    println!(
+        "{count} of {total}: live prover {:9.2} ms ({:7.2} us/perm), padded prover {:9.2} ms, proofs identical",
+        live_s * 1e3,
+        live_s * 1e6 / count as f64,
+        full_s * 1e3
+    );
 }
 
 fn main() {
@@ -122,6 +154,17 @@ fn from_env() {
 fn run(args: Vec<String>) {
     if args.first().map(String::as_str) == Some("field") {
         field();
+        return;
+    }
+    if args.first().map(String::as_str) == Some("padded") {
+        let target = match args.get(1).map(String::as_str) {
+            Some("qrom") => BinTarget::Qrom128,
+            Some("classical") => BinTarget::Classical128,
+            _ => BinTarget::Everyday80,
+        };
+        let count = args.get(2).map_or(293_020, |s| s.parse().expect("integer"));
+        let reps = args.get(3).map_or(1, |s| s.parse().expect("integer"));
+        padded(target, count, reps);
         return;
     }
     if args.first().map(String::as_str) == Some("committed") {

@@ -242,6 +242,30 @@ fn group_u(trace: &Trace, layer: usize, shape: Shape, g: usize) -> Vec<&Block> {
     (0..shape.group_blocks()).map(|b| trace.pre_chi(first + b, layer + 1)).collect()
 }
 
+/// The groups a layer's kernels visit and each one's weight, from `eq_hi` (`eq` of every group at
+/// the claim's point past the skip): the groups up to the last that holds a live block, then, when
+/// the trace has groups of pads only ([`Trace::live_blocks`]), one of them weighted by the sum of
+/// `eq_hi` over all of them, because each such group's sums are the same. `even` pads the count
+/// with a zero-weight group of pads, for kernels that take groups in pairs.
+fn group_weights(trace: &Trace, shape: Shape, eq_hi: &[BinExt], even: bool) -> Vec<BinExt> {
+    let Some(live) = live_groups(trace, shape) else {
+        return eq_hi.to_vec();
+    };
+    let mut w = eq_hi[..live].to_vec();
+    w.push(eq_hi[live..].iter().fold(BinExt::ZERO, |a, &e| a ^ e));
+    if even && w.len() % 2 == 1 {
+        w.push(BinExt::ZERO);
+    }
+    w
+}
+
+/// The groups before the first group of pads only, when the trace has one: each later group
+/// reads the pad block alone.
+fn live_groups(trace: &Trace, shape: Shape) -> Option<usize> {
+    let live = (64 * trace.live_blocks()).div_ceil(shape.group() * shape.pack());
+    (trace.live_blocks() < trace.blocks() && live < shape.groups()).then_some(live)
+}
+
 #[inline(always)]
 fn chunk(bs: &[&Block], loc: (usize, u32), mask: u64, j: usize) -> u16 {
     ((bs[loc.0][j] >> loc.1) & mask) as u16
@@ -422,9 +446,9 @@ fn product_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -> Vec
 fn product_sums_gfni(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -> Vec<[BinExt; PRODUCT_BITS]> {
     use crate::products_gfni::{ProductSums, VALUE_BITS, coefficients};
     let kernel = ProductSums::new(&claim.weights);
-    let eq_hi = eq_table(&claim.point[shape.skip..]);
+    let eq_hi = group_weights(trace, shape, &eq_table(&claim.point[shape.skip..]), true);
     let sums = par::fold_range(
-        shape.groups() / 2,
+        eq_hi.len() / 2,
         1,
         || (kernel.scratch(), vec![BinExt::ZERO; PACK * VALUE_BITS], vec![BinExt::ZERO; PACK * VALUE_BITS]),
         |(mut scratch, mut vals, mut acc), b| {
@@ -461,14 +485,14 @@ fn product_sums_buckets(trace: &Trace, layer: usize, shape: Shape, claim: &Claim
     let e_ones = embed(ones);
     let times_ones: [[u64; 256]; 2] =
         core::array::from_fn(|h| core::array::from_fn(|v| clmul32(e_ones, embed((v << (8 * h)) as u16))));
-    let eq_hi = eq_table(&claim.point[shape.skip..]);
+    let eq_hi = group_weights(trace, shape, &eq_table(&claim.point[shape.skip..]), false);
     let len = position_chunk(groups);
     let chunks = STATE_BITS / len;
     let digits: Vec<Digits> = par::map_range(chunks, 1, |c| Digits::new(&claim.weights, c * len, (c + 1) * len));
     let locs: Vec<(usize, u32)> = (0..group).map(|k| shape.pack_loc(k)).collect();
     let nb = shape.group_blocks();
     par::fold_range(
-        groups * chunks,
+        eq_hi.len() * chunks,
         1,
         || (Vec::<&Block>::new(), vec![[0u64; PART]; len], vec![[BinExt::ZERO; PRODUCT_BITS]; group]),
         |(_, mut parts, mut acc), task| {
@@ -533,7 +557,7 @@ fn product_sums_buckets(trace: &Trace, layer: usize, shape: Shape, claim: &Claim
 /// the group's packs at `u[j1]`, `u[j2]` the point selects (by rows, [`crate::mixed`]).
 fn mixed_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim, basis: &PowerBasis, grid: &Grid) -> Vec<BinExt> {
     dsig_field::traffic::stream(trace.layers.len() * core::mem::size_of::<Block>(), 0);
-    let eq_hi = eq_table(&claim.point[shape.skip..]);
+    let eq_hi = group_weights(trace, shape, &eq_table(&claim.point[shape.skip..]), false);
     let wpoly: Vec<Poly5> = claim.weights.iter().map(|&w| basis.to_poly(w)).collect();
     #[cfg(target_arch = "x86_64")]
     if shape.pack() == PACK && shape.skip == MAX_SKIP && crate::skip_gfni::available() {
@@ -563,7 +587,7 @@ fn mixed_sums_rows(
     let steps = crate::mixed::Steps { steps: &grid.steps, mixed: &grid.mixed, binary: &binary };
     let n_mixed = grid.mixed.len();
     par::fold_range(
-        groups * chunks,
+        eq_hi.len() * chunks,
         1,
         || (Vec::<&Block>::new(), vec![BinExt::ZERO; n_mixed], crate::mixed::Scratch::new(grid.size)),
         |(_, mut out, mut scratch), task| {
@@ -605,7 +629,7 @@ fn mixed_sums_gfni(
     let order: [usize; MIXED] =
         core::array::from_fn(|i| grid.mixed.iter().position(|&t| t == points[i]).expect("a mixed point of the grid"));
     par::fold_range(
-        shape.groups(),
+        eq_hi.len(),
         1,
         || (Vec::<&Block>::new(), vec![BinExt::ZERO; MIXED], Scratch::new()),
         |(_, mut out, mut scratch), g| {
@@ -626,7 +650,8 @@ fn mixed_sums_gfni(
 
 /// The table the remaining pack rounds fold, in rows of word planes ([`crate::tail::ROW`]): row
 /// `g`, position `j` holds `sum_k eq(rho, k) e(u_{g,k}[j])(s)`, the group's packs folded at the
-/// skip challenges `rho`.
+/// skip challenges `rho`. When the trace has groups of pads only ([`live_groups`]), the rows are
+/// those of the groups before them and one more, the row every group of pads has.
 fn table(trace: &Trace, layer: usize, shape: Shape, rho: &[BinExt], mu: &[BinExt]) -> Buf<u64> {
     use crate::tail::{ROW, set};
     if shape.identity() {
@@ -642,11 +667,12 @@ fn table(trace: &Trace, layer: usize, shape: Shape, rho: &[BinExt], mu: &[BinExt
             }
         });
     }
-    let (group, groups, mask) = (shape.group(), shape.groups(), shape.mask());
+    let (group, mask) = (shape.group(), shape.mask());
+    let groups = live_groups(trace, shape).map_or(shape.groups(), |live| live + 1);
     let eq_k = eq_table(rho);
     #[cfg(target_arch = "x86_64")]
     if shape.pack() == PACK && shape.skip == MAX_SKIP && crate::table_gfni::available() {
-        return table_gfni(trace, layer, shape, &eq_k, mu);
+        return table_gfni(trace, layer, groups, shape, &eq_k, mu);
     }
     // `half[h][v] = sum_{t : bit t of v} mu[8 h + t]`, then scaled per pack.
     let mut half = [[BinExt::ZERO; 256]; 2];
@@ -686,13 +712,13 @@ fn table(trace: &Trace, layer: usize, shape: Shape, rho: &[BinExt], mu: &[BinExt
     out
 }
 
-/// [`table`] by byte maps ([`crate::table_gfni`]), a group a task: the same rows.
+/// [`table`] by byte maps ([`crate::table_gfni`]), a group a task: the same `groups` rows.
 #[cfg(target_arch = "x86_64")]
-fn table_gfni(trace: &Trace, layer: usize, shape: Shape, eq_k: &[BinExt], mu: &[BinExt]) -> Buf<u64> {
+fn table_gfni(trace: &Trace, layer: usize, groups: usize, shape: Shape, eq_k: &[BinExt], mu: &[BinExt]) -> Buf<u64> {
     use crate::tail::ROW;
     let maps = crate::table_gfni::TableMaps::new(eq_k, mu);
     // SAFETY: [`crate::table_gfni::TableMaps::row`] writes every word of a row.
-    let mut out = unsafe { dsig_field::arena::uninit::<u64>(shape.groups() * ROW) };
+    let mut out = unsafe { dsig_field::arena::uninit::<u64>(groups * ROW) };
     dsig_field::traffic::stream(trace.layers.len() * core::mem::size_of::<Block>(), 8 * out.len());
     par::for_each_aligned_chunk_mut(&mut out, ROW, 1, |off, rows| {
         for (i, row) in rows.chunks_exact_mut(ROW).enumerate() {
@@ -905,9 +931,10 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
         }
         None => {
             let table = time(Phase::Table, || table(trace, layer - 1, shape, &rho_y, &mu));
+            let live = if shape.identity() { None } else { live_groups(trace, shape) };
             let weights = crate::tail::Weights::new(&claim.weights, kappa);
             time(Phase::Tail, || {
-                crate::tail::prove_tail(table, &weights, &claim.point[skip..shape.y_vars], &mut value, ch, &mut packs, &mut rho_y)
+                crate::tail::prove_tail(table, live, &weights, &claim.point[skip..shape.y_vars], &mut value, ch, &mut packs, &mut rho_y)
             })
         }
     };
@@ -1293,7 +1320,7 @@ mod tests {
                     }
                     out
                 };
-                let maps = table_gfni(&trace, layer, shape, &eq_table(&rho), &mu);
+                let maps = table_gfni(&trace, layer, shape.groups(), shape, &eq_table(&rho), &mu);
                 assert!(maps[..] == lookup[..], "count {count} mixed {mixed} layer {layer}");
             }
         }
@@ -1398,7 +1425,7 @@ mod tests {
         per("tail", &mut || {
             let (mut value, mut packs, mut rho_y) = (BinExt::ZERO, Vec::new(), Vec::new());
             let mut t = BinTranscript::new(b"time");
-            std::hint::black_box(crate::tail::prove_tail(rows.clone(), &weights, &claim.point[shape.skip..], &mut value, &mut t, &mut packs, &mut rho_y));
+            std::hint::black_box(crate::tail::prove_tail(rows.clone(), None, &weights, &claim.point[shape.skip..], &mut value, &mut t, &mut packs, &mut rho_y));
         });
         per("whole layer", &mut || {
             let mut t = BinTranscript::new(b"time");
