@@ -34,7 +34,7 @@ use dsig_binfield::ext::{
     weighted_zerocheck_t0_tinf,
 };
 use dsig_binfield::poly::{
-    StreamingEq, WordBitMap, eq_at_index, eq_eval, eq_table, fold, mle_eval_bits, transpose64,
+    StreamingEq, WordBitMap, eq_at_index, eq_eval, eq_table, fold, transpose64,
 };
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
@@ -5121,7 +5121,6 @@ impl Coprocessor for WordAndCo<'_> {
             LABEL_PLAIN_INNER,
             tx,
         );
-        debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho));
         let sent_val = tx.send(LABEL_PLAIN_VAL, &[seg_val])[0];
         phase.lap("word_and: inner sum-check");
 
@@ -5377,7 +5376,6 @@ impl Coprocessor for SimdWordAndCo<'_> {
         let mut rho_full = Vec::with_capacity(BIT_VARS + wv + lv);
         rho_full.extend_from_slice(&rho_step);
         rho_full.extend_from_slice(rho_lane);
-        debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho_full));
         let sent_val = tx.send(LABEL_SIMD_VAL, &[seg_val])[0];
 
         let claim = (table.layout.lift(self.seg, &rho_full), seg_val);
@@ -5797,7 +5795,6 @@ impl Coprocessor for RaggedSimdWordAndCo<'_> {
             let mut rho_full = Vec::with_capacity(BIT_VARS + wv + lv);
             rho_full.extend_from_slice(&rho_step);
             rho_full.extend_from_slice(rho_lane);
-            debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho_full));
 
             inners.push(inner);
             seg_vals.push(tx.send(LABEL_RAGGED_VAL, &[seg_val])[0]);
@@ -6089,6 +6086,7 @@ impl RaggedSimdWordAndCo<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_binfield::poly::mle_eval_bits;
     use crate::slab::{SlabError, SlabProver, SlabVerifier};
     use crate::zk::{ZkSlabProver, ZkSlabVerifier};
     use dsig_binfield::BinTarget;

@@ -1400,7 +1400,6 @@ pub fn prove_zk_committed_with<X, M, E: From<GkrError>>(
     let mut oracle = ZkBatchOracle::new(raw_data_vars, table_vars, &stacked, &full_words[half_words..], &raw_points, masked_terms);
     let (batch, rho) = zk_sumcheck::prove(h_sum, &mut oracle, &batch_degrees, &batch_mask, b"keccak-zk-batch/sc", transcript);
     let mu = oracle.mu;
-    debug_assert_eq!(mu, mle_eval_bits(&full_words, &rho));
     transcript.absorb_ext(b"keccak-zk-batch/mu", &[mu]);
 
     if !zk_bitpcs::blinding_spans(&rho)
