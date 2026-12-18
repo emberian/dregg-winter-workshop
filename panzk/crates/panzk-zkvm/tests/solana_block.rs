@@ -720,8 +720,10 @@ fn estimates(txs: usize, sigs: usize, rows: &mut Vec<Row>) {
         format!("{txs} transactions, about {instructions} sBPF instructions"),
         instructions as f64 * 1.03e-6,
         format!(
-            "no transaction of a real slot is proved; instructions at slot {REF_SLOT}'s {:.0} a transaction; 1.03 us an instruction, \
-             function-path templates (0.67 whole-run, 2.3 segments), {note}",
+            "a model: no slot's transactions are proved end to end to Svm.executeTxn; instructions at slot {REF_SLOT}'s {:.0} a transaction; \
+             1.03 us an instruction, function-path templates (0.67 whole-run, 2.3 segments), {note}; measured on the paths that lift \
+             (slot {REF_SLOT}, one bench core, svmexec): 0.40 us an instruction for the failing transactions' template (tests/fail_lanes.rs, \
+             Classical128 transparent; 0.52 at Everyday80), 0.18-0.19 for tx 167's SPL Token CPI callee runs (tests/cpi_lanes.rs)",
             REF_INSTRUCTIONS as f64 / REF_TRANSACTIONS as f64
         ),
     ));
@@ -743,8 +745,11 @@ fn estimates(txs: usize, sigs: usize, rows: &mut Vec<Row>) {
         "signatures: link to the binary side",
         "Dsig.Sidecar.ParityLink",
         format!("{sigs} signatures"),
-        0.0,
-        format!("not measured for Ed25519; secp256k1's link is 34.0 s against 13.5 s standalone at 320 copies ({note})"),
+        sigs as f64 * 0.32e-3,
+        "the linked mode (A_enc, R_enc and k by the parity link) costs 42.65 against 42.33 ms a signature standalone at 554 \
+         (sidecar-ed, one bench core, 1,936-slot circuit); a batch links at most 2^10 copies (ParityShape, secp256k1_link_sound's lc <= 10), \
+         so a slot over 1,024 signatures links in two batches"
+            .into(),
     ));
     rows.push(Row::estimate(
         "PoH entries and signature Merkle roots",
