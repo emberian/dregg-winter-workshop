@@ -351,3 +351,4 @@ solcost-c2	dsig-solana-wire	lib	std	rotation_classes_verify_at_every_budget slir
 qax-cert	dsig-agg	test:qax_vectors	-	-	light	-	-
 qax-cert	dsig-agg	test:qax_certificate	-	-	light	-	-
 qax-cert	dsig-agg	lib	-	wiring::	light	-	-
+gpu-sidecar	dsig-vulkan	test:sidecar_differential	-	fp25519_kernels_match_montfp basefold_on_vulkan_has_the_host_proof ed25519_batch_on_vulkan_has_the_cpu_proof_bytes	light	-	-
