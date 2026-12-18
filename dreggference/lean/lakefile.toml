@@ -219,6 +219,12 @@ root = "Dreggference.Evm.BlockCostMain"
 name = "evm-seg-cost"
 root = "Dreggference.Evm.SegCostMain"
 
+# The rewriting census on a recorded block's basic-block templates: how often each candidate
+# circuit rewriting applies, in distinct templates and in executed instances, and what it saves.
+[[lean_exe]]
+name = "evm-rewrite-census"
+root = "Dreggference.Evm.RewriteCensus"
+
 # The S03 and ExitP opening verifiers' gas under Jaune, per module as osaka.json records it, and
 # the fold and Merkle kernels at the layouts osaka.json measured (Dreggference.Evm.Cost).
 [[lean_exe]]
