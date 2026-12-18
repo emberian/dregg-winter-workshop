@@ -258,7 +258,7 @@ const fn mont_sqr_const(a: [u64; 4]) -> [u64; 4] {
 // ------------------------------------------------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
-mod x86 {
+pub(crate) mod x86 {
     use core::arch::asm;
     use core::sync::atomic::{AtomicU8, Ordering};
 
