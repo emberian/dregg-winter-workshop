@@ -36,7 +36,7 @@ pub use umem::{
     UmemError, UmemMemory, UmemOpening, UmemUniformLayout, UmemUniformState, commit_umem_uniform, open_umem_uniform,
     umem_bit_vars, umem_uniform_plan, verify_umem_uniform,
 };
-pub use witness::{Cycle, Op, TwistWitness};
+pub use witness::{Cycle, Op, PortOp, TwistWitness};
 pub use zk::{
     BOUNDARY_CHAIN_SPAN_RANK, BOUNDARY_SINGLE_SPAN_RANK, INC_SPAN_RANK, WA_SPAN_RANK, ZkBoundaryWitness,
     ZkContinuationProof, ZkSpanMode, ZkTwistProof, ZkWitness, boundary_blinding_rank, boundary_claim_holds,

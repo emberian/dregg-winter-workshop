@@ -58,9 +58,10 @@ impl Layout {
         if params.shared {
             // Row `j` at `j << row_vars`: the increment's word, then each digit's stored columns.
             let rv = params.row_vars();
-            for (j, (&a, &inc)) in w.ra.iter().zip(&w.inc).enumerate() {
+            let n = params.port_words();
+            for (j, &a) in w.ra.iter().enumerate() {
                 let base = j << rv;
-                table[base >> 6] = inc;
+                table[(base >> 6)..(base >> 6) + n].copy_from_slice(&w.inc[j * n..(j + 1) * n]);
                 for i in 0..params.d() {
                     let (v, wide) = (params.digit_of(i, a), params.is_wide(i));
                     if v != 0 {

@@ -1546,14 +1546,17 @@ pub fn claim_holds<F: ChallengeField>(params: &TwistParams, witness: &TwistWitne
             }
         }
         ColumnId::Row => {
-            // Entry `y` of row `j`: the increment's bits, then each digit's stored columns.
+            // Entry `y` of row `j`: the increments' bits, then each digit's stored columns.
             let eq_row = eq_table(&claim.point[..split]);
+            let n = params.port_words();
             (0..1usize << tau).fold(F::ZERO, |acc, j| {
                 let mut row = F::ZERO;
-                let mut inc = witness.inc[j];
-                while inc != 0 {
-                    row += eq_row[inc.trailing_zeros() as usize];
-                    inc &= inc - 1;
+                for l in 0..n {
+                    let mut inc = witness.inc[j * n + l];
+                    while inc != 0 {
+                        row += eq_row[64 * l + inc.trailing_zeros() as usize];
+                        inc &= inc - 1;
+                    }
                 }
                 for i in 0..params.d() {
                     let v = params.digit_of(i, witness.ra[j]);
@@ -1574,7 +1577,8 @@ pub fn claim_holds<F: ChallengeField>(params: &TwistParams, witness: &TwistWitne
                 ColumnId::Wv => &witness.wv,
                 _ => &witness.inc,
             };
-            mle_eval(&lane_sums(words, &eq_cycle), &claim.point[..split])
+            // The word index (with ports, `j 2^port_vars + l`) above the lane bits.
+            mle_eval(&lane_sums(words, &eq_table(&claim.point[LANE_VARS..])), &claim.point[..LANE_VARS])
         }
     };
     value == claim.value

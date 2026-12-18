@@ -46,6 +46,9 @@ pub struct TwistParams {
     pub log_t: usize,
     pub digits: Vec<usize>,
     pub shared: bool,
+    /// With [`TwistParams::shared`]: a cycle is a port of `2^port_vars` consecutive words from one
+    /// base address (at most the low digit's radix); `0` is one word.
+    pub port_vars: usize,
 }
 
 /// A committed bit column of the Twist argument.
@@ -56,7 +59,8 @@ pub enum ColumnId {
     Ra(usize),
     /// Digit `i` of the write address, same layout as [`ColumnId::Ra`].
     Wa(usize),
-    /// Read values, `6 + log_t` variables, bit `u` of the word in the low six.
+    /// Read values, `6 + log_t` variables, bit `u` of the word in the low six (with ports, `6 +
+    /// port_vars + log_t`: word `l` of cycle `j` is word `j 2^port_vars + l`).
     Rv,
     /// Written values, same layout as [`ColumnId::Rv`].
     Wv,
@@ -71,7 +75,7 @@ pub enum ColumnId {
     WaBit(usize),
     /// The row table of a one-address trace ([`TwistParams::shared`]), its only committed
     /// column: [`TwistParams::row_vars`] row variables then `log_t` cycle variables. Row `j`
-    /// holds the increment's 64 bits at `0..64`, then each digit's stored columns from
+    /// holds the increments' bits (word `l` at `64 l..64 l + 64`), then each digit's stored columns from
     /// [`TwistParams::row_offset`]: indicators `1..2^w` of a one-hot digit (value 0 implicit),
     /// the bit of a one-bit digit; the rest of the row is zero.
     Row,
@@ -110,7 +114,7 @@ impl TwistParams {
         if digits.iter().any(|&c| c == 0 || c > MAX_DIGIT_BITS) {
             return Err(TwistError::Params("digit width out of range"));
         }
-        Ok(Self { log_k, log_t, digits, shared: false })
+        Ok(Self { log_k, log_t, digits, shared: false, port_vars: 0 })
     }
 
     /// The same shape with one address per cycle ([`TwistParams::shared`]).
@@ -118,9 +122,23 @@ impl TwistParams {
         Self { shared: true, ..self }
     }
 
+    /// The same shared shape with ports of `2^port_vars` words.
+    pub fn with_ports(self, port_vars: usize) -> Self {
+        Self { shared: true, port_vars, ..self }
+    }
+
+    /// Words a cycle reads and writes: `2^port_vars`.
+    pub fn port_words(&self) -> usize {
+        1 << self.port_vars
+    }
+
     /// The checks of [`TwistParams::with_digits`], for parameters built field by field.
     pub fn check(&self) -> Result<(), TwistError> {
-        Self::with_digits(self.log_k, self.log_t, self.digits.clone()).map(|_| ())
+        Self::with_digits(self.log_k, self.log_t, self.digits.clone())?;
+        if self.port_vars > 0 && (!self.shared || self.port_vars > self.digits[0]) {
+            return Err(TwistError::Params("ports need one address per cycle and at most the low digit's radix of words"));
+        }
+        Ok(())
     }
 
     /// Refuse [`TwistParams::shared`] in the two-address arguments (plain, hiding, continuation);
@@ -206,7 +224,7 @@ impl TwistParams {
 
     /// Position of digit `i`'s first stored column in a one-address row.
     pub fn row_offset(&self, i: usize) -> usize {
-        64 + (0..i).map(|i| self.row_stride(i)).sum::<usize>()
+        64 * self.port_words() + (0..i).map(|i| self.row_stride(i)).sum::<usize>()
     }
 
     /// Used entries of a one-address row: the increment and the digits' stored columns.
@@ -230,7 +248,8 @@ impl TwistParams {
                     self.log_t
                 }
             }
-            ColumnId::Rv | ColumnId::Wv | ColumnId::Inc => LANE_VARS + self.log_t,
+            // A port's words are `j 2^port_vars + l`.
+            ColumnId::Rv | ColumnId::Wv | ColumnId::Inc => LANE_VARS + self.port_vars + self.log_t,
             ColumnId::RaBit(_) | ColumnId::WaBit(_) => self.log_t,
             ColumnId::Row => self.row_vars() + self.log_t,
         }
@@ -263,6 +282,9 @@ impl TwistParams {
     /// Canonical encoding bound into the transcript.
     pub fn descriptor(&self) -> Vec<u8> {
         let mut out = if self.shared { b"dsig-twist/v1/shared".to_vec() } else { b"dsig-twist/v1".to_vec() };
+        if self.shared {
+            out.extend_from_slice(&(self.port_vars as u64).to_le_bytes());
+        }
         for v in [self.log_k, self.log_t, self.d()].into_iter().chain(self.digits.iter().copied()) {
             out.extend_from_slice(&(v as u64).to_le_bytes());
         }

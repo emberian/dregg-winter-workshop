@@ -8,7 +8,8 @@
 //! access ([`TwistParams::shared`]): it stores a random word to one random cell (every cycle a
 //! store, the prover's worst case), and the read values and address bits it leaves as external
 //! claims are checked against the trace untimed; `TWIST_FIELD=192` draws its challenges in
-//! `GF(2^192)` (Everyday80's field) instead of `GF(2^320)`. Otherwise a cycle reads one random cell and
+//! `GF(2^192)` (Everyday80's field) instead of `GF(2^320)`; `TWIST_PORTS=nu` (with `TWIST_SHARED=1`)
+//! makes every cycle a port storing `2^nu` consecutive words at a random base. Otherwise a cycle reads one random cell and
 //! writes another. Phases: `commit` (pack and commit
 //! every column), `prove` (the Twist sum-checks), `open` (the batched opening of the claims they
 //! leave), `verify` (Twist verifier, then the opening). Thread count follows `DSIG_THREADS`; a
@@ -25,7 +26,7 @@ use dsig_field::opcount;
 use dsig_field::rng::SplitMix64;
 use dsig_binfield::{BinExt, BinExt192, BinTranscript, ChallengeField};
 use dsig_twist::layout::{self, Argument};
-use dsig_twist::{ColumnClaim, Cycle, Init, SharedProof, TwistParams, TwistProof, TwistWitness, claim_holds, prove_shared, verify_shared};
+use dsig_twist::{ColumnClaim, Cycle, Init, PortOp, SharedProof, TwistParams, TwistProof, TwistWitness, claim_holds, prove_shared, verify_shared};
 
 /// The argument in a challenge field: two addresses per cycle only in `GF(2^320)`, one in
 /// either field.
@@ -85,7 +86,8 @@ fn run_shape<F: Argue>(log_t: usize, log_k: usize, d: usize, target: Option<&str
     };
     let shared = std::env::var("TWIST_SHARED").is_ok_and(|v| v == "1");
     let params = TwistParams::new(log_k, log_t, d).expect("parameters");
-    let params = if shared { params.with_shared_address() } else { params };
+    let ports: usize = std::env::var("TWIST_PORTS").ok().map_or(0, |v| v.parse().expect("TWIST_PORTS"));
+    let params = if shared { params.with_ports(ports) } else { params };
     let clmul = match dsig_binfield::clmul::backend() {
         dsig_binfield::clmul::Backend::Inline => "inline",
         dsig_binfield::clmul::Backend::Detected => "detected",
@@ -102,7 +104,17 @@ fn run_shape<F: Argue>(log_t: usize, log_k: usize, d: usize, target: Option<&str
         })
         .collect();
     let init = Init::Image((0..1usize << log_k).map(|_| rng.next_u64()).collect());
-    let (witness, _) = TwistWitness::execute(&params, &init, &cycles).expect("trace");
+    let n = params.port_words();
+    let (witness, _) = if n > 1 {
+        let ports: Vec<PortOp> = cycles
+            .iter()
+            .map(|c| PortOp { base: c.ra.min((1u32 << log_k) - n as u32), writes: (0..n).map(|l| c.wv ^ l as u64).collect() })
+            .collect();
+        TwistWitness::execute_ports(&params, &init, &ports)
+    } else {
+        TwistWitness::execute(&params, &init, &cycles)
+    }
+    .expect("trace");
 
     let secs = |t: Instant| t.elapsed().as_secs_f64();
     let t0 = Instant::now();
@@ -136,7 +148,7 @@ fn run_shape<F: Argue>(log_t: usize, log_k: usize, d: usize, target: Option<&str
     let verify_s = secs(t0);
 
     println!(
-        "{{\"log_t\":{log_t},\"log_k\":{log_k},\"d\":{d},\"shared\":{shared},\"field_bits\":{},\"external_claims\":{},\"digits\":{:?},\"target\":\"{}\",\"clmul\":\"{clmul}\",\"threads\":{},\
+        "{{\"log_t\":{log_t},\"log_k\":{log_k},\"d\":{d},\"shared\":{shared},\"port_words\":{n},\"field_bits\":{},\"external_claims\":{},\"digits\":{:?},\"target\":\"{}\",\"clmul\":\"{clmul}\",\"threads\":{},\
          \"bits_per_cycle\":{},\"table_bit_vars\":{},\"claims\":{},\
          \"commit_s\":{commit_s:.4},\"prove_s\":{prove_s:.4},\"open_s\":{open_s:.4},\
          \"verify_s\":{verify_s:.5},\"verify_twist_s\":{verify_twist_s:.5},\
