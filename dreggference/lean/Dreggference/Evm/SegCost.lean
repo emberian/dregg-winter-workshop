@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.Census
+import Dreggference.Evm.SegRanges
 import Dreggference.Evm.LowerCost
 import Dreggference.Evm.SegKey
 import Dsig.Cost.Circuit
@@ -93,40 +93,8 @@ each library block's lift, key, spec, lowering and term count apart.
 
 namespace Dreggference.Evm.SegCost
 
-open Jaune Recording Census
-
-/-! ## Stack arity -/
-
-/-- Words an instruction byte takes from the stack and leaves on it (`DUP`, `SWAP`, `POP` and
-`JUMPDEST` are handled as moves). `none` for a byte the walk does not know. -/
-def arity (b : Nat) : Option (Nat × Nat) :=
-  if b == 0x00 then some (0, 0)
-  else if b ≥ 0x01 && b ≤ 0x07 then some (2, 1)
-  else if b == 0x08 || b == 0x09 then some (3, 1)
-  else if b == 0x0a || b == 0x0b then some (2, 1)
-  else if b ≥ 0x10 && b ≤ 0x14 then some (2, 1)
-  else if b == 0x15 || b == 0x19 || b == 0x1e then some (1, 1)
-  else if (b ≥ 0x16 && b ≤ 0x18) || (b ≥ 0x1a && b ≤ 0x1d) then some (2, 1)
-  else if b == 0x20 then some (2, 1)
-  else if b == 0x31 || b == 0x35 || b == 0x3b || b == 0x3f || b == 0x40 || b == 0x49 then some (1, 1)
-  else if b == 0x37 || b == 0x39 || b == 0x3e then some (3, 0)
-  else if b == 0x3c then some (4, 0)
-  else if b ≥ 0x30 && b ≤ 0x4b then some (0, 1)
-  else if b == 0x51 || b == 0x54 || b == 0x5c then some (1, 1)
-  else if b == 0x52 || b == 0x53 || b == 0x55 || b == 0x5d || b == 0x57 then some (2, 0)
-  else if b == 0x56 then some (1, 0)
-  else if b == 0x5e then some (3, 0)
-  else if b ≥ 0x58 && b ≤ 0x5a then some (0, 1)
-  else if b ≥ 0x5f && b ≤ 0x7f then some (0, 1)
-  else if b ≥ 0xa0 && b ≤ 0xa4 then some (b - 0xa0 + 2, 0)
-  else if b == 0xf0 then some (3, 1)
-  else if b == 0xf1 || b == 0xf2 then some (7, 1)
-  else if b == 0xf4 || b == 0xfa then some (6, 1)
-  else if b == 0xf5 then some (4, 1)
-  else if b == 0xf3 || b == 0xfd then some (2, 0)
-  else if b == 0xfe then some (0, 0)
-  else if b == 0xff then some (1, 0)
-  else none
+open Jaune Recording Census SegRanges
+export SegRanges (arity fmt quant)
 
 /-- Instructions whose result is a function of their operands alone (arithmetic, comparison,
 bitwise, shifts): constant operands give a constant. -/
@@ -796,13 +764,6 @@ def formCFrame (cache : CostCache) (fr : FrameRec) : FormC × CostCache × Array
 
 /-! ## Tables -/
 
-def fmt (n : Nat) : String :=
-  if n < 1000 then toString n
-  else
-    let r := toString (n % 1000)
-    fmt (n / 1000) ++ "," ++ String.ofList (List.replicate (3 - r.length) '0') ++ r
-decreasing_by omega
-
 /-- The whole-path proxy key of a frame: code hash and its pc sequence. -/
 def pathKey (h : Nat) (fr : FrameRec) : UInt64 :=
   fr.runs.foldl (fun a r => mixHash a (hash r.pc)) (hash h)
@@ -848,12 +809,6 @@ structure Block where
   /-- Form C per code hash, with the code's address. -/
   formCByCode : Std.HashMap Nat (String × FormC)
 deriving Inhabited
-
-def quant (xs : Array Nat) : String :=
-  if xs.isEmpty then "-" else
-    let s := xs.qsort (· < ·)
-    let at_ (q : Nat) := s[min (s.size - 1) (s.size * q / 100)]!
-    s!"{at_ 50}/{at_ 90}/{s[s.size - 1]!}/{fmt (xs.foldl (· + ·) 0)}"
 
 def metrics : List (String × (Exec → Nat)) :=
   [("instructions", (·.instrs)), ("in ports", (·.inPorts)), ("out ports (data)", (·.outData)),
@@ -1115,7 +1070,7 @@ structure TStat where
   calls : Nat := 0
   /-- Circuits the lift refused (kept with their permutations as rows). -/
   refused : Nat := 0
-  /-- Memory table records: entry reads (`PathSpec.nm`) and cut writes (`Seg.memRecs`). -/
+  /-- Memory table records: reads (`PathSpec.nm`) and writes (`Seg.memRecs`). -/
   mreads : Nat := 0
   mwrites : Nat := 0
 deriving Inhabited
@@ -1127,10 +1082,12 @@ def TStat.add (a b : TStat) : TStat :=
 /-- The key of a branch-free template tree (`Sym.keyOf` of its path circuit: Keccak-f permutations
 as calls, then linear elimination, as `segKey` is); with `brk`, the `breakdown` of its path circuit
 before elimination. -/
-def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (ms : List Sym.Expr) (nw : Nat) (brk : Bool) : TStat :=
+def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (cut : Option (Sym.Stuck × Nat)) (nw : Nat) (brk : Bool) : TStat :=
   match t.walk [] with
   | some (cs, t') =>
-    let P := Sym.specOf cs t' ms
+    let P := match cut with
+      | some (st, depth) => Seg.cutSpec cs t' st depth
+      | none => Sym.specOf cs t'
     let cc := ((Sym.lowerPath P).run SlabSt.empty).2.toCircuit
     let fails := (cc.andRows.filter (· == Sym.failRow)).length
     let bk := if brk then breakdown P (2 * t'.allWrites.length) nHand else {}
@@ -1176,16 +1133,17 @@ def noPathWhy (t : Sym.Tree) : Option String :=
 where it ends the frame), or why the block has none. -/
 inductive Tmpl where
   | tree (key : UInt64) (t : Sym.Tree) (nHand : Option Nat) (ms : List Sym.Expr) (nw : Nat)
+      (cut : Option (Sym.Stuck × Nat))
   | stop (why : String) (pc : Nat) (pos : Option Nat)
 
 def tmplOf (cfg : Sym.Cfg) (c : Sym.Code) (start : Nat) : Tmpl :=
   let depth := Seg.segDepth c.getOp start
   match Seg.segLift cfg c.getOp c.jumpOk start depth with
-  | .ok t => .tree (treeKey false 7 t) t none [] 0
+  | .ok t => .tree (treeKey false 7 t) t none [] 0 none
   | .error st =>
     if st.why == .fuel then
       let t := st.pre (Seg.cutLeaf st.state depth)
-      .tree (treeKey false 7 t) t (some (Seg.pubWords 0 depth st.state.stack).length) (Seg.memBases st.state.mem) (Seg.memForms st.state.mem).length
+      .tree (treeKey false 7 t) t (some (Seg.pubWords 0 depth st.state.stack).length) (Seg.memBases st.state.mem) (Seg.memRecs st.state.mem).length (some (st, depth))
     else .stop (stopKey st) st.pc (match st.why with | .literal p => some p | _ => none)
 
 /-- Per distinct template: instances, instances with a link, linked ports. -/
@@ -1269,9 +1227,9 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
       | some key => pure key
       | none =>
         match tmplOf cfg c start with
-        | .tree key t nHand ms nw =>
+        | .tree key t nHand _ nw cut =>
           if !lb.tmpls.contains key then
-            lb := { lb with tmpls := lb.tmpls.insert key (lowerTmpl t nHand ms nw true), fcTmpl := lb.fcTmpl.add fc }
+            lb := { lb with tmpls := lb.tmpls.insert key (lowerTmpl t nHand cut nw true), fcTmpl := lb.fcTmpl.add fc }
             if let some why := noPathWhy t then lb := { lb with noPath := lb.noPath.insert key why }
           lb := { lb with lifted := lb.lifted.insert k (some key) }
           pure (some key)
@@ -1335,7 +1293,7 @@ def library (feats : List Sym.Feature) (code : ByteArray) : Nat × Nat × Nat ×
   starts.foldl (fun (nb, nt, instrs, st, stops) start =>
     let n := Seg.blockLen c.getOp start
     match tmplOf cfg c start with
-    | .tree _ t nHand ms nw => (nb + 1, nt + 1, instrs + n, st.add (lowerTmpl t nHand ms nw false), stops)
+    | .tree _ t nHand _ nw cut => (nb + 1, nt + 1, instrs + n, st.add (lowerTmpl t nHand cut nw false), stops)
     | .stop why _ _ => (nb + 1, nt, instrs, st, stops.insert why (stops.getD why 0 + 1))) (0, 0, 0, {}, {})
 
 def printBrk (rows : List (String × Sym.Cost × Sym.Cost)) : IO Unit := do
