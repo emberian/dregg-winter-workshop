@@ -64,6 +64,13 @@ root = "SolanaLiftMixed"
 name = "solana-lift-slices"
 root = "SolanaLiftSlices"
 
+# How much of a block's recorded runs lifts when each run is cut into segments at its syscalls
+# and loop heads (and calls), each lifted from an abstract entry state (SolanaLift.Path.SegCensus):
+# `solana-lift-segments [--calls] <run.bin>...`.
+[[lean_exe]]
+name = "solana-lift-segments"
+root = "SolanaLiftSegments"
+
 # How often candidate circuit rewritings apply to a block's recorded runs and what they would
 # save, each operation priced with the lowering's own gadgets (SolanaLiftRewriteCensus):
 # `solana-lift-rewrite-census replay <block dir> [lift-block.tsv]`.
@@ -91,7 +98,7 @@ path = "../../dsig-v2/lean"
 [[require]]
 name = "trjitt"
 git = "https://github.com/emberian/trjitt.git"
-rev = "bae3f3e0133849afea138bb498d5f20f5e6f8934"
+rev = "3a6ed5d7e001318b1f7eafa69ff7a45dd16ada25"
 
 # The Solana runtime specification (asymmetric-research/lean-svm) through the
 # fork emberian/ar-lean-svm, at upstream 23b1d07. SolanaLift.Refine relates
