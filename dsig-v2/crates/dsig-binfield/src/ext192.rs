@@ -182,12 +182,745 @@ mod x86_192 {
             }
         }
     }
+    /// [`Pclmul192`] for one product on its own, inline in its caller (`singles!`): the limbs go to
+    /// the registers word by word and the result leaves them word by word. The 16-byte loads of
+    /// [`Pclmul192`] at words `0..2` and `1..3` overlap, so on an operand just written (a value
+    /// copied into a call, the last product) at least one of them spans two stores and waits for
+    /// them to retire: measured on Zen 5, a product by value through them took 14 ns against 11 ns
+    /// for the 15 products of `GF(2^320)`.
+    pub(super) struct Pclmul192Single;
+
+    impl Backend for Pclmul192Single {
+        type E = BinExt192;
+        type Acc = [__m128i; 3];
+        #[inline(always)]
+        unsafe fn zero() -> Self::Acc {
+            unsafe { Pclmul192::zero() }
+        }
+        #[inline(always)]
+        unsafe fn add(x: Self::Acc, y: Self::Acc) -> Self::Acc {
+            unsafe { Pclmul192::add(x, y) }
+        }
+        #[inline(always)]
+        unsafe fn mul(a: &BinExt192, b: &BinExt192) -> Self::Acc {
+            let (a0, a1, a2) = (a.0[0].0, a.0[1].0, a.0[2].0);
+            let (b0, b1, b2) = (b.0[0].0, b.0[1].0, b.0[2].0);
+            unsafe {
+                let (a01, b01) = (_mm_set_epi64x(a1 as i64, a0 as i64), _mm_set_epi64x(b1 as i64, b0 as i64));
+                let (sa, sb) = (_mm_set_epi64x((a1 ^ a2) as i64, (a0 ^ a1) as i64), _mm_set_epi64x((b1 ^ b2) as i64, (b0 ^ b1) as i64));
+                // Limb 2 in the low word and `limb 0 + limb 2` in the high word.
+                let (ta, tb) = (_mm_set_epi64x((a0 ^ a2) as i64, a2 as i64), _mm_set_epi64x((b0 ^ b2) as i64, b2 as i64));
+                let p0 = _mm_clmulepi64_si128::<0x00>(a01, b01);
+                let p1 = _mm_clmulepi64_si128::<0x11>(a01, b01);
+                let p2 = _mm_clmulepi64_si128::<0x00>(ta, tb);
+                let m01 = _mm_clmulepi64_si128::<0x00>(sa, sb);
+                let m12 = _mm_clmulepi64_si128::<0x11>(sa, sb);
+                let m02 = _mm_clmulepi64_si128::<0x11>(ta, tb);
+                let p01 = _mm_xor_si128(p0, p1);
+                [
+                    _mm_xor_si128(_mm_xor_si128(p01, p2), m12),
+                    _mm_xor_si128(_mm_xor_si128(p0, m01), m12),
+                    _mm_xor_si128(p01, m02),
+                ]
+            }
+        }
+        #[inline(always)]
+        unsafe fn mul_gf64(a: &BinExt192, s: u64) -> Self::Acc {
+            unsafe {
+                let vs = _mm_set_epi64x(0, s as i64);
+                let a01 = _mm_set_epi64x(a.0[1].0 as i64, a.0[0].0 as i64);
+                [
+                    _mm_clmulepi64_si128::<0x00>(a01, vs),
+                    _mm_clmulepi64_si128::<0x01>(a01, vs),
+                    _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, a.0[2].0 as i64), vs),
+                ]
+            }
+        }
+        #[inline(always)]
+        unsafe fn square(a: &BinExt192) -> Self::Acc {
+            unsafe {
+                let a01 = _mm_set_epi64x(a.0[1].0 as i64, a.0[0].0 as i64);
+                let a2 = _mm_set_epi64x(0, a.0[2].0 as i64);
+                let s0 = _mm_clmulepi64_si128::<0x00>(a01, a01);
+                let s1 = _mm_clmulepi64_si128::<0x11>(a01, a01);
+                let s2 = _mm_clmulepi64_si128::<0x00>(a2, a2);
+                [s0, s2, _mm_xor_si128(s1, s2)]
+            }
+        }
+        #[inline(always)]
+        unsafe fn reduce(x: Self::Acc) -> BinExt192 {
+            unsafe {
+                let r01 = reduce_pair_shifts(x[0], x[1]);
+                let r2 = reduce_pair_shifts(x[2], x[2]);
+                BinExt192([
+                    GF2_64(_mm_cvtsi128_si64(r01) as u64),
+                    GF2_64(_mm_cvtsi128_si64(_mm_unpackhi_epi64(r01, r01)) as u64),
+                    GF2_64(_mm_cvtsi128_si64(r2) as u64),
+                ])
+            }
+        }
+    }
+
 }
 
 #[cfg(target_arch = "x86_64")]
 kernels!(pclmul, BinExt192, x86_192::Pclmul192, "pclmulqdq");
 #[cfg(target_arch = "x86_64")]
 kernels!(pclmul_avx2, BinExt192, x86_192::Pclmul192, "pclmulqdq,avx2");
+
+/// The slice kernels of a backend that takes `W` elements a step (`avx512`, `vpclmul`), written
+/// once over its helpers: `V` (`W` elements), `A` (`W` unreduced products), `G` (`W` scalars of
+/// `GF(2^64)`), `load`/`store`/`load_pairs`, `load_g`/`load_g_pairs`/`gxor`, `splat`, `vxor`,
+/// `add_g0` (a scalar added to limb 0), `load_tw`, `pre`/`vmul`/`mul_g`, `zero`/`add`, `reduce` and
+/// `hsum` (the sum of the `W` products, as the accumulator of the narrow backend `N`, which runs
+/// a slice's last `len mod W` elements or pairs).
+#[cfg(target_arch = "x86_64")]
+macro_rules! wide_kernels {
+    ($feat:literal) => {
+        // For the tests, and for builds without the carryless multiply as a target feature.
+        #[allow(unused_imports)]
+        pub(super) use super::pclmul_avx2::{mul, mul_gf64, square};
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn dot(a: &[BinExt192], b: &[BinExt192]) -> BinExt192 {
+            let n = a.len();
+            let mut acc = zero();
+            let mut i = 0;
+            while i + W <= n {
+                acc = add(acc, vmul(unsafe { load(a.as_ptr().add(i)) }, &pre(unsafe { load(b.as_ptr().add(i)) })));
+                i += W;
+            }
+            let mut t = hsum(acc);
+            while i < n {
+                t = unsafe { N::add(t, N::mul(&a[i], &b[i])) };
+                i += 1;
+            }
+            unsafe { N::reduce(t) }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn dot_gf64(a: &[BinExt192], b: &[GF2_64]) -> BinExt192 {
+            let n = a.len();
+            let mut acc = zero();
+            let mut i = 0;
+            while i + W <= n {
+                acc = add(acc, mul_g(unsafe { load(a.as_ptr().add(i)) }, unsafe { load_g(b.as_ptr().add(i)) }));
+                i += W;
+            }
+            let mut t = hsum(acc);
+            while i < n {
+                t = unsafe { N::add(t, N::mul_gf64(&a[i], b[i].0)) };
+                i += 1;
+            }
+            unsafe { N::reduce(t) }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn pair_products(a: &[BinExt192], b: &[BinExt192]) -> [BinExt192; 3] {
+            let pairs = a.len() / 2;
+            let (mut c0, mut c1, mut c2) = (zero(), zero(), zero());
+            let mut j = 0;
+            while j + W <= pairs {
+                let (ae, ao) = unsafe { load_pairs(a.as_ptr().add(2 * j)) };
+                let (be, bo) = unsafe { load_pairs(b.as_ptr().add(2 * j)) };
+                c0 = add(c0, vmul(ae, &pre(be)));
+                c1 = add(c1, vmul(ao, &pre(bo)));
+                c2 = add(c2, vmul(vxor(ae, ao), &pre(vxor(be, bo))));
+                j += W;
+            }
+            let (mut t0, mut t1, mut t2) = (hsum(c0), hsum(c1), hsum(c2));
+            while j < pairs {
+                let (a0, a1, b0, b1) = (&a[2 * j], &a[2 * j + 1], &b[2 * j], &b[2 * j + 1]);
+                unsafe {
+                    t0 = N::add(t0, N::mul(a0, b0));
+                    t1 = N::add(t1, N::mul(a1, b1));
+                    t2 = N::add(t2, N::mul(&a0.xor(a1), &b0.xor(b1)));
+                }
+                j += 1;
+            }
+            unsafe { [N::reduce(t0), N::reduce(t1), N::reduce(t2)] }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn pair_products_c02(a: &[BinExt192], b: &[BinExt192]) -> [BinExt192; 2] {
+            let pairs = a.len() / 2;
+            let (mut c0, mut c2) = (zero(), zero());
+            let mut j = 0;
+            while j + W <= pairs {
+                let (ae, ao) = unsafe { load_pairs(a.as_ptr().add(2 * j)) };
+                let (be, bo) = unsafe { load_pairs(b.as_ptr().add(2 * j)) };
+                c0 = add(c0, vmul(ae, &pre(be)));
+                c2 = add(c2, vmul(vxor(ae, ao), &pre(vxor(be, bo))));
+                j += W;
+            }
+            let (mut t0, mut t2) = (hsum(c0), hsum(c2));
+            while j < pairs {
+                let (a0, a1, b0, b1) = (&a[2 * j], &a[2 * j + 1], &b[2 * j], &b[2 * j + 1]);
+                unsafe {
+                    t0 = N::add(t0, N::mul(a0, b0));
+                    t2 = N::add(t2, N::mul(&a0.xor(a1), &b0.xor(b1)));
+                }
+                j += 1;
+            }
+            unsafe { [N::reduce(t0), N::reduce(t2)] }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn pair_products_c02_gf64(a: &[BinExt192], b: &[GF2_64]) -> [BinExt192; 2] {
+            let pairs = a.len() / 2;
+            let (mut c0, mut c2) = (zero(), zero());
+            let mut j = 0;
+            while j + W <= pairs {
+                let (ae, ao) = unsafe { load_pairs(a.as_ptr().add(2 * j)) };
+                let (be, bo) = unsafe { load_g_pairs(b.as_ptr().add(2 * j)) };
+                c0 = add(c0, mul_g(ae, be));
+                c2 = add(c2, mul_g(vxor(ae, ao), gxor(be, bo)));
+                j += W;
+            }
+            let (mut t0, mut t2) = (hsum(c0), hsum(c2));
+            while j < pairs {
+                let (a0, a1, b0, b1) = (&a[2 * j], &a[2 * j + 1], b[2 * j].0, b[2 * j + 1].0);
+                unsafe {
+                    t0 = N::add(t0, N::mul_gf64(a0, b0));
+                    t2 = N::add(t2, N::mul_gf64(&a0.xor(a1), b0 ^ b1));
+                }
+                j += 1;
+            }
+            unsafe { [N::reduce(t0), N::reduce(t2)] }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn pair_dot_diff(a0: &[BinExt192], a1: &[BinExt192], b0: &[BinExt192], b1: &[BinExt192]) -> [BinExt192; 2] {
+            let n = a0.len();
+            let (mut c0, mut c2) = (zero(), zero());
+            let mut i = 0;
+            while i + W <= n {
+                let (x0, x1) = unsafe { (load(a0.as_ptr().add(i)), load(a1.as_ptr().add(i))) };
+                let (y0, y1) = unsafe { (load(b0.as_ptr().add(i)), load(b1.as_ptr().add(i))) };
+                c0 = add(c0, vmul(x0, &pre(y0)));
+                c2 = add(c2, vmul(vxor(x0, x1), &pre(vxor(y0, y1))));
+                i += W;
+            }
+            let (mut t0, mut t2) = (hsum(c0), hsum(c2));
+            while i < n {
+                unsafe {
+                    t0 = N::add(t0, N::mul(&a0[i], &b0[i]));
+                    t2 = N::add(t2, N::mul(&a0[i].xor(&a1[i]), &b0[i].xor(&b1[i])));
+                }
+                i += 1;
+            }
+            unsafe { [N::reduce(t0), N::reduce(t2)] }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn pair_dot_diff_gf64(a0: &[BinExt192], a1: &[BinExt192], b0: &[GF2_64], b1: &[GF2_64]) -> [BinExt192; 2] {
+            let n = a0.len();
+            let (mut c0, mut c2) = (zero(), zero());
+            let mut i = 0;
+            while i + W <= n {
+                let (x0, x1) = unsafe { (load(a0.as_ptr().add(i)), load(a1.as_ptr().add(i))) };
+                let (y0, y1) = unsafe { (load_g(b0.as_ptr().add(i)), load_g(b1.as_ptr().add(i))) };
+                c0 = add(c0, mul_g(x0, y0));
+                c2 = add(c2, mul_g(vxor(x0, x1), gxor(y0, y1)));
+                i += W;
+            }
+            let (mut t0, mut t2) = (hsum(c0), hsum(c2));
+            while i < n {
+                unsafe {
+                    t0 = N::add(t0, N::mul_gf64(&a0[i], b0[i].0));
+                    t2 = N::add(t2, N::mul_gf64(&a0[i].xor(&a1[i]), b0[i].0 ^ b1[i].0));
+                }
+                i += 1;
+            }
+            unsafe { [N::reduce(t0), N::reduce(t2)] }
+        }
+
+        /// The products `a_(2j) b_(2j)` (`v0`), `a_(2j+1) b_(2j+1)` (`v1`) and of the pair
+        /// differences (`v2`) of pairs `j .. j + W`, reduced.
+        #[inline]
+        #[target_feature(enable = $feat)]
+        unsafe fn pair_values(a: &[BinExt192], b: &[BinExt192], j: usize) -> (V, V, V) {
+            let (ae, ao) = unsafe { load_pairs(a.as_ptr().add(2 * j)) };
+            let (be, bo) = unsafe { load_pairs(b.as_ptr().add(2 * j)) };
+            (reduce(vmul(ae, &pre(be))), reduce(vmul(ao, &pre(bo))), reduce(vmul(vxor(ae, ao), &pre(vxor(be, bo)))))
+        }
+
+        /// [`pair_values`] of one pair `j` on the narrow backend.
+        #[inline(always)]
+        unsafe fn pair_values1(a: &[BinExt192], b: &[BinExt192], j: usize) -> [BinExt192; 3] {
+            let (a0, a1, b0, b1) = (&a[2 * j], &a[2 * j + 1], &b[2 * j], &b[2 * j + 1]);
+            unsafe { [N::reduce(N::mul(a0, b0)), N::reduce(N::mul(a1, b1)), N::reduce(N::mul(&a0.xor(a1), &b0.xor(b1)))] }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn weighted_pair_products(w: &[BinExt192], a: &[BinExt192], b: &[BinExt192]) -> [BinExt192; 2] {
+            let pairs = w.len();
+            let (mut c0, mut c2) = (zero(), zero());
+            let mut j = 0;
+            while j + W <= pairs {
+                let wp = pre(unsafe { load(w.as_ptr().add(j)) });
+                let (v0, _, v2) = unsafe { pair_values(a, b, j) };
+                c0 = add(c0, vmul(v0, &wp));
+                c2 = add(c2, vmul(v2, &wp));
+                j += W;
+            }
+            let (mut t0, mut t2) = (hsum(c0), hsum(c2));
+            while j < pairs {
+                let [v0, _, v2] = unsafe { pair_values1(a, b, j) };
+                unsafe {
+                    t0 = N::add(t0, N::mul(&w[j], &v0));
+                    t2 = N::add(t2, N::mul(&w[j], &v2));
+                }
+                j += 1;
+            }
+            unsafe { [N::reduce(t0), N::reduce(t2)] }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn weighted_pair_products_01inf(w: &[BinExt192], a: &[BinExt192], b: &[BinExt192]) -> [BinExt192; 3] {
+            let pairs = w.len();
+            let (mut c0, mut c1, mut c2) = (zero(), zero(), zero());
+            let mut j = 0;
+            while j + W <= pairs {
+                let wp = pre(unsafe { load(w.as_ptr().add(j)) });
+                let (v0, v1, v2) = unsafe { pair_values(a, b, j) };
+                c0 = add(c0, vmul(v0, &wp));
+                c1 = add(c1, vmul(v1, &wp));
+                c2 = add(c2, vmul(v2, &wp));
+                j += W;
+            }
+            let (mut t0, mut t1, mut t2) = (hsum(c0), hsum(c1), hsum(c2));
+            while j < pairs {
+                let [v0, v1, v2] = unsafe { pair_values1(a, b, j) };
+                unsafe {
+                    t0 = N::add(t0, N::mul(&w[j], &v0));
+                    t1 = N::add(t1, N::mul(&w[j], &v1));
+                    t2 = N::add(t2, N::mul(&w[j], &v2));
+                }
+                j += 1;
+            }
+            unsafe { [N::reduce(t0), N::reduce(t1), N::reduce(t2)] }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn weighted_zerocheck_t0_tinf(
+            w: &[BinExt192],
+            a: &[BinExt192],
+            b: &[BinExt192],
+            c: &[BinExt192],
+        ) -> [BinExt192; 2] {
+            let pairs = w.len();
+            let (mut c0, mut c2) = (zero(), zero());
+            let mut j = 0;
+            while j + W <= pairs {
+                let wp = pre(unsafe { load(w.as_ptr().add(j)) });
+                let (v0, _, v2) = unsafe { pair_values(a, b, j) };
+                let (ce, _) = unsafe { load_pairs(c.as_ptr().add(2 * j)) };
+                c0 = add(c0, vmul(vxor(v0, ce), &wp));
+                c2 = add(c2, vmul(v2, &wp));
+                j += W;
+            }
+            let (mut t0, mut t2) = (hsum(c0), hsum(c2));
+            while j < pairs {
+                let [v0, _, v2] = unsafe { pair_values1(a, b, j) };
+                unsafe {
+                    t0 = N::add(t0, N::mul(&w[j], &v0.xor(&c[2 * j])));
+                    t2 = N::add(t2, N::mul(&w[j], &v2));
+                }
+                j += 1;
+            }
+            unsafe { [N::reduce(t0), N::reduce(t2)] }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn weighted_diff_products(w: &[BinExt192], a: &[BinExt192], b: &[BinExt192]) -> BinExt192 {
+            let pairs = w.len();
+            let mut c2 = zero();
+            let mut j = 0;
+            while j + W <= pairs {
+                let wv = unsafe { load(w.as_ptr().add(j)) };
+                let (ae, ao) = unsafe { load_pairs(a.as_ptr().add(2 * j)) };
+                let (be, bo) = unsafe { load_pairs(b.as_ptr().add(2 * j)) };
+                let v2 = reduce(vmul(vxor(ae, ao), &pre(vxor(be, bo))));
+                c2 = add(c2, vmul(v2, &pre(wv)));
+                j += W;
+            }
+            let mut t2 = hsum(c2);
+            while j < pairs {
+                let [_, _, v2] = unsafe { pair_values1(a, b, j) };
+                t2 = unsafe { N::add(t2, N::mul(&w[j], &v2)) };
+                j += 1;
+            }
+            unsafe { N::reduce(t2) }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn mul_gf64_add(s: BinExt192, src: &[GF2_64], dst: &mut [BinExt192]) {
+            let n = dst.len();
+            let sv = splat(&s);
+            let mut i = 0;
+            while i + W <= n {
+                let cur = unsafe { load(dst.as_ptr().add(i)) };
+                let prod = reduce(mul_g(sv, unsafe { load_g(src.as_ptr().add(i)) }));
+                unsafe { store(dst.as_mut_ptr().add(i), vxor(cur, prod)) };
+                i += W;
+            }
+            while i < n {
+                dst[i] = dst[i].xor(&unsafe { N::reduce(N::mul_gf64(&s, src[i].0)) });
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn fold(src: &[BinExt192], r: BinExt192, dst: &mut [BinExt192]) {
+            let n = dst.len();
+            let rp = pre(splat(&r));
+            let mut j = 0;
+            while j + W <= n {
+                let (e, o) = unsafe { load_pairs(src.as_ptr().add(2 * j)) };
+                let out = vxor(e, reduce(vmul(vxor(e, o), &rp)));
+                unsafe { store(dst.as_mut_ptr().add(j), out) };
+                j += W;
+            }
+            while j < n {
+                let d = src[2 * j].xor(&src[2 * j + 1]);
+                dst[j] = src[2 * j].xor(&unsafe { N::reduce(N::mul(&r, &d)) });
+                j += 1;
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn fold_gf64(src: &[GF2_64], r: BinExt192, dst: &mut [BinExt192]) {
+            let n = dst.len();
+            let rv = splat(&r);
+            let mut j = 0;
+            while j + W <= n {
+                let (e, o) = unsafe { load_g_pairs(src.as_ptr().add(2 * j)) };
+                let mut out = reduce(mul_g(rv, gxor(e, o)));
+                out = add_g0(out, e);
+                unsafe { store(dst.as_mut_ptr().add(j), out) };
+                j += W;
+            }
+            while j < n {
+                let mut v = unsafe { N::reduce(N::mul_gf64(&r, src[2 * j].0 ^ src[2 * j + 1].0)) };
+                v.xor_word0(src[2 * j].0);
+                dst[j] = v;
+                j += 1;
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn fold_pair(src0: &[BinExt192], src1: &[BinExt192], r: BinExt192, dst: &mut [BinExt192]) {
+            let n = dst.len();
+            let rp = pre(splat(&r));
+            let mut i = 0;
+            while i + W <= n {
+                let (v0, v1) = unsafe { (load(src0.as_ptr().add(i)), load(src1.as_ptr().add(i))) };
+                unsafe { store(dst.as_mut_ptr().add(i), vxor(v0, reduce(vmul(vxor(v0, v1), &rp)))) };
+                i += W;
+            }
+            while i < n {
+                let d = src0[i].xor(&src1[i]);
+                dst[i] = src0[i].xor(&unsafe { N::reduce(N::mul(&r, &d)) });
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn fold_pair_gf64(src0: &[GF2_64], src1: &[GF2_64], r: BinExt192, dst: &mut [BinExt192]) {
+            let n = dst.len();
+            let rv = splat(&r);
+            let mut i = 0;
+            while i + W <= n {
+                let (g0, g1) = unsafe { (load_g(src0.as_ptr().add(i)), load_g(src1.as_ptr().add(i))) };
+                let mut out = reduce(mul_g(rv, gxor(g0, g1)));
+                out = add_g0(out, g0);
+                unsafe { store(dst.as_mut_ptr().add(i), out) };
+                i += W;
+            }
+            while i < n {
+                let mut v = unsafe { N::reduce(N::mul_gf64(&r, src0[i].0 ^ src1[i].0)) };
+                v.xor_word0(src0[i].0);
+                dst[i] = v;
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn scale(s: BinExt192, src: &[BinExt192], dst: &mut [BinExt192]) {
+            let n = dst.len();
+            let sp = pre(splat(&s));
+            let mut i = 0;
+            while i + W <= n {
+                let out = reduce(vmul(unsafe { load(src.as_ptr().add(i)) }, &sp));
+                unsafe { store(dst.as_mut_ptr().add(i), out) };
+                i += W;
+            }
+            while i < n {
+                dst[i] = unsafe { N::reduce(N::mul(&s, &src[i])) };
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn mul_add(s: BinExt192, src: &[BinExt192], dst: &mut [BinExt192]) {
+            let n = dst.len();
+            let sp = pre(splat(&s));
+            let mut i = 0;
+            while i + W <= n {
+                let cur = unsafe { load(dst.as_ptr().add(i)) };
+                let prod = reduce(vmul(unsafe { load(src.as_ptr().add(i)) }, &sp));
+                unsafe { store(dst.as_mut_ptr().add(i), vxor(cur, prod)) };
+                i += W;
+            }
+            while i < n {
+                dst[i] = dst[i].xor(&unsafe { N::reduce(N::mul(&s, &src[i])) });
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn dot2_shared_lhs(a: &[BinExt192], b0: &[BinExt192], b1: &[BinExt192]) -> [BinExt192; 2] {
+            let n = a.len();
+            let (mut c0, mut c1) = (zero(), zero());
+            let mut i = 0;
+            while i + W <= n {
+                let ap = pre(unsafe { load(a.as_ptr().add(i)) });
+                c0 = add(c0, vmul(unsafe { load(b0.as_ptr().add(i)) }, &ap));
+                c1 = add(c1, vmul(unsafe { load(b1.as_ptr().add(i)) }, &ap));
+                i += W;
+            }
+            let (mut t0, mut t1) = (hsum(c0), hsum(c1));
+            while i < n {
+                unsafe {
+                    t0 = N::add(t0, N::mul(&a[i], &b0[i]));
+                    t1 = N::add(t1, N::mul(&a[i], &b1[i]));
+                }
+                i += 1;
+            }
+            unsafe { [N::reduce(t0), N::reduce(t1)] }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn dot3_shared_lhs(a: &[BinExt192], b0: &[BinExt192], b1: &[BinExt192], b2: &[BinExt192]) -> [BinExt192; 3] {
+            let n = a.len();
+            let (mut c0, mut c1, mut c2) = (zero(), zero(), zero());
+            let mut i = 0;
+            while i + W <= n {
+                let ap = pre(unsafe { load(a.as_ptr().add(i)) });
+                c0 = add(c0, vmul(unsafe { load(b0.as_ptr().add(i)) }, &ap));
+                c1 = add(c1, vmul(unsafe { load(b1.as_ptr().add(i)) }, &ap));
+                c2 = add(c2, vmul(unsafe { load(b2.as_ptr().add(i)) }, &ap));
+                i += W;
+            }
+            let (mut t0, mut t1, mut t2) = (hsum(c0), hsum(c1), hsum(c2));
+            while i < n {
+                unsafe {
+                    t0 = N::add(t0, N::mul(&a[i], &b0[i]));
+                    t1 = N::add(t1, N::mul(&a[i], &b1[i]));
+                    t2 = N::add(t2, N::mul(&a[i], &b2[i]));
+                }
+                i += 1;
+            }
+            unsafe { [N::reduce(t0), N::reduce(t1), N::reduce(t2)] }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn coset_fold_ext(
+            src: &[BinExt192],
+            r: BinExt192,
+            lut: &[[GF2_64; 256]; 4],
+            j_start: usize,
+            dst: &mut [BinExt192],
+        ) {
+            let n = dst.len();
+            let rv = splat(&r);
+            let mut tw = [0u64; W];
+            let mut k = 0;
+            while k + W <= n {
+                for (u, t) in tw.iter_mut().enumerate() {
+                    *t = twiddle(lut, j_start + k + u);
+                }
+                let factor = add_g0(rv, load_tw(&tw));
+                let (e, o) = unsafe { load_pairs(src.as_ptr().add(2 * k)) };
+                let out = vxor(e, reduce(vmul(vxor(e, o), &pre(factor))));
+                unsafe { store(dst.as_mut_ptr().add(k), out) };
+                k += W;
+            }
+            while k < n {
+                let mut factor = r;
+                factor.xor_word0(twiddle(lut, j_start + k));
+                let d = src[2 * k].xor(&src[2 * k + 1]);
+                dst[k] = src[2 * k].xor(&unsafe { N::reduce(N::mul(&factor, &d)) });
+                k += 1;
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn lerp_gf64_ext(s_a: BinExt192, a: &[GF2_64], s_b: BinExt192, b: &[BinExt192], dst: &mut [BinExt192]) {
+            let n = dst.len();
+            let (sa, sbp) = (splat(&s_a), pre(splat(&s_b)));
+            let mut i = 0;
+            while i + W <= n {
+                let acc = add(mul_g(sa, unsafe { load_g(a.as_ptr().add(i)) }), vmul(unsafe { load(b.as_ptr().add(i)) }, &sbp));
+                unsafe { store(dst.as_mut_ptr().add(i), reduce(acc)) };
+                i += W;
+            }
+            while i < n {
+                dst[i] = unsafe { N::reduce(N::add(N::mul_gf64(&s_a, a[i].0), N::mul(&s_b, &b[i]))) };
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn mul_slice(a: &[BinExt192], b: &[BinExt192], dst: &mut [BinExt192]) {
+            let n = dst.len();
+            let mut i = 0;
+            while i + W <= n {
+                let out = reduce(vmul(unsafe { load(a.as_ptr().add(i)) }, &pre(unsafe { load(b.as_ptr().add(i)) })));
+                unsafe { store(dst.as_mut_ptr().add(i), out) };
+                i += W;
+            }
+            while i < n {
+                dst[i] = unsafe { N::reduce(N::mul(&a[i], &b[i])) };
+                i += 1;
+            }
+        }
+
+        /// [`super::super::product3_with`], `W` pairs a step.
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn product3(a: &[BinExt192], b: &[BinExt192], c: &[BinExt192]) -> [BinExt192; 3] {
+            let pairs = a.len() / 2;
+            let (mut c0, mut c2, mut c3) = (zero(), zero(), zero());
+            let mut j = 0;
+            while j + W <= pairs {
+                let (ae, ao) = unsafe { load_pairs(a.as_ptr().add(2 * j)) };
+                let (be, bo) = unsafe { load_pairs(b.as_ptr().add(2 * j)) };
+                let (ce, co) = unsafe { load_pairs(c.as_ptr().add(2 * j)) };
+                let (xa, xb, xc) = (vmul_x(vxor(ae, ao)), vmul_x(vxor(be, bo)), vmul_x(vxor(ce, co)));
+                c0 = add(c0, vmul(reduce(vmul(ae, &pre(be))), &pre(ce)));
+                c2 = add(c2, vmul(reduce(vmul(vxor(ae, xa), &pre(vxor(be, xb)))), &pre(vxor(ce, xc))));
+                c3 = add(c3, vmul(reduce(vmul(vxor(ao, xa), &pre(vxor(bo, xb)))), &pre(vxor(co, xc))));
+                j += W;
+            }
+            let (mut t0, mut t2, mut t3) = (hsum(c0), hsum(c2), hsum(c3));
+            while j < pairs {
+                let r = 2 * j..2 * j + 2;
+                unsafe {
+                    let t = super::product3_pair_with::<N>(&a[r.clone()], &b[r.clone()], &c[r]);
+                    t0 = N::add(t0, t[0]);
+                    t2 = N::add(t2, t[1]);
+                    t3 = N::add(t3, t[2]);
+                }
+                j += 1;
+            }
+            unsafe { [N::reduce(t0), N::reduce(t2), N::reduce(t3)] }
+        }
+
+        /// Folds `1..k` of one fiber whose `2^(k-1)` symbols after fold 0 are in `buf`, in place;
+        /// `g[t]` is fold `t`'s factor at the fiber's first pair.
+        #[inline]
+        #[target_feature(enable = $feat)]
+        unsafe fn fiber_rest(plan: &FiberFold<BinExt192>, g: &[BinExt192], buf: &mut [BinExt192]) -> BinExt192 {
+            let p = buf.as_mut_ptr();
+            for t in 1..plan.k {
+                let lo = &plan.lo[t];
+                let pairs = lo.len();
+                let gv = splat(&g[t]);
+                let mut q = 0;
+                // Pairs `q .. q + W` read symbols `2 q .. 2 q + 2 W` and write `q .. q + W`, which the
+                // pairs before them have read.
+                while q + W <= pairs {
+                    let (e, o) = unsafe { load_pairs(p.add(2 * q)) };
+                    let f = vxor(gv, unsafe { load(lo.as_ptr().add(q)) });
+                    let out = vxor(e, reduce(vmul(vxor(e, o), &pre(f))));
+                    unsafe { store(p.add(q), out) };
+                    q += W;
+                }
+                while q < pairs {
+                    let (lo_s, hi_s) = (buf[2 * q], buf[2 * q + 1]);
+                    buf[q] = lo_s.xor(&unsafe { N::reduce(N::mul(&g[t].xor(&lo[q]), &lo_s.xor(&hi_s))) });
+                    q += 1;
+                }
+            }
+            buf[0]
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn fold_fibers_gf64(plan: &FiberFold<BinExt192>, first: usize, code: &[GF2_64], dst: &mut [BinExt192]) {
+            let k = plan.k;
+            if (1usize << (k - 1)) < W {
+                // Fold 0 of a fiber of fewer than `2 W` symbols does not fill a vector.
+                return unsafe { super::pclmul_avx2::fold_fibers_gf64(plan, first, code, dst) };
+            }
+            assert_eq!(code.len(), dst.len() << k);
+            let mut g = Vec::with_capacity(k);
+            for t in 0..k {
+                g.push(plan.at_fiber(t, first));
+            }
+            let mut buf = vec![BinExt192::ZERO; 1 << (k - 1)];
+            let lo0 = &plan.lo[0];
+            for i in 0..dst.len() {
+                let fiber = &code[i << k..(i + 1) << k];
+                let gv = splat(&g[0]);
+                for q in (0..lo0.len()).step_by(W) {
+                    let (e, o) = unsafe { load_g_pairs(fiber.as_ptr().add(2 * q)) };
+                    let f = vxor(gv, unsafe { load(lo0.as_ptr().add(q)) });
+                    let mut out = reduce(mul_g(f, gxor(e, o)));
+                    out = add_g0(out, e);
+                    unsafe { store(buf.as_mut_ptr().add(q), out) };
+                }
+                dst[i] = unsafe { fiber_rest(plan, &g, &mut buf) };
+                if let Some(r) = plan.step(first + i) {
+                    for t in 0..k {
+                        g[t] = g[t].xor(&plan.run[t][r]);
+                    }
+                }
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn fold_fibers(plan: &FiberFold<BinExt192>, first: usize, code: &[BinExt192], dst: &mut [BinExt192]) {
+            let k = plan.k;
+            if (1usize << (k - 1)) < W {
+                // Fold 0 of a fiber of fewer than `2 W` symbols does not fill a vector.
+                return unsafe { super::pclmul_avx2::fold_fibers(plan, first, code, dst) };
+            }
+            assert_eq!(code.len(), dst.len() << k);
+            let mut g = Vec::with_capacity(k);
+            for t in 0..k {
+                g.push(plan.at_fiber(t, first));
+            }
+            let mut buf = vec![BinExt192::ZERO; 1 << (k - 1)];
+            let lo0 = &plan.lo[0];
+            for i in 0..dst.len() {
+                let fiber = &code[i << k..(i + 1) << k];
+                let gv = splat(&g[0]);
+                for q in (0..lo0.len()).step_by(W) {
+                    let (e, o) = unsafe { load_pairs(fiber.as_ptr().add(2 * q)) };
+                    let f = vxor(gv, unsafe { load(lo0.as_ptr().add(q)) });
+                    let out = vxor(e, reduce(vmul(vxor(e, o), &pre(f))));
+                    unsafe { store(buf.as_mut_ptr().add(q), out) };
+                }
+                dst[i] = unsafe { fiber_rest(plan, &g, &mut buf) };
+                if let Some(r) = plan.step(first + i) {
+                    for t in 0..k {
+                        g[t] = g[t].xor(&plan.run[t][r]);
+                    }
+                }
+            }
+        }
+
+        /// One vector of elements through [`load`] and [`store`] (the tests' check of the plane layout).
+        #[cfg(test)]
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn round_trip(src: &[BinExt192; W]) -> [BinExt192; W] {
+            let mut out = [BinExt192::ZERO; W];
+            unsafe { store(out.as_mut_ptr(), load(src.as_ptr())) };
+            out
+        }
+    };
+}
 
 /// Eight elements a step on `AVX-512F + AVX-512VL + VPCLMULQDQ`, in word planes: plane `l` of a
 /// vector holds limb `l` of its eight elements, so the even elements sit in the low words of the
@@ -395,623 +1128,298 @@ mod avx512 {
         ]
     }
 
+    /// Elements a step.
+    const W: usize = 8;
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    fn gxor(a: __m512i, b: __m512i) -> __m512i {
+        _mm512_xor_si512(a, b)
+    }
+
+    /// `v + g`, the scalars `g` in `GF(2^64)`: plane 0 only.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    fn add_g0(v: V, g: __m512i) -> V {
+        [_mm512_xor_si512(v[0], g), v[1], v[2]]
+    }
+
+    /// Eight elements times `X` of `GF(2^64)`, limb by limb.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    fn vmul_x(v: V) -> V {
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+        fn mx(x: __m512i) -> __m512i {
+            let carry = _mm512_and_si512(_mm512_srai_epi64::<63>(x), _mm512_set1_epi64(crate::gf64::MOD_POLY_LOW as i64));
+            _mm512_xor_si512(_mm512_slli_epi64::<1>(x), carry)
+        }
+        [mx(v[0]), mx(v[1]), mx(v[2])]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    fn load_tw(tw: &[u64; W]) -> __m512i {
+        // SAFETY: `tw` is eight words.
+        unsafe { _mm512_loadu_si512(tw.as_ptr().cast()) }
+    }
+
     #[inline(always)]
     fn twiddle(lut: &[[GF2_64; 256]; 4], j: usize) -> u64 {
         let jb = (j as u32).to_le_bytes();
         lut[0][jb[0] as usize].0 ^ lut[1][jb[1] as usize].0 ^ lut[2][jb[2] as usize].0 ^ lut[3][jb[3] as usize].0
     }
 
-    pub(super) use super::pclmul_avx2::{mul, mul_gf64, square};
+    wide_kernels!("avx512f,avx512vl,vpclmulqdq");
+}
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn dot(a: &[BinExt192], b: &[BinExt192]) -> BinExt192 {
-        let n = a.len();
-        let mut acc = zero();
-        let mut i = 0;
-        while i + 8 <= n {
-            acc = add(acc, vmul(unsafe { load(a.as_ptr().add(i)) }, &pre(unsafe { load(b.as_ptr().add(i)) })));
-            i += 8;
-        }
-        let mut t = hsum(acc);
-        while i < n {
-            t = unsafe { N::add(t, N::mul(&a[i], &b[i])) };
-            i += 1;
-        }
-        unsafe { N::reduce(t) }
+/// Two elements a step on `VPCLMULQDQ + AVX2` (a CPU with 256-bit `vpclmulqdq` and no AVX-512),
+/// one element a 128-bit lane, read where it lies: a vector is three registers holding its
+/// elements' limbs `(0, 1)`, `(1, 2)` and `2`, each lane loaded straight from its element (no
+/// shuffle crosses a lane). The six carryless products of two elements are six `vpclmulqdq`:
+/// selectors `0x00` and `0x11` on the `(0, 1)` registers and on their sums with the `(1, 2)`
+/// ones (`a_0 + a_1`, `a_1 + a_2`), `0x00` on limb 2 and on `limb 0 + limb 2`. An unreduced
+/// product is three coefficients a lane; the shift reduction of `(c_0, c_1)` is a lane's limbs
+/// `(0, 1)` in place. A slice's last element (or pair) runs on [`x86_192::Pclmul192`].
+#[cfg(target_arch = "x86_64")]
+mod vpclmul {
+    use core::arch::x86_64::*;
+
+    use super::x86_192::Pclmul192 as N;
+    use super::{Backend, BinExt192, FiberFold, GF2_64, Limbs};
+
+    /// Elements a step.
+    const W: usize = 2;
+    /// Two elements: limbs `(0, 1)`, limbs `(1, 2)`, limb 2 in the low word (the high word of the
+    /// third register is never read).
+    type V = [__m256i; 3];
+    /// Two unreduced products: the folded coefficients `0, 1, 2`, one product a lane.
+    type A = [__m256i; 3];
+
+    /// A right operand: its limbs `(0, 1)` and `2`, and the sums `(b_0 + b_1, b_1 + b_2)` and
+    /// `b_0 + b_2`.
+    #[derive(Clone, Copy)]
+    struct Pre {
+        b01: __m256i,
+        b2: __m256i,
+        sb: __m256i,
+        tb: __m256i,
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn dot_gf64(a: &[BinExt192], b: &[GF2_64]) -> BinExt192 {
-        let n = a.len();
-        let mut acc = zero();
-        let mut i = 0;
-        while i + 8 <= n {
-            acc = add(acc, mul_g(unsafe { load(a.as_ptr().add(i)) }, unsafe { load_g(b.as_ptr().add(i)) }));
-            i += 8;
-        }
-        let mut t = hsum(acc);
-        while i < n {
-            t = unsafe { N::add(t, N::mul_gf64(&a[i], b[i].0)) };
-            i += 1;
-        }
-        unsafe { N::reduce(t) }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn pair_products(a: &[BinExt192], b: &[BinExt192]) -> [BinExt192; 3] {
-        let pairs = a.len() / 2;
-        let (mut c0, mut c1, mut c2) = (zero(), zero(), zero());
-        let mut j = 0;
-        while j + 8 <= pairs {
-            let (ae, ao) = unsafe { load_pairs(a.as_ptr().add(2 * j)) };
-            let (be, bo) = unsafe { load_pairs(b.as_ptr().add(2 * j)) };
-            c0 = add(c0, vmul(ae, &pre(be)));
-            c1 = add(c1, vmul(ao, &pre(bo)));
-            c2 = add(c2, vmul(vxor(ae, ao), &pre(vxor(be, bo))));
-            j += 8;
-        }
-        let (mut t0, mut t1, mut t2) = (hsum(c0), hsum(c1), hsum(c2));
-        while j < pairs {
-            let (a0, a1, b0, b1) = (&a[2 * j], &a[2 * j + 1], &b[2 * j], &b[2 * j + 1]);
-            unsafe {
-                t0 = N::add(t0, N::mul(a0, b0));
-                t1 = N::add(t1, N::mul(a1, b1));
-                t2 = N::add(t2, N::mul(&a0.xor(a1), &b0.xor(b1)));
-            }
-            j += 1;
-        }
-        unsafe { [N::reduce(t0), N::reduce(t1), N::reduce(t2)] }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn pair_products_c02(a: &[BinExt192], b: &[BinExt192]) -> [BinExt192; 2] {
-        let pairs = a.len() / 2;
-        let (mut c0, mut c2) = (zero(), zero());
-        let mut j = 0;
-        while j + 8 <= pairs {
-            let (ae, ao) = unsafe { load_pairs(a.as_ptr().add(2 * j)) };
-            let (be, bo) = unsafe { load_pairs(b.as_ptr().add(2 * j)) };
-            c0 = add(c0, vmul(ae, &pre(be)));
-            c2 = add(c2, vmul(vxor(ae, ao), &pre(vxor(be, bo))));
-            j += 8;
-        }
-        let (mut t0, mut t2) = (hsum(c0), hsum(c2));
-        while j < pairs {
-            let (a0, a1, b0, b1) = (&a[2 * j], &a[2 * j + 1], &b[2 * j], &b[2 * j + 1]);
-            unsafe {
-                t0 = N::add(t0, N::mul(a0, b0));
-                t2 = N::add(t2, N::mul(&a0.xor(a1), &b0.xor(b1)));
-            }
-            j += 1;
-        }
-        unsafe { [N::reduce(t0), N::reduce(t2)] }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn pair_products_c02_gf64(a: &[BinExt192], b: &[GF2_64]) -> [BinExt192; 2] {
-        let pairs = a.len() / 2;
-        let (mut c0, mut c2) = (zero(), zero());
-        let mut j = 0;
-        while j + 8 <= pairs {
-            let (ae, ao) = unsafe { load_pairs(a.as_ptr().add(2 * j)) };
-            let (be, bo) = unsafe { load_g_pairs(b.as_ptr().add(2 * j)) };
-            c0 = add(c0, mul_g(ae, be));
-            c2 = add(c2, mul_g(vxor(ae, ao), _mm512_xor_si512(be, bo)));
-            j += 8;
-        }
-        let (mut t0, mut t2) = (hsum(c0), hsum(c2));
-        while j < pairs {
-            let (a0, a1, b0, b1) = (&a[2 * j], &a[2 * j + 1], b[2 * j].0, b[2 * j + 1].0);
-            unsafe {
-                t0 = N::add(t0, N::mul_gf64(a0, b0));
-                t2 = N::add(t2, N::mul_gf64(&a0.xor(a1), b0 ^ b1));
-            }
-            j += 1;
-        }
-        unsafe { [N::reduce(t0), N::reduce(t2)] }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn pair_dot_diff(a0: &[BinExt192], a1: &[BinExt192], b0: &[BinExt192], b1: &[BinExt192]) -> [BinExt192; 2] {
-        let n = a0.len();
-        let (mut c0, mut c2) = (zero(), zero());
-        let mut i = 0;
-        while i + 8 <= n {
-            let (x0, x1) = unsafe { (load(a0.as_ptr().add(i)), load(a1.as_ptr().add(i))) };
-            let (y0, y1) = unsafe { (load(b0.as_ptr().add(i)), load(b1.as_ptr().add(i))) };
-            c0 = add(c0, vmul(x0, &pre(y0)));
-            c2 = add(c2, vmul(vxor(x0, x1), &pre(vxor(y0, y1))));
-            i += 8;
-        }
-        let (mut t0, mut t2) = (hsum(c0), hsum(c2));
-        while i < n {
-            unsafe {
-                t0 = N::add(t0, N::mul(&a0[i], &b0[i]));
-                t2 = N::add(t2, N::mul(&a0[i].xor(&a1[i]), &b0[i].xor(&b1[i])));
-            }
-            i += 1;
-        }
-        unsafe { [N::reduce(t0), N::reduce(t2)] }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn pair_dot_diff_gf64(a0: &[BinExt192], a1: &[BinExt192], b0: &[GF2_64], b1: &[GF2_64]) -> [BinExt192; 2] {
-        let n = a0.len();
-        let (mut c0, mut c2) = (zero(), zero());
-        let mut i = 0;
-        while i + 8 <= n {
-            let (x0, x1) = unsafe { (load(a0.as_ptr().add(i)), load(a1.as_ptr().add(i))) };
-            let (y0, y1) = unsafe { (load_g(b0.as_ptr().add(i)), load_g(b1.as_ptr().add(i))) };
-            c0 = add(c0, mul_g(x0, y0));
-            c2 = add(c2, mul_g(vxor(x0, x1), _mm512_xor_si512(y0, y1)));
-            i += 8;
-        }
-        let (mut t0, mut t2) = (hsum(c0), hsum(c2));
-        while i < n {
-            unsafe {
-                t0 = N::add(t0, N::mul_gf64(&a0[i], b0[i].0));
-                t2 = N::add(t2, N::mul_gf64(&a0[i].xor(&a1[i]), b0[i].0 ^ b1[i].0));
-            }
-            i += 1;
-        }
-        unsafe { [N::reduce(t0), N::reduce(t2)] }
-    }
-
-    /// The products `a_(2j) b_(2j)` (`v0`), `a_(2j+1) b_(2j+1)` (`v1`) and of the pair
-    /// differences (`v2`) of pairs `j .. j + 8`, reduced.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    unsafe fn pair_values(a: &[BinExt192], b: &[BinExt192], j: usize) -> (V, V, V) {
-        let (ae, ao) = unsafe { load_pairs(a.as_ptr().add(2 * j)) };
-        let (be, bo) = unsafe { load_pairs(b.as_ptr().add(2 * j)) };
-        (reduce(vmul(ae, &pre(be))), reduce(vmul(ao, &pre(bo))), reduce(vmul(vxor(ae, ao), &pre(vxor(be, bo)))))
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn vxor(a: V, b: V) -> V {
+        [_mm256_xor_si256(a[0], b[0]), _mm256_xor_si256(a[1], b[1]), _mm256_xor_si256(a[2], b[2])]
     }
 
-    /// [`pair_values`] of one pair `j` on the narrow backend.
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn gxor(a: __m256i, b: __m256i) -> __m256i {
+        _mm256_xor_si256(a, b)
+    }
+
+    /// `v + g`, the scalars `g` in `GF(2^64)` (low word of each lane, the high word zero): limb 0.
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn add_g0(v: V, g: __m256i) -> V {
+        [_mm256_xor_si256(v[0], g), v[1], v[2]]
+    }
+
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn zero() -> A {
+        [_mm256_setzero_si256(); 3]
+    }
+
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn add(x: A, y: A) -> A {
+        [_mm256_xor_si256(x[0], y[0]), _mm256_xor_si256(x[1], y[1]), _mm256_xor_si256(x[2], y[2])]
+    }
+
+    /// The elements at `a` (low lane) and `b` (high lane).
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    unsafe fn load2(a: *const BinExt192, b: *const BinExt192) -> V {
+        let (a, b) = (a.cast::<u64>(), b.cast::<u64>());
+        // SAFETY: the caller guarantees one readable element (three words) at each pointer; the
+        // loads read words `0..2`, `1..3` and `2`.
+        unsafe {
+            [
+                _mm256_set_m128i(_mm_loadu_si128(b.cast()), _mm_loadu_si128(a.cast())),
+                _mm256_set_m128i(_mm_loadu_si128(b.add(1).cast()), _mm_loadu_si128(a.add(1).cast())),
+                _mm256_set_m128i(_mm_loadl_epi64(b.add(2).cast()), _mm_loadl_epi64(a.add(2).cast())),
+            ]
+        }
+    }
+
+    /// Elements `p .. p + 2`.
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    unsafe fn load(p: *const BinExt192) -> V {
+        // SAFETY: the caller guarantees two readable elements at `p`.
+        unsafe { load2(p, p.add(1)) }
+    }
+
+    /// Elements `p .. p + 4` as the even ones and the odd ones.
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    unsafe fn load_pairs(p: *const BinExt192) -> (V, V) {
+        // SAFETY: the caller guarantees four readable elements at `p`.
+        unsafe { (load2(p, p.add(2)), load2(p.add(1), p.add(3))) }
+    }
+
+    /// Limbs `(0, 1)` and `2` of each lane to elements `p .. p + 2`.
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    unsafe fn store(p: *mut BinExt192, v: V) {
+        let q = p.cast::<u64>();
+        // SAFETY: the caller guarantees two writable elements (six words) at `p`.
+        unsafe {
+            _mm_storeu_si128(q.cast(), _mm256_castsi256_si128(v[0]));
+            _mm_storel_epi64(q.add(2).cast(), _mm256_castsi256_si128(v[2]));
+            _mm_storeu_si128(q.add(3).cast(), _mm256_extracti128_si256::<1>(v[0]));
+            _mm_storel_epi64(q.add(5).cast(), _mm256_extracti128_si256::<1>(v[2]));
+        }
+    }
+
+    /// The scalars at `a` and `b`, each in the low word of its lane.
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    unsafe fn load_g2(a: *const GF2_64, b: *const GF2_64) -> __m256i {
+        // SAFETY: the caller guarantees one readable scalar at each pointer.
+        unsafe { _mm256_set_m128i(_mm_loadl_epi64(b.cast()), _mm_loadl_epi64(a.cast())) }
+    }
+
+    /// Two `GF(2^64)` scalars at `p`.
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    unsafe fn load_g(p: *const GF2_64) -> __m256i {
+        // SAFETY: the caller guarantees two readable scalars at `p`.
+        unsafe { load_g2(p, p.add(1)) }
+    }
+
+    /// Scalars `p .. p + 4`, the even ones and the odd ones.
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    unsafe fn load_g_pairs(p: *const GF2_64) -> (__m256i, __m256i) {
+        // SAFETY: the caller guarantees four readable scalars at `p`.
+        unsafe { (load_g2(p, p.add(2)), load_g2(p.add(1), p.add(3))) }
+    }
+
+    /// Two elements times `X` of `GF(2^64)`, word by word of each register.
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn vmul_x(v: V) -> V {
+        #[inline]
+        #[target_feature(enable = "vpclmulqdq,avx2")]
+        fn mx(x: __m256i) -> __m256i {
+            let carry = _mm256_and_si256(_mm256_cmpgt_epi64(_mm256_setzero_si256(), x), _mm256_set1_epi64x(crate::gf64::MOD_POLY_LOW as i64));
+            _mm256_xor_si256(_mm256_slli_epi64::<1>(x), carry)
+        }
+        [mx(v[0]), mx(v[1]), mx(v[2])]
+    }
+
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn load_tw(tw: &[u64; W]) -> __m256i {
+        // SAFETY: `tw` is two words.
+        unsafe { _mm256_set_m128i(_mm_loadl_epi64(tw.as_ptr().add(1).cast()), _mm_loadl_epi64(tw.as_ptr().cast())) }
+    }
+
+    /// One element in both lanes.
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn splat(e: &BinExt192) -> V {
+        let p = e.0.as_ptr().cast::<u64>();
+        // SAFETY: `e` is three contiguous words.
+        unsafe {
+            [
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(p.cast())),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(p.add(1).cast())),
+                _mm256_broadcastsi128_si256(_mm_loadl_epi64(p.add(2).cast())),
+            ]
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn pre(b: V) -> Pre {
+        Pre { b01: b[0], b2: b[2], sb: _mm256_xor_si256(b[0], b[1]), tb: _mm256_xor_si256(b[0], b[2]) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn vmul(a: V, b: &Pre) -> A {
+        let sa = _mm256_xor_si256(a[0], a[1]);
+        let ta = _mm256_xor_si256(a[0], a[2]);
+        let p0 = _mm256_clmulepi64_epi128::<0x00>(a[0], b.b01);
+        let p1 = _mm256_clmulepi64_epi128::<0x11>(a[0], b.b01);
+        let p2 = _mm256_clmulepi64_epi128::<0x00>(a[2], b.b2);
+        let m01 = _mm256_clmulepi64_epi128::<0x00>(sa, b.sb);
+        let m12 = _mm256_clmulepi64_epi128::<0x11>(sa, b.sb);
+        let m02 = _mm256_clmulepi64_epi128::<0x00>(ta, b.tb);
+        let p01 = _mm256_xor_si256(p0, p1);
+        [
+            _mm256_xor_si256(_mm256_xor_si256(p01, p2), m12),
+            _mm256_xor_si256(_mm256_xor_si256(p0, m01), m12),
+            _mm256_xor_si256(p01, m02),
+        ]
+    }
+
+    /// `a_i s_i` for two scalars `s` (the low word of each lane).
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn mul_g(a: V, s: __m256i) -> A {
+        [
+            _mm256_clmulepi64_epi128::<0x00>(a[0], s),
+            _mm256_clmulepi64_epi128::<0x01>(a[0], s),
+            _mm256_clmulepi64_epi128::<0x00>(a[2], s),
+        ]
+    }
+
+    /// Per lane, the 128-bit coefficients `a` and `b` reduced: `[r_a, r_b]`
+    /// ([`super::super::x86_simd::reduce_pair_shifts`] on 256 bits).
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn reduce_pair(a: __m256i, b: __m256i) -> __m256i {
+        let l = _mm256_unpacklo_epi64(a, b);
+        let h = _mm256_unpackhi_epi64(a, b);
+        let g = _mm256_xor_si256(
+            _mm256_xor_si256(h, _mm256_srli_epi64::<63>(h)),
+            _mm256_xor_si256(_mm256_srli_epi64::<61>(h), _mm256_srli_epi64::<60>(h)),
+        );
+        let lg = _mm256_xor_si256(l, g);
+        let g1 = _mm256_xor_si256(_mm256_slli_epi64::<1>(g), _mm256_slli_epi64::<3>(g));
+        _mm256_xor_si256(_mm256_xor_si256(lg, g1), _mm256_slli_epi64::<4>(g))
+    }
+
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn reduce(x: A) -> V {
+        let r01 = reduce_pair(x[0], x[1]);
+        let r22 = reduce_pair(x[2], x[2]);
+        [r01, _mm256_unpackhi_epi64(r01, r22), r22]
+    }
+
+    /// The sum of the two products, as the narrow backend's accumulator.
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn hsum(x: A) -> [__m128i; 3] {
+        [
+            _mm_xor_si128(_mm256_castsi256_si128(x[0]), _mm256_extracti128_si256::<1>(x[0])),
+            _mm_xor_si128(_mm256_castsi256_si128(x[1]), _mm256_extracti128_si256::<1>(x[1])),
+            _mm_xor_si128(_mm256_castsi256_si128(x[2]), _mm256_extracti128_si256::<1>(x[2])),
+        ]
+    }
+
     #[inline(always)]
-    unsafe fn pair_values1(a: &[BinExt192], b: &[BinExt192], j: usize) -> [BinExt192; 3] {
-        let (a0, a1, b0, b1) = (&a[2 * j], &a[2 * j + 1], &b[2 * j], &b[2 * j + 1]);
-        unsafe { [N::reduce(N::mul(a0, b0)), N::reduce(N::mul(a1, b1)), N::reduce(N::mul(&a0.xor(a1), &b0.xor(b1)))] }
+    fn twiddle(lut: &[[GF2_64; 256]; 4], j: usize) -> u64 {
+        let jb = (j as u32).to_le_bytes();
+        lut[0][jb[0] as usize].0 ^ lut[1][jb[1] as usize].0 ^ lut[2][jb[2] as usize].0 ^ lut[3][jb[3] as usize].0
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn weighted_pair_products(w: &[BinExt192], a: &[BinExt192], b: &[BinExt192]) -> [BinExt192; 2] {
-        let pairs = w.len();
-        let (mut c0, mut c2) = (zero(), zero());
-        let mut j = 0;
-        while j + 8 <= pairs {
-            let wp = pre(unsafe { load(w.as_ptr().add(j)) });
-            let (v0, _, v2) = unsafe { pair_values(a, b, j) };
-            c0 = add(c0, vmul(v0, &wp));
-            c2 = add(c2, vmul(v2, &wp));
-            j += 8;
-        }
-        let (mut t0, mut t2) = (hsum(c0), hsum(c2));
-        while j < pairs {
-            let [v0, _, v2] = unsafe { pair_values1(a, b, j) };
-            unsafe {
-                t0 = N::add(t0, N::mul(&w[j], &v0));
-                t2 = N::add(t2, N::mul(&w[j], &v2));
-            }
-            j += 1;
-        }
-        unsafe { [N::reduce(t0), N::reduce(t2)] }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn weighted_pair_products_01inf(w: &[BinExt192], a: &[BinExt192], b: &[BinExt192]) -> [BinExt192; 3] {
-        let pairs = w.len();
-        let (mut c0, mut c1, mut c2) = (zero(), zero(), zero());
-        let mut j = 0;
-        while j + 8 <= pairs {
-            let wp = pre(unsafe { load(w.as_ptr().add(j)) });
-            let (v0, v1, v2) = unsafe { pair_values(a, b, j) };
-            c0 = add(c0, vmul(v0, &wp));
-            c1 = add(c1, vmul(v1, &wp));
-            c2 = add(c2, vmul(v2, &wp));
-            j += 8;
-        }
-        let (mut t0, mut t1, mut t2) = (hsum(c0), hsum(c1), hsum(c2));
-        while j < pairs {
-            let [v0, v1, v2] = unsafe { pair_values1(a, b, j) };
-            unsafe {
-                t0 = N::add(t0, N::mul(&w[j], &v0));
-                t1 = N::add(t1, N::mul(&w[j], &v1));
-                t2 = N::add(t2, N::mul(&w[j], &v2));
-            }
-            j += 1;
-        }
-        unsafe { [N::reduce(t0), N::reduce(t1), N::reduce(t2)] }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn weighted_zerocheck_t0_tinf(
-        w: &[BinExt192],
-        a: &[BinExt192],
-        b: &[BinExt192],
-        c: &[BinExt192],
-    ) -> [BinExt192; 2] {
-        let pairs = w.len();
-        let (mut c0, mut c2) = (zero(), zero());
-        let mut j = 0;
-        while j + 8 <= pairs {
-            let wp = pre(unsafe { load(w.as_ptr().add(j)) });
-            let (v0, _, v2) = unsafe { pair_values(a, b, j) };
-            let (ce, _) = unsafe { load_pairs(c.as_ptr().add(2 * j)) };
-            c0 = add(c0, vmul(vxor(v0, ce), &wp));
-            c2 = add(c2, vmul(v2, &wp));
-            j += 8;
-        }
-        let (mut t0, mut t2) = (hsum(c0), hsum(c2));
-        while j < pairs {
-            let [v0, _, v2] = unsafe { pair_values1(a, b, j) };
-            unsafe {
-                t0 = N::add(t0, N::mul(&w[j], &v0.xor(&c[2 * j])));
-                t2 = N::add(t2, N::mul(&w[j], &v2));
-            }
-            j += 1;
-        }
-        unsafe { [N::reduce(t0), N::reduce(t2)] }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn weighted_diff_products(w: &[BinExt192], a: &[BinExt192], b: &[BinExt192]) -> BinExt192 {
-        let pairs = w.len();
-        let mut c2 = zero();
-        let mut j = 0;
-        while j + 8 <= pairs {
-            let wv = unsafe { load(w.as_ptr().add(j)) };
-            let (ae, ao) = unsafe { load_pairs(a.as_ptr().add(2 * j)) };
-            let (be, bo) = unsafe { load_pairs(b.as_ptr().add(2 * j)) };
-            let v2 = reduce(vmul(vxor(ae, ao), &pre(vxor(be, bo))));
-            c2 = add(c2, vmul(v2, &pre(wv)));
-            j += 8;
-        }
-        let mut t2 = hsum(c2);
-        while j < pairs {
-            let [_, _, v2] = unsafe { pair_values1(a, b, j) };
-            t2 = unsafe { N::add(t2, N::mul(&w[j], &v2)) };
-            j += 1;
-        }
-        unsafe { N::reduce(t2) }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn mul_gf64_add(s: BinExt192, src: &[GF2_64], dst: &mut [BinExt192]) {
-        let n = dst.len();
-        let sv = splat(&s);
-        let mut i = 0;
-        while i + 8 <= n {
-            let cur = unsafe { load(dst.as_ptr().add(i)) };
-            let prod = reduce(mul_g(sv, unsafe { load_g(src.as_ptr().add(i)) }));
-            unsafe { store(dst.as_mut_ptr().add(i), vxor(cur, prod)) };
-            i += 8;
-        }
-        while i < n {
-            dst[i] = dst[i].xor(&unsafe { N::reduce(N::mul_gf64(&s, src[i].0)) });
-            i += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn fold(src: &[BinExt192], r: BinExt192, dst: &mut [BinExt192]) {
-        let n = dst.len();
-        let rp = pre(splat(&r));
-        let mut j = 0;
-        while j + 8 <= n {
-            let (e, o) = unsafe { load_pairs(src.as_ptr().add(2 * j)) };
-            let out = vxor(e, reduce(vmul(vxor(e, o), &rp)));
-            unsafe { store(dst.as_mut_ptr().add(j), out) };
-            j += 8;
-        }
-        while j < n {
-            let d = src[2 * j].xor(&src[2 * j + 1]);
-            dst[j] = src[2 * j].xor(&unsafe { N::reduce(N::mul(&r, &d)) });
-            j += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn fold_gf64(src: &[GF2_64], r: BinExt192, dst: &mut [BinExt192]) {
-        let n = dst.len();
-        let rv = splat(&r);
-        let mut j = 0;
-        while j + 8 <= n {
-            let (e, o) = unsafe { load_g_pairs(src.as_ptr().add(2 * j)) };
-            let mut out = reduce(mul_g(rv, _mm512_xor_si512(e, o)));
-            out[0] = _mm512_xor_si512(out[0], e);
-            unsafe { store(dst.as_mut_ptr().add(j), out) };
-            j += 8;
-        }
-        while j < n {
-            let mut v = unsafe { N::reduce(N::mul_gf64(&r, src[2 * j].0 ^ src[2 * j + 1].0)) };
-            v.xor_word0(src[2 * j].0);
-            dst[j] = v;
-            j += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn fold_pair(src0: &[BinExt192], src1: &[BinExt192], r: BinExt192, dst: &mut [BinExt192]) {
-        let n = dst.len();
-        let rp = pre(splat(&r));
-        let mut i = 0;
-        while i + 8 <= n {
-            let (v0, v1) = unsafe { (load(src0.as_ptr().add(i)), load(src1.as_ptr().add(i))) };
-            unsafe { store(dst.as_mut_ptr().add(i), vxor(v0, reduce(vmul(vxor(v0, v1), &rp)))) };
-            i += 8;
-        }
-        while i < n {
-            let d = src0[i].xor(&src1[i]);
-            dst[i] = src0[i].xor(&unsafe { N::reduce(N::mul(&r, &d)) });
-            i += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn fold_pair_gf64(src0: &[GF2_64], src1: &[GF2_64], r: BinExt192, dst: &mut [BinExt192]) {
-        let n = dst.len();
-        let rv = splat(&r);
-        let mut i = 0;
-        while i + 8 <= n {
-            let (g0, g1) = unsafe { (load_g(src0.as_ptr().add(i)), load_g(src1.as_ptr().add(i))) };
-            let mut out = reduce(mul_g(rv, _mm512_xor_si512(g0, g1)));
-            out[0] = _mm512_xor_si512(out[0], g0);
-            unsafe { store(dst.as_mut_ptr().add(i), out) };
-            i += 8;
-        }
-        while i < n {
-            let mut v = unsafe { N::reduce(N::mul_gf64(&r, src0[i].0 ^ src1[i].0)) };
-            v.xor_word0(src0[i].0);
-            dst[i] = v;
-            i += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn scale(s: BinExt192, src: &[BinExt192], dst: &mut [BinExt192]) {
-        let n = dst.len();
-        let sp = pre(splat(&s));
-        let mut i = 0;
-        while i + 8 <= n {
-            let out = reduce(vmul(unsafe { load(src.as_ptr().add(i)) }, &sp));
-            unsafe { store(dst.as_mut_ptr().add(i), out) };
-            i += 8;
-        }
-        while i < n {
-            dst[i] = unsafe { N::reduce(N::mul(&s, &src[i])) };
-            i += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn mul_add(s: BinExt192, src: &[BinExt192], dst: &mut [BinExt192]) {
-        let n = dst.len();
-        let sp = pre(splat(&s));
-        let mut i = 0;
-        while i + 8 <= n {
-            let cur = unsafe { load(dst.as_ptr().add(i)) };
-            let prod = reduce(vmul(unsafe { load(src.as_ptr().add(i)) }, &sp));
-            unsafe { store(dst.as_mut_ptr().add(i), vxor(cur, prod)) };
-            i += 8;
-        }
-        while i < n {
-            dst[i] = dst[i].xor(&unsafe { N::reduce(N::mul(&s, &src[i])) });
-            i += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn dot2_shared_lhs(a: &[BinExt192], b0: &[BinExt192], b1: &[BinExt192]) -> [BinExt192; 2] {
-        let n = a.len();
-        let (mut c0, mut c1) = (zero(), zero());
-        let mut i = 0;
-        while i + 8 <= n {
-            let ap = pre(unsafe { load(a.as_ptr().add(i)) });
-            c0 = add(c0, vmul(unsafe { load(b0.as_ptr().add(i)) }, &ap));
-            c1 = add(c1, vmul(unsafe { load(b1.as_ptr().add(i)) }, &ap));
-            i += 8;
-        }
-        let (mut t0, mut t1) = (hsum(c0), hsum(c1));
-        while i < n {
-            unsafe {
-                t0 = N::add(t0, N::mul(&a[i], &b0[i]));
-                t1 = N::add(t1, N::mul(&a[i], &b1[i]));
-            }
-            i += 1;
-        }
-        unsafe { [N::reduce(t0), N::reduce(t1)] }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn dot3_shared_lhs(a: &[BinExt192], b0: &[BinExt192], b1: &[BinExt192], b2: &[BinExt192]) -> [BinExt192; 3] {
-        let n = a.len();
-        let (mut c0, mut c1, mut c2) = (zero(), zero(), zero());
-        let mut i = 0;
-        while i + 8 <= n {
-            let ap = pre(unsafe { load(a.as_ptr().add(i)) });
-            c0 = add(c0, vmul(unsafe { load(b0.as_ptr().add(i)) }, &ap));
-            c1 = add(c1, vmul(unsafe { load(b1.as_ptr().add(i)) }, &ap));
-            c2 = add(c2, vmul(unsafe { load(b2.as_ptr().add(i)) }, &ap));
-            i += 8;
-        }
-        let (mut t0, mut t1, mut t2) = (hsum(c0), hsum(c1), hsum(c2));
-        while i < n {
-            unsafe {
-                t0 = N::add(t0, N::mul(&a[i], &b0[i]));
-                t1 = N::add(t1, N::mul(&a[i], &b1[i]));
-                t2 = N::add(t2, N::mul(&a[i], &b2[i]));
-            }
-            i += 1;
-        }
-        unsafe { [N::reduce(t0), N::reduce(t1), N::reduce(t2)] }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn coset_fold_ext(
-        src: &[BinExt192],
-        r: BinExt192,
-        lut: &[[GF2_64; 256]; 4],
-        j_start: usize,
-        dst: &mut [BinExt192],
-    ) {
-        let n = dst.len();
-        let rv = splat(&r);
-        let mut tw = [0u64; 8];
-        let mut k = 0;
-        while k + 8 <= n {
-            for (u, t) in tw.iter_mut().enumerate() {
-                *t = twiddle(lut, j_start + k + u);
-            }
-            // SAFETY: `tw` is eight words.
-            let factor = [_mm512_xor_si512(rv[0], unsafe { _mm512_loadu_si512(tw.as_ptr().cast()) }), rv[1], rv[2]];
-            let (e, o) = unsafe { load_pairs(src.as_ptr().add(2 * k)) };
-            let out = vxor(e, reduce(vmul(vxor(e, o), &pre(factor))));
-            unsafe { store(dst.as_mut_ptr().add(k), out) };
-            k += 8;
-        }
-        while k < n {
-            let mut factor = r;
-            factor.xor_word0(twiddle(lut, j_start + k));
-            let d = src[2 * k].xor(&src[2 * k + 1]);
-            dst[k] = src[2 * k].xor(&unsafe { N::reduce(N::mul(&factor, &d)) });
-            k += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn lerp_gf64_ext(s_a: BinExt192, a: &[GF2_64], s_b: BinExt192, b: &[BinExt192], dst: &mut [BinExt192]) {
-        let n = dst.len();
-        let (sa, sbp) = (splat(&s_a), pre(splat(&s_b)));
-        let mut i = 0;
-        while i + 8 <= n {
-            let acc = add(mul_g(sa, unsafe { load_g(a.as_ptr().add(i)) }), vmul(unsafe { load(b.as_ptr().add(i)) }, &sbp));
-            unsafe { store(dst.as_mut_ptr().add(i), reduce(acc)) };
-            i += 8;
-        }
-        while i < n {
-            dst[i] = unsafe { N::reduce(N::add(N::mul_gf64(&s_a, a[i].0), N::mul(&s_b, &b[i]))) };
-            i += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn mul_slice(a: &[BinExt192], b: &[BinExt192], dst: &mut [BinExt192]) {
-        let n = dst.len();
-        let mut i = 0;
-        while i + 8 <= n {
-            let out = reduce(vmul(unsafe { load(a.as_ptr().add(i)) }, &pre(unsafe { load(b.as_ptr().add(i)) })));
-            unsafe { store(dst.as_mut_ptr().add(i), out) };
-            i += 8;
-        }
-        while i < n {
-            dst[i] = unsafe { N::reduce(N::mul(&a[i], &b[i])) };
-            i += 1;
-        }
-    }
-
-    /// Folds `1..k` of one fiber whose `2^(k-1)` symbols after fold 0 are in `buf`, in place;
-    /// `g[t]` is fold `t`'s factor at the fiber's first pair.
-    #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    unsafe fn fiber_rest(plan: &FiberFold<BinExt192>, g: &[BinExt192], buf: &mut [BinExt192]) -> BinExt192 {
-        let p = buf.as_mut_ptr();
-        for t in 1..plan.k {
-            let lo = &plan.lo[t];
-            let pairs = lo.len();
-            let gv = splat(&g[t]);
-            let mut q = 0;
-            // Pairs `q .. q + 8` read symbols `2 q .. 2 q + 16` and write `q .. q + 8`, which the
-            // pairs before them have read.
-            while q + 8 <= pairs {
-                let (e, o) = unsafe { load_pairs(p.add(2 * q)) };
-                let f = vxor(gv, unsafe { load(lo.as_ptr().add(q)) });
-                let out = vxor(e, reduce(vmul(vxor(e, o), &pre(f))));
-                unsafe { store(p.add(q), out) };
-                q += 8;
-            }
-            while q < pairs {
-                let (lo_s, hi_s) = (buf[2 * q], buf[2 * q + 1]);
-                buf[q] = lo_s.xor(&unsafe { N::reduce(N::mul(&g[t].xor(&lo[q]), &lo_s.xor(&hi_s))) });
-                q += 1;
-            }
-        }
-        buf[0]
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn fold_fibers_gf64(plan: &FiberFold<BinExt192>, first: usize, code: &[GF2_64], dst: &mut [BinExt192]) {
-        let k = plan.k;
-        if k < 4 {
-            // Fold 0 of a fiber of fewer than sixteen symbols does not fill a vector.
-            return unsafe { super::pclmul_avx2::fold_fibers_gf64(plan, first, code, dst) };
-        }
-        assert_eq!(code.len(), dst.len() << k);
-        let mut g = Vec::with_capacity(k);
-        for t in 0..k {
-            g.push(plan.at_fiber(t, first));
-        }
-        let mut buf = vec![BinExt192::ZERO; 1 << (k - 1)];
-        let lo0 = &plan.lo[0];
-        for i in 0..dst.len() {
-            let fiber = &code[i << k..(i + 1) << k];
-            let gv = splat(&g[0]);
-            for q in (0..lo0.len()).step_by(8) {
-                let (e, o) = unsafe { load_g_pairs(fiber.as_ptr().add(2 * q)) };
-                let f = vxor(gv, unsafe { load(lo0.as_ptr().add(q)) });
-                let mut out = reduce(mul_g(f, _mm512_xor_si512(e, o)));
-                out[0] = _mm512_xor_si512(out[0], e);
-                unsafe { store(buf.as_mut_ptr().add(q), out) };
-            }
-            dst[i] = unsafe { fiber_rest(plan, &g, &mut buf) };
-            if let Some(r) = plan.step(first + i) {
-                for t in 0..k {
-                    g[t] = g[t].xor(&plan.run[t][r]);
-                }
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn fold_fibers(plan: &FiberFold<BinExt192>, first: usize, code: &[BinExt192], dst: &mut [BinExt192]) {
-        let k = plan.k;
-        if k < 4 {
-            // Fold 0 of a fiber of fewer than sixteen symbols does not fill a vector.
-            return unsafe { super::pclmul_avx2::fold_fibers(plan, first, code, dst) };
-        }
-        assert_eq!(code.len(), dst.len() << k);
-        let mut g = Vec::with_capacity(k);
-        for t in 0..k {
-            g.push(plan.at_fiber(t, first));
-        }
-        let mut buf = vec![BinExt192::ZERO; 1 << (k - 1)];
-        let lo0 = &plan.lo[0];
-        for i in 0..dst.len() {
-            let fiber = &code[i << k..(i + 1) << k];
-            let gv = splat(&g[0]);
-            for q in (0..lo0.len()).step_by(8) {
-                let (e, o) = unsafe { load_pairs(fiber.as_ptr().add(2 * q)) };
-                let f = vxor(gv, unsafe { load(lo0.as_ptr().add(q)) });
-                let out = vxor(e, reduce(vmul(vxor(e, o), &pre(f))));
-                unsafe { store(buf.as_mut_ptr().add(q), out) };
-            }
-            dst[i] = unsafe { fiber_rest(plan, &g, &mut buf) };
-            if let Some(r) = plan.step(first + i) {
-                for t in 0..k {
-                    g[t] = g[t].xor(&plan.run[t][r]);
-                }
-            }
-        }
-    }
-
-    /// Eight elements through [`load`] and [`store`] (the tests' check of the plane layout).
-    #[cfg(test)]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn round_trip(src: &[BinExt192; 8]) -> [BinExt192; 8] {
-        let mut out = [BinExt192::ZERO; 8];
-        unsafe { store(out.as_mut_ptr(), load(src.as_ptr())) };
-        out
-    }
+    wide_kernels!("vpclmulqdq,avx2");
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1091,16 +1499,17 @@ mod arm_192 {
 #[cfg(target_arch = "aarch64")]
 kernels!(pmull, BinExt192, arm_192::Pmull192, "aes");
 
-/// Run a kernel on the best backend of this CPU ([`simd_level`]): `VPCLMULQDQ` on 256-bit
-/// registers has no kernels of its own here and runs the 128-bit ones.
+/// Run a kernel on the best backend of this CPU ([`simd_level`]).
 macro_rules! dispatch192 {
     ($f:ident($($arg:expr),*)) => {{
         #[cfg(target_arch = "x86_64")]
         match simd_level() {
             // SAFETY: AVX-512F, AVX-512VL, and VPCLMULQDQ were detected.
             SimdLevel::Avx512Vpclmul => return unsafe { avx512::$f($($arg),*) },
+            // SAFETY: VPCLMULQDQ and AVX2 were detected.
+            SimdLevel::VpclmulAvx2 => return unsafe { vpclmul::$f($($arg),*) },
             // SAFETY: PCLMULQDQ and AVX2 were detected.
-            SimdLevel::VpclmulAvx2 | SimdLevel::PclmulAvx2 => return unsafe { pclmul_avx2::$f($($arg),*) },
+            SimdLevel::PclmulAvx2 => return unsafe { pclmul_avx2::$f($($arg),*) },
             // SAFETY: PCLMULQDQ was detected.
             SimdLevel::Pclmul => return unsafe { pclmul::$f($($arg),*) },
             SimdLevel::Portable => {}
@@ -1115,6 +1524,13 @@ macro_rules! dispatch192 {
         unsafe { portable::$f($($arg),*) }
     }};
 }
+
+#[cfg(target_arch = "x86_64")]
+singles!(BinExt192, x86_192::Pclmul192Single, (), dispatch192);
+#[cfg(target_arch = "aarch64")]
+singles!(BinExt192, (), arm_192::Pmull192, dispatch192);
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+singles!(BinExt192, (), (), dispatch192);
 
 impl BinExt192 {
     pub const ZERO: Self = Self([GF2_64::ZERO; 3]);
@@ -1131,7 +1547,7 @@ impl BinExt192 {
     pub fn mul_gf64(self, s: GF2_64) -> Self {
         dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, 1);
         dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 3);
-        dispatch192!(mul_gf64(&self, s))
+        mul_gf64_1(&self, s)
     }
 
     /// `self * c` for a polynomial `c` in `GF(2)[X]` of degree below 8, by shifts (as
@@ -1158,7 +1574,7 @@ impl BinExt192 {
     pub fn square(self) -> Self {
         dsig_field::opcount::count(dsig_field::opcount::Op::ExtSquare, 1);
         dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 3);
-        dispatch192!(square(&self))
+        square1(&self)
     }
 
     /// `self^(2^(64 k))`, the Frobenius automorphism over `GF(2^64)`.
@@ -1305,7 +1721,7 @@ impl Mul for BinExt192 {
     fn mul(self, rhs: Self) -> Self {
         dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 1);
         dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 6);
-        dispatch192!(mul(&self, &rhs))
+        mul1(&self, &rhs)
     }
 }
 
@@ -1624,6 +2040,12 @@ impl ChallengeField for BinExt192 {
         dispatch192!(mul_slice(a, b, dst))
     }
 
+    fn product3_evals(a: &[Self], b: &[Self], c: &[Self]) -> [Self; 3] {
+        assert!(a.len() == b.len() && a.len() == c.len() && a.len().is_multiple_of(2));
+        count_products(6 * (a.len() / 2), 0);
+        dispatch192!(product3(a, b, c))
+    }
+
     fn fold_fibers_gf64(plan: &FiberFold<Self>, first: usize, code: &[GF2_64], dst: &mut [Self]) {
         assert_eq!(code.len(), dst.len() << plan.k);
         let pairs = dst.len() << (plan.k - 1);
@@ -1927,6 +2349,14 @@ mod tests {
                     let mut out = vec![BinExt192::ZERO; n];
                     $m::mul_slice(&a, &b, &mut out);
                     assert_eq!(out, want_ms, "{name} mul_slice");
+                    // Tables of every even length up to `n`, so each backend's tail runs at every remainder.
+                    for len in (0..=n).step_by(2) {
+                        let at = |t: &[BinExt192], j: usize, node: u64| t[2 * j] + schoolbook_mul(e(GF2_64(node)), t[2 * j] + t[2 * j + 1]);
+                        let want3 = [0u64, 2, 3].map(|node| {
+                            sum(&mut (0..len / 2).map(|j| schoolbook_mul(schoolbook_mul(at(&a, j, node), at(&b, j, node)), at(&want_scale, j, node))))
+                        });
+                        assert_eq!($m::product3(&a[..len], &b[..len], &want_scale[..len]), want3, "{name} product3 of {len}");
+                    }
                     for (plan, first, base, ext, want_base, want_ext) in &fiber_cases {
                         let mut out = vec![BinExt192::ZERO; want_base.len()];
                         $m::fold_fibers_gf64(plan, *first, base, &mut out);
@@ -1953,6 +2383,11 @@ mod tests {
                 let eight: [BinExt192; 8] = core::array::from_fn(|i| a[i]);
                 assert_eq!(unsafe { avx512::round_trip(&eight) }, eight, "avx512 plane layout");
                 check!(avx512);
+            }
+            if std::arch::is_x86_feature_detected!("vpclmulqdq") && std::arch::is_x86_feature_detected!("avx2") {
+                let two: [BinExt192; 2] = [a[0], a[1]];
+                assert_eq!(unsafe { vpclmul::round_trip(&two) }, two, "vpclmul lane layout");
+                check!(vpclmul);
             }
         }
         #[cfg(target_arch = "aarch64")]

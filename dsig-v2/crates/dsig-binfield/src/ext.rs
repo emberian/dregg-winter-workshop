@@ -109,6 +109,12 @@ pub trait ChallengeField:
     fn lerp_gf64_ext_slice(s_a: Self, a: &[GF2_64], s_b: Self, b: &[Self], dst: &mut [Self]);
     /// `dst[i] = a[i] b[i]`.
     fn mul_slice(a: &[Self], b: &[Self], dst: &mut [Self]);
+    /// A degree-3 product round of three tables (equal, even lengths): with `A_j(n) = a[2j] + n
+    /// (a[2j] + a[2j+1])` the line of pair `j` at the node `n` ([`dsig_field::Field::domain_node`]),
+    /// `[sum_j A_j(n) B_j(n) C_j(n) for n in 0, 2, 3]`: the message of
+    /// [`dsig_field::sumcheck::product_message`] of three factors. Two products a pair and node,
+    /// the second added unreduced; the nodes `X` and `X + 1` cost one shift a line.
+    fn product3_evals(a: &[Self], b: &[Self], c: &[Self]) -> [Self; 3];
     /// The folds of a [`FiberFold`] of a `GF(2^64)` codeword's fibers `first ..`.
     fn fold_fibers_gf64(plan: &FiberFold<Self>, first: usize, code: &[GF2_64], dst: &mut [Self]);
     /// [`Self::fold_fibers_gf64`] of a codeword over the field.
@@ -538,6 +544,34 @@ unsafe fn mul_slice_with<K: Backend>(a: &[K::E], b: &[K::E], dst: &mut [K::E]) {
     }
 }
 
+/// One pair's part of [`product3_with`]: the unreduced products of the three lines `p`, `q`, `r`
+/// (two entries each) at the nodes 0, 2 and 3. With `d = lo + hi`, the line is `lo + X d` at node
+/// 2 and `hi + X d` at node 3.
+#[inline(always)]
+unsafe fn product3_pair_with<K: Backend>(p: &[K::E], q: &[K::E], r: &[K::E]) -> [K::Acc; 3] {
+    unsafe {
+        let (xp, xq, xr) = (xor_limbs(&p[0], &p[1]).mul_x(), xor_limbs(&q[0], &q[1]).mul_x(), xor_limbs(&r[0], &r[1]).mul_x());
+        let at0 = K::mul(&K::reduce(K::mul(&p[0], &q[0])), &r[0]);
+        let at2 = K::mul(&K::reduce(K::mul(&xor_limbs(&p[0], &xp), &xor_limbs(&q[0], &xq))), &xor_limbs(&r[0], &xr));
+        let at3 = K::mul(&K::reduce(K::mul(&xor_limbs(&p[1], &xp), &xor_limbs(&q[1], &xq))), &xor_limbs(&r[1], &xr));
+        [at0, at2, at3]
+    }
+}
+
+#[inline(always)]
+unsafe fn product3_with<K: Backend>(a: &[K::E], b: &[K::E], c: &[K::E]) -> [K::E; 3] {
+    unsafe {
+        let (mut s0, mut s2, mut s3) = (K::zero(), K::zero(), K::zero());
+        for ((p, q), r) in a.chunks_exact(2).zip(b.chunks_exact(2)).zip(c.chunks_exact(2)) {
+            let [t0, t2, t3] = product3_pair_with::<K>(p, q, r);
+            s0 = K::add(s0, t0);
+            s2 = K::add(s2, t2);
+            s3 = K::add(s3, t3);
+        }
+        [K::reduce(s0), K::reduce(s2), K::reduce(s3)]
+    }
+}
+
 /// `k` consecutive pair folds of a codeword, taken fiber by fiber: a fiber is `2^k` consecutive
 /// symbols and folds to one. Fold `t` takes pair `j` of its codeword, `(lo, hi)`, to
 /// `lo + f_t(j) (lo + hi)`, where the factor is affine over `GF(2)` in the bits of the pair index:
@@ -672,14 +706,19 @@ unsafe fn fold_fibers_with<K: Backend>(plan: &FiberFold<K::E>, first: usize, cod
 macro_rules! kernels {
     ($m:ident, $E:ty, $backend:ty $(, $feature:literal)?) => {
         kernels!(@module $m, $E, $backend $(, $feature)?; {
+            // A build with the carryless multiply as a target feature takes single products inline
+            // (`singles!`); this entry is then for the tests.
+            #[allow(dead_code)]
             $(#[target_feature(enable = $feature)])?
             pub(super) unsafe fn mul(a: &$E, b: &$E) -> $E {
                 unsafe { mul_with::<$backend>(a, b) }
             }
+            #[allow(dead_code)]
             $(#[target_feature(enable = $feature)])?
             pub(super) unsafe fn mul_gf64(a: &$E, s: GF2_64) -> $E {
                 unsafe { mul_gf64_with::<$backend>(a, s) }
             }
+            #[allow(dead_code)]
             $(#[target_feature(enable = $feature)])?
             pub(super) unsafe fn square(a: &$E) -> $E {
                 unsafe { square_with::<$backend>(a) }
@@ -688,6 +727,8 @@ macro_rules! kernels {
     };
     ($m:ident, $E:ty, $backend:ty, $feature:literal, singles $singles:ident) => {
         kernels!(@module $m, $E, $backend, $feature; {
+            // For the tests, and for builds without the carryless multiply as a target feature.
+            #[allow(unused_imports)]
             pub(super) use super::$singles::{mul, mul_gf64, square};
         });
     };
@@ -804,6 +845,10 @@ macro_rules! kernels {
             $(#[target_feature(enable = $feature)])?
             pub(super) unsafe fn mul_slice(a: &[$E], b: &[$E], dst: &mut [$E]) {
                 unsafe { mul_slice_with::<$backend>(a, b, dst) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn product3(a: &[$E], b: &[$E], c: &[$E]) -> [$E; 3] {
+                unsafe { product3_with::<$backend>(a, b, c) }
             }
             $(#[target_feature(enable = $feature)])?
             pub(super) unsafe fn fold_fibers_gf64(plan: &FiberFold<$E>, first: usize, code: &[GF2_64], dst: &mut [$E]) {
@@ -1371,6 +1416,9 @@ mod wasm_simd128 {
     pub(super) unsafe fn mul_slice(a: &[BinExt], b: &[BinExt], dst: &mut [BinExt]) {
         unsafe { mul_slice_with::<WasmSimd128>(a, b, dst) }
     }
+    pub(super) unsafe fn product3(a: &[BinExt], b: &[BinExt], c: &[BinExt]) -> [BinExt; 3] {
+        unsafe { product3_with::<WasmSimd128>(a, b, c) }
+    }
     pub(super) unsafe fn fold_fibers_gf64(plan: &FiberFold, first: usize, code: &[GF2_64], dst: &mut [BinExt]) {
         unsafe { fold_fibers_gf64_with::<WasmSimd128>(plan, first, code, dst) }
     }
@@ -1456,6 +1504,11 @@ mod x86_simd {
                     _mm_loadl_epi64(ptr.add(4).cast()),
                 )
             };
+            mul_unreduced_xmm_body!(a01, a23, a4, b01, b23, b4)
+        }};
+        // The operands as registers: limbs `(0, 1)`, `(2, 3)` and `4` of each.
+        ($a01:expr, $a23:expr, $a4:expr, $b01:expr, $b23:expr, $b4:expr) => {{
+            let (a01, a23, a4, b01, b23, b4) = ($a01, $a23, $a4, $b01, $b23, $b4);
 
             let d0 = _mm_clmulepi64_si128::<0x00>(a01, b01);
             let d1 = _mm_clmulepi64_si128::<0x11>(a01, b01);
@@ -1595,6 +1648,50 @@ mod x86_simd {
         #[inline(always)]
         unsafe fn reduce(x: Self::Acc) -> BinExt {
             unsafe { reduce5_shifts(&x) }
+        }
+    }
+
+    /// [`Pclmul`] for one product on its own, inline in its caller (`singles!`): an operand's limbs
+    /// go to the registers word by word. A caller's operand is often a value just computed or
+    /// copied, in memory as narrower stores than a 16-byte load: such a load waits for the stores
+    /// to retire, a word load is forwarded.
+    pub(super) struct PclmulSingle;
+
+    impl Backend for PclmulSingle {
+        type E = BinExt;
+        type Acc = [__m128i; 5];
+        #[inline(always)]
+        unsafe fn zero() -> Self::Acc {
+            unsafe { Pclmul::zero() }
+        }
+        #[inline(always)]
+        unsafe fn add(x: Self::Acc, y: Self::Acc) -> Self::Acc {
+            unsafe { Pclmul::add(x, y) }
+        }
+        #[inline(always)]
+        unsafe fn mul(a: &BinExt, b: &BinExt) -> Self::Acc {
+            unsafe {
+                mul_unreduced_xmm_body!(
+                    _mm_set_epi64x(a.0[1].0 as i64, a.0[0].0 as i64),
+                    _mm_set_epi64x(a.0[3].0 as i64, a.0[2].0 as i64),
+                    _mm_set_epi64x(0, a.0[4].0 as i64),
+                    _mm_set_epi64x(b.0[1].0 as i64, b.0[0].0 as i64),
+                    _mm_set_epi64x(b.0[3].0 as i64, b.0[2].0 as i64),
+                    _mm_set_epi64x(0, b.0[4].0 as i64)
+                )
+            }
+        }
+        #[inline(always)]
+        unsafe fn mul_gf64(a: &BinExt, s: u64) -> Self::Acc {
+            unsafe { Pclmul::mul_gf64(a, s) }
+        }
+        #[inline(always)]
+        unsafe fn square(a: &BinExt) -> Self::Acc {
+            unsafe { Pclmul::square(a) }
+        }
+        #[inline(always)]
+        unsafe fn reduce(x: Self::Acc) -> BinExt {
+            unsafe { Pclmul::reduce(x) }
         }
     }
 
@@ -2164,6 +2261,8 @@ mod avx512_vpclmul {
     // on whatever narrower stores wrote the operand, and its masked store blocks the caller's
     // reload. Measured on Zen 5 (`kernel_bench`, "each" rows): 22 ns that way against 10 ns for
     // the 128-bit product, 14 against 5 for a `GF(2^64)` scalar, 17 against 5 for a square.
+    // For the tests, and for builds without the carryless multiply as a target feature.
+    #[allow(unused_imports)]
     pub(super) use super::pclmul_avx2::{mul, mul_gf64, square};
 
     #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
@@ -2767,6 +2866,46 @@ mod avx512_vpclmul {
         }
     }
 
+    /// Four elements times `X` of `GF(2^64)`, limb by limb.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    fn mul_x4(a: Ext4) -> Ext4 {
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+        fn mx(v: __m512i) -> __m512i {
+            let carry = _mm512_and_si512(_mm512_srai_epi64::<63>(v), _mm512_set1_epi64(crate::gf64::MOD_POLY_LOW as i64));
+            _mm512_xor_si512(_mm512_slli_epi64::<1>(v), carry)
+        }
+        Ext4(mx(a.0), mx(a.1), mx(a.2))
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    pub(super) unsafe fn product3(a: &[BinExt], b: &[BinExt], c: &[BinExt]) -> [BinExt; 3] {
+        let pairs = a.len() / 2;
+        let (mut c0, mut c2, mut c3) = unsafe { (zero4(), zero4(), zero4()) };
+        let mut j = 0usize;
+        while j + 4 <= pairs {
+            let (ae, ao) = unsafe { load4_pairs(a.as_ptr().add(2 * j)) };
+            let (be, bo) = unsafe { load4_pairs(b.as_ptr().add(2 * j)) };
+            let (ce, co) = unsafe { load4_pairs(c.as_ptr().add(2 * j)) };
+            let (xa, xb, xc) = unsafe { (mul_x4(xor_ext4(ae, ao)), mul_x4(xor_ext4(be, bo)), mul_x4(xor_ext4(ce, co))) };
+            c0 = unsafe { add4(c0, mul4(reduce4(mul4(ae, be)), ce)) };
+            c2 = unsafe { add4(c2, mul4(reduce4(mul4(xor_ext4(ae, xa), xor_ext4(be, xb))), xor_ext4(ce, xc))) };
+            c3 = unsafe { add4(c3, mul4(reduce4(mul4(xor_ext4(ao, xa), xor_ext4(bo, xb))), xor_ext4(co, xc))) };
+            j += 4;
+        }
+        let (mut t0, mut t2, mut t3) = (hxor_acc4(c0), hxor_acc4(c2), hxor_acc4(c3));
+        while j < pairs {
+            let r = 2 * j..2 * j + 2;
+            let t = unsafe { super::product3_pair_with::<super::x86_simd::PclmulAvx2>(&a[r.clone()], &b[r.clone()], &c[r]) };
+            t0 = add_single(t0, t[0]);
+            t2 = add_single(t2, t[1]);
+            t3 = add_single(t3, t[2]);
+            j += 1;
+        }
+        [reduce5_single(t0), reduce5_single(t2), reduce5_single(t3)]
+    }
+
     /// One element as `(limbs 0 and 1, limbs 2 and 3, limb 4)`.
     type Limbs3 = [__m128i; 3];
 
@@ -3064,14 +3203,19 @@ mod pmull {
     use super::arm_simd::Pmull;
     use super::*;
 
+    // Single products are inline where `aes` is a target feature (`singles!`); these entries are
+    // then for the tests.
+    #[allow(dead_code)]
     #[target_feature(enable = "aes")]
     pub(super) unsafe fn mul(a: &BinExt, b: &BinExt) -> BinExt {
         unsafe { mul_with::<Pmull>(a, b) }
     }
+    #[allow(dead_code)]
     #[target_feature(enable = "aes")]
     pub(super) unsafe fn mul_gf64(a: &BinExt, s: GF2_64) -> BinExt {
         unsafe { mul_gf64_with::<Pmull>(a, s) }
     }
+    #[allow(dead_code)]
     #[target_feature(enable = "aes")]
     pub(super) unsafe fn square(a: &BinExt) -> BinExt {
         unsafe { square_with::<Pmull>(a) }
@@ -3259,6 +3403,10 @@ mod pmull {
         }
     }
     #[target_feature(enable = "aes")]
+    pub(super) unsafe fn product3(a: &[BinExt], b: &[BinExt], c: &[BinExt]) -> [BinExt; 3] {
+        unsafe { product3_with::<Pmull>(a, b, c) }
+    }
+    #[target_feature(enable = "aes")]
     pub(super) unsafe fn fold_fibers_gf64(plan: &FiberFold, first: usize, code: &[GF2_64], dst: &mut [BinExt]) {
         unsafe { fold_fibers_gf64_with::<Pmull>(plan, first, code, dst) }
     }
@@ -3267,6 +3415,62 @@ mod pmull {
         unsafe { fold_fibers_with::<Pmull>(plan, first, code, dst) }
     }
 }
+
+/// One product on its own (`mul1`, `mul_gf64_1`, `square1` of field `$E`). Where the carryless
+/// multiply is a target feature of the build (x86-64 `pclmulqdq`, which `.cargo/config.toml` sets;
+/// aarch64 `aes`), it is the 128-bit backend inline at the call site: no read of the CPU's tier
+/// and no call, so a loop of `a * b` over a generic field is its 15 (or 6) carryless products and
+/// a reduction. A build without the feature chooses at run time, a call a product.
+macro_rules! singles {
+    ($E:ty, $x86:ty, $arm:ty, $dispatch:ident) => {
+        #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
+        type Single = $x86;
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        type Single = $arm;
+
+        #[cfg(any(all(target_arch = "x86_64", target_feature = "pclmulqdq"), all(target_arch = "aarch64", target_feature = "aes")))]
+        #[inline(always)]
+        fn mul1(a: &$E, b: &$E) -> $E {
+            // SAFETY: the backend's CPU feature is a target feature of this build.
+            unsafe { mul_with::<Single>(a, b) }
+        }
+        #[cfg(any(all(target_arch = "x86_64", target_feature = "pclmulqdq"), all(target_arch = "aarch64", target_feature = "aes")))]
+        #[inline(always)]
+        fn mul_gf64_1(a: &$E, s: GF2_64) -> $E {
+            // SAFETY: as `mul1`.
+            unsafe { mul_gf64_with::<Single>(a, s) }
+        }
+        #[cfg(any(all(target_arch = "x86_64", target_feature = "pclmulqdq"), all(target_arch = "aarch64", target_feature = "aes")))]
+        #[inline(always)]
+        fn square1(a: &$E) -> $E {
+            // SAFETY: as `mul1`.
+            unsafe { square_with::<Single>(a) }
+        }
+
+        #[cfg(not(any(all(target_arch = "x86_64", target_feature = "pclmulqdq"), all(target_arch = "aarch64", target_feature = "aes"))))]
+        #[inline(always)]
+        fn mul1(a: &$E, b: &$E) -> $E {
+            $dispatch!(mul(a, b))
+        }
+        #[cfg(not(any(all(target_arch = "x86_64", target_feature = "pclmulqdq"), all(target_arch = "aarch64", target_feature = "aes"))))]
+        #[inline(always)]
+        fn mul_gf64_1(a: &$E, s: GF2_64) -> $E {
+            $dispatch!(mul_gf64(a, s))
+        }
+        #[cfg(not(any(all(target_arch = "x86_64", target_feature = "pclmulqdq"), all(target_arch = "aarch64", target_feature = "aes"))))]
+        #[inline(always)]
+        fn square1(a: &$E) -> $E {
+            $dispatch!(square(a))
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+singles!(BinExt, x86_simd::PclmulSingle, (), dispatch);
+#[cfg(target_arch = "aarch64")]
+singles!(BinExt, (), arm_simd::Pmull, dispatch);
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+singles!(BinExt, (), (), dispatch);
 
 impl BinExt {
     pub const ZERO: Self = Self([GF2_64::ZERO; 5]);
@@ -3300,7 +3504,7 @@ impl BinExt {
     pub fn mul_gf64(self, s: GF2_64) -> Self {
         dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, 1);
         dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5);
-        dispatch!(mul_gf64(&self, s))
+        mul_gf64_1(&self, s)
     }
 
     /// `self * c` for a polynomial `c` in `GF(2)[X]` of degree below 8 (a small evaluation node):
@@ -3328,7 +3532,7 @@ impl BinExt {
     pub fn square(self) -> Self {
         dsig_field::opcount::count(dsig_field::opcount::Op::ExtSquare, 1);
         dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5);
-        dispatch!(square(&self))
+        square1(&self)
     }
 
     /// `self^(2^(64 * k))`, the Frobenius automorphism over `GF(2^64)`.
@@ -3492,7 +3696,7 @@ impl Mul for BinExt {
     fn mul(self, rhs: Self) -> Self {
         dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 1);
         dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15);
-        dispatch!(mul(&self, &rhs))
+        mul1(&self, &rhs)
     }
 }
 
@@ -3852,6 +4056,13 @@ impl ChallengeField for BinExt {
         dispatch!(mul_slice(a, b, dst))
     }
 
+    fn product3_evals(a: &[Self], b: &[Self], c: &[Self]) -> [Self; 3] {
+        assert!(a.len() == b.len() && a.len() == c.len() && a.len().is_multiple_of(2));
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 6 * (a.len() / 2) as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 90 * (a.len() / 2) as u64);
+        dispatch!(product3(a, b, c))
+    }
+
     /// The `k = plan.folds()` folds of the fibers `first ..` of a `GF(2^64)` codeword ([`FiberFold`]):
     /// `dst[i]` from the symbols `code[i 2^k .. (i + 1) 2^k]` of fiber `first + i`.
     fn fold_fibers_gf64(plan: &FiberFold<Self>, first: usize, code: &[GF2_64], dst: &mut [Self]) {
@@ -3992,6 +4203,11 @@ pub fn lerp_gf64_ext_slice<E: ChallengeField>(s_a: E, a: &[GF2_64], s_b: E, b: &
 /// Elementwise `dst[i] = a[i] b[i]`.
 pub fn mul_slice<E: ChallengeField>(a: &[E], b: &[E], dst: &mut [E]) {
     E::mul_slice(a, b, dst)
+}
+
+/// [`ChallengeField::product3_evals`]: a degree-3 product round's sums at the nodes 0, 2 and 3.
+pub fn product3_evals<E: ChallengeField>(a: &[E], b: &[E], c: &[E]) -> [E; 3] {
+    E::product3_evals(a, b, c)
 }
 
 /// The `k = plan.folds()` folds of the fibers `first ..` of a `GF(2^64)` codeword ([`FiberFold`]):
@@ -4500,6 +4716,14 @@ mod tests {
                     let mut out_ms = vec![BinExt::ZERO; n];
                     $m::mul_slice(&a, &b, &mut out_ms);
                     assert_eq!(out_ms, want_ms, "{name} mul_slice");
+                    // Tables of every even length up to `n`, so each backend's tail runs at every remainder.
+                    for len in (0..=n).step_by(2) {
+                        let at = |t: &[BinExt], j: usize, node: u64| t[2 * j] + schoolbook_mul(BinExt::from_gf64(GF2_64(node)), t[2 * j] + t[2 * j + 1]);
+                        let want3 = [0u64, 2, 3].map(|node| {
+                            sum(&mut (0..len / 2).map(|j| schoolbook_mul(schoolbook_mul(at(&a, j, node), at(&b, j, node)), at(&want_scale, j, node))))
+                        });
+                        assert_eq!($m::product3(&a[..len], &b[..len], &want_scale[..len]), want3, "{name} product3 of {len}");
+                    }
                     for (plan, first, base, ext, want_base, want_ext) in &fiber_cases {
                         let mut out = vec![BinExt::ZERO; want_base.len()];
                         $m::fold_fibers_gf64(plan, *first, base, &mut out);
