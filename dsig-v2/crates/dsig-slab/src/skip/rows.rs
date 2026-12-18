@@ -167,7 +167,7 @@ enum Src {
     /// `A`, `B`, `C` at the challenges bound so far, on the GPU, with the current round's
     /// `[t0, tinf]`, or the bind of the last challenge still on the device (`queued`).
     #[cfg(feature = "vulkan")]
-    Gpu { z: crate::gpu::ServiceZerocheck, sums: [BinExt; 2], queued: Option<(GpuRound, bool)> },
+    Gpu { z: crate::gpu::ServiceZerocheck, sums: [BinExt; 2], queued: Option<(GpuRound, bool)>, start: crate::slab::Span },
 }
 
 struct Region {
@@ -260,6 +260,7 @@ impl Region {
         fn gpu_err<T>(e: crate::gpu::dsig_vulkan::Error) -> T {
             panic!("Vulkan skip row rounds failed inside try_with_gpu scope: {e}")
         }
+        let start = crate::slab::Span::now();
         let mut z = gpu.into_zerocheck(&self.bitw).unwrap_or_else(gpu_err);
         if self.tau[0] == BinExt::ZERO || z.len() <= crate::gpu::ZEROCHECK_CPU_TAIL_ROWS {
             self.src = Src::Tables(Self::download(&z));
@@ -267,14 +268,20 @@ impl Region {
         }
         let (lo, hi) = self.gpu_factors(0);
         let sums = z.sums(lo, hi).wait().unwrap_or_else(gpu_err).expect("sums requested");
-        self.src = Src::Gpu { z, sums, queued: None };
+        self.src = Src::Gpu { z, sums, queued: None, start };
     }
 
     #[cfg(feature = "vulkan")]
     fn download(z: &crate::gpu::ServiceZerocheck) -> [Vec<BinExt>; 3] {
+        Self::download_ms(z).0
+    }
+
+    /// The tables on the host and the device's kernel milliseconds for them so far.
+    #[cfg(feature = "vulkan")]
+    fn download_ms(z: &crate::gpu::ServiceZerocheck) -> ([Vec<BinExt>; 3], f64) {
         let (tables, ms) = z.download().unwrap_or_else(|e| panic!("Vulkan skip row tables download failed inside try_with_gpu scope: {e}"));
         crate::gpu::record_zerocheck_kernel_ms(ms);
-        tables
+        (tables, ms)
     }
 
     /// Queue a GPU region's bind of its round (already counted in `self.round`) at `r`: the
@@ -294,13 +301,19 @@ impl Region {
     /// The queued bind's sums, or the tables on the host when the region leaves the device.
     #[cfg(feature = "vulkan")]
     fn collect_gpu(&mut self) {
-        let Src::Gpu { z, sums, queued } = &mut self.src else { return };
+        let Src::Gpu { z, sums, queued, start } = &mut self.src else { return };
         let Some((round, stay)) = queued.take() else { return };
         let next = round.wait().unwrap_or_else(|e| panic!("Vulkan skip row round failed inside try_with_gpu scope: {e}"));
         match next {
             Some(next) if stay => *sums = next,
             _ => {
-                let tables = Self::download(z);
+                let (tables, ms) = Self::download_ms(z);
+                let rows = 1usize << self.tau.len();
+                crate::slab::trace(
+                    "rows: GPU region",
+                    *start,
+                    format_args!("2^{} rows, {} rounds on the device, kernels {ms:.3} ms", rows.trailing_zeros(), self.round),
+                );
                 self.src = Src::Tables(tables);
             }
         }
