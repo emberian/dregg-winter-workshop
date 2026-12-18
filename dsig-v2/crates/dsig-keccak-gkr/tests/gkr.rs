@@ -213,35 +213,33 @@ fn committed_gkr_plus_binpcs_end_to_end() {
 fn instance_blocks_are_aligned_binary_digits() {
     assert_eq!(instance_blocks(293_020), vec![(0, 18), (1 << 18, 15)]);
     assert_eq!(table_instances(293_020), 1 << 19);
+    assert_eq!(instance_blocks(142_324), vec![(0, 17), (1 << 17, 14)]);
+    assert_eq!(instance_blocks(196_560), vec![(0, 17), (1 << 17, 16)]);
     for log in 0..21 {
         assert_eq!(instance_blocks(1 << log), vec![(0, log)]);
     }
-    assert_eq!(instance_blocks(17), vec![(0, 5)]);
-    assert_eq!(instance_blocks(300), vec![(0, 8), (256, 5), (288, 4)]);
-    for count in [3usize, 100, 1000, 4097, 80_000, 142_324, 196_560, 293_020, 1_000_001] {
+    assert_eq!(instance_blocks(300), vec![(0, 9)]);
+    assert_eq!(instance_blocks(8_200), vec![(0, 13), (1 << 13, 12)]);
+    for count in [3usize, 100, 1000, 4097, 8_193, 80_000, 142_324, 196_560, 293_020, 1_000_001] {
         let blocks = instance_blocks(count);
         let &(last, v) = blocks.last().unwrap();
         let covered = last + (1 << v);
-        assert!(covered >= count && covered - count < 16.max(count / 128), "{count}: {blocks:?}");
-        assert!(blocks.len() <= 9, "{count}: {blocks:?}");
-        for w in blocks.windows(2) {
-            assert!(w[0].1 > w[1].1 && w[1].0 == w[0].0 + (1 << w[0].1));
-        }
-        assert!(blocks.iter().all(|&(o, v)| o % (1 << v) == 0));
+        assert!(covered >= count && covered <= count.next_power_of_two() && blocks.len() <= 2, "{count}: {blocks:?}");
+        assert!(blocks.iter().all(|&(o, v)| o % (1 << v) == 0), "{count}: {blocks:?}");
     }
 }
 
-/// A batch of 300 permutations is three GKR blocks (256, 32, 16) over one table of 512 instances:
-/// the outputs are Keccak-f of the inputs, the proof decodes and verifies at 300, and not at a
-/// count whose blocks differ, nor with a byte of a block's GKR changed.
+/// A batch of 8,200 permutations is two GKR blocks (8,192 and 4,096) over one table of 16,384
+/// instances: the outputs are Keccak-f of the inputs, the proof decodes and verifies at 8,200,
+/// and not at a count whose blocks differ, nor with a byte of the second block's GKR changed.
 #[test]
 fn committed_batch_of_any_count() {
-    let inputs = random_states(300, 7);
+    let inputs = random_states(8_200, 7);
     let target = BinTarget::Classical128;
     let dest = dsig_binfield::Destination::Offchain;
     let (outs, proof) = prove_committed(Variant::Keccak24, &inputs, target, dest, &mut transcript()).unwrap();
-    assert_eq!(proof.gkr.len(), 3);
-    assert_eq!(outs.len(), 300);
+    assert_eq!(proof.gkr.len(), 2);
+    assert_eq!(outs.len(), 8_200);
     for (i, o) in inputs.iter().zip(&outs) {
         let mut s = *i;
         keccak_f(&mut s);
@@ -250,13 +248,13 @@ fn committed_batch_of_any_count() {
     let bytes = proof.to_bytes();
     let decoded = BatchCommitProof::from_bytes(&bytes, proof.pcs.digest_width).expect("round-trip decode");
     assert_eq!(decoded, proof);
-    verify_committed_with_target(Variant::Keccak24, 300, target, dest, &decoded.commitment, &decoded, &mut transcript()).unwrap();
-    assert!(verify_committed_with_target(Variant::Keccak24, 400, target, dest, &decoded.commitment, &decoded, &mut transcript()).is_err());
+    verify_committed_with_target(Variant::Keccak24, 8_200, target, dest, &decoded.commitment, &decoded, &mut transcript()).unwrap();
+    assert!(verify_committed_with_target(Variant::Keccak24, 12_289, target, dest, &decoded.commitment, &decoded, &mut transcript()).is_err());
     let second = 56 + 8 + decoded.gkr[0].to_bytes().len() + 8 + 40;
     let mut bad = bytes.clone();
     bad[second] ^= 1;
     if let Some(p) = BatchCommitProof::from_bytes(&bad, proof.pcs.digest_width) {
-        assert!(verify_committed_with_target(Variant::Keccak24, 300, target, dest, &decoded.commitment, &p, &mut transcript()).is_err());
+        assert!(verify_committed_with_target(Variant::Keccak24, 8_200, target, dest, &decoded.commitment, &p, &mut transcript()).is_err());
     }
 }
 
