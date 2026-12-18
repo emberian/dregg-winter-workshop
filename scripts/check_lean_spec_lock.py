@@ -8,6 +8,8 @@
     python3 scripts/check_lean_spec_lock.py --self-test          # negative-probe self-test of MetaM ArtifactGate
     python3 scripts/check_lean_spec_lock.py --kats [<exe>...]    # compiled known-answer checks
     python3 scripts/check_lean_spec_lock.py --tighten            # drop baseline slack that vanished
+    python3 scripts/check_lean_spec_lock.py --trust-table        # print what compiled Lean trusts of Rust
+    python3 scripts/check_lean_spec_lock.py --write-trust-table  # write it to docs/notes/compiled-lean-trust.md
 
 State lives in scripts/lean_spec_locks.json:
 
@@ -19,6 +21,18 @@ State lives in scripts/lean_spec_locks.json:
   other occurrence anywhere fails. Comments and string literals are stripped first, so prose that
   says "no sorry" is not a hit. Exceptions are added by hand with a reason, never by this script;
   ``--tighten`` only lowers ``max`` (or drops an entry) when occurrences went away.
+  ``@[extern]`` is counted (against ``max``) only on a declaration with a Lean body, where the proofs
+  see the body and compiled code runs the C, and for ``attribute [extern ...]``.
+* ``extern_interfaces``: per compiled module (Lean code that ``lean-c-link`` compiles to C and Rust
+  calls), the exact list of the operations Rust supplies to it, each ``{lean, symbol, rust, member,
+  model, meaning}``: the bodiless ``opaque``, its C symbol, the ``#[no_mangle]`` Rust function that
+  supplies it (``<repo path>::<fn>``, ``null`` while no crate links the module), the class member it
+  implements, the model instance whose member gives its meaning (the theorems are proved there,
+  ``null`` if none) and one line of what it must compute. An ``@[extern "s"] opaque n`` with no
+  ``:=`` passes iff ``(n, s)`` is listed for its file; there are no counts. ``--check`` also fails
+  on a stale entry, a Rust function, build script, class member or model instance that is not where
+  the entry says, a ``leaves_to_rust`` quotation no longer in its source, and a trust table on disk
+  that differs from the one these lists generate (``--write-trust-table``).
 * ``protected_constructions``: research constructions that must stay on disk (review 2026-12-08
   section 7). Each entry is a non-empty file and, for a Rust module, is declared with ``mod`` in its
   crate root, so a file that is present but no longer compiled also fails. An entry may carry
@@ -69,7 +83,18 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    STATE.write_text(json.dumps(state, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+    """Indented JSON, each `extern_interfaces` operation on one line (adding one is a one-line edit)."""
+    one_line: dict[str, str] = {}
+    shaped = json.loads(json.dumps(state))
+    for mod in shaped.get("extern_interfaces", {}).values():
+        for k, op in enumerate(mod["ops"]):
+            key = f"@op{len(one_line)}@"
+            one_line[f'"{key}"'] = json.dumps(op)
+            mod["ops"][k] = key
+    text = json.dumps(shaped, indent=2, sort_keys=False)
+    for key, op in one_line.items():
+        text = text.replace(key, op, 1)
+    STATE.write_text(text + "\n", encoding="utf-8")
 
 
 def sha256_of(path: Path) -> str:
@@ -176,10 +201,69 @@ def token_regex(tokens: list[str]) -> re.Pattern[str]:
     return re.compile("|".join(parts))
 
 
-def scan(state: dict) -> Counter:
+DECL_RX = re.compile(
+    r"\s*(?:(?:private|protected|noncomputable|partial|unsafe)\s+)*"
+    r"(opaque|def|theorem|lemma|abbrev|instance|axiom|structure|inductive|class|example)\b\s*([^\s:({\[]*)"
+)
+EXTERN_SYM_RX = re.compile(r'@\[[^\]]*?(?<![\w.])extern\b[^"\]]*"([^"]*)"')
+ATTRIBUTE_EXTERN_RX = re.compile(r"(?<![\w.])attribute\s*\[[^\]]*?(?<![\w.])extern(?![\w'])")
+
+
+def line_of(text: str, i: int) -> int:
+    return text.count("\n", 0, i) + 1
+
+
+def block_end(text: str, i: int) -> int:
+    """The end of the command that continues at ``i``: the next line starting in column 0."""
+    m = re.compile(r"\n(?=\S)").search(text, i)
+    return m.start() if m else len(text)
+
+
+def attr_end(text: str, i: int) -> int:
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] == "[":
+            depth += 1
+        elif text[j] == "]":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return len(text)
+
+
+def extern_site(raw: str, text: str, at: int) -> dict:
+    """The `@[... extern "s" ...]` whose `@[` is at ``at`` in the stripped ``text``: its line, its
+    symbol (read from ``raw``, where string literals survive) and the declaration it attributes."""
+    line = line_of(text, at)
+    raw_from = sum(len(s) for s in raw.splitlines(keepends=True)[: line - 1])
+    sm = EXTERN_SYM_RX.search(raw, raw_from, raw_from + 2000)
+    j = attr_end(text, at)
+    while True:
+        k = len(text) - len(text[j:].lstrip())
+        if text.startswith("@[", k):
+            j = attr_end(text, k)
+            continue
+        break
+    dm = DECL_RX.match(text, j)
+    keyword, name = (dm.group(1), dm.group(2)) if dm else ("?", "?")
+    body = text[dm.end() : block_end(text, dm.end())] if dm else ""
+    return {
+        "line": line,
+        "symbol": sm.group(1) if sm else None,
+        "keyword": keyword,
+        "name": name,
+        "interface": keyword == "opaque" and ":=" not in body and sm is not None,
+    }
+
+
+def scan(state: dict) -> tuple[Counter, list[dict]]:
+    """Token hits per (file, token), and every `@[extern]` site. An `@[extern "s"]` on a bodiless
+    `opaque` is an interface operation, checked against `extern_interfaces` and never counted; one on
+    a declaration with a body, and `attribute [extern ...]`, count as the token `@[extern]`."""
     ac = state["anticheat"]
     rx = token_regex(ac["tokens"])
     hits: Counter = Counter()
+    sites: list[dict] = []
     for root in ac["roots"]:
         base = REPO / root
         if not base.is_dir():
@@ -192,17 +276,26 @@ def scan(state: dict) -> Counter:
                     continue
                 p = Path(dp) / f
                 raw = p.read_text(encoding="utf-8")
-                if not rx.search(raw):  # stripping only removes hits, so no raw hit means none
+                if not rx.search(raw) and "extern" not in raw:  # stripping only removes hits
                     continue
                 text = strip_lean(raw)
                 for m in rx.finditer(text):
                     tok = m.group("w") if m.groupdict().get("w") else f"@[{m.group('a')}]"
+                    if tok == "@[extern]":
+                        site = extern_site(raw, text, m.start())
+                        site["file"] = rel(p)
+                        sites.append(site)
+                        if site["interface"]:
+                            continue
                     hits[(rel(p), tok)] += 1
-    return hits
+                for m in ATTRIBUTE_EXTERN_RX.finditer(text):
+                    sites.append({"file": rel(p), "line": line_of(text, m.start()), "symbol": None,
+                                  "keyword": "attribute", "name": "?", "interface": False})
+                    hits[(rel(p), "@[extern]")] += 1
+    return hits, sites
 
 
-def check_anticheat(state: dict) -> tuple[list[str], list[str]]:
-    hits = scan(state)
+def check_anticheat(state: dict, hits: Counter, sites: list[dict]) -> tuple[list[str], list[str]]:
     allowed = {(e["file"], e["token"]): e["max"] for e in state["anticheat"]["exceptions"]}
     errors, slack = [], []
     for (f, tok), count in sorted(hits.items()):
@@ -210,7 +303,16 @@ def check_anticheat(state: dict) -> tuple[list[str], list[str]]:
             errors.append(f"anticheat: proof root {f} does not exist")
             continue
         cap = allowed.get((f, tok), 0)
-        if count > cap:
+        if count > cap and tok == "@[extern]":
+            for s in sites:
+                if s["file"] == f and not s["interface"]:
+                    what = (f'`attribute [extern ...]` (put `@[extern "<symbol>"]` on a bodiless `opaque` instead)'
+                            if s["keyword"] == "attribute" else
+                            f'`@[extern "{s["symbol"]}"]` on `{s["keyword"]} {s["name"]}`, which has a Lean body '
+                            "(the proofs see the body, compiled code runs the C): make it a bodiless `opaque` "
+                            "listed in `extern_interfaces`")
+                    errors.append(f"anticheat: {f}:{s['line']}: {what} (baseline allows {cap} in this file)")
+        elif count > cap:
             errors.append(f"anticheat: {f}: {count} x `{tok}` (baseline allows {cap})")
     for (f, tok), cap in sorted(allowed.items()):
         have = hits.get((f, tok), 0)
@@ -220,7 +322,7 @@ def check_anticheat(state: dict) -> tuple[list[str], list[str]]:
 
 
 def do_tighten(state: dict) -> int:
-    hits = scan(state)
+    hits, _ = scan(state)
     kept = []
     for e in state["anticheat"]["exceptions"]:
         have = hits.get((e["file"], e["token"]), 0)
@@ -234,6 +336,262 @@ def do_tighten(state: dict) -> int:
     state["anticheat"]["exceptions"] = kept
     save_state(state)
     return 0
+
+
+# ---------------------------------------------------------------- extern interfaces (what compiled Lean trusts)
+
+
+TRUST_TABLE = REPO / "docs" / "notes" / "compiled-lean-trust.md"
+CLASS_REF_RX = re.compile(r"(?<![\w])(?:\w+\.)*(\w+)\b")
+RUST_FN_RX = (
+    r"#\[(?:unsafe\(no_mangle\)|no_mangle)\]\s*(?:(?://[^\n]*|#\[[^\]]*\])\s*)*"
+    r"(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?extern\s+\"C\"\s+fn\s+{name}\s*\("
+)
+
+
+def split_top(s: str) -> list[str]:
+    """``s`` split at the commas outside brackets."""
+    out, depth, cur = [], 0, []
+    for c in s:
+        if c in "([{⟨":
+            depth += 1
+        elif c in ")]}⟩":
+            depth -= 1
+        if c == "," and depth == 0:
+            out.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(c)
+    if "".join(cur).strip():
+        out.append("".join(cur).strip())
+    return out
+
+
+def lean_classes(text: str) -> dict[str, tuple[list[str], bool]]:
+    """Each class of a module: its own fields in order, and whether it extends another."""
+    out = {}
+    for m in re.finditer(r"^class\s+(\w+)\b([^\n]*)", text, re.M):
+        body = text[m.end() : block_end(text, m.end())]
+        out[m.group(1)] = (re.findall(r"^  ([A-Za-z_][\w']*)\s*:", body, re.M), "extends" in m.group(2))
+    return out
+
+
+def lean_instance(text: str, short: str, classes: dict) -> tuple[str, dict[str, str]] | None:
+    """The class an instance is of and the value it gives each field it defines (named in a `where`
+    block or a `{ .. with }`, or positional in `⟨..⟩`)."""
+    m = re.search(rf"^(?:noncomputable\s+)?instance\s+{re.escape(short)}\b", text, re.M)
+    if m is None:
+        return None
+    block = text[m.end() : block_end(text, m.end())]
+    head = re.split(r":=|\bwhere\b", block, maxsplit=1)[0]
+    cls = next((c.group(1) for c in CLASS_REF_RX.finditer(head.split(":", 1)[-1]) if c.group(1) in classes), None)
+    if cls is None:
+        return None
+    rest = block[len(head) :]
+    fields: dict[str, str] = {}
+    if rest.startswith("where"):
+        for f in re.finditer(r"^  ([A-Za-z_][\w']*)\b([^\n]*?):=\s*([^\n]*)", rest, re.M):
+            fields[f.group(1)] = f.group(3).strip()
+    else:
+        val = rest[2:].strip()
+        if val.startswith("⟨") and val.endswith("⟩") and not classes[cls][1]:
+            fields = dict(zip(classes[cls][0], split_top(val[1:-1])))
+        elif val.startswith("{") and val.endswith("}"):
+            for part in split_top(re.split(r"\swith\s", val[1:-1], maxsplit=1)[-1]):
+                if ":=" in part:
+                    k, v = part.split(":=", 1)
+                    fields[k.strip()] = v.strip()
+    return cls, fields
+
+
+def prose(text: str) -> str:
+    """Text with comment markers dropped and whitespace collapsed, to find a quotation in a source."""
+    return " ".join(" ".join(re.sub(r"^\s*(?://[!/]?)", "", ln) for ln in text.splitlines()).split())
+
+
+def lean_subpath(relpath: str) -> str:
+    """The module's path inside its Lake project, as a build script names it."""
+    parts = relpath.split("/")
+    return "/".join(parts[parts.index("lean") + 1 :])
+
+
+def check_extern_interfaces(state: dict, sites: list[dict]) -> list[str]:
+    ifaces = state.get("extern_interfaces", {})
+    errors: list[str] = []
+    seen: set[tuple[str, str, str]] = set()
+    for s in sites:
+        if not s["interface"]:
+            continue
+        f = s["file"]
+        listed = {o["lean"]: o["symbol"] for o in ifaces.get(f, {}).get("ops", [])}
+        if listed.get(s["name"]) == s["symbol"]:
+            seen.add((f, s["name"], s["symbol"]))
+        elif s["name"] in listed:
+            errors.append(
+                f"extern-interface: {f}:{s['line']}: `{s['name']}` is `@[extern \"{s['symbol']}\"]` but "
+                f"extern_interfaces lists it as `{listed[s['name']]}`: correct the entry (Rust function and "
+                "model operation with it) in the same commit as the operation"
+            )
+        else:
+            errors.append(
+                f"extern-interface: {f}:{s['line']}: `@[extern \"{s['symbol']}\"] opaque {s['name']}` is not in "
+                f"the module's list: add {{lean, symbol, rust, member, model, meaning}} for it under "
+                f"extern_interfaces[\"{f}\"] in scripts/lean_spec_locks.json, naming the Rust function that "
+                "supplies it and the model operation it must equal, in the same commit as the operation, "
+                "then run --write-trust-table"
+            )
+    build_scripts = sorted(rel(p) for p in REPO.glob("*/crates/*/build.rs"))
+    for f, mod in sorted(ifaces.items()):
+        p = REPO / f
+        if not p.is_file():
+            errors.append(f"extern-interface: {f} is listed but missing")
+            continue
+        text = strip_lean(p.read_text(encoding="utf-8"))
+        ns = mod["namespace"]
+        if not re.search(rf"^namespace\s+{re.escape(ns)}\s*$", text, re.M):
+            errors.append(f"extern-interface: {f} has no `namespace {ns}`")
+        sub = f'"{lean_subpath(f)}"'
+        linkers = [b for b in build_scripts if sub in (REPO / b).read_text(encoding="utf-8")]
+        want = [mod["linked_by"]] if mod["linked_by"] else []
+        if linkers != want:
+            errors.append(f"extern-interface: {f}: linked_by is {mod['linked_by']}, but {linkers or 'no build script'} links it")
+        classes = lean_classes(text)
+        supplied: dict[str, set[str]] = {}  # class field -> opaques an instance of this module gives it
+        for im in re.finditer(r"^instance\s+(\w+)", text, re.M):
+            inst = lean_instance(text, im.group(1), classes)
+            if inst:
+                for k, v in inst[1].items():
+                    supplied.setdefault(k, set()).add(v.split()[0] if v.split() else "")
+        models: dict[str, tuple[str, dict] | None] = {}
+        for o in mod["ops"]:
+            where = f"extern-interface: {f}: `{o['lean']}` (`{o['symbol']}`)"
+            if (f, o["lean"], o["symbol"]) not in seen:
+                errors.append(f"{where} is listed but no bodiless `@[extern \"{o['symbol']}\"] opaque {o['lean']}` "
+                              "is declared there: remove or correct the entry")
+            if (o["rust"] is None) != (mod["linked_by"] is None):
+                errors.append(f"{where}: rust is {o['rust']} while linked_by is {mod['linked_by']}")
+            if o["rust"]:
+                rpath, _, fn = o["rust"].rpartition("::")
+                rp = REPO / rpath
+                if fn != o["symbol"]:
+                    errors.append(f"{where}: a #[no_mangle] function's symbol is its name, and {o['rust']} is not `{o['symbol']}`")
+                elif not rp.is_file():
+                    errors.append(f"{where}: {rpath} does not exist")
+                elif not re.search(RUST_FN_RX.format(name=re.escape(fn)), rp.read_text(encoding="utf-8")):
+                    errors.append(f"{where}: {rpath} has no `#[unsafe(no_mangle)] ... extern \"C\" fn {fn}(`")
+            mns, _, field = o["member"].rpartition(".")
+            mns, _, cls = mns.rpartition(".")
+            if mns != ns or cls not in classes or field not in classes[cls][0]:
+                errors.append(f"{where}: member {o['member']} is not a field of a class of {ns}")
+            elif o["lean"] not in supplied.get(field, set()):
+                errors.append(f"{where}: no instance of {ns} gives `{field}` the operation `{o['lean']}`")
+            if o["model"] is None:
+                continue
+            if o["model"] not in models:
+                mns2, _, short = o["model"].rpartition(".")
+                models[o["model"]] = None
+                for mf in mod["model_files"]:
+                    mt = strip_lean((REPO / mf).read_text(encoding="utf-8")) if (REPO / mf).is_file() else ""
+                    if re.search(rf"^namespace\s+{re.escape(mns2)}\s*$", mt, re.M):
+                        found = lean_instance(mt, short, classes)
+                        if found:
+                            models[o["model"]] = found
+                            break
+                if models[o["model"]] is None:
+                    errors.append(f"{where}: model instance {o['model']} is not an instance of a class of {ns} in {mod['model_files']}")
+            got = models[o["model"]]
+            if got is not None and field not in got[1]:
+                errors.append(f"{where}: model instance {o['model']} does not define `{field}`")
+        for q in mod["leaves_to_rust"]:
+            src = REPO / q["source"]
+            if not src.is_file() or prose(q["text"]) not in prose(src.read_text(encoding="utf-8")):
+                errors.append(f"extern-interface: {f}: the leaves_to_rust quotation from {q['source']} is no longer "
+                              f"there (starts `{q['text'][:60]}`): quote the source as it now reads")
+    return errors
+
+
+def md_cell(s: str | None) -> str:
+    return "none" if s is None else s.replace("|", "\\|")
+
+
+def trust_table(state: dict, sites: list[dict]) -> str:
+    ifaces = state.get("extern_interfaces", {})
+    n = sum(len(m["ops"]) for m in ifaces.values())
+    out = [
+        "# What compiled Lean takes from Rust on trust",
+        "",
+        "Generated by `python3 scripts/check_lean_spec_lock.py --write-trust-table` from `extern_interfaces` in",
+        "`scripts/lean_spec_locks.json`; the fast gate's `--check` fails when this file differs from what the",
+        "lists generate. Edit the lists, not this file.",
+        "",
+        f"This is the complete list of what compiled Lean takes from Rust on trust: the {n} operations of the "
+        f"{len(ifaces)} Lean modules that `lean-c-link` compiles to C, each a bodiless "
+        "`@[extern \"<symbol>\", never_extract] opaque` that a `#[no_mangle]` Rust function supplies. The gate "
+        "accepts an `@[extern]` in the Lean projects only on such an operation and only when it is listed here "
+        "by name and symbol (no counts), and refuses `@[extern]` on a declaration with a Lean body, and "
+        "`implemented_by`, as before. Adding an operation is a reviewed edit of the module's list, with the "
+        "Rust function and the model operation it must equal, in the commit that adds it.",
+        "",
+        "Every theorem named `*_model`, `receive_sound` or `*_mle` about these modules (and every other theorem "
+        "about their compiled definitions) is proved at a model instance named below, whose operations are "
+        "Lean functions (the model column names the instance member), and is silent on these rows: that the Rust "
+        "function behind each symbol computes its model operation on the values its handles name is assumed, "
+        "not proved. Below each table, quoted from the module documentation, is what else the theorems leave "
+        "to the Rust that calls the module.",
+    ]
+    for f, mod in sorted(ifaces.items(), key=lambda kv: kv[1]["namespace"]):
+        ops = mod["ops"]
+        models = sorted({o["model"] for o in ops if o["model"]})
+        rust_files = sorted({o["rust"].rpartition("::")[0] for o in ops if o["rust"]})
+        out += [
+            "",
+            f"## `{mod['namespace']}`",
+            "",
+            f"`{f}`; linked by {('`' + mod['linked_by'] + '`') if mod['linked_by'] else 'no crate yet'}; "
+            f"Rust: {', '.join('`' + r + '`' for r in rust_files) or 'none'}; "
+            f"model: {', '.join('`' + m + '`' for m in models) or 'none'}.",
+            "",
+            mod["models"],
+            "",
+            "| Lean | C symbol | Rust function | model operation | meaning |",
+            "|---|---|---|---|---|",
+        ]
+        for o in ops:
+            member = o["member"][len(mod["namespace"]) + 1 :]
+            model = member if o["model"] else None
+            if o["model"] and len(models) > 1:
+                model = f"{member} of {o['model']}"
+            rust = o["rust"].rpartition("::")[2] if o["rust"] else None
+            out.append(f"| `{o['lean']}` | `{o['symbol']}` | {md_cell(rust and '`' + rust + '`')} | "
+                       f"{md_cell(model and '`' + model + '`')} | {md_cell(o['meaning'])} |")
+        if mod["leaves_to_rust"]:
+            out += ["", "What else the theorems leave to Rust:", ""]
+            for q in mod["leaves_to_rust"]:
+                out.append(f"* {q['text']} (`{q['source']}`)")
+    bodied = [e for e in state["anticheat"]["exceptions"] if e["token"] == "@[extern]"]
+    if bodied:
+        out += [
+            "",
+            "## Lean definitions that run as C",
+            "",
+            "Declarations with a Lean body and an `@[extern]`: the proofs see the body, compiled code runs the C, "
+            "so that the C agrees with the body is assumed. Each file is a baseline exception of the anticheat "
+            "list, with its reason.",
+            "",
+            "| file | Lean | C symbol | reason |",
+            "|---|---|---|---|",
+        ]
+        for e in bodied:
+            for st in (x for x in sites if x["file"] == e["file"] and not x["interface"]):
+                out.append(f"| `{e['file']}` | `{st['name']}` | {md_cell(st['symbol'] and '`' + st['symbol'] + '`')} | "
+                           f"{md_cell(e['reason'])} |")
+    return "\n".join(out) + "\n"
+
+
+def check_trust_table(state: dict, sites: list[dict]) -> list[str]:
+    if not TRUST_TABLE.is_file() or TRUST_TABLE.read_text(encoding="utf-8") != trust_table(state, sites):
+        return [f"extern-interface: {rel(TRUST_TABLE)} differs from extern_interfaces: run --write-trust-table"]
+    return []
 
 
 # ---------------------------------------------------------------- protected constructions
@@ -434,6 +792,8 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true", help="run MetaM ArtifactGate negative-probe self-test (catches Theatre of Teeth)")
     ap.add_argument("--kats", nargs="*", metavar="EXE", help="run the compiled known-answer checks (all kat_exes if none named)")
     ap.add_argument("--tighten", action="store_true", help="lower anti-cheat baseline caps to what the tree now has")
+    ap.add_argument("--trust-table", action="store_true", help="print the table of what compiled Lean trusts of Rust")
+    ap.add_argument("--write-trust-table", action="store_true", help=f"write that table to {rel(TRUST_TABLE)}")
     args = ap.parse_args()
     state = load_state()
 
@@ -441,6 +801,13 @@ def main() -> int:
         return do_lock(state, args.lock)
     if args.tighten:
         return do_tighten(state)
+    if args.trust_table:
+        sys.stdout.write(trust_table(state, scan(state)[1]))
+        return 0
+    if args.write_trust_table:
+        TRUST_TABLE.write_text(trust_table(state, scan(state)[1]), encoding="utf-8")
+        print(f"wrote {rel(TRUST_TABLE)}")
+        return 0
     if (
         not args.check
         and args.axioms is None
@@ -455,8 +822,11 @@ def main() -> int:
         errors += run_artifact_self_test()
     if args.check:
         errors += check_spec_locks(state)
-        ac_errors, slack = check_anticheat(state)
+        hits, sites = scan(state)
+        ac_errors, slack = check_anticheat(state, hits, sites)
         errors += ac_errors
+        errors += check_extern_interfaces(state, sites)
+        errors += check_trust_table(state, sites)
         errors += check_constructions(state)
         art_errors, art_checked = check_artifact_theorems(state, require_built=False)
         errors += art_errors
@@ -465,6 +835,8 @@ def main() -> int:
         print(
             f"spec-lock: {len(state['spec_locks'])} specs, "
             f"anticheat: {len(state['anticheat']['roots'])} roots / {len(state['anticheat']['exceptions'])} baseline exceptions, "
+            f"extern interfaces: {len(state.get('extern_interfaces', {}))} modules / "
+            f"{sum(len(m['ops']) for m in state.get('extern_interfaces', {}).values())} operations, "
             f"constructions: {len(state['protected_constructions'])} entries, "
             f"artifact-theorems: {len(state.get('artifact_theorems', []))} manifest ({art_checked} .olean-verified)"
         )
