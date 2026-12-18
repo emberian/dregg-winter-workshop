@@ -401,6 +401,10 @@ noncomputable instance axShadow (env : ArxCSound.Env F) (lim : Limbs F) :
     ⟨st, t.log ++ absorbVals lim (st.s.drop t.st.s.length)⟩
   draw t := ⟨(ArxCSound.model env).draw t.st, t.log ++ [.draw (env.ch.getD t.st.d zero)]⟩
   assertZero t h := { t with st := (ArxCSound.model env).assertZero t.st h }
+  eqPush t b n := { t with st := (ArxCSound.model env).eqPush t.st b n }
+  dot t := (ArxCSound.model env).dot t.st
+  vadd t x y z n := { t with st := (ArxCSound.model env).vadd t.st x y z n }
+  msum t := (ArxCSound.model env).msum t.st
 
 end arx
 

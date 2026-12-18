@@ -13,6 +13,18 @@
 //! * `ax_skip_pt(j)`: [`skip::SkipDomain::point`] `j` for `j < 256` (Lean `skipPoint`);
 //!   `ax_pin_pt(i)`: `pin_point[i]` for `i < 8` (Lean `pinPoint`). Past them the evaluation
 //!   fails.
+//! * `ax_eq_push(tk, b, n)`: pushes `eq(x_b .. x_{b+n-1}, i)` for `i < 2^n`, the low variable
+//!   first (`poly::eq_table`), `x` the public scratch entries `b .. b + n` below the token `tk`,
+//!   which is the list's length; the token after them. `n <= 24`.
+//! * `ax_dot(tk, xb, yb, n)`: `sum_{i < n} x_{xb+i} y_{yb+i}` over scratch entries below `tk`.
+//! * `ax_vadd(tk, xb, yb, zb, n)`: pushes `x_{xb+i} + y_{yb+i} + z_{zb+i}` for `i < n`, entries
+//!   below `tk`, which is the list's length; the token after them.
+//! * `ax_msum(tk, xb, x, n)`: `sum_{b < n, bit b of x} e_{xb+b}` over entries below `tk`,
+//!   `n <= 64`.
+//!
+//!   A run at or past the token, a token that is not the list's length where these push, or a
+//!   bound exceeded fails the evaluation ([`Arena::eq_push`], [`Arena::dot`], [`Arena::vadd`],
+//!   [`Arena::msum`]).
 //!
 //! What a hiding run ([`crate::hidden::Recorder`]) carries, in order: the skip message (128
 //! values), the row rounds (three values each), every part's finals `A~ B~ C~` (three per part),
@@ -267,6 +279,10 @@ trait AxOps {
     fn op_recv(&mut self, tk: u64, tag: u64, k: u64) -> u64;
     fn op_draw(&mut self, tk: u64) -> u64;
     fn op_assert_zero(&mut self, tk: u64, h: u64) -> u64;
+    fn op_eq_push(&mut self, tk: u64, b: u64, n: u64) -> u64;
+    fn op_dot(&mut self, tk: u64, xb: u64, yb: u64, n: u64) -> u64;
+    fn op_vadd(&mut self, tk: u64, xb: u64, yb: u64, zb: u64, n: u64) -> u64;
+    fn op_msum(&mut self, tk: u64, xb: u64, x: u64, n: u64) -> u64;
 }
 
 impl<A: Algebra> AxOps for Arena<'_, A> {
@@ -312,6 +328,18 @@ impl<A: Algebra> AxOps for Arena<'_, A> {
     }
     fn op_assert_zero(&mut self, tk: u64, h: u64) -> u64 {
         self.assert_zero(tk, h)
+    }
+    fn op_eq_push(&mut self, tk: u64, b: u64, n: u64) -> u64 {
+        self.eq_push(tk, b, n)
+    }
+    fn op_dot(&mut self, tk: u64, xb: u64, yb: u64, n: u64) -> u64 {
+        self.dot(tk, xb, yb, n)
+    }
+    fn op_vadd(&mut self, tk: u64, xb: u64, yb: u64, zb: u64, n: u64) -> u64 {
+        self.vadd(tk, xb, yb, zb, n)
+    }
+    fn op_msum(&mut self, tk: u64, xb: u64, x: u64, n: u64) -> u64 {
+        self.msum(tk, xb, x, n)
     }
 }
 
@@ -406,6 +434,26 @@ unsafe extern "C" fn ax_draw(cx: u64, tk: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ax_assert_zero(cx: u64, tk: u64, h: u64) -> u64 {
     unsafe { ops(cx) }.op_assert_zero(tk, h)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_eq_push(cx: u64, tk: u64, b: u64, n: u64) -> u64 {
+    unsafe { ops(cx) }.op_eq_push(tk, b, n)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_dot(cx: u64, tk: u64, xb: u64, yb: u64, n: u64) -> u64 {
+    unsafe { ops(cx) }.op_dot(tk, xb, yb, n)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_vadd(cx: u64, tk: u64, xb: u64, yb: u64, zb: u64, n: u64) -> u64 {
+    unsafe { ops(cx) }.op_vadd(tk, xb, yb, zb, n)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_msum(cx: u64, tk: u64, xb: u64, x: u64, n: u64) -> u64 {
+    unsafe { ops(cx) }.op_msum(tk, xb, x, n)
 }
 
 #[cfg(test)]

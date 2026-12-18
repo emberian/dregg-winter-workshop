@@ -447,7 +447,7 @@ theorem tw0 (hok : ArxC.wordsOk (Wd env.w) = true) (t : Tok env) (cw : UInt64) (
     (i j : UInt64) (hi : i.toNat < 4) (hj : j.toNat < 2) (b : Nat) (hb : b < wdOf env.w) :
     (ArxC.tw (H := Model env) t cw i j (UInt64.ofNat b) : E) = mul (sideC γ i.toNat) (base j.toNat b) := by
   obtain ⟨s, d, n, ok⟩ := t
-  have h := tw_eq env hok ⟨s, d, n, ok⟩ cw base γ hlen hcw htw [] i j hi hj b hb
+  have h := tw_eq env hok ⟨s, d, n, ok⟩ cw base γ (by have := hlen; omega) hcw htw [] i j hi hj b hb
   simpa using h
 
 /-- **`wdot`**: the side table `i` summed over the set bits of `x`. -/
@@ -459,15 +459,25 @@ theorem wdot_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t : Tok env) (cw : UInt6
     (ArxC.wdot (H := Model env) t cw i j x : E) =
       sumTo (fun b => mul (bitVal (x.toNat.testBit b)) (mul (sideC γ i.toNat) (base j.toNat b))) (wdOf env.w) := by
   have hW := wdOf_pos env.w hok
+  have hm : ((2 * i + j) * ArxC.wOf (Model env)).toNat = (2 * i.toNat + j.toNat) * wdOf env.w := by
+    rw [UInt64.toNat_mul, u_add (by rw [UInt64.toNat_mul]; simp; omega), UInt64.toNat_mul,
+      show (2 : UInt64).toNat = 2 from rfl, Nat.mod_eq_of_lt (show 2 * i.toNat < 2 ^ 64 by omega)]
+    exact Nat.mod_eq_of_lt (by
+      have : (2 * i.toNat + j.toNat) * wdOf env.w ≤ 9 * 64 := Nat.mul_le_mul (by omega) hW.2
+      change (2 * i.toNat + j.toNat) * wdOf env.w < 2 ^ 64; omega)
+  have h9 : (2 * i.toNat + j.toNat) * wdOf env.w ≤ 9 * 64 := Nat.mul_le_mul (by omega) hW.2
+  have hc : (cw + (2 * i + j) * ArxC.wOf (Model env)).toNat = cw.toNat + (2 * i.toNat + j.toNat) * wdOf env.w := by
+    rw [u_add (by rw [hm]; omega), hm]
   unfold ArxC.wdot
-  rw [sum_eq]
+  rw [msum_def]
   refine sumTo_congr _ fun b hb => ?_
   change b < wdOf env.w at hb
-  rw [testBit_eq x b (by omega)]
   cases x.toNat.testBit b
-  · simp only [Bool.false_eq_true, ite_false, bitVal, zero_mul]; rfl
+  · simp only [Bool.false_eq_true, ite_false, bitVal, zero_mul]
   · simp only [ite_true, bitVal, one_mul]
-    exact tw0 env hok t cw base γ hlen hcw htw i j hi hj b hb
+    rw [← tw0 env hok t cw base γ hlen hcw htw i j hi hj b hb]
+    unfold ArxC.tw
+    rw [get_def, hc, u_add (by rw [hc, u_ofNat (by omega)]; omega), hc, u_ofNat (by omega)]
 
 /-- The zero slot. -/
 abbrev x0 : Nat → Bool := fun _ => false
