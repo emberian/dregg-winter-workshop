@@ -43,6 +43,114 @@ theorem addw_eq (a b : Word) : sext32 (lo32 a + lo32 b) = ((a + b) <<< (32 + 0))
 theorem subw_eq (a b : Word) : sext32 (lo32 a - lo32 b) = ((a - b) <<< (32 + 0)).sshiftRight (32 + 0) := by
   rw [← lo32_sub, ← sext_lo]
 
+/-! ## The multiplier's laws -/
+
+theorem mulHigh_eq (x y : Word) : mulHigh x y = MOp.eval .mulhu x y := by
+  apply BitVec.eq_of_toNat_eq
+  have hx := x.isLt
+  have hy := y.isLt
+  have hxy : x.toNat * y.toNat < 2 ^ 128 := by
+    calc x.toNat * y.toNat < 2 ^ 64 * 2 ^ 64 := Nat.mul_lt_mul'' hx hy
+      _ = 2 ^ 128 := by rw [← Nat.pow_add]
+  have h1 : x.toNat < 2 ^ 128 := Nat.lt_trans hx (by decide)
+  have h2 : y.toNat < 2 ^ 128 := Nat.lt_trans hy (by decide)
+  simp only [mulHigh, MOp.eval, BitVec.toNat_ofNat, BitVec.extractLsb'_toNat, BitVec.toNat_mul,
+    BitVec.toNat_setWidth, Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2, Nat.mod_eq_of_lt hxy,
+    Nat.shiftRight_eq_div_pow]
+
+section mul
+variable {s0 : State} {inp : List Word} {b : B} (hl : inp.length = b.nin)
+include hl
+
+theorem whole_res {i : Nat} (hi : i < (b.vals inp).length) :
+    b.Ext (b.whole i).1 ∧ (b.whole i).2 < ((b.whole i).1.vals inp).length ∧
+      ((b.whole i).1.vals inp).getD (b.whole i).2 0 = (b.vals inp).getD i 0 := by
+  have hcopy : b.Ext (b.push (.copy i)).1 ∧ (b.push (.copy i)).2 < ((b.push (.copy i)).1.vals inp).length ∧
+      ((b.push (.copy i)).1.vals inp).getD (b.push (.copy i)).2 0 = (b.vals inp).getD i 0 :=
+    ⟨B.push_ext _ _, by rw [push_len hl, B.push_idx hl]; omega, by rw [push_get hl]; rfl⟩
+  unfold B.whole
+  split
+  · exact ⟨B.Ext.refl _, hi, rfl⟩
+  · split <;> first | exact ⟨B.Ext.refl _, hi, rfl⟩ | exact hcopy
+
+/-- The multiplier pair holds the low and the high word of the product of the operands' values. -/
+theorem mulPair_res {x y : Sym} {b' : B} {lo hi : Nat} (h : b.mulPair x y = some (b', lo, hi))
+    (hx : x.Ok (b.vals inp)) (hy : y.Ok (b.vals inp)) :
+    b.Ext b' ∧ lo < (b'.vals inp).length ∧ hi < (b'.vals inp).length ∧
+      (b'.vals inp).getD lo 0 = x.val s0 (b.vals inp) * y.val s0 (b.vals inp) ∧
+      (b'.vals inp).getD hi 0 = mulHigh (x.val s0 (b.vals inp)) (y.val s0 (b.vals inp)) := by
+  unfold B.mulPair at h
+  obtain ⟨⟨b1, i⟩, h1, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨b2, j⟩, h2, h⟩ := Option.map_eq_some_iff.1 h
+  simp only [Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl, rfl⟩ := h
+  obtain ⟨e1, li, vi⟩ := asReg_res (s0 := s0) hl h1 hx
+  have hl1 : inp.length = b1.nin := by rw [e1.1]; exact hl
+  have hy1 := Sym.ok_ext (s0 := s0) e1 hy
+  obtain ⟨e2, lj, vj⟩ := asReg_res (s0 := s0) hl1 h2 hy1.1
+  have hl2 : inp.length = b2.nin := by rw [e2.1]; exact hl1
+  obtain ⟨t2, ht2⟩ := e2.vals (inp := inp)
+  have li2 : i < (b2.vals inp).length := by rw [ht2, List.length_append]; omega
+  obtain ⟨u1, u2, u3⟩ := whole_res hl2 li2
+  have hlu : inp.length = (b2.whole i).1.nin := by rw [u1.1]; exact hl2
+  obtain ⟨tu, htu⟩ := u1.vals (inp := inp)
+  have lj2 : j < ((b2.whole i).1.vals inp).length := by rw [htu, List.length_append]; omega
+  obtain ⟨v1, v2, v3⟩ := whole_res hlu lj2
+  have hlv : inp.length = ((b2.whole i).1.whole j).1.nin := by rw [v1.1]; exact hlu
+  obtain ⟨tv, htv⟩ := v1.vals (inp := inp)
+  -- the operands' values in the state before the products
+  have xi : (((b2.whole i).1.whole j).1.vals inp).getD (b2.whole i).2 0 = x.val s0 (b.vals inp) := by
+    rw [htv, getD_append_lt u2, u3, ht2, getD_append_lt li, vi]
+  have yj : (((b2.whole i).1.whole j).1.vals inp).getD ((b2.whole i).1.whole j).2 0 =
+      y.val s0 (b.vals inp) := by
+    rw [v3, htu, getD_append_lt lj, vj, hy1.2]
+  let B3 := ((b2.whole i).1.whole j).1
+  have hl3 : inp.length = (B3.push (.mul (b2.whole i).2 ((b2.whole i).1.whole j).2)).1.nin := by
+    rw [B.push_nin]; exact hlv
+  refine ⟨e1.trans (e2.trans (u1.trans (v1.trans ((B.push_ext _ _).trans (B.push_ext _ _))))), ?_, ?_, ?_, ?_⟩
+  · rw [push_len hl3, push_len hlv, B.push_idx hlv]; omega
+  · rw [push_len hl3, B.push_idx hl3]; omega
+  · rw [push_get_lt hl3 _ (by rw [push_len hlv, B.push_idx hlv]; omega), push_get hlv]
+    simp only [evalOp, xi, yj]
+  · have lu3 : (b2.whole i).2 < (B3.vals inp).length := by
+      show _ < (((b2.whole i).1.whole j).1.vals inp).length
+      rw [htv, List.length_append]; omega
+    rw [push_get hl3]
+    simp only [evalOp]
+    rw [push_get_lt hlv _ lu3, push_get_lt hlv _ v2, xi, yj]
+
+theorem mul_res {x y : Sym} {p : B × Sym} (h : b.mul x y = some p) (hx : x.Ok (b.vals inp))
+    (hy : y.Ok (b.vals inp)) : Res (s0 := s0) inp b p (x.val s0 (b.vals inp) * y.val s0 (b.vals inp)) := by
+  have gen : ∀ q, b.mulPair x y = some q → (q.1, Sym.reg q.2.1 ones) = p →
+      Res (s0 := s0) inp b p (x.val s0 (b.vals inp) * y.val s0 (b.vals inp)) := by
+    rintro ⟨b', lo, hi⟩ hq rfl
+    obtain ⟨e, l1, -, v1, -⟩ := mulPair_res (s0 := s0) hl hq hx hy
+    exact ⟨e, ⟨l1, mask_ones _⟩, by simp only [Sym.val]; exact v1⟩
+  cases x <;> cases y <;> simp only [B.mul, Option.some.injEq] at h <;>
+    first
+    | (subst h; exact Res.self trivial rfl)
+    | (obtain ⟨q, hq, he⟩ := Option.map_eq_some_iff.1 h; exact gen q hq he)
+
+theorem mulhu_res {x y : Sym} {p : B × Sym} (h : b.mulhu x y = some p) (hx : x.Ok (b.vals inp))
+    (hy : y.Ok (b.vals inp)) :
+    Res (s0 := s0) inp b p (MOp.eval .mulhu (x.val s0 (b.vals inp)) (y.val s0 (b.vals inp))) := by
+  have gen : ∀ q, b.mulPair x y = some q → (q.1, Sym.reg q.2.2 ones) = p →
+      Res (s0 := s0) inp b p (MOp.eval .mulhu (x.val s0 (b.vals inp)) (y.val s0 (b.vals inp))) := by
+    rintro ⟨b', lo, hi⟩ hq rfl
+    obtain ⟨e, -, l2, -, v2⟩ := mulPair_res (s0 := s0) hl hq hx hy
+    exact ⟨e, ⟨l2, mask_ones _⟩, by simp only [Sym.val]; exact v2.trans (mulHigh_eq _ _)⟩
+  cases x <;> cases y <;> simp only [B.mulhu, Option.some.injEq] at h <;>
+    first
+    | (subst h; exact Res.self trivial rfl)
+    | (obtain ⟨q, hq, he⟩ := Option.map_eq_some_iff.1 h; exact gen q hq he)
+
+end mul
+
+theorem lo32_mul (a b : Word) : lo32 (a * b) = lo32 a * lo32 b := BitVec.setWidth_mul _ _ (by decide)
+
+theorem mulw_eq (a b : Word) : sext32 (lo32 a * lo32 b) = ((a * b) <<< (32 + 0)).sshiftRight (32 + 0) := by
+  rw [← lo32_mul, ← sext_lo]
+
 section laws
 variable {s0 : State} {inp : List Word} {b : B}
 
@@ -113,8 +221,17 @@ theorem Op2.sym_res {f : Op2} {x y : Sym} {p : B × Sym} (hl : inp.length = b.ni
       have r2 := shlSar_res (s0 := s0) (r1.nin hl) h2 r1.2.1
       rw [r1.2.2, ← subw_eq] at r2
       exact Res.seq r1 r2
-  | m op => simp [Op2.sym] at h
-  | mw op => simp [Op2.sym] at h
+  | m op =>
+    cases op <;> simp only [Op2.sym, reduceCtorEq] at h
+    · exact mul_res hl h hx hy
+    · exact mulhu_res hl h hx hy
+  | mw op =>
+    cases op <;> simp only [Op2.sym, reduceCtorEq] at h
+    obtain ⟨p1, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+    have r1 := mul_res (s0 := s0) hl h1 hx hy
+    have r2 := shlSar_res (s0 := s0) (r1.nin hl) h2 r1.2.1
+    rw [r1.2.2, ← mulw_eq] at r2
+    exact Res.seq r1 r2
 
 end laws
 

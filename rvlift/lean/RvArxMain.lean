@@ -163,6 +163,23 @@ def tryReps (e : Elf) (pub : List (BitVec 8)) (g : Seg) (cfg : Cfg) (L : Lifted)
     let some A' := A.next L k | throw s!"instance {k}: a value of the final state is not known to the receiver"
     tryReps e pub g cfg L r (k + 1) A' (acc.push ⟨L.prog, ls, ps⟩)
 
+/-- The first instruction of a region the lifter refuses, found by bisecting on the prefix that
+lifts: its index, pc and decoding. `none` when every instruction lifts and the region's end does
+not. -/
+def firstRefusal (cfg : Cfg) (pc : Word) (n : Nat) (dirs : List Bool) : Option (Nat × Word × Option Instr) :=
+  Id.run do
+    let ok (k : Nat) : Bool := (liftN cfg k (St.start cfg pc) dirs).isSome
+    if ok n then return none
+    let mut lo := 0
+    let mut hi := n
+    for _ in [0:64] do
+      if hi - lo ≤ 1 then break
+      let mid := (lo + hi) / 2
+      if ok mid then lo := mid else hi := mid
+    match liftN cfg lo (St.start cfg pc) dirs with
+    | some (σ, _) => return some (lo, σ.pc, decode (cfg.code σ.pc))
+    | none => return none
+
 /-- The segment for a region whose first instance starts in abstract state `A` and machine state
 `s`: every register and byte `A` knows is taken as a constant, except those on which a later
 instance disagrees (`tryReps`), found by lifting again. -/
@@ -180,7 +197,9 @@ partial def segOf (e : Elf) (c : DCache) (pub : List (BitVec 8)) (A : AState) (s
   let g : Seg := { pc, n, dirs, reps, srcs := w.srcs.toList, known, drop := dByte }
   let cfg := segCfg e A g
   let some L := lift cfg pc n dirs
-    | throw s!"region {pc.toHex} ({n} instructions) does not lift (an instruction or operand the lifter does not take)"
+    | match firstRefusal cfg pc n dirs with
+      | some (k, p, i) => throw s!"region {pc.toHex} ({n} instructions) does not lift: instruction {k} at {p.toHex}, {repr i}, is one the lifter does not take with these operands"
+      | none => throw s!"region {pc.toHex} ({n} instructions) does not lift: every instruction lifts, the region's end does not (pending conditions or a store over its code)"
   let L := L.flat
   match ← tryReps e pub g cfg L reps k A #[] with
   | .inr (A', insts) => return (g, L, A', insts)

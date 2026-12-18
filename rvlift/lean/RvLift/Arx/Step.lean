@@ -132,6 +132,22 @@ theorem B.ltu_ok : POk (b.ltu x y) := by
   · exact ⟨_, rfl, rfl⟩
   all_goals exact B.op2_ok b (by rfl) (by rfl) _ _
 
+theorem B.mulPair_some : ∃ q, b.mulPair x y = some q := by
+  rcases Sym.plain_cases hx with ⟨c, rfl⟩ | ⟨i, m, rfl⟩ <;>
+    rcases Sym.plain_cases hy with ⟨d, rfl⟩ | ⟨j, n, rfl⟩ <;> exact ⟨_, rfl⟩
+
+theorem B.mul_ok : POk (b.mul x y) := by
+  obtain ⟨q, hq⟩ := B.mulPair_some b hx hy
+  rcases Sym.plain_cases hx with ⟨c, rfl⟩ | ⟨i, m, rfl⟩ <;>
+    rcases Sym.plain_cases hy with ⟨d, rfl⟩ | ⟨j, n, rfl⟩ <;>
+    first | exact ⟨_, rfl, rfl⟩ | exact ⟨_, by simp only [B.mul, hq, Option.map_some], rfl⟩
+
+theorem B.mulhu_ok : POk (b.mulhu x y) := by
+  obtain ⟨q, hq⟩ := B.mulPair_some b hx hy
+  rcases Sym.plain_cases hx with ⟨c, rfl⟩ | ⟨i, m, rfl⟩ <;>
+    rcases Sym.plain_cases hy with ⟨d, rfl⟩ | ⟨j, n, rfl⟩ <;>
+    first | exact ⟨_, rfl, rfl⟩ | exact ⟨_, by simp only [B.mulhu, hq, Option.map_some], rfl⟩
+
 end ops
 
 section ops1
@@ -399,7 +415,8 @@ def _root_.RvLift.Isa.Op1.total : Op1 → Bool
 def _root_.RvLift.Isa.Op2.total : Op2 → Bool
   | .r op => op == .add || op == .sub || op == .xor || op == .or || op == .and || op == .sltu
   | .rw op => op == .addw || op == .subw
-  | .m _ | .mw _ => false
+  | .m op => op == .mul || op == .mulhu
+  | .mw op => op == .mulw
 
 /-- A term of taken operators, without loads. -/
 def _root_.RvLift.Isa.Term.total : Term → Bool
@@ -749,8 +766,14 @@ theorem Op2.sym_plain {f : Op2} (hf : f.total = true) (b : B) {x y : Sym} (hx : 
     cases op <;> simp [Op2.total] at hf <;> simp only [Op2.sym]
     · exact POk.bind (B.add_ok b hx hy) fun p hp => B.shlSar_ok _ hp 0 0
     · exact POk.bind (B.sub_ok b hx hy) fun p hp => B.shlSar_ok _ hp 0 0
-  | m op => simp [Op2.total] at hf
-  | mw op => simp [Op2.total] at hf
+  | m op =>
+    cases op <;> simp [Op2.total] at hf <;> simp only [Op2.sym]
+    · exact B.mul_ok b hx hy
+    · exact B.mulhu_ok b hx hy
+  | mw op =>
+    cases op <;> simp [Op2.total] at hf
+    simp only [Op2.sym]
+    exact POk.bind (B.mul_ok b hx hy) fun p hp => B.shlSar_ok _ hp 0 0
 
 /-- A machine state to read the operators' laws at. -/
 def State.zero : State := ⟨0, fun _ => 0, fun _ => 0, [], [], .running⟩
@@ -777,8 +800,8 @@ theorem Op2.sym_const {f : Op2} (hf : f.total = true) (b : B) (x y : Word) :
     cases f with
     | r op => cases op <;> simp [Op2.total] at hf <;> simp [Op2.sym, B.add, B.sub, B.xor, B.or, B.and, B.ltu]
     | rw op => cases op <;> simp [Op2.total] at hf <;> simp [Op2.sym, B.add, B.sub, B.shlSar]
-    | m op => simp [Op2.total] at hf
-    | mw op => simp [Op2.total] at hf
+    | m op => cases op <;> simp [Op2.total] at hf <;> simp [Op2.sym, B.mul, B.mulhu]
+    | mw op => cases op <;> simp [Op2.total] at hf; simp [Op2.sym, B.mul, B.shlSar]
   have r := Op2.sym_res (s0 := State.zero) (inp := List.replicate b.nin 0) (by simp) hc trivial trivial
   rw [hc]
   exact congrArg (fun c => some (b, Sym.const c)) r.2.2
@@ -1427,7 +1450,9 @@ theorem mixed_received {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)}
 `addi a0, a0, 1; sd a0, 8(sp); ld a1, 8(sp); mul a0, a0, a1` at `0x1000`, from the entry state
 with `a0` the output word `0` of an earlier instance: the first three are instances `1`, `2` and
 `3`, each reading the one before's output word (the store's value is its instance's output, and
-the load reads that eight-byte store as its input word), and the product has no region. -/
+the load reads that eight-byte store as its input word), and the product is instance `4`: both
+operands are input words, which the multiplier reads whole, so its program is the `mul`, `mulhi`
+pair. -/
 
 /-- Little-endian bytes of instruction words. -/
 def wordBytes (ws : List (BitVec 32)) : ByteArray :=
@@ -1451,7 +1476,10 @@ def stepRun : Option (AState × List (Inst (Prog 64))) := do
 #guard (stepRun.map fun r => r.2.length) == some 3
 #guard (stepRun.map fun r => r.2.map (·.links)) == some [[.out 0 0], [.out 1 0], [.out 2 0]]
 #guard (stepRun.map fun r => r.1.reg 11) == some (.out 3 0)
-#guard (stepRun.bind fun r => stepNext stepExample [] r.1 4 false).isNone
-#guard covers (.mul .mul 10 10 11) == false
+#guard ((stepRun.bind fun r => stepNext stepExample [] r.1 4 false).map fun r =>
+  r.2.map fun x => (x.tmpl.ops.map fun o => match o with
+    | .mul .. => 1 | .mulhi .. => 2 | .copy _ => 3 | _ => 0)) == some [[1, 2]]
+#guard covers (.mul .mul 10 10 11) && covers (.mul .mulhu 10 10 11) && covers (.mulw .mulw 10 10 11) &&
+  !covers (.mul .mulh 10 10 11) && !covers (.mul .div 10 10 11)
 
 end RvLift.Arx
