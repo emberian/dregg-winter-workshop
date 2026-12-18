@@ -476,15 +476,25 @@ fn fill_arx_slots(
     data: &mut [u64],
 ) {
     for (group, co) in arx_groups(circuits).iter().zip(arx_cos) {
-        let mut inputs: Vec<Vec<u64>> = group
+        // The group's instances in block order, read in parallel: `firsts[j]` the first instance
+        // of block `j`.
+        let firsts: Vec<usize> = group
             .blocks
             .iter()
-            .flat_map(|&(c, k)| {
-                let (b, witness) = (&circuits[c].arx[k], witnesses[c]);
-                (0..b.instances.len()).map(move |i| b.inputs_of(witness, i))
+            .scan(0usize, |n, &(c, k)| {
+                let first = *n;
+                *n += circuits[c].arx[k].instances.len();
+                Some(first)
             })
             .collect();
-        inputs.resize(group.capacity(), vec![0; group.program.inputs]);
+        let inputs = par::map_range(group.capacity(), 1 << 10, |i| {
+            if i >= group.instances {
+                return vec![0; group.program.inputs];
+            }
+            let j = firsts.partition_point(|&f| f <= i) - 1;
+            let (c, k) = group.blocks[j];
+            circuits[c].arx[k].inputs_of(witnesses[c], i - firsts[j])
+        });
         co.fill(layout, &inputs, data);
     }
 }
