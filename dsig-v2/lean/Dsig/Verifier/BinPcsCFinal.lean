@@ -293,10 +293,11 @@ its value last. -/
 theorem mleGo_model (rb : Nat) (rc : Nat → E) : ∀ (n j : Nat) (pre v : List E) (tk : Tok), tk.s = pre ++ v →
     (∀ j', j ≤ j' → j' < j + n → rb + 2 * j' < pre.length ∧ pre.getD (rb + 2 * j') zero = rc j') →
     pre.length + 2 * v.length < 2 ^ 61 → j + n < 2 ^ 32 →
-    ∃ mid, mleGo (H := W) (UInt64.ofNat rb) (UInt64.ofNat j) (UInt64.ofNat n) (UInt64.ofNat pre.length)
-        (UInt64.ofNat v.length) tk = { tk with s := tk.s ++ mid ++ [mleEval v ((List.range' j n).map rc)] }
+    ∃ mid, mid.length ≤ v.length ∧ mleGo (H := W) (UInt64.ofNat rb) (UInt64.ofNat j) (UInt64.ofNat n)
+        (UInt64.ofNat pre.length) (UInt64.ofNat v.length) tk =
+          { tk with s := tk.s ++ mid ++ [mleEval v ((List.range' j n).map rc)] }
   | 0, j, pre, v, tk, hs, _, hb, _ => by
-    refine ⟨[], ?_⟩
+    refine ⟨[], Nat.zero_le _, ?_⟩
     rw [mleGo]
     simp only [not_lt_zero', ↓reduceDIte]
     show { tk with s := tk.s ++ [show E from ((if UInt64.ofNat v.length == 0 then Ops.zero else
@@ -334,7 +335,7 @@ theorem mleGo_model (rb : Nat) (rc : Nat → E) : ∀ (n j : Nat) (pre v : List 
       rw [List.length_map, length_pairsOf]
     rw [← hv', show UInt64.ofNat pre.length + UInt64.ofNat v.length = UInt64.ofNat (pre ++ v).length by
       rw [ofNat_add, List.length_append]]
-    obtain ⟨mid, hmid⟩ := mleGo_model rb rc n (j + 1) (pre ++ v)
+    obtain ⟨mid, hml, hmid⟩ := mleGo_model rb rc n (j + 1) (pre ++ v)
       ((pairsOf v).map fun (ab : E × E) => add ab.1 (mul (show E from
         Ops.get (H := W) tk (UInt64.ofNat rb + 2 * UInt64.ofNat j)) (sub ab.2 ab.1)))
       { tk with s := tk.s ++ (pairsOf v).map fun (ab : E × E) => add ab.1 (mul (show E from
@@ -343,16 +344,18 @@ theorem mleGo_model (rb : Nat) (rc : Nat → E) : ∀ (n j : Nat) (pre v : List 
         exact ⟨by simp; omega, by rw [getD_prefix _ _ _ a1, a2]⟩)
       (by simp [List.length_append, List.length_map, length_pairsOf]; omega) (by omega)
     refine ⟨(pairsOf v).map (fun (ab : E × E) => add ab.1 (mul (show E from
-        Ops.get (H := W) tk (UInt64.ofNat rb + 2 * UInt64.ofNat j)) (sub ab.2 ab.1))) ++ mid, hmid.trans ?_⟩
+        Ops.get (H := W) tk (UInt64.ofNat rb + 2 * UInt64.ofNat j)) (sub ab.2 ab.1))) ++ mid, ?_, hmid.trans ?_⟩
+    · simp only [List.length_append, List.length_map, length_pairsOf] at hml ⊢; omega
     simp only [List.append_assoc, List.range'_succ, List.map_cons, mleEval]
     erw [hr]
 
 /-- **The compiled `P_low~(r_tail)`** (`finalEvalOf`): from a scratch list holding the
-coordinates `rc j` at `rb + 2 j`, `finalEvalC` pushes `finalEvalOf fv pf.final` at them, last. -/
+coordinates `rc j` at `rb + 2 j`, `finalEvalC` pushes `finalEvalOf fv pf.final` at them, last,
+after at most `2^fv (fv + 2)` other values. -/
 theorem finalEvalC_model (fv : Nat) (hfv : fv ≤ 16) (hfin : 2 ^ fv ≤ pf.final.length) (rb n : Nat) (rc : Nat → E)
     (tk : Tok) (hrc : ∀ j < n, rb + 2 * j < tk.s.length ∧ tk.s.getD (rb + 2 * j) zero = rc j)
     (hlen : tk.s.length < 2 ^ 40) (hn : n < 2 ^ 32) :
-    ∃ mid, finalEvalC (H := W) (UInt64.ofNat rb) (UInt64.ofNat fv) (UInt64.ofNat n) tk =
+    ∃ mid, mid.length ≤ 2 ^ fv * (fv + 2) ∧ finalEvalC (H := W) (UInt64.ofNat rb) (UInt64.ofNat fv) (UInt64.ofNat n) tk =
       { tk with s := tk.s ++ mid ++ [finalEvalOf fv pf.final ((List.range n).map rc)] } := by
   have hp16' : 2 ^ fv ≤ 2 ^ 16 := Nat.pow_le_pow_right (by decide) hfv
   have hN : ((1 : UInt64) <<< UInt64.ofNat fv) = UInt64.ofNat (2 ^ fv) := by
@@ -380,7 +383,7 @@ theorem finalEvalC_model (fv : Nat) (hfv : fv ≤ 16) (hfin : 2 ^ fv ≤ pf.fina
   have hb : UInt64.ofNat tk.s.length + UInt64.ofNat (2 ^ fv) * UInt64.ofNat fv = UInt64.ofNat (tk.s ++ X).length := by
     rw [ofNat_mul, ofNat_add, List.length_append, hXl]
   rw [hb, ← hhcl]
-  obtain ⟨mid, hmid⟩ := mleGo_model words pf claims rb rc n 0 (tk.s ++ X) (hcLayers fv 1 v0)
+  obtain ⟨mid, hml, hmid⟩ := mleGo_model words pf claims rb rc n 0 (tk.s ++ X) (hcLayers fv 1 v0)
     { ({ tk with s := tk.s ++ v0 } : Tok) with s := ({ tk with s := tk.s ++ v0 } : Tok).s ++ layers fv 1 v0 } hs'
     (fun j' _ h2 => by
       obtain ⟨a1, a2⟩ := hrc j' (by omega)
@@ -388,7 +391,10 @@ theorem finalEvalC_model (fv : Nat) (hfv : fv ≤ 16) (hfin : 2 ^ fv ≤ pf.fina
     (by
       have : 2 ^ fv * fv ≤ 2 ^ 16 * 16 := Nat.mul_le_mul hp16 hfv
       simp [hXl, hhcl]; omega) (by omega)
-  refine ⟨v0 ++ layers fv 1 v0 ++ mid, hmid.trans ?_⟩
+  have hll := layers_length (2 ^ fv) fv 1 v0 (by decide) hv0l ⟨1, by simp⟩
+  refine ⟨v0 ++ layers fv 1 v0 ++ mid, ?_, hmid.trans ?_⟩
+  · simp only [List.length_append, hv0l, hll, hhcl] at hml ⊢
+    rw [Nat.mul_add]; omega
   simp only [List.append_assoc, ← List.range_eq_range']
   congr 3
   unfold finalEvalOf hcTransform
