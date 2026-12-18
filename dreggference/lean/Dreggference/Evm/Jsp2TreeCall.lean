@@ -6,14 +6,26 @@ import Dreggference.Evm.Zku1KeccakCall
 # The merged opening of `Jsp2Tree`, from the first byte
 
 `Jsp2Tree.prog`'s one route, `binVerifyJsp2Tree(bytes)`, checks a merged Merkle opening of tree 0,
-height 17, in the Keccak suite at 32-byte digests. This module relates the bytecode to
-`BinPcsVerify.rootFromOpening (.keccak 32) 0 17`.
+height 17, in the Keccak suite at 32-byte digests. `binVerifyJsp2Tree_call` runs the bytes
+`EvmProg.compile` returns in Jaune from `pc = 0` and says: whenever the call returns normally,
+`rootFromOpening (.keccak 32) 0 17` of the opening's leaves and siblings is `some r`, and the
+output is the word `1` exactly when the call data's root is `r`, `0` otherwise. A return of `1`
+therefore means the opening reaches the root.
 
 The pure half: the program compacts each level in place over rows `(index, digest)` with plain
-indices; `passRows` is that pass as a list function and `levels` the 17 passes.
-`climb_rows` and `climbAll_rows` show they are `BinPcsVerify.climb` / `climbAll` on the heap
-indices `2^r + index` the specification uses, and `rootFromOpening_rows` reduces
-`rootFromOpening` to `levels`.
+indices; `passRows` is that pass as a list function and `levels` the 17 passes. `climb_rows` and
+`climbAll_rows` show they are `BinPcsVerify.climb` / `climbAll` on the heap indices `2^r + index`
+the specification uses, and `rootFromOpening_rows` reduces `rootFromOpening` to `levels`.
+
+The program half, through `Tactics.hoare_to_jaune_run`: `parent_line`/`parent_spec` (one parent is
+one `passRows` step on the rows in memory, `RowsAt`), `pass_line` (a level), `climb_line` (17
+levels), `leaf_step`/`leaves_line` (the records hashed into rows, indices checked below `2^17` and
+increasing), `verify_body` (the checks and the comparison with the root), `main_line` (dispatch).
+
+Not proved: that the call returns (gas is not bounded, and the loops allow the evaluator's fuel
+fault), nor the converse direction, that every well-formed opening whose `rootFromOpening` is
+`some r` gets a normal return rather than a revert or halt. Checks that fail revert, and the
+result predicate allows every ending other than a normal return.
 -/
 
 namespace Dreggference.Evm.Jsp2TreeCall
@@ -1495,6 +1507,156 @@ theorem sib_slices (sibs : List Bytes) (hs : ∀ x ∈ sibs, x.length = 32) (res
   have hl := hs _ (List.getElem_mem hj)
   rw [List.sliceD, hd, List.append_assoc, List.takeD_eq_take _ (by simp [hl]), id, List.take_left' hl]
 
-#assert_std_axioms climb_rows climbAll_rows rootFromOpening_rows
+theorem len_flatMap {α : Type} (f : α → Bytes) (n : Nat) :
+    ∀ l : List α, (∀ x ∈ l, (f x).length = n) → (l.flatMap f).length = n * l.length
+  | [], _ => by simp
+  | x :: l, h => by
+    rw [List.flatMap_cons, List.length_append, h x List.mem_cons_self,
+      len_flatMap f n l (fun y hy => h y (List.mem_cons_of_mem _ hy)), List.length_cons, Nat.mul_succ,
+      Nat.add_comm]
+
+theorem route : ∃ L fb, Jsp2Tree.prog.main = EvmDsl.selectorDispatch L fb ∧
+    firstMatch (selVal "binVerifyJsp2Tree(bytes)") L = some verifyS :=
+  ⟨_, _, prog_main, by unfold firstMatch; exact ite_eq_left rfl⟩
+
+/-- The outcome of a `binVerifyJsp2Tree` call: a normal return is the word `1` or `0` and says
+the opening's root is `some r` and whether the call data's root is `r`; any other ending is
+allowed. -/
+def JResult (root : Bytes) (recs : List (Nat × Bytes)) (sibs : List Bytes) (w0 : World) :
+    Except Fault Frame.Exit → Prop
+  | .ok (.finished o t) =>
+    (∃ r, rootFromOpening (.keccak 32) 0 17
+        (recs.map fun x => (x.1, hashLeaf (.keccak 32) 0 x.1 x.2)) sibs = some r ∧
+      o = Zku1.w32 (if root = r then 1 else 0)) ∧ t.world = w0
+  | _ => True
+
+/-- **`binVerifyJsp2Tree` of the emitted bytecode, on every opening it returns from.** Run the
+bytes `EvmProg.compile` returns for `Jsp2Tree.prog` in Jaune from `pc = 0` with an empty stack and
+any memory, gas and world, on the call data `Jsp2Tree.call` lays out for the opening
+`root | count | records (index word, 512 leaf bytes) | 32-byte siblings` with zero value. Whenever
+the frame returns normally, the merged opening of tree 0 at height 17,
+`rootFromOpening (.keccak 32) 0 17` of the leaves `(index, hashLeaf (.keccak 32) 0 index leaf)` and
+the siblings, is `some r`, and the output is the word `1` exactly when `root = r` (the word `0`
+otherwise), with the world unchanged. So a return of the word `1` means the opening's root is
+`root`, which is what a receiver relies on. The caller's call data discharges every hypothesis: a
+32-byte root, record indices below `2^256` with 512-byte leaves, 32-byte siblings, call data
+shorter than `2^256` bytes, no value. That the call returns on every well-formed opening is not
+stated here. -/
+theorem binVerifyJsp2Tree_call (code : ByteArray) (hComp : Jsp2Tree.prog.compile = .ok code)
+    (ctx : CallContext) (hCode : ctx.code = code) (root : Bytes) (recs : List (Nat × Bytes))
+    (sibs : List Bytes) (hr : root.length = 32) (hrecs : ∀ x ∈ recs, x.1 < 2 ^ 256 ∧ x.2.length = 512)
+    (hsibs : ∀ x ∈ sibs, x.length = 32) (hsize : (jsp2Opening root recs sibs).length + 68 < 2 ^ 256)
+    (hcd : ctx.calldata = jsp2Call root recs sibs) (hval : ctx.value = 0)
+    (s : Frame.State) (hEmpty : s.machine.stack = []) :
+    JResult root recs sibs s.world (Frame.run ⟨0, ctx, s⟩) := by
+  let g : Nat × Bytes → Bytes := fun x => Zku1.w32 x.1 ++ x.2
+  have hg : ∀ x ∈ recs, (g x).length = 544 := by
+    intro x hx; show (Zku1.w32 x.1 ++ x.2).length = 544; rw [List.length_append, w32_length, (hrecs x hx).2]
+  have hRl : (recs.flatMap g).length = 544 * recs.length := len_flatMap g 544 recs hg
+  have hSl : sibs.flatten.length = 32 * sibs.length := by
+    rw [← List.flatMap_id, len_flatMap id 32 sibs hsibs]
+  have hop : (jsp2Opening root recs sibs).length = 64 + 544 * recs.length + 32 * sibs.length := by
+    show (root ++ (Zku1.w32 recs.length ++ (recs.flatMap g ++ sibs.flatten))).length = _
+    simp only [List.length_append, hr, w32_length, hRl, hSl]; omega
+  let len := (jsp2Opening root recs sibs).length
+  have hpad : Zku1.pad32 (jsp2Opening root recs sibs) = jsp2Opening root recs sibs := by
+    rw [Zku1.pad32, hop]; simp; omega
+  have hcd' : ctx.calldata = (Zku1.sel "binVerifyJsp2Tree(bytes)" ++ (Zku1.w32 0x20 ++ (Zku1.w32 len ++
+      (root ++ Zku1.w32 recs.length)))) ++ (recs.flatMap g ++ sibs.flatten) := by
+    rw [hcd, jsp2Call, hpad]; simp only [jsp2Opening, List.append_assoc]; rfl
+  have hP : (Zku1.sel "binVerifyJsp2Tree(bytes)" ++ (Zku1.w32 0x20 ++ (Zku1.w32 len ++
+      (root ++ Zku1.w32 recs.length)))).length = 132 := by simp [sel_length, w32_length, hr]
+  have hcdl : ctx.calldata.length = 132 + 544 * recs.length + 32 * sibs.length := by
+    rw [hcd']; simp only [List.length_append] at hP ⊢; rw [hRl, hSl]; omega
+  have hc : CtxVals ctx 0 ctx.calldata.length := ⟨by rw [hval]; try rfl, Nat.mod_eq_of_lt (by omega)⟩
+  have hcdA : ctx.calldata = Zku1.sel "binVerifyJsp2Tree(bytes)" ++ (Zku1.w32 0x20 ++ (Zku1.w32 len ++
+      (root ++ (Zku1.w32 recs.length ++ (recs.flatMap g ++ sibs.flatten))))) := by
+    rw [hcd']; simp only [List.append_assoc]
+  have e36 : ctx.calldata.sliceD 36 32 0 = Zku1.w32 len := by
+    rw [hcdA, slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have e68 : ctx.calldata.sliceD 68 32 0 = root := by
+    rw [hcdA, slice_skip, slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length, hr])
+  have e100 : ctx.calldata.sliceD 100 32 0 = Zku1.w32 recs.length := by
+    rw [hcdA, slice_skip, slice_skip, slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length, hr])
+  have c36 : cw ctx.calldata 36 = len := by rw [cw, e36, toNat_w32 (by omega)]
+  have c100 : cw ctx.calldata 100 = recs.length := by rw [cw, e100, toNat_w32 (by omega)]
+  have h512 : ∀ x ∈ recs, x.2.length = 512 := fun x hx => (hrecs x hx).2
+  have hrow : ∀ k (hk : k < recs.length), leafRow ctx.calldata k =
+      ((recs[k]).1, hashLeaf (.keccak 32) 0 (recs[k]).1 (recs[k]).2) := by
+    intro k hk
+    have sl := rec_slices recs h512 sibs.flatten k hk
+    have ri : recIdx ctx.calldata k = (recs[k]).1 := by
+      rw [recIdx, cw, hcd', slice_skip _ _ _ (by rw [hP]; omega), hP,
+        show 132 + 544 * k - 132 = 544 * k by omega, sl.1, toNat_w32 (hrecs _ (List.getElem_mem hk)).1]
+    have rl : recLeaf ctx.calldata k = (recs[k]).2 := by
+      rw [recLeaf, hcd', slice_skip _ _ _ (by rw [hP]; omega), hP,
+        show 164 + 544 * k - 132 = 544 * k + 32 by omega, sl.2]
+    rw [leafRow, ri, rl]
+  have hrows : (List.range recs.length).map (leafRow ctx.calldata) =
+      recs.map fun x => (x.1, hashLeaf (.keccak 32) 0 x.1 x.2) := by
+    apply List.ext_getElem (by simp)
+    intro k h1 h2
+    simp only [List.getElem_map, List.getElem_range]
+    exact hrow k (by simpa using h1)
+  have hsib : sibsAt ctx.calldata (132 + 544 * recs.length) (len + 68) = sibs := by
+    apply List.ext_getElem (by simp [sibsAt]; omega)
+    intro j h1 h2
+    simp only [sibsAt, List.getElem_map, List.getElem_range]
+    rw [hcd', slice_skip _ _ _ (by rw [hP]; omega), hP,
+      show 132 + 544 * recs.length + 32 * j - 132 = (recs.flatMap g).length + 32 * j by rw [hRl]; omega,
+      ← List.append_nil sibs.flatten, slice_skip _ _ _ (by omega), Nat.add_sub_cancel_left,
+      List.append_nil]
+    rw [← List.append_nil sibs.flatten]
+    exact sib_slices sibs hsibs [] j h2
+  have hsel : Bytes.toNat (ctx.calldata.sliceD 0 32 0) >>> 224 =
+      (abiSelector32 "binVerifyJsp2Tree(bytes)").toNat := by
+    rw [hcdA]; exact selector_of _ _ (by simp [w32_length, hr]; omega)
+  have run := Tactics.hoare_to_jaune_run hComp hCode jexit_obs (fun _ f => f.elim)
+    (main_line (jexit_nofin ctx.calldata s.world).haltOk hc route (by omega) hsel
+      (fun G => verify_body hc G)) s hEmpty ⟨rfl, hEmpty⟩
+  revert run
+  generalize Frame.run ⟨0, ctx, s⟩ = e
+  rcases e with f | x
+  · intro _; trivial
+  · cases x with
+    | reverted _ _ => intro _; trivial
+    | halted _ _ => intro _; trivial
+    | finished o t =>
+      rintro ⟨⟨q', E, L, hq', h1, h58, hE, hrec, hmod, hlt, hinc, hlev, ho⟩, hw⟩
+      refine ⟨?_, hw⟩
+      obtain rfl : q' = recs.length := hq'.trans c100
+      obtain rfl : E = len + 68 := hE.trans (by rw [c36])
+      rw [hrows, hsib] at hlev
+      have hne : recs.map (fun x => (x.1, hashLeaf (.keccak 32) 0 x.1 x.2)) ≠ [] :=
+        List.ne_nil_of_length_pos (by rw [List.length_map]; omega)
+      have hidx : ∀ k (hk : k < recs.length), (recs[k]).1 = recIdx ctx.calldata k := by
+        intro k hk; have := hrow k hk; rw [leafRow] at this
+        exact (congrArg Prod.fst this).symm
+      have hinc' : increasing ((recs.map fun x => (x.1, hashLeaf (.keccak 32) 0 x.1 x.2)).map (·.1)) = true := by
+        apply increasing_of
+        intro j hj
+        simp only [List.map_map, List.length_map] at hj ⊢
+        simp only [List.getElem_map, Function.comp]
+        rw [hidx j (by omega), hidx (j + 1) hj]
+        exact hinc j hj
+      have hlast : (((recs.map fun x => (x.1, hashLeaf (.keccak 32) 0 x.1 x.2)).getLast?.map (·.1)).getD 0) <
+          2 ^ 17 := by
+        rw [List.getLast?_eq_getElem?]
+        simp only [List.length_map, List.getElem?_map]
+        rw [List.getElem?_eq_getElem (by omega)]
+        simp only [Option.map_some, Option.getD_some]
+        rw [hidx _ (by omega)]
+        exact hlt _ (by omega)
+      have hro := rootFromOpening_rows _ sibs hne hinc' hlast
+      rw [hlev] at hro
+      refine ⟨_, hro, ?_⟩
+      rw [ho, e68]
+#assert_std_axioms binVerifyJsp2Tree_call
+
+#assert_std_axioms climb_rows climbAll_rows rootFromOpening_rows parent_spec pass_line climb_line
+  leaves_line verify_body
 
 end Dreggference.Evm.Jsp2TreeCall
