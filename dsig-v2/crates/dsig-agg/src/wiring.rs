@@ -160,6 +160,13 @@ impl Call {
     }
 }
 
+/// The bytes a call list is bound by: each call's encoding in order (`Solana.QAx.encodeCalls`).
+pub fn encode_calls(calls: &[Call]) -> Vec<u8> {
+    let mut out = Vec::new();
+    calls.iter().for_each(|c| c.encode(&mut out));
+    out
+}
+
 /// Total permutations of a call list.
 pub fn total_permutations(calls: &[Call]) -> usize {
     calls.iter().map(Call::permutations).sum()

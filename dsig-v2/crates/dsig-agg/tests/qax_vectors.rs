@@ -1,9 +1,12 @@
 //! `dsig_agg::qax` against the Lean scheme: every signature `Solana.QAx.sign` makes and every
 //! verdict `Solana.QAx.verify` gives in `tests/vectors/qax/qax.vectors` (written by the Lean
 //! emitter `qax-vectors-emit`, `scripts/emit-all panzk/qax-vectors`), for `tiny` over both hashes
-//! and the `ax192` and `q160` presets at a height-3 tree.
+//! and the `ax192` and `q160` presets at a height-3 tree, and the certificate's call layout of
+//! each signed vote against `Solana.QAx.qaxCalls` (`panzk/lean/Solana/QAxCert.lean`).
 
-use dsig_agg::qax::{Hash, KeyPair, Kinds, Params, verify};
+use dsig_agg::qax::{Hash, KeyPair, Kinds, Params, calls, hint_of, message, verify};
+use dsig_agg::wiring::encode_calls;
+use dsig_field::keccak::keccak256;
 
 fn unhex(s: &str) -> Vec<u8> {
     if s == "-" {
@@ -17,8 +20,8 @@ struct Set {
     params: Params,
     kinds: Kinds,
     key: Vec<u8>,
-    /// `(kind, slot, payload, signature)`.
-    signs: Vec<(u8, u64, Vec<u8>, Vec<u8>)>,
+    /// `(kind, slot, payload, signature, Keccak-256 of the Lean call layout)`.
+    signs: Vec<(u8, u64, Vec<u8>, Vec<u8>, Vec<u8>)>,
     /// `(ok, key, message, signature)`.
     verdicts: Vec<(bool, Vec<u8>, Vec<u8>, Vec<u8>)>,
 }
@@ -51,7 +54,8 @@ fn sets() -> Vec<Set> {
                 out.push(Set { name: w[1].to_string(), params, kinds, key: Vec::new(), signs: Vec::new(), verdicts: Vec::new() });
             }
             "K" => out.last_mut().expect("a set").key = unhex(w[1]),
-            "S" => out.last_mut().expect("a set").signs.push((num(1) as u8, num(2), unhex(w[3]), unhex(w[4]))),
+            "S" => out.last_mut().expect("a set").signs.push((num(1) as u8, num(2), unhex(w[3]), unhex(w[4]), Vec::new())),
+            "L" => out.last_mut().expect("a set").signs.last_mut().expect("a signature").4 = unhex(w[1]),
             "V" => out.last_mut().expect("a set").verdicts.push((w[1] == "1", unhex(w[2]), unhex(w[3]), unhex(w[4]))),
             "#" => panic!("the emitter found no counter: {line}"),
             _ => panic!("line {line}"),
@@ -75,7 +79,7 @@ fn rust_signs_as_lean_signs() {
         let (key, _) = kp.key_and_tree();
         assert_eq!(key, s.key, "{}: key", s.name);
         assert!(!s.signs.is_empty());
-        for (kind, slot, payload, sig) in &s.signs {
+        for (kind, slot, payload, sig, _) in &s.signs {
             assert_eq!(kp.sign(*kind, *slot, payload, 1 << 22).as_ref(), Some(sig), "{}: kind {kind} slot {slot}", s.name);
         }
     }
@@ -96,4 +100,22 @@ fn rust_verifies_as_lean_verifies() {
         }
     }
     assert_eq!((accepted, refused), (48, 528));
+}
+
+/// The certificate lays out each signed vote's verification as the Lean `qaxCalls` does: the
+/// encodings of the two call lists hash alike.
+#[test]
+fn rust_lays_out_calls_as_lean_does() {
+    let mut votes = 0;
+    for s in &sets() {
+        for (kind, slot, payload, sig, lean) in &s.signs {
+            let msg = message(*kind, *slot, payload);
+            let hint = hint_of(&s.params, &s.kinds, &msg, &s.key, sig).expect("the signature verifies");
+            let mut cs = Vec::new();
+            calls::append(&mut cs, &s.params, &s.kinds, &msg, &s.key, hint.as_ref()).expect("a layout");
+            assert_eq!(keccak256(&encode_calls(&cs)).to_vec(), *lean, "{}: kind {kind} slot {slot}", s.name);
+            votes += 1;
+        }
+    }
+    assert_eq!(votes, 48);
 }

@@ -43,7 +43,10 @@ fn main() {
     };
     let reps: usize = arg(3, "3").parse().expect("reps");
 
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    // The crate directory at run time if cargo or the caller names it (a binary copied to another
+    // box runs from that box's tree), else where it was built.
+    let crate_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string());
+    let repo = std::path::Path::new(&crate_dir).join("../../..");
     let sidecar = std::fs::read(repo.join("consensus/helius/mainnet/block-482658310.footer.solcap")).expect("sidecar");
     let footer = std::fs::read_to_string(repo.join("consensus/helius/mainnet/block-482658310.footer.json")).expect("footer");
     let (_, rows) = solcap_rows(&sidecar).expect("a SOLCAP01 sidecar");
