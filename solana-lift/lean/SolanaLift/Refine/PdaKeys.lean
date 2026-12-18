@@ -18,7 +18,8 @@ configuration computes the hash and the curve decision as the runtime does (`svm
 * For the search: `Sys.Ret.translateMut_bumpOut` (its two destinations), `Sys.Ret.findLoop_none`,
   `Sys.Ret.findLoop_some` (the runtime's loop over 255 candidates with its early return),
   `pdaFind_some`, `pdaFind_none` (trjitt's search), `derive_some` (the runtime's candidate as
-  trjitt's), `write_fit`. The search's `KeyRel` is assembled from these next.
+  trjitt's), `write_fit`; `rel_withR0`, `rel_withR0Mem` (the final states); `find_keyRel`: `KeyRel`
+  for `sol_try_find_program_address`, in both outcomes (a candidate taken, or none).
 -/
 
 namespace SolanaLift.Refine
@@ -34,12 +35,12 @@ theorem sliceDesc_readAt (raw : ByteArray) (pos : Nat) (h : pos + 16 ≤ raw.siz
       { vaddr := Svm.loadLE raw pos 8, len := Svm.loadLE raw (pos + 8) 8 } := by
   have h1 : Svm.Bincode.Rd.uint { b := raw, pos := pos } 8 =
       some (Svm.loadLE raw pos 8, { b := raw, pos := pos + 8 }) := by
-    unfold Svm.Bincode.Rd.uint; rw [if_neg (by simp; omega)]
+    unfold Svm.Bincode.Rd.uint; rw [ite_eq_right (by simp; omega)]
   have h2 : Svm.Bincode.Rd.uint { b := raw, pos := pos + 8 } 8 =
       some (Svm.loadLE raw (pos + 8) 8, { b := raw, pos := pos + 8 + 8 }) := by
-    unfold Svm.Bincode.Rd.uint; rw [if_neg (by simp; omega)]
+    unfold Svm.Bincode.Rd.uint; rw [ite_eq_right (by simp; omega)]
   unfold Svm.Bincode.Codec.readAt
-  simp only [if_pos h, Svm.Sys.SliceDesc.codec, Svm.Bincode.Codec.record, Svm.Bincode.Codec.field,
+  simp only [ite_eq_left h, Svm.Sys.SliceDesc.codec, Svm.Bincode.Codec.record, Svm.Bincode.Codec.field,
     Svm.Bincode.Codec.u64, Svm.Bincode.Codec.uint, bind, Svm.Bincode.Codec.Fields.bind, pure,
     Svm.Bincode.Codec.Fields.pure, StateT.bind, StateT.pure, h1, h2, Option.bind_some]
 
@@ -86,10 +87,10 @@ theorem translate_setBytes (cfg : Svm.MemCfg) (m : Svm.Memory) (r : Svm.RegionId
     by_cases hik : i = idx
     · subst hik
       cases hx : m.input[i]? with
-      | none => simp [hx, Svm.Memory.setBytes]
+      | none => simp [Svm.Memory.setBytes]
       | some x =>
         simp only [Svm.Memory.bytes, hx, Option.map_some, Option.getD_some] at h
-        simp [hx, h, Svm.Memory.setBytes]
+        simp [h, Svm.Memory.setBytes]
     · simp [hik, Svm.Memory.setBytes]
 
 private theorem foldl_size8 {α : Type} (l : List α) (st : Array UInt32) (f : Array UInt32 → α → Array UInt32)
@@ -470,8 +471,8 @@ theorem derive_none {seeds : Array ByteArray} {SB PB : ByteArray} (hk : seeds.si
       if svmCrypto.onCurve (svmCrypto.sha256 (SB ++ PB ++ SvmSyscalls.pdaMarker)) then none
       else some (svmCrypto.sha256 (SB ++ PB ++ SvmSyscalls.pdaMarker)) := by
   unfold Svm.derivePda
-  rw [if_neg (by unfold Svm.pdaSeedsMax; simp; omega)]
-  simp only [hSB, ByteArray.append_empty, pdaMarker_eq, svmCrypto, Option.isSome_none]
+  rw [ite_eq_right (by unfold Svm.pdaSeedsMax; simp; omega)]
+  simp only [hSB, ByteArray.append_empty, pdaMarker_eq, svmCrypto]
   split <;> simp_all
 
 /-- **`sol_create_program_address`.** Whenever trjitt's handler continues on a derivation whose
@@ -488,8 +489,8 @@ theorem create_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p) (
   unfold pdaOnFrame
   by_cases hslot : pdaSlot c.vm j = true
   case neg =>
-    rw [if_pos ⟨Or.inl rfl, by simpa using hslot⟩]; trivial
-  rw [if_neg (fun h => by rw [hslot] at h; exact absurd h.2 (by decide))]
+    rw [ite_eq_left ⟨Or.inl rfl, by simpa using hslot⟩]; trivial
+  rw [ite_eq_right (fun h => by rw [hslot] at h; exact absurd h.2 (by decide))]
   have e : solanaBuiltinSyscallHandler c SYS_SOL_CREATE_PROGRAM_ADDRESS j =
       handlePdaSyscall c SYS_SOL_CREATE_PROGRAM_ADDRESS j := rfl
   rw [e]
@@ -656,12 +657,12 @@ theorem write_fit {cfgT : AgaveConfig} {cfg : Svm.MemCfg} {j : GuestMem} {s : Sv
     (hw : writeGuestSlice cfgT j a B = some mem') {ld : Svm.Loc}
     (ht : s.translate cfg a B.size true = some ld) : ld.off + B.size ≤ (s.bytes ld.region).size := by
   unfold writeGuestSlice at hw
-  rw [if_neg (by simpa using hz)] at hw
+  rw [ite_eq_right (by simpa using hz)] at hw
   have hlt : B.size < UInt64.size := by
     by_cases h : B.size ≥ UInt64.size
-    · rw [if_pos (by simpa using h)] at hw; cases hw
+    · rw [ite_eq_left (by simpa using h)] at hw; cases hw
     · omega
-  rw [if_neg (by simp; omega)] at hw
+  rw [ite_eq_right (by simp; omega)] at hw
   have hn : (UInt64.ofNat B.size).toNat = B.size := UInt64.toNat_ofNat_of_lt' hlt
   have hz' : UInt64.ofNat B.size ≠ 0 := fun h0 => hz (by rw [← hn, h0]; rfl)
   obtain ⟨dst, off, hl, hwr, -⟩ := Decompile.Contract.blit_spec hz' hw
@@ -722,12 +723,213 @@ theorem derive_some {seeds : Array ByteArray} {SB PB : ByteArray} (hk : seeds.si
       if svmCrypto.onCurve (svmCrypto.sha256 (pdaBumpMsg SB PB i)) then none
       else some (svmCrypto.sha256 (pdaBumpMsg SB PB i)) := by
   unfold Svm.derivePda
-  rw [if_neg (by unfold Svm.pdaSeedsMax; simp; omega)]
+  rw [ite_eq_right (by unfold Svm.pdaSeedsMax; simp; omega)]
   simp only [hSB, pdaBumpMsg, pdaMarker_eq, svmCrypto]
   split <;> simp_all
 
 
 theorem range255_size : ([:255] : Std.Legacy.Range).size = 255 := rfl
 theorem range255_step : ([:255] : Std.Legacy.Range).step = 1 := rfl
+
+/-- The runtime's state after a charge of `C` units and `r0 := x`, against trjitt's after the same
+charge and register write with its memory untouched. -/
+theorem rel_withR0 {p : Svm.Program} {j : VmState} {s : Svm.VmState} {env : Svm.InvokeCtx}
+    (hs : StateRel p j s) {c1 : Int64} {C : Nat} (hcu : c1.toInt = j.cu.toInt - C) (hc : C ≤ s.cu)
+    (x : Nat) :
+    StateRel p ({ j with cu := c1 }.setReg 0 (UInt64.ofNat x))
+      { toMachine := (Sys.withR0 (Sys.withCu ⟨s, env, p.memCfg⟩ C) x).vm.toMachine,
+        cu := min (Sys.withR0 (Sys.withCu ⟨s, env, p.memCfg⟩ C) x).vm.cu s.cu } := by
+  show StateRel p _ ⟨_, min (s.cu - C) s.cu⟩
+  rw [Nat.min_eq_left (Nat.sub_le _ _)]
+  exact rel_resultR hs hcu hc hs.mem (UInt64.ofNat x)
+
+/-- The same after a charge of `a + b` units, two memory writes and `r0 := x`. -/
+theorem rel_withR0Mem {p : Svm.Program} {j : VmState} {s : Svm.VmState} {env : Svm.InvokeCtx}
+    (hs : StateRel p j s) {c1 : Int64} {a b : Nat} (hcu : c1.toInt = j.cu.toInt - ↑(a + b)) (hc : a + b ≤ s.cu)
+    {mem : GuestMem} {M1 M2 : Svm.Memory} (hm : MemRel p.memCfg mem M2) (x : Nat) :
+    StateRel p ({ j with cu := c1, mem := mem }.setReg 0 (UInt64.ofNat x))
+      { toMachine := (Sys.withR0 (Sys.withMem (Sys.withMem (Sys.withCu (Sys.withCu ⟨s, env, p.memCfg⟩ a) b) M1) M2)
+          x).vm.toMachine,
+        cu := min (Sys.withR0 (Sys.withMem (Sys.withMem (Sys.withCu (Sys.withCu ⟨s, env, p.memCfg⟩ a) b) M1) M2)
+          x).vm.cu s.cu } := by
+  show StateRel p _ ⟨_, min (s.cu - a - b) s.cu⟩
+  rw [Nat.min_eq_left (by omega), Nat.sub_sub]
+  exact rel_resultR hs hcu hc hm (UInt64.ofNat x)
+
+/-- **`sol_try_find_program_address`.** Whenever trjitt's handler continues on a search whose seed
+descriptors lie on the stack or the heap, the runtime's body charges the same units (1500 for the
+call and 1500 for each candidate it passes over), reads the same seeds and program id, takes the
+same candidate, writes the same 32 address bytes at `r4` and bump byte at `r5` (or nothing, with
+`r0 = 1`, when no candidate gives an address), and sets the same `r0`. Who discharges the
+hypotheses: as in `create_keyRel`. -/
+theorem find_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p) (hal : c.checkAligned = true)
+    (hcy : c.crypto = svmCrypto) (f : Svm.FeatureSet) (invoke : Svm.Invoker) :
+    KeyRel p Eq SYS_SOL_TRY_FIND_PROGRAM_ADDRESS (pdaOnFrame c.vm (solanaBuiltinSyscallHandler c))
+      (Svm.syscallHandler f p.memCfg invoke) := by
+  intro j s env hs _
+  unfold pdaOnFrame
+  by_cases hslot : pdaSlot c.vm j = true
+  case neg =>
+    rw [ite_eq_left ⟨Or.inr rfl, by simpa using hslot⟩]; trivial
+  rw [ite_eq_right (fun h => by rw [hslot] at h; exact absurd h.2 (by decide))]
+  have e : solanaBuiltinSyscallHandler c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS j =
+      handlePdaSyscall c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS j := rfl
+  rw [e]
+  unfold handlePdaSyscall
+  rw [ite_eq_right (by decide), ite_eq_left (by decide)]
+  cases hin : pdaInputs c j 15 with
+  | none => trivial
+  | some x =>
+  obtain ⟨SB, PB⟩ := x
+  dsimp only
+  obtain ⟨hrd, hdesc⟩ := descs_frame hal hslot (by decide) hin
+  have hcu := hs.cu_toInt
+  let st0 : Svm.SysState := { vm := s, ctx := env, memCfg := p.memCfg }
+  let st1 := Sys.withCu st0 1500
+  have r1 : s.getReg 1 = j.getReg 1 := hs.arg 1 (by decide)
+  have r2 : s.getReg 2 = j.getReg 2 := hs.arg 2 (by decide)
+  have r3 : s.getReg 3 = j.getReg 3 := hs.arg 3 (by decide)
+  have r4 : s.getReg 4 = j.getReg 4 := hs.arg 4 (by decide)
+  have r5 : s.getReg 5 = j.getReg 5 := hs.arg 5 (by decide)
+  obtain ⟨seeds, hSB, hsz, hle, hti⟩ := Sys.Ret.translatePdaInputs_of (st := st1) hcr hs.mem rfl
+    (by decide) hrd hdesc
+  have hk15 : seeds.size ≤ 15 := by rw [hsz]; exact UInt64.le_iff_toNat_le.mp hle
+  have hder := derive_some (PB := PB) hk15 hSB
+  rw [hcy]
+  have hM : ∀ i, (svmCrypto.onCurve (svmCrypto.sha256 (pdaBumpMsg SB PB i)) = true) →
+      Svm.derivePda PB seeds (some (UInt8.ofNat (255 - i))) = none := by
+    intro i h; rw [hder i, h]; rfl
+  have hU : pdaUnits.toNat = 1500 := rfl
+  cases hf : pdaFind svmCrypto SB PB 0 255 with
+  | none =>
+    have hon := pdaFind_none 255 0 hf
+    dsimp only
+    cases h1 : consumeCu j (pdaUnits * 256) with
+    | none => trivial
+    | some s1 =>
+    dsimp only
+    obtain ⟨e1, hpos, e3⟩ := Decompile.Contract.consume_some h1
+    have hcost : (pdaUnits * 256).toNat = 1500 + 1500 * 255 := rfl
+    have hc' : (pdaUnits * 256).toNat ≤ s.cu := by rw [hcost]; rw [hcost] at e3; omega
+    unfold sysvarWrite
+    have hw0 : writeGuestSlice c.vm s1.mem (j.getReg 4) ByteArray.empty = some s1.mem := rfl
+    rw [hw0]
+    refine ⟨_, _, handler_exit (key_find f) rfl (st := Sys.withR0 (Sys.withCu st0 (pdaUnits * 256).toNat) 1) ?_, rfl, ?_, ?_⟩
+    · unfold Svm.Sys.tryFindProgramAddress
+      rw [r1, r2, r3]
+      refine Sys.Ret.bind (Sys.Ret.charge (by show 1500 ≤ s.cu; rw [hcost] at hc'; omega)) (Sys.Ret.bind hti ?_)
+      dsimp only
+      rw [Std.Legacy.Range.forIn_eq_forIn_range', range255_size, range255_step]
+      refine Sys.Ret.bind (Sys.Ret.findLoop_none
+        (M := fun i => Svm.derivePda PB seeds (some (UInt8.ofNat (255 - i))) = none) ?hm 255 0 st1
+        (fun i _ h2 => hM i (hon i (by omega) h2)) (by show _ ≤ s.cu - 1500; rw [hcost] at hc'; omega)) ?_
+      case hm =>
+        intro i st hm hcs
+        simp only [hm]
+        exact Sys.Ret.bind (Sys.Ret.charge hcs) (Sys.Ret.pure _ _)
+      have hst : Sys.withCu st1 (1500 * 255) = Sys.withCu st0 (pdaUnits * 256).toNat := by
+        rw [Sys.withCu_add, hcost]
+      rw [← hst]
+      exact Sys.Ret.setR0 _ _
+    · rw [e1]
+      exact rel_withR0 hs (by rw [e3]) hc' 1
+    · rfl
+  | some kh =>
+    obtain ⟨k, H⟩ := kh
+    obtain ⟨-, hk, hmiss, hoff, hH⟩ := pdaFind_some 255 0 k H hf
+    dsimp only
+    have hkn : k.toUInt64.toNat = k := UInt64.toNat_ofNat_of_lt' (by show k < 2 ^ 64; omega)
+    have hcost : (pdaUnits * (k.toUInt64 + 1)).toNat = 1500 + 1500 * k := by
+      rw [UInt64.toNat_mul, UInt64.toNat_add, hkn]
+      show 1500 * ((k + 1) % 2 ^ 64) % 2 ^ 64 = _
+      rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega
+    cases h1 : consumeCu j (pdaUnits * (k.toUInt64 + 1)) with
+    | none => trivial
+    | some s1 =>
+    dsimp only
+    obtain ⟨e1, hpos, e3⟩ := Decompile.Contract.consume_some h1
+    have hm1 : s1.mem = j.mem := by rw [e1]
+    have hc' : (pdaUnits * (k.toUInt64 + 1)).toNat ≤ s.cu := by omega
+    cases hap : pdaOutsApart c.vm s1.mem (j.getReg 4) (j.getReg 5)
+    · trivial
+    simp only [Bool.not_true, Bool.false_eq_true, ite_false]
+    cases hw : writeGuestSlice c.vm s1.mem (j.getReg 4) H with
+    | none => trivial
+    | some m1 =>
+    dsimp only
+    unfold sysvarWrite
+    cases hw2 : writeGuestSlice c.vm m1 (j.getReg 5) (ByteArray.mk #[(255 - k).toUInt8]) with
+    | none => trivial
+    | some m2 =>
+    dsimp only
+    rw [hm1] at hw hap
+    have hHs : H.size = 32 := by rw [hH]; exact sha256_size _
+    obtain ⟨lo, dO, oO, htO, huO, hlO, hoO, -, -, hrel1⟩ :=
+      write_rel hcr.gaps hcr.frame hs.mem (by rw [hHs]; decide) hw
+    have hfitO := write_fit hcr.gaps hcr.frame hs.mem (by rw [hHs]; decide) hw htO
+    have hM1t : ∀ v sz w, (s.mem.setBytes lo.region (H.copySlice 0 (s.mem.bytes lo.region) lo.off H.size)).translate
+        p.memCfg v sz w = s.mem.translate p.memCfg v sz w :=
+      translate_setBytes _ _ _ _ (by rw [copy_blit hfitO, blitBytesSlice_size])
+    obtain ⟨lb, dB, oB, htB, huB, hlB, hoB, -, -, hrel2⟩ :=
+      write_rel hcr.gaps hcr.frame hrel1 (by show 1 ≠ 0; decide) hw2
+    rw [hM1t] at htB
+    have hrw1 := (Decompile.Sym.write_rewrites hw).1
+    have hw1 : Decompile.Contract.Within (Decompile.Contract.writes c.vm j (j.getReg 4) H.size.toUInt64) j
+        { s1 with mem := m1 } := by
+      exact Decompile.Contract.within_mem h1 hrw1
+    have hlB' : locateWrite c.vm j.mem (j.getReg 5) 1 = some (dB, oB) := by
+      rw [← Decompile.Sym.within_locate hw1]; exact hlB
+    have hlO' : locateWrite c.vm j.mem (j.getReg 4) 32 = some (dO, oO) := by
+      rw [hHs] at hlO; exact hlO
+    have happ : ¬(lo.region = lb.region ∧ Svm.Sys.overlaps lo.off 32 lb.off 1 = true) := by
+      rintro ⟨-, ho⟩
+      unfold pdaOutsApart at hap
+      rw [hlO', hlB'] at hap
+      unfold Svm.Sys.overlaps at ho
+      simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hap ho
+      omega
+    generalize hM1 : s.mem.setBytes lo.region (H.copySlice 0 (s.mem.bytes lo.region) lo.off H.size) = M1
+      at hrel2 hM1t
+    generalize hM2 : M1.setBytes lb.region ((ByteArray.mk #[(255 - k).toUInt8]).copySlice 0 (M1.bytes lb.region)
+      lb.off (ByteArray.mk #[(255 - k).toUInt8]).size) = M2 at hrel2
+    refine ⟨_, _, handler_exit (key_find f) rfl
+      (st := Sys.withR0 (Sys.withMem (Sys.withMem (Sys.withCu st1 (1500 * k)) M1) M2) 0) ?_, rfl, ?_, ?_⟩
+    · unfold Svm.Sys.tryFindProgramAddress
+      rw [r1, r2, r3]
+      refine Sys.Ret.bind (Sys.Ret.charge (by show 1500 ≤ s.cu; omega)) (Sys.Ret.bind hti ?_)
+      dsimp only
+      rw [Std.Legacy.Range.forIn_eq_forIn_range', range255_size, range255_step]
+      refine Sys.Ret.bind (s₁ := Sys.withR0 (Sys.withMem (Sys.withMem (Sys.withCu st1 (1500 * k)) M1) M2) 0)
+        (Sys.Ret.findLoop_some (stH := Sys.withR0 (Sys.withMem (Sys.withMem (Sys.withCu st1 (1500 * k)) M1) M2) 0)
+        (M := fun i => Svm.derivePda PB seeds (some (UInt8.ofNat (255 - i))) = none) ?hm (k := k)
+        (st0 := Sys.withCu st1 (1500 * k)) 255 0 st1 (Nat.zero_le _) (by omega)
+        (fun i _ h2 => hM i (hmiss i (by omega) h2)) (by show 1500 * (k - 0) ≤ s.cu - 1500; omega)
+        (by rw [Nat.sub_zero]) ?hit) ?_
+      case hm =>
+        intro i st hm hcs
+        simp only [hm]
+        exact Sys.Ret.bind (Sys.Ret.charge hcs) (Sys.Ret.pure _ _)
+      case hit =>
+        rw [hder k, hoff, ← hH]
+        simp only [Bool.false_eq_true, ite_false]
+        rw [hHs] at htO
+        refine Sys.Ret.bind (Sys.Ret.translateMut_bumpOut ?_ huB ?_ huO happ) ?_
+        · show s.mem.translate p.memCfg (UInt64.ofNat (s.getReg 5).toNat) 1 true = some lb
+          rw [UInt64.ofNat_toNat, r5]; exact htB
+        · show s.mem.translate p.memCfg (UInt64.ofNat (s.getReg 4).toNat) 32 true = some lo
+          rw [UInt64.ofNat_toNat, r4]; exact htO
+        have w1 : Sys.Ret (Svm.Sys.writeSlice (some lo) H) (Sys.withCu st1 (1500 * k)) ()
+            (Sys.withMem (Sys.withCu st1 (1500 * k)) M1) := by
+          rw [← hM1]; exact Sys.Ret.writeBytes _ _ _
+        have w2 : Sys.Ret (Svm.Sys.writeBytes lb (ByteArray.mk #[UInt8.ofNat (255 - k)]))
+            (Sys.withMem (Sys.withCu st1 (1500 * k)) M1) ()
+            (Sys.withMem (Sys.withMem (Sys.withCu st1 (1500 * k)) M1) M2) := by
+          rw [← hM2]; exact Sys.Ret.writeBytes _ _ _
+        exact Sys.Ret.bind w1 (Sys.Ret.bind w2 (Sys.Ret.bind (Sys.Ret.setR0 _ _) (Sys.Ret.pure _ _)))
+      exact Sys.Ret.pure _ _
+    · rw [e1]
+      exact rel_withR0Mem hs (c1 := s1.cu) (a := 1500) (b := 1500 * k) (by rw [e3, hcost]) (by omega) hrel2 0
+    · show M2.resizeDelta = s.mem.resizeDelta
+      rw [← hM2, setBytes_resize, ← hM1, setBytes_resize]
 
 end SolanaLift.Refine
