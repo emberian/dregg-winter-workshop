@@ -34,7 +34,8 @@ pub struct MeterPrices {
     pub weight_setup: u64,
     pub weight_row: u64,
     pub weight_term: u64,
-    /// Each wiring term of a compact stage's sparse word table, on top of `weight_term`.
+    /// Each wiring term of a factored word table (a banked key with fewer flat terms than words,
+    /// any layout), on top of `weight_term`.
     pub weight_sparse_term: u64,
     pub chi_cycle: u64,
     pub chi_run: u64,

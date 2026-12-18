@@ -1460,7 +1460,8 @@ fn inner_tree_price<L: TierLayout>(vk: &VkView<'_>, stage: &[u8]) -> Option<u64>
 }
 
 /// The meter's price of weight row `i`: the row and each of its wiring terms, each term also
-/// rebuilding its word's weight from factors when the word table is sparse (compact stages).
+/// rebuilding its word's weight from factors when the word table is factored
+/// ([`factored_word_table`]).
 fn row_price(vk: &VkView<'_>, i: usize, sparse: bool) -> u64 {
     let terms: usize = (0..3)
         .map(|side| {
@@ -2263,15 +2264,10 @@ fn crank_inner_eq<L: TierLayout>(
 ) -> Result<(), u32> {
     let cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let wv_s = vk.wprg.word_vars_for_tier(L::TIER);
-    // A compact stage with a sparse word table builds only its high factors (and the low
-    // cache) in the first sub-step, then goes straight to the weights.
-    let price = if cursor == 0
-        && stage[STAGE_LAYOUT] != 0
-        && vk.n_blocks() > 0
-        && vk.wprg.needs_scratch_tail()
-        && L::TIER == TIER_EVERYDAY80
-        && sparse_words(vk)
-    {
+    // A factored word table builds only its high factors (and the low cache) in the first
+    // sub-step, then goes straight to the weights.
+    let factored = factored_word_table::<L>(vk);
+    let price = if cursor == 0 && factored {
         let entries = (1usize << (wv_s - RUN_TILE_BITS)) + (1 << RUN_TILE_BITS);
         METER.eq_setup + entries as u64 * METER.eq_parent
     } else {
@@ -2293,14 +2289,14 @@ fn crank_inner_eq<L: TierLayout>(
         }
         (TILE_BITS, &mut small[WORD_HIGH * L::F::BYTES..])
     } else if vk.n_blocks() > 0 && vk.wprg.needs_scratch_tail() && L::TIER == TIER_EVERYDAY80 {
-        if cursor == 0 && header[STAGE_LAYOUT] != 0 {
+        if cursor == 0 && (header[STAGE_LAYOUT] != 0 || factored) {
             fill_eq_in_scratch(small, RUN_LOW_CACHE * L::F::BYTES, &rho_w[..RUN_TILE_BITS]);
-            if sparse_words(vk) {
+            if factored {
                 // At most 2^10 high entries. Clear every cache tag and all
                 // buckets before switching from expansion to the flat scan.
                 fill_eq_in_scratch(small, RUN_HIGH * L::F::BYTES, &rho_w[RUN_TILE_BITS..wv_s]);
                 let lo = tbl_eq_rho_w::<L::F>(vk);
-                tbl[lo..stage_tail_len(header)].fill(0);
+                tbl[lo..lo + (SPARSE_WORD_ENTRIES + WEIGHT_BUCKETS) * L::F::BYTES].fill(0);
                 header[STAGE_CRANK_STEP] = STEP_WPRG_WEIGHTS;
                 return Ok(());
             }
@@ -2337,6 +2333,15 @@ const CORR: usize = COEFFS + 3 * TILE;
 const _: () = assert!((CORR + 2 * TILE) * EXT3_BYTES <= STAGE_SCRATCH_BYTES);
 
 #[inline(always)]
+/// A banked key with fewer flat terms than words never expands its word table, in any layout:
+/// `STEP_INNER_EQ` builds only the high and low factors (`RUN_HIGH`, `RUN_LOW_CACHE`, about
+/// `2^(word_vars - 4) + 16` entries instead of one per word), the flat weights rebuild each term's
+/// word weight from them through a cache at the table's start, the buckets follow the cache, and
+/// public and unstrided `SLIR` words read the factors too.
+fn factored_word_table<L: TierLayout>(vk: &VkView<'_>) -> bool {
+    L::TIER == TIER_EVERYDAY80 && vk.wprg.needs_scratch_tail() && !vk.shout.enabled() && sparse_words(vk)
+}
+
 fn tiled<L: TierLayout>(vk: &VkView<'_>) -> bool {
     L::TIER == TIER_EVERYDAY80
         && vk.slbc.is_none()
@@ -2580,7 +2585,7 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
     let (small, tbl) = split_tables::<L>(vk, scratch, tail)?;
     let rho_w_off = tbl_eq_rho_w::<L::F>(vk);
-    let sparse = header[STAGE_LAYOUT] != 0 && sparse_words(vk);
+    let sparse = factored_word_table::<L>(vk);
     let bk_off = if sparse {
         rho_w_off + SPARSE_WORD_ENTRIES * L::F::BYTES
     } else {
@@ -2709,7 +2714,9 @@ fn crank_weight_fold<L: TierLayout>(
     let mut slot = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
     let (small, tbl) = split_tables::<L>(vk, scratch, tail)?;
-    let bk_off = if header[STAGE_LAYOUT] == 0 {
+    let bk_off = if factored_word_table::<L>(vk) {
+        tbl_eq_rho_w::<L::F>(vk) + SPARSE_WORD_ENTRIES * L::F::BYTES
+    } else if header[STAGE_LAYOUT] == 0 {
         tbl_buckets::<L::F>(vk)
     } else {
         stage_tail_len(header) - WEIGHT_BUCKETS * L::F::BYTES
@@ -3710,7 +3717,7 @@ fn crank_slir_weights<L: TierLayout>(
             if !unstrided(stride) || c.is_zero() {
                 continue;
             }
-            let words = if compact {
+            let words = if compact || factored_word_table::<L>(vk) {
                 WordWeights::Factored(small)
             } else {
                 WordWeights::Dense(&tbl[tbl_eq_rho_w::<L::F>(vk)..])
@@ -3865,7 +3872,7 @@ fn crank_inner_final<L: TierLayout>(
         w_shout = eval_shout_weights::<L>(vk, state_buf, small, tbl, rho_w_off, log_b, &rho_j, rho_batch);
     }
 
-    let words = if header[STAGE_LAYOUT] != 0 && vk.n_blocks() > 0 {
+    let words = if header[STAGE_LAYOUT] != 0 && vk.n_blocks() > 0 || factored_word_table::<L>(vk) {
         WordWeights::Factored(small)
     } else {
         WordWeights::Dense(&tbl[rho_w_off..])
