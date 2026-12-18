@@ -29,8 +29,9 @@ Who discharges the hypotheses:
   claim).
 * `hbc`: the bank circuit's front-end theorem (`SlotChain.openStep_roots`,
   `SlotChain.wholeStep_whole` for today's emitted circuits).
-* `res`, `clean`: `CycleSound.reaches`' premises; `res.base` for verified leaves is
-  `CycleBase`'s, and the leaf's start predicate is `hst`.
+* `res`, `clean`: `CycleSound.reaches`' premises; `res.base` for slot leaves is
+  `Solana.SlotLeaf.slot_base` (a leaf whose carried claim on the bank key's weight map holds
+  states a slot start), and the leaf's start predicate is `hst`.
 * `ok`: the receiver's acceptance of the cycle receipt.
 * `hcp`, `ends`, `len`: three comparisons the receiver makes on the final state words.
 -/
