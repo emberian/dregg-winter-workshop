@@ -508,28 +508,27 @@ impl BinExtShoutSpec {
         let eq_zi = eq_table(&ob.z_i);
         let eq_zm = eq_table(&ob.z_m);
 
+        // Bit `bit_col` of query word `i` weighs `c * eq_ri[i]` (then `c * eq_zi[i]`): the columns
+        // sharing a row weight are one word grid, a bit weight per column.
+        assert_eq!(i_off % 64, 0, "the indicator segment starts at a word");
         let mut gp = sc_ind;
+        let mut ri_bits = [BinExt::ZERO; 64];
         for m in 0..d {
             let eq_m = eq_table(&ob.r_k[2 * m..2 * m + 2]);
             for u in 0..4 {
-                let bit_col = Self::ind_bit(m, u);
-                let c = gp * eq_m[u];
-                for i in 0..n {
-                    w_table.add(i_off + (i << 6) + bit_col, c * eq_ri[i]);
-                }
+                ri_bits[Self::ind_bit(m, u)] ^= gp * eq_m[u];
             }
             gp *= ob.gamma_ind;
         }
+        let mut zi_bits = [BinExt::ZERO; 64];
         for c_idx in 0..6 {
             for m in 0..d {
-                let bit_col = self.oh_bit(c_idx, m);
-                let c = gp * eq_zm[m];
-                for i in 0..n {
-                    w_table.add(i_off + (i << 6) + bit_col, c * eq_zi[i]);
-                }
+                zi_bits[self.oh_bit(c_idx, m)] ^= gp * eq_zm[m];
             }
             gp *= ob.gamma_ind;
         }
+        w_table.add_word_grid(&ri_bits, i_off >> 6, 1, &eq_ri[..n], &[(0, BinExt::ONE)]);
+        w_table.add_word_grid(&zi_bits, i_off >> 6, 1, &eq_zi[..n], &[(0, BinExt::ONE)]);
     }
 
     /// Analytical evaluation of the 3 linear obligations at whole-table point `rho`.
