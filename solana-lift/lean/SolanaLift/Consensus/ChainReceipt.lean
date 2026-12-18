@@ -175,9 +175,11 @@ What is still a hypothesis, and who discharges it:
 * `hbc`: the tree-opened bank circuit's front-end theorem (`SlotChain.openStep_roots` for today's
   emitted circuit; `bankstep` for the slot-independent key).
 * `rec : SlotRecording`: the leaf key's rows: the recorded receivers (`lv-record`, `lv-arx`,
-  `lv-openc`), the transcript's Keccak relation and the statement binding (no owner), the carry
-  rows (`slotfold`), the start's copy rows (`slotfold`, `sf-leaf`), `front` (the bank circuit's
-  emitter).
+  `lv-openc`), the transcript's Keccak relation and the statement binding (no owner), the model
+  verifier `check` and its point as Lean definitions (no owner), that the leaf key installs the
+  carry piece `Dsig.Sheetpan.Carry.template` (whose carried claim `CycleVerified.carry_claim`
+  proves) and its parameter table (the registration; `selects_slot` for the selector bits), the
+  start's copy rows (`slotfold`, `sf-leaf`), `front` (the bank circuit's emitter).
 * `good`: the flat proof system's assumption (`FlatSystem.sound` outside `Bad`: BinPcs knowledge
   soundness and Fiat–Shamir), not discharged in Lean.
 * `ext`, `closes`: knowledge soundness of the Slab proof under each child key with Fiat–Shamir,
