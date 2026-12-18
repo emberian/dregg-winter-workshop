@@ -422,6 +422,51 @@ theorem receive_sound_slots (node pin : Nat → E) (w : UInt64 → UInt64) (P : 
         (hmul m hm i hi)) hn
   exact receive_sound_full node pin w P R A B hp hn0 hn1 hnd hok S hS ht
 
+/-! ## At the receiver's constant tables -/
+
+/-- **`ax_node`'s nodes**: `Field::domain_node(i)` of `BinExt`, `BinExt::from_gf64(GF2_64(i))`,
+the element whose first coefficient is `i`. -/
+def nodeTab (i : Nat) : E := Dsig.BinField.BinExt320.ofWords i 0 0 0 0
+
+/-- **`ax_pin_pt`'s coordinates**: `SkipDomain::pin_point`, Lean `pinPoint`. -/
+def pinTab (i : Nat) : E := pinPoint.getD i zero
+
+theorem nodeTab_zero : nodeTab 0 = zero := by decide
+
+theorem nodeTab_one : nodeTab 1 = one := by decide
+
+theorem nodeTab_distinct : NodesDistinct nodeTab 4 := by
+  intro i j hi hj h
+  obtain rfl | rfl | rfl | rfl : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by omega
+  all_goals obtain rfl | rfl | rfl | rfl : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 := by omega
+  all_goals first | rfl | exact absurd h (by decide)
+
+/-- **`receive_sound_slots` at the receiver's constant tables**: the nodes and pinned coordinates
+the Rust kernels return (`nodeTab`, `pinTab`; `arx::lean::tests::the_kernels_return_the_lean_constants`
+pins the Rust side), so `hp`, `hn0`, `hn1`, `hnd` are discharged here. Hypotheses: `hok`, `hmul`,
+`hS`, `hbad` as `receive_sound_slots`'. -/
+theorem receive_sound_slots_tab (w : UInt64 → UInt64) (P : List E → Nat → List E) (R : List E)
+    (A B : Nat → Nat → Bool) (hok : ArxC.wordsOk (Wd w) = true)
+    (hmul : ∀ m, m < nM w → ∀ i, i < 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat →
+      MulAdviceOk (decode w) (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).1
+        (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).2.1)
+    (S : List E) (hS : S.Nodup)
+    (hbad : ∃ m, m < nM w ∧ ∃ i, i < 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat ∧
+      ¬ Arx.Rel (decode w) (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).1
+          (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).2.1
+          (slotWords w (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i)).2.2) :
+    ((tuples S (nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv)))).filter (fun rs =>
+        (ArxC.receive (H := Model (⟨nodeTab, skipPoint, pinTab, w, P, rs ++ R⟩ : Env E)) ⟨[], 0, 0, true⟩).ok &&
+          retOk w A B (ArxC.receive (H := Model (⟨nodeTab, skipPoint, pinTab, w, P, rs ++ R⟩ : Env E))
+            ⟨[], 0, 0, true⟩).s)).length
+        * S.length
+      ≤ (((nV w - min 8 (nV w)) + (nM w - 1) + 255 + 3 * nV w) +
+          ((3 * nM w - 1) + 2 * ((cfgOf w A B).sa + (cfgOf w A B).hv)))
+        * S.length ^ (nOuter w + (1 + ((cfgOf w A B).sa + (cfgOf w A B).hv))) :=
+  receive_sound_slots nodeTab pinTab w P R A B (fun _ _ => rfl) nodeTab_zero nodeTab_one nodeTab_distinct hok hmul
+    S hS hbad
+
+#assert_std_axioms nodeTab_zero nodeTab_one nodeTab_distinct receive_sound_slots_tab
 #assert_std_axioms linOps_length linOps_getD_lt linOps_append satOps_of opOk_of_sides xorTo_none xorTo_one
   consSide_op consSide_out prefix_bit advW_bit rel_of_cons kv_pos cons_rel receive_sound_slots
 
