@@ -4,7 +4,10 @@
 //!
 //! Every operation cuts its work into a fixed list of tasks (chunks of a slice, ranges of an index
 //! set) whose boundaries depend only on the input length, the caller's grain and [`threads`], so a
-//! result never depends on which thread ran which task. A dispatch claims the workers that are idle
+//! result never depends on which thread ran which task. There are up to `TASKS_PER_THREAD` times
+//! as many tasks as threads, taken in turn from a shared counter, so a thread that runs slower (an
+//! efficiency core of a hybrid CPU, a core shared with another process) takes fewer of them
+//! instead of holding up an evenly split dispatch. A dispatch claims the workers that are idle
 //! at that moment, and the calling thread and the claimed workers take tasks from a shared counter
 //! until none are left. Workers a dispatch did not need (the caller finished every task before they
 //! picked the job up) are handed back without waiting for them; a dispatch made from inside a task
@@ -43,6 +46,15 @@ mod imp {
     const MAX_THREADS: usize = 256;
     const MASK_WORDS: usize = MAX_THREADS / 64;
     const DEFAULT_SPIN_US: u64 = 200;
+    /// Tasks per thread of a split dispatch (at most; the caller's grain may allow fewer). On
+    /// hbox's i9-12900 a 16-thread pool is 8 performance and 8 efficiency cores, and an even split
+    /// of a pass into 16 tasks ran at the efficiency cores' speed.
+    const TASKS_PER_THREAD: usize = 4;
+
+    /// Tasks for `units` units of work of which a task takes at least `min_units`.
+    fn task_count(units: usize, min_units: usize) -> usize {
+        (threads() * TASKS_PER_THREAD).min(units.div_ceil(min_units.max(1))).max(1)
+    }
 
     struct Config {
         threads: usize,
@@ -519,12 +531,12 @@ mod imp {
 
     fn split_chunks<T: Send>(data: &mut [T], min_chunk: usize, f: &(impl Fn(usize, &mut [T]) + Sync)) {
         let n = data.len();
-        let workers = threads().min(n.div_ceil(min_chunk.max(1))).max(1);
-        if workers == 1 {
+        let tasks = task_count(n, min_chunk);
+        if tasks == 1 || threads() <= 1 {
             f(0, data);
             return;
         }
-        chunks(data, n.div_ceil(workers), f);
+        chunks(data, n.div_ceil(tasks), f);
     }
 
     /// Dispatch `f` over the chunks of length `chunk` (the last one shorter) of `data`.
@@ -554,14 +566,14 @@ mod imp {
 
     fn split_aligned<T: Send>(data: &mut [T], align: usize, min_units: usize, f: &(impl Fn(usize, &mut [T]) + Sync)) {
         let units = data.len().div_ceil(align);
-        let workers = threads().min(units.div_ceil(min_units.max(1))).max(1);
-        if workers <= 1 || units <= 1 {
+        let tasks = task_count(units, min_units);
+        if tasks <= 1 || units <= 1 || threads() <= 1 {
             if !data.is_empty() {
                 f(0, data);
             }
             return;
         }
-        chunks(data, units.div_ceil(workers) * align, f);
+        chunks(data, units.div_ceil(tasks) * align, f);
     }
 
     /// Fill `part` with `value`; the filled slice.
@@ -641,7 +653,7 @@ mod imp {
         })
     }
 
-    /// Reduce `(0..n)` in parallel: each worker folds a contiguous range with `f`, the partial
+    /// Reduce `(0..n)` in parallel: each task folds a contiguous range with `f`, the partial
     /// results are combined with `combine` in order.
     #[track_caller]
     pub fn fold_range<R: Send>(
@@ -652,16 +664,17 @@ mod imp {
         combine: impl Fn(R, R) -> R,
     ) -> R {
         traced(|| {
-            let workers = threads().min(n.div_ceil(min_chunk.max(1))).max(1);
-            if workers == 1 {
+            let tasks = task_count(n, min_chunk);
+            if tasks == 1 || threads() <= 1 {
                 return (0..n).fold(init(), &f);
             }
-            let chunk = n.div_ceil(workers);
-            let mut parts: alloc::vec::Vec<Option<R>> = (0..workers).map(|_| None).collect();
+            let chunk = n.div_ceil(tasks);
+            let tasks = n.div_ceil(chunk);
+            let mut parts: alloc::vec::Vec<Option<R>> = (0..tasks).map(|_| None).collect();
             let base = Shared(parts.as_mut_ptr());
-            dispatch(workers, &|w| {
+            dispatch(tasks, &|w| {
                 let part = (w * chunk..((w + 1) * chunk).min(n)).fold(init(), &f);
-                // SAFETY: task `w` alone writes `parts[w]`, `w < workers`.
+                // SAFETY: task `w` alone writes `parts[w]`, `w < tasks`.
                 unsafe { *base.get().add(w) = Some(part) };
             });
             parts.into_iter().map(|p| p.expect("every task ran")).reduce(combine).unwrap_or_else(init)
@@ -686,8 +699,8 @@ mod imp {
         traced(|| {
             let half = block_len / 2;
             let total_butterflies = data.len() / 2;
-            let workers = threads().min(total_butterflies.div_ceil(min_butterflies.max(1))).max(1);
-            if workers == 1 {
+            let workers = task_count(total_butterflies, min_butterflies);
+            if workers == 1 || threads() <= 1 {
                 for block in data.chunks_exact_mut(block_len) {
                     let (lo, hi) = block.split_at_mut(half);
                     f(0, lo, hi);
