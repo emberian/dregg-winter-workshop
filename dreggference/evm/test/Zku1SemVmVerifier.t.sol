@@ -13,6 +13,7 @@ interface Zku1Vm {
     function parseJsonUintArray(string calldata json, string calldata key) external pure returns (uint256[] memory);
     function parseJsonBytes(string calldata json, string calldata key) external pure returns (bytes memory);
     function expectRevert() external;
+    function lastCallGas() external view returns (uint64 gasLimit, uint64 gasTotalUsed);
 }
 
 interface IZku1SemVmVerifier {
@@ -20,16 +21,16 @@ interface IZku1SemVmVerifier {
     function duplexRun(uint256[] calldata ops) external view returns (uint256[] memory);
     function gf64Mul(uint256 a, uint256 b) external view returns (uint256);
     function extMul(uint256[5] calldata a, uint256[5] calldata b) external view returns (uint256[5] memory);
-    function binHashLeaf(uint256 tree, uint256 index, bytes calldata leaf) external view returns (bytes memory);
-    function binHashNode(uint256 tree, uint256 level, uint256 index, bytes calldata children)
+    function binHashLeaf(uint256 tree, uint256 index, bytes calldata leaf) external view returns (bytes32);
+    function binHashNode(uint256 tree, uint256 level, uint256 index, bytes32 left, bytes32 right)
         external
         view
-        returns (bytes memory);
+        returns (bytes32);
     function binPathRoot(uint256 tree, uint256 index, bytes calldata leaf, bytes calldata path)
         external
         view
-        returns (bytes memory);
-    function binVerifyPath(uint256 tree, uint256 index, bytes calldata leaf, bytes calldata path, bytes calldata root)
+        returns (bytes32);
+    function binVerifyPath(uint256 tree, uint256 index, bytes calldata leaf, bytes calldata path, bytes32 root)
         external
         view
         returns (bool);
@@ -133,42 +134,76 @@ contract Zku1SemVmVerifierTest {
         z.gf64Mul(1 << 64, 1);
     }
 
-    function test_MerkleNodeMatchesRust() public {
-        bytes memory children = vm.parseJsonBytes(sub, ".node.children");
-        bytes memory digest = vm.parseJsonBytes(sub, ".node.digest");
-        uint256 g = gasleft();
-        bytes memory got = z.binHashNode(3, 7, 21, children);
-        emit log_named_uint("gas binHashNode call", g - gasleft());
-        _check(keccak256(got) == keccak256(digest), "node", 0);
-        _check(keccak256(z.binHashNode(3, 7, 22, children)) != keccak256(digest), "node index bound", 0);
-        vm.expectRevert();
-        z.binHashNode(3, 0, 21, children);
+    function _flip32(bytes32 b, uint256 i, uint8 m) internal pure returns (bytes32) {
+        return b ^ bytes32(uint256(m) << (8 * (31 - i)));
     }
 
-    function test_MerklePathsMatchRustAndRefuseMutations() public {
+    function _word(bytes memory b, uint256 off) internal pure returns (bytes32 w) {
+        assembly ("memory-safe") {
+            w := mload(add(add(b, 32), off))
+        }
+    }
+
+    function _last() internal view returns (uint256 g) {
+        (, uint64 used) = vm.lastCallGas();
+        g = used;
+    }
+
+    /// The Keccak suite at 32 bytes (`BinMerkleHash::keccak(W32)`): one KECCAK256 a node.
+    function test_MerkleNodeMatchesRust() public {
+        bytes32 l = bytes32(vm.parseJsonBytes(sub, ".node.left"));
+        bytes32 r = bytes32(vm.parseJsonBytes(sub, ".node.right"));
+        bytes32 digest = bytes32(vm.parseJsonBytes(sub, ".node.digest"));
+        _check(z.binHashNode(3, 7, 21, l, r) == digest, "node", 0);
+        // The same bytes computed by Solidity's keccak256 over the header and the children.
+        bytes32 direct = keccak256(abi.encodePacked(bytes1(0x1B), uint64(3), uint64(7), uint64(21), bytes1(0), l, r));
+        _check(direct == digest, "node header", 0);
+        _check(z.binHashNode(3, 7, 22, l, r) != digest, "node index", 0);
+        _check(z.binHashNode(3, 7, 21, r, l) != digest, "children order", 0);
+        vm.expectRevert();
+        z.binHashNode(1 << 64, 7, 21, l, r);
+    }
+
+    function test_MerklePathsMatchRustAndMovedInputs() public {
         for (uint256 k = 0; k < 4; k++) {
             string memory p = string.concat(".paths[", _dec(k), "]");
             uint256 tree = vm.parseJsonUint(sub, string.concat(p, ".tree"));
             uint256 index = vm.parseJsonUint(sub, string.concat(p, ".index"));
             bytes memory leaf = vm.parseJsonBytes(sub, string.concat(p, ".leaf"));
             bytes memory path = vm.parseJsonBytes(sub, string.concat(p, ".path"));
-            bytes memory root = vm.parseJsonBytes(sub, string.concat(p, ".root"));
-            uint256 g = gasleft();
-            bool ok = z.binVerifyPath(tree, index, leaf, path, root);
-            if (k == 0) emit log_named_uint("gas binVerifyPath (height 5)", g - gasleft());
-            _check(ok, "honest path", k);
-            _check(keccak256(z.binPathRoot(tree, index, leaf, path)) == keccak256(root), "path root", k);
-            _check(!z.binVerifyPath(tree, index, leaf, _flip(path, 17, 1), root), "mutated sibling", k);
-            _check(!z.binVerifyPath(tree, index, leaf, path, _flip(root, 0, 0x80)), "mutated root", k);
-            _check(!z.binVerifyPath(tree, index, _flip(leaf, 3, 4), path, root), "mutated leaf", k);
+            bytes32 root = bytes32(vm.parseJsonBytes(sub, string.concat(p, ".root")));
+            _check(z.binVerifyPath(tree, index, leaf, path, root), "path", k);
+            _check(z.binPathRoot(tree, index, leaf, path) == root, "path root", k);
+            _check(!z.binVerifyPath(tree, index, leaf, _flip(path, 17, 1), root), "changed sibling", k);
+            _check(!z.binVerifyPath(tree, index, leaf, path, _flip32(root, 0, 0x80)), "changed root", k);
+            _check(!z.binVerifyPath(tree, index, _flip(leaf, 3, 4), path, root), "changed leaf", k);
             _check(!z.binVerifyPath(tree, index ^ 1, leaf, path, root), "moved leaf", k);
-            _check(!z.binVerifyPath(tree + 1, index, leaf, path, root), "other stage", k);
+            _check(!z.binVerifyPath(tree + 1, index, leaf, path, root), "other tree", k);
         }
         bytes memory l0 = vm.parseJsonBytes(sub, ".paths[0].leaf");
         bytes memory p0 = vm.parseJsonBytes(sub, ".paths[0].path");
-        bytes memory r0 = vm.parseJsonBytes(sub, ".paths[0].root");
+        bytes32 r0 = bytes32(vm.parseJsonBytes(sub, ".paths[0].root"));
         vm.expectRevert();
         z.binVerifyPath(0, 11 + 32, l0, p0, r0);
+    }
+
+    /// Execution gas of the Keccak-suite entry points (`lastCallGas`): a node, a 512-byte leaf, and
+    /// the height-17 one-leaf opening carried by the `jsp2.q1` known answer.
+    function test_KeccakMerkleGas() public {
+        z.binHashNode(3, 7, 21, bytes32(uint256(1)), bytes32(uint256(2)));
+        emit log_named_uint("keccak32 binHashNode", _last());
+        bytes memory o = vm.parseJsonBytes(sub, ".jsp2.q1");
+        bytes32 root = _word(o, 0);
+        uint256 index = uint256(_word(o, 64));
+        bytes memory leaf = new bytes(512);
+        for (uint256 i = 0; i < 512; i++) leaf[i] = o[96 + i];
+        bytes memory path = new bytes(o.length - 608);
+        for (uint256 i = 0; i < path.length; i++) path[i] = o[608 + i];
+        _check(path.length == 17 * 32, "height", path.length);
+        z.binHashLeaf(0, index, leaf);
+        emit log_named_uint("keccak32 binHashLeaf 512 B", _last());
+        _check(z.binVerifyPath(0, index, leaf, path, root), "height-17 path", 0);
+        emit log_named_uint("keccak32 binVerifyPath height 17, 512 B leaf", _last());
     }
 
     function _chain(string memory key) internal view returns (uint256[25] memory st, uint256[5] memory claim, uint256[] memory plan, bytes memory wire, uint256[] memory fin) {

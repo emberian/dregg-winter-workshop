@@ -256,7 +256,7 @@ those values.
 | Check | Measured execution gas | Scope |
 | --- | ---: | --- |
 | [Statement](test/Jsp2Statement.t.sol) | — | Shares the vault's packed digest function. Returns the exact 509-byte slab transcript input and checks the opening header. |
-| [Merkle opening](test/Jsp2Tree.t.sol) | 25,468,274 | 58 expanded leaves, 591 sibling digests, 648 internal hashes. The caller supplies indices and root. |
+| [Merkle opening](test/Jsp2Tree.t.sol) | 411,888 | Keccak suite at 32 bytes, one KECCAK256 a node: 58 queries over 512-byte leaves, 634 sibling digests, 749 hashes (16 queries 133,918; one 13,045). The caller supplies indices and root. The TurboSHAKE256 48-byte tree it replaced cost 25,468,274 on the real 58-query JSP2 opening. |
 | [Polynomial terminal](test/BinPcsTerminal.t.sol) | 5,787,453 | Replays six folds and eight tail rounds, absorbs 257 coefficients and evaluates the low polynomial. The initial transcript, sigma, weight evaluation and remaining PCS checks are separate. |
 | [50-byte native control](test/Jsp2Keccak400.t.sol) | 374,728 | Lean runtime, two native hashes, 58 expanded leaves and 591 synthetic 50-byte siblings. [Scope and reproduction](../../docs/notes/optimization-pass.md). |
 | [Native hash experiment](test/Jsp2PairBench.t.sol) | 320,320 | Same expanded records and sibling strings. Two domain-separated Keccak-256 calls per hash produce a different 48-byte root checked against Rust. |
@@ -337,14 +337,13 @@ reference workload, remaining protocol features and measurement boundaries.
 
 ## Packing verifier arithmetic into 256-bit words
 
-Three experiments use different units. The PikkuFold numbers are receipts.
-The other two compare isolated execution costs and keep the original hashes
-and field arithmetic. Their Solidity probes are test code.
+Two experiments use different units. The PikkuFold numbers are receipts.
+The other compares isolated execution costs and keep the original hashes
+and field arithmetic. Its Solidity probe is test code.
 
 | Work measured | Before | After | Where to reproduce |
 | --- | ---: | ---: | --- |
 | PikkuFold s128_lrp_n28, Osaka Anvil transaction | 16,069,743 | 12,949,738 | [Verifier](../lean/Dreggference/Evm/PikkuFoldVerifier.lean) and [four fixtures](../../docs/map/MAP.md) |
-| JSPQ tree, same expanded 60,000 B opening | 25,468,274 | 9,025,306 | [Four parallel TurboSHAKE permutations](test/Jsp2Swar.t.sol) |
 | BinPcs terminal evaluateLow only, 255 products | 2,537,825 | 1,472,631 | [Four-bit tables](test/BinPcsSwar.t.sol) |
 
 In PikkuFold a scalar unrolled convolution with delayed modular reductions
@@ -353,9 +352,7 @@ already took the n28 fixture to 13,165,563 gas. Packing two 49-bit coefficients
 17,294 to 16,740 B. [Arithmetic checks](../lean/Dreggference/Evm/PikkuFoldMulKat.lean)
 cover 64 basis pairs and two dense cases.
 
-The tree probe checks the original 48-byte root and took 9,983,226 gas as a
-standalone Osaka Anvil transaction. It still consumes expanded records and
-caller-supplied indices. The polynomial probe packs five 64-bit output limbs
+The polynomial probe packs five 64-bit output limbs
 into two words, with 84-bit spacing. Every pair in a round shares one challenge
 table. The measurement includes table creation and compares with the isolated
 span in the existing runtime. Adding these probes' standalone gas figures
@@ -363,7 +360,7 @@ would double count call overhead and omit the rest of the spend.
 
 ```sh
 # From dreggference/evm
-forge test --offline --match-path 'test/{PikkuFoldVerifier,CohortPrefix,Jsp2Swar,BinPcsSwar,TensorTree}.t.sol' -vv
+forge test --offline --match-path 'test/{PikkuFoldVerifier,CohortPrefix,BinPcsSwar,TensorTree}.t.sol' -vv
 ```
 
 ## Sharing a path across four tables
