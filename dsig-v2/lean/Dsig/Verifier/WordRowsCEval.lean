@@ -238,7 +238,7 @@ hypotheses: `hw` the compiled `wordsOk`, `hrv` `WordRowsEval::new` (it refuses `
 `WordRowsEval::row_dot` (it refuses slices of a length other than `rv`, which is `rowVars` by
 `rowVarsOf_eq`), `ht` the scratch list the evaluation starts from (empty in the Rust). -/
 theorem rowDotAt_eq (τI rI : List F) (hp : PointDot (env := env) τI rI) (t : List F) (ht : t.length < 2 ^ 62) :
-    ∃ tl : List F, rowDotAt (H := Model env) t (rowVarsOf (Model env)) = t ++ tl ∧
+    ∃ tl : List F, rowDotAt (H := Model env) t (rowVarsOf (Model env)) = t ++ tl ∧ tl.length ≤ 2 ^ 41 ∧
       (top (H := Model env) (t ++ tl) : F) = (decode env.w).rowDot τI rI := by
   unfold rowDotAt
   have h3 := hw.2.1
@@ -248,7 +248,7 @@ theorem rowDotAt_eq (τI rI : List F) (hp : PointDot (env := env) τI rI) (t : L
       refine ⟨[(itemDot (H := Model env) (rowVarsOf (Model env)) j c : F)], by simp, by simp, fun hlt => ?_⟩
       rw [top_append _ _ (by simp only [List.length_append, List.length_singleton] at hlt ⊢; omega),
         itemDot_eq hw hrv τI rI hp j c it hj hit])
-  refine ⟨tl, e1, ?_⟩
+  refine ⟨tl, e1, by have := hw.2.1; omega, ?_⟩
   rw [e2 (by simp only [List.length_append]; omega), WordSys.rowDot_eq_items _ _ _ hp.2.1 hp.2.2]
 
 end rowdot

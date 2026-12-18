@@ -464,7 +464,7 @@ other lengths); `ht` the list the evaluation starts from (empty in the Rust); th
 list it leaves the arena (a `Vec<u64>`, read only at its length by `Arena::result`). -/
 theorem constAt_eq (h2 : Char2 F) (rJ rI sides : List F) (hp : PointC (env := env) rJ rI sides)
     (t : List F) (ht : t.length < 2 ^ 62) :
-    ∃ tl, constAt (H := Model env) t (rowVarsOf (Model env)) = t ++ tl ∧
+    ∃ tl, constAt (H := Model env) t (rowVarsOf (Model env)) = t ++ tl ∧ tl.length ≤ 2 ^ 48 ∧
       ((t ++ tl).length < 2 ^ 62 →
         (top (H := Model env) (t ++ tl) : F) = (decode env.w).constSum sides (rJ ++ rI)) := by
   obtain ⟨hR, hR56⟩ := rv_facts hw hrv
@@ -474,7 +474,7 @@ theorem constAt_eq (h2 : Char2 F) (rJ rI sides : List F) (hp : PointC (env := en
   obtain ⟨P, eP, hPl, hP⟩ := profiles_eq hw t rJ (hp.sliceJ hR56)
   rw [eP]
   rw [← hkb] at hP
-  obtain ⟨tl, e1, -, e2⟩ := walkAll_eq hw hrv (t ++ P)
+  obtain ⟨tl, e1, l1, e2⟩ := walkAll_eq hw hrv (t ++ P)
     (fun t' j c => if j == 0 then Ops.push t' (flatConst (H := Model env) (rowVarsOf (Model env))
         (6 + rowVarsOf (Model env)) c : Model env)
       else blockConst (H := Model env) t' (Ops.len (H := Model env) t) (rowVarsOf (Model env))
@@ -497,7 +497,8 @@ theorem constAt_eq (h2 : Char2 F) (rJ rI sides : List F) (hp : PointC (env := en
         obtain ⟨tl, e, l, v⟩ := blockConst_eq hw hrv rJ rI sides hp _ (j - 1) (j.toNat - 1) hjb
           (by omega) it (by rw [show j.toNat - 1 + 1 = j.toNat by omega]; exact hit) c (t ++ P ++ pre)
         exact ⟨tl, e, l, fun hl => v (hP.append pre) hl⟩)
-  refine ⟨P ++ tl, by rw [e1]; simp, fun hl => ?_⟩
+  refine ⟨P ++ tl, by rw [e1]; simp, by have := hw.1; have := hw.2.1; simp only [List.length_append]; omega,
+    fun hl => ?_⟩
   rw [show t ++ (P ++ tl) = t ++ P ++ tl by simp] at hl ⊢
   rw [e2 hl, WordSys.constSum_eq_items h2 _ _ _ (by simp [hp.2.1, hp.2.2.1]) (by omega)]
   have h1 := hp.2.1
@@ -511,7 +512,7 @@ theorem constAt_mle (h2 : Char2 F) (rJ rI sides : List F) (hp : PointC (env := e
     ∃ tl, constAt (H := Model env) t (rowVarsOf (Model env)) = t ++ tl ∧
       ((t ++ tl).length < 2 ^ 62 →
         (top (H := Model env) (t ++ tl) : F) = mle (column (decode env.w).consts sides) (rJ ++ rI)) := by
-  obtain ⟨tl, e1, e2⟩ := constAt_eq hw hrv h2 rJ rI sides hp t ht
+  obtain ⟨tl, e1, -, e2⟩ := constAt_eq hw hrv h2 rJ rI sides hp t ht
   refine ⟨tl, e1, fun hl => ?_⟩
   rw [e2 hl, WordSys.constSum_eq_mle h2 _ _ _ (by simp [hp.2.1, hp.2.2.1])]
 
