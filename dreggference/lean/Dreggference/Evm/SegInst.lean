@@ -33,7 +33,7 @@ theorem segLiftAt_rename (cfg : Cfg) (getOp : Nat → Option Jaune.Op) (jumpOk :
   have := lift_rename b cfg getOp jumpOk (blockLen getOp start) (segEntry start depth)
   rwa [segEntry_rename] at this
 
-/-- **A template's key serves every instance.** If a witness satisfies `segKey feats code start`
+/-- **A template's key serves every instance.** If a witness satisfies the template's path circuit `segPath feats code start`
 with public words `pubIo`, then for the plan `p` it was built from and for every atom base `b` and
 every environment `env` of a frame that runs `code` at a fork with `feats`, where the receiver
 checks the published words against the instance's environment read at base `b`
@@ -47,14 +47,15 @@ checks the published words against the instance's environment read at base `b`
 * where the block ends the frame, the template's tree shifted describes the run from every such
   instance entry.
 
-Who discharges the hypotheses: `hsat` is the proof's verification; the code and the features as
+Who discharges the hypotheses: `hsat` is the proof's verification (of the key, through
+`segPath_of_key`, or of a stack of the template's instances, through `SegStack.stack_sat`); the code and the features as
 for `segKey_sound`; `KeyHyp` under `env.comap (b + ·)` is the receiver's check of the instance's
 published words: its handed-in words `env.obs (b + j)` (the links), its entry memory snapshot
 `env.mem b` (the read/write table), the words its own observing instructions returned
 `env.obs (b + ownBase + i)`; the room by the frame's stack depth at the block. -/
 theorem segKey_inst {feats : List Feature} {code : ByteArray} {start : Nat}
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
-    (hsat : (segKey feats code start).Sat pubIo w) :
+    (hsat : (segPath feats code start).Sat pubIo w) :
     ∃ p, segPlan feats code start = some p ∧ p.depth = segDepth (codeTable code).getOp start ∧
       ∀ (b : Nat) (env : Env), env.ctx.code = code →
         (∀ f ∈ feats, f.get env.ctx.block.rules.opcodes = true) →

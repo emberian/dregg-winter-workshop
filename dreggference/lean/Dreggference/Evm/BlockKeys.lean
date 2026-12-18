@@ -221,7 +221,8 @@ theorem frame_accepted {cls : Members} (hp : Proved cls) {k : KeyFrame} (h : Fra
   obtain ⟨feats, code, key, obs, rd, mem, msize, words, mtab⟩ := k
   cases key with
   | path sh pub => exact hp.1 ⟨feats, code, sh⟩ pub h
-  | segs stages => exact fun s hs => hp.2 ⟨feats, code, s.start⟩ s.pubIo (h s hs)
+  | segs stages =>
+    exact fun s hs => (hp.2 ⟨feats, code, s.start⟩ s.pubIo (h s hs)).elim fun _ hw => Seg.segPath_of_key hw
 
 mutual
 /-- Every frame of a call tree is among the block's members' lanes. -/
