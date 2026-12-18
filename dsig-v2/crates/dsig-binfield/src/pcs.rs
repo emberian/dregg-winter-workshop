@@ -1239,12 +1239,6 @@ pub trait AcceleratedBinProverState: first_stage::StageCoeffs {
         t: &mut BinTranscript,
         apply_pow: &mut dyn FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
     ) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins), BinPcsError>;
-
-    /// The key under which the accelerator keeps the committed words on its device, for work
-    /// that reads them there instead of sending them again; `None` when it does not.
-    fn device_table(&self) -> Option<u64> {
-        None
-    }
 }
 
 /// Explicit hardware accelerator for [`commit`] and [`open`] (no silent CPU fallback when active).
@@ -1410,11 +1404,6 @@ impl BinProverState {
     }
 
     /// The `2^min(depth, height_0)` depth-`depth` Merkle canopy nodes for stage 0.
-    /// [`AcceleratedBinProverState::device_table`] of a device-resident state; `None` on the host.
-    pub fn device_table(&self) -> Option<u64> {
-        self.accel.as_ref().and_then(|accel| accel.with(|a| a.device_table()))
-    }
-
     pub fn stage0_canopy(&self, depth: usize) -> Vec<BinDigest> {
         if let Some(accel) = &self.accel {
             accel.with(|a| a.stage0_canopy(depth))
