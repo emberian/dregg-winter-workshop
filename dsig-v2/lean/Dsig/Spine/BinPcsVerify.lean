@@ -641,12 +641,12 @@ as big-endian `u64`s, and the branch byte. -/
 def keccakHeader (domain : UInt8) (tree lvl idx : Nat) (branch : UInt8) : Bytes :=
   [domain] ++ be64 tree ++ be64 lvl ++ be64 idx ++ [branch]
 
-/-- `keccak_digest`: `keccak256(header | body)` at branch `0`, and above `32` bytes the first
+/-- `keccak_digest`: Keccak-256 (`Permutation.hash`) of `header | body` at branch `0`, and above `32` bytes the first
 `db - 32` bytes of the same at branch `1` after it. -/
-def keccakDigest (db : Nat) (domain : UInt8) (tree lvl idx : Nat) (body : Bytes) : Bytes :=
-  let first := keccak256 (keccakHeader domain tree lvl idx 0 ++ body)
+def keccakDigest [Permutation] (db : Nat) (domain : UInt8) (tree lvl idx : Nat) (body : Bytes) : Bytes :=
+  let first := Permutation.hash (keccakHeader domain tree lvl idx 0 ++ body)
   if db ≤ 32 then first.take db
-  else first ++ (keccak256 (keccakHeader domain tree lvl idx 1 ++ body)).take (db - 32)
+  else first ++ (Permutation.hash (keccakHeader domain tree lvl idx 1 ++ body)).take (db - 32)
 
 /-- `BinMerkleHash::hash_leaf(tree, index, payload)`. TurboSHAKE: `TurboSHAKE256(payload | leaf
 address, 0x1A)` squeezed to `db` bytes (`bin_hash_leaf`); Keccak: `keccakDigest` of the payload under

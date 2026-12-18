@@ -13,7 +13,8 @@ pending words little-endian) and the read position in the last output block:
 
 * `absorb w` appends `w`'s eight bytes and forgets the read position (the unread output words of
   the last block are dropped; the next block still binds all 64 bytes of it through the chain).
-* `close op` hashes the frame twice, as limb `4` and limb `5` with op byte `op` (`0` a draw, `1`
+* `close op` hashes the frame twice with the instance's Keccak-256 (`Permutation.hash`,
+  `keccak256` when deployed), as limb `4` and limb `5` with op byte `op` (`0` a draw, `1`
   an alignment), and the 64 output bytes `lo | hi` become the chain of the next frame, with no
   pending words and `consumed = 0`.
 * `draw` reads word `i` of the chain (closing first when nothing was drawn since the last absorb
@@ -27,7 +28,7 @@ and the context as a header byte string, as `BinTranscript::new`.
 namespace Dsig.Emit.KeccakChain
 
 open Dsig.Emit
-open Dsig.Emit.Duplex (wordBytes wordAt)
+open Dsig.Emit.Duplex (wordBytes wordAt Permutation)
 
 set_option autoImplicit false
 
@@ -55,18 +56,18 @@ def absorb (c : Chain) (w : UInt64) : Chain := ⟨c.frame ++ wordBytes w, none�
 
 /-- `Chain::close(op)`: `lo = keccak256(4 | op | rest)`, `hi = keccak256(5 | op | rest)`, the next
 frame `4 | 0 | 0 | tag | lo | hi`. -/
-def close (c : Chain) (op : UInt8) : Chain :=
+def close [Permutation] (c : Chain) (op : UInt8) : Chain :=
   let rest := c.frame.drop 2
-  ⟨[4, 0, 0] ++ tag ++ keccak256 ([4, op] ++ rest) ++ keccak256 ([5, op] ++ rest), none⟩
+  ⟨[4, 0, 0] ++ tag ++ Permutation.hash ([4, op] ++ rest) ++ Permutation.hash ([5, op] ++ rest), none⟩
 
 /-- `Chain::draw`. -/
-def draw (c : Chain) : UInt64 × Chain :=
+def draw [Permutation] (c : Chain) : UInt64 × Chain :=
   let c := if c.pos = none ∨ c.pos = some blockWords then close c 0 else c
   let i := c.pos.getD 0
   (wordAt (c.frame.drop headerBytes) i, ⟨c.frame.set 2 (UInt8.ofNat (i + 1)), some (i + 1)⟩)
 
 /-- `Chain::align`. -/
-def align (c : Chain) : Chain :=
+def align [Permutation] (c : Chain) : Chain :=
   if c.pos.isSome || c.pendingLen != 0 then close c 1 else c
 
 /-- Words as the transcript absorbs them, little-endian and zero-padded (`words_of`). -/
