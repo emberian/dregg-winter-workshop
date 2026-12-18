@@ -1,183 +1,129 @@
-//! One receipt for Solana mainnet slot 482,658,308 (`panzk_zkvm::solana_slot`, prototype: the
-//! Lean receiver runs as a child process): proved from the slot's captured data, received by one receiver from what it holds
-//! (the epoch's stake rows, the parent's bank hash and last blockhash, the slot's bank key), its
-//! bytes and receive time by part; and the receiver's answer when one shared field no longer
-//! agrees with the others.
+//! One receipt for Solana mainnet slot 482,658,308 (`panzk_zkvm::solana_slot`, prototype; the
+//! Lean receiver linked, feature `lean-native`): proved from the slot's captured data ([`Capture`]),
+//! written as bytes and received from them by one receiver from what it holds (the epoch's stake
+//! rows, the parent's bank hash and last blockhash, the slot's bank key), its bytes and receive
+//! time by part; the bytes read back to the same receipt; and the receiver's answer when one byte,
+//! one length or one shared field no longer agrees with the rest.
 //!
-//! Inputs: `consensus/solcap/mainnet/block-482658308.{wire,entries,opening.json}`, the parent
-//! checkpoint `block-482658307.footer.json`, the certificate and the epoch's stakes in
-//! `consensus/helius/mainnet/block-482658310.footer.{json,solcap}`, the epoch's key copies
-//! `dsig-sidecar/circuits/alpenglow_keys_1117.wit` (`scripts/emit-all panzk/alpenglow-cert`), the
-//! bank step `<dir>/482658308/solana_bank_step_open.{slcl,vec,slrn}` for a directory of
-//! `$SOLANA_BLOCK_DIR`, and `slot-receive` at `$SLOT_RECEIVE` (default
-//! `panzk/lean/.lake/build/bin/slot-receive`, `lake build slot-receive`).
+//! Inputs: [`Capture`]'s files under the repository and the bank step under a directory of
+//! `$SOLANA_BLOCK_DIR`.
 //!
 //! ```sh
-//! DSIG_THREADS=1 SOLANA_BLOCK_DIR=... SLOT_RECEIVE=... cargo test --locked -p panzk-zkvm --test solana_slot \
+//! DSIG_THREADS=1 SOLANA_BLOCK_DIR=... cargo test --locked -p panzk-zkvm --features lean-native --test solana_slot \
 //!     -- --ignored --exact slot_receipt_binds_its_parts --nocapture
 //! ```
+#![cfg(feature = "lean-native")]
 use dsig_field::rng::XofRng;
-use dsig_sidecar::basefold::CircleP256Profile;
-use dsig_sidecar::bls12381::alpenglow::{FastCertificate, rank_map, solcap_rows};
-use dsig_sidecar::bls12381::{BlsCertificate, BlsEpoch, parse_witnesses};
-use dsig_sidecar::ed25519;
-use dsig_sidecar::fields::{Fp25519, FpBls381};
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
-use panzk_zkvm::solana_slot::{Held, Prover, Receiver, SlotReceipt, batch_sizes, hash_to_g2, placed, shared_from_capture};
+use panzk_zkvm::solana_slot::{Capture, ProveMs, ReceiptParts, Receiver, SlotReceipt};
 use std::path::PathBuf;
 use std::time::Instant;
 
 const SLOT: u64 = 482_658_308;
 const CARRIER: u64 = 482_658_310;
-const OTHER: (u64, u64) = (482_658_395, 482_658_396);
+const OTHER: u64 = 482_658_396;
 
 fn root() -> PathBuf {
     PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string())).join("../../..")
 }
 
-fn repo(path: &str) -> Vec<u8> {
-    let p = root().join(path);
-    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
-}
-
-fn text(path: &str) -> String {
-    String::from_utf8(repo(path)).unwrap()
-}
-
-fn from_dirs(var: &str, name: &str) -> Option<Vec<u8>> {
-    let dirs = std::env::var(var).ok()?;
-    dirs.split(':').map(|d| std::path::Path::new(d).join(name)).find(|p| p.is_file()).map(|p| std::fs::read(p).unwrap())
-}
-
-/// The 32 bytes a base58 string spells.
-fn base58_32(s: &str) -> [u8; 32] {
-    const A: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    let mut out = [0u8; 32];
-    for c in s.bytes() {
-        let mut carry = A.iter().position(|&a| a == c).expect("base58") as u32;
-        for b in out.iter_mut().rev() {
-            carry += 58 * *b as u32;
-            *b = carry as u8;
-            carry >>= 8;
-        }
-        assert_eq!(carry, 0, "base58 value over 32 bytes");
+/// The offsets of a receipt's length words: the shared fields', the epoch proof's, the
+/// certificate proofs', each signature proof's and the bank proof's.
+fn length_words(bytes: &[u8]) -> Vec<usize> {
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+    let mut at = 16;
+    let mut out = Vec::new();
+    for _ in 0..3 {
+        out.push(at);
+        at += 8 + word(at);
     }
+    let batches = word(at);
+    at += 8;
+    for _ in 0..batches + 1 {
+        out.push(at);
+        at += 8 + word(at);
+    }
+    assert_eq!(at, bytes.len());
     out
 }
 
-/// The string value of `"key": "..."` after `from` in a JSON text.
-fn quoted_after<'a>(json: &'a str, from: &str, key: &str) -> &'a str {
-    let s = &json[json.find(from).unwrap()..];
-    let s = &s[s.find(&format!("\"{key}\"")).unwrap() + key.len() + 2..];
-    let s = &s[s.find('"').unwrap() + 1..];
-    &s[..s.find('"').unwrap()]
-}
-
-fn slot_receive() -> PathBuf {
-    std::env::var("SLOT_RECEIVE").map(PathBuf::from).unwrap_or_else(|_| root().join("panzk/lean/.lake/build/bin/slot-receive"))
-}
-
-/// The certificate in `carrier`'s footer over the epoch's `ranks` voters.
-fn certificate(carrier: u64, ranks: usize) -> FastCertificate {
-    FastCertificate::from_footer(&text(&format!("consensus/helius/mainnet/block-{carrier}.footer.json")), ranks).unwrap()
-}
-
-/// The shared fields of slot 482,658,308 with `cert` and its entries (`edit` applied to the
-/// entries' bytes) and transactions.
-fn shared(cert: &FastCertificate, edit: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>)) -> Vec<u8> {
-    let mut entries = repo(&format!("consensus/solcap/mainnet/block-{SLOT}.entries"));
-    let mut wire = repo(&format!("consensus/solcap/mainnet/block-{SLOT}.wire"));
-    edit(&mut entries, &mut wire);
-    shared_from_capture(cert, &text(&format!("consensus/solcap/mainnet/block-{SLOT}.opening.json")), &entries, &wire).unwrap()
-}
-
-/// Slot 482,658,308 proved as one receipt and received by one receiver; then the receiver refuses
-/// the receipt whenever one shared field or held value no longer agrees with the rest.
+/// Slot 482,658,308 proved as one receipt, written as bytes and received from them by one
+/// receiver; the bytes read back to the same receipt and are refused whole when a byte is added
+/// or dropped or a length moves; then the receiver refuses the receipt whenever one shared field
+/// or held value no longer agrees with the rest.
 #[test]
-#[ignore = "proves the epoch's 644 key copies (about 7 GB) and the slot; needs SOLANA_BLOCK_DIR, slot-receive and scripts/emit-all panzk/alpenglow-cert"]
+#[ignore = "proves the epoch's 644 key copies (about 7 GB) and the slot; needs SOLANA_BLOCK_DIR and scripts/emit-all panzk/alpenglow-cert"]
 fn slot_receipt_binds_its_parts() {
-    let profile = CircleP256Profile::Everyday80;
-    let dest = dsig_sidecar::Destination::Offchain;
-    let solcap = repo(&format!("consensus/helius/mainnet/block-{CARRIER}.footer.solcap"));
-    let (_, stakes) = solcap_rows(&solcap).unwrap();
-    let table = rank_map(&stakes);
-    let n = table.len();
-    let cert = certificate(CARRIER, n);
+    let capture = Capture {
+        root: root(),
+        slot: SLOT,
+        carrier: CARRIER,
+        bank_dirs: std::env::var("SOLANA_BLOCK_DIR").expect("SOLANA_BLOCK_DIR holding 482658308/solana_bank_step_open.*"),
+    };
+    let n = capture.ranks().unwrap();
+    let cert = capture.certificate(CARRIER, n).unwrap();
     assert_eq!(cert.slot, SLOT);
-    let parent_json = text(&format!("consensus/solcap/mainnet/block-{}.footer.json", SLOT - 1));
-    let held = Held::new(
-        &solcap,
-        cert.shred_version.into(),
-        SLOT,
-        base58_32(quoted_after(&parent_json, "\"footer\"", "bank_hash")),
-        base58_32(quoted_after(&parent_json, "\"blockhash\"", "blockhash").trim()),
-    )
-    .unwrap();
+    let held = capture.held(cert.shred_version.into()).unwrap();
+    let bank = capture.bank().unwrap();
+    let (slcl, frozen) = (bank.slcl.clone(), bank.frozen.clone());
 
     // The prover.
-    let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{SLOT}/{name}")).unwrap_or_else(|| panic!("{SLOT}/{name} in SOLANA_BLOCK_DIR"));
-    let (slcl, vec, slrn) = (at("solana_bank_step_open.slcl"), at("solana_bank_step_open.vec"), at("solana_bank_step_open.slrn"));
-    let (_, bank_values, frozen) = placed(&vec);
-    let epoch = BlsEpoch::new::<FpBls381>(n, profile, dest).unwrap();
-    let key_copies = parse_witnesses(&repo("dsig-v2/crates/dsig-sidecar/circuits/alpenglow_keys_1117.wit"), epoch.keys.circuit.in_size).unwrap();
-    let sigs = Prover::wire_signatures(&repo(&format!("consensus/solcap/mainnet/block-{SLOT}.wire"))).unwrap();
-    let mut start = 0;
-    let batches = batch_sizes(sigs.len())
-        .into_iter()
-        .map(|k| {
-            start += k;
-            (ed25519::batch::<Fp25519>(k, profile, dest).unwrap(), sigs[start - k..start].to_vec())
-        })
-        .collect();
     let t = Instant::now();
-    let prover = Prover {
-        epoch,
-        cert: BlsCertificate::new::<FpBls381>(n, profile, dest).unwrap(),
-        key_copies,
-        cert_bits: cert.bits.clone(),
-        cert_sig: cert.sig,
-        cert_h: hash_to_g2(&cert.payload()),
-        sigs: batches,
-        bank: LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap(),
-        bank_values,
-        bank_slrn: slrn,
-    };
+    let prover = capture.prover(n, &cert, bank).unwrap();
     let setup = t.elapsed().as_secs_f64();
-    let shared_ok = shared(&cert, |_, _| ());
+    let signatures: usize = prover.sigs.iter().map(|(sc, _)| sc.n).sum();
+    let shared_ok = capture.shared(&cert, |_, _| ()).unwrap();
     let (receipt, pms) = prover.prove(shared_ok.clone(), &mut XofRng::from_seed([0x5b; 32])).unwrap();
     println!(
         "slot {SLOT} proved as one receipt (prover layouts {setup:.1} s): {}",
-        pms.0.iter().zip(panzk_zkvm::solana_slot::ProveMs::NAMES).map(|(ms, n)| format!("{n} {ms:.0} ms")).collect::<Vec<_>>().join(", ")
+        pms.0.iter().zip(ProveMs::NAMES).map(|(ms, n)| format!("{n} {ms:.0} ms")).collect::<Vec<_>>().join(", ")
     );
 
-    // The receiver.
+    // Its bytes: each proof's wire form is its `byte_len`, the receipt reads back to itself and
+    // writes the same bytes again.
+    let bytes = prover.receipt_bytes(&receipt);
+    let batches: Vec<_> = prover.sigs.iter().map(|(sc, _)| sc).collect();
+    assert_eq!(receipt.proofs.epoch.to_bytes(&prover.epoch.keys).len(), receipt.proofs.epoch.byte_len(&prover.epoch.keys));
+    assert_eq!(receipt.proofs.cert.to_bytes(&prover.cert).len(), receipt.proofs.cert.byte_len(&prover.cert));
+    for (p, sc) in receipt.proofs.sigs.iter().zip(&batches) {
+        assert_eq!(p.to_bytes(sc).len(), p.byte_len(sc));
+    }
+    assert_eq!(receipt.proofs.bank.to_bytes().len(), receipt.proofs.bank.byte_len());
+    let (back, layouts) = SlotReceipt::from_bytes(&bytes, &prover.epoch, &prover.cert).unwrap();
+    assert_eq!(back, receipt);
+    assert_eq!(back.to_bytes(&prover.epoch, &prover.cert, &layouts.iter().collect::<Vec<_>>()), bytes);
+
+    // The receiver, from the bytes.
     let t = Instant::now();
-    let receiver = Receiver::new(held.clone(), n, &slcl, &slot_receive()).unwrap();
+    let receiver = Receiver::new(held.clone(), n, &slcl).unwrap();
     let rsetup = t.elapsed().as_secs_f64() * 1e3;
-    let (st, ms, bytes) = receiver.receive(&receipt).unwrap();
-    let (_, ms2, _) = receiver.receive(&receipt).unwrap();
+    let (st, ms, b) = receiver.receive_bytes(&bytes).unwrap();
+    let (st2, ms2, _) = receiver.receive_bytes(&bytes).unwrap();
+    assert_eq!(st, st2);
+    assert_eq!(b.total(), bytes.len());
     assert_eq!(st.slot, SLOT);
-    assert_eq!(st.signatures as usize, sigs.len());
-    assert_eq!(st.items.len(), sigs.len());
+    assert_eq!(st.signatures as usize, signatures);
+    assert_eq!(st.items.len(), signatures);
     assert_eq!(&st.bank[..], frozen, "the certified bank hash is the step's recorded output");
     let threads = dsig_field::par::threads();
-    println!("\nslot {SLOT}: one receipt, received (prover threads {threads}); bytes and receive ms by part (second receive in brackets)");
+    println!("\nslot {SLOT}: one receipt of {} bytes, received (prover threads {threads}); bytes and receive ms by part (second receive in brackets)", bytes.len());
     println!("{:<44} {:>10} {:>18}", "part", "bytes", "receive ms");
-    for (part, b, m, m2) in [
-        ("certificate and BlockId opening", bytes.certificate_and_opening, ms.lean, ms2.lean),
-        ("entries and transactions (Lean receive)", bytes.entries, 0.0, 0.0),
-        ("epoch key table proof", bytes.epoch, ms.epoch, ms2.epoch),
-        ("certificate proofs (+ H)", bytes.certificate, ms.certificate, ms2.certificate),
-        ("Ed25519 batches (+ k)", bytes.signatures, ms.signatures, ms2.signatures),
-        ("bank step (off-chain rows)", bytes.bank, ms.bank, ms2.bank),
+    for (part, by, m, m2) in [
+        ("frame (tag, counts, lengths) and decoding", b.frame, ms.decode, ms2.decode),
+        ("certificate and BlockId opening", b.certificate_and_opening, ms.lean, ms2.lean),
+        ("entries and transactions (Lean receive)", b.entries, 0.0, 0.0),
+        ("epoch key table proof", b.epoch, ms.epoch, ms2.epoch),
+        ("certificate proofs (+ H)", b.certificate, ms.certificate, ms2.certificate),
+        ("Ed25519 batches (+ k)", b.signatures, ms.signatures, ms2.signatures),
+        ("bank step (off-chain rows)", b.bank, ms.bank, ms2.bank),
     ] {
-        println!("{part:<44} {b:>10} {m:>9.1} ({m2:>6.1})");
+        println!("{part:<44} {by:>10} {m:>9.1} ({m2:>6.1})");
     }
     println!(
-        "{:<44} {:>10} {:>9.1} ({:>6.1}); the Lean receive row is slot-receive's process (Votor, the opening, the entries' PoH); \
+        "{:<44} {:>10} {:>9.1} ({:>6.1}); the Lean receive row is the linked Lean receiver (Votor, the opening, the entries' PoH); \
          layouts: receiver {rsetup:.0} ms + signature batches {:.0} ms",
         "whole receipt",
-        bytes.total(),
+        b.total(),
         ms.total(),
         ms2.total(),
         ms.setup
@@ -191,25 +137,40 @@ fn slot_receipt_binds_its_parts() {
         st.signatures
     );
 
+    // One byte more or less, or one length word moved, and the bytes are not one receipt: refused
+    // while they are read, before the Lean receiver or any proof check runs.
+    let refused_whole = |b: &[u8], what: &str| {
+        assert!(ReceiptParts::read(b).is_err() || SlotReceipt::from_bytes(b, &prover.epoch, &prover.cert).is_err(), "{what}");
+        let e = receiver.receive_bytes(b).expect_err(what);
+        assert!(e.starts_with("receipt:"), "{what}: refused late: {e}");
+        println!("refused as bytes, {what}: {e}");
+    };
+    refused_whole(&[&bytes[..], &[0]].concat(), "one byte appended");
+    refused_whole(&bytes[..bytes.len() - 1], "the last byte removed");
+    for at in length_words(&bytes) {
+        for d in [1u64, u64::MAX] {
+            let mut moved = bytes.clone();
+            let len = u64::from_le_bytes(moved[at..at + 8].try_into().unwrap()).wrapping_add(d);
+            moved[at..at + 8].copy_from_slice(&len.to_le_bytes());
+            refused_whole(&moved, &format!("the length word at {at} moved by {}", d as i64));
+        }
+    }
+
     // One field changed at a time: the parts no longer agree and the receiver refuses.
-    let refuse = |r: &SlotReceipt, h: &Held, what: &str| {
-        let rx = Receiver::new(h.clone(), n, &slcl, &slot_receive()).unwrap();
-        let e = rx.receive(r).expect_err(what);
+    let refuse = |r: &SlotReceipt, h: &panzk_zkvm::solana_slot::Held, what: &str| {
+        let rx = Receiver::new(h.clone(), n, &slcl).unwrap();
+        let e = rx.receive_bytes(&prover.receipt_bytes(r)).expect_err(what);
         println!("refused, {what}: {e}");
     };
+    let with_shared = |shared: Vec<u8>| SlotReceipt { shared, proofs: receipt.proofs.clone() };
     // Another slot's certificate (482,658,395, same epoch) with this slot's opening.
-    let other = SlotReceipt { shared: shared(&certificate(OTHER.1, n), |_, _| ()), proofs: receipt.proofs.clone() };
-    refuse(&other, &held, "another slot's certificate");
+    refuse(&with_shared(capture.shared(&capture.certificate(OTHER, n).unwrap(), |_, _| ()).unwrap()), &held, "another slot's certificate");
     // One signature of the block changed (a byte of the first transaction's first signature): its
     // entry's mixin moves.
-    let changed = SlotReceipt {
-        shared: shared(&cert, |_, wire| wire[8 + 2 + 1] ^= 1),
-        proofs: receipt.proofs.clone(),
-    };
-    refuse(&changed, &held, "a signature of the block changed");
+    refuse(&with_shared(capture.shared(&cert, |_, wire| wire[8 + 2 + 1] ^= 1).unwrap()), &held, "a signature of the block changed");
     // The first entry with transactions dropped, with its transactions (the wire's first ones).
-    let dropped = SlotReceipt {
-        shared: shared(&cert, |entries, wire| {
+    let dropped = capture
+        .shared(&cert, |entries, wire| {
             let count = u32::from_le_bytes(entries[8..12].try_into().unwrap());
             let tx_count = |o: usize| u32::from_le_bytes(entries[o + 40..o + 44].try_into().unwrap()) as usize;
             let at = (12..entries.len()).step_by(44).find(|&o| tx_count(o) > 0).unwrap();
@@ -221,10 +182,9 @@ fn slot_receipt_binds_its_parts() {
                 cut += 2 + u16::from_le_bytes([wire[cut], wire[cut + 1]]) as usize;
             }
             wire.drain(8..cut);
-        }),
-        proofs: receipt.proofs.clone(),
-    };
-    refuse(&dropped, &held, "an entry and its transactions dropped");
+        })
+        .unwrap();
+    refuse(&with_shared(dropped), &held, "an entry and its transactions dropped");
     // A different parent bank hash held: the bank step's public words move.
     let mut h = held.clone();
     h.parent[31] ^= 1;

@@ -1032,7 +1032,17 @@ impl<S: Scalar> CircleBaseFoldProof<S> {
         out
     }
 
+    /// The inverse of [`Self::to_bytes`]: `None` unless `bytes` is exactly one proof at `expected`.
     pub fn from_bytes(bytes: &[u8], expected: &CircleBaseFoldParams) -> Option<Self> {
+        let mut rest = bytes;
+        let proof = Self::read(&mut rest, expected)?;
+        rest.is_empty().then_some(proof)
+    }
+
+    /// One proof at `expected` from the front of `input`, which is advanced past it: the wire form
+    /// delimits itself (every count is the parameters' or written before its elements).
+    pub fn read(input: &mut &[u8], expected: &CircleBaseFoldParams) -> Option<Self> {
+        let bytes = *input;
         expected.validate().ok()?;
         let header = if expected.multi_round() { 10 } else { 8 };
         if bytes.len() < header || &bytes[0..4] != WIRE_MAGIC {
@@ -1126,9 +1136,7 @@ impl<S: Scalar> CircleBaseFoldProof<S> {
             }
             round.merkle_siblings = take(&mut rest, sib_len)?;
         }
-        if !rest.is_empty() {
-            return None;
-        }
+        *input = rest;
 
         Some(Self {
             fold_sumcheck,

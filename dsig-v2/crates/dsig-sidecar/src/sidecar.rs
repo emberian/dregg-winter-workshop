@@ -565,7 +565,67 @@ pub struct SidecarProof<S: Scalar> {
 }
 
 impl<S: Scalar> SidecarProof<S> {
-    /// Bytes on the wire for a proof of `sc`.
+    /// The wire form of a proof of `sc`: the root, the GKR proof ([`QuadGkrProof::to_bytes`]), the
+    /// opening ([`CircleBaseFoldProof::to_bytes`] at `sc`'s parameters), and under a table pin the
+    /// table's root and `T~(zeta)` when the proof commits the table, `u` and the table's opening.
+    /// Every length is `sc`'s or written inside a part, so the parts carry no length words.
+    pub fn to_bytes<B: PrimeField>(&self, sc: &Sidecar<B>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.byte_len(sc));
+        out.extend_from_slice(&self.commitment.root);
+        out.extend_from_slice(&self.gkr.to_bytes());
+        out.extend_from_slice(&self.basefold.to_bytes(&sc.params));
+        if let (Some(t), Some((_, tl))) = (&self.table, &sc.table) {
+            if let Some((root, value)) = &t.committed {
+                out.extend_from_slice(&root.root);
+                value.append_bytes(&mut out);
+            }
+            t.u.append_bytes(&mut out);
+            out.extend_from_slice(&t.opening.to_bytes(&tl.params));
+        }
+        out
+    }
+
+    /// The inverse of [`Self::to_bytes`] for a proof of `sc` that commits its table
+    /// ([`Sidecar::verify_committing_table`]) when `commits_table`, or opens one committed before
+    /// ([`Sidecar::verify_on_table`]) otherwise; `None` unless `bytes` is exactly one such proof.
+    pub fn from_bytes<B: PrimeField>(bytes: &[u8], sc: &Sidecar<B>, commits_table: bool) -> Option<Self>
+    where
+        S: Scalar<Base = B>,
+    {
+        let mut rest = bytes;
+        let proof = Self::read(&mut rest, sc, commits_table)?;
+        rest.is_empty().then_some(proof)
+    }
+
+    /// [`Self::from_bytes`] from the front of `input`, which is advanced past the proof.
+    pub fn read<B: PrimeField>(input: &mut &[u8], sc: &Sidecar<B>, commits_table: bool) -> Option<Self>
+    where
+        S: Scalar<Base = B>,
+    {
+        let take = |input: &mut &[u8], n: usize| -> Option<Vec<u8>> {
+            let (head, tail) = input.split_at_checked(n)?;
+            *input = tail;
+            Some(head.to_vec())
+        };
+        let commitment = CircleCommitment { root: take(input, sc.params.digest_bytes)? };
+        let gkr = QuadGkrProof::read_bytes_log_ins(input, sc.template.log_ins())?;
+        let basefold = CircleBaseFoldProof::read(input, &sc.params)?;
+        let table = match &sc.table {
+            None if commits_table => return None,
+            None => None,
+            Some((_, tl)) => {
+                let committed = match commits_table {
+                    true => Some((CircleCommitment { root: take(input, tl.params.digest_bytes)? }, S::read_bytes(input)?)),
+                    false => None,
+                };
+                let u = S::read_bytes(input)?;
+                Some(TableOpening { committed, u, opening: CircleBaseFoldProof::read(input, &tl.params)? })
+            }
+        };
+        Some(Self { commitment, gkr, basefold, table })
+    }
+
+    /// Bytes on the wire for a proof of `sc`: the length of [`Self::to_bytes`].
     pub fn byte_len<B: PrimeField>(&self, sc: &Sidecar<B>) -> usize {
         let table = match (&self.table, &sc.table) {
             (Some(t), Some((_, tl))) => {
@@ -1246,6 +1306,15 @@ mod tests {
             let mut rng = XofRng::from_seed([0x5c; 32]);
             let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();
             sc.verify(&pubs, &proof).unwrap();
+            // The wire form is `byte_len` long, decodes to the proof and back to the same bytes;
+            // one byte more or less, or a table opening asked of a layout with none, is refused.
+            let wire = proof.to_bytes(&sc);
+            assert_eq!(wire.len(), proof.byte_len(&sc));
+            let back = SidecarProof::<S>::from_bytes(&wire, &sc, false).unwrap();
+            assert_eq!((&back, back.to_bytes(&sc)), (&proof, wire.clone()));
+            assert!(SidecarProof::<S>::from_bytes(&[&wire[..], &[0]].concat(), &sc, false).is_none());
+            assert!(SidecarProof::<S>::from_bytes(&wire[..wire.len() - 1], &sc, false).is_none());
+            assert!(SidecarProof::<S>::from_bytes(&wire, &sc, true).is_none());
             let mut bad = copies.clone();
             bad[n - 1][1] = Fp25519::from_u64(4);
             assert!(matches!(sc.prove::<S>(&bad, &mut rng), Err(SidecarError::Witness(_))));

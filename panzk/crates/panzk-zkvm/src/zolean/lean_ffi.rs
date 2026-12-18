@@ -38,6 +38,12 @@ thread_local! {
     };
 }
 
+/// Run `f` on this thread as a Lean thread: every thread that calls into the statically linked
+/// Lean code (these kernels, `solana_slot`'s receiver) is initialized once, here.
+pub(crate) fn on_lean_thread<R>(f: impl FnOnce() -> R) -> R {
+    THREAD.with(|_| f())
+}
+
 pub(super) fn run(kind: u32, levels: &[u64], input: &[u64], output: &mut [u64]) -> bool {
     if output.is_empty() {
         return input.is_empty() && kind <= 2;

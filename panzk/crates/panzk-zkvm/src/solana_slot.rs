@@ -1,53 +1,59 @@
 //! One receipt per Solana slot (prototype): the slot's shared fields and its four proofs
-//! as one object, and one receiver that derives every proof's public input from those fields.
+//! as one object with one byte form, and one receiver that derives every proof's public input
+//! from those fields.
 //!
 //! The shared fields ([`SlotReceipt::shared`]) are the certificate, the opening of the certified
 //! BlockId (`Solana.AlpenglowBlock.Witness`) and the block's entries with their transactions'
-//! bytes, laid out as `slot-receive`'s input (`panzk/lean/SlotReceiveMain.lean`). The proofs are
-//! the epoch's key table and the certificate on it (`dsig_sidecar::bls12381`), the Ed25519
-//! signatures in batches (`dsig_sidecar::ed25519`, Lean `Dsig.Sidecar.Link.public_verifyStrict`),
-//! and the bank step with tree openings (`Solana.OpenStep.stepCircuit_step`).
+//! bytes, laid out as the Lean receiver reads them (`Solana.SlotReceipt.input`,
+//! `panzk/lean/Solana/SlotReceive.lean`). The proofs are the epoch's key table and the
+//! certificate on it (`dsig_sidecar::bls12381`), the Ed25519 signatures in batches
+//! (`dsig_sidecar::ed25519`, Lean `Dsig.Sidecar.Link.public_verifyStrict`), and the bank step with
+//! tree openings (`Solana.OpenStep.stepCircuit_step`). [`SlotReceipt::to_bytes`] is the receipt's
+//! byte form (`SLOTRCP1`): every part after its length, each proof in its own wire form at the
+//! receiver's layouts.
 //!
-//! [`Receiver::receive`] runs the Lean receiver `Solana.SlotReceipt.receive` compiled, as the child
-//! process `slot-receive`, on what the receiver holds ([`Held`]) and the shared fields. It returns
-//! the target (Votor's receiver with the opening computed and the BLS check asking for the
-//! certificate's own aggregate), the block's proof of history recomputed from the held parent's
-//! last blockhash and required to end at the opened last blockhash, and every proof's public
-//! input ([`Statement`]). The Rust then checks each proof on exactly those: the epoch proof on the
-//! schedule's ranked keys, the certificate proof on the bits, signature and its own `H` of the
-//! notarize payload, each signature batch on the signers, signatures and challenges of the block's
-//! transactions, the bank step on `parent ‖ LE64 count ‖ last` and the opened bank hash. So the
-//! bank step's output is the certified bank hash and the signatures verified are the ones the
-//! block's proof of history mixes in.
+//! [`Receiver::receive_bytes`] reads the bytes (a receipt that is not exactly one is refused there,
+//! before any check), then runs the Lean receiver `Solana.SlotReceipt.receive`, compiled and
+//! linked into this crate (feature `lean-native`, [`lean_receive`]), on what the receiver holds
+//! ([`Held`]) and the shared fields. It returns the target (Votor's receiver with the opening
+//! computed and the BLS check asking for the certificate's own aggregate), the block's proof of
+//! history recomputed from the held parent's last blockhash and required to end at the opened last
+//! blockhash, and every proof's public input ([`Statement`]). The Rust then checks each proof on
+//! exactly those: the epoch proof on the schedule's ranked keys, the certificate proof on the
+//! bits, signature and its own `H` of the notarize payload, each signature batch on the signers,
+//! signatures and challenges of the block's transactions, the bank step on
+//! `parent ‖ LE64 count ‖ last` and the opened bank hash. So the bank step's output is the
+//! certified bank hash and the signatures verified are the ones the block's proof of history
+//! mixes in.
 //!
 //! What acceptance gives is proved of the Lean receiver: `Solana.SlotReceipt.receive_sound` (with
 //! the certificate's and the bank step's statements: Votor's receiver with `blsVerify` accepts the
 //! certificate, the bank step is a one-block chain from the held parent ending at the certified bank
 //! hash, the entries give its last blockhash and signature count), `receive_signatures` (with the
 //! batches' statements: every signature of every entry satisfies `verify_strict`), and
-//! `SolanaLift.Consensus.Finality.slot_is_execution`. What is not yet the end state: the Rust trusts
-//! `slot-receive`'s output and its decoding of the bytes (a process boundary, not a linked receiver),
-//! and the proofs have no wire codec here (their bytes are their `byte_len`; the shared fields are
-//! serialized whole).
-use std::io::Write;
+//! `SolanaLift.Consensus.Finality.slot_is_execution`. No theorem covers the byte forms: the Rust
+//! decoding of the receipt and its proofs, the Lean receiver's decoding of its input (`input`) and
+//! the Rust decoding of its answer ([`Statement`]).
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use dsig_binfield::BinTarget;
 use dsig_binfield::pcs_plan::Destination;
+use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_field::rng::XofRng;
 use dsig_sidecar::basefold::CircleP256Profile;
 use dsig_sidecar::bls12381::witness::pairing_copy;
+#[cfg(feature = "lean-native")]
+use dsig_sidecar::bls12381::BlsCertificatePublic;
 use dsig_sidecar::bls12381::{
-    BlsCertificate, BlsCertificateProof, BlsCertificatePublic, BlsEpoch, G2Coords, cert_copies, g2_from_uncompressed,
+    BlsCertificate, BlsCertificateProof, BlsEpoch, G2Coords, cert_copies, g2_from_uncompressed,
 };
 use dsig_sidecar::ed25519;
 use dsig_sidecar::fields::{Fp25519, FpBls381};
 use dsig_sidecar::sidecar::{Sidecar, SidecarProof};
-use dsig_slab::slab_circuit::{
-    LoadedSlabCircuit, SlabCircuitTransparentProof, prove_slab_circuit_transparent, verify_slab_circuit_transparent,
-};
+#[cfg(feature = "lean-native")]
+use dsig_slab::slab_circuit::verify_slab_circuit_transparent;
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitTransparentProof, prove_slab_circuit_transparent};
 
 /// The bank step's proof context.
 pub const CONTEXT: &[u8] = b"panzk-zkvm/solana_slot";
@@ -147,7 +153,7 @@ impl Held {
         Ok(Held { version, width: 432_000, epoch: slot / 432_000, rows: solcap[at..at + 121 * n].to_vec(), parent, parent_last })
     }
 
-    /// `slot-receive`'s input before the shared fields.
+    /// The Lean receiver's input before the shared fields (`Solana.SlotReceipt.input`).
     fn lean_prefix(&self) -> Vec<u8> {
         let mut o = b"SLOTRCV1".to_vec();
         for v in [0, self.version, self.width, self.epoch, 0] {
@@ -207,7 +213,7 @@ fn json_array<'a>(json: &'a str, key: &str) -> Result<Vec<&'a str>, String> {
     Err(format!("{key} does not close"))
 }
 
-/// The receipt's shared fields in `slot-receive`'s layout from the captured data: the fast
+/// The receipt's shared fields in the Lean receiver's layout from the captured data: the fast
 /// certificate (`FastCertificate`, inclusion bits padded to the epoch's `ranks`), the opening
 /// `solcap opening` wrote, the block's `SOLENT01` entries and its `SVMWIRE1` transactions.
 pub fn shared_from_capture(
@@ -291,6 +297,7 @@ pub struct Statement {
     pub items: Vec<([u8; 32], [u8; 64], Vec<u8>)>,
 }
 
+#[cfg(feature = "lean-native")]
 impl Statement {
     fn decode(b: &[u8]) -> Result<Self, String> {
         let mut at = 0usize;
@@ -303,7 +310,7 @@ impl Statement {
             return Err("not SLOTSTM1".into());
         }
         if take(1)? != [1] {
-            return Err(format!("slot-receive: {}", String::from_utf8_lossy(&b[9..])));
+            return Err(format!("the Lean receiver: {}", String::from_utf8_lossy(&b[9..])));
         }
         let u = |s: &[u8]| s.iter().rev().fold(0u64, |a, &x| a << 8 | x as u64);
         let a32 = |s: &[u8]| -> [u8; 32] { s.try_into().unwrap() };
@@ -336,24 +343,41 @@ impl Statement {
     }
 }
 
-/// Run `slot-receive` (the compiled `Solana.SlotReceipt.receive`) at `bin` on `held` and `shared`.
-pub fn lean_receive(bin: &Path, held: &Held, shared: &[u8]) -> Result<Statement, String> {
-    let mut child = Command::new(bin)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{}: {e}", bin.display()))?;
+/// The compiled Lean receiver, linked (`Solana.SlotReceipt.receiveBytes`, `src/solana_slot/bridge.c`,
+/// compiled from `panzk/lean/Solana/SlotReceive.lean` and its imports by `build.rs`): its answer
+/// to what `held` holds and the shared fields `shared`.
+#[cfg(feature = "lean-native")]
+pub fn lean_receive(held: &Held, shared: &[u8]) -> Result<Statement, String> {
+    use core::ffi::c_void;
+    unsafe extern "C" {
+        fn dww_slot_init() -> i32;
+        fn dww_slot_run(input: *const u8, n: usize) -> *mut c_void;
+        fn dww_slot_len(out: *const c_void) -> usize;
+        fn dww_slot_bytes(out: *const c_void) -> *const u8;
+        fn dww_slot_free(out: *mut c_void);
+    }
+    static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: once per process, before any receive, serialized by the lock.
+    if !*INIT.get_or_init(|| unsafe { dww_slot_init() } == 1) {
+        return Err("the Lean receiver's modules did not initialize".into());
+    }
     let mut input = held.lean_prefix();
     input.extend_from_slice(shared);
-    let mut stdin = child.stdin.take().unwrap();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    writer.join().unwrap().map_err(|e| e.to_string())?;
-    Statement::decode(&out.stdout)
+    let answer = crate::zolean::lean_ffi::on_lean_thread(|| {
+        // SAFETY: `input` outlives the call, which copies it; the answer is a byte array read
+        // within its length and freed once, here.
+        unsafe {
+            let out = dww_slot_run(input.as_ptr(), input.len());
+            let bytes = std::slice::from_raw_parts(dww_slot_bytes(out), dww_slot_len(out)).to_vec();
+            dww_slot_free(out);
+            bytes
+        }
+    });
+    Statement::decode(&answer)
 }
 
 /// The four proofs of a slot.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotProofs {
     pub epoch: SidecarProof<FpBls381>,
     pub cert: BlsCertificateProof<FpBls381>,
@@ -362,10 +386,124 @@ pub struct SlotProofs {
 }
 
 /// One slot's receipt: its shared fields and its proofs.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotReceipt {
     pub shared: Vec<u8>,
     pub proofs: SlotProofs,
+}
+
+/// The tag a receipt's bytes begin with.
+const RECEIPT_TAG: &[u8; 8] = b"SLOTRCP1";
+
+impl SlotReceipt {
+    /// The receipt's bytes (`SLOTRCP1`, words little-endian): the tag, the block's signature
+    /// count, then each part after its length: the shared fields, the epoch proof, the certificate
+    /// proofs, the count of signature batches and each batch's proof, the bank step. Each proof is
+    /// its own wire form at the layout given (`epoch`, `cert`, `batches`, one per signature proof:
+    /// [`batch_layouts`] of the signature count).
+    pub fn to_bytes(&self, epoch: &BlsEpoch, cert: &BlsCertificate, batches: &[&Sidecar<Fp25519>]) -> Vec<u8> {
+        assert_eq!(batches.len(), self.proofs.sigs.len(), "one layout per signature batch");
+        fn part(w: &mut Writer, bytes: &[u8]) {
+            w.count(bytes.len());
+            w.part(bytes);
+        }
+        let mut w = Writer::new();
+        w.tag(RECEIPT_TAG);
+        w.count(batches.iter().map(|b| b.n).sum());
+        part(&mut w, &self.shared);
+        part(&mut w, &self.proofs.epoch.to_bytes(&epoch.keys));
+        part(&mut w, &self.proofs.cert.to_bytes(cert));
+        w.count(batches.len());
+        for (p, sc) in self.proofs.sigs.iter().zip(batches) {
+            part(&mut w, &p.to_bytes(sc));
+        }
+        part(&mut w, &self.proofs.bank.to_bytes());
+        w.finish()
+    }
+
+    /// The receipt in `parts`, its proofs decoded at the receiver's layouts (`batches`: one per
+    /// signature proof, [`batch_layouts`] of `parts.signatures`). No proof is checked.
+    pub fn from_parts(
+        parts: &ReceiptParts<'_>,
+        epoch: &BlsEpoch,
+        cert: &BlsCertificate,
+        batches: &[Sidecar<Fp25519>],
+    ) -> Result<Self, String> {
+        if batches.len() != parts.sigs.len() {
+            return Err(format!("receipt: {} signature proofs for {} batches", parts.sigs.len(), batches.len()));
+        }
+        let proofs = SlotProofs {
+            epoch: SidecarProof::from_bytes(parts.epoch, &epoch.keys, true).ok_or("receipt: the epoch proof does not decode")?,
+            cert: BlsCertificateProof::from_bytes(parts.cert, cert).ok_or("receipt: the certificate proofs do not decode")?,
+            sigs: parts
+                .sigs
+                .iter()
+                .zip(batches)
+                .map(|(b, sc)| SidecarProof::from_bytes(b, sc, false))
+                .collect::<Option<_>>()
+                .ok_or("receipt: a signature proof does not decode")?,
+            bank: SlabCircuitTransparentProof::from_bytes(parts.bank).ok_or("receipt: the bank proof does not decode")?,
+        };
+        Ok(SlotReceipt { shared: parts.shared.to_vec(), proofs })
+    }
+
+    /// The inverse of [`Self::to_bytes`]: the receipt and its signature batches' layouts.
+    pub fn from_bytes(
+        bytes: &[u8],
+        epoch: &BlsEpoch,
+        cert: &BlsCertificate,
+    ) -> Result<(Self, Vec<Sidecar<Fp25519>>), String> {
+        let parts = ReceiptParts::read(bytes)?;
+        let batches = batch_layouts(parts.signatures)?;
+        Ok((Self::from_parts(&parts, epoch, cert, &batches)?, batches))
+    }
+}
+
+/// A receipt's bytes read into its parts ([`SlotReceipt::to_bytes`]): the tag, every length and
+/// the end checked, nothing decoded.
+#[derive(Clone, Debug)]
+pub struct ReceiptParts<'a> {
+    pub signatures: usize,
+    pub shared: &'a [u8],
+    pub epoch: &'a [u8],
+    pub cert: &'a [u8],
+    pub sigs: Vec<&'a [u8]>,
+    pub bank: &'a [u8],
+}
+
+impl<'a> ReceiptParts<'a> {
+    pub fn read(bytes: &'a [u8]) -> Result<Self, String> {
+        fn part<'a>(r: &mut Reader<'a>, what: &str) -> Result<&'a [u8], String> {
+            let n = r.count_within(usize::MAX, 1).ok_or(format!("receipt: the {what}'s length passes the end"))?;
+            r.part(n).ok_or(format!("receipt: the {what} passes the end"))
+        }
+        let mut r = Reader::new(bytes);
+        r.tag(RECEIPT_TAG).ok_or("receipt: not SLOTRCP1")?;
+        let signatures = r.count().ok_or("receipt: no signature count")?;
+        let shared = part(&mut r, "shared fields")?;
+        let epoch = part(&mut r, "epoch proof")?;
+        let cert = part(&mut r, "certificate proofs")?;
+        let n = r.count_within(usize::MAX, COUNT_BYTES).ok_or("receipt: the signature batch count passes the end")?;
+        let sigs = (0..n).map(|_| part(&mut r, "signature proof")).collect::<Result<_, _>>()?;
+        let bank = part(&mut r, "bank proof")?;
+        r.finish().ok_or("receipt: bytes after the bank proof")?;
+        Ok(ReceiptParts { signatures, shared, epoch, cert, sigs, bank })
+    }
+
+    /// The bytes by part of the `total` bytes these were read from.
+    pub fn bytes(&self, total: usize) -> Result<Bytes, String> {
+        let entries_at = shared_entries_at(self.shared).filter(|&e| e <= self.shared.len()).ok_or("shared fields")?;
+        let b = Bytes {
+            frame: 0,
+            certificate_and_opening: entries_at,
+            entries: self.shared.len() - entries_at,
+            epoch: self.epoch.len(),
+            certificate: self.cert.len(),
+            signatures: self.sigs.iter().map(|s| s.len()).sum(),
+            bank: self.bank.len(),
+        };
+        Ok(Bytes { frame: total - b.total(), ..b })
+    }
 }
 
 /// The signature batches of `n` signatures: the fewest equal batches the prover accepts.
@@ -379,9 +517,18 @@ pub fn batch_sizes(n: usize) -> Vec<usize> {
     (0..n).step_by(per).map(|s| per.min(n - s)).collect()
 }
 
-/// The bytes of a receipt by part.
+/// The layouts of the signature batches of `n` signatures ([`batch_sizes`]).
+pub fn batch_layouts(n: usize) -> Result<Vec<Sidecar<Fp25519>>, String> {
+    batch_sizes(n)
+        .into_iter()
+        .map(|k| ed25519::batch::<Fp25519>(k, PROFILE, Destination::Offchain).map_err(|e| format!("{e:?}")))
+        .collect()
+}
+
+/// The bytes of a receipt by part: `frame` is the tag and the count and length words.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Bytes {
+    pub frame: usize,
     pub certificate_and_opening: usize,
     pub entries: usize,
     pub epoch: usize,
@@ -392,24 +539,26 @@ pub struct Bytes {
 
 impl Bytes {
     pub fn total(&self) -> usize {
-        self.certificate_and_opening + self.entries + self.epoch + self.certificate + self.signatures + self.bank
+        self.frame + self.certificate_and_opening + self.entries + self.epoch + self.certificate + self.signatures + self.bank
     }
 }
 
-/// The receiver of a slot's receipts: what it holds, its proof layouts, the slot's bank key and
-/// the path of `slot-receive`.
+/// The receiver of a slot's receipts: what it holds, its proof layouts and the slot's bank key.
+#[cfg(feature = "lean-native")]
 pub struct Receiver {
     pub held: Held,
     epoch: BlsEpoch,
     cert: BlsCertificate,
     bank: LoadedSlabCircuit,
-    lean: std::path::PathBuf,
 }
 
 /// A receive's wall ms by part.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReceiveMs {
-    /// `slot-receive`: Votor's receiver, the opening and the block's proof of history.
+    /// Reading the receipt's parts and decoding its proofs.
+    pub decode: f64,
+    /// The Lean receiver: the receiver's bytes read, Votor's receiver, the opening and the
+    /// block's proof of history.
     pub lean: f64,
     pub epoch: f64,
     /// `H` and the certificate's two proofs.
@@ -422,32 +571,47 @@ pub struct ReceiveMs {
 }
 
 impl ReceiveMs {
+    /// Every part but `setup`, which a receiver holding the layouts for the count would not pay.
     pub fn total(&self) -> f64 {
-        self.lean + self.epoch + self.certificate + self.signatures + self.bank
+        self.decode + self.lean + self.epoch + self.certificate + self.signatures + self.bank
     }
 }
 
+#[cfg(feature = "lean-native")]
 impl Receiver {
-    /// A receiver holding `held`, the epoch's `ranks` voters' layouts, the slot's bank key (its
-    /// `SLCL` bytes) and `slot-receive` at `lean`.
-    pub fn new(held: Held, ranks: usize, bank_slcl: &[u8], lean: &Path) -> Result<Self, String> {
+    /// A receiver holding `held`, the epoch's `ranks` voters' layouts and the slot's bank key (its
+    /// `SLCL` bytes).
+    pub fn new(held: Held, ranks: usize, bank_slcl: &[u8]) -> Result<Self, String> {
         Ok(Receiver {
             held,
             epoch: BlsEpoch::new::<FpBls381>(ranks, PROFILE, Destination::Offchain).map_err(|e| format!("{e:?}"))?,
             cert: BlsCertificate::new::<FpBls381>(ranks, PROFILE, Destination::Offchain).map_err(|e| format!("{e:?}"))?,
             bank: LoadedSlabCircuit::from_slcl_bytes(bank_slcl).map_err(|e| format!("{e:?}"))?,
-            lean: lean.to_path_buf(),
         })
     }
 
-    /// Receive `r`: the Lean receiver on the shared fields, then every proof on the public input
-    /// it returns. On success the statement, of which `bank` and `last` are the next receiver's
-    /// parent, the receive's time by part and the receipt's bytes by part.
-    pub fn receive(&self, r: &SlotReceipt) -> Result<(Statement, ReceiveMs, Bytes), String> {
+    /// Receive the receipt `receipt` ([`SlotReceipt::to_bytes`]): its parts read and its proofs
+    /// decoded at the receiver's layouts (a receipt whose bytes are not exactly one receipt is
+    /// refused here, before any check), the Lean receiver on the shared fields, then every proof
+    /// on the public input it returns. On success the statement, of which `bank` and `last` are
+    /// the next receiver's parent, the receive's time by part and the receipt's bytes by part.
+    pub fn receive_bytes(&self, receipt: &[u8]) -> Result<(Statement, ReceiveMs, Bytes), String> {
         let mut ms = ReceiveMs::default();
         let t = Instant::now();
-        let st = lean_receive(&self.lean, &self.held, &r.shared)?;
+        let parts = ReceiptParts::read(receipt)?;
+        let bytes = parts.bytes(receipt.len())?;
+        let ts = Instant::now();
+        let batches = batch_layouts(parts.signatures)?;
+        ms.setup = ts.elapsed().as_secs_f64() * 1e3;
+        let r = SlotReceipt::from_parts(&parts, &self.epoch, &self.cert, &batches)?;
+        ms.decode = t.elapsed().as_secs_f64() * 1e3 - ms.setup;
+
+        let t = Instant::now();
+        let st = lean_receive(&self.held, &r.shared)?;
         ms.lean = t.elapsed().as_secs_f64() * 1e3;
+        if st.items.len() != parts.signatures {
+            return Err(format!("the receipt counts {} signatures, the block {}", parts.signatures, st.items.len()));
+        }
 
         let t = Instant::now();
         let table = self.epoch.verify(&st.keys, &r.proofs.epoch).map_err(|e| format!("epoch: {e:?}"))?;
@@ -459,18 +623,9 @@ impl Receiver {
         ms.certificate = t.elapsed().as_secs_f64() * 1e3;
 
         let t = Instant::now();
-        let sizes = batch_sizes(st.items.len());
-        let batches: Vec<Sidecar<Fp25519>> = sizes
-            .iter()
-            .map(|&k| ed25519::batch::<Fp25519>(k, PROFILE, Destination::Offchain).map_err(|e| format!("{e:?}")))
-            .collect::<Result<_, _>>()?;
-        ms.setup = t.elapsed().as_secs_f64() * 1e3;
-        if batches.len() != r.proofs.sigs.len() {
-            return Err("signature batch count".into());
-        }
-        let t = Instant::now();
         let mut start = 0;
-        for ((sc, proof), &k) in batches.iter().zip(&r.proofs.sigs).zip(&sizes) {
+        for (sc, proof) in batches.iter().zip(&r.proofs.sigs) {
+            let k = sc.n;
             let items: Vec<([u8; 32], [u8; 64], [u8; 32])> = st.items[start..start + k]
                 .iter()
                 .map(|(key, sig, msg)| (*key, *sig, ed25519::challenge(key, sig, msg)))
@@ -484,15 +639,6 @@ impl Receiver {
         verify_slab_circuit_transparent(&self.bank, &st.pub_io, CONTEXT, BinTarget::Everyday80, Destination::Offchain, &r.proofs.bank)
             .map_err(|e| format!("bank: {e:?}"))?;
         ms.bank = t.elapsed().as_secs_f64() * 1e3;
-        let entries_at = shared_entries_at(&r.shared).ok_or("shared fields")?;
-        let bytes = Bytes {
-            certificate_and_opening: entries_at,
-            entries: r.shared.len() - entries_at,
-            epoch: r.proofs.epoch.byte_len(&self.epoch.keys),
-            certificate: r.proofs.cert.byte_len(&self.cert),
-            signatures: batches.iter().zip(&r.proofs.sigs).map(|(sc, p)| p.byte_len(sc)).sum(),
-            bank: r.proofs.bank.byte_len(),
-        };
         Ok((st, ms, bytes))
     }
 }
@@ -573,6 +719,12 @@ impl Prover {
         Ok(out)
     }
 
+    /// `r`'s bytes ([`SlotReceipt::to_bytes`]) at this prover's layouts.
+    pub fn receipt_bytes(&self, r: &SlotReceipt) -> Vec<u8> {
+        let batches: Vec<&Sidecar<Fp25519>> = self.sigs.iter().map(|(sc, _)| sc).collect();
+        r.to_bytes(&self.epoch, &self.cert, &batches)
+    }
+
     /// Prove a slot whose shared fields are `shared`.
     pub fn prove(&self, shared: Vec<u8>, rng: &mut XofRng) -> Result<(SlotReceipt, ProveMs), String> {
         let mut ms = [0.0; 7];
@@ -605,5 +757,164 @@ impl Prover {
             .map_err(|e| format!("{e:?}"))?;
         ms[6] = t.elapsed().as_secs_f64() * 1e3;
         Ok((SlotReceipt { shared, proofs: SlotProofs { epoch, cert, sigs, bank } }, ProveMs(ms)))
+    }
+}
+
+/// The 32 bytes a base58 string spells.
+fn base58_32(s: &str) -> Result<[u8; 32], String> {
+    const A: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let mut out = [0u8; 32];
+    for c in s.bytes() {
+        let mut carry = A.iter().position(|&a| a == c).ok_or(format!("{s} is not base58"))? as u32;
+        for b in out.iter_mut().rev() {
+            carry += 58 * *b as u32;
+            *b = carry as u8;
+            carry >>= 8;
+        }
+        if carry != 0 {
+            return Err(format!("{s} is over 32 bytes"));
+        }
+    }
+    Ok(out)
+}
+
+/// The string value of `"key": "..."` after `from` in a JSON text.
+fn quoted_after<'a>(json: &'a str, from: &str, key: &str) -> Result<&'a str, String> {
+    let s = &json[json.find(from).ok_or(format!("no {from}"))?..];
+    let s = &s[s.find(&format!("\"{key}\"")).ok_or(format!("no {key} after {from}"))? + key.len() + 2..];
+    let s = &s[s.find('"').ok_or(format!("{key} is not a string"))? + 1..];
+    Ok(&s[..s.find('"').ok_or(format!("{key} does not close"))?])
+}
+
+/// A mainnet slot's captured data in the repository at `root`: the slot's
+/// `consensus/solcap/mainnet/block-<slot>.{wire,entries,opening.json}` and its parent's
+/// `block-<slot - 1>.footer.json`, the certificate and the epoch's stakes in the carrier's
+/// `consensus/helius/mainnet/block-<carrier>.footer.{json,solcap}`, the epoch's key copies
+/// `dsig-v2/crates/dsig-sidecar/circuits/alpenglow_keys_<epoch>.wit` (`scripts/emit-all
+/// panzk/alpenglow-cert`), and the bank step `<dir>/<slot>/solana_bank_step_open.{slcl,vec,slrn}`
+/// for the first directory of `bank_dirs` (`:`-separated) that holds it.
+#[derive(Clone, Debug)]
+pub struct Capture {
+    pub root: std::path::PathBuf,
+    pub slot: u64,
+    pub carrier: u64,
+    pub bank_dirs: String,
+}
+
+/// The bank step's inputs: its key (`SLCL`), vector values and run order, and the bank hash it
+/// records.
+pub struct BankInputs {
+    pub slcl: Vec<u8>,
+    pub values: Vec<u64>,
+    pub slrn: Vec<u8>,
+    pub frozen: Vec<u8>,
+}
+
+impl Capture {
+    fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        let p = self.root.join(path);
+        std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))
+    }
+
+    fn text(&self, path: &str) -> Result<String, String> {
+        String::from_utf8(self.read(path)?).map_err(|e| format!("{path}: {e}"))
+    }
+
+    fn solcap(&self) -> Result<Vec<u8>, String> {
+        self.read(&format!("consensus/helius/mainnet/block-{}.footer.solcap", self.carrier))
+    }
+
+    /// The epoch's ranked voters' count.
+    pub fn ranks(&self) -> Result<usize, String> {
+        let (_, stakes) = dsig_sidecar::bls12381::alpenglow::solcap_rows(&self.solcap()?).ok_or("not a SOLCAP01 sidecar")?;
+        Ok(dsig_sidecar::bls12381::alpenglow::rank_map(&stakes).len())
+    }
+
+    /// The fast certificate in `carrier`'s footer over `ranks` voters.
+    pub fn certificate(&self, carrier: u64, ranks: usize) -> Result<dsig_sidecar::bls12381::alpenglow::FastCertificate, String> {
+        let footer = self.text(&format!("consensus/helius/mainnet/block-{carrier}.footer.json"))?;
+        dsig_sidecar::bls12381::alpenglow::FastCertificate::from_footer(&footer, ranks)
+            .ok_or(format!("block {carrier}'s footer holds no fast certificate over {ranks} voters"))
+    }
+
+    /// What the receiver holds: the epoch's stake rows, the shred version `version`, the parent's
+    /// bank hash and last blockhash.
+    pub fn held(&self, version: u64) -> Result<Held, String> {
+        let parent = self.text(&format!("consensus/solcap/mainnet/block-{}.footer.json", self.slot - 1))?;
+        Held::new(
+            &self.solcap()?,
+            version,
+            self.slot,
+            base58_32(quoted_after(&parent, "\"footer\"", "bank_hash")?)?,
+            base58_32(quoted_after(&parent, "\"blockhash\"", "blockhash")?.trim())?,
+        )
+    }
+
+    /// The shared fields with `cert` and the slot's entries and transactions (`edit` applied to
+    /// their bytes).
+    pub fn shared(
+        &self,
+        cert: &dsig_sidecar::bls12381::alpenglow::FastCertificate,
+        edit: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>),
+    ) -> Result<Vec<u8>, String> {
+        let mut entries = self.read(&format!("consensus/solcap/mainnet/block-{}.entries", self.slot))?;
+        let mut wire = self.read(&format!("consensus/solcap/mainnet/block-{}.wire", self.slot))?;
+        edit(&mut entries, &mut wire);
+        let opening = self.text(&format!("consensus/solcap/mainnet/block-{}.opening.json", self.slot))?;
+        shared_from_capture(cert, &opening, &entries, &wire)
+    }
+
+    pub fn bank(&self) -> Result<BankInputs, String> {
+        let at = |name: &str| -> Result<Vec<u8>, String> {
+            let p = self
+                .bank_dirs
+                .split(':')
+                .map(|d| Path::new(d).join(format!("{}/{name}", self.slot)))
+                .find(|p| p.is_file())
+                .ok_or(format!("{}/{name} in none of {}", self.slot, self.bank_dirs))?;
+            std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))
+        };
+        let vec = at("solana_bank_step_open.vec")?;
+        let (_, values, frozen) = placed(&vec);
+        Ok(BankInputs {
+            slcl: at("solana_bank_step_open.slcl")?,
+            values,
+            slrn: at("solana_bank_step_open.slrn")?,
+            frozen: frozen.to_vec(),
+        })
+    }
+
+    /// The slot's prover: the epoch's key copies of `ranks` voters, `cert`, the block's signatures
+    /// in [`batch_sizes`] batches and the bank step.
+    pub fn prover(
+        &self,
+        ranks: usize,
+        cert: &dsig_sidecar::bls12381::alpenglow::FastCertificate,
+        bank: BankInputs,
+    ) -> Result<Prover, String> {
+        let e = |e: dsig_sidecar::sidecar::SidecarError| format!("{e:?}");
+        let epoch = BlsEpoch::new::<FpBls381>(ranks, PROFILE, Destination::Offchain).map_err(e)?;
+        let wit = self.read(&format!("dsig-v2/crates/dsig-sidecar/circuits/alpenglow_keys_{}.wit", self.slot / 432_000))?;
+        let key_copies = dsig_sidecar::bls12381::parse_witnesses(&wit, epoch.keys.circuit.in_size).map_err(e)?;
+        let sigs = Prover::wire_signatures(&self.read(&format!("consensus/solcap/mainnet/block-{}.wire", self.slot))?)?;
+        let mut start = 0;
+        let mut batches = Vec::new();
+        for sc in batch_layouts(sigs.len())? {
+            let k = sc.n;
+            batches.push((sc, sigs[start..start + k].to_vec()));
+            start += k;
+        }
+        Ok(Prover {
+            epoch,
+            cert: BlsCertificate::new::<FpBls381>(ranks, PROFILE, Destination::Offchain).map_err(e)?,
+            key_copies,
+            cert_bits: cert.bits.clone(),
+            cert_sig: cert.sig,
+            cert_h: hash_to_g2(&cert.payload()),
+            sigs: batches,
+            bank: LoadedSlabCircuit::from_slcl_bytes(&bank.slcl).map_err(|e| format!("{e:?}"))?,
+            bank_values: bank.values,
+            bank_slrn: bank.slrn,
+        })
     }
 }

@@ -1,7 +1,12 @@
 // Compile the CommonsMind keeper-step decisions, and under lean-native the
 // certificate kernels with their accelerator laws.
 // No Lake build, workspace writes or dependencies on a user's cached oleans.
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{
+    collections::HashMap,
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 const COMMONS_MIND: &str = "PanZk/Bushel/CommonsMindDecide.lean";
 // The C compiler compares these with Lean's own declarations.
@@ -94,6 +99,115 @@ fn run(cmd: &mut Command) {
     );
 }
 
+/// Run `jobs` at most `NUM_JOBS` at a time.
+fn run_all(jobs: Vec<Command>) {
+    let width = env::var("NUM_JOBS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(4usize)
+        .max(1);
+    let mut jobs = jobs.into_iter();
+    loop {
+        let wave: Vec<Command> = jobs.by_ref().take(width).collect();
+        if wave.is_empty() {
+            return;
+        }
+        std::thread::scope(|s| {
+            for mut cmd in wave {
+                s.spawn(move || run(&mut cmd));
+            }
+        });
+    }
+}
+
+/// The modules a Lean source imports, from its header (comments and blank lines skipped, up to
+/// the first other line).
+fn imports(src: &str) -> Vec<String> {
+    let (mut out, mut comment) = (Vec::new(), false);
+    for line in src.lines().map(str::trim) {
+        if comment {
+            comment = !line.contains("-/");
+        } else if line.starts_with("/-") {
+            comment = !line.contains("-/");
+        } else if let Some(rest) = line
+            .strip_prefix("import ")
+            .or_else(|| line.strip_prefix("public import "))
+        {
+            out.extend(rest.split_whitespace().map(String::from));
+        } else if !line.is_empty() && !line.starts_with("--") {
+            break;
+        }
+    }
+    out
+}
+
+/// The slot receiver `Solana.SlotReceive` (`solana_slot`) and its import closure under the
+/// panzk and dsig sources, compiled to C in `out` level by level (a module after its imports).
+/// The toolchain's own libraries (`Init`, `Std`, `Lean`) are linked from its archives. Returns the C
+/// files.
+fn slot_receiver(prefix: &Path, roots: [&Path; 2], out: &Path) -> Vec<PathBuf> {
+    let mut level: HashMap<String, usize> = HashMap::new();
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    fn visit(
+        m: &str,
+        roots: [&Path; 2],
+        level: &mut HashMap<String, usize>,
+        found: &mut Vec<(String, PathBuf)>,
+    ) -> usize {
+        if let Some(&l) = level.get(m) {
+            return l;
+        }
+        if ["Init", "Std", "Lean"]
+            .iter()
+            .any(|t| m == *t || m.starts_with(&format!("{t}.")))
+        {
+            return 0;
+        }
+        let rel = PathBuf::from(m.replace('.', "/")).with_extension("lean");
+        let base = roots
+            .into_iter()
+            .find(|r| r.join(&rel).is_file())
+            .unwrap_or_else(|| panic!("module {m} under neither Lean source root"));
+        let src = fs::read_to_string(base.join(&rel)).unwrap();
+        let l = 1 + imports(&src)
+            .iter()
+            .map(|i| visit(i, roots, level, found))
+            .max()
+            .unwrap_or(0);
+        level.insert(m.to_string(), l);
+        found.push((m.to_string(), base.to_path_buf()));
+        l
+    }
+    visit("Solana.SlotReceive", roots, &mut level, &mut found);
+    let top = found.iter().map(|(m, _)| level[m]).max().unwrap_or(0);
+    let mut cfiles = Vec::new();
+    for l in 1..=top {
+        let mut wave = Vec::new();
+        for (m, base) in found.iter().filter(|(m, _)| level[m] == l) {
+            let rel = PathBuf::from(m.replace('.', "/"));
+            let src = base.join(&rel).with_extension("lean");
+            println!("cargo:rerun-if-changed={}", src.display());
+            let olean = out.join(&rel).with_extension("olean");
+            fs::create_dir_all(olean.parent().unwrap()).unwrap();
+            let c = olean.with_extension("c");
+            let mut cmd = Command::new(prefix.join("bin/lean"));
+            cmd.current_dir(out)
+                .env("LEAN_PATH", out)
+                .args(["-M", "8000", "-j2", "-R"])
+                .arg(base)
+                .arg("-o")
+                .arg(&olean)
+                .arg("-c")
+                .arg(&c)
+                .arg(src);
+            wave.push(cmd);
+            cfiles.push(c);
+        }
+        run_all(wave);
+    }
+    cfiles
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if env::var_os("CARGO_FEATURE_FULL").is_some() {
@@ -167,24 +281,45 @@ fn main() {
             .arg(&lean)
             .arg(src));
     }
+    // The slot receiver imports `Std` and, through `Dsig.Tactics.StdAxioms`, `Lean`, which with
+    // Lean's kernel (`leancpp`) refer to each other: the linker (lld on x86_64 Linux, ld64 on
+    // macOS) resolves their archives in any order.
+    let slot = env::var_os("CARGO_FEATURE_FULL").is_some();
+    if slot {
+        println!("cargo:rerun-if-changed=src/solana_slot/bridge.c");
+        files.push(root.join("src/solana_slot/bridge.c"));
+        files.extend(slot_receiver(&prefix, [&lean, &dsig], &out));
+    }
     let mut ar = Command::new("ar");
     ar.current_dir(&out).args(["rcs", "libpanzk_native.a"]);
+    let mut cc = Vec::new();
     for file in files {
-        let obj = out.join(file.file_stem().unwrap()).with_extension("o");
-        run(Command::new("cc")
-            .args(["-O3", "-fPIC", "-DNDEBUG", "-I"])
+        let rel = file
+            .strip_prefix(&out)
+            .or_else(|_| file.strip_prefix(&root))
+            .unwrap();
+        let obj = out.join(rel.to_string_lossy().replace('/', "_")).with_extension("o");
+        let mut cmd = Command::new("cc");
+        cmd.args(["-O3", "-fPIC", "-DNDEBUG", "-I"])
             .arg(prefix.join("include"))
             .arg("-c")
             .arg(file)
             .arg("-o")
-            .arg(&obj));
+            .arg(&obj);
+        cc.push(cmd);
         ar.arg(obj);
     }
+    run_all(cc);
     run(&mut ar);
     for path in [out, prefix.join("lib/lean"), prefix.join("lib")] {
         println!("cargo:rustc-link-search=native={}", path.display());
     }
     println!("cargo:rustc-link-lib=static=panzk_native");
+    if slot {
+        for lib in ["leancpp", "Lean", "Std"] {
+            println!("cargo:rustc-link-lib=static:-bundle={lib}");
+        }
+    }
     for lib in ["Init", "leanrt", "gmp", "uv", "cadical"] {
         println!("cargo:rustc-link-lib=static:-bundle={lib}");
     }

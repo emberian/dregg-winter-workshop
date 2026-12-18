@@ -10,6 +10,11 @@ publish.workspace = true
 name = "panzk-spined"
 required-features = ["full"]
 
+# One Solana slot's receipt as a file, and its receiver (`solana_slot`, the Lean receiver linked).
+[[bin]]
+name = "slot-receipt"
+required-features = ["full", "lean-native"]
+
 [dependencies]
 dsig-field = { workspace = true, features = ["std"] }
 dsig-binfield = { workspace = true }

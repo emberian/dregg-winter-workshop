@@ -85,13 +85,6 @@ root = "ArxEmit"
 name = "alpenglow-cert-emit"
 root = "AlpenglowCertEmit"
 
-# The receiver of a Solana slot's receipt (Solana.SlotReceipt.receive), compiled: held state and the
-# receipt's shared fields on stdin, every proof's public input on stdout. panzk-zkvm solana_slot runs it
-# as a child process (prototype: the Rust trusts its output) (SlotReceiveMain.lean).
-[[lean_exe]]
-name = "slot-receive"
-root = "SlotReceiveMain"
-
 # qAx signatures from `Solana.QAx.sign` and `verify`'s answers on them and their variants, which
 # dsig_agg::qax is tested against (QAxVectorsEmit.lean): `lake exe qax-vectors-emit OUT [HEIGHT]`.
 [[lean_exe]]

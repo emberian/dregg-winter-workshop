@@ -2486,14 +2486,78 @@ pub struct SlabCircuitTransparentProof {
 }
 
 impl SlabCircuitTransparentProof {
+    const WIRE_TAG: &'static [u8; 4] = b"SLT1";
+
+    /// Bytes on the wire: the length of [`Self::to_bytes`], the tag, each member's own wire form
+    /// with its length word, and a count word before each list.
     pub fn byte_len(&self) -> usize {
-        self.word_proof.byte_len()
-            + self.mul_proofs.iter().map(IntMulProof::byte_len).sum::<usize>()
-            + self.shout_proofs.iter().map(SelfShoutProof::byte_len).sum::<usize>()
-            + self.arx_proofs.iter().map(|p| p.to_bytes().len()).sum::<usize>()
-            + self.call_proofs.iter().map(KeccakInPlaceProof::byte_len).sum::<usize>()
-            + self.wiring_proof.byte_len()
-            + self.opening.byte_len()
+        let framed = |n: usize| COUNT_BYTES + n;
+        let list = |lens: &mut dyn Iterator<Item = usize>| COUNT_BYTES + lens.map(framed).sum::<usize>();
+        COUNT_BYTES
+            + framed(self.word_proof.to_bytes().len())
+            + list(&mut self.mul_proofs.iter().map(IntMulProof::byte_len))
+            + list(&mut self.shout_proofs.iter().map(|p| p.to_bytes().len()))
+            + list(&mut self.arx_proofs.iter().map(|p| p.to_bytes().len()))
+            + list(&mut self.call_proofs.iter().map(KeccakInPlaceProof::byte_len))
+            + framed(self.wiring_proof.wire_len())
+            + framed(self.opening.byte_len())
+    }
+
+    /// `SLT1`: the word proof, the multiplication, lookup, arx and call proofs (each list a count,
+    /// then each proof), the wiring proof and the opening, every proof in its own wire form after
+    /// its length.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        fn part(w: &mut Writer, bytes: &[u8]) {
+            w.count(bytes.len());
+            w.part(bytes);
+        }
+        fn list<P>(w: &mut Writer, ps: &[P], bytes: impl Fn(&P) -> Vec<u8>) {
+            w.count(ps.len());
+            ps.iter().for_each(|p| part(w, &bytes(p)));
+        }
+        let mut w = Writer::with_capacity(self.byte_len());
+        w.tag(Self::WIRE_TAG);
+        part(&mut w, &self.word_proof.to_bytes());
+        list(&mut w, &self.mul_proofs, IntMulProof::to_bytes);
+        list(&mut w, &self.shout_proofs, SelfShoutProof::to_bytes);
+        list(&mut w, &self.arx_proofs, ArxProof::to_bytes);
+        list(&mut w, &self.call_proofs, KeccakInPlaceProof::to_bytes);
+        part(&mut w, &self.wiring_proof.to_bytes());
+        part(&mut w, &self.opening.to_bytes());
+        w.finish()
+    }
+
+    /// The inverse of [`Self::to_bytes`]; `None` unless `bytes` is exactly one proof.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        fn part<'a>(r: &mut WireReader<'a>) -> Option<&'a [u8]> {
+            let n = r.count_within(usize::MAX, 1)?;
+            r.part(n)
+        }
+        fn list<P>(r: &mut WireReader<'_>, read: impl Fn(&[u8]) -> Option<P>) -> Option<Vec<P>> {
+            let n = r.count_within(usize::MAX, COUNT_BYTES)?;
+            (0..n).map(|_| read(part(r)?)).collect()
+        }
+        let mut r = WireReader::new(bytes);
+        r.tag(Self::WIRE_TAG)?;
+        let word_proof = WordAndProof::from_bytes(part(&mut r)?)?;
+        let mul_proofs = list(&mut r, IntMulProof::from_bytes)?;
+        let shout_proofs = list(&mut r, SelfShoutProof::from_bytes)?;
+        let arx_proofs = list(&mut r, ArxProof::from_bytes)?;
+        let call_proofs = list(&mut r, KeccakInPlaceProof::from_bytes)?;
+        let wiring_proof = WiringProof::from_bytes(part(&mut r)?)?;
+        let opening_bytes = part(&mut r)?;
+        let opening = SlabOpening::from_bytes(opening_bytes)?;
+        r.finish()?;
+        // The opening's last part reads to its end: one form per opening.
+        (opening.to_bytes() == opening_bytes).then_some(Self {
+            word_proof,
+            mul_proofs,
+            shout_proofs,
+            arx_proofs,
+            call_proofs,
+            wiring_proof,
+            opening,
+        })
     }
 }
 
@@ -4556,6 +4620,40 @@ mod tests {
         assert_eq!(run(&|a| a.sel ^= 1), None);
         assert_eq!(run(&|a| a.b += 1), None);
         assert_eq!(run(&|a| a.j += 1), None);
+    }
+
+    /// The transparent proof's wire form (`SLT1`), on the one-block SHA-256 arx circuit with the
+    /// claims opened directly and through the claim batch: it is `byte_len` bytes, decodes to the
+    /// proof, which verifies, and back to the same bytes; one byte more or less, or a member's
+    /// length word changed, does not decode.
+    #[test]
+    fn transparent_proof_wire_form_roundtrips() {
+        const SLCL: &[u8] = include_bytes!("../descriptors/sha256_one_block.slcl");
+        const IV: [u64; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        let c = LoadedSlabCircuit::from_slcl_bytes(SLCL).unwrap();
+        let mut w = vec![0u64; c.num_words()];
+        w[..8].copy_from_slice(&IV);
+        (w[8], w[23]) = (0x61626380, 0x18);
+        c.fill_arx(&mut w);
+        let io: Vec<u64> = c.pub_io_words().iter().map(|&i| w[i]).collect();
+        let (target, dest, ctx) = (BinTarget::Everyday80, Destination::Offchain, b"ctx".as_slice());
+        for direct in [true, false] {
+            let proof = prove_transparent_opened(&c, &io, &w, ctx, target, dest, &mut XofRng::from_seed([0x3C; 32]), direct).unwrap();
+            let wire = proof.to_bytes();
+            assert_eq!(wire.len(), proof.byte_len());
+            let back = SlabCircuitTransparentProof::from_bytes(&wire).unwrap();
+            assert_eq!((&back, back.to_bytes()), (&proof, wire.clone()));
+            assert_eq!(verify_transparent_opened(&c, &io, ctx, target, dest, &back, direct), Ok(()));
+            assert!(SlabCircuitTransparentProof::from_bytes(&[&wire[..], &[0]].concat()).is_none());
+            assert!(SlabCircuitTransparentProof::from_bytes(&wire[..wire.len() - 1]).is_none());
+            // The word proof's length word, right after the tag.
+            for d in [1u64, u64::MAX] {
+                let mut moved = wire.clone();
+                let len = u64::from_le_bytes(moved[8..16].try_into().unwrap()).wrapping_add(d);
+                moved[8..16].copy_from_slice(&len.to_le_bytes());
+                assert!(SlabCircuitTransparentProof::from_bytes(&moved).is_none());
+            }
+        }
     }
 
     /// The Solana bank step's transparent proof (`SOLANA_STEP_DIR/{SOLANA_STEP_STEM}.{slcl,vec,slrn}`,
