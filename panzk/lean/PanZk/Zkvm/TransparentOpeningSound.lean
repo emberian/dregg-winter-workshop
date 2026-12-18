@@ -189,7 +189,7 @@ and the stages after `0` (`StagesLater`). The query phase is taken stage by stag
 (`queryPhase_of_stages`, from `TransparentQueryModel.queryPhase_ok_of`): its
 queries and folds per stage, as the program's tables hold them.
 `TransparentOpeningAccepts.opening_accepts` moves it to the parent's words with
-`TransparentDuplex.opening_inputs` (the root is the six words the child's header
+`TransparentDuplex.opening_inputs` (the root is the `digestWords r` words the child's header
 absorbed, the claim the closing step exported, the start state that of the
 duplex run of the call table on `A`) and discharges the shape
 (`TransparentOpeningCoins.obligations_shape`), the coins

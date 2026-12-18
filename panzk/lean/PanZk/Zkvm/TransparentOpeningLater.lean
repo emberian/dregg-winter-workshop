@@ -25,7 +25,7 @@ open PanZk.Zkvm.TransparentReplay (cellWord)
 open PanZk.Zkvm.TransparentOpening (openingBook openingPlan bindProg bindPairs stateWord rootWord claimWord)
 open PanZk.Zkvm.TransparentEmit (Step Opening book bookChecked nRegions)
 open PanZk.Zkvm.TransparentOpeningQuery (StageCall hv)
-open PanZk.Zkvm.TransparentOpeningClimb (dig6 itemAt climbQ)
+open PanZk.Zkvm.TransparentOpeningClimb (digW itemAt climbQ)
 open PanZk.Zkvm.TransparentOpeningFold (chalArr)
 open PanZk.Zkvm.TransparentOpeningSound (queryList arenaProof stageOpening digestW hdrWord coinsAt fold0Tab tabVal
   advVal pfcOf extW)
@@ -175,8 +175,9 @@ def StageOk (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (s : Nat) : 
   (pf.openings.getD s default).base = [] ∧
     (pf.openings.getD s default).ext.length = (laterL r heap s).length * 2 ^ k - (laterL r heap (s - 1)).length ∧
     laterV r heap s = foldsOf tws fc k step (laterL r heap s) fibers ∧
-    rootFromOpening (.turboShake 48) s (d0 r - (step + k)) (((laterL r heap s).zip (chunks (2 ^ k) fibers)).map
-      fun (q, f) => (q, hashLeafExt (.turboShake 48) s q f)) (pf.openings.getD s default).sibs =
+    rootFromOpening (.turboShake r.target.digestBytes) s (d0 r - (step + k))
+      (((laterL r heap s).zip (chunks (2 ^ k) fibers)).map
+        fun (q, f) => (q, hashLeafExt (.turboShake r.target.digestBytes) s q f)) (pf.openings.getD s default).sibs =
         some (pf.roots.getD (s - 1) [])
 
 theorem take_succ_sum (l : List Nat) (s : Nat) (hs : s < l.length) :
@@ -190,7 +191,7 @@ theorem later_of_stages (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64)
     (hok : ∀ s, 1 ≤ s → s < r.folds.length → StageOk r heap s) : ∀ (m s : Nat), s + m = r.folds.length → 1 ≤ s →
     LaterOk (twBases (d0 r) (wordVars r + 1)) (((coinsAt r (heapStream heap 0#64)).rs.take (totalFolds r)).toArray)
         (arenaProof r heap) (laterL r heap) (laterV r heap) (r.folds.drop s) s (r.folds.take s).sum ∧
-      MerkleLater (arenaProof r heap) (r.folds.drop s) s (d0 r - (r.folds.take s).sum)
+      MerkleLater (.turboShake r.target.digestBytes) (arenaProof r heap) (r.folds.drop s) s (d0 r - (r.folds.take s).sum)
         (stagesOf (arenaProof r heap) (laterL r heap) (laterV r heap) (r.folds.drop s) s)
   | 0, s, hm, _ => by
     rw [List.drop_eq_nil_of_le (by omega)]
@@ -261,7 +262,7 @@ theorem opening_later (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
     hreg hsel hstatus
   have hcoins := TransparentOpeningEntry.obligations_coins steps calls op r desc rootPos claimOff hop hchk heap r0 hder
     hreg hsel hstatus ks hks
-  obtain ⟨t', ht'⟩ := TransparentOpeningStage0.coinsBound_qIdx r (arenaProof r heap) (TransparentOpeningSound.resumed ks)
+  obtain ⟨t', ht'⟩ := TransparentOpeningStage0.coinsBound_qIdx _ r (arenaProof r heap) (TransparentOpeningSound.resumed ks)
   have hqlt : ∀ q ∈ queryList r heap, q < 2 ^ (d0 r - k0) := fun q hq' => by
     rw [hq, SemVmTranscript.dedupSorted_mem, List.mem_mergeSort, ← hcoins, ht', hf0] at hq'
     exact TransparentOpeningStage0.sampleQueries_lt _ _ _ q hq'
@@ -309,6 +310,9 @@ theorem opening_later (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
         rw [hsth, hstepS] at h1
         rw [hsth, hstk, hth, hstepS]; omega
       have hab : st.ab.length = st.k := by rw [hstab, hstk]; simp
+      have hstdw : st.dw = SemVmTranscript.digestWords r := by
+        rw [hstd]
+        exact TransparentOpeningClimb.qpStages_getD_dw r _ _ (by rw [TransparentOpeningEntry.qpStages_length]; exact hs)
       -- the leaf chain's call
       obtain ⟨-, hcr, -⟩ := (hst (t + 1) hs).1
       obtain ⟨f, fuel, hrec⟩ := hcr (by omega)
@@ -368,7 +372,7 @@ theorem opening_later (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
       have hltp : ∀ x ∈ laterL r heap t, x < 2 ^ (st.h + st.k) := fun x hx => by rw [hhk]; exact ilt x hx
       have hc := leaf_chain0 (book steps calls op) heap (4 + nRegions steps + 3 + 2 * (t + 1)) (t + 1)
         (twBases r.shape.d0 (r.shape.wordVars + 1)) st (decide (t + 1 + 1 = (qpStages r (openingPlan r)).length))
-        hab (by omega) hsrc (Ks t) (cellP r heap t) (hv heap (openingPlan r).arena t 7)
+        hab (by omega) (by rw [hstdw]; exact (SemVmTranscript.digestWords_le r).2) hsrc (Ks t) (cellP r heap t) (hv heap (openingPlan r).arena t 7)
         (hv heap (openingPlan r).arena (t + 1) 6) (hv heap (openingPlan r).arena (t + 1) 4)
         (hv heap (openingPlan r).arena (t + 1) 5) (hv heap (openingPlan r).arena (t + 1) 1) _ ext hextv hextl
         (laterL r heap t) iK.symm hcell iinc hltp (by omega) f (Ks (t + 1)) fuel hrec
@@ -456,9 +460,11 @@ theorem opening_later (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
         have hd : d0 r - ((r.folds.take (t + 1)).sum + st.k) = st.h := by rw [hsth, hstk]; rfl
         have hsibs : ((arenaProof r heap).openings.getD (t + 1) default).sibs =
             (List.range (hv heap (openingPlan r).arena (t + 1) 2).toNat).map fun i =>
-              digestW (heapStream heap 0#64) (2 * ((hv heap (openingPlan r).arena (t + 1) 3).toNat + 3 * i)) := by
+              digestW (SemVmTranscript.digestWords r) (heapStream heap 0#64)
+                (2 * ((hv heap (openingPlan r).arena (t + 1) 3).toNat + 3 * i)) := by
           rw [hop1]; simp [stageOpening, hdrWord, hv]
-        have hroots : (arenaProof r heap).roots.getD t [] = digestW (heapStream heap 0#64) st.rootPos := by
+        have hroots : (arenaProof r heap).roots.getD t [] =
+            digestW (SemVmTranscript.digestWords r) (heapStream heap 0#64) st.rootPos := by
           rw [hstroot (by omega), Nat.add_sub_cancel]
           have ht : t < (openingPlan r).offsets.innerRoots.length := by omega
           simp [arenaProof, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem ht]
@@ -477,12 +483,14 @@ theorem opening_later (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
           refine Prod.ext ?_ ?_
           · rw [hq2, hgetD _ _ _ hj]
           · simp only
+            rw [hstdw] at hd'
             rw [hd', ← hgetD _ [] _ (by rw [hchl]; exact hj), hY]
             have hq64 : (BitVec.ofNat 64 (laterL r heap (t + 1))[j]).toNat = (laterL r heap (t + 1))[j] := by
               rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-            have := hashLeafExt_words (t + 1) (2 ^ st.k) ws (BitVec.ofNat 64 (laterL r heap (t + 1))[j]) hwl
+            have := hashLeafExt_words st.dw (by rw [hstdw]; have := SemVmTranscript.digestWords_le r; omega)
+              (t + 1) (2 ^ st.k) ws (BitVec.ofNat 64 (laterL r heap (t + 1))[j]) hwl
               (by rw [hq64]; omega)
-            rw [hq64] at this
+            rw [hq64, hstdw, SemVmTranscript.digestWords_bytes r] at this
             rw [this, hgetD _ _ _ hj]
             rfl
         · intro h
@@ -491,7 +499,7 @@ theorem opening_later (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
           omega
         · rw [List.map_map]
           have : ((fun x : Item => x.1) ∘ fun x : Nat × List E =>
-              (x.1, hashLeafExt (.turboShake 48) (t + 1) x.1 x.2)) = Prod.fst := funext fun _ => rfl
+              (x.1, hashLeafExt (.turboShake r.target.digestBytes) (t + 1) x.1 x.2)) = Prod.fst := funext fun _ => rfl
           rw [this, List.map_fst_zip (by omega)]
           rw [Dsig.Spine.BinPcsPaths.increasing_iff, hLdef]
           exact SemVmTranscript.dedupSorted_lt _ (shifts_sorted _ _ iinc)

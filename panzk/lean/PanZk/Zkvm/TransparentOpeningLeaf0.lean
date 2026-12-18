@@ -5,7 +5,7 @@ import PanZk.Zkvm.TransparentOpeningFold
 
 Stage `0`'s leaf chain (`leaf0Src`, its body `leaf0Prog`) runs one lane per query: lane `j` reads the
 query `q` from the cell `sCell + j`, the fiber's `2^k` words from the cells `pSym + j 2^(k-1)`,
-hashes the fiber and `q` with `spongeWords48` under the domain byte `0x1A`, checks that queue item
+hashes the fiber and `q` with `spongeWords dw` under the domain byte `0x1A`, checks that queue item
 `j` (four cells from `pQ + 4 j`) is `(q + 2^h, digest)`, folds the fiber and checks the fold against
 the stage's fold table, and calls lane `j + 1` while `j + 1 < K`.
 
@@ -21,7 +21,7 @@ open PanZk.Zkvm.SemVmQueryPhase
 open PanZk.Zkvm.TransparentRun (heapStream)
 open PanZk.Zkvm.TransparentReplay (cellWord)
 open PanZk.Zkvm.SemVmTranscript (TxArena)
-open PanZk.Zkvm.TransparentOpeningClimb (dig6 dig6_congr Ids tri_thenK tri_constI tri_xorI tri_andI tri_addI tri_subI
+open PanZk.Zkvm.TransparentOpeningClimb (digW digW_congr Ids tri_thenK tri_constI tri_xorI tri_andI tri_addI tri_subI
   tri_ltuI tri_shiftI tri_muxI tri_addKI tri_idx3I tri_readCellsI tri_neqI tri_orAllI tri_trapI tri_callNextI
   getD_mem_of zip_getD_mem take_getD)
 open PanZk.Zkvm.TransparentOpeningSponge (stAfter tri_spongeStateI ids_app ids_cons ids_nil ids_mono)
@@ -80,17 +80,17 @@ theorem tri_foldBadI (I : List Nat) (pF i f : Nat) (hp : pF ∈ I) (hi : i ∈ I
     · exact List.mem_cons_self
     · simp [hy]
 
-theorem tri_spongeWords48I (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) (I m : List Nat)
-    (d : UInt8) (hm : ∀ x ∈ m, x ∈ I) :
-    Tri E (fun n _ => Ids I n) (spongeWords48 m d) (fun ds n _ => Ids (ds ++ I) n ∧ (ds.length = 6 ∧
-      ∀ i < 6, E.w (ds.getD i 0) = stAfter (m.map E.w) d (m.length / 17 + 1) (m.length / 17 + 1) i)) := by
-  unfold spongeWords48
+theorem tri_spongeWordsI (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) (dw : Nat)
+    (hdw : dw ≤ 25) (I m : List Nat) (d : UInt8) (hm : ∀ x ∈ m, x ∈ I) :
+    Tri E (fun n _ => Ids I n) (spongeWords dw m d) (fun ds n _ => Ids (ds ++ I) n ∧ (ds.length = dw ∧
+      ∀ i < dw, E.w (ds.getD i 0) = stAfter (m.map E.w) d (m.length / 17 + 1) (m.length / 17 + 1) i)) := by
+  unfold spongeWords
   refine tri_bind E (tri_spongeStateI E hE I m d hm) fun st => ?_
-  refine tri_ret E _ fun n e ⟨hI, hl, hv⟩ => ⟨ids_mono hI fun y hy => ?_, by simp [hl], fun i hi => ?_⟩
+  refine tri_ret E _ fun n e ⟨hI, hl, hv⟩ => ⟨ids_mono hI fun y hy => ?_, by simp [hl]; omega, fun i hi => ?_⟩
   · rcases List.mem_append.mp hy with hy | hy
     · exact List.mem_append_left _ (List.mem_of_mem_take hy)
     · exact List.mem_append_right _ hy
-  · rw [take_getD st 6 i 0 hi (by omega)]
+  · rw [take_getD st dw i 0 hi (by omega)]
     exact hv i (by omega)
 
 end Steps
@@ -100,15 +100,14 @@ end Steps
 theorem leaf0Src_eq (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) (o : Nat) :
     leaf0Src ar tws st last ck o = SP.regionC (o + 3) "binpcs_leaf0" 1 3 (leaf0Prog ar tws st last ck o) := rfl
 
-/-- The fiber's word count `2 * 2^(k-1)` and the 48-byte digest the lane checks: the first six lanes
-of the program's sponge over the fiber's words and the query word. -/
+/-- The fiber's words, `2 * 2^(k-1)` of them, which the lane hashes with the query word. -/
 def fibWords (H : BitVec 64 → BitVec 64 × BitVec 64) (fc : BitVec 64) (k : Nat) : List (BitVec 64) :=
   (List.range (2 * 2 ^ (k - 1))).map (cellWord H fc)
 
 /-- **What a leaf lane of stage `0` establishes**, its lane `j = E.w 0`, count `K = E.w 1`, sent
 symbols', queue and fold-table pointers `E.w 2 .. E.w 4`: with `q` the first word of the cell
 `sCell + j` and the fiber the `2 * 2^(k-1)` words of the cells from `pSym + j 2^(k-1)`, queue item
-`j` (the cells from `pQ + 4 j`) is `q + 2^h` and the first six lanes of the sponge over the fiber's
+`j` (the cells from `pQ + 4 j`) is `q + 2^h` and the first `dw` lanes of the sponge over the fiber's
 words and `q` under `0x1A`; when `q < 2^h`, the fold-table cell `pF + 3 idx` (`idx` the query on the
 last stage, else `j`) holds the fiber's fold on the challenges the arena holds; and lane `j + 1` is
 called when `j + 1 < K`. -/
@@ -120,7 +119,7 @@ def Leaf0Lane (E : Env) (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : 
   let U := fibWords H fc st.k ++ [q]
   let idx := if last then q else E.w 0
   cellWord H qa 0 = q + BitVec.ofNat 64 (2 ^ st.h) ∧
-  dig6 (fun i => cellWord H qa (1 + i)) = dig6 (stAfter U 0x1A (U.length / 17 + 1) (U.length / 17 + 1)) ∧
+  digW st.dw (fun i => cellWord H qa (1 + i)) = digW st.dw (stAfter U 0x1A (U.length / 17 + 1) (U.length / 17 + 1)) ∧
   (q.toNat < 2 ^ st.h → advVal H (E.w 4 + ((idx <<< 1) + idx)) =
     foldFiber tws (chalArr (heapStream H 0#64) st) q.toNat st.k st.step
       ((fibWords H fc st.k).map fun w => ofLimb0 (Dsig.BinField.GF2_64.ofNat w.toNat))) ∧
@@ -133,10 +132,13 @@ theorem leafAddrWord_zero (q : Nat) : leafAddrWord 0 q = pure q := rfl
 words (value ids `0 .. 4`): `Leaf0Lane`. -/
 theorem tri_leaf0Prog (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F)
     (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (o : Nat) (hab : st.ab.length = st.k)
-    (hh : st.h < 64) (hk : 1 ≤ st.k) :
+    (hh : st.h < 64) (hk : 1 ≤ st.k) (hdw : st.dw ≤ 6) :
     Tri E (fun n _ => Ids (List.range 5) n) (leaf0Prog ar tws st last {} o)
       (fun _ _ _ => Leaf0Lane E ar tws st last o) := by
+  have hqc : st.dw + 1 ≤ 2 * qCells st.dw := by unfold qCells; omega
+  generalize hQ : qCells st.dw = QC at hqc
   unfold leaf0Prog
+  rw [hQ]
   simp only [leafAddrWord_zero, ite_true, List.singleton_append]
   refine tri_thenK E (tri_constI E _ 1#64) fun one => ?_
   refine tri_thenK E (tri_constI E _ _) fun selfId => ?_
@@ -154,15 +156,15 @@ theorem tri_leaf0Prog (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
   refine tri_thenK E (tri_addI E _ (2 + 0) off (by simp) (by simp)) fun fc => ?_
   refine tri_thenK E (tri_readCellsI E _ one fc (2 ^ (st.k - 1)) (by simp) (by simp)) fun fib => ?_
   refine TransparentOpeningField.tri_pure_bind E ?_
-  refine tri_thenK E (tri_spongeWords48I E hE _ (fib ++ [q]) 0x1A fun x hx => by
+  refine tri_thenK E (tri_spongeWordsI E hE st.dw (by omega) _ (fib ++ [q]) 0x1A fun x hx => by
     rcases List.mem_append.mp hx with hx | hx
     · simp [hx]
     · simp only [List.mem_singleton] at hx; subst hx; simp) fun d => ?_
   refine tri_thenK E (tri_addKI E _ q _ (by simp)) fun n => ?_
   refine tri_thenK E (tri_shiftI E _ 0 _ (by simp)) fun qo => ?_
   refine tri_thenK E (tri_addI E _ (2 + 1) qo (by simp) (by simp)) fun qc => ?_
-  refine tri_thenK E (tri_readCellsI E _ one qc 4 (by simp) (by simp)) fun item => ?_
-  refine tri_thenK E (tri_neqI E _ (item.take 7) (n :: d) fun x hx => by
+  refine tri_thenK E (tri_readCellsI E _ one qc QC (by simp) (by simp)) fun item => ?_
+  refine tri_thenK E (tri_neqI E _ (item.take (st.dw + 1)) (n :: d) fun x hx => by
     rcases List.mem_append.mp hx with hx | hx
     · simp [List.mem_of_mem_take hx]
     · rcases List.mem_cons.mp hx with rfl | hx
@@ -208,14 +210,14 @@ theorem tri_leaf0Prog (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
     simp [fibWords, this]
   have hUl : (fib ++ [q]).length = ((fib ++ [q]).map E.w).length := by simp
   refine ⟨?_, ?_, fun hql => ?_, fun hlt => ?_⟩
-  · have := hz _ (zip_getD_mem (item.take 7) (n :: d) 0 (by simp; omega) (by simp))
-    rw [take_getD item 7 0 0 (by omega) (by omega), List.getD_cons_zero, h_item hb1 0 (by omega), hqcv, h_n,
+  · have := hz _ (zip_getD_mem (item.take (st.dw + 1)) (n :: d) 0 (by simp; omega) (by simp))
+    rw [take_getD item (st.dw + 1) 0 0 (by omega) (by omega), List.getD_cons_zero, h_item hb1 0 (by omega), hqcv, h_n,
       hqv] at this
     exact this
-  · apply dig6_congr
+  · apply digW_congr
     intro i hi
-    have := hz _ (zip_getD_mem (item.take 7) (n :: d) (i + 1) (by simp; omega) (by simp; omega))
-    rw [take_getD item 7 (i + 1) 0 (by omega) (by omega), List.getD_cons_succ, h_item hb1 (i + 1) (by omega), hqcv,
+    have := hz _ (zip_getD_mem (item.take (st.dw + 1)) (n :: d) (i + 1) (by simp; omega) (by simp; omega))
+    rw [take_getD item (st.dw + 1) (i + 1) 0 (by omega) (by omega), List.getD_cons_succ, h_item hb1 (i + 1) (by omega), hqcv,
       h_d i hi, hUl, hU] at this
     rw [Nat.add_comm 1 i]
     exact this
@@ -237,7 +239,7 @@ theorem tri_leaf0Prog (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
     simpa using this
 
 #assert_std_axioms tri_consReadI tri_growsI tri_extToWordsI tri_foldBadI
-  tri_spongeWords48I leaf0Src_eq leafAddrWord_zero tri_leaf0Prog
+  tri_spongeWordsI leaf0Src_eq leafAddrWord_zero tri_leaf0Prog
 
 /-! ## Along the chain -/
 
@@ -252,7 +254,7 @@ def ItemOk (H : BitVec 64 → BitVec 64 × BitVec 64) (ar : TxArena) (tws : Subs
   let U := fibWords H fc st.k ++ [q]
   let idx := if last then q else jb
   cellWord H qa 0 = q + BitVec.ofNat 64 (2 ^ st.h) ∧
-  dig6 (fun i => cellWord H qa (1 + i)) = dig6 (stAfter U 0x1A (U.length / 17 + 1) (U.length / 17 + 1)) ∧
+  digW st.dw (fun i => cellWord H qa (1 + i)) = digW st.dw (stAfter U 0x1A (U.length / 17 + 1) (U.length / 17 + 1)) ∧
   (q.toNat < 2 ^ st.h → advVal H (cs.getD 2 0#64 + ((idx <<< 1) + idx)) =
     foldFiber tws (chalArr (heapStream H 0#64) st) q.toNat st.k st.step
       ((fibWords H fc st.k).map fun w => ofLimb0 (Dsig.BinField.GF2_64.ofNat w.toNat)))
@@ -264,6 +266,7 @@ says for lane `a0` and every `j` with `a0 ≤ j < K`: each lane's run gives `Lea
 (`tri_leaf0Prog`), and the lane it calls the rest (`SpTri.region_ind`). -/
 theorem leaf0_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (ar : TxArena) (tws : Subspaces)
     (st : QpStage) (last : Bool) (o : Nat) (hab : st.ab.length = st.k) (hh : st.h < 64) (hk : 1 ≤ st.k)
+    (hdw : st.dw ≤ 6)
     (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (o + 3) → src = leaf0Src ar tws st last {} o) :
     ∀ r : SRec, BookSem b heap (PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) r → r.region = BitVec.ofNat 64 (o + 3) →
       r.status = 0#64 → ∀ j, r.arg0.toNat ≤ j → (j = r.arg0.toNat ∨ j < r.arg1.toNat) →
@@ -274,7 +277,7 @@ theorem leaf0_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) 
   let Hin : Prop := ∀ i < 2 + 3, E.w i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64
   obtain ⟨_, _, _, ⟨hlane, hin⟩, -⟩ := htri (fun n _ => Ids (List.range 5) n ∧ Hin)
     (fun _ _ _ => Leaf0Lane E ar tws st last o ∧ Hin)
-    (tri_frame E (tri_leaf0Prog E hE2 ar tws st last o hab hh hk) (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
+    (tri_frame E (tri_leaf0Prog E hE2 ar tws st last o hab hh hk hdw) (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
     fun hin => ⟨fun x hx => List.mem_range.mp hx, hin⟩
   have hw : ∀ i < 3, E.w (2 + i) = r.carry.getD i 0#64 := fun i hi => by
     rw [hin (2 + i) (by omega), getD_append_ge _ _ _ _ (by simp), show 2 + i - [r.arg0, r.arg1].length = i by simp]

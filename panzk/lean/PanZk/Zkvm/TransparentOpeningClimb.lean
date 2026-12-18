@@ -34,26 +34,26 @@ set_option autoImplicit false
 /-! ## Along the chain: the queue climb `qrun` -/
 
 /-- Queue item `j`: the node index and the digest in the four cells from `pQ + 4 j`. -/
-def itemAt (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (j : Nat) : Item :=
-  ((cellWord H (pQ + BitVec.ofNat 64 (4 * j)) 0).toNat, dig6 fun k => cellWord H (pQ + BitVec.ofNat 64 (4 * j)) (1 + k))
+def itemAt (dw : Nat) (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (j : Nat) : Item :=
+  ((cellWord H (pQ + BitVec.ofNat 64 (4 * j)) 0).toNat, digW dw fun k => cellWord H (pQ + BitVec.ofNat 64 (4 * j)) (1 + k))
 
 /-- The queue from head `hp` to tail `tp`. -/
-def climbQ (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (hp tp : Nat) : List Item :=
-  (List.range (tp - hp)).map fun i => itemAt H pQ (hp + i)
+def climbQ (dw : Nat) (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (hp tp : Nat) : List Item :=
+  (List.range (tp - hp)).map fun i => itemAt dw H pQ (hp + i)
 
 /-- Sibling `j`: the digest in the three cells from `pSib + 3 j`. -/
-def sibAt (H : BitVec 64 → BitVec 64 × BitVec 64) (pSib : BitVec 64) (j : Nat) : Bytes :=
-  dig6 fun k => cellWord H (pSib + BitVec.ofNat 64 (3 * j)) k
+def sibAt (dw : Nat) (H : BitVec 64 → BitVec 64 × BitVec 64) (pSib : BitVec 64) (j : Nat) : Bytes :=
+  digW dw fun k => cellWord H (pSib + BitVec.ofNat 64 (3 * j)) k
 
 /-- The siblings from position `sp` to the count `nsib`. -/
-def sibsOf (H : BitVec 64 → BitVec 64 × BitVec 64) (pSib : BitVec 64) (sp nsib : Nat) : List Bytes :=
-  (List.range (nsib - sp)).map fun i => sibAt H pSib (sp + i)
+def sibsOf (dw : Nat) (H : BitVec 64 → BitVec 64 × BitVec 64) (pSib : BitVec 64) (sp nsib : Nat) : List Bytes :=
+  (List.range (nsib - sp)).map fun i => sibAt dw H pSib (sp + i)
 
 /-- The levels the queue's nodes still climb: the sum of their indices' logarithms. -/
 def phi (Q : List Item) : Nat := (Q.map fun x => Nat.log2 x.1).sum
 
-theorem climbQ_cons (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (hp tp : Nat) (h : hp < tp) :
-    climbQ H pQ hp tp = itemAt H pQ hp :: climbQ H pQ (hp + 1) tp := by
+theorem climbQ_cons {dw : Nat} (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (hp tp : Nat) (h : hp < tp) :
+    climbQ dw H pQ hp tp = itemAt dw H pQ hp :: climbQ dw H pQ (hp + 1) tp := by
   unfold climbQ
   rw [show tp - hp = (tp - (hp + 1)) + 1 by omega, List.range_succ_eq_map, List.map_cons, List.map_map]
   simp only [Nat.add_zero]
@@ -63,14 +63,14 @@ theorem climbQ_cons (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) 
   simp only [Function.comp_apply]
   congr 1; omega
 
-theorem climbQ_snoc (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (hp tp : Nat) (h : hp ≤ tp) :
-    climbQ H pQ hp (tp + 1) = climbQ H pQ hp tp ++ [itemAt H pQ tp] := by
+theorem climbQ_snoc {dw : Nat} (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (hp tp : Nat) (h : hp ≤ tp) :
+    climbQ dw H pQ hp (tp + 1) = climbQ dw H pQ hp tp ++ [itemAt dw H pQ tp] := by
   unfold climbQ
   rw [show tp + 1 - hp = (tp - hp) + 1 by omega, List.range_succ, List.map_append, List.map_singleton]
   congr 3; omega
 
-theorem sibsOf_cons (H : BitVec 64 → BitVec 64 × BitVec 64) (pSib : BitVec 64) (sp nsib : Nat) (h : sp < nsib) :
-    sibsOf H pSib sp nsib = sibAt H pSib sp :: sibsOf H pSib (sp + 1) nsib := by
+theorem sibsOf_cons {dw : Nat} (H : BitVec 64 → BitVec 64 × BitVec 64) (pSib : BitVec 64) (sp nsib : Nat) (h : sp < nsib) :
+    sibsOf dw H pSib sp nsib = sibAt dw H pSib sp :: sibsOf dw H pSib (sp + 1) nsib := by
   unfold sibsOf
   rw [show nsib - sp = (nsib - (sp + 1)) + 1 by omega, List.range_succ_eq_map, List.map_cons, List.map_map]
   simp only [Nat.add_zero]
@@ -80,8 +80,8 @@ theorem sibsOf_cons (H : BitVec 64 → BitVec 64 × BitVec 64) (pSib : BitVec 64
   simp only [Function.comp_apply]
   congr 1; omega
 
-theorem sibsOf_nil (H : BitVec 64 → BitVec 64 × BitVec 64) (pSib : BitVec 64) (sp nsib : Nat) (h : nsib ≤ sp) :
-    sibsOf H pSib sp nsib = [] := by
+theorem sibsOf_nil {dw : Nat} (H : BitVec 64 → BitVec 64 × BitVec 64) (pSib : BitVec 64) (sp nsib : Nat) (h : nsib ≤ sp) :
+    sibsOf dw H pSib sp nsib = [] := by
   simp [sibsOf, show nsib - sp = 0 by omega]
 
 theorem phi_cons (x : Item) (Q : List Item) : phi (x :: Q) = Nat.log2 x.1 + phi Q := by
@@ -110,20 +110,20 @@ queue from head to tail is nonempty, its node indices are at least `2` and at le
 tail with its levels fits below `2 ^ 64`, and the level with the half below `2 ^ 63`, the queue climb
 from the lane's level and half on the queue and the siblings from its position ends at the stage's
 root with every sibling consumed. -/
-def ClimbG (H : BitVec 64 → BitVec 64 × BitVec 64) (tree rootPos : Nat) (a0 a1 : BitVec 64)
+def ClimbG (dw : Nat) (H : BitVec 64 → BitVec 64 × BitVec 64) (tree rootPos : Nat) (a0 a1 : BitVec 64)
     (cs : List (BitVec 64)) : Prop :=
   a0.toNat < a1.toNat →
-  (∀ x ∈ climbQ H (cs.getD 1 0#64) a0.toNat a1.toNat, 2 ≤ x.1 ∧ (cs.getD 5 0#64).toNat ≤ x.1) →
-  a1.toNat + phi (climbQ H (cs.getD 1 0#64) a0.toNat a1.toNat) < 2 ^ 64 →
+  (∀ x ∈ climbQ dw H (cs.getD 1 0#64) a0.toNat a1.toNat, 2 ≤ x.1 ∧ (cs.getD 5 0#64).toNat ≤ x.1) →
+  a1.toNat + phi (climbQ dw H (cs.getD 1 0#64) a0.toNat a1.toNat) < 2 ^ 64 →
   (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat < 2 ^ 63 →
-  ∃ f, qrun tree f (cs.getD 4 0#64).toNat (cs.getD 5 0#64).toNat (climbQ H (cs.getD 1 0#64) a0.toNat a1.toNat)
-    (sibsOf H (cs.getD 2 0#64) (cs.getD 0 0#64).toNat (cs.getD 3 0#64).toNat) =
-      some (dig6 fun k => heapStream H 0#64 (rootPos + k), [])
+  ∃ f, qrun (.turboShake (8 * dw)) tree f (cs.getD 4 0#64).toNat (cs.getD 5 0#64).toNat (climbQ dw H (cs.getD 1 0#64) a0.toNat a1.toNat)
+    (sibsOf dw H (cs.getD 2 0#64) (cs.getD 0 0#64).toNat (cs.getD 3 0#64).toNat) =
+      some (digW dw fun k => heapStream H 0#64 (rootPos + k), [])
 
-theorem climb_close {tree lvl half cl ch : Nat} {Q rest : List Item} {S S' : List Bytes} {x : Item} {R : Bytes}
-    (hstep : qstep tree lvl half Q S = some (rest, x, S', cl, ch)) (hfin : x.1 = 1 → x.2 = R ∧ S' = [])
-    (hnext : x.1 ≠ 1 → ∃ f, qrun tree f cl ch (rest ++ [x]) S' = some (R, [])) :
-    ∃ f, qrun tree f lvl half Q S = some (R, []) := by
+theorem climb_close {ms : Dsig.Spine.BinPcsVerify.MerkleSuite} {tree lvl half cl ch : Nat} {Q rest : List Item} {S S' : List Bytes} {x : Item} {R : Bytes}
+    (hstep : qstep ms tree lvl half Q S = some (rest, x, S', cl, ch)) (hfin : x.1 = 1 → x.2 = R ∧ S' = [])
+    (hnext : x.1 ≠ 1 → ∃ f, qrun ms tree f cl ch (rest ++ [x]) S' = some (R, [])) :
+    ∃ f, qrun ms tree f lvl half Q S = some (R, []) := by
   by_cases h1 : x.1 = 1
   · obtain ⟨h2, h3⟩ := hfin h1
     exact ⟨1, by simp [qrun, hstep, h1, h2, h3]⟩
@@ -134,8 +134,8 @@ theorem toNat_add_small (x : BitVec 64) (k : Nat) (h : x.toNat + k < 2 ^ 64) :
     (x + BitVec.ofNat 64 k).toNat = x.toNat + k := by
   rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : k < 2 ^ 64), Nat.mod_eq_of_lt h]
 
-theorem climbQ_split (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (a b c : Nat) (hab : a ≤ b)
-    (hbc : b ≤ c) : climbQ H pQ a c = climbQ H pQ a b ++ climbQ H pQ b c := by
+theorem climbQ_split {dw : Nat} (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (a b c : Nat) (hab : a ≤ b)
+    (hbc : b ≤ c) : climbQ dw H pQ a c = climbQ dw H pQ a b ++ climbQ dw H pQ b c := by
   unfold climbQ
   rw [show c - a = (b - a) + (c - b) by omega, List.range_add, List.map_append, List.map_map]
   congr 1
@@ -144,18 +144,19 @@ theorem climbQ_split (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64)
   simp only [Function.comp_apply]
   congr 1; omega
 
-theorem qstep_merge (tree lvl half n : Nat) (d e : Bytes) (r : List Item) (S : List Bytes) :
-    qstep tree lvl half ((n, d) :: (n ^^^ 1, e) :: r) S =
-      some (r, (n / 2, hashNode (.turboShake 48) tree (if n / 2 < half then lvl + 1 else lvl)
+theorem qstep_merge (ms : Dsig.Spine.BinPcsVerify.MerkleSuite) (tree lvl half n : Nat) (d e : Bytes) (r : List Item)
+    (S : List Bytes) :
+    qstep ms tree lvl half ((n, d) :: (n ^^^ 1, e) :: r) S =
+      some (r, (n / 2, hashNode ms tree (if n / 2 < half then lvl + 1 else lvl)
         (n / 2 - if n / 2 < half then half / 2 else half) d e), S,
         if n / 2 < half then lvl + 1 else lvl, if n / 2 < half then half / 2 else half) := by
   simp only [qstep, beq_self_eq_true, ite_true]
   split <;> simp_all
 
-theorem qstep_single (tree lvl half n : Nat) (d : Bytes) (r : List Item) (S : List Bytes)
-    (hr : ∀ m e r', r = (m, e) :: r' → m ≠ n ^^^ 1) :
-    qstep tree lvl half ((n, d) :: r) S =
-      (climbOne (.turboShake 48) tree (if n / 2 < half then lvl + 1 else lvl) (if n / 2 < half then half / 2 else half) n d S).map
+theorem qstep_single (ms : Dsig.Spine.BinPcsVerify.MerkleSuite) (tree lvl half n : Nat) (d : Bytes) (r : List Item)
+    (S : List Bytes) (hr : ∀ m e r', r = (m, e) :: r' → m ≠ n ^^^ 1) :
+    qstep ms tree lvl half ((n, d) :: r) S =
+      (climbOne ms tree (if n / 2 < half then lvl + 1 else lvl) (if n / 2 < half then half / 2 else half) n d S).map
         fun (x, s) => (r, x, s, if n / 2 < half then lvl + 1 else lvl, if n / 2 < half then half / 2 else half) := by
   cases r with
   | nil => simp only [qstep]; split <;> simp_all
@@ -171,9 +172,9 @@ theorem getLsbD0 (N : BitVec 64) : N.getLsbD 0 = decide (N.toNat % 2 = 1) := by
 set_option maxHeartbeats 4000000 in
 /-- **One lane of the chain.** A lane's `ClimbLane`, and `ClimbG` of every lane it calls, give its
 own `ClimbG`. -/
-theorem climb_step (E : Env) (rid tree rootPos : Nat) (htree : tree < 2 ^ 64) (hL : ClimbLane E rid tree rootPos)
-    (hIH : ∀ a0 a1 cs, Called E (BitVec.ofNat 64 rid) a0 a1 cs → ClimbG E.heap tree rootPos a0 a1 cs) :
-    ClimbG E.heap tree rootPos (E.w 0) (E.w 1) [E.w 2, E.w 3, E.w 4, E.w 5, E.w 6, E.w 7] := by
+theorem climb_step (E : Env) {dw : Nat} (rid tree rootPos : Nat) (htree : tree < 2 ^ 64) (hL : ClimbLane E rid tree rootPos dw)
+    (hIH : ∀ a0 a1 cs, Called E (BitVec.ofNat 64 rid) a0 a1 cs → ClimbG dw E.heap tree rootPos a0 a1 cs) :
+    ClimbG dw E.heap tree rootPos (E.w 0) (E.w 1) [E.w 2, E.w 3, E.w 4, E.w 5, E.w 6, E.w 7] := by
   unfold ClimbG
   simp only [List.getD_cons_succ, List.getD_cons_zero]
   intro hlt hQ hphi hlv
@@ -182,8 +183,8 @@ theorem climb_step (E : Env) (rid tree rootPos : Nat) (htree : tree < 2 ^ 64) (h
   generalize hNdef : cellWord E.heap (E.w 3 + E.w 0 <<< 2) 0 = N at hL
   obtain ⟨hS1, hT0, hT1, hroot, hnext⟩ := hL
   rw [climbQ_cons _ _ _ _ hlt] at hQ hphi ⊢
-  have hitem : itemAt E.heap (E.w 3) (E.w 0).toNat =
-      (N.toNat, dig6 fun k => cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)) := by
+  have hitem : itemAt dw E.heap (E.w 3) (E.w 0).toNat =
+      (N.toNat, digW dw fun k => cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)) := by
     simp only [itemAt, ← shl2_ofNat, hNdef]
   rw [hitem] at hQ hphi ⊢
   have hn := hQ _ List.mem_cons_self
@@ -220,8 +221,8 @@ theorem climb_step (E : Env) (rid tree rootPos : Nat) (htree : tree < 2 ^ 64) (h
     rw [shl2_ofNat, BitVec.add_assoc, ofNat4_succ]
   have hta : E.w 3 + E.w 1 <<< 2 = E.w 3 + BitVec.ofNat 64 (4 * (E.w 1).toNat) := by rw [shl2_ofNat]
   have hsa : E.w 4 + (E.w 2 <<< 1 + E.w 2) = E.w 4 + BitVec.ofNat 64 (3 * (E.w 2).toNat) := by rw [idx3_ofNat]
-  have hitemT : itemAt E.heap (E.w 3) (E.w 1).toNat =
-      (N.toNat / 2, dig6 fun k => cellWord E.heap (E.w 3 + E.w 1 <<< 2) (1 + k)) := by
+  have hitemT : itemAt dw E.heap (E.w 3) (E.w 1).toNat =
+      (N.toNat / 2, digW dw fun k => cellWord E.heap (E.w 3 + E.w 1 <<< 2) (1 + k)) := by
     simp only [itemAt, ← hta, hT0, hon]
   have hchh : ch ≤ (E.w 7).toNat := by simp only [ch]; split <;> omega
   have hclose : ∀ (hpnB spB : BitVec 64), (E.w 0).toNat + 1 ≤ hpnB.toNat → hpnB.toNat ≤ (E.w 1).toNat →
@@ -229,15 +230,15 @@ theorem climb_step (E : Env) (rid tree rootPos : Nat) (htree : tree < 2 ^ 64) (h
       Called E (BitVec.ofNat 64 rid) hpnB (E.w 1 + 1#64) [spB, E.w 3, E.w 4, E.w 5,
         if decide ((N >>> 1).toNat < (E.w 7).toNat) = true then E.w 6 + 1#64 else E.w 6,
         if decide ((N >>> 1).toNat < (E.w 7).toNat) = true then E.w 7 >>> 1 else E.w 7] →
-      ∃ f, qrun tree f cl ch (climbQ E.heap (E.w 3) hpnB.toNat (E.w 1).toNat ++
-        [(N.toNat / 2, dig6 fun k => cellWord E.heap (E.w 3 + E.w 1 <<< 2) (1 + k))])
-        (sibsOf E.heap (E.w 4) spB.toNat (E.w 5).toNat) = some (dig6 fun k => heapStream E.heap 0#64 (rootPos + k), []) := by
+      ∃ f, qrun (.turboShake (8 * dw)) tree f cl ch (climbQ dw E.heap (E.w 3) hpnB.toNat (E.w 1).toNat ++
+        [(N.toNat / 2, digW dw fun k => cellWord E.heap (E.w 3 + E.w 1 <<< 2) (1 + k))])
+        (sibsOf dw E.heap (E.w 4) spB.toNat (E.w 5).toNat) = some (digW dw fun k => heapStream E.heap 0#64 (rootPos + k), []) := by
     intro hpnB spB h1 h2 h3 hc
     have G := hIH _ _ _ hc
     unfold ClimbG at G
     simp only [List.getD_cons_succ, List.getD_cons_zero] at G
     rw [htp1, climbQ_snoc _ _ _ _ h2, hitemT, hcl, hchv] at G
-    have hsplit := climbQ_split E.heap (E.w 3) ((E.w 0).toNat + 1) hpnB.toNat (E.w 1).toNat h1 h2
+    have hsplit := climbQ_split (dw := dw) E.heap (E.w 3) ((E.w 0).toNat + 1) hpnB.toNat (E.w 1).toNat h1 h2
     have hlh := log2_half N.toNat hn.1
     refine G (by omega) (fun x hx => ?_) ?_ ?_
     · rcases List.mem_append.mp hx with hx | hx
@@ -251,28 +252,28 @@ theorem climb_step (E : Env) (rid tree rootPos : Nat) (htree : tree < 2 ^ 64) (h
       simp only
       omega
     · simp only [cl, ch]; split <;> omega
-  have hS0 : (E.w 2).toNat = (E.w 5).toNat → sibsOf E.heap (E.w 4) (E.w 2).toNat (E.w 5).toNat = [] :=
+  have hS0 : (E.w 2).toNat = (E.w 5).toNat → sibsOf dw E.heap (E.w 4) (E.w 2).toNat (E.w 5).toNat = [] :=
     fun h => sibsOf_nil _ _ _ _ (by omega)
   have hon1 : N.toNat / 2 = 1 → N >>> 1 = 1#64 := fun h => BitVec.eq_of_toNat_eq (by rw [hon, h]; rfl)
   have hon1' : N.toNat / 2 ≠ 1 → N >>> 1 ≠ 1#64 := fun h e => h (by rw [← hon, e]; rfl)
   -- a lone node: the next sibling
-  have hsingle : MB = false → (∀ m e r', climbQ E.heap (E.w 3) ((E.w 0).toNat + 1) (E.w 1).toNat = (m, e) :: r' →
-      m ≠ N.toNat ^^^ 1) → ∃ f, qrun tree f (E.w 6).toNat (E.w 7).toNat
-        ((N.toNat, dig6 fun k => cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)) ::
-          climbQ E.heap (E.w 3) ((E.w 0).toNat + 1) (E.w 1).toNat)
-        (sibsOf E.heap (E.w 4) (E.w 2).toNat (E.w 5).toNat) = some (dig6 fun k => heapStream E.heap 0#64 (rootPos + k), []) := by
+  have hsingle : MB = false → (∀ m e r', climbQ dw E.heap (E.w 3) ((E.w 0).toNat + 1) (E.w 1).toNat = (m, e) :: r' →
+      m ≠ N.toNat ^^^ 1) → ∃ f, qrun (.turboShake (8 * dw)) tree f (E.w 6).toNat (E.w 7).toNat
+        ((N.toNat, digW dw fun k => cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)) ::
+          climbQ dw E.heap (E.w 3) ((E.w 0).toNat + 1) (E.w 1).toNat)
+        (sibsOf dw E.heap (E.w 4) (E.w 2).toNat (E.w 5).toNat) = some (digW dw fun k => heapStream E.heap 0#64 (rootPos + k), []) := by
     intro hF hr
     subst hF
     have hsp := hS1 rfl
     simp only [Bool.false_eq_true, ite_false] at hT1 hroot hnext
-    let D := dig6 fun k => cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)
-    let sb := sibAt E.heap (E.w 4) (E.w 2).toNat
-    let OUT := if N.toNat % 2 == 0 then hashNode (.turboShake 48) tree cl (N.toNat / 2 - ch) D sb
-      else hashNode (.turboShake 48) tree cl (N.toNat / 2 - ch) sb D
-    have hsel : hashNode (.turboShake 48) tree cl (N.toNat / 2 - ch)
-        (dig6 fun k => if N.getLsbD 0 = true then cellWord E.heap (E.w 4 + (E.w 2 <<< 1 + E.w 2)) k
+    let D := digW dw fun k => cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)
+    let sb := sibAt dw E.heap (E.w 4) (E.w 2).toNat
+    let OUT := if N.toNat % 2 == 0 then hashNode (.turboShake (8 * dw)) tree cl (N.toNat / 2 - ch) D sb
+      else hashNode (.turboShake (8 * dw)) tree cl (N.toNat / 2 - ch) sb D
+    have hsel : hashNode (.turboShake (8 * dw)) tree cl (N.toNat / 2 - ch)
+        (digW dw fun k => if N.getLsbD 0 = true then cellWord E.heap (E.w 4 + (E.w 2 <<< 1 + E.w 2)) k
           else cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k))
-        (dig6 fun k => if N.getLsbD 0 = true then cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)
+        (digW dw fun k => if N.getLsbD 0 = true then cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)
           else cellWord E.heap (E.w 4 + (E.w 2 <<< 1 + E.w 2)) k) = OUT := by
       simp only [OUT, D, sb, sibAt, ← hsa, getLsbD0]
       by_cases hodd : N.toNat % 2 = 1
@@ -282,10 +283,10 @@ theorem climb_step (E : Env) (rid tree rootPos : Nat) (htree : tree < 2 ^ 64) (h
     rw [hsel] at hT1 hroot
     have hsp1 : (E.w 2 + 1#64).toNat = (E.w 2).toNat + 1 := toNat_add_small _ 1 (by omega)
     rw [sibsOf_cons _ _ _ _ hsp]
-    refine climb_close (rest := climbQ E.heap (E.w 3) ((E.w 0).toNat + 1) (E.w 1).toNat)
-      (x := (N.toNat / 2, OUT)) (S' := sibsOf E.heap (E.w 4) ((E.w 2).toNat + 1) (E.w 5).toNat) (cl := cl) (ch := ch)
+    refine climb_close (rest := climbQ dw E.heap (E.w 3) ((E.w 0).toNat + 1) (E.w 1).toNat)
+      (x := (N.toNat / 2, OUT)) (S' := sibsOf dw E.heap (E.w 4) ((E.w 2).toNat + 1) (E.w 5).toNat) (cl := cl) (ch := ch)
       ?_ (fun h1 => ?_) fun h1 => ?_
-    · rw [qstep_single _ _ _ _ _ _ _ hr]
+    · rw [qstep_single _ _ _ _ _ _ _ _ hr]
       simp [climbOne, OUT, cl, ch, D, sb]
     · obtain ⟨h2, h3⟩ := hroot (hon1 h1)
       refine ⟨h2.symm, sibsOf_nil _ _ _ _ ?_⟩
@@ -295,10 +296,10 @@ theorem climb_step (E : Env) (rid tree rootPos : Nat) (htree : tree < 2 ^ 64) (h
       rw [hhp1, hsp1, hT1] at this
       exact this
   by_cases hB : (E.w 0).toNat + 1 < (E.w 1).toNat
-  · have hc2 := climbQ_cons E.heap (E.w 3) _ _ hB
-    have hit1 : itemAt E.heap (E.w 3) ((E.w 0).toNat + 1) =
+  · have hc2 := climbQ_cons (dw := dw) E.heap (E.w 3) _ _ hB
+    have hit1 : itemAt dw E.heap (E.w 3) ((E.w 0).toNat + 1) =
         ((cellWord E.heap (E.w 3 + BitVec.ofNat 64 (4 * ((E.w 0).toNat + 1))) 0).toNat,
-          dig6 fun k => cellWord E.heap (E.w 3 + BitVec.ofNat 64 (4 * ((E.w 0).toNat + 1))) (1 + k)) := rfl
+          digW dw fun k => cellWord E.heap (E.w 3 + BitVec.ofNat 64 (4 * ((E.w 0).toNat + 1))) (1 + k)) := rfl
     by_cases hm : (cellWord E.heap (E.w 3 + BitVec.ofNat 64 (4 * ((E.w 0).toNat + 1))) 0).toNat = N.toNat ^^^ 1
     · have hMBt : MB = true := by
         rw [← hMB, hhp1, hhb]
@@ -309,7 +310,7 @@ theorem climb_step (E : Env) (rid tree rootPos : Nat) (htree : tree < 2 ^ 64) (h
       rw [hhb] at hT1 hroot
       rw [hc2, hit1, hm]
       have hhp2 : (E.w 0 + 2#64).toNat = (E.w 0).toNat + 2 := toNat_add_small _ 2 (by omega)
-      refine climb_close (qstep_merge tree (E.w 6).toNat (E.w 7).toNat N.toNat _ _ _ _) (fun h1 => ?_) fun h1 => ?_
+      refine climb_close (qstep_merge _ tree (E.w 6).toNat (E.w 7).toNat N.toNat _ _ _ _) (fun h1 => ?_) fun h1 => ?_
       · obtain ⟨h2, h3⟩ := hroot (hon1 h1)
         exact ⟨h2.symm, hS0 (congrArg BitVec.toNat h3)⟩
       · have := hclose (E.w 0 + 2#64) (E.w 2) (by omega) (by omega) h1 (hnext (hon1' h1))
@@ -335,16 +336,16 @@ attribute [local irreducible] SP.regionC in
 lane it calls (`climb_step`). -/
 theorem climb_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (rid tree : Nat) (st : QpStage)
     (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 rid → src = climbSrc rid tree st {})
-    (htree : tree < 2 ^ 64) :
+    (htree : tree < 2 ^ 64) (hdw : 4 ≤ st.dw ∧ st.dw ≤ 6) :
     ∀ r : SRec, BookSem b heap (PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) r → r.region = BitVec.ofNat 64 rid →
-      r.status = 0#64 → ClimbG heap tree st.rootPos r.arg0 r.arg1 r.carry := by
+      r.status = 0#64 → ClimbG st.dw heap tree st.rootPos r.arg0 r.arg1 r.carry := by
   refine region_ind b heap _ rid s!"binpcs_climb{tree}" 1 6 (climbProg rid tree st {})
     (fun src hs hid => (hsrc src hs hid).trans (climbSrc_eq _ _ _ _)) _ ?_
   intro r _ _ hcl E hE1 hE2 _ _ hIH htri
   let Hin : Prop := ∀ i < 2 + 6, E.w i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64
   obtain ⟨_, _, _, ⟨hlane, hin⟩, -⟩ := htri (fun n _ => Ids (List.range 8) n ∧ Hin)
-    (fun _ _ _ => ClimbLane E rid tree st.rootPos ∧ Hin)
-    (tri_frame E (tri_climbProg E hE2 rid tree st) (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
+    (fun _ _ _ => ClimbLane E rid tree st.rootPos st.dw ∧ Hin)
+    (tri_frame E (tri_climbProg E hE2 rid tree st hdw) (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
     fun hin => ⟨fun x hx => List.mem_range.mp hx, hin⟩
   have hc := climb_step E rid tree st.rootPos htree hlane fun a0 a1 cs ⟨f, rep, hmem, hst0⟩ => by
     have := hIH _ _ _ _ _ _ hmem rfl hst0
@@ -386,8 +387,8 @@ theorem increasing_length (B : Nat) : ∀ (l : List Nat) (lo : Nat), lo ≤ B �
       ⟨increasing_lt a l hinc x hx, (hb x (List.mem_cons_of_mem _ hx)).2⟩
     simp only [List.length_cons]; omega
 
-theorem climbQ_length (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (a b : Nat) :
-    (climbQ H pQ a b).length = b - a := by simp [climbQ]
+theorem climbQ_length {dw : Nat} (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (a b : Nat) :
+    (climbQ dw H pQ a b).length = b - a := by simp [climbQ]
 
 theorem phi_leaves (h : Nat) : ∀ (leaves : List Item), (∀ x ∈ leaves, x.1 < 2 ^ h) →
     phi (leaves.map fun (i, d) => (2 ^ h + i, d)) = leaves.length * h
@@ -406,13 +407,13 @@ tail `K`, sibling position `0`, level `1` and half `2 ^ (h - 1)` (`ClimbG`), who
 leaves `(2 ^ h + q, d)` of nonempty, increasing positions `q < 2 ^ h` for a tree of height `h` in
 `1 .. 56`, makes `rootFromOpening` of the leaves and the siblings the stage's root
 (`qrun_iff_rootFromOpening`). -/
-theorem climb_root (heap : BitVec 64 → BitVec 64 × BitVec 64) (tree h rootPos K : Nat) (pQ pSib nsib : BitVec 64)
+theorem climb_root {dw : Nat} (heap : BitVec 64 → BitVec 64 × BitVec 64) (tree h rootPos K : Nat) (pQ pSib nsib : BitVec 64)
     (leaves : List Item)
-    (hG : ClimbG heap tree rootPos 0#64 (BitVec.ofNat 64 K) [0#64, pQ, pSib, nsib, 1#64, BitVec.ofNat 64 (2 ^ (h - 1))])
-    (h0 : 0 < h) (h56 : h ≤ 56) (hQ : climbQ heap pQ 0 K = leaves.map fun (i, d) => (2 ^ h + i, d))
+    (hG : ClimbG dw heap tree rootPos 0#64 (BitVec.ofNat 64 K) [0#64, pQ, pSib, nsib, 1#64, BitVec.ofNat 64 (2 ^ (h - 1))])
+    (h0 : 0 < h) (h56 : h ≤ 56) (hQ : climbQ dw heap pQ 0 K = leaves.map fun (i, d) => (2 ^ h + i, d))
     (hne : leaves ≠ []) (hinc : increasing (leaves.map (·.1)) = true) (hlt : ∀ x ∈ leaves, x.1 < 2 ^ h) :
-    rootFromOpening (.turboShake 48) tree h leaves (sibsOf heap pSib 0 nsib.toNat) =
-      some (dig6 fun k => heapStream heap 0#64 (rootPos + k)) := by
+    rootFromOpening (.turboShake (8 * dw)) tree h leaves (sibsOf dw heap pSib 0 nsib.toNat) =
+      some (digW dw fun k => heapStream heap 0#64 (rootPos + k)) := by
   have hKl : K = leaves.length := by
     have := congrArg List.length hQ
     rw [climbQ_length, List.length_map] at this; omega
@@ -442,7 +443,7 @@ theorem climb_root (heap : BitVec 64 → BitVec 64 × BitVec 64) (tree h rootPos
       omega)
     (by simp; omega)
   simp only [show (0 : Nat) % 2 ^ 64 = 0 from rfl, show (1 : Nat) % 2 ^ 64 = 1 from rfl] at hf
-  exact (qrun_iff_rootFromOpening tree h h0 (by omega) leaves _ _ hne hinc hlt).mp ⟨f, hf⟩
+  exact (qrun_iff_rootFromOpening _ tree h h0 (by omega) leaves _ _ hne hinc hlt).mp ⟨f, hf⟩
 
 /-! ## The stages' climb chains, from the derivation -/
 
@@ -455,6 +456,12 @@ theorem flatMap_two_odd {α β : Type} (f g : α → β) : ∀ (l : List α) (i 
       List.getElem?_append_right (by simp)]
     simp only [List.length_cons, List.length_nil, Nat.add_sub_cancel]
     exact flatMap_two_odd f g l i (by simpa using hi)
+
+/-- Every stage of a row's plan hashes at the row's digest width. -/
+theorem qpStages_getD_dw (r : Dsig.ConcreteSecurity.BinPcsPlan.Row) (p : SemVmTranscript.TxPlan) (s : Nat)
+    (hs : s < (qpStages r p).length) : ((qpStages r p).getD s default).dw = SemVmTranscript.digestWords r := by
+  rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hs, Option.getD_some]
+  simp [qpStages]
 
 open PanZk.Zkvm.TransparentOpening (openingBook openingPlan) in
 /-- The opening's source after the entry, transcript chain, query list and stage `s`'s leaf chain is
@@ -502,7 +509,7 @@ theorem opening_climbs (steps : List Step) (calls : List (Nat × Bool)) (op : Op
           (PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) ⟨k, a0, a1, f, ret, fuel, 0#64, cs⟩)
         (openingPlan r).arena (qpStages r (openingPlan r)) (4 + nRegions steps)
         (heap (BitVec.ofNat 64 (qpHdr (openingPlan r).arena + 4 * r.folds.length))).2 Ks s ∧
-      ClimbG heap s ((qpStages r (openingPlan r)).getD s default).rootPos 0#64 (Ks s)
+      ClimbG (SemVmTranscript.digestWords r) heap s ((qpStages r (openingPlan r)).getD s default).rootPos 0#64 (Ks s)
         [0#64, hv heap (openingPlan r).arena s 5, hv heap (openingPlan r).arena s 3, hv heap (openingPlan r).arena s 2,
           1#64, BitVec.ofNat 64 (2 ^ (((qpStages r (openingPlan r)).getD s default).h - 1))] := by
   obtain ⟨-, -, -, -, -, -, -, -, hoc, hsize, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
@@ -525,18 +532,20 @@ theorem opening_climbs (steps : List Step) (calls : List (Nat × Bool)) (op : Op
       simp only [hop]
       rw [e]
   have hs64 : s < 2 ^ 64 := by simp only at hsize; omega
-  exact climb_chain _ heap _ s _ hsrc hs64 _ hrec rfl rfl
+  have hdw := qpStages_getD_dw r (openingPlan r) s (by rw [TransparentOpeningEntry.qpStages_length]; exact hs)
+  rw [← hdw]
+  exact climb_chain _ heap _ s _ hsrc hs64 (by rw [hdw]; exact SemVmTranscript.digestWords_le r) _ hrec rfl rfl
 
 /-- The siblings the climb reads are the opening's siblings as `arenaProof` reads them
 (`TransparentOpeningSound.stageOpening`): digest `i` at the word `2 (pSib + 3 i)`. -/
-theorem sibsOf_eq (heap : BitVec 64 → BitVec 64 × BitVec 64) (pSib nsib : BitVec 64) :
-    sibsOf heap pSib 0 nsib.toNat = (List.range nsib.toNat).map fun i =>
-      TransparentOpeningSound.digestW (heapStream heap 0#64) (2 * (pSib.toNat + 3 * i)) := by
+theorem sibsOf_eq (dw : Nat) (heap : BitVec 64 → BitVec 64 × BitVec 64) (pSib nsib : BitVec 64) :
+    sibsOf dw heap pSib 0 nsib.toNat = (List.range nsib.toNat).map fun i =>
+      TransparentOpeningSound.digestW dw (heapStream heap 0#64) (2 * (pSib.toNat + 3 * i)) := by
   unfold sibsOf
   simp only [Nat.sub_zero, Nat.zero_add]
   apply List.map_congr_left
   intro i _
-  unfold sibAt TransparentOpeningSound.digestW dig6
+  unfold sibAt TransparentOpeningSound.digestW digW
   apply TransparentOpeningSound.flatMap_congr
   intro k _
   rw [← SemVmTranscript.cellWord_ofNat, BitVec.ofNat_add, BitVec.ofNat_toNat, BitVec.setWidth_eq]
@@ -569,14 +578,16 @@ theorem opening_roots (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
         (openingPlan r).arena (qpStages r (openingPlan r)) (4 + nRegions steps)
         (heap (BitVec.ofNat 64 (qpHdr (openingPlan r).arena + 4 * r.folds.length))).2 Ks s ∧
       ∀ leaves : List Item,
-        climbQ heap (hv heap (openingPlan r).arena s 5) 0 (Ks s).toNat =
+        climbQ (SemVmTranscript.digestWords r) heap (hv heap (openingPlan r).arena s 5) 0 (Ks s).toNat =
           leaves.map (fun (i, d) => (2 ^ ((qpStages r (openingPlan r)).getD s default).h + i, d)) →
         leaves ≠ [] → increasing (leaves.map (·.1)) = true →
         (∀ x ∈ leaves, x.1 < 2 ^ ((qpStages r (openingPlan r)).getD s default).h) →
-        rootFromOpening (.turboShake 48) s ((qpStages r (openingPlan r)).getD s default).h leaves
+        rootFromOpening (.turboShake r.target.digestBytes) s ((qpStages r (openingPlan r)).getD s default).h leaves
           ((List.range (hv heap (openingPlan r).arena s 2).toNat).map fun i =>
-            TransparentOpeningSound.digestW (heapStream heap 0#64) (2 * ((hv heap (openingPlan r).arena s 3).toNat + 3 * i))) =
-          some (TransparentOpeningSound.digestW (heapStream heap 0#64) ((qpStages r (openingPlan r)).getD s default).rootPos) := by
+            TransparentOpeningSound.digestW (SemVmTranscript.digestWords r) (heapStream heap 0#64)
+              (2 * ((hv heap (openingPlan r).arena s 3).toNat + 3 * i))) =
+          some (TransparentOpeningSound.digestW (SemVmTranscript.digestWords r) (heapStream heap 0#64)
+            ((qpStages r (openingPlan r)).getD s default).rootPos) := by
   obtain ⟨-, -, -, hh, -⟩ := TransparentOpeningQuery.queryChecked_facts _ _
     (TransparentOpeningQuery.opening_queryChecked steps calls op r desc rootPos claimOff hop hchk)
   obtain ⟨Ks, hK0, hst⟩ := opening_climbs steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel hstatus
@@ -588,10 +599,10 @@ theorem opening_roots (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
   obtain ⟨h1, h56⟩ := hh _ hmem
   have hG := (hst s hs).2
   rw [(by simp : Ks s = BitVec.ofNat 64 (Ks s).toNat)] at hG
-  rw [← sibsOf_eq]
+  rw [← sibsOf_eq, ← SemVmTranscript.digestWords_bytes r]
   exact climb_root heap s _ _ (Ks s).toNat _ _ _ leaves hG (by omega) h56 hq hne hinc hlt
 
-#assert_std_axioms flatMap_two_odd openingBook_climb opening_climbs sibsOf_eq opening_roots
+#assert_std_axioms qpStages_getD_dw flatMap_two_odd openingBook_climb opening_climbs sibsOf_eq opening_roots
 
 #assert_std_axioms increasing_lt increasing_length climbQ_length phi_leaves climb_root climb_chain climb_close toNat_add_small climbQ_split qstep_merge qstep_single getLsbD0 climb_step climbQ_cons climbQ_snoc sibsOf_cons sibsOf_nil phi_cons phi_append log2_half shl2_ofNat
   idx3_ofNat ofNat4_succ

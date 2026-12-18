@@ -35,8 +35,9 @@ open PanZk.Zkvm.TransparentDuplex (perm stateOf)
 (`bookChecked`), whose binding step is `bindProg (bindPairs ..)` on the opening's state, root and
 claim words of row `r` and whose opening is `openingBook r desc (4 + nRegions steps)` with its plan
 and row, in an accepted run over the real sponge, with `A` and `E` the absorbed and exports
-streams: the bound verifier accepts the proof the arena holds, against the six words of `A` from `rootPos` as
-the commitment root and the claim the closing step exported (`r.bitVars` coordinates and the value,
+streams: the bound verifier at the row's Merkle suite (TurboSHAKE256 trees of `r.target.digestBytes`-byte
+digests, `48` or `32`) accepts the proof the arena holds, against the `digestWords r` words of `A` from
+`rootPos` as the commitment root and the claim the closing step exported (`r.bitVars` coordinates and the value,
 six words apart from `claimOff`), resuming from any sponge state whose lanes are the state of the
 duplex run of `calls` on `A` under Keccak-p[1600, 12]. The proof's shape, its coins, the grinding
 coin and the nonce come from the derivation (`obligations_shape`, `obligations_coins`,
@@ -62,12 +63,15 @@ theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat �
     (ks : Dsig.Emit.KeccakState)
     (hks : ∀ j < 25, (Dsig.Emit.getLaneKs ks j).toBitVec =
       (TransparentDuplex.stateOf (perm 12) calls (heapStream heap (heap r0.arg0).1)).getD j 0#64) :
-    verifyBound (.turboShake 48) r (digestW (heapStream heap (heap r0.arg0).1) rootPos)
+    verifyBound (.turboShake r.target.digestBytes) r
+      (digestW (SemVmTranscript.digestWords r) (heapStream heap (heap r0.arg0).1) rootPos)
       [claimAt (heapStream heap (heap (r0.arg0 + 1#64)).1) claimOff 6 r.bitVars] (arenaProof r heap)
       (resumed ks) = .ok () := by
   obtain ⟨hS, hR, hC, -⟩ := TransparentDuplex.opening_inputs steps calls op rootPos claimOff r.bitVars
-    (stateWord r) (rootWord r) (claimWord r) (by rw [hop]) hchk heap 12 0x1F r0 hder hreg hsel hstatus
-  have hroot : digestW (heapStream heap (heap r0.arg0).1) rootPos = digestW (heapStream heap 0#64) (rootWord r) := by
+    (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)
+    (by have := (SemVmTranscript.digestWords_le r).2; omega) (by rw [hop]) hchk heap 12 0x1F r0 hder hreg hsel hstatus
+  have hroot : digestW (SemVmTranscript.digestWords r) (heapStream heap (heap r0.arg0).1) rootPos =
+      digestW (SemVmTranscript.digestWords r) (heapStream heap 0#64) (rootWord r) := by
     unfold digestW
     exact flatMap_congr _ _ _ fun i hi => by rw [hR i (List.mem_range.mp hi)]
   have hclaim : claimAt (heapStream heap (heap (r0.arg0 + 1#64)).1) claimOff 6 r.bitVars =

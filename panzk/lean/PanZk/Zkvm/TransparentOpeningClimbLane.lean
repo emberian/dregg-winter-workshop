@@ -7,15 +7,16 @@ import PanZk.WitnessedCall.ValueCommitGadgets
 A stage's climb chain (`climbSrc`) runs one lane per step of the queue climb of
 `OpeningEncoding.merged`: lane `(hp, tp)` reads the queue item at `hp` (and its partner at `hp + 1`
 when the queue holds two), hashes it with its partner or with the next sibling into the node one
-level up (`nodeHash48`, one `Keccak-p[1600, 12]` permutation), checks that the queue item at `tp`
+level up (`nodeHash`, one `Keccak-p[1600, 12]` permutation), checks that the queue item at `tp`
 is that node, and calls the next lane, until the node is the root (index `1`), which it checks
 against the stage's root with every sibling consumed.
 
-`perm_hashNode`: the six words `nodeHash48` takes from its permutation are, as bytes,
-`BinPcsVerify.hashNode` of the node's words: one `TurboSHAKE256` block with domain byte `0x1B`
-(`ValueCommitGadgets.turboShake_eq`), its lanes the block's words (`SemVmTranscript.placed_wordsBytes`),
-its permutation `keccakP12` (`ValueCommitGadgets.perm_lane`), its first 48 squeezed bytes the
-first six lanes (`squeeze_words`).
+`perm_hashNode`: the `dw` words `nodeHash dw` takes from its permutation are, as bytes,
+`BinPcsVerify.hashNode (.turboShake (8 dw))` of the node's words, at every digest width of four to
+six words: one `TurboSHAKE256` block with domain byte `0x1B` (`ValueCommitGadgets.turboShake_eq`),
+its lanes the block's words (`SemVmTranscript.placed_wordsBytes`), its permutation `keccakP12`
+(`ValueCommitGadgets.perm_lane`), its first `8 dw` squeezed bytes the first `dw` lanes
+(`squeeze_words`).
 
 `tri_climbProg`: one lane of the climb region (`climbProg`, `climbSrc_eq`), over the real sponge,
 establishes `ClimbLane`: the merge or the sibling it takes, the queue item at its tail as the parent
@@ -95,78 +96,88 @@ theorem squeeze_words (X : KeccakState) : ∀ m k, 8 * k + 8 * m ≤ 136 →
       show ∀ i, k + 1 + i = k + (i + 1) from fun i => by omega]
     rfl
 
-/-- The 48 bytes of six words, little-endian. -/
-def dig6 (w : Nat → BitVec 64) : Bytes := (List.range 6).flatMap fun i => le64 (w i).toNat
+/-- The `8 dw` bytes of `dw` words, little-endian. -/
+def digW (dw : Nat) (w : Nat → BitVec 64) : Bytes := (List.range dw).flatMap fun i => le64 (w i).toNat
 
 theorem wordsBytes_flatMap (ws : List UInt64) : wordsBytes ws = ws.flatMap wordBytes := by
   induction ws with
   | nil => rfl
   | cons w ws ih => rw [wordsBytes, ih, List.flatMap_cons]
 
-theorem dig6_congr (w w' : Nat → BitVec 64) (h : ∀ i < 6, w i = w' i) : dig6 w = dig6 w' := by
-  unfold dig6
+theorem digW_congr (dw : Nat) (w w' : Nat → BitVec 64) (h : ∀ i < dw, w i = w' i) : digW dw w = digW dw w' := by
+  unfold digW
   exact TransparentOpeningSound.flatMap_congr _ _ _ fun i hi => by rw [h i (List.mem_range.mp hi)]
 
-theorem dig6_list (l : List (BitVec 64)) (hl : l.length = 6) : dig6 (l.getD · 0#64) = l.flatMap fun w => le64 w.toNat := by
-  unfold dig6
-  have : (List.range 6).map (l.getD · 0#64) = l := by
+theorem digW_list (dw : Nat) (l : List (BitVec 64)) (hl : l.length = dw) :
+    digW dw (l.getD · 0#64) = l.flatMap fun w => le64 w.toNat := by
+  unfold digW
+  have : (List.range dw).map (l.getD · 0#64) = l := by
     apply List.ext_getElem (by simp [hl])
     intro i h1 h2
     simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h2]
   conv => rhs; rw [← this]
   rw [List.flatMap_map]
 
-theorem dig6_lanes (X : KeccakState) : dig6 (lanesOf X) = squeezeByteList 48 0 X := by
-  rw [show (48 : Nat) = 8 * 6 from rfl, show (0 : Nat) = 8 * 0 from rfl, squeeze_words X 6 0 (by decide)]
-  unfold dig6
+theorem digW_lanes (dw : Nat) (hdw : dw ≤ 17) (X : KeccakState) : digW dw (lanesOf X) = squeezeByteList (8 * dw) 0 X := by
+  rw [show (0 : Nat) = 8 * 0 from rfl, squeeze_words X dw 0 (by omega)]
+  unfold digW
   rw [List.flatMap_map]
   apply TransparentOpeningSound.flatMap_congr
   intro i _
   rw [Nat.zero_add, ← le64_wordBytes]
   rfl
 
-/-- **The node hash on words.** The first six words of `Keccak-p[1600, 12]` on the block
-`nodeHash48` builds (the two children's six words each, the tree, level and index words, the domain
-byte `0x1B` and the final `0x80`) are, as bytes, `BinPcsVerify.hashNode` of the tree, level and
-index and the children's bytes: one `TurboSHAKE256` block of the 120 message bytes. -/
-theorem perm_hashNode (l r : List (BitVec 64)) (hl : l.length = 6) (hr : r.length = 6) (t lv ix : BitVec 64) :
-    dig6 (fun i => (perm 12 (l ++ r ++ [t, lv, ix, 0x1B#64, 0x8000000000000000#64] ++ List.replicate 8 0#64)).getD i 0#64) =
-      hashNode (.turboShake 48) t.toNat lv.toNat ix.toNat (dig6 (l.getD · 0#64)) (dig6 (r.getD · 0#64)) := by
+/-- The rate block `nodeHash dw` permutes: the two children's `dw` words each, the tree, level
+and index words, the domain byte `0x1B`, zeros to word `16`, which carries the final `0x80`, and
+the capacity's eight zero words. -/
+def nodeBlock (dw : Nat) (l r : List (BitVec 64)) (t lv ix : BitVec 64) : List (BitVec 64) :=
+  l ++ r ++ [t, lv, ix, 0x1B#64] ++ List.replicate (12 - 2 * dw) 0#64 ++ [0x8000000000000000#64] ++
+    List.replicate 8 0#64
+
+/-- **The node hash on words**, at every digest width of four to six words. The first `dw` words of
+`Keccak-p[1600, 12]` on `nodeBlock` are, as bytes, `BinPcsVerify.hashNode (.turboShake (8 dw))` of
+the tree, level and index and the children's bytes: one `TurboSHAKE256` block of the
+`8 (2 dw + 3)` message bytes. -/
+theorem perm_hashNode (dw : Nat) (hdw : 4 ≤ dw ∧ dw ≤ 6) (l r : List (BitVec 64)) (hl : l.length = dw)
+    (hr : r.length = dw) (t lv ix : BitVec 64) :
+    digW dw (fun i => (perm 12 (nodeBlock dw l r t lv ix)).getD i 0#64) =
+      hashNode (.turboShake (8 * dw)) t.toNat lv.toNat ix.toNat (digW dw (l.getD · 0#64)) (digW dw (r.getD · 0#64)) := by
   let U : List UInt64 := (l ++ r ++ [t, lv, ix]).map UInt64.ofBitVec
-  have hU : U.length = 15 := by simp [U, hl, hr]
-  have hmsg : dig6 (l.getD · 0#64) ++ dig6 (r.getD · 0#64) ++ le64 t.toNat ++ le64 lv.toNat ++ le64 ix.toNat =
+  have hU : U.length = 2 * dw + 3 := by simp [U, hl, hr]; omega
+  have hmsg : digW dw (l.getD · 0#64) ++ digW dw (r.getD · 0#64) ++ le64 t.toNat ++ le64 lv.toNat ++ le64 ix.toNat =
       wordsBytes U := by
-    rw [wordsBytes_flatMap, dig6_list l hl, dig6_list r hr]
+    rw [wordsBytes_flatMap, digW_list dw l hl, digW_list dw r hr]
     simp only [U, List.flatMap_map, List.flatMap_append, List.flatMap_cons, List.flatMap_nil, List.append_nil,
       List.append_assoc]
     simp only [← le64_wordBytes, UInt64.toNat_ofBitVec]
-  have hR : (wordsBytes U).length = 120 := by rw [Dsig.Emit.Duplex.wordsBytes_length, hU]
+  have hR : (wordsBytes U).length = 8 * (2 * dw + 3) := by rw [Dsig.Emit.Duplex.wordsBytes_length, hU]
   have hsp : (Dsig.Emit.Duplex.Permutation.keccak).sponge = Dsig.Emit.turboShake256List := rfl
   rw [Dsig.Spine.BinPcsVerify.hashNode_turboShake, hsp]
-  rw [hmsg, turboShake_eq, hR, show 120 / 136 = 0 from rfl]
+  rw [hmsg, turboShake_eq, hR, show 8 * (2 * dw + 3) / 136 = 0 by omega]
   simp only [absorbFin, hR]
-  let S := xorByteKs (xorByteKs (xorBytesFrom (wordsBytes U) {} 0) 120 0x1B) 135 0x80
-  rw [← dig6_lanes]
-  apply dig6_congr
+  let S := xorByteKs (xorByteKs (xorBytesFrom (wordsBytes U) {} 0) (8 * (2 * dw + 3)) 0x1B) 135 0x80
+  rw [← digW_lanes dw (by omega)]
+  apply digW_congr
   intro i hi
   simp only [perm, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range (show i < 25 by omega),
     Option.map_some, Option.getD_some]
   apply perm_lane _ S _ i (by omega)
   intro j hj
   unfold lanesOf
-  simp only [S, xorByteKs, show 120 / 8 = 15 from rfl, show 135 / 8 = 16 from rfl, show 120 % 8 = 0 from rfl,
-    show 135 % 8 = 7 from rfl]
-  rw [getLane_xorLane _ _ _ _ (by decide) hj, getLane_xorLane _ _ _ _ (by decide) hj,
-    lane_xorBytesFrom _ _ _ (by rw [hR]; decide) j hj]
+  simp only [S, xorByteKs, show 8 * (2 * dw + 3) / 8 = 2 * dw + 3 by omega, show 8 * (2 * dw + 3) % 8 = 0 by omega,
+    show 135 / 8 = 16 from rfl, show 135 % 8 = 7 from rfl]
+  rw [getLane_xorLane _ _ _ _ (by decide) hj, getLane_xorLane _ _ _ _ (by omega) hj,
+    lane_xorBytesFrom _ _ _ (by rw [hR]; omega) j hj]
   have hp := placed_wordsBytes U 0 j
   simp only [Nat.mul_zero, Nat.zero_le, true_and, Nat.zero_add, Nat.sub_zero, hU] at hp
   rw [hp]
-  obtain rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl :
-      j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 ∨ j = 8 ∨ j = 9 ∨ j = 10 ∨ j = 11 ∨ j = 12 ∨ j = 13 ∨ j = 14 ∨ j = 15 ∨ j = 16 ∨ j = 17 ∨ j = 18 ∨ j = 19 ∨ j = 20 ∨ j = 21 ∨ j = 22 ∨ j = 23 ∨ j = 24 := by omega
-  all_goals simp [U, List.getD_eq_getElem?_getD, hl, hr,
-    getLaneKs]
+  obtain ⟨rfl | rfl | rfl, -⟩ : (dw = 4 ∨ dw = 5 ∨ dw = 6) ∧ True := ⟨by omega, trivial⟩
+  all_goals
+    obtain rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl :
+        j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 ∨ j = 8 ∨ j = 9 ∨ j = 10 ∨ j = 11 ∨ j = 12 ∨ j = 13 ∨ j = 14 ∨ j = 15 ∨ j = 16 ∨ j = 17 ∨ j = 18 ∨ j = 19 ∨ j = 20 ∨ j = 21 ∨ j = 22 ∨ j = 23 ∨ j = 24 := by omega
+    all_goals simp [U, nodeBlock, List.getD_eq_getElem?_getD, hl, hr, getLaneKs]
 
-#assert_std_axioms le64_wordBytes squeeze_words wordsBytes_flatMap dig6_congr dig6_list dig6_lanes perm_hashNode
+#assert_std_axioms le64_wordBytes squeeze_words wordsBytes_flatMap digW_congr digW_list digW_lanes perm_hashNode
 
 /-! ## Value ids below the counter, facts taken into the context
 
@@ -371,55 +382,55 @@ theorem tri_permI (I : List Nat) (ins : List Nat) (hins : ∀ x ∈ ins, x ∈ I
   · rw [← hw i hi]
     simp [List.getD_eq_getElem?_getD, hi]
 
-theorem nodeHash48_grows (tree lvl idx : Nat) (l r : List Nat) : SpGrows.Grows (nodeHash48 tree lvl idx l r) := by
-  unfold nodeHash48; grows
+theorem nodeHash_grows (dw tree lvl idx : Nat) (l r : List Nat) : SpGrows.Grows (nodeHash dw tree lvl idx l r) := by
+  unfold nodeHash; grows
 
-theorem streamDigest_grows (en w0 : Nat) : SpGrows.Grows (streamDigest en w0) := SpGrows.arenaWordsAt_grows ..
+theorem streamDigest_grows (dw en w0 : Nat) : SpGrows.Grows (streamDigest dw en w0) := SpGrows.arenaWordsAt_grows ..
 
-/-- **`nodeHash48`**, over the real sponge: its six words, as bytes, are `hashNode` of the tree,
-level and index words and the children's bytes. -/
-theorem tri_nodeHashI (I : List Nat) (tree lvl idx : Nat) (l r : List Nat)
+/-- **`nodeHash dw`**, over the real sponge, at every digest width of four to six words: its `dw`
+words, as bytes, are `hashNode (.turboShake (8 dw))` of the tree, level and index words and the
+children's bytes. -/
+theorem tri_nodeHashI (dw : Nat) (hdw : 4 ≤ dw ∧ dw ≤ 6) (I : List Nat) (tree lvl idx : Nat) (l r : List Nat)
     (ht : tree ∈ I) (hv : lvl ∈ I) (hi : idx ∈ I) (hlI : ∀ x ∈ l, x ∈ I) (hrI : ∀ x ∈ r, x ∈ I) :
-    Tri E (fun n _ => Ids I n) (nodeHash48 tree lvl idx l r) (fun os n _ => Ids (os ++ I) n ∧ (os.length = 6 ∧
-      (l.length = 6 → r.length = 6 → E.sponge = PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F →
-        dig6 (fun k => E.w (os.getD k 0)) = hashNode (.turboShake 48) (E.w tree).toNat (E.w lvl).toNat (E.w idx).toNat
-          (dig6 fun k => E.w (l.getD k 0)) (dig6 fun k => E.w (r.getD k 0))))) := by
-  unfold nodeHash48
+    Tri E (fun n _ => Ids I n) (nodeHash dw tree lvl idx l r) (fun os n _ => Ids (os ++ I) n ∧ (os.length = dw ∧
+      (l.length = dw → r.length = dw → E.sponge = PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F →
+        digW dw (fun k => E.w (os.getD k 0)) = hashNode (.turboShake (8 * dw)) (E.w tree).toNat (E.w lvl).toNat
+          (E.w idx).toNat (digW dw fun k => E.w (l.getD k 0)) (digW dw fun k => E.w (r.getD k 0))))) := by
+  unfold nodeHash
   refine tri_then E (tri_constI E I _) (fun _ => by grows) fun dom hdom => ?_
   refine tri_then E (tri_constI E _ _) (fun _ => by grows) fun last hlast => ?_
   refine tri_then E (tri_constI E _ _) (fun _ => by grows) fun z hz => ?_
   refine tri_bind E (tri_permI E _ _ fun x hx => ?_) fun os => ?_
   · simp only [List.mem_append, List.mem_cons, List.mem_replicate, List.not_mem_nil, or_false] at hx
-    rcases hx with ((hx | hx) | hx | hx | hx | hx | hx) | ⟨_, hx⟩
+    rcases hx with ((((hx | hx) | rfl | rfl | rfl | rfl) | ⟨_, rfl⟩) | rfl) | ⟨_, rfl⟩
     · exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (hlI x (List.mem_of_mem_take hx))))
     · exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (hrI x (List.mem_of_mem_take hx))))
-    all_goals subst hx; simp [ht, hv, hi]
-  refine tri_ret E _ fun n e ⟨hI, hlen, r', hsp, hw⟩ => ⟨fun x hx => ?_, by simp [hlen], fun hl hr hE => ?_⟩
+    all_goals simp [ht, hv, hi]
+  refine tri_ret E _ fun n e ⟨hI, hlen, r', hsp, hw⟩ => ⟨fun x hx => ?_, by simp [hlen]; omega, fun hl hr hE => ?_⟩
   · rcases List.mem_append.mp hx with hx | hx
     · exact hI x (List.mem_append_left _ (List.mem_of_mem_take hx))
     · exact hI x (List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx))))
   rw [hE] at hsp
-  have hins : (l.take 6 ++ r.take 6 ++ [tree, lvl, idx, dom, last] ++ List.replicate 8 z).map E.w =
-      l.map E.w ++ r.map E.w ++ [E.w tree, E.w lvl, E.w idx, 0x1B#64, 0x8000000000000000#64] ++
-        List.replicate 8 0#64 := by
+  have hins : (l.take dw ++ r.take dw ++ [tree, lvl, idx, dom] ++ List.replicate (12 - 2 * dw) z ++ [last] ++
+      List.replicate 8 z).map E.w = nodeBlock dw (l.map E.w) (r.map E.w) (E.w tree) (E.w lvl) (E.w idx) := by
     rw [List.take_of_length_le (by omega), List.take_of_length_le (by omega)]
-    simp [hdom, hlast, hz]
+    simp [nodeBlock, hdom, hlast, hz, List.map_replicate]
   rw [hins] at hsp
-  have hpl : (l.map E.w ++ r.map E.w ++ [E.w tree, E.w lvl, E.w idx, 0x1B#64, 0x8000000000000000#64] ++
-      List.replicate 8 0#64).length = 25 := by simp [hl, hr]
+  have hpl : (nodeBlock dw (l.map E.w) (r.map E.w) (E.w tree) (E.w lvl) (E.w idx)).length = 25 := by
+    simp [nodeBlock, hl, hr]; omega
   have hperm := (PanZk.Zkvm.TransparentDuplex.permStep_real 12 0x1F _ _ hpl).mp ⟨r', hsp, rfl⟩
-  have key := perm_hashNode (l.map E.w) (r.map E.w) (by simp [hl]) (by simp [hr]) (E.w tree) (E.w lvl) (E.w idx)
+  have key := perm_hashNode dw hdw (l.map E.w) (r.map E.w) (by simp [hl]) (by simp [hr]) (E.w tree) (E.w lvl) (E.w idx)
   rw [← hperm] at key
-  have e1 : dig6 (fun k => E.w ((os.take 6).getD k 0)) =
-      dig6 (fun i => ((List.range 25).map fun i => r'.getD i 0#64).getD i 0#64) := by
-    apply dig6_congr
+  have e1 : digW dw (fun k => E.w ((os.take dw).getD k 0)) =
+      digW dw (fun i => ((List.range 25).map fun i => r'.getD i 0#64).getD i 0#64) := by
+    apply digW_congr
     intro k hk
     rw [List.getD_eq_getElem?_getD, List.getElem?_take_of_lt hk, ← List.getD_eq_getElem?_getD, hw k (by omega)]
     simp [List.getD_eq_getElem?_getD, show k < 25 by omega]
   rw [e1, key]
   congr 1
-  · exact dig6_congr _ _ fun k hk => TransparentOpeningField.getD_map_lt _ _ _ _ _ (by omega)
-  · exact dig6_congr _ _ fun k hk => TransparentOpeningField.getD_map_lt _ _ _ _ _ (by omega)
+  · exact digW_congr _ _ _ fun k hk => TransparentOpeningField.getD_map_lt _ _ _ _ _ (by omega)
+  · exact digW_congr _ _ _ fun k hk => TransparentOpeningField.getD_map_lt _ _ _ _ _ (by omega)
 
 theorem ids_append_cons {y : Nat} {ys I : List Nat} {n : Nat} (h : Ids (ys ++ y :: I) n) : Ids ((y :: ys) ++ I) n :=
   fun z hz => by
@@ -504,7 +515,7 @@ item at `tp` is the parent `n >>> 1` with the node hash of the pair at the curre
 index's offset in it; when the parent is the root, its digest is the stage's root and every
 sibling is consumed, and otherwise the next lane is called on the advanced head, tail, sibling
 position, level and half. -/
-def ClimbLane (E : Env) (rid tree rootPos : Nat) : Prop :=
+def ClimbLane (E : Env) (rid tree rootPos dw : Nat) : Prop :=
   let H := E.heap
   let ha := E.w 3 + E.w 0 <<< 2
   let n := cellWord H ha 0
@@ -519,13 +530,14 @@ def ClimbLane (E : Env) (rid tree rootPos : Nat) : Prop :=
     if merge then cellWord H ha (1 + k) else if odd then cellWord H sa k else cellWord H ha (1 + k)
   let rw : Nat → BitVec 64 := fun k =>
     if merge then cellWord H (ha + 4#64) (1 + k) else if odd then cellWord H ha (1 + k) else cellWord H sa k
-  let out := hashNode (.turboShake 48) (BitVec.ofNat 64 tree).toNat curLvl.toNat (on - curHalf).toNat (dig6 lw) (dig6 rw)
+  let out := hashNode (.turboShake (8 * dw)) (BitVec.ofNat 64 tree).toNat curLvl.toNat (on - curHalf).toNat (digW dw lw)
+    (digW dw rw)
   let ta := E.w 3 + E.w 1 <<< 2
   let spn := if merge then E.w 2 else E.w 2 + 1#64
   let hpn := if merge then E.w 0 + 2#64 else E.w 0 + 1#64
   (merge = false → (E.w 2).toNat < (E.w 5).toNat) ∧
-  cellWord H ta 0 = on ∧ dig6 (fun k => cellWord H ta (1 + k)) = out ∧
-  (on = 1#64 → dig6 (fun k => heapStream H 0#64 (rootPos + k)) = out ∧ spn = E.w 5) ∧
+  cellWord H ta 0 = on ∧ digW dw (fun k => cellWord H ta (1 + k)) = out ∧
+  (on = 1#64 → digW dw (fun k => heapStream H 0#64 (rootPos + k)) = out ∧ spn = E.w 5) ∧
   (on ≠ 1#64 → Called E (BitVec.ofNat 64 rid) hpn (E.w 1 + 1#64) [spn, E.w 3, E.w 4, E.w 5, curLvl, curHalf])
 
 theorem maskOf_and (a b : Bool) : maskOf a &&& maskOf b = maskOf (a && b) := by cases a <;> cases b <;> rfl
@@ -542,8 +554,8 @@ theorem sub_maskOf (x : BitVec 64) (b : Bool) : x - maskOf b = if b then x + 1#6
 theorem getD_d {l : List Nat} {m : Nat} (d : Nat) (h : m < l.length) : l.getD m d = l.getD m 0 := by
   simp [List.getD_eq_getElem?_getD, h]
 
-theorem dropTake_getD (a : List Nat) (k d : Nat) (hk : k < 6) (ha : 7 ≤ a.length) :
-    ((a.drop 1).take 6).getD k d = a.getD (1 + k) 0 := by
+theorem dropTake_getD (a : List Nat) (n k d : Nat) (hk : k < n) (ha : n + 1 ≤ a.length) :
+    ((a.drop 1).take n).getD k d = a.getD (1 + k) 0 := by
   simp [List.getD_eq_getElem?_getD, hk, List.getElem?_eq_getElem (show k + 1 < a.length by omega), Nat.add_comm]
 
 theorem take_getD (s : List Nat) (n k d : Nat) (hk : k < n) (hs : n ≤ s.length) : (s.take n).getD k d = s.getD k 0 := by
@@ -566,9 +578,15 @@ theorem getD_mem_of {l L : List Nat} {i d : Nat} (hd : d ∈ L) (hl : ∀ x ∈ 
 (value ids `0 .. 7`): `ClimbLane`. Each step's fact is deferred (`tri_thenK`) and all are taken
 into the context at the end. -/
 theorem tri_climbProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F)
-    (rid tree : Nat) (st : QpStage) :
-    Tri E (fun n _ => Ids (List.range 8) n) (climbProg rid tree st {}) (fun _ _ _ => ClimbLane E rid tree st.rootPos) := by
+    (rid tree : Nat) (st : QpStage) (hdw : 4 ≤ st.dw ∧ st.dw ≤ 6) :
+    Tri E (fun n _ => Ids (List.range 8) n) (climbProg rid tree st {})
+      (fun _ _ _ => ClimbLane E rid tree st.rootPos st.dw) := by
+  have hqc : st.dw + 1 ≤ 2 * qCells st.dw := by unfold qCells; omega
+  have hdc : st.dw ≤ 2 * dCells st.dw := by unfold dCells; omega
+  generalize hQ : qCells st.dw = QC at hqc
+  generalize hD : dCells st.dw = DC at hdc
   unfold climbProg
+  rw [hQ, hD]
   simp only [ite_true]
   refine tri_thenK E (tri_constI E _ 1#64) fun one => ?_
   refine tri_thenK E (tri_constI E _ _) fun selfId => ?_
@@ -584,11 +602,11 @@ theorem tri_climbProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
   refine TransparentOpeningField.tri_pure_bind E ?_
   refine tri_thenK E (tri_shiftI E _ 0 _ (by simp)) fun h4 => ?_
   refine tri_thenK E (tri_addI E _ (2 + 1) h4 (by simp) (by simp)) fun ha => ?_
-  refine tri_thenK E (tri_readCellsI E _ one ha 4 (by simp) (by simp)) fun a => ?_
+  refine tri_thenK E (tri_readCellsI E _ one ha QC (by simp) (by simp)) fun a => ?_
   refine tri_thenK E (tri_addKI E _ 0 1#64 (by simp)) fun hp1 => ?_
   refine tri_thenK E (tri_ltuI E _ hp1 1 (by simp) (by simp)) fun hasB => ?_
   refine tri_thenK E (tri_addKI E _ ha 4#64 (by simp)) fun hb => ?_
-  refine tri_thenK E (tri_readCellsI E _ hasB hb 4 (by simp) (by simp)) fun b => ?_
+  refine tri_thenK E (tri_readCellsI E _ hasB hb QC (by simp) (by simp)) fun b => ?_
   refine tri_thenK E (tri_xorI E _ (a.getD 0 z)  one
     (getD_mem_of (by simp) fun x hx => by simp only [List.mem_cons, List.mem_append, hx, true_or, or_true]) (by simp))
     fun n1 => ?_
@@ -601,11 +619,11 @@ theorem tri_climbProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
   refine tri_thenK E (tri_notI E _ sOk (by simp)) fun nsOk => ?_
   refine tri_thenK E (tri_andI E _ single nsOk (by simp) (by simp)) fun badS1 => ?_
   refine tri_thenK E (tri_idx3I E _ (2 + 2) (2 + 0) (by simp) (by simp)) fun sa => ?_
-  refine tri_thenK E (tri_readCellsI E _ single sa 3 (by simp) (by simp)) fun s => ?_
+  refine tri_thenK E (tri_readCellsI E _ single sa DC (by simp) (by simp)) fun s => ?_
   refine tri_thenK E (tri_bit0I E _ (a.getD 0 z)
     (getD_mem_of (by simp) fun x hx => by simp only [List.mem_cons, List.mem_append, hx, true_or, or_true])) fun odd => ?_
-  refine tri_thenK E (tri_selI E odd merge (fun i => (s.take 6).getD i z) (fun i => ((a.drop 1).take 6).getD i z)
-    (fun i => ((a.drop 1).take 6).getD i z) (List.range 6) _ (by simp) (by simp) fun i _ =>
+  refine tri_thenK E (tri_selI E odd merge (fun i => (s.take st.dw).getD i z) (fun i => ((a.drop 1).take st.dw).getD i z)
+    (fun i => ((a.drop 1).take st.dw).getD i z) (List.range st.dw) _ (by simp) (by simp) fun i _ =>
       ⟨getD_mem_of (by simp) fun x hx => by
           simp only [List.mem_cons, List.mem_append, List.mem_of_mem_take hx, true_or, or_true],
         getD_mem_of (by simp) fun x hx => by
@@ -613,8 +631,8 @@ theorem tri_climbProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
         getD_mem_of (by simp) fun x hx => by
           simp only [List.mem_cons, List.mem_append, List.mem_of_mem_drop (List.mem_of_mem_take hx), true_or, or_true]⟩)
     fun l => ?_
-  refine tri_thenK E (tri_selI E odd merge (fun i => ((a.drop 1).take 6).getD i z) (fun i => (s.take 6).getD i z)
-    (fun i => ((b.drop 1).take 6).getD i z) (List.range 6) _ (by simp) (by simp) fun i _ =>
+  refine tri_thenK E (tri_selI E odd merge (fun i => ((a.drop 1).take st.dw).getD i z) (fun i => (s.take st.dw).getD i z)
+    (fun i => ((b.drop 1).take st.dw).getD i z) (List.range st.dw) _ (by simp) (by simp) fun i _ =>
       ⟨getD_mem_of (by simp) fun x hx => by
           simp only [List.mem_cons, List.mem_append, List.mem_of_mem_drop (List.mem_of_mem_take hx), true_or, or_true],
         getD_mem_of (by simp) fun x hx => by
@@ -630,13 +648,13 @@ theorem tri_climbProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
   refine tri_thenK E (tri_muxI E _ upLvl lvl1 (2 + 4) (by simp) (by simp) (by simp)) fun curLvl => ?_
   refine tri_thenK E (tri_muxI E _ upLvl half2 (2 + 5) (by simp) (by simp) (by simp)) fun curHalf => ?_
   refine tri_thenK E (tri_subI E _ on curHalf (by simp) (by simp)) fun idx => ?_
-  refine tri_thenK E (tri_nodeHashI E _ treeC curLvl idx l r (by simp) (by simp) (by simp)
+  refine tri_thenK E (tri_nodeHashI E st.dw hdw _ treeC curLvl idx l r (by simp) (by simp) (by simp)
     (fun x hx => by simp only [List.mem_cons, List.mem_append, true_or, or_true, hx])
     (fun x hx => by simp only [List.mem_cons, List.mem_append, true_or, or_true, hx])) fun out => ?_
   refine tri_thenK E (tri_shiftI E _ 1 _ (by simp)) fun t4 => ?_
   refine tri_thenK E (tri_addI E _ (2 + 1) t4 (by simp) (by simp)) fun ta => ?_
-  refine tri_thenK E (tri_readCellsI E _ one ta 4 (by simp) (by simp)) fun t => ?_
-  refine tri_thenK E (tri_neqI E _ (t.take 7) (on :: out) fun x hx => by
+  refine tri_thenK E (tri_readCellsI E _ one ta QC (by simp) (by simp)) fun t => ?_
+  refine tri_thenK E (tri_neqI E _ (t.take (st.dw + 1)) (on :: out) fun x hx => by
       rcases List.mem_append.mp hx with hx | hx
       · simp only [List.mem_cons, List.mem_append, true_or, List.mem_of_mem_take hx]
       · rcases List.mem_cons.mp hx with rfl | hx
@@ -647,7 +665,7 @@ theorem tri_climbProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
   refine tri_thenK E (tri_subI E _ hp1 merge (by simp) (by simp)) fun hpn => ?_
   refine tri_thenK E (tri_subI E _ (2 + 0) single (by simp) (by simp)) fun spn => ?_
   refine tri_thenK E (tri_addKI E _ 1 1#64 (by simp)) fun tp1 => ?_
-  refine tri_thenK E (tri_arenaWordsI E _ fin st.rootPos 6 (by simp)) fun root => ?_
+  refine tri_thenK E (tri_arenaWordsI E _ fin st.rootPos st.dw (by simp)) fun root => ?_
   refine tri_thenK E (tri_neqI E _ root out fun x hx => by
       rcases List.mem_append.mp hx with hx | hx
       · simp only [List.mem_cons, List.mem_append, true_or, hx]
@@ -675,13 +693,13 @@ theorem tri_climbProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
     show (2 : Nat) + 3 = 5 from rfl, show (2 : Nat) + 4 = 6 from rfl, show (2 : Nat) + 5 = 7 from rfl] at *
   have hb1 : (E.w one).getLsbD 0 = true := by rw [h_one]; rfl
   have vha : E.w ha = E.w 3 + E.w 0 <<< 2 := by rw [h_ha, h_h4]; rfl
-  have hA : ∀ m < 8, E.w (a.getD m z) = cellWord E.heap (E.w 3 + E.w 0 <<< 2) m := fun m hm => by
+  have hA : ∀ m < 2 * QC, E.w (a.getD m z) = cellWord E.heap (E.w 3 + E.w 0 <<< 2) m := fun m hm => by
     rw [getD_d z (by omega), h_a hb1 m (by omega), vha]
   have hn : E.w (a.getD 0 z) = cellWord E.heap (E.w 3 + E.w 0 <<< 2) 0 := hA 0 (by omega)
   generalize hN : cellWord E.heap (E.w 3 + E.w 0 <<< 2) 0 = N at hn
   have hhasB : E.w hasB = maskOf (decide ((E.w 0 + 1#64).toNat < (E.w 1).toNat)) := by rw [h_hasB, h_hp1]
   generalize hHB : decide ((E.w 0 + 1#64).toNat < (E.w 1).toNat) = HB at hhasB
-  have hB : HB = true → ∀ m < 8, E.w (b.getD m z) = cellWord E.heap (E.w 3 + E.w 0 <<< 2 + 4#64) m :=
+  have hB : HB = true → ∀ m < 2 * QC, E.w (b.getD m z) = cellWord E.heap (E.w 3 + E.w 0 <<< 2 + 4#64) m :=
     fun h m hm => by
       rw [getD_d z (by omega), h_b (by rw [hhasB, h]; rfl) m (by omega), h_hb, vha]
   let MB := HB && decide (cellWord E.heap (E.w 3 + E.w 0 <<< 2 + 4#64) 0 = N ^^^ 1#64)
@@ -700,16 +718,16 @@ theorem tri_climbProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
     simpa using bS1
   have hmb : (E.w merge).getLsbD 0 = MB := by rw [hmerge, PanZk.Zkvm.TransparentReplay.maskOf_bit]
   have hodd : (E.w odd).getLsbD 0 = N.getLsbD 0 := by rw [h_odd, hn, PanZk.Zkvm.TransparentReplay.maskOf_bit]
-  have hS : MB = false → ∀ k < 6, E.w ((s.take 6).getD k z) = cellWord E.heap (E.w 4 + ((E.w 2 <<< 1) + E.w 2)) k :=
+  have hS : MB = false → ∀ k < st.dw, E.w ((s.take st.dw).getD k z) = cellWord E.heap (E.w 4 + ((E.w 2 <<< 1) + E.w 2)) k :=
     fun h k hk => by
-      rw [take_getD s 6 k z hk (by omega), h_s (by rw [hsingle, h]; rfl) k (by omega), h_sa]
-  have hAD : ∀ k < 6, E.w (((a.drop 1).take 6).getD k z) = cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k) :=
-    fun k hk => by rw [dropTake_getD a k z hk (by omega), ← getD_d z (by omega), hA (1 + k) (by omega)]
-  have hBD : MB = true → ∀ k < 6, E.w (((b.drop 1).take 6).getD k z) =
+      rw [take_getD s st.dw k z hk (by omega), h_s (by rw [hsingle, h]; rfl) k (by omega), h_sa]
+  have hAD : ∀ k < st.dw, E.w (((a.drop 1).take st.dw).getD k z) = cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k) :=
+    fun k hk => by rw [dropTake_getD a st.dw k z hk (by omega), ← getD_d z (by omega), hA (1 + k) (by omega)]
+  have hBD : MB = true → ∀ k < st.dw, E.w (((b.drop 1).take st.dw).getD k z) =
       cellWord E.heap (E.w 3 + E.w 0 <<< 2 + 4#64) (1 + k) := fun h k hk => by
     have hHB : HB = true := by simp only [MB, Bool.and_eq_true] at h; exact h.1
-    rw [dropTake_getD b k z hk (by omega), ← getD_d z (by omega), hB hHB (1 + k) (by omega)]
-  have hL : ∀ k < 6, E.w (l.getD k 0) = if MB then cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)
+    rw [dropTake_getD b st.dw k z hk (by omega), ← getD_d z (by omega), hB hHB (1 + k) (by omega)]
+  have hL : ∀ k < st.dw, E.w (l.getD k 0) = if MB then cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)
       else if N.getLsbD 0 then cellWord E.heap (E.w 4 + ((E.w 2 <<< 1) + E.w 2)) k
       else cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k) := fun k hk => by
     have := h_l k (by simp; omega)
@@ -719,7 +737,7 @@ theorem tri_climbProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
     · simp only [Bool.false_eq_true, ite_false]
       rw [hS hM k hk, hAD k hk]
     · simp only [ite_true]; rw [hAD k hk]
-  have hR : ∀ k < 6, E.w (r.getD k 0) = if MB then cellWord E.heap (E.w 3 + E.w 0 <<< 2 + 4#64) (1 + k)
+  have hR : ∀ k < st.dw, E.w (r.getD k 0) = if MB then cellWord E.heap (E.w 3 + E.w 0 <<< 2 + 4#64) (1 + k)
       else if N.getLsbD 0 then cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)
       else cellWord E.heap (E.w 4 + ((E.w 2 <<< 1) + E.w 2)) k := fun k hk => by
     have := h_r k (by simp; omega)
@@ -735,17 +753,17 @@ theorem tri_climbProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
   have hch : E.w curHalf = if decide ((N >>> 1).toNat < (E.w 7).toNat) then E.w 7 >>> 1 else E.w 7 := by
     rw [h_curHalf, h_up, hon, PanZk.Zkvm.TransparentReplay.maskOf_bit, h_half2]; rfl
   have hout := h_out (by simpa using h_ll) (by simpa using h_rl) hE
-  rw [h_tree, hcl, h_idx, hon, hch, dig6_congr _ _ hL, dig6_congr _ _ hR] at hout
-  have hT : ∀ m < 8, E.w (t.getD m 0) = cellWord E.heap (E.w 3 + E.w 1 <<< 2) m := fun m hm => by
+  rw [h_tree, hcl, h_idx, hon, hch, digW_congr _ _ _ hL, digW_congr _ _ _ hR] at hout
+  have hT : ∀ m < 2 * QC, E.w (t.getD m 0) = cellWord E.heap (E.w 3 + E.w 1 <<< 2) m := fun m hm => by
     rw [h_t hb1 m (by omega), h_ta, h_t4]; rfl
   have hz := h_badT bT
   have hT0 : cellWord E.heap (E.w 3 + E.w 1 <<< 2) 0 = N >>> 1 := by
-    have := hz _ (zip_getD_mem (t.take 7) (on :: out) 0 (by simp; omega) (by simp))
-    rw [take_getD t 7 0 0 (by omega) (by omega), List.getD_cons_zero, hT 0 (by omega), hon] at this
+    have := hz _ (zip_getD_mem (t.take (st.dw + 1)) (on :: out) 0 (by simp; omega) (by simp))
+    rw [take_getD t (st.dw + 1) 0 0 (by omega) (by omega), List.getD_cons_zero, hT 0 (by omega), hon] at this
     exact this
-  have hT1 : ∀ k < 6, cellWord E.heap (E.w 3 + E.w 1 <<< 2) (1 + k) = E.w (out.getD k 0) := fun k hk => by
-    have := hz _ (zip_getD_mem (t.take 7) (on :: out) (k + 1) (by simp; omega) (by simp; omega))
-    rw [take_getD t 7 (k + 1) 0 (by omega) (by omega), List.getD_cons_succ, hT (k + 1) (by omega)] at this
+  have hT1 : ∀ k < st.dw, cellWord E.heap (E.w 3 + E.w 1 <<< 2) (1 + k) = E.w (out.getD k 0) := fun k hk => by
+    have := hz _ (zip_getD_mem (t.take (st.dw + 1)) (on :: out) (k + 1) (by simp; omega) (by simp; omega))
+    rw [take_getD t (st.dw + 1) (k + 1) 0 (by omega) (by omega), List.getD_cons_succ, hT (k + 1) (by omega)] at this
     rw [Nat.add_comm]; exact this
   have hfin : E.w fin = maskOf (decide (N >>> 1 = 1#64)) := by rw [h_fin, hon, h_one]
   have hspn : E.w spn = if MB then E.w 2 else E.w 2 + 1#64 := by
@@ -759,7 +777,7 @@ theorem tri_climbProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
   unfold ClimbLane
   simp only [hN, hHB]
   simp only [MB] at hMB hout hspn hhpn
-  refine ⟨hMB, hT0, by rw [dig6_congr _ _ hT1]; exact hout, fun h1 => ?_, fun h1 => ?_⟩
+  refine ⟨hMB, hT0, by rw [digW_congr _ _ _ hT1]; exact hout, fun h1 => ?_, fun h1 => ?_⟩
   · have hfb : (E.w fin).getLsbD 0 = true := by
       rw [hfin, h1, PanZk.Zkvm.TransparentReplay.maskOf_bit]; rfl
     rw [h_badF, BitVec.getLsbD_and, hfb, Bool.and_true, h_badF0, BitVec.getLsbD_or, Bool.or_eq_false_iff] at bF
@@ -767,7 +785,7 @@ theorem tri_climbProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
     have hroot := h_root hfb
     refine ⟨?_, ?_⟩
     · rw [← hout]
-      apply dig6_congr
+      apply digW_congr
       intro k hk
       rw [← hroot k hk]
       exact hzR _ (zip_getD_mem root out k (by omega) (by omega))
