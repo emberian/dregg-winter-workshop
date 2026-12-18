@@ -23,9 +23,8 @@
 //!
 //! Not yet wired here, though the Lean states them: `R_enc`, `k` and `A_enc` are the circuits'
 //! linked range, left unpinned (the parity link to the binary hash proof is
-//! `Dsig.Sidecar.Ed25519SlotLink`; this module does not open it yet). `dense` ([`Sidecar::new_dense`],
-//! committing only the real copies) is the measured prototype path: the placement statements it
-//! needs in `Dsig.Sidecar.Succinct` are not written, so it is not the system's path.
+//! `Dsig.Sidecar.Ed25519SlotLink`; this module does not open it yet). Each proof commits only its real
+//! copies (`Dsig.Sidecar.Succinct.regions`, `input_claim`).
 
 use dsig_field::Transcript;
 use dsig_field::rng::XofRng;
@@ -740,13 +739,8 @@ impl Batch {
         keys: usize,
         profile: CircleP256Profile,
         rate: BatchRate,
-        dense: bool,
     ) -> Result<Self, SidecarError> {
-        // `dense`: both proofs commit only their real copies ([`Sidecar::new_dense`]).
-        let make = |q: &[u8], n: usize| match dense {
-            true => Sidecar::new_dense::<S>(q, n, profile, rate),
-            false => Sidecar::new::<S>(q, n, profile, rate),
-        };
+        let make = |q: &[u8], n: usize| Sidecar::new::<S>(q, n, profile, rate);
         let sig = make(sig_qcir, signatures.div_ceil(layout.g))?.with_chain(layout.chain([F::ZERO, F::ONE]))?;
         let key = make(key_qcir, keys.div_ceil(2))?;
         if sig.circuit.in_size != layout.in_size() || key.circuit.in_size != kb(0) + 688 {

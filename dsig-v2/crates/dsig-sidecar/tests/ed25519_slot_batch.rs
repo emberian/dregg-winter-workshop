@@ -3,12 +3,11 @@
 //! `sidecar-emit ed25519-batch` writes (`circuits/ed25519_{sig128,sig80,key}.{qcir,qrun}`).
 //!
 //! * `ed25519_slot_batch_proves_and_verifies`: the first signatures of slot 482,658,242 prove and
-//!   verify at Everyday80, committing every block and (`dense`, the measured prototype path)
-//!   only the real copies; a different tie value, `P` or signature `S` does not verify.
+//!   verify at Everyday80, each proof committing only its real copies; a different tie value, `P`
+//!   or signature `S` does not verify.
 //! * `measure_ed25519_slot_batch` (ignored): every signature of `ED25519_SLOT` (default
 //!   482,658,242; `ED25519_N` takes the first `n`), at `ED25519_PROFILE` (`everyday80`, `lam = 80`, or
-//!   `standard128`, `lam = 128`), `ED25519_DENSE=1` (both proofs commit only their real copies,
-//!   `Sidecar::new_dense`, the prototype path) and `SIDECAR_RATE` (default 4): witness time, each proof's commit
+//!   `standard128`, `lam = 128`) and `SIDECAR_RATE` (default 4): witness time, each proof's commit
 //!   and finish, cold and warm, verify, proof bytes, peak RSS.
 
 use dsig_field::rng::XofRng;
@@ -120,17 +119,15 @@ fn prepare(slot: u64, n: Option<usize>, layout: CopyLayout, a: &Artifacts, curve
 
 #[test]
 fn ed25519_slot_batch_proves_and_verifies() {
-    for dense in [false, true] {
-        proves_and_verifies("sig80", CopyLayout::pair(80), dense);
-    }
+    proves_and_verifies("sig80", CopyLayout::pair(80));
 }
 
-fn proves_and_verifies(name: &str, layout: CopyLayout, dense: bool) {
+fn proves_and_verifies(name: &str, layout: CopyLayout) {
     let curve = Curve::new();
     let a = artifacts(name);
     let (public, w, _) = prepare(482_658_242, Some(7), layout, &a, &curve);
     let rate = BatchRate::from_inverse(4).unwrap();
-    let mut b = Batch::new::<Fp25519>(&a.sig_bytes, &a.key_bytes, layout, public.items.len(), public.keys.len(), CircleP256Profile::Everyday80, rate, dense).unwrap();
+    let mut b = Batch::new::<Fp25519>(&a.sig_bytes, &a.key_bytes, layout, public.items.len(), public.keys.len(), CircleP256Profile::Everyday80, rate).unwrap();
     let mut rng = XofRng::from_seed([0x42; 32]);
     let (proof, _) = b.prove::<Fp25519>(&public, &w, &mut rng).unwrap();
     b.verify(&curve, &public, &proof).unwrap();
@@ -153,8 +150,7 @@ fn measure<S: Scalar<Base = Fp25519>>(slot: u64, n: Option<usize>, lam: usize, p
     let (ns, nk) = (public.items.len(), public.keys.len());
     let rate = BatchRate::from_inverse(inv).expect("SIDECAR_RATE is 4, 8 or 16");
     let t = Instant::now();
-    let dense = std::env::var("ED25519_DENSE").as_deref() == Ok("1");
-    let mut b = Batch::new::<S>(&a.sig_bytes, &a.key_bytes, layout, ns, nk, profile, rate, dense).unwrap();
+    let mut b = Batch::new::<S>(&a.sig_bytes, &a.key_bytes, layout, ns, nk, profile, rate).unwrap();
     let setup = t.elapsed().as_secs_f64() * 1e3;
     let run = |b: &mut Batch| {
         let mut rng = XofRng::from_seed([0x42; 32]);
@@ -170,7 +166,7 @@ fn measure<S: Scalar<Base = Fp25519>>(slot: u64, n: Option<usize>, lam: usize, p
     let sig_bytes = proof.sig.byte_len(&b.sig);
     let key_bytes = proof.key.byte_len(b.key_sidecar());
     let bytes = proof.byte_len(&b);
-    let label = format!("ed25519 slot {slot} two-proof batch (prototype, unproved) copy {name}{} {} rate 1/{inv}", if dense { " dense" } else { "" }, profile.name());
+    let label = format!("ed25519 slot {slot} two-proof batch copy {name} {} rate 1/{inv}", profile.name());
     println!("{label}: {ns} signatures, {nk} keys; sig proof {} copies log_deg {}, key proof {} copies log_deg {}", b.sig.n, b.sig.params.log_deg, b.key_sidecar().n, b.key_sidecar().params.log_deg);
     println!("{label}: witness {wit_ms:.1} ms | setup {setup:.1} ms");
     println!(

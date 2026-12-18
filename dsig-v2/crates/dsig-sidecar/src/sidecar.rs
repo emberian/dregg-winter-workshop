@@ -5,30 +5,32 @@
 //! **The GKR's input layer** is the Lean `stack` of the copies' inputs: copy `c`'s slot `s` is
 //! virtual index `s + 2^B c`, `B = clog2(inSize)`, for `c < 2^k`, `k = clog2(n)`. The template is
 //! one copy's ([`crate::template::Template::stacked`]), so the verifier evaluates one copy's wiring
-//! times a copy factor.
+//! times a copy factor. The blocks `c ≥ n` hold the constant padding block (slot 0 one, the chain's
+//! slots its end values, everything else zero; Lean `Succinct.padBlock`).
 //!
-//! **The committed vector `V_D`** (`2^log_deg` base-field slots, [`InputLayout`]): `[0, pad_slots)`
-//! uniform pads (they hide the opened fibers, [`CircleBaseFoldParams::pad_slots`]), then the GKR
-//! masks, then, at the top, one aligned region per binary digit `2^e` of `inSize`: the slots
-//! `lo .. lo + 2^e` of every copy, copy `c`'s at `base + (s - lo) + 2^e c`. A claim on the virtual
-//! input at a point is then one product term per region (`Dsig.Sidecar.Succinct.
-//! chunk_weight_placed`, `chunk_weight_outside`), so the input never has to be a power of two per
-//! copy in the commitment.
+//! **The committed vector `V_D`** (`2^log_deg` base-field slots, [`InputLayout`]) holds only the
+//! `n` copies, `inSize · n` slots: `[0, pad_slots)` uniform pads (they hide the opened fibers,
+//! [`CircleBaseFoldParams::pad_slots`]), then the GKR masks, then, at the top, one aligned region
+//! per binary digit `2^e` of `inSize` times binary digit `2^m` of `n`: slots `lo .. lo + 2^e` of
+//! copies `c0 .. c0 + 2^m`, copy `c`'s at `base + (s - lo) + 2^e (c - c0)`, larger regions first
+//! (Lean `Succinct.regions`, `regions_ok`, `regions_cover`). A claim on the committed input is one
+//! term per region whose copy bits at and above `m` are one fixed factor
+//! (`Succinct.regionVal`, `dense_sum`). The input claim adds the padding blocks' part, which the
+//! verifier knows (`Succinct.input_claim`).
 //!
 //! **Pins**, in the same linear claim, under an `eq` over the copy bits at a point `rho` drawn after
-//! the GKR: slot 0 of every block is one (the `hones` hypothesis of `stack_holds`; the prover sets
-//! it in all `2^k` blocks), and in standalone mode every copy's `pubBits` equal the public bits the
-//! verifier supplies (blocks past `n` hold zeros there), packed 128 bits to a chunk and the chunks
-//! weighted by powers of `sigma`: the verifier's public-input work is a few multiplications per
-//! copy, not one addition per bit.
+//! the GKR: slot 0 of every copy is one (the `hones` hypothesis of `stack_holds`;
+//! `Succinct.pin_one`), and in standalone mode every copy's `pubBits` equal the public bits the
+//! verifier supplies, packed 128 bits to a chunk and the chunks weighted by powers of `sigma`: the
+//! verifier's public-input work is a few multiplications per copy, not one addition per bit.
 //!
 //! **Chained copies** ([`ChainPin`], Lean `Dsig.Sidecar.Succinct`, "Chained copies"): copy `c`
 //! takes a running value from copy `c - 1`. For each chained slot pair `(ins_j, outs_j)` the same
-//! claim carries `Σ_{c<N} σ^c V[c, ins_j] − σ Σ_{c<N} σ^c V[c, outs_j] = init_j − σ^N fin_j`
-//! over all `N = 2^k` blocks (`σ^c` is a product table over the copy bits, `prodAt_geoPairs`), which
-//! telescopes (`chain_telescope`) to copy 0's ins being `init`, each block's ins being the previous
-//! block's outs, and block `N − 1`'s outs being `fin`; the prover fills the padding blocks' ins and
-//! outs with `fin`, and a single-copy pin sets copy `n − 1`'s outs to `fin`.
+//! claim carries `Σ_{c<n} σ^c V[c, ins_j] − σ Σ_{c<n} σ^c V[c, outs_j] = init_j − σ^n fin_j`
+//! over the `n` committed copies (`σ^c` is a product table over the copy bits, `prodAt_geoPairs`;
+//! `Succinct.chain_claim_dense`), which telescopes (`chain_telescope`) to copy 0's ins being
+//! `init`, each copy's ins being the previous copy's outs, and copy `n − 1`'s outs being `fin`; a
+//! single-copy pin sets copy `n − 1`'s outs to `fin` (`Succinct.last_pin`).
 //!
 //! **A table** ([`TablePin`], Lean `Dsig.Sidecar.Bls.TableLinked`): copy `c`'s slots `slots_j`
 //! hold entry `(c, j)` of a table committed as its own small BaseFold vector, so a later proof over
@@ -80,9 +82,7 @@ impl From<BaseFoldError> for SidecarError {
 const PACK_BITS: usize = 128;
 
 /// The slots `lo .. lo + 2^log_size` of copies `c0 .. c0 + 2^log_group`, copy `c`'s slot `s` at
-/// `base + (s - lo) + 2^log_size (c - c0)`. Padded layouts have one group, every block's copies
-/// (`c0 = 0`, `log_group = log_copies`); dense layouts ([`InputLayout::dense`]) one group per binary
-/// digit of the copy count.
+/// `base + (s - lo) + 2^log_size (c - c0)` (Lean `Succinct.Region`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
     pub lo: usize,
@@ -101,74 +101,47 @@ pub struct InputLayout {
     /// `k`: bits of the copy index.
     pub log_copies: usize,
     pub in_size: usize,
-    /// One per binary digit of `in_size` (and, dense, per binary digit of the copy count),
-    /// largest first, stacked down from the top of `V_D`.
+    /// One per binary digit of `in_size` times binary digit of `copies`, largest first, stacked
+    /// down from the top of `V_D`.
     pub regions: Vec<Region>,
-    /// The copies committed: all `2^log_copies` blocks, or (dense) only the first `copies`, the
-    /// blocks past them being known to the verifier (slot 0 one, chain slots the end value,
-    /// everything else zero).
+    /// The copies committed, of `2^log_copies` blocks; the blocks past them are known to the
+    /// verifier (slot 0 one, chain slots the end value, everything else zero).
     pub copies: usize,
-    pub dense: bool,
 }
 
 impl InputLayout {
-    /// The layout in `2^log_len` slots, if the regions fit.
-    pub fn new(in_size: usize, log_block: usize, log_copies: usize, log_len: usize) -> Option<Self> {
-        if in_size == 0 || in_size > 1usize << log_block || (in_size << log_copies) > 1usize << log_len {
-            return None;
-        }
-        let mut regions = Vec::new();
-        let mut top = 1usize << log_len;
-        let mut lo = 0usize;
-        for e in (0..=log_block).rev() {
-            if in_size >> e & 1 == 1 {
-                top -= 1usize << (e + log_copies);
-                regions.push(Region { lo, log_size: e, base: top, c0: 0, log_group: log_copies });
-                lo += 1usize << e;
-            }
-        }
-        Some(Self { log_len, log_block, log_copies, in_size, regions, copies: 1usize << log_copies, dense: false })
-    }
-
-    /// The layout of only the first `copies` of `2^log_copies` blocks (prototype, unproved in
-    /// Lean: `Dsig.Sidecar.Succinct`'s stacking and chain statements are over all `2^k` blocks):
-    /// one region per binary digit `2^e` of `in_size` and `2^m` of `copies`, holding slots
-    /// `lo .. lo + 2^e` of copies `c0 .. c0 + 2^m` (`c0` the copies of the larger digits), each
-    /// aligned to its size, largest first from the top. `in_size · copies` committed slots.
-    pub fn dense(in_size: usize, log_block: usize, log_copies: usize, copies: usize, log_len: usize) -> Option<Self> {
+    /// The layout of `copies` of `2^log_copies` blocks in `2^log_len` slots, if they fit (Lean
+    /// `Succinct.regions inSize lb copies lc L`): one region per binary digit `2^e` of `in_size` and
+    /// `2^m` of `copies`, holding slots `lo .. lo + 2^e` of copies `c0 .. c0 + 2^m` (`lo`, `c0` the
+    /// sums of the larger digits), stably sorted larger first and stacked down from the top, so each
+    /// base is a multiple of its region's size. `in_size · copies` committed slots.
+    pub fn new(in_size: usize, log_block: usize, log_copies: usize, copies: usize, log_len: usize) -> Option<Self> {
         if in_size == 0 || in_size > 1usize << log_block || copies == 0 || copies > 1usize << log_copies
             || in_size * copies > 1usize << log_len
         {
             return None;
         }
-        let mut digits = Vec::new();
-        let mut lo = 0usize;
-        for e in (0..=log_block).rev() {
-            if in_size >> e & 1 == 1 {
-                digits.push((lo, e));
-                lo += 1usize << e;
+        let mut cells = Vec::new();
+        for e in (0..=log_block).rev().filter(|&e| in_size >> e & 1 == 1) {
+            for m in (0..=log_copies).rev().filter(|&m| copies >> m & 1 == 1) {
+                cells.push((in_size >> (e + 1) << (e + 1), e, Self::group_start(copies, m), m));
             }
         }
-        let mut groups = Vec::new();
-        let mut c0 = 0usize;
-        for m in (0..=log_copies).rev() {
-            if copies >> m & 1 == 1 {
-                groups.push((c0, m));
-                c0 += 1usize << m;
-            }
-        }
-        let mut blocks: Vec<(usize, usize, usize, usize)> =
-            digits.iter().flat_map(|&(lo, e)| groups.iter().map(move |&(c0, m)| (lo, e, c0, m))).collect();
-        blocks.sort_by_key(|&(lo, e, c0, m)| (core::cmp::Reverse(e + m), lo, c0));
+        cells.sort_by_key(|&(_, e, _, m)| core::cmp::Reverse(e + m));
         let mut top = 1usize << log_len;
-        let regions = blocks
+        let regions = cells
             .into_iter()
             .map(|(lo, e, c0, m)| {
                 top -= 1usize << (e + m);
                 Region { lo, log_size: e, base: top, c0, log_group: m }
             })
             .collect();
-        Some(Self { log_len, log_block, log_copies, in_size, regions, copies, dense: true })
+        Some(Self { log_len, log_block, log_copies, in_size, regions, copies })
+    }
+
+    /// The first copy of digit `2^m` of `copies`: the copies of the larger digits.
+    fn group_start(copies: usize, m: usize) -> usize {
+        copies >> (m + 1) << (m + 1)
     }
 
     /// The first slot of the regions: everything below is free for pads and masks.
@@ -192,33 +165,27 @@ impl InputLayout {
         r.base + (s - r.lo) + ((c - r.c0) << r.log_size)
     }
 
-    /// `Σ_{c < copies} Π_t pairs[t](bit t of c)`, `pairs` on the copy bits: the copy groups'
-    /// sums (one group's low bits sum to one when the pairs are an `eq` table's).
+    /// `Σ_{c < copies} eq(x, c)` for the pairs of an `eq` table: one group factor per binary digit
+    /// `2^m` of `copies` (a group's low bits sum to one; Lean `Succinct.groups_sum`).
     fn groups_sum<S: Scalar>(&self, copy_pairs: &[[S; 2]]) -> S {
-        let mut seen = Vec::new();
         let mut acc = S::ZERO;
-        for r in &self.regions {
-            if !seen.contains(&r.c0) {
-                seen.push(r.c0);
-                acc += Self::group_factor(r, copy_pairs);
-            }
+        for m in (0..=self.log_copies).filter(|&m| self.copies >> m & 1 == 1) {
+            acc += Self::group_factor(Self::group_start(self.copies, m), m, copy_pairs);
         }
         acc
     }
 
-    /// `Π_{t ≥ log_group} pairs[t](bit t of c0)`: the copy bits a region fixes.
-    fn group_factor<S: Scalar>(r: &Region, copy_pairs: &[[S; 2]]) -> S {
+    /// `Π_{t ≥ m} pairs[t](bit t of c0)`: the copy bits a group of `2^m` copies from `c0` fixes.
+    fn group_factor<S: Scalar>(c0: usize, m: usize, copy_pairs: &[[S; 2]]) -> S {
         let mut f = S::ONE;
-        for (t, pr) in copy_pairs.iter().enumerate().skip(r.log_group) {
-            f *= pr[(r.c0 >> t) & 1];
+        for (t, pr) in copy_pairs.iter().enumerate().skip(m) {
+            f *= pr[(c0 >> t) & 1];
         }
         f
     }
 
-    /// The pairs above a region's low `log_size` bits: `high` on the copy bits, then the region's
-    /// index on the bits above them.
-    /// (For a dense region, only the copy bits below its `log_group`; the bits it fixes are
-    /// [`Self::group_factor`].)
+    /// The pairs above a region's low `log_size` bits: the copy pairs below its `log_group` (the
+    /// bits above are [`Self::group_factor`]), then the region's index on the bits above them.
     fn region_high<S: Scalar>(&self, r: &Region, copy_pairs: &[[S; 2]]) -> Vec<[S; 2]> {
         let above = r.log_size + r.log_group;
         let mut high = copy_pairs[..r.log_group].to_vec();
@@ -226,17 +193,16 @@ impl InputLayout {
         high
     }
 
-    /// A term on region `r`: `sparse` on its low bits, `copy_pairs` on its copies; `None` when the
-    /// copies it holds weigh zero. A padded layout's regions hold every copy and are unscaled.
+    /// A term on region `r`: `sparse` on its low bits (offsets from `r.lo`), scaled by the group's
+    /// factor, `copy_pairs` below `log_group` on its copies (Lean `Succinct.pin_term`); `None` when
+    /// the copies it holds weigh zero.
     fn region_term<S: Scalar>(&self, r: &Region, mut sparse: Vec<(usize, S)>, copy_pairs: &[[S; 2]]) -> Option<Term<S>> {
-        if self.dense {
-            let f = Self::group_factor(r, copy_pairs);
-            if f.is_zero() {
-                return None;
-            }
-            for w in &mut sparse {
-                w.1 *= f;
-            }
+        let f = Self::group_factor(r.c0, r.log_group, copy_pairs);
+        if f.is_zero() {
+            return None;
+        }
+        for w in &mut sparse {
+            w.1 *= f;
         }
         Some(Term { low_bits: r.log_size, sparse, high: self.region_high(r, copy_pairs) })
     }
@@ -254,14 +220,15 @@ pub struct ChainPin<B: PrimeField> {
 }
 
 /// A table the copies hold: slot `slots[j]` of copy `c` is entry `(c, j)` of a table committed as its
-/// own BaseFold vector ([`TableLayout`]), for every one of the `2^k` blocks, padding included.
+/// own BaseFold vector ([`TableLayout`]) of `2^k` rows, the rows past the `n` copies zero.
 ///
 /// After the GKR the verifier draws `rho` over the copy bits and `gamma`; the prover sends
-/// `u = Σ_c eq(rho, c) Σ_j γ^j T[c, j]`, and `u` is claimed twice: of the committed input,
-/// `Σ_c eq(rho, c) Σ_j γ^j V[slot(c, slots_j)]`, batched into the input's opening under a fresh
-/// `lambda`; and of the table, in the table's own opening, batched under a fresh `mu` with
-/// `T~(zeta) = value`. Two tables that differ in an entry give different `u` except with
-/// probability `(k + 1) / |S|` over `rho, gamma`.
+/// `u = Σ_{c<2^k} eq(rho, c) Σ_j γ^j T[c, j]`, and `u` is claimed twice: of the committed input,
+/// `Σ_{c<n} eq(rho, c) Σ_j γ^j V[slot(c, slots_j)]` (one term per region of a table slot,
+/// `Succinct.pin_term`, `dense_sum`), batched into the input's opening under a fresh `lambda`; and
+/// of the table, in the table's own opening, batched under a fresh `mu` with `T~(zeta) = value`. A
+/// table whose rows `c < n` differ from the copies' slots, or whose rows past `n` are not zero,
+/// gives different `u` except with probability `(k + 1) / |S|` over `rho, gamma`.
 ///
 /// One proof commits the table ([`Sidecar::prove_committing_table`], an epoch's key batch), draws
 /// `zeta` after the table's root and fixes `value`; later proofs open it
@@ -376,31 +343,25 @@ impl<B: PrimeField, S: Scalar<Base = B>> InputMap<S> for SidecarInput<'_, B> {
         self.layout.log_len
     }
 
-    /// `V_in~(u)` as one product term per region (`chunk_weight_placed`): the region's low bits
-    /// under `eq(u_lo below e)`, the copy bits under `eq(u_hi)`, the region's index above, scaled by
-    /// `eq(u_lo above e, lo / 2^e)`.
-    /// Dense, the blocks past the committed copies are not in `V_D`: their part of
-    /// `scale V_in~(point)` (slot 0 one, the chain's slots its end values) is returned, for the
-    /// claim to leave out.
+    /// `V_in~(u)` as one product term per region (Lean `Succinct.input_term`): the region's low
+    /// bits under `eq(u_lo below e)`, the copy bits below its `log_group` under `eq(u_hi)`, the
+    /// region's index above, scaled by `eq(u_lo above e, lo / 2^e)` and the group's factor
+    /// `eq(u_hi above log_group, c0)`. The blocks past the committed copies are not in `V_D`: their
+    /// part of `scale V_in~(point)` (slot 0 one, the chain's slots its end values) is returned, for
+    /// the claim to leave out (`Succinct.input_claim`).
     fn add_eval(&self, point: &[S], scale: S, form: &mut LinearForm<S>) -> S {
         let l = self.layout;
         let b = l.log_block;
         let copy_pairs: Vec<[S; 2]> = eq_pairs(&point[b..]).collect();
         for r in &l.regions {
             let e = r.log_size;
-            let mut sc = scale * eq_at(&point[e..b], r.lo >> e);
-            if l.dense {
-                sc *= InputLayout::group_factor(r, &copy_pairs);
-            }
+            let sc = scale * eq_at(&point[e..b], r.lo >> e) * InputLayout::group_factor(r.c0, r.log_group, &copy_pairs);
             let mut pairs: Vec<[S; 2]> = eq_pairs(&point[..e]).collect();
             pairs.extend(l.region_high(r, &copy_pairs));
             form.add_product(sc, pairs);
         }
-        if !l.dense {
-            return S::ZERO;
-        }
-        // `Σ_{c ≥ copies} eq(u_copy, c) = 1 - Σ_{c < copies} eq(u_copy, c)`, times one padding
-        // block's input at `u_slot`.
+        // `Σ_{c ≥ copies} eq(u_copy, c) = 1 - Σ_{c < copies} eq(u_copy, c)` (`stack_eval_split`),
+        // times one padding block's input at `u_slot` (`padBlock_eval`).
         let pad = S::ONE - l.groups_sum(&copy_pairs);
         let mut block = eq_at(&point[..b], 0);
         if let Some((chain, fin)) = self.chain {
@@ -416,15 +377,15 @@ impl<B: PrimeField, S: Scalar<Base = B>> InputMap<S> for SidecarInput<'_, B> {
         let rho: Vec<S> = (0..l.log_copies).map(|_| S::sample_transcript(t)).collect();
         let copy_pairs: Vec<[S; 2]> = eq_pairs(&rho).collect();
 
-        // Slot 0 of every block is one: `Σ_c eq(rho, c) V[slot(c, 0)] = Σ_c eq(rho, c) = 1`
-        // (dense: over the committed copies, `Σ_{c < copies} eq(rho, c)`).
+        // Slot 0 of every copy is one: `Σ_{c < n} eq(rho, c) V[slot(c, 0)] = Σ_{c < n} eq(rho, c)`
+        // (`Succinct.pin_one`, `groups_sum`).
         let sc = batch.next_scale();
         for r0 in l.regions_of(0) {
             if let Some(term) = l.region_term(r0, vec![(0, sc)], &copy_pairs) {
                 batch.form.add_term(term);
             }
         }
-        batch.claim += if l.dense { sc * l.groups_sum(&copy_pairs) } else { sc };
+        batch.claim += sc * l.groups_sum(&copy_pairs);
 
         // The public bits, packed: chunk `i` of 128 consecutive public slots is pinned to the integer
         // its bits spell, `Σ_c eq(rho, c) Σ_i tau_i Σ_t 2^t V[slot(c, pub_(128 i + t))] =
@@ -485,32 +446,26 @@ impl<B: PrimeField, S: Scalar<Base = B>> InputMap<S> for SidecarInput<'_, B> {
             batch.claim += claim;
         }
 
-        // The chain: per slot pair `j`, `Σ_c σ^c V[slot(c, ins_j)] − σ Σ_c σ^c V[slot(c, outs_j)]
-        // = init_j − σ^N fin_j` over all `N = 2^k` blocks (`chain_claim`), each slot's term under
-        // `geoPairs σ k` on the copy bits (`prodAt_geoPairs`, `chain_weight_placed`), and
-        // `V[slot(n − 1, outs_j)] = fin_j` under the index pairs of `n − 1`. Dense, the sums run
-        // over the committed copies `c < n`, and the right side is `init_j − σ^n fin_j` (the
-        // padding blocks' `fin − σ fin` telescope away).
+        // The chain: per slot pair `j`, `Σ_{c<n} σ^c V[slot(c, ins_j)] − σ Σ_{c<n} σ^c V[slot(c, outs_j)]
+        // = init_j − σ^n fin_j` over the committed copies (`Succinct.chain_claim_dense`), each slot's
+        // term under `geoPairs σ k` on the copy bits (`prodAt_geoPairs`), and
+        // `V[slot(n − 1, outs_j)] = fin_j` under the index pairs of `n − 1` (`last_pin`).
         if let Some((chain, fin)) = self.chain {
             let sigma = S::sample_transcript(t);
             let mut geo = Vec::with_capacity(l.log_copies);
-            let mut sigma_n = sigma;
+            let mut sq = sigma;
             for _ in 0..l.log_copies {
-                geo.push([S::ONE, sigma_n]);
-                sigma_n *= sigma_n;
+                geo.push([S::ONE, sq]);
+                sq *= sq;
             }
-            if l.dense {
-                // `σ^n`, `n` the committed copies.
-                let (mut pw, mut sq) = (S::ONE, sigma);
-                let mut n = self.copies;
-                while n > 0 {
-                    if n & 1 == 1 {
-                        pw *= sq;
-                    }
-                    sq *= sq;
-                    n >>= 1;
+            let (mut sigma_n, mut sq) = (S::ONE, sigma);
+            let mut n = self.copies;
+            while n > 0 {
+                if n & 1 == 1 {
+                    sigma_n *= sq;
                 }
-                sigma_n = pw;
+                sq *= sq;
+                n >>= 1;
             }
             let last: Vec<[S; 2]> = index_pairs(self.copies - 1, l.log_copies).collect();
             for ((&si, &so), (&init, &end)) in chain.ins.iter().zip(&chain.outs).zip(chain.init.iter().zip(fin)) {
@@ -638,18 +593,6 @@ impl<B: PrimeField> Sidecar<B> {
         Self::build::<S>(qcr1, n, profile, false, Opening::Batch(rate.into()))
     }
 
-    /// [`Self::new`] committing only the `n` copies, not `2^clog2(n)` blocks
-    /// ([`InputLayout::dense`]; prototype, unproved in Lean): the blocks past `n` are known to the
-    /// verifier, who adds their part of the input claim. No table, no MAC link.
-    pub fn new_dense<S: Scalar<Base = B>>(
-        qcr1: &[u8],
-        n: usize,
-        profile: CircleP256Profile,
-        rate: impl Into<BatchRate>,
-    ) -> Result<Self, SidecarError> {
-        Self::build_layout::<S>(qcr1, n, profile, false, Opening::Batch(rate.into()), true)
-    }
-
     /// One copy of `circuit` over the circle domain with the one-round opening
     /// ([`Opening::OneRound`]): the layout of a single P-256 signature.
     pub fn one_round<S: Scalar<Base = B>>(qcr1: &[u8], profile: CircleP256Profile) -> Result<Self, SidecarError> {
@@ -665,18 +608,7 @@ impl<B: PrimeField> Sidecar<B> {
         linked: bool,
         opening: Opening,
     ) -> Result<Self, SidecarError> {
-        Self::build_layout::<S>(qcr1, n, profile, linked, opening, false)
-    }
-
-    fn build_layout<S: Scalar<Base = B>>(
-        qcr1: &[u8],
-        n: usize,
-        profile: CircleP256Profile,
-        linked: bool,
-        opening: Opening,
-        dense: bool,
-    ) -> Result<Self, SidecarError> {
-        if n == 0 || (dense && linked) {
+        if n == 0 {
             return Err(SidecarError::Layout);
         }
         let circuit = QCircuit::<B>::from_bytes(qcr1).map_err(|_| SidecarError::Layout)?;
@@ -691,11 +623,7 @@ impl<B: PrimeField> Sidecar<B> {
             Opening::OneRound => 12..=13,
         };
         for log_deg in sizes {
-            let layout = match dense {
-                true => InputLayout::dense(circuit.in_size, log_block, log_copies, n, log_deg),
-                false => InputLayout::new(circuit.in_size, log_block, log_copies, log_deg),
-            };
-            let Some(layout) = layout else { continue };
+            let Some(layout) = InputLayout::new(circuit.in_size, log_block, log_copies, n, log_deg) else { continue };
             let params = match opening {
                 Opening::Batch(rate) => CircleBaseFoldParams::batch_at(profile, log_deg, rate),
                 Opening::OneRound => CircleBaseFoldParams::for_profile(profile, log_deg),
@@ -771,7 +699,7 @@ impl<B: PrimeField> Sidecar<B> {
         if slots.is_empty() || slots.len() != pin.slots.len() || slots.iter().any(|&s| s == 0 || s >= self.circuit.in_size) {
             return Err(SidecarError::Layout);
         }
-        let (Some(rate), false, false) = (rate, self.linked.is_some(), self.layout.dense) else { return Err(SidecarError::Layout) };
+        let (Some(rate), false) = (rate, self.linked.is_some()) else { return Err(SidecarError::Layout) };
         let tl = TableLayout::new::<B>(pin.slots.len(), self.layout.log_copies, self.params.profile, rate)?;
         self.table = Some((pin, tl));
         Ok(self)
@@ -794,9 +722,6 @@ impl<B: PrimeField> Sidecar<B> {
         t.absorb(b"circuit", &self.digest);
         t.absorb(b"copies", &(self.n as u64).to_le_bytes());
         t.absorb(b"linked", &[self.linked.is_some() as u8]);
-        if self.layout.dense {
-            t.absorb(b"dense copies", &(self.layout.copies as u64).to_le_bytes());
-        }
         let mut packed = vec![0u8; pub_bits.len().div_ceil(8)];
         for (i, &b) in pub_bits.iter().enumerate() {
             packed[i / 8] |= (b as u8) << (i % 8);
@@ -835,8 +760,9 @@ impl<B: PrimeField> Sidecar<B> {
     /// The committed vector `V_D` (pads from `rng`, masks not yet written) and the GKR's input
     /// layer, for `copies` (each the copy's slots `1 .. inSize`) and the chain's end values `fin`
     /// (empty without a chain). With a chain, the copies must link (copy 0's ins are `init`, each
-    /// copy's ins the previous copy's outs, copy `n − 1`'s outs `fin`), and every padding block's
-    /// ins and outs hold `fin`, so the links continue through the padding (`chain_claim`).
+    /// copy's ins the previous copy's outs, copy `n − 1`'s outs `fin`). The GKR's input also holds
+    /// the blocks past `n`, each the padding block (slot 0 one, the chain's slots `fin`), which `V_D`
+    /// does not hold (`Succinct.input_claim`).
     pub fn input(&self, copies: &[Vec<B>], fin: &[B], rng: &mut XofRng) -> Result<(Vec<B>, Vec<B>), SidecarError> {
         let c = &self.circuit;
         if copies.len() != self.n || copies.iter().any(|v| v.len() + 1 != c.in_size) {
@@ -877,8 +803,7 @@ impl<B: PrimeField> Sidecar<B> {
                 }
             }
         }
-        // `V_D`: each region's slots of the blocks it holds (padded: every block; dense: the
-        // committed copies).
+        // `V_D`: each region's slots of the copies it holds.
         for r in &l.regions {
             let w = (1usize << r.log_size).min(c.in_size - r.lo);
             for blk in r.c0..r.c0 + (1usize << r.log_group) {
@@ -966,9 +891,11 @@ impl<B: PrimeField> Sidecar<B> {
         let l = &self.layout;
         let copy_pairs: Vec<[S; 2]> = eq_pairs(rho).collect();
         for (&s, &g) in pin.slots.iter().zip(gpow) {
-            // A table's batch is padded (`with_table` refuses a dense layout): one region per slot.
-            let r = l.regions_of(s).next().expect("slot below in_size");
-            lin.form.add_term(Term { low_bits: r.log_size, sparse: vec![(s - r.lo, lambda * g)], high: l.region_high(r, &copy_pairs) });
+            for r in l.regions_of(s) {
+                if let Some(term) = l.region_term(r, vec![(s - r.lo, lambda * g)], &copy_pairs) {
+                    lin.form.add_term(term);
+                }
+            }
         }
         lin.claim += lambda * u;
     }
@@ -1012,7 +939,9 @@ impl<B: PrimeField> Sidecar<B> {
                 for pad in &mut t_vec[..tl.params.pad_slots()] {
                     *pad = B::sample_rng(rng);
                 }
-                for c in 0..1usize << tl.log_copies {
+                // Rows past the committed copies are zero: the input's side of the claim sums over
+                // `c < n` only.
+                for c in 0..self.n {
                     for (j, &s) in pin.slots.iter().enumerate() {
                         t_vec[tl.slot(c, j)] = v_in[(c << self.layout.log_block) + s];
                     }
@@ -1198,39 +1127,61 @@ mod tests {
     use crate::fields::{Fp25519, Fp25519Ext2};
     use crate::qcir::tests::{flat_toy_bytes, toy_bytes};
 
-    /// Every virtual input index lands on its own committed slot above the pads and masks, and the
-    /// form of `V_in~(u)` on `V_D` is the extension of the virtual input at `u`.
+    /// Every committed copy's slot lands on its own committed slot above the pads and masks, each
+    /// region aligned to its size (`Succinct.regions_ok`), and the form of `V_in~(u)` on `V_D` plus
+    /// the part `add_eval` returns for the padding blocks is the extension of the whole input layer,
+    /// whose blocks past the copies are the padding block (`Succinct.input_claim`).
     #[test]
     fn input_layout_places_every_copy_slot_once_and_its_form_reads_the_virtual_input() {
         let (in_size, b, k, l) = (13usize, 4usize, 3usize, 8usize);
-        let layout = InputLayout::new(in_size, b, k, l).unwrap();
-        assert_eq!(layout.regions.iter().map(|r| r.log_size).collect::<Vec<_>>(), vec![3, 2, 0]);
-        let mut seen = vec![false; 1 << l];
-        for c in 0..1 << k {
-            for s in 0..in_size {
-                let j = layout.slot(c, s);
-                assert!(j >= layout.lowest() && !seen[j]);
-                seen[j] = true;
+        let fin = Fp25519::from_u64(77);
+        let chain = ChainPin { ins: vec![1], outs: vec![3], init: vec![Fp25519::from_u64(5)] };
+        for copies in [8usize, 5, 3, 1] {
+            let layout = InputLayout::new(in_size, b, k, copies, l).unwrap();
+            assert_eq!(layout.regions.len(), 3 * copies.count_ones() as usize);
+            for r in &layout.regions {
+                assert_eq!(r.base % (1 << (r.log_size + r.log_group)), 0);
             }
-        }
-        assert_eq!(layout.lowest(), (1 << l) - (in_size << k));
-        let mut rng = XofRng::from_seed([0x4d; 32]);
-        let v_d: Vec<Fp25519> = (0..1 << l).map(|_| <Fp25519 as PrimeField>::sample_rng(&mut rng)).collect();
-        let mut v_in = vec![Fp25519::ZERO; 1 << (b + k)];
-        for c in 0..1 << k {
-            for s in 0..in_size {
-                v_in[(c << b) + s] = v_d[layout.slot(c, s)];
+            let mut seen = vec![false; 1 << l];
+            for c in 0..copies {
+                for s in 0..in_size {
+                    let j = layout.slot(c, s);
+                    assert!(j >= layout.lowest() && !seen[j]);
+                    seen[j] = true;
+                }
             }
+            assert_eq!(layout.lowest(), (1 << l) - in_size * copies);
+            let mut rng = XofRng::from_seed([0x4d; 32]);
+            let v_d: Vec<Fp25519> = (0..1 << l).map(|_| <Fp25519 as PrimeField>::sample_rng(&mut rng)).collect();
+            let mut v_in = vec![Fp25519::ZERO; 1 << (b + k)];
+            for c in 0..1 << k {
+                if c < copies {
+                    for s in 0..in_size {
+                        v_in[(c << b) + s] = v_d[layout.slot(c, s)];
+                    }
+                } else {
+                    v_in[c << b] = Fp25519::ONE;
+                    v_in[(c << b) + 1] = fin;
+                    v_in[(c << b) + 3] = fin;
+                }
+            }
+            let u: Vec<Fp25519Ext2> = (0..b + k).map(|_| Fp25519Ext2::sample_rng(&mut rng)).collect();
+            let fins = [fin];
+            let map = SidecarInput::<Fp25519> {
+                layout: &layout,
+                copies,
+                pub_slots: &[],
+                pub_bits: None,
+                chain: Some((&chain, &fins)),
+            };
+            let mut form = LinearForm::new(l);
+            let known = map.add_eval(&u, Fp25519Ext2::ONE, &mut form);
+            let mut want = Fp25519Ext2::ZERO;
+            for (i, &v) in v_in.iter().enumerate() {
+                want += eq_at(&u, i).mul_base(v);
+            }
+            assert_eq!(form.eval_dense(&v_d) + known, want, "copies {copies}");
         }
-        let u: Vec<Fp25519Ext2> = (0..b + k).map(|_| Fp25519Ext2::sample_rng(&mut rng)).collect();
-        let map = SidecarInput::<Fp25519> { layout: &layout, copies: 1 << k, pub_slots: &[], pub_bits: None, chain: None };
-        let mut form = LinearForm::new(l);
-        map.add_eval(&u, Fp25519Ext2::ONE, &mut form);
-        let mut want = Fp25519Ext2::ZERO;
-        for (i, &v) in v_in.iter().enumerate() {
-            want += eq_at(&u, i).mul_base(v);
-        }
-        assert_eq!(form.eval_dense(&v_d), want);
     }
 
     /// The toy (depth 2) and the depth-1 toy, each with copies `x = 2, y = 3` (and `w = 6`).
