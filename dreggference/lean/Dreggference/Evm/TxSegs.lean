@@ -38,15 +38,27 @@ def stride : Nat := 2 ^ 34
 deriving instance Inhabited for Seg.Handoff
 deriving instance Inhabited for Seg.Stage
 
-/-- Whether the witness solved from the public words satisfies the key of `P` (`keyOf` of the
-path circuit), with the first failure. -/
-def solveKey (P : PathSpec) (pubV : List (BitVec 64)) : Bool × String :=
+/-- A template's circuit as a prover holds it: the path circuit of its spec (`lowerPathH`), the
+division hints its witness needs, and the key (`keyOfWith`: the circuit with its Keccak-f calls
+lifted), or why there is none. -/
+structure Lowered where
+  circ : SlabCircuit
+  hints : List SlabSolve.DivHint
+  key : Option (Dsig.Compiler.SlabCall.Circuit × (Nat → Nat))
+
+def lowerSpec (P : PathSpec) : Lowered :=
   let r := (lowerPathH P).run SlabSt.empty
   let cc := r.2.toCircuit
-  match keyOfWith cc with
+  { circ := cc, hints := r.1.2, key := keyOfWith cc }
+
+/-- Whether the witness solved from the public words satisfies the key (`keyOf` of the path
+circuit), with the first failure. -/
+def solveKey (L : Lowered) (pubV : List (BitVec 64)) : Bool × String :=
+  let cc := L.circ
+  match L.key with
   | none => (false, "keyOf: the Keccak-f lift refused")
   | some (kc, kmap) =>
-    match SlabSolve.solve cc r.1.2 (cc.pubIoWords.zip pubV) with
+    match SlabSolve.solve cc L.hints (cc.pubIoWords.zip pubV) with
     | .error e => (false, s!"solve: {e}")
     | .ok wit =>
       let wf := fun i => wit.getD i 0#64
@@ -55,6 +67,17 @@ def solveKey (P : PathSpec) (pubV : List (BitVec 64)) : Bool × String :=
         let wk := fun k => wf (kmap k)
         if SlabSolve.checkB kc.base pubV wk && callsOkB kc wk then (true, "")
         else (false, s!"the key: {SlabSolve.firstFailure kc.base pubV wk}")
+
+/-- The witnesses of a frame's instances (each a template's plan and its public words), solved and
+checked against the keys, each template lowered once. -/
+def solveAll (inst : Array (Nat × SegPlan × List (BitVec 64))) : Array (Bool × String) := Id.run do
+  let mut low : Std.HashMap Nat Lowered := {}
+  let mut out : Array (Bool × String) := #[]
+  for (start, p, pubV) in inst do
+    let L := (low[start]?).getD (lowerSpec p.spec)
+    low := low.insert start L
+    out := out.push (solveKey L pubV)
+  return out
 
 def isJumpOp : Option Jaune.Op → Bool
   | some (.jump .jump) | some (.jump .jumpi) => true
@@ -205,6 +228,15 @@ def readable (p : SegPlan) : Bool :=
     | none => n
   n > 0
 
+/-- A template of one code, planned once: `segPlan` at its start pc and whether its words fit the
+budget (`readable`). -/
+structure Tmpl where
+  plan : Option SegPlan
+  readable : Bool := false
+
+/-- The templates of one code, by start pc. -/
+abbrev Tmpls := Std.HashMap Nat Tmpl
+
 /-- What one frame gave. -/
 structure FrameSegs where
   frame : Nat
@@ -235,9 +267,25 @@ def handWordsB (w : Nat → U256) (next : Nat) : Handoff → Bool
   | .jumpi true => w 0 == next.toU256 && w 1 != 0
   | .jumpi false => w 1 == 0
 
+/-- `f ()` and the wall nanoseconds it took (`IO.lazyPure` keeps the work at this point). -/
+def timed {α : Type} (f : Unit → α) : IO (α × Nat) := do
+  let t0 ← IO.monoNanosNow
+  let a ← IO.lazyPure f
+  let t1 ← IO.monoNanosNow
+  return (a, t1 - t0)
+
+/-- Milliseconds of nanoseconds. -/
+def ms (ns : Nat) : Nat := ns / 1000000
+
 /-- One frame as a chain of instances, checked on its run. -/
-def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (verbose : Bool := false) : IO FrameSegs := do
+def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls) (verbose : Bool := false) :
+    IO (FrameSegs × Tmpls) := do
   let say := fun (m : String) => do if verbose then IO.eprintln s!"{← IO.monoMsNow} ms: {m}"
+  -- a stage or hand-off over a second is reported with its parts' times
+  let slow := fun (what : String) (parts : List (String × Nat)) => do
+    let tot := parts.foldl (fun a x => a + x.2) 0
+    if verbose || tot > 1000000000 then
+      IO.eprintln s!"frame {fr.frame} {what}: {ms tot} ms ({", ".intercalate (parts.map fun (k, v) => s!"{k} {ms v}")})"
   let code := fr.ctx.code
   let c := codeTable code
   let cfg := keyCfg feats code
@@ -259,27 +307,51 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (verbose : B
   -- the instances' public words, KeyHyp, witnesses
   let mut plans : Array (Option SegPlan) := #[]
   let mut unread := false
+  let mut tm := tm
+  let mut inst : Array (Nat × SegPlan × List (BitVec 64)) := #[]
+  let mut stageOf : Array Nat := #[]
   for k in [0:stages.size] do
     let s := stages[k]!
-    match segPlan feats code s.start with
+    let (T, tPlan) ← match tm[s.start]? with
+      | some T => pure (T, 0)
+      | none => timed fun _ =>
+        let plan := segPlan feats code s.start
+        let rd := plan.any readable
+        { plan, readable := rd : Tmpl }
+    tm := tm.insert s.start T
+    match T.plan with
     | none => plans := plans.push none; f := f.note "no template"
     | some p =>
       f := { f with planned := f.planned + 1 }
-      if !readable p then
+      if !T.readable then
         plans := plans.push none; unread := true
         f := f.note "expressions too large to read as trees (Tree.within)"
+        slow s!"stage {k} (pc {s.start}, unread)" [("plan", tPlan)]
         continue
       plans := plans.push (some p)
       if p.depth ≤ s.depth && s.depth + blockLen c.getOp s.start ≤ 1024 then f := { f with fits := f.fits + 1 }
       else f := f.note "stack too shallow or no room"
       let envI := env.comap (s.base + ·)
-      let pubV := (pubWords p.spec envI).flatMap limbs64
+      let (pubV, tPub) ← timed fun _ => (pubWords p.spec envI).flatMap limbs64
       stages := stages.set! k { s with pubIo := pubV }
-      say s!"stage {k}: public words"
-      if keyHypB p.spec pubV envI then f := { f with hyp := f.hyp + 1 } else f := f.note "KeyHyp"
-      if solve then
-        let (ok, why) := solveKey p.spec pubV
-        if ok then f := { f with sat := f.sat + 1 } else f := f.note s!"witness: {why.take 80}"
+      let (hyp, tHyp) ← timed fun _ => keyHypB p.spec pubV envI
+      if hyp then f := { f with hyp := f.hyp + 1 } else f := f.note "KeyHyp"
+      if solve then inst := inst.push (s.start, p, pubV); stageOf := stageOf.push k
+      -- the write bases the circuit checks (`PathSpec.bases`): multiples of 32 below 2^128
+      for c in p.mbases do
+        let v := (c.eval envI).toNat
+        if v % 32 != 0 || v ≥ 2 ^ 128 then
+          f := f.note s!"a write base is not a multiple of 32 below 2^128"
+          IO.eprintln s!"frame {fr.frame} stage {k} (pc {s.start}): write base {v} (mod 32: {v % 32})"
+      slow s!"stage {k} (pc {s.start})" [("plan", tPlan), ("public words", tPub), ("KeyHyp", tHyp)]
+  if solve then
+    let (res, tSolve) ← timed fun _ => solveAll inst
+    for ((ok, why), (k, (start, _, _))) in res.zip (stageOf.zip inst) do
+      if ok then f := { f with sat := f.sat + 1 }
+      else
+        f := f.note s!"witness: {(why.splitOn ":").headD why}"
+        IO.eprintln s!"frame {fr.frame} stage {k} (pc {start}): the witness does not satisfy: {why}"
+    slow "witnesses" [("lower, solve and check", tSolve)]
   say "instances checked"
   -- the hand-offs
   for k in [0:stages.size - 1] do
@@ -293,26 +365,31 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (verbose : B
       let rw := routeWord env s p st
       let codeOk := s.hand.codeOk c.getOp c.jumpOk st.state.pc s'.start
       let lenOk := st.state.stack.length + (s.depth - p.depth) == s.hand.drop + s'.depth
-      let handOk := handWordsB rw s'.start s.hand
-      let wordsOk := (List.range s'.depth).all fun j => env.obs (s'.base + j) == rw (s.hand.drop + j)
+      let (handOk, tHand) ← timed fun _ => handWordsB rw s'.start s.hand
+      let (wordsOk, tWords) ← timed fun _ =>
+        (List.range s'.depth).all fun j => env.obs (s'.base + j) == rw (s.hand.drop + j)
       if codeOk && lenOk && handOk && wordsOk then f := { f with linksOk := f.linksOk + 1 }
       else f := f.note s!"link: code {codeOk} depth {lenOk} jump words {handOk} handed-in words {wordsOk}"
       let envI := env.comap (s.base + ·)
       let sz := env.msize s'.base
-      say s!"hand-off {k}: links"
-      let cm := concMem envI sz st.state.mem
-      let memOk := sz == st.state.msize.eval envI &&
-        (List.range sz).all fun k => env.mem s'.base k == cm.getD k 0
+      let (memOk, tMem) ← timed fun _ =>
+        let cm := concMem envI sz st.state.mem
+        sz == st.state.msize.eval envI && (List.range sz).all fun k => env.mem s'.base k == cm.getD k 0
       if memOk then f := { f with memOk := f.memOk + 1 } else f := f.note "link: memory or size"
+      slow s!"hand-off {k}" [("jump words", tHand), ("handed-in words", tWords), ("memory", tMem)]
   say "hand-offs checked"
   -- the composed tree against Jaune's run
   if let some r0 := runs[0]? then
     f := { f with real := resKey (realFrom fr r0) }
     if unread then f := { f with composed := "not read: a stage too large" } else
-    match chainTree feats code stages.toList with
-    | some t => f := { f with composed := resKey (t.run env (strip r0.state)) }
+    let (ct, tTree) ← timed fun _ => chainTree feats code stages.toList
+    match ct with
+    | some t =>
+      let (res, tRun) ← timed fun _ => resKey (t.run env (strip r0.state))
+      f := { f with composed := res }
+      slow "composed tree" [("tree", tTree), ("run", tRun)]
     | none => f := { f with composed := "no composed tree" }
-  return f
+  return (f, tm)
 
 def run (dir : System.FilePath) (tx : Nat) (solve : Bool) (only : Option Nat := none) : IO UInt32 := do
   let r ← load dir
@@ -329,11 +406,21 @@ def run (dir : System.FilePath) (tx : Nat) (solve : Bool) (only : Option Nat := 
   let mut eq := 0
   let mut tot : Array Nat := #[0, 0, 0, 0, 0, 0, 0, 0]
   let mut why : Std.HashMap String Nat := {}
+  -- the templates planned so far, by the code's hash, then the code
+  let mut cache : Std.HashMap UInt64 (Array (ByteArray × Tmpls)) := {}
   for fr in frames do
     if !fr.ranCode then continue
     nCode := nCode + 1
     if only.any (fun x => x != fr.frame) then continue
-    let f ← frameSegs feats fr solve only.isSome
+    let code := fr.ctx.code
+    let h := hash code.data
+    let codes := cache.getD h #[]
+    let i? := codes.findIdx? (·.1.data == code.data)
+    let tm := (i?.bind (codes[·]?)).elim {} (·.2)
+    let (f, tm) ← frameSegs feats fr solve tm only.isSome
+    cache := cache.insert h (match i? with
+      | some i => codes.set! i (code, tm)
+      | none => codes.push (code, tm))
     let same := f.composed == f.real
     if same then eq := eq + 1
     tot := #[tot[0]! + f.blocks, tot[1]! + f.planned, tot[2]! + f.fits, tot[3]! + f.hyp, tot[4]! + f.sat,
