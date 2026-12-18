@@ -148,11 +148,11 @@ words are `pubIo` (`KeyHyp`):
 Who discharges the hypotheses: `hsat` is the proof's verification; `env.ctx.code = code` and the
 features that the frame runs the code the receiver keyed at the block's fork; `KeyHyp` what the
 receiver checks of the published words: the atoms are the handed-in words (links to the
-producing segments, read through the producer's route map: `entry_link_route`), the entry memory
+producing segments, read through the producer's route map: `link_drop`), the entry memory
 words (the read/write table), call data and context words and the words observing instructions
 returned, the call data records (the frame's call data), its `defs` by `Env.withDefs`
 (`defsHold_withDefs`); the room `p.depth + k + blockLen ≤ 1024` by the frame's stack depth at the
-block; the continuation by the next stage's statement (`Chain`). A frame state with
+block; the continuation by the next stage's statement (`SegChain.chain_cont`). A frame state with
 `p.depth + k` stack words is the segment entry in the environment built from it (`entry_match`). -/
 theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat}
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
