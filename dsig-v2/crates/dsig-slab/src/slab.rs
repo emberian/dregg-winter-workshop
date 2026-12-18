@@ -25,8 +25,8 @@ const LABEL_RUN: &[u8] = b"dsig-spine/coprocessor";
 
 /// `DSIG_SLAB_TRACE=1` prints the wall time and claim count of every commit, coprocessor run and
 /// opening of a [`SlabProver`] or [`crate::zk::ZkSlabProver`] to stderr, so a system built on the slab can see where its proving
-/// time goes without instrumenting each caller.
-pub(crate) fn trace_enabled() -> bool {
+/// time goes without instrumenting each caller. Callers that print their own trace lines ask it.
+pub fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DSIG_SLAB_TRACE").is_some_and(|v| v != "0"))
 }
