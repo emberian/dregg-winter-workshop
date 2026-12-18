@@ -143,8 +143,9 @@ def classifyOp (block : BlockContext) (st : State) : BodyOperation → String ×
   | .withdrawals ws _ =>
     let ok := (ws.foldl (fun (acc : State × Bool) w =>
       let b := (acc.1.get w.address).balance + w.amount * (10 ^ 9 : Nat).toU256
-      (acc.1.addBalance w.address (w.amount * (10 ^ 9 : Nat).toU256), acc.2 && b != 0)) (st, true)).2
-    if ok then ("withdrawalsStmt", []) else ("none", ["WdOk: a credit leaves a zero balance"])
+      (acc.1.addBalance w.address (w.amount * (10 ^ 9 : Nat).toU256),
+        acc.2 && (b != 0 || (acc.1.get w.address).balance == 0))) (st, true)).2
+    if ok then ("withdrawalsStmt", []) else ("none", ["WdOk: a credit wraps a balance to zero"])
   | .depositRequests => ("depositStmt", [])
   | .requestCall _ a _ =>
     if (st.getCode a).size == 0 then ("none", ["hne: request contract without code"])

@@ -497,60 +497,83 @@ def wdWrites (cur : Address → AcctW) : List Withdrawal → List (Key × Val)
       wdWrites (fun a => if a = w.address then { cur w.address with balance := wdBal (cur w.address) w }
         else cur a) ws
 
-/-- Every credit leaves a nonzero balance (so no credited account is left empty). -/
+theorem storage_withBalance (x : Account) (v : U256) : (x.withBalance v).storage = x.storage := rfl
+
+/-- No credit wraps a nonzero balance around to zero: a credit that leaves a zero balance found
+one. (A credit that wraps an account outside the state's exception set to zero would erase an
+account that may hold storage in it; one that leaves zero from zero touches an empty account,
+which `NoEmpty` says is absent.) -/
 def WdOk (cur : Address → AcctW) : List Withdrawal → Prop
   | [] => True
-  | w :: ws => wdBal (cur w.address) w ≠ 0 ∧
+  | w :: ws => (wdBal (cur w.address) w = 0 → (cur w.address).balance = 0) ∧
       WdOk (fun a => if a = w.address then { cur w.address with balance := wdBal (cur w.address) w } else cur a) ws
 
+/-- **The withdrawals step on the view**: on a state with `StateOk X`, each credit writes the
+account's words with the new balance and changes nothing else; a credit that leaves an account
+empty found it absent (`NoEmpty`), so the erasure changes no key. -/
 theorem view_processWithdrawals : ∀ (ws : List Withdrawal) (cur : Address → AcctW) (st : State),
-    WdOk cur ws → (∀ w ∈ ws, acctW (st.get w.address) = cur w.address) →
-    view (processWithdrawalsState st ws) = upd (view st) (wdWrites cur ws)
-  | [], _, _, _, _ => rfl
-  | w :: ws, cur, st, ⟨hne, hok⟩, hr => by
+    StateOk X st → WdOk cur ws → (∀ w ∈ ws, acctW (st.get w.address) = cur w.address) →
+    view (processWithdrawalsState st ws) = upd (view st) (wdWrites cur ws) := by
+  intro ws
+  induction ws with
+  | nil => intros; rfl
+  | cons w ws ih =>
+    intro cur st hI hok0 hr
+    obtain ⟨hz, hok⟩ := hok0
     have hw := hr w (List.mem_cons_self ..)
     let x' : AcctW := { cur w.address with balance := wdBal (cur w.address) w }
-    have hacc : ¬ ((st.get w.address).withBalance ((st.get w.address).balance + w.amount * (10 ^ 9).toU256)).isEmpty :=
-      fun h => hne (by
-        have h3 : (st.get w.address).balance + w.amount * (10 ^ 9).toU256 = 0 := h.2.2
-        rw [← hw]; simp only [wdBal, acctW, toU256_toNat]; rw [h3]; rfl)
     let st1 := st.addBalance w.address (w.amount * (10 ^ 9).toU256)
-    have hget : ∀ b, st1.get b = if b = w.address then
-        (st.get w.address).withBalance ((st.get w.address).balance + w.amount * (10 ^ 9).toU256) else st.get b := by
-      intro b; rw [TxEnvelope.get_addBalance]; split
-      · exact TxEnvelope.clearIfEmpty_of_not_isEmpty hacc
-      · rfl
-    have hx : acctW (st1.get w.address) = x' := by
-      have hb : wdBal (cur w.address) w = ((st.get w.address).balance + w.amount * (10 ^ 9).toU256).toNat := by
-        unfold wdBal; rw [← hw]; unfold acctW; dsimp only; rw [toU256_toNat]
-      show acctW (st1.get w.address) = { cur w.address with balance := wdBal (cur w.address) w }
-      rw [hget, if_pos rfl, acctW_withBalance, hw, hb]
+    have hb : wdBal (cur w.address) w = ((st.get w.address).balance + w.amount * (10 ^ 9).toU256).toNat := by
+      unfold wdBal; rw [← hw]; unfold acctW; dsimp only; rw [toU256_toNat]
+    have hne : ∀ b, b ≠ w.address → st1.get b = st.get b := by
+      intro b hb'; rw [TxEnvelope.get_addBalance, if_neg hb']
+    have hself : acctW (st1.get w.address) = x' ∧ (st1.get w.address).storage = (st.get w.address).storage := by
+      have hs1 := TxEnvelope.get_addBalance st w.address w.address (w.amount * (10 ^ 9).toU256)
+      rw [if_pos rfl] at hs1
+      show acctW (st1.get w.address) = { cur w.address with balance := wdBal (cur w.address) w } ∧ _
+      rw [hs1, hb]
+      generalize hsum : (st.get w.address).balance + w.amount * (10 ^ 9).toU256 = s
+      by_cases he : ((st.get w.address).withBalance s).isEmpty
+      · have hr0 : s = 0 := he.2.2
+        subst hr0
+        have hc0 : (cur w.address).balance = 0 := hz (by rw [hb, hsum]; rfl)
+        rw [← hw] at hc0
+        have hb0 : (st.get w.address).balance = 0 := U256.toNat_inj _ _ hc0
+        have hempty : (st.get w.address).isEmpty := ⟨he.1, he.2.1, hb0⟩
+        have hnil := StateInv.NoEmpty.storage_of_empty hI.1 hempty
+        have hcl : ((st.get w.address).withBalance 0).clearIfEmpty = .nil := by
+          simp only [Account.clearIfEmpty, if_pos he]
+        rw [hcl, ← hw, hnil]
+        exact ⟨rfl, rfl⟩
+      · rw [TxEnvelope.clearIfEmpty_of_not_isEmpty he, acctW_withBalance, hw, storage_withBalance]
+        exact ⟨rfl, rfl⟩
     have h1 : view st1 = upd (view st) [(.acct w.address, .acct x')] := by
       funext k
       cases k with
       | acct a =>
         by_cases ha : a = w.address
-        · subst ha; simp [view, upd, look, hx]
-        · simp [view, upd, look, hget, ha, Ne.symm ha]
+        · subst ha; simp [view, upd, look, hself.1]
+        · simp [view, upd, look, hne a ha, Ne.symm ha]
       | slot a x =>
         by_cases ha : a = w.address
-        · subst ha; simp [view, upd, look, hget, Account.withBalance]
-        · simp [view, upd, look, hget, ha]
+        · subst ha; simp [view, upd, look, hself.2]
+        · simp [view, upd, look, hne a ha]
     have hr1 : ∀ w' ∈ ws, acctW (st1.get w'.address) =
         (fun a => if a = w.address then x' else cur a) w'.address := by
       intro w' hw'
       show acctW (st1.get w'.address) = if w'.address = w.address then x' else cur w'.address
       by_cases ha : w'.address = w.address
-      · rw [if_pos ha, ha, hx]
-      · rw [if_neg ha, hget, if_neg ha]; exact hr w' (List.mem_cons_of_mem _ hw')
+      · rw [if_pos ha, ha, hself.1]
+      · rw [if_neg ha, hne _ ha]; exact hr w' (List.mem_cons_of_mem _ hw')
     show view (processWithdrawalsState st1 ws) = _
-    rw [view_processWithdrawals ws _ st1 hok hr1, h1, wdWrites, ← upd_append]
+    rw [ih _ st1 (StateInv.ok_addBalance hI _ _) hok hr1, h1, wdWrites, ← upd_append]
     rfl
 
 /-- **The withdrawals step inhabits `OpStmt`.** For any predicate `Q` on the block output that
 the withdrawals step does not disturb (it changes only the withdrawals trie and the access-list
-builder). Who discharges `hok`: the block statement's check that every credit leaves a nonzero
-balance (every mainnet withdrawal credits a positive amount below the supply). -/
+builder). Who discharges `hok`: the block statement's check on the read words that no credit
+wraps a nonzero balance to zero (a mainnet withdrawal credits below `2^94` wei, and every balance
+is below the supply, so none wraps). -/
 def withdrawalsStmt (block : BlockContext) (ws : List Withdrawal) (index : Nat) (cur : Address → AcctW)
     (hok : WdOk cur ws) (Q : BlockOutput → Prop)
     (hQ : ∀ o tr bal, Q o → Q { o with withdrawalsTrie := tr, blockAccessListBuilder := bal }) :
@@ -559,9 +582,9 @@ def withdrawalsStmt (block : BlockContext) (ws : List Withdrawal) (index : Nat) 
   writes := wdWrites cur ws
   pre := Q
   post := Q
-  run := fun _ p _ hr hQp => by
+  run := fun _ p hI hr hQp => by
     refine ⟨_, rfl, hQ _ _ _ hQp, ?_⟩
-    refine view_processWithdrawals ws cur p.state hok fun w hw => ?_
+    refine view_processWithdrawals ws cur p.state hI hok fun w hw => ?_
     have := hr _ (List.mem_map_of_mem (f := fun w => (Key.acct w.address, Val.acct (cur w.address))) hw)
     simpa [view] using this
 
