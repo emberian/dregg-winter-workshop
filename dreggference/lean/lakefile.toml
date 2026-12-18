@@ -217,7 +217,7 @@ root = "Dreggference.Evm.BlockCostMain"
 # segment keys across blocks, and form C's gadget rows and table entries.
 [[lean_exe]]
 name = "evm-seg-cost"
-root = "Dreggference.Evm.SegCost"
+root = "Dreggference.Evm.SegCostMain"
 
 # The S03 and ExitP opening verifiers' gas under Jaune, per module as osaka.json records it, and
 # the fold and Merkle kernels at the layouts osaka.json measured (Dreggference.Evm.Cost).
