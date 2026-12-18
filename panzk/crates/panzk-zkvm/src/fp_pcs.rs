@@ -85,7 +85,7 @@ pub(crate) fn prepare(
     let BoundArena { mut words, stmt, native } = bound_opening_arena(
         &tx_bytes, &qp_bytes, p, &opening.commitment.root, &[], point, value, &opening.pcs, state)?;
     #[cfg(test)]
-    let (tx, qp) = (tx_plan(&tx_bytes), qp_plan(&qp_bytes));
+    let (tx, qp) = (tx_plan(&tx_bytes), qp_plan(&qp_bytes).expect("a query-phase plan"));
     let end = words.len() - 64;
     words.truncate(end);
 
