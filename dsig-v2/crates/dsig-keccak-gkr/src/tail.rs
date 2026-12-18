@@ -95,7 +95,7 @@ impl Quad {
 }
 
 /// The sums of one quad of rows.
-fn quad_sums(weights: &Weights, rows: [&[u64]; 4]) -> Sums {
+pub(crate) fn quad_sums(weights: &Weights, rows: [&[u64]; 4]) -> Sums {
     #[cfg(target_arch = "x86_64")]
     if x86::available() {
         // SAFETY: `available` found the features; every row is `ROW` words.
@@ -149,7 +149,7 @@ fn row_value(weights: &Weights, row: &[u64]) -> BinExt {
 
 /// `dst[j] = sum_b e[b] src[b][j]` for weights summing to one, as
 /// `src[0][j] + sum_{b > 0} e[b] (src[0][j] + src[b][j])`.
-fn fold(dst: &mut [u64], src: &[&[u64]], e: &[BinExt]) {
+pub(crate) fn fold(dst: &mut [u64], src: &[&[u64]], e: &[BinExt]) {
     #[cfg(target_arch = "x86_64")]
     if x86::available() {
         // SAFETY: `available` found the features; every row is `ROW` words.
@@ -550,6 +550,213 @@ mod x86 {
                     out[w] = _mm512_xor_si512(lo[w], _mm512_unpacklo_epi64(reduce(ce[w], k), reduce(co[w], k)));
                 }
                 store5(dst.as_mut_ptr(), j, &out);
+            }
+        }
+    }
+}
+
+/// Prototype, unproved, for timing only: the passes' kernels over `GF(2^192) = GF(2^64)[Z] /
+/// (Z^3 + Z + 1)`, three planes a row, Karatsuba-3. Nothing proves with them.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) mod k192 {
+    use core::arch::x86_64::*;
+
+    use crate::layout::STATE_BITS;
+
+    type V3 = [__m512i; 3];
+    type Raw = [__m512i; 6];
+    const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn xor3(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
+        _mm512_ternarylogic_epi64::<0x96>(a, b, c)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn load3(row: *const u64, j: usize) -> V3 {
+        unsafe {
+            [
+                _mm512_loadu_si512(row.add(j).cast()),
+                _mm512_loadu_si512(row.add(STATE_BITS + j).cast()),
+                _mm512_loadu_si512(row.add(2 * STATE_BITS + j).cast()),
+            ]
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn pair_sums(a: &V3) -> V3 {
+        let mut out = [_mm512_setzero_si512(); 3];
+        for p in 0..3 {
+            out[p] = _mm512_xor_si512(a[PAIRS[p].0], a[PAIRS[p].1]);
+        }
+        out
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    fn add_raw(acc: &mut Raw, a: &V3, b: &V3) {
+        for i in 0..3 {
+            acc[i] = xor3(acc[i], _mm512_clmulepi64_epi128::<0x00>(a[i], b[i]), _mm512_clmulepi64_epi128::<0x11>(a[i], b[i]));
+        }
+        let (sa, sb) = (pair_sums(a), pair_sums(b));
+        for p in 0..3 {
+            acc[3 + p] = xor3(acc[3 + p], _mm512_clmulepi64_epi128::<0x00>(sa[p], sb[p]), _mm512_clmulepi64_epi128::<0x11>(sa[p], sb[p]));
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    fn raw_half<const IMM: i32>(a: &V3, b: &V3, sb: &V3) -> Raw {
+        let sa = pair_sums(a);
+        [
+            _mm512_clmulepi64_epi128::<IMM>(a[0], b[0]),
+            _mm512_clmulepi64_epi128::<IMM>(a[1], b[1]),
+            _mm512_clmulepi64_epi128::<IMM>(a[2], b[2]),
+            _mm512_clmulepi64_epi128::<IMM>(sa[0], sb[0]),
+            _mm512_clmulepi64_epi128::<IMM>(sa[1], sb[1]),
+            _mm512_clmulepi64_epi128::<IMM>(sa[2], sb[2]),
+        ]
+    }
+
+    /// The three 128-bit coefficients, folded by `Z^3 = Z + 1`.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn combine(r: &Raw) -> V3 {
+        let [p0, p1, p2, m01, m02, m12] = *r;
+        let c0 = p0;
+        let c1 = xor3(m01, p0, p1);
+        let c2 = xor3(xor3(m02, p0, p2), p1, _mm512_setzero_si512());
+        let c3 = xor3(m12, p1, p2);
+        let c4 = p2;
+        [_mm512_xor_si512(c0, c3), xor3(c1, c3, c4), _mm512_xor_si512(c2, c4)]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    fn reduce(v: __m512i, k: __m512i) -> __m512i {
+        let t = _mm512_clmulepi64_epi128::<0x01>(v, k);
+        let u = _mm512_clmulepi64_epi128::<0x01>(t, k);
+        xor3(v, t, u)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    fn mul(a: &V3, b: &V3, sb: &V3, k: __m512i) -> V3 {
+        let even = combine(&raw_half::<0x00>(a, b, sb));
+        let odd = combine(&raw_half::<0x11>(a, b, sb));
+        let mut out = [_mm512_setzero_si512(); 3];
+        for w in 0..3 {
+            out[w] = _mm512_unpacklo_epi64(reduce(even[w], k), reduce(odd[w], k));
+        }
+        out
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn finish(r: &Raw) -> [u64; 3] {
+        let c = combine(r);
+        let mut out = [0u64; 3];
+        for w in 0..3 {
+            let s = _mm256_xor_si256(_mm512_extracti64x4_epi64::<0>(c[w]), _mm512_extracti64x4_epi64::<1>(c[w]));
+            let s = _mm_xor_si128(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+            let (lo, hi) = (_mm_cvtsi128_si64(s) as u64, _mm_extract_epi64::<1>(s) as u64);
+            out[w] = dsig_binfield::gf64::reduce128((hi as u128) << 64 | lo as u128);
+        }
+        out
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    fn term<const MASK: u8, const C: bool>(acc: &mut Raw, b: &[[V3; 8]; 4], y: &[[V3; 8]; 4], c: &[V3; 8]) {
+        for blk in 0..8 {
+            let mut bt = if C { c[blk] } else { [_mm512_setzero_si512(); 3] };
+            let mut yt = [_mm512_setzero_si512(); 3];
+            for r in 0..4 {
+                if MASK >> r & 1 == 1 {
+                    for w in 0..3 {
+                        bt[w] = _mm512_xor_si512(bt[w], b[r][blk][w]);
+                        yt[w] = _mm512_xor_si512(yt[w], y[r][blk][w]);
+                    }
+                }
+            }
+            add_raw(acc, &bt, &yt);
+        }
+    }
+
+    /// [`super::quad_sums`] at three words: `w`, `c` and the rows hold three planes.
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq,vpclmulqdq")]
+    pub(crate) unsafe fn quad_sums(w: &[u64], c: &[u64], rows: [&[u64]; 4]) -> [[u64; 3]; 8] {
+        unsafe {
+            let k = _mm512_set1_epi64(dsig_binfield::gf64::MOD_POLY_LOW as i64);
+            let mut acc = [[_mm512_setzero_si512(); 6]; 8];
+            let mut b = [[[_mm512_setzero_si512(); 3]; 8]; 4];
+            let mut y = [[[_mm512_setzero_si512(); 3]; 8]; 4];
+            let mut cc = [[_mm512_setzero_si512(); 3]; 8];
+            for lane in 0..25 {
+                let (x, ry) = (lane % 5, lane / 5);
+                let (l1, l2) = (64 * ((x + 1) % 5 + 5 * ry), 64 * ((x + 2) % 5 + 5 * ry));
+                for blk in 0..8 {
+                    let j = 64 * lane + 8 * blk;
+                    let wv = load3(w.as_ptr(), j);
+                    let sw = pair_sums(&wv);
+                    cc[blk] = load3(c.as_ptr(), j);
+                    for r in 0..4 {
+                        b[r][blk] = mul(&load3(rows[r].as_ptr(), l1 + 8 * blk), &wv, &sw, k);
+                        y[r][blk] = load3(rows[r].as_ptr(), l2 + 8 * blk);
+                    }
+                }
+                term::<0b0001, true>(&mut acc[0], &b, &y, &cc);
+                term::<0b0011, false>(&mut acc[1], &b, &y, &cc);
+                term::<0b0100, true>(&mut acc[2], &b, &y, &cc);
+                term::<0b1100, false>(&mut acc[3], &b, &y, &cc);
+                term::<0b0010, true>(&mut acc[4], &b, &y, &cc);
+                term::<0b0101, false>(&mut acc[5], &b, &y, &cc);
+                term::<0b1010, false>(&mut acc[6], &b, &y, &cc);
+                term::<0b1111, false>(&mut acc[7], &b, &y, &cc);
+            }
+            let mut out = [[0u64; 3]; 8];
+            for t in 0..8 {
+                out[t] = finish(&acc[t]);
+            }
+            out
+        }
+    }
+
+    /// [`super::fold`] at three words.
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq,vpclmulqdq")]
+    pub(crate) unsafe fn fold(dst: &mut [u64], src: &[&[u64]], e: &[[u64; 3]]) {
+        unsafe {
+            let k = _mm512_set1_epi64(dsig_binfield::gf64::MOD_POLY_LOW as i64);
+            let mut ew = [[_mm512_setzero_si512(); 3]; 4];
+            let mut es = [[_mm512_setzero_si512(); 3]; 4];
+            for b in 1..src.len() {
+                for w in 0..3 {
+                    ew[b][w] = _mm512_set1_epi64(e[b][w] as i64);
+                }
+                es[b] = pair_sums(&ew[b]);
+            }
+            for j in (0..STATE_BITS).step_by(8) {
+                let lo = load3(src[0].as_ptr(), j);
+                let mut even = [_mm512_setzero_si512(); 6];
+                let mut odd = [_mm512_setzero_si512(); 6];
+                for b in 1..src.len() {
+                    let d = load3(src[b].as_ptr(), j);
+                    let diff = [_mm512_xor_si512(lo[0], d[0]), _mm512_xor_si512(lo[1], d[1]), _mm512_xor_si512(lo[2], d[2])];
+                    let re = raw_half::<0x00>(&diff, &ew[b], &es[b]);
+                    let ro = raw_half::<0x11>(&diff, &ew[b], &es[b]);
+                    for t in 0..6 {
+                        even[t] = _mm512_xor_si512(even[t], re[t]);
+                        odd[t] = _mm512_xor_si512(odd[t], ro[t]);
+                    }
+                }
+                let (ce, co) = (combine(&even), combine(&odd));
+                for w in 0..3 {
+                    let v = _mm512_xor_si512(lo[w], _mm512_unpacklo_epi64(reduce(ce[w], k), reduce(co[w], k)));
+                    _mm512_storeu_si512(dst.as_mut_ptr().add(w * STATE_BITS + j).cast(), v);
+                }
             }
         }
     }
