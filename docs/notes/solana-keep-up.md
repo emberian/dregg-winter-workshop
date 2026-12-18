@@ -123,6 +123,77 @@ for this slot; the certificate's copies at most 28 s) and the estimated parts (3
 those, 124.6 core-seconds a slot: 311 cores and about 23 GPUs at 400 ms. Since this run, 801b7891f
 brings Ed25519 to 0.60 s warm and dfb85d383 the bank step to 1.9 s at 16 threads.
 
+### Every witness in the process, on the GPU and on hbox's CPU
+
+The same slot with no input read from a file except the epoch's key copies: the certificate's
+copies (02c0b1f12), the Ed25519 vectors (f195b074c) and the bank witness (d2e5ff7ac) are
+computed for the slot by the run, and the sidecar proofs open at rate 1/4 off chain
+(48a69bfdb). gpu-stream's runs on hbox, HEAD dc3a2eb87 with dsig-slab and dsig-vulkan at HEAD
+(another lane's uncommitted edits there made the bank step's GPU proof fail its receiver),
+RX 6750 XT on AMDVLK in the COMPUTE power profile, 2026-12-18 13:20-13:40. The box was not
+otherwise loaded; the load beside each run is mostly the run itself. Logs in
+`hbox:/tank/lanes/gpuprover/run/gpu-stream/`: `q1.log` (GPU, 16 threads, load 19-24),
+`q3.log` (GPU, one thread, load 17-24), `c1.log` (CPU, 16 threads, load 4), `q4.log`, `q2.log`,
+`c2.log` (streams).
+
+| part | GPU + 16 threads, ms | GPU + 1 thread, ms | CPU, 16 threads, ms | proof bytes |
+|---|---|---|---|---|
+| fast certificate | 187 | 186 | 126 | 893,422 |
+| certificate witnesses (cert_copies, pairing_copy, one thread) | 180 | 180 | 177 | |
+| Ed25519, 1,110 signatures | 582 | 605 | 15,337 | 521,712 |
+| Ed25519 witnesses (ed25519::witness, one thread) | 181 | 181 | 178 | |
+| bank step (transparent) | 1,865 | 3,898 | 14,337 | 885,336 |
+| bank witness (run order) | 551 | 532 | 501 | |
+| **proved parts of one slot** | **3,546** | **5,582** | **30,656** | 3,167,840 with the epoch's |
+| epoch key table (once per epoch) | 758 | 660 | 5,093 | 867,370 |
+
+Beside them, NOT PROVED YET and not in the sums above (core-seconds a slot, the test's
+estimates): execution 11.9, the challenge hash `k` 9.8, join leaf and joins 7.2, PoH and
+signature Merkle roots 1.6, the Ed25519 link 1.05, BlockId opening 0.05: **31.6 core-s**.
+
+**A slot's latency** for the proved parts is 3.5 s on the GPU with 16 threads and 5.6 s with
+one host thread (30.7 s on the CPU alone). **Throughput**, from
+`consecutive_slots_in_parallel_keep_a_finite_lag` (each slot's work computed again, then its
+proofs received; the throughput is over the second half of the finishes with every slot queued
+at once):
+
+| setup | slots/s | a slot under load | boxes for 400 ms slots (proved parts) | log |
+|---|---|---|---|---|
+| GPU, 1 worker, 16 threads | 0.120 queued at once; arrivals every 6.64 s keep a flat lag of 7 s | 8.6 s, of which about 2.3 s is the receiver's checks | 17 to 21 | `q4.log` |
+| GPU, 2 workers, 16 threads | none: the second prover runs out of device memory | | | `q2.log`, `f2.log` |
+| CPU, 2 workers, 16 threads | 0.034 | 56.5 s | 73 | `c2.log` |
+
+With one worker the GPU service's queue holds work 16% of the time (2,695 jobs in 34.6 s, its
+thread busy 18%): the card waits on the host parts. Two workers would overlap them, but one
+worker's device memory already peaks at 9.4 GB of the card's 12 (the sidecar's resident
+domains, up to 5 GiB, and the buffer pool's idle buffers, up to 3 GiB, stay allocated between
+proofs), and the second prover's allocation fails (`vkAllocateMemory` -2, in the skip rows of
+the bank step at load 14 and in an Ed25519 GKR session at load 70). What bounds one card today
+is therefore its memory, not its kernels: at 16% of the queue a slot, one card's kernels and
+transfers would serve about six workers' slots, 1.3 s of queue time each, so 2.5 slots/s need
+the device time of about 3.3 such cards once the provers fit side by side, and then the host
+parts of the provers and witnesses set the box count (not measured with several workers yet).
+
+Before and after each change, on the rows it moves (the earlier figures are the table above
+and sb2's run of 0676114da at load 8; today's are `q3.log`, one host thread):
+
+* rate 1/4 off chain (48a69bfdb): certificate 752 to 186 ms, epoch table 2,130 to 660 ms,
+  Ed25519 1,806 to 605 ms (with 801b7891f's kernels); proof bytes 582,158 to 893,422,
+  538,570 to 867,370 and 339,824 to 521,712.
+* parity link up to 8,192 copies (23aabf6e3): the slot's 1,110 signatures link in one batch;
+  the link's estimate is 0.95 ms a signature, 1.05 core-s (f9de16b0d), where it had no price.
+* bank run order (d2e5ff7ac): bank witness 76,397 ms by the generic solver on a bench core to
+  532 ms.
+* witnesses in the process (f195b074c, 02c0b1f12): Ed25519 vectors 57.1 core-s (the Lean
+  emitter, Mac) to 0.18 s; certificate copies at most 27.9 core-s to 0.18 s.
+* the GPU: the proved parts of a slot 30.7 s at 16 threads on the CPU to 3.5 s with the GPU,
+  and 5.6 s with one host thread; core-seconds a slot (proved, one thread) 124.6 with the
+  emitters and estimates to 5.6 proved plus 31.6 estimated.
+
+The bench-core CPU re-time of this slot with all changes (persvati, `bench-mode exec`) and the
+integrator's one-thread CPU run were queued for solblock and had not returned when this was
+written.
+
 ## Cores, and what moves them
 
 | assumption | core-s per slot | cores at 400 ms |
