@@ -343,6 +343,98 @@ mod host {
         }
     }
 
+    /// Six blocks over 600 words: four with one rotation template (instance counts 4, 2, 1, 2,
+    /// first words 3, 131, 195, 227, all 3 modulo 16, stride 32), a shifted-word block between
+    /// them that only the generic path takes (stride 3), and the template again at a first word
+    /// 5 modulo 16. Rotation classes: {0, 1, 3} (three, the most one class takes), {4}, {5}; the
+    /// generic block 2 sits between them in key order.
+    fn shared_template_circuit(seed: u64) -> (Slbc, Vec<u64>) {
+        const NW: u32 = 600;
+        let rot = |c: u32, s: u8| (c, 5u8, s);
+        let tpl = || {
+            vec![
+                [lin(0, &[rot(0, 7), (1, 0, 0)]), word(2), word(3)],
+                [word(3), lin(0, &[rot(4, 13)]), word(5)],
+                [lin(0, &[(1, 0, 0), rot(5, 1)]), word(0), word(6)],
+            ]
+        };
+        let rot_block = |off: u32, count: u32| Blk {
+            count,
+            idx_base: 0,
+            refs: (0..7).map(|c| Affine(off + c, 32)).collect(),
+            and_rows: tpl(),
+            reads: vec![],
+        };
+        let shifted = Blk {
+            count: 2,
+            idx_base: 0,
+            refs: (0..3).map(|c| Affine(400 + c, 3)).collect(),
+            and_rows: vec![[lin(0, &[(0, 1, 3)]), word(1), word(2)]],
+            reads: vec![],
+        };
+        let rot_blocks = [(3u32, 4u32), (131, 2), (195, 1), (227, 2), (293, 2)];
+        let mut blocks: Vec<Blk> = rot_blocks.iter().map(|&(off, count)| rot_block(off, count)).collect();
+        blocks.insert(2, shifted);
+        let c = Slbc {
+            num_words: NW,
+            pub_words: vec![0],
+            and_rows: vec![],
+            mul_rows: vec![],
+            tables: vec![],
+            reads: vec![],
+            blocks,
+        };
+        let mut x = Xs(seed | 1);
+        let mut wv = vec![0u64; NW as usize];
+        for (off, count) in rot_blocks {
+            for k in 0..count {
+                let w = &mut wv[(off + 32 * k) as usize..(off + 32 * k + 7) as usize];
+                let (a, b, d, e) = (x.u64(), x.u64(), x.u64(), x.u64());
+                let c3 = (rotr(a, 7) ^ b) & d;
+                let c5 = c3 & rotr(e, 13);
+                let c6 = (b ^ rotr(c5, 1)) & a;
+                w.copy_from_slice(&[a, b, d, c3, e, c5, c6]);
+            }
+        }
+        for k in 0..2usize {
+            let at = 400 + 3 * k;
+            let (a, b) = (x.u64(), x.u64());
+            wv[at..at + 3].copy_from_slice(&[a, b, (a << 3) & b]);
+        }
+        (c, wv)
+    }
+
+    /// Rotation classes: blocks with one template contract together, at most three a class, only
+    /// with first words equal modulo 16, and generic blocks between them keep their own path. A
+    /// proof of the shared-template circuit verifies through fixed and counted cranks at every
+    /// budget, and a changed proof byte is refused.
+    #[test]
+    fn rotation_classes_verify_at_every_budget() {
+        let (c, wv) = shared_template_circuit(0x5A5);
+        let bytes = c.encode();
+        let (payload, _) = encode_slbc_vk_payload(&bytes).expect("lowers");
+        let vk = VkView::parse(&payload).expect("parses");
+        assert!(vk.wprg.needs_scratch_tail());
+        let s = vk.slbc.expect("slbc view");
+        assert_eq!(s.n_blocks, 6);
+        let classes: Vec<_> = (0..6).map(|b| crate::slab::rotation_class_bits(&s, b)).collect();
+        assert_eq!(classes, [Some(0b1011), Some(0b11010), None, Some(0b11000), Some(0b10000), Some(0b100000)]);
+        let ext = extend_slbc_witness(&bytes, &wv).expect("extends");
+        assert!(host_rows_hold(&host_rows(&vk), &ext), "honest witness satisfies the lowering");
+        let out = prove_slbc_for_sbf(&bytes, &[&wv], &[9; 32]).expect("proves");
+        host_verify(&out.vk_payload, &out.proved).expect("fixed cranks verify");
+        let cranks: Vec<usize> = [0, 300_000, crate::meter::METER.budget, u64::MAX]
+            .into_iter()
+            .map(|budget| host_verify_counted(&out.vk_payload, &out.proved, budget).expect("verifies"))
+            .collect();
+        assert!(cranks[3] < cranks[2] && cranks[2] <= cranks[1] && cranks[1] < cranks[0], "{cranks:?}");
+        for at in [out.proved.proof_bytes.len() / 3, out.proved.proof_bytes.len() / 2] {
+            let mut bad = clone_proved(&out.proved);
+            bad.proof_bytes[at] ^= 0x10;
+            assert!(host_verify_counted(&out.vk_payload, &bad, crate::meter::METER.budget).is_err());
+        }
+    }
+
     #[test]
     fn slbc_mixed_v2_lowering_unrolls_to_satisfied_rows() {
         let (c, wv) = mixed_circuit(0x77);

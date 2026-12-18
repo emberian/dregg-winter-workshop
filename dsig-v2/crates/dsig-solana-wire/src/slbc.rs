@@ -911,6 +911,13 @@ impl<'a> BlockView<'a> {
         (end, work)
     }
 
+    /// The template rows' term layout: the CSR offsets and the terms. Two blocks with equal
+    /// `tpl_vars`, rows and terms and equal templates read their references the same way.
+    #[inline]
+    pub fn template(&self) -> &'a [u8] {
+        &self.rec[self.offsets_base..]
+    }
+
     fn offset(&self, lin: usize) -> Option<usize> {
         let at = self.offsets_base + 4 * lin;
         Some(u32::from_le_bytes(self.rec.get(at..at + 4)?.try_into().ok()?) as usize)
@@ -1002,6 +1009,25 @@ impl<'a> SlbcVk<'a> {
             at += BlockView::parse(self.blocks.get(at..)?)?.1;
         }
         Some(BlockView::parse(self.blocks.get(at..)?)?.0)
+    }
+
+    /// Blocks `i..n_blocks` of a frozen payload, in order, each parsed once.
+    pub fn blocks_from(&self, i: usize) -> impl Iterator<Item = BlockView<'a>> + 'a {
+        let blocks = self.blocks;
+        let mut at = 0usize;
+        let mut k = 0usize;
+        let n = self.n_blocks;
+        core::iter::from_fn(move || {
+            while k < n {
+                let (bv, len) = BlockView::parse(blocks.get(at..)?)?;
+                at += len;
+                k += 1;
+                if k > i {
+                    return Some(bv);
+                }
+            }
+            None
+        })
     }
 }
 
