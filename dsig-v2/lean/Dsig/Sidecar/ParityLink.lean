@@ -31,8 +31,8 @@ that is public anyway (the batch's keys, digests and signatures). `mac`, `mac_co
   `(k+1) |F|^k` of the `|F|^(k+1)` challenges of one repetition make the MACs agree, whatever the
   masks; over `R` independent repetitions at most `((k+1) |F|^k)^R` of `|F|^((k+1) R)`.
 * `lift_mod_two`, `parity_mac`: the parity of the prime side's integer is the MAC's bit.
-* `lift_sum_le`, `bound_lt_secpP`: `primeSum ≤ 2^7 · 129^k`, below secp256k1's `P` for `k ≤ 14`,
-  so an equation modulo `P` between it and a revealed `S ≤ 2^7 · 129^k` is an equation over `ℕ`.
+* `lift_sum_le`, `bound_lt_two128`, `bound_lt_secpP`: `primeSum ≤ 2^7 · 129^k`, below `2^128`
+  and secp256k1's `P` for `k ≤ 17`, so an equation modulo `P` between it and a revealed `S ≤ 2^7 · 129^k` is an equation over `ℕ`.
 * `parity_of_eq`, `lin_count`: an equation modulo `P` between unwrapped sides is an equation
   over `ℕ`; a random linear combination of equations not all zero vanishes on at most
   `|K|^(M-1)` of `|K|^M` challenges.
@@ -873,13 +873,20 @@ theorem lin_modP (univ : List K) (hnd : univ.Nodup) (M : Nat) (A B : Nat → Nat
 
 end modP
 
-/-- **The bound is below secp256k1's `P`** for `k ≤ 14` (at most `2^21` positions). -/
-theorem bound_lt_secpP {k : Nat} (hk : k ≤ 14) : bound k < secpP := by
-  have hm : 129 ^ k ≤ 129 ^ 14 := Nat.pow_le_pow_right (by decide) hk
-  have h14 : 2 ^ 7 * 129 ^ 14 < secpP := by decide
+/-- **The revealed sums fit in 128 bits** for `k ≤ 17` (at most `2^24` link positions): the
+prover sends each sum as a `u128` (`dsig-sidecar/src/parity_link.rs`, `sum_bound`), and `k = 18`
+would not fit. -/
+theorem bound_lt_two128 {k : Nat} (hk : k ≤ 17) : bound k < 2 ^ 128 := by
+  have hm : 129 ^ k ≤ 129 ^ 17 := Nat.pow_le_pow_right (by decide) hk
+  have h17 : 2 ^ 7 * 129 ^ 17 < 2 ^ 128 := by decide
   simp only [bound]
   have := Nat.mul_le_mul_left (2 ^ 7) hm
   omega
+
+/-- **The bound is below secp256k1's `P`** whenever the sums fit in 128 bits; the field allows far
+more (`P > 2^255`), the 128-bit sums are what bind. -/
+theorem bound_lt_secpP {k : Nat} (hk : k ≤ 17) : bound k < secpP :=
+  Nat.lt_trans (bound_lt_two128 hk) (by decide)
 
 section link
 
@@ -1012,7 +1019,7 @@ fixed by the commitments of at most `((k+1) |univ|^k)^R` of the `|univ|^((k+1) R
 
 Who discharges: `hx`, `hx'` the two circuits' bit checks; `hS`, `hμ` the verifier's checks of the
 revealed sums; `hmod` the prime proof's `γ`-combined linear claim (`lin_count`); `hP`
-`bound_lt_secpP` for `k ≤ 14`. -/
+`bound_lt_secpP` for `k ≤ 17`. -/
 theorem BitRep.link_bits_revealed (univ : List F) (hnd : univ.Nodup) (k Rn : Nat) (A : List (List F))
     (hA : A ∈ prodN (prodN univ (k + 1)) Rn)
     (x x' : Nat → Nat) (hx : ∀ p, p < 2 ^ (7 + k) → x p ≤ 1) (hx' : ∀ p, p < 2 ^ (7 + k) → x' p ≤ 1)
@@ -1059,7 +1066,7 @@ what was committed or revealed before the challenge that selects from them.
 Who discharges: `hx`, `hx'` the two circuits' bit checks; `hS`, `hμ` the verifier's checks;
 `hcheck` the prime proof's opening: `ParityLinkSound.claim_hcheck` derives it from the linear
 claim on `V_D` the verifier checks, and `ParityLinkSound.link_claim_sound` composes this theorem
-from that opening; `hP` `bound_lt_secpP` for `k ≤ 14`. -/
+from that opening; `hP` `bound_lt_secpP` for `k ≤ 17`. -/
 theorem BitRep.link_sound {K : Type} [Lean.Grind.Field K] [DecidableEq K] {P : Nat} [Lean.Grind.IsCharP K P]
     (univ : List F) (hnd : univ.Nodup) (univK : List K) (hndK : univK.Nodup) (k Rn : Nat)
     (A : List (List F)) (hA : A ∈ prodN (prodN univ (k + 1)) Rn) (γ : List K) (hγ : γ ∈ prodN univK (128 * Rn))
