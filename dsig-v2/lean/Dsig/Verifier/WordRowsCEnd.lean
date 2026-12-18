@@ -313,7 +313,7 @@ theorem sndHom : RHom (H₁ := Pair cx env A) (T₁ := PairT cx env A) (H₂ := 
   addEqMul _ _ _ _ _ := rfl
   strideSum _ _ _ _ _ _ _ _ := rfl
   node _ := rfl
-  inv _ := rfl
+  inv := rfl
 
 /-- The paired run's first token: the empty scratch list at Rust's token `0`
 (`word_rows_lean::receive` calls `wr_wiring_receive` from `0`). -/

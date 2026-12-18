@@ -7,8 +7,9 @@ value only through `isZero`, so a map of instances that commutes with every oper
 receiver's included, carries its run (`receive_hom`), as `ClaimBatchCRecv.receive_hom` and
 `WiringCRecv.receive_hom` do for theirs.
 
-* `RHom φ ψ`: a `WordRowsCRecord.Hom` that also commutes with `recv`, `draw`, `assertZero`,
-  `node` and `inv`.
+* `RHom φ ψ`: a `WordRowsCRecord.Hom` that also commutes with `recv`, `draw`, `assertZero` and
+  `node`, and agrees on the one value the receiver inverts (`invArg`, a constant of the field:
+  the recording instance reads it as a constant, `WordRowsCRecvRecord`).
 * `focusHom_lift`: a `Hom` of the run's operations is one of the operations at a focused point
   (`WordRowsC.instFocus`), so `weightAt_hom`, `constAt_hom` and `rowDotAt_hom` carry the
   weights the receiver evaluates there.
@@ -23,14 +24,20 @@ open Dsig.Verifier.WordRowsCRecord (Hom)
 
 set_option autoImplicit false
 
-/-- A map of instances of `RecvOps` that commutes with every operation. -/
+/-- The one value `receive` inverts: `a² + a` at the node `a = node 2`, the Lagrange denominator
+    of its degree-three rounds (`cubicNext`). -/
+def invArg (H : Type) {T : Type} [RecvOps H T] : H :=
+  Ops.add (Ops.mul (RecvOps.node (T := T) 2) (RecvOps.node (T := T) 2)) (RecvOps.node (T := T) 2)
+
+/-- A map of instances of `RecvOps` that commutes with every operation, and agrees on the inverse
+    of the one value the receiver inverts. -/
 structure RHom {H₁ T₁ H₂ T₂ : Type} [RecvOps H₁ T₁] [RecvOps H₂ T₂] (φ : H₁ → H₂) (ψ : T₁ → T₂) : Prop
     extends Hom φ ψ where
   recv : ∀ t tag k, ψ (RecvOps.recv (H := H₁) t tag k) = RecvOps.recv (H := H₂) (ψ t) tag k
   draw : ∀ t, ψ (RecvOps.draw (H := H₁) t) = RecvOps.draw (H := H₂) (ψ t)
   assertZero : ∀ t h, ψ (RecvOps.assertZero t h) = RecvOps.assertZero (ψ t) (φ h)
   node : ∀ i, φ (RecvOps.node (T := T₁) i) = RecvOps.node (T := T₂) i
-  inv : ∀ h, φ (RecvOps.inv (T := T₁) h) = RecvOps.inv (T := T₂) (φ h)
+  inv : φ (RecvOps.inv (T := T₁) (invArg H₁)) = RecvOps.inv (T := T₂) (invArg H₂)
 
 section focus
 
@@ -196,8 +203,10 @@ theorem receive_hom (hrecv : recvOk H₁ = recvOk H₂) (t : T₁) :
   have h1 : ψ t1 = t1' := by
     simp only [t1, t1', hφ.push, drawN_hom hφ, eN, WordRowsCRecord.zero_hom hφ.toHom]
   have ha : φ a = a' := hφ.node 2
+  have hc : φ (RecvOps.inv (T := T₁) (Ops.add (Ops.mul a a) a)) =
+      RecvOps.inv (T := T₂) (Ops.add (Ops.mul a' a') a') := hφ.inv
   have h2 : ψ t2 = t2' := by
-    simp only [t2, t2', cubicRounds_hom hφ, h1, hφ.inv, hφ.add, hφ.mul, ha, eN]
+    simp only [t2, t2', cubicRounds_hom hφ, h1, hc, ha, eN]
   have hfB : fB = fB' := by simp only [fB, fB', ← h2, hφ.len]
   have h3 : ψ t3 = t3' := by simp only [t3, t3', hφ.recv, h2]
   have hfa : φ fa = fa' := by simp only [fa, fa', hφ.get, h3, hfB]
