@@ -670,13 +670,14 @@ resolves the designator (`TopLevel.resolveCodeDelegation`), so the message carri
 `dframe`). `topRuns_del`: on a fork without state gas, for an admitted call to `t` with no
 authorization list whose code designates `d`, the top level runs `⟨0, dcontext, dentry⟩`. -/
 
-/-- The top level's frame exits as `x` and is settled with `f`, with the authorization refund `R`
-(EIP-7702; none without authorization tuples); `root` is the running frame it entered, none for a
-precompile, which Jaune runs at entry (`enterWith`, `runPrecompile`). -/
-def TopRuns (block : BlockContext) (state : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
-    (t : Address) (f : Frame) (x : Except Fault Frame.Exit) (root : Option Frame.Running) (R : Nat := 0) : Prop :=
-  TopLevel.run (prepared block state a tx t).input =
-    (x >>= settle f).map (fun result => .frame f R ⟨root, result⟩)
+/-- The top level of the prepared transaction `P` runs one frame: it exits as `x` and is settled
+with `f`, with the authorization refund `R` (EIP-7702; none without authorization tuples); `root`
+is the running frame it entered, none for a precompile, which Jaune runs at entry (`enterWith`,
+`runPrecompile`). `P` is what `Transaction.prepare` gives: `prepared` for a call, `TxCreate`'s for
+a creation. -/
+def TopRuns (P : Transaction.Prepared) (f : Frame) (x : Except Fault Frame.Exit) (root : Option Frame.Running)
+    (R : Nat := 0) : Prop :=
+  TopLevel.run P.input = (x >>= settle f).map (fun result => .frame f R ⟨root, result⟩)
 
 /-- What settlement reads of the top-level frame: its checkpoint world is `W` (the world after
 preparation, `charged`, or after a set-code transaction's authorizations). -/
@@ -687,19 +688,21 @@ structure TopFacts (block : BlockContext) (state : State) (a : Transaction.Admit
   rcp : f.message.context.recipient = t
   wld : f.checkpoint.world.state = W
 
+/-- **A transaction whose top level runs one frame is that frame, settled.** For every preparation
+`P` of an admitted transaction (a call's or a creation's) whose top level runs as `TopRuns` says. -/
 theorem run_eq_top {block : BlockContext} {state : State} {bout : BlockOutput}
-    {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address} {f : Frame}
+    {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {P : Transaction.Prepared} {f : Frame}
     {x : Except Fault Frame.Exit} {root : Option Frame.Running} {R : Nat}
-    (hsg : block.rules.stateGas = none) (hadm : Transaction.admit block state bout tx index = .ok a)
-    (hto : tx.type.to? = some t) (htop : TopRuns block state a tx t f x root R) :
+    (hadm : Transaction.admit block state bout tx index = .ok a)
+    (hP : Transaction.prepare block state a tx = .ok P) (htop : TopRuns P f x root R) :
     Transaction.run block state bout tx index =
       match x >>= settle f with
       | .error fault => .error (.vm fault.toEvmError)
-      | .ok result => Transaction.settle a (prepared block state a tx t) tx index (.frame f R ⟨root, result⟩) := by
+      | .ok result => Transaction.settle a P tx index (.frame f R ⟨root, result⟩) := by
   unfold Transaction.run
   rw [hadm]
   simp only [bind, Except.bind]
-  rw [prepare_eq hsg hadm hto]
+  rw [hP]
   simp only []
   rw [htop]
   simp only [bind, Except.bind]
@@ -713,7 +716,7 @@ theorem run_finished_top {block : BlockContext} {state : State} {bout : BlockOut
     {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address} {f : Frame}
     {x : Except Fault Frame.Exit} {root : Option Frame.Running} {R : Nat} {W : State}
     (hsg : block.rules.stateGas = none) (hadm : Transaction.admit block state bout tx index = .ok a)
-    (hto : tx.type.to? = some t) (htop : TopRuns block state a tx t f x root R) (hf : TopFacts block state a tx t f W)
+    (hto : tx.type.to? = some t) (htop : TopRuns (prepared block state a tx t) f x root R) (hf : TopFacts block state a tx t f W)
     {out : Bytes} {e : Frame.State} (hrun : x = .ok (.finished out e)) (hr : 0 ≤ e.substate.refund) :
     let gas := settleTransactionGas block.rules tx.gasLimit a.calldataFloorGasCost e.machine.gasLeft 0
       (R + e.substate.refund.toNat) 0
@@ -732,7 +735,7 @@ theorem run_finished_top {block : BlockContext} {state : State} {bout : BlockOut
   have hbo := (admit_inv hsg hadm).1
   have hs : settle f (.finished out e) = .ok (Frame.Result.ofSuccess out (e.recordTouch block.rules true t)) := by
     simp only [settle, hf.kind, hf.blk, hf.rcp]
-  rw [run_eq_top hsg hadm hto htop, hrun]
+  rw [run_eq_top hadm (prepare_eq hsg hadm hto) htop, hrun]
   simp only [bind, Except.bind, hs]
   unfold Transaction.settle
   simp only [TopLevel.Result.refundCounter, Frame.Result.ofSuccess, hf.blk, prepared, message, context,
@@ -748,7 +751,7 @@ theorem run_reverted_top {block : BlockContext} {state : State} {bout : BlockOut
     {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address} {f : Frame}
     {x : Except Fault Frame.Exit} {root : Option Frame.Running} {R : Nat} {W : State}
     (hsg : block.rules.stateGas = none) (hadm : Transaction.admit block state bout tx index = .ok a)
-    (hto : tx.type.to? = some t) (htop : TopRuns block state a tx t f x root R) (hf : TopFacts block state a tx t f W)
+    (hto : tx.type.to? = some t) (htop : TopRuns (prepared block state a tx t) f x root R) (hf : TopFacts block state a tx t f W)
     {out : Bytes} {e : Frame.State} (hrun : x = .ok (.reverted out e)) :
     let gas := settleTransactionGas block.rules tx.gasLimit a.calldataFloorGasCost e.machine.gasLeft 0 R 0
     ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
@@ -764,7 +767,7 @@ theorem run_reverted_top {block : BlockContext} {state : State} {bout : BlockOut
   have hs : ∃ tr, settle f (.reverted out e) = .ok (.revert out e.machine.gasLeft e.machine.stateGas tr) := by
     simp only [settle, hf.blk, hsg]; exact ⟨_, rfl⟩
   obtain ⟨tr, hs⟩ := hs
-  rw [run_eq_top hsg hadm hto htop, hrun]
+  rw [run_eq_top hadm (prepare_eq hsg hadm hto) htop, hrun]
   simp only [bind, Except.bind, hs]
   unfold Transaction.settle
   simp only [TopLevel.Result.refundCounter, Frame.Result.gasLeft, hf.blk, prepared, message, context, hsg,
@@ -779,7 +782,7 @@ theorem run_halted_top {block : BlockContext} {state : State} {bout : BlockOutpu
     {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address} {f : Frame}
     {x : Except Fault Frame.Exit} {root : Option Frame.Running} {R : Nat} {W : State}
     (hsg : block.rules.stateGas = none) (hadm : Transaction.admit block state bout tx index = .ok a)
-    (hto : tx.type.to? = some t) (htop : TopRuns block state a tx t f x root R) (hf : TopFacts block state a tx t f W)
+    (hto : tx.type.to? = some t) (htop : TopRuns (prepared block state a tx t) f x root R) (hf : TopFacts block state a tx t f W)
     {reason : ExceptionalHalt} {e : Frame.State} (hrun : x = .ok (.halted reason e)) :
     let gas := settleTransactionGas block.rules tx.gasLimit a.calldataFloorGasCost 0 0 R 0
     ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
@@ -795,7 +798,7 @@ theorem run_halted_top {block : BlockContext} {state : State} {bout : BlockOutpu
   have hs : ∃ sg tr, settle f (.halted reason e) = .ok (.halt reason sg tr) := by
     simp only [settle]; exact ⟨_, _, rfl⟩
   obtain ⟨sg, tr, hs⟩ := hs
-  rw [run_eq_top hsg hadm hto htop, hrun]
+  rw [run_eq_top hadm (prepare_eq hsg hadm hto) htop, hrun]
   simp only [bind, Except.bind, hs]
   unfold Transaction.settle
   simp only [TopLevel.Result.refundCounter, Frame.Result.gasLeft, hf.blk, prepared, message, context, hsg,
@@ -839,7 +842,7 @@ theorem topFacts_dframe (block : BlockContext) (state : State) (a : Transaction.
 theorem topRuns_frame {block : BlockContext} {state : State} {bout : BlockOutput}
     {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address}
     (hc : CallShape block state tx t) (hadm : Transaction.admit block state bout tx index = .ok a) :
-    TopRuns block state a tx t (frame block state a tx t) (Frame.run ⟨0, context block state a tx t, entryState block state a tx t⟩)
+    TopRuns (prepared block state a tx t) (frame block state a tx t) (Frame.run ⟨0, context block state a tx t, entryState block state a tx t⟩)
       (some ⟨0, context block state a tx t, entryState block state a tx t⟩) :=
   topLevel_run hc hadm
 
@@ -853,7 +856,7 @@ theorem topRuns_del {block : BlockContext} {state : State} {bout : BlockOutput}
     (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t) (hauth : tx.authorizationList = [])
     (hdel : block.rules.delegatedCodeAddress (state.getCode t) = some d)
     (hadm : Transaction.admit block state bout tx index = .ok a) :
-    TopRuns block state a tx t (dframe block state a tx t d)
+    TopRuns (prepared block state a tx t) (dframe block state a tx t d)
       (Frame.run ⟨0, dcontext block state a tx t d, dentry block state a tx t d⟩)
       (some ⟨0, dcontext block state a tx t d, dentry block state a tx t d⟩) := by
   have hprep : TopLevel.prepare (prepared block state a tx t).input =
