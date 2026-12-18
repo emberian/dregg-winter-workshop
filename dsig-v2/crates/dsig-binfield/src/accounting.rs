@@ -683,12 +683,16 @@ pub fn meets(eps: &Rat, qrom_rounds: Option<usize>) -> bool {
     }
 }
 
+/// The round-by-round margin over a QROM target that [`meets_qrom_bits`] requires; Lean
+/// `FixedPointSemVmSpec.qromRbrMarginBits` (the fixed-point verifier's budget check).
+pub const QROM_RBR_MARGIN_BITS: u64 = 136;
+
 /// Whether a round-by-round error meets a `[CDHZ25]` QROM target of `target_qrom_bits` at
 /// `t = 2^64` quantum queries and 384-bit digests (`rbr <= 2^-(target_qrom_bits + 136)` and
 /// `qrom_envelope(k, eps) <= 2^-target_qrom_bits`; at `148` bits this provides `+20`-bit headroom
 /// for `<= 2^20`-node `DagPcd` causal cones).
 pub fn meets_qrom_bits(eps: &Rat, qrom_rounds: usize, target_qrom_bits: u64) -> bool {
-    eps.le(&Rat::two_neg(target_qrom_bits + 136))
+    eps.le(&Rat::two_neg(target_qrom_bits + QROM_RBR_MARGIN_BITS))
         && qrom_envelope(qrom_rounds, eps).le(&Rat::two_neg(target_qrom_bits))
 }
 

@@ -68,7 +68,8 @@ use dsig_binfield::wire::{Reader, Writer};
 
 const LABEL: &[u8] = b"dsig-spine/keccak-in-place/v2";
 const SHARED_LABEL: &[u8] = b"dsig-spine/keccak-in-place/shared/v1";
-const STATEMENT: &[u8] = b"dsig-spine/keccak-in-place";
+/// The GKR statement, Lean `PanZk.Zkvm.SemVmLabels.keccakInPlaceStatement`.
+pub const STATEMENT: &[u8] = b"dsig-spine/keccak-in-place";
 const LABEL_VALUES: &[u8] = b"dsig-spine/keccak-in-place/values";
 
 /// Words of a Keccak state.

@@ -1,4 +1,5 @@
 import PanZk.Zkvm.TransparentVm
+import PanZk.Zkvm.SemVmLabels
 
 /-! # The pointer link's transparent verifier
 
@@ -318,10 +319,10 @@ structure Coins where
   alpha : List (List V)
 
 /-- `PointerLinkCo::bind` for a bound link: with shared batches the word
-`PLSGB001`, then the draws. -/
+`PLSGB001` (`SemVmLabels.pointerLinkSharedWord`), then the draws. -/
 def bind (L : Link) : VM Coins := do
   if L.shared then
-    absorbConst 0x3130304247534c50#64
+    absorbConst SemVmLabels.pointerLinkSharedWord
   let tauB ← challenges 6
   let gamma ← challenges L.coords
   let mut tau := []

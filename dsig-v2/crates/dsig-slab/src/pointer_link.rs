@@ -101,6 +101,9 @@ use dsig_binfield::wire::{Reader, Writer};
 
 pub(crate) const BIT_VARS: usize = 6;
 const LABEL: &[u8] = b"dsig-spine/pointer-link/v4";
+/// The word a link with shared batches absorbs before its draws, Lean
+/// `PanZk.Zkvm.SemVmLabels.pointerLinkSharedWord`.
+pub const SHARED_BATCH_WORD: u64 = u64::from_le_bytes(*b"PLSGB001");
 const LABEL_RV: &[u8] = b"dsig-spine/pointer-link/rv";
 const LABEL_INDEX: &[u8] = b"dsig-spine/pointer-link/index";
 const LABEL_INDEX_FINALS: &[u8] = b"dsig-spine/pointer-link/index-finals";
@@ -1549,7 +1552,7 @@ impl PointerLinkCo {
         // BinTranscript labels are diagnostic only. Inject a real word
         // even when the layout description is already bound by the caller.
         if self.shared_batches {
-            t.absorb_word(LABEL, u64::from_le_bytes(*b"PLSGB001"));
+            t.absorb_word(LABEL, SHARED_BATCH_WORD);
         }
         t.absorb_words(LABEL, &desc);
         let tau_b = t.draw_challenges(BIT_VARS);

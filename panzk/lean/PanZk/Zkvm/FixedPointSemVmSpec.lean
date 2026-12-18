@@ -54,6 +54,47 @@ set_option autoImplicit false
 
 /-! ## 1. `UniformPlan` Shape, `pad_null >= 5`, and `Qrom148` Headroom Guards -/
 
+/-! The numbers below are shared by the guards of this section and the circuit
+(`fp_child_plan_row`, `fp_entry`). Those Rust also holds are emitted by
+`FixedPointSemVmVerifier.rustTies` and compared by `lean_ties_match_rust`, which also checks
+every hiding plan Rust opens a child table of 2^22 to 2^40 bits with against the plan bounds. -/
+
+/-- The wholly uniform rows `J` of a child's hiding plan (`pcs::uniform::MIN_UNIFORM_ROWS_128`). -/
+def planUniformRows : Nat := 16
+/-- The child table's bits: from `planMinBitVars` to `planMaxBitVars`. -/
+def planMinBitVars : Nat := 18
+def planMaxBitVars : Nat := 40
+/-- The least first fold `f0`, the most fold stages, the bound the pad bits stay below, and the
+largest `log_inv_rate`. -/
+def planMinF0 : Nat := 5
+def planMaxFolds : Nat := 8
+def planPadBitsBound : Nat := 24
+def planMaxLogInvRate : Nat := 6
+/-- Pad words a data row keeps beyond its opened fibers: the five limbs of a `BinExt`. -/
+def planPadSlack : Nat := 5
+/-- `UniformPlan::check_shape(1, q)`: `J - 5` syzygies a column, generated up to degree
+`⌈5 / (J - 5)⌉ + 1`, and `320 + 24 + 20 f0` words of multiples, so the columns
+`q + ⌈(344 + 20 f0) / (J - 5)⌉ + deg` must fit a row. -/
+def planPerColumn : Nat := planUniformRows - 5
+def planDeg : Nat := (5 + planPerColumn - 1) / planPerColumn + 1
+def planNeedBase : Nat := 320 + 24
+def planNeedPerF0 : Nat := 20
+/-- The `[CDHZ25]` round-by-round margin over the QROM target (`accounting::QROM_RBR_MARGIN_BITS`). -/
+def qromRbrMarginBits : Nat := 136
+/-- QROM bits of `EVERYDAY80`, `STANDARD128` and `QROM148` (`accounting`), the ids of the
+`Standard128` and `Qrom148` profiles (`BinZkProfile::id`) and the transcript tags of their
+targets `Qrom128` and `Qrom148` (`BinTarget::transcript_tag`). -/
+def budgetEverydayBits : Nat := 80
+def budgetStandardBits : Nat := 128
+def budgetQrom148Bits : Nat := 148
+def profileStandard128 : Nat := 1
+def profileQrom148 : Nat := 2
+def targetTagQrom128 : Nat := 1
+def targetTagQrom148 : Nat := 3
+/-- The verifier's own bounds on a budget: target bits at most 256, headroom at most 32. -/
+def budgetMaxTargetBits : Nat := 256
+def budgetMaxHeadroomBits : Nat := 32
+
 /-- Certified QROM union-bound security budget enforced in-circuit by `fixedPointSemVmVerifierBook`. -/
 structure FixedPointSecurityBudget where
   targetBits : Nat
@@ -68,20 +109,21 @@ def reqQromBits (b : FixedPointSecurityBudget) : Nat :=
   b.targetBits + b.headroomBits
 
 def reqRbrBits (b : FixedPointSecurityBudget) : Nat :=
-  b.reqQromBits + 136
+  b.reqQromBits + qromRbrMarginBits
 
 /-- Structural and deployable-profile invariants on `FixedPointSecurityBudget`:
 - `reqQromBits > 128` requires `BinZkProfile.Qrom148` (`id = 2`) and `BinTarget.Qrom148` (`tag = 3`);
 - `80 < reqQromBits ≤ 128` requires at least `Standard128` (`id = 1, tag = 1`) or `Qrom148` (`id = 2, tag = 3`). -/
 def wf (b : FixedPointSecurityBudget) : Bool :=
-  decide (80 ≤ b.targetBits) &&
-  decide (b.targetBits ≤ 256) &&
-  decide (b.headroomBits ≤ 32) &&
-  if 128 < b.reqQromBits then
-    decide (b.reqQromBits ≤ 148) && decide (b.reqProfileId = 2) && decide (b.reqTargetTag = 3)
-  else if 80 < b.reqQromBits then
-    (decide (b.reqProfileId = 1) && decide (b.reqTargetTag = 1)) ||
-    (decide (b.reqProfileId = 2) && decide (b.reqTargetTag = 3))
+  decide (budgetEverydayBits ≤ b.targetBits) &&
+  decide (b.targetBits ≤ budgetMaxTargetBits) &&
+  decide (b.headroomBits ≤ budgetMaxHeadroomBits) &&
+  if budgetStandardBits < b.reqQromBits then
+    decide (b.reqQromBits ≤ budgetQrom148Bits) && decide (b.reqProfileId = profileQrom148) &&
+      decide (b.reqTargetTag = targetTagQrom148)
+  else if budgetEverydayBits < b.reqQromBits then
+    (decide (b.reqProfileId = profileStandard128) && decide (b.reqTargetTag = targetTagQrom128)) ||
+    (decide (b.reqProfileId = profileQrom148) && decide (b.reqTargetTag = targetTagQrom148))
   else
     true
 
@@ -114,23 +156,23 @@ structure UniformPlanConfig where
 def uniformPlanGuard (b : FixedPointSecurityBudget) (u : UniformPlanConfig) : Bool :=
   let wordVars := u.bitVars - 6
   let rowBits := wordVars - u.f0
-  let need24 := 344 + 20 * u.f0
+  let need24 := planNeedBase + planNeedPerF0 * u.f0
   b.wf &&
-  decide (18 ≤ u.bitVars) &&
-  decide (u.bitVars ≤ 40) &&
-  decide (5 ≤ u.f0) &&
+  decide (planMinBitVars ≤ u.bitVars) &&
+  decide (u.bitVars ≤ planMaxBitVars) &&
+  decide (planMinF0 ≤ u.f0) &&
   decide (u.f0 < wordVars) &&
-  decide (u.uniformRows = 16) &&
-  decide (u.padBits < 24) &&
+  decide (u.uniformRows = planUniformRows) &&
+  decide (u.padBits < planPadBitsBound) &&
   decide (u.padBits < rowBits) &&
   decide (1 ≤ u.queries) &&
-  decide (u.queries + 5 ≤ 2 ^ u.padBits) &&
+  decide (u.queries + planPadSlack ≤ 2 ^ u.padBits) &&
   decide (1 ≤ u.multiples) &&
-  decide (need24 ≤ 11 * u.multiples) &&
-  decide (11 * (u.multiples - 1) < need24) &&
-  decide (u.queries + u.multiples + 2 ≤ 2 ^ rowBits) &&
+  decide (need24 ≤ planPerColumn * u.multiples) &&
+  decide (planPerColumn * (u.multiples - 1) < need24) &&
+  decide (u.queries + u.multiples + planDeg ≤ 2 ^ rowBits) &&
   decide (1 ≤ u.logInvRate) &&
-  decide (u.logInvRate ≤ 6) &&
+  decide (u.logInvRate ≤ planMaxLogInvRate) &&
   decide (u.profileId = b.reqProfileId) &&
   decide (u.targetTag = b.reqTargetTag) &&
   decide (b.reqQromBits ≤ u.certifiedQromBits) &&
@@ -162,6 +204,9 @@ theorem uniformPlanGuard_sound (b : FixedPointSecurityBudget) (u : UniformPlanCo
       fracSum nodeErrs ≤ Frac.twoNeg b.targetBits) := by
   unfold uniformPlanGuard FixedPointSecurityBudget.reqQromBits FixedPointSecurityBudget.reqRbrBits at hok
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  simp only [planNeedBase, planNeedPerF0, planPerColumn, planUniformRows, planDeg, planMinBitVars,
+    planMaxBitVars, planMinF0, planPadBitsBound, planPadSlack, planMaxLogInvRate,
+    qromRbrMarginBits] at hok
   rcases hok with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hbWf, hbvLo⟩, hbvHi⟩, hf0Lo⟩, hf0Hi⟩, hJ⟩, hpb24⟩, hpbRow⟩,
     hq1⟩, hpad5⟩, hm1⟩, hmLo⟩, hmHi⟩, hcol⟩, hlirLo⟩, hlirHi⟩, hprof⟩, htag⟩, hqrom⟩, hrbr⟩, _⟩
   have hpow5 : 32 ≤ 2 ^ u.f0 := by
@@ -173,7 +218,9 @@ theorem uniformPlanGuard_sound (b : FixedPointSecurityBudget) (u : UniformPlanCo
   have hpin148 : 128 < b.targetBits + b.headroomBits → u.profileId = 2 ∧ u.targetTag = 3 := by
     intro hgt
     unfold FixedPointSecurityBudget.wf FixedPointSecurityBudget.reqQromBits at hbWf
+    simp only [budgetStandardBits] at hbWf
     simp only [hgt, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hbWf
+    simp only [budgetQrom148Bits, profileQrom148, targetTagQrom148] at hbWf
     exact ⟨by omega, by omega⟩
   refine ⟨hJ, hJlt, hpadDiff, hmultEq, hcol, hqrom, hrbr, hpin148, ?_⟩
   intro nodeErrs hlen hall
