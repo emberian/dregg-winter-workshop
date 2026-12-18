@@ -1,27 +1,43 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.PathKey
+import Dreggference.Evm.CallTree
 import Dreggference.Evm.TmplBlock
 import Dsig.Compiler.SlabKey
 
 /-!
-# A block's keys: path templates run in lanes, named by their code
+# A block's keys, computed from code: templates run in lanes
 
 A block's execution is proved as members of one batch
 (`dsig_slab::slab_circuit::verify_slab_circuit_batch`): each member is one template with a count,
-the template written once (`TmplBlock.tmplCircuit`). In the protocol's terms
+the template written once (`TmplBlock.tmplKey`). A receiver that holds the contracts' code (by
+their hashes in the state it follows) is sent no key and keeps no registry: every member names
+its template by code, and the receiver computes the key. In the protocol's terms
 (`Dsig.Compiler.SlabKey`):
 
-* `pathCanon` is the rewriting whose code is a contract's code and a path's shape and whose key
-  is `pathKey` of them (Keccak-f permutations as `keccak-f1600` calls); the one theorem for every
-  code and shape is `pathKey_sound`, whose conclusion is `PathStmt`, under node relations that
-  give `keccak-f1600` the permutation's relation.
+* A template is a whole path (`PathCode`: the code and the path's shape; key `pathKey`) or a
+  basic block (`SegCode`: the code and the block's start pc, nothing else; key `Seg.segKey`).
+  `pathCanon` and `segCanon` are their rewritings; the specification of each is that the code's
+  circuit, with Keccak-f as the permutation, has a witness on the public words, which is what
+  `pathKey_sound`, `Seg.segKey_sound` and `Seg.segKey_inst` start from. `tmplCanon` is the two
+  side by side (`SlabKey.Canon.sum`).
 * `laneKey k n` is `n` lanes of a flat key `k` (its call families one instance each, each made a
   family over the lanes: `TmplBlock.tmplKey`), and `laneKey_proves` says a proof under it proves
-  `k` of every lane's public words (`TmplBlock.tmplKey_sat`).
-* `blockCanon` is `SlabKey.Canon.lanes` of the two: a member's code is a path's code and a count.
-* `path_block` is what a receiver establishes of a block's members when it computes each member's
-  wiring value from the member's code (`SlabKey.planned_block`): `PathStmt` of every lane of
-  every member. The receiver holds no key it was sent and no registry.
+  `k` of every lane's public words (`TmplBlock.tmplKey_sat`). `blockCanon` is
+  `SlabKey.Canon.lanes` of `tmplCanon`: a member's code is a template's code and a count.
+* `block_members` is what the receiver establishes of a block's members when it computes each
+  member's wiring value from the member's code (`SlabKey.planned_block`): every lane of every
+  member has a witness of its template's circuit.
+* `block_trees` reads that as the zkEVM's acceptance: a call tree of frames (`CallTree.KeyTree`)
+  each of whose circuits is a lane of a member (`TreeIn`: a path frame's public words, or every
+  executed basic block's, found among the members' lanes) is `KeyTree.Accepted`, so
+  `CallTree.keyTree_sound`, `CallTreeAcc.keyTree_acc_run` and `TxTreeStmt.treeStmt` apply to it;
+  `block_trees_sound` is the first of them composed.
+
+What the receiver computes per block is one key per distinct template, whatever the lane counts
+(`Dsig.Verifier.WordRowsBlocks.WordSys.weight_eq_items`: a block of lanes is summed in closed
+form). What it checks beside the batch, outside this module: each frame's hand-offs between its
+basic blocks (`Seg.Link`: the handed words through the code-determined route map, as copies of
+the batch's wiring) and the read/write table over the frame's memory records
+(`Seg.chain_mems`).
 -/
 
 namespace Dreggference.Evm.BlockKeys
@@ -30,6 +46,8 @@ open Dsig.Compiler Dsig.Compiler.SlabCircuit
 open Dreggference.Evm.Sym Dreggference.Evm.TmplBlock
 set_option autoImplicit false
 
+/-! ## Templates -/
+
 /-- What a path template's key depends on: the fork's extensions, the contract's code and the
 path's shape. -/
 structure PathCode where
@@ -37,37 +55,75 @@ structure PathCode where
   code : ByteArray
   shape : Shape
 
-/-- What a proof under a path template's key establishes of its public words: the conclusion of
-`pathKey_sound`. -/
-def PathStmt (c : PathCode) (pubIo : List (BitVec 64)) : Prop :=
-  ∃ p, pathPlan c.feats c.code c.shape = some p ∧
-    ∀ env : Env, env.ctx.code = c.code → (∀ f ∈ c.feats, f.get env.ctx.block.rules.opcodes = true) →
-      KeyHyp p.spec pubIo env →
-      (∀ j e, p.spec.outs[j]? = some e →
-        pubNat pubIo (p.spec.nb + 2 * p.spec.nl + j) = (e.eval env).toNat) ∧
-      ∀ s : Frame.State, s.machine.stack = [] → s.machine.memory = .empty →
-        env.store = storeOf env.ctx s →
-        (Res.of (Frame.run ⟨0, env.ctx, s⟩)).Agrees (p.path.run env (strip s))
+/-- What a basic block's key depends on: the fork's extensions, the contract's code and the
+block's start pc. -/
+structure SegCode where
+  feats : List Feature
+  code : ByteArray
+  start : Nat
 
 /-- The key of a path template. -/
 def pathKeyOf (c : PathCode) : SlabKey.Key := SlabKey.Circuit.key (pathKey c.feats c.code c.shape)
+
+/-- The key of a basic block's template. -/
+def segKeyOf (c : SegCode) : SlabKey.Key := SlabKey.Circuit.key (Seg.segKey c.feats c.code c.start)
 
 /-- The node gives the name `keccak-f1600` the Keccak-f permutation's relation. -/
 def KeccakRel (R : SlabKey.Rels) : Prop :=
   ∀ i o, R PanZk.Keccak.KeccakCall.keccakFCo.tag PanZk.Keccak.KeccakCall.keccakFCo.params i o ↔
     PanZk.Keccak.KeccakCall.keccakFCo.Rel i o
 
-/-- **A path template's key as a function of its code and shape** (`SlabKey.Canon`). Who
-discharges `hR`: the node, whose prover for the name `keccak-f1600` enforces the Keccak-f
-permutation (as for `Weth9BlockCircuit.blockCanon`). -/
+theorem segKey_co {feats : List Feature} {code : ByteArray} {start : Nat} :
+    ∀ b ∈ (Seg.segKey feats code start).calls, b.co = PanZk.Keccak.KeccakCall.keccakFCo := by
+  intro b hb
+  unfold Seg.segKey at hb
+  split at hb
+  · exact keyOf_co _ b hb
+  · cases hb
+
+/-- **A path template's key as a function of its code and shape** (`SlabKey.Canon`): a proof
+under it gives a witness of `pathKey` of the code and shape on the public words (the hypothesis
+of `pathKey_sound`). Who discharges `hR`: the node, whose prover for the name `keccak-f1600`
+enforces the Keccak-f permutation (as for `Weth9BlockCircuit.blockCanon`). -/
 def pathCanon (R : SlabKey.Rels) (hR : KeccakRel R) : SlabKey.Canon R PathCode where
-  spec := PathStmt
+  spec := fun c pub => ∃ w, (pathKey c.feats c.code c.shape).Sat pub w
   key := fun c => some (pathKeyOf c)
   sound := by
     intro c k hk
     cases hk
     exact SlabKey.refines_of_circuit R _
-      (fun b hb i o => by rw [pathKey_co b hb]; exact hR i o) _ (fun _ w hw => pathKey_sound hw)
+      (fun b hb i o => by rw [pathKey_co b hb]; exact hR i o) _ (fun _ w hw => ⟨w, hw⟩)
+
+/-- **A basic block's key as a function of its code and start pc** (`SlabKey.Canon`): a proof
+under it gives a witness of `Seg.segKey` of the code and start on the public words (the
+hypothesis of `Seg.segKey_sound` and `Seg.segKey_inst`, and what `Seg.Accepted` asks of every
+stage). Who discharges `hR`: as for `pathCanon`. -/
+def segCanon (R : SlabKey.Rels) (hR : KeccakRel R) : SlabKey.Canon R SegCode where
+  spec := fun c pub => ∃ w, (Seg.segKey c.feats c.code c.start).Sat pub w
+  key := fun c => some (segKeyOf c)
+  sound := by
+    intro c k hk
+    cases hk
+    exact SlabKey.refines_of_circuit R _
+      (fun b hb i o => by rw [segKey_co b hb]; exact hR i o) _ (fun _ w hw => ⟨w, hw⟩)
+
+/-- A template's code: a whole path or a basic block. -/
+abbrev Tmpl := PathCode ⊕ SegCode
+
+/-- The two kinds of template side by side. -/
+def tmplCanon (R : SlabKey.Rels) (hR : KeccakRel R) : SlabKey.Canon R Tmpl :=
+  (pathCanon R hR).sum (segCanon R hR)
+
+/-- The key of a template. -/
+def tmplKeyOf : Tmpl → SlabKey.Key
+  | .inl c => pathKeyOf c
+  | .inr c => segKeyOf c
+
+theorem tmplCanon_key (R : SlabKey.Rels) (hR : KeccakRel R) (t : Tmpl) :
+    (tmplCanon R hR).key t = some (tmplKeyOf t) := by
+  cases t <;> rfl
+
+/-! ## Lanes -/
 
 /-- A key `tmplKey` repeats as it is: no blocks, no lookups, public words among its words, every
 call family one instance on words of the key (`TmplBlock.OneCalls`). -/
@@ -100,44 +156,135 @@ theorem laneKey_proves (R : SlabKey.Rels) (k : SlabKey.Key) (n : Nat) (pub : Lis
     exact ⟨_, tmplKey_sat R k n hb hrd hp (fun b hb' f hf => hone b hb' f hf) hk r hr⟩
   · exact absurd hk.1 (noKey_unsat pub w)
 
-/-- **A block member's key as a function of a path's code and a count**: `n` lanes of the path
-template's key, and every lane's public words satisfy `PathStmt`. -/
-def blockCanon (R : SlabKey.Rels) (hR : KeccakRel R) : SlabKey.Canon R (PathCode × Nat) :=
-  (pathCanon R hR).lanes laneKey lanePub (laneKey_proves R)
+/-- **A block member's key as a function of a template's code and a count**: `n` lanes of the
+template's key. -/
+def blockCanon (R : SlabKey.Rels) (hR : KeccakRel R) : SlabKey.Canon R (Tmpl × Nat) :=
+  (tmplCanon R hR).lanes laneKey lanePub (laneKey_proves R)
 
-theorem blockCanon_spec (R : SlabKey.Rels) (hR : KeccakRel R) (c : PathCode) (n : Nat)
-    (pub : List (BitVec 64)) :
-    (blockCanon R hR).spec (c, n) pub ↔ ∀ r, r < n → PathStmt c (lanePub (pathKeyOf c) r pub) := by
-  simp [blockCanon, SlabKey.Canon.lanes, pathCanon]
+/-- A block's members as the receiver is given them: each a template's code, a count of lanes
+and the member's public words. -/
+abbrev Members := List ((Tmpl × Nat) × List (BitVec 64))
 
-/-- **What a receiver establishes of a block whose members it knows by their codes.** The claim is
-a list of members, each a path's code, a count of lanes and the member's public words. The
+/-- The public words `pub` are a lane of a member with the template `t`. -/
+def Lane (cls : Members) (t : Tmpl) (pub : List (BitVec 64)) : Prop :=
+  ∃ cl ∈ cls, cl.1.1 = t ∧ ∃ r, r < cl.1.2 ∧ lanePub (tmplKeyOf t) r cl.2 = pub
+
+/-- Every lane of every member has a witness of its template's circuit. -/
+def Proved (cls : Members) : Prop :=
+  (∀ c pub, Lane cls (.inl c) pub → ∃ w, (pathKey c.feats c.code c.shape).Sat pub w) ∧
+  ∀ c pub, Lane cls (.inr c) pub → ∃ w, (Seg.segKey c.feats c.code c.start).Sat pub w
+
+/-- **What a receiver establishes of a block whose members it knows by their codes.** The
 receiver computes each member's wiring value at the member's point from the code
-(`SlabKey.expand`: the key is `pathKey` of the code in `n` lanes, evaluated by `wiring`), runs the
-batch verification with the values, and `PathStmt` then holds of every lane of every member.
+(`SlabKey.expand`: the key is the template's key of the code, in `n` lanes, evaluated by
+`wiring`), runs the batch verification with the values, and every lane of every member then has a
+witness of its template's circuit.
 
 Who discharges the hypotheses: `sound` is the batch proof system's soundness with each member's
 key entering as one value (the verifier of `dsig_slab::slab_circuit::verify_slab_circuit_batch`);
 `hlen`, `hval` and `hcheck` are the receiver's computation and check; `hR` the node's prover for
 `keccak-f1600`. -/
-theorem path_block {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : Type} {Bad : Prop}
+theorem block_members {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : Type} {Bad : Prop}
     {wiring : SlabKey.Key → Pt → Val} {points : List (List (BitVec 64)) → Proof → List Pt}
     {check : List (List (BitVec 64)) → Proof → List Val → Prop}
     (sound : ∀ (items : List (SlabKey.Key × List (BitVec 64))) π,
       check (items.map (·.2)) π
         (List.zipWith (fun it x => wiring it.1 x) items (points (items.map (·.2)) π)) →
       Bad ∨ ∀ it ∈ items, it.1.proves R it.2)
-    {cls : List ((PathCode × Nat) × List (BitVec 64))} {π : Proof} {vs : List Val}
+    {cls : Members} {π : Proof} {vs : List Val}
     (hlen : (points (cls.map (·.2)) π).length = cls.length)
     (hval : List.zipWith (fun cl x => SlabKey.expand (blockCanon R hR) wiring cl.1 x) cls
       (points (cls.map (·.2)) π) = vs.map some)
-    (hcheck : check (cls.map (·.2)) π vs) :
-    Bad ∨ ∀ cl ∈ cls, ∀ r, r < cl.1.2 → PathStmt cl.1.1 (lanePub (pathKeyOf cl.1.1) r cl.2) := by
+    (hcheck : check (cls.map (·.2)) π vs) : Bad ∨ Proved cls := by
   refine (SlabKey.planned_block sound (SlabKey.expand_spec (blockCanon R hR) wiring) hlen hval
-    hcheck).imp (fun b => b) fun h cl hcl => ?_
-  exact (blockCanon_spec R hR cl.1.1 cl.1.2 cl.2).1 (h cl hcl)
+    hcheck).imp (fun b => b) fun h => ⟨?_, ?_⟩
+  · rintro c pub ⟨cl, hcl, ht, r, hr, rfl⟩
+    have := h cl hcl (tmplKeyOf cl.1.1) (tmplCanon_key R hR _) r hr
+    rw [ht] at this
+    exact this
+  · rintro c pub ⟨cl, hcl, ht, r, hr, rfl⟩
+    have := h cl hcl (tmplKeyOf cl.1.1) (tmplCanon_key R hR _) r hr
+    rw [ht] at this
+    exact this
+
+/-! ## Frames and call trees -/
+
+/-- A frame's circuits are lanes of the block's members: its path's public words, or each
+executed basic block's. -/
+def FrameIn (cls : Members) (k : KeyFrame) : Prop :=
+  match k.key with
+  | .path sh pub => Lane cls (.inl ⟨k.feats, k.code, sh⟩) pub
+  | .segs stages => ∀ s ∈ stages, Lane cls (.inr ⟨k.feats, k.code, s.start⟩) s.pubIo
+
+theorem frame_accepted {cls : Members} (hp : Proved cls) {k : KeyFrame} (h : FrameIn cls k) :
+    k.Accepted := by
+  obtain ⟨feats, code, key, obs, rd, mem, msize, words⟩ := k
+  cases key with
+  | path sh pub => exact hp.1 ⟨feats, code, sh⟩ pub h
+  | segs stages => exact fun s hs => hp.2 ⟨feats, code, s.start⟩ s.pubIo (h s hs)
+
+mutual
+/-- Every frame of a call tree is among the block's members' lanes. -/
+def TreeIn (cls : Members) : KeyTree → Prop
+  | .node k kids => FrameIn cls k ∧ TreesIn cls kids
+def TreesIn (cls : Members) : List KeyTree → Prop
+  | [] => True
+  | k :: ks => TreeIn cls k ∧ TreesIn cls ks
+end
+
+mutual
+theorem tree_accepted {cls : Members} (hp : Proved cls) : ∀ T : KeyTree, TreeIn cls T → T.Accepted
+  | .node k kids, h => by
+    simp only [TreeIn] at h
+    simp only [KeyTree.Accepted]
+    exact ⟨frame_accepted hp h.1, trees_accepted hp kids h.2⟩
+theorem trees_accepted {cls : Members} (hp : Proved cls) :
+    ∀ ks : List KeyTree, TreesIn cls ks → KeyTree.AllAccepted ks
+  | [], _ => by simp only [KeyTree.AllAccepted]
+  | k :: ks, h => by
+    simp only [TreesIn] at h
+    simp only [KeyTree.AllAccepted]
+    exact ⟨tree_accepted hp k h.1, trees_accepted hp ks h.2⟩
+end
+
+/-- **A block's batch, verified with keys computed from code, accepts every call tree made of its
+lanes.** For the receiver's checks of `block_members`: every call tree each of whose frames is a
+lane of a member (a path frame) or whose executed basic blocks are lanes of members is
+`KeyTree.Accepted`. Who discharges `TreeIn`: the receiver's own reading of where each frame's
+public words sit among the members (member index and lane index per frame or per stage). -/
+theorem block_trees {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : Type} {Bad : Prop}
+    {wiring : SlabKey.Key → Pt → Val} {points : List (List (BitVec 64)) → Proof → List Pt}
+    {check : List (List (BitVec 64)) → Proof → List Val → Prop}
+    (sound : ∀ (items : List (SlabKey.Key × List (BitVec 64))) π,
+      check (items.map (·.2)) π
+        (List.zipWith (fun it x => wiring it.1 x) items (points (items.map (·.2)) π)) →
+      Bad ∨ ∀ it ∈ items, it.1.proves R it.2)
+    {cls : Members} {π : Proof} {vs : List Val}
+    (hlen : (points (cls.map (·.2)) π).length = cls.length)
+    (hval : List.zipWith (fun cl x => SlabKey.expand (blockCanon R hR) wiring cl.1 x) cls
+      (points (cls.map (·.2)) π) = vs.map some)
+    (hcheck : check (cls.map (·.2)) π vs) : Bad ∨ ∀ T : KeyTree, TreeIn cls T → T.Accepted :=
+  (block_members hR sound hlen hval hcheck).imp (fun b => b) fun hp T hT => tree_accepted hp T hT
+
+/-- **And every such call tree's statements are sound for Jaune's run** (`CallTree.Sound`: each
+frame's statement, where it applies, agrees with `Frame.run`). -/
+theorem block_trees_sound {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : Type} {Bad : Prop}
+    {wiring : SlabKey.Key → Pt → Val} {points : List (List (BitVec 64)) → Proof → List Pt}
+    {check : List (List (BitVec 64)) → Proof → List Val → Prop}
+    (sound : ∀ (items : List (SlabKey.Key × List (BitVec 64))) π,
+      check (items.map (·.2)) π
+        (List.zipWith (fun it x => wiring it.1 x) items (points (items.map (·.2)) π)) →
+      Bad ∨ ∀ it ∈ items, it.1.proves R it.2)
+    {cls : Members} {π : Proof} {vs : List Val}
+    (hlen : (points (cls.map (·.2)) π).length = cls.length)
+    (hval : List.zipWith (fun cl x => SlabKey.expand (blockCanon R hR) wiring cl.1 x) cls
+      (points (cls.map (·.2)) π) = vs.map some)
+    (hcheck : check (cls.map (·.2)) π vs) : Bad ∨ ∀ T : KeyTree, TreeIn cls T → T.toCall.Sound :=
+  (block_trees hR sound hlen hval hcheck).imp (fun b => b) fun h T hT => KeyTree.sound T (h T hT)
 
 #assert_std_axioms laneKey_proves
-#assert_std_axioms path_block
+#assert_std_axioms block_members
+#assert_std_axioms block_trees
+#assert_std_axioms block_trees_sound
 
 end Dreggference.Evm.BlockKeys
