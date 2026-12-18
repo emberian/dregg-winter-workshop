@@ -502,18 +502,28 @@ pub(crate) fn group_sums(bs: &[&Block], weights: &Weights, scratch: &mut Scratch
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,avx2")]
 unsafe fn group_sums_512(bs: &[&Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
-    unsafe { group_sums_with::<Avx512, 6>(bs, weights, scratch) }
+    unsafe { group_sums_with::<Avx512, 6, 2>(bs, weights, scratch) }
+}
+
+/// Prototype, unproved, for timing only: the kernel with one weight piece instead of two, the work
+/// of a 192-bit weight held at 30 points (leanVM's shape; the register count is the same, as both
+/// pad to 32 points). Its sums are not a layer's.
+#[cfg(test)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,avx2")]
+pub(crate) unsafe fn group_sums_one_piece_512(bs: &[&Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
+    unsafe { group_sums_with::<Avx512, 6, 1>(bs, weights, scratch) }
 }
 
 #[target_feature(enable = "avx2,gfni")]
 unsafe fn group_sums_256(bs: &[&Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
-    unsafe { group_sums_with::<Avx2, 2>(bs, weights, scratch) }
+    unsafe { group_sums_with::<Avx2, 2, 2>(bs, weights, scratch) }
 }
 
 /// The kernel at width `W`, extending `F` values at a time (6: a half's three products at once; 2:
-/// one product at a time, for sixteen registers).
+/// one product at a time, for sixteen registers), over `H` weight pieces (2; 1 only in the timing
+/// prototype).
 #[inline(always)]
-unsafe fn group_sums_with<W: Width, const F: usize>(bs: &[&Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
+unsafe fn group_sums_with<W: Width, const F: usize, const H: usize>(bs: &[&Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
     unsafe {
         let r = W::R;
         // `acc` register `(h, m, slot)` at quadword `((h r + m) SLOTS + slot) LANES`; the value
@@ -539,7 +549,7 @@ unsafe fn group_sums_with<W: Width, const F: usize>(bs: &[&Block], weights: &Wei
                     let ev0 = W::load(EVAL[0].as_ptr().add(lanes * m));
                     let ev1 = W::load(EVAL[1].as_ptr().add(lanes * m));
                     let mut w = [[W::splat(0); 5]; 2];
-                    for h in 0..2 {
+                    for h in 0..H {
                         for x in 0..5 {
                             w[h][x] = W::load(weights.0[octets[x]][h].as_ptr().add(lanes * m));
                         }
@@ -555,14 +565,14 @@ unsafe fn group_sums_with<W: Width, const F: usize>(bs: &[&Block], weights: &Wei
                         W::store(val(0), e[2]);
                         W::store(val(1), e[4]);
                         W::store(val(2), e[0]);
-                        for h in 0..2 {
+                        for h in 0..H {
                             W::store(val(3 + 3 * h), W::xor(W::mul(e[1], w[h][0]), W::mul(e[3], w[h][1])));
                             W::store(val(4 + 3 * h), W::xor(W::mul(e[3], w[h][2]), W::mul(e[0], w[h][3])));
                             W::store(val(5 + 3 * h), W::mul(e[1], w[h][4]));
                         }
                     }
                     let value = |v: usize| values.add(v * GROUP * lanes) as *const u64;
-                    for h in 0..2 {
+                    for h in 0..H {
                         let dst = acc.add((h * r + m) * SLOTS * lanes);
                         if F == 6 {
                             let v = [value(0), value(1), value(2), value(3 + 3 * h), value(4 + 3 * h), value(5 + 3 * h)];
@@ -580,7 +590,7 @@ unsafe fn group_sums_with<W: Width, const F: usize>(bs: &[&Block], weights: &Wei
         // Back to coefficients, eight slots at a time: a slot's residues summed over its eight
         // positions into a byte per point, the octet's slots sharing a quadword, then `CRT`.
         let mut halves = [[[0u8; N / 8]; SLOTS]; 2];
-        for (h, half) in halves.iter_mut().enumerate() {
+        for (h, half) in halves.iter_mut().enumerate().take(H) {
             for g in 0..SLOTS / 8 {
                 let mut points = [0u64; PADDED];
                 for m in 0..r {

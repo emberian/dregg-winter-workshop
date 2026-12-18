@@ -293,7 +293,20 @@ impl ProductSums {
         unsafe {
             let n_active = self.matrices.len();
             self.stage(bs, &mut s.staged, n_active);
-            self.accumulate_512(&s.staged, n_active, &mut s.acc);
+            self.accumulate_512::<5>(&s.staged, n_active, &mut s.acc);
+            to_bytes(&s.acc, &mut s.out);
+        }
+    }
+
+    /// Prototype, unproved, for timing only: [`Self::block_sums`] with three weight chunks of eight
+    /// bytes instead of five, the work of 24-byte (192-bit) weights. Its sums are not a layer's.
+    #[cfg(test)]
+    #[target_feature(enable = "avx512f,avx512bw,gfni,avx2")]
+    pub(crate) unsafe fn block_sums_narrow_512(&self, s: &mut Scratch, bs: &[&Block]) {
+        unsafe {
+            let n_active = self.matrices.len();
+            self.stage(bs, &mut s.staged, n_active);
+            self.accumulate_512::<3>(&s.staged, n_active, &mut s.acc);
             to_bytes(&s.acc, &mut s.out);
         }
     }
@@ -369,7 +382,7 @@ impl ProductSums {
     /// byte through eight of its matrices at a time ([`accumulate_chunk`]), the accumulators in
     /// registers, two lane bytes per three-way XOR.
     #[inline(always)]
-    unsafe fn accumulate_512(&self, staged: &[V], n_active: usize, acc: &mut [V]) {
+    unsafe fn accumulate_512<const CHUNKS: usize>(&self, staged: &[V], n_active: usize, acc: &mut [V]) {
         unsafe {
             assert!(staged.len() >= STAGED * n_active && acc.len() >= STAGED * WEIGHT_BYTES);
             for pair in 0..STAGED / 2 {
@@ -377,8 +390,10 @@ impl ProductSums {
                 accumulate_chunk::<0>(columns, &self.matrices, pair, acc);
                 accumulate_chunk::<8>(columns, &self.matrices, pair, acc);
                 accumulate_chunk::<16>(columns, &self.matrices, pair, acc);
-                accumulate_chunk::<24>(columns, &self.matrices, pair, acc);
-                accumulate_chunk::<32>(columns, &self.matrices, pair, acc);
+                if CHUNKS > 3 {
+                    accumulate_chunk::<24>(columns, &self.matrices, pair, acc);
+                    accumulate_chunk::<32>(columns, &self.matrices, pair, acc);
+                }
             }
         }
     }

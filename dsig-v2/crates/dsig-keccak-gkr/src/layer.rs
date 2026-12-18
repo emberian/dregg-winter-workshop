@@ -1406,6 +1406,142 @@ mod tests {
         });
     }
 
+    /// Prototype, unproved: the time of one layer's kernels at the field's 320 bits and at the
+    /// shape of 192 bits (skip on one weight piece, products on three weight chunks, the table's
+    /// first three words, the tail passes at three words), in microseconds per permutation for
+    /// the whole proof (24 layers). Run with `--ignored --nocapture`, `DSIG_THREADS=1`,
+    /// `GKR_TIME_LOG` (default 16).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn narrow_field_prototype_timing() {
+        if !(crate::skip_gfni::available() && crate::table_gfni::available()) {
+            eprintln!("needs AVX-512 VBMI and GFNI");
+            return;
+        }
+        let log: usize = std::env::var("GKR_TIME_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        let count = 1usize << log;
+        let mut rng = SplitMix64::new(1);
+        let inputs: Vec<crate::State> = (0..count).map(|_| [(); 25].map(|_| rng.next_u64())).collect();
+        let (trace, _, _) = Trace::build(Variant::Keccak24, &inputs);
+        let shape = Shape::new(log, false);
+        let layer = 3;
+        let weights: Vec<BinExt> = (0..STATE_BITS).map(|_| rand_ext(&mut rng)).collect();
+        let s = rand_ext(&mut rng);
+        let (mu, kappa) = place_weights(s, shape.pack());
+        let basis = PowerBasis::new(s).unwrap();
+        let per = |f: &mut dyn FnMut()| {
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                f();
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            best * 1e6 * 24.0 / count as f64
+        };
+        let groups = shape.groups();
+        // Skip.
+        let wpoly: Vec<Poly5> = weights.iter().map(|&w| basis.to_poly(w)).collect();
+        let sw = crate::skip_gfni::Weights::new(&wpoly);
+        let mut scratch = crate::skip_gfni::Scratch::new();
+        let skip320 = per(&mut || {
+            for g in 0..groups {
+                std::hint::black_box(crate::skip_gfni::group_sums(&group_u(&trace, layer, shape, g), &sw, &mut scratch));
+            }
+        });
+        let skip192 = per(&mut || {
+            for g in 0..groups {
+                // SAFETY: `available` above.
+                std::hint::black_box(unsafe { crate::skip_gfni::group_sums_one_piece_512(&group_u(&trace, layer, shape, g), &sw, &mut scratch) });
+            }
+        });
+        // Products.
+        let kernel = crate::products_gfni::ProductSums::new(&weights);
+        let mut ps = kernel.scratch();
+        let blocks = |b: usize| {
+            let mut bs = group_u(&trace, layer, shape, 2 * b);
+            bs.extend(group_u(&trace, layer, shape, 2 * b + 1));
+            bs
+        };
+        let prod320 = per(&mut || {
+            for b in 0..groups / 2 {
+                kernel.block_sums(&mut ps, &blocks(b));
+            }
+        });
+        let prod192 = per(&mut || {
+            for b in 0..groups / 2 {
+                // SAFETY: `available` above.
+                unsafe { kernel.block_sums_narrow_512(&mut ps, &blocks(b)) };
+            }
+        });
+        // Table.
+        let rho: Vec<BinExt> = (0..shape.skip).map(|_| rand_ext(&mut rng)).collect();
+        let maps = crate::table_gfni::TableMaps::new(&eq_table(&rho), &mu);
+        let mut row = vec![0u64; crate::tail::ROW];
+        let table320 = per(&mut || {
+            for g in 0..groups {
+                maps.row(&group_u(&trace, layer, shape, g), &mut row);
+            }
+        });
+        let table192 = per(&mut || {
+            for g in 0..groups {
+                maps.row_narrow(&group_u(&trace, layer, shape, g), &mut row);
+            }
+        });
+        // Tail passes: sums over quads, then folds of four rows into one, down to one row.
+        let rows = table(&trace, layer, shape, &rho, &mu);
+        let tw = crate::tail::Weights::new(&weights, kappa);
+        let e: Vec<BinExt> = (0..4).map(|_| rand_ext(&mut rng)).collect();
+        let e3: Vec<[u64; 3]> = e.iter().map(|v| [v.0[0].0, v.0[1].0, v.0[2].0]).collect();
+        let wrow: Vec<u64> = (0..crate::tail::ROW).map(|_| rng.next_u64()).collect();
+        fn row_of(buf: &[u64], r: usize) -> &[u64] {
+            &buf[r * crate::tail::ROW..(r + 1) * crate::tail::ROW]
+        }
+        let run_tail = |narrow: bool| {
+            let mut src = rows.to_vec();
+            let mut dst = vec![0u64; src.len() / 4];
+            let mut n = groups;
+            loop {
+                for q in 0..n / 4 {
+                    let quad = [row_of(&src, 4 * q), row_of(&src, 4 * q + 1), row_of(&src, 4 * q + 2), row_of(&src, 4 * q + 3)];
+                    if narrow {
+                        // SAFETY: `available` above (AVX-512 with VPCLMULQDQ on every GFNI-512 CPU we run).
+                        std::hint::black_box(unsafe { crate::tail::k192::quad_sums(&wrow, &wrow, quad) });
+                    } else {
+                        std::hint::black_box(crate::tail::quad_sums(&tw, quad));
+                    }
+                }
+                if n < 16 {
+                    break;
+                }
+                for r in 0..n / 4 {
+                    let from = [row_of(&src, 4 * r), row_of(&src, 4 * r + 1), row_of(&src, 4 * r + 2), row_of(&src, 4 * r + 3)];
+                    let out = &mut dst[r * crate::tail::ROW..(r + 1) * crate::tail::ROW];
+                    if narrow {
+                        // SAFETY: as above.
+                        unsafe { crate::tail::k192::fold(out, &from, &e3) };
+                    } else {
+                        crate::tail::fold(out, &from, &e);
+                    }
+                }
+                n /= 4;
+                core::mem::swap(&mut src, &mut dst);
+            }
+        };
+        let tail320 = per(&mut || run_tail(false));
+        let tail192 = per(&mut || run_tail(true));
+        eprintln!("prototype, unproved: kernel us/perm (24 layers, 2^{log}): 320-bit / 192-bit shape");
+        eprintln!("skip     {skip320:7.3} {skip192:7.3}");
+        eprintln!("products {prod320:7.3} {prod192:7.3}");
+        eprintln!("table    {table320:7.3} {table192:7.3}");
+        eprintln!("tail     {tail320:7.3} {tail192:7.3}");
+        eprintln!(
+            "sum      {:7.3} {:7.3}",
+            skip320 + prod320 + table320 + tail320,
+            skip192 + prod192 + table192 + tail192
+        );
+    }
+
     /// A pack coordinate at zero makes the table round compute `q(1)` directly instead of
     /// dividing by the coordinate; the layer still proves and verifies, and a wrong claim is
     /// still refused there.

@@ -65,11 +65,20 @@ impl TableMaps {
     pub(crate) fn row(&self, bs: &[&Block], out: &mut [u64]) {
         assert!(bs.len() == 4 && out.len() == 5 * BITS && available());
         // SAFETY: `available` found the features.
-        unsafe { self.row_512(bs, out) }
+        unsafe { self.row_512::<5>(bs, out) }
+    }
+
+    /// Prototype, unproved, for timing only: the row's first three words, the work of 24-byte
+    /// (192-bit) values.
+    #[cfg(test)]
+    pub(crate) fn row_narrow(&self, bs: &[&Block], out: &mut [u64]) {
+        assert!(bs.len() == 4 && out.len() == 5 * BITS && available());
+        // SAFETY: `available` found the features.
+        unsafe { self.row_512::<3>(bs, out) }
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni")]
-    unsafe fn row_512(&self, bs: &[&Block], out: &mut [u64]) {
+    unsafe fn row_512<const LIMBS: usize>(&self, bs: &[&Block], out: &mut [u64]) {
         unsafe {
             let perm = _mm512_loadu_si512(TRANSPOSE_8X8.as_ptr().cast());
             let mut inputs = [_mm512_setzero_si512(); IN_BYTES];
@@ -88,7 +97,7 @@ impl TableMaps {
                     }
                 }
                 // Output bytes eight at a time, then back to a word of each position.
-                for limb in 0..OUT_BYTES / 8 {
+                for limb in 0..LIMBS {
                     let mut planes = [_mm512_setzero_si512(); 8];
                     for c in 0..8 {
                         let m = &self.matrices[8 * limb + c];
