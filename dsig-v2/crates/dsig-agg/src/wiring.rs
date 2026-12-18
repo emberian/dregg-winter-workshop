@@ -282,7 +282,14 @@ fn public_columns_with_pad(calls: &[Call], instances: usize, pad_byte: u8) -> Re
     let lanes_ok = |n: usize| n % 8 == 0 && (8..=DIGEST_BYTES).contains(&n);
     // Copies of each call's digest, and the bytes copied.
     let mut copies = vec![(0u32, 0usize); calls.len()];
+    // The first permutation of each call, and the last one's.
+    let mut firsts: Vec<usize> = Vec::with_capacity(calls.len() + 1);
+    let mut last_perm: Vec<u32> = Vec::with_capacity(calls.len());
+    firsts.push(0);
     for (ci, call) in calls.iter().enumerate() {
+        let next = firsts[ci] + call.permutations();
+        firsts.push(next);
+        last_perm.push(next as u32 - 1);
         if call.expect.as_ref().is_some_and(|e| !lanes_ok(e.len())) {
             return Err(WiringError::DigestWidth { call: ci });
         }
@@ -302,100 +309,124 @@ fn public_columns_with_pad(calls: &[Call], instances: usize, pad_byte: u8) -> Re
     if let Some(call) = copies.iter().position(|&(n, _)| n > 1) {
         return Err(WiringError::DigestReused { call });
     }
-    let total = total_permutations(calls);
+    let total = firsts[calls.len()];
     if total > instances {
         return Err(WiringError::TooManyPermutations { needed: total, instances });
     }
-    let mut columns = WiringPub { perms: total, kin: Runs::default(), kout: Runs::default(), bits: Vec::with_capacity(160 * total) };
-    columns.kin.runs.reserve(6 * total);
-    columns.kout.runs.reserve(2 * total);
-    columns.kin.first.reserve(total + 1);
-    columns.kout.first.reserve(total + 1);
-    let mut last_perm: Vec<u32> = Vec::with_capacity(calls.len());
-    let mut pieces: Vec<Piece> = Vec::new();
-    let mut next = 0usize;
-    const ZERO: [u8; STATE_BYTES - RATE] = [0; STATE_BYTES - RATE];
-    for (ci, call) in calls.iter().enumerate() {
-        let n = call.len();
-        let padded = (n / RATE + 1) * RATE;
-        let blocks = padded / RATE;
-        // `pad10*1`: always public bytes after the message.
-        let mut pad = [0u8; RATE];
-        let pad_len = padded - n;
-        pad[0] ^= pad_byte;
-        pad[pad_len - 1] ^= 0x80;
-        pieces.clear();
-        for seg in &call.data {
-            pieces.push(match seg {
-                Seg::Const(b) => Piece::Const(b),
-                Seg::Digest(c, n) => Piece::Copy(*last_perm.get(*c).ok_or(WiringError::ForwardDigest { call: ci })?, *n),
-                Seg::Free(len) => Piece::Free(*len),
-            });
+    // The columns of contiguous ranges of calls, in parallel, concatenated in order.
+    let chunk = calls.len().div_ceil(4 * par::threads()).max(1024);
+    let parts = par::map_range(calls.len().div_ceil(chunk), 1, |k| -> Result<WiringPub, WiringError> {
+        let range = k * chunk..((k + 1) * chunk).min(calls.len());
+        let perms = firsts[range.end] - firsts[range.start];
+        let mut columns = WiringPub { perms, kin: Runs::default(), kout: Runs::default(), bits: Vec::with_capacity(160 * perms) };
+        columns.kin.runs.reserve(6 * perms);
+        columns.kout.runs.reserve(2 * perms);
+        columns.kin.first.reserve(perms);
+        columns.kout.first.reserve(perms);
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut next = firsts[range.start];
+        const ZERO: [u8; STATE_BYTES - RATE] = [0; STATE_BYTES - RATE];
+        for (ci, call) in calls[range.clone()].iter().enumerate().map(|(i, c)| (range.start + i, c)) {
+            let n = call.len();
+            let padded = (n / RATE + 1) * RATE;
+            let blocks = padded / RATE;
+            // `pad10*1`: always public bytes after the message.
+            let mut pad = [0u8; RATE];
+            let pad_len = padded - n;
+            pad[0] ^= pad_byte;
+            pad[pad_len - 1] ^= 0x80;
+            pieces.clear();
+            for seg in &call.data {
+                pieces.push(match seg {
+                    Seg::Const(b) => Piece::Const(b),
+                    Seg::Digest(c, n) => Piece::Copy(*last_perm.get(*c).filter(|_| *c < ci).ok_or(WiringError::ForwardDigest { call: ci })?, *n),
+                    Seg::Free(len) => Piece::Free(*len),
+                });
+            }
+            pieces.push(Piece::Pad(pad_len));
+            let mut walk = pieces.iter().copied().peekable();
+            let mut off = 0usize; // into the current piece
+            for b in 0..blocks {
+                let p = next + b;
+                let sponge = if b > 0 { 1 << KIN_SPONGE } else { 0 };
+                let kin = &mut columns.kin;
+                kin.first.push(kin.runs.len() as u32);
+                let first = kin.runs.len();
+                let mut c = 0usize;
+                while c < RATE {
+                    let piece = *walk.peek().expect("pieces cover the padded message");
+                    let take = (piece.len() - off).min(RATE - c);
+                    match piece {
+                        Piece::Const(bytes) => emit(kin, &mut columns.bits, first, c, take, sponge | 1 << KIN_IS_CONST, 0, 0, Some(&bytes[off..off + take])),
+                        Piece::Copy(perm, _) => emit(kin, &mut columns.bits, first, c, take, sponge | 1 << KIN_COPY, perm, off as u8, None),
+                        Piece::Free(_) => emit(kin, &mut columns.bits, first, c, take, sponge, 0, 0, None),
+                        Piece::Pad(_) => emit(kin, &mut columns.bits, first, c, take, sponge | 1 << KIN_IS_CONST, 0, 0, Some(&pad[off..off + take])),
+                    }
+                    c += take;
+                    off += take;
+                    if off == piece.len() {
+                        walk.next();
+                        off = 0;
+                    }
+                }
+                emit(kin, &mut columns.bits, first, RATE, STATE_BYTES - RATE, sponge | 1 << KIN_IS_CONST, 0, 0, Some(&ZERO));
+                // The layout copies whole lanes of a digest into whole lanes.
+                if kin.runs[first..].iter().any(|r| r.flags >> KIN_COPY & 1 == 1 && (r.start % 8 != 0 || r.len % 8 != 0 || r.link_byte % 8 != 0)) {
+                    return Err(WiringError::Unaligned { call: ci });
+                }
+                let kout = &mut columns.kout;
+                kout.first.push(kout.runs.len() as u32);
+                if b + 1 < blocks {
+                    kout.runs.push(Run { start: 0, len: STATE_BYTES as u8, flags: 1 << KOUT_NEXT, link_byte: 0, link: (p + 1) as u32, bits: NO_BITS });
+                } else {
+                    // Bytes `0..copied` are a copy source, bytes `0..expected` expected: one run per
+                    // stretch with the same flags.
+                    let copied = if copies[ci].0 == 1 { copies[ci].1 } else { 0 };
+                    let expected = call.expect.as_ref().map_or(0, Vec::len);
+                    let (lo, hi) = (copied.min(expected), copied.max(expected));
+                    for (start, end) in [(0, lo), (lo, hi)] {
+                        if start == end {
+                            continue;
+                        }
+                        let mut flags = 0;
+                        if start < copied {
+                            flags |= 1 << KOUT_DIGEST;
+                        }
+                        let mut bits = NO_BITS;
+                        if let Some(e) = call.expect.as_ref().filter(|_| start < expected) {
+                            flags |= 1 << KOUT_IS_ROOT;
+                            bits = columns.bits.len() as u32;
+                            columns.bits.extend_from_slice(&e[start..end]);
+                        }
+                        kout.runs.push(Run { start: start as u8, len: (end - start) as u8, flags, link_byte: 0, link: 0, bits });
+                    }
+                }
+            }
+            next += blocks;
         }
-        pieces.push(Piece::Pad(pad_len));
-        let mut walk = pieces.iter().copied().peekable();
-        let mut off = 0usize; // into the current piece
-        for b in 0..blocks {
-            let p = next + b;
-            let sponge = if b > 0 { 1 << KIN_SPONGE } else { 0 };
-            let kin = &mut columns.kin;
-            kin.first.push(kin.runs.len() as u32);
-            let first = kin.runs.len();
-            let mut c = 0usize;
-            while c < RATE {
-                let piece = *walk.peek().expect("pieces cover the padded message");
-                let take = (piece.len() - off).min(RATE - c);
-                match piece {
-                    Piece::Const(bytes) => emit(kin, &mut columns.bits, first, c, take, sponge | 1 << KIN_IS_CONST, 0, 0, Some(&bytes[off..off + take])),
-                    Piece::Copy(perm, _) => emit(kin, &mut columns.bits, first, c, take, sponge | 1 << KIN_COPY, perm, off as u8, None),
-                    Piece::Free(_) => emit(kin, &mut columns.bits, first, c, take, sponge, 0, 0, None),
-                    Piece::Pad(_) => emit(kin, &mut columns.bits, first, c, take, sponge | 1 << KIN_IS_CONST, 0, 0, Some(&pad[off..off + take])),
-                }
-                c += take;
-                off += take;
-                if off == piece.len() {
-                    walk.next();
-                    off = 0;
-                }
-            }
-            emit(kin, &mut columns.bits, first, RATE, STATE_BYTES - RATE, sponge | 1 << KIN_IS_CONST, 0, 0, Some(&ZERO));
-            // The layout copies whole lanes of a digest into whole lanes.
-            if kin.runs[first..].iter().any(|r| r.flags >> KIN_COPY & 1 == 1 && (r.start % 8 != 0 || r.len % 8 != 0 || r.link_byte % 8 != 0)) {
-                return Err(WiringError::Unaligned { call: ci });
-            }
-            let kout = &mut columns.kout;
-            kout.first.push(kout.runs.len() as u32);
-            if b + 1 < blocks {
-                kout.runs.push(Run { start: 0, len: STATE_BYTES as u8, flags: 1 << KOUT_NEXT, link_byte: 0, link: (p + 1) as u32, bits: NO_BITS });
-            } else {
-                // Bytes `0..copied` are a copy source, bytes `0..expected` expected: one run per
-                // stretch with the same flags.
-                let copied = if copies[ci].0 == 1 { copies[ci].1 } else { 0 };
-                let expected = call.expect.as_ref().map_or(0, Vec::len);
-                let (lo, hi) = (copied.min(expected), copied.max(expected));
-                for (start, end) in [(0, lo), (lo, hi)] {
-                    if start == end {
-                        continue;
-                    }
-                    let mut flags = 0;
-                    if start < copied {
-                        flags |= 1 << KOUT_DIGEST;
-                    }
-                    let mut bits = NO_BITS;
-                    if let Some(e) = call.expect.as_ref().filter(|_| start < expected) {
-                        flags |= 1 << KOUT_IS_ROOT;
-                        bits = columns.bits.len() as u32;
-                        columns.bits.extend_from_slice(&e[start..end]);
-                    }
-                    kout.runs.push(Run { start: start as u8, len: (end - start) as u8, flags, link_byte: 0, link: 0, bits });
-                }
-            }
+        Ok(columns)
+    });
+    let mut columns = WiringPub { perms: total, kin: Runs::default(), kout: Runs::default(), bits: Vec::new() };
+    let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
+    columns.bits.reserve_exact(parts.iter().map(|p| p.bits.len()).sum());
+    for (side, runs) in [(0, &mut columns.kin), (1, &mut columns.kout)] {
+        fn side_of(p: &WiringPub, side: usize) -> &Runs {
+            if side == 0 { &p.kin } else { &p.kout }
         }
-        next += blocks;
-        last_perm.push(next as u32 - 1);
+        runs.runs.reserve_exact(parts.iter().map(|p| side_of(p, side).runs.len()).sum());
+        runs.first.reserve_exact(total + 1);
+        let mut bits_base = 0u32;
+        for p in &parts {
+            let (base, part) = (runs.runs.len() as u32, side_of(p, side));
+            runs.first.extend(part.first.iter().map(|&f| f + base));
+            runs.runs.extend(part.runs.iter().map(|r| Run { bits: if r.bits == NO_BITS { NO_BITS } else { r.bits + bits_base }, ..*r }));
+            bits_base += p.bits.len() as u32;
+        }
+        runs.first.push(runs.runs.len() as u32);
     }
-    columns.kin.first.push(columns.kin.runs.len() as u32);
-    columns.kout.first.push(columns.kout.runs.len() as u32);
+    for p in &parts {
+        columns.bits.extend_from_slice(&p.bits);
+    }
     Ok(columns)
 }
 
@@ -1047,7 +1078,7 @@ fn prove_with_pad(
     let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some((&tab.nibble_lut, &tab.eq_hi)))?;
     st.mark("w.analyze");
     let hp = hi::HiProver::new(&layout, &tab, words, instances);
-    let (hi_rounds, r_hi, family_evals) = hp.rounds(t, &st);
+    let (hi_rounds, r_hi, family_evals, mut tr) = hp.rounds(t, &st);
     #[cfg(debug_assertions)]
     {
         let claim = hi_rounds.iter().zip(&r_hi).fold(constant, |c, (&rp, &r)| round_next(c, rp, r));
@@ -1069,8 +1100,6 @@ fn prove_with_pad(
     }
     let mut weight = y_weight(&layout, &tab, &gammas);
     st.mark("w.y_weight");
-    let mut tr = hp.table_at(&r_hi);
-    st.mark("w.table_at_hi");
     let mut lo_rounds = Vec::with_capacity(ROW_VARS);
     let mut r_lo = Vec::with_capacity(ROW_VARS);
     for _ in 0..ROW_VARS {
@@ -1515,8 +1544,9 @@ mod tests {
             let (layout, _) = analyze(rel, &calls, instances, Some((&tab.nibble_lut, &tab.eq_hi))).unwrap();
             let mut tw = t.clone();
             let want = dense_hi_rounds(&layout, &tab, &words, instances, &mut t);
-            let got = hi::HiProver::new(&layout, &tab, &words, instances).rounds(&mut tw, &crate::stages::Stages::start());
-            assert_eq!(got, want, "instances {instances}");
+            let (rounds, r, evals, tr) = hi::HiProver::new(&layout, &tab, &words, instances).rounds(&mut tw, &crate::stages::Stages::start());
+            assert_eq!((rounds, r.clone(), evals), want, "instances {instances}");
+            assert_eq!(tr, table_at_hi(&words, &eq_table(&r)), "instances {instances}");
         }
     }
 
