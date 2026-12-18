@@ -1,0 +1,214 @@
+import RvLift.Arx.Image
+
+/-!
+# A whole run as a sequence of lifted instances
+
+A guest's run from its ELF's initial state is cut into **instances**: each is one lifted region
+(`RvLift.Arx.lift`), proved by one `ArxCo` instance of its program; a loop body (unrolled) is the
+same region for many instances in a row. Between instances the receiver knows the machine state
+only abstractly (`AState`): the pc, and for each register and each store record either a constant
+or an output word of an earlier instance (`AVal.out k q`: output `q` of instance `k`). Every byte of
+memory that no record holding an output word covers is a constant the receiver knows
+(`AState.byteC`): the ELF's image under the constant stores.
+
+A **plan** (`Seg` list) says how the run is cut: per segment the region (pc, length, branch
+directions), how many instances in a row run it, the input words its program reads (`srcs`), the
+registers it takes as constants (`known`) and the bytes it does not take as constants (`drop`).
+`expand` is what the receiver computes from the ELF and the plan: it lifts each segment's region
+once, with the constants of the abstract state where the segment starts (`segCfg`), and for each
+instance checks that the abstract state agrees with the constants the program was lifted with
+(`AState.check`), computes where each input word comes from (`AState.links`: a constant or an
+earlier output word, which the proof's wiring enforces), the output words it pins (`AState.pins`:
+condition registers to `1`, output bytes to the public output) and the abstract state after it
+(`AState.next`).
+-/
+
+namespace RvLift.Arx
+
+open RvLift RvLift.Isa Dsig.Compiler.Arx
+
+/-- What the receiver knows about a value between instances. -/
+inductive AVal where
+  | const (c : Word)
+  /-- Output word `q` of instance `k`. -/
+  | out (k q : Nat)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The value, given every instance's output words. -/
+def AVal.eval (outs : List (List Word)) : AVal → Word
+  | .const c => c
+  | .out k q => (outs.getD k []).getD q 0
+
+def AVal.isConst : AVal → Bool
+  | .const _ => true
+  | _ => false
+
+structure AState where
+  pc : Word
+  /-- Registers `x0 … x31`. -/
+  regs : List AVal
+  /-- The stores made since the start, newest last, over the ELF's image. -/
+  log : List (Rec AVal)
+  /-- How many bytes of the public output have been written. -/
+  outLen : Nat
+  deriving DecidableEq, Repr
+
+def AState.reg (A : AState) (r : Reg) : AVal := if r = 0 then .const 0 else A.regs.getD r.val (.const 0)
+
+/-- The abstract state at the ELF's entry: every register a constant (`initState`), no stores. -/
+def AState.init (e : Elf) : AState where
+  pc := e.entry.toBitVec
+  regs := (List.range 32).map fun i => if i = 2 then .const ABI.initialSp else .const 0
+  log := []
+  outLen := 0
+
+/-- The byte at `x` when the receiver knows it: the newest store covering it when that store's
+value is a constant, the image's byte when no store covers it. -/
+def AState.byteC (e : Elf) (A : AState) (x : Word) : Option (BitVec 8) :=
+  match A.log.reverse.find? (·.covers x) with
+  | some r => match r.y with
+    | .const c => some (byteOf c (x - r.a).toNat)
+    | .out .. => none
+  | none => some (e.imageByte x)
+
+/-- Where an input word comes from: a register's value; for eight bytes of memory, a constant when
+the receiver knows all eight, else the value of an eight-byte store at exactly that address. -/
+def AState.srcOf (e : Elf) (A : AState) : Src → Option AVal
+  | .reg r => some (A.reg r)
+  | .mem a =>
+    if (List.range 8).all fun i => (A.byteC e (a + BitVec.ofNat 64 i)).isSome then
+      some (.const (Mem.read64 (fun x => (A.byteC e x).getD 0) a))
+    else match A.log.reverse.find? (·.overlaps a 8) with
+      | some r => if r.a = a ∧ r.w = .sd then some r.y else none
+      | none => none
+
+/-- The input words' sources (`none` when one has none). -/
+def AState.links (e : Elf) (A : AState) (srcs : List Src) : Option (List AVal) :=
+  if srcs.all (fun x => (A.srcOf e x).isSome) then some (srcs.map fun x => (A.srcOf e x).getD (.const 0)) else none
+
+/-! ## A segment of the plan -/
+
+/-- `reps` instances in a row of the region of `n` instructions from `pc` along `dirs`, with input
+words `srcs`, constant registers `known`, and the bytes `drop` not taken as constants. -/
+structure Seg where
+  pc : Word
+  n : Nat
+  dirs : List Bool
+  reps : Nat
+  srcs : List Src
+  known : List (Reg × Word)
+  drop : List Word
+  deriving Repr
+
+/-- The lifter's configuration for a segment that starts in state `A`: the ELF's code, and as
+read-only bytes every byte `A` knows except `drop`. -/
+def segCfg (e : Elf) (A : AState) (g : Seg) : Cfg where
+  code := e.codeWord
+  rom := fun x => if g.drop.contains x then none else A.byteC e x
+  srcs := g.srcs
+  known := g.known
+
+/-- `L` with its final registers in a table (the lifter's register file is a chain of one
+closure per write) and its read-only addresses without repeats, which `expand` reads once per
+instance. -/
+def Lifted.flat (L : Lifted) : Lifted :=
+  let regs := (List.finRange 32).toArray.map L.fin.regs
+  let roms := (L.fin.roms.foldl (fun (seen : Std.HashSet Nat × Array Word) x =>
+    if seen.1.contains x.toNat then seen else (seen.1.insert x.toNat, seen.2.push x)) ({}, #[])).2
+  { L with fin := { L.fin with regs := fun r => regs[r.val]!, roms } }
+
+/-- The bytes from the lowest to the end of the highest instruction a region fetched: the first
+byte and the count. Each instruction's four bytes lie inside it. -/
+def codeSpan (pcs : Array Word) : Word × Nat :=
+  match pcs[0]? with
+  | none => (0, 0)
+  | some p0 =>
+    let lo := pcs.foldl (fun m p => if p.toNat < m.toNat then p else m) p0
+    let hi := pcs.foldl (fun m p => if m.toNat < p.toNat then p else m) p0
+    (lo, hi.toNat - lo.toNat + 4)
+
+/-- The receiver's checks before an instance of `L`, lifted with `cfg`: the pc, the known
+registers' constants, no store sharing a byte with the span of the code the region fetched, and
+each byte the program took as a constant known to be that constant. -/
+def AState.check (e : Elf) (A : AState) (cfg : Cfg) (L : Lifted) (pc : Word) : Bool :=
+  let (lo, len) := codeSpan L.fin.pcs
+  A.pc == pc && cfg.known.all (fun p => A.reg p.1 == .const p.2) &&
+    A.log.all (fun r => !r.overlaps lo len) &&
+    L.fin.roms.all (fun x => (cfg.rom x).isSome && A.byteC e x == cfg.rom x)
+
+/-- What the receiver knows of a value of the region's final state after instance `k`: a constant,
+an output word of the instance, or a register the region did not touch. -/
+def symA (L : Lifted) (k : Nat) (A : AState) : Sym → Option AVal
+  | .const c => some (.const c)
+  | .reg i _ => if i ∈ L.prog.outputs then some (.out k (L.prog.outputs.idxOf i)) else none
+  | .init r => some (A.reg r)
+  | .off .. => none
+
+/-- The abstract state after instance `k` of `L`: stores of earlier instances that the instance
+overwrote entirely are dropped. -/
+def AState.next (L : Lifted) (k : Nat) (A : AState) : Option AState :=
+  if (List.finRange 32).all (fun r => (symA L k A (L.fin.rd r)).isSome) &&
+      L.fin.log.all (fun r => (symA L k A r.y).isSome) then
+    some { pc := L.fin.pc
+           regs := (List.range 32).map fun i => if h : i < 32 then (symA L k A (L.fin.rd ⟨i, h⟩)).getD (.const 0)
+             else .const 0
+           log := A.log.filter (fun r => !L.fin.log.any (r.within ·)) ++
+             L.fin.log.map fun r => { r with y := (symA L k A r.y).getD (.const 0) }
+           outLen := A.outLen + L.fin.out.size }
+  else none
+
+/-- The output words the receiver pins: each condition register to `1`, and each output byte the
+region computed to the public byte at its place. Output bytes that are constants are checked here. -/
+def AState.pins (L : Lifted) (A : AState) (pub : List (BitVec 8)) : Option (List (Nat × Word)) :=
+  let outs := L.fin.out.toList.zipIdx
+  if A.outLen + L.fin.out.size ≤ pub.length &&
+      outs.all (fun (y, k) => match y with
+        | .const c => c.setWidth 8 == pub.getD (A.outLen + k) 0
+        | .reg i _ => i ∈ L.prog.outputs
+        | _ => false) then
+    some ((List.range L.fin.conds.size).map (fun q => (q, 1)) ++
+      outs.filterMap fun (y, k) => match y with
+        | .reg i _ => some (L.prog.outputs.idxOf i, (pub.getD (A.outLen + k) 0).setWidth 64)
+        | _ => none)
+  else none
+
+/-! ## The whole plan -/
+
+/-- One instance as the receiver computes it: its segment, its input words' sources and its pinned
+output words. -/
+structure Inst where
+  seg : Nat
+  links : List AVal
+  pins : List (Nat × Word)
+  deriving Repr, Inhabited
+
+/-- `reps` instances of `L` from instance number `k` in state `A`. -/
+def expandReps (e : Elf) (pub : List (BitVec 8)) (gi : Nat) (g : Seg) (cfg : Cfg) (L : Lifted) :
+    Nat → Nat → AState → Array Inst → Option (Nat × AState × Array Inst)
+  | 0, k, A, acc => some (k, A, acc)
+  | r + 1, k, A, acc =>
+    if A.check e cfg L g.pc then do
+      let ls ← A.links e g.srcs
+      let ps ← A.pins L pub
+      let A' ← A.next L k
+      expandReps e pub gi g cfg L r (k + 1) A' (acc.push ⟨gi, ls, ps⟩)
+    else none
+
+/-- The instances of a plan and the abstract state after them, with each segment's lifted region. -/
+def expand (e : Elf) (pub : List (BitVec 8)) (plan : List Seg) : Option (Array Lifted × Array Inst × AState) :=
+  let rec go : List Seg → Nat → Nat → AState → Array Lifted → Array Inst → Option (Array Lifted × Array Inst × AState)
+    | [], _, _, A, Ls, acc => some (Ls, acc, A)
+    | g :: gs, gi, k, A, Ls, acc => do
+      let cfg := segCfg e A g
+      let L := (← lift cfg g.pc g.n g.dirs).flat
+      let (k', A', acc') ← expandReps e pub gi g cfg L g.reps k A acc
+      go gs (gi + 1) k' A' (Ls.push L) acc'
+  go plan 0 0 (AState.init e) #[] #[]
+
+/-- The abstract state at the end of a plan is the exit call with code `0`, all of `pub` written. -/
+def AState.exits (e : Elf) (A : AState) (pub : List (BitVec 8)) : Bool :=
+  decode (e.codeWord A.pc) == some .ecall && A.reg ABI.regA7 == .const ABI.callExit &&
+    A.reg ABI.regA0 == .const 0 && A.outLen == pub.length &&
+    A.log.all fun r => !r.overlaps A.pc 4
+
+end RvLift.Arx
