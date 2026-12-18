@@ -24,11 +24,13 @@ def Sym.val (vs : List Word) : Sym → Word
   | .frame c => s0.reg 2 + c
   | .reg r _ => vs.getD r 0
   | .init r => s0.reg r
+  | .off r _ c w => offVal (vs.getD r 0) c w
 
 /-- A register symbol names a register of `vs`, zero outside its mask. -/
 def Sym.Ok (vs : List Word) : Sym → Prop
   | .reg r nz => r < vs.length ∧ vs.getD r 0 &&& ~~~nz = 0
-  | _ => True
+  | .off r nz _ _ => r < vs.length ∧ vs.getD r 0 &&& ~~~nz = 0
+  | .const _ | .frame _ | .init _ => True
 
 variable {s0}
 
@@ -41,6 +43,12 @@ theorem Sym.ok_append {vs : List Word} (t : List Word) {y : Sym} (h : y.Ok vs) :
     · simp only [List.length_append]; omega
     · rw [getD_append_lt h1]; exact h2
     · exact getD_append_lt h1
+  | off r nz c w =>
+    obtain ⟨h1, h2⟩ := h
+    refine ⟨⟨?_, ?_⟩, ?_⟩
+    · simp only [List.length_append]; omega
+    · rw [getD_append_lt h1]; exact h2
+    · simp only [Sym.val]; rw [getD_append_lt h1]
   | _ => exact ⟨trivial, rfl⟩
 
 /-- The program registers after the builder's ops. -/
@@ -558,6 +566,158 @@ theorem cond_res {op : BOp} {x y : Sym} {p : B × Sym} (h : b.cond op x y = some
       rw [r1.2.2, bit_xor_one] at r2
       simpa [BOp.cond] using Res.seq r1 r2
 
+theorem force_res {y : Sym} {p : B × Sym} (h : b.force y = some p) (hy : y.Ok (b.vals inp)) :
+    Res (s0 := s0) inp b p (y.val s0 (b.vals inp)) := by
+  cases y
+  case off r m c w =>
+    have r1 := addc_res (s0 := s0) hl c (show (Sym.reg r m).Ok (b.vals inp) from hy)
+    cases w
+    · simp only [B.force, Bool.false_eq_true, ite_false, Option.some.injEq] at h
+      subst h; simpa [Sym.val, offVal] using r1
+    · simp only [B.force, ite_true] at h
+      have r2 := shlSar_res (s0 := s0) (r1.nin hl) h r1.2.1
+      rw [r1.2.2, Nat.add_zero, ← sext_lo] at r2
+      exact Res.seq r1 r2
+  all_goals (simp only [B.force, Option.some.injEq] at h; subst h; exact Res.self hy rfl)
+
 end cond
+
+/-! ## Lazy sums and the checks of pending conditions -/
+
+theorem lo32_sext32 (x : BitVec 32) : lo32 (sext32 x) = x := by
+  ext i hi
+  simp [lo32, sext32, BitVec.getElem_signExtend, show i < 64 by omega, hi]
+
+theorem lo32_add (a b : Word) : lo32 (a + b) = lo32 a + lo32 b := BitVec.setWidth_add _ _ (by decide)
+
+theorem lo32_offVal (v c : Word) (w : Bool) : lo32 (offVal v c w) = lo32 (v + c) := by
+  cases w <;> simp [offVal, lo32_sext32]
+
+theorem addiw_offVal (v c : Word) (w : Bool) (imm : BitVec 12) :
+    addiwEval (offVal v c w) imm = offVal v (c + imm.signExtend 64) true := by
+  have hs : lo32 (imm.signExtend 64) = imm.signExtend 32 := by
+    ext k hk
+    simp [lo32, BitVec.getElem_signExtend, show k < 64 by omega]
+  rw [addiwEval, lo32_offVal]
+  simp only [offVal, ite_true]
+  rw [← BitVec.add_assoc, lo32_add (v + c), hs]
+
+theorem shl_sub (x y : Word) (s : Nat) : (x <<< s) - (y <<< s) = (x - y) <<< s := by
+  simp only [BitVec.shiftLeft_eq_mul_twoPow]
+  rw [BitVec.sub_eq_add_neg, BitVec.sub_eq_add_neg, BitVec.add_mul, BitVec.neg_mul]
+
+theorem offVal_shl (v c : Word) (w : Bool) (h : offVal v c w = 0) : (v + c) <<< shW w = 0 := by
+  cases w
+  · simpa [offVal, shW] using h
+  · simp only [offVal, ite_true] at h
+    have h2 : lo32 (v + c) = 0 := by rw [← lo32_sext32 (lo32 (v + c)), h]; rfl
+    have h3 : (v + c).toNat % 2 ^ 32 = 0 := by
+      have := congrArg BitVec.toNat h2
+      simpa [lo32, BitVec.toNat_setWidth] using this
+    simp only [shW, ite_true]
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+    have hd := Nat.div_add_mod (v + c).toNat (2 ^ 32)
+    rw [h3, Nat.add_zero] at hd
+    rw [← hd]
+    generalize (v + c).toNat / 2 ^ 32 = q
+    rw [show 2 ^ 32 * q * 2 ^ 32 = 2 ^ 64 * q by
+      rw [Nat.mul_comm (2 ^ 32) q, Nat.mul_assoc, Nat.mul_comm, show (2 : Nat) ^ 32 * 2 ^ 32 = 2 ^ 64 from rfl]]
+    simp
+
+theorem chk_sound (v a K c : Word) (w : Bool) (hK : K ≠ 0) (h1 : (K - 1).ult ((v - a) <<< shW w) = true)
+    (h2 : ((-c - a) <<< shW w).ult K = true) : offVal v c w ≠ 0 := by
+  intro h0
+  have h3 := offVal_shl v c w h0
+  have e : (v - a) <<< shW w - (-c - a) <<< shW w = (v + c) <<< shW w := by
+    rw [shl_sub]; congr 1; bv_omega
+  rw [h3] at e
+  generalize (v - a) <<< shW w = X at e h1
+  generalize (-c - a) <<< shW w = Y at e h2
+  have e2 : X = Y := by bv_omega
+  subst e2
+  simp only [BitVec.ult, decide_eq_true_eq] at h1 h2
+  have hK' : 0 < K.toNat := by
+    rcases Nat.eq_zero_or_pos K.toNat with h | h
+    · exact absurd (BitVec.eq_of_toNat_eq (by simpa using h)) hK
+    · exact h
+  rw [BitVec.toNat_sub_of_le (by simp [BitVec.le_def]; omega)] at h1
+  simp at h1
+  omega
+
+/-- What appending one op gives: its register holds the op's value, earlier registers keep theirs. -/
+theorem push_spec {inp : List Word} {b : B} (hl : inp.length = b.nin) (op : AOp) :
+    b.Ext (b.push op).1 ∧ inp.length = (b.push op).1.nin ∧ (b.push op).2 < ((b.push op).1.vals inp).length ∧
+    ((b.push op).1.vals inp).getD (b.push op).2 0 = evalOp (b.vals inp) op ∧
+    ∀ j < (b.vals inp).length, ((b.push op).1.vals inp).getD j 0 = (b.vals inp).getD j 0 := by
+  refine ⟨B.push_ext _ _, hl, ?_, push_get hl op, fun j hj => push_get_lt hl op hj⟩
+  rw [push_len hl, B.push_idx hl]; omega
+
+theorem chk_res {inp : List Word} {b : B} (hl : inp.length = b.nin) (k : Chk) (hr : k.r < (b.vals inp).length) :
+    b.Ext (b.chk k).1 ∧ inp.length = (b.chk k).1.nin ∧ (b.chk k).2 < ((b.chk k).1.vals inp).length ∧
+    ((b.chk k).1.vals inp).getD (b.chk k).2 0 =
+      bit ((k.K - 1).ult (((b.vals inp).getD k.r 0 - k.a) <<< shW k.w)) ∧
+    ∀ j < (b.vals inp).length, ((b.chk k).1.vals inp).getD j 0 = (b.vals inp).getD j 0 := by
+  simp only [B.chk]
+  generalize hp1 : (if k.a = 0 then (b, k.r) else b.push (.addc k.r (-k.a))) = p1
+  have s1 : b.Ext p1.1 ∧ inp.length = p1.1.nin ∧ p1.2 < (p1.1.vals inp).length ∧
+      (p1.1.vals inp).getD p1.2 0 = (b.vals inp).getD k.r 0 - k.a ∧
+      ∀ j < (b.vals inp).length, (p1.1.vals inp).getD j 0 = (b.vals inp).getD j 0 := by
+    subst hp1
+    split
+    · rename_i ha
+      exact ⟨B.Ext.refl _, hl, hr, by simp [ha], fun _ _ => rfl⟩
+    · obtain ⟨a1, a2, a3, a4, a5⟩ := push_spec hl (.addc k.r (-k.a))
+      exact ⟨a1, a2, a3, by rw [a4]; simp [evalOp, BitVec.sub_eq_add_neg], a5⟩
+  generalize hp2 : (if k.w = true then p1.1.push (.lin 0 [(p1.2, .shl 32)]) else p1) = p2
+  have s2 : b.Ext p2.1 ∧ inp.length = p2.1.nin ∧ p2.2 < (p2.1.vals inp).length ∧
+      (p2.1.vals inp).getD p2.2 0 = ((b.vals inp).getD k.r 0 - k.a) <<< shW k.w ∧
+      ∀ j < (b.vals inp).length, (p2.1.vals inp).getD j 0 = (b.vals inp).getD j 0 := by
+    obtain ⟨c1, c2, c3, c4, c5⟩ := s1
+    subst hp2
+    split
+    · rename_i hw
+      obtain ⟨a1, a2, a3, a4, a5⟩ := push_spec c2 (.lin 0 [(p1.2, .shl 32)])
+      refine ⟨c1.trans a1, a2, a3, ?_, fun j hj => by rw [a5 j (by obtain ⟨t, ht⟩ := c1.vals (inp := inp); rw [ht]; simp; omega), c5 j hj]⟩
+      rw [a4]; simp only [evalOp, linVal, List.foldl, Sh.eval, shW, hw, ite_true]; rw [c4]; simp
+    · rename_i hw
+      exact ⟨c1, c2, c3, by rw [c4]; simp [shW, hw], c5⟩
+  obtain ⟨d1, d2, d3, d4, d5⟩ := s2
+  obtain ⟨e1, e2, e3, e4, e5⟩ := push_spec d2 (.lin (k.K - 1) [])
+  obtain ⟨f1, f2, f3, f4, f5⟩ := push_spec e2 (.ltu (p2.1.push (.lin (k.K - 1) [])).2 p2.2)
+  have hlt : ∀ j < (b.vals inp).length, j < (p2.1.vals inp).length := by
+    intro j hj; obtain ⟨t, ht⟩ := d1.vals (inp := inp); rw [ht]; simp; omega
+  refine ⟨d1.trans (e1.trans f1), f2, f3, ?_, fun j hj => ?_⟩
+  · rw [f4]
+    simp only [evalOp, ltWord_eq]
+    rw [e4, e5 _ d3, d4]
+    simp [evalOp, linVal]
+  · rw [f5 j (by rw [push_len d2]; have := hlt j hj; omega), e5 j (hlt j hj), d5 j hj]
+
+theorem chks_res {inp : List Word} : ∀ (ks : List Chk) (b : B), inp.length = b.nin →
+    (∀ k ∈ ks, k.r < (b.vals inp).length) →
+    b.Ext (b.chks ks).1 ∧ inp.length = (b.chks ks).1.nin ∧
+    (∀ q ∈ (b.chks ks).2, q < ((b.chks ks).1.vals inp).length) ∧
+    ∀ k ∈ ks, ∃ q ∈ (b.chks ks).2, ((b.chks ks).1.vals inp).getD q 0 =
+      bit ((k.K - 1).ult (((b.vals inp).getD k.r 0 - k.a) <<< shW k.w))
+  | [], b, hl, _ => ⟨B.Ext.refl _, hl, by simp [B.chks], by simp⟩
+  | k :: ks, b, hl, hr => by
+    obtain ⟨c1, c2, c3, c4, c5⟩ := chk_res hl k (hr k (List.mem_cons_self ..))
+    have hlen : (b.vals inp).length ≤ ((b.chk k).1.vals inp).length := by
+      obtain ⟨t, ht⟩ := c1.vals (inp := inp); rw [ht]; simp
+    obtain ⟨i1, i2, i3, i4⟩ := chks_res ks (b.chk k).1 c2
+      (fun k' hk' => Nat.lt_of_lt_of_le (hr k' (List.mem_cons_of_mem _ hk')) hlen)
+    obtain ⟨t, ht⟩ := i1.vals (inp := inp)
+    refine ⟨c1.trans i1, i2, fun q hq => ?_, fun k' hk' => ?_⟩
+    · simp only [B.chks, List.mem_cons] at hq
+      rcases hq with rfl | hq
+      · simp only [B.chks]; rw [ht]; simp; omega
+      · exact i3 q hq
+    · simp only [List.mem_cons] at hk'
+      rcases hk' with rfl | hk'
+      · exact ⟨(b.chk k').2, by simp [B.chks], by simp only [B.chks]; rw [ht, getD_append_lt c3, c4]⟩
+      · obtain ⟨q, hq, hv⟩ := i4 k' hk'
+        refine ⟨q, by simp only [B.chks]; exact List.mem_cons_of_mem _ hq, ?_⟩
+        simp only [B.chks]; rw [hv, c5 _ (hr k' (List.mem_cons_of_mem _ hk'))]
 
 end RvLift.Arx

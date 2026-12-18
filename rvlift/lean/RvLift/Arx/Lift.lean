@@ -16,7 +16,10 @@ the region computes. What the lifter knows about each value is a `Sym`:
   on constants, folded);
 * `frame c`: the stack pointer at entry plus `c` (stack addresses: `x2` at entry is `frame 0`);
 * `reg r nz`: program register `r`, whose bits outside the mask `nz` are zero;
-* `init r`: machine register `r` as it was at entry, never read by the region.
+* `init r`: machine register `r` as it was at entry, never read by the region;
+* `off r m c w`: register `r` (mask `m`) plus the constant `c`, and when `w` the low 32 bits of
+  that sum sign-extended (`offVal`). Adding a constant (`addi`, `addiw`, `mv`) writes no op: the
+  sum is written (`B.force`) only where an operation reads it, or at the region's end.
 
 Loads and stores of eight bytes at stack addresses are **forwarded**: the stack slots the region
 writes are a list of (offset, value) and a load reads the last value stored at its offset, or,
@@ -28,7 +31,12 @@ instructions, AND with a constant and the OR of operands whose possibly-set bits
 (the masks: `slli` then `srliw` then `or` is a rotation) are linear and cost no advice word; an
 addition, a subtraction, an unsigned comparison and the AND or OR of two registers cost one. A
 conditional branch becomes a **condition register**, which must be `1` for the region to go the
-listed way. Instructions the lifter does not take (variable shifts, signed comparisons, other
+listed way. A branch that goes the way of `off r m c w ≠ 0` (a counter tested against zero) writes
+no op: it is a **pending condition**, and at the region's end (`St.finish`) the pending
+conditions on one register are checked together: the values `-c` they exclude form runs of
+consecutive numbers, and one comparison per run (`B.chk`) says the register avoids the whole run.
+A loop body unrolled `k` times whose counter counts down by one checks its exit once, not `k`
+times. Instructions the lifter does not take (variable shifts, signed comparisons, other
 loads and stores, products, `ecall`) end it: `lift` returns `none`.
 
 `RvLift.Arx.Sound` proves that the program's values are the machine's.
@@ -47,7 +55,18 @@ inductive Sym where
   | frame (c : Word)
   | reg (r : Nat) (nz : Word)
   | init (r : Reg)
+  | off (r : Nat) (m c : Word) (w : Bool)
   deriving DecidableEq, Repr, Inhabited
+
+/-- The value of `off r m c w` when register `r` holds `v`. -/
+def offVal (v c : Word) (w : Bool) : Word := if w then sext32 (lo32 (v + c)) else v + c
+
+/-- `off r m c w`, or the register itself when that adds nothing. -/
+def mkOff (r : Nat) (m c : Word) (w : Bool) : Sym := if c = 0 ∧ w = false then .reg r m else .off r m c w
+
+def Sym.isOff : Sym → Bool
+  | .off .. => true
+  | _ => false
 
 /-- An input word: a machine register at entry, or the eight bytes at `sp + o` at entry. -/
 inductive Src where
@@ -185,6 +204,14 @@ def B.shlShr (b : B) (k : Nat) : Sym → Option (B × Sym)
     some (b.emit (.lin 0 [(t, .shr (32 + k))]) ((m <<< 32) >>> (32 + k)))
   | _ => none
 
+/-- A register holding an `off` symbol's value: the sum, then for `w` its sign extension. Every
+other symbol is its own. -/
+def B.force (b : B) : Sym → Option (B × Sym)
+  | .off r m c w =>
+    let p := b.addc r m c
+    if w then p.1.shlSar 0 0 p.2 else some p
+  | y => some (b, y)
+
 /-- `1` when `x < y` unsigned, else `0`. -/
 def B.ltu (b : B) : Sym → Sym → Option (B × Sym)
   | .const x, .const y => some (b, .const (bit (x.ult y)))
@@ -228,8 +255,12 @@ structure St where
   /-- The stack slots written so far: distinct offsets and their values. -/
   log : List (Word × Sym)
   b : B
-  /-- Registers that must be `1`: one per conditional branch. -/
+  /-- Registers that must be `1`: one per conditional branch, and one per run of pending
+  conditions (`St.finish`). -/
   conds : Array Nat
+  /-- Pending conditions `(r, m, c, w)`: `offVal` of register `r` (mask `m`), `c` and `w` is not
+  zero. -/
+  pend : List (Nat × Word × Word × Bool)
   /-- The pcs of the instructions lifted, in order. -/
   pcs : Array Word
 
@@ -325,8 +356,9 @@ def St.branch (σ : St) (op : BOp) (rs1 rs2 : Reg) (imm : BitVec 13) (d : Bool) 
   (σ.b.dirCond op (σ.rd rs1) (σ.rd rs2) d).bind fun p =>
     σ.branchTo p (if d then σ.pc + imm.signExtend 64 else σ.pc + 4)
 
-/-- An instruction's effect on the lifter's state, and the directions left. -/
-def liftInstr (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
+/-- An instruction's effect on the lifter's state, and the directions left, with every operand
+written (`St.forceRegs`). -/
+def liftCore (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
   match i with
   | .jal rd imm =>
     if aligned4 (σ.pc + imm.signExtend 64) then
@@ -360,12 +392,144 @@ def liftInstr (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St 
   | .fence => some ({ σ with pc := σ.pc + 4 }, dirs)
   | _ => (σ.alu i).map fun (rd, b, y) => (σ.wr rd b y, dirs)
 
+/-! ## Constants added lazily, conditions checked late -/
+
+/-- Every register and stack slot holding `y` holds `y'` instead. -/
+def St.subst (σ : St) (y y' : Sym) : St :=
+  { σ with
+    regs := fun r => if σ.regs r = y then y' else σ.regs r
+    log := σ.log.map fun e => if e.2 = y then (e.1, y') else e }
+
+/-- Write the value of an `off` symbol into a register (`B.force`) and use that register wherever
+the symbol was. Every other symbol is left as it is. -/
+def St.force (σ : St) (y : Sym) : Option St :=
+  if y.isOff then (σ.b.force y).map fun p => { σ.subst y p.2 with b := p.1 } else some σ
+
+/-- `St.force` of each register's symbol, in turn. -/
+def St.forceRegs (σ : St) : List Reg → Option St
+  | [] => some σ
+  | r :: rs => (σ.force (σ.rd r)).bind fun σ' => σ'.forceRegs rs
+
+/-- `St.force` of the symbol of each stack slot from the `k`-th, in turn. -/
+def St.forceLog (σ : St) : Nat → Nat → Option St
+  | 0, _ => some σ
+  | n + 1, k =>
+    match σ.log[k]? with
+    | some e => (σ.force e.2).bind fun σ' => σ'.forceLog n (k + 1)
+    | none => some σ
+
+/-- Registers an instruction reads. -/
+def instrReads : Instr → List Reg
+  | .rtype _ _ a b | .rtypew _ _ a b | .branch _ a b _ | .store _ a b _ | .mul _ _ a b | .mulw _ _ a b => [a, b]
+  | .itype _ _ a _ | .shiftiop _ _ a _ | .shiftiwop _ _ a _ | .addiw _ a _ | .jalr _ a _ | .load _ _ a _ => [a]
+  | _ => []
+
+/-- A branch on `x ≠ 0` (`bne x, x0` taken, `beq x, x0` not taken). -/
+def neZero (op : BOp) (d : Bool) : Bool := (op == .bne && d) || (op == .beq && !d)
+
+/-- The instructions that read an `off` symbol without writing it: adding a constant, and a
+branch on it being nonzero, which becomes a pending condition. `none` when the instruction or its
+operand is not of that kind. -/
+def St.lazy (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
+  match i with
+  | .itype .addi rd rs1 imm =>
+    match σ.rd rs1 with
+    | .reg r m => some (σ.wr rd σ.b (mkOff r m (imm.signExtend 64) false), dirs)
+    | .off r m c false => some (σ.wr rd σ.b (mkOff r m (c + imm.signExtend 64) false), dirs)
+    | _ => none
+  | .addiw rd rs1 imm =>
+    match σ.rd rs1 with
+    | .reg r m => some (σ.wr rd σ.b (.off r m (imm.signExtend 64) true), dirs)
+    | .off r m c _ => some (σ.wr rd σ.b (.off r m (c + imm.signExtend 64) true), dirs)
+    | _ => none
+  | .branch op rs1 rs2 imm =>
+    match dirs with
+    | d :: dirs' =>
+      if neZero op d && rs2 == 0 && (!d || aligned4 (σ.pc + imm.signExtend 64)) then
+        match σ.rd rs1 with
+        | .off r m c w =>
+          some ({ σ with pc := (if d then σ.pc + imm.signExtend 64 else σ.pc + 4),
+                         pend := σ.pend ++ [(r, m, c, w)] }, dirs')
+        | _ => none
+      else none
+    | [] => none
+  | _ => none
+
+/-- An instruction's effect on the lifter's state, and the directions left. -/
+def liftInstr (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
+  match σ.lazy i dirs with
+  | some p => some p
+  | none => (σ.forceRegs (instrReads i)).bind fun σ' => liftCore cfg σ' i dirs
+
 /-- Fetch, check and lift the instruction at the pc. -/
 def liftOne (cfg : Cfg) (σ : St) (dirs : List Bool) : Option (St × List Bool) :=
   if aligned4 σ.pc then
     match decode (cfg.code σ.pc) with
     | some i => liftInstr cfg { σ with pcs := σ.pcs.push σ.pc } i dirs
     | none => none
+  else none
+
+/-! ## The region's end -/
+
+/-- `32` for a condition on the low 32 bits, else `0`. -/
+def shW (w : Bool) : Nat := if w then 32 else 0
+
+/-- A check that register `r` avoids a run of values: `((r - a) ≪ shW w) ≥ K`, where `K` is the
+run's length shifted the same way. It implies every pending condition `(r, _, c, w)` whose `-c`
+it covers (`Chk.covers`). -/
+structure Chk where
+  r : Nat
+  w : Bool
+  a : Word
+  K : Word
+  deriving Repr
+
+def Chk.covers (k : Chk) (e : Nat × Word × Word × Bool) : Bool :=
+  e.1 == k.r && e.2.2.2 == k.w && ((-e.2.2.1 - k.a) <<< shW k.w).ult k.K
+
+/-- The check's register: `1` exactly when `K - 1 < (r - a) ≪ shW w`. -/
+def B.chk (b : B) (k : Chk) : B × Nat :=
+  let p1 := if k.a = 0 then (b, k.r) else b.push (.addc k.r (-k.a))
+  let p2 := if k.w then p1.1.push (.lin 0 [(p1.2, .shl 32)]) else p1
+  let p3 := p2.1.push (.lin (k.K - 1) [])
+  p3.1.push (.ltu p3.2 p2.2)
+
+def B.chks (b : B) : List Chk → B × List Nat
+  | [] => (b, [])
+  | k :: ks =>
+    let p := b.chk k
+    let ps := p.1.chks ks
+    (ps.1, p.2 :: ps.2)
+
+/-- Split sorted distinct numbers into runs of consecutive ones: (first, length). -/
+def runsOf : List Nat → List (Nat × Nat)
+  | [] => []
+  | x :: xs =>
+    match runsOf xs with
+    | (y, n) :: rs => if x + 1 = y then (x, n + 1) :: rs else (x, 1) :: (y, n) :: rs
+    | [] => [(x, 1)]
+
+/-- The checks for the pending conditions: per register and width, one per run of the values the
+conditions exclude. `St.finish` checks that they cover every pending condition. -/
+def checksOf (pend : List (Nat × Word × Word × Bool)) : List Chk :=
+  let keys := (pend.map fun e => (e.1, e.2.2.2)).eraseDups
+  keys.flatMap fun (r, w) =>
+    let ns := ((pend.filter fun e => e.1 == r && e.2.2.2 == w).map fun e =>
+      if w then (-e.2.2.1).toNat % 2 ^ 32 else (-e.2.2.1).toNat).eraseDups.mergeSort
+    (runsOf ns).map fun (a, n) => ⟨r, w, BitVec.ofNat 64 a, BitVec.ofNat 64 n <<< shW w⟩
+
+/-- The region's end: one condition register per check of the pending conditions, then every
+register and stack slot written out (no `off` symbol left). -/
+def St.finish (σ : St) : Option St :=
+  let ks := checksOf σ.pend
+  if σ.pend.all (fun e => ks.any (·.covers e)) && ks.all (fun k => k.K != 0 && k.r < σ.b.nin + σ.b.ops.size) then
+    let ps := σ.b.chks ks
+    let σ1 := { σ with b := ps.1, conds := σ.conds ++ ps.2.toArray }
+    (σ1.forceRegs (List.finRange 32)).bind fun σ2 =>
+      (σ2.forceLog σ2.log.length 0).bind fun σ3 =>
+        if (List.finRange 32).all (fun r => !(σ3.rd r).isOff) && σ3.log.all (fun e => !e.2.isOff) then
+          some σ3
+        else none
   else none
 
 /-- `n` instructions from `σ`. -/
@@ -387,6 +551,7 @@ def St.start (cfg : Cfg) (pc : Word) : St where
   log := []
   b := ⟨cfg.srcs.length, #[]⟩
   conds := #[]
+  pend := []
   pcs := #[]
 
 /-- A lifted region. -/
@@ -411,7 +576,7 @@ def outputsOf (σ : St) : List Nat :=
 def lift (cfg : Cfg) (pc : Word) (n : Nat) (dirs : List Bool) : Option Lifted :=
   if slotsOk cfg.slots then
     match liftN cfg n (St.start cfg pc) dirs with
-    | some (σ, []) => some ⟨cfg, σ, ⟨cfg.srcs.length, σ.b.ops.toList, outputsOf σ⟩⟩
+    | some (σ, []) => σ.finish.map fun σ => ⟨cfg, σ, ⟨cfg.srcs.length, σ.b.ops.toList, outputsOf σ⟩⟩
     | _ => none
   else none
 
