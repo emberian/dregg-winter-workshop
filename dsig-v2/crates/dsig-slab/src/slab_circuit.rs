@@ -4415,6 +4415,24 @@ mod tests {
                 after[Op::Permutation12 as usize] - before[Op::Permutation12 as usize],
                 after[Op::ZeroCheck as usize] - before[Op::ZeroCheck as usize],
             );
+            // `SOLANA_COUNT_RUNS=n`: `n` verifies by the compiled sequence (`FlatC.verify`) and `n`
+            // by the Rust sequence it replaced (`verify_transparent_rust`), alternating, with the
+            // least wall time of each.
+            let runs: usize = std::env::var("SOLANA_COUNT_RUNS").map_or(0, |v| v.parse().expect("SOLANA_COUNT_RUNS"));
+            let (mut flat, mut rust) = (f64::INFINITY, f64::INFINITY);
+            for _ in 0..runs {
+                let t0 = Instant::now();
+                verify_transparent_opened(&circuit, &io, context, target, dest, &proof, direct).unwrap();
+                flat = flat.min(t0.elapsed().as_secs_f64() * 1e3);
+                let t0 = Instant::now();
+                let plan = circuit.build_plan(&io).unwrap();
+                let statement = circuit.statement_bytes(&io, context);
+                verify_transparent_rust(&plan, &statement, p.clone(), &proof, direct).unwrap();
+                rust = rust.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            if runs > 0 {
+                println!("[{name}] verify least of {runs}: compiled sequence {flat:.2} ms, Rust sequence {rust:.2} ms (each with its plan)");
+            }
         }
     }
 }
