@@ -785,7 +785,11 @@ fast_loop() {
   while :; do
     t0=$(date +%s); id=$(date +%Y%m%d-%H%M%S)
     until mkdir "$ST/snap.lock" 2>/dev/null; do sleep 1; done   # the test loop copies snap under this lock
-    if rsync -a --delete --itemize-changes "${EXCLUDES[@]}" "$REPO/" "$ST/snap/" 2>> "$ST/serve.log" | grep -q . || [ ! -s "$ST/snap.id" ]; then
+    # The change list goes to a file and is read whole: a reader that exits at the first line
+    # (`| grep -q .`) ends rsync with code 13 as soon as the list outgrows one pipe buffer, and
+    # the snapshot then stops part-way on every pass (2026-12-18: 53,417 paths behind for 30 min).
+    rsync -a --delete --itemize-changes "${EXCLUDES[@]}" "$REPO/" "$ST/snap/" > "$ST/snap.changed" 2>> "$ST/serve.log"
+    if [ -s "$ST/snap.changed" ] || [ ! -s "$ST/snap.id" ]; then
       echo "$id" > "$ST/snap.id"    # the snapshot the next test batch takes
     fi
     rmdir "$ST/snap.lock"
