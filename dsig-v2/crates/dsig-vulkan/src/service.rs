@@ -845,19 +845,25 @@ pub struct ServiceWiringBlocks {
 }
 
 impl ServiceWiringBlocks {
-    /// [`WiringBlocks::count`] on the service's device.
-    pub fn count(client: &GpuClient, lists: Option<CopyLists<'_>>, cover: &[(u32, u32, Option<u32>)], slots: usize) -> Result<(Self, EntryCounts), Error> {
+    /// [`WiringBlocks::touch`] on the service's device.
+    pub fn touch(client: &GpuClient, lists: Option<CopyLists<'_>>, cover: &[(u32, u32)]) -> Result<(Self, Vec<bool>), Error> {
         let lent = lists.map(|l| (Lent::new(l.words), Lent::new(l.subwords), l.factors));
         let cover = cover.to_vec();
-        let (id, counts) = client.call(false, move |s| -> Result<(u64, EntryCounts), Error> {
+        let (id, touched) = client.call(false, move |s| -> Result<(u64, Vec<bool>), Error> {
             // SAFETY: the lender blocks in `call` until this job has finished.
             let lists = lent.as_ref().map(|(w, sw, factors)| unsafe { CopyLists { words: w.get(), subwords: sw.get(), factors: *factors } });
-            let (blocks, counts) = WiringBlocks::count(s.dev.clone(), lists, &cover, slots)?;
+            let (blocks, touched) = WiringBlocks::touch(s.dev.clone(), lists, &cover)?;
             let id = s.id();
             s.wiring.insert(id, blocks);
-            Ok((id, counts))
+            Ok((id, touched))
         })?;
-        Ok((Self { client: client.clone(), id }, counts))
+        Ok((Self { client: client.clone(), id }, touched))
+    }
+
+    /// [`WiringBlocks::count`] on the service's device.
+    pub fn count(&self, slots: &[Option<u32>], n_slots: usize) -> Result<EntryCounts, Error> {
+        let (id, slots) = (self.id, slots.to_vec());
+        self.client.call(false, move |s| s.wiring.get_mut(&id).expect("wiring blocks live").count(&slots, n_slots))
     }
 
     /// [`WiringBlocks::place`] on the service's device.

@@ -614,9 +614,9 @@ fn dense_session_on_streams_and_points_has_the_cpu_messages() {
     }
 }
 
-/// The packed wiring blocks on the device: the copy lists' runs counted and placed by the device
-/// are the host's classification of them (in-word runs of packed blocks by key, the rest left to
-/// the host), and each block's cross sums and the messages of its sum-check on the weights the
+/// The packed wiring blocks on the device: the blocks the copy lists' runs meet, and the runs
+/// counted and placed by the device, are the host's classification of them (in-word runs of
+/// packed blocks by key, the rest left to the host), and each block's cross sums and the messages of its sum-check on the weights the
 /// device builds at the group scales equal the host's, with host entries in bit groups, in the
 /// device's run keys and in groups of their own; one block finishes on the host.
 #[test]
@@ -669,8 +669,24 @@ fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
             }
         }
     }
+    // The blocks the runs meet, then the counts once the packed blocks have their slots.
+    let mut want_touched = vec![false; cover.len()];
+    for (list, n) in [(0usize, 1000usize), (1, 600)] {
+        for k in 0..n {
+            for side in 0..2 {
+                let (pos, len) = if list == 0 { (words_list[2 * k + side] << 6, 64) } else { (subwords_list[3 * k + side], subwords_list[3 * k + 2]) };
+                for (c, b) in cover.iter().enumerate() {
+                    want_touched[c] |= b.0 <= pos + len - 1 && pos <= b.1;
+                }
+            }
+        }
+    }
     let lists = CopyLists { words: &words_list, subwords: &subwords_list, factors };
-    let (mut device, counts) = WiringBlocks::count(&dev, Some(lists), &cover, 3).unwrap();
+    let ranges: Vec<(u32, u32)> = cover.iter().map(|c| (c.0, c.1)).collect();
+    let (mut device, touched) = WiringBlocks::touch(&dev, Some(lists), &ranges).unwrap();
+    assert_eq!(touched, want_touched, "blocks the runs meet");
+    let slots: Vec<Option<u32>> = cover.iter().map(|c| c.2).collect();
+    let counts = device.count(&slots, 3).unwrap();
     let mut over = counts.overflow.expect("the overflow fits");
     over.sort_by_key(|o| (o.list, o.k, o.side));
     want_over.sort_by_key(|o| (o.list, o.k, o.side));
