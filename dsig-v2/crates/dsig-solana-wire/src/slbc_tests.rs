@@ -343,11 +343,11 @@ mod host {
         }
     }
 
-    /// Six blocks over 600 words: four with one rotation template (instance counts 4, 2, 3, 2,
-    /// first words 3, 131, 195, 291, all 3 modulo 16, stride 32; the template has a constant),
-    /// a shifted-word block between them that only the generic path takes (stride 3), and the
-    /// template again at a first word 5 modulo 16. Rotation classes: {0, 1, 3} (three, the most one class takes), {4}, {5}; the
-    /// generic block 2 sits between them in key order.
+    /// Seven blocks over 600 words: five with one rotation template (instance counts 4, 2, 3, 2, 1,
+    /// first words 3, 131, 195, 291, 419, all 3 modulo 16, stride 32; the template has a
+    /// constant), a shifted-word block between them that only the generic path takes (stride 3),
+    /// and the template again at a first word 5 modulo 16. Rotation classes: {0, 1, 3, 4} (four,
+    /// the most one class takes), {5}, {6}; the generic block 2 sits between them in key order.
     fn shared_template_circuit(seed: u64) -> (Slbc, Vec<u64>) {
         const NW: u32 = 600;
         let rot = |c: u32, s: u8| (c, 5u8, s);
@@ -372,7 +372,7 @@ mod host {
             and_rows: vec![[lin(0, &[(0, 1, 3)]), word(1), word(2)]],
             reads: vec![],
         };
-        let rot_blocks = [(3u32, 4u32), (131, 2), (195, 3), (291, 2), (357, 2)];
+        let rot_blocks = [(3u32, 4u32), (131, 2), (195, 3), (291, 2), (357, 2), (419, 1)];
         let mut blocks: Vec<Blk> = rot_blocks.iter().map(|&(off, count)| rot_block(off, count)).collect();
         blocks.insert(2, shifted);
         let c = Slbc {
@@ -418,9 +418,12 @@ mod host {
         let vk = VkView::parse(&payload).expect("parses");
         assert!(vk.wprg.needs_scratch_tail());
         let s = vk.slbc.expect("slbc view");
-        assert_eq!(s.n_blocks, 6);
-        let classes: Vec<_> = (0..6).map(|b| crate::slab::rotation_class_bits(&s, b)).collect();
-        assert_eq!(classes, [Some(0b1011), Some(0b11010), None, Some(0b11000), Some(0b10000), Some(0b100000)]);
+        assert_eq!(s.n_blocks, 7);
+        let classes: Vec<_> = (0..7).map(|b| crate::slab::rotation_class_bits(&s, b)).collect();
+        assert_eq!(
+            classes,
+            [Some(0b11011), Some(0b1011010), None, Some(0b1011000), Some(0b1010000), Some(0b100000), Some(0b1000000)]
+        );
         let ext = extend_slbc_witness(&bytes, &wv).expect("extends");
         assert!(host_rows_hold(&host_rows(&vk), &ext), "honest witness satisfies the lowering");
         let out = prove_slbc_for_sbf(&bytes, &[&wv], &[9; 32]).expect("proves");
