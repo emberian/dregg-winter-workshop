@@ -374,6 +374,124 @@ impl WeightSink for Bound<'_> {
     }
 }
 
+/// [`Cross`] that also records what it is given ([`Recorded`]), so the weights can be bound at the
+/// point of [`Cross::rounds`] without walking the statement a second time.
+pub(crate) struct Tee<'a, 'w> {
+    cross: &'a mut Cross<'w>,
+    rec: &'a mut Recorded,
+}
+impl<'a, 'w> Tee<'a, 'w> {
+    pub fn new(cross: &'a mut Cross<'w>, rec: &'a mut Recorded) -> Self {
+        Self { cross, rec }
+    }
+}
+impl WeightSink for Tee<'_, '_> {
+    fn len(&self) -> usize {
+        self.cross.len()
+    }
+    fn add(&mut self, i: usize, v: BinExt) {
+        if v == BinExt::ZERO {
+            return;
+        }
+        self.cross.add(i, v);
+        let g = self.rec.bit_group(i % 64);
+        self.rec.push(i / 64, g, v);
+    }
+    fn add_word_product(
+        &mut self,
+        bits: &[BinExt],
+        emit: impl FnOnce(&mut dyn FnMut(&[usize], BinExt)),
+    ) {
+        let rec = &mut *self.rec;
+        let g = rec.group(bits.try_into().expect("64 bit weights"));
+        self.cross.add_word_product(bits, |add| {
+            emit(&mut |addresses, value| {
+                if value != BinExt::ZERO {
+                    for &word in addresses {
+                        rec.push(word, g, value);
+                    }
+                }
+                add(addresses, value);
+            })
+        });
+    }
+    fn add_word_grid(&mut self, bits: &[BinExt; 64], base: usize, stride: usize, rows: &[BinExt], words: &[(usize, BinExt)]) {
+        self.cross.add_word_grid(bits, base, stride, rows, words);
+        self.rec.grids.push((*bits, base, stride, rows.to_vec(), words.to_vec()));
+    }
+    fn add_eq(&mut self, z: &[BinExt], scale: BinExt) {
+        self.cross.add_eq(z, scale);
+        self.rec.eqs.push((z.to_vec(), scale));
+    }
+}
+
+/// A walk's weights before the low six variables are bound ([`Tee`]): each word product as its
+/// 64 bit weights (a group) and one `(word, group, value)` entry an address; a single bit as the
+/// group of that bit alone; grids and equality tables as given.
+pub(crate) struct Recorded {
+    groups: Vec<[BinExt; 64]>,
+    /// The group of each single bit `b`, once used.
+    bit_groups: [Option<u32>; 64],
+    words: Vec<u32>,
+    entry_groups: Vec<u32>,
+    values: Vec<BinExt>,
+    grids: Vec<([BinExt; 64], usize, usize, Vec<BinExt>, Vec<(usize, BinExt)>)>,
+    eqs: Vec<(Vec<BinExt>, BinExt)>,
+}
+impl Default for Recorded {
+    fn default() -> Self {
+        Self {
+            groups: Vec::new(),
+            bit_groups: [None; 64],
+            words: Vec::new(),
+            entry_groups: Vec::new(),
+            values: Vec::new(),
+            grids: Vec::new(),
+            eqs: Vec::new(),
+        }
+    }
+}
+impl Recorded {
+    fn group(&mut self, bits: &[BinExt; 64]) -> u32 {
+        self.groups.push(*bits);
+        (self.groups.len() - 1) as u32
+    }
+    fn bit_group(&mut self, b: usize) -> u32 {
+        if let Some(g) = self.bit_groups[b] {
+            return g;
+        }
+        let mut bits = [BinExt::ZERO; 64];
+        bits[b] = BinExt::ONE;
+        let g = self.group(&bits);
+        self.bit_groups[b] = Some(g);
+        g
+    }
+    fn push(&mut self, word: usize, group: u32, value: BinExt) {
+        self.words.push(word as u32);
+        self.entry_groups.push(group);
+        self.values.push(value);
+    }
+
+    /// The weights bound at `low` (the six variables of [`Cross::rounds`]) as [`Bound`] adds them
+    /// over a table of `n_words` words: each entry's value times its group's bit weights at
+    /// `eq(low, .)`, computed across the pool; grids and equality tables as streams.
+    pub fn bind(self, low: &[BinExt], n_words: usize) -> SparseWeights {
+        let mut weights = SparseWeights::new(n_words);
+        let mut bound = Bound::new(low, &mut weights);
+        let scales: Vec<BinExt> =
+            self.groups.iter().map(|bits| bound.eq.iter().zip(bits).fold(BinExt::ZERO, |z, (&a, &b)| z ^ a * b)).collect();
+        for (bits, base, stride, rows, words) in &self.grids {
+            bound.add_word_grid(bits, *base, *stride, rows, words);
+        }
+        for (z, scale) in &self.eqs {
+            bound.add_eq(z, *scale);
+        }
+        let values = par::map_range(self.values.len(), 1 << 12, |k| scales[self.entry_groups[k] as usize] * self.values[k]);
+        weights.points(&self.words, &values);
+        weights
+    }
+}
+
 /// The remaining inner rounds after [`Cross::rounds`], sent through `tx`; the messages as sent,
 /// the point and the table's value there.
 pub(crate) fn finish(
@@ -504,6 +622,53 @@ mod tests {
                 assert_eq!(actual.dense(), expected.dense(), "bound, base {base} stride {stride} rows {n_rows}");
             }
         }
+    }
+
+    /// The weights recorded through [`Tee`] and bound afterwards are the weights [`Bound`] adds
+    /// walking the same calls at the point, and [`Tee`] projects as [`Cross`] alone: single bits,
+    /// word products with repeated addresses, grids of power-of-two and other strides, equality
+    /// tables and the extension basis.
+    #[test]
+    fn recorded_weights_bind_as_the_bound_walk() {
+        let mut tx = BinTranscript::new(b"recorded-weights");
+        let words: Vec<u64> = (0..1usize << 10).map(|i| (i as u64 + 5).wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
+        let n_bits = words.len() * 64;
+        let bits: [BinExt; 64] = tx.challenge_exts(64).try_into().unwrap();
+        let vals = tx.challenge_exts(16);
+        let rows = tx.challenge_exts(40);
+        let grid: Vec<(usize, BinExt)> = vec![(0, vals[0]), (3, vals[1]), (0, vals[2])];
+        let z = tx.challenge_exts(16);
+        fn calls<S: WeightSink>(s: &mut S, bits: &[BinExt; 64], vals: &[BinExt], rows: &[BinExt], grid: &[(usize, BinExt)], z: &[BinExt], n_bits: usize) {
+            for k in 0..12 {
+                s.add((k * 977) % n_bits, vals[k]);
+            }
+            s.add(5, vals[3]);
+            s.add(5, vals[4]);
+            s.add_word_product(bits, |add| {
+                add(&[0], vals[5]);
+                add(&[1, 2], vals[6]);
+                add(&[2, 2, 7], vals[7]);
+                add(&[1000], BinExt::ZERO);
+            });
+            s.add_word_grid(bits, 16, 8, rows, grid);
+            s.add_word_grid(bits, 600, 3, rows, grid);
+            s.add_word_grid(bits, (n_bits / 64) - 100, 8, rows, grid);
+            s.add_eq(z, vals[8]);
+            s.add_extension_product(8, |add| {
+                add(64, vals[9]);
+                add(70, vals[10]);
+            });
+        }
+        let mut cross = Cross::new(&words);
+        calls(&mut cross, &bits, &vals, &rows, &grid, &z, n_bits);
+        let mut tee_cross = Cross::new(&words);
+        let mut rec = Recorded::default();
+        calls(&mut Tee::new(&mut tee_cross, &mut rec), &bits, &vals, &rows, &grid, &z, n_bits);
+        assert_eq!(tee_cross.entries, cross.entries);
+        let point = tx.challenge_exts(6);
+        let mut expected = SparseWeights::new(words.len());
+        calls(&mut Bound::new(&point, &mut expected), &bits, &vals, &rows, &grid, &z, n_bits);
+        assert_eq!(rec.bind(&point, words.len()).dense(), expected.dense());
     }
 
     #[test]

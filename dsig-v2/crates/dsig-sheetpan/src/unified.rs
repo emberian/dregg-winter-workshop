@@ -960,28 +960,22 @@ fn add_frob_words(w_table: &mut (impl WeightSink + ?Sized), mut entries: Vec<(us
 impl<'a> UnifiedStepCo<'a> {
     /// Prove in the mode of `tx`. The proof carries the values as sent; the claim carries the
     /// table's true value. The messages before the table sum-check are sent once. Their weights
-    /// are added twice from the same draws: projected onto the table's low six variables for
-    /// the first six inner rounds, then bound at those rounds' point.
+    /// are added once: projected onto the table's low six variables for the first six inner
+    /// rounds and recorded, then the record is bound at those rounds' point.
     fn prove_tx(&self, table: &Bits<'_>, tx: &mut Tx<'_>) -> Result<(UnifiedStepProof, Vec<Claim>), UnifiedError> {
         assert_eq!(table.words.len()*64,1usize<<table.layout.bit_vars());
         let mut phase = dsig_slab::slab::PhaseTimer::start();
         let sent = self.prove_messages(table, tx)?;
         phase.lap("uni/messages");
-        let mut draws = Vec::new();
         let mut cross = crate::weight_sink::Cross::new(table.words);
-        self.add_weights(table.layout, &sent, &mut |n| {
-            let drawn = tx.draw_challenges(n);
-            draws.extend_from_slice(&drawn);
-            drawn
-        }, &mut cross);
+        let mut recorded = crate::weight_sink::Recorded::default();
+        self.add_weights(table.layout, &sent, &mut |n| tx.draw_challenges(n), &mut crate::weight_sink::Tee::new(&mut cross, &mut recorded));
         let (rounds, point) = cross.rounds(LABEL_UNI_INNER, tx);
         phase.lap("uni/weights projected, six rounds");
-        // One weight per word of the table (80 MiB at 2^27 bits), mostly zero: kept as the streams
-        // and points added, and written whole only where the rounds run (VRAM or an arena buffer).
-        let mut weights = dsig_slab::quad::SparseWeights::new(table.words.len());
-        let mut bound = crate::weight_sink::Bound::new(&point, &mut weights);
-        let mut drawn = draws.iter().copied();
-        self.add_weights(table.layout, &sent, &mut |n| drawn.by_ref().take(n).collect(), &mut bound);
+        // One weight per word of the table (80 MiB at 2^27 bits), mostly zero: the recorded weights
+        // bound at the six rounds' point, kept as streams and points, and written whole only where
+        // the rounds run (VRAM or an arena buffer).
+        let weights = recorded.bind(&point, table.words.len());
         phase.lap("uni/weights bound");
         let (inner, rho, table_val) = crate::weight_sink::finish(
             weights, table.words, LABEL_UNI_INNER, tx, rounds, point,
