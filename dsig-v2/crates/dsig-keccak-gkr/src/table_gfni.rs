@@ -60,14 +60,14 @@ impl TableMaps {
     }
 
     /// The group's row (1600 values) from its four blocks of `u = L(A)`.
-    pub(crate) fn row(&self, bs: &[Block], out: &mut [BinExt]) {
+    pub(crate) fn row(&self, bs: &[&Block], out: &mut [BinExt]) {
         assert!(bs.len() == 4 && out.len() == BITS && available());
         // SAFETY: `available` found the features.
         unsafe { self.row_512(bs, out) }
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni")]
-    unsafe fn row_512(&self, bs: &[Block], out: &mut [BinExt]) {
+    unsafe fn row_512(&self, bs: &[&Block], out: &mut [BinExt]) {
         unsafe {
             let perm = _mm512_loadu_si512(TRANSPOSE_8X8.as_ptr().cast());
             let mut inputs = [_mm512_setzero_si512(); IN_BYTES];

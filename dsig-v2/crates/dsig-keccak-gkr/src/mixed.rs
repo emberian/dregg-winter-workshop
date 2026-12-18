@@ -61,7 +61,7 @@ fn times(w: &Poly5, e: u32, out: &mut Poly6) {
 /// Add row `(y, z)`'s mixed-point sums of the group to `acc` (one per mixed point).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn add_row(
-    bs: &[Block],
+    bs: &[&Block],
     locs: &[(usize, u32)],
     mask: u64,
     wpoly: &[Poly5],
@@ -84,7 +84,7 @@ pub(crate) fn add_row(
 
 #[allow(clippy::too_many_arguments)]
 fn add_row_portable(
-    bs: &[Block],
+    bs: &[&Block],
     locs: &[(usize, u32)],
     mask: u64,
     wpoly: &[Poly5],
@@ -224,7 +224,7 @@ mod x86 {
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "pclmulqdq,ssse3")]
     pub(crate) unsafe fn add_row(
-        bs: &[Block],
+        bs: &[&Block],
         locs: &[(usize, u32)],
         mask: u64,
         wpoly: &[Poly5],
