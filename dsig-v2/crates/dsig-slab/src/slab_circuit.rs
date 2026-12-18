@@ -2202,6 +2202,9 @@ fn verify_slab_circuit_layout(
     dest: Destination,
     proof: &SlabCircuitProof,
 ) -> Result<(), SlabCircuitError> {
+    // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>`; the finish's
+    // parts are `ZkSlabVerifier::finish_with_rows`'s lines.
+    let mut laps = crate::slab::PhaseTimer::start();
     let plan = circuit.build_instance_plan(pub_io, tiled)?;
     if proof.mul_proofs.len() != plan.mul_cos.len()
         || proof.shout_proofs.len() != plan.shout_cos.len()
@@ -2210,22 +2213,28 @@ fn verify_slab_circuit_layout(
     {
         return Err(SlabCircuitError::ProofShape);
     }
+    laps.lap("verify: plan");
     let mut t = BinTranscript::new(TRANSCRIPT_TAG);
     let statement = circuit.statement_bytes(pub_io, context);
     let mut verifier =
         ZkSlabVerifier::new_for_opening(plan.layout.clone(), &plan.shapes(), &proof.opening, &statement, profile, &crate::zk::PlanChoice::Table(dest), &mut t)
             .map_err(SlabCircuitError::Slab)?;
+    laps.lap("verify: bind");
     verifier
         .run_hidden(&plan.word_co, &proof.and_proof, &mut t)
         .map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
+    laps.lap("verify: word rows");
     for (mul, mul_proof) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
         verifier.run_hidden(mul, mul_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::IntMul))?;
+        laps.lap("verify: multiplier");
     }
     for (co, shout_proof) in plan.shout_cos.iter().zip(&proof.shout_proofs) {
         verifier.run_hidden(co, shout_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?;
+        laps.lap("verify: shout");
     }
     for (co, arx_proof) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
         verifier.run_hidden(co, arx_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?;
+        laps.lap("verify: arx program");
     }
     for (co, call_proof) in plan.call_cos.iter().zip(&proof.call_proofs) {
         match (co, call_proof) {
@@ -2233,10 +2242,12 @@ fn verify_slab_circuit_layout(
                 verifier.run_hidden(k, p, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Keccak))?;
             }
         }
+        laps.lap("verify: call");
     }
     verifier
         .run_hidden(&plan.wiring, &proof.wiring_proof, &mut t)
         .map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
+    laps.lap("verify: wiring");
     verifier.finish_slab(&proof.opening, &mut t).map_err(SlabCircuitError::Slab)
 }
 
