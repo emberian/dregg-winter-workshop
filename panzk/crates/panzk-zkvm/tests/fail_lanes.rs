@@ -8,11 +8,12 @@
 //! over each run's 97 input regions from the runtime's entry machine, checks that the four runs
 //! take one path of one shape and that each record is the run the path describes (steps, register
 //! 0, units left), lowers the path's 60 conditions and its register 0 (Lean
-//! `SolanaLift.Path.exitSpec`, `pathCircuit?`: 151 words, 144 AND rows, 3 multiplication rows) and
-//! writes the lane form (`laneForm`: 138 words, 136 AND rows, the 3 multiplication rows on bare
-//! lane words) as `tx104_run0.slbc`, `.keep`, `.forms`, with `withOne` of the circuit and its
-//! definitions (`_plain.slbc`, `.slrn`: the multiplication rows' words by `Def.mul`, the
-//! division's quotient and remainder by `Def.div`) and the four runs' atom values (`.lanes`).
+//! `SolanaLift.Path.exitSpec`, which keeps the 47 conditions no other implies, `pruneConds`;
+//! `pathCircuit?`: 138 words, 118 AND rows, 3 multiplication rows) and writes the lane form
+//! (`laneForm`: 125 words, 110 AND rows, the 3 multiplication rows on bare lane words; stride 128)
+//! as `tx104_run0.slbc`, `.keep`, `.forms`, with `withOne` of the circuit and its definitions
+//! (`_plain.slbc`, `.slrn`: the multiplication rows' words by `Def.mul`, the division's quotient
+//! and remainder by `Def.div`) and the four runs' atom values (`.lanes`).
 //!
 //! A lane's words: [`LoadedSlabCircuit::run`] of the definitions on the atoms (Lean
 //! `lane_run_sat`, now for every path the lowering accepts: that run satisfies the circuit

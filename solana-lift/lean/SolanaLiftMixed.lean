@@ -236,6 +236,7 @@ def liftMain (files : List String) (outDir : Option String) : IO UInt32 := do
   IO.println s!"stores: {(writes L.final).length} into the first region, {(extWrites L.final).length} into further regions; outputs {P.outs.length}"
   for x in L.conds.reverse do IO.println s!"  condition {condStr x}"
   let muls := L.conds.foldl (fun n c => match c with | .jcc _ _ a b _ => n + mulsOf a + mulsOf b) 0
+  IO.println s!"conditions the circuit asserts (no other implies them, `pruneConds`): {P.conds.length} of {L.conds.length}"
   IO.println s!"atoms ({P.atoms.length}): {P.atoms.map eStr}"
   IO.println s!"multiplications or divisions in the conditions: {muls}"
   for x in P.conds do

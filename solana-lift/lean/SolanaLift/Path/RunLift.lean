@@ -1,5 +1,6 @@
 import SolanaLift.Path.CheckedLane
 import SolanaLift.Path.RunDump
+import SolanaLift.Path.Prune
 
 /-!
 # A path of a run, from the machine the runtime entered it in
@@ -226,11 +227,12 @@ theorem run_path {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHand
   obtain ⟨out, k, hk, rel⟩ := run_path_rel slots hsys ran cu hok hknown hbud hc
   exact ⟨out, k, hk, rel.regs 0 (by omega), rel.cu⟩
 
-/-- The path a run's exit asks the circuit to prove: the run's conditions and its register 0.
+/-- The path a run's exit asks the circuit to prove: the run's conditions (those no other implies,
+`pruneConds`) and its register 0.
 A run that returns an error code leaves nothing else the runtime keeps: `Svm.bpfExecute`
 returns the transaction context it was given and `.fail (programError code)`. -/
 def exitSpec (ver : Version) (final : St) (conds : List Cond) : PathSpec :=
-  { ver, conds, outs := [final.regs[0]!] }
+  { ver, conds := pruneConds conds, outs := [final.regs[0]!] }
 
 /-- **A satisfied exit circuit is a run of the reference machine.** For a run of the executor to
 the outermost exit (`ran`), the circuit of its conditions and register 0 (`hc`), and any public
@@ -258,7 +260,7 @@ theorem run_lowerPath {image : LoadedElf} {prog : VerifiedProgram} {sys : Syscal
       out.regs[0]!.toBitVec = ((exitSpec prog.version final conds).outputs pubIo).getD 0 0#64 ∧
       out.cu.toInt = cu.toInt - final.used := by
   obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hsat (spaceEnv prog space) rfl hin
-  obtain ⟨out, k, hrun, hr0, hcu⟩ := run_path slots hsys ran cu hok hknown hbud hconds
+  obtain ⟨out, k, hrun, hr0, hcu⟩ := run_path slots hsys ran cu hok hknown hbud (pruneConds_holds hconds)
   refine ⟨out, k, hrun, ?_, hcu⟩
   have := houts 0 (by simp [exitSpec])
   rw [this, hr0]
@@ -332,11 +334,11 @@ theorem extPiece_byte (ρ : Env) (cx : Ctx) (final : St) (p : Nat × Nat × MemW
   rw [mkCat_eval, E.eval, window_byte _ _ _ _ _ _ _ _ _ i hi,
     getD8 (fun m => ((final.cell cx (.ext p.1) (p.2.1 + m)).eval ρ).toUInt8) 0 i (by omega)]
 
-/-- The path a successful run asks the circuit to prove: its conditions, register 0, one word
+/-- The path a successful run asks the circuit to prove: its conditions (`pruneConds`), register 0, one word
 per store into the first input region (`writes`, `pieceE`), then one per store into a further
 region (`extWrites`, `extPiece`). -/
 def writeSpec (cx : Ctx) (final : St) (conds : List Cond) : PathSpec :=
-  { ver := cx.ver, conds,
+  { ver := cx.ver, conds := pruneConds conds,
     outs := final.regs[0]! ::
       ((writes final).map (pieceE cx final) ++ (extWrites final).map (extPiece cx final)) }
 
@@ -385,7 +387,7 @@ theorem run_lowerWrites {image : LoadedElf} {prog : VerifiedProgram} {sys : Sysc
         (∀ p ∈ extWrites final, ¬ (p.1 = r ∧ p.2.1 ≤ j ∧ j < p.2.1 + p.2.2.bytes.toNat)) →
         (out.mem.extRegions[r]!).data.get! j = space.get! (sh.rest[r].off + j)) := by
   obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hsat (spaceEnv prog space) rfl hin
-  obtain ⟨out, k, hrun, rel⟩ := run_path_rel slots hsys ran cu hok hknown hbud hconds
+  obtain ⟨out, k, hrun, rel⟩ := run_path_rel slots hsys ran cu hok hknown hbud (pruneConds_holds hconds)
   refine ⟨out, k, hrun, ?_, rel.cu, ?_, ?_, ?_, ?_⟩
   · rw [houts 0 (by simp [writeSpec]), rel.regs 0 (by omega)]
     rfl
