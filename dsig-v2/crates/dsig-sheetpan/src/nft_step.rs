@@ -230,7 +230,7 @@ fn is_receipt_nullifier(nf: &Digest50) -> bool {
 }
 
 /// A block of the 400-bit slot circuit that satisfies all 22 rows and stands for no receipt.
-fn filler_slot() -> [u64; SLOT_WORDS] {
+pub fn filler_slot() -> [u64; SLOT_WORDS] {
     let mut slot = [0u64; SLOT_WORDS];
     let prev = [0u64; 7];
     let next = [1u64, 0, 0, 0, 0, 0, 0];

@@ -129,6 +129,7 @@ pub use streaming_vole::{
     check_signed_range, checked_const_int_vec_signed, verify_frozen_checkpoint,
 };
 pub use wiring::{Wiring, WiringError, WiringPart, WiringProof, WordWiring, WordWiringProof};
+pub use wiring_lean::WiringWeight;
 pub use word_ops::{
     MaskCode, PackedWordTerm, RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, SimdWordAndCo,
     SimdWordAndProof, UniformWordBlock, WordAndCo, WordAndProof, WordBlockRef, WordSystem,

@@ -50,7 +50,7 @@ mod line_poly;
 mod pin_gate;
 #[path = "prefix/uniform.rs"]
 mod uniform;
-pub use standard::{Accepted, Count, Cycle, Deferred, Held, Recorded, Size};
+pub use standard::{Accepted, Coord, Count, Cycle, Deferred, Held, Recorded, Size};
 
 fn reason(e: impl std::fmt::Debug) -> String {
     format!("{e:?}")

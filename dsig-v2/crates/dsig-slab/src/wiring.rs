@@ -2139,15 +2139,10 @@ impl Wiring {
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, WiringError> {
         let n = layout.bit_vars();
         self.header_in(layout, &mut PublicHeader::new(t), generated)?;
-        let cover = cover(layout);
-        let touched = self.touched_blocks(&cover);
-        let blocks: Vec<(usize, usize)> = (0..cover.len()).filter(|&i| touched[i]).map(|i| cover[i]).collect();
+        let (blocks, words, bw) = self.receiver_words(layout);
         if proof.parts.len() != blocks.len() || blocks.iter().zip(&proof.parts).any(|(&(_, vars), part)| part.rounds.len() != vars) {
             return Err(WiringError::Shape);
         }
-        let mut words = words(self, n);
-        let bw = words.len();
-        words.extend(blocks.iter().flat_map(|&(off, vars)| [off as u64, vars as u64]));
         let mut sent: Vec<BinExt> = proof.parts.iter().map(|p| p.sum).collect();
         for part in &proof.parts {
             sent.extend(part.rounds.iter().flatten());
@@ -2167,6 +2162,28 @@ impl Wiring {
 }
 
 impl Wiring {
+    /// The compiled receiver's statement on `layout`: the touched blocks of [`cover`] in order,
+    /// the words `WiringC.receive` reads (`words`, then each touched block's offset and
+    /// variables) and the number of words before the block list. They are functions of the
+    /// wiring and the layout alone, so a proof's run (`ReceiverRun`) has exactly these words.
+    pub(crate) fn receiver_words(&self, layout: &Layout) -> (Vec<(usize, usize)>, Vec<u64>, usize) {
+        let cover = cover(layout);
+        let touched = self.touched_blocks(&cover);
+        let blocks: Vec<(usize, usize)> = (0..cover.len()).filter(|&i| touched[i]).map(|i| cover[i]).collect();
+        let mut words = words(self, layout.bit_vars());
+        let bw = words.len();
+        words.extend(blocks.iter().flat_map(|&(off, vars)| [off as u64, vars as u64]));
+        (blocks, words, bw)
+    }
+
+    /// The compiled receiver's statement as a [`crate::slab_circuit::ReceiverRun`] records it:
+    /// `(a, b, words)`, `a` the words before the block list and `b` the touched blocks. A verified
+    /// cycle leaf's recorded rows are emitted from these (`leaf-rows wiring`), before any proof.
+    pub fn receiver_statement(&self, layout: &Layout) -> (u64, u64, Vec<u64>) {
+        let (blocks, words, bw) = self.receiver_words(layout);
+        (bw as u64, blocks.len() as u64, words)
+    }
+
     /// This wiring's run of the flat verifier (`crate::flat_lean`): its header's words (the word
     /// [`WIREGEN2`] when `generated`, else its lists), the receiver's words with the touched blocks
     /// appended (`a` the words before them, `b` their number), and each block's claim, its value
@@ -2188,15 +2205,10 @@ impl Wiring {
         if h.drew() {
             return Err(WiringError::Shape);
         }
-        let cover = cover(layout);
-        let touched = w.touched_blocks(&cover);
-        let blocks: Vec<(usize, usize)> = (0..cover.len()).filter(|&i| touched[i]).map(|i| cover[i]).collect();
+        let (blocks, words, bw) = w.receiver_words(layout);
         if proof.parts.len() != blocks.len() || blocks.iter().zip(&proof.parts).any(|(&(_, vars), part)| part.rounds.len() != vars) {
             return Err(WiringError::Shape);
         }
-        let mut words = words(w, n);
-        let bw = words.len();
-        words.extend(blocks.iter().flat_map(|&(off, vars)| [off as u64, vars as u64]));
         let mut sent: Vec<BinExt> = proof.parts.iter().map(|p| p.sum).collect();
         for part in &proof.parts {
             sent.extend(part.rounds.iter().flatten());
@@ -2922,12 +2934,7 @@ mod compact_wiring_tests {
         let plan = circuit.build_plan(&io).unwrap();
         let (layout, w) = (&plan.layout, &plan.wiring);
         let n = layout.bit_vars();
-        let cover = cover(layout);
-        let touched = w.touched_blocks(&cover);
-        let blocks: Vec<(usize, usize)> = (0..cover.len()).filter(|&i| touched[i]).map(|i| cover[i]).collect();
-        let mut words = words(w, n);
-        let bw = words.len();
-        words.extend(blocks.iter().flat_map(|&(off, vars)| [off as u64, vars as u64]));
+        let (blocks, words, bw) = w.receiver_words(layout);
         let vars: usize = blocks.iter().map(|&(_, v)| v).sum();
         let sends = 2 * blocks.len() + 2 * vars;
         let mut rng = XofRng::from_seed([0x3b; 32]);

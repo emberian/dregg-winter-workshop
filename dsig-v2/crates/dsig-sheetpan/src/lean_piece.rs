@@ -932,6 +932,15 @@ impl Template {
 }
 
 impl Piece {
+    /// The variables of the segment a piece made of one row region is installed over
+    /// (`RowBinExtRegion::segment_vars`); `None` for any other piece.
+    pub fn region_segment_vars(&self) -> Option<usize> {
+        match self.items.as_slice() {
+            [Item::Region { region, .. }] => Some(region.segment_vars()),
+            _ => None,
+        }
+    }
+
     /// Register every row and link with piece-local segment `i` mapped to
     /// `segs[i]`, and fill what they define in `words`, in order.
     pub fn install(
