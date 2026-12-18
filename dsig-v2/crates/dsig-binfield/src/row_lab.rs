@@ -287,6 +287,7 @@ impl RowState {
                 }],
                 pow_nonce,
                 canopies: vec![],
+                digest_width: crate::merkle::DigestWidth::W48,
             },
             observe(&right, &w, &r, &indices),
         ))
