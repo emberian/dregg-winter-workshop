@@ -8,7 +8,7 @@ tiling weight `t_k` of a claim at the batch point; `pieceSelectors` the
 pieces' selector factors it reads. This file proves that they compute
 `Dsig.Verifier.ClaimBatchSpec.Shape.weight` (`Layout::terms` and
 `Term::weight_at`, the weight `ClaimBatchSpec.shape_claim_batch_sound` is
-about) of the layout the closing parameters spell (`Closing.shape`), and so
+about) of the layout the closing parameters spell (`layout`), and so
 instantiates `TransparentClosingSpec.TilingSpec`.
 
 * The constant-folded operations (`coMul_spec`, `coNot_spec`, `coAdd_spec`,
@@ -26,9 +26,9 @@ instantiates `TransparentClosingSpec.TilingSpec`.
   factor times, per piece, its weight, the shared lane factor
   `eq(z_{<6}, ρ_{<6})`, `eq` of its point and its selector factor, with the
   segments and pieces whose constant factor is zero skipped.
-* `twVal_eq`: **`twVal` is `Shape.weight` of `shape C`**, the layout the
+* `twVal_eq`: **`twVal` is `Shape.weight` of `layout C`**, the layout the
   parameters spell, when `Closing.ok` accepts them; `closingTiling` is then
-  `TilingSpec` for that weight, and `shape_wf` the layout's well-formedness
+  `TilingSpec` for that weight, and `layout_wf` the layout's well-formedness
   that `ClaimBatchSpec.shape_claim_batch_sound` requires. -/
 
 namespace PanZk.Zkvm.TransparentClosingTiling
@@ -863,7 +863,7 @@ def convSeg (seg : TSeg) : Dsig.Verifier.ClaimBatchSpec.Seg := ⟨seg.sel * 2 ^ 
 
 /-- **The layout the closing parameters spell**, as `ClaimBatchSpec` reads a
 `dsig_slab::layout::Layout`. -/
-def shape (C : Closing) : Dsig.Verifier.ClaimBatchSpec.Shape :=
+def layout (C : Closing) : Dsig.Verifier.ClaimBatchSpec.Shape :=
   ⟨C.claimVars, C.committedVars, C.tiling.isSome, (C.tiling.getD []).map convSeg⟩
 
 theorem eqP_eqPt : ∀ (z ρ : List BinExt320), eqP z ρ = ClaimBatch.eqPt z ρ
@@ -1055,32 +1055,32 @@ theorem seg_terms (cw nc : Nat) (zv ρ : List BinExt320) (hzv : zv.length = cw) 
 
 /-- **The program's weight is the layout's**: for parameters `Closing.ok`
 accepts, a claim point of `claimVars` values and a batch point of
-`committedVars`, `twVal` is `Shape.weight` of `shape C`. -/
+`committedVars`, `twVal` is `Shape.weight` of `layout C`. -/
 theorem twVal_eq (C : Closing) (hok : C.ok = true) (zv ρ : List BinExt320) (hzv : zv.length = C.claimVars)
-    (hρ : ρ.length = C.committedVars) : twVal zv ρ C.tiling = (shape C).weight zv ρ := by
+    (hρ : ρ.length = C.committedVars) : twVal zv ρ C.tiling = (layout C).weight zv ρ := by
   unfold Dsig.Verifier.ClaimBatchSpec.Shape.weight Dsig.Verifier.ClaimBatchSpec.Shape.terms
   cases ht : C.tiling with
   | none =>
-    have hti : (shape C).tiled = false := by simp [shape, ht]
+    have hti : (layout C).tiled = false := by simp [layout, ht]
     rw [hti]
     show eqP zv ρ = 1 * ClaimBatch.weightPt (ClaimBatch.eqPairs zv) ρ + 0
     rw [ClaimBatch.weightPt_eqPairs, ← eqP_eqPt]; grind
   | some segs =>
-    have hti : (shape C).tiled = true := by simp [shape, ht]
+    have hti : (layout C).tiled = true := by simp [layout, ht]
     rw [hti]
     simp only [↓reduceIte]
-    rw [show (shape C).segs = segs.map convSeg by simp [shape, ht], termsPt_flatMap, List.map_map]
+    rw [show (layout C).segs = segs.map convSeg by simp [layout, ht], termsPt_flatMap, List.map_map]
     show sumL (segs.map (segV zv ρ)) = _
     congr 1
     refine List.map_congr_left fun seg hseg => ?_
     exact (seg_terms C.claimVars C.committedVars zv ρ hzv hρ seg (ok_segs hok ht seg hseg)).symm
 
 /-- **`pieceSelectors` and `tilingWeight` compute the layout's tiling weight**:
-`TransparentClosingSpec.TilingSpec` for `Shape.weight` of `shape C`, for
+`TransparentClosingSpec.TilingSpec` for `Shape.weight` of `layout C`, for
 parameters `Closing.ok` accepts (which `TransparentClosing.parse` requires
 before the emitter builds the step). -/
 def closingTiling (S : Streams) (C : Closing) (hok : C.ok = true) :
-    TilingSpec S C (fun z ρ => (shape C).weight z ρ) where
+    TilingSpec S C (fun z ρ => (layout C).weight z ρ) where
   Sel ρ sels s := Sels S (C.tiling.getD []) ρ sels s
   mono _ _ _ _ _ hE h := Sels.mono hE h
   sel _ _ _ h hp _ := pieceSelectors_spec h _ hp
@@ -1106,17 +1106,17 @@ theorem pieceVars_convL (L : List (Nat × Cover)) : Tiling.Piece.vars (convL L) 
 
 /-- **The layout is well formed** (`ClaimBatchSpec.Shape.WF`, a hypothesis of
 `shape_claim_batch_sound`) for parameters `Closing.ok` accepts. -/
-theorem shape_wf (C : Closing) (hok : C.ok = true) : (shape C).WF := by
+theorem layout_wf (C : Closing) (hok : C.ok = true) : (layout C).WF := by
   refine ⟨fun hti => ?_, fun s hs => ?_⟩
   · have ht : C.tiling = none := by
       cases h : C.tiling with
       | none => rfl
-      | some _ => simp [shape, h] at hti
+      | some _ => simp [layout, h] at hti
     exact (ok_untiled hok ht).symm
   · cases ht : C.tiling with
-    | none => simp [shape, ht] at hs
+    | none => simp [layout, ht] at hs
     | some segs =>
-      simp only [shape, ht, Option.getD_some, List.mem_map] at hs
+      simp only [layout, ht, Option.getD_some, List.mem_map] at hs
       obtain ⟨seg, hseg, rfl⟩ := hs
       obtain ⟨h6, hv, -, hps⟩ := ok_segs hok ht seg hseg
       refine ⟨h6, hv, fun pl hpl => ?_⟩
@@ -1138,6 +1138,6 @@ theorem shape_wf (C : Closing) (hok : C.ok = true) : (shape C).WF := by
 
 #assert_std_axioms coMul_spec coAdd_spec coEqV_spec eqBits_spec eqKj_eqAt prefixEq_spec selector_spec
   pieceSelectors_spec eqP_loop eqP_foldlM pieceWeight_spec loop_model tilingWeight_spec seg_terms twVal_eq
-  shape_wf
+  layout_wf
 
 end PanZk.Zkvm.TransparentClosingTiling
