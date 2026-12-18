@@ -23,7 +23,7 @@
 #
 # Every remote job runs under swarm-build with a memory cap, detached (nohup setsid timeout),
 # with a PID file holding timeout's PID, the leader of the job's process group, inside a build slot
-# (swarm-slot); no job starts on a box with under 60 GB free on its root disk.
+# (swarm-slot); no job starts on a box with under 20 GB free on its root disk.
 
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -54,7 +54,7 @@ log() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" >> "$ST/serve.log"; }
 # ---------------------------------------------------------------------------------------------
 hdest() { case $1 in hbox) echo hbox ;; persvati) echo persvati-lan ;; esac; }
 hroot() { case $1 in hbox) echo /home/hbox/lanes/dww-integ ;; persvati) echo /home/ember/mdpool/dww-integ ;; esac; }
-hfloor() { case $1 in hbox) echo 60 ;; persvati) echo 60 ;; esac; }   # GB free on / below which no job starts
+hfloor() { case $1 in hbox) echo 20 ;; persvati) echo 20 ;; esac; }   # GB free on / below which no job starts
 SSHO=(-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
   -o ControlMaster=auto -o "ControlPath=$ST/cm-%h" -o ControlPersist=10m)
 # Every call is bounded: a wedged connection (the Mac's session crashed at 12:11 and the shared
@@ -105,11 +105,11 @@ EOS
   removed=$(grep '^removed ' <<< "$out" | cut -d' ' -f2- | tr '\n' ' ')
   if [ -n "$removed" ]; then
     log "tree: removed my own $removed on hbox; my tree is now $(cat "$ST/tree-size.hbox") GB"
-    "$REPO/scripts/board" post integrator all "integrator: cleaned my own build output on hbox ($removed$( [ -n "${1:-}" ] && echo "; hbox was under its 60 GB floor" || echo "; my tree was over its $TREE_CAP GB cap")); my tree is now $(cat "$ST/tree-size.hbox") GB. The next batch rebuilds what it needs." > /dev/null 2>&1
+    "$REPO/scripts/board" post integrator all "integrator: cleaned my own build output on hbox ($removed$( [ -n "${1:-}" ] && echo "; hbox was under its 20 GB floor" || echo "; my tree was over its $TREE_CAP GB cap")); my tree is now $(cat "$ST/tree-size.hbox") GB. The next batch rebuilds what it needs." > /dev/null 2>&1
   fi
 }
 
-# Under the floor (60 GB free on /), no job of the integrator starts on that box. On hbox it first
+# Under the floor (20 GB free on /), no job of the integrator starts on that box. On hbox it first
 # cleans its own tree (tree_trim force, at most once an hour); if that is not enough, it waits, the
 # verdict's header says so, and the root hears once. Nothing that is not the integrator's own is touched.
 disk_wait() { # box
