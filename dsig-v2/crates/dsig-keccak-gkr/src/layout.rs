@@ -13,6 +13,41 @@ pub use dsig_field::keccak::bitsliced::STATE_BITS;
 /// `u64` words per padded state (`2048 / 64 = 32`: words `0..25` hold `State`, `25..32` are zero).
 pub const WORDS_PER_STATE: usize = ROWS / 64;
 
+/// Fewest instance variables of a block of a committed batch past its first ([`instance_blocks`]):
+/// one pack of sixteen.
+pub const MIN_BLOCK_VARS: usize = 4;
+
+/// The GKR blocks of a committed batch of `count` permutations, as `(offset, log2 size)`: the
+/// binary digits of `count` rounded up to a multiple of `2^g`, `g = max(MIN_BLOCK_VARS,
+/// floor(log2 count) - 7)`, in decreasing size, so every offset is a multiple of its block's size.
+/// One block of `count` when `count` is a power of two; otherwise at most eight blocks and fewer
+/// than `max(16, count / 128)` padding instances (293,020 permutations: `2^18 + 2^15 + 2^11`,
+/// 3,940 padding, where one power of two pads 231,268).
+pub fn instance_blocks(count: usize) -> Vec<(usize, usize)> {
+    assert!(count > 0, "a batch has a permutation");
+    let padded = if count.is_power_of_two() {
+        count
+    } else {
+        let g = (count.ilog2() as usize).saturating_sub(7).max(MIN_BLOCK_VARS);
+        count.next_multiple_of(1 << g)
+    };
+    let mut blocks = Vec::with_capacity(padded.count_ones() as usize);
+    let mut offset = 0;
+    for v in (0..usize::BITS as usize).rev().filter(|&v| (padded >> v) & 1 == 1) {
+        blocks.push((offset, v));
+        offset += 1 << v;
+    }
+    blocks
+}
+
+/// Instances of the committed `Input || Output` table of a batch of `count` permutations: its
+/// blocks' cover ([`instance_blocks`]) rounded up to a power of two. Past the blocks the table is
+/// zero words.
+pub fn table_instances(count: usize) -> usize {
+    let &(offset, v) = instance_blocks(count).last().expect("a block");
+    (offset + (1 << v)).next_power_of_two()
+}
+
 
 /// Which Keccak permutation batch a proof discharges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

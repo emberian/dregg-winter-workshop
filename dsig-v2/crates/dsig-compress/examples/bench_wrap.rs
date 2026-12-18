@@ -86,7 +86,7 @@ fn main() {
             }
             println!(
                 "2^{log_b} perms  BinPcs {target:?}: gkr {:.1} + commitment and opening {:.1} = {:.1} KiB; prove {prove_ms:.0} ms, verify {best:.1} ms (best of 5)",
-                kib(proof.gkr.proof_size_bytes()),
+                kib(proof.gkr_size_bytes()),
                 kib(50 + proof.pcs.to_bytes().len()),
                 kib(proof.to_bytes().len()),
             );

@@ -682,7 +682,7 @@ impl ProofBytes {
 impl CertificateProof {
     pub fn bytes(&self) -> ProofBytes {
         let batch = self.batch.to_bytes().len();
-        let gkr = self.batch.gkr.proof_size_bytes();
+        let gkr = self.batch.gkr_size_bytes();
         let hints = self.hints.iter().map(|h| h.map_or(0, |d| d.len())).sum();
         ProofBytes { hints, gkr, pcs: batch - gkr, wiring: self.wiring.byte_len() }
     }

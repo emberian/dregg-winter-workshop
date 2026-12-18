@@ -459,7 +459,7 @@ impl ProofBytes {
 impl AggregateProof {
     pub fn bytes(&self) -> ProofBytes {
         let batch = self.batch.to_bytes().len();
-        let gkr = self.batch.gkr.proof_size_bytes();
+        let gkr = self.batch.gkr_size_bytes();
         ProofBytes { hints: Hint::BYTES * self.hints.len(), gkr, pcs: batch - gkr, wiring: self.wiring.byte_len() }
     }
 
