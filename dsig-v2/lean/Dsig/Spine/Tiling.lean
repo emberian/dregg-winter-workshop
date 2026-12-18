@@ -360,6 +360,38 @@ theorem mle_tiledView (pieces : List (Piece × List Bool)) (W : List Bool → R)
     rw [ClaimBatch.mle_add_fn, hT, ih (fun T' h => hwf T' (by simp [h])) (fun T' h => hz T' (by simp [h]))]
     rfl
 
+/-- A Boolean coordinate as a field element. -/
+def boolR (b : Bool) : R := if b then one else zero
+
+/-- At a point of Boolean coordinates the extension is the table's entry. -/
+theorem mle_bools : ∀ (bs : List Bool) (F : List Bool → R), mle (bs.map boolR) F = F bs
+  | [], _ => rfl
+  | false :: bs, F => by
+    show add (mle (bs.map boolR) (fun x => F (false :: x)))
+      (mul zero (sub (mle (bs.map boolR) (fun x => F (true :: x))) (mle (bs.map boolR) (fun x => F (false :: x)))))
+      = F (false :: bs)
+    rw [mle_bools bs, mle_bools bs]
+    field_alg
+  | true :: bs, F => by
+    show add (mle (bs.map boolR) (fun x => F (false :: x)))
+      (mul one (sub (mle (bs.map boolR) (fun x => F (true :: x))) (mle (bs.map boolR) (fun x => F (false :: x)))))
+      = F (true :: bs)
+    rw [mle_bools bs, mle_bools bs]
+    field_alg
+
+/-- **A claim on an aligned block of a table is a claim on the table.** The block whose top
+coordinates are the bits `sel` (its selector) holds `x ↦ W (x ++ sel)`; its extension at `p` is
+`W`'s at `p` followed by `sel`'s bits. `dsig_keccak_gkr::lift_block_point`: a GKR block of a
+committed Keccak batch at instance offset `o`, size `2^v`, proves claims on its own
+`Input || Output` tables; the opening checks them on the batch's one table at the block's point,
+the bits of `o >> v` and the `Input`/`Output` bit appended. -/
+theorem mle_block_lift (p : List R) (sel : List Bool) (W : List Bool → R) :
+    mle (p ++ sel.map boolR) W = mle p (fun x => W (x ++ sel)) := by
+  rw [mle_append]
+  congr 1
+  funext x
+  exact mle_bools sel (fun y => W (x ++ y))
+
 /-- **A claim on the logical table is the linear claim of its pieces on `W`.** -/
 theorem tiled_claim_iff (pieces : List (Piece × List Bool)) (W : List Bool → R) (z : List R) (v : R)
     (hwf : ∀ T ∈ pieces, Piece.WF T.1) (hz : ∀ T ∈ pieces, z.length = Piece.vars T.1) :
