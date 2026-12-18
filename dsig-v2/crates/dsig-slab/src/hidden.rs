@@ -48,7 +48,7 @@
 //! that view. The rest is the opening's own zero knowledge for linear queries.
 
 use dsig_binfield::zk_masks::SparseQuery;
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 use dsig_field::Field;
 use dsig_field::rng::XofRng;
 
@@ -58,30 +58,31 @@ use crate::slab::{Bits, Claim};
 pub(crate) const LABEL_PRODUCTS: &[u8] = b"dsig-spine/hidden/products";
 pub(crate) const LABEL_OPENED: &[u8] = b"dsig-spine/hidden/opened";
 
-/// A value of the verifier's algebra: sums and multiples by public scalars.
-pub trait Val: Clone + From<BinExt> + core::ops::Add<Output = Self> + core::ops::Mul<BinExt, Output = Self> {
+/// A value of the verifier's algebra over the challenge field `E`: sums and multiples by public
+/// scalars.
+pub trait Val<E: ChallengeField = BinExt>: Clone + From<E> + core::ops::Add<Output = Self> + core::ops::Mul<E, Output = Self> {
     /// What the transcript binds of the value: the value itself in the clear, the public constant
     /// part of a carried one (the claim batch absorbs its claims' values so).
-    fn public_part(&self) -> BinExt;
+    fn public_part(&self) -> E;
 }
 
-impl Val for BinExt {
-    fn public_part(&self) -> BinExt {
+impl<E: ChallengeField> Val<E> for E {
+    fn public_part(&self) -> E {
         *self
     }
 }
 
-/// The verifier's side of a mode.
-pub trait Algebra {
-    type V: Val;
+/// The verifier's side of a mode, over the challenge field `E`.
+pub trait Algebra<E: ChallengeField = BinExt> {
+    type V: Val<E>;
     /// Values the prover sent, as the proof carries them, in the order it sent them: absorbed
     /// under `label` and lifted.
-    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<Self::V>;
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[E]) -> Vec<Self::V>;
     /// The product of two values.
     fn mul(&mut self, a: Self::V, b: Self::V) -> Self::V;
     /// One sum-check round: the next claim from the running `claim`, the round's message and its
     /// challenge (`dsig_field::sumcheck::reduce_round`).
-    fn reduce_round(&mut self, claim: Self::V, msg: &[Self::V], degree: usize, r: BinExt) -> Option<Self::V>;
+    fn reduce_round(&mut self, claim: Self::V, msg: &[Self::V], degree: usize, r: E) -> Option<Self::V>;
     /// State that `x` is zero. `false` when it is known not to be.
     #[must_use = "a check that is known to fail must refuse the proof"]
     fn zero(&mut self, x: Self::V) -> bool;
@@ -90,42 +91,42 @@ pub trait Algebra {
 /// The transparent mode: values are field elements and a check is an equality.
 pub struct Plain;
 
-impl Algebra for Plain {
-    type V = BinExt;
+impl<E: ChallengeField> Algebra<E> for Plain {
+    type V = E;
 
     #[inline]
-    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<BinExt> {
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[E]) -> Vec<E> {
         t.absorb_ext(label, sent);
         sent.to_vec()
     }
 
     #[inline]
-    fn mul(&mut self, a: BinExt, b: BinExt) -> BinExt {
+    fn mul(&mut self, a: E, b: E) -> E {
         a * b
     }
 
     #[inline]
-    fn reduce_round(&mut self, claim: BinExt, msg: &[BinExt], degree: usize, r: BinExt) -> Option<BinExt> {
+    fn reduce_round(&mut self, claim: E, msg: &[E], degree: usize, r: E) -> Option<E> {
         dsig_field::sumcheck::reduce_round(claim, msg, degree, r)
     }
 
     #[inline]
-    fn zero(&mut self, x: BinExt) -> bool {
-        x == BinExt::ZERO
+    fn zero(&mut self, x: E) -> bool {
+        x == E::ZERO
     }
 }
 
 /// Replay `vars` sum-check rounds of `degree` against `claim` in the mode of `a`; the point and
 /// the reduced claim. In the transparent mode this is `dsig_field::sumcheck::verify_rounds`.
-pub fn verify_rounds<A: Algebra>(
+pub fn verify_rounds<E: ChallengeField, A: Algebra<E>>(
     a: &mut A,
     t: &mut BinTranscript,
     label: &[u8],
     mut claim: A::V,
-    msgs: &[Vec<BinExt>],
+    msgs: &[Vec<E>],
     vars: usize,
     degree: usize,
-) -> Option<(Vec<BinExt>, A::V)> {
+) -> Option<(Vec<E>, A::V)> {
     if msgs.len() != vars {
         return None;
     }
@@ -135,7 +136,7 @@ pub fn verify_rounds<A: Algebra>(
             return None;
         }
         let m = a.recv(t, label, msg);
-        let r = t.challenge_ext();
+        let r = t.challenge_field::<E>();
         claim = a.reduce_round(claim, &m, degree, r)?;
         point.push(r);
     }
@@ -146,21 +147,21 @@ pub fn verify_rounds<A: Algebra>(
 /// `g(X) = c0 + c1 X + c2 X^2` in the mode of `a`; the point and the reduced claim. In
 /// characteristic 2 the round claim `g(0) + g(1)` is `c1 + c2`, which fixes `c1`, so
 /// `g(r) = c0 + (claim + c2 + c2 r) r`.
-pub fn verify_quad_rounds<A: Algebra>(
+pub fn verify_quad_rounds<E: ChallengeField, A: Algebra<E>>(
     a: &mut A,
     t: &mut BinTranscript,
     label: &[u8],
     mut claim: A::V,
-    rounds: &[[BinExt; 2]],
+    rounds: &[[E; 2]],
     vars: usize,
-) -> Option<(Vec<BinExt>, A::V)> {
+) -> Option<(Vec<E>, A::V)> {
     if rounds.len() != vars {
         return None;
     }
     let mut point = Vec::with_capacity(vars);
     for msg in rounds {
         let m = a.recv(t, label, msg);
-        let r = t.challenge_ext();
+        let r = t.challenge_field::<E>();
         claim = m[0].clone() + (claim + m[1].clone() + m[1].clone() * r) * r;
         point.push(r);
     }
@@ -263,15 +264,15 @@ impl HiddenShape {
     }
 }
 
-enum Pads<'a> {
+enum Pads<'a, E> {
     Plain,
-    Committed(&'a [BinExt]),
+    Committed(&'a [E]),
     /// Capture the padded values in send order for a second witness to explain.
     #[cfg(test)]
-    Recording { pads: &'a [BinExt], view: &'a mut Vec<BinExt> },
+    Recording { pads: &'a [E], view: &'a mut Vec<E> },
     /// The padded values are given (`view`); the pads that explain them are collected.
     #[cfg(any(test, feature = "hiding-check"))]
-    Explained { view: &'a [BinExt], pads: Vec<BinExt> },
+    Explained { view: &'a [E], pads: Vec<E> },
 }
 
 /// Restricted public-header binding view of a [`BinTranscript`], usable **only** before the
@@ -381,40 +382,40 @@ impl<'a> PublicHeader<'a> {
     }
 }
 
-/// The prover's channel: where a coprocessor sends its field elements.
-pub struct Tx<'a> {
+/// The prover's channel: where a coprocessor sends its elements of the challenge field `E`.
+pub struct Tx<'a, E: ChallengeField = BinExt> {
     t: &'a mut BinTranscript,
-    pads: Pads<'a>,
+    pads: Pads<'a, E>,
     next: usize,
     short: bool,
     header_bound: bool,
 }
 
-impl<'a> Tx<'a> {
+impl<'a, E: ChallengeField> Tx<'a, E> {
     /// The transparent channel: values are absorbed as they are.
     pub fn plain(t: &'a mut BinTranscript) -> Self {
         Self { t, pads: Pads::Plain, next: 0, short: false, header_bound: false }
     }
 
     /// The hiding channel: the `i`-th value sent is absorbed as `value + pads[i]`.
-    pub fn padded(t: &'a mut BinTranscript, pads: &'a [BinExt]) -> Self {
+    pub fn padded(t: &'a mut BinTranscript, pads: &'a [E]) -> Self {
         Self { t, pads: Pads::Committed(pads), next: 0, short: false, header_bound: false }
     }
 
     #[cfg(test)]
-    pub(crate) fn recording(t: &'a mut BinTranscript, pads: &'a [BinExt], view: &'a mut Vec<BinExt>) -> Self {
+    pub(crate) fn recording(t: &'a mut BinTranscript, pads: &'a [E], view: &'a mut Vec<E>) -> Self {
         Self { pads: Pads::Recording { pads, view }, ..Self::padded(t, pads) }
     }
 
     /// A channel that sends `view[i]` as its `i`-th value whatever the prover computed, and
     /// collects the pad that explains it ([`Tx::explained_pads`]).
     #[cfg(any(test, feature = "hiding-check"))]
-    pub(crate) fn explaining(t: &'a mut BinTranscript, view: &'a [BinExt]) -> Self {
+    pub(crate) fn explaining(t: &'a mut BinTranscript, view: &'a [E]) -> Self {
         Self { t, pads: Pads::Explained { view, pads: Vec::new() }, next: 0, short: false, header_bound: false }
     }
 
     #[cfg(any(test, feature = "hiding-check"))]
-    pub(crate) fn explained_pads(self) -> Vec<BinExt> {
+    pub(crate) fn explained_pads(self) -> Vec<E> {
         match self.pads {
             Pads::Explained { pads, .. } => pads,
             _ => Vec::new(),
@@ -435,19 +436,19 @@ impl<'a> Tx<'a> {
 
     /// Draw one Fiat–Shamir challenge from the transcript.
     #[inline]
-    pub fn draw_challenge(&mut self) -> BinExt {
-        self.t.challenge_ext()
+    pub fn draw_challenge(&mut self) -> E {
+        self.t.challenge_field()
     }
 
     /// Draw `count` Fiat–Shamir challenges from the transcript.
     #[inline]
-    pub fn draw_challenges(&mut self, count: usize) -> Vec<BinExt> {
-        self.t.challenge_exts(count)
+    pub fn draw_challenges(&mut self, count: usize) -> Vec<E> {
+        self.t.challenge_fields(count)
     }
 
-    fn pad(&mut self, vals: &[BinExt]) -> Vec<BinExt> {
+    fn pad(&mut self, vals: &[E]) -> Vec<E> {
         if self.short {
-            return vec![BinExt::ZERO; vals.len()];
+            return vec![E::ZERO; vals.len()];
         }
         let at = self.next;
         let source = match &mut self.pads {
@@ -468,13 +469,13 @@ impl<'a> Tx<'a> {
             Some(p) => vals.iter().zip(p).map(|(&v, &p)| v + p).collect(),
             None => {
                 self.short = true;
-                vec![BinExt::ZERO; vals.len()]
+                vec![E::ZERO; vals.len()]
             }
         }
     }
 
     /// Send `vals`: absorbed under `label` as sent. Returns what the proof carries.
-    pub fn send(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt> {
+    pub fn send(&mut self, label: &[u8], vals: &[E]) -> Vec<E> {
         let sent = self.pad(vals);
         self.t.absorb_ext(label, &sent);
         #[cfg(test)]
@@ -488,24 +489,24 @@ impl<'a> Tx<'a> {
     /// pad: each must already be masked by committed randomness that the coprocessor uses nowhere
     /// else in the clear (a field element of a segment it owns), so that it is uniform to the
     /// verifier. The verifier absorbs them under `label` from the proof.
-    pub fn send_public(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt> {
+    pub fn send_public(&mut self, label: &[u8], vals: &[E]) -> Vec<E> {
         self.t.absorb_ext(label, vals);
         vals.to_vec()
     }
 
     /// Send the two values of a degree-2 round ([`verify_quad_rounds`]).
-    pub fn send_pair(&mut self, label: &[u8], msg: [BinExt; 2]) -> [BinExt; 2] {
+    pub fn send_pair(&mut self, label: &[u8], msg: [E; 2]) -> [E; 2] {
         let sent = self.send(label, &msg);
         [sent[0], sent[1]]
     }
 
     /// A `send` for `dsig_field::sumcheck::prove_multivariate_with`: each round message is sent
     /// under `label` and kept in `msgs`, and the round's challenge is returned.
-    pub fn rounds<'b>(&'b mut self, label: &'b [u8], msgs: &'b mut Vec<Vec<BinExt>>) -> impl FnMut(&[BinExt]) -> BinExt + 'b {
+    pub fn rounds<'b>(&'b mut self, label: &'b [u8], msgs: &'b mut Vec<Vec<E>>) -> impl FnMut(&[E]) -> E + 'b {
         move |msg| {
             let sent = self.send(label, msg);
             msgs.push(sent);
-            self.t.challenge_ext()
+            self.t.challenge_field()
         }
     }
 
@@ -1095,23 +1096,23 @@ impl ApprovedHidingPayload for FieldPayload {
     }
 }
 
-/// A coprocessor with one implementation for both modes.
-pub trait Coprocessor {
+/// A coprocessor with one implementation for both modes, over the challenge field `E`.
+pub trait Coprocessor<E: ChallengeField = BinExt> {
     type Proof: ApprovedHidingPayload;
     type Error;
     /// The slots a hiding run uses.
     fn hidden_shape(&self, layout: &Layout) -> HiddenShape;
     /// Prove, sending every field element through `tx`. The claims carry their true values.
-    fn prove_in(&self, table: &Bits<'_>, rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(Self::Proof, Vec<Claim>), Self::Error>;
+    fn prove_in(&self, table: &Bits<'_>, rng: &mut XofRng, tx: &mut Tx<'_, E>) -> Result<(Self::Proof, Vec<Claim<E>>), Self::Error>;
     /// Verify in the mode of `a`. The claims' values are the mode's.
     #[allow(clippy::type_complexity)]
-    fn verify_in<A: Algebra>(
+    fn verify_in<A: Algebra<E>>(
         &self,
         layout: &Layout,
         proof: &Self::Proof,
         a: &mut A,
         t: &mut BinTranscript,
-    ) -> Result<Vec<(Vec<BinExt>, A::V)>, Self::Error>;
+    ) -> Result<Vec<(Vec<E>, A::V)>, Self::Error>;
 }
 
 /// What a hiding run adds to a coprocessor's proof: per product of hidden values, the padded
