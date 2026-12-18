@@ -102,6 +102,27 @@ slot's latency on one core is its largest part, 76.5 s. The same run on hbox at 
 566.7 core-seconds (integrator batch 20261217-232218): timings on the shared boxes are not
 prices.
 
+### The same slot with hbox's GPU
+
+gpu-sidecar-2's run of `one_slot_every_part` with `SOLANA_BLOCK_GPU=1` and one host thread on hbox
+(RX 6750 XT, HEAD 0676114da plus the working tree of 07:00, load 8; log
+`hbox:/tank/lanes/gpuprover/run/gpu-sidecar-2/sb2.log`; the compare run `sb1.log` found every part
+equal to the CPU's). The bank witness is the step's run order here.
+
+| part | GPU prove ms | one bench core (above) |
+|---|---|---|
+| fast certificate | 752 | 1,320 |
+| epoch key table (once per epoch) | 2,130 | 65,217 |
+| Ed25519, 1,110 signatures | 1,806 | 76,526 |
+| bank step (transparent) | 5,812 | 30,900 |
+| bank witness (run order, CPU) | 693 | 76,397 (generic solver) |
+
+The proofs now take **9.1 s a slot** of one host thread and the GPU, so the keep-up count is set
+by what still runs on the CPU: the Lean witness emitters (Ed25519 vectors 39 ms a signature, 43 s
+for this slot; the certificate's copies at most 28 s) and the estimated parts (30.5 core-s). With
+those, 124.6 core-seconds a slot: 311 cores and about 23 GPUs at 400 ms. Since this run, 801b7891f
+brings Ed25519 to 0.60 s warm and dfb85d383 the bank step to 1.9 s at 16 threads.
+
 ## Cores, and what moves them
 
 | assumption | core-s per slot | cores at 400 ms |
