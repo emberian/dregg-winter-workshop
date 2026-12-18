@@ -594,10 +594,11 @@ fn cycle_layout(programs: cycle::Programs<'_>, vars: usize) -> Result<Layout, St
         // the fourth key's applications.
         segments.push(("join", comb.vars()));
     }
-    // Prototype, unproved: the segment of a test leaf's rows (`cycle::leaf_rows`).
-    #[cfg(test)]
-    if let Some(v) = cycle::leaf_rows::segment_vars() {
+    // A verified leaf's recorded rows and its carry piece's constants
+    // (`cycle::leaf_rows`), carried by every key of the registration.
+    if let Some(v) = programs.leaf_rows {
         segments.push((cycle::leaf_rows::SEGMENT, v));
+        segments.push((cycle::leaf_rows::CONSTS, cycle::leaf_rows::CONST_VARS));
     }
     let mut layout = Layout::new(&segments).map_err(reason)?;
     if layout.bit_vars() < vars {
@@ -612,4 +613,4 @@ fn cycle_layout(programs: cycle::Programs<'_>, vars: usize) -> Result<Layout, St
 
 #[path = "cycle.rs"]
 pub(super) mod cycle;
-pub use cycle::{Accepted, Count, Cycle, Held, Size};
+pub use cycle::{Accepted, Count, Cycle, Deferred, Held, Recorded, Size};
