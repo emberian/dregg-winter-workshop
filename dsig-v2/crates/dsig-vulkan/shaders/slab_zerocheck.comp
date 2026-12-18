@@ -25,6 +25,10 @@
 //      is set, else 0; wts holds lo, hi, then the mask's 64-bit words (an eq weight on the live rows).
 // pc.flags & 1: the region has a C side (otherwise C reads as zero and is not written).
 // pc.flags & 4: the weight is the table E (param unused).
+// pc.flags >> 8 (eq weight, sums): log2 of the subgroup steps of a chunk, 0 for none. A chunk of
+//   32 << that pairs shares one hi entry (its size divides 2^param): the lanes add lo_k v0_k and
+//   lo_k v2_k over the chunk and multiply their sums by hi once (four products a pair instead of
+//   five); the host sets it only where chunks divide the pairs.
 // Sums (atomicXor; the host zeroes them): aux[0..10] T0, aux[10..20] Tinf, or aux[10 n..10 n + 10] S_n.
 // Each subgroup takes 32 pairs at a time: lane l holds entries 2l and 2l + 1 of its block, one
 // element an invocation. Folds multiply by r through the workgroup's table of r
@@ -267,6 +271,53 @@ void main() {
     bx_zero(ti);
 
     uint total_sg = (pairs + 31u) >> 5u;
+    uint chunk_log = (pc.flags >> 8u) & 15u;
+    if (chunk_log != 0u && sums) {
+        uint steps = 1u << chunk_log;
+        uint total_ch = total_sg >> chunk_log;
+        for (uint ch = sg_global; ch < total_ch; ch += sg_stride) {
+            BxAcc l0, l2;
+            bx_zero(l0);
+            bx_zero(l2);
+            for (uint it = 0u; it < steps; ++it) {
+                uint k = (((ch << chunk_log) + it) << 5u) + lid;
+                uint64_t a0[5], a1[5], b0[5], b1[5], c0[5], c1[5];
+                pair_of(0u, k, true, fold, n_in, n_out, a0, a1);
+                pair_of(1u, k, true, fold, n_in, n_out, b0, b1);
+                if (has_c) {
+                    pair_of(2u, k, true, fold, n_in, n_out, c0, c1);
+                } else {
+                    [[unroll]] for (uint c = 0u; c < 5u; ++c) { c0[c] = 0ul; }
+                }
+                uint64_t nz = 0ul;
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) nz |= a0[c] | a1[c] | c0[c];
+                if (subgroupAll(nz == 0ul)) continue;
+                uint64_t w[5];
+                uint lo_at = (k & lo_mask) * 5u;
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) w[c] = wts[lo_at + c];
+                uint64_t v0[5], v2[5];
+                bx_mul(tid, a0, b0, v0);
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    v0[c] ^= c0[c];
+                    a1[c] ^= a0[c];
+                    b1[c] ^= b0[c];
+                }
+                bx_mul(tid, a1, b1, v2);
+                bx_mul_accum2(tid, w, v0, v2, l0, l2);
+            }
+            uint64_t s0[5], s2[5], h[5];
+            bx_reduce(l0, s0);
+            bx_reduce(l2, s2);
+            uint hi_at = ((lo_mask + 1u) + ((ch << (chunk_log + 5u)) >> pc.param)) * 5u;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) h[c] = wts[hi_at + c];
+            bx_mul_accum2(tid, h, s0, s2, t0, ti);
+        }
+        uint64_t s[4][5];
+        bx_reduce(t0, s[0]);
+        bx_reduce(ti, s[1]);
+        reduce_sums(2u, sg_local, lid, tid, s);
+        return;
+    }
     for (uint g = sg_global; g < total_sg; g += sg_stride) {
         uint k = (g << 5u) + lid;
         bool live = k < pairs;

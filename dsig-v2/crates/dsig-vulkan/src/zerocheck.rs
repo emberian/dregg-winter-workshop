@@ -28,6 +28,8 @@ const FLAG_TABLE: u32 = 4;
 /// follows them.
 const SUMS_BYTES: u64 = 4 * BIN_EXT_BYTES as u64;
 const MAX_GROUPS: usize = 1024;
+/// Fewest chunks of pairs (subgroup work items) the chunked eq-weight sums keep the device busy with.
+const MIN_CHUNKS: usize = 512;
 
 /// One region's tables on the device.
 pub struct GpuZerocheck<D: Deref<Target = Device>> {
@@ -219,9 +221,22 @@ impl<D: Deref<Target = Device>> GpuZerocheck<D> {
             None if sums => (0, FLAG_SUMS),
             None => (0, 0),
         };
-        let flags = flags | if self.has_c { FLAG_C } else { 0 } | if self.weighted { FLAG_TABLE } else { 0 };
+        // An eq weight's sums go in chunks of `32 << chunk_log` pairs that share one high factor
+        // (at least four subgroup steps, and enough chunks to fill the device).
+        let total_sg = pairs.div_ceil(32);
+        let chunk_log = match factors {
+            Some(_) => {
+                let mut c = (param as usize).saturating_sub(5).min(3);
+                while c > 0 && (total_sg >> c) < MIN_CHUNKS {
+                    c -= 1;
+                }
+                if c >= 2 && pairs.is_multiple_of(32 << c) { c } else { 0 }
+            }
+            None => 0,
+        };
+        let flags = flags | if self.has_c { FLAG_C } else { 0 } | if self.weighted { FLAG_TABLE } else { 0 } | ((chunk_log as u32) << 8);
         let count = if self.weighted { 4 } else { 2 };
-        let groups = pairs.div_ceil(128).clamp(1, MAX_GROUPS) as u32;
+        let groups = (total_sg >> chunk_log).div_ceil(4).clamp(1, MAX_GROUPS) as u32;
         let push = [to_u32(pairs, "pairs")?, mode, param, flags];
         let (src, dst) = (&self.cur, &self.next);
         let mut steps = vec![Step::Zero(&self.aux, SUMS_BYTES), Step::UploadAt(&self.aux, SUMS_BYTES, binexts_as_bytes(core::slice::from_ref(&r)))];
