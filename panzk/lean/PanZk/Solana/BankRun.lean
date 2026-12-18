@@ -28,16 +28,16 @@ def BankStep.stepCalls (s : List BankStep.Change) : List ArxCall :=
 theorem BankStep.stepCircuit_eq_calls (s : List BankStep.Change) :
     BankStep.stepCircuit s = ⟨(BankStep.stepCircuit s).base, (BankStep.stepCalls s).map ArxCall.block⟩ := rfl
 
-/-- The call blocks of `BankOpen.stepCircuit s prev`. -/
-def BankOpen.stepCalls (s : List BankOpen.Change) (prev : Nat := 0) : List ArxCall :=
-  [.arx 32 Blake3Arx.prog (BankOpen.stepInsts (BankOpen.stepPlace s prev)),
+/-- The call blocks of `BankOpen.stepCircuit s prev carry`. -/
+def BankOpen.stepCalls (s : List BankOpen.Change) (prev : Nat := 0) (carry : List Nat := []) : List ArxCall :=
+  [.arx 32 Blake3Arx.prog (BankOpen.stepInsts (BankOpen.stepPlace s prev carry)),
    .arx 32 Dsig.Curves.Sha256Arx.prog
-     (BankSlab.bankInsts 0 ++ BankStep.openInstsAt (BankOpen.openBase s prev)),
-   .packed Blake3Arx.prog (BankOpen.stepRootInsts (BankOpen.stepPlace s prev))]
+     (BankSlab.bankInsts 0 ++ BankStep.openInstsAt (BankOpen.openBase s prev carry)),
+   .packed Blake3Arx.prog (BankOpen.stepRootInsts (BankOpen.stepPlace s prev carry))]
 
-theorem BankOpen.stepCircuit_eq_calls (s : List BankOpen.Change) (prev : Nat) :
-    BankOpen.stepCircuit s prev =
-      ⟨(BankOpen.stepCircuit s prev).base, (BankOpen.stepCalls s prev).map ArxCall.block⟩ := rfl
+theorem BankOpen.stepCircuit_eq_calls (s : List BankOpen.Change) (prev : Nat) (carry : List Nat) :
+    BankOpen.stepCircuit s prev carry =
+      ⟨(BankOpen.stepCircuit s prev carry).base, (BankOpen.stepCalls s prev carry).map ArxCall.block⟩ := rfl
 
 /-- **Running the whole-image bank step's definitions gives its witness**: for every satisfying
 witness whose arx output words are 32-bit values. Who discharges `hok`: `solana-consensus-emit`,
@@ -55,13 +55,13 @@ theorem BankStep.stepCircuit_run_eq (s : List BankStep.Change) (inputs : List Na
 /-- **Running the tree-opened bank step's definitions gives its witness**: for every satisfying
 witness whose arx output words are 32-bit values. Who discharges `hok`: `solana-consensus-emit`,
 as for `BankStep.stepCircuit_run_eq`. -/
-theorem BankOpen.stepCircuit_run_eq (s : List BankOpen.Change) (prev : Nat) (inputs : List Nat) (ds : List Def)
-    (hok : (BankOpen.stepCircuit s prev).runOk (arxFns (BankOpen.stepCalls s prev)) inputs ds = true)
-    (pubIo : List (BitVec 64)) (w w0 : Nat → BitVec 64) (hs : (BankOpen.stepCircuit s prev).Sat pubIo w)
-    (hcan : (BankOpen.stepCircuit s prev).Canon (arxCanon (BankOpen.stepCalls s prev)) w)
+theorem BankOpen.stepCircuit_run_eq (s : List BankOpen.Change) (prev : Nat) (carry : List Nat) (inputs : List Nat) (ds : List Def)
+    (hok : (BankOpen.stepCircuit s prev carry).runOk (arxFns (BankOpen.stepCalls s prev carry)) inputs ds = true)
+    (pubIo : List (BitVec 64)) (w w0 : Nat → BitVec 64) (hs : (BankOpen.stepCircuit s prev carry).Sat pubIo w)
+    (hcan : (BankOpen.stepCircuit s prev carry).Canon (arxCanon (BankOpen.stepCalls s prev carry)) w)
     (hw0 : ∀ i ∈ inputs, w0 i = w i) :
-    ∀ k, k < (BankOpen.stepCircuit s prev).base.numWords →
-      (BankOpen.stepCircuit s prev).run (arxFns (BankOpen.stepCalls s prev)) ds w0 k = w k := by
+    ∀ k, k < (BankOpen.stepCircuit s prev carry).base.numWords →
+      (BankOpen.stepCircuit s prev carry).run (arxFns (BankOpen.stepCalls s prev carry)) ds w0 k = w k := by
   rw [BankOpen.stepCircuit_eq_calls] at hok hs hcan ⊢
   exact Dsig.Compiler.SlabCall.arx_run_eq _ _ inputs ds hok pubIo w w0 hs hcan hw0
 

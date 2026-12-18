@@ -173,4 +173,80 @@ def emitReplayLookup (dir : System.FilePath) (file prev : String) : IO UInt32 :=
   emitOpenStep dir b "lookup" read recs
   return 0
 
+/-- The slot of a replayed block and its changes, unchecked and in address order: address, image
+before, image after. -/
+def changesP : Parse (UInt64 × Array (ByteArray × Option ByteArray × Option ByteArray)) := do
+  unless (← bytesP 4) == "SBNK".toUTF8 do throw "not a bank change file"
+  unless leWord (← bytesP 4) 0 == 2 do throw "unknown bank change version"
+  let slot ← u64P
+  let _ ← bytesP (8 + 8 + 32 * 4 + 8 + 2048 * 2)
+  let count := (← u64P).toNat
+  let mut out : Array (ByteArray × Option ByteArray × Option ByteArray) := #[]
+  for _ in [0:count] do
+    let key ← bytesP 32
+    let old ← sideP key
+    let new ← sideP key
+    out := out.push (key, old, new)
+  return (slot, out.qsort fun x y => keyLt x.1 y.1)
+
+/-- A record of a carried table: its address and image, and the slot index of the read it waits
+for (`none`: no read within the window). -/
+structure CarryRec where
+  key : ByteArray
+  img : ByteArray
+  next : Option Nat
+  deriving Inhabited
+
+/-- `OUT_DIR replay-carry W TARGET FILE...`: the banks of `FILE...` (consecutive slots) with a table
+carried from bank to bank (`Solana.Carried`, `BankOpen`'s CARRY region): each bank's output table
+holds its after records, then every record of its input table whose address is next changed, with
+that image as its old side, by a bank at most `W` slots after the record's own; the next bank's
+input table is that output table. A record whose next read is further away is dropped. This needs
+the `W - 1` banks after `TARGET` to know which records `TARGET` carries, and the `W` before it to
+fill its input table. `TARGET`'s step is written as `solana_bank_step_open_carry`: its input table
+as its PREV region, the records it carries as its CARRY region, every old side equal to its PREV
+record read from it. -/
+def emitReplayCarry (dir : System.FilePath) (w : Nat) (target : UInt64) (files : List String) : IO UInt32 := do
+  let mut banks : Array (UInt64 × Array (ByteArray × Option ByteArray × Option ByteArray)) := #[]
+  let mut targetFile : Option String := none
+  for f in files do
+    let (sl, cs) ← IO.ofExcept ((changesP.run (← IO.FS.readBinFile f)).run' 0)
+    if sl == target then targetFile := some f
+    banks := banks.push (sl, cs)
+  banks := banks.qsort fun x y => x.1 < y.1
+  for i in [1:banks.size] do
+    unless banks[i]!.1 == banks[i - 1]!.1 + 1 do
+      throw (IO.userError s!"banks {banks[i - 1]!.1} and {banks[i]!.1} are not consecutive")
+  let some ti := banks.findIdx? (·.1 == target) | throw (IO.userError s!"no bank of slot {target}")
+  -- Every change of every address, by bank index.
+  let mut byKey : Std.HashMap String (Array (Nat × Option ByteArray)) := {}
+  for i in [0:banks.size] do
+    for (k, old, _) in banks[i]!.2 do
+      byKey := byKey.insert (hex k) ((byKey.getD (hex k) #[]).push (i, old))
+  -- The read a record written by bank `i` waits for: the next change of its address, if it is
+  -- within `w` banks and its old side is the record's image.
+  let nextRead (i : Nat) (k img : ByteArray) : Option Nat := do
+    let (j, old) ← (byKey.getD (hex k) #[]).find? (·.1 > i)
+    if j - i ≤ w && old == some img then some j else none
+  let mut table : Array CarryRec := #[]
+  for t in [0:ti] do
+    let carried := table.filter fun r => r.next.any (· > t)
+    let after := banks[t]!.2.filterMap fun (k, _, new) => new.map fun img => (⟨k, img, nextRead t k img⟩ : CarryRec)
+    table := carried ++ after
+  let some tf := targetFile | throw (IO.userError s!"no bank of slot {target}")
+  let (_, b) ← IO.ofExcept (Bank.ofReplay (← IO.FS.readBinFile tf))
+  let prev := table.map fun r => (r.key, r.img)
+  let mut index : Std.HashMap String Nat := {}
+  for j in [0:table.size] do index := index.insert (hex table[j]!.key) j
+  let read (c : Change) : Option Nat := do
+    let x ← c.old
+    let j ← index.get? (hex c.key)
+    if table[j]!.img == x then some j else none
+  let carry := (List.range table.size).toArray.filter fun j => table[j]!.next.any (· > ti)
+  let olds := (b.changes.filter (·.old.isSome)).size
+  let reads := (b.changes.filter fun c => (read c).isSome).size
+  IO.println s!"slot {target}: window {w}, {olds} old sides, {reads} read from its input table of {table.size} records; {carry.size} of them carried to its output table"
+  emitOpenStep dir b "carry" read prev carry
+  return 0
+
 end SolanaLift.Consensus

@@ -514,33 +514,37 @@ def recordTail (img : ByteArray) : Array UInt64 := Id.run do
   return out
 
 /-- Record `j` of the region from `base` (`BankOpen.recordWords` each): the address bytes a word
-each, the image length, then `recordTail`. -/
-def Vec.record (v : Vec) (base j : Nat) (key img : ByteArray) : Vec :=
+each, the image length `len`, then the image's `recordTail`. -/
+def Vec.record (v : Vec) (base j : Nat) (key : ByteArray) (len : Nat) (tail : Array UInt64) : Vec :=
   let at_ := base + BankOpen.recordWords * j
-  let tail := recordTail img
-  let v := (v.fill 32 (at_ + ·) (fun i => (key.get! i).toUInt64)).put (BankOpen.recLen at_) img.size.toUInt64
+  let v := (v.fill 32 (at_ + ·) (fun i => (key.get! i).toUInt64)).put (BankOpen.recLen at_) len.toUInt64
   v.fill 269 (BankOpen.recPack at_ + ·) (fun i => tail[i]!)
 
 /-- `BankOpen.stepCircuit` of the whole bank and its vector: the PREV records `prev` (address,
-image), every side's open chunks, every pair's closed chaining values, the parent coordinates, the
-message words of the bank hash and of the parent opening, then the frozen bank hash. The after
-records are written by the circuit's rows. With a `tag`, the files are
-`solana_bank_step_open_<tag>.{slcl,vec,slrn}`. An old side for which `read` gives an index is read
-from that PREV record. -/
+image), the CARRY records (copies of the PREV records `carry` names), every side's open chunks,
+every pair's closed chaining values, the parent coordinates, the message words of the bank hash
+and of the parent opening, then the frozen bank hash. The after records are written by the
+circuit's rows. With a `tag`, the files are `solana_bank_step_open_<tag>.{slcl,vec,slrn}`. An old
+side for which `read` gives an index is read from that PREV record. -/
 def emitOpenStep (dir : System.FilePath) (b : Bank) (tag : String := "")
-    (read : Change → Option Nat := fun _ => none) (prev : Array (ByteArray × ByteArray) := #[]) : IO Unit := do
+    (read : Change → Option Nat := fun _ => none) (prev : Array (ByteArray × ByteArray) := #[])
+    (carry : Array Nat := #[]) : IO Unit := do
   let s := openShape b read
-  let c := BankOpen.stepCircuit s prev.size
+  let c := BankOpen.stepCircuit s prev.size carry.toList
   let stem := if tag.isEmpty then "solana_bank_step_open" else s!"solana_bank_step_open_{tag}"
   IO.FS.writeBinFile (dir / s!"{stem}.slcl") (encodeCircuit c)
   let h ← IO.FS.Handle.mk (dir / s!"{stem}.vec") .write
   let mut v := (Vec.empty.bankHash b 0).fill 256 (accWord BankStep.parentAccA) (packedWord b.parent)
-  v := v.fill 528 (BankStep.openMsgAt (BankOpen.openBase s prev.size))
+  v := v.fill 528 (BankStep.openMsgAt (BankOpen.openBase s prev.size carry.toList))
     (beWord (sha256Padded (b.parentInner ++ b.parent)))
+  let tails := prev.map fun (_, img) => recordTail img
   for j in [0:prev.size] do
     let (key, img) := prev[j]!
-    v ← (v.record BankStep.changesBase j key img).drain h
-  let mut placed := BankOpen.stepPlace s prev.size
+    v ← (v.record BankStep.changesBase j key img.size tails[j]!).drain h
+  for j in [0:carry.size] do
+    let (key, img) := prev[carry[j]!]!
+    v ← (v.record (BankOpen.carryBase prev.size) j key img.size tails[carry[j]!]!).drain h
+  let mut placed := BankOpen.stepPlace s prev.size carry.toList
   for ch in b.changes do
     let p :: rest := placed | throw (IO.userError "placement is shorter than the change table")
     placed := rest
@@ -553,8 +557,8 @@ def emitOpenStep (dir : System.FilePath) (b : Bank) (tag : String := "")
   h.write (v.finish b.frozen)
   let pairs := s.filter (·.paired)
   let reads := s.filter (·.read.isSome)
-  IO.println s!"bank step with tree openings {tag}, {b.changes.size} changes ({pairs.length} pairs, {pairs.foldl (fun n c => n + c.opened.length) 0} changed chunks; {reads.length} old sides read, {(reads.filter (·.paired)).length} of them pairs; {prev.size} PREV records, {BankOpen.recordWords * prev.size} words; {BankOpen.afterCount s} after records): {stats c}"
-  emitRun (dir / s!"{stem}.slrn") c (Dsig.Compiler.SlabCall.arxFns (BankOpen.stepCalls s prev.size)) v.words
+  IO.println s!"bank step with tree openings {tag}, {b.changes.size} changes ({pairs.length} pairs, {pairs.foldl (fun n c => n + c.opened.length) 0} changed chunks; {reads.length} old sides read, {(reads.filter (·.paired)).length} of them pairs; {prev.size} PREV records, {BankOpen.recordWords * prev.size} words; {carry.size} CARRY records; {BankOpen.afterCount s} after records): {stats c}"
+  emitRun (dir / s!"{stem}.slrn") c (Dsig.Compiler.SlabCall.arxFns (BankOpen.stepCalls s prev.size carry.toList)) v.words
 
 open PanZk.Solana.FoldJoin in
 open PanZk.Solana.Fold (stateWords tagAt h0At hAt kAt nAt firstAt lastAt accAt) in

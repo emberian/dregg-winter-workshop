@@ -1137,20 +1137,44 @@ theorem stepRows_sound (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbase,
 
 /-! ## The circuit of one bank -/
 
-/-- From `changesBase`: `prev` PREV records, the after records, then the changes' words. -/
-def afterBase (prev : Nat) : Nat := changesBase + recordWords * prev
-def bodyBase (s : List Change) (prev : Nat) : Nat := afterBase prev + recordWords * afterCount s
+/-- From `changesBase`: `prev` PREV records, then the CARRY records (one for each index of `carry`:
+a copy of that PREV record), the after records, then the changes' words. The CARRY and after
+records are one contiguous region, the step's output table (`Solana.OpenStep.outRecs`). -/
+def carryBase (prev : Nat) : Nat := changesBase + recordWords * prev
+def afterBase (prev : Nat) (carry : List Nat := []) : Nat := carryBase prev + recordWords * carry.length
+def bodyBase (s : List Change) (prev : Nat) (carry : List Nat := []) : Nat :=
+  afterBase prev carry + recordWords * afterCount s
 
 /-- The changes placed. -/
-def stepPlace (s : List Change) (prev : Nat := 0) : List Placed :=
-  place s changesBase (afterBase prev) (bodyBase s prev)
+def stepPlace (s : List Change) (prev : Nat := 0) (carry : List Nat := []) : List Placed :=
+  place s changesBase (afterBase prev carry) (bodyBase s prev carry)
 
 /-- The child's vector: the accumulator after every change. -/
-def stepAcc (s : List Change) (prev : Nat := 0) : Nat × Nat := (stepRows (stepPlace s prev) parentAccA).2
+def stepAcc (s : List Change) (prev : Nat := 0) (carry : List Nat := []) : Nat × Nat :=
+  (stepRows (stepPlace s prev carry) parentAccA).2
 
 /-- The parent's opening: the 800 words after the changes (`BankStep.openRowsAt`). -/
-def openBase (s : List Change) (prev : Nat := 0) : Nat :=
-  placeEnd s changesBase (afterBase prev) (bodyBase s prev)
+def openBase (s : List Change) (prev : Nat := 0) (carry : List Nat := []) : Nat :=
+  placeEnd s changesBase (afterBase prev carry) (bodyBase s prev carry)
+
+/-- `n` words from `dst` equal `n` words from `src`: one row block of `n` equality rows. -/
+def copyBlock (dst src n : Nat) : UniformRowBlock :=
+  ⟨n, 0, [.affine dst 1, .affine src 1], [SlabAndRow.eqLin (wd 0) (wd 1)], []⟩
+
+theorem copyBlock_sound (dst src n : Nat) (w : Nat → BitVec 64)
+    (h : ∀ r ∈ (copyBlock dst src n).unrollAnd, r.Sat w) : ∀ i, i < n → w (dst + i) = w (src + i) := by
+  intro i hi
+  have row := (UniformRowBlock.instAnd_sat _ i w _).1 (h _ (List.mem_flatMap.2
+    ⟨i, List.mem_range.2 hi, List.mem_map.2 ⟨_, List.mem_singleton_self _, rfl⟩⟩))
+  have e := (eqLin_sat_iff _ _ _).1 row
+  rw [eval_word, eval_word, LatticePack.view_affine _ i w 0 dst 1 rfl,
+    LatticePack.view_affine _ i w 1 src 1 rfl] at e
+  simpa using e
+
+/-- The CARRY records' copies: record `j` of the CARRY region is PREV record `carry[j]`. -/
+def carryBlocks (prev : Nat) (carry : List Nat) : List UniformRowBlock :=
+  (List.range carry.length).map fun j =>
+    copyBlock (carryBase prev + recordWords * j) (changesBase + recordWords * carry.getD j 0) recordWords
 
 open Dsig.Compiler.SlabCall (ofArxBlock ofPackedBlock) in
 /-- The bank of shape `s`, its images hashed by tree openings: the AND rows, an add-rotate-xor
@@ -1160,27 +1184,29 @@ call block of `Blake3Arx.prog` running every side's compressions below the root,
 the 18 inner message words (parent bank hash, signature count, last blockhash) and the 8 words of
 the bank hash; the parent's vector is opened from the parent bank hash, the child's is bound by
 the bank hash. The words from `changesBase` hold `prev` PREV records, then the after records
-(module docs). -/
-def stepCircuit (s : List Change) (prev : Nat := 0) : Dsig.Compiler.SlabCall.Circuit where
+(module docs), and `carry` CARRY records between them, each checked equal to the PREV record it
+names (`carryBlocks`). -/
+def stepCircuit (s : List Change) (prev : Nat := 0) (carry : List Nat := []) : Dsig.Compiler.SlabCall.Circuit where
   base :=
-    { numWords := openBase s prev + 800
+    { numWords := openBase s prev carry + 800
       pubIoWords := (List.range 18).map (BankSlab.innerMsg 0) ++
         (List.range 8).map (BankSlab.digestBase 0 + ·)
-      andRows := constRows cbase ++ stepFixed (stepPlace s prev) parentAccA ++ BankStep.bankFixed ++
-        BankStep.openFixedAt (openBase s prev)
-      blocks := stepBlocks (stepPlace s prev) parentAccA ++
-        [BankStep.linkBlock (stepAcc s prev) 56, BankStep.linkBlock parentAccA (openBase s prev + 16)] }
-  calls := [ofArxBlock ⟨32, Blake3Arx.prog, stepInsts (stepPlace s prev)⟩,
-    ofArxBlock ⟨32, Dsig.Curves.Sha256Arx.prog, BankSlab.bankInsts 0 ++ BankStep.openInstsAt (openBase s prev)⟩,
-    ofPackedBlock Blake3Arx.prog (stepRootInsts (stepPlace s prev))]
+      andRows := constRows cbase ++ stepFixed (stepPlace s prev carry) parentAccA ++ BankStep.bankFixed ++
+        BankStep.openFixedAt (openBase s prev carry)
+      blocks := stepBlocks (stepPlace s prev carry) parentAccA ++
+        [BankStep.linkBlock (stepAcc s prev carry) 56, BankStep.linkBlock parentAccA (openBase s prev carry + 16)] ++
+        carryBlocks prev carry }
+  calls := [ofArxBlock ⟨32, Blake3Arx.prog, stepInsts (stepPlace s prev carry)⟩,
+    ofArxBlock ⟨32, Dsig.Curves.Sha256Arx.prog, BankSlab.bankInsts 0 ++ BankStep.openInstsAt (openBase s prev carry)⟩,
+    ofPackedBlock Blake3Arx.prog (stepRootInsts (stepPlace s prev carry))]
 
 open Dsig.Compiler.SlabCall (ofArxBlock ofPackedBlock ofArxBlock_sat ofPackedBlock_sat) in
 /-- The three call blocks of a satisfying trace. -/
-theorem stepCircuit_calls (s : List Change) (prev : Nat) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
-    (h : (stepCircuit s prev).Sat pubIo w) :
-    (∀ y ∈ stepInsts (stepPlace s prev), InstSat w y) ∧
-    (∀ x ∈ BankSlab.bankInsts 0 ++ BankStep.openInstsAt (openBase s prev), PanZk.Passkey.Sha256ArxChain.ShaSat w x) ∧
-    (∀ y ∈ stepRootInsts (stepPlace s prev), PInstSat w y) :=
+theorem stepCircuit_calls (s : List Change) (prev : Nat) {carry : List Nat} (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+    (h : (stepCircuit s prev carry).Sat pubIo w) :
+    (∀ y ∈ stepInsts (stepPlace s prev carry), InstSat w y) ∧
+    (∀ x ∈ BankSlab.bankInsts 0 ++ BankStep.openInstsAt (openBase s prev carry), PanZk.Passkey.Sha256ArxChain.ShaSat w x) ∧
+    (∀ y ∈ stepRootInsts (stepPlace s prev carry), PInstSat w y) :=
   ⟨(ofArxBlock_sat _ w).1 (h.2 _ (List.mem_cons_self ..)),
    (ofArxBlock_sat _ w).1 (h.2 _ (List.mem_cons_of_mem _ (List.mem_cons_self ..))),
    (ofPackedBlock_sat _ (by decide) _ w).1
@@ -1192,44 +1218,56 @@ their last 32 bytes, a pair's two openings sharing every closed chaining value a
 different outputs; addresses increase strictly; the child's coordinates are the parent's plus the
 lattice hash of every new opening's output minus that of every old one's, modulo `2^16`; and the
 output is `SHA-256(SHA-256(inner) ‖ child vector)`. -/
-theorem stepCircuit_sound (s : List Change) (prev : Nat) (hs : ∀ c ∈ s, c.WF) (pubIo : List (BitVec 64))
-    (w : Nat → BitVec 64) (h : (stepCircuit s prev).Sat pubIo w) :
-    (∀ p ∈ stepPlace s prev, ChangeOk w p) ∧
-    Increasing ((stepPlace s prev).map (keyWords w)) ∧
-    (∀ i : Fin 1024, (coordOf w (stepAcc s prev) i.val : Int) =
+theorem stepCircuit_sound (s : List Change) (prev : Nat) {carry : List Nat} (hs : ∀ c ∈ s, c.WF) (pubIo : List (BitVec 64))
+    (w : Nat → BitVec 64) (h : (stepCircuit s prev carry).Sat pubIo w) :
+    (∀ p ∈ stepPlace s prev carry, ChangeOk w p) ∧
+    Increasing ((stepPlace s prev carry).map (keyWords w)) ∧
+    (∀ i : Fin 1024, (coordOf w (stepAcc s prev carry) i.val : Int) =
       ((coordOf w parentAccA i.val : Int) +
-        ((stepPlace s prev).map fun p => latOpt (p.newSide w) i - oldLat w p i).sum)
+        ((stepPlace s prev carry).map fun p => latOpt (p.newSide w) i - oldLat w p i).sum)
         % 65536) ∧
     PanZk.Passkey.digestBytes (BankSlab.digestOf 0 w) =
       PanZk.Passkey.sha256 (PanZk.Passkey.sha256 (BankSlab.innerOf w 0) ++
-        BankSlab.serialize (laneRaw w (stepAcc s prev))) := by
-  have rows : ∀ r ∈ (stepCircuit s prev).base.andRows, r.Sat w := fun r hr =>
+        BankSlab.serialize (laneRaw w (stepAcc s prev carry))) := by
+  have rows : ∀ r ∈ (stepCircuit s prev carry).base.andRows, r.Sat w := fun r hr =>
     h.1.2.2.1 r (List.mem_append_right _ hr)
-  have blks : ∀ b ∈ (stepCircuit s prev).base.blocks, ∀ r ∈ b.unrollAnd, r.Sat w := fun b hb r hr =>
+  have blks : ∀ b ∈ (stepCircuit s prev carry).base.blocks, ∀ r ∈ b.unrollAnd, r.Sat w := fun b hb r hr =>
     h.1.2.2.1 r (List.mem_append_left _ (List.mem_flatMap.2 ⟨b, hb, hr⟩))
   obtain ⟨hb3, hsha, hroot⟩ := stepCircuit_calls s prev pubIo w h
   have st := stepRows_sound w (fun r hr => rows r (List.mem_append_left _ (List.mem_append_left _
-      (List.mem_append_left _ hr)))) s changesBase (afterBase prev) (bodyBase s prev) parentAccA hs
+      (List.mem_append_left _ hr)))) s changesBase (afterBase prev carry) (bodyBase s prev carry) parentAccA hs
     (fun r hr => (stepRows_cov _ _ r hr).sat
       (fun x hx => rows x (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hx))))
-      (fun b hb => blks b (List.mem_append_left _ hb)))
+      (fun b hb => blks b (List.mem_append_left _ (List.mem_append_left _ hb))))
     hb3 hroot
   exact ⟨st.1, st.2.1, st.2.2,
     BankStep.laneBankRows_sound _ 0 w
-      (BankStep.bankRows_sat (stepAcc s prev) w
+      (BankStep.bankRows_sat (stepAcc s prev carry) w
         (fun r hr => rows r (List.mem_append_left _ (List.mem_append_right _ hr)))
-        (blks _ (List.mem_append_right _ (List.mem_cons_self ..))))
+        (blks _ (List.mem_append_left _ (List.mem_append_right _ (List.mem_cons_self ..)))))
       (fun x hx => hsha x (List.mem_append_left _ hx))⟩
 
 /-- **The circuit opens its parent**, as `BankStep.stepCircuit_opens`. -/
-theorem stepCircuit_opens (s : List Change) (prev : Nat) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
-    (h : (stepCircuit s prev).Sat pubIo w) :
+theorem stepCircuit_opens (s : List Change) (prev : Nat) {carry : List Nat} (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+    (h : (stepCircuit s prev carry).Sat pubIo w) :
     ∃ x : Bytes, x.length = 32 ∧ (BankSlab.innerOf w 0).take 32 =
       PanZk.Passkey.sha256 (x ++ BankSlab.serialize (laneRaw w parentAccA)) :=
-  BankStep.openRowsAt_sound (openBase s prev) w
+  BankStep.openRowsAt_sound (openBase s prev carry) w
     (BankStep.openRowsAt_sat _ w (fun r hr => h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_right _ hr)))
       (fun r hr => h.1.2.2.1 r (List.mem_append_left _ (List.mem_flatMap.2 ⟨_,
-        List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_singleton_self _)), hr⟩))))
+        List.mem_append_left _ (List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_singleton_self _))), hr⟩))))
     (fun x hx => (stepCircuit_calls s prev pubIo w h).2.1 x (List.mem_append_right _ hx))
+
+/-- **The CARRY records are copies.** On every satisfying trace, CARRY record `j` holds the words of
+PREV record `carry[j]`. -/
+theorem stepCircuit_carry (s : List Change) (prev : Nat) {carry : List Nat} (pubIo : List (BitVec 64))
+    (w : Nat → BitVec 64) (h : (stepCircuit s prev carry).Sat pubIo w) :
+    ∀ j, j < carry.length → ∀ i, i < recordWords →
+      w (carryBase prev + recordWords * j + i) = w (changesBase + recordWords * carry.getD j 0 + i) := by
+  intro j hj
+  apply copyBlock_sound
+  intro r hr
+  exact h.1.2.2.1 r (List.mem_append_left _ (List.mem_flatMap.2 ⟨_,
+    List.mem_append_right _ (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩), hr⟩))
 
 end PanZk.Solana.BankOpen

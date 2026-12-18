@@ -5,7 +5,8 @@ import SolanaLift.Consensus.Block
 `solana-consensus-emit OUT_DIR CHANGES_JSON [bank [BANK ...] | fold [BANK ...]]`,
 `solana-consensus-emit OUT_FILE key SHAPE_FILE` or
 `solana-consensus-emit OUT_DIR replay FILE ...` or
-`solana-consensus-emit OUT_DIR replay-lookup FILE PREV`, from solana-lift/lean:
+`solana-consensus-emit OUT_DIR replay-lookup FILE PREV` or
+`solana-consensus-emit OUT_DIR replay-carry W TARGET FILE ...`, from solana-lift/lean:
 
     gzip -dc ../../consensus/agave/changes.json.gz > "$TMP/changes.json"
     .lake/build/bin/solana-consensus-emit ../../panzk/crates/panzk-zkvm/descriptors "$TMP/changes.json"
@@ -25,7 +26,9 @@ from the shape alone: the key a node recomputes. `Emit`
 documents the vector format, `Fold` the script. With `replay` the banks come from Svm's replay of
 real blocks (`SolanaLift.Consensus.Block`, files written by `svm-test bankchange`); with
 `replay-lookup` the tree-opened step of `FILE` holds the after records of the bank `PREV` before it
-and reads every old side equal to one of them instead of opening it (`emitReplayLookup`).
+and reads every old side equal to one of them instead of opening it (`emitReplayLookup`); with
+`replay-carry` the banks `FILE ...` carry a table of window `W` from bank to bank and `TARGET`'s
+step reads from its input table and copies the records it carries (`emitReplayCarry`).
 -/
 
 open SolanaLift.Consensus
@@ -33,6 +36,8 @@ open SolanaLift.Consensus
 def main (args : List String) : IO UInt32 := do
   if let dir :: "replay" :: files := args then return ← emitReplay dir files
   if let [dir, "replay-lookup", file, prev] := args then return ← emitReplayLookup dir file prev
+  if let dir :: "replay-carry" :: w :: target :: files := args then
+    return ← emitReplayCarry dir w.toNat! target.toNat!.toUInt64 files
   if let [out, "key", shapeFile] := args then
     emitKey out shapeFile
     return 0
@@ -47,7 +52,7 @@ def main (args : List String) : IO UInt32 := do
     | [dir, path] => pure ((dir : System.FilePath), path, "", [])
     | [dir, path, "bank"] => pure ((dir : System.FilePath), path, "bank", [])
     | dir :: path :: "fold" :: names => pure ((dir : System.FilePath), path, "fold", names)
-    | _ => IO.eprintln "usage: solana-consensus-emit OUT_DIR (CHANGES_JSON [bank | fold [BANK ...]] | replay FILE ... | replay-lookup FILE PREV)"; return 2
+    | _ => IO.eprintln "usage: solana-consensus-emit OUT_DIR (CHANGES_JSON [bank | fold [BANK ...]] | replay FILE ... | replay-lookup FILE PREV | replay-carry W TARGET FILE ...)"; return 2
   let text ← IO.FS.readFile path
   let json ← IO.ofExcept (Lean.Json.parse text)
   if mode == "fold" then
