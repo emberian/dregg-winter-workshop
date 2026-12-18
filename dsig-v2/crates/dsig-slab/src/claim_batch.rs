@@ -48,7 +48,7 @@
 //! `v_1 + d`).
 
 use dsig_binfield::ext::{fold_slice, mul_add_slice, pair_products_c02};
-use dsig_binfield::pcs::lane_evals;
+use dsig_binfield::pcs::{lane_evals, lane_evals_strided};
 use dsig_binfield::poly::StreamingEq;
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::zk_masks::SparseQuery;
@@ -303,13 +303,6 @@ fn fold_round(sk: &[BinExt], sm: &[BinExt], r: BinExt, dk: &mut [BinExt], dm: &m
     jobs.iter().fold([BinExt::ZERO; 2], |[x0, x2], (_, _, [y0, y2])| [x0 ^ *y0, x2 ^ *y2])
 }
 
-/// Only blocks reached by a query need K storage. M is different: even
-/// unreached words contribute to the final unweighted evaluation.
-struct QueryBlocks {
-    offsets: Vec<Option<usize>>,
-    weights: Vec<BinExt>,
-}
-
 /// The streams of `K'` for the GPU ([`crate::quad::SparseWeights`]): each term's low table and
 /// its block scales `c_k lane_k(rho) block_scale(j)`.
 #[cfg(feature = "vulkan")]
@@ -321,121 +314,135 @@ fn weight_streams(streams: &[Option<(usize, usize, StreamingEq, BinExt)>], n: us
     w.into_device()
 }
 
-fn first_word_round(words: &[u64], lut: &ByteLut, streams: &[Option<(usize, usize, StreamingEq, BinExt)>]) -> (QueryBlocks, [BinExt; 2]) {
-    // Dyadic supports and blocks are nested or disjoint. ROUND_JOB is
-    // divisible by the largest StreamingEq low table (1024).
-    let len = ROUND_JOB.min(words.len());
-    let mut routes = vec![Vec::new(); words.len() / len];
-    for stream in streams.iter().flatten() {
-        let (base, count, _, _) = *stream;
-        for route in &mut routes[base / len..(base + count).div_ceil(len)] {
-            route.push(stream);
+/// Word variables bound off the terms' banks before the tables are written: a block is
+/// `2^STAGE_VARS` words. Eight byte tables of `2^(6 + STAGE_VARS)` weights (640 KiB) stay in L2.
+const STAGE_VARS: usize = 3;
+
+/// A term's banks over blocks of `2^k` words: block `h0 + i` (`i < blocks`) has the row weight
+/// `hi[i]` (`eq(point[k..kt], i)`, or `1` for a support inside one block), and
+/// `banks[b][u] = sum_i hi[i] bit_u(word((h0 + i) 2^k + b))` for every position `b` of a block.
+struct TermBanks {
+    h0: usize,
+    blocks: usize,
+    /// `eq(point[k..kt], .)` streamed, when the support spans `blocks > 1` blocks.
+    hi: Option<StreamingEq>,
+    banks: Vec<[BinExt; 64]>,
+}
+
+/// The banks of the term at `point` (bit-in-word coordinates excluded) on `words`, `2^k` words a
+/// block: one pass over the term's support, and over the rest of its block when the support is
+/// smaller than a block (the block's other words enter the batch's message through `M`).
+fn term_banks(words: &[u64], point: &[BinExt], k: usize) -> TermBanks {
+    let (kt, base) = support(point);
+    if kt >= k {
+        let banks = lane_evals_strided(1 << (kt - k), 1 << k, |r| words[base + r], &point[k..kt]);
+        let hi = (kt > k).then(|| StreamingEq::new(&point[k..kt]));
+        TermBanks { h0: base >> k, blocks: 1 << (kt - k), hi, banks }
+    } else {
+        let h0 = base >> k;
+        let banks = (0..1usize << k)
+            .map(|b| {
+                let w = words[(h0 << k) + b];
+                core::array::from_fn(|u| BinExt::from_bit((w >> u) & 1 == 1))
+            })
+            .collect();
+        TermBanks { h0, blocks: 1, hi: None, banks }
+    }
+}
+
+/// The message `[c0, c2]` of a round on the bilinear table `gm[x][y] = sum_h K(h, x) M(h, y)`
+/// (`d x d`, row-major): `c0 = sum_i gm[2i][2i]`, `c2` the same on the pairs' sums.
+fn gamma_message(gm: &[BinExt], d: usize) -> [BinExt; 2] {
+    let mut c = [BinExt::ZERO; 2];
+    for i in 0..d / 2 {
+        let (e, o) = (2 * i, 2 * i + 1);
+        let (ee, eo, oe, oo) = (gm[e * d + e], gm[e * d + o], gm[o * d + e], gm[o * d + o]);
+        c[0] ^= ee;
+        c[1] ^= ee ^ eo ^ oe ^ oo;
+    }
+    c
+}
+
+/// Fold both indices of `gm` (`d x d`) at `r`, as `fold_slice` folds a table: entry `x` of the
+/// folded table is `(1 + r) t[2x] + r t[2x + 1]`.
+fn gamma_fold(gm: &[BinExt], d: usize, r: BinExt) -> Vec<BinExt> {
+    let h = d / 2;
+    let w = [BinExt::ONE ^ r, r];
+    let mut out = vec![BinExt::ZERO; h * h];
+    for x in 0..h {
+        for y in 0..h {
+            let mut acc = BinExt::ZERO;
+            for (a, wa) in w.iter().enumerate() {
+                for (c, wc) in w.iter().enumerate() {
+                    acc ^= *wa * *wc * gm[(2 * x + a) * d + 2 * y + c];
+                }
+            }
+            out[x * h + y] = acc;
         }
     }
-    let mut offsets = vec![None; routes.len()];
-    let mut active = Vec::new();
-    for (i, route) in routes.iter().enumerate() {
-        if !route.is_empty() {
-            offsets[i] = Some(active.len() * len);
-            active.push(i);
-        }
-    }
-    if crate::slab::trace_enabled() {
-        eprintln!("claim batch: {} streams, {}/{} active blocks", streams.len(), active.len(), routes.len());
-    }
-    dsig_field::traffic::stream(active.len() * len * 8, active.len() * len * BIN_EXT_BYTES);
-    let mut weights = vec![BinExt::ZERO; active.len() * len];
-    let mut jobs: Vec<_> = weights.chunks_mut(len).map(|w| (w, [BinExt::ZERO; 2])).collect();
-    par::for_each_chunk_mut(&mut jobs, 1, |off, part| {
-        let mut mb = vec![BinExt::ZERO; len];
-        for (i, (wb, msg)) in part.iter_mut().enumerate() {
-            let blk = active[off + i];
-            let start = blk * len;
-            for &&(base, count, ref eq, scale) in &routes[blk] {
-                let step = eq.lo_len();
-                for at in (base.max(start)..(base + count).min(start + len)).step_by(step) {
-                    let s = scale * eq.block_scale((at - base) / step);
-                    if s != BinExt::ZERO {
-                        mul_add_slice(s, eq.lo_table(), &mut wb[at - start..at - start + step]);
+    out
+}
+
+/// `M_k(h) = m~(rho, r_k, h)` for every block `h` of `2^k` words: the words read once, through
+/// one byte table per position of a block (weights `eq(r_k, b) eq(rho, u)`), eight blocks at a
+/// time.
+fn stage_m(words: &[u64], eq6: &[BinExt; 1 << LANE_VARS], ek: &[BinExt], k: usize) -> Vec<BinExt> {
+    let luts: Vec<ByteLut> = ek.iter().map(|&e| ByteLut::new(&core::array::from_fn(|u| e * eq6[u]))).collect();
+    let nh = words.len() >> k;
+    dsig_field::traffic::stream(core::mem::size_of_val(words), nh * BIN_EXT_BYTES);
+    par::fill_vec(nh, BinExt::ZERO, ROUND_JOB, |off, part| {
+        let mut chunks = part.chunks_exact_mut(8);
+        let mut h = off;
+        for out in &mut chunks {
+            for (b, lut) in luts.iter().enumerate() {
+                let w8: [u64; 8] = core::array::from_fn(|i| words[((h + i) << k) + b]);
+                if w8.iter().any(|&v| v != 0) {
+                    let v = lut.eval8(&w8);
+                    for i in 0..8 {
+                        out[i] ^= v[i];
                     }
                 }
             }
-            unpack_words(lut, &words[start..start + len], &mut mb);
-            *msg = pair_products_c02(wb, &mb);
+            h += 8;
         }
-    });
-    let msg = jobs.into_iter().fold([BinExt::ZERO; 2], |[x, y], (_, [a, b])| [x ^ a, y ^ b]);
-    (QueryBlocks { offsets, weights }, msg)
-}
-
-/// `out[i] = M(words[i])` through the byte table `lut` (zero words stay zero).
-fn unpack_words(lut: &ByteLut, words: &[u64], out: &mut [BinExt]) {
-    let mut chunks = out.chunks_exact_mut(8);
-    let mut at = 0usize;
-    for o in &mut chunks {
-        let w8: [u64; 8] = core::array::from_fn(|k| words[at + k]);
-        if w8.iter().any(|&v| v != 0) {
-            o.copy_from_slice(&lut.eval8(&w8));
-        } else {
-            o.fill(BinExt::ZERO);
-        }
-        at += 8;
-    }
-    for o in chunks.into_remainder() {
-        *o = lut.eval(words[at]);
-        at += 1;
-    }
-}
-
-/// The first word round's fold, from the words: `K'` folded, `M` folded straight from the words
-/// through the byte tables of `(1 + r) eq(rho, .)` and `r eq(rho, .)`; and the next round's message
-/// on them, in one pass.
-fn fold_word_round(sk: &QueryBlocks, words: &[u64], eq6: &[BinExt; 1 << LANE_VARS], r: BinExt, dk: &mut [BinExt], dm: &mut [BinExt]) -> [BinExt; 2] {
-    dsig_field::traffic::stream(sk.weights.len() * BIN_EXT_BYTES + core::mem::size_of_val(words), 2 * dk.len() * BIN_EXT_BYTES);
-    let l0 = ByteLut::new(&core::array::from_fn(|j| (BinExt::ONE ^ r) * eq6[j]));
-    let l1 = ByteLut::new(&core::array::from_fn(|j| r * eq6[j]));
-    let msg_of = |k: &[BinExt], m: &[BinExt]| if k.len() >= 2 { pair_products_c02(k, m) } else { [BinExt::ZERO; 2] };
-    let mut jobs: Vec<(&mut [BinExt], &mut [BinExt], [BinExt; 2])> =
-        dk.chunks_mut(ROUND_JOB / 2).zip(dm.chunks_mut(ROUND_JOB / 2)).map(|(k, m)| (k, m, [BinExt::ZERO; 2])).collect();
-    par::for_each_chunk_mut(&mut jobs, 1, |off, part| {
-        for (i, (k, m, msg)) in part.iter_mut().enumerate() {
-            let at = (off + i) * ROUND_JOB;
-            if let Some(base) = sk.offsets[off + i] {
-                fold_slice(&sk.weights[base..base + 2 * k.len()], r, k);
-            } else {
-                k.fill(BinExt::ZERO);
+        for o in chunks.into_remainder() {
+            for (b, lut) in luts.iter().enumerate() {
+                let w = words[(h << k) + b];
+                if w != 0 {
+                    *o ^= lut.eval(w);
+                }
             }
-            let mut chunks = m.chunks_exact_mut(8);
-            let mut j = 0usize;
-            for chunk in &mut chunks {
-                let w0: [u64; 8] = core::array::from_fn(|u| words[at + 2 * (j + u)]);
-                let w1: [u64; 8] = core::array::from_fn(|u| words[at + 2 * (j + u) + 1]);
-                let any0 = w0.iter().any(|&v| v != 0);
-                let any1 = w1.iter().any(|&v| v != 0);
-                match (any0, any1) {
-                    (false, false) => chunk.fill(BinExt::ZERO),
-                    (true, false) => chunk.copy_from_slice(&l0.eval8(&w0)),
-                    (false, true) => chunk.copy_from_slice(&l1.eval8(&w1)),
-                    (true, true) => {
-                        let v0 = l0.eval8(&w0);
-                        let v1 = l1.eval8(&w1);
-                        for u in 0..8 {
-                            chunk[u] = v0[u] ^ v1[u];
+            h += 1;
+        }
+    })
+}
+
+/// `K_k(h) = sum_t c_t eq(point_t[k..], h)` over the blocks `h` of `2^k` words, `c_t` the term's
+/// scale times `eq(point_t[..k], r_k)`: each term adds its blocks.
+fn stage_k(nh: usize, terms: &[(TermBanks, BinExt)]) -> Vec<BinExt> {
+    // Chunks start at multiples of `STREAM_ALIGN`, which every `StreamingEq` low table divides; a
+    // support of fewer blocks lies inside one chunk (it is aligned to its own power-of-two size).
+    const STREAM_ALIGN: usize = 1 << 10;
+    par::fill_vec_aligned(nh, BinExt::ZERO, STREAM_ALIGN, ROUND_JOB / STREAM_ALIGN, |off, part| {
+        let end = off + part.len();
+        for (tb, c) in terms {
+            if *c == BinExt::ZERO || tb.h0 + tb.blocks <= off || tb.h0 >= end {
+                continue;
+            }
+            match &tb.hi {
+                None => part[tb.h0 - off] ^= *c,
+                Some(eq) => {
+                    let step = eq.lo_len();
+                    for at in (tb.h0.max(off)..(tb.h0 + tb.blocks).min(end)).step_by(step) {
+                        let s = *c * eq.block_scale((at - tb.h0) / step);
+                        if s != BinExt::ZERO {
+                            mul_add_slice(s, eq.lo_table(), &mut part[at - off..at - off + step]);
                         }
                     }
                 }
-                j += 8;
             }
-            for slot in chunks.into_remainder() {
-                let (w0, w1) = (words[at + 2 * j], words[at + 2 * j + 1]);
-                let v0 = if w0 == 0 { BinExt::ZERO } else { l0.eval(w0) };
-                *slot = if w1 == 0 { v0 } else { v0 ^ l1.eval(w1) };
-                j += 1;
-            }
-            *msg = msg_of(k, m);
         }
-    });
-    jobs.iter().fold([BinExt::ZERO; 2], |[x0, x2], (_, _, [y0, y2])| [x0 ^ *y0, x2 ^ *y2])
+    })
 }
 
 /// Reduce `claims` on the packed bit table `words` to one claim. Returns the proof and the point
@@ -701,7 +708,26 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
 
     // In-word rounds. Consecutive terms with the same lane pairs (the terms of one claim) share
     // the weight table `prod_j lane_j` and sum their scaled lane values.
-    let lanes: Vec<[BinExt; 64]> = par::map_range(terms.len(), 1, |i| support_lanes(words, &terms[i].point));
+    // Each term's banks over blocks of `2^k` words, in one pass over its support; its lanes are
+    // their combination by `eq(point[..k], .)`.
+    let k = STAGE_VARS.min(nc - LANE_VARS);
+    let banks: Vec<TermBanks> = par::map_range(terms.len(), 1, |i| term_banks(words, &terms[i].point, k));
+    let lanes: Vec<[BinExt; 64]> = terms
+        .iter()
+        .zip(&banks)
+        .map(|(term, tb)| {
+            let lo = dsig_binfield::poly::eq_table(&term.point[..k]);
+            let mut s = [BinExt::ZERO; 64];
+            for (e, bank) in lo.iter().zip(&tb.banks) {
+                if *e != BinExt::ZERO {
+                    for (a, v) in s.iter_mut().zip(bank) {
+                        *a ^= *e * *v;
+                    }
+                }
+            }
+            s
+        })
+        .collect();
     let mut group_of = Vec::with_capacity(terms.len());
     let mut groups: Vec<([[BinExt; 2]; LANE_VARS], Vec<BinExt>)> = Vec::new();
     for (term, s) in terms.iter().zip(&lanes) {
@@ -735,61 +761,88 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
         }
     }
 
-    // Word rounds over `K'(y) = sum_k c_k lane_k(rho) eq(point_k, y)` and `M(y) = m~(rho, y)`.
-    // `M` is read off the words through a byte table of `eq(rho, .)` and never written whole: the
-    // first round's pass writes `K'` and reads its message off `K'` and the words, and the first
-    // fold makes the folded `M` straight from the words.
+    // Word rounds over `K'(y) = sum_t s_t eq(point_t, y)` (`s_t = c_t lane_t(rho)`) and
+    // `M(y) = m~(rho, y)`. Split `y = (b, h)`, `b` the low `k` word variables. The first `k`
+    // rounds read off `Gamma[b][b'] = sum_h K'(h, b) M(h, b')`, which is
+    // `sum_t s_t eq(point_t[..k], b) beta_t[b']` with `beta_t[b'] = sum_u eq(rho, u) banks_t[b'][u]`;
+    // a round's folds act on `Gamma`'s two indices. Then `K_k` and `M_k`, of `2^(n-6-k)` entries,
+    // are written once (`M_k` in one pass over the words) and the rounds go on dense.
     let eq6: [BinExt; 1 << LANE_VARS] = dsig_binfield::poly::eq_table(&point).try_into().expect("six bound variables");
-    let lut = ByteLut::new(&eq6);
-    // Per term: its support, its streamed `eq`, and its scale `c_k lane_k(rho)`.
-    let streams: Vec<Option<(usize, usize, StreamingEq, BinExt)>> = par::map_range(terms.len(), 1, |i| {
-        let scale = tables[group_of[i]].0[0] * terms[i].coef;
-        if scale == BinExt::ZERO {
-            return None;
-        }
-        let (k, base) = support(&terms[i].point);
-        Some((base, 1usize << k, StreamingEq::new(&terms[i].point[..k]), scale))
-    });
+    let scales: Vec<BinExt> = (0..terms.len()).map(|i| tables[group_of[i]].0[0] * terms[i].coef).collect();
     let n = words.len();
-    let words_vars = nc - LANE_VARS;
-    // On the GPU the device builds `K'` from the streams and `M` from the words, and runs every
-    // word round.
+    // On the GPU the device builds `K'` from the terms' streams and `M` from the words, and runs
+    // every word round.
     #[cfg(feature = "vulkan")]
-    if words_vars >= 2
-        && let Some((weight, value)) = crate::quad::gpu_rounds_on_streams(|| weight_streams(&streams, n), words, &eq6, |msg| {
+    if nc - LANE_VARS >= 2 {
+        let streams: Vec<Option<(usize, usize, StreamingEq, BinExt)>> = (0..terms.len())
+            .map(|i| {
+                if scales[i] == BinExt::ZERO {
+                    return None;
+                }
+                let (kt, base) = support(&terms[i].point);
+                Some((base, 1usize << kt, StreamingEq::new(&terms[i].point[..kt]), scales[i]))
+            })
+            .collect();
+        if let Some((weight, value)) = crate::quad::gpu_rounds_on_streams(|| weight_streams(&streams, n), words, &eq6, |msg| {
             let (sent, r) = step_round(msg);
             rounds.push(sent);
             point.push(r);
             r
-        })
-    {
-        return Ok((rounds, point, value, weight));
+        }) {
+            return Ok((rounds, point, value, weight));
+        }
     }
-    let (w, mut msg) = first_word_round(words, &lut, &streams);
-    drop(streams);
-    let (sent, mut r) = step_round(msg);
-    rounds.push(sent);
-    point.push(r);
-    let (mut w2, mut m2) = (par::fill_vec(n / 2, BinExt::ZERO, ROUND_JOB, |_, _| {}), par::fill_vec(n / 2, BinExt::ZERO, ROUND_JOB, |_, _| {}));
-    msg = fold_word_round(&w, words, &eq6, r, &mut w2, &mut m2);
-    // Recycle the compact allocation for both quarter tables.
-    let mut scratch = w.weights;
-    scratch.resize(n / 2, BinExt::ZERO);
-    let (w4, m4) = scratch.split_at_mut(n / 4);
-    let mut len = n / 2;
-    for i in 1..words_vars {
-        let (sent, next_r) = step_round(msg);
-        r = next_r;
+    let d = 1usize << k;
+    let mut gm = vec![BinExt::ZERO; d * d];
+    for ((term, tb), &s) in terms.iter().zip(&banks).zip(&scales) {
+        if s == BinExt::ZERO {
+            continue;
+        }
+        let lo = dsig_binfield::poly::eq_table(&term.point[..k]);
+        let beta: Vec<BinExt> = tb.banks.iter().map(|bank| bank.iter().zip(&eq6).fold(BinExt::ZERO, |acc, (v, e)| acc ^ (*v * *e))).collect();
+        for (x, &l) in lo.iter().enumerate() {
+            let sl = s * l;
+            if sl != BinExt::ZERO {
+                for (y, &bv) in beta.iter().enumerate() {
+                    gm[x * d + y] ^= sl * bv;
+                }
+            }
+        }
+    }
+    let mut dd = d;
+    for _ in 0..k {
+        let (sent, r) = step_round(gamma_message(&gm, dd));
         rounds.push(sent);
         point.push(r);
-        msg = if i % 2 == 1 {
-            fold_round(&w2[..len], &m2[..len], r, &mut w4[..len / 2], &mut m4[..len / 2])
-        } else {
-            fold_round(&w4[..len], &m4[..len], r, &mut w2[..len / 2], &mut m2[..len / 2])
-        };
-        len /= 2;
+        gm = gamma_fold(&gm, dd, r);
+        dd /= 2;
     }
-    let (value, weight) = if words_vars % 2 == 1 { (m2[0], w2[0]) } else { (m4[0], w4[0]) };
+    let rk = &point[LANE_VARS..LANE_VARS + k];
+    let ek = dsig_binfield::poly::eq_table(rk);
+    let mut m_tab = stage_m(words, &eq6, &ek, k);
+    let staged: Vec<(TermBanks, BinExt)> = terms
+        .iter()
+        .zip(banks)
+        .zip(&scales)
+        .map(|((term, tb), &s)| {
+            let c = if s == BinExt::ZERO { s } else { s * dsig_binfield::poly::eq_eval(&term.point[..k], rk) };
+            (tb, c)
+        })
+        .collect();
+    let mut k_tab = stage_k(n >> k, &staged);
+    drop(staged);
+    let mut msg = if k_tab.len() >= 2 { pair_products_c02(&k_tab, &m_tab) } else { [BinExt::ZERO; 2] };
+    for _ in k..nc - LANE_VARS {
+        let (sent, r) = step_round(msg);
+        rounds.push(sent);
+        point.push(r);
+        let half = k_tab.len() / 2;
+        let (mut dk, mut dm) = (par::fill_vec(half, BinExt::ZERO, ROUND_JOB, |_, _| {}), par::fill_vec(half, BinExt::ZERO, ROUND_JOB, |_, _| {}));
+        msg = fold_round(&k_tab, &m_tab, r, &mut dk, &mut dm);
+        k_tab = dk;
+        m_tab = dm;
+    }
+    let (value, weight) = (m_tab[0], k_tab[0]);
     Ok((rounds, point, value, weight))
 }
 
