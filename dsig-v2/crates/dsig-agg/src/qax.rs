@@ -19,7 +19,7 @@
 //! public stakes. The proof shows that every voter with a set bit has a signature [`verify`]
 //! accepts on `message(kind, slot, payload)` under its key: the prover traces all their
 //! permutations, commits the `Input || Output` table, proves the pairs with the batched
-//! 24-round `Keccak-GKR`, and proves with the [`crate::wiring`] sumcheck that the permutations
+//! `Keccak-GKR` (24 rounds for Keccak-256 votes, 12 for TurboSHAKE256 ones), and proves with the [`crate::wiring`] sumcheck that the permutations
 //! are wired as those verifications ([`calls::append`]). A full vote carries a public 32-byte
 //! hint, its message digest, which fixes every chain's start; a zero-bit vote carries none (its
 //! leaf index, like every address, follows from the slot and kind).
@@ -30,7 +30,7 @@
 
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::keccak::{RATE, State, hash_leaf, keccak_f, keccak_p12, keccak256};
-use dsig_keccak_gkr::BatchCommitProof;
+use dsig_keccak_gkr::{BatchCommitProof, Variant, prove_committed_with, verify_committed_with};
 
 use crate::sphincs::hash::KeccakTrace;
 use crate::symphony_tick::{TickError, prove_wired_calls_at, verify_wired_calls_at};
@@ -556,8 +556,6 @@ pub enum CertError {
     InvalidSignature { rank: usize },
     /// The hint of the included voter of rank `rank` cannot lay out an accepted vote.
     Hint { rank: usize },
-    /// Certificates are proved over the 24-round permutation only.
-    Hash,
     Proof(TickError),
 }
 
@@ -717,17 +715,25 @@ pub fn trace_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>]
 }
 
 /// Prove the certificate `stmt` from the included voters' signatures (`sigs[i]` of the voter
-/// of the `i`-th set bit). Checks the public data first ([`CertStatement::check`]).
+/// of the `i`-th set bit). Checks the public data first ([`CertStatement::check`]). Keccak-256
+/// votes are proved over the 24-round permutation, TurboSHAKE256 votes over the 12-round one.
 pub fn prove_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>], target: BinTarget) -> Result<CertificateProof, CertError> {
-    if stmt.params.hash != Hash::Keccak256 {
-        return Err(CertError::Hash);
-    }
     stmt.check(roster)?;
     let (hints, inputs) = trace_certificate(stmt, roster, sigs)?;
     let calls = stmt.calls(roster, &hints)?;
-    debug_assert_eq!(wiring::total_permutations(&calls).next_power_of_two().max(4), inputs.len());
+    let instances = inputs.len();
+    debug_assert_eq!(wiring::total_permutations(&calls).next_power_of_two().max(4), instances);
     let mut t = stmt.transcript(&hints);
-    let (batch, wiring) = prove_wired_calls_at(&calls, &inputs, target, &mut t)?;
+    let (batch, wiring) = match stmt.params.hash {
+        Hash::Keccak256 => prove_wired_calls_at(&calls, &inputs, target, &mut t)?,
+        Hash::TurboShake256 => {
+            let (_, batch, wiring) = prove_committed_with(Variant::TurboShake12, &inputs, target, &mut t, |t, words, _| {
+                let (proof, claim) = wiring::prove_turboshake(&calls, words, instances, Hash::TurboShake256.pad(), t).map_err(TickError::Wiring)?;
+                Ok::<_, TickError>((vec![claim], proof))
+            })?;
+            (batch, wiring)
+        }
+    };
     Ok(CertificateProof { hints, batch, wiring })
 }
 
@@ -735,14 +741,16 @@ pub fn prove_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>]
 /// the wired proof that every included voter's vote verifies. Succinct in the signatures (none
 /// are read), linear in the included voters.
 pub fn verify_certificate(stmt: &CertStatement, roster: &Roster, proof: &CertificateProof, target: BinTarget) -> Result<(), CertError> {
-    if stmt.params.hash != Hash::Keccak256 {
-        return Err(CertError::Hash);
-    }
     stmt.check(roster)?;
     let calls = stmt.calls(roster, &proof.hints)?;
     let instances = wiring::total_permutations(&calls).next_power_of_two().max(4);
     let mut t = stmt.transcript(&proof.hints);
-    Ok(verify_wired_calls_at(&calls, instances, target, &proof.batch, &proof.wiring, &mut t)?)
+    match stmt.params.hash {
+        Hash::Keccak256 => Ok(verify_wired_calls_at(&calls, instances, target, &proof.batch, &proof.wiring, &mut t)?),
+        Hash::TurboShake256 => Ok(verify_committed_with(Variant::TurboShake12, instances, target, &proof.batch.commitment, &proof.batch, &mut t, |t| {
+            Ok::<_, TickError>(vec![wiring::verify_turboshake(&calls, instances, &proof.wiring, Hash::TurboShake256.pad(), t).map_err(TickError::Wiring)?])
+        })?),
+    }
 }
 
 /// An aggregator's statement from the votes it received (`(rank, signature)`, any order, any

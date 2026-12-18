@@ -952,14 +952,16 @@ pub fn prove(
     prove_with_pad(wots_merkle_relation(), calls, words, instances, 0x01, t)
 }
 
-/// [`prove`] for pure `TurboSHAKE256` (`0x1F` domain separator, `Keccak-p[1600, 12]`) sponge calls.
+/// [`prove`] for `TurboSHAKE256` sponge calls (`Keccak-p[1600, 12]`) at domain byte `domain`
+/// (`0x1F` for plain TurboSHAKE256, `0x51` for qAx).
 pub fn prove_turboshake(
     calls: &[Call],
     words: &[u64],
     instances: usize,
+    domain: u8,
     t: &mut BinTranscript,
 ) -> Result<(WiringProof, (Vec<BinExt>, BinExt)), WiringError> {
-    prove_with_pad(wots_merkle_relation(), calls, words, instances, 0x1F, t)
+    prove_with_pad(wots_merkle_relation(), calls, words, instances, domain, t)
 }
 
 #[cfg(test)]
@@ -1091,14 +1093,15 @@ pub fn verify(
     verify_with_pad(wots_merkle_relation(), calls, instances, proof, 0x01, t)
 }
 
-/// [`verify`] for pure `TurboSHAKE256` (`0x1F` domain separator, `Keccak-p[1600, 12]`) sponge calls.
+/// [`verify`] for `TurboSHAKE256` sponge calls (`Keccak-p[1600, 12]`) at domain byte `domain`.
 pub fn verify_turboshake(
     calls: &[Call],
     instances: usize,
     proof: &WiringProof,
+    domain: u8,
     t: &mut BinTranscript,
 ) -> Result<(Vec<BinExt>, BinExt), WiringError> {
-    verify_with_pad(wots_merkle_relation(), calls, instances, proof, 0x1F, t)
+    verify_with_pad(wots_merkle_relation(), calls, instances, proof, domain, t)
 }
 
 #[cfg(test)]
