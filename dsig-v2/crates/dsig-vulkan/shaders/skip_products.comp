@@ -18,18 +18,20 @@
 // public weight eq_hi[g] by 4-bit tables of eq_hi[g]'s limbs, built once a block, with GF(2^64)
 // reduced entries.
 //
-// A subgroup reads its rows eight at a time, one coalesced uint a lane per side, the next eight
-// while it works on these, and takes each row's words from the lanes by subgroupBroadcast: they are
-// uniform, so the table line of a byte is a scalar offset and the branch on an empty row a scalar
-// branch.
+// Occupancy: a workgroup of eight subgroups takes a block at a time, subgroup s the 32 rows of
+// k = s / 2 and j in 4 (s % 2) .. 4 (s % 2) + 3, so the shared tables serve eight subgroups; a
+// row's three extensions run a word (four bytes, 24 lookups) at a time in a loop, which keeps the
+// registers to what eight waves a SIMD allow. A subgroup reads its rows eight at a time, one
+// coalesced uint a lane per side, the next eight while it works on these, and takes each row's
+// words from the lanes by subgroupBroadcast: they are uniform, so the table line of a byte is a
+// scalar offset and the branch on an empty row a scalar branch.
 //
 // Bindings: 0 words (a rows then b rows, 2 u64 = 4 uint a row), 1 tables (lde low nibbles [16][32]
 // uint, lde high nibbles [16][32] uint, iota [256] u64), 2 eq_hi (10 uint per block), 3 out (128 x 10
 // uint, atomicXor; the host zeroes it).
 // Push: blocks (of 256 rows), b_at (first uint of b), 0, 0.
-// A workgroup of four subgroups takes a block at a time: subgroup s the rows 64 s .. 64 s + 63.
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer BufWords { uint words[]; };
 layout(std430, set = 0, binding = 1) readonly buffer BufTables { uint tables[]; };
@@ -47,7 +49,8 @@ shared uint sh_lde[2u * 16u * 32u];
 shared uint64_t sh_iota[256];
 // sh_eq[(m * 16 + k) * 16 + x] = (x X^{4k}) e_m mod P, e = eq_hi[g].
 shared uint64_t sh_eq[5u * 16u * 16u];
-shared uint64_t sh_l[4u * 128u];
+// sh_l[s * 128 + i]: subgroup s's sum over its four j at point i.
+shared uint64_t sh_l[8u * 128u];
 
 // lo + X^64 hi modulo X^64 + X^4 + X^3 + X + 1.
 uint64_t reduce128(uint64_t lo, uint64_t hi) {
@@ -72,31 +75,40 @@ uint gf8_mul4(uint a, uint b) {
     return r;
 }
 
-// The row's values at the lane's four points.
-uint extend(uint w0, uint w1, uint w2, uint w3, uint u) {
-    uint r = 0u;
-    [[unroll]] for (uint c = 0u; c < 16u; ++c) {
-        uint w = c < 4u ? w0 : (c < 8u ? w1 : (c < 12u ? w2 : w3));
-        uint v = (w >> (8u * (c & 3u))) & 0xFFu;
-        uint at = u ^ (2u * c);
-        r ^= sh_lde[(v & 15u) * 32u + at] ^ sh_lde[512u + (v >> 4u) * 32u + at];
+// The value at the lane's four points of the row (a, b), its A B + C, C = A & B.
+uint row_value(uint a0, uint a1, uint a2, uint a3, uint b0, uint b1, uint b2, uint b3, uint u) {
+    uint ea = 0u, eb = 0u, ec = 0u;
+    [[dont_unroll]] for (uint q = 0u; q < 4u; ++q) {
+        uint wa = q == 0u ? a0 : (q == 1u ? a1 : (q == 2u ? a2 : a3));
+        uint wb = q == 0u ? b0 : (q == 1u ? b1 : (q == 2u ? b2 : b3));
+        uint wc = wa & wb;
+        uint base = u ^ (8u * q);
+        [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+            uint at = base ^ (2u * e);
+            uint va = (wa >> (8u * e)) & 0xFFu;
+            uint vb = (wb >> (8u * e)) & 0xFFu;
+            uint vc = (wc >> (8u * e)) & 0xFFu;
+            ea ^= sh_lde[(va & 15u) * 32u + at] ^ sh_lde[512u + (va >> 4u) * 32u + at];
+            eb ^= sh_lde[(vb & 15u) * 32u + at] ^ sh_lde[512u + (vb >> 4u) * 32u + at];
+            ec ^= sh_lde[(vc & 15u) * 32u + at] ^ sh_lde[512u + (vc >> 4u) * 32u + at];
+        }
     }
-    return r;
+    return gf8_mul4(ea, eb) ^ ec;
 }
 
-// Row t of the current eight: y = x y + (A B + C)(the lane's points), C = A & B.
+// Row t of the current eight: y = x y + (A B + C)(the lane's points).
 #define ROW(T) { \
     y = xtime4(y); \
     uint a0 = subgroupBroadcast(ca, 4 * T), a1 = subgroupBroadcast(ca, 4 * T + 1); \
     uint a2 = subgroupBroadcast(ca, 4 * T + 2), a3 = subgroupBroadcast(ca, 4 * T + 3); \
     uint b0 = subgroupBroadcast(cb, 4 * T), b1 = subgroupBroadcast(cb, 4 * T + 1); \
     uint b2 = subgroupBroadcast(cb, 4 * T + 2), b3 = subgroupBroadcast(cb, 4 * T + 3); \
-    if ((a0 | a1 | a2 | a3) != 0u && (b0 | b1 | b2 | b3) != 0u) { \
-        uint ea = extend(a0, a1, a2, a3, u); \
-        uint eb = extend(b0, b1, b2, b3, u); \
-        uint ec = extend(a0 & b0, a1 & b1, a2 & b2, a3 & b3, u); \
-        y ^= gf8_mul4(ea, eb) ^ ec; \
-    } \
+    if ((a0 | a1 | a2 | a3) != 0u && (b0 | b1 | b2 | b3) != 0u) y ^= row_value(a0, a1, a2, a3, b0, b1, b2, b3, u); \
+}
+
+uint64_t times_x4(uint64_t l) {
+    uint64_t hi = l >> 60;
+    return (l << 4) ^ hi ^ (hi << 1) ^ (hi << 3) ^ (hi << 4);
 }
 
 void main() {
@@ -104,17 +116,19 @@ void main() {
     uint u = gl_SubgroupInvocationID;
     uint s = tid >> 5u;
 
-    for (uint i = tid; i < 1024u; i += 128u) sh_lde[i] = tables[i];
-    for (uint i = tid; i < 256u; i += 128u) {
-        sh_iota[i] = uint64_t(tables[1024u + 2u * i]) | (uint64_t(tables[1024u + 2u * i + 1u]) << 32);
-    }
+    for (uint i = tid; i < 1024u; i += 256u) sh_lde[i] = tables[i];
+    sh_iota[tid] = uint64_t(tables[1024u + 2u * tid]) | (uint64_t(tables[1024u + 2u * tid + 1u]) << 32);
+    barrier();
 
+    // Thread tid in the last phase: point i = tid % 128, the Y powers k = 2 h, 2 h + 1, h = tid / 128.
+    uint pi = tid & 127u;
+    uint ph = tid >> 7u;
     uint64_t acc[5];
     [[unroll]] for (uint m = 0u; m < 5u; ++m) acc[m] = 0ul;
 
     for (uint g = gl_WorkGroupID.x; g < pc.blocks; g += gl_NumWorkGroups.x) {
         // The tables of eq_hi[g]'s limbs: entry (m, k, x) = (x X^{4k}) e_m.
-        for (uint e = tid; e < 1280u; e += 128u) {
+        for (uint e = tid; e < 1280u; e += 256u) {
             uint m = e >> 8u;
             uint k = (e >> 4u) & 15u;
             uint x = e & 15u;
@@ -132,15 +146,14 @@ void main() {
             uint64_t shi = sh == 0u ? hi : ((hi << sh) | (lo >> (64u - sh)));
             sh_eq[e] = reduce128(slo, shi);
         }
-        barrier();
 
-        // Subgroup s: rows 64 s .. 64 s + 63, highest first (Horner in x^t and X^j); lane q of a
-        // batch of eight rows holds uint q % 4 of row q / 4 of each side.
+        // Subgroup s: rows 64 (s / 2) + 32 (s % 2) .. + 31, highest first (Horner in x^t and X^j);
+        // lane q of a batch of eight rows holds uint q % 4 of row q / 4 of each side.
         uint64_t l0 = 0ul, l1 = 0ul, l2 = 0ul, l3 = 0ul;
-        uint row0 = 256u * g + 64u * s;
-        uint at8 = 4u * (row0 + 56u) + u;
+        uint row0 = 256u * g + 32u * s;
+        uint at8 = 4u * (row0 + 24u) + u;
         uint ca = words[at8], cb = words[pc.b_at + at8];
-        for (int j = 7; j >= 0; --j) {
+        for (int j = 3; j >= 0; --j) {
             uint na = 0u, nb = 0u;
             if (j > 0) {
                 uint at = 4u * (row0 + 8u * uint(j - 1)) + u;
@@ -163,33 +176,44 @@ void main() {
         sh_l[s * 128u + 4u * u + 3u] = l3;
         barrier();
 
-        // Thread tid: point tid, M = sum_k Y^k sh_l[k][tid], times eq_hi[g].
-        uint64_t o[8];
-        [[unroll]] for (uint n = 0u; n < 8u; ++n) o[n] = 0ul;
-        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-            uint64_t ml = sh_l[k * 128u + tid];
+        // Thread (pi, ph): M's terms k = 2 ph, 2 ph + 1 at point pi, times eq_hi[g]; L_k = (sum of
+        // j < 4) + X^4 (sum of j >= 4).
+        uint64_t o[6];
+        [[unroll]] for (uint n = 0u; n < 6u; ++n) o[n] = 0ul;
+        [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
+            uint k = 2u * ph + kk;
+            uint64_t ml = sh_l[(2u * k) * 128u + pi] ^ times_x4(sh_l[(2u * k + 1u) * 128u + pi]);
             if (ml == 0ul) continue;
             [[unroll]] for (uint m = 0u; m < 5u; ++m) {
                 uint64_t p = 0ul;
                 [[unroll]] for (uint q = 0u; q < 16u; ++q) {
                     p ^= sh_eq[(m * 16u + q) * 16u + uint((ml >> (4u * q)) & 15ul)];
                 }
-                o[k + m] ^= p;
+                o[kk + m] ^= p;
             }
         }
-        // Y^5 = Y^2 + 1.
-        acc[0] ^= o[0] ^ o[5];
-        acc[1] ^= o[1] ^ o[6];
-        acc[2] ^= o[2] ^ o[5] ^ o[7];
-        acc[3] ^= o[3] ^ o[6];
-        acc[4] ^= o[4] ^ o[7];
+        // o[n] is the coefficient of Y^{2 ph + n}; Y^5 = Y^2 + 1.
+        if (ph == 0u) {
+            acc[0] ^= o[0] ^ o[5];
+            acc[1] ^= o[1];
+            acc[2] ^= o[2] ^ o[5];
+            acc[3] ^= o[3];
+            acc[4] ^= o[4];
+        } else {
+            // Y^2 o0 + Y^3 o1 + Y^4 o2 + Y^5 o3 + Y^6 o4 + Y^7 o5; Y^6 = Y^3 + Y, Y^7 = Y^4 + Y^2.
+            acc[0] ^= o[3];
+            acc[1] ^= o[4];
+            acc[2] ^= o[0] ^ o[3] ^ o[5];
+            acc[3] ^= o[1] ^ o[4];
+            acc[4] ^= o[2] ^ o[5];
+        }
         barrier();
     }
 
     [[unroll]] for (uint m = 0u; m < 5u; ++m) {
         uint lo = uint(acc[m]);
         uint hi = uint(acc[m] >> 32);
-        if (lo != 0u) atomicXor(outv[10u * tid + 2u * m], lo);
-        if (hi != 0u) atomicXor(outv[10u * tid + 2u * m + 1u], hi);
+        if (lo != 0u) atomicXor(outv[10u * pi + 2u * m], lo);
+        if (hi != 0u) atomicXor(outv[10u * pi + 2u * m + 1u], hi);
     }
 }

@@ -43,6 +43,10 @@ const EQ_LO: usize = 10;
 #[cfg(feature = "vulkan")]
 const GPU_EQ_LO: usize = 12;
 
+/// A GPU region's queued round: the device's sums of the next round, and whether it stays there.
+#[cfg(feature = "vulkan")]
+type GpuRound = crate::gpu::dsig_vulkan::service::Pending<Result<Option<[BinExt; 2]>, crate::gpu::dsig_vulkan::Error>>;
+
 /// One region: `2^vars` rows of [`WORDS`] packed words, on the host or on the GPU (where the
 /// products on the coset read them), its scalar `weight` and `claim = sum_x eq(tau[..v], x) (A B +
 /// C)(lambda, x)` (without `weight` and the zero-suffix factor).
@@ -161,9 +165,9 @@ enum Src {
     /// `A`, `B`, `C` at the challenges bound so far less `pending`.
     Tables([Vec<BinExt>; 3]),
     /// `A`, `B`, `C` at the challenges bound so far, on the GPU, with the current round's
-    /// `[t0, tinf]`.
+    /// `[t0, tinf]`, or the bind of the last challenge still on the device (`queued`).
     #[cfg(feature = "vulkan")]
-    Gpu { z: crate::gpu::ServiceZerocheck, sums: [BinExt; 2] },
+    Gpu { z: crate::gpu::ServiceZerocheck, sums: [BinExt; 2], queued: Option<(GpuRound, bool)> },
 }
 
 struct Region {
@@ -238,11 +242,13 @@ impl Region {
         self.tau.len()
     }
 
-    /// The factors `lo`, `hi` of `eq(tau[round + 1..], .)`, the weights of round `round`'s pairs.
+    /// The factors `lo`, `hi` of `eq(tau[round + 1..], .)`, the weights of round `round`'s pairs:
+    /// halves of the variables (the device forms each pair's weight as one product either way, and
+    /// the host builds `2 2^(n/2)` entries instead of up to `2^12`).
     #[cfg(feature = "vulkan")]
     fn gpu_factors(&self, round: usize) -> (Vec<BinExt>, Vec<BinExt>) {
         let rest = &self.tau[round + 1..];
-        let lo = rest.len().min(GPU_EQ_LO);
+        let lo = rest.len().div_ceil(2).min(GPU_EQ_LO);
         (eq_table(&rest[..lo]), eq_table(&rest[lo..]))
     }
 
@@ -261,7 +267,7 @@ impl Region {
         }
         let (lo, hi) = self.gpu_factors(0);
         let sums = z.sums(lo, hi).wait().unwrap_or_else(gpu_err).expect("sums requested");
-        self.src = Src::Gpu { z, sums };
+        self.src = Src::Gpu { z, sums, queued: None };
     }
 
     #[cfg(feature = "vulkan")]
@@ -271,16 +277,26 @@ impl Region {
         tables
     }
 
-    /// Bind a GPU region's round (already counted in `self.round`) at `r`: the device folds the
-    /// tables and sums the next round, or the tables come to the host.
+    /// Queue a GPU region's bind of its round (already counted in `self.round`) at `r`: the
+    /// device folds the tables and sums the next round, or the tables come to the host; the
+    /// result is collected by [`Region::collect_gpu`], so the caller queues every region's bind
+    /// before it waits for any.
     #[cfg(feature = "vulkan")]
     fn bind_gpu(&mut self, r: BinExt) {
         let t = self.round;
         let Src::Gpu { z, .. } = &self.src else { unreachable!("a GPU region") };
         let stay = t < self.tau.len() && self.tau[t] != BinExt::ZERO && z.len() / 2 > crate::gpu::ZEROCHECK_CPU_TAIL_ROWS;
         let factors = stay.then(|| self.gpu_factors(t));
-        let Src::Gpu { z, sums } = &mut self.src else { unreachable!("a GPU region") };
-        let next = z.bind(r, factors).wait().unwrap_or_else(|e| panic!("Vulkan skip row round failed inside try_with_gpu scope: {e}"));
+        let Src::Gpu { z, queued, .. } = &mut self.src else { unreachable!("a GPU region") };
+        *queued = Some((z.bind(r, factors), stay));
+    }
+
+    /// The queued bind's sums, or the tables on the host when the region leaves the device.
+    #[cfg(feature = "vulkan")]
+    fn collect_gpu(&mut self) {
+        let Src::Gpu { z, sums, queued } = &mut self.src else { return };
+        let Some((round, stay)) = queued.take() else { return };
+        let next = round.wait().unwrap_or_else(|e| panic!("Vulkan skip row round failed inside try_with_gpu scope: {e}"));
         match next {
             Some(next) if stay => *sums = next,
             _ => {
@@ -303,6 +319,8 @@ impl Region {
     /// `[A, B, C]` at the region's point, once every round is bound.
     fn finals(&mut self) -> [BinExt; 3] {
         assert_eq!(self.round, self.vars());
+        #[cfg(feature = "vulkan")]
+        self.collect_gpu();
         self.settle();
         let Src::Tables(t) = &self.src else { unreachable!("a region ends on its tables") };
         [t[0][0], t[1][0], t[2][0]]
@@ -320,6 +338,8 @@ impl Region {
     fn prepare(&mut self) {
         let t = self.round;
         let v = self.vars();
+        #[cfg(feature = "vulkan")]
+        self.collect_gpu();
         #[cfg(feature = "vulkan")]
         let on_gpu = match &self.src {
             Src::Gpu { sums, .. } => Some(*sums),
@@ -489,8 +509,12 @@ pub(crate) fn prove_rows(
         let r = tx.draw_challenge();
         challenges.push(r);
         finished *= (one_plus_tau ^ r) * (BinExt::ONE ^ r);
-        active.retain_mut(|(m, weight, _, region)| {
+        // Every region binds first (a GPU region's bind is queued on the device), then each is
+        // collected and prepared.
+        for (_, _, _, region) in active.iter_mut() {
             region.bind(r);
+        }
+        active.retain_mut(|(m, weight, _, region)| {
             if region.round == region.vars() {
                 let fin = region.finals();
                 finals[*m] = fin;
