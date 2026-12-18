@@ -504,8 +504,9 @@ mod tests {
     /// `.index`): the compiled step weight and constant offset against their sums over every placed
     /// row, the operations each called, the fastest of three passes of each, and the fastest of
     /// three runs of the whole receiver `WordRowsC.receive` (`WordAndCo`'s verifier after its
-    /// header) on values that are not a proof, which it refuses after evaluating every check (run
-    /// with `DSIG_THREADS=1`).
+    /// header) on values that are not a proof, which it refuses after evaluating every check, in
+    /// the transparent mode and in the hiding prover's replay (a `Recorder`), with that replay's
+    /// operations on public and on carried values (run with `DSIG_THREADS=1`).
     #[test]
     #[ignore = "a timing"]
     fn uniform_blocks_word_rows_timed() {
@@ -563,7 +564,26 @@ mod tests {
             let mut tx = BinTranscript::new(b"uniform-blocks-word-rows-timed");
             assert!(receive(&mut Plain, &mut tx, &sys, 0, LABELS, &sent).is_none());
         });
-        println!("compiled: step weight {step:.3} ms, constant offset {konst_ms:.3} ms, whole receive {recv:.3} ms");
+        // The hiding prover's replay of the same receiver: its values carried by a recorder.
+        let shape = crate::hidden::HiddenShape { sends: sent.len(), products: 1 };
+        let pads: Vec<BinExt> = (0..shape.slots()).map(|_| rand_ext(&mut rng)).collect();
+        let words = words(&sys, 0);
+        let replay = |count: bool| {
+            let mut rec = crate::hidden::Recorder::prover(0, shape, &pads);
+            let mut tx = BinTranscript::new(b"uniform-blocks-word-rows-timed");
+            let mut arena = RecvArena::new(&mut rec, &mut tx, LABELS, &sent, &words);
+            arena.set_point([]);
+            // SAFETY: as in `receive`.
+            std::hint::black_box(call(&mut arena, |cx| unsafe { wr_receive(cx, 0) }));
+            if count {
+                println!("hiding replay: {} operations on public values, {} on carried ones", arena.public_ops, arena.carried_ops);
+            }
+        };
+        replay(true);
+        let hidden = fastest(&mut || replay(false));
+        println!(
+            "compiled: step weight {step:.3} ms, constant offset {konst_ms:.3} ms, whole receive {recv:.3} ms, its hiding replay {hidden:.3} ms"
+        );
     }
 
     /// The bank step's word system (`SOLANA_STEP_DIR`): the compiled weights against their sums

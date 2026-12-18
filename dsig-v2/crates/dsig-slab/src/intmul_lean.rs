@@ -111,6 +111,12 @@ pub(crate) struct Arena<'a, A: Algebra> {
     /// and how often that run was read before it had one.
     ceq: Vec<u32>,
     ceq_reads: Vec<u8>,
+    /// Sums and products of two public values, and those with a carried operand, since the
+    /// evaluation began (tests).
+    #[cfg(test)]
+    pub(crate) public_ops: u64,
+    #[cfg(test)]
+    pub(crate) carried_ops: u64,
 }
 
 /// No handle yet.
@@ -138,6 +144,10 @@ impl<'a, A: Algebra> Arena<'a, A> {
             coord_h: Vec::new(),
             ceq: Vec::new(),
             ceq_reads: Vec::new(),
+            #[cfg(test)]
+            public_ops: 0,
+            #[cfg(test)]
+            carried_ops: 0,
         }
     }
 
@@ -309,6 +319,8 @@ impl<'a, A: Algebra> Arena<'a, A> {
     }
 
     pub(crate) fn add(&mut self, a: u64, b: u64) -> u64 {
+        #[cfg(test)]
+        self.count(a, b);
         match (self.val(a), self.val(b)) {
             (Slot::Pub(x), _) if x == BinExt::ZERO => b,
             (_, Slot::Pub(y)) if y == BinExt::ZERO => a,
@@ -318,7 +330,20 @@ impl<'a, A: Algebra> Arena<'a, A> {
         }
     }
 
+    /// Count an operation on `a` and `b` (tests).
+    #[cfg(test)]
+    fn count(&mut self, a: u64, b: u64) {
+        let public = |h: u64| matches!(self.vals.get(h as usize), Some(Slot::Pub(_)) | None);
+        if public(a) && public(b) {
+            self.public_ops += 1;
+        } else {
+            self.carried_ops += 1;
+        }
+    }
+
     pub(crate) fn mul(&mut self, a: u64, b: u64) -> u64 {
+        #[cfg(test)]
+        self.count(a, b);
         match (self.val(a), self.val(b)) {
             (Slot::Pub(x), _) if x == BinExt::ZERO => ZERO_H,
             (_, Slot::Pub(y)) if y == BinExt::ZERO => ZERO_H,
