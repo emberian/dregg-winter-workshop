@@ -30,15 +30,13 @@ pub struct SparseWeights {
     tables: Vec<BinExt>,
     points: Vec<u32>,
     values: Vec<BinExt>,
-    /// `(i, a, b)` triples: `tables[a] tables[b]` added at entry `i`.
-    products: Vec<u32>,
 }
 
 impl SparseWeights {
     /// The zero table of `n` entries.
     pub fn new(n: usize) -> Self {
         assert!(n <= u32::MAX as usize, "SparseWeights indexes entries by u32");
-        Self { n, streams: Vec::new(), tables: Vec::new(), points: Vec::new(), values: Vec::new(), products: Vec::new() }
+        Self { n, streams: Vec::new(), tables: Vec::new(), points: Vec::new(), values: Vec::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -92,33 +90,9 @@ impl SparseWeights {
         }
     }
 
-    /// Add `factors[a] factors[b]` at entry `i` for every triple `(i, a, b)` of `triples` (repeated
-    /// entries add up): a weight that is the product of two entries of small tables, which the
-    /// device multiplies out itself.
-    pub fn products(&mut self, factors: &[BinExt], mut triples: Vec<u32>) {
-        assert_eq!(triples.len() % 3, 0, "products come in triples");
-        debug_assert!(triples.chunks_exact(3).all(|t| (t[0] as usize) < self.n && (t[1] as usize) < factors.len() && (t[2] as usize) < factors.len()));
-        let at = u32::try_from(self.tables.len() + factors.len()).map(|_| self.tables.len() as u32).expect("u32 table indices");
-        self.tables.extend_from_slice(factors);
-        if at != 0 {
-            dsig_field::par::for_each_chunk_mut(&mut triples, 3 << 12, |off, part| {
-                for (i, x) in part.iter_mut().enumerate() {
-                    if (off + i) % 3 != 0 {
-                        *x += at;
-                    }
-                }
-            });
-        }
-        if self.products.is_empty() {
-            self.products = triples;
-        } else {
-            self.products.extend_from_slice(&triples);
-        }
-    }
-
-    /// The streams, points and products: `(streams, table entries, points, products)`.
-    pub fn counts(&self) -> (usize, usize, usize, usize) {
-        (self.streams.len(), self.tables.len(), self.points.len(), self.products.len() / 3)
+    /// The streams and points: `(streams, table entries, points)`.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (self.streams.len(), self.tables.len(), self.points.len())
     }
 
     /// The table, written once by the workers into an arena buffer: each chunk applies the streams
@@ -144,12 +118,6 @@ impl SparseWeights {
         });
         for (&i, &v) in self.points.iter().zip(&self.values) {
             w[i as usize] ^= v;
-        }
-        let products = dsig_field::par::map_range(self.products.len() / 3, 1 << 12, |k| {
-            self.tables[self.products[3 * k + 1] as usize] * self.tables[self.products[3 * k + 2] as usize]
-        });
-        for (t, v) in self.products.chunks_exact(3).zip(products) {
-            w[t[0] as usize] ^= v;
         }
         w
     }
@@ -183,7 +151,6 @@ impl SparseWeights {
             blocks: blocks as u32,
             points: self.points,
             point_values: self.values,
-            products: self.products,
         }
     }
 }
@@ -341,6 +308,45 @@ pub(crate) fn gpu_rounds_on_streams(
     })
 }
 
+/// The rounds of a packed wiring block's sum-check on the device that holds the block
+/// ([`crate::gpu::maybe_wiring_block`]): `w` built there from its entries at the group `scales`,
+/// `m` its words at `eq6`, each message sent on `tx` under `label` and its challenge appended to
+/// `rounds` and `point`. `w` gives the weights on the host for an automatic session's CPU finish.
+/// Returns `m` at the point, or `None` (nothing sent) when the session could not start.
+#[cfg(feature = "vulkan")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_c02_rounds_on_wiring_block(
+    block: crate::gpu::WiringBlockGpu,
+    scales: &[BinExt],
+    words: &[u64],
+    eq6: &[BinExt; 64],
+    w: impl FnOnce() -> Vec<BinExt>,
+    label: &[u8],
+    tx: &mut Tx<'_>,
+    rounds: &mut Vec<[BinExt; 2]>,
+    point: &mut Vec<BinExt>,
+) -> Option<BinExt> {
+    let session = crate::gpu::maybe_start_wiring_sumcheck(block, scales, eq6)?;
+    let vars = words.len().trailing_zeros() as usize;
+    let mut round = |msg| {
+        rounds.push(tx.send_pair(label, msg));
+        let r = tx.draw_challenge();
+        point.push(r);
+        r
+    };
+    Some(match session_rounds(session, vars, &mut round) {
+        Ok((_, m)) => m,
+        Err((bound, start)) => {
+            let (mut w, mut m) = (w(), word_values(words, eq6));
+            for &r in &bound {
+                w = fold(&w, r);
+                m = fold(&m, r);
+            }
+            cpu_rounds(&w, &m, vars - start, &mut round).1
+        }
+    })
+}
+
 /// `m[i] = sum_b bit_b(words[i]) eq6[b]` on the CPU.
 fn word_values(words: &[u64], eq6: &[BinExt; 64]) -> Vec<BinExt> {
     let map = WordBitMap::new(eq6);
@@ -353,8 +359,8 @@ pub fn c02_rounds_on_weights(w: SparseWeights, words: &[u64], eq6: &[BinExt; 64]
     assert_eq!(w.len(), words.len());
     assert!(w.len().is_power_of_two());
     if crate::slab::trace_enabled() {
-        let (streams, entries, points, products) = w.counts();
-        eprintln!("sparse weights: {streams} streams ({entries} table entries), {points} points, {products} products, {} entries", w.len());
+        let (streams, entries, points) = w.counts();
+        eprintln!("sparse weights: {streams} streams ({entries} table entries), {points} points, {} entries", w.len());
     }
     #[cfg(feature = "vulkan")]
     let w = {

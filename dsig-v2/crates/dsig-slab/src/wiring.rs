@@ -477,8 +477,9 @@ impl PackedRecord {
     }
 
     /// The entries as `(word, a, b)` triples of factor indices, group by group, and each group's
-    /// first triple (with the end last); `ab(g, src)` gives an entry's two factors.
-    fn triples(&self, ab: impl Fn(usize, u64) -> (u32, u32) + Sync) -> (Vec<u32>, Vec<u32>) {
+    /// first triple (with the end last); `ab(src)` gives an entry's two factors.
+    #[cfg(feature = "vulkan")]
+    fn triples(&self, ab: impl Fn(u64) -> (u32, u32) + Sync) -> (Vec<u32>, Vec<u32>) {
         let mut offsets = Vec::with_capacity(self.by_group.len() + 1);
         let mut n = 0usize;
         for (words, _) in &self.by_group {
@@ -494,8 +495,8 @@ impl PackedRecord {
                     let (k, slot) = ((off + i) / 3, (off + i) % 3);
                     *x = match slot {
                         0 => words[k],
-                        1 => ab(g, srcs[k]).0,
-                        _ => ab(g, srcs[k]).1,
+                        1 => ab(srcs[k]).0,
+                        _ => ab(srcs[k]).1,
                     };
                 }
             });
@@ -505,12 +506,12 @@ impl PackedRecord {
 
     /// The block's `64 x 64` matrix `T[b][j] = sum W(64 word + b) bit_j(words[word])` over the
     /// entries: each group's 64 sums of the coefficients of its entries whose word has bit `j`
-    /// set (on the device when a backend applies, else across the pool); a bit's sums are its
-    /// row, and a run shape's bit weights spread its sums over its rows.
-    fn cross(&self, words: &[u64], sources: &Sources) -> Vec<BinExt> {
-        let n_groups = self.by_group.len();
+    /// set (on the device when a backend applies, which keeps the block for its sum-check, else
+    /// across the pool); a bit's sums are its row, and a run shape's bit weights spread its sums
+    /// over its rows.
+    fn cross(&self, words: &[u64], sources: &Sources) -> (Vec<BinExt>, Option<Resident>) {
         #[cfg(feature = "vulkan")]
-        let sums = {
+        let device = {
             let mut factors = Factors::new(sources);
             let hi_at: Vec<u32> = sources
                 .hi
@@ -521,7 +522,7 @@ impl PackedRecord {
                 })
                 .collect();
             let factors = factors.close(self.values.clone());
-            let (triples, offsets) = self.triples(|_, src| {
+            let (triples, offsets) = self.triples(|src| {
                 if src & EXPLICIT_INDEX != 0 {
                     (factors.explicit_at + (src & !EXPLICIT_INDEX) as u32, factors.one_at)
                 } else {
@@ -529,35 +530,14 @@ impl PackedRecord {
                     (hi_at[b] + hi as u32, factors.lo_at[b] + lo as u32)
                 }
             });
-            crate::gpu::maybe_wiring_cross(words, &factors.table, &triples, &offsets)
+            crate::gpu::maybe_wiring_block(words, &factors.table, &triples, &offsets)
         };
         #[cfg(not(feature = "vulkan"))]
-        let sums: Option<Vec<BinExt>> = None;
-        let sums = sums.unwrap_or_else(|| {
-            let mut sums = Vec::with_capacity(64 * n_groups);
-            for (g_words, srcs) in &self.by_group {
-                let col = dsig_field::par::fold_range(
-                    g_words.len(),
-                    1 << 12,
-                    || [BinExt::ZERO; 64],
-                    |mut col, k| {
-                        let e = self.value(srcs[k], sources);
-                        let mut bits = words[g_words[k] as usize];
-                        while bits != 0 {
-                            col[bits.trailing_zeros() as usize] ^= e;
-                            bits &= bits - 1;
-                        }
-                        col
-                    },
-                    |mut a, b| {
-                        a.iter_mut().zip(b).for_each(|(x, y)| *x ^= y);
-                        a
-                    },
-                );
-                sums.extend_from_slice(&col);
-            }
-            sums
-        });
+        let device: Option<(Vec<BinExt>, Resident)> = None;
+        let (sums, resident) = match device {
+            Some((sums, block)) => (sums, Some(block)),
+            None => (self.cross_sums(words, sources), None),
+        };
         let mut t = vec![BinExt::ZERO; 64 * 64];
         for (row, col) in t.chunks_exact_mut(64).zip(sums.chunks_exact(64)) {
             row.copy_from_slice(col);
@@ -573,18 +553,51 @@ impl PackedRecord {
                 }
             }
         }
-        t
+        (t, resident)
+    }
+
+    /// Each group's 64 cross sums across the pool.
+    fn cross_sums(&self, words: &[u64], sources: &Sources) -> Vec<BinExt> {
+        let mut sums = Vec::with_capacity(64 * self.by_group.len());
+        for (g_words, srcs) in &self.by_group {
+            let col = dsig_field::par::fold_range(
+                g_words.len(),
+                1 << 12,
+                || [BinExt::ZERO; 64],
+                |mut col, k| {
+                    let e = self.value(srcs[k], sources);
+                    let mut bits = words[g_words[k] as usize];
+                    while bits != 0 {
+                        col[bits.trailing_zeros() as usize] ^= e;
+                        bits &= bits - 1;
+                    }
+                    col
+                },
+                |mut a, b| {
+                    a.iter_mut().zip(b).for_each(|(x, y)| *x ^= y);
+                    a
+                },
+            );
+            sums.extend_from_slice(&col);
+        }
+        sums
+    }
+
+    /// Each group's weight at `eq = eq(point, .)` of the six bit variables: a bit `b` weighs
+    /// `eq[b]`, a run shape `sum_b weights[b] eq[o + b]`.
+    fn scales(&self, eq: &[BinExt; 64]) -> Vec<BinExt> {
+        let shapes = self.shapes.iter().map(|&((o, len, _), ref w)| dot(w, &eq[o..o + len]));
+        eq.iter().copied().chain(shapes).take(self.by_group.len()).collect()
     }
 
     /// One weight per word of a block of `n_words` words at `eq = eq(point, .)` of the six bit
-    /// variables: each entry's coefficient times its group's weight `scale_g`. An entry with a
-    /// source `(b, k)` weighs `(scale_g hi[b][k >> lo_vars]) lo[b][k mod 2^lo_vars]`, a product of
-    /// two table entries ([`crate::quad::SparseWeights::products`], multiplied out where the
-    /// sum-check runs, the device included), with a table `scale_g hi[b]` for each group and block
-    /// that occur; an explicit value `v` is the product of `scale_g v` and one.
-    fn bind(self, eq: &[BinExt; 64], n_words: usize, sources: &Sources) -> crate::quad::SparseWeights {
-        let scales: Vec<BinExt> =
-            eq.iter().copied().chain(self.shapes.iter().map(|&((o, len, _), ref w)| dot(w, &eq[o..o + len]))).collect();
+    /// variables: each entry's coefficient times its group's weight `scale_g` ([`Self::scales`]).
+    /// An entry with a source `(b, k)` weighs `(scale_g hi[b][k >> lo_vars]) lo[b][k mod
+    /// 2^lo_vars]`, with a table `scale_g hi[b]` for each group and block that occur; an explicit
+    /// value `v` weighs `scale_g v`. The device holding the block computes the same weights as
+    /// `(hi[b][..] lo[b][..]) scale_g` from the entries of its cross sums.
+    fn bind(&self, eq: &[BinExt; 64], n_words: usize, sources: &Sources) -> Vec<BinExt> {
+        let scales = self.scales(eq);
         let n_blocks = sources.lo.len();
         // Per group, the blocks its sources come from, and its explicit values scaled.
         let per_group: Vec<(Vec<u64>, Vec<(usize, BinExt)>)> = self
@@ -636,19 +649,31 @@ impl PackedRecord {
         let mut explicit = vec![BinExt::ZERO; self.values.len()];
         per_group.into_iter().flat_map(|(_, x)| x).for_each(|(i, v)| explicit[i] = v);
         let factors = factors.close(explicit);
-        let (triples, _) = self.triples(|g, src| {
-            if src & EXPLICIT_INDEX != 0 {
-                (factors.explicit_at + (src & !EXPLICIT_INDEX) as u32, factors.one_at)
-            } else {
-                let (b, lo, hi) = sources.split(src);
-                (hi_at[g * n_blocks + b] + hi as u32, factors.lo_at[b] + lo as u32)
+        let mut w = vec![BinExt::ZERO; n_words];
+        for (g, (words, srcs)) in self.by_group.iter().enumerate() {
+            let values = dsig_field::par::map_range(words.len(), 1 << 12, |k| {
+                let src = srcs[k];
+                let (a, b) = if src & EXPLICIT_INDEX != 0 {
+                    (factors.explicit_at + (src & !EXPLICIT_INDEX) as u32, factors.one_at)
+                } else {
+                    let (b, lo, hi) = sources.split(src);
+                    (hi_at[g * n_blocks + b] + hi as u32, factors.lo_at[b] + lo as u32)
+                };
+                factors.table[a as usize] * factors.table[b as usize]
+            });
+            for (&i, v) in words.iter().zip(values) {
+                w[i as usize] ^= v;
             }
-        });
-        let mut w = crate::quad::SparseWeights::new(n_words);
-        w.products(&factors.table, triples);
+        }
         w
     }
 }
+
+/// A packed block's entries kept on the device from its cross sums to its sum-check.
+#[cfg(feature = "vulkan")]
+type Resident = crate::gpu::WiringBlockGpu;
+#[cfg(not(feature = "vulkan"))]
+enum Resident {}
 
 /// The weights `e_i = eq(r, i)` of [`Wiring`], as the product of two half tables
 /// (`O(2^(mu/2))` field elements instead of `2^mu`).
@@ -1442,7 +1467,7 @@ impl Wiring {
     // The block's weights then come from `record`, bound at the six rounds' point: equal
     // positions add, including cancellations.
     fn packed_sumcheck_in(
-        words: &[u64], mut cross: Vec<BinExt>, record: PackedRecord, sources: &Sources, tx: &mut Tx<'_>,
+        words: &[u64], mut cross: Vec<BinExt>, resident: Option<Resident>, record: PackedRecord, sources: &Sources, tx: &mut Tx<'_>,
     ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
         assert!(words.len().is_power_of_two());
         let n = words.len().trailing_zeros() as usize + 6;
@@ -1472,9 +1497,28 @@ impl Wiring {
         }
         let eq: [BinExt; 64] = eq_table(&point).try_into().unwrap();
         let mut phase = crate::slab::PhaseTimer::start();
+        if let Some(block) = resident {
+            #[cfg(feature = "vulkan")]
+            if let Some(value) = crate::quad::prove_c02_rounds_on_wiring_block(
+                block,
+                &record.scales(&eq),
+                words,
+                &eq,
+                || record.bind(&eq, words.len(), sources),
+                LABEL_ROUND,
+                tx,
+                &mut rounds,
+                &mut point,
+            ) {
+                phase.lap("wiring block: device rounds");
+                return (rounds, point, value);
+            }
+            #[cfg(not(feature = "vulkan"))]
+            match block {}
+        }
         let w = record.bind(&eq, words.len(), sources);
         phase.lap("wiring block: bound weights");
-        let value = crate::quad::prove_c02_rounds_on_weights(w, words, &eq, LABEL_ROUND, tx, &mut rounds, &mut point);
+        let value = crate::quad::prove_c02_rounds_on_words(w, words, &eq, LABEL_ROUND, tx, &mut rounds, &mut point);
         phase.lap("wiring block: word rounds");
         (rounds, point, value)
     }
@@ -1811,10 +1855,11 @@ impl Wiring {
         drop((w_parts, rec_parts));
         phase.lap("wiring: records merged");
         let (mut w, records): (Vec<Vec<BinExt>>, Vec<PackedRecord>) = summed.into_iter().unzip();
-        for ((wb, record), &i) in w.iter_mut().zip(&records).zip(&blocks) {
+        let mut resident: Vec<Option<Resident>> = (0..blocks.len()).map(|_| None).collect();
+        for (((wb, record), r), &i) in w.iter_mut().zip(&records).zip(&mut resident).zip(&blocks) {
             if packed[i] {
                 let (off, vars) = cover[i];
-                *wb = record.cross(&table.words[off >> 6..(off + (1 << vars)) >> 6], &ch.sources);
+                (*wb, *r) = record.cross(&table.words[off >> 6..(off + (1 << vars)) >> 6], &ch.sources);
             }
         }
         if stray {
@@ -1850,10 +1895,10 @@ impl Wiring {
 
         let mut parts = Vec::with_capacity(blocks.len());
         let mut claims = Vec::with_capacity(blocks.len());
-        for (((&i, wb), record), sent_sum) in blocks.iter().zip(w).zip(records).zip(sent_sums) {
+        for ((((&i, wb), record), r), sent_sum) in blocks.iter().zip(w).zip(records).zip(resident).zip(sent_sums) {
             let (off, vars) = cover[i];
             let (rounds, point, value) = if packed[i] {
-                Self::packed_sumcheck_in(block_words(i), wb, record, &ch.sources, tx)
+                Self::packed_sumcheck_in(block_words(i), wb, r, record, &ch.sources, tx)
             } else {
                 Self::block_sumcheck_in(block_words(i), wb, tx)
             };

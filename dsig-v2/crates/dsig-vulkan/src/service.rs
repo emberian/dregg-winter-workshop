@@ -57,7 +57,7 @@ use dsig_sidecar::accel::{
 use crate::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 use crate::keccak_gkr::{GpuKeccakGkrAccelerator, GpuKeccakTrace, KeccakGkrGpuStats};
 use crate::pointer_link::{GpuPointerLinkRowSumcheck, PointerLinkRowStats, RowRoundEval, RowTailTables};
-use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats, WeightStreams};
+use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats, WeightStreams, WiringBlock};
 use crate::skip::{GpuSkip, SKIP_POINTS, SkipTables};
 use crate::sidecar::{BaseFoldGpuStats, GkrGpuStats, GpuBaseFold, GpuCodeword, GpuGkr};
 use crate::zerocheck::GpuZerocheck;
@@ -106,6 +106,7 @@ pub struct Server {
     bin: HashMap<u64, (u64, Box<dyn AcceleratedBinProverState>)>,
     prefix: HashMap<u64, (u64, Box<dyn AcceleratedPrefixProverState>)>,
     dense: HashMap<u64, GpuDenseSumcheck<Rc<Device>>>,
+    wiring: HashMap<u64, WiringBlock<Rc<Device>>>,
     zero: HashMap<u64, GpuZerocheck<Rc<Device>>>,
     skip: HashMap<u64, GpuSkip<Rc<Device>>>,
     rows: HashMap<u64, GpuPointerLinkRowSumcheck<Rc<Device>>>,
@@ -219,6 +220,7 @@ impl GpuService {
                     bin: HashMap::new(),
                     prefix: HashMap::new(),
                     dense: HashMap::new(),
+                    wiring: HashMap::new(),
             zero: HashMap::new(),
                     skip: HashMap::new(),
                     rows: HashMap::new(),
@@ -317,12 +319,6 @@ impl GpuClient {
         self.call(true, |s| s.dev.last_kernel_ms())
     }
 
-    /// [`Device::wiring_cross`] on the service's device.
-    pub fn wiring_cross(&self, words: &[u64], tables: &[BinExt], products: &[u32], offsets: &[u32]) -> Result<Vec<BinExt>, Error> {
-        let (w, t, p, o) = (Lent::new(words), Lent::new(tables), Lent::new(products), Lent::new(offsets));
-        // SAFETY: the lender blocks in `call` until this job has finished.
-        self.call(false, move |s| unsafe { s.dev.wiring_cross(w.get(), t.get(), p.get(), o.get()) })
-    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -836,6 +832,49 @@ impl Drop for ServiceDenseSumcheck {
         let id = self.id;
         self.client.post(true, move |s| {
             s.dense.remove(&id);
+        });
+    }
+}
+
+/// A [`WiringBlock`] on the service thread: uploaded with its cross sums, then turned into its
+/// dense sum-check session.
+pub struct ServiceWiringBlock {
+    client: GpuClient,
+    id: u64,
+}
+
+impl ServiceWiringBlock {
+    /// [`WiringBlock::start`] on the service's device: the block and its cross sums.
+    pub fn start(client: &GpuClient, words: &[u64], tables: &[BinExt], products: &[u32], offsets: &[u32]) -> Result<(Self, Vec<BinExt>), Error> {
+        let (w, t, p, o) = (Lent::new(words), Lent::new(tables), Lent::new(products), Lent::new(offsets));
+        let (id, sums) = client.call(false, move |s| -> Result<(u64, Vec<BinExt>), Error> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let (block, sums) = unsafe { WiringBlock::start(s.dev.clone(), w.get(), t.get(), p.get(), o.get()) }?;
+            let id = s.id();
+            s.wiring.insert(id, block);
+            Ok((id, sums))
+        })?;
+        Ok((Self { client: client.clone(), id }, sums))
+    }
+
+    /// [`WiringBlock::sumcheck`] on the service's device.
+    pub fn sumcheck(self, scales: &[BinExt], eq6: &[BinExt; 64], tail_threshold: usize) -> Result<ServiceDenseSumcheck, Error> {
+        let (block, scales, eq6) = (self.id, scales.to_vec(), *eq6);
+        let id = self.client.call(false, move |s| -> Result<u64, Error> {
+            let session = s.wiring.remove(&block).expect("wiring block live").sumcheck(&scales, &eq6, tail_threshold)?;
+            let id = s.id();
+            s.dense.insert(id, session);
+            Ok(id)
+        })?;
+        Ok(ServiceDenseSumcheck { client: self.client.clone(), id })
+    }
+}
+
+impl Drop for ServiceWiringBlock {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.client.post(true, move |s| {
+            s.wiring.remove(&id);
         });
     }
 }
