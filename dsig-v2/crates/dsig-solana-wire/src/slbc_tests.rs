@@ -343,17 +343,17 @@ mod host {
         }
     }
 
-    /// Six blocks over 600 words: four with one rotation template (instance counts 4, 2, 1, 2,
-    /// first words 3, 131, 195, 227, all 3 modulo 16, stride 32), a shifted-word block between
-    /// them that only the generic path takes (stride 3), and the template again at a first word
-    /// 5 modulo 16. Rotation classes: {0, 1, 3} (three, the most one class takes), {4}, {5}; the
+    /// Six blocks over 600 words: four with one rotation template (instance counts 4, 2, 3, 2,
+    /// first words 3, 131, 195, 291, all 3 modulo 16, stride 32; the template has a constant),
+    /// a shifted-word block between them that only the generic path takes (stride 3), and the
+    /// template again at a first word 5 modulo 16. Rotation classes: {0, 1, 3} (three, the most one class takes), {4}, {5}; the
     /// generic block 2 sits between them in key order.
     fn shared_template_circuit(seed: u64) -> (Slbc, Vec<u64>) {
         const NW: u32 = 600;
         let rot = |c: u32, s: u8| (c, 5u8, s);
         let tpl = || {
             vec![
-                [lin(0, &[rot(0, 7), (1, 0, 0)]), word(2), word(3)],
+                [lin(0, &[rot(0, 7), (1, 0, 0)]), word(2), lin(0x55, &[(3, 0, 0)])],
                 [word(3), lin(0, &[rot(4, 13)]), word(5)],
                 [lin(0, &[(1, 0, 0), rot(5, 1)]), word(0), word(6)],
             ]
@@ -372,7 +372,7 @@ mod host {
             and_rows: vec![[lin(0, &[(0, 1, 3)]), word(1), word(2)]],
             reads: vec![],
         };
-        let rot_blocks = [(3u32, 4u32), (131, 2), (195, 1), (227, 2), (293, 2)];
+        let rot_blocks = [(3u32, 4u32), (131, 2), (195, 3), (291, 2), (357, 2)];
         let mut blocks: Vec<Blk> = rot_blocks.iter().map(|&(off, count)| rot_block(off, count)).collect();
         blocks.insert(2, shifted);
         let c = Slbc {
@@ -390,7 +390,7 @@ mod host {
             for k in 0..count {
                 let w = &mut wv[(off + 32 * k) as usize..(off + 32 * k + 7) as usize];
                 let (a, b, d, e) = (x.u64(), x.u64(), x.u64(), x.u64());
-                let c3 = (rotr(a, 7) ^ b) & d;
+                let c3 = ((rotr(a, 7) ^ b) & d) ^ 0x55;
                 let c5 = c3 & rotr(e, 13);
                 let c6 = (b ^ rotr(c5, 1)) & a;
                 w.copy_from_slice(&[a, b, d, c3, e, c5, c6]);
@@ -405,9 +405,11 @@ mod host {
     }
 
     /// Rotation classes: blocks with one template contract together, at most three a class, only
-    /// with first words equal modulo 16, and generic blocks between them keep their own path. A
-    /// proof of the shared-template circuit verifies through fixed and counted cranks at every
-    /// budget, and a changed proof byte is refused.
+    /// with first words equal modulo 16, and generic blocks between them keep their own path; the
+    /// static blocks with the template's constants share one constant sum (one of them with three
+    /// instances, a prefix sum short of its cube). A proof of the shared-template circuit
+    /// verifies through fixed and counted cranks at every budget, and a changed proof byte is
+    /// refused.
     #[test]
     fn rotation_classes_verify_at_every_budget() {
         let (c, wv) = shared_template_circuit(0x5A5);

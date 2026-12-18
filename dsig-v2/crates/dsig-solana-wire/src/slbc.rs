@@ -911,6 +911,12 @@ impl<'a> BlockView<'a> {
         (end, work)
     }
 
+    /// The template rows' constants (three `u64` a row).
+    #[inline]
+    pub fn consts(&self) -> &'a [u8] {
+        &self.rec[self.consts_base..self.offsets_base]
+    }
+
     /// The template rows' term layout: the CSR offsets and the terms. Two blocks with equal
     /// `tpl_vars`, rows and terms and equal templates read their references the same way.
     #[inline]

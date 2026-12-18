@@ -47,6 +47,8 @@ pub struct MeterPrices {
     pub slir_setup: u64,
     pub slir_unit: u64,
     pub slir_static: u64,
+    /// Each later static block whose constants the first one's sum covers (its scale).
+    pub slir_member: u64,
     /// One closing `SLIR` sub-step: an index-bit sum, an unstrided gather or a carry-automaton cluster.
     pub slir_tail: u64,
     /// Rotation classes (blocks with one template the rotation kernel contracts together): the
@@ -106,6 +108,7 @@ pub const METER: MeterPrices = MeterPrices {
     slir_setup: 20_000,
     slir_unit: 350,
     slir_static: 125,
+    slir_member: 12_000,
     slir_tail: 300_000,
     rot_setup: 80_000,
     rot_term: 160,

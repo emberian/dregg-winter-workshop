@@ -2912,7 +2912,7 @@ fn crank_wprg_weights<L: TierLayout>(
 /// of the term stream. In particular, never scan a full permutation bank
 /// just to discover that its 1,088 terms are all affine.
 #[inline(never)]
-fn static_block<F: SlabExt>(
+fn static_template<F: SlabExt>(
     block: &crate::slbc::BlockView<'_>,
     r_i: &[F],
     gamma: F,
@@ -2920,7 +2920,6 @@ fn static_block<F: SlabExt>(
     eq: &mut [u8],
 ) -> F {
     let tv = block.tpl_vars;
-    let cv = tv + block.inst_vars;
     let mut terms = [F::ZERO; 3];
     let mut ones = [F::ZERO; 3];
     let mut ready = false;
@@ -2949,11 +2948,20 @@ fn static_block<F: SlabExt>(
         return F::ZERO;
     }
     let [a, b, c] = core::array::from_fn(|i| terms[i] ^ ones[i]);
-    let mut stat = a ^ gamma * (b ^ gamma * c);
-    if !block.count.is_power_of_two() {
-        stat *= eq_prefix_sum_f(&r_i[tv..cv], block.count);
-    }
-    stat * eq_at_index_f(&r_i[cv..], block.row_base >> cv)
+    a ^ gamma * (b ^ gamma * c)
+}
+
+/// What a static block's template constants are multiplied by: its instances' prefix sum (one
+/// on a whole cube) and its sub-cube selector.
+fn static_scale<F: SlabExt>(block: &crate::slbc::BlockView<'_>, r_i: &[F]) -> F {
+    let (tv, cv) = (block.tpl_vars, block.tpl_vars + block.inst_vars);
+    let hi = eq_at_index_f(&r_i[cv..], block.row_base >> cv);
+    if block.count.is_power_of_two() { hi } else { hi * eq_prefix_sum_f(&r_i[tv..cv], block.count) }
+}
+
+/// Whether a block's constants are summed in closed form (no `.index` code, at most 64 rows).
+fn static_ok(block: &crate::slbc::BlockView<'_>) -> bool {
+    block.n_rows <= 64 && (0..block.n_refs).all(|i| block.reference(i) != BlockRef::Index)
 }
 
 /// The template-row run a `SLIR` sub-step of `phase` takes from `t_cur`, paid for: a fixed crank
@@ -3005,25 +3013,64 @@ fn crank_slir_const<L: TierLayout>(
         let mut rows_left = if L::TIER == TIER_EVERYDAY80 { 128 } else { 32 };
         let gamma = L::F::read_le(state_buf, L::ST_GAMMA_WORD);
         let (rj, tmp) = small.split_at_mut(L::SCR_EQ_RHO_J);
+        if b == 0 {
+            // The step's first sub-step: no block summed yet.
+            state_buf[L::ST_SLIR_DONE..L::ST_SLIR_DONE + 8].fill(0);
+        }
+        // A static block's template constants are summed once for it and every later static
+        // block with the same constants and template variables (`WordRowsShared.constClass_eq`);
+        // those are marked in `ST_SLIR_DONE` and skipped.
+        let mut done = rd_u64(state_buf, L::ST_SLIR_DONE);
         while next < s.n_blocks && next - b < 4 {
+            if (done >> next) & 1 != 0 {
+                next += 1;
+                continue;
+            }
             let block = s.block(next).ok_or(ERR_PROOF_FORMAT)?;
-            if block.n_rows > rows_left
-                || block.n_rows > 64
-                || (0..block.n_refs).any(|i| block.reference(i) == BlockRef::Index)
-            {
+            if block.n_rows > rows_left || !static_ok(&block) {
                 break;
             }
+            let mut bits = 1u64 << next;
+            let mut scanned = 0usize;
+            for (i, c) in s.blocks_from(next + 1).enumerate() {
+                scanned += 1;
+                let idx = next + 1 + i;
+                if (done >> idx) & 1 == 0
+                    && c.tpl_vars == block.tpl_vars
+                    && c.consts() == block.consts()
+                    && static_ok(&c)
+                {
+                    bits |= 1 << idx;
+                }
+            }
             let setup = if next == b { METER.slir_setup } else { 0 };
-            if !units.more(setup + METER.slir_static * (SLIR_ROW_WORK * block.n_rows) as u64) {
+            let members = (bits.count_ones() - 1) as u64;
+            let price = setup
+                + METER.slir_static * (SLIR_ROW_WORK * block.n_rows) as u64
+                + METER.rot_scan * scanned as u64
+                + METER.slir_member * members;
+            if !units.more(price) {
                 if next == b {
                     return Ok(());
                 }
                 break;
             }
-            sum ^= static_block(&block, &r_i[..rv_s], gamma, &rj[L::SCR_EQ_R_J..], tmp);
+            let stat = static_template(&block, &r_i[..rv_s], gamma, &rj[L::SCR_EQ_R_J..], tmp);
+            let mut scale = L::F::ZERO;
+            for (i, c) in s.blocks_from(next).enumerate() {
+                if (bits >> (next + i)) & 1 != 0 {
+                    scale ^= static_scale(&c, &r_i[..rv_s]);
+                }
+            }
+            sum ^= stat * scale;
+            done |= bits;
             rows_left -= block.n_rows;
             next += 1;
         }
+        while next < s.n_blocks && (done >> next) & 1 != 0 {
+            next += 1;
+        }
+        state_buf[L::ST_SLIR_DONE..L::ST_SLIR_DONE + 8].copy_from_slice(&done.to_le_bytes());
         if next > b {
             let target =
                 L::F::read_le(state_buf, L::ST_W_DATA_ACC) ^ (L::F::read_le(state_buf, L::ST_SCALE_DATA) * sum);
