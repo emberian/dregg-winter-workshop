@@ -937,4 +937,682 @@ theorem binHashLeaf_call (code : ByteArray) (hComp : zku1Prog.compile = .ok code
 
 #assert_std_axioms binHashLeaf_call
 
+/-! ## The single-leaf climb -/
+
+open Dsig.Spine.BinPcsVerify (climbOne climb climbAll rootFromOpening increasing)
+
+/-- One level of the bytecode's climb: the node at level `k + 1` over `c` and the `k`-th sibling,
+`c` on the side bit `k` of `idx` names. -/
+def cstep (tree idx : Nat) (sib : Nat → Bytes) (k : Nat) (c : Bytes) : Bytes :=
+  if (idx >>> k) % 2 = 0 then hashNode (.keccak 32) tree (k + 1) (idx >>> (k + 1)) c (sib k)
+  else hashNode (.keccak 32) tree (k + 1) (idx >>> (k + 1)) (sib k) c
+
+/-- `k` levels of the climb from `d`. -/
+def climbTo (tree idx : Nat) (sib : Nat → Bytes) : Nat → Bytes → Bytes
+  | 0, d => d
+  | k + 1, d => cstep tree idx sib k (climbTo tree idx sib k d)
+
+theorem climbTo_congr (tree idx : Nat) {sib sib' : Nat → Bytes} (d : Bytes) :
+    ∀ k, (∀ j, j < k → sib j = sib' j) → climbTo tree idx sib k d = climbTo tree idx sib' k d
+  | 0, _ => rfl
+  | k + 1, h => by
+    simp only [climbTo, cstep]
+    rw [climbTo_congr tree idx d k (fun j hj => h j (by omega)), h k (by omega)]
+
+theorem climbAll_one (tree idx : Nat) (sib : Nat → Bytes) (d : Bytes) :
+    ∀ rem k, idx >>> k < 2 ^ rem →
+      ∃ m, climbAll (.keccak 32) tree rem (k + 1) [(2 ^ rem + (idx >>> k), climbTo tree idx sib k d)]
+        ((List.range rem).map fun j => sib (k + j)) =
+        some ([(m, climbTo tree idx sib (k + rem) d)], [])
+  | 0, k, _ => ⟨_, rfl⟩
+  | rem + 1, k, h => by
+    have hsh : idx >>> (k + 1) = (idx >>> k) / 2 := by
+      rw [Nat.shiftRight_succ]
+    have h2 := Nat.pow_succ 2 rem
+    have h' : idx >>> (k + 1) < 2 ^ rem := by
+      rw [hsh]; generalize 2 ^ rem = P at *; generalize 2 ^ (rem + 1) = Q at *; omega
+    obtain ⟨m, hm⟩ := climbAll_one tree idx sib d rem (k + 1) h'
+    refine ⟨m, ?_⟩
+    have hp : (2 ^ (rem + 1) + (idx >>> k)) / 2 = 2 ^ rem + (idx >>> (k + 1)) := by
+      rw [hsh, h2]; generalize 2 ^ rem = P; omega
+    have hpar : (2 ^ (rem + 1) + (idx >>> k)) % 2 = (idx >>> k) % 2 := by
+      rw [h2]; generalize 2 ^ rem = P; omega
+    have hsub : 2 ^ rem + (idx >>> (k + 1)) - 2 ^ rem = idx >>> (k + 1) :=
+      Nat.add_sub_cancel_left _ _
+    have hl : (List.range (rem + 1)).map (fun j => sib (k + j)) =
+        sib k :: (List.range rem).map (fun j => sib (k + 1 + j)) := by
+      rw [List.range_succ_eq_map, List.map_cons, List.map_map]
+      congr 1
+      apply List.map_congr_left
+      intro j _
+      simp only [Function.comp, Nat.succ_eq_add_one]
+      rw [Nat.add_comm j 1, Nat.add_assoc]
+    rw [hl, show k + (rem + 1) = k + 1 + rem by omega]
+    simp only [climbAll, climb, climbOne, Option.map_some]
+    rw [hp, hsub, hpar]
+    have e : climbTo tree idx sib (k + 1) d = (if (idx >>> k) % 2 == 0 then
+        hashNode (.keccak 32) tree (k + 1) (idx >>> (k + 1)) (climbTo tree idx sib k d) (sib k)
+      else hashNode (.keccak 32) tree (k + 1) (idx >>> (k + 1)) (sib k) (climbTo tree idx sib k d)) := by
+      simp only [climbTo, cstep]
+      by_cases hb : (idx >>> k) % 2 = 0 <;> simp [hb]
+    rw [← e, show k + 1 + 1 = k + 2 from rfl] at *
+    exact hm
+
+/-- **The single-leaf opening is the bit-by-bit climb.** For a tree of height `h < 64`, a leaf
+index below `2^h` and `h` siblings, `rootFromOpening (.keccak 32)` of the one leaf `(idx, d)`
+returns `climbTo` of `h` levels: at level `k + 1` the node `idx >>> (k + 1)` over the current digest
+and sibling `k`, on the side bit `k` of `idx` names. -/
+theorem rootFromOpening_one (tree h idx : Nat) (d : Bytes) (sib : Nat → Bytes) (hh : h < 64)
+    (hi : idx < 2 ^ h) :
+    rootFromOpening (.keccak 32) tree h [(idx, d)] ((List.range h).map sib) =
+      some (climbTo tree idx sib h d) := by
+  unfold rootFromOpening
+  simp only [List.isEmpty_cons, List.map_cons, List.map_nil, increasing, Bool.not_true,
+    Bool.or_false, Bool.false_eq_true, ↓reduceIte]
+  by_cases h0 : h = 0
+  · subst h0
+    have : idx = 0 := by simpa using hi
+    subst this
+    simp [climbTo]
+  · simp only [h0, ↓reduceIte]
+    have hs : idx >>> h = 0 := by rw [Nat.shiftRight_eq_div_pow]; exact Nat.div_eq_of_lt hi
+    simp only [List.getLast?_singleton, Option.map_some, Option.getD_some, hs, ne_eq,
+      not_true_eq_false, or_false, show ¬ 64 ≤ h by omega, ↓reduceIte]
+    obtain ⟨m, hm⟩ := climbAll_one tree idx sib d h 0 (by simpa using hi)
+    simp only [Nat.shiftRight_zero, Nat.zero_add] at hm
+    rw [show (List.map (fun j => sib j) (List.range h)) = (List.range h).map sib from rfl] at hm
+    rw [show climbTo tree idx sib 0 d = d from rfl] at hm
+    rw [hm]
+    rfl
+
+/-! ## `fn 12`: the climb loop -/
+
+def cs1 (G : Nat → UInt8) : Nat → UInt8 := upd G 160 (word ((val G 256 + 1) % 2 ^ 256))
+def cs2 (G : Nat → UInt8) : Nat → UInt8 := upd G 192 (word (val G 224 >>> val G 160))
+def cs3 (cd : Bytes) (G : Nat → UInt8) : Nat → UInt8 :=
+  upd G 96 (word (cw cd ((val G 320 + (val G 256 <<< 5) % 2 ^ 256) % 2 ^ 256)))
+def cs4 (G : Nat → UInt8) : Nat → UInt8 :=
+  upd G 352 (word ((((val G 224 >>> val G 256) &&& 1) * (val G 32 ^^^ val G 96)) % 2 ^ 256))
+def cs5 (G : Nat → UInt8) : Nat → UInt8 := upd G 64 (word (val G 32 ^^^ val G 352))
+def cs6 (G : Nat → UInt8) : Nat → UInt8 := upd G 96 (word (val G 96 ^^^ val G 352))
+def cs8 (G : Nat → UInt8) : Nat → UInt8 := upd G 256 (word (val G 160))
+
+/-- Memory after one pass of `fKClimb`'s loop body. -/
+def climbStep (cd : Bytes) (G : Nat → UInt8) : Nat → UInt8 :=
+  cs8 (knodeMem (cs6 (cs5 (cs4 (cs3 cd (cs2 (cs1 G)))))))
+
+/-- Memory after `kI := 0` and `i` passes of the loop body. -/
+def climbMem (cd : Bytes) (F : Nat → UInt8) (i : Nat) : Nat → UInt8 :=
+  Nat.repeat (climbStep cd) i (upd F 256 (word 0))
+
+theorem climbMem_succ (cd : Bytes) (F : Nat → UInt8) (i : Nat) :
+    climbMem cd F (i + 1) = climbStep cd (climbMem cd F i) := rfl
+
+theorem fn12_lt : 12 < zku1Prog.fns.size := by decide
+
+theorem fn12 : zku1Prog.fns[12]? = some fKClimb := rfl
+
+theorem knode_apart (G : Nat → UInt8) {a : Nat} (h1 : a + 32 ≤ 32 ∨ 64 ≤ a) (h2 : a + 32 ≤ 448) :
+    val (knodeMem G) a = val G a := by
+  simp only [knodeMem]
+  rw [val_upd_apart _ _ (word_length _) (by omega), val_upd_apart _ _ (word_length _) (by omega),
+    val_upd_apart _ _ (word_length _) (by omega), val_upd_apart _ _ (word_length _) (by omega)]
+
+section Climb
+variable {ctx : CallContext} {R : Except Fault Frame.Exit → Prop} {w : World}
+
+theorem body_line (hR : HaltOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds) {hidden : Nat}
+    (G : Nat → UInt8) :
+    EvmHoare zku1Prog.fns ctx 12 hidden (Line w G []) (Line w (climbStep ctx.calldata G) []) R
+      (EvmDsl.seqList [
+        Zku1.ksw kLVL (EvmDsl.eAdd (Zku1.kld kI) (EvmDsl.pushNat 1)),
+        Zku1.ksw kPIDX (EvmDsl.eShr (Zku1.kld kIDX) (Zku1.kld kLVL)),
+        Zku1.ksw kR (Zku1.kcd (EvmDsl.eAdd (Zku1.kld kPTR) (EvmDsl.eShl (Zku1.kld kI) (EvmDsl.pushNat 5)))),
+        Zku1.ksw kA (EvmDsl.eMul (EvmDsl.eAnd (EvmDsl.eShr (Zku1.kld kIDX) (Zku1.kld kI)) (EvmDsl.pushNat 1))
+          (EvmDsl.eXor (Zku1.kld kCUR) (Zku1.kld kR))),
+        Zku1.ksw kL (EvmDsl.eXor (Zku1.kld kCUR) (Zku1.kld kA)),
+        Zku1.ksw kR (EvmDsl.eXor (Zku1.kld kR) (Zku1.kld kA)),
+        .callFn Zku1.fnKNode,
+        Zku1.ksw kI (Zku1.kld kLVL)]) := by
+  let cd := ctx.calldata
+  exact hoare_seq (krun_line hR hc (show krun cv cds cd _ (G, []) = some (cs1 G, []) from rfl))
+    (hoare_seq (krun_line hR hc (show krun cv cds cd _ (cs1 G, []) = some (cs2 (cs1 G), []) from rfl))
+    (hoare_seq (krun_line hR hc (show krun cv cds cd _ (cs2 (cs1 G), []) =
+      some (cs3 cd (cs2 (cs1 G)), []) from rfl))
+    (hoare_seq (krun_line hR hc (show krun cv cds cd _ (cs3 cd (cs2 (cs1 G)), []) =
+      some (cs4 (cs3 cd (cs2 (cs1 G))), []) from rfl))
+    (hoare_seq (krun_line hR hc (show krun cv cds cd _ (cs4 (cs3 cd (cs2 (cs1 G))), []) =
+      some (cs5 (cs4 (cs3 cd (cs2 (cs1 G)))), []) from rfl))
+    (hoare_seq (krun_line hR hc (show krun cv cds cd _ (cs5 (cs4 (cs3 cd (cs2 (cs1 G)))), []) =
+      some (cs6 (cs5 (cs4 (cs3 cd (cs2 (cs1 G))))), []) from rfl))
+    (hoare_seq (call_knode hR hc (by decide) _)
+    (krun_line hR hc (show krun cv cds cd _ (knodeMem (cs6 (cs5 (cs4 (cs3 cd (cs2 (cs1 G)))))), []) =
+      some (climbStep cd G, []) from rfl))))))))
+
+/-- The loop's counter and bound: after `i ≤ n` passes, `kI` holds `i` and `kN` still `n`. -/
+theorem climbMem_count (cd : Bytes) (F : Nat → UInt8) {n : Nat} (hn : val F 288 = n)
+    (hn' : n < 2 ^ 255) : ∀ i, i ≤ n → val (climbMem cd F i) 256 = i ∧ val (climbMem cd F i) 288 = n
+  | 0, _ => by
+    refine ⟨val_upd_same _ _ (by decide), ?_⟩
+    show val (upd F 256 (word 0)) 288 = n
+    rw [val_upd_apart _ _ (word_length _) (by omega), hn]
+  | i + 1, hi => by
+    obtain ⟨h1, h2⟩ := climbMem_count cd F hn hn' i (by omega)
+    rw [climbMem_succ]
+    generalize climbMem cd F i = G at h1 h2
+    refine ⟨?_, ?_⟩
+    · rw [climbStep, cs8, val_upd_same _ _ (val_lt _ _), knode_apart _ (by omega) (by omega), cs6,
+        val_upd_apart _ _ (word_length _) (by omega), cs5, val_upd_apart _ _ (word_length _) (by omega),
+        cs4, val_upd_apart _ _ (word_length _) (by omega), cs3, val_upd_apart _ _ (word_length _) (by omega),
+        cs2, val_upd_apart _ _ (word_length _) (by omega), cs1, val_upd_same _ _ (Nat.mod_lt _ (by decide)),
+        h1, Nat.mod_eq_of_lt (by omega)]
+    · rw [climbStep, cs8, val_upd_apart _ _ (word_length _) (by omega), knode_apart _ (by omega) (by omega),
+        cs6, val_upd_apart _ _ (word_length _) (by omega), cs5, val_upd_apart _ _ (word_length _) (by omega),
+        cs4, val_upd_apart _ _ (word_length _) (by omega), cs3, val_upd_apart _ _ (word_length _) (by omega),
+        cs2, val_upd_apart _ _ (word_length _) (by omega), cs1, val_upd_apart _ _ (word_length _) (by omega), h2]
+
+/-- **`fn 12`**: from `kI` anything and `kN = n`, the loop runs `n` passes. -/
+theorem kclimb_line (hR : HaltOk R) (hE : ∀ e, R (.error e)) {cv cds : Nat}
+    (hc : CtxVals ctx cv cds) {hidden : Nat} (F : Nat → UInt8) {n : Nat} (hn : val F 288 = n)
+    (hn' : n < 2 ^ 255) :
+    EvmHoare zku1Prog.fns ctx 12 hidden (Line w F []) (Line w (climbMem ctx.calldata F n) []) R
+      fKClimb.body := by
+  let cd := ctx.calldata
+  have cnt := climbMem_count cd F hn hn'
+  have init : krun cv cds cd (Zku1.ksw kI (EvmDsl.pushNat 0)) (F, []) =
+      some (climbMem cd F 0, []) := rfl
+  have cond : ∀ G, krun cv cds cd (EvmDsl.eLt (Zku1.kld kI) (Zku1.kld kN)) (G, []) =
+      some (G, [if val G 256 < val G 288 then 1 else 0]) := fun _ => rfl
+  refine hoare_seq (Tactics.hoare_weaken (fun _ h => h) (fun s h => (⟨0, Nat.zero_le _, h⟩ :
+    ∃ i, i ≤ n ∧ Line w (climbMem cd F i) [] s)) (fun _ h => h) (krun_line hR hc init)) ?_
+  refine hoare_while hR hE (Ib := fun s => ∃ i, i < n ∧ Line w (climbMem cd F i) [] s)
+    (fun s t ⟨i, hi, hs⟩ k e => ⟨i, hi, line_stable _ _ _ s t hs k e⟩) ?_ ?_
+  · intro s ⟨i, hi, hs⟩
+    have h := (krun_sound (fns := zku1Prog.fns) (rank := 12) (hidden := hidden) (w := w) hR hc _
+      (cond (climbMem cd F i))) s hs
+    revert h
+    cases evalStmt zku1Prog.fns ctx 12 (EvmDsl.eLt (Zku1.kld kI) (Zku1.kld kN)) hidden s with
+    | halt o => exact id
+    | cont t =>
+      intro ht
+      rw [(cnt i hi).1, (cnt i hi).2] at ht
+      exact branch_line (fun hne u hu => ⟨i, by simpa using hne, hu⟩)
+        (fun h0 u hu => by
+          have : i = n := by by_cases hlt : i < n <;> simp_all <;> omega
+          subst this; exact hu) ht
+  · intro s ⟨i, hi, hs⟩
+    have h := (body_line (hidden := hidden) (w := w) hR hc (climbMem cd F i)) s hs
+    revert h
+    cases evalStmt zku1Prog.fns ctx 12 _ hidden s with
+    | halt o => exact id
+    | cont t => intro ht; exact ⟨i + 1, hi, by rw [climbMem_succ]; exact ht⟩
+
+/-- A call of `fn 12`. -/
+theorem call_kclimb (hR : HaltOk R) (hE : ∀ e, R (.error e)) {cv cds : Nat}
+    (hc : CtxVals ctx cv cds) {rank hidden : Nat} (hrank : 12 < rank) (F : Nat → UInt8) {n : Nat}
+    (hn : val F 288 = n) (hn' : n < 2 ^ 255) :
+    EvmHoare zku1Prog.fns ctx rank hidden (Line w F []) (Line w (climbMem ctx.calldata F n) []) R
+      (.callFn Zku1.fnKClimb) :=
+  hoare_callFn hR hrank fn12 fun _ => kclimb_line hR hE hc F hn hn'
+
+end Climb
+
+theorem cs1_ap (G : Nat → UInt8) {b : Nat} (h : b + 32 ≤ 160 ∨ 192 ≤ b) : val (cs1 G) b = val G b :=
+  val_upd_apart _ _ (word_length _) h
+theorem cs2_ap (G : Nat → UInt8) {b : Nat} (h : b + 32 ≤ 192 ∨ 224 ≤ b) : val (cs2 G) b = val G b :=
+  val_upd_apart _ _ (word_length _) h
+theorem cs3_ap (cd : Bytes) (G : Nat → UInt8) {b : Nat} (h : b + 32 ≤ 96 ∨ 128 ≤ b) :
+    val (cs3 cd G) b = val G b :=
+  val_upd_apart _ _ (word_length _) h
+theorem cs4_ap (G : Nat → UInt8) {b : Nat} (h : b + 32 ≤ 352 ∨ 384 ≤ b) : val (cs4 G) b = val G b :=
+  val_upd_apart _ _ (word_length _) h
+theorem cs5_ap (G : Nat → UInt8) {b : Nat} (h : b + 32 ≤ 64 ∨ 96 ≤ b) : val (cs5 G) b = val G b :=
+  val_upd_apart _ _ (word_length _) h
+theorem cs6_ap (G : Nat → UInt8) {b : Nat} (h : b + 32 ≤ 96 ∨ 128 ≤ b) : val (cs6 G) b = val G b :=
+  val_upd_apart _ _ (word_length _) h
+theorem cs8_ap (G : Nat → UInt8) {b : Nat} (h : b + 32 ≤ 256 ∨ 288 ≤ b) : val (cs8 G) b = val G b :=
+  val_upd_apart _ _ (word_length _) h
+
+theorem xor_lt {a b : Nat} (ha : a < 2 ^ 256) (hb : b < 2 ^ 256) : a ^^^ b < 2 ^ 256 :=
+  Nat.xor_lt_two_pow ha hb
+
+/-- **One pass of the loop body is one level of the climb**, and keeps the tree, index and
+sibling pointer words. -/
+theorem climbStep_spec (cd : Bytes) (G : Nat → UInt8) {i tree idx ptr : Nat} (hI : val G 256 = i)
+    (hx : val G 224 = idx) (ht : val G 128 = tree) (hp : val G 320 = ptr) (hx' : idx < 2 ^ 64)
+    (ht' : tree < 2 ^ 64) (hi' : i + 1 < 2 ^ 64) (hp' : ptr + 32 * i < 2 ^ 256) :
+    rd (climbStep cd G) 32 32 = cstep tree idx (fun j => cd.sliceD (ptr + 32 * j) 32 0) i (rd G 32 32) ∧
+      val (climbStep cd G) 224 = idx ∧ val (climbStep cd G) 128 = tree ∧
+      val (climbStep cd G) 320 = ptr := by
+  have pres : ∀ b, (b = 224 ∨ b = 128 ∨ b = 320) → val (climbStep cd G) b = val G b := by
+    intro b hb
+    rcases hb with rfl | rfl | rfl <;>
+      simp (disch := omega) only [climbStep, cs8_ap, knode_apart, cs6_ap, cs5_ap, cs4_ap, cs3_ap,
+        cs2_ap, cs1_ap]
+  refine ⟨?_, by rw [pres _ (by omega), hx], by rw [pres _ (by omega), ht], by rw [pres _ (by omega), hp]⟩
+  have hcur := val_lt G 32
+  have e1 : val (cs1 G) 160 = i + 1 := by
+    rw [cs1, val_upd_same _ _ (Nat.mod_lt _ (by decide)), hI, Nat.mod_eq_of_lt (by omega)]
+  have e2 : val (cs2 (cs1 G)) 192 = idx >>> (i + 1) := by
+    rw [cs2, val_upd_same _ _ (Nat.lt_of_le_of_lt (Nat.shiftRight_le _ _) (val_lt _ _)), e1,
+      cs1_ap _ (by omega), hx]
+  have e3 : val (cs3 cd (cs2 (cs1 G))) 96 = cw cd (ptr + 32 * i) := by
+    rw [cs3, val_upd_same _ _ (cw_lt _ _)]
+    simp (disch := omega) only [cs2_ap, cs1_ap]
+    rw [hp, hI, Nat.shiftLeft_eq]
+    congr 1
+    omega
+  let A := (((idx >>> i) &&& 1) * (val G 32 ^^^ cw cd (ptr + 32 * i))) % 2 ^ 256
+  have e4 : val (cs4 (cs3 cd (cs2 (cs1 G)))) 352 = A := by
+    rw [cs4, val_upd_same _ _ (Nat.mod_lt _ (by decide)), e3]
+    simp (disch := omega) only [cs3_ap, cs2_ap, cs1_ap]
+    rw [hx, hI]
+  have e5 : val (cs5 (cs4 (cs3 cd (cs2 (cs1 G))))) 64 = val G 32 ^^^ A := by
+    rw [cs5, val_upd_same _ _ (xor_lt (val_lt _ _) (val_lt _ _)), e4]
+    simp (disch := omega) only [cs4_ap, cs3_ap, cs2_ap, cs1_ap]
+  have e6 : val (cs6 (cs5 (cs4 (cs3 cd (cs2 (cs1 G)))))) 96 = cw cd (ptr + 32 * i) ^^^ A := by
+    rw [cs6, val_upd_same _ _ (xor_lt (val_lt _ _) (val_lt _ _)), cs5_ap _ (by omega),
+      cs5_ap _ (by omega), e4, cs4_ap _ (by omega), e3]
+  have r64 : rd (cs6 (cs5 (cs4 (cs3 cd (cs2 (cs1 G)))))) 64 32 = word (val G 32 ^^^ A) := by
+    rw [← e5, cs6, rd_upd_apart _ _ _ _ _ (by rw [word_length]; omega)]
+    exact (word_toNat (rd_length _ _ _)).symm
+  have r96 : rd (cs6 (cs5 (cs4 (cs3 cd (cs2 (cs1 G)))))) 96 32 = word (cw cd (ptr + 32 * i) ^^^ A) := by
+    rw [← e6]
+    exact (word_toNat (rd_length _ _ _)).symm
+  have k128 : val (cs6 (cs5 (cs4 (cs3 cd (cs2 (cs1 G)))))) 128 = tree := by
+    simp (disch := omega) only [cs6_ap, cs5_ap, cs4_ap, cs3_ap, cs2_ap, cs1_ap]; exact ht
+  have k160 : val (cs6 (cs5 (cs4 (cs3 cd (cs2 (cs1 G)))))) 160 = i + 1 := by
+    simp (disch := omega) only [cs6_ap, cs5_ap, cs4_ap, cs3_ap, cs2_ap]; exact e1
+  have k192 : val (cs6 (cs5 (cs4 (cs3 cd (cs2 (cs1 G)))))) 192 = idx >>> (i + 1) := by
+    simp (disch := omega) only [cs6_ap, cs5_ap, cs4_ap, cs3_ap]; exact e2
+  have hsh : idx >>> (i + 1) < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.shiftRight_le _ _) hx'
+  rw [climbStep, cs8, rd_upd_apart _ _ _ _ _ (by rw [word_length]; omega),
+    knode_hash _ k128 k160 k192 ht' hi' hsh, r64, r96, cstep]
+  have wc : word (val G 32) = rd G 32 32 := word_toNat (rd_length _ _ _)
+  have ws : word (cw cd (ptr + 32 * i)) = cd.sliceD (ptr + 32 * i) 32 0 := word_cw _ _
+  have hA : A = (if (idx >>> i) % 2 = 0 then 0 else val G 32 ^^^ cw cd (ptr + 32 * i)) := by
+    show (((idx >>> i) &&& 1) * _) % 2 ^ 256 = _
+    rw [Nat.and_one_is_mod]
+    by_cases hb : (idx >>> i) % 2 = 0
+    · rw [hb, ite_eq_left rfl, Nat.zero_mul, Nat.zero_mod]
+    · rw [show (idx >>> i) % 2 = 1 by omega, ite_eq_right (by decide), Nat.one_mul,
+        Nat.mod_eq_of_lt (xor_lt (val_lt _ _) (cw_lt _ _))]
+  rw [hA]
+  by_cases hb : (idx >>> i) % 2 = 0
+  · simp only [hb, ↓reduceIte, Nat.xor_zero, wc, ws]
+  · simp only [hb, ↓reduceIte]
+    rw [← Nat.xor_assoc, Nat.xor_self, Nat.zero_xor, Nat.xor_comm (val G 32), ← Nat.xor_assoc,
+      Nat.xor_self, Nat.zero_xor, wc, ws]
+
+/-- **`n` passes are `n` levels of the climb** from the digest at `kCUR`, with the siblings the
+32-byte call-data words from `kPTR`. -/
+theorem climbMem_spec (cd : Bytes) (F : Nat → UInt8) {n tree idx ptr : Nat} (hn : val F 288 = n)
+    (hx : val F 224 = idx) (ht : val F 128 = tree) (hp : val F 320 = ptr) (hx' : idx < 2 ^ 64)
+    (ht' : tree < 2 ^ 64) (hn' : n < 2 ^ 63) (hp' : ptr + 32 * n < 2 ^ 256) :
+    ∀ i, i ≤ n → rd (climbMem cd F i) 32 32 =
+        climbTo tree idx (fun j => cd.sliceD (ptr + 32 * j) 32 0) i (rd F 32 32) ∧
+      val (climbMem cd F i) 224 = idx ∧ val (climbMem cd F i) 128 = tree ∧
+      val (climbMem cd F i) 320 = ptr
+  | 0, _ => by
+    show rd (upd F 256 (word 0)) 32 32 = rd F 32 32 ∧ val (upd F 256 (word 0)) 224 = idx ∧
+      val (upd F 256 (word 0)) 128 = tree ∧ val (upd F 256 (word 0)) 320 = ptr
+    rw [rd_upd_apart _ _ _ _ _ (by rw [word_length]; omega), val_upd_apart _ _ (word_length _) (by omega),
+      val_upd_apart _ _ (word_length _) (by omega), val_upd_apart _ _ (word_length _) (by omega)]
+    exact ⟨rfl, hx, ht, hp⟩
+  | i + 1, hi => by
+    obtain ⟨r, a, b, c⟩ := climbMem_spec cd F hn hx ht hp hx' ht' hn' hp' i (by omega)
+    have cnt := (climbMem_count cd F hn (by omega) i (by omega)).1
+    obtain ⟨r', a', b', c'⟩ := climbStep_spec cd (climbMem cd F i) cnt a b c hx' ht' (by omega)
+      (by have : 32 * i ≤ 32 * n := Nat.mul_le_mul_left _ (by omega); omega)
+    rw [climbMem_succ]
+    refine ⟨?_, a', b', c'⟩
+    rw [r', r]
+    rfl
+
+theorem leaf_apart (cd : Bytes) (F : Nat → UInt8) {a : Nat} (h1 : a + 32 ≤ 32 ∨ 64 ≤ a)
+    (h2 : a + 32 ≤ 448) : val (leafMem cd F) a = val F a := by
+  simp only [leafMem]
+  rw [val_upd_apart _ _ (word_length _) (by omega), val, rd_upd_apart _ _ _ _ _ (by omega)]
+  exact val_upd_apart _ _ (word_length _) (by omega)
+
+/-- Memory after `kPathRoot`. -/
+def pathMem (cd : Bytes) (G : Nat → UInt8) (off1 lenL off2 lenP : Nat) : Nat → UInt8 :=
+  let B := baMem off2 lenP 320 288 (baMem off1 lenL 384 416 (tiMem cd G))
+  let S := upd B 288 (word (val B 288 >>> 5))
+  climbMem cd (leafMem cd S) (val S 288)
+
+theorem fn_lt : 12 < zku1Prog.fns.size ∧ 10 < zku1Prog.fns.size := by decide
+
+section Path
+variable {ctx : CallContext} {R : Except Fault Frame.Exit → Prop} {w : World}
+
+/-- The arguments `kPathRoot` reads, as the call data gives them: tree and index words, the leaf
+`bytes` at head word 2 and the sibling `bytes` (`32 h` bytes) at head word 3. -/
+structure PathArgs (cd : Bytes) (cds off1 lenL off2 h : Nat) : Prop where
+  tree_lt : cw cd 4 < 2 ^ 64
+  idx_lt : cw cd 36 < 2 ^ h
+  off1_eq : cw cd 68 = off1
+  lenL_eq : cw cd (off1 + 4) = lenL
+  off1_lt : off1 < 2 ^ 32
+  leaf_in : off1 + 36 + lenL ≤ cds
+  leaf_max : lenL ≤ kMaxLeaf
+  off2_eq : cw cd 100 = off2
+  lenP_eq : cw cd (off2 + 4) = 32 * h
+  off2_lt : off2 < 2 ^ 32
+  path_in : off2 + 36 + 32 * h ≤ cds
+  height : h ≤ kMaxPath
+  cds_lt : cds < 2 ^ 256
+
+theorem PathArgs.idx64 {cd : Bytes} {cds off1 lenL off2 h : Nat} (a : PathArgs cd cds off1 lenL off2 h) :
+    cw cd 36 < 2 ^ 64 :=
+  Nat.lt_of_lt_of_le a.idx_lt (Nat.pow_le_pow_right (by decide) (by have := a.height; unfold kMaxPath at this; omega))
+
+theorem path_line (hR : HaltOk R) (hE : ∀ e, R (.error e)) {cv cds : Nat}
+    (hc : CtxVals ctx cv cds) {off1 lenL off2 h : Nat} (a : PathArgs ctx.calldata cds off1 lenL off2 h)
+    (G : Nat → UInt8) :
+    EvmHoare zku1Prog.fns ctx zku1Prog.fns.size 0 (Line w G [])
+      (Line w (pathMem ctx.calldata G off1 lenL off2 (32 * h)) []) R Zku1.kPathRoot ∧
+    rd (pathMem ctx.calldata G off1 lenL off2 (32 * h)) 32 32 =
+      climbTo (cw ctx.calldata 4) (cw ctx.calldata 36)
+        (fun j => ctx.calldata.sliceD (off2 + 36 + 32 * j) 32 0) h
+        (hashLeaf (.keccak 32) (cw ctx.calldata 4) (cw ctx.calldata 36)
+          (ctx.calldata.sliceD (off1 + 36) lenL 0)) := by
+  let cd := ctx.calldata
+  have hM : h ≤ 56 := a.height
+  have hlL : lenL < 2 ^ 256 := a.lenL_eq ▸ cw_lt _ _
+  let B1 := baMem off1 lenL 384 416 (tiMem cd G)
+  let B := baMem off2 (32 * h) 320 288 B1
+  let S := upd B 288 (word (val B 288 >>> 5))
+  have vB288 : val B 288 = 32 * h := ba_lv _ (by omega) (by omega)
+  have vS288 : val S 288 = h := by
+    show val (upd B 288 (word (val B 288 >>> 5))) 288 = h
+    rw [val_upd_same _ _ (Nat.lt_of_le_of_lt (Nat.shiftRight_le _ _) (val_lt _ _)), vB288,
+      Nat.shiftRight_eq_div_pow]; omega
+  have sap : ∀ b, b + 32 ≤ 288 ∨ 320 ≤ b → val S b = val B b := fun b hb =>
+    val_upd_apart _ _ (word_length _) hb
+  have vS128 : val S 128 = cw cd 4 := by
+    rw [sap _ (by omega), ba_apart _ (by omega) (by omega) (by omega),
+      ba_apart _ (by omega) (by omega) (by omega), ti_v128]
+  have vS224 : val S 224 = cw cd 36 := by
+    rw [sap _ (by omega), ba_apart _ (by omega) (by omega) (by omega),
+      ba_apart _ (by omega) (by omega) (by omega), ti_v224]
+  have vS384 : val S 384 = off1 + 36 := by
+    rw [sap _ (by omega), ba_apart _ (by omega) (by omega) (by omega), ba_pv _ (by have := a.off1_lt; omega)]
+  have vS416 : val S 416 = lenL := by
+    rw [sap _ (by omega), ba_apart _ (by omega) (by omega) (by omega), ba_lv _ hlL (by omega)]
+  have vS320 : val S 320 = off2 + 36 := by
+    rw [sap _ (by omega), ba_pv _ (by have := a.off2_lt; omega)]
+  have hpm : pathMem cd G off1 lenL off2 (32 * h) = climbMem cd (leafMem cd S) h := by
+    show climbMem cd (leafMem cd S) (val S 288) = _
+    rw [vS288]
+  have hleaf := leaf_hash cd S vS128 vS224 vS384 vS416 a.tree_lt a.idx64
+    (by have : lenL ≤ 2048 := a.leaf_max; omega)
+  refine ⟨?_, ?_⟩
+  · rw [hpm]
+    have c1 : krun cv cds cd (EvmDsl.eIsZero (EvmDsl.eAnd (Zku1.kld kN) (EvmDsl.pushNat 31))) (B, []) =
+        some (B, [if val B 288 &&& 31 = 0 then 1 else 0]) := rfl
+    have s1 : krun cv cds cd (Zku1.ksw kN (EvmDsl.eShr (Zku1.kld kN) (EvmDsl.pushNat 5))) (B, []) =
+        some (S, []) := rfl
+    have c2 : krun cv cds cd (EvmDsl.eIsZero (EvmDsl.eShr (Zku1.kld kIDX) (Zku1.kld kN))) (S, []) =
+        some (S, [if val S 224 >>> val S 288 = 0 then 1 else 0]) := rfl
+    have n1 : (if val B 288 &&& 31 = 0 then 1 else 0) ≠ 0 := by
+      rw [vB288, show (31 : Nat) = 2 ^ 5 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; simp
+    have n2 : (if val S 224 >>> val S 288 = 0 then 1 else 0) ≠ 0 := by
+      rw [vS224, vS288, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt a.idx_lt]; decide
+    have l288 : val (leafMem cd S) 288 = h := by rw [leaf_apart _ _ (by omega) (by omega), vS288]
+    exact hoare_seq (ti_line hR hc a.tree_lt a.idx64 G)
+      (hoare_seq (ba_leaf hR hc a.off1_eq a.lenL_eq a.off1_lt a.leaf_in a.leaf_max a.cds_lt _)
+      (hoare_seq (ba_path hR hc a.off2_eq a.lenP_eq a.off2_lt a.path_in (show 32 * h ≤ 32 * 56 by omega)
+        a.cds_lt _)
+      (hoare_seq (kneed_line hR hc c1 n1)
+      (hoare_seq (krun_line hR hc s1)
+      (hoare_seq (kneed_line hR hc c2 n2)
+      (hoare_seq (krun_line hR hc (leaf_run cv cds cd S))
+      (call_kclimb hR hE hc fn_lt.1 _ l288 (by omega))))))))
+  · rw [hpm, ← hleaf]
+    have := climbMem_spec cd (leafMem cd S) (n := h) (tree := cw cd 4) (idx := cw cd 36)
+      (ptr := off2 + 36)
+      (by rw [leaf_apart _ _ (by omega) (by omega), vS288])
+      (by rw [leaf_apart _ _ (by omega) (by omega), vS224])
+      (by rw [leaf_apart _ _ (by omega) (by omega), vS128])
+      (by rw [leaf_apart _ _ (by omega) (by omega), vS320])
+      a.idx64 a.tree_lt (by omega) (by have := a.off2_lt; omega) h (Nat.le_refl _)
+    exact this.1
+
+end Path
+
+/-! ## `binPathRoot` and `binVerifyPath` -/
+
+/-- Partial correctness of a call whose handler runs a loop: an exceptional halt, an internal
+fault of the evaluator, or a successful return of exactly `out` with the world unchanged. It
+excludes a revert. -/
+def PathExit (out : Bytes) (w0 : World) : Except Fault Frame.Exit → Prop
+  | .ok (.finished o t) => o = out ∧ t.world = w0
+  | .ok (.halted _ _) => True
+  | .ok (.reverted _ _) => False
+  | .error _ => True
+
+theorem pathExit_obs {out : Bytes} {w0 : World} (e₁ e₂ : Except Fault Frame.Exit)
+    (h : ExitObsEq e₁ e₂) (h2 : PathExit out w0 e₂) : PathExit out w0 e₁ := by
+  rcases e₁ with f₁ | x₁ <;> rcases e₂ with f₂ | x₂
+  · trivial
+  · cases x₂ <;> exact h.elim
+  · cases x₁ <;> exact h.elim
+  · cases x₁ <;> cases x₂ <;> first | exact h.elim | skip
+    · exact ⟨h.1.trans h2.1, h.2.world.trans h2.2⟩
+    · exact h2.elim
+    · trivial
+
+theorem view_path {out : Bytes} {w0 : World} (o : Except Fault Frame.Exit) (h : ViewExit out w0 o) :
+    PathExit out w0 o := by
+  rcases o with f | x
+  · trivial
+  · cases x <;> first | exact h | exact h.elim | trivial
+
+theorem pathExit_haltOk (out : Bytes) (w0 : World) : HaltOk (PathExit out w0) := fun _ _ => trivial
+
+theorem word_eq_w32 {v : Nat} (h : v < 2 ^ 256) : word v = Zku1.w32 v :=
+  toNat_inj (by rw [word_length, w32_length]) (by rw [toNat_word h, toNat_w32 h])
+
+section Handlers
+variable {ctx : CallContext} {w : World}
+
+theorem pathroot_body {cds : Nat} (hc : CtxVals ctx 0 cds) (h132 : 132 ≤ cds) {off1 lenL off2 h : Nat}
+    (a : PathArgs ctx.calldata cds off1 lenL off2 h) (G : Nat → UInt8) :
+    EvmHoare zku1Prog.fns ctx zku1Prog.fns.size 0 (Line w G []) (fun _ => False)
+      (PathExit (climbTo (cw ctx.calldata 4) (cw ctx.calldata 36)
+        (fun j => ctx.calldata.sliceD (off2 + 36 + 32 * j) 32 0) h
+        (hashLeaf (.keccak 32) (cw ctx.calldata 4) (cw ctx.calldata 36)
+          (ctx.calldata.sliceD (off1 + 36) lenL 0))) w) (Zku1.kPay hKPathRoot) := by
+  have hR := pathExit_haltOk (climbTo (cw ctx.calldata 4) (cw ctx.calldata 36)
+        (fun j => ctx.calldata.sliceD (off2 + 36 + 32 * j) 32 0) h
+        (hashLeaf (.keccak 32) (cw ctx.calldata 4) (cw ctx.calldata 36)
+          (ctx.calldata.sliceD (off1 + 36) lenL 0))) w
+  obtain ⟨hp, hrd⟩ := path_line (w := w) hR (fun _ => trivial) hc a G
+  exact hoare_seq (fee_line hR hc G) (hoare_seq (min_line hR hc 132 (by decide) h132 G)
+    (hoare_seq hp (Tactics.hoare_weaken (fun _ h => h) (fun _ h => h) view_path
+      (ret_line hc (by decide) hrd))))
+
+theorem verify_body {cds : Nat} (hc : CtxVals ctx 0 cds) (h164 : 164 ≤ cds) {off1 lenL off2 h : Nat}
+    (a : PathArgs ctx.calldata cds off1 lenL off2 h) (G : Nat → UInt8) :
+    EvmHoare zku1Prog.fns ctx zku1Prog.fns.size 0 (Line w G []) (fun _ => False)
+      (PathExit (Zku1.w32 (if ctx.calldata.sliceD 132 32 0 = climbTo (cw ctx.calldata 4)
+          (cw ctx.calldata 36) (fun j => ctx.calldata.sliceD (off2 + 36 + 32 * j) 32 0) h
+          (hashLeaf (.keccak 32) (cw ctx.calldata 4) (cw ctx.calldata 36)
+            (ctx.calldata.sliceD (off1 + 36) lenL 0)) then 1 else 0)) w)
+      (Zku1.kPay hKVerifyPath) := by
+  let cd := ctx.calldata
+  let root := climbTo (cw cd 4) (cw cd 36) (fun j => cd.sliceD (off2 + 36 + 32 * j) 32 0) h
+    (hashLeaf (.keccak 32) (cw cd 4) (cw cd 36) (cd.sliceD (off1 + 36) lenL 0))
+  have hR := pathExit_haltOk (Zku1.w32 (if cd.sliceD 132 32 0 = root then 1 else 0)) w
+  obtain ⟨hp, hrd⟩ := path_line (w := w) hR (fun _ => trivial) hc a G
+  let PM := pathMem cd G off1 lenL off2 (32 * h)
+  have s1 : krun 0 cds cd (Zku1.ksw kL (EvmDsl.eEq (Zku1.kld kCUR) (Zku1.kcd (EvmDsl.pushNat 132))))
+      (PM, []) = some (upd PM 64 (word (if val PM 32 = cw cd 132 then 1 else 0)), []) := rfl
+  have hv : (if val PM 32 = cw cd 132 then 1 else 0) = (if cd.sliceD 132 32 0 = root then 1 else 0) := by
+    have hrd' : rd PM 32 32 = root := hrd
+    have iff : val PM 32 = cw cd 132 ↔ cd.sliceD 132 32 0 = root := by
+      constructor
+      · intro e; rw [← hrd']; exact (toNat_inj (by rw [sliceD_length, rd_length]) e.symm)
+      · intro e; show Bytes.toNat (rd PM 32 32) = Bytes.toNat (cd.sliceD 132 32 0); rw [e, hrd']
+    by_cases e : cd.sliceD 132 32 0 = root
+    · simp only [e, iff.mpr e, ↓reduceIte]
+    · have ne : ¬ val PM 32 = cw cd 132 := fun e' => e (iff.mp e')
+      simp only [e, ne, ↓reduceIte]
+  have out : rd (upd PM 64 (word (if val PM 32 = cw cd 132 then 1 else 0))) 64 32 =
+      Zku1.w32 (if cd.sliceD 132 32 0 = root then 1 else 0) := by
+    rw [rd_upd_word, hv, word_eq_w32 (by split <;> decide)]
+  exact hoare_seq (fee_line hR hc G) (hoare_seq (min_line hR hc 164 (by decide) h164 G)
+    (hoare_seq hp (hoare_seq (krun_line hR hc s1) (Tactics.hoare_weaken (fun _ h => h) (fun _ h => h)
+      view_path (ret_line hc (by decide) out)))))
+
+end Handlers
+
+theorem abiEnc_two (a b : Nat) (d e : Bytes) :
+    Zku1.abiEnc [a, b] [Zku1.bytesArgOf d, Zku1.bytesArgOf e] =
+      Zku1.w32 a ++ Zku1.w32 b ++ Zku1.w32 128 ++ Zku1.w32 (128 + 32 + (Zku1.pad32 d).length) ++
+        Zku1.w32 d.length ++ Zku1.pad32 d ++ Zku1.w32 e.length ++ Zku1.pad32 e := by
+  simp [Zku1.abiEnc, Zku1.bytesArgOf]
+
+theorem chunk_slice (path : Bytes) {j o : Nat} (hj : 32 * j + 32 ≤ path.length) (ho : o = 32 * j) :
+    (Zku1.pad32 path).sliceD o 32 0 = (path.drop (32 * j)).take 32 := by
+  subst ho
+  rw [Zku1.pad32, List.sliceD, List.drop_append_of_le_length (by omega),
+    List.takeD_eq_take _ (by simp; omega), List.take_append_of_le_length (by simp; omega)]
+
+theorem slice_pad (d C : Bytes) {o n : Nat} (h : d.length = n) (ho : o = 0) :
+    (Zku1.pad32 d ++ C).sliceD o n 0 = d := by
+  rw [Zku1.pad32, List.append_assoc]; exact slice_head _ _ h ho
+
+theorem pad32_exact {d : Bytes} {h : Nat} (hd : d.length = 32 * h) : (Zku1.pad32 d).length = 32 * h := by
+  rw [pad32_length, hd, Nat.mul_mod_right, Nat.sub_zero, Nat.mod_self, Nat.add_zero]
+
+/-- The `h` siblings of a path, 32 bytes each, from the leaf level up. -/
+def pathChunks (path : Bytes) (h : Nat) : List Bytes :=
+  (List.range h).map fun i => (path.drop (32 * i)).take 32
+
+/-- `binPathRoot`'s call data: the selector and the canonical ABI encoding of
+`(tree, index, leaf, path)`. -/
+def pathCall (tree idx : Nat) (leaf path : Bytes) : Bytes :=
+  Zku1.sel "binPathRoot(uint256,uint256,bytes,bytes)" ++
+    Zku1.abiEnc [tree, idx] [Zku1.bytesArgOf leaf, Zku1.bytesArgOf path]
+
+/-- `binVerifyPath`'s call data: the canonical ABI encoding of `(tree, index, leaf, path, root)`,
+whose head is `tree, index, leaf offset, path offset, root` (`Zku1.callVerifyPath`). -/
+def verifyCall (tree idx : Nat) (leaf path root : Bytes) : Bytes :=
+  Zku1.sel "binVerifyPath(uint256,uint256,bytes,bytes,bytes32)" ++ Zku1.w32 tree ++ Zku1.w32 idx ++
+    Zku1.w32 160 ++ Zku1.w32 (160 + 32 + (Zku1.pad32 leaf).length) ++ root ++
+    Zku1.w32 leaf.length ++ Zku1.pad32 leaf ++ Zku1.w32 path.length ++ Zku1.pad32 path
+
+theorem path_route : ∃ L fb, zku1Prog.main = EvmDsl.selectorDispatch L fb ∧
+    firstMatch (selVal "binPathRoot(uint256,uint256,bytes,bytes)") L = some (Zku1.kPay hKPathRoot) := by
+  refine ⟨_, _, rfl, ?_⟩
+  have d := sels_distinct
+  simp only [List.nodup_cons, List.mem_cons, not_or] at d
+  unfold firstMatch
+  rw [ite_eq_right (sel_ne d.1.2.1)]
+  unfold firstMatch
+  rw [ite_eq_right (sel_ne d.2.1.1)]
+  unfold firstMatch
+  exact ite_eq_left rfl
+
+theorem verify_route : ∃ L fb, zku1Prog.main = EvmDsl.selectorDispatch L fb ∧
+    firstMatch (selVal "binVerifyPath(uint256,uint256,bytes,bytes,bytes32)") L =
+      some (Zku1.kPay hKVerifyPath) := by
+  refine ⟨_, _, rfl, ?_⟩
+  have d := sels_distinct
+  simp only [List.nodup_cons, List.mem_cons, not_or] at d
+  unfold firstMatch
+  rw [ite_eq_right (sel_ne d.1.2.2.1)]
+  unfold firstMatch
+  rw [ite_eq_right (sel_ne d.2.1.2.1)]
+  unfold firstMatch
+  rw [ite_eq_right (sel_ne d.2.2.1.1)]
+  unfold firstMatch
+  exact ite_eq_left rfl
+
+/-- **`binPathRoot` of the emitted bytecode, on every input.** Run the bytes `EvmProg.compile`
+returns for `zku1Prog` in Jaune from `pc = 0` with an empty stack and any memory, gas and world, on
+the canonical ABI call data of `binPathRoot(tree, index, leaf, path)` with zero value, where `path`
+holds `h` 32-byte siblings from the leaf level up. The single-leaf opening
+`rootFromOpening (.keccak 32) tree h [(index, hashLeaf (.keccak 32) tree index leaf)]` of those
+siblings is `some root`, and the frame either halts exceptionally (out of gas, a stack limit),
+stops on an internal fault of the evaluator (its loop fuel), or returns exactly `root` with the
+world unchanged; it never reverts. The caller's call data discharges every hypothesis: tree below
+`2^64`, a height of at most `kMaxPath`, an index below `2^h`, a leaf of at most `kMaxLeaf` bytes,
+`32 h` path bytes, no value. -/
+theorem binPathRoot_call (code : ByteArray) (hComp : zku1Prog.compile = .ok code)
+    (ctx : CallContext) (hCode : ctx.code = code) (tree idx : Nat) (leaf path : Bytes) (h : Nat)
+    (ht : tree < 2 ^ 64) (hh : h ≤ kMaxPath) (hi : idx < 2 ^ h) (hL : leaf.length ≤ kMaxLeaf)
+    (hp : path.length = 32 * h) (hcd : ctx.calldata = pathCall tree idx leaf path)
+    (hval : ctx.value = 0) (s : Frame.State) (hEmpty : s.machine.stack = []) :
+    ∃ root, rootFromOpening (.keccak 32) tree h [(idx, hashLeaf (.keccak 32) tree idx leaf)]
+        (pathChunks path h) = some root ∧ PathExit root s.world (Frame.run ⟨0, ctx, s⟩) := by
+  have hL' : leaf.length ≤ 2048 := hL
+  have hh' : h ≤ 56 := hh
+  have hpP := pad32_exact hp
+  have hpL := pad32_length leaf
+  have hi' : idx < 2 ^ 64 := Nat.lt_of_lt_of_le hi (Nat.pow_le_pow_right (by decide) (by omega))
+  have hcd' : ctx.calldata = Zku1.sel "binPathRoot(uint256,uint256,bytes,bytes)" ++
+      (Zku1.w32 tree ++ (Zku1.w32 idx ++ (Zku1.w32 128 ++
+      (Zku1.w32 (128 + 32 + (Zku1.pad32 leaf).length) ++ (Zku1.w32 leaf.length ++
+      (Zku1.pad32 leaf ++ (Zku1.w32 path.length ++ Zku1.pad32 path))))))) := by
+    rw [hcd, pathCall, abiEnc_two]; simp only [List.append_assoc]
+  have hlen : ctx.calldata.length = 196 + (Zku1.pad32 leaf).length + 32 * h := by
+    rw [hcd']; simp [sel_length, w32_length, hpP]; omega
+  have hc : CtxVals ctx 0 ctx.calldata.length := ⟨by rw [hval]; try rfl, Nat.mod_eq_of_lt (by omega)⟩
+  have e4 : ctx.calldata.sliceD 4 32 0 = Zku1.w32 tree := by
+    rw [hcd', slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have e36 : ctx.calldata.sliceD 36 32 0 = Zku1.w32 idx := by
+    rw [hcd', slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have e68 : ctx.calldata.sliceD 68 32 0 = Zku1.w32 128 := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have e100 : ctx.calldata.sliceD 100 32 0 = Zku1.w32 (128 + 32 + (Zku1.pad32 leaf).length) := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have eLl : ctx.calldata.sliceD (128 + 4) 32 0 = Zku1.w32 leaf.length := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_head]
+    all_goals (try simp [sel_length, w32_length])
+  have eLeaf : ctx.calldata.sliceD (128 + 36) leaf.length 0 = leaf := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_pad]
+    all_goals (try simp [sel_length, w32_length])
+  have ePl : ctx.calldata.sliceD (128 + 32 + (Zku1.pad32 leaf).length + 4) 32 0 =
+      Zku1.w32 path.length := by
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_skip,
+      slice_head]
+    all_goals (try simp [sel_length, w32_length])
+    all_goals omega
+  have eSib : ∀ j, j < h → ctx.calldata.sliceD (128 + 32 + (Zku1.pad32 leaf).length + 36 + 32 * j) 32 0 =
+      (path.drop (32 * j)).take 32 := by
+    intro j hj
+    rw [hcd', slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_skip, slice_skip,
+      slice_skip, chunk_slice path (j := j)]
+    all_goals (try simp [sel_length, w32_length])
+    all_goals (try omega)
+  have c4 : cw ctx.calldata 4 = tree := by rw [cw, e4, toNat_w32 (by omega)]
+  have c36 : cw ctx.calldata 36 = idx := by rw [cw, e36, toNat_w32 (by omega)]
+  have hlt : 128 + 32 + (Zku1.pad32 leaf).length < 2 ^ 32 := by omega
+  have args : PathArgs ctx.calldata ctx.calldata.length 128 leaf.length
+      (128 + 32 + (Zku1.pad32 leaf).length) h :=
+    { tree_lt := c4 ▸ ht, idx_lt := c36 ▸ hi,
+      off1_eq := by rw [cw, e68, toNat_w32 (by decide)],
+      lenL_eq := by rw [cw, eLl, toNat_w32 (by omega)],
+      off1_lt := by decide, leaf_in := by omega, leaf_max := hL,
+      off2_eq := by rw [cw, e100, toNat_w32 (by omega)],
+      lenP_eq := by rw [cw, ePl, toNat_w32 (by omega), hp],
+      off2_lt := hlt, path_in := by omega, height := hh, cds_lt := by omega }
+  have body := pathroot_body (w := s.world) hc (by omega) args
+  rw [c4, c36, eLeaf,
+    climbTo_congr tree idx _ h (sib' := fun j => (path.drop (32 * j)).take 32) eSib] at body
+  refine ⟨_, rootFromOpening_one tree h idx _ _ (by omega) hi, ?_⟩
+  refine Tactics.hoare_to_jaune_run hComp hCode pathExit_obs (fun _ f => f.elim)
+    (main_line (pathExit_haltOk _ _) hc path_route (by omega) ?_ body) s hEmpty ⟨rfl, hEmpty⟩
+  rw [hcd']
+  exact selector_of _ _ (by simp [w32_length]; omega)
+
+#assert_std_axioms binPathRoot_call
+
 end Dreggference.Evm.Zku1KeccakCall
