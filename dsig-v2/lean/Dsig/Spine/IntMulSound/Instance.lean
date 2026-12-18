@@ -24,7 +24,8 @@ composition needs of them, per group (`Shape`) and over the plan:
   tree's root is `Abar_k = g^(u_k a_k 2^(lb_k - 1))`.
 * `Plan.cols`, `Plan.tree0`, `Plan.tree1`, `Plan.words`, `Plan.maskWords`: the columns of every
   group, the two batched trees, the segment and the dense mask segment (column `c`'s mask value
-  `q_c` is bits `320 c .. 320 c + 319` of the mask, five words).
+  `q_c` is bits `64 d c .. 64 d c + 64 d - 1` of the mask, `d` words, `d` the challenge field's
+  width in words: `5` in `GF(2^320)`, `3` in `GF(2^192)`).
 
 The link from `Plan` to `IntMulCo` (`Plan`, `Rows`, `var_leaves`, `base_consts`, `lin_consts`) in
 `crates/dsig-slab/src/intmul.rs` is by reading only. The Rust stores leaf `s` of a tree at the
@@ -531,10 +532,12 @@ end Shape
 /-! ## The plan: the row groups of one instance -/
 
 /-- What `IntMulCo::new` fixes in public for one instance: `2^n` row slots, a segment of `2^m`
-words, and the row groups in the caller's order. -/
+words, the challenge field's width `d` in 64-bit words (a column's mask is one field element of
+`64 d` bits), and the row groups in the caller's order. -/
 structure Plan where
   n : Nat
   m : Nat
+  d : Nat
   groups : List Shape
 
 namespace Plan
@@ -568,7 +571,7 @@ def runOf (ρ : Nat) : Nat × Nat := blockOf P.Mg P.G ρ
 
 /-- `γ`'s length and the mask segment's word variables. -/
 def kb : Nat := depth P.LB
-def mm : Nat := depth (5 * P.LB)
+def mm : Nat := depth (P.d * P.LB)
 
 /-- Group `g`'s variable-base tree depth. -/
 def kbg (g : Nat) : Nat := (P.grp g).kb
@@ -665,36 +668,38 @@ theorem words_ok (hP : P.OK) (seg : Nat → BitVec 64) : (P.words seg).OK := by
   exact ⟨hc, fun x u hx hu => hrd _ hr x hx u hu⟩
 
 /-- The committed mask segment: `2^mm` words, mask bit `y` the bit `y % 64` of word `y / 64`.
-Column `c`'s mask is its five words `5 c .. 5 c + 4`, read by two runs of one row and no row
+Column `c`'s mask is its `d` words `d c .. d c + d - 1`, read by two runs of one row and no row
 variables: run `2 c` (its part of the mask claim `A_g`) and run `2 c + 1` (its part of `C`). -/
 def maskWords (mbit : Nat → Bool) : Words where
   n := 0
   m := P.mm
   M := 2 * P.LB
   count _ := 1
-  W _ := 5
-  rd ρ _ u := 5 * (ρ / 2) + u
+  W _ := P.d
+  rd ρ _ u := P.d * (ρ / 2) + u
   wbit w β := mbit (64 * w + β)
 
 theorem maskWords_ok (mbit : Nat → Bool) : (P.maskWords mbit).OK := by
   intro ρ hρ
-  have h5 := le_two_pow_depth (5 * P.LB)
+  have h5 := le_two_pow_depth (P.d * P.LB)
   refine ⟨by show 1 ≤ 2 ^ 0; omega, fun x u _ hu => ?_⟩
-  have hu' : u < 5 := hu
-  have hρ' : ρ < 2 * P.LB := hρ
-  show 5 * (ρ / 2) + u < 2 ^ P.mm
+  have hu' : u < P.d := hu
+  have hρ' : ρ / 2 + 1 ≤ P.LB := by have : ρ < 2 * P.LB := hρ; omega
+  have hle : P.d * (ρ / 2 + 1) ≤ P.d * P.LB := Nat.mul_le_mul_left _ hρ'
+  rw [Nat.mul_succ] at hle
+  show P.d * (ρ / 2) + u < 2 ^ P.mm
   unfold mm
   omega
 
-/-- Column `c`'s mask value `q_c = Σ_{t < 320} bit_(320 c + t) basis_t`. -/
+/-- Column `c`'s mask value `q_c = Σ_{t < 64 d} bit_(64 d c + t) basis_t`. -/
 def maskQ {R : Type} [LawfulCommRing R] (basis : Nat → R) (mbit : Nat → Bool) (c : Nat) : R :=
-  sumTo (fun t => mul (bitVal (mbit (320 * c + t))) (basis t)) 320
+  sumTo (fun t => mul (bitVal (mbit (64 * (P.d * c) + t))) (basis t)) (64 * P.d)
 
 end Plan
 
 /-- The shape check holds of a concrete plan: two groups of one `64 × 64 → 128` product each,
 four and two rows, the three runs of a row in consecutive words. -/
-example : Plan.OK ⟨2, 5, [⟨4, [(1, 64, 64)], [(1, 128)], fun ρ x w => 4 * x + ρ + w⟩,
+example : Plan.OK ⟨2, 5, 5, [⟨4, [(1, 64, 64)], [(1, 128)], fun ρ x w => 4 * x + ρ + w⟩,
     ⟨2, [(3, 64, 64)], [(3, 128)], fun ρ x w => 16 + 4 * x + ρ + w⟩]⟩ := by
   unfold Plan.OK Shape.OK
   decide

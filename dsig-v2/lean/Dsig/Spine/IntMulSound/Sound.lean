@@ -138,29 +138,33 @@ theorem seg_group (y : LeafC R) (t g : Nat) :
 omit [DecidableEq R] in
 /-- The mask's bits as the runs read them. -/
 theorem mask_bit (c s : Nat) :
-    mle ((P.maskWords mbit).bitTab (2 * c) s : Nat → R) [] = bitVal (mbit (320 * c + s))
-      ∧ mle ((P.maskWords mbit).bitTab (2 * c + 1) s : Nat → R) [] = bitVal (mbit (320 * c + s)) := by
-  have e : ∀ ρ, ρ / 2 = c → mle ((P.maskWords mbit).bitTab ρ s : Nat → R) [] = bitVal (mbit (320 * c + s)) := by
+    mle ((P.maskWords mbit).bitTab (2 * c) s : Nat → R) [] = bitVal (mbit (64 * (P.d * c) + s))
+      ∧ mle ((P.maskWords mbit).bitTab (2 * c + 1) s : Nat → R) [] = bitVal (mbit (64 * (P.d * c) + s)) := by
+  have e : ∀ ρ, ρ / 2 = c →
+      mle ((P.maskWords mbit).bitTab ρ s : Nat → R) [] = bitVal (mbit (64 * (P.d * c) + s)) := by
     intro ρ hρ
-    show (if 0 < 1 then bitVal (mbit (64 * (5 * (ρ / 2) + s / 64) + s % 64)) else zero) = _
-    rw [ite_eq_left (by omega), hρ, show 64 * (5 * c + s / 64) + s % 64 = 320 * c + s by omega]
+    show (if 0 < 1 then bitVal (mbit (64 * (P.d * (ρ / 2) + s / 64) + s % 64)) else zero) = _
+    rw [ite_eq_left (by omega), hρ]
+    generalize P.d * c = k
+    rw [show 64 * (k + s / 64) + s % 64 = 64 * k + s by omega]
   exact ⟨e _ (by omega), e _ (by omega)⟩
 
 omit [DecidableEq R] in
 theorem sum_mask_q (f : R) (c : Nat) :
-    sumTo (fun s => mul (if s < 320 then mul f (basis s) else zero) (bitVal (mbit (320 * c + s)))) 320
-      = mul f (maskQ basis mbit c) := by
-  rw [maskQ, ← sumTo_mul_left']
+    sumTo (fun s => mul (if s < 64 * P.d then mul f (basis s) else zero)
+        (bitVal (mbit (64 * (P.d * c) + s)))) (64 * P.d)
+      = mul f (P.maskQ basis mbit c) := by
+  rw [Plan.maskQ, ← sumTo_mul_left']
   apply sumTo_congr
   intro s hs
   rw [ite_eq_left hs, mul_comm (bitVal _) (basis s), mul_assoc]
 
 omit [DecidableEq R] in
 theorem sum_mask_qC (h2 : Char2 R) (f : R) (c j : Nat) :
-    sumTo (fun s => mul (if s < 320 then mul f (sqIter (basis s) j) else zero)
-        (bitVal (mbit (320 * c + s)))) 320
-      = mul f (sqIter (maskQ basis mbit c) j) := by
-  rw [maskQ, sqIter_sumTo' h2, ← sumTo_mul_left']
+    sumTo (fun s => mul (if s < 64 * P.d then mul f (sqIter (basis s) j) else zero)
+        (bitVal (mbit (64 * (P.d * c) + s)))) (64 * P.d)
+      = mul f (sqIter (P.maskQ basis mbit c) j) := by
+  rw [Plan.maskQ, sqIter_sumTo' h2, ← sumTo_mul_left']
   apply sumTo_congr
   intro s hs
   rw [ite_eq_left hs, Dsig.Spine.IntMulExponent.sqIter_mul, sqIter_bitVal,
@@ -173,9 +177,9 @@ theorem gsum_mask (h2 : Char2 R) (y : LeafC R) (t : Nat) :
     (P.maskRuns basis).gsum (P.maskWords mbit) y t
       = sumTo (fun c => add
           (if 2 * P.K + P.G + (P.colOf c).1 = t then
-            mul (eqTab (rhoOf P.n (lcX3 y) (P.colOf c).1) (P.colOf c).2) (maskQ basis mbit c) else zero)
+            mul (eqTab (rhoOf P.n (lcX3 y) (P.colOf c).1) (P.colOf c).2) (P.maskQ basis mbit c) else zero)
           (if 2 * P.K + 2 * P.G = t then
-            mul (eqTab (lcGam y) c) (sqIter (maskQ basis mbit c) (P.jcol c)) else zero)) P.LB := by
+            mul (eqTab (lcGam y) c) (sqIter (P.maskQ basis mbit c) (P.jcol c)) else zero)) P.LB := by
   unfold Runs.gsum
   show sumTo _ (2 * P.LB) = _
   rw [sumTo_double, ← sumTo_add]
@@ -184,8 +188,8 @@ theorem gsum_mask (h2 : Char2 R) (y : LeafC R) (t : Nat) :
   congr 1
   · simp only [maskRuns, show 2 * c % 2 = 0 by omega, show 2 * c / 2 = c by omega, ite_true]
     split
-    · show sumTo _ (64 * 5) = _
-      rw [show 64 * 5 = 320 from rfl, ← sum_mask_q basis mbit _ c]
+    · show sumTo _ (64 * P.d) = _
+      rw [← P.sum_mask_q basis mbit _ c]
       apply sumTo_congr
       intro s hs
       rw [(P.mask_bit mbit c s).1]
@@ -193,8 +197,8 @@ theorem gsum_mask (h2 : Char2 R) (y : LeafC R) (t : Nat) :
   · simp only [maskRuns, show (2 * c + 1) % 2 = 1 by omega, show (2 * c + 1) / 2 = c by omega,
       Nat.one_ne_zero, ite_false]
     split
-    · show sumTo _ (64 * 5) = _
-      rw [show 64 * 5 = 320 from rfl, ← sum_mask_qC basis mbit h2 _ c (P.jcol c)]
+    · show sumTo _ (64 * P.d) = _
+      rw [← P.sum_mask_qC basis mbit h2 _ c (P.jcol c)]
       apply sumTo_congr
       intro s hs
       rw [(P.mask_bit mbit c s).2]
@@ -344,16 +348,16 @@ omit [DecidableEq R] in
 /-- On the mask, claim `2 K + G + g0` (the mask claim `A_g0`) reads the columns of group `g0`. -/
 theorem gsum_mask_A (h2 : Char2 R) (y : LeafC R) {g0 : Nat} (hg0 : g0 < P.G) :
     (P.maskRuns basis).gsum (P.maskWords mbit) y (2 * P.K + P.G + g0)
-      = sumTo (fun i => mul (eqTab (rhoOf P.n (lcX3 y) g0) i) (maskQ basis mbit (P.cOff g0 + i)))
+      = sumTo (fun i => mul (eqTab (rhoOf P.n (lcX3 y) g0) i) (P.maskQ basis mbit (P.cOff g0 + i)))
           (P.LBg g0) := by
   rw [P.gsum_mask basis mbit h2 y]
   rw [sumTo_congr _ fun c _ => show add
       (if 2 * P.K + P.G + (P.colOf c).1 = 2 * P.K + P.G + g0 then
-        mul (eqTab (rhoOf P.n (lcX3 y) (P.colOf c).1) (P.colOf c).2) (maskQ basis mbit c) else zero)
+        mul (eqTab (rhoOf P.n (lcX3 y) (P.colOf c).1) (P.colOf c).2) (P.maskQ basis mbit c) else zero)
       (if 2 * P.K + 2 * P.G = 2 * P.K + P.G + g0 then
-        mul (eqTab (lcGam y) c) (sqIter (maskQ basis mbit c) (P.jcol c)) else zero)
+        mul (eqTab (lcGam y) c) (sqIter (P.maskQ basis mbit c) (P.jcol c)) else zero)
       = if (blockOf P.LBg P.G c).1 = g0 then
-        mul (eqTab (rhoOf P.n (lcX3 y) (P.colOf c).1) (P.colOf c).2) (maskQ basis mbit c) else zero by
+        mul (eqTab (rhoOf P.n (lcX3 y) (P.colOf c).1) (P.colOf c).2) (P.maskQ basis mbit c) else zero by
     rw [ite_eq_right (show ¬ (2 * P.K + 2 * P.G = 2 * P.K + P.G + g0) by omega), add_zero]
     by_cases he : (blockOf P.LBg P.G c).1 = g0
     · rw [ite_eq_left (show 2 * P.K + P.G + (P.colOf c).1 = 2 * P.K + P.G + g0 by
@@ -373,7 +377,7 @@ omit [DecidableEq R] in
 /-- On the mask, claim `2 K + 2 G` (the mask claim `C`) reads every column. -/
 theorem gsum_mask_C (h2 : Char2 R) (y : LeafC R) :
     (P.maskRuns basis).gsum (P.maskWords mbit) y (2 * P.K + 2 * P.G)
-      = sumTo (fun c => mul (eqTab (lcGam y) c) (sqIter (maskQ basis mbit c) (P.jcol c))) P.LB := by
+      = sumTo (fun c => mul (eqTab (lcGam y) c) (sqIter (P.maskQ basis mbit c) (P.jcol c))) P.LB := by
   rw [P.gsum_mask basis mbit h2 y]
   apply sumTo_congr
   intro c hc
@@ -558,13 +562,13 @@ theorem bits_to_leaves (h2 : Char2 R) (y : LeafC R)
     rw [hkk] at hv'
     exact hv'
   -- the mask claims
-  have hMA : ∀ g, g < P.G → claimA (P.cols seg gen) (maskQ basis mbit) P.n (lcX3 y) g = true := by
+  have hMA : ∀ g, g < P.G → claimA (P.cols seg gen) (P.maskQ basis mbit) P.n (lcX3 y) g = true := by
     intro g hg
     have hv' := hv (2 * P.K + P.G + g) (by omega)
     rw [P.vals_A y hg, P.gsum_seg_none seg gen y (by omega), zero_add,
       P.gsum_mask_A basis mbit h2 y hg] at hv'
     exact decide_eq_true hv'.symm
-  have hMC : claimC (P.cols seg gen) (maskQ basis mbit) y.2.1 = true := by
+  have hMC : claimC (P.cols seg gen) (P.maskQ basis mbit) y.2.1 = true := by
     have hv' := hv (2 * P.K + 2 * P.G) (by omega)
     rw [P.vals_C y, P.gsum_seg_none seg gen y (by omega), zero_add,
       P.gsum_mask_C basis mbit h2 y] at hv'
@@ -604,9 +608,9 @@ theorem colIn_to_tree0 (x : BT R)
 /-- The second batched GKR's start: true root claims of the base trees at `r2` are the sent
 `Âbar_k` being `Abar_k~(r2)`. -/
 theorem toTree1_sound :
-    (Red.step (R := R) 0 toTree1 (colOut (P.cols seg gen) (maskQ basis mbit) P.n P.kb P.kbg
+    (Red.step (R := R) 0 toTree1 (colOut (P.cols seg gen) (P.maskQ basis mbit) P.n P.kb P.kbg
       (P.carry0 seg gen))).Sound
-      (colOut (P.cols seg gen) (maskQ basis mbit) P.n P.kb P.kbg (P.carry0 seg gen))
+      (colOut (P.cols seg gen) (P.maskQ basis mbit) P.n P.kb P.kbg (P.carry0 seg gen))
       (fun p => (P.tree1 seg gen).inAt 0 p.1 && P.inCO seg gen basis mbit p.2) :=
   Red.step_sound 0 _ _ _ fun co msg b hb hout => by
     cases hb
@@ -688,7 +692,7 @@ theorem chain_sound (h2 : Char2 R) (hP : P.OK) :
       (P.finalOut seg mbit) := by
   have sA := rootRed_sound (P.tree0 seg gen) P.G rfl
   have sB := batchTreeRed_sound (P.tree0 seg gen) 10 11 P.D0 0
-  have sC := colRed_sound h2 (P.cols seg gen) (P.cols_ok seg gen) (maskQ basis mbit) P.n P.kb P.kbg
+  have sC := colRed_sound h2 (P.cols seg gen) (P.cols_ok seg gen) (P.maskQ basis mbit) P.n P.kb P.kbg
     (P.carry0 seg gen) (le_two_pow_depth _) (fun g _ => (P.grp g).LB_le)
   have sD := P.toTree1_sound seg gen basis mbit
   have sE := Red.frame_sound (batchTreeRed_sound (P.tree1 seg gen) 12 13 P.D1 0)
