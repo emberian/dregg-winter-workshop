@@ -130,8 +130,9 @@ pub(crate) fn reference_prove(
     let sigma = t.challenge_exts(kappa);
     let eqr = eq_table(&r_prime);
 
-    let lanes: Vec<Vec<E>> = [&cols.rv, &cols.wv, &cols.inc].iter().map(|words| lane_sums(words, &eqr)).collect();
-    let word_evals = [word_of_lanes(&lanes[0]), word_of_lanes(&lanes[1]), word_of_lanes(&lanes[2])];
+    let words: &[&Vec<u64>] = if params.shared { &[&cols.rv] } else { &[&cols.rv, &cols.wv, &cols.inc] };
+    let lanes: Vec<Vec<E>> = words.iter().map(|words| lane_sums(words, &eqr)).collect();
+    let word_evals: Vec<E> = lanes.iter().map(|l| word_of_lanes(l)).collect();
     // `A~(x, j)` for every Boolean `j`.
     let digit_at = |column: ColumnId, x: &[E]| bind_low(to_field(cols.digit(column)), x);
     let wide_points = |column: ColumnId| {
@@ -157,11 +158,15 @@ pub(crate) fn reference_prove(
     t.absorb_ext(b"twist/orth-lhs", &orth_lhs);
     t.absorb_ext(b"twist/link-evals", &link_evals);
     let batching = draw_batching(params, mode, t);
-    let mut claim = batching.read * word_evals[0] + batching.write * (word_evals[1] + word_evals[2]);
-    claim += wide_claim(&batching, &orth_lhs, &link_evals);
+    let mut claim = batching.read * word_evals[0] + wide_claim(&batching, &orth_lhs, &link_evals);
+    if !params.shared {
+        claim += batching.write * (word_evals[1] + word_evals[2]);
+    }
+    // The write-address digit columns: the read digits when the cycle has one address.
+    let write_digits: Vec<ColumnId> = (0..d).map(|i| params.write_digit(i)).collect();
 
     // `Val(k, j) = Init(k) + sum over earlier cycles of wa(k, j') inc(j')`, straight from the definition.
-    let write_indicator = |k: usize, j: usize| (0..d).all(|i| digit_bit(ColumnId::Wa(i), k, j));
+    let write_indicator = |k: usize, j: usize| write_digits.iter().all(|&column| digit_bit(column, k, j));
     let mut val = vec![E::ZERO; big_k * big_t];
     for k in 0..big_k {
         let mut cell = init.cell(k);
@@ -176,7 +181,8 @@ pub(crate) fn reference_prove(
 
     // First sum-check over `[eq, Val, ra digits, wa digits, (Z, eq(rho), eq(sigma)) per one-hot column]`.
     let mut tables = vec![over(&|_, j| eqr[j]), val];
-    for column in (0..d).map(ColumnId::Ra).chain((0..d).map(ColumnId::Wa)) {
+    let separate = if params.shared { 0 } else { d };
+    for column in (0..d).map(ColumnId::Ra).chain((0..separate).map(ColumnId::Wa)) {
         tables.push(over(&|k, j| E::from_bit(digit_bit(column, k, j))));
     }
     let wide_base = tables.len();
@@ -203,7 +209,11 @@ pub(crate) fn reference_prove(
     };
     let summand = |v: &[E]| {
         let product = |xs: &[E]| xs.iter().fold(E::ONE, |a, &x| a * x);
-        let mut s = (batching.read * product(&v[2..2 + d]) + batching.write * product(&v[2 + d..2 + 2 * d])) * v[1];
+        let mut rw = batching.read * product(&v[2..2 + d]);
+        if separate > 0 {
+            rw += batching.write * product(&v[2 + d..2 + 2 * d]);
+        }
+        let mut s = rw * v[1];
         for (a, (&column, g)) in wide.iter().zip(&batching.wide).enumerate() {
             let (z, q) = (v[wide_base + 3 * a], v[wide_base + 3 * a + 1] * v[wide_base + 3 * a + 2]);
             s += v[digit_slot(column)] * z * (g[0] + g[1] * q + v[link_base + a]);
@@ -224,7 +234,7 @@ pub(crate) fn reference_prove(
     let r_cycle = point.split_off(kappa);
     let r_addr = point;
     let ra_evals: Vec<E> = (0..d).map(|i| tables[2 + i][0]).collect();
-    let wa_evals: Vec<E> = (0..d).map(|i| tables[2 + d + i][0]).collect();
+    let wa_evals: Vec<E> = (0..separate).map(|i| tables[2 + d + i][0]).collect();
     let val_eval = tables[1][0];
     t.absorb_ext(b"twist/ra-evals", &ra_evals);
     t.absorb_ext(b"twist/wa-evals", &wa_evals);
@@ -243,8 +253,8 @@ pub(crate) fn reference_prove(
     }
     let lt = if mode.swap_lt { lt_table_second_boolean(&r_cycle) } else { lt_table_first_boolean(&r_cycle) };
     let mut tables = vec![lt, cols.inc.iter().map(|&x| E::from_gf64(GF2_64(x))).collect()];
-    for i in 0..d {
-        tables.push(digit_at(ColumnId::Wa(i), &r_addr[digit_range(params, i)]));
+    for (i, &column) in write_digits.iter().enumerate() {
+        tables.push(digit_at(column, &r_addr[digit_range(params, i)]));
     }
     let orth_base = tables.len();
     tables.push(eqr.clone());
@@ -279,8 +289,7 @@ pub(crate) fn reference_prove(
 
     let mut lanes = lanes;
     lanes.push(lane_sums(&cols.inc, &eq_table(&r2)));
-    let word_values = [word_evals[0], word_evals[1], word_evals[2], inc_eval2];
-    let (lane_rounds, lane, lane_evals) = prove_lanes(lanes, word_values, t);
+    let (lane_rounds, lane, lane_evals) = prove_lanes(lanes, t);
 
     let proof = TwistProof {
         word_evals,

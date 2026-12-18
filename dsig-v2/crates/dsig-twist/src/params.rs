@@ -33,11 +33,19 @@ pub enum TwistError {
 
 /// `K = 2^log_k` cells, `T = 2^log_t` cycles, and the split of an address into digits
 /// (`digits[i]` bits each, low digit first, summing to `log_k`).
+///
+/// With `shared`, a cycle is one access: it reads cell `ra` and writes `rv + inc` back to the
+/// same cell (a load has `inc = 0`). The write address is the read address and the written
+/// value is virtual, so identity (W) is identity (R) and drops out; the committed columns are
+/// the read digits and the increments ([`TwistParams::columns`]), and the read value and the
+/// binary address bits are claims for the consumer's own columns
+/// ([`TwistParams::external_columns`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TwistParams {
     pub log_k: usize,
     pub log_t: usize,
     pub digits: Vec<usize>,
+    pub shared: bool,
 }
 
 /// A committed bit column of the Twist argument.
@@ -57,6 +65,7 @@ pub enum ColumnId {
     /// Bit `b` of the read address, `log_t` variables. Present only for bits of one-hot digits:
     /// the argument ties each one-hot column to these bits, so the binary address is the one
     /// the rest of a system constrains. (For a one-bit digit, [`ColumnId::Ra`] is the bit.)
+    /// Committed unless [`TwistParams::shared`]; there its claims are external.
     RaBit(usize),
     /// Bit `b` of the write address, as [`ColumnId::RaBit`].
     WaBit(usize),
@@ -95,12 +104,25 @@ impl TwistParams {
         if digits.iter().any(|&c| c == 0 || c > MAX_DIGIT_BITS) {
             return Err(TwistError::Params("digit width out of range"));
         }
-        Ok(Self { log_k, log_t, digits })
+        Ok(Self { log_k, log_t, digits, shared: false })
+    }
+
+    /// The same shape with one address per cycle ([`TwistParams::shared`]).
+    pub fn with_shared_address(self) -> Self {
+        Self { shared: true, ..self }
     }
 
     /// The checks of [`TwistParams::with_digits`], for parameters built field by field.
     pub fn check(&self) -> Result<(), TwistError> {
         Self::with_digits(self.log_k, self.log_t, self.digits.clone()).map(|_| ())
+    }
+
+    /// Refuse [`TwistParams::shared`] in a variant that does not support it yet.
+    pub(crate) fn require_separate(&self) -> Result<(), TwistError> {
+        if self.shared {
+            return Err(TwistError::Params("one address per cycle is not supported by the hiding or continuation variants"));
+        }
+        Ok(())
     }
 
     pub fn d(&self) -> usize {
@@ -118,14 +140,21 @@ impl TwistParams {
     }
 
     /// The one-hot columns, in the order every per-column proof vector uses: wide read digits,
-    /// then wide write digits.
+    /// then wide write digits (none with [`TwistParams::shared`]).
     pub fn wide_columns(&self) -> Vec<ColumnId> {
         let wide = |i: &usize| self.is_wide(*i);
+        let writes = if self.shared { 0 } else { self.d() };
         (0..self.d())
             .filter(wide)
             .map(ColumnId::Ra)
-            .chain((0..self.d()).filter(wide).map(ColumnId::Wa))
+            .chain((0..writes).filter(wide).map(ColumnId::Wa))
             .collect()
+    }
+
+    /// The column that carries write-address digit `i`: [`ColumnId::Wa`], or [`ColumnId::Ra`]
+    /// when the write address is the read address.
+    pub fn write_digit(&self, i: usize) -> ColumnId {
+        if self.shared { ColumnId::Ra(i) } else { ColumnId::Wa(i) }
     }
 
     /// Address bits that lie in a one-hot digit, low first.
@@ -133,19 +162,49 @@ impl TwistParams {
         (0..self.d()).filter(|&i| self.is_wide(i)).flat_map(|i| self.digit_offset(i)..self.digit_offset(i) + self.digits[i]).collect()
     }
 
-    /// The binary address bit columns tied to one-hot columns: read bits, then write bits.
+    /// The binary address bit columns tied to one-hot columns: read bits, then write bits
+    /// (none with [`TwistParams::shared`]).
     pub fn bit_columns(&self) -> Vec<ColumnId> {
         let bits = self.wide_bits();
-        bits.iter().map(|&b| ColumnId::RaBit(b)).chain(bits.iter().map(|&b| ColumnId::WaBit(b))).collect()
+        let writes = if self.shared { &[][..] } else { &bits[..] };
+        bits.iter().map(|&b| ColumnId::RaBit(b)).chain(writes.iter().map(|&b| ColumnId::WaBit(b))).collect()
     }
 
+    /// The committed columns.
     pub fn columns(&self) -> Vec<ColumnId> {
+        if self.shared {
+            return (0..self.d()).map(ColumnId::Ra).chain([ColumnId::Inc]).collect();
+        }
         (0..self.d())
             .map(ColumnId::Ra)
             .chain((0..self.d()).map(ColumnId::Wa))
             .chain([ColumnId::Rv, ColumnId::Wv, ColumnId::Inc])
             .chain(self.bit_columns())
             .collect()
+    }
+
+    /// The columns the argument leaves claims on but does not commit: with
+    /// [`TwistParams::shared`], the read value and the bits of one-hot read digits. Their
+    /// claims are the consumer's to discharge against its own columns.
+    pub fn external_columns(&self) -> Vec<ColumnId> {
+        if !self.shared {
+            return Vec::new();
+        }
+        [ColumnId::Rv].into_iter().chain(self.bit_columns()).collect()
+    }
+
+    pub fn is_committed(&self, column: ColumnId) -> bool {
+        self.columns().contains(&column)
+    }
+
+    /// Word values the prover sends at `r'`: `rv`, `wv`, `inc`; only `rv` when shared.
+    pub fn word_evals_len(&self) -> usize {
+        if self.shared { 1 } else { 3 }
+    }
+
+    /// Word claims the lane reduction batches: those of [`TwistParams::word_evals_len`] and `inc` at `r_2`.
+    pub fn word_claims(&self) -> usize {
+        self.word_evals_len() + 1
     }
 
     /// Number of variables of a column.
@@ -163,7 +222,7 @@ impl TwistParams {
         }
     }
 
-    /// Committed bits per cycle over all columns.
+    /// Committed bits per cycle over the committed columns.
     pub fn bits_per_cycle(&self) -> usize {
         self.columns().iter().map(|&c| 1usize << (self.column_vars(c) - self.log_t)).sum()
     }
@@ -185,7 +244,7 @@ impl TwistParams {
 
     /// Canonical encoding bound into the transcript.
     pub fn descriptor(&self) -> Vec<u8> {
-        let mut out = b"dsig-twist/v1".to_vec();
+        let mut out = if self.shared { b"dsig-twist/v1/shared".to_vec() } else { b"dsig-twist/v1".to_vec() };
         for v in [self.log_k, self.log_t, self.d()].into_iter().chain(self.digits.iter().copied()) {
             out.extend_from_slice(&(v as u64).to_le_bytes());
         }

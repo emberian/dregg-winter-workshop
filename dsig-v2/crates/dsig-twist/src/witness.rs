@@ -46,7 +46,7 @@ impl TwistWitness {
             inc: Vec::with_capacity(t),
         };
         for c in cycles {
-            if c.ra as usize >= k || c.wa as usize >= k {
+            if c.ra as usize >= k || c.wa as usize >= k || (params.shared && c.wa != c.ra) {
                 return Err(TwistError::Address);
             }
             w.ra.push(c.ra);
@@ -84,6 +84,10 @@ impl TwistWitness {
             return Err(TwistError::Shape);
         }
         if self.ra.iter().chain(&self.wa).any(|&a| a as usize >= k) {
+            return Err(TwistError::Address);
+        }
+        // One address per cycle: the written value `wv = rv + inc` is not a column.
+        if params.shared && self.wa != self.ra {
             return Err(TwistError::Address);
         }
         Ok(())

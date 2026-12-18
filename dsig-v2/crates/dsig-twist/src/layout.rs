@@ -3,7 +3,8 @@
 //! Each column occupies an aligned subcube of the table, so a claim on a column is the claim on
 //! the table at the same point extended by the subcube's (Boolean) selector bits. A system with
 //! its own shared bit table does the same placement itself and calls [`crate::prove`] and
-//! [`crate::verify`] directly.
+//! [`crate::verify`] directly. Claims on [`TwistParams::external_columns`] are not opened here:
+//! [`prove_committed`] and [`verify_committed`] hand them back for the caller's own columns.
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState, BinTarget};
 use dsig_binfield::{BinExt, BinTranscript, Destination};
@@ -49,8 +50,10 @@ impl Layout {
         w.check(params)?;
         let mut table = vec![0u64; 1 << (self.bit_vars - 6)];
         let mut set = |bit: usize| table[bit >> 6] |= 1 << (bit & 63);
+        let committed = params.columns();
+        let committed = |column: &ColumnId| committed.contains(column);
         for i in 0..params.d() {
-            for (column, addrs) in [(ColumnId::Ra(i), &w.ra), (ColumnId::Wa(i), &w.wa)] {
+            for (column, addrs) in [(ColumnId::Ra(i), &w.ra), (ColumnId::Wa(i), &w.wa)].into_iter().filter(|c| committed(&c.0)) {
                 let (offset, _) = self.slot(column);
                 for (j, &a) in addrs.iter().enumerate() {
                     let digit = params.digit_of(i, a);
@@ -63,7 +66,7 @@ impl Layout {
             }
         }
         for b in params.wide_bits() {
-            for (column, addrs) in [(ColumnId::RaBit(b), &w.ra), (ColumnId::WaBit(b), &w.wa)] {
+            for (column, addrs) in [(ColumnId::RaBit(b), &w.ra), (ColumnId::WaBit(b), &w.wa)].into_iter().filter(|c| committed(&c.0)) {
                 let (offset, _) = self.slot(column);
                 for (j, &a) in addrs.iter().enumerate() {
                     if (a >> b) & 1 == 1 {
@@ -72,11 +75,16 @@ impl Layout {
                 }
             }
         }
-        for (column, words) in [(ColumnId::Rv, &w.rv), (ColumnId::Wv, &w.wv), (ColumnId::Inc, &w.inc)] {
+        for (column, words) in [(ColumnId::Rv, &w.rv), (ColumnId::Wv, &w.wv), (ColumnId::Inc, &w.inc)].into_iter().filter(|c| committed(&c.0)) {
             let (offset, _) = self.slot(column);
             table[offset >> 6..(offset >> 6) + words.len()].copy_from_slice(words);
         }
         Ok(table)
+    }
+
+    /// The claims on committed columns, and those on columns the table does not hold.
+    pub fn split_external(&self, claims: Vec<ColumnClaim>) -> (Vec<ColumnClaim>, Vec<ColumnClaim>) {
+        claims.into_iter().partition(|c| self.slots.iter().any(|s| s.0 == c.column))
     }
 
     /// The table claim equivalent to a column claim.
@@ -145,20 +153,24 @@ pub fn commit(params: &TwistParams, w: &TwistWitness, target: BinTarget, dest: D
     Ok(CommittedTrace { layout, pcs, state })
 }
 
-/// Prove consistency of a committed trace and open every claim the argument leaves.
+/// Prove consistency of a committed trace and open every claim the argument leaves on a
+/// committed column. Returns the proof and the claims on external columns.
 pub fn prove_committed(
     params: &TwistParams,
     init: &Init,
     w: &TwistWitness,
     committed: &CommittedTrace,
-) -> Result<CommittedProof, CommittedError> {
+) -> Result<(CommittedProof, Vec<ColumnClaim>), CommittedError> {
     let mut t = transcript(committed.commitment());
     let (twist, claims) = prove(params, init, w, &mut t).map_err(CommittedError::Twist)?;
+    let (claims, external) = committed.layout.split_external(claims);
     let opening = committed.open(&claims, &mut t).map_err(CommittedError::Pcs)?;
-    Ok(CommittedProof { twist, opening })
+    Ok((CommittedProof { twist, opening }, external))
 }
 
-/// Verify a committed trace against its commitment and the initial memory.
+/// Verify a committed trace against its commitment and the initial memory. Returns the claims
+/// on external columns ([`TwistParams::external_columns`]; none unless shared): the trace is
+/// consistent only if the caller's own columns satisfy them.
 pub fn verify_committed(
     params: &TwistParams,
     init: &Init,
@@ -166,11 +178,13 @@ pub fn verify_committed(
     proof: &CommittedProof,
     target: BinTarget,
     dest: Destination,
-) -> Result<(), CommittedError> {
+) -> Result<Vec<ColumnClaim>, CommittedError> {
     let layout = Layout::new(params);
     let pcs = pcs_params(&layout, target, dest)?;
     let mut t = transcript(commitment);
     let claims = verify(params, init, &proof.twist, &mut t).map_err(CommittedError::Twist)?;
+    let (claims, external) = layout.split_external(claims);
     let table_claims: Vec<_> = claims.iter().map(|c| layout.table_claim(c)).collect();
-    pcs::verify(&pcs, commitment, &table_claims, &proof.opening, &mut t).map_err(CommittedError::Pcs)
+    pcs::verify(&pcs, commitment, &table_claims, &proof.opening, &mut t).map_err(CommittedError::Pcs)?;
+    Ok(external)
 }
