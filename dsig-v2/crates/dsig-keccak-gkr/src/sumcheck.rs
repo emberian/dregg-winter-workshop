@@ -17,7 +17,7 @@ pub(crate) fn fold_instances_bitsliced(
     assert_eq!(count, 1 << rb.len());
     if count < 64 {
         let eqb = eq_table(rb);
-        let blk = trace.block(start_half / 64, layer_idx);
+        let blk = trace.state(start_half / 64, layer_idx);
         let base_sh = start_half % 64;
         let mut out = vec![BinExt::ZERO; ROWS];
         for j in 0..STATE_BITS {
@@ -49,7 +49,7 @@ pub(crate) fn fold_instances_bitsliced(
         4,
         || vec![BinExt::ZERO; ROWS],
         |mut acc, k| {
-            let blk = trace.block(start_blk + k, layer_idx);
+            let blk = trace.state(start_blk + k, layer_idx);
             let wh = eq_hi[k];
             for j in 0..STATE_BITS {
                 let w = blk[j];

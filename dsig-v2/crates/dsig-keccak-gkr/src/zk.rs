@@ -16,7 +16,6 @@ use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSu
 use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::Field;
 use dsig_field::keccak::State;
-use dsig_field::keccak::bitsliced::chi_inputs;
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
@@ -353,9 +352,9 @@ impl MainOracle {
         let mut w0 = vec![BinExt::ZERO; count * ROWS];
         let mut w1 = vec![BinExt::ZERO; count * ROWS];
         let mut w2 = vec![BinExt::ZERO; count * ROWS];
-        for (blk_idx, layers) in trace.blocks.iter().enumerate() {
+        for blk_idx in 0..trace.blocks.len() {
             let take = (count - blk_idx * 64).min(64);
-            let (b0, b1, b2) = chi_inputs(&layers[layer - 1]);
+            let (b0, b1, b2) = trace.chi_inputs(blk_idx, layer);
             for j in 0..STATE_BITS {
                 let (m0, m1, m2) = (b0[j], b1[j], b2[j]);
                 for lane in 0..take {

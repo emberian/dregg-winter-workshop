@@ -56,7 +56,7 @@
 use dsig_binfield::ext::{dot, mul_add_slice, mul_slice};
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinExt, BinTranscript};
-use dsig_field::keccak::bitsliced::{Block, linear_into, maps};
+use dsig_field::keccak::bitsliced::{Block, maps};
 use dsig_field::par;
 
 use crate::layers::ChiGate;
@@ -234,16 +234,15 @@ fn linear_coefficients(weights: &[BinExt], kappa: BinExt) -> Vec<BinExt> {
 // Bit-level kernels
 // ------------------------------------------------------------------------------------------------
 
-/// The linear map of the round on each block of group `g`.
-fn group_linear(trace: &Trace, layer: usize, shape: Shape, g: usize, out: &mut [Block]) {
+/// The state before `chi` of the round after trace layer `layer` (`u = L(A_layer)`, kept in the
+/// trace), for each block of group `g`.
+fn group_u(trace: &Trace, layer: usize, shape: Shape, g: usize) -> Vec<&Block> {
     let first = shape.first_block(g);
-    for (b, blk) in out.iter_mut().enumerate() {
-        linear_into(&trace.blocks[first + b][layer], blk);
-    }
+    (0..shape.group_blocks()).map(|b| trace.pre_chi(first + b, layer + 1)).collect()
 }
 
 #[inline(always)]
-fn chunk(bs: &[Block], loc: (usize, u32), mask: u64, j: usize) -> u16 {
+fn chunk(bs: &[&Block], loc: (usize, u32), mask: u64, j: usize) -> u16 {
     ((bs[loc.0][j] >> loc.1) & mask) as u16
 }
 
@@ -423,15 +422,13 @@ fn product_sums_gfni(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -
     use crate::products_gfni::{ProductSums, VALUE_BITS, coefficients};
     let kernel = ProductSums::new(&claim.weights);
     let eq_hi = eq_table(&claim.point[shape.skip..]);
-    let nb = shape.group_blocks();
     let sums = par::fold_range(
         shape.groups() / 2,
         1,
-        || (vec![[0u64; STATE_BITS]; 2 * nb], kernel.scratch(), vec![BinExt::ZERO; PACK * VALUE_BITS], vec![BinExt::ZERO; PACK * VALUE_BITS]),
-        |(mut bs, mut scratch, mut vals, mut acc), b| {
-            let (lo, hi) = bs.split_at_mut(nb);
-            group_linear(trace, layer, shape, 2 * b, lo);
-            group_linear(trace, layer, shape, 2 * b + 1, hi);
+        || (kernel.scratch(), vec![BinExt::ZERO; PACK * VALUE_BITS], vec![BinExt::ZERO; PACK * VALUE_BITS]),
+        |(mut scratch, mut vals, mut acc), b| {
+            let mut bs = group_u(trace, layer, shape, 2 * b);
+            bs.extend(group_u(trace, layer, shape, 2 * b + 1));
             kernel.block_sums(&mut scratch, &bs);
             for half in 0..2 {
                 for k in 0..PACK {
@@ -441,16 +438,16 @@ fn product_sums_gfni(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -
                 }
                 mul_add_slice(eq_hi[2 * b + half], &vals, &mut acc);
             }
-            (bs, scratch, vals, acc)
+            (scratch, vals, acc)
         },
-        |(bs, s, v, mut a), (_, _, _, b)| {
+        |(s, v, mut a), (_, _, b)| {
             for (x, y) in a.iter_mut().zip(&b) {
                 *x ^= *y;
             }
-            (bs, s, v, a)
+            (s, v, a)
         },
     )
-    .3;
+    .2;
     let bits: Vec<[BinExt; VALUE_BITS]> = sums.chunks_exact(VALUE_BITS).map(|c| c.try_into().unwrap()).collect();
     coefficients(&bits)
 }
@@ -472,10 +469,10 @@ fn product_sums_buckets(trace: &Trace, layer: usize, shape: Shape, claim: &Claim
     par::fold_range(
         groups * chunks,
         1,
-        || (vec![[0u64; STATE_BITS]; nb], vec![[0u64; PART]; len], vec![[BinExt::ZERO; PRODUCT_BITS]; group]),
-        |(mut bs, mut parts, mut acc), task| {
+        || (Vec::<&Block>::new(), vec![[0u64; PART]; len], vec![[BinExt::ZERO; PRODUCT_BITS]; group]),
+        |(_, mut parts, mut acc), task| {
             let (g, c) = (task / chunks, task % chunks);
-            group_linear(trace, layer, shape, g, &mut bs);
+            let bs = group_u(trace, layer, shape, g);
             // `e(1) e(a) + e(!b) e(c) = e(1) e(a + c) + e(b) e(c)` per pack.
             let product = |a: u16, b: u16, cc: u16| -> u64 {
                 let ac = a ^ cc;
@@ -563,15 +560,14 @@ fn mixed_sums_rows(
     let locs: Vec<(usize, u32)> = (0..group).map(|k| shape.pack_loc(k)).collect();
     let binary: Vec<usize> = (0..group).map(|b| Grid::ternary(b, shape.skip)).collect();
     let steps = crate::mixed::Steps { steps: &grid.steps, mixed: &grid.mixed, binary: &binary };
-    let nb = shape.group_blocks();
     let n_mixed = grid.mixed.len();
     par::fold_range(
         groups * chunks,
         1,
-        || (vec![[0u64; STATE_BITS]; nb], vec![BinExt::ZERO; n_mixed], crate::mixed::Scratch::new(grid.size)),
-        |(mut bs, mut out, mut scratch), task| {
+        || (Vec::<&Block>::new(), vec![BinExt::ZERO; n_mixed], crate::mixed::Scratch::new(grid.size)),
+        |(_, mut out, mut scratch), task| {
             let (g, c) = (task / chunks, task % chunks);
-            group_linear(trace, layer, shape, g, &mut bs);
+            let bs = group_u(trace, layer, shape, g);
             let mut acc: Vec<Poly6> = vec![[0u64; 6]; n_mixed];
             for r in c * rows..(c + 1) * rows {
                 crate::mixed::add_row(&bs, &locs, mask, &wpoly, r / 64, r % 64, &steps, basis, &mut scratch, &mut acc);
@@ -607,13 +603,12 @@ fn mixed_sums_gfni(
     let points = mixed_points();
     let order: [usize; MIXED] =
         core::array::from_fn(|i| grid.mixed.iter().position(|&t| t == points[i]).expect("a mixed point of the grid"));
-    let nb = shape.group_blocks();
     par::fold_range(
         shape.groups(),
         1,
-        || (vec![[0u64; STATE_BITS]; nb], vec![BinExt::ZERO; MIXED], Scratch::new()),
-        |(mut bs, mut out, mut scratch), g| {
-            group_linear(trace, layer, shape, g, &mut bs);
+        || (Vec::<&Block>::new(), vec![BinExt::ZERO; MIXED], Scratch::new()),
+        |(_, mut out, mut scratch), g| {
+            let bs = group_u(trace, layer, shape, g);
             let sums = group_sums(&bs, &weights, &mut scratch);
             eval_group(&sums, basis, eq_hi[g], &order, &mut out);
             (bs, out, scratch)
@@ -637,10 +632,9 @@ fn table(trace: &Trace, layer: usize, shape: Shape, rho: &[BinExt], mu: &[BinExt
         let mut rows = vec![BinExt::ZERO; trace.total_halves * STATE_BITS];
         par::for_each_aligned_chunk_mut(&mut rows, 64 * STATE_BITS, 1, |off, chunk| {
             for (i, group) in chunk.chunks_mut(64 * STATE_BITS).enumerate() {
-                let block = &trace.blocks[off / (64 * STATE_BITS) + i][layer];
-                let u = dsig_field::keccak::bitsliced::linear(block);
+                let u = trace.pre_chi(off / (64 * STATE_BITS) + i, layer + 1);
                 for (b, row) in group.chunks_exact_mut(STATE_BITS).enumerate() {
-                    for (entry, &bits) in row.iter_mut().zip(&u) {
+                    for (entry, &bits) in row.iter_mut().zip(u.iter()) {
                         *entry = BinExt::from_bit((bits >> b) & 1 != 0);
                     }
                 }
@@ -673,18 +667,17 @@ fn table(trace: &Trace, layer: usize, shape: Shape, rho: &[BinExt], mu: &[BinExt
         })
         .collect();
     let locs: Vec<(usize, u32)> = (0..group).map(|k| shape.pack_loc(k)).collect();
-    let nb = shape.group_blocks();
     let len = position_chunk(groups);
     let mut out = vec![BinExt::ZERO; groups * STATE_BITS];
     dsig_field::traffic::stream(trace.blocks.len() * core::mem::size_of::<Block>(), core::mem::size_of_val(out.as_slice()));
     par::for_each_aligned_chunk_mut(&mut out, len, 1, |off, slice| {
-        let mut bs = vec![[0u64; STATE_BITS]; nb];
+        let mut bs: Vec<&Block> = Vec::new();
         let mut cur = usize::MAX;
         for (u, unit) in slice.chunks_exact_mut(len).enumerate() {
             let start = off + u * len;
             let (g, j0) = (start / STATE_BITS, start % STATE_BITS);
             if g != cur {
-                group_linear(trace, layer, shape, g, &mut bs);
+                bs = group_u(trace, layer, shape, g);
                 cur = g;
             }
             for (p, slot) in unit.iter_mut().enumerate() {
@@ -705,14 +698,11 @@ fn table(trace: &Trace, layer: usize, shape: Shape, rho: &[BinExt], mu: &[BinExt
 #[cfg(target_arch = "x86_64")]
 fn table_gfni(trace: &Trace, layer: usize, shape: Shape, eq_k: &[BinExt], mu: &[BinExt]) -> Vec<BinExt> {
     let maps = crate::table_gfni::TableMaps::new(eq_k, mu);
-    let nb = shape.group_blocks();
     let mut out = vec![BinExt::ZERO; shape.groups() * STATE_BITS];
     dsig_field::traffic::stream(trace.blocks.len() * core::mem::size_of::<Block>(), core::mem::size_of_val(out.as_slice()));
     par::for_each_aligned_chunk_mut(&mut out, STATE_BITS, 1, |off, rows| {
-        let mut bs = vec![[0u64; STATE_BITS]; nb];
         for (i, row) in rows.chunks_exact_mut(STATE_BITS).enumerate() {
-            group_linear(trace, layer, shape, off / STATE_BITS + i, &mut bs);
-            maps.row(&bs, row);
+            maps.row(&group_u(trace, layer, shape, off / STATE_BITS + i), row);
         }
     });
     out
@@ -1194,7 +1184,7 @@ mod tests {
 
     /// The pack's bits of `u = L(A)` at position `j`, straight from the trace.
     fn u_bit(trace: &Trace, layer: usize, half: usize, j: usize) -> bool {
-        let b = dsig_field::keccak::bitsliced::linear(&trace.blocks[half / 64][layer]);
+        let b = trace.pre_chi(half / 64, layer + 1);
         b[j] >> (half % 64) & 1 == 1
     }
 
@@ -1346,7 +1336,7 @@ mod tests {
             let variant = if mixed { Variant::Keccak24Checkpointed } else { Variant::Keccak24 };
             let (trace, _, _) = Trace::build(variant, &inputs);
             let shape = Shape::new(count.trailing_zeros() as usize, mixed);
-            for layer in [0, 6, 12] {
+            for layer in [0, 6, 11] {
                 let rho: Vec<BinExt> = (0..shape.skip).map(|_| rand_ext(&mut rng)).collect();
                 let mut mu: Vec<BinExt> = (0..shape.pack()).map(|_| rand_ext(&mut rng)).collect();
                 mu[1] = BinExt::ZERO;
@@ -1361,9 +1351,8 @@ mod tests {
                         }
                     }
                     let mut out = vec![BinExt::ZERO; shape.groups() * STATE_BITS];
-                    let mut bs = vec![[0u64; STATE_BITS]; shape.group_blocks()];
                     for g in 0..shape.groups() {
-                        group_linear(&trace, layer, shape, g, &mut bs);
+                        let bs = group_u(&trace, layer, shape, g);
                         for j in 0..STATE_BITS {
                             let mut v = BinExt::ZERO;
                             for k in 0..shape.group() {

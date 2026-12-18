@@ -489,7 +489,7 @@ impl Scratch {
 
 /// The group's sums at the mixed points (in [`mixed_points`] order), each as a polynomial in the
 /// power basis of `s` of degree below 366: `bs` are the group's four blocks of `u = L(A)`.
-pub(crate) fn group_sums(bs: &[Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
+pub(crate) fn group_sums(bs: &[&Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
     assert_eq!(bs.len(), GROUP * PACK / 64, "a group is four blocks");
     // SAFETY: `Weights::new` found a tier, so `tier` is that tier's.
     unsafe {
@@ -501,19 +501,19 @@ pub(crate) fn group_sums(bs: &[Block], weights: &Weights, scratch: &mut Scratch)
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,avx2")]
-unsafe fn group_sums_512(bs: &[Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
+unsafe fn group_sums_512(bs: &[&Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
     unsafe { group_sums_with::<Avx512, 6>(bs, weights, scratch) }
 }
 
 #[target_feature(enable = "avx2,gfni")]
-unsafe fn group_sums_256(bs: &[Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
+unsafe fn group_sums_256(bs: &[&Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
     unsafe { group_sums_with::<Avx2, 2>(bs, weights, scratch) }
 }
 
 /// The kernel at width `W`, extending `F` values at a time (6: a half's three products at once; 2:
 /// one product at a time, for sixteen registers).
 #[inline(always)]
-unsafe fn group_sums_with<W: Width, const F: usize>(bs: &[Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
+unsafe fn group_sums_with<W: Width, const F: usize>(bs: &[&Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
     unsafe {
         let r = W::R;
         // `acc` register `(h, m, slot)` at quadword `((h r + m) SLOTS + slot) LANES`; the value

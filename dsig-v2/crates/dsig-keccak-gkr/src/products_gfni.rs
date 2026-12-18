@@ -277,7 +277,7 @@ impl ProductSums {
     /// The weighted value-bit sums of a block (`bs`: its eight blocks of 64 instances of `u = L(A)`):
     /// `sum over j of weights[j] * bit t of the value of product(q, j) at point i`, for pack `q` of
     /// the block, as `(q, 8 i + t, sum)` in [`Scratch::sum`].
-    pub(crate) fn block_sums(&self, s: &mut Scratch, bs: &[Block]) {
+    pub(crate) fn block_sums(&self, s: &mut Scratch, bs: &[&Block]) {
         assert_eq!(bs.len(), PACKS * PACK / 64, "a block is eight words a position");
         // SAFETY: `available` found the tier's features on this CPU.
         unsafe {
@@ -289,7 +289,7 @@ impl ProductSums {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,gfni,avx2")]
-    unsafe fn block_sums_512(&self, s: &mut Scratch, bs: &[Block]) {
+    unsafe fn block_sums_512(&self, s: &mut Scratch, bs: &[&Block]) {
         unsafe {
             let n_active = self.matrices.len();
             self.stage(bs, &mut s.staged, n_active);
@@ -299,7 +299,7 @@ impl ProductSums {
     }
 
     #[target_feature(enable = "avx2,gfni")]
-    unsafe fn block_sums_256(&self, s: &mut Scratch, bs: &[Block]) {
+    unsafe fn block_sums_256(&self, s: &mut Scratch, bs: &[&Block]) {
         unsafe {
             let n_active = self.matrices.len();
             self.stage(bs, &mut s.staged, n_active);
@@ -310,7 +310,7 @@ impl ProductSums {
 
     /// Phase 1: every active lane byte's column bytes into `staged[staged_index(r, a, n_active)]`.
     #[inline(always)]
-    unsafe fn stage(&self, bs: &[Block], staged: &mut [V], n_active: usize) {
+    unsafe fn stage(&self, bs: &[&Block], staged: &mut [V], n_active: usize) {
         unsafe {
             assert!(staged.len() >= STAGED * n_active);
             let zero = _mm256_setzero_si256();

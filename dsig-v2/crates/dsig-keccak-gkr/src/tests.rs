@@ -14,6 +14,11 @@ fn states(count: usize, seed: u64) -> Vec<crate::State> {
     (0..count).map(|_| [(); 25].map(|_| rng.next_u64())).collect()
 }
 
+/// Round `l`'s constant for the variants without segments.
+fn rc_of(variant: Variant, l: usize) -> u64 {
+    if variant == Variant::Keccak24 { dsig_field::keccak::RC[l - 1] } else { round_constant(l - 1, true) }
+}
+
 fn accepted(variant: Variant, count: usize, inputs: &[crate::State], trace: &Trace) -> bool {
     let proof = prove_trace(variant, b"test-boundary", trace, &mut BinTranscript::new(b"lie"));
     let Ok(claims) = verify(variant, count, b"test-boundary", &proof, &mut BinTranscript::new(b"lie")) else {
@@ -22,7 +27,7 @@ fn accepted(variant: Variant, count: usize, inputs: &[crate::State], trace: &Tra
     let mut all_out = Vec::with_capacity(trace.total_halves);
     for (blk_idx, layers) in trace.blocks.iter().enumerate() {
         let take = (trace.total_halves - blk_idx * 64).min(64);
-        all_out.extend(bitsliced::unpack(&layers[trace.rounds], take));
+        all_out.extend(bitsliced::unpack(&layers[trace.rounds + 1], take));
     }
     let (mid, out) = if variant.mixed() { (&all_out[..count], &all_out[count..]) } else { (&all_out[..0], &all_out[..]) };
     let words = |b: Boundary| -> Vec<u64> {
@@ -54,6 +59,7 @@ fn lying_about_one_layer_bit_is_caught() {
                 total_halves: honest.total_halves,
                 blocks: honest.blocks.clone(),
                 on_device: false,
+                rcs: honest.rcs.clone(),
             };
             bad.flip_bit(half, layer, j);
             assert!(!accepted(variant, count, &inputs, &bad), "{variant:?} layer {layer} isolated lie");
@@ -65,14 +71,10 @@ fn lying_about_one_layer_bit_is_caught() {
             if !variant.mixed() && layer < honest.rounds {
                 let blk_idx = half / 64;
                 let mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
-                for l in layer + 1..=honest.rounds {
-                    let rc = if variant == Variant::Keccak24 {
-                        dsig_field::keccak::RC[l - 1]
-                    } else {
-                        round_constant(l - 1, true)
-                    };
-                    bad.blocks[blk_idx][l] = bitsliced::round(&bad.blocks[blk_idx][l - 1], rc, mask);
-                }
+                let mut a = *honest.state(blk_idx, layer);
+                a[j] ^= 1u64 << (half % 64);
+                bad = Trace { blocks: honest.blocks.clone(), rcs: honest.rcs.clone(), ..bad };
+                bad.rerun_from(blk_idx, layer, a, |l| rc_of(variant, l), mask);
                 let proof = prove_trace(variant, b"prop-boundary", &bad, &mut BinTranscript::new(b"prop"));
                 assert_eq!(
                     verify(variant, count, b"prop-boundary", &proof, &mut BinTranscript::new(b"prop")),
@@ -88,17 +90,12 @@ fn lying_about_one_layer_bit_is_caught() {
                 total_halves: honest.total_halves,
                 blocks: honest.blocks.clone(),
                 on_device: false,
+                rcs: honest.rcs.clone(),
             };
-            forged.flip_bit(0, 0, 7);
             let mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
-            for l in 1..=honest.rounds {
-                let rc = if variant == Variant::Keccak24 {
-                    dsig_field::keccak::RC[l - 1]
-                } else {
-                    round_constant(l - 1, true)
-                };
-                forged.blocks[0][l] = bitsliced::round(&forged.blocks[0][l - 1], rc, mask);
-            }
+            let mut a = *honest.state(0, 0);
+            a[7] ^= 1;
+            forged.rerun_from(0, 0, a, |l| rc_of(variant, l), mask);
             let (_, honest_outs, _) = Trace::build(variant, &inputs);
             let proof = prove_trace(variant, b"forged-in", &forged, &mut BinTranscript::new(b"forged"));
             let claims = verify(variant, count, b"forged-in", &proof, &mut BinTranscript::new(b"forged")).unwrap();
