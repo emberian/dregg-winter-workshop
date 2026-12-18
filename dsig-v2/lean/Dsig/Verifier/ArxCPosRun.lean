@@ -179,4 +179,97 @@ theorem sideTabs_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t : Tok env) (bw g e
 
 end sides
 
+/-! ## The positions phase of a statement -/
+
+section cfg
+
+open Dsig.Compiler.ArxSkipSound (Rows FinOut)
+open Dsig.Spine.IntMulSound (Strat)
+
+/-- **The positions phase's configuration of the statement `w`**, the committed tables `A`
+(sub-slot A of part `m`: bit `i` is `A m i`) and `B` (sub-slot B's): the decoded program, the
+receiver's slot positions, the zerocheck's row variables and the parts', `kv - 1`, `hv`, `sa`,
+`sb` and whether the slot is split, all as the compiled receiver reads them from the words. -/
+def cfgOf (w : UInt64 → UInt64) (A B : Nat → Nat → Bool) : ArxCPos.Cfg where
+  w := wdOf w
+  p := decode w
+  pos := posN w
+  V := nV w
+  vs := vsOf w
+  kv1 := (ArxC.kvOf (Wd w) - 1).toNat
+  hv := (ArxC.hvOf (Wd w)).toNat
+  sa := (ArxC.saOf (Wd w)).toNat
+  sbv := (ArxC.sbOf (Wd w)).toNat
+  sp := ArxC.split (Wd w)
+  A := A
+  B := B
+
+/-- What the compiled constant `ArxC.cstSum` is to compute: `f(0)` of the decoded program at the
+bit weights `base` of the side tables at `cw` and the constraint point at `sk`. Proved by
+`cstSum_eq` (the constant words' bits are the zero-slot registers, `c0_bit`); the positions
+phase's soundness needs it because the target adds the constant. -/
+def CstOk (w : UInt64 → UInt64) : Prop :=
+  ∀ (env : Env E), env.w = w → ∀ (t : Tok env) (cw sk kv1 : UInt64) (base : Nat → Nat → E) (γ : E),
+    t.s.length < 2 ^ 40 → cw.toNat + 8 * wdOf w ≤ t.s.length →
+    (∀ i jj b, i < 4 → jj < 2 → b < wdOf w →
+      t.s.getD (cw.toNat + (2 * i + jj) * wdOf w + b) zero = mul (sideC γ i) (base jj b)) →
+    sk.toNat + kv1.toNat ≤ t.s.length →
+    (ArxC.cstSum (H := Model env) t cw sk kv1 : E) =
+      fOf (decode w) (posN w) base γ (vec t.s sk.toNat kv1.toNat) (fun _ => false)
+
+/-- The outer phase's challenge count `N₁ = (V - d) + 2 + V`. -/
+def nOuter (w : UInt64 → UInt64) : Nat := (nV w - min 8 (nV w)) + 1 + 1 + nV w
+
+/-- **The prover's messages as the strategy `ArxCPos.fullRed` takes**: the outer phase's
+(`stratOf`, tags `1 .. 3`), the positions rounds in coefficient form from the target (tag `4`,
+`coeffStrategy` of the values sent at the nodes, after `N₁` challenges and `γ`), and the values
+(tag `5`, `per · M` of them, the message after the positions rounds). -/
+noncomputable def stratFull (env : Env E) (A B : Nat → Nat → Bool) : Strat E := fun p k =>
+  if k ≤ 3 then stratOf env (nV env.w) (nM env.w) p k
+  else if k = 4 then
+    (coeffStrategy env.node (roundQ env 2 (1 + nV env.w + nM env.w) (p.take (nOuter env.w + 1))) (fun _ => 2)
+      (ArxCPos.tgtC (cfgOf env.w A B)
+        (outOf env (nV env.w) (nM env.w) (ArxCPos.tabC (cfgOf env.w A B)) (p.take (nOuter env.w)))
+        (p.getD (nOuter env.w) zero)) (p.drop (nOuter env.w + 1))).coeffs
+  else (List.range (ArxCPos.per (cfgOf env.w A B) * nM env.w)).map fun i =>
+    (env.P p (1 + nV env.w + nM env.w + ((cfgOf env.w A B).sa + (cfgOf env.w A B).hv))).getD i zero
+
+/-- **The claims the compiled receiver returns are true**: on its result list, whose last
+entries are the row point `s` (`V`), the positions point `ρ` (`sa + hv`) and the values
+(`per · M`), each part's sub-slot A value is the committed table `A m` at `ρ` and the part's
+instance coordinates `s[kv - 1 .. v_m]`, its sub-slot B value (split slot) `B m` at
+`ρ[..sb + hv]` and the same coordinates. -/
+noncomputable def retOk (w : UInt64 → UInt64) (A B : Nat → Nat → Bool) (L : List E) : Bool :=
+  let c := cfgOf w A B
+  let nv := ArxCPos.per c * nM w
+  let P := c.sa + c.hv
+  let vals := vec L (L.length - nv) nv
+  let ρ := vec L (L.length - nv - P) P
+  let s := vec L (L.length - nv - P - nV w) (nV w)
+  (List.range (nM w)).all fun m =>
+    @decide (vals.getD (ArxCPos.per c * m) zero = mle (fun i => bitVal (A m i)) (ρ ++ ArxCPos.instPt c s m))
+        (Classical.propDecidable _) &&
+      (!c.sp || @decide (vals.getD (ArxCPos.per c * m + 1) zero =
+        mle (fun i => bitVal (B m i)) (ρ.take (c.sbv + c.hv) ++ ArxCPos.instPt c s m)) (Classical.propDecidable _))
+
+/-- `w 2^hv = 64` for an accepted statement. -/
+theorem cfg_hw (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B : Nat → Nat → Bool) :
+    (cfgOf w A B).w * 2 ^ (cfgOf w A B).hv = 64 := by
+  have hHv : ArxC.hvOf (Wd w) = if ArxC.wOf (Wd w) == 32 then 1 else 0 := rfl
+  show wdOf w * 2 ^ (ArxC.hvOf (Wd w)).toNat = 64
+  rcases (wfacts w hok).2.2.2.2.1 with h1 | h1 <;> simp [wdOf, hHv, h1]
+
+/-- Every part has at most `V` row variables. -/
+theorem cfg_hvV (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B : Nat → Nat → Bool) :
+    ∀ m, m < (cfgOf w A B).vs.length → Dsig.Compiler.ArxSkipSound.rv (cfgOf w A B).vs m ≤ (cfgOf w A B).V := by
+  intro m hm
+  show Dsig.Compiler.ArxSkipSound.rv (vsOf w) m ≤ nV w
+  have hm' : m < nM w := by simpa [cfgOf, vsOf_length] using hm
+  rw [rv_vsOf w m hm']
+  exact (words_facts w hok).2.2.2.1 m hm'
+
+end cfg
+
+#assert_std_axioms quadRounds_eq sideTabs_eq cfg_hw cfg_hvV
+
 end Dsig.Verifier.ArxCPosRun
