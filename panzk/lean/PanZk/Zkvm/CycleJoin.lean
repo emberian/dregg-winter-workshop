@@ -681,8 +681,8 @@ example {A : Type} (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k
     Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (t.j2.J perm) (leafDigest perm)
       (stepDigest perm) (joinDigest perm) k play (treeExp perm e k play (fun _ => True) b sk t R) :=
   { res with
-    base := lift hd.base_shared (lift hd.base_join
-      (CycleStep.base_field perm _ k play b sk R _ (fun _ _ => trivial) hs hwidth hd.base_step))
+    base := base_of_neutral (lift hd.base_shared (lift hd.base_join
+      (CycleStep.base_field perm _ k play b sk R _ (fun _ _ => trivial) hs hwidth hd.base_step)))
     step := fun _ => lift hd.step_shared (lift hd.step_join
       (CycleStep.step_field perm _ k play sk R hsel hmul hk1 hs0 hlen hports hgs hRs))
     join := fun _ => lift hd.join_shared (join_field perm _ k play t.j2 R hsel h2 jmul js0 jlen jports hk2 hgj hRj)
