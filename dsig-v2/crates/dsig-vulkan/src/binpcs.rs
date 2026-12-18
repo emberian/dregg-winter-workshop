@@ -1632,12 +1632,13 @@ fn contract_dispatch<'b>(lut: &'b Buffer, lanes: &'b Buffer, e: &'b Buffer, out:
 }
 
 /// Claims' block weights in VRAM for the BANKS kernel (`binpcs_first_stage` mode 0): claim `c`'s
-/// `hi_c(h) = eq[c][h mod lo_len] scales[c][h / lo_len]`, one split for all claims. An eq or
-/// monomial table factors over any split of its bits, `hi(r + b L) = hi(r) hi(b L) / hi(0)`, so
-/// when every `hi(0)` is one the blocks are as long as gives at most [`BANKS_BLOCK_GROUPS`] of them
-/// (one block, one scaling, a workgroup); otherwise they are the tables' own low blocks.
+/// `hi_c(h) = eq[c][h mod lo_len] scales[c][h / lo_len]`, the tables' own split (their low tables,
+/// one length for all claims: a claim's subset table, 160 B a row, stays in the L2 cache across
+/// its blocks; blocks eight times longer made the slot's lanes pass 40 -> 58 ms). BANKS reads
+/// `subsets`, each four rows' sums over the subsets of their eq entries; FOLDED_W reads `eq`.
 struct BanksWeights {
     eq: Buffer,
+    subsets: Buffer,
     scales: Buffer,
     lo_len: usize,
     n_blocks: usize,
@@ -1652,22 +1653,36 @@ impl BanksWeights {
         if his.iter().any(|hi| hi.total_len() != h_len || hi.lo_len() != lo0) {
             return Err(Error::Shape(format!("block weights of one split over {h_len} blocks")));
         }
-        let resplit = his.iter().all(|hi| hi.eval_at(0) == BinExt::ONE);
-        let lo_len = if resplit { (h_len / BANKS_BLOCK_GROUPS).clamp(lo0, h_len) } else { lo0 };
+        let lo_len = lo0;
         let n_blocks = h_len / lo_len;
-        let eq: Vec<BinExt> = dsig_field::par::map_range(his.len() * lo_len, 1 << 10, |i| {
-            let (hi, r) = (his[i / lo_len], i % lo_len);
-            if resplit { hi.eval_at(r) } else { hi.lo_table()[r] }
-        });
-        let scales: Vec<BinExt> = dsig_field::par::map_range(his.len() * n_blocks, 1 << 8, |i| {
-            let (hi, b) = (his[i / n_blocks], i % n_blocks);
-            if resplit { hi.eval_at(b * lo_len) } else { hi.block_scale(b) }
-        });
+        let eq: Vec<BinExt> = his.iter().flat_map(|hi| hi.lo_table().iter().copied()).collect();
+        let scales: Vec<BinExt> = dsig_field::par::map_range(his.len() * n_blocks, 1 << 8, |i| his[i / n_blocks].block_scale(i % n_blocks));
+        // subsets[c][(g 16 + x) 5 + l]: limb l of the sum of eq[c][4 g + i] over the bits i of x
+        // (lo_len a power of two; the u64 as two u32).
+        let groups = lo_len.div_ceil(4);
+        let subset_words: Vec<u32> = dsig_field::par::map_range(his.len() * groups, 1 << 8, |cg| {
+            let (c, g) = (cg / groups, cg % groups);
+            let row = |i: usize| if 4 * g + i < lo_len { eq[c * lo_len + 4 * g + i] } else { BinExt::ZERO };
+            let mut sums = [BinExt::ZERO; 16];
+            for x in 1..16usize {
+                sums[x] = sums[x & (x - 1)] ^ row(x.trailing_zeros() as usize);
+            }
+            pack_exts_u32(&sums)
+        })
+        .concat();
         let (eq_words, sc_words) = (pack_exts_u32(&eq), pack_exts_u32(&scales));
         let (eq_buf, sc_buf) = (dev.buffer((eq_words.len() * 4) as u64)?, dev.buffer((sc_words.len() * 4) as u64)?);
-        dev.run_with(&[Step::Upload(&eq_buf, u32s_as_bytes(&eq_words)), Step::Upload(&sc_buf, u32s_as_bytes(&sc_words))], |_| ())?;
+        let sub_buf = dev.buffer((subset_words.len() * 4) as u64)?;
+        dev.run_with(
+            &[
+                Step::Upload(&eq_buf, u32s_as_bytes(&eq_words)),
+                Step::Upload(&sub_buf, u32s_as_bytes(&subset_words)),
+                Step::Upload(&sc_buf, u32s_as_bytes(&sc_words)),
+            ],
+            |_| (),
+        )?;
         let of = his.iter().map(|hi| (*hi as *const StreamingEq as usize, hi.total_len())).collect();
-        Ok(Self { eq: eq_buf, scales: sc_buf, lo_len, n_blocks, claims: his.len(), of })
+        Ok(Self { eq: eq_buf, subsets: sub_buf, scales: sc_buf, lo_len, n_blocks, claims: his.len(), of })
     }
 
     fn is_of(&self, his: &[&StreamingEq]) -> bool {
@@ -1688,7 +1703,7 @@ impl BanksWeights {
             let n = chunk.min(self.claims - c0);
             steps.push(Step::Dispatch8(
                 Kernel::BinPcsFirstStage,
-                vec![words, &self.eq, &self.scales, out],
+                vec![words, &self.subsets, &self.scales, out],
                 [
                     MODE_FS_BANKS,
                     to_u32(self.n_blocks, "n_blocks")?,
