@@ -860,6 +860,167 @@ theorem passRows_idx (lvl B : Nat) : ∀ (L : List (Nat × Bytes)) (S : List Byt
         · simp [one]; omega
         · exact passRows_idx lvl B ((j, e) :: rest) ss l' _ h' (fun y hy => hb y (List.mem_cons_of_mem _ hy)) x hx
 
+/-! ## The 17 levels -/
+
+/-- Between levels: the level word `ℓ`, its rows `L` at `0x500`, `stopPtr` after them, the sibling
+pointer, and the whole climb's result `top` read off what is left. -/
+structure LState (E ℓ : Nat) (G : Nat → UInt8) (L : List (Nat × Bytes)) (cp : Nat) : Prop where
+  lvl : val G 1184 = ℓ
+  rows : RowsAt G 1280 L
+  stop : val G 1024 = 1280 + 64 * L.length
+  lmax : L.length ≤ 58
+  cdp : val G 1120 = cp
+  cp_le : cp ≤ E
+  cp_mod : (E - cp) % 32 = 0
+  cde : val G 1152 = E
+  e_lt : E < 2 ^ 32
+  tree : val G 128 = 0
+  idx : ∀ x ∈ L, x.1 < 2 ^ 17
+
+def ClimbInv (cd : Bytes) (w : World) (E : Nat) (top : Option (List (Nat × Bytes) × List Bytes))
+    (s : Frame.State) : Prop :=
+  ∃ G L cp ℓ, Line w G [] s ∧ 1 ≤ ℓ ∧ ℓ ≤ 18 ∧ LState E ℓ G L cp ∧
+    top = levels (18 - ℓ) ℓ L (sibsAt cd cp E)
+
+section Climb
+variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
+  {R : Except Fault Frame.Exit → Prop} {w : World}
+
+theorem level_body (hR : NoFinOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds)
+    (hfn : fns[10]? = some Zku1.fKNode) (hrank : 10 < rank) {E : Nat}
+    {top : Option (List (Nat × Bytes) × List Bytes)} :
+    EvmHoare fns ctx rank hidden (fun s => ClimbInv ctx.calldata w E top s ∧
+        ∃ G, Line w G [] s ∧ val G 1184 ≤ 17)
+      (ClimbInv ctx.calldata w E top) R
+      (EvmDsl.seqList [
+        put Zku1.kLVL (ld 0x4a0),
+        put 0x420 (EvmDsl.pushNat 0x500), put 0x440 (EvmDsl.pushNat 0x500),
+        EvmDsl.whileDo (EvmDsl.eLt (ld 0x420) (ld 0x400)) parentS,
+        put 0x400 (ld 0x440), adv 0x4a0 1]) := by
+  have hH := hR.haltOk
+  intro s ⟨⟨G, L, cp, ℓ, hs, h1, h18, P, htop⟩, G', hs', hle⟩
+  have hGG : G' = G := hs'.2.1.symm.trans hs.2.1
+  rw [hGG, P.lvl] at hle
+  let G3 := ViewCall.upd (ViewCall.upd (ViewCall.upd G 160 (word ℓ)) 1056 (word 1280)) 1088 (word 1280)
+  have k1 : krun cv cds ctx.calldata (put Zku1.kLVL (ld 0x4a0)) (G, []) =
+      some (ViewCall.upd G 160 (word (val G 1184)), []) := rfl
+  rw [P.lvl] at k1
+  have k2 : krun cv cds ctx.calldata (put 0x420 (EvmDsl.pushNat 0x500)) (ViewCall.upd G 160 (word ℓ), []) =
+      some (ViewCall.upd (ViewCall.upd G 160 (word ℓ)) 1056 (word 1280), []) := rfl
+  have k3 : krun cv cds ctx.calldata (put 0x440 (EvmDsl.pushNat 0x500))
+      (ViewCall.upd (ViewCall.upd G 160 (word ℓ)) 1056 (word 1280), []) = some (G3, []) := rfl
+  have g3v : ∀ b, b + 32 ≤ 160 ∨ (192 ≤ b ∧ b + 32 ≤ 1056) ∨ 1120 ≤ b → val G3 b = val G b := by
+    intro b hb; rw [vap (by omega), vap (by omega), vap (by omega)]
+  have PS : PState ℓ L.length E G3 [] L 0 cp :=
+    { rp := by rw [vap (by omega), val_upd_same _ _ (by decide)]
+      wp := by rw [val_upd_same _ _ (by decide)]; rfl
+      out_le := Nat.zero_le _
+      count := by simp
+      stop := by rw [g3v _ (by omega), P.stop]
+      nmax := P.lmax
+      outRows := fun k hk => by simp at hk
+      remRows := by
+        simp only [Nat.mul_zero, Nat.add_zero]
+        exact ((P.rows.upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)).upd _
+          (by rw [word_length]; omega)
+      cdp := by rw [g3v _ (by omega), P.cdp]
+      cp_le := P.cp_le
+      cp_mod := P.cp_mod
+      cde := by rw [g3v _ (by omega), P.cde]
+      e_lt := P.e_lt
+      tree := by rw [g3v _ (by omega), P.tree]
+      lvlw := by rw [vap (by omega), vap (by omega), val_upd_same _ _ (by omega)]
+      lvl_lt := by omega
+      idx := P.idx }
+  have H : EvmHoare fns ctx rank hidden (Line w G []) (ClimbInv ctx.calldata w E top) R
+      (EvmDsl.seqList [
+        put Zku1.kLVL (ld 0x4a0),
+        put 0x420 (EvmDsl.pushNat 0x500), put 0x440 (EvmDsl.pushNat 0x500),
+        EvmDsl.whileDo (EvmDsl.eLt (ld 0x420) (ld 0x400)) parentS,
+        put 0x400 (ld 0x440), adv 0x4a0 1]) := by
+    refine hoare_seq (krun_line hH hc k1) (hoare_seq (krun_line hH hc k2) (hoare_seq (krun_line hH hc k3)
+      (hoare_seq (Tactics.hoare_weaken (fun t ht => ⟨G3, [], L, 0, cp, ht, PS, by simp,
+        by rw [g3v _ (by omega), P.lvl]⟩) (fun _ h => h) (fun _ h => h)
+        (pass_line (spec := passRows ℓ L (sibsAt ctx.calldata cp E)) hR hc hfn hrank)) ?_)))
+    intro t ⟨G', Out, r, cp', ht, P', hsp, hl⟩
+    have k4 : krun cv cds ctx.calldata (.seq (put 0x400 (ld 0x440)) (adv 0x4a0 1)) (G', []) =
+        some (ViewCall.upd (ViewCall.upd G' 1024 (word (val G' 1088))) 1184
+          (word ((val (ViewCall.upd G' 1024 (word (val G' 1088))) 1184 + 1) % 2 ^ 256)), []) := rfl
+    rw [P'.wp, vap (show 1184 + 32 ≤ 1024 ∨ 1024 + 32 ≤ 1184 by omega), hl,
+      Nat.mod_eq_of_lt (show ℓ + 1 < 2 ^ 256 by omega)] at k4
+    refine Tactics.hoare_weaken (fun _ h => h) (fun u hu => ?_) (fun _ h => h) (krun_line hH hc k4) t ht
+    have hcount := P'.count
+    have hol := P'.out_le
+    simp only [List.length_nil, Nat.add_zero] at hcount
+    have hlm := P.lmax
+    have hcpE := P'.cp_le
+    have heE := P'.e_lt
+    refine ⟨_, Out, cp', ℓ + 1, hu, by omega, by omega, ?_, ?_⟩
+    · exact { lvl := val_upd_same _ _ (by omega)
+              rows := (P'.outRows.upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)
+              stop := by rw [vap (by omega), val_upd_same _ _ (by omega)]
+              lmax := by have := P.lmax; omega
+              cdp := by rw [vap (by omega), vap (by omega), P'.cdp]
+              cp_le := P'.cp_le
+              cp_mod := P'.cp_mod
+              cde := by rw [vap (by omega), vap (by omega), P'.cde]
+              e_lt := P'.e_lt
+              tree := by rw [vap (by omega), vap (by omega), P'.tree]
+              idx := passRows_idx ℓ _ L _ Out _ hsp P.idx }
+    · rw [htop, show 18 - ℓ = (18 - (ℓ + 1)) + 1 by omega, levels, hsp]
+  exact H s hs
+
+/-- **The 17 levels**: from rows `L` and the sibling pointer, the climb either stops without a
+normal return or leaves the rows and siblings `levels 17 1` returns. -/
+theorem climb_line (hR : NoFinOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds)
+    (hfn : fns[10]? = some Zku1.fKNode) (hrank : 10 < rank) {E : Nat}
+    {top : Option (List (Nat × Bytes) × List Bytes)} :
+    EvmHoare fns ctx rank hidden
+      (fun s => ∃ G L cp, Line w G [] s ∧ LState E (val G 1184) G L cp ∧
+        top = levels 17 1 L (sibsAt ctx.calldata cp E))
+      (fun s => ∃ G L cp, Line w G [] s ∧ LState E 18 G L cp ∧ top = some (L, sibsAt ctx.calldata cp E))
+      R climbS := by
+  have hH := hR.haltOk
+  intro s ⟨G, L, cp, hs, P, htop⟩
+  have k0 : krun cv cds ctx.calldata (put 0x4a0 (EvmDsl.pushNat 1)) (G, []) =
+      some (ViewCall.upd G 1184 (word 1), []) := rfl
+  have P1 : LState E 1 (ViewCall.upd G 1184 (word 1)) L cp :=
+    { lvl := val_upd_same _ _ (by decide)
+      rows := P.rows.upd _ (by rw [word_length]; omega)
+      stop := by rw [vap (by omega), P.stop]
+      lmax := P.lmax
+      cdp := by rw [vap (by omega), P.cdp]
+      cp_le := P.cp_le
+      cp_mod := P.cp_mod
+      cde := by rw [vap (by omega), P.cde]
+      e_lt := P.e_lt
+      tree := by rw [vap (by omega), P.tree]
+      idx := P.idx }
+  refine (hoare_seq (krun_line hH hc k0) (Tactics.hoare_weaken
+    (fun t ht => (⟨_, L, cp, 1, ht, le_refl _, by omega, P1, htop⟩ : ClimbInv ctx.calldata w E top t))
+    (fun _ h => h) (fun _ h => h) ?_)) s hs
+  refine hoare_while hH hR.err
+    (fun s t ⟨G, L, cp, ℓ, hs, h1, h2, P, ht⟩ k e => ⟨G, L, cp, ℓ, line_stable _ _ _ s t hs k e, h1, h2, P, ht⟩)
+    ?_ (level_body hR hc hfn hrank)
+  intro s ⟨G, L, cp, ℓ, hs, h1, h18, P, htop⟩
+  have kc : krun cv cds ctx.calldata (EvmDsl.eLe (ld 0x4a0) (EvmDsl.pushNat 17)) (G, []) =
+      some (G, [if (if 17 < val G 1184 then 1 else 0) = 0 then 1 else 0]) := rfl
+  refine Tactics.hoare_weaken (fun _ h => h) (fun t ht => ?_) (fun _ h => h)
+    (krun_sound (fns := fns) (rank := rank) (hidden := hidden) (w := w) hH hc _ kc) s hs
+  refine branch_line (fun hne u hu => ⟨⟨G, L, cp, ℓ, hu, h1, h18, P, htop⟩, G, hu, by
+      rw [P.lvl] at hne ⊢
+      exact Nat.le_of_not_lt fun hgt => hne (by simp [hgt])⟩)
+    (fun h0 u hu => by
+      rw [P.lvl] at h0
+      have : ℓ = 18 := by
+        by_cases h : 17 < ℓ
+        · omega
+        · simp [h] at h0
+      subst this
+      exact ⟨G, L, cp, hu, P, htop⟩) ht
+
+end Climb
+
 #assert_std_axioms climb_rows climbAll_rows rootFromOpening_rows
 
 end Dreggference.Evm.Jsp2TreeCall
