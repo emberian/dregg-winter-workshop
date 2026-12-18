@@ -127,3 +127,38 @@ pub fn params() -> Result<BinPcsParams, StepError> {
     BinPcsParams::new_with_schedule(29, 3, vec![7, 4], 12, BinTarget::Classical128, 20)
         .map_err(|_| StepError::Codec)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEAN: &str = include_str!("../../../../lean/Dsig/Spine/SheetpanIvcBridge.lean");
+
+    fn line(p: &BinPcsParams) -> String {
+        assert_eq!(p.target, BinTarget::Classical128);
+        let folds: Vec<String> = p.fold_schedule.iter().map(|k| k.to_string()).collect();
+        format!(
+            "binpcs n={} target=c rate={} folds={} final={} pow={} theta={} m={} D={} q={} k={}",
+            p.bit_vars,
+            p.log_inv_rate,
+            folds.join(","),
+            p.final_vars,
+            p.pow_bits,
+            p.agreement,
+            p.mca_m,
+            p.mca_d,
+            p.queries,
+            p.challenge_rounds(),
+        )
+    }
+
+    /// The openings the recursion's keys verify children at are the rows Lean pins and proves
+    /// (`Dsig.Spine.recursionRows`, `recursionRows_check`): the same shape, witness, query count
+    /// and challenge rounds, in the order of `recursionRows`.
+    #[test]
+    fn params_are_the_lean_recursion_rows() {
+        let lean: Vec<&str> = LEAN.lines().map(str::trim).map(|l| l.trim_start_matches("info: ")).filter(|l| l.starts_with("binpcs ")).collect();
+        let rust = [compact_params(27).unwrap(), compact_params(28).unwrap(), params().unwrap()].map(|p| line(&p));
+        assert_eq!(lean, rust);
+    }
+}
