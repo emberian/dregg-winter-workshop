@@ -36,6 +36,21 @@ uint64_t word64(uint at) {
     return uint64_t(prog[at]) | (uint64_t(prog[at + 1u]) << 32);
 }
 
+// An op record (Rows::device_program).
+struct Rec {
+    uint head;
+    uint at;
+    uint i;
+    uint j;
+    uint k;
+    uint64_t c;
+    uint64_t d;
+};
+
+Rec load_rec(uint rec) {
+    return Rec(prog[rec], prog[rec + 1u], prog[rec + 2u], prog[rec + 3u], prog[rec + 4u], word64(rec + 5u), word64(rec + 7u));
+}
+
 // Slot word k (an input or advice word) of group g's instances, as a row word.
 uint64_t gather(uint k, uint g, uint w, uint per, uint sa, uint sb, uint64_t lo) {
     uint pl = prog[16u + k];
@@ -76,23 +91,24 @@ void main() {
     }
 
     uint out_g = g * kp;
-    uint64_t adv_next = 0ul;
-    if (n_ops > 0u && prog[ops_at + 1u] != NONE) adv_next = gather(inputs + prog[ops_at + 1u], g, w, per, sa, sb, lo);
+    // The next op's record and advice word are read while the current op runs.
+    if (n_ops == 0u) return;
+    Rec nxt = load_rec(ops_at);
+    uint64_t adv_next = nxt.at != NONE ? gather(inputs + nxt.at, g, w, per, sa, sb, lo) : 0ul;
     for (uint n = 0u; n < n_ops; ++n) {
-        uint rec = ops_at + 10u * n;
-        uint head = prog[rec];
-        uint kind = head & 0xFFu;
-        uint dst = head >> 8;
-        uint at = prog[rec + 1u];
-        uint i = prog[rec + 2u];
-        uint j = prog[rec + 3u];
-        uint k = prog[rec + 4u];
-        uint64_t c = word64(rec + 5u);
+        Rec r = nxt;
         uint64_t adv = adv_next;
         if (n + 1u < n_ops) {
-            uint at_next = prog[rec + 11u];
-            adv_next = at_next != NONE ? gather(inputs + at_next, g, w, per, sa, sb, lo) : 0ul;
+            nxt = load_rec(ops_at + 10u * (n + 1u));
+            adv_next = nxt.at != NONE ? gather(inputs + nxt.at, g, w, per, sa, sb, lo) : 0ul;
         }
+        uint kind = r.head & 0xFFu;
+        uint dst = r.head >> 8;
+        uint at = r.at;
+        uint i = r.i;
+        uint j = r.j;
+        uint k = r.k;
+        uint64_t c = r.c;
         uint64_t res = 0ul;
         if (kind == 0u || kind == 1u || kind == 5u || kind == 6u) {
             // A sum x + y (y a register, the constant, or !y with a carry of one into bit 0).
@@ -140,8 +156,7 @@ void main() {
             res = sh_slot[i * LANES + lane] & c;
         } else {
             uint64_t x = sh_slot[i * LANES + lane];
-            uint64_t fill = word64(rec + 7u);
-            res = ((x >> k) & c) | (((x & top) >> (w - 1u)) * fill);
+            res = ((x >> k) & c) | (((x & top) >> (w - 1u)) * r.d);
         }
         if (dst != NONE) sh_slot[dst * LANES + lane] = res;
     }
