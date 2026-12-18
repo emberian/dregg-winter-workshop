@@ -1,0 +1,492 @@
+//! Prototype, for measurement only: `64 x 64 -> 128` product rows argued the way Binary Jolt's
+//! multi-level BitZ argues them (paper sections 2.4 and 6), inside this crate's field. Not a
+//! protocol of the crate: there is no receiver and no Lean statement; the test checks that the
+//! honest prover's claims are consistent and times each phase.
+//!
+//! 1. **Products over `F_q`.** `q = 2^176 - 233` (prime). Every row's residual `a b - c` is below
+//!    `2^128 < q` in magnitude, so a row holds over the integers exactly when it holds modulo `q`.
+//!    A zero-check `sum_x eq(tau, x) (A_x B_x - C_x) = 0` over `F_q` (degree two per round after
+//!    the `eq` factor, rounds sent as `h(0), h(2)`) ends at `rho` with the claims `A~(rho)`,
+//!    `B~(rho)`, `C~(rho)`.
+//! 2. **One linear claim on bits.** With fresh `lambda`, `lambda_A A~ + lambda_B B~ + lambda_C C~ =
+//!    u` is `sum_(x, v, s) eq(rho, x) lambda_v 2^s bit(x, v, s) = u (mod q)` over the four words
+//!    `v` of a row (`a`, `b`, `c_lo`, `c_hi` with `2^64` folded into its `lambda`).
+//! 3. **Partial sums in the exponent, public bases only.** Rows `x = x_lo + 2^k j`: the weight of
+//!    bit `(x_lo, v, s)` is `abar = lambda_v 2^s eq(rho_lo, x_lo) mod q` (canonical), the same for
+//!    every column `j`. Column `j`'s partial sum `T_j = sum abar bit < 2^(8 + k) q < 2^320 - 1` is
+//!    sent; the receiver would check `sum_j eq(rho_hi, j) T_j = u (mod q)`, and the product forest
+//!    `prod_y sel(bit(y, j), g^(abar_y)) = g^(T_j)` (one tree per column, `256 2^k` leaves) is reduced
+//!    from a random column point to its leaves with the crate's batched tree reduction.
+//!
+//! What it replaces in [`IntMulCo`]: the variable-base tree (hidden bases `g^(a 2^i)`), the
+//! Frobenius step and the base trees. The forest here uses the same kernels as [`IntMulCo`]'s
+//! linear tree ([`fixed_leaves`], [`build_tree`], [`prove_batch`]), so the measurement separates
+//! the protocol's change from any kernel change.
+
+use super::*;
+use std::time::Instant;
+
+// ------------------------------------------------------------------------------------------------
+// F_q, q = 2^176 - 233, Montgomery form with R = 2^192
+// ------------------------------------------------------------------------------------------------
+
+const Q: [u64; 3] = [0xffff_ffff_ffff_ff17, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff];
+/// `-q^(-1) mod 2^64`.
+const QINV: u64 = 0x63fb_9aeb_1fdc_d759;
+/// `2^384 mod q`.
+const R2: [u64; 3] = [0xd411_0000_0000, 0, 0];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Fq([u64; 3]);
+
+fn geq_q(t: &[u64; 3]) -> bool {
+    for i in (0..3).rev() {
+        if t[i] != Q[i] {
+            return t[i] > Q[i];
+        }
+    }
+    true
+}
+
+fn sub_q(t: &mut [u64; 3]) {
+    let mut borrow = 0u64;
+    for i in 0..3 {
+        let (d, b1) = t[i].overflowing_sub(Q[i]);
+        let (d, b2) = d.overflowing_sub(borrow);
+        t[i] = d;
+        borrow = u64::from(b1 || b2);
+    }
+}
+
+impl Fq {
+    const ZERO: Self = Self([0; 3]);
+
+    #[inline(always)]
+    fn mul(self, b: Self) -> Self {
+        let (a, b) = (self.0, b.0);
+        let mut t = [0u64; 5];
+        for i in 0..3 {
+            let mut c = 0u128;
+            for j in 0..3 {
+                let v = u128::from(t[j]) + u128::from(a[j]) * u128::from(b[i]) + c;
+                t[j] = v as u64;
+                c = v >> 64;
+            }
+            let v = u128::from(t[3]) + c;
+            t[3] = v as u64;
+            t[4] = (v >> 64) as u64;
+            let m = t[0].wrapping_mul(QINV);
+            let mut c = (u128::from(t[0]) + u128::from(m) * u128::from(Q[0])) >> 64;
+            for j in 1..3 {
+                let v = u128::from(t[j]) + u128::from(m) * u128::from(Q[j]) + c;
+                t[j - 1] = v as u64;
+                c = v >> 64;
+            }
+            let v = u128::from(t[3]) + c;
+            t[2] = v as u64;
+            t[3] = t[4] + (v >> 64) as u64;
+            t[4] = 0;
+        }
+        let mut r = [t[0], t[1], t[2]];
+        if t[3] != 0 || geq_q(&r) {
+            sub_q(&mut r);
+        }
+        Self(r)
+    }
+
+    #[inline(always)]
+    fn add(self, b: Self) -> Self {
+        let mut r = [0u64; 3];
+        let mut c = 0u64;
+        for i in 0..3 {
+            let (s, c1) = self.0[i].overflowing_add(b.0[i]);
+            let (s, c2) = s.overflowing_add(c);
+            r[i] = s;
+            c = u64::from(c1 || c2);
+        }
+        if c != 0 || geq_q(&r) {
+            sub_q(&mut r);
+        }
+        Self(r)
+    }
+
+    #[inline(always)]
+    fn sub(self, b: Self) -> Self {
+        let mut r = [0u64; 3];
+        let mut borrow = 0u64;
+        for i in 0..3 {
+            let (d, b1) = self.0[i].overflowing_sub(b.0[i]);
+            let (d, b2) = d.overflowing_sub(borrow);
+            r[i] = d;
+            borrow = u64::from(b1 || b2);
+        }
+        if borrow != 0 {
+            let mut c = 0u64;
+            for i in 0..3 {
+                let (s, c1) = r[i].overflowing_add(Q[i]);
+                let (s, c2) = s.overflowing_add(c);
+                r[i] = s;
+                c = u64::from(c1 || c2);
+            }
+        }
+        Self(r)
+    }
+
+    /// The residue of the integer `v < 2^192`.
+    fn from_canonical(v: [u64; 3]) -> Self {
+        Self(v).mul(Self(R2))
+    }
+
+    fn from_u128(v: u128) -> Self {
+        Self::from_canonical([v as u64, (v >> 64) as u64, 0])
+    }
+
+    fn one() -> Self {
+        Self::from_u128(1)
+    }
+
+    /// The canonical integer in `[0, q)`.
+    fn canonical(self) -> [u64; 3] {
+        self.mul(Self([1, 0, 0])).0
+    }
+
+    fn pow(self, mut e: [u64; 3]) -> Self {
+        let (mut acc, mut base) = (Self::one(), self);
+        for _ in 0..192 {
+            if e[0] & 1 == 1 {
+                acc = acc.mul(base);
+            }
+            base = base.mul(base);
+            e = [(e[0] >> 1) | (e[1] << 63), (e[1] >> 1) | (e[2] << 63), e[2] >> 1];
+        }
+        acc
+    }
+
+    fn inverse(self) -> Self {
+        self.pow([Q[0] - 2, Q[1], Q[2]])
+    }
+
+    /// An element from a challenge of the transcript: its low 176 bits, reduced.
+    fn from_challenge(c: BinExt) -> Self {
+        let mut v = [c.0[0].0, c.0[1].0, c.0[2].0 & 0xffff_ffff_ffff];
+        if geq_q(&v) {
+            sub_q(&mut v);
+        }
+        Self::from_canonical(v)
+    }
+
+    /// As a field element of the transcript (the canonical integer's limbs).
+    fn to_ext(self) -> BinExt {
+        let c = self.canonical();
+        BinExt([GF2_64(c[0]), GF2_64(c[1]), GF2_64(c[2]), GF2_64(0), GF2_64(0)])
+    }
+}
+
+/// `eq(point, i)` over `F_q` for every `i`, the low variable first.
+fn fq_eq_table(point: &[Fq]) -> Vec<Fq> {
+    let mut t = vec![Fq::ZERO; 1 << point.len()];
+    t[0] = Fq::one();
+    for (i, &r) in point.iter().enumerate() {
+        let (lo, hi) = t[..2 << i].split_at_mut(1 << i);
+        for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+            *h = l.mul(r);
+            *l = l.sub(*h);
+        }
+    }
+    t
+}
+
+// ------------------------------------------------------------------------------------------------
+// The zero-check over F_q
+// ------------------------------------------------------------------------------------------------
+
+/// Rounds `[h(0), h(2)]` of `sum_x eq(tau, x) (A B - C)`, binding the low variable first; returns
+/// the rounds, the point and `A~, B~, C~` at it.
+fn zero_check(mut a: Vec<Fq>, mut b: Vec<Fq>, mut c: Vec<Fq>, tau: &[Fq], tx: &mut Tx<'_>) -> (Vec<[Fq; 2]>, Vec<Fq>, [Fq; 3]) {
+    let n = tau.len();
+    let mut e = fq_eq_table(&tau[1..]);
+    let mut rounds = Vec::with_capacity(n);
+    let mut point = Vec::with_capacity(n);
+    for j in 0..n {
+        let pairs = a.len() / 2;
+        let (mut h0, mut h2) = (Fq::ZERO, Fq::ZERO);
+        for p in 0..pairs {
+            let (a0, a1, b0, b1, c0, c1) = (a[2 * p], a[2 * p + 1], b[2 * p], b[2 * p + 1], c[2 * p], c[2 * p + 1]);
+            let (a2, b2, c2) = (a1.add(a1).sub(a0), b1.add(b1).sub(b0), c1.add(c1).sub(c0));
+            h0 = h0.add(e[p].mul(a0.mul(b0).sub(c0)));
+            h2 = h2.add(e[p].mul(a2.mul(b2).sub(c2)));
+        }
+        tx.send(LABEL_TREES_ROUND, &[h0.to_ext(), h2.to_ext()]);
+        let r = Fq::from_challenge(tx.draw_challenge());
+        for v in [&mut a, &mut b, &mut c] {
+            for p in 0..pairs {
+                let (lo, hi) = (v[2 * p], v[2 * p + 1]);
+                v[p] = lo.add(r.mul(hi.sub(lo)));
+            }
+            v.truncate(pairs);
+        }
+        if j + 1 < n {
+            e = (0..pairs / 2).map(|p| e[2 * p].add(e[2 * p + 1])).collect();
+        }
+        rounds.push([h0, h2]);
+        point.push(r);
+    }
+    (rounds, point, [a[0], b[0], c[0]])
+}
+
+/// The receiver's side of [`zero_check`]: the running claim from `0`, `h(1)` from the claim, `h`
+/// at the challenge by Lagrange on `0, 1, 2`; the final claim must be `A B - C` at the point.
+fn zero_check_holds(rounds: &[[Fq; 2]], tau: &[Fq], point: &[Fq], abc: [Fq; 3]) -> bool {
+    let one = Fq::one();
+    let two = one.add(one);
+    let half = two.inverse();
+    let mut claim = Fq::ZERO;
+    for ((&[h0, h2], &t), &r) in rounds.iter().zip(tau).zip(point) {
+        // claim = (1 - t) h0 + t h1.
+        let h1 = claim.sub(one.sub(t).mul(h0)).mul(t.inverse());
+        let (rm1, rm2) = (r.sub(one), r.sub(two));
+        let l0 = rm1.mul(rm2).mul(half);
+        let l1 = Fq::ZERO.sub(r.mul(rm2));
+        let l2 = r.mul(rm1).mul(half);
+        claim = h0.mul(l0).add(h1.mul(l1)).add(h2.mul(l2));
+    }
+    claim == abc[0].mul(abc[1]).sub(abc[2])
+}
+
+// ------------------------------------------------------------------------------------------------
+// Bases and partial sums
+// ------------------------------------------------------------------------------------------------
+
+/// `g^e` for `e < 2^176` from the generator's byte tables.
+fn g_pow(tabs: &[[BinExt; 256]], e: [u64; 3]) -> BinExt {
+    let mut acc = BinExt::ONE;
+    for (m, tab) in tabs.iter().enumerate() {
+        let byte = (e[m / 8] >> (8 * (m % 8))) & 0xFF;
+        if byte != 0 {
+            acc *= tab[byte as usize];
+        }
+    }
+    acc
+}
+
+/// `2 v mod q` for canonical `v`, and whether `q` was subtracted.
+fn double_mod_q(v: [u64; 3]) -> ([u64; 3], bool) {
+    let mut r = [v[0] << 1, (v[1] << 1) | (v[0] >> 63), (v[2] << 1) | (v[1] >> 63)];
+    if geq_q(&r) {
+        sub_q(&mut r);
+        (r, true)
+    } else {
+        (r, false)
+    }
+}
+
+/// The weights of one `(x_lo, v)` block: `abar_s = lambda e 2^s mod q` for `s < 64` (canonical)
+/// and their bases `g^(abar_s)` by doubling: `g^(2 abar) = (g^abar)^2`, times `g^(-q)` when `q`
+/// was subtracted.
+fn block_bases(tabs: &[[BinExt; 256]], g_neg_q: BinExt, w0: Fq) -> ([[u64; 3]; 64], [BinExt; 64]) {
+    let mut abar = [[0u64; 3]; 64];
+    let mut base = [BinExt::ONE; 64];
+    abar[0] = w0.canonical();
+    base[0] = g_pow(tabs, abar[0]);
+    for s in 1..64 {
+        let (v, wrapped) = double_mod_q(abar[s - 1]);
+        abar[s] = v;
+        let sq = base[s - 1].square();
+        base[s] = if wrapped { sq * g_neg_q } else { sq };
+    }
+    (abar, base)
+}
+
+/// Adds the canonical `v` into the 256-bit `acc`.
+#[inline(always)]
+fn add_into(acc: &mut [u64; 4], v: &[u64; 3]) {
+    let mut c = 0u64;
+    for i in 0..3 {
+        let (s, c1) = acc[i].overflowing_add(v[i]);
+        let (s, c2) = s.overflowing_add(c);
+        acc[i] = s;
+        c = u64::from(c1 || c2);
+    }
+    acc[3] += c;
+}
+
+/// `g^T` for a 256-bit `T` (the receiver's computation of a column root).
+fn g_pow_wide(t: [u64; 4]) -> BinExt {
+    let g2 = g_pow2();
+    let mut acc = BinExt::ONE;
+    for (s, &g) in g2.iter().enumerate().take(256) {
+        if (t[s / 64] >> (s % 64)) & 1 == 1 {
+            acc *= g;
+        }
+    }
+    acc
+}
+
+// ------------------------------------------------------------------------------------------------
+// The measurement
+// ------------------------------------------------------------------------------------------------
+
+struct Times {
+    to_fq: f64,
+    zero_check: f64,
+    bases: f64,
+    leaves_build: f64,
+    forest_gkr: f64,
+    column_evals: f64,
+    partial_sums: f64,
+}
+
+/// One honest run over `2^n` random rows with `k` row bits in the forest's rows; returns the phase
+/// times (ms) after checking every claim the receiver would check except the final bit claim's
+/// opening.
+fn run(n: usize, k: usize, seed: u8) -> Times {
+    let rows = 1usize << n;
+    let cols = 1usize << (n - k);
+    let mut rng = XofRng::from_seed([seed; 32]);
+    // Word `4 x + v`: a, b, c_lo, c_hi of row x.
+    let mut words = vec![0u64; 4 * rows];
+    for x in 0..rows {
+        let (a, b) = (rng.next_u64(), rng.next_u64());
+        let c = u128::from(a) * u128::from(b);
+        words[4 * x..4 * x + 4].copy_from_slice(&[a, b, c as u64, (c >> 64) as u64]);
+    }
+    let mut t = BinTranscript::new(b"bitz-proto");
+    let mut tx = Tx::plain(&mut t);
+
+    let t0 = Instant::now();
+    let fa: Vec<Fq> = (0..rows).map(|x| Fq::from_u128(u128::from(words[4 * x]))).collect();
+    let fb: Vec<Fq> = (0..rows).map(|x| Fq::from_u128(u128::from(words[4 * x + 1]))).collect();
+    let fc: Vec<Fq> = (0..rows).map(|x| Fq::from_u128(u128::from(words[4 * x + 2]) | (u128::from(words[4 * x + 3]) << 64))).collect();
+    let to_fq = t0.elapsed().as_secs_f64() * 1e3;
+
+    // 1. Zero-check.
+    let t0 = Instant::now();
+    let tau: Vec<Fq> = (0..n).map(|_| Fq::from_challenge(tx.draw_challenge())).collect();
+    let (rounds, rho, abc) = zero_check(fa, fb, fc, &tau, &mut tx);
+    tx.send(LABEL_ROOT, &[abc[0].to_ext(), abc[1].to_ext(), abc[2].to_ext()]);
+    let zero_check_ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert!(zero_check_holds(&rounds, &tau, &rho, abc), "the zero-check's rounds");
+
+    // 2. The linear claim: lambda_A A~ + lambda_B B~ + lambda_C C~ = u.
+    let lam: Vec<Fq> = (0..3).map(|_| Fq::from_challenge(tx.draw_challenge())).collect();
+    let two64 = Fq::from_u128(1u128 << 64);
+    let lam_v = [lam[0], lam[1], lam[2], lam[2].mul(two64)];
+    let u = lam[0].mul(abc[0]).add(lam[1].mul(abc[1])).add(lam[2].mul(abc[2]));
+
+    // 3. Weights and bases of the forest's rows `(x_lo, v, s)`, slot `s + 64 v + 256 x_lo`.
+    let t0 = Instant::now();
+    let tabs = byte_tables(GENERATOR, 176);
+    let g_q = g_pow(&tabs, Q);
+    let g_neg_q = g_q.inverse();
+    let eq_lo = fq_eq_table(&rho[..k]);
+    let blocks: Vec<([[u64; 3]; 64], [BinExt; 64])> =
+        (0..(4usize << k)).map(|blk| block_bases(&tabs, g_neg_q, lam_v[blk % 4].mul(eq_lo[blk / 4]))).collect();
+    let bases_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    // The operands by block: `opnd[4 x_lo + v][j]` is word `4 (2^k j + x_lo) + v`.
+    let opnd: Vec<Vec<u64>> = (0..(4usize << k)).map(|blk| (0..cols).map(|j| words[4 * ((j << k) + blk / 4) + blk % 4]).collect()).collect();
+
+    // 4. Partial sums `T_j`, checked against `u`.
+    let t0 = Instant::now();
+    let partial: Vec<[u64; 4]> = (0..cols)
+        .map(|j| {
+            let mut acc = [0u64; 4];
+            for (blk, (abar, _)) in blocks.iter().enumerate() {
+                let mut w = opnd[blk][j];
+                while w != 0 {
+                    add_into(&mut acc, &abar[w.trailing_zeros() as usize]);
+                    w &= w - 1;
+                }
+            }
+            acc
+        })
+        .collect();
+    let partial_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let eq_hi = fq_eq_table(&rho[k..]);
+    let reduce = |t: &[u64; 4]| {
+        // t mod q, t < 2^256: t = lo + 2^192 hi, 2^192 = 2^16 * 233 mod q.
+        // `from_canonical` takes any value below `2^192`: its product with `R2` stays below `q 2^192`.
+        let lo = Fq::from_canonical([t[0], t[1], t[2]]);
+        lo.add(Fq::from_u128(u128::from(t[3])).mul(Fq::from_u128(233u128 << 16)))
+    };
+    let lhs = partial.iter().zip(&eq_hi).fold(Fq::ZERO, |acc, (t, &e)| acc.add(e.mul(reduce(t))));
+    assert_eq!(lhs, u, "sum_j eq(rho_hi, j) T_j = u (mod q)");
+
+    // 5. The forest: one tree per column over `256 2^k` slots.
+    let t0 = Instant::now();
+    let mut spare = Spare::default();
+    let fixed: Vec<FixedCol<'_>> = blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(blk, (_, base))| {
+            let w = &opnd[blk];
+            (0..64).map(move |s| FixedCol { word: w, bit: s, constant: base[s] })
+        })
+        .collect();
+    let depth = 8 + k;
+    let (mut levels, root) = build_tree(fixed_leaves(cols, &fixed, &mut spare), depth, cols, &mut spare);
+    let leaves_build_ms = t0.elapsed().as_secs_f64() * 1e3;
+    for (j, t) in partial.iter().enumerate().take(4) {
+        assert_eq!(root[j], g_pow_wide(*t), "column {j}'s root is g^(T_j)");
+    }
+
+    let t0 = Instant::now();
+    let kappa = tx.draw_challenges(n - k);
+    let y0 = dot(&eq_table(&kappa), &root);
+    let sent = tx.send(LABEL_ROOT, &[y0]);
+    levels.push(root);
+    let mut trees = vec![levels];
+    let (_proof, leaves) = prove_batch(&mut trees, kappa, &sent, LABEL_TREES_ROUND, LABEL_TREES_CHILDREN, &mut tx);
+    let forest_gkr_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    // 6. The leaf columns are linear in the bits: `column(y) = 1 + (B_y + 1) bitEval(y)`.
+    let t0 = Instant::now();
+    let eq_k = eq_table(&leaves[0].point[..n - k]);
+    let evals: Vec<Vec<BinExt>> = opnd.iter().map(|w| column_evals(std::slice::from_ref(w), &eq_k, cols)).collect();
+    let column_evals_ms = t0.elapsed().as_secs_f64() * 1e3;
+    for (blk, (_, base)) in blocks.iter().enumerate().step_by(97) {
+        for s in [0usize, 31, 63] {
+            let y = 64 * blk + s;
+            assert_eq!(leaves[0].columns[y], BinExt::ONE ^ ((base[s] ^ BinExt::ONE) * evals[blk][s]), "leaf column {y}");
+        }
+    }
+    Times {
+        to_fq,
+        zero_check: zero_check_ms,
+        bases: bases_ms,
+        leaves_build: leaves_build_ms,
+        forest_gkr: forest_gkr_ms,
+        column_evals: column_evals_ms,
+        partial_sums: partial_ms,
+    }
+}
+
+#[test]
+fn bitz_prototype_claims_hold() {
+    let _ = run(8, 2, 1);
+}
+
+/// `DSIG_THREADS=1 <lib test binary> bitz_prototype_prices --ignored --nocapture`: per-row phase
+/// times of the prototype at `2^12`, `2^14` and `2^16` rows.
+#[test]
+#[ignore = "measurement: run on a quiet machine with --ignored --nocapture"]
+fn bitz_prototype_prices() {
+    for (n, k) in [(12usize, 4usize), (14, 6), (16, 8)] {
+        let t = run(n, k, 2);
+        let per = |ms: f64| ms * 1e3 / (1u64 << n) as f64;
+        let total = t.to_fq + t.zero_check + t.bases + t.leaves_build + t.forest_gkr + t.column_evals + t.partial_sums;
+        println!(
+            "bitz prototype 2^{n} rows k={k} ({} columns): us/row to_fq {:.3} zero_check {:.3} bases {:.3} leaves+build {:.3} forest_gkr {:.3} column_evals {:.3} partial_sums {:.3} total {:.3} | threads {}",
+            1usize << (n - k),
+            per(t.to_fq),
+            per(t.zero_check),
+            per(t.bases),
+            per(t.leaves_build),
+            per(t.forest_gkr),
+            per(t.column_evals),
+            per(t.partial_sums),
+            per(total),
+            par::threads()
+        );
+    }
+}
