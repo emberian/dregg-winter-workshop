@@ -1021,6 +1021,243 @@ theorem climb_line (hR : NoFinOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds)
 
 end Climb
 
+/-! ## The leaves -/
+
+/-- Record `k`'s index word and 512 leaf bytes, at `132 + 544 k`. -/
+def recIdx (cd : Bytes) (k : Nat) : Nat := cw cd (132 + 544 * k)
+def recLeaf (cd : Bytes) (k : Nat) : Bytes := cd.sliceD (164 + 544 * k) 512 0
+/-- Record `k`'s row: its index and its leaf digest. -/
+def leafRow (cd : Bytes) (k : Nat) : Nat × Bytes :=
+  (recIdx cd k, hashLeaf (.keccak 32) 0 (recIdx cd k) (recLeaf cd k))
+
+theorem leaf_e (cd : Bytes) (F : Nat → UInt8) (h416 : val F 416 = 512) :
+    leafMem cd F = ViewCall.upd (ViewCall.upd (ViewCall.upd F 448 (word (lhdW (val F 128) (val F 224))))
+      474 (cd.sliceD (val F 384) 512 0)) 32 (word (Bytes.keccak (rd (ViewCall.upd (ViewCall.upd F 448
+        (word (lhdW (val F 128) (val F 224)))) 474 (cd.sliceD (val F 384) 512 0)) 448 538)).toNat) := by
+  have a384 : val (ViewCall.upd F 448 (word (lhdW (val F 128) (val F 224)))) 384 = val F 384 := vap (by omega)
+  have a416 : val (ViewCall.upd F 448 (word (lhdW (val F 128) (val F 224)))) 416 = 512 := by
+    rw [vap (by omega), h416]
+  have b416 : val (ViewCall.upd (ViewCall.upd F 448 (word (lhdW (val F 128) (val F 224)))) 474
+      (cd.sliceD (val F 384) 512 0)) 416 = 512 := by
+    rw [val, rd_upd_apart _ _ _ _ _ (by omega)]; exact a416
+  simp only [leafMem]
+  rw [a384, a416, b416]
+
+theorem leaf_high (cd : Bytes) (F : Nat → UInt8) (h416 : val F 416 = 512) {a : Nat} (h : 986 ≤ a) :
+    val (leafMem cd F) a = val F a := by
+  rw [leaf_e cd F h416, vap (by omega), val, rd_upd_apart _ _ _ _ _ (by rw [sliceD_length]; omega)]
+  exact vap (by omega)
+
+theorem RowsAt.leaf {F : Nat → UInt8} {base : Nat} {L : List (Nat × Bytes)} (h : RowsAt F base L)
+    (cd : Bytes) (h416 : val F 416 = 512) (hb : 986 ≤ base) : RowsAt (leafMem cd F) base L := by
+  rw [leaf_e cd F h416]
+  exact ((h.upd _ (by rw [word_length]; omega)).upd _ (by rw [sliceD_length]; omega)).upd _
+    (by rw [word_length]; omega)
+
+/-- The leaf loop after `k` records: `k` leaf rows at `0x500`, the record pointer at record `k`. -/
+structure KState (cd : Bytes) (q E : Nat) (G : Nat → UInt8) (k : Nat) : Prop where
+  wp : val G 1088 = 1280 + 64 * k
+  cdp : val G 1120 = 132 + 544 * k
+  stop : val G 1024 = 1280 + 64 * q
+  kq : k ≤ q
+  qmax : q ≤ 58
+  rows : RowsAt G 1280 ((List.range k).map (leafRow cd))
+  tree : val G 128 = 0
+  ll : val G 416 = 512
+  last : 0 < k → val G 224 = recIdx cd (k - 1)
+  lt17 : ∀ j < k, recIdx cd j < 2 ^ 17
+  inc : ∀ j, j + 1 < k → recIdx cd j < recIdx cd (j + 1)
+  cde : val G 1152 = E
+  e_lt : E < 2 ^ 32
+
+section Leaves
+variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
+  {R : Except Fault Frame.Exit → Prop} {w : World}
+
+def leafBody : EvmStmt := EvmDsl.seqList [
+  EvmDsl.whenDo (EvmDsl.eGt (ld 0x440) (EvmDsl.pushNat 0x500))
+    (chk (EvmDsl.eGt (EvmDsl.eCalldataLoad (ld 0x460)) (ld Zku1.kIDX))),
+  put Zku1.kIDX (EvmDsl.eCalldataLoad (ld 0x460)),
+  chk (EvmDsl.eLt (ld Zku1.kIDX) (EvmDsl.pushNat (2 ^ 17))),
+  put Zku1.kLP (plus (ld 0x460) 32), Zku1.kLeaf, appendRow (ld Zku1.kIDX), adv 0x460 544]
+
+theorem leaf_step (hR : NoFinOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds) {q E k : Nat}
+    {G : Nat → UInt8} (K : KState ctx.calldata q E G k) (hk : k < q) :
+    EvmHoare fns ctx rank hidden (Line w G [])
+      (fun s => ∃ G', Line w G' [] s ∧ KState ctx.calldata q E G' (k + 1)) R leafBody := by
+  have hH := hR.haltOk
+  have hq := K.qmax
+  have heE := K.e_lt
+  -- the order check on the index
+  have kc : krun cv cds ctx.calldata (EvmDsl.eGt (ld 0x440) (EvmDsl.pushNat 0x500)) (G, []) =
+      some (G, [if 1280 < val G 1088 then 1 else 0]) := rfl
+  have ko : krun cv cds ctx.calldata (EvmDsl.eGt (EvmDsl.eCalldataLoad (ld 0x460)) (ld Zku1.kIDX)) (G, []) =
+      some (G, [if val G 224 < cw ctx.calldata (val G 1120) then 1 else 0]) := rfl
+  have hw : EvmHoare fns ctx rank hidden (Line w G [])
+      (fun s => (0 < k → recIdx ctx.calldata (k - 1) < recIdx ctx.calldata k) ∧ Line w G [] s) R
+      (EvmDsl.whenDo (EvmDsl.eGt (ld 0x440) (EvmDsl.pushNat 0x500))
+        (chk (EvmDsl.eGt (EvmDsl.eCalldataLoad (ld 0x460)) (ld Zku1.kIDX)))) := by
+    refine hoare_seq (Tactics.hoare_weaken (fun _ h => h)
+      (fun _ h => branch_line (Ib := Line w G []) (Q := fun s => k = 0 ∧ Line w G [] s)
+        (fun _ t ht => ht) (fun h0 t ht => ⟨by rw [K.wp] at h0; simp at h0; omega, ht⟩) h)
+      (fun _ h => h) (krun_sound hH hc _ kc)) ?_
+    refine hoare_if hH (fun s t h k' e => ⟨h.1, line_stable _ _ _ s t h.2 k' e⟩) ?_ ?_
+    · refine Tactics.hoare_weaken (fun _ h => h) (fun t ht => ⟨fun hk0 => ?_, ht.2⟩) (fun _ h => h)
+        (chk_line hR hc ko)
+      have hv := ht.1
+      rw [K.cdp, K.last hk0] at hv
+      simp at hv
+      unfold recIdx at hv ⊢
+      rw [show 132 + 544 * k = 132 + 544 * k from rfl] at hv
+      simpa [show k - 1 + 1 = k by omega] using hv
+    · exact hoare_assume fun h0 => Tactics.hoare_skip fun s hs => ⟨fun hk0 => by omega, hs⟩
+  let wp := 1280 + 64 * k
+  have hwp : wp = 1280 + 64 * k := rfl
+  have hr := cw_lt ctx.calldata (132 + 544 * k)
+  let G1 := ViewCall.upd G 224 (word (recIdx ctx.calldata k))
+  let G2 := ViewCall.upd G1 384 (word (164 + 544 * k))
+  have k2 : krun cv cds ctx.calldata (put Zku1.kIDX (EvmDsl.eCalldataLoad (ld 0x460))) (G, []) = some (G1, []) := by
+    show some (ViewCall.upd G 224 (word (cw ctx.calldata (val G 1120))), []) = _; rw [K.cdp]; rfl
+  have k3 : krun cv cds ctx.calldata (EvmDsl.eLt (ld Zku1.kIDX) (EvmDsl.pushNat (2 ^ 17))) (G1, []) =
+      some (G1, [if val G1 224 < 2 ^ 17 then 1 else 0]) := rfl
+  have g1r : val G1 224 = (recIdx ctx.calldata k) := val_upd_same _ _ hr
+  have k4 : krun cv cds ctx.calldata (put Zku1.kLP (plus (ld 0x460) 32)) (G1, []) = some (G2, []) := by
+    show some (ViewCall.upd G1 384 (word ((val G1 1120 + 32) % 2 ^ 256)), []) = _
+    rw [vap (by omega), K.cdp, Nat.mod_eq_of_lt (by omega), show 132 + 544 * k + 32 = 164 + 544 * k by omega]
+  have g2 : ∀ b, b + 32 ≤ 224 ∨ (256 ≤ b ∧ b + 32 ≤ 384) ∨ 416 ≤ b → val G2 b = val G b := by
+    intro b hb; rw [vap (by omega), vap (by omega)]
+  have g2ll : val G2 416 = 512 := by rw [g2 _ (by omega), K.ll]
+  let G3 := leafMem ctx.calldata G2
+  have g3 : ∀ b, 986 ≤ b → val G3 b = val G b := by
+    intro b hb; rw [leaf_high ctx.calldata G2 g2ll hb, g2 _ (by omega)]
+  have g3r : val G3 224 = (recIdx ctx.calldata k) := by
+    rw [leaf_apart ctx.calldata G2 (by omega) (by omega), vap (by omega), g1r]
+  have g3t : val G3 128 = 0 := by rw [leaf_apart ctx.calldata G2 (by omega) (by omega), g2 _ (by omega), K.tree]
+  have g3ll : val G3 416 = 512 := by rw [leaf_apart ctx.calldata G2 (by omega) (by omega), g2ll]
+  have g3wp : val G3 1088 = wp := by rw [g3 _ (by omega), K.wp]
+  have g3cdp : val G3 1120 = 132 + 544 * k := by rw [g3 _ (by omega), K.cdp]
+  let G6 := ViewCall.upd (ViewCall.upd (ViewCall.upd G3 wp (word (recIdx ctx.calldata k))) (wp + 32) (word (val G3 32))) 1088
+    (word (wp + 64))
+  have k6 : krun cv cds ctx.calldata (appendRow (ld Zku1.kIDX)) (G3, []) = some (G6, []) := by
+    show some (ViewCall.upd (ViewCall.upd (ViewCall.upd G3 (val G3 1088) (word (val G3 224)))
+      ((val (ViewCall.upd G3 (val G3 1088) (word (val G3 224))) 1088 + 32) % 2 ^ 256)
+      (word (val (ViewCall.upd G3 (val G3 1088) (word (val G3 224))) 32))) 1088 (word ((val
+      (ViewCall.upd (ViewCall.upd G3 (val G3 1088) (word (val G3 224)))
+      ((val (ViewCall.upd G3 (val G3 1088) (word (val G3 224))) 1088 + 32) % 2 ^ 256)
+      (word (val (ViewCall.upd G3 (val G3 1088) (word (val G3 224))) 32))) 1088 + 64) % 2 ^ 256)), []) = _
+    simp (disch := omega) only [vap, g3wp, g3r, Nat.mod_eq_of_lt]
+    rfl
+  have g6 : ∀ b, b + 32 ≤ 1088 ∨ (1120 ≤ b ∧ b + 32 ≤ wp) → val G6 b = val G3 b := by
+    intro b hb; rw [vap (by omega), vap (by omega), vap (by omega)]
+  let G7 := ViewCall.upd G6 1120 (word (132 + 544 * (k + 1)))
+  have k7 : krun cv cds ctx.calldata (adv 0x460 544) (G6, []) = some (G7, []) := by
+    show some (ViewCall.upd G6 1120 (word ((val G6 1120 + 544) % 2 ^ 256)), []) = _
+    rw [g6 _ (by omega), g3cdp, Nat.mod_eq_of_lt (by omega), show 132 + 544 * k + 544 = 132 + 544 * (k + 1) by omega]
+  have g7 : ∀ b, b + 32 ≤ 1088 → val G7 b = val G3 b := by
+    intro b hb; rw [vap (by omega), g6 _ (by omega)]
+  have hleaf : (recIdx ctx.calldata k) < 2 ^ 17 → rd G3 32 32 =
+      hashLeaf (.keccak 32) 0 (recIdx ctx.calldata k) (ctx.calldata.sliceD (164 + 544 * k) 512 0) := fun h17 =>
+    leaf_hash ctx.calldata G2 (t := 0) (i := (recIdx ctx.calldata k)) (p := 164 + 544 * k) (L := 512)
+      (by rw [g2 _ (by omega), K.tree]) (by rw [vap (by omega), g1r])
+      (val_upd_same _ _ (by omega)) g2ll (by decide) (by omega) (by decide)
+  have hlen : ((List.range k).map (leafRow ctx.calldata)).length = k := by simp
+  refine hoare_seq hw (hoare_assume fun hord => hoare_seq (krun_line hH hc k2)
+    (hoare_seq (chk_line hR hc k3) (hoare_assume fun h17 => hoare_seq (krun_line hH hc k4)
+    (hoare_seq (krun_line hH hc (leaf_run cv cds ctx.calldata G2)) (hoare_seq (krun_line hH hc k6)
+    (Tactics.hoare_weaken (fun _ h => h) (fun t ht => ⟨G7, ht, ?_⟩) (fun _ h => h)
+      (krun_line hH hc k7)))))))
+  rw [g1r] at h17
+  have h17' : (recIdx ctx.calldata k) < 2 ^ 17 := by simpa using h17
+  have r3 : RowsAt G3 1280 ((List.range k).map (leafRow ctx.calldata)) :=
+    RowsAt.leaf ((K.rows.upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)) ctx.calldata g2ll
+      (by omega)
+  have r7 : RowsAt G7 1280 ((List.range k).map (leafRow ctx.calldata)) := by
+    refine (((r3.upd _ ?_).upd _ ?_).upd _ ?_).upd _ ?_ <;> rw [word_length] <;> rw [hlen] <;> omega
+  exact {
+    wp := by rw [vap (by omega), val_upd_same _ _ (by omega)]; omega
+    cdp := val_upd_same _ _ (by omega)
+    stop := by rw [g7 _ (by omega), g3 _ (by omega), K.stop]
+    kq := hk
+    qmax := hq
+    rows := by
+      rw [List.range_succ, List.map_append, List.map_singleton]
+      refine r7.snoc ?_ ?_
+      · rw [hlen, vap (by omega), vap (by omega), vap (by omega), val_upd_same _ _ (by omega)]; rfl
+      · rw [hlen, rap (by omega), rap (by omega), show 1280 + 64 * k + 32 = wp + 32 from rfl, rd_upd_word]
+        show word (Bytes.toNat (rd G3 32 32)) = _
+        rw [word_toNat (rd_length _ _ _), hleaf h17']; simp only [leafRow, recLeaf]
+    tree := by rw [g7 _ (by omega), g3t]
+    ll := by rw [g7 _ (by omega), g3ll]
+    last := fun _ => by rw [g7 _ (by omega), g3r]; simp
+    lt17 := fun j hj => by
+      by_cases hjk : j < k
+      · exact K.lt17 j hjk
+      · rw [show j = k by omega]; exact h17'
+    inc := fun j hj => by
+      by_cases hjk : j + 1 < k
+      · exact K.inc j hjk
+      · have := hord (by omega); rw [show j = k - 1 by omega, show k - 1 + 1 = k by omega]; exact this
+    cde := by rw [vap (by omega), g6 _ (by omega), g3 _ (by omega), K.cde]
+    e_lt := K.e_lt }
+/-- **The leaf loop**: from `stopPtr = 0x500 + 64 q`, the program hashes the `q` records into
+rows, or stops without a normal return; at the end the indices are below `2^17` and strictly
+increase. -/
+theorem leaves_line (hR : NoFinOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds) {q E : Nat}
+    (hq : q ≤ 58) (hE : E < 2 ^ 32) :
+    EvmHoare fns ctx rank hidden
+      (fun s => ∃ G, Line w G [] s ∧ val G 1024 = 1280 + 64 * q ∧ val G 1152 = E)
+      (fun s => ∃ G, Line w G [] s ∧ KState ctx.calldata q E G q) R leavesS := by
+  have hH := hR.haltOk
+  intro s ⟨G, hs, h1024, h1152⟩
+  let G0 := ViewCall.upd (ViewCall.upd (ViewCall.upd (ViewCall.upd G 128 (word 0)) 416 (word 512)) 1088
+    (word 1280)) 1120 (word 132)
+  have K0 : KState ctx.calldata q E G0 0 :=
+    { wp := by rw [vap (by omega), val_upd_same _ _ (by decide)]
+      cdp := by rw [val_upd_same _ _ (by decide)]
+      stop := by rw [vap (by omega), vap (by omega), vap (by omega), vap (by omega), h1024]
+      kq := Nat.zero_le _
+      qmax := hq
+      rows := fun k hk => by simp at hk
+      tree := by rw [vap (by omega), vap (by omega), vap (by omega), val_upd_same _ _ (by decide)]
+      ll := by rw [vap (by omega), vap (by omega), val_upd_same _ _ (by decide)]
+      last := fun h => absurd h (Nat.lt_irrefl 0)
+      lt17 := fun j hj => absurd hj (Nat.not_lt_zero _)
+      inc := fun j hj => absurd hj (Nat.not_lt_zero _)
+      cde := by rw [vap (by omega), vap (by omega), vap (by omega), vap (by omega), h1152]
+      e_lt := hE }
+  have k1 : krun cv cds ctx.calldata (put Zku1.kTREE (EvmDsl.pushNat 0)) (G, []) =
+      some (ViewCall.upd G 128 (word 0), []) := rfl
+  have k2 : krun cv cds ctx.calldata (put Zku1.kLL (EvmDsl.pushNat 512)) (ViewCall.upd G 128 (word 0), []) =
+      some (ViewCall.upd (ViewCall.upd G 128 (word 0)) 416 (word 512), []) := rfl
+  have k3 : krun cv cds ctx.calldata (put 0x440 (EvmDsl.pushNat 0x500))
+      (ViewCall.upd (ViewCall.upd G 128 (word 0)) 416 (word 512), []) =
+      some (ViewCall.upd (ViewCall.upd (ViewCall.upd G 128 (word 0)) 416 (word 512)) 1088 (word 1280), []) := rfl
+  have k4 : krun cv cds ctx.calldata (put 0x460 (EvmDsl.pushNat 132))
+      (ViewCall.upd (ViewCall.upd (ViewCall.upd G 128 (word 0)) 416 (word 512)) 1088 (word 1280), []) =
+      some (G0, []) := rfl
+  refine (hoare_seq (krun_line hH hc k1) (hoare_seq (krun_line hH hc k2) (hoare_seq (krun_line hH hc k3)
+    (hoare_seq (Tactics.hoare_weaken (fun _ h => h)
+      (fun t ht => (⟨G0, 0, ht, K0⟩ : ∃ G k, Line w G [] t ∧ KState ctx.calldata q E G k))
+      (fun _ h => h) (krun_line hH hc k4)) ?_)))) s hs
+  refine hoare_while hH hR.err (Ib := fun s => ∃ G k, Line w G [] s ∧ KState ctx.calldata q E G k ∧ k < q)
+    (fun s t ⟨G, k, hs, K⟩ k' e => ⟨G, k, line_stable _ _ _ s t hs k' e, K⟩) ?_ ?_
+  · intro s ⟨G, k, hs, K⟩
+    have kc : krun cv cds ctx.calldata (EvmDsl.eLt (ld 0x440) (ld 0x400)) (G, []) =
+        some (G, [if val G 1088 < val G 1024 then 1 else 0]) := rfl
+    refine Tactics.hoare_weaken (fun _ h => h) (fun t ht => ?_) (fun _ h => h)
+      (krun_sound (fns := fns) (rank := rank) (hidden := hidden) (w := w) hH hc _ kc) s hs
+    rw [K.wp, K.stop] at ht
+    have kq := K.kq
+    exact branch_line (fun hne u hu => ⟨G, k, hu, K, by simp at hne; omega⟩)
+      (fun h0 u hu => ⟨G, hu, by
+        have : k = q := by simp at h0; omega
+        exact this ▸ K⟩) ht
+  · intro s ⟨G, k, hs, K, hk⟩
+    exact Tactics.hoare_weaken (fun _ h => h) (fun t ⟨G', ht, K'⟩ => ⟨G', k + 1, ht, K'⟩) (fun _ h => h)
+      (leaf_step (w := w) hR hc K hk) s hs
+
+end Leaves
+
 #assert_std_axioms climb_rows climbAll_rows rootFromOpening_rows
 
 end Dreggference.Evm.Jsp2TreeCall
