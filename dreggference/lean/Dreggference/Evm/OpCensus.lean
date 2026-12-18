@@ -15,8 +15,9 @@ The forms and the hypotheses tested here are those of:
 * `TxTreeStmt.rootStmt` (a transaction whose top-level frame is a `RootRuns` hypothesis):
   `hto` (not a creation), `hauth` (no authorization list), `hpre` (the target is not a
   precompile), `hdel` (the target's code is not a delegation designator);
-* `TxTreeStmt.rootCore` for a set-code transaction whose authorization tuples skip or apply to
-  nonempty authorities (`TxAuth.Auths`);
+* `TxTreeStmt.rootCore` for a set-code transaction whose authorization tuples skip, or apply to
+  an authority absent from the state's map or one whose code write does not erase it
+  (`TxAuth.Auths`);
 * `TxPlainTmpl.plainStmt` (a value transfer to a codeless account): sender, target and coinbase
   distinct, no blob fee, the target not left empty;
 * `TxPlainTmpl.tmplStmt` / `tmplStmt_legacy` (an instance of the one plain-transfer template):
@@ -68,8 +69,8 @@ def txKind (tx : Jaune.Transaction) : String :=
 
 /-- Whether `rootCore` covers a set-code transaction's tuples (`TxAuth.Auths`), as Jaune's
 `authorizationStep` reads them on the state after preparation: each tuple is skipped, or applies
-to an authority that is not the empty account and whose code write does not erase it. `none` when
-covered, else why not. -/
+to an empty authority (absent under `NoEmpty`, which the census checks of the pre-state) or to one
+whose code write does not erase it. `none` when covered, else why not. -/
 def authCover (block : BlockContext) (st : State) (snd : Option Address) (tx : Jaune.Transaction) :
     Option String := Id.run do
   let mut w := match snd with | some s => st.incrementNonce s | none => st
@@ -82,8 +83,8 @@ def authCover (block : BlockContext) (st : State) (snd : Option Address) (tx : J
     | .ok a =>
       let acc := w.get a
       if !(acc.code.isEmpty || decide (isValidDelegation acc.code)) || acc.nonce != auth.nonce then continue
-      if decide acc.isEmpty then return some "a tuple applies to an empty authority (EIP-161 invariant)"
-      if auth.address = 0 && acc.nonce = 0 && acc.balance = 0 then return some "a tuple's code write erases its authority"
+      if !decide acc.isEmpty && auth.address = 0 && acc.nonce = 0 && acc.balance = 0 then
+        return some "a tuple's code write erases its authority"
       let code := if auth.address = 0 then .empty else (eoaDelegationMarker ++ auth.address.toBytes).toByteArray
       w := (w.setCode a code).incrementNonce a
   return none
