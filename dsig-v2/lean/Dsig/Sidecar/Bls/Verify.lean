@@ -26,11 +26,14 @@ besides the proof systems' soundness:
 
 `TableLinked` is what the sidecar's table pin establishes (`dsig-sidecar` `sidecar.rs`,
 `TablePin`): the epoch proof commits `T` as a second BaseFold vector beside its input, and both
-the epoch proof and the certificate proof hold the claim `Σ_c eq(ρ, c) Σ_j γ^j V[c, slots_j] =
-Σ_c eq(ρ, c) Σ_j γ^j T[c, j]` at their own `ρ, γ`, drawn after the commitments, each claim's two
-sides opened against the proof's own committed input and against `T`. A table row that differs
-in the two vectors makes the two sides differ as polynomials in `ρ, γ`, so the claim holds except
-with probability `(k + 1) / |F|` (Schwartz–Zippel; `k` copy bits). Every opening of `T` also opens
+the epoch proof and the certificate proof hold the claim `Σ_{c<n} eq(ρ, c) Σ_j γ^j V[c, slots_j] =
+Σ_{c<2^k} eq(ρ, c) Σ_j γ^j T[c, j]` at their own `ρ, γ`, drawn after the commitments, each claim's
+two sides opened against the proof's own committed input and against `T`. Each proof commits only
+its `n` copies: the input side is one term per region of a table slot
+(`Dsig.Sidecar.Succinct.pin_term`), and `Succinct.dense_sum` makes it the sum over `c < n`; `T`'s
+rows past `n` are zero. A row `c < n` that differs in the two vectors, or a nonzero row of `T` past
+`n`, makes the two sides differ as polynomials in `ρ, γ`, so the claim holds except with
+probability `(k + 1) / |F|` (Schwartz–Zippel; `k` copy bits). Every opening of `T` also opens
 `T` at the point `ζ` drawn after `T`'s root in the epoch proof, at the value the epoch proof
 fixed, so the openings in different proofs agree on one polynomial of `T`'s list-decoding list.
 
