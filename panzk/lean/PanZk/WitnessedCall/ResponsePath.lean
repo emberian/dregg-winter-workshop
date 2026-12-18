@@ -216,7 +216,9 @@ def keyDynProg (copyId id : Nat) : SemM (W .u64) := do
   requireW okLen
   let cid ← constW (BitVec.ofNat 64 copyId)
   let _ ← withGuard hit (callW cid key.1 sk.1 [bb, ps, key.2])
-  let j ← subKW d.1 1#64
+  -- On a hit `d = 0` and `j` is `0`, not `2 ^ 64 - 1`: the two byte reads stay at the keys' starts.
+  let j1 ← subKW d.1 1#64
+  let j ← muxW hit d.1 j1
   let jlt ← ltW j key.2
   let pa ← addW key.1 j
   let pb ← addW sk.1 j
@@ -308,7 +310,9 @@ theorem keyDyn_satisfies (book : SemBook) (copyId id : Nat) (hcid : copyId < 2 ^
     rcases hw with rfl | rfl | rfl <;> first | omega | (dsimp only; omega)) ?_
   intro _ n20 _ hn20 _ hcpT _
   refine (SemBWP.of_semWP (wp_subKW (by omega))).step ?_
-  intro j n21 _ _ ⟨hn21, hj, _, hjv⟩
+  intro j1 n21a _ _ ⟨hn21a, hj1, _, hj1v⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro j n21 _ _ ⟨hn21, hj, _, hjmv⟩
   refine (SemBWP.of_semWP (wp_ltW (by omega) (by omega))).step ?_
   intro jlt n22 _ _ ⟨hn22, hjlt, _, hjltv⟩
   refine (SemBWP.of_semWP (wp_addW (by omega) (by omega))).step ?_
@@ -388,6 +392,7 @@ theorem keyDyn_satisfies (book : SemBook) (copyId id : Nat) (hcid : copyId < 2 ^
     · -- it is not: the lengths differ, or a byte does
       have hhb : (V hit.id).getLsbD 0 = false := by rw [hhitb]; simpa using hd
       have hnb : (V nh.id).getLsbD 0 = true := by rw [hnhv, not_bit, hhb]; rfl
+      have hjv : V j.id = V d.1.id - 1#64 := by simp only [hjmv, hhb, hj1v, Bool.false_eq_true, ite_false]
       have h := hreqOk rfl
       rw [hokv, BitVec.getLsbD_or, hhb, Bool.false_or, hdiffv, BitVec.getLsbD_or, hlnev, not_bit, hlenb,
         hatjv, BitVec.getLsbD_and, hjltv, hbnev, not_bit, hbeqv, maskOf_getLsbD_zero, maskOf_getLsbD_zero,
