@@ -114,6 +114,29 @@ def Rec.within {α β : Type} (r : Rec α) (r' : Rec β) : Bool := (r.a - r'.a).
 def Rec.overlaps {α : Type} (r : Rec α) (a : Word) (n : Nat) : Bool :=
   (a - r.a).toNat < r.w.bytes || (r.a - a).toNat < n
 
+
+/-- `(x - y).toNat < n` with no number of 64 bits or more built. -/
+def subLt (x y : Word) (n : Nat) : Bool :=
+  if y.toNat ≤ x.toNat then x.toNat - y.toNat < n else 2 ^ 64 < n + (y.toNat - x.toNat)
+
+theorem subLt_eq (x y : Word) (n : Nat) : subLt x y n = decide ((x - y).toNat < n) := by
+  have hx := x.isLt; have hy := y.isLt
+  simp only [subLt, BitVec.toNat_sub]
+  split <;> (apply Bool.eq_iff_iff.2; simp only [decide_eq_true_eq]; omega)
+
+def Rec.coversN {α : Type} (r : Rec α) (x : Word) : Bool := subLt x r.a r.w.bytes
+def Rec.withinN {α β : Type} (r : Rec α) (r' : Rec β) : Bool :=
+  r.w.bytes ≤ r'.w.bytes && subLt r.a r'.a (r'.w.bytes - r.w.bytes + 1)
+def Rec.overlapsN {α : Type} (r : Rec α) (a : Word) (n : Nat) : Bool := subLt a r.a r.w.bytes || subLt r.a a n
+
+@[csimp] theorem Rec.covers_eq_N : @Rec.covers = @Rec.coversN := by
+  funext α r x; simp only [Rec.covers, Rec.coversN, subLt_eq]
+@[csimp] theorem Rec.within_eq_N : @Rec.within = @Rec.withinN := by
+  funext α β r r'; simp only [Rec.within, Rec.withinN, subLt_eq]
+  apply Bool.eq_iff_iff.2; simp only [decide_eq_true_eq, Bool.and_eq_true]; omega
+@[csimp] theorem Rec.overlaps_eq_N : @Rec.overlaps = @Rec.overlapsN := by
+  funext α r a n; simp only [Rec.overlaps, Rec.overlapsN, subLt_eq]
+
 def ones : Word := BitVec.allOnes 64
 
 /-- The ops written so far after `nin` inputs; the next op's register is `nin + ops.size`. -/
@@ -703,6 +726,29 @@ def liftN (cfg : Cfg) : Nat → St → List Bool → Option (St × List Bool)
   | n + 1, σ, dirs => do
     let (σ', dirs') ← liftOne cfg σ dirs
     liftN cfg n σ' dirs'
+
+/-- The 32 registers' symbols in a table. -/
+def regArr (f : Reg → Sym) : Array Sym := (List.finRange 32).toArray.map f
+
+theorem regArr_get (f : Reg → Sym) : (fun r : Reg => (regArr f)[r.val]!) = f := by
+  funext r
+  have hr := r.isLt
+  simp [regArr, getElem!_pos, hr]
+
+/-- `liftN` with the register file read from a table before each instruction (`St.set` adds one
+closure per write, so reading a register through the closures costs the region's length). -/
+def liftNF (cfg : Cfg) : Nat → St → List Bool → Option (St × List Bool)
+  | 0, σ, dirs => some (σ, dirs)
+  | n + 1, σ, dirs => do
+    let a := regArr σ.regs
+    let (σ', dirs') ← liftOne cfg { σ with regs := fun r => a[r.val]! } dirs
+    liftNF cfg n σ' dirs'
+
+@[csimp] theorem liftN_eq_F : @liftN = @liftNF := by
+  funext cfg n
+  induction n with
+  | zero => rfl
+  | succ n ih => funext σ dirs; simp only [liftN, liftNF, regArr_get, ih]
 
 /-- The value at entry of a register `Cfg.known` names. -/
 def Cfg.knownOf (cfg : Cfg) (r : Reg) : Option Word := (cfg.known.find? (·.1 = r)).map (·.2)
