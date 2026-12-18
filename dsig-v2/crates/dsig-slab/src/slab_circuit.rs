@@ -409,6 +409,7 @@ fn lower_arx<'c>(
 ) -> Result<Vec<ArxCo<'c>>, SlabCircuitError> {
     let groups = arx_groups(circuits);
     let mut arx_cos = Vec::with_capacity(groups.len());
+    let (mut copies, mut strided) = (0usize, 0usize);
     for (g, group) in groups.iter().enumerate() {
         let co = ArxCo::in_layout(group.program, layout, &format!("{prefix}arx_{g}"), group.capacity())
             .map_err(SlabCircuitError::Arx)?;
@@ -437,6 +438,7 @@ fn lower_arx<'c>(
                                 for &(bit, slot, len) in runs {
                                     let src = word_co.bit_position(layout, off + (i - first) * stride, bit);
                                     wiring.equal_run(src, co.word_position(layout, i, slot, 0), len);
+                                    copies += 1;
                                 }
                             }
                         }
@@ -448,6 +450,7 @@ fn lower_arx<'c>(
                             let dst = co.word_position(layout, lo, slot, 0);
                             let dst_stride = co.word_position(layout, lo + 1, slot, 0) - dst;
                             wiring.equal_strided(src, stride << 6, dst, dst_stride, hi - lo, len);
+                            strided += 1;
                         }
                     }
                 }
@@ -455,6 +458,10 @@ fn lower_arx<'c>(
             }
         }
         arx_cos.push(co);
+    }
+    if crate::slab::trace_enabled() {
+        let families: usize = groups.iter().flat_map(|g| &g.blocks).map(|&(c, k)| circuits[c].arx[k].families.len()).sum();
+        eprintln!("[slab] arx wiring: {} groups, {families} families, {copies} port copies, {strided} strided runs", groups.len());
     }
     Ok(arx_cos)
 }
@@ -1399,7 +1406,9 @@ impl LoadedSlabCircuit {
         if let Some(k) = (0..pub_io.len()).find(|&k| witness[self.pub_io_words[k]] != pub_io[k]) {
             return Err(SlabCircuitError::PubIoMismatch(k));
         }
+        let mut laps = crate::slab::PhaseTimer::start();
         let ext = self.extend(witness);
+        laps.lap("check: projections");
         let mut row_idx = 0usize;
         for blk in &self.system.blocks {
             let t_rows = blk.template_rows();
@@ -1419,6 +1428,7 @@ impl LoadedSlabCircuit {
         }) {
             return Err(SlabCircuitError::AndRowUnsatisfied(row_idx + i));
         }
+        laps.lap("check: AND rows");
         if let Some(i) = first_failing(self.mul_slots.len(), 1 << 12, |i| {
             let [lhs, rhs, lo, hi] = self.mul_slots[i];
             u128::from(ext[lhs]) * u128::from(ext[rhs]) == u128::from(ext[lo]) | (u128::from(ext[hi]) << 64)
@@ -1443,6 +1453,7 @@ impl LoadedSlabCircuit {
         }) {
             return Err(SlabCircuitError::MulRowUnsatisfied(self.mul_slots.len() + i));
         }
+        laps.lap("check: products and sums");
         if let Some(i) = first_failing(self.reads.len(), 1 << 10, |i| {
             let rd = &self.reads[i];
             let table = &self.tables[rd.table];
@@ -1450,11 +1461,13 @@ impl LoadedSlabCircuit {
         }) {
             return Err(SlabCircuitError::ShoutReadUnsatisfied(i));
         }
+        laps.lap("check: lookups");
         for (k, b) in self.arx.iter().enumerate() {
             if let Some(i) = first_failing(b.instances.len(), 1 << 6, |i| b.holds(witness, i)) {
                 return Err(SlabCircuitError::ArxUnsatisfied(k, i));
             }
         }
+        laps.lap("check: arx instances");
         for (k, b) in self.calls.iter().enumerate() {
             match b {
                 CallBlock::KeccakF(ports) => {
