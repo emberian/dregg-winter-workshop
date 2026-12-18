@@ -160,19 +160,26 @@ at once):
 | setup | slots/s | a slot under load | boxes for 400 ms slots (proved parts) | log |
 |---|---|---|---|---|
 | GPU, 1 worker, 16 threads | 0.120 queued at once; arrivals every 6.64 s keep a flat lag of 7 s | 8.6 s, of which about 2.3 s is the receiver's checks | 17 to 21 | `q4.log` |
-| GPU, 2 workers, 16 threads | none: the second prover runs out of device memory | | | `q2.log`, `f2.log` |
+| GPU, 1 worker, 16 threads, 6feb10283 | 0.136; arrivals every 9.2 s keep a lag of 9 s | 7.9 s | 18 | `gpu-stream-2/old-g1/gpu-w1.log` (load 21-29) |
+| GPU, 2 workers, 15 threads, 6feb10283 | 0.156 in one run (13.0 s a slot under load, queue busy 23%, 12.84 of 12.87 GB at the peak); out of device memory in the next | 13.0 s | 16, when it fits | `gpu-stream-2/g1-w2.log` (load 34), `old-g1/gpu-w2.log` |
+| GPU, 4 or 8 workers, 6feb10283 | none: out of device memory in an Ed25519 GKR session | | | `old-g1/gpu-w4.log`, `gpu-w8.log` |
 | CPU, 2 workers, 16 threads | 0.034 | 56.5 s | 73 | `c2.log` |
 
-With one worker the GPU service's queue holds work 16% of the time (2,695 jobs in 34.6 s, its
-thread busy 18%): the card waits on the host parts. Two workers would overlap them, but one
-worker's device memory already peaks at 9.4 GB of the card's 12 (the sidecar's resident
-domains, up to 5 GiB, and the buffer pool's idle buffers, up to 3 GiB, stay allocated between
-proofs), and the second prover's allocation fails (`vkAllocateMemory` -2, in the skip rows of
-the bank step at load 14 and in an Ed25519 GKR session at load 70). What bounds one card today
-is therefore its memory, not its kernels: at 16% of the queue a slot, one card's kernels and
-transfers would serve about six workers' slots, 1.3 s of queue time each, so 2.5 slots/s need
-the device time of about 3.3 such cards once the provers fit side by side, and then the host
-parts of the provers and witnesses set the box count (not measured with several workers yet).
+With one worker the GPU service's queue holds work 16 to 18% of the time (2,707 jobs in 31.5 s,
+its thread busy 20%): the card waits on the host parts. Since 6feb10283 an allocation the device
+refuses first gives back the idle buffer pool, then the sidecar's least recently used resident
+domains that no proof holds, and only then fails; the pool keeps a quarter of the card's memory
+divided among the provers holding a scope, the domains at most half of it. That is not enough
+for several provers: their live working sets, not the caches, fill the card. Two bank steps'
+skip rows (about 4 GB each) or an Ed25519 GKR session beside its 4 GiB domain in use pass
+12.9 GB, so two workers fit in one run (0.156 slots/s, 15% over one) and not in the next, and
+four or eight never. Fitting them needs admission: a prover's GPU scope reserves its peak
+device memory before it starts (gpuprover's gpu-vram works on it); a refused job cannot wait
+for memory on the service thread, since two provers each holding sessions would wait on each
+other. Even with them fitting, the gain is bounded by the host: at 18% of the queue a slot one
+card's kernels and transfers would serve about five workers' slots (1.3 s of queue a slot), so 2.5 slots/s need the
+device time of about 3.3 cards, and the host parts of the provers and witnesses set the box
+count. The workers x threads sweep on the CPU (1, 2, 4 workers) was not run.
 
 Before and after each change, on the rows it moves (the earlier figures are the table above
 and sb2's run of 0676114da at load 8; today's are `q3.log`, one host thread):
