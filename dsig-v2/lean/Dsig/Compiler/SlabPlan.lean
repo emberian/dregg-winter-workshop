@@ -32,14 +32,20 @@ proof is a function of (initial abstract state, plan), and soundness holds for e
   or the pool word of its constant. A link is the renaming, not a row. A slot holds only the
   template's words that are not renamed, in order, and the next slot starts after them, so a
   linked word and a constant are each committed once and the key's words have no holes. Each pin
-  is one row on an output word. The key is `none` when a template is missing or not flat, a link
-  count is not the template's input count, a link names an instance that is not earlier or an
+  is one row on an output word. The key is `none` when a template is missing or not flat, or
+  reads a word at or past its `numWords` (`readsIn`), a link count is not the template's input
+  count, a link names an instance that is not earlier or an
   output it does not have, two input ports on one word are linked to different words, or a pin
   names an output the template does not have. `planKey` is total and canonical: its arguments
   are the library and the instances, it takes no advice, and two receivers compute the same
   key. `planKey_sat`: any witness of the key makes every instance hold of the outputs it reads
   in that witness, because renaming by any map is a backward simulation (`renRow_sat`,
   `renMul_sat`, `renForm_sat`).
+* **Completeness.** `planKey_complete`: if the key exists and every instance holds of some
+  outputs `W`, the instances' own template witnesses assemble into a witness of the key
+  (`planWit`: the pool's constants, then each slot's words), whose outputs are `W`. It rests on
+  what the receiver's computation checks, not on hypotheses: slots are disjoint by construction,
+  and a template reading a word at or past its `numWords` gets no key.
 * **One rewriting.** `planCanon` is the `Canon` whose code is (initial abstract state, plan)
   and whose key is `planKey` of the expanded plan; its specification is that every state the
   initial abstract state describes runs to one the final abstract state describes, with every
@@ -48,8 +54,8 @@ proof is a function of (initial abstract state, plan), and soundness holds for e
   specification, or the proof system's failure event.
 
 `Small` discharges every hypothesis for a machine whose step XORs one of two constants: two
-tiers, their sum, the rewriting, and a three-region plan mixing both tiers whose key exists and
-has a witness.
+tiers, their sum, the rewriting, and a three-region plan mixing both tiers whose key exists, with
+its witness produced by `planKey_complete` from the instances' witnesses.
 
 ## What stays outside
 
@@ -59,8 +65,6 @@ has a witness.
 * The receiver's fast evaluator of the wiring value: it is `hw` of `plan_received`.
 * Memory between instances: a hand-off through memory goes through a read/write table whose
   records are ordinary ports of the instances, linked like any other word.
-* Completeness (template witnesses agreeing on linked words give a witness of `planKey`) is not
-  proved here; `Small` exhibits a witness for its plan.
 -/
 
 namespace Dsig.Compiler.SlabPlan
@@ -362,8 +366,19 @@ def mkSlot (pool : List Word) (base : Nat) (prev : List (List Nat)) (tm : Tmpl) 
   let outs := tm.outPorts.map ρ
   ⟨tm, base, free, ρ, outs, pins.map fun pn => eqConst (outs.getD pn.1 0) pn.2⟩
 
+/-- Every word a key reads: its public words, its rows' and multiplication rows' words, and its
+calls' ports. -/
+def keyWords (k : Key) : List Nat :=
+  k.base.pubIoWords ++ k.base.andRows.flatMap rowWords ++ k.base.mulRows.flatMap mulWords ++
+    k.calls.flatMap fun b => b.families.flatMap fun f =>
+      (List.range f.count).flatMap fun r => f.inWords r ++ f.outWords r
+
+/-- The key reads no word at or past its `numWords`. -/
+def readsIn (k : Key) : Bool := (keyWords k).all fun x => decide (x < k.base.numWords)
+
 /-- Place one instance at `base`, after instances whose outputs are `prev`. `none` when its
-template is missing or not flat, its link count is not the template's input count, a link names
+template is missing or not flat or reads a word at or past its
+`numWords`, its link count is not the template's input count, a link names
 a constant not in the pool, an instance that is not earlier or an output it does not have, two
 input ports on one word are linked to different words, or a pin names an output the template
 does not have. -/
@@ -372,7 +387,7 @@ def placeOne {T : Type} (lib : T → Option Tmpl) (pool : List Word) (base : Nat
   match lib i.tmpl with
   | none => none
   | some tm =>
-    if flatKey tm.key && i.links.length == tm.nin && decide (tm.nin ≤ tm.key.base.pubIoWords.length) &&
+    if flatKey tm.key && readsIn tm.key && i.links.length == tm.nin && decide (tm.nin ≤ tm.key.base.pubIoWords.length) &&
         (tm.ins.zip i.links).all (fun pl =>
           linkTarget pool prev pl.2 == some ((mkSlot pool base prev tm i.links i.pins).ρ pl.1)) &&
         i.pins.all (fun pn => decide (pn.1 < tm.key.base.pubIoWords.length - tm.nin))
@@ -423,7 +438,8 @@ def planOuts {T : Type} (lib : T → Option Tmpl) (insts : List (Inst T)) (w : N
 theorem placeOne_spec {T : Type} {lib : T → Option Tmpl} {pool : List Word} {base : Nat}
     {prev : List (List Nat)} {i : Inst T} {s : Slot} (h : placeOne lib pool base prev i = some s) :
     lib i.tmpl = some s.tm ∧ s = mkSlot pool base prev s.tm i.links i.pins ∧
-      flatKey s.tm.key = true ∧ i.links.length = s.tm.nin ∧
+      flatKey s.tm.key = true ∧ (∀ x ∈ keyWords s.tm.key, x < s.tm.key.base.numWords) ∧
+      i.links.length = s.tm.nin ∧
       s.tm.nin ≤ s.tm.key.base.pubIoWords.length ∧
       (∀ pl ∈ s.tm.ins.zip i.links, linkTarget pool prev pl.2 = some (s.ρ pl.1)) ∧
       (∀ pn ∈ i.pins, pn.1 < s.tm.key.base.pubIoWords.length - s.tm.nin) := by
@@ -433,10 +449,10 @@ theorem placeOne_spec {T : Type} {lib : T → Option Tmpl} {pool : List Word} {b
   · next tm htm =>
     split at h
     · next hc =>
-      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at hc
-      obtain ⟨⟨⟨⟨hf, hl⟩, hn⟩, hp⟩, hpin⟩ := hc
+      simp only [readsIn, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at hc
+      obtain ⟨⟨⟨⟨⟨hf, hr⟩, hl⟩, hn⟩, hp⟩, hpin⟩ := hc
       cases h
-      exact ⟨htm, rfl, hf, hl, hn, hp, hpin⟩
+      exact ⟨htm, rfl, hf, hr, hl, hn, hp, hpin⟩
     · cases h
 
 @[simp] theorem mkSlot_tm (pool : List Word) (base : Nat) (prev : List (List Nat)) (tm : Tmpl)
@@ -476,7 +492,7 @@ theorem slot_ok {T : Type} (R : Rels) (lib : T → Option Tmpl) (pool : List Wor
     (i : Inst T) (b : Nat) (hp : placeOne lib pool b ((ss.take k).map Slot.outs) i = some ss[k]) :
     i.Ok (libRel R lib) (fun j q => w (outWord ss j q)) k := by
   generalize hsdef : ss[k] = s at hp
-  obtain ⟨htm, hs, hflat, hl, hn, hport, _⟩ := placeOne_spec hp
+  obtain ⟨htm, hs, hflat, _, hl, hn, hport, _⟩ := placeOne_spec hp
   obtain ⟨⟨_, _, hand, hmul, _⟩, hcalls⟩ := hK
   have hsmem : s ∈ ss := hsdef ▸ List.getElem_mem hk
   have hand' : ∀ r ∈ poolRows pool ++ ss.flatMap (fun s => s.tm.key.base.andRows.map (renRow s.ρ) ++ s.rows),
@@ -589,6 +605,345 @@ theorem planKey_pub {T : Type} {lib : T → Option Tmpl} {insts : List (Inst T)}
   unfold planKey at h
   obtain ⟨ss, _, rfl⟩ := Option.map_eq_some_iff.1 h
   rfl
+
+/-! ## Completeness -/
+
+/-- Each slot starts where the previous one ends, the first at `b`. -/
+def Chain : Nat → List Slot → Prop
+  | _, [] => True
+  | b, s :: ss => s.base = b ∧ Chain (b + s.free.length) ss
+
+theorem place_chain {T : Type} (lib : T → Option Tmpl) (pool : List Word) :
+    ∀ (insts : List (Inst T)) (base : Nat) (prev : List (List Nat)) (ss : List Slot),
+      place lib pool base prev insts = some ss → Chain base ss
+  | [], _, _, ss, h => by
+    simp only [place, Option.some.injEq] at h
+    subst h
+    trivial
+  | i :: rest, base, prev, ss, h => by
+    simp only [place] at h
+    split at h
+    · cases h
+    · next s hs =>
+      split at h
+      · cases h
+      · next ss' hss =>
+        simp only [Option.some.injEq] at h
+        subst h
+        obtain ⟨_, hsl, -⟩ := placeOne_spec hs
+        exact ⟨by rw [hsl]; rfl, place_chain lib pool rest _ _ ss' hss⟩
+
+theorem chain_ge : ∀ (b : Nat) (ss : List Slot), Chain b ss → ∀ k (hk : k < ss.length), b ≤ ss[k].base
+  | _, [], _, k, hk => absurd hk (by simp)
+  | _, _ :: _, ⟨hb, _⟩, 0, _ => by simp [hb]
+  | b, s :: ss, ⟨_, hc⟩, k + 1, hk => by
+    have := chain_ge _ ss hc k (by simpa using hk)
+    simp only [List.getElem_cons_succ]
+    omega
+
+/-- The slots' words from each instance's template witness: slot word `base + r` of instance `k`
+holds `wk k (free[r])`. -/
+def slotWit (wk : Nat → Nat → Word) : Nat → List Slot → Nat → Word
+  | _, [], _ => 0
+  | k, s :: ss, x =>
+    if s.base ≤ x ∧ x < s.base + s.free.length then wk k (s.free.getD (x - s.base) 0)
+    else slotWit wk (k + 1) ss x
+
+theorem slotWit_at (wk : Nat → Nat → Word) : ∀ (b k₀ : Nat) (ss : List Slot), Chain b ss →
+    ∀ k (hk : k < ss.length) r, r < ss[k].free.length →
+      slotWit wk k₀ ss (ss[k].base + r) = wk (k₀ + k) (ss[k].free.getD r 0)
+  | _, _, [], _, k, hk, _, _ => absurd hk (by simp)
+  | _, k₀, s :: ss, _, 0, _, r, hr => by
+    simp only [List.getElem_cons_zero] at hr ⊢
+    simp [slotWit, hr]
+  | _, k₀, s :: ss, ⟨_, hc⟩, k + 1, hk, r, hr => by
+    have hk2 : k < ss.length := by simpa using hk
+    simp only [List.getElem_cons_succ] at hr ⊢
+    have hge := chain_ge _ ss hc k hk2
+    have hne : ¬(s.base ≤ ss[k].base + r ∧ ss[k].base + r < s.base + s.free.length) := by omega
+    simp only [slotWit, hne, ite_false]
+    rw [slotWit_at wk _ (k₀ + 1) ss hc k (by simpa using hk) r hr]
+    congr 1
+    omega
+
+/-- The plan's witness built from each instance's template witness: the pool's constants, then
+each slot's words. -/
+def planWit (pool : List Word) (ss : List Slot) (wk : Nat → Nat → Word) (x : Nat) : Word :=
+  if x < pool.length then pool.getD x 0 else slotWit wk 0 ss x
+
+theorem posOf_of_mem {α : Type} [DecidableEq α] (x : α) :
+    ∀ (l : List α), x ∈ l → ∃ p, posOf x l = some p
+  | [], h => by cases h
+  | y :: ys, h => by
+    simp only [posOf]
+    split
+    · exact ⟨0, rfl⟩
+    · next hy =>
+      rcases List.mem_cons.1 h with rfl | h
+      · exact absurd rfl hy
+      · obtain ⟨p, hp⟩ := posOf_of_mem x ys h
+        exact ⟨p + 1, by simp [hp]⟩
+
+theorem aliasOf_some {ins : List Nat} {al : List (Option Nat)} {i x : Nat}
+    (h : aliasOf ins al i = some x) :
+    ∃ p, ∃ (h₁ : p < ins.length) (h₂ : p < al.length), ins[p] = i ∧ al[p] = some x := by
+  unfold aliasOf at h
+  split at h
+  · next a y hf =>
+    cases h
+    have hp := List.find?_some hf
+    simp only [Bool.and_eq_true, beq_iff_eq] at hp
+    obtain ⟨p, hp', he⟩ := List.getElem_of_mem (List.mem_of_find?_eq_some hf)
+    rw [List.getElem_zip] at he
+    simp only [Prod.mk.injEq] at he
+    simp only [List.length_zip] at hp'
+    exact ⟨p, by omega, by omega, he.1.trans hp.1, he.2⟩
+  · cases h
+
+/-- A template's witness on (linked inputs ++ outputs) holds the linked values on its input
+ports and the outputs on its output ports. -/
+theorem tmpl_pub {R : Rels} {tm : Tmpl} {ins : List Word} {outs : Nat → Word} {v : Nat → Word}
+    (hs : tm.key.Sat R (ins ++ (List.range (tm.key.base.pubIoWords.length - tm.nin)).map outs) v)
+    (hl : ins.length = tm.nin) :
+    tm.ins.map v = ins ∧
+      tm.outPorts.map v = (List.range (tm.key.base.pubIoWords.length - tm.nin)).map outs := by
+  obtain ⟨⟨hlen, hpub, -⟩, -⟩ := hs
+  have hall : tm.key.base.pubIoWords.map v =
+      ins ++ (List.range (tm.key.base.pubIoWords.length - tm.nin)).map outs := by
+    apply List.ext_getElem
+    · simpa using hlen.symm
+    · intro m h₁ h₂
+      simp only [List.getElem_map]
+      exact hpub m h₂ (by simpa using h₁)
+  exact ⟨by rw [Tmpl.ins, List.map_take, hall, List.take_left' hl],
+    by rw [Tmpl.outPorts, List.map_drop, hall, List.drop_left' hl]⟩
+
+theorem mem_keyWords_pub {k : Key} {x : Nat} (h : x ∈ k.base.pubIoWords) : x ∈ keyWords k := by
+  simp only [keyWords, List.mem_append]
+  exact .inl (.inl (.inl h))
+
+/-- **Each template word's value in the plan's witness is the template witness's.** Every slot's
+word map sends each word of its template below `numWords` to a plan word that `planWit` fills
+with the instance's own witness at that word: its slot word directly, a pool word with the
+constant the template witness holds on the port, and an earlier instance's output word with that
+output (by induction over the instances). -/
+theorem slot_wit {T : Type} (lib : T → Option Tmpl) (insts : List (Inst T)) (pool : List Word)
+    (ss : List Slot) (hlen : ss.length = insts.length) (hchain : Chain pool.length ss)
+    (hplace : ∀ k (h₁ : k < insts.length) (h₂ : k < ss.length),
+      ∃ b, placeOne lib pool b ((ss.take k).map Slot.outs) insts[k] = some ss[k])
+    (R : Rels) (W : Outs) (wk : Nat → Nat → Word)
+    (hw : ∀ k (h₁ : k < insts.length) (h₂ : k < ss.length), ss[k].tm.key.Sat R
+      ((insts[k]).links.map (AVal.eval W) ++
+        (List.range (ss[k].tm.key.base.pubIoWords.length - ss[k].tm.nin)).map (W k)) (wk k)) :
+    ∀ N k (hk : k < ss.length), k < N → ∀ x, x < ss[k].tm.key.base.numWords →
+      planWit pool ss wk (ss[k].ρ x) = wk k x
+  | 0, _, _, hN, _, _ => absurd hN (Nat.not_lt_zero _)
+  | N + 1, k, hk, hN, x, hx => by
+    have hk' : k < insts.length := hlen ▸ hk
+    obtain ⟨b, hb⟩ := hplace k hk' hk
+    obtain ⟨_, hs, _, _, hl, _, hport, _⟩ := placeOne_spec hb
+    have hpubk := tmpl_pub (hw k hk' hk) (by simp [hl])
+    have hρ : ss[k].ρ = slotMap b ss[k].tm.ins
+        ((insts[k]).links.map (linkTarget pool ((ss.take k).map Slot.outs))) ss[k].free := by
+      rw [hs]; rfl
+    have hfree : ss[k].free = slotFree ss[k].tm.key.base.numWords ss[k].tm.ins
+        ((insts[k]).links.map (linkTarget pool ((ss.take k).map Slot.outs))) := by
+      rw [hs]; rfl
+    have hbase : ss[k].base = b := by rw [hs]; rfl
+    rw [hρ]
+    unfold slotMap
+    split
+    · next y hy =>
+      obtain ⟨p, hp1, hp2, hip, hal⟩ := aliasOf_some hy
+      rw [List.getElem_map] at hal
+      have hpl : p < (insts[k]).links.length := by simpa using hp2
+      have hval : wk k x = AVal.eval W ((insts[k]).links[p]) := by
+        have := congrArg (·[p]?) hpubk.1
+        simp only [List.getElem?_map, List.getElem?_eq_getElem hp1, List.getElem?_eq_getElem hpl,
+          Option.map_some, Option.some.injEq, hip] at this
+        exact this
+      rw [hval]
+      generalize hlp : (insts[k]).links[p] = l at hal
+      cases l with
+      | const c =>
+        obtain ⟨hlt, hc⟩ := posOf_spec c pool y hal
+        simp [planWit, hlt, List.getD_eq_getElem?_getD, hc, AVal.eval]
+      | out j q =>
+        obtain ⟨o, ho, hoq⟩ := Option.bind_eq_some_iff.1 hal
+        simp only [List.getElem?_map, List.getElem?_take, Option.map_eq_some_iff] at ho
+        split at ho
+        · next hjk =>
+          obtain ⟨t, ht, rfl⟩ := ho
+          have hj : j < ss.length := by omega
+          rw [List.getElem?_eq_getElem hj, Option.some.injEq] at ht
+          subst ht
+          have hj' : j < insts.length := hlen ▸ hj
+          obtain ⟨bj, hbj⟩ := hplace j hj' hj
+          obtain ⟨_, hsj, _, hreadsj, hlj, _, _, _⟩ := placeOne_spec hbj
+          have houtsj : ss[j].outs = ss[j].tm.outPorts.map ss[j].ρ := by rw [hsj]; rfl
+          have hpubj := tmpl_pub (hw j hj' hj) (by simp [hlj])
+          rw [houtsj, List.getElem?_map, Option.map_eq_some_iff] at hoq
+          obtain ⟨z, hz, rfl⟩ := hoq
+          obtain ⟨hzq, hzeq⟩ := List.getElem?_eq_some_iff.1 hz
+          subst hzeq
+          have hzlt : ss[j].tm.outPorts[q] < ss[j].tm.key.base.numWords :=
+            hreadsj _ (mem_keyWords_pub (List.mem_of_mem_drop (List.getElem_mem hzq)))
+          rw [slot_wit lib insts pool ss hlen hchain hplace R W wk hw N j hj (by omega) _ hzlt]
+          have := congrArg (·[q]?) hpubj.2
+          simp only [List.getElem?_map, List.getElem?_eq_getElem hzq, Option.map_some,
+            List.getElem?_range (by simpa [Tmpl.outPorts] using hzq), Option.some.injEq] at this
+          simpa [AVal.eval] using this
+        · simp at ho
+    · next hy =>
+      have hmem : x ∈ ss[k].free := by
+        rw [hfree]
+        exact List.mem_filter.2 ⟨List.mem_range.2 hx, by rw [hy]; rfl⟩
+      obtain ⟨r, hr⟩ := posOf_of_mem x _ hmem
+      obtain ⟨hrl, hrx⟩ := posOf_spec x _ r hr
+      have hge := chain_ge _ ss hchain k hk
+      rw [hr, Option.getD_some, ← hbase]
+      have hnot : ¬(ss[k].base + r < pool.length) := by omega
+      simp only [planWit, hnot, ite_false]
+      rw [slotWit_at wk _ 0 ss hchain k hk r hrl, Nat.zero_add, List.getD_eq_getElem?_getD,
+        List.getElem?_eq_getElem hrl, Option.getD_some, hrx]
+
+/-- **Every plan whose instances can hold has a witness of its key.** For every library and every
+list of instances: if `planKey` gives a key and every instance holds of some outputs `W` (its
+template proved of its linked inputs and its outputs, and its pins), then a witness of the key
+exists, and the outputs `planOuts` reads in it are `W` on every output the instance's template
+has. The witness is `planWit` of the instances' template witnesses. What makes this hold is
+checked by the receiver in `placeOne`, not assumed: slots are disjoint by construction, and a
+template that reads a word at or past its `numWords` (`readsIn`) gets no plan key. Who discharges
+the hypotheses: `h` is the prover's computation of the key; `hok` the prover's instance
+witnesses. -/
+theorem planKey_complete {T : Type} (R : Rels) (lib : T → Option Tmpl) (insts : List (Inst T))
+    (K : Key) (h : planKey lib insts = some K) (W : Outs)
+    (hok : ∀ k (hk : k < insts.length), (insts[k]).Ok (libRel R lib) W k) :
+    ∃ w, K.Sat R [] w ∧ ∀ k (hk : k < insts.length) (tm : Tmpl), lib (insts[k]).tmpl = some tm →
+      ∀ q, q < tm.key.base.pubIoWords.length - tm.nin → planOuts lib insts w k q = W k q := by
+  unfold planKey at h
+  obtain ⟨ss, hss, rfl⟩ := Option.map_eq_some_iff.1 h
+  have hss' := hss
+  unfold planSlots at hss'
+  obtain ⟨hlen, hplace0⟩ := place_spec lib _ insts _ [] ss hss'
+  have hplace : ∀ k (h₁ : k < insts.length) (h₂ : k < ss.length),
+      ∃ b, placeOne lib (constPool insts) b ((ss.take k).map Slot.outs) insts[k] = some ss[k] := by
+    intro k h₁ h₂
+    simpa using hplace0 k h₁ h₂
+  have hchain := place_chain lib _ insts _ [] ss hss'
+  have hlib : ∀ k (h₁ : k < insts.length) (h₂ : k < ss.length),
+      lib (insts[k]).tmpl = some ss[k].tm := fun k h₁ h₂ => by
+    obtain ⟨b, hb⟩ := hplace k h₁ h₂
+    exact (placeOne_spec hb).1
+  have hex : ∀ k (h₂ : k < ss.length), ∃ v, ss[k].tm.key.Sat R
+      ((insts[k]'(hlen ▸ h₂)).links.map (AVal.eval W) ++
+        (List.range (ss[k].tm.key.base.pubIoWords.length - ss[k].tm.nin)).map (W k)) v := by
+    intro k h₂
+    obtain ⟨⟨tm, htm, v, hv⟩, _⟩ := hok k (hlen ▸ h₂)
+    rw [hlib k _ h₂] at htm
+    cases htm
+    exact ⟨v, hv⟩
+  let wk : Nat → Nat → Word := fun k =>
+    if h₂ : k < ss.length then Classical.choose (hex k h₂) else fun _ => 0
+  have hwk : ∀ k (h₁ : k < insts.length) (h₂ : k < ss.length), ss[k].tm.key.Sat R
+      ((insts[k]).links.map (AVal.eval W) ++
+        (List.range (ss[k].tm.key.base.pubIoWords.length - ss[k].tm.nin)).map (W k)) (wk k) := by
+    intro k h₁ h₂
+    simp only [wk, h₂, ↓reduceDIte]
+    exact Classical.choose_spec (hex k h₂)
+  have hC : ∀ k (hk : k < ss.length) x, x < ss[k].tm.key.base.numWords →
+      planWit (constPool insts) ss wk (ss[k].ρ x) = wk k x := fun k hk x hx =>
+    slot_wit lib insts _ ss hlen hchain hplace R W wk hwk (k + 1) k hk (Nat.lt_succ_self k) x hx
+  -- per slot: its word bound, its outputs, its pins
+  have hfacts : ∀ k (hk : k < ss.length), (∀ x ∈ keyWords ss[k].tm.key, x < ss[k].tm.key.base.numWords) ∧
+      ss[k].outs = ss[k].tm.outPorts.map ss[k].ρ ∧
+      ss[k].rows = (insts[k]'(hlen ▸ hk)).pins.map (fun pn => eqConst (ss[k].outs.getD pn.1 0) pn.2) ∧
+      (∀ pn ∈ (insts[k]'(hlen ▸ hk)).pins, pn.1 < ss[k].tm.key.base.pubIoWords.length - ss[k].tm.nin) := by
+    intro k hk
+    obtain ⟨b, hb⟩ := hplace k (hlen ▸ hk) hk
+    obtain ⟨_, hs, _, hreads, _, _, _, hpin⟩ := placeOne_spec hb
+    exact ⟨hreads, by rw [hs]; rfl, by rw [hs]; rfl, hpin⟩
+  -- an output word of instance `k` holds `W k q`
+  have hout : ∀ k (hk : k < ss.length) q, q < ss[k].tm.key.base.pubIoWords.length - ss[k].tm.nin →
+      planWit (constPool insts) ss wk (ss[k].outs.getD q 0) = W k q := by
+    intro k hk q hq
+    obtain ⟨hreads, houts, -, -⟩ := hfacts k hk
+    have hk' : k < insts.length := hlen ▸ hk
+    obtain ⟨b, hb⟩ := hplace k hk' hk
+    have hpub := tmpl_pub (hwk k hk' hk) (by simp [(placeOne_spec hb).2.2.2.2.1])
+    have hq' : q < ss[k].tm.outPorts.length := by simpa [Tmpl.outPorts] using hq
+    rw [houts, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hq',
+      Option.map_some, Option.getD_some,
+      hC k hk _ (hreads _ (mem_keyWords_pub (List.mem_of_mem_drop (List.getElem_mem hq'))))]
+    have := congrArg (·[q]?) hpub.2
+    simp only [List.getElem?_map, List.getElem?_eq_getElem hq', Option.map_some,
+      List.getElem?_range hq, Option.some.injEq] at this
+    exact this
+  refine ⟨planWit (constPool insts) ss wk, ⟨⟨by simp [slotsKey], fun m hm => absurd hm (by simp), ?_, ?_, ?_⟩, ?_⟩, ?_⟩
+  · intro r hr
+    have hr' : r ∈ poolRows (constPool insts) ++
+        ss.flatMap fun s => s.tm.key.base.andRows.map (renRow s.ρ) ++ s.rows := by
+      simpa only [slotsKey, SlabCircuit.allAndRows, List.flatMap_nil, List.nil_append] using hr
+    rcases List.mem_append.1 hr' with hp | hsr
+    · obtain ⟨p, hpr, rfl⟩ := List.mem_map.1 hp
+      rw [eqConst_sat]
+      simp [planWit, List.mem_range.1 hpr]
+    · obtain ⟨s, hsm, hrs⟩ := List.mem_flatMap.1 hsr
+      obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hsm
+      have hk' : k < insts.length := hlen ▸ hk
+      obtain ⟨hreads, -, hrows, hpin⟩ := hfacts k hk
+      rcases List.mem_append.1 hrs with ht | hpr
+      · obtain ⟨r0, hr0, rfl⟩ := List.mem_map.1 ht
+        rw [renRow_sat]
+        have hblk := (hwk k hk' hk).1.2.2.1 r0 (by
+          simp only [SlabCircuit.allAndRows]
+          exact List.mem_append_right _ hr0)
+        refine (row_sat_congr fun x hx => ?_).2 hblk
+        refine hC k hk x (hreads x ?_)
+        simp only [keyWords, List.mem_append, List.mem_flatMap]
+        exact .inl (.inl (.inr ⟨r0, hr0, hx⟩))
+      · rw [hrows] at hpr
+        obtain ⟨pn, hpn, rfl⟩ := List.mem_map.1 hpr
+        rw [eqConst_sat, hout k hk pn.1 (hpin pn hpn)]
+        exact (hok k hk').2 pn hpn
+  · intro r hr
+    obtain ⟨s, hsm, hrs⟩ := List.mem_flatMap.1 hr
+    obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hsm
+    have hk' : k < insts.length := hlen ▸ hk
+    obtain ⟨hreads, -, -, -⟩ := hfacts k hk
+    obtain ⟨r0, hr0, rfl⟩ := List.mem_map.1 hrs
+    rw [renMul_sat]
+    refine (mul_sat_congr fun x hx => ?_).2 ((hwk k hk' hk).1.2.2.2.1 r0 hr0)
+    refine hC k hk x (hreads x ?_)
+    simp only [keyWords, List.mem_append, List.mem_flatMap]
+    exact .inl (.inr ⟨r0, hr0, hx⟩)
+  · intro rd hrd
+    simp [slotsKey, SlabCircuit.allShoutReads] at hrd
+  · intro bf hbf
+    obtain ⟨s, hsm, hbs⟩ := List.mem_flatMap.1 hbf
+    obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hsm
+    have hk' : k < insts.length := hlen ▸ hk
+    obtain ⟨hreads, -, -, -⟩ := hfacts k hk
+    obtain ⟨b0, hb0, rfl⟩ := List.mem_map.1 hbs
+    rw [renForm_sat]
+    intro f hf r hr
+    have hcall := (hwk k hk' hk).2 b0 hb0 f hf r hr
+    have hcong : ∀ l : List Nat, (∀ x ∈ l, x ∈ keyWords ss[k].tm.key) →
+        l.map (fun i => planWit (constPool insts) ss wk (ss[k].ρ i)) = l.map (wk k) :=
+      fun l hl => List.map_congr_left fun x hx => hC k hk x (hreads x (hl x hx))
+    have hin : ∀ x ∈ f.inWords r ++ f.outWords r, x ∈ keyWords ss[k].tm.key := by
+      intro x hx
+      simp only [keyWords, List.mem_append, List.mem_flatMap, List.mem_range]
+      exact .inr ⟨b0, hb0, f, hf, r, hr, List.mem_append.1 hx⟩
+    rw [hcong _ fun x hx => hin x (List.mem_append_left _ hx),
+      hcong _ fun x hx => hin x (List.mem_append_right _ hx)]
+    exact hcall
+  · intro k hk tm htm q hq
+    have hk2 : k < ss.length := hlen ▸ hk
+    rw [hlib k hk hk2, Option.some.injEq] at htm
+    subst htm
+    simp only [planOuts, hss, outWord, List.getElem?_eq_getElem hk2]
+    exact hout k hk2 q hq
 
 /-! ## One rewriting for the whole proof -/
 
@@ -730,12 +1085,57 @@ def insts : List (Inst (Unit ⊕ Unit)) :=
 
 example (R : Rels) : (tierSum R).expand code.1 0 code.2 = some (.out 2 0, insts) := rfl
 
-/-- The plan's witness: the pool word 0 holds the constant 7 and is instance 0's input; the
-outputs of instances 0, 1 and 2 are words 1, 2 and 3, each the next instance's input. -/
-def wit (i : Nat) : Word :=
-  [7, 7 ^^^ c₁, 7 ^^^ c₁ ^^^ c₂, 7 ^^^ c₁ ^^^ c₂ ^^^ c₁].getD i 0
-
 def key : Key := (planKey libSum insts).getD default
+
+/-- The XOR-`c` template proves `x` to `x ^^^ c`. -/
+theorem xorTmpl_rel_of (R : Rels) (c x : Word) (outs : Nat → Word) (h : outs 0 = x ^^^ c) :
+    (xorTmpl c).rel R [x] outs := by
+  refine ⟨fun i => if i = 0 then x else x ^^^ c, ⟨⟨by simp [xorTmpl], ?_, ?_, ?_, ?_⟩, ?_⟩⟩
+  · intro k hk hkw
+    match k, hkw with
+    | 0, _ => rfl
+    | 1, _ => simp [xorTmpl, h]
+  · intro r hr
+    simp only [xorTmpl, SlabCircuit.allAndRows, List.flatMap_nil, List.nil_append,
+      List.mem_singleton] at hr
+    subst hr
+    simp only [SlabAndRow.eqLin, SlabAndRow.Sat, SlabLin.eval, SlabLin.zero, SlabLin.xor,
+      SlabLin.word, SlabLin.const, List.foldl_cons, List.foldl_nil, List.cons_append,
+      List.nil_append, SlabShiftOp.eval, BitVec.and_self, BitVec.zero_xor]
+    simp only [Nat.one_ne_zero, ite_false, ite_true]
+    rw [BitVec.xor_eq_zero_iff, BitVec.xor_comm c, BitVec.xor_assoc, BitVec.xor_self,
+      BitVec.xor_zero]
+  · intro r hr
+    simp [xorTmpl] at hr
+  · intro rd hr
+    simp [xorTmpl, SlabCircuit.allShoutReads] at hr
+  · intro b hb
+    simp [xorTmpl] at hb
+
+/-- The run's words from 7: the outputs of instances 0, 1 and 2. -/
+def outs3 : Outs := fun k _ => [7 ^^^ c₁, 7 ^^^ c₁ ^^^ c₂, 7 ^^^ c₁ ^^^ c₂ ^^^ c₁].getD k 0
+
+/-- The plan has a key; `planKey_complete` turns the instances' own witnesses into a witness of
+it whose outputs are the run's words; and the rewriting's specification of the code follows
+from a proof under the key. -/
+example (R : Rels) : ∃ w, key.Sat R [] w ∧ planOuts libSum insts w 2 0 = 7 ^^^ c₁ ^^^ c₂ ^^^ c₁ ∧
+    (canon R).spec code [] := by
+  have hkey : planKey libSum insts = some key := by decide
+  have hok : ∀ k (hk : k < insts.length), (insts[k]).Ok (libRel R libSum) outs3 k := by
+    intro k hk
+    match k, hk with
+    | 0, _ => exact ⟨⟨xorTmpl c₁, rfl, xorTmpl_rel_of R _ _ _ (by decide)⟩, fun _ hp => by
+        simp [insts] at hp⟩
+    | 1, _ => exact ⟨⟨xorTmpl c₂, rfl, xorTmpl_rel_of R _ _ _ (by decide)⟩, fun _ hp => by
+        simp [insts] at hp⟩
+    | 2, _ => exact ⟨⟨xorTmpl c₁, rfl, xorTmpl_rel_of R _ _ _ (by decide)⟩, fun _ hp => by
+        simp [insts] at hp⟩
+  obtain ⟨w, hw, hout⟩ := planKey_complete R libSum insts key hkey outs3 hok
+  refine ⟨w, hw, hout 2 (by decide) (xorTmpl c₁) rfl 0 (by decide), ?_⟩
+  refine (canon R).sound code key ?_ [] ⟨w, hw⟩
+  show ((tierSum R).expand code.1 0 code.2).bind (fun r => planKey libSum r.2) = some key
+  rw [show (tierSum R).expand code.1 0 code.2 = some (.out 2 0, insts) from rfl]
+  exact hkey
 
 /-- A key of AND rows only, no public words, each row holding of `w`, as one check. -/
 def rowsOnly (k : Key) (w : Nat → Word) : Bool :=
@@ -743,41 +1143,15 @@ def rowsOnly (k : Key) (w : Nat → Word) : Bool :=
     k.calls.isEmpty &&
     k.base.allAndRows.all fun r => decide ((r.a.eval w &&& r.b.eval w) ^^^ r.c.eval w = 0#64)
 
-theorem rowsOnly_sat (R : Rels) (k : Key) (w : Nat → Word) (h : rowsOnly k w = true) :
-    k.Sat R [] w := by
-  simp only [rowsOnly, Bool.and_eq_true, List.isEmpty_iff, List.all_eq_true,
-    decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨hpub, hmul⟩, hrd⟩, hcalls⟩, hrows⟩ := h
-  refine ⟨⟨by simp [hpub], fun k hk => absurd hk (by simp), hrows, ?_, ?_⟩, ?_⟩
-  · intro r hr
-    rw [hmul] at hr
-    cases hr
-  · intro rd hr
-    rw [hrd] at hr
-    cases hr
-  · intro b hb
-    rw [hcalls] at hb
-    cases hb
-
-/-- The plan has a key, and the key a satisfying witness. -/
-example (R : Rels) : ∃ K w, planKey libSum insts = some K ∧ K.Sat R [] w :=
-  ⟨key, wit, by decide, rowsOnly_sat R key wit (by decide)⟩
-
-/-- The rewriting's specification of the code holds of a proof under its key. -/
-example (R : Rels) : (canon R).spec code [] := by
-  refine (canon R).sound code key ?_ [] ⟨wit, rowsOnly_sat R key wit (by decide)⟩
-  show ((tierSum R).expand code.1 0 code.2).bind (fun r => planKey libSum r.2) = some key
-  rw [show (tierSum R).expand code.1 0 code.2 = some (.out 2 0, insts) from rfl]
-  decide
+/-- On words (constant 7, then the three outputs) the run satisfies the key's rows, and a witness
+whose word 2 is not word 1 XOR `c₂` (instance 1 does not step) does not. -/
+example : rowsOnly key (fun i => [7, 7 ^^^ c₁, 7 ^^^ c₁ ^^^ c₂, 7 ^^^ c₁ ^^^ c₂ ^^^ c₁].getD i 0) = true ∧
+    rowsOnly key (fun i => [7, 7 ^^^ c₁, 0, 7 ^^^ c₁ ^^^ c₂ ^^^ c₁].getD i 0) = false := by decide
 
 /-- The key has the pool's row and the three templates' rows and nothing else, and four words: a
 linked input is the earlier output's word or the pool word itself, with no row copying it and no
 word left for it in its slot. -/
 example : key.base.andRows.length = 4 ∧ key.base.numWords = 4 := by decide
-
-/-- A witness whose word 2 is not word 1 XOR `c₂` (instance 1 does not step) does not satisfy
-the key. -/
-example : rowsOnly key (fun i => if i = 2 then 0 else wit i) = false := by decide
 
 /-- A link to a later instance has no key. -/
 example : planKey libSum [⟨.inl (), [.out 1 0], []⟩, ⟨.inl (), [.const 3], []⟩] = none := by decide
@@ -794,6 +1168,7 @@ example : ((planKey libSum [⟨.inl (), [.const 3], []⟩, ⟨.inr (), [.const 3
     ⟨.inl (), [.const 3], []⟩]).map fun k => (k.base.numWords, k.base.andRows.length)) =
     some (4, 4) := by decide
 
+
 end Small
 
 end Dsig.Compiler.SlabPlan
@@ -801,6 +1176,7 @@ end Dsig.Compiler.SlabPlan
 #assert_std_axioms Dsig.Compiler.SlabPlan.Tier.plan_run Dsig.Compiler.SlabPlan.Tier.sum
   Dsig.Compiler.SlabPlan.Tier.sumLib Dsig.Compiler.SlabPlan.renForm_sat
   Dsig.Compiler.SlabPlan.eqConst_sat Dsig.Compiler.SlabPlan.planKey_sat
+  Dsig.Compiler.SlabPlan.planKey_complete Dsig.Compiler.SlabPlan.slot_wit
   Dsig.Compiler.SlabPlan.planCanon Dsig.Compiler.SlabPlan.plan_received
-  Dsig.Compiler.SlabPlan.Small.xorTmpl_rel Dsig.Compiler.SlabPlan.Small.tierSum
-  Dsig.Compiler.SlabPlan.Small.canon Dsig.Compiler.SlabPlan.Small.rowsOnly_sat
+  Dsig.Compiler.SlabPlan.Small.xorTmpl_rel Dsig.Compiler.SlabPlan.Small.xorTmpl_rel_of
+  Dsig.Compiler.SlabPlan.Small.tierSum Dsig.Compiler.SlabPlan.Small.canon
