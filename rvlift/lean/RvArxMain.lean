@@ -8,8 +8,8 @@ more; runs of equal loop bodies longer than 4,096 instructions become instances 
 lift each segment's region into an `Arx.Prog 64` (`RvLift.Arx.lift`, with every register and byte
 the abstract state knows as a constant: `RvLift.Arx.segCfg`), and write `OUTDIR/seg<i>.arxp` and
 `OUTDIR/plan.txt`: the ELF's SHA-256, the public output, per segment its region and sources, per
-instance its links and pins. It checks that the receiver's `RvLift.Arx.expand` computes the same
-instances from the plan (`Tier.expand` of the segment tier `RvLift.Arx.liftTier`) and that the run
+instance its links and pins. It checks that the receiver's expansion of the plan (`Tier.expand` of the segment tier
+`RvLift.Arx.liftTier`) computes the same instances and that the run
 ends at the exit call with code `0` and the whole output (`RvLift.Arx.AState.exits`), which is what
 `RvLift.Arx.plan_sound` and `RvLift.Arx.whole_received` need.
 -/
