@@ -77,18 +77,25 @@ pub fn public_bits(qx: &[u8; 32], qy: &[u8; 32], e: &[u8; 32], r: &[u8; 32], s: 
     out
 }
 
-/// A batch prover for `n` secp256k1 signatures at `profile`.
+/// A batch prover for `n` secp256k1 signatures at `profile`, its opening at `rate`: the proof's
+/// [`crate::Destination`] or, to measure, a [`BatchRate`].
 pub fn batch<S: Scalar<Base = FpSecp256k1>>(
     n: usize,
     profile: CircleP256Profile,
+    rate: impl Into<BatchRate>,
 ) -> Result<Sidecar<FpSecp256k1>, SidecarError> {
-    Sidecar::new::<S>(SECP256K1_QCIR, n, profile)
+    Sidecar::new::<S>(SECP256K1_QCIR, n, profile, rate)
 }
 
 /// A prover for `n` signatures in linked mode ([`crate::linked`]): every copy's public bits (the
-/// circuit's `linkRange`) tied to the binary prover by the parity link, nothing pinned.
-pub fn linked<S: Scalar<Base = FpSecp256k1>>(n: usize, profile: CircleP256Profile) -> Result<Sidecar<FpSecp256k1>, SidecarError> {
-    Sidecar::new_linked::<S>(SECP256K1_QCIR, n, profile, Opening::Batch(BatchRate::Sixteenth))
+/// circuit's `linkRange`) tied to the binary prover by the parity link, nothing pinned. Its batch
+/// opening is at `rate`, as [`batch`]'s.
+pub fn linked<S: Scalar<Base = FpSecp256k1>>(
+    n: usize,
+    profile: CircleP256Profile,
+    rate: impl Into<BatchRate>,
+) -> Result<Sidecar<FpSecp256k1>, SidecarError> {
+    Sidecar::new_linked::<S>(SECP256K1_QCIR, n, profile, Opening::Batch(rate.into()))
 }
 
 #[cfg(test)]
@@ -124,7 +131,7 @@ mod tests {
         let copies = parse_witnesses(EIP155_WIT).unwrap();
         assert_eq!(copies.len(), 1);
         let copies = vec![copies[0].clone(), copies[0].clone()];
-        let sc = batch::<S>(2, profile).unwrap();
+        let sc = batch::<S>(2, profile, crate::Destination::Offchain).unwrap();
         assert_eq!(sc.circuit.in_size, IN_SIZE);
         assert_eq!(sc.circuit.pub_bits.len(), PUBLIC_BITS);
         let mut rng = XofRng::from_seed([0x1c; 32]);
@@ -163,7 +170,7 @@ mod tests {
         use crate::parity_link::{challenges, macs};
         let copy = parse_witnesses(EIP155_WIT).unwrap().remove(0);
         let copies = vec![copy.clone(), copy];
-        let sc = linked::<S>(2, profile).unwrap();
+        let sc = linked::<S>(2, profile, crate::Destination::Offchain).unwrap();
         assert!(sc.pins.is_empty());
         let Some(LinkedSlots::Parity { shape, .. }) = sc.link() else { panic!("a batch links by parity") };
         let mut rng = XofRng::from_seed([0x1d; 32]);

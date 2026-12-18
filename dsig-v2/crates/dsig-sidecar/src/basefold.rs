@@ -127,21 +127,42 @@ pub const BATCH_FOLD_STEP: usize = 3;
 /// `log2` of the clear coefficient count in the batch schedules.
 pub const BATCH_FINAL_LOG: usize = 3;
 
-/// The code rate of a batch opening ([`CircleBaseFoldParams::batch_at`]). Production uses
-/// [`BatchRate::Sixteenth`] ([`CircleBaseFoldParams::batch`]); the others exist to measure the
-/// trade between encoding work (the code length) and queries.
+/// Where a proof goes (`Dsig.ConcreteSecurity.BinPcsPlan.Destination`, the binary-field side's
+/// vocabulary), which sets its batch rate ([`BatchRate::for_destination`]).
+pub use dsig_binfield::pcs_plan::Destination;
+
+/// The code rate of a batch opening ([`CircleBaseFoldParams::batch_at`]). A proof's rate follows
+/// from its [`Destination`] (`EcfftSchedules.batchLogInvRate`): [`BatchRate::Sixteenth`] on chain,
+/// where the verifier pays for every byte, [`BatchRate::Quarter`] off chain, where prover time is
+/// what matters. [`BatchRate::Eighth`] exists to measure the trade between encoding work (the code
+/// length) and queries. Every constructor that lays out a batch takes `impl Into<BatchRate>`: a
+/// destination or, to measure, a rate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchRate {
-    /// Rate `1/4`.
+    /// Rate `1/4`, off chain.
     Quarter,
     /// Rate `1/8`.
     Eighth,
-    /// Rate `1/16`, the batch default.
+    /// Rate `1/16`, on chain.
     Sixteenth,
+}
+
+impl From<Destination> for BatchRate {
+    fn from(dest: Destination) -> Self {
+        Self::for_destination(dest)
+    }
 }
 
 impl BatchRate {
     pub const ALL: [BatchRate; 3] = [BatchRate::Sixteenth, BatchRate::Eighth, BatchRate::Quarter];
+
+    /// The rate of a proof going to `dest` (`EcfftSchedules.batchLogInvRate`).
+    pub const fn for_destination(dest: Destination) -> Self {
+        match dest {
+            Destination::Chain => BatchRate::Sixteenth,
+            Destination::Offchain => BatchRate::Quarter,
+        }
+    }
 
     /// `log2` of the inverse rate.
     pub const fn log_inv_rate(self) -> usize {
@@ -164,15 +185,17 @@ impl BatchRate {
 }
 
 impl CircleBaseFoldParams {
-    /// The batch schedules over elliptic-curve FFT domains (`EcfftSchedules.everyday80Batch`,
-    /// `standard128Batch`): rate `1/16`, 16-point base fibers, `m = 2` (101 queries) or `m = 16`
-    /// (130 queries), multi-round with [`BATCH_FOLD_STEP`] and [`BATCH_FINAL_LOG`].
-    pub const fn batch(profile: CircleP256Profile, log_deg: usize) -> Self {
-        Self::batch_at(profile, log_deg, BatchRate::Sixteenth)
+    /// The batch schedule of a proof going to `dest` (`EcfftSchedules.batch80`, `batch128`, checked
+    /// for every admitted size by `destination_batch_checked_every_size`): 16-point base fibers,
+    /// multi-round with [`BATCH_FOLD_STEP`] and [`BATCH_FINAL_LOG`], at rate `1/16` on chain and
+    /// `1/4` off chain.
+    pub const fn batch(profile: CircleP256Profile, log_deg: usize, dest: Destination) -> Self {
+        Self::batch_at(profile, log_deg, BatchRate::for_destination(dest))
     }
 
     /// The batch schedule at `rate` (`EcfftSchedules.batchAt80`, `batchAt128`, checked for every
-    /// admitted size by `rate_schedules_checked_every_size`, query counts least by
+    /// admitted size by `destination_batch_checked_every_size` at `1/16` and `1/4` and
+    /// `rate_schedules_checked_every_size` at `1/8`, query counts least by `batch_queries_tight` and
     /// `rate_queries_tight`). `(queries, m)`: `Everyday80` `(101, 2)`, `(132, 3)`, `(203, 4)` at
     /// `1/16`, `1/8`, `1/4`; `Standard128` `(130, 16)`, `(175, 16)`, `(266, 16)`.
     pub const fn batch_at(profile: CircleP256Profile, log_deg: usize, rate: BatchRate) -> Self {
@@ -2005,17 +2028,18 @@ mod tests {
     /// The multi-round mode over the symmetric circle domain.
     #[test]
     fn multi_round_roundtrip_over_circle_domain() {
-        run_roundtrip::<Fp256>(CircleBaseFoldParams::batch(CircleP256Profile::Everyday80, 14));
-        run_roundtrip::<Fp256Ext2>(CircleBaseFoldParams::batch(CircleP256Profile::Standard128, 14));
+        for dest in [Destination::Chain, Destination::Offchain] {
+            run_roundtrip::<Fp256>(CircleBaseFoldParams::batch(CircleP256Profile::Everyday80, 14, dest));
+            run_roundtrip::<Fp256Ext2>(CircleBaseFoldParams::batch(CircleP256Profile::Standard128, 14, dest));
+        }
     }
 
-    /// The batch schedules at rates `1/8` and `1/4` prove, verify and refuse changed proofs.
+    /// The batch schedules at rate `1/8`, which only measurements use, prove, verify and refuse
+    /// changed proofs.
     #[test]
-    fn batch_rates_roundtrip_over_circle_domain() {
-        for rate in [BatchRate::Eighth, BatchRate::Quarter] {
-            run_roundtrip::<Fp256>(CircleBaseFoldParams::batch_at(CircleP256Profile::Everyday80, 14, rate));
-            run_roundtrip::<Fp256Ext2>(CircleBaseFoldParams::batch_at(CircleP256Profile::Standard128, 14, rate));
-        }
+    fn batch_rate_eighth_roundtrips_over_circle_domain() {
+        run_roundtrip::<Fp256>(CircleBaseFoldParams::batch_at(CircleP256Profile::Everyday80, 14, BatchRate::Eighth));
+        run_roundtrip::<Fp256Ext2>(CircleBaseFoldParams::batch_at(CircleP256Profile::Standard128, 14, BatchRate::Eighth));
     }
 
     /// The multi-round mode over the elliptic-curve FFT tree of `2^255 - 19` at the batch
@@ -2023,9 +2047,9 @@ mod tests {
     /// one-round mode would send.
     #[test]
     fn multi_round_roundtrip_over_ecfft_25519() {
-        for log_deg in [14, 18] {
-            let e80 = CircleBaseFoldParams::batch(CircleP256Profile::Everyday80, log_deg);
-            let s128 = CircleBaseFoldParams::batch(CircleP256Profile::Standard128, log_deg);
+        for (log_deg, dest) in [(14, Destination::Chain), (18, Destination::Chain), (14, Destination::Offchain)] {
+            let e80 = CircleBaseFoldParams::batch(CircleP256Profile::Everyday80, log_deg, dest);
+            let s128 = CircleBaseFoldParams::batch(CircleP256Profile::Standard128, log_deg, dest);
             let e80_bytes = run_roundtrip::<Fp25519>(e80);
             let s128_bytes = run_roundtrip::<Fp25519Ext2>(s128);
             if log_deg == 18 {

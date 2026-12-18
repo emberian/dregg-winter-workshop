@@ -99,10 +99,10 @@ fn step_proof(circuit: &LoadedSlabCircuit, vec: &[u8], seed: u8) -> (Vec<u64>, u
     let profile = BinZkProfile::Everyday80;
     let mut rng = XofRng::from_seed([seed; 32]);
     let t = Instant::now();
-    let proof = prove_slab_circuit(circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap();
+    let proof = prove_slab_circuit(circuit, &io, &witness, CONTEXT, profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
     let prove_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    verify_slab_circuit(circuit, &io, CONTEXT, profile, &proof).unwrap();
+    verify_slab_circuit(circuit, &io, CONTEXT, profile, dsig_binfield::Destination::Offchain, &proof).unwrap();
     let verify_ms = t.elapsed().as_secs_f64() * 1e3;
     (io, proof.byte_len(), prove_ms, verify_ms)
 }
@@ -113,8 +113,8 @@ fn recorded_mainnet_updates_verify_with_their_aggregates_proved() {
     let step = LoadedSlabCircuit::from_slcl_bytes(&read("eth_step.slcl")).unwrap();
     let t = Instant::now();
     let profile = CircleP256Profile::Everyday80;
-    let epoch = BlsEpoch::new::<FpBls381>(512, profile).unwrap();
-    let cert = BlsCertificate::new::<FpBls381>(512, profile).unwrap();
+    let epoch = BlsEpoch::new::<FpBls381>(512, profile, dsig_sidecar::Destination::Offchain).unwrap();
+    let cert = BlsCertificate::new::<FpBls381>(512, profile, dsig_sidecar::Destination::Offchain).unwrap();
     println!("BLS provers for 512 keys set up in {:?}", t.elapsed());
     let mut store: Option<Vec<u64>> = None;
     // The period's epoch: the committee root, its proof's table (the prover's) and commitment (the

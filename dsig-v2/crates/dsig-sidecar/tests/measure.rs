@@ -162,6 +162,19 @@ fn run_batch<B: dsig_sidecar::PrimeField, S: dsig_sidecar::Scalar<Base = B>>(
     );
 }
 
+/// The batch rate a measurement proves at: `SIDECAR_RATE` (`4`, `8` or `16`), or the off-chain rate
+/// (`1/4`, `Destination::Offchain`) when it is unset.
+fn env_rate() -> (dsig_sidecar::BatchRate, usize) {
+    use dsig_sidecar::{BatchRate, Destination};
+    match std::env::var("SIDECAR_RATE") {
+        Ok(r) => {
+            let inv: usize = r.parse().expect("SIDECAR_RATE");
+            (BatchRate::from_inverse(inv).expect("SIDECAR_RATE is 4, 8 or 16"), inv)
+        }
+        Err(_) => (BatchRate::for_destination(Destination::Offchain), 4),
+    }
+}
+
 fn batch_sizes(var: &str) -> Vec<usize> {
     std::env::var(var)
         .ok()
@@ -171,7 +184,7 @@ fn batch_sizes(var: &str) -> Vec<usize> {
 
 /// Ed25519 batches (`ED25519_N`, both profiles, or `ED25519_PROFILE` = `everyday80` |
 /// `standard128` for one profile per process, so the peak resident set is that profile's), at the
-/// batch opening's rate `SIDECAR_RATE` (`16`, the default, `8` or `4`). The witnesses are
+/// batch opening's rate `SIDECAR_RATE` (`4`, `8` or `16`; unset, off chain's `1/4`). The witnesses are
 /// `ed25519_vectors.wit` repeated, or with `ED25519_SLOT=<slot>` the signatures of a captured
 /// mainnet slot (`circuits/ed25519_<slot>.wit`, `scripts/emit-all dsig/ed25519-slots`), `ED25519_N`
 /// defaulting to all of them. `ED25519_LINKED=1` proves in linked mode instead: `A_enc`, `R_enc`
@@ -197,8 +210,7 @@ fn measure_ed25519_batch() {
     } else {
         batch_sizes("ED25519_N")
     };
-    let inv: usize = std::env::var("SIDECAR_RATE").map(|r| r.parse().expect("SIDECAR_RATE")).unwrap_or(16);
-    let rate = BatchRate::from_inverse(inv).expect("SIDECAR_RATE is 16, 8 or 4");
+    let (rate, inv) = env_rate();
     let label = format!("{label} rate 1/{inv}");
     let only = std::env::var("ED25519_PROFILE").ok();
     let linked = std::env::var("ED25519_LINKED").is_ok_and(|v| v == "1");
@@ -235,14 +247,14 @@ fn measure_ed25519_batch() {
             if linked {
                 linked_run::<Fp25519>(&label, &real, n, CircleP256Profile::Everyday80, rate);
             } else {
-                run_batch::<Fp25519, Fp25519>(&label, |n, p| Sidecar::new_at_rate::<Fp25519>(ED25519_QCIR, n, p, rate).unwrap(), &real, n, CircleP256Profile::Everyday80);
+                run_batch::<Fp25519, Fp25519>(&label, |n, p| Sidecar::new::<Fp25519>(ED25519_QCIR, n, p, rate).unwrap(), &real, n, CircleP256Profile::Everyday80);
             }
         }
         if only.as_deref() != Some("everyday80") {
             if linked {
                 linked_run::<Fp25519Ext2>(&label, &real, n, CircleP256Profile::Standard128, rate);
             } else {
-                run_batch::<Fp25519, Fp25519Ext2>(&label, |n, p| Sidecar::new_at_rate::<Fp25519Ext2>(ED25519_QCIR, n, p, rate).unwrap(), &real, n, CircleP256Profile::Standard128);
+                run_batch::<Fp25519, Fp25519Ext2>(&label, |n, p| Sidecar::new::<Fp25519Ext2>(ED25519_QCIR, n, p, rate).unwrap(), &real, n, CircleP256Profile::Standard128);
             }
         }
     }
@@ -256,10 +268,10 @@ fn measure_secp256k1_batch() {
 
     let real = parse_witnesses(include_bytes!("../circuits/secp256k1_eip155.wit")).unwrap();
     for n in batch_sizes("SECP256K1_N") {
-        run_batch::<FpSecp256k1, FpSecp256k1>("secp256k1", |n, p| batch::<FpSecp256k1>(n, p).unwrap(), &real, n, CircleP256Profile::Everyday80);
+        run_batch::<FpSecp256k1, FpSecp256k1>("secp256k1", |n, p| batch::<FpSecp256k1>(n, p, env_rate().0).unwrap(), &real, n, CircleP256Profile::Everyday80);
         run_batch::<FpSecp256k1, FpSecp256k1Ext2>(
             "secp256k1",
-            |n, p| batch::<FpSecp256k1Ext2>(n, p).unwrap(),
+            |n, p| batch::<FpSecp256k1Ext2>(n, p, env_rate().0).unwrap(),
             &real,
             n,
             CircleP256Profile::Standard128,
@@ -279,7 +291,7 @@ fn measure_secp256k1_linked() {
 
     fn one<S: dsig_sidecar::Scalar<Base = FpSecp256k1>>(real: &[Vec<FpSecp256k1>], n: usize, profile: CircleP256Profile) {
         let copies: Vec<Vec<FpSecp256k1>> = (0..n).map(|i| real[i % real.len()].clone()).collect();
-        let sc = linked::<S>(n, profile).unwrap();
+        let sc = linked::<S>(n, profile, env_rate().0).unwrap();
         let run = || {
             let mut rng = XofRng::from_seed([0x42; 32]);
             let t = Instant::now();
@@ -433,7 +445,7 @@ fn measure_bls12381_aggregate() {
     use dsig_sidecar::fields::{FpBls381, FpBls381Ext2};
 
     fn run<S: dsig_sidecar::Scalar<Base = FpBls381>>(profile: CircleP256Profile) {
-        let psc = pairing::<S>(profile).unwrap();
+        let psc = pairing::<S>(profile, env_rate().0).unwrap();
         let pcopies = parse_witnesses(include_bytes!("../circuits/bls_pairing_sepolia.wit"), psc.circuit.in_size).unwrap();
         let p = timed::<FpBls381, S>("pairing", &psc, &pcopies, &[]);
         for n in batch_sizes("BLS_N") {
@@ -446,8 +458,8 @@ fn measure_bls12381_aggregate() {
                 }
             };
             let Some((kcopies, ccopies)) = bls_workload(keys, cert, n) else { continue };
-            let (_, _, _, table) = timed_epoch::<S>(&epoch_batch::<S>(n, profile).unwrap(), &kcopies);
-            let c = timed_cert::<S>(&cert_batch::<S>(n, profile).unwrap(), &ccopies, &table);
+            let (_, _, _, table) = timed_epoch::<S>(&epoch_batch::<S>(n, profile, env_rate().0).unwrap(), &kcopies);
+            let c = timed_cert::<S>(&cert_batch::<S>(n, profile, env_rate().0).unwrap(), &ccopies, &table);
             println!(
                 "bls12381 certificate {:12} n={n:5}: prove {:9.1} ms | verify {:8.1} ms | {:9} B | peak RSS {}",
                 profile.name(),
@@ -476,7 +488,7 @@ fn measure_bls12381_aggregate() {
 #[test]
 #[ignore = "measurement"]
 fn measure_bls_rate() {
-    use dsig_sidecar::bls12381::{cert_batch_at, epoch_batch_at, pairing_at, parse_witnesses};
+    use dsig_sidecar::bls12381::{cert_batch, epoch_batch, pairing, parse_witnesses};
     use dsig_sidecar::fields::{FpBls381, FpBls381Ext2};
     use dsig_sidecar::BatchRate;
 
@@ -491,9 +503,9 @@ fn measure_bls_rate() {
             other => panic!("BLS_WORKLOAD {other}: aggregate512 or alpenglow644"),
         };
         let (kcopies, ccopies) = bls_workload(keys, cert, n).expect("lake exe sidecar-emit writes the witnesses");
-        let esc = epoch_batch_at::<S>(n, profile, rate).unwrap();
-        let csc = cert_batch_at::<S>(n, profile, rate).unwrap();
-        let psc = pairing_at::<S>(profile, rate).unwrap();
+        let esc = epoch_batch::<S>(n, profile, rate).unwrap();
+        let csc = cert_batch::<S>(n, profile, rate).unwrap();
+        let psc = pairing::<S>(profile, rate).unwrap();
         let pcopies = parse_witnesses(include_bytes!("../circuits/bls_pairing_sepolia.wit"), psc.circuit.in_size).unwrap();
         for round in ["cold", "warm"] {
             let (ep, ev, eb, table) = timed_epoch::<S>(&esc, &kcopies);
@@ -539,9 +551,9 @@ fn measure_alpenglow_certificate() {
 
     fn run<S: dsig_sidecar::Scalar<Base = FpBls381>>(profile: CircleP256Profile, n: usize) {
         let Some((kcopies, ccopies)) = bls_workload("bls_keys_1000.wit", "bls_cert_1000.wit", n) else { return };
-        let esc = epoch_batch::<S>(n, profile).unwrap();
-        let csc = cert_batch::<S>(n, profile).unwrap();
-        let psc = pairing::<S>(profile).unwrap();
+        let esc = epoch_batch::<S>(n, profile, env_rate().0).unwrap();
+        let csc = cert_batch::<S>(n, profile, env_rate().0).unwrap();
+        let psc = pairing::<S>(profile, env_rate().0).unwrap();
         let pcopies = parse_witnesses(include_bytes!("../circuits/bls_pairing_sepolia.wit"), psc.circuit.in_size).unwrap();
         let mut agg = (0.0, 0.0, 0);
         let mut epoch = (0.0, 0.0, 0);

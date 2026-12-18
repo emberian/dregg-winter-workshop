@@ -15,7 +15,7 @@
 //! Witnesses come from the Lean witness generator (`Dsig.Sidecar.Ed25519.Witness.witness`), as
 //! `inSize` field elements of 32 little-endian bytes per signature (`circuits/*.wit`).
 
-use crate::basefold::CircleP256Profile;
+use crate::basefold::{BatchRate, CircleP256Profile};
 use crate::field::{PrimeField, Scalar};
 use crate::fields::Fp25519;
 use crate::sidecar::{Sidecar, SidecarError};
@@ -112,9 +112,14 @@ pub fn verify_batch<S: Scalar<Base = Fp25519>>(
     sc.verify(&bits, proof)
 }
 
-/// A batch prover for `n` Ed25519 signatures at `profile`.
-pub fn batch<S: Scalar<Base = Fp25519>>(n: usize, profile: CircleP256Profile) -> Result<Sidecar<Fp25519>, SidecarError> {
-    Sidecar::new::<S>(ED25519_QCIR, n, profile)
+/// A batch prover for `n` Ed25519 signatures at `profile`, its opening at `rate`: the proof's
+/// [`crate::Destination`] or, to measure, a [`BatchRate`].
+pub fn batch<S: Scalar<Base = Fp25519>>(
+    n: usize,
+    profile: CircleP256Profile,
+    rate: impl Into<BatchRate>,
+) -> Result<Sidecar<Fp25519>, SidecarError> {
+    Sidecar::new::<S>(ED25519_QCIR, n, profile, rate)
 }
 
 #[cfg(test)]
@@ -140,7 +145,7 @@ mod tests {
     fn prove_three<S: Scalar<Base = Fp25519>>(profile: CircleP256Profile) {
         let copies = parse_witnesses(VECTORS_WIT).unwrap();
         assert_eq!(copies.len(), 3);
-        let sc = batch::<S>(3, profile).unwrap();
+        let sc = batch::<S>(3, profile, crate::Destination::Offchain).unwrap();
         assert_eq!(sc.circuit.in_size, IN_SIZE);
         let mut rng = XofRng::from_seed([0x25; 32]);
         let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();

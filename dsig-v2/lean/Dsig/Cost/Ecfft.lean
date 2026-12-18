@@ -4,10 +4,10 @@ import Dsig.Cost.Opening
 /-!
 # The native-field prover's batch schedule: what a rate costs
 
-The sidecar's batch schedules (`Dsig.Crypto.EcfftSchedules`) open at rate `1/16`. Its lead measures
-the BLS12-381 batch encoding at 6.7 s of a 10.5 s proof at that rate; the code length, and so the
-encoding, scales with the inverse rate, while a higher rate needs more queries. This module prices
-the trade:
+The sidecar's batch schedules (`Dsig.Crypto.EcfftSchedules`) open at rate `1/16` on chain and `1/4`
+off chain (`batchLogInvRate`). At `1/16` the BLS12-381 batch encoding was 6.7 s of a 10.5 s proof;
+the code length, and so the encoding, scales with the inverse rate, while a higher rate needs
+more queries. This module prices the trade:
 
 * `atRate s r m` (`Dsig.Crypto.EcfftSchedules`): the schedule `s` at rate `2^-r` (`r ∈ {2, 3, 4}`,
   with exact or bracketed `sqrt(rho)`) and Johnson list parameter `m`;
@@ -50,8 +50,10 @@ def proveSeconds (enc other : Float) (r0 r : Nat) : Float :=
   other + enc * (2 ^ r).toFloat / (2 ^ r0).toFloat
 
 -- The pinned batch schedules' query counts are the least their check admits.
-#guard leastQueries bls381Batch80 = some 101
-#guard leastQueries bls381Batch128 = some 130
+#guard leastQueries (bls381Batch80 .chain) = some 101
+#guard leastQueries (bls381Batch128 .chain) = some 130
+#guard leastQueries (bls381Batch80 .offchain) = some 203
+#guard leastQueries (bls381Batch128 .offchain) = some 266
 -- So are the other rates' (`batchAt80`, `batchAt128`).
 #guard [2, 3].all fun r => leastQueries (batchAt80 pBls381 22 r) == some (batchAt80 pBls381 22 r).queries &&
   leastQueries (batchAt128 pBls381 22 r) == some (batchAt128 pBls381 22 r).queries
