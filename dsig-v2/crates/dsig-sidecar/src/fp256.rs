@@ -1658,6 +1658,10 @@ impl Scalar for Fp256 {
         dst[0] = self;
     }
     #[inline(always)]
+    fn from_base_slots(slots: &[Fp256]) -> Self {
+        slots[0]
+    }
+    #[inline(always)]
     fn add_slot_weight(weight: Self, slot: usize, weights: &mut [Self]) {
         weights[slot] += weight;
     }
@@ -1763,6 +1767,10 @@ impl Scalar for Fp256Ext2 {
     fn write_base_slots(self, dst: &mut [Fp256]) {
         dst[0] = self.c0;
         dst[1] = self.c1;
+    }
+    #[inline(always)]
+    fn from_base_slots(slots: &[Fp256]) -> Self {
+        Self { c0: slots[0], c1: slots[1] }
     }
     #[inline(always)]
     fn add_slot_weight(weight: Self, slot: usize, weights: &mut [Self]) {
