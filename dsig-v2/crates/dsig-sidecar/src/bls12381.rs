@@ -191,6 +191,41 @@ pub fn pairing_public_of_bits(bits: &[bool]) -> Option<([u8; 96], G2Coords, G1Co
     Some((sig, [coord(0)?, coord(1)?, coord(2)?, coord(3)?], [coord(4)?, coord(5)?]))
 }
 
+/// A certificate's copies over an epoch's decoded table (each key copy's [`KEY_TABLE`] slots, the
+/// copies as [`parse_witnesses`] gives them) with the rows' inclusion bits, chained from `O`, and
+/// the chain's end `(f, X, Y)`: the input vectors `Dsig.Sidecar.Bls.Cert.Witness.chain` writes,
+/// computed here per certificate. Each copy adds its row's point to the running sum in the case
+/// `Pt.add` takes (the sum is `O`; chord; tangent; the sum is minus the point), with the slope's
+/// denominator inverted (`0` stays `0`), and keeps the sum when the row is not included.
+pub fn cert_copies(key_copies: &[Vec<FpBls381>], bits: &[bool]) -> (Vec<Vec<FpBls381>>, [FpBls381; 3]) {
+    let b = |c: bool| if c { ONE } else { ZERO };
+    let three = FpBls381::from_u64(3);
+    let mut sum = [ONE, ZERO, ZERO];
+    let mut out = Vec::with_capacity(key_copies.len().min(bits.len()));
+    for (key, &incl) in key_copies.iter().zip(bits) {
+        let (x, y) = (key[KEY_TABLE[0] - 1], key[KEY_TABLE[1] - 1]);
+        let [f_in, xi, yi] = sum;
+        let open = f_in == ZERO && xi == x;
+        let (cn, tg, ch) = (open && yi + y == ZERO, open && yi == y, f_in == ZERO && xi != x);
+        let d = b(ch) * (x - xi) + b(tg) * (y + y);
+        let n = b(ch) * (y - yi) + b(tg) * (three * (x * x));
+        let i = <FpBls381 as PrimeField>::inverse(d);
+        let l = n * i;
+        let x3 = l * l - xi - x;
+        let y3 = l * (xi - x3) - yi;
+        let sx = f_in * x + (b(ch) + b(tg)) * x3;
+        let sy = f_in * y + (b(ch) + b(tg)) * y3;
+        let (f_out, x_out, y_out) = if incl { (b(cn), sx, sy) } else { (f_in, xi, yi) };
+        // Slots 1 .. 21: the bit, the sum in and out, the point, x², the case bits, d, n, l, i,
+        // x3, y3 and the sum before gating.
+        out.push(vec![
+            b(incl), f_in, xi, yi, f_out, x_out, y_out, x, y, x * x, b(ch), b(tg), b(cn), d, n, l, i, x3, y3, sx, sy,
+        ]);
+        sum = if f_out == ONE { [ONE, ZERO, ZERO] } else { [ZERO, x_out, y_out] };
+    }
+    (out, sum)
+}
+
 /// The certificate chain's end for an affine `apk`: `(f, X, Y) = (0, apk.x, apk.y)`.
 pub fn chain_end(apk: &G1Coords) -> [FpBls381; 3] {
     [ZERO, apk[0], apk[1]]
@@ -487,6 +522,33 @@ mod tests {
     const SEPOLIA_JSON: &str = include_str!("../../../../consensus/research/eth/sepolia-2026-12-17.json");
     const SEPOLIA_SIGNATURE: &str = "b53834a0a21e3ada3fadec4cd055375165202fb208be095a52d80ab9addb7e13d32f518f6aa6b48ceacb26abb3d7605308bc302205460a2f053c5ae13703f07fb511f1cf721c7ba6af82cfbbe302d1cd91dac110cefa209e0c58a328e171951d";
     const DST_POP: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+
+    /// [`cert_copies`] gives the Lean witness generator's certificate vectors, element for
+    /// element: the first eight Sepolia rows, and the mainnet certificates of slots 482,658,308 and
+    /// 482,658,395 over epoch 1117's 644 keys (`alpenglow-cert-emit`, when emitted), the inclusion
+    /// bits read from the vectors' public slot.
+    #[test]
+    fn cert_copies_are_the_lean_vectors() {
+        let check = |keys: &[u8], cert: &[u8]| {
+            let key_in = crate::qcir::QCircuit::<FpBls381>::from_bytes(BLS_KEY_QCIR).unwrap().in_size;
+            let kin = parse_witnesses(keys, key_in).unwrap();
+            let lean = parse_witnesses(cert, 22).unwrap();
+            let bits: Vec<bool> = lean.iter().map(|c| c[0] == ONE).collect();
+            let (ours, end) = cert_copies(&kin[..lean.len()], &bits);
+            assert_eq!(ours, lean);
+            let last = lean.last().unwrap();
+            let want = if last[4] == ONE { [ONE, ZERO, ZERO] } else { [ZERO, last[5], last[6]] };
+            assert_eq!(end, want);
+        };
+        check(KEYS8_WIT, CERT8_WIT);
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/circuits");
+        if let Ok(keys) = std::fs::read(format!("{dir}/alpenglow_keys_1117.wit")) {
+            for slot in [482_658_308u64, 482_658_395] {
+                let cert = std::fs::read(format!("{dir}/alpenglow_cert_{slot}_notarize.wit")).unwrap();
+                check(&keys, &cert);
+            }
+        }
+    }
 
     fn unhex(h: &str) -> Vec<u8> {
         let h = h.strip_prefix("0x").unwrap_or(h);
