@@ -21,7 +21,7 @@ name = "dsig"
 path = "../../dsig-v2/lean"
 
 # Lifts a region of an ELF into an Arx program and writes its ARXP bytes:
-# `rv-arx PROGRAM.elf PC N DIRS OUT.arxp` (RvLift.Arx.lift, proved by RvLift.Arx.lift_sound).
+# `rv-arx PROGRAM.elf PC N OUT.arxp` (RvLift.Arx.lift, proved by RvLift.Arx.lift_sound).
 [[lean_exe]]
 name = "rv-arx"
 root = "RvArxMain"
