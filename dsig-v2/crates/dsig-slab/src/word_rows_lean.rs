@@ -448,6 +448,73 @@ mod tests {
         assert_eq!((ev.row_vars(), ev.word_vars()), (2, 2));
     }
 
+    /// A system shaped like a block-state EVM circuit's uniform blocks (300 blocks of 8 to 15
+    /// instances, templates of 60 rows and about 270 terms over 200 codes, a quarter of them
+    /// `.index`): the compiled step weight and constant offset against their sums over every placed
+    /// row, the operations each called, the fastest of three passes of each, and the fastest of
+    /// three runs of the whole receiver `WordRowsC.receive` (`WordAndCo`'s verifier after its
+    /// header) on values that are not a proof, which it refuses after evaluating every check (run
+    /// with `DSIG_THREADS=1`).
+    #[test]
+    #[ignore = "a timing"]
+    fn uniform_blocks_word_rows_timed() {
+        use crate::hidden::Plain;
+        use std::time::Instant;
+        let mut rng = XofRng::from_seed([0xe7; 32]);
+        let shape: Vec<(usize, usize, usize)> = (0..300).map(|b| (8 + b % 8, 60, 200)).collect();
+        let sys = system(&mut rng, 200_000, 0, &shape);
+        let terms: usize = sys.blocks.iter().map(|b| b.terms.len()).sum();
+        let refs: usize = sys.blocks.iter().map(|b| b.refs.len()).sum();
+        let codes_x_terms: usize = sys.blocks.iter().map(|b| b.refs.len() * b.terms.len()).sum();
+        println!(
+            "uniform blocks: {} blocks, {} template terms, {} refs, sum of refs x terms {}, row vars {}, word vars {}; threads {}",
+            sys.blocks.len(),
+            terms,
+            refs,
+            codes_x_terms,
+            sys.transparent_row_vars(),
+            sys.transparent_word_vars(),
+            dsig_field::par::threads(),
+        );
+        let fastest = |f: &mut dyn FnMut()| {
+            (0..3)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    f();
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let mut ev = WordRowsEval::new(&sys).expect("placed");
+        let r_j: Vec<BinExt> = (0..6).map(|_| rand_ext(&mut rng)).collect();
+        let r_i: Vec<BinExt> = (0..ev.row_vars()).map(|_| rand_ext(&mut rng)).collect();
+        let rho_j: Vec<BinExt> = (0..6).map(|_| rand_ext(&mut rng)).collect();
+        let rho_w: Vec<BinExt> = (0..ev.word_vars()).map(|_| rand_ext(&mut rng)).collect();
+        let tau_i: Vec<BinExt> = (0..ev.row_vars()).map(|_| rand_ext(&mut rng)).collect();
+        let gamma = rand_ext(&mut rng);
+        let sides = [BinExt::ONE, gamma, gamma * gamma];
+        let (_, konst, weight) = brute_word_weights(&sys, &tau_i, &r_i, &r_j, &rho_j, &rho_w, sides);
+        *ev.counts() = Default::default();
+        assert_eq!(ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides), Some(weight));
+        println!("compiled step weight: {:?}", *ev.counts());
+        *ev.counts() = Default::default();
+        assert_eq!(ev.const_sum(&r_j, &r_i, sides), Some(konst));
+        println!("compiled constant offset: {:?}", *ev.counts());
+        let step = fastest(&mut || {
+            std::hint::black_box(ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides));
+        });
+        let konst_ms = fastest(&mut || {
+            std::hint::black_box(ev.const_sum(&r_j, &r_i, sides));
+        });
+        let outer = 6 + ev.row_vars();
+        let sent: Vec<BinExt> = (0..3 * outer + 3 + 2 * (6 + ev.word_vars()) + 1).map(|_| rand_ext(&mut rng)).collect();
+        let recv = fastest(&mut || {
+            let mut tx = BinTranscript::new(b"uniform-blocks-word-rows-timed");
+            assert!(receive(&mut Plain, &mut tx, &sys, 0, LABELS, &sent).is_none());
+        });
+        println!("compiled: step weight {step:.3} ms, constant offset {konst_ms:.3} ms, whole receive {recv:.3} ms");
+    }
+
     /// The bank step's word system (`SOLANA_STEP_DIR`): the compiled weights against their sums
     /// over every placed row at random points, the operations the compiled code called, and the
     /// fastest of five passes of each (run with `DSIG_THREADS=1`).
