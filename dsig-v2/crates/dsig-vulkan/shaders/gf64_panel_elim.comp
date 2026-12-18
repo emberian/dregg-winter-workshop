@@ -2,424 +2,127 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Vulkan 1.2 SPIR-V right-looking blocked (B = 32) forward Gaussian elimination over
-// GF(2^64) = GF(2)[X] / (X^64 + X^4 + X^3 + X + 1) using bank-conflict-free 32-bit 4-bit
-// nibble-LUT carryless matrix multiply-accumulate (native 1-cycle 32-bit shifts, zero 64-bit
-// LDS bank conflicts, full L1/L2 caching in TRAILING_UPDATE, zero subgroup-size dependency).
+// The rank of the first n columns of a rows x cols matrix over GF(2^64) = GF(2)[X] / (X^64 + X^4 +
+// X^3 + X + 1), by fraction-free Gaussian elimination, one dispatch a pivot column:
 //
-// Bindings:
-//   0: non-coherent `Mat` (full L1+L2 cache in Mode 1 TRAILING_UPDATE)
-//   1: coherent `State` (`st[0]=r, st[1]=r0, st[2]=cnt, st[4..36]=panel_cols[0..cnt]`)
-//   2: coherent `MatCoh` (alias of binding 0, used only inside Mode 0 PANEL_FACTOR)
+//   dispatch for column c (pivot row p = piv[c], found by the dispatch before): every row i not yet a
+//   pivot row with a = M[i][c] != 0 becomes M[i] <- M[p][c] M[i] + a M[p] on the columns c + 1 .. n
+//   (an invertible row operation, so the rank is unchanged, and no inverse is needed), then the first
+//   such row whose new M[i][c + 1] is not zero is column c + 1's pivot row (atomicMin into piv[c + 1]).
+//
+// The rank is the number of columns with a pivot row. The first dispatch (c = NONE) only finds column
+// 0's pivot row. Products are by public multipliers through 4-bit window tables in shared memory, one a
+// multiplier: M[p][c]'s for the workgroup, and a row's a for that row's 32 columns of a tile.
+//
+// Bindings: 0 the matrix (row-major u64), 1 piv (n words, NONE before the column's pivot is found),
+// 2 used (rows words, nonzero for a pivot row; the host zeroes it).
+// Push: c (NONE for the first dispatch), rows, cols, n.
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#define NONE 0xFFFFFFFFu
+#define TR 8u
+#define TC 32u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) buffer Mat { uint64_t mat[]; };
-layout(std430, set = 0, binding = 1) coherent buffer State { uint st[]; };
-layout(std430, set = 0, binding = 2) coherent buffer MatCoh { uint64_t mat_coh[]; };
+layout(std430, set = 0, binding = 1) coherent buffer Piv { uint piv[]; };
+layout(std430, set = 0, binding = 2) coherent buffer Used { uint used[]; };
 
 layout(push_constant) uniform Push {
-    uint mode;
+    uint c;
     uint rows;
     uint cols;
-    uint c0;
-    uint c_end;
+    uint n;
+    uint pad4;
     uint pad5;
     uint pad6;
     uint pad7;
 } pc;
 
-// 24 KiB bank-conflict-free 32-bit LDS for Mode 1 (4 pivots x 16 nibbles x 32 cols x 3 u32s).
-// Also reused in Mode 0 for up to 32 panel columns (slot m=0, col=0..31).
-shared uint     sh_l0[4u * 16u * 32u];
-shared uint     sh_l1[4u * 16u * 32u];
-shared uint     sh_hi[4u * 16u * 32u];
-shared uint     sh_pcols[32u];
-shared uint64_t sh_lead[32u];
-shared uint     sh_piv_row;
-shared uint     sh_s_l0[16u];
-shared uint     sh_s_l1[16u];
-shared uint     sh_s_hi[16u];
+// Slot 0: the pivot's table; slot 1 + r: row r of the tile's.
+shared uint64_t sh_tab[(1u + TR) * 16u];
+shared uint sh_top[1u + TR];
 
-uint64_t gf64_reduce128_u32(uint w0, uint w1, uint w2, uint w3) {
-    uint64_t lo = uint64_t(w0) | (uint64_t(w1) << 32);
-    uint64_t hi = uint64_t(w2) | (uint64_t(w3) << 32);
-    uint64_t mid_lo = (hi << 4) ^ (hi << 3) ^ (hi << 1) ^ hi;
+uint64_t reduce128(uint64_t lo, uint64_t hi) {
+    uint64_t mid = hi ^ (hi << 1) ^ (hi << 3) ^ (hi << 4);
     uint64_t ov = (hi >> 60) ^ (hi >> 61) ^ (hi >> 63);
-    uint64_t top_fold = (ov << 4) ^ (ov << 3) ^ (ov << 1) ^ ov;
-    return lo ^ mid_lo ^ top_fold;
+    return lo ^ mid ^ ov ^ (ov << 1) ^ (ov << 3) ^ (ov << 4);
 }
 
-uint64_t gf64_reduce128(uint64_t lo, uint64_t hi) {
-    uint64_t mid_lo = (hi << 4) ^ (hi << 3) ^ (hi << 1) ^ hi;
-    uint64_t ov = (hi >> 60) ^ (hi >> 61) ^ (hi >> 63);
-    uint64_t top_fold = (ov << 4) ^ (ov << 3) ^ (ov << 1) ^ ov;
-    return lo ^ mid_lo ^ top_fold;
-}
-
-uint64_t spread32_to_64(uint x) {
-    uint64_t v = uint64_t(x);
-    v = (v | (v << 16)) & 0x0000FFFF0000FFFFul;
-    v = (v | (v << 8))  & 0x00FF00FF00FF00FFul;
-    v = (v | (v << 4))  & 0x0F0F0F0F0F0F0F0Ful;
-    v = (v | (v << 2))  & 0x3333333333333333ul;
-    v = (v | (v << 1))  & 0x5555555555555555ul;
-    return v;
-}
-
-uint64_t gf64_sq(uint64_t a) {
-    return gf64_reduce128(spread32_to_64(uint(a)), spread32_to_64(uint(a >> 32)));
-}
-
-uint64_t gf64_sq_n(uint64_t a, uint n) {
-    for (uint i = 0u; i < n; ++i) {
-        a = gf64_sq(a);
+// Entry x of slot s's table: x (a mod X^61) (no overflow); a's top three bits apart.
+void tab_entry(uint s, uint x, uint64_t a) {
+    uint64_t t = a & 0x1FFFFFFFFFFFFFFFul;
+    uint64_t v = 0ul;
+    [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+        if (((x >> b) & 1u) != 0u) v ^= t << b;
     }
-    return a;
+    sh_tab[s * 16u + x] = v;
+    if (x == 0u) sh_top[s] = uint(a >> 61);
 }
 
-uint64_t gf64_mul_scalar(uint64_t a, uint64_t b) {
-    uint64_t acc = 0ul;
-    uint64_t cur = a;
-    [[dont_unroll]] for (uint i = 0u; i < 64u; ++i) {
-        if (((b >> i) & 1ul) != 0ul) {
-            acc ^= cur;
+// a b for the a of slot s.
+uint64_t tab_mul(uint s, uint64_t b) {
+    uint bl = uint(b);
+    uint bh = uint(b >> 32);
+    uint c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u;
+    [[unroll]] for (int k = 7; k >= 0; --k) {
+        if (k != 7) {
+            c3 = (c3 << 4) | (c2 >> 28);
+            c2 = (c2 << 4) | (c1 >> 28);
+            c1 = (c1 << 4) | (c0 >> 28);
+            c0 <<= 4;
         }
-        uint64_t hi = cur >> 63;
-        cur = (cur << 1) ^ (hi * 0x1Bul);
+        uvec2 tl = unpackUint2x32(sh_tab[s * 16u + bitfieldExtract(bl, 4 * k, 4)]);
+        uvec2 th = unpackUint2x32(sh_tab[s * 16u + bitfieldExtract(bh, 4 * k, 4)]);
+        c0 ^= tl.x;
+        c1 ^= tl.y ^ th.x;
+        c2 ^= th.y;
     }
-    return acc;
-}
-
-// Exact inverse in GF(2^64) via Itoh-Tsujii addition chain: a^(2^64 - 2) in 9 muls + 63 squares.
-uint64_t gf64_inv(uint64_t a) {
-    uint64_t t1  = a;
-    uint64_t t2  = gf64_mul_scalar(gf64_sq(t1), t1);
-    uint64_t t3  = gf64_mul_scalar(gf64_sq(t2), t1);
-    uint64_t t6  = gf64_mul_scalar(gf64_sq_n(t3, 3u), t3);
-    uint64_t t12 = gf64_mul_scalar(gf64_sq_n(t6, 6u), t6);
-    uint64_t t15 = gf64_mul_scalar(gf64_sq_n(t12, 3u), t3);
-    uint64_t t30 = gf64_mul_scalar(gf64_sq_n(t15, 15u), t15);
-    uint64_t t31 = gf64_mul_scalar(gf64_sq(t30), t1);
-    uint64_t t62 = gf64_mul_scalar(gf64_sq_n(t31, 31u), t31);
-    uint64_t t63 = gf64_mul_scalar(gf64_sq(t62), t1);
-    return gf64_sq(t63);
-}
-
-void build_scalar_lut(uint64_t p) {
-    uint p0 = uint(p);
-    uint p1 = uint(p >> 32);
-    uint l0_1 = p0;                    uint l1_1 = p1;                                   uint h_1 = 0u;
-    uint l0_2 = p0 << 1;               uint l1_2 = (p1 << 1) | (p0 >> 31);               uint h_2 = p1 >> 31;
-    uint l0_4 = p0 << 2;               uint l1_4 = (p1 << 2) | (p0 >> 30);               uint h_4 = p1 >> 30;
-    uint l0_8 = p0 << 3;               uint l1_8 = (p1 << 3) | (p0 >> 29);               uint h_8 = p1 >> 29;
-    sh_s_l0[0]  = 0u;                  sh_s_l1[0]  = 0u;                                 sh_s_hi[0]  = 0u;
-    sh_s_l0[1]  = l0_1;                sh_s_l1[1]  = l1_1;                               sh_s_hi[1]  = h_1;
-    sh_s_l0[2]  = l0_2;                sh_s_l1[2]  = l1_2;                               sh_s_hi[2]  = h_2;
-    sh_s_l0[3]  = l0_1 ^ l0_2;         sh_s_l1[3]  = l1_1 ^ l1_2;                        sh_s_hi[3]  = h_2;
-    sh_s_l0[4]  = l0_4;                sh_s_l1[4]  = l1_4;                               sh_s_hi[4]  = h_4;
-    sh_s_l0[5]  = l0_4 ^ l0_1;         sh_s_l1[5]  = l1_4 ^ l1_1;                        sh_s_hi[5]  = h_4;
-    sh_s_l0[6]  = l0_4 ^ l0_2;         sh_s_l1[6]  = l1_4 ^ l1_2;                        sh_s_hi[6]  = h_4 ^ h_2;
-    sh_s_l0[7]  = l0_4 ^ l0_1 ^ l0_2;  sh_s_l1[7]  = l1_4 ^ l1_1 ^ l1_2;                 sh_s_hi[7]  = h_4 ^ h_2;
-    sh_s_l0[8]  = l0_8;                sh_s_l1[8]  = l1_8;                               sh_s_hi[8]  = h_8;
-    sh_s_l0[9]  = l0_8 ^ l0_1;         sh_s_l1[9]  = l1_8 ^ l1_1;                        sh_s_hi[9]  = h_8;
-    sh_s_l0[10] = l0_8 ^ l0_2;         sh_s_l1[10] = l1_8 ^ l1_2;                        sh_s_hi[10] = h_8 ^ h_2;
-    sh_s_l0[11] = l0_8 ^ l0_1 ^ l0_2;  sh_s_l1[11] = l1_8 ^ l1_1 ^ l1_2;                 sh_s_hi[11] = h_8 ^ h_2;
-    sh_s_l0[12] = l0_8 ^ l0_4;         sh_s_l1[12] = l1_8 ^ l1_4;                        sh_s_hi[12] = h_8 ^ h_4;
-    sh_s_l0[13] = l0_8 ^ l0_4 ^ l0_1;  sh_s_l1[13] = l1_8 ^ l1_4 ^ l1_1;                 sh_s_hi[13] = h_8 ^ h_4;
-    sh_s_l0[14] = l0_8 ^ l0_4 ^ l0_2;  sh_s_l1[14] = l1_8 ^ l1_4 ^ l1_2;                 sh_s_hi[14] = h_8 ^ h_4 ^ h_2;
-    sh_s_l0[15] = l0_8 ^ l0_4 ^ l0_1 ^ l0_2; sh_s_l1[15] = l1_8 ^ l1_4 ^ l1_1 ^ l1_2;    sh_s_hi[15] = h_8 ^ h_4 ^ h_2;
-}
-
-uint64_t mul_by_scalar_lut(uint64_t x) {
-    uint xlo = uint(x);
-    uint xhi = uint(x >> 32);
-    uint v0 = xlo & 15u;
-    uint w0 = sh_s_l0[v0];
-    uint w1 = sh_s_l1[v0];
-    uint w2 = sh_s_hi[v0];
-    uint w3 = 0u;
-    [[unroll]] for (uint nib = 1u; nib < 8u; ++nib) {
-        uint s = nib * 4u;
-        uint rs = 32u - s;
-        uint v = (xlo >> s) & 15u;
-        uint a = sh_s_l0[v];
-        uint b = sh_s_l1[v];
-        uint c = sh_s_hi[v];
-        w0 ^= (a << s);
-        w1 ^= (a >> rs) ^ (b << s);
-        w2 ^= (b >> rs) ^ (c << s);
+    uint top = sh_top[s];
+    [[unroll]] for (uint i = 0u; i < 3u; ++i) {
+        uint m = 0u - ((top >> i) & 1u);
+        uint sh = 29u + i;
+        c1 ^= (bl << sh) & m;
+        c2 ^= ((bh << sh) | (bl >> (32u - sh))) & m;
+        c3 ^= (bh >> (32u - sh)) & m;
     }
-    uint v8 = xhi & 15u;
-    w1 ^= sh_s_l0[v8];
-    w2 ^= sh_s_l1[v8];
-    w3 ^= sh_s_hi[v8];
-    [[unroll]] for (uint nib = 1u; nib < 8u; ++nib) {
-        uint s = nib * 4u;
-        uint rs = 32u - s;
-        uint v = (xhi >> s) & 15u;
-        uint a = sh_s_l0[v];
-        uint b = sh_s_l1[v];
-        uint c = sh_s_hi[v];
-        w1 ^= (a << s);
-        w2 ^= (a >> rs) ^ (b << s);
-        w3 ^= (b >> rs) ^ (c << s);
-    }
-    return gf64_reduce128_u32(w0, w1, w2, w3);
-}
-
-void build_tile_lut(uint m, uint col, uint64_t p) {
-    uint p0 = uint(p);
-    uint p1 = uint(p >> 32);
-    uint l0_1 = p0;                    uint l1_1 = p1;
-    uint l0_2 = p0 << 1;               uint l1_2 = (p1 << 1) | (p0 >> 31);               uint h_2 = p1 >> 31;
-    uint l0_4 = p0 << 2;               uint l1_4 = (p1 << 2) | (p0 >> 30);               uint h_4 = p1 >> 30;
-    uint l0_8 = p0 << 3;               uint l1_8 = (p1 << 3) | (p0 >> 29);               uint h_8 = p1 >> 29;
-    uint b = (m << 9u) + col;
-    sh_l0[b + (0u  << 5u)] = 0u;                       sh_l1[b + (0u  << 5u)] = 0u;                       sh_hi[b + (0u  << 5u)] = 0u;
-    sh_l0[b + (1u  << 5u)] = l0_1;                     sh_l1[b + (1u  << 5u)] = l1_1;                     sh_hi[b + (1u  << 5u)] = 0u;
-    sh_l0[b + (2u  << 5u)] = l0_2;                     sh_l1[b + (2u  << 5u)] = l1_2;                     sh_hi[b + (2u  << 5u)] = h_2;
-    sh_l0[b + (3u  << 5u)] = l0_1 ^ l0_2;              sh_l1[b + (3u  << 5u)] = l1_1 ^ l1_2;              sh_hi[b + (3u  << 5u)] = h_2;
-    sh_l0[b + (4u  << 5u)] = l0_4;                     sh_l1[b + (4u  << 5u)] = l1_4;                     sh_hi[b + (4u  << 5u)] = h_4;
-    sh_l0[b + (5u  << 5u)] = l0_4 ^ l0_1;              sh_l1[b + (5u  << 5u)] = l1_4 ^ l1_1;              sh_hi[b + (5u  << 5u)] = h_4;
-    sh_l0[b + (6u  << 5u)] = l0_4 ^ l0_2;              sh_l1[b + (6u  << 5u)] = l1_4 ^ l1_2;              sh_hi[b + (6u  << 5u)] = h_4 ^ h_2;
-    sh_l0[b + (7u  << 5u)] = l0_4 ^ l0_1 ^ l0_2;       sh_l1[b + (7u  << 5u)] = l1_4 ^ l1_1 ^ l1_2;       sh_hi[b + (7u  << 5u)] = h_4 ^ h_2;
-    sh_l0[b + (8u  << 5u)] = l0_8;                     sh_l1[b + (8u  << 5u)] = l1_8;                     sh_hi[b + (8u  << 5u)] = h_8;
-    sh_l0[b + (9u  << 5u)] = l0_8 ^ l0_1;              sh_l1[b + (9u  << 5u)] = l1_8 ^ l1_1;              sh_hi[b + (9u  << 5u)] = h_8;
-    sh_l0[b + (10u << 5u)] = l0_8 ^ l0_2;              sh_l1[b + (10u << 5u)] = l1_8 ^ l1_2;              sh_hi[b + (10u << 5u)] = h_8 ^ h_2;
-    sh_l0[b + (11u << 5u)] = l0_8 ^ l0_1 ^ l0_2;       sh_l1[b + (11u << 5u)] = l1_8 ^ l1_1 ^ l1_2;       sh_hi[b + (11u << 5u)] = h_8 ^ h_2;
-    sh_l0[b + (12u << 5u)] = l0_8 ^ l0_4;              sh_l1[b + (12u << 5u)] = l1_8 ^ l1_4;              sh_hi[b + (12u << 5u)] = h_8 ^ h_4;
-    sh_l0[b + (13u << 5u)] = l0_8 ^ l0_4 ^ l0_1;       sh_l1[b + (13u << 5u)] = l1_8 ^ l1_4 ^ l1_1;       sh_hi[b + (13u << 5u)] = h_8 ^ h_4;
-    sh_l0[b + (14u << 5u)] = l0_8 ^ l0_4 ^ l0_2;       sh_l1[b + (14u << 5u)] = l1_8 ^ l1_4 ^ l1_2;       sh_hi[b + (14u << 5u)] = h_8 ^ h_4 ^ h_2;
-    sh_l0[b + (15u << 5u)] = l0_8 ^ l0_4 ^ l0_1 ^ l0_2;sh_l1[b + (15u << 5u)] = l1_8 ^ l1_4 ^ l1_1 ^ l1_2;sh_hi[b + (15u << 5u)] = h_8 ^ h_4 ^ h_2;
-}
-
-void accum_tile_lut(uint m, uint col, uint64_t f, inout uint w0, inout uint w1, inout uint w2, inout uint w3) {
-    uint b = (m << 9u) + col;
-    uint flo = uint(f);
-    uint fhi = uint(f >> 32);
-    uint idx0 = b + ((flo & 15u) << 5u);
-    w0 ^= sh_l0[idx0];
-    w1 ^= sh_l1[idx0];
-    w2 ^= sh_hi[idx0];
-    [[unroll]] for (uint nib = 1u; nib < 8u; ++nib) {
-        uint s = nib * 4u;
-        uint rs = 32u - s;
-        uint idx = b + (((flo >> s) & 15u) << 5u);
-        uint a = sh_l0[idx];
-        uint bb = sh_l1[idx];
-        uint c = sh_hi[idx];
-        w0 ^= (a << s);
-        w1 ^= (a >> rs) ^ (bb << s);
-        w2 ^= (bb >> rs) ^ (c << s);
-    }
-    uint idx8 = b + ((fhi & 15u) << 5u);
-    w1 ^= sh_l0[idx8];
-    w2 ^= sh_l1[idx8];
-    w3 ^= sh_hi[idx8];
-    [[unroll]] for (uint nib = 1u; nib < 8u; ++nib) {
-        uint s = nib * 4u;
-        uint rs = 32u - s;
-        uint idx = b + (((fhi >> s) & 15u) << 5u);
-        uint a = sh_l0[idx];
-        uint bb = sh_l1[idx];
-        uint c = sh_hi[idx];
-        w1 ^= (a << s);
-        w2 ^= (a >> rs) ^ (bb << s);
-        w3 ^= (bb >> rs) ^ (c << s);
-    }
+    return reduce128(uint64_t(c0) | (uint64_t(c1) << 32), uint64_t(c2) | (uint64_t(c3) << 32));
 }
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
+    uint c = pc.c;
+    uint next = c == NONE ? 0u : c + 1u;
+    uint p = c == NONE ? NONE : piv[c];
+    bool upd = p != NONE;
+    if (next >= pc.n) return;
 
-    // --------------------------------------------------------------------------------------------
-    // Mode 0: PANEL_FACTOR (1 workgroup of 128 threads, B <= 32 columns)
-    // --------------------------------------------------------------------------------------------
-    if (pc.mode == 0u) {
-        uint r = st[0];
-        uint r0 = r;
-        uint cnt = 0u;
-
-        for (uint c = pc.c0; c < pc.c_end && r < pc.rows; ++c) {
-            if (tid == 0u) {
-                sh_piv_row = 0xFFFFFFFFu;
-            }
-            barrier();
-            for (uint i = r + tid; i < pc.rows; i += 128u) {
-                if (mat_coh[i * pc.cols + c] != 0ul) {
-                    atomicMin(sh_piv_row, i);
-                    break;
-                }
-            }
-            barrier();
-            uint p = sh_piv_row;
-            if (p == 0xFFFFFFFFu) {
-                continue;
-            }
-
-            if (p != r) {
-                uint r_off = r * pc.cols;
-                uint p_off = p * pc.cols;
-                for (uint j = pc.c0 + tid; j < pc.cols; j += 128u) {
-                    uint64_t tmp = mat_coh[r_off + j];
-                    mat_coh[r_off + j] = mat_coh[p_off + j];
-                    mat_coh[p_off + j] = tmp;
-                }
-                memoryBarrierBuffer();
-                barrier();
-            }
-
-            if (cnt > 0u && pc.c_end < pc.cols) {
-                uint r_off = r * pc.cols;
-                for (uint k = 0u; k < cnt; ++k) {
-                    uint64_t f = mat_coh[r_off + sh_pcols[k]];
-                    if (f != 0ul) {
-                        if (tid == 0u) {
-                            build_scalar_lut(f);
-                        }
-                        barrier();
-                        uint piv_off = (r0 + k) * pc.cols;
-                        for (uint j = pc.c_end + tid; j < pc.cols; j += 128u) {
-                            uint64_t pv = mat_coh[piv_off + j];
-                            if (pv != 0ul) {
-                                mat_coh[r_off + j] ^= mul_by_scalar_lut(pv);
-                            }
-                        }
-                        barrier();
-                    }
-                }
-                memoryBarrierBuffer();
-                barrier();
-            }
-
-            if (tid == 0u) {
-                uint64_t inv = gf64_inv(mat_coh[r * pc.cols + c]);
-                build_scalar_lut(inv);
-            }
-            barrier();
-
-            {
-                uint r_off = r * pc.cols;
-                uint w_panel = pc.c_end - (c + 1u);
-                for (uint j = c + tid; j < pc.cols; j += 128u) {
-                    uint64_t v = mat_coh[r_off + j];
-                    uint64_t sv = (v != 0ul) ? mul_by_scalar_lut(v) : 0ul;
-                    mat_coh[r_off + j] = sv;
-                    if (j > c && j < pc.c_end) {
-                        sh_lead[j - (c + 1u)] = sv;
-                    }
-                }
-                memoryBarrierBuffer();
-                barrier();
-
-                if (w_panel > 0u) {
-                    if (tid < w_panel) {
-                        build_tile_lut(0u, tid, sh_lead[tid]);
-                    }
-                    barrier();
-                    for (uint i = r + 1u + tid; i < pc.rows; i += 128u) {
-                        uint i_off = i * pc.cols;
-                        uint64_t f = mat_coh[i_off + c];
-                        if (f != 0ul) {
-                            for (uint q = 0u; q < w_panel; ++q) {
-                                uint w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
-                                accum_tile_lut(0u, q, f, w0, w1, w2, w3);
-                                mat_coh[i_off + c + 1u + q] ^= gf64_reduce128_u32(w0, w1, w2, w3);
-                            }
-                        }
-                    }
-                    memoryBarrierBuffer();
-                    barrier();
-                }
-            }
-
-            if (tid == 0u) {
-                sh_pcols[cnt] = c;
-            }
-            cnt += 1u;
-            r += 1u;
-            barrier();
-        }
-
-        if (tid == 0u) {
-            st[0] = r;
-            st[1] = r0;
-            st[2] = cnt;
-        }
-        if (tid < cnt) {
-            st[4u + tid] = sh_pcols[tid];
-        }
-        return;
+    if (upd) {
+        if (tid < 16u) tab_entry(0u, tid, mat[p * pc.cols + c]);
+        if (gl_WorkGroupID.x == 0u && tid == 0u) used[p] = 1u;
     }
 
-    // --------------------------------------------------------------------------------------------
-    // Mode 1: TRAILING_UPDATE (16 rows x 32 cols per WG, bank-conflict-free 32-bit nibble LUT!)
-    // --------------------------------------------------------------------------------------------
-    uint r = st[0];
-    uint r0 = st[1];
-    uint cnt = st[2];
-    if (cnt == 0u || r >= pc.rows || pc.c_end >= pc.cols) {
-        return;
-    }
-    if (tid < cnt) {
-        sh_pcols[tid] = st[4u + tid];
-    }
-    barrier();
-
-    uint col = tid & 31u;
-    uint r_sub = tid >> 5u; // 0..3 (4 warps of 32 cols each)
-    uint rem_rows = pc.rows - r;
-    uint rem_cols = pc.cols - pc.c_end;
-    uint row_tiles = (rem_rows + 31u) >> 5u; // 32 rows/WG (8 rows/warp -> amortizes LUT build 2x!)
-    uint col_blks = (rem_cols + 31u) >> 5u;
-    uint total_tasks = row_tiles * col_blks;
-
-    for (uint task = gl_WorkGroupID.x; task < total_tasks; task += gl_NumWorkGroups.x) {
-        uint cb = task % col_blks;
-        uint rt = task / col_blks;
-        uint j = pc.c_end + (cb << 5u) + col;
-        bool act_col = (j < pc.cols);
-        uint row_base = r + (rt << 5u);
-
-        uint a0[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-        uint a1[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-        uint a2[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-        uint a3[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-
-        for (uint k0 = 0u; k0 < cnt; k0 += 4u) {
-            uint batch_k = min(4u, cnt - k0);
-            if (r_sub < batch_k) {
-                uint64_t pv = act_col ? mat[(r0 + k0 + r_sub) * pc.cols + j] : 0ul;
-                build_tile_lut(r_sub, col, pv);
+    uint ri = tid / TC;
+    uint cj = tid % TC;
+    uint width = pc.n - next;
+    uint row_tiles = (pc.rows + TR - 1u) / TR;
+    uint col_tiles = (width + TC - 1u) / TC;
+    for (uint tile = gl_WorkGroupID.x; tile < row_tiles * col_tiles; tile += gl_NumWorkGroups.x) {
+        uint i = (tile / col_tiles) * TR + ri;
+        uint j = next + (tile % col_tiles) * TC + cj;
+        bool live = i < pc.rows && i != p && used[i] == 0u;
+        uint64_t a = 0ul;
+        if (upd && live) a = mat[i * pc.cols + c];
+        if (upd && cj < 16u) tab_entry(1u + ri, cj, a);
+        barrier();
+        if (live && j < pc.n) {
+            uint64_t x = mat[i * pc.cols + j];
+            if (a != 0ul) {
+                x = tab_mul(0u, x) ^ tab_mul(1u + ri, mat[p * pc.cols + j]);
+                mat[i * pc.cols + j] = x;
             }
-            barrier();
-
-            [[unroll]] for (uint u = 0u; u < 8u; ++u) {
-                uint i = row_base + r_sub + (u << 2u);
-                if (i < pc.rows) {
-                    uint i_off = i * pc.cols;
-                    for (uint m = 0u; m < batch_k; ++m) {
-                        uint64_t f = mat[i_off + sh_pcols[k0 + m]];
-                        if (f != 0ul) {
-                            accum_tile_lut(m, col, f, a0[u], a1[u], a2[u], a3[u]);
-                        }
-                    }
-                }
-            }
-            barrier();
+            if (j == next && x != 0ul) atomicMin(piv[next], i);
         }
-
-        if (act_col) {
-            [[unroll]] for (uint u = 0u; u < 8u; ++u) {
-                uint i = row_base + r_sub + (u << 2u);
-                if (i < pc.rows) {
-                    uint64_t d = gf64_reduce128_u32(a0[u], a1[u], a2[u], a3[u]);
-                    if (d != 0ul) {
-                        mat[i * pc.cols + j] ^= d;
-                    }
-                }
-            }
-        }
+        barrier();
     }
 }
