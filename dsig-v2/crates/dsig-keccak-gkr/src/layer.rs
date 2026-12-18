@@ -487,9 +487,26 @@ fn product_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -> Vec
 /// the group's packs at `u[j1]`, `u[j2]` the point selects (by rows, [`crate::mixed`]).
 fn mixed_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim, basis: &PowerBasis, grid: &Grid) -> Vec<BinExt> {
     dsig_field::traffic::stream(trace.blocks.len() * core::mem::size_of::<Block>(), 0);
-    let (group, groups, mask) = (shape.group(), shape.groups(), shape.mask());
     let eq_hi = eq_table(&claim.point[shape.skip..]);
     let wpoly: Vec<Poly5> = claim.weights.iter().map(|&w| basis.to_poly(w)).collect();
+    #[cfg(target_arch = "x86_64")]
+    if shape.pack() == PACK && shape.skip == MAX_SKIP && crate::skip_gfni::available() {
+        return mixed_sums_gfni(trace, layer, shape, &eq_hi, &wpoly, basis, grid);
+    }
+    mixed_sums_rows(trace, layer, shape, &eq_hi, &wpoly, basis, grid)
+}
+
+/// [`mixed_sums`] a row at a time ([`crate::mixed`]), every shape.
+fn mixed_sums_rows(
+    trace: &Trace,
+    layer: usize,
+    shape: Shape,
+    eq_hi: &[BinExt],
+    wpoly: &[Poly5],
+    basis: &PowerBasis,
+    grid: &Grid,
+) -> Vec<BinExt> {
+    let (group, groups, mask) = (shape.group(), shape.groups(), shape.mask());
     // Rows `(y, z)` per task, a divisor of 320.
     const DIVISORS: [usize; 12] = [1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 64, 80];
     let want = 4 * par::threads();
@@ -514,6 +531,43 @@ fn mixed_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim, basis: &
             for (o, a) in out.iter_mut().zip(&acc) {
                 *o ^= eq_hi[g] * basis.eval(a);
             }
+            (bs, out, scratch)
+        },
+        |(bs, mut a, s), (_, b, _)| {
+            for (x, y) in a.iter_mut().zip(&b) {
+                *x ^= *y;
+            }
+            (bs, a, s)
+        },
+    )
+    .1
+}
+
+/// [`mixed_sums`] on residues ([`crate::skip_gfni`]), a group a task: the same sums.
+#[cfg(target_arch = "x86_64")]
+fn mixed_sums_gfni(
+    trace: &Trace,
+    layer: usize,
+    shape: Shape,
+    eq_hi: &[BinExt],
+    wpoly: &[Poly5],
+    basis: &PowerBasis,
+    grid: &Grid,
+) -> Vec<BinExt> {
+    use crate::skip_gfni::{MIXED, Scratch, Weights, eval_group, group_sums, mixed_points};
+    let weights = Weights::new(wpoly);
+    let points = mixed_points();
+    let order: [usize; MIXED] =
+        core::array::from_fn(|i| grid.mixed.iter().position(|&t| t == points[i]).expect("a mixed point of the grid"));
+    let nb = shape.group_blocks();
+    par::fold_range(
+        shape.groups(),
+        1,
+        || (vec![[0u64; STATE_BITS]; nb], vec![BinExt::ZERO; MIXED], Scratch::new()),
+        |(mut bs, mut out, mut scratch), g| {
+            group_linear(trace, layer, shape, g, &mut bs);
+            let sums = group_sums(&bs, &weights, &mut scratch);
+            eval_group(&sums, basis, eq_hi[g], &order, &mut out);
             (bs, out, scratch)
         },
         |(bs, mut a, s), (_, b, _)| {
@@ -1166,6 +1220,44 @@ mod tests {
                     }
                 }
                 assert_eq!(got[mi], want, "count {count} mixed {mixed} point {t}");
+            }
+        }
+    }
+
+    /// The residue kernel's mixed sums are the row kernel's, on both variants' shapes.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn residue_mixed_sums_are_the_row_kernels() {
+        if !crate::skip_gfni::available() {
+            eprintln!("no GFNI on this CPU: the residue kernel is not run");
+            return;
+        }
+        let mut rng = SplitMix64::new(81);
+        for (count, mixed) in [(256usize, false), (1024, false), (512, true)] {
+            let inputs: Vec<crate::State> = (0..count).map(|_| [(); 25].map(|_| rng.next_u64())).collect();
+            let variant = if mixed { Variant::Keccak24Checkpointed } else { Variant::Keccak24 };
+            let (trace, _, _) = Trace::build(variant, &inputs);
+            let shape = Shape::new(count.trailing_zeros() as usize, mixed);
+            assert_eq!((shape.pack(), shape.skip), (PACK, MAX_SKIP));
+            let claim = Claim {
+                value: BinExt::ZERO,
+                mu: (0..shape.pack()).map(|_| rand_ext(&mut rng)).collect(),
+                point: (0..shape.y_vars).map(|_| rand_ext(&mut rng)).collect(),
+                weights: (0..STATE_BITS).map(|_| rand_ext(&mut rng)).collect(),
+            };
+            let s = rand_ext(&mut rng);
+            let basis = PowerBasis::new(s).unwrap();
+            let grid = Grid::new(shape.skip);
+            let eq_hi = eq_table(&claim.point[shape.skip..]);
+            for layer in [0, 5, 11] {
+                let mut weights = claim.weights.clone();
+                // Weights of every degree, and some zero and one.
+                weights[layer] = BinExt::ZERO;
+                weights[layer + 1] = BinExt::ONE;
+                let wpoly: Vec<Poly5> = weights.iter().map(|&w| basis.to_poly(w)).collect();
+                let rows = mixed_sums_rows(&trace, layer, shape, &eq_hi, &wpoly, &basis, &grid);
+                let residues = mixed_sums_gfni(&trace, layer, shape, &eq_hi, &wpoly, &basis, &grid);
+                assert_eq!(residues, rows, "count {count} mixed {mixed} layer {layer}");
             }
         }
     }

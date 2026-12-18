@@ -44,6 +44,8 @@ mod profile;
 mod proof;
 mod prover;
 pub mod rmfe;
+#[cfg(target_arch = "x86_64")]
+mod skip_gfni;
 mod sumcheck;
 mod verifier;
 pub mod wiring;

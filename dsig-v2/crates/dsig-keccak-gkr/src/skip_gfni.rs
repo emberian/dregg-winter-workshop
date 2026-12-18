@@ -1,0 +1,687 @@
+//! The skip rounds' mixed points on residues (x86-64 with GFNI, on AVX-512BW or AVX2 registers).
+//!
+//! Per group of sixteen packs and per mixed point `t` of `{0, 1, inf}^4`, the layer needs
+//! `sum over rows (y, z) and x < 5 of w[j_x] e_t[x + 1] e_t[x + 2]` ([`crate::mixed`]): a weight
+//! in the power basis of `s` (320 coefficients) times two embeddings (24 coefficients each). Split
+//! at coefficient 160, each half's sum has degree below `160 + 2 * 23 = 206`, so it is fixed by its
+//! residues modulo 26 distinct irreducibles of degree 8, whose product has degree 208. A residue is
+//! the value at a root of the irreducible, a byte of GF(2^8), the field of GF2P8MULB: a sum is an
+//! XOR, a product a byte product, and affine byte maps (GF2P8AFFINEQB) send the trace's bytes and
+//! the weights' bytes to residues ([`EVAL`], [`WEIGHT`]) and residues back to coefficients
+//! ([`CRT`]). No carry-less product is taken.
+//!
+//! A register holds one value at `LANES` points, a quadword each, for eight consecutive positions
+//! `z` of a lane, a byte each. The extension over the grid is then XORs of registers and a mixed
+//! point's three products ([`crate::mixed`]'s cofactors) are byte products of registers; the eight
+//! positions are summed once a group, when the residues go back to coefficients.
+//!
+//! The scheme, the cofactors and the construction of the maps are leanVM's `skip_gfni`
+//! (github.com/leanEthereum/leanVM, `crates/prover/keccak_gkr`, MIT/Apache-2.0), there at 192-bit
+//! weights in one piece on 30 points.
+
+use core::arch::x86_64::*;
+
+use dsig_binfield::BinExt;
+use dsig_field::keccak::bitsliced::Block;
+
+use crate::power::{Poly5, Poly6, PowerBasis};
+use crate::rmfe::{EMBED, EMBED_BITS, PACK};
+
+/// Points a half sum is held at.
+const POINTS: usize = 26;
+/// Points rounded up to whole registers of either width.
+const PADDED: usize = 32;
+/// Coefficients a half sum may have, and its residue bits.
+const N: usize = 8 * POINTS;
+/// Bytes of a half weight (160 coefficients) and of a weight.
+const HALF_BYTES: usize = 20;
+const WEIGHT_BYTES: usize = 40;
+/// Packs of a group, and the mixed points of its skip.
+const GROUP: usize = 16;
+pub(crate) const MIXED: usize = 65;
+/// Slots of a group's sums, whole octets.
+const SLOTS: usize = 72;
+const _: () = assert!(159 + 2 * (EMBED_BITS - 1) < N && N <= 8 * PADDED && PACK == GROUP);
+
+// ------------------------------------------------------------------------------------------------
+// GF(2^8) and the maps, at compile time
+// ------------------------------------------------------------------------------------------------
+
+/// The byte product: binary polynomials modulo `x^8 + x^4 + x^3 + x + 1`.
+const fn gf_mul(a: u8, b: u8) -> u8 {
+    let (mut a, mut product) = (a, 0);
+    let mut i = 0;
+    while i < 8 {
+        if b >> i & 1 == 1 {
+            product ^= a;
+        }
+        a = a << 1 ^ if a >> 7 == 1 { 0x1b } else { 0 };
+        i += 1;
+    }
+    product
+}
+
+/// `POWERS[i][n]`: point `i` to the power `n`. A point is the least of its eight conjugates (the
+/// roots of its irreducible), so no two points share an irreducible, and an element of a proper
+/// subfield, which has fewer conjugates, is never one.
+const POWERS: [[u8; N]; POINTS] = {
+    let mut powers = [[1u8; N]; POINTS];
+    let (mut i, mut t) = (0, 0u8);
+    while i < POINTS {
+        t += 1;
+        let (mut conjugate, mut least) = (t, true);
+        let mut k = 1;
+        while k < 8 {
+            conjugate = gf_mul(conjugate, conjugate);
+            least &= conjugate > t;
+            k += 1;
+        }
+        if least {
+            let mut n = 1;
+            while n < N {
+                powers[i][n] = gf_mul(powers[i][n - 1], t);
+                n += 1;
+            }
+            i += 1;
+        }
+    }
+    powers
+};
+
+/// The matrix of the affine byte map sending bit `i` of a byte to `images[i]`: GF2P8AFFINEQB reads
+/// output bit `t` off matrix byte `7 - t`.
+const fn byte_map(images: [u8; 8]) -> u64 {
+    let mut matrix = 0u64;
+    let mut t = 0;
+    while t < 8 {
+        let mut i = 0;
+        while i < 8 {
+            matrix |= ((images[i] >> t & 1) as u64) << (8 * (7 - t) + i);
+            i += 1;
+        }
+        t += 1;
+    }
+    matrix
+}
+
+/// A GF(2)-linear map from a byte to a byte per point (or per byte of a polynomial): entry `p` is
+/// the matrix to point (or byte) `p`, so register `m` of either width is entries `LANES m ..`.
+type Maps = [u64; PADDED];
+
+/// `EVAL[h]`: byte `h` of a pack to the residues of its share of the pack's embedding.
+const EVAL: [Maps; 2] = {
+    let mut maps = [[0u64; PADDED]; 2];
+    let mut h = 0;
+    while h < 2 {
+        let mut i = 0;
+        while i < POINTS {
+            let mut images = [0u8; 8];
+            let mut b = 0;
+            while b < 8 {
+                let mut n = 0;
+                while n < EMBED_BITS {
+                    if EMBED[8 * h + b] >> n & 1 == 1 {
+                        images[b] ^= POWERS[i][n];
+                    }
+                    n += 1;
+                }
+                b += 1;
+            }
+            maps[h][i] = byte_map(images);
+            i += 1;
+        }
+        h += 1;
+    }
+    maps
+};
+
+/// `WEIGHT[a]`: byte `a` of a half weight (coefficients `8 a .. 8 a + 8`) to its residues.
+const WEIGHT: [Maps; HALF_BYTES] = {
+    let mut maps = [[0u64; PADDED]; HALF_BYTES];
+    let mut a = 0;
+    while a < HALF_BYTES {
+        let mut i = 0;
+        while i < POINTS {
+            let mut images = [0u8; 8];
+            let mut b = 0;
+            while b < 8 {
+                images[b] = POWERS[i][8 * a + b];
+                b += 1;
+            }
+            maps[a][i] = byte_map(images);
+            i += 1;
+        }
+        a += 1;
+    }
+    maps
+};
+
+/// `CRT[i]`: the residue at point `i` to the bytes of the polynomial of fewer than `N`
+/// coefficients with that residue and zero at the other points (column `i` of the inverse of the
+/// residue map, by Gauss-Jordan elimination).
+const CRT: [Maps; POINTS] = {
+    const W: usize = N.div_ceil(64);
+    // Row `8 i + t` sends a polynomial to bit `t` of its residue at point `i`, beside the row of
+    // the identity the row operations turn into the inverse's.
+    let mut rows = [[0u64; 2 * W]; N];
+    let mut r = 0;
+    while r < N {
+        let mut n = 0;
+        while n < N {
+            rows[r][n / 64] |= ((POWERS[r / 8][n] >> (r % 8) & 1) as u64) << (n % 64);
+            n += 1;
+        }
+        rows[r][W + r / 64] |= 1 << (r % 64);
+        r += 1;
+    }
+    let mut c = 0;
+    while c < N {
+        let mut p = c;
+        while rows[p][c / 64] >> (c % 64) & 1 == 0 {
+            p += 1;
+        }
+        let pivot = rows[p];
+        rows[p] = rows[c];
+        rows[c] = pivot;
+        let mut r = 0;
+        while r < N {
+            if r != c && rows[r][c / 64] >> (c % 64) & 1 == 1 {
+                let mut k = 0;
+                while k < 2 * W {
+                    rows[r][k] ^= pivot[k];
+                    k += 1;
+                }
+            }
+            r += 1;
+        }
+        c += 1;
+    }
+    // Row `n` sends the residues to coefficient `n`: bit `n % 8` of byte `n / 8`, which a map reads
+    // off matrix byte `7 - n % 8`.
+    let mut maps = [[0u64; PADDED]; POINTS];
+    let mut n = 0;
+    while n < N {
+        let mut r = 0;
+        while r < N {
+            let bit = rows[n][W + r / 64] >> (r % 64) & 1;
+            maps[r / 8][n / 8] |= bit << (8 * (7 - n % 8) + r % 8);
+            r += 1;
+        }
+        n += 1;
+    }
+    maps
+};
+
+/// `map(splat(COLUMNS), x)` holds bit `t` of each byte of `x` in byte `7 - t`.
+const COLUMNS: u64 = 0x0102_0408_1020_4080;
+
+// ------------------------------------------------------------------------------------------------
+// The two register widths
+// ------------------------------------------------------------------------------------------------
+
+/// The register operations the kernel uses, inlined into an entry point compiled for the width's
+/// features.
+trait Width {
+    type V: Copy;
+    /// Quadwords of a register.
+    const LANES: usize;
+    /// Registers of a value at the padded points.
+    const R: usize;
+    unsafe fn splat(x: u64) -> Self::V;
+    unsafe fn load(p: *const u64) -> Self::V;
+    unsafe fn store(p: *mut u64, v: Self::V);
+    unsafe fn xor(a: Self::V, b: Self::V) -> Self::V;
+    /// Each byte of `bytes` through the affine byte map of its quadword of `matrices`.
+    unsafe fn map(bytes: Self::V, matrices: Self::V) -> Self::V;
+    /// The byte products.
+    unsafe fn mul(a: Self::V, b: Self::V) -> Self::V;
+}
+
+struct Avx512;
+struct Avx2;
+
+impl Width for Avx512 {
+    type V = __m512i;
+    const LANES: usize = 8;
+    const R: usize = PADDED / 8;
+    #[inline(always)]
+    unsafe fn splat(x: u64) -> __m512i {
+        unsafe { _mm512_set1_epi64(x as i64) }
+    }
+    #[inline(always)]
+    unsafe fn load(p: *const u64) -> __m512i {
+        unsafe { _mm512_loadu_si512(p.cast()) }
+    }
+    #[inline(always)]
+    unsafe fn store(p: *mut u64, v: __m512i) {
+        unsafe { _mm512_storeu_si512(p.cast(), v) }
+    }
+    #[inline(always)]
+    unsafe fn xor(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_xor_si512(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn map(bytes: __m512i, matrices: __m512i) -> __m512i {
+        unsafe { _mm512_gf2p8affine_epi64_epi8::<0>(bytes, matrices) }
+    }
+    #[inline(always)]
+    unsafe fn mul(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_gf2p8mul_epi8(a, b) }
+    }
+}
+
+impl Width for Avx2 {
+    type V = __m256i;
+    const LANES: usize = 4;
+    const R: usize = PADDED / 4;
+    #[inline(always)]
+    unsafe fn splat(x: u64) -> __m256i {
+        unsafe { _mm256_set1_epi64x(x as i64) }
+    }
+    #[inline(always)]
+    unsafe fn load(p: *const u64) -> __m256i {
+        unsafe { _mm256_loadu_si256(p.cast()) }
+    }
+    #[inline(always)]
+    unsafe fn store(p: *mut u64, v: __m256i) {
+        unsafe { _mm256_storeu_si256(p.cast(), v) }
+    }
+    #[inline(always)]
+    unsafe fn xor(a: __m256i, b: __m256i) -> __m256i {
+        unsafe { _mm256_xor_si256(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn map(bytes: __m256i, matrices: __m256i) -> __m256i {
+        unsafe { _mm256_gf2p8affine_epi64_epi8::<0>(bytes, matrices) }
+    }
+    #[inline(always)]
+    unsafe fn mul(a: __m256i, b: __m256i) -> __m256i {
+        unsafe { _mm256_gf2p8mul_epi8(a, b) }
+    }
+}
+
+/// Which width this CPU runs, found once: AVX-512BW with GFNI, else AVX2 with GFNI, else none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    Avx512,
+    Avx2,
+}
+
+fn tier() -> Option<Tier> {
+    static TIER: std::sync::OnceLock<Option<Tier>> = std::sync::OnceLock::new();
+    *TIER.get_or_init(|| {
+        if !std::arch::is_x86_feature_detected!("gfni") || !std::arch::is_x86_feature_detected!("avx2") {
+            None
+        } else if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
+            Some(Tier::Avx512)
+        } else {
+            Some(Tier::Avx2)
+        }
+    })
+}
+
+/// Whether this process runs the residue kernel.
+pub(crate) fn available() -> bool {
+    tier().is_some()
+}
+
+// ------------------------------------------------------------------------------------------------
+// The kernel
+// ------------------------------------------------------------------------------------------------
+
+/// The ternary index (`sum d_v 3^v`, `d_v = 2` at infinity) of each output of [`extend`], whose
+/// first two variables run within a vector of four packs and last two across the vectors.
+pub(crate) fn mixed_points() -> [usize; MIXED] {
+    const HIGH: [(usize, usize); 9] = [(0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (2, 1), (0, 2), (1, 2), (2, 2)];
+    const LOW_MIXED: [(usize, usize); 4] = [(2, 0), (2, 1), (0, 2), (1, 2)];
+    let index = |(c0, c1): (usize, usize), (c2, c3): (usize, usize)| c0 + 3 * c1 + 9 * c2 + 27 * c3;
+    core::array::from_fn(|i| match i {
+        0..20 => index(((i % 4) & 1, (i % 4) >> 1), HIGH[4 + i / 4]),
+        20..56 => index(LOW_MIXED[(i - 20) % 4], HIGH[(i - 20) / 4]),
+        _ => index((2, 2), HIGH[i - 56]),
+    })
+}
+
+/// Pack-vector `l` of combination `k` (of nine) of a value's four vectors of four packs: the
+/// vectors themselves, then their sums along the high two variables.
+#[inline(always)]
+unsafe fn combination<W: Width>(v: *const u64, k: usize, l: usize) -> W::V {
+    unsafe {
+        let p = |k: usize| v.add((4 * k + l) * W::LANES);
+        match k {
+            0..4 => W::load(p(k)),
+            4 => W::xor(W::load(p(0)), W::load(p(1))),
+            5 => W::xor(W::load(p(2)), W::load(p(3))),
+            6 => W::xor(W::load(p(0)), W::load(p(2))),
+            7 => W::xor(W::load(p(1)), W::load(p(3))),
+            _ => W::xor(W::xor(W::load(p(0)), W::load(p(1))), W::xor(W::load(p(2)), W::load(p(3)))),
+        }
+    }
+}
+
+/// `dst[slot] += sum over t < F / 2 of p[t] p[t + F / 2]` (byte products).
+#[inline(always)]
+unsafe fn add_products<W: Width, const F: usize>(dst: *mut u64, p: &[W::V; F]) {
+    unsafe {
+        let mut sum = W::mul(p[0], p[F / 2]);
+        for t in 1..F / 2 {
+            sum = W::xor(sum, W::mul(p[t], p[t + F / 2]));
+        }
+        W::store(dst, W::xor(W::load(dst), sum));
+    }
+}
+
+/// `F` values of a group's sixteen packs (`values[f]`, sixteen registers each) extended to the
+/// mixed points of `{0, 1, inf}^4`, along each variable the value at infinity the sum of the two
+/// others, and their products added to the slots at `dst` ([`add_products`]): output `i`
+/// ([`mixed_points`]) to register `dst + i LANES`. The packs are four vectors of four, the high two
+/// variables across the vectors and the low two within. Plain loops and inlined functions only, so
+/// everything is compiled with the entry point's features.
+#[inline(always)]
+unsafe fn extend<W: Width, const F: usize>(values: &[*const u64; F], dst: *mut u64) {
+    unsafe {
+        let zero = W::splat(0);
+        let at = |i: usize| dst.add(i * W::LANES);
+        for k in 0..9 {
+            let mut w = [[zero; F]; 4];
+            for l in 0..4 {
+                for f in 0..F {
+                    w[l][f] = combination::<W>(values[f], k, l);
+                }
+            }
+            if k >= 4 {
+                for l in 0..4 {
+                    add_products::<W, F>(at(4 * (k - 4) + l), &w[l]);
+                }
+            }
+            let mut low = [[zero; F]; 4];
+            for f in 0..F {
+                low[0][f] = W::xor(w[0][f], w[1][f]);
+                low[1][f] = W::xor(w[2][f], w[3][f]);
+                low[2][f] = W::xor(w[0][f], w[2][f]);
+                low[3][f] = W::xor(w[1][f], w[3][f]);
+            }
+            for l in 0..4 {
+                add_products::<W, F>(at(20 + 4 * k + l), &low[l]);
+            }
+            let mut all = [zero; F];
+            for f in 0..F {
+                all[f] = W::xor(low[0][f], low[1][f]);
+            }
+            add_products::<W, F>(at(56 + k), &all);
+        }
+    }
+}
+
+/// Eight rows of 32 bytes transposed: byte `z` of quadword `b` is byte `b` of row `z`.
+#[inline(always)]
+fn transpose_bytes(rows: [[u64; 4]; 8]) -> [u64; 32] {
+    let mut out = [0u64; 32];
+    for (z, row) in rows.iter().enumerate() {
+        for (b, o) in out.iter_mut().enumerate() {
+            *o |= (row[b / 8] >> (8 * (b % 8)) & 0xff) << (8 * z);
+        }
+    }
+    out
+}
+
+/// The weights' residues for one layer: per octet of positions (200) and half, the padded points'
+/// quadwords, byte `z` the residue of position `8 octet + z`.
+pub(crate) struct Weights(Vec<[[u64; PADDED]; 2]>);
+
+impl Weights {
+    /// From the claim's weights in the power basis (1600 of them).
+    pub(crate) fn new(wpoly: &[Poly5]) -> Self {
+        let tier = tier().expect("the residue kernel runs on this CPU");
+        Self(
+            wpoly[..1600]
+                .chunks_exact(8)
+                .map(|octet| {
+                    // Byte `a` of each of the eight weights, a quadword per `a`.
+                    let mut bytes = [0u64; WEIGHT_BYTES];
+                    for (z, w) in octet.iter().enumerate() {
+                        for (a, b) in bytes.iter_mut().enumerate() {
+                            *b |= (w[a / 8] >> (8 * (a % 8)) & 0xff) << (8 * z);
+                        }
+                    }
+                    let mut out = [[0u64; PADDED]; 2];
+                    for (h, out) in out.iter_mut().enumerate() {
+                        let half = &bytes[HALF_BYTES * h..HALF_BYTES * (h + 1)];
+                        // SAFETY: `tier` found the width's features on this CPU.
+                        unsafe {
+                            match tier {
+                                Tier::Avx512 => residues_512(half, out),
+                                Tier::Avx2 => residues_256(half, out),
+                            }
+                        }
+                    }
+                    out
+                })
+                .collect(),
+        )
+    }
+}
+
+#[inline(always)]
+unsafe fn residues<W: Width>(half: &[u64], out: &mut [u64; PADDED]) {
+    unsafe {
+        for m in 0..W::R {
+            let mut acc = W::splat(0);
+            for (a, &bytes) in half.iter().enumerate() {
+                acc = W::xor(acc, W::map(W::splat(bytes), W::load(WEIGHT[a].as_ptr().add(W::LANES * m))));
+            }
+            W::store(out.as_mut_ptr().add(W::LANES * m), acc);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,gfni,avx2")]
+unsafe fn residues_512(half: &[u64], out: &mut [u64; PADDED]) {
+    unsafe { residues::<Avx512>(half, out) }
+}
+
+#[target_feature(enable = "avx2,gfni")]
+unsafe fn residues_256(half: &[u64], out: &mut [u64; PADDED]) {
+    unsafe { residues::<Avx2>(half, out) }
+}
+
+/// Per-task scratch: the residue sums of each half (`2 R SLOTS` registers) and the cofactors.
+pub(crate) struct Scratch {
+    acc: Vec<u64>,
+    values: Vec<u64>,
+}
+
+impl Scratch {
+    pub(crate) fn new() -> Self {
+        // Registers of the widest tier, as quadwords.
+        Self { acc: vec![0; 2 * SLOTS * PADDED], values: vec![0; 9 * GROUP * PADDED] }
+    }
+}
+
+/// The group's sums at the mixed points (in [`mixed_points`] order), each as a polynomial in the
+/// power basis of `s` of degree below 366: `bs` are the group's four blocks of `u = L(A)`.
+pub(crate) fn group_sums(bs: &[Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
+    assert_eq!(bs.len(), GROUP * PACK / 64, "a group is four blocks");
+    // SAFETY: `Weights::new` found a tier, so `tier` is that tier's.
+    unsafe {
+        match tier().expect("the residue kernel runs on this CPU") {
+            Tier::Avx512 => group_sums_512(bs, weights, scratch),
+            Tier::Avx2 => group_sums_256(bs, weights, scratch),
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,gfni,avx2")]
+unsafe fn group_sums_512(bs: &[Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
+    unsafe { group_sums_with::<Avx512, 6>(bs, weights, scratch) }
+}
+
+#[target_feature(enable = "avx2,gfni")]
+unsafe fn group_sums_256(bs: &[Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
+    unsafe { group_sums_with::<Avx2, 2>(bs, weights, scratch) }
+}
+
+/// The kernel at width `W`, extending `F` values at a time (6: a half's three products at once; 2:
+/// one product at a time, for sixteen registers).
+#[inline(always)]
+unsafe fn group_sums_with<W: Width, const F: usize>(bs: &[Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
+    unsafe {
+        let r = W::R;
+        // `acc` register `(h, m, slot)` at quadword `((h r + m) SLOTS + slot) LANES`; the value
+        // register of value `v < 9` and pack `q` (of the current `m`) at `(v GROUP + q) LANES`.
+        scratch.acc[..2 * r * SLOTS * W::LANES].fill(0);
+        let acc = scratch.acc.as_mut_ptr();
+        let values = scratch.values.as_mut_ptr();
+        let lanes = W::LANES;
+        for y in 0..5 {
+            for zo in 0..8 {
+                // Per `x`, the eight positions `64 (x + 5 y) + 8 zo + z`: byte `z` of quadword `2 q + h`
+                // is byte `h` of pack `q` at position `z`.
+                let mut bytes = [[0u64; 32]; 5];
+                let mut octets = [0usize; 5];
+                for x in 0..5 {
+                    let j0 = 64 * (x + 5 * y) + 8 * zo;
+                    let mut rows = [[0u64; 4]; 8];
+                    for z in 0..8 {
+                        for b in 0..4 {
+                            rows[z][b] = bs[b][j0 + z];
+                        }
+                    }
+                    bytes[x] = transpose_bytes(rows);
+                    octets[x] = 8 * (x + 5 * y) + zo;
+                }
+                for m in 0..r {
+                    let ev0 = W::load(EVAL[0].as_ptr().add(lanes * m));
+                    let ev1 = W::load(EVAL[1].as_ptr().add(lanes * m));
+                    let mut w = [[W::splat(0); 5]; 2];
+                    for h in 0..2 {
+                        for x in 0..5 {
+                            w[h][x] = W::load(weights.0[octets[x]][h].as_ptr().add(lanes * m));
+                        }
+                    }
+                    for q in 0..GROUP {
+                        let mut e = [W::splat(0); 5];
+                        for x in 0..5 {
+                            e[x] = W::xor(W::map(W::splat(bytes[x][2 * q]), ev0), W::map(W::splat(bytes[x][2 * q + 1]), ev1));
+                        }
+                        // `e2 (w0 e1 + w1 e3) + e4 (w2 e3 + w3 e0) + e0 (w4 e1)`, per half: value `v`
+                        // of pack `q` at register `(v GROUP + q)`.
+                        let val = |v: usize| values.add((v * GROUP + q) * lanes);
+                        W::store(val(0), e[2]);
+                        W::store(val(1), e[4]);
+                        W::store(val(2), e[0]);
+                        for h in 0..2 {
+                            W::store(val(3 + 3 * h), W::xor(W::mul(e[1], w[h][0]), W::mul(e[3], w[h][1])));
+                            W::store(val(4 + 3 * h), W::xor(W::mul(e[3], w[h][2]), W::mul(e[0], w[h][3])));
+                            W::store(val(5 + 3 * h), W::mul(e[1], w[h][4]));
+                        }
+                    }
+                    let value = |v: usize| values.add(v * GROUP * lanes) as *const u64;
+                    for h in 0..2 {
+                        let dst = acc.add((h * r + m) * SLOTS * lanes);
+                        if F == 6 {
+                            let v = [value(0), value(1), value(2), value(3 + 3 * h), value(4 + 3 * h), value(5 + 3 * h)];
+                            extend::<W, 6>(&v, dst);
+                        } else {
+                            for k in 0..3 {
+                                extend::<W, 2>(&[value(k), value(3 + 3 * h + k)], dst);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let reg = |h: usize, m: usize, slot: usize| acc.add(((h * r + m) * SLOTS + slot) * W::LANES);
+        // Back to coefficients, eight slots at a time: a slot's residues summed over its eight
+        // positions into a byte per point, the octet's slots sharing a quadword, then `CRT`.
+        let mut halves = [[[0u8; N / 8]; SLOTS]; 2];
+        for (h, half) in halves.iter_mut().enumerate() {
+            for g in 0..SLOTS / 8 {
+                let mut points = [0u64; PADDED];
+                for m in 0..r {
+                    let mut residues = W::splat(0);
+                    for i in 0..8 {
+                        let at = W::splat(0xff << (8 * i));
+                        residues = W::xor(residues, W::map(at, W::map(W::splat(COLUMNS), W::load(reg(h, m, 8 * g + i)))));
+                    }
+                    W::store(points.as_mut_ptr().add(W::LANES * m), residues);
+                }
+                let mut bytes = [0u64; PADDED];
+                for m in 0..r {
+                    let mut out = W::splat(0);
+                    for (p, &point) in points[..POINTS].iter().enumerate() {
+                        out = W::xor(out, W::map(W::splat(point), W::load(CRT[p].as_ptr().add(W::LANES * m))));
+                    }
+                    W::store(bytes.as_mut_ptr().add(W::LANES * m), out);
+                }
+                // Quadword `n` holds byte `n` of the octet's eight slots, slot `i` at byte `i`.
+                for (n, &q) in bytes[..N / 8].iter().enumerate() {
+                    for i in 0..8 {
+                        half[8 * g + i][n] = (q >> (8 * i)) as u8;
+                    }
+                }
+            }
+        }
+        // The halves meet at coefficient 160: byte `b` of the sum is `lo[b] + hi[b - 20]`.
+        core::array::from_fn(|i| {
+            let mut bytes = [0u8; 48];
+            bytes[..N / 8].copy_from_slice(&halves[0][i]);
+            for (b, &v) in halves[1][i].iter().enumerate() {
+                bytes[HALF_BYTES + b] ^= v;
+            }
+            core::array::from_fn(|k| u64::from_le_bytes(bytes[8 * k..8 * k + 8].try_into().unwrap()))
+        })
+    }
+}
+
+/// The mixed points' sums of one layer: for each group, the kernel's polynomials at `s`, weighted
+/// by the group's `eq_hi`, in the order of `order` (a permutation of [`mixed_points`]' outputs).
+pub(crate) fn eval_group(sums: &[Poly6; MIXED], basis: &PowerBasis, eq: BinExt, order: &[usize; MIXED], out: &mut [BinExt]) {
+    for (i, p) in sums.iter().enumerate() {
+        out[order[i]] ^= eq * basis.eval(p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsig_field::rng::SplitMix64;
+
+    /// The residue map and `CRT` are inverse on polynomials of fewer than `N` coefficients.
+    #[test]
+    fn crt_inverts_the_residues() {
+        let mut rng = SplitMix64::new(3);
+        for _ in 0..50 {
+            let poly: [u8; N / 8] = core::array::from_fn(|_| rng.next_u64() as u8);
+            let residue = |i: usize| {
+                (0..N).filter(|&n| poly[n / 8] >> (n % 8) & 1 == 1).fold(0u8, |a, n| a ^ POWERS[i][n])
+            };
+            let mut back = [0u8; N / 8];
+            for i in 0..POINTS {
+                let r = residue(i);
+                for (n, b) in back.iter_mut().enumerate() {
+                    // Apply the affine map CRT[i][n] to byte `r`: output bit t from matrix byte 7 - t.
+                    let m = CRT[i][n];
+                    let mut out = 0u8;
+                    for t in 0..8 {
+                        let row = (m >> (8 * (7 - t))) as u8;
+                        out |= (((row & r).count_ones() & 1) as u8) << t;
+                    }
+                    *b ^= out;
+                }
+            }
+            assert_eq!(back, poly);
+        }
+    }
+
+    #[test]
+    fn mixed_points_are_each_mixed_point_once() {
+        let pts = mixed_points();
+        let mut seen = [false; 81];
+        for &p in &pts {
+            let digits: [usize; 4] = core::array::from_fn(|k| p / 3usize.pow(k as u32) % 3);
+            assert!(digits.contains(&2) && !seen[p]);
+            seen[p] = true;
+        }
+    }
+}
