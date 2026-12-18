@@ -361,11 +361,11 @@ def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVeri
       (acc.getD 2 z) (acc.getD 3 z) d0 d1 d2 d3
     (List.range 4).mapM fun j => SP.mux enabled (extended.getD j z) (acc.getD j z)
   let sourceId := tailId + 1
-  let outerRounds := ((grammars.head?.bind (·.runs[0]?)).bind fun r =>
+  let outerOf := fun (g : Grammar) => ((g.runs[0]?).bind fun r =>
     FpRaggedSourceRow.outerRoundsOf sourceSpecs r.sends).getD 0
   let sourceRows := if sourceSpecs.isEmpty then [] else
     [FpRaggedSourceRow.sourceRow sourceId
-      (grammars.map fun g => ⟨g.masks, g.claims⟩) sourceSpecs outerRounds]
+      (grammars.map fun g => ⟨g.masks, g.claims, outerOf g⟩) sourceSpecs]
   return { parent with
     name := match leafMode with
       | .upgrade _ => "fixed_point_with_upgrade_opening"
@@ -491,16 +491,15 @@ def main (args : List String) : IO Unit := do
     let some specs := PanZk.Zkvm.FpPcs.sourceSpecs (← IO.FS.readFile sourcePath)
       | throw (IO.userError s!"invalid receiver source table {sourcePath}")
     -- Every registered grammar opens with the regions batch over the table's rows (the entry's,
-    -- then each region's), with one count of shared outer rounds.
-    let outer := (registered.head?.bind (·.runs[0]?)).bind fun r =>
-      PanZk.Zkvm.FpRaggedSourceRow.outerRoundsOf specs r.sends
-    unless !specs.isEmpty && outer.isSome &&
+    -- each region's, each aligned-sponge companion's), each with its own count of shared outer
+    -- rounds (a shard's companions can have more lanes than another's).
+    unless !specs.isEmpty &&
         specs.all (fun s => s.wiringId.length == 6 && s.constantsId.length == 6 &&
           (s.wiringId ++ s.constantsId).all (· < 2^64)) &&
         registered.all (fun g =>
           match g.runs[0]? with
           | some r => r.family == 1 && r.products == specs.length &&
-              PanZk.Zkvm.FpRaggedSourceRow.outerRoundsOf specs r.sends == outer
+              (PanZk.Zkvm.FpRaggedSourceRow.outerRoundsOf specs r.sends).isSome
           | none => false) do
       throw (IO.userError "q22 source table does not match registered ragged grammar")
     let book := PanZk.Zkvm.FpPcs.inlineBook row [] .parallel positional registered [row] specs
