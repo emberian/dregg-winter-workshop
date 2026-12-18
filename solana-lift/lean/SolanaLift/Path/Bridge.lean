@@ -27,7 +27,8 @@ runtime model.
   code fails the instruction whatever the run left in memory.
 * `liftCtx`, `lift_path_rel`: the executor with its memory, log, sysvar and derivation rules,
   reading the slot's sysvars as words of the path; its paths are runs under `liftHandler`, whose every key is
-  the runtime's on the bank's invocation contexts (`keyRel_lift`, `SysvarCtx`).
+  the runtime's on the bank's invocation contexts of a top-level instruction (`keyRel_lift`,
+  `HandlerCtx`).
 * `bpfExecute_of_liftPath`: a path the executor follows to the outermost exit is
   `Svm.bpfExecute` returning `spaceReturn` of its register 0 and its final cells
   (`finalBytes`, `inputAt_final`), on every bank whose sysvar cache the path's sysvar words hold.
@@ -214,9 +215,9 @@ theorem bpfExecute_return (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : Byte
     {Q : Svm.InvokeCtx → Prop}
     (hk : ∀ key, KeyRelOn (fun _ c => Q c) (rc.loaded.toProgram env.features) Eq key sysJ
       (Svm.syscallHandler env.features (rc.loaded.toProgram env.features).memCfg invoke))
-    (hQ : ∀ c : Svm.InvokeCtx, c.features = env.features → c.sysvars = env.sysvars →
-      c.isDeprecated = false → Q c)
     {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {sr : Svm.Serialized}
+    (hQ : ∀ c : Svm.InvokeCtx, c.features = env.features → c.sysvars = env.sysvars →
+      c.isDeprecated = false → c.txn = t → Q c)
     (ok : Svm.serializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false = .ok sr)
     (lay : Laid (sr.inputRegions t instr)) {sh : RunShape} {space : ByteArray}
     (hsh : sh.regions = (sr.inputRegions t instr).map regionShape)
@@ -245,7 +246,7 @@ theorem bpfExecute_return (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : Byte
       sysvars := env.sysvars, epochStakes := env.epochStakes, accMetas := sr.metas
       regions := sr.regions }
   obtain ⟨sv', c', any, hc', hs', resize⟩ := run_keyRelOn rc.progRel (I := (· = ctx))
-    (fun key => KeyRelOn.mono (fun _ c hc => hc ▸ hQ ctx rfl rfl rfl) (hk key))
+    (fun key => KeyRelOn.mono (fun _ c hc => hc ▸ hQ ctx rfl rfl rfl rfl) (hk key))
     (fun a b ha hb => hb ▸ ha) start rfl hrun
   subst hc'
   simp only [ctx] at any
@@ -268,7 +269,7 @@ set_option maxHeartbeats 1000000 in
     `code = 0` it is the read-back of the regions.
 
     Who discharges the hypotheses: `rc`, `certifyRuntime`; `hk`, each key of `sysJ` against the
-    runtime's handler on contexts of `Q` (`keyRel_lift` with `SysvarCtx`, `keyRel_default` for a
+    runtime's handler on contexts of `Q` (`keyRel_lift` with `HandlerCtx`, `keyRel_default` for a
     run without syscalls), `hQ` that the invocation's context is one of them; `ok`, `lay`, the
     serialization (computations on the instruction); `hsh`, `hspace`, `hregs`, `hstack`,
     `hheap`, the shape and space against the serialized regions (computations); `hcu`,
@@ -279,9 +280,9 @@ theorem bpfExecute_of_space (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : By
     {Q : Svm.InvokeCtx → Prop}
     (hk : ∀ key, KeyRelOn (fun _ c => Q c) (rc.loaded.toProgram env.features) Eq key sysJ
       (Svm.syscallHandler env.features (rc.loaded.toProgram env.features).memCfg invoke))
-    (hQ : ∀ c : Svm.InvokeCtx, c.features = env.features → c.sysvars = env.sysvars →
-      c.isDeprecated = false → Q c)
     {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {sr : Svm.Serialized}
+    (hQ : ∀ c : Svm.InvokeCtx, c.features = env.features → c.sysvars = env.sysvars →
+      c.isDeprecated = false → c.txn = t → Q c)
     (ok : Svm.serializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false = .ok sr)
     (lay : Laid (sr.inputRegions t instr)) {sh : RunShape} {space : ByteArray}
     (hsh : sh.regions = (sr.inputRegions t instr).map regionShape)
@@ -344,9 +345,9 @@ theorem bpfExecute_fail_of_space (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf
     {Q : Svm.InvokeCtx → Prop}
     (hk : ∀ key, KeyRelOn (fun _ c => Q c) (rc.loaded.toProgram env.features) Eq key sysJ
       (Svm.syscallHandler env.features (rc.loaded.toProgram env.features).memCfg invoke))
-    (hQ : ∀ c : Svm.InvokeCtx, c.features = env.features → c.sysvars = env.sysvars →
-      c.isDeprecated = false → Q c)
     {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {sr : Svm.Serialized}
+    (hQ : ∀ c : Svm.InvokeCtx, c.features = env.features → c.sysvars = env.sysvars →
+      c.isDeprecated = false → c.txn = t → Q c)
     (ok : Svm.serializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false = .ok sr)
     (lay : Laid (sr.inputRegions t instr)) {sh : RunShape} {space : ByteArray}
     (hsh : sh.regions = (sr.inputRegions t instr).map regionShape)
@@ -509,7 +510,8 @@ set_option maxHeartbeats 1000000 in
     the shape's known bytes against the space; `hc`, the path's conditions on the space (the
     circuit of the path: `pathCircuit_sound`); `hsv`, the receiver's: the path's sysvar words
     are the bytes of the bank's sysvar cache; `hco`, `Svm.SlotBank.sysvars_coherent`; `hgs`, the
-    bank's feature set; `hcu`, `heapMax`, `hbud`, the invocation. -/
+    bank's feature set; `htop`, the transaction's executor (a top-level instruction runs at stack
+    height 1); `hcu`, `heapMax`, `hbud`, the invocation. -/
 theorem bpfExecute_of_liftPath (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) (slots : rc.prog.insns.size = rc.prog.numSlots)
     {sh : RunShape} {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat}
@@ -529,6 +531,7 @@ theorem bpfExecute_of_liftPath (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf :
     (hsv : Decompile.Sym.SvRel (liftCtx rc.image rc.prog sh known) (spaceEnv rc.prog space vars)
       (tableOf env.sysvars))
     (hco : env.sysvars.Coherent) (hgs : env.features.active .get_sysvar_syscall_enabled = true)
+    (htop : t.stackHeight = 1)
     (hc : ∀ x ∈ conds, x.holds (spaceEnv rc.prog space vars))
     (cu : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
     (hbud : Svm.heapCost env.heapSize + budget ≤ cu) :
@@ -547,7 +550,7 @@ theorem bpfExecute_of_liftPath (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf :
     (by rw [hc0]; omega) hc
   have hsz : sh.regions.size = (sr.inputRegions t instr).size := by rw [hsh, Array.size_map]
   refine bpfExecute_of_space invoke env rc (keyRel_lift rc.progRel.cfgRel rfl rfl env.features hgs invoke)
-    (fun c hf hs hd => sysvarCtx_svm rc.prog hco hf hs hd) ok lay hsh hspace hregs hstack
+    (fun c hf hs hd ht => handlerCtx_svm rc.prog hco hf hs hd (by rw [ht]; exact htop)) ok lay hsh hspace hregs hstack
     hheap cu final.used hcu heapMax (by omega) _ _ ⟨out, k + 0, hk 0, rel.regs 0 (by omega),
       cu_sub (by omega) (by omega) (by rw [rel.cu, hc0]), ?_, fun i hi => ?_⟩
   · rw [rel.next, ← hsz]
@@ -575,8 +578,9 @@ set_option maxHeartbeats 1000000 in
     receiver's, of the public words and the space; `ok`, `lay`, `hsh`, `hspace`, `hok`,
     `hregs`, `hstack`, `hheap`, computations on the instruction and its serialized regions;
     `hsv`, the receiver's, of the path's sysvar words against the bank's sysvar cache; `hco`,
-    `Svm.SlotBank.sysvars_coherent`; `hgs`, the bank's feature set;
-    `hcu`, `heapMax`, `hbud`, the invocation. -/
+    `Svm.SlotBank.sysvars_coherent`; `hgs`, the bank's feature set; `htop`, the transaction's
+    executor (a top-level instruction runs at stack height 1); `hcu`, `heapMax`, `hbud`, the
+    invocation. -/
 theorem bpfExecute_fail_of_liftLane (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) (slots : rc.prog.insns.size = rc.prog.numSlots)
     {sh : RunShape} {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat}
@@ -602,6 +606,7 @@ theorem bpfExecute_fail_of_liftLane (invoke : Svm.Invoker) (env : Svm.ExecEnv) {
     (hsv : Decompile.Sym.SvRel (liftCtx rc.image rc.prog sh known) (spaceEnv rc.prog space vars)
       (tableOf env.sysvars))
     (hco : env.sysvars.Coherent) (hgs : env.features.active .get_sysvar_syscall_enabled = true)
+    (htop : t.stackHeight = 1)
     (hin : AtomsHold pub (spaceEnv rc.prog space vars) (exitSpec rc.prog.version final conds).atoms)
     (hcode : ((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64 ≠ 0#64)
     (cu : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
@@ -625,7 +630,7 @@ theorem bpfExecute_fail_of_liftLane (invoke : Svm.Invoker) (env : Svm.ExecEnv) {
     rw [houts 0 (by simp [exitSpec]), rel.regs 0 (by omega)]
     rfl
   exact bpfExecute_fail_of_space invoke env rc (keyRel_lift rc.progRel.cfgRel rfl rfl env.features hgs invoke)
-    (fun c hf hs hd => sysvarCtx_svm rc.prog hco hf hs hd) ok lay hsh hspace hregs
+    (fun c hf hs hd ht => handlerCtx_svm rc.prog hco hf hs hd (by rw [ht]; exact htop)) ok lay hsh hspace hregs
     hstack hheap cu final.used hcu heapMax (by omega)
     (UInt64.ofBitVec (((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64))
     (fun e => hcode (congrArg UInt64.toBitVec e))
@@ -659,8 +664,8 @@ set_option maxHeartbeats 1000000 in
     on the template); `hs`, `hp`, what the proof system's verifier establishes of the lane; `hin`,
     `hcode`, the receiver's, of the public words and the transaction's accounts; `fm`, the bank's
     feature set; `count`, `prog`, `res`, transaction loading; `hS`, `hW`, the instruction's shape
-    and its accounts' owners against the template's; `hheap`, `hcu`, `heapMax`, `hbud`, the
-    invocation. -/
+    and its accounts' owners against the template's; `hco`, `hgs`, `htop` as in
+    `bpfExecute_fail_of_liftLane`; `hheap`, `hcu`, `heapMax`, `hbud`, the invocation. -/
 theorem bpfExecute_fail_of_mappedLane (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) (slots : rc.prog.insns.size = rc.prog.numSlots)
     {sh : RunShape} {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat}
@@ -678,7 +683,7 @@ theorem bpfExecute_fail_of_mappedLane (invoke : Svm.Invoker) (env : Svm.ExecEnv)
     (hstack : sh.stack ≤ Svm.stackMax) (hheap : sh.heap ≤ env.heapSize)
     (fm : Mapped env.features)
     (hco : env.sysvars.Coherent) (hgs : env.features.active .get_sysvar_syscall_enabled = true)
-    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk : Svm.Pubkey}
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk : Svm.Pubkey} (htop : t.stackHeight = 1)
     (count : instr.accounts.size ≤ Svm.maxInstrAccounts) (prog : t.programKey? instr = some pk)
     (res : Resolves t instr)
     (hS : Shape.of (.ofFeatures env.features) t instr = S)
@@ -721,6 +726,6 @@ theorem bpfExecute_fail_of_mappedLane (invoke : Svm.Invoker) (env : Svm.ExecEnv)
     rw [hknownS, ← hS] at h
     exact legacyBuf_known _ t instr pk count prog res j v h
   exact bpfExecute_fail_of_liftLane invoke env rc slots ran hc hL hs hp ok (mo.laid (by omega)) hsh
-    mo.space hok' hregs' hstack hheap hknown hsv hco hgs hin hcode cu hcu heapMax hbud
+    mo.space hok' hregs' hstack hheap hknown hsv hco hgs htop hin hcode cu hcu heapMax hbud
 
 end SolanaLift.Path

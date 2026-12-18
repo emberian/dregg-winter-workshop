@@ -375,7 +375,7 @@ theorem executeTxn_of_failLane (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitte
   have prog' : (pushed tm instr m).programKey? instr = some pk := by rw [sameP.programKey]; exact prog
   have hd := dispatch_deployed (Svm.executeInstrN 4 env) env rc prog' plain (dep.same sameP) cu₀
   have fail := bpfExecute_fail_of_mappedLane (Svm.executeInstrN 4 env) env rc slots ran hc hL hs hp
-    htpl hok hknownS hregs hstack hheap fm hco hgs (t := cleared tm instr m) count
+    htpl hok hknownS hregs hstack hheap fm hco hgs (t := cleared tm instr m) rfl count
     (by rw [same.programKey]; exact prog) (same.resolves res) (by rw [same.shape]; exact hS)
     (fun k hk => by rw [same.canChange]; exact hW k hk)
     (svRel_slot (fun sh hm => by

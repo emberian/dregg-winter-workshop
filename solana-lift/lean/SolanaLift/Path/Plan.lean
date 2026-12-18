@@ -193,7 +193,8 @@ set_option maxHeartbeats 1000000 in
     `hl`, `hj`, as in `run_plan_rel`; `ok`, `lay`, `hsh`, `hspace`, `hok`, `hregs`, `hstack`,
     `hheap`, computations on the instruction and its serialized regions; `hknown`, the shape's
     known bytes against the space; `hco`, `Svm.SlotBank.sysvars_coherent`; `hgs`, the bank's
-    feature set; `hcu`, `heapMax`, `hbud`, the invocation. -/
+    feature set; `htop`, the transaction's executor (a top-level instruction runs at stack height
+    1); `hcu`, `heapMax`, `hbud`, the invocation. -/
 theorem bpfExecute_of_liftPlan (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) (slots : rc.prog.insns.size = rc.prog.numSlots)
     {sh : RunShape} {known : List (Nat × UInt8)} {gs : List UInt64} {budget : Nat}
@@ -213,6 +214,7 @@ theorem bpfExecute_of_liftPlan (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf :
     (hstack : sh.stack ≤ Svm.stackMax) (hheap : sh.heap ≤ env.heapSize)
     (hknown : ∀ j v, Decompile.Sym.lookup known j = some v → space.get! j = v)
     (hco : env.sysvars.Coherent) (hgs : env.features.active .get_sysvar_syscall_enabled = true)
+    (htop : t.stackHeight = 1)
     (cu : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
     (hbud : Svm.heapCost env.heapSize + budget ≤ cu) :
     Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
@@ -229,7 +231,7 @@ theorem bpfExecute_of_liftPlan (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf :
     (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) hok hknown (by rw [hc0]; omega)
   have hsz : sh.regions.size = (sr.inputRegions t instr).size := by rw [hsh, Array.size_map]
   refine bpfExecute_of_space invoke env rc (keyRel_lift rc.progRel.cfgRel rfl rfl env.features hgs invoke)
-    (fun c hf hs hd => sysvarCtx_svm rc.prog hco hf hs hd) ok lay hsh hspace hregs hstack
+    (fun c hf hs hd ht => handlerCtx_svm rc.prog hco hf hs hd (by rw [ht]; exact htop)) ok lay hsh hspace hregs hstack
     hheap cu (planLast I rest).out.st.used hcu heapMax (by omega) _ _
     ⟨out, k + 0, hk 0, rel.regs 0 (by omega), cu_sub (by omega) (by omega) (by rw [rel.cu, hc0]), ?_,
       fun i hi => ?_⟩
@@ -462,6 +464,7 @@ theorem bpfExecute_of_chain (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : By
     (hstack : sh.stack ≤ Svm.stackMax) (hheap : sh.heap ≤ env.heapSize)
     (hknown : ∀ j v, Decompile.Sym.lookup known j = some v → space.get! j = v)
     (hco : env.sysvars.Coherent) (hgs : env.features.active .get_sysvar_syscall_enabled = true)
+    (htop : t.stackHeight = 1)
     (cu : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
     (hbud : Svm.heapCost env.heapSize + budget ≤ cu) :
     ∃ I rest, planOf (slotWords (tableOf env.sysvars))
@@ -485,7 +488,7 @@ theorem bpfExecute_of_chain (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : By
     (fun ρ t ⟨h1, h2, _⟩ => ⟨h1, h2, _, rfl⟩) (s1 :: srest) (spaceEnv rc.prog space pre)
     ⟨rfl, rfl, [], by simp [spaceEnv, pre]⟩
   refine ⟨_, _, rfl, bpfExecute_of_liftPlan invoke env rc slots (gs := s1.d.gs) hσ1
-    (vars := pre) rfl hl (fun J hJ => ?_) ok lay hsh hspace hok hregs hstack hheap hknown hco hgs cu
+    (vars := pre) rfl hl (fun J hJ => ?_) ok lay hsh hspace hok hregs hstack hheap hknown hco hgs htop cu
     hcu heapMax hbud⟩
   obtain ⟨hv, hcr, rest, hvars⟩ := henv J hJ
   exact ⟨⟨hj J hJ, hconds J hJ⟩, hv, svRel_slot_pre (fun sh hm => by
