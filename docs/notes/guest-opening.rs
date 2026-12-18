@@ -118,7 +118,7 @@ pub fn main() {
     let mut fixed = None;
     let mut first = None;
     for exec in [&a, &b] {
-        let (proof, pt) = with_duplex_tap(|| book.prove(exec, &SemProveOptions::new(SemHidingPolicy::new(profile), [0; 32])).unwrap());
+        let (proof, pt) = with_duplex_tap(|| book.prove(exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0; 32])).unwrap());
         let bytes = proof.to_bytes();
         let proof = SemVmZkProof::from_bytes(&bytes).unwrap();
         let mut captured = None;

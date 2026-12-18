@@ -727,7 +727,7 @@ pub fn prove_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>]
     let (batch, wiring) = match stmt.params.hash {
         Hash::Keccak256 => prove_wired_calls_at(&calls, &inputs, target, &mut t)?,
         Hash::TurboShake256 => {
-            let (_, batch, wiring) = prove_committed_with(Variant::TurboShake12, &inputs, target, &mut t, |t, words, _| {
+            let (_, batch, wiring) = prove_committed_with(Variant::TurboShake12, &inputs, target, dsig_binfield::Destination::Offchain, &mut t, |t, words, _| {
                 let (proof, claim) = wiring::prove_turboshake(&calls, words, instances, Hash::TurboShake256.pad(), t).map_err(TickError::Wiring)?;
                 Ok::<_, TickError>((vec![claim], proof))
             })?;
@@ -747,7 +747,7 @@ pub fn verify_certificate(stmt: &CertStatement, roster: &Roster, proof: &Certifi
     let mut t = stmt.transcript(&proof.hints);
     match stmt.params.hash {
         Hash::Keccak256 => Ok(verify_wired_calls_at(&calls, instances, target, &proof.batch, &proof.wiring, &mut t)?),
-        Hash::TurboShake256 => Ok(verify_committed_with(Variant::TurboShake12, instances, target, &proof.batch.commitment, &proof.batch, &mut t, |t| {
+        Hash::TurboShake256 => Ok(verify_committed_with(Variant::TurboShake12, instances, target, dsig_binfield::Destination::Offchain, &proof.batch.commitment, &proof.batch, &mut t, |t| {
             Ok::<_, TickError>(vec![wiring::verify_turboshake(&calls, instances, &proof.wiring, Hash::TurboShake256.pad(), t).map_err(TickError::Wiring)?])
         })?),
     }

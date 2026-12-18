@@ -51,6 +51,7 @@ fn main() {
                 Variant::Keccak24,
                 &inputs,
                 target,
+                dsig_binfield::Destination::Chain,
                 &mut BinTranscript::new(b"bench"),
                 |t, words, _| {
                     let z = t.challenge_exts(12 + log_b);
@@ -70,6 +71,7 @@ fn main() {
                     Variant::Keccak24,
                     instances,
                     target,
+                    dsig_binfield::Destination::Chain,
                     &proof.commitment,
                     &proof,
                     &mut BinTranscript::new(b"bench"),

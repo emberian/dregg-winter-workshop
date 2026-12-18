@@ -410,7 +410,7 @@ pub fn prove_defeasible_policy(
         return Err(DefeasibleIntentError::BusCommitMismatch);
     }
 
-    let proof = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), seed))?;
+    let proof = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), seed))?;
     Ok(DefeasiblePolicyCert {
         profile,
         book_digest: *prog.book_digest(),
@@ -440,7 +440,7 @@ pub fn verify_defeasible_policy(cert: &DefeasiblePolicyCert) -> Result<(), Defea
     if cert.statement.settled_root != cert.bus_commit {
         return Err(DefeasibleIntentError::BusCommitMismatch);
     }
-    prog.verify(&cert.statement, &cert.proof, &SemHidingPolicy::new(cert.profile))?;
+    prog.verify(&cert.statement, &cert.proof, &SemHidingPolicy::new(cert.profile, dsig_binfield::Destination::Offchain))?;
     Ok(())
 }
 

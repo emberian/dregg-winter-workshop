@@ -148,6 +148,7 @@ fn wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected() {
             &witness,
             b"reasons/wfs-dual-rank/v1",
             BinZkProfile::Everyday80,
+            dsig_binfield::Destination::Offchain,
             &mut rng,
         )
         .expect("prove honest WFS(P) on ZkSlab");
@@ -158,6 +159,7 @@ fn wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected() {
             &pub_io,
             b"reasons/wfs-dual-rank/v1",
             BinZkProfile::Everyday80,
+            dsig_binfield::Destination::Offchain,
             &decoded,
         )
         .expect("verify honest WFS(P) on ZkSlab");
@@ -171,6 +173,7 @@ fn wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected() {
             &forged_pub_admin,
             b"reasons/wfs-dual-rank/v1",
             BinZkProfile::Everyday80,
+            dsig_binfield::Destination::Offchain,
             &decoded,
         )
         .is_err());
@@ -183,6 +186,7 @@ fn wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected() {
             &forged_pub_conflict,
             b"reasons/wfs-dual-rank/v1",
             BinZkProfile::Everyday80,
+            dsig_binfield::Destination::Offchain,
             &decoded,
         )
         .is_err());

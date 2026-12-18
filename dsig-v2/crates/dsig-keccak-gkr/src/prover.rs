@@ -4,7 +4,7 @@
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof};
 use dsig_binfield::poly::{eq_table, fold, mle_eval};
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
-use dsig_binfield::{BIN_DIGEST_BYTES, BinExt, BinTarget, BinTranscript};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinExt, BinTarget, BinTranscript, Destination};
 use dsig_field::keccak::State;
 
 use dsig_field::keccak::RC;
@@ -189,9 +189,10 @@ pub fn prove_committed(
     variant: Variant,
     inputs: &[State],
     target: BinTarget,
+    dest: Destination,
     transcript: &mut BinTranscript,
 ) -> Result<(Vec<State>, BatchCommitProof), BinPcsError> {
-    prove_committed_with(variant, inputs, target, transcript, |_, _, _| Ok((Vec::new(), ())))
+    prove_committed_with(variant, inputs, target, dest, transcript, |_, _, _| Ok((Vec::new(), ())))
         .map(|(outputs, proof, ())| (outputs, proof))
 }
 
@@ -208,6 +209,7 @@ pub fn prove_committed_with<X, E: From<BinPcsError>>(
     variant: Variant,
     inputs: &[State],
     target: BinTarget,
+    dest: Destination,
     transcript: &mut BinTranscript,
     extra: impl FnOnce(&mut BinTranscript, &[u64], &[State]) -> Result<(Vec<(Vec<BinExt>, BinExt)>, X), E>,
 ) -> Result<(Vec<State>, BatchCommitProof, X), E> {
@@ -215,7 +217,7 @@ pub fn prove_committed_with<X, E: From<BinPcsError>>(
     let count = inputs.len();
     let log_b = count.trailing_zeros() as usize;
     let bit_vars = ROW_VARS + log_b + 1;
-    let pcs_params = BinPcsParams::for_target(bit_vars, target)?;
+    let pcs_params = BinPcsParams::for_destination(bit_vars, target, dest)?;
 
     let (trace, outputs, _, device) = time(Phase::Trace, || Trace::build_proving(variant, inputs));
     let stacked = time(Phase::Commit, || stacked_boundary_words(inputs, &outputs));

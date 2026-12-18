@@ -913,7 +913,7 @@ pub fn prove_class_turn(
     let method_circuit = *circuit.digest50();
     let ctx = class_turn_context(bushel_id, instance_id, &under_vk, &method_circuit, &nullifier, &next_commit);
     let mut rng = proof_rng(b"bushel.class_turn.rng.v1", &seed, &ctx, &pub_io, witness)?;
-    let proof = prove_slab_circuit(circuit, &pub_io, witness, &ctx, profile, &mut rng)
+    let proof = prove_slab_circuit(circuit, &pub_io, witness, &ctx, profile, dsig_binfield::Destination::Offchain, &mut rng)
         .map_err(|e| HostError::Circuit(format!("class turn prove: {e:?}")))?;
     Ok(ClassTurn { bushel_id, instance_id, under_vk, method_circuit, nullifier, next_commit, pub_io, profile, proof })
 }
@@ -3962,7 +3962,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             return Err(ClassTurnRefusal::StateNotBound);
         }
         let ctx = class_turn_context(turn.bushel_id, turn.instance_id, &turn.under_vk, &turn.method_circuit, &turn.nullifier, &turn.next_commit);
-        if verify_slab_circuit(circuit, &turn.pub_io, &ctx, self.zk_profile, &turn.proof).is_err() {
+        if verify_slab_circuit(circuit, &turn.pub_io, &ctx, self.zk_profile, dsig_binfield::Destination::Offchain, &turn.proof).is_err() {
             return Err(ClassTurnRefusal::BadProof);
         }
         self.class_turn_nullifiers.insert(turn.nullifier);
@@ -5220,7 +5220,7 @@ impl SaltedSparseMerkleObject {
         let pre_root = self.root();
         let context = salted_cell_context(self.depth, &pre_root, &post_root, &entry, debit, credit);
         let mut rng = proof_rng(b"bushel.salted_cell_turn.rng.v1", &seed, &context, &pub_io, &witness)?;
-        let proof = prove_slab_circuit(circuit, &pub_io, &witness, &context, profile, &mut rng)
+        let proof = prove_slab_circuit(circuit, &pub_io, &witness, &context, profile, dsig_binfield::Destination::Offchain, &mut rng)
             .map_err(|e| HostError::Circuit(format!("salted cell prove: {e:?}")))?;
         *self = staged;
         secrets.insert(index, new_value, fresh_salt);
@@ -5397,7 +5397,7 @@ pub fn apply_salted_sparse_turn_zk(
     }
     let circuit = pinned_salted_cell_op_circuit()?;
     let context = salted_cell_context(depth, pre_root, &root, &turn.entry, turn.debit, turn.credit);
-    if verify_slab_circuit(circuit, &turn.pub_io(), &context, expected_profile, &turn.proof).is_err() {
+    if verify_slab_circuit(circuit, &turn.pub_io(), &context, expected_profile, dsig_binfield::Destination::Offchain, &turn.proof).is_err() {
         return Ok(Err(SparseRefusal::BadZkProof));
     }
     Ok(Ok(root))

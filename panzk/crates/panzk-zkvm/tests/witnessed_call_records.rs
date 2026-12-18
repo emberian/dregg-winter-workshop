@@ -127,12 +127,12 @@ fn one_direction_opens_in_a_hiding_proof_and_verifies() {
 
     let t = Instant::now();
     let proof = prog
-        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x5e; 32]))
+        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain), [0x5e; 32]))
         .unwrap();
     let prove_time = t.elapsed();
     let bytes = proof.to_bytes();
     let t = Instant::now();
-    prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
+    prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).unwrap();
     println!("hiding proof {} B, prove {prove_time:?}, verify {:?}", bytes.len(), t.elapsed());
 }
 
@@ -161,11 +161,11 @@ fn a_statement_for_other_records_or_another_secret_is_not_this_proofs() {
 
     // A proof does not verify against a statement whose settled root names other records.
     let proof = prog
-        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x5f; 32]))
+        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain), [0x5f; 32]))
         .unwrap();
     let mut moved = stmt.clone();
     moved.settled_root[2] ^= 1 << 9;
-    assert!(prog.verify(&moved, &proof, &SemHidingPolicy::new(PROFILE)).is_err());
+    assert!(prog.verify(&moved, &proof, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).is_err());
 }
 
 fn pins() -> Vec<[u8; 32]> {
@@ -198,12 +198,12 @@ fn the_notarized_call_opens_in_both_directions_against_its_signed_commitments() 
 
         let t = Instant::now();
         let proof = prog
-            .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x61; 32]))
+            .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain), [0x61; 32]))
             .unwrap();
         let prove_time = t.elapsed();
         let bytes = proof.to_bytes();
         let t = Instant::now();
-        prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
+        prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).unwrap();
         println!(
             "{dir:?}: records {}, ciphertext bytes {}, plaintext bytes {}, lanes per region {:?}, native run {exec_time:?}, \
              hiding proof {} B, prove {prove_time:?}, verify {:?}",
@@ -271,12 +271,12 @@ fn one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof() {
 
     let t = Instant::now();
     let proof = prog
-        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x62; 32]))
+        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain), [0x62; 32]))
         .unwrap();
     let prove_time = t.elapsed();
     let bytes = proof.to_bytes();
     let t = Instant::now();
-    prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
+    prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).unwrap();
     println!(
         "one call: request {} B in {} records, response {} B in {} records, lanes per region {:?}, native run {exec_time:?}, \
          hiding proof {} B, prove {prove_time:?}, verify {:?}",
@@ -376,12 +376,12 @@ fn a_json_body_call_is_checked_in_one_hiding_proof_under_its_shape() {
 
     let t = Instant::now();
     let proof = prog
-        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x63; 32]))
+        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain), [0x63; 32]))
         .unwrap();
     let prove_time = t.elapsed();
     let bytes = proof.to_bytes();
     let t = Instant::now();
-    prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
+    prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).unwrap();
     println!(
         "one JSON-body call: response {} B in {} records, lanes per region {:?}, native run {exec_time:?}, hiding proof {} B, \
          prove {prove_time:?}, verify {:?}",
@@ -431,9 +431,9 @@ fn a_content_length_body_call_is_checked_under_the_json_shape() {
     check_call_statement(&prog, &run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, &RespShape::Json(vec![]))
         .unwrap();
     let proof = prog
-        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x64; 32]))
+        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain), [0x64; 32]))
         .unwrap();
-    prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
+    prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).unwrap();
     println!(
         "one Content-Length JSON-body call: response {} B, lanes per region {:?}, hiding proof {} B",
         run.response.len(),

@@ -196,10 +196,10 @@ fn proof_report(
 fn workload(name: &str, book: &SemVmProgram, exec: &SemExecution) {
     println!("== {name}");
     table_report(book, exec);
-    proof_report(book, exec, SemHidingPolicy::new(PROFILE), "default");
+    proof_report(book, exec, SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain), "default");
     proof_report(book, exec, SemHidingPolicy::Compact, "compact");
     // The same proof at the 128-bit classical target (`Everyday80`): fewer queries.
-    proof_report(book, exec, SemHidingPolicy::new(BinZkProfile::Everyday80), "everyday80");
+    proof_report(book, exec, SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain), "everyday80");
 }
 
 fn alloc_cons(arena: &mut Vec<u64>, fst: u64, snd: u64) -> u64 {
@@ -248,7 +248,7 @@ fn what_more_steps_cost_inside_one_proof() {
         let slots: usize = book.zk_mask_slots(&exec).expect("mask slots").iter().map(|s| s.slots).sum();
         let layout = book.zk_layout(&exec).expect("layout");
         println!("  data {} words, mask slots {slots}", layout.committed_data_bits() / 64);
-        proof_report(&book, &exec, SemHidingPolicy::new(PROFILE), "default");
+        proof_report(&book, &exec, SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain), "default");
     }
 }
 
@@ -438,9 +438,9 @@ fn what_a_turn_costs_in_a_batch() {
         println!("== {name}");
         table_report(&book, &exec);
         for (policy, label) in [
-            (SemHidingPolicy::new(PROFILE), "default"),
+            (SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain), "default"),
             (SemHidingPolicy::Compact, "compact"),
-            (SemHidingPolicy::new(BinZkProfile::Everyday80), "everyday80"),
+            (SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain), "everyday80"),
         ] {
             if let Some((bytes, prove_ms, verify_ms)) = proof_report(&book, &exec, policy, label) {
                 println!(

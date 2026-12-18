@@ -370,24 +370,24 @@ mod committed {
         let init = random_init(&params, 22);
         let (w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 23)).unwrap();
         let target = BinTarget::Everyday80;
-        let committed = commit(&params, &w, target).unwrap();
+        let committed = commit(&params, &w, target, dsig_binfield::Destination::Offchain).unwrap();
         let proof = prove_committed(&params, &init, &w, &committed).unwrap();
-        verify_committed(&params, &init, committed.commitment(), &proof, target).unwrap();
+        verify_committed(&params, &init, committed.commitment(), &proof, target, dsig_binfield::Destination::Offchain).unwrap();
 
         // The same proof against a commitment to different columns.
         let mut other = w.clone();
         other.rv[9] ^= 1;
-        let other_commitment = commit(&params, &other, target).unwrap();
-        assert!(verify_committed(&params, &init, other_commitment.commitment(), &proof, target).is_err());
+        let other_commitment = commit(&params, &other, target, dsig_binfield::Destination::Offchain).unwrap();
+        assert!(verify_committed(&params, &init, other_commitment.commitment(), &proof, target, dsig_binfield::Destination::Offchain).is_err());
 
         // A stale read, committed as such and proved by the honest prover code: the Twist
         // verifier itself refuses.
         let mut stale = w.clone();
         stale.rv[40] ^= 0x10;
-        let stale_commitment = commit(&params, &stale, target).unwrap();
+        let stale_commitment = commit(&params, &stale, target, dsig_binfield::Destination::Offchain).unwrap();
         let stale_proof = prove_committed(&params, &init, &stale, &stale_commitment).unwrap();
         assert!(matches!(
-            verify_committed(&params, &init, stale_commitment.commitment(), &stale_proof, target),
+            verify_committed(&params, &init, stale_commitment.commitment(), &stale_proof, target, dsig_binfield::Destination::Offchain),
             Err(CommittedError::Twist(_))
         ));
 
@@ -396,7 +396,7 @@ mod committed {
         // the claims hold on the committed table, can refuse it.
         let (other_w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 99)).unwrap();
         assert_ne!(other_w, w);
-        let other_committed = commit(&params, &other_w, target).unwrap();
+        let other_committed = commit(&params, &other_w, target, dsig_binfield::Destination::Offchain).unwrap();
         let mut t = crate::layout::transcript(committed.commitment());
         let (twist, claims) = prove(&params, &init, &other_w, &mut t).unwrap();
         let opening = other_committed.open(&claims, &mut t).unwrap();
@@ -404,7 +404,7 @@ mod committed {
         let mut t = crate::layout::transcript(committed.commitment());
         assert!(verify(&params, &init, &forged.twist, &mut t).is_ok(), "the Twist part alone accepts");
         assert!(matches!(
-            verify_committed(&params, &init, committed.commitment(), &forged, target),
+            verify_committed(&params, &init, committed.commitment(), &forged, target, dsig_binfield::Destination::Offchain),
             Err(CommittedError::Pcs(_))
         ));
     }

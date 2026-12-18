@@ -4618,7 +4618,7 @@ impl ZoleanCert {
     ) -> Result<Self, ZoleanError> {
         let (exec, goal_hash) = wit.execute(env)?;
         let prog = zklean_semvm_program();
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(target), seed))?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain), seed))?;
         Ok(Self::from_exec(
             ZoleanDomain::ZkLean,
             wit.entry_mode(),
@@ -4640,7 +4640,7 @@ impl ZoleanCert {
     ) -> Result<Self, ZoleanError> {
         let (exec, goal_hash) = wit.execute(env)?;
         let prog = zklean_semvm_program();
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), seed))?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), seed))?;
         Ok(Self::from_exec(
             ZoleanDomain::ZkLean,
             wit.entry_mode(),
@@ -4665,7 +4665,7 @@ impl ZoleanCert {
     ) -> Result<Self, ZoleanError> {
         let (exec, goal_hash) = wit.execute(env)?;
         let prog = zklean_semvm_program();
-        let pf = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), seed))?;
+        let pf = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), seed))?;
         Ok(Self::from_exec(
             ZoleanDomain::ZkLean,
             wit.entry_mode(),
@@ -4692,7 +4692,7 @@ impl ZoleanCert {
         let prog = zklean_semvm_program();
         let env_cfg = bucket.to_envelope();
         let q_stmt = env_cfg.quantize_statement(prog, &exec.statement);
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::oblivious(profile, &env_cfg), seed))?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::oblivious(profile, dsig_binfield::Destination::Offchain, &env_cfg), seed))?;
         Ok(Self::from_exec(
             ZoleanDomain::ZkLean,
             wit.entry_mode(),
@@ -4719,7 +4719,7 @@ impl ZoleanCert {
         let bucket = ZoleanSmoothBucket::for_execution(prog, &exec);
         let env_cfg = bucket.to_envelope();
         let q_stmt = env_cfg.quantize_statement(prog, &exec.statement);
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::oblivious(profile, &env_cfg), seed))?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::oblivious(profile, dsig_binfield::Destination::Offchain, &env_cfg), seed))?;
         Ok(Self::from_exec(
             ZoleanDomain::ZkLean,
             wit.entry_mode(),
@@ -4743,7 +4743,7 @@ impl ZoleanCert {
     ) -> Result<Self, ZoleanError> {
         let (exec, goal_hash) = wit.execute(base_env)?;
         let prog = zklean_semvm_program();
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(target), seed))?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain), seed))?;
         Ok(Self::from_exec(
             ZoleanDomain::ZkLean,
             ZoleanEntryMode::CustomInductive,
@@ -4767,7 +4767,7 @@ impl ZoleanCert {
     ) -> Result<Self, ZoleanError> {
         let (exec, goal_hash) = wit.execute(base_env)?;
         let prog = zklean_semvm_program();
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), seed))?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), seed))?;
         Ok(Self::from_exec(
             ZoleanDomain::ZkLean,
             ZoleanEntryMode::CustomInductive,
@@ -4794,7 +4794,7 @@ impl ZoleanCert {
         let bucket = ZoleanSmoothBucket::for_execution(prog, &exec);
         let env_cfg = bucket.to_envelope();
         let q_stmt = env_cfg.quantize_statement(prog, &exec.statement);
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::oblivious(profile, &env_cfg), seed))?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::oblivious(profile, dsig_binfield::Destination::Offchain, &env_cfg), seed))?;
         Ok(Self::from_exec(
             ZoleanDomain::ZkLean,
             ZoleanEntryMode::CustomInductive,
@@ -4817,7 +4817,7 @@ impl ZoleanCert {
     ) -> Result<Self, ZoleanError> {
         let (exec, goal_hash) = execute_hol_semvm(dag, theory, target_step_idx)?;
         let prog = zkhol_semvm_program();
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(target), seed))?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain), seed))?;
         Ok(Self::from_exec(
             ZoleanDomain::ZkHol,
             ZoleanEntryMode::Theorem,
@@ -4840,7 +4840,7 @@ impl ZoleanCert {
     ) -> Result<Self, ZoleanError> {
         let (exec, goal_hash) = execute_hol_semvm(dag, theory, target_step_idx)?;
         let prog = zkhol_semvm_program();
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), seed))?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), seed))?;
         Ok(Self::from_exec(
             ZoleanDomain::ZkHol,
             ZoleanEntryMode::Theorem,
@@ -4867,7 +4867,7 @@ impl ZoleanCert {
         let prog = zkhol_semvm_program();
         let env_cfg = bucket.to_envelope();
         let q_stmt = env_cfg.quantize_statement(prog, &exec.statement);
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::oblivious(profile, &env_cfg), seed))?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::oblivious(profile, dsig_binfield::Destination::Offchain, &env_cfg), seed))?;
         Ok(Self::from_exec(
             ZoleanDomain::ZkHol,
             ZoleanEntryMode::Theorem,
@@ -4895,7 +4895,7 @@ impl ZoleanCert {
         let bucket = ZoleanSmoothBucket::for_execution(prog, &exec);
         let env_cfg = bucket.to_envelope();
         let q_stmt = env_cfg.quantize_statement(prog, &exec.statement);
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::oblivious(profile, &env_cfg), seed))?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::oblivious(profile, dsig_binfield::Destination::Offchain, &env_cfg), seed))?;
         Ok(Self::from_exec(
             ZoleanDomain::ZkHol,
             ZoleanEntryMode::Theorem,
@@ -4921,7 +4921,7 @@ impl ZoleanCert {
     ) -> Result<Self, ZoleanError> {
         let (exec, goal_hash) = execute_hol_semvm_with_bus(dag, theory, target_step_idx, bus_ports)?;
         let prog = zkhol_semvm_program();
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), caller_entropy))?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), caller_entropy))?;
         let pub_ports: Vec<ZoleanBusPort> =
             bus_ports.iter().map(ZoleanBusWitness::to_public).collect();
         Ok(Self::from_exec(
@@ -5021,9 +5021,9 @@ impl ZoleanCert {
             outs: Vec::new(),
         };
         match (&self.proof, &self.smooth_bucket) {
-            (ZoleanProof::BinPcs(pf), None) => Ok(prog.verify(&stmt, pf, &SemBinPcsPolicy::new(target))?),
+            (ZoleanProof::BinPcs(pf), None) => Ok(prog.verify(&stmt, pf, &SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain))?),
             (ZoleanProof::BinPcs(_), Some(_)) => Err(ZoleanError::Codec),
-            (ZoleanProof::Zk(pf), None) => Ok(prog.verify(&stmt, pf, &SemHidingPolicy::new(profile))?),
+            (ZoleanProof::Zk(pf), None) => Ok(prog.verify(&stmt, pf, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain))?),
             (ZoleanProof::Zk(pf), Some(b)) => {
                 let env_cfg = b.to_envelope();
                 if env_cfg.region_lane_vars.len() != prog.regions().len() {
@@ -5033,7 +5033,7 @@ impl ZoleanCert {
                 if q_stmt.fuel_out != stmt.fuel_out {
                     return Err(ZoleanError::Codec);
                 }
-                Ok(prog.verify(&q_stmt, pf, &SemHidingPolicy::oblivious(profile, &env_cfg))?)
+                Ok(prog.verify(&q_stmt, pf, &SemHidingPolicy::oblivious(profile, dsig_binfield::Destination::Offchain, &env_cfg))?)
             }
         }
     }

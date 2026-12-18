@@ -289,15 +289,15 @@ fn hiding_batch_shares_one_arx_coprocessor_across_steps() {
         b.circuits.iter().zip(&b.pub_ios).map(|(c, io)| SlabBatchItem { circuit: c, pub_io: io, context: CONTEXT }).collect();
     let witnesses: Vec<&[u64]> = b.witnesses.iter().map(Vec::as_slice).collect();
     let profile = BinZkProfile::Everyday80;
-    let proof = prove_slab_circuit_batch(&items, &witnesses, profile, &mut XofRng::from_seed([12; 32])).unwrap();
+    let proof = prove_slab_circuit_batch(&items, &witnesses, profile, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([12; 32])).unwrap();
     assert_eq!(proof.arx_proofs.len(), 1);
-    assert_eq!(verify_slab_circuit_batch(&items, profile, &proof), Ok(()));
+    assert_eq!(verify_slab_circuit_batch(&items, profile, dsig_binfield::Destination::Offchain, &proof), Ok(()));
     assert_eq!(SlabBatchProof::from_wire_bytes(&proof.to_wire_bytes()), Ok(proof.clone()));
     let mut other = b.pub_ios.clone();
     other[1][0] ^= 1;
     let changed: Vec<SlabBatchItem<'_>> =
         b.circuits.iter().zip(&other).map(|(c, io)| SlabBatchItem { circuit: c, pub_io: io, context: CONTEXT }).collect();
-    assert!(verify_slab_circuit_batch(&changed, profile, &proof).is_err());
+    assert!(verify_slab_circuit_batch(&changed, profile, dsig_binfield::Destination::Offchain, &proof).is_err());
 
     let mut w = b.witnesses.clone();
     w[2][26] ^= 1 << 3;
@@ -305,5 +305,5 @@ fn hiding_batch_shares_one_arx_coprocessor_across_steps() {
     let items: Vec<SlabBatchItem<'_>> =
         b.circuits.iter().zip(&ios).map(|(c, io)| SlabBatchItem { circuit: c, pub_io: io, context: CONTEXT }).collect();
     let witnesses: Vec<&[u64]> = w.iter().map(Vec::as_slice).collect();
-    assert!(prove_slab_circuit_batch(&items, &witnesses, profile, &mut XofRng::from_seed([13; 32])).is_err());
+    assert!(prove_slab_circuit_batch(&items, &witnesses, profile, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([13; 32])).is_err());
 }

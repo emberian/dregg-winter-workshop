@@ -228,7 +228,7 @@ pub(crate) fn prepare(
     );
     let costs = prog.zk_mask_slots(&execution).unwrap();
     let cop = costs.iter().map(|c| c.slots).sum();
-    let (chosen, placed) = dsig_slab::zk::resolve_uniform_plan(&layout, cop, p.target).unwrap();
+    let (chosen, placed) = dsig_slab::zk::resolve_uniform_plan(&layout, cop, p.target, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Chain)).unwrap();
     let n = chosen.params.bit_vars;
     eprintln!(
         "projection bit_vars={n} out_masks={} bank_words={} pieces={}",
@@ -258,7 +258,7 @@ pub(crate) fn prepare(
         dsig_field::duplex::without_duplex_tap(|| {
             let profile = opening.profile;
             let start = std::time::Instant::now();
-            let proof = prog.prove(&execution, &SemProveOptions::new(SemHidingPolicy::new(profile), [67; 32])).unwrap();
+            let proof = prog.prove(&execution, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain), [67; 32])).unwrap();
             let prove = start.elapsed();
             let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &proof.opening;
             assert_eq!(op.batch.rounds.len(), n);
@@ -267,7 +267,7 @@ pub(crate) fn prepare(
             let decoded = SemVmZkProof::from_bytes(&bytes).unwrap();
             assert_eq!(decoded.to_bytes(), bytes);
             let start = std::time::Instant::now();
-            prog.verify(&execution.statement, &decoded, &SemHidingPolicy::new(profile))
+            prog.verify(&execution.statement, &decoded, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain))
                 .unwrap();
             eprintln!(
                 "opening verifier proof={} B prove={prove:?} verify={:?}",
@@ -284,7 +284,7 @@ pub(crate) fn prepare(
             }
             let mut changed = execution.statement.clone();
             changed.settled_root[0] ^= 1;
-            assert!(prog.verify(&changed, &decoded, &SemHidingPolicy::new(profile)).is_err());
+            assert!(prog.verify(&changed, &decoded, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain)).is_err());
         });
     }
     if nested {
@@ -340,7 +340,7 @@ fn uniform_counter_child_opening() {
     let profile = crate::dag_pcd::DagPcdSecurityBudget::ZERO_LOSS_128_1M
         .node_zk_profile()
         .unwrap();
-    let proof = leaf.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), [1; 32])).unwrap();
+    let proof = leaf.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain), [1; 32])).unwrap();
     let (result, _) = dsig_field::duplex::with_duplex_tap(|| {
         leaf.verify_zk_and_record(&exec.statement, profile, &proof)
     });

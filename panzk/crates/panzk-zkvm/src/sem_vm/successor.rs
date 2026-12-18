@@ -85,7 +85,9 @@ impl SemVmProgram {
         }))
     }
 
-    /// Resolve the same standard non-oblivious schedule as [`Self::verify`] under [`SemHidingPolicy::new`].
+    /// Resolve the same standard non-oblivious schedule as [`Self::verify`] under
+    /// [`SemHidingPolicy::new`] at `Destination::Chain`: a successor is verified inside a
+    /// recursion node.
     /// Bind the book (including channels), statement, shape and profile at
     /// the caller. Successful placement alone says nothing about execution.
     pub fn zk_successor(
@@ -99,7 +101,7 @@ impl SemVmProgram {
         let runs = self.zk_query_ordinals_with_plan(stmt, shape, &plan)?;
         let slots = runs.last().ok_or_else(hidden_shape_mismatch)?.slots.end;
         let SemOpeningPlan { plan: opening, reserved: placement, wire, .. } =
-            SemZkSchedule::standard(profile, false).opening_plan(&plan.layout, slots)?;
+            SemZkSchedule::standard(profile, dsig_binfield::Destination::Chain, false).opening_plan(&plan.layout, slots)?;
         Ok(SuccessorPlan {
             shape: shape.clone(),
             batch_regions: self.regions_batch_systems(shape, true).len(),
@@ -350,9 +352,9 @@ mod tests {
         let exec = prog.execute(0, 5, 37, 1 << 30, [0; 4], vec![]).unwrap();
         let profile = BinZkProfile::Everyday80;
         let mut proof = prog
-            .prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x41; 32]))
+            .prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain), [0x41; 32]))
             .unwrap();
-        prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile)).unwrap();
+        prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain)).unwrap();
         let plan = prog
             .zk_successor(&exec.statement, &proof.trace_shape, profile)
             .unwrap();

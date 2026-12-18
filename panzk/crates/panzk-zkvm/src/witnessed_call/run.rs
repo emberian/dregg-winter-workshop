@@ -434,7 +434,7 @@ impl RunEnvelope {
 
     /// The hiding policy a run under this envelope is proved and verified with.
     pub fn policy(&self, profile: BinZkProfile) -> SemHidingPolicy<'_> {
-        SemHidingPolicy::oblivious(profile, &self.envelope)
+        SemHidingPolicy::oblivious(profile, dsig_binfield::Destination::Offchain, &self.envelope)
     }
 
     /// The cell of the run's root record: the last of the hash records the run allocates after

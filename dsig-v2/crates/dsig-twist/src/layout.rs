@@ -6,7 +6,7 @@
 //! [`crate::verify`] directly.
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState, BinTarget};
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::{BinExt, BinTranscript, Destination};
 
 use crate::params::{ColumnClaim, ColumnId, Init, TwistError, TwistParams};
 use crate::protocol::{TwistProof, prove, verify};
@@ -126,8 +126,8 @@ pub enum CommittedError {
     Pcs(BinPcsError),
 }
 
-fn pcs_params(layout: &Layout, target: BinTarget) -> Result<BinPcsParams, CommittedError> {
-    BinPcsParams::for_target(layout.bit_vars, target).map_err(CommittedError::Pcs)
+fn pcs_params(layout: &Layout, target: BinTarget, dest: Destination) -> Result<BinPcsParams, CommittedError> {
+    BinPcsParams::for_destination(layout.bit_vars, target, dest).map_err(CommittedError::Pcs)
 }
 
 /// The transcript of the committed instantiation, with the commitment absorbed.
@@ -138,9 +138,9 @@ pub fn transcript(commitment: &BinCommitment) -> BinTranscript {
 }
 
 /// Commit to the witness columns.
-pub fn commit(params: &TwistParams, w: &TwistWitness, target: BinTarget) -> Result<CommittedTrace, CommittedError> {
+pub fn commit(params: &TwistParams, w: &TwistWitness, target: BinTarget, dest: Destination) -> Result<CommittedTrace, CommittedError> {
     let layout = Layout::new(params);
-    let pcs = pcs_params(&layout, target)?;
+    let pcs = pcs_params(&layout, target, dest)?;
     let (_, state) = pcs::commit(&pcs, &layout.table(params, w).map_err(CommittedError::Twist)?);
     Ok(CommittedTrace { layout, pcs, state })
 }
@@ -165,9 +165,10 @@ pub fn verify_committed(
     commitment: &BinCommitment,
     proof: &CommittedProof,
     target: BinTarget,
+    dest: Destination,
 ) -> Result<(), CommittedError> {
     let layout = Layout::new(params);
-    let pcs = pcs_params(&layout, target)?;
+    let pcs = pcs_params(&layout, target, dest)?;
     let mut t = transcript(commitment);
     let claims = verify(params, init, &proof.twist, &mut t).map_err(CommittedError::Twist)?;
     let table_claims: Vec<_> = claims.iter().map(|c| layout.table_claim(c)).collect();

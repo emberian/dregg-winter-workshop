@@ -75,7 +75,7 @@ fn assert_wiring_binds_outputs(c: &LoadedSlabCircuit, w: &[u64], pub_io: &[u64])
     let proof = loop {
         let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
         let mut prover =
-            ZkSlabProver::commit_uniform(plan.layout.clone(), &data, &shapes, &statement, profile, &mut rng, &mut t)
+            ZkSlabProver::commit_uniform(plan.layout.clone(), &data, &shapes, &statement, profile, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut rng, &mut t)
                 .unwrap();
         let and_proof = prover.run_hidden(&plan.word_co, &mut rng, &mut t).unwrap();
         let arx_proofs = plan.arx_cos.iter().map(|co| prover.run_hidden(co, &mut rng, &mut t).unwrap()).collect();
@@ -104,7 +104,7 @@ fn assert_wiring_binds_outputs(c: &LoadedSlabCircuit, w: &[u64], pub_io: &[u64])
             Err(e) => panic!("{e:?}"),
         }
     };
-    assert!(verify_slab_circuit(c, pub_io, b"ctx", profile, &proof).is_err());
+    assert!(verify_slab_circuit(c, pub_io, b"ctx", profile, dsig_binfield::Destination::Offchain, &proof).is_err());
 }
 
 #[test]
@@ -118,18 +118,18 @@ fn slab_arx_circuit_proves_one_sha256_compression() {
     assert_eq!(c.check_witness(&pub_io, &w), Ok(()));
 
     let profile = BinZkProfile::Everyday80;
-    let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, &mut XofRng::from_seed([7; 32])).unwrap();
+    let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([7; 32])).unwrap();
     assert_eq!(proof.arx_proofs.len(), 1);
-    assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &proof), Ok(()));
+    assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, dsig_binfield::Destination::Offchain, &proof), Ok(()));
     let wire = proof.to_wire_bytes();
     assert_eq!(SlabCircuitProof::from_wire_bytes(&wire), Ok(proof.clone()));
 
     let mut other = pub_io.clone();
     other[3] ^= 1;
-    assert!(verify_slab_circuit(&c, &other, b"ctx", profile, &proof).is_err());
+    assert!(verify_slab_circuit(&c, &other, b"ctx", profile, dsig_binfield::Destination::Offchain, &proof).is_err());
     let mut no_arx = proof.clone();
     no_arx.arx_proofs.clear();
-    assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &no_arx), Err(SlabCircuitError::ProofShape));
+    assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, dsig_binfield::Destination::Offchain, &no_arx), Err(SlabCircuitError::ProofShape));
 }
 
 #[test]
@@ -176,11 +176,11 @@ fn packed_arx_circuit_proves_one_sha256_compression() {
     assert_eq!(copies(&circuit(), &DIGEST), (0, 32));
 
     let profile = BinZkProfile::Everyday80;
-    let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, &mut XofRng::from_seed([7; 32])).unwrap();
-    assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &proof), Ok(()));
+    let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([7; 32])).unwrap();
+    assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, dsig_binfield::Destination::Offchain, &proof), Ok(()));
     let mut other = pub_io.clone();
     other[1] ^= 1 << 32;
-    assert!(verify_slab_circuit(&c, &other, b"ctx", profile, &proof).is_err());
+    assert!(verify_slab_circuit(&c, &other, b"ctx", profile, dsig_binfield::Destination::Offchain, &proof).is_err());
 }
 
 /// Every bit of a packed port word is a value bit: a flipped high half of an output word, or of an
@@ -228,12 +228,12 @@ fn blocks_of_one_program_share_one_arx_coprocessor() {
     assert_eq!(plan.arx_cos[0].parts.iter().map(|p| p.instances).sum::<usize>(), 2);
 
     let profile = BinZkProfile::Everyday80;
-    let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, &mut XofRng::from_seed([11; 32])).unwrap();
+    let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([11; 32])).unwrap();
     assert_eq!(proof.arx_proofs.len(), 1);
-    assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &proof), Ok(()));
+    assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, dsig_binfield::Destination::Offchain, &proof), Ok(()));
     let mut other = pub_io.clone();
     other[9] ^= 1 << 35;
-    assert!(verify_slab_circuit(&c, &other, b"ctx", profile, &proof).is_err());
+    assert!(verify_slab_circuit(&c, &other, b"ctx", profile, dsig_binfield::Destination::Offchain, &proof).is_err());
     // The second block's output word is bound to the shared coprocessor's second instance.
     let mut w2 = w.clone();
     w2[45] ^= 1;

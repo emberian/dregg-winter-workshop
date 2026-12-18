@@ -645,6 +645,7 @@ pub fn prove_blake3_compress_zk(
             &shapes,
             &stmt,
             BinZkProfile::Everyday80,
+            &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
             rng,
             &mut t,
         )
@@ -705,6 +706,7 @@ pub fn verify_blake3_compress_zk(
         &proof.opening,
         &stmt,
         BinZkProfile::Everyday80,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
         &mut t,
     )
     .map_err(|e| format!("{e:?}"))?;

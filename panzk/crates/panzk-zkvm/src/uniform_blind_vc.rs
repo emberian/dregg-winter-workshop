@@ -1426,6 +1426,7 @@ impl UniformBlindVcCircuit {
             &witness,
             &proof_context(context),
             profile,
+            dsig_binfield::Destination::Offchain,
             &mut rng,
         )
         .map_err(UniformBlindVcError::Circuit)?;
@@ -1508,6 +1509,7 @@ impl UniformBlindVcCircuit {
             &st.pub_io(),
             &proof_context(policy.context),
             policy.expected_profile,
+            dsig_binfield::Destination::Offchain,
             &pres.proof,
         )
         .map_err(UniformBlindVcError::Circuit)?;

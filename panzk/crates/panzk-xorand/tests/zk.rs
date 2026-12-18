@@ -102,6 +102,7 @@ impl Zk {
                     &shapes,
                     b"sha",
                     profile,
+                    &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
                     &mut rng,
                     &mut t,
                 )
@@ -132,7 +133,7 @@ impl Zk {
         let root = opening.commitment_root().to_vec();
         tamper(&mut sp);
         let mut t = BinTranscript::new(STATEMENT);
-        let mut v = ZkSlabVerifier::new_uniform(self.layout.clone(), &shapes, &opening, b"sha", profile, &mut t)
+        let mut v = ZkSlabVerifier::new_uniform(self.layout.clone(), &shapes, &opening, b"sha", profile, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut t)
             .map_err(|e| format!("vnew: {e:?}"))?;
         v.run_hidden(&co, &sp, &mut t).map_err(|e| format!("sha: {e:?}"))?;
         v.run_hidden(&w, &wp, &mut t).map_err(|e| format!("wiring: {e:?}"))?;

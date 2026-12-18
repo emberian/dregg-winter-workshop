@@ -175,10 +175,10 @@ fn slbc_cost(name: &str, n: usize, seed: u8) -> (Cost, Vec<u64>) {
     let mut proof_bytes = 0;
     for _ in 0..REPS {
         let t = Instant::now();
-        let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, PROFILE, &mut rng).unwrap();
+        let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, PROFILE, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
         prove_ms = prove_ms.min(t.elapsed().as_secs_f64() * 1e3);
         let t = Instant::now();
-        verify_slab_circuit(&circuit, &io, CONTEXT, PROFILE, &proof).unwrap();
+        verify_slab_circuit(&circuit, &io, CONTEXT, PROFILE, dsig_binfield::Destination::Offchain, &proof).unwrap();
         verify_ms = verify_ms.min(t.elapsed().as_secs_f64() * 1e3);
         proof_bytes = proof.byte_len();
     }
@@ -247,7 +247,7 @@ where
 {
     for _ in 0..16 {
         let mut t = BinTranscript::new(CONTEXT);
-        let mut p = ZkSlabProver::commit_uniform(layout.clone(), words, shapes, CONTEXT, PROFILE, rng, &mut t).unwrap();
+        let mut p = ZkSlabProver::commit_uniform(layout.clone(), words, shapes, CONTEXT, PROFILE, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), rng, &mut t).unwrap();
         let proof = p.run_hidden(co, rng, &mut t).unwrap();
         match p.open_uniform(&mut t) {
             Ok(opening) => return (proof, opening),
@@ -282,7 +282,7 @@ where
         prove_ms = prove_ms.min(t.elapsed().as_secs_f64() * 1e3);
         let t = Instant::now();
         let mut vt = BinTranscript::new(CONTEXT);
-        let mut v = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, CONTEXT, PROFILE, &mut vt).unwrap();
+        let mut v = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, CONTEXT, PROFILE, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut vt).unwrap();
         v.run_hidden(co, &proof, &mut vt).unwrap();
         v.finish_uniform(&opening, &mut vt).unwrap();
         verify_ms = verify_ms.min(t.elapsed().as_secs_f64() * 1e3);

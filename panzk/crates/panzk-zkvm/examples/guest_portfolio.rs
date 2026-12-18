@@ -15,7 +15,7 @@ fn measure(name: &str, p: &SemVmProgram, e: SemExecution) {
     let layout = p.zk_layout(&e).unwrap();
     let costs = p.zk_mask_slots(&e).unwrap();
     let cop = costs.iter().map(|x| x.slots).sum::<usize>();
-    let (plan, _) = resolve_uniform_plan(&layout, cop, BinTarget::Qrom148).unwrap();
+    let (plan, _) = resolve_uniform_plan(&layout, cop, BinTarget::Qrom148, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain)).unwrap();
     let q = plan.params.bit_vars;
     let words = layout.committed_data_bits() / 64;
     let slots = cop + 2 * q;
@@ -23,12 +23,12 @@ fn measure(name: &str, p: &SemVmProgram, e: SemExecution) {
     eprintln!("{name} {words} words q{q} {slots} slots");
     // Reopen the serialized proof with the caller's statement, including a
     // one-bit mutation. The shape and run recipe come from this checked proof.
-    let bytes = p.prove(&e, &SemProveOptions::new(SemHidingPolicy::new(PROFILE), [0; 32])).unwrap().to_bytes();
+    let bytes = p.prove(&e, &SemProveOptions::new(SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain), [0; 32])).unwrap().to_bytes();
     let proof = SemVmZkProof::from_bytes(&bytes).unwrap();
-    p.verify(s, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
+    p.verify(s, &proof, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).unwrap();
     let mut bad = s.clone();
     bad.settled_root[0] ^= 1;
-    assert!(p.verify(&bad, &proof, &SemHidingPolicy::new(PROFILE)).is_err());
+    assert!(p.verify(&bad, &proof, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).is_err());
     if let Some(out) = std::env::args_os().nth(1) {
         use std::io::Write;
         let raw: &[u8] = match name {
@@ -44,7 +44,7 @@ fn measure(name: &str, p: &SemVmProgram, e: SemExecution) {
         let original = SemVmProgram::from_lean_book_bytes(raw).unwrap();
         assert_eq!(p.book_digest(), original.book_digest());
         if original.hash_kind() != p.hash_kind() {
-            assert!(original.verify(s, &proof, &SemHidingPolicy::new(PROFILE)).is_err());
+            assert!(original.verify(s, &proof, &SemHidingPolicy::new(PROFILE, dsig_binfield::Destination::Offchain)).is_err());
         }
         let write = |ext: &str, data: &[u8]| {
             let path = std::path::Path::new(&out).join(format!("{name}.{ext}"));

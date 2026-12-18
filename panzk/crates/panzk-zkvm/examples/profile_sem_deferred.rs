@@ -53,17 +53,17 @@ fn main() {
     for encoding in [OpeningEncoding::Merged, OpeningEncoding::CanopyPaths] {
         let (proof, prove_us) = timed(|| {
             program
-                .prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(target).with_encoding(encoding), [29; 32]))
+                .prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain).with_encoding(encoding), [29; 32]))
                 .unwrap()
         });
         let bytes = proof.to_bytes();
         let proof = SemVmBinPcsProof::from_bytes(&bytes).unwrap();
         assert_eq!(proof.to_bytes(), bytes);
         program
-            .verify(stmt, &proof, &SemBinPcsPolicy::new(target).with_encoding(encoding))
+            .verify(stmt, &proof, &SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain).with_encoding(encoding))
             .unwrap();
         let (params, claims, state) = program
-            .binpcs_opening_input(stmt, &SemBinPcsPolicy::new(target).with_encoding(encoding), &proof)
+            .binpcs_opening_input(stmt, &SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain).with_encoding(encoding), &proof)
             .unwrap();
         let expected =
             binpcs_opening_stmt_digest(&params, &state, &proof.opening.commitment.root, &claims);
@@ -72,21 +72,21 @@ fn main() {
             bytes.len()
         );
         let (advice, _) = program
-            .collect_binpcs_deferred_advice(stmt, &SemBinPcsPolicy::new(target).with_encoding(encoding), &proof)
+            .collect_binpcs_deferred_advice(stmt, &SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain).with_encoding(encoding), &proof)
             .unwrap();
         // The first sample initializes any lazy caches. Report all subsequent
         // samples, with no pass/fail threshold on wall clock.
         for sample in 0..=5 {
             let ((collected, collector_oracles), collect_us) = timed(|| {
                 program
-                    .collect_binpcs_deferred_advice(stmt, &SemBinPcsPolicy::new(target).with_encoding(encoding), &proof)
+                    .collect_binpcs_deferred_advice(stmt, &SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain).with_encoding(encoding), &proof)
                     .unwrap()
             });
             assert_eq!(advice, collected);
             for opening_now in [false, true] {
                 let mut acc = CarriedMatrixAccumulator::new();
                 let (result, verify_us) = timed(|| {
-                    program.verify_binpcs_deferred(stmt, &SemBinPcsPolicy::new(target).with_encoding(encoding), &proof, &collected, opening_now, &mut acc)
+                    program.verify_binpcs_deferred(stmt, &SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain).with_encoding(encoding), &proof, &collected, opening_now, &mut acc)
                 });
                 let (digest, oracles) = result.unwrap();
                 assert_eq!(digest, expected);
@@ -111,13 +111,13 @@ fn main() {
         }
     }
     let proof = program
-        .prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Everyday80), [42; 32]))
+        .prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain), [42; 32]))
         .unwrap();
     let (wire, encode_us) = timed(|| proof.to_bytes());
     let decoded = SemVmZkProof::from_bytes(&wire).unwrap();
     assert_eq!(decoded.to_bytes(), wire);
     program
-        .verify(stmt, &decoded, &SemHidingPolicy::new(BinZkProfile::Everyday80))
+        .verify(stmt, &decoded, &SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain))
         .unwrap();
     assert_eq!(proof.byte_len(), wire.len());
     let payload = proof.payload_len();

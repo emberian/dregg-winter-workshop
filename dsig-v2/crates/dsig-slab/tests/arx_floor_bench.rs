@@ -181,7 +181,7 @@ where
             for _ in 0..16 {
                 let mut t = BinTranscript::new(b"arx-floor");
                 let t0 = Instant::now();
-                let mut zp = ZkSlabProver::commit_uniform(layout.clone(), &words, &shapes, b"s", BinZkProfile::Everyday80, &mut rng, &mut t)
+                let mut zp = ZkSlabProver::commit_uniform(layout.clone(), &words, &shapes, b"s", BinZkProfile::Everyday80, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut rng, &mut t)
                     .expect("commits");
                 out.commit = t0.elapsed().as_secs_f64();
                 let t0 = Instant::now();
@@ -197,7 +197,7 @@ where
                 out.bytes = opening.to_bytes().len();
                 let t0 = Instant::now();
                 let mut t = BinTranscript::new(b"arx-floor");
-                let mut zv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"s", BinZkProfile::Everyday80, &mut t).expect("binds");
+                let mut zv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"s", BinZkProfile::Everyday80, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut t).expect("binds");
                 zv.run_hidden(co, &proof, &mut t).expect("the run verifies");
                 zv.finish_uniform(&opening, &mut t).expect("the opening verifies");
                 out.verify = t0.elapsed().as_secs_f64();

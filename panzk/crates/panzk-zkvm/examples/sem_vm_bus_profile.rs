@@ -134,11 +134,11 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, hiding: bool, t
         zk_table_report(prog, exec);
         let t0 = Instant::now();
         let traffic0 = dsig_field::traffic::snapshot();
-        let proof = prog.prove(exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x5a; 32])).expect("prove zk");
+        let proof = prog.prove(exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [0x5a; 32])).expect("prove zk");
         let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
         let traffic = dsig_field::traffic::snapshot().since(traffic0);
         let t1 = Instant::now();
-        prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile)).expect("verify zk");
+        prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).expect("verify zk");
         let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
         zk_bytes_report(&proof);
         println!("digest {}", hex(&dsig_field::keccak::keccak256(format!("{proof:?}").as_bytes())));
@@ -149,11 +149,11 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, hiding: bool, t
     }
     let t0 = Instant::now();
     let traffic0 = dsig_field::traffic::snapshot();
-    let proof = prog.prove(exec, &SemProveOptions::new(SemBinPcsPolicy::new(target), [0x5a; 32])).expect("prove");
+    let proof = prog.prove(exec, &SemProveOptions::new(SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain), [0x5a; 32])).expect("prove");
     let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
     let traffic = dsig_field::traffic::snapshot().since(traffic0);
     let t1 = Instant::now();
-    prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(target)).expect("verify");
+    prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(target, dsig_binfield::Destination::Offchain)).expect("verify");
     let params = dsig_binfield::BinPcsParams::for_target(table.layout.committed_vars(), target).expect("the slab's parameters");
     println!(
         "target {target:?}: {} queries; by this crate's accounting {:.1} RBR bits, {:.1} classical bits at 2^64 queries{}",

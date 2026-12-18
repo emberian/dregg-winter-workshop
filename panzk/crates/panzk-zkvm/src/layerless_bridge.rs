@@ -744,7 +744,7 @@ impl ZkSpineOutboxSettlement {
         let circuit = pinned_prefix_spine_d4_circuit()?;
         let pub_io = self.claim.public_words(program_id);
         let ctx = [PROTOCOL_SPINE_OUTBOX_ZK, &self.claim_ix_body[..]].concat();
-        verify_slab_circuit(circuit, &pub_io, &ctx, profile, &self.zk_slab_proof)
+        verify_slab_circuit(circuit, &pub_io, &ctx, profile, dsig_binfield::Destination::Offchain, &self.zk_slab_proof)
             .map_err(|e| LayerlessBridgeError::SpineOutbox(format!("verify_slab_circuit: {e:?}")))
     }
 }
@@ -909,7 +909,7 @@ impl LayerlessBridgeSolver {
         let ctx = [PROTOCOL_SPINE_OUTBOX_ZK, &claim_ix_body[..]].concat();
         let seed = draw_os_bytes::<32>()?;
         let mut rng = XofRng::from_seed(seed);
-        let zk_slab_proof = prove_slab_circuit(circuit, &pub_words, &trace, &ctx, profile, &mut rng)
+        let zk_slab_proof = prove_slab_circuit(circuit, &pub_words, &trace, &ctx, profile, dsig_binfield::Destination::Offchain, &mut rng)
             .map_err(|e| LayerlessBridgeError::SpineOutbox(format!("prove_slab_circuit: {e:?}")))?;
         let settlement = ZkSpineOutboxSettlement {
             claim,

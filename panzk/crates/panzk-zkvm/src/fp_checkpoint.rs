@@ -305,7 +305,7 @@ impl<'a> EndpointJournal<'a> {
             let stmt = step.call.statement(self.program, to.state, step.after);
             let head =
                 StatementHead::extend(to.head, self.program, &stmt, &step.proof.trace_shape)?;
-            self.program.verify(&stmt, step.proof, &SemHidingPolicy::new(profile))?;
+            self.program.verify(&stmt, step.proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain))?;
             to = Position {
                 state: step.after,
                 head: Some(head),

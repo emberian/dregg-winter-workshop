@@ -55,13 +55,13 @@ fn run_slbc(name: &str, input: &dyn Fn(usize, &mut XofRng) -> u64, reps: usize) 
     let mut proof = None;
     for _ in 0..reps {
         let t0 = Instant::now();
-        let pr = prove_slab_circuit(&c, &io, &w, b"unit-costs", profile, &mut rng).unwrap();
+        let pr = prove_slab_circuit(&c, &io, &w, b"unit-costs", profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
         best = best.min(t0.elapsed().as_secs_f64() * 1e3);
         proof = Some(pr);
     }
     let proof = proof.unwrap();
     let t1 = Instant::now();
-    verify_slab_circuit(&c, &io, b"unit-costs", profile, &proof).unwrap();
+    verify_slab_circuit(&c, &io, b"unit-costs", profile, dsig_binfield::Destination::Offchain, &proof).unwrap();
     Run { prove_ms: best, verify_ms: t1.elapsed().as_secs_f64() * 1e3, proof_bytes: proof.byte_len(), table_bits }
 }
 

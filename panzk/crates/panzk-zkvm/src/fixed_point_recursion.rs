@@ -453,7 +453,7 @@ fn extract_twist_turn_trace(
     }
     let target = dsig_slab::zk::uniform_target(profile);
     let cop_slots = hs.slots().max(1);
-    let (uplan, reserved) = dsig_slab::zk::resolve_uniform_plan(&layout, cop_slots, target)
+    let (uplan, reserved) = dsig_slab::zk::resolve_uniform_plan(&layout, cop_slots, target, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Chain))
         .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("twist plan: {e:?}"))))?;
     let num_masks = cop_slots + 2 * uplan.params.bit_vars;
     let cur_a = |tr: &BinTranscript| duplex_tap_cursor().0 + tr.pending_len();
@@ -1337,7 +1337,7 @@ impl ClosedFixedPointRecursiveProver {
                             &tp,
                             tw.turn_idx,
                             tw.turn_proof,
-                            profile,
+                            profile, dsig_binfield::Destination::Chain,
                         ) {
                             return Err(DagPcdError::SemVm(SemVmError::Opening(format!("Twist verify: {e:?}"))));
                         }
@@ -1850,12 +1850,12 @@ impl ClosedFixedPointRecursiveProver {
             let seed = fresh_zk_seed(b"panzk-zkvm/fixed-point/terminal-demo/v1", caller_entropy)
                 .map_err(|e| DagPcdError::Entropy(e.to_string()))?;
             let start = std::time::Instant::now();
-            let demo = self_prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Everyday80), seed))?;
+            let demo = self_prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Chain), seed))?;
             let prove = start.elapsed();
             let start = std::time::Instant::now();
-            self_prog.verify(&exec.statement, &demo, &SemHidingPolicy::new(BinZkProfile::Everyday80))?;
+            self_prog.verify(&exec.statement, &demo, &SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Chain))?;
             let verify = start.elapsed();
-            assert!(self_prog.verify(&exec.statement, &demo, &SemHidingPolicy::new(profile)).is_err());
+            assert!(self_prog.verify(&exec.statement, &demo, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain)).is_err());
             let wire = demo.encode_with_sizes(|_, _| {});
             eprintln!("standalone terminal Everyday80 semvm_wire={} opening={} prove={prove:?} verify={verify:?} (outside recursive budget)",
                 wire.len(), demo.opening.byte_len());
@@ -1864,7 +1864,7 @@ impl ClosedFixedPointRecursiveProver {
             .map_err(|e| DagPcdError::Entropy(e.to_string()))?;
         #[cfg(test)]
         let prove_start = std::time::Instant::now();
-        let zk_proof = self_prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), step_entropy))?;
+        let zk_proof = self_prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain), step_entropy))?;
         #[cfg(test)]
         if inline_pcs_dir().is_some() {
             let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &zk_proof.opening;
@@ -1921,7 +1921,7 @@ impl ClosedFixedPointRecursiveProver {
         Self::check_public_claims(proof, expected_leaf_book, expected_budget,
             expected_pre_state, expected_post_state, verifier, lookup)?;
         let (_, profile, _) = encode_budget_word(expected_budget)?;
-        verifier.verify(&proof.statement, &proof.zk_proof, &SemHidingPolicy::new(profile))?;
+        verifier.verify(&proof.statement, &proof.zk_proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain))?;
         Ok(())
     }
 

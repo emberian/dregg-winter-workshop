@@ -119,8 +119,8 @@ fn probe(profile: BinZkProfile) {
     let mut proofs = Vec::new();
     let mut tapes = Vec::new();
     for exec in [&a, &b] {
-        let proof = book.prove(exec, &SemProveOptions::new(SemHidingPolicy::new(profile), [0; 32])).unwrap();
-        let (_, tape) = with_duplex_tap(|| book.verify(&a.statement, &proof, &SemHidingPolicy::new(profile)).unwrap());
+        let proof = book.prove(exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain), [0; 32])).unwrap();
+        let (_, tape) = with_duplex_tap(|| book.verify(&a.statement, &proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain)).unwrap());
         proofs.push(proof);
         tapes.push(tape);
     }

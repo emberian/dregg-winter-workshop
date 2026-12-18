@@ -987,6 +987,7 @@ impl PqMintPublicKey {
             &w,
             &ctx,
             STAMP_ZK_PROFILE,
+            dsig_binfield::Destination::Offchain,
             &mut rng,
         )
         .map_err(StampError::Circuit)?;
@@ -1068,6 +1069,7 @@ impl PqMintPublicKey {
             &pub_io,
             &zk_ctx,
             STAMP_ZK_PROFILE,
+            dsig_binfield::Destination::Offchain,
             &stamp.zk_proof,
         )
         .is_ok()

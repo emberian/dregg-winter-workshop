@@ -331,7 +331,7 @@ pub extern "C" fn zk_prove_u64_futamura_semdsl(tier: u32, seed_byte: u32) -> i32
     let Some(fs) = guard.as_mut() else {
         return set_err("call zk_init_u64_futamura first");
     };
-    let pf = match fs.prog.prove(&fs.exec, &SemProveOptions::new(SemHidingPolicy::new(profile), [seed_byte as u8; 32])) {
+    let pf = match fs.prog.prove(&fs.exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), [seed_byte as u8; 32])) {
         Ok(p) => p,
         Err(e) => return set_err(format!("lane-partition prove_zk failed: {e:?}")),
     };
@@ -358,7 +358,7 @@ pub extern "C" fn zk_verify_u64_futamura_semdsl(tier: u32) -> i32 {
     let Some(pf) = SemVmZkProof::from_bytes(&fs.last_sem_proof) else {
         return set_err("SemVmZkProof::from_bytes failed");
     };
-    match fs.prog.verify(&fs.exec.statement, &pf, &SemHidingPolicy::new(profile)) {
+    match fs.prog.verify(&fs.exec.statement, &pf, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)) {
         Ok(()) => 0,
         Err(e) => set_err(format!("lane-partition verify_zk failed: {e:?}")),
     }

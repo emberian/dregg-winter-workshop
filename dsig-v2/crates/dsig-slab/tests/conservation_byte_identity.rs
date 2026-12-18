@@ -116,6 +116,7 @@ fn run_zk_slab_roundtrip(
                 &shapes,
                 &stmt,
                 profile,
+                &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
                 &mut rng,
                 &mut tp,
             )
@@ -141,6 +142,7 @@ fn run_zk_slab_roundtrip(
         &opening,
         &stmt,
         profile,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
         &mut tv,
     )
     .map_err(|e| format!("verifier init: {e:?}"))?;

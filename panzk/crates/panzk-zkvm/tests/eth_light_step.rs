@@ -88,10 +88,10 @@ fn prove(circuit: &LoadedSlabCircuit, name: &str, vec: &[u8], changed: &[usize],
     for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
         let mut rng = XofRng::from_seed([seed; 32]);
         let t = Instant::now();
-        let proof = prove_slab_circuit(circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap();
+        let proof = prove_slab_circuit(circuit, &io, &witness, CONTEXT, profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
         let prove_ms = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
-        verify_slab_circuit(circuit, &io, CONTEXT, profile, &proof).unwrap();
+        verify_slab_circuit(circuit, &io, CONTEXT, profile, dsig_binfield::Destination::Offchain, &proof).unwrap();
         let verify_ms = t.elapsed().as_secs_f64() * 1e3;
 
         // The proof binds the public words and its profile.
@@ -99,7 +99,7 @@ fn prove(circuit: &LoadedSlabCircuit, name: &str, vec: &[u8], changed: &[usize],
             let mut other = io.clone();
             other[word] ^= 1;
             assert!(
-                verify_slab_circuit(circuit, &other, CONTEXT, profile, &proof).is_err(),
+                verify_slab_circuit(circuit, &other, CONTEXT, profile, dsig_binfield::Destination::Offchain, &proof).is_err(),
                 "{name}: public word {word} changed"
             );
         }
@@ -107,7 +107,7 @@ fn prove(circuit: &LoadedSlabCircuit, name: &str, vec: &[u8], changed: &[usize],
             BinZkProfile::Everyday80 => BinZkProfile::Standard128,
             _ => BinZkProfile::Everyday80,
         };
-        assert!(verify_slab_circuit(circuit, &io, CONTEXT, other, &proof).is_err(), "{name}: {other:?}");
+        assert!(verify_slab_circuit(circuit, &io, CONTEXT, other, dsig_binfield::Destination::Offchain, &proof).is_err(), "{name}: {other:?}");
 
         println!(
             "{name}: {} words, {} rows, {} compression outputs, table 2^{} bits; {profile:?}: \

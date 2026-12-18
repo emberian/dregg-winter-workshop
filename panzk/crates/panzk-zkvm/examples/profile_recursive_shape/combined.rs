@@ -225,7 +225,7 @@ fn check_log(trace: &mut Trace, path: &str, bank: usize, limit: usize) -> Result
     let bound = std::mem::replace(&mut trace.counts, counts);
     let max_words = std::mem::replace(&mut trace.arena, measured);
     let (layout, cop) = trace.layout()?;
-    let n = dsig_slab::zk::resolve_uniform_plan(&layout, cop, TARGET)
+    let n = dsig_slab::zk::resolve_uniform_plan(&layout, cop, TARGET, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Chain))
         .map_err(|e| format!("{e:?}"))?
         .0
         .params

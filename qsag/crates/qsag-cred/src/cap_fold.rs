@@ -690,6 +690,7 @@ impl CapFoldCircuit {
             &witness,
             &proof_context(context),
             PROFILE,
+            dsig_binfield::Destination::Offchain,
             &mut rng,
         )
         .map_err(CapFoldError::Circuit)?;
@@ -722,7 +723,7 @@ impl CapFoldCircuit {
         ) {
             return Err(CapFoldError::BadSignature);
         }
-        verify_slab_circuit(&self.circuit, &st.pub_io(), &proof_context(context), PROFILE, &presentation.proof)
+        verify_slab_circuit(&self.circuit, &st.pub_io(), &proof_context(context), PROFILE, dsig_binfield::Destination::Offchain, &presentation.proof)
             .map_err(CapFoldError::Circuit)?;
         Ok((st.offset, st.budget, st.expiry_era, st.ops_mask))
     }

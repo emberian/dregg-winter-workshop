@@ -70,7 +70,7 @@ fn prove_once(s: &Setup, data: &[u64], public: &[u64], profile: BinZkProfile, se
     let mut rng = XofRng::from_seed([seed; 32]);
     for _ in 0..16 {
         let mut t = BinTranscript::new(b"zk-spine-test");
-        let mut p = ZkSlabProver::commit_uniform(s.layout.clone(), data, &shapes, b"stmt", profile, &mut rng, &mut t).unwrap();
+        let mut p = ZkSlabProver::commit_uniform(s.layout.clone(), data, &shapes, b"stmt", profile, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut rng, &mut t).unwrap();
         p.run_hidden(&co, &mut rng, &mut t).unwrap();
         p.run_hidden(&w, &mut rng, &mut t).unwrap();
         match p.open_uniform(&mut t) {
@@ -102,7 +102,7 @@ fn run_t(
         let mut out = None;
         for _ in 0..16 {
             let mut t = BinTranscript::new(b"zk-spine-test");
-            let mut p = ZkSlabProver::commit_uniform(s.layout.clone(), &data, &shapes, b"stmt", profile, &mut rng, &mut t)
+            let mut p = ZkSlabProver::commit_uniform(s.layout.clone(), &data, &shapes, b"stmt", profile, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut rng, &mut t)
                 .map_err(|e| format!("commit: {e:?}"))?;
             let cp = p.run_hidden(&co, &mut rng, &mut t).map_err(|e| format!("prove circuit: {e:?}"))?;
             let cp2 = if twice {
@@ -142,7 +142,7 @@ fn run_t(
         Tamper::FlippedSibling => opening.pcs.openings[0].siblings[0][0] ^= 1,
     }
     let mut t = BinTranscript::new(b"zk-spine-test");
-    let mut v = ZkSlabVerifier::new_uniform(s.layout.clone(), &shapes, &setup_opening, b"stmt", profile, &mut t)
+    let mut v = ZkSlabVerifier::new_uniform(s.layout.clone(), &shapes, &setup_opening, b"stmt", profile, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut t)
         .map_err(|e| format!("init: {e:?}"))?;
     v.run_hidden(&co, &cp, &mut t).map_err(|e| format!("circuit: {e:?}"))?;
     if let Some(cp2) = &cp2 {
@@ -225,6 +225,7 @@ fn profile_downgrade_is_rejected_by_verifier() {
         &opening_80,
         b"stmt",
         BinZkProfile::Standard128,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
         &mut BinTranscript::new(b"zk-spine-test"),
     )
     .err();
@@ -237,6 +238,7 @@ fn profile_downgrade_is_rejected_by_verifier() {
         &opening_128,
         b"stmt",
         BinZkProfile::Everyday80,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
         &mut BinTranscript::new(b"zk-spine-test"),
     )
     .err();
@@ -296,11 +298,11 @@ fn tiled_lanes_are_one_block_with_the_rows_of_every_slot() {
         co.fill(&layout, wit, &mut data);
         let mut rng = XofRng::from_seed([0x42; 32]);
         let mut tp = BinTranscript::new(b"zk-tiled");
-        let mut p = ZkSlabProver::commit(layout.clone(), &data, &shapes, b"stmt", &mut rng, &mut tp).unwrap();
+        let mut p = ZkSlabProver::commit_uniform(layout.clone(), &data, &shapes, b"stmt", dsig_binfield::BinZkProfile::Everyday80, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut rng, &mut tp).unwrap();
         let proof = p.run_hidden(&co, &mut rng, &mut tp).map_err(|e| format!("{e:?}"))?;
         let opening = p.open_uniform(&mut tp).map_err(|e| format!("{e:?}"))?;
         let mut tv = BinTranscript::new(b"zk-tiled");
-        let mut v = ZkSlabVerifier::new(layout.clone(), &shapes, &opening, b"stmt", &mut tv).map_err(|e| format!("{e:?}"))?;
+        let mut v = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", dsig_binfield::BinZkProfile::Everyday80, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut tv).map_err(|e| format!("{e:?}"))?;
         v.run_hidden(&co, &proof, &mut tv).map_err(|e| format!("{e:?}"))?;
         v.finish_uniform(&opening, &mut tv).map_err(|e| format!("{e:?}"))
     };

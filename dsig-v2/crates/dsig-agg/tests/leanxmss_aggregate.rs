@@ -56,7 +56,7 @@ fn valid() -> (AggregateStatement, Vec<Signature>) {
 
 /// The unwired check: the committed table is `Keccak-f` pairs, nothing more.
 fn gkr_alone_accepts(inputs: &[State]) -> bool {
-    let (_, proof) = prove_committed(Variant::Keccak24, inputs, BinTarget::Qrom128, &mut BinTranscript::new(b"unwired")).unwrap();
+    let (_, proof) = prove_committed(Variant::Keccak24, inputs, BinTarget::Qrom128, dsig_binfield::Destination::Offchain, &mut BinTranscript::new(b"unwired")).unwrap();
     verify_committed(Variant::Keccak24, inputs.len(), &proof.commitment, &proof, &mut BinTranscript::new(b"unwired")).is_ok()
 }
 

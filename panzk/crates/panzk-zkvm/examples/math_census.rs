@@ -133,7 +133,7 @@ fn main() {
             l.words(),
             l.committed_data_bits() / 64
         );
-        let (plan, _) = resolve_uniform_plan(&l, slots, dsig_binfield::BinTarget::Qrom128).unwrap();
+        let (plan, _) = resolve_uniform_plan(&l, slots, dsig_binfield::BinTarget::Qrom128, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain)).unwrap();
         println!("q={} usable={}", plan.params.bit_vars, plan.data_words());
         // A full-digest dependency proxy. Partial digests and semantic uses need separate accounting.
         let hash = x
@@ -192,7 +192,7 @@ fn main() {
                 )
                 .unwrap();
                 let (sc, _) =
-                    resolve_uniform_plan(&layout, slots, dsig_binfield::BinTarget::Qrom128)
+                    resolve_uniform_plan(&layout, slots, dsig_binfield::BinTarget::Qrom128, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain))
                         .unwrap();
                 println!(
                     "scenario {hashes} x{scale} {} q{}",

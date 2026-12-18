@@ -50,7 +50,7 @@ fn main() {
 
     let secs = |t: Instant| t.elapsed().as_secs_f64();
     let t0 = Instant::now();
-    let committed = layout::commit(&params, &witness, target).expect("commit");
+    let committed = layout::commit(&params, &witness, target, dsig_binfield::Destination::Offchain).expect("commit");
     let commit_s = secs(t0);
 
     let t0 = Instant::now();

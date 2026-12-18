@@ -626,12 +626,12 @@ fn family_cost() {
             let mut rng = XofRng::from_seed([0x5d; 32]);
             let (prove_t, proof) = best(reps, || {
                 let s = Instant::now();
-                let p = prove_slab_circuit(&c, &[], &witness, STATEMENT, BinZkProfile::Everyday80, &mut rng).unwrap();
+                let p = prove_slab_circuit(&c, &[], &witness, STATEMENT, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
                 (s.elapsed(), p)
             });
             let (verify_t, ()) = best(reps, || {
                 let s = Instant::now();
-                verify_slab_circuit(&c, &[], STATEMENT, BinZkProfile::Everyday80, &proof).unwrap();
+                verify_slab_circuit(&c, &[], STATEMENT, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof).unwrap();
                 (s.elapsed(), ())
             });
             eprintln!(

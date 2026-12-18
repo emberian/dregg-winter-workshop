@@ -80,9 +80,9 @@ fn keccak_gkr_on_the_gpu_has_the_cpu_proof_bytes() {
     }
     let inp = states(1 << 10, 3);
     let t = || BinTranscript::new(b"dsig-vulkan/keccak-gkr-committed");
-    let (cpu_o, cpu_p) = prove_committed(Variant::Keccak24, &inp, BinTarget::Classical128, &mut t()).unwrap();
+    let (cpu_o, cpu_p) = prove_committed(Variant::Keccak24, &inp, BinTarget::Classical128, dsig_binfield::Destination::Offchain, &mut t()).unwrap();
     let (gpu_o, gpu_p) =
-        with_keccak_gkr_accelerator(accel.clone(), || prove_committed(Variant::Keccak24, &inp, BinTarget::Classical128, &mut t())).unwrap();
+        with_keccak_gkr_accelerator(accel.clone(), || prove_committed(Variant::Keccak24, &inp, BinTarget::Classical128, dsig_binfield::Destination::Offchain, &mut t())).unwrap();
     assert_eq!(gpu_o, cpu_o);
     assert_eq!(gpu_p.to_bytes(), cpu_p.to_bytes(), "committed proof bytes");
 
@@ -190,9 +190,9 @@ fn keccak_gkr_through_the_gpu_service_has_the_cpu_proof_bytes() {
     assert_eq!(gpu.0, cpu.0);
     assert_eq!(gpu.1.to_bytes(), cpu.1.to_bytes());
     assert_eq!(client.keccak_gkr_stats().grid_calls, 24);
-    let (cpu_o, cpu_p) = prove_committed(Variant::TurboShake12, &inp, BinTarget::Classical128, &mut t()).unwrap();
+    let (cpu_o, cpu_p) = prove_committed(Variant::TurboShake12, &inp, BinTarget::Classical128, dsig_binfield::Destination::Offchain, &mut t()).unwrap();
     let ((gpu_o, gpu_p), _) =
-        with_service(&client, || prove_committed(Variant::TurboShake12, &inp, BinTarget::Classical128, &mut t()).unwrap()).unwrap();
+        with_service(&client, || prove_committed(Variant::TurboShake12, &inp, BinTarget::Classical128, dsig_binfield::Destination::Offchain, &mut t()).unwrap()).unwrap();
     assert_eq!(gpu_o, cpu_o);
     assert_eq!(gpu_p.to_bytes(), cpu_p.to_bytes());
     assert_eq!(client.keccak_gkr_stats().traces, 2);

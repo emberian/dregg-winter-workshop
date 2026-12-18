@@ -320,18 +320,18 @@ fn prove_calls(name: &str, slcl: &[u8], run: &[u8], words: &[u64], sec: &[u64], 
     circuit.check_witness(pub_io, &witness).expect("the computed witness satisfies the circuit with calls");
 
     let t = Instant::now();
-    let proof = prove_slab_circuit(&circuit, pub_io, &witness, b"weth9", BinZkProfile::Everyday80, &mut XofRng::from_seed([0x59; 32]))
+    let proof = prove_slab_circuit(&circuit, pub_io, &witness, b"weth9", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([0x59; 32]))
         .expect("prove");
     let prove_time = t.elapsed();
     let t = Instant::now();
-    verify_slab_circuit(&circuit, pub_io, b"weth9", BinZkProfile::Everyday80, &proof).expect("verify");
+    verify_slab_circuit(&circuit, pub_io, b"weth9", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof).expect("verify");
     let verify_time = t.elapsed();
 
     // Another root after (public words 4-7) is refused by the verifier for this proof and by
     // the circuit for this witness.
     let mut other = pub_io.to_vec();
     other[4] ^= 1;
-    assert!(verify_slab_circuit(&circuit, &other, b"weth9", BinZkProfile::Everyday80, &proof).is_err());
+    assert!(verify_slab_circuit(&circuit, &other, b"weth9", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof).is_err());
     assert!(circuit.check_witness(&other, &witness).is_err());
     // A changed Keccak output word is refused by the circuit: the calls constrain it.
     let mut wrong = witness.clone();

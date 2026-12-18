@@ -1300,7 +1300,7 @@ pub fn prove_membrane_fill(
             reason: format!("operating-system entropy unavailable: {e}"),
         })?;
     let mut rng = XofRng::from_seed(fresh);
-    let proof = prove_slab_circuit(&vk.circuit, &pub_io, &witness, &membrane_context(&stmt), profile, &mut rng)
+    let proof = prove_slab_circuit(&vk.circuit, &pub_io, &witness, &membrane_context(&stmt), profile, dsig_binfield::Destination::Offchain, &mut rng)
         .map_err(MembraneError::Circuit)?;
     Ok((stmt, proof))
 }
@@ -1328,7 +1328,7 @@ pub fn verify_membrane_fill(
             reason: "outputs arity mismatch".into(),
         });
     }
-    verify_slab_circuit(&vk.circuit, &membrane_pub_io(stmt), &membrane_context(stmt), profile, proof)
+    verify_slab_circuit(&vk.circuit, &membrane_pub_io(stmt), &membrane_context(stmt), profile, dsig_binfield::Destination::Offchain, proof)
         .map_err(MembraneError::Circuit)
 }
 
@@ -1639,7 +1639,7 @@ pub fn prove_semdsl_membrane_fill(
     })?;
     let zk_proof = vk
         .program
-        .prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), fresh))
+        .prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), fresh))
         .map_err(|e| MembraneError::Rejected {
             coprocessor: "semdsl-prove",
             reason: format!("{e:?}"),
@@ -1696,7 +1696,7 @@ pub fn verify_semdsl_membrane_fill(
         });
     }
     vk.program
-        .verify(s, &proof.zk_proof, &SemHidingPolicy::new(profile))
+        .verify(s, &proof.zk_proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain))
         .map_err(|e| MembraneError::Rejected {
             coprocessor: "semdsl-verify",
             reason: format!("{e:?}"),

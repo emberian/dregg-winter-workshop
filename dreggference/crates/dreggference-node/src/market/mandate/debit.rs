@@ -66,7 +66,7 @@ pub(super) fn prove(
     if exec.statement.outcome != SemOutcome::Ok {
         return Err("Bushel reserve debit refused".into());
     }
-    vm.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile()?), context))
+    vm.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile()?, dsig_binfield::Destination::Offchain), context))
         .map(|proof| proof.to_bytes())
         .map_err(|e| format!("prove Bushel debit: {e:?}"))
 }
@@ -98,7 +98,7 @@ pub(super) fn verify(
     };
     let parsed = SemVmZkProof::from_bytes(proof).ok_or("invalid Bushel debit proof encoding")?;
     program()?
-        .verify(&expected, &parsed, &SemHidingPolicy::new(profile()?))
+        .verify(&expected, &parsed, &SemHidingPolicy::new(profile()?, dsig_binfield::Destination::Offchain))
         .map_err(|e| format!("verify Bushel debit: {e:?}"))?;
     Ok(expected.ret0)
 }

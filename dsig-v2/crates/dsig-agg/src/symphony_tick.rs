@@ -630,7 +630,7 @@ pub fn prove_wired_calls_at(
     if !instances.is_power_of_two() || instances < 4 {
         return Err(TickError::WitnessShape(0));
     }
-    let (_, batch, wiring) = prove_committed_with(Variant::Keccak24, inputs, target, t, |t, words, _| {
+    let (_, batch, wiring) = prove_committed_with(Variant::Keccak24, inputs, target, dsig_binfield::Destination::Offchain, t, |t, words, _| {
         let (proof, claim) = wiring::prove(calls, words, instances, t)?;
         Ok::<_, TickError>((vec![claim], proof))
     })?;
@@ -657,7 +657,7 @@ pub fn verify_wired_calls_at(
     wiring_proof: &WiringProof,
     t: &mut BinTranscript,
 ) -> Result<(), TickError> {
-    verify_committed_with(Variant::Keccak24, instances, target, &batch.commitment, batch, t, |t| {
+    verify_committed_with(Variant::Keccak24, instances, target, dsig_binfield::Destination::Offchain, &batch.commitment, batch, t, |t| {
         Ok::<_, TickError>(vec![wiring::verify(calls, instances, wiring_proof, t)?])
     })
 }
@@ -1313,7 +1313,7 @@ mod tests {
     fn unwired_prove_quarantined(stmt: &TickStatement, inputs: &[State]) -> BatchCommitProof {
         let mut t = BinTranscript::new(TICK_PROTOCOL);
         t.absorb_app_digest(b"tick-statement", &stmt.digest());
-        prove_committed(Variant::Keccak24, inputs, BinTarget::Qrom128, &mut t).unwrap().1
+        prove_committed(Variant::Keccak24, inputs, BinTarget::Qrom128, dsig_binfield::Destination::Offchain, &mut t).unwrap().1
     }
 
     fn unwired_verify_quarantined(stmt: &TickStatement, instances: usize, proof: &BatchCommitProof) -> Result<(), TickError> {

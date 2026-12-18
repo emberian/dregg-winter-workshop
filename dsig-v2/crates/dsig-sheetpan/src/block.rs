@@ -583,7 +583,7 @@ pub fn verify_block_body(
     match (&body.inner, items.is_empty()) {
         (None, true) => {}
         (Some(inner), false) => {
-            verify_slab_circuit_batch(&items, params.inner_profile, inner).map_err(BlockError::Inner)?;
+            verify_slab_circuit_batch(&items, params.inner_profile, dsig_binfield::Destination::Chain, inner).map_err(BlockError::Inner)?;
         }
         _ => return Err(BlockError::Statement("an object batch proof exactly when the block has object receipts")),
     }
@@ -715,7 +715,7 @@ pub fn prove_block_body(
     } else {
         let witnesses: Vec<&[u64]> = objects.iter().map(|o| o.witness).collect();
         Some(
-            prove_slab_circuit_batch(&obligations.items(), &witnesses, params.inner_profile, rng)
+            prove_slab_circuit_batch(&obligations.items(), &witnesses, params.inner_profile, dsig_binfield::Destination::Chain, rng)
                 .map_err(BlockError::Inner)?,
         )
     };

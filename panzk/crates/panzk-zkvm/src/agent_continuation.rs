@@ -345,7 +345,7 @@ impl TwistPageVk {
             return Err(ContinuationError::SpecMismatch("the Twist turn names another page key"));
         }
         let layout = self.layout()?;
-        dsig_slab::twist::verify_umem_chain(&layout, &self.prefix, &self.params, &turn.chain, self.profile)
+        dsig_slab::twist::verify_umem_chain(&layout, &self.prefix, &self.params, &turn.chain, self.profile, dsig_binfield::Destination::Offchain)
             .map_err(|e| ContinuationError::ToolProof(format!("umem twist chain: {e:?}")))?;
         turn.boundary().ok_or(ContinuationError::ToolProof("umem twist chain: no roots".into()))
     }
@@ -2717,7 +2717,7 @@ mod tests {
             .collect();
         let (w1, mem1) = TwistWitness::execute_ops(&vk.params, &Init::Image(mem0.clone()), &ops).unwrap();
         let mut rng = XofRng::from_seed([0x61; 32]);
-        let chain = prove_umem_chain(&layout, "ram", &vk.params, mem0, &[w1], vec![mem1], PROFILE, &mut rng)
+        let chain = prove_umem_chain(&layout, "ram", &vk.params, mem0, &[w1], vec![mem1], PROFILE, dsig_binfield::Destination::Offchain, &mut rng)
             .unwrap();
         let (r0, r1) = (chain.roots[0], chain.roots[1]);
         let page = BitPrefix::from_bits([false]);

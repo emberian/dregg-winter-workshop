@@ -1419,6 +1419,7 @@ pub(crate) fn prove_word_spine_with(
             &shapes,
             &stmt_bytes,
             profile,
+            &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
             rng,
             &mut t,
         )
@@ -1548,6 +1549,7 @@ pub(crate) fn verify_word_spine_with(
         &receipt.opening,
         &stmt_bytes,
         profile,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
         &mut t,
     )
     .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;

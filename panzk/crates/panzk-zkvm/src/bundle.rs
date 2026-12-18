@@ -555,6 +555,7 @@ fn prove_word_bundle_zk_inner(
             &shapes,
             &stmt_bytes,
             profile,
+            &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
             &mut rng,
             &mut t,
         )
@@ -634,6 +635,7 @@ fn verify_word_bundle_zk_inner(
         &proof.opening,
         &stmt_bytes,
         profile,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
         &mut t,
     )
     .map_err(|e| BundleError::Opening(format!("{e:?}")))?;

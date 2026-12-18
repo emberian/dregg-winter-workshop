@@ -265,7 +265,7 @@ impl PrivSpineCircuit {
         rng: &mut XofRng,
     ) -> Result<(PrivSpineStatement, SlabCircuitProof), PrivSpineError> {
         let (w, statement) = self.witness(opening)?;
-        let proof = prove_slab_circuit(&self.circuit, &statement.pub_io(), &w, &proof_context(context), profile, rng)
+        let proof = prove_slab_circuit(&self.circuit, &statement.pub_io(), &w, &proof_context(context), profile, dsig_binfield::Destination::Offchain, rng)
             .map_err(PrivSpineError::Circuit)?;
         Ok((statement, proof))
     }
@@ -279,7 +279,7 @@ impl PrivSpineCircuit {
         profile: BinZkProfile,
         proof: &SlabCircuitProof,
     ) -> Result<(), PrivSpineError> {
-        verify_slab_circuit(&self.circuit, &statement.pub_io(), &proof_context(context), profile, proof)
+        verify_slab_circuit(&self.circuit, &statement.pub_io(), &proof_context(context), profile, dsig_binfield::Destination::Offchain, proof)
             .map_err(PrivSpineError::Circuit)
     }
 }
@@ -377,10 +377,10 @@ mod tests {
         }
         // A real zero-knowledge proof of one payout, and its refusal for another statement.
         let mut rng = XofRng::from_seed([4; 32]);
-        let proof = prove_slab_circuit(c.circuit(), &claim.public_words(&program), &w, b"outbox", PRIV_SPINE_PROFILE, &mut rng).unwrap();
-        verify_slab_circuit(c.circuit(), &claim.public_words(&program), b"outbox", PRIV_SPINE_PROFILE, &proof).unwrap();
+        let proof = prove_slab_circuit(c.circuit(), &claim.public_words(&program), &w, b"outbox", PRIV_SPINE_PROFILE, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
+        verify_slab_circuit(c.circuit(), &claim.public_words(&program), b"outbox", PRIV_SPINE_PROFILE, dsig_binfield::Destination::Offchain, &proof).unwrap();
         let richer = SpineOutboxClaim { amount_lamports: 1_000_000, ..claim };
-        assert!(verify_slab_circuit(c.circuit(), &richer.public_words(&program), b"outbox", PRIV_SPINE_PROFILE, &proof).is_err());
+        assert!(verify_slab_circuit(c.circuit(), &richer.public_words(&program), b"outbox", PRIV_SPINE_PROFILE, dsig_binfield::Destination::Offchain, &proof).is_err());
     }
 
     #[test]
@@ -460,6 +460,7 @@ mod tests {
             &w,
             &proof_context(ctx),
             PRIV_SPINE_PROFILE,
+            dsig_binfield::Destination::Offchain,
             &mut rng,
         );
         assert!(refused.is_err());

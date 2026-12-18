@@ -97,11 +97,12 @@ fn tx15_frames_prove_as_one_batch() {
 
         let t = Instant::now();
         let proof = prove_slab_circuit_batch(&items, &witnesses, BinZkProfile::Everyday80,
+            dsig_binfield::Destination::Offchain,
             &mut XofRng::from_seed([0x5e; 32]))
         .expect("prove");
         let prove_time = t.elapsed();
         let t = Instant::now();
-        verify_slab_circuit_batch(&items, BinZkProfile::Everyday80, &proof).expect("verify");
+        verify_slab_circuit_batch(&items, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof).expect("verify");
         let verify_time = t.elapsed();
 
         // The proof is for these public words: another first public word of the last member that
@@ -111,7 +112,7 @@ fn tx15_frames_prove_as_one_batch() {
         other[0] ^= 1;
         let mut changed = items.clone();
         changed[last].pub_io = &other;
-        assert!(verify_slab_circuit_batch(&changed, BinZkProfile::Everyday80, &proof).is_err());
+        assert!(verify_slab_circuit_batch(&changed, BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof).is_err());
 
         let rows: usize = members.iter().map(|f| f.circuit.word_system().num_rows()).sum();
         let words: usize = members.iter().map(|f| f.circuit.num_words()).sum();

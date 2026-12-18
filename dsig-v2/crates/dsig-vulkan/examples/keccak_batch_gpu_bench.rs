@@ -54,7 +54,7 @@ fn main() {
         let prove = || {
             let t = Instant::now();
             let (_, proof) =
-                prove_committed(Variant::Keccak24, &inputs, target, &mut BinTranscript::new(b"gkr-bench")).expect("prove");
+                prove_committed(Variant::Keccak24, &inputs, target, dsig_binfield::Destination::Offchain, &mut BinTranscript::new(b"gkr-bench")).expect("prove");
             (proof, t.elapsed().as_secs_f64() * 1e3)
         };
         let (cpu_proof, mut cpu_ms) = prove();
@@ -63,6 +63,7 @@ fn main() {
             Variant::Keccak24,
             count,
             target,
+            dsig_binfield::Destination::Offchain,
             &cpu_proof.commitment,
             &cpu_proof,
             &mut BinTranscript::new(b"gkr-bench"),

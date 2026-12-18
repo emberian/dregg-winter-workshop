@@ -512,6 +512,7 @@ pub fn prove_umem_turn(
     init_state: &dsig_twist::UmemUniformState,
     final_state: &dsig_twist::UmemUniformState,
     profile: dsig_binfield::BinZkProfile,
+    dest: dsig_binfield::Destination,
     rng: &mut XofRng,
 ) -> Result<UmemTurnProof, UmemChainError> {
     let boundary = dsig_twist::UmemBoundary { init_root: init_state.root(), final_root: final_state.root() };
@@ -540,6 +541,7 @@ pub fn prove_umem_turn(
             &shapes,
             &boundary.to_bytes(),
             profile,
+            &crate::zk::PlanChoice::Table(dest),
             rng,
             &mut t,
         )
@@ -574,6 +576,7 @@ pub fn verify_umem_turn(
     turn_idx: usize,
     turn: &UmemTurnProof,
     profile: dsig_binfield::BinZkProfile,
+    dest: dsig_binfield::Destination,
 ) -> Result<(), UmemChainError> {
     if turn.twist.final_root != turn.boundary.final_root {
         return Err(UmemChainError::Shape);
@@ -598,6 +601,7 @@ pub fn verify_umem_turn(
         &turn.opening,
         &turn.boundary.to_bytes(),
         profile,
+        &crate::zk::PlanChoice::Table(dest),
         &mut t,
     )
     .map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
@@ -617,6 +621,7 @@ pub fn prove_umem_chain(
     turn_traces: &[TwistWitness],
     post_mems: Vec<Vec<u64>>,
     profile: dsig_binfield::BinZkProfile,
+    dest: dsig_binfield::Destination,
     rng: &mut XofRng,
 ) -> Result<UmemChainProof, UmemChainError> {
     let n_turns = turn_traces.len();
@@ -626,7 +631,7 @@ pub fn prove_umem_chain(
     for _ in 0..UMEM_MAX_GP_RETRIES {
         let mut states = Vec::with_capacity(n_turns + 1);
         for mem in core::iter::once(&init_mem).chain(&post_mems) {
-            let (_, state) = dsig_twist::commit_umem_uniform(params.log_k, mem.clone(), profile, rng)?;
+            let (_, state) = dsig_twist::commit_umem_uniform(params.log_k, mem.clone(), profile, dest, rng)?;
             states.push(state);
         }
         match prove_umem_chain_from_states(layout, prefix, params, states, turn_traces, rng) {
@@ -654,14 +659,14 @@ pub fn prove_umem_chain_from_states(
     if n_turns == 0 || states.len() != n_turns + 1 {
         return Err(UmemChainError::Shape);
     }
-    let profile = states[0].profile();
-    if states.iter().any(|st| st.profile() != profile || st.memory().log_k != params.log_k) {
+    let (profile, dest) = (states[0].profile(), states[0].dest());
+    if states.iter().any(|st| st.profile() != profile || st.dest() != dest || st.memory().log_k != params.log_k) {
         return Err(UmemChainError::Shape);
     }
     let roots: Vec<_> = states.iter().map(|st| st.root()).collect();
     let mut turns = Vec::with_capacity(n_turns);
     for (s, trace) in turn_traces.iter().enumerate() {
-        let turn = prove_umem_turn(layout, prefix, params, s, trace, &states[s], &states[s + 1], profile, rng)?;
+        let turn = prove_umem_turn(layout, prefix, params, s, trace, &states[s], &states[s + 1], profile, dest, rng)?;
         turns.push(turn);
     }
     let mut boundary_openings = Vec::with_capacity(n_turns + 1);
@@ -692,6 +697,7 @@ pub fn verify_umem_chain(
     params: &TwistParams,
     proof: &UmemChainProof,
     profile: dsig_binfield::BinZkProfile,
+    dest: dsig_binfield::Destination,
 ) -> Result<(), UmemChainError> {
     let n_turns = proof.turns.len();
     if n_turns == 0 || proof.roots.len() != n_turns + 1 || proof.boundary_openings.len() != n_turns + 1 {
@@ -702,7 +708,7 @@ pub fn verify_umem_chain(
         if b.init_root != proof.roots[s] || b.final_root != proof.roots[s + 1] {
             return Err(UmemChainError::BoundaryLinkMismatch { turn: s });
         }
-        verify_umem_turn(layout, prefix, params, s, &proof.turns[s], profile)?;
+        verify_umem_turn(layout, prefix, params, s, &proof.turns[s], profile, dest)?;
     }
     for s in 0..=n_turns {
         let claims = boundary_claims(&proof.turns, s)?;
@@ -713,6 +719,7 @@ pub fn verify_umem_chain(
             &claims,
             &proof.boundary_openings[s],
             profile,
+            dest,
             &mut t,
         )?;
     }

@@ -89,6 +89,7 @@ fn run(lane_vars: usize, checkpointed: bool) {
         &shapes,
         DOMAIN,
         profile,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain),
         &mut rng,
         &mut t,
     )
@@ -110,7 +111,7 @@ fn run(lane_vars: usize, checkpointed: bool) {
     let mut t = BinTranscript::new(DOMAIN);
     let before = opcount::snapshot();
     let mut verifier =
-        ZkSlabVerifier::new_uniform(layout, &shapes, &opening, DOMAIN, profile, &mut t).unwrap();
+        ZkSlabVerifier::new_uniform(layout, &shapes, &opening, DOMAIN, profile, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut t).unwrap();
     for (co, proof) in checks.iter().zip(&proofs) {
         verifier.run_hidden(co, proof, &mut t).unwrap();
     }

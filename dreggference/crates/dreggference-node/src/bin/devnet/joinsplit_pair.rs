@@ -66,7 +66,7 @@ pub(super) fn verify(
         pub_io,
         context: DOMAIN,
     });
-    verify_slab_circuit_batch(&items, PROFILE, &proof)
+    verify_slab_circuit_batch(&items, PROFILE, dsig_binfield::Destination::Offchain, &proof)
         .map_err(|_| "paired association proof did not verify")
 }
 

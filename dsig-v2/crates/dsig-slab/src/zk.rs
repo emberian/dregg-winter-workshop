@@ -12,8 +12,8 @@
 //!   hiding rows (32-byte digests) and [`BinZkProfile::Standard128`] enforces `BinTarget::Qrom128`
 //!   (48-byte digests). Verifiers always enforce their configured profile and reject any downgrade.
 //! * **Plan by destination.** Both sides choose the opening's plan from the layout and one
-//!   [`PlanChoice`]: the first row of the destination's hiding table that holds the layout
-//!   ([`PlanChoice::DEFAULT`] is the chain rows), or a schedule the application pins.
+//!   [`PlanChoice`]: the first row of the destination's hiding table that holds the layout, or a
+//!   schedule the application pins. No destination is assumed: each protocol names its own.
 //! * **Padded claim batch + folded bank `WordClaim`.** All hidden claims (`m~(z_i) = c_i + pad_i`)
 //!   are reduced by [`prove_claim_batch_hidden`] / [`verify_claim_batch_hidden`] to a single
 //!   random evaluation point `rho` (where `m~(rho)` is uniform from the `J = 16` uniform rows),
@@ -21,7 +21,7 @@
 //!   `BinPcs` opening under [`UniformPlan::open_bound`] / [`UniformPlan::verify_bound`].
 
 use dsig_binfield::pcs::uniform::{UniformError, UniformPlan};
-use dsig_binfield::pcs_plan::{DEFAULT_DESTINATION, Destination};
+use dsig_binfield::pcs_plan::Destination;
 #[cfg(feature = "bilinear-probe")]
 #[path = "bilinear_probe.rs"]
 mod bilinear_probe;
@@ -238,25 +238,23 @@ pub enum PlanChoice {
 }
 
 impl PlanChoice {
-    /// The table at [`DEFAULT_DESTINATION`] (the chain rows).
-    pub const DEFAULT: Self = Self::Table(DEFAULT_DESTINATION);
-
-    /// `Pinned(p)` for an application schedule, otherwise [`PlanChoice::DEFAULT`].
-    pub fn pinned_or_default(params: Option<pcs::BinPcsParams>) -> Self {
-        params.map_or(Self::DEFAULT, Self::Pinned)
+    /// `Pinned(p)` for an application schedule, otherwise the table at `dest`.
+    pub fn pinned_or(params: Option<pcs::BinPcsParams>, dest: Destination) -> Self {
+        params.map_or(Self::Table(dest), Self::Pinned)
     }
 }
 
 /// Resolve the smallest 128-bit hiding [`UniformPlan`] (`J = 16`) and [`ReservedLayout`] that fit
 /// `layout`'s pieces plus `5 * (cop_slots + 2 * bit_vars)` mask-bank words outside the plan's
-/// reserved blocks, with the bank's index bits within [`WORD_CLAIM_INDEX_BITS`]: the plan
-/// [`ZkSlabProver::commit_uniform`] takes ([`PlanChoice::DEFAULT`]).
+/// reserved blocks, with the bank's index bits within [`WORD_CLAIM_INDEX_BITS`], as `choice`
+/// picks it: the plan [`ZkSlabProver::commit_uniform`] takes under the same `choice`.
 pub fn resolve_uniform_plan(
     layout: &Layout,
     cop_slots: usize,
     target: BinTarget,
+    choice: &PlanChoice,
 ) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
-    select_uniform_plan(layout, cop_slots, target, &PlanChoice::DEFAULT)
+    select_uniform_plan(layout, cop_slots, target, choice)
 }
 
 fn select_uniform_plan(
@@ -294,7 +292,8 @@ fn select_uniform_plan(
     // Each size's hiding rows (Lean `Dsig.ConcreteSecurity.HidingRows`, checked there by
     // `hidingRows_check`, `hidingRows_opening`, `hidingRows_layout`), in the table's order: each a
     // first fold of its own, so the reserved rows and pads leave the table's data room. A target
-    // the hiding table holds no rows for (Qrom148) takes the transparent plan row of the size.
+    // the hiding table holds no rows for (Qrom148) takes the transparent plan row of the size; a
+    // destination tier takes only its own hiding rows (`for_slab_128` refuses it).
     (min_bits..=40)
         .find_map(|bv| {
             let mut rows = dsig_binfield::pcs_plan::hiding_plans(bv, target, dest).peekable();
@@ -555,48 +554,11 @@ impl ZkSlabProver {
         self.uniform.pcs_state.commitment().root.to_vec()
     }
 
-    /// Commit with the default [`BinZkProfile::Everyday80`] profile under the uniform opening (`ZKU1`).
-    pub fn commit(
-        layout: Layout,
-        data: &[u64],
-        shapes: &[Vec<Vec<usize>>],
-        statement: &[u8],
-        rng: &mut XofRng,
-        t: &mut BinTranscript,
-    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::commit_uniform(layout, data, shapes, statement, BinZkProfile::Everyday80, rng, t)
-    }
-
-    /// Commit under `profile` and the uniform opening (`ZKU1`).
-    pub fn commit_with_profile(
-        layout: Layout,
-        data: &[u64],
-        shapes: &[Vec<Vec<usize>>],
-        statement: &[u8],
-        profile: BinZkProfile,
-        rng: &mut XofRng,
-        t: &mut BinTranscript,
-    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::commit_uniform(layout, data, shapes, statement, profile, rng, t)
-    }
-
-    /// Commit under the single-opening coset `BinPcs` uniform-rows backend (`ZKU1`).
-    pub fn commit_uniform(
-        layout: Layout,
-        data: &[u64],
-        shapes: &[Vec<Vec<usize>>],
-        statement: &[u8],
-        profile: BinZkProfile,
-        rng: &mut XofRng,
-        t: &mut BinTranscript,
-    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::commit_uniform_with_plan(layout, data, shapes, statement, profile, &PlanChoice::DEFAULT, rng, t)
-    }
-
-    /// As `commit_uniform`, with the plan chosen by `choice` (a destination's table or an
-    /// application-pinned schedule); the verifier takes the same `choice`.
+    /// Commit under `profile` and the single-opening coset `BinPcs` uniform-rows backend (`ZKU1`),
+    /// the plan chosen by `choice` (a destination's table or an application-pinned schedule); the
+    /// verifier takes the same `choice`.
     #[allow(clippy::too_many_arguments)]
-    pub fn commit_uniform_with_plan(
+    pub fn commit_uniform(
         layout: Layout,
         data: &[u64],
         shapes: &[Vec<Vec<usize>>],
@@ -874,45 +836,9 @@ pub struct ZkSlabVerifier {
 }
 
 impl ZkSlabVerifier {
-    /// Create a verifier enforcing the default [`BinZkProfile::Everyday80`] profile under
-    /// the uniform opening (`ZKU1`).
-    pub fn new(
-        layout: Layout,
-        shapes: &[Vec<Vec<usize>>],
-        opening: &ZkUniformOpening,
-        statement: &[u8],
-        t: &mut BinTranscript,
-    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::new_uniform(layout, shapes, opening, statement, BinZkProfile::Everyday80, t)
-    }
-
-    /// Create a verifier enforcing `profile` under the uniform opening (`ZKU1`).
-    pub fn new_with_profile(
-        layout: Layout,
-        shapes: &[Vec<Vec<usize>>],
-        opening: &ZkUniformOpening,
-        statement: &[u8],
-        profile: BinZkProfile,
-        t: &mut BinTranscript,
-    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::new_uniform(layout, shapes, opening, statement, profile, t)
-    }
-
     /// Create a verifier enforcing `profile` under the single-opening coset `BinPcs` uniform-rows
-    /// backend (`ZKU1`).
+    /// backend (`ZKU1`), the plan chosen by `choice` (the prover's), independently of the opening.
     pub fn new_uniform(
-        layout: Layout,
-        shapes: &[Vec<Vec<usize>>],
-        opening: &ZkUniformOpening,
-        statement: &[u8],
-        profile: BinZkProfile,
-        t: &mut BinTranscript,
-    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::new_uniform_with_plan(layout, shapes, opening, statement, profile, &PlanChoice::DEFAULT, t)
-    }
-
-    /// As `new_uniform`, with the plan chosen by `choice`, independently of the opening.
-    pub fn new_uniform_with_plan(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
         opening: &ZkUniformOpening,
@@ -984,17 +910,19 @@ impl ZkSlabVerifier {
         })
     }
 
-    /// Create a verifier enforcing `profile` against a [`ZkSlabOpening`].
+    /// Create a verifier enforcing `profile` against a [`ZkSlabOpening`], the plan chosen by
+    /// `choice`.
     pub fn new_for_opening(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
         opening: &ZkSlabOpening,
         statement: &[u8],
         profile: BinZkProfile,
+        choice: &PlanChoice,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
         let ZkSlabOpening::Uniform(o) = opening;
-        Self::new_uniform(layout, shapes, o, statement, profile, t)
+        Self::new_uniform(layout, shapes, o, statement, profile, choice, t)
     }
 
     /// Verify the next coprocessor's hiding run ([`ZkSlabProver::run_hidden`]): its verifier on
@@ -1175,6 +1103,7 @@ mod tests {
                 sh,
                 stmt,
                 BinZkProfile::Everyday80,
+                &PlanChoice::Table(Destination::Offchain),
                 &mut rng,
                 &mut tr,
             )
@@ -1261,7 +1190,7 @@ mod tests {
         for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
             let mut rng = XofRng::from_seed([0x21 ^ profile.id(); 32]);
             let mut tp = BinTranscript::new(b"uniform-rt");
-            let mut sp = ZkSlabProver::commit_uniform(layout.clone(), &data, &shapes, b"stmt", profile, &mut rng, &mut tp).unwrap();
+            let mut sp = ZkSlabProver::commit_uniform(layout.clone(), &data, &shapes, b"stmt", profile, &PlanChoice::Table(Destination::Offchain), &mut rng, &mut tp).unwrap();
             let wp = sp.run_hidden(&co, &mut rng, &mut tp).unwrap();
             let wrp = sp.run_hidden(&wiring, &mut rng, &mut tp).unwrap();
             let opening = sp.open_uniform(&mut tp).unwrap();
@@ -1279,7 +1208,7 @@ mod tests {
 
             // Honest verification succeeds.
             let mut tv = BinTranscript::new(b"uniform-rt");
-            let mut sv = ZkSlabVerifier::new_for_opening(layout.clone(), &shapes, &unified, b"stmt", profile, &mut tv).unwrap();
+            let mut sv = ZkSlabVerifier::new_for_opening(layout.clone(), &shapes, &unified, b"stmt", profile, &PlanChoice::Table(Destination::Offchain), &mut tv).unwrap();
             sv.run_hidden(&co, &wp, &mut tv).unwrap();
             sv.run_hidden(&wiring, &wrp, &mut tv).unwrap();
             sv.finish_slab(&unified, &mut tv).unwrap();
@@ -1287,7 +1216,7 @@ mod tests {
             // Profile mismatch refused before opening.
             let other_profile = if profile == BinZkProfile::Everyday80 { BinZkProfile::Standard128 } else { BinZkProfile::Everyday80 };
             assert_eq!(
-                ZkSlabVerifier::new_for_opening(layout.clone(), &shapes, &unified, b"stmt", other_profile, &mut BinTranscript::new(b"uniform-rt")).err(),
+                ZkSlabVerifier::new_for_opening(layout.clone(), &shapes, &unified, b"stmt", other_profile, &PlanChoice::Table(Destination::Offchain), &mut BinTranscript::new(b"uniform-rt")).err(),
                 Some(ZkSlabError::ProfileMismatch)
             );
 
@@ -1295,7 +1224,7 @@ mod tests {
             let mut bad_batch = opening.clone();
             bad_batch.batch.rounds[0][0] ^= BinExt::ONE;
             let mut tv = BinTranscript::new(b"uniform-rt");
-            let mut sv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &bad_batch, b"stmt", profile, &mut tv).unwrap();
+            let mut sv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &bad_batch, b"stmt", profile, &PlanChoice::Table(Destination::Offchain), &mut tv).unwrap();
             sv.run_hidden(&co, &wp, &mut tv).unwrap();
             sv.run_hidden(&wiring, &wrp, &mut tv).unwrap();
             assert!(sv.finish_uniform(&bad_batch, &mut tv).is_err());
@@ -1303,7 +1232,7 @@ mod tests {
             let mut bad_val = opening.clone();
             bad_val.batch.value ^= BinExt::ONE;
             let mut tv = BinTranscript::new(b"uniform-rt");
-            let mut sv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &bad_val, b"stmt", profile, &mut tv).unwrap();
+            let mut sv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &bad_val, b"stmt", profile, &PlanChoice::Table(Destination::Offchain), &mut tv).unwrap();
             sv.run_hidden(&co, &wp, &mut tv).unwrap();
             sv.run_hidden(&wiring, &wrp, &mut tv).unwrap();
             assert!(sv.finish_uniform(&bad_val, &mut tv).is_err());
@@ -1311,7 +1240,7 @@ mod tests {
             let mut bad_wp = wp.clone();
             bad_wp.tamper_for_test(|inner, _, _, _| inner.finals[0] ^= BinExt::ONE);
             let mut tv = BinTranscript::new(b"uniform-rt");
-            let mut sv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", profile, &mut tv).unwrap();
+            let mut sv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", profile, &PlanChoice::Table(Destination::Offchain), &mut tv).unwrap();
             sv.run_hidden(&co, &bad_wp, &mut tv).unwrap();
             sv.run_hidden(&wiring, &wrp, &mut tv).unwrap();
             assert!(sv.finish_uniform(&opening, &mut tv).is_err());
@@ -1319,7 +1248,7 @@ mod tests {
             let mut bad_wr = wrp.clone();
             bad_wr.tamper_for_test(|inner, _, _, _| inner.parts[0].sum ^= BinExt::ONE);
             let mut tv = BinTranscript::new(b"uniform-rt");
-            let mut sv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", profile, &mut tv).unwrap();
+            let mut sv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", profile, &PlanChoice::Table(Destination::Offchain), &mut tv).unwrap();
             sv.run_hidden(&co, &wp, &mut tv).unwrap();
             sv.run_hidden(&wiring, &bad_wr, &mut tv).unwrap();
             assert!(sv.finish_uniform(&opening, &mut tv).is_err());
@@ -1331,7 +1260,7 @@ mod tests {
         let run_false = |p_drop: Option<usize>, v_drop: Option<usize>, keep_false: bool| -> Result<(), String> {
             let mut rng = XofRng::from_seed([0x44; 32]);
             let mut tp = BinTranscript::new(b"uniform-false");
-            let mut sp = ZkSlabProver::commit_uniform(layout.clone(), &false_data, &shapes, b"stmt", BinZkProfile::Everyday80, &mut rng, &mut tp)
+            let mut sp = ZkSlabProver::commit_uniform(layout.clone(), &false_data, &shapes, b"stmt", BinZkProfile::Everyday80, &PlanChoice::Table(Destination::Offchain), &mut rng, &mut tp)
                 .map_err(|e| format!("commit: {e:?}"))?;
             crate::hidden::DROP_CHECK.set(p_drop);
             crate::hidden::KEEP_FALSE.set(keep_false);
@@ -1342,7 +1271,7 @@ mod tests {
             let wrp = sp.run_hidden(&wiring, &mut rng, &mut tp).map_err(|e| format!("prove_wiring: {e:?}"))?;
             let opening = sp.open_uniform(&mut tp).map_err(|e| format!("open: {e:?}"))?;
             let mut tv = BinTranscript::new(b"uniform-false");
-            let mut sv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", BinZkProfile::Everyday80, &mut tv)
+            let mut sv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", BinZkProfile::Everyday80, &PlanChoice::Table(Destination::Offchain), &mut tv)
                 .map_err(|e| format!("vnew: {e:?}"))?;
             crate::hidden::DROP_CHECK.set(v_drop);
             let r = sv.run_hidden(&co, &wp, &mut tv);
@@ -1362,7 +1291,7 @@ mod tests {
         let mut roots = Vec::new();
         let (wp, wrp, opening) = loop {
             let mut tp = BinTranscript::new(b"uniform-gp-restart");
-            let mut sp = ZkSlabProver::commit_uniform(layout.clone(), &data, &shapes, b"stmt", BinZkProfile::Everyday80, &mut rng, &mut tp).unwrap();
+            let mut sp = ZkSlabProver::commit_uniform(layout.clone(), &data, &shapes, b"stmt", BinZkProfile::Everyday80, &PlanChoice::Table(Destination::Offchain), &mut rng, &mut tp).unwrap();
             roots.push(sp.commitment_root());
             let wp = sp.run_hidden(&co, &mut rng, &mut tp).unwrap();
             let wrp = sp.run_hidden(&wiring, &mut rng, &mut tp).unwrap();
@@ -1375,7 +1304,7 @@ mod tests {
         assert_eq!(roots.len(), 2, "forced 1 GeneralPosition failure then clean restart");
         assert_ne!(roots[0], roots[1], "fresh uniform words give a new commitment root at header item #7");
         let mut tv = BinTranscript::new(b"uniform-gp-restart");
-        let mut sv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", BinZkProfile::Everyday80, &mut tv).unwrap();
+        let mut sv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", BinZkProfile::Everyday80, &PlanChoice::Table(Destination::Offchain), &mut tv).unwrap();
         sv.run_hidden(&co, &wp, &mut tv).unwrap();
         sv.run_hidden(&wiring, &wrp, &mut tv).unwrap();
         sv.finish_uniform(&opening, &mut tv).unwrap();
@@ -1387,7 +1316,7 @@ mod tests {
     /// view under shifted bank slots and shifted `UniformPlan` uniform words.
     #[test]
     fn two_witnesses_one_whole_uniform_proof_view() {
-        two_witnesses(UniformBackend::Coset, BinZkProfile::Everyday80, PlanChoice::DEFAULT);
+        two_witnesses(UniformBackend::Coset, BinZkProfile::Everyday80, PlanChoice::Table(Destination::Offchain));
     }
 
     #[cfg(feature = "row-lab")]
@@ -1407,7 +1336,7 @@ mod tests {
         let challenge = first(row, PlanChoice::Pinned(params.clone()), profile, 1).unwrap();
         assert_ne!(challenge, first(UniformBackend::Coset, PlanChoice::Pinned(params.clone()), profile, 1).unwrap());
         assert_ne!(challenge, first(row, PlanChoice::Pinned(params.clone()), profile, 2).unwrap());
-        assert!(first(row, PlanChoice::DEFAULT, profile, 1).is_err());
+        assert!(first(row, PlanChoice::Table(Destination::Chain), profile, 1).is_err());
         assert!(first(row, PlanChoice::Pinned(params.clone()), BinZkProfile::Everyday80, 1).is_err());
         let daily = pcs::BinPcsParams::new_with_schedule(20, 9, vec![6], 8, BinTarget::Classical128, 18).unwrap();
         assert_ne!(first(row, PlanChoice::Pinned(daily.clone()), BinZkProfile::Everyday80, 1).unwrap(), challenge);

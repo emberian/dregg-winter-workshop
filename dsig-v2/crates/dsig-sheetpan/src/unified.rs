@@ -2137,7 +2137,7 @@ mod tests {
             let mut rng = XofRng::from_seed([3; 32]);
             for _ in 0..16 {
                 let mut t = BinTranscript::new(b"uni-hidden");
-                let mut p = ZkSlabProver::commit_uniform(layout.clone(), words, &shapes, b"stmt", BinZkProfile::Everyday80, &mut rng, &mut t)
+                let mut p = ZkSlabProver::commit_uniform(layout.clone(), words, &shapes, b"stmt", BinZkProfile::Everyday80, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Chain), &mut rng, &mut t)
                     .map_err(|e| format!("commit: {e:?}"))?;
                 let proof = p.run_hidden(prover, &mut rng, &mut t).map_err(|e| format!("prove: {e:?}"))?;
                 assert_eq!(proof.products().len(), prover.hidden_shape(layout).products);
@@ -2147,7 +2147,7 @@ mod tests {
                     Err(e) => return Err(format!("open: {e:?}")),
                 };
                 let mut t = BinTranscript::new(b"uni-hidden");
-                let mut v = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", BinZkProfile::Everyday80, &mut t)
+                let mut v = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", BinZkProfile::Everyday80, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Chain), &mut t)
                     .map_err(|e| format!("receiver: {e:?}"))?;
                 v.run_hidden(receiver, &proof, &mut t).map_err(|e| format!("run: {e:?}"))?;
                 return v.finish_uniform(&opening, &mut t).map_err(|e| format!("finish: {e:?}"));

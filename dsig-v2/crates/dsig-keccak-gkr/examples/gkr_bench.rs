@@ -84,11 +84,11 @@ fn committed(target: BinTarget, logs: &[usize], reps: usize) {
         let (mut prove_s, mut verify_s, mut bytes) = (f64::MAX, f64::MAX, 0);
         for _ in 0..reps {
             let t = Instant::now();
-            let (_, proof) = prove_committed(Variant::Keccak24, &inputs, target, &mut BinTranscript::new(b"gkr-bench")).expect("prove");
+            let (_, proof) = prove_committed(Variant::Keccak24, &inputs, target, dsig_binfield::Destination::Offchain, &mut BinTranscript::new(b"gkr-bench")).expect("prove");
             prove_s = prove_s.min(t.elapsed().as_secs_f64());
             bytes = proof.to_bytes().len();
             let t = Instant::now();
-            verify_committed_with_target(Variant::Keccak24, count, target, &proof.commitment, &proof, &mut BinTranscript::new(b"gkr-bench"))
+            verify_committed_with_target(Variant::Keccak24, count, target, dsig_binfield::Destination::Offchain, &proof.commitment, &proof, &mut BinTranscript::new(b"gkr-bench"))
                 .expect("verifies");
             verify_s = verify_s.min(t.elapsed().as_secs_f64());
         }

@@ -142,6 +142,7 @@ pub(super) fn prove_sealed(
             &shapes,
             &statement,
             SEALED_PROFILE,
+            &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Chain),
             &mut rng,
             &mut t,
         )
@@ -196,6 +197,7 @@ pub(super) fn verify_sealed(key: &Key, values: &[u64], packet: &[u8]) -> Result<
         &opening,
         &key.statement(values),
         SEALED_PROFILE,
+        &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Chain),
         &mut t,
     )
     .map_err(reason)?;

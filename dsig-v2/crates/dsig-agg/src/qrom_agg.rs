@@ -992,6 +992,7 @@ impl QromBatchSigAggregator {
             Variant::TurboShake12,
             &inputs,
             BinTarget::Qrom128,
+            dsig_binfield::Destination::Offchain,
             &mut t,
             |t, words, _| {
                 let (w, claim) = wiring::prove_turboshake(&calls, words, instances, 0x1F, t)?;
@@ -1013,6 +1014,7 @@ impl QromBatchSigAggregator {
             Variant::TurboShake12,
             instances,
             BinTarget::Qrom128,
+            dsig_binfield::Destination::Offchain,
             &proof.commit_proof.commitment,
             &proof.commit_proof,
             &mut t,
@@ -1441,6 +1443,7 @@ pub fn prove_anonymous_quorum_zku1(
         &words,
         &stmt.to_bytes(),
         BinZkProfile::Standard128,
+        dsig_binfield::Destination::Offchain,
         rng,
     )?;
     Ok(AnonymousQuorumProof { proof })
@@ -1458,6 +1461,7 @@ pub fn verify_anonymous_quorum_zku1(
         &pub_io,
         &stmt.to_bytes(),
         BinZkProfile::Standard128,
+        dsig_binfield::Destination::Offchain,
         &proof.proof,
     )?;
     Ok(())

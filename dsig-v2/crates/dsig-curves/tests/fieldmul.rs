@@ -67,13 +67,13 @@ fn fieldmul_proof_binds_the_product() {
     let io = pub_io(&c, &w);
     let mut rng = XofRng::from_seed([3; 32]);
     let proof =
-        prove_slab_circuit(&c, &io, &w, b"curves", BinZkProfile::Everyday80, &mut rng)
+        prove_slab_circuit(&c, &io, &w, b"curves", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &mut rng)
             .unwrap();
-    verify_slab_circuit(&c, &io, b"curves", BinZkProfile::Everyday80, &proof).unwrap();
+    verify_slab_circuit(&c, &io, b"curves", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof).unwrap();
     let mut other = io.clone();
     other[8] ^= 1;
     assert!(
-        verify_slab_circuit(&c, &other, b"curves", BinZkProfile::Everyday80, &proof)
+        verify_slab_circuit(&c, &other, b"curves", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof)
             .is_err()
     );
     // A changed word of the quotient `q` (word 12) makes the first sum row false.

@@ -158,12 +158,12 @@ pub fn prove_and_verify_zk_uniform(
     let committed_pcs_bits = 1usize << committed_vars;
 
     let t0 = Instant::now();
-    let proof = prog.prove(exec, &SemProveOptions::new(SemHidingPolicy::new(profile), seed))?;
+    let proof = prog.prove(exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), seed))?;
     let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let proof_bytes = proof.to_bytes().len();
 
     let t1 = Instant::now();
-    prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile))?;
+    prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain))?;
     let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let mut zero_activation_regions = 0usize;
