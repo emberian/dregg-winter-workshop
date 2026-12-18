@@ -473,7 +473,174 @@ def calls (lr lρ : Nat) : Term F Nat → Calls
 
 end Split
 
+/-! ## A wiring block as items, and today's statement as a term
+
+`WiringSpec` places each list of a key's wiring as a block of the constraint index: run `j`'s bit
+`b` at `base + (b + 2^bv·j)`, weighted against its position and, for a copy, its destination.
+`runItems` is that block as items, and `placed_items` proves its flat sum is the block's share of
+`Wiring.weightAt` (`hiScale · contrib`), for every placed block of every key the receiver accepts.
+`runsTerm` writes any list of runs as a term, one record at a time: the record's index and its
+position's unit above, the run's bits below (`sideTerm`); `runsTerm_eval` is `eval` of it at a
+placed block. Its `eval` takes the receiver's present form, per record, with the bit factor of a
+run evaluated from its offset and length (the run table `A(off, len - 1)` of the compiled receiver
+is that factor tabulated). -/
+
+section Wiring
+
+open Dsig.Verifier.WiringSpec (Wiring Run Placed runSum runVal sumIdx sumIdx_append sumIdx_congr
+  contrib_runs place_facts vars_le_mu eqVec_block)
+
+variable {F : Type} [LawfulCommRing F]
+
+/-- One side of a run of `w` bits from position `p`, the run record `j` of a block at `base` with
+`bv` bit variables: bit `b` at index `base + (b + 2^bv·j)`. -/
+def sideItems (bv base j p w : Nat) : List (Item F) :=
+  (List.range w).map fun b => ⟨one, base + (b + 2 ^ bv * j), p + b⟩
+
+/-- The runs of a block from record `j` as items: each run's position side, then its destination
+side for a copy (`WiringSpec.Wiring.constraints`, `cval`). -/
+def runItems (bv base : Nat) : Nat → List Run → List (Item F)
+  | _, [] => []
+  | j, u :: us => sideItems bv base j u.pos u.width ++
+      ((match u.dst with
+        | some d => sideItems bv base j d u.width
+        | none => []) ++ runItems bv base (j + 1) us)
+
+theorem runItems_append (bv base : Nat) : ∀ (j : Nat) (l₁ l₂ : List Run),
+    runItems (F := F) bv base j (l₁ ++ l₂) =
+      runItems bv base j l₁ ++ runItems bv base (j + l₁.length) l₂
+  | j, [], l₂ => rfl
+  | j, u :: l₁, l₂ => by
+    simp only [List.cons_append, runItems, List.append_assoc, runItems_append bv base (j + 1) l₁ l₂,
+      List.length_cons]
+    rw [show j + 1 + l₁.length = j + (l₁.length + 1) by omega]
+
+theorem flatSum_sideItems (r ρ : List F) (bv kv base j p w : Nat) (hr : bv + kv ≤ r.length)
+    (hal : 2 ^ (bv + kv) ∣ base) (hj : j < 2 ^ kv) (hw : w ≤ 2 ^ bv) :
+    flatSum r ρ (sideItems bv base j p w) =
+      mul (eqVec (r.drop (bv + kv)) (base / 2 ^ (bv + kv)))
+        (mul (eqVec ((r.drop bv).take kv) j) (runSum (r.take bv) ρ p w)) := by
+  unfold flatSum sideItems runSum
+  rw [List.map_map, sumList_range, ← sumTo_mul_left, ← sumTo_mul_left]
+  apply sumTo_congr
+  intro b hb
+  simp only [Function.comp, Item.weight, one_mul]
+  rw [eqVec_block r bv kv base j b hr hal hj (by omega)]
+  field_alg
+
+theorem sumIdx_cons {α : Type} (u : α) (us : List α) (f : Nat → α → F) :
+    sumIdx (u :: us) f = add (f 0 u) (sumIdx us fun k a => f (k + 1) a) := by
+  rw [show u :: us = [u] ++ us from rfl, sumIdx_append]
+  congr 1
+  · show add zero (f 0 u) = f 0 u
+    rw [zero_add]
+  · exact sumIdx_congr _ _ _ fun k a _ => by rw [List.length_singleton, Nat.add_comm]
+
+/-- The flat sum of a block's runs from record `j`: `hiScale` times the sum over the runs of
+`eq(r_k, j + k) · runVal`. -/
+theorem flatSum_runItems (r ρ : List F) (bv kv base : Nat) (hr : bv + kv ≤ r.length)
+    (hal : 2 ^ (bv + kv) ∣ base) : ∀ (j : Nat) (us : List Run), j + us.length ≤ 2 ^ kv →
+    (∀ u ∈ us, u.width ≤ 2 ^ bv) →
+    flatSum r ρ (runItems bv base j us) = mul (eqVec (r.drop (bv + kv)) (base / 2 ^ (bv + kv)))
+      (sumIdx us fun k u => mul (eqVec ((r.drop bv).take kv) (j + k)) (runVal (r.take bv) ρ u))
+  | j, [], _, _ => (mul_zero _).symm
+  | j, u :: us, hj, hw => by
+    simp only [List.length_cons] at hj
+    have ih := flatSum_runItems r ρ bv kv base hr hal (j + 1) us (by omega)
+      (fun v hv => hw v (List.mem_cons_of_mem _ hv))
+    have hu := hw u List.mem_cons_self
+    have ih' : flatSum r ρ (runItems bv base (j + 1) us) =
+        mul (eqVec (r.drop (bv + kv)) (base / 2 ^ (bv + kv)))
+          (sumIdx us fun k u => mul (eqVec ((r.drop bv).take kv) (j + (k + 1))) (runVal (r.take bv) ρ u)) := by
+      rw [ih]
+      congr 1
+      exact sumIdx_congr _ _ _ fun k a _ => by rw [show j + 1 + k = j + (k + 1) by omega]
+    simp only [runItems, flatSum_append]
+    rw [ih', flatSum_sideItems r ρ bv kv base j u.pos u.width hr hal (by omega) hu, sumIdx_cons]
+    obtain ⟨pos, dst, width, value⟩ := u
+    cases dst with
+    | none =>
+      simp only [runVal, Nat.add_zero, flatSum_nil]
+      rw [zero_add, left_distrib]
+    | some d =>
+      simp only [runVal, Nat.add_zero]
+      rw [flatSum_sideItems r ρ bv kv base j d width hr hal (by omega) hu]
+      field_alg
+
+/-- **A placed block's items sum to its share of the wiring weight.** For every key the receiver
+accepts (`hok`: `validate_bounds` and the placement), every block it places and every draw `r` of
+`μ` challenges (`hr`), the flat sum of the block's runs at `(r, ρ)` is `hiScale · contrib`, the
+block's term of `Wiring.weightAt`. -/
+theorem placed_items (W : Wiring) (hok : W.ok) (r ρ : List F) (hr : r.length = W.place.2)
+    (P : Placed) (hP : P ∈ W.place.1) :
+    flatSum r ρ (runItems P.bVars P.base 0 (W.runs P.kind)) =
+      mul (P.hiScale r) (W.contrib P.kind (P.rk r) (P.rb r) ρ) := by
+  obtain ⟨_, hal, hlen, hw, hbit⟩ := place_facts W hok P hP
+  have hv := vars_le_mu W hok P hP
+  have hvars : P.vars = P.bVars + P.kVars := rfl
+  rw [flatSum_runItems r ρ P.bVars P.kVars P.base (by omega) (hvars ▸ hal) 0 _ (by omega) hw,
+    contrib_runs W P.kind _ _ ρ (fun h => by rw [Placed.rb, hbit h, List.take_zero])]
+  simp only [Placed.hiScale, Placed.rk, Placed.rb, hvars]
+  congr 1
+  exact sumIdx_congr _ _ _ fun k u _ => by rw [Nat.zero_add]
+
+/-- One side of record `j` as a term, for a block at `cb · 2^bv`: the record's index and the unit
+`p / 2^g` of its position above, the run's `w` bits from `p % 2^g` below. -/
+def sideTerm (bv cb g j p w : Nat) : Term F Nat :=
+  .grid bv g (.prog (cb + j) 0 (p / 2 ^ g) 0 1) (.prog 0 1 (p % 2 ^ g) 1 w)
+
+/-- A block's runs from record `j` as a term, record by record. -/
+def runsTerm (bv cb g : Nat) : Nat → List Run → Term F Nat
+  | _, [] => Term.nil
+  | j, u :: us => .union (sideTerm bv cb g j u.pos u.width)
+      (.union (match u.dst with
+        | some d => sideTerm bv cb g j d u.width
+        | none => Term.nil) (runsTerm bv cb g (j + 1) us))
+
+theorem flatSum_sideTerm (r ρ : List F) (bv cb g j p w : Nat) :
+    flatSum r ρ (unroll (sideTerm bv cb g j p w)) = flatSum r ρ (sideItems bv (cb * 2 ^ bv) j p w) := by
+  unfold sideTerm sideItems flatSum
+  simp only [unroll, List.range_one, List.map_cons, List.map_nil, List.flatMap_cons,
+    List.flatMap_nil, List.append_nil, List.map_map]
+  rw [sumList_range, sumList_range]
+  apply sumTo_congr
+  intro b _
+  simp only [Function.comp, Item.weight, one_mul, Nat.mul_zero, Nat.add_zero, Nat.zero_add,
+    Nat.mul_one]
+  have e1 : (cb + j) * 2 ^ bv + b = cb * 2 ^ bv + (b + 2 ^ bv * j) := by
+    rw [Nat.add_mul, Nat.mul_comm j]; omega
+  have e2 : p / 2 ^ g * 2 ^ g + (p % 2 ^ g + b) = p + b := by
+    have := Nat.div_add_mod p (2 ^ g); rw [Nat.mul_comm] at this; omega
+  rw [e1, e2]
+
+theorem flatSum_runsTerm (r ρ : List F) (bv cb g : Nat) : ∀ (j : Nat) (us : List Run),
+    flatSum r ρ (unroll (runsTerm bv cb g j us)) = flatSum r ρ (runItems bv (cb * 2 ^ bv) j us)
+  | j, [] => rfl
+  | j, u :: us => by
+    simp only [runsTerm, runItems, unroll, flatSum_append, flatSum_sideTerm,
+      flatSum_runsTerm r ρ bv cb g (j + 1) us]
+    congr 2
+    cases u.dst with
+    | none => rfl
+    | some d => exact flatSum_sideTerm r ρ bv cb g j d u.width
+
+/-- **Today's statement of a placed block as a term.** For every key the receiver accepts, every
+placed block, every draw `r` of `μ` challenges and every unit `2^g`, `eval` of the block's runs
+written record by record is the block's term of `Wiring.weightAt`. Who discharges the hypotheses:
+`h2` the field; `hok` and `hr` as in `placed_items`. -/
+theorem runsTerm_eval (h2 : Char2 F) (W : Wiring) (hok : W.ok) (r ρ : List F)
+    (hr : r.length = W.place.2) (P : Placed) (hP : P ∈ W.place.1) (g : Nat) :
+    eval r ρ (runsTerm P.bVars (P.base / 2 ^ P.bVars) g 0 (W.runs P.kind)) =
+      mul (P.hiScale r) (W.contrib P.kind (P.rk r) (P.rb r) ρ) := by
+  have hal := (place_facts W hok P hP).2.1
+  have hb : 2 ^ P.bVars ∣ P.base :=
+    Nat.dvd_trans (Nat.pow_dvd_pow 2 (Nat.le_add_right P.bVars P.kVars)) hal
+  rw [eval_eq h2, flatSum_runsTerm, Nat.div_mul_cancel hb, placed_items W hok r ρ hr P hP]
+
+end Wiring
+
 end Dsig.Verifier.StructSum
 
 #assert_std_axioms Dsig.Verifier.StructSum.eval_eq Dsig.Verifier.StructSum.bound_spec
-  Dsig.Verifier.StructSum.eval_grid_sum
+  Dsig.Verifier.StructSum.eval_grid_sum Dsig.Verifier.StructSum.placed_items
+  Dsig.Verifier.StructSum.runsTerm_eval
