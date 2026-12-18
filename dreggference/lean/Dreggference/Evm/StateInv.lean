@@ -27,18 +27,18 @@ namespace Dreggference.Evm.StateInv
 open Jaune
 
 /-- EIP-161: no account present in the state map is empty. -/
-def NoEmpty (st : State) : Prop := ∀ a (acc : Account), st[a]? = some acc → ¬ acc.isEmpty
+abbrev NoEmpty (st : State) : Prop := ∀ (a : Address) (acc : Account), st[a]? = some acc → ¬ acc.isEmpty
 
 /-- An account with a nonce or code: the accounts a frame can run code at and write storage of. -/
 def Live (st : State) (a : Address) : Prop := (st.get a).nonce ≠ 0 ∨ (st.get a).code.size ≠ 0
 
 /-- No account outside `X` with nonce 0 and no code holds storage (EIP-7610 names the mainnet
 accounts in `X`). -/
-def StorInv (X : Address → Prop) (st : State) : Prop :=
+abbrev StorInv (X : Address → Prop) (st : State) : Prop :=
   ∀ a, ¬ X a → (st.get a).nonce = 0 → (st.get a).code.size = 0 → (st.get a).storage = .empty
 
 /-- No account loses a nonzero nonce or nonempty code from `st` to `st'`. -/
-def Mono (st st' : State) : Prop :=
+abbrev Mono (st st' : State) : Prop :=
   ∀ a, ((st.get a).nonce ≠ 0 → (st'.get a).nonce ≠ 0) ∧
     ((st.get a).code.size ≠ 0 → (st'.get a).code.size ≠ 0)
 
@@ -74,7 +74,7 @@ theorem Live.present {w : State} {a : Address} (h : Live w a) : ∃ acc, w[a]? =
   cases hw : w[a]? with
   | none =>
     rw [Live, get_of_none hw] at h
-    exact absurd h (by simp [Account.nil])
+    exact h.elim (fun h => absurd rfl h) (fun h => absurd rfl h)
   | some acc => exact ⟨acc, rfl⟩
 
 /-- Under `NoEmpty`, a present account is not empty. -/
@@ -128,20 +128,23 @@ theorem inv_point {X : Address → Prop} {w0 w w' : State} (a : Address) (h : In
 
 theorem getElem?_writeAccount_ne (w : State) (rule : EmptyRule) {a b : Address} (h : b ≠ a)
     (f : Account → Account) : (w.writeAccount rule a f)[b]? = w[b]? := by
-  unfold State.writeAccount
-  split <;> simp [Std.TreeMap.getElem?_erase, Std.TreeMap.getElem?_insert, Std.compare_eq_iff_eq,
-    Ne.symm h]
+  cases rule <;> simp only [State.writeAccount] <;> split <;>
+    simp [Std.TreeMap.getElem?_erase, Std.TreeMap.getElem?_insert, Std.compare_eq_iff_eq, Ne.symm h]
 
-theorem getElem?_writeAccount_self (w : State) (rule : EmptyRule) (a : Address)
-    (f : Account → Account) : (w.writeAccount rule a f)[a]? =
-      if (match rule with
-          | .erase => decide (f (w.get a)).isEmpty
-          | .keep => false
-          | .eraseNil => decide (f (w.get a) = .nil)
-          | .keepIfPresent => !(w[a]?).isSome && decide (f (w.get a) = .nil)) = true
-      then none else some (f (w.get a)) := by
-  unfold State.writeAccount
-  split <;> simp [Std.TreeMap.getElem?_erase, Std.TreeMap.getElem?_insert, Std.compare_eq_iff_eq]
+theorem getElem?_writeErase_self (w : State) (a : Address) (f : Account → Account) :
+    (w.writeAccount .erase a f)[a]? = if (f (w.get a)).isEmpty then none else some (f (w.get a)) := by
+  by_cases he : (f (w.get a)).isEmpty <;>
+    simp [State.writeAccount, he, Std.TreeMap.getElem?_erase, Std.TreeMap.getElem?_insert]
+
+theorem getElem?_writeKeep_present (w : State) {a : Address} {acc : Account} (ha : w[a]? = some acc)
+    (f : Account → Account) : (w.writeAccount .keepIfPresent a f)[a]? = some (f (w.get a)) := by
+  simp [State.writeAccount, ha, Std.TreeMap.getElem?_insert]
+
+theorem getElem?_writeKeep_absent (w : State) {a : Address} (ha : w[a]? = none)
+    (f : Account → Account) : (w.writeAccount .keepIfPresent a f)[a]? =
+      if f (w.get a) = .nil then none else some (f (w.get a)) := by
+  by_cases he : f (w.get a) = .nil <;>
+    simp [State.writeAccount, ha, he, Std.TreeMap.getElem?_erase, Std.TreeMap.getElem?_insert]
 
 theorem nil_isEmpty : Account.nil.isEmpty := by decide
 
@@ -154,23 +157,20 @@ theorem inv_writeErase {X : Address → Prop} {w0 w : State} (a : Address) (f : 
     (hst : ¬ X a → (f (w.get a)).nonce = 0 → (f (w.get a)).code.size = 0 →
       (f (w.get a)).storage = .empty) :
     Inv X w0 (w.writeAccount .erase a f) := by
-  have hs := getElem?_writeAccount_self w .erase a f
-  dsimp only at hs
-  apply inv_point a h (fun b hb => getElem?_writeAccount_ne w _ hb f)
-  · intro acc hacc
-    rw [hs] at hacc
-    split at hacc
-    · cases hacc
-    · cases hacc; simpa using (by assumption)
-  · rw [get_congr (w := State.writeAccount w .erase a f) rfl]
-    by_cases he : (f (w.get a)).isEmpty
-    · rw [get_of_none (by rw [hs]; simp [he])]; intros; rfl
-    · rw [get_of_some (by rw [hs]; simp [he])]; exact hst
-  · by_cases he : (f (w.get a)).isEmpty
-    · rw [get_of_none (by rw [hs]; simp [he])]
+  have hs := getElem?_writeErase_self w a f
+  by_cases he : (f (w.get a)).isEmpty
+  · rw [if_pos he] at hs
+    apply inv_point a h (fun b hb => getElem?_writeAccount_ne w _ hb f)
+    · intro acc hacc; rw [hs] at hacc; cases hacc
+    · rw [get_of_none hs]; intros; rfl
+    · rw [get_of_none hs]
       obtain ⟨hc, hn, _⟩ := he
       exact ⟨fun h1 => absurd hn (hmono.1 h1), fun h1 => absurd hc (hmono.2 h1)⟩
-    · rw [get_of_some (by rw [hs]; simp [he])]; exact hmono
+  · rw [if_neg he] at hs
+    apply inv_point a h (fun b hb => getElem?_writeAccount_ne w _ hb f)
+    · intro acc hacc; rw [hs] at hacc; cases hacc; exact he
+    · rw [get_of_some hs]; exact hst
+    · rw [get_of_some hs]; exact hmono
 
 theorem inv_setBalance {X : Address → Prop} {w0 w : State} (h : Inv X w0 w) (a : Address)
     (v : U256) : Inv X w0 (w.setBalance a v) :=
@@ -186,85 +186,62 @@ theorem inv_subtractBalance {X : Address → Prop} {w0 w w' : State} (h : Inv X 
   · cases hw
   · cases hw; exact inv_setBalance h a _
 
+theorem UInt64.add_one_ne_zero {n : UInt64} (h : n ≠ UInt64.max) : n + 1 ≠ 0 := by
+  intro h0
+  apply h
+  have : n = 0 - 1 := by rw [← h0]; simp
+  rw [this]; decide
+
 /-- A nonce increment below the largest nonce. -/
 theorem inv_incrementNonce {X : Address → Prop} {w0 w : State} (h : Inv X w0 w) (a : Address)
-    (hmax : (w.get a).nonce ≠ UInt64.max) : Inv X w0 (w.incrementNonce a) := by
-  have hn : (w.get a).nonce + 1 ≠ 0 := by
-    intro h0
-    apply hmax
-    have := congrArg (· - 1) h0
-    simpa using this
-  exact inv_writeErase a _ h ⟨fun _ => hn, id⟩ (fun _ h0 => absurd h0 hn)
+    (hmax : (w.get a).nonce ≠ UInt64.max) : Inv X w0 (w.incrementNonce a) :=
+  inv_writeErase a _ h ⟨fun _ => UInt64.add_one_ne_zero hmax, id⟩
+    (fun _ h0 => absurd h0 (UInt64.add_one_ne_zero hmax))
 
 /-- A storage write to a live account. -/
 theorem inv_setStorageValue {X : Address → Prop} {w0 w : State} (h : Inv X w0 w) {a : Address}
     (hl : Live w a) (k v : U256) : Inv X w0 (w.setStorageValue a k v) := by
   obtain ⟨acc, ha⟩ := hl.present
-  have hs := getElem?_writeAccount_self w .keepIfPresent a
-    (fun ac => {ac with storage := ac.storage.set k v})
-  simp only [ha, Option.isSome_some, Bool.not_true, Bool.false_and, Bool.false_eq_true,
-    ↓reduceIte] at hs
-  have hget : (w.setStorageValue a k v).get a =
-      {w.get a with storage := (w.get a).storage.set k v} := get_of_some hs
+  have hs := getElem?_writeKeep_present w ha (fun ac => {ac with storage := ac.storage.set k v})
   apply inv_point a h (fun b hb => getElem?_writeAccount_ne w _ hb _)
   · intro acc' hacc
-    rw [State.setStorageValue, hs] at hacc
+    rw [hs] at hacc
     cases hacc
     exact h.1.get ha
   · intro _ hn hc
-    rw [hget] at hn hc
-    exact absurd hl (by simp [Live, hn, hc])
-  · rw [hget]; exact ⟨id, id⟩
+    rw [get_of_some hs] at hn hc
+    exact absurd hl (by simp only [Live]; exact fun h' => h'.elim (· hn) (· hc))
+  · rw [get_of_some hs]; exact ⟨id, id⟩
 
 /-- Clearing an account's storage. -/
 theorem inv_setStorage_empty {X : Address → Prop} {w0 w : State} (h : Inv X w0 w) (a : Address) :
     Inv X w0 (w.setStorage a .empty) := by
-  have hs := getElem?_writeAccount_self w .keepIfPresent a (fun ac => {ac with storage := .empty})
-  apply inv_point a h (fun b hb => getElem?_writeAccount_ne w _ hb _)
-  · intro acc hacc
-    rw [State.setStorage, hs] at hacc
-    split at hacc
-    · cases hacc
-    · cases hacc
-      rename_i hk
-      cases hw : w[a]? with
-      | none =>
-        rw [get_of_none hw]
-        simp [hw] at hk
-        exact absurd rfl hk
-      | some acc => exact h.1.get hw
-  · intro _ _ _
-    cases hw : (w.setStorage a .empty)[a]? with
-    | none => rw [get_of_none hw]; rfl
-    | some acc =>
-      rw [get_of_some hw]
-      rw [State.setStorage, hs] at hw
-      split at hw
-      · cases hw
-      · cases hw; rfl
-  · cases hw : (w.setStorage a .empty)[a]? with
-    | none =>
-      rw [get_of_none hw]
-      rw [State.setStorage, hs] at hw
-      split at hw
-      · rename_i hk
-        simp only [Bool.and_eq_true, Bool.not_eq_eq_eq_not, Bool.not_true,
-          Option.isSome_eq_false_iff, Option.isNone_iff_eq_none, decide_eq_true_eq] at hk
-        rw [get_of_none hk.1]; exact ⟨id, id⟩
-      · cases hw
-    | some acc =>
-      rw [get_of_some hw]
-      rw [State.setStorage, hs] at hw
-      split at hw
-      · cases hw
-      · cases hw; exact ⟨id, id⟩
+  cases ha : w[a]? with
+  | some acc =>
+    have hs := getElem?_writeKeep_present w ha (fun ac => {ac with storage := .empty})
+    apply inv_point a h (fun b hb => getElem?_writeAccount_ne w _ hb _)
+    · intro acc' hacc
+      rw [hs] at hacc
+      cases hacc
+      exact h.1.get ha
+    · intros; rw [get_of_some hs]
+    · rw [get_of_some hs]; exact ⟨id, id⟩
+  | none =>
+    have hs := getElem?_writeKeep_absent w ha (fun ac => {ac with storage := .empty})
+    have hnil : ({w.get a with storage := .empty} : Account) = .nil := by rw [get_of_none ha]; rfl
+    simp only [hnil, ↓reduceIte] at hs
+    apply inv_point a h (fun b hb => getElem?_writeAccount_ne w _ hb _)
+    · intro acc' hacc; rw [hs] at hacc; cases hacc
+    · intros; rw [get_of_none hs]; rfl
+    · rw [get_of_none hs, get_of_none ha]; exact ⟨id, id⟩
 
-theorem inv_destroyAccount_ne {X : Address → Prop} {st : State} (h1 : NoEmpty st)
+/-- Deleting an account keeps both invariants. -/
+theorem inv_destroyAccount {X : Address → Prop} {st : State} (h1 : NoEmpty st)
     (h2 : StorInv X st) (a : Address) :
     NoEmpty (destroyAccount st a) ∧ StorInv X (destroyAccount st a) := by
   have hother : ∀ b, b ≠ a → (destroyAccount st a)[b]? = st[b]? := by
-    intro b hb; simp [destroyAccount, State.getElem?_erase, Ne.symm hb]
-  have hself : (destroyAccount st a)[a]? = none := by simp [destroyAccount, State.getElem?_erase]
+    intro b hb; simp [destroyAccount, Std.TreeMap.getElem?_erase, Std.compare_eq_iff_eq, Ne.symm hb]
+  have hself : (destroyAccount st a)[a]? = none := by simp [destroyAccount]
   refine ⟨?_, ?_⟩
   · intro b acc hb
     by_cases hba : b = a
