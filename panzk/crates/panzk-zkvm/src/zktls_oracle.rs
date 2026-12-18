@@ -575,7 +575,8 @@ impl<'a> AttestedRequest<'a> {
 /// seats signed it), its certificate chain validates for the server at the statement's time to one
 /// of [`Self::trust_anchors`], the session's key exchange is one of [`Self::allowed_groups`], its time is in
 /// the window, the server is [`Self::sni_hostname`], the one attested request has the pinned
-/// method and target (and shows the pinned body range, or is the pinned JSON body template), and
+/// method and target (and shows the pinned body range, or is the pinned JSON body template, or,
+/// when the caveat pins neither, has no body), and
 /// the response is one framed `HTTP/1.1 200 OK` whose JSON body holds exactly
 /// [`Self::expected_value`] at [`Self::json_path`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -705,6 +706,8 @@ impl PqTlsnOracleCaveat {
         if let Some(t) = &self.request_template {
             let opened = v.request.as_ref().and_then(|o| o.plaintext.get(request.body_offset..));
             t.check(&request, opened)?;
+        } else if self.request_body_reveal.is_none() && !request.body().is_empty() {
+            return refuse("the request has a body and the caveat pins none of it");
         }
         Ok(())
     }
@@ -1302,9 +1305,6 @@ pub(crate) mod tests {
 
     pub(crate) mod pqtlsn {
         use super::*;
-        use crate::agent_continuation::{
-            PqTlsnHttpsToolSpec, ToolCallSpec, ToolEvidence, ToolKernels, verify_tool_evidence,
-        };
         use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::receipt::Receipt;
         use panzk_zktls::pqtlsn_receipt::{seat_key_digest, seat_key_pair, verify_receipt};
 
@@ -1345,7 +1345,8 @@ pub(crate) mod tests {
         const QUOTE_BODY_LEAD: &[u8] = b"{\"mint\":\"SOL\",";
         const QUOTE_BODY: &[u8] = b"{\"mint\":\"SOL\",\"side\":\"bid\"}";
 
-        fn pins(hex: &str) -> Vec<[u8; 32]> {
+        /// Seat pins from a fixture's `pins.hex`, one per line.
+        pub(crate) fn pins(hex: &str) -> Vec<[u8; 32]> {
             hex.lines()
                 .filter(|l| !l.trim().is_empty())
                 .map(|l| {
@@ -1562,31 +1563,9 @@ pub(crate) mod tests {
             assert!(provenance(discharge(&with_template(&|t| t.body[3] = 0), &honest)));
             assert!(provenance(discharge(&caveat, &changed(&honest, |r| r.disclosed_cats = None))));
 
-            // The agent form's spec makes the same caveat for the result it claims.
-            let spec = PqTlsnHttpsToolSpec {
-                seat_pins: caveat.seat_pins.clone(),
-                allowed_groups: caveat.allowed_groups.clone(),
-                sni_hostname: SNI.to_vec(),
-                trust_anchors: caveat.trust_anchors.clone(),
-                min_timestamp: caveat.min_timestamp,
-                max_timestamp: caveat.max_timestamp,
-                request_commitment: request_commitment(QUOTE_TARGET),
-                request_template: caveat.request_template.clone(),
-                json_path: caveat.json_path.clone(),
-                require_peek_resistant: true,
-                max_result_len: 32,
-            };
-            let evidence = ToolEvidence::PqTlsnHttps { transcript: Box::new(honest.clone()), json_value: b"187420000".to_vec() };
-            let tool = ToolCallSpec::PqTlsnHttps(spec.clone());
-            let out = verify_tool_evidence(&tool, &evidence, &[0xCC; 50], &ToolKernels::new()).unwrap();
-            assert_eq!(out, evidence.output_digest());
-            let mut other = spec;
-            other.request_template.as_mut().unwrap().body[9] = b'X';
-            let other = ToolCallSpec::PqTlsnHttps(other);
-            assert_ne!(tool.digest(), other.digest());
-            assert!(verify_tool_evidence(&other, &evidence, &[0xCC; 50], &ToolKernels::new()).is_err());
-            let dearer = ToolEvidence::PqTlsnHttps { transcript: Box::new(honest), json_value: b"987420000".to_vec() };
-            assert!(verify_tool_evidence(&tool, &dearer, &[0xCC; 50], &ToolKernels::new()).is_err());
+            // A caveat that pins none of the body admits only a request without one.
+            let bare = PqTlsnOracleCaveat { request_template: None, ..caveat };
+            assert!(provenance(discharge(&bare, &honest)));
         }
     }
 }
