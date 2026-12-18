@@ -41,7 +41,7 @@ theorem mle_ite_split (P : Nat → Prop) [DecidablePred P] (f : Nat → R) (u : 
   congr 1
   funext i
   by_cases h : P i
-  · rw [ite_eq_right (not_not.2 h), ite_eq_left h, zero_add]
+  · rw [ite_eq_right (Classical.not_not.2 h), ite_eq_left h, zero_add]
   · rw [ite_eq_left h, ite_eq_right h, add_zero]
 
 theorem mle_horner (a b c : Nat → R) (g : R) (u : List R) :

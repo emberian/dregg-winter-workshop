@@ -493,7 +493,7 @@ theorem sweepSplit_none_iff (amount fee cap : Nat) :
     sweepSplit amount fee cap = none ↔ (cap < fee ∨ amount ≤ fee ∨ 2 ^ 128 ≤ amount) := by
   unfold sweepSplit
   split
-  · rename_i hc; simp only [reduceCtorEq, false_iff, not_or, not_lt]; omega
+  · rename_i hc; simp only [reduceCtorEq, false_iff, not_or, Nat.not_lt]; omega
   · rename_i hc; simp only [true_iff]; omega
 
 end Dreggference.Evm
