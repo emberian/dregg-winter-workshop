@@ -18,7 +18,8 @@ meaning the theorems are about, in terms of `Dsig.Spine.BinPcsVerify`:
   `align`, `absorbWord`, `absorbExt`, `challengeExt`, `drawWord`; `assertZero` clears `ok` unless
   the value is zero; the field operations are `E`'s (`mulG`, `mulY` and `ofLimb0` of the model,
   `sq a` the product `mul a a`, `foldPair` the model's `foldPair` (its words read as
-  `GF2_64.ofNat`), `xorBits` the sum of selected words `xorBitsM`,
+  `GF2_64.ofNat`), `xorBits` the sum of selected words `xorBitsM`, `pack`, `prod`, `sqRun`, `dot` the loops
+  `packM`, `prodM`, `sqRunM`, `dotM` over the token's lists,
   a word read as `GF2_64.ofNat`), `bit a k` is `extBit a k`, `gmul` and `ginv` are `GF2_64`'s
   product and inverse, and
   `cpt i j`, `cval i` are claim `i`'s coordinate `j` and value (zero past them); the digest
@@ -113,6 +114,44 @@ def xorBitsM (ws : List UInt64) (base j i n acc : UInt64) : UInt64 :=
 termination_by n.toNat
 decreasing_by exact BinPcsC.pred_lt _h
 
+/-- Bit `k` of the entries `b + u, …, b + u + n - 1` of `t0.s`, packed from the lowest: the model of
+`pack` (`packBits`, `BinPcsCSigma.packM_model`). -/
+def packM (t0 : Tok) (b k u n : UInt64) : UInt64 :=
+  if _h : 0 < n then
+    (if Dsig.Spine.extBit (t0.s.getD (b + u).toNat zero) k.toNat then 1 else 0) + 2 * packM t0 b k (u + 1) (n - 1)
+  else 0
+termination_by n.toNat
+decreasing_by exact BinPcsC.pred_lt _h
+
+/-- `p · Π_j (o_j + z_j)` over `j` from `j` (`n` factors) from the left, `o` at `ob`, `z` at `zb` of
+`t0.s`: the model of `prod`. -/
+def prodM (t0 : Tok) (ob zb j n : UInt64) (p : E) : E :=
+  if _h : 0 < n then
+    prodM t0 ob zb (j + 1) (n - 1) (mul p (add (t0.s.getD (ob + j).toNat zero) (t0.s.getD (zb + j).toNat zero)))
+  else p
+termination_by n.toNat
+decreasing_by exact BinPcsC.pred_lt _h
+
+/-- The squares of the entries `zb + j, …` (`n` of them) of `t0.s` pushed on `t`: the model of
+`sqRun`. -/
+def sqRunM (t0 : Tok) (zb j n : UInt64) (t : Tok) : Tok :=
+  if _h : 0 < n then
+    sqRunM t0 zb (j + 1) (n - 1)
+      { t with s := t.s ++ [mul (t0.s.getD (zb + j).toNat zero) (t0.s.getD (zb + j).toNat zero)] }
+  else t
+termination_by n.toNat
+decreasing_by exact BinPcsC.pred_lt _h
+
+/-- `acc + Σ_u e_u w_u` over `u` from `u` (`n` terms) from the left, the entries `e` at `bP` of
+`t0.s`, the words `w` at `wb` of `t0.ws`: the model of `dot`. -/
+def dotM (t0 : Tok) (bP wb u n : UInt64) (acc : E) : E :=
+  if _h : 0 < n then
+    dotM t0 bP wb (u + 1) (n - 1)
+      (add acc (Spine.BinPcsVerify.mulG (t0.s.getD (bP + u).toNat zero) (GF2_64.ofNat (t0.ws.getD (wb + u).toNat 0).toNat)))
+  else acc
+termination_by n.toNat
+decreasing_by exact BinPcsC.pred_lt _h
+
 /-- **The model instance.** -/
 instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E)) :
     Ops (V words pf claims) Tok where
@@ -144,6 +183,10 @@ instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List 
   foldPair lo hi x y a b := Spine.BinPcsVerify.foldPair (show E from lo) (show E from hi)
     (GF2_64.ofNat x.toNat) (GF2_64.ofNat y.toNat) (show E from a) (show E from b)
   xorBits t base j n acc := xorBitsM t.ws base j 0 n acc
+  pack t b k := packM t b k 0 64
+  prod t ob zb n p := prodM t ob zb 0 n (show E from p)
+  sqRun t zb n := sqRunM t zb 0 n t
+  dot t bP wb n acc := dotM t bP wb 0 n (show E from acc)
   bit a k := if Dsig.Spine.extBit (show E from a) k.toNat then 1 else 0
   gmul a b := UInt64.ofNat (mul (GF2_64.ofNat a.toNat) (GF2_64.ofNat b.toNat)).val
   cpt i j := ((claims.getD i.toNat ([], zero)).1.getD j.toNat zero : E)

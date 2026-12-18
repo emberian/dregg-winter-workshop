@@ -18,7 +18,12 @@
 //!   entry below the token's length, and a transcript operation takes the current token and
 //!   returns it; anything else fails the evaluation, as does a list reaching `2^32` entries;
 //!   `xor_bits(t, b, j, n, acc)` is `acc` xor the words `b + i` for the set bits `i < n` of `j`,
-//!   each read as `get_w(t, b + i)` reads it;
+//!   each read as `get_w(t, b + i)` reads it; over scratch entries read as `get(t, _)` reads them,
+//!   `pack(t, b, k)` is the word whose bit `u` is bit `k` of entry `b + u`'s value (`u < 64`),
+//!   `prod(t, o, z, n, p)` the handle of `p (o_0 + z_0) ⋯ (o_(n-1) + z_(n-1))` (entries `o + j`,
+//!   `z + j`), `dot(t, p, w, n, acc)` that of `acc + Σ_(u < n) e_(p + u) w_(w + u)` (entries times
+//!   words, `mul_gf64`), and `sq_run(t, z, n)` pushes the squares of entries `z .. z + n` when `t`
+//!   is the current token, returning the new one;
 //! * `align`, `absorb_word`, `absorb_ext`, `draw_ext`, `draw_word` are `BinTranscript`'s;
 //!   `drawn` is the last word `draw_word` drew;
 //! * `assert_zero(t, h)` fails the evaluation unless `h`'s value is zero;
@@ -310,6 +315,69 @@ impl<'a> Arena<'a> {
         self.make(v)
     }
 
+    /// The value of scratch entry `i` as `get(t, i)` reads it.
+    fn entry(&mut self, t: u64, i: u64) -> BinExt {
+        let h = self.get(t, i);
+        self.value(h)
+    }
+
+    fn pack(&mut self, t: u64, b: u64, k: u64) -> u64 {
+        let mut w = 0u64;
+        for u in 0..64u64 {
+            let v = self.entry(t, b.wrapping_add(u));
+            if k < 320 {
+                w |= v.bit(k as usize) << u;
+            }
+        }
+        w
+    }
+
+    fn prod(&mut self, t: u64, o: u64, z: u64, n: u64, p: u64) -> u64 {
+        let mut acc = self.value(p);
+        for j in 0..n {
+            let x = self.entry(t, o.wrapping_add(j)) + self.entry(t, z.wrapping_add(j));
+            acc *= x;
+            if self.failed {
+                break;
+            }
+        }
+        self.products[0] += n;
+        self.make(acc)
+    }
+
+    fn dot(&mut self, t: u64, p: u64, w: u64, n: u64, acc: u64) -> u64 {
+        let mut es = Vec::with_capacity(n.min(1 << 16) as usize);
+        let mut ws = Vec::with_capacity(n.min(1 << 16) as usize);
+        for u in 0..n {
+            es.push(self.entry(t, p.wrapping_add(u)));
+            ws.push(GF2_64(self.get_w(t, w.wrapping_add(u))));
+            if self.failed {
+                return ZERO_H;
+            }
+        }
+        self.products[1] += n;
+        let v = self.value(acc) + crate::ext::dot_gf64(&es, &ws);
+        self.make(v)
+    }
+
+    fn sq_run(&mut self, t: u64, z: u64, n: u64) -> u64 {
+        if !self.current(t) {
+            return self.token();
+        }
+        let t0 = t;
+        let mut t = t;
+        for j in 0..n {
+            let v = self.entry(t0, z.wrapping_add(j)).square();
+            let h = self.make(v);
+            t = self.push(t, h);
+            if self.failed {
+                break;
+            }
+        }
+        self.squares += n;
+        t
+    }
+
     fn xor_bits(&mut self, t: u64, b: u64, j: u64, n: u64, acc: u64) -> u64 {
         let len = (t >> 32).min(self.scratch_w.len() as u64);
         let mut rest = if n < 64 { j & ((1u64 << n) - 1) } else { j };
@@ -568,6 +636,26 @@ unsafe extern "C" fn bp_fold_pair(cx: u64, lo: u64, hi: u64, x: u64, y: u64, a: 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bp_xor_bits(cx: u64, t: u64, b: u64, j: u64, n: u64, acc: u64) -> u64 {
     unsafe { arena(cx) }.xor_bits(t, b, j, n, acc)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_pack(cx: u64, t: u64, b: u64, k: u64) -> u64 {
+    unsafe { arena(cx) }.pack(t, b, k)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_prod(cx: u64, t: u64, o: u64, z: u64, n: u64, p: u64) -> u64 {
+    unsafe { arena(cx) }.prod(t, o, z, n, p)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_sq_run(cx: u64, t: u64, z: u64, n: u64) -> u64 {
+    unsafe { arena(cx) }.sq_run(t, z, n)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_dot(cx: u64, t: u64, p: u64, w: u64, n: u64, acc: u64) -> u64 {
+    unsafe { arena(cx) }.dot(t, p, w, n, acc)
 }
 
 #[unsafe(no_mangle)]
