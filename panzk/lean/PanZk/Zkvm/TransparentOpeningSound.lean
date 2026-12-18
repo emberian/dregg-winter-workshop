@@ -388,7 +388,7 @@ theorem queryPhase_of_stages (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec
     simp [stageOpening]
 
 /-- The transcript the opening resumes: the duplex in state `ks`, aligned, nothing pending. -/
-def resumed (ks : Dsig.Emit.KeccakState) : Transcript := ⟨⟨ks, [], [], false, 0⟩⟩
+def resumed (ks : Dsig.Emit.KeccakState) : Transcript := .duplex ⟨ks, [], [], false, 0⟩
 
 /-- The field value of the five words from the cell `a`, as the field half's regions read an
 advice value (`SemVmQueryPhase.readVal`). -/

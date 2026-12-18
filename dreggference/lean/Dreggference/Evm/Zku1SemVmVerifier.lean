@@ -1005,7 +1005,8 @@ open Dsig.Spine.BinPcsVerify Dsig.Spine.BinPcsVerifyKat Dsig.BinField Dsig.Piop 
     (2, extsBytes [c0, c2])
   let parts := foldPart ++ finPart ++ tailPart
   let cn := coins ms r c.root c.claims pf (Transcript.new c.proto)
-  pure (ksWords t.d.st, extWords sig, parts.map (·.1), parts.flatMap (·.2),
+  let st ← t.duplexState?
+  pure (ksWords st, extWords sig, parts.map (·.1), parts.flatMap (·.2),
     extWords (claimGo pf tf 0 sig cn.rs), sumcheckOk r c.claims pf cn)
 
 /-- The bytecode's final claim on a case, and the model's. -/
