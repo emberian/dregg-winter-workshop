@@ -456,6 +456,31 @@ fn solve(circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64]) -> Vec<u6
     witness
 }
 
+/// Run a binary-field prover inside a Vulkan scope ([`dsig_slab::gpu::try_with_gpu`]) when built
+/// with the `vulkan` feature and run with `SOLANA_BLOCK_GPU=1`, printing what ran on the device;
+/// otherwise on the CPU. The proof's bytes are the CPU's either way.
+fn on_gpu<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "vulkan")]
+    if std::env::var("SOLANA_BLOCK_GPU").is_ok_and(|v| v == "1") {
+        use dsig_slab::gpu::{GpuService, try_with_gpu};
+        let service = GpuService::start().expect("a Vulkan device with subgroup-32 compute");
+        let gpu = service.client();
+        let (r, stats) = try_with_gpu(&gpu, f).expect("a GPU scope");
+        println!(
+            "  on {}: {} commits, {} opens, pcs kernels {:.1} ms, {} dense sessions ({:.1} ms), {} CPU fallbacks",
+            gpu.info().name,
+            stats.binpcs_commits,
+            stats.binpcs_opens,
+            stats.binpcs_gpu_kernel_ms,
+            stats.dense_sessions_started,
+            stats.dense_gpu_kernel_ms,
+            stats.cpu_fallbacks,
+        );
+        return r;
+    }
+    f()
+}
+
 /// A bank step's witness: its run order when given, else the generic solver.
 fn bank_witness(circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64], slrn: Option<&[u8]>) -> Vec<u64> {
     match slrn {
@@ -486,7 +511,7 @@ fn bank_proof(slcl: &[u8], vec: &[u8], slrn: Option<&[u8]>) -> (f64, f64, usize,
     let mut rng = XofRng::from_seed([0xB5; 32]);
     reset_peak();
     let t = Instant::now();
-    let proof = prove_slab_circuit_transparent(&circuit, &io, &witness, CONTEXT, target, dest, &mut rng).unwrap();
+    let proof = on_gpu(|| prove_slab_circuit_transparent(&circuit, &io, &witness, CONTEXT, target, dest, &mut rng).unwrap());
     let (p_ms, mb) = (t.elapsed().as_secs_f64() * 1e3, peak_mb());
     // The receiver: the circuit loaded afresh, the public words.
     let receiver = LoadedSlabCircuit::from_slcl_bytes(slcl).unwrap();
@@ -735,7 +760,7 @@ impl SlotWork<'_> {
         let sproofs: Vec<_> = self.sigs.iter().map(|(sc, copies)| sc.prove::<Fp25519>(copies, &mut rng).unwrap()).collect();
         let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
         let witness = bank_witness(&self.bank, &self.bank_index, &self.bank_values, self.bank_slrn.as_deref());
-        let bproof = prove_slab_circuit_transparent(&self.bank, &self.bank_io, &witness, CONTEXT, target, dest, &mut rng).unwrap();
+        let bproof = on_gpu(|| prove_slab_circuit_transparent(&self.bank, &self.bank_io, &witness, CONTEXT, target, dest, &mut rng).unwrap());
         let ms = t.elapsed().as_secs_f64() * 1e3;
         assert!(cproof.byte_len(self.cert) > 0);
         for ((sc, _), (pubs, sproof)) in self.sigs.iter().zip(&sproofs) {
