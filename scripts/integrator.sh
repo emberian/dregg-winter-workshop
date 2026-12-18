@@ -72,25 +72,32 @@ sync_to() { # box dir [source]
 }
 
 # The integrator's own tree on hbox (/home/hbox/lanes/dww-integ, on the root nvme: ember, 2026-12-18:
-# "keep it on /, it's way faster than /tank") stays under TREE_CAP GB. After each batch, and whenever
+# "keep it on /, it's way faster than /tank") stays under its cap (tree_cap). After each batch, and whenever
 # hbox is under its floor, tree_trim removes per-request binaries older than six hours, then, while
 # the tree is over the cap (or, under the floor, until 20 GB above it), whole build directories of its
 # own that no running job of it uses, least costly to rebuild first: target-check, bins, target-web,
 # target-sbf, target-test (the warm test target; the next batch rebuilds it). target-head belongs to
-# lanes' hbox_verdict runs and the source trees stay. Steady state with one test target is about 95 GB
-# (target-test 62, target-head 10, target-check 7, trees 9, the rest small), hence a cap of 110.
-TREE_CAP=110
-tree_trim() { # [force]
-  mkdir "$ST/trim.lock" 2>/dev/null || return 0
-  local out removed
-  out=$(hssh hbox "bash -s -- $(hroot hbox) $TREE_CAP $(hfloor hbox) ${1:-}" < <(cat <<'EOS'
-cd "$1" || exit 1; cap=$2; floor=$3; force=${4:-}
+# lanes' hbox_verdict runs and the source trees stay. Steady state on hbox is about 95 GB plus the
+# request lane's target (target-test 62, target-head 10, target-check 7, trees 9), hence 170; on
+# persvati (the compile check's target ~41 GB, the Lean trees ~40 GB, never removed by the cap) 130.
+tree_cap() { case $1 in hbox) echo 170 ;; persvati) echo 130 ;; esac; }
+tree_specs() { # box: "<dir>:<job-id prefixes that use it>", least costly to rebuild first
+  case $1 in
+    hbox) echo "target-check:ck- bins:- target-web:web- target-sbf:sbf- target-req:gb-rq-,gr-rq- target-test:gb-20,gr-20,gh-,fg-,hc-" ;;
+    persvati) echo "bins:- target-misc:- target-standalone:sa- target:loop-" ;;
+  esac
+}
+tree_trim() { # box [force]
+  local h=$1 out removed
+  mkdir "$ST/trim.lock.$h" 2>/dev/null || return 0
+  out=$(hssh "$h" "bash -s -- $(hroot "$h") $(tree_cap "$h") $(hfloor "$h") '$(tree_specs "$h")' ${2:-}" < <(cat <<'EOS'
+cd "$1" || exit 1; cap=$2; floor=$3; specs=$4; force=${5:-}
 find bins -mindepth 1 -maxdepth 1 -mmin +360 -exec rm -rf {} + 2>/dev/null
 busy() { local f i; for f in logs/rust/$1*.pid; do [ -e "$f" ] || continue; i=${f%.pid}; [ -f "$i.rc" ] && continue; kill -0 "$(cat "$f")" 2>/dev/null && return 0; done; return 1; }
 total() { timeout 600 du -s --block-size=1G . 2>/dev/null | cut -f1; }
 free() { df -B1G --output=avail / | tail -1 | tr -d ' '; }
 t=$(total)
-for spec in target-check:ck- bins:- target-web:web- target-sbf:sbf- target-test:gb-,gr-,gh-,fg-,hc-; do
+for spec in $specs; do
   if [ -n "$force" ]; then [ "$(free)" -ge $((floor + 20)) ] && break; else [ "${t:-0}" -le "$cap" ] && break; fi
   d=${spec%%:*}; pre=${spec#*:}; [ -d "$d" ] || continue
   inuse=0; for p in ${pre//,/ }; do [ "$p" != - ] && busy "$p" && inuse=1; done
@@ -100,12 +107,12 @@ done
 echo "size ${t:-?}"
 EOS
 ) 2>/dev/null)
-  rmdir "$ST/trim.lock"
-  grep -m1 '^size ' <<< "$out" | cut -d' ' -f2 > "$ST/tree-size.hbox"
+  rmdir "$ST/trim.lock.$h"
+  grep -m1 '^size ' <<< "$out" | cut -d' ' -f2 > "$ST/tree-size.$h"
   removed=$(grep '^removed ' <<< "$out" | cut -d' ' -f2- | tr '\n' ' ')
   if [ -n "$removed" ]; then
-    log "tree: removed my own $removed on hbox; my tree is now $(cat "$ST/tree-size.hbox") GB"
-    "$REPO/scripts/board" post integrator all "integrator: cleaned my own build output on hbox ($removed$( [ -n "${1:-}" ] && echo "; hbox was under its 20 GB floor" || echo "; my tree was over its $TREE_CAP GB cap")); my tree is now $(cat "$ST/tree-size.hbox") GB. The next batch rebuilds what it needs." > /dev/null 2>&1
+    log "tree: removed my own $removed on $h; my tree is now $(cat "$ST/tree-size.$h") GB"
+    "$REPO/scripts/board" post integrator all "integrator: cleaned my own build output on $h ($removed$( [ -n "${2:-}" ] && echo "; $h was under its $(hfloor "$h") GB floor" || echo "; my tree was over its $(tree_cap "$h") GB cap")); my tree there is now $(cat "$ST/tree-size.$h") GB. The next job rebuilds what it needs." > /dev/null 2>&1
   fi
 }
 
@@ -119,8 +126,8 @@ disk_wait() { # box
     [ -n "$free" ] && [ "$free" -ge "$(hfloor "$h")" ] && { rm -rf "$ST/disk-low.$h"; return 0; }
     [ -z "$free" ] && { sleep 30; continue; }
     # under the floor on hbox: my own tree is the first thing to clean (the root reads it in the verdict)
-    if [ "$h" = hbox ] && [ -z "$(find "$ST/trim-forced" -mmin -60 2>/dev/null)" ]; then
-      touch "$ST/trim-forced"; tree_trim force
+    if [ -z "$(find "$ST/trim-forced.$h" -mmin -60 2>/dev/null)" ]; then
+      touch "$ST/trim-forced.$h"; tree_trim "$h" force
       free=$(hssh "$h" "df -B1G --output=avail / | tail -1" < /dev/null 2>/dev/null | tr -d ' ')
       [ -n "$free" ] && [ "$free" -ge "$(hfloor "$h")" ] && { rm -rf "$ST/disk-low.$h"; return 0; }
     fi
@@ -304,7 +311,7 @@ gate_lines() { grep -vE '^\s*(#|$)' "$GATES" 2>/dev/null; }
 gate_id() { printf '%s' "$1" | md5 -q | cut -c1-10; }
 gset() { mkdir -p "$GS/$1"; echo "$3" > "$GS/$1/$2"; }
 gget() { cat "$GS/$1/$2" 2>/dev/null; }
-kid_of() { printf '%s' "$1" | md5 -q | cut -c1-8; }
+kid_of() { printf '%s%s' "${KNS:-}" "$1" | md5 -q | cut -c1-8; }   # KNS: the request lane's own namespace
 
 crate_map() { # crate name -> Mac dir
   find "$REPO" \( -name target -o -name .lake -o -name node_modules -o -name .git -o -name output -o -name tmp \) -prune \
@@ -402,7 +409,6 @@ select_gates() { # cycle loop-id: mark stale gates, write run.<cyc> (blocked one
   : > "$ST/run.$cyc"; : > "$ST/run.$cyc.keyed"
   lib_blocked "$ST/logs/$lid.log"
   while IFS=$'\t' read -r lane crate target features filters class env args; do
-    [[ "$env" == *INTEG_BASE=* ]] && continue    # a request on another base: alt_requests runs it
     line="$lane	$crate	$target	$features	$filters	$class	$env	$args"; gid=$(gate_id "$line")
     gset "$gid" line "$line"
     grep -qxF "$line" "$ST/oneoff.tsv" 2>/dev/null && gset "$gid" oneoff 1
@@ -427,7 +433,7 @@ select_gates() { # cycle loop-id: mark stale gates, write run.<cyc> (blocked one
     fi
     # one-off requests first, oldest request first; never-run gates next; then the oldest result first
     printf '%s\t%s\n' "$( [ -n "$(gget "$gid" oneoff)" ] && printf '0%05d' "$(grep -nxF "$line" "$ST/oneoff.tsv" 2>/dev/null | head -1 | cut -d: -f1)" || { [ -z "$(gget "$gid" cycle)" ] && echo 1 || echo "2$(gget "$gid" cycle)"; } )" "$gid" >> "$ST/run.$cyc.keyed"
-  done < <(gate_lines; oneoff_lines)
+  done < <(gate_lines)
   sort -t$'\t' -k1,1 "$ST/run.$cyc.keyed" | cut -f2 > "$ST/run.$cyc"; rm -f "$ST/run.$cyc.keyed"
 }
 
@@ -456,7 +462,7 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
       [ -n "$all" ] && sels=""
       gk=$(kid_of "$g")
       # shellcheck disable=SC2086
-      JOB_DIR=$(hroot "$h")/${WT:-wt} JOB_SLOT=integ-build JOB_JOBS=16 JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$gk" 18G 2h $g $sels --no-run --message-format=json-render-diagnostics
+      JOB_DIR=$(hroot "$h")/${WT:-wt} JOB_SLOT=${BSLOT:-integ-build} JOB_JOBS=${BJOBS:-12} JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$gk" 18G 2h $g $sels --no-run --message-format=json-render-diagnostics
       brc=$RC
       printf 'group\t%s\t%s\n' "$gk" "$brc" >> "$ST/pb.$cyc"; progress "$cyc"
       for k in $(awk -F'\t' -v g="$g" '$1==g{print $2}' "$ST/groups.$cyc" | tr ' ' '\001'); do
@@ -466,7 +472,7 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
         # One failing target stops cargo for the crate: then each gated target builds alone.
         if [ "$brc" != 0 ] && [ -n "$sels" ] && [ "$(wc -w <<< "$sels")" -gt 1 ]; then
           # shellcheck disable=SC2086
-          JOB_DIR=$(hroot "$h")/${WT:-wt} JOB_SLOT=integ-build JOB_JOBS=16 JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$kid" 18G 2h $k --no-run --message-format=json-render-diagnostics
+          JOB_DIR=$(hroot "$h")/${WT:-wt} JOB_SLOT=${BSLOT:-integ-build} JOB_JOBS=${BJOBS:-12} JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$kid" 18G 2h $k --no-run --message-format=json-render-diagnostics
           exes_for "$ST/logs/gb-$cyc-$kid.log" "$k" > "$ST/exes.$kid"
           echo "$RC" > "$ST/buildrc.$kid"; echo "gb-$cyc-$kid" > "$ST/buildlog.$kid"
           printf 'target\t%s\t%s\n' "$kid" "$RC" >> "$ST/pb.$cyc"; progress "$cyc"
@@ -476,7 +482,7 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
   }
   # One test target, every group one after the other at 16 jobs: two targets in parallel built
   # every shared crate (dsig-slab, panzk-zkvm and their dependencies) twice and took 148 GB.
-  build_family all "$(hroot hbox)/target-test"
+  build_family all "${TDIR:-$(hroot hbox)/target-test}"
   rm -f "$ST/groups.order.$cyc"
 }
 
@@ -512,7 +518,14 @@ oneoff_base() { # line
 }
 
 oneoff_done() { # gid
-  local gid=$1 line lane
+  local gid=$1 line lane sub
+  # lanes whose request was the same as this registered gate hear this batch's result
+  if [ -s "$GS/$gid/subscribers" ]; then
+    for sub in $(sort -u "$GS/$gid/subscribers"); do
+      "${XBUS[@]}" send "$ME" "$sub" "integrator: your test $(cut -f2-5 < "$GS/$gid/line" | tr '\t' ' ' | sed 's/ - / /g') (a registered gate) -> $(gget "$gid" status) at $(gget "$gid" cycle), on $(oneoff_base "$(gget "$gid" line)"). $(gget "$gid" note | cut -c1-400) log: $(gget "$gid" log)" > /dev/null
+    done
+    rm -f "$GS/$gid/subscribers"
+  fi
   [ -n "$(gget "$gid" oneoff)" ] || return 0
   line=$(gget "$gid" line); lane=${line%%	*}
   "${XBUS[@]}" send "$ME" "$lane" "integrator: your test $(cut -f2-5 <<< "$line" | tr '\t' ' ' | sed 's/ - / /g') -> $(gget "$gid" status) at $(gget "$gid" cycle), on $(oneoff_base "$line"). $(gget "$gid" note | cut -c1-500) log: $(gget "$gid" log)" > /dev/null
@@ -572,13 +585,20 @@ gate_runs() { # cycle
     if [ "$(cut -f6 <<< "$(gget "$gid" line)")" = bin ]; then
       bin_out "$gid" "$cyc" "$kid"; echo "$gid" >> "$ST/pr.$cyc"; continue
     fi
-    if [ "$(cut -f6 <<< "$(gget "$gid" line)")" = heavy ]; then
+    if [ "$(cut -f6 <<< "$(gget "$gid" line)")" = heavy ] && [ -z "${REQ_INLINE:-}" ]; then
       gset "$gid" heavy-pending "$cyc"; gset "$gid" cmd "$(gate_cmd "$gid")"; gset "$gid" host "$(cat "$ST/buildhost.$kid")"
       echo "$gid" >> "$ST/pr.$cyc"; continue
     fi
     h=$(cat "$ST/buildhost.$kid")
     (
-      JOB_ENV=$RUN_ENV rjob "$h" "gr-$cyc-$gid" 6G 20m bash -c "$(gate_cmd "$gid")"
+      if [ "$(cut -f6 <<< "$(gget "$gid" line)")" = heavy ]; then   # only in the request lane
+        JOB_SLOT=integ-reqrun JOB_ENV=$HEAVY_ENV rjob "$h" "gr-$cyc-$gid" 32G 3h bash -c "$(gate_cmd "$gid")"
+      else
+        JOB_ENV=$RUN_ENV rjob "$h" "gr-$cyc-$gid" 6G 20m bash -c "$(gate_cmd "$gid")"
+        if [ -n "${REQ_INLINE:-}" ] && cap_stop "$RC" "$ST/logs/gr-$cyc-$gid.log.oom"; then
+          JOB_SLOT=integ-reqrun JOB_ENV=$HEAVY_ENV rjob "$h" "gr-$cyc-$gid" 32G 3h bash -c "$(gate_cmd "$gid")"
+        fi
+      fi
       if [ "$RC" = 126 ] || [ "$RC" = 127 ]; then
         gset "$gid" note "its executable was gone at $cyc (target cleaned); rebuilt next batch"
       elif cap_stop "$RC" "$ST/logs/gr-$cyc-$gid.log.oom"; then
@@ -681,6 +701,7 @@ lean_loop() {
     { [ -f "$ST/lean.tsv" ] && awk -F'\t' 'NR==FNR{n[$1]=1; next} !($1 in n)' "$ST/lean-new.tsv" "$ST/lean.tsv"; cat "$ST/lean-new.tsv"; } > "$ST/lean.tsv.new"
     mv "$ST/lean.tsv.new" "$ST/lean.tsv"
     lean_budget "$P/logs/$id/lean-budget.tsv" "$P/src"
+    tree_trim persvati
     echo "$id finished $(date '+%H:%M:%S'): $(awk -F'\t' '{printf "%s %s %ss; ", $1, $2, $3}' "$ST/lean-new.tsv") logs $P/logs/$id" > "$ST/lean-run"
     write_verdict
   done
@@ -715,7 +736,7 @@ box_status() {
       top=$(hssh "$h" "find /proc -mindepth 2 -maxdepth 2 -name cwd -printf '%l\n' 2>/dev/null | sed -nE 's#^/(tank/lanes|home/hbox/lanes|home/ember/mdpool)/([^/]+).*#\2#p' | sort | uniq -c | sort -rn | head -3" < /dev/null 2>/dev/null \
         | awk '{printf "%s%s %s", (NR > 1 ? ", " : ""), $2, $1}')
     fi
-    echo "$h load ${l:-?} on 24 threads${top:+ (most processes: $top)}, ${f:-?} GB free on /$( [ "$h" = hbox ] && [ -s "$ST/tree-size.hbox" ] && echo " (my tree $(cat "$ST/tree-size.hbox") GB, cap $TREE_CAP)")$( [ -n "$f" ] && [ "$f" -lt 60 ] && echo ' (UNDER 60 GB: clean your own build output)')"
+    echo "$h load ${l:-?} on 24 threads${top:+ (most processes: $top)}, ${f:-?} GB free on /$( [ -s "$ST/tree-size.$h" ] && echo " (my tree $(cat "$ST/tree-size.$h") GB, cap $(tree_cap "$h"))")$( [ -n "$f" ] && [ "$f" -lt 60 ] && echo ' (UNDER 60 GB: clean your own build output)')"
   done > "$ST/boxes.txt.new"
   mv "$ST/boxes.txt.new" "$ST/boxes.txt"
 }
@@ -754,16 +775,17 @@ fast_loop() {
 # Batches
 # ---------------------------------------------------------------------------------------------
 progress() { # cycle [stage]
-  local cyc=$1 stg since nb mb nt nr mr
-  [ -n "${2:-}" ] && printf '%s\t%s\n' "$2" "$(date +%s)" > "$ST/progress.stage"
-  IFS=$'\t' read -r stg since < "$ST/progress.stage"
+  local cyc=$1 stg since nb mb nt nr mr pf=progress
+  [[ "$cyc" == rq-* ]] && pf=request-progress   # the request lane
+  [ -n "${2:-}" ] && printf '%s\t%s\n' "$2" "$(date +%s)" > "$ST/$pf.stage"
+  IFS=$'\t' read -r stg since < "$ST/$pf.stage"
   mb=$(cut -f1 "$ST/groups.$cyc" 2>/dev/null | sort -u | grep -c .)
   nb=$(grep -c '^group' "$ST/pb.$cyc" 2>/dev/null); nt=$(grep -c '^target' "$ST/pb.$cyc" 2>/dev/null)
   mr=$(grep -c . "$ST/run.$cyc" 2>/dev/null); nr=$(sort -u "$ST/pr.$cyc" 2>/dev/null | grep -c .)
   printf 'batch %s: %s since %s (%d s); crate builds %d/%d (+%d single-target); gates decided %d/%d; updated %s\n' \
     "$cyc" "$stg" "$(date -r "$since" '+%H:%M:%S')" $(( $(date +%s) - since )) "${nb:-0}" "${mb:-0}" "${nt:-0}" "${nr:-0}" "${mr:-0}" \
-    "$(date '+%H:%M:%S')" > "$ST/progress.txt.$BASHPID"
-  mv "$ST/progress.txt.$BASHPID" "$ST/progress.txt"
+    "$(date '+%H:%M:%S')" > "$ST/$pf.txt.$BASHPID"
+  mv "$ST/$pf.txt.$BASHPID" "$ST/$pf.txt"
 }
 
 stall_watch() { # the fast loop silent 15 min, or the slow loop 90 min: the root hears, then every 30 min
@@ -886,10 +908,11 @@ converge() { # the test loop, on hbox, over the working tree healed by heal_snap
   while :; do
     cyc=$(date +%Y%m%d-%H%M%S); t0=$(date +%s)
     sid=$(cat "$ST/snap.id" 2>/dev/null)
-    # A snapshot already tested waits for the next change, unless requests are queued.
-    if [ -z "$sid" ] || { [ "$sid" = "$(cat "$ST/slow-snap" 2>/dev/null)" ] && [ -f "$ST/cycle-done" ] && [ ! -s "$ST/oneoff.tsv" ]; }; then
-      touch "$ST/cycle-idle"; progress "$cyc" "idle (working tree ${sid:-not yet snapshotted} tested; waiting for a change or a request)"; sleep 20; continue
+    # A snapshot already tested waits for the next change (requests have their own lane).
+    if [ -z "$sid" ] || { [ "$sid" = "$(cat "$ST/slow-snap" 2>/dev/null)" ] && [ -f "$ST/cycle-done" ]; }; then
+      touch "$ST/cycle-idle"; progress "$cyc" "idle (working tree ${sid:-not yet snapshotted} tested; waiting for a change)"; sleep 20; continue
     fi
+    drop_stale_requests
     progress "$cyc" "copy of the working-tree snapshot $sid"
     until mkdir "$ST/snap.lock" 2>/dev/null; do sleep 1; done
     sid=$(cat "$ST/snap.id"); rsync -a --delete "$ST/snap/" "$ST/heal/"
@@ -913,36 +936,16 @@ converge() { # the test loop, on hbox, over the working tree healed by heal_snap
     fi
     progress "$cyc" "gate runs"
     gate_runs "$cyc"
-    alt_requests "$cyc"
     if [ -f "$ST/lock-retry.$cyc" ]; then progress "$cyc" "Cargo.lock resolution"; lock_resolve hbox; fi
     progress "$cyc" "fast gate"
     wait "$fgp"
     echo "$cyc $(( $(date +%s) - t0 )) $sid" > "$ST/slow-batch.info"
     write_verdict
     touch "$ST/cycle-done"; echo "$cyc $(( $(date +%s) - t0 ))" >> "$ST/cycles.log"
-    progress "$cyc" "measuring my hbox tree"; tree_trim
+    progress "$cyc" "measuring my hbox tree"; tree_trim hbox
     progress "$cyc" "done in $(( $(date +%s) - t0 )) s"
     rm -f "$ST"/changed.used.20* "$ST"/affected.20* 2>/dev/null
   done
-}
-
-# One-off requests on another base (INTEG_BASE in their env column): --head (HEAD, plus --with files)
-# or --with alone (the batch's healed tree plus exactly those files from the working tree). Each runs
-# after the batch's gates in hbox:wt-alt, one tree per request, with the same test target.
-alt_requests() { # cycle
-  local cyc=$1 line gid env base with n=0 tc p
-  while IFS= read -r line; do
-    env=$(cut -f7 <<< "$line"); [[ "$env" == *INTEG_BASE=* ]] || continue
-    base=$(grep -oE 'INTEG_BASE=[a-z]+' <<< "$env" | cut -d= -f2); with=$(grep -oE 'INTEG_WITH=[^ ]+' <<< "$env" | cut -d= -f2 | tr ',' ' ')
-    n=$((n + 1)); tc=${cyc}a$n; gid=$(gate_id "$line")
-    gset "$gid" line "$line"; gset "$gid" oneoff 1; echo "$gid" > "$ST/run.$tc"
-    progress "$cyc" "request $n on $base${with:+ with $with}"
-    if [ "$base" = head ]; then head_export "$ST/alt" || continue; else rsync -a --delete "$ST/heal/" "$ST/alt/"; fi
-    for p in $with; do if [ -e "$REPO/$p" ]; then mkdir -p "$ST/alt/$(dirname "$p")" && cp -p "$REPO/$p" "$ST/alt/$p"; else rm -f "$ST/alt/$p"; fi; done
-    sync_to hbox "$(hroot hbox)/wt-alt" "$ST/alt" > /dev/null
-    WT=wt-alt gate_builds "$tc"
-    WT=wt-alt gate_runs "$tc"
-  done < <(oneoff_lines)
 }
 
 gate_shown() { # a gate due to rerun shows "stale" with its last result
@@ -1155,13 +1158,12 @@ check_request() { # from crate target withs head(0|1)
   local from=$1 crate=$2 sel withs sha id tdir deps p out errs n c base
   case "$3" in tests) sel=--tests ;; all) sel=--all-targets ;; *) sel=--lib ;; esac
   read -ra withs <<< "$4"
-  until mkdir "$ST/check.lock" 2>/dev/null; do sleep 2; done
   id=ck-$(date +%Y%m%d-%H%M%S); sha=$(cd "$REPO" && git rev-parse --short=12 HEAD); tdir=$ST/check-tree
   # the base: the last healed snapshot of the working tree (HEAD with --head, or before the first batch)
   if [ "${5:-0}" = 1 ] || [ ! -d "$ST/healed" ]; then base="HEAD ${sha:0:9}"; else base="the healed snapshot of $(s=$(cat "$ST/slow-snap"); echo "${s:9:2}:${s:11:2}")"; fi
   {
     if [[ "$base" == HEAD* ]]; then head_export "$tdir"; else rsync -a --delete "$ST/healed/" "$tdir/"; fi \
-      || { rmdir "$ST/check.lock"; "${XBUS[@]}" send "$ME" "$from" "integrator: check $crate: preparing its tree failed on the Mac; tell the root." > /dev/null; return; }
+      || { "${XBUS[@]}" send "$ME" "$from" "integrator: check $crate: preparing its tree failed on the Mac; tell the root." > /dev/null; return; }
     for p in ${withs[@]+"${withs[@]}"}; do
       if [ -e "$REPO/$p" ]; then mkdir -p "$tdir/$(dirname "$p")" && cp -p "$REPO/$p" "$tdir/$p"; else rm -f "$tdir/$p"; fi
     done
@@ -1177,11 +1179,66 @@ check_request() { # from crate target withs head(0|1)
     [ -n "$deps" ] && c="$c && cargo check --locked --message-format=short --keep-going $deps --lib"
     JOB_DIR=$(hroot hbox)/wt-check JOB_SLOT=integ-checkreq JOB_JOBS=12 JOB_TARGET=$(hroot hbox)/target-check rjob hbox "$id" 16G 30m bash -c "$c"
   }
-  rmdir "$ST/check.lock"
   errs=$(errors_of "$ST/logs/$id.log"); n=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: error' <<< "$errs")
   if [ "$RC" = 0 ]; then out="clean"; else out="RED, $n error(s) at file positions; first: $(grep -E '^[^ ]+:[0-9]+:[0-9]+: error' <<< "$errs" | head -3 | tr '\n' ' ' | cut -c1-600)$( [ "$n" = 0 ] && grep -m1 -E '^error' "$ST/logs/$id.log" | cut -c1-300)"; fi
   log "check from $from: $crate $sel with ${withs[*]-nothing} on $base: rc $RC"
   "${XBUS[@]}" send "$ME" "$from" "integrator: check $crate $sel (and $(wc -w <<< "$deps" | awk '{print $1/2}') dependent crates' libs) on $base with ${withs[*]-no files} of yours: $out. log: $ST/logs/$id.log" > /dev/null
+}
+
+# One-off `test` and `bin` requests run in their own lane beside the test batch, oldest first, so
+# none waits behind a batch: the base (the latest healed tree, or HEAD with --head) plus any --with
+# files, in hbox:wt-req with its own warm target (target-req), built and run (a heavy one at 32 GB,
+# inline) and answered before the next. A request queued before the previous batch started is
+# dropped with a note instead (drop_stale_requests): the tree it asked about is gone.
+request_loop() {
+  local line gid env base with p rc
+  while :; do
+    line=$(head -1 "$ST/oneoff.tsv" 2>/dev/null)
+    [ -n "$line" ] || { echo "request lane: idle since $(date '+%H:%M:%S')" > "$ST/request-progress.txt"; sleep 10; continue; }
+    gid=$(gate_id "$line"); rc=rq-$(date +%Y%m%d-%H%M%S); env=$(cut -f7 <<< "$line")
+    base=heal; [[ "$env" == *INTEG_BASE=head* ]] && base=head
+    with=$(grep -oE 'INTEG_WITH=[^ ]+' <<< "$env" | cut -d= -f2 | tr ',' ' ')
+    gset "$gid" line "$line"; gset "$gid" oneoff 1; echo "$gid" > "$ST/run.$rc"
+    progress "$rc" "preparing $(cut -f1-3 <<< "$line" | tr '\t' ' ')"
+    if [ "$base" = head ] || [ ! -d "$ST/healed" ]; then head_export "$ST/req"; else rsync -a --delete "$ST/healed/" "$ST/req/"; fi
+    for p in $with; do if [ -e "$REPO/$p" ]; then mkdir -p "$ST/req/$(dirname "$p")" && cp -p "$REPO/$p" "$ST/req/$p"; else rm -f "$ST/req/$p"; fi; done
+    sync_to hbox "$(hroot hbox)/wt-req" "$ST/req" > /dev/null
+    progress "$rc" "build"
+    KNS=req TDIR=$(hroot hbox)/target-req BSLOT=integ-req BJOBS=8 WT=wt-req gate_builds "$rc"
+    progress "$rc" "run"
+    KNS=req REQ_INLINE=1 WT=wt-req gate_runs "$rc"
+    grep -qxF "$line" "$ST/oneoff.tsv" && oneoff_done "$gid"    # every request gets its one reply
+    grep -vxF "$line" "$ST/oneoff.tsv" > "$ST/oneoff.tsv.new"; mv "$ST/oneoff.tsv.new" "$ST/oneoff.tsv"
+    rm -f "$ST/run.$rc" "$ST/pb.$rc" "$ST/pr.$rc" "$ST/keys.$rc" "$ST/groups.$rc" "$ST/oneoff-time/$gid"
+  done
+}
+
+# Requests queued before the previous batch started are dropped, each with a note to its sender.
+drop_stale_requests() {
+  local prev line gid t lane
+  prev=$(tail -1 "$ST/cycles.log" 2>/dev/null | cut -d' ' -f1)
+  [ -n "$prev" ] || return 0
+  t=$(date -j -f %Y%m%d-%H%M%S "$prev" +%s 2>/dev/null) || return 0
+  while IFS= read -r line; do
+    gid=$(gate_id "$line")
+    [ "$(stat -f %m "$ST/oneoff-time/$gid" 2>/dev/null || echo 0)" -lt "$t" ] || continue
+    lane=${line%%	*}
+    "${XBUS[@]}" send "$ME" "$lane" "integrator: dropped your request $(cut -f2-5 <<< "$line" | tr '\t' ' ' | sed 's/ - / /g'): it waited longer than two batches, so the tree it asked about is gone. Send it again if you still need it." > /dev/null
+    grep -vxF "$line" "$ST/oneoff.tsv" > "$ST/oneoff.tsv.new"; mv "$ST/oneoff.tsv.new" "$ST/oneoff.tsv"; rm -f "$ST/oneoff-time/$gid"
+    log "dropped a stale request from $lane"
+  done < <(oneoff_lines)
+}
+
+# `check` requests: one queue (checks.tsv), one at a time, kept across restarts.
+check_loop() {
+  local line from crate target with head
+  while :; do
+    line=$(head -1 "$ST/checks.tsv" 2>/dev/null)
+    [ -n "$line" ] || { sleep 5; continue; }
+    IFS=$'\t' read -r from crate target with head <<< "$line"
+    check_request "$from" "$crate" "$target" "$with" "$head"
+    grep -vxF "$line" "$ST/checks.tsv" > "$ST/checks.tsv.new"; mv "$ST/checks.tsv.new" "$ST/checks.tsv"
+  done
 }
 
 take_requests() {
@@ -1199,23 +1256,38 @@ take_requests() {
     ign=${R_IGNORED:+ (ignored from '${R_IGNORED%% *}' on)}
     where=$( [ "$R_HEAD" = 1 ] && echo "HEAD" || echo "the latest healed snapshot of the working tree")${R_WITH:+ with $R_WITH from your working tree}
     if [ "$verb" = check ]; then
-      check_request "$from" "$R_CRATE" "$R_TARGET" "$R_WITH" "$R_HEAD" &
-      "${XBUS[@]}" send "$ME" "$from" "integrator: checking $R_CRATE ${R_TARGET:-lib} on $where$ign. Reply in a few minutes." > /dev/null
+      printf '%s\t%s\t%s\t%s\t%s\n' "$from" "$R_CRATE" "${R_TARGET:-lib}" "$R_WITH" "$R_HEAD" >> "$ST/checks.tsv"
+      "${XBUS[@]}" send "$ME" "$from" "integrator: checking $R_CRATE ${R_TARGET:-lib} on $where$ign ($(grep -c . "$ST/checks.tsv") in the check queue). Reply in a few minutes each." > /dev/null
       continue
     fi
-    # another base than the batch's own tree: alt_requests runs it after the batch's gates
+    # another base than the latest healed tree: the request lane builds it (INTEG_BASE, INTEG_WITH)
     if [ "$R_HEAD" = 1 ] || [ -n "$R_WITH" ]; then
       R_ENV="$R_ENV INTEG_BASE=$( [ "$R_HEAD" = 1 ] && echo head || echo heal )${R_WITH:+ INTEG_WITH=$(tr ' ' ',' <<< "$R_WITH")}"
     fi
-    R_ENV=${R_ENV# }; where=$( [ "$R_HEAD" = 1 ] || [ -n "$R_WITH" ] && echo "$where, after the batch's gates" || echo "the batch's tree (your working tree, healed where something does not compile)")
+    R_ENV=${R_ENV# }
     target=${R_TARGET:-all}
     if [ "$verb" = bin ]; then
       printf '%s\t%s\t%s\t-\t-\tbin\t%s\t-\n' "$from" "$R_CRATE" "$target" "${R_ENV:--}" >> "$ST/oneoff.tsv"
-      "${XBUS[@]}" send "$ME" "$from" "integrator: queued for the next test batch (built, not run), from $where: $R_CRATE $target$ign. One reply with the binary's path on hbox and on persvati. Progress: $ST/progress.txt" > /dev/null
+      mkdir -p "$ST/oneoff-time"; touch "$ST/oneoff-time/$(gate_id "$(tail -1 "$ST/oneoff.tsv")")"
+      "${XBUS[@]}" send "$ME" "$from" "integrator: queued in the request lane (built, not run; $(grep -c . "$ST/oneoff.tsv") queued), from $where: $R_CRATE $target$ign. One reply with the binary's path on hbox and on persvati. Progress: $ST/progress.txt" > /dev/null
       log "bin request from $from: $R_CRATE $target"; continue
     fi
+    # the same test as a registered gate: answered from the batch that runs that gate
+    local reg rgid
+    reg=$(awk -F'\t' -v c="$R_CRATE" -v t="$target" -v f="${R_FILTERS:--}" -v e="${R_ENV:--}" -v a="${R_ARGS:--}" '$2==c && $3==t && $5==f && $7==e && $8==a {print; exit}' <(gate_lines))
+    if [ -n "$reg" ]; then
+      rgid=$(gate_id "$reg"); mkdir -p "$GS/$rgid"
+      if [ "$(gget "$rgid" stale)" = 1 ] || [ -z "$(gget "$rgid" status)" ]; then
+        echo "$from" >> "$GS/$rgid/subscribers"
+        "${XBUS[@]}" send "$ME" "$from" "integrator: that is the registered gate of lane ${reg%%	*}; you get its result from the batch that runs it next.$ign" > /dev/null
+      else
+        "${XBUS[@]}" send "$ME" "$from" "integrator: that is the registered gate of lane ${reg%%	*}, current for the tree tested last: $(gget "$rgid" status) at $(gget "$rgid" cycle). $(gget "$rgid" note | cut -c1-300) log: $(gget "$rgid" log)$ign" > /dev/null
+      fi
+      log "request from $from answered by registered gate $rgid"; continue
+    fi
     printf '%s\t%s\t%s\t-\t%s\t%s\t%s\t%s\n' "$from" "$R_CRATE" "$target" "${R_FILTERS:--}" "$( [[ "$R_ARGS" == *ignored* ]] && echo heavy || echo light )" "${R_ENV:--}" "${R_ARGS:--}" >> "$ST/oneoff.tsv"
-    "${XBUS[@]}" send "$ME" "$from" "integrator: queued for the next test batch (runs first), on $where: $R_CRATE $target $R_FILTERS${R_ENV:+ $R_ENV}${R_ARGS:+ -- $R_ARGS}$ign. One reply with the result and log path. Progress: $ST/progress.txt" > /dev/null
+    "${XBUS[@]}" send "$ME" "$from" "integrator: queued in the request lane ($(grep -c . "$ST/oneoff.tsv") queued, beside the test batch), on $where: $R_CRATE $target $R_FILTERS${R_ENV:+ $R_ENV}${R_ARGS:+ -- $R_ARGS}$ign. One reply with the result and log path. Progress: $ST/progress.txt" > /dev/null
+    mkdir -p "$ST/oneoff-time"; touch "$ST/oneoff-time/$(gate_id "$(tail -1 "$ST/oneoff.tsv")")"
     log "one-off from $from: $R_CRATE $target $R_FILTERS"
   done < <(next_requests)
 }
@@ -1229,6 +1301,8 @@ serve() {
   fast_loop >> "$ST/serve.out" 2>&1 &
   converge >> "$ST/serve.out" 2>&1 &
   big >> "$ST/serve.out" 2>&1 &
+  request_loop >> "$ST/serve.out" 2>&1 &
+  check_loop >> "$ST/serve.out" 2>&1 &
   lean_loop >> "$ST/serve.out" 2>&1 &
   [ -s "$ST/bus-offset" ] || stat -f %z "$HOME/.dww-xbus/xbus.jsonl" > "$ST/bus-offset"   # a restart keeps requests sent meanwhile
   while :; do
