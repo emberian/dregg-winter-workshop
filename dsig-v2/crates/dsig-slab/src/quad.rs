@@ -77,6 +77,14 @@ impl SparseWeights {
         }
     }
 
+    /// Add `values[k]` at entry `entries[k]` for every `k` (repeated entries add up).
+    pub fn points(&mut self, entries: &[u32], values: &[BinExt]) {
+        assert_eq!(entries.len(), values.len());
+        debug_assert!(entries.iter().all(|&i| (i as usize) < self.n));
+        self.points.extend_from_slice(entries);
+        self.values.extend_from_slice(values);
+    }
+
     /// The streams and points: `(streams, table entries, points)`.
     pub fn counts(&self) -> (usize, usize, usize) {
         (self.streams.len(), self.tables.len(), self.points.len())
