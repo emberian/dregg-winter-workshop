@@ -499,14 +499,103 @@ def instrReads : Instr → List Reg
   | .itype _ _ a _ | .shiftiop _ _ a _ | .shiftiwop _ _ a _ | .addiw _ a _ | .jalr _ a _ | .load _ _ a _ => [a]
   | _ => []
 
+/-! ## Loads from a read-only table at a computed address -/
+
+/-- Every list of `k` words that are each `0` or `1`. -/
+def bitList : Nat → List (List Word)
+  | 0 => [[]]
+  | k + 1 => (bitList k).flatMap fun l => [0 :: l, 1 :: l]
+
+/-- The set bit positions of `m`. -/
+def posOf (m : Word) : List Nat := (List.range 64).filter (m.getLsbD ·)
+
+/-- The word with bit `p` set where the matching word of `bs` is `1`. -/
+def assemble (ps : List Nat) (bs : List Word) : Word :=
+  (ps.zip bs).foldl (fun acc pb => acc ||| (pb.2 <<< pb.1)) 0
+
+/-- The bits of a subset `S` of `k` positions, as `k` words `0` or `1`. -/
+def subsetBits (k S : Nat) : List Word := (List.range k).map fun j => if S.testBit j then 1 else 0
+
+/-- A block over `k` input bits (registers `0 … k-1`) whose last register is `T` of them: the
+algebraic normal form, one `andx` per product of two or more bits, then one `lin` that XORs each
+product shifted into the bits of its coefficient. `St.lookup` checks it on every input. -/
+def anfBlock (k : Nat) (T : List Word → Word) : List AOp := Id.run do
+  let zr := k
+  let mut ops : Array AOp := #[.lin 0 []]
+  let mut mono : Array Nat := #[0]
+  for S in List.range' 1 (2 ^ k - 1) do
+    let top := Nat.log2 S
+    if S == 2 ^ top then mono := mono.push top
+    else
+      ops := ops.push (.andx (mono[S - 2 ^ top]!) top zr)
+      mono := mono.push (k + ops.size - 1)
+  let coef (S : Nat) : Word :=
+    ((List.range (2 ^ k)).filter fun U => U &&& S == U).foldl (fun acc U => acc ^^^ T (subsetBits k U)) 0
+  let mut terms : List (Nat × Dsig.Compiler.Arx.Sh) := []
+  for S in List.range' 1 (2 ^ k - 1) do
+    let c := coef S
+    for t in List.range 64 do
+      if c.getLsbD t then terms := terms ++ [(mono[S]!, .shl t)]
+  ops := ops.push (.lin (coef 0) terms)
+  return ops.toList
+
+/-- Bit `p` of register `r`, for each `p`: a shift and a mask, no advice. -/
+def B.bits (b : B) (r : Nat) : List Nat → B × List Nat
+  | [] => (b, [])
+  | p :: ps =>
+    let p1 := b.push (.lin 0 [(r, .shr p)])
+    let p2 := p1.1.push (.andc p1.2 1)
+    let p3 := p2.1.bits r ps
+    (p3.1, p2.2 :: p3.2)
+
+/-- Append a block written against registers `0 … ins.length - 1`, reading them from `ins`
+(`Dsig.Compiler.Arx.relocate`); its last register. -/
+def B.block (b : B) (ins : List Nat) (ops : List AOp) : B × Nat :=
+  (⟨b.nin, b.ops ++ (Dsig.Compiler.Arx.relocate ins (b.nin + b.ops.size) ops).toArray⟩,
+    b.nin + b.ops.size + ops.length - 1)
+
+/-- A load of `op`'s width at `base + x`, where register `r` holds `x` and is zero outside the
+mask `m` (at most six bits): every such address holds read-only bytes no store has touched, and
+the value is computed from the bits of `x` by an `anfBlock` checked on every value of them. -/
+def St.lookup (cfg : Cfg) (σ : St) (r : Nat) (m base : Word) (op : LOp) : Option (St × Sym) :=
+  let ps := posOf m
+  let k := ps.length
+  let n := op.width.bytes
+  let addr (bs : List Word) : Word := base + assemble ps bs
+  let T (bs : List Word) : Word := op.ext (cfg.romWord (addr bs))
+  let cands := bitList k
+  if k ≤ 6 && cands.all (fun bs => (List.range n).all (fun i => (cfg.rom (addr bs + BitVec.ofNat 64 i)).isSome) &&
+      (σ.log.reverse.find? (·.overlaps (addr bs) n)).isNone) then
+    let ops := anfBlock k T
+    if decide (Dsig.Compiler.Arx.OpsWF k ops) && !ops.isEmpty &&
+        cands.all (fun bs => (Dsig.Compiler.Arx.evalOps bs ops).getD (k + ops.length - 1) 0 == T bs) then
+      let p1 := σ.b.bits r ps
+      let p2 := p1.1.block p1.2 ops
+      some ({ σ with b := p2.1, roms := σ.roms ++ (cands.flatMap fun bs =>
+        (List.range n).map fun i => addr bs + BitVec.ofNat 64 i).toArray }, .reg p2.2 ones)
+    else none
+  else none
+
 /-- A branch on `x ≠ 0` (`bne x, x0` taken, `beq x, x0` not taken). -/
 def neZero (op : BOp) (d : Bool) : Bool := (op == .bne && d) || (op == .beq && !d)
 
-/-- The instructions that read an `off` symbol without writing it: adding a constant, and a
-branch on it being nonzero, which becomes a pending condition. `none` when the instruction or its
-operand is not of that kind. -/
-def St.lazy (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
+/-- The instructions that read an `off` symbol without writing it: adding a constant, a load
+from a read-only table at a constant plus a register (`St.lookup`), and a branch on it being
+nonzero, which becomes a pending condition. `none` when the instruction or its operand is not of
+that kind. -/
+def St.lazy (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
   match i with
+  | .rtype .add rd rs1 rs2 =>
+    match σ.rd rs1, σ.rd rs2 with
+    | .const c, .reg r m | .reg r m, .const c => some (σ.wr rd σ.b (mkOff r m c false), dirs)
+    | .const c, .off r m c' false | .off r m c' false, .const c =>
+      some (σ.wr rd σ.b (mkOff r m (c' + c) false), dirs)
+    | _, _ => none
+  | .load op rd rs1 imm =>
+    match σ.rd rs1 with
+    | .off r m c false =>
+      (σ.lookup cfg r m (c + imm.signExtend 64) op).map fun (σ1, y) => (σ1.wr rd σ1.b y, dirs)
+    | _ => none
   | .itype .addi rd rs1 imm =>
     match σ.rd rs1 with
     | .reg r m => some (σ.wr rd σ.b (mkOff r m (imm.signExtend 64) false), dirs)
@@ -532,7 +621,7 @@ def St.lazy (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) 
 
 /-- An instruction's effect on the lifter's state, and the directions left. -/
 def liftInstr (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
-  match σ.lazy i dirs with
+  match σ.lazy cfg i dirs with
   | some p => some p
   | none => (σ.forceRegs (instrReads i)).bind fun σ' => liftCore cfg σ' i dirs
 

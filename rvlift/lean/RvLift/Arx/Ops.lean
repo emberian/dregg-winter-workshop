@@ -758,4 +758,105 @@ theorem ext_res {op : LOp} {inp : List Word} {b : B} (hl : inp.length = b.nin) {
   · have r := and_res (s0 := s0) hl h hx trivial
     simp only [LOp.ext]; rw [zext_and]; exact r
 
+/-! ## Table lookups -/
+
+theorem mem_bitList : ∀ (l : List Word), (∀ x ∈ l, x = 0 ∨ x = 1) → l ∈ bitList l.length
+  | [], _ => by simp [bitList]
+  | x :: l, h => by
+    simp only [bitList, List.length_cons, List.mem_flatMap, List.mem_cons, List.mem_nil_iff, or_false]
+    refine ⟨l, mem_bitList l (fun y hy => h y (List.mem_cons_of_mem _ hy)), ?_⟩
+    rcases h x (List.mem_cons_self ..) with rfl | rfl <;> simp
+
+def bitsOf (v : Word) (ps : List Nat) : List Word := ps.map fun p => (v >>> p) &&& 1
+
+theorem getLsbD_foldl_or {β : Type} (f : β → Word) (t : Nat) :
+    ∀ (l : List β) (a : Word), (l.foldl (fun acc x => acc ||| f x) a).getLsbD t = (a.getLsbD t || l.any fun x => (f x).getLsbD t)
+  | [], a => by simp
+  | x :: l, a => by
+    simp only [List.foldl_cons, List.any_cons]
+    rw [getLsbD_foldl_or f t l, BitVec.getLsbD_or, Bool.or_assoc]
+
+theorem any_zip_self {β : Type} (f : Nat → β) (g : Nat × β → Bool) :
+    ∀ (ps : List Nat), (ps.zip (ps.map f)).any g = ps.any fun p => g (p, f p)
+  | [] => rfl
+  | p :: ps => by simp only [List.map_cons, List.zip_cons_cons, List.any_cons, any_zip_self f g ps]
+
+theorem bit_shift_one (v : Word) (p t : Nat) (ht : t < 64) :
+    (((v >>> p) &&& 1) <<< p).getLsbD t = (decide (t = p) && v.getLsbD t) := by
+  simp only [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight]
+  by_cases h : t = p
+  · subst h; simp [ht]
+  · simp only [h, decide_false, Bool.false_and]
+    by_cases h2 : t < p
+    · simp [h2]
+    · have : t - p ≠ 0 := by omega
+      simp [BitVec.getLsbD_one, this]
+
+theorem assemble_bits (v m : Word) (hv : v &&& ~~~m = 0) : assemble (posOf m) (bitsOf v (posOf m)) = v := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro t ht
+  have hz := (mask_iff v m).1 hv
+  simp only [assemble, bitsOf]
+  rw [getLsbD_foldl_or (fun pb : Nat × Word => pb.2 <<< pb.1) t, any_zip_self]
+  simp only [bit_shift_one v _ t ht, show (0 : Word).getLsbD t = false from by simp, Bool.false_or]
+  cases hvt : v.getLsbD t
+  · simp
+  · rw [List.any_eq_true]
+    exact ⟨t, by simp [posOf, ht, hz t hvt], by simp⟩
+
+section block
+variable {inp : List Word}
+
+theorem bits_res {b : B} (hl : inp.length = b.nin) {r : Nat} (hr : r < (b.vals inp).length) :
+    ∀ ps : List Nat, b.Ext (b.bits r ps).1 ∧ (∀ q ∈ (b.bits r ps).2, q < ((b.bits r ps).1.vals inp).length) ∧
+      (b.bits r ps).2.map (fun q => ((b.bits r ps).1.vals inp).getD q 0) = bitsOf ((b.vals inp).getD r 0) ps ∧
+      ∀ j < (b.vals inp).length, ((b.bits r ps).1.vals inp).getD j 0 = (b.vals inp).getD j 0
+  | [] => ⟨B.Ext.refl _, by simp [B.bits], by simp [B.bits, bitsOf], fun _ _ => rfl⟩
+  | p :: ps => by
+    simp only [B.bits]
+    generalize hP1 : b.push (.lin 0 [(r, .shr p)]) = P1
+    obtain ⟨a1, a2, a3, a4, a5⟩ := hP1 ▸ push_spec hl (.lin 0 [(r, .shr p)])
+    generalize hP2 : P1.1.push (.andc P1.2 1) = P2
+    obtain ⟨c1, c2, c3, c4, c5⟩ := hP2 ▸ push_spec a2 (.andc P1.2 1)
+    have l1 : (P1.1.vals inp).length = (b.vals inp).length + 1 := by rw [← hP1]; exact push_len hl _
+    have l2 : (P2.1.vals inp).length = (P1.1.vals inp).length + 1 := by rw [← hP2]; exact push_len a2 _
+    have vq : (P2.1.vals inp).getD P2.2 0 = ((b.vals inp).getD r 0 >>> p) &&& 1 := by
+      rw [c4]; simp only [evalOp]; rw [a4]; simp [evalOp, linVal, Sh.eval]
+    have vr : (P2.1.vals inp).getD r 0 = (b.vals inp).getD r 0 := by rw [c5 r (by omega), a5 r hr]
+    obtain ⟨i1, i2, i3, i4⟩ := bits_res (b := P2.1) (r := r) c2 (by omega) ps
+    refine ⟨a1.trans (c1.trans i1), fun q hq => ?_, ?_, fun j hj => ?_⟩
+    · simp only [List.mem_cons] at hq
+      rcases hq with rfl | hq
+      · obtain ⟨t, ht⟩ := i1.vals (inp := inp); rw [ht]; simp; omega
+      · exact i2 q hq
+    · simp only [List.map_cons, bitsOf] at i3 ⊢
+      rw [i4 _ c3, vq, i3, vr]
+    · rw [i4 j (by omega), c5 j (by omega), a5 j hj]
+
+theorem block_res {b : B} (hl : inp.length = b.nin) {ins : List Nat} {ops : List AOp}
+    (hins : ∀ i ∈ ins, i < (b.vals inp).length) (hwf : OpsWF ins.length ops) (hne : ops ≠ []) :
+    b.Ext (b.block ins ops).1 ∧ (b.block ins ops).2 < ((b.block ins ops).1.vals inp).length ∧
+      ((b.block ins ops).1.vals inp).getD (b.block ins ops).2 0 =
+        (evalOps (ins.map fun i => (b.vals inp).getD i 0) ops).getD (ins.length + ops.length - 1) 0 := by
+  have hv : (b.block ins ops).1.vals inp =
+      b.vals inp ++ (evalOps (ins.map fun i => (b.vals inp).getD i 0) ops).drop ins.length := by
+    simp only [B.block, B.vals, Array.toList_append, List.toList_toArray, evalOps_append]
+    have := evalOps_relocate (vs := evalOps inp b.ops.toList) hins ops [] (by simpa using hwf)
+    simp only [List.append_nil] at this
+    rw [show b.nin + b.ops.size = (evalOps inp b.ops.toList).length by
+      rw [evalOps_length, hl, Array.length_toList]]
+    exact this
+  have hlen : ops.length ≥ 1 := by cases ops <;> simp_all
+  have hL : (b.vals inp).length = b.nin + b.ops.size := B.vals_length hl
+  refine ⟨⟨rfl, relocate ins (b.nin + b.ops.size) ops, by simp [B.block]⟩, ?_, ?_⟩
+  · rw [hv]; simp only [List.length_append, List.length_drop, evalOps_length, List.length_map, B.block]; omega
+  · rw [hv]; simp only [B.block]
+    rw [getD_append_len' (by omega), getD_drop]
+    congr 1; omega
+where
+  getD_append_len' {vs t : List Word} {i : Nat} (h : vs.length ≤ i) : (vs ++ t).getD i 0 = t.getD (i - vs.length) 0 := by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_append_right h, ← List.getD_eq_getElem?_getD]
+
+end block
+
 end RvLift.Arx
