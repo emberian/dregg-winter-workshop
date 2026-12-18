@@ -9,7 +9,7 @@
 //! round by round; the width is `0` exactly when there are no rounds.
 
 use crate::merkle::{BIN_DIGEST_BYTES, BinDigest, DigestWidth};
-use crate::{BIN_EXT_BYTES, BinExt, GF2_64};
+use crate::{BIN_EXT_BYTES, BinExt, ChallengeField, GF2_64};
 
 /// The bytes of a count or a length.
 pub const COUNT_BYTES: usize = 8;
@@ -50,11 +50,11 @@ impl Writer {
         xs.iter().for_each(|&x| self.gf64(x));
     }
 
-    pub fn ext(&mut self, e: BinExt) {
-        self.0.extend_from_slice(&e.to_bytes());
+    pub fn ext<E: ChallengeField>(&mut self, e: E) {
+        self.0.extend_from_slice(ChallengeField::to_bytes(e).as_ref());
     }
 
-    pub fn exts(&mut self, es: &[BinExt]) {
+    pub fn exts<E: ChallengeField>(&mut self, es: &[E]) {
         es.iter().for_each(|&e| self.ext(e));
     }
 
@@ -155,14 +155,24 @@ impl<'a> Reader<'a> {
     }
 
     pub fn ext(&mut self) -> Option<BinExt> {
-        Some(BinExt::from_bytes(self.take(BIN_EXT_BYTES)?.try_into().ok()?))
+        self.field()
     }
 
     pub fn exts(&mut self, n: usize) -> Option<Vec<BinExt>> {
-        if self.0.len() < n.checked_mul(BIN_EXT_BYTES)? {
+        self.fields(n)
+    }
+
+    /// An element of the challenge field `E`, [`ChallengeField::BYTES`] bytes.
+    pub fn field<E: ChallengeField>(&mut self) -> Option<E> {
+        Some(E::from_bytes(self.take(E::BYTES)?))
+    }
+
+    /// `n` elements of `E`, refused before reading when fewer bytes are left.
+    pub fn fields<E: ChallengeField>(&mut self, n: usize) -> Option<Vec<E>> {
+        if self.0.len() < n.checked_mul(E::BYTES)? {
             return None;
         }
-        (0..n).map(|_| self.ext()).collect()
+        (0..n).map(|_| self.field()).collect()
     }
 
     pub fn digest(&mut self) -> Option<BinDigest> {

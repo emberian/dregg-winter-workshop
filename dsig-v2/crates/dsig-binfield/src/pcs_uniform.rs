@@ -341,7 +341,7 @@ pub(super) fn first_stage(
     coeffs: &[GF2_64],
     monos: &[(StreamingEq, BinExt)],
     phi: &PhiLut,
-    extra: Option<&WordDual>,
+    extra: Option<&WordDual<BinExt>>,
     folds: &[(BinExt, BinExt)],
     subs: &Subspaces,
 ) -> (Vec<[BinExt; 4]>, Vec<BinExt>) {

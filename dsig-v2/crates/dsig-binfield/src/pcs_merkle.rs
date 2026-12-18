@@ -58,9 +58,9 @@ impl MerkleOpeningCheck<'_> {
         })
     }
 
-    pub(super) fn verify_ext(self, fibers: &[BinExt]) -> Result<(), BinPcsError> {
+    pub(super) fn verify_ext<E: ChallengeField>(self, fibers: &[E]) -> Result<(), BinPcsError> {
         self.verify(fibers, |fiber| {
-            fiber.iter().flat_map(|v| v.to_bytes()).collect()
+            fiber.iter().flat_map(|v| ChallengeField::to_bytes(*v).as_ref().to_vec()).collect()
         })
     }
 

@@ -1,8 +1,8 @@
-//! Binary-characteristic multilinear helpers over [`GF2_64`], [`BinExt`], and packed bit-tables.
+//! Binary-characteristic multilinear helpers over [`GF2_64`], a challenge field `E` ([`ChallengeField`]),
 //!
 //! Generic multilinear operations ([`eq_table`], [`eq_eval`], [`fold`], [`mle_eval`],
 //! [`interpolate_at`]) are re-exported directly from [`dsig_field::poly`]; this module retains
-//! only the packed-bit byte-LUT evaluator, base-to-extension `GF2_64 -> BinExt` folding, and the
+//! only the packed-bit byte-LUT evaluator, base-to-extension `GF2_64 -> E` folding, and the
 //! multiplication-free binary Möbius/zeta transform.
 
 pub use dsig_field::poly::{
@@ -11,7 +11,7 @@ pub use dsig_field::poly::{
 
 use dsig_field::par;
 
-use crate::ext::{BinExt, dot, fold_gf64_slice, mul_add_slice};
+use crate::ext::{BinExt, ChallengeField, dot, fold_gf64_slice, mul_add_slice};
 use crate::gf64::GF2_64;
 
 /// Transpose a 64 x 64 bit matrix in-place: bit `c` of word `r` moves to bit `r` of word `c`.
@@ -32,23 +32,23 @@ pub fn transpose64(a: &mut [u64; 64]) {
     }
 }
 
-/// Packed `GF(2)`-linear evaluator `word: u64 -> sum_{b=0..64} bit_b(word) * weights[b]` in `BinExt`.
+/// Packed `GF(2)`-linear evaluator `word: u64 -> sum_{b=0..64} bit_b(word) * weights[b]` in `E`.
 ///
 /// On `x86_64` with `AVX-512F + VL + BW + VBMI + GFNI` (or `AVX2 + GFNI`), stores a compact
 /// 2.5 KiB 64-byte-aligned bit-matrix (`mats[in_byte][limb]`) and evaluates 8 words in lockstep
 /// via `vgf2p8affineqb`, skipping bytes with zero weights or zero inputs. Otherwise falls back to
 /// a sparse-aware 8-byte lookup table.
-pub struct WordBitMap {
-    inner: WordBitMapInner,
+pub struct WordBitMap<E = BinExt> {
+    inner: WordBitMapInner<E>,
 }
 
-enum WordBitMapInner {
+enum WordBitMapInner<E> {
     #[cfg(target_arch = "x86_64")]
     Gfni(Box<GfniWordMat>),
     #[cfg(target_arch = "x86_64")]
     Avx2Gfni(Box<GfniWordMat>),
     Table {
-        tab: Box<[[BinExt; 256]; 8]>,
+        tab: Box<[[E; 256]; 8]>,
         nonzero_bytes: u8,
     },
 }
@@ -96,14 +96,14 @@ pub fn pack_gfni_8x8(cols: [u8; 8]) -> u64 {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn build_gfni_word_mat(weights: &[BinExt; 64], nonzero_bytes: u8) -> Box<GfniWordMat> {
+fn build_gfni_word_mat<E: ChallengeField>(weights: &[E; 64], nonzero_bytes: u8) -> Box<GfniWordMat> {
     let mut mat = Box::new(GfniWordMat { mats: [[[0u64; 8]; 5]; 8], nonzero_bytes });
     let mut mask = nonzero_bytes;
     while mask != 0 {
         let p = mask.trailing_zeros() as usize;
         mask &= mask - 1;
-        for limb in 0..5 {
-            let ws: [u64; 8] = core::array::from_fn(|b| weights[8 * p + b].0[limb].0);
+        for limb in 0..E::WORDS {
+            let ws: [u64; 8] = core::array::from_fn(|b| weights[8 * p + b].words()[limb].0);
             for o in 0..8 {
                 let sh = 8 * o;
                 let cols = [
@@ -125,10 +125,10 @@ fn build_gfni_word_mat(weights: &[BinExt; 64], nonzero_bytes: u8) -> Box<GfniWor
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512vbmi,gfni")]
-unsafe fn eval_gfni_one(mat: &GfniWordMat, word: u64) -> BinExt {
+unsafe fn eval_gfni_one<E: ChallengeField>(mat: &GfniWordMat, word: u64) -> E {
     use core::arch::x86_64::*;
     if word == 0 || mat.nonzero_bytes == 0 {
-        return BinExt::ZERO;
+        return E::ZERO;
     }
     let mut acc = [_mm512_setzero_si512(); 5];
     let mut mask = mat.nonzero_bytes;
@@ -140,25 +140,25 @@ unsafe fn eval_gfni_one(mat: &GfniWordMat, word: u64) -> BinExt {
             continue;
         }
         let vp = _mm512_set1_epi8(b as i8);
-        for limb in 0..5 {
+        for limb in 0..E::WORDS {
             // SAFETY: `GfniWordMat` is 64-byte aligned and each `[u64; 8]` is 64 bytes.
             let m = unsafe { _mm512_load_si512(mat.mats[p][limb].as_ptr().cast()) };
             acc[limb] = _mm512_xor_si512(acc[limb], _mm512_gf2p8affine_epi64_epi8::<0>(vp, m));
         }
     }
     let mut out = [GF2_64::ZERO; 5];
-    for limb in 0..5 {
+    for limb in 0..E::WORDS {
         out[limb] = GF2_64(_mm_cvtsi128_si64(_mm512_cvtepi64_epi8(acc[limb])) as u64);
     }
-    BinExt(out)
+    E::from_words(&out[..E::WORDS])
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512vbmi,gfni")]
-unsafe fn eval_gfni_8(mat: &GfniWordMat, words: &[u64; 8]) -> [BinExt; 8] {
+unsafe fn eval_gfni_8<E: ChallengeField>(mat: &GfniWordMat, words: &[u64; 8]) -> [E; 8] {
     use core::arch::x86_64::*;
     if mat.nonzero_bytes == 0 {
-        return [BinExt::ZERO; 8];
+        return [E::ZERO; 8];
     }
     // SAFETY: `TRANSPOSE_8X8_BYTES` is 64-byte aligned and `words` is 64 readable bytes.
     let (tidx, wv) = unsafe {
@@ -182,36 +182,30 @@ unsafe fn eval_gfni_8(mat: &GfniWordMat, words: &[u64; 8]) -> [BinExt; 8] {
             continue;
         }
         let vp = _mm512_set1_epi64(bp as i64);
-        for limb in 0..5 {
+        for limb in 0..E::WORDS {
             // SAFETY: `GfniWordMat` is 64-byte aligned.
             let m = unsafe { _mm512_load_si512(mat.mats[p][limb].as_ptr().cast()) };
             acc[limb] = _mm512_xor_si512(acc[limb], _mm512_gf2p8affine_epi64_epi8::<0>(vp, m));
         }
     }
     let mut limb_buf = [[0u64; 8]; 5];
-    for limb in 0..5 {
+    for limb in 0..E::WORDS {
         let tr_out = _mm512_permutexvar_epi8(tidx, acc[limb]);
         // SAFETY: `limb_buf[limb]` is 64 writable bytes.
         unsafe { _mm512_storeu_si512(limb_buf[limb].as_mut_ptr().cast(), tr_out) };
     }
     core::array::from_fn(|k| {
-        BinExt([
-            GF2_64(limb_buf[0][k]),
-            GF2_64(limb_buf[1][k]),
-            GF2_64(limb_buf[2][k]),
-            GF2_64(limb_buf[3][k]),
-            GF2_64(limb_buf[4][k]),
-        ])
+        E::from_words(&[GF2_64(limb_buf[0][k]), GF2_64(limb_buf[1][k]), GF2_64(limb_buf[2][k]), GF2_64(limb_buf[3][k]), GF2_64(limb_buf[4][k])][..E::WORDS])
     })
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512vbmi,gfni")]
-unsafe fn eval_gfni_8_pair(m0: &GfniWordMat, m1: &GfniWordMat, words: &[u64; 8]) -> ([BinExt; 8], [BinExt; 8]) {
+unsafe fn eval_gfni_8_pair<E: ChallengeField>(m0: &GfniWordMat, m1: &GfniWordMat, words: &[u64; 8]) -> ([E; 8], [E; 8]) {
     use core::arch::x86_64::*;
     let union_mask = m0.nonzero_bytes | m1.nonzero_bytes;
     if union_mask == 0 {
-        return ([BinExt::ZERO; 8], [BinExt::ZERO; 8]);
+        return ([E::ZERO; 8], [E::ZERO; 8]);
     }
     // SAFETY: `TRANSPOSE_8X8_BYTES` is 64-byte aligned and `words` is 64 readable bytes.
     let (tidx, wv) = unsafe {
@@ -237,13 +231,13 @@ unsafe fn eval_gfni_8_pair(m0: &GfniWordMat, m1: &GfniWordMat, words: &[u64; 8])
         }
         let vp = _mm512_set1_epi64(bp as i64);
         if (m0.nonzero_bytes >> p) & 1 != 0 {
-            for limb in 0..5 {
+            for limb in 0..E::WORDS {
                 let m = unsafe { _mm512_load_si512(m0.mats[p][limb].as_ptr().cast()) };
                 acc0[limb] = _mm512_xor_si512(acc0[limb], _mm512_gf2p8affine_epi64_epi8::<0>(vp, m));
             }
         }
         if (m1.nonzero_bytes >> p) & 1 != 0 {
-            for limb in 0..5 {
+            for limb in 0..E::WORDS {
                 let m = unsafe { _mm512_load_si512(m1.mats[p][limb].as_ptr().cast()) };
                 acc1[limb] = _mm512_xor_si512(acc1[limb], _mm512_gf2p8affine_epi64_epi8::<0>(vp, m));
             }
@@ -251,21 +245,15 @@ unsafe fn eval_gfni_8_pair(m0: &GfniWordMat, m1: &GfniWordMat, words: &[u64; 8])
     }
     let mut b0 = [[0u64; 8]; 5];
     let mut b1 = [[0u64; 8]; 5];
-    for limb in 0..5 {
+    for limb in 0..E::WORDS {
         unsafe {
             _mm512_storeu_si512(b0[limb].as_mut_ptr().cast(), _mm512_permutexvar_epi8(tidx, acc0[limb]));
             _mm512_storeu_si512(b1[limb].as_mut_ptr().cast(), _mm512_permutexvar_epi8(tidx, acc1[limb]));
         }
     }
-    let pack = |buf: &[[u64; 8]; 5]| -> [BinExt; 8] {
+    let pack = |buf: &[[u64; 8]; 5]| -> [E; 8] {
         core::array::from_fn(|k| {
-            BinExt([
-                GF2_64(buf[0][k]),
-                GF2_64(buf[1][k]),
-                GF2_64(buf[2][k]),
-                GF2_64(buf[3][k]),
-                GF2_64(buf[4][k]),
-            ])
+            E::from_words(&[GF2_64(buf[0][k]), GF2_64(buf[1][k]), GF2_64(buf[2][k]), GF2_64(buf[3][k]), GF2_64(buf[4][k])][..E::WORDS])
         })
     };
     (pack(&b0), pack(&b1))
@@ -273,16 +261,16 @@ unsafe fn eval_gfni_8_pair(m0: &GfniWordMat, m1: &GfniWordMat, words: &[u64; 8])
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512vbmi,gfni")]
-unsafe fn eval_gfni_8_triple(
+unsafe fn eval_gfni_8_triple<E: ChallengeField>(
     m0: &GfniWordMat,
     m1: &GfniWordMat,
     m2: &GfniWordMat,
     words: &[u64; 8],
-) -> ([BinExt; 8], [BinExt; 8], [BinExt; 8]) {
+) -> ([E; 8], [E; 8], [E; 8]) {
     use core::arch::x86_64::*;
     let union_mask = m0.nonzero_bytes | m1.nonzero_bytes | m2.nonzero_bytes;
     if union_mask == 0 {
-        return ([BinExt::ZERO; 8], [BinExt::ZERO; 8], [BinExt::ZERO; 8]);
+        return ([E::ZERO; 8], [E::ZERO; 8], [E::ZERO; 8]);
     }
     // SAFETY: `TRANSPOSE_8X8_BYTES` is 64-byte aligned and `words` is 64 readable bytes.
     let (tidx, wv) = unsafe {
@@ -309,19 +297,19 @@ unsafe fn eval_gfni_8_triple(
         }
         let vp = _mm512_set1_epi64(bp as i64);
         if (m0.nonzero_bytes >> p) & 1 != 0 {
-            for limb in 0..5 {
+            for limb in 0..E::WORDS {
                 let m = unsafe { _mm512_load_si512(m0.mats[p][limb].as_ptr().cast()) };
                 acc0[limb] = _mm512_xor_si512(acc0[limb], _mm512_gf2p8affine_epi64_epi8::<0>(vp, m));
             }
         }
         if (m1.nonzero_bytes >> p) & 1 != 0 {
-            for limb in 0..5 {
+            for limb in 0..E::WORDS {
                 let m = unsafe { _mm512_load_si512(m1.mats[p][limb].as_ptr().cast()) };
                 acc1[limb] = _mm512_xor_si512(acc1[limb], _mm512_gf2p8affine_epi64_epi8::<0>(vp, m));
             }
         }
         if (m2.nonzero_bytes >> p) & 1 != 0 {
-            for limb in 0..5 {
+            for limb in 0..E::WORDS {
                 let m = unsafe { _mm512_load_si512(m2.mats[p][limb].as_ptr().cast()) };
                 acc2[limb] = _mm512_xor_si512(acc2[limb], _mm512_gf2p8affine_epi64_epi8::<0>(vp, m));
             }
@@ -330,22 +318,16 @@ unsafe fn eval_gfni_8_triple(
     let mut b0 = [[0u64; 8]; 5];
     let mut b1 = [[0u64; 8]; 5];
     let mut b2 = [[0u64; 8]; 5];
-    for limb in 0..5 {
+    for limb in 0..E::WORDS {
         unsafe {
             _mm512_storeu_si512(b0[limb].as_mut_ptr().cast(), _mm512_permutexvar_epi8(tidx, acc0[limb]));
             _mm512_storeu_si512(b1[limb].as_mut_ptr().cast(), _mm512_permutexvar_epi8(tidx, acc1[limb]));
             _mm512_storeu_si512(b2[limb].as_mut_ptr().cast(), _mm512_permutexvar_epi8(tidx, acc2[limb]));
         }
     }
-    let pack = |buf: &[[u64; 8]; 5]| -> [BinExt; 8] {
+    let pack = |buf: &[[u64; 8]; 5]| -> [E; 8] {
         core::array::from_fn(|k| {
-            BinExt([
-                GF2_64(buf[0][k]),
-                GF2_64(buf[1][k]),
-                GF2_64(buf[2][k]),
-                GF2_64(buf[3][k]),
-                GF2_64(buf[4][k]),
-            ])
+            E::from_words(&[GF2_64(buf[0][k]), GF2_64(buf[1][k]), GF2_64(buf[2][k]), GF2_64(buf[3][k]), GF2_64(buf[4][k])][..E::WORDS])
         })
     };
     (pack(&b0), pack(&b1), pack(&b2))
@@ -379,10 +361,10 @@ unsafe fn transpose_8x8_bytes_avx2(lo_y: core::arch::x86_64::__m256i, hi_y: core
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,gfni")]
-unsafe fn eval_avx2_gfni_one(mat: &GfniWordMat, word: u64) -> BinExt {
+unsafe fn eval_avx2_gfni_one<E: ChallengeField>(mat: &GfniWordMat, word: u64) -> E {
     use core::arch::x86_64::*;
     if word == 0 || mat.nonzero_bytes == 0 {
-        return BinExt::ZERO;
+        return E::ZERO;
     }
     let mut acc_lo = [_mm256_setzero_si256(); 5];
     let mut acc_hi = [_mm256_setzero_si256(); 5];
@@ -395,7 +377,7 @@ unsafe fn eval_avx2_gfni_one(mat: &GfniWordMat, word: u64) -> BinExt {
             continue;
         }
         let vp = _mm256_set1_epi8(b as i8);
-        for limb in 0..5 {
+        for limb in 0..E::WORDS {
             // SAFETY: `GfniWordMat` is 64-byte aligned and each `[u64; 8]` is two 32-byte halves.
             let (m_lo, m_hi) = unsafe {
                 (
@@ -412,7 +394,7 @@ unsafe fn eval_avx2_gfni_one(mat: &GfniWordMat, word: u64) -> BinExt {
         0, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
     );
     let mut out = [GF2_64::ZERO; 5];
-    for limb in 0..5 {
+    for limb in 0..E::WORDS {
         let p_lo = _mm256_shuffle_epi8(acc_lo[limb], shuf2);
         let p_hi = _mm256_shuffle_epi8(acc_hi[limb], shuf2);
         let b01 = (_mm256_extract_epi16::<0>(p_lo) as u64) & 0xFFFF;
@@ -421,15 +403,15 @@ unsafe fn eval_avx2_gfni_one(mat: &GfniWordMat, word: u64) -> BinExt {
         let b67 = (_mm256_extract_epi16::<8>(p_hi) as u64) & 0xFFFF;
         out[limb] = GF2_64(b01 | (b23 << 16) | (b45 << 32) | (b67 << 48));
     }
-    BinExt(out)
+    E::from_words(&out[..E::WORDS])
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,gfni")]
-unsafe fn eval_avx2_gfni_8(mat: &GfniWordMat, words: &[u64; 8]) -> [BinExt; 8] {
+unsafe fn eval_avx2_gfni_8<E: ChallengeField>(mat: &GfniWordMat, words: &[u64; 8]) -> [E; 8] {
     use core::arch::x86_64::*;
     if mat.nonzero_bytes == 0 {
-        return [BinExt::ZERO; 8];
+        return [E::ZERO; 8];
     }
     // SAFETY: `words` is 64 readable bytes.
     let (w_lo, w_hi) = unsafe {
@@ -451,7 +433,7 @@ unsafe fn eval_avx2_gfni_8(mat: &GfniWordMat, words: &[u64; 8]) -> [BinExt; 8] {
             continue;
         }
         let vp = _mm256_set1_epi64x(bp as i64);
-        for limb in 0..5 {
+        for limb in 0..E::WORDS {
             // SAFETY: `GfniWordMat` is 64-byte aligned.
             let (m_lo, m_hi) = unsafe {
                 (
@@ -467,23 +449,17 @@ unsafe fn eval_avx2_gfni_8(mat: &GfniWordMat, words: &[u64; 8]) -> [BinExt; 8] {
         transpose_8x8_bytes_avx2(acc_lo[limb], acc_hi[limb])
     });
     core::array::from_fn(|k| {
-        BinExt([
-            GF2_64(limb_buf[0][k]),
-            GF2_64(limb_buf[1][k]),
-            GF2_64(limb_buf[2][k]),
-            GF2_64(limb_buf[3][k]),
-            GF2_64(limb_buf[4][k]),
-        ])
+        E::from_words(&[GF2_64(limb_buf[0][k]), GF2_64(limb_buf[1][k]), GF2_64(limb_buf[2][k]), GF2_64(limb_buf[3][k]), GF2_64(limb_buf[4][k])][..E::WORDS])
     })
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,gfni")]
-unsafe fn eval_avx2_gfni_8_pair(m0: &GfniWordMat, m1: &GfniWordMat, words: &[u64; 8]) -> ([BinExt; 8], [BinExt; 8]) {
+unsafe fn eval_avx2_gfni_8_pair<E: ChallengeField>(m0: &GfniWordMat, m1: &GfniWordMat, words: &[u64; 8]) -> ([E; 8], [E; 8]) {
     use core::arch::x86_64::*;
     let union_mask = m0.nonzero_bytes | m1.nonzero_bytes;
     if union_mask == 0 {
-        return ([BinExt::ZERO; 8], [BinExt::ZERO; 8]);
+        return ([E::ZERO; 8], [E::ZERO; 8]);
     }
     // SAFETY: `words` is 64 readable bytes.
     let (w_lo, w_hi) = unsafe {
@@ -508,7 +484,7 @@ unsafe fn eval_avx2_gfni_8_pair(m0: &GfniWordMat, m1: &GfniWordMat, words: &[u64
         }
         let vp = _mm256_set1_epi64x(bp as i64);
         if (m0.nonzero_bytes >> p) & 1 != 0 {
-            for limb in 0..5 {
+            for limb in 0..E::WORDS {
                 let (ml, mh) = unsafe {
                     (
                         _mm256_load_si256(m0.mats[p][limb].as_ptr().cast()),
@@ -520,7 +496,7 @@ unsafe fn eval_avx2_gfni_8_pair(m0: &GfniWordMat, m1: &GfniWordMat, words: &[u64
             }
         }
         if (m1.nonzero_bytes >> p) & 1 != 0 {
-            for limb in 0..5 {
+            for limb in 0..E::WORDS {
                 let (ml, mh) = unsafe {
                     (
                         _mm256_load_si256(m1.mats[p][limb].as_ptr().cast()),
@@ -534,9 +510,9 @@ unsafe fn eval_avx2_gfni_8_pair(m0: &GfniWordMat, m1: &GfniWordMat, words: &[u64
     }
     let b0: [[u64; 8]; 5] = core::array::from_fn(|limb| unsafe { transpose_8x8_bytes_avx2(acc0_lo[limb], acc0_hi[limb]) });
     let b1: [[u64; 8]; 5] = core::array::from_fn(|limb| unsafe { transpose_8x8_bytes_avx2(acc1_lo[limb], acc1_hi[limb]) });
-    let pack = |buf: &[[u64; 8]; 5]| -> [BinExt; 8] {
+    let pack = |buf: &[[u64; 8]; 5]| -> [E; 8] {
         core::array::from_fn(|k| {
-            BinExt([GF2_64(buf[0][k]), GF2_64(buf[1][k]), GF2_64(buf[2][k]), GF2_64(buf[3][k]), GF2_64(buf[4][k])])
+            E::from_words(&[GF2_64(buf[0][k]), GF2_64(buf[1][k]), GF2_64(buf[2][k]), GF2_64(buf[3][k]), GF2_64(buf[4][k])][..E::WORDS])
         })
     };
     (pack(&b0), pack(&b1))
@@ -544,16 +520,16 @@ unsafe fn eval_avx2_gfni_8_pair(m0: &GfniWordMat, m1: &GfniWordMat, words: &[u64
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,gfni")]
-unsafe fn eval_avx2_gfni_8_triple(
+unsafe fn eval_avx2_gfni_8_triple<E: ChallengeField>(
     m0: &GfniWordMat,
     m1: &GfniWordMat,
     m2: &GfniWordMat,
     words: &[u64; 8],
-) -> ([BinExt; 8], [BinExt; 8], [BinExt; 8]) {
+) -> ([E; 8], [E; 8], [E; 8]) {
     use core::arch::x86_64::*;
     let union_mask = m0.nonzero_bytes | m1.nonzero_bytes | m2.nonzero_bytes;
     if union_mask == 0 {
-        return ([BinExt::ZERO; 8], [BinExt::ZERO; 8], [BinExt::ZERO; 8]);
+        return ([E::ZERO; 8], [E::ZERO; 8], [E::ZERO; 8]);
     }
     // SAFETY: `words` is 64 readable bytes.
     let (w_lo, w_hi) = unsafe {
@@ -580,7 +556,7 @@ unsafe fn eval_avx2_gfni_8_triple(
         }
         let vp = _mm256_set1_epi64x(bp as i64);
         if (m0.nonzero_bytes >> p) & 1 != 0 {
-            for limb in 0..5 {
+            for limb in 0..E::WORDS {
                 let (ml, mh) = unsafe {
                     (
                         _mm256_load_si256(m0.mats[p][limb].as_ptr().cast()),
@@ -592,7 +568,7 @@ unsafe fn eval_avx2_gfni_8_triple(
             }
         }
         if (m1.nonzero_bytes >> p) & 1 != 0 {
-            for limb in 0..5 {
+            for limb in 0..E::WORDS {
                 let (ml, mh) = unsafe {
                     (
                         _mm256_load_si256(m1.mats[p][limb].as_ptr().cast()),
@@ -604,7 +580,7 @@ unsafe fn eval_avx2_gfni_8_triple(
             }
         }
         if (m2.nonzero_bytes >> p) & 1 != 0 {
-            for limb in 0..5 {
+            for limb in 0..E::WORDS {
                 let (ml, mh) = unsafe {
                     (
                         _mm256_load_si256(m2.mats[p][limb].as_ptr().cast()),
@@ -619,17 +595,17 @@ unsafe fn eval_avx2_gfni_8_triple(
     let b0: [[u64; 8]; 5] = core::array::from_fn(|limb| unsafe { transpose_8x8_bytes_avx2(acc0_lo[limb], acc0_hi[limb]) });
     let b1: [[u64; 8]; 5] = core::array::from_fn(|limb| unsafe { transpose_8x8_bytes_avx2(acc1_lo[limb], acc1_hi[limb]) });
     let b2: [[u64; 8]; 5] = core::array::from_fn(|limb| unsafe { transpose_8x8_bytes_avx2(acc2_lo[limb], acc2_hi[limb]) });
-    let pack = |buf: &[[u64; 8]; 5]| -> [BinExt; 8] {
+    let pack = |buf: &[[u64; 8]; 5]| -> [E; 8] {
         core::array::from_fn(|k| {
-            BinExt([GF2_64(buf[0][k]), GF2_64(buf[1][k]), GF2_64(buf[2][k]), GF2_64(buf[3][k]), GF2_64(buf[4][k])])
+            E::from_words(&[GF2_64(buf[0][k]), GF2_64(buf[1][k]), GF2_64(buf[2][k]), GF2_64(buf[3][k]), GF2_64(buf[4][k])][..E::WORDS])
         })
     };
     (pack(&b0), pack(&b1), pack(&b2))
 }
 
-fn build_table_word_map(weights: &[BinExt; 64], nonzero_bytes: u8) -> (Box<[[BinExt; 256]; 8]>, u8) {
-    let mut tab: Box<[[BinExt; 256]; 8]> =
-        vec![[BinExt::ZERO; 256]; 8].into_boxed_slice().try_into().expect("8 rows");
+fn build_table_word_map<E: ChallengeField>(weights: &[E; 64], nonzero_bytes: u8) -> (Box<[[E; 256]; 8]>, u8) {
+    let mut tab: Box<[[E; 256]; 8]> =
+        vec![[E::ZERO; 256]; 8].into_boxed_slice().try_into().expect("8 rows");
     let mut mask = nonzero_bytes;
     while mask != 0 {
         let p = mask.trailing_zeros() as usize;
@@ -643,12 +619,12 @@ fn build_table_word_map(weights: &[BinExt; 64], nonzero_bytes: u8) -> (Box<[[Bin
 }
 
 #[inline(always)]
-fn eval_table_one(tab: &[[BinExt; 256]; 8], nonzero_bytes: u8, word: u64) -> BinExt {
+fn eval_table_one<E: ChallengeField>(tab: &[[E; 256]; 8], nonzero_bytes: u8, word: u64) -> E {
     if word == 0 || nonzero_bytes == 0 {
-        return BinExt::ZERO;
+        return E::ZERO;
     }
     let b = word.to_le_bytes();
-    let mut acc = BinExt::ZERO;
+    let mut acc = E::ZERO;
     let mut mask = nonzero_bytes;
     while mask != 0 {
         let p = mask.trailing_zeros() as usize;
@@ -658,12 +634,12 @@ fn eval_table_one(tab: &[[BinExt; 256]; 8], nonzero_bytes: u8, word: u64) -> Bin
     acc
 }
 
-impl WordBitMap {
+impl<E: ChallengeField> WordBitMap<E> {
     /// Construct a `WordBitMap` for the 64 bit weights `weights`.
-    pub fn new(weights: &[BinExt; 64]) -> Self {
+    pub fn new(weights: &[E; 64]) -> Self {
         let mut nonzero_bytes = 0u8;
         for p in 0..8 {
-            if weights[8 * p..8 * p + 8].iter().any(|&w| w != BinExt::ZERO) {
+            if weights[8 * p..8 * p + 8].iter().any(|&w| w != E::ZERO) {
                 nonzero_bytes |= 1u8 << p;
             }
         }
@@ -681,13 +657,13 @@ impl WordBitMap {
 
     /// Construct the AVX2+GFNI variant explicitly (for parity tests on AVX-512 hosts).
     #[cfg(all(test, target_arch = "x86_64"))]
-    fn new_avx2_gfni(weights: &[BinExt; 64]) -> Option<Self> {
+    fn new_avx2_gfni(weights: &[E; 64]) -> Option<Self> {
         if !crate::clmul::has_avx2_gfni() {
             return None;
         }
         let mut nonzero_bytes = 0u8;
         for p in 0..8 {
-            if weights[8 * p..8 * p + 8].iter().any(|&w| w != BinExt::ZERO) {
+            if weights[8 * p..8 * p + 8].iter().any(|&w| w != E::ZERO) {
                 nonzero_bytes |= 1u8 << p;
             }
         }
@@ -696,10 +672,10 @@ impl WordBitMap {
 
     /// Construct the portable byte-table variant explicitly (for parity tests).
     #[cfg(test)]
-    fn new_portable(weights: &[BinExt; 64]) -> Self {
+    fn new_portable(weights: &[E; 64]) -> Self {
         let mut nonzero_bytes = 0u8;
         for p in 0..8 {
-            if weights[8 * p..8 * p + 8].iter().any(|&w| w != BinExt::ZERO) {
+            if weights[8 * p..8 * p + 8].iter().any(|&w| w != E::ZERO) {
                 nonzero_bytes |= 1u8 << p;
             }
         }
@@ -709,7 +685,7 @@ impl WordBitMap {
 
     /// Evaluate on a single packed `u64` word.
     #[inline(always)]
-    pub fn eval(&self, word: u64) -> BinExt {
+    pub fn eval(&self, word: u64) -> E {
         match &self.inner {
             #[cfg(target_arch = "x86_64")]
             WordBitMapInner::Gfni(mat) => {
@@ -727,7 +703,7 @@ impl WordBitMap {
 
     /// Evaluate on 8 packed `u64` words simultaneously.
     #[inline(always)]
-    pub fn eval8(&self, words: &[u64; 8]) -> [BinExt; 8] {
+    pub fn eval8(&self, words: &[u64; 8]) -> [E; 8] {
         match &self.inner {
             #[cfg(target_arch = "x86_64")]
             WordBitMapInner::Gfni(mat) => {
@@ -747,7 +723,7 @@ impl WordBitMap {
 
     /// Evaluate two `WordBitMap`s simultaneously on the same 8 packed words (single input transpose).
     #[inline(always)]
-    pub fn eval8_pair(m0: &Self, m1: &Self, words: &[u64; 8]) -> ([BinExt; 8], [BinExt; 8]) {
+    pub fn eval8_pair(m0: &Self, m1: &Self, words: &[u64; 8]) -> ([E; 8], [E; 8]) {
         match (&m0.inner, &m1.inner) {
             #[cfg(target_arch = "x86_64")]
             (WordBitMapInner::Gfni(a), WordBitMapInner::Gfni(b)) => {
@@ -770,7 +746,7 @@ impl WordBitMap {
         m1: &Self,
         m2: &Self,
         words: &[u64; 8],
-    ) -> ([BinExt; 8], [BinExt; 8], [BinExt; 8]) {
+    ) -> ([E; 8], [E; 8], [E; 8]) {
         match (&m0.inner, &m1.inner, &m2.inner) {
             #[cfg(target_arch = "x86_64")]
             (WordBitMapInner::Gfni(a), WordBitMapInner::Gfni(b), WordBitMapInner::Gfni(c)) => {
@@ -787,10 +763,10 @@ impl WordBitMap {
     }
 }
 
-/// Fold variable 0 of a `GF2_64` table into `BinExt` at `r`.
-pub fn fold_gf64(v: &[GF2_64], r: BinExt) -> Vec<BinExt> {
+/// Fold variable 0 of a `GF2_64` table into `E` at `r`.
+pub fn fold_gf64<E: ChallengeField>(v: &[GF2_64], r: E) -> Vec<E> {
     let half = v.len() / 2;
-    let mut out = vec![BinExt::ZERO; half];
+    let mut out = vec![E::ZERO; half];
     par::for_each_chunk_mut(&mut out, 1 << 13, |off, chunk| {
         fold_gf64_slice(&v[2 * off..2 * (off + chunk.len())], r, chunk);
     });
@@ -798,10 +774,10 @@ pub fn fold_gf64(v: &[GF2_64], r: BinExt) -> Vec<BinExt> {
 }
 
 /// Multilinear extension of a `GF2_64` table at `point`.
-pub fn mle_eval_gf64(v: &[GF2_64], point: &[BinExt]) -> BinExt {
+pub fn mle_eval_gf64<E: ChallengeField>(v: &[GF2_64], point: &[E]) -> E {
     assert_eq!(v.len(), 1 << point.len());
     if point.is_empty() {
-        return BinExt::from_gf64(v[0]);
+        return E::from_gf64(v[0]);
     }
     let mut cur = fold_gf64(v, point[0]);
     for &r in &point[1..] {
@@ -813,18 +789,18 @@ pub fn mle_eval_gf64(v: &[GF2_64], point: &[BinExt]) -> BinExt {
 /// Multilinear extension of a packed `F_2` bit-table (`words` holds `2^point.len()` bits packed
 /// little-endian 64 bits per `u64`; for `point.len() < 6`, bits `0 .. (1 << point.len())` of
 /// `words[0]` are used).
-pub fn mle_eval_bits(words: &[u64], point: &[BinExt]) -> BinExt {
+pub fn mle_eval_bits<E: ChallengeField>(words: &[u64], point: &[E]) -> E {
     let n = point.len();
     if n <= 6 {
         let eq = eq_table(point);
         let w = words[0];
         return (0..1usize << n)
             .filter(|&i| (w >> i) & 1 == 1)
-            .fold(BinExt::ZERO, |acc, i| acc ^ eq[i]);
+            .fold(E::ZERO, |acc, i| acc ^ eq[i]);
     }
     assert_eq!(words.len(), 1 << (n - 6));
     let eq_lo = eq_table(&point[..6]);
-    let eq_lo_arr: &[BinExt; 64] = eq_lo.as_slice().try_into().expect("64 entries");
+    let eq_lo_arr: &[E; 64] = eq_lo.as_slice().try_into().expect("64 entries");
     let map = WordBitMap::new(eq_lo_arr);
     let eq_hi = eq_table(&point[6..]);
     const CHUNK: usize = 64;
@@ -832,13 +808,13 @@ pub fn mle_eval_bits(words: &[u64], point: &[BinExt]) -> BinExt {
     par::fold_range(
         blocks,
         32,
-        || BinExt::ZERO,
+        || E::ZERO,
         |acc, blk| {
             let lo = blk * CHUNK;
             let hi = (lo + CHUNK).min(words.len());
             let mut w_buf = [0u64; 8];
-            let mut s_buf = [BinExt::ZERO; CHUNK];
-            let mut e_buf = [BinExt::ZERO; CHUNK];
+            let mut s_buf = [E::ZERO; CHUNK];
+            let mut e_buf = [E::ZERO; CHUNK];
             let mut count = 0usize;
             let mut w_len = 0usize;
             for idx in lo..hi {
@@ -936,9 +912,9 @@ pub fn mobius_gf64(values: &mut [GF2_64]) {
     });
 }
 
-/// In-place binary Möbius / XOR transform over `{0, 1}^k` for `BinExt` (involution over `GF(2)`),
+/// In-place binary Möbius / XOR transform over `{0, 1}^k` for `E` (involution over `GF(2)`),
 /// parallelized across worker threads.
-pub fn xor_transform_ext(values: &mut [BinExt]) {
+pub fn xor_transform_ext<E: ChallengeField>(values: &mut [E]) {
     let n = values.len();
     assert!(n.is_power_of_two());
     let mut half = 1;
@@ -957,26 +933,26 @@ pub fn xor_transform_ext(values: &mut [BinExt]) {
 }
 
 /// Streaming factored representation of `eq(point, ·)` over `{0, 1}^k` using at most `80 KiB`
-/// (`<= 2^10` low + `<= 2^10` mid `BinExt` entries) regardless of `k`.
+/// (`<= 2^10` low + `<= 2^10` mid `E` entries) regardless of `k`.
 ///
 /// Any hypercube index `idx = (block << lo_vars) | low` satisfies
 /// `eq(point, idx) = eq_lo[low] * block_scale(block)`, allowing parallel chunked evaluation and
 /// accumulation without ever allocating a `2^k` `eq_table`.
 #[derive(Clone)]
-pub struct StreamingEq {
+pub struct StreamingEq<E = BinExt> {
     lo_vars: usize,
     mid_vars: usize,
-    eq_lo: Vec<BinExt>,
-    eq_mid: Vec<BinExt>,
-    top: Vec<BinExt>,
+    eq_lo: Vec<E>,
+    eq_mid: Vec<E>,
+    top: Vec<E>,
     monomial: bool,
 }
 
 /// The monomial table `z^c = prod_{i in c} z_i` over `c in {0, 1}^k`: the dual of `eq(z, .)` under the
 /// Möbius transform, `sum_{y >= c} eq(z, y) = z^c`.
-pub fn monomial_table(point: &[BinExt]) -> Vec<BinExt> {
-    let mut table = vec![BinExt::ZERO; 1 << point.len()];
-    table[0] = BinExt::ONE;
+pub fn monomial_table<E: ChallengeField>(point: &[E]) -> Vec<E> {
+    let mut table = vec![E::ZERO; 1 << point.len()];
+    table[0] = E::ONE;
     for (i, &z) in point.iter().enumerate() {
         let (lo, hi) = table[..2 << i].split_at_mut(1 << i);
         for (h, &l) in hi.iter_mut().zip(lo.iter()) {
@@ -986,8 +962,8 @@ pub fn monomial_table(point: &[BinExt]) -> Vec<BinExt> {
     table
 }
 
-impl StreamingEq {
-    pub fn new(point: &[BinExt]) -> Self {
+impl<E: ChallengeField> StreamingEq<E> {
+    pub fn new(point: &[E]) -> Self {
         let lo_vars = point.len().min(10);
         let mid_vars = (point.len() - lo_vars).min(10);
         let eq_lo = eq_table(&point[..lo_vars]);
@@ -998,7 +974,7 @@ impl StreamingEq {
 
     /// The same streaming form of the monomial table `z^c` ([`monomial_table`]) in place of
     /// `eq(z, .)`.
-    pub fn new_monomial(point: &[BinExt]) -> Self {
+    pub fn new_monomial(point: &[E]) -> Self {
         let lo_vars = point.len().min(10);
         let mid_vars = (point.len() - lo_vars).min(10);
         let eq_lo = monomial_table(&point[..lo_vars]);
@@ -1007,9 +983,9 @@ impl StreamingEq {
         Self { lo_vars, mid_vars, eq_lo, eq_mid, top, monomial: true }
     }
 
-    fn top_factor(&self, idx: usize) -> BinExt {
+    fn top_factor(&self, idx: usize) -> E {
         if self.monomial {
-            self.top.iter().enumerate().filter(|(i, _)| (idx >> i) & 1 == 1).fold(BinExt::ONE, |acc, (_, &z)| acc * z)
+            self.top.iter().enumerate().filter(|(i, _)| (idx >> i) & 1 == 1).fold(E::ONE, |acc, (_, &z)| acc * z)
         } else {
             eq_at_index(&self.top, idx)
         }
@@ -1026,7 +1002,7 @@ impl StreamingEq {
     }
 
     #[inline(always)]
-    pub fn lo_table(&self) -> &[BinExt] {
+    pub fn lo_table(&self) -> &[E] {
         &self.eq_lo
     }
 
@@ -1037,7 +1013,7 @@ impl StreamingEq {
 
     /// High factor `eq(point[lo_vars..], block_idx)` (or its monomial) for `block_idx = idx >> lo_vars`.
     #[inline(always)]
-    pub fn block_scale(&self, block_idx: usize) -> BinExt {
+    pub fn block_scale(&self, block_idx: usize) -> E {
         if self.top.is_empty() {
             self.eq_mid[block_idx]
         } else {
@@ -1048,15 +1024,15 @@ impl StreamingEq {
 
     /// Evaluate `eq(point, idx)` in `O(1)` for `point.len() <= 20` (and `O(point.len() - 20)` above).
     #[inline(always)]
-    pub fn eval_at(&self, idx: usize) -> BinExt {
+    pub fn eval_at(&self, idx: usize) -> E {
         let lo_mask = self.eq_lo.len() - 1;
         self.eq_lo[idx & lo_mask] * self.block_scale(idx >> self.lo_vars)
     }
 
     /// Parallel accumulation `dst[i] ^= scale * eq(point, i)` over `dst.len() == 2^point.len()`.
-    pub fn accumulate_scaled(&self, dst: &mut [BinExt], scale: BinExt) {
+    pub fn accumulate_scaled(&self, dst: &mut [E], scale: E) {
         assert_eq!(dst.len(), self.total_len());
-        if scale == BinExt::ZERO {
+        if scale == E::ZERO {
             return;
         }
         let lo_len = self.eq_lo.len();
@@ -1065,7 +1041,7 @@ impl StreamingEq {
             for (sub_idx, sub) in chunk.chunks_exact_mut(lo_len).enumerate() {
                 let blk = (start >> lo_vars) + sub_idx;
                 let s = scale * self.block_scale(blk);
-                if s == BinExt::ZERO {
+                if s == E::ZERO {
                     continue;
                 }
                 mul_add_slice(s, &self.eq_lo, sub);

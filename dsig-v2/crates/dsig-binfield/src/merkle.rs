@@ -20,7 +20,7 @@ use dsig_field::Field;
 use dsig_field::keccak::{DOMAIN_LEAF, Sponge, State, hash_addressed_nodes_batch, keccak_p12_batch};
 use dsig_field::par;
 
-use crate::ext::BinExt;
+use crate::ext::{BinExt, ChallengeField};
 use crate::gf64::GF2_64;
 
 mod hash_mode;
@@ -414,7 +414,7 @@ pub fn hash_leaves_ext_into(tree: u64, values: &[BinExt], width: usize, out: &mu
     hash_ext_fibers(DigestWidth::W48, tree, values, width, out);
 }
 
-pub(super) fn hash_ext_fibers(digest: DigestWidth, tree: u64, values: &[BinExt], width: usize, out: &mut [BinDigest]) {
+pub(super) fn hash_ext_fibers<E: ChallengeField>(digest: DigestWidth, tree: u64, values: &[E], width: usize, out: &mut [BinDigest]) {
     const RATE_LANES: usize = 17;
     const BATCH: usize = 8;
     assert!(tree < 256, "binary Merkle tree id out of range");
@@ -430,9 +430,9 @@ pub(super) fn hash_ext_fibers(digest: DigestWidth, tree: u64, values: &[BinExt],
             }
             let mut pos = 0usize;
             for u in 0..width {
-                for limb in 0..5 {
+                for limb in 0..E::WORDS {
                     for k in 0..take {
-                        states[k][pos] ^= values[(base + k) * width + u].0[limb].0;
+                        states[k][pos] ^= values[(base + k) * width + u].words()[limb].0;
                     }
                     pos += 1;
                     if pos == RATE_LANES {
@@ -468,7 +468,7 @@ pub fn tree_of_gf64_fibers(tree: u64, values: &[GF2_64], width: usize) -> BinMer
 }
 
 /// [`tree_of_gf64_fibers`] for `BinExt` fibers.
-pub fn tree_of_ext_fibers(tree: u64, values: &[BinExt], width: usize) -> BinMerkleTree {
+pub fn tree_of_ext_fibers<E: ChallengeField>(tree: u64, values: &[E], width: usize) -> BinMerkleTree {
     BinMerkleHash::TURBOSHAKE48.tree_of_ext_fibers(tree, values, width)
 }
 
