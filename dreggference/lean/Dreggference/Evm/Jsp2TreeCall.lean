@@ -378,6 +378,120 @@ theorem parent_line (hR : NoFinOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds)
 
 end Parent
 
+/-! ## Rows in memory -/
+
+/-- The rows `L` at `base`, 64 bytes each: the index word, then the 32-byte digest. -/
+def RowsAt (F : Nat → UInt8) (base : Nat) (L : List (Nat × Bytes)) : Prop :=
+  ∀ k (hk : k < L.length), val F (base + 64 * k) = (L[k]'hk).1 ∧ rd F (base + 64 * k + 32) 32 = (L[k]'hk).2
+
+theorem RowsAt.upd {F : Nat → UInt8} {base : Nat} {L : List (Nat × Bytes)} (h : RowsAt F base L)
+    {a : Nat} (bs : List UInt8) (hd : a + bs.length ≤ base ∨ base + 64 * L.length ≤ a) :
+    RowsAt (ViewCall.upd F a bs) base L := by
+  intro k hk
+  have hk' : 64 * k + 64 ≤ 64 * L.length := by omega
+  rw [val, rd_upd_apart _ _ _ _ _ (by omega), rd_upd_apart _ _ _ _ _ (by omega)]
+  exact h k hk
+
+theorem RowsAt.knode {F : Nat → UInt8} {base : Nat} {L : List (Nat × Bytes)} (h : RowsAt F base L)
+    (hb : 538 ≤ base) : RowsAt (knodeMem F) base L := by
+  simp only [knodeMem]
+  exact (((h.upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)).upd _
+    (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)
+
+theorem RowsAt.cons {F : Nat → UInt8} {base : Nat} {x : Nat × Bytes} {L : List (Nat × Bytes)}
+    (h : RowsAt F base (x :: L)) : (val F base = x.1 ∧ rd F (base + 32) 32 = x.2) ∧ RowsAt F (base + 64) L := by
+  refine ⟨by have := h 0 (by simp); simpa only [Nat.mul_zero, Nat.add_zero, List.getElem_cons_zero] using this, fun k hk => ?_⟩
+  have := h (k + 1) (by simp; omega)
+  simp only [List.getElem_cons_succ] at this
+  rw [show base + 64 + 64 * k = base + 64 * (k + 1) by omega]
+  exact this
+
+theorem RowsAt.snoc {F : Nat → UInt8} {base : Nat} {L : List (Nat × Bytes)} (h : RowsAt F base L)
+    {x : Nat × Bytes} (hv : val F (base + 64 * L.length) = x.1)
+    (hd : rd F (base + 64 * L.length + 32) 32 = x.2) : RowsAt F base (L ++ [x]) := by
+  intro k hk
+  simp only [List.length_append, List.length_singleton] at hk
+  by_cases hkl : k < L.length
+  · rw [List.getElem_append_left hkl]; exact h k hkl
+  · have : k = L.length := by omega
+    subst this
+    simp only [List.getElem_append_right (Nat.le_refl _), Nat.sub_self, List.getElem_singleton]
+    exact ⟨hv, hd⟩
+
+theorem knode_high (G : Nat → UInt8) {a : Nat} (h : 538 ≤ a) : val (knodeMem G) a = val G a := by
+  simp only [knodeMem]
+  rw [val_upd_apart _ _ (word_length _) (by omega), val_upd_apart _ _ (word_length _) (by omega),
+    val_upd_apart _ _ (word_length _) (by omega), val_upd_apart _ _ (word_length _) (by omega)]
+
+theorem vap {F : Nat → UInt8} {a b v : Nat} (h : b + 32 ≤ a ∨ a + 32 ≤ b) :
+    val (ViewCall.upd F a (word v)) b = val F b := val_upd_apart _ _ (word_length _) h
+
+theorem rap {F : Nat → UInt8} {a b v : Nat} (h : b + 32 ≤ a ∨ a + 32 ≤ b) :
+    rd (ViewCall.upd F a (word v)) b 32 = rd F b 32 := rd_upd_apart _ _ _ _ _ (by rw [word_length]; omega)
+
+/-- The common tail of a parent: the parent index, one node, the row appended at `writePtr`. -/
+theorem tail_spec (Y : Nat → UInt8) {i lvl wp base : Nat} {Out rest : List (Nat × Bytes)}
+    (hi : val Y 224 = i) (hi' : i < 2 ^ 17) (h128 : val Y 128 = 0) (h160 : val Y 160 = lvl)
+    (hlvl : lvl < 2 ^ 64) (hwp : val Y 1088 = wp) (hwpv : wp = 1280 + 64 * Out.length)
+    (hbase : wp + 64 ≤ base) (hwp' : wp + 64 < 2 ^ 256)
+    (hOut : RowsAt Y 1280 Out) (hrest : RowsAt Y base rest) :
+    let T := a3 (a2 (a1 (knodeMem (q1 Y))))
+    val T 1088 = wp + 64 ∧
+      RowsAt T 1280 (Out ++ [(i / 2, hashNode (.keccak 32) 0 lvl (i / 2) (rd Y 64 32) (rd Y 96 32))]) ∧
+      RowsAt T base rest ∧
+      (∀ b, b + 32 ≤ 1088 ∨ (1120 ≤ b ∧ b + 32 ≤ 1280) → b + 32 ≤ 192 ∨ 224 ≤ b →
+        (b + 32 ≤ 32 ∨ (64 ≤ b ∧ b + 32 ≤ 448) ∨ 538 ≤ b) → val T b = val Y b) := by
+  intro T
+  have hsh : i >>> 1 = i / 2 := by rw [Nat.shiftRight_eq_div_pow]
+  let Z := q1 Y
+  have z192 : val Z 192 = i / 2 := by
+    show val (ViewCall.upd Y 192 _) 192 = _
+    rw [val_upd_same _ _ (Nat.lt_of_le_of_lt (Nat.shiftRight_le _ _) (val_lt _ _)), hi, hsh]
+  have z128 : val Z 128 = 0 := by
+    show val (ViewCall.upd Y 192 _) 128 = 0; rw [vap (by omega)]; exact h128
+  have z160 : val Z 160 = lvl := by
+    show val (ViewCall.upd Y 192 _) 160 = lvl; rw [vap (by omega)]; exact h160
+  have node := knode_hash Z z128 z160 z192 (by decide) hlvl (by omega)
+  have zl : rd Z 64 32 = rd Y 64 32 := by show rd (ViewCall.upd Y 192 _) 64 32 = _; exact rap (by omega)
+  have zr : rd Z 96 32 = rd Y 96 32 := by show rd (ViewCall.upd Y 192 _) 96 32 = _; exact rap (by omega)
+  rw [zl, zr] at node
+  let K := knodeMem Z
+  have k1088 : val K 1088 = wp := by
+    rw [knode_high _ (by omega)]; show val (ViewCall.upd Y 192 _) 1088 = wp; rw [vap (by omega), hwp]
+  have k192 : val K 192 = i / 2 := by rw [knode_apart _ (by omega) (by omega), z192]
+  let A1 := a1 K
+  have a1e : A1 = ViewCall.upd K wp (word (i / 2)) := by show ViewCall.upd K _ _ = _; rw [k1088, k192]
+  have a11088 : val A1 1088 = wp := by rw [a1e, vap (by omega), k1088]
+  have a132 : val A1 32 = val K 32 := by rw [a1e, vap (by omega)]
+  let A2 := a2 A1
+  have a2e : A2 = ViewCall.upd A1 (wp + 32) (word (val K 32)) := by
+    show ViewCall.upd A1 _ _ = _; rw [a11088, a132, Nat.mod_eq_of_lt (by omega)]
+  have a21088 : val A2 1088 = wp := by rw [a2e, vap (by omega), a11088]
+  have te : T = ViewCall.upd A2 1088 (word (wp + 64)) := by
+    show ViewCall.upd A2 _ _ = _; rw [a21088, Nat.mod_eq_of_lt hwp']
+  have wK : word (val K 32) = hashNode (.keccak 32) 0 lvl (i / 2) (rd Y 64 32) (rd Y 96 32) := by
+    rw [← node]; exact word_toNat (rd_length _ _ _)
+  refine ⟨by rw [te, val_upd_same _ _ (by omega)], ?_, ?_, ?_⟩
+  · have r1 : RowsAt K 1280 Out := RowsAt.knode (F := Z) (hOut.upd _ (by rw [word_length]; omega)) (by omega)
+    have r2 : RowsAt T 1280 Out := by
+      rw [te, a2e, a1e]
+      exact ((r1.upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)).upd _
+        (by rw [word_length]; omega)
+    refine r2.snoc ?_ ?_
+    · rw [← hwpv, te, vap (by omega), a2e, vap (by omega), a1e, val_upd_same _ _ (by omega)]
+    · rw [← hwpv, te, rap (by omega), a2e, rd_upd_word, wK]
+  · have r1 : RowsAt K base rest := RowsAt.knode (F := Z) (hrest.upd _ (by rw [word_length]; omega)) (by omega)
+    rw [te, a2e, a1e]
+    exact ((r1.upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)).upd _
+      (by rw [word_length]; omega)
+  · intro b hb1 hb2 hb3
+    rw [te, vap (by omega), a2e, vap (by omega), a1e, vap (by omega)]
+    show val (knodeMem Z) b = val Y b
+    rcases hb3 with h | h | h
+    · rw [knode_apart _ (by omega) (by omega)]; exact vap (by omega)
+    · rw [knode_apart _ (by omega) (by omega)]; exact vap (by omega)
+    · rw [knode_high _ h]; exact vap (by omega)
+
 #assert_std_axioms climb_rows climbAll_rows rootFromOpening_rows
 
 end Dreggference.Evm.Jsp2TreeCall
