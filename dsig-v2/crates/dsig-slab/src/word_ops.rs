@@ -55,10 +55,10 @@ pub(crate) const LABEL_PLAIN_INNER: &[u8] = b"dsig-spine/word-and/inner";
 pub(crate) const LABEL_PLAIN_VAL: &[u8] = b"dsig-spine/word-and/val";
 
 const LABEL_SIMD: &[u8] = b"dsig-spine/simd-word-and";
-const LABEL_SIMD_OUTER: &[u8] = b"dsig-spine/simd-word-and/outer";
-const LABEL_SIMD_FINALS: &[u8] = b"dsig-spine/simd-word-and/finals";
-const LABEL_SIMD_INNER: &[u8] = b"dsig-spine/simd-word-and/inner";
-const LABEL_SIMD_VAL: &[u8] = b"dsig-spine/simd-word-and/val";
+pub(crate) const LABEL_SIMD_OUTER: &[u8] = b"dsig-spine/simd-word-and/outer";
+pub(crate) const LABEL_SIMD_FINALS: &[u8] = b"dsig-spine/simd-word-and/finals";
+pub(crate) const LABEL_SIMD_INNER: &[u8] = b"dsig-spine/simd-word-and/inner";
+pub(crate) const LABEL_SIMD_VAL: &[u8] = b"dsig-spine/simd-word-and/val";
 
 const LABEL_RAGGED: &[u8] = b"dsig-spine/ragged-simd-word-and";
 const LABEL_RAGGED_OUTER: &[u8] = b"dsig-spine/ragged-simd-word-and/outer";
@@ -2088,10 +2088,10 @@ pub enum WordOpsError {
     ProofShape,
     /// Randomness degeneracy in blinding span checks.
     Blinding,
-    /// Outer zerocheck final identity failed (`SimdWordAndCo`, `RaggedSimdWordAndCo`; `WordAndCo`'s
-    /// compiled receiver refuses with [`WordOpsError::Refused`]).
+    /// Outer zerocheck final identity failed (`RaggedSimdWordAndCo`; the compiled receiver of
+    /// `WordAndCo` and `SimdWordAndCo` refuses with [`WordOpsError::Refused`]).
     OuterFinal,
-    /// Inner transpose sumcheck final identity failed (`SimdWordAndCo`, `RaggedSimdWordAndCo`).
+    /// Inner transpose sumcheck final identity failed (`RaggedSimdWordAndCo`).
     InnerFinal,
     /// Malformed or out-of-bounds `WPRG` binary encoding.
     Codec,
@@ -4633,7 +4633,8 @@ impl Coprocessor for WordAndCo<'_> {
             .chain([&proof.seg_val])
             .copied()
             .collect();
-        let (rho, val) = crate::word_rows_lean::receive(a, t, self.system, &sent).ok_or(WordOpsError::Refused)?;
+        let (rho, val) = crate::word_rows_lean::receive(a, t, self.system, 0, crate::word_rows_lean::LABELS, &sent)
+            .ok_or(WordOpsError::Refused)?;
         Ok(vec![(layout.lift(self.seg, &rho), val)])
     }
 }
@@ -4753,11 +4754,9 @@ impl<'a> SimdWordAndCo<'a> {
         layout.position(self.seg, (lane << (BIT_VARS + wv)) | (word_idx << BIT_VARS) | bit_idx)
     }
 
-    fn bind(
-        &self,
-        layout: &Layout,
-        t: &mut PublicHeader<'_>,
-    ) -> Result<SimdChallenges, WordOpsError> {
+    /// The header: the system's digest (or nothing, for a system the statement binds), the lane
+    /// variables and the segment's index. The verifier's compiled receiver draws `tau` itself.
+    fn bind_header(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(), WordOpsError> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.simd_segment_vars(self.lane_vars)) {
             return Err(WordOpsError::Segment);
         }
@@ -4767,6 +4766,11 @@ impl<'a> SimdWordAndCo<'a> {
         }
         t.absorb_word(LABEL_SIMD, self.lane_vars as u64);
         t.absorb_word(LABEL_SIMD, self.seg.0 as u64);
+        Ok(())
+    }
+
+    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<SimdChallenges, WordOpsError> {
+        self.bind_header(layout, t)?;
         let tau_j = t.draw_challenges(BIT_VARS);
         let tau_i = t.draw_challenges(self.system.transparent_row_vars());
         let tau_l = t.draw_challenges(self.lane_vars);
@@ -4792,7 +4796,9 @@ impl CoVerifier for SimdWordAndCo<'_> {
     }
 }
 
-/// One implementation for both modes, as [`WordAndCo`]'s: one product of hidden values.
+/// One implementation for both modes, as [`WordAndCo`]'s: one product of hidden values. The
+/// verifier is the same compiled receiver (`Dsig.Verifier.WordRowsC.receive`) with the lane
+/// variables in its words, after the header this module absorbs.
 impl Coprocessor for SimdWordAndCo<'_> {
     type Proof = SimdWordAndProof;
     type Error = WordOpsError;
@@ -4873,33 +4879,26 @@ impl Coprocessor for SimdWordAndCo<'_> {
         a: &mut A,
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, WordOpsError> {
-        let (tau_j, tau_i, tau_l) = self.bind(layout, &mut PublicHeader::new(t))?;
-        let rv = self.system.transparent_row_vars();
-        let lv = self.lane_vars;
-
-        let (r_outer, f_outer) =
-            hidden::verify_rounds(a, t, LABEL_SIMD_OUTER, A::V::from(BinExt::ZERO), &proof.outer, BIT_VARS + rv + lv, 3)
-                .ok_or(WordOpsError::ProofShape)?;
-        let (fin, gate) = recv_finals(a, t, LABEL_SIMD_FINALS, &proof.finals);
-        let gamma = t.challenge_ext();
-
-        let r_j = &r_outer[..BIT_VARS];
-        let r_i = &r_outer[BIT_VARS..BIT_VARS + rv];
-        let rho_lane = &r_outer[BIT_VARS + rv..];
-
-        let mut ev = WordRowsEval::new(self.system).ok_or(WordOpsError::Weights)?;
-        let e_eval =
-            eq_eval(&tau_j, r_j) * ev.row_dot(&tau_i, r_i).ok_or(WordOpsError::Weights)? * eq_eval(&tau_l, rho_lane);
-        if !a.zero(f_outer + gate * e_eval) {
-            return Err(WordOpsError::OuterFinal);
+        self.bind_header(layout, &mut PublicHeader::new(t))?;
+        let outer = BIT_VARS + self.system.transparent_row_vars() + self.lane_vars;
+        if proof.outer.len() != outer
+            || proof.outer.iter().any(|m| m.len() != 3)
+            || proof.inner.len() != BIT_VARS + self.system.transparent_word_vars()
+        {
+            return Err(WordOpsError::ProofShape);
         }
-
-        // Rank-1 inner collapse: `sum_l eq(rho_lane, l) == 1`, so the constants and the step
-        // weight are evaluated once, in `O(|terms| + log B)` whatever `B = 2^lane_vars` is.
-        let (mut rho_full, val) = verify_inner_in(
-            a, t, &mut ev, &fin, r_j, r_i, (gamma, gamma * gamma), &proof.inner, proof.seg_val, LABEL_SIMD_INNER, LABEL_SIMD_VAL,
-        )?;
-        rho_full.extend_from_slice(rho_lane);
+        let sent: Vec<BinExt> = proof
+            .outer
+            .iter()
+            .flatten()
+            .chain(&proof.finals)
+            .chain(proof.inner.iter().flatten())
+            .chain([&proof.seg_val])
+            .copied()
+            .collect();
+        let (rho_full, val) =
+            crate::word_rows_lean::receive(a, t, self.system, self.lane_vars, crate::word_rows_lean::LABELS_SIMD, &sent)
+                .ok_or(WordOpsError::Refused)?;
         Ok(vec![(layout.lift(self.seg, &rho_full), val)])
     }
 }
@@ -5867,7 +5866,7 @@ mod tests {
             let bad_opening = sp2.open(&mut tp2).unwrap();
             let mut tv2 = BinTranscript::new(b"test-simd-word-and-bad");
             let mut sv2 = SlabVerifier::new(layout, &bad_opening.commitment, BinTarget::Everyday80, b"simd", &mut tv2).unwrap();
-            assert_eq!(sv2.run(&co, &bad_proof, &mut tv2), Err(SlabError::Coprocessor(WordOpsError::OuterFinal)));
+            assert_eq!(sv2.run(&co, &bad_proof, &mut tv2), Err(SlabError::Coprocessor(WordOpsError::Refused)));
         }
         assert_eq!(inner_rounds_by_b[0], inner_rounds_by_b[1]);
         assert_eq!(inner_rounds_by_b[1], inner_rounds_by_b[2]);

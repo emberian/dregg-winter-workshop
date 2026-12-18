@@ -19,7 +19,8 @@ specification's values. Here:
   `evalMle_inner` relating them to what the receiver computes;
 * `accept_reads`: what an accepting run says at a tuple `τ ‖ r ‖ γ ‖ ρ` (`receive_model` read
   there);
-* `receive_sound`: the count. Over the challenge tuples, the compiled receiver accepts a table on
+* `receive_sound`: the count, for the flat coprocessor (no lane variables). Over the challenge
+  tuples, the compiled receiver accepts a table on
   which an active row is false, with a true claim on the segment, on at most
   `(n + 3n + 2 + 2(6 + wv)) |S|^(2n + 1 + 6 + wv) / |S|` of them (`n = 6 + rowVars`), for every
   prover strategy. It is a theorem about the definition that runs, at the model of
@@ -629,13 +630,13 @@ theorem wordsOk_of_recv (env : Env F) (hrecv : recvOk (Model env) = true) : Word
   have hr := hrecv
   rw [recvOk_words hwd] at hr
   simp only [recvOk, Bool.and_eq_true, decide_eq_true_eq] at hr
-  exact WordRowsCWords.wordsOk_sound (env := plainEnv env) hr.1.1
+  exact WordRowsCWords.wordsOk_sound (env := plainEnv env) hr.1.1.1
 
 /-- **What an accepting run of `receive` at the tuple `τ ‖ r ‖ γ ‖ ρ` says**: the outer rounds
 from `0` end at `(A B + C) · eqLow(τ_j, r_j) · rowDot(τ_i, r_i)`, and the inner rounds from
 `A + γ B + γ² C + constSum(r)` end at `v · weight(r, ρ)` (`receive_model` read at the tuple). -/
 theorem accept_reads (h2 : Char2 F) (env : Env F) (hrecv : recvOk (Model env) = true)
-    (τ r ρ : List F) (γ : F) (hτ : τ.length = nOut env) (hr : r.length = nOut env) (hρ : ρ.length = nIn env)
+    (hlanes : lanes env = 0) (τ r ρ : List F) (γ : F) (hτ : τ.length = nOut env) (hr : r.length = nOut env) (hρ : ρ.length = nIn env)
     (hacc : (receive (H := Model (withCh env (τ ++ (r ++ (γ :: ρ))))) (⟨[], 0, true⟩ : St F)).ok = true)
     (hfit : (receive (H := Model (withCh env (τ ++ (r ++ (γ :: ρ))))) (⟨[], 0, true⟩ : St F)).s.length < 2 ^ 62) :
     nodeRun (env.nd 2) (Qτ env τ) [] zero r =
@@ -652,37 +653,39 @@ theorem accept_reads (h2 : Char2 F) (env : Env F) (hrecv : recvOk (Model env) = 
   have hN : nOut env = 6 + (decode env.w).rowVars := rfl
   obtain ⟨s1, s2, s3, s4, s5, s6, s7, s8, s9, s10⟩ := split_reads τ r ρ γ (decode env.w).rowVars (nIn env)
     (by rw [hτ]; rfl) (by rw [hr]; rfl) hρ
+  have hA : nAll (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars := by
+    show nOut env + lanes env = _; rw [hlanes]; rfl
+  have hL0 : lanes (withCh env (τ ++ (r ++ (γ :: ρ)))) = 0 := hlanes
   have hfin : ∀ k, fin (withCh env (τ ++ (r ++ (γ :: ρ)))) k = finAt env τ r k := fun k => by
-    unfold fin finAt; rw [show nOut (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars from rfl]
+    unfold fin finAt; rw [hA]
     exact congrArg (fun l => (env.P l 1).getD k zero) s8
-  have hgam : gam (withCh env (τ ++ (r ++ (γ :: ρ)))) = γ := s6
+  have hgam : gam (withCh env (τ ++ (r ++ (γ :: ρ)))) = γ := by unfold gam; rw [hA]; exact s6
   constructor
   · unfold outerCheck at hout
     simp only [show nOut (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars from rfl,
       show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl,
       show (withCh env (τ ++ (r ++ (γ :: ρ)))).w = env.w from rfl,
-      show (withCh env (τ ++ (r ++ (γ :: ρ)))).nd = env.nd from rfl, s1, s2, s3, s4, s5, hfin] at hout
+      show (withCh env (τ ++ (r ++ (γ :: ρ)))).nd = env.nd from rfl, hA, hL0, s1, s2, s3, s4, s5, hfin,
+      eqLanes, List.range_zero, List.foldl_nil, mul_one] at hout
     rw [← WiringCRun.eq_of_add_eq_zero h2 _ _ hout]
     apply nodeRun_congr
     intro j hj
     rw [hr, hN] at hj
     simp only [List.nil_append, Qo, Qτ, List.length_take, Nat.min_eq_left (show j ≤ r.length by omega)]
-    rw [show nOut (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars from rfl,
-      show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl, s9 j (by omega)]
+    rw [hA, show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl, s9 j (by omega)]
     rfl
   · unfold innerCheck at hin
     simp only [show nOut (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars from rfl,
       show nIn (withCh env (τ ++ (r ++ (γ :: ρ)))) = nIn env from rfl,
       show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl,
-      show (withCh env (τ ++ (r ++ (γ :: ρ)))).w = env.w from rfl, s3, s7, hfin, hgam] at hin
+      show (withCh env (τ ++ (r ++ (γ :: ρ)))).w = env.w from rfl, hA, s3, s7, hfin, hgam] at hin
     rw [← WiringCRun.eq_of_add_eq_zero h2 _ _ hin]
     unfold linAt
     apply scRunC_congr
     intro j hj
     rw [hρ] at hj
     simp only [List.nil_append, Qi, Pin, List.length_take, Nat.min_eq_left (show j ≤ ρ.length by omega)]
-    rw [show nOut (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars from rfl,
-      show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl, s10 j (by omega)]
+    rw [hA, show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl, s10 j (by omega)]
     rfl
 
 end accept
@@ -731,11 +734,13 @@ The bound is the composition (`Dsig.Piop.Twist.count_compose`) over `τ ‖ r �
 Hypotheses and who discharges them: `Char2 F` (`GF(2^64)` and its extensions); `hrecv`,
 `receive`'s own first check (it refuses otherwise); `hnd`, the environment's node `2` is
 neither `0` nor `1` (`domain_node(2)` of `GF(2^64)` is the bit pattern `2`, the generator `x`);
+`hlanes`, no lane variables (word `7` is `0`, what `WordAndCo::verify_in` writes:
+`word_rows_lean::receive(.., 0, ..)`; the lanes of `SimdWordAndCo` are the next statement);
 `hS`, the challenge set has no repeats; `hfalse`, the false row. The scratch bound of
 `receive_model` is the conjunct `s.length < 2 ^ 62` of the counted event: every run the Rust
 `Arena` finishes keeps its scratch in a `Vec<u64>`. The prover strategy is arbitrary. -/
 theorem receive_sound [DecidableEq F] (h2 : Char2 F) (env : Env F) (hrecv : recvOk (Model env) = true)
-    (hnd : env.nd 2 ≠ zero ∧ env.nd 2 ≠ one) (S : List F) (hS : S.Nodup) (m : Nat → F)
+    (hlanes : lanes env = 0) (hnd : env.nd 2 ≠ zero ∧ env.nd 2 ≠ one) (S : List F) (hS : S.Nodup) (m : Nat → F)
     (hfalse : ∃ p ∈ (decode env.w).rows, ∃ b, b < 64 ∧ gateAt (decode env.w) m (64 * p + b) ≠ zero) :
     ((tuples S (2 * nOut env + 1 + nIn env)).filter fun ch =>
         (receive (H := Model (withCh env ch)) (⟨[], 0, true⟩ : St F)).ok &&
@@ -793,7 +798,7 @@ theorem receive_sound [DecidableEq F] (h2 : Char2 F) (env : Env F) (hrecv : recv
       | nil => simp at hsl; omega
       | cons γ ρ => exact ⟨γ, ρ, rfl⟩
     have hρl : ρ.length = nIn env := by simp at hsl; omega
-    have ha := (accept_reads h2 env hrecv τ r ρ γ hτl hrl hρl hacc hfit).1
+    have ha := (accept_reads h2 env hrecv hlanes τ r ρ γ hτl hrl hρl hacc hfit).1
     rw [ha, evalMle_outer, mle_rowMask h2 _ τ r (hτl.trans hNv) (hrl.trans hNv), ← htrue.1, ← htrue.2.1,
       ← htrue.2.2] at hr0
     exact absurd (mul_comm _ _) (of_decide_eq_false hr0)
@@ -830,7 +835,7 @@ theorem receive_sound [DecidableEq F] (h2 : Char2 F) (env : Env F) (hrecv : recv
     simp only [Bool.and_eq_true, decide_eq_true_eq, List.cons_append, List.nil_append] at hB
     obtain ⟨⟨hacc, hfit⟩, hval⟩ := hB
     have hρl : ρ.length = nIn env := tuples_length S _ ρ hρS
-    have hin := (accept_reads h2 env hrecv τ r ρ γ hτl hrl hρl hacc hfit).2
+    have hin := (accept_reads h2 env hrecv hlanes τ r ρ γ hτl hrl hρl hacc hfit).2
     obtain ⟨-, -, -, -, -, -, s7, -⟩ := split_reads τ r ρ γ (decode env.w).rowVars (nIn env)
       (hτl.trans hNv) (hrl.trans hNv) hρl
     rw [hNv, s7] at hval

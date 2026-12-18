@@ -25,6 +25,7 @@ a block's instances has one definition.
 | 2 | `f`: the flat rows |
 | 3 | `nB`: the blocks |
 | 4, 5, 6 | the offsets of the shifts, the flat rows' table and the block records |
+| 7 | `lanes`: the lane variables of the receiver (`0` for `WordAndCo`; `SimdWordAndCo`'s `lane_vars`) |
 
 * shifts: `nOps` packed `ShiftOp`s; a term names its shift by its index here.
 * a row table at `a`: `[n, oC, oO, oT]`, then side `s` of row `i` has the constant `w[oC + 3 i + s]`
@@ -559,33 +560,38 @@ end ops
 
 /-! ## The receiver
 
-`receive t` is the whole verifier of the flat word coprocessor after its header
-(`WordAndCo::verify_in`, `word_ops.rs`, runs it in both modes). The header is the caller's: it
-absorbs the system's digest (or nothing, for a system the statement already binds) and the
-segment's index. That those absorbed bytes and the words evaluated here are one system is a
+`receive t` is the whole verifier of the word coprocessors over one system after their header:
+`WordAndCo::verify_in` (`lanes = 0`) and `SimdWordAndCo::verify_in` (`2^lanes` lanes of the
+system in one segment, word `7`) run it in both modes. The header is the caller's: it absorbs
+the system's digest (or nothing, for a system the statement already binds), for the lanes their
+count, and the segment's index. That those absorbed bytes and the words evaluated here are one system is a
 precondition of the Rust caller, as for `WiringC.receive`; the words are `word_rows_lean::words`
 of the system the digest names.
 
-With `n = 6 + rv` (`rv` the row variables, `wv` the word variables), it
+With `n = 6 + rv` (`rv` the row variables, `wv` the word variables, `lv` the lane variables) and
+`N = n + lv`, it
 
-* draws `τ` (`n` coordinates: `τ_j` then `τ_i`);
-* runs the outer zero-check from the claim `0`: `n` rounds of degree three (message `0`, each the
+* draws `τ` (`N` coordinates: `τ_j`, `τ_i`, then `τ_l`);
+* runs the outer zero-check from the claim `0`: `N` rounds of degree three (message `0`, each the
   values at the nodes `0, a, a + 1` with `a = node 2`; the value at `1` is the claim less the value
   at `0`, `sumcheck::decode_round_evals`), the next claim the interpolant at the round's challenge
-  (`cubicNext`); the challenges are `r = (r_j, r_i)`;
+  (`cubicNext`); the challenges are `r = (r_j, r_i, r_l)`;
 * receives the finals `A B C` (message `1`) and draws `γ`;
-* checks `f_outer + (A B + C) · eq(τ_j, r_j) · rowDot(τ_i, r_i) = 0`, the row weight `rowDotAt`
-  at `τ_i ‖ r_i` (`Focus`), `eq(τ_j, r_j) = Π (1 + τ + r)` in characteristic two;
+* checks `f_outer + (A B + C) · eq(τ_j, r_j) · rowDot(τ_i, r_i) · eq(τ_l, r_l) = 0`, the row
+  weight `rowDotAt` at `τ_i ‖ r_i` (`Focus`), `eq(x, y) = Π (1 + x + y)` in characteristic two
+  (`eqJ`, `eqRun`);
 * from the target `A + γ B + γ² C + C(r)`, the constant offset `constAt` at `r` and the sides
   `1, γ, γ²`, runs `6 + wv` rounds of degree two (message `2`, each `[c0, c2]`, `roundNext`), whose
   challenges are `ρ = (ρ_j, ρ_w)`;
 * receives the segment's value `v` (message `3`) and checks `f_inner + v · W(r, ρ) = 0`, the step
   weight `weightAt` at `r ‖ ρ` and the sides `1, γ, γ²`.
 
-It ends by pushing `v`; the segment's claim is `(ρ, v)`. The point is the challenges in the order
-drawn: `τ` (coordinates `0 .. n`), `r` (`n .. 2 n`), `γ` (`2 n`), `ρ` (from `2 n + 1`).
-Words the evaluator refuses (`wordsOk`), rows that cannot be placed or more than 63 row variables
-fail the evaluation at once. -/
+It ends by pushing `v`; the segment's claim is `(ρ ‖ r_l, v)`: the lanes are folded at the outer
+point (`Σ_l eq(r_l, l) = 1`, so the inner rounds and both weights are those of one lane). The
+point is the challenges in the order drawn: `τ` (coordinates `0 .. N`), `r` (`N .. 2 N`, its lane
+part from `N + n`), `γ` (`2 N`), `ρ` (from `2 N + 1`).
+Words the evaluator refuses (`wordsOk`), rows that cannot be placed, more than 63 row variables
+or more than 64 lane variables fail the evaluation at once. -/
 
 @[extern "wr_recv", never_extract] opaque cRecv : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "wr_draw", never_extract] opaque cDraw : UInt64 → UInt64 → UInt64
@@ -750,20 +756,29 @@ decreasing_by exact pred_lt h
 characteristic two. -/
 @[inline] def eqJ (b : UInt64) : H := loop 6 (fun acc u => acc ⊠ (one ⊞ Ops.coord u ⊞ Ops.coord (b + u))) 0 one
 
-/-- The words and rows are ones the receiver evaluates exactly: `wordsOk`, placed rows of at most
-63 variables, at most 64 word variables. -/
-@[inline] def recvOk (H : Type) {T : Type} [Ops H T] : Bool :=
-  wordsOk H && rowVarsOf H < 64 && wordVarsOf H ≤ 64
+/-- `Π_{u < k} (1 + x_(a+u) + x_(b+u))`, `eq` of the coordinates `a .. a + k` and `b .. b + k` in
+characteristic two. -/
+@[inline] def eqRun (a b k : UInt64) : H :=
+  loop k (fun acc u => acc ⊠ (one ⊞ Ops.coord (a + u) ⊞ Ops.coord (b + u))) 0 one
 
-/-- The flat word coprocessor's receiver (above). -/
+/-- The lane variables (word `7`). -/
+@[inline] def lanesOf (H : Type) {T : Type} [Ops H T] : UInt64 := rd H 7
+
+/-- The words and rows are ones the receiver evaluates exactly: `wordsOk`, placed rows of at most
+63 variables, at most 64 word variables and 64 lane variables. -/
+@[inline] def recvOk (H : Type) {T : Type} [Ops H T] : Bool :=
+  wordsOk H && rowVarsOf H < 64 && wordVarsOf H ≤ 64 && lanesOf H ≤ 64
+
+/-- The word coprocessors' receiver (above), `2^lanes` lanes of the system. -/
 def receive (t : T) : T :=
   if !recvOk H then RecvOps.assertZero t (one : H) else
   let rv := rowVarsOf H
   let wv := wordVarsOf H
   let n := 6 + rv
-  let t1 := Ops.push (drawN (H := H) n t) (zero : H)
+  let N := n + lanesOf H
+  let t1 := Ops.push (drawN (H := H) N t) (zero : H)
   let a : H := RecvOps.node (T := T) 2
-  let t2 := cubicRounds (H := H) (RecvOps.inv (T := T) (a ⊠ a ⊞ a)) a n t1
+  let t2 := cubicRounds (H := H) (RecvOps.inv (T := T) (a ⊠ a ⊞ a)) a N t1
   let fB := Ops.len (H := H) t2
   let t3 := RecvOps.recv (H := H) t2 1 3
   let fa : H := Ops.get t3 fB
@@ -771,16 +786,17 @@ def receive (t : T) : T :=
   let fc : H := Ops.get t3 (fB + 2)
   let t4 := RecvOps.draw (H := H) t3
   let γ : H := top (H := H) t4
-  let t5 := rowDotAt (H := Focus H 6 rv (12 + rv) (2 * rv) 0 0) t4 rv
+  let t5 := rowDotAt (H := Focus H 6 rv (N + 6) (2 * rv) 0 0) t4 rv
   let row : H := top (H := H) t5
-  let t6 := RecvOps.assertZero t5 (Ops.get t5 (fB - 1) ⊞ (fa ⊠ fb ⊞ fc) ⊠ (eqJ (H := H) n ⊠ row))
-  let t7 := constAt (H := Focus H n n n n (2 * n) 3) t6 rv
+  let t6 := RecvOps.assertZero t5 (Ops.get t5 (fB - 1) ⊞
+    (fa ⊠ fb ⊞ fc) ⊠ (eqJ (H := H) N ⊠ row ⊠ eqRun (H := H) n (N + n) (lanesOf H)))
+  let t7 := constAt (H := Focus H N n N n (2 * N) 3) t6 rv
   let t8 := Ops.push t7 (fa ⊞ γ ⊠ fb ⊞ (γ ⊠ γ) ⊠ fc ⊞ top (H := H) t7)
   let t9 := quadRounds (H := H) (6 + wv) t8
   let vB := Ops.len (H := H) t9
   let t10 := RecvOps.recv (H := H) t9 3 1
   let v : H := Ops.get t10 vB
-  let t11 := weightAt (H := Focus H n n (2 * n + 1) (n + 6 + wv) (2 * n) 3) t10 rv wv
+  let t11 := weightAt (H := Focus H N n (2 * N + 1) (n + 6 + wv) (2 * N) 3) t10 rv wv
   let t12 := RecvOps.assertZero t11 (Ops.get t11 (vB - 1) ⊞ v ⊠ top (H := H) t11)
   Ops.push t12 v
 
