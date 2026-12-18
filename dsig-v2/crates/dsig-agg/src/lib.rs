@@ -28,6 +28,7 @@ pub mod batch;
 pub mod envelope;
 pub mod guardrail_envelope;
 pub mod leanxmss;
+pub mod qax;
 pub mod qrom_agg;
 pub mod quasi;
 pub mod sphincs;

@@ -1,0 +1,99 @@
+//! `dsig_agg::qax` against the Lean scheme: every signature `Solana.QAx.sign` makes and every
+//! verdict `Solana.QAx.verify` gives in `tests/vectors/qax/qax.vectors` (written by the Lean
+//! emitter `qax-vectors-emit`, `scripts/emit-all panzk/qax-vectors`), for `tiny` over both hashes
+//! and the `ax192` and `q160` presets at a height-3 tree.
+
+use dsig_agg::qax::{Hash, KeyPair, Kinds, Params, verify};
+
+fn unhex(s: &str) -> Vec<u8> {
+    if s == "-" {
+        return Vec::new();
+    }
+    (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("hex")).collect()
+}
+
+struct Set {
+    name: String,
+    params: Params,
+    kinds: Kinds,
+    key: Vec<u8>,
+    /// `(kind, slot, payload, signature)`.
+    signs: Vec<(u8, u64, Vec<u8>, Vec<u8>)>,
+    /// `(ok, key, message, signature)`.
+    verdicts: Vec<(bool, Vec<u8>, Vec<u8>, Vec<u8>)>,
+}
+
+fn sets() -> Vec<Set> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/qax/qax.vectors");
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e} (written by `scripts/emit-all panzk/qax-vectors`)"));
+    let mut out: Vec<Set> = Vec::new();
+    for line in text.lines() {
+        let w: Vec<&str> = line.split(' ').collect();
+        let num = |i: usize| -> u64 { w[i].parse().expect("number") };
+        match w[0] {
+            "P" => {
+                let hash = match w[2] {
+                    "keccak256" => Hash::Keccak256,
+                    "turboshake256" => Hash::TurboShake256,
+                    h => panic!("hash {h}"),
+                };
+                let params = Params {
+                    hash,
+                    n: num(3) as usize,
+                    log_w: num(4) as u32,
+                    v: num(5) as usize,
+                    target: num(6) as usize,
+                    height: num(7) as usize,
+                    epoch_slots: num(8),
+                    keys_per_slot: num(9),
+                };
+                let kinds = Kinds { zero_bit: num(10) };
+                out.push(Set { name: w[1].to_string(), params, kinds, key: Vec::new(), signs: Vec::new(), verdicts: Vec::new() });
+            }
+            "K" => out.last_mut().expect("a set").key = unhex(w[1]),
+            "S" => out.last_mut().expect("a set").signs.push((num(1) as u8, num(2), unhex(w[3]), unhex(w[4]))),
+            "V" => out.last_mut().expect("a set").verdicts.push((w[1] == "1", unhex(w[2]), unhex(w[3]), unhex(w[4]))),
+            "#" => panic!("the emitter found no counter: {line}"),
+            _ => panic!("line {line}"),
+        }
+    }
+    out
+}
+
+/// The Rust signer makes the Lean signer's key and signatures, byte for byte.
+#[test]
+fn rust_signs_as_lean_signs() {
+    let sets = sets();
+    assert_eq!(sets.len(), 5);
+    for s in &sets {
+        let kp = KeyPair {
+            params: s.params,
+            kinds: s.kinds,
+            sk: (0..s.params.n as u8).collect(),
+            seed: (0..s.params.n as u8).map(|i| i + 100).collect(),
+        };
+        let (key, _) = kp.key_and_tree();
+        assert_eq!(key, s.key, "{}: key", s.name);
+        assert!(!s.signs.is_empty());
+        for (kind, slot, payload, sig) in &s.signs {
+            assert_eq!(kp.sign(*kind, *slot, payload, 1 << 22).as_ref(), Some(sig), "{}: kind {kind} slot {slot}", s.name);
+        }
+    }
+}
+
+/// The Rust verifier gives the Lean verifier's verdict on every vector, accepting and not.
+#[test]
+fn rust_verifies_as_lean_verifies() {
+    let (mut accepted, mut refused) = (0, 0);
+    for s in &sets() {
+        for (ok, key, msg, sig) in &s.verdicts {
+            assert_eq!(verify(&s.params, &s.kinds, msg, key, sig), *ok, "{}: msg {msg:02x?}", s.name);
+            if *ok {
+                accepted += 1;
+            } else {
+                refused += 1;
+            }
+        }
+    }
+    assert_eq!((accepted, refused), (48, 528));
+}
