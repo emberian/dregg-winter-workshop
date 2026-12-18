@@ -69,7 +69,8 @@ pub const FINAL_VARS: usize = 6;
 /// The opening descriptor's format word (`"binpcs/4"` little-endian, `notes/wire.md` 2.3 item 3).
 pub const DESCRIPTOR_VERSION: u64 = u64::from_le_bytes(*b"binpcs/4");
 
-/// `DSIG_PCS_TRACE=1` prints the wall time of each phase of [`commit`] and [`open`] to stderr.
+/// `DSIG_PCS_TRACE=1` prints the wall time of each phase of [`commit`], [`open`] and the verifier
+/// (`verify_inner`: before the query phase, then the query phase's parts) to stderr.
 fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DSIG_PCS_TRACE").is_some_and(|v| v != "0"))
@@ -3412,6 +3413,7 @@ fn verify_inner(
     wire: FiberWire,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
+    let mut trace = PhaseTrace::start();
     let canonical = params.canonical()?;
     if *params != canonical {
         return Err(BinPcsError::Shape);
@@ -3531,6 +3533,7 @@ fn verify_inner(
             }
         }
     }
+    trace.lap(format_args!("verify: {} claims' lanes, {} sum-check rounds, last claim, grinding", claims.len(), params.word_vars));
 
     let d0 = params.word_vars + params.log_inv_rate;
     let subs = params.subspaces(params.word_vars + 1);
@@ -3544,7 +3547,9 @@ fn verify_inner(
     match params.encoding {
         OpeningEncoding::CanopyPaths => {
             let final_codeword = final_codeword(params, &proof.final_coeffs, &subs);
-            return verify_canopy_paths(params, commitment, proof, &drawn, &fold_challenges, &subs, &final_codeword);
+            let r = verify_canopy_paths(params, commitment, proof, &drawn, &fold_challenges, &subs, &final_codeword);
+            trace.lap(format_args!("verify: {} queries on canopy paths", drawn.len()));
+            return r;
         }
         OpeningEncoding::Merged if !proof.canopies.is_empty() => return Err(BinPcsError::Shape),
         OpeningEncoding::Merged => {}
@@ -3560,6 +3565,7 @@ fn verify_inner(
     };
     let proof = expanded.as_ref().map_or(proof, |full| &full.proof);
     let fibers = OpenedFibers::rebuild(params, proof, queries, &fold_challenges, &subs)?;
+    trace.lap(format_args!("verify: subspaces, {} queries drawn, fibers rebuilt and folded", fibers.stages[0].queries.len()));
     let mut d_cur = d0;
     for (stage_idx, stage) in fibers.stages.iter().enumerate() {
         let k_fold = params.fold_schedule[stage_idx];
@@ -3577,6 +3583,7 @@ fn verify_inner(
         }
         d_cur -= k_fold;
     }
+    trace.lap(format_args!("verify: Merkle openings of {n_stages} stages"));
     if let Some(full) = &expanded {
         // Reduced openings have one stage. Expansion evaluated the final
         // polynomial at these exact positions before rebuilding the fibers.
@@ -3591,6 +3598,7 @@ fn verify_inner(
             }
         }
     }
+    trace.lap(format_args!("verify: final polynomial at {} positions", fibers.last_folds.len()));
     #[cfg(feature = "verification-trace")]
     if n_stages == 1 && let (Some(state), Some(end_state)) = (state, end_state) {
         verification_trace::LAST.with(|v| v.replace(Some(verification_trace::Trace {

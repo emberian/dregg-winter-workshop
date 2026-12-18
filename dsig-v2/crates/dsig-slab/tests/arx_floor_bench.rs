@@ -63,6 +63,10 @@ struct Trial {
     /// The chain's wiring (`ARX_FLOOR_CHAIN`), after `run`.
     wiring: f64,
     verify: f64,
+    /// Of `verify`: the coprocessor's receiver (`CoVerifier::verify` / `run_hidden`), and the
+    /// finish (the opening, after the claim batch when there is one).
+    verify_run: f64,
+    verify_open: f64,
     bytes: usize,
 }
 
@@ -167,11 +171,15 @@ where
                 let t0 = Instant::now();
                 let mut tv = BinTranscript::new(b"arx-floor");
                 let mut sv = SlabVerifier::new_with_params(layout.clone(), &opening.commitment, params, b"s", &mut tv).expect("binds");
+                let t1 = Instant::now();
                 sv.run(co, &proof, &mut tv).expect("the run verifies");
+                out.verify_run = t1.elapsed().as_secs_f64();
                 if let (Some(w), Some(wp)) = (wiring, &wproof) {
                     sv.run(w, wp, &mut tv).expect("the wiring verifies");
                 }
+                let t1 = Instant::now();
                 if cfg.direct { sv.finish_direct(&opening, &mut tv) } else { sv.finish(&opening, &mut tv) }.expect("the opening verifies");
+                out.verify_open = t1.elapsed().as_secs_f64();
                 out.verify = t0.elapsed().as_secs_f64();
             }
         }
@@ -198,8 +206,12 @@ where
                 let t0 = Instant::now();
                 let mut t = BinTranscript::new(b"arx-floor");
                 let mut zv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"s", BinZkProfile::Everyday80, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut t).expect("binds");
+                let t1 = Instant::now();
                 zv.run_hidden(co, &proof, &mut t).expect("the run verifies");
+                out.verify_run = t1.elapsed().as_secs_f64();
+                let t1 = Instant::now();
                 zv.finish_uniform(&opening, &mut t).expect("the opening verifies");
+                out.verify_open = t1.elapsed().as_secs_f64();
                 out.verify = t0.elapsed().as_secs_f64();
                 return out;
             }
@@ -241,7 +253,7 @@ fn report(cfg: &Config, name: &str, log_n: usize, ands: usize, layout: &Layout, 
         Mode::Hiding => "hiding Everyday80".to_string(),
     };
     println!(
-        "floor {name} 2^{log_n} threads {} [{shape}] table 2^{bit_vars} bits: {:.2} us/instance ({:.0}/s, {:.3} ns/AND at {ands} ANDs) = witness {:.2} + commit {:.2} + run {:.2} + wiring {:.2} + open {:.2} us; prove {:.3} s, verify {:.1} ms, opening {} B",
+        "floor {name} 2^{log_n} threads {} [{shape}] table 2^{bit_vars} bits: {:.2} us/instance ({:.0}/s, {:.3} ns/AND at {ands} ANDs) = witness {:.2} + commit {:.2} + run {:.2} + wiring {:.2} + open {:.2} us; prove {:.3} s, verify {:.1} ms (receiver {:.3} ms, finish {:.3} ms), opening {} B",
         dsig_field::par::threads(),
         us(t.prove()),
         n / t.prove(),
@@ -253,6 +265,8 @@ fn report(cfg: &Config, name: &str, log_n: usize, ands: usize, layout: &Layout, 
         us(t.open),
         t.prove(),
         t.verify * 1e3,
+        t.verify_run * 1e3,
+        t.verify_open * 1e3,
         t.bytes,
     );
 }

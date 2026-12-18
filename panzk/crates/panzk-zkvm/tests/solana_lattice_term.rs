@@ -537,6 +537,59 @@ fn prove_bank_step(stem: &str, label: &str) {
     );
 }
 
+/// The bank step's whole verify, timed: the hiding proof of `prove_bank_step` (`Everyday80`,
+/// off-chain rows, the same seed) verified `$SOLANA_VERIFY_RUNS` times (default 5), each wall time
+/// printed with the least. `$SOLANA_STEP_PROOF` names a file that holds the proof's wire bytes
+/// (read when it exists, written after proving when it does not), so a run under `perf stat` can
+/// leave the prover out: the instructions of one verify are the difference between two runs'
+/// counts over their difference in runs. Under `DSIG_SLAB_TRACE=1` each verify prints its stages
+/// (`verify: plan`, `bind`, `word rows`, each `multiplier`, `shout`, `arx program`, `call`,
+/// `wiring`, `claim batch`, `bank fold`), and under `DSIG_PCS_TRACE=1` the opening's parts.
+/// `$SOLANA_STEP_STEM` picks the step (default `solana_bank_step`).
+#[test]
+#[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
+fn bank_step_verify_timed() {
+    let stem = std::env::var("SOLANA_STEP_STEM").unwrap_or_else(|_| "solana_bank_step".into());
+    let runs: usize = std::env::var("SOLANA_VERIFY_RUNS").map_or(5, |v| v.parse().expect("SOLANA_VERIFY_RUNS"));
+    let circuit = LoadedSlabCircuit::from_slcl_bytes(&step_file(&format!("{stem}.slcl"))).unwrap();
+    let vec = step_file(&format!("{stem}.vec"));
+    let (index, values, frozen) = placed(&vec);
+    let (witness, _) = step_witness(&stem, &circuit, &index, &values);
+    let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
+    let digest: Vec<u8> = io[io.len() - 8..].iter().flat_map(|&x| (x as u32).to_be_bytes()).collect();
+    assert_eq!(digest, frozen[..], "circuit output is Agave's frozen bank hash");
+    let profile = BinZkProfile::Everyday80;
+    let dest = dsig_binfield::Destination::Offchain;
+    let saved = std::env::var("SOLANA_STEP_PROOF").ok();
+    let proof = match saved.as_deref().map(std::fs::read) {
+        Some(Ok(bytes)) => SlabCircuitProof::from_bytes(&bytes).expect("the saved file holds a proof"),
+        _ => {
+            circuit.check_witness(&io, &witness).unwrap();
+            let mut rng = XofRng::from_seed([0xB5; 32]);
+            let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, dest, &mut rng).unwrap();
+            if let Some(path) = &saved {
+                std::fs::write(path, proof.to_bytes()).unwrap();
+            }
+            proof
+        }
+    };
+    let mut ms = Vec::with_capacity(runs);
+    for k in 0..runs {
+        eprintln!("[verify {k}]");
+        let t = Instant::now();
+        verify_slab_circuit(&circuit, &io, CONTEXT, profile, dest, &proof).unwrap();
+        ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let least = ms.iter().copied().fold(f64::INFINITY, f64::min);
+    let each: Vec<String> = ms.iter().map(|m| format!("{m:.2}")).collect();
+    println!(
+        "{stem} verify: least {least:.2} ms of {runs} [{}] ms, proof {} B (DSIG_THREADS {:?})",
+        each.join(", "),
+        proof.byte_len(),
+        std::env::var("DSIG_THREADS").ok(),
+    );
+}
+
 /// The bank steps named in `$SOLANA_STEP_STEMS` (comma-separated stems in `$SOLANA_STEP_DIR`,
 /// default the tree-opened step) proved transparent at `Everyday80` on the off-chain rows (rate
 /// 1/2: a bank step is chain data and is only folded, never posted), beside the same circuit's

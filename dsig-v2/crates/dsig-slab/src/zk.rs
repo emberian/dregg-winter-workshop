@@ -989,6 +989,9 @@ impl ZkSlabVerifier {
         if self.next != self.shapes.len() || self.claims.is_empty() {
             return Err(ZkSlabError::Masks);
         }
+        // `DSIG_SLAB_TRACE=1`: the claim batch's and the bank fold's wall times; the opening's
+        // parts are `DSIG_PCS_TRACE=1`'s `verify:` lines.
+        let mut laps = crate::slab::PhaseTimer::start();
         let u = *self.uniform;
         let batch_base = self.batch_layout.offsets[0];
         let (reduced, batch_q) = verify_claim_batch_hidden(&u.reserved, &self.claims, batch_base, &opening.batch, t)
@@ -996,7 +999,9 @@ impl ZkSlabVerifier {
         if let Some(q) = batch_q {
             self.sparse.push(q);
         }
+        laps.lap("verify: claim batch");
         let word_claim = fold_bank_queries(&u.reserved, self.num_masks, &self.sparse, t)?;
+        laps.lap("verify: bank fold");
         match u.backend {
             UniformBackend::Coset => u.plan
                 .verify_bound_encoded(&u.bound, &opening.commitment, &[reduced], word_claim.as_ref(), &opening.pcs, wire, t)
