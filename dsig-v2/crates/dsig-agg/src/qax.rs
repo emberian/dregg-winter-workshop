@@ -33,7 +33,7 @@ use dsig_field::keccak::{RATE, State, hash_leaf, keccak_f, keccak_p12, keccak256
 use dsig_keccak_gkr::{BatchCommitProof, Variant, prove_committed_with, verify_committed_with};
 
 use crate::sphincs::hash::KeccakTrace;
-use crate::symphony_tick::{TickError, prove_wired_calls_at, verify_wired_calls_at};
+use crate::symphony_tick::TickError;
 use crate::wiring::{self, Call, Seg, WiringProof};
 
 /// The sponge every hash of a parameter set calls.
@@ -718,39 +718,101 @@ pub fn trace_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>]
 /// of the `i`-th set bit). Checks the public data first ([`CertStatement::check`]). Keccak-256
 /// votes are proved over the 24-round permutation, TurboSHAKE256 votes over the 12-round one.
 pub fn prove_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>], target: BinTarget) -> Result<CertificateProof, CertError> {
+    let st = Stages::start();
     stmt.check(roster)?;
     let (hints, inputs) = trace_certificate(stmt, roster, sigs)?;
+    st.mark("trace");
     let calls = stmt.calls(roster, &hints)?;
+    st.mark("calls");
     let instances = inputs.len();
     debug_assert_eq!(wiring::total_permutations(&calls).next_power_of_two().max(4), instances);
     let mut t = stmt.transcript(&hints);
-    let (batch, wiring) = match stmt.params.hash {
-        Hash::Keccak256 => prove_wired_calls_at(&calls, &inputs, target, &mut t)?,
-        Hash::TurboShake256 => {
-            let (_, batch, wiring) = prove_committed_with(Variant::TurboShake12, &inputs, target, dsig_binfield::Destination::Offchain, &mut t, |t, words, _| {
-                let (proof, claim) = wiring::prove_turboshake(&calls, words, instances, Hash::TurboShake256.pad(), t).map_err(TickError::Wiring)?;
-                Ok::<_, TickError>((vec![claim], proof))
-            })?;
-            (batch, wiring)
-        }
+    let wiring_ns = std::sync::atomic::AtomicU64::new(0);
+    let pad = stmt.params.hash.pad();
+    let variant = match stmt.params.hash {
+        Hash::Keccak256 => Variant::Keccak24,
+        Hash::TurboShake256 => Variant::TurboShake12,
     };
+    let (_, batch, wiring) = prove_committed_with(variant, &inputs, target, dsig_binfield::Destination::Offchain, &mut t, |t, words, _| {
+        let t0 = std::time::Instant::now();
+        let r = match variant {
+            Variant::Keccak24 => wiring::prove(&calls, words, instances, t),
+            _ => wiring::prove_turboshake(&calls, words, instances, pad, t),
+        };
+        wiring_ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let (proof, claim) = r.map_err(TickError::Wiring)?;
+        Ok::<_, TickError>((vec![claim], proof))
+    })?;
+    st.mark_with("gkr+commit+open", "wiring", wiring_ns.into_inner());
     Ok(CertificateProof { hints, batch, wiring })
+}
+
+/// `DSIG_QAX_TRACE=1`: the wall time of each stage of [`prove_certificate`] and
+/// [`verify_certificate`], printed to stderr (the Keccak-GKR's own phases are `DSIG_GKR_TRACE`).
+struct Stages {
+    t0: Option<std::time::Instant>,
+    last: std::cell::Cell<Option<std::time::Instant>>,
+}
+
+impl Stages {
+    fn start() -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("DSIG_QAX_TRACE").is_some_and(|v| v != "0"));
+        let now = on.then(std::time::Instant::now);
+        Stages { t0: now, last: std::cell::Cell::new(now) }
+    }
+
+    fn mark(&self, what: &str) {
+        if let Some(last) = self.last.get() {
+            let now = std::time::Instant::now();
+            eprintln!("[qax] {what:<16} {:>10.3} ms", (now - last).as_secs_f64() * 1e3);
+            self.last.set(Some(now));
+        }
+    }
+
+    /// Mark a stage that contains a sub-stage of `inner_ns`, printed separately.
+    fn mark_with(&self, what: &str, inner: &str, inner_ns: u64) {
+        if let (Some(last), Some(t0)) = (self.last.get(), self.t0) {
+            let now = std::time::Instant::now();
+            let all = (now - last).as_secs_f64() * 1e3;
+            let ins = inner_ns as f64 / 1e6;
+            eprintln!("[qax] {inner:<16} {ins:>10.3} ms");
+            eprintln!("[qax] {what:<16} {:>10.3} ms", all - ins);
+            eprintln!("[qax] total            {:>10.3} ms", (now - t0).as_secs_f64() * 1e3);
+            self.last.set(Some(now));
+        }
+    }
 }
 
 /// Accept `proof` for `stmt` over `roster`: the public checks ([`CertStatement::check`]), then
 /// the wired proof that every included voter's vote verifies. Succinct in the signatures (none
 /// are read), linear in the included voters.
 pub fn verify_certificate(stmt: &CertStatement, roster: &Roster, proof: &CertificateProof, target: BinTarget) -> Result<(), CertError> {
+    let st = Stages::start();
     stmt.check(roster)?;
+    st.mark("v.check");
     let calls = stmt.calls(roster, &proof.hints)?;
+    st.mark("v.calls");
     let instances = wiring::total_permutations(&calls).next_power_of_two().max(4);
     let mut t = stmt.transcript(&proof.hints);
-    match stmt.params.hash {
-        Hash::Keccak256 => Ok(verify_wired_calls_at(&calls, instances, target, &proof.batch, &proof.wiring, &mut t)?),
-        Hash::TurboShake256 => Ok(verify_committed_with(Variant::TurboShake12, instances, target, dsig_binfield::Destination::Offchain, &proof.batch.commitment, &proof.batch, &mut t, |t| {
-            Ok::<_, TickError>(vec![wiring::verify_turboshake(&calls, instances, &proof.wiring, Hash::TurboShake256.pad(), t).map_err(TickError::Wiring)?])
-        })?),
-    }
+    let wiring_ns = std::sync::atomic::AtomicU64::new(0);
+    let pad = stmt.params.hash.pad();
+    let variant = match stmt.params.hash {
+        Hash::Keccak256 => Variant::Keccak24,
+        Hash::TurboShake256 => Variant::TurboShake12,
+    };
+    verify_committed_with(variant, instances, target, dsig_binfield::Destination::Offchain, &proof.batch.commitment, &proof.batch, &mut t, |t| {
+        let t0 = std::time::Instant::now();
+        let claim = match variant {
+            Variant::Keccak24 => wiring::verify(&calls, instances, &proof.wiring, t),
+            _ => wiring::verify_turboshake(&calls, instances, &proof.wiring, pad, t),
+        }
+        .map_err(TickError::Wiring);
+        wiring_ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok::<_, TickError>(vec![claim?])
+    })?;
+    st.mark_with("v.gkr+open", "v.wiring", wiring_ns.into_inner());
+    Ok(())
 }
 
 /// An aggregator's statement from the votes it received (`(rank, signature)`, any order, any
