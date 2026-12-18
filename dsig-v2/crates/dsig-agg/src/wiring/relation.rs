@@ -47,7 +47,7 @@ use super::{DIGEST_BYTES, LANES, ROW_VARS, STATE_BYTES, WiringError};
 /// Equations of one permutation's states: for every anchored input bit `x` (lane `x / 64`, byte
 /// `x / 8 mod 8` set in `masks`), `T_in[p, x] + c_x + [chain] T_out[p - 1, x] + [copy into x's
 /// lane from (q, l)] T_out[q, 64 l + x mod 64] = 0`; and, with `expect`, `T_out[p, x] = e_x`
-/// for the bits `x < 128`.
+/// for the bits `x < 64 expect_lanes` (Lean `WiringPermInfo`, `PermInfoHolds`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PermInfo {
     pub perm: u32,
@@ -58,7 +58,10 @@ pub(super) struct PermInfo {
     pub consts: [u8; STATE_BYTES],
     /// `(dest lane, src perm, src lane)` digest copies.
     pub copies: Vec<(u8, u32, u8)>,
+    /// The expected digest's bytes, zero past its `8 expect_lanes`.
     pub expect: Option<[u8; DIGEST_BYTES]>,
+    /// Output lanes the expected digest fixes, from lane 0.
+    pub expect_lanes: u8,
 }
 
 /// One byte (8 rows) of the public columns of one table of one permutation.
@@ -717,7 +720,7 @@ impl Relation {
                     }
                 }
             }
-            let mut info = PermInfo { perm: p as u32, chain: false, masks: [0; LANES], consts: [0; STATE_BYTES], copies: Vec::new(), expect: None };
+            let mut info = PermInfo { perm: p as u32, chain: false, masks: [0; LANES], consts: [0; STATE_BYTES], copies: Vec::new(), expect: None, expect_lanes: 0 };
             let mut chain: Option<bool> = None;
             // Lanes receiving a digest copy (bit per lane), their source and copied bytes; read
             // only where the bit is set.
@@ -728,7 +731,7 @@ impl Relation {
             let mut anchored = [0u64; 4];
             for side in [IN, OUT] {
                 let t = &self.tables[side];
-                let mut out_anchored = 0u32;
+                let mut out_anchored = 0u64;
                 let mut end = 0usize;
                 for r in side_runs(side).of(p) {
                     let (start, len) = (r.start as usize, r.len as usize);
@@ -773,7 +776,7 @@ impl Relation {
                         if end > DIGEST_BYTES {
                             return Err(WiringError::Descriptor("output anchors outside an expected digest".into()));
                         }
-                        out_anchored |= ((1u32 << len) - 1) << start;
+                        out_anchored |= ((1u64 << len) - 1) << start;
                         let e = info.expect.get_or_insert([0; DIGEST_BYTES]);
                         match t.runs[fl] {
                             RunEq::Bits { .. } if !bits.is_empty() => e[start..end].copy_from_slice(bits),
@@ -907,8 +910,13 @@ impl Relation {
                         }
                     }
                 }
-                if side == OUT && out_anchored != 0 && out_anchored != (1 << DIGEST_BYTES) - 1 {
-                    return Err(WiringError::Descriptor("an expected digest that is not 16 whole bytes".into()));
+                if side == OUT && out_anchored != 0 {
+                    // The first whole lanes of the output, as many as `expect_lanes`.
+                    let bytes = out_anchored.trailing_ones() as usize;
+                    if out_anchored >> bytes != 0 || bytes % 8 != 0 {
+                        return Err(WiringError::Descriptor("an expected digest that is not the output's first whole lanes".into()));
+                    }
+                    info.expect_lanes = (bytes / 8) as u8;
                 }
             }
             for (bi, b) in self.buses.iter().enumerate() {

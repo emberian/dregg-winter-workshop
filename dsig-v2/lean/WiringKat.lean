@@ -4,15 +4,16 @@ import Dsig.Emit.WotsMerkleWiringDerive
 
 Runs `deriveWiring` (`Dsig/Emit/WotsMerkleWiringDerive.lean`) on wiring statements written by the
 Rust side and writes the differential KAT `OUT`: every statement block copied, followed by
-`refused` or `ok` and one `p` line per permutation.
+`refused` or `ok` and one `p` line per permutation. `STATEMENTS` may itself be a KAT: verdict
+lines after a statement's `end` are dropped and derived again.
 
 Statement block: `stmt NAME PERMS`, then `r SIDE P START LEN FLAGS LINK_BYTE LINK BITS` per run
 (`SIDE` is `i` or `o`, `BITS` is `-` or the hex of the run's bit-column bytes), then `end`.
 
 Permutation line: `p P CHAIN MASKS CONSTS COPIES EXPECT`: `CHAIN` is `0`/`1`, `MASKS` the hex of
 the 25 lane masks, `CONSTS` the hex of the 200 constant bytes with trailing zero bytes dropped
-(`-` if none), `COPIES` `dl:q:l` entries joined by `,` (`-` if none), `EXPECT` the hex of the 16
-expected bytes or `-`. -/
+(`-` if none), `COPIES` `dl:q:l` entries joined by `,` (`-` if none), `EXPECT` the hex of the
+expected bytes (`8 * expectLanes` of them) or `-`. -/
 
 open Dsig.Emit
 
@@ -78,7 +79,7 @@ def permLine (i : WiringPermInfo) : String :=
   let copies := if i.copies.isEmpty then "-"
     else ",".intercalate (i.copies.map fun (dl, q, l) => s!"{dl}:{q}:{l}")
   let ex := match i.expect with
-    | some e => hexBytes ((List.range 16).map e)
+    | some e => hexBytes ((List.range (8 * i.expectLanes)).map e)
     | none => "-"
   s!"p {i.perm} {if i.chain then 1 else 0} {masks} {cs} {copies} {ex}"
 
@@ -102,6 +103,8 @@ def run (lines : List String) : Except String (Array String) := do
     | "r" :: rest, some b =>
       cur := some (← addRun b rest)
       out := out.push l
+    | w :: _, none =>
+      unless w == "ok" || w == "refused" || w == "p" do throw s!"unexpected line: {l}"
     | ["end"], some b =>
       out := out.push l
       out := out ++ (verdict b).toArray

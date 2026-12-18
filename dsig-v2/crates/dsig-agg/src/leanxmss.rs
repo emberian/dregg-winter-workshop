@@ -285,13 +285,13 @@ pub mod calls {
         let x = codeword(digest)?;
         calls.push(Call {
             data: vec![Seg::Const(prefix(pp, msg_address(layer, e))), message, Seg::Free(RANDOMIZER_LEN)],
-            expect: Some(*digest),
+            expect: Some(digest.to_vec()),
         });
         let mut ends = Vec::with_capacity(V);
         for (i, &xi) in x.iter().enumerate() {
             let mut prev: Option<usize> = None;
             for from in xi as usize..CHAIN_LEN - 1 {
-                let value = prev.map_or(Seg::Free(N), Seg::Digest);
+                let value = prev.map_or(Seg::Free(N), |c| Seg::Digest(c, N));
                 calls.push(Call {
                     data: vec![Seg::Const(prefix(pp, chain_address(layer, e, from))), value, Seg::Const(chain_index(i).to_vec())],
                     expect: None,
@@ -301,11 +301,11 @@ pub mod calls {
             ends.push(prev);
         }
         let mut leaf = vec![Seg::Const(prefix(pp, leaf_address(layer, e)))];
-        leaf.extend(ends.iter().map(|end| end.map_or(Seg::Free(N), Seg::Digest)));
+        leaf.extend(ends.iter().map(|end| end.map_or(Seg::Free(N), |c| Seg::Digest(c, N))));
         calls.push(Call { data: leaf, expect: None });
         let mut cur = calls.len() - 1;
         for z in 0..LAYER_HEIGHT {
-            let children = if (e >> z) & 1 == 0 { [Seg::Digest(cur), Seg::Free(N)] } else { [Seg::Free(N), Seg::Digest(cur)] };
+            let children = if (e >> z) & 1 == 0 { [Seg::Digest(cur, N), Seg::Free(N)] } else { [Seg::Free(N), Seg::Digest(cur, N)] };
             let mut data = vec![Seg::Const(prefix(pp, node_address(layer, z + 1, e >> (z + 1))))];
             data.extend(children);
             calls.push(Call { data, expect: None });
@@ -321,8 +321,8 @@ pub mod calls {
         let pp = &pk.public_param;
         let done = (|| {
             let bottom = append_layer(calls, pp, 0, layer_index(hint.leaf_index, 0), Seg::Const(m.to_vec()), &hint.digests[0])?;
-            let top = append_layer(calls, pp, 1, layer_index(hint.leaf_index, 1), Seg::Digest(bottom), &hint.digests[1])?;
-            calls[top].expect = Some(pk.merkle_root);
+            let top = append_layer(calls, pp, 1, layer_index(hint.leaf_index, 1), Seg::Digest(bottom, N), &hint.digests[1])?;
+            calls[top].expect = Some(pk.merkle_root.to_vec());
             Some(())
         })();
         if done.is_none() {

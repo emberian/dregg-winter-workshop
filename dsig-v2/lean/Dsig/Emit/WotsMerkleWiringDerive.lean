@@ -52,11 +52,13 @@ def deriveInfoIn (allow : Bool) (s : WiringStmt) (p : Nat) : WiringPermInfo :=
     masks := fun l => byteOfBits (fun k => s.anchored p (8 * l + k))
     consts := fun c => if s.isConst p c then (s.byte true p c).bits else 0
     copies := (List.range 25).filterMap (laneCopy allow s p)
-    expect := if (List.range 200).any (s.isRoot p) then some (fun c => (s.byte false p c).bits) else none }
+    expect := if (List.range 200).any (s.isRoot p) then some (fun c => (s.byte false p c).bits) else none
+    expectLanes := ((List.range (digestBytes / 8)).filter (fun l => s.isRoot p (8 * l))).length }
 
 /-- The checks of permutation `p` in one mode: no constant copy byte; on every anchored byte the
     chain parity is the permutation's and the other sources are one lane-aligned listed copy at
-    most; copies are whole lanes; expected digests are bytes `0 .. 16`, all of them. -/
+    most; copies are whole lanes; an expected digest is the first `expectLanes` whole lanes of
+    the output, inside its first `digestBytes`. -/
 def deriveOkIn (allow : Bool) (s : WiringStmt) (p : Nat) : Bool :=
   let info := deriveInfoIn allow s p
   (List.range 200).all (fun c => !(s.isConst p c && s.isCopy p c)) &&
@@ -64,8 +66,9 @@ def deriveOkIn (allow : Bool) (s : WiringStmt) (p : Nat) : Bool :=
     (chainParity allow s p c == info.chain && copyOk info.copies c (nonChainSrcs allow s p c))) &&
   info.copies.all (fun e => decide (e.1 < 25) && (List.range 8).all (fun k =>
     s.anchored p (8 * e.1 + k) && nonChainSrcs allow s p (8 * e.1 + k) == [(e.2.1, 8 * e.2.2 + k)])) &&
-  (List.range 200).all (fun c => !s.isRoot p c || decide (c < 16)) &&
-  (!(List.range 200).any (s.isRoot p) || (List.range 16).all (s.isRoot p))
+  (List.range 200).all (fun c => !s.isRoot p c || decide (c < digestBytes)) &&
+  (!(List.range 200).any (s.isRoot p) || (decide (8 * info.expectLanes ≤ digestBytes) &&
+    (List.range digestBytes).all (fun c => s.isRoot p c == decide (c < 8 * info.expectLanes))))
 
 /-- First with previous-permutation sources in the chain term; if that fails, with every source
     a lane copy (a permutation whose message starts with the previous call's digest). -/
@@ -180,18 +183,19 @@ theorem deriveInfoIn_spec (allow : Bool) (s : WiringStmt) (p : Nat) (h : deriveO
     · exact h
   · show (match (if (List.range 200).any (s.isRoot p) then some (fun c => (s.byte false p c).bits) else none) with
       | none => ∀ c, c < 200 → s.isRoot p c = false
-      | some e => (∀ c, c < 16 → s.isRoot p c = true) ∧
-          ∀ c, c < 16 → ∀ j, j < 8 → (e c).testBit j = (s.byte false p c).bits.testBit j)
+      | some e => 8 * (deriveInfoIn allow s p).expectLanes ≤ digestBytes ∧
+          (∀ c, c < digestBytes → s.isRoot p c = decide (c < 8 * (deriveInfoIn allow s p).expectLanes)) ∧
+          ∀ c, c < 8 * (deriveInfoIn allow s p).expectLanes → ∀ j, j < 8 →
+            (e c).testBit j = (s.byte false p c).bits.testBit j)
     cases hany : (List.range 200).any (s.isRoot p)
     · simp only [Bool.false_eq_true, ite_false]
       intro c hc
       have := List.any_eq_false.mp hany c (List.mem_range.mpr hc)
       simpa using this
     · simp only [ite_true]
-      refine ⟨fun c hc => ?_, by simp⟩
       rcases hExp with h | h
       · rw [hany] at h; exact absurd h (by decide)
-      · exact h c hc
+      · exact ⟨h.1, h.2, fun _ _ _ _ => trivial⟩
 
 theorem deriveInfo_spec (s : WiringStmt) (p : Nat) (h : deriveOk s p = true) :
     PermInfoOf s p (deriveInfoRaw s p) := by

@@ -158,10 +158,16 @@ def spongeSrcPerm (s : WiringStmt) (p c : Nat) : Nat :=
 
 /-! ## The derived equations -/
 
+/-- Output bytes a digest copy or an expected digest may read: the 32 bytes of a Keccak-256 or
+    TurboSHAKE256 digest, four lanes. A call copies or expects a whole number of these lanes from
+    the start (16 bytes for leanXMSS and XMSS values, 24 for qAx's values and roots, 32 for qAx's
+    message digest). -/
+def digestBytes : Nat := 32
+
 /-- The equations of one permutation, as the sumcheck proves them: every anchored input byte `c`
     (bit `c mod 8` of `masks (c / 8)`) is `consts c`, XOR the previous output byte if `chain`,
     XOR byte `8 l + c mod 8` of output `q` for each copy `(c / 8, q, l)`; with `expect`, output
-    bytes `0 .. 16` are the expected digest. -/
+    bytes `0 .. 8 * expectLanes` are the expected digest. -/
 structure WiringPermInfo where
   perm : Nat
   chain : Bool
@@ -169,6 +175,8 @@ structure WiringPermInfo where
   consts : Nat → Nat
   copies : List (Nat × Nat × Nat)
   expect : Option (Nat → Nat)
+  /-- Lanes of the expected digest, from lane 0 (at most `digestBytes / 8`). -/
+  expectLanes : Nat
 
 /-- The copy terms of bit `j` of input byte `c`. -/
 def copyTerm (tout : Nat → Nat → Bool) : List (Nat × Nat × Nat) → Nat → Nat → Bool
@@ -185,7 +193,8 @@ def PermInfoHolds (tin tout : Nat → Nat → Bool) (info : WiringPermInfo) : Pr
     tin info.perm (8 * (8 * lane + k) + j) =
       (((info.consts (8 * lane + k)).testBit j != (info.chain && tout (info.perm - 1) (8 * (8 * lane + k) + j)))
         != copyTerm tout info.copies (8 * lane + k) j)) ∧
-  (∀ e, info.expect = some e → ∀ c, c < 16 → ∀ j, j < 8 → tout info.perm (8 * c + j) = (e c).testBit j)
+  (∀ e, info.expect = some e → ∀ c, c < 8 * info.expectLanes → ∀ j, j < 8 →
+    tout info.perm (8 * c + j) = (e c).testBit j)
 
 /-- An input byte with an equation: constant or copied. -/
 def WiringStmt.anchored (s : WiringStmt) (p c : Nat) : Bool := s.isConst p c || s.isCopy p c
@@ -203,7 +212,7 @@ def isChainSrc (allow : Bool) (p c : Nat) (q : Nat × Nat) : Bool :=
 /-- The non-chain sources of a byte are at most one lane-aligned digest copy in `copies`. -/
 def copyOk (copies : List (Nat × Nat × Nat)) (c : Nat) : List (Nat × Nat) → Bool
   | [] => copies.all (fun e => e.1 != c / 8)
-  | [(q, sc)] => decide (sc < 16) && sc % 8 == c % 8 && decide ((c / 8, q, sc / 8) ∈ copies)
+  | [(q, sc)] => decide (sc < digestBytes) && sc % 8 == c % 8 && decide ((c / 8, q, sc / 8) ∈ copies)
   | _ => false
 
 /-- What the derivation of permutation `p`'s equations checks and produces, with
@@ -223,11 +232,12 @@ def PermInfoOfIn (allow : Bool) (s : WiringStmt) (p : Nat) (info : WiringPermInf
   (∀ e, e ∈ info.copies → e.1 < 25 ∧ ∀ k, k < 8 → s.anchored p (8 * e.1 + k) = true ∧
     (s.srcs p (8 * e.1 + k)).filter (fun q => !isChainSrc allow p (8 * e.1 + k) q) =
       [(e.2.1, 8 * e.2.2 + k)]) ∧
-  (∀ c, c < 200 → s.isRoot p c = true → c < 16) ∧
+  (∀ c, c < 200 → s.isRoot p c = true → c < digestBytes) ∧
   (match info.expect with
     | none => ∀ c, c < 200 → s.isRoot p c = false
-    | some e => (∀ c, c < 16 → s.isRoot p c = true) ∧
-        ∀ c, c < 16 → ∀ j, j < 8 → (e c).testBit j = (s.byte false p c).bits.testBit j)
+    | some e => 8 * info.expectLanes ≤ digestBytes ∧
+        (∀ c, c < digestBytes → s.isRoot p c = decide (c < 8 * info.expectLanes)) ∧
+        ∀ c, c < 8 * info.expectLanes → ∀ j, j < 8 → (e c).testBit j = (s.byte false p c).bits.testBit j)
 
 /-- The derivation's checks hold in one of its two modes. -/
 def PermInfoOf (s : WiringStmt) (p : Nat) (info : WiringPermInfo) : Prop :=
@@ -653,7 +663,7 @@ theorem stmt_eliminated (s : WiringStmt) (logRows : Nat) (infos : Nat → Wiring
   · intro hRt
     obtain ⟨hin, hc⟩ := byte_flag_inside hRt
     obtain ⟨_, -, -, -, -, -, -, -, -, -, hLow, hexp⟩ := hInfo _ hin
-    have h16 := hLow _ hc hRt
+    have h32 := hLow _ hc hRt
     have hperm := (hInfo _ hin).choose_spec.1
     cases he : (infos (r / 2048)).expect with
     | none =>
@@ -661,10 +671,14 @@ theorem stmt_eliminated (s : WiringStmt) (logRows : Nat) (infos : Nat → Wiring
       exact absurd hRt (by rw [hexp _ hc]; decide)
     | some e =>
       rw [he] at hexp
-      have h1 := (hH _ hin).2 e he _ h16 _ hk
+      have hlt : (r % 2048) / 8 < 8 * (infos (r / 2048)).expectLanes := by
+        have := hexp.2.1 _ h32
+        rw [hRt] at this
+        exact of_decide_eq_true this.symm
+      have h1 := (hH _ hin).2 e he _ hlt _ hk
       rw [hperm, ← hx] at h1
       unfold tableRow
-      rw [h1, hexp.2 _ h16 _ hk]
+      rw [h1, hexp.2.2 _ hlt _ hk]
 
 /-! ## Soundness of the aggregate's wiring check -/
 
@@ -725,7 +739,7 @@ def oneCopyStmt : WiringStmt := { perms := 1, kin := fun _ => [copyRun 0], kout 
 
 def oneCopyInfo : WiringPermInfo :=
   { perm := 0, chain := false, masks := fun l => if l = 0 then 255 else 0, consts := fun _ => 0,
-    copies := [(0, 0, 0)], expect := none }
+    copies := [(0, 0, 0)], expect := none, expectLanes := 0 }
 
 /-- The two input lanes 0 and 1 both name output lane 0. -/
 def dupCopyStmt : WiringStmt :=
@@ -733,7 +747,7 @@ def dupCopyStmt : WiringStmt :=
 
 def dupCopyInfo : WiringPermInfo :=
   { perm := 0, chain := false, masks := fun l => if l < 2 then 255 else 0, consts := fun _ => 0,
-    copies := [(0, 0, 0), (1, 0, 0)], expect := none }
+    copies := [(0, 0, 0), (1, 0, 0)], expect := none, expectLanes := 0 }
 
 theorem permInfoOf_oneCopy : PermInfoOf oneCopyStmt 0 oneCopyInfo := by
   refine ⟨true, ?_⟩
@@ -780,7 +794,8 @@ def chainStmt : WiringStmt :=
 
 def chainInfo (p : Nat) : WiringPermInfo :=
   { perm := p, chain := p == 1, masks := fun l => if l < 25 then 255 else 0, consts := fun _ => 0,
-    copies := [], expect := if p = 1 then some (fun _ => 255) else none }
+    copies := [], expect := if p = 1 then some (fun _ => 255) else none,
+    expectLanes := if p = 1 then 2 else 0 }
 
 theorem permInfoOf_chain (p : Nat) (hp : p < 2) : PermInfoOf chainStmt p (chainInfo p) := by
   have h : p = 0 ∨ p = 1 := by omega
@@ -795,8 +810,8 @@ theorem permInfoOf_chain (p : Nat) (hp : p < 2) : PermInfoOf chainStmt p (chainI
     unfold PermInfoOfIn
     refine ⟨rfl, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
       by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
-    show (∀ c, c < 16 → chainStmt.isRoot 1 c = true) ∧
-      ∀ c, c < 16 → ∀ j, j < 8 → ((255 : Nat).testBit j) = (chainStmt.byte false 1 c).bits.testBit j
+    show 8 * 2 ≤ digestBytes ∧ (∀ c, c < digestBytes → chainStmt.isRoot 1 c = decide (c < 8 * 2)) ∧
+      ∀ c, c < 8 * 2 → ∀ j, j < 8 → ((255 : Nat).testBit j) = (chainStmt.byte false 1 c).bits.testBit j
     decide +kernel
 
 set_option maxRecDepth 8000 in

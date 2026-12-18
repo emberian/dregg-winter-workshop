@@ -11,7 +11,7 @@
 
 use super::relation::{KIN_COPY, KIN_IS_CONST, KIN_SPONGE, KOUT_DIGEST, KOUT_IS_ROOT, KOUT_NEXT, NO_BITS, PermInfo, Run, Runs, WiringPub};
 use super::tests::many_xmss_calls;
-use super::{Call, DIGEST_BYTES, Seg, public_columns, total_permutations, wots_merkle_relation};
+use super::{Call, Seg, public_columns, total_permutations, wots_merkle_relation};
 
 /// One run with its own bit-column bytes.
 #[derive(Clone, Debug)]
@@ -100,7 +100,7 @@ fn perm_line(i: &PermInfo) -> String {
     } else {
         i.copies.iter().map(|(dl, q, l)| format!("{dl}:{q}:{l}")).collect::<Vec<_>>().join(",")
     };
-    let expect = i.expect.as_ref().map_or("-".to_string(), |e| hex(e));
+    let expect = i.expect.as_ref().map_or("-".to_string(), |e| hex(&e[..8 * i.expect_lanes as usize]));
     format!("p {} {} {} {} {} {}", i.perm, u8::from(i.chain), hex(&i.masks), consts, copies, expect)
 }
 
@@ -165,12 +165,12 @@ fn random_calls(rng: &mut Rng, n: usize) -> Vec<Call> {
                     }
                     let c = free[rng.below(free.len())];
                     copied[c] = true;
-                    data.push(Seg::Digest(c));
-                    off += DIGEST_BYTES;
+                    data.push(Seg::Digest(c, 16));
+                    off += 16;
                 }
             }
         }
-        let expect = (rng.below(3) == 0).then(|| rng.bytes(DIGEST_BYTES).try_into().expect("16 bytes"));
+        let expect = (rng.below(3) == 0).then(|| rng.bytes(16));
         calls.push(Call { data, expect });
     }
     calls
