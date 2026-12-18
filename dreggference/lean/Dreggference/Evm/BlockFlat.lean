@@ -105,7 +105,12 @@ who discharges it:
     node); none for a codeless
     target (`TxTreeStmt.emptyRuns` is proved); for a delegating target, the delegate's frame; for
     a precompile target (`preStmt`), the precompile's run at entry, a circuit per precompile (none
-    built);
+    built); a frame of the tree supplied as basic-block instances (`Seg.segStmt`) holds each
+    instance's published words to `KeyRest` (the receiver's links, call data and storage checks)
+    and its memory accesses to the frame's part of the block's read/write table
+    (`KeyFrame.mtab`, `Seg.MemTable.Holds`: the table's memory check over the records the
+    instances publish, from which `Seg.chain_mems` gives every memory record a path frame's
+    `KeyHyp.mems` states);
   - admission, `hadmit`, over every state with the sender's words and every block output holding
     the chained words: `TxEnvelope.admit_eip1559`, `TxPlainCircuit.admit_legacy` and (Berlin on)
     `TxAdmit.admit_eip2930`, `TxAdmit.admit_eip4844`, `TxAdmit.admit_eip7702`, from checks on words
