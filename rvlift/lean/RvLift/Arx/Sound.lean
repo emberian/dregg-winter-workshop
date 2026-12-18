@@ -5,11 +5,13 @@ import Dsig.Tactics.StdAxioms
 # A lifted region runs as its program says
 
 `lift_sound`: for every configuration, region and entry state, if `lift` produces a program and
-the entry state holds the region's code, keeps its stack slots away from that code, and gives
-the program its inputs, and every condition register of the program's run is `1`, then running
-the machine for the region's length leaves it running at the region's exit pc with every
-register, the stack slots and the rest of memory as the lifter's final state says, read off the
-program's registers. `lift_out` restates it for the words an `ArxCo` instance commits.
+the entry state holds the region's code and read-only bytes and the known register values, and
+gives the program its inputs, and every condition register of the program's run is `1`, then
+running the machine for the region's length leaves it running at the region's exit pc with every
+register, the memory (the region's stores over the entry memory) and the output (the bytes its
+`write` calls appended) as the lifter's final state says, read off the program's registers.
+`lift_out` restates it for the words an `ArxCo` instance commits. Loads read stores through
+`RvLift.Arx.Mem` (`bytesAt_ok`); `write` calls append bytes (`outByte_ok`, `writeOut_ok`).
 
 Sums the lifter keeps lazily (`Sym.off`) are written into registers where an operation reads them
 (`force_ok`: the machine values do not change); a branch on a lazy sum being nonzero is a pending
@@ -152,41 +154,57 @@ end alu
 
 /-! ## The invariants -/
 
-/-- An input word at entry: a register, or the eight bytes at the stack pointer plus `o`. -/
+/-- An input word at entry: a register, or the eight bytes at address `a`. -/
 def srcVal (s0 : State) : Src → Word
   | .reg r => s0.reg r
-  | .slot o => s0.mem.read64 (s0.reg 2 + o)
+  | .mem a => s0.mem.read64 a
 
 /-- The lifter's own invariant: every symbol names a register of the program so far. -/
 structure OkInv (cfg : Cfg) (inp : List Word) (σ : St) : Prop where
   nin : inp.length = σ.b.nin
   regs : RegsOk inp σ
-  log : ∀ e ∈ σ.log, e.2.Ok (σ.b.vals inp)
-  slots : SlotsIn cfg.slots σ.log
+  log : ∀ e ∈ σ.log, e.y.Ok (σ.b.vals inp)
+  out : ∀ y ∈ σ.out.toList, y.Ok (σ.b.vals inp)
   conds : ∀ q ∈ σ.conds.toList, q < (σ.b.vals inp).length
   pend : ∀ e ∈ σ.pend, (Sym.reg e.1 e.2.1).Ok (σ.b.vals inp)
 
-/-- `σ'` continues `σ`: its ops, condition registers, pcs and pending conditions extend `σ`'s. -/
+/-- Every store of `l` lies within a store of `l'`. -/
+def LogLe {α : Type} (l l' : List (Rec α)) : Prop := ∀ r ∈ l, ∃ r' ∈ l', r.within r' = true
+
+theorem LogLe.of_eq {α : Type} {l l' : List (Rec α)} (h : l' = l) : LogLe l l' :=
+  fun r hr => ⟨r, h ▸ hr, within_refl r⟩
+
+theorem LogLe.trans {α : Type} {l1 l2 l3 : List (Rec α)} (h1 : LogLe l1 l2) (h2 : LogLe l2 l3) : LogLe l1 l3 := by
+  intro r hr
+  obtain ⟨r2, hr2, w1⟩ := h1 r hr
+  obtain ⟨r3, hr3, w2⟩ := h2 r2 hr2
+  exact ⟨r3, hr3, within_trans w1 w2⟩
+
+/-- `σ'` continues `σ`: its ops, condition registers, pcs, pending conditions and read-only reads
+extend `σ`'s, and each of its stores lies within one of `σ'`. -/
 def St.Le (σ σ' : St) : Prop :=
   σ.b.Ext σ'.b ∧ (∃ t, σ'.conds.toList = σ.conds.toList ++ t) ∧ (∃ t, σ'.pcs.toList = σ.pcs.toList ++ t) ∧
-    (∃ t, σ'.pend = σ.pend ++ t)
+    (∃ t, σ'.pend = σ.pend ++ t) ∧ LogLe σ.log σ'.log ∧
+    (∃ t, σ'.roms.toList = σ.roms.toList ++ t)
 
-theorem St.Le.refl (σ : St) : σ.Le σ := ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩⟩
+theorem St.Le.refl (σ : St) : σ.Le σ :=
+  ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq rfl, ⟨[], by simp⟩⟩
 
 theorem St.Le.trans {a b c : St} (h1 : a.Le b) (h2 : b.Le c) : a.Le c := by
-  obtain ⟨e1, ⟨t1, c1⟩, ⟨u1, p1⟩, ⟨w1, q1⟩⟩ := h1
-  obtain ⟨e2, ⟨t2, c2⟩, ⟨u2, p2⟩, ⟨w2, q2⟩⟩ := h2
+  obtain ⟨e1, ⟨t1, c1⟩, ⟨u1, p1⟩, ⟨w1, q1⟩, l1, ⟨y1, r1⟩⟩ := h1
+  obtain ⟨e2, ⟨t2, c2⟩, ⟨u2, p2⟩, ⟨w2, q2⟩, l2, ⟨y2, r2⟩⟩ := h2
   exact ⟨e1.trans e2, ⟨t1 ++ t2, by rw [c2, c1, List.append_assoc]⟩, ⟨u1 ++ u2, by rw [p2, p1, List.append_assoc]⟩,
-    ⟨w1 ++ w2, by rw [q2, q1, List.append_assoc]⟩⟩
+    ⟨w1 ++ w2, by rw [q2, q1, List.append_assoc]⟩, l1.trans l2,
+    ⟨y1 ++ y2, by rw [r2, r1, List.append_assoc]⟩⟩
 
 /-- The machine state agrees with the lifter's state at the program registers `σ.b.vals inp`. -/
 structure Agrees (s0 : State) (inp : List Word) (σ : St) (s : State) : Prop where
   running : s.status = .running
   pc : s.pc = σ.pc
   regs : RegsAgree s0 inp σ s
-  mem : s.mem = frameMem s0.mem (s0.reg 2) (Sym.val s0 (σ.b.vals inp)) σ.log
+  mem : s.mem = storeMem s0.mem (Sym.val s0 (σ.b.vals inp)) σ.log
   input : s.input = s0.input
-  output : s.output = s0.output
+  output : s.output = s0.output ++ σ.out.toList.map fun y => (y.val s0 (σ.b.vals inp)).setWidth 8
 
 theorem St.set_rd (σ : St) (rd : Reg) (y : Sym) (r : Reg) :
     (σ.set rd y).rd r = if r = rd ∧ r ≠ 0 then y else σ.rd r := by
@@ -214,6 +232,8 @@ variable (σ : St) (rd : Reg) (b : B) (y : Sym) (pc' : Word)
 @[simp] theorem wrTo_conds : (σ.wrTo rd b y pc').conds = σ.conds := by simp only [St.wrTo, St.set]; split <;> rfl
 @[simp] theorem wrTo_pcs : (σ.wrTo rd b y pc').pcs = σ.pcs := by simp only [St.wrTo, St.set]; split <;> rfl
 @[simp] theorem wrTo_pend : (σ.wrTo rd b y pc').pend = σ.pend := by simp only [St.wrTo, St.set]; split <;> rfl
+@[simp] theorem wrTo_roms : (σ.wrTo rd b y pc').roms = σ.roms := by simp only [St.wrTo, St.set]; split <;> rfl
+@[simp] theorem wrTo_out : (σ.wrTo rd b y pc').out = σ.out := by simp only [St.wrTo, St.set]; split <;> rfl
 @[simp] theorem wrTo_pc : (σ.wrTo rd b y pc').pc = pc' := rfl
 theorem wrTo_rd (r : Reg) : (σ.wrTo rd b y pc').rd r = if r = rd ∧ r ≠ 0 then y else σ.rd r := by
   have := St.set_rd { σ with b := b } rd y r
@@ -226,27 +246,31 @@ variable {cfg : Cfg} {s0 : State} {inp : List Word}
 
 theorem OkInv.ext {σ : St} {b' : B} (h : OkInv cfg inp σ) (he : σ.b.Ext b') : OkInv cfg inp { σ with b := b' } := by
   obtain ⟨t, ht⟩ := he.vals (inp := inp)
-  refine ⟨by rw [he.1]; exact h.nin, fun r => ?_, fun e hm => ?_, h.slots, fun q hq => ?_, fun e hm => ?_⟩
+  refine ⟨by rw [he.1]; exact h.nin, fun r => ?_, fun e hm => ?_, fun y hm => ?_, fun q hq => ?_, fun e hm => ?_⟩
   · have := Sym.ok_append_ok t (h.regs r); rw [← ht] at this; exact this
   · have := Sym.ok_append_ok t (h.log e hm); rw [← ht] at this; exact this
+  · have := Sym.ok_append_ok t (h.out y hm); rw [← ht] at this; exact this
   · have := h.conds q hq; show q < (b'.vals inp).length; rw [ht, List.length_append]; omega
   · have := Sym.ok_append_ok t (h.pend e hm); rw [← ht] at this; exact this
 
 theorem Agrees.ext {σ : St} {s : State} {b' : B} (ha : Agrees s0 inp σ s) (h : OkInv cfg inp σ)
     (he : σ.b.Ext b') : Agrees s0 inp { σ with b := b' } s := by
   obtain ⟨t, ht⟩ := he.vals (inp := inp)
-  refine ⟨ha.running, ha.pc, fun r => ?_, ?_, ha.input, ha.output⟩
+  refine ⟨ha.running, ha.pc, fun r => ?_, ?_, ha.input, ?_⟩
   · rw [ha.regs r]; show _ = (σ.rd r).val s0 (b'.vals inp); rw [ht, (Sym.ok_append t (h.regs r)).2]
-  · rw [ha.mem]; show _ = frameMem s0.mem (s0.reg 2) (Sym.val s0 (b'.vals inp)) σ.log
-    rw [ht]; exact frameMem_congr _ _ _ _ _ (fun e he => (Sym.ok_append t (h.log e he)).2.symm)
+  · rw [ha.mem]; show _ = storeMem s0.mem (Sym.val s0 (b'.vals inp)) σ.log
+    rw [ht]; exact storeMem_congr _ _ _ _ (fun e he => (Sym.ok_append t (h.log e he)).2.symm)
+  · rw [ha.output]; show _ = s0.output ++ σ.out.toList.map fun y => (y.val s0 (b'.vals inp)).setWidth 8
+    rw [ht]; congr 1; apply List.map_congr_left; intro y hy; rw [(Sym.ok_append t (h.out y hy)).2]
 
 theorem wrTo_ok {σ : St} {rd : Reg} {b' : B} {y : Sym} {v pc' : Word} (h : OkInv cfg inp σ)
     (hr : Res (s0 := s0) inp σ.b (b', y) v) : OkInv cfg inp (σ.wrTo rd b' y pc') ∧ σ.Le (σ.wrTo rd b' y pc') := by
   have h1 := h.ext hr.1
   refine ⟨⟨by rw [wrTo_b]; exact h1.nin, fun r => ?_, by rw [wrTo_log, wrTo_b]; exact h1.log,
-    by rw [wrTo_log]; exact h1.slots, by rw [wrTo_conds, wrTo_b]; exact h1.conds,
+    by rw [wrTo_out, wrTo_b]; exact h1.out, by rw [wrTo_conds, wrTo_b]; exact h1.conds,
     by rw [wrTo_pend, wrTo_b]; exact h1.pend⟩,
-    by rw [St.Le, wrTo_b, wrTo_conds, wrTo_pcs, wrTo_pend]; exact ⟨hr.1, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩⟩⟩
+    by rw [St.Le, wrTo_b, wrTo_conds, wrTo_pcs, wrTo_pend, wrTo_log, wrTo_roms]
+       exact ⟨hr.1, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq (by simp), ⟨[], by simp⟩⟩⟩
   · show ((σ.wrTo rd b' y pc').rd r).Ok ((σ.wrTo rd b' y pc').b.vals inp)
     rw [wrTo_rd, wrTo_b]
     split
@@ -258,7 +282,7 @@ theorem wrTo_agrees {σ : St} {s s' : State} {rd : Reg} {b' : B} {y : Sym} {v pc
     Agrees s0 inp (σ.wrTo rd b' y pc') s' := by
   have a1 := ha.ext h hr.1
   obtain ⟨hpc, hreg, hmem, hin, hout, hst⟩ := he
-  refine ⟨by rw [hst]; exact ha.running, hpc, fun r => ?_, ?_, by rw [hin]; exact ha.input, by rw [hout]; exact ha.output⟩
+  refine ⟨by rw [hst]; exact ha.running, hpc, fun r => ?_, ?_, by rw [hin]; exact ha.input, ?_⟩
   · rw [hreg r]
     show _ = ((σ.wrTo rd b' y pc').rd r).val s0 ((σ.wrTo rd b' y pc').b.vals inp)
     rw [wrTo_rd, wrTo_b]
@@ -266,6 +290,7 @@ theorem wrTo_agrees {σ : St} {s s' : State} {rd : Reg} {b' : B} {y : Sym} {v pc
     · exact hr.2.2.symm
     · exact a1.regs r
   · rw [hmem, wrTo_log, wrTo_b]; exact a1.mem
+  · rw [hout, wrTo_out, wrTo_b]; exact a1.output
 
 theorem if_r0 {α : Type} {r : Reg} {a c : α} : (if r = 0 ∧ r ≠ 0 then a else c) = c := by simp
 
@@ -275,7 +300,7 @@ theorem agrees_move {σ : St} {s s' : State} {b' : B} {pc' : Word} {cs : Array N
   have a1 := ha.ext h he
   obtain ⟨hpc, hreg, hmem, hin, hout, hst⟩ := hef
   refine ⟨by rw [hst]; exact ha.running, hpc, fun r => ?_, by rw [hmem]; exact a1.mem,
-    by rw [hin]; exact ha.input, by rw [hout]; exact ha.output⟩
+    by rw [hin]; exact ha.input, by rw [hout]; exact a1.output⟩
   rw [hreg r, if_r0]
   exact a1.regs r
 
@@ -294,18 +319,6 @@ theorem dirCond_res {b : B} {op : BOp} {x y : Sym} {d : Bool} {p : B × Sym} (hl
     exact Res.seq r1 r2
   · simp only [ite_true, Option.some.injEq] at h2 ⊢; subst h2; exact r1
 
-theorem updLog_mem {log : List (Word × Sym)} {o : Word} {y : Sym} {e : Word × Sym} (h : e ∈ updLog log o y) :
-    e ∈ log ∨ e = (o, y) := by
-  unfold updLog at h
-  split at h
-  · obtain ⟨e', he', rfl⟩ := List.mem_map.1 h
-    split
-    · exact Or.inr rfl
-    · exact Or.inl he'
-  · rcases List.mem_append.1 h with h | h
-    · exact Or.inl h
-    · exact Or.inr (List.mem_singleton.1 h)
-
 theorem branchTo_ok {σ σ' : St} {p : B × Sym} {pc' : Word} {v : Word} (h : OkInv cfg inp σ)
     (r : Res (s0 := s0) inp σ.b p v) (hb : σ.branchTo p pc' = some σ') :
     OkInv cfg inp σ' ∧ σ.Le σ' ∧ σ'.pcs = σ.pcs ∧ σ' = { σ with b := p.1, pc := pc', conds := σ'.conds } ∧
@@ -317,15 +330,15 @@ theorem branchTo_ok {σ σ' : St} {p : B × Sym} {pc' : Word} {v : Word} (h : Ok
     split at hb
     · rename_i hc1
       simp only [Option.some.injEq] at hb; subst hb
-      refine ⟨⟨hok.nin, hok.regs, hok.log, hok.slots, hok.conds, hok.pend⟩, ⟨r.1, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩⟩, rfl, rfl,
+      refine ⟨⟨hok.nin, hok.regs, hok.log, hok.out, hok.conds, hok.pend⟩, ⟨r.1, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq (by simp), ⟨[], by simp⟩⟩, rfl, rfl,
         fun _ => ?_⟩
       rw [← r.2.2, hc2, hc1]; rfl
     · simp at hb
   · rename_i q nz hc2
     simp only [Option.some.injEq] at hb; subst hb
     have hq := r.2.1; rw [hc2] at hq
-    refine ⟨⟨hok.nin, hok.regs, hok.log, hok.slots, fun x hx => ?_, hok.pend⟩,
-      ⟨r.1, ⟨[q], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩⟩, rfl, rfl,
+    refine ⟨⟨hok.nin, hok.regs, hok.log, hok.out, fun x hx => ?_, hok.pend⟩,
+      ⟨r.1, ⟨[q], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq (by simp), ⟨[], by simp⟩⟩, rfl, rfl,
       fun hc => ?_⟩
     · simp only [Array.toList_push, List.mem_append, List.mem_singleton] at hx
       rcases hx with hx | rfl
@@ -334,12 +347,153 @@ theorem branchTo_ok {σ σ' : St} {p : B × Sym} {pc' : Word} {v : Word} (h : Ok
     · rw [← r.2.2, hc2]; exact hc q (by simp)
   · simp at hb
 
-theorem liftCore_ok (hS : ∀ a ∈ cfg.slots, ∀ c ∈ cfg.slots, a = c ∨ Apart a c)
-    (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ' : St} {i : Instr} {dirs dirs' : List Bool}
+/-! ## Memory reads, stores and output -/
+
+/-- The read-only bytes the lifter read are the entry memory's. -/
+def RomOk (cfg : Cfg) (s0 : State) (σ : St) : Prop := ∀ x ∈ σ.roms.toList, s0.mem x = (cfg.rom x).getD 0
+
+theorem agrees_roms {σ : St} {s : State} {R : Array Word} (ha : Agrees s0 inp σ s) :
+    Agrees s0 inp { σ with roms := R } s := ⟨ha.running, ha.pc, ha.regs, ha.mem, ha.input, ha.output⟩
+
+theorem ok_roms {σ : St} {R : Array Word} (h : OkInv cfg inp σ) : OkInv cfg inp { σ with roms := R } :=
+  ⟨h.nin, h.regs, h.log, h.out, h.conds, h.pend⟩
+
+theorem input_val (hinp : inp = cfg.srcs.map (srcVal s0)) {σ : St} (h : OkInv cfg inp σ) {x : Src}
+    (hx : x ∈ cfg.srcs) :
+    (Sym.reg (cfg.srcs.idxOf x) ones).Ok (σ.b.vals inp) ∧
+      (Sym.reg (cfg.srcs.idxOf x) ones).val s0 (σ.b.vals inp) = srcVal s0 x := by
+  have hidx : cfg.srcs.idxOf x < cfg.srcs.length := List.idxOf_lt_length_of_mem hx
+  have hlen : cfg.srcs.length ≤ (σ.b.vals inp).length := by
+    rw [B.vals_length h.nin, ← h.nin, hinp, List.length_map]; omega
+  refine ⟨⟨by omega, mask_ones _⟩, ?_⟩
+  simp only [Sym.val]
+  obtain ⟨t, ht, _⟩ := evalOps_prefix σ.b.ops.toList inp
+  rw [B.vals, ht, getD_append_lt (by rw [hinp, List.length_map]; exact hidx), hinp]
+  rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hidx]
+  simp only [Option.map_some, Option.getD_some, List.getElem_idxOf]
+
+/-- What `St.bytesAt` reads: the `n` bytes at `a` are bytes `d, d+1, …` of `y`'s value. -/
+theorem bytesAt_ok (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ1 : St} {a : Word} {n d : Nat} {y : Sym}
+    (h : OkInv cfg inp σ) (hn : n ≤ 8) (hb : σ.bytesAt cfg a n = some (σ1, y, d)) :
+    σ1 = { σ with roms := σ1.roms } ∧ (∃ t, σ1.roms.toList = σ.roms.toList ++ t) ∧ y.Ok (σ.b.vals inp) ∧
+      ∀ s, Agrees s0 inp σ s → RomOk cfg s0 σ1 → ∀ op : LOp, op.width.bytes = n →
+        op.load s.mem a = op.ext (y.val s0 (σ.b.vals inp) >>> (8 * d)) := by
+  unfold St.bytesAt at hb
+  split at hb
+  · rename_i r hf
+    split at hb
+    · rename_i hc
+      simp only [Option.some.injEq, Prod.mk.injEq] at hb
+      obtain ⟨rfl, rfl, rfl⟩ := hb
+      have hr : r ∈ σ.log := List.mem_reverse.1 (List.mem_of_find?_eq_some hf)
+      refine ⟨rfl, ⟨[], by simp⟩, h.log r hr, fun s ha _ op hop => ?_⟩
+      subst hop
+      rw [ha.mem]
+      exact load_storeMem_some op _ _ _ a r hf hc
+    · simp at hb
+  · rename_i hf
+    split at hb
+    · rename_i hall
+      simp only [Option.some.injEq, Prod.mk.injEq] at hb
+      obtain ⟨rfl, rfl, rfl⟩ := hb
+      refine ⟨rfl, ⟨(List.range n).map fun i => a + BitVec.ofNat 64 i, by simp⟩, trivial,
+        fun s ha hrom op hop => ?_⟩
+      subst hop
+      rw [ha.mem, load_storeMem_none op _ _ _ a hf]
+      refine load_of_bytes op s0.mem a _ 0 fun i hi => ?_
+      have hi8 : i < 8 := by cases op <;> simp [LOp.width, SWidth.bytes] at hi <;> omega
+      rw [Nat.zero_add]
+      show s0.mem _ = byteOf (cfg.romWord a) i
+      rw [Cfg.romWord, byte_read64 _ _ i hi8]
+      exact hrom _ (by simp; exact Or.inr ⟨i, hi, rfl⟩)
+    · split at hb
+      · rename_i hsrc
+        simp only [Option.some.injEq, Prod.mk.injEq] at hb
+        obtain ⟨rfl, rfl, rfl⟩ := hb
+        obtain ⟨o1, o2⟩ := input_val hinp h hsrc
+        refine ⟨rfl, ⟨[], by simp⟩, o1, fun s ha _ op hop => ?_⟩
+        subst hop
+        rw [ha.mem, load_storeMem_none op _ _ _ a hf, o2]
+        refine load_of_bytes op s0.mem a _ 0 fun i hi => ?_
+        have hi8 : i < 8 := by cases op <;> simp [LOp.width, SWidth.bytes] at hi <;> omega
+        rw [Nat.zero_add, srcVal, byte_read64 _ _ i hi8]
+      · simp at hb
+
+theorem and_ff_setWidth (x : Word) : (x &&& 0xff).setWidth 8 = x.setWidth 8 := by
+  rw [show (255 : Word) = BitVec.ofNat 64 (2 ^ 8 - 1) from rfl, ← zext_and x 8]
+  ext i hi
+  simp [BitVec.getElem_setWidth, show i < 64 by omega]
+
+/-- Appending one output byte. -/
+theorem outByte_ok (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ1 : St} {a : Word} (h : OkInv cfg inp σ)
+    (hb : σ.outByte cfg a = some σ1) :
+    OkInv cfg inp σ1 ∧ σ.Le σ1 ∧ σ1.pcs = σ.pcs ∧ σ1.pc = σ.pc ∧ σ1.regs = σ.regs ∧ σ1.log = σ.log ∧
+      σ1.conds = σ.conds ∧ σ1.pend = σ.pend ∧
+      ∀ s, Agrees s0 inp σ s → RomOk cfg s0 σ1 → Agrees s0 inp σ1 { s with output := s.output ++ [s.mem a] } := by
+  unfold St.outByte at hb
+  obtain ⟨⟨σa, y, d⟩, h1, h2⟩ := Option.bind_eq_some_iff.1 hb
+  obtain ⟨p, hp, rfl⟩ := Option.map_eq_some_iff.1 h2
+  obtain ⟨e1, ⟨tr, htr⟩, hy, hload⟩ := bytesAt_ok hinp h (by decide) h1
+  obtain ⟨p1, hp1, hp2⟩ := Option.bind_eq_some_iff.1 hp
+  have hb' : σa.b = σ.b := by rw [e1]
+  rw [hb'] at hp1
+  have r1 := shr_res (s0 := s0) h.nin hp1 hy
+  have r2 := and_res (s0 := s0) (r1.nin h.nin) hp2 r1.2.1 trivial
+  rw [r1.2.2] at r2
+  rw [show ∀ vs, Sym.val s0 vs (Sym.const 255) = (255 : Word) from fun _ => rfl] at r2
+  have r := Res.seq r1 r2
+  have hok := h.ext r.1
+  obtain ⟨t, ht⟩ := r.1.vals (inp := inp)
+  rw [e1]
+  refine ⟨⟨hok.nin, hok.regs, hok.log, fun z hz => ?_, hok.conds, hok.pend⟩,
+    ⟨r.1, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq (by simp), ⟨tr, by simpa using htr⟩⟩,
+    rfl, rfl, rfl, rfl, rfl, rfl, fun s ha hrom => ?_⟩
+  · simp only [Array.toList_push, List.mem_append, List.mem_singleton] at hz
+    rcases hz with hz | rfl
+    · exact hok.out z hz
+    · exact r.2.1
+  · have hrom' : RomOk cfg s0 σa := by rw [e1]; exact hrom
+    have hl := hload s ha hrom' .lbu rfl
+    have a1 := ha.ext h r.1
+    refine ⟨a1.running, a1.pc, a1.regs, a1.mem, a1.input, ?_⟩
+    show s.output ++ [s.mem a] = s0.output ++ (σ.out.push p.2).toList.map fun z => (z.val s0 (p.1.vals inp)).setWidth 8
+    rw [ha.output, Array.toList_push, List.map_append, ← List.append_assoc]
+    simp only [List.map_cons, List.map_nil]
+    rw [r.2.2, and_ff_setWidth]
+    congr 1
+    · congr 1; apply List.map_congr_left; intro z hz; rw [ht, (Sym.ok_append t (h.out z hz)).2]
+    · simp only [LOp.load, LOp.ext, Mem.read8] at hl
+      have := congrArg (BitVec.setWidth 8) hl
+      simp only [List.cons.injEq, and_true]
+      simpa using this
+
+/-- Appending `n` output bytes. -/
+theorem writeOut_ok (hinp : inp = cfg.srcs.map (srcVal s0)) :
+    ∀ (n : Nat) {σ σ2 : St} {a : Word}, OkInv cfg inp σ → σ.writeOut cfg a n = some σ2 →
+      OkInv cfg inp σ2 ∧ σ.Le σ2 ∧ σ2.pcs = σ.pcs ∧ σ2.pc = σ.pc ∧ σ2.regs = σ.regs ∧ σ2.log = σ.log ∧
+      σ2.conds = σ.conds ∧ σ2.pend = σ.pend ∧
+      ∀ s, Agrees s0 inp σ s → RomOk cfg s0 σ2 →
+        Agrees s0 inp σ2 { s with output := s.output ++ s.mem.readBytes a n }
+  | 0, σ, σ2, a, h, hw => by
+    simp only [St.writeOut, Option.some.injEq] at hw; subst hw
+    exact ⟨h, St.Le.refl _, rfl, rfl, rfl, rfl, rfl, rfl, fun s ha _ => by simpa [Mem.readBytes] using ha⟩
+  | n + 1, σ, σ2, a, h, hw => by
+    simp only [St.writeOut] at hw
+    obtain ⟨σ1, h1, h2⟩ := Option.bind_eq_some_iff.1 hw
+    obtain ⟨k1, k2, k3, k4, k5, k6, k7, k8, k9⟩ := outByte_ok hinp h h1
+    obtain ⟨m1, m2, m3, m4, m5, m6, m7, m8, m9⟩ := writeOut_ok hinp n k1 h2
+    refine ⟨m1, k2.trans m2, m3.trans k3, m4.trans k4, m5.trans k5, m6.trans k6, m7.trans k7, m8.trans k8,
+      fun s ha hrom => ?_⟩
+    obtain ⟨-, -, -, -, -, ⟨tr, htr⟩⟩ := m2
+    have hrom1 : RomOk cfg s0 σ1 := fun x hx => hrom x (by rw [htr]; exact List.mem_append_left _ hx)
+    have := m9 _ (k9 s ha hrom1) hrom
+    simpa [Mem.readBytes, List.append_assoc] using this
+
+theorem liftCore_ok (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ' : St} {i : Instr} {dirs dirs' : List Bool}
     (h : OkInv cfg inp σ) (hl : liftCore cfg σ i dirs = some (σ', dirs')) :
     OkInv cfg inp σ' ∧ σ.Le σ' ∧ σ'.pcs = σ.pcs ∧
       ∀ s, Agrees s0 inp σ s → Fetched s i → (∀ q ∈ σ'.conds.toList, (σ'.b.vals inp).getD q 0 = 1) →
-        Agrees s0 inp σ' (step s) := by
+        RomOk cfg s0 σ' → Agrees s0 inp σ' (step s) := by
   unfold liftCore at hl
   split at hl
   · -- jal
@@ -350,7 +504,7 @@ theorem liftCore_ok (hS : ∀ a ∈ cfg.slots, ∀ c ∈ cfg.slots, a = c ∨ Ap
       obtain ⟨rfl, rfl⟩ := hl
       have hr : Res (s0 := s0) inp σ.b (σ.b, .const (σ.pc + 4)) (σ.pc + 4) := Res.self trivial rfl
       obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ.pc + imm.signExtend 64) h hr
-      refine ⟨k1, k2, wrTo_pcs .., fun s ha hf _ => ?_⟩
+      refine ⟨k1, k2, wrTo_pcs .., fun s ha hf _ _ => ?_⟩
       have he := step_jal hf (by rw [ha.pc]; exact ht)
       rw [ha.pc] at he
       exact wrTo_agrees ha h hr he
@@ -365,7 +519,7 @@ theorem liftCore_ok (hS : ∀ a ∈ cfg.slots, ∀ c ∈ cfg.slots, a = c ∨ Ap
         obtain ⟨rfl, rfl⟩ := hl
         have hr : Res (s0 := s0) inp σ.b (σ.b, .const (σ.pc + 4)) (σ.pc + 4) := Res.self trivial rfl
         obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := (c + imm.signExtend 64) &&& ~~~1) h hr
-        refine ⟨k1, k2, wrTo_pcs .., fun s ha hf _ => ?_⟩
+        refine ⟨k1, k2, wrTo_pcs .., fun s ha hf _ _ => ?_⟩
         have hx : s.reg rs1 = c := by rw [ha.regs rs1, hc]; rfl
         have he := step_jalr hf (by rw [hx]; exact ht)
         rw [ha.pc, hx] at he
@@ -387,7 +541,7 @@ theorem liftCore_ok (hS : ∀ a ∈ cfg.slots, ∀ c ∈ cfg.slots, a = c ∨ Ap
         obtain ⟨p, hp, hq⟩ := Option.bind_eq_some_iff.1 hb
         have r := dirCond_res (s0 := s0) h.nin hp (h.regs rs1) (h.regs rs2)
         obtain ⟨k1, k2, k3, k4, k5⟩ := branchTo_ok h r hq
-        refine ⟨k1, k2, k3, fun s ha hf hc => ?_⟩
+        refine ⟨k1, k2, k3, fun s ha hf hc _ => ?_⟩
         have h1 := k5 hc
         rw [← ha.regs, ← ha.regs] at h1
         have hb1 := bit_eq_one h1
@@ -404,79 +558,109 @@ theorem liftCore_ok (hS : ∀ a ∈ cfg.slots, ∀ c ∈ cfg.slots, a = c ∨ Ap
         rw [hcd, ha.pc] at hef
         rw [k4]
         exact agrees_move ha h r.1 hef
-  · -- ld
-    rename_i rd rs1 imm
+  · -- load
+    rename_i op rd rs1 imm
     split at hl
     · rename_i c hc
-      split at hl
-      · rename_i ho
-        obtain ⟨y, hy, he⟩ := Option.map_eq_some_iff.1 hl
-        simp only [Prod.mk.injEq] at he
-        obtain ⟨rfl, rfl⟩ := he
-        have hload : y.Ok (σ.b.vals inp) ∧ ∀ s, Agrees s0 inp σ s →
-            y.val s0 (σ.b.vals inp) = s.mem.read64 (s0.reg 2 + (c + imm.signExtend 64)) := by
-          unfold St.load at hy
-          split at hy
-          · rename_i e he
-            simp only [Option.some.injEq] at hy; subst hy
-            have hm := List.mem_of_find?_eq_some he
-            refine ⟨h.log e hm, fun s ha => ?_⟩
-            rw [ha.mem, read_frameMem cfg.slots hS _ _ _ ho _ _ h.slots, he]
-          · rename_i hn
-            split at hy
-            · rename_i hsrc
-              simp only [Option.some.injEq] at hy; subst hy
-              have hidx : cfg.srcs.idxOf (.slot (c + imm.signExtend 64)) < cfg.srcs.length :=
-                List.idxOf_lt_length_of_mem hsrc
-              have hlen : cfg.srcs.length ≤ (σ.b.vals inp).length := by
-                rw [B.vals_length h.nin, ← h.nin, hinp, List.length_map]; omega
-              refine ⟨⟨by omega, mask_ones _⟩, fun s ha => ?_⟩
-              rw [ha.mem, read_frameMem cfg.slots hS _ _ _ ho _ _ h.slots, hn]
-              simp only [Sym.val]
-              obtain ⟨t, ht, _⟩ := evalOps_prefix σ.b.ops.toList inp
-              rw [B.vals, ht, getD_append_lt (by rw [hinp, List.length_map]; exact hidx), hinp]
-              rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hidx]
-              simp only [Option.map_some, Option.getD_some, List.getElem_idxOf, srcVal]
-            · simp at hy
-        have hr : Res (s0 := s0) inp σ.b (σ.b, y) (y.val s0 (σ.b.vals inp)) := Res.self hload.1 rfl
-        obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ.pc + 4) h hr
-        refine ⟨k1, k2, wrTo_pcs .., fun s ha hf _ => ?_⟩
-        have he := step_load hf
-        have hx : s.reg rs1 = s0.reg 2 + c := by rw [ha.regs rs1, hc]; rfl
-        rw [hx, ha.pc, LOp.load, BitVec.add_assoc, ← hload.2 s ha] at he
-        exact wrTo_agrees ha h hr he
-      · simp at hl
+      obtain ⟨⟨σ1, y, d⟩, hb, hl2⟩ := Option.bind_eq_some_iff.1 hl
+      obtain ⟨p, hp, he⟩ := Option.map_eq_some_iff.1 hl2
+      simp only [Prod.mk.injEq] at he
+      obtain ⟨rfl, rfl⟩ := he
+      obtain ⟨e1, ⟨tr, htr⟩, hy, hload⟩ := bytesAt_ok hinp h (by cases op <;> decide) hb
+      have h1 : OkInv cfg inp σ1 := by rw [e1]; exact ok_roms h
+      have hb1 : σ1.b = σ.b := by rw [e1]
+      obtain ⟨p1, hp1, hp2⟩ := Option.bind_eq_some_iff.1 hp
+      rw [hb1] at hp1
+      have r1 := shr_res (s0 := s0) h.nin hp1 hy
+      have r2 := ext_res (s0 := s0) (r1.nin h.nin) hp2 r1.2.1
+      rw [r1.2.2] at r2
+      have r : Res (s0 := s0) inp σ1.b p (op.ext (y.val s0 (σ.b.vals inp) >>> (8 * d))) := by
+        rw [hb1]; exact Res.seq r1 r2
+      obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ1.pc + 4) h1 r
+      have le1 : σ.Le σ1 := by
+        rw [e1]; exact ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq rfl,
+          ⟨tr, by rw [← htr, e1]⟩⟩
+      have hpcs : σ1.pcs = σ.pcs := by rw [e1]
+      refine ⟨k1, le1.trans k2, by simp only [St.wr, wrTo_pcs, hpcs], fun s ha hf _ hrom => ?_⟩
+      have a1 : Agrees s0 inp σ1 s := by rw [e1]; exact agrees_roms ha
+      have hrom1 : RomOk cfg s0 σ1 := fun x hx => hrom x (by simpa [St.wr] using hx)
+      have he := step_load hf
+      have hx : s.reg rs1 = c := by rw [ha.regs rs1, hc]; rfl
+      rw [hx, hload s ha hrom1 op rfl, ha.pc] at he
+      have hpc1 : σ1.pc = σ.pc := by rw [e1]
+      rw [← hpc1] at he
+      exact wrTo_agrees a1 h1 r he
     · simp at hl
-  · -- sd
-    rename_i rs1 rs2 imm
+  · -- store
+    rename_i w rs1 rs2 imm
     split at hl
     · rename_i c hc
+      simp only [Option.some.injEq, Prod.mk.injEq] at hl
+      obtain ⟨rfl, rfl⟩ := hl
+      refine ⟨⟨h.nin, h.regs, fun e he => ?_, h.out, h.conds, h.pend⟩,
+        ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, fun r' hr' => ?_, ⟨[], by simp⟩⟩, rfl,
+        fun s ha hf _ _ => ?_⟩
+      · rcases List.mem_append.1 he with he | he
+        · exact h.log e (List.mem_filter.1 he).1
+        · rw [List.mem_singleton.1 he]; exact h.regs rs2
+      · by_cases hw : r'.within ⟨c + imm.signExtend 64, w, σ.rd rs2⟩ = true
+        · exact ⟨_, List.mem_append_right _ (List.mem_singleton_self _), hw⟩
+        · exact ⟨r', List.mem_append_left _ (List.mem_filter.2 ⟨hr', by simpa using hw⟩), within_refl r'⟩
+      · obtain ⟨hmem, hef⟩ := step_store hf
+        obtain ⟨hpc, hreg, -, hin, hout, hst⟩ := hef
+        have hx : s.reg rs1 = c := by rw [ha.regs rs1, hc]; rfl
+        refine ⟨hst ▸ ha.running, by rw [show (step s).pc = _ from hpc, ha.pc], fun r => ?_, ?_,
+          hin ▸ ha.input, hout ▸ ha.output⟩
+        · have := hreg r
+          rw [if_r0] at this
+          rw [show (step s).reg r = _ from this]; exact ha.regs r
+        · rw [hmem, hx, ha.mem, ha.regs rs2]
+          show _ = storeMem s0.mem _ (List.filter _ σ.log ++ [_])
+          rw [storeMem_drop, storeMem_append]; rfl
+    · simp at hl
+  · -- ecall
+    split at hl
+    · rename_i k hk
+      have h7 : ∀ s, Agrees s0 inp σ s → s.reg ABI.regA7 = k := fun s ha => by rw [ha.regs, hk]; rfl
       split at hl
-      · rename_i ho
+      · rename_i hm; subst hm
         simp only [Option.some.injEq, Prod.mk.injEq] at hl
         obtain ⟨rfl, rfl⟩ := hl
-        refine ⟨⟨h.nin, h.regs, fun e he => ?_, slotsIn_upd h.slots ho _, h.conds, h.pend⟩,
-          ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩⟩, rfl, fun s ha hf _ => ?_⟩
-        · rcases updLog_mem he with he | rfl
-          · exact h.log e he
-          · exact h.regs rs2
-        · obtain ⟨hmem, hef⟩ := step_store hf
-          obtain ⟨hpc, hreg, -, hin, hout, hst⟩ := hef
-          have hx : s.reg rs1 = s0.reg 2 + c := by rw [ha.regs rs1, hc]; rfl
-          refine ⟨hst ▸ ha.running, by rw [show (step s).pc = _ from hpc, ha.pc], fun r => ?_, ?_,
-            hin ▸ ha.input, hout ▸ ha.output⟩
-          · have := hreg r
-            rw [if_r0] at this
-            rw [show (step s).reg r = _ from this]; exact ha.regs r
-          · rw [hmem, hx, SWidth.store, BitVec.add_assoc, ha.mem, ha.regs rs2]
-            exact write_frameMem cfg.slots hS _ _ _ ho _ _ _ h.slots
-      · simp at hl
+        refine ⟨⟨h.nin, h.regs, h.log, h.out, h.conds, h.pend⟩,
+          ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq (by simp), ⟨[], by simp⟩⟩, rfl,
+          fun s ha hf _ _ => ?_⟩
+        have hef := step_marker hf (h7 s ha)
+        rw [ha.pc] at hef
+        exact agrees_move (cs := σ.conds) ha h (B.Ext.refl _) hef
+      · split at hl
+        · rename_i hw; subst hw
+          split at hl
+          · rename_i f a n hf ha1 hn
+            split at hl
+            · rename_i hfn
+              obtain ⟨σ2, hw2, he⟩ := Option.map_eq_some_iff.1 hl
+              simp only [Prod.mk.injEq] at he
+              obtain ⟨rfl, rfl⟩ := he
+              obtain ⟨m1, m2, m3, m4, m5, m6, m7, m8, m9⟩ := writeOut_ok hinp n.toNat h hw2
+              obtain ⟨b1, c1, p1, q1, l1, r1⟩ := m2
+              refine ⟨⟨m1.nin, m1.regs, m1.log, m1.out, m1.conds, m1.pend⟩,
+                ⟨b1, by simpa using c1, by simpa using p1, by simpa using q1, by simpa using l1, by simpa using r1⟩,
+                m3, fun s ha hfe _ hrom => ?_⟩
+              have hs := step_write hfe (h7 s ha) (by rw [ha.regs, hf, hfn.1]; rfl)
+              have ha' := m9 s ha hrom
+              have ea : s.reg ABI.regA1 = a := by rw [ha.regs, ha1]; rfl
+              have en : s.reg ABI.regA2 = n := by rw [ha.regs, hn]; rfl
+              rw [hs, ea, en]
+              exact ⟨ha'.running, by simp [ha.pc], ha'.regs, ha'.mem, ha'.input, ha'.output⟩
+            · simp at hl
+          · simp at hl
+        · simp at hl
     · simp at hl
   · -- fence
     simp only [Option.some.injEq, Prod.mk.injEq] at hl
     obtain ⟨rfl, rfl⟩ := hl
-    refine ⟨⟨h.nin, h.regs, h.log, h.slots, h.conds, h.pend⟩, ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩⟩, rfl,
-      fun s ha hf _ => ?_⟩
+    refine ⟨⟨h.nin, h.regs, h.log, h.out, h.conds, h.pend⟩, ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq (by simp), ⟨[], by simp⟩⟩, rfl,
+      fun s ha hf _ _ => ?_⟩
     have hef := step_fence hf
     rw [ha.pc] at hef
     exact agrees_move (cs := σ.conds) ha h (B.Ext.refl _) hef
@@ -494,7 +678,7 @@ theorem liftCore_ok (hS : ∀ a ∈ cfg.slots, ∀ c ∈ cfg.slots, a = c ∨ Ap
       · rfl
     obtain ⟨v1, -, r1⟩ := alu_res (s := s1) h.nin h.regs hreg1 rfl ha'
     obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ.pc + 4) h r1
-    refine ⟨k1, k2, wrTo_pcs .., fun s ha hf _ => ?_⟩
+    refine ⟨k1, k2, wrTo_pcs .., fun s ha hf _ _ => ?_⟩
     obtain ⟨v, hv, r⟩ := alu_res h.nin h.regs ha.regs ha.pc ha'
     have he := step_alu hf hv
     rw [ha.pc] at he
@@ -506,18 +690,6 @@ theorem liftCore_ok (hS : ∀ a ∈ cfg.slots, ∀ c ∈ cfg.slots, a = c ∨ Ap
 def PendHolds (vs : List Word) (e : Nat × Word × Word × Bool) : Prop :=
   offVal (vs.getD e.1 0) e.2.2.1 e.2.2.2 ≠ 0
 
-theorem frameMem_map (m : Mem) (sp : Word) (f g : Sym → Word) (φ : Word × Sym → Word × Sym) :
-    ∀ (log : List (Word × Sym)), (∀ e ∈ log, (φ e).1 = e.1 ∧ f (φ e).2 = g e.2) →
-      frameMem m sp f (log.map φ) = frameMem m sp g log := by
-  intro log h
-  unfold frameMem
-  induction log generalizing m with
-  | nil => rfl
-  | cons e log ih =>
-    simp only [List.map_cons, List.foldl_cons]
-    rw [(h e (List.mem_cons_self ..)).1, (h e (List.mem_cons_self ..)).2]
-    exact ih _ (fun e' he' => h e' (List.mem_cons_of_mem _ he'))
-
 /-- `σ'` is `σ` with symbols written into registers: the same machine values, more ops. -/
 structure Forced (cfg : Cfg) (s0 : State) (inp : List Word) (σ σ' : St) : Prop where
   ok : OkInv cfg inp σ'
@@ -526,15 +698,16 @@ structure Forced (cfg : Cfg) (s0 : State) (inp : List Word) (σ σ' : St) : Prop
   pc : σ'.pc = σ.pc
   conds : σ'.conds = σ.conds
   pend : σ'.pend = σ.pend
+  roms : σ'.roms = σ.roms
   agrees : ∀ s, Agrees s0 inp σ s → Agrees s0 inp σ' s
 
 theorem Forced.refl {σ : St} (h : OkInv cfg inp σ) : Forced cfg s0 inp σ σ :=
-  ⟨h, St.Le.refl _, rfl, rfl, rfl, rfl, fun _ ha => ha⟩
+  ⟨h, St.Le.refl _, rfl, rfl, rfl, rfl, rfl, fun _ ha => ha⟩
 
 theorem Forced.trans {a b c : St} (h1 : Forced cfg s0 inp a b) (h2 : Forced cfg s0 inp b c) :
     Forced cfg s0 inp a c :=
   ⟨h2.ok, h1.le.trans h2.le, h2.pcs.trans h1.pcs, h2.pc.trans h1.pc, h2.conds.trans h1.conds,
-    h2.pend.trans h1.pend, fun s ha => h2.agrees s (h1.agrees s ha)⟩
+    h2.pend.trans h1.pend, h2.roms.trans h1.roms, fun s ha => h2.agrees s (h1.agrees s ha)⟩
 
 theorem subst_rd {σ : St} {y y' : Sym} (hy : y.isOff = true) (r : Reg) :
     (σ.subst y y').rd r = if σ.rd r = y then y' else σ.rd r := by
@@ -562,33 +735,36 @@ theorem force_ok {σ σ' : St} {y : Sym} (h : OkInv cfg inp σ) (hy : y.Ok (σ.b
       split
       · rename_i hzy; subst hzy; exact ⟨r.2.1, r.2.2⟩
       · rw [ht]; exact Sym.ok_append t hz
-    have hlog : ∀ e : Word × Sym, ((fun e : Word × Sym => if e.2 = y then (e.1, p.2) else e) e).1 = e.1 ∧
-        ((fun e : Word × Sym => if e.2 = y then (e.1, p.2) else e) e).2 = if e.2 = y then p.2 else e.2 := by
-      intro e; simp only; split <;> simp
-    refine ⟨⟨h1.nin, fun r' => ?_, fun e he => ?_, ?_, h1.conds, h1.pend⟩,
-      ⟨r.1, ⟨[], by simp [St.subst]⟩, ⟨[], by simp [St.subst]⟩, ⟨[], by simp [St.subst]⟩⟩, rfl, rfl, rfl, rfl,
-      fun s ha => ?_⟩
+    let φ : Rec Sym → Rec Sym := fun e => if e.y = y then { e with y := p.2 } else e
+    have hlog : ∀ e : Rec Sym, (φ e).a = e.a ∧ (φ e).w = e.w ∧ (φ e).y = if e.y = y then p.2 else e.y := by
+      intro e; simp only [φ]; split <;> simp
+    refine ⟨⟨h1.nin, fun r' => ?_, fun e he => ?_, fun z hz => ?_, h1.conds, h1.pend⟩,
+      ⟨r.1, ⟨[], by simp [St.subst]⟩, ⟨[], by simp [St.subst]⟩, ⟨[], by simp [St.subst]⟩,
+        fun e he => ⟨φ e, List.mem_map_of_mem he, ?_⟩, ⟨[], by simp [St.subst]⟩⟩, rfl, rfl, rfl, rfl, rfl,
+        fun s ha => ?_⟩
     · show ((σ.subst y p.2).rd r').Ok (p.1.vals inp)
       rw [subst_rd hoff]; exact (hsym _ (h.regs r')).1
     · simp only [St.subst, List.mem_map] at he
       obtain ⟨e0, he0, rfl⟩ := he
-      rw [(hlog e0).2]; exact (hsym _ (h.log e0 he0)).1
-    · show SlotsIn cfg.slots (σ.log.map _)
-      refine ⟨fun e he => ?_, ?_⟩
-      · obtain ⟨e0, he0, rfl⟩ := List.mem_map.1 he
-        rw [(hlog e0).1]; exact h.slots.1 e0 he0
-      · rw [List.map_map]
-        have : ((·.1) ∘ fun e : Word × Sym => if e.2 = y then (e.1, p.2) else e) = (·.1) := by
-          funext e; simp only [Function.comp]; split <;> rfl
-        rw [this]; exact h.slots.2
-    · refine ⟨ha.running, ha.pc, fun r' => ?_, ?_, ha.input, ha.output⟩
+      have := (hlog e0).2.2; simp only [φ] at this; rw [this]; exact (hsym _ (h.log e0 he0)).1
+    · simp only [St.subst, Array.toList_map, List.mem_map] at hz
+      obtain ⟨z0, hz0, rfl⟩ := hz
+      exact (hsym _ (h.out z0 hz0)).1
+    · have := hlog e; simp only [Rec.within, this.1, this.2.1, BitVec.sub_self]; simp
+    · refine ⟨ha.running, ha.pc, fun r' => ?_, ?_, ha.input, ?_⟩
       · rw [ha.regs r']
         show _ = ((σ.subst y p.2).rd r').val s0 (p.1.vals inp)
         rw [subst_rd hoff]; exact (hsym _ (h.regs r')).2.symm
       · rw [ha.mem]
-        show _ = frameMem s0.mem (s0.reg 2) (Sym.val s0 (p.1.vals inp)) (σ.log.map _)
-        refine (frameMem_map _ _ _ _ _ σ.log (fun e he => ⟨(hlog e).1, ?_⟩)).symm
-        rw [(hlog e).2]; exact (hsym _ (h.log e he)).2
+        show _ = storeMem s0.mem (Sym.val s0 (p.1.vals inp)) (σ.log.map φ)
+        refine (storeMem_map _ _ _ φ σ.log (fun e he => ⟨(hlog e).1, (hlog e).2.1, ?_⟩)).symm
+        rw [(hlog e).2.2]; exact (hsym _ (h.log e he)).2
+      · rw [ha.output]
+        show _ = s0.output ++ (σ.out.map fun z => if z = y then p.2 else z).toList.map
+          fun z => (z.val s0 (p.1.vals inp)).setWidth 8
+        rw [Array.toList_map, List.map_map]
+        congr 1; apply List.map_congr_left; intro z hz
+        simp only [Function.comp]; rw [(hsym _ (h.out z hz)).2]
   · simp only [Option.some.injEq] at hf; subst hf; exact Forced.refl h
 
 theorem forceRegs_ok : ∀ (rs : List Reg) {σ σ' : St}, OkInv cfg inp σ → σ.forceRegs rs = some σ' →
@@ -712,8 +888,9 @@ theorem lazy_ok {σ σ' : St} {i : Instr} {dirs dirs' : List Bool} (h : OkInv cf
         · rename_i r m c w hr
           simp only [Option.some.injEq, Prod.mk.injEq] at hl; obtain ⟨rfl, rfl⟩ := hl
           have hrk : (Sym.reg r m).Ok (σ.b.vals inp) := by have := h.regs rs1; rw [hr] at this; exact this
-          refine ⟨⟨h.nin, h.regs, h.log, h.slots, h.conds, fun e he => ?_⟩,
-            ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[(r, m, c, w)], rfl⟩⟩, rfl, fun s ha hf hp => ?_⟩
+          refine ⟨⟨h.nin, h.regs, h.log, h.out, h.conds, fun e he => ?_⟩,
+            ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[(r, m, c, w)], rfl⟩, LogLe.of_eq (by simp), ⟨[], by simp⟩⟩, rfl,
+            fun s ha hf hp => ?_⟩
           · rcases List.mem_append.1 he with he | he
             · exact h.pend e he
             · rw [List.mem_singleton.1 he]; exact hrk
@@ -734,49 +911,48 @@ theorem lazy_ok {σ σ' : St} {i : Instr} {dirs dirs' : List Bool} (h : OkInv cf
   · simp at hl
 
 /-- **One instruction**: lazily, or with its operands written and then as `liftCore` says. -/
-theorem liftInstr_ok (hS : ∀ a ∈ cfg.slots, ∀ c ∈ cfg.slots, a = c ∨ Apart a c)
-    (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ' : St} {i : Instr} {dirs dirs' : List Bool}
+theorem liftInstr_ok (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ' : St} {i : Instr} {dirs dirs' : List Bool}
     (h : OkInv cfg inp σ) (hl : liftInstr cfg σ i dirs = some (σ', dirs')) :
     OkInv cfg inp σ' ∧ σ.Le σ' ∧ σ'.pcs = σ.pcs ∧
       ∀ s, Agrees s0 inp σ s → Fetched s i → (∀ q ∈ σ'.conds.toList, (σ'.b.vals inp).getD q 0 = 1) →
-        (∀ e ∈ σ'.pend, PendHolds (σ'.b.vals inp) e) → Agrees s0 inp σ' (step s) := by
+        (∀ e ∈ σ'.pend, PendHolds (σ'.b.vals inp) e) → RomOk cfg s0 σ' → Agrees s0 inp σ' (step s) := by
   unfold liftInstr at hl
   split at hl
   · rename_i p hp
     simp only [Option.some.injEq] at hl; subst hl
     obtain ⟨k1, k2, k3, k4⟩ := lazy_ok (s0 := s0) h hp
-    exact ⟨k1, k2, k3, fun s ha hf _ hpd => k4 s ha hf hpd⟩
+    exact ⟨k1, k2, k3, fun s ha hf _ hpd _ => k4 s ha hf hpd⟩
   · obtain ⟨σ1, h1, h2⟩ := Option.bind_eq_some_iff.1 hl
     have f := forceRegs_ok (s0 := s0) _ h h1
-    obtain ⟨k1, k2, k3, k4⟩ := liftCore_ok (s0 := s0) hS hinp f.ok h2
-    exact ⟨k1, f.le.trans k2, k3.trans f.pcs, fun s ha hf hc _ => k4 s (f.agrees s ha) hf hc⟩
+    obtain ⟨k1, k2, k3, k4⟩ := liftCore_ok (s0 := s0) hinp f.ok h2
+    exact ⟨k1, f.le.trans k2, k3.trans f.pcs, fun s ha hf hc _ hr => k4 s (f.agrees s ha) hf hc hr⟩
 
-theorem liftOne_ok (hS : ∀ a ∈ cfg.slots, ∀ c ∈ cfg.slots, a = c ∨ Apart a c)
-    (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ' : St} {dirs dirs' : List Bool}
+theorem liftOne_ok (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ' : St} {dirs dirs' : List Bool}
     (h : OkInv cfg inp σ) (hl : liftOne cfg σ dirs = some (σ', dirs')) :
     OkInv cfg inp σ' ∧ σ.Le σ' ∧ σ.pc ∈ σ'.pcs.toList ∧
       ∀ s, Agrees s0 inp σ s → s0.mem.read32 σ.pc = cfg.code σ.pc →
-        (∀ o ∈ cfg.slots, Apart (s0.reg 2 + o) σ.pc) →
+        (∀ r ∈ σ.log, r.overlaps σ.pc 4 = false) →
         (∀ q ∈ σ'.conds.toList, (σ'.b.vals inp).getD q 0 = 1) →
-        (∀ e ∈ σ'.pend, PendHolds (σ'.b.vals inp) e) → Agrees s0 inp σ' (step s) := by
+        (∀ e ∈ σ'.pend, PendHolds (σ'.b.vals inp) e) → RomOk cfg s0 σ' → Agrees s0 inp σ' (step s) := by
   unfold liftOne at hl
   split at hl
   · rename_i hal
     split at hl
     · rename_i i hdec
-      have hp : OkInv cfg inp { σ with pcs := σ.pcs.push σ.pc } := ⟨h.nin, h.regs, h.log, h.slots, h.conds, h.pend⟩
-      obtain ⟨k1, k2, k3, k4⟩ := liftInstr_ok (s0 := s0) hS hinp hp hl
-      refine ⟨k1, St.Le.trans (b := { σ with pcs := σ.pcs.push σ.pc }) ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[σ.pc], by simp⟩, ⟨[], by simp⟩⟩ k2, by rw [k3]; simp,
-        fun s ha hcode hap hc hpd => k4 s ⟨ha.running, ha.pc, ha.regs, ha.mem, ha.input, ha.output⟩ ⟨ha.running,
-          by rw [ha.pc]; exact hal, ?_⟩ hc hpd⟩
+      have hp : OkInv cfg inp { σ with pcs := σ.pcs.push σ.pc } := ⟨h.nin, h.regs, h.log, h.out, h.conds, h.pend⟩
+      obtain ⟨k1, k2, k3, k4⟩ := liftInstr_ok (s0 := s0) hinp hp hl
+      refine ⟨k1, St.Le.trans (b := { σ with pcs := σ.pcs.push σ.pc })
+          ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[σ.pc], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq (by simp), ⟨[], by simp⟩⟩ k2,
+        by rw [k3]; simp,
+        fun s ha hcode hap hc hpd hr => k4 s ⟨ha.running, ha.pc, ha.regs, ha.mem, ha.input, ha.output⟩ ⟨ha.running,
+          by rw [ha.pc]; exact hal, ?_⟩ hc hpd hr⟩
       show decode (s.mem.read32 s.pc) = some i
-      rw [ha.mem, ha.pc, read32_frameMem _ _ _ _ _ (fun e he => hap e.1 (h.slots.1 e he)), hcode]
+      rw [ha.mem, ha.pc, read32_storeMem _ _ _ _ hap, hcode]
       exact hdec
     · simp at hl
   · simp at hl
 
-theorem liftN_le (hS : ∀ a ∈ cfg.slots, ∀ c ∈ cfg.slots, a = c ∨ Apart a c)
-    (hinp : inp = cfg.srcs.map (srcVal s0)) :
+theorem liftN_le (hinp : inp = cfg.srcs.map (srcVal s0)) :
     ∀ (n : Nat) {σ σf : St} {dirs dirs' : List Bool}, OkInv cfg inp σ → liftN cfg n σ dirs = some (σf, dirs') →
       OkInv cfg inp σf ∧ σ.Le σf
   | 0, _, _, _, _, h, hl => by
@@ -785,31 +961,35 @@ theorem liftN_le (hS : ∀ a ∈ cfg.slots, ∀ c ∈ cfg.slots, a = c ∨ Apart
     exact ⟨h, St.Le.refl _⟩
   | n + 1, σ, σf, dirs, dirs', h, hl => by
     obtain ⟨⟨σ', d'⟩, h1, h2⟩ := Option.bind_eq_some_iff.1 hl
-    obtain ⟨k1, k2, -, -⟩ := liftOne_ok (s0 := s0) hS hinp h h1
-    obtain ⟨m1, m2⟩ := liftN_le hS hinp n k1 h2
+    obtain ⟨k1, k2, -, -⟩ := liftOne_ok (s0 := s0) hinp h h1
+    obtain ⟨m1, m2⟩ := liftN_le hinp n k1 h2
     exact ⟨m1, k2.trans m2⟩
 
 theorem runFrom_succ {n k : Nat} {s : State} (h : s.status = .running) :
     runFrom (n + 1) k s = runFrom n (k + 1) (step s) := by
   simp [runFrom, h]
 
-theorem liftN_sound (hS : ∀ a ∈ cfg.slots, ∀ c ∈ cfg.slots, a = c ∨ Apart a c)
-    (hinp : inp = cfg.srcs.map (srcVal s0)) :
+theorem liftN_sound (hinp : inp = cfg.srcs.map (srcVal s0)) :
     ∀ (n : Nat) {σ σf : St} {dirs dirs' : List Bool} (s : State) (k : Nat), OkInv cfg inp σ → Agrees s0 inp σ s →
       liftN cfg n σ dirs = some (σf, dirs') →
-      (∀ p ∈ σf.pcs.toList, s0.mem.read32 p = cfg.code p ∧ ∀ o ∈ cfg.slots, Apart (s0.reg 2 + o) p) →
+      (∀ p ∈ σf.pcs.toList, s0.mem.read32 p = cfg.code p ∧ ∀ r ∈ σf.log, r.overlaps p 4 = false) →
       (∀ q ∈ σf.conds.toList, (σf.b.vals inp).getD q 0 = 1) →
-      (∀ e ∈ σf.pend, PendHolds (σf.b.vals inp) e) →
+      (∀ e ∈ σf.pend, PendHolds (σf.b.vals inp) e) → RomOk cfg s0 σf →
       Agrees s0 inp σf (runFrom n k s).2 ∧ (runFrom n k s).1 = k + n
-  | 0, _, _, _, _, s, k, _, ha, hl, _, _, _ => by
+  | 0, _, _, _, _, s, k, _, ha, hl, _, _, _, _ => by
     simp only [liftN, Option.some.injEq, Prod.mk.injEq] at hl
     obtain ⟨rfl, rfl⟩ := hl
     exact ⟨ha, rfl⟩
-  | n + 1, σ, σf, dirs, dirs', s, k, h, ha, hl, hpc, hc, hpd => by
+  | n + 1, σ, σf, dirs, dirs', s, k, h, ha, hl, hpc, hc, hpd, hr => by
     obtain ⟨⟨σ', d'⟩, h1, h2⟩ := Option.bind_eq_some_iff.1 hl
-    obtain ⟨k1, k2, k3, k4⟩ := liftOne_ok (s0 := s0) hS hinp h h1
-    obtain ⟨-, ⟨e, ⟨tc, hcs⟩, ⟨tp, hps⟩, ⟨tq, hqs⟩⟩⟩ := liftN_le (s0 := s0) hS hinp n k1 h2
+    obtain ⟨k1, k2, k3, k4⟩ := liftOne_ok (s0 := s0) hinp h h1
+    obtain ⟨-, ⟨e, ⟨tc, hcs⟩, ⟨tp, hps⟩, ⟨tq, hqs⟩, hls, ⟨tr, hrs⟩⟩⟩ := liftN_le (s0 := s0) hinp n k1 h2
+    obtain ⟨-, -, -, -, hls0, -⟩ := k2
     have hp := hpc σ.pc (by rw [hps]; exact List.mem_append_left _ k3)
+    have hap : ∀ r ∈ σ.log, r.overlaps σ.pc 4 = false := by
+      intro r hr0
+      obtain ⟨r', hr', hw⟩ := (hls0.trans hls) r hr0
+      exact overlaps_within hw (by decide) (hp.2 r' hr')
     have hc' : ∀ q ∈ σ'.conds.toList, (σ'.b.vals inp).getD q 0 = 1 := by
       intro q hq
       obtain ⟨t, ht⟩ := e.vals (inp := inp)
@@ -823,17 +1003,25 @@ theorem liftN_sound (hS : ∀ a ∈ cfg.slots, ∀ c ∈ cfg.slots, a = c ∨ Ap
       unfold PendHolds at this ⊢
       rw [ht, getD_append_lt (k1.pend e' he').1] at this
       exact this
-    have a' := k4 s ha hp.1 hp.2 hc' hpd'
+    have hr' : RomOk cfg s0 σ' := fun x hx => hr x (by rw [hrs]; exact List.mem_append_left _ hx)
+    have a' := k4 s ha hp.1 hap hc' hpd' hr'
     rw [runFrom_succ ha.running]
-    obtain ⟨r1, r2⟩ := liftN_sound hS hinp n (step s) (k + 1) k1 a' h2 hpc hc hpd
+    obtain ⟨r1, r2⟩ := liftN_sound hinp n (step s) (k + 1) k1 a' h2 hpc hc hpd hr
     exact ⟨r1, by rw [r2]; omega⟩
+
+theorem knownOf_spec {cfg : Cfg} {r : Reg} {c : Word} (h : cfg.knownOf r = some c) : (r, c) ∈ cfg.known := by
+  unfold Cfg.knownOf at h
+  obtain ⟨p, hp, rfl⟩ := Option.map_eq_some_iff.1 h
+  have := List.mem_of_find?_eq_some hp
+  have he : p.1 = r := by simpa using List.find?_some hp
+  rw [← he]; exact this
 
 theorem start_ok (hinp : inp = cfg.srcs.map (srcVal s0)) (pc : Word) :
     OkInv cfg inp (St.start cfg pc) ∧ ∀ s, s = s0 → s0.status = .running → s0.pc = pc →
-      Agrees s0 inp (St.start cfg pc) s := by
+      (∀ p ∈ cfg.known, s0.reg p.1 = p.2) → Agrees s0 inp (St.start cfg pc) s := by
   have hv : (St.start cfg pc).b.vals inp = inp := rfl
   have hn : inp.length = cfg.srcs.length := by rw [hinp, List.length_map]
-  refine ⟨⟨hn, fun r => ?_, by simp [St.start], ⟨by simp [St.start], by simp [St.start]⟩, by simp [St.start],
+  refine ⟨⟨hn, fun r => ?_, by simp [St.start], by simp [St.start], by simp [St.start],
     by simp [St.start]⟩, ?_⟩
   · rw [hv]
     simp only [St.rd, St.start]
@@ -843,14 +1031,14 @@ theorem start_ok (hinp : inp = cfg.srcs.map (srcVal s0)) (pc : Word) :
     · rename_i _ _ hm
       exact ⟨by rw [hn]; exact List.idxOf_lt_length_of_mem hm, mask_ones _⟩
     · trivial
-  · rintro s rfl hrun hpc
-    refine ⟨hrun, hpc, fun r => ?_, rfl, rfl, rfl⟩
+  · rintro s rfl hrun hpc hknown
+    refine ⟨hrun, hpc, fun r => ?_, rfl, rfl, by simp [St.start]⟩
     rw [hv]
     simp only [St.rd, St.start]
     split
     · rename_i hr; subst hr; rfl
     split
-    · rename_i _ hr; subst hr; simp [Sym.val]
+    · rename_i c hc; exact hknown _ (knownOf_spec hc)
     split
     · rename_i _ _ hm
       have hidx := List.idxOf_lt_length_of_mem hm
@@ -863,7 +1051,7 @@ theorem start_ok (hinp : inp = cfg.srcs.map (srcVal s0)) (pc : Word) :
 sum: the machine values are the same, and if the final condition registers are `1`, so are the
 earlier ones and every pending condition holds. -/
 theorem finish_ok {σ σf : St} (h : OkInv cfg inp σ) (hf : σ.finish = some σf) :
-    OkInv cfg inp σf ∧ σf.pcs = σ.pcs ∧ σf.pc = σ.pc ∧ σ.b.Ext σf.b ∧
+    OkInv cfg inp σf ∧ σf.pcs = σ.pcs ∧ σf.pc = σ.pc ∧ σ.b.Ext σf.b ∧ σf.roms = σ.roms ∧
       (∀ s, Agrees s0 inp σ s → Agrees s0 inp σf s) ∧
       ((∀ q ∈ σf.conds.toList, (σf.b.vals inp).getD q 0 = 1) →
         (∀ q ∈ σ.conds.toList, (σ.b.vals inp).getD q 0 = 1) ∧ ∀ e ∈ σ.pend, PendHolds (σ.b.vals inp) e) := by
@@ -880,7 +1068,7 @@ theorem finish_ok {σ σf : St} (h : OkInv cfg inp σ) (hf : σ.finish = some σ
     have h1 := h.ext c1
     have ok1 : OkInv cfg inp
         { σ with b := (σ.b.chks (checksOf σ.pend)).1, conds := σ.conds ++ (σ.b.chks (checksOf σ.pend)).2.toArray } := by
-      refine ⟨h1.nin, h1.regs, h1.log, h1.slots, fun q hq => ?_, h1.pend⟩
+      refine ⟨h1.nin, h1.regs, h1.log, h1.out, fun q hq => ?_, h1.pend⟩
       simp only [Array.toList_append, List.mem_append, List.toList_toArray] at hq
       rcases hq with hq | hq
       · exact h1.conds q hq
@@ -892,7 +1080,7 @@ theorem finish_ok {σ σf : St} (h : OkInv cfg inp σ) (hf : σ.finish = some σ
     split at hf3
     · simp only [Option.some.injEq] at hf3; subst σ3
       have f := f2.trans f3
-      refine ⟨f.ok, f.pcs, f.pc, c1.trans f.le.1, fun s ha => f.agrees s ?_, fun hc => ?_⟩
+      refine ⟨f.ok, f.pcs, f.pc, c1.trans f.le.1, f.roms, fun s ha => f.agrees s ?_, fun hc => ?_⟩
       · have a1 := ha.ext h c1
         exact ⟨a1.running, a1.pc, a1.regs, a1.mem, a1.input, a1.output⟩
       · obtain ⟨t, ht⟩ := f.le.1.vals (inp := inp)
@@ -926,7 +1114,7 @@ end inv
 
 /-- `St.finish` leaves no lazy sum in a register or a stack slot. -/
 theorem finish_noOff {σ σf : St} (hf : σ.finish = some σf) :
-    (∀ r, (σf.rd r).isOff = false) ∧ ∀ e ∈ σf.log, e.2.isOff = false := by
+    (∀ r, (σf.rd r).isOff = false) ∧ (∀ e ∈ σf.log, e.y.isOff = false) ∧ ∀ z ∈ σf.out.toList, z.isOff = false := by
   unfold St.finish at hf
   dsimp only at hf
   split at hf
@@ -936,7 +1124,10 @@ theorem finish_noOff {σ σf : St} (hf : σ.finish = some σf) :
     · rename_i hno
       simp only [Option.some.injEq] at hf3; subst hf3
       simp only [Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true'] at hno
-      exact ⟨fun r => hno.1 r (List.mem_finRange r), hno.2⟩
+      refine ⟨fun r => hno.1.1 r (List.mem_finRange r), hno.1.2, fun z hz => ?_⟩
+      have := Array.all_eq_true.1 hno.2
+      obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hz
+      simpa using this k (by simpa using hk)
     · simp at hf3
   · simp at hf
 
@@ -944,39 +1135,44 @@ theorem finish_noOff {σ σf : St} (hf : σ.finish = some σf) :
 length `n`, directions and lifted region `L` (`lift cfg pc n dirs = some L`), and every machine
 state `s0` running at `pc`: let `inp` be the input words `cfg.srcs` names at `s0` and `vs` the
 registers of the program's run on them (`evalOps inp L.prog.ops`). If every condition register
-of `L` is `1` in `vs`, `s0`'s memory holds `cfg.code` at each pc of the region, and each stack slot
-the region may touch lies eight bytes away from each of those pcs, then after `n` steps the
-machine has executed `n` instructions, runs at `L.fin.pc`, and its registers, memory (the entry
-memory with the region's stack slots written, `frameMem`), input and output are those
-`Agrees s0 inp L.fin` reads off `vs`.
+of `L` is `1` in `vs`, the registers `cfg.known` names hold their values, and `s0`'s memory holds
+`cfg.code` at each pc of the region and `cfg.rom` at each read-only address it read, then after
+`n` steps the machine has executed `n` instructions, runs at `L.fin.pc`, and its registers, memory
+(the entry memory with the region's stores applied, `storeMem`), input and output (the entry
+output and the bytes the region wrote) are those `Agrees s0 inp L.fin` reads off `vs`. `lift`
+itself checks that no store shares a byte with an instruction the region fetched.
 
 Who discharges the hypotheses: `hinp`, the condition registers and the program registers' values
-come from the proof of the program's relation (`Dsig.Compiler.Arx.rel_sound`, `lift_out`)
-with the input words wired to the machine state's; `hcode` from the ELF loader (the text segment
-in memory, `RvLift.Elf.initState`) and from the code never being written; `hapart` from the
-memory layout (the stack eight bytes or more from the text), a range check on the entry stack
-pointer. -/
+come from the proof of the program's relation (`Dsig.Compiler.Arx.rel_sound`, `lift_out`) with the
+input words wired to the machine state's; `hknown` from the state the region starts in (the stack
+pointer and return address the code before it set); `hcode` and `hrom` from the ELF loader (the
+text and data segments in memory, `RvLift.Elf.initState`) and from no store having written them. -/
 theorem lift_sound {cfg : Cfg} {pc : Word} {n : Nat} {dirs : List Bool} {L : Lifted}
     (hL : lift cfg pc n dirs = some L) (s0 : State) (hrun : s0.status = .running) (hpc : s0.pc = pc)
     (inp : List Word) (hinp : inp = cfg.srcs.map (srcVal s0))
+    (hknown : ∀ p ∈ cfg.known, s0.reg p.1 = p.2)
     (hcode : ∀ p ∈ L.fin.pcs.toList, s0.mem.read32 p = cfg.code p)
-    (hapart : ∀ p ∈ L.fin.pcs.toList, ∀ o ∈ cfg.slots, Apart (s0.reg 2 + o) p)
+    (hrom : ∀ x ∈ L.fin.roms.toList, s0.mem x = (cfg.rom x).getD 0)
     (hcond : ∀ q ∈ L.fin.conds.toList, (evalOps inp L.prog.ops).getD q 0 = 1) :
     (run n s0).1 = n ∧ Agrees s0 inp L.fin (run n s0).2 := by
   unfold lift at hL
   split at hL
-  · rename_i hok
+  · rename_i σ hσ
     split at hL
-    · rename_i σ hσ
+    · rename_i hap
       obtain ⟨σf, hfin, rfl⟩ := Option.map_eq_some_iff.1 hL
-      have hS := slotsOk_spec hok
       obtain ⟨o1, a1⟩ := start_ok (cfg := cfg) hinp pc
-      obtain ⟨okσ, -⟩ := liftN_le (s0 := s0) hS hinp n o1 hσ
-      obtain ⟨-, fpcs, -, -, fag, fc⟩ := finish_ok (s0 := s0) okσ hfin
+      obtain ⟨okσ, -⟩ := liftN_le (s0 := s0) hinp n o1 hσ
+      obtain ⟨-, fpcs, -, -, froms, fag, fc⟩ := finish_ok (s0 := s0) okσ hfin
       obtain ⟨hc1, hc2⟩ := fc hcond
-      obtain ⟨r1, r2⟩ := liftN_sound hS hinp n s0 0 o1 (a1 s0 rfl hrun hpc) hσ
-        (fun p hp => ⟨hcode p (by simp only at hp ⊢; rw [fpcs]; exact hp),
-          hapart p (by simp only at hp ⊢; rw [fpcs]; exact hp)⟩) hc1 hc2
+      have hap' : ∀ p ∈ σ.pcs.toList, ∀ r ∈ σ.log, r.overlaps p 4 = false := by
+        intro p hp r hr
+        have := List.all_eq_true.1 hap r hr
+        rw [← Array.all_toList] at this
+        simpa using List.all_eq_true.1 this p hp
+      obtain ⟨r1, r2⟩ := liftN_sound hinp n s0 0 o1 (a1 s0 rfl hrun hpc hknown) hσ
+        (fun p hp => ⟨hcode p (by simp only at hp ⊢; rw [fpcs]; exact hp), hap' p hp⟩) hc1 hc2
+        (fun x hx => hrom x (by simp only; rw [froms]; exact hx))
       exact ⟨by simpa [run] using r2, fag _ r1⟩
     · simp at hL
   · simp at hL
@@ -1008,7 +1204,8 @@ theorem outVal_eq {L : Lifted} {s0 : State} {inp : List Word} {y : Sym} (hn : y.
 theorem lift_prog {cfg : Cfg} {pc : Word} {n : Nat} {dirs : List Bool} {L : Lifted}
     (hL : lift cfg pc n dirs = some L) :
     L.prog = ⟨cfg.srcs.length, L.fin.b.ops.toList, outputsOf L.fin⟩ ∧
-      (∀ r, (L.fin.rd r).isOff = false) ∧ ∀ e ∈ L.fin.log, e.2.isOff = false := by
+      (∀ r, (L.fin.rd r).isOff = false) ∧ (∀ e ∈ L.fin.log, e.y.isOff = false) ∧
+      ∀ z ∈ L.fin.out.toList, z.isOff = false := by
   unfold lift at hL
   split at hL
   · split at hL
@@ -1021,19 +1218,21 @@ theorem lift_prog {cfg : Cfg} {pc : Word} {n : Nat} {dirs : List Bool} {L : Lift
 words `(inp, adv, out)` are in the relation of the lifted program (`Rel`, which `ArxCo` proves),
 its input words are the machine's (`hinp`, the wiring), and its first `conds.size` output words
 are `1` (public words the receiver pins), then the region runs as `lift_sound` says with every
-register and stack slot read off the output words (`Lifted.outVal`). -/
+register, store and output byte read off the output words (`Lifted.outVal`). -/
 theorem lift_out {cfg : Cfg} {pc : Word} {n : Nat} {dirs : List Bool} {L : Lifted}
     (hL : lift cfg pc n dirs = some L) (s0 : State) (hrun : s0.status = .running) (hpc : s0.pc = pc)
     (inp adv out : List Word) (hinp : inp = cfg.srcs.map (srcVal s0))
+    (hknown : ∀ p ∈ cfg.known, s0.reg p.1 = p.2)
     (hcode : ∀ p ∈ L.fin.pcs.toList, s0.mem.read32 p = cfg.code p)
-    (hapart : ∀ p ∈ L.fin.pcs.toList, ∀ o ∈ cfg.slots, Apart (s0.reg 2 + o) p)
+    (hrom : ∀ x ∈ L.fin.roms.toList, s0.mem x = (cfg.rom x).getD 0)
     (hrel : Rel L.prog inp adv out) (hcond : ∀ q < L.fin.conds.size, out.getD q 0 = 1) :
     (run n s0).1 = n ∧ (run n s0).2.status = .running ∧ (run n s0).2.pc = L.fin.pc ∧
       (∀ r, (run n s0).2.reg r = L.outVal s0 out (L.fin.rd r)) ∧
-      (run n s0).2.mem = frameMem s0.mem (s0.reg 2) (L.outVal s0 out) L.fin.log ∧
-      (run n s0).2.input = s0.input ∧ (run n s0).2.output = s0.output := by
+      (run n s0).2.mem = storeMem s0.mem (L.outVal s0 out) L.fin.log ∧
+      (run n s0).2.input = s0.input ∧
+      (run n s0).2.output = s0.output ++ L.fin.out.toList.map fun y => (L.outVal s0 out y).setWidth 8 := by
   have hout := rel_sound _ _ _ _ hrel
-  obtain ⟨hp, hno1, hno2⟩ := lift_prog hL
+  obtain ⟨hp, hno1, hno2, hno3⟩ := lift_prog hL
   have hcond' : ∀ q ∈ L.fin.conds.toList, (evalOps inp L.prog.ops).getD q 0 = 1 := by
     intro q hq
     obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hq
@@ -1043,34 +1242,39 @@ theorem lift_out {cfg : Cfg} {pc : Word} {n : Nat} {dirs : List Bool} {L : Lifte
     rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_append_left (by simpa using hk),
       List.getElem?_eq_getElem hk] at this
     simpa [hp] using this
-  obtain ⟨r1, a⟩ := lift_sound hL s0 hrun hpc inp hinp hcode hapart hcond'
-  have hmem : ∀ y : Sym, (y ∈ (List.finRange 32).map L.fin.rd ∨ y ∈ L.fin.log.map (·.2)) →
+  obtain ⟨r1, a⟩ := lift_sound hL s0 hrun hpc inp hinp hknown hcode hrom hcond'
+  have hmem : ∀ y : Sym, (y ∈ (List.finRange 32).map L.fin.rd ∨ y ∈ L.fin.log.map (·.y) ∨ y ∈ L.fin.out.toList) →
       L.outVal s0 out y = y.val s0 (evalOps inp L.prog.ops) := by
     intro y hy
     rw [hout]
     apply outVal_eq
-    · rcases hy with hy | hy
+    · rcases hy with hy | hy | hy
       · obtain ⟨r, -, rfl⟩ := List.mem_map.1 hy; exact hno1 r
       · obtain ⟨e, he, rfl⟩ := List.mem_map.1 hy; exact hno2 e he
+      · exact hno3 y hy
     intro i nz rfl
     rw [hp]
     simp only [outputsOf, List.mem_append]
     right
     rw [List.mem_eraseDups]
-    rcases hy with hy | hy
+    rcases hy with hy | hy | hy
     · obtain ⟨r, -, hr⟩ := List.mem_map.1 hy
-      exact List.mem_append_left _ (List.mem_flatMap.2 ⟨r, List.mem_finRange r, by rw [hr]; simp [symOut]⟩)
+      exact List.mem_append_left _ (List.mem_append_left _
+        (List.mem_flatMap.2 ⟨r, List.mem_finRange r, by rw [hr]; simp [symOut]⟩))
     · obtain ⟨e, he, hr⟩ := List.mem_map.1 hy
-      exact List.mem_append_right _ (List.mem_flatMap.2 ⟨e, he, by rw [hr]; simp [symOut]⟩)
-  refine ⟨r1, a.running, a.pc, fun r => ?_, ?_, a.input, a.output⟩
+      exact List.mem_append_left _ (List.mem_append_right _ (List.mem_flatMap.2 ⟨e, he, by rw [hr]; simp [symOut]⟩))
+    · exact List.mem_append_right _ (List.mem_flatMap.2 ⟨_, hy, by simp [symOut]⟩)
+  refine ⟨r1, a.running, a.pc, fun r => ?_, ?_, a.input, ?_⟩
   · rw [a.regs r, hmem _ (Or.inl (List.mem_map.2 ⟨r, List.mem_finRange r, rfl⟩))]; rw [hp]; rfl
   · rw [a.mem]
-    apply frameMem_congr
+    apply storeMem_congr
     intro e he
-    rw [hmem _ (Or.inr (List.mem_map.2 ⟨e, he, rfl⟩)), hp]; rfl
+    rw [hmem _ (Or.inr (Or.inl (List.mem_map.2 ⟨e, he, rfl⟩))), hp]; rfl
+  · rw [a.output]; congr 1; apply List.map_congr_left; intro y hy
+    rw [hmem _ (Or.inr (Or.inr hy)), hp]; rfl
 
 #assert_std_axioms lift_sound lift_out liftN_sound liftInstr_ok liftCore_ok lazy_ok force_ok finish_ok chks_res
-  chk_sound addiw_offVal alu_res read_frameMem write_frameMem
-  add_res sub_res or_res and_res cond_res srliw_eq slliw_eq sraiw_eq sext_lo
+  chk_sound addiw_offVal alu_res bytesAt_ok outByte_ok writeOut_ok load_storeMem_some load_storeMem_none
+  add_res sub_res or_res and_res cond_res srliw_eq slliw_eq sraiw_eq sext_lo ext_res
 
 end RvLift.Arx

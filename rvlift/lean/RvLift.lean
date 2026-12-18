@@ -13,6 +13,7 @@ import RvLift.Sha256
 import RvLift.Run.Examples
 import RvLift.Arx.Bits
 import RvLift.Arx.Lift
-import RvLift.Arx.Frame
+import RvLift.Arx.Mem
 import RvLift.Arx.Ops
 import RvLift.Arx.Sound
+import RvLift.Arx.Image

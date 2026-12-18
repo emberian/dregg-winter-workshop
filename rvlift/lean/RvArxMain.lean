@@ -1,29 +1,20 @@
 import RvLift
 
 /-!
-`rv-arx PROGRAM.elf PC N DIRS OUT.arxp`: lift the region of `N` instructions from `PC` (hex)
-whose conditional branches go the ways `DIRS` says (`T` taken, `F` not, one letter per branch on
-the path, `-` for none) into an `Arx.Prog 64` (`RvLift.Arx.lift`, proved by
+`rv-arx PROGRAM.elf PC N OUT.arxp`: run the program until it first reaches `PC`, lift the region of
+`N` instructions it executes from there into an `Arx.Prog 64` (`RvLift.Arx.lift`, proved by
 `RvLift.Arx.lift_sound`), write its `ARXP` bytes (`Dsig.Compiler.Arx.encode`) to `OUT.arxp`, and
 print its counts: inputs, ops by kind, advice words, outputs, condition registers, and advice
-words per executed instruction.
+words per executed instruction, and the chain links of a loop body.
 
-The inputs (`Cfg.srcs`) and the stack offsets (`Cfg.slots`) are found by walking the same path:
-registers read before the path writes them, and eight-byte stack slots loaded before it stores
-them. The walk only chooses them; `lift` checks every use.
+The run chooses what `lift` is given (`RvLift.Elf.cfgOf`): the directions of the branches on the
+path, the stack pointer at `PC` as a known register, the registers read before the path writes
+them, and the eight bytes at each load address that the path reads before storing there and that
+are not read-only. `lift` checks every use.
 -/
 
-open RvLift RvLift.Isa RvLift.Arx
+open RvLift RvLift.Isa RvLift.Arx RvLift.Run
 open Dsig.Compiler.Arx (Op Prog encode)
-
-/-- The instruction word at `pc` from the ELF's segments (zero outside them). -/
-def codeAt (e : Elf) (pc : Word) : BitVec 32 :=
-  match e.segments.find? (fun s => s.vaddr.toNat ≤ pc.toNat ∧ pc.toNat + 4 ≤ s.vaddr.toNat + s.data.size) with
-  | some s =>
-    let o := pc.toNat - s.vaddr.toNat
-    let b (k : Nat) : Nat := (s.data.get! (o + k)).toNat
-    BitVec.ofNat 32 (b 0 + 256 * b 1 + 65536 * b 2 + 16777216 * b 3)
-  | none => 0
 
 /-- The register an instruction writes. -/
 def writes : Instr → Option Reg
@@ -33,37 +24,41 @@ def writes : Instr → Option Reg
 
 structure Walk where
   srcs : Array Src := #[]
-  slots : Array Word := #[]
   written : Array Reg := #[]
-  stored : Array Word := #[]
+  stored : Std.HashSet UInt64 := {}
+  dirs : Array Bool := #[]
 
-/-- Walk the path, collecting the inputs and the stack offsets. -/
-def walk (code : Word → BitVec 32) : Nat → Word → List Bool → Walk → Except String Walk
-  | 0, _, _, w => .ok w
-  | n + 1, pc, dirs, w => do
-    let some i := decode (code pc) | .error s!"no instruction at {pc.toHex}"
+/-- Run `n` instructions from `s`, collecting the region's inputs and branch directions. -/
+def walk (e : Elf) (c : DCache) : Nat → IState → Walk → Except String (Walk × IState)
+  | 0, s, w => .ok (w, s)
+  | n + 1, s, w => do
+    unless s.status == .running do throw s!"the machine stopped before the region's end at {s.pc}"
+    let some i := decode (e.codeWord s.pc.toBitVec) | throw s!"no instruction at {s.pc}"
     let mut w := w
     for r in instrReads i do
       if r != 0 && r != 2 && !w.written.contains r && !w.srcs.contains (.reg r) then
         w := { w with srcs := w.srcs.push (.reg r) }
     match i with
-    | .load .ld _ 2 imm =>
-      let o := imm.signExtend 64
-      unless w.slots.contains o do w := { w with slots := w.slots.push o }
-      if !w.stored.contains o && !w.srcs.contains (.slot o) then w := { w with srcs := w.srcs.push (.slot o) }
-    | .store .sd 2 _ imm =>
-      let o := imm.signExtend 64
-      unless w.slots.contains o do w := { w with slots := w.slots.push o }
-      unless w.stored.contains o do w := { w with stored := w.stored.push o }
+    | .load op _ rs1 imm =>
+      let a := s.reg rs1 + UInt64.ofBitVec (imm.signExtend 64)
+      let bytes := (List.range op.width.bytes).map fun k => a + k.toUInt64
+      let rom := bytes.all fun x => (e.romByte x.toBitVec).isSome
+      if !rom && bytes.any (!w.stored.contains ·) && !w.srcs.contains (.mem a.toBitVec) then
+        w := { w with srcs := w.srcs.push (.mem a.toBitVec) }
+    | .store sw rs1 _ imm =>
+      let a := s.reg rs1 + UInt64.ofBitVec (imm.signExtend 64)
+      for k in List.range sw.bytes do w := { w with stored := w.stored.insert (a + k.toUInt64) }
     | _ => pure ()
     if let some d := writes i then
-      if d == 2 then .error s!"the path writes sp at {pc.toHex}"
       unless w.written.contains d do w := { w with written := w.written.push d }
-    match i, dirs with
-    | .branch _ _ _ imm, d :: ds => walk code n (if d then pc + imm.signExtend 64 else pc + 4) ds w
-    | .branch .., [] => .error s!"no direction left for the branch at {pc.toHex}"
-    | .jal _ imm, ds => walk code n (pc + imm.signExtend 64) ds w
-    | _, ds => walk code n (pc + 4) ds w
+    let s' := stepI c s
+    if let .branch .. := i then w := { w with dirs := w.dirs.push (s'.pc != s.pc + 4) }
+    walk e c n s' w
+
+/-- Run from the start until the pc is `pc`. -/
+def runTo (c : DCache) (pc : UInt64) : Nat → IState → Option IState
+  | 0, _ => none
+  | n + 1, s => if s.pc == pc then some s else if s.status != .running then none else runTo c pc n (stepI c s)
 
 def hexWord (s : String) : Option Word :=
   let t := if s.startsWith "0x" then s.drop 2 else s
@@ -79,19 +74,22 @@ def opKind : Op 64 → String
   | .sar .. => "sar"
 
 def main (args : List String) : IO UInt32 := do
-  let [path, pcS, nS, dirS, out] := args
-    | IO.eprintln "usage: rv-arx PROGRAM.elf PC N DIRS OUT.arxp"; return 2
+  let [path, pcS, nS, out] := args
+    | IO.eprintln "usage: rv-arx PROGRAM.elf PC N OUT.arxp"; return 2
   let some pc := hexWord pcS | IO.eprintln s!"PC {pcS}"; return 2
   let some n := nS.toNat? | IO.eprintln s!"N {nS}"; return 2
-  let dirs := (dirS.toList.filter (· != '-')).map (· == 'T')
   let elf ← match Elf.parse (← IO.FS.readBinFile path) with
     | .ok e => pure e
     | .error e => IO.eprintln s!"{path}: {e}"; return 2
-  let code := codeAt elf
-  let w ← match walk code n pc dirs {} with
-    | .ok w => pure w
+  let s0 := elf.initI []
+  let cache := elf.codeCache s0.mem
+  let some s := runTo cache (UInt64.ofBitVec pc) 100000000 s0
+    | IO.eprintln s!"the program does not reach {pc.toHex}"; return 1
+  let (w, _) ← match walk elf cache n s {} with
+    | .ok r => pure r
     | .error e => IO.eprintln e; return 1
-  let cfg : Cfg := { code, srcs := w.srcs.toList, slots := w.slots.toList }
+  let dirs := w.dirs.toList
+  let cfg := elf.cfgOf w.srcs.toList [(2, (s.reg 2).toBitVec)]
   let some L := lift cfg pc n dirs
     | IO.eprintln "the region does not lift (an instruction or operand the lifter does not take)"; return 1
   let p := L.prog
@@ -99,18 +97,21 @@ def main (args : List String) : IO UInt32 := do
   let kinds := ["add", "addc", "sub", "ltu", "andx", "lin", "andc", "sar", "mul", "mulhi", "copy"]
   let counts := kinds.map fun k => s!"{k} {(p.ops.filter (opKind · == k)).length}"
   let adv := p.adviceWords
-  IO.println s!"region {pc.toHex} instructions {n} exit {L.fin.pc.toHex}"
-  IO.println s!"inputs {p.inputs} (registers {(w.srcs.toList.filter fun | .reg _ => true | _ => false).length}, stack slots {(w.srcs.toList.filter fun | .slot _ => true | _ => false).length})"
+  IO.println s!"region {pc.toHex} instructions {n} exit {L.fin.pc.toHex} branches {dirs.length}"
+  IO.println s!"inputs {p.inputs} (registers {(w.srcs.toList.filter fun | .reg _ => true | _ => false).length}, memory words {(w.srcs.toList.filter fun | .mem _ => true | _ => false).length})"
   IO.println s!"ops {p.ops.length}: {", ".intercalate counts}"
   IO.println s!"advice words {adv}, outputs {p.outputs.length} (conditions {L.fin.conds.size}), committed words {p.inputs + adv + p.outputs.length}"
   IO.println s!"advice words per instruction {adv * 1000 / n} / 1000, committed words per instruction {(p.inputs + adv + p.outputs.length) * 1000 / n} / 1000"
-  -- The chain links of a loop body: input `j` (a register) is next fed by the output carrying that
-  -- register's final value.
+  -- The chain links of a loop body: input `j` is next fed by the output carrying the value of its
+  -- register, or of the newest eight-byte store at its address.
+  let outIdx (y : Sym) : Option Nat := match y with
+    | .reg i _ => if i ∈ p.outputs then some (p.outputs.idxOf i) else none
+    | _ => none
   let links := (w.srcs.toList.zipIdx).filterMap fun (src, j) => match src with
-    | .reg r => match L.fin.rd r with
-      | .reg i _ => if i ∈ p.outputs then some s!"{p.outputs.idxOf i}:{j}" else none
-      | _ => none
-    | .slot _ => none
+    | .reg r => (outIdx (L.fin.rd r)).map fun q => s!"{q}:{j}"
+    | .mem a => match L.fin.log.reverse.find? (fun r => r.a == a && r.w == .sd) with
+      | some r => (outIdx r.y).map fun q => s!"{q}:{j}"
+      | none => none
   IO.println s!"chain {",".intercalate links} ones {L.fin.conds.size}"
   IO.println s!"wrote {out} ({(encode p).size} bytes)"
   return 0
