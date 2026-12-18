@@ -496,7 +496,7 @@ fn whole_book_runs_the_opening_on_the_leaf() {
     let header = plan(7); // `qpHdr`: the first stage's header cell
     let [_, _, _, sib_cell, sym_cell, ..] = core::array::from_fn::<usize, 8, _>(|i| opening[2 * header + i] as usize);
     let folds = pcs.fold_terms.len();
-    let final_word = lanes + 20 * folds + 6 * (pcs.inner_roots.len());
+    let final_word = lanes + 20 * folds + pcs.digest_width.words() * pcs.inner_roots.len();
     for (what, word) in [
         ("a sum-check message word", lanes),
         ("a fold message word", lanes + 10),

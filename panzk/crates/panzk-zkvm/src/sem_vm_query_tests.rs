@@ -525,11 +525,12 @@ fn query_phase_run_proves_and_each_check_refuses_its_forgery() {
     let leaves: Vec<(u64, BinDigest)> = qs
         .iter()
         .enumerate()
-        .map(|(j, &q)| (q, hash_leaf_gf64(0, q, &forged.openings[0].base_fibers[j * k..(j + 1) * k])))
+        .map(|(j, &q)| (q, bin_hash_field_leaf(forged.digest_width, 0, q, &forged.openings[0].base_fibers[j * k..(j + 1) * k])))
         .collect();
-    let (queue, used) = queue_climb(0, h, &leaves, &forged.openings[0].siblings);
+    let (queue, used) = queue_climb(forged.digest_width, 0, h, &leaves, &forged.openings[0].siblings);
     assert!(used);
-    assert_ne!(queue.last().unwrap().1[..], kat("c13").root[..], "the forged opening misses the root");
+    let root = kat("c13").root;
+    assert_ne!(queue.last().unwrap().1[..root.len()], root[..], "the forged opening misses the root");
     let mut e2 = e.clone();
     let i = 2 * r.qp.hdr + 8 + 64;
     assert!(i < e2.arena_words.len());
@@ -1066,7 +1067,7 @@ fn accept_and_refuse(sh: &Shape, oracle: impl Fn(&Kat, &BinPcsProof) -> bool) {
 fn verifier_program_at_the_2_27_row() {
     accept_and_refuse(&C27, |k, pf| {
         let p = params_of(&C27);
-        let root: BinDigest = k.root.clone().try_into().unwrap();
+        let root = k.root_digest();
         dsig_binfield::pcs::verify(&p, &dsig_binfield::BinCommitment { root }, &claims_of(k), pf, &mut BinTranscript::new(&k.proto)).is_ok()
     });
 }
@@ -1075,7 +1076,7 @@ fn verifier_program_at_the_2_27_row() {
 fn verifier_program_on_the_opening_of_a_sem_vm_proof() {
     let (_, t, bound) = t13_merged();
     accept_and_refuse(&T13, |k, pf| {
-        let root: BinDigest = k.root.clone().try_into().unwrap();
+        let root = k.root_digest();
         let comm = dsig_binfield::BinCommitment { root };
         dsig_binfield::pcs::verify_bound(bound, &comm, &claims_of(k), pf, &mut t.clone()).is_ok()
     });
@@ -1165,7 +1166,7 @@ fn canopy_paths_program_proves_and_each_check_refuses_its_forgery() {
 fn canopy_paths_multi_stage_accepts_and_refuses_tampers() {
     accept_and_refuse(&C22_CANOPY, |k, pf| {
         let p = params_of(&C22_CANOPY);
-        let root: BinDigest = k.root.clone().try_into().unwrap();
+        let root = k.root_digest();
         dsig_binfield::pcs::verify(&p, &dsig_binfield::BinCommitment { root }, &claims_of(k), pf, &mut BinTranscript::new(&k.proto)).is_ok()
     });
 }
@@ -1179,7 +1180,7 @@ fn canopy_paths_multi_stage_accepts_and_refuses_tampers() {
 fn verifier_program_canopy_on_the_opening_of_a_sem_vm_proof() {
     let (_, t, bound) = t13_canopy();
     accept_and_refuse(&T13_CANOPY, |k, pf| {
-        let root: BinDigest = k.root.clone().try_into().unwrap();
+        let root = k.root_digest();
         let comm = dsig_binfield::BinCommitment { root };
         dsig_binfield::pcs::verify_bound(bound, &comm, &claims_of(k), pf, &mut t.clone()).is_ok()
     });

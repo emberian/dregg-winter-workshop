@@ -81,8 +81,9 @@ pub(crate) fn prepare(
     let tx_bytes = std::fs::read(stem.with_extension("txplan")).ok()?;
     let qp_bytes = std::fs::read(stem.with_extension("qpplan")).ok()?;
     if !selected.accepts(&tx_bytes, &qp_bytes) { return None; }
+    // A Qrom148 root takes six words, so the binding's five-word blocks need nothing after it.
     let BoundArena { mut words, stmt, native } = bound_opening_arena(
-        &tx_bytes, &qp_bytes, p, &opening.commitment.root, point, value, &opening.pcs, state)?;
+        &tx_bytes, &qp_bytes, p, &opening.commitment.root, &[], point, value, &opening.pcs, state)?;
     #[cfg(test)]
     let (tx, qp) = (tx_plan(&tx_bytes), qp_plan(&qp_bytes));
     let end = words.len() - 64;

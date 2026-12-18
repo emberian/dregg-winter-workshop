@@ -28,12 +28,12 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
-use dsig_binfield::{BinExt, BinPcsParams, BinPcsProof, BinTranscript};
+use dsig_binfield::{BinExt, BinPcsParams, BinPcsProof, BinTarget, BinTranscript};
 use dsig_field::duplex::{DUPLEX_BLOCK, DUPLEX_RATE, duplex_tap_cursor, with_duplex_tap};
 use dsig_field::keccak::{DOMAIN_DUPLEX, keccak_p12};
 use dsig_slab::Claim;
 
-use crate::dag_pcd::{DagPcdError, DagPcdSecurityBudget};
+use crate::dag_pcd::DagPcdError;
 use crate::gigacircuit_ram::{embedded_gigacircuit_shard_program, q22_registered_leaf_execution};
 use crate::sem_vm::{PROTOCOL_BINPCS, SemBinPcsPolicy, SemOutcome, SemProveOptions, SemVmBinPcsProof, SemVmError, SemVmProgram, SemVmStatement};
 
@@ -386,12 +386,15 @@ pub struct TransparentChild<'a> {
 
 /// Leaf 0 of the registered q22 RAM fixture
 /// ([`crate::gigacircuit_ram::q22_registered_fixture`]) as a transparent child: the leaf book's
-/// execution proved at the target of the tree's budget (`Qrom148`), merged opening encoding,
-/// with every seed fixed, so the proof is the same in every process.
+/// execution proved at the default tier, [`BinTarget::Everyday80`]. A recursion child is
+/// verified inside a recursion node, so its opening takes the chain row of its size
+/// (`BinPcsParams::for_target`, at `pcs_plan::DEFAULT_DESTINATION`) and that tier's Merkle suite,
+/// TurboSHAKE256 at 32 bytes. Merged opening encoding, every seed fixed, so the proof is the same
+/// in every process.
 pub fn q22_leaf_child() -> Result<TransparentChild<'static>, DagPcdError> {
     let program = embedded_gigacircuit_shard_program()?;
     let exec = q22_registered_leaf_execution(0)?;
-    let policy = SemBinPcsPolicy::new(DagPcdSecurityBudget::ZERO_LOSS_128_1M.node_target()?);
+    let policy = SemBinPcsPolicy::new(BinTarget::Everyday80);
     let proof = program.prove(&exec, &SemProveOptions::new(policy, [0x71; 32]))?;
     Ok(TransparentChild { program, statement: exec.statement, policy, proof })
 }
@@ -418,6 +421,11 @@ impl TransparentChild<'_> {
     /// (`opening.txplan`, `opening.qpplan` of the fixture directory) for the opening proof `pcs`
     /// (the child's own is `self.proof.opening.pcs`), the commitment root, the trace's opening
     /// claim and the duplex state the opening resumes from.
+    ///
+    /// The root's slot holds the trace's absorbed words from the header's root on, `max(5, dw)` of
+    /// them (`dw` the root's words): the binding compares five-word blocks of it with those words
+    /// (`TransparentOpening.rootOffs`), so at 32 bytes the slot's fifth word is the word the
+    /// header absorbs after the root. `Err` when the header's root is not the commitment's.
     pub fn opening_arena(
         &self,
         trace: &TransparentChildTrace,
@@ -425,12 +433,23 @@ impl TransparentChild<'_> {
         tx_plan: &[u8],
         qp_plan: &[u8],
     ) -> Result<Vec<u64>, SemVmError> {
-        let params = self.pcs_params(&self.layout()?)?;
+        let layout = self.layout()?;
+        let params = self.pcs_params(&layout)?;
         let [(point, value)] = &trace.opening_claims[..] else {
             return Err(SemVmError::Opening(format!("{} opening claims, the opening program takes one", trace.opening_claims.len())));
         };
+        let root = &self.proof.opening.commitment.root;
+        let dw = params.digest_width().words();
+        let at: usize = self.header_parts_of(&layout)?[..5].iter().map(|p| p.1).sum();
+        let slot = trace
+            .absorbed
+            .get(at..at + dw.max(5))
+            .ok_or_else(|| SemVmError::Opening("the trace ends inside the header's root".into()))?;
+        if slot[..dw].iter().zip(root.chunks_exact(8)).any(|(&w, b)| w != u64::from_le_bytes(b.try_into().unwrap())) {
+            return Err(SemVmError::Opening("the header's root is not the commitment's".into()));
+        }
         crate::sem_vm::pcs_advice::bound_opening_arena(
-            tx_plan, qp_plan, &params, &self.proof.opening.commitment.root, point, *value, pcs, trace.opening_state(),
+            tx_plan, qp_plan, &params, root, &slot[dw..], point, *value, pcs, trace.opening_state(),
         )
         .map(|a| a.words)
         .ok_or_else(|| SemVmError::Opening("the opening proof does not fit the opening's plans".into()))
@@ -439,16 +458,21 @@ impl TransparentChild<'_> {
     /// The parts of the proof's header in absorb order (`notes/wire.md` 2.3) and the words of
     /// each: the format word, the context byte string, the opening's descriptor, the layout's
     /// descriptor, the statement byte string and the commitment root.
+    /// The root takes the opening's digest width in words (`BinPcsParams::digest_width`).
     pub fn header_parts(&self) -> Result<[(&'static str, usize); 6], SemVmError> {
-        let layout = self.layout()?;
+        self.header_parts_of(&self.layout()?)
+    }
+
+    fn header_parts_of(&self, layout: &dsig_slab::Layout) -> Result<[(&'static str, usize); 6], SemVmError> {
         let statement = self.program.statement_bytes(&self.statement, &self.proof.trace_shape);
+        let params = self.pcs_params(layout)?;
         Ok([
             ("format", 1),
             ("context", 1 + PROTOCOL_BINPCS.len().div_ceil(8)),
-            ("opening_descriptor", self.pcs_params(&layout)?.descriptor_words().len()),
+            ("opening_descriptor", params.descriptor_words().len()),
             ("layout_descriptor", layout.descriptor_words().len()),
             ("statement", 1 + statement.len().div_ceil(8)),
-            ("root", 6),
+            ("root", params.digest_width().words()),
         ])
     }
 
@@ -511,7 +535,7 @@ impl TransparentChild<'_> {
         let closing: Vec<String> = trace.closing_parameters().iter().map(u64::to_string).collect();
         writeln!(shape, "closing {}", closing.join(" ")).unwrap();
         let mut at = 0;
-        for (name, words) in self.header_parts()? {
+        for (name, words) in self.header_parts_of(&layout)? {
             writeln!(shape, "header {name} {at} {words}").unwrap();
             at += words;
         }
