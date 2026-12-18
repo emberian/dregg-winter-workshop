@@ -28,7 +28,8 @@
 //
 // Modes 2 and 3 serve a packed block of dsig_slab::wiring, whose entries are (word, a, b) triples
 // of factor indices grouped by group (the entries of group g are [routes[off + g],
-// routes[off + g + 1]) with off = pc.n_blocks), uploaded once for both: routes holds the block's
+// routes[off + g + 1]) with off = pc.n_blocks, pc.n entries from routes[off] on, in a buffer that
+// may hold other blocks' entries around them), uploaded once for both: routes holds the block's
 // words (two uints a word), then the n_groups + 1 group offsets, then a scale per group (ten
 // uints a scale, written once the block's six bit variables are bound).
 //
@@ -97,9 +98,10 @@ void block_weights() {
     uint sg_stride = gl_NumWorkGroups.x * 4u;
     uint total_sg = (pc.n + 31u) >> 5u;
     uint scales_at = pc.n_blocks + pc.block_log + 1u;
+    uint k_first = routes[pc.n_blocks];
     for (uint g = sg_global; g < total_sg; g += sg_stride) {
-        uint k = (g << 5u) + lid;
-        bool live = k < pc.n;
+        bool live = (g << 5u) + lid < pc.n;
+        uint k = k_first + (g << 5u) + lid;
         uint at = live ? 3u * k : 0u;
         uint s_at = scales_at + 10u * (live ? group_of(k) : 0u);
         uint al[5], ah[5], bl[5], bh[5], sl[5], sh[5];
@@ -154,9 +156,10 @@ void cross_sums() {
     uint sg_global = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5u);
     uint sg_stride = gl_NumWorkGroups.x * 4u;
     uint spans = (pc.n + CROSS_SPAN - 1u) / CROSS_SPAN;
+    uint k_first = routes[pc.n_blocks];
     for (uint sp = sg_global; sp < spans; sp += sg_stride) {
-        uint k0 = sp * CROSS_SPAN;
-        uint k1 = min(k0 + CROSS_SPAN, pc.n);
+        uint k0 = k_first + sp * CROSS_SPAN;
+        uint k1 = min(k0 + CROSS_SPAN, k_first + pc.n);
         uint c0l[5] = uint[5](0u, 0u, 0u, 0u, 0u);
         uint c0h[5] = uint[5](0u, 0u, 0u, 0u, 0u);
         uint c1l[5] = uint[5](0u, 0u, 0u, 0u, 0u);

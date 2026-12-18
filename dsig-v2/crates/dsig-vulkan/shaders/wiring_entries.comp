@@ -1,0 +1,116 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+// The entries of the packed blocks of dsig_slab::wiring that come from the circuit's word and
+// subword copy lists, built on the device in place of the host's walk (dsig_vulkan::wiring).
+//
+// List 0 holds the word copies (wp, wq), two uints each: constraint k sends a run of 64 bits at
+// bit 64 wp and one at 64 wq. List 1 holds the subword copies (p, q, len), three uints each: a run
+// of len bits at bit p and one at bit q. Either run's weight is constraint k's own weight
+// lo[k mod 2^lv] hi[k >> lv] of its compact block, which the entry keeps as the indices of the two
+// factors: (word of the run in its block, hi_at + (k >> lv), lo_at + (k mod 2^lv)). A run lies in
+// one word of a packed block at offset o = pos mod 64, and its key is 65 o + len (one of KEYS):
+// the host's group of a run shape (o, len) with the bit weights eq(r[..6], .). A run that crosses
+// a word or a block's end, or lands in a block that is not packed, is the host's: it goes to the
+// overflow list.
+//
+// Bindings: 0 lists (uint), 1 params (uint): [0] cover blocks, [1] overflow capacity,
+//   [4 + 4 list + 0..2] lo_at, hi_at, lv of the list's compact block, [16 + 3 c + 0..2] cover
+//   block c's first bit, last bit and packed slot (0xFFFFFFFF when not packed), sorted by first
+//   bit; 2 keys (uint, KEYS a slot): mode 0 counts, mode 1 the next free entry of each key;
+//   3 mode 0: overflow ([0] count, then (2 list + side, k) pairs); mode 1: the entries (uint
+//   triples, indexed by the keys' cursors).
+// Push: constraints in the list, list (0 or 1), mode (0 count, 1 scatter), first uint of the list.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufLists { uint lists[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufParams { uint params[]; };
+layout(std430, set = 0, binding = 2) buffer BufKeys { uint keys[]; };
+layout(std430, set = 0, binding = 3) buffer BufOut { uint outv[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint list;
+    uint mode;
+    uint at;
+} pc;
+
+const uint KEYS = 4160u;
+const uint NONE = 0xFFFFFFFFu;
+
+// The cover block holding bit `pos`: the last c with first[c] <= pos.
+uint block_of(uint pos) {
+    uint lo = 0u, hi = params[0];
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) >> 1u;
+        if (params[16u + 3u * mid] <= pos) { lo = mid; } else { hi = mid; }
+    }
+    return lo;
+}
+
+void main() {
+    uint lid = gl_SubgroupInvocationID;
+    uint sg_global = gl_WorkGroupID.x * (gl_WorkGroupSize.x / gl_SubgroupSize) + gl_SubgroupID;
+    uint sg_stride = gl_NumWorkGroups.x * (gl_WorkGroupSize.x / gl_SubgroupSize);
+    uint lo_at = params[4u + 4u * pc.list];
+    uint hi_at = params[5u + 4u * pc.list];
+    uint lv = params[6u + 4u * pc.list];
+    uint stride = pc.list == 0u ? 2u : 3u;
+    for (uint base = sg_global * gl_SubgroupSize; base < pc.count; base += sg_stride * gl_SubgroupSize) {
+        uint k = base + lid;
+        bool live = k < pc.count;
+        [[unroll]] for (uint side = 0u; side < 2u; ++side) {
+            uint pos = 0u, len = 64u;
+            if (live) {
+                uint x = lists[pc.at + stride * k + side];
+                if (pc.list == 0u) {
+                    pos = x << 6u;
+                } else {
+                    pos = x;
+                    len = lists[pc.at + 3u * k + 2u];
+                }
+            }
+            uint o = pos & 63u;
+            uint c = live ? block_of(pos) : 0u;
+            uint last = params[17u + 3u * c];
+            uint slot = params[18u + 3u * c];
+            bool ok = live && o + len <= 64u && pos + (len - 1u) <= last && slot != NONE;
+            uint idx = ok ? slot * KEYS + 65u * o + len : NONE;
+            if (pc.mode == 0u && live && !ok) {
+                uint at = atomicAdd(outv[0], 1u);
+                if (at < params[1]) {
+                    outv[1u + 2u * at] = 2u * pc.list + side;
+                    outv[2u + 2u * at] = k;
+                }
+            }
+            // Entries of one key take their counts or places together: one atomic a key a subgroup.
+            bool pending = ok;
+            uint place = 0u;
+            for (;;) {
+                if (!subgroupAny(pending)) break;
+                if (pending) {
+                    uint lead = subgroupBroadcastFirst(idx);
+                    bool mine = idx == lead;
+                    uvec4 sel = subgroupBallot(mine);
+                    uint first = 0u;
+                    if (subgroupElect()) first = atomicAdd(keys[lead], subgroupBallotBitCount(sel));
+                    first = subgroupBroadcastFirst(first);
+                    if (mine) {
+                        place = first + subgroupBallotExclusiveBitCount(sel);
+                        pending = false;
+                    }
+                }
+            }
+            if (pc.mode == 1u && ok) {
+                uint word = (pos - params[16u + 3u * c]) >> 6u;
+                outv[3u * place] = word;
+                outv[3u * place + 1u] = hi_at + (k >> lv);
+                outv[3u * place + 2u] = lo_at + (k & ((1u << lv) - 1u));
+            }
+        }
+    }
+}

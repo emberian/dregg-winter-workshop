@@ -614,72 +614,130 @@ fn dense_session_on_streams_and_points_has_the_cpu_messages() {
     }
 }
 
-/// A packed wiring block on the device: its cross sums equal the host's, and its sum-check on the
-/// weights the device builds from the same entries at the group scales has the host's messages:
-/// groups of every size (empty, one entry, runs that start inside a subgroup and cross spans),
-/// repeated words and factors, words with no bit or every bit set.
+/// The packed wiring blocks on the device: the copy lists' runs counted and placed by the device
+/// are the host's classification of them (in-word runs of packed blocks by key, the rest left to
+/// the host), and each block's cross sums and the messages of its sum-check on the weights the
+/// device builds at the group scales equal the host's, with host entries in bit groups, in the
+/// device's run keys and in groups of their own; one block finishes on the host.
 #[test]
-fn wiring_block_has_the_cpu_sums_and_messages() {
+fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
     use dsig_binfield::poly::{WordBitMap, fold};
     use dsig_binfield::{BinExt, GF2_64};
-    use dsig_vulkan::sumcheck::WiringBlock;
+    use dsig_vulkan::wiring::{BlockPlan, CopyLists, KEYS, Overflow, RAW_OTHER, WiringBlocks};
+    use std::collections::{BTreeMap, BTreeSet};
 
-    let Some(dev) = gpu("wiring_block") else { return };
+    let Some(dev) = gpu("wiring_blocks") else { return };
     if !dev.info().has_subgroup_size_control_32 {
-        eprintln!("wiring_block: skipped (no subgroup size 32 control)");
+        eprintln!("wiring_blocks: skipped (no subgroup size 32 control)");
         return;
     }
-    let mut rng = SplitMix64::new(0xC2055_u64);
+    let mut rng = SplitMix64::new(0x0517_2026_u64);
     let ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
-    for (log_n, tail) in [(12usize, 1024usize), (9, 1024)] {
-        let n_words = 1usize << log_n;
-        let words: Vec<u64> = (0..n_words)
-            .map(|i| match i % 11 {
-                0 => 0,
-                1 => u64::MAX,
-                _ => rng.next_u64(),
+    // (first bit, vars, packed slot); the table has 20,480 bits.
+    let blocks = [(0u32, 14u32, Some(0u32)), (16384, 10, None), (17408, 10, Some(1)), (18432, 11, Some(2))];
+    let cover: Vec<(u32, u32, Option<u32>)> = blocks.iter().map(|&(f, v, s)| (f, f + (1 << v) - 1, s)).collect();
+    let bits = 20480u64;
+    let tables: Vec<BinExt> = (0..400).map(|_| ext(&mut rng)).collect();
+    let factors = [(0u32, 100u32, 3u32), (16, 250, 2)];
+    let words_list: Vec<u32> = (0..2 * 1000).map(|_| (rng.next_u64() % (bits / 64)) as u32).collect();
+    let mut subwords_list = Vec::new();
+    for _ in 0..600 {
+        let len = 1 + rng.next_u64() % 64;
+        subwords_list.extend([(rng.next_u64() % (bits - len)) as u32, (rng.next_u64() % (bits - len)) as u32, len as u32]);
+    }
+    // The host's classification: per slot, raw group -> entries; and the runs left to the host.
+    let mut want_entries: Vec<BTreeMap<u32, Vec<[u32; 3]>>> = vec![BTreeMap::new(); 3];
+    let mut want_over = Vec::new();
+    for (list, n) in [(0u8, 1000usize), (1, 600)] {
+        let (lo_at, hi_at, lv) = factors[list as usize];
+        for k in 0..n {
+            for side in 0..2u8 {
+                let (pos, len) = if list == 0 {
+                    (words_list[2 * k + side as usize] << 6, 64)
+                } else {
+                    (subwords_list[3 * k + side as usize], subwords_list[3 * k + 2])
+                };
+                let c = cover.iter().rposition(|b| b.0 <= pos).unwrap();
+                let (first, last, slot) = cover[c];
+                match slot {
+                    Some(slot) if pos % 64 + len <= 64 && pos + len - 1 <= last => {
+                        let entry = [(pos - first) >> 6, hi_at + ((k as u32) >> lv), lo_at + (k as u32 & ((1 << lv) - 1))];
+                        want_entries[slot as usize].entry(64 + 65 * (pos % 64) + len).or_default().push(entry);
+                    }
+                    _ => want_over.push(Overflow { list, side, k: k as u32 }),
+                }
+            }
+        }
+    }
+    let lists = CopyLists { words: &words_list, subwords: &subwords_list, factors };
+    let (mut device, counts) = WiringBlocks::count(&dev, Some(lists), &cover, 3).unwrap();
+    let mut over = counts.overflow.expect("the overflow fits");
+    over.sort_by_key(|o| (o.list, o.k, o.side));
+    want_over.sort_by_key(|o| (o.list, o.k, o.side));
+    assert_eq!(over, want_over, "runs left to the host");
+    for (slot, groups) in want_entries.iter().enumerate() {
+        for key in 0..KEYS {
+            let want = groups.get(&(64 + key as u32)).map_or(0, |e| e.len() as u32);
+            assert_eq!(counts.keys[slot * KEYS + key], want, "slot {slot} key {key}");
+        }
+    }
+    // Host entries: bit groups, some of the device's keys and groups of their own.
+    let words: Vec<Vec<u64>> = [256usize, 16, 32].iter().map(|&n| (0..n).map(|i| if i % 7 == 0 { u64::MAX } else { rng.next_u64() }).collect()).collect();
+    let mut host: Vec<Vec<(u32, Vec<u32>)>> = Vec::new();
+    for (slot, w) in words.iter().enumerate() {
+        let mut raws: BTreeSet<u32> = [3u32, 63, 64 + 64, RAW_OTHER, RAW_OTHER + 2].into_iter().collect();
+        raws.extend(want_entries[slot].keys().take(2));
+        let groups: Vec<(u32, Vec<u32>)> = raws
+            .into_iter()
+            .map(|raw| {
+                let n = 1 + rng.next_u64() % 40;
+                let t: Vec<u32> = (0..n).flat_map(|_| [(rng.next_u64() % w.len() as u64) as u32, (rng.next_u64() % 400) as u32, (rng.next_u64() % 400) as u32]).collect();
+                (raw, t)
             })
             .collect();
-        let tables: Vec<BinExt> = (0..300).map(|_| ext(&mut rng)).collect();
-        let sizes = [0usize, 1, 37, 2048, 0, 5000, 3, 31, 4100, 1];
-        let mut offsets = vec![0u32];
-        let mut products = Vec::new();
-        for &size in &sizes {
-            for _ in 0..size {
-                let w = if rng.next_u64() % 5 == 0 { 9 } else { rng.next_u64() % n_words as u64 };
-                products.extend([w as u32, (rng.next_u64() % 300) as u32, (rng.next_u64() % 17) as u32]);
-            }
-            offsets.push((products.len() / 3) as u32);
+        host.push(groups);
+    }
+    let plans: Vec<BlockPlan<'_>> = words.iter().zip(&host).map(|(w, h)| BlockPlan { words: w, host: h.clone() }).collect();
+    let placed = device.place(&plans, &tables).unwrap();
+    for (slot, (block, w)) in placed.iter().zip(&words).enumerate() {
+        // Every group's entries, host's and device's, in the device's group order.
+        let mut groups: BTreeMap<u32, Vec<[u32; 3]>> = (0..64).map(|g| (g, Vec::new())).collect();
+        for (raw, t) in &host[slot] {
+            groups.entry(*raw).or_default().extend(t.chunks_exact(3).map(|e| [e[0], e[1], e[2]]));
         }
-        let scales: Vec<BinExt> = sizes.iter().map(|_| ext(&mut rng)).collect();
-        let mut want = vec![BinExt::ZERO; 64 * sizes.len()];
-        let mut w_cpu = vec![BinExt::ZERO; n_words];
-        for g in 0..sizes.len() {
-            for k in offsets[g] as usize..offsets[g + 1] as usize {
-                let e = tables[products[3 * k + 1] as usize] * tables[products[3 * k + 2] as usize];
+        for (raw, e) in &want_entries[slot] {
+            groups.entry(*raw).or_default().extend(e);
+        }
+        assert_eq!(block.raw, groups.keys().copied().collect::<Vec<_>>(), "slot {slot} raw groups");
+        let mut want = vec![BinExt::ZERO; 64 * groups.len()];
+        let scales: Vec<BinExt> = groups.keys().map(|_| ext(&mut rng)).collect();
+        let mut w_cpu = vec![BinExt::ZERO; w.len()];
+        for (g, entries) in groups.values().enumerate() {
+            for e in entries {
+                let v = tables[e[1] as usize] * tables[e[2] as usize];
                 for j in 0..64 {
-                    if words[products[3 * k] as usize] >> j & 1 == 1 {
-                        want[64 * g + j] += e;
+                    if w[e[0] as usize] >> j & 1 == 1 {
+                        want[64 * g + j] += v;
                     }
                 }
-                w_cpu[products[3 * k] as usize] += e * scales[g];
+                w_cpu[e[0] as usize] += v * scales[g];
             }
         }
-        let (block, sums) = WiringBlock::start(&dev, &words, &tables, &products, &offsets).unwrap();
-        assert_eq!(sums, want, "cross sums log_n={log_n}");
+        assert_eq!(block.sums, want, "slot {slot} cross sums");
         let eq6: [BinExt; 64] = core::array::from_fn(|_| ext(&mut rng));
         let map = WordBitMap::new(&eq6);
-        let mut m_cpu: Vec<BinExt> = words.iter().map(|&x| map.eval(x)).collect();
-        let mut session = block.sumcheck(&scales, &eq6, tail).unwrap();
-        for round in 0..log_n {
+        let mut m_cpu: Vec<BinExt> = w.iter().map(|&x| map.eval(x)).collect();
+        let tail = if slot == 1 { 1024 } else { 4 };
+        let mut session = device.sumcheck(slot, &scales, &eq6, tail).unwrap();
+        for round in 0..w.len().trailing_zeros() {
             let [c0, _, c2] = session.round_pair_products().unwrap();
-            assert_eq!([c0, c2], dsig_binfield::ext::pair_products_c02(&w_cpu, &m_cpu), "log_n={log_n} round={round}");
+            assert_eq!([c0, c2], dsig_binfield::ext::pair_products_c02(&w_cpu, &m_cpu), "slot {slot} round {round}");
             let r = ext(&mut rng);
             session.bind_checked(r).unwrap();
             w_cpu = fold(&w_cpu, r);
             m_cpu = fold(&m_cpu, r);
         }
-        assert_eq!(session.final_wm(), Some((w_cpu[0], m_cpu[0])), "final log_n={log_n}");
+        assert_eq!(session.final_wm(), Some((w_cpu[0], m_cpu[0])), "slot {slot} final");
     }
 }
 

@@ -57,7 +57,8 @@ use dsig_sidecar::accel::{
 use crate::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 use crate::keccak_gkr::{GpuKeccakGkrAccelerator, GpuKeccakTrace, KeccakGkrGpuStats};
 use crate::pointer_link::{GpuPointerLinkRowSumcheck, PointerLinkRowStats, RowRoundEval, RowTailTables};
-use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats, WeightStreams, WiringBlock};
+use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats, WeightStreams};
+use crate::wiring::{BlockPlan, CopyLists, EntryCounts, PlacedBlock, WiringBlocks};
 use crate::skip::{GpuSkip, SKIP_POINTS, SkipTables};
 use crate::sidecar::{BaseFoldGpuStats, GkrGpuStats, GpuBaseFold, GpuCodeword, GpuGkr};
 use crate::zerocheck::GpuZerocheck;
@@ -106,7 +107,7 @@ pub struct Server {
     bin: HashMap<u64, (u64, Box<dyn AcceleratedBinProverState>)>,
     prefix: HashMap<u64, (u64, Box<dyn AcceleratedPrefixProverState>)>,
     dense: HashMap<u64, GpuDenseSumcheck<Rc<Device>>>,
-    wiring: HashMap<u64, WiringBlock<Rc<Device>>>,
+    wiring: HashMap<u64, WiringBlocks<Rc<Device>>>,
     zero: HashMap<u64, GpuZerocheck<Rc<Device>>>,
     skip: HashMap<u64, GpuSkip<Rc<Device>>>,
     rows: HashMap<u64, GpuPointerLinkRowSumcheck<Rc<Device>>>,
@@ -836,32 +837,46 @@ impl Drop for ServiceDenseSumcheck {
     }
 }
 
-/// A [`WiringBlock`] on the service thread: uploaded with its cross sums, then turned into its
+/// A [`WiringBlocks`] on the service thread: counted, placed, then each block turned into its
 /// dense sum-check session.
-pub struct ServiceWiringBlock {
+pub struct ServiceWiringBlocks {
     client: GpuClient,
     id: u64,
 }
 
-impl ServiceWiringBlock {
-    /// [`WiringBlock::start`] on the service's device: the block and its cross sums.
-    pub fn start(client: &GpuClient, words: &[u64], tables: &[BinExt], products: &[u32], offsets: &[u32]) -> Result<(Self, Vec<BinExt>), Error> {
-        let (w, t, p, o) = (Lent::new(words), Lent::new(tables), Lent::new(products), Lent::new(offsets));
-        let (id, sums) = client.call(false, move |s| -> Result<(u64, Vec<BinExt>), Error> {
+impl ServiceWiringBlocks {
+    /// [`WiringBlocks::count`] on the service's device.
+    pub fn count(client: &GpuClient, lists: Option<CopyLists<'_>>, cover: &[(u32, u32, Option<u32>)], slots: usize) -> Result<(Self, EntryCounts), Error> {
+        let lent = lists.map(|l| (Lent::new(l.words), Lent::new(l.subwords), l.factors));
+        let cover = cover.to_vec();
+        let (id, counts) = client.call(false, move |s| -> Result<(u64, EntryCounts), Error> {
             // SAFETY: the lender blocks in `call` until this job has finished.
-            let (block, sums) = unsafe { WiringBlock::start(s.dev.clone(), w.get(), t.get(), p.get(), o.get()) }?;
+            let lists = lent.as_ref().map(|(w, sw, factors)| unsafe { CopyLists { words: w.get(), subwords: sw.get(), factors: *factors } });
+            let (blocks, counts) = WiringBlocks::count(s.dev.clone(), lists, &cover, slots)?;
             let id = s.id();
-            s.wiring.insert(id, block);
-            Ok((id, sums))
+            s.wiring.insert(id, blocks);
+            Ok((id, counts))
         })?;
-        Ok((Self { client: client.clone(), id }, sums))
+        Ok((Self { client: client.clone(), id }, counts))
     }
 
-    /// [`WiringBlock::sumcheck`] on the service's device.
-    pub fn sumcheck(self, scales: &[BinExt], eq6: &[BinExt; 64], tail_threshold: usize) -> Result<ServiceDenseSumcheck, Error> {
-        let (block, scales, eq6) = (self.id, scales.to_vec(), *eq6);
+    /// [`WiringBlocks::place`] on the service's device.
+    pub fn place(&self, blocks: Vec<BlockPlan<'_>>, tables: &[BinExt]) -> Result<Vec<PlacedBlock>, Error> {
+        let plans: Vec<(Lent<u64>, Vec<(u32, Vec<u32>)>)> = blocks.into_iter().map(|p| (Lent::new(p.words), p.host)).collect();
+        let (id, t) = (self.id, Lent::new(tables));
+        self.client.call(false, move |s| {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let (words, hosts): (Vec<Lent<u64>>, Vec<_>) = plans.into_iter().unzip();
+            let plans: Vec<BlockPlan<'_>> = words.iter().zip(hosts).map(|(w, host)| BlockPlan { words: unsafe { w.get() }, host }).collect();
+            s.wiring.get_mut(&id).expect("wiring blocks live").place(&plans, unsafe { t.get() })
+        })
+    }
+
+    /// [`WiringBlocks::sumcheck`] on the service's device.
+    pub fn sumcheck(&self, slot: usize, scales: &[BinExt], eq6: &[BinExt; 64], tail_threshold: usize) -> Result<ServiceDenseSumcheck, Error> {
+        let (blocks, scales, eq6) = (self.id, scales.to_vec(), *eq6);
         let id = self.client.call(false, move |s| -> Result<u64, Error> {
-            let session = s.wiring.remove(&block).expect("wiring block live").sumcheck(&scales, &eq6, tail_threshold)?;
+            let session = s.wiring.get_mut(&blocks).expect("wiring blocks live").sumcheck(slot, &scales, &eq6, tail_threshold)?;
             let id = s.id();
             s.dense.insert(id, session);
             Ok(id)
@@ -870,7 +885,7 @@ impl ServiceWiringBlock {
     }
 }
 
-impl Drop for ServiceWiringBlock {
+impl Drop for ServiceWiringBlocks {
     fn drop(&mut self) {
         let id = self.id;
         self.client.post(true, move |s| {
