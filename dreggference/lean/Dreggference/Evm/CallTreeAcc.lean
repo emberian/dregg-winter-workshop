@@ -932,6 +932,16 @@ def Tree.acc (subAcc : Frame → List Acc) (sub : Frame → Option (Except Fault
           | .error _ => []
           | .ok s => k.acc subAcc sub wd env cur (strip s)
   | .ret _ _, _, _ | .revert _ _, _, _ | .stop, _, _ | .selfdestruct _ _, _, _ | .invalid, _, _ => []
+  | .growR n w b len sz rs k, cur, e =>
+    if (n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
+      expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))) ≤ e.machine.gasLeft then
+      k.acc subAcc sub wd env cur (setGas e (e.machine.gasLeft - (n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
+      expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat)))))
+    else []
+  | .logR topics h x l k, cur, e =>
+    if env.ctx.isStatic then []
+    else k.acc subAcc sub wd env cur (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
+  | .callR _ _ _ _ _ _, _, _ | .retR _ _ _, _, _ | .revertR _ _ _, _, _ => []
 
 /-- **What the frame's accesses leave to other checks**, node by node along the linked run: every
 guard holds; an observing instruction of one key has the table's word linked to its observation
@@ -978,6 +988,15 @@ def Tree.Linked (subOk : Frame → Prop) (sub : Frame → Option (Except Fault F
           ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → after s
   | .ret _ _, _ | .revert _ _, _ | .stop, _ | .invalid, _ => True
   | .selfdestruct _ _, _ => False
+  | .growR n w b len sz rs k, e =>
+    (n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
+      expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))) ≤ e.machine.gasLeft →
+      k.Linked subOk sub wd env (setGas e (e.machine.gasLeft - (n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
+      expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat)))))
+  | .logR topics h x l k, e =>
+    env.ctx.isStatic = false →
+      k.Linked subOk sub wd env (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
+  | .callR _ _ _ _ _ _, _ | .retR _ _ _, _ | .revertR _ _ _, _ => False
 
 /-- **What a frame needs of its children**: every linked call child whose transfer leaves no
 account empty and whose accesses (transfer, then its own) replay on the view of its checkpoint's
@@ -1241,6 +1260,36 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     refine ⟨trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
     · intro h; cases h
     · intro _ _ h; cases h
+  | growR n w b len sz rs k ih =>
+    intro cur e g hl hs
+    simp only [Tree.acc] at hs
+    by_cases hn : (n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
+        expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))) ≤ e.machine.gasLeft
+    · rw [if_pos hn] at hs
+      obtain ⟨ho, hf, hv⟩ := ih cur _ g (hl hn) hs
+      refine ⟨fun _ => ho, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hn]
+      · exact hf
+      · exact hv
+    · refine ⟨fun h => absurd h hn, ?_, ?_⟩ <;> simp only [Tree.runWith, if_neg hn]
+      · intro h; cases h
+      · intro _ _ h; cases h
+  | logR topics hm x l k ih =>
+    intro cur e g hl hs
+    simp only [Tree.acc] at hs
+    cases hst : env.ctx.isStatic with
+    | true =>
+      refine ⟨fun h => (by rw [hst] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, hst, ite_true]
+      · intro h; cases h
+      · intro _ _ h; cases h
+    | false =>
+      simp only [hst, Bool.false_eq_true, ite_false] at hs
+      obtain ⟨ho, hf, hv⟩ := ih cur _ g (hl hst) hs
+      refine ⟨fun _ => ho, ?_, ?_⟩ <;> simp only [Tree.runWith, hst, Bool.false_eq_true, ite_false]
+      · exact hf
+      · exact hv
+  | callR _ _ _ _ _ _ _ => intro _ _ _ hl; exact hl.elim
+  | retR _ _ _ => intro _ _ _ hl; exact hl.elim
+  | revertR _ _ _ => intro _ _ _ hl; exact hl.elim
 
 #assert_std_axioms steps_append Tree.acc_view
 
@@ -1312,6 +1361,13 @@ theorem Tree.acc_readsFirst {subAcc : Frame → List Acc} {sub : Frame → Optio
   | stop => intro _ _; exact Acc.ReadsFirst.nil
   | selfdestruct _ _ => intro _ _; exact Acc.ReadsFirst.nil
   | invalid => intro _ _; exact Acc.ReadsFirst.nil
+  | growR n w b len sz rs k ih =>
+    intro cur e; simp only [Tree.acc]; split <;> first | exact ih _ _ | exact Acc.ReadsFirst.nil
+  | logR ts hm x l k ih =>
+    intro cur e; simp only [Tree.acc]; split <;> first | exact ih _ _ | exact Acc.ReadsFirst.nil
+  | callR _ _ _ _ _ _ _ => intro _ _; exact Acc.ReadsFirst.nil
+  | retR _ _ _ => intro _ _; exact Acc.ReadsFirst.nil
+  | revertR _ _ _ => intro _ _; exact Acc.ReadsFirst.nil
 
 #assert_std_axioms Tree.acc_readsFirst
 

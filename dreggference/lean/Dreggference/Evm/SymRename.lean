@@ -23,6 +23,12 @@ open Jaune
 
 set_option autoImplicit false
 
+/-- A copy's source with its call index renamed. -/
+def Src.rename (f : Nat → Nat) : Src → Src
+  | .rd j => .rd (f j)
+  | .out j => .out (f j)
+  | s => s
+
 mutual
 def Expr.rename (f : Nat → Nat) : Expr → Expr
   | .lit n => .lit n
@@ -36,6 +42,7 @@ def Expr.rename (f : Nat → Nat) : Expr → Expr
   | .load h k => .load (h.rename f) (k.rename f)
   | .word d => .word (d.rename f)
   | .rdsize j => .rdsize (f j)
+  | .keccakR h x l => .keccakR (h.rename f) (x.rename f) (l.rename f)
 def Data.rename (f : Nat → Nat) : Data → Data
   | .nil => .nil
   | .cons w ws => .cons (w.rename f) (ws.rename f)
@@ -52,12 +59,14 @@ def Mem.rename (f : Nat → Nat) : Mem → Mem
   | .zero => .zero
   | .entry b => .entry (f b)
   | .write h c o d => .write (h.rename f) (c.rename f) o (d.rename f)
+  | .copy h c s o l => .copy (h.rename f) (c.rename f) (s.rename f) (o.rename f) (l.rename f)
 end
 
 def Size.rename (f : Nat → Nat) : Size → Size
   | .lit n => .lit n
   | .entry b => .entry (f b)
   | .after s x l => .after (s.rename f) (x.rename f) l
+  | .afterR s x l => .afterR (s.rename f) (x.rename f) (l.rename f)
 
 /-- The environment read through `f`: observation, return data and snapshot `i` are the
 environment's `f i`. -/
@@ -72,6 +81,20 @@ def Env.comap (env : Env) (f : Nat → Nat) : Env :=
 @[simp] theorem Env.comap_mem (env : Env) (f : Nat → Nat) (i : Nat) : (env.comap f).mem i = env.mem (f i) := rfl
 @[simp] theorem Env.comap_msize (env : Env) (f : Nat → Nat) (i : Nat) :
     (env.comap f).msize i = env.msize (f i) := rfl
+
+theorem Src.byte_rename (env : Env) (f : Nat → Nat) (m : Nat → UInt8) (s : Src) (i : Nat) :
+    (s.rename f).byte env m i = s.byte (env.comap f) m i := by
+  cases s <;> rfl
+
+theorem Src.count_rename (env : Env) (f : Nat → Nat) (s : Src) (n : Nat) :
+    (s.rename f).count env n = s.count (env.comap f) n := by
+  cases s <;> rfl
+
+theorem Src.rename_comp (f g : Nat → Nat) (s : Src) : (s.rename f).rename g = s.rename (g ∘ f) := by
+  cases s <;> rfl
+
+theorem Src.rename_id (s : Src) : s.rename id = s := by
+  cases s <;> rfl
 
 mutual
 theorem Expr.eval_rename (env : Env) (f : Nat → Nat) : ∀ e : Expr, (e.rename f).eval env = e.eval (env.comap f)
@@ -88,6 +111,9 @@ theorem Expr.eval_rename (env : Env) (f : Nat → Nat) : ∀ e : Expr, (e.rename
   | .load h k => by simp only [Expr.rename, Expr.eval, Store.eval_rename env f h, Expr.eval_rename env f k]
   | .word d => by simp only [Expr.rename, Expr.eval, Data.bytes_rename env f d]
   | .rdsize _ => rfl
+  | .keccakR h x l => by
+    simp only [Expr.rename, Expr.eval, Mem.byte_rename env f h, Expr.eval_rename env f x,
+      Expr.eval_rename env f l]
 theorem Data.bytes_rename (env : Env) (f : Nat → Nat) : ∀ d : Data, (d.rename f).bytes env = d.bytes (env.comap f)
   | .nil => rfl
   | .cons w ws => by simp only [Data.rename, Data.bytes, Expr.eval_rename env f w, Data.bytes_rename env f ws]
@@ -114,12 +140,23 @@ theorem Mem.byte_rename (env : Env) (f : Nat → Nat) : ∀ h : Mem, (h.rename f
     funext j
     simp only [Mem.rename, Mem.byte, Mem.byte_rename env f h, Expr.eval_rename env f c,
       Data.bytes_rename env f d]
+  | .copy h c s o l => by
+    funext j
+    simp only [Mem.rename, Mem.byte, Mem.byte_rename env f h, Expr.eval_rename env f c,
+      Expr.eval_rename env f o, Expr.eval_rename env f l, Src.byte_rename, Src.count_rename]
 end
 
 theorem Size.eval_rename (env : Env) (f : Nat → Nat) : ∀ s : Size, (s.rename f).eval env = s.eval (env.comap f)
   | .lit _ => rfl
   | .entry _ => rfl
   | .after s x l => by simp only [Size.rename, Size.eval, Size.eval_rename env f s, Expr.eval_rename env f x]
+  | .afterR s x l => by
+    simp only [Size.rename, Size.eval, Size.eval_rename env f s, Expr.eval_rename env f x,
+      Expr.eval_rename env f l]
+
+theorem Mem.range_rename (env : Env) (f : Nat → Nat) (h : Mem) (x l : Expr) :
+    Mem.range env (h.rename f) (x.rename f) (l.rename f) = Mem.range (env.comap f) h x l := by
+  simp only [Mem.range, Mem.byte_rename, Expr.eval_rename]
 
 mutual
 theorem Expr.rename_comp (f g : Nat → Nat) : ∀ e : Expr, (e.rename f).rename g = e.rename (g ∘ f)
@@ -135,6 +172,8 @@ theorem Expr.rename_comp (f g : Nat → Nat) : ∀ e : Expr, (e.rename f).rename
   | .load h k => by simp only [Expr.rename, Store.rename_comp f g h, Expr.rename_comp f g k]
   | .word d => by simp only [Expr.rename, Data.rename_comp f g d]
   | .rdsize _ => rfl
+  | .keccakR h x l => by
+    simp only [Expr.rename, Mem.rename_comp f g h, Expr.rename_comp f g x, Expr.rename_comp f g l]
 theorem Data.rename_comp (f g : Nat → Nat) : ∀ d : Data, (d.rename f).rename g = d.rename (g ∘ f)
   | .nil => rfl
   | .cons w ws => by simp only [Data.rename, Expr.rename_comp f g w, Data.rename_comp f g ws]
@@ -154,6 +193,9 @@ theorem Mem.rename_comp (f g : Nat → Nat) : ∀ h : Mem, (h.rename f).rename g
   | .entry _ => rfl
   | .write h c o d => by
     simp only [Mem.rename, Mem.rename_comp f g h, Expr.rename_comp f g c, Data.rename_comp f g d]
+  | .copy h c s o l => by
+    simp only [Mem.rename, Mem.rename_comp f g h, Expr.rename_comp f g c, Src.rename_comp,
+      Expr.rename_comp f g o, Expr.rename_comp f g l]
 end
 
 mutual
@@ -169,6 +211,7 @@ theorem Expr.rename_id : ∀ e : Expr, e.rename id = e
   | .load h k => by simp only [Expr.rename, Store.rename_id h, Expr.rename_id k]
   | .word d => by simp only [Expr.rename, Data.rename_id d]
   | .rdsize _ => rfl
+  | .keccakR h x l => by simp only [Expr.rename, Mem.rename_id h, Expr.rename_id x, Expr.rename_id l]
 theorem Data.rename_id : ∀ d : Data, d.rename id = d
   | .nil => rfl
   | .cons w ws => by simp only [Data.rename, Expr.rename_id w, Data.rename_id ws]
@@ -185,6 +228,9 @@ theorem Mem.rename_id : ∀ h : Mem, h.rename id = h
   | .zero => rfl
   | .entry _ => rfl
   | .write h c o d => by simp only [Mem.rename, Mem.rename_id h, Expr.rename_id c, Data.rename_id d]
+  | .copy h c s o l => by
+    simp only [Mem.rename, Mem.rename_id h, Expr.rename_id c, Src.rename_id, Expr.rename_id o,
+      Expr.rename_id l]
 end
 
 /-- The shift by `b` has a left inverse, so renaming by it is injective. -/
@@ -217,6 +263,12 @@ def Tree.rename (f : Nat → Nat) : Tree → Tree
   | .stop => .stop
   | .selfdestruct x s => .selfdestruct (x.rename f) (s.rename f)
   | .invalid => .invalid
+  | .growR n w b len s rs k =>
+    .growR n w b (len.rename f) (s.rename f) (rs.map fun r => (r.1.rename f, r.2.rename f)) (k.rename f)
+  | .logR ts h x l k => .logR (ts.map (·.rename f)) (h.rename f) (x.rename f) (l.rename f) (k.rename f)
+  | .callR op args s h i k => .callR op (args.map (·.rename f)) (s.rename f) (h.rename f) (f i) (k.rename f)
+  | .retR h x l => .retR (h.rename f) (x.rename f) (l.rename f)
+  | .revertR h x l => .revertR (h.rename f) (x.rename f) (l.rename f)
 
 theorem map_eval_rename (env : Env) (f : Nat → Nat) (l : List Expr) :
     (l.map (·.rename f)).map (Expr.eval env) = l.map (Expr.eval (env.comap f)) := by
@@ -228,7 +280,8 @@ theorem Tree.run_rename (env : Env) (f : Nat → Nat) :
   intro t
   induction t <;> intro e <;>
     simp only [Tree.rename, Tree.run, List.map_map, Function.comp_def, Expr.eval_rename,
-      Size.eval_rename, Data.bytes_rename, Env.comap_ctx, Env.comap_rd, Env.comap_obs, *] <;> rfl
+      Size.eval_rename, Data.bytes_rename, Mem.byte_rename, Mem.range_rename, Env.comap_ctx, Env.comap_rd,
+      Env.comap_obs, *] <;> rfl
 
 /-- The symbolic state renamed: its expressions, memory, size and storage, its next observation
 index and its return data's call. -/
@@ -413,6 +466,7 @@ theorem readLit_rename : ∀ (h : Mem) (off len : Nat),
         simp_all [Data.rename, Data.cat_rename, Data.slice_rename, readLit_rename h,
           Data.mkMem_rename, Mem.rename, Expr.rename] <;> (try (exfalso; omega))
     | _ => simp [Mem.rename, Expr.rename, readLit, Data.mkMem_rename, Data.rename]
+  | .copy h c s o l, off, len => by simp only [readLit, Mem.rename, Data.mkMem_rename]; rfl
 
 theorem readSym_rename (h : Mem) (x : Expr) (len : Nat) :
     (readSym h x len).rename (b + ·) = readSym (h.rename (b + ·)) (x.rename (b + ·)) len := by
@@ -425,6 +479,7 @@ theorem readSym_rename (h : Mem) (x : Expr) (len : Nat) :
       simp only [readSym, Mem.rename, Expr.rename_shift_eq_iff', Data.size_rename]
       split <;> simp [Data.slice_rename, Data.mkMem_rename, Mem.rename, Data.rename]
     | succ o => simp only [readSym, Mem.rename, Data.mkMem_rename]; rfl
+  | copy h c s o l => simp only [readSym, Mem.rename, Data.mkMem_rename]; rfl
 
 theorem readAt_rename (h : Mem) (x : Expr) (len : Nat) :
     (readAt h x len).rename (b + ·) = readAt (h.rename (b + ·)) (x.rename (b + ·)) len := by
@@ -443,6 +498,16 @@ theorem Size.grows_rename : ∀ (sz : Size) (rs : List (Expr × Nat)),
   | sz, [] => rfl
   | sz, (x, l) :: rs => by
     simp only [Size.grows, List.map_cons, Size.grows_rename _ rs, Size.grow_rename]
+
+theorem Size.growR_rename (sz : Size) (x l : Expr) :
+    (sz.growR x l).rename (b + ·) = (sz.rename (b + ·)).growR (x.rename (b + ·)) (l.rename (b + ·)) := by
+  cases l <;> simp only [Size.growR, Expr.rename, Size.grow_rename] <;> rfl
+
+theorem rdCopyR_rename (j : Nat) (o n : Expr) (g w : Nat) (sz : Size) (rs : List (Expr × Expr)) (k : Tree) :
+    (rdCopyR j o n (.growR g w 0 n sz rs) k).rename (b + ·) =
+      rdCopyR (b + j) (o.rename (b + ·)) (n.rename (b + ·))
+        (.growR g w 0 (n.rename (b + ·)) (sz.rename (b + ·)) (rs.map fun r => (r.1.rename (b + ·), r.2.rename (b + ·))))
+        (k.rename (b + ·)) := rfl
 
 theorem litRanges_rename : ∀ rs : List (Expr × Nat),
     litRanges (rs.map fun r => (r.1.rename (b + ·), r.2)) = litRanges rs
@@ -503,6 +568,13 @@ theorem swap_rename (f : Nat → Nat) {l l' : List Expr} {n : Nat} (h : List.swa
       cases h
       simp [List.swap, List.getElem?_map, hy, List.map_set]
 
+/-- Closes a match case of the renamed stack whose hypothesis says the renamed stack has no
+earlier pattern's shape: it has, with the renamed words. -/
+local macro "rename_absurd" : tactic => `(tactic| (exfalso; rename_i hx; first
+  | exact hx _ _ _ rfl | exact hx _ _ _ _ rfl | exact hx _ _ _ _ _ rfl
+  | exact hx _ _ _ rfl rfl rfl | exact hx _ _ _ _ rfl rfl rfl rfl
+  | exact hx _ _ _ _ _ rfl rfl rfl rfl rfl))
+
 /-- **One plain instruction from a renamed state**: the renamed next state, and a node that maps
 renamed continuations to the renamed tree. -/
 theorem plainStep_rename {cfg : Cfg} {σ σ' : SymState} {op : PlainOp} {node : Tree → Tree}
@@ -518,31 +590,58 @@ theorem plainStep_rename {cfg : Cfg} {σ σ' : SymState} {op : PlainOp} {node : 
     | (simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Data.mkZeros_rename, Data.mkLit_rename,
-        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]; done)
+        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift,
+        Src.rename, Size.growR_rename, rdCopyR_rename]; done)
     | (simp [List.getElem?_map, *]; simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Data.mkZeros_rename, Data.mkLit_rename,
-        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]; done)
+        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift,
+        Src.rename, Size.growR_rename, rdCopyR_rename]; done)
     | (rw [swap_rename _ ‹List.swap _ _ = some _›]; simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Data.mkZeros_rename, Data.mkLit_rename,
-        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]; done)
+        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift,
+        Src.rename, Size.growR_rename, rdCopyR_rename]; done)
     | (simp only [List.map_cons, ‹effSpec _ = some (_, _)›]
        rw [takeN_rename _ _ _ _ _ ‹takeN _ _ = some _›]
        simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Data.mkZeros_rename, Data.mkLit_rename,
-        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, List.map_append, List.map_map, Function.comp_def, List.length_map, *])
+        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift,
+        Src.rename, Size.growR_rename, rdCopyR_rename, List.map_append, List.map_map, Function.comp_def, List.length_map, *])
     | (simp only [List.map_cons, Expr.rename]
        rw [takeN_rename _ _ _ _ _ ‹takeN _ _ = some _›]
        simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Data.mkZeros_rename, Data.mkLit_rename,
-        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, List.map_map, Function.comp_def])
+        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift,
+        Src.rename, Size.growR_rename, rdCopyR_rename, List.map_map, Function.comp_def])
     | (simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Data.mkZeros_rename, Data.mkLit_rename,
-        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift])
+        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift,
+        Src.rename, Size.growR_rename, rdCopyR_rename]; done)
+    | (simp only [List.map_cons]
+       split
+       all_goals (try split)
+       all_goals (try rename_absurd)
+       all_goals (try rw [takeN_rename _ _ _ _ _ ‹takeN _ _ = some _›])
+       all_goals simp_all [Expr.rename, Data.rename, Tree.rename, Mem.rename, Size.rename,
+        Store.rename, Src.rename, Size.growR_rename, rdCopyR_rename, Nat.add_assoc, List.map_map,
+        Function.comp_def]
+       done)
+    | (simp only [List.map_cons]
+       split
+       all_goals (try rename_absurd)
+       all_goals (try (simp only [List.cons.injEq] at *))
+       all_goals (try (first
+         | obtain ⟨rfl, rfl, rfl, rfl, rfl⟩ := ‹_ ∧ _ ∧ _ ∧ _ ∧ _›
+         | obtain ⟨rfl, rfl, rfl, rfl⟩ := ‹_ ∧ _ ∧ _ ∧ _›
+         | obtain ⟨rfl, rfl, rfl⟩ := ‹_ ∧ _ ∧ _›))
+       all_goals (try rw [takeN_rename _ _ _ _ _ ‹takeN _ _ = some _›])
+       all_goals simp_all [Expr.rename, Data.rename, Tree.rename, Mem.rename, Size.rename,
+        Store.rename, Src.rename, Size.growR_rename, rdCopyR_rename, Nat.add_assoc, List.map_map,
+        Function.comp_def])
 
 /-- **A halt from a renamed state** ends with the renamed tree. -/
 theorem haltStep_rename {σ : SymState} {l : HaltOp} {t : Tree} (h : haltStep σ l = .ok t) :
@@ -551,10 +650,11 @@ theorem haltStep_rename {σ : SymState} {l : HaltOp} {t : Tree} (h : haltStep σ
   unfold haltStep at h ⊢
   simp only [SymState.rename] at h ⊢
   split at h <;> (repeat' split at h) <;> (try cases h) <;> (try contradiction)
+  all_goals (try (simp only [List.map_cons]; split <;> (try rename_absurd) <;> simp_all [Expr.rename, Tree.rename]; done))
   all_goals simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
-        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]
+        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, Src.rename, Size.growR_rename, rdCopyR_rename]
 
 /-- **A message call from a renamed state.** -/
 theorem callStep_rename {σ σ' : SymState} {op : MessageOp} {m : Nat} {node : Tree → Tree}
@@ -569,15 +669,23 @@ theorem callStep_rename {σ σ' : SymState} {op : MessageOp} {m : Nat} {node : T
   · rename_i args rest ht
     rw [takeN_rename _ _ _ _ _ ht]
     split at h <;> (try cases h)
-    simp only [← List.map_drop, ‹List.drop _ args = _›, List.map_cons, List.map_nil, Expr.rename]
-    simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+    all_goals simp only [← List.map_drop, ‹List.drop _ args = _›, List.map_cons, List.map_nil, Expr.rename]
+    all_goals first
+      | (simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
-        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]
-    split <;> simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, Src.rename, Size.growR_rename, rdCopyR_rename]
+         split <;> simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
-        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]
+        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, Src.rename, Size.growR_rename, rdCopyR_rename]
+         done)
+      | (split
+         all_goals (try rename_absurd)
+         all_goals simp_all [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+        offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
+        Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
+        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, Src.rename, Size.growR_rename, rdCopyR_rename])
 
 /-- **A creation from a renamed state.** -/
 theorem createStep_rename {σ σ' : SymState} {op : MessageOp} {m : Nat} {node : Tree → Tree}
@@ -592,10 +700,18 @@ theorem createStep_rename {σ σ' : SymState} {op : MessageOp} {m : Nat} {node :
   · rename_i args rest ht
     rw [takeN_rename _ _ _ _ _ ht]
     split at h <;> (try cases h)
-    simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+    all_goals simp only [List.map_cons]
+    all_goals first
+      | (simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
         offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
-        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]
+        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, Src.rename, Size.growR_rename, rdCopyR_rename]; done)
+      | (split
+         all_goals (try rename_absurd)
+         all_goals simp_all [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+        offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
+        Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
+        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, Src.rename, Size.growR_rename, rdCopyR_rename])
 
 /-- The lift from the renamed state against the lift from `σ`: the renamed tree, and at a fuel
 stop a fuel stop at the renamed state whose tree before it maps renamed continuations to the

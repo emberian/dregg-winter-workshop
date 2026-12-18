@@ -385,6 +385,8 @@ theorem Expr.eval_reCtx (env : Env) (O : State) : ∀ e : Expr, e.eval { env wit
   | .keccak ws => by simp only [Expr.eval, Data.bytes_reCtx env O ws]
   | .word d => by simp only [Expr.eval, Data.bytes_reCtx env O d]
   | .load h k => by simp only [Expr.eval, Expr.eval_reCtx env O k, Store.eval_reCtx env O h]
+  | .keccakR h x l => by
+    simp only [Expr.eval, Mem.byte_reCtx env O h, Expr.eval_reCtx env O x, Expr.eval_reCtx env O l]
 theorem Data.bytes_reCtx (env : Env) (O : State) : ∀ d : Data, d.bytes { env with ctx := reCtx O env.ctx } = d.bytes env
   | .nil => rfl
   | .cons w ws => by simp only [Data.bytes, Expr.eval_reCtx env O w, Data.bytes_reCtx env O ws]
@@ -406,12 +408,19 @@ theorem Mem.byte_reCtx (env : Env) (O : State) : ∀ h : Mem, h.byte { env with 
   | .write h c _ d => by
     funext j
     simp only [Mem.byte, Mem.byte_reCtx env O h, Expr.eval_reCtx env O c, Data.bytes_reCtx env O d]
+  | .copy h c s o l => by
+    funext j
+    simp only [Mem.byte, Mem.byte_reCtx env O h, Expr.eval_reCtx env O c, Expr.eval_reCtx env O o,
+      Expr.eval_reCtx env O l]
+    cases s <;> rfl
 end
 
 theorem Size.eval_reCtx (env : Env) (O : State) : ∀ s : Size, s.eval { env with ctx := reCtx O env.ctx } = s.eval env
   | .lit _ => rfl
   | .entry _ => rfl
   | .after s x _ => by simp only [Size.eval, Size.eval_reCtx env O s, Expr.eval_reCtx env O x]
+  | .afterR s x l => by
+    simp only [Size.eval, Size.eval_reCtx env O s, Expr.eval_reCtx env O x, Expr.eval_reCtx env O l]
 
 #assert_std_axioms Expr.eval_reCtx Data.bytes_reCtx Store.eval_reCtx Mem.byte_reCtx Size.eval_reCtx
 
@@ -890,6 +899,7 @@ def Tree.shaped : Tree → Bool
   | .eff op args out k => effReads op args.length out.length && k.shaped
   | .call op args _ _ _ _ k => (callArity op == some args.length) && k.shaped
   | .ret _ _ | .revert _ _ | .stop | .selfdestruct _ _ | .invalid => true
+  | .growR .. | .logR .. | .callR .. | .retR .. | .revertR .. => false
 
 theorem rdKey_cases (ctx : CallContext) (op : PlainOp) (vs : List U256) :
     rdKey ctx op vs = none ∨ op = .balance ∨ op = .extcodesize ∨ op = .extcodehash ∨ op = .extcodecopy ∨
@@ -1293,6 +1303,8 @@ theorem Tree.acc_re (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame �
     intro cur e S g1 g2 _ _ _ _ _
     exact ⟨(by first | rfl | trivial), trivial, ⟨S, rfl⟩⟩
   | selfdestruct _ _ => intro _ _ _ _ _ _ hl; exact hl.elim
+  | growR _ _ _ _ _ _ _ _ | logR _ _ _ _ _ _ | callR _ _ _ _ _ _ _ | retR _ _ _ | revertR _ _ _ =>
+    intro _ _ _ _ _ hsh; simp [Tree.shaped] at hsh
   | invalid =>
     intro cur e S g1 g2 _ _ _ _ _
     exact ⟨(by first | rfl | trivial), trivial, ⟨S, rfl⟩⟩

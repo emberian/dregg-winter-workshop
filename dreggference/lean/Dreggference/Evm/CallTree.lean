@@ -413,7 +413,26 @@ def Tree.Observed (sub : Frame → Option (Except Fault Frame.Result)) (env : En
     | .done (.ok s) => after s
     | .spawn child p =>
       ∃ x, sub child = some x ∧ ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → after s
+  | .growR n w b len sz rs k, e =>
+    let c := n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
+      expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
+    c ≤ e.machine.gasLeft → k.Observed sub env (setGas e (e.machine.gasLeft - c))
+  | .logR topics h x l k, e =>
+    env.ctx.isStatic = false →
+      k.Observed sub env (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
+  | .callR op args msize h i k, e =>
+    let vs := args.map (·.eval env)
+    let after : Frame.State → Prop := fun s =>
+      (s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W) ∧
+        k.Observed sub env (strip s)
+    match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0)
+        ((List.range (callArg op vs 1)).map fun q => h.byte env (callArg op vs 0 + q))) op with
+    | .done (.error _) => True
+    | .done (.ok s) => after s
+    | .spawn child p =>
+      ∃ x, sub child = some x ∧ ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → after s
   | .ret _ _, _ | .revert _ _, _ | .stop, _ | .selfdestruct _ _, _ | .invalid, _ => True
+  | .retR _ _ _, _ | .revertR _ _ _, _ => True
 
 /-- **Observed runs are not `off`.** -/
 theorem Tree.runWith_ne_off (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
@@ -508,6 +527,44 @@ theorem Tree.runWith_ne_off (sub : Frame → Option (Except Fault Frame.Result))
   | stop => intro _ _ h; cases h
   | selfdestruct _ _ => intro _ _ h; exact Res.of_ne_off _ h
   | invalid => intro _ _ h; cases h
+  | growR n w b len sz rs k ih =>
+    intro e ho
+    simp only [Tree.runWith]
+    split
+    · rename_i hn; exact ih _ (ho hn)
+    · exact fun h => by cases h
+  | logR ts hm x l k ih =>
+    intro e ho
+    simp only [Tree.runWith]
+    split
+    · exact fun h => by cases h
+    · rename_i hs; exact ih _ (ho (by simpa using hs))
+  | callR op args msize hm i k ih =>
+    intro e ho
+    simp only [Tree.Observed] at ho
+    simp only [Tree.runWith]
+    generalize MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env)
+      (callArg op (args.map (·.eval env)) 0) ((List.range (callArg op (args.map (·.eval env)) 1)).map
+        fun q => hm.byte env (callArg op (args.map (·.eval env)) 0 + q))) op = o at ho ⊢
+    rcases o with (_ | s) | ⟨child, p⟩
+    · exact fun h => by cases h
+    · obtain ⟨hc, hk⟩ := ho
+      dsimp only
+      rw [if_pos hc]
+      exact ih _ hk
+    · obtain ⟨x, hx, hres⟩ := ho
+      dsimp only
+      rw [hx]
+      dsimp only
+      cases hr : resumeCaller env.ctx.block.rules child p x with
+      | error out => exact Res.of_ne_off out
+      | ok s =>
+        dsimp only
+        obtain ⟨hc, hk⟩ := hres s hr
+        rw [if_pos hc]
+        exact ih _ hk
+  | retR _ _ _ => intro _ _ h; cases h
+  | revertR _ _ _ => intro _ _ h; cases h
 
 /-- **A transaction's root frame equals its call tree's result.** For a call tree of accepted keys
 whose root statement applies to the frame with tree `t` and environment `env`, if along the

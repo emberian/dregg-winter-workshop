@@ -139,6 +139,7 @@ def Expr.planS (dfd : List Nat) (rec : Bool) (e : Expr) (st : Plan × List Expr)
   | .word d => match d with
     | .rd _ _ 32 .nil => ({ st.1 with base := addP st.1.base e }, e :: st.2)
     | _ => d.planS dfd rec (st.1, e :: st.2)
+  | .keccakR _ _ _ => (st.1, e :: st.2)
 def Data.planS (dfd : List Nat) (rec : Bool) : Data → Plan × List Expr → Plan × List Expr
   | .nil, st => st
   | .cons x xs, st => xs.planS dfd rec (x.planS dfd rec st)
@@ -189,7 +190,7 @@ the table at that time); else a write decided to miss the word is passed over, o
 it gives it from its data alone (`winHit`), and any other is read through. -/
 def Mem.planWords (dfd : List Nat) (rec : Bool) (bo : Option Expr) (ds : List Nat) :
     Mem → Plan × List Expr → Plan × List Expr
-  | .zero, st => st
+  | .zero, st | .copy .., st => st
   | .entry b, st => (ds.foldl (fun pl d => { pl with mems := addMem pl.mems (.entry b, bo, d) }) st.1, st.2)
   | .write h c o d, st =>
     let here := if rec then ds.filter (fun D => undecided bo D c o d) else []

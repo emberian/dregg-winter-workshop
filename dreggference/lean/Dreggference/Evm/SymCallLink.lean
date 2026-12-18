@@ -272,6 +272,34 @@ def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env
   | .selfdestruct donee msize, e =>
     Res.of (HaltOp.step env.ctx (bareCall e [donee.eval env] (msize.eval env) 0 []) .selfdestruct)
   | .invalid, e => .halted (HaltView.of e)
+  | .growR n w b len sz rs k, e =>
+    let l := (len.eval env).toNat
+    let c := n + w * ceilDiv l 32 + b * l +
+      expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
+    if c ≤ e.machine.gasLeft then k.runWith sub env (setGas e (e.machine.gasLeft - c))
+    else .halted (HaltView.of e)
+  | .logR topics h x l k, e =>
+    if env.ctx.isStatic then .halted (HaltView.of e)
+    else k.runWith sub env (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
+  | .callR op args msize h i k, e =>
+    let vs := args.map (·.eval env)
+    let input := (List.range (callArg op vs 1)).map fun q => h.byte env (callArg op vs 0 + q)
+    let go : Frame.State → Res := fun s =>
+      if s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W then
+        k.runWith sub env (strip s)
+      else .off
+    match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) input) op with
+    | .done (.error (_, s)) => .halted (HaltView.of s)
+    | .done (.ok s) => go s
+    | .spawn child p =>
+      match sub child with
+      | none => .off
+      | some x =>
+        match resumeCaller env.ctx.block.rules child p x with
+        | .error out => Res.of out
+        | .ok s => go s
+  | .retR h x l, e => .finished (Mem.range env h x l) e
+  | .revertR h x l, e => .reverted (Mem.range env h x l) e
 
 /-- A substitution of settled results that are the children's own, but for a halt's reason. -/
 def SubSound (sub : Frame → Option (Except Fault Frame.Result)) : Prop :=
@@ -373,6 +401,47 @@ theorem Tree.runWith_offOr {sub : Frame → Option (Except Fault Frame.Result)} 
   | stop => intro e; exact Or.inr rfl
   | selfdestruct _ _ => intro e; exact Or.inr rfl
   | invalid => intro e; exact Or.inr rfl
+  | growR n w b len sz rs k ih =>
+    intro e; simp only [Tree.runWith, Tree.run]; split
+    · exact ih _
+    · exact Or.inr rfl
+  | logR ts hm x l k ih =>
+    intro e; simp only [Tree.runWith, Tree.run]; split
+    · exact Or.inr rfl
+    · exact ih _
+  | callR op args msize hm i k ih =>
+    intro e
+    simp only [Tree.runWith, Tree.run]
+    generalize MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env)
+      (callArg op (args.map (·.eval env)) 0) ((List.range (callArg op (args.map (·.eval env)) 1)).map
+        fun q => hm.byte env (callArg op (args.map (·.eval env)) 0 + q))) op = o
+    have hgo : ∀ s : Frame.State,
+        (if s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W then
+            k.runWith sub env (strip s) else .off).OffOr
+        (if s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W then
+            k.run env (strip s) else .off) := by
+      intro s; split
+      · exact ih _
+      · exact Or.inr rfl
+    rcases o with (_ | s) | ⟨child, p⟩
+    · exact Or.inr rfl
+    · exact hgo s
+    · dsimp only
+      cases hs : sub child with
+      | none => exact Or.inl rfl
+      | some x =>
+        dsimp only
+        have hx : resumeCaller env.ctx.block.rules child p x =
+            resumeCaller env.ctx.block.rules child p (settled child) := by
+          rw [← resumeCaller_sansReason env.ctx.block.rules child p x, ← hsub child x hs,
+            resumeCaller_sansReason]
+        rw [hx]
+        generalize resumeCaller env.ctx.block.rules child p (settled child) = y
+        rcases y with out | s
+        · exact Or.inr rfl
+        · exact hgo s
+  | retR _ _ _ => intro e; exact Or.inr rfl
+  | revertR _ _ _ => intro e; exact Or.inr rfl
 
 theorem Res.Agrees.of_offOr {real a r : Res} (hr : real.Agrees r) (ha : a.OffOr r) : real.Agrees a := by
   rcases ha with h | h

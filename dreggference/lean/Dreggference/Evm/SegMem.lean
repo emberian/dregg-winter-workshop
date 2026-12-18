@@ -177,11 +177,13 @@ theorem length_prefixes : ∀ h : Mem, (memPrefixes h).length = h.depth + 1
   | .write h _ _ _ => by simp [memPrefixes, Mem.depth, length_prefixes h]
   | .zero => rfl
   | .entry _ => rfl
+  | .copy _ _ _ _ _ => rfl
 
 theorem self_mem_prefixes : ∀ h : Mem, h ∈ memPrefixes h
   | .write _ _ _ _ => List.mem_append_right _ (List.mem_singleton_self _)
   | .zero => List.mem_singleton_self _
   | .entry _ => List.mem_singleton_self _
+  | .copy _ _ _ _ _ => List.mem_singleton_self _
 
 theorem depth_le_of_mem : ∀ {h g : Mem}, g ∈ memPrefixes h → g.depth ≤ h.depth
   | .write h c o d, g, hg => by
@@ -190,6 +192,7 @@ theorem depth_le_of_mem : ∀ {h g : Mem}, g ∈ memPrefixes h → g.depth ≤ h
     · rw [List.mem_singleton] at hg; subst hg; exact Nat.le_refl _
   | .zero, g, hg => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact Nat.le_refl _
   | .entry _, g, hg => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact Nat.le_refl _
+  | .copy _ _ _ _ _, g, hg => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact Nat.le_refl _
 
 theorem mem_prefixes_trans : ∀ {h g f : Mem}, g ∈ memPrefixes h → f ∈ memPrefixes g → f ∈ memPrefixes h
   | .write h c o d, g, f, hg, hf => by
@@ -198,6 +201,7 @@ theorem mem_prefixes_trans : ∀ {h g f : Mem}, g ∈ memPrefixes h → f ∈ me
     · rw [List.mem_singleton] at hg; subst hg; exact hf
   | .zero, g, f, hg, hf => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact hf
   | .entry _, g, f, hg, hf => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact hf
+  | .copy _ _ _ _ _, g, f, hg, hf => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact hf
 
 /-- A prefix's prefixes are the memory's first ones. -/
 theorem prefixes_get : ∀ {h g : Mem}, g ∈ memPrefixes h → ∀ k, k ≤ g.depth →
@@ -210,6 +214,7 @@ theorem prefixes_get : ∀ {h g : Mem}, g ∈ memPrefixes h → ∀ k, k ≤ g.d
     · rw [List.mem_singleton] at hg; subst hg; rfl
   | .zero, g, hg, _, _ => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; rfl
   | .entry _, g, hg, _, _ => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; rfl
+  | .copy _ _ _ _ _, g, hg, _, _ => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; rfl
 
 theorem prefixes_self : ∀ h : Mem, (memPrefixes h)[h.depth]? = some h
   | .write h c o d => by
@@ -217,6 +222,7 @@ theorem prefixes_self : ∀ h : Mem, (memPrefixes h)[h.depth]? = some h
     rw [List.getElem?_append_right (by rw [length_prefixes]), length_prefixes]; simp
   | .zero => rfl
   | .entry _ => rfl
+  | .copy _ _ _ _ _ => rfl
 
 theorem root_of_mem : ∀ {h g : Mem}, g ∈ memPrefixes h → (∀ h' c o d, g ≠ .write h' c o d) → g = memRoot h
   | .write h c o d, g, hg, hw => by
@@ -225,6 +231,7 @@ theorem root_of_mem : ∀ {h g : Mem}, g ∈ memPrefixes h → (∀ h' c o d, g 
     · rw [List.mem_singleton] at hg; exact absurd hg (hw h c o d)
   | .zero, g, hg, _ => by rw [memPrefixes, List.mem_singleton] at hg; exact hg
   | .entry _, g, hg, _ => by rw [memPrefixes, List.mem_singleton] at hg; exact hg
+  | .copy _ _ _ _ _, g, hg, _ => by rw [memPrefixes, List.mem_singleton] at hg; exact hg
 
 theorem mem_memWrites : ∀ {h h0 : Mem} {c : Expr} {o : Nat} {d : Data},
     Mem.write h0 c o d ∈ memPrefixes h → (h0, c, o, d) ∈ memWrites h
@@ -236,6 +243,7 @@ theorem mem_memWrites : ∀ {h h0 : Mem} {c : Expr} {o : Nat} {d : Data},
       exact List.mem_append_right _ (List.mem_singleton_self _)
   | .zero, _, _, _, _, hg => by rw [memPrefixes, List.mem_singleton] at hg; cases hg
   | .entry _, _, _, _, _, hg => by rw [memPrefixes, List.mem_singleton] at hg; cases hg
+  | .copy _ _ _ _ _, _, _, _, _, hg => by rw [memPrefixes, List.mem_singleton] at hg; cases hg
 
 theorem memBases_mono_prefix : ∀ {h g : Mem}, g ∈ memPrefixes h → memBases g ⊆ memBases h
   | .write h c o d, g, hg => by
@@ -244,6 +252,7 @@ theorem memBases_mono_prefix : ∀ {h g : Mem}, g ∈ memPrefixes h → memBases
     · rw [List.mem_singleton] at hg; subst hg; exact List.Subset.refl _
   | .zero, g, hg => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact List.Subset.refl _
   | .entry _, g, hg => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact List.Subset.refl _
+  | .copy _ _ _ _ _, g, hg => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact List.Subset.refl _
 
 theorem minStage_le {l : List (Expr × Nat)} {e : Expr} {k : Nat} (h : (e, k) ∈ l) : minStage l e ≤ k := by
   unfold minStage
@@ -388,6 +397,7 @@ def slotsOf (env : Env) (b : Nat) (p : SegPlan) (st : Stuck) (pubIo : List (BitV
       writeStep env b p st pubIo h c o d :: readsAt (env.comap (b + ·)) p pubIo (.write h c o d)
   | .zero => readsAt (env.comap (b + ·)) p pubIo .zero
   | .entry e => readsAt (env.comap (b + ·)) p pubIo (.entry e)
+  | .copy h c s o l => readsAt (env.comap (b + ·)) p pubIo (.copy h c s o l)
 
 /-- **An instance's accesses as the table's steps**: an empty step at its entry memory, then its
 reads and writes in program order (`slotsOf` its cut memory), or, where it ends the frame, its
@@ -442,6 +452,7 @@ theorem readsAt_sub (env : Env) (b : Nat) (p : SegPlan) (st : Stuck) (pubIo : Li
       exact List.mem_append_right _ (List.mem_cons_of_mem _ hs)
   | .zero, g, hg, s, hs => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact hs
   | .entry _, g, hg, s, hs => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact hs
+  | .copy _ _ _ _ _, g, hg, s, hs => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact hs
 
 /-- The records an instance's reads up to `h` make right: those of memories at most as deep as `h`. -/
 theorem slots_reads {env : Env} {b : Nat} {p : SegPlan} {st : Stuck} {pubIo : List (BitVec 64)}
@@ -582,6 +593,14 @@ theorem slots_obl {feats : List Feature} {code : ByteArray} {start : Nat} {pubIo
       rw [FrameMem.lastC_append]
       exact hrd.2 A hA
   | .zero, hh, pre, M, hM => by
+    have := root_of_mem hh (fun _ _ _ _ h => by cases h)
+    obtain ⟨-, -, -, -, -, hcut⟩ := segPlan_spec hp
+    rw [hc] at hcut
+    have hroot := hcut.2.2.2.2.2.1
+    unfold cutOk at hroot
+    rw [Bool.and_eq_true, decide_eq_true_eq] at hroot
+    rw [hroot.1] at this; cases this
+  | .copy _ _ _ _ _, hh, pre, M, hM => by
     have := root_of_mem hh (fun _ _ _ _ h => by cases h)
     obtain ⟨-, -, -, -, -, hcut⟩ := segPlan_spec hp
     rw [hc] at hcut

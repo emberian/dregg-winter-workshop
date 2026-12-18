@@ -205,6 +205,7 @@ theorem Expr.eval_simp (env : Env) : (e : Expr) → e.simp.eval env = e.eval env
     show Bytes.toU256 (d.simp.bytes env) = Bytes.toU256 (d.bytes env)
     rw [Data.bytes_simp env d]
   | .rdsize _ => rfl
+  | .keccakR _ _ _ => rfl
 theorem Data.bytes_simp (env : Env) : (ws : Data) → ws.simp.bytes env = ws.bytes env
   | .nil => rfl
   | .cons w ws => by
@@ -268,6 +269,11 @@ def Tree.simp : Tree → Tree
   | .stop => .stop
   | .selfdestruct x msize => .selfdestruct x.simp msize
   | .invalid => .invalid
+  | .growR n w b len sz rs k => .growR n w b len sz rs k.simp
+  | .logR ts h x l k => .logR (ts.map Expr.simp) h x l k.simp
+  | .callR op args msize h i k => .callR op (args.map Expr.simp) msize h i k.simp
+  | .retR h x l => .retR h x l
+  | .revertR h x l => .revertR h x l
 
 theorem setGas_setGas (e : Frame.State) (a b : Nat) : setGas (setGas e a) b = setGas e b := rfl
 
@@ -396,6 +402,31 @@ theorem run_charged (env : Env) : ∀ (n : Nat) (t : Tree) (e : Frame.State),
     cases n with
     | zero => show Tree.invalid.run env e = _; rw [run_charge, if_pos (Nat.zero_le _)]; rfl
     | succ n => rfl
+  | growR a w b len sz rs k _ =>
+    intro e
+    cases n with
+    | zero => show (Tree.growR a w b len sz rs k).run env e = _; rw [run_charge, if_pos (Nat.zero_le _)]; rfl
+    | succ n => rfl
+  | logR ts h x l k _ =>
+    intro e
+    cases n with
+    | zero => show (Tree.logR ts h x l k).run env e = _; rw [run_charge, if_pos (Nat.zero_le _)]; rfl
+    | succ n => rfl
+  | callR op args msize h i k _ =>
+    intro e
+    cases n with
+    | zero => show (Tree.callR op args msize h i k).run env e = _; rw [run_charge, if_pos (Nat.zero_le _)]; rfl
+    | succ n => rfl
+  | retR h x l =>
+    intro e
+    cases n with
+    | zero => show (Tree.retR h x l).run env e = _; rw [run_charge, if_pos (Nat.zero_le _)]; rfl
+    | succ n => rfl
+  | revertR h x l =>
+    intro e
+    cases n with
+    | zero => show (Tree.revertR h x l).run env e = _; rw [run_charge, if_pos (Nat.zero_le _)]; rfl
+    | succ n => rfl
 
 theorem Tree.run_simp (env : Env) : ∀ (t : Tree) (e : Frame.State), t.simp.run env e = t.run env e := by
   intro t
@@ -506,5 +537,32 @@ theorem Tree.run_simp (env : Env) : ∀ (t : Tree) (e : Frame.State), t.simp.run
   | stop => intro e; rfl
   | selfdestruct x msize => intro e; simp only [Tree.simp, Tree.run, Expr.eval_simp]
   | invalid => intro e; rfl
+  | growR n w b len sz rs k ih =>
+    intro e
+    simp only [Tree.simp, Tree.run]
+    split
+    · rw [ih]
+    · rfl
+  | logR ts h x l k ih =>
+    intro e
+    have ht : (ts.map Expr.simp).map (·.eval env) = ts.map (·.eval env) := by
+      rw [List.map_map]
+      apply List.map_congr_left
+      intro x _
+      exact Expr.eval_simp env x
+    simp only [Tree.simp, Tree.run, ht]
+    split
+    · rfl
+    · rw [ih]
+  | callR op args msize h i k ih =>
+    intro e
+    have ha : (args.map Expr.simp).map (·.eval env) = args.map (·.eval env) := by
+      rw [List.map_map]
+      apply List.map_congr_left
+      intro x _
+      exact Expr.eval_simp env x
+    simp only [Tree.simp, Tree.run, ha, ih]
+  | retR h x l => intro e; rfl
+  | revertR h x l => intro e; rfl
 
 end Dreggference.Evm.Sym

@@ -48,6 +48,7 @@ partial def brief (d : Nat) (e : Expr) : String :=
   | .keccak x => s!"keccak({briefD (d-1) x})"
   | .load _ k => s!"load({brief (d-1) k})"
   | .word x => s!"word({briefD (d-1) x})"
+  | .keccakR _ x l => s!"keccakR({brief (d-1) x}, {brief (d-1) l})"
 where briefD (d : Nat) : Data → String
   | .nil => "."
   | .cons w ws => s!"{brief d w} :: {briefD d ws}"
@@ -91,13 +92,16 @@ theorem key_path_sat {P : PathSpec} {kc : Dsig.Compiler.SlabCall.Circuit} {f : N
 /-- The node a branch-free path ends at. -/
 def lastNode : Tree → String
   | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .guard _ _ k
-  | .call _ _ _ _ _ _ k | .extcopy _ _ _ k => lastNode k
+  | .call _ _ _ _ _ _ k | .extcopy _ _ _ k | .growR _ _ _ _ _ _ k | .logR _ _ _ _ k
+  | .callR _ _ _ _ _ k => lastNode k
   | .branch .. => "a branch"
   | .ret .. => "RETURN"
   | .revert .. => "REVERT"
   | .stop => "STOP"
   | .selfdestruct .. => "SELFDESTRUCT"
   | .invalid => "an exceptional halt"
+  | .retR .. => "RETURN of a range"
+  | .revertR .. => "REVERT of a range"
 
 def bytesOf (ws : List (BitVec 64)) : ByteArray := ws.foldl (fun b (x : BitVec 64) =>
   (List.range 8).foldl (fun b i => b.push (UInt8.ofNat (x.toNat / 256 ^ i))) b) ByteArray.empty

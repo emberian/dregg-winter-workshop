@@ -257,11 +257,12 @@ theorem Expr.constOf?_eval (env : Env) : ∀ (d : Nat) (e : Expr) (n : Nat),
     · cases h
   | 0, .op2 _ _ _, _, h => by simp [Expr.constOf?] at h
   | 0, .arg _ _, _, h | 0, .env _, _, h | 0, .obs _, _, h | 0, .op1 _ _, _, h | 0, .op3 _ _ _ _, _, h
-  | 0, .keccak _, _, h | 0, .load _ _, _, h | 0, .word _, _, h | 0, .rdsize _, _, h => by
+  | 0, .keccak _, _, h | 0, .load _ _, _, h | 0, .word _, _, h | 0, .rdsize _, _, h
+  | 0, .keccakR _ _ _, _, h => by
     simp [Expr.constOf?] at h
   | _ + 1, .arg _ _, _, h | _ + 1, .env _, _, h | _ + 1, .obs _, _, h | _ + 1, .op1 _ _, _, h
   | _ + 1, .op3 _ _ _ _, _, h | _ + 1, .keccak _, _, h | _ + 1, .load _ _, _, h | _ + 1, .word _, _, h
-  | _ + 1, .rdsize _, _, h => by simp [Expr.constOf?] at h
+  | _ + 1, .rdsize _, _, h | _ + 1, .keccakR _ _ _, _, h => by simp [Expr.constOf?] at h
 
 /-- `k` with `n = 2^k`, `k < 256`. -/
 def pow2K? (n : Nat) : Option Nat := if 2 ^ n.log2 = n ∧ n.log2 < 256 then some n.log2 else none

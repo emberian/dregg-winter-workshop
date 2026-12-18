@@ -714,6 +714,11 @@ theorem run_ends (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat},
   | branch _ _ _ _ _ => intro o d n hl; cases hl
   | guard _ _ _ _ => intro o d n hl; cases hl
   | invalid => intro o d n hl; cases hl
+  | growR _ _ _ _ _ _ _ _ => intro o d n hl; cases hl
+  | logR _ _ _ _ _ _ => intro o d n hl; cases hl
+  | callR _ _ _ _ _ _ _ => intro o d n hl; cases hl
+  | retR _ _ _ => intro o d n hl; cases hl
+  | revertR _ _ _ => intro o d n hl; cases hl
 
 /-- **The circuit of a path through state reads and calls, against Jaune's run.** For a tree
 `trace` lifted from a frame's first instruction, the path of it along `ds` and the circuit of

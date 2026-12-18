@@ -151,9 +151,7 @@ theorem callStep_extend {ev : Option Steps} {σ σ' : SymState} {op : MessageOp}
   · rename_i args rest ht
     rw [takeN_append_eq ext ht]
     have := takeN_length ht
-    split at h <;> (try cases h)
-    simp_all
-    omega
+    split at h <;> (try cases h) <;> (try split) <;> simp_all <;> omega
 
 /-- **A creation** below which the stack has the words `ext`. -/
 theorem createStep_extend {σ σ' : SymState} {op : MessageOp} {m : Nat}
@@ -169,40 +167,33 @@ theorem createStep_extend {σ σ' : SymState} {op : MessageOp} {m : Nat}
   · rename_i args rest ht
     rw [takeN_append_eq ext ht]
     have := takeN_length ht
-    split at h <;> (try cases h)
-    simp_all
-    omega
-
-theorem lens_ne_fuel (stack : List Expr) (n : Nat) (ps : List Nat) : Stuck.Why.lens stack n ps ≠ .fuel := by
-  unfold Stuck.Why.lens
-  split
-  · simp
-  · split <;> simp
+    dsimp only
+    split at h <;> (try cases h) <;> (try split) <;> simp_all <;> omega
 
 theorem plainStep_why {cfg : Cfg} {ev : Option Steps} {σ : SymState} {op : PlainOp} {e : Stuck}
     (h : plainStep cfg ev σ op = .error e) : e.why ≠ .fuel := by
   unfold plainStep at h
   dsimp only at h
   split at h <;> (repeat' split at h) <;> (try cases h) <;>
-    simp [SymState.stuck, lens_ne_fuel]
+    simp [SymState.stuck]
 
 theorem haltStep_why {σ : SymState} {l : HaltOp} {e : Stuck} (h : haltStep σ l = .error e) :
     e.why ≠ .fuel := by
   unfold haltStep at h
   dsimp only at h
-  split at h <;> (repeat' split at h) <;> (try cases h) <;> simp [SymState.stuck, lens_ne_fuel]
+  split at h <;> (repeat' split at h) <;> (try cases h) <;> simp [SymState.stuck]
 
 theorem callStep_why {ev : Option Steps} {σ : SymState} {op : MessageOp} {m : Nat} {e : Stuck}
     (h : callStep ev σ op m = .error e) : e.why ≠ .fuel := by
   unfold callStep at h
   dsimp only at h
-  split at h <;> (repeat' split at h) <;> (try cases h) <;> simp [SymState.stuck, lens_ne_fuel]
+  split at h <;> (repeat' split at h) <;> (try cases h) <;> simp [SymState.stuck]
 
 theorem createStep_why {σ : SymState} {op : MessageOp} {m : Nat} {e : Stuck}
     (h : createStep σ op m = .error e) : e.why ≠ .fuel := by
   unfold createStep at h
   dsimp only at h
-  split at h <;> (repeat' split at h) <;> (try cases h) <;> simp [SymState.stuck, lens_ne_fuel]
+  split at h <;> (repeat' split at h) <;> (try cases h) <;> simp [SymState.stuck]
 
 /-! ## The lift -/
 

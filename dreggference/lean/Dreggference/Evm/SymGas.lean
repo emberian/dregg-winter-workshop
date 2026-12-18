@@ -298,6 +298,14 @@ def Tree.meter (rules : ForkRules) (orig : U256 → U256) (env : Env) : Tree →
   | .call _ _ _ _ _ _ _, _ => none
   | .selfdestruct _ _, _ => none
   | .invalid, _ => none
+  | .growR n w b len sz rs k, g =>
+    let c := n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
+      expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
+    if c ≤ g.gas then k.meter rules orig env { g with gas := g.gas - c } else none
+  | .logR _ _ _ _ k, g => k.meter rules orig env g
+  | .retR _ _ _, g => some g
+  | .revertR _ _ _, g => some g
+  | .callR _ _ _ _ _ _, _ => none
 
 /-- **A branch-free tree halts exactly when its meter runs out.** In a frame that is not static,
 under priced rules: if the meter returns `none` the run halts exceptionally; if it returns a
@@ -395,6 +403,11 @@ theorem run_linear_gas (env : Env) (hp : Priced env.ctx.block.rules) (hst : env.
       exact ⟨e, rfl, h, rfl⟩
   | selfdestruct _ _ => intro o d n hl; cases hl
   | invalid => intro o d n hl; cases hl
+  | growR _ _ _ _ _ _ _ _ => intro o d n hl; cases hl
+  | logR _ _ _ _ _ _ => intro o d n hl; cases hl
+  | callR _ _ _ _ _ _ _ => intro o d n hl; cases hl
+  | retR _ _ _ => intro o d n hl; cases hl
+  | revertR _ _ _ => intro o d n hl; cases hl
 
 #assert_std_axioms run_linear_gas
 
@@ -472,6 +485,8 @@ theorem meter_spine (rules : ForkRules) (orig : U256 → U256) (env : Env) :
   | .extcopy _ _ _ _, h, _ => by cases h
   | .call _ _ _ _ _ _ _, h, _ => by cases h
   | .invalid, h, _ => by cases h
+  | .growR _ _ _ _ _ _ _, h, _ | .logR _ _ _ _ _, h, _ | .callR _ _ _ _ _ _, h, _ => by cases h
+  | .retR _ _ _, h, _ | .revertR _ _ _, h, _ => by cases h
 
 theorem ms_charge (rules : ForkRules) (orig : U256 → U256) (env : Env) (n : Nat) (r : List Step) (g : Gauge)
     (h : n ≤ g.gas) :
