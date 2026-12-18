@@ -2088,9 +2088,10 @@ pub enum WordOpsError {
     ProofShape,
     /// Randomness degeneracy in blinding span checks.
     Blinding,
-    /// Outer zerocheck final identity failed.
+    /// Outer zerocheck final identity failed (`SimdWordAndCo`, `RaggedSimdWordAndCo`; `WordAndCo`'s
+    /// compiled receiver refuses with [`WordOpsError::Refused`]).
     OuterFinal,
-    /// Inner transpose sumcheck final identity failed.
+    /// Inner transpose sumcheck final identity failed (`SimdWordAndCo`, `RaggedSimdWordAndCo`).
     InnerFinal,
     /// Malformed or out-of-bounds `WPRG` binary encoding.
     Codec,
@@ -5732,7 +5733,7 @@ mod tests {
         let bad_opening = sp2.open(&mut tp2).unwrap();
         let mut tv2 = BinTranscript::new(b"test-word-and-plain-bad");
         let mut sv2 = SlabVerifier::new(layout, &bad_opening.commitment, BinTarget::Everyday80, b"st", &mut tv2).unwrap();
-        assert_eq!(sv2.run(&co, &bad_proof, &mut tv2), Err(SlabError::Coprocessor(WordOpsError::OuterFinal)));
+        assert_eq!(sv2.run(&co, &bad_proof, &mut tv2), Err(SlabError::Coprocessor(WordOpsError::Refused)));
     }
 
     #[test]
