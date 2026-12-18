@@ -18,16 +18,14 @@ What is lowered (the costs are in `LowerWord`, `LowerBytes`, `LowerAlu64`, `Lowe
 * constants; held atoms (`byte j`, `var i`, or any held expression);
 * input reads `rd w o` of every width, when the bytes `o, …, o + w - 1` are held (wiring only);
 * byte selects `bsel i v` (`i < 8`), concatenations `cat` of every width;
-* `endian` `le16`, `le32`, `le64`;
+* every `endian` conversion (`be16`, `be32`, `be64` as byte swaps that cost nothing);
 * 64-bit `add`, `sub`, `mul`, `div`, `mod`, `or`, `and`, `xor`, `neg`, `mov`, `uhmul`, `hor64`,
-  and `lsh`, `rsh` by a constant (a `mul` by a constant on either side as shifts and additions,
-  `LowerMul`);
-* 32-bit `add`, `sub`, `mul`, `div`, `mod`, `or`, `and`, `xor`, `neg`, `mov`, and `lsh`, `rsh` by a
-  constant.
+  (a `mul` by a constant on either side as shifts and additions, `LowerMul`), and `lsh`, `rsh`,
+  `arsh` by a constant or by a register (`LowerShift`);
+* 32-bit `add`, `sub`, `mul`, `div`, `mod`, `or`, `and`, `xor`, `neg`, `mov`, and `lsh`, `rsh`,
+  `arsh` by a constant or by a register.
 
-Not lowered yet: `endian` `be16`, `be32`, `be64`; `lsh`, `rsh` by a register (both widths);
-`arsh` (both widths); `sdiv`, `smod` (both widths); `shmul`; a `byte j` or `var i` that is not
-held.
+Not lowered yet: `sdiv`, `smod` (both widths); `shmul`; a `byte j` or `var i` that is not held.
 
 The executor's expressions are trees whose subtrees repeat when a register is read twice.
 `shareE` lowers each distinct subexpression once and holds its form for later uses
@@ -50,8 +48,8 @@ def aluW (ver : Version) (w32 imm : Bool) (op : AluOp) (x y : SlabLin) (ak bk : 
     SlabM SlabLin :=
   if w32 then alu32W ver imm op x y ak bk else alu64W ver imm op x y ak bk
 
-def aluLowered (w32 : Bool) (op : AluOp) (bk : Option UInt64) : Bool :=
-  if w32 then alu32Lowered op bk else alu64Lowered op bk
+def aluLowered (w32 : Bool) (op : AluOp) : Bool :=
+  if w32 then alu32Lowered op else alu64Lowered op
 
 theorem aluW_noPub (ver : Version) (w32 imm : Bool) (op : AluOp) (x y : SlabLin)
     (ak bk : Option UInt64) : NoPub (aluW ver w32 imm op x y ak bk) := by
@@ -62,7 +60,7 @@ theorem aluW_noPub (ver : Version) (w32 imm : Bool) (op : AluOp) (x y : SlabLin)
 theorem aluW_sound (w : Nat → BitVec 64) (ver : Version) (w32 imm : Bool) (op : AluOp)
     (x y : SlabLin) (a b : UInt64) (ak bk : Option UInt64) (hx : x.eval w = a.toBitVec)
     (hy : y.eval w = b.toBitVec) (hak : ∀ c, ak = some c → a = c)
-    (hbk : ∀ c, bk = some c → b = c) (hs : aluLowered w32 op bk = true) :
+    (hbk : ∀ c, bk = some c → b = c) (hs : aluLowered w32 op = true) :
     SlabSound w (aluW ver w32 imm op x y ak bk)
       (fun r => r.eval w = ((evalAlu ver w32 imm op a b).getD 0).toBitVec) := by
   unfold aluW evalAlu
@@ -126,8 +124,8 @@ def Supported (keys : List E) : E → Bool
         (!decide (6 < wd.bytes.toNat) || Supported keys b6) &&
         (!decide (7 < wd.bytes.toNat) || Supported keys b7))
   | e@(.alu w32 _ op a b) => decide (e ∈ keys) ||
-      (aluLowered w32 op (constOf b) && Supported keys a && Supported keys b)
-  | e@(.endian k a) => decide (e ∈ keys) || (endianLowered k && Supported keys a)
+      (aluLowered w32 op && Supported keys a && Supported keys b)
+  | e@(.endian _ a) => decide (e ∈ keys) || Supported keys a
   | e => decide (e ∈ keys)
 
 /-! ## Soundness -/
@@ -270,10 +268,9 @@ theorem compileE_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver 
   | .endian k a, hs =>
     refine compileE_cases w ver ρ ins hins _ fun hf => ?_
     have hb := supported_node hf _ (by simpa only [Supported] using hs)
-    simp only [Bool.and_eq_true] at hb
     rw [compileE, hf]
-    apply (compileE_sound w ver ρ hver ins hins a hb.2).step; intro x hx
-    exact endianW_sound w k hb.1 x _ hx
+    apply (compileE_sound w ver ρ hver ins hins a hb).step; intro x hx
+    exact endianW_sound w k x _ hx
   | .var i, hs =>
     refine compileE_cases w ver ρ ins hins _ fun hf => ?_
     simp [Supported, Inputs.not_mem_of_find hf] at hs
@@ -340,8 +337,8 @@ theorem Supported_mono {keys keys' : List E} (hk : ∀ k ∈ keys, k ∈ keys') 
     simp only [Supported, Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true] at h ⊢
     exact h.imp (hk _) fun h => ⟨⟨h.1.1, Supported_mono hk a h.1.2⟩, Supported_mono hk b h.2⟩
   | .endian kd a, h => by
-    simp only [Supported, Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true] at h ⊢
-    exact h.imp (hk _) fun h => ⟨h.1, Supported_mono hk a h.2⟩
+    simp only [Supported, Bool.or_eq_true, decide_eq_true_eq] at h ⊢
+    exact h.imp (hk _) (Supported_mono hk a)
 
 /-- `ins'` holds what `ins` holds, and its forms hold their values. -/
 def Grows (w : Nat → BitVec 64) (ρ : Env) (ins ins' : Inputs) : Prop :=
@@ -486,9 +483,8 @@ theorem shareKids_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver
     exact SlabSound.pure w _ (hr.2.trans hr'.2)
   | .endian kd a, hs =>
     have hb := hnd _ (by simpa only [Supported] using hs)
-    simp only [Bool.and_eq_true] at hb
     rw [shareKids]
-    apply (shareE_sound w ver ρ hver ins hins a hb.2).step; intro r hr
+    apply (shareE_sound w ver ρ hver ins hins a hb).step; intro r hr
     exact SlabSound.pure w _ hr.2
   | .cat wd b0 b1 b2 b3 b4 b5 b6 b7, hs =>
     have hb := hnd _ (by simpa only [Supported] using hs)

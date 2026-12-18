@@ -944,6 +944,43 @@ theorem zextIf_comp (c : Bool) (y : SlabLin) :
   · exact zextL_comp y
   · exact SlabComp.pure' _ fun _ _ h => h
 
+/-! ## Shifts by a value -/
+
+theorem stageW_comp (op : SlabShiftOp) (m x : SlabLin) :
+    SlabComp (stageW op m x) (fun n _ => LinLt n m ∧ LinLt n x) (fun n _ r => LinLt n r) := by
+  unfold stageW
+  refine SlabComp.bind' (((shiftW_comp op x).frame
+    (Stable.and (stable_linLt m) (stable_linLt x))).pre fun _ _ h => ⟨h.2, h⟩) fun u => ?_
+  refine SlabComp.bind' (((andL_comp m (x.xor u)).frame (stable_linLt x)).pre
+    fun _ _ h => ⟨⟨h.2.1, h.2.2.xor h.1⟩, h.2.2⟩) fun _ => ?_
+  exact SlabComp.pure' _ fun _ _ h => h.2.xor h.1
+
+theorem stagesW_comp (sh : Nat → SlabShiftOp) (y : SlabLin) : ∀ (k : Nat) (x : SlabLin),
+    SlabComp (stagesW sh y k x) (fun n _ => LinLt n y ∧ LinLt n x) (fun n _ r => LinLt n r)
+  | 0, _ => SlabComp.pure' _ fun _ _ h => h.2
+  | k + 1, x => by
+    unfold stagesW
+    refine SlabComp.bind' (((stagesW_comp sh y k x).frame (stable_linLt y)).pre
+      fun _ _ h => ⟨h, h.1⟩) fun x' => ?_
+    refine SlabComp.bind' (((shiftW_comp (bcastOp k) y).frame
+      (Stable.and (stable_linLt y) (stable_linLt x'))).pre fun _ _ h => ⟨h.2, h.2, h.1⟩) fun m => ?_
+    exact (stageW_comp _ m x').pre fun _ _ h => ⟨h.1, h.2.2⟩
+
+theorem amountW_comp (y : SlabLin) :
+    SlabComp (amountW y) (fun n _ => LinLt n y) (fun n _ r => LinLt n r) := by
+  unfold amountW
+  split
+  · exact SlabComp.pure' _ fun _ _ h => h
+  · exact bareW_comp y
+
+theorem shiftAmtW_comp (sh : Nat → SlabShiftOp) (k : Nat) (bk : Option UInt64) (x y : SlabLin) :
+    SlabComp (shiftAmtW sh k bk x y) (fun n _ => LinLt n x ∧ LinLt n y) (fun n _ r => LinLt n r) := by
+  cases bk with
+  | some c => exact (shiftW_comp _ x).pre fun _ _ h => h.1
+  | none =>
+    exact SlabComp.bind' (((amountW_comp y).frame (stable_linLt x)).pre fun _ _ h => ⟨h.2, h.1⟩)
+      fun a => stagesW_comp sh a k x
+
 /-! ## ALU operations
 
 Every operation is completed for all operand values: an operation the lowering does not lower
@@ -974,15 +1011,15 @@ theorem alu64W_comp (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
       SlabComp.pure' _ fun _ _ h => h.1
   · exact orL_comp x y
   · exact andL_comp x y
-  · exact (shiftW_comp _ x).pre fun _ _ h => h.1
-  · exact (shiftW_comp _ x).pre fun _ _ h => h.1
+  · exact shiftAmtW_comp _ _ _ x y
+  · exact shiftAmtW_comp _ _ _ x y
   · exact (sub64_comp SlabLin.zero x).pre fun n _ h => ⟨LinLt.zero n, h.1⟩
   · refine ((SlabComp.then2 (zextIf_comp _ y) fun d => ?_).pre fun _ _ h => ⟨h.2, h.1⟩)
     exact SlabComp.bind' ((divMod1_comp x d).pre fun _ _ h => ⟨h.2, h.1⟩) fun _ =>
       SlabComp.pure' _ fun _ _ h => h.2
   · exact SlabComp.pure' _ fun _ _ h => h.1.xor h.2
   · exact SlabComp.pure' _ fun _ _ h => h.2
-  · exact SlabComp.pure' _ fun n _ _ => LinLt.zero n
+  · exact shiftAmtW_comp _ _ _ x y
   · exact SlabComp.pure' _ fun n _ _ => LinLt.zero n
   · exact SlabComp.pure' _ fun n _ _ => LinLt.zero n
   · refine ((SlabComp.then2 (zextIf_comp _ y) fun d => ?_).pre fun _ _ h => ⟨h.2, h.1⟩)
@@ -1014,8 +1051,8 @@ theorem alu32W_comp (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
   · split
     · exact (andL_comp x _).pre fun n _ h => ⟨h.1, LinLt.const n _⟩
     · exact SlabComp.bind' (andL_comp x y) fun t => zextL_comp t
-  · exact ((SlabComp.bind' (shiftW_comp _ x) fun u => zextL_comp u).pre fun _ _ h => h.1)
-  · exact ((SlabComp.bind' (zextL_comp x) fun v => shiftW_comp _ v).pre fun _ _ h => h.1)
+  · exact SlabComp.bind' (shiftAmtW_comp _ _ _ x y) fun u => zextL_comp u
+  · exact SlabComp.then2 (zextL_comp x) fun v => shiftAmtW_comp _ _ _ v y
   · exact ((SlabComp.bind' (sub64_comp SlabLin.zero x) fun t => zextL_comp t).pre
       fun n _ h => ⟨LinLt.zero n, h.1⟩)
   · refine ((SlabComp.then2 (zextL_comp x) fun x' => ?_).pre fun _ _ h => h)
@@ -1027,6 +1064,8 @@ theorem alu32W_comp (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
   · split
     · exact (sextL_comp y).pre fun _ _ h => h.2
     · exact (zextL_comp y).pre fun _ _ h => h.2
+  · exact SlabComp.then2 (sextL_comp x) fun t =>
+      SlabComp.bind' (shiftAmtW_comp _ _ _ t y) fun u => zextL_comp u
   all_goals exact SlabComp.pure' _ fun n _ _ => LinLt.zero n
 
 /-! ## Bytes -/
@@ -1060,13 +1099,26 @@ theorem bselW_comp (i : Nat) (x : SlabLin) :
   exact SlabComp.bind' (shiftW_comp _ x) fun u => (andL_comp u _).pre fun n _ h =>
     ⟨h, LinLt.const n _⟩
 
+theorem LinLt.xorShifts {n : Nat} {b : SlabLin} (h : LinLt n b) :
+    ∀ (ops : List SlabShiftOp) (acc : SlabLin), LinLt n acc →
+      LinLt n (ops.foldl (fun acc op => acc.xor (SolanaLift.Path.shiftBy op b)) acc)
+  | [], _, ha => ha
+  | op :: ops, _, ha => LinLt.xorShifts h ops _ (ha.xor (h.shiftBy op))
+
+theorem swapW_comp (k : Nat) (x : SlabLin) :
+    SlabComp (swapW k x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) :=
+  SlabComp.bind' (bareW_comp x) fun _ =>
+    SlabComp.pure' _ fun n _ h => LinLt.xorShifts h _ _ (LinLt.zero n)
+
 theorem endianW_comp (k : EndianKind) (x : SlabLin) :
     SlabComp (endianW k x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
-  unfold endianW
-  split
+  cases k
   · exact (andL_comp x _).pre fun n _ h => ⟨h, LinLt.const n _⟩
   · exact (andL_comp x _).pre fun n _ h => ⟨h, LinLt.const n _⟩
   · exact SlabComp.pure' _ fun _ _ h => h
+  · exact swapW_comp _ x
+  · exact swapW_comp _ x
+  · exact swapW_comp _ x
 
 theorem whenW_comp (c : Prop) [Decidable c] {m : SlabM SlabLin}
     {Pre : Nat → (Nat → BitVec 64) → Prop}

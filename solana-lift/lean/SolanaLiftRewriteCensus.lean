@@ -89,16 +89,12 @@ def opnd (cst : Option UInt64) (i : Nat) : SlabLin :=
   | none => SlabLin.word i
 
 /-- The lowering's cost of one ALU operation on word or constant operands. Operations the
-lowering refuses (shifts by a register, `arsh`, signed division, `shmul`) get the price of the
-nearest lowered form: a shift by a register as six masked shift stages (`6` AND rows and words),
-`arsh` by a constant as free wiring, signed division as unsigned, `shmul` as `uhmul`. -/
+lowering refuses (signed division, `shmul`) get the price of the nearest lowered form: signed
+division as unsigned, `shmul` as `uhmul`. -/
 def aluCost (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : Option UInt64) : Cost :=
   let x := opnd a 0
   let y := opnd b 1
   match op with
-  | .lsh | .rsh | .arsh =>
-    if b.isSome then (if op == .arsh then {} else slabCost (aluW ver w32 imm op x y a b))
-    else { rows := 6, words := 6 }
   | .sdiv => slabCost (aluW ver w32 imm .div x y a b)
   | .smod => slabCost (aluW ver w32 imm .mod x y a b)
   | .shmul => slabCost (aluW ver w32 imm .uhmul x y a b)
@@ -1135,7 +1131,7 @@ def runOne (g0 : G) (tx0 : TxS) (d : RunDump.Run) : Except String (G × TxS) := 
             match rs.vn.get? key with
             | some id => rs := { rs with regs := rs.regs.set! dr.toNat (.s id) }
             | none =>
-              let c := if endianLowered k then slabCost (endianW k (SlabLin.word 0)) else {}
+              let c := slabCost (endianW k (SlabLin.word 0))
               rs := { rs with cur := some rs.bits.size }
               (g, rs) := charge g rs 11 c
               rs := { rs with cur := none }

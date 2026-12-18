@@ -202,10 +202,9 @@ def r0IsData (key : UInt32) : Bool :=
 /-- The first construct of an expression the lowering does not accept (`Supported`), by name. -/
 partial def whyE : E → Option String
   | .alu w32 _ op a b =>
-    if !aluLowered w32 op (constOf b) then
-      some s!"{reprStr op}{if w32 then "32" else "64"} by {if (constOf b).isSome then "constant" else "a value"}"
+    if !aluLowered w32 op then some s!"{reprStr op}{if w32 then "32" else "64"}"
     else (whyE a).orElse fun _ => whyE b
-  | .endian k a => if !endianLowered k then some s!"endian {reprStr k}" else whyE a
+  | .endian _ a => whyE a
   | .bsel i v => if i < 8 then whyE v else some "byte select past 8"
   | .cat _ b0 b1 b2 b3 b4 b5 b6 b7 =>
     [b0, b1, b2, b3, b4, b5, b6, b7].foldl (fun r x => r.orElse fun _ => whyE x) none
