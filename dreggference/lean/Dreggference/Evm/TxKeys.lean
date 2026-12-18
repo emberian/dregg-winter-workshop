@@ -38,6 +38,9 @@ def dirsOf (env : Env) : Tree → List Bool
 /-- A 256-bit word as four little-endian 64-bit limbs. -/
 def limbs64 (n : Nat) : List (BitVec 64) := (List.range 4).map fun i => BitVec.ofNat 64 (n / 2 ^ (64 * i))
 
+/-- An entry memory record's address in `env`: its base's value, or zero, plus its displacement. -/
+def memAddr (env : Env) (bo : Option Expr) (d : Nat) : Nat := (bo.elim 0 fun e => (e.eval env).toNat) + d
+
 /-- The public words of the path circuit of `P` for the run in `env`: the atoms, the record keys,
 the words there at entry, the outputs, the record writes, the call data record bases and the call
 data words there, each read in `env`. -/
@@ -45,7 +48,9 @@ def pubWords (P : PathSpec) (env : Env) : List Nat :=
   let ev := fun e : Expr => (e.eval env).toNat
   let keys := P.plan.loads.map ev
   P.plan.base.map ev ++ keys ++ keys.map (fun k => (env.store (Nat.toU256 k)).toNat) ++ P.outs.map ev ++
-    P.fins.map ev ++ P.plan.cds.map (fun (b, _) => ev b) ++ P.plan.cds.map (fun (b, o) => ev (.arg b o))
+    P.fins.map ev ++ P.plan.cds.map (fun (b, _) => ev b) ++ P.plan.cds.map (fun (b, o) => ev (.arg b o)) ++
+    P.plan.mems.map (fun (_, bo, d) => memAddr env bo d) ++
+    P.plan.mems.map (fun (b, bo, d) => (memWord env (.entry b) (memAddr env bo d)).toNat)
 
 /-- The environment `keyStmt` reads a frame's path tree in, for a running frame `cr`: `Env.withDefs`
 of the frame's context, entry storage, observations and return data, each definition's value
@@ -71,6 +76,10 @@ def keyHypB (P : PathSpec) (pubV : List (BitVec 64)) (env : Env) : Bool :=
     match P.plan.cds[j]? with
     | some (_, o) => (Bytes.toU256 (env.ctx.calldata.sliceD (pubNat pubV (P.ncb + j) + o) 32 0)).toNat ==
         pubNat pubV (P.ncb + P.nc + j)
+    | none => true) &&
+  ((List.range P.nm).all fun j =>
+    match P.plan.mems[j]? with
+    | some (b, _, _) => (memWord env (.entry b) (pubNat pubV (P.nmb + j))).toNat == pubNat pubV (P.nmb + P.nm + j)
     | none => true)
 
 /-- One frame as a path template. -/
