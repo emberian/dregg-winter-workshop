@@ -4,11 +4,10 @@
 #extension GL_EXT_control_flow_attributes : require
 
 // Element-wise prime-field operations for the differential tests and the product-rate roofline
-// (dsig_vulkan::sidecar::fp_ops): out[i] = a[i] op b[i] on MontFp's Montgomery words of FP_LIMBS
-// 32-bit limbs, each converted to the device form (fp_to_device) and the result back
-// (fp_from_device), so the conversions are tested with the operations.
+// (dsig_vulkan::sidecar::fp_ops): out[i] = a[i] op b[i] on MontFp's words of FP_LIMBS 32-bit
+// limbs.
 //   op 0: a b    op 1: a + b    op 2: a - b
-//   op 3: the canonical value of a (not converted back)
+//   op 3: the canonical value of a
 //   op 4: a b^iters (iters dependent products: the product rate)
 //   op 5: a^-1 (0 for 0)
 
@@ -35,8 +34,6 @@ void op(uint i) {
         x[k] = a[i * FP_LIMBS + k];
         y[k] = b[i * FP_LIMBS + k];
     }
-    fp_to_device(x, x);
-    fp_to_device(y, y);
     if (pc.op == 0u) {
         fp_mul(x, y, r);
     } else if (pc.op == 1u) {
@@ -52,9 +49,6 @@ void op(uint i) {
         for (uint k = 0u; k < pc.iters; ++k) {
             fp_mul(r, y, r);
         }
-    }
-    if (pc.op != 3u) {
-        fp_from_device(r, r);
     }
     [[unroll]] for (int k = 0; k < FP_LIMBS; ++k) {
         o[i * FP_LIMBS + k] = r[k];

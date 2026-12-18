@@ -152,12 +152,17 @@ fn run_batch<B: dsig_sidecar::PrimeField, S: dsig_sidecar::Scalar<Base = B>>(
     // with `--features op-count`).
     let (muls, perms) = dsig_sidecar::op_count::take();
     let bytes = proof.byte_len(&sc);
+    // The commitment, GKR and opening bytes (a table opening's are left out), for comparing builds.
+    let mut wire = proof.commitment.root.clone();
+    wire.extend(proof.gkr.to_bytes());
+    wire.extend(proof.basefold.to_bytes(&sc.params));
     println!(
-        "{label} sidecar {:12} n={n:5}: log_deg {:2} | setup {setup:9.1} ms | prove cold {cold:9.1} ms, warm {prove:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms ({muls} mul, {perms} perm) | {bytes:9} B ({:7.1} B/sig) | peak RSS {}",
+        "{label} sidecar {:12} n={n:5}: log_deg {:2} | setup {setup:9.1} ms | prove cold {cold:9.1} ms, warm {prove:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms ({muls} mul, {perms} perm) | {bytes:9} B ({:7.1} B/sig) | keccak256 {} | peak RSS {}",
         profile.name(),
         sc.params.log_deg,
         prove / n as f64,
         bytes as f64 / n as f64,
+        short_digest(&wire),
         peak_rss(),
     );
 }

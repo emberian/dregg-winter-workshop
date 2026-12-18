@@ -3,7 +3,7 @@
 //! * the BaseFold commitment ([`crate::basefold`]): the codewords of [`commit`] and of the later
 //!   rounds of [`open`] are encoded, hashed into their Merkle trees and kept on the device; the
 //!   host receives the roots, and on opening the queried fibers and their Octopus siblings. The
-//!   device computes the same Montgomery elements, the same leaf messages and the same
+//!   device computes the same field words, the same leaf messages and the same
 //!   TurboSHAKE256 digests.
 //! * the GKR's tables ([`crate::quad_gkr`]): each layer's output weights, its phase tables
 //!   `A_j` and `H_j` from the circuit's wiring, and the sumcheck rounds over them (sums and folds)
@@ -22,8 +22,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// A prime field as the device sees it: Montgomery elements `a 2^(64 L) mod p` of `L` 64-bit
-/// little-endian limbs, fully reduced (the representation of [`crate::field::MontFp`]).
+/// A prime field as the device sees it: elements of `L` 64-bit little-endian limbs, fully
+/// reduced, in the form [`crate::field::MontFp`] holds them ([`crate::field::Form`]: the value
+/// for `2^255 - 19`, `a 2^(64 L) mod p` for BLS12-381), so host and device words are the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceField {
     pub name: &'static str,
@@ -55,7 +56,7 @@ pub enum DomainSource<'a> {
     Ecfft(&'a EcfftWords),
 }
 
-/// [`crate::ecfft::DevicePlan`] in Montgomery words: `a2`; `layers` steps and the coset offsets
+/// [`crate::ecfft::DevicePlan`] in words: `a2`; `layers` steps and the coset offsets
 /// as `(x, y)` element pairs; `layers - 1` isogenies as `(xk, A, B)` element triples.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EcfftWords {
@@ -81,11 +82,11 @@ pub struct CommitJob<'a> {
     pub field: DeviceField,
     pub domain: DomainWords<'a>,
     pub layer: usize,
-    /// Montgomery words of the coefficients (`slots` base elements per scalar).
+    /// words of the coefficients (`slots` base elements per scalar).
     pub coeffs: &'a [u64],
     pub slots: usize,
     pub fiber_log: usize,
-    /// Montgomery words of the mask's coefficients (`mask_slots` base elements per scalar).
+    /// words of the mask's coefficients (`mask_slots` base elements per scalar).
     pub mask: &'a [u64],
     pub mask_slots: usize,
     /// The salts' stream (none without salts).
@@ -108,9 +109,9 @@ pub struct SaltStream {
 /// What a device returns for the queried leaves.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceOpening {
-    /// Each queried leaf's fiber, Montgomery words.
+    /// Each queried leaf's fiber, words.
     pub fibers: Vec<u64>,
-    /// Each queried leaf's mask scalar, Montgomery words (empty without a mask).
+    /// Each queried leaf's mask scalar, words (empty without a mask).
     pub mask: Vec<u64>,
     /// The Octopus-deduplicated sibling digests of the queried leaves, packed flat.
     pub siblings: Vec<u8>,
@@ -127,7 +128,7 @@ pub trait DeviceCodeword: Send + Sync {
 
 /// The weights of a [`DeviceCodeword::pair`].
 pub enum PairWeights<'a> {
-    /// Montgomery words, one element per coefficient.
+    /// words, one element per coefficient.
     Dense(&'a [u64]),
     /// The sum of the terms, built on the device.
     Form(&'a [FormTerm]),
@@ -162,9 +163,9 @@ pub struct GkrWiring<'a> {
     pub fw_start: &'a [u32],
     pub fw_groups: &'a [u32],
     pub fw_terms: &'a [u32],
-    /// Montgomery words of the coefficients other than `±1`.
+    /// words of the coefficients other than `±1`.
     pub coeffs: &'a [u64],
-    /// Montgomery words of `z1^k`, `z2^k`.
+    /// words of `z1^k`, `z2^k`.
     pub z1: &'a [u64],
     pub z2: &'a [u64],
 }
@@ -180,11 +181,11 @@ pub struct GkrJob<'a> {
     pub copies: usize,
     pub log_copies: usize,
     pub layers: Vec<GkrWiring<'a>>,
-    /// Montgomery words of `V_D`, `2^(log_in + log_copies)` elements of the last layer.
+    /// words of `V_D`, `2^(log_in + log_copies)` elements of the last layer.
     pub input: &'a [u64],
 }
 
-/// A GKR's tables resident on the device. Every element is a Montgomery word group of the field
+/// A GKR's tables resident on the device. Every element is a word group of the field
 /// (scalars are base-field elements here). A table of weights or equalities is given as terms
 /// `lo_t ⊗ hi_t`: entry `i` is `Σ_t lo_t[i mod 2^log_lo] hi_t[i >> log_lo]`.
 pub trait DeviceGkr: Send + Sync {
@@ -210,7 +211,7 @@ pub trait DeviceGkr: Send + Sync {
 /// entries of its high bits' product table as the products of two half tables): entry
 /// `x + ((lo_idx[a] | hi_idx[b]) << low_bits)` gains `c lo_val[a] hi_val[b]` for every sparse
 /// entry `(x, c)` (distinct `x`) and every `a`, `b` (the product indices `lo_idx[a] | hi_idx[b]`
-/// distinct). Values are Montgomery words.
+/// distinct). Values are words.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FormTerm {
     pub low_bits: usize,
