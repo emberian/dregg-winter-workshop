@@ -522,7 +522,7 @@ theorem recordRowDot_spec {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UI
   have hr := rowVarsOf_hom hH
   rw [recordRowDot_eval hI w, rowDotVal, hr]
   rw [hr] at hrv
-  obtain ⟨tl, e1, e2⟩ := WordRowsCEval.rowDotAt_eq (env := WordRowsCSound.Env.plain (envAt x w)) hw hrv τI rI hp [] (by simp)
+  obtain ⟨tl, e1, -, e2⟩ := WordRowsCEval.rowDotAt_eq (env := WordRowsCSound.Env.plain (envAt x w)) hw hrv τI rI hp [] (by simp)
   rw [e1]
   simp only [List.nil_append] at e2 ⊢
   exact e2
