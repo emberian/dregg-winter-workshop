@@ -10,7 +10,6 @@
 // the LDS, twice the workgroups a compute unit holds).
 
 #define BX_LANES 64u
-#define BX_SLOTS 1u
 #include "include/binext_tab.glsl"
 
 void bx_mul_u(uint al[5], uint ah[5], uint bl[5], uint bh[5], out uint ol[5], out uint oh[5]) {
