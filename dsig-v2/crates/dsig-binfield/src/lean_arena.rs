@@ -64,7 +64,8 @@ unsafe extern "C" {
     fn bp_tw_table(cx: u64, t: u64) -> u64;
     fn bp_twiddle(cx: u64, t: u64, tb: u64, step: u64, j: u64) -> u64;
     fn bp_point(cx: u64, t: u64, tb: u64, step: u64, idx: u64) -> u64;
-    fn bp_sort_queries(cx: u64, t: u64, qb: u64, q: u64) -> u64;
+    fn bp_msort(cx: u64, t: u64, src: u64, n: u64) -> u64;
+    fn bp_dedup_last(cx: u64, t: u64, n: u64) -> u64;
     fn bp_query_stages(cx: u64, t: u64, c0: u64, tb: u64, qb: u64, nq: u64, rh: u64) -> u64;
     fn bp_verify_bound(cx: u64, t: u64, rh: u64) -> u64;
 }
@@ -967,6 +968,15 @@ mod tests {
 
     /// An honest opening at a plan-table shape: its parameters, bound statement, commitment,
     /// claims, proof and the transcript before it.
+    /// The compiled sort of the `q` words from `src` (`BinPcsC.msortGo`, then `dedupGo` of its
+    /// last `q` words, as `verifyBoundC` runs them): the first word of the result and the token.
+    fn sort_queries(a: &mut Arena<'_>, t: u64, src: u64, q: u64) -> (u64, u64) {
+        // SAFETY: as in `words_ok`.
+        let ts = a.call(|cx| unsafe { bp_msort(cx, t, src, q) });
+        // SAFETY: as in `words_ok`.
+        (ts >> 32, a.call(|cx| unsafe { bp_dedup_last(cx, ts, q) }))
+    }
+
     fn honest_case(
         n: usize,
         target: BinTarget,
@@ -1045,7 +1055,7 @@ mod tests {
 
     /// The compiled twiddle table (`BinPcsC.twTable`) with `twiddleC` and `pointC` read from it is
     /// `Subspaces::coset(d0, word_vars + 1)` at every step, and the compiled sort of the drawn
-    /// stage-0 fiber indices (`BinPcsC.sortGo`) is `sort_unstable` then `dedup`, on the coins of
+    /// stage-0 fiber indices (`BinPcsC.msortGo`, `dedupGo`) is `sort_unstable` then `dedup`, on the coins of
     /// openings at plan-table shapes and on a list with repeats.
     #[test]
     fn compiled_twiddles_and_query_sort_match_the_rust() {
@@ -1085,13 +1095,13 @@ mod tests {
             }
             assert_eq!(a.inverses, steps as u64);
             let q = params.queries as u64;
-            // SAFETY: as in `words_ok`.
-            let t2 = a.call(|cx| unsafe { bp_sort_queries(cx, t1, 1, q) });
+            let (qb, t2) = sort_queries(&mut a, t1, 1, q);
             assert!(!a.failed() && t2 == a.token());
             let mut want = a.scratch_words()[1..1 + q as usize].to_vec();
             want.sort_unstable();
+            assert_eq!(a.scratch_words()[qb as usize - want.len()..qb as usize], want[..], "n = {n} {target:?}: sorted");
             want.dedup();
-            assert_eq!(a.scratch_words()[(t1 >> 32) as usize..], want[..], "n = {n} {target:?}: the sorted queries");
+            assert_eq!(a.scratch_words()[qb as usize..], want[..], "n = {n} {target:?}: the sorted queries");
         }
         // A list with repeats, the largest word the code takes and zero.
         let params = BinPcsParams::for_target(14, BinTarget::Qrom128).expect("a plan-table shape");
@@ -1102,10 +1112,23 @@ mod tests {
         let list = [7u64, 3, 7, 0, u64::MAX - 1, 3, 12, 0, 7];
         a.scratch_w.extend_from_slice(&list);
         let t0 = a.token();
-        // SAFETY: as in `words_ok`.
-        let t1 = a.call(|cx| unsafe { bp_sort_queries(cx, t0, 0, list.len() as u64) });
+        let (qb, t1) = sort_queries(&mut a, t0, 0, list.len() as u64);
         assert!(!a.failed() && t1 == a.token());
-        assert_eq!(a.scratch_words()[list.len()..], [0, 3, 7, 12, u64::MAX - 1]);
+        assert_eq!(a.scratch_words()[qb as usize..], [0, 3, 7, 12, u64::MAX - 1]);
+        // Every length to 40, in an order with runs and repeats, and the words the code reads
+        // ending exactly at the list's end.
+        for len in 0..40u64 {
+            let start = a.scratch_words().len() as u64;
+            let words: Vec<u64> = (0..len).map(|i| (i * 7919 + len) % 13 + (i % 3) * (u64::MAX / 4)).collect();
+            a.scratch_w.extend_from_slice(&words);
+            let t0 = a.token();
+            let (qb, t1) = sort_queries(&mut a, t0, start, len);
+            assert!(!a.failed() && t1 == a.token());
+            let mut want = words.clone();
+            want.sort_unstable();
+            want.dedup();
+            assert_eq!(a.scratch_words()[qb as usize..], want[..], "length {len}");
+        }
     }
 
     /// One evaluation of the compiled query phase on `proof` against the commitment root `root`:
@@ -1128,9 +1151,8 @@ mod tests {
         let t0 = a.token();
         // SAFETY: as in `words_ok`.
         let tt = a.call(|cx| unsafe { bp_tw_table(cx, t0) });
-        // SAFETY: as in `words_ok`.
-        let t1 = a.call(|cx| unsafe { bp_sort_queries(cx, tt, 1, params.queries as u64) });
-        let (tb, qb) = (t0 >> 32, tt >> 32);
+        let (qb, t1) = sort_queries(&mut a, tt, 1, params.queries as u64);
+        let tb = t0 >> 32;
         let nq = (t1 >> 32) - qb;
         let rh = a.push_digest(root);
         // SAFETY: as in `words_ok`.
@@ -1388,11 +1410,10 @@ mod tests {
                 let t = Instant::now();
                 // SAFETY: as in `words_ok`.
                 let tt = a.call(|cx| unsafe { bp_tw_table(cx, t0) });
-                // SAFETY: as in `words_ok`.
-                let t1 = a.call(|cx| unsafe { bp_sort_queries(cx, tt, 1, params.queries as u64) });
+                let (qb, t1) = sort_queries(&mut a, tt, 1, params.queries as u64);
                 best[2] = best[2].min(ms(t));
                 assert!(!a.failed() && t1 == a.token());
-                let (tb, qb) = (t0 >> 32, tt >> 32);
+                let tb = t0 >> 32;
                 let nq = (t1 >> 32) - qb;
 
                 let rh = a.push_digest(comm.root);
