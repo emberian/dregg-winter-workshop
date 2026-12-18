@@ -342,6 +342,7 @@ import Dsig.Compiler.SlabLookup
 import Dsig.Compiler.SlabPiece
 import Dsig.Compiler.SlabProgramBlocks
 import Dsig.Compiler.SlabRun
+import Dsig.Compiler.SlabRunArx
 import Dsig.Compiler.SlabLinElim
 import Dsig.Compiler.SlabWidth
 import Dsig.Compiler.FutamuraSlabEmit

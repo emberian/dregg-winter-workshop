@@ -2,6 +2,7 @@ import Dsig.Compiler.SlabCall
 import Dsig.Compiler.SlabDsl
 import Dsig.Compiler.SlabDiv
 import Std.Data.HashSet
+import Std.Data.HashMap
 
 /-!
 # `Dsig.Compiler.SlabRun` — a circuit's definitions in order, and what running them gives
@@ -18,15 +19,22 @@ from its two operands (`mulDefines`, all four bare words: `mul_unique`); the quo
 remainder words of a one-word division (`Dsig.Compiler.SlabDiv.divW`) are determined by its rows
 from the dividend and divisor words (`divOk` re-emits the gadget's rows and finds each in the
 circuit; `divW_sound`);
+a carry row whose carry in is its own masked carries determines `dst` with its mask row
+(`mcarry_unique`; `LatticePack.laneRows`);
 a row of an instance of a uniform block determines `dst` or is its carry row, as a flat row does
 (`UniformRowBlock.instAnd`: the template row read in that instance); or an instance of a call
-block determines its output words (for a coprocessor that is a function: `FnOk`). A list of `Def`s in an order in which each reads
+block determines its output words (for a coprocessor that is a function: `FnOk`; one that fixes
+only part of its outputs, an `arx` block, gives its canonical outputs: `FnOkOn`, `Canon`). A list of `Def`s in an order in which each reads
 only the circuit's inputs and words defined before it (`stepsOk`) is run by `runSteps`.
 
 `Circuit.run_eq`: for **every** satisfying witness `w` of the circuit, running the definitions
 from `w`'s input words gives `w` on every word the definitions reach, which `Circuit.runOk` checks
 is every word of the circuit. So a prover that knows the inputs runs the list and has the
 witness, if there is one; the rows that define nothing are the circuit's checks on the inputs.
+
+`Circuit.run_eq_on` is the same for the satisfying witnesses whose call outputs are canonical.
+`Circuit.runOkFast` checks an order of millions of definitions in one pass over arrays
+(`runOk_of_fast`).
 
 `Circuit.schedule` finds an order. It is not trusted: `runOk` checks its output.
 
@@ -42,7 +50,9 @@ family's instances in order), `3 dst block instance row` or `4 dst block instanc
 row `row` of instance `instance` of uniform block `block` defines `dst`, or is its carry row),
 `5 lo hi idx` (multiplication row `idx`, `a * b = lo + 2^64 hi` on bare words, defines `lo` and
 `hi`), `6 q r n d` (`q`, `r` are `n / d` and `n % d`, both `0` when `d = 0`: the advice of
-`SlabDiv.divW n d`).
+`SlabDiv.divW n d`), `7 dst m idx midx` (row `idx` is the carry row of `dst` whose carry in is
+`(m ≪ 1) ⊕ K`, row `midx` its mask row `m = dst ∧ M`: `mcWord`), `8 dst m block instance row mrow`
+(the same for template rows `row`, `mrow` of one instance of a uniform block).
 -/
 
 namespace Dsig.Compiler.SlabCall
@@ -201,6 +211,92 @@ theorem carry_unique {dst : Nat} {A B cin : SlabLin} {r : SlabAndRow}
   intro i hi
   rw [hb i hi, carryWord_bit _ _ _ i hi]
 
+/-! ## A carry row whose carry in is its own masked carries
+
+`LatticePack.laneRows` adds four 16-bit lanes in one word: a carry word `c`, its lane-local part
+`m = c ∧ M` (the mask row `⟨c, M, m⟩`), and a carry row of `c` whose carry into each bit is
+`L = (m ≪ 1) ⊕ K`. Neither row has one unknown word, but the two rows fix `c` bit by bit: bit `i`
+of `c` is the majority of bit `i` of the operands and of `L`, and bit `i + 1` of `L` is bit `i` of
+`c` where `M` is set, xor bit `i + 1` of `K` (`mcarry_bits`). Once `c` is known the mask row
+defines `m`. -/
+
+/-- Bit `i` of the carries of `A + B` whose carry into bit `i + 1` is the carry out of bit `i`
+where `M` is set, xor bit `i + 1` of `K`, and whose carry into bit `0` is bit `0` of `K`. -/
+def mcBit (A B M K : BitVec 64) : Nat → Bool
+  | 0 => Bool.atLeastTwo (A.getLsbD 0) (B.getLsbD 0) (K.getLsbD 0)
+  | i + 1 => Bool.atLeastTwo (A.getLsbD (i + 1)) (B.getLsbD (i + 1))
+      ((mcBit A B M K i && M.getLsbD i) ^^ K.getLsbD (i + 1))
+
+/-- The word of the bits `mcBit`. -/
+def mcWord (A B M K : BitVec 64) : BitVec 64 :=
+  (BitVec.ofBoolListLE ((List.range 64).map (mcBit A B M K))).setWidth 64
+
+theorem mcWord_bit (A B M K : BitVec 64) (i : Nat) (hi : i < 64) :
+    (mcWord A B M K).getLsbD i = mcBit A B M K i := by
+  rw [mcWord, BitVec.getLsbD_setWidth, BitVec.getLsbD_ofBoolListLE]
+  simp [hi, List.getD_eq_getElem?_getD]
+
+theorem mcarry_bits {A B C M K : BitVec 64}
+    (h : ((A ^^^ (((C &&& M) <<< 1) ^^^ K)) &&& (B ^^^ (((C &&& M) <<< 1) ^^^ K))) ^^^
+      (C ^^^ (((C &&& M) <<< 1) ^^^ K)) = 0#64) :
+    ∀ i, i < 64 → C.getLsbD i = mcBit A B M K i := by
+  have key : ∀ i, i < 64 →
+      (((A.getLsbD i ^^ (((C &&& M) <<< 1) ^^^ K).getLsbD i) &&
+          (B.getLsbD i ^^ (((C &&& M) <<< 1) ^^^ K).getLsbD i)) ^^
+        (C.getLsbD i ^^ (((C &&& M) <<< 1) ^^^ K).getLsbD i)) = false := by
+    intro i hi
+    have := congrArg (fun x => BitVec.getLsbD x i) h
+    simpa only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_zero] using this
+  have hL0 : (((C &&& M) <<< 1) ^^^ K).getLsbD 0 = K.getLsbD 0 := by simp
+  have hLs : ∀ n, n + 1 < 64 → (((C &&& M) <<< 1) ^^^ K).getLsbD (n + 1) =
+      ((C.getLsbD n && M.getLsbD n) ^^ K.getLsbD (n + 1)) := by
+    intro n hn
+    rw [BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft, decide_eq_true hn,
+      decide_eq_false (show ¬ n + 1 < 1 by omega), BitVec.getLsbD_and]
+    simp
+  intro i
+  induction i with
+  | zero =>
+    intro _
+    have hb := key 0 (by decide)
+    rw [hL0] at hb
+    rw [bool_maj _ _ _ _ hb]
+    rfl
+  | succ n ih =>
+    intro hn
+    have hb := key (n + 1) hn
+    rw [hLs n hn, ih (by omega)] at hb
+    rw [bool_maj _ _ _ _ hb]
+    rfl
+
+/-- The carry row of `dst` whose carry in is `(m ≪ 1) ⊕ K`. -/
+def mcarryRow (A B : SlabLin) (dst m : Nat) (K : BitVec 64) : SlabAndRow :=
+  let L := (sl1 m).xor (SlabLin.const K)
+  ⟨A.xor L, B.xor L, (SlabLin.word dst).xor L⟩
+
+/-- The mask row `m = dst ∧ M`. -/
+def maskRow (dst m : Nat) (M : BitVec 64) : SlabAndRow := ⟨SlabLin.word dst, SlabLin.const M, SlabLin.word m⟩
+
+/-- What the scheduler and `Step.wf` check of the two rows. -/
+def rowMCarries (dst m : Nat) (A B : SlabLin) (M K : BitVec 64) (rc rm : SlabAndRow) : Bool :=
+  mcarryRow A B dst m K == rc && maskRow dst m M == rm
+
+theorem mcarry_unique {dst m : Nat} {A B : SlabLin} {M K : BitVec 64} {rc rm : SlabAndRow}
+    (h : rowMCarries dst m A B M K rc rm = true) (w : Nat → BitVec 64) (hc : rc.Sat w)
+    (hm : rm.Sat w) : w dst = mcWord (A.eval w) (B.eval w) M K := by
+  simp only [rowMCarries, Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨rfl, rfl⟩ := h
+  have hmv : w m = w dst &&& M := by
+    have h' := hm
+    simp only [SlabAndRow.Sat, maskRow, eval_word, eval_const] at h'
+    exact (BitVec.xor_eq_zero_iff.1 h').symm
+  simp only [SlabAndRow.Sat, mcarryRow, eval_xor, eval_word, eval_sl1, eval_const] at hc
+  rw [hmv] at hc
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [mcWord_bit _ _ _ _ i hi]
+  exact mcarry_bits hc i hi
+
 /-! ## A multiplication row determines its two result words -/
 
 /-- The word `l` is, when it is one bare word. -/
@@ -300,24 +396,28 @@ inductive Step where
   | carry (dst : Nat) (A B cin : SlabLin) (r : SlabAndRow)
   | call (run : List (BitVec 64) → List (BitVec 64)) (ins outs : List Nat)
   | mul (lo hi : Nat) (r : SlabMul64Row)
+  | mcarry (dst m : Nat) (A B : SlabLin) (M K : BitVec 64) (rc rm : SlabAndRow)
 
 def Step.dsts : Step → List Nat
   | .row dst _ => [dst]
   | .carry dst .. => [dst]
   | .mul lo hi _ => [lo, hi]
   | .call _ _ outs => outs
+  | .mcarry dst .. => [dst]
 
 def Step.reads : Step → List Nat
   | .row dst r => rowReads dst r
   | .carry _ A B cin _ => linWords A ++ linWords B ++ linWords cin
   | .call _ ins _ => ins
   | .mul _ _ r => linWords r.lhs ++ linWords r.rhs
+  | .mcarry _ _ A B .. => linWords A ++ linWords B
 
 def Step.wf : Step → Bool
   | .row dst r => rowDefines dst r
   | .carry dst A B cin r => rowCarries dst A B cin r
   | .mul lo hi r => mulDefines lo hi r
   | .call .. => true
+  | .mcarry dst m A B M K rc rm => rowMCarries dst m A B M K rc rm
 
 /-- What a step says of a witness. -/
 def Step.Holds (w : Nat → BitVec 64) : Step → Prop
@@ -325,12 +425,14 @@ def Step.Holds (w : Nat → BitVec 64) : Step → Prop
   | .carry _ _ _ _ r => r.Sat w
   | .call run ins outs => outs.map w = run (ins.map w)
   | .mul _ _ r => r.Sat w
+  | .mcarry _ _ _ _ _ _ rc rm => rc.Sat w ∧ rm.Sat w
 
 def Step.exec (w : Nat → BitVec 64) : Step → Nat → BitVec 64
   | .row dst r => upd w dst (rowVal dst r w)
   | .carry dst A B cin _ => upd w dst (carryWord (A.eval w) (B.eval w) ((cin.eval w).getLsbD 0))
   | .call run ins outs => updMany w outs (run (ins.map w))
   | .mul lo hi r => upd (upd w lo (mulLo r w)) hi (mulHi r w)
+  | .mcarry dst _ A B M K _ _ => upd w dst (mcWord (A.eval w) (B.eval w) M K)
 
 def runSteps : List Step → (Nat → BitVec 64) → Nat → BitVec 64
   | [], w => w
@@ -448,6 +550,24 @@ theorem runSteps_eq (w : Nat → BitVec 64) : ∀ (ss : List Step) (known : Std.
               · exact absurd h3 h1
               · exact absurd h3 h2
             · exact hk i h3
+      | mcarry dst m A B M K rc rm =>
+        have hA : A.eval cur = A.eval w := eval_congr fun j hj =>
+          hk j (hreads j (List.mem_append.2 (.inl hj)))
+        have hB : B.eval cur = B.eval w := eval_congr fun j hj =>
+          hk j (hreads j (List.mem_append.2 (.inr hj)))
+        have hval : mcWord (A.eval cur) (B.eval cur) M K = w dst := by
+          rw [hA, hB]
+          exact (mcarry_unique hwf w hs.1 hs.2).symm
+        show upd cur dst (mcWord (A.eval cur) (B.eval cur) M K) i = w i
+        unfold upd
+        by_cases hid : i = dst
+        · subst hid
+          simp only [↓reduceIte]
+          exact hval
+        · simp only [hid, ↓reduceIte]
+          rcases contains_insAll _ _ _ hi with h1 | h1
+          · exact absurd (List.mem_singleton.1 h1) hid
+          · exact hk i h1
     exact runSteps_eq w ss _ _ hrest (fun t ht => hh t (List.mem_cons_of_mem _ ht)) hnext
 
 /-! ## The definitions of a circuit -/
@@ -461,11 +581,21 @@ def carryStep (dst : Nat) (r : SlabAndRow) : Step :=
     (⟨l.constWord ^^^ cin.constWord, l.terms.take (l.terms.length - 1 - cin.terms.length)⟩ : SlabLin)
   .carry dst (cut r.a) (cut r.b) cin r
 
+/-- The step of a carry row `rc` of `dst` whose carry in is `(m ≪ 1) ⊕ K`, with its mask row
+`rm`: the operands are the row's sides without their last term (`m ≪ 1`) and constant `K` (the
+constant of `rc.c`), the mask the constant of `rm.b`. `Step.wf` checks them. -/
+def mcarryStep (dst m : Nat) (rc rm : SlabAndRow) : Step :=
+  let K := rc.c.constWord
+  let cut := fun (l : SlabLin) => (⟨l.constWord ^^^ K, l.terms.take (l.terms.length - 1)⟩ : SlabLin)
+  .mcarry dst m (cut rc.a) (cut rc.b) rm.b.constWord K rc rm
+
 /-- What determines a word: row `idx` of the circuit's AND rows determines `dst`, row `idx` is
 the carry row of `dst`, instance
 `inst` of family `fam` of call block `block` determines its output words, multiplication row
-`idx` determines its two result words, or a one-word division of `n` by `d` determines its
-quotient `q` and remainder `r`. -/
+`idx` determines its two result words, a one-word division of `n` by `d` determines its
+quotient `q` and remainder `r`, or row `idx` is the carry row of `dst` whose carry in is its
+masked carries `m`, row `midx` the mask row (`mcarry`; `bmcarry` for template rows `j`, `jm` of
+one instance of a uniform block). -/
 inductive Def where
   | row (dst idx : Nat)
   | carry (dst idx : Nat)
@@ -474,6 +604,8 @@ inductive Def where
   | bcarry (dst block inst j : Nat)
   | mul (idx : Nat)
   | div (q r n d : Nat)
+  | mcarry (dst m idx midx : Nat)
+  | bmcarry (dst m block inst j jm : Nat)
   deriving DecidableEq, Repr, Inhabited
 
 /-- The result words of a multiplication row whose result forms are bare words. -/
@@ -489,6 +621,20 @@ abbrev Fns := Nat → Option (List (BitVec 64) → List (BitVec 64))
 determines the outputs. Who discharges it: the coprocessor's own module (`KeccakCall.fns_ok`). -/
 def FnOk (c : Circuit) (fn : Fns) : Prop :=
   ∀ k b run, c.calls[k]? = some b → fn k = some run → ∀ i o, b.co.Rel i o → o = run i
+
+/-- `FnOk` for the witnesses whose output words are canonical (`canon k` of block `k`'s output
+words): for a coprocessor whose relation fixes only part of its output words (an `arx` block fixes
+their low `width` bits), the function gives the canonical outputs. Who discharges it: the
+coprocessor's module (`SlabRunArx.arxFns_ok`). -/
+def FnOkOn (c : Circuit) (fn : Fns) (canon : Nat → List (BitVec 64) → Prop) : Prop :=
+  ∀ k b run, c.calls[k]? = some b → fn k = some run → ∀ i o, b.co.Rel i o → canon k o → o = run i
+
+/-- Every instance of call block `k` has output words `canon k` accepts. -/
+def Circuit.Canon (c : Circuit) (canon : Nat → List (BitVec 64) → Prop) (w : Nat → BitVec 64) : Prop :=
+  ∀ k b, c.calls[k]? = some b → ∀ fam ∈ b.families, ∀ r, r < fam.count → canon k ((fam.outWords r).map w)
+
+theorem FnOk.on {c : Circuit} {fn : Fns} (h : FnOk c fn) : FnOkOn c fn fun _ _ => True :=
+  fun k b run hb hr i o hrel _ => h k b run hb hr i o hrel
 
 /-- Template row `j` of instance `i` of uniform block `k`, read in that instance. -/
 def Circuit.blockRow (c : Circuit) (k i j : Nat) : Option SlabAndRow :=
@@ -526,6 +672,14 @@ def Circuit.step (c : Circuit) (fn : Fns) : Def → Option Step
     | some r => (mulOut r).map fun p => .mul p.1 p.2 r
     | none => none
   | .div q r n d => if divOk c.base q r n d then some (.call divRun [n, d] [q, r]) else none
+  | .mcarry dst m idx midx =>
+    match c.base.andRows[idx]?, c.base.andRows[midx]? with
+    | some rc, some rm => some (mcarryStep dst m rc rm)
+    | _, _ => none
+  | .bmcarry dst m k i j jm =>
+    match c.blockRow k i j, c.blockRow k i jm with
+    | some rc, some rm => some (mcarryStep dst m rc rm)
+    | _, _ => none
 
 def Circuit.steps (c : Circuit) (fn : Fns) : List Def → Option (List Step)
   | [] => some []
@@ -534,9 +688,9 @@ def Circuit.steps (c : Circuit) (fn : Fns) : List Def → Option (List Step)
     | some s, some ss => some (s :: ss)
     | _, _ => none
 
-theorem Circuit.step_holds (c : Circuit) (fn : Fns) (hfn : FnOk c fn) (pubIo : List (BitVec 64))
-    (w : Nat → BitVec 64) (hs : c.Sat pubIo w) (d : Def) (s : Step) (h : c.step fn d = some s) :
-    s.Holds w := by
+theorem Circuit.step_holds (c : Circuit) (fn : Fns) {canon : Nat → List (BitVec 64) → Prop}
+    (hfn : FnOkOn c fn canon) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c.Sat pubIo w)
+    (hcan : c.Canon canon w) (d : Def) (s : Step) (h : c.step fn d = some s) : s.Holds w := by
   cases d with
   | row dst idx =>
     simp only [Circuit.step, Option.map_eq_some_iff] at h
@@ -556,7 +710,7 @@ theorem Circuit.step_holds (c : Circuit) (fn : Fns) (hfn : FnOk c fn) (pubIo : L
         · rename_i hr
           cases h
           have hrel := hs.2 b (List.mem_of_getElem? hb) fam (List.mem_of_getElem? hfam) r hr
-          exact hfn k b run hb hrun _ _ hrel
+          exact hfn k b run hb hrun _ _ hrel (hcan k b hb fam (List.mem_of_getElem? hfam) r hr)
         · cases h
       · cases h
     · cases h
@@ -582,9 +736,25 @@ theorem Circuit.step_holds (c : Circuit) (fn : Fns) (hfn : FnOk c fn) (pubIo : L
       cases h
       exact divOk_holds hd hs.1
     · cases h
+  | mcarry dst m idx midx =>
+    simp only [Circuit.step] at h
+    split at h
+    · rename_i rc rm h1 h2
+      cases h
+      exact ⟨hs.1.2.2.1 rc (List.mem_append.2 (.inr (List.mem_of_getElem? h1))),
+        hs.1.2.2.1 rm (List.mem_append.2 (.inr (List.mem_of_getElem? h2)))⟩
+    · cases h
+  | bmcarry dst m k i j jm =>
+    simp only [Circuit.step] at h
+    split at h
+    · rename_i rc rm h1 h2
+      cases h
+      exact ⟨hs.1.2.2.1 rc (Circuit.blockRow_mem h1), hs.1.2.2.1 rm (Circuit.blockRow_mem h2)⟩
+    · cases h
 
-theorem Circuit.steps_hold (c : Circuit) (fn : Fns) (hfn : FnOk c fn) (pubIo : List (BitVec 64))
-    (w : Nat → BitVec 64) (hs : c.Sat pubIo w) : ∀ (ds : List Def) (ss : List Step),
+theorem Circuit.steps_hold (c : Circuit) (fn : Fns) {canon : Nat → List (BitVec 64) → Prop}
+    (hfn : FnOkOn c fn canon) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c.Sat pubIo w)
+    (hcan : c.Canon canon w) : ∀ (ds : List Def) (ss : List Step),
     c.steps fn ds = some ss → ∀ s ∈ ss, s.Holds w
   | [], ss, h => by
     simp only [Circuit.steps, Option.some.injEq] at h
@@ -598,8 +768,8 @@ theorem Circuit.steps_hold (c : Circuit) (fn : Fns) (hfn : FnOk c fn) (pubIo : L
       cases h
       intro s hs'
       rcases List.mem_cons.1 hs' with rfl | hm
-      · exact c.step_holds fn hfn pubIo w hs d _ h1
-      · exact Circuit.steps_hold c fn hfn pubIo w hs ds ss0 h2 s hm
+      · exact c.step_holds fn hfn pubIo w hs hcan d _ h1
+      · exact Circuit.steps_hold c fn hfn pubIo w hs hcan ds ss0 h2 s hm
     · cases h
 
 /-- What `run` needs: the definitions resolve, are in an order that reads only inputs and
@@ -619,12 +789,15 @@ def Circuit.run (c : Circuit) (fn : Fns) (ds : List Def) (w0 : Nat → BitVec 64
   | some ss => runSteps ss w0
   | none => w0
 
-/-- **Running a circuit's definitions gives its witness.** For every satisfying witness `w`,
-the run from any `w0` that agrees with `w` on the inputs is `w` on every word of the circuit. -/
-theorem Circuit.run_eq (c : Circuit) (fn : Fns) (hfn : FnOk c fn) (inputs : List Nat)
-    (ds : List Def) (hok : c.runOk fn inputs ds = true) (pubIo : List (BitVec 64))
-    (w w0 : Nat → BitVec 64) (hs : c.Sat pubIo w) (hw0 : ∀ i ∈ inputs, w0 i = w i) :
-    ∀ k, k < c.base.numWords → c.run fn ds w0 k = w k := by
+/-- **Running a circuit's definitions gives its canonical witness.** For every satisfying witness
+`w` whose call outputs are canonical (`Canon`), the run from any `w0` that agrees with `w` on the
+inputs is `w` on every word of the circuit. Who discharges `hfn`: the coprocessors' modules
+(`SlabRunArx.arxFns_ok`); `hok`: the emitter, which writes the definitions only when
+`Circuit.runOkFast` accepts them (`runOk_of_fast`). -/
+theorem Circuit.run_eq_on (c : Circuit) (fn : Fns) {canon : Nat → List (BitVec 64) → Prop}
+    (hfn : FnOkOn c fn canon) (inputs : List Nat) (ds : List Def) (hok : c.runOk fn inputs ds = true)
+    (pubIo : List (BitVec 64)) (w w0 : Nat → BitVec 64) (hs : c.Sat pubIo w) (hcan : c.Canon canon w)
+    (hw0 : ∀ i ∈ inputs, w0 i = w i) : ∀ k, k < c.base.numWords → c.run fn ds w0 k = w k := by
   unfold Circuit.runOk at hok
   unfold Circuit.run
   cases hss : c.steps fn ds with
@@ -632,12 +805,132 @@ theorem Circuit.run_eq (c : Circuit) (fn : Fns) (hfn : FnOk c fn) (inputs : List
   | some ss =>
     simp only [hss, Bool.and_eq_true, List.all_eq_true, List.mem_range] at hok
     intro k hk
-    refine runSteps_eq w ss (insAll {} inputs) w0 hok.1 (c.steps_hold fn hfn pubIo w hs ds ss hss) ?_ k
-      (hok.2 k hk)
+    refine runSteps_eq w ss (insAll {} inputs) w0 hok.1
+      (c.steps_hold fn hfn pubIo w hs hcan ds ss hss) ?_ k (hok.2 k hk)
     intro i hi
     rcases contains_insAll _ _ _ hi with h1 | h1
     · exact hw0 i h1
     · simp at h1
+
+/-- **Running a circuit's definitions gives its witness.** For every satisfying witness `w`,
+the run from any `w0` that agrees with `w` on the inputs is `w` on every word of the circuit. -/
+theorem Circuit.run_eq (c : Circuit) (fn : Fns) (hfn : FnOk c fn) (inputs : List Nat)
+    (ds : List Def) (hok : c.runOk fn inputs ds = true) (pubIo : List (BitVec 64))
+    (w w0 : Nat → BitVec 64) (hs : c.Sat pubIo w) (hw0 : ∀ i ∈ inputs, w0 i = w i) :
+    ∀ k, k < c.base.numWords → c.run fn ds w0 k = w k :=
+  c.run_eq_on fn hfn.on inputs ds hok pubIo w w0 hs (fun _ _ _ _ _ _ _ => trivial) hw0
+
+/-! ## Checking an order of millions of definitions
+
+`runOk` reads rows by list index and builds the whole step list. `runOkFast` reads them from
+arrays made once (`Circuit.ix`: `ix_step`, the same steps) and checks each step as it resolves
+it, in one tail-recursive pass (`Ix.check`); `runOk_of_fast` says it implies `runOk`. -/
+
+/-- A circuit's rows, blocks, call blocks and multiplication rows as arrays. -/
+structure Circuit.Ix where
+  c : Circuit
+  rows : Array SlabAndRow
+  blocks : Array (UniformRowBlock × Array SlabAndRow)
+  calls : Array (CallBlock × Array Family)
+  muls : Array SlabMul64Row
+
+def Circuit.ix (c : Circuit) : Circuit.Ix where
+  c := c
+  rows := c.base.andRows.toArray
+  blocks := (c.base.blocks.map fun b => (b, b.templateAndRows.toArray)).toArray
+  calls := (c.calls.map fun b => (b, b.families.toArray)).toArray
+  muls := c.base.mulRows.toArray
+
+def Circuit.Ix.blockRow (x : Circuit.Ix) (k i j : Nat) : Option SlabAndRow :=
+  match x.blocks[k]? with
+  | some (b, ts) => if i < b.count then (ts[j]?).map (b.instAnd i) else none
+  | none => none
+
+/-- `Circuit.step`, reading the arrays. -/
+def Circuit.Ix.step (x : Circuit.Ix) (fn : Fns) : Def → Option Step
+  | .row dst idx => (x.rows[idx]?).map (Step.row dst)
+  | .carry dst idx => (x.rows[idx]?).map (carryStep dst)
+  | .call k f r =>
+    match x.calls[k]?, fn k with
+    | some (_, fams), some run =>
+      match fams[f]? with
+      | some fam => if r < fam.count then some (.call run (fam.inWords r) (fam.outWords r)) else none
+      | none => none
+    | _, _ => none
+  | .brow dst k i j => (x.blockRow k i j).map (Step.row dst)
+  | .bcarry dst k i j => (x.blockRow k i j).map (carryStep dst)
+  | .mul idx =>
+    match x.muls[idx]? with
+    | some r => (mulOut r).map fun p => .mul p.1 p.2 r
+    | none => none
+  | .div q r n d => if divOk x.c.base q r n d then some (.call divRun [n, d] [q, r]) else none
+  | .mcarry dst m idx midx =>
+    match x.rows[idx]?, x.rows[midx]? with
+    | some rc, some rm => some (mcarryStep dst m rc rm)
+    | _, _ => none
+  | .bmcarry dst m k i j jm =>
+    match x.blockRow k i j, x.blockRow k i jm with
+    | some rc, some rm => some (mcarryStep dst m rc rm)
+    | _, _ => none
+
+theorem Circuit.ix_blockRow (c : Circuit) (k i j : Nat) : c.ix.blockRow k i j = c.blockRow k i j := by
+  simp only [Circuit.Ix.blockRow, Circuit.blockRow, Circuit.ix, List.getElem?_toArray, List.getElem?_map]
+  cases c.base.blocks[k]? <;> simp
+
+theorem Circuit.ix_step (c : Circuit) (fn : Fns) (d : Def) : c.ix.step fn d = c.step fn d := by
+  cases d with
+  | call k f r =>
+    simp only [Circuit.Ix.step, Circuit.step, Circuit.ix, List.getElem?_toArray, List.getElem?_map]
+    cases c.calls[k]? <;> cases fn k <;> simp
+  | brow => simp only [Circuit.Ix.step, Circuit.step, Circuit.ix_blockRow]
+  | bcarry => simp only [Circuit.Ix.step, Circuit.step, Circuit.ix_blockRow]
+  | bmcarry => simp only [Circuit.Ix.step, Circuit.step, Circuit.ix_blockRow]
+  | div => rfl
+  | _ => simp [Circuit.Ix.step, Circuit.step, Circuit.ix, List.getElem?_toArray]
+
+/-- Resolve and check each definition in turn, adding its words to `known`; the words known at
+the end, or `none` at the first definition that does not resolve or reads an unknown word. -/
+def Circuit.Ix.check (x : Circuit.Ix) (fn : Fns) : Std.HashSet Nat → List Def → Option (Std.HashSet Nat)
+  | known, [] => some known
+  | known, d :: ds =>
+    match x.step fn d with
+    | some s => if s.wf && s.reads.all known.contains then x.check fn (insAll known s.dsts) ds else none
+    | none => none
+
+theorem Circuit.ix_check (c : Circuit) (fn : Fns) : ∀ (known : Std.HashSet Nat) (ds : List Def)
+    (after : Std.HashSet Nat), c.ix.check fn known ds = some after →
+    ∃ ss, c.steps fn ds = some ss ∧ stepsOk known ss = true ∧ knownAfter known ss = after
+  | known, [], after, h => by
+    simp only [Circuit.Ix.check, Option.some.injEq] at h
+    exact ⟨[], rfl, rfl, h⟩
+  | known, d :: ds, after, h => by
+    simp only [Circuit.Ix.check] at h
+    split at h
+    · rename_i s hs
+      rw [Circuit.ix_step] at hs
+      split at h
+      · rename_i hok
+        obtain ⟨ss, h1, h2, h3⟩ := Circuit.ix_check c fn _ ds after h
+        refine ⟨s :: ss, ?_, ?_, h3⟩
+        · simp only [Circuit.steps, hs, h1]
+        · simp only [stepsOk, hok, h2, Bool.and_self]
+      · cases h
+    · cases h
+
+/-- `runOk`, checked in one pass over arrays. -/
+def Circuit.runOkFast (c : Circuit) (fn : Fns) (inputs : List Nat) (ds : List Def) : Bool :=
+  match c.ix.check fn (insAll {} inputs) ds with
+  | some after => (List.range c.base.numWords).all after.contains
+  | none => false
+
+theorem Circuit.runOk_of_fast {c : Circuit} {fn : Fns} {inputs : List Nat} {ds : List Def}
+    (h : c.runOkFast fn inputs ds = true) : c.runOk fn inputs ds = true := by
+  unfold Circuit.runOkFast at h
+  split at h
+  · rename_i after hc
+    obtain ⟨ss, h1, h2, h3⟩ := c.ix_check fn _ ds after hc
+    simp only [Circuit.runOk, h1, h2, h3, h, Bool.and_self]
+  · cases h
 
 /-! ## The coprocessors of a lifted and compacted circuit -/
 
@@ -712,6 +1005,14 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
         j := j + 1
     bk := bk + 1
   let insts := c.instances
+  -- the mask rows `⟨d, M, m⟩`, by `(d, m)`
+  let mut masks : Std.HashMap (Nat × Nat) Nat := {}
+  for idx in [0:rows.size] do
+    let r := rows[idx]!.1
+    if r.b.terms.isEmpty then
+      match bareWord? r.a, bareWord? r.c with
+      | some d, some m => if !masks.contains (d, m) then masks := masks.insert (d, m) idx
+      | _, _ => pure ()
   let mut known : Array Bool := Array.replicate c.base.numWords false
   for i in inputs do
     known := known.set! i true
@@ -748,6 +1049,28 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
               known := known.set! dst true
               rowDone := rowDone.set! idx true
               progress := true
+          else
+            -- two unknown words: a carry row whose carry in is its own masked carries
+            match r.c.terms with
+            | [(d, _), (m, _)] =>
+              if d != m && (dst :: rest).all (fun i => i == d || i == m) then
+                match masks[(d, m)]? with
+                | some mi =>
+                  let (rm, msrc) := rows[mi]!
+                  let def? : Option Def := match src, msrc with
+                    | none, none => some (.mcarry d m idx mi)
+                    | some (k, i, j), some (k', i', jm) =>
+                      if k == k' && i == i' then some (.bmcarry d m k i j jm) else none
+                    | _, _ => none
+                  match def? with
+                  | some df =>
+                    if (mcarryStep d m r rm).wf then
+                      defs := defs.push df
+                      known := known.set! d true
+                      progress := true
+                  | none => pure ()
+                | none => pure ()
+            | _ => pure ()
     for idx in [0:muls.size] do
       if !mulDone[idx]! then
         let r := muls[idx]!
@@ -818,21 +1141,54 @@ def Circuit.flatInstance (c : Circuit) (k f r : Nat) : Nat :=
 
 /-- `SLRN` v1 (module docs). Each input is a word of the circuit and where its value comes from:
 an index into the vector of input values the prover is given. -/
-def encodeRun (c : Circuit) (inputs : List (Nat × Nat)) (ds : List Def) : ByteArray :=
-  let buf := pushU32LE (pushU32LE (ByteArray.mk #[0x53, 0x4C, 0x52, 0x4E]) 1) inputs.length
-  let buf := inputs.foldl (fun a p => pushU32LE (pushU32LE a p.1) p.2) buf
-  let buf := pushU32LE buf ds.length
-  ds.foldl (fun a d => match d with
-    | .row dst idx => pushU32LE (pushU32LE (pushU32LE a 0) dst) idx
-    | .carry dst idx => pushU32LE (pushU32LE (pushU32LE a 2) dst) idx
-    | .call k f r => pushU32LE (pushU32LE (pushU32LE a 1) k) (c.flatInstance k f r)
-    | .brow dst k i j => pushU32LE (pushU32LE (pushU32LE (pushU32LE (pushU32LE a 3) dst) k) i) j
-    | .bcarry dst k i j => pushU32LE (pushU32LE (pushU32LE (pushU32LE (pushU32LE a 4) dst) k) i) j
-    | .mul idx =>
-      match c.base.mulRows[idx]?.bind mulOut with
-      | some (lo, hi) => pushU32LE (pushU32LE (pushU32LE (pushU32LE a 5) lo) hi) idx
-      | none => pushU32LE (pushU32LE (pushU32LE (pushU32LE a 5) 0) 0) idx
-    | .div q r n d => pushU32LE (pushU32LE (pushU32LE (pushU32LE (pushU32LE a 6) q) r) n) d) buf
+def encodeRun (c : Circuit) (inputs : List (Nat × Nat)) (ds : List Def) : ByteArray := Id.run do
+  -- the first instance of each family, per block
+  let firsts : Array (Array Nat) := (c.calls.map fun b =>
+    (b.families.foldl (fun (a : Array Nat × Nat) f => (a.1.push a.2, a.2 + f.count)) (#[], 0)).1).toArray
+  let muls := c.base.mulRows.toArray
+  let mut a := pushU32LE (pushU32LE (ByteArray.mk #[0x53, 0x4C, 0x52, 0x4E]) 1) inputs.length
+  for p in inputs do a := pushU32LE (pushU32LE a p.1) p.2
+  a := pushU32LE a ds.length
+  let u := fun (a : ByteArray) (xs : List Nat) => xs.foldl pushU32LE a
+  for d in ds do
+    a := match d with
+      | .row dst idx => u a [0, dst, idx]
+      | .carry dst idx => u a [2, dst, idx]
+      | .call k f r => u a [1, k, ((firsts[k]?).bind (·[f]?)).getD 0 + r]
+      | .brow dst k i j => u a [3, dst, k, i, j]
+      | .bcarry dst k i j => u a [4, dst, k, i, j]
+      | .mul idx =>
+        match (muls[idx]?).bind mulOut with
+        | some (lo, hi) => u a [5, lo, hi, idx]
+        | none => u a [5, 0, 0, idx]
+      | .div q r n d => u a [6, q, r, n, d]
+      | .mcarry dst m idx midx => u a [7, dst, m, idx, midx]
+      | .bmcarry dst m k i j jm => u a [8, dst, m, k, i, j, jm]
+  return a
+
+/-- A carry row whose carry in is its own masked carries (`LatticePack.laneRows` on words
+`0` (a term), `1` (the accumulator), `2` (`c`), `3` (`m`), `4` (the sum)), flat and as a
+two-instance uniform block: both orders reach every word, and the run adds the lanes. -/
+private def laneDemoRows (b : Nat) : List SlabAndRow :=
+  let L := (sl1 (b + 3)).xor (SlabLin.const 0#64)
+  [⟨SlabLin.word (b + 2), SlabLin.const 0x7FFF7FFF7FFF7FFF#64, SlabLin.word (b + 3)⟩,
+   ⟨(SlabLin.word b).xor L, (SlabLin.word (b + 1)).xor L, (SlabLin.word (b + 2)).xor L⟩,
+   SlabAndRow.eqLin (SlabLin.word (b + 4)) (((SlabLin.word b).xor (SlabLin.word (b + 1))).xor L)]
+
+private def laneDemo : Circuit := ⟨{ numWords := 5, pubIoWords := [], andRows := laneDemoRows 0 }, []⟩
+
+private def laneDemoBlock : Circuit :=
+  ⟨{ numWords := 10, pubIoWords := [], andRows := [],
+     blocks := [{ count := 2, idxBase := 0, refs := (List.range 5).map (.affine · 5),
+                  templateAndRows := laneDemoRows 0 }] }, []⟩
+
+#guard laneDemo.schedule [0, 1] == [.mcarry 2 3 1 0, .row 3 0, .row 4 2] &&
+  laneDemo.runOkFast (fun _ => none) [0, 1] (laneDemo.schedule [0, 1]) &&
+  laneDemo.runOk (fun _ => none) [0, 1] (laneDemo.schedule [0, 1]) &&
+  laneDemoBlock.runOkFast (fun _ => none) [0, 1, 5, 6] (laneDemoBlock.schedule [0, 1, 5, 6])
+#guard laneDemo.run (fun _ => none) (laneDemo.schedule [0, 1])
+    (fun i => if i = 0 then 0x0001FFFF80007FFF#64 else if i = 1 then 0x0001000180010001#64 else 0#64) 4 ==
+  0x0002000000018000#64
 
 end Dsig.Compiler.SlabCall
 
