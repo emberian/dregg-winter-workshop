@@ -182,6 +182,9 @@ trait Width {
     unsafe fn map(bytes: Self::V, matrices: Self::V) -> Self::V;
     /// The byte products.
     unsafe fn mul(a: Self::V, b: Self::V) -> Self::V;
+    /// Four runs of eight words (`src[w]`, the group's blocks at eight consecutive positions)
+    /// transposed: byte `z` of quadword `8 w + c` is byte `c` of word `z` of run `w`.
+    unsafe fn transpose(src: &[*const u64; 4], out: &mut [u64; 32]);
 }
 
 struct Avx512;
@@ -215,6 +218,17 @@ impl Width for Avx512 {
     unsafe fn mul(a: __m512i, b: __m512i) -> __m512i {
         unsafe { _mm512_gf2p8mul_epi8(a, b) }
     }
+    #[inline(always)]
+    unsafe fn transpose(src: &[*const u64; 4], out: &mut [u64; 32]) {
+        unsafe {
+            // Byte `8 c + z` of the result is byte `8 z + c` of the run: one VPERMB an 8x8 transpose.
+            let idx = _mm512_loadu_si512(TRANSPOSE_8X8.as_ptr().cast());
+            for w in 0..4 {
+                let t = _mm512_permutexvar_epi8(idx, _mm512_loadu_si512(src[w].cast()));
+                _mm512_storeu_si512(out.as_mut_ptr().add(8 * w).cast(), t);
+            }
+        }
+    }
 }
 
 impl Width for Avx2 {
@@ -245,9 +259,34 @@ impl Width for Avx2 {
     unsafe fn mul(a: __m256i, b: __m256i) -> __m256i {
         unsafe { _mm256_gf2p8mul_epi8(a, b) }
     }
+    #[inline(always)]
+    unsafe fn transpose(src: &[*const u64; 4], out: &mut [u64; 32]) {
+        unsafe {
+            for w in 0..4 {
+                for c in 0..8 {
+                    let mut q = 0u64;
+                    for z in 0..8 {
+                        q |= (*src[w].add(z) >> (8 * c) & 0xff) << (8 * z);
+                    }
+                    out[8 * w + c] = q;
+                }
+            }
+        }
+    }
 }
 
-/// Which width this CPU runs, found once: AVX-512BW with GFNI, else AVX2 with GFNI, else none.
+/// The VPERMB indices of an 8x8 byte transpose: result byte `8 c + z` is source byte `8 z + c`.
+const TRANSPOSE_8X8: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        t[i] = ((i % 8) * 8 + i / 8) as u8;
+        i += 1;
+    }
+    t
+};
+
+/// Which width this CPU runs, found once: AVX-512BW and VBMI with GFNI, else AVX2 with GFNI, else none.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tier {
     Avx512,
@@ -259,7 +298,10 @@ fn tier() -> Option<Tier> {
     *TIER.get_or_init(|| {
         if !std::arch::is_x86_feature_detected!("gfni") || !std::arch::is_x86_feature_detected!("avx2") {
             None
-        } else if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
+        } else if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vbmi")
+        {
             Some(Tier::Avx512)
         } else {
             Some(Tier::Avx2)
@@ -323,53 +365,53 @@ unsafe fn add_products<W: Width, const F: usize>(dst: *mut u64, p: &[W::V; F]) {
 /// others, and their products added to the slots at `dst` ([`add_products`]): output `i`
 /// ([`mixed_points`]) to register `dst + i LANES`. The packs are four vectors of four, the high two
 /// variables across the vectors and the low two within. Plain loops and inlined functions only, so
-/// everything is compiled with the entry point's features.
+/// everything is compiled with the entry point's features; one call per combination `K`, so the
+/// small arrays live in registers.
 #[inline(always)]
 unsafe fn extend<W: Width, const F: usize>(values: &[*const u64; F], dst: *mut u64) {
     unsafe {
-        let zero = W::splat(0);
-        let at = |i: usize| dst.add(i * W::LANES);
-        for k in 0..9 {
-            let mut w = [[zero; F]; 4];
-            for l in 0..4 {
-                for f in 0..F {
-                    w[l][f] = combination::<W>(values[f], k, l);
-                }
-            }
-            if k >= 4 {
-                for l in 0..4 {
-                    add_products::<W, F>(at(4 * (k - 4) + l), &w[l]);
-                }
-            }
-            let mut low = [[zero; F]; 4];
-            for f in 0..F {
-                low[0][f] = W::xor(w[0][f], w[1][f]);
-                low[1][f] = W::xor(w[2][f], w[3][f]);
-                low[2][f] = W::xor(w[0][f], w[2][f]);
-                low[3][f] = W::xor(w[1][f], w[3][f]);
-            }
-            for l in 0..4 {
-                add_products::<W, F>(at(20 + 4 * k + l), &low[l]);
-            }
-            let mut all = [zero; F];
-            for f in 0..F {
-                all[f] = W::xor(low[0][f], low[1][f]);
-            }
-            add_products::<W, F>(at(56 + k), &all);
-        }
+        extend_k::<W, F, 0>(values, dst);
+        extend_k::<W, F, 1>(values, dst);
+        extend_k::<W, F, 2>(values, dst);
+        extend_k::<W, F, 3>(values, dst);
+        extend_k::<W, F, 4>(values, dst);
+        extend_k::<W, F, 5>(values, dst);
+        extend_k::<W, F, 6>(values, dst);
+        extend_k::<W, F, 7>(values, dst);
+        extend_k::<W, F, 8>(values, dst);
     }
 }
 
-/// Eight rows of 32 bytes transposed: byte `z` of quadword `b` is byte `b` of row `z`.
+/// [`extend`]'s outputs of combination `K` of the four vectors.
 #[inline(always)]
-fn transpose_bytes(rows: [[u64; 4]; 8]) -> [u64; 32] {
-    let mut out = [0u64; 32];
-    for (z, row) in rows.iter().enumerate() {
-        for (b, o) in out.iter_mut().enumerate() {
-            *o |= (row[b / 8] >> (8 * (b % 8)) & 0xff) << (8 * z);
+unsafe fn extend_k<W: Width, const F: usize, const K: usize>(values: &[*const u64; F], dst: *mut u64) {
+    unsafe {
+        let zero = W::splat(0);
+        let mut w = [[zero; F]; 4];
+        for l in 0..4 {
+            for f in 0..F {
+                w[l][f] = combination::<W>(values[f], K, l);
+            }
         }
+        if K >= 4 {
+            for l in 0..4 {
+                add_products::<W, F>(dst.add((4 * K.saturating_sub(4) + l) * W::LANES), &w[l]);
+            }
+        }
+        let mut low = [[zero; F]; 4];
+        let mut all = [zero; F];
+        for f in 0..F {
+            low[0][f] = W::xor(w[0][f], w[1][f]);
+            low[1][f] = W::xor(w[2][f], w[3][f]);
+            low[2][f] = W::xor(w[0][f], w[2][f]);
+            low[3][f] = W::xor(w[1][f], w[3][f]);
+            all[f] = W::xor(low[0][f], low[1][f]);
+        }
+        for l in 0..4 {
+            add_products::<W, F>(dst.add((20 + 4 * K + l) * W::LANES), &low[l]);
+        }
+        add_products::<W, F>(dst.add((56 + K) * W::LANES), &all);
     }
-    out
 }
 
 /// The weights' residues for one layer: per octet of positions (200) and half, the padded points'
@@ -458,7 +500,7 @@ pub(crate) fn group_sums(bs: &[Block], weights: &Weights, scratch: &mut Scratch)
     }
 }
 
-#[target_feature(enable = "avx512f,avx512bw,gfni,avx2")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,avx2")]
 unsafe fn group_sums_512(bs: &[Block], weights: &Weights, scratch: &mut Scratch) -> [Poly6; MIXED] {
     unsafe { group_sums_with::<Avx512, 6>(bs, weights, scratch) }
 }
@@ -480,24 +522,20 @@ unsafe fn group_sums_with<W: Width, const F: usize>(bs: &[Block], weights: &Weig
         let acc = scratch.acc.as_mut_ptr();
         let values = scratch.values.as_mut_ptr();
         let lanes = W::LANES;
-        for y in 0..5 {
-            for zo in 0..8 {
-                // Per `x`, the eight positions `64 (x + 5 y) + 8 zo + z`: byte `z` of quadword `2 q + h`
-                // is byte `h` of pack `q` at position `z`.
-                let mut bytes = [[0u64; 32]; 5];
-                let mut octets = [0usize; 5];
-                for x in 0..5 {
-                    let j0 = 64 * (x + 5 * y) + 8 * zo;
-                    let mut rows = [[0u64; 4]; 8];
-                    for z in 0..8 {
-                        for b in 0..4 {
-                            rows[z][b] = bs[b][j0 + z];
-                        }
+        // Register `m` of the points outermost: a pass over the group's rows touches only that
+        // register's sums (2 SLOTS registers) and weights, which stay in the first-level cache.
+        let mut bytes = [[0u64; 32]; 5];
+        let mut octets = [0usize; 5];
+        for m in 0..r {
+            for y in 0..5 {
+                for zo in 0..8 {
+                    // Per `x`, the eight positions `64 (x + 5 y) + 8 zo + z`: byte `z` of quadword
+                    // `2 q + h` is byte `h` of pack `q` at position `z`.
+                    for x in 0..5 {
+                        let j0 = 64 * (x + 5 * y) + 8 * zo;
+                        W::transpose(&[bs[0][j0..].as_ptr(), bs[1][j0..].as_ptr(), bs[2][j0..].as_ptr(), bs[3][j0..].as_ptr()], &mut bytes[x]);
+                        octets[x] = 8 * (x + 5 * y) + zo;
                     }
-                    bytes[x] = transpose_bytes(rows);
-                    octets[x] = 8 * (x + 5 * y) + zo;
-                }
-                for m in 0..r {
                     let ev0 = W::load(EVAL[0].as_ptr().add(lanes * m));
                     let ev1 = W::load(EVAL[1].as_ptr().add(lanes * m));
                     let mut w = [[W::splat(0); 5]; 2];
