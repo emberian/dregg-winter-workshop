@@ -10,6 +10,19 @@ word gates) reads the shift only through `srcBit`.
 
 namespace Dsig.Sheetpan
 
+/-- The source bit of destination bit `dst` under the `Rsm` packed as `op` whose run has block
+length `period`: `none` off the run, else the rotated, arithmetically shifted source bit. -/
+def rsmSrc (op dst period : Nat) : Option Nat :=
+  if (dst + 64 - op / 1048576 % 64) % period ≤ op / 67108864 % 64 then
+    some ((min (dst + op / 16384 % 64) 63 + op / 256 % 64) % 64)
+  else none
+
+theorem rsmSrc_lt {op dst period s : Nat} (h : rsmSrc op dst period = some s) : s < 64 := by
+  unfold rsmSrc at h
+  split at h
+  · cases h; exact Nat.mod_lt _ (by decide)
+  · cases h
+
 /-- `ShiftOp::unpack` then `ShiftOp::src_bit`: the source bit of destination
 bit `dst < 64`, `none` where the shift supplies zero; `none` for every `dst`
 when `op` is not a canonical packed shift. -/
@@ -34,13 +47,16 @@ def srcBit (op dst : Nat) : Option Nat :=
       else
         let lane := if hi.testBit 2 then lane - 1 else lane
         some ((lane + s % 32) % 32 + if hi.testBit 0 then 32 else 0)
-  | 16 => if hi == 0 && dst % 16 ≥ s then some (dst - s) else none
-  | _ => none
+  | t =>
+    -- `Rsm`: tag `0x80 | k`, `rot` at bit 8, `ash` at 14, `start` at 20, `lenm1` at 26
+    -- (`SlabShiftOp.pack`): the run's bit, then the rotated, arithmetically shifted source bit.
+    if 128 ≤ t ∧ t ≤ 134 ∧ op < 4294967296 then rsmSrc op dst (2 ^ (t - 128)) else none
 
 /-- `ShiftOp::unpack` accepts `op`. -/
 def opOk (op : Nat) : Bool :=
   let tag := op % 256
   let hi := op / 65536
-  op < 2 ^ 32 && (if tag == 0 then op == 0 else if tag ≤ 7 || tag == 16 then hi == 0 else tag == 8 && hi < 8)
+  op < 2 ^ 32 && (if tag == 0 then op == 0 else if tag ≤ 7 then hi == 0 else if tag == 8 then hi < 8
+    else 128 ≤ tag && tag ≤ 134)
 
 end Dsig.Sheetpan

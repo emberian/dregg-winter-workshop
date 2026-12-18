@@ -368,6 +368,12 @@ decreasing_by exact sub_succ_lt h
   let v := segVars H s
   eqIdx (b + v) (sub0 n v) (segOffset H s / pow2 v)
 
+/-- `Dsig.Sheetpan.rsmSrc` with `64` for `none`. -/
+@[inline] def rsmSrc (op dst period : UInt64) : UInt64 :=
+  if (dst + 64 - op / 1048576 % 64) % period ≤ op / 67108864 % 64 then
+    (min (dst + op / 16384 % 64) 63 + op / 256 % 64) % 64
+  else 64
+
 /-- `Dsig.Sheetpan.srcBit` with `64` for `none`. -/
 @[inline] def srcBit (op dst : UInt64) : UInt64 :=
   let tag := op % 256
@@ -389,7 +395,7 @@ decreasing_by exact sub_succ_lt h
       else
         let lane := if bit hi 2 then lane - 1 else lane
         (lane + s % 32) % 32 + (if bit hi 0 then 32 else 0)
-  else if tag == 16 then (if hi == 0 && dst % 16 ≥ s then dst - s else 64)
+  else if 128 ≤ tag && tag ≤ 134 && op < 4294967296 then rsmSrc op dst (1 <<< (tag - 128))
   else 64
 
 /-- `KeyWeight.shiftBilinear` with `rJ = (jb, jn)` and `rhoJ = (hb, hn)`. -/
