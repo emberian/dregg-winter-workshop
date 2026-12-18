@@ -6,8 +6,8 @@ import Dsig.Sidecar.P256Witness
 import Dsig.Sidecar.Bls.PairingWitness
 import Dsig.Sidecar.Bls.CertWitness
 
-/-! `lake exe sidecar-emit [dir]` (or `sidecar-emit ed25519-wire OUT WIRE ...`, the input vectors of
-every signature of captured blocks, `emitWire`): writes the prime-field sidecar circuits (`.qcir`, format in
+/-! `lake exe sidecar-emit [dir]` (or `sidecar-emit ed25519-batch [dir]`, the batch circuits only):
+writes the prime-field sidecar circuits (`.qcir`, format in
 `Dsig.Sidecar.QuadCircuit`) that `dsig-v2/crates/dsig-sidecar` loads, by default into
 `../crates/dsig-sidecar/circuits`. Each circuit's length and FNV-1a digest are pinned by
 `#guard`s next to its definition. `ed25519.qrun` is the Ed25519 circuit's run order
@@ -87,87 +87,7 @@ def blsKeys (_ : Unit) : IO (List (String × ByteArray)) := do
     ("bls_keys_sepolia.wit", Bls.Key.Witness.encodeAll vs), ("bls_cert_sepolia.wit", Bls.Key.Witness.encodeAll cs),
     ("bls_keys_1000.wit", Bls.Key.Witness.encodeAll ws), ("bls_cert_1000.wit", Bls.Key.Witness.encodeAll ds)]
 
-/-- A compact-u16 (Solana's short-vec length) at `i`: the value and the index after it. -/
-def shortVec (t : ByteArray) (i : Nat) : Except String (Nat × Nat) := do
-  let byte (j : Nat) : Except String Nat :=
-    if h : j < t.size then pure t[j].toNat else throw "a short-vec runs past the transaction"
-  let b0 ← byte i
-  if b0 < 0x80 then return (b0, i + 1)
-  let b1 ← byte (i + 1)
-  if b1 < 0x80 then return (b0 % 0x80 + b1 * 0x80, i + 2)
-  let b2 ← byte (i + 2)
-  return (b0 % 0x80 + (b1 % 0x80) * 0x80 + b2 * 0x4000, i + 3)
-
-/-- The signatures of one wire transaction as `(msg, key, sig)`, as `agave-transaction-view`
-frames it (`consensus/solcap/src/tx.rs`): legacy and v0 put a short-vec of signatures before the
-message (v0 behind a `0x80` prefix), whose header's first byte counts them and whose first keys
-sign; v1 (prefix `0x81`, SIMD-0385) is the message first, then its `header[0]` signatures, with
-the keys at byte 42 (version, header (3), config mask (4), blockhash (32), instruction count,
-key count). -/
-def txSignatures (t : ByteArray) : Except String (List (List UInt8 × List UInt8 × List UInt8)) := do
-  let at_ (j : Nat) : Except String Nat :=
-    if h : j < t.size then pure t[j].toNat else throw "the transaction ends early"
-  let part (a n : Nat) : List UInt8 := (t.extract a (a + n)).toList
-  if (← at_ 0) == 0x81 then
-    let nsig ← at_ 1
-    let nkeys ← at_ 41
-    if nsig > nkeys || t.size < 42 + 32 * nkeys + 64 * nsig then throw "v1: signer keys or signatures"
-    let m := t.size - 64 * nsig
-    let msg := part 0 m
-    return (List.range nsig).map fun j => (msg, part (42 + 32 * j) 32, part (m + 64 * j) 64)
-  let (nsig, p) ← shortVec t 0
-  let m := p + 64 * nsig
-  let h := if (← at_ m) == 0x80 then m + 1 else m
-  if (← at_ h) != nsig then throw "the header's signature count is not the transaction's"
-  let (nkeys, q) ← shortVec t (h + 3)
-  if nsig > nkeys || q + 32 * nkeys > t.size then throw "signer keys"
-  let msg := part m (t.size - m)
-  return (List.range nsig).map fun j => (msg, part (q + 32 * j) 32, part (p + 64 * j) 64)
-
-/-- Every signature of a block in `SVMWIRE1` form (`consensus/solcap/src/blockctx.rs` `wire`: the
-magic, then per transaction a `LE16` length and its wire bytes), in block order. -/
-def wireSignatures (b : ByteArray) : Except String (Array (List UInt8 × List UInt8 × List UInt8)) := do
-  unless (b.extract 0 8).toList == "SVMWIRE1".toUTF8.toList do throw "not an SVMWIRE1 file"
-  let mut o := 8
-  let mut out := #[]
-  for _ in [0:b.size] do
-    if o ≥ b.size then break
-    unless o + 2 ≤ b.size do throw s!"a length runs past the file at byte {o}"
-    let n := b[o]!.toNat + 256 * b[o + 1]!.toNat
-    unless o + 2 + n ≤ b.size do throw s!"the transaction at byte {o} runs past the file"
-    match txSignatures (b.extract (o + 2) (o + 2 + n)) with
-    | .ok sigs => out := sigs.foldl Array.push out
-    | .error e => throw s!"the transaction at byte {o}: {e}"
-    o := o + 2 + n
-  return out
-
-/-- `sidecar-emit ed25519-wire OUT WIRE [OUT WIRE ...]`: the Ed25519 circuit's input vector of every
-signature of the block in each `WIRE`, one after another, each checked to satisfy the circuit,
-into its `OUT`. Prints progress every 64 signatures. -/
-def emitWire (out wire : String) : IO UInt32 := do
-  let sigs ← IO.ofExcept (wireSignatures (← IO.FS.readBinFile wire))
-  let mut bytes := ByteArray.empty
-  for h : i in [0:sigs.size] do
-    let (msg, key, sig) := sigs[i]
-    let some a := Ed25519.Witness.witness msg key sig
-      | throw (IO.userError s!"{wire}: signature {i} does not decode")
-    unless checksVanish Ed25519.circuit a do
-      throw (IO.userError s!"{wire}: signature {i}'s input vector does not satisfy the circuit")
-    bytes := bytes ++ encodeWitness a
-    if (i + 1) % 64 == 0 then
-      IO.println s!"{wire}: {i + 1} of {sigs.size}"
-      (← IO.getStdout).flush
-  IO.FS.writeBinFile out bytes
-  IO.println s!"{out}: {sigs.size} signatures, {bytes.size} bytes, fnv1a64 {fnv1a64 bytes}"
-  return 0
-
 def main (args : List String) : IO UInt32 := do
-  if let "ed25519-wire" :: pairs := args then
-    let rec go : List String → IO UInt32
-      | out :: wire :: rest => do let _ ← emitWire out wire; go rest
-      | [] => pure 0
-      | _ => do IO.eprintln "usage: sidecar-emit ed25519-wire (OUT WIRE)..."; pure 2
-    return ← go pairs
   if let "ed25519-batch" :: rest := args then
     let dir := rest.headD "../crates/dsig-sidecar/circuits"
     IO.FS.createDirAll dir
