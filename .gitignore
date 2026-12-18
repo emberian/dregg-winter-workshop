@@ -433,6 +433,9 @@ dreggference/web/public/*.wasm
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_tmpl.pub
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_tmpl.slbc
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_tmpl.wit
+/dsig-v2/crates/dsig-sidecar/circuits/evm_sig_26651203.link.bits
+/dsig-v2/crates/dsig-sidecar/circuits/evm_sig_26651203.link.pub
+/dsig-v2/crates/dsig-sidecar/circuits/evm_sig_26651203.link.wit
 /dreggference/crates/dreggference-sdk/artifacts/evm/block_state.pub
 /dreggference/crates/dreggference-sdk/artifacts/evm/block_state.slcl
 /dreggference/crates/dreggference-sdk/artifacts/evm/block_state.wit
