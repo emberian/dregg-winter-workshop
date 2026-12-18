@@ -9,7 +9,8 @@
 //! `mle_window`, `window_sum`; compare from the hinted first difference: `firstDiff_of_hint`,
 //! `window_eq_of_rlc`).
 //!
-//! **Relation.** Each [`WindowPair`] states that `len` words of one segment from word `a.at` equal
+//! **Relation.** Each [`Fill`] states that `len` words from `w.at` all equal `value` (a set into a
+//! run; the expected sum is the verifier's, `r^at value Σ_{i<len} r^i`). Each [`WindowPair`] states that `len` words of one segment from word `a.at` equal
 //! `len` words of a segment (the same or another) from word `b.at`: a window of a run against a
 //! window of a run, or a lane's word against the run's word at the hinted index (a window of one).
 //!
@@ -75,10 +76,19 @@ pub struct WindowPair {
     pub len: usize,
 }
 
+/// `len` words from `w` all equal `value` (a set: `memset`, a zeroed buffer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fill {
+    pub w: At,
+    pub len: usize,
+    pub value: u64,
+}
+
 /// Window identities.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowCo {
     pairs: Vec<WindowPair>,
+    fills: Vec<Fill>,
     /// The segments the windows are on, ascending, with their word variables.
     segs: Vec<(SegId, usize)>,
 }
@@ -133,6 +143,15 @@ pub fn pow_prefix(z: &[BinExt], n: usize, r: BinExt) -> BinExt {
     }
 }
 
+/// `Σ_{i<n} r^i`, by halving: `G(2m) = G(m) (1 + r^m)`, `G(2m + 1) = G(2m) + r^(2m)`.
+fn geom(r: BinExt, n: usize) -> BinExt {
+    if n == 0 {
+        return BinExt::ZERO;
+    }
+    let half = geom(r, n / 2) * (BinExt::ONE ^ pow(r, n / 2));
+    if n % 2 == 1 { half ^ pow(r, n - 1) } else { half }
+}
+
 /// `c_j = X^(2^j)` in `GF(2^64)`, embedded.
 fn lane_c(j: usize) -> BinExt {
     BinExt::from_gf64(GF2_64(1u64 << (1 << j)))
@@ -140,22 +159,36 @@ fn lane_c(j: usize) -> BinExt {
 
 impl WindowCo {
     /// Pairs whose windows fit their segments.
-    pub fn new(layout: &Layout, pairs: Vec<WindowPair>) -> Result<Self, WindowError> {
+    pub fn new(layout: &Layout, pairs: Vec<WindowPair>, fills: Vec<Fill>) -> Result<Self, WindowError> {
         let mut segs: Vec<(SegId, usize)> = Vec::new();
-        for p in &pairs {
-            for w in [p.a, p.b] {
-                let vars = layout.segments().get(w.seg.0).ok_or(WindowError::Shape)?.vars;
-                let wv = vars.checked_sub(BIT_VARS).ok_or(WindowError::Shape)?;
-                if !w.at.checked_add(p.len).is_some_and(|e| e <= 1 << wv) {
-                    return Err(WindowError::Shape);
-                }
-                if !segs.iter().any(|&(s, _)| s == w.seg) {
-                    segs.push((w.seg, wv));
-                }
+        let windows = pairs.iter().flat_map(|p| [(p.a, p.len), (p.b, p.len)]).chain(fills.iter().map(|f| (f.w, f.len)));
+        for (w, len) in windows {
+            let vars = layout.segments().get(w.seg.0).ok_or(WindowError::Shape)?.vars;
+            let wv = vars.checked_sub(BIT_VARS).ok_or(WindowError::Shape)?;
+            if !w.at.checked_add(len).is_some_and(|e| e <= 1 << wv) {
+                return Err(WindowError::Shape);
+            }
+            if !segs.iter().any(|&(s, _)| s == w.seg) {
+                segs.push((w.seg, wv));
             }
         }
         segs.sort_by_key(|&(s, _)| s.0);
-        Ok(Self { pairs, segs })
+        Ok(Self { pairs, fills, segs })
+    }
+
+    pub fn fills(&self) -> &[Fill] {
+        &self.fills
+    }
+
+    /// What the segments' sums add to: `Σ_f beta^(#pairs + f) r^at value Σ_{i<len} r^i`
+    /// (`SpanRlc.rlc_replicate_succ`), zero for pairs.
+    fn target(&self, r: BinExt, beta: BinExt) -> BinExt {
+        let mut g = pow(beta, self.pairs.len());
+        self.fills.iter().fold(BinExt::ZERO, |acc, f| {
+            let term = g * pow(r, f.w.at) * BinExt::from_gf64(GF2_64(f.value)) * geom(r, f.len);
+            g *= beta;
+            acc ^ term
+        })
     }
 
     pub fn pairs(&self) -> &[WindowPair] {
@@ -163,9 +196,12 @@ impl WindowCo {
     }
 
     fn bind(&self, t: &mut BinTranscript) -> (BinExt, BinExt) {
-        let mut words = vec![self.pairs.len() as u64];
+        let mut words = vec![self.pairs.len() as u64, self.fills.len() as u64];
         for p in &self.pairs {
             words.extend([p.a.seg.0 as u64, p.a.at as u64, p.b.seg.0 as u64, p.b.at as u64, p.len as u64]);
+        }
+        for f in &self.fills {
+            words.extend([f.w.seg.0 as u64, f.w.at as u64, f.len as u64, f.value]);
         }
         t.absorb_words(LABEL, &words);
         (t.challenge_ext(), t.challenge_ext())
@@ -181,6 +217,12 @@ impl WindowCo {
                 if w.seg == seg {
                     out.push((w.at, p.len, g * pow(r, other.at)));
                 }
+            }
+            g *= beta;
+        }
+        for f in &self.fills {
+            if f.w.seg == seg {
+                out.push((f.w.at, f.len, g));
             }
             g *= beta;
         }
@@ -265,7 +307,7 @@ impl CoVerifier for WindowCo {
         }
         let (r, beta) = self.bind(t);
         t.absorb_ext(LABEL_SUMS, &proof.sums);
-        if proof.sums.iter().fold(BinExt::ZERO, |a, &b| a ^ b) != BinExt::ZERO {
+        if proof.sums.iter().fold(BinExt::ZERO, |a, &b| a ^ b) != self.target(r, beta) {
             return Err(WindowError::Sum);
         }
         let mut claims = Vec::with_capacity(self.segs.len());
@@ -346,7 +388,30 @@ mod tests {
         if differ {
             words[layout.word_range(runs).start + 900 + 77] ^= 1 << 40;
         }
-        (layout.clone(), words, WindowCo::new(&layout, pairs).unwrap())
+        let fills = vec![Fill { w: at(runs, 200), len: 60, value: 0 }, Fill { w: at(lanes, 12), len: 3, value: 0xfeed }];
+        for f in &fills {
+            let base = layout.word_range(f.w.seg).start + f.w.at;
+            words[base..base + f.len].fill(f.value);
+        }
+        (layout.clone(), words, WindowCo::new(&layout, pairs, fills).unwrap())
+    }
+
+    /// A set whose run holds one other word does not verify.
+    #[test]
+    fn a_fill_with_one_other_word_does_not_verify() {
+        let (layout, mut words, co) = setup(false);
+        let runs = layout.id("runs").unwrap();
+        words[layout.word_range(runs).start + 259] = 1;
+        assert!(roundtrip_with(layout, words, co).is_err());
+    }
+
+    #[test]
+    fn geom_is_the_sum_of_powers() {
+        let mut rng = XofRng::from_seed([3; 32]);
+        let r = random_ext(&mut rng);
+        for n in 0..40 {
+            assert_eq!(geom(r, n), (0..n).fold(BinExt::ZERO, |a, i| a ^ pow(r, i)));
+        }
     }
 
     /// A lane's hinted word that is not the run's word is caught across segments.
