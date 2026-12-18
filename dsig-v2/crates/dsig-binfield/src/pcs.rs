@@ -1408,9 +1408,11 @@ impl BinProverState {
     }
 
     /// Stage 0's opening at the fiber indices `queries` (sorted, distinct).
-    pub(crate) fn open_stage0(&self, queries: &[usize]) -> TreeOpening {
+    pub(crate) fn open_stage0<E: ChallengeField>(&self, queries: &[usize]) -> TreeOpening<E> {
         if let Some(accel) = &self.accel {
-            return accel.with(|a| a.open_stage0(queries));
+            // Stage 0 opens `GF(2^64)` fibers only, the same at every field.
+            let o = accel.with(|a| a.open_stage0(queries));
+            return TreeOpening { base_fibers: o.base_fibers, ext_fibers: Vec::new(), siblings: o.siblings };
         }
         let f0 = 1usize << self.params.fold_schedule[0];
         let mut base_fibers = Vec::with_capacity(queries.len() * f0);
@@ -4512,7 +4514,7 @@ mod tests {
         let mut rng = SplitMix64::new(1920);
         let shapes = [
             BinPcsParams::new(15, 2, 3, BinTarget::Everyday80).unwrap(),
-            BinPcsParams::new_with_schedule(18, 2, vec![4, 3], 6, BinTarget::Everyday80, 0).unwrap(),
+            BinPcsParams::new(18, 2, 3, BinTarget::Everyday80).unwrap(),
         ];
         for params in shapes {
             let n = params.bit_vars;
