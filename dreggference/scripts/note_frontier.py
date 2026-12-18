@@ -19,10 +19,55 @@ The one-block lock proposal needs its own note version. Existing notes use
 two blocks. No proof of typed policy satisfaction is included here.
 """
 import gzip
+from math import expm1, log1p
 from pathlib import Path
 import struct
+from typing import NamedTuple
 
-from opening_budget import estimate, room
+# Opening-size model carried over from opening_budget.py, retired in 11aa17576.
+# Only estimate and room are used here.
+
+
+class Parts(NamedTuple):
+    paths: float
+    samples: float
+    coefficients: int
+
+
+def occupied(depth, queries):
+    """Expected occupied nodes under independent uniform sampling with replacement."""
+    if depth == 0:
+        return 1.0
+    n = 1 << depth
+    return -n * expm1(queries * log1p(-1 / n))
+
+
+def staged(r, folds, queries, digest=48):
+    """Fixed rate, merged paths. Count only coefficients, samples and siblings."""
+    height = 14 + r
+    nodes = [occupied(i, queries) for i in range(height + 1)]
+    paths = samples = 0
+    for stage, k in enumerate(folds):
+        height -= k
+        paths += digest * sum(2 * nodes[i] - nodes[i + 1] for i in range(height))
+        if stage == 0:
+            # pcs_reduced.rs supports one stage of width 8 to 256 words.
+            pivots = 5 if len(folds) == 1 and k >= 3 else 0
+            samples = 8 * (2**k - pivots) * nodes[height]
+        else:
+            # pcs.rs for_each_inner_symbol omits symbols computed in the last stage.
+            samples += 40 * (2**k * nodes[height] - nodes[height + k])
+    return Parts(paths, samples, 40 * (2**(height - r) + 1))
+
+
+def estimate(r, k, queries, digest=48):
+    return staged(r, (k,), queries, digest)
+
+
+def room(k, queries):
+    """Necessary UniformPlan capacity at 16 wholly random rows."""
+    pad = 1 << (queries + 1).bit_length()  # round (queries + 2) up to a power of two
+    return max(0, 2**k - 16) * max(0, 2**(14 - k) - pad)
 
 ARTIFACT = Path(__file__).resolve().parents[1] / (
     "crates/dreggference-wire/artifacts/pool5_joinsplit_evm_d16_q.jsp.gz"
