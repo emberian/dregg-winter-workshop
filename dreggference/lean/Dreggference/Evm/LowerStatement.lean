@@ -370,6 +370,12 @@ def ReqsHold (P : PathSpec) (vs : List (BitVec 64)) (env : Env) : Prop :=
     (Bytes.keccak (memBytes env h (pubNat vs (P.nrb + j)) (pubNat vs (P.nrb + P.nr + j)))).toNat =
       pubNat vs (P.nrb + 2 * P.nr + j)
 
+/-- `ReqsHold` for the requests of memories at most `T` writes over their root. -/
+def ReqsHoldTo (P : PathSpec) (vs : List (BitVec 64)) (env : Env) (T : Nat) : Prop :=
+  ∀ j h x l, P.plan.reqs[j]? = some (h, x, l) → h.depth ≤ T →
+    (Bytes.keccak (memBytes env h (pubNat vs (P.nrb + j)) (pubNat vs (P.nrb + P.nr + j)))).toNat =
+      pubNat vs (P.nrb + 2 * P.nr + j)
+
 /-- A plan without range requests asks nothing of them. -/
 theorem ReqsHold.of_nil {P : PathSpec} (h : P.plan.reqs = []) (vs : List (BitVec 64)) (env : Env) :
     ReqsHold P vs env := fun j hm x l hj => by rw [h] at hj; cases hj
@@ -425,7 +431,8 @@ theorem path_run_concl {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
   exact ⟨hrun, hc⟩
 
 /-- **The staged checks of a path circuit.** As `path_run_concl`, from the published words with the
-memory records only of memories at most `T` writes over their root (`MemsHoldTo`): every base and
+memory records and range requests only of memories at most `T` writes over their root
+(`MemsHoldTo`, `ReqsHoldTo`): every base and
 output of stage at most `T` is right. -/
 theorem path_staged (P : PathSpec) {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.length = P.size)
     (hP : ∀ env T, PathHypTo w env P pub T → StagedConcl w env P pub T) (env : Env) (T : Nat)
@@ -434,14 +441,14 @@ theorem path_staged (P : PathSpec) {w : Nat → BitVec 64} (pub : List WWord) (h
     (hreads : ∀ j, j < P.nl → (env.store (Nat.toU256 (pubNat (pub.map (·.val w)) (P.nb + j)))).toNat =
       pubNat (pub.map (·.val w)) (P.nb + P.nl + j))
     (hcds : CdsHold P (pub.map (·.val w)) env) (hmems : MemsHoldTo P (pub.map (·.val w)) env T)
-    (hreqs : ReqsHold P (pub.map (·.val w)) env) :
+    (hreqs : ReqsHoldTo P (pub.map (·.val w)) env T) :
     StagedConcl w env P pub T := by
   have hsize : P.size =
       4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length + P.fins.length +
         2 * P.plan.cds.length + 2 * P.plan.mems.length + 3 * P.plan.reqs.length) := rfl
   have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
   refine hP env T ⟨fun e' c hm => ?_, fun k kc vc hm => ?_, hdefs, fun b o kc vc hm => ?_, fun x kc vc hm hd => ?_,
-    fun x oc lc ac hm _ => ?_⟩
+    fun x oc lc ac hm hd => ?_⟩
   · obtain ⟨j, hj, rfl⟩ := mkIns_get hm
     have hjl : j < P.plan.base.length := (List.getElem?_eq_some_iff.mp hj).1
     refine ⟨chunk_length _ _ (by rw [hlen, hsize]; omega), ?_⟩
@@ -461,7 +468,7 @@ theorem path_staged (P : PathSpec) {w : Nat → BitVec 64} (pub : List WWord) (h
   · obtain ⟨j, hj, rfl, rfl, rfl⟩ := mem_mkReqs hm
     obtain ⟨h, x, l⟩ := x
     rw [hch, hch, hch]
-    exact (hreqs j h x l hj).symm
+    exact (hreqs j h x l hj hd).symm
 
 /-- **What a path circuit's conclusion says about the run.** The words `pub` of a path circuit
 (`lowerPath`, or the same body inside a larger circuit), with values `vs`: if for every

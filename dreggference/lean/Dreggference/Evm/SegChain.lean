@@ -300,11 +300,12 @@ base). -/
 def chainTree (feats : List Feature) (code : ByteArray) : List Stage → Option Tree :=
   chainTreeOf (keyCfg feats code) (codeTable code) (segPlan feats code)
 
-/-- Every instance's memory records hold: each published entry memory word is its snapshot's word
-(`MemsHold`). The frame's read/write table gives it for a frame entered with an empty memory
+/-- Every instance's memory records and range requests hold: each published entry memory word is
+its snapshot's word (`MemsHold`), each request answer the hash of its range (`ReqsHold`). The frame's read/write table gives it for a frame entered with an empty memory
 (`chain_mems`, `SegFrame.chain_run`). -/
 def MemsOk (feats : List Feature) (code : ByteArray) (env : Env) (ss : List Stage) : Prop :=
-  ∀ s ∈ ss, ∀ p, segPlan feats code s.start = some p → MemsHold p.spec s.pubIo (env.comap (s.base + ·))
+  ∀ s ∈ ss, ∀ p, segPlan feats code s.start = some p →
+    MemsHold p.spec s.pubIo (env.comap (s.base + ·)) ∧ ReqsHold p.spec s.pubIo (env.comap (s.base + ·))
 
 /-- **A chain of instances describes the frame's run from its first entry.** For every environment
 of a frame that runs `code` at a fork with `feats`, if the receiver's checks hold (`SegChain`; who
@@ -324,7 +325,7 @@ theorem chain_cont {feats : List Feature} {code : ByteArray} {env : Env} (hcode 
     obtain ⟨p', hp', -, hall⟩ := segKey_inst hsat
     rw [hp, Option.some.injEq] at hp'
     subst hp'
-    have hc := (hall s.base env hcode hf (hi.rest.hyp (hms s List.mem_cons_self p hp))).2
+    have hc := (hall s.base env hcode hf (hi.rest.hyp (hms s List.mem_cons_self p hp).1 (hms s List.mem_cons_self p hp).2)).2
     rw [hcut] at hc
     have h2 := hc (s.depth - p.depth) (by have := hi.deep; have := hi.room; omega)
     rwa [Nat.add_sub_cancel' hi.deep] at h2
@@ -334,7 +335,7 @@ theorem chain_cont {feats : List Feature} {code : ByteArray} {env : Env} (hcode 
     obtain ⟨p', hp', -, hall⟩ := segKey_inst hsat
     rw [hp, Option.some.injEq] at hp'
     subst hp'
-    obtain ⟨hout, hc⟩ := hall s.base env hcode hf (hi.rest.hyp (hms s List.mem_cons_self p hp))
+    obtain ⟨hout, hc⟩ := hall s.base env hcode hf (hi.rest.hyp (hms s List.mem_cons_self p hp).1 (hms s List.mem_cons_self p hp).2)
     rw [hcut] at hc
     obtain ⟨st', hst', hs', -, hcont⟩ := hc
     cases hk : chainTreeOf (keyCfg feats code) (codeTable code) (segPlan feats code) (s' :: rest) with

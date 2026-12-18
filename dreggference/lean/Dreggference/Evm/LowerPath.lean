@@ -198,14 +198,17 @@ def Data.planWin (dfd : List Nat) (rec : Bool) (s : Nat) : Data → Nat → Plan
     let st' := match b.litOf? with | some _ => st | none => b.planS dfd rec st
     xs.planWin dfd rec s (p + l) (h.planWords dfd rec (baseForm b).1 (winDisps ((baseForm b).2 + c) l) st')
 /-- Plan the memory words at the displacements `ds` over the base `bo`: the entry records they
-reach, and what each write over them reads, as `memWordW` reads them: with `rec`, a word whose form
+reach (a memory a copy of a length that is not a literal wrote, `Mem.copy`, is read through
+records too: the frame's table holds the copy's words), and what each write over them reads, as `memWordW` reads them: with `rec`, a word whose form
 is undecided against a window word of a write is a record of the memory up to that write (a read of
 the table at that time); else a write decided to miss the word is passed over, one decided to fill
 it gives it from its data alone (`winHit`), and any other is read through. -/
 def Mem.planWords (dfd : List Nat) (rec : Bool) (bo : Option Expr) (ds : List Nat) :
     Mem → Plan × List Expr → Plan × List Expr
-  | .zero, st | .copy .., st => st
+  | .zero, st => st
   | .entry b, st => (ds.foldl (fun pl d => { pl with mems := addMem pl.mems (.entry b, bo, d) }) st.1, st.2)
+  | .copy h c s o l, st =>
+    (ds.foldl (fun pl d => { pl with mems := addMem pl.mems (.copy h c s o l, bo, d) }) st.1, st.2)
   | .write h c o d, st =>
     let here := if rec then ds.filter (fun D => undecided bo D c o d) else []
     let rest := if rec then ds.filter (fun D => !undecided bo D c o d) else ds

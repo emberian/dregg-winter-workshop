@@ -114,18 +114,23 @@ structure MemTable where
   fin : List ((Nat × Nat) × Nat) := []
   t0 : Nat := 0
   other : List (Access (Nat × Nat) Nat) := []
+  /-- The table's own words at the aligned words of each instance's range requests
+  (`Seg.instSteps`), by instance, request and address. -/
+  rv : Stage × SegPlan → Nat → Nat → Nat := fun _ _ _ => 0
 
 /-- **The table holds of a frame's instances** `ps` in `env`: the table is valid over the instances'
 accesses in program order (`instSteps`: the records the receiver derives from each instance's
 published words and route map, `FrameMem.frameOps`), with its own words read before each write, and
-the other frames' accesses; those use other frames' keys; and every key of the frame starts at zero
-or absent (the table's zero cells). -/
+the other frames' accesses; those use other frames' keys; every key of the frame starts at zero
+or absent (the table's zero cells); and each range request's published answer is Keccak-256 of the
+bytes its step reads (`KeccakReqs`, the Keccak coprocessor's statement). -/
 def MemTable.Holds (tb : MemTable) (env : Env) (ps : List (Stage × SegPlan)) : Prop :=
   (∃ steps : List (Step Nat),
-    steps.map stripStep = (ps.flatMap fun x => instSteps env x.1.base x.2 x.1.pubIo).map stripStep ∧
+    steps.map stripStep = (ps.flatMap fun x => instSteps env x.1.base x.2 x.1.pubIo (tb.rv x)).map stripStep ∧
     Valid tb.init (accs tb.t0 (frameOps (fun A => (tb.frame, A)) steps) ++ tb.other) tb.fin) ∧
   (∀ a ∈ tb.other, a.key.1 ≠ tb.frame) ∧
-  (∀ A, lookup tb.init (tb.frame, A) = none ∨ lookup tb.init (tb.frame, A) = some 0)
+  (∀ A, lookup tb.init (tb.frame, A) = none ∨ lookup tb.init (tb.frame, A) = some 0) ∧
+  (∀ x ∈ ps, KeccakReqs x.2 x.1.pubIo (tb.rv x))
 
 /-- **The table gives every instance's memory records** of a chain entered with an empty memory. -/
 theorem chain_memsOk {feats : List Feature} {code : ByteArray} {env : Env} {s : Stage}
@@ -136,10 +141,10 @@ theorem chain_memsOk {feats : List Feature} {code : ByteArray} {env : Env} {s : 
   obtain ⟨ps', hps', hfirst, hrs, hlink⟩ := chain_planned rest s h
   rw [hps] at hps'
   cases hps'
-  obtain ⟨⟨steps, hsteps, hv⟩, hother, hinit⟩ := htb
+  obtain ⟨⟨steps, hsteps, hv⟩, hother, hinit, hk⟩ := htb
   have hkh := chain_mems (feats := feats) (code := code) ps
     (fun x hx => hacc x.1 (planned_mem hps x hx).1) (fun x hx => (planned_mem hps x hx).2)
-    hlink (fun h0 => by rw [hfirst h0]; exact hmem) hrs (fun A => (tb.frame, A))
+    hlink (fun h0 => by rw [hfirst h0]; exact hmem) hrs tb.rv hk (fun A => (tb.frame, A))
     (fun A B h => (Prod.mk.inj h).2) steps hsteps hv
     (fun a ha A he => hother a ha (by rw [he])) hinit
   intro x hx p hp
@@ -147,7 +152,7 @@ theorem chain_memsOk {feats : List Feature} {code : ByteArray} {env : Env} {s : 
   have hq' := (planned_mem hps _ hq).2
   rw [hp, Option.some.injEq] at hq'
   subst hq'
-  exact (hkh _ hq).mems
+  exact ⟨(hkh _ hq).mems, (hkh _ hq).reqs⟩
 
 /-- **A frame of instances from its first instruction.** A chain whose first stage is the block at
 pc 0 with no words, entered with an empty memory (the read/write table's first snapshot), whose

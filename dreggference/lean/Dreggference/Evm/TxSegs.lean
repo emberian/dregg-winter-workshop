@@ -334,17 +334,25 @@ def handWordsB (w : Nat → U256) (next : Nat) : Handoff → Bool
   | .jumpi true => w 0 == next.toU256 && w 1 != 0
   | .jumpi false => w 1 == 0
 
+/-- The words a range request's step reads, as the run has them: the lifted memory's words of
+request `j`'s memory at the instance's base (`Seg.mw`). -/
+def reqWords (env : Env) (b : Nat) (p : SegPlan) (j A : Nat) : Nat :=
+  match p.spec.plan.reqs[j]? with
+  | some (h, _, _) => mw (env.comap (b + ·)) h A
+  | none => 0
+
 /-- **The frame's read/write table on the run** (`Seg.MemTable.Holds`): the instances' records in
 program order (`Seg.instSteps`: each instance's entry reads, its writes, its cut reads, as the
-receiver derives them from the published words and route maps), run through a table whose words
-start at zero: every read finds the word the table holds, and every write sets its word. Returns
-whether every read held, the reads and writes, and the first read that did not. -/
+receiver derives them from the published words and route maps; each range request's step reads the
+lifted memory's words at its aligned words, `reqWords`), run through a table whose words start at
+zero: every read finds the word the table holds, and every write sets its word. Returns whether
+every read held, the reads and writes, and the first read that did not. -/
 def tableRun (env : Env) (ps : List (Stage × SegPlan)) : Bool × Nat × Nat × String := Id.run do
   let mut m : Std.HashMap Nat Nat := {}
   let mut nr := 0
   let mut nw := 0
   for (s, p) in ps do
-    for st in instSteps env s.base p s.pubIo do
+    for st in instSteps env s.base p s.pubIo (reqWords env s.base p) do
       for (A, v) in st.reads do
         nr := nr + 1
         if m.getD A 0 != v then
