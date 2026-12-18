@@ -6,13 +6,14 @@
 // and reduced once (bx_reduce).
 //
 // The includer defines BX_LANES (its workgroup size) before including; invocation `slot` (its
-// local index) owns BX_SLOTS tables (default 2), laid out entry-major so a subgroup's loads of one
-// entry index spread over the LDS banks. With two, successive points alternate tables so one
-// table's build overlaps the other's comb (16 KiB a 64-invocation workgroup; one table halves the
-// LDS and doubles the workgroups a compute unit can hold).
+// local index) owns BX_SLOTS tables (default 1: 8 KiB a 64-invocation workgroup), laid out
+// entry-major so a subgroup's loads of one entry index spread over the LDS banks. With two,
+// successive points alternate tables so one table's build can overlap the other's comb, at twice
+// the LDS and half the workgroups a compute unit holds; measured alone (field_bench) one slot is
+// faster on both drivers (1.41 against 1.02 G products/s on AMDVLK, 1.24 against 1.03 on RADV).
 
 #ifndef BX_SLOTS
-#define BX_SLOTS 2u
+#define BX_SLOTS 1u
 #endif
 
 shared uint64_t bx_tab[BX_SLOTS * 16u * BX_LANES];
