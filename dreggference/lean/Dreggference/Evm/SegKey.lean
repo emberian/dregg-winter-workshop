@@ -51,7 +51,7 @@ entry words it reads and the bytes written (`memWordW`). Literal and handed-in r
 not published (`segOuts` publishes the computed ones, `pubWords`).
 
 The circuit checks every write base that is not zero to be a multiple of 32 below `2^128`
-(`memConds`, two conditions per base), so the record addresses are aligned and exactly cover the
+(`memBases`, three rows each: `PathSpec.bases`), so the record addresses are aligned and exactly cover the
 written words; a template whose cut memory is not over its entry memory, whose literal record
 displacements are not below `2^127`, or that reads an entry snapshot other than its own, has no key
 (`memOk`). -/
@@ -115,11 +115,6 @@ def memBases : Mem → List Expr
     if d.size = 0 ∨ isZeroBase c = true ∨ l.any (·.beqP c) = true then l else l ++ [c]
   | _ => []
 
-/-- **The conditions on the write bases**: each is a multiple of 32 (`31 AND c` is zero) below
-`2^128`. -/
-def memConds (h : Mem) : List (Expr × Bool) :=
-  (memBases h).flatMap fun c => [(.op2 .and (.lit 31) c, false), (.op2 .lt c (.lit (2 ^ 128)), true)]
-
 /-- A cut memory the frame's table can take: over the entry memory, its literal displacements below
 `2^127`. -/
 def cutOk (h : Mem) : Bool :=
@@ -148,9 +143,9 @@ structure SegPlan where
   tree : Tree
   cut : Option Stuck
   conds : List (Expr × Bool)
-  /-- The conditions on the cut memory's write bases (`memConds`; none where the block ends the
-  frame), checked beside `conds`. -/
-  mconds : List (Expr × Bool)
+  /-- The cut memory's write bases (`memBases`; none where the block ends the frame), which the
+  circuit checks to be multiples of 32 below `2^128` (`PathSpec.bases`). -/
+  mbases : List Expr
   path : Tree
   spec : PathSpec
   data : Data
@@ -168,11 +163,11 @@ def planTree (depth : Nat) (t : Tree) (c : Option Stuck) : Option SegPlan :=
     | none => none
     | some (_, d, _) =>
       match c with
-      | none => if snapOk (specOf cs t') then some ⟨depth, t, c, cs, [], t', specOf cs t', d⟩ else none
+      | none => if snapOk (specOf cs t' []) then some ⟨depth, t, c, cs, [], t', specOf cs t' [], d⟩ else none
       | some st =>
         if d = cutData st.state depth ∧ cutOk st.state.mem = true ∧
-            snapOk (specOf (cs ++ memConds st.state.mem) t') = true then
-          some ⟨depth, t, c, cs, memConds st.state.mem, t', specOf (cs ++ memConds st.state.mem) t', d⟩
+            snapOk (specOf cs t' (memBases st.state.mem)) = true then
+          some ⟨depth, t, c, cs, memBases st.state.mem, t', specOf cs t' (memBases st.state.mem), d⟩
         else none
 
 /-- Lift the block of `code` at `start` from the segment entry and plan it; `none` where the
@@ -186,9 +181,9 @@ def segPlan (feats : List Feature) (code : ByteArray) (start : Nat) : Option Seg
 theorem planTree_spec {depth : Nat} {t : Tree} {c : Option Stuck} {p : SegPlan}
     (h : planTree depth t c = some p) :
     p.depth = depth ∧ p.tree = t ∧ p.cut = c ∧ t.walk [] = some (p.conds, p.path) ∧
-      p.spec = specOf (p.conds ++ p.mconds) p.path ∧ (∃ o n, p.path.ends = some (o, p.data, n)) ∧
-      snapOk p.spec = true ∧ (c = none → p.mconds = []) ∧
-      ∀ st, c = some st → p.data = cutData st.state depth ∧ p.mconds = memConds st.state.mem ∧
+      p.spec = specOf p.conds p.path p.mbases ∧ (∃ o n, p.path.ends = some (o, p.data, n)) ∧
+      snapOk p.spec = true ∧ (c = none → p.mbases = []) ∧
+      ∀ st, c = some st → p.data = cutData st.state depth ∧ p.mbases = memBases st.state.mem ∧
         cutOk st.state.mem = true := by
   unfold planTree at h
   split at h
@@ -201,7 +196,7 @@ theorem planTree_spec {depth : Nat} {t : Tree} {c : Option Stuck} {p : SegPlan}
       · split at h
         · rename_i hs
           cases h
-          exact ⟨rfl, rfl, rfl, hw, by simp, ⟨o, n, he⟩, hs, (fun _ => rfl), (fun st h => by cases h)⟩
+          exact ⟨rfl, rfl, rfl, hw, rfl, ⟨o, n, he⟩, hs, (fun _ => rfl), (fun st h => by cases h)⟩
         · cases h
       · split at h
         · rename_i st hd
@@ -213,14 +208,14 @@ theorem planTree_spec {depth : Nat} {t : Tree} {c : Option Stuck} {p : SegPlan}
 theorem segPlan_spec {feats : List Feature} {code : ByteArray} {start : Nat}
     {p : SegPlan} (h : segPlan feats code start = some p) :
     p.depth = segDepth (codeTable code).getOp start ∧
-    p.tree.walk [] = some (p.conds, p.path) ∧ p.spec = specOf (p.conds ++ p.mconds) p.path ∧
+    p.tree.walk [] = some (p.conds, p.path) ∧ p.spec = specOf p.conds p.path p.mbases ∧
     (∃ o n, p.path.ends = some (o, p.data, n)) ∧ snapOk p.spec = true ∧
     match p.cut with
     | none => segLift (keyCfg feats code) (codeTable code).getOp (codeTable code).jumpOk start p.depth = .ok p.tree ∧
-        p.mconds = []
+        p.mbases = []
     | some st => segLift (keyCfg feats code) (codeTable code).getOp (codeTable code).jumpOk start p.depth = .error st ∧
         st.why = .fuel ∧ p.tree = st.pre (cutLeaf st.state p.depth) ∧ p.data = cutData st.state p.depth ∧
-        p.mconds = memConds st.state.mem ∧ cutOk st.state.mem = true := by
+        p.mbases = memBases st.state.mem ∧ cutOk st.state.mem = true := by
   unfold segPlan at h
   dsimp only at h
   split at h
@@ -256,7 +251,7 @@ words are `pubIo` (`KeyHyp`):
 * where the block reaches its cut `st` (a fuel stop), the lowered tree is the template's tree
   before the cut followed by `cutLeaf` and the path returns exactly `cutData` (so the outputs end
   with `segOuts st.state p.depth`: the computed stack words, then the computed words of the memory
-  records), the cut memory's write bases are multiples of 32 below `2^128` (`memConds`); and for every
+  records), the cut memory's write bases are multiples of 32 below `2^128` (`memBases`); and for every
   `k` with `p.depth + k + blockLen ≤ 1024`, the template tree followed by any tree that describes
   the run from the cut state with the `k` deeper entry words below its stack describes the run
   from every frame state that is the entry with `p.depth + k` words (`Cont`);
@@ -283,7 +278,7 @@ theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat}
         (∀ e0, p.tree.run env e0 = p.path.run env e0) ∧
         match p.cut with
         | some st => p.tree = st.pre (cutLeaf st.state p.depth) ∧ p.data = cutData st.state p.depth ∧
-            CondsHold env (memConds st.state.mem) ∧
+            (∀ c ∈ memBases st.state.mem, (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128) ∧
             ∀ k, p.depth + k + blockLen (codeTable code).getOp start ≤ 1024 → ∀ kt,
               Cont env (st.state.extend (extAtoms 0 p.depth k)) kt →
               Cont env (segEntry start (p.depth + k)) (st.pre kt)
@@ -300,8 +295,7 @@ theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat}
     refine ⟨p, rfl, hd, ?_⟩
     refine keyOf_carries _ pubIo _ (fun w hsat => ?_) w hsat
     intro env hcode hf hyp
-    have hcov : CondsCover p.spec (p.conds ++ p.mconds) := hspec ▸ specOf_cover (p.conds ++ p.mconds) p.path
-    have hcs : CondsCover p.spec p.conds := fun env hc hdf c hm => hcov env hc hdf c (List.mem_append_left _ hm)
+    have hcs : CondsCover p.spec p.conds := hspec ▸ specOf_cover p.conds p.path p.mbases
     obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w p.spec) hsat
     generalize ((lowerPath p.spec).run SlabSt.empty).1 = pub at hpub hP
     have hvals : pubIo = pub.words.map (·.val w) := hpub
@@ -318,7 +312,8 @@ theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat}
       | some st =>
         rw [hpc] at hcut
         obtain ⟨hl, hfuel, ht, hdata, hm, -⟩ := hcut
-        exact ⟨ht, hdata, fun c hc => hcov env hconc.conds hyp.defs c (List.mem_append_right _ (hm ▸ hc)),
+        have hb : p.spec.bases = memBases st.state.mem := by rw [hspec, ← hm]; rfl
+        exact ⟨ht, hdata, fun c hc => hconc.bases c (hb ▸ hc),
           fun k hroom kt hk => seg_cut_deep hcfg hc hl hfuel hroom kt hk⟩
       | none =>
         rw [hpc] at hcut

@@ -11,7 +11,7 @@ snapshot (`Link.mem`). This module proves that the frame's read/write table disc
 
 **The template's memory at its cut** (`memWord_cut`, `recWord_eval`, `addrWord_eval`): in every
 environment where the write bases are multiples of 32 below `2^128` (`BasesOk`, which the
-template's circuit checks: `memConds`, `basesOk_of_conds`), every record word is the cut memory's
+template's circuit checks: `memBases`, `basesOk_of_mem`), every record word is the cut memory's
 word at the record's address, which is a multiple of 32, and at every aligned word that no record
 address is, the cut memory is the entry memory (`memRoot`, which `cutOk` makes the entry memory).
 
@@ -72,6 +72,7 @@ theorem mem_memBases_self (c : Expr) (o : Nat) (d : Data) (h : Mem) (hd : d.size
       exact he ▸ hx
   · exact List.mem_append_right _ (List.mem_singleton_self c)
 
+/-- **The circuit's checked bases give `BasesOk`.** -/
 theorem basesOk_of_mem (env : Env) : ∀ (h : Mem),
     (∀ c ∈ memBases h, (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128) → BasesOk env h
   | .zero, _ => trivial
@@ -79,22 +80,6 @@ theorem basesOk_of_mem (env : Env) : ∀ (h : Mem),
   | .write h c o d, hb =>
     ⟨basesOk_of_mem env h fun x hx => hb x (mem_memBases_mono c o d h hx),
       fun hd hz => hb c (mem_memBases_self c o d h hd hz)⟩
-
-/-- **The circuit's conditions give the bases.** -/
-theorem basesOk_of_conds (env : Env) (h : Mem) (hc : CondsHold env (memConds h)) : BasesOk env h := by
-  refine basesOk_of_mem env h fun c hm => ?_
-  have h1 := hc (.op2 .and (.lit 31) c, false) (List.mem_flatMap.2 ⟨c, hm, by simp⟩)
-  have h2 := hc (.op2 .lt c (.lit (2 ^ 128)), true) (List.mem_flatMap.2 ⟨c, hm, by simp⟩)
-  simp only [Expr.eval, Op2.fn] at h1
-  have h1' : U256.and (Nat.toU256 31) (c.eval env) = 0 := Classical.not_not.1 (of_decide_eq_false h1)
-  rw [show (Expr.op2 .lt c (.lit (2 ^ 128))).eval env = U256.ltCheck (c.eval env) (Nat.toU256 (2 ^ 128)) from rfl,
-    ltCheck_ne_zero, lit_toNat, decide_eq_true_eq] at h2
-  have e := congrArg U256.toNat h1'
-  rw [U256.toNat_and, lit_toNat, show (31 : Nat) % W = 2 ^ 5 - 1 from rfl, Nat.and_comm,
-    Nat.and_two_pow_sub_one_eq_mod] at e
-  rw [U256.toNat_zero] at e
-  rw [show (2 ^ 128 : Nat) % W = 2 ^ 128 from Nat.mod_eq_of_lt (by unfold W; omega)] at h2
-  exact ⟨e, h2⟩
 
 theorem mem_addForms {c : Expr} : ∀ {l : List (Expr × Nat)} {ds : List Nat} {f : Expr × Nat},
     f ∈ addForms c l ds → f ∈ l ∨ (f.1 = c ∧ f.2 ∈ ds)
@@ -354,7 +339,7 @@ theorem stage_writes {feats : List Feature} {code : ByteArray} {start : Nat}
   have hcode' : (env.comap (b + ·)).ctx.code = code := hcode
   obtain ⟨hout, -, hcc⟩ := hall (env.comap (b + ·)) hcode' hf hyp
   rw [hc] at hcc hcut
-  have hbases := basesOk_of_conds _ _ hcc.2.2.1
+  have hbases := basesOk_of_mem _ _ hcc.2.2.1
   have hok := hcut.2.2.2.2.2
   unfold cutOk at hok
   rw [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hok
@@ -525,6 +510,6 @@ theorem chain_mems {feats : List Feature} {code : ByteArray} {env : Env}
   have := hreads i hi' A v (by rw [hr1]; exact hm) hA
   simpa [E, dif_pos hi] using this
 
-#assert_std_axioms memWord_cut readOff_eval recWord_eval addrWord_eval basesOk_of_conds stage_writes chain_mems
+#assert_std_axioms memWord_cut readOff_eval recWord_eval addrWord_eval basesOk_of_mem stage_writes chain_mems
 
 end Dreggference.Evm.Seg
