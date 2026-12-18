@@ -1521,6 +1521,154 @@ fn build_tree(leaves: Vec<BinExt>, k: usize, rows: usize, spare: &mut Spare) -> 
     (levels, cur)
 }
 
+// Whether the provers of this thread store every leaf (the reduction's reference path; tests
+// compare the two paths' proofs).
+#[cfg(test)]
+thread_local! {
+    static STORED_LEAVES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+fn stored_leaves() -> bool {
+    #[cfg(test)]
+    {
+        STORED_LEAVES.with(core::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// The tree of depth `k` over `rows` rows whose leaves are `sel(bit, constant)` of the columns
+/// `cols`, and whether it is public (no leaf stored, [`build_public_tree`]) or stored
+/// ([`fixed_leaves`] and [`build_tree`]): public when it has rows and two levels.
+fn fixed_tree(cols: &[FixedCol<'_>], k: usize, rows: usize, spare: &mut Spare) -> (Vec<Vec<BinExt>>, Vec<BinExt>, bool) {
+    if rows >= 2 && k >= 2 && !stored_leaves() {
+        let (levels, root) = build_public_tree(cols, k, rows, spare);
+        (levels, root, true)
+    } else {
+        let (levels, root) = build_tree(fixed_leaves(rows, cols, spare), k, rows, spare);
+        (levels, root, false)
+    }
+}
+
+/// [`build_tree`] of the leaves `sel(bit, constant)` of `cols` without storing them: level 1, each
+/// node a product of two leaves of known constants, is one of four values per column, read by the
+/// two bits; `levels[0]` is left empty ([`prove_batch`] reads the leaves from `cols`). `k >= 2`.
+fn build_public_tree(cols: &[FixedCol<'_>], k: usize, rows: usize, spare: &mut Spare) -> (Vec<Vec<BinExt>>, Vec<BinExt>) {
+    let half_slots = 1usize << (k - 1);
+    let s1 = cols.len().min(half_slots);
+    let mut level1 = spare.take(s1 * rows);
+    par::for_each_aligned_chunk_mut(&mut level1, rows, 1, |at, chunk| {
+        for (q, node) in chunk.chunks_mut(rows).enumerate() {
+            let lo = &cols[at / rows + q];
+            match cols.get(at / rows + q + half_slots) {
+                Some(hi) => {
+                    let tab = [BinExt::ONE, lo.constant, hi.constant, lo.constant * hi.constant];
+                    for (x, v) in node.iter_mut().enumerate() {
+                        *v = tab[(((lo.word[x] >> lo.bit) & 1) | (((hi.word[x] >> hi.bit) & 1) << 1)) as usize];
+                    }
+                }
+                None => select_column(node, lo.word, lo.bit, lo.constant),
+            }
+        }
+    });
+    let (mut levels, root) = build_tree(level1, k - 1, rows, spare);
+    levels.insert(0, Vec::new());
+    (levels, root)
+}
+
+/// The first round's `[sum w a0 b0, sum w a1 b1, sum w (a0 + a1)(b0 + b1)]` of the leaf layer of a
+/// public tree over `rows` rows ([`round_terms`] on its stored halves would give the same): `point`
+/// is the layer's point (`n` row coordinates, then the slots'), `w` its `eq` without the first
+/// coordinate, so the weight of the pair of rows `2 xp, 2 xp + 1` in column `s` is
+/// `e_row[xp] e_slot[s]`. Column `s` of the first half pairs with column `s + half` of the second;
+/// a column past `cols` is ones. The four bits `(a0, a1, b0, b1)` of a pair of rows fix its three
+/// products, so each column pair adds every pair's `e_row` into one of sixteen buckets (no field
+/// product) and takes the sums from the buckets: with `P = constant + 1` a leaf is `1 + bit P`, the
+/// products at the even rows are `1`, `P_a + 1`, `P_b + 1`, `(P_a + 1)(P_b + 1)` by `(a0, b0)` (the
+/// same at the odd rows by `(a1, b1)`), and at infinity `P_a P_b` where both pairs of bits differ.
+fn public_round0(cols: &[FixedCol<'_>], rows: usize, point: &[BinExt]) -> [BinExt; 3] {
+    let n = rows.trailing_zeros() as usize;
+    let e_row = eq_table(&point[1..n]);
+    let e_slot = eq_table(&point[n..]);
+    let half = e_slot.len();
+    let e_all = e_row.iter().fold(BinExt::ZERO, |acc, &e| acc ^ e);
+    par::fold_range(
+        half,
+        1,
+        || [BinExt::ZERO; 3],
+        |acc, s| {
+            let (a, b) = (cols.get(s), cols.get(s + half));
+            let t = match (a, b) {
+                (None, None) => [e_all, e_all, BinExt::ZERO],
+                _ => {
+                    // A missing column reads zero bits; its constant is never used.
+                    let zero = [0u64; 0];
+                    let (wa, ba, ca) = a.map_or((&zero[..], 0, BinExt::ONE), |c| (c.word, c.bit, c.constant));
+                    let (wb, bb, cb) = b.map_or((&zero[..], 0, BinExt::ONE), |c| (c.word, c.bit, c.constant));
+                    // Bucket `a0 | a1 << 1 | b0 << 2 | b1 << 3`.
+                    let mut w = [BinExt::ZERO; 16];
+                    match (a, b) {
+                        (Some(_), Some(_)) => {
+                            for (xp, &e) in e_row.iter().enumerate() {
+                                let i = ((wa[2 * xp] >> ba) & 1)
+                                    | (((wa[2 * xp + 1] >> ba) & 1) << 1)
+                                    | (((wb[2 * xp] >> bb) & 1) << 2)
+                                    | (((wb[2 * xp + 1] >> bb) & 1) << 3);
+                                w[i as usize] ^= e;
+                            }
+                        }
+                        (Some(_), None) => {
+                            for (xp, &e) in e_row.iter().enumerate() {
+                                w[(((wa[2 * xp] >> ba) & 1) | (((wa[2 * xp + 1] >> ba) & 1) << 1)) as usize] ^= e;
+                            }
+                        }
+                        _ => {
+                            for (xp, &e) in e_row.iter().enumerate() {
+                                w[((((wb[2 * xp] >> bb) & 1) << 2) | (((wb[2 * xp + 1] >> bb) & 1) << 3)) as usize] ^= e;
+                            }
+                        }
+                    }
+                    // `even[p]` sums the buckets whose even-row bits `(a0, b0)` are `p = a0 | b0 << 1`,
+                    // `odd[p]` by the odd-row bits, `diff` those where `a0 != a1` and `b0 != b1`.
+                    let (mut even, mut odd) = ([BinExt::ZERO; 4], [BinExt::ZERO; 4]);
+                    for (i, &v) in w.iter().enumerate() {
+                        even[(i & 1) | ((i >> 1) & 2)] ^= v;
+                        odd[((i >> 1) & 1) | ((i >> 2) & 2)] ^= v;
+                    }
+                    let diff = w[0b0110] ^ w[0b1001] ^ w[0b1010] ^ w[0b0101];
+                    let prod = [BinExt::ONE, ca, cb, ca * cb];
+                    let side = |g: &[BinExt; 4]| g[0] ^ (prod[1] * g[1]) ^ (prod[2] * g[2]) ^ (prod[3] * g[3]);
+                    [side(&even), side(&odd), (ca ^ BinExt::ONE) * (cb ^ BinExt::ONE) * diff]
+                }
+            };
+            add3(acc, scale3(e_slot[s], t))
+        },
+        add3,
+    )
+}
+
+/// The halves of a public tree's leaf layer folded once at `r` (the first half's stored columns,
+/// then the second's: together the columns of `cols` in order), `rows / 2` values a column. The pair
+/// of rows `2 xp, 2 xp + 1` of a column of constant `B` folds to `1 + (B + 1) phi`, `phi` one of
+/// `0, 1 + r, r, 1` by the two bits.
+fn prefold_public(cols: &[FixedCol<'_>], rows: usize, r: BinExt, dst: &mut [BinExt]) {
+    let hr = rows / 2;
+    debug_assert_eq!(dst.len(), cols.len() * hr);
+    par::for_each_aligned_chunk_mut(dst, hr, 1, |at, chunk| {
+        for (q, out) in chunk.chunks_mut(hr).enumerate() {
+            let c = &cols[at / hr + q];
+            let p = c.constant ^ BinExt::ONE;
+            let tab = [BinExt::ONE, BinExt::ONE ^ (p * (BinExt::ONE ^ r)), BinExt::ONE ^ (p * r), c.constant];
+            for (xp, v) in out.iter_mut().enumerate() {
+                let i = ((c.word[2 * xp] >> c.bit) & 1) | (((c.word[2 * xp + 1] >> c.bit) & 1) << 1);
+                *v = tab[i as usize];
+            }
+        }
+    });
+}
+
 /// One layer of a batched tree reduction: the cubic rounds `[c0, c2, c3]` of its sum-check and
 /// the two children of every tree still running, in tree order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1637,8 +1785,15 @@ fn scale3(s: BinExt, p: [BinExt; 3]) -> [BinExt; 3] {
 /// folded halves take no new memory: they alternate between the layer's level and the level of
 /// the layer before (the roots for the first layer), which nothing reads again. So `trees` is
 /// overwritten; what a caller needs of the leaves comes back as [`BatchLeaf::columns`].
+///
+/// A tree with `public[t] = Some(cols)` stores no leaves (`trees[t][0]` is empty, its level 1 from
+/// [`build_public_tree`]): its leaves are `sel(bit, constant)` of the columns `cols`. At its leaf
+/// layer, which needs `n >= 1`, the first round's sums come from masked sums of the `eq` weights
+/// under the bits ([`public_round0`]) and the halves folded once from four values per column
+/// ([`prefold_public`]); every message is the one the stored leaves give.
 fn prove_batch(
     trees: &mut [Vec<Vec<BinExt>>],
+    public: &[Option<&[FixedCol<'_>]>],
     mut point: Vec<BinExt>,
     claims: &[BinExt],
     round_label: &[u8],
@@ -1647,8 +1802,15 @@ fn prove_batch(
 ) -> (BatchGkrProof, Vec<BatchLeaf>) {
     let n = point.len();
     let depths: Vec<usize> = trees.iter().map(|t| t.len() - 1).collect();
-    // Each level's stored values, before the reduction reuses its buffer.
-    let stored: Vec<Vec<usize>> = trees.iter().map(|t| t.iter().map(Vec::len).collect()).collect();
+    // Each level's stored values, before the reduction reuses its buffer; a public tree's leaves
+    // count as stored.
+    let mut stored: Vec<Vec<usize>> = trees.iter().map(|t| t.iter().map(Vec::len).collect()).collect();
+    for (t, cols) in public.iter().enumerate() {
+        if let Some(cols) = cols {
+            assert!(n >= 1 && depths[t] >= 2 && trees[t][0].is_empty(), "a public tree has rows, two levels and no stored leaves");
+            stored[t][0] = cols.len() << n;
+        }
+    }
     let depth = depths.iter().copied().max().unwrap_or(0);
     let mut claims = claims.to_vec();
     let mut leaves: Vec<Option<BatchLeaf>> = (0..trees.len()).map(|_| None).collect();
@@ -1667,6 +1829,8 @@ fn prove_batch(
         // previous one: the first half's stored values, then the second's.
         let buf = |j: usize| usize::from(j % 2 == 1);
         let at_leaves = |t: usize| depths[t] == l + 1;
+        // A public tree at its leaf layer: its leaves are read from the bits.
+        let virt = |t: usize| at_leaves(t) && public[t].is_some();
         // Per running tree, the stored values of its two halves after the current round.
         let mut reals: Vec<(usize, usize)> = active
             .iter()
@@ -1694,13 +1858,14 @@ fn prove_batch(
                 let halves: Vec<(&[BinExt], &[BinExt], BinExt)> = active
                     .iter()
                     .zip(&reals)
+                    .filter(|&(&t, _)| !virt(t))
                     .map(|(&t, &(ra, rb))| {
                         let (a, b) = trees[t][cur(t)][..ra + rb].split_at(ra);
                         (a, b, pows[t])
                     })
                     .collect();
                 let w = &w_even;
-                par::fold_range(
+                let stored_terms = par::fold_range(
                     pairs.div_ceil(GRAIN),
                     1,
                     || [BinExt::ZERO; 3],
@@ -1713,7 +1878,11 @@ fn prove_batch(
                         })
                     },
                     add3,
-                )
+                );
+                active.iter().filter(|&&t| virt(t)).fold(stored_terms, |acc, &t| {
+                    let cols = public[t].expect("a public tree");
+                    add3(acc, scale3(pows[t], public_round0(cols, 1 << n, &point)))
+                })
             } else {
                 let r = y_star[j - 1];
                 let ranges = pair_ranges(pairs);
@@ -1743,7 +1912,13 @@ fn prove_batch(
                     if dst.len() < na + nb {
                         dst.resize(na + nb, BinExt::ONE);
                     }
-                    let (sa, sb) = src[..ra + rb].split_at(ra);
+                    // A public tree's leaves were never stored: its halves folded once are written
+                    // here, and its (empty) sources fold nothing below.
+                    let prefolded = j == 1 && virt(t);
+                    if prefolded {
+                        prefold_public(public[t].expect("a public tree"), 1 << n, y_star[0], &mut dst[..na + nb]);
+                    }
+                    let (sa, sb): (&[BinExt], &[BinExt]) = if prefolded { (&[], &[]) } else { src[..ra + rb].split_at(ra) };
                     srcs.push((sa, sb, pows[t]));
                     let (mut da, rest) = dst[..na + nb].split_at_mut(na);
                     let mut db = rest;
@@ -2314,6 +2489,8 @@ impl Coprocessor for IntMulCo {
         let mut spare = Spare::default();
         let mut roots_trees: Vec<Vec<Vec<BinExt>>> = Vec::with_capacity(2 * gg);
         let mut v_roots = Vec::with_capacity(gg);
+        // Each group's linear columns, kept for the reduction when its linear tree is public.
+        let mut lin_cols: Vec<(Vec<FixedCol<'_>>, bool)> = Vec::with_capacity(gg);
         for grp in &self.groups {
             let r0 = grp.run0;
             let lin_consts = grp.lin_consts();
@@ -2330,8 +2507,9 @@ impl Coprocessor for IntMulCo {
                     (0..l.run.bits).map(move |s| FixedCol { word: &cw[s / 64], bit: s % 64, constant: consts[s] })
                 })
                 .collect();
-            let (mut c_levels, c_root) = build_tree(fixed_leaves(rows, &c_cols, &mut spare), kc, rows, &mut spare);
+            let (mut c_levels, c_root, c_public) = fixed_tree(&c_cols, kc, rows, &mut spare);
             c_levels.push(c_root);
+            lin_cols.push((c_cols, c_public));
             let bases: Vec<Vec<BinExt>> = grp
                 .plan
                 .prods
@@ -2365,7 +2543,11 @@ impl Coprocessor for IntMulCo {
         // 2. The variable-base and linear trees of every group, batched.
         let span = crate::slab::Span::now();
         let claims0: Vec<BinExt> = y0.iter().flat_map(|&y| [y, y]).collect();
-        let (trees, leaves0) = prove_batch(&mut roots_trees, r0, &claims0, LABEL_TREES_ROUND, LABEL_TREES_CHILDREN, tx);
+        let public0: Vec<Option<&[FixedCol<'_>]>> =
+            lin_cols.iter().flat_map(|(cols, public)| [None, public.then_some(cols.as_slice())]).collect();
+        let (trees, leaves0) = prove_batch(&mut roots_trees, &public0, r0, &claims0, LABEL_TREES_ROUND, LABEL_TREES_CHILDREN, tx);
+        drop(public0);
+        drop(lin_cols);
         spare.give(roots_trees.into_iter().flatten());
         let eq_r1: Vec<Vec<BinExt>> = (0..gg).map(|g| eq_table(&leaves0[2 * g].point[..n])).collect();
         let mut q = Vec::with_capacity(lb);
@@ -2386,6 +2568,7 @@ impl Coprocessor for IntMulCo {
         let span = crate::slab::Span::now();
         let mut base_trees: Vec<Vec<Vec<BinExt>>> = Vec::with_capacity(kk);
         let mut abar: Vec<Vec<BinExt>> = Vec::with_capacity(kk);
+        let mut base_cols: Vec<(Vec<FixedCol<'_>>, bool)> = Vec::with_capacity(kk);
         for grp in &self.groups {
             let base_consts = grp.base_consts();
             for (p, pp) in grp.plan.prods.iter().enumerate() {
@@ -2393,9 +2576,10 @@ impl Coprocessor for IntMulCo {
                 let a_cols: Vec<FixedCol<'_>> = (0..pp.a.bits)
                     .map(|s| FixedCol { word: &aw[s / 64], bit: s % 64, constant: base_consts[p][s] })
                     .collect();
-                let (levels, root) = build_tree(fixed_leaves(rows, &a_cols, &mut spare), pp.ka, rows, &mut spare);
+                let (levels, root, public) = fixed_tree(&a_cols, pp.ka, rows, &mut spare);
                 base_trees.push(levels);
                 abar.push(root);
+                base_cols.push((a_cols, public));
             }
         }
         crate::slab::trace("intmul base trees built", span, format_args!(""));
@@ -2436,7 +2620,10 @@ impl Coprocessor for IntMulCo {
 
         // 4. The base trees, batched.
         let span = crate::slab::Span::now();
-        let (base_proof, leaves1) = prove_batch(&mut base_trees, r2.clone(), &abar_r2, LABEL_BASE_ROUND, LABEL_BASE_CHILDREN, tx);
+        let public1: Vec<Option<&[FixedCol<'_>]>> = base_cols.iter().map(|(cols, public)| public.then_some(cols.as_slice())).collect();
+        let (base_proof, leaves1) = prove_batch(&mut base_trees, &public1, r2.clone(), &abar_r2, LABEL_BASE_ROUND, LABEL_BASE_CHILDREN, tx);
+        drop(public1);
+        drop(base_cols);
         drop(base_trees);
         // The row points of the runs ([`Self::runs`]): `r2`, each product's `r3`, each group's `r4`.
         let points: Vec<Vec<BinExt>> = core::iter::once(r2.clone())
@@ -2601,8 +2788,12 @@ impl IntMulCo {
     /// draws, which are the bit batching's six (`theta`), the segment gather's `m` (`rho_w`) and
     /// the mask gather's `mm` (`rho_m`): the segment's value at `theta ‖ rho_w`, the mask's at
     /// `theta ‖ rho_m`, the values pushed before the two points.
-    pub(crate) fn flat_run(&self, layout: &Layout, proof: &IntMulProof) -> Result<crate::flat_lean::FlatRun, IntMulError> {
-        use crate::flat_lean::{ClaimAt, FlatRun, Kind};
+    pub(crate) fn flat_run<'p, A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &IntMulProof,
+    ) -> Result<crate::flat_lean::FlatRun<'p, A>, IntMulError> {
+        use crate::flat_lean::{ClaimAt, FlatRun, HidRun, Kind};
         let mut header = Vec::new();
         let mut h = PublicHeader::recording(&mut header);
         self.bind(layout, &mut h)?;
@@ -2614,7 +2805,7 @@ impl IntMulCo {
         let theta = mm + m + 6;
         Ok(FlatRun {
             kind: Kind::Multiplier,
-            receive: intmul_lean::receive_raw::<Plain>,
+            receive: intmul_lean::receive_raw::<A>,
             a: 0,
             b: 0,
             header,
@@ -2625,6 +2816,7 @@ impl IntMulCo {
             words: self.statement_words(m),
             labels: LABELS,
             sent: proof.received_values(),
+            hid: HidRun::default(),
         })
     }
 }
@@ -2771,6 +2963,40 @@ mod tests {
         assert_eq!(IntMulCo::new(&layout, "w", "mask", MulShape::WORD, vec![0, 1, 2, 4]), Err(IntMulError::Segment));
         assert_eq!(IntMulCo::new(&layout, "w", "mask", MulShape::WIDE, vec![0, 1, 2, 3]), Err(IntMulError::Segment));
         assert!(IntMulCo::new(&layout, "w", "mask", MulShape::WORD, vec![0, 1, 2, 3]).is_ok());
+    }
+
+    /// The proof (and the opening) of a coprocessor proved with its public trees' leaves read from
+    /// the bits, against the same proof with every leaf stored.
+    fn same_proof_with_stored_leaves(layout: &Layout, co: &IntMulCo, words: &[u64], what: &str) {
+        let (fast, fast_open) = prove_plain(layout, co, words).unwrap_or_else(|e| panic!("{what}: {e}"));
+        STORED_LEAVES.with(|c| c.set(true));
+        let reference = prove_plain(layout, co, words);
+        STORED_LEAVES.with(|c| c.set(false));
+        let (slow, slow_open) = reference.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(fast.to_bytes(), slow.to_bytes(), "{what}: the proofs");
+        assert_eq!(fast_open.to_bytes(), slow_open.to_bytes(), "{what}: the openings");
+        verify_plain(layout, co, &fast, &fast_open).unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+
+    #[test]
+    fn public_leaves_give_the_stored_leaves_proof() {
+        for (shape, rows) in [(MulShape::WORD, 1), (MulShape::WORD, 2), (MulShape::WORD, 5), (MulShape::WORD, 64), (MulShape::WIDE, 4), (POLY1305_ROW, 3), (P25519_ROW, 6)] {
+            let (layout, co, words) = instance(shape, rows, 0x33);
+            same_proof_with_stored_leaves(&layout, &co, &words, &format!("{shape:?} x {rows}"));
+        }
+        for (name, shape, fill) in [
+            ("folded wide", folded_wide_shape(), folded_wide_row as fn(usize, &mut XofRng) -> Vec<u64>),
+            ("two products", two_products_shape(), two_products_row),
+            ("three products", three_products_shape(), three_products_row),
+            ("partial runs", partial_runs_shape(), partial_runs_row),
+        ] {
+            let (layout, co, words) = sum_instance(&shape, 7, 0x34, fill);
+            same_proof_with_stored_leaves(&layout, &co, &words, name);
+        }
+        let (layout, co, words) = strided_instance(16, 0, 0x35);
+        same_proof_with_stored_leaves(&layout, &co, &words, "strided");
+        let (layout, co, words, _) = three_groups(0x36);
+        same_proof_with_stored_leaves(&layout, &co, &words, "three groups");
     }
 
     #[test]
