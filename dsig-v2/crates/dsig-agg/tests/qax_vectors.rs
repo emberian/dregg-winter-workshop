@@ -1,7 +1,7 @@
 //! `dsig_agg::qax` against the Lean scheme: every signature `Solana.QAx.sign` makes and every
 //! verdict `Solana.QAx.verify` gives in `tests/vectors/qax/qax.vectors` (written by the Lean
 //! emitter `qax-vectors-emit`, `scripts/emit-all panzk/qax-vectors`), for `tiny` over both hashes
-//! and the `ax192` and `q160` presets at a height-3 tree, and the certificate's call layout of
+//! and the `ax192`, `q160` and `q128` presets at a height-3 tree, and the certificate's call layout of
 //! each signed vote against `Solana.QAx.qaxCalls` (`panzk/lean/Solana/QAxCert.lean`).
 
 use dsig_agg::qax::{Hash, KeyPair, Kinds, Params, calls, hint_of, message, verify};

@@ -159,11 +159,18 @@ pub const fn q160(hash: Hash) -> Params {
     Params { hash, n: 24, log_w: 4, v: 40, target: 406, height: 18, epoch_slots: 18000, keys_per_slot: 13 }
 }
 
+/// `Solana.QAx.q128`: 16-byte values, `w = 4`, 64 chains, target 131 (a 128-bit digest, the
+/// level of the `Common128` proof tier; 88 calls a full vote).
+pub const fn q128(hash: Hash) -> Params {
+    Params { hash, n: 16, log_w: 2, v: 64, target: 131, height: 18, epoch_slots: 18000, keys_per_slot: 13 }
+}
+
 /// A notarisation message: kind, slot, 32-byte block hash.
 pub const NOTAR_MSG_LEN: usize = 41;
 
 const _: () = assert!(ax192(Hash::Keccak256).verify_steps() == 428 && ax192(Hash::Keccak256).calls_full(NOTAR_MSG_LEN) == 455);
 const _: () = assert!(q160(Hash::Keccak256).calls_full(NOTAR_MSG_LEN) == 221 && ax192(Hash::Keccak256).calls_zero_bit() == 19);
+const _: () = assert!(q128(Hash::Keccak256).verify_steps() == 61 && q128(Hash::Keccak256).calls_full(NOTAR_MSG_LEN) == 88);
 
 /// Which kinds sign no payload (`Solana.QAx.Kinds`): bit `k` set when kind `k` is zero-bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
