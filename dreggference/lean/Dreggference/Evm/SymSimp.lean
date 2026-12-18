@@ -8,7 +8,8 @@ import Dreggference.Evm.SymSteps
 `Expr.simp` rewrites expressions bottom-up: an address read through the 160-bit mask is the
 address (`CALLER`, `ORIGIN`, `ADDRESS` and `COINBASE` are below `2^160`), a repeated mask is one
 mask, `EQ` of an expression with itself is `1`, `ISZERO (ISZERO b)` of a flag is the flag, and
-operations on literals fold. `Expr.eval_simp` holds for every call: no domain is assumed.
+operations on literals fold (the operations of `Op1.nat?` and `Op2.nat?`, `EXP` among them: the
+lifter's `mk` folds the same ones as it builds an expression). `Expr.eval_simp` holds for every call: no domain is assumed.
 
 `Tree.simp` applies `Expr.simp` to every expression of a tree, takes the live side of a branch
 whose condition is a literal, and moves every gas charge down past logs and branches into one
@@ -170,6 +171,9 @@ theorem Expr.eval_step (env : Env) (e : Expr) : (Expr.step e).eval env = e.eval 
       exact Op2.nat_eq hf a b
     · rfl
   · rfl
+
+/-- `EXP` of two literals is a literal: USDT's `exp(0x100, k)`. -/
+example : Expr.step (.op2 .exp (.lit 0x100) (.lit 31)) = .lit (2 ^ 248) := by decide
 
 mutual
 theorem Expr.eval_simp (env : Env) : (e : Expr) → e.simp.eval env = e.eval env
