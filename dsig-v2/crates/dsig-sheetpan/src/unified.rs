@@ -1158,11 +1158,14 @@ impl<'a> UnifiedStepCo<'a> {
         };
 
         debug_assert_eq!(w_table.len(), 1usize << layout.bit_vars());
+        let mut phase = dsig_slab::slab::PhaseTimer::start();
 
         // 3a. Prior claims folded directly into `w_table`.
         for (z, _) in self.prior_claims {
             w_table.add_eq(z, next_a());
         }
+
+        phase.lap("uni/weights: prior claims");
 
         // 3b. Word regions inner weights (shared `gamma_w` across disjoint word regions!).
         // A term adds `coeff * eq(r_j, dst)` at bit `src(dst)` of one word per lane, so the terms
@@ -1243,6 +1246,8 @@ impl<'a> UnifiedStepCo<'a> {
                 });
             }
         }
+
+        phase.lap("uni/weights: word regions");
 
         // 3c. BinExt regions inner weights (shared `gamma_be` & shared canonical tail point!).
         if k_be > 0 {
@@ -1392,6 +1397,8 @@ impl<'a> UnifiedStepCo<'a> {
             add_frob_words(w_table, frob_words);
         }
 
+        phase.lap("uni/weights: binext regions");
+
         // 3d. Link ranges, link triples, and dynamic public statement word pins (shared `tau_r, tau_l, tau_p`!).
         let sc_link = next_a();
         let (r_vars, l_vars, p_vars) = self.spec.link_dims();
@@ -1456,6 +1463,8 @@ impl<'a> UnifiedStepCo<'a> {
             }
         });
 
+        phase.lap("uni/weights: links and dynamic positions");
+
         // 3e. Optional BinExtShout linear obligations.
         if let (Some(bs), Some(bs_ob)) = (&self.spec.bshout, &sent.bshout) {
             let sc_arena = next_a();
@@ -1491,6 +1500,7 @@ impl<'a> UnifiedStepCo<'a> {
             let zeta_sqz = draw(1)[0];
             sq.accumulate_weights(layout, sc_sq, zeta_sqz, w_table);
         }
+        phase.lap("uni/weights: shout, Frobenius, FFT, transcript and squeeze obligations");
     }
 
     /// Return the public right-hand side and a function evaluating its
