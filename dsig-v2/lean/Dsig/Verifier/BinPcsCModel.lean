@@ -16,7 +16,8 @@ meaning the theorems are about, in terms of `Dsig.Spine.BinPcsVerify`:
   past what the proof holds); the transcript operations are `BinPcsVerify.Transcript`'s
   `align`, `absorbWord`, `absorbExt`, `challengeExt`, `drawWord`; `assertZero` clears `ok` unless
   the value is zero; the field operations are `E`'s (`mulG`, `mulY` and `ofLimb0` of the model,
-  a word read as `GF2_64.ofNat`), `bit a k` is `extBit a k`, `gmul` is `GF2_64`'s product, and
+  a word read as `GF2_64.ofNat`), `bit a k` is `extBit a k`, `gmul` and `ginv` are `GF2_64`'s
+  product and inverse, and
   `cpt i j`, `cval i` are claim `i`'s coordinate `j` and value (zero past them).
 
 The statement the opening's verifier runs on is `BinPcsVerify.descriptorWords ms r`; `rowOk r` is
@@ -116,6 +117,7 @@ instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List 
   gmul a b := UInt64.ofNat (mul (GF2_64.ofNat a.toNat) (GF2_64.ofNat b.toNat)).val
   cpt i j := ((claims.getD i.toNat ([], zero)).1.getD j.toNat zero : E)
   cval i := ((claims.getD i.toNat ([], zero)).2 : E)
+  ginv a := UInt64.ofNat (GF2_64.inv (GF2_64.ofNat a.toNat)).val
 
 /-! ## The row the statement names -/
 

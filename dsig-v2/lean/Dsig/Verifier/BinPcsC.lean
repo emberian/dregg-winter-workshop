@@ -21,7 +21,10 @@ The module imports nothing beyond the prelude (`lean-c-link` compiles it on its 
   `RingFrobCoeffs` built from `powersAlpha`, the trace-dual basis `dualW` and `dualYw` written
   here as Lean literals), and the grinding checks (`powOk`): `algebra`, exported as
   `bp_algebra`.
-* The query phase follows in this module, over the same operations.
+* The query phase, in this module over the same operations, so far: the twiddle table of
+  `Subspaces::coset(d0, wordVars + 1)` (`twTable`, on the word list, `BinPcsVerify.twBases`),
+  `Subspaces::twiddle` and `point` read from it (`twiddleC`, `pointC`), and the drawn stage-`0`
+  fiber indices sorted without repeats (`sortGo`, `dedupSorted` of `mergeSort`).
 
 Values the code computes and reads back later are pushed on the scratch list; a computation
 that pushes returns the token, its value pushed last.
@@ -60,7 +63,8 @@ that pushes returns the token, its value pushed last.
 * `mul`, `add`: the field `GF(2^320)`; `mulG h g` its product with the `GF(2^64)` word `g`
   (`BinExt::mul_gf64`), `ofG g` the word as an element (`from_gf64`), `mulY h` the product with
   `Y` (`mul_y`), `bit h k` bit `k` of `h` (`BinExt::bit`, zero from `k = 320`); `gmul a b` the
-  product of two words in `GF(2^64)`.
+  product of two words in `GF(2^64)`, `ginv a` the inverse of `a` (`GF2_64::inverse`, zero at
+  zero).
 
 The token is `len t + 2^32 lenW t` in the compiled instance, so the two lengths are read off it.
 -/
@@ -95,6 +99,7 @@ set_option autoImplicit false
 @[extern "bp_gmul", never_extract] opaque cGmul : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_cpt", never_extract] opaque cCpt : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_cval", never_extract] opaque cCval : UInt64 → UInt64 → UInt64
+@[extern "bp_ginv", never_extract] opaque cGinv : UInt64 → UInt64 → UInt64
 
 /-- The operations the code is written over: handles `H`, tokens `T`. -/
 class Ops (H : Type) (T : outParam Type) where
@@ -126,6 +131,7 @@ class Ops (H : Type) (T : outParam Type) where
   gmul : UInt64 → UInt64 → UInt64
   cpt : UInt64 → UInt64 → H
   cval : UInt64 → H
+  ginv : UInt64 → UInt64
 
 /-- A handle of the evaluation whose state the caller passes as `cx`. -/
 def Hd (_ : UInt64) : Type := UInt64
@@ -162,6 +168,7 @@ instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) where
   gmul := cGmul cx
   cpt := cCpt cx
   cval := cCval cx
+  ginv := cGinv cx
 
 theorem pred_lt {j : UInt64} (h : 0 < j) : (j - 1).toNat < j.toNat := by
   have h' : 0 < j.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -730,6 +737,90 @@ def algebraChecked (t : T) : T :=
   if wordsOk H && room (H := H) t && claimsOk H && shapeOk H then algebra (H := H) t
   else Ops.assertZero t (Ops.one : H)
 
+/-! ## The query phase: the twiddle table (`BinPcsVerify.twBases`, `twiddle`, `point`)
+
+The table of `Subspaces::coset(d, steps)` lies on the word list from `tb`, `d + 1` words a step:
+row `s` is the step's offset `o_s`, then its twiddle basis `tw_s` (`d - s - 1` words) padded with
+zeros to `d` words. -/
+
+/-- `X^j` in `GF(2^64)` as a word (`BinPcsVerify.xPow`): zero from `j = 64`. -/
+@[inline] def xPowW (j : UInt64) : UInt64 := if j < 64 then (1 : UInt64) <<< j else 0
+
+/-- `w^2 + w` in `GF(2^64)`. -/
+@[inline] def sqp (H : Type) {T : Type} [Ops H T] (w : UInt64) : UInt64 := Ops.gmul H w w ^^^ w
+
+/-- Entry `i` of step `s`'s basis on `d` points: `X^i` at step `0`, else `w^2 + w` of entry `i`
+of the twiddle basis in the row before, at `pb`; zero from `i = d - s` on. -/
+@[inline] def basisAt (t0 : T) (d s pb i : UInt64) : UInt64 :=
+  if i + s < d then (if s == 0 then xPowW i else sqp H (Ops.getW (H := H) t0 (pb + 1 + i))) else 0
+
+/-- Push `basisAt (i + 1) · g` for `i` from `i` (`n` words): the step's twiddle basis. -/
+def pushTw (t0 : T) (d s pb g i n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    pushTw t0 d s pb g (i + 1) (n - 1) (Ops.pushW (H := H) t (Ops.gmul H (basisAt (H := H) t0 d s pb (i + 1)) g))
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Rows `s, …, s + n - 1` of the table (`twBasesGo`): with `g` the inverse of the basis's
+first entry, the offset `shift · g` and the basis's other entries times `g`; the next step's
+shift is `o^2 + o`, its basis `w^2 + w` of this one's twiddle basis (the row before at `pb`). -/
+def twRows (d s n pb shift : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let g := Ops.ginv H (basisAt (H := H) t d s pb 0)
+    let o := Ops.gmul H shift g
+    let rb := Ops.lenW (H := H) t
+    let t := pushTw (H := H) t d s pb g 0 d (Ops.pushW (H := H) t o)
+    twRows d (s + 1) (n - 1) rb (sqp H o) t
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- **The twiddle table** of `Subspaces::coset(d0, wordVars + 1)` (`twBases (d0 r) (wordVars r + 1)`),
+pushed on the word list. -/
+def twTable (t : T) : T := twRows (H := H) (d0 H) 0 (wordVars H + 1) 0 (xPowW (d0 H)) t
+
+/-- `acc` plus the entries `rb + 1 + i, …` (`n` of them) of the table whose bit is set in `j`. -/
+def twAcc (t0 : T) (rb j i n acc : UInt64) : UInt64 :=
+  if _h : 0 < n then
+    twAcc t0 rb j (i + 1) (n - 1) (if (j >>> i) &&& 1 == 1 then acc ^^^ Ops.getW (H := H) t0 (rb + 1 + i) else acc)
+  else acc
+termination_by n.toNat
+decreasing_by exact pred_lt _h
+
+/-- `Subspaces::twiddle(step, j)` read from the table at `tb` (`d + 1` words a row, `steps` rows);
+zero past the last step. -/
+@[inline] def twiddleC (t0 : T) (tb d steps step j : UInt64) : UInt64 :=
+  if step < steps then
+    let rb := tb + step * (d + 1)
+    twAcc (H := H) t0 rb j 0 (if d < 64 then d else 64) (Ops.getW (H := H) t0 rb)
+  else 0
+
+/-- `Subspaces::point(step, idx)`: `(idx & 1) + twiddle(step, idx >> 1)`. -/
+@[inline] def pointC (t0 : T) (tb d steps step idx : UInt64) : UInt64 :=
+  (idx &&& (1 : UInt64)) ^^^ twiddleC (H := H) t0 tb d steps step (idx >>> (1 : UInt64))
+
+/-! ## The query phase: the drawn fiber indices sorted, without repeats -/
+
+/-- The least of `best` and the words `qb + i, …` (`n` of them) that are at least `lb`. -/
+def minGe (t0 : T) (qb lb i n best : UInt64) : UInt64 :=
+  if h : 0 < n then
+    let w := Ops.getW (H := H) t0 (qb + i)
+    minGe t0 qb lb (i + 1) (n - 1) (if lb ≤ w && w < best then w else best)
+  else best
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Push the distinct words among `qb, …, qb + Q - 1` that are at least `lb`, increasing, at most
+`n` of them (`v.sort_unstable(); v.dedup()`); every word is below `2^64 - 1`. -/
+def sortGo (t0 : T) (qb Q lb n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let m := minGe (H := H) t0 qb lb 0 Q 0xffffffffffffffff
+    if m == 0xffffffffffffffff then t else sortGo t0 qb Q (m + 1) (n - 1) (Ops.pushW (H := H) t m)
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
 end ops
 
 /-! ## Exports -/
@@ -746,5 +837,20 @@ them (`coinsBoundChecked`: words the code does not take refuse the evaluation at
 token `t`; the token after them. -/
 @[export bp_algebra] def algebraC (cx t : UInt64) : UInt64 :=
   algebraChecked (H := Hd cx) (T := Tk cx) t
+
+/-- The twiddle table (`twTable`) pushed from the token `t`; the token after it. -/
+@[export bp_tw_table] def twTableC (cx t : UInt64) : UInt64 := twTable (H := Hd cx) (T := Tk cx) t
+
+/-- `Subspaces::twiddle(step, j)` from the table at `tb` (`twiddleC`). -/
+@[export bp_twiddle] def twiddleE (cx t tb step j : UInt64) : UInt64 :=
+  twiddleC (H := Hd cx) (T := Tk cx) t tb (d0 (Hd cx)) (wordVars (Hd cx) + 1) step j
+
+/-- `Subspaces::point(step, idx)` from the table at `tb` (`pointC`). -/
+@[export bp_point] def pointE (cx t tb step idx : UInt64) : UInt64 :=
+  pointC (H := Hd cx) (T := Tk cx) t tb (d0 (Hd cx)) (wordVars (Hd cx) + 1) step idx
+
+/-- The `q` words from `qb` sorted without repeats, pushed (`sortGo`); the token after them. -/
+@[export bp_sort_queries] def sortQueriesC (cx t qb q : UInt64) : UInt64 :=
+  sortGo (H := Hd cx) (T := Tk cx) t qb q 0 q t
 
 end Dsig.Verifier.BinPcsC
