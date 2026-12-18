@@ -29,7 +29,8 @@ use crate::layout::{Layout, SegId};
 use crate::slab::{Claim, CoProver, CoVerifier, Bits};
 use dsig_binfield::wire::{Reader, Writer};
 
-const STATEMENT: &[u8] = b"dsig-spine/keccak";
+/// The GKR statement, Lean `PanZk.Zkvm.SemVmLabels.keccakStatement`.
+pub const STATEMENT: &[u8] = b"dsig-spine/keccak";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeccakCo {

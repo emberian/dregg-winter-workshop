@@ -405,7 +405,7 @@ def eqDotFrom (tau rho : List V) (lo : Nat) : VM V := do
 with the statement `dsig-spine/keccak`), then the pad check. Exports the `Output`, `Input` and
 pad claims. -/
 def verifySponge (S : Sponge) : VM Unit := do
-  let r0 ← bindAndDraw S.variant S.log "dsig-spine/keccak"
+  let r0 ← bindAndDraw S.variant S.log SemVmLabels.keccakStatement
   let (outV, inPt, inV) ← gkr S.variant S.log r0
   let one ← const 1
   let zero_ ← const 0
@@ -492,7 +492,7 @@ def padTerm (v : Variant) (rB eqW : List V) (total : V) : VM V := do
 host (`verify_boundaries_in`). Exports one claim per boundary and host. -/
 def verifyPerm (P : Perm) : VM Unit := do
   let (blocks, n) := P.blocks
-  let r0 ← bindAndDraw P.variant n "dsig-spine/keccak-in-place"
+  let r0 ← bindAndDraw P.variant n SemVmLabels.keccakInPlaceStatement
   let (outV, inPt, inV) ← gkr P.variant n r0
   let mut claims := []
   for (output, pt, value) in [(true, r0, outV), (false, inPt, inV)] do

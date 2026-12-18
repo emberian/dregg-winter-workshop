@@ -1,5 +1,6 @@
 import PanZk.Zkvm.FixedPointSemVmSpec
 import PanZk.Zkvm.FpBank
+import PanZk.Zkvm.SemVmLabels
 
 /-!
 # `PanZk.Zkvm.FixedPointSemVmVerifier` — Single-Source 13-Region Closed Fixed-Point `SemVmZkProof` & `UniformPlan` Verifier Book
@@ -54,6 +55,39 @@ def entrySegment : String := "entry"
 (`WordAndCo::segment_vars`); the layout header carries it after the segment's name. -/
 def entrySegmentVars : Nat := FpBank.entryRun.innerRounds
 
+/-- Word positions in a child's absorbed statement: its byte count, then `statement_bytes` (the
+book digest, the hash domain and rounds, then `SemVmStatement` in field order: entry region,
+`arg0`, `arg1`, fuel limit, pre-root, `ret0`, fuel out, outcome, settled root). -/
+def stmtBookWord : Nat := 1
+def stmtEntryWord : Nat := 9
+def stmtPreWord : Nat := 13
+def stmtOutcomeWord : Nat := 19
+def stmtSettledWord : Nat := 20
+def stmtHeaderWords : Nat := 24
+
+/-- Word positions in a child's params descriptor (`BinPcsParams::descriptor_words`): version,
+bit variables, rate, queries, target tag, grinding bits, final variables, encoding word, domain
+offset, fold count, then the folds; `descHeaderWords` precede the folds. -/
+def descVersion : Nat := 0
+def descBitVars : Nat := 1
+def descLogInvRate : Nat := 2
+def descQueries : Nat := 3
+def descTargetTag : Nat := 4
+def descPowBits : Nat := 5
+def descEncoding : Nat := 7
+def descDomainOffset : Nat := 8
+def descFolds : Nat := 9
+def descHeaderWords : Nat := 10
+
+/-- A natural number as a circuit constant. -/
+def nat (k : Nat) : SP Nat := SP.const (BitVec.ofNat 64 k)
+
+/- `fp_child_plan_row` multiplies by 20 and 11 with shift-and-add circuits, `mulLir6SP` covers
+rates up to 6, and the budget check compares the profile and tag with the row's constants one and
+two. -/
+example : planNeedPerF0 = 20 ∧ planPerColumn = 11 ∧ planMaxLogInvRate = 6 := ⟨rfl, rfl, rfl⟩
+example : profileStandard128 = 1 ∧ targetTagQrom128 = 1 ∧ profileQrom148 = 2 := ⟨rfl, rfl, rfl⟩
+
 /- A child's first run is its regions batch, whose region 0 is the entry segment's rows: the
 anchor of `fp_child_plan_row` reads that run's family tag in its descriptor. -/
 example : CoprocessorFamily.raggedSimdWordAnd.tag = 1 := rfl
@@ -66,8 +100,6 @@ def schemaFpVpBus : BitVec 64 := tagWord "FPVPBUS1"
 (`FpPcs.openingBook`; Rust `fp_pcs::BANK_TAG`). -/
 def fpBankTag : BitVec 64 := tagWord "DFPBANK2"
 
-/-- The wholly uniform rows `J` of a child's hiding plan (`pcs::uniform::MIN_UNIFORM_ROWS_128`). -/
-def planUniformRows : Nat := 16
 
 /-- Aligned 64-byte 1-block `TurboSHAKE12` sponge (`SP.hashAl` -> `AlignedLinkCo` + companion!). -/
 def ts12Al (w0 w1 w2 w3 w4 w5 w6 w7 : Nat) : SP (List Nat) := do
@@ -374,15 +406,16 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   let leafBook ← readCells one (← SP.const 11#64) 3
   let recMask ← SP.bit0 isRec
   let okRec ← SP.ltu isRec two; let okVpF ← SP.ltu hasVp two
-  let okStLen ← SP.ltu (← SP.const 23#64) stmtTotalWords
-  let stHdr ← arenaWordsDyn one (← SP.add pAbsorbed aStmtHdrOff) 24
+  let okStLen ← SP.ltu (← nat (stmtHeaderWords - 1)) stmtTotalWords
+  let stHdr ← arenaWordsDyn one (← SP.add pAbsorbed aStmtHdrOff) stmtHeaderWords
   let wantBytes ← SP.shl stmtTotalWords 3
   let badStBytes ← neqWords [stHdr.getD 0 z] [wantBytes]
   let wantBook ← (List.range 6).mapM fun k => SP.mux recMask (selfBook.getD k z) (leafBook.getD k z)
-  let badBook ← neqWords ((stHdr.drop 1).take 6) wantBook
-  let childEntry := stHdr.getD 9 z; let childArg0 := stHdr.getD 10 z; let childArg1 := stHdr.getD 11 z
-  let childOutcome := stHdr.getD 19 z
-  let childSettled := (stHdr.drop 20).take 4
+  let badBook ← neqWords ((stHdr.drop stmtBookWord).take 6) wantBook
+  let childEntry := stHdr.getD stmtEntryWord z; let childArg0 := stHdr.getD (stmtEntryWord + 1) z
+  let childArg1 := stHdr.getD (stmtEntryWord + 2) z
+  let childOutcome := stHdr.getD stmtOutcomeWord z
+  let childSettled := (stHdr.drop stmtSettledWord).take 4
   let badOutcome ← SP.neZero childOutcome
 
   let vkPair ← (List.range 4).mapM fun k => SP.carryIn (21 + k)
@@ -412,10 +445,13 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   let (cs0, cs1, cs2, cs3) ← SP.hashRead one cStmtPtr
 
   -- 2. `UniformPlan` shape, `pad_null >= 5`, and `Qrom148` headroom guards directly on `pAbsorbed`.
-  let pw ← arenaWordsDyn one (← SP.add pAbsorbed aParamsOff) 11
-  let ver := pw.getD 0 z; let bitVars := pw.getD 1 z; let lir := pw.getD 2 z
-  let queries := pw.getD 3 z; let targetTag := pw.getD 4 z; let powBits := pw.getD 5 z
-  let encTag := pw.getD 7 z; let descZ := pw.getD 8 z; let nFolds := pw.getD 9 z; let f0 := pw.getD 10 z
+  let pw ← arenaWordsDyn one (← SP.add pAbsorbed aParamsOff) (descHeaderWords + 1)
+  let ver := pw.getD descVersion z; let bitVars := pw.getD descBitVars z
+  let lir := pw.getD descLogInvRate z
+  let queries := pw.getD descQueries z; let targetTag := pw.getD descTargetTag z
+  let powBits := pw.getD descPowBits z
+  let encTag := pw.getD descEncoding z; let descZ := pw.getD descDomainOffset z
+  let nFolds := pw.getD descFolds z; let f0 := pw.getD descHeaderWords z
   let uw ← arenaWordsDyn one (← SP.add pAbsorbed aUnifOff) 3
   let unifRows := uw.getD 0 z; let padBits := uw.getD 1 z
   let profW ← arenaWordsDyn one (← SP.add pAbsorbed aProfOff) 1
@@ -425,11 +461,11 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   let rowBits ← SP.sub wordVars f0
   let padWords ← pow2Lt32SP padBits
   let rowWords ← pow2Lt32SP rowBits
-  let need24 ← SP.addK (← mul20NoMulSP f0) 344#64
+  let need24 ← SP.addK (← mul20NoMulSP f0) (BitVec.ofNat 64 planNeedBase)
   let m11 ← mul11NoMulSP multiples
   let mPrev11 ← mul11NoMulSP (← SP.subK multiples 1#64)
-  let colUsed ← SP.addK (← SP.add queries multiples) 2#64
-  let reqRbr ← SP.addK reqQrom 136#64
+  let colUsed ← SP.addK (← SP.add queries multiples) (BitVec.ofNat 64 planDeg)
+  let reqRbr ← SP.addK reqQrom (BitVec.ofNat 64 qromRbrMarginBits)
   let lirQPow ← SP.add (← mulLir6SP lir queries) powBits
   let wantCoset ← pow2Lt32SP (← SP.add wordVars lir)
   let binpcsV4 ← SP.const (BitVec.ofNat 64 Dsig.Spine.BinPcsVerify.descriptorVersion)
@@ -437,14 +473,14 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   let badPlan ← orAll [
     ← neqWords [ver, descZ, unifRows, targetTag, profId]
       [binpcsV4, wantCoset, ← SP.const (BitVec.ofNat 64 planUniformRows), reqTag, reqProf],
-    ← SP.ltu bitVars (← SP.const 18#64), ← SP.ltu (← SP.const 40#64) bitVars,
-    ← SP.ltu f0 (← SP.const 5#64), ← SP.isZero (← SP.ltu f0 wordVars),
-    ← SP.isZero (← SP.ltu encTag two), ← SP.isZero (← SP.ltu z nFolds), ← SP.ltu (← SP.const 8#64) nFolds,
-    ← SP.isZero (← SP.ltu padBits (← SP.const 24#64)), ← SP.isZero (← SP.ltu padBits rowBits),
-    ← SP.isZero (← SP.ltu z queries), ← SP.ltu padWords (← SP.addK queries 5#64),
+    ← SP.ltu bitVars (← nat planMinBitVars), ← SP.ltu (← nat planMaxBitVars) bitVars,
+    ← SP.ltu f0 (← nat planMinF0), ← SP.isZero (← SP.ltu f0 wordVars),
+    ← SP.isZero (← SP.ltu encTag two), ← SP.isZero (← SP.ltu z nFolds), ← SP.ltu (← nat planMaxFolds) nFolds,
+    ← SP.isZero (← SP.ltu padBits (← nat planPadBitsBound)), ← SP.isZero (← SP.ltu padBits rowBits),
+    ← SP.isZero (← SP.ltu z queries), ← SP.ltu padWords (← SP.addK queries (BitVec.ofNat 64 planPadSlack)),
     ← SP.isZero (← SP.ltu z multiples), ← SP.ltu m11 need24, ← SP.isZero (← SP.ltu mPrev11 need24),
     ← SP.ltu rowWords colUsed,
-    ← SP.isZero (← SP.ltu z lir), ← SP.ltu (← SP.const 6#64) lir,
+    ← SP.isZero (← SP.ltu z lir), ← SP.ltu (← nat planMaxLogInvRate) lir,
     ← SP.ltu certQrom reqQrom, ← SP.ltu certRbr reqRbr, ← SP.ltu lirQPow reqRbr,
     ← SP.isZero (← SP.ltu z childCops)]
 
@@ -452,7 +488,7 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   if opening.isSome then SP.trapIf badPlan
 
   -- 3. `params_digest` (`0x2D`) & `binpcs_opening_stmt_digest` (`0x2E`) reconstruction in-circuit!
-  let descLen ← SP.addK nFolds 10#64
+  let descLen ← SP.addK nFolds (BitVec.ofNat 64 descHeaderWords)
   let pDigPtr ← SP.callC one spId (← SP.add pAbsorbed aParamsOff) descLen
     (List.replicate 25 z ++ [← SP.const (BitVec.ofNat 64 paramsDomain.toNat)])
   let (pd0, pd1, pd2, pd3) ← SP.hashRead one pDigPtr
@@ -612,14 +648,14 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
       -- Position chooses the transcript program even at identical widths.
       SP.trapIf (← neqWords [chainMode, steps, nChildren] [one, two, two])
       orAll [← SP.neZero childSteps, ← neqWords childSettled cFront,
-        ← neqWords ((stHdr.drop 13).take 4) cPre,
+        ← neqWords ((stHdr.drop stmtPreWord).take 4) cPre,
         ← neqWords [childEntry, childArg0, childArg1] [z, two, z]]
     | .upgrade cmd => do
       -- One reflected theorem. Its output is H(bindPre, bindGoal).
       -- Check the entry tuple and bindPre as well as this digest.
       SP.trapIf (← neqWords [chainMode, steps] [one, one])
       orAll [← SP.neZero childSteps, ← neqWords childSettled cFront,
-        ← neqWords ((stHdr.drop 13).take 4) cPre,
+        ← neqWords ((stHdr.drop stmtPreWord).take 4) cPre,
         ← neqWords [childEntry, childArg0, childArg1]
           [← SP.const 15#64, ← SP.const 10#64, ← SP.const (BitVec.ofNat 64 cmd)]]
   let badMode ← SP.mux sequential (← SP.or badShape badCount) (← SP.neZero childSteps)
@@ -915,14 +951,14 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let nGroups := hdr.getD 14 z; let pGroups := hdr.getD 15 z
 
   let reqQrom ← SP.add targetBits headroomBits
-  let gt128 ← SP.ltu (← SP.const 128#64) reqQrom
-  let gt80 ← SP.ltu (← SP.const 80#64) reqQrom
-  let is148Ok ← SP.and (← SP.isZero (← SP.ltu (← SP.const 148#64) reqQrom))
-    (← SP.and (← SP.eq reqProf two) (← SP.eq reqTag (← SP.const 3#64)))
+  let gt128 ← SP.ltu (← nat budgetStandardBits) reqQrom
+  let gt80 ← SP.ltu (← nat budgetEverydayBits) reqQrom
+  let is148Ok ← SP.and (← SP.isZero (← SP.ltu (← nat budgetQrom148Bits) reqQrom))
+    (← SP.and (← SP.eq reqProf two) (← SP.eq reqTag (← nat targetTagQrom148)))
   let is128Ok ← SP.or is148Ok (← SP.and (← SP.eq reqProf one) (← SP.eq reqTag one))
   let badBudget ← orAll [
-    ← SP.ltu targetBits (← SP.const 80#64), ← SP.ltu (← SP.const 256#64) targetBits,
-    ← SP.ltu (← SP.const 32#64) headroomBits,
+    ← SP.ltu targetBits (← nat budgetEverydayBits), ← SP.ltu (← nat budgetMaxTargetBits) targetBits,
+    ← SP.ltu (← nat budgetMaxHeadroomBits) headroomBits,
     ← SP.and gt128 (← SP.isZero is148Ok),
     ← SP.and (← SP.and gt80 (← SP.isZero gt128)) (← SP.isZero is128Ok)]
 
@@ -1035,6 +1071,28 @@ def rustTies : List (String × String) :=
     ("domain_duplex", n Dsig.Emit.Duplex.domain.toNat),
     ("plan_uniform_rows", n planUniformRows),
     ("family_count", n CoprocessorFamily.count),
+    ("keccak_statement", SemVmLabels.keccakStatement),
+    ("keccak_in_place_statement", SemVmLabels.keccakInPlaceStatement),
+    ("pointer_link_shared_tag", SemVmLabels.pointerLinkSharedTag),
+    ("plan_min_bit_vars", n planMinBitVars), ("plan_max_bit_vars", n planMaxBitVars),
+    ("plan_min_f0", n planMinF0), ("plan_max_folds", n planMaxFolds),
+    ("plan_pad_bits_bound", n planPadBitsBound), ("plan_max_log_inv_rate", n planMaxLogInvRate),
+    ("plan_pad_slack", n planPadSlack), ("plan_per_column", n planPerColumn),
+    ("plan_deg", n planDeg), ("plan_need_base", n planNeedBase),
+    ("plan_need_per_f0", n planNeedPerF0),
+    ("qrom_rbr_margin_bits", n qromRbrMarginBits),
+    ("budget_everyday_bits", n budgetEverydayBits), ("budget_standard_bits", n budgetStandardBits),
+    ("budget_qrom148_bits", n budgetQrom148Bits),
+    ("profile_standard128", n profileStandard128), ("profile_qrom148", n profileQrom148),
+    ("target_tag_qrom128", n targetTagQrom128), ("target_tag_qrom148", n targetTagQrom148),
+    ("stmt_book_word", n stmtBookWord), ("stmt_entry_word", n stmtEntryWord),
+    ("stmt_pre_word", n stmtPreWord), ("stmt_outcome_word", n stmtOutcomeWord),
+    ("stmt_settled_word", n stmtSettledWord), ("stmt_header_words", n stmtHeaderWords),
+    ("desc_version", n descVersion), ("desc_bit_vars", n descBitVars),
+    ("desc_log_inv_rate", n descLogInvRate), ("desc_queries", n descQueries),
+    ("desc_target_tag", n descTargetTag), ("desc_pow_bits", n descPowBits),
+    ("desc_encoding", n descEncoding), ("desc_domain_offset", n descDomainOffset),
+    ("desc_folds", n descFolds), ("desc_header_words", n descHeaderWords),
     ("entry_segment", entrySegment),
     ("entry_segment_vars", n entrySegmentVars),
     ("entry_outer_rounds", n FpBank.entryRun.outerRounds),
