@@ -490,7 +490,9 @@ theorem rbit_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (tb lo nv 
     omega
 
 /-- **`regsFrom` pushes the register table** of the decoded program's forward run over the slot
-`xSlot ρ lo`, `ρ` the `nv` entries from `rb`, constants left out. -/
+`xSlot ρ lo`, read from the table of `eq(ρ, ·)` at `tb` (`TabAt`), constants left out. An op
+whose words are runs takes `opRegs` (`ArxCVec.opRegs_eq`, `ArxCVec.linSegs_eq`), any other the
+bit-by-bit `pushAll` of `opBit`; both push the same bits. -/
 theorem regsFrom_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (tb lo nv RB Z : UInt64)
     (hRB : RB.toNat = t0.s.length) (hlen : t0.s.length < 2 ^ 42) (ρ : List E) (hrb : TabAt t0.s tb nv ρ)
     (hZ : ZeroAt t0.s Z (wdOf env.w)) (hnv : nv.toNat ≤ 40) (hlo : lo.toNat < 2 ^ 42) :
