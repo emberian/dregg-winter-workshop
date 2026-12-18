@@ -72,9 +72,13 @@ child's `pending` at its fresh point follows from `R` (`CycleStep.Reads`)
 because the rows make that point a fresh point of the key's geometry over
 the recorded queried coordinates (`CycleStep.fresh_of_bind`).
 `treeExp` is one experiment
-with Base, Step, Join and shared-opening Join shells, and the last
-`example` fills `base`, `step`, `join` and `shared` of `Residual` on it;
-`CycleResolve` fills `resolve` and `resolve2` remains a hypothesis.
+with Base, Step, Join and shared-opening Join shells, over any Base shells
+and any Step shells: the four keys' registration is the instance
+`CycleBase.baseShell`, `CycleStep.stepShell`, a slot registration
+(`Solana.SlotLeaf.slot_residual`) the instance of the verified slot leaf
+and no Step shells. The last `example` fills `base`, `step`, `join` and
+`shared` of `Residual` on the four keys' instance; `CycleResolve`,
+`CycleUnified` and `CyclePool` fill `resolve` and `resolve2`.
 
 Not covered here: that the child verifiers' equations hold at the pinned
 statements, queried coordinates and proposed answers (what `R` and
@@ -632,14 +636,17 @@ theorem Tree.same_J (t : Tree) (perm : List UInt64 → List UInt64) : t.j4.J per
   unfold JoinKey.J; rw [t.same_c, t.same_p, t.same_hs]
 
 /-- The experiment of a tree registration admitting starts `St`: its Base
-    shells are the tables of the Base key `b`, its Step shells those of the
-    Step key `sk`, its Join and shared-opening Join shells those of `t.j2`
-    and `t.j4`. -/
+    shells are `sh`, its Step shells `ss`, its Join and shared-opening Join
+    shells those of `t.j2` and `t.j4`. The four keys' registration has
+    `sh := CycleBase.baseShell perm b` (the tables of the Base key `b`) and
+    `ss := CycleStep.stepShell k play perm sk R` (those of the Step key
+    `sk`); a verified leaf has `CycleVerified.verifiedShell`; a registration
+    whose Step digest names no key has no Step shells (`ss` empty). -/
 def treeExp {A : Type} (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : KeyList ι) {deg : Nat} (play : Play ι deg)
-    (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : CycleStep.StepKey) (t : Tree) (R : Records A) :
+    (St : List Word → Prop) (sh ss : List E → A → Frame → Counter → Carry ι → Prop) (t : Tree) (R : Records A) :
     Experiment A ι :=
-  sharedd (joined (CycleStep.stepped (CycleBase.registered e (k.digest .base) St (CycleBase.baseShell perm b)) k play
-    perm sk R) k play perm t.j2 R) k play perm t.j4
+  sharedd (joined (withShell (CycleBase.registered e (k.digest .base) St sh) (k.digest .step) ss) k play perm t.j2 R)
+    k play perm t.j4
 
 /-- A field proved for an experiment holds for it with shells added under
     another key digest. -/
@@ -658,6 +665,20 @@ structure Distinct (k : KeyList ι) : Prop where
   step_join : k.digest .step ≠ k.digest (.join .closed)
   step_shared : k.digest .step ≠ k.digest (.join .shared)
   join_shared : k.digest (.join .closed) ≠ k.digest (.join .shared)
+
+/-- **`base` and `step` on the tree experiment.** A Base field proved for the
+    registered Base shells and a Step field proved for the experiment with
+    the Step shells added are the fields of `treeExp`: the Join keys' shells
+    are under other digests. `hd` the four digests distinct. -/
+theorem tree_base_step {A : Type} {Rel : List Word → List Word → List Word → Prop} {L : Leaf} {H : Compress}
+    (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : KeyList ι) {deg : Nat} (play : Play ι deg)
+    (St : List Word → Prop) (sh ss : List E → A → Frame → Counter → Carry ι → Prop) (t : Tree) (R : Records A)
+    (hd : Distinct k)
+    (hbase : BaseField L k play (CycleBase.registered e (k.digest .base) St sh))
+    (hstep : StepField Rel H k play (withShell (CycleBase.registered e (k.digest .base) St sh) (k.digest .step) ss)) :
+    BaseField L k play (treeExp perm e k play St sh ss t R) ∧ StepField Rel H k play (treeExp perm e k play St sh ss t R) :=
+  ⟨lift hd.base_shared (lift hd.base_join fun tape a f n y h => hbase tape a f n y (withShell_other hd.base_step h)),
+    fun has => lift hd.step_shared (lift hd.step_join (hstep has))⟩
 
 /-- **Four fields of `Residual` on one experiment.** For the experiment of
     a tree registration whose Base, Step, Join and shared-opening Join shells
@@ -688,14 +709,18 @@ example {A : Type} (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k
     (h4 : k.fan .shared = t.j4.fan) (hgs : sk.geo.Fits) (hgj : t.j2.geo.Fits) (hRs : Reads sk.geo R e.pending)
     (hRj : Reads t.j2.geo R e.pending)
     (res : Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (t.j2.J perm) (leafDigest perm)
-      (stepDigest perm) (joinDigest perm) k play (treeExp perm e k play (fun _ => True) b sk t R)) :
+      (stepDigest perm) (joinDigest perm) k play
+      (treeExp perm e k play (fun _ => True) (CycleBase.baseShell perm b) (CycleStep.stepShell k play perm sk R) t R)) :
     Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (t.j2.J perm) (leafDigest perm)
-      (stepDigest perm) (joinDigest perm) k play (treeExp perm e k play (fun _ => True) b sk t R) :=
+      (stepDigest perm) (joinDigest perm) k play
+      (treeExp perm e k play (fun _ => True) (CycleBase.baseShell perm b) (CycleStep.stepShell k play perm sk R) t R) :=
+  have bs := tree_base_step perm e k play _ _ _ t R hd
+    (base_of_neutral (CycleBase.base_field perm e k b _ (fun _ _ => trivial) hs hwidth))
+    (fun _ => CycleStep.step_field perm (CycleBase.registered e (k.digest .base) _ (CycleBase.baseShell perm b)) k play
+      sk R pre hsel hps hmul hk1 hs0 hlen hports hgs hRs)
   { res with
-    base := base_of_neutral (lift hd.base_shared (lift hd.base_join
-      (CycleStep.base_field perm _ k play b sk R _ (fun _ _ => trivial) hs hwidth hd.base_step)))
-    step := fun _ => lift hd.step_shared (lift hd.step_join
-      (CycleStep.step_field perm _ k play sk R pre hsel hps hmul hk1 hs0 hlen hports hgs hRs))
+    base := bs.1
+    step := bs.2
     join := fun _ => lift hd.join_shared (join_field perm _ k play t.j2 R pre hsel hp2 h2 jmul js0 jlen jports hk2
       hgj hRj)
     shared := fun _ => by
@@ -703,6 +728,6 @@ example {A : Type} (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k
       exact shared_field perm _ k play t.j4 pre hsel hp4 h4 (by rw [t.same_c]; exact jmul) (by rw [t.same_p]; exact js0)
         (by rw [t.same_p]; exact jlen) (by rw [t.same_hs]; exact jports) hk4 }
 
-#assert_std_axioms placed_range links_of merges_of fan_field join_field shared_field
+#assert_std_axioms placed_range links_of merges_of fan_field join_field shared_field tree_base_step
 
 end PanZk.Zkvm.CycleJoin
