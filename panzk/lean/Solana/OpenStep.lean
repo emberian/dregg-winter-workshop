@@ -40,8 +40,8 @@ def recOf (w : Nat → BitVec 64) (p : Placed) : Option (Nat × Tree) → Option
 
 /-- The records a trace's table removes and adds. -/
 def deltaOf (w : Nat → BitVec 64) (s : List Change) : DeltaOn Root :=
-  ⟨(place s changesBase).filterMap fun p => recOf w p (p.newSide w),
-   (place s changesBase).filterMap fun p => recOf w p (p.oldSide w)⟩
+  ⟨(stepPlace s).filterMap fun p => recOf w p (p.newSide w),
+   (stepPlace s).filterMap fun p => recOf w p (p.oldSide w)⟩
 
 def blockOf (w : Nat → BitVec 64) (s : List Change) : Root.Block :=
   ⟨UInt64.ofNat (lamportsOf ((innerOf w 0).drop 32)), (innerOf w 0).drop 40, deltaOf w s⟩
@@ -127,8 +127,8 @@ last blockhash and the root records of the openings it holds. -/
 theorem stepCircuit_step (s : List Change) (hs : ∀ c ∈ s, c.WF) (pubIo : List (BitVec 64))
     (w : Nat → BitVec 64) (h : (stepCircuit s).Sat pubIo w) :
     Root.Step (Step.parentState w) (blockOf w s) (childState w s) := by
-  obtain ⟨ok, inc, acc, digest⟩ := stepCircuit_sound s hs pubIo w h
-  let ps := place s changesBase
+  obtain ⟨ok, inc, acc, digest⟩ := stepCircuit_sound s 0 hs pubIo w h
+  let ps := stepPlace s
   have pw : (ps.map (keyWords w)).Pairwise (· < ·) := Step.pairwise_of_increasing _ inc
   rw [List.pairwise_map] at pw
   have ordered (f : Placed → Option (Nat × Tree)) :

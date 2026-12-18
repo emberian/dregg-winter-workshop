@@ -545,7 +545,7 @@ root records of its openings. -/
 theorem open_pub {s : List PanZk.Solana.BankOpen.Change} (hs : ∀ c ∈ s, c.WF) {p : List Word}
     {w : Nat → Word} (h : (PanZk.Solana.BankOpen.stepCircuit s).Sat p w) : RootBank p := by
   have st := OpenStep.stepCircuit_step s hs p w h
-  obtain ⟨x, xl, hx⟩ := PanZk.Solana.BankOpen.stepCircuit_opens s p w h
+  obtain ⟨x, xl, hx⟩ := PanZk.Solana.BankOpen.stepCircuit_opens s 0 p w h
   have hi := inner_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
   have hch := childHash_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
   refine ⟨laneRaw w parentAccA, laneRaw w (PanZk.Solana.BankOpen.stepAcc s),
@@ -572,11 +572,11 @@ def openChangeOk (c : PanZk.Solana.BankOpen.Change) : Bool :=
   (c.old.isSome || c.new.isSome) &&
     (match c.old with | none => true | some l => decide (73 ≤ l ∧ l ≤ maxImage)) &&
     (match c.new with | none => true | some l => decide (73 ≤ l ∧ l ≤ maxImage)) &&
-    decide (c.diff < 24) && !c.read
+    decide (c.diff < 24) && c.read.isNone
 
 theorem openChangeOk_wf {c : PanZk.Solana.BankOpen.Change} (h : openChangeOk c = true) : c.WF := by
   obtain ⟨o, n, op, d, r⟩ := c
-  simp only [openChangeOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at h
+  simp only [openChangeOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Option.isNone_iff_eq_none] at h
   obtain ⟨⟨⟨⟨hp, ho⟩, hn⟩, hd⟩, hr⟩ := h
   refine ⟨?_, ?_, ?_, hd, hr⟩
   · rcases hp with hp | hp
