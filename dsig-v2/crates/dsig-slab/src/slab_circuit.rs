@@ -2263,11 +2263,15 @@ pub fn prove_slab_circuit_transparent(
     dest: Destination,
     rng: &mut XofRng,
 ) -> Result<SlabCircuitTransparentProof, SlabCircuitError> {
+    let mut laps = crate::slab::PhaseTimer::start();
     circuit.check_witness(pub_io, witness)?;
+    laps.lap("transparent: witness checked");
     let plan = circuit.build_plan(pub_io)?;
+    laps.lap("transparent: plan");
     let statement = circuit.statement_bytes(pub_io, context);
     let params = transparent_params(&plan.layout, target, dest)?;
     let data = circuit.fill_table_words(&plan, witness, &statement, rng);
+    laps.lap("transparent: table words");
     let mut t = BinTranscript::new(TRANSPARENT_TRANSCRIPT_TAG);
     let mut p = SlabProver::commit_with_params(plan.layout.clone(), data, params, &statement, &mut t)
         .map_err(SlabCircuitError::Transparent)?;
