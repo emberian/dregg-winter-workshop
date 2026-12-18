@@ -441,6 +441,81 @@ theorem srcBit_lt {op dst s : Nat} (hd : dst < 64) (h : srcBit op dst = some s) 
     simp only [Option.some.injEq, reduceCtorEq] at h <;> (try split at h) <;>
     (try simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at *) <;> omega
 
+/-- **The receiver reads every term operation as it evaluates**: the source bit `srcBit` gives for a
+linear-form term's packed operation is `SlabShiftOp.src`, the bit `SlabShiftOp.getLsbD_eval` says
+the evaluation copies. -/
+theorem srcBit_packOp (op : SlabShiftOp) (dst : Nat) (hd : dst < 64) :
+    Dsig.Sheetpan.srcBit (packOp op) dst = op.src dst := by
+  unfold packOp
+  cases op with
+  | rsm r a m =>
+    have hk := m.k.isLt; have hst := m.start.isLt; have hl := m.lenm1.isLt
+    have hr := r.isLt; have ha := a.isLt
+    have e0 : (SlabShiftOp.rsm r a m).pack % 256 = 128 + m.k.val := by simp only [SlabShiftOp.pack]; omega
+    have e1 : (SlabShiftOp.rsm r a m).pack / 1048576 % 64 = m.start.val := by
+      simp only [SlabShiftOp.pack]; omega
+    have e2 : (SlabShiftOp.rsm r a m).pack / 67108864 % 64 = m.lenm1.val := by
+      simp only [SlabShiftOp.pack]; omega
+    have e3 : (SlabShiftOp.rsm r a m).pack / 16384 % 64 = a.val := by simp only [SlabShiftOp.pack]; omega
+    have e4 : (SlabShiftOp.rsm r a m).pack / 256 % 64 = r.val := by simp only [SlabShiftOp.pack]; omega
+    have e5 : (SlabShiftOp.rsm r a m).pack < 4294967296 := by simp only [SlabShiftOp.pack]; omega
+    rw [Dsig.Sheetpan.srcBit_rsmTag (by rw [e0]; omega), if_pos e5, e0]
+    simp only [Dsig.Sheetpan.rsmSrc, e1, e2, e3, e4, show 128 + m.k.val - 128 = m.k.val by omega,
+      SlabShiftOp.src, MaskCode.bit]
+    split
+    · next h => exact (if_pos (decide_eq_true h)).symm
+    · next h => exact (if_neg (fun h' => h (of_decide_eq_true h'))).symm
+  | id => simp [Dsig.Sheetpan.srcBit, SlabShiftOp.pack, SlabShiftOp.src]
+  | sll s =>
+    have := s.toNat_lt
+    have h1 : (1 + 256 * s.toNat) % 256 = 1 := by omega
+    have h2 : (1 + 256 * s.toNat) / 256 % 256 = s.toNat := by omega
+    have h3 : (1 + 256 * s.toNat) / 65536 = 0 := by omega
+    simp only [Dsig.Sheetpan.srcBit, SlabShiftOp.pack, h1, h2, h3, SlabShiftOp.src]
+    (repeat' split) <;> (try simp_all) <;> omega
+  | srl s =>
+    have := s.toNat_lt
+    have h1 : (2 + 256 * s.toNat) % 256 = 2 := by omega
+    have h2 : (2 + 256 * s.toNat) / 256 % 256 = s.toNat := by omega
+    have h3 : (2 + 256 * s.toNat) / 65536 = 0 := by omega
+    simp only [Dsig.Sheetpan.srcBit, SlabShiftOp.pack, h1, h2, h3, SlabShiftOp.src]
+    (repeat' split) <;> (try simp_all) <;> omega
+  | sar s =>
+    have := s.toNat_lt
+    have h1 : (3 + 256 * s.toNat) % 256 = 3 := by omega
+    have h2 : (3 + 256 * s.toNat) / 256 % 256 = s.toNat := by omega
+    have h3 : (3 + 256 * s.toNat) / 65536 = 0 := by omega
+    simp only [Dsig.Sheetpan.srcBit, SlabShiftOp.pack, h1, h2, h3, SlabShiftOp.src]
+    (repeat' split) <;> (try simp_all) <;> omega
+  | rotr32 s =>
+    have := s.toNat_lt
+    have h1 : (4 + 256 * s.toNat) % 256 = 4 := by omega
+    have h2 : (4 + 256 * s.toNat) / 256 % 256 = s.toNat := by omega
+    have h3 : (4 + 256 * s.toNat) / 65536 = 0 := by omega
+    simp only [Dsig.Sheetpan.srcBit, SlabShiftOp.pack, h1, h2, h3, SlabShiftOp.src]
+    (repeat' split) <;> (try simp_all) <;> omega
+  | rotr64 s =>
+    have := s.toNat_lt
+    have h1 : (5 + 256 * s.toNat) % 256 = 5 := by omega
+    have h2 : (5 + 256 * s.toNat) / 256 % 256 = s.toNat := by omega
+    have h3 : (5 + 256 * s.toNat) / 65536 = 0 := by omega
+    simp only [Dsig.Sheetpan.srcBit, SlabShiftOp.pack, h1, h2, h3, SlabShiftOp.src]
+    (repeat' split) <;> (try simp_all) <;> omega
+  | sll32 s =>
+    have := s.toNat_lt
+    have h1 : (6 + 256 * s.toNat) % 256 = 6 := by omega
+    have h2 : (6 + 256 * s.toNat) / 256 % 256 = s.toNat := by omega
+    have h3 : (6 + 256 * s.toNat) / 65536 = 0 := by omega
+    simp only [Dsig.Sheetpan.srcBit, SlabShiftOp.pack, h1, h2, h3, SlabShiftOp.src]
+    (repeat' split) <;> (try simp_all) <;> omega
+  | srl32 s =>
+    have := s.toNat_lt
+    have h1 : (7 + 256 * s.toNat) % 256 = 7 := by omega
+    have h2 : (7 + 256 * s.toNat) / 256 % 256 = s.toNat := by omega
+    have h3 : (7 + 256 * s.toNat) / 65536 = 0 := by omega
+    simp only [Dsig.Sheetpan.srcBit, SlabShiftOp.pack, h1, h2, h3, SlabShiftOp.src]
+    (repeat' split) <;> (try simp_all) <;> omega
+
 /-- Split a point into its six bit coordinates and the rest. -/
 theorem eqVec_split (z : List F) (lo hi : Nat) (hz : 6 ≤ z.length) (hlo : lo < 64) :
     eqVec z (lo + 64 * hi) = mul (eqVec (z.take 6) lo) (eqVec (z.drop 6) hi) := by

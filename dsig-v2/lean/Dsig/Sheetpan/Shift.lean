@@ -52,6 +52,18 @@ def srcBit (op dst : Nat) : Option Nat :=
     -- (`SlabShiftOp.pack`): the run's bit, then the rotated, arithmetically shifted source bit.
     if 128 ≤ t ∧ t ≤ 134 ∧ op < 4294967296 then rsmSrc op dst (2 ^ (t - 128)) else none
 
+/-- A tag `128 + k`, `k ≤ 6`, reads the packed `Rsm`. -/
+theorem srcBit_rsmTag {op dst : Nat} (h : 128 ≤ op % 256 ∧ op % 256 ≤ 134) :
+    srcBit op dst =
+      if op < 4294967296 then rsmSrc op dst (2 ^ (op % 256 - 128)) else none := by
+  unfold srcBit
+  generalize ht : op % 256 = t at *
+  obtain ⟨u, rfl⟩ : ∃ u, t = u + 9 := ⟨t - 9, by omega⟩
+  simp only
+  by_cases hop : op < 4294967296
+  · rw [if_pos ⟨h.1, h.2, hop⟩, if_pos hop]
+  · rw [if_neg (fun h' => hop h'.2.2), if_neg hop]
+
 /-- `ShiftOp::unpack` accepts `op`. -/
 def opOk (op : Nat) : Bool :=
   let tag := op % 256
