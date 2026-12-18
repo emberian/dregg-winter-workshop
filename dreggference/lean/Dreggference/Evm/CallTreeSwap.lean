@@ -340,4 +340,56 @@ theorem extcopy_reState {ctx : CallContext} {vs : List U256} {e : Frame.State} {
 
 #assert_std_axioms sstoreRow_congr effStep_sstore_reState effRun_reState effStep_reState extcopy_reState
 
+/-! ## A tree's expressions do not read the original state -/
+
+theorem EnvOp.read_reCtx (O : State) (ctx : CallContext) (e : EnvOp) : e.read (reCtx O ctx) = e.read ctx := by
+  cases e <;> rfl
+
+theorem Op1.fn_reCtx (O : State) (ctx : CallContext) (o : Op1) (x : U256) : o.fn (reCtx O ctx) x = o.fn ctx x := by
+  cases o <;> rfl
+
+mutual
+/-- **An expression does not read the transaction's original state.** -/
+theorem Expr.eval_reCtx (env : Env) (O : State) : ∀ e : Expr, e.eval { env with ctx := reCtx O env.ctx } = e.eval env
+  | .lit _ => rfl
+  | .env x => EnvOp.read_reCtx O env.ctx x
+  | .obs _ => rfl
+  | .rdsize _ => rfl
+  | .arg b _ => by simp only [Expr.eval, Expr.eval_reCtx env O b]; rfl
+  | .op1 o a => by simp only [Expr.eval, Expr.eval_reCtx env O a]; exact Op1.fn_reCtx O env.ctx o _
+  | .op2 _ a b => by simp only [Expr.eval, Expr.eval_reCtx env O a, Expr.eval_reCtx env O b]
+  | .op3 _ a b c => by simp only [Expr.eval, Expr.eval_reCtx env O a, Expr.eval_reCtx env O b, Expr.eval_reCtx env O c]
+  | .keccak ws => by simp only [Expr.eval, Data.bytes_reCtx env O ws]
+  | .word d => by simp only [Expr.eval, Data.bytes_reCtx env O d]
+  | .load h k => by simp only [Expr.eval, Expr.eval_reCtx env O k, Store.eval_reCtx env O h]
+theorem Data.bytes_reCtx (env : Env) (O : State) : ∀ d : Data, d.bytes { env with ctx := reCtx O env.ctx } = d.bytes env
+  | .nil => rfl
+  | .cons w ws => by simp only [Data.bytes, Expr.eval_reCtx env O w, Data.bytes_reCtx env O ws]
+  | .part e _ _ ws => by simp only [Data.bytes, Expr.eval_reCtx env O e, Data.bytes_reCtx env O ws]
+  | .cd b _ _ ws => by simp only [Data.bytes, Expr.eval_reCtx env O b, Data.bytes_reCtx env O ws]; rfl
+  | .lit _ ws => by simp only [Data.bytes, Data.bytes_reCtx env O ws]
+  | .rd _ _ _ ws => by simp only [Data.bytes, Data.bytes_reCtx env O ws]
+  | .zeros _ ws => by simp only [Data.bytes, Data.bytes_reCtx env O ws]
+  | .mem h c _ _ ws => by
+    simp only [Data.bytes, Mem.byte_reCtx env O h, Expr.eval_reCtx env O c, Data.bytes_reCtx env O ws]
+theorem Store.eval_reCtx (env : Env) (O : State) : ∀ h : Store, h.eval { env with ctx := reCtx O env.ctx } = h.eval env
+  | .init => rfl
+  | .write h k v => by
+    funext x
+    simp only [Store.eval, Expr.eval_reCtx env O k, Expr.eval_reCtx env O v, Store.eval_reCtx env O h]
+theorem Mem.byte_reCtx (env : Env) (O : State) : ∀ h : Mem, h.byte { env with ctx := reCtx O env.ctx } = h.byte env
+  | .zero => rfl
+  | .entry _ => rfl
+  | .write h c _ d => by
+    funext j
+    simp only [Mem.byte, Mem.byte_reCtx env O h, Expr.eval_reCtx env O c, Data.bytes_reCtx env O d]
+end
+
+theorem Size.eval_reCtx (env : Env) (O : State) : ∀ s : Size, s.eval { env with ctx := reCtx O env.ctx } = s.eval env
+  | .lit _ => rfl
+  | .entry _ => rfl
+  | .after s x _ => by simp only [Size.eval, Size.eval_reCtx env O s, Expr.eval_reCtx env O x]
+
+#assert_std_axioms Expr.eval_reCtx Data.bytes_reCtx Store.eval_reCtx Mem.byte_reCtx Size.eval_reCtx
+
 end Dreggference.Evm.Sym
