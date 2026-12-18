@@ -103,8 +103,11 @@
 //! `V` the row variables) and the parts less one for `alpha`, `255` for `lambda`, `3 V` for the
 //! row rounds (Lean `Dsig.Compiler.ArxSkipSound`, with `Dsig.Compiler.ArxSkip.pinned_independent`
 //! for the pinned coordinates), then `3 parts - 1` for `gamma` and `2 (sa + half)` for the
-//! positions (not yet stated in Lean). Hiding: one product of hidden values (`A~ B~`) per part,
-//! everything else linear, the values included ([`crate::hidden`]).
+//! positions. The whole count is a Lean theorem about the compiled receiver,
+//! `Dsig.Verifier.ArxCPosSound.receive_sound_full`, and
+//! `Dsig.Verifier.ArxCSlotRel.receive_sound_slots` starts it from a slot whose words do not
+//! satisfy `Arx.Rel`. Hiding: one product of hidden values (`A~ B~`) per part, everything else
+//! linear, the values included ([`crate::hidden`]).
 //!
 //! **The receiver** after the public header is one Lean definition compiled to C,
 //! `Dsig.Verifier.ArxC.receive` (module `lean`); a change of the protocol is a change of that
