@@ -2,22 +2,19 @@ import Dsig.Verifier.BinPcsCCols
 
 /-! # The compiled sort of the drawn fiber indices is `dedupSorted ∘ mergeSort`
 
-`BinPcsC.sortGo` (exported as `bp_sort_queries`) pushes the distinct words among `Q` words of the
-word list, increasing, by taking each time the least word at or above a bound (`minGe`).
 `BinPcsVerify.queryPhase` sorts the drawn stage-`0` fiber indices with
-`dedupSorted (qIdx.mergeSort (· ≤ ·))` (`v.sort_unstable(); v.dedup()`).
+`dedupSorted (qIdx.mergeSort (· ≤ ·))` (`v.sort_unstable(); v.dedup()`). The compiled verifier
+(`BinPcsC.verifyBoundC`) runs `msortGo` on the drawn words (a merge sort that pushes its halves'
+work, then the sorted words last), then `dedupGo` on those last words.
 
-* `minGe_model`: at the model instance `minGe` is the left fold of `minStep` over the words;
-  `minFold_spec`: that fold is the least word at or above the bound (or the start value when no
-  word is at or above it).
-* `sortGo_filter`: from any bound `lb`, `sortGo` pushes the members of
-  `dedupSorted (mergeSort …)` that are at least `lb`.
-* **`sortGo_model`**: from the bound `0`, with as many steps as words, `sortGo` pushes exactly
-  `dedupSorted ((qs.map UInt64.toNat).mergeSort (· ≤ ·))`, for any words below `2^63` (the drawn
-  indices are below `2^queryBits ≤ 2^63`).
-
-The list facts used (`eq_of_lt_mem_iff`: two strictly increasing lists with the same members are
-equal; `mem_dedupSorted`, `pairwise_dedupSorted`, `length_dedupSorted_le`) are proved here. -/
+* `copyGo_model`, `mergeGo_model`: `copyGo` pushes the words it reads; `mergeGo` pushes
+  `List.merge` of the two runs it reads.
+* `msortGo_model`: `msortGo` pushes some words, then a sorted permutation of the words it reads;
+  it pushes at most `n²` words for `n` words read.
+* `dedupGo_model`: `dedupGo` pushes `dedupSorted` of the words it reads.
+* **`sortQ_model`**: `msortGo` then `dedupGo` on its last words, as `verifyBoundC` runs them,
+  push words `mid` and then exactly `dedupSorted ((qs.map UInt64.toNat).mergeSort (· ≤ ·))`, for
+  any words `qs` (a sorted permutation is `mergeSort`'s, `List.Perm.eq_of_pairwise`). -/
 
 namespace Dsig.Verifier.BinPcsCQuerySort
 
@@ -30,36 +27,6 @@ open Dsig.Verifier.BinPcsCCols (toNat_small ofNat_add)
 open Dsig.Spine.BinPcsVerify
 open Dsig.Emit.Duplex (Permutation)
 
-/-! ## Strictly increasing lists and `dedupSorted` -/
-
-/-- Two strictly increasing lists with the same members are equal. -/
-theorem eq_of_lt_mem_iff : ∀ {l₁ l₂ : List Nat}, l₁.Pairwise (· < ·) → l₂.Pairwise (· < ·) →
-    (∀ x, x ∈ l₁ ↔ x ∈ l₂) → l₁ = l₂
-  | [], [], _, _, _ => rfl
-  | [], b :: _, _, _, h => absurd ((h b).2 (by simp)) (by simp)
-  | a :: _, [], _, _, h => absurd ((h a).1 (by simp)) (by simp)
-  | a :: l₁, b :: l₂, h₁, h₂, h => by
-    rw [List.pairwise_cons] at h₁ h₂
-    have hab : a = b := by
-      rcases List.mem_cons.1 ((h a).1 (by simp)) with e | ha
-      · exact e
-      rcases List.mem_cons.1 ((h b).2 (by simp)) with e | hb
-      · exact e.symm
-      have := h₂.1 a ha; have := h₁.1 b hb; omega
-    subst hab
-    rw [eq_of_lt_mem_iff h₁.2 h₂.2 (fun x => ?_)]
-    constructor
-    · intro hx
-      have hne : x ≠ a := by have := h₁.1 x hx; omega
-      rcases List.mem_cons.1 ((h x).1 (List.mem_cons_of_mem _ hx)) with e | e
-      · exact absurd e hne
-      · exact e
-    · intro hx
-      have hne : x ≠ a := by have := h₂.1 x hx; omega
-      rcases List.mem_cons.1 ((h x).2 (List.mem_cons_of_mem _ hx)) with e | e
-      · exact absurd e hne
-      · exact e
-
 theorem ds_cons_cons (a b : Nat) (t : List Nat) :
     dedupSorted (a :: b :: t) = if a == b then dedupSorted (b :: t) else a :: dedupSorted (b :: t) := by
   rw [dedupSorted]
@@ -70,226 +37,309 @@ theorem ds_nil : dedupSorted [] = [] := by
 theorem ds_single (a : Nat) : dedupSorted [a] = [a] := by
   rw [dedupSorted]; intro _ _ _ h; simp at h
 
-theorem mem_dedupSorted : ∀ (l : List Nat) (x : Nat), x ∈ dedupSorted l ↔ x ∈ l
-  | [], _ => by rw [ds_nil]
-  | [a], _ => by rw [ds_single]
-  | a :: b :: t, x => by
-    have ih := mem_dedupSorted (b :: t) x
-    rw [ds_cons_cons]
-    split
-    · next h =>
-      have e : a = b := beq_iff_eq.1 h
-      subst e
-      rw [ih]; simp
-    · rw [List.mem_cons, ih]; simp
+/-- The merge's comparison: `UInt64`'s order. -/
+abbrev leW (a b : UInt64) : Bool := decide (a ≤ b)
 
-theorem length_dedupSorted_le : ∀ l : List Nat, (dedupSorted l).length ≤ l.length
-  | [] => by rw [ds_nil]; exact Nat.le_refl _
-  | [a] => by rw [ds_single]; exact Nat.le_refl _
-  | a :: b :: t => by
-    have ih := length_dedupSorted_le (b :: t)
-    rw [ds_cons_cons]
-    split
-    · simp only [List.length_cons] at ih ⊢; omega
-    · simp only [List.length_cons] at ih ⊢; omega
+/-- The list `L` lies on `ws` from `b`. -/
+def Rd (ws : List UInt64) (b : Nat) (L : List UInt64) : Prop :=
+  ∀ k < L.length, ws.getD (b + k) 0 = L.getD k 0
 
-/-- `dedupSorted` of a sorted list is strictly increasing. -/
-theorem pairwise_dedupSorted : ∀ l : List Nat, l.Pairwise (· ≤ ·) → (dedupSorted l).Pairwise (· < ·)
-  | [], _ => by rw [ds_nil]; exact List.Pairwise.nil
-  | [a], _ => by rw [ds_single]; exact List.pairwise_singleton _ a
-  | a :: b :: t, h => by
-    have h' := List.pairwise_cons.1 h
-    have ih := pairwise_dedupSorted (b :: t) h'.2
-    rw [ds_cons_cons]
-    split
-    · exact ih
-    · next hne =>
-      have hne : a ≠ b := fun e => hne (by rw [e]; exact beq_self_eq_true b)
-      have hab := h'.1 b (by simp)
-      rw [List.pairwise_cons]
-      refine ⟨fun x hx => ?_, ih⟩
-      rw [mem_dedupSorted] at hx
-      rcases List.mem_cons.1 hx with e | hx
-      · omega
-      · have := (List.pairwise_cons.1 h'.2).1 x hx; omega
+theorem Rd.cons {ws : List UInt64} {b : Nat} {x : UInt64} {L : List UInt64} (h : Rd ws b (x :: L)) :
+    ws.getD b 0 = x ∧ Rd ws (b + 1) L := by
+  refine ⟨by simpa using h 0 (by simp), fun k hk => ?_⟩
+  have := h (k + 1) (by simp; omega)
+  rw [show b + (k + 1) = b + 1 + k by omega] at this
+  simpa using this
 
-/-- The model's sorted queries without repeats, strictly increasing. -/
-theorem pairwise_sorted (qs : List Nat) : (dedupSorted (qs.mergeSort (· ≤ ·))).Pairwise (· < ·) := by
-  apply pairwise_dedupSorted
-  have := List.pairwise_mergeSort (le := fun a b : Nat => decide (a ≤ b))
-    (fun a b c h1 h2 => by simp only [decide_eq_true_eq] at *; omega)
-    (fun a b => by simp only [Bool.or_eq_true, decide_eq_true_eq]; omega) qs
-  exact this.imp (fun h => by simpa using h)
+theorem Rd.append {ws : List UInt64} {b : Nat} {L : List UInt64} (h : Rd ws b L) (hb : b + L.length ≤ ws.length)
+    (Y : List UInt64) : Rd (ws ++ Y) b L := by
+  intro k hk
+  rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by omega), ← List.getD_eq_getElem?_getD]
+  exact h k hk
 
-theorem mem_sorted (qs : List Nat) (x : Nat) : x ∈ dedupSorted (qs.mergeSort (· ≤ ·)) ↔ x ∈ qs := by
-  rw [mem_dedupSorted, List.mem_mergeSort]
+theorem Rd.mid (A L Y : List UInt64) : Rd (A ++ L ++ Y) A.length L := by
+  intro k hk
+  rw [List.append_assoc, List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega),
+    Nat.add_sub_cancel_left, List.getElem?_append_left hk, List.getD_eq_getElem?_getD]
 
-/-- The members of a strictly increasing list from `lb` on: its least such member `m`, then
-those from `m + 1` on. -/
-theorem filter_ge_cons (L : List Nat) (hL : L.Pairwise (· < ·)) (lb m : Nat) (hm : m ∈ L)
-    (hlb : lb ≤ m) (hmin : ∀ x ∈ L, lb ≤ x → m ≤ x) :
-    L.filter (fun x => decide (lb ≤ x)) = m :: L.filter (fun x => decide (m + 1 ≤ x)) := by
-  apply eq_of_lt_mem_iff (hL.filter _)
-  · rw [List.pairwise_cons]
-    refine ⟨fun x hx => ?_, hL.filter _⟩
-    simp only [List.mem_filter, decide_eq_true_eq] at hx; omega
-  · intro x
-    simp only [List.mem_filter, List.mem_cons, decide_eq_true_eq]
-    constructor
-    · rintro ⟨hx, hlx⟩
-      by_cases e : x = m
-      · exact Or.inl e
-      · exact Or.inr ⟨hx, by have := hmin x hx hlx; omega⟩
-    · rintro (e | ⟨hx, h⟩)
-      · subst e; exact ⟨hm, hlb⟩
-      · exact ⟨hx, by omega⟩
+theorem Rd.take {ws : List UInt64} {b : Nat} {L : List UInt64} (h : Rd ws b L) (m : Nat) : Rd ws b (L.take m) := by
+  intro k hk
+  simp only [List.length_take] at hk
+  rw [h k (by omega), List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_take_of_lt (by omega)]
 
-/-! ## The least word at or above a bound -/
+theorem Rd.drop {ws : List UInt64} {b : Nat} {L : List UInt64} (h : Rd ws b L) (m : Nat) :
+    Rd ws (b + m) (L.drop m) := by
+  intro k hk
+  simp only [List.length_drop] at hk
+  rw [show b + m + k = b + (m + k) by omega, h (m + k) (by omega), List.getD_eq_getElem?_getD,
+    List.getD_eq_getElem?_getD, List.getElem?_drop]
 
-/-- `minGe`'s step. -/
-def minStep (lb a w : UInt64) : UInt64 := if lb ≤ w && w < a then w else a
+theorem ofNat_sub {a b : Nat} (ha : a < 2 ^ 64) (hb : b ≤ a) :
+    UInt64.ofNat a - UInt64.ofNat b = UInt64.ofNat (a - b) := by
+  apply UInt64.toNat_inj.1
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [toNat_small ha, toNat_small (by omega)]; exact hb)),
+    toNat_small ha, toNat_small (by omega), toNat_small (by omega)]
 
-/-- The fold of `minStep` from `best`: at most `best`, either `best` or a word at or above `lb`,
-and at most every word at or above `lb`. -/
-theorem minFold_spec (lb : UInt64) : ∀ (ws : List UInt64) (best : UInt64),
-    (ws.foldl (minStep lb) best).toNat ≤ best.toNat ∧
-    (ws.foldl (minStep lb) best = best ∨ (ws.foldl (minStep lb) best ∈ ws ∧ lb ≤ ws.foldl (minStep lb) best)) ∧
-    ∀ w ∈ ws, lb ≤ w → ws.foldl (minStep lb) best ≤ w
-  | [], best => by simp
-  | w :: ws, best => by
-    rw [List.foldl_cons]
-    obtain ⟨h1, h2, h3⟩ := minFold_spec lb ws (minStep lb best w)
-    generalize ws.foldl (minStep lb) (minStep lb best w) = r at h1 h2 h3 ⊢
-    by_cases hc : (decide (lb ≤ w) && decide (w < best)) = true
-    · have hs : minStep lb best w = w := by simp only [minStep, hc, ↓reduceIte]
-      rw [hs] at h1 h2
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
-      have hc2 := UInt64.lt_iff_toNat_lt.1 hc.2
-      refine ⟨by omega, ?_, ?_⟩
-      · right
-        rcases h2 with e | ⟨hm, hl⟩
-        · rw [e]; exact ⟨by simp, hc.1⟩
-        · exact ⟨List.mem_cons_of_mem _ hm, hl⟩
-      · intro x hx hlx
-        rcases List.mem_cons.1 hx with e | hx
-        · rw [e]; exact UInt64.le_iff_toNat_le.2 h1
-        · exact h3 x hx hlx
-    · have hc' : (decide (lb ≤ w) && decide (w < best)) = false := by simpa using hc
-      have hs : minStep lb best w = best := by simp only [minStep, hc', Bool.false_eq_true, ↓reduceIte]
-      rw [hs] at h1 h2
-      refine ⟨h1, ?_, ?_⟩
-      · rcases h2 with e | ⟨hm, hl⟩
-        · exact Or.inl e
-        · exact Or.inr ⟨List.mem_cons_of_mem _ hm, hl⟩
-      · intro x hx hlx
-        rcases List.mem_cons.1 hx with e | hx
-        · subst e
-          simp only [Bool.and_eq_true, decide_eq_true_eq, not_and] at hc
-          have h4 : ¬ x.toNat < best.toNat := fun h => hc hlx (UInt64.lt_iff_toNat_lt.2 h)
-          exact UInt64.le_iff_toNat_le.2 (by omega)
-        · exact h3 x hx hlx
+theorem ofNat_p1 (i : Nat) : UInt64.ofNat i + 1 = UInt64.ofNat (i + 1) := ofNat_add i 1
+
+theorem ofNat_div2 {n : Nat} (h : n < 2 ^ 64) : UInt64.ofNat n / 2 = UInt64.ofNat (n / 2) := by
+  apply UInt64.toNat_inj.1
+  rw [UInt64.toNat_div, toNat_small h, toNat_small (by omega)]; rfl
+
+/-- The merge sort's count: its halves' and its own `n` stay within `n²`. -/
+theorem sq_bound (n : Nat) (h : 1 < n) : n / 2 * (n / 2) + (n - n / 2) * (n - n / 2) + n ≤ n * n := by
+  generalize ha : n / 2 = a
+  generalize hb : n - a = b
+  have hn : n = a + b := by omega
+  have h1 : 1 ≤ a := by omega
+  have h2 : a ≤ b := by omega
+  subst hn
+  have e : (a + b) * (a + b) = a * a + a * b + a * b + b * b := by
+    rw [Nat.add_mul, Nat.mul_add, Nat.mul_add, Nat.mul_comm b a]; omega
+  have h3 : b ≤ a * b := Nat.le_mul_of_pos_left b h1
+  have h4 : a ≤ a * b := Nat.le_mul_of_pos_right a (by omega)
+  omega
 
 variable [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E))
 
 local notation "W" => V words pf claims
 
-/-- **`minGe` at the model** over the words `qs` of the word list (from `pre.length`): the fold of
-`minStep` over them. -/
-theorem minGe_model (t0 : Tok) (pre qs X : List UInt64) (hws : t0.ws = pre ++ qs ++ X)
-    (hl : pre.length + qs.length < 2 ^ 64) (lb best : UInt64) :
-    minGe (H := W) t0 (UInt64.ofNat pre.length) lb 0 (UInt64.ofNat qs.length) best =
-      qs.foldl (minStep lb) best := by
-  have hF : ∀ i n a, minGe (H := W) t0 (UInt64.ofNat pre.length) lb i n a =
-      if 0 < n then minGe (H := W) t0 (UInt64.ofNat pre.length) lb (i + 1) (n - 1)
-        (minStep lb a (Ops.getW (H := W) t0 (UInt64.ofNat pre.length + i))) else a := by
-    intro i n a; rw [minGe]; rfl
-  rw [acc_loop (fun i n a => minGe (H := W) t0 (UInt64.ofNat pre.length) lb i n a)
-    (fun i a => minStep lb a (Ops.getW (H := W) t0 (UInt64.ofNat pre.length + i))) hF qs.length 0 best
-    (by simp; omega), UInt64.toNat_zero, ← List.range_eq_range']
-  have hmap : (List.range qs.length).map
-      (fun j => Ops.getW (H := W) t0 (UInt64.ofNat pre.length + UInt64.ofNat j)) = qs := by
-    apply List.ext_getElem (by simp)
-    intro j _ h2
-    rw [List.getElem_map, List.getElem_range, m_getW, ofNat_add, toNat_small (by omega), hws,
-      List.append_assoc, List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega),
-      Nat.add_sub_cancel_left, List.getElem?_append_left h2, List.getElem?_eq_getElem h2,
-      Option.getD_some]
-  conv => rhs; rw [← hmap]
-  rw [List.foldl_map]
+/-- **`copyGo` pushes the words it reads.** -/
+theorem copyGo_model (t0 : Tok) (b : Nat) : ∀ (L : List UInt64) (i : Nat) (tk : Tok),
+    Rd t0.ws (b + i) L → b + i + L.length < 2 ^ 64 →
+    copyGo (H := W) t0 (UInt64.ofNat b) (UInt64.ofNat i) (UInt64.ofNat L.length) tk =
+      { tk with ws := tk.ws ++ L }
+  | [], i, tk, _, _ => by
+    rw [copyGo]; simp
+  | x :: L, i, tk, hr, hb => by
+    simp only [List.length_cons] at hb ⊢
+    obtain ⟨hp, hsub⟩ := toNat_ofNat_succ_pred (n := L.length) (by omega)
+    obtain ⟨hx, hr'⟩ := hr.cons
+    rw [copyGo]
+    simp only [hp, ↓reduceDIte]
+    rw [hsub, ofNat_p1, m_pushW, m_getW, ofNat_add, toNat_small (by omega), hx,
+      copyGo_model t0 b L (i + 1) _ (by rw [← Nat.add_assoc]; exact hr') (by omega)]
+    simp
+
+/-- **`mergeGo` pushes `List.merge` of the two runs it reads.** -/
+theorem mergeGo_model (t0 : Tok) : ∀ (A B : List UInt64) (i j : Nat) (tk : Tok),
+    Rd t0.ws i A → Rd t0.ws j B → i + A.length < 2 ^ 64 → j + B.length < 2 ^ 64 →
+    mergeGo (H := W) t0 (UInt64.ofNat i) (UInt64.ofNat A.length) (UInt64.ofNat j) (UInt64.ofNat B.length) tk =
+      { tk with ws := tk.ws ++ A.merge B leW }
+  | [], B, i, j, tk, _, hB, _, hj => by
+    rw [mergeGo]
+    have h0 : ¬ (0 : UInt64) < UInt64.ofNat 0 := by decide
+    simp only [List.length_nil, h0, ↓reduceDIte]
+    rw [show (0 : UInt64) = UInt64.ofNat 0 from rfl, copyGo_model words pf claims t0 j B 0 tk (by simpa using hB) (by omega)]
+    simp
+  | a :: A, [], i, j, tk, hA, _, hi, _ => by
+    rw [mergeGo]
+    simp only [List.length_cons, List.length_nil] at hi ⊢
+    obtain ⟨hp, _⟩ := toNat_ofNat_succ_pred (n := A.length) (by omega)
+    have h0 : ¬ (0 : UInt64) < UInt64.ofNat 0 := by decide
+    simp only [hp, h0, ↓reduceDIte]
+    rw [show (0 : UInt64) = UInt64.ofNat 0 from rfl,
+      show A.length + 1 = (a :: A).length from rfl,
+      copyGo_model words pf claims t0 i (a :: A) 0 tk (by simpa using hA) (by simp; omega)]
+    simp
+  | a :: A, b :: B, i, j, tk, hA, hB, hi, hj => by
+    rw [mergeGo]
+    simp only [List.length_cons] at hi hj ⊢
+    obtain ⟨hp, hsub⟩ := toNat_ofNat_succ_pred (n := A.length) (by omega)
+    obtain ⟨hp', hsub'⟩ := toNat_ofNat_succ_pred (n := B.length) (by omega)
+    obtain ⟨ha, hA'⟩ := hA.cons
+    obtain ⟨hb, hB'⟩ := hB.cons
+    simp only [hp, hp', ↓reduceDIte]
+    rw [m_getW, m_getW, toNat_small (by omega), toNat_small (by omega), ha, hb]
+    by_cases hab : a ≤ b
+    · simp only [hab, ↓reduceIte]
+      rw [hsub, ofNat_p1, m_pushW,
+        show B.length + 1 = (b :: B).length from rfl,
+        mergeGo_model t0 A (b :: B) (i + 1) j _ hA' hB (by omega) (by simp; omega),
+        List.cons_merge_cons_pos _ _ _ (by simpa using hab)]
+      simp
+    · simp only [hab, ↓reduceIte]
+      rw [hsub', ofNat_p1, m_pushW,
+        show A.length + 1 = (a :: A).length from rfl,
+        mergeGo_model t0 (a :: A) B i (j + 1) _ hA hB' (by simp; omega) (by omega),
+        List.cons_merge_cons_neg _ _ _ (by simpa using hab)]
+      simp
+termination_by A B => A.length + B.length
+
+/-- **`msortGo` sorts**: from `n` words `qs` on the word list from `src`, it pushes words `mid`,
+then a permutation `S` of `qs` that is increasing; `mid` and `S` together are at most `n²`
+words. -/
+theorem msortGo_model : ∀ (n src : Nat) (qs : List UInt64) (tk : Tok), qs.length = n →
+    Rd tk.ws src qs → src + n ≤ tk.ws.length → tk.ws.length + n * n < 2 ^ 64 →
+    ∃ mid S : List UInt64,
+      msortGo (H := W) (UInt64.ofNat src) (UInt64.ofNat n) tk = { tk with ws := tk.ws ++ (mid ++ S) } ∧
+      S.Perm qs ∧ S.Pairwise (fun a b => leW a b) ∧ mid.length + n ≤ n * n := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
+  intro src qs tk hlen hr hsrc hroom
+  by_cases h1 : 1 < n
+  · have hn64 : n < 2 ^ 64 := by
+      have : n ≤ n * n := Nat.le_mul_self n
+      omega
+    have hc : (1 : UInt64) < UInt64.ofNat n := UInt64.lt_iff_toNat_lt.2 (by rw [toNat_small hn64]; exact h1)
+    rw [msortGo]
+    simp only [hc, ↓reduceDIte]
+    rw [ofNat_div2 hn64]
+    have hsq := sq_bound n h1
+    have hhalf : n / 2 * (n / 2) ≤ n * n := Nat.mul_le_mul (Nat.div_le_self n 2) (Nat.div_le_self n 2)
+    obtain ⟨mid1, S1, e1, p1, s1, l1⟩ := ih (n / 2) (by omega) src (qs.take (n / 2)) tk
+      (by simp; omega) (hr.take _) (by omega) (by omega)
+    have hS1 : S1.length = n / 2 := by rw [p1.length_eq]; simp; omega
+    rw [e1, m_lenW]
+    simp only [List.length_append]
+    rw [ofNat_sub (a := n) (b := n / 2) hn64 (Nat.div_le_self n 2), ofNat_add,
+      ofNat_sub (a := tk.ws.length + (mid1.length + S1.length)) (b := n / 2) (by omega) (by omega)]
+    obtain ⟨mid2, S2, e2, p2, s2, l2⟩ := ih (n - n / 2) (by omega) (src + n / 2) (qs.drop (n / 2))
+      { tk with ws := tk.ws ++ (mid1 ++ S1) } (by simp; omega)
+      (Rd.append (hr.drop _) (by simp; omega) _) (by simp; omega) (by simp; omega)
+    have hS2 : S2.length = n - n / 2 := by rw [p2.length_eq]; simp; omega
+    rw [e2, m_lenW]
+    simp only [List.length_append]
+    rw [ofNat_sub (by omega) (by omega)]
+    rw [show tk.ws.length + (mid1.length + S1.length) + (mid2.length + S2.length) - (n - n / 2) =
+        tk.ws.length + (mid1.length + S1.length) + mid2.length by omega,
+      show tk.ws.length + (mid1.length + S1.length) - n / 2 = tk.ws.length + mid1.length by omega,
+      ← hS2, ← hS1]
+    rw [mergeGo_model words pf claims _ S1 S2 _ _ _
+      (by
+        have := Rd.mid (tk.ws ++ mid1) S1 (mid2 ++ S2)
+        simp only [List.length_append, List.append_assoc] at this ⊢
+        exact this)
+      (by
+        have := Rd.mid (tk.ws ++ (mid1 ++ S1) ++ mid2) S2 []
+        simp only [List.length_append, List.append_assoc, List.append_nil, Nat.add_assoc] at this ⊢
+        exact this)
+      (by omega) (by omega)]
+    refine ⟨mid1 ++ S1 ++ mid2 ++ S2, S1.merge S2 leW, by simp, ?_, ?_, ?_⟩
+    · refine (List.merge_perm_append leW).trans ?_
+      rw [← List.take_append_drop (n / 2) qs]
+      exact p1.append p2
+    · exact List.pairwise_merge (fun a b c h h' => by simp only [leW, decide_eq_true_eq] at *; exact UInt64.le_trans h h')
+        (fun a b => by simp only [leW, Bool.or_eq_true, decide_eq_true_eq]; exact UInt64.le_total a b) S1 S2 s1 s2
+    · simp only [List.length_append]; omega
+  · have hn : n = 0 ∨ n = 1 := by omega
+    have hc : ¬ (1 : UInt64) < UInt64.ofNat n := by
+      rcases hn with rfl | rfl <;> decide
+    rw [msortGo]
+    simp only [hc, ↓reduceDIte]
+    rw [show (0 : UInt64) = UInt64.ofNat 0 from rfl, ← hlen,
+      copyGo_model words pf claims tk src qs 0 tk (by simpa using hr) (by omega)]
+    refine ⟨[], qs, by simp, List.Perm.refl _, ?_, ?_⟩
+    · rcases hn with rfl | rfl
+      · rw [List.length_eq_zero_iff.1 hlen]; exact List.Pairwise.nil
+      · obtain ⟨x, rfl⟩ := List.length_eq_one_iff.1 hlen; exact List.pairwise_singleton _ x
+    · simp only [List.length_nil, hlen]; rcases hn with rfl | rfl <;> omega
+
+/-- **`dedupGo` pushes `dedupSorted` of the words it reads.** -/
+theorem dedupGo_model (t0 : Tok) (b : Nat) : ∀ (S : List UInt64) (i : Nat) (tk : Tok),
+    Rd t0.ws (b + i) S → b + i + S.length + 1 < 2 ^ 64 →
+    dedupGo (H := W) t0 (UInt64.ofNat b) (UInt64.ofNat i) (UInt64.ofNat S.length) tk =
+      { tk with ws := tk.ws ++ (dedupSorted (S.map UInt64.toNat)).map UInt64.ofNat }
+  | [], i, tk, _, _ => by
+    rw [dedupGo]; simp [ds_nil]
+  | [a], i, tk, hr, hb => by
+    obtain ⟨ha, _⟩ := hr.cons
+    rw [dedupGo]
+    simp only [List.length_cons, List.length_nil, Nat.zero_add]
+    have h1 : (0 : UInt64) < UInt64.ofNat 1 := by decide
+    simp only [h1, ↓reduceDIte, show (UInt64.ofNat 1 == 1) = true by decide, Bool.true_or, ↓reduceIte]
+    rw [m_pushW, m_getW, ofNat_add, toNat_small (by omega), ha, show UInt64.ofNat 1 - 1 = UInt64.ofNat 0 by decide,
+      ofNat_p1, dedupGo]
+    simp [ds_single]
+  | a :: c :: S, i, tk, hr, hb => by
+    simp only [List.length_cons] at hb ⊢
+    obtain ⟨ha, hr'⟩ := hr.cons
+    obtain ⟨hc, _⟩ := hr'.cons
+    obtain ⟨hp, hsub⟩ := toNat_ofNat_succ_pred (n := S.length + 1) (by omega)
+    have hne : (UInt64.ofNat (S.length + 1 + 1) == 1) = false := by
+      rw [beq_eq_false_iff_ne]; intro e
+      have := congrArg UInt64.toNat e
+      rw [toNat_small (by omega)] at this; simp at this
+    rw [dedupGo]
+    simp only [hp, ↓reduceDIte, hne, Bool.false_or]
+    rw [m_getW, m_getW, ofNat_add, toNat_small (by omega), ofNat_p1 (b + i), toNat_small (by omega), ha,
+      hc, hsub, ofNat_p1 i,
+      show S.length + 1 = (c :: S).length from rfl]
+    have ih := dedupGo_model t0 b (c :: S) (i + 1)
+    simp only [List.map_cons, ds_cons_cons]
+    by_cases hac : a = c
+    · subst hac
+      simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
+      rw [ih tk (by rw [← Nat.add_assoc]; exact hr') (by simp; omega)]
+      simp
+    · have h1 : (a != c) = true := by simpa using hac
+      have h2 : (a.toNat == c.toNat) = false := by
+        rw [beq_eq_false_iff_ne]; intro e; exact hac (UInt64.toNat_inj.1 e)
+      simp only [h1, ↓reduceIte, h2, Bool.false_eq_true]
+      rw [m_pushW, ih _ (by rw [← Nat.add_assoc]; exact hr') (by simp; omega)]
+      simp
+
+omit [Permutation] in
+/-- An increasing permutation of the words `qs` is `mergeSort`'s. -/
+theorem sorted_eq_mergeSort (qs S : List UInt64) (p : S.Perm qs) (s : S.Pairwise (fun a b => leW a b)) :
+    S = ((qs.map UInt64.toNat).mergeSort (· ≤ ·)).map UInt64.ofNat := by
+  have h : S.map UInt64.toNat = (qs.map UInt64.toNat).mergeSort (· ≤ ·) := by
+    apply List.Perm.eq_of_pairwise (le := fun a b : Nat => decide (a ≤ b))
+    · intro a b _ _ h1 h2; simp only [decide_eq_true_eq] at h1 h2; omega
+    · exact List.pairwise_map.2 (s.imp fun h => by
+        simp only [leW, decide_eq_true_eq] at h ⊢; exact UInt64.le_iff_toNat_le.1 h)
+    · exact List.pairwise_mergeSort (fun a b c h1 h2 => by simp only [decide_eq_true_eq] at *; omega)
+        (fun a b => by simp only [Bool.or_eq_true, decide_eq_true_eq]; omega) _
+    · exact (p.map _).trans (List.mergeSort_perm _ _).symm
+  rw [← h, List.map_map]
+  conv => lhs; rw [← List.map_id S]
+  apply List.map_congr_left
+  intro x _; simp
 
 /-- The model's sorted queries of the words `qs`. -/
 abbrev sortedQ (qs : List UInt64) : List Nat := dedupSorted ((qs.map UInt64.toNat).mergeSort (· ≤ ·))
 
-omit [Permutation] in
-theorem maxW_toNat : (0xffffffffffffffff : UInt64).toNat = 2 ^ 64 - 1 := rfl
+/-- **The compiled sort of the drawn fiber indices is the model's**: on the words `qs` of the word
+list from `pre.length`, `msortGo` pushes words `mid` (at most `|qs|²`; its last `|qs|` words the
+sorted ones), and `dedupGo` on its last `|qs|` words then pushes exactly
+`dedupSorted (mergeSort …)` of `qs`: as `verifyBoundC` runs them, with the result from word
+`lenW` after `msortGo`. -/
+theorem sortQ_model (tk : Tok) (pre qs X : List UInt64) (hws : tk.ws = pre ++ qs ++ X)
+    (hroom : tk.ws.length + qs.length * qs.length < 2 ^ 63) :
+    ∃ mid : List UInt64,
+      msortGo (H := W) (UInt64.ofNat pre.length) (UInt64.ofNat qs.length) tk = { tk with ws := tk.ws ++ mid } ∧
+      mid.length ≤ qs.length * qs.length ∧
+      dedupGo (H := W) { tk with ws := tk.ws ++ mid }
+          (UInt64.ofNat (tk.ws.length + mid.length) - UInt64.ofNat qs.length) 0 (UInt64.ofNat qs.length)
+          { tk with ws := tk.ws ++ mid } =
+        { tk with ws := tk.ws ++ mid ++ (sortedQ qs).map UInt64.ofNat } := by
+  have hr : Rd tk.ws pre.length qs := by rw [hws]; exact Rd.mid pre qs X
+  obtain ⟨m, S, e, p, s, l⟩ := msortGo_model words pf claims qs.length pre.length qs tk rfl hr
+    (by rw [hws]; simp only [List.length_append]; omega) (by omega)
+  have hS : S.length = qs.length := p.length_eq
+  refine ⟨m ++ S, by rw [e], by simp only [List.length_append]; omega, ?_⟩
+  simp only [List.length_append]
+  rw [ofNat_sub (by omega) (by omega),
+    show tk.ws.length + (m.length + S.length) - qs.length = tk.ws.length + m.length by omega,
+    show (0 : UInt64) = UInt64.ofNat 0 from rfl, ← hS,
+    dedupGo_model words pf claims _ (tk.ws.length + m.length) S 0 _
+      (by
+        have := Rd.mid (tk.ws ++ m) S []
+        simp only [List.length_append, List.append_nil, List.append_assoc, Nat.add_zero] at this ⊢
+        exact this)
+      (by omega),
+    sorted_eq_mergeSort qs S p s, List.map_map]
+  have hid : ((qs.map UInt64.toNat).mergeSort (· ≤ ·)).map (UInt64.toNat ∘ UInt64.ofNat) =
+      (qs.map UInt64.toNat).mergeSort (· ≤ ·) := by
+    conv => rhs; rw [← List.map_id ((qs.map UInt64.toNat).mergeSort (· ≤ ·))]
+    apply List.map_congr_left
+    intro x hx
+    rw [List.mem_mergeSort, List.mem_map] at hx
+    obtain ⟨q, _, rfl⟩ := hx
+    simp
+  rw [hid]
 
-/-- **The compiled sort from a bound**: from the bound `lb`, with at least as many steps as there
-are members of `sortedQ qs` at or above `lb`, `sortGo` pushes those members, increasing. -/
-theorem sortGo_filter (t0 : Tok) (pre qs X : List UInt64) (hws : t0.ws = pre ++ qs ++ X)
-    (hq : ∀ q ∈ qs, q.toNat < 2 ^ 63) (hl : pre.length + qs.length < 2 ^ 40) :
-    ∀ (n : Nat) (lb : UInt64) (tk : Tok), n < 2 ^ 40 →
-      ((sortedQ qs).filter (fun x => decide (lb.toNat ≤ x))).length ≤ n →
-      sortGo (H := W) t0 (UInt64.ofNat pre.length) (UInt64.ofNat qs.length) lb (UInt64.ofNat n) tk =
-        { tk with ws := tk.ws ++ ((sortedQ qs).filter (fun x => decide (lb.toNat ≤ x))).map UInt64.ofNat }
-  | 0, lb, tk, _, hn => by
-    rw [List.length_eq_zero_iff.1 (Nat.le_zero.1 hn), sortGo]
-    simp only [not_lt_zero', ↓reduceDIte, List.map_nil, List.append_nil]
-  | n + 1, lb, tk, hn, hlen => by
-    obtain ⟨hp, hsub⟩ := toNat_ofNat_succ_pred (n := n) (by omega)
-    have hmem : ∀ x, x ∈ sortedQ qs ↔ ∃ q ∈ qs, q.toNat = x := by
-      intro x; rw [mem_sorted, List.mem_map]
-    rw [sortGo]
-    simp only [hp, ↓reduceDIte]
-    rw [minGe_model words pf claims t0 pre qs X hws (by omega)]
-    obtain ⟨_, h2, h3⟩ := minFold_spec lb qs 0xffffffffffffffff
-    generalize qs.foldl (minStep lb) 0xffffffffffffffff = m at h2 h3 ⊢
-    by_cases hA : ∃ q ∈ qs, lb ≤ q
-    · obtain ⟨q, hq0, hlq⟩ := hA
-      have hmq := UInt64.le_iff_toNat_le.1 (h3 q hq0 hlq)
-      have hq1 := hq q hq0
-      have hne : m ≠ 0xffffffffffffffff := fun e => by rw [e, maxW_toNat] at hmq; omega
-      have hm : m ∈ qs ∧ lb ≤ m := h2.resolve_left hne
-      have hfil := filter_ge_cons (sortedQ qs) (pairwise_sorted _) lb.toNat m.toNat
-        ((hmem _).2 ⟨m, hm.1, rfl⟩) (UInt64.le_iff_toNat_le.1 hm.2)
-        (fun x hx hlx => by
-          obtain ⟨q', hq', e⟩ := (hmem x).1 hx
-          subst e
-          exact UInt64.le_iff_toNat_le.1 (h3 q' hq' (UInt64.le_iff_toNat_le.2 hlx)))
-      rw [hfil] at hlen ⊢
-      have hbeq : (m == 0xffffffffffffffff) = false := by
-        rw [beq_eq_false_iff_ne]; exact hne
-      have hm1 : (m + 1).toNat = m.toNat + 1 := BinPcsCCoins.toNat_succ (by omega)
-      simp only [hbeq, Bool.false_eq_true, ↓reduceIte]
-      simp only [List.length_cons] at hlen
-      rw [hsub, m_pushW, sortGo_filter t0 pre qs X hws hq hl n (m + 1) _ (by omega) (by rw [hm1]; omega), hm1]
-      simp only [List.map_cons, UInt64.ofNat_toNat, List.append_assoc, List.cons_append, List.nil_append]
-    · have hfil : (sortedQ qs).filter (fun x => decide (lb.toNat ≤ x)) = [] := by
-        rw [List.filter_eq_nil_iff]
-        intro x hx
-        obtain ⟨q', hq', e⟩ := (hmem x).1 hx
-        subst e
-        simp only [decide_eq_true_eq]
-        exact fun h => hA ⟨q', hq', UInt64.le_iff_toNat_le.2 h⟩
-      have hm : m = 0xffffffffffffffff := h2.resolve_right (fun h => hA ⟨m, h.1, h.2⟩)
-      subst hm
-      rw [hfil]
-      simp
-
-/-- **The compiled sort of the drawn fiber indices is the model's**: from the bound `0` with as
-many steps as words, `sortGo` pushes `dedupSorted (mergeSort …)` of the words `qs` of the word
-list from `pre.length`, for words below `2^63`. -/
-theorem sortGo_model (t0 : Tok) (pre qs X : List UInt64) (hws : t0.ws = pre ++ qs ++ X)
-    (hq : ∀ q ∈ qs, q.toNat < 2 ^ 63) (hl : pre.length + qs.length < 2 ^ 40) (tk : Tok) :
-    sortGo (H := W) t0 (UInt64.ofNat pre.length) (UInt64.ofNat qs.length) 0 (UInt64.ofNat qs.length) tk =
-      { tk with ws := tk.ws ++ (dedupSorted ((qs.map UInt64.toNat).mergeSort (· ≤ ·))).map UInt64.ofNat } := by
-  have hlen : (sortedQ qs).length ≤ qs.length := by
-    have := length_dedupSorted_le ((qs.map UInt64.toNat).mergeSort (· ≤ ·))
-    rw [List.length_mergeSort, List.length_map] at this
-    exact this
-  have h0 : (sortedQ qs).filter (fun x => decide ((0 : UInt64).toNat ≤ x)) = sortedQ qs :=
-    List.filter_eq_self.2 (fun x _ => by simp)
-  rw [sortGo_filter words pf claims t0 pre qs X hws hq hl qs.length 0 tk (by omega) (by rw [h0]; exact hlen), h0]
-
-#assert_std_axioms eq_of_lt_mem_iff pairwise_dedupSorted minFold_spec minGe_model sortGo_filter sortGo_model
+#assert_std_axioms copyGo_model mergeGo_model msortGo_model dedupGo_model sorted_eq_mergeSort sortQ_model
 
 end Dsig.Verifier.BinPcsCQuerySort

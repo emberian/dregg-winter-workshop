@@ -24,7 +24,7 @@ The module imports nothing beyond the prelude (`lean-c-link` compiles it on its 
 * The query phase, in this module over the same operations, so far: the twiddle table of
   `Subspaces::coset(d0, wordVars + 1)` (`twTable`, on the word list, `BinPcsVerify.twBases`),
   `Subspaces::twiddle` and `point` read from it (`twiddleC`, `pointC`), the drawn stage-`0`
-  fiber indices sorted without repeats (`sortGo`, `dedupSorted` of `mergeSort`), the Merkle
+  fiber indices sorted without repeats (`msortGo`, `dedupGo`: `dedupSorted` of `mergeSort`), the Merkle
   check of a stage's opening (`merkleStage`: `climbGo`, `climbAllC`, `rootCheck`), and every
   stage's opened fibers rebuilt, checked and folded (`queryStages`: stage `0`'s base symbols,
   then per later stage its fiber indices `nextQGo`, its symbols `fillGo`, its Merkle check
@@ -821,21 +821,68 @@ step. -/
 
 /-! ## The query phase: the drawn fiber indices sorted, without repeats -/
 
-/-- The least of `best` and the words `qb + i, …` (`n` of them) that are at least `lb`. -/
-def minGe (t0 : T) (qb lb i n best : UInt64) : UInt64 :=
-  if h : 0 < n then
-    let w := Ops.getW (H := H) t0 (qb + i)
-    minGe t0 qb lb (i + 1) (n - 1) (if lb ≤ w && w < best then w else best)
-  else best
+/-- Push the words `b + i, …` (`n` of them), read from `t0`. -/
+def copyGo (t0 : T) (b i n : UInt64) (t : T) : T :=
+  if h : 0 < n then copyGo t0 b (i + 1) (n - 1) (Ops.pushW (H := H) t (Ops.getW (H := H) t0 (b + i))) else t
 termination_by n.toNat
 decreasing_by exact pred_lt h
 
-/-- Push the distinct words among `qb, …, qb + Q - 1` that are at least `lb`, increasing, at most
-`n` of them (`v.sort_unstable(); v.dedup()`); every word is below `2^64 - 1`. -/
-def sortGo (t0 : T) (qb Q lb n : UInt64) (t : T) : T :=
+theorem add_pred_lt {a b : UInt64} (h : 0 < a) : (a - 1).toNat + b.toNat < a.toNat + b.toNat := by
+  have := pred_lt h; omega
+
+theorem pred_add_lt {a b : UInt64} (h : 0 < b) : a.toNat + (b - 1).toNat < a.toNat + b.toNat := by
+  have := pred_lt h; omega
+
+/-- The merge of the words `i, …` (`ni` of them) and `j, …` (`nj`), read from `t0`, pushed: of the
+two first words the left one when it is at most the right one (`List.merge`). -/
+def mergeGo (t0 : T) (i ni j nj : UInt64) (t : T) : T :=
+  if h : 0 < ni then
+    if h' : 0 < nj then
+      let a := Ops.getW (H := H) t0 i
+      let b := Ops.getW (H := H) t0 j
+      if a ≤ b then mergeGo t0 (i + 1) (ni - 1) j nj (Ops.pushW (H := H) t a)
+      else mergeGo t0 i ni (j + 1) (nj - 1) (Ops.pushW (H := H) t b)
+    else copyGo (H := H) t0 i 0 ni t
+  else copyGo (H := H) t0 j 0 nj t
+termination_by ni.toNat + nj.toNat
+decreasing_by
+  · exact add_pred_lt h
+  · exact pred_add_lt h'
+
+theorem half_lt {n : UInt64} (h : 1 < n) : (n / 2).toNat < n.toNat := by
+  have := UInt64.lt_iff_toNat_lt.1 h
+  rw [UInt64.toNat_div]; simp; omega
+
+theorem sub_half_lt {n : UInt64} (h : 1 < n) : (n - n / 2).toNat < n.toNat := by
+  have := UInt64.lt_iff_toNat_lt.1 h
+  have hd : (n / 2).toNat = n.toNat / 2 := by rw [UInt64.toNat_div]; simp
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [hd]; omega)), hd]
+  simp at this; omega
+
+/-- **Merge sort** of the words `src, …` (`n` of them): the first `n / 2` sorted, then the rest,
+each pushing its sorted words last, then the two merged (`mergeGo`). It pushes the `n` words
+sorted last, after the halves' work (`n` words a level of the recursion). -/
+def msortGo (src n : UInt64) (t : T) : T :=
+  if h : 1 < n then
+    let a := n / 2
+    let t := msortGo src a t
+    let ia := Ops.lenW (H := H) t - a
+    let t := msortGo (src + a) (n - a) t
+    let ib := Ops.lenW (H := H) t - (n - a)
+    mergeGo (H := H) t ia a ib (n - a) t
+  else copyGo (H := H) t src 0 n t
+termination_by n.toNat
+decreasing_by
+  · exact half_lt h
+  · exact sub_half_lt h
+
+/-- The distinct words among the words `b + i, …` (`n` of them, increasing), read from `t0`,
+pushed: each that is the last or differs from the next (`dedupSorted`). -/
+def dedupGo (t0 : T) (b i n : UInt64) (t : T) : T :=
   if h : 0 < n then
-    let m := minGe (H := H) t0 qb lb 0 Q 0xffffffffffffffff
-    if m == 0xffffffffffffffff then t else sortGo t0 qb Q (m + 1) (n - 1) (Ops.pushW (H := H) t m)
+    let a := Ops.getW (H := H) t0 (b + i)
+    let t := if n == 1 || a != Ops.getW (H := H) t0 (b + i + 1) then Ops.pushW (H := H) t a else t
+    dedupGo t0 b (i + 1) (n - 1) t
   else t
 termination_by n.toNat
 decreasing_by exact pred_lt h
@@ -1220,8 +1267,8 @@ def queryStages (c0 tb qb nq rh : UInt64) (t : T) : T :=
 root the digest `rh`: on a statement the code takes (`wordsOk`), claims it takes (`claimsOk`), a
 proof of the row's lengths (`shapeOk`) and a token with `room`, the checks before the query phase
 (`algebra`: the coins from scratch entry `len t`, the grinding word and the drawn fiber indices
-from word `lenW t`), the twiddle table, the drawn indices sorted without repeats (`sortGo`), then
-the query phase (`queryStages`); else the evaluation is refused. -/
+from word `lenW t`), the twiddle table, the drawn indices sorted (`msortGo`) and without repeats
+(`dedupGo`, from word `qb`), then the query phase (`queryStages`); else the evaluation is refused. -/
 def verifyBoundC (rh : UInt64) (t : T) : T :=
   if wordsOk H && room (H := H) t && claimsOk H && shapeOk H then
     let c0 := Ops.len (H := H) t
@@ -1229,8 +1276,9 @@ def verifyBoundC (rh : UInt64) (t : T) : T :=
     let t := algebra (H := H) t
     let tb := Ops.lenW (H := H) t
     let t := twTable (H := H) t
+    let t := msortGo (H := H) (w0 + 1) (queries H) t
     let qb := Ops.lenW (H := H) t
-    let t := sortGo (H := H) t (w0 + 1) (queries H) 0 (queries H) t
+    let t := dedupGo (H := H) t (qb - queries H) 0 (queries H) t
     queryStages (H := H) c0 tb qb (Ops.lenW (H := H) t - qb) rh t
   else refuse (H := H) t
 
@@ -1262,9 +1310,12 @@ token `t`; the token after them. -/
 @[export bp_point] def pointE (cx t tb step idx : UInt64) : UInt64 :=
   pointC (H := Hd cx) (T := Tk cx) t tb (d0 (Hd cx)) (wordVars (Hd cx) + 1) step idx
 
-/-- The `q` words from `qb` sorted without repeats, pushed (`sortGo`); the token after them. -/
-@[export bp_sort_queries] def sortQueriesC (cx t qb q : UInt64) : UInt64 :=
-  sortGo (H := Hd cx) (T := Tk cx) t qb q 0 q t
+/-- The `n` words from `src` sorted (`msortGo`: the sorted words pushed last); the token after them. -/
+@[export bp_msort] def msortC (cx t src n : UInt64) : UInt64 := msortGo (H := Hd cx) (T := Tk cx) src n t
+
+/-- The distinct words among the last `n` words (increasing) pushed (`dedupGo`); the token after them. -/
+@[export bp_dedup_last] def dedupLastC (cx t n : UInt64) : UInt64 :=
+  dedupGo (H := Hd cx) (T := Tk cx) t (Ops.lenW (H := Hd cx) t - n) 0 n t
 
 /-- The query phase (`queryStages`: every stage's opened fibers rebuilt, checked and folded, and
 the final codeword's check), the coins from
