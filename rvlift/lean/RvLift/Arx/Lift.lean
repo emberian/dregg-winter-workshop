@@ -8,23 +8,28 @@ import Dsig.Compiler.ArxReloc
 A **region** is the path the machine takes from a pc through `n` instructions when each
 conditional branch on it goes the way a list of directions says (a basic block, or a loop body
 unrolled `k` times with its back edge taken). `lift` runs the region symbolically and writes one
-straight-line program (`Dsig.Compiler.Arx.Prog 64`) whose inputs are the registers and stack
-slots the region reads before it writes them (`Cfg.srcs`) and whose registers carry every value
-the region computes. What the lifter knows about each value is a `Sym`:
+straight-line program (`Dsig.Compiler.Arx.Prog 64`) whose inputs are the registers and memory
+words the region reads before it writes them (`Cfg.srcs`) and whose registers carry every value
+the region computes. Registers whose values at entry are known (`Cfg.known`: the stack pointer,
+a return address) start as constants, so stack addresses are constants. What the lifter knows
+about each value is a `Sym`:
 
-* `const c`: the value is `c` (immediates, `lui`, `auipc`, link addresses, and every operation
-  on constants, folded);
-* `frame c`: the stack pointer at entry plus `c` (stack addresses: `x2` at entry is `frame 0`);
+* `const c`: the value is `c` (immediates, `lui`, `auipc`, link addresses, stack addresses, and
+  every operation on constants, folded);
 * `reg r nz`: program register `r`, whose bits outside the mask `nz` are zero;
 * `init r`: machine register `r` as it was at entry, never read by the region;
 * `off r m c w`: register `r` (mask `m`) plus the constant `c`, and when `w` the low 32 bits of
   that sum sign-extended (`offVal`). Adding a constant (`addi`, `addiw`, `mv`) writes no op: the
   sum is written (`B.force`) only where an operation reads it, or at the region's end.
 
-Loads and stores of eight bytes at stack addresses are **forwarded**: the stack slots the region
-writes are a list of (offset, value) and a load reads the last value stored at its offset, or,
-for a slot not yet written, an input word. Every offset a region touches is one of `Cfg.slots`,
-any two of which are eight bytes apart or equal, so slots never partly overlap.
+Loads and stores at constant addresses are **forwarded**: the stores the region made are a list
+of records (address, width, value), newest last (`St.log`, `Rec`); a store drops the records it
+covers. A load whose bytes all lie in
+the newest record that shares a byte with it reads that record's value, shifted and extended; a
+load that shares no byte with any record reads the program's read-only bytes (`Cfg.rom`, the
+ELF's text and data) or an input word (`Src.mem`, eight bytes of the entry memory). A `write`
+call appends the bytes it names, read the same way, to the region's output (`St.out`); a marker
+call does nothing.
 
 Each instruction becomes a few ops. XOR, shifts by a constant, the sign extension of the W
 instructions, AND with a constant and the OR of operands whose possibly-set bits are disjoint
@@ -52,7 +57,6 @@ abbrev AOp := Op 64
 /-- What the lifter knows about a value. -/
 inductive Sym where
   | const (c : Word)
-  | frame (c : Word)
   | reg (r : Nat) (nz : Word)
   | init (r : Reg)
   | off (r : Nat) (m c : Word) (w : Bool)
@@ -68,11 +72,47 @@ def Sym.isOff : Sym → Bool
   | .off .. => true
   | _ => false
 
-/-- An input word: a machine register at entry, or the eight bytes at `sp + o` at entry. -/
+/-- An input word: a machine register at entry, or the eight bytes at address `a` at entry. -/
 inductive Src where
   | reg (r : Reg)
-  | slot (o : Word)
+  | mem (a : Word)
   deriving DecidableEq, Repr, Inhabited
+
+def _root_.RvLift.Isa.SWidth.bytes : SWidth → Nat
+  | .sb => 1 | .sh => 2 | .sw => 4 | .sd => 8
+
+/-- The store width of a load. -/
+def _root_.RvLift.Isa.LOp.width : LOp → SWidth
+  | .lb | .lbu => .sb | .lh | .lhu => .sh | .lw | .lwu => .sw | .ld => .sd
+
+/-- The value a load writes to `rd` from the bytes it read, zero-extended to `x`. -/
+def _root_.RvLift.Isa.LOp.ext : LOp → Word → Word
+  | .lb, x => (x.setWidth 8).signExtend 64
+  | .lh, x => (x.setWidth 16).signExtend 64
+  | .lw, x => (x.setWidth 32).signExtend 64
+  | .ld, x => x
+  | .lbu, x => (x.setWidth 8).setWidth 64
+  | .lhu, x => (x.setWidth 16).setWidth 64
+  | .lwu, x => (x.setWidth 32).setWidth 64
+
+/-- Byte `d` of `v`. -/
+def byteOf (v : Word) (d : Nat) : BitVec 8 := v.extractLsb' (8 * d) 8
+
+/-- A store: `w` bytes at address `a` of the value of `y`. -/
+structure Rec (α : Type) where
+  a : Word
+  w : SWidth
+  y : α
+  deriving DecidableEq, Repr
+
+def Rec.covers {α : Type} (r : Rec α) (x : Word) : Bool := (x - r.a).toNat < r.w.bytes
+
+/-- Every byte of `r` is a byte of `r'`. -/
+def Rec.within {α : Type} (r r' : Rec α) : Bool := (r.a - r'.a).toNat + r.w.bytes ≤ r'.w.bytes
+
+/-- The `n` bytes from `a` may share a byte with the record's. -/
+def Rec.overlaps {α : Type} (r : Rec α) (a : Word) (n : Nat) : Bool :=
+  (a - r.a).toNat < r.w.bytes || (r.a - a).toNat < n
 
 def ones : Word := BitVec.allOnes 64
 
@@ -99,8 +139,6 @@ def B.addc (b : B) (i : Nat) (m c : Word) : B × Sym :=
 
 def B.add (b : B) : Sym → Sym → Option (B × Sym)
   | .const x, .const y => some (b, .const (x + y))
-  | .frame x, .const y => some (b, .frame (x + y))
-  | .const x, .frame y => some (b, .frame (x + y))
   | .reg i m, .const c => some (b.addc i m c)
   | .const c, .reg i m => some (b.addc i m c)
   | .reg i m, .reg j n =>
@@ -122,8 +160,6 @@ def B.op2 (b : B) (x y : Sym) (mk : Nat → Nat → AOp) (nz : Word) : Option (B
 
 def B.sub (b : B) : Sym → Sym → Option (B × Sym)
   | .const x, .const y => some (b, .const (x - y))
-  | .frame x, .const y => some (b, .frame (x - y))
-  | .frame x, .frame y => some (b, .const (x - y))
   | .reg i m, .const c => some (b.addc i m (-c))
   | x, y => b.op2 x y .sub ones
 
@@ -234,26 +270,35 @@ def B.cond (b : B) (op : BOp) (x y : Sym) : Option (B × Sym) :=
   | .bgeu => do let (b, q) ← b.ltu x y; b.not1 q
   | _ => none
 
+/-- The value a load writes from the bytes `x` it read (`LOp.ext`): shifts and a mask. -/
+def B.ext (b : B) (op : LOp) (x : Sym) : Option (B × Sym) :=
+  match op with
+  | .ld => some (b, x)
+  | .lw => b.shlSar 0 0 x
+  | .lh => (b.shl 48 x).bind fun p => p.1.sar 48 p.2
+  | .lb => (b.shl 56 x).bind fun p => p.1.sar 56 p.2
+  | .lwu => b.and x (.const 0xffffffff)
+  | .lhu => b.and x (.const 0xffff)
+  | .lbu => b.and x (.const 0xff)
+
 /-! ## The region -/
 
-/-- What the lifter needs besides the code: the program's inputs and every stack offset the
-region touches. -/
+/-- What the lifter needs besides the code: the program's read-only bytes, its inputs, and the
+registers whose values at entry are known. -/
 structure Cfg where
   code : Word → BitVec 32
+  rom : Word → Option (BitVec 8)
   srcs : List Src
-  slots : List Word
+  known : List (Reg × Word)
 
-/-- Two eight-byte ranges at `a` and `b` do not overlap (in the ring of addresses). -/
-def apartB (a b : Word) : Bool := decide (8 ≤ (a - b).toNat ∧ 8 ≤ (b - a).toNat)
-
-/-- Any two offsets are equal or eight bytes apart. -/
-def slotsOk (S : List Word) : Bool := S.all fun a => S.all fun c => a == c || apartB a c
+/-- The eight read-only bytes from `a` (zero where there are none). -/
+def Cfg.romWord (cfg : Cfg) (a : Word) : Word := Mem.read64 (fun x => (cfg.rom x).getD 0) a
 
 structure St where
   pc : Word
   regs : Reg → Sym
-  /-- The stack slots written so far: distinct offsets and their values. -/
-  log : List (Word × Sym)
+  /-- The stores made so far, newest last. -/
+  log : List (Rec Sym)
   b : B
   /-- Registers that must be `1`: one per conditional branch, and one per run of pending
   conditions (`St.finish`). -/
@@ -263,6 +308,10 @@ structure St where
   pend : List (Nat × Word × Word × Bool)
   /-- The pcs of the instructions lifted, in order. -/
   pcs : Array Word
+  /-- The read-only addresses read. -/
+  roms : Array Word
+  /-- The output bytes written, each the low byte of a word. -/
+  out : Array Sym
 
 /-- A register as an operand: `x0` is zero. -/
 def St.rd (σ : St) (r : Reg) : Sym := if r = 0 then .const 0 else σ.regs r
@@ -271,15 +320,29 @@ def St.rd (σ : St) (r : Reg) : Sym := if r = 0 then .const 0 else σ.regs r
 def St.set (σ : St) (rd : Reg) (y : Sym) : St :=
   if rd = 0 then σ else { σ with regs := fun r => if r = rd then y else σ.regs r }
 
-/-- The value stored at offset `o`: the log's, else the input word of that slot. -/
-def St.load (σ : St) (srcs : List Src) (o : Word) : Option Sym :=
-  match σ.log.find? (·.1 = o) with
-  | some e => some e.2
-  | none => if Src.slot o ∈ srcs then some (.reg (srcs.idxOf (.slot o)) ones) else none
+/-- The `n` bytes at `a` as a word holding them from byte `d` on: the newest record sharing a
+byte with them if it holds them all, else (no record shares one) the read-only bytes, else an
+input word. The read-only addresses are noted. -/
+def St.bytesAt (cfg : Cfg) (σ : St) (a : Word) (n : Nat) : Option (St × Sym × Nat) :=
+  match σ.log.reverse.find? (·.overlaps a n) with
+  | some r => if (a - r.a).toNat + n ≤ r.w.bytes then some (σ, r.y, (a - r.a).toNat) else none
+  | none =>
+    if (List.range n).all fun i => (cfg.rom (a + BitVec.ofNat 64 i)).isSome then
+      some ({ σ with roms := σ.roms ++ ((List.range n).map fun i => a + BitVec.ofNat 64 i).toArray },
+        .const (cfg.romWord a), 0)
+    else if Src.mem a ∈ cfg.srcs then some (σ, .reg (cfg.srcs.idxOf (.mem a)) ones, 0)
+    else none
 
-/-- Store `y` at offset `o`: replace the slot's value, or add the slot. -/
-def updLog (log : List (Word × Sym)) (o : Word) (y : Sym) : List (Word × Sym) :=
-  if log.any (·.1 = o) then log.map fun e => if e.1 = o then (o, y) else e else log ++ [(o, y)]
+/-- Append the byte at `a` to the output. -/
+def St.outByte (cfg : Cfg) (σ : St) (a : Word) : Option St :=
+  (σ.bytesAt cfg a 1).bind fun (σ, y, d) =>
+    ((σ.b.shr (8 * d) y).bind fun p => p.1.and p.2 (.const 0xff)).map fun p =>
+      { σ with b := p.1, out := σ.out.push p.2 }
+
+/-- Append the `n` bytes from `a` to the output. -/
+def St.writeOut (cfg : Cfg) : St → Word → Nat → Option St
+  | σ, _, 0 => some σ
+  | σ, a, n + 1 => (σ.outByte cfg a).bind fun σ => σ.writeOut cfg (a + 1) n
 
 /-- An instruction that writes `rd` and falls through (an integer operation, `lui`, `auipc`):
 `rd` and the lifted value. `none` for every other instruction and for operations the lifter does
@@ -375,18 +438,29 @@ def liftCore (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St �
     match dirs with
     | [] => none
     | d :: dirs' => (σ.branch op rs1 rs2 imm d).map fun σ' => (σ', dirs')
-  | .load .ld rd rs1 imm =>
+  | .load op rd rs1 imm =>
     match σ.rd rs1 with
-    | .frame c =>
-      if c + imm.signExtend 64 ∈ cfg.slots then
-        (σ.load cfg.srcs (c + imm.signExtend 64)).map fun y => (σ.wr rd σ.b y, dirs)
-      else none
+    | .const c =>
+      (σ.bytesAt cfg (c + imm.signExtend 64) op.width.bytes).bind fun (σ1, y, d) =>
+        ((σ1.b.shr (8 * d) y).bind fun p => p.1.ext op p.2).map fun p => (σ1.wr rd p.1 p.2, dirs)
     | _ => none
-  | .store .sd rs1 rs2 imm =>
+  | .store w rs1 rs2 imm =>
     match σ.rd rs1 with
-    | .frame c =>
-      if c + imm.signExtend 64 ∈ cfg.slots then
-        some ({ σ with log := updLog σ.log (c + imm.signExtend 64) (σ.rd rs2), pc := σ.pc + 4 }, dirs)
+    | .const c =>
+      let r : Rec Sym := ⟨c + imm.signExtend 64, w, σ.rd rs2⟩
+      some ({ σ with log := σ.log.filter (fun r' => !r'.within r) ++ [r], pc := σ.pc + 4 }, dirs)
+    | _ => none
+  | .ecall =>
+    match σ.rd ABI.regA7 with
+    | .const k =>
+      if k = ABI.callMarker then some ({ σ with pc := σ.pc + 4 }, dirs)
+      else if k = ABI.callWrite then
+        match σ.rd ABI.regA0, σ.rd ABI.regA1, σ.rd ABI.regA2 with
+        | .const f, .const a, .const n =>
+          if f = 1 ∧ n.toNat ≤ 4096 then
+            (σ.writeOut cfg a n.toNat).map fun σ' => ({ σ' with pc := σ.pc + 4 }, dirs)
+          else none
+        | _, _, _ => none
       else none
     | _ => none
   | .fence => some ({ σ with pc := σ.pc + 4 }, dirs)
@@ -398,7 +472,8 @@ def liftCore (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St �
 def St.subst (σ : St) (y y' : Sym) : St :=
   { σ with
     regs := fun r => if σ.regs r = y then y' else σ.regs r
-    log := σ.log.map fun e => if e.2 = y then (e.1, y') else e }
+    log := σ.log.map fun e => if e.y = y then { e with y := y' } else e
+    out := σ.out.map fun z => if z = y then y' else z }
 
 /-- Write the value of an `off` symbol into a register (`B.force`) and use that register wherever
 the symbol was. Every other symbol is left as it is. -/
@@ -415,7 +490,7 @@ def St.forceLog (σ : St) : Nat → Nat → Option St
   | 0, _ => some σ
   | n + 1, k =>
     match σ.log[k]? with
-    | some e => (σ.force e.2).bind fun σ' => σ'.forceLog n (k + 1)
+    | some e => (σ.force e.y).bind fun σ' => σ'.forceLog n (k + 1)
     | none => some σ
 
 /-- Registers an instruction reads. -/
@@ -527,7 +602,8 @@ def St.finish (σ : St) : Option St :=
     let σ1 := { σ with b := ps.1, conds := σ.conds ++ ps.2.toArray }
     (σ1.forceRegs (List.finRange 32)).bind fun σ2 =>
       (σ2.forceLog σ2.log.length 0).bind fun σ3 =>
-        if (List.finRange 32).all (fun r => !(σ3.rd r).isOff) && σ3.log.all (fun e => !e.2.isOff) then
+        if (List.finRange 32).all (fun r => !(σ3.rd r).isOff) && σ3.log.all (fun e => !e.y.isOff) &&
+            σ3.out.all (fun e => !e.isOff) then
           some σ3
         else none
   else none
@@ -539,20 +615,25 @@ def liftN (cfg : Cfg) : Nat → St → List Bool → Option (St × List Bool)
     let (σ', dirs') ← liftOne cfg σ dirs
     liftN cfg n σ' dirs'
 
-/-- The lifter's state at the region's start: `x0` is zero, `x2` the frame, each input register
-its input word, every other register as it was. -/
+/-- The value at entry of a register `Cfg.known` names. -/
+def Cfg.knownOf (cfg : Cfg) (r : Reg) : Option Word := (cfg.known.find? (·.1 = r)).map (·.2)
+
+/-- The lifter's state at the region's start: `x0` is zero, each known register its value, each
+input register its input word, every other register as it was. -/
 def St.start (cfg : Cfg) (pc : Word) : St where
   pc := pc
   regs := fun r =>
     if r = 0 then .const 0
-    else if r = 2 then .frame 0
-    else if Src.reg r ∈ cfg.srcs then .reg (cfg.srcs.idxOf (.reg r)) ones
-    else .init r
+    else match cfg.knownOf r with
+      | some c => .const c
+      | none => if Src.reg r ∈ cfg.srcs then .reg (cfg.srcs.idxOf (.reg r)) ones else .init r
   log := []
   b := ⟨cfg.srcs.length, #[]⟩
   conds := #[]
   pend := []
   pcs := #[]
+  roms := #[]
+  out := #[]
 
 /-- A lifted region. -/
 structure Lifted where
@@ -567,17 +648,21 @@ def symOut : Sym → List Nat
   | _ => []
 
 /-- The program's outputs: the condition registers, then each register the region leaves in a
-machine register or a stack slot (once). -/
+machine register or a store, and each output byte (once). -/
 def outputsOf (σ : St) : List Nat :=
-  let rs := ((List.finRange 32).flatMap fun r => symOut (σ.rd r)) ++ σ.log.flatMap (fun e => symOut e.2)
+  let rs := ((List.finRange 32).flatMap fun r => symOut (σ.rd r)) ++ σ.log.flatMap (fun e => symOut e.y) ++
+    σ.out.toList.flatMap symOut
   σ.conds.toList ++ rs.eraseDups
+
+/-- No store shares a byte with an instruction the region fetched. -/
+def codeApart (σ : St) : Bool := σ.log.all fun r => σ.pcs.all fun p => !r.overlaps p 4
 
 /-- Lift `n` instructions from `pc` along `dirs` (every direction used). -/
 def lift (cfg : Cfg) (pc : Word) (n : Nat) (dirs : List Bool) : Option Lifted :=
-  if slotsOk cfg.slots then
-    match liftN cfg n (St.start cfg pc) dirs with
-    | some (σ, []) => σ.finish.map fun σ => ⟨cfg, σ, ⟨cfg.srcs.length, σ.b.ops.toList, outputsOf σ⟩⟩
-    | _ => none
-  else none
+  match liftN cfg n (St.start cfg pc) dirs with
+  | some (σ, []) =>
+    if codeApart σ then σ.finish.map fun σ => ⟨cfg, σ, ⟨cfg.srcs.length, σ.b.ops.toList, outputsOf σ⟩⟩
+    else none
+  | _ => none
 
 end RvLift.Arx

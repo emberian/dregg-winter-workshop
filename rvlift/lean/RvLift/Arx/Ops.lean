@@ -1,4 +1,4 @@
-import RvLift.Arx.Frame
+import RvLift.Arx.Mem
 
 /-!
 # The lifter's operations compute the machine's values
@@ -21,7 +21,6 @@ variable (s0 : State)
 /-- The value a symbol stands for. -/
 def Sym.val (vs : List Word) : Sym → Word
   | .const c => c
-  | .frame c => s0.reg 2 + c
   | .reg r _ => vs.getD r 0
   | .init r => s0.reg r
   | .off r _ c w => offVal (vs.getD r 0) c w
@@ -30,7 +29,7 @@ def Sym.val (vs : List Word) : Sym → Word
 def Sym.Ok (vs : List Word) : Sym → Prop
   | .reg r nz => r < vs.length ∧ vs.getD r 0 &&& ~~~nz = 0
   | .off r nz _ _ => r < vs.length ∧ vs.getD r 0 &&& ~~~nz = 0
-  | .const _ | .frame _ | .init _ => True
+  | .const _ | .init _ => True
 
 variable {s0}
 
@@ -288,9 +287,7 @@ theorem add_res {x y : Sym} {p : B × Sym} (h : b.add x y = some p) (hx : x.Ok (
     (hy : y.Ok (b.vals inp)) : Res (s0 := s0) inp b p (x.val s0 (b.vals inp) + y.val s0 (b.vals inp)) := by
   cases x <;> cases y <;> simp only [B.add, Option.some.injEq, reduceCtorEq] at h <;> try subst h
   · exact Res.self trivial rfl
-  · exact Res.self trivial (by simp only [Sym.val]; bv_omega)
   · simp only [Sym.val]; rw [BitVec.add_comm]; exact addc_res hl _ hy
-  · exact Res.self trivial (by simp only [Sym.val]; bv_omega)
   · exact addc_res hl _ hx
   · rename_i i m j n
     split at h
@@ -719,5 +716,46 @@ theorem chks_res {inp : List Word} : ∀ (ks : List Chk) (b : B), inp.length = b
       · obtain ⟨q, hq, hv⟩ := i4 k' hk'
         refine ⟨q, by simp only [B.chks]; exact List.mem_cons_of_mem _ hq, ?_⟩
         simp only [B.chks]; rw [hv, c5 _ (hr k' (List.mem_cons_of_mem _ hk'))]
+
+theorem sext_gen (x : Word) (k : Nat) (hk : 0 < k) (hk' : k ≤ 64) :
+    (x.setWidth k).signExtend 64 = (x <<< (64 - k)).sshiftRight (64 - k) := by
+  ext i hi
+  simp [BitVec.getElem_signExtend, BitVec.getElem_sshiftRight, BitVec.getElem_shiftLeft,
+    BitVec.msb_eq_getLsbD_last]
+  by_cases h : i < k
+  · simp [h, show 64 - k + i < 64 by omega, BitVec.getLsbD_eq_getElem, show i < 64 by omega]
+  · simp [h, show ¬ (64 - k + i < 64) by omega, BitVec.getLsbD_eq_getElem, show k - 1 < 64 by omega,
+      show k - 1 < k by omega, show ¬ (63 < 64 - k) by omega, show 63 - (64 - k) = k - 1 by omega]
+
+theorem zext_and (x : Word) (k : Nat) :
+    (x.setWidth k).setWidth 64 = x &&& BitVec.ofNat 64 (2 ^ k - 1) := by
+  ext i hi
+  rw [← BitVec.getLsbD_eq_getElem, ← BitVec.getLsbD_eq_getElem]
+  simp only [BitVec.getLsbD_setWidth, BitVec.getLsbD_and, BitVec.getLsbD_ofNat, Nat.testBit_two_pow_sub_one]
+  by_cases h : i < k <;> simp [h, hi]
+
+theorem ext_res {op : LOp} {inp : List Word} {b : B} (hl : inp.length = b.nin) {x : Sym} {p : B × Sym}
+    (h : b.ext op x = some p) (hx : x.Ok (b.vals inp)) :
+    Res (s0 := s0) inp b p (op.ext (x.val s0 (b.vals inp))) := by
+  cases op <;> simp only [B.ext] at h
+  · obtain ⟨p1, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+    have r1 := shl_res (s0 := s0) hl h1 hx
+    have r2 := sar_res (s0 := s0) (r1.nin hl) h2 r1.2.1
+    rw [r1.2.2] at r2
+    simp only [LOp.ext]; rw [sext_gen _ 8 (by decide) (by decide)]; exact Res.seq r1 r2
+  · obtain ⟨p1, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+    have r1 := shl_res (s0 := s0) hl h1 hx
+    have r2 := sar_res (s0 := s0) (r1.nin hl) h2 r1.2.1
+    rw [r1.2.2] at r2
+    simp only [LOp.ext]; rw [sext_gen _ 16 (by decide) (by decide)]; exact Res.seq r1 r2
+  · have r := shlSar_res (s0 := s0) hl h hx
+    simp only [LOp.ext]; rw [sext_gen _ 32 (by decide) (by decide)]; exact r
+  · simp only [Option.some.injEq] at h; subst h; exact Res.self hx rfl
+  · have r := and_res (s0 := s0) hl h hx trivial
+    simp only [LOp.ext]; rw [zext_and]; exact r
+  · have r := and_res (s0 := s0) hl h hx trivial
+    simp only [LOp.ext]; rw [zext_and]; exact r
+  · have r := and_res (s0 := s0) hl h hx trivial
+    simp only [LOp.ext]; rw [zext_and]; exact r
 
 end RvLift.Arx
