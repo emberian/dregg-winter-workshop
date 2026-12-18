@@ -124,6 +124,9 @@ pub struct Server {
     /// When the thread started serving, and how long it has waited for a job since.
     started: std::time::Instant,
     idle_ns: u64,
+    /// Prover threads holding a scope ([`with_service`], [`with_sidecar_service`]) now; the
+    /// device's idle buffer pool is divided among them ([`Device::set_provers`]).
+    provers: usize,
 }
 
 impl Server {
@@ -175,6 +178,12 @@ impl Server {
             let job = self.next_job().expect("the GPU service lost its queue while a job waited on a prover");
             job(self);
         }
+    }
+
+    /// A prover thread entered (`true`) or left its outermost scope.
+    fn prover(&mut self, entered: bool) {
+        self.provers = if entered { self.provers + 1 } else { self.provers.saturating_sub(1) };
+        self.dev.set_provers(self.provers.max(1));
     }
 
     /// Run `f` with scope `scope`'s accelerator attached on this thread, as the prover thread
@@ -241,6 +250,7 @@ impl GpuService {
                     sidecar_gkr_done: GkrGpuStats::default(),
                     started: std::time::Instant::now(),
                     idle_ns: 0,
+                    provers: 0,
                 };
                 while let Some(job) = server.next_job() {
                     job(&mut server);
@@ -334,7 +344,13 @@ impl GpuClient {
     pub fn service_stats(&self) -> ServiceStats {
         self.call(true, |s| {
             let wall_ns = s.started.elapsed().as_nanos() as u64;
-            ServiceStats { wall_ns, busy_ns: wall_ns.saturating_sub(s.idle_ns), engine: s.dev.meter() }
+            ServiceStats {
+                wall_ns,
+                busy_ns: wall_ns.saturating_sub(s.idle_ns),
+                engine: s.dev.meter(),
+                device_local_bytes: s.dev.info().device_local_bytes,
+                domain_bytes: s.sidecar.as_ref().map_or(0, |b| b.resident_domains().1),
+            }
         })
     }
 
@@ -346,12 +362,15 @@ impl GpuClient {
 
 /// The service thread's time: since it started (`wall_ns`), the part it spent in jobs
 /// (`busy_ns`, the rest it waited for one), and its device's [`EngineMeter`]: jobs, their wall
-/// time in Vulkan, the time the queue held them, and device-local bytes.
+/// time in Vulkan, the time the queue held them, and device-local bytes; the device's memory and
+/// the bytes of the sidecar's resident domains now.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ServiceStats {
     pub wall_ns: u64,
     pub busy_ns: u64,
     pub engine: crate::EngineMeter,
+    pub device_local_bytes: u64,
+    pub domain_bytes: u64,
 }
 
 impl ServiceStats {
@@ -367,24 +386,34 @@ impl ServiceStats {
                 submitted_ns: a.submitted_ns - b.submitted_ns,
                 vram_bytes: a.vram_bytes,
                 vram_peak: a.vram_peak,
+                pressure_retries: a.pressure_retries - b.pressure_retries,
+                pressure_freed: a.pressure_freed - b.pressure_freed,
             },
+            device_local_bytes: self.device_local_bytes,
+            domain_bytes: self.domain_bytes,
         }
     }
 
     /// One line: the service thread's busy share, the shares of its wall time spent in Vulkan jobs
-    /// and with work on the queue, jobs, and device-local bytes now and at the peak.
+    /// and with work on the queue, jobs, device-local bytes now (the resident domains' part) and
+    /// at the peak against the device's, and the allocations retried after memory was released.
     pub fn line(&self) -> String {
         let w = self.wall_ns.max(1) as f64;
         let e = &self.engine;
         format!(
-            "GPU service over {:.1} s: thread busy {:.0}%, in Vulkan jobs {:.0}%, queue holding work {:.0}% ({} jobs); VRAM {:.2} GB now, {:.2} GB peak",
+            "GPU service over {:.1} s: thread busy {:.0}%, in Vulkan jobs {:.0}%, queue holding work {:.0}% ({} jobs); \
+             VRAM {:.2} GB now ({:.2} GB resident domains), {:.2} GB peak of {:.2} GB; {} allocations retried after releasing {:.2} GB of domains",
             w / 1e9,
             100.0 * self.busy_ns as f64 / w,
             100.0 * e.run_ns as f64 / w,
             100.0 * e.submitted_ns as f64 / w,
             e.jobs,
             e.vram_bytes as f64 / 1e9,
+            self.domain_bytes as f64 / 1e9,
             e.vram_peak as f64 / 1e9,
+            self.device_local_bytes as f64 / 1e9,
+            e.pressure_retries,
+            e.pressure_freed as f64 / 1e9,
         )
     }
 }
@@ -432,6 +461,7 @@ impl Drop for ServiceAccelerator {
 /// opening and every proof-of-work grind on this thread (no CPU fallback inside), and return
 /// what the scope ran on the device.
 pub fn with_service<R>(client: &GpuClient, f: impl FnOnce() -> R) -> Result<(R, BinPcsGpuStats), Error> {
+    let _prover = ProverScope::enter(client);
     let a = Rc::new(ServiceAccelerator::open(client)?);
     let k = Rc::new(ServiceKeccakGkr { client: client.clone() });
     let out = dsig_keccak_gkr::with_keccak_gkr_accelerator(k, || {
@@ -440,6 +470,39 @@ pub fn with_service<R>(client: &GpuClient, f: impl FnOnce() -> R) -> Result<(R, 
         })
     });
     Ok((out, a.stats()))
+}
+
+thread_local! {
+    /// Scopes this thread holds on a GPU service, nested ones included.
+    static SCOPE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, this thread counts as one prover on the service (its outermost scope does).
+struct ProverScope {
+    client: GpuClient,
+    outermost: bool,
+}
+
+impl ProverScope {
+    fn enter(client: &GpuClient) -> Self {
+        let outermost = SCOPE_DEPTH.with(|d| {
+            d.set(d.get() + 1);
+            d.get() == 1
+        });
+        if outermost {
+            client.post(true, |s| s.prover(true));
+        }
+        Self { client: client.clone(), outermost }
+    }
+}
+
+impl Drop for ProverScope {
+    fn drop(&mut self) {
+        SCOPE_DEPTH.with(|d| d.set(d.get() - 1));
+        if self.outermost {
+            self.client.post(true, |s| s.prover(false));
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1321,7 +1384,7 @@ impl Drop for ServicePointerLinkRowSumcheck {
 
 impl Server {
     fn sidecar(&mut self) -> Rc<GpuBaseFold> {
-        self.sidecar.get_or_insert_with(|| Rc::new(GpuBaseFold::new(self.dev.clone()))).clone()
+        self.sidecar.get_or_insert_with(|| GpuBaseFold::new(self.dev.clone())).clone()
     }
 }
 
@@ -1678,5 +1741,6 @@ impl DeviceCodeword for ServiceCodeword {
 /// sidecar GKR's tables on this thread ([`dsig_sidecar::accel`]): a field without kernels is an
 /// error inside the scope, not a host fallback.
 pub fn with_sidecar_service<R>(client: &GpuClient, f: impl FnOnce() -> R) -> R {
+    let _prover = ProverScope::enter(client);
     dsig_sidecar::accel::with_sidecar_accelerator(Rc::new(ServiceBaseFold::new(client)), f)
 }

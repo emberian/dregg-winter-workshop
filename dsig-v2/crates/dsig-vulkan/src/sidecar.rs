@@ -24,7 +24,7 @@ use dsig_sidecar::PrimeField;
 use dsig_sidecar::accel::{CommitJob, DeviceField, DeviceOpening, DomainSource, DomainWords, EcfftWords, FormTerm, GkrJob, PairWeights};
 
 use crate::merkle::{check_open_indices, octopus_sibling_nodes};
-use crate::{Buffer, Device, Error, Kernel, Step, to_u32, u32s_as_bytes, words_as_bytes};
+use crate::{Buffer, Device, Error, Kernel, ReleaseOnPressure, Step, to_u32, u32s_as_bytes, words_as_bytes};
 
 /// Base elements of one codeword buffer, log2.
 const CHUNK_LOG: usize = 25;
@@ -210,10 +210,15 @@ fn groups(dev: &Device, threads: usize) -> Result<u32, Error> {
     to_u32(threads.div_ceil(64).clamp(1, cap), "workgroups")
 }
 
-/// VRAM the resident domains of one [`GpuBaseFold`] may hold together; the least recently used
-/// are dropped (and built again when needed) to stay under it. The slot's Ed25519 domain of
-/// 2^26 points is 4 GiB, BLS12-381's epoch domain about 3 GiB.
-const DOMAIN_BYTES_MAX: u64 = 5 << 30;
+/// VRAM the resident domains of one [`GpuBaseFold`] may hold together: half the device's memory
+/// (6 GB of a 12 GB card). The domains serve every prover on the device, so the share does not
+/// shrink with their number; the least recently used are dropped (and built again when needed)
+/// to stay under it, and those not in use are dropped when an allocation finds the device full
+/// ([`ReleaseOnPressure`]). The slot's Ed25519 domain of 2^26 points is 4 GiB, BLS12-381's epoch
+/// domain about 3 GiB.
+fn domain_bytes_max(dev: &Device) -> u64 {
+    dev.info().device_local_bytes / 2
+}
 
 /// Elements of one `psi` dispatch of the device domain build, log2 (its scratch).
 const PSI_SLICE_LOG: usize = 22;
@@ -294,9 +299,36 @@ pub struct GpuCodeword {
     coeffs: Option<(Buffer, usize)>,
 }
 
+impl ReleaseOnPressure for GpuBaseFold {
+    /// Drop resident domains no commitment or opening holds, least recently used first, until
+    /// `need` bytes are released. Nothing while the cache is being changed (a domain being made
+    /// resident asked for the memory).
+    fn release_on_pressure(&self, need: u64) -> u64 {
+        let Ok(mut domains) = self.domains.try_borrow_mut() else { return 0 };
+        let mut idle: Vec<_> = domains.iter().filter(|(_, (d, _))| Rc::strong_count(d) == 1).map(|(k, (d, used))| (*used, *k, d.bytes())).collect();
+        idle.sort_unstable_by_key(|&(used, _, _)| used);
+        let mut freed = 0;
+        let mut dropped = Vec::new();
+        for (_, key, bytes) in idle {
+            if freed >= need {
+                break;
+            }
+            dropped.extend(domains.remove(&key));
+            freed += bytes;
+        }
+        drop(domains);
+        drop(dropped);
+        freed
+    }
+}
+
 impl GpuBaseFold {
-    pub fn new(dev: Rc<Device>) -> Self {
-        Self { dev, domains: RefCell::new(HashMap::new()), stats: RefCell::new(BaseFoldGpuStats::default()) }
+    /// The kernels on `dev`, registered to give unused domains back when the device is full.
+    pub fn new(dev: Rc<Device>) -> Rc<Self> {
+        let bf = Rc::new(Self { dev, domains: RefCell::new(HashMap::new()), stats: RefCell::new(BaseFoldGpuStats::default()) });
+        let weak: std::rc::Weak<dyn ReleaseOnPressure> = Rc::downgrade(&bf) as std::rc::Weak<GpuBaseFold>;
+        bf.dev.on_memory_pressure(weak);
+        bf
     }
 
     pub fn stats(&self) -> BaseFoldGpuStats {
@@ -321,7 +353,7 @@ impl GpuBaseFold {
         loop {
             let mut domains = self.domains.borrow_mut();
             let held: u64 = domains.values().map(|(d, _)| d.bytes()).sum();
-            if held + need <= DOMAIN_BYTES_MAX {
+            if held + need <= domain_bytes_max(&self.dev) {
                 break;
             }
             let Some(oldest) = domains.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k) else { break };
@@ -365,6 +397,12 @@ impl GpuBaseFold {
         st.upload_bytes += bytes;
         self.domains.borrow_mut().insert(domain.key, (d.clone(), now));
         Ok(d)
+    }
+
+    /// Resident domains held (by the cache) and their bytes.
+    pub fn resident_domains(&self) -> (usize, u64) {
+        let domains = self.domains.borrow();
+        (domains.len(), domains.values().map(|(d, _)| d.bytes()).sum())
     }
 
     /// Build the elliptic-curve FFT domain of `2^m` points from its plan

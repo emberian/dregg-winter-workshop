@@ -102,6 +102,7 @@ const VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR: u32 = 1;
 
 const VK_QUEUE_COMPUTE_BIT: u32 = 2;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 1;
+const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 1;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 2;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 4;
 const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 8;
@@ -739,6 +740,8 @@ pub struct DeviceInfo {
     pub max_compute_shared_memory: u32,
     pub max_storage_buffer_range: u32,
     pub max_work_group_count_x: u32,
+    /// Bytes of the largest device-local memory heap (the card's VRAM).
+    pub device_local_bytes: u64,
     /// True iff the device supports `VK_EXT_subgroup_size_control` with compute subgroup size 32
     /// and full subgroups.
     pub has_subgroup_size_control_32: bool,
@@ -801,15 +804,38 @@ pub struct EngineMeter {
     /// Device-local bytes allocated now (idle pool buffers included), and the most at once.
     pub vram_bytes: u64,
     pub vram_peak: u64,
+    /// Allocations the device refused (`VK_ERROR_OUT_OF_DEVICE_MEMORY`) even with the idle pool
+    /// given back, that succeeded once the memory-pressure holders ([`ReleaseOnPressure`])
+    /// released memory, and the bytes those holders released.
+    pub pressure_retries: u64,
+    pub pressure_freed: u64,
 }
 
-const MAX_POOL_BYTES: u64 = 3 << 30;
+/// A holder of device memory kept for reuse (resident twiddle domains, say) that gives it back
+/// when an allocation finds the device full. Registered on an engine by
+/// [`Device::on_memory_pressure`](crate::Device::on_memory_pressure), held weakly.
+pub(crate) trait ReleaseOnPressure {
+    /// Drop held buffers not in use, least recently used first, until about `need` bytes are
+    /// released or nothing more can be; return the bytes released.
+    fn release_on_pressure(&self, need: u64) -> u64;
+}
+
 /// A pool miss at least this large first gives back as much idle pool memory (oldest first).
 const LARGE_MISS_BYTES: u64 = 64 << 20;
+const VK_ERROR_OUT_OF_DEVICE_MEMORY: i32 = -2;
 
+/// Idle pool bytes for one of `provers` provers sharing a device of `vram` bytes: a quarter of
+/// the device among them (3 GB of a 12 GB card for one prover).
+fn pool_cap(vram: u64, provers: usize) -> u64 {
+    vram / 4 / provers.max(1) as u64
+}
+
+/// Idle buffers kept for reuse, at most `cap` bytes of them: a quarter of the device's memory
+/// shared by the provers using it ([`Engine::set_provers`]).
 struct BufferPool {
     free: Vec<RawBuffer>,
     free_bytes: u64,
+    cap: u64,
 }
 
 struct Staging {
@@ -938,6 +964,8 @@ pub(crate) struct Engine {
     /// Whether jobs time each dispatch ([`PROFILE`]).
     prof: bool,
     pool: core::cell::RefCell<BufferPool>,
+    /// Asked for memory when an allocation fails ([`ReleaseOnPressure`]).
+    pressure: core::cell::RefCell<Vec<std::rc::Weak<dyn ReleaseOnPressure>>>,
     staging: core::cell::RefCell<Staging>,
     ring: core::cell::RefCell<Ring>,
     meter: core::cell::Cell<EngineMeter>,
@@ -1420,6 +1448,12 @@ impl Engine {
             max_compute_shared_memory: props.max_compute_shared_memory(),
             max_storage_buffer_range: props.max_storage_buffer_range(),
             max_work_group_count_x: props.max_compute_work_group_count_x(),
+            device_local_bytes: mem_props.memory_heaps[..(mem_props.memory_heap_count as usize).min(16)]
+                .iter()
+                .filter(|h| h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0)
+                .map(|h| h.size)
+                .max()
+                .unwrap_or(0),
             has_subgroup_size_control_32,
             has_coopmat_int8,
             loader,
@@ -1440,7 +1474,8 @@ impl Engine {
             fence: 0,
             query_pool: 0,
             prof: profiling_enabled(),
-            pool: core::cell::RefCell::new(BufferPool { free: Vec::new(), free_bytes: 0 }),
+            pool: core::cell::RefCell::new(BufferPool { free: Vec::new(), free_bytes: 0, cap: pool_cap(info.device_local_bytes, 1) }),
+            pressure: core::cell::RefCell::new(Vec::new()),
             staging: core::cell::RefCell::new(Staging { buffer: 0, memory: 0, size: 0, mapped: null_mut(), dirty: 0 }),
             ring: core::cell::RefCell::new(Ring::EMPTY),
             meter: core::cell::Cell::new(EngineMeter::default()),
@@ -1704,34 +1739,72 @@ impl Engine {
             self.wipe_and_destroy(&evicted);
         }
         let mut raw = match self.create_raw_buffer(bucket) {
-            // VK_ERROR_OUT_OF_DEVICE_MEMORY: give the pool's free buffers back and try once more.
-            Err(VulkanError::Vk { code: -2, .. }) => {
-                let freed: Vec<RawBuffer> = {
-                    let mut pool = self.pool.borrow_mut();
-                    pool.free_bytes = 0;
-                    pool.free.drain(..).collect()
-                };
-                self.wipe_and_destroy(&freed);
-                self.create_raw_buffer(bucket)?
-            }
+            Err(VulkanError::Vk { code: VK_ERROR_OUT_OF_DEVICE_MEMORY, .. }) => self.create_under_pressure(bucket)?,
             r => r?,
         };
         raw.logical_size = need;
         Ok(raw)
     }
 
+    /// The device refused `bucket` bytes: give the idle pool back and retry; then ask every
+    /// [`ReleaseOnPressure`] holder for the bytes (their buffers come back through the pool),
+    /// give the pool back again and retry; only then fail.
+    fn create_under_pressure(&self, bucket: u64) -> Result<RawBuffer, VulkanError> {
+        self.drain_pool();
+        match self.create_raw_buffer(bucket) {
+            Err(VulkanError::Vk { code: VK_ERROR_OUT_OF_DEVICE_MEMORY, .. }) => {}
+            r => return r,
+        }
+        let holders: Vec<std::rc::Rc<dyn ReleaseOnPressure>> = {
+            let mut hooks = self.pressure.borrow_mut();
+            hooks.retain(|w| w.strong_count() > 0);
+            hooks.iter().filter_map(std::rc::Weak::upgrade).collect()
+        };
+        let freed: u64 = holders.iter().map(|h| h.release_on_pressure(bucket)).sum();
+        drop(holders);
+        self.drain_pool();
+        let raw = self.create_raw_buffer(bucket)?;
+        let mut m = self.meter.get();
+        m.pressure_retries += 1;
+        m.pressure_freed += freed;
+        self.meter.set(m);
+        Ok(raw)
+    }
+
+    /// Zero and free every idle pool buffer.
+    fn drain_pool(&self) {
+        let freed: Vec<RawBuffer> = {
+            let mut pool = self.pool.borrow_mut();
+            pool.free_bytes = 0;
+            pool.free.drain(..).collect()
+        };
+        self.wipe_and_destroy(&freed);
+    }
+
+    /// Register `holder` to be asked for memory when an allocation finds the device full.
+    pub(crate) fn on_memory_pressure(&self, holder: std::rc::Weak<dyn ReleaseOnPressure>) {
+        self.pressure.borrow_mut().push(holder);
+    }
+
+    /// `provers` provers share this device: the idle pool keeps at most a quarter of the device's
+    /// memory divided among them (the rest of each one's share is its live working set).
+    pub(crate) fn set_provers(&self, provers: usize) {
+        self.pool.borrow_mut().cap = pool_cap(self.info.device_local_bytes, provers);
+    }
+
     /// Return `b` to the pool. Buffers that leave the pool (too large to keep, or evicted to
-    /// stay under [`MAX_POOL_BYTES`]) are zeroed on the device before their memory goes back to
-    /// the driver, so a later allocation, possibly another process's, cannot read their contents.
+    /// stay under its cap) are zeroed on the device before their memory goes back to the driver,
+    /// so a later allocation, possibly another process's, cannot read their contents.
     pub(crate) fn release_buffer(&self, b: RawBuffer) {
         let mut pool = self.pool.borrow_mut();
-        if b.size > MAX_POOL_BYTES {
+        let cap = pool.cap;
+        if b.size > cap {
             drop(pool);
             self.wipe_and_destroy(&[b]);
             return;
         }
         let mut evicted = Vec::new();
-        while pool.free_bytes + b.size > MAX_POOL_BYTES && !pool.free.is_empty() {
+        while pool.free_bytes + b.size > cap && !pool.free.is_empty() {
             let old = pool.free.remove(0);
             pool.free_bytes -= old.size;
             evicted.push(old);
