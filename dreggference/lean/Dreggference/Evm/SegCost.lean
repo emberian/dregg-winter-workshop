@@ -1115,16 +1115,19 @@ structure TStat where
   calls : Nat := 0
   /-- Circuits the lift refused (kept with their permutations as rows). -/
   refused : Nat := 0
+  /-- Memory table records: entry reads (`PathSpec.nm`) and cut writes (`Seg.memRecs`). -/
+  mreads : Nat := 0
+  mwrites : Nat := 0
 deriving Inhabited
 
 def TStat.add (a b : TStat) : TStat :=
   ⟨a.ands + b.ands, a.muls + b.muls, a.terms + b.terms, a.words + b.words, Brk.merge a.brk b.brk,
-    a.fails + b.fails, a.calls + b.calls, a.refused + b.refused⟩
+    a.fails + b.fails, a.calls + b.calls, a.refused + b.refused, a.mreads + b.mreads, a.mwrites + b.mwrites⟩
 
 /-- The key of a branch-free template tree (`Sym.keyOf` of its path circuit: Keccak-f permutations
 as calls, then linear elimination, as `segKey` is); with `brk`, the `breakdown` of its path circuit
 before elimination. -/
-def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (ms : List Sym.Expr) (brk : Bool) : TStat :=
+def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (ms : List Sym.Expr) (nw : Nat) (brk : Bool) : TStat :=
   match t.walk [] with
   | some (cs, t') =>
     let P := Sym.specOf cs t' ms
@@ -1136,8 +1139,8 @@ def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (ms : List Sym.Expr) (brk : Bo
     | some _ =>
       let c1 := Sym.keyOf cc
       ⟨c1.base.andRows.length, c1.base.mulRows.length, terms c1.base, c1.base.numWords, bk, fails,
-        (c1.calls.map (·.instances)).sum, 0⟩
-    | none => ⟨cc.andRows.length, cc.mulRows.length, terms cc, cc.numWords, bk, fails, 0, 1⟩
+        (c1.calls.map (·.instances)).sum, 0, P.nm, nw⟩
+    | none => ⟨cc.andRows.length, cc.mulRows.length, terms cc, cc.numWords, bk, fails, 0, 1, P.nm, nw⟩
   | none => {}
 
 /-- The first branch along a tree's spine: its condition's shape and which side is `invalid`. -/
@@ -1172,17 +1175,17 @@ def noPathWhy (t : Sym.Tree) : Option String :=
 /-- A segment template: its tree and the number of stack words it hands out at its cut (`none`
 where it ends the frame), or why the block has none. -/
 inductive Tmpl where
-  | tree (key : UInt64) (t : Sym.Tree) (nHand : Option Nat) (ms : List Sym.Expr)
+  | tree (key : UInt64) (t : Sym.Tree) (nHand : Option Nat) (ms : List Sym.Expr) (nw : Nat)
   | stop (why : String)
 
 def tmplOf (cfg : Sym.Cfg) (c : Sym.Code) (start : Nat) : Tmpl :=
   let depth := Seg.segDepth c.getOp start
   match Seg.segLift cfg c.getOp c.jumpOk start depth with
-  | .ok t => .tree (treeKey false 7 t) t none []
+  | .ok t => .tree (treeKey false 7 t) t none [] 0
   | .error st =>
     if st.why == .fuel then
       let t := st.pre (Seg.cutLeaf st.state depth)
-      .tree (treeKey false 7 t) t (some (Seg.pubWords 0 depth st.state.stack).length) (Seg.memBases st.state.mem)
+      .tree (treeKey false 7 t) t (some (Seg.pubWords 0 depth st.state.stack).length) (Seg.memBases st.state.mem) (Seg.memForms st.state.mem).length
     else .stop (stopKey st)
 
 /-- Per distinct template: instances, instances with a link, linked ports. -/
@@ -1261,9 +1264,9 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
       | some key => pure key
       | none =>
         match tmplOf cfg c start with
-        | .tree key t nHand ms =>
+        | .tree key t nHand ms nw =>
           if !lb.tmpls.contains key then
-            lb := { lb with tmpls := lb.tmpls.insert key (lowerTmpl t nHand ms true), fcTmpl := lb.fcTmpl.add fc }
+            lb := { lb with tmpls := lb.tmpls.insert key (lowerTmpl t nHand ms nw true), fcTmpl := lb.fcTmpl.add fc }
             if let some why := noPathWhy t then lb := { lb with noPath := lb.noPath.insert key why }
           lb := { lb with lifted := lb.lifted.insert k (some key) }
           pure (some key)
@@ -1317,7 +1320,7 @@ def library (feats : List Sym.Feature) (code : ByteArray) : Nat × Nat × Nat ×
   starts.foldl (fun (nb, nt, instrs, st, stops) start =>
     let n := Seg.blockLen c.getOp start
     match tmplOf cfg c start with
-    | .tree _ t nHand ms => (nb + 1, nt + 1, instrs + n, st.add (lowerTmpl t nHand ms false), stops)
+    | .tree _ t nHand ms nw => (nb + 1, nt + 1, instrs + n, st.add (lowerTmpl t nHand ms nw false), stops)
     | .stop why => (nb + 1, nt, instrs, st, stops.insert why (stops.getD why 0 + 1))) (0, 0, 0, {}, {})
 
 def printBrk (rows : List (String × Sym.Cost × Sym.Cost)) : IO Unit := do
@@ -1368,6 +1371,7 @@ def runLift (contracts : System.FilePath) (dirs : List String) : IO UInt32 := do
     IO.println s!"distinct templates {fmt lb.tmpls.size}: {fmt tot.ands} AND rows, {fmt tot.muls} mul rows, {fmt tot.terms} terms, {fmt tot.words} words (the receiver's key work); seen in an earlier block {fmt seen.1} templates, {fmt seen.2.terms} terms"
     IO.println s!"instances (each covered execution its template's circuit, sharing lost at cuts): {fmt lb.inst.ands} AND rows, {fmt lb.inst.muls} mul rows, {fmt lb.inst.words} words"
     IO.println s!"Keccak-f calls (the keys' permutations, KeccakCall.liftKeccak): {fmt tot.calls} in the distinct templates, {fmt lb.inst.calls} in the instances; circuits the lift refused: {fmt tot.refused}"
+    IO.println s!"memory table records of the instances (FrameMem.frameOps): {fmt lb.inst.mreads} entry reads, {fmt lb.inst.mwrites} cut writes"
     IO.println s!"rows no witness satisfies (Sym.failRow): {fmt tot.fails} in the distinct templates ({fmt (lb.tmpls.fold (fun a _ v => if v.fails > 0 then a + 1 else a) 0)} templates), {fmt lb.inst.fails} in the instances"
     let bt := lb.inst.brk.total
     IO.println s!"   breakdown (the path circuits with Keccak-f as calls, before linear elimination) sums to {fmt bt.ands} AND, {fmt bt.muls} mul, {fmt bt.words} words; the keys after elimination: {fmt lb.inst.ands}, {fmt lb.inst.muls}, {fmt lb.inst.words}"
