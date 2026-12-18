@@ -17,7 +17,17 @@ whenever the two states' views (`BlockLog.view`) agree at the key the instructio
 * `stepCore_reState`: every plain instruction but `SSTORE` reads the world's state only at
   `rdKey` (the account of `BALANCE`, `EXTCODESIZE`, `EXTCODEHASH`, `EXTCODECOPY`; the recipient of
   `SELFBALANCE`; the slot of `SLOAD`), unless Keccak-256 has a collision. `effStep_reState`,
-  `effRun_reState`: the tree's bare-machine forms.
+  `effRun_reState`, `extcopy_reState`: the tree's bare-machine forms, in either original state.
+* `effStep_sstore_reState`: `SSTORE` reads the world's state and the original state only at its
+  slot, and writes that slot.
+* `Expr.eval_reCtx` (with `Data`, `Store`, `Mem`, `Size`): a tree's terms read nothing of the
+  original state.
+* `transfer_reState`: a message's value transfer reads the world's state only at the caller's and
+  the recipient's nonce, balance and code (`AcctEq`), and leaves `xferSt`.
+
+Not yet stated in this form: a call child's entry (`enter`: the transfer above, then a precompile's
+run and `settle`), its settlement (`settle` of a finished call reads the recipient's emptiness,
+`recordTouch`, a read `Tree.acc` does not yet record) and the caller's resumption (`resumeCaller`).
 -/
 
 namespace Dreggference.Evm.Sym
@@ -391,5 +401,84 @@ theorem Size.eval_reCtx (env : Env) (O : State) : ∀ s : Size, s.eval { env wit
   | .after s x _ => by simp only [Size.eval, Size.eval_reCtx env O s, Expr.eval_reCtx env O x]
 
 #assert_std_axioms Expr.eval_reCtx Data.bytes_reCtx Store.eval_reCtx Mem.byte_reCtx Size.eval_reCtx
+
+/-! ## A message's value transfer -/
+
+/-- The nonce, balance and code of an account agree between two states. -/
+structure AcctEq (S S0 : State) (a : Address) : Prop where
+  nonce : (S.get a).nonce = (S0.get a).nonce
+  bal : (S.get a).balance = (S0.get a).balance
+  code : (S.get a).code = (S0.get a).code
+
+theorem acctEq_of_view (hc : ¬ Collision) {S S0 : State} {a : Address}
+    (h : view S (.acct a) = view S0 (.acct a)) : AcctEq S S0 a := by
+  have hw := acctW_eq_of_view h
+  exact ⟨UInt64.toNat_inj.1 (congrArg AcctW.nonce hw), U256.toNat_inj _ _ (congrArg AcctW.balance hw),
+    code_eq_of_kec (congrArg AcctW.code hw) hc⟩
+
+theorem isEmpty_congr {x y : Account} (h1 : x.nonce = y.nonce) (h2 : x.balance = y.balance)
+    (h3 : x.code = y.code) : x.isEmpty ↔ y.isEmpty := by
+  unfold Account.isEmpty; rw [h1, h2, h3]
+
+theorem acctEq_setBalance {S S0 : State} {a b : Address} {v : U256} (ha : AcctEq S S0 a) (hb : AcctEq S S0 b) :
+    AcctEq (S.setBalance a v) (S0.setBalance a v) b := by
+  have e1 := TxEnvelope.get_setBalance S a b v
+  have e2 := TxEnvelope.get_setBalance S0 a b v
+  by_cases hba : b = a
+  · subst hba
+    rw [if_pos rfl] at e1 e2
+    have he : ((S.get b).withBalance v).isEmpty ↔ ((S0.get b).withBalance v).isEmpty :=
+      isEmpty_congr ha.nonce rfl ha.code
+    by_cases h0 : ((S0.get b).withBalance v).isEmpty
+    · have h1 : ((S.get b).withBalance v).clearIfEmpty = .nil := if_pos (he.mpr h0)
+      have h2 : ((S0.get b).withBalance v).clearIfEmpty = .nil := if_pos h0
+      rw [h1] at e1; rw [h2] at e2
+      exact ⟨by rw [e1, e2], by rw [e1, e2], by rw [e1, e2]⟩
+    · have h1 : ((S.get b).withBalance v).clearIfEmpty = (S.get b).withBalance v := if_neg (fun h => h0 (he.mp h))
+      have h2 : ((S0.get b).withBalance v).clearIfEmpty = (S0.get b).withBalance v := if_neg h0
+      rw [h1] at e1; rw [h2] at e2
+      exact ⟨by rw [e1, e2]; exact ha.nonce, by rw [e1, e2]; rfl, by rw [e1, e2]; exact ha.code⟩
+  · rw [if_neg hba] at e1 e2
+    exact ⟨by rw [e1, e2]; exact hb.nonce, by rw [e1, e2]; exact hb.bal, by rw [e1, e2]; exact hb.code⟩
+
+/-- The world's state a message's value transfer leaves, when it moves value and succeeds. -/
+def xferSt (m : Message) (S : State) : State :=
+  if m.transfersValue ∧ m.context.value ≠ 0 then
+    (S.setBalance m.context.caller (S.balance m.context.caller - m.context.value)).addBalance
+      m.context.recipient m.context.value
+  else S
+
+/-- **A value transfer reads the world's state only at its two accounts.** On a world whose state
+is replaced by `S`, a message's value transfer fails as it does on the world itself, or leaves the
+same world with the state `xferSt m S`, whenever `S` agrees with the world's state at the caller's
+and the recipient's nonce, balance and code. -/
+theorem transfer_reState (m : Message) (w : World) (S : State)
+    (hc : m.transfersValue ∧ m.context.value ≠ 0 → AcctEq S w.state m.context.caller)
+    (hr : m.transfersValue ∧ m.context.value ≠ 0 → AcctEq S w.state m.context.recipient) :
+    m.transfer { w with state := S } =
+      match m.transfer w with
+      | .ok w1 => .ok { w1 with state := xferSt m S }
+      | .error f => .error f := by
+  unfold Message.transfer xferSt
+  by_cases hx : m.transfersValue ∧ m.context.value ≠ 0
+  · have hc := hc hx
+    have hr := hr hx
+    simp only [hx, ne_eq, not_false_eq_true, and_self, ↓reduceIte]
+    simp only [World.subtractBalance, State.subtractBalance, State.balance, hc.bal]
+    by_cases hb : (w.state.get m.context.caller).balance < m.context.value
+    · simp only [hb, ↓reduceIte]; rfl
+    · simp only [hb, ↓reduceIte, Option.bind_some, bind, World.addBalance, World.clearStorageWritesIfEmpty,
+        KeySet.clearIfEmpty, State.addBalance, State.balance]
+      generalize (w.state.get m.context.caller).balance - m.context.value = v1
+      have h1c := acctEq_setBalance (v := v1) hc hc
+      have h1r := acctEq_setBalance (v := v1) hc hr
+      simp only [h1r.bal]
+      have h2r := acctEq_setBalance (v := ((w.state.setBalance m.context.caller v1).get m.context.recipient).balance +
+        m.context.value) h1r h1r
+      simp only [isEmpty_congr h1c.nonce h1c.bal h1c.code, isEmpty_congr h2r.nonce h2r.bal h2r.code]
+      rfl
+  · simp only [hx, ↓reduceIte]
+
+#assert_std_axioms acctEq_of_view acctEq_setBalance transfer_reState
 
 end Dreggference.Evm.Sym
