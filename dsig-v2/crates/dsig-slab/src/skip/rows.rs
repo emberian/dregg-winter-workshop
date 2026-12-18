@@ -242,6 +242,15 @@ impl Region {
         self.tau.len()
     }
 
+    /// Whether the region's tables are on the GPU.
+    fn on_gpu(&self) -> bool {
+        #[cfg(feature = "vulkan")]
+        if matches!(self.src, Src::Gpu { .. }) {
+            return true;
+        }
+        false
+    }
+
     /// The factors `lo`, `hi` of `eq(tau[round + 1..], .)`, the weights of round `round`'s pairs:
     /// halves of the variables (the device forms each pair's weight as one product either way, and
     /// the host builds `2 2^(n/2)` entries instead of up to `2^12`).
@@ -252,9 +261,10 @@ impl Region {
         (eq_table(&rest[..lo]), eq_table(&rest[lo..]))
     }
 
-    /// A region on the GPU at round 0: its tables at the bit weights, and round 0's sums. Round
-    /// `t` stays there while `tau[t]` is not zero (its `t1` then follows from the claim) and the
-    /// tables are longer than [`crate::gpu::ZEROCHECK_CPU_TAIL_ROWS`].
+    /// A region on the GPU at round 0: its tables at the bit weights, and round 0's sums queued
+    /// (collected by the first [`Region::prepare`]). Round `t` stays there while `tau[t]` is not
+    /// zero (its `t1` then follows from the claim) and the tables are longer than
+    /// [`crate::gpu::ZEROCHECK_CPU_TAIL_ROWS`].
     #[cfg(feature = "vulkan")]
     fn start_gpu(&mut self, gpu: crate::gpu::ServiceSkip) {
         fn gpu_err<T>(e: crate::gpu::dsig_vulkan::Error) -> T {
@@ -267,8 +277,8 @@ impl Region {
             return;
         }
         let (lo, hi) = self.gpu_factors(0);
-        let sums = z.sums(lo, hi).wait().unwrap_or_else(gpu_err).expect("sums requested");
-        self.src = Src::Gpu { z, sums, queued: None, start };
+        let first = z.sums(lo, hi);
+        self.src = Src::Gpu { z, sums: [BinExt::ZERO; 2], queued: Some((first, true)), start };
     }
 
     #[cfg(feature = "vulkan")]
@@ -498,8 +508,14 @@ pub(crate) fn prove_rows(
             finals[m] = fin;
             finished ^= reg.weight * ((fin[0] * fin[1]) ^ fin[2]);
         } else {
-            region.prepare();
             active.push((m, reg.weight, reg.weight * suf[v], region));
+        }
+    }
+    // The host's regions first, while the device works on its regions' first sums; then those.
+    // (The sums over the regions do not depend on their order.)
+    for gpu in [false, true] {
+        for (_, _, _, region) in active.iter_mut().filter(|(_, _, _, r)| r.on_gpu() == gpu) {
+            region.prepare();
         }
     }
     phase.lap("rows: rounds 0-1 from the words");
@@ -522,22 +538,26 @@ pub(crate) fn prove_rows(
         let r = tx.draw_challenge();
         challenges.push(r);
         finished *= (one_plus_tau ^ r) * (BinExt::ONE ^ r);
-        // Every region binds first (a GPU region's bind is queued on the device), then each is
-        // collected and prepared.
+        // Every region binds first (a GPU region's bind is queued on the device), then the host's
+        // regions are finished or prepared while the device works, then the device's.
         for (_, _, _, region) in active.iter_mut() {
             region.bind(r);
         }
-        active.retain_mut(|(m, weight, _, region)| {
-            if region.round == region.vars() {
-                let fin = region.finals();
-                finals[*m] = fin;
-                finished ^= *weight * region.k * ((fin[0] * fin[1]) ^ fin[2]);
-                false
-            } else {
-                region.prepare();
-                true
-            }
-        });
+        for gpu in [false, true] {
+            active.retain_mut(|(m, weight, _, region)| {
+                if region.on_gpu() != gpu {
+                    true
+                } else if region.round == region.vars() {
+                    let fin = region.finals();
+                    finals[*m] = fin;
+                    finished ^= *weight * region.k * ((fin[0] * fin[1]) ^ fin[2]);
+                    false
+                } else {
+                    region.prepare();
+                    true
+                }
+            });
+        }
         if round_idx == 1 {
             phase.lap("rows: rounds 2-3 from the words, tables stored");
         }
