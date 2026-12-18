@@ -167,7 +167,7 @@ mod tests {
     /// second copy's parity changed, or a revealed sum moved by 2.
     fn linked_eip155<S: Scalar<Base = FpSecp256k1>>(profile: CircleP256Profile) {
         use crate::linked::{LinkProof, LinkedSlots};
-        use crate::parity_link::{challenges, macs};
+        use crate::parity_link::{challenges, macs, receiver_macs};
         let copy = parse_witnesses(EIP155_WIT).unwrap().remove(0);
         let copies = vec![copy.clone(), copy];
         let sc = linked::<S>(2, profile, crate::Destination::Offchain).unwrap();
@@ -179,8 +179,8 @@ mod tests {
         assert!(pubs.is_empty());
         let public = eip155_public();
         assert_eq!(public.len(), LINKED_BITS);
+        assert_eq!(receiver_macs(shape, &ch, &[public.clone(), public.clone()]).unwrap(), got);
         let betas = challenges(&ch, shape.reps, shape.k);
-        assert_eq!(macs(&betas, &shape.blocks(|_, s| public[s - 1])), got);
         let proof = p2.finish().unwrap();
         let back = sc.linked_proof_from_bytes::<S>(&sc.linked_proof_bytes(&proof)).unwrap();
         assert_eq!(back, proof);
