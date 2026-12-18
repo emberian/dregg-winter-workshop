@@ -1,113 +1,51 @@
-import SolanaLift.Path.RunLift
+import SolanaLift.Path.Plan
 import SolanaLift.Path.SliceCensus
 
 /-!
-# Segment census: how much of a recorded run lifts when it is cut into segments
+# Segment census: how much of a recorded run is a plan of lifted segment instances
 
 A run is cut at every syscall, at loop heads (a pc that a backward transfer reaches twice or more
-in the run, as rvlift's `cutRegions`), and, in `calls` mode, after every call and return. Each
-segment is lifted by trjitt's executor (`Sym.step`, following the recorded run as its oracle)
-from an abstract entry state in the manner of rvlift's `AState`: a register, saved register or
-stored value that is a constant, an input byte or an input read stays what it is, and any other
-value becomes a link word (`E.var`, its value the one the run had). A syscall between segments is
-a call record: the executor's own rule when it has one (its slices then stay symbolic copies),
-else the recorded effect, every byte it wrote and its `r0` link words. A segment the executor
-refuses is skipped on the recorded run, and the next segment starts from the machine's state with
-its registers, frames and the bytes the skipped segment stored as link words.
+in the run, as rvlift's `cutRegions`), and, in `calls` mode, after every call and return. Every
+segment is an instance of `Path.Plan` (trjitt's `Sym.Inst`), built the way the receiver builds it:
+
+* its entry is `runSt` for the run's first segment and `nextSt` of where the instance before it
+  stopped for every later one (`absStC`: the store logs compacted, every value that is not a
+  constant or an input byte a link word), under `nextEnv`: the slot's sysvar words (`slotVars`
+  of what the run read, in the layout of `slotSysvars`), then the link words (`linkValsC`);
+* the census walks the recorded run beside the executor to find the segment's branch directions
+  and address values, and the instance is `Inst.ofRun` of them: `segRun` itself, under
+  `runCtx` with `slotSysvars`, its conditions decided under the environment with the words of
+  its call records. `Inst.ofRun_ok` gives `Inst.Ok` of every instance it returns, and
+  `same_next` the link to the next.
+
+A syscall the executor has a rule for in this context is the first step of the segment that
+follows it; one it has no rule for is a call record: the recorded effect, every byte it wrote
+and its `r0`, after which the next segment starts from `nextSt` of the state with those bytes and
+`r0` as data, and the chain of instances is broken there. A segment the executor refuses is
+skipped on the recorded run in the same way.
 
 Per segment the census prints one tab-separated line: tx, run, segment, entry pc, instructions,
-`lift` or the executor's refusal, `low` when the segment's spec (its conditions, `pruneConds`,
-and its outputs: the non-constant registers at its end and the non-constant values it stored)
-lowers (`pathCircuit?`) or why not, link words read from registers, link words read from memory,
-non-constant outputs, conditions, address values taken (`addrOf`: table accesses at computed
-addresses), and a template key (program, entry pc, branch directions). Per call record one
-`SYS` line: tx, run, key, `rule` or `record`, bytes written, and for a record the executor's reason. Nothing here is a proof: it measures
-what a plan of segments would cover.
+`lift` or why not, `low` when the instance's spec (its conditions, `pruneConds`, and its outputs:
+the non-constant registers at its end and the non-constant values it stored) lowers
+(`pathCircuit?`) or why not, link words it reads from registers and frames, link words it reads
+from stored values, non-constant outputs, conditions, address values taken (`addrOf`: table
+accesses at computed addresses), a template key (program, entry pc, branch directions), sysvar
+words it reads, call-record words it reads. Per syscall one `SYS` line: tx, run, key, `rule`,
+`record` or `end`, bytes written, the executor's reason for a record, and for a rule whether its
+key is among `liftSymKeys` (`lift`) or not. Per run one `PLAN` line: tx, run, the run's status,
+instances, breaks in the chain (records and refused segments), instances that do not lower, rules
+outside `liftSymKeys`. A run with no break is a plan of `Inst`s from `runSt` under `runCtx`; with
+no rule outside `liftSymKeys` too, its instances run under `liftCtx`'s rules, and only the
+receiver's facts remain between it and `bpfExecute_of_liftPlan`.
 -/
 
 namespace SolanaLift.Path.SegCensus
 open Trjitt Trjitt.Sbpf Trjitt.Decompile.Sym SolanaLift.Path.RunDump
 
-/-- Values a segment's entry keeps as they are: constants and the run's input. -/
-def keepE : E → Bool
-  | .k _ | .byte _ | .rd _ _ => true
-  | _ => false
-
-/-- The link words of a segment's entry: their values, and whether each came from memory. -/
-structure Abs where
-  vals : Array UInt64 := #[]
-  fromMem : Array Bool := #[]
-  deriving Inhabited
-
-def Abs.link (a : Abs) (e : E) (mem : Bool) (val : Unit → UInt64) : E × Abs :=
-  if keepE e then (e, a)
-  else (.var a.vals.size, { vals := a.vals.push (val ()), fromMem := a.fromMem.push mem })
-
 /-- A byte of data the census treats as a link word: not a constant to the receiver. -/
 def dataByte (b : UInt8) : E := .alu false false .or (.k 0) (.k b.toUInt64)
 
 def dataWord (v : UInt64) : E := .alu false false .or (.k 0) (.k v)
-
-/-- The entries of a store log that some byte of is still the newest, newest first. -/
-def compact (l : Log) : Log := Id.run do
-  let mut seen : Std.HashSet Nat := {}
-  let mut out : Array (Nat × MemWidth × E) := #[]
-  for (o, w, v) in l do
-    let n := w.bytes.toNat
-    if (List.range n).any (fun i => !seen.contains (o + i)) then
-      out := out.push (o, w, v)
-      for i in [0:n] do seen := seen.insert (o + i)
-  return out.toList
-
-def compactExt (l : List (Nat × Nat × MemWidth × E)) : List (Nat × Nat × MemWidth × E) := Id.run do
-  let mut seen : Std.HashSet (Nat × Nat) := {}
-  let mut out : Array (Nat × Nat × MemWidth × E) := #[]
-  for (r, o, w, v) in l do
-    let n := w.bytes.toNat
-    if (List.range n).any (fun i => !seen.contains (r, o + i)) then
-      out := out.push (r, o, w, v)
-      for i in [0:n] do seen := seen.insert (r, o + i)
-  return out.toList
-
-/-- The abstract entry state of a segment: every value the receiver would not know as a constant
-or an input byte becomes a link word whose value is the recorded run's, read from the machine
-`st` at the cut (a store's bytes from its region: a byte a newer store covers is never read
-through the older one). -/
-def absSt (σ : St) (st : VmState) : St × Abs := Id.run do
-  let mut a : Abs := {}
-  let mut regs : Array E := #[]
-  for r in [0:σ.regs.size] do
-    let (e', a') := a.link σ.regs[r]! false fun _ => st.getReg r.toUInt8
-    regs := regs.push e'; a := a'
-  let mut frames : Array Frame := #[]
-  for fi in [0:σ.frames.size] do
-    let f := σ.frames[fi]!
-    let cf := st.frames[fi]!
-    let (r6, a1) := a.link f.r6 false fun _ => cf.savedR6
-    let (r7, a2) := a1.link f.r7 false fun _ => cf.savedR7
-    let (r8, a3) := a2.link f.r8 false fun _ => cf.savedR8
-    let (r9, a4) := a3.link f.r9 false fun _ => cf.savedR9
-    let (r10, a5) := a4.link f.r10 false fun _ => cf.savedR10
-    frames := frames.push { r6, r7, r8, r9, r10, ret := f.ret }; a := a5
-  let mut logs : Array Log := #[]
-  for (l, d) in [(σ.stack, st.mem.stack.data), (σ.heap, st.mem.heap.data), (σ.input, st.mem.input.data)] do
-    let mut out : Array (Nat × MemWidth × E) := #[]
-    for (o, w, v) in compact l do
-      let (v', a') := a.link v true fun _ => Trjitt.Decompile.readInput d w o
-      out := out.push (o, w, v'); a := a'
-    logs := logs.push out.toList
-  let mut ext : Array (Nat × Nat × MemWidth × E) := #[]
-  for (r, o, w, v) in compactExt σ.ext do
-    let d := (st.mem.extRegions[r]?.map (·.data)).getD ByteArray.empty
-    let (v', a') := a.link v true fun _ => Trjitt.Decompile.readInput d w o
-    ext := ext.push (r, o, w, v'); a := a'
-  let lsStack := logs[0]!
-  let lsHeap := logs[1]!
-  let lsInput := logs[2]!
-  let σ' : St :=
-    { σ with regs := regs, frames := frames, stack := lsStack, heap := lsHeap, input := lsInput,
-             ext := ext.toList, guesses := [], guessed := [], nvar := a.vals.size }
-  return (σ', a)
 
 /-- Whether an expression has more than `cap` nodes (counting shared nodes once per use). -/
 def bigE (cap : Nat) (e : E) : Bool := Id.run do
@@ -145,10 +83,6 @@ def drive (σ : St) (st st' : VmState) (i : Insn) : List Bool × List UInt64 :=
   | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off | .jcc32Imm _ _ off _ | .jcc32Reg _ _ _ off =>
     ([st'.pc == jumpTargetPc st.pc off], [])
   | _ => ([], [])
-
-/-- A segment's environment: the run's input, its link words as variables. -/
-def segEnv (prog : VerifiedProgram) (space : ByteArray) (a : Abs) : Env :=
-  { ver := prog.version, input := space, vars := a.vals.toList }
 
 /-- Loop heads of a trace: pcs a backward transfer reaches twice or more. -/
 def loopHeads (pcs : Array Nat) : Std.HashSet Nat := Id.run do
@@ -224,28 +158,38 @@ structure SegOut where
   insns : Nat := 0
   refusal : Option String := none
   lowered : String := "-"
+  sysIn : Nat := 0
   regIn : Nat := 0
   memIn : Nat := 0
+  callIn : Nat := 0
   outs : Nat := 0
   conds : Nat := 0
   guessed : Nat := 0
   dirs : UInt64 := 0xcbf29ce484222325
 
-/-- Census state between segments: the symbolic state, the environment its link words evaluate
-in, the machine, the next syscall record. -/
+/-- Census state between segments: the state the next entry abstracts and the environment its
+values evaluate in (the run's entry while `first`), the machine, the next syscall record, and the
+run's counts. -/
 structure CS where
-  σ : St
+  τ : St
   env : Env
+  first : Bool := true
   st : VmState
   si : Nat
   lines : Array String := #[]
+  insts : Nat := 0
+  breaks : Nat := 0
+  unlowered : Nat := 0
+  outside : Nat := 0
 
 /-- What stays fixed over one run's census. -/
 structure Fixed where
   d : Run
   prog : VerifiedProgram
+  sh : RunShape
   cx : Ctx
   space : ByteArray
+  pre : List UInt64
   heads : Std.HashSet Nat
   calls : Bool
 
@@ -263,10 +207,24 @@ def isJcc : Option Insn → Bool
   | some (.jcc64Imm ..) | some (.jcc64Reg ..) | some (.jcc32Imm ..) | some (.jcc32Reg ..) => true
   | _ => false
 
-def varsOf (P : PathSpec) (a : Abs) : Nat × Nat :=
-  P.atoms.foldl (fun (r, m) e => match e with
-    | .var i => if a.fromMem.getD i false then (r, m + 1) else (r + 1, m)
-    | _ => (r, m)) (0, 0)
+/-- The entry state and environment of the instance that starts at `c`: `runSt` on the space and
+the sysvar words for the run's first, `nextSt` / `nextEnv` of `c.τ` for every later one. -/
+def Fixed.entry (F : Fixed) (c : CS) : St × Env :=
+  if c.first then (runSt F.prog F.sh [], spaceEnv F.prog F.space F.pre)
+  else (nextSt F.pre c.τ [], nextEnv F.pre c.env c.τ)
+
+/-- The variables a spec reads, by where the entry's words come from: sysvar words (below
+`F.pre.length`), registers and saved registers, stored values (below the entry's `nvar`), and
+call-record words. -/
+def varKinds (F : Fixed) (σ0 : St) (first : Bool) (P : PathSpec) : Nat × Nat × Nat × Nat :=
+  let b := F.pre.length
+  let r := if first then b else b + 11 + 5 * σ0.frames.size
+  let m := if first then b else σ0.nvar
+  P.atoms.foldl (fun (s, rg, mm, cl) e => match e with
+    | .var i =>
+      if i < b then (s + 1, rg, mm, cl) else if i < r then (s, rg + 1, mm, cl)
+      else if i < m then (s, rg, mm + 1, cl) else (s, rg, mm, cl + 1)
+    | _ => (s, rg, mm, cl)) (0, 0, 0, 0)
 
 /-- Stores a segment made: the entries its logs gained. -/
 def newStores (σ0 σ : St) : List E :=
@@ -317,15 +275,17 @@ def faultWhere (cx : Ctx) (i : Option Insn) (st : VmState) : String :=
       | none => "no context region below"
     s!" ({rg} address 0x{String.ofList (Nat.toDigits 16 va.toNat)}, {n} bytes; {ctx})"
 
-/-- One segment from `c` (at a cut that is not a syscall). -/
-def segment (F : Fixed) (c : CS) (k : Nat) : Except String (CS × Bool) := do
-  let (σa, a) := absSt c.σ c.st
-  let mut ρ := segEnv F.prog F.space a
-  let mut σ := σa
+/-- One segment from `c`: the walk beside the recorded run finds its branch directions and
+address values, and the instance is `Inst.ofRun` of them from `F.entry c`. -/
+def segment (F : Fixed) (c : CS) : Except String (CS × Bool) := do
+  let (σ0, ρ0) := F.entry c
+  let mut σ := σ0
+  let mut ρ := ρ0
   let mut st := c.st
   let mut si := c.si
   let mut o : SegOut := { entry := st.pc }
-  let mut conds : List Cond := []
+  let mut hints : Array Bool := #[]
+  let mut gs : Array UInt64 := #[]
   let mut ended := false
   let mut stores : Array (UInt64 × Nat) := #[]
   let mut cut := false
@@ -337,19 +297,22 @@ def segment (F : Fixed) (c : CS) (k : Nat) : Except String (CS × Bool) := do
     o := { o with insns := o.insns + 1 }
     let next ← cstep F.prog F.d st si
     if o.refusal.isNone then
-      let (hs, gs) := match next, i with
+      let (hs, g) := match next, i with
         | some (st', _), some i => drive σ st st' i
         | _, _ => ([], [])
-      match step F.cx (some ρ) { σ with guesses := gs } hs with
+      match step F.cx (some ρ) { σ with guesses := g } hs with
       | .error e => o := { o with refusal := some (e ++ faultWhere F.cx i st) }
-      | .ok (.exit σ', _, cs) => conds := cs ++ conds; σ := σ'; ρ := withCalls F.cx.crypto ρ cs
-      | .ok (.next σ', _, cs) =>
+      | .ok (out, h, cs) =>
+        let σ' := out.st
+        let ng := σ'.guessed.length - σ.guessed.length
+        hints := hints ++ (hs.take (hs.length - h.length)).toArray
+        gs := gs ++ (σ'.guessed.take ng).reverse.toArray
         if isJcc i then
           o := { o with dirs := mix o.dirs (match hs with
             | [t] => if cs.isEmpty then 2 else if t then 1 else 0
             | _ => 3) }
-        o := { o with guessed := o.guessed + (σ'.guessed.length - σ.guessed.length) }
-        conds := cs ++ conds; σ := σ'; ρ := withCalls F.cx.crypto ρ cs
+        o := { o with guessed := o.guessed + ng }
+        σ := σ'; ρ := withCalls F.cx.crypto ρ cs
         if let some d := i.bind dst then
           if bigE 4096 (σ.reg d) then cut := true
     match next with
@@ -359,50 +322,68 @@ def segment (F : Fixed) (c : CS) (k : Nat) : Except String (CS × Bool) := do
       o := { o with refusal := some s!"executor at pc {σ.pc}, machine at {st.pc}" }
     if F.calls && isCall i then break
     if cut then break
+  -- the instance: `segRun` from the entry with the directions and address values the walk took,
+  -- stopping at the next syscall or loop head, or where the walk stopped after a call, a return
+  -- or a large expression
+  let stopPc := st.pc
+  let dyn := !ended && !(F.isSys stopPc || F.heads.contains stopPc)
+  let stop : Nat → Bool := fun pc => F.isSys pc || F.heads.contains pc || (dyn && pc == stopPc)
+  let mut inst : Option Inst := none
   if o.refusal.isNone then
-    let regsOut := σ.regs.toList.filter fun e => !keepE e
-    let outs := regsOut ++ (newStores σa σ).filter fun e => !keepE e
-    let P : PathSpec := { ver := F.cx.ver, conds := pruneConds conds, outs }
-    let (ri, mi) := varsOf P a
+    match Inst.ofRun F.cx F.d.cu { σ0 with guesses := gs.toList } ρ0 stop (o.insns + 2) hints.toList with
+    | .error e => o := { o with refusal := some s!"instance: {e}" }
+    | .ok I =>
+      let okEnd := match I.out with
+        | .next t => !ended && t.pc == stopPc && t.regs.size == 11
+        | .exit _ => ended
+      if okEnd then inst := some I
+      else o := { o with refusal := some s!"instance stops at pc {I.out.st.pc}, the run at {stopPc}" }
+  if let some I := inst then
+    let t := I.out.st
+    let regsOut := t.regs.toList.filter fun e => !keepE e
+    let outs := regsOut ++ (newStores σ0 t).filter fun e => !keepE e
+    let P : PathSpec := { ver := F.cx.ver, conds := pruneConds I.conds, outs }
+    let (sv, ri, mi, ci) := varKinds F σ0 c.first P
     let low := if !P.Ok then whyP P else if (pathCircuit? P).isSome then "low" else "no circuit"
-    o := { o with lowered := low, regIn := ri, memIn := mi, outs := (published outs).length,
-                  conds := P.conds.length }
-  let line := s!"{F.d.tx}\t{F.d.index}\t{k}\t{o.entry}\t{o.insns}\t{o.refusal.getD "lift"}\t{o.lowered}\t{o.regIn}\t{o.memIn}\t{o.outs}\t{o.conds}\t{o.guessed}\t{F.d.textHash}:{o.entry}:{o.dirs}"
-  let c' : CS := if o.refusal.isNone then
-      { σ, env := ρ, st, si, lines := c.lines.push line }
-    else
-      { σ := resync F.cx c.σ st stores (F.d.cu - st.cu.toInt.toNat), env := c.env, st, si,
-        lines := c.lines.push line }
+    o := { o with lowered := low, sysIn := sv, regIn := ri, memIn := mi, callIn := ci,
+                  outs := (published outs).length, conds := P.conds.length }
+  let line := s!"{F.d.tx}\t{F.d.index}\t{c.insts}\t{o.entry}\t{o.insns}\t{o.refusal.getD "lift"}\t{o.lowered}\t{o.regIn}\t{o.memIn}\t{o.outs}\t{o.conds}\t{o.guessed}\t{F.d.textHash}:{o.entry}:{o.dirs}\t{o.sysIn}\t{o.callIn}"
+  let c' : CS := match inst with
+    | some I =>
+      { c with τ := I.out.st, env := I.ρ, first := false, st, si, lines := c.lines.push line,
+               insts := c.insts + 1, unlowered := c.unlowered + (if o.lowered == "low" then 0 else 1) }
+    | none =>
+      { c with τ := resync F.cx c.τ st stores (F.d.cu - st.cu.toInt.toNat), first := false, st, si,
+               lines := c.lines.push line, insts := c.insts + 1, breaks := c.breaks + 1 }
   return (c', ended)
 
-/-- One call record at a syscall: the executor's rule when it has one for the call, else the
-recorded effect. -/
-def record (F : Fixed) (c : CS) : Except String (CS × Bool) := do
+/-- At a syscall: when the executor has a rule for the call, the call is the first step of the
+segment that follows; else a call record, the recorded effect. -/
+def atSys (F : Fixed) (c : CS) : Except String (CS × Bool) := do
   let some e := F.d.sys[c.si]? | throw s!"syscall at pc {c.st.pc} was not recorded"
-  let (σa, a) := absSt c.σ c.st
-  let ρ := segEnv F.prog F.space a
   let bytes := e.changes.foldl (fun n x => n + x.2.size) 0
   match ← cstep F.prog F.d c.st c.si with
   | none =>
     let line := s!"SYS\t{F.d.tx}\t{F.d.index}\t{e.key}\tend\t{bytes}"
     return ({ c with lines := c.lines.push line }, true)
   | some (st', si') =>
-    let gs := (drive σa c.st st' (.callSyscall e.key)).2
-    let (ruled, why, ρ) := match step F.cx (some ρ) { σa with guesses := gs } [] with
-      | .ok (.next σ', _, cs) =>
-        if σ'.pc == c.st.pc + 1 then (some σ', "", withCalls F.cx.crypto ρ cs)
-        else (none, s!"executor at pc {σ'.pc}", ρ)
-      | .ok (.exit _, _, _) => (none, "executor exits", ρ)
-      | .error m => (none, m, ρ)
-    let line := s!"SYS\t{F.d.tx}\t{F.d.index}\t{e.key}\t{if ruled.isSome then "rule" else "record"}\t{bytes}\t{why}"
-    let c' : CS := match ruled with
-      | some σ' => { σ := σ', env := ρ, st := st', si := si', lines := c.lines.push line }
-      | none =>
-        let τ := resync F.cx c.σ st' (e.changes.map fun (va, b) => (va, b.size)) (F.d.cu - e.cuAfter)
-        let r0 := if r0IsData e.key then dataWord e.r0 else E.k e.r0
-        { σ := { τ with regs := c.σ.regs.set! 0 r0, frames := c.σ.frames }, env := c.env,
-          st := st', si := si', lines := c.lines.push line }
-    return (c', false)
+    let (σ0, ρ0) := F.entry c
+    let gs := (drive σ0 c.st st' (.callSyscall e.key)).2
+    let why : Option String := match step F.cx (some ρ0) { σ0 with guesses := gs } [] with
+      | .ok (.next σ', _, _) => if σ'.pc == c.st.pc + 1 then none else some s!"executor at pc {σ'.pc}"
+      | .ok (.exit _, _, _) => some "executor exits"
+      | .error m => some m
+    match why with
+    | none =>
+      let inLift := SolanaLift.Refine.liftSymKeys.contains e.key
+      let line := s!"SYS\t{F.d.tx}\t{F.d.index}\t{e.key}\trule\t{bytes}\t\t{if inLift then "lift" else "not-lift"}"
+      segment F { c with lines := c.lines.push line, outside := c.outside + (if inLift then 0 else 1) }
+    | some why =>
+      let line := s!"SYS\t{F.d.tx}\t{F.d.index}\t{e.key}\trecord\t{bytes}\t{why}"
+      let τ := resync F.cx c.τ st' (e.changes.map fun (va, b) => (va, b.size)) (F.d.cu - e.cuAfter)
+      let r0 := if r0IsData e.key then dataWord e.r0 else E.k e.r0
+      return ({ c with τ := { τ with regs := c.τ.regs.set! 0 r0, frames := c.τ.frames }, first := false,
+                       st := st', si := si', lines := c.lines.push line, breaks := c.breaks + 1 }, false)
 
 /-- Census of one recorded run. `calls`: cut after every call and return too. -/
 def census (d : Run) (calls : Bool) : Except String (Array String) := do
@@ -410,17 +391,17 @@ def census (d : Run) (calls : Bool) : Except String (Array String) := do
   let sh := d.shape image prog
   let space := d.space
   let lay ← SliceCensus.layoutOf space
-  let cx := runCtx image prog sh lay.known
+  let pre := slotVars (← sysvarReads prog image d)
+  let cx := runCtx image prog sh lay.known slotSysvars
   let st0 := entryVm image prog d
   let pcs ← trace prog d st0
-  let F : Fixed := { d, prog, cx, space, heads := loopHeads pcs, calls }
-  let mut c : CS := { σ := runSt prog sh [], env := segEnv prog space {}, st := st0, si := 0 }
-  let mut k := 0
+  let F : Fixed := { d, prog, sh, cx, space, pre, heads := loopHeads pcs, calls }
+  let mut c : CS := { τ := runSt prog sh [], env := spaceEnv prog space pre, st := st0, si := 0 }
   for _ in [0:pcs.size + 1] do
-    let (c', ended) ← if F.isSys c.st.pc then record F c else segment F c k
-    if !F.isSys c.st.pc then k := k + 1
+    let (c', ended) ← if F.isSys c.st.pc then atSys F c else segment F c
     c := c'
     if ended then break
-  return c.lines
+  let plan := s!"PLAN\t{d.tx}\t{d.index}\t{d.status}\t{c.insts}\t{c.breaks}\t{c.unlowered}\t{c.outside}"
+  return c.lines.push plan
 
 end SolanaLift.Path.SegCensus
