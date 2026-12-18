@@ -9,7 +9,8 @@
 //! of `ARX_FLOOR_TRIALS` trials after one warm-up is reported, as Flock reports the best of three.
 //!
 //! ```text
-//! ARX_FLOOR=blake3:14,sha256:13,keccak:12   primitive:log2(instances), comma separated;
+//! ARX_FLOOR=blake3:14,sha256:13,keccak:12   primitive:log2(instances), comma separated; turboshake:12 for
+//!                                           Keccak-p[1600, 12] (TurboSHAKE's permutation) on KeccakCo;
 //!                                           file=PATH.arxp:12 for any ARXP program (random inputs)
 //! ARX_FLOOR_MODE=transparent|hiding         SlabProver, or ZkSlabProver at Everyday80
 //! ARX_FLOOR_TARGET=everyday80|classical128|conventional128   transparent mode's opening target (default everyday80)
@@ -319,24 +320,29 @@ fn arx(cfg: &Config, name: &str, bytes: &[u8], log_n: usize) {
     report(cfg, name, log_n, p.advice_words() * p.width, &layout, t);
 }
 
-fn keccak(cfg: &Config, log_n: usize) {
+/// `variant`: `Keccak24` (Keccak-f[1600]) or `TurboShake12` (Keccak-p[1600, 12]).
+fn keccak(cfg: &Config, variant: Variant, log_n: usize) {
     let n = 1usize << log_n;
     let layout = Layout::new(&[("keccak", KeccakCo::vars(n))]).expect("a layout");
     let seg = layout.id("keccak").expect("the segment");
-    let co = KeccakCo { variant: Variant::Keccak24, seg, instances: n };
+    let co = KeccakCo { variant, seg, instances: n };
+    let (rounds, name) = match variant {
+        Variant::TurboShake12 => (12, "keccak-p12"),
+        _ => (24, "keccak-f"),
+    };
     let mut rng = dsig_field::rng::SplitMix64::new(0x6b6563 ^ log_n as u64);
     let inputs: Vec<State> = (0..n).map(|_| core::array::from_fn(|_| rng.next_u64())).collect();
     let t = best(cfg, &layout, &co, None, || {
         let outputs: Vec<State> = dsig_field::par::map_range(n, 16, |i| {
             let mut s = inputs[i];
-            dsig_field::keccak::keccak_f(&mut s);
+            dsig_field::keccak::keccak_p(&mut s, rounds);
             s
         });
         let mut words = vec![0u64; layout.words()];
         words[layout.word_range(seg)].copy_from_slice(&stacked_boundary_words(&inputs, &outputs));
         words
     });
-    report(cfg, "keccak-f", log_n, 24 * 1600, &layout, t);
+    report(cfg, name, log_n, rounds * 1600, &layout, t);
 }
 
 #[test]
@@ -351,7 +357,8 @@ fn arx_floor_batches() {
             "blake3" => arx(&cfg, "blake3", BLAKE3, log_n),
             "sha256" => arx(&cfg, "sha256", SHA256, log_n),
             "sha512" => arx(&cfg, "sha512", SHA512, log_n),
-            "keccak" => keccak(&cfg, log_n),
+            "keccak" => keccak(&cfg, Variant::Keccak24, log_n),
+            "turboshake" => keccak(&cfg, Variant::TurboShake12, log_n),
             // Any `ARXP` file, e.g. a region `rv-arx` lifted from a RISC-V program.
             other if other.starts_with("file=") => {
                 let path = &other["file=".len()..];
