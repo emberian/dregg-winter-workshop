@@ -10,9 +10,9 @@ use super::*;
 use crate::transcript_tape::SqueezeDstSpan;
 use dsig_binfield::{BinExt as E, GF2_64, pcs::forest};
 
-#[cfg(test)]
 #[path = "leaf_rows.rs"]
 pub(super) mod leaf_rows;
+pub use leaf_rows::Recorded;
 
 const WIDTH: usize = 224;
 const B: usize = WIDTH - 2;
@@ -60,6 +60,9 @@ impl Size {
 pub(super) struct Form {
     pub tree: bool,
     pub lift: usize,
+    /// The registration blends deferred maps ([`Deferred`]) under a third
+    /// selector coordinate ([`Form::sel2`]).
+    pub deferred: bool,
 }
 
 impl Form {
@@ -72,6 +75,17 @@ impl Form {
     /// child of kind 2 or 3.
     const fn hi(self) -> Option<usize> {
         if self.tree { Some(WIDTH - 3) } else { None }
+    }
+    /// The third selector coordinate of a registration with deferred maps,
+    /// the highest bit of a map's index (`CycleKeyList.select` over
+    /// `[sel2, hi, lo]`): one only at a verified leaf's carry, which claims
+    /// a deferred map. It is the coordinate below the ladders, in
+    /// `[nq, taps)`, where `Line.Bind` makes every fresh point zero
+    /// (`CycleStep.zero_of_bind`, `Geo.Below`), so a child still selects its
+    /// key by the tree's selectors (`CycleKeyList.selects_append`) and no
+    /// gate changes.
+    const fn sel2(self) -> Option<usize> {
+        if self.deferred { Some(self.taps() - 1) } else { None }
     }
     // The three power ladders end at the selectors.
     const fn taps(self) -> usize {
@@ -100,9 +114,11 @@ impl Form {
     // 27-variable table and by 80 over a 28-variable one, whose weight has
     // one more table coordinate. A tree blends four keys, each term with
     // the two selectors as factors, one degree more: 81, the degree
-    // `PanZk.Zkvm.CycleSound.budget` charges.
+    // `PanZk.Zkvm.CycleSound.budget` charges. The third selector of
+    // deferred maps is one more factor: 82, `Play ι 80` with quotients of
+    // 81 coefficients (`SlotLeaf.slot_failures`).
     const fn degree(self) -> usize {
-        if self.tree { 81 } else { 80 }
+        (if self.tree { 81 } else { 80 }) + self.deferred as usize
     }
     /// The gate of the Step key. A leaf runs no gate and keeps its head
     /// where this gate has it. Every gate of a tree has the same head
@@ -134,6 +150,12 @@ pub(super) struct Programs<'a> {
     pub shared: Option<&'a Program>,
     /// [`Form::lift`] of the registration.
     pub lift: usize,
+    /// [`Form::deferred`] of the registration.
+    pub deferred: bool,
+    /// The variables of the `leafrows` segment of a registration whose
+    /// leaf is verified ([`Start::Verified`]): every key carries it, and
+    /// the leaf's recorded rows fill it.
+    pub leaf_rows: Option<usize>,
 }
 
 impl Programs<'_> {
@@ -141,6 +163,7 @@ impl Programs<'_> {
         Form {
             tree: self.join.is_some(),
             lift: self.lift,
+            deferred: self.deferred,
         }
     }
     /// Children of the fourth key of a tree, which is the number of child
@@ -221,6 +244,21 @@ struct Maps {
     codes: [Option<crate::key_weight::Code>; 4],
     /// Scratch registers of the compiled `KeyWeight`, one set taken per evaluation in flight.
     regs: std::sync::Mutex<Vec<Vec<E>>>,
+    /// The deferred maps, at blend indices `4 + index`.
+    deferred: Vec<Deferred>,
+}
+
+/// A map of the blend under which no receipt is accepted: the weight of a
+/// flat key on which a verified leaf carries a claim, at blend index
+/// `4 + index` (`CycleKeyList` with selectors `[sel2, hi, lo]`; the slot
+/// registration's `hmap : (k.maps flat).weight = P.wiring K`, with
+/// correction zero). `eval` is that flat receiver's own compiled kernel,
+/// read at the carried point's coordinates; the final receiver evaluates it
+/// once per receipt, and a fold along a line at each of its nodes.
+pub struct Deferred {
+    /// `0 .. 4` in a tree registration, `0 .. 2` in a chain (no `hi`).
+    pub index: usize,
+    pub eval: Box<dyn Fn(&[E]) -> Result<E, String> + Send + Sync>,
 }
 fn digest_words(id: &[u8; 50]) -> [u64; 7] {
     let mut out = [0; 7];
@@ -308,23 +346,48 @@ impl Maps {
         let a = value(ck::LEAF)?;
         let lo = x[self.form.lo()];
         let low = a ^ lo * (a ^ value(ck::STEP)?);
-        let (Some(hi), Some(_), Some(_)) = (self.form.hi(), &self.join, &self.shared) else {
-            return Ok(low);
+        let keys = match (self.form.hi(), &self.join, &self.shared) {
+            (Some(hi), Some(_), Some(_)) => {
+                let j = value(ck::JOIN)?;
+                let high = j ^ lo * (j ^ value(ck::SHARED)?);
+                low ^ x[hi] * (low ^ high)
+            }
+            _ => low,
         };
-        let j = value(ck::JOIN)?;
-        let high = j ^ lo * (j ^ value(ck::SHARED)?);
-        Ok(low ^ x[hi] * (low ^ high))
+        let Some(sel2) = self.form.sel2() else {
+            return Ok(keys);
+        };
+        // The deferred maps blended by the same `hi` and `lo`, absent ones
+        // the zero map; then the keys' blend and theirs by `sel2`.
+        let map = |index: usize| -> Result<E, String> {
+            match self.deferred.iter().find(|d| d.index == index) {
+                Some(d) => (d.eval)(x),
+                None => Ok(E::ZERO),
+            }
+        };
+        let (m0, m1) = (map(0)?, map(1)?);
+        let dlow = m0 ^ lo * (m0 ^ m1);
+        let flat = match self.form.hi() {
+            Some(hi) => {
+                let (m2, m3) = (map(2)?, map(3)?);
+                dlow ^ x[hi] * (dlow ^ (m2 ^ lo * (m2 ^ m3)))
+            }
+            None => dlow,
+        };
+        Ok(keys ^ x[sel2] * (keys ^ flat))
     }
 }
 
-/// The head and neutral carry of a leaf statement: kind zero, the Step
-/// digest `step`, in a tree the Join and Shared digests `tree`, size zero.
+/// The head and carry of a leaf statement: kind zero, the Step digest
+/// `step`, in a tree the Join and Shared digests `tree`, size zero, and the
+/// neutral carry, or a verified leaf's carry (`leaf_rows::carry`).
 pub(super) fn base_bind(
     form: Form,
     a: &mut successor::Assembly,
     public: &mut Vec<u64>,
     step: &[u8; 50],
     tree: Option<[&[u8; 50]; 2]>,
+    verified: Option<&Recorded>,
 ) -> Result<(), String> {
     if form.tree != tree.is_some() {
         return Err("a tree leaf carries the Join and Shared digests".into());
@@ -348,13 +411,15 @@ pub(super) fn base_bind(
     };
     // A leaf's kind, size and carry are zero, and it publishes them with
     // the key digests: `Dsig.Sheetpan.Leaf.template`, whose statement
-    // `Dsig.Sheetpan.LeafSound.leaf_holds` proves.
+    // `Dsig.Sheetpan.LeafSound.leaf_holds` proves. A verified leaf
+    // registers it at line width 0 and its carry piece publishes the carry
+    // (`CycleVerified.base_verified`, `carry_claim`).
     let ps = [
         layout.segment(counter).vars - 6,
         gate.kind_word(),
         gate.new_word(),
         gate::VARS - 6,
-        WIDTH,
+        if verified.is_some() { 0 } else { WIDTH },
         spec.dynamic_positions.len(),
         digests[0],
         digests[1],
@@ -373,7 +438,14 @@ pub(super) fn base_bind(
     for id in tree.into_iter().flatten() {
         public.extend(digest_words(id));
     }
-    public.resize(public.len() + count_words + 5 * WIDTH, 0);
+    public.resize(public.len() + count_words, 0);
+    match verified {
+        Some(rec) => {
+            let carry = leaf_rows::carry(form, layout, rec, public.len(), &mut a.words, spec)?;
+            encode(public, &carry);
+        }
+        None => public.resize(public.len() + 5 * WIDTH, 0),
+    }
     spec.validate(layout).map_err(reason)
 }
 /// One verified child's line fold: its carried claim `old` with the
@@ -671,7 +743,8 @@ pub(super) fn prepare<'a>(
         pin,
         line,
     } = seat;
-    if pins.len() < form.extra() || q.len() > taps_at {
+    // A third selector sits below the ladders, past the queried coordinates.
+    if pins.len() < form.extra() || q.len() > taps_at || form.sel2().is_some_and(|z| q.len() > z) {
         return Err(format!("cycle geometry {} {}", pins.len(), q.len()));
     }
     let base = pins.len() - form.extra();
@@ -874,6 +947,7 @@ fn leaf(
     programs: Programs<'_>,
     start: &Start,
     stated: Option<&[u64]>,
+    values: Option<&[(usize, E)]>,
     step: &[u8; 50],
     tree: Option<[&[u8; 50]; 2]>,
     vars: usize,
@@ -913,11 +987,15 @@ fn leaf(
         &mut spec,
         &mut public,
     )?;
-    // Prototype, unproved: the rows of a test's leaf (`leaf_rows`).
-    #[cfg(test)]
-    leaf_rows::install(&layout, &mut words, &mut spec)?;
+    let verified = match start {
+        Start::Verified(rec) => Some(rec),
+        _ => None,
+    };
+    if let Some(rec) = verified {
+        leaf_rows::install(&layout, rec, values.unwrap_or(&[]), &mut words, &mut spec)?;
+    }
     let mut a = successor::childless(layout, words, spec)?;
-    base_bind(programs.form(), &mut a, &mut public, step, tree)?;
+    base_bind(programs.form(), &mut a, &mut public, step, tree, verified)?;
     Ok((a, public))
 }
 
@@ -941,10 +1019,12 @@ impl Cycle {
             join: None,
             shared: None,
             lift: LIFT,
+            deferred: false,
+            leaf_rows: leaf_rows::vars(&start),
         };
-        let (a, _) = leaf(programs, &start, None, &[0; 50], None, size.vars())
+        let (a, _) = leaf(programs, &start, None, None, &[0; 50], None, size.vars())
             .map_err(StepError::Verifier)?;
-        Self::settle(a.key, program, None, None, start).map_err(StepError::Verifier)
+        Self::settle(a.key, program, None, None, start, vec![]).map_err(StepError::Verifier)
     }
 
     /// Register a tree: leaves at the starts `start` admits, Steps that apply `step` to
@@ -989,6 +1069,27 @@ impl Cycle {
         start: Start,
         children: usize,
     ) -> Result<Self, StepError> {
+        Self::register_tree_deferred(step, join, start, children, vec![])
+    }
+
+    /// [`Self::register_tree_with`] whose blend also holds the maps
+    /// `deferred` at indices 4 to 7, under a third selector coordinate
+    /// ([`Deferred`]): every fold is then of line degree 82. A verified leaf
+    /// ([`Start::Verified`]) carries a claim on one of them, which the final
+    /// receiver decides by evaluating it.
+    pub fn register_tree_deferred(
+        step: Program,
+        join: Program,
+        start: Start,
+        children: usize,
+        deferred: Vec<Deferred>,
+    ) -> Result<Self, StepError> {
+        let mut indices: Vec<usize> = deferred.iter().map(|d| d.index).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        if indices.len() != deferred.len() || indices.iter().any(|&i| i >= 4) {
+            return Err(StepError::BadStatement("deferred maps take distinct indices below 4"));
+        }
         if join.state_words() != 2 * step.state_words()
             || join.ports().state_out.len() != step.state_words()
             || join.copies() != 1
@@ -1010,17 +1111,20 @@ impl Cycle {
             join: Some(&join),
             shared: Some(&comb),
             lift: LIFT,
+            deferred: !deferred.is_empty(),
+            leaf_rows: leaf_rows::vars(&start),
         };
         let (a, _) = leaf(
             programs,
             &start,
+            None,
             None,
             &[0; 50],
             Some([&[0; 50]; 2]),
             Size::Wide.vars(),
         )
         .map_err(StepError::Verifier)?;
-        Self::settle(a.key, step, Some(join), Some(comb), start).map_err(StepError::Verifier)
+        Self::settle(a.key, step, Some(join), Some(comb), start, deferred).map_err(StepError::Verifier)
     }
 
     // Find the common message schedule of the leaf key and the keys that
@@ -1032,8 +1136,11 @@ impl Cycle {
         join: Option<Program>,
         shared: Option<Program>,
         start: Start,
+        deferred: Vec<Deferred>,
     ) -> Result<Self, String> {
         let raw = base.spec.clone();
+        let has_deferred = !deferred.is_empty();
+        let rows_vars = leaf_rows::vars(&start);
         let blank = vec![0; base.spec.dynamic_positions.len()];
         let mut shape = None;
         // The fresh point's transcript powers: the fewest, until a key's
@@ -1053,6 +1160,8 @@ impl Cycle {
                 join: join.as_ref(),
                 shared: shared.as_ref(),
                 lift,
+                deferred: has_deferred,
+                leaf_rows: rows_vars,
             };
             let inputs = children
                 .iter()
@@ -1094,7 +1203,7 @@ impl Cycle {
         let tree = join.is_some();
         let fan = shared.as_ref().map_or(0, Program::children);
         for _ in 0..12 {
-            let form = Form { tree, lift };
+            let form = Form { tree, lift, deferred: has_deferred };
             let step_gate = form.step();
             let node = |gate, children: &[(&Key, u64, Count)], ids| node(lift, gate, children, ids);
             let base_id = base.spec.spec_digest();
@@ -1197,6 +1306,7 @@ impl Cycle {
                 let maps = Maps {
                     codes,
                     regs: std::sync::Mutex::new(vec![]),
+                    deferred,
                     form,
                     base,
                     step,
@@ -1683,6 +1793,8 @@ impl Cycle {
             join: self.join.as_ref(),
             shared: self.shared.as_ref(),
             lift: self.maps.form.lift,
+            deferred: self.maps.form.deferred,
+            leaf_rows: leaf_rows::vars(&self.start),
         }
     }
 
@@ -1711,11 +1823,31 @@ impl Cycle {
 
     /// [`Self::leaf_at`] without its opening.
     pub fn leaf_at_held(&self, start: &[u64], seed: [u8; 32]) -> Result<Held, StepError> {
+        self.leaf_node(start, None, seed)
+    }
+
+    /// The verified leaf ([`Start::Verified`]) that states `start`, its
+    /// recorded rows run on `values`: the flat proof's received values and
+    /// challenges, each at its slot of the `leafrows` segment. Its carry
+    /// claims the registration's deferred map at the recorded point.
+    pub fn leaf_verified_held(
+        &self,
+        start: &[u64],
+        values: &[(usize, E)],
+        seed: [u8; 32],
+    ) -> Result<Held, StepError> {
+        if !matches!(self.start, Start::Verified(_)) {
+            return Err(StepError::BadStatement("the registration's leaf is not verified"));
+        }
+        self.leaf_node(start, Some(values), seed)
+    }
+
+    fn leaf_node(&self, start: &[u64], values: Option<&[(usize, E)]>, seed: [u8; 32]) -> Result<Held, StepError> {
         let m = &self.maps;
         let vars = m.step.layout.bit_vars();
         let tree = m.form.tree.then_some([&m.join_id, &m.shared_id]);
         let (assembly, public) =
-            leaf(self.programs(), &self.start, Some(start), &m.step_id, tree, vars)
+            leaf(self.programs(), &self.start, Some(start), values, &m.step_id, tree, vars)
                 .map_err(StepError::Prover)?;
         let node = Node {
             kind: ck::LEAF,

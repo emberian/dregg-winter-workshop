@@ -103,6 +103,10 @@ pub enum Start {
     Stated,
     /// Any state whose leaf digest is this registered checkpoint.
     Checkpoint(Digest),
+    /// Any state, stated as by `Stated`, by a verified leaf: its table
+    /// also holds the rows of a flat proof's recorded receivers and
+    /// carries the claim they leave (`CycleVerified.base_verified`).
+    Verified(super::standard::Recorded),
 }
 
 #[derive(Clone, Debug)]
@@ -762,7 +766,7 @@ pub(super) fn base(
     let (fixed, checkpoint) = match start {
         Start::Constant(values) if values.len() == s => (values.clone(), vec![]),
         Start::Constant(_) => return Err("initial state length".into()),
-        Start::Stated => (vec![], vec![]),
+        Start::Stated | Start::Verified(_) => (vec![], vec![]),
         Start::Checkpoint(c) => (vec![], c.to_vec()),
     };
     let values = match (start, stated) {
