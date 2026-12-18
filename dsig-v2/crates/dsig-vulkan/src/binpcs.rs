@@ -1022,6 +1022,35 @@ impl GpuBinProverState {
         Ok(out)
     }
 
+    /// The blocks `h <= mask_hi` of the words in VRAM ([`StageCoeffs::gather_blocks`]), gathered
+    /// on the device (GATHER, mode 5) and downloaded as one buffer.
+    fn gpu_gather_blocks(&self, mask_hi: usize, k: usize) -> Result<Vec<GF2_64>, Error> {
+        let mut idx = Vec::with_capacity(1 << mask_hi.count_ones());
+        let mut sub = 0usize;
+        loop {
+            idx.push(to_u32(sub, "block")?);
+            if sub == mask_hi {
+                break;
+            }
+            sub = sub.wrapping_sub(mask_hi) & mask_hi;
+        }
+        let len = 2usize << k;
+        let out_bytes = (idx.len() * len * 4) as u64;
+        let idx_buf = self.dev.buffer((idx.len() * 4) as u64)?;
+        let out = self.dev.buffer(out_bytes)?;
+        let dummy = self.dev.buffer(16)?;
+        let steps = [
+            Step::Upload(&idx_buf, u32s_as_bytes(&idx)),
+            Step::TimerStart,
+            gather_dispatch(&self.coeffs_buf, &dummy, &idx_buf, &out, idx.len(), len, true, &self.dev)?,
+            Step::TimerStop,
+            Step::Download(&out, 0, out_bytes),
+        ];
+        let words = self.dev.run_with(&steps, |slices| copy_bytes_to_words(slices[0]).into_iter().map(GF2_64).collect())?;
+        self.record_kernel_ms();
+        Ok(words)
+    }
+
     /// The code of the stage that starts at fold step `step` and its 48-byte addressed
     /// `GpuBinMerkleTree` in one submission, downloading only the upper cap (`<= 96 KiB`).
     ///
@@ -1585,6 +1614,8 @@ struct GpuColumns<'a> {
     pending: Option<BinExt>,
     /// phi's 4-bit table, uploaded at the first contraction.
     phi_lut: std::cell::RefCell<Option<Buffer>>,
+    /// The blocks a word claim reads `tau` at, as uploaded for the GATHER kernel.
+    at_idx: Option<(Vec<usize>, Buffer)>,
 }
 
 const MODE_FS_BANKS: u32 = 0;
@@ -1592,6 +1623,7 @@ const MODE_FS_BLOCK_DOT: u32 = 1;
 const MODE_FS_TAU: u32 = 2;
 const MODE_FS_DELTA: u32 = 3;
 const MODE_FS_CONTRACT: u32 = 4;
+const MODE_FS_GATHER: u32 = 5;
 
 /// A block-weight table ([`StreamingEq`]) packed for the BANKS and BUILD_W kernels: its low table,
 /// its block scales, `lo_len` and `lo_vars`.
@@ -1599,6 +1631,18 @@ fn pack_block_weights(hi: &StreamingEq) -> (Vec<u32>, Vec<u32>, usize, usize) {
     let n_blocks = hi.total_len() / hi.lo_len();
     let scales: Vec<BinExt> = (0..n_blocks).map(|b| hi.block_scale(b)).collect();
     (pack_exts_u32(hi.lo_table()), pack_exts_u32(&scales), hi.lo_len(), hi.lo_vars())
+}
+
+/// `binpcs_first_stage` mode 5: `out[i]` the `len` u32 of entry `idx[i]` of `tab` (BinExt
+/// entries, `len = 10`) or of `words` read as u32 pairs (`from_words`, blocks of `len / 2` words).
+#[allow(clippy::too_many_arguments)]
+fn gather_dispatch<'b>(words: &'b Buffer, tab: &'b Buffer, idx: &'b Buffer, out: &'b Buffer, n: usize, len: usize, from_words: bool, dev: &Device) -> Result<Step<'b>, Error> {
+    Ok(Step::Dispatch8(
+        Kernel::BinPcsFirstStage,
+        vec![words, tab, idx, out],
+        [MODE_FS_GATHER, to_u32(n, "entries")?, to_u32(len, "entry length")?, u32::from(from_words), 0, 0, 0, 0],
+        groups_capped(dev, (n * len).div_ceil(256))?,
+    ))
 }
 
 /// `binpcs_first_stage` mode 4: `out[a |e| + b] = contract(lanes[a], e[b])` for `n_a` lanes of 64
@@ -1642,7 +1686,7 @@ impl<'a> GpuColumns<'a> {
         let bytes = (h_len * BIN_EXT_BYTES) as u64;
         let (l, tau, delta) = (st.dev.buffer(bytes)?, st.dev.buffer(bytes)?, st.dev.buffer(bytes)?);
         st.dev.run_with(&[Step::Zero(&delta, bytes)], |_| ())?;
-        Ok(Self { st, k, h_len, factors: [BinExt::ONE], l, tau, delta, pending: None, phi_lut: std::cell::RefCell::new(None) })
+        Ok(Self { st, k, h_len, factors: [BinExt::ONE], l, tau, delta, pending: None, phi_lut: std::cell::RefCell::new(None), at_idx: None })
     }
 
     fn fail(e: Error) -> ! {
@@ -1677,6 +1721,15 @@ impl<'a> GpuColumns<'a> {
             return Err(Error::Shape(format!("{} claims' scalars for {} block weights", es.len(), his.len())));
         }
         let beta = self.pending.take().map(|b| pack_exts_u32(&[b]));
+        // The blocks a word claim reads: their indices uploaded once, `tau` there gathered into one
+        // buffer on the device and downloaded whole.
+        let new_idx: Option<Vec<u32>> = (!at.is_empty() && self.at_idx.as_ref().is_none_or(|(v, _)| v != at))
+            .then(|| at.iter().map(|&b| to_u32(b, "block")).collect::<Result<_, _>>())
+            .transpose()?;
+        if let Some(idx) = &new_idx {
+            let buf = self.st.dev.buffer((idx.len() * 4) as u64)?;
+            self.at_idx = Some((at.to_vec(), buf));
+        }
         let lut = self.phi_lut(pows)?;
         let dev = &self.st.dev;
         let h = to_u32(self.h_len, "blocks")?;
@@ -1713,6 +1766,11 @@ impl<'a> GpuColumns<'a> {
         if let Some(beta) = &beta {
             steps.push(Step::Upload(&beta_buf, u32s_as_bytes(beta)));
         }
+        let at_out = if at.is_empty() { None } else { Some(dev.buffer((at.len() * BIN_EXT_BYTES) as u64)?) };
+        let at_idx = self.at_idx.as_ref().map(|(_, b)| b);
+        if let (Some(idx), Some(buf)) = (&new_idx, at_idx) {
+            steps.push(Step::Upload(buf, u32s_as_bytes(idx)));
+        }
         for ((eq, bs, _, _, e), (eq_buf, bs_buf, lanes, e_buf, _)) in packed.iter().zip(&tables) {
             steps.push(Step::Upload(eq_buf, u32s_as_bytes(eq)));
             steps.push(Step::Upload(bs_buf, u32s_as_bytes(bs)));
@@ -1748,19 +1806,21 @@ impl<'a> GpuColumns<'a> {
         for ((_, _, lanes, e_buf, out), e) in tables.iter().zip(es) {
             steps.push(contract_dispatch(&lut, lanes, e_buf, out, 5, e.len())?);
         }
+        if let (Some(out), Some(idx)) = (&at_out, at_idx) {
+            steps.push(gather_dispatch(&dummy, &self.tau, idx, out, at.len(), 10, false, dev)?);
+        }
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&self.l, ((self.h_len - 1) * BIN_EXT_BYTES) as u64, BIN_EXT_BYTES as u64));
         for (_, _, _, _, out) in &tables {
             steps.push(Step::Download(out, 0, out.size()));
         }
-        let offsets: Vec<u64> = at.iter().map(|&b| (b * BIN_EXT_BYTES) as u64).collect();
-        if !offsets.is_empty() {
-            steps.push(Step::DownloadGather(&self.tau, &offsets, BIN_EXT_BYTES as u64));
+        if let Some(out) = &at_out {
+            steps.push(Step::Download(out, 0, out.size()));
         }
         let col = dev.run_with(&steps, |slices| {
             let last = unpack_exts_bytes(slices[0])[0];
             let limbs = (0..tables.len()).map(|c| unpack_exts_bytes(slices[1 + c])).collect();
-            let at = if offsets.is_empty() { Vec::new() } else { unpack_exts_bytes(slices[1 + tables.len()]) };
+            let at = if at_out.is_none() { Vec::new() } else { unpack_exts_bytes(slices[1 + tables.len()]) };
             Column { last, limbs, at }
         })?;
         self.st.record_kernel_ms();
@@ -1945,20 +2005,7 @@ impl StageCoeffs for GpuBinProverState {
     }
 
     fn gather_blocks(&self, mask_hi: usize, k: usize) -> Vec<GF2_64> {
-        let block_bytes = (8usize << k) as u64;
-        let mut offsets = Vec::with_capacity(1 << mask_hi.count_ones());
-        let mut sub = 0usize;
-        loop {
-            offsets.push(sub as u64 * block_bytes);
-            if sub == mask_hi {
-                break;
-            }
-            sub = sub.wrapping_sub(mask_hi) & mask_hi;
-        }
-        self.dev
-            .run_with(&[Step::DownloadGather(&self.coeffs_buf, &offsets, block_bytes)], |slices| {
-                copy_bytes_to_words(slices[0]).into_iter().map(GF2_64).collect()
-            })
+        self.gpu_gather_blocks(mask_hi, k)
             .unwrap_or_else(|e| panic!("Vulkan first-stage block gather failed inside explicit GPU accelerator (no silent CPU fallback): {e}"))
     }
 }
