@@ -44,7 +44,7 @@ pub use cosnark_zoda::{
     CoZodaStatement, LinearWordConstraint, prove_co_prefix_binpcs, prove_co_zoda,
     split_additive_binary_shares, verify_co_prefix_binpcs, verify_co_zoda,
 };
-pub use ext::{BIN_EXT_BYTES, BinExt};
+pub use ext::{BIN_EXT_BYTES, BIN_EXT192_BYTES, BinExt, BinExt192, ChallengeField};
 pub use gf64::GF2_64;
 pub use merkle::{BIN_DIGEST_BYTES, BinDigest, BinMerkleTree};
 pub use pcs::prefix as pcs_prefix;

@@ -20,6 +20,101 @@ pub const BIN_EXT_BYTES: usize = 40;
 /// Exact `log2 |E|` in bits (`320.0`).
 pub const BIN_FIELD_BITS: f64 = 320.0;
 
+/// A challenge field of the binary proof system: `E = GF(2^64)[Y] / (f(Y))` for `f` in `GF(2)[Y]`
+/// irreducible of degree [`ChallengeField::WORDS`] prime to 64, over the `GF(2^64)` of [`GF2_64`].
+/// [`BinExt`] (`Y^5 + Y^2 + 1`, 320 bits) and [`BinExt192`] (`Z^3 + Z + 1`, 192 bits) implement it.
+///
+/// An element is its `WORDS` coefficients over `GF(2^64)`, lowest first, stored and encoded as
+/// little-endian words; bit `k = 64 d + b` of the `F_2`-basis `X^b Y^d` is bit `b` of word `d`.
+/// The slice kernels add products unreduced and reduce once, on the best backend of the CPU; the
+/// ones [`dsig_field::Field`] already names (`fold_pairs`, `pair_products`, `pair_products_c02`,
+/// `scale_into`, `mul_add_into`) are its.
+pub trait ChallengeField:
+    dsig_field::Field + dsig_field::FromXof + core::hash::Hash + BitXor<Output = Self> + BitXorAssign
+{
+    /// The degree of `f`: words an element.
+    const WORDS: usize;
+    /// `log2 |E| = 64 WORDS`.
+    const BITS: usize;
+    /// Encoded bytes an element, `8 WORDS`.
+    const BYTES: usize;
+    /// The generator `Y` of `E` over `GF(2^64)`.
+    const Y: Self;
+    /// An array of [`Self::BITS`] entries (an array cannot be sized by an associated constant).
+    type Bits<T: Copy>: AsRef<[T]> + AsMut<[T]> + Copy;
+    /// The encoding, [`Self::BYTES`] bytes.
+    type Bytes: AsRef<[u8]> + AsMut<[u8]> + Copy;
+
+    /// `[fill; BITS]`.
+    fn bits_array<T: Copy>(fill: T) -> Self::Bits<T>;
+    /// The words of `self`, little-endian, as bytes.
+    fn to_bytes(self) -> Self::Bytes;
+    /// The element of [`Self::BYTES`] bytes (panics on another length).
+    fn from_bytes(bytes: &[u8]) -> Self;
+    /// The coefficients over `GF(2^64)`, lowest first.
+    fn words(&self) -> &[GF2_64];
+    fn words_mut(&mut self) -> &mut [GF2_64];
+    /// The element of [`Self::WORDS`] coefficients (panics on another length).
+    fn from_words(words: &[GF2_64]) -> Self;
+    /// `GF(2^64)` inside `E`.
+    fn from_gf64(c: GF2_64) -> Self;
+    /// `self * s`, `s` in `GF(2^64)`: one carryless product a word.
+    fn mul_gf64(self, s: GF2_64) -> Self;
+    /// The `k`-th `F_2`-basis element (`k = 64 d + b`, below [`Self::BITS`]).
+    fn basis(k: usize) -> Self;
+    /// Bit `k` of `self` in that basis.
+    fn bit(self, k: usize) -> u64;
+    /// `self * X`, `X` the generator of `GF(2^64)`, no carryless product.
+    fn mul_x(self) -> Self;
+    /// `self * Y`, no carryless product.
+    fn mul_y(self) -> Self;
+    /// `self^(2^(64 k))`, the Frobenius automorphism over `GF(2^64)`.
+    fn frobenius(self, k: usize) -> Self;
+    /// The norm to `GF(2^64)`.
+    fn norm(self) -> GF2_64;
+
+    /// `sum_i a_i b_i`.
+    fn dot(a: &[Self], b: &[Self]) -> Self;
+    /// `sum_i a_i b_i` with `GF(2^64)` scalars `b_i`.
+    fn dot_gf64(a: &[Self], b: &[GF2_64]) -> Self;
+    /// `[sum a_(2j) b_(2j), sum (a_(2j) + a_(2j+1)) (b_(2j) + b_(2j+1))]` for `GF(2^64)` `b`.
+    fn pair_products_c02_gf64(a: &[Self], b: &[GF2_64]) -> [Self; 2];
+    /// `[sum a0[i] b0[i], sum (a0[i] + a1[i]) (b0[i] + b1[i])]`.
+    fn pair_dot_diff(a0: &[Self], a1: &[Self], b0: &[Self], b1: &[Self]) -> [Self; 2];
+    /// [`Self::pair_dot_diff`] for `GF(2^64)` `b0, b1`.
+    fn pair_dot_diff_gf64(a0: &[Self], a1: &[Self], b0: &[GF2_64], b1: &[GF2_64]) -> [Self; 2];
+    /// `[sum w[j] a[2j] b[2j], sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])]`.
+    fn weighted_pair_products(w: &[Self], a: &[Self], b: &[Self]) -> [Self; 2];
+    /// `[sum w[j] a[2j] b[2j], sum w[j] a[2j+1] b[2j+1], sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])]`.
+    fn weighted_pair_products_01inf(w: &[Self], a: &[Self], b: &[Self]) -> [Self; 3];
+    /// `[sum w[j] (a[2j] b[2j] + c[2j]), sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])]`.
+    fn weighted_zerocheck_t0_tinf(w: &[Self], a: &[Self], b: &[Self], c: &[Self]) -> [Self; 2];
+    /// `sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])`.
+    fn weighted_diff_products(w: &[Self], a: &[Self], b: &[Self]) -> Self;
+    /// `dst[i] += s src[i]`, `src` in `GF(2^64)`.
+    fn mul_gf64_add_slice(s: Self, src: &[GF2_64], dst: &mut [Self]);
+    /// `dst[j] = src[2j] + r (src[2j] + src[2j + 1])` for `GF(2^64)` `src`.
+    fn fold_gf64_slice(src: &[GF2_64], r: Self, dst: &mut [Self]);
+    /// `dst[i] = src0[i] + r (src0[i] + src1[i])`.
+    fn fold_pair_slice(src0: &[Self], src1: &[Self], r: Self, dst: &mut [Self]);
+    /// [`Self::fold_pair_slice`] of `GF(2^64)` rows.
+    fn fold_pair_gf64_slice(src0: &[GF2_64], src1: &[GF2_64], r: Self, dst: &mut [Self]);
+    /// `[sum a[i] b0[i], sum a[i] b1[i]]`.
+    fn dot2_shared_lhs(a: &[Self], b0: &[Self], b1: &[Self]) -> [Self; 2];
+    /// `[sum a[i] b0[i], sum a[i] b1[i], sum a[i] b2[i]]`.
+    fn dot3_shared_lhs(a: &[Self], b0: &[Self], b1: &[Self], b2: &[Self]) -> [Self; 3];
+    /// `dst[k] = src[2k] + (tw(j_start + k) + r) (src[2k] + src[2k+1])`, `tw` from the byte tables.
+    fn coset_fold_ext_slice(src: &[Self], r: Self, lut: &[[GF2_64; 256]; 4], j_start: usize, dst: &mut [Self]);
+    /// `dst[i] = s_a a[i] + s_b b[i]`, `a` in `GF(2^64)`.
+    fn lerp_gf64_ext_slice(s_a: Self, a: &[GF2_64], s_b: Self, b: &[Self], dst: &mut [Self]);
+    /// `dst[i] = a[i] b[i]`.
+    fn mul_slice(a: &[Self], b: &[Self], dst: &mut [Self]);
+    /// The folds of a [`FiberFold`] of a `GF(2^64)` codeword's fibers `first ..`.
+    fn fold_fibers_gf64(plan: &FiberFold<Self>, first: usize, code: &[GF2_64], dst: &mut [Self]);
+    /// [`Self::fold_fibers_gf64`] of a codeword over the field.
+    fn fold_fibers(plan: &FiberFold<Self>, first: usize, code: &[Self], dst: &mut [Self]);
+}
+
 /// An element `c0 + c1 Y + c2 Y^2 + c3 Y^3 + c4 Y^4` of `GF(2^320)`.
 #[repr(transparent)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -73,42 +168,64 @@ fn karatsuba5(a: &[GF2_64; 5], b: &[GF2_64; 5], clmul: impl Fn(u64, u64) -> u128
 /// after folding `Y^5 = Y^2 + 1`, or an XOR-sum of such products: products are added unreduced and
 /// [`Backend::reduce`] reduces each coefficient once. The methods are `#[inline(always)]` and run
 /// only inside the backend's `#[target_feature]` entry points (`kernels!`), which supply the ISA.
+/// The backend's field is `E` ([`BinExt`] or [`BinExt192`]); the kernels below are written once
+/// over it.
 trait Backend {
+    type E: ChallengeField + Limbs;
     type Acc: Copy;
     unsafe fn zero() -> Self::Acc;
     unsafe fn add(x: Self::Acc, y: Self::Acc) -> Self::Acc;
-    /// `a * b` (15 carryless products).
-    unsafe fn mul(a: &BinExt, b: &BinExt) -> Self::Acc;
-    /// `a * s` for `s` in `GF(2^64)` (5 carryless products).
-    unsafe fn mul_gf64(a: &BinExt, s: u64) -> Self::Acc;
-    /// `a^2` (5 carryless squares; the cross terms vanish in characteristic two).
-    unsafe fn square(a: &BinExt) -> Self::Acc;
+    /// `a * b` (15 carryless products at 320 bits, 6 at 192).
+    unsafe fn mul(a: &Self::E, b: &Self::E) -> Self::Acc;
+    /// `a * s` for `s` in `GF(2^64)` (one carryless product a limb).
+    unsafe fn mul_gf64(a: &Self::E, s: u64) -> Self::Acc;
+    /// `a^2` (one carryless square a limb; the cross terms vanish in characteristic two).
+    unsafe fn square(a: &Self::E) -> Self::Acc;
     /// Each coefficient modulo `X^64 + X^4 + X^3 + X + 1`.
-    unsafe fn reduce(x: Self::Acc) -> BinExt;
+    unsafe fn reduce(x: Self::Acc) -> Self::E;
+}
+
+/// The limb operations the kernels use besides the backend's products.
+trait Limbs: Copy {
+    /// `self + o`, limb by limb.
+    fn xor(&self, o: &Self) -> Self;
+    /// `self + w`, `w` in `GF(2^64)`: limb 0 only.
+    fn xor_word0(&mut self, w: u64);
+}
+
+impl Limbs for BinExt {
+    #[inline(always)]
+    fn xor(&self, o: &Self) -> Self {
+        BinExt(core::array::from_fn(|k| GF2_64(self.0[k].0 ^ o.0[k].0)))
+    }
+    #[inline(always)]
+    fn xor_word0(&mut self, w: u64) {
+        self.0[0].0 ^= w;
+    }
 }
 
 #[inline(always)]
-fn xor_limbs(a: &BinExt, b: &BinExt) -> BinExt {
-    BinExt(core::array::from_fn(|k| GF2_64(a.0[k].0 ^ b.0[k].0)))
+fn xor_limbs<E: Limbs>(a: &E, b: &E) -> E {
+    a.xor(b)
 }
 
 #[inline(always)]
-unsafe fn mul_with<K: Backend>(a: &BinExt, b: &BinExt) -> BinExt {
+unsafe fn mul_with<K: Backend>(a: &K::E, b: &K::E) -> K::E {
     unsafe { K::reduce(K::mul(a, b)) }
 }
 
 #[inline(always)]
-unsafe fn mul_gf64_with<K: Backend>(a: &BinExt, s: GF2_64) -> BinExt {
+unsafe fn mul_gf64_with<K: Backend>(a: &K::E, s: GF2_64) -> K::E {
     unsafe { K::reduce(K::mul_gf64(a, s.0)) }
 }
 
 #[inline(always)]
-unsafe fn square_with<K: Backend>(a: &BinExt) -> BinExt {
+unsafe fn square_with<K: Backend>(a: &K::E) -> K::E {
     unsafe { K::reduce(K::square(a)) }
 }
 
 #[inline(always)]
-unsafe fn dot_with<K: Backend>(a: &[BinExt], b: &[BinExt]) -> BinExt {
+unsafe fn dot_with<K: Backend>(a: &[K::E], b: &[K::E]) -> K::E {
     unsafe {
         let mut acc = K::zero();
         for (x, y) in a.iter().zip(b) {
@@ -119,7 +236,7 @@ unsafe fn dot_with<K: Backend>(a: &[BinExt], b: &[BinExt]) -> BinExt {
 }
 
 #[inline(always)]
-unsafe fn dot_gf64_with<K: Backend>(a: &[BinExt], b: &[GF2_64]) -> BinExt {
+unsafe fn dot_gf64_with<K: Backend>(a: &[K::E], b: &[GF2_64]) -> K::E {
     unsafe {
         let mut acc = K::zero();
         for (x, y) in a.iter().zip(b) {
@@ -130,7 +247,7 @@ unsafe fn dot_gf64_with<K: Backend>(a: &[BinExt], b: &[GF2_64]) -> BinExt {
 }
 
 #[inline(always)]
-unsafe fn pair_products_with<K: Backend>(a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
+unsafe fn pair_products_with<K: Backend>(a: &[K::E], b: &[K::E]) -> [K::E; 3] {
     unsafe {
         let (mut c0, mut c1, mut c2) = (K::zero(), K::zero(), K::zero());
         for (p, q) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
@@ -143,7 +260,7 @@ unsafe fn pair_products_with<K: Backend>(a: &[BinExt], b: &[BinExt]) -> [BinExt;
 }
 
 #[inline(always)]
-unsafe fn fold_with<K: Backend>(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
+unsafe fn fold_with<K: Backend>(src: &[K::E], r: K::E, dst: &mut [K::E]) {
     unsafe {
         for (out, p) in dst.iter_mut().zip(src.chunks_exact(2)) {
             *out = xor_limbs(&p[0], &K::reduce(K::mul(&r, &xor_limbs(&p[0], &p[1]))));
@@ -152,7 +269,7 @@ unsafe fn fold_with<K: Backend>(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
 }
 
 #[inline(always)]
-unsafe fn scale_with<K: Backend>(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
+unsafe fn scale_with<K: Backend>(s: K::E, src: &[K::E], dst: &mut [K::E]) {
     unsafe {
         for (out, x) in dst.iter_mut().zip(src) {
             *out = K::reduce(K::mul(&s, x));
@@ -161,7 +278,7 @@ unsafe fn scale_with<K: Backend>(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) 
 }
 
 #[inline(always)]
-unsafe fn mul_add_with<K: Backend>(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
+unsafe fn mul_add_with<K: Backend>(s: K::E, src: &[K::E], dst: &mut [K::E]) {
     unsafe {
         for (out, x) in dst.iter_mut().zip(src) {
             *out = xor_limbs(out, &K::reduce(K::mul(&s, x)));
@@ -170,7 +287,7 @@ unsafe fn mul_add_with<K: Backend>(s: BinExt, src: &[BinExt], dst: &mut [BinExt]
 }
 
 #[inline(always)]
-unsafe fn pair_products_c02_with<K: Backend>(a: &[BinExt], b: &[BinExt]) -> [BinExt; 2] {
+unsafe fn pair_products_c02_with<K: Backend>(a: &[K::E], b: &[K::E]) -> [K::E; 2] {
     unsafe {
         let (mut c0, mut c2) = (K::zero(), K::zero());
         for (p, q) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
@@ -182,7 +299,7 @@ unsafe fn pair_products_c02_with<K: Backend>(a: &[BinExt], b: &[BinExt]) -> [Bin
 }
 
 #[inline(always)]
-unsafe fn pair_products_c02_gf64_with<K: Backend>(a: &[BinExt], b: &[GF2_64]) -> [BinExt; 2] {
+unsafe fn pair_products_c02_gf64_with<K: Backend>(a: &[K::E], b: &[GF2_64]) -> [K::E; 2] {
     unsafe {
         let (mut c0, mut c2) = (K::zero(), K::zero());
         for (p, q) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
@@ -195,11 +312,11 @@ unsafe fn pair_products_c02_gf64_with<K: Backend>(a: &[BinExt], b: &[GF2_64]) ->
 
 #[inline(always)]
 unsafe fn pair_dot_diff_with<K: Backend>(
-    a0: &[BinExt],
-    a1: &[BinExt],
-    b0: &[BinExt],
-    b1: &[BinExt],
-) -> [BinExt; 2] {
+    a0: &[K::E],
+    a1: &[K::E],
+    b0: &[K::E],
+    b1: &[K::E],
+) -> [K::E; 2] {
     unsafe {
         let (mut c0, mut c2) = (K::zero(), K::zero());
         for i in 0..a0.len() {
@@ -212,11 +329,11 @@ unsafe fn pair_dot_diff_with<K: Backend>(
 
 #[inline(always)]
 unsafe fn pair_dot_diff_gf64_with<K: Backend>(
-    a0: &[BinExt],
-    a1: &[BinExt],
+    a0: &[K::E],
+    a1: &[K::E],
     b0: &[GF2_64],
     b1: &[GF2_64],
-) -> [BinExt; 2] {
+) -> [K::E; 2] {
     unsafe {
         let (mut c0, mut c2) = (K::zero(), K::zero());
         for i in 0..a0.len() {
@@ -229,10 +346,10 @@ unsafe fn pair_dot_diff_gf64_with<K: Backend>(
 
 #[inline(always)]
 unsafe fn weighted_pair_products_with<K: Backend>(
-    w: &[BinExt],
-    a: &[BinExt],
-    b: &[BinExt],
-) -> [BinExt; 2] {
+    w: &[K::E],
+    a: &[K::E],
+    b: &[K::E],
+) -> [K::E; 2] {
     unsafe {
         let (mut c0, mut c2) = (K::zero(), K::zero());
         for ((wj, p), q) in w.iter().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)) {
@@ -247,10 +364,10 @@ unsafe fn weighted_pair_products_with<K: Backend>(
 
 #[inline(always)]
 unsafe fn weighted_pair_products_01inf_with<K: Backend>(
-    w: &[BinExt],
-    a: &[BinExt],
-    b: &[BinExt],
-) -> [BinExt; 3] {
+    w: &[K::E],
+    a: &[K::E],
+    b: &[K::E],
+) -> [K::E; 3] {
     unsafe {
         let (mut c0, mut c1, mut c2) = (K::zero(), K::zero(), K::zero());
         for ((wj, p), q) in w.iter().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)) {
@@ -267,11 +384,11 @@ unsafe fn weighted_pair_products_01inf_with<K: Backend>(
 
 #[inline(always)]
 unsafe fn weighted_zerocheck_t0_tinf_with<K: Backend>(
-    w: &[BinExt],
-    a: &[BinExt],
-    b: &[BinExt],
-    c: &[BinExt],
-) -> [BinExt; 2] {
+    w: &[K::E],
+    a: &[K::E],
+    b: &[K::E],
+    c: &[K::E],
+) -> [K::E; 2] {
     unsafe {
         let (mut c0, mut c2) = (K::zero(), K::zero());
         for (((wj, p), q), r) in w.iter().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)).zip(c.chunks_exact(2)) {
@@ -286,10 +403,10 @@ unsafe fn weighted_zerocheck_t0_tinf_with<K: Backend>(
 
 #[inline(always)]
 unsafe fn weighted_diff_products_with<K: Backend>(
-    w: &[BinExt],
-    a: &[BinExt],
-    b: &[BinExt],
-) -> BinExt {
+    w: &[K::E],
+    a: &[K::E],
+    b: &[K::E],
+) -> K::E {
     unsafe {
         let mut c2 = K::zero();
         for ((wj, p), q) in w.iter().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)) {
@@ -301,7 +418,7 @@ unsafe fn weighted_diff_products_with<K: Backend>(
 }
 
 #[inline(always)]
-unsafe fn mul_gf64_add_with<K: Backend>(s: BinExt, src: &[GF2_64], dst: &mut [BinExt]) {
+unsafe fn mul_gf64_add_with<K: Backend>(s: K::E, src: &[GF2_64], dst: &mut [K::E]) {
     unsafe {
         for (d, g) in dst.iter_mut().zip(src) {
             *d = xor_limbs(d, &K::reduce(K::mul_gf64(&s, g.0)));
@@ -310,18 +427,18 @@ unsafe fn mul_gf64_add_with<K: Backend>(s: BinExt, src: &[GF2_64], dst: &mut [Bi
 }
 
 #[inline(always)]
-unsafe fn fold_gf64_with<K: Backend>(src: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
+unsafe fn fold_gf64_with<K: Backend>(src: &[GF2_64], r: K::E, dst: &mut [K::E]) {
     unsafe {
         for (out, p) in dst.iter_mut().zip(src.chunks_exact(2)) {
             let mut v = K::reduce(K::mul_gf64(&r, p[0].0 ^ p[1].0));
-            v.0[0].0 ^= p[0].0;
+            v.xor_word0(p[0].0);
             *out = v;
         }
     }
 }
 
 #[inline(always)]
-unsafe fn fold_pair_with<K: Backend>(src0: &[BinExt], src1: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
+unsafe fn fold_pair_with<K: Backend>(src0: &[K::E], src1: &[K::E], r: K::E, dst: &mut [K::E]) {
     unsafe {
         for i in 0..dst.len() {
             dst[i] = xor_limbs(&src0[i], &K::reduce(K::mul(&r, &xor_limbs(&src0[i], &src1[i]))));
@@ -330,18 +447,18 @@ unsafe fn fold_pair_with<K: Backend>(src0: &[BinExt], src1: &[BinExt], r: BinExt
 }
 
 #[inline(always)]
-unsafe fn fold_pair_gf64_with<K: Backend>(src0: &[GF2_64], src1: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
+unsafe fn fold_pair_gf64_with<K: Backend>(src0: &[GF2_64], src1: &[GF2_64], r: K::E, dst: &mut [K::E]) {
     unsafe {
         for i in 0..dst.len() {
             let mut v = K::reduce(K::mul_gf64(&r, src0[i].0 ^ src1[i].0));
-            v.0[0].0 ^= src0[i].0;
+            v.xor_word0(src0[i].0);
             dst[i] = v;
         }
     }
 }
 
 #[inline(always)]
-unsafe fn dot2_shared_lhs_with<K: Backend>(a: &[BinExt], b0: &[BinExt], b1: &[BinExt]) -> [BinExt; 2] {
+unsafe fn dot2_shared_lhs_with<K: Backend>(a: &[K::E], b0: &[K::E], b1: &[K::E]) -> [K::E; 2] {
     unsafe {
         let (mut c0, mut c1) = (K::zero(), K::zero());
         for i in 0..a.len() {
@@ -354,11 +471,11 @@ unsafe fn dot2_shared_lhs_with<K: Backend>(a: &[BinExt], b0: &[BinExt], b1: &[Bi
 
 #[inline(always)]
 unsafe fn dot3_shared_lhs_with<K: Backend>(
-    a: &[BinExt],
-    b0: &[BinExt],
-    b1: &[BinExt],
-    b2: &[BinExt],
-) -> [BinExt; 3] {
+    a: &[K::E],
+    b0: &[K::E],
+    b1: &[K::E],
+    b2: &[K::E],
+) -> [K::E; 3] {
     unsafe {
         let (mut c0, mut c1, mut c2) = (K::zero(), K::zero(), K::zero());
         for i in 0..a.len() {
@@ -372,11 +489,11 @@ unsafe fn dot3_shared_lhs_with<K: Backend>(
 
 #[inline(always)]
 unsafe fn coset_fold_ext_with<K: Backend>(
-    src: &[BinExt],
-    r: BinExt,
+    src: &[K::E],
+    r: K::E,
     lut: &[[GF2_64; 256]; 4],
     j_start: usize,
-    dst: &mut [BinExt],
+    dst: &mut [K::E],
 ) {
     unsafe {
         for (k, (out, p)) in dst.iter_mut().zip(src.chunks_exact(2)).enumerate() {
@@ -386,7 +503,7 @@ unsafe fn coset_fold_ext_with<K: Backend>(
                 ^ lut[2][jb[2] as usize].0
                 ^ lut[3][jb[3] as usize].0;
             let mut factor = r;
-            factor.0[0].0 ^= tw;
+            factor.xor_word0(tw);
             *out = xor_limbs(&p[0], &K::reduce(K::mul(&factor, &xor_limbs(&p[0], &p[1]))));
         }
     }
@@ -394,11 +511,11 @@ unsafe fn coset_fold_ext_with<K: Backend>(
 
 #[inline(always)]
 unsafe fn lerp_gf64_ext_with<K: Backend>(
-    s_a: BinExt,
+    s_a: K::E,
     a: &[GF2_64],
-    s_b: BinExt,
-    b: &[BinExt],
-    dst: &mut [BinExt],
+    s_b: K::E,
+    b: &[K::E],
+    dst: &mut [K::E],
 ) {
     unsafe {
         for i in 0..dst.len() {
@@ -409,7 +526,7 @@ unsafe fn lerp_gf64_ext_with<K: Backend>(
 }
 
 #[inline(always)]
-unsafe fn mul_slice_with<K: Backend>(a: &[BinExt], b: &[BinExt], dst: &mut [BinExt]) {
+unsafe fn mul_slice_with<K: Backend>(a: &[K::E], b: &[K::E], dst: &mut [K::E]) {
     unsafe {
         for i in 0..dst.len() {
             dst[i] = K::reduce(K::mul(&a[i], &b[i]));
@@ -423,25 +540,25 @@ unsafe fn mul_slice_with<K: Backend>(a: &[BinExt], b: &[BinExt], dst: &mut [BinE
 /// `f_t(j) = c_t + sum_(i in j) b_(t, i)`. Pair `j` of fold `t` in fiber `o` is `j = o 2^(k-1-t) + q`
 /// with `q < 2^(k-1-t)`, so its factor is the fiber's part plus an entry of a table of `2^(k-1-t)`
 /// elements: no field multiplication builds a factor.
-pub struct FiberFold {
+pub struct FiberFold<E = BinExt> {
     k: usize,
     /// Fibers are indexed below `2^fiber_bits`.
     fiber_bits: usize,
     /// `base[t] = c_t`.
-    base: Vec<BinExt>,
+    base: Vec<E>,
     /// `lo[t][q] = sum_(i in q) b_(t, i)` for `q < 2^(k-1-t)`.
-    lo: Vec<Vec<BinExt>>,
+    lo: Vec<Vec<E>>,
     /// `hi[t][i] = b_(t, k-1-t+i)`: bit `i` of the fiber index.
-    hi: Vec<Vec<BinExt>>,
+    hi: Vec<Vec<E>>,
     /// `run[t][r] = hi[t][0] + .. + hi[t][r]`: the factor's change from fiber `o` to `o + 1`, `r` the
     /// trailing ones of `o`.
-    run: Vec<Vec<BinExt>>,
+    run: Vec<Vec<E>>,
 }
 
-impl FiberFold {
+impl<E: ChallengeField> FiberFold<E> {
     /// `factors[t] = (c_t, [b_(t, 0), b_(t, 1), ..])`, one entry per bit of fold `t`'s pair index:
     /// fold 0 has `fiber_bits + k - 1` of them and each later fold one fewer.
-    pub fn new(factors: &[(BinExt, Vec<BinExt>)]) -> Self {
+    pub fn new(factors: &[(E, Vec<E>)]) -> Self {
         let k = factors.len();
         assert!(k >= 1 && factors[0].1.len() + 1 >= k, "at least one whole fiber");
         let fiber_bits = factors[0].1.len() + 1 - k;
@@ -449,12 +566,12 @@ impl FiberFold {
         for (t, (_, bits)) in factors.iter().enumerate() {
             let inner = k - 1 - t;
             assert_eq!(bits.len(), fiber_bits + inner, "fold {t}: one factor term per bit of its pair index");
-            let mut table = vec![BinExt::ZERO; 1 << inner];
+            let mut table = vec![E::ZERO; 1 << inner];
             for q in 1..table.len() {
                 table[q] = table[q & (q - 1)] ^ bits[q.trailing_zeros() as usize];
             }
             lo.push(table);
-            let mut acc = BinExt::ZERO;
+            let mut acc = E::ZERO;
             run.push(bits[inner..].iter().map(|b| { acc ^= *b; acc }).collect());
             hi.push(bits[inner..].to_vec());
         }
@@ -467,7 +584,7 @@ impl FiberFold {
     }
 
     /// Fold `t`'s factor at the first pair of fiber `o`.
-    fn at_fiber(&self, t: usize, mut o: usize) -> BinExt {
+    fn at_fiber(&self, t: usize, mut o: usize) -> E {
         assert!(o >> self.fiber_bits == 0, "fiber index in range");
         let mut f = self.base[t];
         while o != 0 {
@@ -488,7 +605,7 @@ impl FiberFold {
 /// Folds `1..k` of one fiber after fold 0 left its `2^(k-1)` symbols in `buf`; `g[t]` is fold
 /// `t`'s factor at the fiber's first pair.
 #[inline(always)]
-unsafe fn fold_fiber_rest_with<K: Backend>(plan: &FiberFold, g: &[BinExt], buf: &mut [BinExt]) -> BinExt {
+unsafe fn fold_fiber_rest_with<K: Backend>(plan: &FiberFold<K::E>, g: &[K::E], buf: &mut [K::E]) -> K::E {
     unsafe {
         for t in 1..plan.k {
             let lo = &plan.lo[t];
@@ -502,17 +619,17 @@ unsafe fn fold_fiber_rest_with<K: Backend>(plan: &FiberFold, g: &[BinExt], buf: 
 }
 
 #[inline(always)]
-unsafe fn fold_fibers_gf64_with<K: Backend>(plan: &FiberFold, first: usize, code: &[GF2_64], dst: &mut [BinExt]) {
+unsafe fn fold_fibers_gf64_with<K: Backend>(plan: &FiberFold<K::E>, first: usize, code: &[GF2_64], dst: &mut [K::E]) {
     unsafe {
         let k = plan.k;
-        let mut g: Vec<BinExt> = (0..k).map(|t| plan.at_fiber(t, first)).collect();
-        let mut buf = vec![BinExt::ZERO; 1 << (k - 1)];
+        let mut g: Vec<K::E> = (0..k).map(|t| plan.at_fiber(t, first)).collect();
+        let mut buf = vec![<K::E as dsig_field::Field>::ZERO; 1 << (k - 1)];
         let lo0 = &plan.lo[0];
         for (i, (out, fiber)) in dst.iter_mut().zip(code.chunks_exact(1 << k)).enumerate() {
             for q in 0..lo0.len() {
                 let (lo, hi) = (fiber[2 * q].0, fiber[2 * q + 1].0);
                 let mut v = K::reduce(K::mul_gf64(&xor_limbs(&g[0], &lo0[q]), lo ^ hi));
-                v.0[0].0 ^= lo;
+                v.xor_word0(lo);
                 buf[q] = v;
             }
             *out = fold_fiber_rest_with::<K>(plan, &g, &mut buf);
@@ -526,11 +643,11 @@ unsafe fn fold_fibers_gf64_with<K: Backend>(plan: &FiberFold, first: usize, code
 }
 
 #[inline(always)]
-unsafe fn fold_fibers_with<K: Backend>(plan: &FiberFold, first: usize, code: &[BinExt], dst: &mut [BinExt]) {
+unsafe fn fold_fibers_with<K: Backend>(plan: &FiberFold<K::E>, first: usize, code: &[K::E], dst: &mut [K::E]) {
     unsafe {
         let k = plan.k;
-        let mut g: Vec<BinExt> = (0..k).map(|t| plan.at_fiber(t, first)).collect();
-        let mut buf = vec![BinExt::ZERO; 1 << (k - 1)];
+        let mut g: Vec<K::E> = (0..k).map(|t| plan.at_fiber(t, first)).collect();
+        let mut buf = vec![<K::E as dsig_field::Field>::ZERO; 1 << (k - 1)];
         let lo0 = &plan.lo[0];
         for (i, (out, fiber)) in dst.iter_mut().zip(code.chunks_exact(1 << k)).enumerate() {
             for q in 0..lo0.len() {
@@ -549,148 +666,147 @@ unsafe fn fold_fibers_with<K: Backend>(plan: &FiberFold, first: usize, code: &[B
 
 /// The entry points of one backend: every kernel instantiated under its `#[target_feature]`.
 macro_rules! kernels {
-    ($m:ident, $backend:ty $(, $feature:literal)?) => {
-        kernels!(@module $m, $backend $(, $feature)?; {
+    ($m:ident, $E:ty, $backend:ty $(, $feature:literal)?) => {
+        kernels!(@module $m, $E, $backend $(, $feature)?; {
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn mul(a: &BinExt, b: &BinExt) -> BinExt {
+            pub(super) unsafe fn mul(a: &$E, b: &$E) -> $E {
                 unsafe { mul_with::<$backend>(a, b) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn mul_gf64(a: &BinExt, s: GF2_64) -> BinExt {
+            pub(super) unsafe fn mul_gf64(a: &$E, s: GF2_64) -> $E {
                 unsafe { mul_gf64_with::<$backend>(a, s) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn square(a: &BinExt) -> BinExt {
+            pub(super) unsafe fn square(a: &$E) -> $E {
                 unsafe { square_with::<$backend>(a) }
             }
         });
     };
-    // The slice kernels of `$backend`, the single-element ones of module `$singles`.
-    ($m:ident, $backend:ty, $feature:literal, singles $singles:ident) => {
-        kernels!(@module $m, $backend, $feature; {
+    ($m:ident, $E:ty, $backend:ty, $feature:literal, singles $singles:ident) => {
+        kernels!(@module $m, $E, $backend, $feature; {
             pub(super) use super::$singles::{mul, mul_gf64, square};
         });
     };
-    (@module $m:ident, $backend:ty $(, $feature:literal)?; { $($singles:tt)* }) => {
+    (@module $m:ident, $E:ty, $backend:ty $(, $feature:literal)?; { $($singles:tt)* }) => {
         mod $m {
             use super::*;
 
             $($singles)*
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn dot(a: &[BinExt], b: &[BinExt]) -> BinExt {
+            pub(super) unsafe fn dot(a: &[$E], b: &[$E]) -> $E {
                 unsafe { dot_with::<$backend>(a, b) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn dot_gf64(a: &[BinExt], b: &[GF2_64]) -> BinExt {
+            pub(super) unsafe fn dot_gf64(a: &[$E], b: &[GF2_64]) -> $E {
                 unsafe { dot_gf64_with::<$backend>(a, b) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn pair_products(a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
+            pub(super) unsafe fn pair_products(a: &[$E], b: &[$E]) -> [$E; 3] {
                 unsafe { pair_products_with::<$backend>(a, b) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn fold(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
+            pub(super) unsafe fn fold(src: &[$E], r: $E, dst: &mut [$E]) {
                 unsafe { fold_with::<$backend>(src, r, dst) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn scale(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
+            pub(super) unsafe fn scale(s: $E, src: &[$E], dst: &mut [$E]) {
                 unsafe { scale_with::<$backend>(s, src, dst) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn mul_add(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
+            pub(super) unsafe fn mul_add(s: $E, src: &[$E], dst: &mut [$E]) {
                 unsafe { mul_add_with::<$backend>(s, src, dst) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn pair_products_c02(a: &[BinExt], b: &[BinExt]) -> [BinExt; 2] {
+            pub(super) unsafe fn pair_products_c02(a: &[$E], b: &[$E]) -> [$E; 2] {
                 unsafe { pair_products_c02_with::<$backend>(a, b) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn pair_products_c02_gf64(a: &[BinExt], b: &[GF2_64]) -> [BinExt; 2] {
+            pub(super) unsafe fn pair_products_c02_gf64(a: &[$E], b: &[GF2_64]) -> [$E; 2] {
                 unsafe { pair_products_c02_gf64_with::<$backend>(a, b) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn pair_dot_diff(a0: &[BinExt], a1: &[BinExt], b0: &[BinExt], b1: &[BinExt]) -> [BinExt; 2] {
+            pub(super) unsafe fn pair_dot_diff(a0: &[$E], a1: &[$E], b0: &[$E], b1: &[$E]) -> [$E; 2] {
                 unsafe { pair_dot_diff_with::<$backend>(a0, a1, b0, b1) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn pair_dot_diff_gf64(a0: &[BinExt], a1: &[BinExt], b0: &[GF2_64], b1: &[GF2_64]) -> [BinExt; 2] {
+            pub(super) unsafe fn pair_dot_diff_gf64(a0: &[$E], a1: &[$E], b0: &[GF2_64], b1: &[GF2_64]) -> [$E; 2] {
                 unsafe { pair_dot_diff_gf64_with::<$backend>(a0, a1, b0, b1) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn weighted_pair_products(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> [BinExt; 2] {
+            pub(super) unsafe fn weighted_pair_products(w: &[$E], a: &[$E], b: &[$E]) -> [$E; 2] {
                 unsafe { weighted_pair_products_with::<$backend>(w, a, b) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn weighted_pair_products_01inf(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
+            pub(super) unsafe fn weighted_pair_products_01inf(w: &[$E], a: &[$E], b: &[$E]) -> [$E; 3] {
                 unsafe { weighted_pair_products_01inf_with::<$backend>(w, a, b) }
             }
             $(#[target_feature(enable = $feature)])?
             pub(super) unsafe fn weighted_zerocheck_t0_tinf(
-                w: &[BinExt],
-                a: &[BinExt],
-                b: &[BinExt],
-                c: &[BinExt],
-            ) -> [BinExt; 2] {
+                w: &[$E],
+                a: &[$E],
+                b: &[$E],
+                c: &[$E],
+            ) -> [$E; 2] {
                 unsafe { weighted_zerocheck_t0_tinf_with::<$backend>(w, a, b, c) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn weighted_diff_products(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> BinExt {
+            pub(super) unsafe fn weighted_diff_products(w: &[$E], a: &[$E], b: &[$E]) -> $E {
                 unsafe { weighted_diff_products_with::<$backend>(w, a, b) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn mul_gf64_add(s: BinExt, src: &[GF2_64], dst: &mut [BinExt]) {
+            pub(super) unsafe fn mul_gf64_add(s: $E, src: &[GF2_64], dst: &mut [$E]) {
                 unsafe { mul_gf64_add_with::<$backend>(s, src, dst) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn fold_gf64(src: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
+            pub(super) unsafe fn fold_gf64(src: &[GF2_64], r: $E, dst: &mut [$E]) {
                 unsafe { fold_gf64_with::<$backend>(src, r, dst) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn fold_pair(src0: &[BinExt], src1: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
+            pub(super) unsafe fn fold_pair(src0: &[$E], src1: &[$E], r: $E, dst: &mut [$E]) {
                 unsafe { fold_pair_with::<$backend>(src0, src1, r, dst) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn fold_pair_gf64(src0: &[GF2_64], src1: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
+            pub(super) unsafe fn fold_pair_gf64(src0: &[GF2_64], src1: &[GF2_64], r: $E, dst: &mut [$E]) {
                 unsafe { fold_pair_gf64_with::<$backend>(src0, src1, r, dst) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn dot2_shared_lhs(a: &[BinExt], b0: &[BinExt], b1: &[BinExt]) -> [BinExt; 2] {
+            pub(super) unsafe fn dot2_shared_lhs(a: &[$E], b0: &[$E], b1: &[$E]) -> [$E; 2] {
                 unsafe { dot2_shared_lhs_with::<$backend>(a, b0, b1) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn dot3_shared_lhs(a: &[BinExt], b0: &[BinExt], b1: &[BinExt], b2: &[BinExt]) -> [BinExt; 3] {
+            pub(super) unsafe fn dot3_shared_lhs(a: &[$E], b0: &[$E], b1: &[$E], b2: &[$E]) -> [$E; 3] {
                 unsafe { dot3_shared_lhs_with::<$backend>(a, b0, b1, b2) }
             }
             $(#[target_feature(enable = $feature)])?
             pub(super) unsafe fn coset_fold_ext(
-                src: &[BinExt],
-                r: BinExt,
+                src: &[$E],
+                r: $E,
                 lut: &[[GF2_64; 256]; 4],
                 j_start: usize,
-                dst: &mut [BinExt],
+                dst: &mut [$E],
             ) {
                 unsafe { coset_fold_ext_with::<$backend>(src, r, lut, j_start, dst) }
             }
             $(#[target_feature(enable = $feature)])?
             pub(super) unsafe fn lerp_gf64_ext(
-                s_a: BinExt,
+                s_a: $E,
                 a: &[GF2_64],
-                s_b: BinExt,
-                b: &[BinExt],
-                dst: &mut [BinExt],
+                s_b: $E,
+                b: &[$E],
+                dst: &mut [$E],
             ) {
                 unsafe { lerp_gf64_ext_with::<$backend>(s_a, a, s_b, b, dst) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn mul_slice(a: &[BinExt], b: &[BinExt], dst: &mut [BinExt]) {
+            pub(super) unsafe fn mul_slice(a: &[$E], b: &[$E], dst: &mut [$E]) {
                 unsafe { mul_slice_with::<$backend>(a, b, dst) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn fold_fibers_gf64(plan: &FiberFold, first: usize, code: &[GF2_64], dst: &mut [BinExt]) {
+            pub(super) unsafe fn fold_fibers_gf64(plan: &FiberFold<$E>, first: usize, code: &[GF2_64], dst: &mut [$E]) {
                 unsafe { fold_fibers_gf64_with::<$backend>(plan, first, code, dst) }
             }
             $(#[target_feature(enable = $feature)])?
-            pub(super) unsafe fn fold_fibers(plan: &FiberFold, first: usize, code: &[BinExt], dst: &mut [BinExt]) {
+            pub(super) unsafe fn fold_fibers(plan: &FiberFold<$E>, first: usize, code: &[$E], dst: &mut [$E]) {
                 unsafe { fold_fibers_with::<$backend>(plan, first, code, dst) }
             }
         }
@@ -729,6 +845,7 @@ macro_rules! dispatch {
 struct Portable;
 
 impl Backend for Portable {
+    type E = BinExt;
     type Acc = [u128; 5];
     #[inline(always)]
     unsafe fn zero() -> Self::Acc {
@@ -757,7 +874,7 @@ impl Backend for Portable {
     }
 }
 
-kernels!(portable, Portable);
+kernels!(portable, BinExt, Portable);
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm_simd {
@@ -1016,6 +1133,7 @@ mod wasm_simd {
     pub(super) struct WasmSimd128;
 
     impl Backend for WasmSimd128 {
+        type E = BinExt;
         type Acc = [v128; 5];
         #[inline(always)]
         unsafe fn zero() -> Self::Acc {
@@ -1270,7 +1388,7 @@ mod x86_simd {
     /// Returns `[r_a, r_b]`.
     #[inline]
     #[target_feature(enable = "sse2")]
-    fn reduce_pair_shifts(a: __m128i, b: __m128i) -> __m128i {
+    pub(super) fn reduce_pair_shifts(a: __m128i, b: __m128i) -> __m128i {
         let l = _mm_unpacklo_epi64(a, b);
         let h = _mm_unpackhi_epi64(a, b);
         let g = _mm_xor_si128(
@@ -1418,6 +1536,7 @@ mod x86_simd {
     pub(super) struct Pclmul;
 
     impl Backend for Pclmul {
+        type E = BinExt;
         type Acc = [__m128i; 5];
         #[inline(always)]
         unsafe fn zero() -> Self::Acc {
@@ -1479,6 +1598,7 @@ mod x86_simd {
     pub(super) struct PclmulAvx2;
 
     impl Backend for PclmulAvx2 {
+        type E = BinExt;
         type Acc = [__m128i; 5];
         #[inline(always)]
         unsafe fn zero() -> Self::Acc {
@@ -1552,6 +1672,7 @@ mod x86_simd {
     pub(super) struct Vpclmul;
 
     impl Backend for Vpclmul {
+        type E = BinExt;
         type Acc = (__m256i, __m256i, __m128i);
         #[inline(always)]
         unsafe fn zero() -> Self::Acc {
@@ -1613,12 +1734,12 @@ mod x86_simd {
 }
 
 #[cfg(target_arch = "x86_64")]
-kernels!(pclmul, x86_simd::Pclmul, "pclmulqdq");
+kernels!(pclmul, BinExt, x86_simd::Pclmul, "pclmulqdq");
 #[cfg(target_arch = "x86_64")]
-kernels!(pclmul_avx2, x86_simd::PclmulAvx2, "pclmulqdq,avx2");
+kernels!(pclmul_avx2, BinExt, x86_simd::PclmulAvx2, "pclmulqdq,avx2");
 // One element on its own is cheaper on 128-bit registers (see `avx512_vpclmul`'s single entries).
 #[cfg(target_arch = "x86_64")]
-kernels!(vpclmul, x86_simd::Vpclmul, "vpclmulqdq,avx2", singles pclmul_avx2);
+kernels!(vpclmul, BinExt, x86_simd::Vpclmul, "vpclmulqdq,avx2", singles pclmul_avx2);
 
 /// Four-wide SoA `AVX-512F + AVX-512VL + VPCLMULQDQ` kernels over `GF(2^320)`:
 /// packs 4 `BinExt` elements into three `__m512i` registers `(v01, v23, v44)` so each
@@ -1867,7 +1988,7 @@ mod avx512_vpclmul {
     /// Vectorized 8-limb shift/`vpternlogq` reduction of paired 128-bit coefficients `(a, b)`.
     #[inline]
     #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    fn reduce_pair_zmm(a: __m512i, b: __m512i) -> __m512i {
+    pub(super) fn reduce_pair_zmm(a: __m512i, b: __m512i) -> __m512i {
         let l = _mm512_unpacklo_epi64(a, b);
         let h = _mm512_unpackhi_epi64(a, b);
         let t = _mm512_ternarylogic_epi64::<0x96>(
@@ -1897,7 +2018,7 @@ mod avx512_vpclmul {
     /// Horizontal XOR of the four 128-bit slots of a ZMM register into one XMM.
     #[inline]
     #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    fn hxor4_128(v: __m512i) -> __m128i {
+    pub(super) fn hxor4_128(v: __m512i) -> __m128i {
         let lo256 = _mm512_castsi512_si256(v);
         let hi256 = _mm512_extracti64x4_epi64::<1>(v);
         let x256 = _mm256_xor_si256(lo256, hi256);
@@ -2815,7 +2936,7 @@ mod arm_simd {
     /// Vectorized `GF(2^64)` reduction of two 128-bit coefficients in ARM64 SIMD registers (zero GP moves).
     #[inline]
     #[target_feature(enable = "neon,aes")]
-    unsafe fn reduce_pair_arm(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
+    pub(super) unsafe fn reduce_pair_arm(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
         let l = vuzp1q_u64(a, b);
         let h = vuzp2q_u64(a, b);
         let g = veorq_u64(
@@ -2882,6 +3003,7 @@ mod arm_simd {
     pub(super) struct Pmull;
 
     impl Backend for Pmull {
+        type E = BinExt;
         type Acc = [uint64x2_t; 5];
         #[inline(always)]
         unsafe fn zero() -> Self::Acc {
@@ -3436,29 +3558,45 @@ impl dsig_field::Field for BinExt {
         if i < 1 << 8 { self.mul_small(i) } else { self.mul_gf64(GF2_64(i)) }
     }
 
-    #[inline]
+    /// Multilinear fold `dst[j] = src[2j] + r (src[2j] + src[2j + 1])`.
     fn fold_pairs(src: &[Self], r: Self, dst: &mut [Self]) {
-        fold_slice(src, r, dst);
+        assert_eq!(src.len(), 2 * dst.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
+        dispatch!(fold(src, r, dst))
     }
 
-    #[inline]
+    /// `[sum a_{2j} b_{2j}, sum a_{2j+1} b_{2j+1}, sum (a_{2j} + a_{2j+1}) (b_{2j} + b_{2j+1})]` in one
+    /// pass, each sum reduced once ([`dsig_field::Field::pair_products`]).
     fn pair_products(a: &[Self], b: &[Self]) -> [Self; 3] {
-        pair_products(a, b)
+        assert!(a.len() == b.len() && a.len().is_multiple_of(2));
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 3 * (a.len() / 2) as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 45 * (a.len() / 2) as u64);
+        dispatch!(pair_products(a, b))
     }
 
-    #[inline]
+    /// `[sum a_{2j} b_{2j}, sum (a_{2j} + a_{2j+1}) (b_{2j} + b_{2j+1})]` in one pass (2 muls/pair).
     fn pair_products_c02(a: &[Self], b: &[Self]) -> [Self; 2] {
-        pair_products_c02(a, b)
+        assert!(a.len() == b.len() && a.len().is_multiple_of(2));
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 2 * (a.len() / 2) as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 30 * (a.len() / 2) as u64);
+        dispatch!(pair_products_c02(a, b))
     }
 
-    #[inline]
+    /// `dst[i] = s src[i]`.
     fn scale_into(s: Self, src: &[Self], dst: &mut [Self]) {
-        scale_slice(s, src, dst);
+        assert_eq!(src.len(), dst.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
+        dispatch!(scale(s, src, dst))
     }
 
-    #[inline]
+    /// `dst[i] += s src[i]`.
     fn mul_add_into(s: Self, src: &[Self], dst: &mut [Self]) {
-        mul_add_slice(s, src, dst);
+        assert_eq!(src.len(), dst.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
+        dispatch!(mul_add(s, src, dst))
     }
 
     #[inline(always)]
@@ -3479,217 +3617,384 @@ impl dsig_field::FromXof for BinExt {
     }
 }
 
-/// `sum_i a_i b_i`, products added unreduced and reduced once at the end.
-pub fn dot(a: &[BinExt], b: &[BinExt]) -> BinExt {
-    assert_eq!(a.len(), b.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * a.len() as u64);
-    dispatch!(dot(a, b))
+impl ChallengeField for BinExt {
+    const WORDS: usize = 5;
+    const BITS: usize = 320;
+    const BYTES: usize = BIN_EXT_BYTES;
+    const Y: Self = BinExt::Y;
+    type Bits<T: Copy> = [T; 320];
+    type Bytes = [u8; BIN_EXT_BYTES];
+
+    #[inline(always)]
+    fn bits_array<T: Copy>(fill: T) -> [T; 320] {
+        [fill; 320]
+    }
+
+    #[inline(always)]
+    fn to_bytes(self) -> [u8; BIN_EXT_BYTES] {
+        BinExt::to_bytes(self)
+    }
+
+    #[inline(always)]
+    fn from_bytes(bytes: &[u8]) -> Self {
+        BinExt::from_bytes(bytes.try_into().expect("40 bytes"))
+    }
+
+    #[inline(always)]
+    fn words(&self) -> &[GF2_64] {
+        &self.0
+    }
+
+    #[inline(always)]
+    fn words_mut(&mut self) -> &mut [GF2_64] {
+        &mut self.0
+    }
+
+    #[inline(always)]
+    fn from_words(words: &[GF2_64]) -> Self {
+        BinExt(words.try_into().expect("5 words"))
+    }
+
+    #[inline(always)]
+    fn from_gf64(c: GF2_64) -> Self {
+        BinExt::from_gf64(c)
+    }
+
+    #[inline(always)]
+    fn mul_gf64(self, s: GF2_64) -> Self {
+        BinExt::mul_gf64(self, s)
+    }
+
+    #[inline(always)]
+    fn basis(k: usize) -> Self {
+        BinExt::basis(k)
+    }
+
+    #[inline(always)]
+    fn bit(self, k: usize) -> u64 {
+        BinExt::bit(self, k)
+    }
+
+    #[inline(always)]
+    fn mul_x(self) -> Self {
+        BinExt::mul_x(self)
+    }
+
+    #[inline(always)]
+    fn mul_y(self) -> Self {
+        BinExt::mul_y(self)
+    }
+
+    #[inline]
+    fn frobenius(self, k: usize) -> Self {
+        BinExt::frobenius(self, k)
+    }
+
+    #[inline]
+    fn norm(self) -> GF2_64 {
+        BinExt::norm(self)
+    }
+
+
+    /// `sum_i a_i b_i`, products added unreduced and reduced once at the end.
+    fn dot(a: &[Self], b: &[Self]) -> Self {
+        assert_eq!(a.len(), b.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * a.len() as u64);
+        dispatch!(dot(a, b))
+    }
+
+    /// `sum_i a_i b_i` with `GF(2^64)` scalars `b_i`: 5 carryless products per element, reduced once.
+    fn dot_gf64(a: &[Self], b: &[GF2_64]) -> Self {
+        assert_eq!(a.len(), b.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * a.len() as u64);
+        dispatch!(dot_gf64(a, b))
+    }
+
+    /// `[sum a_{2j} b_{2j}, sum (a_{2j} + a_{2j+1}) (b_{2j} + b_{2j+1})]` for `GF(2^64)` right operands.
+    fn pair_products_c02_gf64(a: &[Self], b: &[GF2_64]) -> [Self; 2] {
+        assert!(a.len() == b.len() && a.len().is_multiple_of(2));
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, 2 * (a.len() / 2) as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 10 * (a.len() / 2) as u64);
+        dispatch!(pair_products_c02_gf64(a, b))
+    }
+
+    /// `[sum a0[i] b0[i], sum (a0[i] + a1[i]) (b0[i] + b1[i])]` in one allocation-free SIMD pass.
+    fn pair_dot_diff(a0: &[Self], a1: &[Self], b0: &[Self], b1: &[Self]) -> [Self; 2] {
+        assert!(a0.len() == a1.len() && a0.len() == b0.len() && a0.len() == b1.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 2 * a0.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 30 * a0.len() as u64);
+        dispatch!(pair_dot_diff(a0, a1, b0, b1))
+    }
+
+    /// `[sum a0[i] b0[i], sum (a0[i] + a1[i]) (b0[i] + b1[i])]` for `GF(2^64)` `b0, b1`.
+    fn pair_dot_diff_gf64(a0: &[Self], a1: &[Self], b0: &[GF2_64], b1: &[GF2_64]) -> [Self; 2] {
+        assert!(a0.len() == a1.len() && a0.len() == b0.len() && a0.len() == b1.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, 2 * a0.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 10 * a0.len() as u64);
+        dispatch!(pair_dot_diff_gf64(a0, a1, b0, b1))
+    }
+
+    /// `[sum w[j] a[2j] b[2j], sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])]` with lazy outer accumulation.
+    fn weighted_pair_products(w: &[Self], a: &[Self], b: &[Self]) -> [Self; 2] {
+        assert!(a.len() == 2 * w.len() && b.len() == 2 * w.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 4 * w.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 60 * w.len() as u64);
+        dispatch!(weighted_pair_products(w, a, b))
+    }
+
+    /// `[sum w[j] a[2j] b[2j], sum w[j] a[2j+1] b[2j+1], sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])]`
+    /// in one SIMD pass with shared weight precomputation (`90` clmuls/pair).
+    fn weighted_pair_products_01inf(w: &[Self], a: &[Self], b: &[Self]) -> [Self; 3] {
+        assert!(a.len() == 2 * w.len() && b.len() == 2 * w.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 6 * w.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 90 * w.len() as u64);
+        dispatch!(weighted_pair_products_01inf(w, a, b))
+    }
+
+    /// `[sum w[j] (a[2j] b[2j] + c[2j]), sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])]` with lazy outer
+    /// accumulation (`60` clmuls/pair; `T_0` and `T_inf` of a Gruen degree-3 zerocheck round).
+    fn weighted_zerocheck_t0_tinf(w: &[Self], a: &[Self], b: &[Self], c: &[Self]) -> [Self; 2] {
+        assert!(a.len() == 2 * w.len() && b.len() == 2 * w.len() && c.len() == 2 * w.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 4 * w.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 60 * w.len() as u64);
+        dispatch!(weighted_zerocheck_t0_tinf(w, a, b, c))
+    }
+
+    /// `sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])` with lazy outer accumulation (`30` clmuls/pair;
+    /// round-0 `T_inf` of a Gruen degree-3 zerocheck where `q_0 = q_1 = 0`).
+    fn weighted_diff_products(w: &[Self], a: &[Self], b: &[Self]) -> Self {
+        assert!(a.len() == 2 * w.len() && b.len() == 2 * w.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 2 * w.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 30 * w.len() as u64);
+        dispatch!(weighted_diff_products(w, a, b))
+    }
+
+    /// `dst[i] ^= s.mul_gf64(src[i])` (`5` clmuls/element, vectorized across all SIMD tiers).
+    fn mul_gf64_add_slice(s: Self, src: &[GF2_64], dst: &mut [Self]) {
+        assert_eq!(src.len(), dst.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, dst.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * dst.len() as u64);
+        dispatch!(mul_gf64_add(s, src, dst))
+    }
+
+    /// Multilinear fold `dst[j] = src[2j] + r (src[2j] + src[2j + 1])` for `GF(2^64)` inputs.
+    fn fold_gf64_slice(src: &[GF2_64], r: Self, dst: &mut [Self]) {
+        assert_eq!(src.len(), 2 * dst.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, dst.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * dst.len() as u64);
+        dispatch!(fold_gf64(src, r, dst))
+    }
+
+    /// Row-pair fold `dst[i] = src0[i] + r (src0[i] + src1[i])`.
+    fn fold_pair_slice(src0: &[Self], src1: &[Self], r: Self, dst: &mut [Self]) {
+        assert!(src0.len() == dst.len() && src1.len() == dst.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
+        dispatch!(fold_pair(src0, src1, r, dst))
+    }
+
+    /// Row-pair fold `dst[i] = src0[i] + r (src0[i] + src1[i])` for `GF(2^64)` rows.
+    fn fold_pair_gf64_slice(src0: &[GF2_64], src1: &[GF2_64], r: Self, dst: &mut [Self]) {
+        assert!(src0.len() == dst.len() && src1.len() == dst.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, dst.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * dst.len() as u64);
+        dispatch!(fold_pair_gf64(src0, src1, r, dst))
+    }
+
+    /// `[sum_i a[i] * b0[i], sum_i a[i] * b1[i]]` with shared `a` Karatsuba setup and single reduction.
+    fn dot2_shared_lhs(a: &[Self], b0: &[Self], b1: &[Self]) -> [Self; 2] {
+        assert!(a.len() == b0.len() && a.len() == b1.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 2 * a.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 30 * a.len() as u64);
+        dispatch!(dot2_shared_lhs(a, b0, b1))
+    }
+
+    /// `[sum_i a[i] * b0[i], sum_i a[i] * b1[i], sum_i a[i] * b2[i]]` with shared `a` setup and single reduction.
+    fn dot3_shared_lhs(a: &[Self], b0: &[Self], b1: &[Self], b2: &[Self]) -> [Self; 3] {
+        assert!(a.len() == b0.len() && a.len() == b1.len() && a.len() == b2.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 3 * a.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 45 * a.len() as u64);
+        dispatch!(dot3_shared_lhs(a, b0, b1, b2))
+    }
+
+    /// Coset BaseFold codeword fold: `dst[k] = src[2k] ^ ((Self::from_gf64(tw(j_start + k)) ^ r) * (src[2k] ^ src[2k+1]))`.
+    fn coset_fold_ext_slice(
+        src: &[Self],
+        r: Self,
+        lut: &[[GF2_64; 256]; 4],
+        j_start: usize,
+        dst: &mut [Self],
+    ) {
+        assert_eq!(src.len(), 2 * dst.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
+        dispatch!(coset_fold_ext(src, r, lut, j_start, dst))
+    }
+
+    /// Fused characteristic-2 linear blend `dst[i] = s_a.mul_gf64(a[i]) ^ (s_b * b[i])`.
+    fn lerp_gf64_ext_slice(s_a: Self, a: &[GF2_64], s_b: Self, b: &[Self], dst: &mut [Self]) {
+        assert!(a.len() == dst.len() && b.len() == dst.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, dst.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 20 * dst.len() as u64);
+        dispatch!(lerp_gf64_ext(s_a, a, s_b, b, dst))
+    }
+
+    /// Elementwise `dst[i] = a[i] * b[i]`.
+    fn mul_slice(a: &[Self], b: &[Self], dst: &mut [Self]) {
+        assert!(a.len() == dst.len() && b.len() == dst.len());
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
+        dispatch!(mul_slice(a, b, dst))
+    }
+
+    /// The `k = plan.folds()` folds of the fibers `first ..` of a `GF(2^64)` codeword ([`FiberFold`]):
+    /// `dst[i]` from the symbols `code[i 2^k .. (i + 1) 2^k]` of fiber `first + i`.
+    fn fold_fibers_gf64(plan: &FiberFold<Self>, first: usize, code: &[GF2_64], dst: &mut [Self]) {
+        assert_eq!(code.len(), dst.len() << plan.k);
+        let pairs = (dst.len() << (plan.k - 1)) as u64;
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, pairs);
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, pairs - dst.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * pairs + 15 * (pairs - dst.len() as u64));
+        dispatch!(fold_fibers_gf64(plan, first, code, dst))
+    }
+
+    /// [`fold_fibers_gf64`] of a codeword over the field.
+    fn fold_fibers(plan: &FiberFold<Self>, first: usize, code: &[Self], dst: &mut [Self]) {
+        assert_eq!(code.len(), dst.len() << plan.k);
+        let products = ((dst.len() << plan.k) - dst.len()) as u64;
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, products);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * products);
+        dispatch!(fold_fibers(plan, first, code, dst))
+    }
+
 }
 
-/// `sum_i a_i b_i` with `GF(2^64)` scalars `b_i`: 5 carryless products per element, reduced once.
-pub fn dot_gf64(a: &[BinExt], b: &[GF2_64]) -> BinExt {
-    assert_eq!(a.len(), b.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * a.len() as u64);
-    dispatch!(dot_gf64(a, b))
+/// `sum_i a_i b_i`, products added unreduced and reduced once at the end.
+pub fn dot<E: ChallengeField>(a: &[E], b: &[E]) -> E {
+    E::dot(a, b)
+}
+
+/// `sum_i a_i b_i` with `GF(2^64)` scalars `b_i`: one carryless product a word, reduced once.
+pub fn dot_gf64<E: ChallengeField>(a: &[E], b: &[GF2_64]) -> E {
+    E::dot_gf64(a, b)
 }
 
 /// `[sum a_{2j} b_{2j}, sum a_{2j+1} b_{2j+1}, sum (a_{2j} + a_{2j+1}) (b_{2j} + b_{2j+1})]` in one
 /// pass, each sum reduced once ([`dsig_field::Field::pair_products`]).
-pub fn pair_products(a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
-    assert!(a.len() == b.len() && a.len().is_multiple_of(2));
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 3 * (a.len() / 2) as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 45 * (a.len() / 2) as u64);
-    dispatch!(pair_products(a, b))
+pub fn pair_products<E: ChallengeField>(a: &[E], b: &[E]) -> [E; 3] {
+    E::pair_products(a, b)
 }
 
-/// `[sum a_{2j} b_{2j}, sum (a_{2j} + a_{2j+1}) (b_{2j} + b_{2j+1})]` in one pass (2 muls/pair).
-pub fn pair_products_c02(a: &[BinExt], b: &[BinExt]) -> [BinExt; 2] {
-    assert!(a.len() == b.len() && a.len().is_multiple_of(2));
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 2 * (a.len() / 2) as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 30 * (a.len() / 2) as u64);
-    dispatch!(pair_products_c02(a, b))
+/// `[sum a_{2j} b_{2j}, sum (a_{2j} + a_{2j+1}) (b_{2j} + b_{2j+1})]` in one pass (2 products a pair).
+pub fn pair_products_c02<E: ChallengeField>(a: &[E], b: &[E]) -> [E; 2] {
+    E::pair_products_c02(a, b)
 }
 
-/// `[sum a_{2j} b_{2j}, sum (a_{2j} + a_{2j+1}) (b_{2j} + b_{2j+1})]` for `GF(2^64)` right operands.
-pub fn pair_products_c02_gf64(a: &[BinExt], b: &[GF2_64]) -> [BinExt; 2] {
-    assert!(a.len() == b.len() && a.len().is_multiple_of(2));
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, 2 * (a.len() / 2) as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 10 * (a.len() / 2) as u64);
-    dispatch!(pair_products_c02_gf64(a, b))
+/// [`ChallengeField::pair_products_c02_gf64`].
+pub fn pair_products_c02_gf64<E: ChallengeField>(a: &[E], b: &[GF2_64]) -> [E; 2] {
+    E::pair_products_c02_gf64(a, b)
 }
 
-/// `[sum a0[i] b0[i], sum (a0[i] + a1[i]) (b0[i] + b1[i])]` in one allocation-free SIMD pass.
-pub fn pair_dot_diff(a0: &[BinExt], a1: &[BinExt], b0: &[BinExt], b1: &[BinExt]) -> [BinExt; 2] {
-    assert!(a0.len() == a1.len() && a0.len() == b0.len() && a0.len() == b1.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 2 * a0.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 30 * a0.len() as u64);
-    dispatch!(pair_dot_diff(a0, a1, b0, b1))
+/// [`ChallengeField::pair_dot_diff`].
+pub fn pair_dot_diff<E: ChallengeField>(a0: &[E], a1: &[E], b0: &[E], b1: &[E]) -> [E; 2] {
+    E::pair_dot_diff(a0, a1, b0, b1)
 }
 
-/// `[sum a0[i] b0[i], sum (a0[i] + a1[i]) (b0[i] + b1[i])]` for `GF(2^64)` `b0, b1`.
-pub fn pair_dot_diff_gf64(a0: &[BinExt], a1: &[BinExt], b0: &[GF2_64], b1: &[GF2_64]) -> [BinExt; 2] {
-    assert!(a0.len() == a1.len() && a0.len() == b0.len() && a0.len() == b1.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, 2 * a0.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 10 * a0.len() as u64);
-    dispatch!(pair_dot_diff_gf64(a0, a1, b0, b1))
+/// [`ChallengeField::pair_dot_diff_gf64`].
+pub fn pair_dot_diff_gf64<E: ChallengeField>(a0: &[E], a1: &[E], b0: &[GF2_64], b1: &[GF2_64]) -> [E; 2] {
+    E::pair_dot_diff_gf64(a0, a1, b0, b1)
 }
 
-/// `[sum w[j] a[2j] b[2j], sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])]` with lazy outer accumulation.
-pub fn weighted_pair_products(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> [BinExt; 2] {
-    assert!(a.len() == 2 * w.len() && b.len() == 2 * w.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 4 * w.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 60 * w.len() as u64);
-    dispatch!(weighted_pair_products(w, a, b))
+/// [`ChallengeField::weighted_pair_products`].
+pub fn weighted_pair_products<E: ChallengeField>(w: &[E], a: &[E], b: &[E]) -> [E; 2] {
+    E::weighted_pair_products(w, a, b)
 }
 
-/// `[sum w[j] a[2j] b[2j], sum w[j] a[2j+1] b[2j+1], sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])]`
-/// in one SIMD pass with shared weight precomputation (`90` clmuls/pair).
-pub fn weighted_pair_products_01inf(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
-    assert!(a.len() == 2 * w.len() && b.len() == 2 * w.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 6 * w.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 90 * w.len() as u64);
-    dispatch!(weighted_pair_products_01inf(w, a, b))
+/// [`ChallengeField::weighted_pair_products_01inf`].
+pub fn weighted_pair_products_01inf<E: ChallengeField>(w: &[E], a: &[E], b: &[E]) -> [E; 3] {
+    E::weighted_pair_products_01inf(w, a, b)
 }
 
-/// `[sum w[j] (a[2j] b[2j] + c[2j]), sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])]` with lazy outer
-/// accumulation (`60` clmuls/pair; `T_0` and `T_inf` of a Gruen degree-3 zerocheck round).
-pub fn weighted_zerocheck_t0_tinf(w: &[BinExt], a: &[BinExt], b: &[BinExt], c: &[BinExt]) -> [BinExt; 2] {
-    assert!(a.len() == 2 * w.len() && b.len() == 2 * w.len() && c.len() == 2 * w.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 4 * w.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 60 * w.len() as u64);
-    dispatch!(weighted_zerocheck_t0_tinf(w, a, b, c))
+/// [`ChallengeField::weighted_zerocheck_t0_tinf`]: `T_0` and `T_inf` of a Gruen degree-3 zerocheck round.
+pub fn weighted_zerocheck_t0_tinf<E: ChallengeField>(w: &[E], a: &[E], b: &[E], c: &[E]) -> [E; 2] {
+    E::weighted_zerocheck_t0_tinf(w, a, b, c)
 }
 
-/// `sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])` with lazy outer accumulation (`30` clmuls/pair;
-/// round-0 `T_inf` of a Gruen degree-3 zerocheck where `q_0 = q_1 = 0`).
-pub fn weighted_diff_products(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> BinExt {
-    assert!(a.len() == 2 * w.len() && b.len() == 2 * w.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 2 * w.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 30 * w.len() as u64);
-    dispatch!(weighted_diff_products(w, a, b))
+/// [`ChallengeField::weighted_diff_products`].
+pub fn weighted_diff_products<E: ChallengeField>(w: &[E], a: &[E], b: &[E]) -> E {
+    E::weighted_diff_products(w, a, b)
 }
 
-/// `dst[i] ^= s.mul_gf64(src[i])` (`5` clmuls/element, vectorized across all SIMD tiers).
-pub fn mul_gf64_add_slice(s: BinExt, src: &[GF2_64], dst: &mut [BinExt]) {
-    assert_eq!(src.len(), dst.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, dst.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * dst.len() as u64);
-    dispatch!(mul_gf64_add(s, src, dst))
+/// `dst[i] += s src[i]` for `GF(2^64)` `src`.
+pub fn mul_gf64_add_slice<E: ChallengeField>(s: E, src: &[GF2_64], dst: &mut [E]) {
+    E::mul_gf64_add_slice(s, src, dst)
 }
 
 /// Multilinear fold `dst[j] = src[2j] + r (src[2j] + src[2j + 1])` for `GF(2^64)` inputs.
-pub fn fold_gf64_slice(src: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
-    assert_eq!(src.len(), 2 * dst.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, dst.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * dst.len() as u64);
-    dispatch!(fold_gf64(src, r, dst))
+pub fn fold_gf64_slice<E: ChallengeField>(src: &[GF2_64], r: E, dst: &mut [E]) {
+    E::fold_gf64_slice(src, r, dst)
 }
 
 /// Row-pair fold `dst[i] = src0[i] + r (src0[i] + src1[i])`.
-pub fn fold_pair_slice(src0: &[BinExt], src1: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
-    assert!(src0.len() == dst.len() && src1.len() == dst.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
-    dispatch!(fold_pair(src0, src1, r, dst))
+pub fn fold_pair_slice<E: ChallengeField>(src0: &[E], src1: &[E], r: E, dst: &mut [E]) {
+    E::fold_pair_slice(src0, src1, r, dst)
 }
 
 /// Row-pair fold `dst[i] = src0[i] + r (src0[i] + src1[i])` for `GF(2^64)` rows.
-pub fn fold_pair_gf64_slice(src0: &[GF2_64], src1: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
-    assert!(src0.len() == dst.len() && src1.len() == dst.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, dst.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * dst.len() as u64);
-    dispatch!(fold_pair_gf64(src0, src1, r, dst))
+pub fn fold_pair_gf64_slice<E: ChallengeField>(src0: &[GF2_64], src1: &[GF2_64], r: E, dst: &mut [E]) {
+    E::fold_pair_gf64_slice(src0, src1, r, dst)
 }
 
 /// Multilinear fold `dst[j] = src[2j] + r (src[2j] + src[2j + 1])`.
-pub fn fold_slice(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
-    assert_eq!(src.len(), 2 * dst.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
-    dispatch!(fold(src, r, dst))
+pub fn fold_slice<E: ChallengeField>(src: &[E], r: E, dst: &mut [E]) {
+    E::fold_pairs(src, r, dst)
 }
 
 /// `dst[i] = s src[i]`.
-pub fn scale_slice(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
-    assert_eq!(src.len(), dst.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
-    dispatch!(scale(s, src, dst))
+pub fn scale_slice<E: ChallengeField>(s: E, src: &[E], dst: &mut [E]) {
+    E::scale_into(s, src, dst)
 }
 
 /// `dst[i] += s src[i]`.
-pub fn mul_add_slice(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
-    assert_eq!(src.len(), dst.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
-    dispatch!(mul_add(s, src, dst))
+pub fn mul_add_slice<E: ChallengeField>(s: E, src: &[E], dst: &mut [E]) {
+    E::mul_add_into(s, src, dst)
 }
 
-/// `[sum_i a[i] * b0[i], sum_i a[i] * b1[i]]` with shared `a` Karatsuba setup and single reduction.
-pub fn dot2_shared_lhs(a: &[BinExt], b0: &[BinExt], b1: &[BinExt]) -> [BinExt; 2] {
-    assert!(a.len() == b0.len() && a.len() == b1.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 2 * a.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 30 * a.len() as u64);
-    dispatch!(dot2_shared_lhs(a, b0, b1))
+/// `[sum_i a[i] b0[i], sum_i a[i] b1[i]]` with shared `a` setup and one reduction each.
+pub fn dot2_shared_lhs<E: ChallengeField>(a: &[E], b0: &[E], b1: &[E]) -> [E; 2] {
+    E::dot2_shared_lhs(a, b0, b1)
 }
 
-/// `[sum_i a[i] * b0[i], sum_i a[i] * b1[i], sum_i a[i] * b2[i]]` with shared `a` setup and single reduction.
-pub fn dot3_shared_lhs(a: &[BinExt], b0: &[BinExt], b1: &[BinExt], b2: &[BinExt]) -> [BinExt; 3] {
-    assert!(a.len() == b0.len() && a.len() == b1.len() && a.len() == b2.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 3 * a.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 45 * a.len() as u64);
-    dispatch!(dot3_shared_lhs(a, b0, b1, b2))
+/// `[sum_i a[i] b0[i], sum_i a[i] b1[i], sum_i a[i] b2[i]]` with shared `a` setup and one reduction each.
+pub fn dot3_shared_lhs<E: ChallengeField>(a: &[E], b0: &[E], b1: &[E], b2: &[E]) -> [E; 3] {
+    E::dot3_shared_lhs(a, b0, b1, b2)
 }
 
-/// Coset BaseFold codeword fold: `dst[k] = src[2k] ^ ((BinExt::from_gf64(tw(j_start + k)) ^ r) * (src[2k] ^ src[2k+1]))`.
-pub fn coset_fold_ext_slice(
-    src: &[BinExt],
-    r: BinExt,
-    lut: &[[GF2_64; 256]; 4],
-    j_start: usize,
-    dst: &mut [BinExt],
-) {
-    assert_eq!(src.len(), 2 * dst.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
-    dispatch!(coset_fold_ext(src, r, lut, j_start, dst))
+/// Coset BaseFold codeword fold: `dst[k] = src[2k] + (tw(j_start + k) + r) (src[2k] + src[2k+1])`.
+pub fn coset_fold_ext_slice<E: ChallengeField>(src: &[E], r: E, lut: &[[GF2_64; 256]; 4], j_start: usize, dst: &mut [E]) {
+    E::coset_fold_ext_slice(src, r, lut, j_start, dst)
 }
 
-/// Fused characteristic-2 linear blend `dst[i] = s_a.mul_gf64(a[i]) ^ (s_b * b[i])`.
-pub fn lerp_gf64_ext_slice(s_a: BinExt, a: &[GF2_64], s_b: BinExt, b: &[BinExt], dst: &mut [BinExt]) {
-    assert!(a.len() == dst.len() && b.len() == dst.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, dst.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 20 * dst.len() as u64);
-    dispatch!(lerp_gf64_ext(s_a, a, s_b, b, dst))
+/// `dst[i] = s_a a[i] + s_b b[i]`, `a` in `GF(2^64)`.
+pub fn lerp_gf64_ext_slice<E: ChallengeField>(s_a: E, a: &[GF2_64], s_b: E, b: &[E], dst: &mut [E]) {
+    E::lerp_gf64_ext_slice(s_a, a, s_b, b, dst)
 }
 
-/// Elementwise `dst[i] = a[i] * b[i]`.
-pub fn mul_slice(a: &[BinExt], b: &[BinExt], dst: &mut [BinExt]) {
-    assert!(a.len() == dst.len() && b.len() == dst.len());
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
-    dispatch!(mul_slice(a, b, dst))
+/// Elementwise `dst[i] = a[i] b[i]`.
+pub fn mul_slice<E: ChallengeField>(a: &[E], b: &[E], dst: &mut [E]) {
+    E::mul_slice(a, b, dst)
 }
 
 /// The `k = plan.folds()` folds of the fibers `first ..` of a `GF(2^64)` codeword ([`FiberFold`]):
 /// `dst[i]` from the symbols `code[i 2^k .. (i + 1) 2^k]` of fiber `first + i`.
-pub fn fold_fibers_gf64(plan: &FiberFold, first: usize, code: &[GF2_64], dst: &mut [BinExt]) {
-    assert_eq!(code.len(), dst.len() << plan.k);
-    let pairs = (dst.len() << (plan.k - 1)) as u64;
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, pairs);
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, pairs - dst.len() as u64);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * pairs + 15 * (pairs - dst.len() as u64));
-    dispatch!(fold_fibers_gf64(plan, first, code, dst))
+pub fn fold_fibers_gf64<E: ChallengeField>(plan: &FiberFold<E>, first: usize, code: &[GF2_64], dst: &mut [E]) {
+    E::fold_fibers_gf64(plan, first, code, dst)
 }
 
 /// [`fold_fibers_gf64`] of a codeword over the field.
-pub fn fold_fibers(plan: &FiberFold, first: usize, code: &[BinExt], dst: &mut [BinExt]) {
-    assert_eq!(code.len(), dst.len() << plan.k);
-    let products = ((dst.len() << plan.k) - dst.len()) as u64;
-    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, products);
-    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * products);
-    dispatch!(fold_fibers(plan, first, code, dst))
+pub fn fold_fibers<E: ChallengeField>(plan: &FiberFold<E>, first: usize, code: &[E], dst: &mut [E]) {
+    E::fold_fibers(plan, first, code, dst)
 }
 
 /// Elementwise `dst[i] = a[i] * b[i]` where the caller publicly guarantees `a[i].0[active_limbs..]`
@@ -3935,6 +4240,10 @@ pub fn wasm_simd128_parity_selfcheck() -> bool {
     }
     true
 }
+
+#[path = "ext192.rs"]
+mod k192;
+pub use k192::{BIN_EXT192_BYTES, BinExt192};
 
 #[cfg(test)]
 mod tests {
