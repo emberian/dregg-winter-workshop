@@ -97,10 +97,12 @@ def condRange (cd : Cond) : Option (E × Nat × Nat) :=
           (rangeOf (swapOp op) t v).map fun r => (b, r)
         else none
       | _ => none
+  | .call _ => none
 
 theorem condRange_spec {cd : Cond} {e : E} {lo hi : Nat} (h : condRange cd = some (e, lo, hi))
     (ρ : Env) : cd.holds ρ ↔ lo ≤ (e.eval ρ).toNat ∧ (e.eval ρ).toNat ≤ hi := by
   cases cd with
+  | call => simp [condRange] at h
   | jcc w32 op a b t =>
     unfold condRange at h
     cases w32

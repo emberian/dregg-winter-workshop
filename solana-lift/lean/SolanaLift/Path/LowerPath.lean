@@ -50,6 +50,7 @@ def atomsOf : E → List E → List E
 
 def condAtoms : Cond → List E → List E
   | .jcc _ _ a b _, l => atomsOf b (atomsOf a l)
+  | .call _, l => l
 
 /-! ## The path circuit -/
 
@@ -161,11 +162,7 @@ theorem checkConds_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hve
   | ins, c :: rest, hins, hK, hs => by
     unfold checkConds
     have hc := hs c List.mem_cons_self
-    simp only [CondSupported, Bool.and_eq_true] at hc
-    apply (compileCond_sound w ver ρ hver ins hins c (by
-      cases c
-      simp only [CondSupported, Bool.and_eq_true]
-      exact ⟨Supported_mono hK _ hc.1, Supported_mono hK _ hc.2⟩)).step
+    apply (compileCond_sound w ver ρ hver ins hins c (CondSupported_mono hK c hc)).step
     intro i ⟨hh, hg⟩
     refine (checkConds_sound w ver ρ hver K i rest hg.1 (fun k hk => hg.2 k (hK k hk))
       fun c' h => hs c' (List.mem_cons_of_mem _ h)).weaken fun r ⟨hr, hg'⟩ => ⟨?_, hg.trans hg'⟩

@@ -48,13 +48,15 @@ def restrict (keys : List UInt32) (sys : SyscallHandler) : SyscallHandler := fun
 /-- A restriction to `keys` keeps the symbolic executor's assumption on the executor keys `ks`
     it keeps. -/
 theorem sysOk_restrict {cfg : AgaveConfig} {sv : Trjitt.SvmSyscalls.SysvarTable} {keys ks : List UInt32}
-    {sys : SyscallHandler} (h : Decompile.Sym.SysOkOn ks cfg sv sys) (hk : ∀ k ∈ ks, k ∈ keys) :
-    Decompile.Sym.SysOkOn ks cfg sv (restrict keys sys) := by
+    {height : Nat} {cr : Trjitt.SvmSyscalls.Crypto}
+    {sys : SyscallHandler} (h : Decompile.Sym.SysOkOn ks cfg sv height cr sys) (hk : ∀ k ∈ ks, k ∈ keys) :
+    Decompile.Sym.SysOkOn ks cfg sv height cr (restrict keys sys) := by
   refine ⟨fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hpre => ?_,
     fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hz h1 h2 h4 => ?_,
     fun hm t hc' hcost hpre => ?_,
     fun key id size n cost hty hm t hc' hcost hout hloc b hf hsz => ?_,
-    fun hm t hc' hcost hout hdst buf o hres hov b hf => ?_⟩
+    fun hm t hc' hcost hout hdst buf o hres hov b hf => ?_, fun hm t hc' hcost => ?_,
+    fun hm t hc' hcost hd seeds pid hr hsz => ?_⟩
   · simpa [restrict, hk _ hm] using h.memcpy hm t hc' hcost hpre
   · simpa [restrict, hk _ hm] using h.memmove hm t hc' hcost hpre
   · simpa [restrict, hk _ hm] using h.memset hm t hc' hcost hpre
@@ -62,6 +64,8 @@ theorem sysOk_restrict {cfg : AgaveConfig} {sv : Trjitt.SvmSyscalls.SysvarTable}
   · simpa [restrict, hk _ hm] using h.log hm t hc' hcost hpre
   · simpa [restrict, hk _ hm] using h.typed key id size n cost hty hm t hc' hcost hout hloc b hf hsz
   · simpa [restrict, hk _ hm] using h.getSysvar hm t hc' hcost hout hdst buf o hres hov b hf
+  · simpa [restrict, hk _ hm] using h.stackHeight hm t hc' hcost
+  · simpa [restrict, hk _ hm] using h.create hm t hc' hcost hd seeds pid hr hsz
 
 /-- trjitt's machine configuration translates syscall slices as the runtime does for `p`: the same
     stack frame gaps and 4 KiB frames. `ProgRel` gives it for the verified program's

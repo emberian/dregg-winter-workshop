@@ -39,8 +39,10 @@ lane tests of `panzk-zkvm/tests/checked_lanes.rs`:
 open Trjitt Trjitt.Sbpf Trjitt.MainnetBench Trjitt.Decompile Trjitt.Decompile.Sym
 open Trjitt.Decompile.SplToken Trjitt.Decompile.Layout SolanaLift.Path
 
-def taken : Cond → Bool
-  | .jcc _ _ _ _ t => t
+/-- The direction a branch condition records; a call record is not a branch. -/
+def taken : Cond → Option Bool
+  | .jcc _ _ _ _ t => some t
+  | .call _ => none
 
 def eStr : E → String
   | .k v => s!"{v}"
@@ -56,10 +58,13 @@ def eStr : E → String
 def condStr : Cond → String
   | .jcc w32 c a b t =>
     s!"{if w32 then "jmp32" else "jmp64"} {reprStr c} ({eStr a}) ({eStr b}) taken={t}"
+  | .call c => s!"call record: {c.msg.length} message bytes, results from var {c.out}"
 
 
 def condHolds (ρ : Env) : Cond → Bool
   | .jcc w32 jc a b t => evalJcc w32 jc (a.eval ρ) (b.eval ρ) == t
+  | .call c => (ρ.crypto.sha256 (c.msgBytes ρ)).data == (c.digest ρ).data &&
+      c.curve.eval ρ == (if ρ.crypto.onCurve (c.digest ρ) then 1 else 0)
 
 /-- The words of lane `L` its definitions compute from the atom values `xs`: the steps of
 `Circuit.run`, each value kept in an array as `LoadedSlabCircuit::run` keeps them. Each step's
@@ -130,7 +135,7 @@ def main (args : List String) : IO UInt32 := do
   IO.println s!"input {b.size} bytes, {checkedKnown.length} known, instruction data at {checkedIx}"
   let probe := run cx (some (envOf c.prog b 0)) (fun _ => false) checkedBudget checkedFuel σ0 [] []
   let hints ← match probe with
-    | .ok (.exit _, _, conds) => pure (conds.reverse.map taken)
+    | .ok (.exit _, _, conds) => pure (conds.reverse.filterMap taken)
     | .ok (.next σ, _, _) => do
       IO.println s!"oracle run stopped at pc {σ.pc}"; return 1
     | .error e => do
