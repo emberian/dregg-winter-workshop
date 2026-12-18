@@ -364,7 +364,8 @@ impl Device {
     }
 
     /// Run `steps` as one submission and pass borrowed `HOST_CACHED` staging slices directly to `f`.
-    /// `DSIG_VK_TRAFFIC=1` prints every job that moves at least 64 KiB, with its caller's line.
+    /// `DSIG_VK_TRAFFIC=1` prints every job that moves at least 64 KiB, with its caller's line, its
+    /// wall time (staging, transfers, kernels and the wipe) and its timed kernel time.
     #[track_caller]
     pub(crate) fn run_with<R>(&self, steps: &[Step<'_>], f: impl FnOnce(&[&[u8]]) -> R) -> Result<R, Error> {
         let before = self.transfers.get();
@@ -388,13 +389,8 @@ impl Device {
             }
         }
         self.transfers.set(traffic);
-        if traffic_trace() {
-            let moved = traffic.since(&before);
-            if moved.upload_bytes + moved.download_bytes >= 1 << 16 {
-                let at = std::panic::Location::caller();
-                eprintln!("[vk] up {:>11} B  down {:>11} B  {}:{}", moved.upload_bytes, moved.download_bytes, at.file(), at.line());
-            }
-        }
+        let moved = traffic.since(&before);
+        let traced = (traffic_trace() && moved.upload_bytes + moved.download_bytes >= 1 << 16).then(std::time::Instant::now);
         let ops: Vec<Op<'_>> = steps
             .iter()
             .map(|s| match s {
@@ -435,6 +431,18 @@ impl Device {
         })?;
         if ts.is_some() {
             self.last_kernel_ns.set(ts);
+        }
+        if let Some(t0) = traced {
+            let at = std::panic::Location::caller();
+            let wall = t0.elapsed().as_secs_f64() * 1e3;
+            let kernel = ts.map_or(0.0, |ns| ns / 1e6);
+            eprintln!(
+                "[vk] up {:>11} B  down {:>11} B  {wall:8.2} ms wall {kernel:8.2} ms kernels  {}:{}",
+                moved.upload_bytes,
+                moved.download_bytes,
+                at.file(),
+                at.line()
+            );
         }
         Ok(out)
     }
