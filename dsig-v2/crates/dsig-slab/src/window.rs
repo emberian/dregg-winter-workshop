@@ -108,6 +108,54 @@ pub struct WindowProof {
     pub segs: Vec<SegProof>,
 }
 
+/// Where keyed runs sit in one runs segment (svmexec's layout: one segment per block, run by run in
+/// key order, each run's input its aligned buffer; a program's read-only data once, keyed by
+/// program). Keys are byte addresses of 8-byte cells: a run of `len` words from key `base` holds
+/// the cells `base, base + 8, ..`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunIndex {
+    seg: SegId,
+    /// `(base key, first word, words)`, ascending by key, the key ranges disjoint.
+    runs: Vec<(u64, usize, usize)>,
+    words: usize,
+}
+
+impl RunIndex {
+    /// Runs of the given lengths, laid one after another in ascending key order.
+    pub fn new(seg: SegId, mut runs: Vec<(u64, usize)>) -> Result<Self, WindowError> {
+        runs.sort_by_key(|&(k, _)| k);
+        let mut laid = Vec::with_capacity(runs.len());
+        let mut next = 0usize;
+        for (i, &(base, len)) in runs.iter().enumerate() {
+            let end = base.checked_add(8 * len as u64).ok_or(WindowError::Shape)?;
+            if runs.get(i + 1).is_some_and(|&(b, _)| b < end) {
+                return Err(WindowError::Shape);
+            }
+            laid.push((base, next, len));
+            next = next.checked_add(len).ok_or(WindowError::Shape)?;
+        }
+        Ok(Self { seg, runs: laid, words: next })
+    }
+
+    /// Words the runs take: the segment needs at least this many.
+    pub fn words(&self) -> usize {
+        self.words
+    }
+
+    /// The first word of each run, by its base key.
+    pub fn starts(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+        self.runs.iter().map(|&(k, s, _)| (k, s))
+    }
+
+    /// The window of `len` cells from `key`: inside one run and at a cell boundary.
+    pub fn window(&self, key: u64, len: usize) -> Option<At> {
+        let i = self.runs.partition_point(|&(b, _, _)| b <= key).checked_sub(1)?;
+        let (base, start, n) = self.runs[i];
+        let off = key - base;
+        (off % 8 == 0 && (off / 8) as usize + len <= n).then(|| At { seg: self.seg, at: start + (off / 8) as usize })
+    }
+}
+
 /// `r^e`.
 fn pow(r: BinExt, mut e: usize) -> BinExt {
     let (mut acc, mut base) = (BinExt::ONE, r);
@@ -403,6 +451,19 @@ mod tests {
         let runs = layout.id("runs").unwrap();
         words[layout.word_range(runs).start + 259] = 1;
         assert!(roundtrip_with(layout, words, co).is_err());
+    }
+
+    #[test]
+    fn run_index_finds_windows_inside_one_run() {
+        let seg = SegId(0);
+        let ix = RunIndex::new(seg, vec![(0x4_0000_0000 | 1 << 48, 10), (0x4_0000_0000, 4), (0x1_0000_0000, 3)]).unwrap();
+        assert_eq!(ix.words(), 17);
+        assert_eq!(ix.window(0x1_0000_0008, 2), Some(At { seg, at: 1 }));
+        assert_eq!(ix.window(0x4_0000_0000, 4), Some(At { seg, at: 3 }));
+        assert_eq!(ix.window(0x4_0000_0000, 5), None, "past its run");
+        assert_eq!(ix.window(0x4_0000_0004, 1), None, "inside a cell");
+        assert_eq!(ix.window((1 << 48) | 0x4_0000_0010, 8), Some(At { seg, at: 9 }));
+        assert!(RunIndex::new(seg, vec![(0, 2), (8, 1)]).is_err(), "overlapping runs");
     }
 
     #[test]
