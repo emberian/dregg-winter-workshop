@@ -4,6 +4,7 @@ import Dreggference.Evm.LowerArith
 import Dreggference.Evm.LowerBits
 import Dreggference.Evm.LowerKeccak
 import Dreggference.Evm.LowerBytes
+import Dreggference.Evm.LowerMem
 
 /-!
 # Lowering lifted EVM expressions to word-circuit limbs
@@ -29,11 +30,25 @@ computed, newest first, so a subterm that occurs again (the lifter's expressions
 exponential as trees) is found by `Inputs.find` and lowered once. `Inputs.find` compares through
 `Expr.decEqP`, which answers at once for two pointers to the same node.
 
-What the lowering does not take (an atom missing from `ins`, which is where a call data word at a
-computed offset lands: the path's plan holds atoms only for call data at literal offsets; a
-memory read the lifter did not resolve (`Data.mem`), until memory reads are published as records; a storage key missing from `L`,
-`EXP` by an operand, `BLOCKHASH`, `BLOBHASH`, `MLOAD` of more than 32 composed bytes, the return
-data size) emits `failRow`, a row no witness satisfies.
+**Memory.** A read of the symbolic memory that the lifter did not resolve (`Data.mem h b o l`)
+is lowered a 32-byte word at a time, at addresses that are multiples of 32: the form of the frame's
+read/write table, which is keyed by aligned words (`MemCheck`, `BlockTable`). A computed base is
+checked to be a multiple of 32 below `2^128` (`checkBaseW`, three AND rows), so every word address
+the lowering forms is aligned and the byte positions inside each word are literals. The word at an
+address (`memWordW`) is zero in the empty memory of frame entry; in a segment's entry memory
+(`Mem.entry`) it is a published record (address, word), the computed address checked equal to the
+published one (`Loads.mem`; the receiver discharges the word against its table, `LoadsHold.mem`);
+through a write it is the word beneath merged with the written bytes for the window word of the
+write that the address is (`memWinsW`, `mergeW`): decided by the addresses' form where it can be
+(`MAddr.same?`), else selected on the addresses' equality. The bytes are then taken from the words
+by wiring (`memChunkW`, `memPlaceW`, `compileWin`). The design is the aligned variant: an execution
+whose computed base is not a multiple of 32 below `2^128` is no witness of the template's circuit
+(the base check fails), never a wrong one; an unaligned variant (a second key over a public shape
+bit, with the in-word position a witnessed shift) is the other half of the design, not built.
+
+What the lowering does not take (an atom missing from `ins`, a storage key missing from `L`, a
+memory record missing from `L`, `EXP` by an operand, `BLOCKHASH`, `BLOBHASH`, `MLOAD` of more than
+32 composed bytes, the return data size) emits `failRow`, a row no witness satisfies.
 So the decision "everything on the path is lowered" is made during the one memoised lowering
 (`lowered`: the circuit holds no `failRow`), and `compileE_sound` needs no hypothesis about
 which operations occur: when every entry of `ins` and `L` holds in `env`, the returned limbs
@@ -47,95 +62,6 @@ open PanZk.Zkvm.Word256
 open Dreggference.Evm.SlabSolve (DivHint)
 set_option autoImplicit false
 
-deriving instance DecidableEq for Data
-deriving instance DecidableEq for Store
-
-/-! ## Equality that short-cuts on shared nodes -/
-
-/-- Decide `r`, which is `p ∧ q`, by deciding `p` and then, only if it holds, `q`. -/
-@[inline] def decAndThen {p q r : Prop} (h : r = (p ∧ q)) (dp : Decidable p)
-    (dq : Unit → Decidable q) : Decidable r :=
-  match dp with
-  | isFalse hp => isFalse fun hr => hp (cast h hr).1
-  | isTrue hp => match dq () with
-    | isFalse hq => isFalse fun hr => hq (cast h hr).2
-    | isTrue hq => isTrue (cast h.symm ⟨hp, hq⟩)
-
-/-- Decide `r`, which is `p`. -/
-@[inline] def decOf {p r : Prop} (h : r = p) (dp : Decidable p) : Decidable r :=
-  match dp with
-  | isFalse hp => isFalse fun hr => hp (cast h hr)
-  | isTrue hp => isTrue (cast h.symm hp)
-
-mutual
-/-- Equality of expressions that checks pointer equality first at every node
-(`withPtrEqDecEq`): comparing two graphs that share subterms costs the size of the graphs, not
-of the trees they denote. Constructors that differ fall to the derived instance, which answers
-on the constructors alone. -/
-def Expr.decEqP (a b : Expr) : Decidable (a = b) :=
-  withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) a b fun _ =>
-    match a, b with
-    | .lit n, .lit m => decOf (Expr.lit.injEq n m) inferInstance
-    | .arg b n, .arg b' m =>
-      decAndThen (Expr.arg.injEq b n b' m) (Expr.decEqP b b') fun _ => inferInstance
-    | .env n, .env m => decOf (Expr.env.injEq n m) inferInstance
-    | .obs n, .obs m => decOf (Expr.obs.injEq n m) inferInstance
-    | .rdsize n, .rdsize m => decOf (Expr.rdsize.injEq n m) inferInstance
-    | .op1 o x, .op1 o' x' =>
-      decAndThen (Expr.op1.injEq o x o' x') inferInstance fun _ => Expr.decEqP x x'
-    | .op2 o x y, .op2 o' x' y' =>
-      decAndThen (Expr.op2.injEq o x y o' x' y') inferInstance fun _ =>
-        decAndThen rfl (Expr.decEqP x x') fun _ => Expr.decEqP y y'
-    | .op3 o x y z, .op3 o' x' y' z' =>
-      decAndThen (Expr.op3.injEq o x y z o' x' y' z') inferInstance fun _ =>
-        decAndThen rfl (Expr.decEqP x x') fun _ =>
-          decAndThen rfl (Expr.decEqP y y') fun _ => Expr.decEqP z z'
-    | .keccak d, .keccak d' => decOf (Expr.keccak.injEq d d') (Data.decEqP d d')
-    | .load h k, .load h' k' =>
-      decAndThen (Expr.load.injEq h k h' k') (Store.decEqP h h') fun _ => Expr.decEqP k k'
-    | .word d, .word d' => decOf (Expr.word.injEq d d') (Data.decEqP d d')
-    | x, y => decEq x y
-/-- `Expr.decEqP` for byte strings. -/
-def Data.decEqP (a b : Data) : Decidable (a = b) :=
-  withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) a b fun _ =>
-    match a, b with
-    | .nil, .nil => isTrue rfl
-    | .cons x xs, .cons x' xs' =>
-      decAndThen (Data.cons.injEq x xs x' xs') (Expr.decEqP x x') fun _ => Data.decEqP xs xs'
-    | .part e s l xs, .part e' s' l' xs' =>
-      decAndThen (Data.part.injEq e s l xs e' s' l' xs') (Expr.decEqP e e') fun _ =>
-        decAndThen rfl inferInstance fun _ => decAndThen rfl inferInstance fun _ =>
-          Data.decEqP xs xs'
-    | .cd b o l xs, .cd b' o' l' xs' =>
-      decAndThen (Data.cd.injEq b o l xs b' o' l' xs') (Expr.decEqP b b') fun _ =>
-        decAndThen rfl inferInstance fun _ => decAndThen rfl inferInstance fun _ =>
-          Data.decEqP xs xs'
-    | .lit bs xs, .lit bs' xs' =>
-      decAndThen (Data.lit.injEq bs xs bs' xs') inferInstance fun _ => Data.decEqP xs xs'
-    | .rd j o l xs, .rd j' o' l' xs' =>
-      decAndThen (Data.rd.injEq j o l xs j' o' l' xs') inferInstance fun _ =>
-        decAndThen rfl inferInstance fun _ => decAndThen rfl inferInstance fun _ =>
-          Data.decEqP xs xs'
-    | .zeros l xs, .zeros l' xs' =>
-      decAndThen (Data.zeros.injEq l xs l' xs') inferInstance fun _ => Data.decEqP xs xs'
-    | x, y => decEq x y
-/-- `Expr.decEqP` for stores. -/
-def Store.decEqP (a b : Store) : Decidable (a = b) :=
-  withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) a b fun _ =>
-    match a, b with
-    | .init, .init => isTrue rfl
-    | .write h k v, .write h' k' v' =>
-      decAndThen (Store.write.injEq h k v h' k' v') (Store.decEqP h h') fun _ =>
-        decAndThen rfl (Expr.decEqP k k') fun _ => Expr.decEqP v v'
-    | x, y => decEq x y
-end
-
-/-- Boolean equality of expressions through `Expr.decEqP`. -/
-def Expr.beqP (a b : Expr) : Bool := @decide (a = b) (Expr.decEqP a b)
-
-theorem Expr.beqP_eq (a b : Expr) : a.beqP b = decide (a = b) :=
-  Bool.eq_iff_iff.mpr ⟨fun h => decide_eq_true (@of_decide_eq_true _ (Expr.decEqP a b) h),
-    fun h => @decide_eq_true _ (Expr.decEqP a b) (of_decide_eq_true h)⟩
 
 /-! ## Expressions -/
 
@@ -202,6 +128,10 @@ offset and the limbs of the published base and word. -/
 structure Loads where
   st : List (Expr × List SlabLin × List SlabLin) := []
   cd : List ((Expr × Nat) × List SlabLin × List SlabLin) := []
+  /-- Memory words read from a segment's entry memory (`Mem.entry`): the snapshot, the address's
+  form (base expression, or none for base zero, and displacement), and the limbs of the published
+  address and word. -/
+  mem : List ((Nat × Option Expr × Nat) × List SlabLin × List SlabLin) := []
 
 def Loads.find (L : Loads) (k : Expr) : Option (List SlabLin × List SlabLin) :=
   (L.st.find? fun p => p.1.beqP k).map (·.2)
@@ -234,6 +164,29 @@ theorem Loads.findCd_mem {L : Loads} {b : Expr} {o : Nat} {kc vc : List SlabLin}
   obtain ⟨rfl, rfl⟩ := hp
   exact hm
 
+/-- Pointer-first equality of optional expressions. -/
+def optBeqP : Option Expr → Option Expr → Bool
+  | none, none => true
+  | some x, some y => x.beqP y
+  | _, _ => false
+
+/-- The entry memory record of snapshot `b` at the address of form `be`, `d`. -/
+def Loads.findMem (L : Loads) (b : Nat) (be : Option Expr) (d : Nat) :
+    Option (List SlabLin × List SlabLin) :=
+  (L.mem.find? fun p => p.1.1 == b && optBeqP p.1.2.1 be && p.1.2.2 == d).map (·.2)
+
+theorem Loads.findMem_mem {L : Loads} {b : Nat} {be : Option Expr} {d : Nat} {kc vc : List SlabLin}
+    (h : L.findMem b be d = some (kc, vc)) : ∃ be' d', ((b, be', d'), kc, vc) ∈ L.mem := by
+  unfold Loads.findMem at h
+  obtain ⟨⟨⟨b', be', d'⟩, kc', vc'⟩, hf, he⟩ := Option.map_eq_some_iff.mp h
+  simp only [Prod.mk.injEq] at he
+  obtain ⟨rfl, rfl⟩ := he
+  have hm := List.mem_of_find?_eq_some hf
+  have hp := List.find?_some hf
+  simp only [Bool.and_eq_true, beq_iff_eq] at hp
+  obtain ⟨⟨rfl, _⟩, _⟩ := hp
+  exact ⟨be', d', hm⟩
+
 /-- What the published words of `L` claim of `env`: storage at entry holds each published word
 at its published key, and each published call data word is the call's 32 bytes from its
 published base plus its offset. -/
@@ -242,6 +195,8 @@ structure LoadsHold (w : Nat → BitVec 64) (env : Env) (L : Loads) : Prop where
     (env.store (Nat.toU256 (linsVal w kc))).toNat = linsVal w vc
   cd : ∀ b o kc vc, ((b, o), kc, vc) ∈ L.cd → kc.length = 4 ∧ vc.length = 4 ∧
     (Bytes.toU256 (env.ctx.calldata.sliceD (linsVal w kc + o) 32 0)).toNat = linsVal w vc
+  mem : ∀ b be d kc vc, ((b, be, d), kc, vc) ∈ L.mem → kc.length = 4 ∧ vc.length = 4 ∧
+    linsVal w vc = (memWord env (.entry b) (linsVal w kc)).toNat
 
 /-! ## One node over its operands' limbs -/
 
@@ -464,6 +419,7 @@ def argsW (L : Loads) (b : Expr) (bl : List SlabLin) : Memo → Nat → Nat → 
     let m' ← argW L b bl m c
     argsW L b bl m' (c + 32) n
 
+
 /-! ## The lowering -/
 
 mutual
@@ -507,7 +463,7 @@ def compileE (L : Loads) (m : Memo) (e : Expr) : SlabM (List SlabLin × Memo) :=
       return (r, rd.2.add (.keccak d) r [])
     | .word d =>
       if d.size ≤ 32 then do
-        let r ← compileWord L m d
+        let r ← compileWin L m d 0 d.size 0
         return (r.1, r.2.add (.word d) r.1 [])
       else do failW; pure (litLins 0, m)
     | .arg b o => do
@@ -517,10 +473,11 @@ def compileE (L : Loads) (m : Memo) (e : Expr) : SlabM (List SlabLin × Memo) :=
       | some ls => pure (ls, m')
       | none => do failW; pure (litLins 0, m)
     | _ => do failW; pure (litLins 0, m)
-termination_by sizeOf e
+termination_by (sizeOf e, 2)
 /-- The message words of a byte string from byte `o`, placed at their byte offsets (the layout's
 `pl`): each word or piece of a word as its big-endian bytes, call data and return data from the
-atom words that hold them; literal bytes and zeros are the layout's constants (`Data.cbytes`). -/
+atom words that hold them, memory from its words (`memPlaceW`); literal bytes and zeros are the
+layout's constants (`Data.cbytes`). -/
 def compileData (L : Loads) (m : Memo) (o : Nat) (d : Data) : SlabM (List (Nat × Nat) × Memo) :=
   match d with
   | .nil => pure ([], m)
@@ -546,50 +503,147 @@ def compileData (L : Loads) (m : Memo) (o : Nat) (d : Data) : SlabM (List (Nat �
     return (p ++ rs.1, rs.2)
   | .lit bs xs => compileData L m (o + bs.length) xs
   | .zeros l xs => compileData L m (o + l) xs
-  | .mem _ _ _ _ _ => do failW; pure ([], m)
-termination_by sizeOf d
-/-- The limbs of the number the bytes of `d` spell, for `d` of at most 32 bytes: each piece
-shifted into place (`pieceW`, wiring) and added. Call data bytes and return data bytes are read
-from the atom words that hold them (`.arg o`, `.word (.rd j o 32 .nil)`). -/
-def compileWord (L : Loads) (m : Memo) (d : Data) : SlabM (List SlabLin × Memo) :=
+  | .mem h b c l xs => do
+    let rb ← memBase L m b
+    if rb.2.1 + c + l < 2 ^ 127 then do
+      let r ← memPlaceW L rb.2.2 h rb.1 (rb.2.1 + c) o l
+      let rs ← compileData L r.2 (o + l) xs
+      return (r.1 ++ rs.1, rs.2)
+    else do failW; pure ([], m)
+termination_by (sizeOf d, 2)
+/-- The limbs of the number the `n` bytes of `d` from byte `a` spell (zero past its end), times
+`256^sh`, for `n + sh ≤ 32`: each piece's bytes as a piece of the word that holds them (`pieceW`,
+wiring) and added. Call data and return data bytes are read from the atom words that hold them,
+memory bytes from its words (`memChunkW`). -/
+def compileWin (L : Loads) (m : Memo) (d : Data) (a n sh : Nat) : SlabM (List SlabLin × Memo) :=
+  if n = 0 then pure (litLins 0, m) else
   match d with
   | .nil => pure (litLins 0, m)
-  | .cons x xs => do
-    let rx ← compileE L m x
-    let v ← pieceW rx.1 0 32 xs.size
-    let rs ← compileWord L rx.2 xs
-    let r ← addW v rs.1
-    return (r, rs.2)
-  | .part x s l xs => do
-    let rx ← compileE L m x
-    let v ← pieceW rx.1 s l xs.size
-    let rs ← compileWord L rx.2 xs
-    let r ← addW v rs.1
-    return (r, rs.2)
-  | .lit bs xs => do
-    let rs ← compileWord L m xs
-    let r ← addW (litLins (Bytes.toNat bs * 256 ^ xs.size)) rs.1
-    return (r, rs.2)
-  | .zeros _ xs => compileWord L m xs
-  | .cd b o l xs => do
+  | .cons x xs =>
+    if 32 ≤ a then compileWin L m xs (a - 32) n sh else do
+      let rx ← compileE L m x
+      let v ← pieceW rx.1 a (min n (32 - a)) (n - min n (32 - a) + sh)
+      winRest L rx.2 xs v (n - min n (32 - a)) sh
+  | .part x s l xs =>
+    if l ≤ a then compileWin L m xs (a - l) n sh else do
+      let rx ← compileE L m x
+      let v ← pieceW rx.1 (s + a) (min n (l - a)) (n - min n (l - a) + sh)
+      winRest L rx.2 xs v (n - min n (l - a)) sh
+  | .cd b c l xs =>
+    if l ≤ a then compileWin L m xs (a - l) n sh else do
+      let rb ← compileE L m b
+      let m' ← argW L b rb.1 rb.2 (c + a)
+      match m'.ins.find (.arg b (c + a)) with
+      | some ls => do
+        let v ← pieceW ls 0 (min n (l - a)) (n - min n (l - a) + sh)
+        winRest L m' xs v (n - min n (l - a)) sh
+      | none => do failW; pure (litLins 0, m)
+  | .rd j c l xs =>
+    if l ≤ a then compileWin L m xs (a - l) n sh else
+      match m.ins.find (.word (.rd j (c + a) 32 .nil)) with
+      | some ls => do
+        let v ← pieceW ls 0 (min n (l - a)) (n - min n (l - a) + sh)
+        winRest L m xs v (n - min n (l - a)) sh
+      | none => do failW; pure (litLins 0, m)
+  | .lit bs xs =>
+    if bs.length ≤ a then compileWin L m xs (a - bs.length) n sh else
+      winRest L m xs (litLins (Bytes.toNat (Jaune.List.sliceD bs a (min n (bs.length - a)) 0) *
+        256 ^ (n - min n (bs.length - a) + sh))) (n - min n (bs.length - a)) sh
+  | .zeros l xs =>
+    if l ≤ a then compileWin L m xs (a - l) n sh else
+      if n - min n (l - a) = 0 then pure (litLins 0, m) else compileWin L m xs 0 (n - min n (l - a)) sh
+  | .mem h b c l xs =>
+    if l ≤ a then compileWin L m xs (a - l) n sh else do
+      let rb ← memBase L m b
+      if rb.2.1 + c + l < 2 ^ 127 then do
+        let v ← memChunkW L rb.2.2 h rb.1 (rb.2.1 + c + a) (min n (l - a)) (n - min n (l - a) + sh)
+        winRest L v.2 xs v.1 (n - min n (l - a)) sh
+      else do failW; pure (litLins 0, m)
+termination_by (sizeOf d, 2)
+/-- A piece's limbs `v` followed by the first `r` bytes of `xs`, times `256^sh`. -/
+def winRest (L : Loads) (m : Memo) (xs : Data) (v : List SlabLin) (r sh : Nat) :
+    SlabM (List SlabLin × Memo) :=
+  if r = 0 then pure (v, m) else do
+    let rs ← compileWin L m xs 0 r sh
+    let s ← addW v rs.1
+    return (s, rs.2)
+termination_by (sizeOf xs, 3)
+/-- A memory read's base: a literal as displacement, any other word lowered and checked usable as
+an address (`checkBaseW`). -/
+def memBase (L : Loads) (m : Memo) (b : Expr) : SlabM (Option (Expr × List SlabLin) × Nat × Memo) :=
+  match b.litOf? with
+  | some n => pure (none, n % W, m)
+  | none => do
     let rb ← compileE L m b
-    let m' ← argW L b rb.1 rb.2 o
-    match m'.ins.find (.arg b o) with
-    | some ls => do
-      let v ← pieceW ls 0 l xs.size
-      let rs ← compileWord L m' xs
-      let r ← addW v rs.1
-      return (r, rs.2)
+    checkBaseW rb.1
+    pure (some (b, rb.1), 0, rb.2)
+termination_by (sizeOf b, 3)
+/-- **A memory word** at an aligned address `a` (limbs `al`): zero in the empty memory; a published
+entry word, its address checked against the record's, in a segment's entry memory; through a
+write, the word beneath merged with the written bytes for the window word of the write that `a`
+is (`memWinsW`). -/
+def memWordW (L : Loads) (m : Memo) (h : Mem) (a : MAddr) (al : List SlabLin) :
+    SlabM (List SlabLin × Memo) :=
+  match h with
+  | .zero => pure (litLins 0, m)
+  | .entry b => match L.findMem b (a.base.map (·.1)) a.disp with
+    | some (kc, vc) => do
+      assertLins al kc
+      pure (vc, m)
     | none => do failW; pure (litLins 0, m)
-  | .rd j o l xs => match m.ins.find (.word (.rd j o 32 .nil)) with
-    | some ls => do
-      let v ← pieceW ls 0 l xs.size
-      let rs ← compileWord L m xs
-      let r ← addW v rs.1
-      return (r, rs.2)
-    | none => do failW; pure (litLins 0, m)
-  | .mem _ _ _ _ _ => do failW; pure (litLins 0, m)
-termination_by sizeOf d
+  | .write h' c o d => do
+    let ro ← memWordW L m h' a al
+    let rc ← memBase L ro.2 c
+    if rc.2.1 + o + d.size < 2 ^ 127 then
+      memWinsW L rc.2.2 d ro.1 a al rc.1 (32 * ((rc.2.1 + o) / 32)) ((rc.2.1 + o) % 32)
+        (List.range (winCount ((rc.2.1 + o) % 32) d.size)) ro.1
+    else do failW; pure (litLins 0, m)
+termination_by (sizeOf h, 0)
+/-- Over the window words `ks` of a write of `d` at window base `wb + wd0` and byte `s`: the word
+`old` merged for the window word the address `a` is, else `acc`. A window word decided different
+from `a` by form is skipped, one decided equal taken; any other is selected on the addresses'
+equality. -/
+def memWinsW (L : Loads) (m : Memo) (d : Data) (old : List SlabLin) (a : MAddr) (al : List SlabLin)
+    (wb : Option (Expr × List SlabLin)) (wd0 s : Nat) :
+    List Nat → List SlabLin → SlabM (List SlabLin × Memo)
+  | [], acc => pure (acc, m)
+  | k :: ks, acc =>
+    match a.same? ⟨wb, wd0 + 32 * k⟩ with
+    | some false => memWinsW L m d old a al wb wd0 s ks acc
+    | sm => do
+      let rw ← compileWin L m d (32 * k + winLo s k - s) (winHi s d.size k - winLo s k)
+        (32 - winHi s d.size k)
+      let mg ← mergeW old rw.1 (winLo s k) (winHi s d.size k)
+      let acc' ← match sm with
+        | some true => pure mg
+        | _ => do
+          let wl ← addrW ⟨wb, wd0 + 32 * k⟩
+          readThroughW al wl mg acc
+      memWinsW L rw.2 d old a al wb wd0 s ks acc'
+termination_by ks _ => (sizeOf d, 4 + ks.length)
+/-- The `t ≤ 32` bytes of memory `h` from `bo + c` (`bo` a checked base or zero), times `256^sh`:
+from the word at `bo + 32 ⌊c/32⌋`, and the next where they run past it. -/
+def memChunkW (L : Loads) (m : Memo) (h : Mem) (bo : Option (Expr × List SlabLin)) (c t sh : Nat) :
+    SlabM (List SlabLin × Memo) := do
+  let a0 ← addrW ⟨bo, 32 * (c / 32)⟩
+  let w0 ← memWordW L m h ⟨bo, 32 * (c / 32)⟩ a0
+  let p0 ← pieceW w0.1 (c % 32) (min t (32 - c % 32)) (t - min t (32 - c % 32) + sh)
+  if t - min t (32 - c % 32) = 0 then pure (p0, w0.2) else do
+    let a1 ← addrW ⟨bo, 32 * (c / 32) + 32⟩
+    let w1 ← memWordW L w0.2 h ⟨bo, 32 * (c / 32) + 32⟩ a1
+    let p1 ← pieceW w1.1 0 (t - min t (32 - c % 32)) sh
+    let r ← addW p0 p1
+    pure (r, w1.2)
+termination_by (sizeOf h, 1)
+/-- The `l` bytes of memory `h` from `bo + c`, placed from byte `o`, 32 at a time. -/
+def memPlaceW (L : Loads) (m : Memo) (h : Mem) (bo : Option (Expr × List SlabLin)) (c o l : Nat) :
+    SlabM (List (Nat × Nat) × Memo) :=
+  if l = 0 then pure ([], m) else do
+    let r ← memChunkW L m h bo c (min l 32) (32 - min l 32)
+    let p ← placePieceW o r.1 0 (min l 32)
+    let rs ← memPlaceW L r.2 h bo (c + 32) (o + 32) (l - min l 32)
+    return (p ++ rs.1, rs.2)
+termination_by (sizeOf h, 2 + l)
 end
 
 /-- Every entry's limbs hold its expression's value. -/
@@ -938,7 +992,6 @@ theorem readThroughW_sound (w : Nat → BitVec 64) {key k' v' old : List SlabLin
   · rw [if_pos (hb.mpr hxk)] at hr; rw [if_pos hxk]; exact hr
   · rw [if_neg (fun h' => hxk (hb.mp h'))] at hr; rw [if_neg hxk]; exact hr
 
-
 theorem compileE_cases (w : Nat → BitVec 64) (env : Env) (L : Loads) (m : Memo)
     (hm : MemoHold w env m) (e : Expr)
     (hnode : m.ins.find e = none → SlabSound w (compileE L m e) (Compiled w env m e)) :
@@ -956,11 +1009,23 @@ def DataCompiled (w : Nat → BitVec 64) (env : Env) (m : Memo) (o : Nat) (d : D
   (∀ p, TrieKeccak.placed w r.1 p ^^^ atB o d.cbytes p = atB o (d.bytes env) p) ∧
     MemoHold w env r.2 ∧ m.keys ⊆ r.2.keys
 
-/-- What `compileWord m d` returns: limbs of the number `d`'s bytes spell, and a memo whose
-entries hold and whose keys include `m`'s. -/
-def WordCompiled (w : Nat → BitVec 64) (env : Env) (m : Memo) (d : Data)
+/-- Limbs holding `v`, and a memo whose entries hold and whose keys include `m`'s. -/
+abbrev Gives (w : Nat → BitVec 64) (env : Env) (m : Memo) (v : U256) (r : List SlabLin × Memo) : Prop :=
+  Holds w r.1 v ∧ MemoHold w env r.2 ∧ m.keys ⊆ r.2.keys
+
+/-- What `compileWin m d a n sh` returns: limbs of the number the `n` bytes of `d` from `a` spell,
+times `256^sh`. -/
+abbrev WinCompiled (w : Nat → BitVec 64) (env : Env) (m : Memo) (d : Data) (a n sh : Nat)
     (r : List SlabLin × Memo) : Prop :=
-  Holds w r.1 (Nat.toU256 (Bytes.toNat (d.bytes env))) ∧ MemoHold w env r.2 ∧ m.keys ⊆ r.2.keys
+  Gives w env m (Nat.toU256 (Bytes.toNat (Jaune.List.sliceD (d.bytes env) a n 0) * 256 ^ sh)) r
+
+/-- What `memBase m b` returns: a checked base or none, and a displacement, that add to `b`'s value. -/
+abbrev BaseOk (w : Nat → BitVec 64) (env : Env) (m : Memo) (b : Expr)
+    (r : Option (Expr × List SlabLin) × Nat × Memo) : Prop :=
+  (∀ e bl, r.1 = some (e, bl) →
+    Holds w bl (e.eval env) ∧ (e.eval env).toNat % 32 = 0 ∧ (e.eval env).toNat < 2 ^ 128) ∧
+  (r.1.elim 0 fun p => (p.1.eval env).toNat) + r.2.1 = (b.eval env).toNat ∧
+  MemoHold w env r.2.2 ∧ m.keys ⊆ r.2.2.keys
 
 /-- The first `l` bytes of a 32-byte word read from bytes are the first `l` of those bytes. -/
 theorem toNat_sliceD_word (cd : Bytes) (o l : Nat) (hl : l ≤ 32) :
@@ -968,20 +1033,91 @@ theorem toNat_sliceD_word (cd : Bytes) (o l : Nat) (hl : l ≤ 32) :
       Bytes.toNat (Jaune.List.sliceD cd o l 0) := by
   rw [toBytes_toU256 _ (length_sliceD cd o 32), sliceD_head cd o l hl]
 
-theorem word_add {w : Nat → BitVec 64} {v r : List SlabLin} {P R : Nat} {m : Nat}
-    (hv : Holds w v (Nat.toU256 (P * 256 ^ m))) (hr : Holds w r (Nat.toU256 R))
-    (hR : R < 256 ^ m) (hlt : P * 256 ^ m + R < 2 ^ 256) :
-    SlabSound w (addW v r) (fun s => Holds w s (Nat.toU256 (P * 256 ^ m + R))) := by
-  refine (addW_sound w v r (by rw [hv.1, hr.1])).weaken fun s ⟨hl, hs⟩ => ⟨by rw [hl, hv.1], ?_⟩
-  have hP : P * 256 ^ m < 2 ^ 256 := by omega
-  have hR' : R < 2 ^ 256 := by omega
-  rw [hs, hv.1, hv.2, hr.2, toNat_lit_small hP, toNat_lit_small hR', toNat_lit_small hlt,
-    Nat.mod_eq_of_lt (by simpa using hlt)]
-
 theorem bytes_lt (env : Env) (d : Data) (hd : d.size ≤ 32) : Bytes.toNat (d.bytes env) < 2 ^ 256 := by
   have := Bytes.toNat_lt_of_length_le (show (d.bytes env).length ≤ 32 by rw [Data.length_bytes]; exact hd)
   exact Nat.lt_of_lt_of_le this (by decide)
 
+theorem sliceD_app_skip (P R : Bytes) (a n : Nat) (h : P.length ≤ a) :
+    Jaune.List.sliceD (P ++ R) a n 0 = Jaune.List.sliceD R (a - P.length) n 0 := by
+  rw [sliceD_eq_map, sliceD_eq_map]
+  apply List.map_congr_left; intro k _
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_append_right (show P.length ≤ a + k by omega)]
+  congr 2; omega
+
+theorem sliceD_app_take (P R : Bytes) (a n : Nat) (h : a < P.length) :
+    Jaune.List.sliceD (P ++ R) a n 0 = Jaune.List.sliceD P a (min n (P.length - a)) 0 ++
+      Jaune.List.sliceD R 0 (n - min n (P.length - a)) 0 := by
+  rw [sliceD_eq_map, sliceD_eq_map, sliceD_eq_map]
+  conv => lhs; rw [show n = min n (P.length - a) + (n - min n (P.length - a)) by omega, List.range_add,
+    List.map_append, List.map_map]
+  congr 1
+  · apply List.map_congr_left; intro k hk
+    have := List.mem_range.mp hk
+    simp only [List.getD_eq_getElem?_getD, List.getElem?_append_left (show a + k < P.length by omega)]
+  · apply List.map_congr_left; intro k hk
+    have := List.mem_range.mp hk
+    simp only [Function.comp, List.getD_eq_getElem?_getD]
+    rw [List.getElem?_append_right (by omega)]
+    congr 2; omega
+
+theorem sliceD_sliceD (X : Bytes) (s l a t : Nat) (h : a + t ≤ l) :
+    Jaune.List.sliceD (Jaune.List.sliceD X s l 0) a t 0 = Jaune.List.sliceD X (s + a) t 0 := by
+  rw [sliceD_eq_map, sliceD_eq_map, sliceD_eq_map]
+  apply List.map_congr_left; intro k hk
+  have := List.mem_range.mp hk
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range (show a + k < l by omega),
+    Option.map_some, Option.getD_some, Nat.add_assoc]
+
+theorem sliceD_replicate0 (l a t : Nat) (h : a + t ≤ l) :
+    Jaune.List.sliceD (List.replicate l (0 : UInt8)) a t 0 = List.replicate t 0 := by
+  rw [sliceD_eq_map]
+  apply List.ext_getElem
+  · simp
+  · intro i h1 h2
+    simp only [List.length_map, List.length_range] at h1
+    simp [List.getD_eq_getElem?_getD, List.getElem?_replicate, show a + i < l by omega]
+
+theorem num_lt (X : Bytes) (sh : Nat) (h : X.length + sh ≤ 32) :
+    Bytes.toNat X * 256 ^ sh < 256 ^ (X.length + sh) := by
+  rw [Nat.pow_add]
+  exact Nat.mul_lt_mul_of_pos_right (Bytes.toNat_lt X) (Nat.pow_pos (by decide))
+
+theorem pow_le_256 {k : Nat} (h : k ≤ 32) : (256 : Nat) ^ k ≤ 2 ^ 256 := by
+  rw [show (2 : Nat) ^ 256 = 256 ^ 32 by rw [← pow8]]
+  exact Nat.pow_le_pow_right (by decide) h
+
+theorem toU256_inj_small {x y : Nat} (hx : x < 2 ^ 256) (hy : y < 2 ^ 256) :
+    Nat.toU256 x = Nat.toU256 y ↔ x = y := by
+  constructor
+  · intro h
+    have := congrArg U256.toNat h
+    rwa [toNat_lit_small hx, toNat_lit_small hy] at this
+  · intro h; rw [h]
+
+theorem memWord_zero (env : Env) (p : Nat) : (memWord env .zero p).toNat = 0 := by
+  unfold memWord
+  rw [Bytes.toU256_toNat _ (by rw [length_memBytes])]
+  have : memBytes env .zero p 32 = List.replicate 32 0 := by
+    simp only [memBytes, Mem.byte]
+    rw [List.map_const', List.length_range]
+  rw [this, toNat_rep0]
+
+/-- A number of `t` bytes, times `256^(32-t)`, has those bytes first. -/
+theorem sliceD_toBytes_top (bs : Bytes) (h : bs.length ≤ 32) :
+    Jaune.List.sliceD (Nat.toU256 (Bytes.toNat bs * 256 ^ (32 - bs.length))).toBytes 0 bs.length 0 = bs := by
+  have hl : (bs ++ List.replicate (32 - bs.length) (0 : UInt8)).length = 32 := by simp; omega
+  have e : Nat.toU256 (Bytes.toNat bs * 256 ^ (32 - bs.length)) =
+      Bytes.toU256 (bs ++ List.replicate (32 - bs.length) 0) := by
+    rw [Bytes.toU256_eq _ (by omega), toNat_app, toNat_rep0, List.length_replicate, Nat.add_zero]
+  rw [e, toBytes_toU256 _ hl, sliceD_eq_map]
+  apply List.ext_getElem
+  · simp
+  · intro i h1 h2
+    simp only [List.length_map, List.length_range] at h1
+    simp [List.getD_eq_getElem?_getD, List.getElem?_append_left h1, List.getElem?_eq_getElem h1]
+
+theorem sliceD_zero {α : Type} (xs : List α) (s : Nat) (d : α) : Jaune.List.sliceD xs s 0 d = [] := by
+  rw [sliceD_eq_map]; rfl
 mutual
 /-- **The lowering of an expression.** From a memo and entry reads whose entries hold in `env`:
 the returned limbs hold the expression's value, every entry of the returned memo holds, and its
@@ -1049,12 +1185,12 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : Loa
     dsimp only
     split
     · next hd =>
-      apply (compileWord_sound w env L hL m hm d hd).step; intro r ⟨hr, hmr, hk⟩
+      apply (compileWin_sound w env L hL m hm d 0 d.size 0 (by omega)).step; intro r ⟨hr, hmr, hk⟩
       apply SlabSound.pure
       refine Compiled.node [] hmr hk ?_
       show Holds w r.1 (Bytes.toU256 (d.bytes env))
       rw [Bytes.toU256_eq _ (by rw [Data.length_bytes]; exact hd)]
-      exact hr
+      rwa [sliceD_full _ (Data.length_bytes env d), Nat.pow_zero, Nat.mul_one] at hr
     · exact (failW_sound w).step fun _ h => h.elim
   | .arg b o =>
     rw [compileE.eq_def, hf]
@@ -1068,7 +1204,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : Loa
   | .env _ | .obs _ | .rdsize _ =>
     rw [compileE.eq_def, hf]
     exact (failW_sound w).step fun _ h => h.elim
-termination_by sizeOf e
+termination_by (sizeOf e, 2)
 /-- The lowering of a byte string from byte `o`. -/
 theorem compileData_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L)
     (m : Memo) (hm : MemoHold w env m) (o : Nat) (d : Data) :
@@ -1164,123 +1300,429 @@ theorem compileData_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : 
       atB o (List.replicate l 0 ++ xs.bytes env) p
     rw [atB_append, atB_append, atB_replicate, List.length_replicate, UInt8.zero_xor,
       UInt8.zero_xor, hrs p]
-  | .mem _ _ _ _ _ =>
+  | .mem h b c l xs =>
     rw [compileData.eq_def]
-    exact (failW_sound w).step fun _ h => h.elim
-termination_by sizeOf d
-/-- The lowering of a word composed of byte pieces. -/
-theorem compileWord_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L)
-    (m : Memo) (hm : MemoHold w env m) (d : Data) (hd : d.size ≤ 32) :
-    SlabSound w (compileWord L m d) (WordCompiled w env m d) := by
-  match d with
-  | .nil =>
-    rw [compileWord.eq_def]
-    exact SlabSound.pure w _ ⟨⟨rfl, by rw [linsVal_litLins]; rfl⟩, hm, List.Subset.refl _⟩
-  | .cons x xs =>
-    have hs : Data.size (.cons x xs) = 32 + xs.size := rfl
-    rw [compileWord.eq_def]
-    apply (compileE_sound w env L hL m hm x).step; intro rx hrx
-    apply (pieceW_sound w hrx.holds 0 32 xs.size (by omega)).step; intro v hv
-    apply (compileWord_sound w env L hL rx.2 hrx.memo xs (by omega)).step; intro rs ⟨hrs, hmr, hk⟩
-    rw [sliceD_full _ (U256.length_toBytes _)] at hv
-    have hR := Bytes.toNat_lt (xs.bytes env)
-    rw [Data.length_bytes] at hR
-    have hb : Bytes.toNat ((Data.cons x xs).bytes env) =
-        Bytes.toNat (x.eval env).toBytes * 256 ^ xs.size + Bytes.toNat (xs.bytes env) := by
-      show Bytes.toNat ((x.eval env).toBytes ++ xs.bytes env) = _
-      rw [toNat_app, Data.length_bytes]
-    apply (word_add hv hrs hR (hb ▸ bytes_lt env _ hd)).step; intro r hr
-    exact SlabSound.pure w _ ⟨hb ▸ hr, hmr, hrx.keys.trans hk⟩
-  | .part x s l xs =>
-    have hs : Data.size (.part x s l xs) = l + xs.size := rfl
-    rw [compileWord.eq_def]
-    apply (compileE_sound w env L hL m hm x).step; intro rx hrx
-    apply (pieceW_sound w hrx.holds s l xs.size (by omega)).step; intro v hv
-    apply (compileWord_sound w env L hL rx.2 hrx.memo xs (by omega)).step; intro rs ⟨hrs, hmr, hk⟩
-    have hR := Bytes.toNat_lt (xs.bytes env)
-    rw [Data.length_bytes] at hR
-    have hb : Bytes.toNat ((Data.part x s l xs).bytes env) =
-        Bytes.toNat (Jaune.List.sliceD (x.eval env).toBytes s l 0) * 256 ^ xs.size +
-          Bytes.toNat (xs.bytes env) := by
-      show Bytes.toNat (Jaune.List.sliceD (x.eval env).toBytes s l 0 ++ xs.bytes env) = _
-      rw [toNat_app, Data.length_bytes]
-    apply (word_add hv hrs hR (hb ▸ bytes_lt env _ hd)).step; intro r hr
-    exact SlabSound.pure w _ ⟨hb ▸ hr, hmr, hrx.keys.trans hk⟩
-  | .lit bs xs =>
-    have hs : Data.size (.lit bs xs) = bs.length + xs.size := rfl
-    rw [compileWord.eq_def]
-    apply (compileWord_sound w env L hL m hm xs (by omega)).step; intro rs ⟨hrs, hmr, hk⟩
-    have hR := Bytes.toNat_lt (xs.bytes env)
-    rw [Data.length_bytes] at hR
-    have hb : Bytes.toNat ((Data.lit bs xs).bytes env) =
-        Bytes.toNat bs * 256 ^ xs.size + Bytes.toNat (xs.bytes env) := by
-      show Bytes.toNat (bs ++ xs.bytes env) = _
-      rw [toNat_app, Data.length_bytes]
-    apply (word_add (⟨rfl, linsVal_litLins w _⟩ : Holds w _ _) hrs hR
-      (hb ▸ bytes_lt env _ hd)).step; intro r hr
-    exact SlabSound.pure w _ ⟨hb ▸ hr, hmr, hk⟩
-  | .zeros l xs =>
-    have hs : Data.size (.zeros l xs) = l + xs.size := rfl
-    rw [compileWord.eq_def]
-    refine (compileWord_sound w env L hL m hm xs (by omega)).weaken fun r ⟨hr, hmr, hk⟩ =>
-      ⟨?_, hmr, hk⟩
-    have hb : Bytes.toNat ((Data.zeros l xs).bytes env) = Bytes.toNat (xs.bytes env) := by
-      show Bytes.toNat (List.replicate l 0 ++ xs.bytes env) = _
-      rw [toNat_app, toNat_rep0, Nat.zero_mul, Nat.zero_add]
-    rw [hb]; exact hr
-  | .cd b o l xs =>
-    have hs : Data.size (.cd b o l xs) = l + xs.size := rfl
-    rw [compileWord.eq_def]
-    dsimp only
-    apply (compileE_sound w env L hL m hm b).step; intro rb hrb
-    apply (argW_sound w env L hL b hrb.holds rb.2 hrb.memo o).step; intro m' ⟨hm', hk'⟩
+    apply (memBase_sound w env L hL m hm b).step; intro rb ⟨hbo, hbv, hmb, hkb⟩
     split
-    · next ls hf =>
-      have ha : Holds w ls ((Expr.arg b o).eval env) := hm' _ ls (Inputs.find_mem hf)
-      apply (pieceW_sound w ha 0 l xs.size (by omega)).step; intro v hv
-      rw [show (Expr.arg b o).eval env = Bytes.toU256
-          (Jaune.List.sliceD env.ctx.calldata ((b.eval env).toNat + o) 32 0) from rfl,
-        toNat_sliceD_word _ _ _ (by omega)] at hv
-      apply (compileWord_sound w env L hL m' hm' xs (by omega)).step; intro rs ⟨hrs, hmr, hk⟩
-      have hR := Bytes.toNat_lt (xs.bytes env)
-      rw [Data.length_bytes] at hR
-      have hb : Bytes.toNat ((Data.cd b o l xs).bytes env) =
-          Bytes.toNat (Jaune.List.sliceD env.ctx.calldata ((b.eval env).toNat + o) l 0) * 256 ^ xs.size +
-            Bytes.toNat (xs.bytes env) := by
-        show Bytes.toNat (Jaune.List.sliceD env.ctx.calldata ((b.eval env).toNat + o) l 0 ++ xs.bytes env) = _
-        rw [toNat_app, Data.length_bytes]
-      apply (word_add hv hrs hR (hb ▸ bytes_lt env _ hd)).step; intro r hr
-      exact SlabSound.pure w _ ⟨hb ▸ hr, hmr, (hrb.keys.trans hk').trans hk⟩
+    · next hlt =>
+      apply (memPlaceW_sound w env L hL h rb.1 hbo rb.2.2 hmb (rb.2.1 + c) o l (Or.inr (by omega))).step
+      intro r ⟨hpl, hmr, hkr⟩
+      apply (compileData_sound w env L hL r.2 hmr (o + l) xs).step; intro rs ⟨hrs, hmemo, hkeys⟩
+      apply SlabSound.pure
+      refine ⟨fun p => ?_, hmemo, (hkb.trans hkr).trans hkeys⟩
+      have hP : (rb.1.elim 0 fun p => (p.1.eval env).toNat) + (rb.2.1 + c) = (b.eval env).toNat + c := by
+        omega
+      rw [hP] at hpl
+      show TrieKeccak.placed w (r.1 ++ rs.1) p ^^^ atB o (List.replicate l 0 ++ xs.cbytes) p =
+        atB o (memBytes env h ((b.eval env).toNat + c) l ++ xs.bytes env) p
+      rw [placed_append, hpl p, atB_append, atB_append, atB_replicate, List.length_replicate,
+        length_memBytes, UInt8.zero_xor, UInt8.xor_assoc, hrs p]
     · exact (failW_sound w).step fun _ h => h.elim
-  | .rd j o l xs =>
-    have hs : Data.size (.rd j o l xs) = l + xs.size := rfl
-    rw [compileWord.eq_def]
+termination_by (sizeOf d, 2)/-- The lowering of the bytes `[a, a + n)` of a byte string as a number, times `256^sh`. -/
+theorem compileWin_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L)
+    (m : Memo) (hm : MemoHold w env m) (d : Data) (a n sh : Nat) (hn : n + sh ≤ 32) :
+    SlabSound w (compileWin L m d a n sh) (WinCompiled w env m d a n sh) := by
+  rw [compileWin.eq_def]
+  split
+  · next h0 =>
+    subst h0
+    refine SlabSound.pure w _ ⟨⟨rfl, ?_⟩, hm, List.Subset.refl _⟩
+    rw [linsVal_litLins, sliceD_zero, show Bytes.toNat [] = 0 from rfl, Nat.zero_mul]
+  · next hn0 =>
+    match d with
+    | .nil =>
+      refine SlabSound.pure w _ ⟨⟨rfl, ?_⟩, hm, List.Subset.refl _⟩
+      show _ = (Nat.toU256 (Bytes.toNat (Jaune.List.sliceD [] a n 0) * 256 ^ sh)).toNat
+      rw [sliceD_past [] a n (by simp), toNat_rep0, Nat.zero_mul, linsVal_litLins]
+    | .cons x xs =>
+      dsimp only
+      have hb : (Data.cons x xs).bytes env = (x.eval env).toBytes ++ xs.bytes env := rfl
+      split
+      · next ha =>
+        refine (compileWin_sound w env L hL m hm xs (a - 32) n sh hn).weaken fun r hr => ?_
+        unfold WinCompiled; rw [hb, sliceD_app_skip _ _ _ _ (by rw [U256.length_toBytes]; omega), U256.length_toBytes]
+        exact hr
+      · next ha =>
+        apply (compileE_sound w env L hL m hm x).step; intro rx hrx
+        apply (pieceW_sound w hrx.holds a (min n (32 - a)) (n - min n (32 - a) + sh) (by omega)).step
+        intro v hv
+        refine (winRest_sound w env L hL rx.2 hrx.memo xs v (n - min n (32 - a)) sh _ hv
+          (by rw [length_sliceD]; omega)).weaken fun r ⟨hr, hmr, hkr⟩ => ⟨?_, hmr, hrx.keys.trans hkr⟩
+        rw [hb, sliceD_app_take _ _ _ _ (by rw [U256.length_toBytes]; omega), U256.length_toBytes]
+        exact hr
+    | .part x s l xs =>
+      dsimp only
+      have hb : (Data.part x s l xs).bytes env =
+          Jaune.List.sliceD (x.eval env).toBytes s l 0 ++ xs.bytes env := rfl
+      split
+      · next ha =>
+        refine (compileWin_sound w env L hL m hm xs (a - l) n sh hn).weaken fun r hr => ?_
+        unfold WinCompiled; rw [hb, sliceD_app_skip _ _ _ _ (by rw [length_sliceD]; omega), length_sliceD]
+        exact hr
+      · next ha =>
+        apply (compileE_sound w env L hL m hm x).step; intro rx hrx
+        apply (pieceW_sound w hrx.holds (s + a) (min n (l - a)) (n - min n (l - a) + sh) (by omega)).step
+        intro v hv
+        rw [← sliceD_sliceD _ s l a _ (by omega)] at hv
+        refine (winRest_sound w env L hL rx.2 hrx.memo xs v (n - min n (l - a)) sh _ hv
+          (by rw [length_sliceD]; omega)).weaken fun r ⟨hr, hmr, hkr⟩ => ⟨?_, hmr, hrx.keys.trans hkr⟩
+        rw [hb, sliceD_app_take _ _ _ _ (by rw [length_sliceD]; omega), length_sliceD]
+        exact hr
+    | .cd b c l xs =>
+      dsimp only
+      have hb : (Data.cd b c l xs).bytes env =
+          Jaune.List.sliceD env.ctx.calldata ((b.eval env).toNat + c) l 0 ++ xs.bytes env := rfl
+      split
+      · next ha =>
+        refine (compileWin_sound w env L hL m hm xs (a - l) n sh hn).weaken fun r hr => ?_
+        unfold WinCompiled; rw [hb, sliceD_app_skip _ _ _ _ (by rw [length_sliceD]; omega), length_sliceD]
+        exact hr
+      · next ha =>
+        apply (compileE_sound w env L hL m hm b).step; intro rb hrb
+        apply (argW_sound w env L hL b hrb.holds rb.2 hrb.memo (c + a)).step; intro m' ⟨hm', hk'⟩
+        split
+        · next ls hf =>
+          have hls : Holds w ls ((Expr.arg b (c + a)).eval env) := hm' _ ls (Inputs.find_mem hf)
+          apply (pieceW_sound w hls 0 (min n (l - a)) (n - min n (l - a) + sh) (by omega)).step
+          intro v hv
+          rw [show (Expr.arg b (c + a)).eval env = Bytes.toU256
+              (Jaune.List.sliceD env.ctx.calldata ((b.eval env).toNat + (c + a)) 32 0) from rfl,
+            toNat_sliceD_word _ _ _ (by omega), ← Nat.add_assoc,
+            ← sliceD_sliceD _ _ l a _ (by omega)] at hv
+          refine (winRest_sound w env L hL m' hm' xs v (n - min n (l - a)) sh _ hv
+            (by rw [length_sliceD]; omega)).weaken fun r ⟨hr, hmr, hkr⟩ =>
+              ⟨?_, hmr, (hrb.keys.trans hk').trans hkr⟩
+          rw [hb, sliceD_app_take _ _ _ _ (by rw [length_sliceD]; omega), length_sliceD]
+          exact hr
+        · exact (failW_sound w).step fun _ h => h.elim
+    | .rd j c l xs =>
+      dsimp only
+      have hb : (Data.rd j c l xs).bytes env = Jaune.List.sliceD (env.rd j) c l 0 ++ xs.bytes env := rfl
+      split
+      · next ha =>
+        refine (compileWin_sound w env L hL m hm xs (a - l) n sh hn).weaken fun r hr => ?_
+        unfold WinCompiled; rw [hb, sliceD_app_skip _ _ _ _ (by rw [length_sliceD]; omega), length_sliceD]
+        exact hr
+      · next ha =>
+        split
+        · next ls hf =>
+          have hls : Holds w ls ((Expr.word (.rd j (c + a) 32 .nil)).eval env) := hm _ ls (Inputs.find_mem hf)
+          apply (pieceW_sound w hls 0 (min n (l - a)) (n - min n (l - a) + sh) (by omega)).step
+          intro v hv
+          rw [show (Expr.word (.rd j (c + a) 32 .nil)).eval env =
+              Bytes.toU256 (Jaune.List.sliceD (env.rd j) (c + a) 32 0) by
+                show Bytes.toU256 (Jaune.List.sliceD (env.rd j) (c + a) 32 0 ++ []) = _
+                rw [List.append_nil],
+            toNat_sliceD_word _ _ _ (by omega), ← sliceD_sliceD _ _ l a _ (by omega)] at hv
+          refine (winRest_sound w env L hL m hm xs v (n - min n (l - a)) sh _ hv
+            (by rw [length_sliceD]; omega)).weaken fun r ⟨hr, hmr, hkr⟩ => ⟨?_, hmr, hkr⟩
+          rw [hb, sliceD_app_take _ _ _ _ (by rw [length_sliceD]; omega), length_sliceD]
+          exact hr
+        · exact (failW_sound w).step fun _ h => h.elim
+    | .lit bs xs =>
+      dsimp only
+      have hb : (Data.lit bs xs).bytes env = bs ++ xs.bytes env := rfl
+      split
+      · next ha =>
+        refine (compileWin_sound w env L hL m hm xs (a - bs.length) n sh hn).weaken fun r hr => ?_
+        unfold WinCompiled; rw [hb, sliceD_app_skip _ _ _ _ (by omega)]
+        exact hr
+      · next ha =>
+        have hX := num_lt (Jaune.List.sliceD bs a (min n (bs.length - a)) 0) (n - min n (bs.length - a) + sh)
+          (by rw [length_sliceD]; omega)
+        rw [length_sliceD] at hX
+        refine (winRest_sound w env L hL m hm xs _ (n - min n (bs.length - a)) sh
+          (Jaune.List.sliceD bs a (min n (bs.length - a)) 0) ⟨rfl, linsVal_litLins w _⟩
+          (by rw [length_sliceD]; omega)).weaken fun r ⟨hr, hmr, hkr⟩ => ⟨?_, hmr, hkr⟩
+        rw [hb, sliceD_app_take _ _ _ _ (by omega)]
+        exact hr
+    | .zeros l xs =>
+      dsimp only
+      have hb : (Data.zeros l xs).bytes env = List.replicate l 0 ++ xs.bytes env := rfl
+      split
+      · next ha =>
+        refine (compileWin_sound w env L hL m hm xs (a - l) n sh hn).weaken fun r hr => ?_
+        unfold WinCompiled; rw [hb, sliceD_app_skip _ _ _ _ (by simp; omega), List.length_replicate]
+        exact hr
+      · next ha =>
+        have e : Jaune.List.sliceD ((Data.zeros l xs).bytes env) a n 0 =
+            List.replicate (min n (l - a)) 0 ++ Jaune.List.sliceD (xs.bytes env) 0 (n - min n (l - a)) 0 := by
+          rw [hb, sliceD_app_take _ _ _ _ (by simp; omega), List.length_replicate,
+            sliceD_replicate0 _ _ _ (by omega)]
+        split
+        · next hz =>
+          refine SlabSound.pure w _ ⟨⟨rfl, ?_⟩, hm, List.Subset.refl _⟩
+          rw [linsVal_litLins, e, hz, sliceD_zero, List.append_nil, toNat_rep0, Nat.zero_mul]
+        · refine (compileWin_sound w env L hL m hm xs 0 (n - min n (l - a)) sh (by omega)).weaken
+            fun r ⟨hr, hmr, hkr⟩ => ⟨?_, hmr, hkr⟩
+          rw [e, toNat_app, toNat_rep0, Nat.zero_mul, Nat.zero_add]
+          exact hr
+    | .mem h b c l xs =>
+      dsimp only
+      have hb : (Data.mem h b c l xs).bytes env = memBytes env h ((b.eval env).toNat + c) l ++ xs.bytes env :=
+        rfl
+      split
+      · next ha =>
+        refine (compileWin_sound w env L hL m hm xs (a - l) n sh hn).weaken fun r hr => ?_
+        unfold WinCompiled; rw [hb, sliceD_app_skip _ _ _ _ (by rw [length_memBytes]; omega), length_memBytes]
+        exact hr
+      · next ha =>
+        apply (memBase_sound w env L hL m hm b).step; intro rb ⟨hbo, hbv, hmb, hkb⟩
+        split
+        · next hlt =>
+          apply (memChunkW_sound w env L hL h rb.1 hbo rb.2.2 hmb (rb.2.1 + c + a) (min n (l - a))
+            (n - min n (l - a) + sh) (by omega) (by omega)).step
+          intro v ⟨hv, hmv, hkv⟩
+          have hP : (rb.1.elim 0 fun p => (p.1.eval env).toNat) + (rb.2.1 + c + a) =
+              (b.eval env).toNat + c + a := by omega
+          rw [hP, ← sliceD_memBytes env h _ a _ l (by omega)] at hv
+          refine (winRest_sound w env L hL v.2 hmv xs v.1 (n - min n (l - a)) sh _ hv
+            (by rw [length_sliceD]; omega)).weaken fun r ⟨hr, hmr, hkr⟩ =>
+              ⟨?_, hmr, (hkb.trans hkv).trans hkr⟩
+          rw [hb, sliceD_app_take _ _ _ _ (by rw [length_memBytes]; omega), length_memBytes]
+          exact hr
+        · exact (failW_sound w).step fun _ h => h.elim
+termination_by (sizeOf d, 2)
+/-- A piece's number `X`, then the first `r` bytes of `xs`, times `256^sh`. -/
+theorem winRest_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L)
+    (m : Memo) (hm : MemoHold w env m) (xs : Data) (v : List SlabLin) (r sh : Nat) (X : Bytes)
+    (hv : Holds w v (Nat.toU256 (Bytes.toNat X * 256 ^ (r + sh)))) (hX : X.length + r + sh ≤ 32) :
+    SlabSound w (winRest L m xs v r sh)
+      (Gives w env m (Nat.toU256 (Bytes.toNat (X ++ Jaune.List.sliceD (xs.bytes env) 0 r 0) * 256 ^ sh))) := by
+  rw [winRest.eq_def]
+  split
+  · next h0 =>
+    subst h0
+    refine SlabSound.pure w _ ⟨?_, hm, List.Subset.refl _⟩
+    rw [sliceD_eq_map, List.range_zero, List.map_nil, List.append_nil]
+    simpa using hv
+  · apply (compileWin_sound w env L hL m hm xs 0 r sh (by omega)).step; intro rs ⟨hrs, hmr, hkr⟩
+    have hR := num_lt (Jaune.List.sliceD (xs.bytes env) 0 r 0) sh (by rw [length_sliceD]; omega)
+    rw [length_sliceD] at hR
+    have hT := mul_add_lt (Bytes.toNat_lt X) hR
+    rw [← Nat.pow_add, show X.length + (r + sh) = X.length + r + sh by omega] at hT
+    apply (word_add hv hrs hR (Nat.lt_of_lt_of_le hT (pow_le_256 hX))).step
+    intro s hs
+    refine SlabSound.pure w _ ⟨?_, hmr, hkr⟩
+    rw [toNat_app, length_sliceD, Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add]
+    exact hs
+termination_by (sizeOf xs, 3)
+/-- A memory read's base: checked, with a displacement, adding to the base's value. -/
+theorem memBase_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L)
+    (m : Memo) (hm : MemoHold w env m) (b : Expr) :
+    SlabSound w (memBase L m b) (BaseOk w env m b) := by
+  rw [memBase.eq_def]
+  split
+  · next n hn =>
+    obtain rfl := Expr.litOf?_some hn
+    refine SlabSound.pure w _ ⟨(fun _ _ h => nomatch h), ?_, hm, List.Subset.refl _⟩
+    simp only [Option.elim, Nat.zero_add]
+    rw [show (Expr.lit n).eval env = n.toU256 from rfl, lit_toNat]
+  · apply (compileE_sound w env L hL m hm b).step; intro rb hrb
+    apply (checkBaseW_sound w hrb.holds).step; intro _ ⟨h32, h128⟩
+    refine SlabSound.pure w _ ⟨fun e bl h => ?_, by simp [Option.elim], hrb.memo, hrb.keys⟩
+    simp only [Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨hrb.holds, h32, h128⟩
+termination_by (sizeOf b, 3)
+/-- **A memory word.** At an aligned address the lowering holds, the limbs hold the memory's word
+there, given the published entry words (`LoadsHold.mem`). -/
+theorem memWordW_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L)
+    (m : Memo) (hm : MemoHold w env m) (h : Mem) (a : MAddr) (al : List SlabLin) (ha : a.Ok w env)
+    (hal : Holds w al (Nat.toU256 (a.val env))) (hA : a.val env % 32 = 0) :
+    SlabSound w (memWordW L m h a al) (Gives w env m (memWord env h (a.val env))) := by
+  match h with
+  | .zero =>
+    rw [memWordW.eq_def]
+    exact SlabSound.pure w _ ⟨⟨rfl, by rw [linsVal_litLins, memWord_zero]; rfl⟩, hm, List.Subset.refl _⟩
+  | .entry b =>
+    rw [memWordW.eq_def]
     dsimp only
-    rcases hf : m.ins.find (.word (.rd j o 32 .nil)) with _ | ls
+    split
+    · next kc vc hf =>
+      obtain ⟨be', d', hmem⟩ := Loads.findMem_mem hf
+      obtain ⟨hkl, hvl, hv⟩ := hL.mem b be' d' kc vc hmem
+      apply (assertLins_sound w al kc (by rw [hal.1, hkl])).step; intro _ heq
+      refine SlabSound.pure w _ ⟨⟨hvl, ?_⟩, hm, List.Subset.refl _⟩
+      rw [hv, ← heq, hal.2, toNat_lit_small (by have := ha.val_lt; omega)]
     · exact (failW_sound w).step fun _ h => h.elim
-    · have ha : Holds w ls ((Expr.word (.rd j o 32 .nil)).eval env) := hm _ ls (Inputs.find_mem hf)
-      apply (pieceW_sound w ha 0 l xs.size (by omega)).step; intro v hv
-      rw [show (Expr.word (.rd j o 32 .nil)).eval env =
-          Bytes.toU256 (Jaune.List.sliceD (env.rd j) o 32 0) by
-            show Bytes.toU256 (Jaune.List.sliceD (env.rd j) o 32 0 ++ []) = _
-            rw [List.append_nil],
-        toNat_sliceD_word _ _ _ (by omega)] at hv
-      apply (compileWord_sound w env L hL m hm xs (by omega)).step; intro rs ⟨hrs, hmr, hk⟩
-      have hR := Bytes.toNat_lt (xs.bytes env)
-      rw [Data.length_bytes] at hR
-      have hb : Bytes.toNat ((Data.rd j o l xs).bytes env) =
-          Bytes.toNat (Jaune.List.sliceD (env.rd j) o l 0) * 256 ^ xs.size +
-            Bytes.toNat (xs.bytes env) := by
-        show Bytes.toNat (Jaune.List.sliceD (env.rd j) o l 0 ++ xs.bytes env) = _
-        rw [toNat_app, Data.length_bytes]
-      apply (word_add hv hrs hR (hb ▸ bytes_lt env _ hd)).step; intro r hr
-      exact SlabSound.pure w _ ⟨hb ▸ hr, hmr, hk⟩
-  | .mem _ _ _ _ _ =>
-    rw [compileWord.eq_def]
-    exact (failW_sound w).step fun _ h => h.elim
-termination_by sizeOf d
+  | .write h' c o d =>
+    rw [memWordW.eq_def]
+    dsimp only
+    apply (memWordW_sound w env L hL m hm h' a al ha hal hA).step; intro ro ⟨hro, hmo, hko⟩
+    apply (memBase_sound w env L hL ro.2 hmo c).step; intro rc ⟨hbo, hbv, hmc, hkc⟩
+    split
+    · next hlt =>
+      have hW0 : ((rc.1.elim 0 fun p => (p.1.eval env).toNat) + 32 * ((rc.2.1 + o) / 32)) % 32 = 0 := by
+        cases hb : rc.1 with
+        | none => simp only [Option.elim]; omega
+        | some p =>
+          obtain ⟨e, bl⟩ := p
+          have := (hbo e bl hb).2.1
+          simp only [Option.elim]; omega
+      refine (memWinsW_sound w env L hL rc.2.2 hmc d ro.1 _ a al ha hal rc.1 hbo
+        (32 * ((rc.2.1 + o) / 32)) ((rc.2.1 + o) % 32) (by omega) hro
+        (List.range (winCount ((rc.2.1 + o) % 32) d.size)) (fun k hk => by
+          have := List.mem_range.mp hk; unfold winCount at this; omega) ro.1 _ hro).weaken
+        fun r ⟨hr, hmr, hkr⟩ => ⟨?_, hmr, (hko.trans hkc).trans hkr⟩
+      rw [memWord_write env h' c o d _ ((rc.2.1 + o) % 32) _ (by omega) (by omega) hW0 hA]
+      exact hr
+    · exact (failW_sound w).step fun _ h => h.elim
+termination_by (sizeOf h, 0)
+/-- Over a write's window words `ks`: the merge for the window word the address is, else `v`. -/
+theorem memWinsW_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L)
+    (m : Memo) (hm : MemoHold w env m) (d : Data) (old : List SlabLin) (x : U256) (a : MAddr)
+    (al : List SlabLin) (ha : a.Ok w env) (hal : Holds w al (Nat.toU256 (a.val env)))
+    (wb : Option (Expr × List SlabLin))
+    (hwb : ∀ e bl, wb = some (e, bl) →
+      Holds w bl (e.eval env) ∧ (e.eval env).toNat % 32 = 0 ∧ (e.eval env).toNat < 2 ^ 128)
+    (wd0 s : Nat) (hs32 : s < 32) (hold : Holds w old x) (ks : List Nat) (hks : ∀ k ∈ ks, wd0 + 32 * k < 2 ^ 128)
+    (acc : List SlabLin) (v : U256) (hacc : Holds w acc v) :
+    SlabSound w (memWinsW L m d old a al wb wd0 s ks acc)
+      (Gives w env m (winFold (a.val env) ((wb.elim 0 fun p => (p.1.eval env).toNat) + wd0)
+        (winMerge env d s x) ks v)) := by
+  match ks with
+  | [] =>
+    rw [memWinsW.eq_def]
+    exact SlabSound.pure w _ ⟨hacc, hm, List.Subset.refl _⟩
+  | k :: ks =>
+    have hWok : MAddr.Ok w env ⟨wb, wd0 + 32 * k⟩ := ⟨hwb, hks k List.mem_cons_self⟩
+    have hWval : MAddr.val env ⟨wb, wd0 + 32 * k⟩ = (wb.elim 0 fun p => (p.1.eval env).toNat) + wd0 + 32 * k := by
+      simp only [MAddr.val]; omega
+    have hks' : ∀ k' ∈ ks, wd0 + 32 * k' < 2 ^ 128 := fun k' h => hks k' (List.mem_cons_of_mem _ h)
+    rw [memWinsW.eq_def]
+    simp only [winFold]
+    cases hs : a.same? ⟨wb, wd0 + 32 * k⟩ with
+    | some r =>
+      have hr := MAddr.same?_some hs env
+      rw [hWval] at hr
+      cases r with
+      | false =>
+        dsimp only
+        have hne : ¬ a.val env = (wb.elim 0 fun p => (p.1.eval env).toNat) + wd0 + 32 * k := by
+          intro he; rw [he] at hr; simp at hr
+        rw [if_neg hne]
+        exact memWinsW_sound w env L hL m hm d old x a al ha hal wb hwb wd0 s hs32 hold ks hks' acc v hacc
+      | true =>
+        dsimp only
+        have heq : a.val env = (wb.elim 0 fun p => (p.1.eval env).toNat) + wd0 + 32 * k := by
+          have := hr.symm; simpa using this
+        rw [if_pos heq]
+        apply (compileWin_sound w env L hL m hm d _ _ _ (by unfold winHi winLo; split <;> omega)).step
+        intro rw ⟨hrw, hmw, hkw⟩
+        apply (mergeW_sound w hold hrw (length_sliceD _ _ _) (by unfold winHi winLo; split <;> omega)
+          (by unfold winHi; omega)).step
+        intro mg hmg
+        refine (memWinsW_sound w env L hL rw.2 hmw d old x a al ha hal wb hwb wd0 s hs32 hold ks hks' mg _ hmg).weaken
+          fun r ⟨h1, h2, h3⟩ => ⟨h1, h2, hkw.trans h3⟩
+    | none =>
+      dsimp only
+      apply (compileWin_sound w env L hL m hm d _ _ _ (by unfold winHi winLo; split <;> omega)).step
+      intro rw ⟨hrw, hmw, hkw⟩
+      apply (mergeW_sound w hold hrw (length_sliceD _ _ _) (by unfold winHi winLo; split <;> omega)
+        (by unfold winHi; omega)).step
+      intro mg hmg
+      apply (addrW_sound w env _ hWok).step; intro wl hwl
+      apply (readThroughW_sound w hal hwl hmg hacc).step; intro acc' hacc'
+      have hiff := toU256_inj_small (x := a.val env) (y := MAddr.val env ⟨wb, wd0 + 32 * k⟩)
+        (by have := ha.val_lt; omega) (by have := hWok.val_lt; omega)
+      have hacc2 : Holds w acc' (if a.val env = (wb.elim 0 fun p => (p.1.eval env).toNat) + wd0 + 32 * k then
+          winMerge env d s x k else v) := by
+        by_cases hh : a.val env = (wb.elim 0 fun p => (p.1.eval env).toNat) + wd0 + 32 * k
+        · rw [if_pos hh]; rw [if_pos (hiff.mpr (hh.trans hWval.symm))] at hacc'; exact hacc'
+        · rw [if_neg hh]; rw [if_neg (fun h' => hh ((hiff.mp h').trans hWval))] at hacc'; exact hacc'
+      exact (memWinsW_sound w env L hL rw.2 hmw d old x a al ha hal wb hwb wd0 s hs32 hold ks hks' acc' _ hacc2).weaken
+        fun r ⟨h1, h2, h3⟩ => ⟨h1, h2, hkw.trans h3⟩
+termination_by (sizeOf d, 4 + ks.length)
+/-- The `t ≤ 32` bytes of memory from a checked base plus `c`, times `256^sh`. -/
+theorem memChunkW_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L)
+    (h : Mem) (bo : Option (Expr × List SlabLin))
+    (hbo : ∀ e bl, bo = some (e, bl) →
+      Holds w bl (e.eval env) ∧ (e.eval env).toNat % 32 = 0 ∧ (e.eval env).toNat < 2 ^ 128)
+    (m : Memo) (hm : MemoHold w env m) (c t sh : Nat) (hc : c < 2 ^ 127) (ht : t + sh ≤ 32) :
+    SlabSound w (memChunkW L m h bo c t sh)
+      (Gives w env m (Nat.toU256 (Bytes.toNat
+        (memBytes env h ((bo.elim 0 fun p => (p.1.eval env).toNat) + c) t) * 256 ^ sh))) := by
+  have hOk0 : MAddr.Ok w env ⟨bo, 32 * (c / 32)⟩ := ⟨hbo, by show 32 * (c / 32) < 2 ^ 128; omega⟩
+  have hOk1 : MAddr.Ok w env ⟨bo, 32 * (c / 32) + 32⟩ := ⟨hbo, by show 32 * (c / 32) + 32 < 2 ^ 128; omega⟩
+  have hv0 : MAddr.val env ⟨bo, 32 * (c / 32)⟩ = (bo.elim 0 fun p => (p.1.eval env).toNat) + 32 * (c / 32) := rfl
+  have hv1 : MAddr.val env ⟨bo, 32 * (c / 32) + 32⟩ =
+      (bo.elim 0 fun p => (p.1.eval env).toNat) + 32 * (c / 32) + 32 := by simp only [MAddr.val]; omega
+  have hm0 := hOk0.val_mod (by show 32 * (c / 32) % 32 = 0; omega)
+  have hm1 := hOk1.val_mod (by show (32 * (c / 32) + 32) % 32 = 0; omega)
+  have hsplit := memBytes_two env h ((bo.elim 0 fun p => (p.1.eval env).toNat) + 32 * (c / 32)) (c % 32) t
+    (by omega) (by omega)
+  rw [show (bo.elim 0 fun p => (p.1.eval env).toNat) + 32 * (c / 32) + c % 32 =
+    (bo.elim 0 fun p => (p.1.eval env).toNat) + c by omega] at hsplit
+  rw [memChunkW.eq_def]
+  apply (addrW_sound w env _ hOk0).step; intro a0 ha0
+  apply (memWordW_sound w env L hL m hm h _ a0 hOk0 ha0 hm0).step; intro w0 ⟨hw0, hmw0, hkw0⟩
+  rw [hv0] at hw0
+  apply (pieceW_sound w hw0 (c % 32) (min t (32 - c % 32)) (t - min t (32 - c % 32) + sh) (by omega)).step
+  intro p0 hp0
+  split
+  · next h1 =>
+    refine SlabSound.pure w _ ⟨?_, hmw0, hkw0⟩
+    rw [hsplit, h1, sliceD_zero, List.append_nil]
+    rw [h1, Nat.zero_add] at hp0
+    exact hp0
+  · next h1 =>
+    apply (addrW_sound w env _ hOk1).step; intro a1 ha1
+    apply (memWordW_sound w env L hL w0.2 hmw0 h _ a1 hOk1 ha1 hm1).step; intro w1 ⟨hw1, hmw1, hkw1⟩
+    rw [hv1] at hw1
+    apply (pieceW_sound w hw1 0 (t - min t (32 - c % 32)) sh (by omega)).step; intro p1 hp1
+    have hR := num_lt (Jaune.List.sliceD (memWord env h ((bo.elim 0 fun p => (p.1.eval env).toNat) +
+      32 * (c / 32) + 32)).toBytes 0 (t - min t (32 - c % 32)) 0) sh (by rw [length_sliceD]; omega)
+    rw [length_sliceD] at hR
+    have hT := num_lt (memBytes env h ((bo.elim 0 fun p => (p.1.eval env).toNat) + c) t) sh
+      (by rw [length_memBytes]; omega)
+    rw [length_memBytes] at hT
+    rw [hsplit, toNat_app, length_sliceD, Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add] at hT
+    apply (word_add hp0 hp1 hR (Nat.lt_of_lt_of_le hT (pow_le_256 (by omega)))).step; intro r hr
+    refine SlabSound.pure w _ ⟨?_, hmw1, hkw0.trans hkw1⟩
+    rw [hsplit, toNat_app, length_sliceD, Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add]
+    exact hr
+termination_by (sizeOf h, 1)
+/-- The `l` bytes of memory from a checked base plus `c`, placed from byte `o`. -/
+theorem memPlaceW_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L)
+    (h : Mem) (bo : Option (Expr × List SlabLin))
+    (hbo : ∀ e bl, bo = some (e, bl) →
+      Holds w bl (e.eval env) ∧ (e.eval env).toNat % 32 = 0 ∧ (e.eval env).toNat < 2 ^ 128)
+    (m : Memo) (hm : MemoHold w env m) (c o l : Nat) (hcl : l = 0 ∨ c + l < 2 ^ 127) :
+    SlabSound w (memPlaceW L m h bo c o l) (fun r =>
+      (∀ p, TrieKeccak.placed w r.1 p =
+        atB o (memBytes env h ((bo.elim 0 fun p => (p.1.eval env).toNat) + c) l) p) ∧
+      MemoHold w env r.2 ∧ m.keys ⊆ r.2.keys) := by
+  rw [memPlaceW.eq_def]
+  split
+  · next h0 =>
+    subst h0
+    exact SlabSound.pure w _ ⟨fun p => by simp [memBytes, placed_nil, atB_nil], hm, List.Subset.refl _⟩
+  · next h0 =>
+    have hc : c + l < 2 ^ 127 := hcl.resolve_left h0
+    apply (memChunkW_sound w env L hL h bo hbo m hm c (min l 32) (32 - min l 32) (by omega) (by omega)).step
+    intro r ⟨hr, hmr, hkr⟩
+    apply (placePieceW_sound w o hr 0 (min l 32) (by omega)).step; intro p hp
+    have htop := sliceD_toBytes_top (memBytes env h ((bo.elim 0 fun p => (p.1.eval env).toNat) + c) (min l 32))
+      (by rw [length_memBytes]; omega)
+    rw [length_memBytes] at htop
+    apply (memPlaceW_sound w env L hL h bo hbo r.2 hmr (c + 32) (o + 32) (l - min l 32)
+      (by by_cases hl : l ≤ 32
+          · left; omega
+          · right; omega)).step
+    intro rs ⟨hrs, hmrs, hkrs⟩
+    refine SlabSound.pure w _ ⟨fun q => ?_, hmrs, hkr.trans hkrs⟩
+    have e : memBytes env h ((bo.elim 0 fun p => (p.1.eval env).toNat) + c) l =
+        memBytes env h ((bo.elim 0 fun p => (p.1.eval env).toNat) + c) (min l 32) ++
+          memBytes env h ((bo.elim 0 fun p => (p.1.eval env).toNat) + c + min l 32) (l - min l 32) := by
+      rw [← memBytes_add]; congr 1; omega
+    rw [placed_append, hp q, htop, hrs q, e, atB_append, length_memBytes]
+    by_cases hl : l ≤ 32
+    · rw [show l - min l 32 = 0 by omega]
+      simp [memBytes, atB_nil]
+    · rw [show min l 32 = 32 by omega, Nat.add_assoc]
+termination_by (sizeOf h, 2 + l)
 end
-
 /-! ## Public words -/
 
 theorem op1L_noPub (o : Op1) (x : List SlabLin) : NoPub (op1L o x) := by
@@ -1404,14 +1846,14 @@ theorem compileE_noPub (L : Loads) (m : Memo) (e : Expr) : NoPub (compileE L m e
         NoPub.bind (NoPub.of (TrieKeccak.keccakLayW_pubIoRev _ _)) fun _ =>
         NoPub.bind (digestW_noPub _) fun _ => NoPub.pure _
     · split
-      · exact NoPub.bind (compileWord_noPub L m _) fun _ => NoPub.pure _
+      · exact NoPub.bind (compileWin_noPub L m _ _ _ _) fun _ => NoPub.pure _
       · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
     · exact NoPub.bind (compileE_noPub L m _) fun rb => NoPub.bind (argW_noPub _ _ _ _ _) fun _ => by
         split
         · exact NoPub.pure _
         · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
     · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
-termination_by sizeOf e
+termination_by (sizeOf e, 2)
 theorem compileData_noPub (L : Loads) (m : Memo) (o : Nat) (d : Data) :
     NoPub (compileData L m o d) := by
   rw [compileData.eq_def]
@@ -1428,32 +1870,122 @@ theorem compileData_noPub (L : Loads) (m : Memo) (o : Nat) (d : Data) :
       NoPub.bind (compileData_noPub L m _ _) fun _ => NoPub.pure _
   · exact compileData_noPub L m _ _
   · exact compileData_noPub L m _ _
-  · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
-termination_by sizeOf d
-theorem compileWord_noPub (L : Loads) (m : Memo) (d : Data) : NoPub (compileWord L m d) := by
-  rw [compileWord.eq_def]
+  · exact NoPub.bind (memBase_noPub L m _) fun rb => by
+      split
+      · exact NoPub.bind (memPlaceW_noPub L _ _ _ _ _ _) fun r =>
+          NoPub.bind (compileData_noPub L r.2 _ _) fun _ => NoPub.pure _
+      · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
+termination_by (sizeOf d, 2)
+theorem compileWin_noPub (L : Loads) (m : Memo) (d : Data) (a n sh : Nat) :
+    NoPub (compileWin L m d a n sh) := by
+  rw [compileWin.eq_def]
   split
   · exact NoPub.pure _
-  · exact NoPub.bind (compileE_noPub L m _) fun r => NoPub.bind (pieceW_noPub _ _ _ _) fun _ =>
-      NoPub.bind (compileWord_noPub L r.2 _) fun _ =>
-      NoPub.bind (NoPub.of (addW_pubIoRev _ _)) fun _ => NoPub.pure _
-  · exact NoPub.bind (compileE_noPub L m _) fun r => NoPub.bind (pieceW_noPub _ _ _ _) fun _ =>
-      NoPub.bind (compileWord_noPub L r.2 _) fun _ =>
-      NoPub.bind (NoPub.of (addW_pubIoRev _ _)) fun _ => NoPub.pure _
-  · exact NoPub.bind (compileWord_noPub L m _) fun _ =>
-      NoPub.bind (NoPub.of (addW_pubIoRev _ _)) fun _ => NoPub.pure _
-  · exact compileWord_noPub L m _
-  · exact NoPub.bind (compileE_noPub L m _) fun rb => NoPub.bind (argW_noPub _ _ _ _ _) fun m' => by
-      split
-      · exact NoPub.bind (pieceW_noPub _ _ _ _) fun _ => NoPub.bind (compileWord_noPub L m' _) fun _ =>
-          NoPub.bind (NoPub.of (addW_pubIoRev _ _)) fun _ => NoPub.pure _
-      · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
   · split
-    · exact NoPub.bind (pieceW_noPub _ _ _ _) fun _ => NoPub.bind (compileWord_noPub L m _) fun _ =>
-        NoPub.bind (NoPub.of (addW_pubIoRev _ _)) fun _ => NoPub.pure _
+    · exact NoPub.pure _
+    · split
+      · exact compileWin_noPub L m _ _ _ _
+      · exact NoPub.bind (compileE_noPub L m _) fun rx =>
+          NoPub.bind (pieceW_noPub _ _ _ _) fun _ => winRest_noPub L _ _ _ _ _
+    · split
+      · exact compileWin_noPub L m _ _ _ _
+      · exact NoPub.bind (compileE_noPub L m _) fun rx =>
+          NoPub.bind (pieceW_noPub _ _ _ _) fun _ => winRest_noPub L _ _ _ _ _
+    · split
+      · exact compileWin_noPub L m _ _ _ _
+      · exact NoPub.bind (compileE_noPub L m _) fun rb => NoPub.bind (argW_noPub _ _ _ _ _) fun m' => by
+          split
+          · exact NoPub.bind (pieceW_noPub _ _ _ _) fun _ => winRest_noPub L _ _ _ _ _
+          · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
+    · split
+      · exact compileWin_noPub L m _ _ _ _
+      · split
+        · exact NoPub.bind (pieceW_noPub _ _ _ _) fun _ => winRest_noPub L _ _ _ _ _
+        · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
+    · split
+      · exact compileWin_noPub L m _ _ _ _
+      · exact winRest_noPub L _ _ _ _ _
+    · split
+      · exact compileWin_noPub L m _ _ _ _
+      · split
+        · exact NoPub.pure _
+        · exact compileWin_noPub L m _ _ _ _
+    · split
+      · exact compileWin_noPub L m _ _ _ _
+      · exact NoPub.bind (memBase_noPub L m _) fun rb => by
+          split
+          · exact NoPub.bind (memChunkW_noPub L _ _ _ _ _ _) fun v => winRest_noPub L _ _ _ _ _
+          · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
+termination_by (sizeOf d, 2)
+theorem winRest_noPub (L : Loads) (m : Memo) (xs : Data) (v : List SlabLin) (r sh : Nat) :
+    NoPub (winRest L m xs v r sh) := by
+  rw [winRest.eq_def]
+  split
+  · exact NoPub.pure _
+  · exact NoPub.bind (compileWin_noPub L m _ _ _ _) fun _ =>
+      NoPub.bind (NoPub.of (addW_pubIoRev _ _)) fun _ => NoPub.pure _
+termination_by (sizeOf xs, 3)
+theorem memBase_noPub (L : Loads) (m : Memo) (b : Expr) : NoPub (memBase L m b) := by
+  rw [memBase.eq_def]
+  split
+  · exact NoPub.pure _
+  · exact NoPub.bind (compileE_noPub L m _) fun _ =>
+      NoPub.bind (NoPub.of (checkBaseW_pubIoRev _)) fun _ => NoPub.pure _
+termination_by (sizeOf b, 3)
+theorem memWordW_noPub (L : Loads) (m : Memo) (h : Mem) (a : MAddr) (al : List SlabLin) :
+    NoPub (memWordW L m h a al) := by
+  match h with
+  | .zero => rw [memWordW.eq_def]; exact NoPub.pure _
+  | .entry b =>
+    rw [memWordW.eq_def]
+    dsimp only
+    split
+    · exact NoPub.bind (NoPub.of (assertLins_pubIoRev _ _)) fun _ => NoPub.pure _
     · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
-  · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
-termination_by sizeOf d
+  | .write h' c o d =>
+    rw [memWordW.eq_def]
+    exact NoPub.bind (memWordW_noPub L m h' a al) fun ro => NoPub.bind (memBase_noPub L _ c) fun rc => by
+      split
+      · exact memWinsW_noPub L _ d _ a al _ _ _ _ _
+      · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
+termination_by (sizeOf h, 0)
+theorem memWinsW_noPub (L : Loads) (m : Memo) (d : Data) (old : List SlabLin) (a : MAddr)
+    (al : List SlabLin) (wb : Option (Expr × List SlabLin)) (wd0 s : Nat) (ks : List Nat)
+    (acc : List SlabLin) : NoPub (memWinsW L m d old a al wb wd0 s ks acc) := by
+  match ks with
+  | [] => rw [memWinsW.eq_def]; exact NoPub.pure _
+  | k :: ks =>
+    rw [memWinsW.eq_def]
+    dsimp only
+    split
+    · exact memWinsW_noPub L m d old a al wb wd0 s ks acc
+    · refine NoPub.bind (compileWin_noPub L m d _ _ _) fun rw => NoPub.bind (mergeW_noPub _ _ _ _) fun mg => ?_
+      split
+      · exact NoPub.bind (NoPub.pure _) fun acc' => memWinsW_noPub L rw.2 d old a al wb wd0 s ks acc'
+      · exact NoPub.bind (NoPub.of (addrW_pubIoRev _)) fun _ => NoPub.bind (readThroughW_noPub _ _ _ _)
+          fun acc' => memWinsW_noPub L rw.2 d old a al wb wd0 s ks acc'
+termination_by (sizeOf d, 4 + ks.length)
+theorem memChunkW_noPub (L : Loads) (m : Memo) (h : Mem) (bo : Option (Expr × List SlabLin))
+    (c t sh : Nat) : NoPub (memChunkW L m h bo c t sh) := by
+  rw [memChunkW.eq_def]
+  refine NoPub.bind (NoPub.of (addrW_pubIoRev _)) fun a0 => NoPub.bind (memWordW_noPub L m h _ a0) fun w0 =>
+    NoPub.bind (pieceW_noPub _ _ _ _) fun p0 => ?_
+  split
+  · exact NoPub.pure _
+  · exact NoPub.bind (NoPub.of (addrW_pubIoRev _)) fun a1 => NoPub.bind (memWordW_noPub L _ h _ a1) fun w1 =>
+      NoPub.bind (pieceW_noPub _ _ _ _) fun _ => NoPub.bind (NoPub.of (addW_pubIoRev _ _)) fun _ => NoPub.pure _
+termination_by (sizeOf h, 1)
+theorem memPlaceW_noPub (L : Loads) (m : Memo) (h : Mem) (bo : Option (Expr × List SlabLin))
+    (c o l : Nat) : NoPub (memPlaceW L m h bo c o l) := by
+  rw [memPlaceW.eq_def]
+  split
+  · exact NoPub.pure _
+  · exact NoPub.bind (memChunkW_noPub L m h bo c _ _) fun r => NoPub.bind (placePieceW_noPub _ _ _ _) fun _ =>
+      NoPub.bind (memPlaceW_noPub L r.2 h bo (c + 32) (o + 32) _) fun _ => NoPub.pure _
+termination_by (sizeOf h, 2 + l)
 end
+
+#assert_std_axioms compileE_sound compileData_sound compileWin_sound memWordW_sound memWinsW_sound
+  memChunkW_sound memPlaceW_sound compileE_noPub
 
 end Dreggference.Evm.Sym

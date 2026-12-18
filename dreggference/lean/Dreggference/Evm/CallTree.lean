@@ -197,7 +197,7 @@ theorem KeyHyp.of_store {P : PathSpec} {path : Tree} {pubIo : List (BitVec 64)} 
   have hdefs : StoreAt env σ (Expr.loadsAll env (P.defs.map Prod.snd)) := hσ.left.left.right
   have hbase : StoreAt env σ (Expr.loadsAll env P.plan.base) := hσ.left.right
   have hrec : StoreAt env σ ((List.range P.nl).map fun j => (pubNat pubIo (P.nb + j)).toU256) := hσ.right
-  refine ⟨fun i e hm => ?_, fun j e hj => ?_, fun j hj => ?_, hyp.cds⟩
+  refine ⟨fun i e hm => ?_, fun j e hj => ?_, fun j hj => ?_, hyp.cds, hyp.mems⟩
   · rw [Expr.eval_store env σ e (fun k hk => hdefs k (List.mem_flatMap.mpr
       ⟨e, List.mem_map.mpr ⟨(i, e), hm, rfl⟩, hk⟩))]
     exact hyp.defs i e hm

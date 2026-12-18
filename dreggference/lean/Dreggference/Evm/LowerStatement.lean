@@ -341,6 +341,18 @@ def CdsHold (P : PathSpec) (vs : List (BitVec 64)) (env : Env) : Prop :=
 theorem CdsHold.of_nil {P : PathSpec} (h : P.plan.cds = []) (vs : List (BitVec 64)) (env : Env) :
     CdsHold P vs env := fun j b o hj => by rw [h] at hj; cases hj
 
+/-- Each published entry memory word (`nmb + nm + j`) is the 32 bytes of the record's snapshot
+(`Env.mem`, a segment's entry memory) from the published address (`nmb + j`). What the receiver
+checks of the words against the frame's memory: the read/write table over the frame's memory
+records (`MemTable`). -/
+def MemsHold (P : PathSpec) (vs : List (BitVec 64)) (env : Env) : Prop :=
+  ∀ j b be d, P.plan.mems[j]? = some (b, be, d) →
+    (memWord env (.entry b) (pubNat vs (P.nmb + j))).toNat = pubNat vs (P.nmb + P.nm + j)
+
+/-- A plan without entry memory records asks nothing of the memory. -/
+theorem MemsHold.of_nil {P : PathSpec} (h : P.plan.mems = []) (vs : List (BitVec 64)) (env : Env) :
+    MemsHold P vs env := fun j b be d hj => by rw [h] at hj; cases hj
+
 /-- From a path circuit's conclusion on words `pub`: for an environment whose atoms and entry
 storage are those words, the tree runs as its path does, and the path's conclusion holds (its
 published keys are the keys read, its published outputs the writes and returned words). -/
@@ -352,14 +364,14 @@ theorem path_run_concl {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
     (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat (pub.map (·.val w)) j = (e.eval env).toNat)
     (hreads : ∀ j, j < P.nl → (env.store (Nat.toU256 (pubNat (pub.map (·.val w)) (P.nb + j)))).toNat =
       pubNat (pub.map (·.val w)) (P.nb + P.nl + j))
-    (hcds : CdsHold P (pub.map (·.val w)) env) :
+    (hcds : CdsHold P (pub.map (·.val w)) env) (hmems : MemsHold P (pub.map (·.val w)) env) :
     (∀ e0, t.run env e0 = t'.run env e0) ∧ PathConcl w env P pub := by
   have hsize : P.size =
       4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length + P.fins.length +
-        2 * P.plan.cds.length) := rfl
+        2 * P.plan.cds.length + 2 * P.plan.mems.length) := rfl
   have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
   have hyp : PathHyp w env P pub := by
-    refine ⟨fun e' c hm => ?_, fun k kc vc hm => ?_, hdefs, fun b o kc vc hm => ?_⟩
+    refine ⟨fun e' c hm => ?_, fun k kc vc hm => ?_, hdefs, fun b o kc vc hm => ?_, fun x kc vc hm => ?_⟩
     · obtain ⟨j, hj, rfl⟩ := mkIns_get hm
       have hjl : j < P.plan.base.length := (List.getElem?_eq_some_iff.mp hj).1
       refine ⟨chunk_length _ _ (by rw [hlen, hsize]; omega), ?_⟩
@@ -372,6 +384,10 @@ theorem path_run_concl {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
     · obtain ⟨j, hj, rfl, rfl⟩ := mem_mkCds hm
       rw [hch, hch]
       exact hcds j b o hj
+    · obtain ⟨j, hj, rfl, rfl⟩ := mem_mkMems hm
+      obtain ⟨b, be, d⟩ := x
+      rw [hch, hch]
+      exact (hmems j b be d hj).symm
   have hc := hP env hyp
   have hrun : ∀ e0, t.run env e0 = t'.run env e0 :=
     walk_run env t ds cs t' hw (hcs env hc.conds hdefs)
@@ -395,12 +411,12 @@ theorem path_statement_of {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)}
     (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat (pub.map (·.val w)) j = (e.eval env).toNat)
     (hreads : ∀ j, j < P.nl → (env.store (Nat.toU256 (pubNat (pub.map (·.val w)) (P.nb + j)))).toNat =
       pubNat (pub.map (·.val w)) (P.nb + P.nl + j))
-    (hcds : CdsHold P (pub.map (·.val w)) env)
+    (hcds : CdsHold P (pub.map (·.val w)) env) (hmems : MemsHold P (pub.map (·.val w)) env)
     (e : Frame.State) (hst : storeOf env.ctx e = env.store) :
     (∃ v, t.run env e = .halted v) ∨ ∃ e', t.run env e = o.res ((d.bytes env).take n) e' ∧
       storeOf env.ctx e' = applyPairs (pubWrites (pub.map (·.val w)) (P.nb + 2 * P.nl) t'.writes.length)
         env.store := by
-  obtain ⟨hrun, hc⟩ := path_run_concl hw P hcs pub hlen hP env hdefs hatoms hreads hcds
+  obtain ⟨hrun, hc⟩ := path_run_concl hw P hcs pub hlen hP env hdefs hatoms hreads hcds hmems
   have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
   rw [hrun]
   rcases run_linear env t' hleaf e with h | ⟨e', h, hs⟩
@@ -421,7 +437,7 @@ theorem path_statement_of {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)}
 lifted tree and the path's spec, which an instance proves by kernel evaluation (`Weth9Prove`) or
 by running the lifter; `hcs` is `specOf_cover` for a spec `specOf` built; `hsat` is the proof's
 verification; `hdefs` holds for the environment of a run, whose guard-defined observations are
-the values the lifter's `trace` named (`trace` takes them so); `hatoms` and `hreads` are what
+the values the lifter's `trace` named (`trace` takes them so); `hatoms`, `hreads`, `hcds` and `hmems` are what
 the verifier checks of the published words against the call and against the pre-state storage
 openings. -/
 theorem path_statement {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t' : Tree}
@@ -433,7 +449,7 @@ theorem path_statement {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
     (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat pubIo j = (e.eval env).toNat)
     (hreads : ∀ j, j < P.nl →
       (env.store (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j))
-    (hcds : CdsHold P pubIo env)
+    (hcds : CdsHold P pubIo env) (hmems : MemsHold P pubIo env)
     (e : Frame.State) (hst : storeOf env.ctx e = env.store) :
     (∃ v, t.run env e = .halted v) ∨ ∃ e', t.run env e = o.res ((d.bytes env).take n) e' ∧
       storeOf env.ctx e' = applyPairs (pubWrites pubIo (P.nb + 2 * P.nl) t'.writes.length) env.store := by
@@ -441,7 +457,8 @@ theorem path_statement {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
   generalize ((lowerPath P).run SlabSt.empty).1 = pub at hpub hP
   have hvals : pubIo = pub.words.map (·.val w) := hpub
   subst hvals
-  exact path_statement_of hw P hcs rd houts hleaf pub.words pub.len_eq hP env hdefs hatoms hreads hcds e hst
+  exact path_statement_of hw P hcs rd houts hleaf pub.words pub.len_eq hP env hdefs hatoms hreads hcds hmems
+    e hst
 
 theorem applyWrites_out (env : Env) : ∀ (ws : List (Expr × Expr)) (S : U256 → U256) (x : U256),
     (∀ k v, (k, v) ∈ ws → x ≠ k.eval env) → applyWrites env ws S x = S x
@@ -470,7 +487,7 @@ theorem path_records {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t' 
     (hreads : ∀ j, j < (specOf cs t').nl →
       (env.store (Nat.toU256 (pubNat pubIo ((specOf cs t').nb + j)))).toNat =
         pubNat pubIo ((specOf cs t').nb + (specOf cs t').nl + j))
-    (hcds : CdsHold (specOf cs t') pubIo env)
+    (hcds : CdsHold (specOf cs t') pubIo env) (hmems : MemsHold (specOf cs t') pubIo env)
     (e : Frame.State) (hst : storeOf env.ctx e = env.store) :
     (∃ v, t.run env e = .halted v) ∨ ∃ e', t.run env e = o.res ((d.bytes env).take n) e' ∧
       (∀ j, j < (specOf cs t').nl →
@@ -478,7 +495,7 @@ theorem path_records {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t' 
           Nat.toU256 (pubNat pubIo ((specOf cs t').nf + j))) ∧
       (∀ x, (∀ j, j < (specOf cs t').nl → x ≠ Nat.toU256 (pubNat pubIo ((specOf cs t').nb + j))) →
         storeOf env.ctx e' x = env.store x) := by
-  generalize hPdef : specOf cs t' = P at hsat hdefs hatoms hreads hcds ⊢
+  generalize hPdef : specOf cs t' = P at hsat hdefs hatoms hreads hcds hmems ⊢
   obtain ⟨pl, hloads⟩ : ∃ pl, P.plan.loads = recordKeys t' pl := ⟨_, by rw [← hPdef]; rfl⟩
   have hfins : P.fins = P.plan.loads.map fun k => .load t'.finalStore k := by rw [← hPdef]; rfl
   have hcs : CondsCover P cs := hPdef ▸ specOf_cover cs t'
@@ -486,7 +503,7 @@ theorem path_records {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t' 
   generalize ((lowerPath P).run SlabSt.empty).1 = pub at hpub hP
   have hvals : pubIo = pub.words.map (·.val w) := hpub
   subst hvals
-  obtain ⟨hrun, hc⟩ := path_run_concl hw P hcs pub.words pub.len_eq hP env hdefs hatoms hreads hcds
+  obtain ⟨hrun, hc⟩ := path_run_concl hw P hcs pub.words pub.len_eq hP env hdefs hatoms hreads hcds hmems
   have hch : ∀ i, linsVal w (chunk pub.words i) = pubNat (pub.words.map (·.val w)) i :=
     linsVal_chunk w pub.words
   have hkey : ∀ j k, P.plan.loads[j]? = some k →
@@ -687,7 +704,7 @@ theorem trace_path_statement {cfg : Cfg} {getOp : Nat → Option Jaune.Op} {jump
     (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat pubIo j = (e.eval env).toNat)
     (hreads : ∀ j, j < P.nl →
       (env.store (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j))
-    (hcds : CdsHold P pubIo env) :
+    (hcds : CdsHold P pubIo env) (hmems : MemsHold P pubIo env) :
     (∀ e c, (e, c) ∈ mkIns (((lowerPath P).run SlabSt.empty).1.words) (P.nb + 2 * P.nl) P.outs →
       linsVal w c = (e.eval env).toNat) ∧
     (t.run env (strip s) = .off ∨
@@ -696,7 +713,7 @@ theorem trace_path_statement {cfg : Cfg} {getOp : Nat → Option Jaune.Op} {jump
   generalize hpb : ((lowerPath P).run SlabSt.empty).1 = pub at hpub hP
   have hvals : pubIo = pub.words.map (·.val w) := hpub
   subst hvals
-  obtain ⟨hrun, hconc⟩ := path_run_concl hw P hcs pub.words pub.len_eq hP env hdefs hatoms hreads hcds
+  obtain ⟨hrun, hconc⟩ := path_run_concl hw P hcs pub.words pub.len_eq hP env hdefs hatoms hreads hcds hmems
   refine ⟨hconc.outs, ?_⟩
   have hag := trace_cont (env := env) hcfg hc ev fuel .entry t h s (match_entry env s hs hm hst)
   rcases hag with hoff | heq

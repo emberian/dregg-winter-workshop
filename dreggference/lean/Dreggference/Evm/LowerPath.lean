@@ -18,7 +18,10 @@ import Dreggference.Evm.SymPath
   (`fins`, the final store read at the key; the entry word where the path does not write it);
 * call data record bases, `nc`: for each call data word the path reads at a computed offset
   (`Expr.arg b o` with `b` not a literal, `plan.cds`), the value of `b`;
-* call data record words, `nc`: the call data's 32 bytes from that base plus `o`.
+* call data record words, `nc`: the call data's 32 bytes from that base plus `o`;
+* entry memory record addresses, `nm`: for each memory word the path reads from a segment's entry
+  memory (`Mem.entry`, `plan.mems`), its address, a multiple of 32 (`PathSpec.nmb`);
+* entry memory record words, `nm`: the entry memory's 32 bytes from that address.
 
 So record `j` is (key, word at entry, word after the path) at words `nb + j`, `nb + nl + j` and
 `nb + 2 nl + outs.length + j`: one record per touched key, which is the form the block's
@@ -65,6 +68,9 @@ structure Plan where
   loads : List Expr := []
   /-- The call data words read at a computed offset: base expression and literal offset. -/
   cds : List (Expr × Nat) := []
+  /-- The words read from a segment's entry memory (`Mem.entry`), each at a multiple of 32: the
+  snapshot, the address's base expression (none for base zero) and displacement. -/
+  mems : List (Nat × Option Expr × Nat) := []
   deriving DecidableEq
 
 /-- `l` with `x` appended unless it is there (pointer equality first). -/
@@ -73,6 +79,29 @@ def addP (l : List Expr) (x : Expr) : List Expr := if l.any (·.beqP x) then l e
 /-- `l` with the call data record `x` appended unless it is there. -/
 def addCd (l : List (Expr × Nat)) (x : Expr × Nat) : List (Expr × Nat) :=
   if l.any (fun p => p.1.beqP x.1 && p.2 == x.2) then l else l ++ [x]
+
+/-- `l` with the entry memory record `x` appended unless it is there. -/
+def addMem (l : List (Nat × Option Expr × Nat)) (x : Nat × Option Expr × Nat) :
+    List (Nat × Option Expr × Nat) :=
+  if l.any (fun p => p.1 == x.1 && optBeqP p.2.1 x.2.1 && p.2.2 == x.2.2) then l else l ++ [x]
+
+/-- A memory access's base: a literal as a displacement over base zero, any other word as the base
+(`memBase`). -/
+def baseForm (b : Expr) : Option Expr × Nat :=
+  match b.litOf? with
+  | some n => (none, n % W)
+  | none => (some b, 0)
+
+/-- The displacements of the aligned words that hold `l` bytes from displacement `c`. -/
+def winDisps (c l : Nat) : List Nat :=
+  (List.range ((c % 32 + l + 31) / 32)).map fun j => 32 * (c / 32) + 32 * j
+
+/-- The offsets into a piece at byte `p` of a write's bytes, `l` long, that the write's window words
+read from, for a write whose bytes start at byte `s` of its first window word: zero, and each
+window word's start inside the piece. -/
+def winOffs (s p l : Nat) : List Nat :=
+  0 :: (List.range ((s + p + l) / 32 + 1)).filterMap fun k =>
+    if s + p < 32 * k ∧ 32 * k < s + p + l then some (32 * k - s - p) else none
 
 mutual
 /-- Plan `e` with the observations `dfd` defined by guards: add its atoms and entry reads to
@@ -110,7 +139,43 @@ def Data.planS (dfd : List Nat) : Data → Plan × List Expr → Plan × List Ex
     let b := (List.range ((l + 31) / 32)).foldl
       (fun b k => addP b (.word (.rd j (o + 32 * k) 32 .nil))) st.1.base
     xs.planS dfd ({ st.1 with base := b }, st.2)
-  | .lit _ xs, st | .zeros _ xs, st | .mem _ _ _ _ xs, st => xs.planS dfd st
+  | .lit _ xs, st | .zeros _ xs, st => xs.planS dfd st
+  | .mem h b c l xs, st =>
+    let st' := match b.litOf? with | some _ => st | none => b.planS dfd st
+    xs.planS dfd (h.planWords dfd (baseForm b).1 (winDisps ((baseForm b).2 + c) l) st')
+/-- Plan what the lowering reads for a write of `d` over the window words of its memory: its
+pieces' words at every offset a window word starts at (`winOffs`), `s` being the byte of the first
+window word the write starts at and `p` the byte of the piece in `d`. -/
+def Data.planWin (dfd : List Nat) (s : Nat) : Data → Nat → Plan × List Expr → Plan × List Expr
+  | .nil, _, st => st
+  | .cons x xs, p, st => xs.planWin dfd s (p + 32) (x.planS dfd st)
+  | .part x _ l xs, p, st => xs.planWin dfd s (p + l) (x.planS dfd st)
+  | .cd b o l xs, p, st =>
+    match b.litOf? with
+    | some n =>
+      let bs := (winOffs s p l).foldl (fun bs a => addP bs (.arg (.lit n) (o + a))) st.1.base
+      xs.planWin dfd s (p + l) ({ st.1 with base := bs }, st.2)
+    | none =>
+      let st' := b.planS dfd st
+      let c := (winOffs s p l).foldl (fun c a => addCd c (b, o + a)) st'.1.cds
+      xs.planWin dfd s (p + l) ({ st'.1 with cds := c }, st'.2)
+  | .rd j o l xs, p, st =>
+    let bs := (winOffs s p l).foldl (fun bs a => addP bs (.word (.rd j (o + a) 32 .nil))) st.1.base
+    xs.planWin dfd s (p + l) ({ st.1 with base := bs }, st.2)
+  | .lit bs xs, p, st => xs.planWin dfd s (p + bs.length) st
+  | .zeros l xs, p, st => xs.planWin dfd s (p + l) st
+  | .mem h b c l xs, p, st =>
+    let st' := match b.litOf? with | some _ => st | none => b.planS dfd st
+    xs.planWin dfd s (p + l) (h.planWords dfd (baseForm b).1 (winDisps ((baseForm b).2 + c) l) st')
+/-- Plan the memory words at the displacements `ds` over the base `bo`: the entry records they
+reach, and what each write over them reads. -/
+def Mem.planWords (dfd : List Nat) (bo : Option Expr) (ds : List Nat) :
+    Mem → Plan × List Expr → Plan × List Expr
+  | .zero, st => st
+  | .entry b, st => (ds.foldl (fun pl d => { pl with mems := addMem pl.mems (b, bo, d) }) st.1, st.2)
+  | .write h c o d, st =>
+    let st1 := match c.litOf? with | some _ => st | none => c.planS dfd st
+    h.planWords dfd bo ds (d.planWin dfd (((baseForm c).2 + o) % 32) 0 st1)
 def Store.planLoad (dfd : List Nat) : Store → Expr → Plan × List Expr → Plan × List Expr
   | .init, x, st => ({ st.1 with loads := addP st.1.loads x }, st.2)
   | .write h k v, x, st => h.planLoad dfd x (v.planS dfd (k.planS dfd st))
@@ -137,6 +202,12 @@ theorem mem_mkIns {pub : List WWord} : ∀ {i : Nat} {es : List Expr} {e : Expr}
 def mkLoads (pub : List WWord) (ks vs : Nat) : List Expr → List (Expr × List SlabLin × List SlabLin)
   | [] => []
   | k :: rest => (k, chunk pub ks, chunk pub vs) :: mkLoads pub (ks + 1) (vs + 1) rest
+
+/-- Entry memory record entries: snapshot and address form, address chunk, word chunk. -/
+def mkMems (pub : List WWord) (ks vs : Nat) :
+    List (Nat × Option Expr × Nat) → List ((Nat × Option Expr × Nat) × List SlabLin × List SlabLin)
+  | [] => []
+  | x :: rest => (x, chunk pub ks, chunk pub vs) :: mkMems pub (ks + 1) (vs + 1) rest
 
 /-- Call data record entries: base and offset, base chunk, word chunk. -/
 def mkCds (pub : List WWord) (ks vs : Nat) :
@@ -186,7 +257,7 @@ structure PathSpec where
 
 def PathSpec.size (P : PathSpec) : Nat :=
   4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length + P.fins.length +
-    2 * P.plan.cds.length)
+    2 * P.plan.cds.length + 2 * P.plan.mems.length)
 
 def PathSpec.nb (P : PathSpec) : Nat := P.plan.base.length
 def PathSpec.nl (P : PathSpec) : Nat := P.plan.loads.length
@@ -195,10 +266,14 @@ def PathSpec.nf (P : PathSpec) : Nat := P.nb + 2 * P.nl + P.outs.length
 def PathSpec.nc (P : PathSpec) : Nat := P.plan.cds.length
 /-- The first word of the call data record bases. -/
 def PathSpec.ncb (P : PathSpec) : Nat := P.nf + P.fins.length
+def PathSpec.nm (P : PathSpec) : Nat := P.plan.mems.length
+/-- The first word of the entry memory record addresses. -/
+def PathSpec.nmb (P : PathSpec) : Nat := P.ncb + 2 * P.nc
 
 /-- The records the circuit reads against, at their public words `pub`. -/
 def PathSpec.loadsOf (P : PathSpec) (pub : List WWord) : Loads :=
-  { st := mkLoads pub P.nb (P.nb + P.nl) P.plan.loads, cd := mkCds pub P.ncb (P.ncb + P.nc) P.plan.cds }
+  { st := mkLoads pub P.nb (P.nb + P.nl) P.plan.loads, cd := mkCds pub P.ncb (P.ncb + P.nc) P.plan.cds,
+    mem := mkMems pub P.nmb (P.nmb + P.nm) P.plan.mems }
 
 /-- The path circuit's rows after its public words `pub`. One memo serves the whole path: the
 definitions, the conditions, the outputs and the storage keys, so a subterm they share is
@@ -235,6 +310,20 @@ theorem pathBody_run (P : PathSpec) (pub : WVec P.size) (s : SlabSt) :
     ((pathBody P pub).run s).1 = pub := by
   unfold pathBody pathBodyH
   simp only [SlabM.run_bind, SlabM.run_pure]
+
+/-- The entry records a spec of one output plans, and whether its circuit lowers every operation. -/
+def memProbe (e : Expr) : Nat × Bool :=
+  let pl := (e.planS [] (({} : Plan), ([] : List Expr))).1
+  let P : PathSpec := { plan := pl, defs := [], conds := [], outs := [e] }
+  (pl.mems.length, lowered (SlabM.build (lowerPath P)))
+
+/- A segment's word at a computed address of its entry memory is one record; through a write at
+another computed address it is that record and the written word, selected on the addresses; 32
+bytes at the literal 36 are two records, the words at 32 and 64. -/
+#guard memProbe (.word (.mem (.entry 0) (.obs 0) 0 32 .nil)) == (1, true)
+#guard memProbe (.word (.mem (.write (.entry 0) (.obs 1) 0 (.cons (.obs 2) .nil)) (.obs 0) 0 32 .nil)) == (1, true)
+#guard memProbe (.word (.mem (.entry 0) (.lit 0) 36 32 .nil)) == (2, true)
+#guard memProbe (.keccak (.mem (.write (.entry 0) (.obs 1) 4 (.part (.obs 2) 28 4 .nil)) (.obs 0) 0 64 .nil)) == (2, true)
 
 /-! ## Soundness -/
 
@@ -342,6 +431,17 @@ theorem mem_mkLoads {pub : List WWord} : ∀ {ks vs : Nat} {ls : List Expr} {k :
       exact ⟨j + 1, by simp; omega, by rw [hk]; congr 1; omega, by rw [hv]; congr 1; omega,
         List.mem_cons_of_mem _ hm⟩
 
+theorem mem_mkMems {pub : List WWord} : ∀ {ks vs : Nat} {ls : List (Nat × Option Expr × Nat)}
+    {x : Nat × Option Expr × Nat} {kc vc : List SlabLin}, (x, kc, vc) ∈ mkMems pub ks vs ls →
+      ∃ j, ls[j]? = some x ∧ kc = chunk pub (ks + j) ∧ vc = chunk pub (vs + j)
+  | _, _, [], _, _, _, h => by cases h
+  | ks, vs, y :: ls, x, kc, vc, h => by
+    simp only [mkMems, List.mem_cons, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, rfl, rfl⟩ | h
+    · exact ⟨0, rfl, by simp, by simp⟩
+    · obtain ⟨j, hj, hk, hv⟩ := mem_mkMems h
+      exact ⟨j + 1, hj, by rw [hk]; congr 1; omega, by rw [hv]; congr 1; omega⟩
+
 theorem mem_mkCds {pub : List WWord} : ∀ {ks vs : Nat} {ls : List (Expr × Nat)} {x : Expr × Nat}
     {kc vc : List SlabLin}, (x, kc, vc) ∈ mkCds pub ks vs ls →
       ∃ j, ls[j]? = some x ∧ kc = chunk pub (ks + j) ∧ vc = chunk pub (vs + j)
@@ -365,6 +465,9 @@ structure PathHyp (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : List
   offset. -/
   cds : ∀ b o kc vc, ((b, o), kc, vc) ∈ mkCds pub P.ncb (P.ncb + P.nc) P.plan.cds →
     (Bytes.toU256 (env.ctx.calldata.sliceD (linsVal w kc + o) 32 0)).toNat = linsVal w vc
+  /-- Each published entry memory word is the snapshot's 32 bytes from its published address. -/
+  mems : ∀ x kc vc, (x, kc, vc) ∈ mkMems pub P.nmb (P.nmb + P.nm) P.plan.mems →
+    linsVal w vc = (memWord env (.entry x.1) (linsVal w kc)).toNat
 
 /-- What the circuit then guarantees: the path's checked conditions hold, each published key is
 the key the path reads, and each published output is the path's value. -/
@@ -379,12 +482,13 @@ theorem lowerPath_bodyH_sound (w : Nat → BitVec 64) (P : PathSpec)
     (pub : WVec P.size) (env : Env) (hyp : PathHyp w env P pub.words) :
     SlabSound w (pathBodyH P pub) (fun _ => PathConcl w env P pub.words) := by
   have hlen : pub.words.length = P.size := pub.len_eq
-  have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length + P.fins.length + 2 * P.nc) := rfl
+  have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length + P.fins.length + 2 * P.nc + 2 * P.nm) := rfl
   have hnf : P.nf = P.nb + 2 * P.nl + P.outs.length := rfl
   have hncb : P.ncb = P.nf + P.fins.length := rfl
+  have hnmb : P.nmb = P.ncb + 2 * P.nc := rfl
   have hnl : P.nl = P.plan.loads.length := rfl
   have hL : LoadsHold w env (P.loadsOf pub.words) := by
-    refine ⟨fun k kc vc hm => ?_, fun b o kc vc hm => ?_⟩
+    refine ⟨fun k kc vc hm => ?_, fun b o kc vc hm => ?_, fun b be d kc vc hm => ?_⟩
     · obtain ⟨j, hj, hkc, hvc, _⟩ := mem_mkLoads hm
       refine ⟨by rw [hkc]; apply chunk_length; rw [hlen, hsize]; omega,
         by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, hyp.reads k kc vc hm⟩
@@ -392,6 +496,10 @@ theorem lowerPath_bodyH_sound (w : Nat → BitVec 64) (P : PathSpec)
       have hjl : j < P.nc := (List.getElem?_eq_some_iff.mp hj).1
       refine ⟨by rw [hkc]; apply chunk_length; rw [hlen, hsize]; omega,
         by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, hyp.cds b o kc vc hm⟩
+    · obtain ⟨j, hj, hkc, hvc⟩ := mem_mkMems hm
+      have hjl : j < P.nm := (List.getElem?_eq_some_iff.mp hj).1
+      refine ⟨by rw [hkc]; apply chunk_length; rw [hlen, hsize]; omega,
+        by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, hyp.mems (b, be, d) kc vc hm⟩
   unfold pathBodyH
   apply (defsPass_sound w env _ hL P.defs { ins := mkIns pub.words 0 P.plan.base } hyp.atoms
     hyp.defs).step; intro m1 hm1

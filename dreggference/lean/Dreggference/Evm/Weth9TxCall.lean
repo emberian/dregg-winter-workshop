@@ -271,7 +271,7 @@ theorem body_sound (w : Nat → BitVec 64) (c v : List WWord) (as : List (List W
         match j, hj with
         | 0, _ => exact hreadA
         | 1, _ => exact hreadB)
-      (CdsHold.of_nil transferSpec_cds _ _)
+      (CdsHold.of_nil transferSpec_cds _ _) (MemsHold.of_nil transferSpec_mems _ _)
     have hrel := transfer_rel ctx hcode _ hargs hcd' s hstk hmem
     have hp : transferPath.2.run { ctx, store := storeOf ctx s } (strip s) = Ending.res .ret (Nat.toU256 1).toBytes e' :=
       (hpath (strip s)).symm.trans (hrel.symm.trans hres)
