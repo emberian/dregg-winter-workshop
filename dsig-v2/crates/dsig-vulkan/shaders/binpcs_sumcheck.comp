@@ -7,7 +7,9 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 
 // VRAM-resident BaseFold lockstep sumcheck + polynomial/weight folder AND PrefixBinPcs Stage-0
-// row-binding sumcheck, using 32-invocation subgroup-bitsliced GF(2^64) & GF(2^320) arithmetic.
+// row-binding sumcheck, using 32-invocation subgroup-bitsliced GF(2^64) & E arithmetic (E the
+// challenge field of include/bx_width.glsl; `BinExt` below is an element of E, BX_U32 u32 words).
+// `params`: alpha, beta (one element each), then from u32 word 4 BX_L the GF(2^64) scales or row slots.
 //
 // Modes (BaseFold novel-basis lockstep sumcheck):
 //   0: MSG_GF64        — p_in: GF2_64[2*pairs], w_in: BinExt[2*pairs] -> atomicXor out_msg[c0,c2,e0,e1]
@@ -16,11 +18,12 @@
 //   3: FOLD_EXT_EXT    — p_in: BinExt[2*pairs], w_in: BinExt[2*pairs] -> p_out, w_out: BinExt[pairs]
 //
 // Modes (PrefixBinPcs Stage-0 evaluation-basis row-binding sumcheck, `rw = pc.param2` elems/row):
-//   4: ROW_MSG_GF64    — p_in: active GF2_64 rows (via params[20..84] row_slot), w_in: BinExt rows -> out_msg[c0,c2]
+//   4: ROW_MSG_GF64    — p_in: active GF2_64 rows (via params row_slot), w_in: BinExt rows -> out_msg[c0,c2]
 //   5: ROW_FOLD_GF64   — fold active GF2_64 rows + w_in -> p_out, w_out: BinExt rows
 //   6: ROW_MSG_EXT     — p_in: BinExt rows, w_in: BinExt rows -> out_msg[c0,c2]
 //   7: ROW_FOLD_EXT    — fold BinExt rows + w_in -> p_out, w_out: BinExt rows
 
+#include "include/bx_width.glsl"
 #include "include/binext_bitsliced.glsl"
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -43,61 +46,61 @@ layout(push_constant) uniform Push {
     uint pad7;
 } pc;
 
-void load_ext_p(uint idx, out uint lo[5], out uint hi[5]) {
-    uint base = idx * 10u;
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+void load_ext_p(uint idx, out uint lo[BX_L], out uint hi[BX_L]) {
+    uint base = idx * BX_U32;
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         lo[c] = p_in[base + 2u * c];
         hi[c] = p_in[base + 2u * c + 1u];
     }
 }
 
-void load_ext_w(uint idx, out uint lo[5], out uint hi[5]) {
-    uint base = idx * 10u;
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+void load_ext_w(uint idx, out uint lo[BX_L], out uint hi[BX_L]) {
+    uint base = idx * BX_U32;
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         lo[c] = w_in[base + 2u * c];
         hi[c] = w_in[base + 2u * c + 1u];
     }
 }
 
-void store_ext_p(uint idx, uint lo[5], uint hi[5]) {
-    uint base = idx * 10u;
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+void store_ext_p(uint idx, uint lo[BX_L], uint hi[BX_L]) {
+    uint base = idx * BX_U32;
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         p_out[base + 2u * c] = lo[c];
         p_out[base + 2u * c + 1u] = hi[c];
     }
 }
 
-void store_ext_w(uint idx, uint lo[5], uint hi[5]) {
-    uint base = idx * 10u;
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+void store_ext_w(uint idx, uint lo[BX_L], uint hi[BX_L]) {
+    uint base = idx * BX_U32;
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         w_out[base + 2u * c] = lo[c];
         w_out[base + 2u * c + 1u] = hi[c];
     }
 }
 
-void zero_ext(out uint lo[5], out uint hi[5]) {
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+void zero_ext(out uint lo[BX_L], out uint hi[BX_L]) {
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         lo[c] = 0u;
         hi[c] = 0u;
     }
 }
 
-void load_alpha_beta(out uint a_lo[5], out uint a_hi[5], out uint b_lo[5], out uint b_hi[5]) {
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+void load_alpha_beta(out uint a_lo[BX_L], out uint a_hi[BX_L], out uint b_lo[BX_L], out uint b_hi[BX_L]) {
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         a_lo[c] = params[2u * c];
         a_hi[c] = params[2u * c + 1u];
-        b_lo[c] = params[10u + 2u * c];
-        b_hi[c] = params[10u + 2u * c + 1u];
+        b_lo[c] = params[BX_U32 + 2u * c];
+        b_hi[c] = params[BX_U32 + 2u * c + 1u];
     }
 }
 
-void commit_accum_msg(uint slot, uint a0[5], uint a1[5], uint a2[5], uint a3[5]) {
-    uint rl[5], rh[5], sl[5], sh[5];
+void commit_accum_msg(uint slot, uint a0[BX_L], uint a1[BX_L], uint a2[BX_L], uint a3[BX_L]) {
+    uint rl[BX_L], rh[BX_L], sl[BX_L], sh[BX_L];
     bs_binext_reduce(a0, a1, a2, a3, rl, rh);
     bs_subgroup_xor_sum(rl, rh, sl, sh);
     if (gl_SubgroupInvocationID == 0u) {
-        uint base = slot * 10u;
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        uint base = slot * BX_U32;
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             if (sl[c] != 0u) atomicXor(out_msg[base + 2u * c], sl[c]);
             if (sh[c] != 0u) atomicXor(out_msg[base + 2u * c + 1u], sh[c]);
         }
@@ -112,22 +115,22 @@ void times_y_odd_gf64_bs(uint x, bool act, out uint tl, out uint th) {
     uint ib = nz ? (2u * (x + (1u << r) - 1u) + 1u) : 0u;
     uint sl = nz ? (p_in[2u * ia] ^ p_in[2u * ib]) : 0u;
     uint sh = nz ? (p_in[2u * ia + 1u] ^ p_in[2u * ib + 1u]) : 0u;
-    uint scl = nz ? params[20u + 2u * r] : 0u;
-    uint sch = nz ? params[20u + 2u * r + 1u] : 0u;
+    uint scl = nz ? params[2u * BX_U32 + 2u * r] : 0u;
+    uint sch = nz ? params[2u * BX_U32 + 2u * r + 1u] : 0u;
     bs_gf64_mul(bs_transpose32(sl), bs_transpose32(sh), bs_transpose32(scl), bs_transpose32(sch), tl, th);
 }
 
 // Compute bitsliced `t = times_y_odd_ext(p_in, x, scales)` for 32 lanes.
-void times_y_odd_ext_bs(uint x, bool act, out uint tl[5], out uint th[5]) {
+void times_y_odd_ext_bs(uint x, bool act, out uint tl[BX_L], out uint th[BX_L]) {
     bool nz = act && (x != 0u);
     uint r = nz ? findLSB(x) : 0u;
     uint ia = nz ? (2u * x - 1u) : 0u;
     uint ib = nz ? (2u * (x + (1u << r) - 1u) + 1u) : 0u;
-    uint sl[5], sh[5];
+    uint sl[BX_L], sh[BX_L];
     if (nz) {
-        uint ba = ia * 10u;
-        uint bb = ib * 10u;
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        uint ba = ia * BX_U32;
+        uint bb = ib * BX_U32;
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             sl[c] = p_in[ba + 2u * c] ^ p_in[bb + 2u * c];
             sh[c] = p_in[ba + 2u * c + 1u] ^ p_in[bb + 2u * c + 1u];
         }
@@ -135,8 +138,8 @@ void times_y_odd_ext_bs(uint x, bool act, out uint tl[5], out uint th[5]) {
         zero_ext(sl, sh);
     }
     bs_transpose_binext(sl, sh);
-    uint scl = bs_transpose32(nz ? params[20u + 2u * r] : 0u);
-    uint sch = bs_transpose32(nz ? params[20u + 2u * r + 1u] : 0u);
+    uint scl = bs_transpose32(nz ? params[2u * BX_U32 + 2u * r] : 0u);
+    uint sch = bs_transpose32(nz ? params[2u * BX_U32 + 2u * r + 1u] : 0u);
     bs_binext_mul_gf64(sl, sh, scl, sch, tl, th);
 }
 
@@ -152,10 +155,10 @@ void main() {
     // Mode 0: MSG_GF64 (`c0 = <pe, ws>`, `c2 = <po, we>`, `e0 = <t, ws>`, `e1 = <t, we>`)
     // --------------------------------------------------------------------------------------------
     if (pc.mode == 0u) {
-        uint c0_0[5] = uint[5](0u,0u,0u,0u,0u), c0_1[5] = uint[5](0u,0u,0u,0u,0u), c0_2[5] = uint[5](0u,0u,0u,0u,0u), c0_3[5] = uint[5](0u,0u,0u,0u,0u);
-        uint c2_0[5] = uint[5](0u,0u,0u,0u,0u), c2_1[5] = uint[5](0u,0u,0u,0u,0u), c2_2[5] = uint[5](0u,0u,0u,0u,0u), c2_3[5] = uint[5](0u,0u,0u,0u,0u);
-        uint e0_0[5] = uint[5](0u,0u,0u,0u,0u), e0_1[5] = uint[5](0u,0u,0u,0u,0u), e0_2[5] = uint[5](0u,0u,0u,0u,0u), e0_3[5] = uint[5](0u,0u,0u,0u,0u);
-        uint e1_0[5] = uint[5](0u,0u,0u,0u,0u), e1_1[5] = uint[5](0u,0u,0u,0u,0u), e1_2[5] = uint[5](0u,0u,0u,0u,0u), e1_3[5] = uint[5](0u,0u,0u,0u,0u);
+        uint c0_0[BX_L] = BX_ZEROS, c0_1[BX_L] = BX_ZEROS, c0_2[BX_L] = BX_ZEROS, c0_3[BX_L] = BX_ZEROS;
+        uint c2_0[BX_L] = BX_ZEROS, c2_1[BX_L] = BX_ZEROS, c2_2[BX_L] = BX_ZEROS, c2_3[BX_L] = BX_ZEROS;
+        uint e0_0[BX_L] = BX_ZEROS, e0_1[BX_L] = BX_ZEROS, e0_2[BX_L] = BX_ZEROS, e0_3[BX_L] = BX_ZEROS;
+        uint e1_0[BX_L] = BX_ZEROS, e1_1[BX_L] = BX_ZEROS, e1_2[BX_L] = BX_ZEROS, e1_3[BX_L] = BX_ZEROS;
 
         for (uint g = first_sg; g < total_sgs; g += stride_sgs) {
             uint x = (g << 5u) + lid;
@@ -165,12 +168,12 @@ void main() {
             uint pol = bs_transpose32(act ? p_in[4u * x + 2u] : 0u);
             uint poh = bs_transpose32(act ? p_in[4u * x + 3u] : 0u);
 
-            uint wel[5], weh[5], wsl[5], wsh[5];
+            uint wel[BX_L], weh[BX_L], wsl[BX_L], wsh[BX_L];
             if (act) {
-                uint wol[5], woh[5];
+                uint wol[BX_L], woh[BX_L];
                 load_ext_w(2u * x, wel, weh);
                 load_ext_w(2u * x + 1u, wol, woh);
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                     wsl[c] = wel[c] ^ wol[c];
                     wsh[c] = weh[c] ^ woh[c];
                 }
@@ -203,7 +206,7 @@ void main() {
     // Mode 1: FOLD_GF64_EXT (`p_next = pe ^ alpha*po ^ beta*t`, `w_next = (we^wo) ^ alpha*we`)
     // --------------------------------------------------------------------------------------------
     if (pc.mode == 1u) {
-        uint a_lo[5], a_hi[5], b_lo[5], b_hi[5];
+        uint a_lo[BX_L], a_hi[BX_L], b_lo[BX_L], b_hi[BX_L];
         load_alpha_beta(a_lo, a_hi, b_lo, b_hi);
         for (uint g = first_sg; g < total_sgs; g += stride_sgs) {
             uint x = (g << 5u) + lid;
@@ -213,13 +216,13 @@ void main() {
             uint pol = bs_transpose32(act ? p_in[4u * x + 2u] : 0u);
             uint poh = bs_transpose32(act ? p_in[4u * x + 3u] : 0u);
 
-            uint pl[5], ph[5];
+            uint pl[BX_L], ph[BX_L];
             bs_binext_scalar_mul_gf64(a_lo, a_hi, pol, poh, pl, ph);
             if (pc.param2 != 0u) {
-                uint tl, th, btl[5], bth[5];
+                uint tl, th, btl[BX_L], bth[BX_L];
                 times_y_odd_gf64_bs(x, act, tl, th);
                 bs_binext_scalar_mul_gf64(b_lo, b_hi, tl, th, btl, bth);
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                     pl[c] ^= btl[c];
                     ph[c] ^= bth[c];
                 }
@@ -228,12 +231,12 @@ void main() {
             pl[0] ^= pe0;
             ph[0] ^= pe1;
 
-            uint wel[5], weh[5], wsl[5], wsh[5], wl[5], wh[5];
+            uint wel[BX_L], weh[BX_L], wsl[BX_L], wsh[BX_L], wl[BX_L], wh[BX_L];
             if (act) {
-                uint wol[5], woh[5];
+                uint wol[BX_L], woh[BX_L];
                 load_ext_w(2u * x, wel, weh);
                 load_ext_w(2u * x + 1u, wol, woh);
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                     wsl[c] = wel[c] ^ wol[c];
                     wsh[c] = weh[c] ^ woh[c];
                 }
@@ -244,7 +247,7 @@ void main() {
             bs_transpose_binext(wel, weh);
             bs_binext_mul_scalar(wel, weh, a_lo, a_hi, wl, wh);
             bs_transpose_binext(wl, wh);
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 wl[c] ^= wsl[c];
                 wh[c] ^= wsh[c];
             }
@@ -261,22 +264,22 @@ void main() {
     // Mode 2: MSG_EXT (`c0 = <pe, ws>`, `c2 = <po, we>`, `e0 = <t, ws>`, `e1 = <t, we>`)
     // --------------------------------------------------------------------------------------------
     if (pc.mode == 2u) {
-        uint c0_0[5] = uint[5](0u,0u,0u,0u,0u), c0_1[5] = uint[5](0u,0u,0u,0u,0u), c0_2[5] = uint[5](0u,0u,0u,0u,0u), c0_3[5] = uint[5](0u,0u,0u,0u,0u);
-        uint c2_0[5] = uint[5](0u,0u,0u,0u,0u), c2_1[5] = uint[5](0u,0u,0u,0u,0u), c2_2[5] = uint[5](0u,0u,0u,0u,0u), c2_3[5] = uint[5](0u,0u,0u,0u,0u);
-        uint e0_0[5] = uint[5](0u,0u,0u,0u,0u), e0_1[5] = uint[5](0u,0u,0u,0u,0u), e0_2[5] = uint[5](0u,0u,0u,0u,0u), e0_3[5] = uint[5](0u,0u,0u,0u,0u);
-        uint e1_0[5] = uint[5](0u,0u,0u,0u,0u), e1_1[5] = uint[5](0u,0u,0u,0u,0u), e1_2[5] = uint[5](0u,0u,0u,0u,0u), e1_3[5] = uint[5](0u,0u,0u,0u,0u);
+        uint c0_0[BX_L] = BX_ZEROS, c0_1[BX_L] = BX_ZEROS, c0_2[BX_L] = BX_ZEROS, c0_3[BX_L] = BX_ZEROS;
+        uint c2_0[BX_L] = BX_ZEROS, c2_1[BX_L] = BX_ZEROS, c2_2[BX_L] = BX_ZEROS, c2_3[BX_L] = BX_ZEROS;
+        uint e0_0[BX_L] = BX_ZEROS, e0_1[BX_L] = BX_ZEROS, e0_2[BX_L] = BX_ZEROS, e0_3[BX_L] = BX_ZEROS;
+        uint e1_0[BX_L] = BX_ZEROS, e1_1[BX_L] = BX_ZEROS, e1_2[BX_L] = BX_ZEROS, e1_3[BX_L] = BX_ZEROS;
 
         for (uint g = first_sg; g < total_sgs; g += stride_sgs) {
             uint x = (g << 5u) + lid;
             bool act = (x < pc.pairs);
-            uint pel[5], peh[5], pol[5], poh[5], wel[5], weh[5], wsl[5], wsh[5];
+            uint pel[BX_L], peh[BX_L], pol[BX_L], poh[BX_L], wel[BX_L], weh[BX_L], wsl[BX_L], wsh[BX_L];
             if (act) {
-                uint wol[5], woh[5];
+                uint wol[BX_L], woh[BX_L];
                 load_ext_p(2u * x, pel, peh);
                 load_ext_p(2u * x + 1u, pol, poh);
                 load_ext_w(2u * x, wel, weh);
                 load_ext_w(2u * x + 1u, wol, woh);
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                     wsl[c] = wel[c] ^ wol[c];
                     wsh[c] = weh[c] ^ woh[c];
                 }
@@ -294,7 +297,7 @@ void main() {
             bs_binext_mul_accum(pel, peh, wsl, wsh, c0_0, c0_1, c0_2, c0_3);
             bs_binext_mul_accum(pol, poh, wel, weh, c2_0, c2_1, c2_2, c2_3);
             if (pc.param2 != 0u) {
-                uint tl[5], th[5];
+                uint tl[BX_L], th[BX_L];
                 times_y_odd_ext_bs(x, act, tl, th);
                 bs_binext_mul_accum(tl, th, wsl, wsh, e0_0, e0_1, e0_2, e0_3);
                 bs_binext_mul_accum(tl, th, wel, weh, e1_0, e1_1, e1_2, e1_3);
@@ -313,19 +316,19 @@ void main() {
     // Mode 3: FOLD_EXT_EXT (`p_next = pe ^ alpha*po ^ beta*t`, `w_next = (we^wo) ^ alpha*we`)
     // --------------------------------------------------------------------------------------------
     if (pc.mode == 3u) {
-        uint a_lo[5], a_hi[5], b_lo[5], b_hi[5];
+        uint a_lo[BX_L], a_hi[BX_L], b_lo[BX_L], b_hi[BX_L];
         load_alpha_beta(a_lo, a_hi, b_lo, b_hi);
         for (uint g = first_sg; g < total_sgs; g += stride_sgs) {
             uint x = (g << 5u) + lid;
             bool act = (x < pc.pairs);
-            uint pel[5], peh[5], pol[5], poh[5], wel[5], weh[5], wsl[5], wsh[5];
+            uint pel[BX_L], peh[BX_L], pol[BX_L], poh[BX_L], wel[BX_L], weh[BX_L], wsl[BX_L], wsh[BX_L];
             if (act) {
-                uint wol[5], woh[5];
+                uint wol[BX_L], woh[BX_L];
                 load_ext_p(2u * x, pel, peh);
                 load_ext_p(2u * x + 1u, pol, poh);
                 load_ext_w(2u * x, wel, weh);
                 load_ext_w(2u * x + 1u, wol, woh);
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                     wsl[c] = wel[c] ^ wol[c];
                     wsh[c] = weh[c] ^ woh[c];
                 }
@@ -336,28 +339,28 @@ void main() {
                 zero_ext(wsl, wsh);
             }
             bs_transpose_binext(pol, poh);
-            uint pl[5], ph[5];
+            uint pl[BX_L], ph[BX_L];
             bs_binext_mul_scalar(pol, poh, a_lo, a_hi, pl, ph);
             if (pc.param2 != 0u) {
-                uint tl[5], th[5], btl[5], bth[5];
+                uint tl[BX_L], th[BX_L], btl[BX_L], bth[BX_L];
                 times_y_odd_ext_bs(x, act, tl, th);
                 bs_binext_mul_scalar(tl, th, b_lo, b_hi, btl, bth);
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                     pl[c] ^= btl[c];
                     ph[c] ^= bth[c];
                 }
             }
             bs_transpose_binext(pl, ph);
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 pl[c] ^= pel[c];
                 ph[c] ^= peh[c];
             }
 
             bs_transpose_binext(wel, weh);
-            uint wl[5], wh[5];
+            uint wl[BX_L], wh[BX_L];
             bs_binext_mul_scalar(wel, weh, a_lo, a_hi, wl, wh);
             bs_transpose_binext(wl, wh);
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 wl[c] ^= wsl[c];
                 wh[c] ^= wsh[c];
             }
@@ -378,26 +381,26 @@ void main() {
     uint rw_mask = rw - 1u;
 
     if (pc.mode == 4u) {
-        uint c0_0[5] = uint[5](0u,0u,0u,0u,0u), c0_1[5] = uint[5](0u,0u,0u,0u,0u), c0_2[5] = uint[5](0u,0u,0u,0u,0u), c0_3[5] = uint[5](0u,0u,0u,0u,0u);
-        uint c2_0[5] = uint[5](0u,0u,0u,0u,0u), c2_1[5] = uint[5](0u,0u,0u,0u,0u), c2_2[5] = uint[5](0u,0u,0u,0u,0u), c2_3[5] = uint[5](0u,0u,0u,0u,0u);
+        uint c0_0[BX_L] = BX_ZEROS, c0_1[BX_L] = BX_ZEROS, c0_2[BX_L] = BX_ZEROS, c0_3[BX_L] = BX_ZEROS;
+        uint c2_0[BX_L] = BX_ZEROS, c2_1[BX_L] = BX_ZEROS, c2_2[BX_L] = BX_ZEROS, c2_3[BX_L] = BX_ZEROS;
         for (uint g = first_sg; g < total_sgs; g += stride_sgs) {
             uint idx = (g << 5u) + lid;
             bool act = (idx < pc.pairs);
             uint u = act ? (idx >> rw_bits) : 0u;
             uint col = act ? (idx & rw_mask) : 0u;
-            uint s0 = act ? params[20u + 2u * u] : 0xFFFFFFFFu;
-            uint s1 = act ? params[20u + 2u * u + 1u] : 0xFFFFFFFFu;
+            uint s0 = act ? params[2u * BX_U32 + 2u * u] : 0xFFFFFFFFu;
+            uint s1 = act ? params[2u * BX_U32 + 2u * u + 1u] : 0xFFFFFFFFu;
             uint p0l = (s0 != 0xFFFFFFFFu) ? p_in[2u * (s0 * rw + col) + 0u] : 0u;
             uint p0h = (s0 != 0xFFFFFFFFu) ? p_in[2u * (s0 * rw + col) + 1u] : 0u;
             uint p1l = (s1 != 0xFFFFFFFFu) ? p_in[2u * (s1 * rw + col) + 0u] : 0u;
             uint p1h = (s1 != 0xFFFFFFFFu) ? p_in[2u * (s1 * rw + col) + 1u] : 0u;
 
-            uint w0l[5], w0h[5], wdl[5], wdh[5];
+            uint w0l[BX_L], w0h[BX_L], wdl[BX_L], wdh[BX_L];
             if (act && (s0 != 0xFFFFFFFFu || s1 != 0xFFFFFFFFu)) {
-                uint w1l[5], w1h[5];
+                uint w1l[BX_L], w1h[BX_L];
                 load_ext_w((2u * u) * rw + col, w0l, w0h);
                 load_ext_w((2u * u + 1u) * rw + col, w1l, w1h);
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                     wdl[c] = w0l[c] ^ w1l[c];
                     wdh[c] = w0h[c] ^ w1h[c];
                 }
@@ -416,32 +419,32 @@ void main() {
     }
 
     if (pc.mode == 5u) {
-        uint r_lo[5], r_hi[5], unused_lo[5], unused_hi[5];
+        uint r_lo[BX_L], r_hi[BX_L], unused_lo[BX_L], unused_hi[BX_L];
         load_alpha_beta(r_lo, r_hi, unused_lo, unused_hi);
         for (uint g = first_sg; g < total_sgs; g += stride_sgs) {
             uint idx = (g << 5u) + lid;
             bool act = (idx < pc.pairs);
             uint u = act ? (idx >> rw_bits) : 0u;
             uint col = act ? (idx & rw_mask) : 0u;
-            uint s0 = act ? params[20u + 2u * u] : 0xFFFFFFFFu;
-            uint s1 = act ? params[20u + 2u * u + 1u] : 0xFFFFFFFFu;
+            uint s0 = act ? params[2u * BX_U32 + 2u * u] : 0xFFFFFFFFu;
+            uint s1 = act ? params[2u * BX_U32 + 2u * u + 1u] : 0xFFFFFFFFu;
             uint p0l = (s0 != 0xFFFFFFFFu) ? p_in[2u * (s0 * rw + col) + 0u] : 0u;
             uint p0h = (s0 != 0xFFFFFFFFu) ? p_in[2u * (s0 * rw + col) + 1u] : 0u;
             uint p1l = (s1 != 0xFFFFFFFFu) ? p_in[2u * (s1 * rw + col) + 0u] : 0u;
             uint p1h = (s1 != 0xFFFFFFFFu) ? p_in[2u * (s1 * rw + col) + 1u] : 0u;
 
-            uint pl[5], ph[5];
+            uint pl[BX_L], ph[BX_L];
             bs_binext_scalar_mul_gf64(r_lo, r_hi, bs_transpose32(p0l ^ p1l), bs_transpose32(p0h ^ p1h), pl, ph);
             bs_transpose_binext(pl, ph);
             pl[0] ^= p0l;
             ph[0] ^= p0h;
 
-            uint w0l[5], w0h[5], wdl[5], wdh[5], wl[5], wh[5];
+            uint w0l[BX_L], w0h[BX_L], wdl[BX_L], wdh[BX_L], wl[BX_L], wh[BX_L];
             if (act) {
-                uint w1l[5], w1h[5];
+                uint w1l[BX_L], w1h[BX_L];
                 load_ext_w((2u * u) * rw + col, w0l, w0h);
                 load_ext_w((2u * u + 1u) * rw + col, w1l, w1h);
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                     wdl[c] = w0l[c] ^ w1l[c];
                     wdh[c] = w0h[c] ^ w1h[c];
                 }
@@ -452,7 +455,7 @@ void main() {
             bs_transpose_binext(wdl, wdh);
             bs_binext_mul_scalar(wdl, wdh, r_lo, r_hi, wl, wh);
             bs_transpose_binext(wl, wh);
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 wl[c] ^= w0l[c];
                 wh[c] ^= w0h[c];
             }
@@ -466,21 +469,21 @@ void main() {
     }
 
     if (pc.mode == 6u) {
-        uint c0_0[5] = uint[5](0u,0u,0u,0u,0u), c0_1[5] = uint[5](0u,0u,0u,0u,0u), c0_2[5] = uint[5](0u,0u,0u,0u,0u), c0_3[5] = uint[5](0u,0u,0u,0u,0u);
-        uint c2_0[5] = uint[5](0u,0u,0u,0u,0u), c2_1[5] = uint[5](0u,0u,0u,0u,0u), c2_2[5] = uint[5](0u,0u,0u,0u,0u), c2_3[5] = uint[5](0u,0u,0u,0u,0u);
+        uint c0_0[BX_L] = BX_ZEROS, c0_1[BX_L] = BX_ZEROS, c0_2[BX_L] = BX_ZEROS, c0_3[BX_L] = BX_ZEROS;
+        uint c2_0[BX_L] = BX_ZEROS, c2_1[BX_L] = BX_ZEROS, c2_2[BX_L] = BX_ZEROS, c2_3[BX_L] = BX_ZEROS;
         for (uint g = first_sg; g < total_sgs; g += stride_sgs) {
             uint idx = (g << 5u) + lid;
             bool act = (idx < pc.pairs);
             uint u = act ? (idx >> rw_bits) : 0u;
             uint col = act ? (idx & rw_mask) : 0u;
-            uint p0l[5], p0h[5], pdl[5], pdh[5], w0l[5], w0h[5], wdl[5], wdh[5];
+            uint p0l[BX_L], p0h[BX_L], pdl[BX_L], pdh[BX_L], w0l[BX_L], w0h[BX_L], wdl[BX_L], wdh[BX_L];
             if (act) {
-                uint p1l[5], p1h[5], w1l[5], w1h[5];
+                uint p1l[BX_L], p1h[BX_L], w1l[BX_L], w1h[BX_L];
                 load_ext_p((2u * u) * rw + col, p0l, p0h);
                 load_ext_p((2u * u + 1u) * rw + col, p1l, p1h);
                 load_ext_w((2u * u) * rw + col, w0l, w0h);
                 load_ext_w((2u * u + 1u) * rw + col, w1l, w1h);
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                     pdl[c] = p0l[c] ^ p1l[c];
                     pdh[c] = p0h[c] ^ p1h[c];
                     wdl[c] = w0l[c] ^ w1l[c];
@@ -505,21 +508,21 @@ void main() {
     }
 
     if (pc.mode == 7u) {
-        uint r_lo[5], r_hi[5], unused_lo[5], unused_hi[5];
+        uint r_lo[BX_L], r_hi[BX_L], unused_lo[BX_L], unused_hi[BX_L];
         load_alpha_beta(r_lo, r_hi, unused_lo, unused_hi);
         for (uint g = first_sg; g < total_sgs; g += stride_sgs) {
             uint idx = (g << 5u) + lid;
             bool act = (idx < pc.pairs);
             uint u = act ? (idx >> rw_bits) : 0u;
             uint col = act ? (idx & rw_mask) : 0u;
-            uint p0l[5], p0h[5], pdl[5], pdh[5], w0l[5], w0h[5], wdl[5], wdh[5];
+            uint p0l[BX_L], p0h[BX_L], pdl[BX_L], pdh[BX_L], w0l[BX_L], w0h[BX_L], wdl[BX_L], wdh[BX_L];
             if (act) {
-                uint p1l[5], p1h[5], w1l[5], w1h[5];
+                uint p1l[BX_L], p1h[BX_L], w1l[BX_L], w1h[BX_L];
                 load_ext_p((2u * u) * rw + col, p0l, p0h);
                 load_ext_p((2u * u + 1u) * rw + col, p1l, p1h);
                 load_ext_w((2u * u) * rw + col, w0l, w0h);
                 load_ext_w((2u * u + 1u) * rw + col, w1l, w1h);
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                     pdl[c] = p0l[c] ^ p1l[c];
                     pdh[c] = p0h[c] ^ p1h[c];
                     wdl[c] = w0l[c] ^ w1l[c];
@@ -532,19 +535,19 @@ void main() {
                 zero_ext(wdl, wdh);
             }
             bs_transpose_binext(pdl, pdh);
-            uint pl[5], ph[5];
+            uint pl[BX_L], ph[BX_L];
             bs_binext_mul_scalar(pdl, pdh, r_lo, r_hi, pl, ph);
             bs_transpose_binext(pl, ph);
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 pl[c] ^= p0l[c];
                 ph[c] ^= p0h[c];
             }
 
             bs_transpose_binext(wdl, wdh);
-            uint wl[5], wh[5];
+            uint wl[BX_L], wh[BX_L];
             bs_binext_mul_scalar(wdl, wdh, r_lo, r_hi, wl, wh);
             bs_transpose_binext(wl, wh);
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 wl[c] ^= w0l[c];
                 wh[c] ^= w0h[c];
             }

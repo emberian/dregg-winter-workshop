@@ -236,11 +236,50 @@ pub(crate) enum Kernel {
     WordBitSums = 74,
     SlabFoldSlots = 75,
     ArxRun = 76,
+    BinPcsMobius192 = 77,
+    BinPcsCodeFold192 = 78,
+    BinPcsLaneW192 = 79,
+    BinPcsSumcheck192 = 80,
+    BinPcsFirstStage192 = 81,
+}
+
+/// A kernel written for both challenge fields (its source includes `shaders/include/bx_width.glsl`
+/// and compiles to one module a field): [`Self::at`] is its [`Kernel`] at `E`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wide {
+    BinPcsMobius,
+    BinPcsCodeFold,
+    BinPcsLaneW,
+    BinPcsSumcheck,
+    BinPcsFirstStage,
+}
+
+impl Wide {
+    /// The module of this kernel compiled for `E` (`GF(2^320)` or `GF(2^192)`).
+    pub(crate) fn at<E: dsig_binfield::ChallengeField>(self) -> Kernel {
+        let narrow = match E::WORDS {
+            5 => false,
+            3 => true,
+            w => unreachable!("a challenge field of {w} words"),
+        };
+        match (self, narrow) {
+            (Self::BinPcsMobius, false) => Kernel::BinPcsMobius,
+            (Self::BinPcsMobius, true) => Kernel::BinPcsMobius192,
+            (Self::BinPcsCodeFold, false) => Kernel::BinPcsCodeFold,
+            (Self::BinPcsCodeFold, true) => Kernel::BinPcsCodeFold192,
+            (Self::BinPcsLaneW, false) => Kernel::BinPcsLaneW,
+            (Self::BinPcsLaneW, true) => Kernel::BinPcsLaneW192,
+            (Self::BinPcsSumcheck, false) => Kernel::BinPcsSumcheck,
+            (Self::BinPcsSumcheck, true) => Kernel::BinPcsSumcheck192,
+            (Self::BinPcsFirstStage, false) => Kernel::BinPcsFirstStage,
+            (Self::BinPcsFirstStage, true) => Kernel::BinPcsFirstStage192,
+        }
+    }
 }
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 77] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 82] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
@@ -318,6 +357,11 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 77] = [
     (include_bytes!("../shaders/word_bit_sums.spv"), 3, Some(32), true, false),
     (include_bytes!("../shaders/slab_fold_slots.spv"), 3, None, false, false),
     (include_bytes!("../shaders/arx_run.spv"), 6, None, false, false),
+    (include_bytes!("../shaders/binpcs_mobius_192.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/binpcs_code_fold_192.spv"), 4, Some(32), true, false),
+    (include_bytes!("../shaders/binpcs_lane_w_192.spv"), 5, Some(32), true, false),
+    (include_bytes!("../shaders/binpcs_sumcheck_192.spv"), 6, Some(32), true, false),
+    (include_bytes!("../shaders/binpcs_first_stage_192.spv"), 4, Some(32), true, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
@@ -698,6 +742,13 @@ pub(crate) fn copy_bytes_to_binexts(bytes: &[u8]) -> Vec<dsig_binfield::BinExt> 
         }
     }
     out
+}
+
+/// The elements of a challenge field in packed little-endian bytes (`E::BYTES` bytes each, its
+/// limbs low first), as the kernels of both fields write them.
+pub(crate) fn bytes_exts<E: dsig_binfield::ChallengeField>(bytes: &[u8]) -> Vec<E> {
+    assert!(bytes.len().is_multiple_of(E::BYTES), "whole elements");
+    bytes.chunks_exact(E::BYTES).map(E::from_bytes).collect()
 }
 
 /// Zero-copy view of `Keccak` states (`[u64; 25]`) as little-endian bytes on little-endian targets.

@@ -6,18 +6,20 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
-// GPU Ring-Switching lane evaluations, dual weight W^(c) construction (phi_alpha via 51.2 KiB
-// 4-bit nibble LUT), and sparse WordDual injection, keeping coeffs and W 100% VRAM-resident.
+// GPU Ring-Switching lane evaluations, dual weight W^(c) construction (phi_alpha via a 4-bit
+// nibble LUT, 51.2 KiB at GF(2^320)), and sparse WordDual injection, keeping coeffs and W 100% VRAM-resident.
 //
 // Modes:
-//   0: LANE_EVALS — compute 64 BinExt lane evaluations `out_buf[0..640]` via atomicXor from
+// `BinExt` is an element of the challenge field E of include/bx_width.glsl (BX_U32 u32 words).
+//   0: LANE_EVALS — compute 64 BinExt lane evaluations `out_buf[0..64 BX_U32]` via atomicXor from
 //      VRAM `coeffs` (`n_blocks * lo_len` u64 words), `eq_lo[lo_len]`, and `block_scales[n_blocks]`.
 //   1: BUILD_W_SINGLE_CLAIM — fused `out_buf[c] = phi_alpha(block_scales[c >> lo_vars] * eq_lo[c & lo_mask])`
-//      for `c in 0..n_words` (`aux` holds 80 x 16 x 10 u32 nibble LUT of `phi_alpha`).
+//      for `c in 0..n_words` (`aux` holds the BX_NIBS x 16 x BX_U32 u32 nibble LUT of `phi_alpha`).
 //   2: ACCUM_U — `out_buf[c] ^= block_scales[c >> lo_vars] * eq_lo[c & lo_mask]` (for multi-claim K > 1).
 //   3: APPLY_PHI_INPLACE — `out_buf[c] = phi_alpha(out_buf[c])` (for multi-claim K > 1).
 //   4: ADD_WORD_DUAL — `out_buf[row_off + deposit_bits(idx, mask)] ^= aux[idx]` (`idx in 0..wd_len`).
 
+#include "include/bx_width.glsl"
 #include "include/binext_bitsliced.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -41,17 +43,17 @@ layout(push_constant) uniform Push {
 
 shared uint64_t sh_w[64];
 
-void apply_phi_nibble(uint val_lo[5], uint val_hi[5], out uint res_lo[5], out uint res_hi[5]) {
-    uint acc[10] = uint[10](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+void apply_phi_nibble(uint val_lo[BX_L], uint val_hi[BX_L], out uint res_lo[BX_L], out uint res_hi[BX_L]) {
+    uint acc[2 * BX_L] = BX_ZEROS_U32;
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         uint w0 = val_lo[c];
         if (w0 != 0u) {
             uint base_nib = (2u * c) * 8u;
             [[unroll]] for (uint nib = 0u; nib < 8u; ++nib) {
                 uint v = (w0 >> (4u * nib)) & 15u;
                 if (v != 0u) {
-                    uint off = ((base_nib + nib) * 16u + v) * 10u;
-                    [[unroll]] for (uint q = 0u; q < 10u; ++q) {
+                    uint off = ((base_nib + nib) * 16u + v) * BX_U32;
+                    [[unroll]] for (uint q = 0u; q < BX_U32; ++q) {
                         acc[q] ^= aux[off + q];
                     }
                 }
@@ -63,15 +65,15 @@ void apply_phi_nibble(uint val_lo[5], uint val_hi[5], out uint res_lo[5], out ui
             [[unroll]] for (uint nib = 0u; nib < 8u; ++nib) {
                 uint v = (w1 >> (4u * nib)) & 15u;
                 if (v != 0u) {
-                    uint off = ((base_nib + nib) * 16u + v) * 10u;
-                    [[unroll]] for (uint q = 0u; q < 10u; ++q) {
+                    uint off = ((base_nib + nib) * 16u + v) * BX_U32;
+                    [[unroll]] for (uint q = 0u; q < BX_U32; ++q) {
                         acc[q] ^= aux[off + q];
                     }
                 }
             }
         }
     }
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         res_lo[c] = acc[2u * c];
         res_hi[c] = acc[2u * c + 1u];
     }
@@ -101,10 +103,10 @@ void main() {
         uint n_blocks = pc.p1;
         uint lo_len = pc.p2;
         for (uint blk = gl_WorkGroupID.x; blk < n_blocks; blk += gl_NumWorkGroups.x) {
-            uint sc_lo[5], sc_hi[5];
+            uint sc_lo[BX_L], sc_hi[BX_L];
             uint sc_any = 0u;
-            uint sc_base = blk * 10u;
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            uint sc_base = blk * BX_U32;
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 sc_lo[c] = block_scales[sc_base + 2u * c];
                 sc_hi[c] = block_scales[sc_base + 2u * c + 1u];
                 sc_any |= sc_lo[c] | sc_hi[c];
@@ -112,8 +114,8 @@ void main() {
             if (sc_any == 0u) {
                 continue;
             }
-            uint acc_lo[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-            uint acc_hi[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+            uint acc_lo[BX_L] = BX_ZEROS;
+            uint acc_hi[BX_L] = BX_ZEROS;
             uint blk_word_base = blk * lo_len;
             for (uint k0 = 0u; k0 < lo_len; k0 += 64u) {
                 uint chunk = min(64u, lo_len - k0);
@@ -125,8 +127,8 @@ void main() {
                     uint64_t w = sh_w[k];
                     uint m = 0u - uint((w >> tid) & 1ul);
                     if (m != 0u) {
-                        uint eq_base = (k0 + k) * 10u;
-                        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                        uint eq_base = (k0 + k) * BX_U32;
+                        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                             acc_lo[c] ^= eq_lo[eq_base + 2u * c];
                             acc_hi[c] ^= eq_lo[eq_base + 2u * c + 1u];
                         }
@@ -135,11 +137,11 @@ void main() {
                 barrier();
             }
             bs_transpose_binext(acc_lo, acc_hi);
-            uint pr_lo[5], pr_hi[5];
+            uint pr_lo[BX_L], pr_hi[BX_L];
             bs_binext_mul_scalar(acc_lo, acc_hi, sc_lo, sc_hi, pr_lo, pr_hi);
             bs_transpose_binext(pr_lo, pr_hi);
-            uint out_base = tid * 10u;
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            uint out_base = tid * BX_U32;
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 if (pr_lo[c] != 0u) atomicXor(out_buf[out_base + 2u * c], pr_lo[c]);
                 if (pr_hi[c] != 0u) atomicXor(out_buf[out_base + 2u * c + 1u], pr_hi[c]);
             }
@@ -158,29 +160,29 @@ void main() {
             uint idx = (g_sg << 5u) + lid;
             bool act = (idx < n_words);
             uint eq_i = act ? (idx & lo_mask) : 0u;
-            uint el[5], eh[5];
-            uint eq_base = eq_i * 10u;
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            uint el[BX_L], eh[BX_L];
+            uint eq_base = eq_i * BX_U32;
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 el[c] = act ? eq_lo[eq_base + 2u * c] : 0u;
                 eh[c] = act ? eq_lo[eq_base + 2u * c + 1u] : 0u;
             }
             bs_transpose_binext(el, eh);
 
-            uint pr_lo[5], pr_hi[5];
+            uint pr_lo[BX_L], pr_hi[BX_L];
             if (lo_len >= 32u) {
                 uint blk = (g_sg << 5u) >> lo_vars;
-                uint sc_lo[5], sc_hi[5];
-                uint sc_base = blk * 10u;
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                uint sc_lo[BX_L], sc_hi[BX_L];
+                uint sc_base = blk * BX_U32;
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                     sc_lo[c] = block_scales[sc_base + 2u * c];
                     sc_hi[c] = block_scales[sc_base + 2u * c + 1u];
                 }
                 bs_binext_mul_scalar(el, eh, sc_lo, sc_hi, pr_lo, pr_hi);
             } else {
                 uint blk = act ? (idx >> lo_vars) : 0u;
-                uint sl[5], sh[5];
-                uint sc_base = blk * 10u;
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                uint sl[BX_L], sh[BX_L];
+                uint sc_base = blk * BX_U32;
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                     sl[c] = act ? block_scales[sc_base + 2u * c] : 0u;
                     sh[c] = act ? block_scales[sc_base + 2u * c + 1u] : 0u;
                 }
@@ -190,16 +192,16 @@ void main() {
             bs_transpose_binext(pr_lo, pr_hi);
 
             if (act) {
-                uint out_base = idx * 10u;
+                uint out_base = idx * BX_U32;
                 if (pc.mode == 1u) {
-                    uint phi_lo[5], phi_hi[5];
+                    uint phi_lo[BX_L], phi_hi[BX_L];
                     apply_phi_nibble(pr_lo, pr_hi, phi_lo, phi_hi);
-                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                         out_buf[out_base + 2u * c] = phi_lo[c];
                         out_buf[out_base + 2u * c + 1u] = phi_hi[c];
                     }
                 } else {
-                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                         out_buf[out_base + 2u * c] ^= pr_lo[c];
                         out_buf[out_base + 2u * c + 1u] ^= pr_hi[c];
                     }
@@ -213,14 +215,14 @@ void main() {
         uint n_words = pc.p1;
         uint stride = gl_NumWorkGroups.x * 64u;
         for (uint idx = gl_GlobalInvocationID.x; idx < n_words; idx += stride) {
-            uint base = idx * 10u;
-            uint vl[5], vh[5], rl[5], rh[5];
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            uint base = idx * BX_U32;
+            uint vl[BX_L], vh[BX_L], rl[BX_L], rh[BX_L];
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 vl[c] = out_buf[base + 2u * c];
                 vh[c] = out_buf[base + 2u * c + 1u];
             }
             apply_phi_nibble(vl, vh, rl, rh);
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 out_buf[base + 2u * c] = rl[c];
                 out_buf[base + 2u * c + 1u] = rh[c];
             }
@@ -235,9 +237,9 @@ void main() {
         uint stride = gl_NumWorkGroups.x * 64u;
         for (uint idx = gl_GlobalInvocationID.x; idx < wd_len; idx += stride) {
             uint dst_elem = row_off + deposit_bits(idx, mask);
-            uint dst_base = dst_elem * 10u;
-            uint src_base = idx * 10u;
-            [[unroll]] for (uint q = 0u; q < 10u; ++q) {
+            uint dst_base = dst_elem * BX_U32;
+            uint src_base = idx * BX_U32;
+            [[unroll]] for (uint q = 0u; q < BX_U32; ++q) {
                 out_buf[dst_base + q] ^= aux[src_base + q];
             }
         }

@@ -1,5 +1,6 @@
 //! GPU vs CPU differential parity tests for the addressed `BinMerkleTree` at every digest width,
-//! `GF(2^64)` Möbius + LCH Additive-RS Coset Encoder, `BinPcs`, `UniformPlan` (`J = 16` coset
+//! `GF(2^64)` Möbius + LCH Additive-RS Coset Encoder, `BinPcs` (code folds, openings and forest
+//! openings at both challenge fields, `GF(2^320)` and `GF(2^192)`), `UniformPlan` (`J = 16` coset
 //! hiding), and `PrefixBinPcs` (`L = 36`, `L = 45`, `L = 64`, transparent, hiding, and split
 //! DA/trace `TREE_SPLIT_TRACE = 0x80`) at both `Classical128` and `Qrom128`.
 //!
@@ -20,7 +21,7 @@ use dsig_binfield::pcs::{
     with_binpcs_accelerator,
 };
 use dsig_binfield::poly::{mle_eval_bits, mobius_gf64};
-use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BinExt, BinExt192, BinTranscript, ChallengeField, GF2_64};
 use dsig_field::rng::SplitMix64;
 use dsig_vulkan::Device;
 use dsig_vulkan::binpcs::GpuBinPcsAccelerator;
@@ -51,7 +52,12 @@ fn gpu(test: &str) -> Option<Rc<Device>> {
 }
 
 fn rand_ext(rng: &mut SplitMix64) -> BinExt {
-    BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+    rand_e(rng)
+}
+
+fn rand_e<E: ChallengeField>(rng: &mut SplitMix64) -> E {
+    let words: Vec<GF2_64> = (0..E::WORDS).map(|_| GF2_64(rng.next_u64())).collect();
+    E::from_words(&words)
 }
 
 /// Every digest width (32, 40, 48 bytes): roots, merged openings, canopies and paths of the GPU
@@ -154,19 +160,24 @@ fn mobius_lch_fft_and_code_fold_match_cpu_on_arbitrary_cosets() {
         }
     }
 
-    // 3. BaseFold codeword folding (`GF2_64 -> BinExt` and `BinExt -> BinExt`) across `k = 1..=6`.
+    // 3. BaseFold codeword folding (`GF2_64 -> E` and `E -> E`) across `k = 1..=6`, at both fields.
+    code_folds_match_cpu::<BinExt>(&dev, &mut rng);
+    code_folds_match_cpu::<BinExt192>(&dev, &mut rng);
+}
+
+fn code_folds_match_cpu<E: ChallengeField>(dev: &Device, rng: &mut SplitMix64) {
     let d = 14usize;
     let subs = Subspaces::coset(d, 10);
     let code0: Vec<GF2_64> = (0..1usize << d).map(|_| GF2_64(rng.next_u64())).collect();
     for k in 1..=6usize {
-        let steps: Vec<(BinExt, BinExt)> = (0..k).map(|_| (rand_ext(&mut rng), rand_ext(&mut rng))).collect();
+        let steps: Vec<(E, E)> = (0..k).map(|_| (rand_e(rng), rand_e(rng))).collect();
         let gpu_base = dev.binpcs_fold_code_base(&code0, 0, &steps, &subs).unwrap();
         let cpu_base = cpu_fold_base_reference(&code0, 0, &steps, &subs);
-        assert_eq!(gpu_base, cpu_base, "fold_code_base mismatch k={k}");
+        assert_eq!(gpu_base, cpu_base, "fold_code_base mismatch k={k} at {} bits", E::BITS);
 
         let gpu_ext = dev.binpcs_fold_code_ext(&gpu_base, k, &steps[..k.min(3)], &subs).unwrap();
         let cpu_ext = cpu_fold_ext_reference(&cpu_base, k, &steps[..k.min(3)], &subs);
-        assert_eq!(gpu_ext, cpu_ext, "fold_code_ext mismatch k={k}");
+        assert_eq!(gpu_ext, cpu_ext, "fold_code_ext mismatch k={k} at {} bits", E::BITS);
     }
 }
 
@@ -197,13 +208,8 @@ fn cpu_lch_reference(coeffs: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_6
     cur
 }
 
-fn cpu_fold_base_reference(
-    code0: &[GF2_64],
-    first: usize,
-    steps: &[(BinExt, BinExt)],
-    subs: &Subspaces,
-) -> Vec<BinExt> {
-    let mut cur: Vec<BinExt> = code0.iter().map(|&x| BinExt::from_gf64(x)).collect();
+fn cpu_fold_base_reference<E: ChallengeField>(code0: &[GF2_64], first: usize, steps: &[(E, E)], subs: &Subspaces) -> Vec<E> {
+    let mut cur: Vec<E> = code0.iter().map(|&x| E::from_gf64(x)).collect();
     for (t, &(alpha, beta)) in steps.iter().enumerate() {
         let s = first + t;
         cur = (0..cur.len() / 2)
@@ -213,12 +219,7 @@ fn cpu_fold_base_reference(
     cur
 }
 
-fn cpu_fold_ext_reference(
-    code: &[BinExt],
-    first: usize,
-    steps: &[(BinExt, BinExt)],
-    subs: &Subspaces,
-) -> Vec<BinExt> {
+fn cpu_fold_ext_reference<E: ChallengeField>(code: &[E], first: usize, steps: &[(E, E)], subs: &Subspaces) -> Vec<E> {
     let mut cur = code.to_vec();
     for (t, &(alpha, beta)) in steps.iter().enumerate() {
         let s = first + t;
@@ -235,63 +236,10 @@ fn binpcs_transparent_and_uniform_plan_bit_exact_parity() {
     let accel = Rc::new(GpuBinPcsAccelerator::new(dev.clone()).unwrap());
     let mut rng = SplitMix64::new(0xB10C_5001);
 
-    // 1. Transparent `BinPcs` (Merged + CanopyPaths, Classical128 + Qrom128, multi-claim + WordClaim + BoundStatement).
-    for (bit_vars, target, encoding, dw) in [
-        (16usize, BinTarget::Classical128, OpeningEncoding::Merged, DigestWidth::W32),
-        (18, BinTarget::Qrom128, OpeningEncoding::CanopyPaths, DigestWidth::W48),
-        (20, BinTarget::Classical128, OpeningEncoding::Merged, DigestWidth::W40),
-        (22, BinTarget::Qrom128, OpeningEncoding::Merged, DigestWidth::W32),
-        (22, BinTarget::Classical128, OpeningEncoding::CanopyPaths, DigestWidth::W32),
-        (20, BinTarget::Classical128, OpeningEncoding::CanopyPaths, DigestWidth::W48),
-    ] {
-        let params = BinPcsParams::for_target(bit_vars, target).unwrap().with_encoding(encoding).with_digest_width(dw);
-        let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
-        let z0: Vec<BinExt> = (0..bit_vars).map(|_| rand_ext(&mut rng)).collect();
-        let z1: Vec<BinExt> = (0..bit_vars).map(|_| rand_ext(&mut rng)).collect();
-        let claims = vec![
-            (z0.clone(), mle_eval_bits(&words, &z0)),
-            (z1.clone(), mle_eval_bits(&words, &z1)),
-        ];
-        let wc_terms = vec![(0usize, rand_ext(&mut rng)), (17, rand_ext(&mut rng)), ((1 << params.word_vars) - 3, rand_ext(&mut rng))];
-        let wc_val = wc_terms.iter().fold(BinExt::ZERO, |acc, &(i, w)| acc ^ w.mul_gf64(GF2_64(words[i])));
-        let wc = WordClaim { terms: wc_terms, value: wc_val };
-
-        let (cpu_com, cpu_st) = pcs::commit(&params, &words);
-        let mut t_cpu = BinTranscript::new(b"diff-binpcs");
-        let cpu_pf = pcs::open_with_words(&params, &cpu_st, &claims, &wc, &mut t_cpu).unwrap();
-
-        let before = accel.stats();
-        let (gpu_com, gpu_pf, t_gpu_state) = with_binpcs_accelerator(accel.clone(), || {
-            let (com, st) = pcs::commit(&params, &words);
-            let mut t = BinTranscript::new(b"diff-binpcs");
-            let pf = pcs::open_with_words(&params, &st, &claims, &wc, &mut t).unwrap();
-            (com, pf, *t.state())
-        });
-        let after = accel.stats();
-        assert_eq!(after.commits, before.commits + 1, "must run commit on GPU");
-        assert_eq!(after.opens, before.opens + 1, "must run open on GPU");
-
-        assert_eq!(gpu_com, cpu_com, "commitment root mismatch bv={bit_vars} {target:?} {encoding:?} {dw:?}");
-        assert_eq!(gpu_pf.to_bytes(), cpu_pf.to_bytes(), "proof bytes mismatch bv={bit_vars} {target:?} {encoding:?} {dw:?}");
-        assert_eq!(t_gpu_state, *t_cpu.state(), "transcript state mismatch");
-        pcs::verify_with_words(&params, &gpu_com, &claims, &wc, &gpu_pf, &mut BinTranscript::new(b"diff-binpcs"))
-            .expect("CPU verifier accepts GPU proof");
-
-        // Also test `BoundStatement` (`open_bound` / `verify_bound`) with single claim!
-        let mut tb_cpu = BinTranscript::new(b"diff-bound");
-        let b_cpu = BoundStatement::bind_with(&params, &cpu_com, &mut tb_cpu, b"p", b"r", |_| {}, |_| {});
-        let pfb_cpu = pcs::open_bound(&b_cpu, &cpu_st, &claims[..1], &mut tb_cpu).unwrap();
-
-        let (gpu_com2, gpu_st2) = accel.commit_binpcs(&params, &words).unwrap();
-        assert_eq!(gpu_com2, cpu_com);
-        let mut tb_gpu = BinTranscript::new(b"diff-bound");
-        let b_gpu = BoundStatement::bind_with(&params, &gpu_com2, &mut tb_gpu, b"p", b"r", |_| {}, |_| {});
-        let pfb_gpu = pcs::open_bound(&b_gpu, &gpu_st2, &claims[..1], &mut tb_gpu).unwrap();
-        assert_eq!(pfb_gpu.to_bytes(), pfb_cpu.to_bytes(), "bound proof bytes mismatch");
-        let mut tb_v = BinTranscript::new(b"diff-bound");
-        let b_v = BoundStatement::bind_with(&params, &gpu_com2, &mut tb_v, b"p", b"r", |_| {}, |_| {});
-        pcs::verify_bound(&b_v, &gpu_com2, &claims[..1], &pfb_gpu, &mut tb_v).unwrap();
-    }
+    // 1. Transparent `BinPcs` (Merged + CanopyPaths, Classical128 + Qrom128, multi-claim + WordClaim
+    //    + BoundStatement), opened at both challenge fields.
+    transparent_binpcs_matches_cpu::<BinExt>(&accel, &mut rng);
+    transparent_binpcs_matches_cpu::<BinExt192>(&accel, &mut rng);
 
     // 2. `UniformPlan` (`J = 16` coset hiding!) at BOTH `Classical128` and `Qrom128`!
     for (bit_vars, target) in [
@@ -513,9 +461,16 @@ fn prefix_binpcs_l36_l45_l64_transparent_hiding_and_split_bit_exact_parity() {
 /// (all of them, and every other one) open to the same bytes.
 #[test]
 fn forest_opening_bytes() {
-    use dsig_binfield::pcs::forest;
     let accel = gpu("forest_opening").map(|dev| Rc::new(GpuBinPcsAccelerator::new(dev).expect("sg32")));
     let mut rng = SplitMix64::new(0xF0_4E57_6D);
+    forest_opening_bytes_at::<BinExt>(accel.as_ref(), &mut rng);
+    forest_opening_bytes_at::<BinExt192>(accel.as_ref(), &mut rng);
+}
+
+/// A forest opening at the challenge field `E`, every table or every other one committed on the
+/// GPU: the CPU's bytes.
+fn forest_opening_bytes_at<E: ChallengeField>(accel: Option<&Rc<GpuBinPcsAccelerator>>, rng: &mut SplitMix64) {
+    use dsig_binfield::pcs::forest;
     for (params, counts) in [
         (BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Classical128, 0).unwrap(), vec![1usize, 2]),
         (BinPcsParams::new_with_schedule(16, 3, vec![2, 2], 6, BinTarget::Classical128, 8).unwrap(), vec![2, 1, 3, 1]),
@@ -523,20 +478,20 @@ fn forest_opening_bytes() {
     ] {
         let words: Vec<Vec<u64>> =
             counts.iter().map(|_| (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect()).collect();
-        let claims: Vec<Vec<(Vec<BinExt>, BinExt)>> = words
+        let claims: Vec<Vec<(Vec<E>, E)>> = words
             .iter()
             .zip(&counts)
             .map(|(w, &c)| {
                 (0..c)
                     .map(|_| {
-                        let z: Vec<BinExt> = (0..params.bit_vars).map(|_| rand_ext(&mut rng)).collect();
+                        let z: Vec<E> = (0..params.bit_vars).map(|_| rand_e(rng)).collect();
                         let v = mle_eval_bits(w, &z);
                         (z, v)
                     })
                     .collect()
             })
             .collect();
-        let claim_refs: Vec<&forest::Claims> = claims.iter().map(|c| &c[..]).collect();
+        let claim_refs: Vec<&forest::Claims<E>> = claims.iter().map(|c| &c[..]).collect();
         let committed: Vec<_> = words.iter().map(|w| pcs::commit(&params, w)).collect();
         let roots: Vec<_> = committed.iter().map(|(c, _)| c.clone()).collect();
         let states: Vec<_> = committed.iter().map(|(_, s)| s).collect();
@@ -545,8 +500,8 @@ fn forest_opening_bytes() {
             .expect("the receiver accepts the forest opening");
         let bytes = proof.to_bytes();
         let digest = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-        eprintln!("forest digest {} tables 2^{} bits: {} B {digest:016x}", counts.len(), params.bit_vars, bytes.len());
-        if let Some(accel) = &accel {
+        eprintln!("forest digest {} tables 2^{} bits at {} bits: {} B {digest:016x}", counts.len(), params.bit_vars, E::BITS, bytes.len());
+        if let Some(accel) = accel {
             for every in [1usize, 2] {
                 let gpu_committed: Vec<_> = words
                     .iter()
@@ -557,8 +512,67 @@ fn forest_opening_bytes() {
                 let gpu_states: Vec<_> = gpu_committed.iter().map(|(_, s)| s).collect();
                 let gpu_proof =
                     forest::open(&params, &gpu_states, &claim_refs, false, &mut BinTranscript::new(b"forest-diff")).unwrap();
-                assert_eq!(gpu_proof.to_bytes(), bytes, "forest of {} tables, every {every} on the GPU: the CPU bytes", counts.len());
+                assert_eq!(gpu_proof.to_bytes(), bytes, "forest of {} tables, every {every} on the GPU at {} bits: the CPU bytes", counts.len(), E::BITS);
             }
         }
+    }
+}
+
+fn transparent_binpcs_matches_cpu<E: ChallengeField>(accel: &Rc<GpuBinPcsAccelerator>, rng: &mut SplitMix64) {
+    for (bit_vars, target, encoding, dw) in [
+        (16usize, BinTarget::Classical128, OpeningEncoding::Merged, DigestWidth::W32),
+        (18, BinTarget::Qrom128, OpeningEncoding::CanopyPaths, DigestWidth::W48),
+        (20, BinTarget::Classical128, OpeningEncoding::Merged, DigestWidth::W40),
+        (22, BinTarget::Qrom128, OpeningEncoding::Merged, DigestWidth::W32),
+        (22, BinTarget::Classical128, OpeningEncoding::CanopyPaths, DigestWidth::W32),
+        (20, BinTarget::Classical128, OpeningEncoding::CanopyPaths, DigestWidth::W48),
+    ] {
+        let params = BinPcsParams::for_target(bit_vars, target).unwrap().with_encoding(encoding).with_digest_width(dw);
+        let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
+        let z0: Vec<E> = (0..bit_vars).map(|_| rand_e(rng)).collect();
+        let z1: Vec<E> = (0..bit_vars).map(|_| rand_e(rng)).collect();
+        let claims = vec![
+            (z0.clone(), mle_eval_bits(&words, &z0)),
+            (z1.clone(), mle_eval_bits(&words, &z1)),
+        ];
+        let wc_terms: Vec<(usize, E)> = vec![(0usize, rand_e(rng)), (17, rand_e(rng)), ((1 << params.word_vars) - 3, rand_e(rng))];
+        let wc_val = wc_terms.iter().fold(E::ZERO, |acc, &(i, w)| acc ^ w.mul_gf64(GF2_64(words[i])));
+        let wc = WordClaim { terms: wc_terms, value: wc_val };
+
+        let (cpu_com, cpu_st) = pcs::commit(&params, &words);
+        let mut t_cpu = BinTranscript::new(b"diff-binpcs");
+        let cpu_pf = pcs::open_with_words(&params, &cpu_st, &claims, &wc, &mut t_cpu).unwrap();
+
+        let before = accel.stats();
+        let (gpu_com, gpu_pf, t_gpu_state) = with_binpcs_accelerator(accel.clone(), || {
+            let (com, st) = pcs::commit(&params, &words);
+            let mut t = BinTranscript::new(b"diff-binpcs");
+            let pf = pcs::open_with_words(&params, &st, &claims, &wc, &mut t).unwrap();
+            (com, pf, *t.state())
+        });
+        let after = accel.stats();
+        assert_eq!(after.commits, before.commits + 1, "must run commit on GPU");
+        assert_eq!(after.opens, before.opens + 1, "must run open on GPU");
+
+        assert_eq!(gpu_com, cpu_com, "commitment root mismatch bv={bit_vars} {target:?} {encoding:?} {dw:?} at {} bits", E::BITS);
+        assert_eq!(gpu_pf.to_bytes(), cpu_pf.to_bytes(), "proof bytes mismatch bv={bit_vars} {target:?} {encoding:?} {dw:?} at {} bits", E::BITS);
+        assert_eq!(t_gpu_state, *t_cpu.state(), "transcript state mismatch");
+        pcs::verify_with_words(&params, &gpu_com, &claims, &wc, &gpu_pf, &mut BinTranscript::new(b"diff-binpcs"))
+            .expect("CPU verifier accepts GPU proof");
+
+        // Also test `BoundStatement` (`open_bound` / `verify_bound`) with single claim!
+        let mut tb_cpu = BinTranscript::new(b"diff-bound");
+        let b_cpu = BoundStatement::bind_with(&params, &cpu_com, &mut tb_cpu, b"p", b"r", |_| {}, |_| {});
+        let pfb_cpu = pcs::open_bound(&b_cpu, &cpu_st, &claims[..1], &mut tb_cpu).unwrap();
+
+        let (gpu_com2, gpu_st2) = accel.commit_binpcs(&params, &words).unwrap();
+        assert_eq!(gpu_com2, cpu_com);
+        let mut tb_gpu = BinTranscript::new(b"diff-bound");
+        let b_gpu = BoundStatement::bind_with(&params, &gpu_com2, &mut tb_gpu, b"p", b"r", |_| {}, |_| {});
+        let pfb_gpu = pcs::open_bound(&b_gpu, &gpu_st2, &claims[..1], &mut tb_gpu).unwrap();
+        assert_eq!(pfb_gpu.to_bytes(), pfb_cpu.to_bytes(), "bound proof bytes mismatch at {} bits", E::BITS);
+        let mut tb_v = BinTranscript::new(b"diff-bound");
+        let b_v = BoundStatement::bind_with(&params, &gpu_com2, &mut tb_v, b"p", b"r", |_| {}, |_| {});
+        pcs::verify_bound(&b_v, &gpu_com2, &claims[..1], &pfb_gpu, &mut tb_v).unwrap();
     }
 }

@@ -1636,6 +1636,10 @@ impl ChallengeField for BinExt192 {
         count_products((dst.len() << plan.k) - dst.len(), 0);
         dispatch192!(fold_fibers(plan, first, code, dst))
     }
+
+    fn accelerated(state: &dyn crate::pcs::AcceleratedBinProverState) -> &dyn crate::pcs::AcceleratedOpening<Self> {
+        state
+    }
 }
 
 #[cfg(test)]

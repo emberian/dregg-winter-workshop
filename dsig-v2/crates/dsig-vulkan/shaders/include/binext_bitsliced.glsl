@@ -1,16 +1,19 @@
-// 32-invocation subgroup-bitsliced GF(2^64) = GF(2)[X]/(X^64 + X^4 + X^3 + X + 1) and
-// BinExt = GF(2^64)[Y]/(Y^5 + Y^2 + 1), bit-identical to dsig_binfield::{gf64, ext}.
-// 183 VALU + 10 ds_bpermute a rotation step, 32 steps a product (0.85-0.93 G GF(2^320) products/s
-// on the RX 6750 XT); one element an invocation with LDS window tables (include/binext_tab.glsl,
-// include/binext_ctab.glsl) runs 1.6 and 2.4 G/s and needs no transposes.
+// 32-invocation subgroup-bitsliced GF(2^64) = GF(2)[X]/(X^64 + X^4 + X^3 + X + 1) and the challenge
+// field E of include/bx_width.glsl (GF(2^320), Y^5 = Y^2 + 1, or GF(2^192), Z^3 = Z + 1),
+// bit-identical to dsig_binfield::{gf64, ext, ext192}.
+// At GF(2^320): 183 VALU + 10 ds_bpermute a rotation step, 32 steps a product (0.85-0.93 G
+// products/s on the RX 6750 XT); one element an invocation with LDS window tables
+// (include/binext_tab.glsl, include/binext_ctab.glsl) runs 1.6 and 2.4 G/s and needs no transposes.
 //
 // Requires gl_SubgroupSize == 32 (enforced by VK_EXT_subgroup_size_control).
 //
 // Representation across a 32-invocation subgroup (lid = gl_SubgroupInvocationID in 0..31):
-//   * Natural element layout: invocation `e` holds 32-bit half-limbs `(lo[0..4], hi[0..4])`
+//   * Natural element layout: invocation `e` holds 32-bit half-limbs `(lo[c], hi[c])`, c < BX_L,
 //     of element `e` (bit `b` of `lo[c]` is coeff of X^b, bit `b` of `hi[c]` is coeff of X^(32+b)).
-//   * Bitsliced layout (after bs_transpose32 on all 10 words, 0 B LDS):
+//   * Bitsliced layout (after bs_transpose32 on all 2 BX_L words, 0 B LDS):
 //     invocation `t` holds `lo[c]` = [bit t of elem 0..31] and `hi[c]` = [bit (32+t) of elem 0..31].
+
+#include "bx_width.glsl"
 
 // 5-step in-register 32x32 bit-matrix transpose across 32 subgroup invocations (0 B LDS).
 // Involution: bs_transpose32(bs_transpose32(x)) == x.
@@ -30,16 +33,17 @@ uint bs_transpose32(uint x) {
     return x;
 }
 
-void bs_transpose_binext(inout uint lo[5], inout uint hi[5]) {
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+void bs_transpose_binext(inout uint lo[BX_L], inout uint hi[BX_L]) {
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         lo[c] = bs_transpose32(lo[c]);
         hi[c] = bs_transpose32(hi[c]);
     }
 }
 
+#if BX_LIMBS == 5
 // 15-AND Karatsuba over GF(2)[Y]/(Y^5 + Y^2 + 1) on one bit-slice plane, with diagonal
 // cancellations folded into 5 limbs directly.
-void bs_ext5_step(uint a[5], uint b[5], out uint o[5]) {
+void bs_ext5_step(uint a[BX_L], uint b[BX_L], out uint o[BX_L]) {
     uint d0 = a[0] & b[0];
     uint d1 = a[1] & b[1];
     uint d2 = a[2] & b[2];
@@ -67,20 +71,41 @@ void bs_ext5_step(uint a[5], uint b[5], out uint o[5]) {
     o[3] = p03 ^ p12 ^ p24 ^ d01;
     o[4] = p04 ^ p13 ^ p34 ^ d012;
 }
+#else
+// 6-AND Karatsuba over GF(2)[Z]/(Z^3 + Z + 1) on one bit-slice plane (dsig_binfield::ext192's
+// combine3: a_i b_i and (a_i + a_j)(b_i + b_j), Z^3 = Z + 1 and Z^4 = Z^2 + Z folded).
+void bs_ext3_step(uint a[3], uint b[3], out uint o[3]) {
+    uint p0 = a[0] & b[0];
+    uint p1 = a[1] & b[1];
+    uint p2 = a[2] & b[2];
+    uint m01 = (a[0] ^ a[1]) & (b[0] ^ b[1]);
+    uint m02 = (a[0] ^ a[2]) & (b[0] ^ b[2]);
+    uint m12 = (a[1] ^ a[2]) & (b[1] ^ b[2]);
+    o[0] = p0 ^ p1 ^ p2 ^ m12;
+    o[1] = p0 ^ m01 ^ m12;
+    o[2] = p0 ^ p1 ^ m02;
+}
+#endif
 
 void bs_accum_step(
-    uint al[5], uint ah[5], uint bl[5], uint bh[5], uint lo_mask,
-    inout uint acc0[5], inout uint acc1[5], inout uint acc2[5], inout uint acc3[5]
+    uint al[BX_L], uint ah[BX_L], uint bl[BX_L], uint bh[BX_L], uint lo_mask,
+    inout uint acc0[BX_L], inout uint acc1[BX_L], inout uint acc2[BX_L], inout uint acc3[BX_L]
 ) {
-    uint am[5], bm[5], tl[5], th[5], tm[5];
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+    uint am[BX_L], bm[BX_L], tl[BX_L], th[BX_L], tm[BX_L];
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         am[c] = al[c] ^ ah[c];
         bm[c] = bl[c] ^ bh[c];
     }
+#if BX_LIMBS == 5
     bs_ext5_step(al, bl, tl);
     bs_ext5_step(ah, bh, th);
     bs_ext5_step(am, bm, tm);
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+#else
+    bs_ext3_step(al, bl, tl);
+    bs_ext3_step(ah, bh, th);
+    bs_ext3_step(am, bm, tm);
+#endif
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         uint mid = tm[c] ^ tl[c] ^ th[c];
         uint lo_l = tl[c] & lo_mask;
         uint md_l = mid & lo_mask;
@@ -94,16 +119,16 @@ void bs_accum_step(
 
 // Accumulate unreduced 128-bit product of bitsliced BinExt `a * b` into `(acc0..acc3)[0..4]`.
 void bs_binext_mul_accum(
-    uint a_lo[5], uint a_hi[5],
-    uint b_lo[5], uint b_hi[5],
-    inout uint acc0[5], inout uint acc1[5], inout uint acc2[5], inout uint acc3[5]
+    uint a_lo[BX_L], uint a_hi[BX_L],
+    uint b_lo[BX_L], uint b_hi[BX_L],
+    inout uint acc0[BX_L], inout uint acc1[BX_L], inout uint acc2[BX_L], inout uint acc3[BX_L]
 ) {
     uint lid = gl_SubgroupInvocationID;
     [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
         uint src = (lid - j) & 31u;
         uint lo_mask = ~uint(int(lid - j) >> 31);
-        uint al[5], ah[5], bl[5], bh[5];
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        uint al[BX_L], ah[BX_L], bl[BX_L], bh[BX_L];
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             al[c] = subgroupShuffle(a_lo[c], src);
             ah[c] = subgroupShuffle(a_hi[c], src);
             bl[c] = subgroupShuffle(b_lo[c], j);
@@ -113,18 +138,18 @@ void bs_binext_mul_accum(
     }
 }
 
-// Accumulate unreduced 128-bit product of bitsliced `a` by uniform scalar `r = (r_lo[5], r_hi[5])`.
+// Accumulate unreduced 128-bit product of bitsliced `a` by uniform scalar `r = (r_lo[BX_L], r_hi[BX_L])`.
 void bs_binext_mul_scalar_accum(
-    uint a_lo[5], uint a_hi[5],
-    uint r_lo[5], uint r_hi[5],
-    inout uint acc0[5], inout uint acc1[5], inout uint acc2[5], inout uint acc3[5]
+    uint a_lo[BX_L], uint a_hi[BX_L],
+    uint r_lo[BX_L], uint r_hi[BX_L],
+    inout uint acc0[BX_L], inout uint acc1[BX_L], inout uint acc2[BX_L], inout uint acc3[BX_L]
 ) {
     uint lid = gl_SubgroupInvocationID;
     [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
         uint src = (lid - j) & 31u;
         uint lo_mask = ~uint(int(lid - j) >> 31);
-        uint al[5], ah[5], bl[5], bh[5];
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        uint al[BX_L], ah[BX_L], bl[BX_L], bh[BX_L];
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             al[c] = subgroupShuffle(a_lo[c], src);
             ah[c] = subgroupShuffle(a_hi[c], src);
             bl[c] = 0u - ((r_lo[c] >> j) & 1u);
@@ -139,29 +164,29 @@ void bs_binext_mul_scalar_accum(
 // Shares rotations of w0 and w1 across all three products (saving 1/3 of shuffles) while
 // keeping live temporaries minimal so the register allocator stays well under spill limits.
 void bs_binext_pair_products_accum(
-    uint w0_lo[5], uint w0_hi[5],
-    uint w1_lo[5], uint w1_hi[5],
-    uint m0_lo[5], uint m0_hi[5],
-    uint m1_lo[5], uint m1_hi[5],
-    inout uint c0_0[5], inout uint c0_1[5], inout uint c0_2[5], inout uint c0_3[5],
-    inout uint c1_0[5], inout uint c1_1[5], inout uint c1_2[5], inout uint c1_3[5],
-    inout uint c2_0[5], inout uint c2_1[5], inout uint c2_2[5], inout uint c2_3[5]
+    uint w0_lo[BX_L], uint w0_hi[BX_L],
+    uint w1_lo[BX_L], uint w1_hi[BX_L],
+    uint m0_lo[BX_L], uint m0_hi[BX_L],
+    uint m1_lo[BX_L], uint m1_hi[BX_L],
+    inout uint c0_0[BX_L], inout uint c0_1[BX_L], inout uint c0_2[BX_L], inout uint c0_3[BX_L],
+    inout uint c1_0[BX_L], inout uint c1_1[BX_L], inout uint c1_2[BX_L], inout uint c1_3[BX_L],
+    inout uint c2_0[BX_L], inout uint c2_1[BX_L], inout uint c2_2[BX_L], inout uint c2_3[BX_L]
 ) {
     uint lid = gl_SubgroupInvocationID;
     [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
         uint src = (lid - j) & 31u;
         uint lo_mask = ~uint(int(lid - j) >> 31);
 
-        uint a0l[5], a0h[5], a1l[5], a1h[5];
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        uint a0l[BX_L], a0h[BX_L], a1l[BX_L], a1h[BX_L];
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             a0l[c] = subgroupShuffle(w0_lo[c], src);
             a0h[c] = subgroupShuffle(w0_hi[c], src);
             a1l[c] = subgroupShuffle(w1_lo[c], src);
             a1h[c] = subgroupShuffle(w1_hi[c], src);
         }
 
-        uint b0l[5], b0h[5], b1l[5], b1h[5];
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        uint b0l[BX_L], b0h[BX_L], b1l[BX_L], b1h[BX_L];
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             b0l[c] = subgroupShuffle(m0_lo[c], j);
             b0h[c] = subgroupShuffle(m0_hi[c], j);
             b1l[c] = subgroupShuffle(m1_lo[c], j);
@@ -171,7 +196,7 @@ void bs_binext_pair_products_accum(
         bs_accum_step(a0l, a0h, b0l, b0h, lo_mask, c0_0, c0_1, c0_2, c0_3);
         bs_accum_step(a1l, a1h, b1l, b1h, lo_mask, c1_0, c1_1, c1_2, c1_3);
 
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             a0l[c] ^= a1l[c];
             a0h[c] ^= a1h[c];
             b0l[c] ^= b1l[c];
@@ -218,10 +243,10 @@ void bs_gf64_reduce(inout uint a0, inout uint a1, uint a2, uint a3) {
 }
 
 void bs_binext_reduce(
-    uint acc0[5], uint acc1[5], uint acc2[5], uint acc3[5],
-    out uint o_lo[5], out uint o_hi[5]
+    uint acc0[BX_L], uint acc1[BX_L], uint acc2[BX_L], uint acc3[BX_L],
+    out uint o_lo[BX_L], out uint o_hi[BX_L]
 ) {
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         uint a0 = acc0[c];
         uint a1 = acc1[c];
         bs_gf64_reduce(a0, a1, acc2[c], acc3[c]);
@@ -231,34 +256,34 @@ void bs_binext_reduce(
 }
 
 void bs_binext_mul(
-    uint a_lo[5], uint a_hi[5],
-    uint b_lo[5], uint b_hi[5],
-    out uint o_lo[5], out uint o_hi[5]
+    uint a_lo[BX_L], uint a_hi[BX_L],
+    uint b_lo[BX_L], uint b_hi[BX_L],
+    out uint o_lo[BX_L], out uint o_hi[BX_L]
 ) {
-    uint acc0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-    uint acc1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-    uint acc2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-    uint acc3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint acc0[BX_L] = BX_ZEROS;
+    uint acc1[BX_L] = BX_ZEROS;
+    uint acc2[BX_L] = BX_ZEROS;
+    uint acc3[BX_L] = BX_ZEROS;
     bs_binext_mul_accum(a_lo, a_hi, b_lo, b_hi, acc0, acc1, acc2, acc3);
     bs_binext_reduce(acc0, acc1, acc2, acc3, o_lo, o_hi);
 }
 
 void bs_binext_mul_scalar(
-    uint a_lo[5], uint a_hi[5],
-    uint r_lo[5], uint r_hi[5],
-    out uint o_lo[5], out uint o_hi[5]
+    uint a_lo[BX_L], uint a_hi[BX_L],
+    uint r_lo[BX_L], uint r_hi[BX_L],
+    out uint o_lo[BX_L], out uint o_hi[BX_L]
 ) {
-    uint acc0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-    uint acc1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-    uint acc2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-    uint acc3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint acc0[BX_L] = BX_ZEROS;
+    uint acc1[BX_L] = BX_ZEROS;
+    uint acc2[BX_L] = BX_ZEROS;
+    uint acc3[BX_L] = BX_ZEROS;
     bs_binext_mul_scalar_accum(a_lo, a_hi, r_lo, r_hi, acc0, acc1, acc2, acc3);
     bs_binext_reduce(acc0, acc1, acc2, acc3, o_lo, o_hi);
 }
 
 // XOR-sum all 32 elements of a bitsliced BinExt without an output transpose.
-void bs_subgroup_xor_sum(uint lo[5], uint hi[5], out uint sum_lo[5], out uint sum_hi[5]) {
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+void bs_subgroup_xor_sum(uint lo[BX_L], uint hi[BX_L], out uint sum_lo[BX_L], out uint sum_hi[BX_L]) {
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         sum_lo[c] = subgroupBallot((bitCount(lo[c]) & 1) != 0).x;
         sum_hi[c] = subgroupBallot((bitCount(hi[c]) & 1) != 0).x;
     }
@@ -293,9 +318,9 @@ void bs_gf64_mul(uint a_lo, uint a_hi, uint b_lo, uint b_hi, out uint o_lo, out 
 
 // Accumulate unreduced 128-bit product of bitsliced BinExt `a` by bitsliced GF(2^64) `b`.
 void bs_binext_mul_gf64_accum(
-    uint a_lo[5], uint a_hi[5],
+    uint a_lo[BX_L], uint a_hi[BX_L],
     uint b_lo, uint b_hi,
-    inout uint acc0[5], inout uint acc1[5], inout uint acc2[5], inout uint acc3[5]
+    inout uint acc0[BX_L], inout uint acc1[BX_L], inout uint acc2[BX_L], inout uint acc3[BX_L]
 ) {
     uint lid = gl_SubgroupInvocationID;
     [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
@@ -304,7 +329,7 @@ void bs_binext_mul_gf64_accum(
         uint bl = subgroupShuffle(b_lo, j);
         uint bh = subgroupShuffle(b_hi, j);
         uint bm = bl ^ bh;
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             uint al = subgroupShuffle(a_lo[c], src);
             uint ah = subgroupShuffle(a_hi[c], src);
             uint tl = al & bl;
@@ -322,36 +347,36 @@ void bs_binext_mul_gf64_accum(
 }
 
 void bs_binext_mul_gf64(
-    uint a_lo[5], uint a_hi[5],
+    uint a_lo[BX_L], uint a_hi[BX_L],
     uint b_lo, uint b_hi,
-    out uint o_lo[5], out uint o_hi[5]
+    out uint o_lo[BX_L], out uint o_hi[BX_L]
 ) {
-    uint acc0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-    uint acc1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-    uint acc2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-    uint acc3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint acc0[BX_L] = BX_ZEROS;
+    uint acc1[BX_L] = BX_ZEROS;
+    uint acc2[BX_L] = BX_ZEROS;
+    uint acc3[BX_L] = BX_ZEROS;
     bs_binext_mul_gf64_accum(a_lo, a_hi, b_lo, b_hi, acc0, acc1, acc2, acc3);
     bs_binext_reduce(acc0, acc1, acc2, acc3, o_lo, o_hi);
 }
 
 // Multiply uniform natural-layout BinExt scalar `s` by 32 varying bitsliced GF(2^64) values `b`.
 void bs_binext_scalar_mul_gf64(
-    uint s_lo[5], uint s_hi[5],
+    uint s_lo[BX_L], uint s_hi[BX_L],
     uint b_lo, uint b_hi,
-    out uint o_lo[5], out uint o_hi[5]
+    out uint o_lo[BX_L], out uint o_hi[BX_L]
 ) {
     uint lid = gl_SubgroupInvocationID;
-    uint acc0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-    uint acc1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-    uint acc2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-    uint acc3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint acc0[BX_L] = BX_ZEROS;
+    uint acc1[BX_L] = BX_ZEROS;
+    uint acc2[BX_L] = BX_ZEROS;
+    uint acc3[BX_L] = BX_ZEROS;
     [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
         uint src = (lid - j) & 31u;
         uint lo_mask = ~uint(int(lid - j) >> 31);
         uint bl = subgroupShuffle(b_lo, src);
         uint bh = subgroupShuffle(b_hi, src);
         uint bm = bl ^ bh;
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             uint sl = 0u - ((s_lo[c] >> j) & 1u);
             uint sh = 0u - ((s_hi[c] >> j) & 1u);
             uint tl = bl & sl;

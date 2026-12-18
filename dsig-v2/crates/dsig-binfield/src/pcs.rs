@@ -40,7 +40,7 @@ use dsig_field::{par, tile};
 
 use crate::accounting;
 use crate::ext::{
-    BIN_EXT_BYTES, BinExt, ChallengeField, FiberFold, dot, dot2_shared_lhs, dot_gf64, fold_fibers, mul_add_slice,
+    BIN_EXT_BYTES, BinExt, BinExt192, ChallengeField, FiberFold, dot, dot2_shared_lhs, dot_gf64, fold_fibers, mul_add_slice,
     mul_gf64_add_slice, scale_slice,
 };
 use crate::gf64::GF2_64;
@@ -1233,29 +1233,34 @@ pub struct BinCommitment {
     pub root: BinDigest,
 }
 
+/// An accelerator's committed table opened at the challenge field `E`: its
+/// [`first_stage::StageCoeffs`] are the passes over its committed words that an opening of several
+/// tables ([`forest`]) reads, and [`Self::open_after_bind`] the whole opening.
+pub trait AcceleratedOpening<E: ChallengeField>: first_stage::StageCoeffs<E> {
+    /// Complete the opening after statement binding has already been absorbed into `t`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn open_after_bind(
+        &self,
+        params: &BinPcsParams,
+        claims: &[(Vec<E>, E)],
+        words: Option<&WordClaim<E>>,
+        canopy_depth: Option<usize>,
+        t: &mut BinTranscript,
+        apply_pow: &mut dyn FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
+    ) -> Result<(BinPcsProof<E>, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins<E>), BinPcsError>;
+}
+
 /// Device-resident prover state created by a [`BinPcsAccelerator`], kept opaque to `dsig-binfield`
-/// so VRAM buffers and Merkle heaps never bounce over PCIe between `commit` and `open`. Its
-/// [`first_stage::StageCoeffs`] are the passes over its committed words that an opening of
-/// several tables ([`forest`]) reads.
-pub trait AcceleratedBinProverState: first_stage::StageCoeffs {
+/// so VRAM buffers and Merkle heaps never bounce over PCIe between `commit` and `open`. The
+/// commitment is over `GF(2^64)` and opens at either challenge field
+/// ([`ChallengeField::accelerated`] picks the one an opening runs at).
+pub trait AcceleratedBinProverState: AcceleratedOpening<BinExt> + AcceleratedOpening<BinExt192> {
     /// The `2^min(depth, height_0)` depth-`depth` Merkle canopy nodes for stage 0.
     fn stage0_canopy(&self, depth: usize) -> Vec<BinDigest>;
 
     /// Stage 0's opening at the fiber indices `queries` (sorted, distinct): their `GF2_64` fibers
     /// and the tree's siblings.
     fn open_stage0(&self, queries: &[usize]) -> TreeOpening;
-
-    /// Complete the opening after statement binding has already been absorbed into `t`.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn open_after_bind(
-        &self,
-        params: &BinPcsParams,
-        claims: &[(Vec<BinExt>, BinExt)],
-        words: Option<&WordClaim>,
-        canopy_depth: Option<usize>,
-        t: &mut BinTranscript,
-        apply_pow: &mut dyn FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
-    ) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins), BinPcsError>;
 }
 
 /// Explicit hardware accelerator for [`commit`] and [`open`] (no silent CPU fallback when active).
@@ -1432,40 +1437,6 @@ impl BinProverState {
     }
 }
 
-/// An accelerator's prover state ([`AcceleratedBinProverState`]) runs [`BinExt`]'s kernels: it
-/// opens at `GF(2^320)` only, and an opening of an accelerated commitment at another field stops
-/// here. At `E = BinExt` the casts below are the identity.
-fn accel_at_320<E: ChallengeField>() {
-    assert!(
-        core::any::TypeId::of::<E>() == core::any::TypeId::of::<BinExt>(),
-        "an accelerated BinPcs commitment opens at GF(2^320) only"
-    );
-}
-
-/// `x` (a type built from `E`) as the same type built from [`BinExt`]; `E` is `BinExt`.
-fn to_320<E: ChallengeField, A, B>(x: &A) -> &B {
-    accel_at_320::<E>();
-    assert_eq!(core::mem::size_of::<A>(), core::mem::size_of::<B>());
-    // SAFETY: `E` is `BinExt`, so `A` and `B` are one type.
-    unsafe { &*(x as *const A).cast::<B>() }
-}
-
-/// [`to_320`] of a slice.
-fn to_320_slice<E: ChallengeField, A, B>(x: &[A]) -> &[B] {
-    accel_at_320::<E>();
-    assert_eq!(core::mem::size_of::<A>(), core::mem::size_of::<B>());
-    // SAFETY: `E` is `BinExt`, so `A` and `B` are one type.
-    unsafe { core::slice::from_raw_parts(x.as_ptr().cast::<B>(), x.len()) }
-}
-
-/// A value built from [`BinExt`] as the same type built from `E`; `E` is `BinExt`.
-fn from_320<E: ChallengeField, A, B>(x: A) -> B {
-    accel_at_320::<E>();
-    assert_eq!(core::mem::size_of::<A>(), core::mem::size_of::<B>());
-    // SAFETY: `E` is `BinExt`, so `A` and `B` are one type; `x` is moved, not dropped.
-    unsafe { core::mem::transmute_copy(&core::mem::ManuallyDrop::new(x)) }
-}
-
 /// A committed table's words where its state keeps them: the slice, or the accelerator's device.
 impl<E: ChallengeField> first_stage::StageCoeffs<E> for BinProverState {
     fn words(&self) -> usize {
@@ -1474,31 +1445,28 @@ impl<E: ChallengeField> first_stage::StageCoeffs<E> for BinProverState {
 
     fn banks(&self, hi: &StreamingEq<E>, k: usize) -> Vec<[E; 64]> {
         match &self.accel {
-            Some(accel) => from_320::<E, Vec<[BinExt; 64]>, _>(accel.with(|a| a.banks(to_320::<E, _, StreamingEq>(hi), k))),
+            Some(accel) => accel.with(|a| E::accelerated(a).banks(hi, k)),
             None => self.coeffs[..].banks(hi, k),
         }
     }
 
     fn banks_many(&self, his: &[&StreamingEq<E>], k: usize) -> Vec<Vec<[E; 64]>> {
         match &self.accel {
-            Some(accel) => {
-                let his: &[&StreamingEq] = to_320_slice::<E, _, _>(his);
-                from_320::<E, Vec<Vec<[BinExt; 64]>>, _>(accel.with(|a| his.iter().map(|hi| a.banks(hi, k)).collect()))
-            }
+            Some(accel) => accel.with(|a| E::accelerated(a).banks_many(his, k)),
             None => self.coeffs[..].banks_many(his, k),
         }
     }
 
     fn block_dots(&self, row: &[E], from: usize, k: usize) -> Vec<E> {
         match &self.accel {
-            Some(accel) => from_320::<E, Vec<BinExt>, _>(accel.with(|a| a.block_dots(to_320_slice::<E, _, BinExt>(row), from, k))),
+            Some(accel) => accel.with(|a| E::accelerated(a).block_dots(row, from, k)),
             None => self.coeffs[..].block_dots(row, from, k),
         }
     }
 
     fn gather_blocks(&self, mask_hi: usize, k: usize) -> Vec<GF2_64> {
         match &self.accel {
-            Some(accel) => accel.with(|a| a.gather_blocks(mask_hi, k)),
+            Some(accel) => accel.with(|a| E::accelerated(a).gather_blocks(mask_hi, k)),
             None => <[GF2_64] as first_stage::StageCoeffs<E>>::gather_blocks(&self.coeffs[..], mask_hi, k),
         }
     }
@@ -3099,10 +3067,7 @@ fn open_pre_and_post<E: ChallengeField>(
     let mut trace = PhaseTrace::start();
     bind_statement(binding, params, &state.commitment, claims, words, t)?;
     if let Some(accel) = &state.accel {
-        let (claims, words) = (to_320_slice::<E, _, (Vec<BinExt>, BinExt)>(claims), words.map(|w| to_320::<E, _, WordClaim>(w)));
-        return from_320::<E, Result<(BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins), BinPcsError>, _>(
-            accel.with(|a| a.open_after_bind(params, claims, words, canopy_depth, t, &mut apply_pow)),
-        );
+        return accel.with(|a| E::accelerated(a).open_after_bind(params, claims, words, canopy_depth, t, &mut apply_pow));
     }
 
     // 1. Compute `s^(i)_u = m~(u, z^(i)_hi) = sum_c z^(i)_hi^c coeff_u(c)` for each claim `i`, from

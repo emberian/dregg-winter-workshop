@@ -2,14 +2,15 @@
 //! timestamps (`Device::last_kernel_ms`, least of `--reps` runs, default 5), at the shapes of a
 //! `2^bits`-bit Classical128 commitment (`--bits 27,30`). One line per kernel: milliseconds,
 //! bytes read and written, GB/s against the RX 6750 XT's 432 GB/s, and where products dominate,
-//! GF(2^64) products per second (a BinExt product counted as 15 GF(2^64) products, Karatsuba
-//! over its five limbs). Then the whole opening, phase by phase (`DSIG_PCS_TRACE` lines).
+//! GF(2^64) products per second (a product in the challenge field counted as its Karatsuba's
+//! GF(2^64) products: 15 over the five limbs of GF(2^320), 6 over the three of GF(2^192)). The
+//! code fold and the whole opening (phase by phase under `DSIG_PCS_TRACE`) run at both fields.
 
 use std::rc::Rc;
 
 use dsig_binfield::pcs::{self, BinPcsParams, BinTarget};
 use dsig_binfield::poly::mle_eval_bits;
-use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BinExt, BinExt192, BinTranscript, ChallengeField, GF2_64};
 use dsig_field::rng::SplitMix64;
 use dsig_vulkan::Device;
 use dsig_vulkan::binpcs::GpuBinPcsAccelerator;
@@ -66,28 +67,43 @@ fn main() {
         line("commit: stage-0 tree (TurboSHAKE256)", ms, 8.0 * n_code as f64 + 2.0 * 48.0 * leaves as f64, 0.0);
         let perms = leaves as f64 * ((8.0 * (1u64 << k0) as f64 + 9.0) / 136.0).ceil() + leaves as f64;
         println!("roofline  {:<44} {:>9.2} G Keccak-p[1600,12]/s", "commit: stage-0 tree", perms / ms / 1e6);
-        // The old stage-0 code fold (before 31e0c7c0d): 2^(d0-1) + .. products of BinExt by GF(2^64)
-        // and BinExt by BinExt.
-        let steps: Vec<(BinExt, BinExt)> =
-            (0..k0).map(|_| (BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))), BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))))).collect();
-        let ms = least(&dev, reps, || drop(dev.binpcs_fold_code_base(&code, 0, &steps, &subs).unwrap()));
-        let prods = 2.0 * 5.0 * (n_code / 2) as f64 + 2.0 * 15.0 * (n_code / 2) as f64;
-        line("open (before): stage-0 code fold", ms, 8.0 * n_code as f64 + 40.0 * (n_code >> k0) as f64, prods);
+        at_field::<BinExt>(&dev, &params, &words, &code, reps, &mut rng);
+        at_field::<BinExt192>(&dev, &params, &words, &code, reps, &mut rng);
+    }
+}
 
-        // The opening on a GPU state, phase by phase.
-        let accel = Rc::new(GpuBinPcsAccelerator::new(dev.clone()).unwrap());
-        let (_, st) = accel.commit_binpcs(&params, &words).unwrap();
-        let z: Vec<BinExt> = (0..bv).map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
-        let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
-        for _ in 0..2 {
-            let t0 = std::time::Instant::now();
-            let k_before = accel.stats().gpu_kernel_ms;
-            let _ = pcs::open(&params, &st, &claims, &mut BinTranscript::new(b"roofline")).unwrap();
-            println!(
-                "opening wall {:.2} ms, GPU kernels {:.2} ms",
-                t0.elapsed().as_secs_f64() * 1e3,
-                accel.stats().gpu_kernel_ms - k_before
-            );
-        }
+fn rand_e<E: ChallengeField>(rng: &mut SplitMix64) -> E {
+    let words: Vec<GF2_64> = (0..E::WORDS).map(|_| GF2_64(rng.next_u64())).collect();
+    E::from_words(&words)
+}
+
+/// The stage-0 code fold and the whole opening of a GPU commitment, at the challenge field `E`.
+fn at_field<E: ChallengeField>(dev: &Rc<Device>, params: &BinPcsParams, words: &[u64], code: &[GF2_64], reps: usize, rng: &mut SplitMix64) {
+    let (bv, k0, n_code) = (params.bit_vars, params.fold_schedule[0], code.len());
+    let subs = params.subspaces(params.word_vars + 1);
+    let karatsuba = (E::WORDS * (E::WORDS + 1) / 2) as f64;
+    println!("-- at GF(2^{})", E::BITS);
+    // The old stage-0 code fold (before 31e0c7c0d): 2^(d0-1) + .. products of E by GF(2^64) and
+    // E by E.
+    let steps: Vec<(E, E)> = (0..k0).map(|_| (rand_e(rng), rand_e(rng))).collect();
+    let ms = least(dev, reps, || drop(dev.binpcs_fold_code_base(code, 0, &steps, &subs).unwrap()));
+    let prods = 2.0 * E::WORDS as f64 * (n_code / 2) as f64 + 2.0 * karatsuba * (n_code / 2) as f64;
+    line("open (before): stage-0 code fold", ms, 8.0 * n_code as f64 + E::BYTES as f64 * (n_code >> k0) as f64, prods);
+
+    // The opening on a GPU state, phase by phase.
+    let accel = Rc::new(GpuBinPcsAccelerator::new(dev.clone()).unwrap());
+    let (_, st) = accel.commit_binpcs(params, words).unwrap();
+    let z: Vec<E> = (0..bv).map(|_| rand_e(rng)).collect();
+    let claims = vec![(z.clone(), mle_eval_bits(words, &z))];
+    for _ in 0..2 {
+        let t0 = std::time::Instant::now();
+        let k_before = accel.stats().gpu_kernel_ms;
+        let _ = pcs::open(params, &st, &claims, &mut BinTranscript::new(b"roofline")).unwrap();
+        println!(
+            "opening at GF(2^{}) wall {:.2} ms, GPU kernels {:.2} ms",
+            E::BITS,
+            t0.elapsed().as_secs_f64() * 1e3,
+            accel.stats().gpu_kernel_ms - k_before
+        );
     }
 }

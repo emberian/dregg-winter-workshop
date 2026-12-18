@@ -55,6 +55,11 @@ for src in "$root"/shaders/*.comp; do
     case "$name" in
         merkle_leaf|merkle_node) compile "salted_$name" -DTREE_SALTED=1 ;;
     esac
+    # A kernel written for both challenge fields (it includes include/bx_width.glsl): GF(2^320)
+    # above, GF(2^192) here.
+    if grep -q '^#include "include/bx_width.glsl"' "$src"; then
+        compile "${name}_192" -DBX_LIMBS=3
+    fi
 done
 if [ "$mode" != "--check" ] && [ "$out" = "$root/shaders" ]; then
     echo "$installed" > "$root/shaders/GLSLANG_VERSION"

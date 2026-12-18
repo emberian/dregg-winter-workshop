@@ -48,12 +48,12 @@ use std::thread::JoinHandle;
 use dsig_binfield::pcs::prefix::{AcceleratedPrefixProverState, PrefixBinPcs, PrefixBinPcsAccelerator, PrefixBinPcsProof, PrefixOpeningCoins};
 use dsig_binfield::pcs::first_stage::StageCoeffs;
 use dsig_binfield::pcs::{
-    AcceleratedBinProverState, BinCommitment, BinPcsAccelerator, BinPcsError, BinPcsParams, BinPcsProof, OpeningCoins,
+    AcceleratedBinProverState, AcceleratedOpening, BinCommitment, BinPcsAccelerator, BinPcsError, BinPcsParams, BinPcsProof, OpeningCoins,
     TreeOpening, WordClaim,
 };
 use dsig_binfield::poly::StreamingEq;
 use dsig_binfield::merkle::BinDigest;
-use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BinExt, BinTranscript, ChallengeField, GF2_64};
 use dsig_field::duplex::{DuplexTap, PowGrindAccelerator, swap_duplex_tap};
 use dsig_field::keccak::State;
 use dsig_keccak_gkr::rmfe::PRODUCT_BITS;
@@ -826,7 +826,7 @@ impl Drop for ServiceBinState {
     }
 }
 
-type OpenOut = (BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins);
+type OpenOut<E> = (BinPcsProof<E>, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins<E>);
 
 /// A message from an opening on the service thread to the prover waiting on it.
 enum OpenEvent<O> {
@@ -908,25 +908,30 @@ fn pow_on_prover<O>(
     res
 }
 
-impl StageCoeffs for ServiceBinState {
+/// The state on the service thread opened at `E`.
+fn bin_at<E: ChallengeField>(s: &Server, id: u64) -> &dyn AcceleratedOpening<E> {
+    E::accelerated(&*s.bin.get(&id).expect("BinPcs state live").1)
+}
+
+impl<E: ChallengeField> StageCoeffs<E> for ServiceBinState {
     fn words(&self) -> usize {
         let id = self.id;
-        self.client.call(true, move |s| s.bin.get(&id).expect("BinPcs state live").1.words())
+        self.client.call(true, move |s| bin_at::<E>(s, id).words())
     }
 
-    fn banks(&self, hi: &StreamingEq, k: usize) -> Vec<[BinExt; 64]> {
+    fn banks(&self, hi: &StreamingEq<E>, k: usize) -> Vec<[E; 64]> {
         let (id, hi) = (self.id, hi.clone());
-        self.client.call(false, move |s| s.bin.get(&id).expect("BinPcs state live").1.banks(&hi, k))
+        self.client.call(false, move |s| bin_at::<E>(s, id).banks(&hi, k))
     }
 
-    fn block_dots(&self, row: &[BinExt], from: usize, k: usize) -> Vec<BinExt> {
+    fn block_dots(&self, row: &[E], from: usize, k: usize) -> Vec<E> {
         let (id, row) = (self.id, row.to_vec());
-        self.client.call(false, move |s| s.bin.get(&id).expect("BinPcs state live").1.block_dots(&row, from, k))
+        self.client.call(false, move |s| bin_at::<E>(s, id).block_dots(&row, from, k))
     }
 
     fn gather_blocks(&self, mask_hi: usize, k: usize) -> Vec<GF2_64> {
         let id = self.id;
-        self.client.call(true, move |s| s.bin.get(&id).expect("BinPcs state live").1.gather_blocks(mask_hi, k))
+        self.client.call(true, move |s| bin_at::<E>(s, id).gather_blocks(mask_hi, k))
     }
 }
 
@@ -940,21 +945,23 @@ impl AcceleratedBinProverState for ServiceBinState {
         let (id, queries) = (self.id, queries.to_vec());
         self.client.call(true, move |s| s.bin.get(&id).expect("BinPcs state live").1.open_stage0(&queries))
     }
+}
 
+impl<E: ChallengeField> AcceleratedOpening<E> for ServiceBinState {
     fn open_after_bind(
         &self,
         params: &BinPcsParams,
-        claims: &[(Vec<BinExt>, BinExt)],
-        words: Option<&WordClaim>,
+        claims: &[(Vec<E>, E)],
+        words: Option<&WordClaim<E>>,
         canopy_depth: Option<usize>,
         t: &mut BinTranscript,
         apply_pow: &mut dyn FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
-    ) -> Result<OpenOut, BinPcsError> {
+    ) -> Result<OpenOut<E>, BinPcsError> {
         let (id, params, claims, words) = (self.id, params.clone(), claims.to_vec(), words.cloned());
         run_opening(&self.client, t, apply_pow, move |s, t, ev| {
             let (scope, state) = s.bin.remove(&id).expect("BinPcs state live");
             let mut pow = |t: &mut BinTranscript, bits: u32| pow_on_prover(s, ev, t, bits);
-            let out = state.open_after_bind(&params, &claims, words.as_ref(), canopy_depth, t, &mut pow);
+            let out = E::accelerated(&*state).open_after_bind(&params, &claims, words.as_ref(), canopy_depth, t, &mut pow);
             s.bin.insert(id, (scope, state));
             out
         })

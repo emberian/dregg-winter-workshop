@@ -20,21 +20,21 @@ use dsig_binfield::pcs::prefix::{
 use dsig_binfield::pcs::uniform::{UniformError, UniformPlan};
 use dsig_binfield::pcs::first_stage::{self, After, ClaimBanks, Column, StageClaim, StageCoeffs, StageColumns, WordStage};
 use dsig_binfield::pcs::{
-    AcceleratedBinProverState, BinCommitment, BinPcsAccelerator, BinPcsError, BinPcsParams,
+    AcceleratedBinProverState, AcceleratedOpening, BinCommitment, BinPcsAccelerator, BinPcsError, BinPcsParams,
     BinPcsProof, BinProverState, BoundStatement, OpeningCoins, OpeningEncoding, PhiLut, Subspaces,
     TreeOpening, WordClaim, powers_alpha,
 };
 use dsig_binfield::poly::{StreamingEq, eq_table};
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, ChallengeField, GF2_64};
 
 use crate::merkle::{check_open_indices, octopus_sibling_nodes};
-use crate::{Buffer, Device, Error, Kernel, Step, copy_bytes_to_u32s, copy_bytes_to_words, to_u32, u32s_as_bytes, words_as_bytes};
+use crate::{Buffer, Device, Error, Kernel, Step, Wide, bytes_exts, copy_bytes_to_words, to_u32, u32s_as_bytes, words_as_bytes};
 
 /// Exact byte stride of a Phase-F 48-byte addressed binary Merkle digest (`6` `u64` words, zero padding).
 pub(crate) const BIN_DIGEST_STRIDE_BYTES: usize = BIN_DIGEST_BYTES;
 /// Cached upper-tree cap (`2048` nodes = `96 KiB`, top 10 levels kept in host RAM).
 const CAP_NODES: usize = 2048;
-/// Sumcheck GPU-to-CPU handoff threshold (`1024` `BinExt` elements = `40 KiB` per table).
+/// Sumcheck GPU-to-CPU handoff threshold (`1024` elements, `40 KiB` per table at `GF(2^320)`).
 const GPU_SUMCHECK_TAIL_ELEMS: usize = 1024;
 /// Maximum workgroups for atomicXor reduction kernels (balances occupancy vs atomic contention).
 const MAX_ATOMIC_GROUPS: usize = 2048;
@@ -89,46 +89,28 @@ fn unpack_bin_digests(bytes: &[u8]) -> Vec<BinDigest> {
         .collect()
 }
 
+/// `e`'s limbs as u32 pairs, low half first (the kernels' `BX_U32` words of an element).
 #[inline]
-fn encode_ext_u32(e: BinExt, dst: &mut [u32]) {
-    for c in 0..5 {
-        let v = e.0[c].0;
-        dst[2 * c] = v as u32;
-        dst[2 * c + 1] = (v >> 32) as u32;
+fn encode_ext_u32<E: ChallengeField>(e: E, dst: &mut [u32]) {
+    for (c, w) in e.words().iter().enumerate() {
+        dst[2 * c] = w.0 as u32;
+        dst[2 * c + 1] = (w.0 >> 32) as u32;
     }
 }
 
 #[inline]
-fn decode_ext_u32(words: &[u32], idx: usize) -> BinExt {
-    let base = 10 * idx;
-    BinExt(core::array::from_fn(|c| {
-        let lo = words[base + 2 * c] as u64;
-        let hi = words[base + 2 * c + 1] as u64;
-        GF2_64(lo | (hi << 32))
-    }))
-}
-
-#[inline]
-fn pack_exts_u32(xs: &[BinExt]) -> Vec<u32> {
-    let mut out = vec![0u32; xs.len() * 10];
+fn pack_exts_u32<E: ChallengeField>(xs: &[E]) -> Vec<u32> {
+    let n = 2 * E::WORDS;
+    let mut out = vec![0u32; xs.len() * n];
     for (i, &e) in xs.iter().enumerate() {
-        encode_ext_u32(e, &mut out[10 * i..10 * i + 10]);
+        encode_ext_u32(e, &mut out[n * i..n * (i + 1)]);
     }
     out
 }
 
 #[inline]
-fn unpack_exts_bytes(bytes: &[u8]) -> Vec<BinExt> {
-    assert!(bytes.len().is_multiple_of(BIN_EXT_BYTES));
-    bytes
-        .chunks_exact(BIN_EXT_BYTES)
-        .map(|chunk| {
-            BinExt(core::array::from_fn(|c| {
-                let off = 8 * c;
-                GF2_64(u64::from_le_bytes(chunk[off..off + 8].try_into().unwrap()))
-            }))
-        })
-        .collect()
+fn unpack_exts_bytes<E: ChallengeField>(bytes: &[u8]) -> Vec<E> {
+    bytes_exts(bytes)
 }
 
 #[inline]
@@ -159,23 +141,26 @@ pub(crate) fn pack_subspaces_from(subs: &Subspaces, first: usize, steps: usize) 
 }
 
 /// Where a stage's folded polynomial (its low novel-basis coefficients) lives.
-enum StagePoly<'a> {
+enum StagePoly<'a, E> {
     Device(&'a Buffer),
-    Host(&'a [BinExt]),
+    Host(&'a [E]),
 }
 
-/// Pack the 51.2 KiB (`80 x 16 x 10` `u32`) 4-bit nibble lookup table for `phi_alpha(x)`.
-fn pack_phi_nibble_lut(pows: &[BinExt; 320]) -> Vec<u32> {
-    let mut out = vec![0u32; 80 * 16 * 10];
-    for nib_g in 0..80usize {
+/// Pack the 4-bit nibble lookup table for `phi_alpha(x)`, `pows` the images of the basis:
+/// `BITS / 4 x 16` elements (51.2 KiB at `GF(2^320)`, 18 KiB at `GF(2^192)`).
+fn pack_phi_nibble_lut<E: ChallengeField>(pows: &E::Bits<E>) -> Vec<u32> {
+    let pows = pows.as_ref();
+    let (groups, n) = (E::BITS / 4, 2 * E::WORDS);
+    let mut out = vec![0u32; groups * 16 * n];
+    for nib_g in 0..groups {
         let base_bit = 4 * nib_g;
-        let mut tab = [BinExt::ZERO; 16];
+        let mut tab = [E::ZERO; 16];
         for v in 1..16usize {
             tab[v] = tab[v & (v - 1)] ^ pows[base_bit + v.trailing_zeros() as usize];
         }
         for (v, &e) in tab.iter().enumerate() {
-            let off = (nib_g * 16 + v) * 10;
-            encode_ext_u32(e, &mut out[off..off + 10]);
+            let off = (nib_g * 16 + v) * n;
+            encode_ext_u32(e, &mut out[off..off + n]);
         }
     }
     out
@@ -566,16 +551,16 @@ impl Device {
         Ok(GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap })
     }
 
-    /// Build a VRAM-resident 48-byte addressed [`GpuBinMerkleTree`] over `BinExt` fibers.
-    pub fn bin_merkle_tree_ext(
+    /// Build a VRAM-resident 48-byte addressed [`GpuBinMerkleTree`] over fibers of a challenge field.
+    pub fn bin_merkle_tree_ext<E: ChallengeField>(
         &self,
         tree_id: u64,
-        values: &[BinExt],
+        values: &[E],
         width: usize,
         digest: DigestWidth,
     ) -> Result<GpuBinMerkleTree, Error> {
         if width == 0 || !values.len().is_multiple_of(width) {
-            return Err(Error::Shape(format!("{} BinExts not divisible by width {width}", values.len())));
+            return Err(Error::Shape(format!("{} elements not divisible by width {width}", values.len())));
         }
         let leaves = values.len() / width;
         let raw = pack_exts_u32(values);
@@ -589,7 +574,7 @@ impl Device {
             Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
             Step::TimerStart,
         ];
-        append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width * 5, tree_id, 0, digest)?;
+        append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width * E::WORDS, tree_id, 0, digest)?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes, 0, cap_bytes));
         let cap = self.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
@@ -661,14 +646,15 @@ impl Device {
         Ok(out.into_iter().map(GF2_64).collect())
     }
 
-    /// Fold a Stage-0 `GF2_64` codeword by `steps` (`k in 1..=8`) into a `BinExt` codeword on GPU.
-    pub fn binpcs_fold_code_base(
+    /// Fold a Stage-0 `GF2_64` codeword by `steps` (`k in 1..=8`) into a codeword over the
+    /// challenge field `E` on GPU.
+    pub fn binpcs_fold_code_base<E: ChallengeField>(
         &self,
         code0: &[GF2_64],
         first: usize,
-        fold_steps: &[(BinExt, BinExt)],
+        fold_steps: &[(E, E)],
         subs: &Subspaces,
-    ) -> Result<Vec<BinExt>, Error> {
+    ) -> Result<Vec<E>, Error> {
         check_sg32(self)?;
         let k = fold_steps.len();
         if !(1..=8).contains(&k) || code0.is_empty() || !code0.len().is_multiple_of(1 << k) {
@@ -679,7 +665,7 @@ impl Device {
         let tw = pack_subspaces(subs, first + k + 1);
         let coins = pack_fold_coins(fold_steps);
         let src_buf = self.buffer((raw.len() * 8) as u64)?;
-        let dst_bytes = (n_out * BIN_EXT_BYTES) as u64;
+        let dst_bytes = (n_out * E::BYTES) as u64;
         let dst_buf = self.buffer(dst_bytes)?;
         let tw_buf = self.buffer((tw.len() * 8) as u64)?;
         let coins_buf = self.buffer((coins.len() * 4) as u64)?;
@@ -691,7 +677,7 @@ impl Device {
             Step::Upload(&coins_buf, u32s_as_bytes(&coins)),
             Step::TimerStart,
             Step::Dispatch8(
-                Kernel::BinPcsCodeFold,
+                Wide::BinPcsCodeFold.at::<E>(),
                 vec![&src_buf, &dst_buf, &tw_buf, &coins_buf],
                 [0u32, to_u32(n_out, "n_out")?, to_u32(first, "first")?, k as u32, 0, 0, 0, 0],
                 groups,
@@ -702,14 +688,14 @@ impl Device {
         self.run_with(&steps, |slices| unpack_exts_bytes(slices[0]))
     }
 
-    /// Fold an inner-stage `BinExt` codeword by `steps` (`k in 1..=8`) into a `BinExt` codeword on GPU.
-    pub fn binpcs_fold_code_ext(
+    /// Fold an inner-stage codeword over the challenge field `E` by `steps` (`k in 1..=8`) on GPU.
+    pub fn binpcs_fold_code_ext<E: ChallengeField>(
         &self,
-        code: &[BinExt],
+        code: &[E],
         first: usize,
-        fold_steps: &[(BinExt, BinExt)],
+        fold_steps: &[(E, E)],
         subs: &Subspaces,
-    ) -> Result<Vec<BinExt>, Error> {
+    ) -> Result<Vec<E>, Error> {
         check_sg32(self)?;
         let k = fold_steps.len();
         if !(1..=8).contains(&k) || code.is_empty() || !code.len().is_multiple_of(1 << k) {
@@ -720,7 +706,7 @@ impl Device {
         let tw = pack_subspaces(subs, first + k + 1);
         let coins = pack_fold_coins(fold_steps);
         let src_buf = self.buffer((raw.len() * 4) as u64)?;
-        let dst_bytes = (n_out * BIN_EXT_BYTES) as u64;
+        let dst_bytes = (n_out * E::BYTES) as u64;
         let dst_buf = self.buffer(dst_bytes)?;
         let tw_buf = self.buffer((tw.len() * 8) as u64)?;
         let coins_buf = self.buffer((coins.len() * 4) as u64)?;
@@ -732,7 +718,7 @@ impl Device {
             Step::Upload(&coins_buf, u32s_as_bytes(&coins)),
             Step::TimerStart,
             Step::Dispatch8(
-                Kernel::BinPcsCodeFold,
+                Wide::BinPcsCodeFold.at::<E>(),
                 vec![&src_buf, &dst_buf, &tw_buf, &coins_buf],
                 [1u32, to_u32(n_out, "n_out")?, to_u32(first, "first")?, k as u32, 0, 0, 0, 0],
                 groups,
@@ -744,29 +730,32 @@ impl Device {
     }
 }
 
-fn pack_fold_coins(fold_steps: &[(BinExt, BinExt)]) -> Vec<u32> {
-    let mut out = vec![0u32; fold_steps.len() * 20];
+fn pack_fold_coins<E: ChallengeField>(fold_steps: &[(E, E)]) -> Vec<u32> {
+    let n = 2 * E::WORDS;
+    let mut out = vec![0u32; fold_steps.len() * 2 * n];
     for (t, &(alpha, beta)) in fold_steps.iter().enumerate() {
-        encode_ext_u32(alpha, &mut out[t * 20..t * 20 + 10]);
-        encode_ext_u32(beta, &mut out[t * 20 + 10..t * 20 + 20]);
+        encode_ext_u32(alpha, &mut out[2 * n * t..2 * n * t + n]);
+        encode_ext_u32(beta, &mut out[2 * n * t + n..2 * n * (t + 1)]);
     }
     out
 }
 
-fn pack_sumcheck_params(alpha: BinExt, beta: BinExt, scales: &[GF2_64]) -> Vec<u32> {
-    let mut out = vec![0u32; 20 + 64 * 2];
-    encode_ext_u32(alpha, &mut out[0..10]);
-    encode_ext_u32(beta, &mut out[10..20]);
+/// `binpcs_sumcheck`'s parameters: `alpha`, `beta`, then the `GF(2^64)` scales as u32 pairs.
+fn pack_sumcheck_params<E: ChallengeField>(alpha: E, beta: E, scales: &[GF2_64]) -> Vec<u32> {
+    let n = 2 * E::WORDS;
+    let mut out = vec![0u32; 2 * n + 64 * 2];
+    encode_ext_u32(alpha, &mut out[0..n]);
+    encode_ext_u32(beta, &mut out[n..2 * n]);
     for (r, &sc) in scales.iter().take(64).enumerate() {
-        out[20 + 2 * r] = sc.0 as u32;
-        out[20 + 2 * r + 1] = (sc.0 >> 32) as u32;
+        out[2 * n + 2 * r] = sc.0 as u32;
+        out[2 * n + 2 * r + 1] = (sc.0 >> 32) as u32;
     }
     out
 }
 
-fn decode_sc_msg(bytes: &[u8]) -> ([BinExt; 2], [BinExt; 2]) {
-    let w = copy_bytes_to_u32s(bytes);
-    ([decode_ext_u32(&w, 0), decode_ext_u32(&w, 1)], [decode_ext_u32(&w, 2), decode_ext_u32(&w, 3)])
+fn decode_sc_msg<E: ChallengeField>(bytes: &[u8]) -> ([E; 2], [E; 2]) {
+    let v: Vec<E> = bytes_exts(bytes);
+    ([v[0], v[1]], [v[2], v[3]])
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -774,18 +763,18 @@ fn decode_sc_msg(bytes: &[u8]) -> ([BinExt; 2], [BinExt; 2]) {
 // ------------------------------------------------------------------------------------------------
 
 #[inline(always)]
-fn times_y_odd_ext_cpu(p: &[BinExt], x: usize, scales: &[GF2_64]) -> BinExt {
+fn times_y_odd_ext_cpu<E: ChallengeField>(p: &[E], x: usize, scales: &[GF2_64]) -> E {
     if x == 0 {
-        return BinExt::ZERO;
+        return E::ZERO;
     }
     let r = x.trailing_zeros() as usize;
     let s = p[2 * x - 1] ^ p[2 * (x + (1 << r) - 1) + 1];
     if r == 0 { s } else { s.mul_gf64(scales[r]) }
 }
 
-fn cpu_round_msg(p: &[BinExt], w: &[BinExt], scales: Option<&[GF2_64]>) -> ([BinExt; 2], [BinExt; 2]) {
+fn cpu_round_msg<E: ChallengeField>(p: &[E], w: &[E], scales: Option<&[GF2_64]>) -> ([E; 2], [E; 2]) {
     let pairs = p.len() / 2;
-    let (mut c0, mut c2, mut e0, mut e1) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
+    let (mut c0, mut c2, mut e0, mut e1) = (E::ZERO, E::ZERO, E::ZERO, E::ZERO);
     for x in 0..pairs {
         let pe = p[2 * x];
         let po = p[2 * x + 1];
@@ -802,17 +791,17 @@ fn cpu_round_msg(p: &[BinExt], w: &[BinExt], scales: Option<&[GF2_64]>) -> ([Bin
     ([c0, c2], [e0, e1])
 }
 
-fn cpu_fold_round(
-    p: &[BinExt],
-    w: &[BinExt],
-    alpha: BinExt,
-    fold: Option<(BinExt, &[GF2_64])>,
+fn cpu_fold_round<E: ChallengeField>(
+    p: &[E],
+    w: &[E],
+    alpha: E,
+    fold: Option<(E, &[GF2_64])>,
     next_scales: Option<&[GF2_64]>,
     compute_next: bool,
-) -> (Vec<BinExt>, Vec<BinExt>, ([BinExt; 2], [BinExt; 2])) {
+) -> (Vec<E>, Vec<E>, ([E; 2], [E; 2])) {
     let pairs = p.len() / 2;
-    let mut np = vec![BinExt::ZERO; pairs];
-    let mut nw = vec![BinExt::ZERO; pairs];
+    let mut np = vec![E::ZERO; pairs];
+    let mut nw = vec![E::ZERO; pairs];
     for x in 0..pairs {
         let mut o = p[2 * x] ^ (alpha * p[2 * x + 1]);
         if let Some((beta, sc)) = fold {
@@ -825,32 +814,27 @@ fn cpu_fold_round(
     let msg = if compute_next {
         cpu_round_msg(&np, &nw, next_scales)
     } else {
-        ([BinExt::ZERO; 2], [BinExt::ZERO; 2])
+        ([E::ZERO; 2], [E::ZERO; 2])
     };
     (np, nw, msg)
 }
 
 #[inline]
-fn sumcheck_challenge(t: &mut BinTranscript, claim: &mut BinExt, [c0, c2]: [BinExt; 2]) -> BinExt {
+fn sumcheck_challenge<E: ChallengeField>(t: &mut BinTranscript, claim: &mut E, [c0, c2]: [E; 2]) -> E {
     let c1 = *claim ^ c2;
     t.absorb_ext(b"binpcs/sumcheck", &[c0, c2]);
-    let r = t.challenge_ext();
+    let r: E = t.challenge_field();
     *claim = c0 ^ (r * (c1 ^ (r * c2)));
     r
 }
 
 #[inline]
-fn fold_challenge(
-    t: &mut BinTranscript,
-    claim: &mut BinExt,
-    [c0, c2]: [BinExt; 2],
-    [e0, e1]: [BinExt; 2],
-) -> (BinExt, BinExt) {
+fn fold_challenge<E: ChallengeField>(t: &mut BinTranscript, claim: &mut E, [c0, c2]: [E; 2], [e0, e1]: [E; 2]) -> (E, E) {
     let c1 = *claim ^ c2;
     t.absorb_ext(b"binpcs/sumcheck", &[c0, c2]);
     t.absorb_ext(b"binpcs/fold_terms", &[e0, e1]);
-    let alpha = t.challenge_ext();
-    let beta = t.challenge_ext();
+    let alpha: E = t.challenge_field();
+    let beta: E = t.challenge_field();
     *claim = c0 ^ (alpha * (c1 ^ (alpha * c2))) ^ (beta * (e0 ^ (alpha * e1)));
     (alpha, beta)
 }
@@ -947,14 +931,14 @@ impl GpuBinProverState {
     /// The first stage's block lanes of the words in VRAM under each of `his`
     /// ([`StageCoeffs::banks_many`]): one BANKS pass (`binpcs_first_stage` mode 0) for all of them,
     /// downloading `his.len() x 2^k x 64` lanes.
-    fn gpu_banks_many(&self, his: &[&StreamingEq], k: usize) -> Result<Vec<Vec<[BinExt; 64]>>, Error> {
+    fn gpu_banks_many<E: ChallengeField>(&self, his: &[&StreamingEq<E>], k: usize) -> Result<Vec<Vec<[E; 64]>>, Error> {
         let kk = 1usize << k;
         let h_len = (1usize << self.params.word_vars) >> k;
         if his.is_empty() {
             return Ok(Vec::new());
         }
         let bw = BanksWeights::new(&self.dev, his, h_len)?;
-        let out_bytes = (his.len() * kk * 64 * BIN_EXT_BYTES) as u64;
+        let out_bytes = (his.len() * kk * 64 * E::BYTES) as u64;
         let out_buf = self.dev.buffer(out_bytes)?;
         let mut steps = vec![Step::Zero(&out_buf, out_bytes), Step::TimerStart];
         bw.dispatches(&self.dev, &self.coeffs_buf, &out_buf, kk, &mut steps)?;
@@ -967,14 +951,14 @@ impl GpuBinProverState {
 
     /// The first stage's block dots ([`StageCoeffs::block_dots`]) of the words in VRAM:
     /// `binpcs_first_stage` mode 1, downloading one `BinExt` per block.
-    fn gpu_block_dots(&self, row: &[BinExt], from: usize, k: usize) -> Result<Vec<BinExt>, Error> {
+    fn gpu_block_dots<E: ChallengeField>(&self, row: &[E], from: usize, k: usize) -> Result<Vec<E>, Error> {
         let kk = 1usize << k;
         let h_len = (1usize << self.params.word_vars) >> k;
         if row.len() != kk || from > kk {
             return Err(Error::Shape(format!("a row of {} entries from {from} for blocks of {kk}", row.len())));
         }
         let tab = pack_exts_u32(row);
-        let out_bytes = (h_len * BIN_EXT_BYTES) as u64;
+        let out_bytes = (h_len * E::BYTES) as u64;
         let tab_buf = self.dev.buffer((tab.len() * 4) as u64)?;
         let out_buf = self.dev.buffer(out_bytes)?;
         let dummy = self.dev.buffer(16)?;
@@ -982,7 +966,7 @@ impl GpuBinProverState {
             Step::Upload(&tab_buf, u32s_as_bytes(&tab)),
             Step::TimerStart,
             Step::Dispatch8(
-                Kernel::BinPcsFirstStage,
+                Wide::BinPcsFirstStage.at::<E>(),
                 vec![&self.coeffs_buf, &tab_buf, &dummy, &out_buf],
                 [1, to_u32(h_len, "h_len")?, to_u32(kk, "stride")?, to_u32(from, "from")?, 0, 0, 0, 0],
                 groups_capped(&self.dev, h_len.div_ceil(256))?,
@@ -997,7 +981,7 @@ impl GpuBinProverState {
 
     /// The blocks `h <= mask_hi` of the words in VRAM ([`StageCoeffs::gather_blocks`]), gathered
     /// on the device (GATHER, mode 5) and downloaded as one buffer.
-    fn gpu_gather_blocks(&self, mask_hi: usize, k: usize) -> Result<Vec<GF2_64>, Error> {
+    fn gpu_gather_blocks<E: ChallengeField>(&self, mask_hi: usize, k: usize) -> Result<Vec<GF2_64>, Error> {
         let mut idx = Vec::with_capacity(1 << mask_hi.count_ones());
         let mut sub = 0usize;
         loop {
@@ -1015,7 +999,7 @@ impl GpuBinProverState {
         let steps = [
             Step::Upload(&idx_buf, u32s_as_bytes(&idx)),
             Step::TimerStart,
-            gather_dispatch(&self.coeffs_buf, &dummy, &idx_buf, &out, idx.len(), len, true, &self.dev)?,
+            gather_dispatch::<E>(&self.coeffs_buf, &dummy, &idx_buf, &out, idx.len(), len, true, &self.dev)?,
             Step::TimerStop,
             Step::Download(&out, 0, out_bytes),
         ];
@@ -1034,12 +1018,12 @@ impl GpuBinProverState {
     /// points, as [`dsig_binfield::pcs::final_codeword`] encodes the final polynomial: one additive
     /// transform per `GF(2^64)` limb on `2^(m + 1)` coefficients, then the limbs interleaved.
     #[allow(clippy::too_many_arguments)]
-    fn gpu_encode_stage_and_commit_tree(
+    fn gpu_encode_stage_and_commit_tree<E: ChallengeField>(
         &self,
         params: &BinPcsParams,
         subs: &Subspaces,
-        p: StagePoly<'_>,
-        high: BinExt,
+        p: StagePoly<'_, E>,
+        high: E,
         step: usize,
         tree_id: u64,
         next_fold: usize,
@@ -1054,10 +1038,10 @@ impl GpuBinProverState {
         let leaves = n_code / next_width;
         let tw = pack_subspaces_from(subs, step, vars);
         let tw_buf = self.dev.buffer((tw.len() * 8) as u64)?;
-        let limbs_in = self.dev.buffer((5 * n_coeffs * 8) as u64)?;
-        let limbs_a = self.dev.buffer((5 * n_code * 8) as u64)?;
-        let limbs_b = if fft_needs_pingpong(vars, d) { Some(self.dev.buffer((5 * n_code * 8) as u64)?) } else { None };
-        let code = self.dev.buffer((n_code * BIN_EXT_BYTES) as u64)?;
+        let limbs_in = self.dev.buffer((E::WORDS * n_coeffs * 8) as u64)?;
+        let limbs_a = self.dev.buffer((E::WORDS * n_code * 8) as u64)?;
+        let limbs_b = if fft_needs_pingpong(vars, d) { Some(self.dev.buffer((E::WORDS * n_code * 8) as u64)?) } else { None };
+        let code = self.dev.buffer((n_code * E::BYTES) as u64)?;
         let nodes = self.dev.buffer((2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64)?;
         let cap_count = (2 * leaves).min(CAP_NODES);
         let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
@@ -1071,13 +1055,13 @@ impl GpuBinProverState {
         let host_rows;
         match p {
             StagePoly::Device(buf) => {
-                padded = self.dev.buffer((n_coeffs * BIN_EXT_BYTES) as u64)?;
-                steps.push(Step::Zero(&padded, (n_coeffs * BIN_EXT_BYTES) as u64));
-                steps.push(Step::Copy(buf, 0, &padded, 0, (n_low * BIN_EXT_BYTES) as u64));
-                steps.push(Step::UploadAt(&padded, (n_low * BIN_EXT_BYTES) as u64, u32s_as_bytes(&high_bytes)));
+                padded = self.dev.buffer((n_coeffs * E::BYTES) as u64)?;
+                steps.push(Step::Zero(&padded, (n_coeffs * E::BYTES) as u64));
+                steps.push(Step::Copy(buf, 0, &padded, 0, (n_low * E::BYTES) as u64));
+                steps.push(Step::UploadAt(&padded, (n_low * E::BYTES) as u64, u32s_as_bytes(&high_bytes)));
                 steps.push(Step::TimerStart);
                 steps.push(Step::Dispatch8(
-                    Kernel::BinPcsMobius,
+                    Wide::BinPcsMobius.at::<E>(),
                     vec![&padded, &dummy, &limbs_in],
                     [MODE_DEINTERLEAVE_EXT, to_u32(n_coeffs, "n_coeffs")?, 0, 0, 0, 0, 0, 0],
                     groups_capped(&self.dev, n_coeffs.div_ceil(256))?,
@@ -1085,9 +1069,9 @@ impl GpuBinProverState {
             }
             StagePoly::Host(low) => {
                 assert_eq!(low.len(), n_low, "the stage's low coefficients");
-                let mut rows = vec![0u64; 5 * n_coeffs];
+                let mut rows = vec![0u64; E::WORDS * n_coeffs];
                 for (i, x) in low.iter().chain(core::iter::once(&high)).enumerate() {
-                    for (l, limb) in x.0.iter().enumerate() {
+                    for (l, limb) in x.words().iter().enumerate() {
                         rows[l * n_coeffs + i] = limb.0;
                     }
                 }
@@ -1096,15 +1080,15 @@ impl GpuBinProverState {
                 steps.push(Step::TimerStart);
             }
         }
-        let in_b = append_lch_fft_dispatches(&self.dev, &mut steps, &limbs_in, &limbs_a, limbs_b.as_ref(), &tw_buf, 5, vars, d)?;
+        let in_b = append_lch_fft_dispatches(&self.dev, &mut steps, &limbs_in, &limbs_a, limbs_b.as_ref(), &tw_buf, E::WORDS, vars, d)?;
         let limbs_out = if in_b { limbs_b.as_ref().expect("ping-pong buffer") } else { &limbs_a };
         steps.push(Step::Dispatch8(
-            Kernel::BinPcsMobius,
+            Wide::BinPcsMobius.at::<E>(),
             vec![limbs_out, &dummy, &code],
             [MODE_INTERLEAVE_EXT, to_u32(n_code, "n_code")?, 0, 0, 0, 0, 0, 0],
             groups_capped(&self.dev, n_code.div_ceil(256))?,
         ));
-        append_bin_merkle_dispatches(&self.dev, &mut steps, &code, &nodes, leaves, next_width * 5, tree_id, 0, params.digest_width())?;
+        append_bin_merkle_dispatches(&self.dev, &mut steps, &code, &nodes, leaves, next_width * E::WORDS, tree_id, 0, params.digest_width())?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes, 0, cap_bytes));
         let cap = self.dev.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
@@ -1114,15 +1098,15 @@ impl GpuBinProverState {
         Ok((code, GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap }))
     }
 
-    fn open_after_bind_impl(
+    fn open_after_bind_impl<E: ChallengeField>(
         &self,
         params: &BinPcsParams,
-        claims: &[(Vec<BinExt>, BinExt)],
-        words: Option<&WordClaim>,
+        claims: &[(Vec<E>, E)],
+        words: Option<&WordClaim<E>>,
         canopy_depth: Option<usize>,
         t: &mut BinTranscript,
         apply_pow: &mut dyn FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
-    ) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins), Error> {
+    ) -> Result<(BinPcsProof<E>, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins<E>), Error> {
         let n_words = 1usize << params.word_vars;
         let d0 = params.word_vars + params.log_inv_rate;
         let subs = params.subspaces(params.word_vars + 1);
@@ -1132,7 +1116,7 @@ impl GpuBinProverState {
         // 1. The lanes, from block lanes of the words in VRAM ([`first_stage`]): their sum over
         //    the block positions is the lanes the transcript absorbs.
         let k0 = params.fold_schedule[0];
-        let zs: Vec<&[BinExt]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
+        let zs: Vec<&[E]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
         let banks = ClaimBanks::many(self, &zs, k0);
         let mut lane_evals = Vec::with_capacity(claims.len());
         for bank in &banks {
@@ -1141,8 +1125,8 @@ impl GpuBinProverState {
             lane_evals.push(s_vec);
         }
 
-        let eta = t.challenge_ext();
-        let alpha = t.challenge_ext();
+        let eta: E = t.challenge_field();
+        let alpha: E = t.challenge_field();
         let mut coins = OpeningCoins {
             eta,
             ring_alpha: alpha,
@@ -1151,30 +1135,30 @@ impl GpuBinProverState {
         };
         let pows = powers_alpha(alpha);
         let mut eta_pows = Vec::with_capacity(claims.len());
-        let mut cur_eta = BinExt::ONE;
+        let mut cur_eta = E::ONE;
         for _ in 0..claims.len() {
             eta_pows.push(cur_eta);
             cur_eta *= eta;
         }
-        let mut combined_s = [BinExt::ZERO; 64];
+        let mut combined_s = [E::ZERO; 64];
         for (s, &ep) in lane_evals.iter().zip(&eta_pows) {
             for u in 0..64 {
                 combined_s[u] ^= ep * s[u];
             }
         }
-        let mut sigma = BinExt::ZERO;
-        for k in 0..320 {
+        let mut sigma = E::ZERO;
+        for k in 0..E::BITS {
             let mut ck = 0u64;
             for u in 0..64 {
                 ck |= combined_s[u].bit(k) << u;
             }
-            sigma ^= pows[k].mul_gf64(GF2_64(ck));
+            sigma ^= pows.as_ref()[k].mul_gf64(GF2_64(ck));
         }
         // A word claim enters at `eta^K`, its weight through the first stage from the blocks its
         // terms reach.
         let word_stage = words.map(|wc| {
             sigma ^= cur_eta * wc.value;
-            WordStage::new(wc, cur_eta, k0, self.gather_blocks(WordStage::block_mask(wc, k0), k0))
+            WordStage::new(wc, cur_eta, k0, <Self as StageCoeffs<E>>::gather_blocks(self, WordStage::block_mask(wc, k0), k0))
         });
 
         let scales_at = |step: usize| subs.times_y_scales(step + 1, params.word_vars - step - 1);
@@ -1201,10 +1185,10 @@ impl GpuBinProverState {
             None if params.final_vars > 0 => After::Tail,
             None => After::End,
         };
-        let stage_claims: Vec<StageClaim<'_>> = banks
+        let stage_claims: Vec<StageClaim<'_, E>> = banks
             .iter()
             .zip(&eta_pows)
-            .map(|(cb, &ep)| StageClaim { banks: core::slice::from_ref(cb), ep, outside: BinExt::ONE })
+            .map(|(cb, &ep)| StageClaim { banks: core::slice::from_ref(cb), ep, outside: E::ONE })
             .collect();
         let out = first_stage::run(
             GpuColumns::new(self, k0)?,
@@ -1229,11 +1213,11 @@ impl GpuBinProverState {
         let mut cur_n = n_words >> k0;
         let mut p_vram: Option<Buffer> = None;
         let mut w_vram: Option<Buffer> = None;
-        let mut p_cpu: Vec<BinExt> = Vec::new();
-        let mut w_cpu: Vec<BinExt> = Vec::new();
+        let mut p_cpu: Vec<E> = Vec::new();
+        let mut w_cpu: Vec<E> = Vec::new();
         let mut on_cpu = false;
         if cur_n <= GPU_SUMCHECK_TAIL_ELEMS {
-            let bytes = (cur_n * BIN_EXT_BYTES) as u64;
+            let bytes = (cur_n * E::BYTES) as u64;
             (p_cpu, w_cpu) = self.dev.run_with(&[Step::Download(&p0, 0, bytes), Step::Download(&w0, 0, bytes)], |slices| {
                 (unpack_exts_bytes(slices[0]), unpack_exts_bytes(slices[1]))
             })?;
@@ -1244,7 +1228,7 @@ impl GpuBinProverState {
         }
 
         let dummy = self.dev.buffer(16)?;
-        let out_msg_buf = self.dev.buffer((4 * BIN_EXT_BYTES) as u64)?;
+        let out_msg_buf = self.dev.buffer((4 * E::BYTES) as u64)?;
 
         for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
             let rounds = if stage_idx == 0 { 0 } else { k_fold };
@@ -1266,7 +1250,7 @@ impl GpuBinProverState {
                 if !on_cpu {
                     let fold_params = pack_sumcheck_params(a_fold, b_fold, &scales);
                     let fparams_buf = self.dev.buffer((fold_params.len() * 4) as u64)?;
-                    let next_bytes = (half * BIN_EXT_BYTES) as u64;
+                    let next_bytes = (half * E::BYTES) as u64;
                     let p_next = self.dev.buffer(next_bytes)?;
                     let w_next = self.dev.buffer(next_bytes)?;
                     let p_src = p_vram.as_ref().expect("p_vram live");
@@ -1280,7 +1264,7 @@ impl GpuBinProverState {
                             Step::Upload(&fparams_buf, u32s_as_bytes(&fold_params)),
                             Step::TimerStart,
                             Step::Dispatch8(
-                                Kernel::BinPcsSumcheck,
+                                Wide::BinPcsSumcheck.at::<E>(),
                                 vec![p_src, w_src, &p_next, &w_next, &fparams_buf, &dummy],
                                 [fold_mode, to_u32(half, "half")?, 1u32, 0, 0, 0, 0, 0],
                                 fold_groups,
@@ -1299,28 +1283,28 @@ impl GpuBinProverState {
                         msg = if compute_next {
                             cpu_round_msg(&p_cpu, &w_cpu, next_scales.as_deref())
                         } else {
-                            ([BinExt::ZERO; 2], [BinExt::ZERO; 2])
+                            ([E::ZERO; 2], [E::ZERO; 2])
                         };
                     } else {
                         // Stay 100% VRAM-resident: FOLD + NEXT MSG in ONE command buffer,
                         // downloading ONLY `160 B + 40 B = 200 B`!
                         let msg_scales = next_scales.as_deref().unwrap_or(&[]);
-                        let msg_params = pack_sumcheck_params(BinExt::ZERO, BinExt::ZERO, msg_scales);
+                        let msg_params = pack_sumcheck_params(E::ZERO, E::ZERO, msg_scales);
                         let mparams_buf = self.dev.buffer((msg_params.len() * 4) as u64)?;
                         let next_pairs = half / 2;
                         let steps = [
                             Step::Upload(&fparams_buf, u32s_as_bytes(&fold_params)),
                             Step::Upload(&mparams_buf, u32s_as_bytes(&msg_params)),
-                            Step::Zero(&out_msg_buf, (4 * BIN_EXT_BYTES) as u64),
+                            Step::Zero(&out_msg_buf, (4 * E::BYTES) as u64),
                             Step::TimerStart,
                             Step::Dispatch8(
-                                Kernel::BinPcsSumcheck,
+                                Wide::BinPcsSumcheck.at::<E>(),
                                 vec![p_src, w_src, &p_next, &w_next, &fparams_buf, &dummy],
                                 [fold_mode, to_u32(half, "half")?, 1u32, 0, 0, 0, 0, 0],
                                 fold_groups,
                             ),
                             Step::Dispatch8(
-                                Kernel::BinPcsSumcheck,
+                                Wide::BinPcsSumcheck.at::<E>(),
                                 vec![&p_next, &w_next, &dummy, &dummy, &mparams_buf, &out_msg_buf],
                                 [
                                     MODE_SC_MSG_EXT,
@@ -1335,8 +1319,8 @@ impl GpuBinProverState {
                                 atomic_groups(&self.dev, next_pairs, 128)?,
                             ),
                             Step::TimerStop,
-                            Step::Download(&out_msg_buf, 0, (4 * BIN_EXT_BYTES) as u64),
-                            Step::Download(&p_next, ((half - 1) * BIN_EXT_BYTES) as u64, BIN_EXT_BYTES as u64),
+                            Step::Download(&out_msg_buf, 0, (4 * E::BYTES) as u64),
+                            Step::Download(&p_next, ((half - 1) * E::BYTES) as u64, E::BYTES as u64),
                         ];
                         (msg, top_elem) = self.dev.run_with(&steps, |slices| {
                             (decode_sc_msg(slices[0]), unpack_exts_bytes(slices[1])[0])
@@ -1390,7 +1374,7 @@ impl GpuBinProverState {
 
         // Download `(p, w)` if final_vars > 10 kept them in VRAM (e.g. final_vars = 11 or 12).
         if !on_cpu {
-            let rem_bytes = (cur_n * BIN_EXT_BYTES) as u64;
+            let rem_bytes = (cur_n * E::BYTES) as u64;
             let p_src = p_vram.as_ref().expect("p_vram live");
             let w_src = w_vram.as_ref().expect("w_vram live");
             (p_cpu, w_cpu) = self.dev.run_with(
@@ -1477,14 +1461,14 @@ impl GpuBinProverState {
             for_each_inner_symbol(&next_q, *k_fold, &stage_queries, |idx, off, elided| {
                 if elided.is_none() {
                     let pos = next_q[idx] * width + off;
-                    sym_offsets.push((pos * BIN_EXT_BYTES) as u64);
+                    sym_offsets.push((pos * E::BYTES) as u64);
                 }
             });
             let ext_fibers = if sym_offsets.is_empty() {
                 Vec::new()
             } else {
                 self.dev.run_with(
-                    &[Step::DownloadGather(code_buf, &sym_offsets, BIN_EXT_BYTES as u64)],
+                    &[Step::DownloadGather(code_buf, &sym_offsets, E::BYTES as u64)],
                     |slices| unpack_exts_bytes(slices[0]),
                 )?
             };
@@ -1516,12 +1500,12 @@ impl GpuBinProverState {
         ))
     }
 
-    fn gather_canopy_paths(
+    fn gather_canopy_paths<E: ChallengeField>(
         &self,
         params: &BinPcsParams,
         inner_stages: &[(Buffer, GpuBinMerkleTree, usize)],
         drawn: &[usize],
-    ) -> Result<(Vec<TreeOpening>, Vec<Vec<BinDigest>>), Error> {
+    ) -> Result<(Vec<TreeOpening<E>>, Vec<Vec<BinDigest>>), Error> {
         let mut openings = Vec::with_capacity(params.fold_schedule.len());
         let mut canopies = Vec::with_capacity(params.fold_schedule.len());
 
@@ -1549,7 +1533,7 @@ impl GpuBinProverState {
                 let folded = q & (width - 1);
                 for off in 0..width {
                     if off != folded {
-                        sym_offsets.push(((fiber * width + off) * BIN_EXT_BYTES) as u64);
+                        sym_offsets.push(((fiber * width + off) * E::BYTES) as u64);
                     }
                 }
                 next_drawn.push(fiber);
@@ -1558,7 +1542,7 @@ impl GpuBinProverState {
                 Vec::new()
             } else {
                 self.dev.run_with(
-                    &[Step::DownloadGather(code_buf, &sym_offsets, BIN_EXT_BYTES as u64)],
+                    &[Step::DownloadGather(code_buf, &sym_offsets, E::BYTES as u64)],
                     |slices| unpack_exts_bytes(slices[0]),
                 )?
             };
@@ -1577,21 +1561,21 @@ impl GpuBinProverState {
 /// the claim's scalars) downloading only the contractions, one entry of the column and `tau` at
 /// the requested blocks; the folded tables, the word claim's
 /// weight and the next message are one more. The folded coefficients and weight stay in VRAM.
-struct GpuColumns<'a> {
+struct GpuColumns<'a, E: ChallengeField> {
     st: &'a GpuBinProverState,
     k: usize,
     h_len: usize,
-    factors: [BinExt; 1],
+    factors: [E; 1],
     l: Buffer,
     tau: Buffer,
     delta: Buffer,
-    pending: Option<BinExt>,
+    pending: Option<E>,
     /// phi's 4-bit table, uploaded at the first contraction.
     phi_lut: std::cell::RefCell<Option<Buffer>>,
     /// The blocks a word claim reads `tau` at, as uploaded for the GATHER kernel.
     at_idx: Option<(Vec<usize>, Buffer)>,
     /// The claims' block weights, uploaded at the first column.
-    banks: Option<BanksWeights>,
+    banks: Option<BanksWeights<E>>,
 }
 
 const MODE_FS_BANKS: u32 = 0;
@@ -1610,9 +1594,9 @@ const FOLDED_W_SPAN: usize = 1024;
 /// `binpcs_first_stage` mode 5: `out[i]` the `len` u32 of entry `idx[i]` of `tab` (BinExt
 /// entries, `len = 10`) or of `words` read as u32 pairs (`from_words`, blocks of `len / 2` words).
 #[allow(clippy::too_many_arguments)]
-fn gather_dispatch<'b>(words: &'b Buffer, tab: &'b Buffer, idx: &'b Buffer, out: &'b Buffer, n: usize, len: usize, from_words: bool, dev: &Device) -> Result<Step<'b>, Error> {
+fn gather_dispatch<'b, E: ChallengeField>(words: &'b Buffer, tab: &'b Buffer, idx: &'b Buffer, out: &'b Buffer, n: usize, len: usize, from_words: bool, dev: &Device) -> Result<Step<'b>, Error> {
     Ok(Step::Dispatch8(
-        Kernel::BinPcsFirstStage,
+        Wide::BinPcsFirstStage.at::<E>(),
         vec![words, tab, idx, out],
         [MODE_FS_GATHER, to_u32(n, "entries")?, to_u32(len, "entry length")?, u32::from(from_words), 0, 0, 0, 0],
         groups_capped(dev, (n * len).div_ceil(256))?,
@@ -1622,9 +1606,9 @@ fn gather_dispatch<'b>(words: &'b Buffer, tab: &'b Buffer, idx: &'b Buffer, out:
 /// `binpcs_first_stage` mode 4: `out[a n_b + b] = contract(lanes[a], e[a / per][b])` for `n_a` lanes
 /// of 64 BinExt each (every `per` of them one claim's, with its own `n_b` scalars), one workgroup
 /// per lane and 32 scalars.
-fn contract_dispatch<'b>(lut: &'b Buffer, lanes: &'b Buffer, e: &'b Buffer, out: &'b Buffer, n_a: usize, n_b: usize, per: usize) -> Result<Step<'b>, Error> {
+fn contract_dispatch<'b, E: ChallengeField>(lut: &'b Buffer, lanes: &'b Buffer, e: &'b Buffer, out: &'b Buffer, n_a: usize, n_b: usize, per: usize) -> Result<Step<'b>, Error> {
     Ok(Step::Dispatch8(
-        Kernel::BinPcsFirstStage,
+        Wide::BinPcsFirstStage.at::<E>(),
         vec![lut, lanes, e, out],
         [MODE_FS_CONTRACT, to_u32(n_a, "lanes")?, to_u32(n_b, "scalars")?, to_u32(per.max(1), "lanes a claim")?, 0, 0, 0, 0],
         to_u32(n_a * n_b.div_ceil(32), "groups")?,
@@ -1636,7 +1620,7 @@ fn contract_dispatch<'b>(lut: &'b Buffer, lanes: &'b Buffer, e: &'b Buffer, out:
 /// one length for all claims: a claim's subset table, 160 B a row, stays in the L2 cache across
 /// its blocks; blocks eight times longer made the slot's lanes pass 40 -> 58 ms). BANKS reads
 /// `subsets`, each four rows' sums over the subsets of their eq entries; FOLDED_W reads `eq`.
-struct BanksWeights {
+struct BanksWeights<E> {
     eq: Buffer,
     subsets: Buffer,
     scales: Buffer,
@@ -1645,25 +1629,26 @@ struct BanksWeights {
     claims: usize,
     /// The tables these are, by address and length (a stage passes the same ones every round).
     of: Vec<(usize, usize)>,
+    field: core::marker::PhantomData<E>,
 }
 
-impl BanksWeights {
-    fn new(dev: &Device, his: &[&StreamingEq], h_len: usize) -> Result<Self, Error> {
+impl<E: ChallengeField> BanksWeights<E> {
+    fn new(dev: &Device, his: &[&StreamingEq<E>], h_len: usize) -> Result<Self, Error> {
         let lo0 = his.first().map_or(1, |hi| hi.lo_len());
         if his.iter().any(|hi| hi.total_len() != h_len || hi.lo_len() != lo0) {
             return Err(Error::Shape(format!("block weights of one split over {h_len} blocks")));
         }
         let lo_len = lo0;
         let n_blocks = h_len / lo_len;
-        let eq: Vec<BinExt> = his.iter().flat_map(|hi| hi.lo_table().iter().copied()).collect();
-        let scales: Vec<BinExt> = dsig_field::par::map_range(his.len() * n_blocks, 1 << 8, |i| his[i / n_blocks].block_scale(i % n_blocks));
+        let eq: Vec<E> = his.iter().flat_map(|hi| hi.lo_table().iter().copied()).collect();
+        let scales: Vec<E> = dsig_field::par::map_range(his.len() * n_blocks, 1 << 8, |i| his[i / n_blocks].block_scale(i % n_blocks));
         // subsets[c][(g 16 + x) 5 + l]: limb l of the sum of eq[c][4 g + i] over the bits i of x
         // (lo_len a power of two; the u64 as two u32).
         let groups = lo_len.div_ceil(4);
         let subset_words: Vec<u32> = dsig_field::par::map_range(his.len() * groups, 1 << 8, |cg| {
             let (c, g) = (cg / groups, cg % groups);
-            let row = |i: usize| if 4 * g + i < lo_len { eq[c * lo_len + 4 * g + i] } else { BinExt::ZERO };
-            let mut sums = [BinExt::ZERO; 16];
+            let row = |i: usize| if 4 * g + i < lo_len { eq[c * lo_len + 4 * g + i] } else { E::ZERO };
+            let mut sums = [E::ZERO; 16];
             for x in 1..16usize {
                 sums[x] = sums[x & (x - 1)] ^ row(x.trailing_zeros() as usize);
             }
@@ -1681,12 +1666,12 @@ impl BanksWeights {
             ],
             |_| (),
         )?;
-        let of = his.iter().map(|hi| (*hi as *const StreamingEq as usize, hi.total_len())).collect();
-        Ok(Self { eq: eq_buf, subsets: sub_buf, scales: sc_buf, lo_len, n_blocks, claims: his.len(), of })
+        let of = his.iter().map(|hi| (*hi as *const StreamingEq<E> as usize, hi.total_len())).collect();
+        Ok(Self { eq: eq_buf, subsets: sub_buf, scales: sc_buf, lo_len, n_blocks, claims: his.len(), of, field: core::marker::PhantomData })
     }
 
-    fn is_of(&self, his: &[&StreamingEq]) -> bool {
-        his.len() == self.of.len() && his.iter().zip(&self.of).all(|(hi, &(at, len))| (*hi as *const StreamingEq as usize, hi.total_len()) == (at, len))
+    fn is_of(&self, his: &[&StreamingEq<E>]) -> bool {
+        his.len() == self.of.len() && his.iter().zip(&self.of).all(|(hi, &(at, len))| (*hi as *const StreamingEq<E> as usize, hi.total_len()) == (at, len))
     }
 
     /// The BANKS dispatches of every claim over `words` (`n_blocks lo_len` rows of `stride`
@@ -1702,7 +1687,7 @@ impl BanksWeights {
         while c0 < self.claims {
             let n = chunk.min(self.claims - c0);
             steps.push(Step::Dispatch8(
-                Kernel::BinPcsFirstStage,
+                Wide::BinPcsFirstStage.at::<E>(),
                 vec![words, &self.subsets, &self.scales, out],
                 [
                     MODE_FS_BANKS,
@@ -1722,13 +1707,13 @@ impl BanksWeights {
     }
 }
 
-impl<'a> GpuColumns<'a> {
+impl<'a, E: ChallengeField> GpuColumns<'a, E> {
     fn new(st: &'a GpuBinProverState, k: usize) -> Result<Self, Error> {
         let h_len = (1usize << st.params.word_vars) >> k;
-        let bytes = (h_len * BIN_EXT_BYTES) as u64;
+        let bytes = (h_len * E::BYTES) as u64;
         let (l, tau, delta) = (st.dev.buffer(bytes)?, st.dev.buffer(bytes)?, st.dev.buffer(bytes)?);
         st.dev.run_with(&[Step::Zero(&delta, bytes)], |_| ())?;
-        Ok(Self { st, k, h_len, factors: [BinExt::ONE], l, tau, delta, pending: None, phi_lut: std::cell::RefCell::new(None), at_idx: None, banks: None })
+        Ok(Self { st, k, h_len, factors: [E::ONE], l, tau, delta, pending: None, phi_lut: std::cell::RefCell::new(None), at_idx: None, banks: None })
     }
 
     fn fail(e: Error) -> ! {
@@ -1736,10 +1721,10 @@ impl<'a> GpuColumns<'a> {
     }
 
     /// phi's 4-bit table, uploaded at its first use.
-    fn phi_lut(&self, pows: &[BinExt; 320]) -> Result<std::cell::Ref<'_, Buffer>, Error> {
+    fn phi_lut(&self, pows: &E::Bits<E>) -> Result<std::cell::Ref<'_, Buffer>, Error> {
         if self.phi_lut.borrow().is_none() {
             let dev = &self.st.dev;
-            let lut = pack_phi_nibble_lut(pows);
+            let lut = pack_phi_nibble_lut::<E>(pows);
             let buf = dev.buffer((lut.len() * 4) as u64)?;
             dev.run_with(&[Step::Upload(&buf, u32s_as_bytes(&lut))], |_| ())?;
             *self.phi_lut.borrow_mut() = Some(buf);
@@ -1750,15 +1735,15 @@ impl<'a> GpuColumns<'a> {
     #[allow(clippy::too_many_arguments)]
     fn column_on_device(
         &mut self,
-        last: &[BinExt],
+        last: &[E],
         from: usize,
         sc: &[GF2_64],
         lg_pairs: usize,
-        his: &[&StreamingEq],
-        es: &[&[BinExt]],
-        pows: &[BinExt; 320],
+        his: &[&StreamingEq<E>],
+        es: &[&[E]],
+        pows: &E::Bits<E>,
         at: &[usize],
-    ) -> Result<Column, Error> {
+    ) -> Result<Column<E>, Error> {
         if es.len() != his.len() {
             return Err(Error::Shape(format!("{} claims' scalars for {} block weights", es.len(), his.len())));
         }
@@ -1782,16 +1767,16 @@ impl<'a> GpuColumns<'a> {
         let sc_words: Vec<u32> = sc.iter().flat_map(|x| [x.0 as u32, (x.0 >> 32) as u32]).collect();
         let row_buf = dev.buffer((row.len() * 4) as u64)?;
         let sc_buf = dev.buffer((sc_words.len().max(1) * 4) as u64)?;
-        let beta_buf = dev.buffer(BIN_EXT_BYTES as u64)?;
+        let beta_buf = dev.buffer(E::BYTES as u64)?;
         let dummy = dev.buffer(16)?;
         let kk = 1usize << self.k;
         if es.iter().any(|e| e.len() != kk) {
             return Err(Error::Shape(format!("a claim's scalars for {kk} block positions")));
         }
         let e_words = pack_exts_u32(&es.iter().flat_map(|e| e.iter().copied()).collect::<Vec<_>>());
-        let lanes_bytes = (his.len() * 5 * 64 * BIN_EXT_BYTES) as u64;
+        let lanes_bytes = (his.len() * E::WORDS * 64 * E::BYTES) as u64;
         let (lanes, e_buf) = (dev.buffer(lanes_bytes.max(16))?, dev.buffer((e_words.len().max(1) * 4) as u64)?);
-        let limbs_out = dev.buffer((his.len() * 5 * kk * BIN_EXT_BYTES).max(16) as u64)?;
+        let limbs_out = dev.buffer((his.len() * E::WORDS * kk * E::BYTES).max(16) as u64)?;
         let groups = groups_capped(dev, self.h_len.div_ceil(256))?;
         let mut steps = vec![Step::Upload(&row_buf, u32s_as_bytes(&row))];
         if !sc_words.is_empty() {
@@ -1800,7 +1785,7 @@ impl<'a> GpuColumns<'a> {
         if let Some(beta) = &beta {
             steps.push(Step::Upload(&beta_buf, u32s_as_bytes(beta)));
         }
-        let at_out = if at.is_empty() { None } else { Some(dev.buffer((at.len() * BIN_EXT_BYTES) as u64)?) };
+        let at_out = if at.is_empty() { None } else { Some(dev.buffer((at.len() * E::BYTES) as u64)?) };
         let at_idx = self.at_idx.as_ref().map(|(_, b)| b);
         if let (Some(idx), Some(buf)) = (&new_idx, at_idx) {
             steps.push(Step::Upload(buf, u32s_as_bytes(idx)));
@@ -1811,37 +1796,37 @@ impl<'a> GpuColumns<'a> {
         }
         steps.push(Step::TimerStart);
         if beta.is_some() {
-            steps.push(Step::Dispatch8(Kernel::BinPcsFirstStage, vec![&dummy, &self.tau, &beta_buf, &self.delta], [MODE_FS_DELTA, h, 0, 0, 0, 0, 0, 0], groups));
+            steps.push(Step::Dispatch8(Wide::BinPcsFirstStage.at::<E>(), vec![&dummy, &self.tau, &beta_buf, &self.delta], [MODE_FS_DELTA, h, 0, 0, 0, 0, 0, 0], groups));
         }
         steps.push(Step::Dispatch8(
-            Kernel::BinPcsFirstStage,
+            Wide::BinPcsFirstStage.at::<E>(),
             vec![&self.st.coeffs_buf, &row_buf, &dummy, &self.l],
             [MODE_FS_BLOCK_DOT, h, to_u32(1 << self.k, "stride")?, to_u32(from, "from")?, 0, 0, 0, 0],
             groups,
         ));
         steps.push(Step::Dispatch8(
-            Kernel::BinPcsFirstStage,
+            Wide::BinPcsFirstStage.at::<E>(),
             vec![&dummy, &self.l, &sc_buf, &self.tau],
             [MODE_FS_TAU, h, 0, to_u32(lg_pairs, "lg_pairs")?, 0, 0, 0, 0],
             groups,
         ));
         if let Some(bw) = &self.banks {
-            bw.dispatches(dev, &self.tau, &lanes, 5, &mut steps)?;
-            steps.push(contract_dispatch(&lut, &lanes, &e_buf, &limbs_out, his.len() * 5, kk, 5)?);
+            bw.dispatches(dev, &self.tau, &lanes, E::WORDS, &mut steps)?;
+            steps.push(contract_dispatch::<E>(&lut, &lanes, &e_buf, &limbs_out, his.len() * E::WORDS, kk, E::WORDS)?);
         }
         if let (Some(out), Some(idx)) = (&at_out, at_idx) {
-            steps.push(gather_dispatch(&dummy, &self.tau, idx, out, at.len(), 10, false, dev)?);
+            steps.push(gather_dispatch::<E>(&dummy, &self.tau, idx, out, at.len(), 2 * E::WORDS, false, dev)?);
         }
         steps.push(Step::TimerStop);
-        steps.push(Step::Download(&self.l, ((self.h_len - 1) * BIN_EXT_BYTES) as u64, BIN_EXT_BYTES as u64));
-        steps.push(Step::Download(&limbs_out, 0, (his.len() * 5 * kk * BIN_EXT_BYTES) as u64));
+        steps.push(Step::Download(&self.l, ((self.h_len - 1) * E::BYTES) as u64, E::BYTES as u64));
+        steps.push(Step::Download(&limbs_out, 0, (his.len() * E::WORDS * kk * E::BYTES) as u64));
         if let Some(out) = &at_out {
             steps.push(Step::Download(out, 0, out.size()));
         }
         let claims = his.len();
         let col = dev.run_with(&steps, |slices| {
             let last = unpack_exts_bytes(slices[0])[0];
-            let limbs = unpack_exts_bytes(slices[1]).chunks_exact(5 * kk).take(claims).map(<[BinExt]>::to_vec).collect();
+            let limbs = unpack_exts_bytes(slices[1]).chunks_exact(E::WORDS * kk).take(claims).map(<[E]>::to_vec).collect();
             let at = if at_out.is_none() { Vec::new() } else { unpack_exts_bytes(slices[2]) };
             Column { last, limbs, at }
         })?;
@@ -1851,7 +1836,7 @@ impl<'a> GpuColumns<'a> {
 
     /// `contract(lanes[a], es[b])` of each `(lanes, es)` item (one claim's lanes and scalars), all
     /// items one CONTRACT dispatch when they have one shape.
-    fn contracts_on_device(&self, items: &[(&[[BinExt; 64]], &[BinExt])], pows: &[BinExt; 320]) -> Result<Vec<Vec<BinExt>>, Error> {
+    fn contracts_on_device(&self, items: &[(&[[E; 64]], &[E])], pows: &E::Bits<E>) -> Result<Vec<Vec<E>>, Error> {
         let Some(&(l0, e0)) = items.first() else { return Ok(Vec::new()) };
         let (n_a, n_b) = (l0.len(), e0.len());
         if items.iter().any(|(l, e)| l.len() != n_a || e.len() != n_b) {
@@ -1862,57 +1847,57 @@ impl<'a> GpuColumns<'a> {
         }
         let lut = self.phi_lut(pows)?;
         let dev = &self.st.dev;
-        let flat: Vec<BinExt> = items.iter().flat_map(|(l, _)| l.iter().flatten().copied()).collect();
-        let es: Vec<BinExt> = items.iter().flat_map(|(_, e)| e.iter().copied()).collect();
+        let flat: Vec<E> = items.iter().flat_map(|(l, _)| l.iter().flatten().copied()).collect();
+        let es: Vec<E> = items.iter().flat_map(|(_, e)| e.iter().copied()).collect();
         let (l_words, e_words) = (pack_exts_u32(&flat), pack_exts_u32(&es));
-        let out_bytes = (items.len() * n_a * n_b * BIN_EXT_BYTES) as u64;
+        let out_bytes = (items.len() * n_a * n_b * E::BYTES) as u64;
         let (l_buf, e_buf, out) = (dev.buffer((l_words.len() * 4) as u64)?, dev.buffer((e_words.len() * 4) as u64)?, dev.buffer(out_bytes)?);
         let steps = [
             Step::Upload(&l_buf, u32s_as_bytes(&l_words)),
             Step::Upload(&e_buf, u32s_as_bytes(&e_words)),
             Step::TimerStart,
-            contract_dispatch(&lut, &l_buf, &e_buf, &out, items.len() * n_a, n_b, n_a)?,
+            contract_dispatch::<E>(&lut, &l_buf, &e_buf, &out, items.len() * n_a, n_b, n_a)?,
             Step::TimerStop,
             Step::Download(&out, 0, out_bytes),
         ];
         let v = dev.run_with(&steps, |slices| unpack_exts_bytes(slices[0]))?;
         self.st.record_kernel_ms();
-        Ok(v.chunks_exact(n_a * n_b).map(<[BinExt]>::to_vec).collect())
+        Ok(v.chunks_exact(n_a * n_b).map(<[E]>::to_vec).collect())
     }
 
     #[allow(clippy::type_complexity)]
     fn finish_on_device(
         self,
-        fk: &[BinExt],
-        psis: &[([BinExt; 320], &StreamingEq)],
-        adds: &[(usize, BinExt)],
+        fk: &[E],
+        psis: &[(E::Bits<E>, &StreamingEq<E>)],
+        adds: &[(usize, E)],
         after: After<'_>,
-    ) -> Result<(([BinExt; 2], [BinExt; 2]), (Buffer, Buffer, BinExt)), Error> {
+    ) -> Result<(([E; 2], [E; 2]), (Buffer, Buffer, E)), Error> {
         let dev = &self.st.dev;
         let h = to_u32(self.h_len, "blocks")?;
-        let bytes = (self.h_len * BIN_EXT_BYTES) as u64;
+        let bytes = (self.h_len * E::BYTES) as u64;
         let (p, w) = (dev.buffer(bytes)?, dev.buffer(bytes)?);
         let row = pack_exts_u32(fk);
         let row_buf = dev.buffer((row.len() * 4) as u64)?;
         let beta = self.pending.map(|b| pack_exts_u32(&[b]));
-        let beta_buf = dev.buffer(BIN_EXT_BYTES as u64)?;
+        let beta_buf = dev.buffer(E::BYTES as u64)?;
         let dummy = dev.buffer(16)?;
         let groups = groups_capped(dev, self.h_len.div_ceil(256))?;
         // The folded weight's claims: their block weights (the stage's, when these are its claims'),
         // their psi tables in one buffer.
-        let his: Vec<&StreamingEq> = psis.iter().map(|(_, hi)| *hi).collect();
+        let his: Vec<&StreamingEq<E>> = psis.iter().map(|(_, hi)| *hi).collect();
         let fresh = match &self.banks {
             Some(bw) if bw.is_of(&his) => None,
             _ if his.is_empty() => None,
             _ => Some(BanksWeights::new(dev, &his, self.h_len)?),
         };
         let weights = fresh.as_ref().or(self.banks.as_ref()).filter(|_| !his.is_empty());
-        let luts: Vec<u32> = psis.iter().flat_map(|(images, _)| pack_phi_nibble_lut(images)).collect();
+        let luts: Vec<u32> = psis.iter().flat_map(|(images, _)| pack_phi_nibble_lut::<E>(images)).collect();
         let lut_buf = dev.buffer((luts.len().max(1) * 4) as u64)?;
         // A word claim's weight: its values at the submasks of the union of their blocks, in
         // increasing order (WordStage::weight), added by deposit.
         let mask = adds.iter().fold(0usize, |m, &(b, _)| m | b);
-        let add_vals: Vec<BinExt> = adds.iter().map(|&(_, v)| v).collect();
+        let add_vals: Vec<E> = adds.iter().map(|&(_, v)| v).collect();
         if !adds.is_empty() && adds.len() != 1usize << mask.count_ones() {
             return Err(Error::Shape(format!("{} weight additions for a mask of {} bits", adds.len(), mask.count_ones())));
         }
@@ -1922,9 +1907,9 @@ impl<'a> GpuColumns<'a> {
             After::Fold(next) => next,
             _ => &[],
         };
-        let mparams = pack_sumcheck_params(BinExt::ZERO, BinExt::ZERO, msg_scales);
+        let mparams = pack_sumcheck_params(E::ZERO, E::ZERO, msg_scales);
         let mparams_buf = dev.buffer((mparams.len() * 4) as u64)?;
-        let out_msg = dev.buffer((4 * BIN_EXT_BYTES) as u64)?;
+        let out_msg = dev.buffer((4 * E::BYTES) as u64)?;
 
         let mut steps = vec![Step::Upload(&row_buf, u32s_as_bytes(&row)), Step::Upload(&mparams_buf, u32s_as_bytes(&mparams))];
         if let Some(beta) = &beta {
@@ -1939,13 +1924,13 @@ impl<'a> GpuColumns<'a> {
         if weights.is_none() {
             steps.push(Step::Zero(&w, bytes));
         }
-        steps.push(Step::Zero(&out_msg, (4 * BIN_EXT_BYTES) as u64));
+        steps.push(Step::Zero(&out_msg, (4 * E::BYTES) as u64));
         steps.push(Step::TimerStart);
         if beta.is_some() {
-            steps.push(Step::Dispatch8(Kernel::BinPcsFirstStage, vec![&dummy, &self.tau, &beta_buf, &self.delta], [MODE_FS_DELTA, h, 0, 0, 0, 0, 0, 0], groups));
+            steps.push(Step::Dispatch8(Wide::BinPcsFirstStage.at::<E>(), vec![&dummy, &self.tau, &beta_buf, &self.delta], [MODE_FS_DELTA, h, 0, 0, 0, 0, 0, 0], groups));
         }
         steps.push(Step::Dispatch8(
-            Kernel::BinPcsFirstStage,
+            Wide::BinPcsFirstStage.at::<E>(),
             vec![&self.st.coeffs_buf, &row_buf, &self.delta, &p],
             [MODE_FS_BLOCK_DOT, h, to_u32(1 << self.k, "stride")?, 0, 1, 0, 0, 0],
             groups,
@@ -1953,7 +1938,7 @@ impl<'a> GpuColumns<'a> {
         if let Some(bw) = weights {
             let span = bw.lo_len.min(FOLDED_W_SPAN);
             steps.push(Step::Dispatch8(
-                Kernel::BinPcsFirstStage,
+                Wide::BinPcsFirstStage.at::<E>(),
                 vec![&lut_buf, &bw.eq, &bw.scales, &w],
                 [MODE_FS_FOLDED_W, h, 0, to_u32(bw.lo_len, "lo_len")?, to_u32(bw.n_blocks, "n_blocks")?, to_u32(bw.claims, "claims")?, 0, 0],
                 to_u32(self.h_len.div_ceil(span), "groups")?,
@@ -1961,7 +1946,7 @@ impl<'a> GpuColumns<'a> {
         }
         if !adds.is_empty() {
             steps.push(Step::Dispatch8(
-                Kernel::BinPcsLaneW,
+                Wide::BinPcsLaneW.at::<E>(),
                 vec![&dummy, &dummy, &dummy, &w, &add_buf],
                 [MODE_ADD_WORD_DUAL, to_u32(adds.len(), "adds")?, to_u32(mask, "mask")?, 0, 0, 0, 0, 0],
                 groups_capped(dev, adds.len().div_ceil(64))?,
@@ -1971,83 +1956,83 @@ impl<'a> GpuColumns<'a> {
         if with_msg {
             let pairs = self.h_len / 2;
             steps.push(Step::Dispatch8(
-                Kernel::BinPcsSumcheck,
+                Wide::BinPcsSumcheck.at::<E>(),
                 vec![&p, &w, &dummy, &dummy, &mparams_buf, &out_msg],
                 [MODE_SC_MSG_EXT, to_u32(pairs, "pairs")?, u32::from(!msg_scales.is_empty()), 0, 0, 0, 0, 0],
                 atomic_groups(dev, pairs, 128)?,
             ));
         }
         steps.push(Step::TimerStop);
-        steps.push(Step::Download(&out_msg, 0, (4 * BIN_EXT_BYTES) as u64));
-        steps.push(Step::Download(&p, bytes - BIN_EXT_BYTES as u64, BIN_EXT_BYTES as u64));
+        steps.push(Step::Download(&out_msg, 0, (4 * E::BYTES) as u64));
+        steps.push(Step::Download(&p, bytes - E::BYTES as u64, E::BYTES as u64));
         let (msg, top) = dev.run_with(&steps, |slices| (decode_sc_msg(slices[0]), unpack_exts_bytes(slices[1])[0]))?;
         self.st.record_kernel_ms();
-        let msg = if with_msg { msg } else { ([BinExt::ZERO; 2], [BinExt::ZERO; 2]) };
+        let msg = if with_msg { msg } else { ([E::ZERO; 2], [E::ZERO; 2]) };
         drop(steps);
         Ok((msg, (p, w, top)))
     }
 }
 
-impl StageColumns for GpuColumns<'_> {
-    type Tables = (Buffer, Buffer, BinExt);
+impl<E: ChallengeField> StageColumns<E> for GpuColumns<'_, E> {
+    type Tables = (Buffer, Buffer, E);
 
-    fn factors(&self) -> &[BinExt] {
+    fn factors(&self) -> &[E] {
         &self.factors
     }
 
     fn column(
         &mut self,
-        last: &[BinExt],
+        last: &[E],
         from: usize,
         sc: &[GF2_64],
         lg_pairs: usize,
-        his: &[&StreamingEq],
-        es: &[&[BinExt]],
-        _phi: &PhiLut,
-        pows: &[BinExt; 320],
+        his: &[&StreamingEq<E>],
+        es: &[&[E]],
+        _phi: &PhiLut<E>,
+        pows: &E::Bits<E>,
         at: &[usize],
-    ) -> Column {
+    ) -> Column<E> {
         self.column_on_device(last, from, sc, lg_pairs, his, es, pows, at).unwrap_or_else(|e| Self::fail(e))
     }
 
-    fn fold(&mut self, beta: BinExt) {
+    fn fold(&mut self, beta: E) {
         assert!(self.pending.replace(beta).is_none(), "one fold a column");
     }
 
-    fn finish(self, fk: &[BinExt], psis: &[([BinExt; 320], &StreamingEq)], adds: &[(usize, BinExt)], after: After<'_>) -> (([BinExt; 2], [BinExt; 2]), Self::Tables) {
+    fn finish(self, fk: &[E], psis: &[(E::Bits<E>, &StreamingEq<E>)], adds: &[(usize, E)], after: After<'_>) -> (([E; 2], [E; 2]), Self::Tables) {
         self.finish_on_device(fk, psis, adds, after).unwrap_or_else(|e| Self::fail(e))
     }
 
-    fn contracts(&self, lanes: &[[BinExt; 64]], es: &[BinExt], _phi: &PhiLut, pows: &[BinExt; 320]) -> Vec<BinExt> {
+    fn contracts(&self, lanes: &[[E; 64]], es: &[E], _phi: &PhiLut<E>, pows: &E::Bits<E>) -> Vec<E> {
         self.contracts_on_device(&[(lanes, es)], pows).unwrap_or_else(|e| Self::fail(e)).pop().expect("one item")
     }
 
-    fn contracts_many(&self, items: &[(&[[BinExt; 64]], &[BinExt])], _phi: &PhiLut, pows: &[BinExt; 320]) -> Vec<Vec<BinExt>> {
+    fn contracts_many(&self, items: &[(&[[E; 64]], &[E])], _phi: &PhiLut<E>, pows: &E::Bits<E>) -> Vec<Vec<E>> {
         self.contracts_on_device(items, pows).unwrap_or_else(|e| Self::fail(e))
     }
 }
 
-impl StageCoeffs for GpuBinProverState {
+impl<E: ChallengeField> StageCoeffs<E> for GpuBinProverState {
     fn words(&self) -> usize {
         1usize << self.params.word_vars
     }
 
-    fn banks(&self, hi: &StreamingEq, k: usize) -> Vec<[BinExt; 64]> {
+    fn banks(&self, hi: &StreamingEq<E>, k: usize) -> Vec<[E; 64]> {
         self.banks_many(&[hi], k).pop().expect("one claim's lanes")
     }
 
-    fn banks_many(&self, his: &[&StreamingEq], k: usize) -> Vec<Vec<[BinExt; 64]>> {
+    fn banks_many(&self, his: &[&StreamingEq<E>], k: usize) -> Vec<Vec<[E; 64]>> {
         self.gpu_banks_many(his, k)
             .unwrap_or_else(|e| panic!("Vulkan first-stage block lanes failed inside explicit GPU accelerator (no silent CPU fallback): {e}"))
     }
 
-    fn block_dots(&self, row: &[BinExt], from: usize, k: usize) -> Vec<BinExt> {
+    fn block_dots(&self, row: &[E], from: usize, k: usize) -> Vec<E> {
         self.gpu_block_dots(row, from, k)
             .unwrap_or_else(|e| panic!("Vulkan first-stage block dots failed inside explicit GPU accelerator (no silent CPU fallback): {e}"))
     }
 
     fn gather_blocks(&self, mask_hi: usize, k: usize) -> Vec<GF2_64> {
-        self.gpu_gather_blocks(mask_hi, k)
+        self.gpu_gather_blocks::<E>(mask_hi, k)
             .unwrap_or_else(|e| panic!("Vulkan first-stage block gather failed inside explicit GPU accelerator (no silent CPU fallback): {e}"))
     }
 }
@@ -2068,16 +2053,18 @@ impl AcceleratedBinProverState for GpuBinProverState {
         };
         open().unwrap_or_else(|e| panic!("Vulkan stage-0 opening failed inside explicit GPU accelerator (no silent CPU fallback): {e}"))
     }
+}
 
+impl<E: ChallengeField> AcceleratedOpening<E> for GpuBinProverState {
     fn open_after_bind(
         &self,
         params: &BinPcsParams,
-        claims: &[(Vec<BinExt>, BinExt)],
-        words: Option<&WordClaim>,
+        claims: &[(Vec<E>, E)],
+        words: Option<&WordClaim<E>>,
         canopy_depth: Option<usize>,
         t: &mut BinTranscript,
         apply_pow: &mut dyn FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
-    ) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins), BinPcsError> {
+    ) -> Result<(BinPcsProof<E>, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins<E>), BinPcsError> {
         match self.open_after_bind_impl(params, claims, words, canopy_depth, t, apply_pow) {
             Ok(out) => Ok(out),
             Err(e) => panic!("Vulkan BinPcs opening failed inside explicit GPU accelerator (no silent CPU fallback): {e}"),
@@ -2627,7 +2614,7 @@ fn open_prefix_core_gpu(
     let total_words = total_rows * rw;
     let w_bytes = (total_words * BIN_EXT_BYTES) as u64;
     let w_rows_buf = dev.buffer(w_bytes)?;
-    let phi_lut = pack_phi_nibble_lut(&pows);
+    let phi_lut = pack_phi_nibble_lut::<BinExt>(&pows);
     let phi_buf = dev.buffer((phi_lut.len() * 4) as u64)?;
     let mut eq_bufs = Vec::with_capacity(claims.len());
     let mut sc_bufs = Vec::with_capacity(claims.len());
