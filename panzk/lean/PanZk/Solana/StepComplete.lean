@@ -33,12 +33,12 @@ abbrev Bytes := List UInt8
 
 /-! ## One term -/
 
-open PanZk.Solana.LatticePack (laneCarry laneSum laneMask accWord laneBlock_complete PInstSat)
+open PanZk.Solana.LatticePack (laneCarry laneSum accWord laneBlock_complete PInstSat)
 
 theorem term_layout (len b : Nat) :
     imageBase b = b ∧ packBase len b = b + len / 4 + 2 ∧ rootBase len b = packBase len b + 13 ∧
       levelBase len b = rootBase len b + 256 ∧ levelBase len b ≤ accBase len b ∧
-      xconstBase len b = accBase len b + 768 ∧ b + termWords len = xconstBase len b + chunkCount len := by
+      xconstBase len b = accBase len b + 512 ∧ b + termWords len = xconstBase len b + chunkCount len := by
   simp only [imageBase, packBase, rootBase, levelBase, chunkBase, accBase, xconstBase, termWords,
     imageWords, compWords]
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
@@ -75,11 +75,8 @@ def termVal (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (cb b :
   else if k < accBase img.length b then fill img.length cb b img k
   else if k < accBase img.length b + 256 then
     laneCarry add (av (k - accBase img.length b)) (rootW fill cb b img (k - accBase img.length b))
-  else if k < accBase img.length b + 512 then
-    laneCarry add (av (k - accBase img.length b - 256)) (rootW fill cb b img (k - accBase img.length b - 256))
-      &&& laneMask
   else if k < xconstBase img.length b then
-    laneSum add (av (k - accBase img.length b - 512)) (rootW fill cb b img (k - accBase img.length b - 512))
+    laneSum add (av (k - accBase img.length b - 256)) (rootW fill cb b img (k - accBase img.length b - 256))
   else BitVec.ofNat 64 (k - xconstBase img.length b)
 
 /-- The accumulator words after the term. -/
@@ -120,7 +117,6 @@ theorem term_of_val_at (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 
       show ¬ (xconstBase img.length b + t < levelBase img.length b) by omega,
       show ¬ (xconstBase img.length b + t < accBase img.length b) by omega,
       show ¬ (xconstBase img.length b + t < accBase img.length b + 256) by omega,
-      show ¬ (xconstBase img.length b + t < accBase img.length b + 512) by omega,
       show ¬ (xconstBase img.length b + t < xconstBase img.length b) by omega, ↓reduceIte,
       Nat.add_sub_cancel_left]
   have tree : ∀ k, levelBase img.length b ≤ k → k < accBase img.length b → w k = fill img.length cb b img k :=
@@ -162,8 +158,7 @@ theorem term_of_val_at (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 
     (termOut img.length cb b) locs pack root (fun t ht => hc.small t (by omega))
   have acc : ∀ r, r < 256 →
       w (accBase img.length b + r) = laneCarry add (av r) (rootW fill cb b img r) ∧
-      w (accBase img.length b + 256 + r) = w (accBase img.length b + r) &&& laneMask ∧
-      w (accBase img.length b + 512 + r) = laneSum add (av r) (rootW fill cb b img r) := fun r hr => by
+      w (accBase img.length b + 256 + r) = laneSum add (av r) (rootW fill cb b img r) := fun r hr => by
     have e0 : w (accBase img.length b + r) = laneCarry add (av r) (rootW fill cb b img r) := by
       rw [hv _ (by omega) (by omega), termVal]
       simp only [show ¬ (accBase img.length b + r ≤ imageBase b + img.length / 4) by omega,
@@ -173,28 +168,21 @@ theorem term_of_val_at (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 
         show ¬ (accBase img.length b + r < accBase img.length b) by omega,
         show accBase img.length b + r < accBase img.length b + 256 by omega, ↓reduceIte,
         Nat.add_sub_cancel_left]
-    refine ⟨e0, ?_, ?_⟩
-    · rw [e0, hv _ (by omega) (by omega), termVal]
-      simp only [show ¬ (accBase img.length b + 256 + r ≤ imageBase b + img.length / 4) by omega,
-        show ¬ (accBase img.length b + 256 + r < packBase img.length b) by omega,
-        show ¬ (accBase img.length b + 256 + r < rootBase img.length b) by omega,
-        show ¬ (accBase img.length b + 256 + r < levelBase img.length b) by omega,
-        show ¬ (accBase img.length b + 256 + r < accBase img.length b) by omega,
-        show ¬ (accBase img.length b + 256 + r < accBase img.length b + 256) by omega,
-        show accBase img.length b + 256 + r < accBase img.length b + 512 by omega, ↓reduceIte,
-        show accBase img.length b + 256 + r - accBase img.length b - 256 = r by omega]
-    · rw [hv _ (by omega) (by omega), termVal]
-      simp only [show ¬ (accBase img.length b + 512 + r ≤ imageBase b + img.length / 4) by omega,
-        show ¬ (accBase img.length b + 512 + r < packBase img.length b) by omega,
-        show ¬ (accBase img.length b + 512 + r < rootBase img.length b) by omega,
-        show ¬ (accBase img.length b + 512 + r < levelBase img.length b) by omega,
-        show ¬ (accBase img.length b + 512 + r < accBase img.length b) by omega,
-        show ¬ (accBase img.length b + 512 + r < accBase img.length b + 256) by omega,
-        show ¬ (accBase img.length b + 512 + r < accBase img.length b + 512) by omega,
-        show accBase img.length b + 512 + r < xconstBase img.length b by omega, ↓reduceIte,
-        show accBase img.length b + 512 + r - accBase img.length b - 512 = r by omega]
-  have hB := laneBlock_complete add A (rootBase img.length b) (accBase img.length b) w fun r hr => by
-    rw [hA r hr, root r hr]; exact acc r hr
+    refine ⟨e0, ?_⟩
+    rw [hv _ (by omega) (by omega), termVal]
+    simp only [show ¬ (accBase img.length b + 256 + r ≤ imageBase b + img.length / 4) by omega,
+      show ¬ (accBase img.length b + 256 + r < packBase img.length b) by omega,
+      show ¬ (accBase img.length b + 256 + r < rootBase img.length b) by omega,
+      show ¬ (accBase img.length b + 256 + r < levelBase img.length b) by omega,
+      show ¬ (accBase img.length b + 256 + r < accBase img.length b) by omega,
+      show ¬ (accBase img.length b + 256 + r < accBase img.length b + 256) by omega,
+      show accBase img.length b + 256 + r < xconstBase img.length b by omega, ↓reduceIte,
+      show accBase img.length b + 256 + r - accBase img.length b - 256 = r by omega]
+  have hB := laneBlock_complete add (.words A) (rootBase img.length b) (accBase img.length b) true w
+    fun r hr => by
+      simp only [PanZk.Solana.LatticePack.Acc.val]
+      rw [hA r hr, root r hr]
+      exact ⟨(acc r hr).1, fun _ => (acc r hr).2⟩
   have hF : ∀ r ∈ termFixed img.length cb b, r.Sat w := by
     intro r hr
     simp only [termFixed, List.mem_append] at hr
@@ -205,7 +193,7 @@ theorem term_of_val_at (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 
   refine ⟨hF, hB, insts, rc.2, fun r hr => ?_, imageOf_of w _ img fun j hj => by rw [image j (by omega), u_ofU],
     image⟩
   simp only [sumAcc, PanZk.Solana.LatticePack.laneSumAcc, accWord, Nat.one_mul]
-  exact (acc r hr).2.2
+  exact (acc r hr).2
 
 /-- **A trace holding a term's values satisfies it**, with `TreeFill`'s tree values. -/
 theorem term_of_val (htree : TreeFill) : ∃ fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64,
