@@ -341,6 +341,8 @@ struct PackedRecord {
     by_group: Vec<(Vec<u32>, Vec<u64>)>,
     values: Vec<BinExt>,
     shapes: Vec<(RunShape, Vec<BinExt>)>,
+    /// The shape index of each run `(o, len, 64)` at `65 o + len` (`u32::MAX` before its first).
+    eq6_shapes: Vec<u32>,
 }
 
 /// The flag of a [`PackedRecord`] source that indexes the record's explicit values.
@@ -387,6 +389,15 @@ impl PackedRecord {
     }
 
     fn run(&mut self, word: usize, shape: RunShape, c: Coef, weights: &[BinExt]) {
+        let slot = (shape.2 == 64).then(|| 65 * shape.0 + shape.1);
+        if let Some(i) = slot {
+            if self.eq6_shapes.is_empty() {
+                self.eq6_shapes = vec![u32::MAX; 64 * 65];
+            }
+            if self.eq6_shapes[i] != u32::MAX {
+                return self.push(word, 64 + self.eq6_shapes[i] as usize, c);
+            }
+        }
         let at = match self.shapes.iter().position(|(k, _)| *k == shape) {
             Some(at) => at,
             None => {
@@ -394,6 +405,9 @@ impl PackedRecord {
                 self.shapes.len() - 1
             }
         };
+        if let Some(i) = slot {
+            self.eq6_shapes[i] = at as u32;
+        }
         self.push(word, 64 + at, c);
     }
 
@@ -1457,8 +1471,11 @@ impl Wiring {
             }
         }
         let eq: [BinExt; 64] = eq_table(&point).try_into().unwrap();
+        let mut phase = crate::slab::PhaseTimer::start();
         let w = record.bind(&eq, words.len(), sources);
+        phase.lap("wiring block: bound weights");
         let value = crate::quad::prove_c02_rounds_on_weights(w, words, &eq, LABEL_ROUND, tx, &mut rounds, &mut point);
+        phase.lap("wiring block: word rounds");
         (rounds, point, value)
     }
 
@@ -1792,6 +1809,7 @@ impl Wiring {
             (w, PackedRecord::merged(&rec_parts[j]))
         });
         drop((w_parts, rec_parts));
+        phase.lap("wiring: records merged");
         let (mut w, records): (Vec<Vec<BinExt>>, Vec<PackedRecord>) = summed.into_iter().unzip();
         for ((wb, record), &i) in w.iter_mut().zip(&records).zip(&blocks) {
             if packed[i] {
@@ -1803,7 +1821,7 @@ impl Wiring {
             // `touched_blocks` and `for_each_weight` disagree: a bug here, never the prover's input.
             return Err(WiringError::Shape);
         }
-        phase.lap("wiring: weights sorted into blocks");
+        phase.lap("wiring: block matrices");
 
         let block_words = |i: usize| {
             let (off, vars) = cover[i];
