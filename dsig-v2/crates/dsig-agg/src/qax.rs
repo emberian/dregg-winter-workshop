@@ -28,7 +28,7 @@
 //! zero knowledge: the hints reveal each full vote's digest. The stake tally is the verifier's,
 //! over the public roster, not a statement inside the proof.
 
-use dsig_binfield::{BinTarget, BinTranscript};
+use dsig_binfield::{BinTarget, BinTranscript, Destination};
 use dsig_field::keccak::{RATE, State, hash_leaf, keccak_f, keccak_p12, keccak256};
 use dsig_keccak_gkr::{BatchCommitProof, Variant, prove_committed_with, verify_committed_with};
 
@@ -717,7 +717,10 @@ pub fn trace_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>]
 /// Prove the certificate `stmt` from the included voters' signatures (`sigs[i]` of the voter
 /// of the `i`-th set bit). Checks the public data first ([`CertStatement::check`]). Keccak-256
 /// votes are proved over the 24-round permutation, TurboSHAKE256 votes over the 12-round one.
-pub fn prove_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>], target: BinTarget) -> Result<CertificateProof, CertError> {
+/// `target` and `dest` choose the opening's row (`Destination::Chain`: fewest bytes, for a
+/// certificate posted on chain or sent to light clients; `Offchain`: prover time first); the
+/// verifier must be given the same two.
+pub fn prove_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>], target: BinTarget, dest: Destination) -> Result<CertificateProof, CertError> {
     let st = Stages::start();
     stmt.check(roster)?;
     let (hints, inputs) = trace_certificate(stmt, roster, sigs)?;
@@ -733,7 +736,7 @@ pub fn prove_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>]
         Hash::Keccak256 => Variant::Keccak24,
         Hash::TurboShake256 => Variant::TurboShake12,
     };
-    let (_, batch, wiring) = prove_committed_with(variant, &inputs, target, dsig_binfield::Destination::Offchain, &mut t, |t, words, _| {
+    let (_, batch, wiring) = prove_committed_with(variant, &inputs, target, dest, &mut t, |t, words, _| {
         let t0 = std::time::Instant::now();
         let r = match variant {
             Variant::Keccak24 => wiring::prove(&calls, words, instances, t),
@@ -787,7 +790,7 @@ impl Stages {
 /// Accept `proof` for `stmt` over `roster`: the public checks ([`CertStatement::check`]), then
 /// the wired proof that every included voter's vote verifies. Succinct in the signatures (none
 /// are read), linear in the included voters.
-pub fn verify_certificate(stmt: &CertStatement, roster: &Roster, proof: &CertificateProof, target: BinTarget) -> Result<(), CertError> {
+pub fn verify_certificate(stmt: &CertStatement, roster: &Roster, proof: &CertificateProof, target: BinTarget, dest: Destination) -> Result<(), CertError> {
     let st = Stages::start();
     stmt.check(roster)?;
     st.mark("v.check");
@@ -801,7 +804,7 @@ pub fn verify_certificate(stmt: &CertStatement, roster: &Roster, proof: &Certifi
         Hash::Keccak256 => Variant::Keccak24,
         Hash::TurboShake256 => Variant::TurboShake12,
     };
-    verify_committed_with(variant, instances, target, dsig_binfield::Destination::Offchain, &proof.batch.commitment, &proof.batch, &mut t, |t| {
+    verify_committed_with(variant, instances, target, dest, &proof.batch.commitment, &proof.batch, &mut t, |t| {
         let t0 = std::time::Instant::now();
         let claim = match variant {
             Variant::Keccak24 => wiring::verify(&calls, instances, &proof.wiring, t),
