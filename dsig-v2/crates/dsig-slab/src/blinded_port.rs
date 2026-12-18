@@ -209,6 +209,9 @@ pub struct BlindedPortLegSpec<'a> {
     /// Additional public context bound into this leg's pre-challenge statement.
     pub public_statement: &'a [u8],
     pub profile: BinZkProfile,
+    /// Where the enclosing proof goes ([`dsig_binfield::Destination`]): a leg is a piece of it and
+    /// takes its rows, on both sides.
+    pub dest: dsig_binfield::Destination,
 }
 
 /// Hiding proof for one leg. It contains no plaintext `x_A`, `z_B`, `y_port` or `r_port` and does
@@ -268,7 +271,7 @@ pub fn prove_blinded_port_leg(
     let trace =
         turboshake12_commit_trace(&preimage, BLIND_PORT_DOMAIN_BYTE).ok_or(BlindedPortError::InvalidPortWidth)?;
     let witness = [inner_witness, &salt_words(r_port_256), &trace].concat();
-    prove_slab_circuit(spec.circuit, &spec.pub_io(c_port), &witness, &spec.context(), spec.profile, dsig_binfield::Destination::Offchain, rng)
+    prove_slab_circuit(spec.circuit, &spec.pub_io(c_port), &witness, &spec.context(), spec.profile, spec.dest, rng)
         .map_err(BlindedPortError::Circuit)
 }
 
@@ -280,7 +283,7 @@ pub fn verify_blinded_port_leg(
     proof: &BlindedPortLegProof,
 ) -> Result<(), BlindedPortError> {
     spec.inner_words()?;
-    verify_slab_circuit(spec.circuit, &spec.pub_io(c_port), &spec.context(), spec.profile, dsig_binfield::Destination::Offchain, proof)
+    verify_slab_circuit(spec.circuit, &spec.pub_io(c_port), &spec.context(), spec.profile, spec.dest, proof)
         .map_err(BlindedPortError::Circuit)
 }
 
@@ -329,7 +332,7 @@ mod tests {
         public_statement: &'a [u8],
         profile: BinZkProfile,
     ) -> BlindedPortLegSpec<'a> {
-        BlindedPortLegSpec { side, circuit, inner_pub_io: &[], public_statement, profile}
+        BlindedPortLegSpec { side, circuit, inner_pub_io: &[], public_statement, profile, dest: dsig_binfield::Destination::Offchain }
     }
 
     /// Buyer inner words: `[init_bal_a, post_bal_a, limit_slack_a, port_asset, port_amount,

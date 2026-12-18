@@ -81,6 +81,11 @@ use crate::sem_vm::{SemOutcome, SemVmStatement, SemVmZkProof};
 use crate::wire::{MAX_WIRE_BYTES, WireError, WireReader, WireWriter};
 use crate::zolean::{BusPortDir, ZoleanCert, ZoleanDomain, ZoleanProof};
 
+/// Where a co-receipt's proofs go: [`crate::bushel_host::BushelHost`] and
+/// [`crate::layerless_spine::LayerlessSpineHost`] check them natively, so the port legs take the
+/// off-chain rows.
+pub const CO_RECEIPT_DESTINATION: dsig_binfield::Destination = dsig_binfield::Destination::Offchain;
+
 /// Buyer inner port word indices matching `Dsig.Category.BlindedPortSlab.buyerLeg`.
 pub const BUYER_PORT_WORDS: [usize; 3] = [3, 4, 5];
 /// Seller inner port word indices matching `Dsig.Category.BlindedPortSlab.sellerLeg`.
@@ -1435,6 +1440,7 @@ pub fn create_co_receipt_parametric_with_sem_bus(
         inner_pub_io: inner_pub_io_a,
         public_statement: &pub_stmt,
         profile,
+        dest: CO_RECEIPT_DESTINATION,
     };
     let fresh = crate::fresh_zk_seed(b"panzk-zkvm/co_receipt/leg_a/fresh-seed/v1", seed)
         .map_err(|e| CoReceiptError::Spine(SpineError::Circuit(format!("operating-system entropy unavailable: {e}"))))?;
@@ -1740,6 +1746,7 @@ pub fn fill_co_receipt_parametric_with_sem_bus(
         inner_pub_io: inner_pub_io_b,
         public_statement: &pub_stmt_b,
         profile: co_receipt.profile,
+        dest: CO_RECEIPT_DESTINATION,
     };
     let fresh_b = crate::fresh_zk_seed(b"panzk-zkvm/co_receipt/leg_b/fresh-seed/v1", seed_port)
         .map_err(|e| CoReceiptError::Spine(SpineError::Circuit(format!("operating-system entropy unavailable: {e}"))))?;
@@ -1993,6 +2000,7 @@ pub fn verify_co_receipt_pair_with_circuits(
         inner_pub_io: &co_receipt.leg_a_inner_pub_io,
         public_statement: &stmt_a,
         profile: co_receipt.profile,
+        dest: CO_RECEIPT_DESTINATION,
     };
     let spec_b = BlindedPortLegSpec {
         side: PortSide::Right,
@@ -2000,6 +2008,7 @@ pub fn verify_co_receipt_pair_with_circuits(
         inner_pub_io: &fill.leg_b_inner_pub_io,
         public_statement: &stmt_b,
         profile: co_receipt.profile,
+        dest: CO_RECEIPT_DESTINATION,
     };
     verify_blinded_port_composition(
         &co_receipt.port_ticket.anchor,
