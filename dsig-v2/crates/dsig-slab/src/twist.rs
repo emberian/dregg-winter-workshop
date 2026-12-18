@@ -100,6 +100,7 @@ impl TwistCo {
                 };
                 layout.position(seg, bit + 64 * cycle)
             }
+            ColumnId::Row => panic!("the one-address row table is not a column of the slab's two-address Twist"),
         }
     }
 
@@ -149,6 +150,7 @@ impl TwistCo {
             ColumnId::Rv => layout.lift(self.rv, point),
             ColumnId::Wv => layout.lift(self.wv, point),
             ColumnId::Inc => layout.lift(self.inc, point),
+            ColumnId::Row => return Err(TwistError::Params("the slab lays out two-address Twist columns")),
         })
     }
 

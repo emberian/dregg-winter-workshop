@@ -7,10 +7,11 @@
 //! [`prove_committed`] and [`verify_committed`] hand them back for the caller's own columns.
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState, BinTarget};
-use dsig_binfield::{BinExt, BinTranscript, Destination};
+use dsig_binfield::{BinTranscript, ChallengeField, Destination};
 
 use crate::params::{ColumnClaim, ColumnId, Init, TwistError, TwistParams};
 use crate::protocol::{TwistProof, prove, verify};
+use crate::shared::{SharedProof, prove_shared, verify_shared};
 use crate::witness::TwistWitness;
 
 /// Smallest table `BinPcs` accepts.
@@ -27,6 +28,11 @@ impl Layout {
     /// Columns in decreasing size, packed without gaps; every offset is a multiple of its
     /// column's size.
     pub fn new(params: &TwistParams) -> Self {
+        if params.shared {
+            // One column, the row table.
+            let vars = params.column_vars(ColumnId::Row);
+            return Self { bit_vars: vars.max(MIN_BIT_VARS), slots: vec![(ColumnId::Row, 0, vars)] };
+        }
         let mut columns: Vec<(ColumnId, usize)> = params.columns().into_iter().map(|c| (c, params.column_vars(c))).collect();
         columns.sort_by_key(|c| std::cmp::Reverse(c.1));
         let mut offset = 0usize;
@@ -49,6 +55,22 @@ impl Layout {
         params.check()?;
         w.check(params)?;
         let mut table = vec![0u64; 1 << (self.bit_vars - 6)];
+        if params.shared {
+            // Row `j` at `j << row_vars`: the increment's word, then each digit's stored columns.
+            let rv = params.row_vars();
+            for (j, (&a, &inc)) in w.ra.iter().zip(&w.inc).enumerate() {
+                let base = j << rv;
+                table[base >> 6] = inc;
+                for i in 0..params.d() {
+                    let (v, wide) = (params.digit_of(i, a), params.is_wide(i));
+                    if v != 0 {
+                        let bit = base + params.row_offset(i) + if wide { v - 1 } else { 0 };
+                        table[bit >> 6] |= 1 << (bit & 63);
+                    }
+                }
+            }
+            return Ok(table);
+        }
         let mut set = |bit: usize| table[bit >> 6] |= 1 << (bit & 63);
         let committed = params.columns();
         let committed = |column: &ColumnId| committed.contains(column);
@@ -58,7 +80,10 @@ impl Layout {
                 for (j, &a) in addrs.iter().enumerate() {
                     let digit = params.digit_of(i, a);
                     if params.is_wide(i) {
-                        set(offset + digit + (j << params.digits[i]));
+                        // One address per cycle leaves the indicator of digit value 0 implicit.
+                        if !(params.shared && digit == 0) {
+                            set(offset + digit + (j << params.digits[i]));
+                        }
                     } else if digit == 1 {
                         set(offset + j);
                     }
@@ -83,16 +108,16 @@ impl Layout {
     }
 
     /// The claims on committed columns, and those on columns the table does not hold.
-    pub fn split_external(&self, claims: Vec<ColumnClaim>) -> (Vec<ColumnClaim>, Vec<ColumnClaim>) {
+    pub fn split_external<E>(&self, claims: Vec<ColumnClaim<E>>) -> (Vec<ColumnClaim<E>>, Vec<ColumnClaim<E>>) {
         claims.into_iter().partition(|c| self.slots.iter().any(|s| s.0 == c.column))
     }
 
     /// The table claim equivalent to a column claim.
-    pub fn table_claim(&self, claim: &ColumnClaim) -> (Vec<BinExt>, BinExt) {
+    pub fn table_claim<E: ChallengeField>(&self, claim: &ColumnClaim<E>) -> (Vec<E>, E) {
         let (offset, vars) = self.slot(claim.column);
         assert_eq!(claim.point.len(), vars, "claim point width");
         let mut point = claim.point.clone();
-        point.extend((vars..self.bit_vars).map(|b| BinExt::from_bit((offset >> b) & 1 == 1)));
+        point.extend((vars..self.bit_vars).map(|b| if (offset >> b) & 1 == 1 { E::ONE } else { E::ZERO }));
         (point, claim.value)
     }
 }
@@ -110,15 +135,50 @@ impl CommittedTrace {
     }
 
     /// Open column claims against the committed table, continuing the transcript `t`.
-    pub fn open(&self, claims: &[ColumnClaim], t: &mut BinTranscript) -> Result<BinPcsProof, BinPcsError> {
+    pub fn open<E: ChallengeField>(&self, claims: &[ColumnClaim<E>], t: &mut BinTranscript) -> Result<BinPcsProof<E>, BinPcsError> {
         let table_claims: Vec<_> = claims.iter().map(|c| self.layout.table_claim(c)).collect();
         pcs::open(&self.pcs, &self.state, &table_claims, t)
     }
 }
 
+/// The argument's proof: two addresses per cycle, or one ([`TwistParams::shared`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Argument {
+    Separate(TwistProof),
+    Shared(SharedProof),
+}
+
+impl Argument {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Separate(p) => p.to_bytes(),
+            Self::Shared(p) => p.to_bytes(),
+        }
+    }
+}
+
+/// Prove with the argument `params` selects. The caller must already have absorbed its
+/// commitment into `t`.
+pub fn prove_argument(params: &TwistParams, init: &Init, w: &TwistWitness, t: &mut BinTranscript) -> Result<(Argument, Vec<ColumnClaim>), TwistError> {
+    if params.shared {
+        prove_shared(params, init, w, t).map(|(p, c)| (Argument::Shared(p), c))
+    } else {
+        prove(params, init, w, t).map(|(p, c)| (Argument::Separate(p), c))
+    }
+}
+
+/// Verify with the argument `params` selects; a proof of the other argument is refused.
+pub fn verify_argument(params: &TwistParams, init: &Init, proof: &Argument, t: &mut BinTranscript) -> Result<Vec<ColumnClaim>, TwistError> {
+    match (params.shared, proof) {
+        (true, Argument::Shared(p)) => verify_shared(params, init, p, t),
+        (false, Argument::Separate(p)) => verify(params, init, p, t),
+        _ => Err(TwistError::Shape),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommittedProof {
-    pub twist: TwistProof,
+    pub twist: Argument,
     pub opening: BinPcsProof,
 }
 
@@ -162,7 +222,7 @@ pub fn prove_committed(
     committed: &CommittedTrace,
 ) -> Result<(CommittedProof, Vec<ColumnClaim>), CommittedError> {
     let mut t = transcript(committed.commitment());
-    let (twist, claims) = prove(params, init, w, &mut t).map_err(CommittedError::Twist)?;
+    let (twist, claims) = prove_argument(params, init, w, &mut t).map_err(CommittedError::Twist)?;
     let (claims, external) = committed.layout.split_external(claims);
     let opening = committed.open(&claims, &mut t).map_err(CommittedError::Pcs)?;
     Ok((CommittedProof { twist, opening }, external))
@@ -182,7 +242,7 @@ pub fn verify_committed(
     let layout = Layout::new(params);
     let pcs = pcs_params(&layout, target, dest)?;
     let mut t = transcript(commitment);
-    let claims = verify(params, init, &proof.twist, &mut t).map_err(CommittedError::Twist)?;
+    let claims = verify_argument(params, init, &proof.twist, &mut t).map_err(CommittedError::Twist)?;
     let (claims, external) = layout.split_external(claims);
     let table_claims: Vec<_> = claims.iter().map(|c| layout.table_claim(c)).collect();
     pcs::verify(&pcs, commitment, &table_claims, &proof.opening, &mut t).map_err(CommittedError::Pcs)?;

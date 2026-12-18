@@ -10,7 +10,7 @@
 
 use dsig_binfield::poly::{eq_table, mle_eval, mle_eval_gf64};
 use dsig_binfield::wire::{Reader, Writer};
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, ChallengeField, GF2_64};
 use dsig_field::sumcheck::{bind, encode_round_evals};
 use dsig_field::{Field, par};
 
@@ -24,16 +24,16 @@ use crate::witness::TwistWitness;
 use crate::zk::{ZkBoundaryWitness, boundary_blinding_rank};
 
 /// Wall time of the prover's phases on stderr when `DSIG_TWIST_TRACE=1`, for the benchmark.
-struct Laps(Option<std::time::Instant>);
+pub(crate) struct Laps(Option<std::time::Instant>);
 
 impl Laps {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| std::env::var("DSIG_TWIST_TRACE").is_ok_and(|v| v == "1"));
         Self(on.then(std::time::Instant::now))
     }
 
-    fn lap(&mut self, what: &str) {
+    pub(crate) fn lap(&mut self, what: &str) {
         if let Some(t) = &mut self.0 {
             eprintln!("[twist] {:>9.3} ms  {what}", t.elapsed().as_secs_f64() * 1e3);
             *t = std::time::Instant::now();
@@ -65,14 +65,13 @@ impl Mode {
         Self { drop_read: false, drop_write: false, free_init: false, swap_lt: false, drop_orth: false, drop_link: false };
 }
 
-/// The number of word claims the lane reduction batches with two addresses per cycle
-/// ([`TwistParams::word_claims`] in general).
+/// The number of word claims the lane reduction batches.
 pub(crate) const WORD_CLAIMS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TwistProof {
-    /// `rv^(r')`, `wv^(r')`, `inc^(r')`; only `rv^(r')` with [`TwistParams::shared`].
-    pub word_evals: Vec<BinExt>,
+    /// `rv^(r')`, `wv^(r')`, `inc^(r')`.
+    pub word_evals: [BinExt; 3],
     /// `L_A` per one-hot column.
     pub orth_lhs: Vec<BinExt>,
     /// `a_b~(r')` for each address bit `b` of each one-hot column, in the order of
@@ -82,13 +81,13 @@ pub struct TwistProof {
     pub main_rounds: Vec<Vec<BinExt>>,
     /// `ra_i~(r_addr_i, r_cycle)` per digit.
     pub ra_evals: Vec<BinExt>,
-    /// `wa_i~(r_addr_i, r_cycle)` per digit; empty with [`TwistParams::shared`].
+    /// `wa_i~(r_addr_i, r_cycle)` per digit.
     pub wa_evals: Vec<BinExt>,
     /// `Val~(r_addr, r_cycle)`.
     pub val_eval: BinExt,
     /// Round messages of the cycle sum-check.
     pub cycle_rounds: Vec<Vec<BinExt>>,
-    /// `wa_i~(r_addr_i, r_2)` per digit (the read digits with [`TwistParams::shared`]).
+    /// `wa_i~(r_addr_i, r_2)` per digit.
     pub wa_evals2: Vec<BinExt>,
     /// `inc^(r_2)`.
     pub inc_eval2: BinExt,
@@ -96,7 +95,7 @@ pub struct TwistProof {
     pub orth_evals: Vec<[BinExt; 2]>,
     /// Round messages of the lane reduction.
     pub lane_rounds: Vec<Vec<BinExt>>,
-    /// The word claims' multilinear values at the lane point ([`TwistParams::word_claims`]).
+    /// The four word columns' multilinear values at the lane point.
     pub lane_evals: Vec<BinExt>,
     /// Only ever set by the `free_init` test variant.
     pub(crate) weak_init_eval: Option<BinExt>,
@@ -110,17 +109,16 @@ impl TwistProof {
         };
         let mut main_degs = vec![params.address_round_degree(); params.log_k];
         main_degs.extend(vec![params.cycle_round_degree(); params.log_t]);
-        self.word_evals.len() == params.word_evals_len()
-            && self.orth_lhs.len() == wide
-            && self.link_evals.len() == params.bit_columns().len()
+        self.orth_lhs.len() == wide
+            && self.link_evals.len() == 2 * params.wide_bits().len()
             && rounds_ok(&self.main_rounds, &main_degs)
             && self.ra_evals.len() == d
-            && self.wa_evals.len() == write_digits(params)
+            && self.wa_evals.len() == d
             && rounds_ok(&self.cycle_rounds, &vec![params.second_round_degree(); params.log_t])
             && self.wa_evals2.len() == d
             && self.orth_evals.len() == wide
             && rounds_ok(&self.lane_rounds, &[2; LANE_VARS])
-            && self.lane_evals.len() == params.word_claims()
+            && self.lane_evals.len() == WORD_CLAIMS
     }
 
     fn elements(&self) -> Vec<E> {
@@ -149,17 +147,13 @@ impl TwistProof {
         let d = self.ra_evals.len();
         let wide = self.orth_lhs.len();
         let log_t = self.cycle_rounds.len();
-        // One address per cycle sends no write digits, one word value and two word claims.
-        let shared = self.wa_evals.is_empty();
-        let (words, word_claims) = if shared { (1, 2) } else { (3, WORD_CLAIMS) };
         if d == 0
-            || (!shared && self.wa_evals.len() != d)
-            || self.word_evals.len() != words
+            || self.wa_evals.len() != d
             || self.wa_evals2.len() != d
             || self.orth_evals.len() != wide
             || self.lane_rounds.len() != LANE_VARS
             || !self.lane_rounds.iter().all(|r| r.len() == 2)
-            || self.lane_evals.len() != word_claims
+            || self.lane_evals.len() != WORD_CLAIMS
             || log_t == 0
             || self.main_rounds.len() <= log_t
         {
@@ -177,17 +171,16 @@ impl TwistProof {
         }
         let main = log_k.checked_mul(addr_deg)?.checked_add(log_t.checked_mul(cycle_deg)?)?;
         let cycle = log_t.checked_mul(second_deg)?;
-        let digit_evals = if shared { 2 } else { 3 };
-        words
+        3usize
             .checked_add(wide)?
             .checked_add(self.link_evals.len())?
             .checked_add(main)?
-            .checked_add(d.checked_mul(digit_evals)?)?
+            .checked_add(d.checked_mul(3)?)?
             .checked_add(2)?
             .checked_add(cycle)?
             .checked_add(wide.checked_mul(2)?)?
             .checked_add(LANE_VARS.checked_mul(2)?)?
-            .checked_add(word_claims)
+            .checked_add(WORD_CLAIMS)
     }
 
     /// Number of hidden-value products taken by the verifier for this proof's digit/one-hot shape.
@@ -196,8 +189,7 @@ impl TwistProof {
         if d == 0 || self.weak_init_eval.is_some() {
             return None;
         }
-        let digit_products = if self.wa_evals.is_empty() { d.checked_mul(2)? } else { d.checked_mul(3)?.checked_sub(1)? };
-        digit_products.checked_add(self.orth_lhs.len())
+        d.checked_mul(3)?.checked_sub(1)?.checked_add(self.orth_lhs.len())
     }
 
     /// The proof as a string of field elements; its shape is fixed by the parameters. (The
@@ -217,9 +209,9 @@ impl TwistProof {
         r.finish()?;
         let (d, wide) = (params.d(), params.wide_columns().len());
         let mut take = |n: usize| -> Option<Vec<E>> { (0..n).map(|_| it.next()).collect() };
-        let word_evals = take(params.word_evals_len())?;
+        let word_evals: [E; 3] = take(3)?.try_into().ok()?;
         let orth_lhs = take(wide)?;
-        let link_evals = take(params.bit_columns().len())?;
+        let link_evals = take(2 * params.wide_bits().len())?;
         let mut main_rounds = Vec::new();
         for m in 0..params.log_k + params.log_t {
             main_rounds.push(take(if m < params.log_k {
@@ -229,14 +221,14 @@ impl TwistProof {
             })?);
         }
         let ra_evals = take(d)?;
-        let wa_evals = take(write_digits(params))?;
+        let wa_evals = take(d)?;
         let val_eval = take(1)?[0];
         let cycle_rounds = (0..params.log_t).map(|_| take(params.second_round_degree())).collect::<Option<_>>()?;
         let wa_evals2 = take(d)?;
         let inc_eval2 = take(1)?[0];
         let orth_evals = (0..wide).map(|_| take(2).map(|v| [v[0], v[1]])).collect::<Option<_>>()?;
         let lane_rounds = (0..LANE_VARS).map(|_| take(2)).collect::<Option<_>>()?;
-        let lane_evals = take(params.word_claims())?;
+        let lane_evals = take(WORD_CLAIMS)?;
         if it.next().is_some() {
             return None;
         }
@@ -297,7 +289,7 @@ impl TwistHeader for PlainHeader<'_> {
     }
 }
 
-struct PlainTx<'a>(&'a mut BinTranscript);
+pub(crate) struct PlainTx<'a>(pub(crate) &'a mut BinTranscript);
 impl TwistTx for PlainTx<'_> {
     fn send(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt> {
         self.0.absorb_ext(label, vals);
@@ -333,32 +325,24 @@ impl TwistAlgebra for PlainAlgebra {
 pub fn hidden_sends(params: &TwistParams) -> usize {
     let d = params.d();
     let wide = params.wide_columns().len();
-    params.word_evals_len()
-        + wide
-        + params.bit_columns().len()
+    let wide_bits = params.wide_bits().len();
+    3 + wide
+        + 2 * wide_bits
         + params.log_k * params.address_round_degree()
         + params.log_t * params.cycle_round_degree()
-        + d
-        + write_digits(params)
+        + 2 * d
         + 1
         + params.log_t * params.second_round_degree()
         + d
         + 1
         + 2 * wide
         + 2 * LANE_VARS
-        + params.word_claims()
+        + WORD_CLAIMS
 }
 
 /// Number of hidden-value products taken by [`verify_with_algebra`] for `params`.
 pub fn hidden_products(params: &TwistParams) -> usize {
-    let digit_products = if params.shared { 2 * params.d() } else { 3 * params.d() - 1 };
-    digit_products + params.wide_columns().len()
-}
-
-/// Write-address digit values sent after the first sum-check: none when the write address is
-/// the read address.
-fn write_digits(params: &TwistParams) -> usize {
-    if params.shared { 0 } else { params.d() }
+    3 * params.d() - 1 + params.wide_columns().len()
 }
 
 /// Bind `params` and public `init` into `h` and draw the initial challenges `(r_prime, rho, sigma)`.
@@ -368,6 +352,7 @@ pub fn bind_header(
     h: &mut impl TwistHeader,
 ) -> Result<(Vec<BinExt>, Vec<BinExt>, Vec<BinExt>), TwistError> {
     params.check()?;
+    params.require_separate()?;
     init.require_public(params)?;
     h.absorb_header(b"twist/params", &params.descriptor());
     match init {
@@ -416,8 +401,7 @@ pub(crate) fn draw_batching(params: &TwistParams, mode: Mode, t: &mut BinTranscr
 }
 
 fn draw_batching_tx(params: &TwistParams, mode: Mode, tx: &mut impl TwistTx) -> Batching {
-    // One address per cycle has no identity (W) to weight.
-    let g = if params.shared { E::ZERO } else { tx.draw_challenge() };
+    let g = tx.draw_challenge();
     let wide = params
         .wide_columns()
         .iter()
@@ -504,11 +488,11 @@ fn wide_coefficients(params: &TwistParams, r_addr: &[E], rho: &[E], sigma: &[E],
 }
 
 /// `sum_j [bit u of words[j]] weights[j]` for each lane `u`.
-pub(crate) fn lane_sums(words: &[u64], weights: &[E]) -> Vec<E> {
+pub(crate) fn lane_sums<F: ChallengeField>(words: &[u64], weights: &[F]) -> Vec<F> {
     par::fold_range(
         words.len(),
         1 << 12,
-        || vec![E::ZERO; 64],
+        || vec![F::ZERO; 64],
         |mut acc, j| {
             let mut w = words[j];
             while w != 0 {
@@ -527,23 +511,23 @@ pub(crate) fn lane_sums(words: &[u64], weights: &[E]) -> Vec<E> {
 }
 
 /// `sum_u X^u lanes[u]`.
-pub(crate) fn word_of_lanes(lanes: &[E]) -> E {
-    lanes.iter().enumerate().fold(E::ZERO, |acc, (u, l)| acc + l.mul_gf64(GF2_64(1 << u)))
+pub(crate) fn word_of_lanes<F: ChallengeField>(lanes: &[F]) -> F {
+    lanes.iter().enumerate().fold(F::ZERO, |acc, (u, l)| acc + l.mul_gf64(GF2_64(1 << u)))
 }
 
 /// One address round's inputs: round `m`, the cycles in the order increments accumulate, the
 /// addresses and increments, the weights bound so far, and the initial memory folded to
 /// `K / 2^m` cells.
-pub(crate) struct AddressRound<'a> {
+pub(crate) struct AddressRound<'a, F> {
     pub m: usize,
     pub order: &'a [u32],
     pub ra: &'a [u32],
     pub wa: &'a [u32],
     pub inc: &'a [u64],
-    pub read_w: &'a [E],
-    pub write_w: &'a [E],
-    pub write_plain: &'a [E],
-    pub init_bound: &'a [E],
+    pub read_w: &'a [F],
+    pub write_w: &'a [F],
+    pub write_plain: &'a [F],
+    pub init_bound: &'a [F],
 }
 
 /// The read and write terms of one address round, each as `(s(0), s(1), leading coefficient)`.
@@ -557,7 +541,7 @@ pub(crate) struct AddressRound<'a> {
 /// With fewer than four threads the bucketing costs more than it saves, and the round is one
 /// pass in time order ([`address_round_sums_serial`]); with few pairs the cycles are split by
 /// time instead ([`address_round_sums_by_time`]). All three give the same sums.
-pub(crate) fn address_round_sums(r: &AddressRound, read: bool, write: bool) -> ([E; 3], [E; 3]) {
+pub(crate) fn address_round_sums<F: ChallengeField>(r: &AddressRound<F>, read: bool, write: bool) -> ([F; 3], [F; 3]) {
     let pairs = r.init_bound.len() / 2;
     if par::threads() < 4 {
         return address_round_sums_serial(r, read, write);
@@ -569,7 +553,7 @@ pub(crate) fn address_round_sums(r: &AddressRound, read: bool, write: bool) -> (
 }
 
 /// [`address_round_sums`] with the cycles' events bucketed by pair.
-fn address_round_sums_by_pair(r: &AddressRound, read: bool, write: bool) -> ([E; 3], [E; 3]) {
+fn address_round_sums_by_pair<F: ChallengeField>(r: &AddressRound<F>, read: bool, write: bool) -> ([F; 3], [F; 3]) {
     let pairs = r.init_bound.len() / 2;
     let m = r.m;
     // Event `2 j` reads in cycle `j`; event `2 j + 1` is cycle `j`'s write (visit and increment).
@@ -613,7 +597,7 @@ fn address_round_sums_by_pair(r: &AddressRound, read: bool, write: bool) -> ([E;
     }
     bounds.push(pairs);
 
-    let zero = || ([E::ZERO; 3], [E::ZERO; 3]);
+    let zero = || ([F::ZERO; 3], [F::ZERO; 3]);
     par::fold_range(
         bounds.len() - 1,
         1,
@@ -650,18 +634,18 @@ fn address_round_sums_by_pair(r: &AddressRound, read: bool, write: bool) -> ([E;
 
 /// `weight * mem[h & !1]` and `weight * mem[h | 1]` into a round's `(s(0), s(1), lead)`.
 #[inline(always)]
-fn visit_pair(acc: &mut [E; 3], weight: E, parity: usize, v0: E, v1: E) {
-    let p0 = if v0 == E::ZERO { E::ZERO } else { weight * v0 };
-    let p1 = if v1 == E::ZERO { E::ZERO } else { weight * v1 };
+fn visit_pair<F: ChallengeField>(acc: &mut [F; 3], weight: F, parity: usize, v0: F, v1: F) {
+    let p0 = if v0 == F::ZERO { F::ZERO } else { weight * v0 };
+    let p1 = if v1 == F::ZERO { F::ZERO } else { weight * v1 };
     acc[parity] += if parity == 0 { p0 } else { p1 };
     acc[2] += p0 + p1;
 }
 
 /// [`address_round_sums`] as one pass over the cycles in time order.
-fn address_round_sums_serial(r: &AddressRound, read: bool, write: bool) -> ([E; 3], [E; 3]) {
+fn address_round_sums_serial<F: ChallengeField>(r: &AddressRound<F>, read: bool, write: bool) -> ([F; 3], [F; 3]) {
     let m = r.m;
     let mut mem = r.init_bound.to_vec();
-    let (mut rd, mut wr) = ([E::ZERO; 3], [E::ZERO; 3]);
+    let (mut rd, mut wr) = ([F::ZERO; 3], [F::ZERO; 3]);
     for &j in r.order {
         let j = j as usize;
         if read {
@@ -683,14 +667,14 @@ fn address_round_sums_serial(r: &AddressRound, read: bool, write: bool) -> ([E; 
 /// cut into blocks, each block's increments are summed into a dense memory delta in parallel,
 /// the deltas are prefix-summed into each block's starting memory, and the blocks are replayed
 /// in parallel from there.
-fn address_round_sums_by_time(r: &AddressRound, read: bool, write: bool) -> ([E; 3], [E; 3]) {
+fn address_round_sums_by_time<F: ChallengeField>(r: &AddressRound<F>, read: bool, write: bool) -> ([F; 3], [F; 3]) {
     let (m, cells, n) = (r.m, r.init_bound.len(), r.order.len());
     let blocks = (4 * par::threads()).min(n.div_ceil(1 << 10)).max(1);
     let per = n.div_ceil(blocks);
     let range = |b: usize| (b * per).min(n)..((b + 1) * per).min(n);
     let delta = |j: usize| r.write_plain[j].mul_gf64(GF2_64(r.inc[j]));
-    let deltas: Vec<Vec<E>> = par::map_range(blocks, 1, |b| {
-        let mut d = vec![E::ZERO; cells];
+    let deltas: Vec<Vec<F>> = par::map_range(blocks, 1, |b| {
+        let mut d = vec![F::ZERO; cells];
         for &j in &r.order[range(b)] {
             let j = j as usize;
             if r.inc[j] != 0 {
@@ -711,7 +695,7 @@ fn address_round_sums_by_time(r: &AddressRound, read: bool, write: bool) -> ([E;
     par::fold_range(
         blocks,
         1,
-        || ([E::ZERO; 3], [E::ZERO; 3]),
+        || ([F::ZERO; 3], [F::ZERO; 3]),
         |(mut rd, mut wr), b| {
             let mut mem = starts[b].clone();
             for &j in &r.order[range(b)] {
@@ -741,11 +725,11 @@ fn address_round_sums_by_time(r: &AddressRound, read: bool, write: bool) -> ([E;
 }
 
 /// `sum_{j : bit b of addrs[j] is set} weights[j]` for each `b < bits`, in one pass.
-fn address_bit_sums(addrs: &[u32], weights: &[E], bits: usize) -> Vec<E> {
+pub(crate) fn address_bit_sums<F: ChallengeField>(addrs: &[u32], weights: &[F], bits: usize) -> Vec<F> {
     par::fold_range(
         addrs.len(),
         1 << 12,
-        || vec![E::ZERO; bits],
+        || vec![F::ZERO; bits],
         |mut acc, j| {
             let mut a = addrs[j];
             while a != 0 {
@@ -764,11 +748,11 @@ fn address_bit_sums(addrs: &[u32], weights: &[E], bits: usize) -> Vec<E> {
 }
 
 /// `sum_{j : key(j) = h} weights[j]` for `h < buckets`.
-fn bucket_sums(buckets: usize, weights: &[E], key: impl Fn(usize) -> usize + Sync) -> Vec<E> {
+pub(crate) fn bucket_sums<F: ChallengeField>(buckets: usize, weights: &[F], key: impl Fn(usize) -> usize + Sync) -> Vec<F> {
     par::fold_range(
         weights.len(),
         (1 << 12).max(buckets),
-        || vec![E::ZERO; buckets],
+        || vec![F::ZERO; buckets],
         |mut acc, j| {
             acc[key(j)] += weights[j];
             acc
@@ -783,8 +767,8 @@ fn bucket_sums(buckets: usize, weights: &[E], key: impl Fn(usize) -> usize + Syn
 }
 
 /// `weights[j] *= eq(r, bit(j))`.
-pub(crate) fn scale_by_bit(weights: &mut [E], r: E, bit: impl Fn(usize) -> bool + Sync) {
-    let r1 = r + E::ONE;
+pub(crate) fn scale_by_bit<F: ChallengeField>(weights: &mut [F], r: F, bit: impl Fn(usize) -> bool + Sync) {
+    let r1 = r + F::ONE;
     par::for_each_chunk_mut(weights, 1 << 12, |off, part| {
         for (n, w) in part.iter_mut().enumerate() {
             *w *= if bit(off + n) { r } else { r1 };
@@ -881,10 +865,8 @@ pub(crate) fn assemble_claims(params: &TwistParams, pts: &Points, proof: &TwistP
     };
     for i in 0..params.d() {
         digit_claim(ColumnId::Ra(i), i, &pts.r_cycle, proof.ra_evals[i]);
-        if let Some(&value) = proof.wa_evals.get(i) {
-            digit_claim(ColumnId::Wa(i), i, &pts.r_cycle, value);
-        }
-        digit_claim(params.write_digit(i), i, &pts.r2, proof.wa_evals2[i]);
+        digit_claim(ColumnId::Wa(i), i, &pts.r_cycle, proof.wa_evals[i]);
+        digit_claim(ColumnId::Wa(i), i, &pts.r2, proof.wa_evals2[i]);
     }
     for (&column, evals) in params.wide_columns().iter().zip(&proof.orth_evals) {
         let range = digit_range(params, wide_digit(column).1);
@@ -900,22 +882,22 @@ pub(crate) fn assemble_claims(params: &TwistParams, pts: &Points, proof: &TwistP
             claims.push(ColumnClaim { column, point: pts.r_prime.clone(), value });
         }
     }
-    for ((column, y), &value) in word_claim_points(params, pts).into_iter().zip(&proof.lane_evals) {
+    let words = [
+        (ColumnId::Rv, &pts.r_prime),
+        (ColumnId::Wv, &pts.r_prime),
+        (ColumnId::Inc, &pts.r_prime),
+        (ColumnId::Inc, &pts.r2),
+    ];
+    for ((column, y), &value) in words.into_iter().zip(&proof.lane_evals) {
         claims.push(ColumnClaim { column, point: [&pts.lane[..], &y[..]].concat(), value });
     }
     claims
 }
 
-/// The word claims the lane reduction batches, in order: `rv`, `wv`, `inc` at `r'` (only `rv`
-/// with [`TwistParams::shared`]), then `inc` at `r_2`.
-fn word_claim_points<'a>(params: &TwistParams, pts: &'a Points) -> Vec<(ColumnId, &'a [E])> {
-    let at_r_prime: &[ColumnId] = if params.shared { &[ColumnId::Rv] } else { &[ColumnId::Rv, ColumnId::Wv, ColumnId::Inc] };
-    at_r_prime.iter().map(|&c| (c, &pts.r_prime[..])).chain([(ColumnId::Inc, &pts.r2[..])]).collect()
-}
-
 /// Batch the word claims `sum_u X^u lanes[c][u] = values[c]` and reduce them to one multilinear
 /// value per claim at a common lane point. Returns `(sent_rounds, lane_point, sent_evals, clear_evals)`.
-fn prove_lanes_in(lanes: Vec<Vec<E>>, tx: &mut impl TwistTx) -> (Vec<Vec<E>>, Vec<E>, Vec<E>, Vec<E>) {
+/// The lane reduction of `lanes.len()` word claims (four here, two in [`crate::shared`]).
+pub(crate) fn prove_lanes_in(lanes: Vec<Vec<E>>, tx: &mut impl TwistTx) -> (Vec<Vec<E>>, Vec<E>, Vec<E>, Vec<E>) {
     let claims = lanes.len();
     let e = tx.draw_challenges(claims);
     let mut tables = vec![(0..64).map(|u| E::from_gf64(GF2_64(1 << u))).collect()];
@@ -935,7 +917,7 @@ fn prove_lanes_in(lanes: Vec<Vec<E>>, tx: &mut impl TwistTx) -> (Vec<Vec<E>>, Ve
 }
 
 #[cfg(test)]
-pub(crate) fn prove_lanes(lanes: Vec<Vec<E>>, t: &mut BinTranscript) -> (Vec<Vec<E>>, Vec<E>, Vec<E>) {
+pub(crate) fn prove_lanes(lanes: Vec<Vec<E>>, _values: [E; WORD_CLAIMS], t: &mut BinTranscript) -> (Vec<Vec<E>>, Vec<E>, Vec<E>) {
     let (rounds, point, sent, _clear) = prove_lanes_in(lanes, &mut PlainTx(t));
     (rounds, point, sent)
 }
@@ -1023,6 +1005,7 @@ fn prove_with_statement_channel(
     mode: Mode,
 ) -> Result<(TwistProof, Vec<ColumnClaim>), TwistError> {
     params.check()?;
+    params.require_separate()?;
     init.require_public(params)?;
     w.check(params)?;
     let (kappa, tau, d) = (params.log_k, params.log_t, params.d());
@@ -1037,12 +1020,10 @@ fn prove_with_statement_channel(
     let mut laps = Laps::start();
     let eqr = eq_table(&r_prime);
 
-    // The words at `r'`: `rv`, `wv`, `inc`, or `rv` alone with one address per cycle.
-    let mut word_lanes = vec![lane_sums(&w.rv, &eqr)];
-    if !params.shared {
-        word_lanes.extend([lane_sums(&w.wv, &eqr), lane_sums(&w.inc, &eqr)]);
-    }
-    let word_evals: Vec<E> = word_lanes.iter().map(|l| word_of_lanes(l)).collect();
+    let lanes_rv = lane_sums(&w.rv, &eqr);
+    let lanes_wv = lane_sums(&w.wv, &eqr);
+    let lanes_inc = lane_sums(&w.inc, &eqr);
+    let word_evals = [word_of_lanes(&lanes_rv), word_of_lanes(&lanes_wv), word_of_lanes(&lanes_inc)];
 
     let addrs_of = |write: bool| if write { &w.wa[..] } else { &w.ra[..] };
     let q_table = |i: usize, from: usize| -> Vec<E> {
@@ -1069,7 +1050,7 @@ fn prove_with_statement_channel(
         })
         .collect();
 
-    let sent_word_evals = tx.send(b"twist/word-evals", &word_evals);
+    let sent_word_evals: [E; 3] = tx.send(b"twist/word-evals", &word_evals).try_into().expect("three word_evals");
     let sent_orth_lhs = tx.send(b"twist/orth-lhs", &orth_lhs);
     let sent_link_evals = tx.send(b"twist/link-evals", &link_evals);
     let batching = draw_batching_tx(params, mode, tx);
@@ -1078,9 +1059,8 @@ fn prove_with_statement_channel(
     // ---- First sum-check, address rounds. ----
     // `read_w[j] = eq(r', j) eq(bound bits, ra_j)`, `write_w` likewise for `wa_j`, and
     // `write_plain[j] = eq(bound bits, wa_j)` weights the increments applied to the memory.
-    let write_term = batching.write != E::ZERO;
     let mut read_w = eqr.clone();
-    let mut write_w = if write_term { eqr.clone() } else { Vec::new() };
+    let mut write_w = eqr.clone();
     let mut write_plain = vec![E::ONE; big_t];
     let mut init_bound: Vec<E> = (0..1usize << kappa).map(|k| E::from_gf64(GF2_64(init.cell(k)))).collect();
     let mut link_values = link_evals.iter();
@@ -1122,7 +1102,7 @@ fn prove_with_statement_channel(
                 init_bound: &init_bound,
             },
             !mode.drop_read,
-            write_term,
+            !mode.drop_write,
         );
         let quad = |s: &[E; 3], x: E| s[0] + (s[0] + s[1] + s[2]) * x + s[2] * x * x;
 
@@ -1181,9 +1161,7 @@ fn prove_with_statement_channel(
         r_addr.push(r);
 
         scale_by_bit(&mut read_w, r, |j| (w.ra[j] >> m) & 1 == 1);
-        if write_term {
-            scale_by_bit(&mut write_w, r, |j| (w.wa[j] >> m) & 1 == 1);
-        }
+        scale_by_bit(&mut write_w, r, |j| (w.wa[j] >> m) & 1 == 1);
         scale_by_bit(&mut write_plain, r, |j| (w.wa[j] >> m) & 1 == 1);
         init_bound = dsig_binfield::poly::fold(&init_bound, r);
         for ((st, (rounds, link)), lambdas) in wide_states.iter_mut().zip(&wide_rounds).zip(&batching.link) {
@@ -1219,15 +1197,12 @@ fn prove_with_statement_channel(
         }
     }
     drop(write_plain);
-    // With one address per cycle there are no write-digit tables: the write terms are zero.
-    let wd = write_digits(params);
     let mut tables = vec![eqr.clone(), val];
     tables.extend((0..d).map(|i| digit_table(&w.ra, i)));
-    tables.extend((0..wd).map(|i| digit_table(&w.wa, i)));
+    tables.extend((0..d).map(|i| digit_table(&w.wa, i)));
     let (lin_r, lin_w) = wide_coefficients(params, &r_addr, &rho, &sigma, &batching);
     let linear: Vec<(usize, E)> = (0..d)
-        .map(|i| (2 + i, lin_r[i]))
-        .chain((0..wd).map(|i| (2 + d + i, lin_w[i])))
+        .flat_map(|i| [(2 + i, lin_r[i]), (2 + d + i, lin_w[i])])
         .filter(|&(_, c)| c != E::ZERO)
         .collect();
     let (b_read, b_write) = (batching.read, batching.write);
@@ -1236,7 +1211,7 @@ fn prove_with_statement_channel(
         if b_read != E::ZERO {
             rw += b_read * v[2..2 + d].iter().fold(E::ONE, |a, &x| a * x);
         }
-        if b_write != E::ZERO && wd > 0 {
+        if b_write != E::ZERO {
             rw += b_write * v[2 + d..2 + 2 * d].iter().fold(E::ONE, |a, &x| a * x);
         }
         v[0] * (rw * v[1] + linear.iter().fold(E::ZERO, |a, &(i, c)| a + c * v[i]))
@@ -1251,7 +1226,7 @@ fn prove_with_statement_channel(
         bind(&mut tables, r);
     }
     let ra_evals: Vec<E> = (0..d).map(|i| tables[2 + i][0]).collect();
-    let wa_evals: Vec<E> = (0..wd).map(|i| tables[2 + d + i][0]).collect();
+    let wa_evals: Vec<E> = (0..d).map(|i| tables[2 + d + i][0]).collect();
     let val_eval = tables[1][0];
     drop(tables);
     let sent_ra_evals = tx.send(b"twist/ra-evals", &ra_evals);
@@ -1316,9 +1291,10 @@ fn prove_with_statement_channel(
 
     laps.lap("second sum-check");
 
-    // ---- Lane reduction of the word claims. ----
-    word_lanes.push(lane_sums(&w.inc, &eq_table(&r2)));
-    let (lane_rounds, lane, sent_lane_evals, clear_lane_evals) = prove_lanes_in(word_lanes, tx);
+    // ---- Lane reduction of the four word claims. ----
+    let lanes_inc2 = lane_sums(&w.inc, &eq_table(&r2));
+    let (lane_rounds, lane, sent_lane_evals, clear_lane_evals) =
+        prove_lanes_in(vec![lanes_rv, lanes_wv, lanes_inc, lanes_inc2], tx);
 
     laps.lap("lane reduction");
     let clear_proof = TwistProof {
@@ -1381,10 +1357,8 @@ fn assemble_claims_in<A: TwistAlgebra>(
     };
     for i in 0..params.d() {
         digit_claim(ColumnId::Ra(i), i, &pts.r_cycle, &ra_evals[i]);
-        if let Some(value) = wa_evals.get(i) {
-            digit_claim(ColumnId::Wa(i), i, &pts.r_cycle, value);
-        }
-        digit_claim(params.write_digit(i), i, &pts.r2, &wa_evals2[i]);
+        digit_claim(ColumnId::Wa(i), i, &pts.r_cycle, &wa_evals[i]);
+        digit_claim(ColumnId::Wa(i), i, &pts.r2, &wa_evals2[i]);
     }
     for (&column, evals) in params.wide_columns().iter().zip(orth_evals) {
         let range = digit_range(params, wide_digit(column).1);
@@ -1400,8 +1374,14 @@ fn assemble_claims_in<A: TwistAlgebra>(
             claims.push((column, pts.r_prime.clone(), value));
         }
     }
-    for ((column, y), value) in word_claim_points(params, pts).into_iter().zip(lane_evals) {
-        claims.push((column, [&pts.lane[..], y].concat(), value.clone()));
+    let words = [
+        (ColumnId::Rv, &pts.r_prime),
+        (ColumnId::Wv, &pts.r_prime),
+        (ColumnId::Inc, &pts.r_prime),
+        (ColumnId::Inc, &pts.r2),
+    ];
+    for ((column, y), value) in words.into_iter().zip(lane_evals) {
+        claims.push((column, [&pts.lane[..], &y[..]].concat(), value.clone()));
     }
     claims
 }
@@ -1429,6 +1409,7 @@ fn verify_mode_algebra<A: TwistAlgebra>(
     mode: Mode,
 ) -> Result<Vec<(ColumnId, Vec<BinExt>, A::V)>, TwistError> {
     params.check()?;
+    params.require_separate()?;
     init.require_public(params)?;
     if !proof.shape_ok(params) || proof.weak_init_eval.is_some() != mode.free_init {
         return Err(TwistError::Shape);
@@ -1442,10 +1423,9 @@ fn verify_mode_algebra<A: TwistAlgebra>(
     let orth_lhs = a.recv(t, b"twist/orth-lhs", &proof.orth_lhs);
     let link_evals = a.recv(t, b"twist/link-evals", &proof.link_evals);
     let batching = draw_batching(params, mode, t);
-    let mut claim = word_evals[0].clone() * batching.read + wide_claim_in::<A>(&batching, &orth_lhs, &link_evals);
-    if !params.shared {
-        claim = claim + (word_evals[1].clone() + word_evals[2].clone()) * batching.write;
-    }
+    let mut claim = word_evals[0].clone() * batching.read
+        + (word_evals[1].clone() + word_evals[2].clone()) * batching.write
+        + wide_claim_in::<A>(&batching, &orth_lhs, &link_evals);
 
     // First sum-check.
     let mut point = Vec::with_capacity(kappa + tau);
@@ -1470,17 +1450,11 @@ fn verify_mode_algebra<A: TwistAlgebra>(
     let (lin_r, lin_w) = wide_coefficients(params, &r_addr, &rho, &sigma, &batching);
     let mut linear = A::V::from(E::ZERO);
     for i in 0..params.d() {
-        linear = linear + ra_evals[i].clone() * lin_r[i];
-    }
-    for (i, wa) in wa_evals.iter().enumerate() {
-        linear = linear + wa.clone() * lin_w[i];
+        linear = linear + ra_evals[i].clone() * lin_r[i] + wa_evals[i].clone() * lin_w[i];
     }
     let prod_ra = product(a, &ra_evals);
-    let mut rw = prod_ra * batching.read;
-    if !wa_evals.is_empty() {
-        let prod_wa = product(a, &wa_evals);
-        rw = rw + prod_wa * batching.write;
-    }
+    let prod_wa = product(a, &wa_evals);
+    let rw = prod_ra * batching.read + prod_wa * batching.write;
     let rw_val = a.mul(rw, val_eval.clone());
     if !a.zero(claim + (rw_val + linear) * eq_points(&r_prime, &r_cycle)) {
         return Err(TwistError::MainSumcheck);
@@ -1520,8 +1494,8 @@ fn verify_mode_algebra<A: TwistAlgebra>(
     }
 
     // Lane reduction.
-    let e = t.challenge_exts(params.word_claims());
-    let word_values: Vec<A::V> = word_evals.iter().cloned().chain([inc_eval2]).collect();
+    let e = t.challenge_exts(WORD_CLAIMS);
+    let word_values = [word_evals[0].clone(), word_evals[1].clone(), word_evals[2].clone(), inc_eval2];
     let mut claim3 = A::V::from(E::ZERO);
     for (&ec, wv) in e.iter().zip(&word_values) {
         claim3 = claim3 + wv.clone() * ec;
@@ -1557,7 +1531,7 @@ fn verify_mode_algebra<A: TwistAlgebra>(
 
 /// The value a column's multilinear extension must take for `claim` to hold, computed from the
 /// witness. Linear in the column size; for tests and for callers that want to self-check.
-pub fn claim_holds(params: &TwistParams, witness: &TwistWitness, claim: &ColumnClaim) -> bool {
+pub fn claim_holds<F: ChallengeField>(params: &TwistParams, witness: &TwistWitness, claim: &ColumnClaim<F>) -> bool {
     let tau = params.log_t;
     let split = claim.point.len() - tau;
     let eq_cycle = eq_table(&claim.point[split..]);
@@ -1566,14 +1540,33 @@ pub fn claim_holds(params: &TwistParams, witness: &TwistWitness, claim: &ColumnC
             let addrs = if matches!(claim.column, ColumnId::Ra(_)) { &witness.ra } else { &witness.wa };
             if params.is_wide(i) {
                 let eq_digit = eq_table(&claim.point[..split]);
-                (0..1usize << tau).fold(E::ZERO, |a, j| a + eq_cycle[j] * eq_digit[params.digit_of(i, addrs[j])])
+                (0..1usize << tau).fold(F::ZERO, |a, j| a + eq_cycle[j] * eq_digit[params.digit_of(i, addrs[j])])
             } else {
-                (0..1usize << tau).filter(|&j| params.digit_of(i, addrs[j]) == 1).fold(E::ZERO, |a, j| a + eq_cycle[j])
+                (0..1usize << tau).filter(|&j| params.digit_of(i, addrs[j]) == 1).fold(F::ZERO, |a, j| a + eq_cycle[j])
             }
+        }
+        ColumnId::Row => {
+            // Entry `y` of row `j`: the increment's bits, then each digit's stored columns.
+            let eq_row = eq_table(&claim.point[..split]);
+            (0..1usize << tau).fold(F::ZERO, |acc, j| {
+                let mut row = F::ZERO;
+                let mut inc = witness.inc[j];
+                while inc != 0 {
+                    row += eq_row[inc.trailing_zeros() as usize];
+                    inc &= inc - 1;
+                }
+                for i in 0..params.d() {
+                    let v = params.digit_of(i, witness.ra[j]);
+                    if v != 0 {
+                        row += eq_row[params.row_offset(i) + if params.is_wide(i) { v - 1 } else { 0 }];
+                    }
+                }
+                acc + eq_cycle[j] * row
+            })
         }
         ColumnId::RaBit(b) | ColumnId::WaBit(b) => {
             let addrs = if matches!(claim.column, ColumnId::RaBit(_)) { &witness.ra } else { &witness.wa };
-            (0..1usize << tau).filter(|&j| (addrs[j] >> b) & 1 == 1).fold(E::ZERO, |a, j| a + eq_cycle[j])
+            (0..1usize << tau).filter(|&j| (addrs[j] >> b) & 1 == 1).fold(F::ZERO, |a, j| a + eq_cycle[j])
         }
         ColumnId::Rv | ColumnId::Wv | ColumnId::Inc => {
             let words = match claim.column {

@@ -3,7 +3,7 @@
 use dsig_binfield::poly::mle_eval_gf64;
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::merkle::DigestWidth;
-use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinTranscript, ChallengeField, GF2_64};
 
 /// Largest supported one-hot digit width (a digit column has `2^width` bits per cycle).
 pub const MAX_DIGIT_BITS: usize = 12;
@@ -69,6 +69,12 @@ pub enum ColumnId {
     RaBit(usize),
     /// Bit `b` of the write address, as [`ColumnId::RaBit`].
     WaBit(usize),
+    /// The row table of a one-address trace ([`TwistParams::shared`]), its only committed
+    /// column: [`TwistParams::row_vars`] row variables then `log_t` cycle variables. Row `j`
+    /// holds the increment's 64 bits at `0..64`, then each digit's stored columns from
+    /// [`TwistParams::row_offset`]: indicators `1..2^w` of a one-hot digit (value 0 implicit),
+    /// the bit of a one-bit digit; the rest of the row is zero.
+    Row,
 }
 
 /// The claim `column~(point) = value` on the multilinear extension of a committed bit column,
@@ -76,10 +82,10 @@ pub enum ColumnId {
 /// is on the blinded column, whatever the [`ColumnId`]: the point has one more coordinate, last,
 /// for the blinding variable `b`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ColumnClaim {
+pub struct ColumnClaim<E = BinExt> {
     pub column: ColumnId,
-    pub point: Vec<BinExt>,
-    pub value: BinExt,
+    pub point: Vec<E>,
+    pub value: E,
 }
 
 impl TwistParams {
@@ -117,10 +123,11 @@ impl TwistParams {
         Self::with_digits(self.log_k, self.log_t, self.digits.clone()).map(|_| ())
     }
 
-    /// Refuse [`TwistParams::shared`] in a variant that does not support it yet.
+    /// Refuse [`TwistParams::shared`] in the two-address arguments (plain, hiding, continuation);
+    /// one address per cycle is [`crate::prove_shared`] and [`crate::verify_shared`].
     pub(crate) fn require_separate(&self) -> Result<(), TwistError> {
         if self.shared {
-            return Err(TwistError::Params("one address per cycle is not supported by the hiding or continuation variants"));
+            return Err(TwistError::Params("one address per cycle is proved by prove_shared / verify_shared"));
         }
         Ok(())
     }
@@ -151,11 +158,6 @@ impl TwistParams {
             .collect()
     }
 
-    /// The column that carries write-address digit `i`: [`ColumnId::Wa`], or [`ColumnId::Ra`]
-    /// when the write address is the read address.
-    pub fn write_digit(&self, i: usize) -> ColumnId {
-        if self.shared { ColumnId::Ra(i) } else { ColumnId::Wa(i) }
-    }
 
     /// Address bits that lie in a one-hot digit, low first.
     pub fn wide_bits(&self) -> Vec<usize> {
@@ -173,7 +175,7 @@ impl TwistParams {
     /// The committed columns.
     pub fn columns(&self) -> Vec<ColumnId> {
         if self.shared {
-            return (0..self.d()).map(ColumnId::Ra).chain([ColumnId::Inc]).collect();
+            return vec![ColumnId::Row];
         }
         (0..self.d())
             .map(ColumnId::Ra)
@@ -197,15 +199,26 @@ impl TwistParams {
         self.columns().contains(&column)
     }
 
-    /// Word values the prover sends at `r'`: `rv`, `wv`, `inc`; only `rv` when shared.
-    pub fn word_evals_len(&self) -> usize {
-        if self.shared { 1 } else { 3 }
+    /// Stored columns of digit `i` in a one-address row: `2^w - 1` indicators, or one bit.
+    pub fn row_stride(&self, i: usize) -> usize {
+        if self.is_wide(i) { (1 << self.digits[i]) - 1 } else { 1 }
     }
 
-    /// Word claims the lane reduction batches: those of [`TwistParams::word_evals_len`] and `inc` at `r_2`.
-    pub fn word_claims(&self) -> usize {
-        self.word_evals_len() + 1
+    /// Position of digit `i`'s first stored column in a one-address row.
+    pub fn row_offset(&self, i: usize) -> usize {
+        64 + (0..i).map(|i| self.row_stride(i)).sum::<usize>()
     }
+
+    /// Used entries of a one-address row: the increment and the digits' stored columns.
+    pub fn row_used(&self) -> usize {
+        self.row_offset(self.d())
+    }
+
+    /// Row variables of [`ColumnId::Row`]: the used entries rounded up to a power of two.
+    pub fn row_vars(&self) -> usize {
+        self.row_used().next_power_of_two().trailing_zeros() as usize
+    }
+
 
     /// Number of variables of a column.
     pub fn column_vars(&self, column: ColumnId) -> usize {
@@ -219,11 +232,16 @@ impl TwistParams {
             }
             ColumnId::Rv | ColumnId::Wv | ColumnId::Inc => LANE_VARS + self.log_t,
             ColumnId::RaBit(_) | ColumnId::WaBit(_) => self.log_t,
+            ColumnId::Row => self.row_vars() + self.log_t,
         }
     }
 
-    /// Committed bits per cycle over the committed columns.
+    /// Bits per cycle the committed columns store: with [`TwistParams::shared`], the used
+    /// entries of a row (the row pads them to a power of two with zeros).
     pub fn bits_per_cycle(&self) -> usize {
+        if self.shared {
+            return self.row_used();
+        }
         self.columns().iter().map(|&c| 1usize << (self.column_vars(c) - self.log_t)).sum()
     }
 
@@ -453,8 +471,13 @@ impl Init {
 
     /// The multilinear extension of the memory image at an address point (`O(K)` for an image).
     pub fn eval(&self, r_addr: &[BinExt]) -> BinExt {
+        self.eval_in(r_addr)
+    }
+
+    /// [`Init::eval`] over any challenge field.
+    pub fn eval_in<E: ChallengeField>(&self, r_addr: &[E]) -> E {
         match self {
-            Init::Zero => BinExt::ZERO,
+            Init::Zero => E::ZERO,
             Init::Image(words) => {
                 let cells: Vec<GF2_64> = words.iter().map(|&w| GF2_64(w)).collect();
                 mle_eval_gf64(&cells, r_addr)
