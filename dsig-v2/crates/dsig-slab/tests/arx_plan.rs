@@ -1,0 +1,337 @@
+//! A whole RISC-V guest proved as one slab proof: every segment program `rv-arx whole`
+//! (rvlift/lean/RvArxMain.lean, plan definitions in rvlift/lean/RvLift/Arx/Plan.lean) emitted runs
+//! on its own [`ArxCo`] over all of that segment's instances, under one commitment; the plan's links
+//! (an input word is a constant or an output word of an earlier instance) are the slab's
+//! [`Wiring`], and so are its pins (each condition output is `1`, each output byte the public
+//! output's); one opening. The receiver here builds the same coprocessors and wiring from the plan
+//! directory; the plan is what `RvLift.Arx.expand` computes from the ELF.
+//!
+//! ```text
+//! ARX_PLAN=<dir with plan.txt and seg*.arxp>
+//! ARX_FLOOR_TARGET=everyday80|classical128  ARX_FLOOR_DEST=chain|offchain  ARX_FLOOR_RATE=1..4  ARX_FLOOR_TRIALS=2
+//! ARX_FLOOR_OPEN=direct|batch  ARX_PLAN_PARTS=6 (instances rounded to a 2^(1-parts) of their power of two)
+//! DSIG_THREADS=1 cargo test -p dsig-slab --test arx_plan -- --ignored --nocapture
+//! ```
+
+use std::time::Instant;
+
+use dsig_binfield::pcs::BinPcsParams;
+use dsig_binfield::pcs_plan::Destination;
+use dsig_binfield::{BinTarget, BinTranscript};
+use dsig_field::rng::XofRng;
+use dsig_slab::arx::{ArxCo, ArxProgram};
+use dsig_slab::{Layout, SlabProver, SlabVerifier, Wiring};
+
+/// Where an input word comes from.
+#[derive(Clone, Copy, Debug)]
+enum Link {
+    Const(u64),
+    /// Output `q` of instance `k`.
+    Out(usize, usize),
+}
+
+struct Inst {
+    seg: usize,
+    links: Vec<Link>,
+    pins: Vec<(usize, u64)>,
+}
+
+struct Plan {
+    /// Per segment its program (`None` for a segment with nothing to prove) and its instructions
+    /// per instance times instances.
+    progs: Vec<Option<ArxProgram>>,
+    instructions: usize,
+    insts: Vec<Inst>,
+}
+
+fn hex(s: &str) -> u64 {
+    u64::from_str_radix(s, 16).unwrap_or_else(|_| panic!("hex {s}"))
+}
+
+fn parse(dir: &str) -> Plan {
+    let text = std::fs::read_to_string(format!("{dir}/plan.txt")).expect("plan.txt");
+    let mut progs = Vec::new();
+    let mut insts = Vec::new();
+    let mut instructions = 1; // the exit call
+    for line in text.lines() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        match t.first() {
+            Some(&"seg") => {
+                let field = |name: &str| t.iter().position(|x| *x == name).map(|i| t[i + 1]).unwrap_or_else(|| panic!("seg {name}"));
+                let n: usize = field("n").parse().expect("n");
+                let reps: usize = field("reps").parse().expect("reps");
+                instructions += n * reps;
+                let prog = field("prog");
+                progs.push((prog != "none").then(|| {
+                    let bytes = std::fs::read(format!("{dir}/{prog}")).expect("a segment program");
+                    ArxProgram::from_bytes(&bytes).expect("an emitted program")
+                }));
+            }
+            Some(&"inst") => {
+                let seg = t[3].parse().expect("seg");
+                let at = t.iter().position(|x| *x == "pins").expect("pins");
+                let links = t[5..at]
+                    .iter()
+                    .map(|l| match l.split(':').collect::<Vec<_>>()[..] {
+                        ["c", v] => Link::Const(hex(v)),
+                        ["o", k, q] => Link::Out(k.parse().expect("k"), q.parse().expect("q")),
+                        _ => panic!("link {l}"),
+                    })
+                    .collect();
+                let pins = t[at + 1..]
+                    .iter()
+                    .map(|p| {
+                        let (q, v) = p.split_once('=').expect("q=v");
+                        (q.parse().expect("q"), hex(v))
+                    })
+                    .collect();
+                insts.push(Inst { seg, links, pins });
+            }
+            _ => {}
+        }
+    }
+    Plan { progs, instructions, insts }
+}
+
+/// Strided runs of `(src, dst)` word copies, in order: a run continues while both positions move
+/// by the same strides.
+fn copy_runs(pairs: &[(usize, usize)], w: &mut Wiring) -> usize {
+    let mut runs = 0;
+    let mut i = 0;
+    while i < pairs.len() {
+        let (s0, d0) = pairs[i];
+        let mut count = 1;
+        if i + 1 < pairs.len() {
+            let (ss, ds) = (pairs[i + 1].0.wrapping_sub(s0), pairs[i + 1].1.wrapping_sub(d0));
+            while i + count < pairs.len()
+                && pairs[i + count].0 == s0.wrapping_add(count.wrapping_mul(ss))
+                && pairs[i + count].1 == d0.wrapping_add(count.wrapping_mul(ds))
+            {
+                count += 1;
+            }
+            w.equal_strided(s0, ss, d0, ds, count, 64);
+        } else {
+            w.equal_run(s0, d0, 64);
+        }
+        runs += 1;
+        i += count;
+    }
+    runs
+}
+
+/// Runs of fixed words at one stride.
+fn fix_runs(fixed: &[(usize, u64)], w: &mut Wiring) -> usize {
+    let mut runs = 0;
+    let mut i = 0;
+    while i < fixed.len() {
+        let (p0, _) = fixed[i];
+        let mut count = 1;
+        let stride = if i + 1 < fixed.len() { fixed[i + 1].0.wrapping_sub(p0) } else { 0 };
+        if stride > 0 && stride % 64 == 0 {
+            while i + count < fixed.len() && fixed[i + count].0 == p0 + count * stride {
+                count += 1;
+            }
+        }
+        if count == 1 {
+            w.fix_word(p0, fixed[i].1, 64);
+        } else {
+            w.fix_word_slice(p0, stride / 64, fixed[i..i + count].iter().map(|f| f.1).collect());
+        }
+        runs += 1;
+        i += count;
+    }
+    runs
+}
+
+#[test]
+#[ignore = "benchmark; run with ARX_PLAN set"]
+fn whole_guest_one_proof() {
+    let dir = std::env::var("ARX_PLAN").expect("ARX_PLAN=<rv-arx whole output directory>");
+    let env = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
+    let target = match env("ARX_FLOOR_TARGET").as_deref() {
+        None | Some("classical128") => BinTarget::Classical128,
+        Some("everyday80") => BinTarget::Everyday80,
+        Some(o) => panic!("ARX_FLOOR_TARGET={o}"),
+    };
+    let dest = match env("ARX_FLOOR_DEST").as_deref() {
+        None | Some("chain") => Destination::Chain,
+        Some("offchain") => Destination::Offchain,
+        Some(o) => panic!("ARX_FLOOR_DEST={o}"),
+    };
+    let rate: Option<usize> = env("ARX_FLOOR_RATE").map(|v| v.parse().expect("rate"));
+    let trials: usize = env("ARX_FLOOR_TRIALS").map_or(2, |v| v.parse().expect("trials"));
+    let direct = match env("ARX_FLOOR_OPEN").as_deref() {
+        None | Some("direct") => true,
+        Some("batch") => false,
+        Some(o) => panic!("ARX_FLOOR_OPEN={o}"),
+    };
+
+    let plan = parse(&dir);
+    // each instance's segment-local index
+    let mut count = vec![0usize; plan.progs.len()];
+    let local: Vec<usize> = plan
+        .insts
+        .iter()
+        .map(|x| {
+            count[x.seg] += 1;
+            count[x.seg] - 1
+        })
+        .collect();
+    // Each program's instances rounded up to a multiple of a 32nd of their leading power of two (at
+    // most six parts), so a program whose count is just under a power of two does not double the
+    // table; ARX_PLAN_PARTS=4 for `ArxCo::capacity` (an eighth).
+    let fine = env("ARX_PLAN_PARTS").map_or(6, |v| v.parse().expect("parts"));
+    let caps: Vec<usize> = plan
+        .progs
+        .iter()
+        .zip(&count)
+        .map(|(p, &c)| {
+            p.as_ref().map_or(0, |p| {
+                assert_eq!(p.width, 64, "64-bit programs");
+                let top = c.max(1).ilog2() as usize;
+                c.max(1).next_multiple_of(1usize << top.saturating_sub(fine - 1))
+            })
+        })
+        .collect();
+    let mut named: Vec<(String, usize)> = Vec::new();
+    for (s, p) in plan.progs.iter().enumerate() {
+        if let Some(p) = p {
+            named.extend(ArxCo::segments(p, &format!("arx{s}"), caps[s]));
+        }
+    }
+    let named_ref: Vec<(&str, usize)> = named.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+    let layout = Layout::new(&named_ref).expect("a layout");
+    let cos: Vec<Option<ArxCo>> = plan
+        .progs
+        .iter()
+        .enumerate()
+        .map(|(s, p)| p.as_ref().map(|p| ArxCo::in_layout(p, &layout, &format!("arx{s}"), caps[s]).expect("a coprocessor")))
+        .collect();
+    let pos = |s: usize, i: usize, word: usize| cos[s].as_ref().expect("a program").word_position(&layout, i, word, 0);
+
+    // the wiring and pins, from the plan alone (the receiver's side)
+    let mut copies: Vec<Vec<(usize, usize)>> = vec![Vec::new(); 64];
+    let mut fixed: Vec<Vec<(usize, u64)>> = vec![Vec::new(); 64];
+    let mut links = 0;
+    for (k, x) in plan.insts.iter().enumerate() {
+        let Some(co) = cos[x.seg].as_ref() else { continue };
+        for (j, l) in x.links.iter().enumerate() {
+            let dst = pos(x.seg, local[k], j);
+            match *l {
+                Link::Const(v) => fixed[j % 64].push((dst, v)),
+                Link::Out(k2, q) => {
+                    let s2 = plan.insts[k2].seg;
+                    let src = pos(s2, local[k2], cos[s2].as_ref().expect("a program").output_word(q));
+                    copies[j % 64].push((src, dst));
+                    links += 1;
+                }
+            }
+        }
+        for &(q, v) in &x.pins {
+            fixed[(32 + q) % 64].push((pos(x.seg, local[k], co.output_word(q)), v));
+        }
+    }
+    let mut wiring = Wiring::default();
+    let copy_runs_n: usize = copies.iter().map(|c| copy_runs(c, &mut wiring)).sum();
+    let fix_runs_n: usize = fixed.iter().map(|f| fix_runs(f, &mut wiring)).sum();
+
+    let params = {
+        let p = BinPcsParams::for_destination(layout.committed_vars(), target, dest).expect("a plan row");
+        match rate {
+            None => p,
+            Some(r) => BinPcsParams::new_with_pow(layout.committed_vars(), r, 5, target, p.pow_bits).expect("parameters"),
+        }
+    };
+    println!(
+        "plan {dir}: {} instructions, {} instances, {} programs, table 2^{} bits, {links} links in {copy_runs_n} runs, {fix_runs_n} fixed runs, instances {caps:?}, [{target:?} {dest:?} rate 1/{} {} queries {} pow bits]",
+        plan.instructions,
+        plan.insts.len(),
+        plan.progs.iter().filter(|p| p.is_some()).count(),
+        layout.committed_vars(),
+        1usize << params.log_inv_rate,
+        params.queries,
+        params.pow_bits
+    );
+
+    let mut best: Option<[f64; 7]> = None;
+    let mut bytes = 0;
+    for trial in 0..=trials {
+        let t0 = Instant::now();
+        // witness: every instance's outputs, in order; then each program's table segment
+        let mut outs: Vec<Vec<u64>> = Vec::with_capacity(plan.insts.len());
+        let mut inputs: Vec<Vec<Vec<u64>>> =
+            plan.progs.iter().zip(&caps).map(|(p, &c)| p.as_ref().map_or(Vec::new(), |p| vec![vec![0; p.inputs]; c])).collect();
+        for (k, x) in plan.insts.iter().enumerate() {
+            let Some(p) = plan.progs[x.seg].as_ref() else {
+                outs.push(Vec::new());
+                continue;
+            };
+            let inp: Vec<u64> = x
+                .links
+                .iter()
+                .map(|l| match *l {
+                    Link::Const(v) => v,
+                    Link::Out(k2, q) => outs[k2][q],
+                })
+                .collect();
+            let o = p.outputs_of(&inp);
+            for &(q, v) in &x.pins {
+                assert_eq!(o[q], v, "instance {k}: output {q} is not the pinned value");
+            }
+            inputs[x.seg][local[k]] = inp;
+            outs.push(o);
+        }
+        let mut words = vec![0u64; layout.words()];
+        for (s, co) in cos.iter().enumerate() {
+            if let Some(co) = co {
+                co.fill(&layout, &inputs[s], &mut words);
+            }
+        }
+        let witness = t0.elapsed().as_secs_f64();
+        assert!(wiring.holds(&dsig_slab::Bits { layout: &layout, words: &words }), "the witness satisfies the wiring");
+
+        let mut rng = XofRng::from_seed([7; 32]);
+        let mut tp = BinTranscript::new(b"rvlift-guest");
+        let t0 = Instant::now();
+        let mut sp = SlabProver::commit_with_params(layout.clone(), words, params.clone(), b"s", &mut tp).expect("commits");
+        let commit = t0.elapsed().as_secs_f64();
+        let t0 = Instant::now();
+        let proofs: Vec<_> = cos.iter().flatten().map(|co| sp.run(co, &mut rng, &mut tp).expect("proves")).collect();
+        let run = t0.elapsed().as_secs_f64();
+        let t0 = Instant::now();
+        let wproof = sp.run(&wiring, &mut rng, &mut tp).expect("the wiring proves");
+        let wire = t0.elapsed().as_secs_f64();
+        let t0 = Instant::now();
+        let opening = if direct { sp.open_direct(&mut tp) } else { sp.open(&mut tp) }.expect("opens");
+        let open = t0.elapsed().as_secs_f64();
+        bytes = opening.to_bytes().len() + proofs.iter().map(|p| p.to_bytes().len()).sum::<usize>() + wproof.to_bytes().len();
+
+        let t0 = Instant::now();
+        let mut tv = BinTranscript::new(b"rvlift-guest");
+        let mut sv = SlabVerifier::new_with_params(layout.clone(), &opening.commitment, params.clone(), b"s", &mut tv).expect("binds");
+        for (co, p) in cos.iter().flatten().zip(&proofs) {
+            sv.run(co, p, &mut tv).expect("a program's instances verify");
+        }
+        sv.run(&wiring, &wproof, &mut tv).expect("the links and pins verify");
+        if direct { sv.finish_direct(&opening, &mut tv) } else { sv.finish(&opening, &mut tv) }.expect("the opening verifies");
+        let verify = t0.elapsed().as_secs_f64();
+        let t = [witness, commit, run, wire, open, witness + commit + run + wire + open, verify];
+        eprintln!("[plan] trial {trial}: prove {:.4} s", t[5]);
+        if trial > 0 && best.is_none_or(|b| t[5] < b[5]) {
+            best = Some(t);
+        }
+    }
+    let t = best.expect("a trial");
+    println!(
+        "guest one proof: prove {:.4} s = witness {:.4} + commit {:.4} + programs {:.4} + wiring {:.4} + open {:.4}; {:.3} us per instruction = {:.2} MHz; verify {:.1} ms; proof {bytes} B",
+        t[5],
+        t[0],
+        t[1],
+        t[2],
+        t[3],
+        t[4],
+        t[5] / plan.instructions as f64 * 1e6,
+        plan.instructions as f64 / t[5] / 1e6,
+        t[6] * 1e3
+    );
+}
