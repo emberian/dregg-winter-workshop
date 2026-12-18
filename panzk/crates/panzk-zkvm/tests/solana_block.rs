@@ -57,7 +57,8 @@ use dsig_binfield::BinTarget;
 use dsig_field::rng::XofRng;
 use dsig_sidecar::basefold::CircleP256Profile;
 use dsig_sidecar::bls12381::alpenglow::{FastCertificate, rank_map, solcap_rows};
-use dsig_sidecar::bls12381::{BlsCertificate, BlsCertificatePublic, BlsEpoch, G2Coords, g2_from_uncompressed, parse_witnesses};
+use dsig_sidecar::bls12381::witness::pairing_copy;
+use dsig_sidecar::bls12381::{cert_copies as cert_copies_of, BlsCertificate, BlsCertificatePublic, BlsEpoch, G2Coords, g2_from_uncompressed, parse_witnesses};
 use dsig_sidecar::ed25519;
 use dsig_sidecar::fields::{Fp25519, FpBls381};
 use dsig_slab::slab_circuit::{
@@ -219,12 +220,13 @@ fn finality(slot: u64, rows: &mut Vec<Row>) {
     let t = Instant::now();
     let prover = BlsCertificate::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
     let cert_setup = t.elapsed().as_secs_f64() * 1e3;
-    let cert_copies =
-        parse_witnesses(&sidecar_circuit(&format!("alpenglow_cert_{certified}_notarize.wit")), prover.cert.circuit.in_size).unwrap();
-    let pairing_copy =
-        parse_witnesses(&sidecar_circuit(&format!("alpenglow_pairing_{certified}_notarize.wit")), prover.pairing.circuit.in_size)
-            .unwrap()
-            .remove(0);
+    // The certificate's input vectors, computed here as a prover would every slot: the copies
+    // chained over the epoch's decoded table by the footer's bits (`bls12381::cert_copies`), and
+    // the pairing copy for the footer's signature, `H` and the chain's end (`witness::pairing_copy`).
+    let t = Instant::now();
+    let (cert_copies, end) = cert_copies_of(&key_copies, &cert.bits);
+    let pairing_copy = pairing_copy(&cert.sig, &hash_to_g2(&cert.payload()), &[end[1], end[2]]).expect("the signature decodes");
+    let cw_ms = t.elapsed().as_secs_f64() * 1e3;
     reset_peak();
     let t = Instant::now();
     let (_, cproof) = in_sidecar_scope(|| prover.prove::<FpBls381>(&tstate, &cert_copies, &pairing_copy, &mut rng).unwrap());
@@ -283,13 +285,13 @@ fn finality(slot: u64, rows: &mut Vec<Row>) {
         part: "finality: certificate witnesses",
         statement: "Dsig.Sidecar.Bls.Cert.Witness.chain; Dsig.Sidecar.Bls.PairingWitness",
         instances: format!("{n} certificate copies and one pairing copy"),
-        status: Status::Outside,
-        prove_ms: None,
+        status: if own.is_some() { Status::Proved } else { Status::StandIn },
+        prove_ms: Some(cw_ms),
         verify_ms: None,
         bytes: None,
         peak_mb: None,
-        core_s: 55.7 / 2.0,
-        note: "alpenglow-cert-emit wrote the epoch's key copies and two certificates' in 55.7 s (Mac): at most half of that a certificate".into(),
+        core_s: cw_ms / 1e3,
+        note: "bls12381::cert_copies and witness::pairing_copy on one thread (the epoch's key copies are alpenglow_keys_1117.wit, once per epoch)".into(),
     });
 }
 
@@ -873,8 +875,12 @@ fn one_slot_every_part() {
 struct SlotWork<'a> {
     cert: &'a BlsCertificate,
     table: &'a dsig_sidecar::sidecar::TableState<FpBls381>,
-    cert_copies: Vec<Vec<FpBls381>>,
-    pairing_copy: Vec<FpBls381>,
+    /// The epoch's key copies and the slot's certificate (bits, signature, `H`), whose input
+    /// vectors each proof computes again.
+    key_copies: &'a [Vec<FpBls381>],
+    cert_bits: Vec<bool>,
+    cert_sig: [u8; 96],
+    cert_h: G2Coords,
     /// The signature batches: each prover and its signatures (key, signature, message), whose
     /// input vectors each proof computes again.
     sigs: Vec<(dsig_sidecar::sidecar::Sidecar<Fp25519>, Vec<([u8; 32], [u8; 64], Vec<u8>)>)>,
@@ -927,7 +933,9 @@ impl SlotWork<'_> {
             }
         };
         let (cproof, sproofs) = in_sidecar_scope(|| {
-            let (_, cproof) = self.cert.prove::<FpBls381>(self.table, &self.cert_copies, &self.pairing_copy, &mut rng).unwrap();
+            let (copies, end) = cert_copies_of(self.key_copies, &self.cert_bits);
+            let pairing = pairing_copy(&self.cert_sig, &self.cert_h, &[end[1], end[2]]).expect("the signature decodes");
+            let (_, cproof) = self.cert.prove::<FpBls381>(self.table, &copies, &pairing, &mut rng).unwrap();
             ms[0] = lap();
             let sproofs: Vec<_> = self
                 .sigs
@@ -1018,6 +1026,9 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
     let (certified, carrier) = CERTIFICATES.iter().find(|c| c.0 == slot).copied().unwrap_or(CERTIFICATES[0]);
     let (_, stakes) = solcap_rows(&repo(&format!("consensus/helius/mainnet/block-{carrier}.footer.solcap"))).unwrap();
     let n = rank_map(&stakes).len();
+    let footer = String::from_utf8(repo(&format!("consensus/helius/mainnet/block-{carrier}.footer.json"))).unwrap();
+    let fast = FastCertificate::from_footer(&footer, n).unwrap();
+    assert_eq!(fast.slot, certified);
     let profile = CircleP256Profile::Everyday80;
     let epoch = BlsEpoch::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
     let key_copies = parse_witnesses(&sidecar_circuit("alpenglow_keys_1117.wit"), epoch.keys.circuit.in_size).unwrap();
@@ -1045,10 +1056,10 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
     let work = SlotWork {
         cert: &cert,
         table: &table,
-        cert_copies: parse_witnesses(&sidecar_circuit(&format!("alpenglow_cert_{certified}_notarize.wit")), cert.cert.circuit.in_size).unwrap(),
-        pairing_copy: parse_witnesses(&sidecar_circuit(&format!("alpenglow_pairing_{certified}_notarize.wit")), cert.pairing.circuit.in_size)
-            .unwrap()
-            .remove(0),
+        key_copies: &key_copies,
+        cert_h: hash_to_g2(&fast.payload()),
+        cert_bits: fast.bits,
+        cert_sig: fast.sig,
         sigs: {
             let mut parts = 1;
             while ed25519::batch::<Fp25519>(sigs.len().div_ceil(parts), profile, dsig_sidecar::Destination::Offchain).is_err() {
