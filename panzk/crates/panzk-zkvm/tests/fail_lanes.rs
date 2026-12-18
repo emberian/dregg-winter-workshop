@@ -1,6 +1,6 @@
 //! The four failing transactions of mainnet slot 482,658,242 that take one path (indices 104, 244,
 //! 528 and 56: the first program stops after 357 instructions and returns 1), proved as lanes of
-//! one template, with the lane form's three multiplication rows proved by a strided multiplier
+//! one template, with the lane form's two multiplication rows proved by a strided multiplier
 //! over the lane segment.
 //!
 //! `lake exe solana-lift-mixed lift solana-lift/vectors/slot482658242/tx{104,244,528,56}-run0.bin
@@ -9,8 +9,9 @@
 //! take one path of one shape and that each record is the run the path describes (steps, register
 //! 0, units left), lowers the path's 60 conditions and its register 0 (Lean
 //! `SolanaLift.Path.exitSpec`, which keeps the 47 conditions no other implies, `pruneConds`;
-//! `pathCircuit?`: 138 words, 118 AND rows, 3 multiplication rows) and writes the lane form
-//! (`laneForm`: 125 words, 110 AND rows, the 3 multiplication rows on bare lane words; stride 128)
+//! `pathCircuit?`: 136 words, 118 AND rows, 2 multiplication rows: the product by the constant 9
+//! is a shift and one addition, `SolanaLift.Path.mulOpW`) and writes the lane form (`laneForm`:
+//! 123 words, 110 AND rows, the 2 multiplication rows on bare lane words; stride 128)
 //! as `tx104_run0.slbc`, `.keep`, `.forms`, with `withOne` of the circuit and its definitions
 //! (`_plain.slbc`, `.slrn`: the multiplication rows' words by `Def.mul`, the division's quotient
 //! and remainder by `Def.div`) and the four runs' atom values (`.lanes`).
@@ -24,7 +25,8 @@
 //!
 //! Lane `u` is run `u % 4` of the four transactions.
 //!
-//! Measured 2026-12-17 23:26-23:32 on persvati, one thread, bench mode on CPU 1 at 4.0 GHz (load of
+//! Measured 2026-12-17 23:26-23:32, before the product by 9 became a shift and an addition (it was
+//! then the third multiplication row) on persvati, one thread, bench mode on CPU 1 at 4.0 GHz (load of
 //! the other cores 1.6-8.9), sources of be693efe9 with this test's working tree, best of three
 //! (`LANES_TARGET`, `LANES_HIDING`). Lane form 125 words (stride 128), 110 rows, 3 multiplication
 //! rows; with the multiplier's mask segment the table is 2^30 bits at 65,536 lanes.
@@ -65,7 +67,7 @@ impl FailLanes {
     fn load() -> Self {
         let c = LoadedSlabCircuit::from_slbc_bytes(SLBC).unwrap();
         let mul = c.word_and_mul_rows().expect("the lane form has AND rows and bare-word multiplication rows only");
-        assert_eq!(mul.len(), 3);
+        assert_eq!(mul.len(), 2);
         assert_eq!(c.pub_io_len(), 0);
         let forms = port_forms(FORMS);
         let p = forms.len() - 1;

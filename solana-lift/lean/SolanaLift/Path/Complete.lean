@@ -14,7 +14,8 @@ gadget, stated and proved here.
 state hold, the result is scoped, and `Post` holds of the result. A gadget that commits words
 sets each to the value its defining row gives: the carries of a sum (`carryWord`,
 `carryRow_holds`), an AND, the halves of a product (`mulL_comp`), and the quotient and remainder
-of a division (`divW_comp`, the advice `Dsig.Compiler.SlabCall.Def.div` computes). The rows that
+of a division (`divW_comp`, the advice `Dsig.Compiler.SlabCall.Def.div` computes); a product by a
+constant is carry rows (`mulOpW_comp`). The rows that
 check rather than define (the carry's top bit, an equality) hold because their precondition says
 the checked fact is true, or, inside an expression, because the gadget's own words make it true
 for every input (`divW`'s `hi = 0`, `r < d`). What a completed builder's outputs evaluate to is not
@@ -642,6 +643,78 @@ theorem mulL_comp (a b : SlabLin) :
   rw [Nat.mod_eq_of_lt hlt]
   omega
 
+/-! ## Products by a constant -/
+
+theorem bareW_comp (x : SlabLin) :
+    SlabComp (bareW x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
+  unfold bareW
+  split
+  · exact SlabComp.pure' _ fun _ _ h => h
+  · exact SlabComp.bind' (asWordW_comp x) fun _ => SlabComp.pure' _ fun _ _ h => LinLt.word h
+
+theorem shlW_comp (s : Nat) (x : SlabLin) :
+    SlabComp (shlW s x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
+  unfold shlW
+  split
+  · exact SlabComp.pure' _ fun _ _ h => h
+  · exact shiftW_comp _ x
+
+theorem addSubW_comp (p : Bool) (acc t : SlabLin) :
+    SlabComp (addSubW p acc t) (fun n _ => LinLt n acc ∧ LinLt n t) (fun n _ r => LinLt n r) := by
+  unfold addSubW
+  split
+  · exact add64_comp acc t
+  · exact sub64_comp acc t
+
+theorem signW_comp (p : Bool) (t : SlabLin) :
+    SlabComp (signW p t) (fun n _ => LinLt n t) (fun n _ r => LinLt n r) := by
+  unfold signW
+  split
+  · exact SlabComp.pure' _ fun _ _ h => h
+  · exact (sub64_comp SlabLin.zero t).pre fun n _ h => ⟨LinLt.zero n, h⟩
+
+theorem accDigits_comp (x : SlabLin) :
+    ∀ (acc : SlabLin) (ds : List (Nat × Bool)),
+    SlabComp (accDigits x acc ds) (fun n _ => LinLt n x ∧ LinLt n acc) (fun n _ r => LinLt n r)
+  | acc, [] => SlabComp.pure' _ fun _ _ h => h.2
+  | acc, (s, p) :: ds => by
+    unfold accDigits
+    refine SlabComp.bind' (((shlW_comp s x).frame ((stable_linLt x).and (stable_linLt acc))).pre
+      fun _ _ h => ⟨h.1, h⟩) fun t => ?_
+    refine SlabComp.bind' (((addSubW_comp p acc t).frame (stable_linLt x)).pre
+      fun _ _ h => ⟨⟨h.2.2, h.1⟩, h.2.1⟩) fun a => ?_
+    exact (accDigits_comp x a ds).pre fun _ _ h => ⟨h.2, h.1⟩
+
+theorem sumDigits_comp (x : SlabLin) :
+    ∀ (ds : List (Nat × Bool)),
+    SlabComp (sumDigits x ds) (fun n _ => LinLt n x) (fun n _ r => LinLt n r)
+  | [] => SlabComp.pure' _ fun n _ _ => LinLt.zero n
+  | (s, p) :: ds => by
+    unfold sumDigits
+    refine SlabComp.bind' (((shlW_comp s x).frame (stable_linLt x)).pre fun _ _ h => ⟨h, h⟩)
+      fun t => ?_
+    refine SlabComp.bind' (((signW_comp p t).frame (stable_linLt x)).pre fun _ _ h => h)
+      fun a => ?_
+    exact (accDigits_comp x a ds).pre fun _ _ h => ⟨h.2, h.1⟩
+
+theorem mulDigitsW_comp (x : SlabLin) (ds : List (Nat × Bool)) :
+    SlabComp (mulDigitsW x ds) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
+  unfold mulDigitsW
+  refine SlabComp.bind' ?_ fun b => sumDigits_comp b ds
+  unfold baseW
+  split
+  · exact bareW_comp x
+  · exact SlabComp.pure' _ fun _ _ h => h
+
+/-- A product `mulOpW` lowers is completed for every value of its operands. -/
+theorem mulOpW_comp (n : Nat) (x y : SlabLin) (ak bk : Option UInt64) :
+    SlabComp (mulOpW n x y ak bk) (fun n _ => LinLt n x ∧ LinLt n y) (fun n _ r => LinLt n r) := by
+  unfold mulOpW
+  split
+  · exact (mulDigitsW_comp x _).pre fun _ _ h => h.1
+  · exact (mulDigitsW_comp y _).pre fun _ _ h => h.2
+  · exact SlabComp.bind' (mulL_comp x y) fun _ => SlabComp.pure' _ fun _ _ h => h.1
+
 /-! ## Division -/
 
 section Div
@@ -863,15 +936,15 @@ theorem SlabComp.then2 {α β : Type} {m : SlabM α} {k : α → SlabM β} {x : 
   SlabComp.bind' (hm.frame (stable_linLt x)) hk
 
 theorem alu64W_comp (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
-    (bk : Option UInt64) :
-    SlabComp (alu64W ver imm op x y bk) (fun n _ => LinLt n x ∧ LinLt n y)
+    (ak bk : Option UInt64) :
+    SlabComp (alu64W ver imm op x y ak bk) (fun n _ => LinLt n x ∧ LinLt n y)
       (fun n _ r => LinLt n r) := by
   cases op <;> simp only [alu64W]
   · exact add64_comp x y
   · split
     · exact (sub64_comp y x).pre fun _ _ h => ⟨h.2, h.1⟩
     · exact sub64_comp x y
-  · exact SlabComp.bind' (mulL_comp x y) fun _ => SlabComp.pure' _ fun _ _ h => h.1
+  · exact mulOpW_comp 64 x y ak bk
   · refine ((SlabComp.then2 (zextIf_comp _ y) fun d => ?_).pre fun _ _ h => ⟨h.2, h.1⟩)
     exact SlabComp.bind' ((divMod1_comp x d).pre fun _ _ h => ⟨h.2, h.1⟩) fun _ =>
       SlabComp.pure' _ fun _ _ h => h.1
@@ -896,18 +969,18 @@ theorem alu64W_comp (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
     exact (orL_comp x u).pre fun _ _ h => ⟨h.2, h.1⟩
 
 theorem alu32W_comp (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
-    (bk : Option UInt64) :
-    SlabComp (alu32W ver imm op x y bk) (fun n _ => LinLt n x ∧ LinLt n y)
+    (ak bk : Option UInt64) :
+    SlabComp (alu32W ver imm op x y ak bk) (fun n _ => LinLt n x ∧ LinLt n y)
       (fun n _ r => LinLt n r) := by
   cases op <;> simp only [alu32W]
   · exact SlabComp.bind' (add64_comp x y) fun t => ext32L_comp _ t
   · split
     · exact SlabComp.bind' ((sub64_comp y x).pre fun _ _ h => ⟨h.2, h.1⟩) fun t => ext32L_comp _ t
     · exact SlabComp.bind' (sub64_comp x y) fun t => ext32L_comp _ t
-  · refine SlabComp.bind' (mulL_comp x y) fun p => ?_
+  · refine SlabComp.bind' (mulOpW_comp 32 x y ak bk) fun p => ?_
     split
-    · exact (zextL_comp p.1).pre fun _ _ h => h.1
-    · exact (ext32L_comp _ p.1).pre fun _ _ h => h.1
+    · exact zextL_comp p
+    · exact ext32L_comp _ p
   · refine ((SlabComp.then2 (zextL_comp x) fun x' => ?_).pre fun _ _ h => h)
     refine SlabComp.bind' (((zextL_comp y).frame (stable_linLt x')).pre
       fun _ _ h => ⟨h.2, h.1⟩) fun y' => ?_

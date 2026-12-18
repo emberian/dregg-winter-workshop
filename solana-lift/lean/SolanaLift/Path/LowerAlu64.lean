@@ -1,17 +1,18 @@
 import SolanaLift.Path.LowerBytes
+import SolanaLift.Path.LowerMul
 import Dsig.Compiler.SlabDiv
 
 /-!
 # 64-bit ALU operations as word circuits
 
-`alu64W ver imm op x y bk` lowers `evalAlu64 ver op imm a b` for operand forms `x`, `y` holding
-`a`, `b`; `bk` is `b` when the second operand is a constant (`constOf`). `alu64W_sound` states
+`alu64W ver imm op x y ak bk` lowers `evalAlu64 ver op imm a b` for operand forms `x`, `y` holding
+`a`, `b`; `ak`, `bk` are `a`, `b` when the operand is a constant (`constOf`). `alu64W_sound` states
 the result for every witness satisfying the emitted rows, when `alu64Lowered op bk`.
 
 | op            | cost                                     |
 |---------------|------------------------------------------|
 | `add`, `sub`, `neg` | 1 carry word, 1 AND row            |
-| `mul`         | 2 words, 1 multiplication row            |
+| `mul`         | 2 words, 1 multiplication row; by a constant `mulOpW`: shifts and one carry row per further signed digit |
 | `uhmul`       | the same, the high word (+1 AND row for an immediate) |
 | `div`, `mod`  | `Dsig.Compiler.SlabDiv.divW` (8 words, 9 AND rows, 1 multiplication row; advice quotient and remainder, `q d + r = n`, `r < d`, a zero divisor gives `0` as `getD 0` does) |
 | `and`, `or`   | 1 word, 1 AND row                        |
@@ -143,12 +144,12 @@ theorem zextIf_sound (w : Nat → BitVec 64) (c : Bool) (y : SlabLin) (b : UInt6
       show _ = (zext32 b).toBitVec
       rw [zext32_val]
 
-def alu64W (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin) (bk : Option UInt64) :
+def alu64W (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin) (ak bk : Option UInt64) :
     SlabM SlabLin :=
   match op with
   | .add => add64 x y
   | .sub => if imm && ver.swapSubImm then sub64 y x else sub64 x y
-  | .mul => do let p ← mulL x y; return p.1
+  | .mul => mulOpW 64 x y ak bk
   | .div => do let d ← zextIf (imm && ver.enablePqr) y; let r ← divMod1 x d; return r.1
   | .mod => do let d ← zextIf (imm && ver.enablePqr) y; let r ← divMod1 x d; return r.2
   | .or => orL x y
@@ -173,13 +174,13 @@ def alu64Lowered (op : AluOp) (bk : Option UInt64) : Bool :=
   | _ => true
 
 theorem alu64W_noPub (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
-    (bk : Option UInt64) : NoPub (alu64W ver imm op x y bk) := by
+    (ak bk : Option UInt64) : NoPub (alu64W ver imm op x y ak bk) := by
   cases op <;> simp only [alu64W]
   · exact add64_noPub _ _
   · split
     · exact sub64_noPub _ _
     · exact sub64_noPub _ _
-  · exact NoPub.bind (mulL_noPub _ _) fun _ => NoPub.pure _
+  · exact mulOpW_noPub _ _ _ _ _
   · exact NoPub.bind (zextIf_noPub _ _) fun _ =>
       NoPub.bind (divMod1_noPub _ _) fun _ => NoPub.pure _
   · exact orL_noPub _ _
@@ -199,10 +200,10 @@ theorem alu64W_noPub (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
   · exact NoPub.bind (shiftW_noPub _ _) fun _ => orL_noPub _ _
 
 theorem alu64W_sound (w : Nat → BitVec 64) (ver : Version) (imm : Bool) (op : AluOp)
-    (x y : SlabLin) (a b : UInt64) (bk : Option UInt64) (hx : x.eval w = a.toBitVec)
-    (hy : y.eval w = b.toBitVec) (hbk : ∀ c, bk = some c → b = c)
-    (hs : alu64Lowered op bk = true) :
-    SlabSound w (alu64W ver imm op x y bk)
+    (x y : SlabLin) (a b : UInt64) (ak bk : Option UInt64) (hx : x.eval w = a.toBitVec)
+    (hy : y.eval w = b.toBitVec) (hak : ∀ c, ak = some c → a = c)
+    (hbk : ∀ c, bk = some c → b = c) (hs : alu64Lowered op bk = true) :
+    SlabSound w (alu64W ver imm op x y ak bk)
       (fun r => r.eval w = ((evalAlu64 ver op imm a b).getD 0).toBitVec) := by
   cases op with
   | add => exact (add64_sound w x y).weaken fun r h => by rw [h, hx, hy]; rfl
@@ -214,8 +215,9 @@ theorem alu64W_sound (w : Nat → BitVec 64) (ver : Version) (imm : Bool) (op : 
     · rename_i h
       exact (sub64_sound w x y).weaken fun r hr => by rw [hr, hx, hy]; rfl
   | mul =>
-    apply (mulL_sound w x y).step; intro p ⟨hp, _⟩
-    exact SlabSound.pure w _ (by rw [hp, hx, hy]; rfl)
+    refine (mulOpW_sound64 w x y ak bk (fun c hc => by rw [hx, hak c hc])
+      (fun c hc => by rw [hy, hbk c hc])).weaken fun r hr => ?_
+    rw [hr, hx, hy]; rfl
   | div =>
     apply (zextIf_sound w _ y b hy).step; intro d hd
     apply (divMod1_sound w x d).step; intro r ⟨hq, _⟩

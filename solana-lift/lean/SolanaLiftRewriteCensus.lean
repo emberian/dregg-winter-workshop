@@ -1,4 +1,6 @@
-import SolanaLift.Path.RunLift
+import SolanaLift.Path.CheckedLane
+import SolanaLift.Path.RunDump
+import SolanaLift.Path.Prune
 import SolanaLift.Path.Shape
 
 /-!
@@ -18,13 +20,9 @@ words and multiplication rows it emits; a load or store at a symbolic address is
 table access; the conditions of a run are pruned as `pruneConds` prunes them (64-bit ranges
 against constants, equalities, repeats) before they are priced. Function activations are cut and
 keyed as `RunDump`'s `fn` cut keys them (program, entry pc, hash of segment starts): those are
-the templates. Rewritten forms are priced the same way (`srMul`, `divConst`).
-
-`solana-lift-rewrite-census paths <list file>` lifts the runs listed (one `run-<i>.bin` path a
-line) with the symbolic executor as `solana-lift-mixed lift` does, lowers each path
-(`pathCircuit?`, then `laneForm`), and attributes the lowered circuit's rows, words and
-multiplication rows to the expression nodes in the order `shareE` lowers them; it checks that
-the attributed total equals the circuit, and counts the same patterns on the expressions.
+the templates. Rewritten forms are priced the same way (`divConstCost`); a multiplication by a
+constant is priced as the lowering lowers it (`mulOpW`: shifts and additions), and its saving
+against the multiplication row the lowering emitted before (`aluW` with no constant operand).
 -/
 
 open Trjitt Trjitt.Sbpf Trjitt.MainnetBench Trjitt.Decompile Trjitt.Decompile.Sym
@@ -99,12 +97,17 @@ def aluCost (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : Option UInt64) 
   let y := opnd b 1
   match op with
   | .lsh | .rsh | .arsh =>
-    if b.isSome then (if op == .arsh then {} else slabCost (aluW ver w32 imm op x y b))
+    if b.isSome then (if op == .arsh then {} else slabCost (aluW ver w32 imm op x y a b))
     else { rows := 6, words := 6 }
-  | .sdiv => slabCost (aluW ver w32 imm .div x y b)
-  | .smod => slabCost (aluW ver w32 imm .mod x y b)
-  | .shmul => slabCost (aluW ver w32 imm .uhmul x y b)
-  | _ => slabCost (aluW ver w32 imm op x y b)
+  | .sdiv => slabCost (aluW ver w32 imm .div x y a b)
+  | .smod => slabCost (aluW ver w32 imm .mod x y a b)
+  | .shmul => slabCost (aluW ver w32 imm .uhmul x y a b)
+  | _ => slabCost (aluW ver w32 imm op x y a b)
+
+/-- A multiplication as one multiplication row (the lowering's form when no operand is a
+constant), the price `mulOpW`'s shifts and additions are compared with. -/
+def mulRowCost (ver : Version) (w32 imm : Bool) (a b : Option UInt64) : Cost :=
+  slabCost (aluW ver w32 imm .mul (opnd a 0) (opnd b 1) none none)
 
 /-- The lowering's cost of asserting one condition. -/
 def jccCost (w32 : Bool) (c : JmpCond) (t : Bool) (a b : Option UInt64) : Cost :=
@@ -114,20 +117,6 @@ def jccCost (w32 : Bool) (c : JmpCond) (t : Bool) (a b : Option UInt64) : Cost :
     jcc64W c x' y' t)
 
 /-! ## Rewritten forms, priced with the same gadgets -/
-
-/-- Non-adjacent form of `c` modulo `2^64`: (shift, positive) digits. -/
-def naf (c : UInt64) : List (Nat × Bool) := Id.run do
-  let mut x : Nat := c.toNat
-  let mut out : Array (Nat × Bool) := #[]
-  let mut i := 0
-  while x != 0 && i < 65 do
-    if x % 2 == 1 then
-      let r := x % 4
-      if r == 1 then out := out.push (i, true); x := x - 1
-      else out := out.push (i, false); x := x + 1
-    x := x / 2
-    i := i + 1
-  return (out.toList.filter fun (s, _) => s < 64)
 
 def popc (c : UInt64) : Nat := Id.run do
   let mut n := 0
@@ -141,27 +130,6 @@ def bitLen (c : UInt64) : Nat := Id.run do
     if (c >>> i.toUInt64) &&& 1 == 1 then n := i + 1
   return n
 
-/-- `x * c` as shifts and additions of `x` (the digits of `naf c`). -/
-def srMul (x : SlabLin) (ds : List (Nat × Bool)) : SlabM SlabLin := do
-  match ds with
-  | [] => pure SlabLin.zero
-  | (s, pos) :: rest =>
-    let t0 ← shiftW (.sll (UInt8.ofNat s)) x
-    let mut acc ← if pos then pure t0 else sub64 SlabLin.zero t0
-    for (s, pos) in rest do
-      let t ← shiftW (.sll (UInt8.ofNat s)) x
-      acc ← if pos then add64 acc t else sub64 acc t
-    return acc
-
-/-- Strength-reduced `mul` by the constant `c` (32-bit: extended as `alu32W` extends). -/
-def srMulCost (ver : Version) (w32 : Bool) (c : UInt64) : Cost :=
-  let c := if w32 then c &&& 0xFFFFFFFF else c
-  slabCost (do
-    let p ← srMul (SlabLin.word 0) (naf c)
-    if w32 then
-      (if ver.enablePqr then zextL p else ext32L (!ver.explicitSignExt) p)
-    else pure p)
-
 /-- Division (`isMod = false`) or remainder by a constant that is not a power of two, as a
 multiplication by the reciprocal: one multiplication row by the magic constant, a correction
 addition and a shift of the high word; the remainder subtracts the strength-reduced product of
@@ -172,7 +140,7 @@ def divConstCost (d : UInt64) (isMod : Bool) : Cost :=
     let q0 ← add64 p.2 (SlabLin.word 0)
     let q ← shiftW (.srl 1) q0
     if isMod then
-      let qd ← srMul q (naf d)
+      let qd ← mulDigitsW q (mulDigits 64 d)
       sub64 (SlabLin.word 0) qd
     else pure q)
 
@@ -213,7 +181,7 @@ structure PendV where
 /-! ## Tags -/
 
 def tagNames : Array String := #[
-  "1 mul by constant -> shifts and adds",                    -- 0
+  "1 mul by constant as shifts and adds (lowered: saved vs one mul row)", -- 0
   "1 div/mod by constant 2^k -> shift / mask",              -- 1
   "1 div/mod by other constant -> multiply-high and shift", -- 2
   "2 mul, both operands < 2^32 by form",                    -- 3
@@ -240,7 +208,7 @@ def tagNames : Array String := #[
   "4 inlined hash constants (SHA-2/Keccak) in guest code",  -- 24
   "8 duplicate sha256/keccak input, same slot (any tx)",    -- 25
   "8 duplicate PDA derivation, same slot (any tx)",         -- 26
-  "1 mul by constant of form 2^a, 2^a+-2^b, 2^a-1",         -- 27
+  "1 ...of which <= 2 signed digits (0, 2^a, 2^a+-2^b, 2^a-1)", -- 27
   "2 uhmul/shmul (high word used)",                         -- 28
   "6 division-by-register nonzero conditions"               -- 29
 ]
@@ -478,6 +446,9 @@ def charge (g : G) (rs : RS) (k : Nat) (c : Cost) : G × RS :=
 def cachedAlu (g : G) (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : Option UInt64) : G × Cost :=
   let key := (((((verIdx ver * 2 + w32.toNat) * 2 + imm.toNat) * 32 + opIdx op) * 2 +
     a.isSome.toNat) * 2 + b.isSome.toNat) * 2
+  -- a multiplication's price depends on its constant (`mulOpW`)
+  let key := if op == .mul then
+      key + ((a.getD 0).toNat * 2 ^ 64 + (b.getD 0).toNat + 1) * 2 ^ 20 else key
   match g.costCache.get? key with
   | some c => (g, c)
   | none => let c := aluCost ver w32 imm op a b; ({ g with costCache := g.costCache.insert key c }, c)
@@ -1092,12 +1063,12 @@ def runOne (g0 : G) (tx0 : TxS) (d : RunDump.Run) : Except String (G × TxS) := 
           if op == .mul then
             match oneConst with
             | some c =>
-              let rw := srMulCost ver w32 c
+              let row := mulRowCost ver w32 imm aC bC
               let cc0 := if w32 then c &&& 0xFFFFFFFF else c
               g := { g with mulConsts := g.mulConsts.insert cc0 (g.mulConsts.getD cc0 0 + 1) }
-              (g, rs) := tagEv g rs 0 pc cx.ph cost (cost - rw)
-              let cc := if w32 then c &&& 0xFFFFFFFF else c
-              if (naf cc).length ≤ 2 then (g, rs) := tagEv g rs 27 pc cx.ph cost (cost - rw)
+              (g, rs) := tagEv g rs 0 pc cx.ph cost (row - cost)
+              if (mulDigits (if w32 then 32 else 64) c).length ≤ 2 then
+                (g, rs) := tagEv g rs 27 pc cx.ph cost (row - cost)
             | none =>
               (g, rs) := tagEv g rs 4 pc cx.ph cost {}
               if ba ≤ 32 && bb ≤ 32 then (g, rs) := tagEv g rs 3 pc cx.ph cost {}
@@ -1358,7 +1329,7 @@ def hist (a : Array Nat) : String :=
   ", ".intercalate ((List.range a.size).filterMap fun w => if a[w]! > 0 then some (toString w ++ ": " ++ toString a[w]!) else none)
 
 def constStr (p : UInt64 × Nat) : String :=
-  "0x" ++ String.mk (Nat.toDigits 16 p.1.toNat) ++ " x" ++ toString p.2 ++ " (bits " ++ toString (popc p.1) ++ ", naf " ++ toString (naf p.1).length ++ ")"
+  "0x" ++ String.mk (Nat.toDigits 16 p.1.toNat) ++ " x" ++ toString p.2 ++ " (bits " ++ toString (popc p.1) ++ ", naf " ++ toString (mulDigits 64 p.1).length ++ ")"
 
 /-- Numbers after `key` in `s`: "circuit: 8 words, 2 public, 14 AND rows, 0 multiplication rows". -/
 def numsAfter (s key : String) : List Nat :=
@@ -1423,7 +1394,7 @@ def replayMain (dir : System.FilePath) (tsv : Option System.FilePath := none) : 
   IO.println s!"not charged (values no condition or output needs): {g.dead.str}"
   let mc := g.mulConsts.toArray.qsort (fun a b => a.2 > b.2)
   let mut byW : Array Nat := Array.replicate 66 0
-  for (c, n) in mc do byW := byW.modify (naf c).length (· + n)
+  for (c, n) in mc do byW := byW.modify (mulDigits 64 c).length (· + n)
   IO.println s!"MUL BY CONSTANT by nonzero digits of the constant (NAF weight w costs w-1 carry rows): {hist byW}"
   let mut byP : Array Nat := Array.replicate 66 0
   for (c, n) in mc do byP := byP.modify (popc c) (· + n)
