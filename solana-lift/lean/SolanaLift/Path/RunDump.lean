@@ -507,6 +507,49 @@ partial def replay (image : LoadedElf) (prog : VerifiedProgram) (d : Run) (acc :
   go st0 0 acc { id := wholeId, entry := d.entryPc } [{ id := fnId, entry := d.entryPc }]
     { id := segId, entry := 0 }
 
+/-! ## The sysvar bytes a run read -/
+
+/-- The sysvar bytes a recorded run read: for each sysvar getter that returned 0, the sysvar's
+id, the offset its bytes start at, and the bytes the runtime served. The run is replayed with the
+recorded syscall effects (as `replay`), and the served bytes are read from the destination after
+the effect, since a record keeps only the bytes a syscall changed. `sol_get_sysvar` names its
+sysvar by the 32 bytes at `r1`; the typed getters name theirs (`sol_get_rent_sysvar` serves the
+17 bytes of the encoding before the struct's padding). -/
+partial def sysvarReads (prog : VerifiedProgram) (image : LoadedElf) (d : Run) :
+    Except String (List (ByteArray × Nat × ByteArray)) := do
+  let cfg := prog.cfg
+  let rec go (st : VmState) (si : Nat) (acc : List (ByteArray × Nat × ByteArray)) :
+      Except String (List (ByteArray × Nat × ByteArray)) := do
+    let some (some i) := prog.insns[st.pc]? | throw s!"run {d.index}: no instruction at pc {st.pc}"
+    match i with
+    | .callSyscall key =>
+      let some e := d.sys[si]? | throw s!"run {d.index}: syscall {key} at pc {st.pc} was not recorded"
+      let mut m ← resize st.mem e.sizes
+      for (va, b) in e.changes do
+        m ← applyChange m va b
+      let served (dst : UInt64) (n : Nat) : Except String ByteArray :=
+        match SvmSyscalls.readGuestSlice cfg m dst n.toUInt64 with
+        | some b => .ok b
+        | none => .error s!"run {d.index}: sysvar destination {dst} unreadable"
+      let mut acc := acc
+      if e.status == 0 && e.r0 == 0 then
+        if key == SvmSyscalls.SYS_SOL_GET_CLOCK_SYSVAR then
+          acc := (SvmSyscalls.SYSVAR_CLOCK_ID, 0, ← served (st.getReg 1) 40) :: acc
+        else if key == SvmSyscalls.SYS_SOL_GET_RENT_SYSVAR then
+          acc := (SvmSyscalls.SYSVAR_RENT_ID, 0, ← served (st.getReg 1) 17) :: acc
+        else if key == SvmSyscalls.SYS_SOL_GET_SYSVAR then
+          let some id := SvmSyscalls.readGuestSlice cfg st.mem (st.getReg 1) 32
+            | throw s!"run {d.index}: sysvar id at {st.getReg 1} unreadable"
+          acc := (id, (st.getReg 3).toNat, ← served (st.getReg 2) (st.getReg 4).toNat) :: acc
+      let st' := { (st.setReg 0 e.r0) with mem := m, cu := Int64.ofNat e.cuAfter, pc := st.pc + 1 }
+      if e.status != 0 then return acc.reverse
+      go st' (si + 1) acc
+    | _ =>
+      match stepInsn prog (fun _ s => .halt .syscallAbort s) st with
+      | .halt _ _ => return acc.reverse
+      | .cont st' => go st' si acc
+  go (entryVm image prog d) 0 []
+
 /-- Load and verify a run's program the way the runtime runs it. -/
 def program (d : Run) : Except String (LoadedElf × VerifiedProgram) := do
   let image ← match parseElf d.elf with

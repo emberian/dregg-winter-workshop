@@ -96,7 +96,7 @@ theorem checkedPath_run {elf : ByteArray} (c : CheckedCertificate elf)
       (∀ j, j < checkedSize → (∀ p ∈ writes final, ¬ (p.1 ≤ j ∧ j < p.1 + p.2.bytes.toNat)) →
         out.mem.input.data.get! j = b.get! j) :=
   lowerPath_run (size := checkedSize) (known := checkedKnown) (budget := checkedBudget)
-    (fuel := checkedFuel) (hints := checkedHints) slots (sys_ok_builtin (.ofProgram c.prog)) ran hc hsat cu r2 hsize
+    (fuel := checkedFuel) (hints := checkedHints) slots (sys_ok_builtin (.ofProgram c.prog) rfl) ran hc hsat cu r2 hsize
     hknown hbud hin
 
 end SolanaLift.Path
