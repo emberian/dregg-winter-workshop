@@ -144,9 +144,9 @@ pub fn macs(betas: &[Vec<u128>], blocks: &[u128]) -> Vec<u128> {
 /// compare the revealed sums' parities with ([`check_sums`]): copy `c`'s slot `s` is
 /// `strings[c][s - link_start]`. For an EVM block's secp256k1 batch, copy `c`'s string is
 /// [`crate::secp256k1::public_bits`] of transaction `c`'s key, signing hash, `r`, `s` and parity,
-/// the signature circuit's public words 7, 8, 9, 11, 10 and 12 (`Dreggference.Evm.TxSigLink.sigMac`
-/// over `sigVals`; `senders_of_opening` is what the comparison then gives). `None` unless there
-/// are `n` strings of the linked width.
+/// the signature circuit's public words 1 to 6 (`Dreggference.Evm.TxSigLink.sigMac` over
+/// `sigVals`; `senders_of_opening` is what the comparison then gives; `tests/evm_sig_link.rs`
+/// runs it on a recorded block). `None` unless there are `n` strings of the linked width.
 pub fn receiver_macs(shape: &ParityShape, link_challenge: &[u8], strings: &[Vec<bool>]) -> Option<Vec<u128>> {
     let width = shape.link_end - shape.link_start;
     if strings.len() != shape.n || strings.iter().any(|b| b.len() != width) {

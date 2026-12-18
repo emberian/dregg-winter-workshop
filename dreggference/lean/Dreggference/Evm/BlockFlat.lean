@@ -115,14 +115,17 @@ who discharges it:
     the chained words: `TxEnvelope.admit_eip1559`, `TxPlainCircuit.admit_legacy` and (Berlin on)
     `TxAdmit.admit_eip2930`, `TxAdmit.admit_eip4844`, `TxAdmit.admit_eip7702`, from checks on words
     (senders without code or with a designator) and the signature, `recoverSender = .ok snd`
-    (`hrec` of each admission theorem and of `tmplStmt`). For EIP-1559 calls with no call data
-    and no access list, `TxSigLink.senders_linked` gives it for every transaction of a block from
-    one linked `sidecar` batch of secp256k1 recoveries, the `n` signature circuits
-    (`TxSigCircuit.sigCircuit`) and the decoding of their words, and `senders_of_opening` from the
-    sidecar verifier's checks against the MACs the receiver computes from those words; the group
+    (`hrec` of each admission theorem and of `tmplStmt`). `TxSigLink.senders_linked` gives it for
+    every transaction of a block, of every kind, from one linked `sidecar` batch of secp256k1
+    recoveries and the `n` signature circuits (`TxSigCircuit.sigCircuit len`, one per signing
+    payload length, the payload's bytes public), and `senders_of_opening` from the sidecar
+    verifier's checks against the MACs the receiver computes from the circuits' words; the group
     law and `TxSig.RecoverAgrees` are proved in `dsig-v2/lean-real`
-    (`DsigReal.EvmSigners.senders_linked'`, `senders_of_opening'`: no curve hypothesis). Other
-    transaction types still need a signature circuit for their own signing payload;
+    (`DsigReal.EvmSigners.senders_linked'`, `senders_of_opening'`: no curve hypothesis). What it
+    leaves to the receiver is `TxSigCircuit.Decoded`: each circuit's published payload is
+    `TxSig.sigPayload` of the transaction `hdec` decodes from the block body (the transaction's
+    RLP without its signature, re-headed), with its `r`, `s` and parity. `evm-sig-emit` decides
+    every such hypothesis on the three recorded blocks (854 of 854 transactions);
   - a set-code transaction's `Auths`: each tuple's words, its authority's recovery
     (`recoverAuthority`, a signature circuit as for the sender) and the authority's words read
     after preparation;
