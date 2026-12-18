@@ -51,33 +51,70 @@ def lowerSpec (P : PathSpec) : Lowered :=
   let cc := r.2.toCircuit
   { circ := cc, hints := r.1.2, key := keyOfWith cc }
 
-/-- Whether the witness solved from the public words satisfies the key (`keyOf` of the path
-circuit), with the first failure. -/
-def solveKey (L : Lowered) (pubV : List (BitVec 64)) : Bool × String :=
+/-- The witness solved from the public words, and whether it satisfies the key (`keyOf` of the
+path circuit), with the first failure. -/
+def solveKey (L : Lowered) (pubV : List (BitVec 64)) : Bool × String × Array (BitVec 64) :=
   let cc := L.circ
   match L.key with
-  | none => (false, "keyOf: the Keccak-f lift refused")
+  | none => (false, "keyOf: the Keccak-f lift refused", #[])
   | some (kc, kmap) =>
     match SlabSolve.solve cc L.hints (cc.pubIoWords.zip pubV) with
-    | .error e => (false, s!"solve: {e}")
+    | .error e => (false, s!"solve: {e}", #[])
     | .ok wit =>
       let wf := fun i => wit.getD i 0#64
-      if !SlabSolve.checkB cc pubV wf then (false, SlabSolve.firstFailure cc pubV wf)
+      if !SlabSolve.checkB cc pubV wf then (false, SlabSolve.firstFailure cc pubV wf, wit)
       else
         let wk := fun k => wf (kmap k)
-        if SlabSolve.checkB kc.base pubV wk && callsOkB kc wk then (true, "")
-        else (false, s!"the key: {SlabSolve.firstFailure kc.base pubV wk}")
+        if SlabSolve.checkB kc.base pubV wk && callsOkB kc wk then (true, "", wit)
+        else (false, s!"the key: {SlabSolve.firstFailure kc.base pubV wk}", wit)
 
-/-- The witnesses of a frame's instances (each a template's plan and its public words), solved and
-checked against the keys, each template lowered once. -/
-def solveAll (inst : Array (Nat × SegPlan × List (BitVec 64))) : Array (Bool × String) := Id.run do
+/-- A template's circuit counts: the path circuit's AND and multiplication rows, words and public
+words (its Keccak-f permutations as AND rows, as a batch member runs it), and the Keccak-f calls of
+its key (`keyOfWith`). -/
+structure TStat where
+  ands : Nat := 0
+  muls : Nat := 0
+  words : Nat := 0
+  pub : Nat := 0
+  kec : Nat := 0
+  deriving Inhabited
+
+/-- One instance as a batch member: its template's start pc, whether its witness satisfies the key
+(with the first failure), its public words and its witness (the path circuit's words). -/
+structure InstOut where
+  start : Nat
+  stage : Nat
+  ok : Bool
+  why : String
+  pub : List (BitVec 64)
+  wit : Array (BitVec 64)
+
+/-- The witnesses of a frame's instances (each a stage, its template's plan and its public words),
+solved and checked against the keys, each template lowered once (the witnesses kept where `keep`
+says); with each template lowered, its counts and, where `slbc` asks for it, its circuit's SLBC
+bytes. -/
+def solveAll (inst : Array (Nat × Nat × SegPlan × List (BitVec 64))) (slbc : Nat → Bool) (keep : Bool) :
+    Array InstOut × Array (Nat × TStat × Option ByteArray) := Id.run do
   let mut low : Std.HashMap Nat Lowered := {}
-  let mut out : Array (Bool × String) := #[]
-  for (start, p, pubV) in inst do
-    let L := (low[start]?).getD (lowerSpec p.spec)
+  let mut tmpl : Array (Nat × TStat × Option ByteArray) := #[]
+  let mut out : Array InstOut := #[]
+  for (stage, start, p, pubV) in inst do
+    let L ← match low[start]? with
+      | some L => pure L
+      | none =>
+        let L := lowerSpec p.spec
+        let kec := match L.key with
+          | some (kc, _) => (kc.calls.map (·.instances)).sum
+          | none => 0
+        let st : TStat :=
+          { ands := L.circ.andRows.length, muls := L.circ.mulRows.length,
+            words := L.circ.numWords, pub := L.circ.pubIoWords.length, kec }
+        tmpl := tmpl.push (start, st, if slbc start then some (encodeSlabCircuitSlbc L.circ) else none)
+        pure L
     low := low.insert start L
-    out := out.push (solveKey L pubV)
-  return out
+    let (ok, why, wit) := solveKey L pubV
+    out := out.push { start, stage, ok, why, pub := pubV, wit := if keep then wit else #[] }
+  return (out, tmpl)
 
 def isJumpOp : Option Jaune.Op → Bool
   | some (.jump .jump) | some (.jump .jumpi) => true
@@ -252,9 +289,21 @@ structure FrameSegs where
   real : String := ""
   /-- Blocks with no template or whose checks fail, by reason. -/
   why : Std.HashMap String Nat := {}
+  /-- The first reason noted. -/
+  first : String := ""
+  /-- The instances solved, and the templates lowered for them. -/
+  insts : Array InstOut := #[]
+  tmpls : Array (Nat × TStat × Option ByteArray) := #[]
+  /-- The instances' memory table records: entry reads (`PathSpec.nm`) and cut writes. -/
+  mreads : Nat := 0
+  mwrites : Nat := 0
 
 def FrameSegs.note (f : FrameSegs) (k : String) : FrameSegs :=
-  { f with why := f.why.insert k (f.why.getD k 0 + 1) }
+  { f with why := f.why.insert k (f.why.getD k 0 + 1), first := if f.first.isEmpty then k else f.first }
+
+/-- Every block has a template whose instance holds, every hand-off holds and the composed tree's
+run is Jaune's. -/
+def FrameSegs.chains (f : FrameSegs) : Bool := f.first.isEmpty && f.composed == f.real
 
 /-- The words at the cut of stage `s` (plan `p`, cut `st`), through the route map and the
 instance's published words: `Link.hand`'s and `Link.words`' right-hand sides. -/
@@ -278,8 +327,8 @@ def timed {α : Type} (f : Unit → α) : IO (α × Nat) := do
 def ms (ns : Nat) : Nat := ns / 1000000
 
 /-- One frame as a chain of instances, checked on its run. -/
-def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls) (verbose : Bool := false) :
-    IO (FrameSegs × Tmpls) := do
+def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls) (verbose : Bool := false)
+    (slbc : Nat → Bool := fun _ => false) (keep : Bool := false) : IO (FrameSegs × Tmpls) := do
   let say := fun (m : String) => do if verbose then IO.eprintln s!"{← IO.monoMsNow} ms: {m}"
   -- a stage or hand-off over a second is reported with its parts' times
   let slow := fun (what : String) (parts : List (String × Nat)) => do
@@ -308,8 +357,7 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
   let mut plans : Array (Option SegPlan) := #[]
   let mut unread := false
   let mut tm := tm
-  let mut inst : Array (Nat × SegPlan × List (BitVec 64)) := #[]
-  let mut stageOf : Array Nat := #[]
+  let mut inst : Array (Nat × Nat × SegPlan × List (BitVec 64)) := #[]
   for k in [0:stages.size] do
     let s := stages[k]!
     let (T, tPlan) ← match tm[s.start]? with
@@ -336,7 +384,9 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
       stages := stages.set! k { s with pubIo := pubV }
       let (hyp, tHyp) ← timed fun _ => keyHypB p.spec pubV envI
       if hyp then f := { f with hyp := f.hyp + 1 } else f := f.note "KeyHyp"
-      if solve then inst := inst.push (s.start, p, pubV); stageOf := stageOf.push k
+      if solve then inst := inst.push (k, s.start, p, pubV)
+      let nw := p.cut.elim 0 fun st => (memFlat st.state.mem).length / 2
+      f := { f with mreads := f.mreads + p.spec.nm, mwrites := f.mwrites + nw }
       -- the write bases the circuit checks (`PathSpec.bases`): multiples of 32 below 2^128
       for c in p.mbases do
         let v := (c.eval envI).toNat
@@ -345,12 +395,13 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
           IO.eprintln s!"frame {fr.frame} stage {k} (pc {s.start}): write base {v} (mod 32: {v % 32})"
       slow s!"stage {k} (pc {s.start})" [("plan", tPlan), ("public words", tPub), ("KeyHyp", tHyp)]
   if solve then
-    let (res, tSolve) ← timed fun _ => solveAll inst
-    for ((ok, why), (k, (start, _, _))) in res.zip (stageOf.zip inst) do
-      if ok then f := { f with sat := f.sat + 1 }
+    let ((res, tl), tSolve) ← timed fun _ => solveAll inst slbc keep
+    for o in res do
+      if o.ok then f := { f with sat := f.sat + 1 }
       else
-        f := f.note s!"witness: {(why.splitOn ":").headD why}"
-        IO.eprintln s!"frame {fr.frame} stage {k} (pc {start}): the witness does not satisfy: {why}"
+        f := f.note s!"witness: {(o.why.splitOn ":").headD o.why}"
+        IO.eprintln s!"frame {fr.frame} stage {o.stage} (pc {o.start}): the witness does not satisfy: {o.why}"
+    f := { f with insts := res, tmpls := tl }
     slow "witnesses" [("lower, solve and check", tSolve)]
   say "instances checked"
   -- the hand-offs
@@ -391,50 +442,130 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
     | none => f := { f with composed := "no composed tree" }
   return (f, tm)
 
-def run (dir : System.FilePath) (tx : Nat) (solve : Bool) (only : Option Nat := none) : IO UInt32 := do
-  let r ← load dir
-  let state ← liftE "pre-state" (preState r)
-  let feats := features r.fork
-  let found ← IO.mkRef (none : Option (Array FrameRec))
-  let _ ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Acc))
-    fun (t : TxRun) (acc : Acc) => do
-      if t.index == tx then found.set (some acc.frames)
-  let some frames ← found.get | do IO.eprintln s!"no transaction {tx}"; return 1
-  IO.println s!"block {r.number} tx {tx}: {frames.size} frames, each as a chain of basic-block instances"
-  IO.println "frame | blocks | with a template | room | KeyHyp | witness | hand-offs | links hold | memory links hold | composed tree's run | Jaune's run"
-  let mut nCode := 0
-  let mut eq := 0
-  let mut tot : Array Nat := #[0, 0, 0, 0, 0, 0, 0, 0]
-  let mut why : Std.HashMap String Nat := {}
-  -- the templates planned so far, by the code's hash, then the code
-  let mut cache : Std.HashMap UInt64 (Array (ByteArray × Tmpls)) := {}
+/-- Little-endian bytes of 32-bit and 64-bit words. -/
+def le32 (b : ByteArray) (x : Nat) : ByteArray :=
+  (List.range 4).foldl (fun b i => b.push (UInt8.ofNat (x / 256 ^ i))) b
+def le64 (b : ByteArray) (x : BitVec 64) : ByteArray :=
+  let v := x.toNat
+  (List.range 8).foldl (fun b i => b.push (UInt8.ofNat (v / 256 ^ i))) b
+
+/-- What a run gathers over the frames it checks. -/
+structure RunAcc where
+  frames : Nat := 0
+  chained : Nat := 0
+  eq : Nat := 0
+  tot : Array Nat := #[0, 0, 0, 0, 0, 0, 0, 0]
+  why : Std.HashMap String Nat := {}
+  /-- Frames that do not chain, by their first reason. -/
+  frameWhy : Std.HashMap String Nat := {}
+  mreads : Nat := 0
+  mwrites : Nat := 0
+  /-- Templates instantiated, by the code's hash and start pc: their number, counts and instances
+  (all, and with a witness that satisfies the key). -/
+  tmpl : Std.HashMap (UInt64 × Nat) (Nat × TStat × Nat × Nat) := {}
+  /-- The templates planned so far, by the code's hash, then the code. -/
+  cache : Std.HashMap UInt64 (Array (ByteArray × Tmpls)) := {}
+  members : Nat := 0
+
+/-- Check the frames of one transaction; with `out`, write each template whose instance satisfies
+its key once (`t<id>.slbc`) and append each such instance to `instances.bin`. -/
+def runTx (feats : List Feature) (txi : Nat) (frames : Array FrameRec) (solve : Bool) (only : Option Nat)
+    (out : Option (String × IO.FS.Handle)) (acc : RunAcc) : IO RunAcc := do
+  let mut a := acc
   for fr in frames do
     if !fr.ranCode then continue
-    nCode := nCode + 1
     if only.any (fun x => x != fr.frame) then continue
     let code := fr.ctx.code
     let h := hash code.data
-    let codes := cache.getD h #[]
+    let codes := a.cache.getD h #[]
     let i? := codes.findIdx? (·.1.data == code.data)
     let tm := (i?.bind (codes[·]?)).elim {} (·.2)
-    let (f, tm) ← frameSegs feats fr solve tm only.isSome
-    cache := cache.insert h (match i? with
+    let known := a.tmpl
+    let (f, tm) ← frameSegs feats fr solve tm only.isSome (fun st => out.isSome && !known.contains (h, st)) out.isSome
+    a := { a with cache := a.cache.insert h (match i? with
       | some i => codes.set! i (code, tm)
-      | none => codes.push (code, tm))
+      | none => codes.push (code, tm)) }
     let same := f.composed == f.real
-    if same then eq := eq + 1
-    tot := #[tot[0]! + f.blocks, tot[1]! + f.planned, tot[2]! + f.fits, tot[3]! + f.hyp, tot[4]! + f.sat,
-      tot[5]! + f.links, tot[6]! + f.linksOk, tot[7]! + f.memOk]
-    why := f.why.fold (fun m k v => m.insert k (m.getD k 0 + v)) why
-    IO.println s!"{f.frame}\t{f.blocks}\t{f.planned}\t{f.fits}\t{f.hyp}\t{if solve then toString f.sat else "-"}\t\
-      {f.links}\t{f.linksOk}\t{f.memOk}\t{f.composed}\t{if same then "equal" else f.real}"
+    a := { a with frames := a.frames + 1, eq := a.eq + (if same then 1 else 0),
+                  chained := a.chained + (if f.chains then 1 else 0),
+                  tot := #[a.tot[0]! + f.blocks, a.tot[1]! + f.planned, a.tot[2]! + f.fits,
+                    a.tot[3]! + f.hyp, a.tot[4]! + f.sat, a.tot[5]! + f.links, a.tot[6]! + f.linksOk,
+                    a.tot[7]! + f.memOk],
+                  why := f.why.fold (fun m k v => m.insert k (m.getD k 0 + v)) a.why,
+                  mreads := a.mreads + f.mreads, mwrites := a.mwrites + f.mwrites }
+    if !f.chains then
+      let k := if f.first.isEmpty then s!"composed run differs: {(f.composed.take 40).toString}" else f.first
+      a := { a with frameWhy := a.frameWhy.insert k (a.frameWhy.getD k 0 + 1) }
+    -- the templates lowered, numbered in the order they are first met
+    for (start, st, bytes) in f.tmpls do
+      if !a.tmpl.contains (h, start) then
+        let id := a.tmpl.size
+        a := { a with tmpl := a.tmpl.insert (h, start) (id, st, 0, 0) }
+        if let (some (dir, _), some bs) := (out, bytes) then
+          IO.FS.writeBinFile s!"{dir}/t{id}.slbc" bs
+    for o in f.insts do
+      let some (id, st, n, nok) := a.tmpl[(h, o.start)]? | continue
+      a := { a with tmpl := a.tmpl.insert (h, o.start) (id, st, n + 1, nok + (if o.ok then 1 else 0)) }
+      if let some (_, hd) := out then
+        if o.ok then
+          let b := le32 (le32 (le32 (le32 (le32 (le32 .empty txi) fr.frame) o.stage) id) o.pub.length) o.wit.size
+          let b := o.pub.foldl le64 b
+          let b := o.wit.foldl le64 b
+          hd.write b
+          a := { a with members := a.members + 1 }
+    IO.println s!"{txi}\t{f.frame}\t{f.blocks}\t{f.planned}\t{f.fits}\t{f.hyp}\t{if solve then toString f.sat else "-"}\t\
+      {f.links}\t{f.linksOk}\t{f.memOk}\t{if f.chains then "chains" else "no"}\t{(f.composed.take 60).toString}\t\
+      {if same then "equal" else (f.real.take 60).toString}"
     (← IO.getStdout).flush
-  IO.println s!"total: {nCode} code frames; blocks {tot[0]!}, with a template {tot[1]!}, room {tot[2]!}, \
+  return a
+
+/-- `emit-evm-tx --segs[-nowit] <dir> <tx>|all [<frame>] [--out <dir>]`: one transaction's frames,
+or every transaction's. -/
+def run (dir : System.FilePath) (tx : Option Nat) (solve : Bool) (only : Option Nat := none)
+    (outDir : Option String := none) : IO UInt32 := do
+  let r ← load dir
+  let state ← liftE "pre-state" (preState r)
+  let feats := features r.fork
+  let out ← match outDir with
+    | some o =>
+      IO.FS.createDirAll o
+      pure (some (o, ← IO.FS.Handle.mk s!"{o}/instances.bin" .write))
+    | none => pure none
+  IO.println s!"block {r.number} {match tx with | some t => s!"tx {t}" | none => "every transaction"}: \
+    frames as chains of basic-block instances"
+  IO.println "tx | frame | blocks | with a template | room | KeyHyp | witness | hand-offs | links hold | memory links hold | chains | composed tree's run | Jaune's run"
+  let accR ← IO.mkRef ({} : RunAcc)
+  let _ ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Census.Acc))
+    fun (t : TxRun) (c : Census.Acc) => do
+      if tx.all (· == t.index) then
+        accR.set (← runTx feats t.index c.frames solve only out (← accR.get))
+  let a ← accR.get
+  let tot := a.tot
+  IO.println s!"total: {a.frames} code frames; blocks {tot[0]!}, with a template {tot[1]!}, room {tot[2]!}, \
     KeyHyp {tot[3]!}, witness satisfies the key {if solve then toString tot[4]! else "not solved"}; \
     hand-offs {tot[5]!}, links hold {tot[6]!}, memory links hold {tot[7]!}; \
-    composed tree's run equals Jaune's in {eq} of {nCode} frames"
+    composed tree's run equals Jaune's in {a.eq} of {a.frames} frames; {a.chained} frames chain"
+  let ts := a.tmpl.toArray
+  let sumBy := fun (g : TStat → Nat) => ts.foldl (fun s (_, (_, st, n, _)) => s + n * g st) 0
+  let distinctBy := fun (g : TStat → Nat) => ts.foldl (fun s (_, (_, st, _, _)) => s + g st) 0
+  if solve then
+    IO.println s!"instances {ts.foldl (fun s (_, (_, _, n, _)) => s + n) 0} of {ts.size} distinct templates; \
+      instance AND rows {sumBy (·.ands)}, multiplication rows {sumBy (·.muls)}, words {sumBy (·.words)}, \
+      public words {sumBy (·.pub)}, Keccak-f calls of the keys {sumBy (·.kec)}; distinct templates' AND rows \
+      {distinctBy (·.ands)}, words {distinctBy (·.words)}; memory table records {a.mreads} entry reads, \
+      {a.mwrites} cut writes"
+  if let some (o, _) := out then
+    let lines := (ts.qsort (fun x y => x.2.1 < y.2.1)).toList.map fun ((h, start), (id, st, n, nok)) =>
+      s!"{id}\t{h}\t{start}\t{st.ands}\t{st.muls}\t{st.words}\t{st.pub}\t{st.kec}\t{n}\t{nok}"
+    IO.FS.writeFile s!"{o}/templates.tsv"
+      ("id\tcode hash\tstart pc\tAND rows\tmul rows\twords\tpublic words\tKeccak-f calls\tinstances\tsatisfied\n" ++
+        String.intercalate "\n" lines ++ "\n")
+    IO.println s!"wrote {o}: {ts.size} templates, {a.members} members (instances whose witness satisfies the key)"
+  IO.println "frames that do not chain, by their first reason:"
+  for (k, v) in a.frameWhy.toArray.qsort (fun a b => a.2 > b.2) do
+    IO.println s!"   {k}\t{v}"
   IO.println "blocks or hand-offs whose check does not hold, by reason:"
-  for (k, v) in why.toArray.qsort (fun a b => a.2 > b.2) do
+  for (k, v) in a.why.toArray.qsort (fun a b => a.2 > b.2) do
     IO.println s!"   {k}\t{v}"
   return 0
 
