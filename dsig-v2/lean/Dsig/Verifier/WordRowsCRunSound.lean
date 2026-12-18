@@ -12,7 +12,18 @@ specification's values. Here:
   row space (from the placement, `WordSys.placed_facts`), so the outer zero-check's row weight
   `WordSys.rowDot` at a Boolean point is the indicator of an active row;
 * `eqLow_eq_sum`: the receiver's six-coordinate `eqLow` is `Σ_b eq(x, b) eq(y, b)`, the bit part
-  of `eq`'s multilinear extension (characteristic two).
+  of `eq`'s multilinear extension (characteristic two);
+* `sideVal`, `gateAt`: the sides `A, B, C` of the decoded system at a bit-row of a table `m` and
+  the gate `A · B + C` a false row makes nonzero; `outerTerms`, `innerTerms`: the summands of the
+  receiver's two sum-checks, with `cubeSum_outer`, `mle_rowMask`, `inner_target`,
+  `evalMle_inner` relating them to what the receiver computes;
+* `accept_reads`: what an accepting run says at a tuple `τ ‖ r ‖ γ ‖ ρ` (`receive_model` read
+  there);
+* `receive_sound`: the count. Over the challenge tuples, the compiled receiver accepts a table on
+  which an active row is false, with a true claim on the segment, on at most
+  `(n + 3n + 2 + 2(6 + wv)) |S|^(2n + 1 + 6 + wv) / |S|` of them (`n = 6 + rowVars`), for every
+  prover strategy. It is a theorem about the definition that runs, at the model of
+  `Dsig.Verifier.WordRowsCDyn`.
 -/
 
 namespace Dsig.Verifier.WordRowsCRunSound
@@ -25,6 +36,7 @@ open Dsig.Verifier.WordRowsCWords (decode WordsOk)
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Compiler.UniformRowBlockSound (eqVec eqVec_eq_eqTab sumTo_comm_local sumTo_unique)
 open Dsig.Verifier.WiringSpec (sumList sumList_map_congr)
+open Dsig.Spine.IntMulSound (scRunC scStratC scRun_stratC)
 
 set_option autoImplicit false
 
@@ -402,7 +414,437 @@ theorem maskedGate_ne (W : WordSys) (m : Nat → F)
 
 end tables
 
+/-! ## Counting pieces -/
+
+section counting
+
+open Dsig.Verifier.WiringCRunSound (filter_len_mono)
+
+variable {F : Type} [LawfulField F]
+
+/-- `a + γ b + γ² c`. -/
+def linAt (a b c γ : F) : F := add (add a (mul γ b)) (mul (mul γ γ) c)
+
+omit [LawfulField F] in
+theorem tuples_one {α : Type} (S : List α) : tuples S 1 = S.map fun r => [r] := by
+  show S.flatMap (fun r => [([] : List α)].map fun rs => r :: rs) = _
+  induction S with
+  | nil => rfl
+  | cons a S ih =>
+    simp only [List.flatMap_cons, List.map_cons, List.map_nil, List.singleton_append] at ih ⊢
+    rw [ih]
+
+omit [LawfulField F] in
+theorem count_one {α : Type} (S : List α) (d : α) (q : α → Bool) :
+    ((tuples S 1).filter fun g => q (g.getD 0 d)).length = (S.filter q).length := by
+  rw [tuples_one, List.filter_map, List.length_map]
+  rfl
+
+/-- **Two quadratics in `γ` that differ agree at at most two challenges.** -/
+theorem quad_count [DecidableEq F] (S : List F) (hS : S.Nodup) (a b c a' b' c' : F)
+    (hne : ¬ (a = a' ∧ b = b' ∧ c = c')) :
+    (S.filter fun γ => decide (linAt a b c γ = linAt a' b' c' γ)).length ≤ 2 := by
+  have hnz : ∃ e ∈ [sub a a', sub b b', sub c c'], e ≠ zero := by
+    by_cases ha : a = a'
+    · by_cases hb : b = b'
+      · exact ⟨sub c c', by simp, fun h0 => hne ⟨ha, hb, eq_of_sub_eq_zero h0⟩⟩
+      · exact ⟨sub b b', by simp, fun h0 => hb (eq_of_sub_eq_zero h0)⟩
+    · exact ⟨sub a a', by simp, fun h0 => ha (eq_of_sub_eq_zero h0)⟩
+  refine Nat.le_trans (length_filter_mono S _ _ fun γ _ hγ => ?_)
+    (schwartzZippel_roots_le_deg 2 ⟨[sub a a', sub b b', sub c c']⟩ S hS (by simp) hnz)
+  have h : linAt a b c γ = linAt a' b' c' γ := of_decide_eq_true hγ
+  apply decide_eq_true
+  have e : UniPoly.eval ⟨[sub a a', sub b b', sub c c']⟩ γ = sub (linAt a b c γ) (linAt a' b' c' γ) := by
+    show add (sub a a') (mul γ (add (sub b b') (mul γ (add (sub c c') (mul γ zero))))) = _
+    unfold linAt
+    field_alg
+  rw [e, h, LawfulCommRing.sub_self]
+
+/-- The nodes `0, 1, a, a + 1` are distinct for `a ∉ {0, 1}` in characteristic two. -/
+theorem nodes_distinct (h2 : Char2 F) (a : F) (h0 : a ≠ zero) (h1 : a ≠ one) :
+    NodesDistinct (wNode a) 4 := by
+  have f1 : (zero : F) ≠ one := LawfulIntegralDomain.zero_ne_one
+  have f2 : add a one ≠ zero := fun h => h1 (WiringCRun.eq_of_add_eq_zero h2 a one h)
+  have f3 : add a one ≠ one := fun h => h0 (by
+    have := congrArg (fun x => add x one) h
+    simpa only [add_assoc, add_self_char2 h2, add_zero] using this)
+  have f4 : a ≠ add a one := fun h => f1 (by
+    have := congrArg (add a) h
+    rwa [add_self_char2 h2, add_cancel_left_char2 h2] at this)
+  intro i j hi hj h
+  rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl <;>
+  rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;>
+  simp only [wNode, Nat.reduceEqDiff, reduceIte] at h
+  all_goals first
+    | rfl
+    | exact absurd h f1
+    | exact absurd h.symm f1
+    | exact absurd h.symm h0
+    | exact absurd h h0
+    | exact absurd h.symm f2
+    | exact absurd h f2
+    | exact absurd h.symm h1
+    | exact absurd h h1
+    | exact absurd h.symm f3
+    | exact absurd h f3
+    | exact absurd h f4
+    | exact absurd h.symm f4
+
+variable (W : WordSys) (m : Nat → F)
+
+theorem outer_valid (τ : List F) : TermsValid (outerTerms W m τ) := by
+  intro t ht f hf
+  simp only [outerTerms, List.mem_cons, List.mem_nil_iff, or_false] at ht
+  rcases ht with rfl | rfl
+  · simp only [List.mem_cons, List.mem_nil_iff, or_false] at hf
+    rcases hf with rfl | rfl | rfl <;> exact Factor.full_valid _
+  · simp only [List.mem_cons, List.mem_nil_iff, or_false] at hf
+    rcases hf with rfl | rfl <;> exact Factor.full_valid _
+
+theorem outer_deg (τ : List F) : ∀ t ∈ outerTerms W m τ, ∀ i, termDeg t i ≤ 3 := by
+  intro t ht i
+  simp only [outerTerms, List.mem_cons, List.mem_nil_iff, or_false] at ht
+  rcases ht with rfl | rfl <;> simp [termDeg, Factor.full]
+
+theorem inner_valid (sides r : List F) : TermsValid (innerTerms W m sides r) := by
+  intro t ht f hf
+  simp only [innerTerms, List.mem_cons, List.mem_nil_iff, or_false] at ht
+  subst ht
+  simp only [List.mem_cons, List.mem_nil_iff, or_false] at hf
+  rcases hf with rfl | rfl <;> exact Factor.full_valid _
+
+theorem inner_deg (sides r : List F) : ∀ t ∈ innerTerms W m sides r, ∀ i, termDeg t i ≤ 2 := by
+  intro t ht i
+  simp only [innerTerms, List.mem_cons, List.mem_nil_iff, or_false] at ht
+  subst ht
+  simp [termDeg, Factor.full]
+
+end counting
+
+/-! ## Reading a challenge tuple -/
+
+section reading
+
+variable {F : Type} [LawfulField F]
+
+/-- The environment with the challenges `ch`. -/
+def withCh (env : Env F) (ch : List F) : Env F := { env with ch := ch }
+
+theorem nodeRun_congr (a : F) (Q1 Q2 : List F → List F) : ∀ (rs pref : List F) (c : F),
+    (∀ j, j < rs.length → Q1 (pref ++ rs.take j) = Q2 (pref ++ rs.take j)) →
+    nodeRun a Q1 pref c rs = nodeRun a Q2 pref c rs
+  | [], _, _, _ => rfl
+  | r :: rs, pref, c, h => by
+    have h0 : Q1 pref = Q2 pref := by simpa using h 0 (by simp)
+    simp only [nodeRun]
+    rw [h0]
+    exact nodeRun_congr a Q1 Q2 rs (pref ++ [r]) _ (fun j hj => by
+      simpa [List.take_succ_cons, List.append_assoc] using h (j + 1) (by simp; omega))
+
+theorem scRunC_congr (P1 P2 : List F → List F) (D : Nat) : ∀ (rs pref : List F) (c : F),
+    (∀ j, j < rs.length → P1 (pref ++ rs.take j) = P2 (pref ++ rs.take j)) →
+    scRunC P1 D pref c rs = scRunC P2 D pref c rs
+  | [], _, _, _ => rfl
+  | r :: rs, pref, c, h => by
+    have h0 : P1 pref = P2 pref := by simpa using h 0 (by simp)
+    simp only [scRunC]
+    rw [h0]
+    exact scRunC_congr P1 P2 D rs (pref ++ [r]) _ (fun j hj => by
+      simpa [List.take_succ_cons, List.append_assoc] using h (j + 1) (by simp; omega))
+
+theorem seg_eq (l : List F) (a k : Nat) (h : a + k ≤ l.length) : seg l a k = (l.drop a).take k := by
+  apply List.ext_getElem
+  · simp [seg_length]; omega
+  · intro i h1 h2
+    rw [seg_length] at h1
+    simp only [seg, List.getElem_map, List.getElem_range, List.getElem_take, List.getElem_drop]
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega)]
+    rfl
+
+/-- How the receiver reads a tuple `τ ‖ r ‖ γ ‖ ρ` (`|τ| = |r| = 6 + rv`, `|ρ| = M`). -/
+theorem split_reads (τ r ρ : List F) (γ : F) (rv M : Nat) (hτ : τ.length = 6 + rv) (hr : r.length = 6 + rv)
+    (hρ : ρ.length = M) :
+    seg (τ ++ (r ++ (γ :: ρ))) 0 6 = τ.take 6 ∧ seg (τ ++ (r ++ (γ :: ρ))) 6 rv = τ.drop 6 ∧
+      seg (τ ++ (r ++ (γ :: ρ))) (6 + rv) (6 + rv) = r ∧ seg (τ ++ (r ++ (γ :: ρ))) (6 + rv) 6 = r.take 6 ∧
+      seg (τ ++ (r ++ (γ :: ρ))) (6 + rv + 6) rv = r.drop 6 ∧
+      (τ ++ (r ++ (γ :: ρ))).getD (2 * (6 + rv)) zero = γ ∧
+      seg (τ ++ (r ++ (γ :: ρ))) (2 * (6 + rv) + 1) M = ρ ∧
+      (τ ++ (r ++ (γ :: ρ))).take (2 * (6 + rv)) = τ ++ r ∧
+      (∀ j, j ≤ 6 + rv → (τ ++ (r ++ (γ :: ρ))).take (6 + rv + j) = τ ++ r.take j) ∧
+      (∀ j, j ≤ M → (τ ++ (r ++ (γ :: ρ))).take (2 * (6 + rv) + 1 + j) = τ ++ (r ++ (γ :: ρ.take j))) := by
+  have hl : (τ ++ (r ++ (γ :: ρ))).length = 2 * (6 + rv) + 1 + M := by simp [hτ, hr, hρ]; omega
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [seg_eq _ _ _ (by omega)]; simp [List.take_append, hτ]
+  · rw [seg_eq _ _ _ (by omega), List.drop_append_of_le_length (by omega),
+      List.take_append_of_le_length (by simp; omega)]
+    exact List.take_of_length_le (by simp; omega)
+  · have e : (τ ++ (r ++ (γ :: ρ))).drop (6 + rv) = r ++ (γ :: ρ) := by
+      rw [show 6 + rv = τ.length by omega, List.drop_left]
+    rw [seg_eq _ _ _ (by omega), e, List.take_left' hr]
+  · rw [seg_eq _ _ _ (by omega), show 6 + rv = τ.length by omega, List.drop_left,
+      List.take_append_of_le_length (by omega)]
+  · rw [seg_eq _ _ _ (by omega), show 6 + rv + 6 = τ.length + 6 by omega, ← List.drop_drop, List.drop_left,
+      List.drop_append_of_le_length (by omega), List.take_append_of_le_length (by simp; omega)]
+    exact List.take_of_length_le (by simp; omega)
+  · rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega),
+      List.getElem?_append_right (by omega)]
+    simp [hτ, hr, show 2 * (6 + rv) - (6 + rv) - (6 + rv) = 0 by omega]
+  · rw [seg_eq _ _ _ (by omega), show 2 * (6 + rv) + 1 = τ.length + (r.length + 1) by omega,
+      ← List.drop_drop, List.drop_left, ← List.drop_drop, List.drop_left]
+    simp [List.take_of_length_le, hρ]
+  · rw [show 2 * (6 + rv) = τ.length + r.length by omega, List.take_append,
+      List.take_of_length_le (by omega), List.take_append, List.take_of_length_le (by omega)]
+    simp
+  · intro j hj
+    rw [show 6 + rv + j = τ.length + j by omega, List.take_append,
+      List.take_of_length_le (by omega), List.take_append_of_le_length (by omega)]
+    simp
+  · intro j hj
+    rw [show 2 * (6 + rv) + 1 + j = τ.length + (r.length + (1 + j)) by omega, List.take_append,
+      List.take_of_length_le (by omega), List.take_append, List.take_of_length_le (by omega)]
+    simp [Nat.add_comm 1 j]
+
+end reading
+
+/-! ## What an accepting run says -/
+
+section accept
+
+variable {F : Type} [LawfulField F]
+
+/-- The outer messages the strategy sends after `τ` and the outer challenges `p`. -/
+noncomputable def Qτ (env : Env F) (τ p : List F) : List F :=
+  (List.range 3).map fun i => (env.P (τ ++ p) 0).getD i zero
+
+/-- The final `A, B, C` the strategy sends after `τ ‖ r`. -/
+noncomputable def finAt (env : Env F) (τ r : List F) (k : Nat) : F := (env.P (τ ++ r) 1).getD k zero
+
+/-- The inner messages the strategy sends after `τ ‖ r ‖ γ` and the inner challenges `p`. -/
+noncomputable def Pin (env : Env F) (τ r : List F) (γ : F) : Dsig.Spine.IntMulSound.Strat F :=
+  fun p _ => env.P (τ ++ (r ++ (γ :: p))) 2
+
+/-- The words `receive` admits are well formed: `WordsOk`. -/
+theorem wordsOk_of_recv (env : Env F) (hrecv : recvOk (Model env) = true) : WordsOk env.w := by
+  have hwd : ∀ i, Ops.word (Model env) i = Ops.word (WordRowsCSound.Model (plainEnv env)) i := fun _ => rfl
+  have hr := hrecv
+  rw [recvOk_words hwd] at hr
+  simp only [recvOk, Bool.and_eq_true, decide_eq_true_eq] at hr
+  exact WordRowsCWords.wordsOk_sound (env := plainEnv env) hr.1.1
+
+/-- **What an accepting run of `receive` at the tuple `τ ‖ r ‖ γ ‖ ρ` says**: the outer rounds
+from `0` end at `(A B + C) · eqLow(τ_j, r_j) · rowDot(τ_i, r_i)`, and the inner rounds from
+`A + γ B + γ² C + constSum(r)` end at `v · weight(r, ρ)` (`receive_model` read at the tuple). -/
+theorem accept_reads (h2 : Char2 F) (env : Env F) (hrecv : recvOk (Model env) = true)
+    (τ r ρ : List F) (γ : F) (hτ : τ.length = nOut env) (hr : r.length = nOut env) (hρ : ρ.length = nIn env)
+    (hacc : (receive (H := Model (withCh env (τ ++ (r ++ (γ :: ρ))))) (⟨[], 0, true⟩ : St F)).ok = true)
+    (hfit : (receive (H := Model (withCh env (τ ++ (r ++ (γ :: ρ))))) (⟨[], 0, true⟩ : St F)).s.length < 2 ^ 62) :
+    nodeRun (env.nd 2) (Qτ env τ) [] zero r =
+        mul (add (mul (finAt env τ r 0) (finAt env τ r 1)) (finAt env τ r 2))
+          (mul (eqLow (τ.take 6) (r.take 6)) ((decode env.w).rowDot (τ.drop 6) (r.drop 6))) ∧
+      scRunC (fun p => Pin env τ r γ p 2) 2 []
+          (add (linAt (finAt env τ r 0) (finAt env τ r 1) (finAt env τ r 2) γ)
+            ((decode env.w).constSum (sidesOf γ) r)) ρ =
+        mul (val (withCh env (τ ++ (r ++ (γ :: ρ))))) ((decode env.w).weight (sidesOf γ) r ρ) := by
+  have hrecv' : recvOk (Model (withCh env (τ ++ (r ++ (γ :: ρ))))) = true :=
+    (@recvOk_words (Model (withCh env (τ ++ (r ++ (γ :: ρ))))) (St F) (Model env) (St F)
+      (model (withCh env (τ ++ (r ++ (γ :: ρ))))).toOps (model env).toOps (fun _ => rfl)).trans hrecv
+  obtain ⟨hout, hin⟩ := (receive_model (withCh env (τ ++ (r ++ (γ :: ρ)))) h2 hrecv' hfit).1 hacc
+  have hN : nOut env = 6 + (decode env.w).rowVars := rfl
+  obtain ⟨s1, s2, s3, s4, s5, s6, s7, s8, s9, s10⟩ := split_reads τ r ρ γ (decode env.w).rowVars (nIn env)
+    (by rw [hτ]; rfl) (by rw [hr]; rfl) hρ
+  have hfin : ∀ k, fin (withCh env (τ ++ (r ++ (γ :: ρ)))) k = finAt env τ r k := fun k => by
+    unfold fin finAt; rw [show nOut (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars from rfl]
+    exact congrArg (fun l => (env.P l 1).getD k zero) s8
+  have hgam : gam (withCh env (τ ++ (r ++ (γ :: ρ)))) = γ := s6
+  constructor
+  · unfold outerCheck at hout
+    simp only [show nOut (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars from rfl,
+      show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl,
+      show (withCh env (τ ++ (r ++ (γ :: ρ)))).w = env.w from rfl,
+      show (withCh env (τ ++ (r ++ (γ :: ρ)))).nd = env.nd from rfl, s1, s2, s3, s4, s5, hfin] at hout
+    rw [← WiringCRun.eq_of_add_eq_zero h2 _ _ hout]
+    apply nodeRun_congr
+    intro j hj
+    rw [hr, hN] at hj
+    simp only [List.nil_append, Qo, Qτ, List.length_take, Nat.min_eq_left (show j ≤ r.length by omega)]
+    rw [show nOut (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars from rfl,
+      show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl, s9 j (by omega)]
+    rfl
+  · unfold innerCheck at hin
+    simp only [show nOut (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars from rfl,
+      show nIn (withCh env (τ ++ (r ++ (γ :: ρ)))) = nIn env from rfl,
+      show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl,
+      show (withCh env (τ ++ (r ++ (γ :: ρ)))).w = env.w from rfl, s3, s7, hfin, hgam] at hin
+    rw [← WiringCRun.eq_of_add_eq_zero h2 _ _ hin]
+    unfold linAt
+    apply scRunC_congr
+    intro j hj
+    rw [hρ] at hj
+    simp only [List.nil_append, Qi, Pin, List.length_take, Nat.min_eq_left (show j ≤ ρ.length by omega)]
+    rw [show nOut (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars from rfl,
+      show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl, s10 j (by omega)]
+    rfl
+
+end accept
+
+/-! ## Soundness of the definition that runs -/
+
+section sound
+
+open Dsig.Verifier.WiringCRunSound (filter_len_mono)
+
+variable {F : Type} [LawfulField F]
+
+/-- `A + γ B + γ² C` of the finals the strategy sends after `τ ‖ r`. -/
+noncomputable def linF (env : Env F) (τ r : List F) (γ : F) : F :=
+  linAt (finAt env τ r 0) (finAt env τ r 1) (finAt env τ r 2) γ
+
+/-- `A~(r) + γ B~(r) + γ² C~(r)`: the same at the sides' true values. -/
+noncomputable def linT (W : WordSys) (m : Nat → F) (r : List F) (γ : F) : F :=
+  linAt (mle (sideVal W m 0) r) (mle (sideVal W m 1) r) (mle (sideVal W m 2) r) γ
+
+/-- **Soundness of the definition that runs.** Over the challenges `ch ∈ S^(2n + 1 + 6 + wv)`
+that `WordRowsC.receive` draws (`τ` of `n = 6 + rowVars`, the outer rounds' `r` of `n`, `γ`, the
+inner rounds' `ρ` of `6 + wv`), run against any prover strategy `env.P`, on statement words
+`env.w` the receiver admits and a table `m` on which some active row of `W = decode env.w` is
+false (`A · B + C ≠ 0` at one of its 64 bits, `gateAt`): the tuples on which the compiled
+receiver accepts and the claim it returns on the segment, `(ρ, v)`, is true of `m`
+(`v = m~(ρ)`), are at most `(n + 3n + 2 + 2(6 + wv)) |S|^(2n + 1 + 6 + wv) / |S|`.
+
+The bound is the composition (`Dsig.Piop.Twist.count_compose`) over `τ ‖ r ‖ γ ‖ ρ`:
+* `τ`, `n`: the outer sum `Σ_y eq(τ, y) [y / 64 active] (A B + C)(y)` is the extension of the
+  masked gate at `τ` (`cubeSum_outer`), which is not the zero table (`maskedGate_ne`, the active
+  rows being distinct, `rows_nodup`), so it vanishes at at most `n |S|^n / |S|` of the `τ`
+  (`mle_zero_count`);
+* `r`, `3n`: at any other `τ` the claim `0` is false, and the outer rounds (degree three, at
+  the nodes `0, 1, a, a + 1`, `nodes_distinct`) end at the summand's value at `r` on at most
+  `3n |S|^n / |S|` of the `r` for every strategy (`sumcheck_sound_terms_nodes`); an accepting
+  run whose finals are the sides' values `A~(r), B~(r), C~(r)` ends there (`accept_reads`,
+  `mle_rowMask`), so at any other `r` the finals differ from them;
+* `γ`, `2`: two different quadratics `A + γ B + γ² C` agree at at most two `γ` (`quad_count`);
+* `ρ`, `2(6 + wv)`: at any other `γ` the inner claim `A + γ B + γ² C + constSum(r)` is not the
+  inner sum `Σ_x W_r(x) m(x)` (`inner_target`), and the inner rounds (degree two, compressed:
+  `scRun_stratC`) end at `weight(r, ρ) · m~(ρ)` on at most `2(6 + wv) |S|^(6 + wv) / |S|` of the
+  `ρ` (`sumcheck_sound_terms`), which an accepting run whose claim is true does
+  (`accept_reads`, `evalMle_inner`).
+
+Hypotheses and who discharges them: `Char2 F` (`GF(2^64)` and its extensions); `hrecv`,
+`receive`'s own first check (it refuses otherwise); `hnd`, the environment's node `2` is
+neither `0` nor `1` (`domain_node(2)` of `GF(2^64)` is the bit pattern `2`, the generator `x`);
+`hS`, the challenge set has no repeats; `hfalse`, the false row. The scratch bound of
+`receive_model` is the conjunct `s.length < 2 ^ 62` of the counted event: every run the Rust
+`Arena` finishes keeps its scratch in a `Vec<u64>`. The prover strategy is arbitrary. -/
+theorem receive_sound [DecidableEq F] (h2 : Char2 F) (env : Env F) (hrecv : recvOk (Model env) = true)
+    (hnd : env.nd 2 ≠ zero ∧ env.nd 2 ≠ one) (S : List F) (hS : S.Nodup) (m : Nat → F)
+    (hfalse : ∃ p ∈ (decode env.w).rows, ∃ b, b < 64 ∧ gateAt (decode env.w) m (64 * p + b) ≠ zero) :
+    ((tuples S (2 * nOut env + 1 + nIn env)).filter fun ch =>
+        (receive (H := Model (withCh env ch)) (⟨[], 0, true⟩ : St F)).ok &&
+        decide ((receive (H := Model (withCh env ch)) (⟨[], 0, true⟩ : St F)).s.length < 2 ^ 62) &&
+        decide (val (withCh env ch) = mle m (seg ch (2 * nOut env + 1) (nIn env)))).length * S.length
+      ≤ (nOut env + 3 * nOut env + 2 + 2 * nIn env) * S.length ^ (2 * nOut env + 1 + nIn env) := by
+  have hok : (decode env.w).ok := (wordsOk_of_recv env hrecv).ok
+  have hNv : nOut env = 6 + (decode env.w).rowVars := rfl
+  rw [show 2 * nOut env + 1 + nIn env = nOut env + (nOut env + (1 + nIn env)) by omega,
+    show nOut env + 3 * nOut env + 2 + 2 * nIn env = nOut env + (3 * nOut env + (2 + 2 * nIn env)) by omega]
+  refine count_compose S (nOut env) (nOut env + (1 + nIn env)) (nOut env) (3 * nOut env + (2 + 2 * nIn env))
+    (fun τ => decide (mle (maskedGate (decode env.w) m) τ = zero)) _
+    (mle_zero_count S hS _ _ (maskedGate_ne _ m hfalse)) ?_
+  intro τ hτS hτ0
+  have hτl : τ.length = nOut env := tuples_length S _ τ hτS
+  have hgood : (zero : F) ≠ cubeSum (outerTerms (decode env.w) m τ) (nOut env) := by
+    rw [cubeSum_outer h2 _ m τ _ hτl]
+    intro h
+    rw [← h] at hτ0
+    simp at hτ0
+  refine count_compose S (nOut env) (1 + nIn env) (3 * nOut env) (2 + 2 * nIn env)
+    (fun r => decide (nodeRun (env.nd 2) (Qτ env τ) [] zero r = evalMle (outerTerms (decode env.w) m τ) r)) _
+    ?_ ?_
+  · -- the outer rounds
+    have h := sumcheck_sound_terms_nodes S hS (wNode (env.nd 2)) (by simp [wNode]) (by simp [wNode]) (nOut env)
+      (outerTerms (decode env.w) m τ) (outer_valid _ m τ) (fun _ => 3)
+      (fun _ => nodes_distinct h2 _ hnd.1 hnd.2) (outer_deg _ m τ) (Qτ env τ) zero hgood
+    rw [degSum_const _ 3 _ 0 (fun _ _ => rfl), Nat.mul_comm (nOut env) 3] at h
+    refine Nat.le_trans (Nat.le_of_eq ?_) h
+    congr 2
+    apply List.filter_congr
+    intro rs _
+    rw [scRunNodes_eq_nodeRun _ _ (fun p => by simp [Qτ]) rs [] zero]
+    simp
+  intro r hrS hr0
+  have hrl : r.length = nOut env := tuples_length S _ r hrS
+  by_cases htrue : finAt env τ r 0 = mle (sideVal (decode env.w) m 0) r ∧
+      finAt env τ r 1 = mle (sideVal (decode env.w) m 1) r ∧ finAt env τ r 2 = mle (sideVal (decode env.w) m 2) r
+  · -- the finals are the sides' values at `r`: no run accepts
+    refine Nat.le_trans (Nat.mul_le_mul_right _ (filter_len_mono _ (fun _ => false) _ ?_)) ?_
+    rotate_left
+    · have e : ∀ l : List (List F), (l.filter fun _ => false).length = 0 := fun l => by
+        induction l with
+        | nil => rfl
+        | cons _ _ ih => simp [ih]
+      rw [e]
+      simp
+    intro s hs hB
+    exfalso
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hB
+    obtain ⟨⟨hacc, hfit⟩, -⟩ := hB
+    have hsl := tuples_length S _ s hs
+    obtain ⟨γ, ρ, rfl⟩ : ∃ γ ρ, s = γ :: ρ := by
+      cases s with
+      | nil => simp at hsl; omega
+      | cons γ ρ => exact ⟨γ, ρ, rfl⟩
+    have hρl : ρ.length = nIn env := by simp at hsl; omega
+    have ha := (accept_reads h2 env hrecv τ r ρ γ hτl hrl hρl hacc hfit).1
+    rw [ha, evalMle_outer, mle_rowMask h2 _ τ r (hτl.trans hNv) (hrl.trans hNv), ← htrue.1, ← htrue.2.1,
+      ← htrue.2.2] at hr0
+    exact absurd (mul_comm _ _) (of_decide_eq_false hr0)
+  · refine count_compose S 1 (nIn env) 2 (2 * nIn env)
+      (fun g => decide (linF env τ r (g.getD 0 zero) = linT (decode env.w) m r (g.getD 0 zero))) _ ?_ ?_
+    · -- `γ`
+      have hc1 := count_one S zero (fun γ => decide (linF env τ r γ = linT (decode env.w) m r γ))
+      rw [hc1, Nat.pow_one]
+      exact Nat.mul_le_mul_right _ (quad_count S hS _ _ _ _ _ _ htrue)
+    intro g hgS hg0
+    obtain ⟨γ, rfl⟩ : ∃ γ, g = [γ] := by
+      have hgl := tuples_length S 1 g hgS
+      match g, hgl with
+      | [γ], _ => exact ⟨γ, rfl⟩
+    have hc : add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) r) ≠
+        cubeSum (innerTerms (decode env.w) m (sidesOf γ) r) (nIn env) := by
+      intro h
+      have h' : add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) r) =
+          cubeSum (innerTerms (decode env.w) m (sidesOf γ) r) (6 + (decode env.w).wordVars) := h
+      have ht := inner_target h2 (decode env.w) m (sidesOf γ) r (hrl.trans hNv)
+      rw [show sideComb (decode env.w) m (sidesOf γ) = fun y => add (add (sideVal (decode env.w) m 0 y)
+          (mul γ (sideVal (decode env.w) m 1 y))) (mul (mul γ γ) (sideVal (decode env.w) m 2 y)) from
+        funext (sideComb_sidesOf _ m γ), mle_lin3, ← h', add_assoc (linF env τ r γ), add_self_char2 h2, add_zero] at ht
+      have hT : linT (decode env.w) m r γ = linF env τ r γ := ht
+      simp only [List.getD_cons_zero] at hg0
+      rw [hT] at hg0
+      simp at hg0
+    have h := sumcheck_sound_terms S hS (nIn env) (innerTerms (decode env.w) m (sidesOf γ) r)
+      (inner_valid _ m _ r) (fun _ => 2) (inner_deg _ m _ r)
+      (fun pref => ⟨scStratC (Pin env τ r γ) 2 2 (add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) r))
+        pref 2⟩) _ hc
+    rw [degSum_const _ 2 _ 0 (fun _ _ => rfl), Nat.mul_comm (nIn env) 2] at h
+    refine Nat.le_trans (Nat.mul_le_mul_right _ (filter_len_mono _ _ _ (fun ρ hρS hB => ?_))) h
+    simp only [Bool.and_eq_true, decide_eq_true_eq, List.cons_append, List.nil_append] at hB
+    obtain ⟨⟨hacc, hfit⟩, hval⟩ := hB
+    have hρl : ρ.length = nIn env := tuples_length S _ ρ hρS
+    have hin := (accept_reads h2 env hrecv τ r ρ γ hτl hrl hρl hacc hfit).2
+    obtain ⟨-, -, -, -, -, -, s7, -⟩ := split_reads τ r ρ γ (decode env.w).rowVars (nIn env)
+      (hτl.trans hNv) (hrl.trans hNv) hρl
+    rw [hNv, s7] at hval
+    apply decide_eq_true
+    rw [scRun_stratC (Pin env τ r γ) 2 2 (by decide) (add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) r))
+      ρ [] (add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) r)) rfl]
+    unfold linF
+    rw [hin, evalMle_inner h2 _ hok m _ r ρ (hrl.trans hNv) hρl, hval, mul_comm]
+
+end sound
+
 #assert_std_axioms layoutFrom_sorted itemRows_sorted rows_sorted rows_nodup rows_lt eqVec_dot eqLow_eq_sum eqLow_eq_mle
   sideComb_sidesOf mle_lin3 inner_target evalMle_inner evalMle_outer cubeSum_outer mle_rowMask maskedGate_ne
+  tuples_one count_one quad_count nodes_distinct outer_valid outer_deg inner_valid inner_deg nodeRun_congr scRunC_congr
+  seg_eq split_reads wordsOk_of_recv accept_reads receive_sound
 
 end Dsig.Verifier.WordRowsCRunSound
