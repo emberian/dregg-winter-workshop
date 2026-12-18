@@ -2649,6 +2649,34 @@ fn verify_transparent_opened(
     Ok(())
 }
 
+pub use crate::flat_lean::ReceiverRun;
+
+/// The compiled receivers' runs of a transparent proof of `circuit` whose claims were opened
+/// directly ([`verify_slab_circuit_transparent`] up to the opening, which is not checked here):
+/// each receiver's statement words, received values and drawn challenges, in the order
+/// `Dsig.Verifier.FlatC.verify` ran them. A verified cycle leaf lays them into the slots of the
+/// receivers' recorded rows. `None` (an error) when the compiled sequence refuses, or the plan has
+/// receivers that are not compiled Lean.
+pub fn transparent_receiver_runs(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    proof: &SlabCircuitTransparentProof,
+) -> Result<Vec<ReceiverRun>, SlabCircuitError> {
+    let plan = circuit.build_plan(pub_io)?;
+    if !plan.shout_cos.is_empty() || !plan.call_cos.is_empty() {
+        return Err(SlabCircuitError::Refused);
+    }
+    let statement = circuit.statement_bytes(pub_io, context);
+    let params = transparent_params(&plan.layout, target, dest)?;
+    let flat = transparent_flat(&plan, &statement, &params, proof, true)?;
+    crate::flat_lean::verify_logged(&flat.binding, flat.runs, flat.batch)
+        .map(|(_, _, runs)| runs)
+        .ok_or(SlabCircuitError::Refused)
+}
+
 /// The flat statement of a transparent proof ([`crate::flat_lean::verify`]'s arguments).
 struct TransparentFlat {
     binding: Vec<u64>,
