@@ -20,7 +20,8 @@ What is lowered (the costs are in `LowerWord`, `LowerBytes`, `LowerAlu64`, `Lowe
 * byte selects `bsel i v` (`i < 8`), concatenations `cat` of every width;
 * `endian` `le16`, `le32`, `le64`;
 * 64-bit `add`, `sub`, `mul`, `div`, `mod`, `or`, `and`, `xor`, `neg`, `mov`, `uhmul`, `hor64`,
-  and `lsh`, `rsh` by a constant;
+  and `lsh`, `rsh` by a constant (a `mul` by a constant on either side as shifts and additions,
+  `LowerMul`);
 * 32-bit `add`, `sub`, `mul`, `div`, `mod`, `or`, `and`, `xor`, `neg`, `mov`, and `lsh`, `rsh` by a
   constant.
 
@@ -42,29 +43,32 @@ set_option autoImplicit false
 
 /-! ## ALU dispatch -/
 
-def aluW (ver : Version) (w32 imm : Bool) (op : AluOp) (x y : SlabLin) (bk : Option UInt64) :
+/-- The lowering of `.alu w32 imm op a b` on the operands' forms `x`, `y`; `ak`, `bk` are the
+operands' values when they are constants (a product by a constant becomes shifts and additions,
+`mulOpW`). -/
+def aluW (ver : Version) (w32 imm : Bool) (op : AluOp) (x y : SlabLin) (ak bk : Option UInt64) :
     SlabM SlabLin :=
-  if w32 then alu32W ver imm op x y bk else alu64W ver imm op x y bk
+  if w32 then alu32W ver imm op x y ak bk else alu64W ver imm op x y ak bk
 
 def aluLowered (w32 : Bool) (op : AluOp) (bk : Option UInt64) : Bool :=
   if w32 then alu32Lowered op bk else alu64Lowered op bk
 
 theorem aluW_noPub (ver : Version) (w32 imm : Bool) (op : AluOp) (x y : SlabLin)
-    (bk : Option UInt64) : NoPub (aluW ver w32 imm op x y bk) := by
+    (ak bk : Option UInt64) : NoPub (aluW ver w32 imm op x y ak bk) := by
   unfold aluW; split
-  · exact alu32W_noPub _ _ _ _ _ _
-  · exact alu64W_noPub _ _ _ _ _ _
+  · exact alu32W_noPub _ _ _ _ _ _ _
+  · exact alu64W_noPub _ _ _ _ _ _ _
 
 theorem aluW_sound (w : Nat → BitVec 64) (ver : Version) (w32 imm : Bool) (op : AluOp)
-    (x y : SlabLin) (a b : UInt64) (bk : Option UInt64) (hx : x.eval w = a.toBitVec)
-    (hy : y.eval w = b.toBitVec) (hbk : ∀ c, bk = some c → b = c)
-    (hs : aluLowered w32 op bk = true) :
-    SlabSound w (aluW ver w32 imm op x y bk)
+    (x y : SlabLin) (a b : UInt64) (ak bk : Option UInt64) (hx : x.eval w = a.toBitVec)
+    (hy : y.eval w = b.toBitVec) (hak : ∀ c, ak = some c → a = c)
+    (hbk : ∀ c, bk = some c → b = c) (hs : aluLowered w32 op bk = true) :
+    SlabSound w (aluW ver w32 imm op x y ak bk)
       (fun r => r.eval w = ((evalAlu ver w32 imm op a b).getD 0).toBitVec) := by
   unfold aluW evalAlu
   cases w32
-  · exact alu64W_sound w ver imm op x y a b bk hx hy hbk (by simpa [aluLowered] using hs)
-  · exact alu32W_sound w ver imm op x y a b bk hx hy hbk (by simpa [aluLowered] using hs)
+  · exact alu64W_sound w ver imm op x y a b ak bk hx hy hak hbk (by simpa [aluLowered] using hs)
+  · exact alu32W_sound w ver imm op x y a b ak bk hx hy hak hbk (by simpa [aluLowered] using hs)
 
 /-! ## Expressions -/
 
@@ -100,7 +104,7 @@ def compileE (ver : Version) (ins : Inputs) (e : E) : SlabM SlabLin :=
     | .alu w32 imm op a b => do
       let x ← compileE ver ins a
       let y ← compileE ver ins b
-      aluW ver w32 imm op x y (constOf b)
+      aluW ver w32 imm op x y (constOf a) (constOf b)
     | .endian k a => do
       let x ← compileE ver ins a
       endianW k x
@@ -260,8 +264,8 @@ theorem compileE_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver 
     rw [compileE, hf]
     apply (compileE_sound w ver ρ hver ins hins a ha).step; intro x hx
     apply (compileE_sound w ver ρ hver ins hins b hbs).step; intro y hy
-    refine (aluW_sound w ver w32 imm op x y _ _ (constOf b) hx hy
-      (fun c hc => constOf_eval hc) hop).weaken fun r hr => ?_
+    refine (aluW_sound w ver w32 imm op x y _ _ (constOf a) (constOf b) hx hy
+      (fun c hc => constOf_eval hc) (fun c hc => constOf_eval hc) hop).weaken fun r hr => ?_
     rw [hr, E.eval, hver]
   | .endian k a, hs =>
     refine compileE_cases w ver ρ ins hins _ fun hf => ?_
@@ -297,7 +301,7 @@ theorem compileE_noPub (ver : Version) (ins : Inputs) (e : E) : NoPub (compileE 
         NoPub.bind (noPub_if _ _ (compileE_noPub ver ins _)) fun _ =>
         NoPub.bind (noPub_if _ _ (compileE_noPub ver ins _)) fun _ => catW_noPub _ _
     · exact NoPub.bind (compileE_noPub ver ins _) fun _ =>
-        NoPub.bind (compileE_noPub ver ins _) fun _ => aluW_noPub _ _ _ _ _ _ _
+        NoPub.bind (compileE_noPub ver ins _) fun _ => aluW_noPub _ _ _ _ _ _ _ _
     · exact NoPub.bind (compileE_noPub ver ins _) fun _ => endianW_noPub _ _
     · exact NoPub.pure _
 termination_by sizeOf e

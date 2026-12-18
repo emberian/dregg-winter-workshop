@@ -37,13 +37,13 @@ theorem stable_insLt (ins : Inputs) : Stable (fun n _ => InsLt n ins) :=
   fun _ _ _ _ hn _ h p hp => (h p hp).mono hn
 
 theorem aluW_comp (ver : Version) (w32 imm : Bool) (op : AluOp) (x y : SlabLin)
-    (bk : Option UInt64) :
-    SlabComp (aluW ver w32 imm op x y bk) (fun n _ => LinLt n x ∧ LinLt n y)
+    (ak bk : Option UInt64) :
+    SlabComp (aluW ver w32 imm op x y ak bk) (fun n _ => LinLt n x ∧ LinLt n y)
       (fun n _ r => LinLt n r) := by
   unfold aluW
   split
-  · exact alu32W_comp ver imm op x y bk
-  · exact alu64W_comp ver imm op x y bk
+  · exact alu32W_comp ver imm op x y ak bk
+  · exact alu64W_comp ver imm op x y ak bk
 
 /-- The input bytes `bytesFrom` finds are held forms. -/
 theorem bytesFrom_mem {ins : Inputs} : ∀ {o m : Nat} {is : List SlabLin},
@@ -100,7 +100,7 @@ theorem compileE_comp (ver : Version) (ins : Inputs) (e : E) :
         fun _ _ h => ⟨h, h⟩) fun x => ?_
       refine SlabComp.bind' (((compileE_comp ver ins b).frame (stable_linLt x)).pre
         fun _ _ h => ⟨h.2, h.1⟩) fun y => ?_
-      exact (aluW_comp ver w32 imm op x y _).pre fun _ _ h => ⟨h.2, h.1⟩
+      exact (aluW_comp ver w32 imm op x y _ _).pre fun _ _ h => ⟨h.2, h.1⟩
     | .endian k a, hf =>
       rw [compileE, hf]
       exact SlabComp.bind' (compileE_comp ver ins a) fun x => endianW_comp k x

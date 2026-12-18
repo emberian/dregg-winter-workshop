@@ -3,9 +3,10 @@ import SolanaLift.Path.LowerAlu64
 /-!
 # 32-bit ALU operations as word circuits
 
-`alu32W ver imm op x y bk` lowers `evalAlu32 ver op imm a b`. The low half of a 64-bit result is
+`alu32W ver imm op x y ak bk` lowers `evalAlu32 ver op imm a b` (`ak`, `bk` as for `alu64W`). The low half of a 64-bit result is
 the 32-bit result for `add`, `sub`, `mul`, `and`, `or`, `xor`, `neg` and a left shift, so each is
-its 64-bit lowering followed by the extension `evalAlu32` applies: zero-filled (`zextL`, one AND
+its 64-bit lowering followed by the extension `evalAlu32` applies (a multiplication by a
+constant only the low 32 bits of `mulOpW 32`, from the digits of the constant's low half): zero-filled (`zextL`, one AND
 row) for the bitwise operations, `neg`, shifts, quotients and from version 2 the arithmetic ones,
 sign-filled (`sextL`) for the arithmetic ones before version 2. A right shift and a division read
 only the low half, so they zero-extend the operands first.
@@ -92,7 +93,7 @@ theorem shr32_val (a c : UInt32) :
 /-- The shift amount of a 32-bit shift by the constant `c`. -/
 def sh32 (bk : Option UInt64) : Nat := ((bk.getD 0).toUInt32 &&& 31).toNat
 
-def alu32W (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin) (bk : Option UInt64) :
+def alu32W (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin) (ak bk : Option UInt64) :
     SlabM SlabLin :=
   let sx := !ver.explicitSignExt
   match op with
@@ -101,8 +102,8 @@ def alu32W (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin) (bk : Optio
     let t ← if imm && ver.swapSubImm then sub64 y x else sub64 x y
     ext32L sx t
   | .mul => do
-    let p ← mulL x y
-    if ver.enablePqr then zextL p.1 else ext32L sx p.1
+    let p ← mulOpW 32 x y ak bk
+    if ver.enablePqr then zextL p else ext32L sx p
   | .div => do
     let x' ← zextL x
     let y' ← zextL y
@@ -132,13 +133,13 @@ def alu32Lowered (op : AluOp) (bk : Option UInt64) : Bool :=
   | _ => false
 
 theorem alu32W_noPub (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
-    (bk : Option UInt64) : NoPub (alu32W ver imm op x y bk) := by
+    (ak bk : Option UInt64) : NoPub (alu32W ver imm op x y ak bk) := by
   cases op <;> simp only [alu32W]
   · exact NoPub.bind (add64_noPub _ _) fun _ => ext32L_noPub _ _
   · split
     · exact NoPub.bind (sub64_noPub _ _) fun _ => ext32L_noPub _ _
     · exact NoPub.bind (sub64_noPub _ _) fun _ => ext32L_noPub _ _
-  · refine NoPub.bind (mulL_noPub _ _) fun _ => ?_
+  · refine NoPub.bind (mulOpW_noPub _ _ _ _ _) fun _ => ?_
     split
     · exact zextL_noPub _
     · exact ext32L_noPub _ _
@@ -160,10 +161,10 @@ theorem alu32W_noPub (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
   all_goals exact NoPub.pure _
 
 theorem alu32W_sound (w : Nat → BitVec 64) (ver : Version) (imm : Bool) (op : AluOp)
-    (x y : SlabLin) (a b : UInt64) (bk : Option UInt64) (hx : x.eval w = a.toBitVec)
-    (hy : y.eval w = b.toBitVec) (hbk : ∀ c, bk = some c → b = c)
-    (hs : alu32Lowered op bk = true) :
-    SlabSound w (alu32W ver imm op x y bk)
+    (x y : SlabLin) (a b : UInt64) (ak bk : Option UInt64) (hx : x.eval w = a.toBitVec)
+    (hy : y.eval w = b.toBitVec) (hak : ∀ c, ak = some c → a = c)
+    (hbk : ∀ c, bk = some c → b = c) (hs : alu32Lowered op bk = true) :
+    SlabSound w (alu32W ver imm op x y ak bk)
       (fun r => r.eval w = ((evalAlu32 ver op imm a b).getD 0).toBitVec) := by
   cases op with
   | add =>
@@ -185,8 +186,9 @@ theorem alu32W_sound (w : Nat → BitVec 64) (ver : Version) (imm : Bool) (op : 
         rw [ht, hx, hy, setWidth_sub32, UInt32.toBitVec_sub, lo32, lo32])]
   | mul =>
     simp only [alu32W, evalAlu32]
-    apply (mulL_sound w x y).step; intro p ⟨hp, _⟩
-    have hlo : (p.1.eval w).setWidth 32 = (a.toUInt32 * b.toUInt32).toBitVec := by
+    apply (mulOpW_sound w 32 (by decide) x y ak bk (fun c hc => by rw [hx, hak c hc])
+      (fun c hc => by rw [hy, hbk c hc])).step; intro p hp
+    have hlo : (p.eval w).setWidth 32 = (a.toUInt32 * b.toUInt32).toBitVec := by
       rw [hp, hx, hy, BitVec.setWidth_mul _ _ (by decide), UInt32.toBitVec_mul, lo32, lo32]
     split
     · refine (zextL_sound w _).weaken fun r hr => ?_
