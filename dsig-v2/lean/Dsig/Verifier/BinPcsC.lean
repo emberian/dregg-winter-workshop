@@ -30,6 +30,7 @@ The module imports nothing beyond the prelude (`lean-c-link` compiles it on its 
   then per later stage its fiber indices `nextQGo`, its symbols `fillGo`, its Merkle check
   against its inner root, the folds `foldsGo` / `foldFiberC`), and the final codeword at the
   last stage's positions in the point form of `final_codeword_at` (`finalGo`).
+* All of it in order, the one entry: `verifyBoundC`, exported as `bp_verify_bound`.
 
 Values the code computes and reads back later are pushed on the scratch list; a computation
 that pushes returns the token, its value pushed last.
@@ -1155,6 +1156,26 @@ def queryStages (c0 tb qb nq rh : UInt64) (t : T) : T :=
     stagesC (H := H) c0 tb (wordVars H + 1) 1 (nStages H - 1) (d0 H - k) k qb nq fi t
   else refuse (H := H) t
 
+/-! ## The verifier, one entry -/
+
+/-- **The verifier of an opening inside a proof** (`BinPcsVerify.verifyBound`), the commitment
+root the digest `rh`: on a statement the code takes (`wordsOk`), claims it takes (`claimsOk`), a
+proof of the row's lengths (`shapeOk`) and a token with `room`, the checks before the query phase
+(`algebra`: the coins from scratch entry `len t`, the grinding word and the drawn fiber indices
+from word `lenW t`), the twiddle table, the drawn indices sorted without repeats (`sortGo`), then
+the query phase (`queryStages`); else the evaluation is refused. -/
+def verifyBoundC (rh : UInt64) (t : T) : T :=
+  if wordsOk H && room (H := H) t && claimsOk H && shapeOk H then
+    let c0 := Ops.len (H := H) t
+    let w0 := Ops.lenW (H := H) t
+    let t := algebra (H := H) t
+    let tb := Ops.lenW (H := H) t
+    let t := twTable (H := H) t
+    let qb := Ops.lenW (H := H) t
+    let t := sortGo (H := H) t (w0 + 1) (queries H) 0 (queries H) t
+    queryStages (H := H) c0 tb qb (Ops.lenW (H := H) t - qb) rh t
+  else refuse (H := H) t
+
 end ops
 
 /-! ## Exports -/
@@ -1193,5 +1214,10 @@ scratch entry `c0`, the twiddle table at word `tb`, the sorted fiber indices fro
 of them), the commitment root the digest `rh`; the token after them. -/
 @[export bp_query_stages] def queryStagesC (cx t c0 tb qb nq rh : UInt64) : UInt64 :=
   queryStages (H := Hd cx) (T := Tk cx) c0 tb qb nq rh t
+
+/-- **The opening's verifier** (`verifyBoundC`) from the token `t`, the commitment root the digest
+`rh`; the token after it. -/
+@[export bp_verify_bound] def verifyBoundE (cx t rh : UInt64) : UInt64 :=
+  verifyBoundC (H := Hd cx) (T := Tk cx) rh t
 
 end Dsig.Verifier.BinPcsC
