@@ -108,7 +108,7 @@ structure Rec (α : Type) where
 def Rec.covers {α : Type} (r : Rec α) (x : Word) : Bool := (x - r.a).toNat < r.w.bytes
 
 /-- Every byte of `r` is a byte of `r'`. -/
-def Rec.within {α : Type} (r r' : Rec α) : Bool := (r.a - r'.a).toNat + r.w.bytes ≤ r'.w.bytes
+def Rec.within {α β : Type} (r : Rec α) (r' : Rec β) : Bool := (r.a - r'.a).toNat + r.w.bytes ≤ r'.w.bytes
 
 /-- The `n` bytes from `a` may share a byte with the record's. -/
 def Rec.overlaps {α : Type} (r : Rec α) (a : Word) (n : Nat) : Bool :=
