@@ -17,6 +17,7 @@ meaning the theorems are about, in terms of `Dsig.Spine.BinPcsVerify`:
   past what the proof holds); the transcript operations are `BinPcsVerify.Transcript`'s
   `align`, `absorbWord`, `absorbExt`, `challengeExt`, `drawWord`; `assertZero` clears `ok` unless
   the value is zero; the field operations are `E`'s (`mulG`, `mulY` and `ofLimb0` of the model,
+  `sq a` the product `mul a a`,
   a word read as `GF2_64.ofNat`), `bit a k` is `extBit a k`, `gmul` and `ginv` are `GF2_64`'s
   product and inverse, and
   `cpt i j`, `cval i` are claim `i`'s coordinate `j` and value (zero past them); the digest
@@ -129,6 +130,7 @@ instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List 
   mulG a g := Spine.BinPcsVerify.mulG (show E from a) (GF2_64.ofNat g.toNat)
   ofG g := Dsig.Crypto.RingSwitchSubfield.ofLimb0 (GF2_64.ofNat g.toNat)
   mulY a := Spine.BinPcsVerify.mulY (show E from a)
+  sq a := (mul (show E from a) (show E from a) : E)
   bit a k := if Dsig.Spine.extBit (show E from a) k.toNat then 1 else 0
   gmul a b := UInt64.ofNat (mul (GF2_64.ofNat a.toNat) (GF2_64.ofNat b.toNat)).val
   cpt i j := ((claims.getD i.toNat ([], zero)).1.getD j.toNat zero : E)

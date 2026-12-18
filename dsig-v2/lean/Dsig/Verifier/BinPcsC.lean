@@ -69,7 +69,7 @@ that pushes returns the token, its value pushed last.
   coordinate `j` and value as handles, zero past them.
 * `mul`, `add`: the field `GF(2^320)`; `mulG h g` its product with the `GF(2^64)` word `g`
   (`BinExt::mul_gf64`), `ofG g` the word as an element (`from_gf64`), `mulY h` the product with
-  `Y` (`mul_y`), `bit h k` bit `k` of `h` (`BinExt::bit`, zero from `k = 320`); `gmul a b` the
+  `Y` (`mul_y`), `sq h` the square (`square`, the product `mul h h`), `bit h k` bit `k` of `h` (`BinExt::bit`, zero from `k = 320`); `gmul a b` the
   product of two words in `GF(2^64)`, `ginv a` the inverse of `a` (`GF2_64::inverse`, zero at
   zero).
 
@@ -102,6 +102,7 @@ set_option autoImplicit false
 @[extern "bp_mul_g", never_extract] opaque cMulG : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_of_g", never_extract] opaque cOfG : UInt64 → UInt64 → UInt64
 @[extern "bp_mul_y", never_extract] opaque cMulY : UInt64 → UInt64 → UInt64
+@[extern "bp_sq", never_extract] opaque cSq : UInt64 → UInt64 → UInt64
 @[extern "bp_bit", never_extract] opaque cBit : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_gmul", never_extract] opaque cGmul : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_cpt", never_extract] opaque cCpt : UInt64 → UInt64 → UInt64 → UInt64
@@ -141,6 +142,7 @@ class Ops (H : Type) (T : outParam Type) where
   mulG : H → UInt64 → H
   ofG : UInt64 → H
   mulY : H → H
+  sq : H → H
   bit : H → UInt64 → UInt64
   gmul : UInt64 → UInt64 → UInt64
   cpt : UInt64 → UInt64 → H
@@ -185,6 +187,7 @@ instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) where
   mulG := cMulG cx
   ofG := cOfG cx
   mulY := cMulY cx
+  sq := cSq cx
   bit := cBit cx
   gmul := cGmul cx
   cpt := cCpt cx
@@ -699,7 +702,7 @@ decreasing_by exact pred_lt _h
 def pushSqE (t0 : T) (zb j n : UInt64) (t : T) : T :=
   if h : 0 < n then
     let x := Ops.get (H := H) t0 (zb + j)
-    pushSqE t0 zb (j + 1) (n - 1) (Ops.push t (Ops.mul x x))
+    pushSqE t0 zb (j + 1) (n - 1) (Ops.push t (Ops.sq x))
   else t
 termination_by n.toNat
 decreasing_by exact pred_lt h
@@ -711,7 +714,7 @@ def frobGo (cb ob m i n : UInt64) (w : H) (zb : UInt64) (acc : H) (t : T) : T :=
   if h : 0 < n then
     let acc := Ops.add acc (Ops.mul (Ops.get (H := H) t (cb + i)) (prodGo (H := H) t ob zb 0 m w))
     let zb' := Ops.len (H := H) t
-    frobGo cb ob m (i + 1) (n - 1) (Ops.mul w w) zb' acc (pushSqE (H := H) t zb 0 m t)
+    frobGo cb ob m (i + 1) (n - 1) (Ops.sq w) zb' acc (pushSqE (H := H) t zb 0 m t)
   else Ops.push t acc
 termination_by n.toNat
 decreasing_by exact pred_lt h
