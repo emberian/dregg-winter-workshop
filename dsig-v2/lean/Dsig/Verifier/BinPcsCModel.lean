@@ -1,0 +1,232 @@
+import Dsig.Verifier.BinPcsC
+import Dsig.Spine.BinPcsVerify
+
+/-! # The model instance of the compiled `BinPcs` verifier
+
+`Dsig.Verifier.BinPcsC` is written over the operations `BinPcsC.Ops`; this module gives them the
+meaning the theorems are about, in terms of `Dsig.Spine.BinPcsVerify`:
+
+* `V words pf`: `GF(2^320)` (`BinPcsVerify.E`) at the statement `words` and the proof `pf`, the
+  handle type of the instance (indexed by the statement and the proof so that instance search finds
+  the one instance for them).
+* `Tok`: the transcript (`BinPcsVerify.Transcript`, over any `Permutation`), the two scratch lists,
+  the last drawn word, and whether every check so far held.
+* `instModel words pf`: `word i` is `words`'s entry `i` (zero past them); `pext`/`pword` read `pf`
+  as the compiled instance reads `BinPcsProof` (`pextM`, `pwordM`: `getD` with the zero default
+  past what the proof holds); the transcript operations are `BinPcsVerify.Transcript`'s
+  `align`, `absorbWord`, `absorbExt`, `challengeExt`, `drawWord`; `assertZero` clears `ok` unless
+  the value is zero.
+
+The statement the opening's verifier runs on is `BinPcsVerify.descriptorWords ms r`; `rowOk r` is
+the condition on the row under which the code's own check `BinPcsC.wordsOk` takes it
+(`wordsOk_model`) and its `UInt64` reads are the row's numbers (`bitVars_model`, ...).
+`descriptorRows_rowOk`: every row a descriptor may name has it.
+
+What the instance assumes of the Rust (`dsig-binfield/src/lean_arena.rs`) is that its operations
+are these on the values it holds; of the proof, that `BinPcsProof::from_bytes` parsed what
+`BinPcsVerify.decodeProof` reads (the one named precondition of the compiled verifier). -/
+
+namespace Dsig.Verifier.BinPcsCModel
+
+set_option autoImplicit false
+
+open Dsig.Verifier.BinPcsC
+open Dsig.Spine.BinPcsVerify
+open Dsig.BinField Dsig.Piop CommRingOps
+open Dsig.ConcreteSecurity.BinPcsPlan (Row)
+open Dsig.Emit.Duplex (Permutation)
+
+/-- `GF(2^320)` as the handles of the evaluation of `words` and `pf`. -/
+def V (_ : List Nat) (_ : Proof) : Type := E
+
+/-- The model's token. -/
+structure Tok where
+  tr : Transcript
+  s : List E
+  ws : List UInt64
+  last : UInt64
+  ok : Bool
+
+/-- `pext k i` at the proof `pf` (`BinPcsC`'s table of kinds). -/
+def pextM (pf : Proof) (k i : UInt64) : E :=
+  if k = 0 then (pf.lanes.getD (i.toNat / 64) []).getD (i.toNat % 64) zero
+  else if k = 1 then
+    let p := pf.sumcheck.getD (i.toNat / 2) (zero, zero)
+    if i.toNat % 2 = 0 then p.1 else p.2
+  else if k = 2 then
+    let p := pf.terms.getD (i.toNat / 2) (zero, zero)
+    if i.toNat % 2 = 0 then p.1 else p.2
+  else if k = 3 then pf.final.getD i.toNat zero
+  else zero
+
+/-- The proof's lengths by index (`pword 0 i`). -/
+def lengthM (pf : Proof) : Nat → Nat
+  | 0 => pf.lanes.length
+  | 1 => pf.sumcheck.length
+  | 2 => pf.terms.length
+  | 3 => pf.roots.length
+  | 4 => pf.final.length
+  | 5 => pf.openings.length
+  | 6 => pf.canopies.length
+  | _ => 0
+
+/-- `pword k i` at the proof `pf`. -/
+def pwordM (pf : Proof) (k i : UInt64) : UInt64 :=
+  if k = 0 then UInt64.ofNat (lengthM pf i.toNat)
+  else if k = 1 then UInt64.ofNat pf.nonce
+  else if k = 2 then UInt64.ofNat (leNat (((pf.roots.getD (i.toNat / 8) []).drop (8 * (i.toNat % 8))).take 8))
+  else 0
+
+/-- **The model instance.** -/
+instance instModel [Permutation] (words : List Nat) (pf : Proof) : Ops (V words pf) Tok where
+  zero := (zero : E)
+  one := (one : E)
+  word i := UInt64.ofNat (words.getD i.toNat 0)
+  pext := pextM pf
+  pword := pwordM pf
+  push t h := { t with s := t.s ++ [show E from h] }
+  get t i := t.s.getD i.toNat zero
+  len t := UInt64.ofNat t.s.length
+  pushW t w := { t with ws := t.ws ++ [w] }
+  getW t i := t.ws.getD i.toNat 0
+  lenW t := UInt64.ofNat t.ws.length
+  align t := { t with tr := t.tr.align }
+  absorbWord t w := { t with tr := t.tr.absorbWord w.toNat }
+  absorbExt t h := { t with tr := t.tr.absorbExt h }
+  drawExt t := { t with tr := t.tr.challengeExt.2, s := t.s ++ [t.tr.challengeExt.1] }
+  drawWord t := { t with tr := t.tr.drawWord.2, last := UInt64.ofNat t.tr.drawWord.1 }
+  drawn t := t.last
+  assertZero t h := { t with ok := t.ok && decide ((show E from h) = zero) }
+
+/-! ## The row the statement names -/
+
+/-- A row whose descriptor the code computes on exactly (`wordsOk_model`). -/
+def rowOk (r : Row) : Bool :=
+  decide (6 ≤ r.bitVars) && decide (r.bitVars ≤ 70) && decide (r.logInvRate ≤ 63)
+    && decide (r.finalVars ≤ r.bitVars - 6) && decide (r.folds.length ≤ 64) && r.folds.all (· ≤ 64)
+    && decide (r.folds.headD 0 ≤ r.bitVars - 6 + r.logInvRate)
+    && decide (r.bitVars - 6 + r.logInvRate - r.folds.headD 0 < 64) && decide (r.queries < 2 ^ 24)
+
+structure RowOk (r : Row) : Prop where
+  bv6 : 6 ≤ r.bitVars
+  bv70 : r.bitVars ≤ 70
+  lir : r.logInvRate ≤ 63
+  fv : r.finalVars ≤ r.bitVars - 6
+  nst : r.folds.length ≤ 64
+  folds : ∀ k ∈ r.folds, k ≤ 64
+  f0 : r.folds.headD 0 ≤ r.bitVars - 6 + r.logInvRate
+  bits : r.bitVars - 6 + r.logInvRate - r.folds.headD 0 < 64
+  q : r.queries < 2 ^ 24
+
+theorem RowOk.of {r : Row} (h : rowOk r = true) : RowOk r := by
+  simp only [rowOk, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩ := h
+  exact ⟨h1, h2, h3, h4, h5, fun k hk => by simpa using h6 k hk, h7, h8, h9⟩
+
+/-- Every row a descriptor may name has `rowOk`. -/
+theorem descriptorRows_rowOk : descriptorRows.all rowOk = true := by decide +kernel
+
+section words
+
+variable (ms : MerkleSuite) (r : Row)
+
+theorem dw_1 : (descriptorWords ms r).getD 1 0 = r.bitVars := rfl
+theorem dw_2 : (descriptorWords ms r).getD 2 0 = r.logInvRate := rfl
+theorem dw_3 : (descriptorWords ms r).getD 3 0 = r.queries := rfl
+theorem dw_6 : (descriptorWords ms r).getD 6 0 = r.finalVars := rfl
+theorem dw_7 : (descriptorWords ms r).getD 7 0 = 2 * ms.keccakBit + 4 * widthCode ms.db := rfl
+theorem dw_9 : (descriptorWords ms r).getD 9 0 = r.folds.length := rfl
+
+theorem dw_fold (j : Nat) : (descriptorWords ms r).getD (10 + j) 0 = r.folds.getD j 0 := by
+  rw [show 10 + j = j + 10 by omega]; rfl
+
+end words
+
+variable [Permutation]
+
+/-- The statement's word `i` at the model, as a `UInt64`. -/
+theorem rd_model (words : List Nat) (pf : Proof) (i : UInt64) :
+    rd (V words pf) i = UInt64.ofNat (words.getD i.toNat 0) := rfl
+
+omit [Permutation] in
+theorem toNat_ofNat_lt {n : Nat} (h : n < 2 ^ 64) : (UInt64.ofNat n).toNat = n := by
+  rw [UInt64.toNat_ofNat']; exact Nat.mod_eq_of_lt h
+
+section row
+
+variable (ms : MerkleSuite) (r : Row) (pf : Proof) (hr : RowOk r)
+include hr
+
+local notation "W" => V (descriptorWords ms r) pf
+
+theorem bitVars_model : (bitVars W).toNat = r.bitVars := by
+  show (UInt64.ofNat ((descriptorWords ms r).getD 1 0)).toNat = _
+  rw [dw_1]; exact toNat_ofNat_lt (by have := hr.bv70; omega)
+
+theorem logInvRate_model : (logInvRate W).toNat = r.logInvRate := by
+  show (UInt64.ofNat ((descriptorWords ms r).getD 2 0)).toNat = _
+  rw [dw_2]; exact toNat_ofNat_lt (by have := hr.lir; omega)
+
+theorem queries_model : (queries W).toNat = r.queries := by
+  show (UInt64.ofNat ((descriptorWords ms r).getD 3 0)).toNat = _
+  rw [dw_3]; exact toNat_ofNat_lt (by have := hr.q; omega)
+
+theorem finalVars_model : (finalVars W).toNat = r.finalVars := by
+  show (UInt64.ofNat ((descriptorWords ms r).getD 6 0)).toNat = _
+  rw [dw_6]; exact toNat_ofNat_lt (by have := hr.fv; have := hr.bv70; omega)
+
+theorem nStages_model : (nStages W).toNat = r.folds.length := by
+  show (UInt64.ofNat ((descriptorWords ms r).getD 9 0)).toNat = _
+  rw [dw_9]; exact toNat_ofNat_lt (by have := hr.nst; omega)
+
+theorem fold_model (j : UInt64) (hj : j.toNat < 2 ^ 32) : (fold W j).toNat = r.folds.getD j.toNat 0 := by
+  have h10 : (10 + j).toNat = 10 + j.toNat := by rw [UInt64.toNat_add]; simp; omega
+  rw [fold, rd_model, h10, dw_fold]
+  apply toNat_ofNat_lt
+  have : r.folds.getD j.toNat 0 ≤ 64 := by
+    rw [List.getD_eq_getElem?_getD]
+    cases h : r.folds[j.toNat]? with
+    | none => simp
+    | some k => simpa using hr.folds k (List.mem_of_getElem? h)
+  omega
+
+theorem wordVars_model : (BinPcsC.wordVars W).toNat = r.bitVars - 6 := by
+  have h := bitVars_model ms r pf hr
+  rw [BinPcsC.wordVars, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [h]; simpa using hr.bv6)), h]
+  rfl
+
+theorem totalFolds_model : (BinPcsC.totalFolds W).toNat = r.wordVars - r.finalVars := by
+  have h := wordVars_model ms r pf hr
+  have h' := finalVars_model ms r pf hr
+  rw [BinPcsC.totalFolds, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [h, h']; exact hr.fv)), h, h']
+  rfl
+
+theorem d0_model : (BinPcsC.d0 W).toNat = r.bitVars - 6 + r.logInvRate := by
+  rw [BinPcsC.d0, UInt64.toNat_add, wordVars_model ms r pf hr, logInvRate_model ms r pf hr]
+  have := hr.bv70; have := hr.lir
+  exact Nat.mod_eq_of_lt (by omega)
+
+theorem queryBits_model : (queryBits W).toNat = d0 r - r.folds.headD 0 := by
+  have h0 := fold_model ms r pf hr 0 (by decide)
+  have hd := d0_model ms r pf hr
+  have hf : r.folds.getD (0 : UInt64).toNat 0 = r.folds.headD 0 := by cases r.folds <;> rfl
+  rw [hf] at h0
+  rw [queryBits, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [h0, hd]; exact hr.f0)), h0, hd]
+  rfl
+
+end row
+
+/-- The digest width the suite word names is the suite's. -/
+theorem widthOf_model (ms : MerkleSuite) (r : Row) (pf : Proof) (hdb : ms.db ∈ digestWidths) :
+    (digestBytes (V (descriptorWords ms r) pf)).toNat = ms.db := by
+  unfold digestBytes widthOf
+  rw [rd_model]
+  show (if (UInt64.ofNat ((descriptorWords ms r).getD 7 0) >>> 2 == 1) = true then (32 : UInt64) else
+    if (UInt64.ofNat ((descriptorWords ms r).getD 7 0) >>> 2 == 2) = true then 40 else 48).toNat = ms.db
+  rw [dw_7]
+  simp only [digestWidths, List.mem_cons, List.not_mem_nil, or_false] at hdb
+  cases ms with
+  | turboShake db => rcases hdb with h | h | h <;> simp only [MerkleSuite.db] at h <;> subst h <;> decide
+  | keccak db => rcases hdb with h | h | h <;> simp only [MerkleSuite.db] at h <;> subst h <;> decide
+
+end Dsig.Verifier.BinPcsCModel
