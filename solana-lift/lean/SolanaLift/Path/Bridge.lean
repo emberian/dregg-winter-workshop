@@ -371,8 +371,9 @@ def quietCtx (image : LoadedElf) (prog : VerifiedProgram) (sh : RunShape)
     (known : List (Nat × UInt8)) : Decompile.Sym.Ctx :=
   { runCtx image prog sh known with keys := [] }
 
-theorem sysOk_nil (cfg : AgaveConfig) (sys : SyscallHandler) : Decompile.Sym.SysOkOn [] cfg sys :=
-  ⟨nofun, nofun, nofun, nofun, nofun⟩
+theorem sysOk_nil (cfg : AgaveConfig) (sv : Trjitt.SvmSyscalls.SysvarTable) (sys : SyscallHandler) :
+    Decompile.Sym.SysOkOn [] cfg sv sys :=
+  ⟨nofun, nofun, nofun, nofun, nofun, fun _ _ _ _ _ _ h => absurd h List.not_mem_nil, nofun⟩
 
 /-- `run_path_rel` for `quietCtx` under trjitt's handler that stops at every syscall. -/
 theorem quiet_path_rel {image : LoadedElf} {prog : VerifiedProgram}
@@ -391,7 +392,7 @@ theorem quiet_path_rel {image : LoadedElf} {prog : VerifiedProgram}
   obtain ⟨out, rel, k, hk⟩ :=
     Decompile.Sym.run_sound (p := prog) (sys := defaultSyscallHandler) (ρ := spaceEnv prog space)
       (c0 := cu.toInt) (cx := quietCtx image prog sh known) ⟨ha.ver, ha.cfg, ha.code⟩ rfl
-      (sysOk_nil _ _) hbud fuel _ _ hints [] _ rest conds
+      (sysOk_nil _ [] _) (Decompile.Sym.SvRel.nil rfl _ _) hbud fuel _ _ hints [] _ rest conds
       (let h := run_entry_rel image prog gs cu hok (ok_nonempty hok) hknown
        { h with rodata := ⟨h.rodata.vaddr, h.rodata.size, h.rodata.bytes⟩ }) ran hc
   exact ⟨out, k, hk, rel⟩

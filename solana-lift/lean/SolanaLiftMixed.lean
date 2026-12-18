@@ -190,7 +190,8 @@ def liftOne (d : RunDump.Run) : ExceptT String IO Lifted := do
   unless sh.regs == entryRegs r2 || sh.regs == entryRegs 0 do
     throw s!"the entry registers {sh.regs} are not the runtime's"
   unless sh.stack ≤ Svm.stackMax do throw "the stack is larger than the runtime's"
-  let cx := runCtx image prog sh known
+  let cx := runCtx image prog sh known slotSysvars
+  let env := spaceEnv prog space (slotVars (← liftExcept (RunDump.sysvarReads prog image d)))
   let σ0 := runSt prog sh []
   let budget := d.cu
   let fuel := d.steps + 16
@@ -203,7 +204,7 @@ def liftOne (d : RunDump.Run) : ExceptT String IO Lifted := do
     let mut σ := σ0
     let mut hs : Array Bool := #[]
     for _ in [0:fuel] do
-      match step cx (some (spaceEnv prog space)) σ [] with
+      match step cx (some env) σ [] with
       | .error e => return .error e
       | .ok (.exit f, _, _) => return .ok (hs.toList, f.guessed.reverse)
       | .ok (.next σ', _, cs) =>
@@ -217,7 +218,7 @@ def liftOne (d : RunDump.Run) : ExceptT String IO Lifted := do
       let pcOf (s : String) : Option Nat := ((s.splitOn " at ").getLast?).bind String.toNat?
       let detail := match pcOf e with
         | some pc =>
-          match run cx (some (spaceEnv prog space)) (fun p => p == pc) budget fuel σ0 [] [] with
+          match run cx (some env) (fun p => p == pc) budget fuel σ0 [] [] with
           | .ok (.next σ, _, _) =>
             let regs := (List.range 11).map fun r => s!"r{r} = {eStr (σ.regs[r]!)}"
             s!" after {σ.steps} steps; instruction {reprStr (cx.code.fetch pc)}; " ++ ", ".intercalate regs
@@ -227,13 +228,12 @@ def liftOne (d : RunDump.Run) : ExceptT String IO Lifted := do
   match run cx none (fun _ => false) budget fuel (runSt prog sh gs) hints [] with
   | .ok (.exit final, _, conds) =>
     unless final.steps == d.steps do throw s!"path of {final.steps} steps, the record {d.steps}"
-    unless (final.regs[0]!).eval (spaceEnv prog space) == d.r0 do throw "register 0 differs from the record"
+    unless (final.regs[0]!).eval env == d.r0 do throw "register 0 differs from the record"
     unless (d.cu : Int) - final.used == d.cuLeft do throw "units left differ from the record"
-    unless conds.all (condHolds (spaceEnv prog space)) do throw "the run does not take its own path"
+    unless conds.all (condHolds env) do throw "the run does not take its own path"
     -- a run that returns an error code keeps nothing but the code; one that succeeds, its writes
     let P := if d.r0 == 0 then writeSpec cx final conds else exitSpec prog.version final conds
-    return { d, sh, space, known, hints, gs, final, conds, P,
-             env := spaceEnv prog space }
+    return { d, sh, space, known, hints, gs, final, conds, P, env }
   | .ok (.next σ, _, _) => throw s!"the run from the hints stopped at pc {σ.pc}"
   | .error e => throw s!"the run from the hints: {e}"
 
@@ -306,8 +306,8 @@ def liftDiff (f : String) : IO UInt32 := do
   let sh := d.shape image prog
   let space := d.space
   let known := (← IO.ofExcept (layoutOf space)).known
-  let cx := runCtx image prog sh known
-  let ρ := spaceEnv prog space
+  let cx := runCtx image prog sh known slotSysvars
+  let ρ := spaceEnv prog space (slotVars (← IO.ofExcept (RunDump.sysvarReads prog image d)))
   let mut σ := runSt prog sh []
   let mut st := RunDump.entryVm image prog d
   for i in [0:d.steps + 2] do

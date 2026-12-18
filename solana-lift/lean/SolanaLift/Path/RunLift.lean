@@ -1,6 +1,7 @@
 import SolanaLift.Path.CheckedLane
 import SolanaLift.Path.RunDump
 import SolanaLift.Path.Prune
+import Svm.Spec.Runtime.Ids
 
 /-!
 # A path of a run, from the machine the runtime entered it in
@@ -42,10 +43,34 @@ def RunShape.ok (sh : RunShape) (n : Nat) : Bool :=
   sh.regs.size == 11 && sh.first.off == 0 && sh.first.writable && decide (n < 2 ^ 32) &&
     sh.regions.all fun r => r.off + r.size ≤ n
 
+/-- The sysvars a lifted run may read (`Sym.Ctx.sysvars`), each at the size the runtime's sysvar
+cache serves it (Svm `SysvarCache.byId`; the slot hashes and the stake history at their full 512
+entries), laid out one after another as words of `Env.vars` from word 0. Their bytes are the
+slot's: `Sym.SvRel` relates the words to the table the handler serves. -/
+def slotSysvars : List SvShape :=
+  let ids : List (Svm.Pubkey × Nat) :=
+    [(Svm.Pubkey.sysvarClock, 40), (Svm.Pubkey.sysvarRent, 17), (Svm.Pubkey.sysvarEpochSchedule, 33),
+      (Svm.Pubkey.sysvarLastRestartSlot, 8), (Svm.Pubkey.sysvarEpochRewards, 81),
+      (Svm.Pubkey.sysvarSlotHashes, 20488), (Svm.Pubkey.sysvarStakeHistory, 16392)]
+  (ids.foldl (fun (acc, base) (k, n) => (acc ++ [{ id := k.bytes, base, size := n }], base + (n + 7) / 8))
+    (([] : List SvShape), 0)).1
+
+/-- The words of `Env.vars` holding the sysvar bytes a run read (`RunDump.sysvarReads`), in the
+layout of `slotSysvars`; a byte no read covers is zero. -/
+def slotVars (reads : List (ByteArray × Nat × ByteArray)) : List UInt64 :=
+  slotSysvars.flatMap fun sh =>
+    let n := (sh.size + 7) / 8
+    let d := reads.foldl (fun d (id, off, b) =>
+        if id = sh.id ∧ off + b.size ≤ 8 * n then b.copySlice 0 d off b.size else d)
+      (ByteArray.mk (Array.replicate (8 * n) 0))
+    (List.range n).map fun w =>
+      (List.range 8).foldl (fun x i => x ||| ((d.get! (8 * w + i)).toUInt64 <<< (8 * i).toUInt64)) 0
+
 /-- The executor's context for runs of shape `sh` whose space bytes at the offsets of `known`
-are fixed. -/
+are fixed, reading the sysvars `svs` (`slotSysvars` for a lift; none in the run theorems below,
+which are stated for `Env.vars` empty). -/
 def runCtx (image : LoadedElf) (prog : VerifiedProgram) (sh : RunShape)
-    (known : List (Nat × UInt8)) : Ctx :=
+    (known : List (Nat × UInt8)) (svs : List SvShape := []) : Ctx :=
   let vm := scenarioVm image prog ByteArray.empty 0
   { ver := prog.version, cfg := prog.cfg, code := [(0, prog.insns)]
     stack := ⟨0x200000000, sh.stack⟩
@@ -53,7 +78,8 @@ def runCtx (image : LoadedElf) (prog : VerifiedProgram) (sh : RunShape)
     input := ⟨inputBase + sh.first.off.toUInt64, sh.first.size⟩
     rodata := ⟨vm.mem.rodata.vaddr, vm.mem.rodata.data.size⟩
     known, ro := roOf image
-    ext := sh.rest.map fun r => ⟨inputBase + r.off.toUInt64, r.size, r.writable⟩ }
+    ext := sh.rest.map fun r => ⟨inputBase + r.off.toUInt64, r.size, r.writable⟩
+    sysvars := svs }
 
 /-- The executor's entry state: the shape's registers as constants, and the values the path
 takes for the addresses that are not constants (`Sym.addrOf`), in order. -/
@@ -61,9 +87,9 @@ def runSt (prog : VerifiedProgram) (sh : RunShape) (gs : List UInt64) : St :=
   { pc := prog.entryPc, regs := sh.regs.map .k, frames := #[], stack := [], heap := [],
     input := [], used := 0, steps := 0, guesses := gs }
 
-/-- The environment of a path on the space `space`. -/
-def spaceEnv (prog : VerifiedProgram) (space : ByteArray) : Env :=
-  { ver := prog.version, input := space }
+/-- The environment of a path on the space `space`, the sysvar words `vars` (`slotVars`). -/
+def spaceEnv (prog : VerifiedProgram) (space : ByteArray) (vars : List UInt64 := []) : Env :=
+  { ver := prog.version, input := space, vars }
 
 /-! ## The entry relation -/
 
@@ -184,7 +210,7 @@ theorem runCtx_agrees (image : LoadedElf) (prog : VerifiedProgram) (sh : RunShap
 /-- A run of the executor to the outermost exit from `runSt` ends related (`Sym.Rel`) to a run of
 trjitt's machine from `spaceVm` that halts successfully. The hypotheses are `run_path`'s. -/
 theorem run_path_rel {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
-    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk prog.cfg sys) {sh : RunShape}
+    (slots : prog.insns.size = prog.numSlots) {sv : Trjitt.SvmSyscalls.SysvarTable} (hsys : SysOk prog.cfg sv sys) {sh : RunShape}
     {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat} {hints rest : List Bool}
     {final : St} {conds : List Cond}
     (ran : run (runCtx image prog sh known) none (fun _ => false) budget fuel (runSt prog sh gs)
@@ -196,7 +222,7 @@ theorem run_path_rel {image : LoadedElf} {prog : VerifiedProgram} {sys : Syscall
       Rel (runCtx image prog sh known) (spaceEnv prog space) cu.toInt final out := by
   obtain ⟨out, rel, k, hk⟩ :=
     run_sound (p := prog) (sys := sys) (ρ := spaceEnv prog space) (c0 := cu.toInt)
-      (runCtx_agrees image prog sh known slots) rfl hsys hbud fuel _ _ hints [] _ rest conds
+      (runCtx_agrees image prog sh known slots) rfl hsys (Trjitt.Decompile.Sym.SvRel.nil rfl _ _) hbud fuel _ _ hints [] _ rest conds
       (run_entry_rel image prog gs cu hok (ok_nonempty hok) hknown) ran hc
   exact ⟨out, k, hk, rel⟩
 
@@ -212,7 +238,7 @@ the syscall handler (`sys_ok_builtin` for the built-in one); `ran` is the evalua
 `Sym.run`, a computation; `hok` is a computation on the shape; `hknown`, `hbud` and `hc` are
 the receiver's, of the input space and units it is given. -/
 theorem run_path {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
-    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk prog.cfg sys) {sh : RunShape}
+    (slots : prog.insns.size = prog.numSlots) {sv : Trjitt.SvmSyscalls.SysvarTable} (hsys : SysOk prog.cfg sv sys) {sh : RunShape}
     {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat} {hints rest : List Bool}
     {final : St}
     {conds : List Cond}
@@ -245,7 +271,7 @@ Who discharges the hypotheses: `slots`, `hsys`, `ran`, `hok` as in `run_path`; `
 lowering, a computation; `hsat` is what the proof system's verifier establishes; `hknown`,
 `hbud` and `hin` are the receiver's, of its input space, units and the public words. -/
 theorem run_lowerPath {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
-    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk prog.cfg sys) {sh : RunShape}
+    (slots : prog.insns.size = prog.numSlots) {sv : Trjitt.SvmSyscalls.SysvarTable} (hsys : SysOk prog.cfg sv sys) {sh : RunShape}
     {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat} {hints rest : List Bool}
     {final : St}
     {conds : List Cond}
@@ -271,7 +297,7 @@ theorem run_lowerPath {image : LoadedElf} {prog : VerifiedProgram} {sys : Syscal
 verifier) whose port forms evaluate to `pub` and `1` (`hp`): `run_lowerPath`'s conclusion on
 `pub`. -/
 theorem run_lane {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
-    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk prog.cfg sys) {sh : RunShape}
+    (slots : prog.insns.size = prog.numSlots) {sv : Trjitt.SvmSyscalls.SysvarTable} (hsys : SysOk prog.cfg sv sys) {sh : RunShape}
     {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat} {hints rest : List Bool}
     {final : St}
     {conds : List Cond}
@@ -354,7 +380,7 @@ covers, is the input space's byte at its offset, as the runtime entered the run.
 
 Who discharges the hypotheses: as in `run_lowerPath`. -/
 theorem run_lowerWrites {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
-    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk prog.cfg sys) {sh : RunShape}
+    (slots : prog.insns.size = prog.numSlots) {sv : Trjitt.SvmSyscalls.SysvarTable} (hsys : SysOk prog.cfg sv sys) {sh : RunShape}
     {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat} {hints rest : List Bool}
     {final : St} {conds : List Cond}
     (ran : run (runCtx image prog sh known) none (fun _ => false) budget fuel (runSt prog sh gs)

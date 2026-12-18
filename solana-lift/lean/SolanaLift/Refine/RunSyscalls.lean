@@ -52,11 +52,14 @@ theorem cmpOnFrame_ne {cfg : AgaveConfig} {sys : SyscallHandler} {key : UInt32}
 
 /-- `cmpOnFrame` keeps the executor's assumption: its rule for `sol_memcmp_` places the result on
     the stack or the heap. -/
-theorem sysOk_cmpOnFrame {ks : List UInt32} {cfg : AgaveConfig} {sys : SyscallHandler}
-    (h : Decompile.Sym.SysOkOn ks cfg sys) : Decompile.Sym.SysOkOn ks cfg (cmpOnFrame cfg sys) := by
+theorem sysOk_cmpOnFrame {ks : List UInt32} {cfg : AgaveConfig} {sv : Trjitt.SvmSyscalls.SysvarTable}
+    {sys : SyscallHandler} (h : Decompile.Sym.SysOkOn ks cfg sv sys) :
+    Decompile.Sym.SysOkOn ks cfg sv (cmpOnFrame cfg sys) := by
   refine ⟨fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hpre => ?_,
     fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hz h1 h2 h4 => ?_,
-    fun hm t hc' hcost hpre => ?_⟩
+    fun hm t hc' hcost hpre => ?_,
+    fun key id size n cost hty hm t hc' hcost hout hloc b hf hsz => ?_,
+    fun hm t hc' hcost hout hdst buf o hres hov b hf => ?_⟩
   · rw [cmpOnFrame_ne (by decide)]; exact h.memcpy hm t hc' hcost hpre
   · rw [cmpOnFrame_ne (by decide)]; exact h.memmove hm t hc' hcost hpre
   · rw [cmpOnFrame_ne (by decide)]; exact h.memset hm t hc' hcost hpre
@@ -67,11 +70,14 @@ theorem sysOk_cmpOnFrame {ks : List UInt32} {cfg : AgaveConfig} {sys : SyscallHa
     rw [if_neg (fun h => by rw [h.2] at hslot; cases hslot)]
     exact h.memcmp hm t hc' hcost hz h1 h2 h4
   · rw [cmpOnFrame_ne (by decide)]; exact h.log hm t hc' hcost hpre
+  · rw [cmpOnFrame_ne (by rcases hty with ⟨rfl, -⟩ | ⟨rfl, -⟩ <;> decide)]
+    exact h.typed key id size n cost hty hm t hc' hcost hout hloc b hf hsz
+  · rw [cmpOnFrame_ne (by decide)]; exact h.getSysvar hm t hc' hcost hout hdst buf o hres hov b hf
 
 /-- The symbolic executor's assumption holds of `memLogHandler` on `memLogSymKeys`. -/
-theorem sysOk_memLog (c : SyscallCfg) :
-    Decompile.Sym.SysOkOn memLogSymKeys c.vm (memLogHandler c) :=
-  sysOk_restrict (sysOk_cmpOnFrame (Decompile.Sym.sys_ok_builtin_on _ c)) (by
+theorem sysOk_memLog (c : SyscallCfg) (hal : c.checkAligned = true) :
+    Decompile.Sym.SysOkOn memLogSymKeys c.vm c.sysvars (memLogHandler c) :=
+  sysOk_restrict (sysOk_cmpOnFrame (Decompile.Sym.sys_ok_builtin_on _ c hal)) (by
     intro k hk
     simp only [memLogSymKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
     rcases hk with rfl | rfl | rfl | rfl | rfl <;> simp [memLogKeys])
