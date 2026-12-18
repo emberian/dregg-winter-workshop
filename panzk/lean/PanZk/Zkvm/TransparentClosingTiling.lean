@@ -642,7 +642,207 @@ theorem loop_model (zv : List BinExt320) : ∀ (L : List (Nat × Cover)) (pos : 
       · show loopPt zv (pos + a) L = Tiling.piecePoint (convL L) ((zv.drop pos).drop a)
         rw [ih2, hd]
 
+/-! ## `tilingWeight` -/
+
+/-- `Σ_i x_i`. -/
+def sumL (l : List BinExt320) : BinExt320 := l.foldr (· + ·) 0
+
+theorem sumL_zero {α : Type} (g : α → BinExt320) : ∀ (l : List α), sumL (l.map fun a => 0 * g a) = 0
+  | [] => rfl
+  | a :: l => by
+    show 0 * g a + sumL (l.map fun a => 0 * g a) = 0
+    rw [sumL_zero g l]; grind
+
+/-- The shared lane factor is known when it has been computed. -/
+def LaneOk (S : Streams) (lv : BinExt320) (lane : Option Co) (s : St) : Prop :=
+  ∀ l, lane = some l → CoHolds S s l lv
+
+theorem LaneOk.mono {lv : BinExt320} {lane : Option Co} {s s' : St} {c : Prop} (hE : Ext S s s' c)
+    (h : LaneOk S lv lane s) : LaneOk S lv lane s' := fun l hl => (h l hl).mono hE
+
+/-- A loop that adds `val b` to its total per element. -/
+theorem sum_loop {α β : Type} (F : St → Prop) (hF : ∀ s s' c, Ext S s s' c → F s → F s')
+    (Rel : α → β → St → Prop) (hRel : ∀ a b s s' c, Ext S s s' c → Rel a b s → Rel a b s')
+    (lv : BinExt320) (val : β → BinExt320)
+    (body : β × α → Option Co × Co → VM (ForInStep (Option Co × Co)))
+    (hbody : ∀ (b : β) (a : α) (lane : Option Co) (total : Co) (t : BinExt320) (s : St), Inv S s → F s →
+      Rel a b s → LaneOk S lv lane s → CoHolds S s total t →
+      Spec S s (body (b, a) (lane, total)) True (fun r s' => ∃ lane' total', r = .yield (lane', total') ∧
+        LaneOk S lv lane' s' ∧ CoHolds S s' total' (t + val b) ∧ Same s s')) :
+    ∀ (bs : List β) (as : List α) (lane : Option Co) (total : Co) (t : BinExt320) (s : St), Inv S s → F s →
+      All₂ (fun a b => Rel a b s) as bs → LaneOk S lv lane s → CoHolds S s total t →
+      Spec S s (forIn (bs.zip as) (lane, total) body) True (fun r s' => LaneOk S lv r.1 s' ∧
+        CoHolds S s' r.2 (t + sumL (bs.map val)) ∧ Same s s')
+  | [], _, lane, total, t, s, h, _, _, hl, ht => by
+    rw [List.zip_nil_left, List.forIn_nil]
+    exact Spec.pure h _ ⟨hl, by show CoHolds S s total (t + 0); rw [show t + (0 : BinExt320) = t by grind]; exact ht,
+      rfl, rfl⟩
+  | b :: bs, as, lane, total, t, s, h, hf, hr, hl, ht => by
+    cases hr with
+    | cons hr1 hrs =>
+    rename_i a as'
+    rw [List.zip_cons_cons, List.forIn_cons]
+    refine Spec.bindT (hbody b a lane total t s h hf hr1 hl ht) ?_
+    rintro r s1 hE ⟨lane', total', rfl, hl', ht', hc1, he1⟩
+    refine (sum_loop F hF Rel hRel lv val body hbody bs as' lane' total' _ s1 hE.inv (hF _ _ _ hE hf)
+      (hrs.imp fun _ _ h => hRel _ _ _ _ _ hE h) hl' ht').conseq Iff.rfl ?_
+    rintro q s2 _ ⟨hq1, hq2, hc2, he2⟩
+    refine ⟨hq1, ?_, hc2.trans hc1, he2.trans he1⟩
+    rw [show t + sumL ((b :: bs).map val) = t + val b + sumL (bs.map val) from by
+      show t + (val b + sumL (bs.map val)) = _; grind]
+    exact hq2
+
+section Values
+
+variable (zv ρ : List BinExt320)
+
+/-- `eq(z_{<6}, ρ_{<6})`, the factor every term shares. -/
+def laneV : BinExt320 := eqP (zv.take 6) (ρ.take 6)
+
+/-- A segment's factor `eq(z_{≥ vars}, sel)`. -/
+def fv (seg : TSeg) : BinExt320 := eqKj seg.sel (zv.drop seg.vars) 0
+
+/-- A piece's axes with their covers. -/
+def axesOf (seg : TSeg) (p : Piece) : List (Nat × Cover) := (seg.parts.getD p.part []).zip p.covers
+
+/-- What the program adds for piece `p` of `seg`, without the segment's factor. -/
+def pieceV (seg : TSeg) (p : Piece) : BinExt320 :=
+  loopVal (zv.take seg.vars) 6 (axesOf seg p) * laneV zv ρ *
+    eqP (loopPt (zv.take seg.vars) 6 (axesOf seg p)) (ρ.drop 6) * selVal ρ p
+
+def segV (seg : TSeg) : BinExt320 := sumL (seg.pieces.map fun p => fv zv seg * pieceV zv ρ seg p)
+
+/-- The value `tilingWeight` computes. -/
+def twVal (tiling : Option (List TSeg)) : BinExt320 :=
+  match tiling with
+  | none => eqP zv ρ
+  | some segs => sumL (segs.map (segV zv ρ))
+
+end Values
+
+/-- **`tilingWeight`** stands for `twVal`: from a claim point standing for `zv`,
+the batch point's registers holding `ρ` and the selectors' registers. -/
+theorem tilingWeight_spec {s : St} (h : Inv S s) (tiling : Option (List TSeg)) {sels : List (List V)}
+    {z : List Co} {zv : List BinExt320} {r : List V} {ρ : List BinExt320} (hz : All₂ (CoHolds S s) z zv)
+    (hr : HoldsL S s r ρ) (hsel : Sels S (tiling.getD []) ρ sels s) :
+    CoSpec S s (tilingWeight tiling sels z r) (twVal zv ρ tiling) := by
+  cases tiling with
+  | none =>
+    unfold tilingWeight
+    dsimp only
+    refine (eqP_foldlM _ ?_ z zv r ρ (Co.bit true) 1 s h hz hr rfl).conseq Iff.rfl ?_
+    · intro c ri w x ρ0 a s1 h1 hc hri hw
+      exact eqStep_spec h1 hc hri hw
+    · rintro q s1 _ ⟨hq, hc1, he1⟩
+      exact ⟨by rw [show (1 : BinExt320) * eqP zv ρ = eqP zv ρ by grind] at hq; exact hq, hc1, he1⟩
+  | some segs =>
+    unfold tilingWeight
+    dsimp only
+    have hsel' : Sels S segs ρ sels s := hsel
+    refine Spec.bindT (sum_loop (fun s' => All₂ (CoHolds S s') z zv ∧ HoldsL S s' r ρ)
+      (fun _ _ _ hE hf => ⟨CoL.mono hE hf.1, HoldsL.mono hE hf.2⟩)
+      (fun row (seg : TSeg) s' => All₂ (fun v (p : Piece) => Holds S s' v (selVal ρ p)) row seg.pieces)
+      (fun _ _ _ _ _ hE h => h.imp fun _ _ hv => hv.mono hE) (laneV zv ρ) (segV zv ρ) _ ?outer segs sels none
+      (Co.bit false) 0 s h ⟨hz, hr⟩ hsel' (fun _ h => nomatch h) rfl) ?fin
+    case fin =>
+      rintro q s1 hE ⟨-, hq, hc1, he1⟩
+      refine Spec.pure hE.inv _ ⟨?_, hc1, he1⟩
+      rw [show (0 : BinExt320) + sumL (segs.map (segV zv ρ)) = twVal zv ρ (some segs) by
+        show _ = sumL (segs.map (segV zv ρ)); grind] at hq
+      exact hq
+    case outer =>
+      intro seg row lane total t s1 h1 ⟨hz1, hr1⟩ hrow hl ht
+      refine Spec.bindT (eqBits_spec h1 (show CoHolds S s1 (Co.bit true) 1 from rfl)
+        (All₂.dropN seg.vars hz1) seg.sel) ?_
+      rintro f s2 hE2 ⟨hf, hc2, he2⟩
+      rw [show (1 : BinExt320) * eqKj seg.sel (zv.drop seg.vars) 0 = fv zv seg by
+        show _ = eqKj seg.sel (zv.drop seg.vars) 0; grind] at hf
+      split
+      · have hf0 : fv zv seg = 0 := hf
+        refine Spec.pure hE2.inv _ ⟨lane, total, rfl, hl.mono hE2, ?_, hc2, he2⟩
+        rw [show t + segV zv ρ seg = t by
+          unfold segV; rw [hf0, sumL_zero]; grind]
+        exact ht.mono hE2
+      · refine Spec.bindT (sum_loop (fun s' => All₂ (CoHolds S s') z zv ∧ HoldsL S s' r ρ ∧ CoHolds S s' f (fv zv seg))
+          (fun _ _ _ hE hf => ⟨CoL.mono hE hf.1, HoldsL.mono hE hf.2.1, hf.2.2.mono hE⟩)
+          (fun v (p : Piece) s' => Holds S s' v (selVal ρ p)) (fun _ _ _ _ _ hE h => h.mono hE) (laneV zv ρ)
+          (fun p => fv zv seg * pieceV zv ρ seg p) _ ?inner seg.pieces row lane total t s2 hE2.inv
+          ⟨CoL.mono hE2 hz1, HoldsL.mono hE2 hr1, hf⟩ (hrow.imp fun _ _ hv => hv.mono hE2) (hl.mono hE2)
+          (ht.mono hE2)) ?_
+        case inner =>
+          intro p psel lane total t s3 h3 ⟨hz3, hr3, hf3⟩ hps hl3 ht3
+          refine Spec.bindT (pieceWeight_spec h3 hf3 (seg.parts.getD p.part []) p (All₂.takeN seg.vars hz3)) ?_
+          rintro ⟨c, pt⟩ s4 hE4 ⟨hc, hpt, hc4, he4⟩
+          dsimp only at hc hpt ⊢
+          have hptv := loopPt_holds (All₂.takeN seg.vars (CoL.mono hE4 hz3)) 6 ((seg.parts.getD p.part []).zip p.covers)
+          rw [← hpt] at hptv
+          have hval : t + fv zv seg * pieceV zv ρ seg p = t + fv zv seg *
+              loopVal (zv.take seg.vars) 6 ((seg.parts.getD p.part []).zip p.covers) * laneV zv ρ *
+              eqP (loopPt (zv.take seg.vars) 6 ((seg.parts.getD p.part []).zip p.covers)) (ρ.drop 6) * selVal ρ p := by
+            unfold pieceV axesOf; grind
+          split
+          · have hc0 : fv zv seg * loopVal (zv.take seg.vars) 6 ((seg.parts.getD p.part []).zip p.covers) = 0 := hc
+            refine Spec.pure hE4.inv _ ⟨lane, total, rfl, hl3.mono hE4, ?_, hc4, he4⟩
+            rw [hval, hc0, show ∀ a b c : BinExt320, t + 0 * a * b * c = t from fun _ _ _ => by grind]
+            exact ht3.mono hE4
+          · have jp : ∀ (l : Co) (s5 : St), Inv S s5 → Ext S s4 s5 True → Same s3 s5 →
+                CoHolds S s5 l (laneV zv ρ) →
+                Spec S s5 (do
+                  let w ← c.mul l
+                  let w2 ← forIn (pt.zip (List.drop 6 r)) w fun x w => do
+                    let d ← x.1.eqV x.2
+                    let w' ← w.mul d
+                    pure (ForInStep.yield w')
+                  let d ← w2.mul (Co.val psel)
+                  let total' ← total.add d
+                  pure (ForInStep.yield (some l, total'))) True
+                (fun q s' => ∃ lane' total', q = .yield (lane', total') ∧ LaneOk S (laneV zv ρ) lane' s' ∧
+                  CoHolds S s' total' (t + fv zv seg * pieceV zv ρ seg p) ∧ Same s3 s') := by
+              intro l s5 h5 hE5 hs5 hl5
+              refine Spec.bindT (coMul_spec h5 (hc.mono hE5) hl5) ?_
+              rintro w s6 hE6 ⟨hw, hc6, he6⟩
+              refine Spec.bindT (eqP_loop _ ?eqb pt _ (r.drop 6) (ρ.drop 6) w _ s6 hE6.inv
+                (CoL.mono hE6 (CoL.mono hE5 hptv)) (All₂.dropN 6 (HoldsL.mono hE6 (HoldsL.mono hE5
+                  (HoldsL.mono hE4 hr3)))) hw) ?_
+              case eqb =>
+                intro c' ri w' x ρ0 a s7 h7 hc' hri hw'
+                refine Spec.bindT (coEqV_spec h7 hc' hri) ?_
+                rintro d s8 hE8 ⟨hd, hc8, he8⟩
+                refine Spec.bindT (coMul_spec hE8.inv (hw'.mono hE8) hd) ?_
+                rintro m s9 hE9 ⟨hm, hc9, he9⟩
+                exact Spec.pure hE9.inv _ ⟨m, rfl, hm, hc9.trans hc8, he9.trans he8⟩
+              rintro w2 s7 hE7 ⟨hw2, hc7, he7⟩
+              refine Spec.bindT (coMul_spec hE7.inv hw2
+                (show CoHolds S s7 (Co.val psel) (selVal ρ p) from
+                  ((((hps.mono hE4).mono hE5).mono hE6).mono hE7))) ?_
+              rintro d s8 hE8 ⟨hd, hc8, he8⟩
+              refine Spec.bindT (coAdd_spec hE8.inv ((((ht3.mono hE4).mono hE5).mono hE6 |>.mono hE7).mono hE8) hd) ?_
+              rintro tt s9 hE9 ⟨htt, hc9, he9⟩
+              refine Spec.pure hE9.inv _ ⟨some l, tt, rfl, fun l' hl' => ?_, ?_, ?_, ?_⟩
+              · cases hl'; exact ((((hl5.mono hE6).mono hE7).mono hE8).mono hE9)
+              · rw [hval]; exact htt
+              · rw [hc9, hc8, hc7, hc6, hs5.1]
+              · rw [he9, he8, he7, he6, hs5.2]
+            cases lane with
+            | some l =>
+              refine Spec.bindT (Spec.pure hE4.inv l (Q := fun a s' => a = l ∧ s' = s4) ⟨rfl, rfl⟩) ?_
+              rintro l' s5 _ ⟨rfl, hs⟩
+              rw [hs]
+              exact jp l' s4 hE4.inv (Ext.refl hE4.inv) ⟨hc4, he4⟩ ((hl3 l' rfl).mono hE4)
+            | none =>
+              refine Spec.bindT (eqP_foldlM _ ?lg (z.take 6) (zv.take 6) (r.take 6) (ρ.take 6) (Co.bit true) 1 s4
+                hE4.inv (All₂.takeN 6 (CoL.mono hE4 hz3)) (All₂.takeN 6 (HoldsL.mono hE4 hr3)) rfl) ?_
+              case lg =>
+                intro c' ri w x ρ0 a s5 h5 hc' hri hw
+                exact eqStep_spec h5 hc' hri hw
+              rintro l s5 hE5 ⟨hl, hc5, he5⟩
+              rw [show (1 : BinExt320) * eqP (zv.take 6) (ρ.take 6) = laneV zv ρ by
+                show _ = eqP (zv.take 6) (ρ.take 6); grind] at hl
+              exact jp l s5 hE5.inv hE5 ⟨hc5.trans hc4, he5.trans he4⟩ hl
+        rintro q s3 hE3 ⟨hq1, hq2, hc3, he3⟩
+        exact Spec.pure hE3.inv _ ⟨q.1, q.2, rfl, hq1, by unfold segV; exact hq2, hc3.trans hc2, he3.trans he2⟩
+
 #assert_std_axioms coMul_spec coAdd_spec coEqV_spec eqBits_spec eqKj_eqAt prefixEq_spec selector_spec
-  pieceSelectors_spec eqP_loop eqP_foldlM pieceWeight_spec loop_model
+  pieceSelectors_spec eqP_loop eqP_foldlM pieceWeight_spec loop_model tilingWeight_spec
 
 end PanZk.Zkvm.TransparentClosingTiling
