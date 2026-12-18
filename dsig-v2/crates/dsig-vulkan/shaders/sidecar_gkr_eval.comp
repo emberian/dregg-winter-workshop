@@ -4,8 +4,11 @@
 #extension GL_EXT_control_flow_attributes : require
 
 // One GKR layer's values from the next (dsig_sidecar::quad_gkr::eval_layers), from the layer's
-// wiring by output (dsig_sidecar::accel::GkrWiring), one thread per (copy c, output g):
+// wiring by output (dsig_sidecar::accel::GkrWiring), one thread per (copy c, work item): an item
+// is an output g and a run of its groups of a bounded number of terms, and its sum
 //   Out[c 2^log_out + g] = sum_groups w(src) sum_terms coeff In[c 2^log_in + left] In[c 2^log_in + right]
+// goes to Out when the item is the output's only one, else to its partial slot (added up by
+// sidecar_gkr_combine.comp).
 // with w(0) = 1 and w(CHECK | k) = z1^k at g = o1, z2^k at g = o2.
 // Wire: start[2^log_out + 1], groups (src, term start, term count) from 2^log_out + 1, terms
 // (left, right, code) from terms_off. Consts: coefficients from 0, z1^k from z1_off, z2^k from z2_off.
@@ -19,6 +22,8 @@ layout(std430, set = 0, binding = 0) writeonly buffer Out { uvec4 vout[]; };
 layout(std430, set = 0, binding = 1) readonly buffer In { uvec4 vin[]; };
 layout(std430, set = 0, binding = 2) readonly buffer Wire { uint wire[]; };
 layout(std430, set = 0, binding = 3) readonly buffer Consts { uvec4 consts[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Items { uint items[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Part { uvec4 part[]; };
 
 layout(push_constant) uniform Push {
     uint copies;
@@ -32,16 +37,19 @@ layout(push_constant) uniform Push {
 } pc;
 
 const uint CHECK = 0x80000000u;
+const uint NO_SLOT = 0xffffffffu;
 
-void entry(uint item) {
+void entry(uint t) {
     uint keys = 1u << pc.log_out;
-    uint c = item >> pc.log_out;
-    uint g = item & (keys - 1u);
+    uint n_items = items[0];
+    uint c = t / n_items;
+    uint it = 2u + 4u * (t % n_items);
+    uint g = items[it];
     uint ibase = c << pc.log_in;
     uint acc[FP_LIMBS];
     fp_zero(acc);
-    uint g0 = wire[g];
-    uint g1 = wire[g + 1u];
+    uint g0 = items[it + 1u];
+    uint g1 = items[it + 2u];
     for (uint q = g0; q < g1; ++q) {
         uint gi = keys + 1u + 3u * q;
         uint src = wire[gi];
@@ -82,11 +90,16 @@ void entry(uint item) {
         }
         fp_add(acc, inner, acc);
     }
-    FP_STORE(vout, (c << pc.log_out) + g, acc);
+    uint slot = items[it + 3u];
+    if (slot == NO_SLOT) {
+        FP_STORE(vout, (c << pc.log_out) + g, acc);
+    } else {
+        FP_STORE(part, c * items[1] + slot, acc);
+    }
 }
 
 void main() {
-    uint n = pc.copies << pc.log_out;
+    uint n = pc.copies * items[0];
     uint stride = gl_NumWorkGroups.x * 64u;
     for (uint i = gl_GlobalInvocationID.x; i < n; i += stride) {
         entry(i);

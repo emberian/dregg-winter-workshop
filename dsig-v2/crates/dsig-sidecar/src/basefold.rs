@@ -51,7 +51,7 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
-use crate::accel::{CommitJob, DeviceCodeword, DomainSource, DomainWords, PairWeights, SaltStream, SidecarAccelerator};
+use crate::accel::{CommitJob, DeviceCodeword, DevicePair, DomainSource, DomainWords, PairWeights, SaltStream, SidecarAccelerator};
 use crate::domain::{PairTwiddles, fold_scalar_in_place};
 use crate::field::{PrimeField, Scalar};
 use crate::linear_form::LinearForm;
@@ -1401,11 +1401,8 @@ fn open_with<S: Scalar>(
         None => None,
     };
     phase.mark("fold0 tables");
-    let (mut cur_c, mut cur_w) = if let Some(mut pair) = device_pair {
-        let three = |w: Vec<u64>| -> Result<[S; 3], BaseFoldError> {
-            scalars_of_words::<S>(&w)?.try_into().map_err(|_| BaseFoldError::Accelerator("the device returned other than three sums".into()))
-        };
-        let mut sums = three(pair.sums().map_err(BaseFoldError::Accelerator)?)?;
+    let mut tables = if let Some(mut pair) = device_pair {
+        let mut sums = three_sums::<S>(pair.sums().map_err(BaseFoldError::Accelerator)?)?;
         for k in 0..params.fold0 {
             let [p0, p1, p2] = sums;
             if p0 + p1 != cur_claim {
@@ -1417,12 +1414,11 @@ fn open_with<S: Scalar>(
             cur_claim = eval_deg2(p0, p1, p2, r);
             let next = pair.fold_sums(&base_words::<S>(r)?).map_err(BaseFoldError::Accelerator)?;
             if k + 1 < params.fold0 {
-                sums = three(next)?;
+                sums = three_sums::<S>(next)?;
             }
         }
         phase.mark("fold0 rounds");
-        let (c, w) = pair.tables().map_err(BaseFoldError::Accelerator)?;
-        (scalars_of_words::<S>(&c)?, scalars_of_words::<S>(&w)?)
+        Folded::Device(pair)
     } else {
     // Round 0 operates directly on base-field `state.coeffs` via lazy `WideAcc`.
     let (mut cur_c, mut cur_w) = {
@@ -1466,24 +1462,39 @@ fn open_with<S: Scalar>(
     for _ in 1..params.fold0 {
         fold_sumcheck.push(sumcheck_round(&mut cur_c, &mut cur_w, &mut cur_claim, t)?);
     }
-    (cur_c, cur_w)
+    Folded::Host(cur_c, cur_w)
     };
     phase.mark("fold0");
 
     // Mask claim `s_R = <R, W_folded>`.
-    let mut mc_acc = S::wide_zero();
-    for (&r_val, &w_val) in state.mask_r.iter().zip(cur_w.iter()) {
-        S::wide_add_prod(&mut mc_acc, r_val, w_val);
-    }
-    let mask_claim = S::wide_reduce(mc_acc);
+    let mask_claim = match &mut tables {
+        Folded::Host(_, cur_w) => {
+            let mut mc_acc = S::wide_zero();
+            for (&r_val, &w_val) in state.mask_r.iter().zip(cur_w.iter()) {
+                S::wide_add_prod(&mut mc_acc, r_val, w_val);
+            }
+            S::wide_reduce(mc_acc)
+        }
+        Folded::Device(pair) => {
+            let mask = base_slots(&state.mask_r);
+            let words = <S::Base as PrimeField>::device_words(&mask).ok_or_else(|| device_field_error::<S::Base>())?;
+            let claim = scalars_of_words::<S>(&pair.mask_claim(words).map_err(BaseFoldError::Accelerator)?)?;
+            *claim.first().filter(|_| claim.len() == 1).ok_or_else(|| BaseFoldError::Accelerator("the device returned other than one mask claim".into()))?
+        }
+    };
     S::absorb_slice(t, b"cbf/mask_claim", &[mask_claim]);
     let beta = S::sample_transcript(t);
 
-    // Masked folded polynomial `g = Fold_r(f_0) + beta * R` (reuses `cur_c` directly).
-    for (fc, &rm) in cur_c.iter_mut().zip(state.mask_r.iter()) {
-        *fc += beta * rm;
+    // Masked folded polynomial `g = Fold_r(f_0) + beta * R`.
+    match &mut tables {
+        Folded::Host(g, _) => {
+            for (fc, &rm) in g.iter_mut().zip(state.mask_r.iter()) {
+                *fc += beta * rm;
+            }
+        }
+        Folded::Device(pair) => pair.add_mask(&base_words::<S>(beta)?).map_err(BaseFoldError::Accelerator)?,
     }
-    let mut g = cur_c;
+    phase.mark("mask");
 
     // Later rounds: commit `g`'s codeword on the current layer, fold `steps` variables.
     let d = params.digest_bytes;
@@ -1492,14 +1503,35 @@ fn open_with<S: Scalar>(
     let mut round_trees = Vec::with_capacity(steps.len());
     let mut g_claim = cur_claim + beta * mask_claim;
     let mut layer = params.fold0;
+    // The device's round sums of its current tables, when known (a fold returns them).
+    let mut pending: Option<[S; 3]> = None;
     for (j, &s) in steps.iter().enumerate() {
-        let (root, committed) = match &accel {
-            Some(accel) => {
+        let (root, committed) = match (&mut tables, &accel) {
+            (Folded::Device(pair), _) => {
+                let job = CommitJob {
+                    field: <S::Base as PrimeField>::device_field().ok_or_else(|| device_field_error::<S::Base>())?,
+                    domain: domain_words::<S::Base>(params.log_domain())?,
+                    layer,
+                    coeffs: &[],
+                    slots: 1,
+                    fiber_log: s,
+                    mask: &[],
+                    mask_slots: 0,
+                    salts: None,
+                    salt_bytes: 0,
+                    prefix: FOLD_LEAF_PREFIX,
+                    digest_bytes: d,
+                    keep_coeffs: false,
+                };
+                let (root, resident) = pair.commit_f(&job).map_err(BaseFoldError::Accelerator)?;
+                (root, RoundCodeword::Device(resident))
+            }
+            (Folded::Host(g, _), Some(accel)) => {
                 let (root, resident) = device_commit(
                     &**accel,
                     params.log_domain(),
                     layer,
-                    &base_slots(&g),
+                    &base_slots(g),
                     S::BASE_SLOTS,
                     s,
                     &[],
@@ -1512,8 +1544,8 @@ fn open_with<S: Scalar>(
                 )?;
                 (root, RoundCodeword::Device(resident))
             }
-            None => {
-                let mut code = <S::Base as PrimeField>::domain(params.log_domain()).fft_folded_scalar(&g, layer);
+            (Folded::Host(g, _), None) => {
+                let mut code = <S::Base as PrimeField>::domain(params.log_domain()).fft_folded_scalar(g, layer);
                 if shifted_round == Some(j) {
                     for v in &mut code {
                         *v += S::ONE;
@@ -1530,14 +1562,34 @@ fn open_with<S: Scalar>(
         phase.mark("round commit");
         let mut sumcheck = Vec::with_capacity(s);
         for _ in 0..s {
-            sumcheck.push(sumcheck_round(&mut g, &mut cur_w, &mut g_claim, t)?);
+            match &mut tables {
+                Folded::Host(g, cur_w) => sumcheck.push(sumcheck_round(g, cur_w, &mut g_claim, t)?),
+                Folded::Device(pair) => {
+                    let [p0, p1, p2] = match pending.take() {
+                        Some(sums) => sums,
+                        None => three_sums::<S>(pair.sums().map_err(BaseFoldError::Accelerator)?)?,
+                    };
+                    if p0 + p1 != g_claim {
+                        return Err(BaseFoldError::Sumcheck);
+                    }
+                    S::absorb_slice(t, b"cbf/sc", &[p0, p2]);
+                    let r = S::sample_transcript(t);
+                    g_claim = eval_deg2(p0, p1, p2, r);
+                    let next = pair.fold_sums(&base_words::<S>(r)?).map_err(BaseFoldError::Accelerator)?;
+                    pending = if next.is_empty() { None } else { Some(three_sums::<S>(next)?) };
+                    sumcheck.push([p0, p2]);
+                }
+            }
         }
         phase.mark("round sumcheck");
         rounds.push(CircleFoldRound { root, sumcheck, opened: Vec::new(), merkle_siblings: Vec::new() });
         round_trees.push(committed);
         layer += s;
     }
-    let final_poly = g;
+    let final_poly = match tables {
+        Folded::Host(g, _) => g,
+        Folded::Device(mut pair) => scalars_of_words::<S>(&pair.tables().map_err(BaseFoldError::Accelerator)?.0)?,
+    };
     S::absorb_slice(t, b"cbf/final_g", &final_poly);
 
     // PoW grinding before sampling query indices.
@@ -1614,6 +1666,18 @@ fn open_with<S: Scalar>(
         opened_salts,
         merkle_siblings,
     })
+}
+
+/// An opening's tables after its first rounds: on the host (`g`, the weights), or still on the
+/// device.
+enum Folded<S: Scalar> {
+    Host(Vec<S>, Vec<S>),
+    Device(Box<dyn DevicePair>),
+}
+
+/// Three round sums from a device.
+fn three_sums<S: Scalar>(w: Vec<u64>) -> Result<[S; 3], BaseFoldError> {
+    scalars_of_words::<S>(&w)?.try_into().map_err(|_| BaseFoldError::Accelerator("the device returned other than three sums".into()))
 }
 
 /// The pairs `(layer, pair)` the verifier's folds read for each query, with the query's layer-0

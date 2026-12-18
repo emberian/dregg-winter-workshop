@@ -203,11 +203,15 @@ pub(crate) enum Kernel {
     SidecarEcfftRadix8Fp25519 = 68,
     SidecarEcfftRadix8Bls381 = 69,
     WiringEntries = 70,
+    SidecarGkrCombineFp25519 = 71,
+    SidecarGkrCombineBls381 = 72,
+    SidecarAxpyFp25519 = 73,
+    SidecarAxpyBls381 = 74,
 }
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 71] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 75] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
@@ -255,18 +259,18 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 71] = [
     (include_bytes!("../shaders/sidecar_leaf_fp25519.spv"), 4, None, false, false),
     (include_bytes!("../shaders/sidecar_node.spv"), 1, None, false, false),
     (include_bytes!("../shaders/sidecar_gkr_weights_fp25519.spv"), 2, None, false, false),
-    (include_bytes!("../shaders/sidecar_gkr_phase_fp25519.spv"), 5, None, false, false),
+    (include_bytes!("../shaders/sidecar_gkr_phase_fp25519.spv"), 7, None, false, false),
     (include_bytes!("../shaders/sidecar_gkr_fold_fp25519.spv"), 6, None, false, false),
     (include_bytes!("../shaders/sidecar_ecfft_points_fp25519.spv"), 5, None, false, false),
     (include_bytes!("../shaders/sidecar_ecfft_psi_fp25519.spv"), 5, None, false, false),
-    (include_bytes!("../shaders/sidecar_gkr_eval_fp25519.spv"), 4, None, false, false),
+    (include_bytes!("../shaders/sidecar_gkr_eval_fp25519.spv"), 6, None, false, false),
     (include_bytes!("../shaders/sidecar_fp_ops_bls381.spv"), 3, None, false, false),
     (include_bytes!("../shaders/sidecar_ecfft_layer_bls381.spv"), 5, None, false, false),
     (include_bytes!("../shaders/sidecar_leaf_bls381.spv"), 4, None, false, false),
     (include_bytes!("../shaders/sidecar_gkr_weights_bls381.spv"), 2, None, false, false),
-    (include_bytes!("../shaders/sidecar_gkr_phase_bls381.spv"), 5, None, false, false),
+    (include_bytes!("../shaders/sidecar_gkr_phase_bls381.spv"), 7, None, false, false),
     (include_bytes!("../shaders/sidecar_gkr_fold_bls381.spv"), 6, None, false, false),
-    (include_bytes!("../shaders/sidecar_gkr_eval_bls381.spv"), 4, None, false, false),
+    (include_bytes!("../shaders/sidecar_gkr_eval_bls381.spv"), 6, None, false, false),
     (include_bytes!("../shaders/sidecar_ecfft_points_bls381.spv"), 5, None, false, false),
     (include_bytes!("../shaders/sidecar_ecfft_psi_bls381.spv"), 5, None, false, false),
     (include_bytes!("../shaders/sidecar_ecfft_tile_fp25519.spv"), 5, None, false, false),
@@ -279,6 +283,10 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 71] = [
     (include_bytes!("../shaders/sidecar_ecfft_radix8_fp25519.spv"), 5, None, false, false),
     (include_bytes!("../shaders/sidecar_ecfft_radix8_bls381.spv"), 5, None, false, false),
     (include_bytes!("../shaders/wiring_entries.spv"), 4, Some(32), true, false),
+    (include_bytes!("../shaders/sidecar_gkr_combine_fp25519.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/sidecar_gkr_combine_bls381.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/sidecar_axpy_fp25519.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/sidecar_axpy_bls381.spv"), 3, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {

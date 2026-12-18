@@ -232,6 +232,14 @@ pub trait DevicePair: Send + Sync {
     fn fold_sums(&mut self, r: &[u64]) -> Result<Vec<u64>, String>;
     /// Both tables as they are now, `f` then `v`.
     fn tables(&mut self) -> Result<(Vec<u64>, Vec<u64>), String>;
+    /// `Σ mask[i] v[i]` over the current tables (`mask` as long as they are), the mask kept on
+    /// the device for [`Self::add_mask`].
+    fn mask_claim(&mut self, mask: &[u64]) -> Result<Vec<u64>, String>;
+    /// `f += beta mask`.
+    fn add_mask(&mut self, beta: &[u64]) -> Result<(), String>;
+    /// Commit the current `f` as a [`CommitJob`]'s coefficients (one slot; the job's own
+    /// `coeffs` must be empty): the root and the resident codeword.
+    fn commit_f(&mut self, job: &CommitJob<'_>) -> Result<(Vec<u8>, Box<dyn DeviceCodeword>), String>;
 }
 
 /// A device that commits codewords ([`CommitJob`]) and runs GKR tables ([`GkrJob`]).

@@ -1,0 +1,44 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// The keys a GKR table kernel (sidecar_gkr_phase.comp, sidecar_gkr_eval.comp) split into several
+// work items: one thread per (copy c, split key), Out[(c << shift) + key] = the sum of the key's
+// partial slots p0 .. p1 of copy c. Items: n_items, n_slots, n_items (key, g0, g1, slot) quads,
+// then n_split (key, p0, p1) triples.
+
+#include "include/montfp.glsl"
+#include "include/fp_vec.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) writeonly buffer Out { uvec4 vout[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Items { uint items[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Part { uvec4 part[]; };
+
+layout(push_constant) uniform Push {
+    uint copies;
+    uint shift;
+    uint n_split;
+    uint pad;
+} pc;
+
+void main() {
+    uint stride = gl_NumWorkGroups.x * 64u;
+    uint n_items = items[0];
+    uint n_slots = items[1];
+    uint base = 2u + 4u * n_items;
+    for (uint t = gl_GlobalInvocationID.x; t < pc.copies * pc.n_split; t += stride) {
+        uint c = t / pc.n_split;
+        uint h = base + 3u * (t % pc.n_split);
+        uint acc[FP_LIMBS];
+        fp_zero(acc);
+        for (uint s = items[h + 1u]; s < items[h + 2u]; ++s) {
+            uint x[FP_LIMBS];
+            FP_LOAD(part, c * n_slots + s, x);
+            fp_add(acc, x, acc);
+        }
+        FP_STORE(vout, (c << pc.shift) + items[h], acc);
+    }
+}
