@@ -1,15 +1,17 @@
-//! Time the committed Twist argument on a random trace and print one JSON object.
+//! Time the committed Twist argument on random traces and print one JSON object per shape.
 //!
-//!     cargo run --release -p dsig-twist --example twist_bench -- <log_t> <log_k> <d> [e80|classical|qrom]
+//!     TWIST_SHAPES="16,20,5;18,20,5" TWIST_TARGET=e80 \
+//!       cargo test --profile measure -p dsig-twist --test twist_bench -- --ignored --nocapture
 //!
-//! Phases: `commit` (pack and commit every column), `prove` (the Twist sum-checks), `open` (the
-//! batched opening of the claims they leave), `verify` (Twist verifier, then the opening).
-//! Thread count follows `DSIG_THREADS`.
+//! A shape is `log_t,log_k,d` (`T = 2^log_t` cycles, `K = 2^log_k` cells, `d` address digits);
+//! `TWIST_TARGET` is `e80` (default), `classical` or `qrom`. Phases: `commit` (pack and commit
+//! every column), `prove` (the Twist sum-checks), `open` (the batched opening of the claims they
+//! leave), `verify` (Twist verifier, then the opening). Thread count follows `DSIG_THREADS`; a
+//! bench-core figure is `DSIG_THREADS=1` under `bench-mode exec`. Built with `--features opcount`
+//! it reports the prover's `GF(2^320)` products per cycle.
 //!
-//! The harness reports which carryless-multiply backend it measured (`inline`: the build enables
-//! `PCLMULQDQ`/`PMULL`; `detected`: found at run time, one call per product; `portable`: no
-//! hardware support) and refuses to time `portable` unless given `--allow-portable-clmul`. The
-//! sweep builds with `-C target-cpu=native`, so it measures `inline`.
+//! The harness reports which carryless-multiply backend it measured (`inline`, `detected` or
+//! `portable`) and refuses to time `portable`.
 
 use std::time::Instant;
 
@@ -19,11 +21,19 @@ use dsig_field::rng::SplitMix64;
 use dsig_twist::layout::{self, CommittedProof};
 use dsig_twist::{Cycle, Init, TwistParams, TwistWitness, prove, verify};
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let num = |i: usize| -> usize { args.get(i).and_then(|s| s.parse().ok()).expect("usage: <log_t> <log_k> <d> [e80|classical|qrom]") };
-    let (log_t, log_k, d) = (num(0), num(1), num(2));
-    let target = match args.get(3).map(String::as_str).filter(|a| !a.starts_with("--")) {
+#[test]
+#[ignore = "measurement; shapes from TWIST_SHAPES"]
+fn twist_prices_on_shapes() {
+    let shapes = std::env::var("TWIST_SHAPES").unwrap_or_else(|_| "16,20,5".into());
+    let target = std::env::var("TWIST_TARGET").ok();
+    for shape in shapes.split(';').filter(|s| !s.is_empty()) {
+        let n: Vec<usize> = shape.split(',').map(|x| x.trim().parse().expect("log_t,log_k,d")).collect();
+        run_shape(n[0], n[1], n[2], target.as_deref());
+    }
+}
+
+fn run_shape(log_t: usize, log_k: usize, d: usize, target: Option<&str>) {
+    let target = match target {
         None | Some("e80") => BinTarget::Everyday80,
         Some("classical") => BinTarget::Classical128,
         Some("qrom") => BinTarget::Qrom128,
@@ -35,10 +45,7 @@ fn main() {
         dsig_binfield::clmul::Backend::Detected => "detected",
         dsig_binfield::clmul::Backend::Portable => "portable",
     };
-    if clmul == "portable" && !args.iter().any(|a| a == "--allow-portable-clmul") {
-        eprintln!("refusing to time the portable carryless multiply (no PCLMULQDQ/PMULL on this host)");
-        std::process::exit(2);
-    }
+    assert_ne!(clmul, "portable", "refusing to time the portable carryless multiply (no PCLMULQDQ/PMULL on this host)");
 
     let mut rng = SplitMix64::new(0x7715_7715);
     let mask = (1u64 << log_k) - 1;
