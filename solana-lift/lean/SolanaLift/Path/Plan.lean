@@ -37,6 +37,52 @@ every entry after the first with `nextSt` / `nextEnv`, so each is an `Inst` of w
 holds (`Inst.ofRun_ok`) and each entry holds what the instance before it stopped with
 (`same_next`). -/
 
+/-- `E.eval` with the variables read from an array: what compiled code evaluates (`eval_csimp`),
+since `Env.vars` is a list and a plan's variables start after thousands of sysvar words. -/
+def evalArr (a : Array UInt64) (ρ : Env) : E → UInt64
+  | .k v => v
+  | .var i => a.getD i 0
+  | .byte j => (ρ.input.get! j).toUInt64
+  | .bsel i v => (evalArr a ρ v >>> (8 * i).toUInt64) &&& 255
+  | .cat w b0 b1 b2 b3 b4 b5 b6 b7 =>
+    Decompile.readInput (window (evalArr a ρ b0).toUInt8 (evalArr a ρ b1).toUInt8 (evalArr a ρ b2).toUInt8
+      (evalArr a ρ b3).toUInt8 (evalArr a ρ b4).toUInt8 (evalArr a ρ b5).toUInt8
+      (evalArr a ρ b6).toUInt8 (evalArr a ρ b7).toUInt8) w 0
+  | .alu w32 imm op x y => (evalAlu ρ.ver w32 imm op (evalArr a ρ x) (evalArr a ρ y)).getD 0
+  | .endian kind x => evalEndian kind (evalArr a ρ x)
+  | .rd w o => Decompile.readInput ρ.input w o
+
+theorem evalArr_eq (ρ : Env) : ∀ e : E, evalArr ρ.vars.toArray ρ e = e.eval ρ
+  | .k _ => rfl
+  | .var i => by simp [evalArr, E.eval, List.getD_eq_getElem?_getD, Array.getD_eq_getD_getElem?]
+  | .byte _ => rfl
+  | .bsel i v => by simp only [evalArr, E.eval, evalArr_eq ρ v]
+  | .cat w b0 b1 b2 b3 b4 b5 b6 b7 => by
+    simp only [evalArr, E.eval, evalArr_eq ρ b0, evalArr_eq ρ b1, evalArr_eq ρ b2, evalArr_eq ρ b3,
+      evalArr_eq ρ b4, evalArr_eq ρ b5, evalArr_eq ρ b6, evalArr_eq ρ b7]
+  | .alu w32 imm op x y => by simp only [evalArr, E.eval, evalArr_eq ρ x, evalArr_eq ρ y]
+  | .endian kind x => by simp only [evalArr, E.eval, evalArr_eq ρ x]
+  | .rd _ _ => by simp only [evalArr, E.eval]
+
+def evalFast (ρ : Env) (e : E) : UInt64 := evalArr ρ.vars.toArray ρ e
+
+@[csimp] theorem eval_csimp : @E.eval = @evalFast := by
+  funext ρ e; exact (evalArr_eq ρ e).symm
+
+/-- `linkValsC` reading the variables from one array. -/
+def linkValsCFast (ρ : Env) (σ : St) : List UInt64 :=
+  let a := ρ.vars.toArray
+  let σ := σ.compact
+  (List.range 11).map (fun i => evalArr a ρ (σ.regs[i]!)) ++
+  σ.frames.toList.flatMap (fun f => [evalArr a ρ f.r6, evalArr a ρ f.r7, evalArr a ρ f.r8,
+    evalArr a ρ f.r9, evalArr a ρ f.r10]) ++
+  σ.stack.map (fun x => evalArr a ρ x.2.2) ++ σ.heap.map (fun x => evalArr a ρ x.2.2) ++
+  σ.input.map (fun x => evalArr a ρ x.2.2) ++ σ.ext.map (fun x => evalArr a ρ x.2.2.2)
+
+@[csimp] theorem linkValsC_csimp : @linkValsC = @linkValsCFast := by
+  funext ρ σ
+  simp only [linkValsC, linkValsCFast, linkVals, logVals, extVals, evalArr_eq]
+
 instance Cond.holdsDec (ρ : Env) : (c : Cond) → Decidable (c.holds ρ)
   | .jcc w32 jc a b t => inferInstanceAs (Decidable (evalJcc w32 jc (a.eval ρ) (b.eval ρ) = t))
   | .call c => inferInstanceAs (Decidable (ρ.crypto.sha256 (c.msgBytes ρ) = c.digest ρ ∧
