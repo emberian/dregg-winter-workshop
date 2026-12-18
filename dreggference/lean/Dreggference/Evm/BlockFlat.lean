@@ -123,7 +123,8 @@ who discharges it:
 * System and request calls: `SysRuns` of the beacon-roots, history-storage, withdrawal-request
   and consolidation contracts: a frame circuit or call tree of each lifted contract (none built);
   `hnet`, `hTc`, `hdel`, `hpre`, `hne`: the table and words; `hdata`: the header.
-* Withdrawals: `WdOk`, that each credit leaves a nonzero balance (words). Deposit requests and the
+* Withdrawals: `WdOk`, that no credit wraps a nonzero balance to zero (words); a credit that
+  leaves an account empty found it absent (`NoEmpty`). Deposit requests and the
   access-list build: nothing. The access-list limit: `limit_none` on every fork without a block
   access list (Prague to BPO2).
 * The state between operations: `hR`, the fork is Paris or later without state gas
