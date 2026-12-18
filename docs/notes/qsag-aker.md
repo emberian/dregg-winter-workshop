@@ -322,12 +322,22 @@ own `target-cpu=native` (the `base` tier is the native build), cloned under `~/m
 | 2^16 Keccak-p[1600, 12] (TurboSHAKE), one thread | - | 6.72 s: the GKR run halves (82.3 to 43.0 us) but the opening grows (6.6 to 52.2 us) | - |
 | 644 leanXMSS signatures aggregated (log-inv-rate 2) | **0.597 s**, 243 KiB, verify 14.1 ms; one thread 3.95 s; 24 threads 0.81 s | requested (`dsig-agg` example `bench_leanxmss`, the same scheme verified by our wired Keccak-GKR) | - |
 | 2,000 leanXMSS signatures | **1.97 s**, 239 KiB, verify 19.8 ms, 7.3 GiB peak | - | - |
+| qAx certificate, epoch 1117, all 644 sign, `ax192` Keccak-256 (293,020 permutations, padded 2^19), Qrom128 | - | 24 threads **8.65 s**, 1 core **43.6 s**; 722,488 B (hints 20,608, GKR 109,776, opening 588,664, wiring 3,440); verify 0.218 s (1 core 0.265 s); 10.6 GB peak | vs ~0.53 s projected for leanVM: ~16x |
+| same, Classical128 | - | 24 threads 8.89 s; 558,992 B; verify 0.214 s | - |
+| same, fast-finalisation bitmap (432 signers, 80.4%; 196,560 permutations, padded 2^18) | - | 24 threads **4.77 s**, 1 core **22.8 s**; 662,344 B; verify 0.157 s (1 core 0.169 s) | - |
+| same, all 644, `q160` Keccak-256 (142,324 permutations, padded 2^18) | - | 24 threads **4.49 s**; 670,408 B; verify 0.108 s | - |
+| same, all 644, `ax192` TurboSHAKE256 (12-round GKR) | - | 24 threads **6.09 s**; 665,800 B (GKR 55,536); verify 0.220 s | - |
 | 1,300 leanXMSS (their README's size) | 1.40 s on persvati (0.746 s on their M4 Max) | - | - |
 
 What this decides: at the Keccak permutation, the unit every hash-based vote certificate is made
 of, leanVM's prover is about 8.5x faster than ours on the same cores, and the gap is in the GKR
 layers, not the commitment. A 644-vote certificate of Ax-shaped votes (293,020 permutations,
-`Solana.QAx`) would take ours about 4.5 s and leanVM's about 0.53 s by these rates. **We do not
+`Solana.QAx`) would take ours about 4.5 s and leanVM's about 0.53 s by these rates; measured
+end to end (qax-cert, 2026-12-18, `dsig-agg` test `qax_certificate_bench`, persvati, 24-thread runs
+at load 3 to 16 with bench mode off, 1-core runs under `bench-mode exec --cpu 1` at 4.0 GHz) it
+takes 8.65 s, because the table pads 293,020 permutations to 2^19 and the wiring and opening are
+on top. The verifier (0.22 s) is mostly the serial layout of 288,512 calls and their wiring
+statement, linear in the signers. **We do not
 lead.** The 12-round permutation, which should halve our cost, does not yet: its opening path
 costs 8x the 24-round one's (reported to `arxfloor`, bus 2026-12-18). Both points went to the
 `arxfloor` seat with what leanVM's Keccak GKR does differently (a state committed every 12 rounds,
@@ -369,7 +379,7 @@ migration), and a Lean statement tying the certificate to Votor's quorum (`Solan
 | Threshold FHE (Cheon et al.) | standard | one signature | ~4 min, 8 GPUs (256f) | - | standard | semi-honest, lattice | as cited by Aker |
 | Garbled circuits (Cozzo-Smart; KKV) | standard | one signature | >= 85 min; > 5 h | - | standard | estimates | as cited by Aker |
 | Hem / QSAGIVC2 (ours) | 4,172 to 4,776 B Jorts | ~0.8 MB | ~1 ms (2-of-3 prepared) | ~45 / ~140 s | 35 ms | Poseidon2; stateful | `qsag/docs/PERFORMANCE.md` |
-| qAx + our prover (proposed) | 944 to 1,112 B; 24 B zero-bit | ~0.3 to 1.2 MB at today's openings | Ax-like | ~2.2 to 4.5 / ~6.8 s at our measured Keccak rate; 0.26 to 0.53 / 0.80 s at leanVM's | to measure | hash + our proof system; Ax's state rule | projected from measured rates, section 3.2(e) |
+| qAx + our prover (`dsig_agg::qax`) | 944 to 1,112 B; 24 B zero-bit | 0.56 to 0.72 MB at 644 (measured) | Ax-like | 644: 8.65 s `ax192`, 4.49 s `q160`, 4.77 s for the 432-signer fast bitmap (24 threads, measured); 2,000 not measured | 0.11 to 0.22 s | hash + our proof system; Ax's state rule | measured on persvati, section 3.2(e) |
 
 #### (g) What the Lean must say
 
