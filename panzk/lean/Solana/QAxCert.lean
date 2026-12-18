@@ -19,12 +19,11 @@ for every included voter of a certificate, and `proved_safe_of_calls` instantiat
 `Solana.QAx.proved_safe` with it.
 
 What remains for the circuit is `CertCircuitSound`: an accepted receipt gives calls that hold
-under the sponge. Its discharge is the composition of `Dsig.Emit.wiringStmt_sound` (the wiring
-statement's derived equations give exact digest copies, sponge chaining, constants and fixed
-digests of the `wots_merkle_wiring` descriptor), the Keccak-GKR obligation that every committed
-output row is `Keccak-f` of its input row, the opening's soundness, and the correspondence of
-the Rust `public_columns` (calls to the descriptor's public columns), which is not yet stated in
-Lean.
+under the sponge. `Solana.QAxWiring` discharges it (`certCircuitSound_of_table`) from what the
+proof establishes about its table (`CertTableSound`): every committed output row is the
+permutation of its input row (the Keccak-GKR), and the table satisfies the equations
+`blockInfo` that the wiring sumcheck reads off the calls (`callsHold_of_table`, the
+correspondence with `segsMsg`).
 -/
 
 namespace Solana.QAx
@@ -610,11 +609,9 @@ total, `num * total <= den * signed`; the verifier checks these on the public ro
 laid out for the included voters' keys, with some hints, that hold under the scheme's sponge.
 
 Who discharges it: the threshold is `dsig_agg::qax::CertStatement::check`; the calls holding is
-the wired Keccak-GKR proof, i.e. `Dsig.Emit.wiringStmt_sound` for the wiring statement of the
-calls (exact digest copies, sponge chaining, constants and fixed digests), the Keccak-GKR
-obligation that each committed output row is `Keccak-f` of its input row, the opening's
-soundness, and the correspondence of `dsig_agg::wiring::public_columns` with `segsMsg` (not yet
-stated in Lean). -/
+`Solana.QAx.certCircuitSound_of_table` from the table obligations `CertTableSound` (the
+Keccak-GKR rows and the wiring sumcheck over the calls' block equations, its point drawn after
+the transcript absorbed the statement digest and the hints). -/
 def CertCircuitSound (p : Params) (ks : Kinds) (key : Voter → Bytes) (kind num den : Nat) (s : Schedule)
     (accepts : Bytes → Nat → Bytes → List Bool → Prop) : Prop :=
   ∀ r slot hash bits, accepts r slot hash bits →
