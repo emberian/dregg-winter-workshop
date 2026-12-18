@@ -81,50 +81,6 @@ section sums
 
 variable {F : Type} [Lean.Grind.CommRing F]
 
-theorem lsum_range_add (f : Nat → F) (a : Nat) : ∀ b : Nat,
-    lsum (List.range (a + b)) f = lsum (List.range a) f + lsum (List.range b) fun i => f (a + i)
-  | 0 => by simp only [Nat.add_zero, List.range_zero, lsum_nil]; grind
-  | b + 1 => by
-    rw [← Nat.add_assoc, lsum_range_succ, lsum_range_add f a b, lsum_range_succ]
-    grind
-
-/-- Indices `j + a q` for `q < b`, `j < a`. -/
-theorem lsum_range_mul (f : Nat → F) (a : Nat) : ∀ b : Nat,
-    lsum (List.range (a * b)) f = lsum (List.range b) fun q => lsum (List.range a) fun j => f (j + a * q)
-  | 0 => by simp only [Nat.mul_zero, List.range_zero, lsum_nil]
-  | b + 1 => by
-    rw [Nat.mul_succ, lsum_range_add, lsum_range_mul f a b, lsum_range_succ]
-    congr 1
-    exact lsum_congr _ _ _ fun j _ => by rw [Nat.add_comm]
-
-theorem lsum_range_lt (g : Nat → F) (n N : Nat) (h : n ≤ N) :
-    lsum (List.range N) (fun c => if c < n then g c else 0) = lsum (List.range n) g := by
-  obtain ⟨d, rfl⟩ : ∃ d, N = n + d := ⟨N - n, by omega⟩
-  rw [lsum_range_add, lsum_congr (fun c => if c < n then g c else 0) g _ fun c hc => by
-      simp only [List.mem_range.1 hc, ↓reduceIte],
-    lsum_congr (fun i => if n + i < n then g (n + i) else 0) (fun _ => (0 : F)) _ fun c _ => by
-      simp only [show ¬ (n + c < n) by omega, ↓reduceIte],
-    lsum_zero]
-  grind
-
-theorem lsum_sub {α : Type} (f g : α → F) :
-    ∀ ts : List α, lsum ts (fun t => f t - g t) = lsum ts f - lsum ts g
-  | [] => by simp only [lsum_nil]; grind
-  | t :: ts => by simp only [lsum_cons, lsum_sub f g ts]; grind
-
-theorem lsum_reverse {α : Type} (f : α → F) : ∀ ts : List α, lsum ts.reverse f = lsum ts f
-  | [] => rfl
-  | t :: ts => by
-    rw [List.reverse_cons, lsum_append, lsum_reverse f ts, lsum_cons, lsum_cons, lsum_nil]
-    grind
-
-theorem lsum_filter {α : Type} (P : α → Bool) (f : α → F) :
-    ∀ ts : List α, lsum (ts.filter P) f = lsum ts fun t => if P t then f t else 0
-  | [] => rfl
-  | t :: ts => by
-    rw [List.filter_cons, lsum_cons]
-    cases P t <;> simp only [↓reduceIte, Bool.false_eq_true, lsum_cons, lsum_filter P f ts] <;> grind
-
 theorem fsum_eq_lsum (f : Nat → F) : ∀ n, fsum n f = lsum (List.range n) f
   | 0 => rfl
   | n + 1 => by simp only [fsum]; rw [lsum_range_succ, fsum_eq_lsum f n]
@@ -192,50 +148,6 @@ theorem region_ok {inSize lb lc L : Nat} (hfit : inSize * 2 ^ lc < 2 ^ L)
     generalize (2 * Q + 1) * 2 ^ (e + lc) = X at hM hM1 ⊢
     have := Nat.two_pow_pos (e + lc)
     omega
-
-/-- **The digits of `N < 2^m` cover `0 .. N` once**: digit `e`'s block of `2^e` slots from
-`N / 2^(e+1) · 2^(e+1)`, for every set digit. -/
-theorem digits_cover {F : Type} [Lean.Grind.CommRing F] (f : Nat → F) : ∀ (m N a : Nat), N < 2 ^ m →
-    lsum (List.range m) (fun e => if N.testBit e then
-        lsum (List.range (2 ^ e)) (fun u => f (a + N / 2 ^ (e + 1) * 2 ^ (e + 1) + u)) else 0) =
-      lsum (List.range N) fun s => f (a + s)
-  | 0, N, a, h => by
-    have : N = 0 := by simpa using h
-    subst this
-    simp only [List.range_zero, lsum_nil]
-  | m + 1, N, a, h => by
-    rw [lsum_range_succ]
-    by_cases hN : N < 2 ^ m
-    · rw [digits_cover f m N a hN, Nat.testBit_lt_two_pow hN]
-      simp only [Bool.false_eq_true, ↓reduceIte]
-      grind
-    · obtain ⟨N', rfl⟩ : ∃ N', N = 2 ^ m + N' := ⟨N - 2 ^ m, by omega⟩
-      have hN' : N' < 2 ^ m := by rw [Nat.pow_succ] at h; omega
-      have htop : (2 ^ m + N').testBit m = true := by
-        rw [Nat.testBit_two_pow_add_eq, Nat.testBit_lt_two_pow hN']; rfl
-      have htd : (2 ^ m + N') / 2 ^ (m + 1) = 0 := Nat.div_eq_of_lt (by rw [Nat.pow_succ]; omega)
-      have hlow : ∀ e, e < m →
-          (if (2 ^ m + N').testBit e then
-            lsum (List.range (2 ^ e)) (fun u => f (a + (2 ^ m + N') / 2 ^ (e + 1) * 2 ^ (e + 1) + u)) else 0) =
-          (if N'.testBit e then
-            lsum (List.range (2 ^ e)) (fun u => f ((a + 2 ^ m) + N' / 2 ^ (e + 1) * 2 ^ (e + 1) + u)) else 0) := by
-        intro e he
-        rw [Nat.testBit_two_pow_add_gt he N']
-        have hsplit : 2 ^ m = 2 ^ (e + 1) * 2 ^ (m - (e + 1)) := by
-          rw [← Nat.pow_add, Nat.add_sub_cancel' he]
-        have hd : (2 ^ m + N') / 2 ^ (e + 1) * 2 ^ (e + 1) = 2 ^ m + N' / 2 ^ (e + 1) * 2 ^ (e + 1) := by
-          rw [hsplit, Nat.mul_add_div (Nat.two_pow_pos _), Nat.add_mul, Nat.mul_comm (2 ^ (m - (e + 1)))]
-        rw [hd]
-        cases N'.testBit e
-        · rfl
-        · simp only [↓reduceIte]
-          exact lsum_congr _ _ _ fun u _ => by congr 1; omega
-      rw [lsum_congr _ _ _ fun e he => hlow e (List.mem_range.1 he), digits_cover f m N' (a + 2 ^ m) hN',
-        lsum_range_add, htop, htd]
-      simp only [↓reduceIte, Nat.zero_mul, Nat.add_zero]
-      rw [lsum_congr (fun s => f (a + 2 ^ m + s)) (fun i => f (a + (2 ^ m + i))) _ fun s _ => by
-        rw [Nat.add_assoc]]
-      grind
 
 /-- **The regions hold slots `0 .. inSize` once each.** -/
 theorem regions_cover {F : Type} [Lean.Grind.CommRing F] (f : Nat → F) (inSize lb lc L : Nat)
@@ -680,7 +592,7 @@ attribute [local instance] secpField
 
 /-- The secp256k1 sidecar's `V_D` holds copy `c`'s slot `s` (`1 ≤ s ≤ 1281`, the linked slots) at
 the committed index of `InputLayout::slot(c, s)`: the GKR reads its input layer through the same
-layout (`Succinct.chunk_weight_placed`). -/
+layout (`Succinct.regionVal_at`). -/
 def SecpPlaced (lc L n : Nat) (V : Nat → K) (input : Nat → K) : Prop :=
   ∀ ρ ∈ regions inSize 11 lc L, ∀ c u, c < n → u < 2 ^ ρ.e → 1 ≤ ρ.lo + u → ρ.lo + u < 1282 →
     V (ρ.base + u + 2 ^ ρ.e * c) = sblock circuit circuit.lgStride c input (ρ.lo + u)
