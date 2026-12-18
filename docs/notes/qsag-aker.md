@@ -367,11 +367,24 @@ same box: 2.11 and 2.85 s at 16 threads, 2.40 s at 24 (load 8-9), 482,504 B, ver
 5.79 M cycles and 81,523 Keccak calls. Interleaved rounds at load 17-25 (`r11-inter.log`): leanVM
 0.58-1.13 s, Binary Jolt 1.99-5.50 s, ours 0.43-0.56 s for 644 `q128` votes.
 
-Latency after the quorum's last vote: of the 0.53-0.60 s `q128` Chain proof, only the vote tracing,
-the call layout and the GKR's bitsliced trace (50-60 ms) need nothing but the votes and can run as
-they arrive. The commitment is one Reed-Solomon codeword of the whole table, and the GKR layers,
-wiring and opening follow its challenges, so about 0.48 s remains after the last vote: two to three
-200 ms slots.
+Chain-row times are not stable figures. The Common128 Chain rows are rate 1/8, 70 queries, and
+grind 26 bits at a 2^16-instance table and 28 bits at 2^19 (`pcs_common_rows.rs`); the grind runs at
+about 50 M tries a second on these 16 threads (`DSIG_PCS_TRACE`: 1,331 ms and 3.59 G instructions for
+one 26-bit grind), so it is exponentially distributed with mean about 1.3 s (`q128`) or 5.4 s
+(`ax192`), on top of 0.36 s and 2.4 s for the rest of the proof. The Chain rows of the table above
+are single transcripts: the `q128` Chain proofs at 0.53-0.60 s had 0.1 s of grinding, and the same
+shape took 1.8-2.0 s on another transcript. The Offchain rows grind 18 bits (0.7 ms). A bytes-first
+row with bounded grinding (leanVM's is 17 bits at rate 1/4) is asked of the cost model.
+
+With the wiring's statement binding and block equations (667f3770b; `Solana.QAxWiring`), measured at
+ebe445a26 (load 6-10): verification of 644 `ax192` votes 39-46 ms (wiring 17-21 ms), of 644 `q128`
+votes 12-14 ms (wiring 5 ms), the fast bitmap 26-28 ms.
+
+Latency after the quorum's last vote: only the vote tracing, the call layout and the GKR's bitsliced
+trace (50-60 ms of a `q128` proof) need nothing but the votes and can run as they arrive. The
+commitment is one Reed-Solomon codeword of the whole table, and the GKR layers, wiring and opening
+follow its challenges: about 0.3 s of the 0.34-0.40 s Offchain `q128` proof remains after the last
+vote, two 200 ms slots.
 
 One core, `ax192` Keccak common128 Offchain (before 450818ca7): 11.05 s, of which the GKR, commitment
 and opening 8.28 s (28 us a permutation) and the wiring 2.62 s. The GPU path (hbox, RX 6750 XT, proof
@@ -384,8 +397,8 @@ time on its own workload, before the wiring change. The vote parameters are the 
 `q128` (`Solana.QAx.q128`, 88 calls a vote, 1,032 B on the wire) proves 644 votes in 0.62-0.71 s,
 against `ax192`'s 455 calls. Its 128-bit digest and 16-byte values match the common128 tier;
 `ax192` keeps Ax's 192 bits and costs 5x the permutations. The verifier is still linear in the
-signers' calls (0.2-0.3 s at `ax192`, mostly the wiring's layout); the GKR and opening verify in
-7-10 ms.
+signers' calls, at a few tens of nanoseconds a call since 667f3770b (39-46 ms at `ax192`, 12-14 ms
+at `q128`); the GKR and opening verify in 7-10 ms.
 
 #### (f) The literature table
 
@@ -401,7 +414,7 @@ signers' calls (0.2-0.3 s at `ax192`, mostly the wiring's layout); the GKR and o
 | Threshold FHE (Cheon et al.) | standard | one signature | ~4 min, 8 GPUs (256f) | - | standard | semi-honest, lattice | as cited by Aker |
 | Garbled circuits (Cozzo-Smart; KKV) | standard | one signature | >= 85 min; > 5 h | - | standard | estimates | as cited by Aker |
 | Hem / QSAGIVC2 (ours) | 4,172 to 4,776 B Jorts | ~0.8 MB | ~1 ms (2-of-3 prepared) | ~45 / ~140 s | 35 ms | Poseidon2; stateful | `qsag/docs/PERFORMANCE.md` |
-| qAx + our prover (`dsig_agg::qax`) | 1,032 B (`q128`) to 952 B (`ax192`); 24 B zero-bit | 251-360 KB at 644 (Chain rows) | Ax-like | 644, 16 threads: `q128` 0.62-1.10 s, `ax192` 3.2-7.5 s (measured); 2,000 not measured | 52 ms to 0.36 s | hash + our proof system; Ax's state rule | section 3.2(e) |
+| qAx + our prover (`dsig_agg::qax`) | 1,032 B (`q128`) to 952 B (`ax192`); 24 B zero-bit | 514-687 KB at 644 (Offchain rows); 251-360 KB at the Chain rows, whose grinding adds 1.3-5.4 s on average | Ax-like | 644, 16 threads, Offchain rows: `q128` 0.34-0.40 s, `ax192` 1.8-2.0 s (measured); 2,000 not measured | 12-46 ms | hash + our proof system; Ax's state rule | section 3.2(e) |
 
 #### (g) What the Lean must say
 
