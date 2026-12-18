@@ -279,19 +279,24 @@ def SegChain (feats : List Feature) (code : ByteArray) (env : Env) : List Stage 
   | s :: s' :: rest => ∃ p, segPlan feats code s.start = some p ∧ Inst feats code env s p ∧
       ∃ st, p.cut = some st ∧ Link code env s s' p st ∧ SegChain feats code env (s' :: rest)
 
-/-- **The composed tree** of a frame of instances: each instance's tree before its cut (its lift at
-its base), the hand-off's node, then the rest; the last instance's tree (the template's, at its
-base). -/
-def chainTree (feats : List Feature) (code : ByteArray) : List Stage → Option Tree
+/-- `chainTree` over a lift configuration, a code table and the templates' plans by start pc, each
+computed once for the code. -/
+def chainTreeOf (cfg : Cfg) (c : Code) (plan : Nat → Option SegPlan) : List Stage → Option Tree
   | [] => none
-  | [s] => (segPlan feats code s.start).map fun p => p.tree.rename (s.base + ·)
+  | [s] => (plan s.start).map fun p => p.tree.rename (s.base + ·)
   | s :: s' :: rest =>
-    match segPlan feats code s.start, chainTree feats code (s' :: rest) with
+    match plan s.start, chainTreeOf cfg c plan (s' :: rest) with
     | some p, some k =>
-      match segLiftAt (keyCfg feats code) (codeTable code).getOp (codeTable code).jumpOk s.base s.start p.depth with
+      match segLiftAt cfg c.getOp c.jumpOk s.base s.start p.depth with
       | .error st' => some (st'.pre (s.hand.node k))
       | .ok _ => none
     | _, _ => none
+
+/-- **The composed tree** of a frame of instances: each instance's tree before its cut (its lift at
+its base), the hand-off's node, then the rest; the last instance's tree (the template's, at its
+base). -/
+def chainTree (feats : List Feature) (code : ByteArray) : List Stage → Option Tree :=
+  chainTreeOf (keyCfg feats code) (codeTable code) (segPlan feats code)
 
 /-- Every instance's memory records hold: each published entry memory word is its snapshot's word
 (`MemsHold`). The frame's read/write table gives it for a frame entered with an empty memory
@@ -311,7 +316,7 @@ theorem chain_cont {feats : List Feature} {code : ByteArray} {env : Env} (hcode 
       chainTree feats code (s :: rest) = some t → Cont env (segEntryAt s.base s.start s.depth) t
   | [], s, t, hacc, h, hms, ht => by
     obtain ⟨p, hp, hi, hcut⟩ := h
-    simp only [chainTree, hp, Option.map_some, Option.some.injEq] at ht
+    simp only [chainTree, chainTreeOf, hp, Option.map_some, Option.some.injEq] at ht
     subst ht
     obtain ⟨w, hsat⟩ := hacc s List.mem_cons_self
     obtain ⟨p', hp', -, hall⟩ := segKey_inst hsat
@@ -330,10 +335,10 @@ theorem chain_cont {feats : List Feature} {code : ByteArray} {env : Env} (hcode 
     obtain ⟨hout, hc⟩ := hall s.base env hcode hf (hi.rest.hyp (hms s List.mem_cons_self p hp))
     rw [hcut] at hc
     obtain ⟨st', hst', hs', -, hcont⟩ := hc
-    cases hk : chainTree feats code (s' :: rest) with
-    | none => simp [chainTree, hp, hk] at ht
+    cases hk : chainTreeOf (keyCfg feats code) (codeTable code) (segPlan feats code) (s' :: rest) with
+    | none => simp [chainTree, chainTreeOf, hp, hk] at ht
     | some k =>
-      simp only [chainTree, hp, hk, hst', Option.some.injEq] at ht
+      simp only [chainTree, chainTreeOf, hp, hk, hst', Option.some.injEq] at ht
       subst ht
       have hrd : Reads env.ctx.code (codeTable code).getOp (codeTable code).jumpOk :=
         hcode ▸ codeTable_reads env.ctx.code

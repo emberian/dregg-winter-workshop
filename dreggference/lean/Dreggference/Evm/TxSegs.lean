@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.TxKeys
+import Dreggference.Evm.SegStack
 
 /-!
 # A recorded transaction's frames as chains of basic-block instances
@@ -91,12 +92,11 @@ structure InstOut where
 
 /-- The witnesses of a frame's instances (each a stage, its template's plan and its public words),
 solved and checked against the keys, each template lowered once (the witnesses kept where `keep`
-says); with each template lowered, its counts and, where `slbc` asks for it, its circuit's SLBC
-bytes. -/
-def solveAll (inst : Array (Nat × Nat × SegPlan × List (BitVec 64))) (slbc : Nat → Bool) (keep : Bool) :
-    Array InstOut × Array (Nat × TStat × Option ByteArray) := Id.run do
+says); with each template lowered, its counts and, where `circ` asks for it, its path circuit. -/
+def solveAll (inst : Array (Nat × Nat × SegPlan × List (BitVec 64))) (circ : Nat → Bool) (keep : Bool) :
+    Array InstOut × Array (Nat × TStat × Option SlabCircuit) := Id.run do
   let mut low : Std.HashMap Nat Lowered := {}
-  let mut tmpl : Array (Nat × TStat × Option ByteArray) := #[]
+  let mut tmpl : Array (Nat × TStat × Option SlabCircuit) := #[]
   let mut out : Array InstOut := #[]
   for (stage, start, p, pubV) in inst do
     let L ← match low[start]? with
@@ -109,7 +109,7 @@ def solveAll (inst : Array (Nat × Nat × SegPlan × List (BitVec 64))) (slbc : 
         let st : TStat :=
           { ands := L.circ.andRows.length, muls := L.circ.mulRows.length,
             words := L.circ.numWords, pub := L.circ.pubIoWords.length, kec }
-        tmpl := tmpl.push (start, st, if slbc start then some (encodeSlabCircuitSlbc L.circ) else none)
+        tmpl := tmpl.push (start, st, if circ start then some L.circ else none)
         pure L
     low := low.insert start L
     let (ok, why, wit) := solveKey L pubV
@@ -293,7 +293,7 @@ structure FrameSegs where
   first : String := ""
   /-- The instances solved, and the templates lowered for them. -/
   insts : Array InstOut := #[]
-  tmpls : Array (Nat × TStat × Option ByteArray) := #[]
+  tmpls : Array (Nat × TStat × Option SlabCircuit) := #[]
   /-- The instances' memory table records: entry reads (`PathSpec.nm`) and cut writes. -/
   mreads : Nat := 0
   mwrites : Nat := 0
@@ -328,7 +328,7 @@ def ms (ns : Nat) : Nat := ns / 1000000
 
 /-- One frame as a chain of instances, checked on its run. -/
 def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls) (verbose : Bool := false)
-    (slbc : Nat → Bool := fun _ => false) (keep : Bool := false) : IO (FrameSegs × Tmpls) := do
+    (circ : Nat → Bool := fun _ => false) (keep : Bool := false) : IO (FrameSegs × Tmpls) := do
   let say := fun (m : String) => do if verbose then IO.eprintln s!"{← IO.monoMsNow} ms: {m}"
   -- a stage or hand-off over a second is reported with its parts' times
   let slow := fun (what : String) (parts : List (String × Nat)) => do
@@ -395,7 +395,7 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
           IO.eprintln s!"frame {fr.frame} stage {k} (pc {s.start}): write base {v} (mod 32: {v % 32})"
       slow s!"stage {k} (pc {s.start})" [("plan", tPlan), ("public words", tPub), ("KeyHyp", tHyp)]
   if solve then
-    let ((res, tl), tSolve) ← timed fun _ => solveAll inst slbc keep
+    let ((res, tl), tSolve) ← timed fun _ => solveAll inst circ keep
     for o in res do
       if o.ok then f := { f with sat := f.sat + 1 }
       else
@@ -433,7 +433,8 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
   if let some r0 := runs[0]? then
     f := { f with real := resKey (realFrom fr r0) }
     if unread then f := { f with composed := "not read: a stage too large" } else
-    let (ct, tTree) ← timed fun _ => chainTree feats code stages.toList
+    let tmF := tm
+    let (ct, tTree) ← timed fun _ => chainTreeOf cfg c (fun st => (tmF[st]?).bind (·.plan)) stages.toList
     match ct with
     | some t =>
       let (res, tRun) ← timed fun _ => resKey (t.run env (strip r0.state))
@@ -442,9 +443,7 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
     | none => f := { f with composed := "no composed tree" }
   return (f, tm)
 
-/-- Little-endian bytes of 32-bit and 64-bit words. -/
-def le32 (b : ByteArray) (x : Nat) : ByteArray :=
-  (List.range 4).foldl (fun b i => b.push (UInt8.ofNat (x / 256 ^ i))) b
+/-- Little-endian bytes of a 64-bit word. -/
 def le64 (b : ByteArray) (x : BitVec 64) : ByteArray :=
   let v := x.toNat
   (List.range 8).foldl (fun b i => b.push (UInt8.ofNat (v / 256 ^ i))) b
@@ -465,12 +464,15 @@ structure RunAcc where
   tmpl : Std.HashMap (UInt64 × Nat) (Nat × TStat × Nat × Nat) := {}
   /-- The templates planned so far, by the code's hash, then the code. -/
   cache : Std.HashMap UInt64 (Array (ByteArray × Tmpls)) := {}
-  members : Nat := 0
+  /-- With an output directory: each template's path circuit and its instances whose witness
+  satisfies the key (public words, witness), by template id. -/
+  circ : Std.HashMap Nat SlabCircuit := {}
+  mems : Std.HashMap Nat (Array (List (BitVec 64) × Array (BitVec 64))) := {}
 
-/-- Check the frames of one transaction; with `out`, write each template whose instance satisfies
-its key once (`t<id>.slbc`) and append each such instance to `instances.bin`. -/
+/-- Check the frames of one transaction; with `out`, keep each template's circuit and its
+instances whose witness satisfies the key. -/
 def runTx (feats : List Feature) (txi : Nat) (frames : Array FrameRec) (solve : Bool) (only : Option Nat)
-    (out : Option (String × IO.FS.Handle)) (acc : RunAcc) : IO RunAcc := do
+    (out : Bool) (acc : RunAcc) : IO RunAcc := do
   let mut a := acc
   for fr in frames do
     if !fr.ranCode then continue
@@ -481,7 +483,7 @@ def runTx (feats : List Feature) (txi : Nat) (frames : Array FrameRec) (solve : 
     let i? := codes.findIdx? (·.1.data == code.data)
     let tm := (i?.bind (codes[·]?)).elim {} (·.2)
     let known := a.tmpl
-    let (f, tm) ← frameSegs feats fr solve tm only.isSome (fun st => out.isSome && !known.contains (h, st)) out.isSome
+    let (f, tm) ← frameSegs feats fr solve tm only.isSome (fun st => out && !known.contains (h, st)) out
     a := { a with cache := a.cache.insert h (match i? with
       | some i => codes.set! i (code, tm)
       | none => codes.push (code, tm)) }
@@ -497,22 +499,16 @@ def runTx (feats : List Feature) (txi : Nat) (frames : Array FrameRec) (solve : 
       let k := if f.first.isEmpty then s!"composed run differs: {(f.composed.take 40).toString}" else f.first
       a := { a with frameWhy := a.frameWhy.insert k (a.frameWhy.getD k 0 + 1) }
     -- the templates lowered, numbered in the order they are first met
-    for (start, st, bytes) in f.tmpls do
+    for (start, st, cc) in f.tmpls do
       if !a.tmpl.contains (h, start) then
         let id := a.tmpl.size
         a := { a with tmpl := a.tmpl.insert (h, start) (id, st, 0, 0) }
-        if let (some (dir, _), some bs) := (out, bytes) then
-          IO.FS.writeBinFile s!"{dir}/t{id}.slbc" bs
+        if let some cc := cc then a := { a with circ := a.circ.insert id cc }
     for o in f.insts do
       let some (id, st, n, nok) := a.tmpl[(h, o.start)]? | continue
       a := { a with tmpl := a.tmpl.insert (h, o.start) (id, st, n + 1, nok + (if o.ok then 1 else 0)) }
-      if let some (_, hd) := out then
-        if o.ok then
-          let b := le32 (le32 (le32 (le32 (le32 (le32 .empty txi) fr.frame) o.stage) id) o.pub.length) o.wit.size
-          let b := o.pub.foldl le64 b
-          let b := o.wit.foldl le64 b
-          hd.write b
-          a := { a with members := a.members + 1 }
+      if out && o.ok then
+        a := { a with mems := a.mems.insert id ((a.mems.getD id #[]).push (o.pub, o.wit)) }
     IO.println s!"{txi}\t{f.frame}\t{f.blocks}\t{f.planned}\t{f.fits}\t{f.hyp}\t{if solve then toString f.sat else "-"}\t\
       {f.links}\t{f.linksOk}\t{f.memOk}\t{if f.chains then "chains" else "no"}\t{(f.composed.take 60).toString}\t\
       {if same then "equal" else (f.real.take 60).toString}"
@@ -526,11 +522,7 @@ def run (dir : System.FilePath) (tx : Option Nat) (solve : Bool) (only : Option 
   let r ← load dir
   let state ← liftE "pre-state" (preState r)
   let feats := features r.fork
-  let out ← match outDir with
-    | some o =>
-      IO.FS.createDirAll o
-      pure (some (o, ← IO.FS.Handle.mk s!"{o}/instances.bin" .write))
-    | none => pure none
+  if let some o := outDir then IO.FS.createDirAll o
   IO.println s!"block {r.number} {match tx with | some t => s!"tx {t}" | none => "every transaction"}: \
     frames as chains of basic-block instances"
   IO.println "tx | frame | blocks | with a template | room | KeyHyp | witness | hand-offs | links hold | memory links hold | chains | composed tree's run | Jaune's run"
@@ -538,7 +530,7 @@ def run (dir : System.FilePath) (tx : Option Nat) (solve : Bool) (only : Option 
   let _ ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Census.Acc))
     fun (t : TxRun) (c : Census.Acc) => do
       if tx.all (· == t.index) then
-        accR.set (← runTx feats t.index c.frames solve only out (← accR.get))
+        accR.set (← runTx feats t.index c.frames solve only outDir.isSome (← accR.get))
   let a ← accR.get
   let tot := a.tot
   IO.println s!"total: {a.frames} code frames; blocks {tot[0]!}, with a template {tot[1]!}, room {tot[2]!}, \
@@ -554,13 +546,28 @@ def run (dir : System.FilePath) (tx : Option Nat) (solve : Bool) (only : Option 
       public words {sumBy (·.pub)}, Keccak-f calls of the keys {sumBy (·.kec)}; distinct templates' AND rows \
       {distinctBy (·.ands)}, words {distinctBy (·.words)}; memory table records {a.mreads} entry reads, \
       {a.mwrites} cut writes"
-  if let some (o, _) := out then
+  if let some o := outDir then
+    -- one batch member per template: its satisfied instances side by side (`SegStack.stack`)
+    let mut nm := 0
+    let mut ni := 0
+    let mut written : Std.HashSet Nat := {}
+    for (id, cc) in a.circ.toArray do
+      let ms := a.mems.getD id #[]
+      if ms.isEmpty || cc.numWords == 0 || !decide (SegStack.Plain cc) then continue
+      IO.FS.writeBinFile s!"{o}/m{id}.slbc" (encodeSlabCircuitSlbc (SegStack.stack cc ms.size))
+      IO.FS.writeBinFile s!"{o}/m{id}.pub" (ms.foldl (fun b m => m.1.foldl le64 b) .empty)
+      IO.FS.writeBinFile s!"{o}/m{id}.wit" (ms.foldl (fun b m => m.2.foldl le64 b) .empty)
+      nm := nm + 1
+      ni := ni + ms.size
+      written := written.insert id
     let lines := (ts.qsort (fun x y => x.2.1 < y.2.1)).toList.map fun ((h, start), (id, st, n, nok)) =>
-      s!"{id}\t{h}\t{start}\t{st.ands}\t{st.muls}\t{st.words}\t{st.pub}\t{st.kec}\t{n}\t{nok}"
+      s!"{id}\t{h}\t{start}\t{st.ands}\t{st.muls}\t{st.words}\t{st.pub}\t{st.kec}\t{n}\t{nok}\t\
+        {if written.contains id then "m" ++ toString id else "-"}"
     IO.FS.writeFile s!"{o}/templates.tsv"
-      ("id\tcode hash\tstart pc\tAND rows\tmul rows\twords\tpublic words\tKeccak-f calls\tinstances\tsatisfied\n" ++
+      ("id\tcode hash\tstart pc\tAND rows\tmul rows\twords\tpublic words\tKeccak-f calls\tinstances\tsatisfied\tmember\n" ++
         String.intercalate "\n" lines ++ "\n")
-    IO.println s!"wrote {o}: {ts.size} templates, {a.members} members (instances whose witness satisfies the key)"
+    IO.println s!"wrote {o}: {nm} batch members (m<id>.slbc, .pub, .wit), each a template's satisfied \
+      instances side by side, {ni} instances"
   IO.println "frames that do not chain, by their first reason:"
   for (k, v) in a.frameWhy.toArray.qsort (fun a b => a.2 > b.2) do
     IO.println s!"   {k}\t{v}"
