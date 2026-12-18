@@ -198,7 +198,7 @@ def run (dir : String) (out : Option String) (copies : Nat) (sat : Bool) : IO UI
   let lens := circuits.toList.map (·.1)
   let blocksOf (len : Nat) := len / 136 + 1
   IO.println s!"signature circuits: {circuits.size} payload lengths ({lens.foldl min (lens.headD 0)} to \
-    {lens.foldl max 0} bytes); {bytes} payload bytes, {(insts.map fun x => blocksOf x.len + 1).foldl (· + ·) 0} \
+    {lens.foldl max 0} bytes), {(lens.map blocksOf).eraseDups.length} sponge block counts; {bytes} payload bytes, {(insts.map fun x => blocksOf x.len + 1).foldl (· + ·) 0} \
     Keccak-f permutations in rows; {rows} AND rows in all"
   for len in [lens.foldl min (lens.headD 0), lens.foldl max 0] do
     if let some c := circuits[len]? then
