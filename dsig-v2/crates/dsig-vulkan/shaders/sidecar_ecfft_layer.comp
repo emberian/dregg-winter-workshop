@@ -7,25 +7,31 @@
 // block b of 2 * 2^h consecutive scalars maps (lo, hi) to (lo + t0 hi, lo + t1 hi), t0 = tw0[b],
 // t1 = tw1[b] (general domain) or -t0 (symmetric domain). A scalar is `slots` base elements and
 // every slot takes the same base twiddle (Scalar::mul_base). Thread k owns slot k % slots of
-// butterfly k / slots; `tw_off` is the chunk's first block in the layer's twiddle table.
+// butterfly k / slots of the chunk that starts at scalar chunk_first of the codeword.
+// Twiddles: layer 0's table in Tw*a; layers s >= 1 in Tw*b at element offset
+// 2^(n-1) - 2^(n-s), n = log_size (each layer's table is 2^(n-1-s) elements).
 
 #include "include/montfp.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) buffer Data { uvec4 data[]; };
-layout(std430, set = 0, binding = 1) readonly buffer Tw0 { uvec4 tw0[]; };
-layout(std430, set = 0, binding = 2) readonly buffer Tw1 { uvec4 tw1[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Tw0a { uvec4 tw0a[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Tw0b { uvec4 tw0b[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Tw1a { uvec4 tw1a[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Tw1b { uvec4 tw1b[]; };
 
 layout(push_constant) uniform Push {
+    // Half-block log2 within the codeword (the layer above the codeword's lowest).
     uint h;
-    uint tw_off;
+    // Domain layer of this pass.
+    uint layer;
+    uint log_size;
+    uint chunk_first;
     uint threads;
     uint slots;
     uint symmetric;
     uint pad0;
-    uint pad1;
-    uint pad2;
 } pc;
 
 #define VECS (FP_LIMBS / 4)
@@ -54,10 +60,13 @@ void butterfly(uint k) {
     uint j = pair & (half_len - 1u);
     uint lo = blk * 2u * half_len + j;
     uint hi = lo + half_len;
-    uint tb = pc.tw_off + blk;
+    uint tb = (pc.chunk_first >> (pc.h + 1u)) + blk;
+    if (pc.layer != 0u) {
+        tb += (1u << (pc.log_size - 1u)) - (1u << (pc.log_size - pc.layer));
+    }
     uint t0[FP_LIMBS];
     [[unroll]] for (int v = 0; v < VECS; ++v) {
-        uvec4 w = tw0[tb * VECS + v];
+        uvec4 w = pc.layer == 0u ? tw0a[tb * VECS + v] : tw0b[tb * VECS + v];
         t0[4 * v] = w.x;
         t0[4 * v + 1] = w.y;
         t0[4 * v + 2] = w.z;
@@ -77,7 +86,7 @@ void butterfly(uint k) {
     } else {
         uint t1[FP_LIMBS];
         [[unroll]] for (int v = 0; v < VECS; ++v) {
-            uvec4 w = tw1[tb * VECS + v];
+            uvec4 w = pc.layer == 0u ? tw1a[tb * VECS + v] : tw1b[tb * VECS + v];
             t1[4 * v] = w.x;
             t1[4 * v + 1] = w.y;
             t1[4 * v + 2] = w.z;
