@@ -1296,4 +1296,97 @@ theorem Tree.acc_re (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame �
 
 #assert_std_axioms Tree.acc_re
 
+/-! ## The original words a transaction's accesses mention -/
+
+mutual
+/-- **A key the accesses do not mention keeps its word.** -/
+theorem Acc.steps_untouched (k : Key) : ∀ (L : List Acc) (f g : Key → Val),
+    Acc.steps f L = some g → Acc.firstIn k L = none → g k = f k
+  | [], f, g, hs, _ => by simp only [Acc.steps, Option.some.injEq] at hs; rw [hs]
+  | e :: es, f, g, hs, hf => by
+    simp only [Acc.firstIn] at hf
+    cases hfe : Acc.firstAt k e with
+    | some r => rw [hfe] at hf; cases hf
+    | none =>
+      rw [hfe] at hf
+      dsimp only at hf
+      cases e with
+      | rd k' w =>
+        obtain ⟨_, h2⟩ := steps_rd hs
+        exact Acc.steps_untouched k es f g h2 hf
+      | wr k' w =>
+        have hk : k' ≠ k := by intro h; subst h; simp [Acc.firstAt] at hfe
+        rw [steps_wr] at hs
+        rw [Acc.steps_untouched k es _ g hs hf]
+        simp only [setV, if_neg (Ne.symm hk)]
+      | frame evs keep =>
+        obtain ⟨g1, hs1, hs2⟩ := steps_frame hs
+        have hfe' : Acc.firstIn k evs = none := hfe
+        rw [Acc.steps_untouched k es _ g hs2 hf]
+        cases keep
+        · rfl
+        · exact Acc.steps_untouched k evs f g1 hs1 hfe'
+end
+
+/-- **A key whose first access is a read reads the word of the view the accesses start from.** -/
+theorem Acc.steps_firstIn (k : Key) (v : Val) : ∀ (L : List Acc) (f g : Key → Val),
+    Acc.steps f L = some g → Acc.firstIn k L = some (some v) → f k = v
+  | [], _, _, _, h => by cases h
+  | e :: es, f, g, hs, hf => by
+    simp only [Acc.firstIn] at hf
+    cases e with
+    | rd k' w =>
+      obtain ⟨h1, h2⟩ := steps_rd hs
+      by_cases hk : k' = k
+      · subst hk
+        simp only [Acc.firstAt, ite_true, Option.some.injEq] at hf
+        rw [← hf]; exact h1
+      · simp only [Acc.firstAt, if_neg hk] at hf
+        exact Acc.steps_firstIn k v es f g h2 hf
+    | wr k' w =>
+      by_cases hk : k' = k
+      · simp only [Acc.firstAt, if_pos hk] at hf; cases hf
+      · simp only [Acc.firstAt, if_neg hk] at hf
+        rw [steps_wr] at hs
+        have h := Acc.steps_firstIn k v es _ g hs hf
+        simpa only [setV, if_neg (Ne.symm hk)] using h
+    | frame evs keep =>
+      obtain ⟨g1, hs1, hs2⟩ := steps_frame hs
+      cases hfe : Acc.firstIn k evs with
+      | some r =>
+        simp only [Acc.firstAt, hfe, Option.some.injEq] at hf
+        subst hf
+        exact Acc.steps_firstIn k v evs f g1 hs1 hfe
+      | none =>
+        simp only [Acc.firstAt, hfe] at hf
+        have h := Acc.steps_firstIn k v es _ g hs2 hf
+        cases keep
+        · exact h
+        · rw [← Acc.steps_untouched k evs f g1 hs1 hfe]; exact h
+
+/-- **The original words a transaction's accesses mention agree between two states on which they
+replay.** If a list of accesses reads every key before writing it (`Acc.ReadsFirst`, which a call
+tree's accesses do: `KeyTree.acc_readsFirst`) and replays on the views of two states, the two hold
+the same word at every slot it mentions; so two original states whose slots are those states'
+satisfy `OrigAt`. -/
+theorem origAt_of_replays {L : List Acc} {E1 E2 O1 O2 : State} {g1 g2 : Key → Val} (hrf : Acc.ReadsFirst L)
+    (h1 : Acc.steps (view E1) L = some g1) (h2 : Acc.steps (view E2) L = some g2)
+    (ho1 : ∀ a k, (O1.get a).storage.get k = (E1.get a).storage.get k)
+    (ho2 : ∀ a k, (O2.get a).storage.get k = (E2.get a).storage.get k) : OrigAt O2 O1 L := by
+  intro a k hk
+  cases hf : Acc.firstIn (.slot a k) L with
+  | none => exact absurd hf hk
+  | some r =>
+    cases r with
+    | none => exact absurd hf (hrf _)
+    | some v =>
+      have e1 := Acc.steps_firstIn _ v L _ _ h1 hf
+      have e2 := Acc.steps_firstIn _ v L _ _ h2 hf
+      rw [ho1, ho2]
+      have : view E2 (.slot a k) = view E1 (.slot a k) := by rw [e1, e2]
+      simp only [view, Val.word.injEq] at this
+      exact U256.toNat_inj _ _ this
+
+#assert_std_axioms Acc.steps_untouched Acc.steps_firstIn origAt_of_replays
+
 end Dreggference.Evm.Sym
