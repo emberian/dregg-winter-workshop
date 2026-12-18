@@ -316,13 +316,6 @@ impl GpuClient {
     pub fn last_kernel_ms(&self) -> Option<f64> {
         self.call(true, |s| s.dev.last_kernel_ms())
     }
-
-    /// [`Device::wiring_cross`] on the service's device.
-    pub fn wiring_cross(&self, words: &[u64], tables: &[BinExt], products: &[u32], offsets: &[u32]) -> Result<Vec<BinExt>, Error> {
-        let (w, t, p, o) = (Lent::new(words), Lent::new(tables), Lent::new(products), Lent::new(offsets));
-        // SAFETY: the lender blocks in `call` until this job has finished.
-        self.call(false, move |s| unsafe { s.dev.wiring_cross(w.get(), t.get(), p.get(), o.get()) })
-    }
 }
 
 // ------------------------------------------------------------------------------------------------
