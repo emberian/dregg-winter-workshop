@@ -1,0 +1,505 @@
+import PanZk.Zkvm.TransparentClosingSpec
+import Dsig.Verifier.ClaimBatchSpec
+
+/-! # The closing step computes the layout's tiling weight
+
+`TransparentClosing.tilingWeight` computes, with constants folded (`Co`), the
+tiling weight `t_k` of a claim at the batch point; `pieceSelectors` the
+pieces' selector factors it reads. This file proves that they compute
+`Dsig.Verifier.ClaimBatchSpec.Shape.weight` (`Layout::terms` and
+`Term::weight_at`, the weight `ClaimBatchSpec.shape_claim_batch_sound` is
+about) of the layout the closing parameters spell (`Closing.shape`), and so
+instantiates `TransparentClosingSpec.TilingSpec`.
+
+* The constant-folded operations (`coMul_spec`, `coNot_spec`, `coAdd_spec`,
+  `coEqV_spec`) return a `Co` standing for the product, `1 + x`, the sum and
+  `1 + x + r`.
+* `eqBits_spec`: `eqBits acc z k` stands for `acc · Π_i (z_i if bit i of k
+  else 1 + z_i)` (`eqKj`), also when it stops early on a constant coordinate
+  that differs from its bit; `eqKj_eqAt`: that product is `Tiling.eqAt` for
+  `k < 2 ^ |z|`.
+* `prefixEq_spec`: `prefixEq` stands for `Tiling.prefixW` and `Tiling.eqAt`. -/
+
+namespace PanZk.Zkvm.TransparentClosingTiling
+
+open PanZk.Zkvm.TransparentRun PanZk.Zkvm.TransparentVm PanZk.Zkvm.TransparentVmSpec
+open PanZk.Zkvm.TransparentVmSumcheck PanZk.Zkvm.TransparentClosing PanZk.Zkvm.TransparentClosingSpec
+open Dsig.BinField Dsig.Spine
+
+set_option autoImplicit false
+
+variable {S : Streams}
+
+/-! ## Constant-folded arithmetic -/
+
+/-- A computation of a `Co` that checks nothing, keeps both positions and
+returns a `Co` standing for `x`. -/
+def CoSpec (S : Streams) (s : St) (m : VM Co) (x : BinExt320) : Prop :=
+  Spec S s m True (fun c s' => CoHolds S s' c x ∧ Same s s')
+
+theorem bitc_false : bitc false = 0 := rfl
+theorem bitc_true : bitc true = 1 := rfl
+
+theorem Spec.map' {α β : Type} {s : St} {m : VM α} (f : α → β) {c : Prop} {Q : β → St → Prop}
+    (h : Spec S s m c (fun a s' => Q (f a) s')) : Spec S s (f <$> m) c Q := h
+
+theorem coVal_spec {s : St} {m : VM V} {x : BinExt320} (hm : Spec S s m True (Val S s x)) :
+    CoSpec S s (Co.val <$> m) x :=
+  Spec.map' _ (hm.conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, hq.2⟩)
+
+theorem coPure {s : St} (h : Inv S s) {c : Co} {x : BinExt320} (hc : CoHolds S s c x) : CoSpec S s (pure c) x :=
+  Spec.pure h c ⟨hc, rfl, rfl⟩
+
+theorem lin1_spec {s : St} (h : Inv S s) (c : BinExt320) {v : V} {x : BinExt320} (hv : Holds S s v x) :
+    Spec S s (TransparentVm.lin c [(v, 1)]) True (Val S s (c + x)) := by
+  refine (lin_spec' h c (.cons hv .nil)).conseq Iff.rfl fun _ _ _ hq => ?_
+  have e : ([(v, (1 : BinExt320))].zip [x]).foldl (fun acc p => acc + p.1.2 * p.2) c = c + x := by
+    simp only [List.zip_cons_cons, List.zip_nil_right, List.foldl_cons, List.foldl_nil]; grind
+  rw [e] at hq; exact hq
+
+theorem lin2_spec {s : St} (h : Inv S s) (c : BinExt320) {v w : V} {x y : BinExt320} (hv : Holds S s v x)
+    (hw : Holds S s w y) : Spec S s (TransparentVm.lin c [(v, 1), (w, 1)]) True (Val S s (c + x + y)) := by
+  refine (lin_spec' h c (.cons hv (.cons hw .nil))).conseq Iff.rfl fun _ _ _ hq => ?_
+  have e : ([(v, (1 : BinExt320)), (w, 1)].zip [x, y]).foldl (fun acc p => acc + p.1.2 * p.2) c = c + x + y := by
+    simp only [List.zip_cons_cons, List.zip_nil_right, List.foldl_cons, List.foldl_nil]; grind
+  rw [e] at hq; exact hq
+
+theorem coMul_spec {s : St} (h : Inv S s) {a b : Co} {x y : BinExt320} (ha : CoHolds S s a x)
+    (hb : CoHolds S s b y) : CoSpec S s (a.mul b) (x * y) := by
+  cases a with
+  | bit ba =>
+    have hx : x = bitc ba := ha
+    cases ba with
+    | false => exact coPure h (show x * y = bitc false by rw [hx, bitc_false]; grind)
+    | true => exact coPure h (by rw [hx, bitc_true, show (1 : BinExt320) * y = y by grind]; exact hb)
+  | val va =>
+    cases b with
+    | bit bb =>
+      have hy : y = bitc bb := hb
+      cases bb with
+      | false => exact coPure h (show x * y = bitc false by rw [hy, bitc_false]; grind)
+      | true => exact coPure h (by rw [hy, bitc_true, show x * (1 : BinExt320) = x by grind]; exact ha)
+    | val vb => exact coVal_spec (mul_spec h ha hb)
+
+theorem coNot_spec {s : St} (h : Inv S s) {a : Co} {x : BinExt320} (ha : CoHolds S s a x) :
+    CoSpec S s a.not (1 + x) := by
+  cases a with
+  | bit b =>
+    have hx : x = bitc b := ha
+    cases b
+    · exact coPure h (show 1 + x = bitc true by rw [hx, bitc_false, bitc_true]; grind)
+    · exact coPure h (show 1 + x = bitc false by rw [hx, bitc_false, bitc_true]; grind)
+  | val v => exact coVal_spec (lin1_spec h 1 ha)
+
+theorem coAdd_spec {s : St} (h : Inv S s) {a b : Co} {x y : BinExt320} (ha : CoHolds S s a x)
+    (hb : CoHolds S s b y) : CoSpec S s (a.add b) (x + y) := by
+  cases a with
+  | bit ba =>
+    have hx : x = bitc ba := ha
+    cases ba
+    · exact coPure h (by rw [hx, bitc_false, show (0 : BinExt320) + y = y by grind]; exact hb)
+    · have := coNot_spec h hb; rw [hx, bitc_true]; exact this
+  | val va =>
+    cases b with
+    | bit bb =>
+      have hy : y = bitc bb := hb
+      cases bb
+      · exact coPure h (by rw [hy, bitc_false, show x + (0 : BinExt320) = x by grind]; exact ha)
+      · have := coNot_spec h ha; rw [hy, bitc_true, show x + (1 : BinExt320) = 1 + x by grind]; exact this
+    | val vb => exact coVal_spec (add_spec h ha hb)
+
+/-- `eq(c, r) = 1 + c + r`. -/
+theorem coEqV_spec {s : St} (h : Inv S s) {c : Co} {x : BinExt320} {r : V} {ρ : BinExt320}
+    (hc : CoHolds S s c x) (hr : Holds S s r ρ) : CoSpec S s (c.eqV r) (1 + x + ρ) := by
+  cases c with
+  | bit b =>
+    have hx : x = bitc b := hc
+    cases b
+    · rw [hx, bitc_false, show (1 : BinExt320) + 0 + ρ = 1 + ρ by grind]; exact coVal_spec (lin1_spec h 1 hr)
+    · rw [hx, bitc_true, show (1 : BinExt320) + 1 + ρ = ρ by grind]; exact coPure h hr
+  | val v => exact coVal_spec (lin2_spec h 1 hc hr)
+
+/-! ## `eqBits` -/
+
+/-- `Π_t (x_t if bit j + t of k, else 1 + x_t)`. -/
+def eqKj (k : Nat) : List BinExt320 → Nat → BinExt320
+  | [], _ => 1
+  | x :: xs, j => (if k.testBit j then x else 1 + x) * eqKj k xs (j + 1)
+
+theorem eqBits_loop (k : Nat) (body : Co × Nat → Co → VM (ForInStep Co))
+    (hbody : ∀ (c : Co) (i : Nat) (acc : Co) (x a : BinExt320) (s : St), Inv S s → CoHolds S s c x →
+      CoHolds S s acc a → Spec S s (body (c, i) acc) True (fun r s' => ∃ acc', r = .yield acc' ∧
+        CoHolds S s' acc' (a * (if k.testBit i then x else 1 + x)) ∧ Same s s')) :
+    ∀ (z : List Co) (zv : List BinExt320) (j : Nat) (acc : Co) (a : BinExt320) (s : St), Inv S s →
+      All₂ (CoHolds S s) z zv → CoHolds S s acc a → CoSpec S s (forIn (z.zipIdx j) acc body) (a * eqKj k zv j)
+  | [], zv, j, acc, a, s, h, hz, ha => by
+    cases hz
+    rw [List.zipIdx_nil, List.forIn_nil]
+    exact coPure h (by show CoHolds S s acc (a * 1); rw [show a * (1 : BinExt320) = a by grind]; exact ha)
+  | c :: z, zv, j, acc, a, s, h, hz, ha => by
+    cases hz with
+    | cons hc hz =>
+    rename_i x xs
+    rw [List.zipIdx_cons, List.forIn_cons]
+    refine Spec.bindT (hbody c j acc x a s h hc ha) ?_
+    rintro r s1 hE ⟨acc', rfl, hacc, hc1, he1⟩
+    refine (eqBits_loop k body hbody z xs (j + 1) acc' _ s1 hE.inv (CoL.mono hE hz) hacc).conseq Iff.rfl ?_
+    rintro r' s2 _ ⟨hr, hc2, he2⟩
+    refine ⟨?_, hc2.trans hc1, he2.trans he1⟩
+    have e : a * eqKj k (x :: xs) j = a * (if k.testBit j then x else 1 + x) * eqKj k xs (j + 1) := by
+      rw [eqKj]; grind
+    rw [e]; exact hr
+
+theorem eqKj_zero (k : Nat) : ∀ (zv : List BinExt320) (j i : Nat), i < zv.length →
+    (if k.testBit (j + i) then zv.getD i 0 else 1 + zv.getD i 0) = 0 → eqKj k zv j = 0
+  | [], _, _, hi, _ => absurd hi (by simp)
+  | x :: xs, j, 0, _, h0 => by
+    rw [Nat.add_zero, List.getD_cons_zero] at h0
+    rw [eqKj, h0]; grind
+  | x :: xs, j, i + 1, hi, h0 => by
+    rw [List.getD_cons_succ, show j + (i + 1) = j + 1 + i by omega] at h0
+    rw [eqKj, eqKj_zero k xs (j + 1) i (by simp at hi; omega) h0]; grind
+
+/-- **`eqBits`** stands for `acc · eqKj k z 0`. -/
+theorem eqBits_spec {s : St} (h : Inv S s) {acc : Co} {a : BinExt320} {z : List Co} {zv : List BinExt320}
+    (ha : CoHolds S s acc a) (hz : All₂ (CoHolds S s) z zv) (k : Nat) :
+    CoSpec S s (eqBits acc z k) (a * eqKj k zv 0) := by
+  unfold eqBits
+  dsimp only
+  split
+  · simp only [Bool.or_true, ↓reduceIte]
+    refine coPure (c := Co.bit false) h ?_
+    show a * eqKj k zv 0 = bitc false
+    have hx : a = bitc false := ha
+    rw [hx, bitc_false]; grind
+  · simp only [Bool.or_false]
+    split
+    · rename_i hd
+      refine coPure (c := Co.bit false) h ?_
+      show a * eqKj k zv 0 = bitc false
+      rw [bitc_false]
+      obtain ⟨⟨c, i⟩, hm, hp⟩ := List.any_eq_true.mp hd
+      have hmi := List.mem_zipIdx hm
+      obtain ⟨-, hi, hci⟩ := hmi
+      simp only [Nat.zero_add, Nat.sub_zero] at hi hci
+      cases c with
+      | val v => simp at hp
+      | bit b =>
+        have hb : b ≠ k.testBit i := by simpa using hp
+        have hv := All₂.getD hz (Co.bit false) 0 i hi
+        rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some, ← hci] at hv
+        have hx : zv.getD i 0 = bitc b := hv
+        rw [eqKj_zero k zv 0 i (by rw [← All₂.length hz]; exact hi) (by
+          rw [Nat.zero_add, hx]
+          cases b <;> cases hk : k.testBit i <;> simp_all [bitc] <;> grind)]
+        grind
+    · refine Spec.bindT (eqBits_loop k _ ?_ z zv 0 acc a s h hz ha) ?_
+      · intro c i acc' x a' s' h' hc hacc
+        by_cases hb : k.testBit i = true
+        · simp only [hb, ↓reduceIte]
+          refine Spec.bindT (coPure h' hc) ?_
+          rintro d s1 hE1 ⟨hd, hc1, he1⟩
+          refine Spec.bindT (coMul_spec hE1.inv (hacc.mono hE1) hd) ?_
+          rintro m s2 hE2 ⟨hm, hc2, he2⟩
+          exact Spec.pure hE2.inv _ ⟨m, rfl, hm, hc2.trans hc1, he2.trans he1⟩
+        · simp only [hb, Bool.false_eq_true, ↓reduceIte]
+          refine Spec.bindT (coNot_spec h' hc) ?_
+          rintro d s1 hE1 ⟨hd, hc1, he1⟩
+          refine Spec.bindT (coMul_spec hE1.inv (hacc.mono hE1) hd) ?_
+          rintro m s2 hE2 ⟨hm, hc2, he2⟩
+          exact Spec.pure hE2.inv _ ⟨m, rfl, hm, hc2.trans hc1, he2.trans he1⟩
+      · rintro r s1 hE ⟨hr, hc1, he1⟩
+        exact Spec.pure hE.inv _ ⟨hr, hc1, he1⟩
+
+/-- **`eqKj` is `Tiling.eqAt`** for an index below `2 ^ |z|`, the bits read from `j`. -/
+theorem eqKj_eqAt (k : Nat) : ∀ (zv : List BinExt320) (j : Nat), k / 2 ^ j < 2 ^ zv.length →
+    eqKj k zv j = Tiling.eqAt zv (k / 2 ^ j)
+  | [], j, hk => by
+    have : k / 2 ^ j = 0 := by simpa using hk
+    rw [this]; rfl
+  | x :: xs, j, hk => by
+    have hd : k / 2 ^ j / 2 = k / 2 ^ (j + 1) := by rw [Nat.div_div_eq_div_mul, Nat.pow_succ]
+    rw [eqKj, eqKj_eqAt k xs (j + 1) (by rw [← hd]; simp [Nat.pow_succ] at hk; omega)]
+    show _ = (if k / 2 ^ j % 2 = 1 then x else 1 - x) * Tiling.eqAt xs (k / 2 ^ j / 2)
+    rw [hd, Nat.testBit_eq_decide_div_mod_eq]
+    by_cases h1 : k / 2 ^ j % 2 = 1
+    · simp only [h1, decide_true, ↓reduceIte]
+    · simp only [h1, decide_false, Bool.false_eq_true, ↓reduceIte]; grind
+
+/-! ## `prefixEq` -/
+
+theorem prefixW_cons (x : BinExt320) (xs : List BinExt320) (n : Nat) :
+    Tiling.prefixW (x :: xs) n =
+      if n % 2 = 1 then Tiling.prefixW xs (n / 2) + (1 + x) * Tiling.eqAt xs (n / 2) else Tiling.prefixW xs (n / 2) := by
+  show (if n % 2 = 1 then Tiling.prefixW xs (n / 2) + (1 - x) * Tiling.eqAt xs (n / 2) else _) = _
+  split <;> grind
+
+theorem eqAt_cons (x : BinExt320) (xs : List BinExt320) (n : Nat) :
+    Tiling.eqAt (x :: xs) n = (if n % 2 = 1 then x else 1 + x) * Tiling.eqAt xs (n / 2) := by
+  show (if n % 2 = 1 then x else 1 - x) * Tiling.eqAt xs (n / 2) = _
+  split <;> grind
+
+/-- **`prefixEq`** stands for `(Tiling.prefixW z n, Tiling.eqAt z n)`. -/
+theorem prefixEq_spec : ∀ {s : St} (z : List Co) (zv : List BinExt320) (n : Nat), Inv S s →
+    All₂ (CoHolds S s) z zv →
+    Spec S s (prefixEq z n) True (fun pe s' => CoHolds S s' pe.1 (Tiling.prefixW zv n) ∧
+      CoHolds S s' pe.2 (Tiling.eqAt zv n) ∧ Same s s')
+  | s, [], _, n, h, hz => by
+    cases hz
+    refine Spec.pure h _ ?_
+    by_cases hn : n = 0
+    · subst hn; exact ⟨rfl, rfl, rfl, rfl⟩
+    · have hb : (n == 0) = false := by simpa using hn
+      simp only [hb, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨by show (if n = 0 then _ else _) = bitc true; rw [ite_eq_right hn]; rfl,
+        by show (if n = 0 then _ else _) = bitc false; rw [ite_eq_right hn]; rfl, rfl, rfl⟩
+  | s, c :: z, _, n, h, hz => by
+    cases hz with
+    | cons hc hz =>
+    rename_i x xs
+    show Spec S s (prefixEq z (n / 2) >>= fun pe => _) _ _
+    refine Spec.bindT (prefixEq_spec z xs (n / 2) h hz) ?_
+    rintro ⟨p, e⟩ s1 hE1 ⟨hp, he, hc1, he1⟩
+    have hc1' := hc.mono hE1
+    rw [prefixW_cons, eqAt_cons]
+    by_cases hn : n % 2 = 1
+    · have hb : (n % 2 == 1) = true := by simpa using hn
+      simp only [↓reduceIte, hn]
+      refine Spec.bindT (coNot_spec hE1.inv hc1') ?_
+      rintro d s2 hE2 ⟨hd, hc2, he2⟩
+      refine Spec.bindT (coMul_spec hE2.inv hd (he.mono hE2)) ?_
+      rintro m s3 hE3 ⟨hm, hc3, he3⟩
+      refine Spec.bindT (coAdd_spec hE3.inv ((hp.mono hE2).mono hE3) hm) ?_
+      rintro q s4 hE4 ⟨hq, hc4, he4⟩
+      refine Spec.bindT (coMul_spec hE4.inv (((hc1'.mono hE2).mono hE3).mono hE4)
+        (((he.mono hE2).mono hE3).mono hE4)) ?_
+      rintro m2 s5 hE5 ⟨hm2, hc5, he5⟩
+      refine Spec.pure hE5.inv _ ⟨hq.mono hE5, hm2, ?_, ?_⟩
+      · rw [hc5, hc4, hc3, hc2, hc1]
+      · rw [he5, he4, he3, he2, he1]
+    · have hb : (n % 2 == 1) = false := by simpa using hn
+      simp only [hb, Bool.false_eq_true, ↓reduceIte, hn]
+      refine Spec.bindT (coNot_spec hE1.inv hc1') ?_
+      rintro d s2 hE2 ⟨hd, hc2, he2⟩
+      refine Spec.bindT (coMul_spec hE2.inv hd (he.mono hE2)) ?_
+      rintro m s3 hE3 ⟨hm, hc3, he3⟩
+      refine Spec.pure hE3.inv _ ⟨(hp.mono hE2).mono hE3, hm, ?_, ?_⟩
+      · rw [hc3, hc2, hc1]
+      · rw [he3, he2, he1]
+
+/-! ## Products, selectors and `eq` over two points -/
+
+/-- `Π_i x_i`. -/
+def prodL (xs : List BinExt320) : BinExt320 := xs.foldr (· * ·) 1
+
+theorem foldlM_mul_spec : ∀ {s : St} (xs : List V) (xv : List BinExt320) (acc : V) (a : BinExt320), Inv S s →
+    HoldsL S s xs xv → Holds S s acc a → Spec S s (xs.foldlM TransparentVm.mul acc) True (Val S s (a * prodL xv))
+  | s, [], _, acc, a, h, hx, ha => by
+    cases hx
+    rw [List.foldlM_nil]
+    exact Spec.pure h acc ⟨by rw [show a * prodL [] = a from by show a * 1 = a; grind]; exact ha, rfl, rfl⟩
+  | s, x :: xs, _, acc, a, h, hx, ha => by
+    cases hx with
+    | cons h1 hxs =>
+    rename_i y ys
+    rw [List.foldlM_cons]
+    refine Spec.bindT (mul_spec h ha h1) ?_
+    rintro m s1 hE ⟨hm, hc, he⟩
+    refine (foldlM_mul_spec xs ys m _ hE.inv (HoldsL.mono hE hxs) hm).conseq Iff.rfl ?_
+    rintro r s2 _ ⟨hr, hc2, he2⟩
+    refine ⟨?_, hc2.trans hc, he2.trans he⟩
+    rw [show a * prodL (y :: ys) = a * y * prodL ys from by show a * (y * prodL ys) = _; grind]
+    exact hr
+
+theorem prod_spec {s : St} (h : Inv S s) {xs : List V} {xv : List BinExt320} (hx : HoldsL S s xs xv) :
+    Spec S s (TransparentLinks.prod xs) True (Val S s (prodL xv)) := by
+  cases hx with
+  | nil => exact const_spec h 1
+  | cons h1 hxs =>
+    rename_i x y xs' ys
+    refine (foldlM_mul_spec xs' ys x y h hxs h1).conseq Iff.rfl ?_
+    rintro r s' _ hq
+    rw [show y * prodL ys = prodL (y :: ys) from rfl] at hq
+    exact hq
+
+/-- The factors `x_t` or `1 + x_t` by the bits of `k` from `j`. -/
+def facs (k : Nat) : List BinExt320 → Nat → List BinExt320
+  | [], _ => []
+  | x :: xs, j => (if k.testBit j then x else 1 + x) :: facs k xs (j + 1)
+
+theorem prodL_facs (k : Nat) : ∀ (xs : List BinExt320) (j : Nat), prodL (facs k xs j) = eqKj k xs j
+  | [], _ => rfl
+  | x :: xs, j => by
+    show _ * prodL (facs k xs (j + 1)) = _
+    rw [prodL_facs k xs (j + 1)]; rfl
+
+theorem idxFactors_loop (k : Nat) (f : V × Nat → VM V)
+    (hf : ∀ (r : V) (i : Nat) (x : BinExt320) (s : St), Inv S s → Holds S s r x →
+      Spec S s (f (r, i)) True (Val S s (if k.testBit i then x else 1 + x))) :
+    ∀ (pt : List V) (ρ : List BinExt320) (j : Nat) (s : St), Inv S s → HoldsL S s pt ρ →
+      Spec S s ((pt.zipIdx j).mapM f) True (fun fs s' => HoldsL S s' fs (facs k ρ j) ∧ Same s s')
+  | [], _, j, s, h, hp => by
+    cases hp
+    rw [List.zipIdx_nil, List.mapM_nil]
+    exact Spec.pure h [] ⟨.nil, rfl, rfl⟩
+  | r :: pt, _, j, s, h, hp => by
+    cases hp with
+    | cons h1 hps =>
+    rename_i x xs
+    rw [List.zipIdx_cons, List.mapM_cons]
+    refine Spec.bindT (hf r j x s h h1) ?_
+    rintro g s1 hE ⟨hg, hc, he⟩
+    refine Spec.bindT (idxFactors_loop k f hf pt xs (j + 1) s1 hE.inv (HoldsL.mono hE hps)) ?_
+    rintro gs s2 hE2 ⟨hgs, hc2, he2⟩
+    exact Spec.pure hE2.inv (g :: gs) ⟨.cons (hg.mono hE2) hgs, hc2.trans hc, he2.trans he⟩
+
+/-- **A selector factor**: `prod (eqIndexFactors pt k)` holds `eqKj k ρ 0`. -/
+theorem selector_spec {s : St} (h : Inv S s) {pt : List V} {ρ : List BinExt320} (hp : HoldsL S s pt ρ) (k : Nat) :
+    Spec S s (do TransparentLinks.prod (← TransparentLinks.eqIndexFactors pt k)) True (Val S s (eqKj k ρ 0)) := by
+  refine Spec.bindT (idxFactors_loop k _ ?_ pt ρ 0 s h hp) ?_
+  · intro r i x s' h' hr
+    by_cases hb : k.testBit i = true
+    · simp only [hb, ↓reduceIte]; exact Spec.pure h' r ⟨hr, rfl, rfl⟩
+    · simp only [hb, Bool.false_eq_true, ↓reduceIte]; exact lin1_spec h' 1 hr
+  · rintro fs s1 hE ⟨hfs, hc, he⟩
+    refine (prod_spec hE.inv hfs).conseq Iff.rfl ?_
+    rintro v s2 _ ⟨hv, hc2, he2⟩
+    exact ⟨by rw [prodL_facs] at hv; exact hv, hc2.trans hc, he2.trans he⟩
+
+/-- `mapM` of a computation that checks nothing and keeps the positions. -/
+theorem mapM_all {β γ : Type} (f : β → VM γ) (R : γ → β → St → Prop) (P : St → Prop)
+    (hR : ∀ g b s s' c, Ext S s s' c → R g b s → R g b s') (hP : ∀ s s' c, Ext S s s' c → P s → P s')
+    (hf : ∀ b s, Inv S s → P s → Spec S s (f b) True (fun g s' => R g b s' ∧ Same s s')) :
+    ∀ (l : List β) (s : St), Inv S s → P s →
+      Spec S s (l.mapM f) True (fun gs s' => All₂ (fun g b => R g b s') gs l ∧ Same s s')
+  | [], s, h, _ => by
+    rw [List.mapM_nil]; exact Spec.pure h [] ⟨.nil, rfl, rfl⟩
+  | b :: l, s, h, hp => by
+    rw [List.mapM_cons]
+    refine Spec.bindT (hf b s h hp) ?_
+    rintro g s1 hE ⟨hg, hc, he⟩
+    refine Spec.bindT (mapM_all f R P hR hP hf l s1 hE.inv (hP _ _ _ hE hp)) ?_
+    rintro gs s2 hE2 ⟨hgs, hc2, he2⟩
+    exact Spec.pure hE2.inv (g :: gs) ⟨.cons (hR _ _ _ _ _ hE2 hg) hgs, hc2.trans hc, he2.trans he⟩
+
+theorem All₂.dropN {α β : Type} {R : α → β → Prop} : ∀ (n : Nat) {as : List α} {bs : List β}, All₂ R as bs →
+    All₂ R (as.drop n) (bs.drop n)
+  | 0, _, _, h => h
+  | _ + 1, _, _, .nil => .nil
+  | n + 1, _, _, .cons _ h => All₂.dropN n h
+
+theorem All₂.takeN {α β : Type} {R : α → β → Prop} : ∀ (n : Nat) {as : List α} {bs : List β}, All₂ R as bs →
+    All₂ R (as.take n) (bs.take n)
+  | 0, _, _, _ => .nil
+  | _ + 1, _, _, .nil => .nil
+  | n + 1, _, _, .cons h1 h => .cons h1 (All₂.takeN n h)
+
+/-- A piece's selector factor `eq(ρ_{≥ vars}, sel)` at the batch point. -/
+def selVal (ρ : List BinExt320) (p : Piece) : BinExt320 := eqKj p.sel (ρ.drop p.vars) 0
+
+/-- The selector registers of a tiling: one per piece, holding `selVal`. -/
+def Sels (S : Streams) (segs : List TSeg) (ρ : List BinExt320) (sels : List (List V)) (s : St) : Prop :=
+  All₂ (fun row (seg : TSeg) => All₂ (fun v (p : Piece) => Holds S s v (selVal ρ p)) row seg.pieces) sels segs
+
+theorem Sels.mono {segs : List TSeg} {ρ : List BinExt320} {sels : List (List V)} {s s' : St} {c : Prop}
+    (hE : Ext S s s' c) (h : Sels S segs ρ sels s) : Sels S segs ρ sels s' :=
+  h.imp fun _ _ hr => hr.imp fun _ _ hv => hv.mono hE
+
+/-- **`pieceSelectors`** holds every piece's `selVal`. -/
+theorem pieceSelectors_spec {s : St} (h : Inv S s) (segs : List TSeg) {pt : List V} {ρ : List BinExt320}
+    (hp : HoldsL S s pt ρ) :
+    Spec S s (pieceSelectors segs pt) True (fun sels s' => Sels S segs ρ sels s' ∧ Same s s') := by
+  unfold pieceSelectors
+  refine mapM_all _ (fun row seg s => All₂ (fun v (p : Piece) => Holds S s v (selVal ρ p)) row seg.pieces)
+    (fun s => HoldsL S s pt ρ) (fun _ _ _ _ _ hE hr => hr.imp fun _ _ hv => hv.mono hE)
+    (fun _ _ _ hE hp => HoldsL.mono hE hp) ?_ segs s h hp
+  intro seg s1 h1 hp1
+  refine mapM_all _ (fun v p s => Holds S s v (selVal ρ p)) (fun s => HoldsL S s pt ρ)
+    (fun _ _ _ _ _ hE hv => hv.mono hE) (fun _ _ _ hE hp => HoldsL.mono hE hp) ?_ seg.pieces s1 h1 hp1
+  intro p s2 h2 hp2
+  refine (selector_spec h2 (All₂.dropN p.vars hp2) p.sel).conseq Iff.rfl ?_
+  rintro v s3 _ ⟨hv, hc, he⟩
+  exact ⟨hv, hc, he⟩
+
+/-- `eq(x, r) = Π_t (1 + x_t + r_t)`, to the shorter point's length. -/
+def eqP : List BinExt320 → List BinExt320 → BinExt320
+  | x :: xs, r :: rs => (1 + x + r) * eqP xs rs
+  | _, _ => 1
+
+theorem eqP_loop (body : Co × V → Co → VM (ForInStep Co))
+    (hbody : ∀ (c : Co) (r : V) (w : Co) (x ρ a : BinExt320) (s : St), Inv S s → CoHolds S s c x → Holds S s r ρ →
+      CoHolds S s w a → Spec S s (body (c, r) w) True (fun q s' => ∃ w', q = .yield w' ∧
+        CoHolds S s' w' (a * (1 + x + ρ)) ∧ Same s s')) :
+    ∀ (z : List Co) (zv : List BinExt320) (rs : List V) (ρ : List BinExt320) (w : Co) (a : BinExt320) (s : St),
+      Inv S s → All₂ (CoHolds S s) z zv → HoldsL S s rs ρ → CoHolds S s w a →
+      CoSpec S s (forIn (z.zip rs) w body) (a * eqP zv ρ)
+  | [], _, _, _, w, a, s, h, hz, _, ha => by
+    cases hz
+    rw [List.zip_nil_left, List.forIn_nil]
+    exact coPure h (by rw [show a * eqP [] _ = a from by show a * 1 = a; grind]; exact ha)
+  | _ :: _, _, [], _, w, a, s, h, hz, hr, ha => by
+    cases hz; cases hr
+    rw [List.zip_nil_right, List.forIn_nil]
+    exact coPure h (by rw [show a * eqP (_ :: _) [] = a from by show a * 1 = a; grind]; exact ha)
+  | c :: z, _, r :: rs, _, w, a, s, h, hz, hr, ha => by
+    cases hz with
+    | cons hc hz =>
+    cases hr with
+    | cons hr hrs =>
+    rename_i x xs ρ0 ρs
+    rw [List.zip_cons_cons, List.forIn_cons]
+    refine Spec.bindT (hbody c r w x ρ0 a s h hc hr ha) ?_
+    rintro q s1 hE ⟨w', rfl, hw, hc1, he1⟩
+    refine (eqP_loop body hbody z xs rs ρs w' _ s1 hE.inv (CoL.mono hE hz) (HoldsL.mono hE hrs) hw).conseq
+      Iff.rfl ?_
+    rintro q' s2 _ ⟨hq, hc2, he2⟩
+    refine ⟨?_, hc2.trans hc1, he2.trans he1⟩
+    rw [show a * eqP (x :: xs) (ρ0 :: ρs) = a * (1 + x + ρ0) * eqP xs ρs from by
+      show a * ((1 + x + ρ0) * eqP xs ρs) = _; grind]
+    exact hq
+
+theorem eqP_foldlM (g : Co → Co × V → VM Co)
+    (hg : ∀ (c : Co) (r : V) (w : Co) (x ρ a : BinExt320) (s : St), Inv S s → CoHolds S s c x → Holds S s r ρ →
+      CoHolds S s w a → CoSpec S s (g w (c, r)) (a * (1 + x + ρ))) :
+    ∀ (z : List Co) (zv : List BinExt320) (rs : List V) (ρ : List BinExt320) (w : Co) (a : BinExt320) (s : St),
+      Inv S s → All₂ (CoHolds S s) z zv → HoldsL S s rs ρ → CoHolds S s w a →
+      CoSpec S s ((z.zip rs).foldlM g w) (a * eqP zv ρ)
+  | [], _, _, _, w, a, s, h, hz, _, ha => by
+    cases hz
+    rw [List.zip_nil_left, List.foldlM_nil]
+    exact coPure h (by rw [show a * eqP [] _ = a from by show a * 1 = a; grind]; exact ha)
+  | _ :: _, _, [], _, w, a, s, h, hz, hr, ha => by
+    cases hz; cases hr
+    rw [List.zip_nil_right, List.foldlM_nil]
+    exact coPure h (by rw [show a * eqP (_ :: _) [] = a from by show a * 1 = a; grind]; exact ha)
+  | c :: z, _, r :: rs, _, w, a, s, h, hz, hr, ha => by
+    cases hz with
+    | cons hc hz =>
+    cases hr with
+    | cons hr hrs =>
+    rename_i x xs ρ0 ρs
+    rw [List.zip_cons_cons, List.foldlM_cons]
+    refine Spec.bindT (hg c r w x ρ0 a s h hc hr ha) ?_
+    rintro w' s1 hE ⟨hw, hc1, he1⟩
+    refine (eqP_foldlM g hg z xs rs ρs w' _ s1 hE.inv (CoL.mono hE hz) (HoldsL.mono hE hrs) hw).conseq
+      Iff.rfl ?_
+    rintro q' s2 _ ⟨hq, hc2, he2⟩
+    refine ⟨?_, hc2.trans hc1, he2.trans he1⟩
+    rw [show a * eqP (x :: xs) (ρ0 :: ρs) = a * (1 + x + ρ0) * eqP xs ρs from by
+      show a * ((1 + x + ρ0) * eqP xs ρs) = _; grind]
+    exact hq
+
+/-- The body `w ← w.mul (← c.eqV r)` of the `eq` products. -/
+theorem eqStep_spec {s : St} (h : Inv S s) {c w : Co} {r : V} {x ρ a : BinExt320} (hc : CoHolds S s c x)
+    (hr : Holds S s r ρ) (hw : CoHolds S s w a) :
+    CoSpec S s (do let d ← c.eqV r; w.mul d) (a * (1 + x + ρ)) := by
+  refine Spec.bindT (coEqV_spec h hc hr) ?_
+  rintro d s1 hE ⟨hd, hc1, he1⟩
+  refine (coMul_spec hE.inv (hw.mono hE) hd).conseq Iff.rfl ?_
+  rintro q s2 _ ⟨hq, hc2, he2⟩
+  exact ⟨hq, hc2.trans hc1, he2.trans he1⟩
+
+#assert_std_axioms coMul_spec coAdd_spec coEqV_spec eqBits_spec eqKj_eqAt prefixEq_spec selector_spec
+  pieceSelectors_spec eqP_loop eqP_foldlM
+
+end PanZk.Zkvm.TransparentClosingTiling
