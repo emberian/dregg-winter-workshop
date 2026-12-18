@@ -4,8 +4,11 @@
 #extension GL_EXT_control_flow_attributes : require
 
 // One GKR phase table from a layer's compressed wiring (dsig_sidecar::accel::GkrWiring), one
-// thread per (copy c, key k):
+// thread per (copy c, work item): an item is a key k and a run of its groups, of a bounded
+// number of terms (dsig_vulkan::sidecar::work_items), and its sum
 //   F[c 2^log_in + k] = sum_groups w(src) sum_terms coeff X[c 2^log_in + other]
+// goes to F when the item is the key's only one, else to its partial slot (added up by
+// sidecar_gkr_combine.comp).
 // with w(src) = W[c 2^log_out + src] for an output, or
 // W[c 2^log_out + o1] z1^k + W[c 2^log_out + o2] z2^k for zero check k (src = CHECK | k).
 // Phase 1 keys by left input with X = V_{j+1}; phase 2 by right input with X = eq(u*, .).
@@ -23,6 +26,8 @@ layout(std430, set = 0, binding = 1) readonly buffer W { uvec4 w[]; };
 layout(std430, set = 0, binding = 2) readonly buffer X { uvec4 x[]; };
 layout(std430, set = 0, binding = 3) readonly buffer Wire { uint wire[]; };
 layout(std430, set = 0, binding = 4) readonly buffer Consts { uvec4 consts[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Items { uint items[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer Part { uvec4 part[]; };
 
 layout(push_constant) uniform Push {
     uint copies;
@@ -36,17 +41,20 @@ layout(push_constant) uniform Push {
 } pc;
 
 const uint CHECK = 0x80000000u;
+const uint NO_SLOT = 0xffffffffu;
 
-void entry(uint item) {
+void entry(uint t) {
     uint keys = 1u << pc.log_in;
-    uint c = item >> pc.log_in;
-    uint k = item & (keys - 1u);
+    uint n_items = items[0];
+    uint c = t / n_items;
+    uint it = 2u + 4u * (t % n_items);
+    uint k = items[it];
     uint wbase = c << pc.log_out;
     uint xbase = c << pc.log_in;
     uint acc[FP_LIMBS];
     fp_zero(acc);
-    uint g0 = wire[k];
-    uint g1 = wire[k + 1u];
+    uint g0 = items[it + 1u];
+    uint g1 = items[it + 2u];
     for (uint g = g0; g < g1; ++g) {
         uint gi = keys + 1u + 3u * g;
         uint src = wire[gi];
@@ -91,11 +99,16 @@ void entry(uint item) {
         fp_mul(wv, inner, p);
         fp_add(acc, p, acc);
     }
-    FP_STORE(f, xbase + k, acc);
+    uint slot = items[it + 3u];
+    if (slot == NO_SLOT) {
+        FP_STORE(f, xbase + k, acc);
+    } else {
+        FP_STORE(part, c * items[1] + slot, acc);
+    }
 }
 
 void main() {
-    uint n = pc.copies << pc.log_in;
+    uint n = pc.copies * items[0];
     uint stride = gl_NumWorkGroups.x * 64u;
     for (uint i = gl_GlobalInvocationID.x; i < n; i += stride) {
         entry(i);

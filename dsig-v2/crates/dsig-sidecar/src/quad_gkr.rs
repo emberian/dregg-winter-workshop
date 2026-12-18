@@ -346,6 +346,28 @@ impl<S: Scalar> DeviceTables<S> {
             .ok_or_else(|| GkrError::Accelerator("no device GKR for this scalar field".into()))?;
         let wiring: Vec<OwnedWiring> = layers.iter().map(|l| l.device_wiring()).collect::<Result<_, _>>()?;
         let (copies, log_copies) = wiring.first().map_or((1, 0), |w| (w.copies, w.log_copies));
+        if std::env::var_os("SIDECAR_TRACE").is_some() {
+            // Each wiring form's keys, groups and terms, and its largest key's groups and terms.
+            let shape = |start: &[u32], groups: &[u32]| {
+                let (mut max_g, mut max_t) = (0u32, 0u32);
+                for k in 0..start.len() - 1 {
+                    let (g0, g1) = (start[k] as usize, start[k + 1] as usize);
+                    max_g = max_g.max((g1 - g0) as u32);
+                    max_t = max_t.max((g0..g1).map(|g| groups[3 * g + 2]).sum());
+                }
+                format!("{} keys {} groups {} terms max {}/{}", start.len() - 1, groups.len() / 3, groups.chunks(3).map(|g| g[2]).sum::<u32>(), max_g, max_t)
+            };
+            for (j, w) in wiring.iter().enumerate() {
+                eprintln!(
+                    "gkr layer {j}: log_out {} log_in {}; phase 1 {}; phase 2 {}; forward {}",
+                    w.log_out,
+                    w.log_in,
+                    shape(&w.p1_start, &w.p1_groups),
+                    shape(&w.p2_start, &w.p2_groups),
+                    shape(&w.fw_start, &w.fw_groups)
+                );
+            }
+        }
         let input = <S::Base as PrimeField>::device_words(v_in).ok_or_else(|| GkrError::Accelerator("layer values without device words".into()))?;
         let job = GkrJob { field, copies, log_copies, layers: wiring.iter().map(OwnedWiring::view).collect(), input };
         let mut dev = accel.gkr(&job).map_err(device_error)?;

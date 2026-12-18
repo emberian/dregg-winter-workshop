@@ -45,14 +45,16 @@ struct FieldKernels {
     gkr_phase: Kernel,
     gkr_fold: Kernel,
     gkr_eval: Kernel,
+    gkr_combine: Kernel,
     ecfft_points: Kernel,
     ecfft_psi: Kernel,
     tile: Kernel,
     form_term: Kernel,
+    axpy: Kernel,
     /// Base elements of one shared-memory tile of `tile`.
     tile_elems: usize,
     /// `a + b` on the host (the GKR's partial sums; the same in either form).
-    add: fn(&[u64], &[u64]) -> Result<Vec<u64>, Error>,
+    add_rows: fn(&[u64], usize) -> Result<Vec<u64>, Error>,
     /// MontFp's words to the device form and back, on the host and (when the forms differ) on
     /// the device.
     to_device: fn(&[u64]) -> Result<Vec<u64>, Error>,
@@ -74,12 +76,14 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
             gkr_phase: Kernel::SidecarGkrPhaseFp25519,
             gkr_fold: Kernel::SidecarGkrFoldFp25519,
             gkr_eval: Kernel::SidecarGkrEvalFp25519,
+            gkr_combine: Kernel::SidecarGkrCombineFp25519,
             ecfft_points: Kernel::SidecarEcfftPointsFp25519,
             ecfft_psi: Kernel::SidecarEcfftPsiFp25519,
             tile: Kernel::SidecarEcfftTileFp25519,
             form_term: Kernel::SidecarFormTermFp25519,
+            axpy: Kernel::SidecarAxpyFp25519,
             tile_elems: 1024,
-            add: add_words::<dsig_sidecar::fields::Fp25519>,
+            add_rows: add_rows::<dsig_sidecar::fields::Fp25519>,
             to_device: canonical_words::<dsig_sidecar::fields::Fp25519>,
             from_device: montgomery_words::<dsig_sidecar::fields::Fp25519>,
             convert: Some(Kernel::SidecarConvertFp25519),
@@ -104,12 +108,14 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
             gkr_phase: Kernel::SidecarGkrPhaseBls381,
             gkr_fold: Kernel::SidecarGkrFoldBls381,
             gkr_eval: Kernel::SidecarGkrEvalBls381,
+            gkr_combine: Kernel::SidecarGkrCombineBls381,
             ecfft_points: Kernel::SidecarEcfftPointsBls381,
             ecfft_psi: Kernel::SidecarEcfftPsiBls381,
             tile: Kernel::SidecarEcfftTileBls381,
             form_term: Kernel::SidecarFormTermBls381,
+            axpy: Kernel::SidecarAxpyBls381,
             tile_elems: 512,
-            add: add_words::<dsig_sidecar::fields::FpBls381>,
+            add_rows: add_rows::<dsig_sidecar::fields::FpBls381>,
             to_device: same_words,
             from_device: same_words,
             convert: None,
@@ -118,12 +124,17 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
     Err(Error::Unsupported("no sidecar kernels for this field (compiled: 2^255 - 19, BLS12-381)"))
 }
 
-/// `a + b` elementwise on Montgomery words of `F`.
-fn add_words<F: PrimeField>(a: &[u64], b: &[u64]) -> Result<Vec<u64>, Error> {
-    let bad = || Error::Shape("a device element not below the modulus".into());
-    let (x, y) = (F::from_device_words(a).ok_or_else(bad)?, F::from_device_words(b).ok_or_else(bad)?);
-    let sum: Vec<F> = x.iter().zip(&y).map(|(&u, &v)| u + v).collect();
-    Ok(F::device_words(&sum).expect("a device field").to_vec())
+/// The elementwise sum of `rows` equal rows of words of `F` (either form: a sum is the same).
+fn add_rows<F: PrimeField>(w: &[u64], rows: usize) -> Result<Vec<u64>, Error> {
+    let elems = F::from_device_words(w).ok_or_else(|| Error::Shape("a device element not below the modulus".into()))?;
+    let width = elems.len() / rows.max(1);
+    let mut acc = elems[..width].to_vec();
+    for row in elems[width..].chunks_exact(width.max(1)) {
+        for (a, &x) in acc.iter_mut().zip(row) {
+            *a = *a + x;
+        }
+    }
+    Ok(F::device_words(&acc).expect("a device field").to_vec())
 }
 
 /// MontFp's words of `F` as the canonical values (a device form of `F`).
@@ -523,6 +534,12 @@ impl GpuBaseFold {
 
     /// Commit `job` ([`dsig_sidecar::accel::CommitJob`]).
     pub fn commit(&self, job: &CommitJob<'_>) -> Result<GpuCodeword, Error> {
+        self.commit_from(job, None)
+    }
+
+    /// [`Self::commit`] with the coefficients the first `n` elements of `src` (device form, one
+    /// slot) instead of the job's, which must be empty.
+    pub fn commit_from(&self, job: &CommitJob<'_>, src: Option<(&Buffer, usize)>) -> Result<GpuCodeword, Error> {
         let k = kernels_for(&job.field)?;
         let limbs = k.limbs32 / 2;
         let dom = self.resident_domain(job)?;
@@ -532,10 +549,12 @@ impl GpuBaseFold {
         }
         let n_scalars = 1usize << (dom.log_size - job.layer);
         let elem_words = job.slots * limbs;
-        if job.coeffs.is_empty() || !job.coeffs.len().is_multiple_of(elem_words) {
-            return Err(shape("coefficients are not whole scalars"));
-        }
-        let c_scalars = job.coeffs.len() / elem_words;
+        let c_scalars = match src {
+            Some((_, n)) if job.coeffs.is_empty() && job.slots == 1 => n,
+            Some(_) => return Err(shape("coefficients from the device and from the job")),
+            None if job.coeffs.is_empty() || !job.coeffs.len().is_multiple_of(elem_words) => return Err(shape("coefficients are not whole scalars")),
+            None => job.coeffs.len() / elem_words,
+        };
         if !c_scalars.is_power_of_two() || c_scalars > n_scalars {
             return Err(shape("coefficient count"));
         }
@@ -580,15 +599,21 @@ impl GpuBaseFold {
         let seed_bytes: Vec<u8> = stream.map(|(st, _, _)| st.seed.iter().flat_map(|w| w.to_le_bytes()).collect()).unwrap_or_default();
         let digest_words = job.digest_bytes / 8;
         let nodes = self.dev.buffer((2 * leaves * digest_words * 8) as u64)?;
-        let coeff_bytes = (job.coeffs.len() * 8) as u64;
+        let coeff_bytes = (c_scalars * elem_words * 8) as u64;
         if job.keep_coeffs && job.slots != 1 {
             return Err(shape("kept coefficients of one slot"));
         }
         let kept = if job.keep_coeffs { Some(self.dev.buffer(coeff_bytes)?) } else { None };
 
         let t = Instant::now();
-        let mut up = vec![Step::Upload(&chunks[0], words_as_bytes(job.coeffs))];
-        up.extend(convert_step(&k, &self.dev, &chunks[0], 0, job.coeffs.len() / limbs, true)?);
+        let mut up = match src {
+            Some((buf, _)) => vec![Step::Copy(buf, 0, &chunks[0], 0, coeff_bytes)],
+            None => {
+                let mut up = vec![Step::Upload(&chunks[0], words_as_bytes(job.coeffs))];
+                up.extend(convert_step(&k, &self.dev, &chunks[0], 0, job.coeffs.len() / limbs, true)?);
+                up
+            }
+        };
         if let Some(kept) = &kept {
             up.push(Step::Copy(&chunks[0], 0, kept, 0, coeff_bytes));
         }
@@ -741,7 +766,7 @@ impl GpuCodeword {
 // ------------------------------------------------------------------------------------------------
 
 /// Workgroups of a round-sum pass (each writes three partial sums).
-const SUM_GROUPS: usize = 256;
+const SUM_GROUPS: usize = 1024;
 
 /// One layer's wiring in VRAM.
 struct GkrLayer {
@@ -751,9 +776,60 @@ struct GkrLayer {
     o2: u32,
     /// Phase 1, phase 2 and forward wiring (`start | groups | terms`) and their terms' offsets.
     wire: [(Buffer, usize); 3],
+    /// Each form's work items ([`work_items`]): the list, its item count and its split keys.
+    items: [(Buffer, usize, usize); 3],
     consts: Buffer,
     z1_off: usize,
     z2_off: usize,
+}
+
+/// Terms a work item of a GKR table kernel takes at most (unless one group has more).
+const ITEM_TERMS: u32 = 16;
+
+/// The work items of one wiring form (`start` over keys, `groups` as `(src, term start, term
+/// count)` triples): every key with groups gets runs of consecutive groups of at most
+/// [`ITEM_TERMS`] terms, so a key with thousands of terms (the constant-one wire) is spread over
+/// as many threads instead of holding one. Layout: item count, slot count, `(key, g0, g1, slot)`
+/// per item (slot `u32::MAX` for a key's only item, which writes the table itself), then
+/// `(key, p0, p1)` per split key, whose items write partial slots `p0 .. p1` that
+/// `sidecar_gkr_combine.comp` adds up. Returns the list, the item count and the split keys.
+fn work_items(start: &[u32], groups: &[u32]) -> Result<(Vec<u32>, usize, usize), Error> {
+    let mut items: Vec<[u32; 4]> = Vec::new();
+    let mut split: Vec<[u32; 3]> = Vec::new();
+    let mut slots = 0u32;
+    for k in 0..start.len() - 1 {
+        let (g0, g1) = (start[k] as usize, start[k + 1] as usize);
+        if g0 == g1 {
+            continue;
+        }
+        let first = items.len();
+        let (mut at, mut terms) = (g0, 0u32);
+        for g in g0..g1 {
+            let tn = *groups.get(3 * g + 2).ok_or_else(|| Error::Shape("GKR wiring groups".into()))?;
+            if terms > 0 && terms + tn > ITEM_TERMS {
+                items.push([k as u32, at as u32, g as u32, 0]);
+                (at, terms) = (g, 0);
+            }
+            terms += tn;
+        }
+        items.push([k as u32, at as u32, g1 as u32, 0]);
+        if items.len() - first == 1 {
+            items[first][3] = u32::MAX;
+        } else {
+            let p0 = slots;
+            for it in &mut items[first..] {
+                it[3] = slots;
+                slots += 1;
+            }
+            split.push([k as u32, p0, slots]);
+        }
+    }
+    let mut out = Vec::with_capacity(2 + 4 * items.len() + 3 * split.len());
+    out.push(to_u32(items.len(), "work items")?);
+    out.push(slots);
+    out.extend(items.iter().flatten());
+    out.extend(split.iter().flatten());
+    Ok((out, items.len(), split.len()))
 }
 
 /// Where the current `v` table lives.
@@ -824,6 +900,10 @@ pub struct GpuGkr {
     len: usize,
     r_buf: Buffer,
     partials: Buffer,
+    /// The partial sums of split keys' work items (`copies` times the most slots of a form).
+    part: Buffer,
+    /// An opening's mask ([`Self::mask_claim`]), device form.
+    mask: Option<Buffer>,
     stats: std::cell::Cell<GkrGpuStats>,
 }
 
@@ -853,11 +933,13 @@ impl GpuGkr {
         bytes += data.len() as u64;
         values.push(input);
         let mut layers = Vec::with_capacity(d);
+        let mut part_slots = 1usize;
         for (j, l) in job.layers.iter().enumerate() {
             if j + 1 < d && job.layers[j + 1].log_out != l.log_in {
                 return Err(Error::Shape(format!("GKR layer {j}: inputs differ from layer {}'s outputs", j + 1)));
             }
             let mut wire = Vec::with_capacity(3);
+            let mut items = Vec::with_capacity(3);
             for (keys, start, groups, terms) in
                 [(l.log_in, l.p1_start, l.p1_groups, l.p1_terms), (l.log_in, l.p2_start, l.p2_groups, l.p2_terms), (l.log_out, l.fw_start, l.fw_groups, l.fw_terms)]
             {
@@ -873,6 +955,12 @@ impl GpuGkr {
                 dev.run_with(&[Step::Upload(&buf, u32s_as_bytes(&all))], |_| ())?;
                 bytes += (all.len() * 4) as u64;
                 wire.push((buf, terms_off));
+                let (list, n_items, n_split) = work_items(start, groups)?;
+                let ibuf = dev.buffer((list.len() * 4).max(16) as u64)?;
+                dev.run_with(&[Step::Upload(&ibuf, u32s_as_bytes(&list))], |_| ())?;
+                bytes += (list.len() * 4) as u64;
+                part_slots = part_slots.max(list[1] as usize);
+                items.push((ibuf, n_items, n_split));
             }
             let mut consts: Vec<u64> = Vec::with_capacity(l.coeffs.len() + l.z1.len() + l.z2.len());
             consts.extend_from_slice(l.coeffs);
@@ -887,10 +975,12 @@ impl GpuGkr {
             }
             bytes += (consts.len() * 8) as u64;
             let wire: [(Buffer, usize); 3] = wire.try_into().map_err(|_| Error::Shape("three wiring forms".into()))?;
-            layers.push(GkrLayer { log_out: l.log_out, log_in: l.log_in, o1: l.o1, o2: l.o2, wire, consts: cbuf, z1_off, z2_off });
+            let items: [(Buffer, usize, usize); 3] = items.try_into().map_err(|_| Error::Shape("three wiring forms".into()))?;
+            layers.push(GkrLayer { log_out: l.log_out, log_in: l.log_in, o1: l.o1, o2: l.o2, wire, items, consts: cbuf, z1_off, z2_off });
         }
+        let part = dev.buffer(eb * (job.copies * part_slots) as u64)?;
         // Every layer's values from the input, top layer last.
-        let mut steps = Vec::with_capacity(2 * d + 2);
+        let mut steps = Vec::with_capacity(3 * d + 2);
         steps.push(Step::TimerStart);
         for j in (0..d).rev() {
             let l = &layers[j];
@@ -905,7 +995,12 @@ impl GpuGkr {
                 to_u32(l.z1_off, "z1")?,
                 to_u32(l.z2_off, "z2")?,
             ];
-            steps.push(Step::Dispatch8(k.gkr_eval, vec![&values[j], &values[j + 1], &l.wire[2].0, &l.consts], push, groups(&dev, job.copies << l.log_out)?));
+            let (items, n_items, n_split) = &l.items[2];
+            steps.push(Step::Dispatch8(k.gkr_eval, vec![&values[j], &values[j + 1], &l.wire[2].0, &l.consts, items, &part], push, groups(&dev, job.copies * n_items)?));
+            if *n_split > 0 {
+                let push = [to_u32(job.copies, "copies")?, l.log_out as u32, to_u32(*n_split, "split keys")?, 0];
+                steps.push(Step::Dispatch(k.gkr_combine, vec![&values[j], items, &part], push, groups(&dev, job.copies * n_split)?));
+            }
         }
         steps.push(Step::TimerStop);
         dev.run_with(&steps, |_| ())?;
@@ -931,6 +1026,8 @@ impl GpuGkr {
             len: 0,
             r_buf: dev.buffer(eb)?,
             partials: dev.buffer(eb * 3 * SUM_GROUPS as u64)?,
+            part,
+            mask: None,
             stats: std::cell::Cell::new(stats),
             dev,
         })
@@ -1013,8 +1110,12 @@ impl GpuGkr {
             to_u32(l.z1_off, "z1")?,
             to_u32(l.z2_off, "z2")?,
         ];
-        let threads = self.copies << l.log_in;
-        steps.push(Step::Dispatch8(self.k.gkr_phase, vec![&self.f[0], &self.w, x, wire, &l.consts], push, groups(&self.dev, threads)?));
+        let (items, n_items, n_split) = &l.items[phase];
+        steps.push(Step::Dispatch8(self.k.gkr_phase, vec![&self.f[0], &self.w, x, wire, &l.consts, items, &self.part], push, groups(&self.dev, self.copies * n_items)?));
+        if *n_split > 0 {
+            let push = [to_u32(self.copies, "copies")?, l.log_in as u32, to_u32(*n_split, "split keys")?, 0];
+            steps.push(Step::Dispatch(self.k.gkr_combine, vec![&self.f[0], items, &self.part], push, groups(&self.dev, self.copies * n_split)?));
+        }
         Ok(())
     }
 
@@ -1091,6 +1192,8 @@ impl GpuGkr {
             len: n,
             r_buf: dev.buffer(eb)?,
             partials: dev.buffer(eb * 3 * SUM_GROUPS as u64)?,
+            part: dev.buffer(eb)?,
+            mask: None,
             stats: std::cell::Cell::new(stats),
             dev,
         };
@@ -1154,6 +1257,47 @@ impl GpuGkr {
         self.run(JOB_DOWNLOAD, steps, read)
     }
 
+    /// The current `f` table and its length.
+    pub fn f_table(&self) -> (&Buffer, usize) {
+        (&self.f[self.cur], self.len)
+    }
+
+    /// `Σ mask[i] v[i]` over the current tables (`mask` MontFp's words, as long as they are),
+    /// the mask kept for [`Self::add_mask`]; MontFp's words of the sum.
+    pub fn mask_claim(&mut self, mask: &[u64]) -> Result<Vec<u64>, Error> {
+        let limbs = self.k.limbs32 / 2;
+        if self.len < 2 || mask.len() != self.len * limbs {
+            return Err(Error::Shape("a mask as long as the tables".into()));
+        }
+        let eb = self.eb() as u64;
+        let m = self.dev.buffer(eb * self.len as u64)?;
+        let g = self.sum_groups(self.len / 2);
+        let mut steps = vec![Step::Upload(&m, words_as_bytes(mask))];
+        steps.extend(convert_step(&self.k, &self.dev, &m, 0, self.len, true)?);
+        steps.push(Step::Dispatch(
+            self.k.gkr_fold,
+            vec![&m, self.v_buf(), &self.f[1 - self.cur], &self.v[0], &self.r_buf, &self.partials],
+            [0, to_u32(self.len, "len")?, 0, 0],
+            g as u32,
+        ));
+        steps.push(Step::Download(&self.partials, 0, 3 * eb * g as u64));
+        let bytes = self.run(JOB_ROUND, steps, |s| s[0].to_vec())?;
+        let sums = self.reduce(&bytes, g)?;
+        self.mask = Some(m);
+        (self.k.add_rows)(&sums[..2 * limbs], 2)
+    }
+
+    /// `f += beta mask` (`beta` MontFp's words).
+    pub fn add_mask(&mut self, beta: &[u64]) -> Result<(), Error> {
+        let m = self.mask.as_ref().ok_or_else(|| Error::Shape("a mask before adding it".into()))?;
+        let c = (self.k.to_device)(beta)?;
+        let steps = vec![
+            Step::Upload(&self.r_buf, words_as_bytes(&c)),
+            Step::Dispatch(self.k.axpy, vec![&self.f[self.cur], m, &self.r_buf], [to_u32(self.len, "len")?, 0, 0, 0], groups(&self.dev, self.len)?),
+        ];
+        self.run(JOB_ROUND, steps, |_| ())
+    }
+
     fn v_buf(&self) -> &Buffer {
         match self.vt {
             VTable::Values(j) => &self.values[j],
@@ -1165,10 +1309,7 @@ impl GpuGkr {
     fn reduce(&self, bytes: &[u8], groups: usize) -> Result<Vec<u64>, Error> {
         let words = crate::copy_bytes_to_words(bytes);
         let w3 = 3 * self.k.limbs32 / 2;
-        let mut acc = words[..w3].to_vec();
-        for g in 1..groups {
-            acc = (self.k.add)(&acc, &words[g * w3..(g + 1) * w3])?;
-        }
+        let acc = (self.k.add_rows)(&words[..groups * w3], groups)?;
         (self.k.from_device)(&acc)
     }
 

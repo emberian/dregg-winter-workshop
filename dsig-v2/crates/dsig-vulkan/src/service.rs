@@ -1220,52 +1220,95 @@ impl ServiceBaseFold {
     }
 }
 
-impl SidecarAccelerator for ServiceBaseFold {
-    fn commit(&self, job: &CommitJob<'_>) -> Result<(Vec<u8>, Box<dyn DeviceCodeword>), String> {
-        let field = job.field;
-        let (key, log_size) = (job.domain.key, job.domain.log_size);
-        enum Source {
-            Twiddles(Vec<Lent<u64>>, Option<Vec<Lent<u64>>>),
-            Ecfft(EcfftWords),
-        }
+/// A [`CommitJob`] lent to the service thread: its slices by pointer, its domain's plan cloned.
+struct LentCommit {
+    field: dsig_sidecar::accel::DeviceField,
+    key: (&'static str, usize),
+    log_size: usize,
+    source: LentSource,
+    coeffs: Lent<u64>,
+    mask: Lent<u64>,
+    salts: Option<dsig_sidecar::accel::SaltStream>,
+    layer: usize,
+    slots: usize,
+    fiber_log: usize,
+    mask_slots: usize,
+    salt_bytes: usize,
+    prefix: u8,
+    digest_bytes: usize,
+    keep_coeffs: bool,
+}
+
+enum LentSource {
+    Twiddles(Vec<Lent<u64>>, Option<Vec<Lent<u64>>>),
+    Ecfft(EcfftWords),
+}
+
+impl LentCommit {
+    fn new(job: &CommitJob<'_>) -> Self {
         let source = match &job.domain.source {
             DomainSource::Twiddles { tw0, tw1 } => {
-                Source::Twiddles(tw0.iter().map(|t| Lent::new(t)).collect(), tw1.as_ref().map(|t| t.iter().map(|x| Lent::new(x)).collect()))
+                LentSource::Twiddles(tw0.iter().map(|t| Lent::new(t)).collect(), tw1.as_ref().map(|t| t.iter().map(|x| Lent::new(x)).collect()))
             }
-            DomainSource::Ecfft(plan) => Source::Ecfft((*plan).clone()),
+            DomainSource::Ecfft(plan) => LentSource::Ecfft((*plan).clone()),
         };
-        let (coeffs, mask, salts) = (Lent::new(job.coeffs), Lent::new(job.mask), job.salts);
-        let (layer, slots, fiber_log, mask_slots, salt_bytes, prefix, digest_bytes, keep_coeffs) =
-            (job.layer, job.slots, job.fiber_log, job.mask_slots, job.salt_bytes, job.prefix, job.digest_bytes, job.keep_coeffs);
+        Self {
+            field: job.field,
+            key: job.domain.key,
+            log_size: job.domain.log_size,
+            source,
+            coeffs: Lent::new(job.coeffs),
+            mask: Lent::new(job.mask),
+            salts: job.salts,
+            layer: job.layer,
+            slots: job.slots,
+            fiber_log: job.fiber_log,
+            mask_slots: job.mask_slots,
+            salt_bytes: job.salt_bytes,
+            prefix: job.prefix,
+            digest_bytes: job.digest_bytes,
+            keep_coeffs: job.keep_coeffs,
+        }
+    }
+
+    /// SAFETY: call only inside the job the lender is blocked on.
+    unsafe fn get(&self) -> CommitJob<'_> {
+        unsafe {
+            CommitJob {
+                field: self.field,
+                domain: DomainWords {
+                    key: self.key,
+                    log_size: self.log_size,
+                    source: match &self.source {
+                        LentSource::Twiddles(tw0, tw1) => DomainSource::Twiddles {
+                            tw0: tw0.iter().map(|t| t.get()).collect(),
+                            tw1: tw1.as_ref().map(|t| t.iter().map(|x| x.get()).collect()),
+                        },
+                        LentSource::Ecfft(plan) => DomainSource::Ecfft(plan),
+                    },
+                },
+                layer: self.layer,
+                coeffs: self.coeffs.get(),
+                slots: self.slots,
+                fiber_log: self.fiber_log,
+                mask: self.mask.get(),
+                mask_slots: self.mask_slots,
+                salts: self.salts,
+                salt_bytes: self.salt_bytes,
+                prefix: self.prefix,
+                digest_bytes: self.digest_bytes,
+                keep_coeffs: self.keep_coeffs,
+            }
+        }
+    }
+}
+
+impl SidecarAccelerator for ServiceBaseFold {
+    fn commit(&self, job: &CommitJob<'_>) -> Result<(Vec<u8>, Box<dyn DeviceCodeword>), String> {
+        let lent = LentCommit::new(job);
         let (root, id) = self.client.call(false, move |s| -> Result<(Vec<u8>, u64), String> {
             // SAFETY: the lender blocks in `call` until this job has finished.
-            let job = unsafe {
-                CommitJob {
-                    field,
-                    domain: DomainWords {
-                        key,
-                        log_size,
-                        source: match &source {
-                            Source::Twiddles(tw0, tw1) => DomainSource::Twiddles {
-                                tw0: tw0.iter().map(|t| t.get()).collect(),
-                                tw1: tw1.as_ref().map(|t| t.iter().map(|x| x.get()).collect()),
-                            },
-                            Source::Ecfft(plan) => DomainSource::Ecfft(plan),
-                        },
-                    },
-                    layer,
-                    coeffs: coeffs.get(),
-                    slots,
-                    fiber_log,
-                    mask: mask.get(),
-                    mask_slots,
-                    salts,
-                    salt_bytes,
-                    prefix,
-                    digest_bytes,
-                    keep_coeffs,
-                }
-            };
+            let job = unsafe { lent.get() };
             let cw = s.sidecar().commit(&job).map_err(|e| format!("GPU BaseFold commitment: {e}"))?;
             let id = s.id();
             let root = cw.root().to_vec();
@@ -1379,6 +1422,33 @@ impl DevicePair for ServiceGkr {
 
     fn tables(&mut self) -> Result<(Vec<u64>, Vec<u64>), String> {
         self.with(|g| g.tables())
+    }
+
+    fn mask_claim(&mut self, mask: &[u64]) -> Result<Vec<u64>, String> {
+        let mask = Lent::new(mask);
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        self.with(move |g| g.mask_claim(unsafe { mask.get() }))
+    }
+
+    fn add_mask(&mut self, beta: &[u64]) -> Result<(), String> {
+        let beta = beta.to_vec();
+        self.with(move |g| g.add_mask(&beta))
+    }
+
+    fn commit_f(&mut self, job: &CommitJob<'_>) -> Result<(Vec<u8>, Box<dyn DeviceCodeword>), String> {
+        let (lent, id) = (LentCommit::new(job), self.id);
+        let (root, cid) = self.client.call(false, move |s| -> Result<(Vec<u8>, u64), String> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let job = unsafe { lent.get() };
+            let bf = s.sidecar();
+            let g = s.sidecar_gkrs.get(&id).expect("GKR session live on the GPU service");
+            let cw = bf.commit_from(&job, Some(g.f_table())).map_err(|e| format!("GPU BaseFold commitment: {e}"))?;
+            let cid = s.id();
+            let root = cw.root().to_vec();
+            s.sidecar_codewords.insert(cid, cw);
+            Ok((root, cid))
+        })?;
+        Ok((root, Box::new(ServiceCodeword { client: self.client.clone(), id: cid })))
     }
 }
 
