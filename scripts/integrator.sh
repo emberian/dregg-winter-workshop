@@ -517,31 +517,55 @@ gate_cmd() { # gid -> the bash snippet that runs its executables on the box that
 # One-off requests (`test <crate> ...` sent to integrator on the bus) are gates for one run: the
 # requester hears the result line and log path once, and the line leaves oneoff.tsv.
 oneoff_lines() { cat "$ST/oneoff.tsv" 2>/dev/null; }
-# Which tree a one-off ran on, with the batch's substitutions that touched its crate.
-oneoff_base() { # line
-  local env crate sub; env=$(cut -f7 <<< "$1"); crate=$(cut -f2 <<< "$1")
-  case "$env" in
-    *INTEG_BASE=head*) echo "HEAD$(grep -oE 'INTEG_WITH=[^ ]+' <<< "$env" | sed 's/INTEG_WITH=/ with /; s/,/ /g')" ;;
-    *INTEG_BASE=heal*) echo "the batch's tree with$(grep -oE 'INTEG_WITH=[^ ]+' <<< "$env" | sed 's/INTEG_WITH=/ /; s/,/ /g') from your working tree" ;;
-    *) sub=$(awk -F'\t' '{printf "%s%s: %s from %s", (NR > 1 ? "; " : ""), $1, $2, $3}' "$ST/healed.txt" 2>/dev/null | cut -c1-300)
-       echo "the working tree of $(s=$(cat "$ST/slow-snap" 2>/dev/null); echo "${s:9:2}:${s:11:2}")${sub:+ (substituted because they did not compile: $sub)}" ;;
-  esac
-}
 
+# An answer never predates its question. Every run's tree is recorded as $ST/tree.<cycle>:
+# "<epoch the tree was taken>\t<what it was>" (a batch: its working-tree snapshot; a request: the
+# tree req_tree made for it). A result answers a request only when that tree was taken at or after
+# the request arrived (the mtime of oneoff-time/<gid>, touched when take_requests queued it);
+# otherwise oneoff_done holds it (returns 1) and the request lane runs it again on a fresh tree.
 oneoff_done() { # gid
-  local gid=$1 line lane sub
-  # lanes whose request was the same as this registered gate hear this batch's result
-  if [ -s "$GS/$gid/subscribers" ]; then
-    for sub in $(sort -u "$GS/$gid/subscribers"); do
-      "${XBUS[@]}" send "$ME" "$sub" "integrator: your test $(cut -f2-5 < "$GS/$gid/line" | tr '\t' ' ' | sed 's/ - / /g') (a registered gate) -> $(gget "$gid" status) at $(gget "$gid" cycle), on $(oneoff_base "$(gget "$gid" line)"). $(gget "$gid" note | cut -c1-400) log: $(gget "$gid" log)" > /dev/null
-    done
-    rm -f "$GS/$gid/subscribers"
-  fi
+  local gid=$1 line lane rt tt tdesc
   [ -n "$(gget "$gid" oneoff)" ] || return 0
   line=$(gget "$gid" line); lane=${line%%	*}
-  "${XBUS[@]}" send "$ME" "$lane" "integrator: your test $(cut -f2-5 <<< "$line" | tr '\t' ' ' | sed 's/ - / /g') -> $(gget "$gid" status) at $(gget "$gid" cycle), on $(oneoff_base "$line"). $(gget "$gid" note | cut -c1-500) log: $(gget "$gid" log)" > /dev/null
+  rt=$(stat -f %m "$ST/oneoff-time/$gid" 2>/dev/null || echo 0)
+  IFS=$'\t' read -r tt tdesc < "$ST/tree.$(gget "$gid" cycle)" 2>/dev/null || tt=0
+  if [ "${tt:-0}" -lt "$rt" ]; then
+    log "held the result of $gid for $lane: its tree ($(date -r "${tt:-0}" '+%H:%M:%S')) predates the request ($(date -r "$rt" '+%H:%M:%S'))"
+    return 1
+  fi
+  "${XBUS[@]}" send "$ME" "$lane" "integrator: your test $(cut -f2-5 <<< "$line" | tr '\t' ' ' | sed 's/ - / /g') -> $(gget "$gid" status) at $(gget "$gid" cycle), on $tdesc (you asked at $(date -r "$rt" '+%H:%M:%S')). $(gget "$gid" note | cut -c1-500) log: $(gget "$gid" log)" > /dev/null
   grep -vxF "$line" "$ST/oneoff.tsv" > "$ST/oneoff.tsv.new"; mv "$ST/oneoff.tsv.new" "$ST/oneoff.tsv"
-  rm -f "$GS/$gid/oneoff"
+  rm -f "$GS/$gid/oneoff" "$ST/oneoff-time/$gid"
+}
+
+# The tree a test, bin or check request runs on, made when the request starts, so it is never
+# older than the request: the Mac working tree as it is now, or with --head the HEAD of now (its
+# emitted artifacts staged). With --with over the working tree, the last batch's substitutions for
+# crates that did not compile (healed.txt) are laid over it first, so another lane's broken file
+# does not stop the requester; the named files go on top in every case. Sets REQ_T (epoch, read
+# before anything is copied) and REQ_DESC ("... tree of HH:MM:SS ...", quoted in the reply).
+req_tree() { # dir head(0|1) "withs"
+  local d=$1 head=$2 withs=$3 sha p c f src subs=""
+  REQ_T=$(date +%s)
+  if [ "$head" = 1 ]; then
+    sha=$(cd "$REPO" && git rev-parse HEAD)
+    head_export "$d" "$sha" || return 1
+    REQ_DESC="HEAD ${sha:0:9}, the tree of $(date -r "$REQ_T" '+%H:%M:%S')"
+  else
+    mkdir -p "$d" && rsync -a --delete "${EXCLUDES[@]}" "$REPO/" "$d/" 2>> "$ST/serve.log" || return 1
+    REQ_DESC="the working tree of $(date -r "$REQ_T" '+%H:%M:%S')"
+    if [ -n "$withs" ] && [ -s "$ST/healed.txt" ] && [ -d "$ST/healed" ]; then
+      while IFS=$'\t' read -r c f src _; do
+        f=${f%% *}; [ -e "$ST/healed/$f" ] || continue
+        if [[ "$f" == */ ]]; then rsync -a --delete "$ST/healed/$f" "$d/$f"; else mkdir -p "$d/$(dirname "$f")" && cp -p "$ST/healed/$f" "$d/$f"; fi
+        subs="$subs; $f from $src"
+      done < "$ST/healed.txt"
+      [ -n "$subs" ] && REQ_DESC="$REQ_DESC with the last batch's substitutions for crates that did not compile (${subs#; })"
+    fi
+  fi
+  for p in $withs; do if [ -e "$REPO/$p" ]; then mkdir -p "$d/$(dirname "$p")" && cp -p "$REPO/$p" "$d/$p"; else rm -f "$d/$p"; fi; done
+  [ -z "$withs" ] || REQ_DESC="$REQ_DESC, and $withs from your working tree"
+  return 0
 }
 
 gate_result() { # gid cycle logid rc peak
@@ -828,8 +852,8 @@ stall_watch() { # the fast loop silent 15 min, or the slow loop 90 min: the root
 # source, the error that caused it); the lane whose file was replaced hears once.
 
 # HEAD exported (git archive) with the emitted artifacts staged from the Mac checkout, into <dir>.
-head_export() { # dir
-  local d=$1 sha; sha=$(cd "$REPO" && git rev-parse HEAD)
+head_export() { # dir [sha]
+  local d=$1 sha=${2:-}; [ -n "$sha" ] || sha=$(cd "$REPO" && git rev-parse HEAD)
   rm -rf "$d.new" && mkdir -p "$d.new" \
     && (cd "$REPO" && git archive "$sha" | tar -x -C "$d.new") \
     && (cd "$REPO" && bash scripts/emit-all --stage "$d.new") > "$ST/stage.log" 2>&1 \
@@ -932,6 +956,8 @@ converge() { # the test loop, on hbox, over the working tree healed by heal_snap
     log "batch $cyc on the working tree of $sid"
     "${XBUS[@]}" send "$ME" all "integrator: test batch $cyc tests the working tree as of ${sid:9:2}:${sid:11:2}:${sid:13:2} (uncommitted edits included); a crate that does not compile is healed from HEAD or its last good tree, named in verdict.txt. Queued requests: $(grep -c . "$ST/oneoff.tsv" 2>/dev/null || echo 0)." > /dev/null
     heal_snapshot "$cyc"; lid=$(cat "$ST/head-check-id")
+    printf '%s\tthe working tree of %s%s\n' "$(date -j -f %Y%m%d-%H%M%S "$sid" +%s)" "${sid:9:2}:${sid:11:2}:${sid:13:2}" \
+      "$(awk -F'\t' '{printf "%s%s: %s from %s", (NR > 1 ? "; " : " (substituted because they did not compile: "), $1, $2, $3} END {if (NR) printf ")"}' "$ST/healed.txt" 2>/dev/null | cut -c1-300)" > "$ST/tree.$cyc"
     progress "$cyc" "selecting gates"
     cp "$ST/changed.pending" "$ST/changed.used.$cyc"
     affected_crates "$ST/changed.used.$cyc" | sort -u > "$ST/affected.$cyc"
@@ -956,6 +982,7 @@ converge() { # the test loop, on hbox, over the working tree healed by heal_snap
     progress "$cyc" "measuring my hbox tree"; tree_trim hbox
     progress "$cyc" "done in $(( $(date +%s) - t0 )) s"
     rm -f "$ST"/changed.used.20* "$ST"/affected.20* 2>/dev/null
+    find "$ST" -maxdepth 1 -name 'tree.20*' -mtime +2 -delete   # heavy runs answer from their batch's record for a while
   done
 }
 
@@ -1160,24 +1187,20 @@ parse_request() { # verb text
 # Words of a space-separated column, each quoted for the one shell that runs a gate's command.
 qwords() { local w out=""; for w in $1; do printf -v w '%q' "$w"; out="$out $w"; done; printf '%s' "${out# }"; }
 
-# `check <crate> [lib|tests|all] --with <path>...`: the named files from the Mac working tree laid
-# over HEAD (with the emitted artifacts staged), then `cargo check` of the crate (lib by default,
-# tests, or all targets) and of every workspace crate depending on it (their libs), on hbox in its
-# own tree (wt-check) and target (target-check), one at a time. A lane checks its own edit against a
-# tree no other lane's uncommitted file can break; the reply comes within a few minutes.
+# `check <crate> [lib|tests|all] [--head] [--with <path>...]`: on the tree req_tree makes when the
+# check starts (the working tree of then, or HEAD with the named files over it), `cargo check` of
+# the crate (lib by default, tests, or all targets) and of every workspace crate depending on it
+# (their libs), on hbox in its own tree (wt-check) and target (target-check), one at a time; the
+# reply, within a few minutes, names the tree's time.
 check_request() { # from crate target withs head(0|1)
-  local from=$1 crate=$2 sel withs sha id tdir deps p out errs n c base
+  local from=$1 crate=$2 sel withs id tdir deps out errs n c base
   case "$3" in tests) sel=--tests ;; all) sel=--all-targets ;; *) sel=--lib ;; esac
   read -ra withs <<< "$4"
-  id=ck-$(date +%Y%m%d-%H%M%S); sha=$(cd "$REPO" && git rev-parse --short=12 HEAD); tdir=$ST/check-tree
-  # the base: the last healed snapshot of the working tree (HEAD with --head, or before the first batch)
-  if [ "${5:-0}" = 1 ] || [ ! -d "$ST/healed" ]; then base="HEAD ${sha:0:9}"; else base="the healed snapshot of $(s=$(cat "$ST/slow-snap"); echo "${s:9:2}:${s:11:2}")"; fi
+  id=ck-$(date +%Y%m%d-%H%M%S); tdir=$ST/check-tree
   {
-    if [[ "$base" == HEAD* ]]; then head_export "$tdir"; else rsync -a --delete "$ST/healed/" "$tdir/"; fi \
+    req_tree "$tdir" "${5:-0}" "$4" \
       || { "${XBUS[@]}" send "$ME" "$from" "integrator: check $crate: preparing its tree failed on the Mac; tell the root." > /dev/null; return; }
-    for p in ${withs[@]+"${withs[@]}"}; do
-      if [ -e "$REPO/$p" ]; then mkdir -p "$tdir/$(dirname "$p")" && cp -p "$REPO/$p" "$tdir/$p"; else rm -f "$tdir/$p"; fi
-    done
+    base=$REQ_DESC
     deps=$(node -e '
       const fs = require("fs"); const [mf, root] = process.argv.slice(1); const m = JSON.parse(fs.readFileSync(mf, "utf8"));
       const ws = new Set(m.workspace_members); const name = new Map(m.packages.map(p => [p.id, p.name]));
@@ -1193,34 +1216,38 @@ check_request() { # from crate target withs head(0|1)
   errs=$(errors_of "$ST/logs/$id.log"); n=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: error' <<< "$errs")
   if [ "$RC" = 0 ]; then out="clean"; else out="RED, $n error(s) at file positions; first: $(grep -E '^[^ ]+:[0-9]+:[0-9]+: error' <<< "$errs" | head -3 | tr '\n' ' ' | cut -c1-600)$( [ "$n" = 0 ] && grep -m1 -E '^error' "$ST/logs/$id.log" | cut -c1-300)"; fi
   log "check from $from: $crate $sel with ${withs[*]-nothing} on $base: rc $RC"
-  "${XBUS[@]}" send "$ME" "$from" "integrator: check $crate $sel (and $(wc -w <<< "$deps" | awk '{print $1/2}') dependent crates' libs) on $base with ${withs[*]-no files} of yours: $out. log: $ST/logs/$id.log" > /dev/null
+  "${XBUS[@]}" send "$ME" "$from" "integrator: check $crate $sel (and $(wc -w <<< "$deps" | awk '{print $1/2}') dependent crates' libs) on $base: $out. log: $ST/logs/$id.log" > /dev/null
 }
 
 # One-off `test` and `bin` requests run in their own lane beside the test batch, oldest first, so
-# none waits behind a batch: the base (the latest healed tree, or HEAD with --head) plus any --with
-# files, in hbox:wt-req with its own warm target (target-req), built and run (a heavy one at 32 GB,
-# inline) and answered before the next. A request queued before the previous batch started is
-# dropped with a note instead (drop_stale_requests): the tree it asked about is gone.
+# none waits behind a batch: on the tree req_tree makes when the request starts (never older than
+# the request), in hbox:wt-req with its own warm target (target-req), built and run (a heavy one at
+# 32 GB, inline) and answered before the next. A result oneoff_done holds (a newer identical request
+# came in while it ran) stays queued and runs again on a newer tree. A request queued before the
+# previous batch started is dropped with a note instead (drop_stale_requests).
 request_loop() {
-  local line gid env base with p rc
+  local line gid env head with rc
   while :; do
     line=$(head -1 "$ST/oneoff.tsv" 2>/dev/null)
     [ -n "$line" ] || { echo "request lane: idle since $(date '+%H:%M:%S')" > "$ST/request-progress.txt"; sleep 10; continue; }
     gid=$(gate_id "$line"); rc=rq-$(date +%Y%m%d-%H%M%S); env=$(cut -f7 <<< "$line")
-    base=heal; [[ "$env" == *INTEG_BASE=head* ]] && base=head
+    head=0; [[ "$env" == *INTEG_BASE=head* ]] && head=1
     with=$(grep -oE 'INTEG_WITH=[^ ]+' <<< "$env" | cut -d= -f2 | tr ',' ' ')
     gset "$gid" line "$line"; gset "$gid" oneoff 1; echo "$gid" > "$ST/run.$rc"
     progress "$rc" "preparing $(cut -f1-3 <<< "$line" | tr '\t' ' ')"
-    if [ "$base" = head ] || [ ! -d "$ST/healed" ]; then head_export "$ST/req"; else rsync -a --delete "$ST/healed/" "$ST/req/"; fi
-    for p in $with; do if [ -e "$REPO/$p" ]; then mkdir -p "$ST/req/$(dirname "$p")" && cp -p "$REPO/$p" "$ST/req/$p"; else rm -f "$ST/req/$p"; fi; done
+    if ! req_tree "$ST/req" "$head" "$with"; then log "request lane: preparing the tree of $gid failed; retrying in a minute"; sleep 60; continue; fi
+    printf '%s\t%s\n' "$REQ_T" "$REQ_DESC" > "$ST/tree.$rc"
     sync_to hbox "$(hroot hbox)/wt-req" "$ST/req" > /dev/null
     progress "$rc" "build"
     KNS=req TDIR=$(hroot hbox)/target-req BSLOT=integ-req BJOBS=8 WT=wt-req gate_builds "$rc"
     progress "$rc" "run"
     KNS=req REQ_INLINE=1 WT=wt-req gate_runs "$rc"
-    grep -qxF "$line" "$ST/oneoff.tsv" && oneoff_done "$gid"    # every request gets its one reply
-    grep -vxF "$line" "$ST/oneoff.tsv" > "$ST/oneoff.tsv.new"; mv "$ST/oneoff.tsv.new" "$ST/oneoff.tsv"
-    rm -f "$ST/run.$rc" "$ST/pb.$rc" "$ST/pr.$rc" "$ST/keys.$rc" "$ST/groups.$rc" "$ST/oneoff-time/$gid"
+    # every request gets its one reply (a run that set no result says so); a held one runs again
+    if grep -qxF "$line" "$ST/oneoff.tsv" && [ "$(gget "$gid" cycle)" != "$rc" ]; then
+      gset "$gid" status "no result"; gset "$gid" cycle "$rc"; gset "$gid" log "$ST/serve.log"
+    fi
+    grep -qxF "$line" "$ST/oneoff.tsv" && oneoff_done "$gid"
+    rm -f "$ST/run.$rc" "$ST/pb.$rc" "$ST/pr.$rc" "$ST/keys.$rc" "$ST/groups.$rc" "$ST/tree.$rc"
   done
 }
 
@@ -1252,6 +1279,12 @@ check_loop() {
   done
 }
 
+# The request's time is recorded before its line is queued, so no run can start before it.
+queue_request() { # line
+  mkdir -p "$ST/oneoff-time"; touch "$ST/oneoff-time/$(gate_id "$1")"
+  printf '%s\n' "$1" >> "$ST/oneoff.tsv"
+}
+
 take_requests() {
   local from text verb why where target ign
   while IFS=$'\t' read -r from text; do
@@ -1265,40 +1298,26 @@ take_requests() {
     fi
     parse_request "$verb" "${text#* }" > /dev/null   # in this shell, for the R_ values
     ign=${R_IGNORED:+ (ignored from '${R_IGNORED%% *}' on)}
-    where=$( [ "$R_HEAD" = 1 ] && echo "HEAD" || echo "the latest healed snapshot of the working tree")${R_WITH:+ with $R_WITH from your working tree}
+    where=$( [ "$R_HEAD" = 1 ] && echo "HEAD as it is when it starts" || echo "the working tree as it is when it starts")${R_WITH:+ with $R_WITH from your working tree}
     if [ "$verb" = check ]; then
       printf '%s\t%s\t%s\t%s\t%s\n' "$from" "$R_CRATE" "${R_TARGET:-lib}" "$R_WITH" "$R_HEAD" >> "$ST/checks.tsv"
       "${XBUS[@]}" send "$ME" "$from" "integrator: checking $R_CRATE ${R_TARGET:-lib} on $where$ign ($(grep -c . "$ST/checks.tsv") in the check queue). Reply in a few minutes each." > /dev/null
       continue
     fi
-    # another base than the latest healed tree: the request lane builds it (INTEG_BASE, INTEG_WITH)
+    # --head or --with: req_tree in the request lane reads them (INTEG_BASE, INTEG_WITH)
     if [ "$R_HEAD" = 1 ] || [ -n "$R_WITH" ]; then
       R_ENV="$R_ENV INTEG_BASE=$( [ "$R_HEAD" = 1 ] && echo head || echo heal )${R_WITH:+ INTEG_WITH=$(tr ' ' ',' <<< "$R_WITH")}"
     fi
     R_ENV=${R_ENV# }
     target=${R_TARGET:-all}
     if [ "$verb" = bin ]; then
-      printf '%s\t%s\t%s\t-\t-\tbin\t%s\t-\n' "$from" "$R_CRATE" "$target" "${R_ENV:--}" >> "$ST/oneoff.tsv"
-      mkdir -p "$ST/oneoff-time"; touch "$ST/oneoff-time/$(gate_id "$(tail -1 "$ST/oneoff.tsv")")"
+      queue_request "$(printf '%s\t%s\t%s\t-\t-\tbin\t%s\t-' "$from" "$R_CRATE" "$target" "${R_ENV:--}")"
       "${XBUS[@]}" send "$ME" "$from" "integrator: queued in the request lane (built, not run; $(grep -c . "$ST/oneoff.tsv") queued), from $where: $R_CRATE $target$ign. One reply with the binary's path on hbox and on persvati. Progress: $ST/progress.txt" > /dev/null
       log "bin request from $from: $R_CRATE $target"; continue
     fi
-    # the same test as a registered gate: answered from the batch that runs that gate
-    local reg rgid
-    reg=$(awk -F'\t' -v c="$R_CRATE" -v t="$target" -v f="${R_FILTERS:--}" -v e="${R_ENV:--}" -v a="${R_ARGS:--}" '$2==c && $3==t && $5==f && $7==e && $8==a {print; exit}' <(gate_lines))
-    if [ -n "$reg" ]; then
-      rgid=$(gate_id "$reg"); mkdir -p "$GS/$rgid"
-      if [ "$(gget "$rgid" stale)" = 1 ] || [ -z "$(gget "$rgid" status)" ]; then
-        echo "$from" >> "$GS/$rgid/subscribers"
-        "${XBUS[@]}" send "$ME" "$from" "integrator: that is the registered gate of lane ${reg%%	*}; you get its result from the batch that runs it next.$ign" > /dev/null
-      else
-        "${XBUS[@]}" send "$ME" "$from" "integrator: that is the registered gate of lane ${reg%%	*}, current for the tree tested last: $(gget "$rgid" status) at $(gget "$rgid" cycle). $(gget "$rgid" note | cut -c1-300) log: $(gget "$rgid" log)$ign" > /dev/null
-      fi
-      log "request from $from answered by registered gate $rgid"; continue
-    fi
-    printf '%s\t%s\t%s\t-\t%s\t%s\t%s\t%s\n' "$from" "$R_CRATE" "$target" "${R_FILTERS:--}" "$( [[ "$R_ARGS" == *ignored* ]] && echo heavy || echo light )" "${R_ENV:--}" "${R_ARGS:--}" >> "$ST/oneoff.tsv"
+    # a request identical to a registered gate runs here too: the gate's last result is older than the question
+    queue_request "$(printf '%s\t%s\t%s\t-\t%s\t%s\t%s\t%s' "$from" "$R_CRATE" "$target" "${R_FILTERS:--}" "$( [[ "$R_ARGS" == *ignored* ]] && echo heavy || echo light )" "${R_ENV:--}" "${R_ARGS:--}")"
     "${XBUS[@]}" send "$ME" "$from" "integrator: queued in the request lane ($(grep -c . "$ST/oneoff.tsv") queued, beside the test batch), on $where: $R_CRATE $target $R_FILTERS${R_ENV:+ $R_ENV}${R_ARGS:+ -- $R_ARGS}$ign. One reply with the result and log path. Progress: $ST/progress.txt" > /dev/null
-    mkdir -p "$ST/oneoff-time"; touch "$ST/oneoff-time/$(gate_id "$(tail -1 "$ST/oneoff.tsv")")"
     log "one-off from $from: $R_CRATE $target $R_FILTERS"
   done < <(next_requests)
 }
@@ -1324,7 +1343,8 @@ serve() {
   done
 }
 
-# The request grammar and the quoting boundaries, on hostile text; run before every restart.
+# The request grammar, the quoting boundaries on hostile text, and the rule that an answer never
+# predates its question; run before every restart.
 selftest() ( # a subshell: it points ST at a scratch directory
   fails=0
   ST=$(mktemp -d); cp "$HOME/.dww-xbus/integrator/crates.tsv" "$ST/"
@@ -1364,6 +1384,38 @@ selftest() ( # a subshell: it points ST at a scratch directory
     out=$("$B" "$ST/st-1.run" 2>&1)
     [ "$out" = "[it's][(x);\`y\`\$(z)]" ] || { echo "selftest FAIL: job body ran '$out'"; fails=$((fails + 1)); }
   fi
+  # An answer never predates its question. A request identical to a registered gate with a result is
+  # queued, not answered from that result; a result whose tree predates the request is held; one
+  # whose tree was taken after it is sent and names that tree's time; req_tree takes the tree now.
+  GS=$ST/gates; GATES=$ST/gates.tsv; mkdir -p "$GS"; : > "$ST/sent"
+  st_send() { printf '%s\t%s\n' "$3" "$4" >> "$ST/sent"; }; XBUS=(st_send)
+  next_requests() { printf 'asker\ttest dsig-slab lib mem_table::tests::\n'; }
+  local reg rq rgid qgid rt
+  reg=$(printf 'owner\tdsig-slab\tlib\t-\tmem_table::tests::\tlight\t-\t-'); printf '%s\n' "$reg" > "$GATES"
+  rgid=$(gate_id "$reg"); gset "$rgid" line "$reg"; gset "$rgid" status green; gset "$rgid" cycle c-old; gset "$rgid" stale 0
+  take_requests
+  rq=$(printf 'asker\tdsig-slab\tlib\t-\tmem_table::tests::\tlight\t-\t-'); qgid=$(gate_id "$rq")
+  grep -qxF "$rq" "$ST/oneoff.tsv" && [ -e "$ST/oneoff-time/$qgid" ] && grep -q $'^asker\tintegrator: queued in the request lane' "$ST/sent" && ! grep -q green "$ST/sent" \
+    || { echo "selftest FAIL: a request identical to a registered gate was not queued: $(cat "$ST/sent")"; fails=$((fails + 1)); }
+  rt=$(stat -f %m "$ST/oneoff-time/$qgid")
+  gset "$qgid" line "$rq"; gset "$qgid" oneoff 1; gset "$qgid" status green; gset "$qgid" cycle c-old
+  printf '%s\tthe working tree of 13:12:16\n' "$((rt - 60))" > "$ST/tree.c-old"; : > "$ST/sent"
+  if oneoff_done "$qgid" || [ -s "$ST/sent" ] || ! grep -qxF "$rq" "$ST/oneoff.tsv"; then
+    echo "selftest FAIL: a result from a tree older than the request was sent: $(cat "$ST/sent")"; fails=$((fails + 1))
+  fi
+  printf '%s\tthe working tree of %s\n' "$rt" "$(date -r "$rt" '+%H:%M:%S')" > "$ST/tree.c-new"; gset "$qgid" cycle c-new
+  if ! oneoff_done "$qgid" || ! grep -q "on the working tree of $(date -r "$rt" '+%H:%M:%S') (you asked at $(date -r "$rt" '+%H:%M:%S'))" "$ST/sent" || grep -qxF "$rq" "$ST/oneoff.tsv"; then
+    echo "selftest FAIL: a result from a tree taken after the request was not sent with its tree's time: $(cat "$ST/sent")"; fails=$((fails + 1))
+  fi
+  mkdir -p "$ST/repo/sub" "$ST/healed/sub"; echo old > "$ST/repo/f.txt"; echo healed > "$ST/healed/sub/x.rs"
+  printf 'c\tsub/x.rs\tHEAD\terror\n' > "$ST/healed.txt"
+  rt=$(date +%s); echo new > "$ST/repo/f.txt"; echo broken > "$ST/repo/sub/x.rs"; echo mine > "$ST/repo/mine.rs"
+  REPO=$ST/repo req_tree "$ST/t1" 0 ""
+  [ "$(cat "$ST/t1/f.txt")" = new ] && [ "$(cat "$ST/t1/sub/x.rs")" = broken ] && [ "$REQ_T" -ge "$rt" ] && [[ "$REQ_DESC" == "the working tree of "??:??:?? ]] \
+    || { echo "selftest FAIL: req_tree without --with: $REQ_T $REQ_DESC"; fails=$((fails + 1)); }
+  REPO=$ST/repo req_tree "$ST/t2" 0 "mine.rs"
+  [ "$(cat "$ST/t2/f.txt")" = new ] && [ "$(cat "$ST/t2/sub/x.rs")" = healed ] && [ "$(cat "$ST/t2/mine.rs")" = mine ] && [[ "$REQ_DESC" == *"substitutions"*"sub/x.rs from HEAD"*"mine.rs from your working tree" ]] \
+    || { echo "selftest FAIL: req_tree with --with: $REQ_DESC"; fails=$((fails + 1)); }
   rm -rf "$ST"
   [ "$fails" = 0 ] && echo "selftest: ok" || { echo "selftest: $fails failure(s)"; exit 1; }
 )

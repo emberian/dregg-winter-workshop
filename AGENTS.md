@@ -40,11 +40,13 @@ verdict and tells the lane, and runs every gate whose crate then builds. Nobody 
 broken file, and you need not commit to be tested (commit and push each checked step anyway).
 
 * Requests on the bus to `integrator`, each answered with the result and log path:
-  `test <crate> [lib|<test file>|--bin X|--bench X] <filters…>` (runs first in the next batch),
-  `bin <crate> <target>` (built, not run: the binary's path on hbox and persvati, for measurements),
-  `check <crate> [lib|tests|all]` (cargo check of it and its dependents' libs, in minutes).
-  Add `--with <path>...` to lay exactly those files of yours over the base, and `--head` to use
-  HEAD as the base instead of the latest healed working tree.
+  `test <crate> [lib|<test file>|--bin X|--bench X] <filters…>` (in the request lane, beside the batch;
+  a registered gate's line too), `bin <crate> <target>` (built, not run: the binary's path on hbox and
+  persvati, for measurements), `check <crate> [lib|tests|all]` (cargo check of it and its dependents'
+  libs, in minutes). Each runs on the Mac working tree as it is when the request starts, never on an
+  older one, and the reply names that tree's time. `--head` uses HEAD of then instead; `--with
+  <path>...` lays exactly those files of yours over HEAD, or over the working tree with the last
+  batch's substitutions for crates that did not compile (so another lane's broken file does not stop you).
 * Your quick check is that `check` request; `cargo check --locked -j4 -p <crate> --lib` on the
   Mac works when the tree happens to compile. Lean: a single-file `lake env lean -M 8000`. Nothing
   more runs on the Mac.
