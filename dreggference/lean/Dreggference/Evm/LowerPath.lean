@@ -68,9 +68,10 @@ structure Plan where
   loads : List Expr := []
   /-- The call data words read at a computed offset: base expression and literal offset. -/
   cds : List (Expr × Nat) := []
-  /-- The words read from a segment's entry memory (`Mem.entry`), each at a multiple of 32: the
-  snapshot, the address's base expression (none for base zero) and displacement. -/
-  mems : List (Nat × Option Expr × Nat) := []
+  /-- The memory words read as records of the frame's read/write table, each at a multiple of 32:
+  the memory read (a segment's entry memory, or that memory after some of its writes), the
+  address's base expression (none for base zero) and displacement. -/
+  mems : List (Mem × Option Expr × Nat) := []
   deriving DecidableEq
 
 /-- `l` with `x` appended unless it is there (pointer equality first). -/
@@ -80,10 +81,10 @@ def addP (l : List Expr) (x : Expr) : List Expr := if l.any (·.beqP x) then l e
 def addCd (l : List (Expr × Nat)) (x : Expr × Nat) : List (Expr × Nat) :=
   if l.any (fun p => p.1.beqP x.1 && p.2 == x.2) then l else l ++ [x]
 
-/-- `l` with the entry memory record `x` appended unless it is there. -/
-def addMem (l : List (Nat × Option Expr × Nat)) (x : Nat × Option Expr × Nat) :
-    List (Nat × Option Expr × Nat) :=
-  if l.any (fun p => p.1 == x.1 && optBeqP p.2.1 x.2.1 && p.2.2 == x.2.2) then l else l ++ [x]
+/-- `l` with the memory record `x` appended unless it is there. -/
+def addMem (l : List (Mem × Option Expr × Nat)) (x : Mem × Option Expr × Nat) :
+    List (Mem × Option Expr × Nat) :=
+  if l.any (fun p => p.1.beqP x.1 && optBeqP p.2.1 x.2.1 && p.2.2 == x.2.2) then l else l ++ [x]
 
 /-- A memory access's base: a literal as a displacement over base zero, any other word as the base
 (`memBase`). -/
@@ -96,6 +97,20 @@ def baseForm (b : Expr) : Option Expr × Nat :=
 def winDisps (c l : Nat) : List Nat :=
   (List.range ((c % 32 + l + 31) / 32)).map fun j => 32 * (c / 32) + 32 * j
 
+/-- Whether two word forms are equal, decided from their form alone where it can be (`MAddr.same?`):
+both of base zero, or of the same base expression, compare their displacements. -/
+def formSame? (bo : Option Expr) (D : Nat) (wb : Option Expr) (W : Nat) : Option Bool :=
+  match bo, wb with
+  | none, none => some (D == W)
+  | some x, some y => if x.beqP y then some (D == W) else none
+  | _, _ => none
+
+/-- Whether the word of form `(bo, D)` is undecided against a window word of the write of `d` at
+`c + o`: its form neither equals nor differs from one of them (the lowering would select on it). -/
+def undecided (bo : Option Expr) (D : Nat) (c : Expr) (o : Nat) (d : Data) : Bool :=
+  (List.range (winCount (((baseForm c).2 + o) % 32) d.size)).any fun k =>
+    (formSame? bo D (baseForm c).1 (32 * (((baseForm c).2 + o) / 32) + 32 * k)).isNone
+
 /-- The offsets into a piece at byte `p` of a write's bytes, `l` long, that the write's window words
 read from, for a write whose bytes start at byte `s` of its first window word: zero, and each
 window word's start inside the piece. -/
@@ -106,79 +121,92 @@ def winOffs (s p l : Nat) : List Nat :=
 mutual
 /-- Plan `e` with the observations `dfd` defined by guards: add its atoms and entry reads to
 the plan, visiting each node once (`st.2` are the nodes visited). -/
-def Expr.planS (dfd : List Nat) (e : Expr) (st : Plan × List Expr) : Plan × List Expr :=
+def Expr.planS (dfd : List Nat) (rec : Bool) (e : Expr) (st : Plan × List Expr) : Plan × List Expr :=
   if st.2.any (·.beqP e) then st else
   match e with
   | .lit _ => (st.1, e :: st.2)
   | .env _ | .rdsize _ | .arg (.lit _) _ => ({ st.1 with base := addP st.1.base e }, e :: st.2)
   | .arg b o =>
-    let st' := b.planS dfd (st.1, e :: st.2)
+    let st' := b.planS dfd rec (st.1, e :: st.2)
     ({ st'.1 with cds := addCd st'.1.cds (b, o) }, st'.2)
   | .obs i =>
     if i ∈ dfd then (st.1, e :: st.2) else ({ st.1 with base := addP st.1.base e }, e :: st.2)
-  | .op1 _ a => a.planS dfd (st.1, e :: st.2)
-  | .op2 _ a b => b.planS dfd (a.planS dfd (st.1, e :: st.2))
-  | .op3 _ a b c => c.planS dfd (b.planS dfd (a.planS dfd (st.1, e :: st.2)))
-  | .keccak d => d.planS dfd (st.1, e :: st.2)
-  | .load h x => h.planLoad dfd x (x.planS dfd (st.1, e :: st.2))
+  | .op1 _ a => a.planS dfd rec (st.1, e :: st.2)
+  | .op2 _ a b => b.planS dfd rec (a.planS dfd rec (st.1, e :: st.2))
+  | .op3 _ a b c => c.planS dfd rec (b.planS dfd rec (a.planS dfd rec (st.1, e :: st.2)))
+  | .keccak d => d.planS dfd rec (st.1, e :: st.2)
+  | .load h x => h.planLoad dfd rec x (x.planS dfd rec (st.1, e :: st.2))
   | .word d => match d with
     | .rd _ _ 32 .nil => ({ st.1 with base := addP st.1.base e }, e :: st.2)
-    | _ => d.planS dfd (st.1, e :: st.2)
-def Data.planS (dfd : List Nat) : Data → Plan × List Expr → Plan × List Expr
+    | _ => d.planS dfd rec (st.1, e :: st.2)
+def Data.planS (dfd : List Nat) (rec : Bool) : Data → Plan × List Expr → Plan × List Expr
   | .nil, st => st
-  | .cons x xs, st => xs.planS dfd (x.planS dfd st)
-  | .part x _ _ xs, st => xs.planS dfd (x.planS dfd st)
+  | .cons x xs, st => xs.planS dfd rec (x.planS dfd rec st)
+  | .part x _ _ xs, st => xs.planS dfd rec (x.planS dfd rec st)
   | .cd (.lit n) o l xs, st =>
     let b := (List.range ((l + 31) / 32)).foldl (fun b k => addP b (.arg (.lit n) (o + 32 * k))) st.1.base
-    xs.planS dfd ({ st.1 with base := b }, st.2)
+    xs.planS dfd rec ({ st.1 with base := b }, st.2)
   | .cd b o l xs, st =>
-    let st' := b.planS dfd st
+    let st' := b.planS dfd rec st
     let c := (List.range ((l + 31) / 32)).foldl (fun c k => addCd c (b, o + 32 * k)) st'.1.cds
-    xs.planS dfd ({ st'.1 with cds := c }, st'.2)
+    xs.planS dfd rec ({ st'.1 with cds := c }, st'.2)
   | .rd j o l xs, st =>
     let b := (List.range ((l + 31) / 32)).foldl
       (fun b k => addP b (.word (.rd j (o + 32 * k) 32 .nil))) st.1.base
-    xs.planS dfd ({ st.1 with base := b }, st.2)
-  | .lit _ xs, st | .zeros _ xs, st => xs.planS dfd st
+    xs.planS dfd rec ({ st.1 with base := b }, st.2)
+  | .lit _ xs, st | .zeros _ xs, st => xs.planS dfd rec st
   | .mem h b c l xs, st =>
-    let st' := match b.litOf? with | some _ => st | none => b.planS dfd st
-    xs.planS dfd (h.planWords dfd (baseForm b).1 (winDisps ((baseForm b).2 + c) l) st')
+    let st' := match b.litOf? with | some _ => st | none => b.planS dfd rec st
+    xs.planS dfd rec (h.planWords dfd rec (baseForm b).1 (winDisps ((baseForm b).2 + c) l) st')
 /-- Plan what the lowering reads for a write of `d` over the window words of its memory: its
 pieces' words at every offset a window word starts at (`winOffs`), `s` being the byte of the first
 window word the write starts at and `p` the byte of the piece in `d`. -/
-def Data.planWin (dfd : List Nat) (s : Nat) : Data → Nat → Plan × List Expr → Plan × List Expr
+def Data.planWin (dfd : List Nat) (rec : Bool) (s : Nat) : Data → Nat → Plan × List Expr → Plan × List Expr
   | .nil, _, st => st
-  | .cons x xs, p, st => xs.planWin dfd s (p + 32) (x.planS dfd st)
-  | .part x _ l xs, p, st => xs.planWin dfd s (p + l) (x.planS dfd st)
+  | .cons x xs, p, st => xs.planWin dfd rec s (p + 32) (x.planS dfd rec st)
+  | .part x _ l xs, p, st => xs.planWin dfd rec s (p + l) (x.planS dfd rec st)
   | .cd b o l xs, p, st =>
     match b.litOf? with
     | some n =>
       let bs := (winOffs s p l).foldl (fun bs a => addP bs (.arg (.lit n) (o + a))) st.1.base
-      xs.planWin dfd s (p + l) ({ st.1 with base := bs }, st.2)
+      xs.planWin dfd rec s (p + l) ({ st.1 with base := bs }, st.2)
     | none =>
-      let st' := b.planS dfd st
+      let st' := b.planS dfd rec st
       let c := (winOffs s p l).foldl (fun c a => addCd c (b, o + a)) st'.1.cds
-      xs.planWin dfd s (p + l) ({ st'.1 with cds := c }, st'.2)
+      xs.planWin dfd rec s (p + l) ({ st'.1 with cds := c }, st'.2)
   | .rd j o l xs, p, st =>
     let bs := (winOffs s p l).foldl (fun bs a => addP bs (.word (.rd j (o + a) 32 .nil))) st.1.base
-    xs.planWin dfd s (p + l) ({ st.1 with base := bs }, st.2)
-  | .lit bs xs, p, st => xs.planWin dfd s (p + bs.length) st
-  | .zeros l xs, p, st => xs.planWin dfd s (p + l) st
+    xs.planWin dfd rec s (p + l) ({ st.1 with base := bs }, st.2)
+  | .lit bs xs, p, st => xs.planWin dfd rec s (p + bs.length) st
+  | .zeros l xs, p, st => xs.planWin dfd rec s (p + l) st
   | .mem h b c l xs, p, st =>
-    let st' := match b.litOf? with | some _ => st | none => b.planS dfd st
-    xs.planWin dfd s (p + l) (h.planWords dfd (baseForm b).1 (winDisps ((baseForm b).2 + c) l) st')
+    let st' := match b.litOf? with | some _ => st | none => b.planS dfd rec st
+    xs.planWin dfd rec s (p + l) (h.planWords dfd rec (baseForm b).1 (winDisps ((baseForm b).2 + c) l) st')
 /-- Plan the memory words at the displacements `ds` over the base `bo`: the entry records they
-reach, and what each write over them reads. -/
-def Mem.planWords (dfd : List Nat) (bo : Option Expr) (ds : List Nat) :
+reach, and what each write over them reads, as `memWordW` reads them: with `rec`, a word whose form
+is undecided against a window word of a write is a record of the memory up to that write (a read of
+the table at that time); else a write decided to miss the word is passed over, one decided to fill
+it gives it from its data alone (`winHit`), and any other is read through. -/
+def Mem.planWords (dfd : List Nat) (rec : Bool) (bo : Option Expr) (ds : List Nat) :
     Mem → Plan × List Expr → Plan × List Expr
   | .zero, st => st
-  | .entry b, st => (ds.foldl (fun pl d => { pl with mems := addMem pl.mems (b, bo, d) }) st.1, st.2)
+  | .entry b, st => (ds.foldl (fun pl d => { pl with mems := addMem pl.mems (.entry b, bo, d) }) st.1, st.2)
   | .write h c o d, st =>
-    let st1 := match c.litOf? with | some _ => st | none => c.planS dfd st
-    h.planWords dfd bo ds (d.planWin dfd (((baseForm c).2 + o) % 32) 0 st1)
-def Store.planLoad (dfd : List Nat) : Store → Expr → Plan × List Expr → Plan × List Expr
+    let here := if rec then ds.filter (fun D => undecided bo D c o d) else []
+    let rest := if rec then ds.filter (fun D => !undecided bo D c o d) else ds
+    let hit := fun D => winHit ⟨bo.map (·, []), D⟩ c o d
+    let down := rest.filter fun D => match hit D with | .cover _ => false | _ => true
+    let opn := rest.any fun D => match hit D with | .open => true | _ => false
+    let dat := rest.any fun D => match hit D with | .miss => false | _ => true
+    let st0 := (here.foldl (fun pl D => { pl with mems := addMem pl.mems (.write h c o d, bo, D) }) st.1, st.2)
+    let st1 := if opn then (match c.litOf? with | some _ => st0 | none => c.planS dfd rec st0) else st0
+    let st2 := if dat then d.planWin dfd rec (((baseForm c).2 + o) % 32) 0 st1 else st1
+    match down with
+    | [] => st2
+    | _ :: _ => h.planWords dfd rec bo down st2
+def Store.planLoad (dfd : List Nat) (rec : Bool) : Store → Expr → Plan × List Expr → Plan × List Expr
   | .init, x, st => ({ st.1 with loads := addP st.1.loads x }, st.2)
-  | .write h k v, x, st => h.planLoad dfd x (v.planS dfd (k.planS dfd st))
+  | .write h k v, x, st => h.planLoad dfd rec x (v.planS dfd rec (k.planS dfd rec st))
 end
 
 /-! ## Public chunks -/
@@ -205,7 +233,7 @@ def mkLoads (pub : List WWord) (ks vs : Nat) : List Expr → List (Expr × List 
 
 /-- Entry memory record entries: snapshot and address form, address chunk, word chunk. -/
 def mkMems (pub : List WWord) (ks vs : Nat) :
-    List (Nat × Option Expr × Nat) → List ((Nat × Option Expr × Nat) × List SlabLin × List SlabLin)
+    List (Mem × Option Expr × Nat) → List ((Mem × Option Expr × Nat) × List SlabLin × List SlabLin)
   | [] => []
   | x :: rest => (x, chunk pub ks, chunk pub vs) :: mkMems pub (ks + 1) (vs + 1) rest
 
@@ -265,7 +293,68 @@ structure PathSpec where
   /-- Words the circuit checks to be multiples of 32 below `2^128` (a segment's memory write
   bases, `Seg.memBases`). -/
   bases : List Expr := []
+  /-- The stage of each output (`ostg[j]?`; none: the last pass). An output of stage `s` is checked
+  in the pass that reads only the memory records of memories at most `s` writes over their root
+  (`Loads.upTo`), so it is right whenever those records are (`StagedConcl`). -/
+  ostg : List (Option Nat) := []
+  /-- The stage of each checked base, as `ostg` (every base listed is staged). -/
+  bstg : List Nat := []
   deriving DecidableEq
+
+/-- The elements of `l` whose index from `i` satisfies `p`. -/
+def selAt {α : Type} (p : Nat → Bool) : Nat → List α → List α
+  | _, [] => []
+  | i, x :: xs => if p i then x :: selAt p (i + 1) xs else selAt p (i + 1) xs
+
+theorem mem_selAt {α : Type} {p : Nat → Bool} : ∀ {i : Nat} {l : List α} {x : α}, x ∈ selAt p i l → x ∈ l
+  | _, [], _, h => by cases h
+  | i, y :: l, x, h => by
+    unfold selAt at h
+    split at h
+    · rcases List.mem_cons.1 h with rfl | h
+      · exact List.mem_cons_self
+      · exact List.mem_cons_of_mem _ (mem_selAt h)
+    · exact List.mem_cons_of_mem _ (mem_selAt h)
+
+theorem get_mem_selAt {α : Type} {p : Nat → Bool} : ∀ {i j : Nat} {l : List α} {x : α},
+    l[j]? = some x → p (i + j) = true → x ∈ selAt p i l
+  | _, _, [], _, h, _ => by cases h
+  | i, 0, y :: l, x, h, hp => by
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at h
+    subst h
+    unfold selAt; rw [if_pos (by simpa using hp)]; exact List.mem_cons_self
+  | i, j + 1, y :: l, x, h, hp => by
+    simp only [List.getElem?_cons_succ] at h
+    have := get_mem_selAt (i := i + 1) h (by rw [show i + 1 + j = i + (j + 1) by omega]; exact hp)
+    unfold selAt; split
+    · exact List.mem_cons_of_mem _ this
+    · exact this
+
+/-- The number of staged passes: one more than every stage. -/
+def PathSpec.nstg (P : PathSpec) : Nat := (P.ostg.filterMap id ++ P.bstg).foldl max 0 + 1
+
+theorem lt_foldl_max : ∀ (l : List Nat) (a x : Nat), x ∈ l ∨ x ≤ a → x < l.foldl max a + 1
+  | [], a, x, h => by
+    rcases h with h | h
+    · cases h
+    · simp only [List.foldl_nil]; omega
+  | y :: l, a, x, h => by
+    simp only [List.foldl_cons]
+    refine lt_foldl_max l (max a y) x ?_
+    rcases h with h | h
+    · rcases List.mem_cons.1 h with rfl | h
+      · exact .inr (Nat.le_max_right _ _)
+      · exact .inl h
+    · exact .inr (Nat.le_trans h (Nat.le_max_left _ _))
+
+theorem PathSpec.ostg_lt (P : PathSpec) {j s : Nat} (h : P.ostg[j]?.join = some s) : s < P.nstg := by
+  refine lt_foldl_max _ 0 s (.inl (List.mem_append_left _ (List.mem_filterMap.2 ⟨some s, ?_, rfl⟩)))
+  cases hj : P.ostg[j]? with
+  | none => rw [hj] at h; cases h
+  | some x => rw [hj] at h; simp only [Option.join_some] at h; subst h; exact List.mem_of_getElem? hj
+
+theorem PathSpec.bstg_lt (P : PathSpec) {j s : Nat} (h : P.bstg[j]? = some s) : s < P.nstg :=
+  lt_foldl_max _ 0 s (.inl (List.mem_append_right _ (List.mem_of_getElem? h)))
 
 def PathSpec.size (P : PathSpec) : Nat :=
   4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length + P.fins.length +
@@ -287,15 +376,27 @@ def PathSpec.loadsOf (P : PathSpec) (pub : List WWord) : Loads :=
   { st := mkLoads pub P.nb (P.nb + P.nl) P.plan.loads, cd := mkCds pub P.ncb (P.ncb + P.nc) P.plan.cds,
     mem := mkMems pub P.nmb (P.nmb + P.nm) P.plan.mems }
 
+/-- The bases and outputs of stage `s`, through the memo, reading only the memory records of
+memories at most `s` writes over their root; then the later stages. -/
+def stagePass (P : PathSpec) (pub : List WWord) : Memo → List Nat → SlabM Memo
+  | m, [] => pure m
+  | m, s :: ss => do
+    let L := (P.loadsOf pub).upTo s
+    let m1 ← checkBases L m (selAt (fun j => P.bstg[j]? == some s) 0 P.bases)
+    let m2 ← checkOuts L m1 (selAt (fun j => P.ostg[j]?.join == some s) 0 (mkIns pub (P.nb + 2 * P.nl) P.outs))
+    stagePass P pub m2 ss
+
 /-- The path circuit's rows after its public words `pub`. One memo serves the whole path: the
-definitions, the conditions, the outputs and the storage keys, so a subterm they share is
-lowered once. -/
+definitions (reading the records of entry memories only), the staged bases and outputs in stage
+order (`stagePass`), then the conditions, the other bases and outputs and the storage keys, so a
+subterm they share is lowered once. -/
 def pathBodyH (P : PathSpec) (pub : WVec P.size) : SlabM (WVec P.size × List DivHint) := do
   let L := P.loadsOf pub.words
-  let m1 ← defsPass L { ins := mkIns pub.words 0 P.plan.base } P.defs
+  let m0 ← defsPass (L.upTo 0) { ins := mkIns pub.words 0 P.plan.base } P.defs
+  let m1 ← stagePass P pub.words m0 (List.range P.nstg)
   let m2 ← checkConds L m1 P.conds
-  let m2' ← checkBases L m2 P.bases
-  let m3 ← checkOuts L m2' (mkIns pub.words (P.nb + 2 * P.nl) P.outs)
+  let m2' ← checkBases L m2 (selAt (fun j => P.bstg[j]? == none) 0 P.bases)
+  let m3 ← checkOuts L m2' (selAt (fun j => P.ostg[j]?.join == none) 0 (mkIns pub.words (P.nb + 2 * P.nl) P.outs))
   let m4 ← checkOuts L m3 (L.st.map fun (k, kc, _) => (k, kc))
   let m5 ← checkOuts L m4 (mkIns pub.words P.nf P.fins)
   return (pub, m5.hints)
@@ -326,7 +427,7 @@ theorem pathBody_run (P : PathSpec) (pub : WVec P.size) (s : SlabSt) :
 
 /-- The entry records a spec of one output plans, and whether its circuit lowers every operation. -/
 def memProbe (e : Expr) : Nat × Bool :=
-  let pl := (e.planS [] (({} : Plan), ([] : List Expr))).1
+  let pl := (e.planS [] true (({} : Plan), ([] : List Expr))).1
   let P : PathSpec := { plan := pl, defs := [], conds := [], outs := [e] }
   (pl.mems.length, lowered (SlabM.build (lowerPath P)))
 
@@ -460,8 +561,8 @@ theorem mem_mkLoads {pub : List WWord} : ∀ {ks vs : Nat} {ls : List Expr} {k :
       exact ⟨j + 1, by simp; omega, by rw [hk]; congr 1; omega, by rw [hv]; congr 1; omega,
         List.mem_cons_of_mem _ hm⟩
 
-theorem mem_mkMems {pub : List WWord} : ∀ {ks vs : Nat} {ls : List (Nat × Option Expr × Nat)}
-    {x : Nat × Option Expr × Nat} {kc vc : List SlabLin}, (x, kc, vc) ∈ mkMems pub ks vs ls →
+theorem mem_mkMems {pub : List WWord} : ∀ {ks vs : Nat} {ls : List (Mem × Option Expr × Nat)}
+    {x : Mem × Option Expr × Nat} {kc vc : List SlabLin}, (x, kc, vc) ∈ mkMems pub ks vs ls →
       ∃ j, ls[j]? = some x ∧ kc = chunk pub (ks + j) ∧ vc = chunk pub (vs + j)
   | _, _, [], _, _, _, h => by cases h
   | ks, vs, y :: ls, x, kc, vc, h => by
@@ -494,10 +595,10 @@ structure PathHyp (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : List
   offset. -/
   cds : ∀ b o kc vc, ((b, o), kc, vc) ∈ mkCds pub P.ncb (P.ncb + P.nc) P.plan.cds →
     (Bytes.toU256 (env.ctx.calldata.sliceD (linsVal w kc + o) 32 0)).toNat = linsVal w vc
-  /-- Each published entry memory word at a multiple of 32 is the snapshot's 32 bytes from its
-  published address (the circuit reads records only at such addresses). -/
+  /-- Each published memory word at a multiple of 32 is its memory's 32 bytes from its published
+  address (the circuit reads records only at such addresses). -/
   mems : ∀ x kc vc, (x, kc, vc) ∈ mkMems pub P.nmb (P.nmb + P.nm) P.plan.mems →
-    linsVal w kc % 32 = 0 → linsVal w vc = (memWord env (.entry x.1) (linsVal w kc)).toNat
+    linsVal w kc % 32 = 0 → linsVal w vc = (memWord env x.1 (linsVal w kc)).toNat
 
 /-- What the circuit then guarantees: the path's checked conditions hold, each published key is
 the key the path reads, and each published output is the path's value. -/
@@ -510,51 +611,197 @@ structure PathConcl (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : Li
   /-- The checked words are multiples of 32 below `2^128`. -/
   bases : ∀ c ∈ P.bases, (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128
 
-theorem lowerPath_bodyH_sound (w : Nat → BitVec 64) (P : PathSpec)
-    (pub : WVec P.size) (env : Env) (hyp : PathHyp w env P pub.words) :
-    SlabSound w (pathBodyH P pub) (fun _ => PathConcl w env P pub.words) := by
-  have hlen : pub.words.length = P.size := pub.len_eq
+/-- `PathHyp` with the memory records only of memories at most `T` writes over their root. -/
+structure PathHypTo (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : List WWord) (T : Nat) : Prop where
+  atoms : InputsHold w env (mkIns pub 0 P.plan.base)
+  reads : ∀ k kc vc, (k, kc, vc) ∈ mkLoads pub P.nb (P.nb + P.nl) P.plan.loads →
+    (env.store (Nat.toU256 (linsVal w kc))).toNat = linsVal w vc
+  defs : DefsHold env P.defs
+  cds : ∀ b o kc vc, ((b, o), kc, vc) ∈ mkCds pub P.ncb (P.ncb + P.nc) P.plan.cds →
+    (Bytes.toU256 (env.ctx.calldata.sliceD (linsVal w kc + o) 32 0)).toNat = linsVal w vc
+  mems : ∀ x kc vc, (x, kc, vc) ∈ mkMems pub P.nmb (P.nmb + P.nm) P.plan.mems → x.1.depth ≤ T →
+    linsVal w kc % 32 = 0 → linsVal w vc = (memWord env x.1 (linsVal w kc)).toNat
+
+theorem PathHyp.to {w : Nat → BitVec 64} {env : Env} {P : PathSpec} {pub : List WWord}
+    (h : PathHyp w env P pub) (T : Nat) : PathHypTo w env P pub T :=
+  ⟨h.atoms, h.reads, h.defs, h.cds, fun x kc vc hm _ => h.mems x kc vc hm⟩
+
+/-- What the circuit guarantees of its staged checks when the memory records of memories at most
+`T` writes over their root are right: every base and output of stage at most `T` is right. -/
+structure StagedConcl (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : List WWord) (T : Nat) : Prop where
+  bases : ∀ (j s : Nat) (c : Expr), P.bstg[j]? = some s → s ≤ T → P.bases[j]? = some c →
+    (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128
+  outs : ∀ (j s : Nat) (e : Expr), P.ostg[j]?.join = some s → s ≤ T → P.outs[j]? = some e →
+    linsVal w (chunk pub (P.nb + 2 * P.nl + j)) = (e.eval env).toNat
+
+theorem mkIns_get? (pub : List WWord) : ∀ (i : Nat) (es : List Expr) (j : Nat) (e : Expr), es[j]? = some e →
+    (mkIns pub i es)[j]? = some (e, chunk pub (i + j))
+  | _, [], _, _, h => by cases h
+  | i, x :: es, 0, e, h => by
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at h
+    subst h; simp [mkIns]
+  | i, x :: es, j + 1, e, h => by
+    simp only [List.getElem?_cons_succ] at h
+    simp only [mkIns, List.getElem?_cons_succ]
+    rw [mkIns_get? pub (i + 1) es j e h, show i + 1 + j = i + (j + 1) by omega]
+
+/-- The memory, storage and call data records as the lowering reads them, from the hypotheses up
+to `T`. -/
+theorem loadsHoldTo (w : Nat → BitVec 64) (P : PathSpec) (pub : List WWord) (hlen : pub.length = P.size)
+    (env : Env) (T : Nat) (hyp : PathHypTo w env P pub T) :
+    LoadsHold w env ((P.loadsOf pub).upTo T) := by
   have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length + P.fins.length + 2 * P.nc + 2 * P.nm) := rfl
   have hnf : P.nf = P.nb + 2 * P.nl + P.outs.length := rfl
   have hncb : P.ncb = P.nf + P.fins.length := rfl
   have hnmb : P.nmb = P.ncb + 2 * P.nc := rfl
   have hnl : P.nl = P.plan.loads.length := rfl
+  refine ⟨fun k kc vc hm => ?_, fun b o kc vc hm => ?_, fun h be d kc vc hm => ?_⟩
+  · obtain ⟨j, hj, hkc, hvc, _⟩ := mem_mkLoads hm
+    refine ⟨by rw [hkc]; apply chunk_length; rw [hlen, hsize]; omega,
+      by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, hyp.reads k kc vc hm⟩
+  · obtain ⟨j, hj, hkc, hvc⟩ := mem_mkCds hm
+    have hjl : j < P.nc := (List.getElem?_eq_some_iff.mp hj).1
+    refine ⟨by rw [hkc]; apply chunk_length; rw [hlen, hsize]; omega,
+      by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, hyp.cds b o kc vc hm⟩
+  · obtain ⟨hm, hd⟩ := List.mem_filter.1 hm
+    simp only [decide_eq_true_eq] at hd
+    obtain ⟨j, hj, hkc, hvc⟩ := mem_mkMems hm
+    have hjl : j < P.nm := (List.getElem?_eq_some_iff.mp hj).1
+    refine ⟨by rw [hkc]; apply chunk_length; rw [hlen, hsize]; omega,
+      by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, hyp.mems (h, be, d) kc vc hm hd⟩
+
+theorem mkIns_len (pub : List WWord) (P : PathSpec) (hlen : pub.length = P.size) :
+    ∀ e c, (e, c) ∈ mkIns pub (P.nb + 2 * P.nl) P.outs → c.length = 4 := by
+  have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length + P.fins.length + 2 * P.nc + 2 * P.nm) := rfl
+  intro e c hm
+  obtain ⟨j, hj, hcj, _⟩ := mem_mkIns hm
+  rw [hcj]; apply chunk_length; rw [hlen, hsize]; omega
+
+/-- What stage `s` checks: its bases are multiples of 32 below `2^128` and its outputs are right. -/
+def StageOk (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : List WWord) (s : Nat) : Prop :=
+  (∀ c ∈ selAt (fun j => P.bstg[j]? == some s) 0 P.bases,
+    (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128) ∧
+  (∀ e c, (e, c) ∈ selAt (fun j => P.ostg[j]?.join == some s) 0 (mkIns pub (P.nb + 2 * P.nl) P.outs) →
+    linsVal w c = (e.eval env).toNat)
+
+/-- **The staged passes.** With the records up to `T` right, every stage at most `T` checks what it
+checks, and the memo after the stages holds when every stage is at most `T`. Stages run in
+increasing order. -/
+theorem stagePass_sound (w : Nat → BitVec 64) (P : PathSpec) (pub : List WWord) (hlen : pub.length = P.size)
+    (env : Env) (T : Nat) (hLT : LoadsHold w env ((P.loadsOf pub).upTo T)) :
+    ∀ (ss : List Nat) (m : Memo), ss.Pairwise (· < ·) → MemoHold w env m →
+      SlabSound w (stagePass P pub m ss) (fun m' =>
+        (∀ s ∈ ss, s ≤ T → StageOk w env P pub s) ∧ ((∀ s ∈ ss, s ≤ T) → MemoHold w env m'))
+  | [], m, _, hm => SlabSound.pure w _ ⟨fun _ h _ => (by cases h), fun _ => hm⟩
+  | s :: ss, m, hp, hm => by
+    unfold stagePass
+    have hp' := List.pairwise_cons.1 hp
+    by_cases hs : s ≤ T
+    · have hL := hLT.upTo_le hs
+      apply (checkBases_sound w env _ hL m hm _).step; intro m1 ⟨hb, hm1, _⟩
+      apply (checkOuts_sound w env _ hL m1 hm1 _ (fun e c h => mkIns_len pub P hlen e c (mem_selAt h))).step
+      intro m2 ⟨ho, hm2, _⟩
+      refine (stagePass_sound w P pub hlen env T hLT ss m2 hp'.2 hm2).weaken fun m' ⟨h1, h2⟩ => ⟨?_, ?_⟩
+      · intro s' hs' hle
+        rcases List.mem_cons.1 hs' with rfl | hs'
+        · exact ⟨hb, ho⟩
+        · exact h1 s' hs' hle
+      · exact fun hall => h2 fun s' hs' => hall s' (List.mem_cons_of_mem _ hs')
+    · refine (SlabSound.trivial w _).weaken fun m' _ => ⟨fun s' hs' hle => ?_, fun hall => ?_⟩
+      · rcases List.mem_cons.1 hs' with rfl | hs'
+        · exact absurd hle hs
+        · exact absurd (Nat.lt_of_lt_of_le (hp'.1 s' hs') hle) (by omega)
+      · exact absurd (hall s List.mem_cons_self) hs
+
+theorem StageOk.staged {w : Nat → BitVec 64} {env : Env} {P : PathSpec} {pub : List WWord} {T : Nat}
+    (h : ∀ s ∈ List.range P.nstg, s ≤ T → StageOk w env P pub s) : StagedConcl w env P pub T := by
+  refine ⟨fun j s c hj hs hc => ?_, fun j s e hj hs he => ?_⟩
+  · exact (h s (List.mem_range.2 (P.bstg_lt hj)) hs).1 c
+      (get_mem_selAt hc (by rw [Nat.zero_add, hj]; simp))
+  · exact (h s (List.mem_range.2 (P.ostg_lt hj)) hs).2 e _
+      (get_mem_selAt (mkIns_get? pub _ P.outs j e he) (by rw [Nat.zero_add, hj]; simp))
+
+theorem le_foldl_max {α : Type} (f : α → Nat) : ∀ (l : List α) (a : Nat) (x : α), x ∈ l →
+    f x ≤ l.foldl (fun a y => max a (f y)) a
+  | [], _, _, h => by cases h
+  | y :: l, a, x, h => by
+    simp only [List.foldl_cons]
+    have hmono : ∀ (l : List α) (b : Nat), b ≤ l.foldl (fun a y => max a (f y)) b := by
+      intro l; induction l with
+      | nil => intro b; exact Nat.le_refl b
+      | cons z l ih => intro b; exact Nat.le_trans (Nat.le_max_left b (f z)) (ih _)
+    rcases List.mem_cons.1 h with rfl | h
+    · exact Nat.le_trans (Nat.le_max_right a (f x)) (hmono l _)
+    · exact le_foldl_max f l _ x h
+
+theorem lowerPath_bodyH_sound (w : Nat → BitVec 64) (P : PathSpec)
+    (pub : WVec P.size) (env : Env) (hyp : PathHyp w env P pub.words) :
+    SlabSound w (pathBodyH P pub) (fun _ => PathConcl w env P pub.words) := by
+  have hlen : pub.words.length = P.size := pub.len_eq
   have hL : LoadsHold w env (P.loadsOf pub.words) := by
-    refine ⟨fun k kc vc hm => ?_, fun b o kc vc hm => ?_, fun b be d kc vc hm => ?_⟩
-    · obtain ⟨j, hj, hkc, hvc, _⟩ := mem_mkLoads hm
-      refine ⟨by rw [hkc]; apply chunk_length; rw [hlen, hsize]; omega,
-        by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, hyp.reads k kc vc hm⟩
-    · obtain ⟨j, hj, hkc, hvc⟩ := mem_mkCds hm
-      have hjl : j < P.nc := (List.getElem?_eq_some_iff.mp hj).1
-      refine ⟨by rw [hkc]; apply chunk_length; rw [hlen, hsize]; omega,
-        by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, hyp.cds b o kc vc hm⟩
-    · obtain ⟨j, hj, hkc, hvc⟩ := mem_mkMems hm
-      have hjl : j < P.nm := (List.getElem?_eq_some_iff.mp hj).1
-      refine ⟨by rw [hkc]; apply chunk_length; rw [hlen, hsize]; omega,
-        by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, hyp.mems (b, be, d) kc vc hm⟩
+    have h := loadsHoldTo w P pub.words hlen env (P.plan.mems.foldl (fun a x => max a x.1.depth) 0) (hyp.to _)
+    have hf : (P.loadsOf pub.words).upTo (P.plan.mems.foldl (fun a x => max a x.1.depth) 0) =
+        P.loadsOf pub.words := by
+      refine congrArg (fun l => { P.loadsOf pub.words with mem := l }) (List.filter_eq_self.2 fun x hx => ?_)
+      obtain ⟨j, hj, -, -⟩ := mem_mkMems hx
+      simp only [decide_eq_true_eq]
+      exact le_foldl_max (fun x : Mem × Option Expr × Nat => x.1.depth) _ 0 _ (List.mem_of_getElem? hj)
+    rwa [hf] at h
   unfold pathBodyH
-  apply (defsPass_sound w env _ hL P.defs { ins := mkIns pub.words 0 P.plan.base } hyp.atoms
-    hyp.defs).step; intro m1 hm1
+  apply (defsPass_sound w env _ (hL.upTo 0) P.defs { ins := mkIns pub.words 0 P.plan.base } hyp.atoms
+    hyp.defs).step; intro m0 hm0
+  apply (stagePass_sound w P pub.words hlen env P.nstg (hL.upTo _) _ m0 List.pairwise_lt_range hm0).step
+  intro m1 ⟨hst, hm1⟩
+  have hst' : ∀ s ∈ List.range P.nstg, s ≤ P.nstg → StageOk w env P pub.words s := hst
+  have hm1 := hm1 fun s hs => Nat.le_of_lt (List.mem_range.1 hs)
+  have hsc := StageOk.staged hst'
   apply (checkConds_sound w env _ hL m1 hm1 P.conds).step; intro m2' ⟨hconds, hm2', _⟩
-  apply (checkBases_sound w env _ hL m2' hm2' P.bases).step; intro m2 ⟨hbases, hm2, _⟩
-  apply (checkOuts_sound w env _ hL m2 hm2 _ ?_).step
-  · intro m3 ⟨houts, hm3, _⟩
-    apply (checkOuts_sound w env _ hL m3 hm3 _ ?_).step
-    · intro m4 ⟨hkeys, hm4, _⟩
-      apply (checkOuts_sound w env _ hL m4 hm4 _ ?_).step
-      · intro _ ⟨hfins, _, _⟩
-        refine SlabSound.pure w _ ⟨hconds, fun k kc vc hm => ?_, houts, hfins, hbases⟩
-        exact hkeys k kc (List.mem_map.mpr ⟨(k, kc, vc), hm, rfl⟩)
-      · intro e c hm
-        obtain ⟨j, hj, hcj, _⟩ := mem_mkIns hm
-        rw [hcj]; apply chunk_length; rw [hlen, hsize]; omega
+  apply (checkBases_sound w env _ hL m2' hm2' _).step; intro m2 ⟨hbases, hm2, _⟩
+  apply (checkOuts_sound w env _ hL m2 hm2 _ (fun e c h => mkIns_len pub.words P hlen e c (mem_selAt h))).step
+  intro m3 ⟨houts, hm3, _⟩
+  apply (checkOuts_sound w env _ hL m3 hm3 _ ?_).step
+  · intro m4 ⟨hkeys, hm4, _⟩
+    have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length + P.fins.length + 2 * P.nc + 2 * P.nm) := rfl
+    have hnf : P.nf = P.nb + 2 * P.nl + P.outs.length := rfl
+    apply (checkOuts_sound w env _ hL m4 hm4 _ ?_).step
+    · intro _ ⟨hfins, _, _⟩
+      refine SlabSound.pure w _ ⟨hconds, fun k kc vc hm => ?_, fun e c hm => ?_, hfins, fun c hc => ?_⟩
+      · exact hkeys k kc (List.mem_map.mpr ⟨(k, kc, vc), hm, rfl⟩)
+      · obtain ⟨j, hj⟩ := List.mem_iff_getElem?.1 hm
+        cases hs : P.ostg[j]?.join with
+        | none => exact houts e c (get_mem_selAt hj (by rw [Nat.zero_add, hs]; rfl))
+        | some s =>
+          have hl : j < P.outs.length := by
+            have := (List.getElem?_eq_some_iff.1 hj).1
+            rwa [show (mkIns pub.words (P.nb + 2 * P.nl) P.outs).length = P.outs.length by
+              rw [← List.length_map (f := Prod.fst), mkIns_fst]] at this
+          have he := mkIns_get? pub.words (P.nb + 2 * P.nl) P.outs j _ (List.getElem?_eq_getElem hl)
+          rw [hj, Option.some.injEq, Prod.mk.injEq] at he
+          obtain ⟨rfl, rfl⟩ := he
+          exact hsc.outs j s _ hs (Nat.le_of_lt (P.ostg_lt hs)) (List.getElem?_eq_getElem hl)
+      · obtain ⟨j, hj⟩ := List.mem_iff_getElem?.1 hc
+        cases hs : P.bstg[j]? with
+        | none => exact hbases c (get_mem_selAt hj (by rw [Nat.zero_add, hs]; rfl))
+        | some s => exact hsc.bases j s c hs (Nat.le_of_lt (P.bstg_lt hs)) hj
     · intro e c hm
-      simp only [List.mem_map, Prod.mk.injEq] at hm
-      obtain ⟨⟨k, kc, vc⟩, hmem, rfl, rfl⟩ := hm
-      exact (hL.st k kc vc hmem).1
+      obtain ⟨j, hj, hcj, _⟩ := mem_mkIns hm
+      rw [hcj]; apply chunk_length; rw [pub.len_eq, hsize]; omega
   · intro e c hm
-    obtain ⟨j, hj, hcj, _⟩ := mem_mkIns hm
-    rw [hcj]; apply chunk_length; rw [hlen, hsize]; omega
+    simp only [List.mem_map, Prod.mk.injEq] at hm
+    obtain ⟨⟨k, kc, vc⟩, hmem, rfl, rfl⟩ := hm
+    exact (hL.st k kc vc hmem).1
+
+/-- **The staged checks from the records up to `T`.** -/
+theorem lowerPath_bodyH_staged (w : Nat → BitVec 64) (P : PathSpec)
+    (pub : WVec P.size) (env : Env) (T : Nat) (hyp : PathHypTo w env P pub.words T) :
+    SlabSound w (pathBodyH P pub) (fun _ => StagedConcl w env P pub.words T) := by
+  have hLT := loadsHoldTo w P pub.words pub.len_eq env T hyp
+  unfold pathBodyH
+  apply (defsPass_sound w env _ (hLT.upTo_le (Nat.zero_le T)) P.defs { ins := mkIns pub.words 0 P.plan.base }
+    hyp.atoms hyp.defs).step; intro m0 hm0
+  apply (stagePass_sound w P pub.words pub.len_eq env T hLT _ m0 List.pairwise_lt_range hm0).step
+  intro m1 ⟨hst, _⟩
+  exact (SlabSound.trivial w _).weaken fun _ _ => StageOk.staged hst
 
 theorem lowerPath_body_sound (w : Nat → BitVec 64) (P : PathSpec)
     (pub : WVec P.size) (env : Env) (hyp : PathHyp w env P pub.words) :
@@ -593,8 +840,17 @@ theorem checkConds_noPub (L : Loads) : ∀ (m : Memo) (cs : List (Expr × Bool))
       NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ =>
       NoPub.bind (NoPub.of (emitRow_pubIoRev _)) fun _ => checkConds_noPub L r.2 rest
 
+theorem stagePass_noPub (P : PathSpec) (pub : List WWord) : ∀ (m : Memo) (ss : List Nat),
+    NoPub (stagePass P pub m ss)
+  | _, [] => NoPub.pure _
+  | m, s :: ss => by
+    unfold stagePass
+    exact NoPub.bind (checkBases_noPub _ _ _) fun _ => NoPub.bind (checkOuts_noPub _ _ _) fun _ =>
+      stagePass_noPub P pub _ ss
+
 theorem pathBody_noPub (P : PathSpec) (pub : WVec P.size) : NoPub (pathBody P pub) :=
-  NoPub.bind (NoPub.bind (defsPass_noPub _ _ _) fun _ => NoPub.bind (checkConds_noPub _ _ _) fun _ =>
+  NoPub.bind (NoPub.bind (defsPass_noPub _ _ _) fun _ => NoPub.bind (stagePass_noPub _ _ _ _) fun _ =>
+    NoPub.bind (checkConds_noPub _ _ _) fun _ =>
     NoPub.bind (checkBases_noPub _ _ _) fun _ => NoPub.bind (checkOuts_noPub _ _ _) fun _ => NoPub.bind (checkOuts_noPub _ _ _) fun _ =>
       NoPub.bind (checkOuts_noPub _ _ _) fun _ => NoPub.pure _) fun _ => NoPub.pure _
 
@@ -615,5 +871,27 @@ theorem lowerPath_sound (w : Nat → BitVec 64) (P : PathSpec) :
     (SlabSound.forall_imp fun env hyp => lowerPath_body_sound w P pub env hyp)).weaken ?_
   rintro r ⟨rfl, h⟩
   exact h
+
+theorem lowerPath_body_staged (w : Nat → BitVec 64) (P : PathSpec)
+    (pub : WVec P.size) (env : Env) (T : Nat) (hyp : PathHypTo w env P pub.words T) :
+    SlabSound w (pathBody P pub) (fun _ => StagedConcl w env P pub.words T) :=
+  (lowerPath_bodyH_staged w P pub env T hyp).step fun _ h => SlabSound.pure w _ h
+
+/-- **The path circuit's staged statement.** Every witness satisfying the circuit publishes words
+`pub` such that, for every environment and bound `T` whose atoms, storage, call data and
+definitions agree with them and whose memory records of memories at most `T` writes over their
+root are right, every base and output of stage at most `T` is right. -/
+theorem lowerPath_staged (w : Nat → BitVec 64) (P : PathSpec) :
+    SlabSoundPub w (lowerPath P) (fun pub => pub.vals w)
+      (fun pub => ∀ env T, PathHypTo w env P pub.words T → StagedConcl w env P pub.words T) := by
+  unfold lowerPath
+  refine SlabSoundPub.then_priv (allocPubVec_pubSound w P.size) (fun pub s => pathBody_noPub P pub s)
+    (fun pub s => by rw [pathBody_run]) ?_
+  intro pub _
+  refine (SlabSound.and (⟨fun s _ => pathBody_run P pub s⟩ : SlabSound w _ (fun r => r = pub))
+    (SlabSound.forall_imp (ι := Env × Nat) (H := fun i => PathHypTo w i.1 P pub.words i.2)
+      fun i hyp => lowerPath_body_staged w P pub i.1 i.2 hyp)).weaken ?_
+  rintro r ⟨rfl, h⟩
+  exact fun env T hyp => h (env, T) hyp
 
 end Dreggference.Evm.Sym

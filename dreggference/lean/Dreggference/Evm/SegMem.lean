@@ -3,28 +3,27 @@ import Dreggference.Evm.SegChain
 import Dreggference.Evm.FrameMem
 
 /-!
-# Memory between segment instances: the read/write table discharges every entry memory record
+# Memory between segment instances: the read/write table discharges every memory record
 
-A frame run as basic-block instances (`SegChain`) reads each instance's entry memory as published
-records (`KeyHyp.mems`, `MemsHold`) and hands the memory at each cut to the next instance's
-snapshot (`Link.mem`). This module proves that the frame's read/write table discharges the records.
+A frame run as basic-block instances (`SegChain`) publishes every memory access of each instance
+as a record of the frame's read/write table, in program order (`SegKey`): its reads of its entry
+memory and of that memory after some of its writes (`Plan.mems`, read by `KeyHyp.mems`,
+`MemsHold`), and each of its writes (`memRecs`). This module proves that a valid table makes every
+read record right.
 
-**The template's memory at its cut** (`memWord_cut`, `recWord_eval`, `addrWord_eval`): in every
-environment where the write bases are multiples of 32 below `2^128` (`BasesOk`, which the
-template's circuit checks: `memBases`, `basesOk_of_mem`), every record word is the cut memory's
-word at the record's address, which is a multiple of 32, and at every aligned word that no record
-address is, the cut memory is the entry memory (`memRoot`, which `cutOk` makes the entry memory).
+**One write** (`write_words`, `recWord_eval`, `addrWord_eval`): where the write base is zero or a
+multiple of 32 below `2^128`, the write's records are at the aligned words it covers with the
+memory's words after it, and every other aligned word is the word beneath.
 
-**One instance** (`stage_writes`): an accepted instance whose aligned entry records are its
-snapshot's words publishes its write records, as the receiver reads them through the route map
-(`stageWrites`: literal, handed-in or published word), as the cut memory's words at aligned
-addresses, and leaves every other aligned word as its snapshot.
+**One instance** (`instSteps`, `inst_obl`): an instance's accesses as the table's steps: an empty
+step at its entry memory, then for each write, oldest first, the reads of the memory before it
+(a step each), the write; then the reads of its cut memory (`slotsOf`). Its circuit gives each
+write's records once the reads before it are right (`segKey_staged`), so the steps' obligations
+(`FrameMem.Obl`) hold from any memory that is its entry memory; every read right gives `MemsHold`.
 
 **The frame** (`chain_mems`): for accepted instances whose snapshots are linked as `Link.mem` says
-and whose first snapshot is empty, a valid table over their records (each instance's entry reads,
-then its writes, in program order: `FrameMem.frameOps`) gives every instance's `KeyHyp.mems`, so
-every instance's `KeyHyp` follows from its other parts. The table's initial entries are zero for
-the frame's keys (`FrameMem.frame_reads`).
+and whose first snapshot is empty, a valid table over their steps (`FrameMem.frameOps`, the table's
+own words read before each write aside) gives every instance's `KeyHyp`.
 -/
 
 namespace Dreggference.Evm.Seg
@@ -32,20 +31,11 @@ namespace Dreggference.Evm.Seg
 open Jaune Sym
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open PanZk.Zkvm.Word256
+open FrameMem (Step Obl ReadsOk WritesOk lastC)
 
 set_option autoImplicit false
 
-/-! ## The template's memory at its cut -/
-
-/-- The value of a word form: its base's value plus its displacement. -/
-def formVal (env : Env) (f : Expr × Nat) : Nat := (f.1.eval env).toNat + f.2
-
-/-- The write bases of a memory are multiples of 32 below `2^128`, each that is not zero of a
-nonempty write. -/
-def BasesOk (env : Env) : Mem → Prop
-  | .write h c _ d => BasesOk env h ∧ (d.size ≠ 0 → isZeroBase c = false →
-      (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128)
-  | _ => True
+/-! ## One write -/
 
 theorem isZeroBase_eval {c : Expr} (h : isZeroBase c = true) (env : Env) : (c.eval env).toNat = 0 := by
   match c, h with
@@ -72,73 +62,6 @@ theorem mem_memBases_self (c : Expr) (o : Nat) (d : Data) (h : Mem) (hd : d.size
       exact he ▸ hx
   · exact List.mem_append_right _ (List.mem_singleton_self c)
 
-/-- **The circuit's checked bases give `BasesOk`.** -/
-theorem basesOk_of_mem (env : Env) : ∀ (h : Mem),
-    (∀ c ∈ memBases h, (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128) → BasesOk env h
-  | .zero, _ => trivial
-  | .entry _, _ => trivial
-  | .write h c o d, hb =>
-    ⟨basesOk_of_mem env h fun x hx => hb x (mem_memBases_mono c o d h hx),
-      fun hd hz => hb c (mem_memBases_self c o d h hd hz)⟩
-
-theorem mem_addForms {c : Expr} : ∀ {l : List (Expr × Nat)} {ds : List Nat} {f : Expr × Nat},
-    f ∈ addForms c l ds → f ∈ l ∨ (f.1 = c ∧ f.2 ∈ ds)
-  | l, [], f, h => .inl h
-  | l, D :: ds, f, h => by
-    unfold addForms at h
-    simp only [List.foldl_cons] at h
-    rcases mem_addForms (l := if l.any (fun f => f.1.beqP c && f.2 == D) then l else l ++ [(c, D)]) h with h | h
-    · split at h
-      · exact .inl h
-      · rcases List.mem_append.1 h with h | h
-        · exact .inl h
-        · rw [List.mem_singleton] at h; subst h; exact .inr ⟨rfl, List.mem_cons_self⟩
-    · exact .inr ⟨h.1, List.mem_cons_of_mem _ h.2⟩
-
-theorem addForms_mono (c : Expr) : ∀ (l : List (Expr × Nat)) (ds : List Nat), l ⊆ addForms c l ds
-  | l, [] => List.Subset.refl _
-  | l, D :: ds => by
-    unfold addForms
-    simp only [List.foldl_cons]
-    refine List.Subset.trans ?_ (addForms_mono c _ ds)
-    split
-    · exact List.Subset.refl _
-    · exact List.subset_append_left _ _
-
-theorem mem_addForms_self (c : Expr) : ∀ (l : List (Expr × Nat)) (ds : List Nat) (D : Nat), D ∈ ds →
-    ∃ f ∈ addForms c l ds, f.1 = c ∧ f.2 = D
-  | l, [], D, h => by cases h
-  | l, D' :: ds, D, h => by
-    unfold addForms
-    simp only [List.foldl_cons]
-    rcases List.mem_cons.1 h with rfl | h
-    · split
-      · rename_i hany
-        obtain ⟨f, hf, he⟩ := List.any_eq_true.1 hany
-        simp only [Bool.and_eq_true, Expr.beqP_eq, decide_eq_true_eq, beq_iff_eq] at he
-        exact ⟨f, addForms_mono c _ ds hf, he⟩
-      · exact ⟨(c, D), addForms_mono c _ ds (List.mem_append_right _ (List.mem_singleton_self _)), rfl, rfl⟩
-    · exact mem_addForms_self c _ ds D h
-
-/-- Every form of a memory's writes: a zero base or one the bases fix, an aligned displacement. -/
-theorem memForms_ok (env : Env) : ∀ (h : Mem), BasesOk env h → ∀ f ∈ memForms h,
-    (isZeroBase f.1 = true ∨ ((f.1.eval env).toNat % 32 = 0 ∧ (f.1.eval env).toNat < 2 ^ 128)) ∧ f.2 % 32 = 0
-  | .zero, _, _, h => by cases h
-  | .entry _, _, _, h => by cases h
-  | .write h c o d, hb, f, hf => by
-    rcases mem_addForms hf with hf | ⟨h1, h2⟩
-    · exact memForms_ok env h hb.1 f hf
-    · unfold winDs at h2
-      split at h2
-      · cases h2
-      · rename_i hd
-        obtain ⟨k, _, hk⟩ := List.mem_map.1 h2
-        refine ⟨?_, by rw [← hk]; omega⟩
-        rw [h1]
-        cases hz : isZeroBase c
-        · exact .inr (hb.2 hd hz)
-        · exact .inl rfl
-
 theorem memWord_write_empty (env : Env) (h : Mem) (c : Expr) (o : Nat) (d : Data) (hd : d.size = 0) (A : Nat) :
     memWord env (.write h c o d) A = memWord env h A := by
   unfold memWord memBytes
@@ -148,29 +71,31 @@ theorem memWord_write_empty (env : Env) (h : Mem) (c : Expr) (o : Nat) (d : Data
   simp only [Mem.byte, Data.length_bytes, hd]
   rw [if_neg (by omega)]
 
-/-- **The cut memory is the entry memory away from the records.** At every aligned word that is
-no form's value, the memory is the memory its writes are over. -/
-theorem memWord_cut (env : Env) : ∀ (h : Mem), BasesOk env h → ∀ A, A % 32 = 0 →
-    (∀ f ∈ memForms h, formVal env f ≠ A) → memWord env h A = memWord env (memRoot h) A
-  | .zero, _, _, _, _ => rfl
-  | .entry _, _, _, _, _ => rfl
-  | .write h c o d, hb, A, hA, hne => by
-    have hne' : ∀ f ∈ memForms h, formVal env f ≠ A :=
-      fun f hf => hne f (addForms_mono c _ _ hf)
-    simp only [memRoot]
-    rw [← memWord_cut env h hb.1 A hA hne']
-    by_cases hd : d.size = 0
-    · exact memWord_write_empty env h c o d hd A
-    · have hX : (c.eval env).toNat % 32 = 0 := by
-        cases hz : isZeroBase c
-        · exact (hb.2 hd hz).1
-        · rw [isZeroBase_eval hz]
-      rw [memWord_write env h c o d ((c.eval env).toNat + 32 * (o / 32)) (o % 32) A (by omega) (by omega)
-        (by omega) hA, winFold_range, if_neg]
-      intro ⟨k, hk, he⟩
-      obtain ⟨f, hf, h1, h2⟩ := mem_addForms_self c (memForms h) (winDs o d) (32 * (o / 32) + 32 * k)
-        (by unfold winDs; rw [if_neg hd]; exact List.mem_map.2 ⟨k, List.mem_range.2 hk, rfl⟩)
-      exact hne f hf (by unfold formVal; rw [h1, h2]; omega)
+/-- **One write leaves every other aligned word.** Where the base is zero or a multiple of 32 below
+`2^128` (or the write is empty), the memory after the write is the memory beneath at every aligned
+word that is none of the write's record addresses. -/
+theorem write_words (env : Env) (h : Mem) (c : Expr) (o : Nat) (d : Data)
+    (hc : d.size = 0 ∨ isZeroBase c = true ∨ ((c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128))
+    (A : Nat) (hA : A % 32 = 0) (hne : ∀ D ∈ winDs o d, (c.eval env).toNat + D ≠ A) :
+    memWord env (.write h c o d) A = memWord env h A := by
+  by_cases hd : d.size = 0
+  · exact memWord_write_empty env h c o d hd A
+  · have hX : (c.eval env).toNat % 32 = 0 := by
+      rcases hc with hc | hc | hc
+      · exact absurd hc hd
+      · rw [isZeroBase_eval hc]
+      · exact hc.1
+    rw [memWord_write env h c o d ((c.eval env).toNat + 32 * (o / 32)) (o % 32) A (by omega) (by omega)
+      (by omega) hA, winFold_range, if_neg]
+    intro ⟨k, hk, he⟩
+    exact hne (32 * (o / 32) + 32 * k)
+      (by unfold winDs; rw [if_neg hd]; exact List.mem_map.2 ⟨k, List.mem_range.2 hk, rfl⟩) (by omega)
+
+theorem winDs_mod {o : Nat} {d : Data} {D : Nat} (h : D ∈ winDs o d) : D % 32 = 0 := by
+  unfold winDs at h
+  split at h
+  · cases h
+  · obtain ⟨k, _, rfl⟩ := List.mem_map.1 h; omega
 
 theorem memBytes_write_off (env : Env) (h : Mem) (c : Expr) (o : Nat) (d : Data) (p : Nat)
     (hdis : ∀ k, k < 32 → ¬ ((c.eval env).toNat + o ≤ p + k ∧ p + k < (c.eval env).toNat + o + d.size)) :
@@ -246,7 +171,101 @@ theorem addrWord_eval (env : Env) (c : Expr) (D : Nat)
     · show (c.eval env + Nat.toU256 D).toNat = _
       exact U256.toNat_add_toU256_of_lt (by omega)
 
-/-! ## One instance -/
+/-! ## A memory's prefixes -/
+
+theorem length_prefixes : ∀ h : Mem, (memPrefixes h).length = h.depth + 1
+  | .write h _ _ _ => by simp [memPrefixes, Mem.depth, length_prefixes h]
+  | .zero => rfl
+  | .entry _ => rfl
+
+theorem self_mem_prefixes : ∀ h : Mem, h ∈ memPrefixes h
+  | .write _ _ _ _ => List.mem_append_right _ (List.mem_singleton_self _)
+  | .zero => List.mem_singleton_self _
+  | .entry _ => List.mem_singleton_self _
+
+theorem depth_le_of_mem : ∀ {h g : Mem}, g ∈ memPrefixes h → g.depth ≤ h.depth
+  | .write h c o d, g, hg => by
+    rcases List.mem_append.1 hg with hg | hg
+    · have := depth_le_of_mem hg; simp only [Mem.depth]; omega
+    · rw [List.mem_singleton] at hg; subst hg; exact Nat.le_refl _
+  | .zero, g, hg => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact Nat.le_refl _
+  | .entry _, g, hg => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact Nat.le_refl _
+
+theorem mem_prefixes_trans : ∀ {h g f : Mem}, g ∈ memPrefixes h → f ∈ memPrefixes g → f ∈ memPrefixes h
+  | .write h c o d, g, f, hg, hf => by
+    rcases List.mem_append.1 hg with hg | hg
+    · exact List.mem_append_left _ (mem_prefixes_trans hg hf)
+    · rw [List.mem_singleton] at hg; subst hg; exact hf
+  | .zero, g, f, hg, hf => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact hf
+  | .entry _, g, f, hg, hf => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact hf
+
+/-- A prefix's prefixes are the memory's first ones. -/
+theorem prefixes_get : ∀ {h g : Mem}, g ∈ memPrefixes h → ∀ k, k ≤ g.depth →
+    (memPrefixes h)[k]? = (memPrefixes g)[k]?
+  | .write h c o d, g, hg, k, hk => by
+    rcases List.mem_append.1 hg with hg | hg
+    · have hd := depth_le_of_mem hg
+      rw [memPrefixes, List.getElem?_append_left (by rw [length_prefixes]; omega)]
+      exact prefixes_get hg k hk
+    · rw [List.mem_singleton] at hg; subst hg; rfl
+  | .zero, g, hg, _, _ => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; rfl
+  | .entry _, g, hg, _, _ => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; rfl
+
+theorem prefixes_self : ∀ h : Mem, (memPrefixes h)[h.depth]? = some h
+  | .write h c o d => by
+    simp only [memPrefixes, Mem.depth]
+    rw [List.getElem?_append_right (by rw [length_prefixes]), length_prefixes]; simp
+  | .zero => rfl
+  | .entry _ => rfl
+
+theorem root_of_mem : ∀ {h g : Mem}, g ∈ memPrefixes h → (∀ h' c o d, g ≠ .write h' c o d) → g = memRoot h
+  | .write h c o d, g, hg, hw => by
+    rcases List.mem_append.1 hg with hg | hg
+    · exact root_of_mem (h := h) hg hw
+    · rw [List.mem_singleton] at hg; exact absurd hg (hw h c o d)
+  | .zero, g, hg, _ => by rw [memPrefixes, List.mem_singleton] at hg; exact hg
+  | .entry _, g, hg, _ => by rw [memPrefixes, List.mem_singleton] at hg; exact hg
+
+theorem mem_memWrites : ∀ {h h0 : Mem} {c : Expr} {o : Nat} {d : Data},
+    Mem.write h0 c o d ∈ memPrefixes h → (h0, c, o, d) ∈ memWrites h
+  | .write h c' o' d', h0, c, o, d, hg => by
+    rcases List.mem_append.1 hg with hg | hg
+    · exact List.mem_append_left _ (mem_memWrites hg)
+    · rw [List.mem_singleton, Mem.write.injEq] at hg
+      obtain ⟨rfl, rfl, rfl, rfl⟩ := hg
+      exact List.mem_append_right _ (List.mem_singleton_self _)
+  | .zero, _, _, _, _, hg => by rw [memPrefixes, List.mem_singleton] at hg; cases hg
+  | .entry _, _, _, _, _, hg => by rw [memPrefixes, List.mem_singleton] at hg; cases hg
+
+theorem memBases_mono_prefix : ∀ {h g : Mem}, g ∈ memPrefixes h → memBases g ⊆ memBases h
+  | .write h c o d, g, hg => by
+    rcases List.mem_append.1 hg with hg | hg
+    · exact (memBases_mono_prefix hg).trans (mem_memBases_mono c o d h)
+    · rw [List.mem_singleton] at hg; subst hg; exact List.Subset.refl _
+  | .zero, g, hg => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact List.Subset.refl _
+  | .entry _, g, hg => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact List.Subset.refl _
+
+theorem minStage_le {l : List (Expr × Nat)} {e : Expr} {k : Nat} (h : (e, k) ∈ l) : minStage l e ≤ k := by
+  unfold minStage
+  have hm : (e, k) ∈ l.filter (·.1.beqP e) := List.mem_filter.2 ⟨h, by simp [Expr.beqP_eq]⟩
+  generalize l.filter (·.1.beqP e) = f at hm
+  match f, hm with
+  | x :: xs, hm =>
+    simp only
+    have key : ∀ (ys : List (Expr × Nat)) (m : Nat), ys.foldl (fun m y => min m y.2) m ≤ m ∧
+        ∀ y ∈ ys, ys.foldl (fun m y => min m y.2) m ≤ y.2 := by
+      intro ys; induction ys with
+      | nil => intro m; exact ⟨Nat.le_refl _, fun _ h => by cases h⟩
+      | cons z ys ih =>
+        intro m
+        obtain ⟨h1, h2⟩ := ih (min m z.2)
+        refine ⟨Nat.le_trans h1 (Nat.min_le_left _ _), fun y hy => ?_⟩
+        rcases List.mem_cons.1 hy with rfl | hy
+        · exact Nat.le_trans h1 (Nat.min_le_right _ _)
+        · exact h2 y hy
+    rcases List.mem_cons.1 hm with rfl | hm
+    · exact (key xs _).1
+    · exact (key xs _).2 _ hm
 
 /-- The pub words of a cut's memory records: published word `k` of `pubWords 0 depth (memFlat ..)`,
 output `2 (storage writes) + |pubWords of the stack| + k` of the plan. -/
@@ -258,140 +277,9 @@ def memPub (p : SegPlan) (st : Stuck) (pubIo : List (BitVec 64)) (k : Nat) : U25
 def memRoute (env : Env) (b : Nat) (p : SegPlan) (st : Stuck) (pubIo : List (BitVec 64)) (e : Expr) : Nat :=
   ((routeOf 0 p.depth (pubWords 0 p.depth (memFlat st.state.mem)) e).eval env b (memPub p st pubIo)).toNat
 
-/-- **An instance's entry reads**: its published entry memory records (address, word). -/
-def stageReads (p : SegPlan) (pubIo : List (BitVec 64)) : List (Nat × Nat) :=
-  (List.range p.spec.nm).map fun j => (pubNat pubIo (p.spec.nmb + j), pubNat pubIo (p.spec.nmb + p.spec.nm + j))
-
-/-- **An instance's cut writes**: each memory record's address and word through the route map
-(none where the block ends the frame). -/
-def stageWrites (env : Env) (b : Nat) (p : SegPlan) (pubIo : List (BitVec 64)) : List (Nat × Nat) :=
-  match p.cut with
-  | none => []
-  | some st => (memRecs st.state.mem).map fun r => (memRoute env b p st pubIo r.1, memRoute env b p st pubIo r.2)
-
 theorem route_comap (env : Env) (b : Nat) (pub : Nat → U256) (r : Route) :
     r.eval env b pub = r.eval (env.comap (b + ·)) 0 pub := by
   cases r <;> simp [Route.eval]
-
-theorem memRoute_eval {feats : List Feature} {code : ByteArray} {start : Nat} {p : SegPlan} {st : Stuck}
-    (hp : segPlan feats code start = some p) (hc : p.cut = some st) {pubIo : List (BitVec 64)}
-    {env : Env} {b : Nat}
-    (hout : ∀ j e, p.spec.outs[j]? = some e →
-      pubNat pubIo (p.spec.nb + 2 * p.spec.nl + j) = (e.eval (env.comap (b + ·))).toNat)
-    {e : Expr} (he : e ∈ memFlat st.state.mem) :
-    memRoute env b p st pubIo e = (e.eval (env.comap (b + ·))).toNat := by
-  unfold memRoute
-  rw [route_comap]
-  congr 1
-  refine routeOf_eval (env.comap (b + ·)) (fun k e' hk => ?_) he
-  unfold memPub
-  have hk' := hout (2 * p.path.allWrites.length + (pubWords 0 p.depth st.state.stack).length + k) e' (by
-    rw [segPlan_outs_cut hp hc, List.getElem?_append_right (by rw [length_flatMap_pair]; omega),
-      length_flatMap_pair, segOuts, List.getElem?_append_right (by omega)]
-    rw [show 2 * p.path.allWrites.length + (pubWords 0 p.depth st.state.stack).length + k -
-      2 * p.path.allWrites.length - (pubWords 0 p.depth st.state.stack).length = k by omega]
-    exact hk)
-  rw [show p.spec.nb + 2 * p.spec.nl + 2 * p.path.allWrites.length + (pubWords 0 p.depth st.state.stack).length + k =
-    p.spec.nb + 2 * p.spec.nl + (2 * p.path.allWrites.length + (pubWords 0 p.depth st.state.stack).length + k) by omega,
-    hk', toU256_toNat]
-
-/-- The entry records as `MemsHold` asks: aligned reads right give `MemsHold` (the records read
-the template's own snapshot, `snapOk`). -/
-theorem memsHold_of_reads {p : SegPlan} {pubIo : List (BitVec 64)} {env : Env} (hs : snapOk p.spec = true)
-    (h : ∀ A v, (A, v) ∈ stageReads p pubIo → A % 32 = 0 → (memWord env (.entry 0) A).toNat = v) :
-    MemsHold p.spec pubIo env := by
-  intro j b be d hj ha
-  have hjl : j < p.spec.nm := (List.getElem?_eq_some_iff.1 hj).1
-  have hb : b = 0 := by
-    have := List.all_eq_true.1 hs (b, be, d) (List.mem_of_getElem? hj)
-    simpa using this
-  subst hb
-  exact h _ _ (List.mem_map.2 ⟨j, List.mem_range.2 hjl, rfl⟩) ha
-
-/-- **One instance's memory.** An accepted instance at base `b` of the block at `start`, whose
-public words pass the receiver's other checks (`hrest`) and whose aligned entry records are its
-snapshot's words (`hreads`), satisfies `KeyHyp`; and where the block reaches its cut `st`, each of
-its write records (as the receiver reads it, `stageWrites`) is at an aligned address and is the cut
-memory's word there, and at every other aligned word the cut memory is its snapshot.
-
-Who discharges the hypotheses: `hsat` the instance's proof; `hcode`, `hf` as for `segKey_sound`;
-`hrest` the receiver's links, call data and storage checks (`KeyHyp` but for `mems`); `hreads`
-the frame's table (`chain_mems`). -/
-theorem stage_writes {feats : List Feature} {code : ByteArray} {start : Nat}
-    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (segKey feats code start).Sat pubIo w)
-    {p : SegPlan} (hp : segPlan feats code start = some p) (b : Nat) (env : Env)
-    (hcode : env.ctx.code = code) (hf : ∀ f ∈ feats, f.get env.ctx.block.rules.opcodes = true)
-    (hrest : MemsHold p.spec pubIo (env.comap (b + ·)) → KeyHyp p.spec pubIo (env.comap (b + ·)))
-    (hreads : ∀ A v, (A, v) ∈ stageReads p pubIo → A % 32 = 0 →
-      (memWord (env.comap (b + ·)) (.entry 0) A).toNat = v) :
-    KeyHyp p.spec pubIo (env.comap (b + ·)) ∧
-    ∀ st, p.cut = some st →
-      (∀ A v, (A, v) ∈ stageWrites env b p pubIo →
-        A % 32 = 0 ∧ (memWord (env.comap (b + ·)) st.state.mem A).toNat = v) ∧
-      (∀ A, A % 32 = 0 → (∀ v, (A, v) ∉ stageWrites env b p pubIo) →
-        memWord (env.comap (b + ·)) st.state.mem A = memWord (env.comap (b + ·)) (.entry 0) A) := by
-  obtain ⟨-, -, -, -, hs, hcut⟩ := segPlan_spec hp
-  have hyp := hrest (memsHold_of_reads hs hreads)
-  refine ⟨hyp, fun st hc => ?_⟩
-  obtain ⟨p', hp', -, hall⟩ := segKey_sound hsat
-  rw [hp, Option.some.injEq] at hp'
-  subst hp'
-  have hcode' : (env.comap (b + ·)).ctx.code = code := hcode
-  obtain ⟨hout, -, hcc⟩ := hall (env.comap (b + ·)) hcode' hf hyp
-  rw [hc] at hcc hcut
-  have hbases := basesOk_of_mem _ _ hcc.2.2.1
-  have hok := hcut.2.2.2.2.2
-  unfold cutOk at hok
-  rw [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hok
-  have hforms := memForms_ok (env.comap (b + ·)) st.state.mem hbases
-  -- each record's address and word through the route map
-  have hrec : ∀ A v, (A, v) ∈ stageWrites env b p pubIo → ∃ f ∈ memForms st.state.mem,
-      A = formVal (env.comap (b + ·)) f ∧ v = (memWord (env.comap (b + ·)) st.state.mem A).toNat := by
-    intro A v hm
-    unfold stageWrites at hm
-    rw [hc] at hm
-    obtain ⟨r, hr, he⟩ := List.mem_map.1 hm
-    obtain ⟨f, hf', rfl⟩ := List.mem_map.1 hr
-    simp only [Prod.mk.injEq] at he
-    obtain ⟨hA, hv⟩ := he
-    have hm1 : addrWord f.1 f.2 ∈ memFlat st.state.mem :=
-      List.mem_flatMap.2 ⟨_, List.mem_map.2 ⟨f, hf', rfl⟩, List.mem_cons_self⟩
-    have hm2 : recWord st.state.mem f.1 f.2 ∈ memFlat st.state.mem :=
-      List.mem_flatMap.2 ⟨_, List.mem_map.2 ⟨f, hf', rfl⟩, List.mem_cons_of_mem _ List.mem_cons_self⟩
-    rw [memRoute_eval hp hc hout hm1] at hA
-    rw [memRoute_eval hp hc hout hm2, recWord_eval] at hv
-    have hfo := hforms f hf'
-    have hD : f.2 + 32 < 2 ^ 127 := by simpa using hok.2 f hf'
-    rw [addrWord_eval _ _ _ (hfo.1.imp_right (·.2)) (by omega)] at hA
-    refine ⟨f, hf', hA.symm, ?_⟩
-    rw [← hv, ← hA]
-  refine ⟨fun A v hm => ?_, fun A hA hno => ?_⟩
-  · obtain ⟨f, hf', rfl, rfl⟩ := hrec A v hm
-    refine ⟨?_, rfl⟩
-    have hfo := hforms f hf'
-    unfold formVal
-    rcases hfo.1 with hz | hz
-    · rw [isZeroBase_eval hz]; omega
-    · omega
-  · rw [memWord_cut _ st.state.mem hbases A hA, hok.1]
-    intro f hf' he
-    have hfo := hforms f hf'
-    have hD : f.2 + 32 < 2 ^ 127 := by simpa using hok.2 f hf'
-    apply hno ((memWord (env.comap (b + ·)) st.state.mem A).toNat)
-    unfold stageWrites
-    rw [hc]
-    refine List.mem_map.2 ⟨(addrWord f.1 f.2, recWord st.state.mem f.1 f.2), List.mem_map.2 ⟨f, hf', rfl⟩, ?_⟩
-    have hm1 : addrWord f.1 f.2 ∈ memFlat st.state.mem :=
-      List.mem_flatMap.2 ⟨_, List.mem_map.2 ⟨f, hf', rfl⟩, List.mem_cons_self⟩
-    have hm2 : recWord st.state.mem f.1 f.2 ∈ memFlat st.state.mem :=
-      List.mem_flatMap.2 ⟨_, List.mem_map.2 ⟨f, hf', rfl⟩, List.mem_cons_of_mem _ List.mem_cons_self⟩
-    simp only
-    rw [memRoute_eval hp hc hout hm1, memRoute_eval hp hc hout hm2, recWord_eval,
-      addrWord_eval _ _ _ (hfo.1.imp_right (·.2)) (by omega)]
-    unfold formVal at he
-    rw [he]
-
-/-! ## The frame -/
 
 theorem memWord_entry_of {env env' : Env} {h : Mem} (hm : env'.mem 0 = h.byte env) (A : Nat) :
     memWord env' (.entry 0) A = memWord env h A := by
@@ -402,114 +290,472 @@ theorem memWord_entry_zero {env : Env} (hm : env.mem 0 = fun _ => 0) (A : Nat) :
     (memWord env (.entry 0) A).toNat = 0 := by
   rw [memWord_entry_of (h := .zero) (env := env) (by rw [hm]; rfl), memWord_zero]
 
-/-- **The frame's table discharges every instance's entry memory records.** For accepted instances
-`ss` (each a stage and its template's plan) of a frame that runs `code`, whose snapshots are linked
-as `SegChain.Link.mem` states (each next snapshot the memory at the cut, `hlink`) and whose first
-snapshot is empty (`h0`): if the frame's records `segs` are each instance's entry reads and its
-write records as the receiver reads them (`stageReads`, `stageWrites`; `hsegs`), with the words the
-table reads before each write, and the table is valid over them (`hv`; other frames' accesses on
-other keys, `hother`; zero initial entries for the frame's keys or none, `hinit`), then every
-instance whose public words pass the receiver's other checks (`hrest`) satisfies `KeyHyp`.
+/-! ## One instance -/
+
+/-- A memory's words in an environment, as numbers. -/
+def mw (env : Env) (h : Mem) (A : Nat) : Nat := (memWord env h A).toNat
+
+/-- A record word as the receiver reads it, through its route; the route's published word is
+`routeOf`'s index `k`, published as output `2 (storage writes) + |pubWords of the stack| + k`. -/
+theorem routeOf_eval_one (env : Env) {b depth : Nat} {stack : List Expr} {pub : Nat → U256} {e : Expr}
+    (hpub : e ∈ pubWords b depth stack → pub ((pubWords b depth stack).idxOf e) = e.eval env)
+    (he : e ∈ stack) :
+    (routeOf b depth (pubWords b depth stack) e).eval env b pub = e.eval env := by
+  unfold routeOf
+  split
+  · rfl
+  · rename_i hnl
+    cases hs : entrySlot b depth e with
+    | some i =>
+      simp only [Route.eval]
+      cases e with
+      | obs i' =>
+        by_cases hi : b ≤ i' ∧ i' < b + depth
+        · rw [entrySlot, if_pos hi, Option.some.injEq] at hs
+          subst hs; simp only [Expr.eval]; congr 1; omega
+        · rw [entrySlot, if_neg hi] at hs; cases hs
+      | _ => simp [entrySlot] at hs
+    | none =>
+      simp only [Route.eval]
+      have hc : computed b depth e = true := by
+        unfold computed
+        split
+        · rename_i n; exact absurd rfl (hnl n)
+        · simp [hs]
+      exact hpub (mem_pubWords he hc)
+
+/-- **A record word of stage at most `T` is its expression's value**, where the outputs of stage at
+most `T` are (`segKey_staged`). -/
+theorem memRoute_staged {feats : List Feature} {code : ByteArray} {start : Nat} {p : SegPlan} {st : Stuck}
+    (hp : segPlan feats code start = some p) (hc : p.cut = some st) {pubIo : List (BitVec 64)}
+    {env : Env} {b T : Nat}
+    (hout : ∀ (j s : Nat) (e : Expr), p.spec.ostg[j]?.join = some s → s ≤ T → p.spec.outs[j]? = some e →
+      pubNat pubIo (p.spec.nb + 2 * p.spec.nl + j) = (e.eval (env.comap (b + ·))).toNat)
+    {e : Expr} (he : e ∈ memFlat st.state.mem) (hs : minStage (memFlatS st.state.mem) e ≤ T) :
+    memRoute env b p st pubIo e = (e.eval (env.comap (b + ·))).toNat := by
+  obtain ⟨-, -, -, -, -, hcut⟩ := segPlan_spec hp
+  rw [hc] at hcut
+  obtain ⟨-, -, -, -, ⟨-, hsp⟩, -⟩ := hcut
+  unfold memRoute
+  rw [route_comap]
+  congr 1
+  refine routeOf_eval_one (env.comap (b + ·)) (fun hm => ?_) he
+  have hget : (pubWords 0 p.depth (memFlat st.state.mem))[(pubWords 0 p.depth (memFlat st.state.mem)).idxOf e]? =
+      some e := by
+    rw [List.getElem?_eq_getElem (List.idxOf_lt_length_of_mem hm), List.getElem_idxOf]
+  generalize (pubWords 0 p.depth (memFlat st.state.mem)).idxOf e = k at hget
+  have hj := hout (2 * p.path.allWrites.length + (pubWords 0 p.depth st.state.stack).length + k)
+    (minStage (memFlatS st.state.mem) e) e
+    (by
+      rw [hsp]
+      show (segStg st.state p.depth p.path.allWrites.length)[_]?.join = _
+      unfold segStg
+      rw [List.getElem?_append_right (by simp), List.length_replicate,
+        show 2 * p.path.allWrites.length + (pubWords 0 p.depth st.state.stack).length + k -
+          (2 * p.path.allWrites.length + (pubWords 0 p.depth st.state.stack).length) = k by omega,
+        List.getElem?_map, hget]
+      rfl) hs
+    (by
+      rw [segPlan_outs_cut hp hc, List.getElem?_append_right (by rw [length_flatMap_pair]; omega),
+        length_flatMap_pair, segOuts, List.getElem?_append_right (by omega)]
+      rw [show 2 * p.path.allWrites.length + (pubWords 0 p.depth st.state.stack).length + k -
+        2 * p.path.allWrites.length - (pubWords 0 p.depth st.state.stack).length = k by omega]
+      exact hget)
+  unfold memPub
+  rw [show p.spec.nb + 2 * p.spec.nl + 2 * p.path.allWrites.length + (pubWords 0 p.depth st.state.stack).length + k =
+    p.spec.nb + 2 * p.spec.nl + (2 * p.path.allWrites.length + (pubWords 0 p.depth st.state.stack).length + k) by omega,
+    hj, toU256_toNat]
+
+/-- An instance's read steps of the memory `h`: one per memory record of `h`. -/
+def readsAt (env : Env) (p : SegPlan) (pubIo : List (BitVec 64)) (h : Mem) : List (Step Nat) :=
+  (List.range p.spec.nm).filterMap fun j => match p.spec.plan.mems[j]? with
+    | some x => if x.1.beqP h then
+        some ⟨[(pubNat pubIo (p.spec.nmb + j), pubNat pubIo (p.spec.nmb + p.spec.nm + j))], [], mw env h, mw env h⟩
+      else none
+    | none => none
+
+/-- An instance's step for its write of `d` at `c + o` over `h`: the write's records through the
+route map. -/
+def writeStep (env : Env) (b : Nat) (p : SegPlan) (st : Stuck) (pubIo : List (BitVec 64))
+    (h : Mem) (c : Expr) (o : Nat) (d : Data) : Step Nat :=
+  ⟨[], (writeRecs (h, c, o, d)).map fun r => (memRoute env b p st pubIo r.1, 0, memRoute env b p st pubIo r.2),
+    mw (env.comap (b + ·)) h, mw (env.comap (b + ·)) (.write h c o d)⟩
+
+/-- An instance's steps up to the memory `h`: those of the memory beneath, the write, then the
+reads of `h`. -/
+def slotsOf (env : Env) (b : Nat) (p : SegPlan) (st : Stuck) (pubIo : List (BitVec 64)) : Mem → List (Step Nat)
+  | .write h c o d => slotsOf env b p st pubIo h ++
+      writeStep env b p st pubIo h c o d :: readsAt (env.comap (b + ·)) p pubIo (.write h c o d)
+  | .zero => readsAt (env.comap (b + ·)) p pubIo .zero
+  | .entry e => readsAt (env.comap (b + ·)) p pubIo (.entry e)
+
+/-- **An instance's accesses as the table's steps**: an empty step at its entry memory, then its
+reads and writes in program order (`slotsOf` its cut memory), or, where it ends the frame, its
+reads of its entry memory. -/
+def instSteps (env : Env) (b : Nat) (p : SegPlan) (pubIo : List (BitVec 64)) : List (Step Nat) :=
+  ⟨[], [], mw (env.comap (b + ·)) (.entry 0), mw (env.comap (b + ·)) (.entry 0)⟩ ::
+    match p.cut with
+    | some st => slotsOf env b p st pubIo st.state.mem
+    | none => readsAt (env.comap (b + ·)) p pubIo (.entry 0)
+
+/-- The memory an instance leaves: its cut memory, or its entry memory where it ends the frame. -/
+def instOut (p : SegPlan) : Mem := match p.cut with
+  | some st => st.state.mem
+  | none => .entry 0
+
+/-- Steps without writes at one memory `F` meet their obligations from `F` and leave `F`. -/
+theorem obl_const {pre : Prop} {F : Nat → Nat} : ∀ (l : List (Step Nat)) (M : Nat → Nat),
+    (∀ s ∈ l, s.writes = [] ∧ s.E = F ∧ s.C = F) → (∀ A, A % 32 = 0 → M A = F A) →
+    Obl pre M l ∧ ∀ A, A % 32 = 0 → lastC M l A = F A
+  | [], _, _, hM => ⟨trivial, hM⟩
+  | s :: l, M, hl, hM => by
+    obtain ⟨hw, hE, hC⟩ := hl s List.mem_cons_self
+    have ih := obl_const (pre := pre ∧ ReadsOk s) l s.C (fun t ht => hl t (List.mem_cons_of_mem _ ht))
+      (fun A _ => by rw [hC])
+    refine ⟨⟨fun A hA => by rw [hE, hM A hA], fun _ _ => ⟨fun A r v h => ?_, fun A _ _ => by rw [hE, hC]⟩, ih.1⟩, ih.2⟩
+    rw [hw] at h; cases h
+
+theorem readsAt_const (env : Env) (p : SegPlan) (pubIo : List (BitVec 64)) (h : Mem) :
+    ∀ s ∈ readsAt env p pubIo h, s.writes = [] ∧ s.E = mw env h ∧ s.C = mw env h := by
+  intro s hs
+  obtain ⟨j, -, hj⟩ := List.mem_filterMap.1 hs
+  split at hj
+  · split at hj
+    · cases hj; exact ⟨rfl, rfl, rfl⟩
+    · cases hj
+  · cases hj
+
+theorem mem_readsAt (env : Env) (p : SegPlan) (pubIo : List (BitVec 64)) {j : Nat} {h be d}
+    (hj : p.spec.plan.mems[j]? = some (h, be, d)) :
+    (⟨[(pubNat pubIo (p.spec.nmb + j), pubNat pubIo (p.spec.nmb + p.spec.nm + j))], [], mw env h, mw env h⟩ :
+      Step Nat) ∈ readsAt env p pubIo h := by
+  have hjl : j < p.spec.nm := (List.getElem?_eq_some_iff.1 hj).1
+  refine List.mem_filterMap.2 ⟨j, List.mem_range.2 hjl, ?_⟩
+  simp only [hj, Mem.beqP_eq, decide_true, if_true]
+
+theorem readsAt_sub (env : Env) (b : Nat) (p : SegPlan) (st : Stuck) (pubIo : List (BitVec 64)) :
+    ∀ {h g : Mem}, g ∈ memPrefixes h → ∀ s ∈ readsAt (env.comap (b + ·)) p pubIo g, s ∈ slotsOf env b p st pubIo h
+  | .write h c o d, g, hg, s, hs => by
+    rcases List.mem_append.1 hg with hg | hg
+    · exact List.mem_append_left _ (readsAt_sub env b p st pubIo hg s hs)
+    · rw [List.mem_singleton] at hg; subst hg
+      exact List.mem_append_right _ (List.mem_cons_of_mem _ hs)
+  | .zero, g, hg, s, hs => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact hs
+  | .entry _, g, hg, s, hs => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact hs
+
+/-- The records an instance's reads up to `h` make right: those of memories at most as deep as `h`. -/
+theorem slots_reads {env : Env} {b : Nat} {p : SegPlan} {st : Stuck} {pubIo : List (BitVec 64)}
+    (hr : recsOk p.spec st.state.mem = true) {h : Mem} (hh : h ∈ memPrefixes st.state.mem)
+    (hreads : ∀ s ∈ slotsOf env b p st pubIo h, ReadsOk s) :
+    MemsHoldTo p.spec pubIo (env.comap (b + ·)) h.depth := by
+  intro j h' be d hj hd ha
+  have hx := List.all_eq_true.1 hr _ (List.mem_of_getElem? hj)
+  simp only at hx
+  split at hx
+  · rename_i g hg
+    rw [Mem.beqP_eq, decide_eq_true_eq] at hx
+    subst hx
+    have hg' : (memPrefixes h)[g.depth]? = some g := by rw [← prefixes_get hh g.depth hd]; exact hg
+    have hmem := readsAt_sub env b p st pubIo (List.mem_of_getElem? hg') _ (mem_readsAt _ p pubIo hj)
+    exact hreads _ hmem _ _ List.mem_cons_self ha
+  · cases hx
+
+/-- **One write's step meets its obligation**: with the reads of the memories at most as deep as
+`h` right, the write's records are at aligned addresses with the memory's words after it, and
+every other aligned word is the word beneath. -/
+theorem writeStep_ok {feats : List Feature} {code : ByteArray} {start : Nat} {pubIo : List (BitVec 64)}
+    {w : Nat → BitVec 64} (hsat : (segKey feats code start).Sat pubIo w)
+    {p : SegPlan} (hp : segPlan feats code start = some p) {st : Stuck} (hc : p.cut = some st)
+    (b : Nat) (env : Env) (hrest : KeyRest p.spec pubIo (env.comap (b + ·)))
+    {h : Mem} {c : Expr} {o : Nat} {d : Data} (hh : Mem.write h c o d ∈ memPrefixes st.state.mem)
+    (hm : MemsHoldTo p.spec pubIo (env.comap (b + ·)) h.depth) :
+    WritesOk (writeStep env b p st pubIo h c o d) := by
+  obtain ⟨-, -, ⟨-, hbs, -⟩, -, -, hcut⟩ := segPlan_spec hp
+  rw [hc] at hcut
+  obtain ⟨-, -, -, -, ⟨hmb, hsp⟩, ⟨hok, -⟩⟩ := hcut
+  obtain ⟨p', hp', hall⟩ := segKey_staged hsat
+  rw [hp, Option.some.injEq] at hp'
+  subst hp'
+  obtain ⟨hout, hbase⟩ := hall (env.comap (b + ·)) hrest h.depth hm
+  have hw := mem_memWrites hh
+  -- the base: zero, or a multiple of 32 below 2^128
+  have hcb : d.size = 0 ∨ isZeroBase c = true ∨
+      (((c.eval (env.comap (b + ·))).toNat % 32 = 0 ∧ (c.eval (env.comap (b + ·))).toNat < 2 ^ 128)) := by
+    by_cases hd : d.size = 0
+    · exact .inl hd
+    cases hz : isZeroBase c
+    · right; right
+      have hcm : c ∈ memBases st.state.mem :=
+        memBases_mono_prefix hh (mem_memBases_self c o d h hd hz)
+      obtain ⟨j, hj⟩ := List.mem_iff_getElem?.1 hcm
+      refine hbase j (minStage (memBasesS st.state.mem) c) c ?_ ?_ (by rw [hbs, hmb]; exact hj)
+      · rw [hsp]; show (baseStg st.state.mem)[j]? = _; unfold baseStg; rw [List.getElem?_map, hj]; rfl
+      · refine minStage_le (List.mem_filterMap.2 ⟨(h, c, o, d), hw, ?_⟩)
+        simp [hd, hz]
+    · exact .inr (.inl rfl)
+  have hD : ∀ D ∈ winDs o d, D + 32 < 2 ^ 127 := by
+    unfold cutOk at hok
+    rw [Bool.and_eq_true, List.all_eq_true] at hok
+    intro D hD
+    have := List.all_eq_true.1 (hok.2 _ hw) D hD
+    simpa using this
+  have hrec : ∀ A r v, (A, r, v) ∈ (writeStep env b p st pubIo h c o d).writes → ∃ D ∈ winDs o d,
+      A = (c.eval (env.comap (b + ·))).toNat + D ∧
+      v = (memWord (env.comap (b + ·)) (.write h c o d) A).toNat := by
+    intro A r v hm'
+    obtain ⟨⟨e1, e2⟩, hr, he⟩ := List.mem_map.1 hm'
+    obtain ⟨D, hDm, hrD⟩ := List.mem_map.1 hr
+    simp only [Prod.mk.injEq] at hrD he
+    obtain ⟨rfl, rfl⟩ := hrD
+    obtain ⟨hA, -, hv⟩ := he
+    have hf1 : addrWord c D ∈ memFlat st.state.mem :=
+      List.mem_flatMap.2 ⟨_, List.mem_flatMap.2 ⟨_, hw, List.mem_map.2 ⟨D, hDm, rfl⟩⟩, List.mem_cons_self⟩
+    have hf2 : recWord (wMem (h, c, o, d)) c D ∈ memFlat st.state.mem :=
+      List.mem_flatMap.2 ⟨_, List.mem_flatMap.2 ⟨_, hw, List.mem_map.2 ⟨D, hDm, rfl⟩⟩,
+        List.mem_cons_of_mem _ List.mem_cons_self⟩
+    have hs1 : minStage (memFlatS st.state.mem) (addrWord c D) ≤ h.depth :=
+      minStage_le (List.mem_flatMap.2 ⟨_, hw, List.mem_flatMap.2 ⟨_, List.mem_map.2 ⟨D, hDm, rfl⟩,
+        List.mem_cons_self⟩⟩)
+    have hs2 : minStage (memFlatS st.state.mem) (recWord (wMem (h, c, o, d)) c D) ≤ h.depth :=
+      minStage_le (List.mem_flatMap.2 ⟨_, hw, List.mem_flatMap.2 ⟨_, List.mem_map.2 ⟨D, hDm, rfl⟩,
+        List.mem_cons_of_mem _ List.mem_cons_self⟩⟩)
+    rw [memRoute_staged hp hc hout hf1 hs1] at hA
+    rw [memRoute_staged hp hc hout hf2 hs2, recWord_eval] at hv
+    have hA' : A = (c.eval (env.comap (b + ·))).toNat + D := by
+      rw [← hA]
+      refine addrWord_eval _ _ _ ?_ (by have := hD D hDm; omega)
+      rcases hcb with hz | hz | hz
+      · unfold winDs at hDm; rw [if_pos hz] at hDm; cases hDm
+      · exact .inl hz
+      · exact .inr hz.2
+    exact ⟨D, hDm, hA', by rw [← hv, hA']; rfl⟩
+  refine ⟨fun A r v hm' => ?_, fun A hA hno => ?_⟩
+  · obtain ⟨D, hDm, rfl, rfl⟩ := hrec A r v hm'
+    refine ⟨?_, rfl⟩
+    have := winDs_mod hDm
+    rcases hcb with hz | hz | hz
+    · unfold winDs at hDm; rw [if_pos hz] at hDm; cases hDm
+    · rw [isZeroBase_eval hz]; omega
+    · omega
+  · show (memWord _ _ A).toNat = (memWord _ _ A).toNat
+    rw [write_words _ h c o d hcb A hA]
+    intro D hDm he
+    apply hno 0 (memRoute env b p st pubIo (recWord (wMem (h, c, o, d)) c D))
+    refine List.mem_map.2 ⟨(addrWord c D, recWord (wMem (h, c, o, d)) c D), List.mem_map.2 ⟨D, hDm, rfl⟩, ?_⟩
+    have hf1 : addrWord c D ∈ memFlat st.state.mem :=
+      List.mem_flatMap.2 ⟨_, List.mem_flatMap.2 ⟨_, hw, List.mem_map.2 ⟨D, hDm, rfl⟩⟩, List.mem_cons_self⟩
+    have hs1 : minStage (memFlatS st.state.mem) (addrWord c D) ≤ h.depth :=
+      minStage_le (List.mem_flatMap.2 ⟨_, hw, List.mem_flatMap.2 ⟨_, List.mem_map.2 ⟨D, hDm, rfl⟩,
+        List.mem_cons_self⟩⟩)
+    simp only [Prod.mk.injEq, and_true]
+    rw [memRoute_staged hp hc hout hf1 hs1, addrWord_eval _ _ _ ?_ (by have := hD D hDm; omega), he]
+    rcases hcb with hz | hz | hz
+    · unfold winDs at hDm; rw [if_pos hz] at hDm; cases hDm
+    · exact .inl hz
+    · exact .inr hz.2
+
+/-- **An instance's steps up to a prefix of its cut memory meet their obligations** from any memory
+that is its entry memory, and leave that prefix. -/
+theorem slots_obl {feats : List Feature} {code : ByteArray} {start : Nat} {pubIo : List (BitVec 64)}
+    {w : Nat → BitVec 64} (hsat : (segKey feats code start).Sat pubIo w)
+    {p : SegPlan} (hp : segPlan feats code start = some p) {st : Stuck} (hc : p.cut = some st)
+    (b : Nat) (env : Env) (hrest : KeyRest p.spec pubIo (env.comap (b + ·))) :
+    ∀ (h : Mem), h ∈ memPrefixes st.state.mem → ∀ (pre : Prop) (M : Nat → Nat),
+      (∀ A, A % 32 = 0 → M A = mw (env.comap (b + ·)) (.entry 0) A) →
+      Obl pre M (slotsOf env b p st pubIo h) ∧
+        ∀ A, A % 32 = 0 → lastC M (slotsOf env b p st pubIo h) A = mw (env.comap (b + ·)) h A
+  | .write h c o d, hh, pre, M, hM => by
+    have hh0 : h ∈ memPrefixes st.state.mem :=
+      mem_prefixes_trans hh (List.mem_append_left _ (self_mem_prefixes h))
+    obtain ⟨ih1, ih2⟩ := slots_obl hsat hp hc b env hrest h hh0 pre M hM
+    have hrd := obl_const (pre := ((pre ∧ ∀ s ∈ slotsOf env b p st pubIo h, ReadsOk s) ∧
+        ReadsOk (writeStep env b p st pubIo h c o d)))
+      (readsAt (env.comap (b + ·)) p pubIo (.write h c o d)) (writeStep env b p st pubIo h c o d).C
+      (readsAt_const _ p pubIo _) (fun _ _ => rfl)
+    refine ⟨Obl.append ih1 ⟨fun A hA => (ih2 A hA).symm, fun hpre _ => ?_, hrd.1⟩, fun A hA => ?_⟩
+    · obtain ⟨hcut⟩ := segPlan_spec hp
+      have hr : recsOk p.spec st.state.mem = true := by
+        obtain ⟨-, -, -, -, -, hcut⟩ := segPlan_spec hp
+        rw [hc] at hcut; exact hcut.2.2.2.2.2.2
+      exact writeStep_ok hsat hp hc b env hrest hh (slots_reads hr hh0 hpre.2)
+    · show lastC M (slotsOf env b p st pubIo h ++ _ :: _) A = _
+      rw [FrameMem.lastC_append]
+      exact hrd.2 A hA
+  | .zero, hh, pre, M, hM => by
+    have := root_of_mem hh (fun _ _ _ _ h => by cases h)
+    obtain ⟨-, -, -, -, -, hcut⟩ := segPlan_spec hp
+    rw [hc] at hcut
+    have hroot := hcut.2.2.2.2.2.1
+    unfold cutOk at hroot
+    rw [Bool.and_eq_true, decide_eq_true_eq] at hroot
+    rw [hroot.1] at this; cases this
+  | .entry e, hh, pre, M, hM => by
+    have := root_of_mem hh (fun _ _ _ _ h => by cases h)
+    obtain ⟨-, -, -, -, -, hcut⟩ := segPlan_spec hp
+    rw [hc] at hcut
+    have hroot := hcut.2.2.2.2.2.1
+    unfold cutOk at hroot
+    rw [Bool.and_eq_true, decide_eq_true_eq] at hroot
+    rw [hroot.1] at this
+    cases this
+    exact obl_const _ M (readsAt_const _ p pubIo _) hM
+
+/-- **One instance's steps meet their obligations** from any memory that is its entry memory, leave
+the memory it hands on (`instOut`), and with every read right satisfy `MemsHold`. -/
+theorem inst_obl {feats : List Feature} {code : ByteArray} {start : Nat} {pubIo : List (BitVec 64)}
+    {w : Nat → BitVec 64} (hsat : (segKey feats code start).Sat pubIo w)
+    {p : SegPlan} (hp : segPlan feats code start = some p)
+    (b : Nat) (env : Env) (hrest : KeyRest p.spec pubIo (env.comap (b + ·))) (pre : Prop) (M : Nat → Nat)
+    (hM : ∀ A, A % 32 = 0 → M A = mw (env.comap (b + ·)) (.entry 0) A) :
+    Obl pre M (instSteps env b p pubIo) ∧
+      (∀ A, A % 32 = 0 → lastC M (instSteps env b p pubIo) A = mw (env.comap (b + ·)) (instOut p) A) ∧
+      ((∀ s ∈ instSteps env b p pubIo, ReadsOk s) → MemsHold p.spec pubIo (env.comap (b + ·))) := by
+  obtain ⟨-, -, -, -, -, hcut⟩ := segPlan_spec hp
+  unfold instSteps instOut
+  cases hc : p.cut with
+  | some st =>
+    rw [hc] at hcut
+    have hr := hcut.2.2.2.2.2.2
+    have hs := slots_obl hsat hp hc b env hrest st.state.mem (self_mem_prefixes _) (pre ∧ ReadsOk (⟨[], [], mw (env.comap (b + ·)) (.entry 0), mw (env.comap (b + ·)) (.entry 0)⟩ : Step Nat)) _
+      (fun _ _ => rfl)
+    refine ⟨⟨fun A hA => (hM A hA).symm, fun _ _ => ⟨fun A r v h => (by cases h), fun _ _ _ => rfl⟩, hs.1⟩,
+      hs.2, fun hall => ?_⟩
+    have hm := slots_reads hr (self_mem_prefixes _) (fun s hs' => hall s (List.mem_cons_of_mem _ hs'))
+    intro j h' be d hj ha
+    have hx := List.all_eq_true.1 hr _ (List.mem_of_getElem? hj)
+    simp only at hx
+    split at hx
+    · rename_i g hg
+      rw [Mem.beqP_eq, decide_eq_true_eq] at hx
+      subst hx
+      have hd : g.depth ≤ st.state.mem.depth := by
+        have := (List.getElem?_eq_some_iff.1 hg).1
+        rw [length_prefixes] at this; omega
+      exact hm j g be d hj hd ha
+    · cases hx
+  | none =>
+    rw [hc] at hcut
+    have hsn := hcut.2.2
+    have hs := obl_const (pre := pre ∧ ReadsOk ⟨[], [], mw (env.comap (b + ·)) (.entry 0), mw (env.comap (b + ·)) (.entry 0)⟩)
+      (readsAt (env.comap (b + ·)) p pubIo (.entry 0)) _ (readsAt_const _ p pubIo _) (fun _ _ => rfl)
+    refine ⟨⟨fun A hA => (hM A hA).symm, fun _ _ => ⟨fun A r v h => (by cases h), fun _ _ _ => rfl⟩, hs.1⟩,
+      hs.2, fun hall => ?_⟩
+    intro j h' be d hj ha
+    have hx := List.all_eq_true.1 hsn _ (List.mem_of_getElem? hj)
+    simp only [Mem.beqP_eq, decide_eq_true_eq] at hx
+    subst hx
+    exact hall _ (List.mem_cons_of_mem _ (mem_readsAt _ p pubIo hj)) _ _ List.mem_cons_self ha
+
+/-! ## The frame -/
+
+/-- A step with the table's words read before its writes set to zero. -/
+def stripStep (s : Step Nat) : Step Nat := { s with writes := s.writes.map fun r => (r.1, 0, r.2.2) }
+
+theorem writesOk_strip {s : Step Nat} (h : WritesOk (stripStep s)) : WritesOk s := by
+  refine ⟨fun A r v hm => h.1 A 0 v (List.mem_map.2 ⟨(A, r, v), hm, rfl⟩), fun A hA hno => h.2 A hA ?_⟩
+  intro r v hm
+  obtain ⟨⟨A', r', v'⟩, hm', he⟩ := List.mem_map.1 hm
+  simp only [Prod.mk.injEq] at he
+  obtain ⟨rfl, -, rfl⟩ := he
+  exact hno r' v' hm'
+
+theorem obl_strip {pre : Prop} : ∀ {M : Nat → Nat} {l : List (Step Nat)}, Obl pre M (l.map stripStep) → Obl pre M l
+  | _, [], _ => trivial
+  | _, _ :: _, ⟨h1, h2, h3⟩ => ⟨h1, fun hp hr => writesOk_strip (h2 hp hr), obl_strip h3⟩
+
+theorem obl_of_strip {pre : Prop} {l l' : List (Step Nat)} {M : Nat → Nat} (he : l.map stripStep = l'.map stripStep)
+    (h : Obl pre M l') : Obl pre M l := by
+  refine obl_strip (he ▸ ?_)
+  clear he
+  induction l' generalizing pre M with
+  | nil => trivial
+  | cons s l' ih =>
+    obtain ⟨h1, h2, h3⟩ := h
+    refine ⟨h1, fun hp hr => ⟨?_, ?_⟩, ih h3⟩
+    · intro A r v hm
+      obtain ⟨⟨A', r', v'⟩, hm', he⟩ := List.mem_map.1 hm
+      simp only [Prod.mk.injEq] at he
+      obtain ⟨rfl, -, rfl⟩ := he
+      exact (h2 hp hr).1 A' r' v' hm'
+    · intro A hA hno
+      refine (h2 hp hr).2 A hA fun r v hm => ?_
+      exact hno 0 v (List.mem_map.2 ⟨(A, r, v), hm, rfl⟩)
+
+/-- **The frame's table discharges every instance's memory records.** For accepted instances `ss`
+(each a stage and its template's plan) of a frame that runs `code`, whose snapshots are linked as
+`SegChain.Link.mem` states (each next snapshot the memory at the cut, `hlink`) and whose first
+snapshot is empty (`h0`): if the frame's table steps are the instances' steps (`instSteps`: each
+instance's reads and writes in program order, its records as the receiver reads them through the
+route map) up to the table's own words read before each write (`hsteps`), and the table is valid
+over them (`hv`; other frames' accesses on other keys, `hother`; zero initial entries for the
+frame's keys or none, `hinit`), then every instance whose public words pass the receiver's other
+checks (`hrest`) satisfies `KeyHyp`.
 
 Who discharges the hypotheses: `hacc` and `hplan` the instances' proofs and the receiver's key
 derivation; `hlink` and `h0` the frame's snapshots, as `SegChain` and `segStmt` state them; `hrest`
-the links, call data and storage checks of each instance; `hsegs` the receiver, which builds the
-table's records from the instances' public words and route maps; `hv` the table's proof
-(`SlabMemory.MemLayout.holds_of_sat`), `hother` the frame index in the table's keys, `hinit` the
-table's zero cells. -/
+the links, call data and storage checks of each instance; `hsteps` the receiver, which builds the
+table's records from the instances' public words and route maps, in this order; `hv` the table's
+proof (`SlabMemory.MemLayout.holds_of_sat`), `hother` the frame index in the table's keys, `hinit`
+the table's zero cells. -/
 theorem chain_mems {feats : List Feature} {code : ByteArray} {env : Env}
-    (hcode : env.ctx.code = code) (hf : ∀ f ∈ feats, f.get env.ctx.block.rules.opcodes = true)
     (ss : List (Stage × SegPlan))
     (hacc : ∀ x ∈ ss, ∃ w, (segKey feats code x.1.start).Sat x.1.pubIo w)
     (hplan : ∀ x ∈ ss, segPlan feats code x.1.start = some x.2)
     (hlink : ∀ i (h : i + 1 < ss.length), ∃ st, ss[i].2.cut = some st ∧
       env.mem ss[i + 1].1.base = st.state.mem.byte (env.comap (ss[i].1.base + ·)))
     (h0 : ∀ h : 0 < ss.length, env.mem ss[0].1.base = fun _ => 0)
-    (hrest : ∀ x ∈ ss, MemsHold x.2.spec x.1.pubIo (env.comap (x.1.base + ·)) →
-      KeyHyp x.2.spec x.1.pubIo (env.comap (x.1.base + ·)))
+    (hrest : ∀ x ∈ ss, KeyRest x.2.spec x.1.pubIo (env.comap (x.1.base + ·)))
     {K : Type} [DecidableEq K] (key : Nat → K) (hkey : Function.Injective key)
-    (segs : List (FrameMem.SegRecs Nat)) (hlen : segs.length = ss.length)
-    (hsegs : ∀ i (h : i < segs.length), segs[i].1 = stageReads (ss[i]'(by omega)).2 (ss[i]'(by omega)).1.pubIo ∧
-      segs[i].2.map (fun r => (r.1, r.2.2)) =
-        stageWrites env (ss[i]'(by omega)).1.base (ss[i]'(by omega)).2 (ss[i]'(by omega)).1.pubIo)
+    (steps : List (Step Nat))
+    (hsteps : steps.map stripStep = (ss.flatMap fun x => instSteps env x.1.base x.2 x.1.pubIo).map stripStep)
     {init fin : List (K × Nat)} {t0 : Nat} {other : List (Dsig.Piop.MemCheck.Access K Nat)}
-    (hv : Dsig.Piop.MemCheck.Valid init (FrameMem.accs t0 (FrameMem.frameOps key segs) ++ other) fin)
+    (hv : Dsig.Piop.MemCheck.Valid init (FrameMem.accs t0 (FrameMem.frameOps key steps) ++ other) fin)
     (hother : ∀ a ∈ other, ∀ A, a.key ≠ key A)
     (hinit : ∀ A, Dsig.Piop.MemCheck.lookup init (key A) = none ∨
       Dsig.Piop.MemCheck.lookup init (key A) = some 0) :
     ∀ x ∈ ss, KeyHyp x.2.spec x.1.pubIo (env.comap (x.1.base + ·)) := by
-  let E : Nat → Nat → Nat := fun i A =>
-    if h : i < ss.length then (memWord (env.comap (ss[i].1.base + ·)) (.entry 0) A).toNat else 0
-  let C : Nat → Nat → Nat := fun i A =>
-    if h : i < ss.length then
-      match ss[i].2.cut with
-      | some st => (memWord (env.comap (ss[i].1.base + ·)) st.state.mem A).toNat
-      | none => E i A
-    else 0
-  have hE0 : ∀ A, A % 32 = 0 → E 0 A = 0 := by
-    intro A _
-    simp only [E]
-    split
-    · rename_i h
-      exact memWord_entry_zero (by show env.mem (ss[0].1.base + 0) = _; rw [Nat.add_zero, h0 h]) A
-    · rfl
-  have hand : ∀ i, i + 1 < segs.length → ∀ A, A % 32 = 0 → E (i + 1) A = C i A := by
-    intro i hi A _
-    obtain ⟨st, hc, hm⟩ := hlink i (by omega)
-    simp only [E, C, dif_pos (show i + 1 < ss.length by omega), dif_pos (show i < ss.length by omega), hc]
-    rw [memWord_entry_of (by show env.mem (ss[i + 1].1.base + 0) = _; rw [Nat.add_zero, hm])]
-  have hseg : ∀ i (hi : i < segs.length),
-      (∀ A v, (A, v) ∈ segs[i].1 → A % 32 = 0 → E i A = v) →
-      (∀ A r v, (A, r, v) ∈ segs[i].2 → A % 32 = 0 ∧ C i A = v) ∧
-      (∀ A, A % 32 = 0 → (∀ r v, (A, r, v) ∉ segs[i].2) → C i A = E i A) := by
-    intro i hi hrd
-    have hi' : i < ss.length := by omega
-    have hx : ss[i] ∈ ss := List.getElem_mem hi'
-    obtain ⟨w, hsat⟩ := hacc _ hx
-    obtain ⟨hr1, hw1⟩ := hsegs i hi
-    have hreads : ∀ A v, (A, v) ∈ stageReads ss[i].2 ss[i].1.pubIo → A % 32 = 0 →
-        (memWord (env.comap (ss[i].1.base + ·)) (.entry 0) A).toNat = v := by
-      intro A v hm hA
-      have := hrd A v (by rw [hr1]; exact hm) hA
-      simpa [E, dif_pos hi'] using this
-    have hsw := (stage_writes hsat (hplan _ hx) ss[i].1.base env hcode hf (hrest _ hx) hreads).2
-    have hmemW : ∀ A r v, (A, r, v) ∈ segs[i].2 →
-        (A, v) ∈ stageWrites env ss[i].1.base ss[i].2 ss[i].1.pubIo := by
-      intro A r v hm
-      rw [← hw1]; exact List.mem_map.2 ⟨(A, r, v), hm, rfl⟩
-    cases hc : ss[i].2.cut with
-    | none =>
-      have hnil : stageWrites env ss[i].1.base ss[i].2 ss[i].1.pubIo = [] := by
-        unfold stageWrites; rw [hc]
-      refine ⟨fun A r v hm => ?_, fun A _ _ => ?_⟩
-      · have := hmemW A r v hm; rw [hnil] at this; cases this
-      · simp only [C, dif_pos hi', hc]
-    | some st =>
-      obtain ⟨hw, hcov⟩ := hsw st hc
-      refine ⟨fun A r v hm => ?_, fun A hA hno => ?_⟩
-      · obtain ⟨hA, hv⟩ := hw A v (hmemW A r v hm)
-        refine ⟨hA, ?_⟩
-        simp only [C, dif_pos hi', hc]
-        exact hv
-      · have hno' : ∀ v, (A, v) ∉ stageWrites env ss[i].1.base ss[i].2 ss[i].1.pubIo := by
-          intro v hm
-          rw [← hw1] at hm
-          obtain ⟨⟨A', r, v'⟩, hm', he⟩ := List.mem_map.1 hm
-          simp only [Prod.mk.injEq] at he
-          obtain ⟨rfl, rfl⟩ := he
-          exact hno r v' hm'
-        simp only [C, E, dif_pos hi', hc]
-        rw [hcov A hA hno']
-  have hreads := FrameMem.frame_reads key hkey 0 segs E C hv hother hinit hE0 hand hseg
+  -- the obligations over the instances, from a memory that is the first instance's entry memory
+  have hobl : ∀ (l : List (Stage × SegPlan)) (pre : Prop) (M : Nat → Nat), (∀ x ∈ l, x ∈ ss) →
+      (∀ i (h : i + 1 < l.length), ∃ st, l[i].2.cut = some st ∧
+        env.mem l[i + 1].1.base = st.state.mem.byte (env.comap (l[i].1.base + ·))) →
+      (∀ h : 0 < l.length, ∀ A, A % 32 = 0 → M A = mw (env.comap (l[0].1.base + ·)) (.entry 0) A) →
+      Obl pre M (l.flatMap fun x => instSteps env x.1.base x.2 x.1.pubIo) := by
+    intro l
+    induction l with
+    | nil => intro _ _ _ _ _; trivial
+    | cons x l ih =>
+      intro pre M hsub hl hM
+      have hx := hsub x List.mem_cons_self
+      obtain ⟨w, hsat⟩ := hacc x hx
+      have hi := inst_obl hsat (hplan x hx) x.1.base env (hrest x hx) pre M (hM (by simp))
+      rw [List.flatMap_cons]
+      refine Obl.append hi.1 (ih _ _ (fun y hy => hsub y (List.mem_cons_of_mem _ hy))
+        (fun i h => hl (i + 1) (by simp; omega)) fun h A hA => ?_)
+      obtain ⟨st, hc, hm⟩ := hl 0 (by simp; omega)
+      rw [hi.2.1 A hA]
+      simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hc hm
+      unfold mw instOut
+      rw [hc]
+      show (memWord _ _ A).toNat = (memWord _ _ A).toNat
+      rw [memWord_entry_of (env' := env.comap (l[0].1.base + ·)) (h := st.state.mem)
+        (by show env.mem (l[0].1.base + 0) = _; rw [Nat.add_zero, hm])]
+  have hall := hobl ss True (fun _ => 0) (fun _ h => h) hlink (fun h A _ => by
+    show 0 = (memWord _ _ A).toNat
+    rw [memWord_entry_zero (by show env.mem (ss[0].1.base + 0) = _; rw [Nat.add_zero, h0 h])])
+  have hreads := FrameMem.frame_reads key hkey 0 steps hv hother hinit (obl_of_strip hsteps hall)
   intro x hx
-  obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.1 hx
-  have hi' : i < segs.length := by omega
-  obtain ⟨w, hsat⟩ := hacc _ hx
-  obtain ⟨hr1, -⟩ := hsegs i hi'
-  refine (stage_writes hsat (hplan _ hx) ss[i].1.base env hcode hf (hrest _ hx) fun A v hm hA => ?_).1
-  have := hreads i hi' A v (by rw [hr1]; exact hm) hA
-  simpa [E, dif_pos hi] using this
+  obtain ⟨w, hsat⟩ := hacc x hx
+  refine (hrest x hx).hyp ((inst_obl hsat (hplan x hx) x.1.base env (hrest x hx) True _ (fun _ _ => rfl)).2.2 ?_)
+  · intro s hs
+    have hs' : stripStep s ∈ steps.map stripStep := by
+      rw [hsteps]; exact List.mem_map.2 ⟨s, List.mem_flatMap.2 ⟨x, hx, hs⟩, rfl⟩
+    obtain ⟨t, ht, he⟩ := List.mem_map.1 hs'
+    have := hreads t ht
+    intro A v hm hA
+    have e1 : t.reads = s.reads := by have h' := congrArg (fun x : Step Nat => x.reads) he; exact h'
+    have e2 : t.E = s.E := by have h' := congrArg (fun x : Step Nat => x.E) he; exact h'
+    rw [← e2]; exact this A v (e1 ▸ hm) hA
 
-#assert_std_axioms memWord_cut readOff_eval recWord_eval addrWord_eval basesOk_of_mem stage_writes chain_mems
+#assert_std_axioms write_words memRoute_staged slots_reads writeStep_ok slots_obl inst_obl chain_mems
 
 end Dreggference.Evm.Seg
