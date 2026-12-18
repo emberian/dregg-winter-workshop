@@ -616,7 +616,7 @@ fn wired_transcript(protocol: &[u8], statement: &Digest, hint_bytes: &[u8]) -> B
 /// included): one committed `Keccak-GKR`, the wiring sumcheck, and one `BinPcs` opening for the
 /// GKR boundary and wiring claims. The transcript `t` must already bind the public statement.
 pub fn prove_wired_calls(calls: &[Call], inputs: &[State], t: &mut BinTranscript) -> Result<(BatchCommitProof, WiringProof), TickError> {
-    prove_wired_calls_at(calls, inputs, BinTarget::Qrom128, t)
+    prove_wired_calls_at(calls, inputs, BinTarget::Qrom128, dsig_binfield::Destination::Offchain, t)
 }
 
 /// [`prove_wired_calls`] with the `BinPcs` opening at soundness target `target`.
@@ -624,13 +624,14 @@ pub fn prove_wired_calls_at(
     calls: &[Call],
     inputs: &[State],
     target: BinTarget,
+    dest: dsig_binfield::Destination,
     t: &mut BinTranscript,
 ) -> Result<(BatchCommitProof, WiringProof), TickError> {
     let instances = inputs.len();
     if !instances.is_power_of_two() || instances < 4 {
         return Err(TickError::WitnessShape(0));
     }
-    let (_, batch, wiring) = prove_committed_with(Variant::Keccak24, inputs, target, dsig_binfield::Destination::Offchain, t, |t, words, _| {
+    let (_, batch, wiring) = prove_committed_with(Variant::Keccak24, inputs, target, dest, t, |t, words, _| {
         let (proof, claim) = wiring::prove(calls, words, instances, t)?;
         Ok::<_, TickError>((vec![claim], proof))
     })?;
@@ -645,7 +646,7 @@ pub fn verify_wired_calls(
     wiring_proof: &WiringProof,
     t: &mut BinTranscript,
 ) -> Result<(), TickError> {
-    verify_wired_calls_at(calls, instances, BinTarget::Qrom128, batch, wiring_proof, t)
+    verify_wired_calls_at(calls, instances, BinTarget::Qrom128, dsig_binfield::Destination::Offchain, batch, wiring_proof, t)
 }
 
 /// Verify [`prove_wired_calls_at`]: the opening must meet `target`.
@@ -653,11 +654,12 @@ pub fn verify_wired_calls_at(
     calls: &[Call],
     instances: usize,
     target: BinTarget,
+    dest: dsig_binfield::Destination,
     batch: &BatchCommitProof,
     wiring_proof: &WiringProof,
     t: &mut BinTranscript,
 ) -> Result<(), TickError> {
-    verify_committed_with(Variant::Keccak24, instances, target, dsig_binfield::Destination::Offchain, &batch.commitment, batch, t, |t| {
+    verify_committed_with(Variant::Keccak24, instances, target, dest, &batch.commitment, batch, t, |t| {
         Ok::<_, TickError>(vec![wiring::verify(calls, instances, wiring_proof, t)?])
     })
 }

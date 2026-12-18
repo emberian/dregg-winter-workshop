@@ -3,7 +3,10 @@
 //! [`dsig_agg::leanxmss`], at `Classical128` and `Qrom128`.
 //!
 //! `cargo run --release -p dsig-agg --example bench_leanxmss -- [signatures] [reps]`
-//! (default `700 3`; `DSIG_THREADS` sets the threads).
+//! (default `700 3`; `DSIG_THREADS` sets the threads; `BENCH_TARGETS` a comma-separated list of
+//! `classical128`, `qrom128`, `common128`, `everyday80`, default the first two; `BENCH_DEST`
+//! `offchain` (default) or `chain`). `common128` is leanVM's accounting, for the same workload
+//! measured with leanVM's own aggregator on the same box.
 //!
 //! This crate verifies leanXMSS but does not sign, so the batch is the five reference signers of
 //! `tests/vectors/leanxmss/aggregate/signers5.bin`, traced once and repeated: copy `c` of claim
@@ -18,7 +21,7 @@ use std::time::Instant;
 use dsig_agg::leanxmss::{AggregateProof, AggregateStatement, PublicKey, SIG_SIZE, Signature, VERIFY_PERMUTATIONS, trace_aggregate};
 use dsig_agg::symphony_tick::{prove_wired_calls_at, verify_wired_calls_at};
 use dsig_agg::wiring::{Call, Seg};
-use dsig_binfield::BinTarget;
+use dsig_binfield::{BinTarget, Destination};
 use dsig_field::keccak::hash_leaf;
 
 fn main() {
@@ -67,24 +70,40 @@ fn main() {
         "leanXMSS aggregate: {signatures} signatures, {permutations} permutations, {instances} instances, threads {}, reps {reps} (min)",
         dsig_field::par::threads()
     );
-    for target in [BinTarget::Classical128, BinTarget::Qrom128] {
+    let targets: Vec<BinTarget> = std::env::var("BENCH_TARGETS")
+        .unwrap_or_else(|_| "classical128,qrom128".into())
+        .split(',')
+        .map(|t| match t.trim() {
+            "classical128" => BinTarget::Classical128,
+            "qrom128" => BinTarget::Qrom128,
+            "common128" => BinTarget::Common128,
+            "everyday80" => BinTarget::Everyday80,
+            t => panic!("target {t}"),
+        })
+        .collect();
+    let dest = match std::env::var("BENCH_DEST").as_deref() {
+        Ok("chain") => Destination::Chain,
+        Ok("offchain") | Err(_) => Destination::Offchain,
+        Ok(d) => panic!("destination {d}"),
+    };
+    for target in targets {
         let mut best = f64::MAX;
         let mut proof = None;
         for _ in 0..reps {
             let mut t = stmt.transcript(&hints);
             let start = Instant::now();
-            let p = prove_wired_calls_at(&calls, &inputs, target, &mut t).expect("prove");
+            let p = prove_wired_calls_at(&calls, &inputs, target, dest, &mut t).expect("prove");
             best = best.min(start.elapsed().as_secs_f64());
             proof = Some(p);
         }
         let (batch, wiring) = proof.unwrap();
         let mut t = stmt.transcript(&hints);
         let start = Instant::now();
-        verify_wired_calls_at(&calls, instances, target, &batch, &wiring, &mut t).expect("verifies");
+        verify_wired_calls_at(&calls, instances, target, dest, &batch, &wiring, &mut t).expect("verifies");
         let verify_ms = start.elapsed().as_secs_f64() * 1e3;
         let sizes = AggregateProof { hints: hints.clone(), batch, wiring }.bytes();
         println!(
-            "{target:?}: prove {:9.1} ms ({:8.0} perm/s), verify {verify_ms:6.1} ms, proof {} B (hints {}, gkr {}, pcs {}, wiring {})",
+            "{target:?} {dest:?}: prove {:9.1} ms ({:8.0} perm/s), verify {verify_ms:6.1} ms, proof {} B (hints {}, gkr {}, pcs {}, wiring {})",
             best * 1e3,
             permutations as f64 / best,
             sizes.total(),
