@@ -1167,6 +1167,13 @@ impl<P: ApprovedHidingPayload> HiddenProof<P> {
     }
 }
 
+/// The prover's `Masks` refusal, naming in test builds the step that refused.
+fn masks_at<E>(_step: &str) -> crate::zk::ZkSlabError<E> {
+    #[cfg(test)]
+    eprintln!("run_coprocessor_prover: Masks at {_step}");
+    crate::zk::ZkSlabError::Masks
+}
+
 /// Single-source hiding coprocessor prover execution shared by [`crate::zk::ZkSlabProver::run_hidden`]
 /// and external hiding slab backends (e.g. `SLBZ` v2).
 ///
@@ -1184,32 +1191,36 @@ pub fn run_coprocessor_prover<C: Coprocessor>(
 ) -> Result<(HiddenProof<C::Proof>, Vec<(Vec<BinExt>, Hid)>, Vec<SparseQuery>), crate::zk::ZkSlabError<C::Error>> {
     let shape = c.hidden_shape(bits.layout);
     if pads.len() < shape.slots() {
-        return Err(crate::zk::ZkSlabError::Masks);
+        return Err(masks_at("pads"));
     }
     let mut replay = t.clone();
     let mut tx = Tx::padded(t, &pads[..shape.sends]);
     let (inner, true_claims) = c.prove_in(bits, rng, &mut tx).map_err(crate::zk::ZkSlabError::Coprocessor)?;
     if !tx.used_exactly(shape.sends) || !inner.matches_hidden_shape(shape) {
-        return Err(crate::zk::ZkSlabError::Masks);
+        #[cfg(test)]
+        eprintln!("sends {} payload {:?} products {} used {}", shape.sends, inner.payload_field_count(), shape.products, tx.used_exactly(shape.sends));
+        return Err(masks_at("shape"));
     }
     let mut rec = Recorder::prover(base, shape, pads);
     let hidden = c.verify_in(bits.layout, &inner, &mut rec, &mut replay).map_err(crate::zk::ZkSlabError::Coprocessor)?;
     if t.clone().challenge_ext() != replay.clone().challenge_ext() {
-        return Err(crate::zk::ZkSlabError::Masks);
+        return Err(masks_at("transcript"));
     }
     let same = hidden.len() == true_claims.len()
         && hidden.iter().zip(&true_claims).all(|((z, v), (tz, tv))| z == tz && v.eval(|s| pads[s - base]) == *tv);
     if !same {
-        return Err(crate::zk::ZkSlabError::Masks);
+        #[cfg(test)]
+        eprintln!("claims {} true {} points {:?}", hidden.len(), true_claims.len(), hidden.iter().zip(&true_claims).map(|((z, v), (tz, tv))| (z == tz, v.eval(|s| pads[s - base]) == *tv)).collect::<Vec<_>>());
+        return Err(masks_at("claims"));
     }
-    let ((products, cross, opened), queries) = rec.seal_prover(t).ok_or(crate::zk::ZkSlabError::Masks)?;
+    let ((products, cross, opened), queries) = rec.seal_prover(t).ok_or_else(|| masks_at("seal"))?;
     let fails = queries.iter().any(|q| {
         q.terms.iter().fold(BinExt::ZERO, |acc, &(slot, coeff)| acc + coeff * pads[slot - base]) != q.value
     });
     #[cfg(test)]
     let fails = fails && !KEEP_FALSE.get();
     if fails {
-        return Err(crate::zk::ZkSlabError::Masks);
+        return Err(masks_at("queries"));
     }
     Ok((HiddenProof { inner, products, cross, opened }, hidden, queries))
 }
