@@ -1,0 +1,132 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Three DIF layers of dsig_sidecar::domain::FoldDomain::fft_layers in one pass over a chunk of a
+// codeword (the butterflies of sidecar_ecfft_layer.comp at half-blocks 2^h, 2^(h-1), 2^(h-2)):
+// thread k owns slot k % slots of the eight scalars lo + i s, i < 8, s = 2^(h-2), of block
+// b = q >> (h-2), lo = b 2^(h+1) + (q mod s), q = k / slots; it loads them once, runs
+//   layer h:     (i, i + 4), i < 4, twiddles of block (chunk_first >> (h+1)) + b,
+//   layer h - 1: (i, i + 2) within each half, blocks (chunk_first >> h) + 2b + half,
+//   layer h - 2: (i, i + 1) within each quarter, blocks (chunk_first >> (h-1)) + 4b + quarter,
+// and stores them once: a third of the memory traffic of three single-layer passes.
+// Twiddles: layer 0's table in Tw*a; layers s >= 1 in Tw*b at element offset
+// 2^(n-1) - 2^(n-s), n = log_size.
+
+#include "include/montfp.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Data { uvec4 data[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Tw0a { uvec4 tw0a[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Tw0b { uvec4 tw0b[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Tw1a { uvec4 tw1a[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Tw1b { uvec4 tw1b[]; };
+
+layout(push_constant) uniform Push {
+    // Half-block log2 of the pass's top layer within the codeword (h >= 2).
+    uint h;
+    // Domain layer of the codeword's lowest layer (the pass runs domain layers layer + h ..
+    // layer + h - 2).
+    uint layer;
+    uint log_size;
+    uint chunk_first;
+    uint threads;
+    uint slots;
+    uint symmetric;
+    uint pad0;
+} pc;
+
+#define VECS (FP_LIMBS / 4)
+
+void load(uint e, out uint x[FP_LIMBS]) {
+    [[unroll]] for (int v = 0; v < VECS; ++v) {
+        uvec4 w = data[e * VECS + v];
+        x[4 * v] = w.x;
+        x[4 * v + 1] = w.y;
+        x[4 * v + 2] = w.z;
+        x[4 * v + 3] = w.w;
+    }
+}
+
+void store(uint e, uint x[FP_LIMBS]) {
+    [[unroll]] for (int v = 0; v < VECS; ++v) {
+        data[e * VECS + v] = uvec4(x[4 * v], x[4 * v + 1], x[4 * v + 2], x[4 * v + 3]);
+    }
+}
+
+void tw_load(uint l, uint g, bool second, out uint x[FP_LIMBS]) {
+    uint idx = l == 0u ? g : ((1u << (pc.log_size - 1u)) - (1u << (pc.log_size - l))) + g;
+    [[unroll]] for (int v = 0; v < VECS; ++v) {
+        uvec4 w;
+        if (l == 0u) {
+            w = second ? tw1a[idx * VECS + v] : tw0a[idx * VECS + v];
+        } else {
+            w = second ? tw1b[idx * VECS + v] : tw0b[idx * VECS + v];
+        }
+        x[4 * v] = w.x;
+        x[4 * v + 1] = w.y;
+        x[4 * v + 2] = w.z;
+        x[4 * v + 3] = w.w;
+    }
+}
+
+// (u, x) -> (u + t0 x, u + t1 x) with t1 = -t0 on a symmetric domain.
+void butterfly(inout uint u[FP_LIMBS], inout uint x[FP_LIMBS], uint l, uint g) {
+    uint t0[FP_LIMBS];
+    tw_load(l, g, false, t0);
+    uint w0[FP_LIMBS];
+    fp_mul(x, t0, w0);
+    uint r1[FP_LIMBS];
+    if (pc.symmetric != 0u) {
+        fp_sub(u, w0, r1);
+    } else {
+        uint t1[FP_LIMBS];
+        tw_load(l, g, true, t1);
+        uint w1[FP_LIMBS];
+        fp_mul(x, t1, w1);
+        fp_add(u, w1, r1);
+    }
+    fp_add(u, w0, u);
+    x = r1;
+}
+
+void pass(uint k) {
+    uint slot = k % pc.slots;
+    uint q = k / pc.slots;
+    uint lg = pc.h - 2u;
+    uint s = 1u << lg;
+    uint b = q >> lg;
+    uint lo = b * (8u << lg) + (q & (s - 1u));
+    uint e[8][FP_LIMBS];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        load((lo + i * s) * pc.slots + slot, e[i]);
+    }
+    uint l = pc.layer + pc.h;
+    uint g2 = (pc.chunk_first >> (pc.h + 1u)) + b;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        butterfly(e[i], e[i + 4u], l, g2);
+    }
+    uint g1 = (pc.chunk_first >> pc.h) + 2u * b;
+    [[unroll]] for (uint half_ = 0u; half_ < 2u; ++half_) {
+        [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+            butterfly(e[4u * half_ + i], e[4u * half_ + i + 2u], l - 1u, g1 + half_);
+        }
+    }
+    uint g0 = (pc.chunk_first >> (pc.h - 1u)) + 4u * b;
+    [[unroll]] for (uint quarter = 0u; quarter < 4u; ++quarter) {
+        butterfly(e[2u * quarter], e[2u * quarter + 1u], l - 2u, g0 + quarter);
+    }
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        store((lo + i * s) * pc.slots + slot, e[i]);
+    }
+}
+
+// Grid-stride: the dispatch may be capped below one thread per item.
+void main() {
+    uint stride = gl_NumWorkGroups.x * 64u;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.threads; i += stride) {
+        pass(i);
+    }
+}

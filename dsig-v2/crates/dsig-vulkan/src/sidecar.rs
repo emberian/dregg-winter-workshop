@@ -38,6 +38,8 @@ struct FieldKernels {
     limbs32: usize,
     ops: Kernel,
     layer: Kernel,
+    /// Three layers a pass.
+    radix8: Kernel,
     leaf: Kernel,
     gkr_weights: Kernel,
     gkr_phase: Kernel,
@@ -66,6 +68,7 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
             limbs32: 8,
             ops: Kernel::SidecarFpOpsFp25519,
             layer: Kernel::SidecarEcfftLayerFp25519,
+            radix8: Kernel::SidecarEcfftRadix8Fp25519,
             leaf: Kernel::SidecarLeafFp25519,
             gkr_weights: Kernel::SidecarGkrWeightsFp25519,
             gkr_phase: Kernel::SidecarGkrPhaseFp25519,
@@ -95,6 +98,7 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
             limbs32: 12,
             ops: Kernel::SidecarFpOpsBls381,
             layer: Kernel::SidecarEcfftLayerBls381,
+            radix8: Kernel::SidecarEcfftRadix8Bls381,
             leaf: Kernel::SidecarLeafBls381,
             gkr_weights: Kernel::SidecarGkrWeightsBls381,
             gkr_phase: Kernel::SidecarGkrPhaseBls381,
@@ -472,15 +476,20 @@ impl GpuBaseFold {
         let (t0a, t0b) = (&dom.tw0[0], &dom.tw0[1]);
         let (t1a, t1b) = dom.tw1.as_ref().map_or((t0a, t0b), |t| (&t[0], &t[1]));
         let symmetric = dom.tw1.is_none() as u32;
-        // The lowest layers in shared-memory tiles, the ones above one pass each.
+        // The lowest layers in shared-memory tiles, the ones above three a pass, and the one or two
+        // left one a pass.
         let tile_scalars = k.tile_elems / slots;
         let tiled = if chunk_scalars >= tile_scalars { live.min(tile_scalars.trailing_zeros() as usize) } else { 0 };
-        for h in (tiled..live).rev() {
-            let threads = (chunk_scalars / 2) * slots;
+        let mut top = live;
+        while top > tiled {
+            let h = top - 1;
+            let three = h >= tiled + 2;
+            let (kernel, threads, pass_layer) =
+                if three { (k.radix8, (chunk_scalars / 8) * slots, layer) } else { (k.layer, (chunk_scalars / 2) * slots, layer + h) };
             for (c, buf) in bufs.iter().enumerate() {
                 let push = [
                     h as u32,
-                    (layer + h) as u32,
+                    pass_layer as u32,
                     dom.log_size as u32,
                     to_u32(c * chunk_scalars, "chunk")?,
                     to_u32(threads, "threads")?,
@@ -488,8 +497,9 @@ impl GpuBaseFold {
                     symmetric,
                     0,
                 ];
-                steps.push(Step::Dispatch8(k.layer, vec![buf, t0a, t0b, t1a, t1b], push, groups(dev, threads)?));
+                steps.push(Step::Dispatch8(kernel, vec![buf, t0a, t0b, t1a, t1b], push, groups(dev, threads)?));
             }
+            top -= if three { 3 } else { 1 };
         }
         if tiled > 0 {
             let tiles = chunk_scalars / tile_scalars;
@@ -762,10 +772,13 @@ pub struct GkrGpuStats {
     /// Jobs (submissions) of weights, phase tables and rounds, and their wall time.
     pub jobs: u64,
     pub job_ms: f64,
-    /// Wall time and device time (GPU timestamps) of the jobs by kind: weight and phase tables,
-    /// round sums and folds, downloads of tables, an opening's weight terms.
-    pub kind_ms: [f64; 4],
-    pub kind_device_ms: [f64; 4],
+    /// Wall time and device time (GPU timestamps) of the jobs by kind: weight tables, phase-1
+    /// tables, phase-2 tables, round sums and folds, downloads of tables, an opening's weight
+    /// terms.
+    pub kind_ms: [f64; 6],
+    pub kind_device_ms: [f64; 6],
+    /// Device time of computing every layer's values from the input (part of `upload_ms`).
+    pub eval_device_ms: f64,
 }
 
 impl GkrGpuStats {
@@ -776,7 +789,8 @@ impl GkrGpuStats {
         self.upload_bytes += o.upload_bytes;
         self.jobs += o.jobs;
         self.job_ms += o.job_ms;
-        for k in 0..4 {
+        self.eval_device_ms += o.eval_device_ms;
+        for k in 0..6 {
             self.kind_ms[k] += o.kind_ms[k];
             self.kind_device_ms[k] += o.kind_device_ms[k];
         }
@@ -784,10 +798,12 @@ impl GkrGpuStats {
 }
 
 /// [`GkrGpuStats::kind_ms`] indices.
-const JOB_TABLES: usize = 0;
-const JOB_ROUND: usize = 1;
-const JOB_DOWNLOAD: usize = 2;
-const JOB_FORM: usize = 3;
+const JOB_WEIGHTS: usize = 0;
+const JOB_PHASE1: usize = 1;
+const JOB_PHASE2: usize = 2;
+const JOB_ROUND: usize = 3;
+const JOB_DOWNLOAD: usize = 4;
+const JOB_FORM: usize = 5;
 
 /// One GKR proof's tables on the device ([`dsig_sidecar::accel::DeviceGkr`]): every layer's
 /// values and wiring resident, the phase tables and their folds in ping-pong buffers.
@@ -874,7 +890,8 @@ impl GpuGkr {
             layers.push(GkrLayer { log_out: l.log_out, log_in: l.log_in, o1: l.o1, o2: l.o2, wire, consts: cbuf, z1_off, z2_off });
         }
         // Every layer's values from the input, top layer last.
-        let mut steps = Vec::with_capacity(2 * d);
+        let mut steps = Vec::with_capacity(2 * d + 2);
+        steps.push(Step::TimerStart);
         for j in (0..d).rev() {
             let l = &layers[j];
             steps.push(Step::Zero(&values[j], eb << (l.log_out + job.log_copies)));
@@ -890,12 +907,14 @@ impl GpuGkr {
             ];
             steps.push(Step::Dispatch8(k.gkr_eval, vec![&values[j], &values[j + 1], &l.wire[2].0, &l.consts], push, groups(&dev, job.copies << l.log_out)?));
         }
+        steps.push(Step::TimerStop);
         dev.run_with(&steps, |_| ())?;
         drop(steps);
+        let eval_device_ms = dev.last_kernel_ms().unwrap_or(0.0);
         let max_out = layers.iter().map(|l| l.log_out).max().unwrap_or(0) + job.log_copies;
         let max_in = layers.iter().map(|l| l.log_in).max().unwrap_or(0) + job.log_copies;
         let (n_out, n_in) = ((1u64 << max_out) * eb, (1u64 << max_in) * eb);
-        let stats = GkrGpuStats { sessions: 1, upload_ms: t.elapsed().as_secs_f64() * 1e3, upload_bytes: bytes, ..Default::default() };
+        let stats = GkrGpuStats { sessions: 1, upload_ms: t.elapsed().as_secs_f64() * 1e3, upload_bytes: bytes, eval_device_ms, ..Default::default() };
         Ok(Self {
             k,
             copies: job.copies,
@@ -975,7 +994,7 @@ impl GpuGkr {
         let all = self.put_terms(log_lo, n, terms)?;
         let mut steps = Vec::new();
         self.table_steps(&self.w, log_lo, n, terms.len(), &all, &mut steps)?;
-        self.run(JOB_TABLES, steps, |_| ())?;
+        self.run(JOB_WEIGHTS, steps, |_| ())?;
         Ok(())
     }
 
@@ -1005,7 +1024,7 @@ impl GpuGkr {
         let n_in = 1usize << (l.log_in + self.log_copies);
         let mut steps = Vec::new();
         self.phase_steps(j, 0, &self.values[j + 1], &mut steps)?;
-        self.run(JOB_TABLES, steps, |_| ())?;
+        self.run(JOB_PHASE1, steps, |_| ())?;
         (self.cur, self.vt, self.len) = (0, VTable::Values(j + 1), n_in);
         Ok(())
     }
@@ -1018,7 +1037,7 @@ impl GpuGkr {
         let mut steps = Vec::new();
         self.table_steps(&self.e, log_lo, n_in, eq.len(), &all, &mut steps)?;
         self.phase_steps(j, 1, &self.e, &mut steps)?;
-        self.run(JOB_TABLES, steps, |_| ())?;
+        self.run(JOB_PHASE2, steps, |_| ())?;
         (self.cur, self.vt, self.len) = (0, VTable::Values(j + 1), n_in);
         Ok(())
     }
