@@ -1273,7 +1273,7 @@ check_loop() {
   while :; do
     line=$(head -1 "$ST/checks.tsv" 2>/dev/null)
     [ -n "$line" ] || { sleep 5; continue; }
-    IFS=$'\t' read -r from crate target with head <<< "$line"
+    IFS=$'\t' read -r from crate target with head <<< "$line"; [ "$with" = - ] && with=""
     check_request "$from" "$crate" "$target" "$with" "$head"
     grep -vxF "$line" "$ST/checks.tsv" > "$ST/checks.tsv.new"; mv "$ST/checks.tsv.new" "$ST/checks.tsv"
   done
@@ -1300,7 +1300,7 @@ take_requests() {
     ign=${R_IGNORED:+ (ignored from '${R_IGNORED%% *}' on)}
     where=$( [ "$R_HEAD" = 1 ] && echo "HEAD as it is when it starts" || echo "the working tree as it is when it starts")${R_WITH:+ with $R_WITH from your working tree}
     if [ "$verb" = check ]; then
-      printf '%s\t%s\t%s\t%s\t%s\n' "$from" "$R_CRATE" "${R_TARGET:-lib}" "$R_WITH" "$R_HEAD" >> "$ST/checks.tsv"
+      printf '%s\t%s\t%s\t%s\t%s\n' "$from" "$R_CRATE" "${R_TARGET:-lib}" "${R_WITH:--}" "$R_HEAD" >> "$ST/checks.tsv"   # "-": read collapses empty tab fields
       "${XBUS[@]}" send "$ME" "$from" "integrator: checking $R_CRATE ${R_TARGET:-lib} on $where$ign ($(grep -c . "$ST/checks.tsv") in the check queue). Reply in a few minutes each." > /dev/null
       continue
     fi
@@ -1390,13 +1390,16 @@ selftest() ( # a subshell: it points ST at a scratch directory
   GS=$ST/gates; GATES=$ST/gates.tsv; mkdir -p "$GS"; : > "$ST/sent"
   st_send() { printf '%s\t%s\n' "$3" "$4" >> "$ST/sent"; }; XBUS=(st_send)
   next_requests() { printf 'asker\ttest dsig-slab lib mem_table::tests::\n'; }
-  local reg rq rgid qgid rt
+  local reg rq rgid qgid rt w h
   reg=$(printf 'owner\tdsig-slab\tlib\t-\tmem_table::tests::\tlight\t-\t-'); printf '%s\n' "$reg" > "$GATES"
   rgid=$(gate_id "$reg"); gset "$rgid" line "$reg"; gset "$rgid" status green; gset "$rgid" cycle c-old; gset "$rgid" stale 0
   take_requests
   rq=$(printf 'asker\tdsig-slab\tlib\t-\tmem_table::tests::\tlight\t-\t-'); qgid=$(gate_id "$rq")
   grep -qxF "$rq" "$ST/oneoff.tsv" && [ -e "$ST/oneoff-time/$qgid" ] && grep -q $'^asker\tintegrator: queued in the request lane' "$ST/sent" && ! grep -q green "$ST/sent" \
     || { echo "selftest FAIL: a request identical to a registered gate was not queued: $(cat "$ST/sent")"; fails=$((fails + 1)); }
+  next_requests() { printf 'asker\tcheck dsig-slab lib --head\n'; }; take_requests
+  IFS=$'\t' read -r _ _ _ w h < "$ST/checks.tsv"
+  [ "$w" = - ] && [ "$h" = 1 ] || { echo "selftest FAIL: a check request without --with lost its --head: $(cat "$ST/checks.tsv")"; fails=$((fails + 1)); }
   rt=$(stat -f %m "$ST/oneoff-time/$qgid")
   gset "$qgid" line "$rq"; gset "$qgid" oneoff 1; gset "$qgid" status green; gset "$qgid" cycle c-old
   printf '%s\tthe working tree of 13:12:16\n' "$((rt - 60))" > "$ST/tree.c-old"; : > "$ST/sent"
