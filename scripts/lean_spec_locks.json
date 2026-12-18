@@ -406,5 +406,322 @@
       "artifact_const": "PanZk.Pool.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit",
       "target_const": "PanZk.Pool.Pool5JoinSplitEvm.ValidPool5JoinSplitEvm"
     }
-  ]
+  ],
+  "extern_interfaces": {
+    "dsig-v2/lean/Dsig/Verifier/WiringC.lean": {
+      "namespace": "Dsig.Verifier.WiringC",
+      "linked_by": "dsig-v2/crates/dsig-slab/build.rs",
+      "model_files": [
+        "dsig-v2/lean/Dsig/Verifier/WiringCDyn.lean",
+        "dsig-v2/lean/Dsig/Verifier/WiringCSound.lean"
+      ],
+      "models": "Every operation at the receiver's model `Dsig.Verifier.WiringCDyn.model`. The evaluator's theorems (`WiringCEval.evalAt_mle`) are at `Dsig.Verifier.WiringCSound.instModel` (the `Ops` members only, the point a free list), which `WiringCDyn.hom` relates to the receiver's.",
+      "leaves_to_rust": [
+        {
+          "source": "dsig-v2/lean/Dsig/Verifier/WiringC.lean",
+          "text": "The words are bound to the transcript before the call (`Wiring::challenges_in` absorbs `Wiring::bind_explicit`'s bytes, or the generated statement's key): that the absorbed bytes and the evaluated words are one statement is a precondition of the Rust caller, not a check made here."
+        },
+        {
+          "source": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs",
+          "text": "What binds the words to the transcript today: the receiver absorbs `Wiring::bind_explicit`'s byte string of the nine lists (the flat lists' bytes for a flat wiring; for a generated one, the 32-byte statement key from which it derives the lists) before the compiled receiver runs, and the evaluator reads [`words`], built by Rust from the same `Wiring` value. Both are functions of that one value, but nothing proved relates the absorbed bytes to the evaluated words."
+        },
+        {
+          "source": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs",
+          "text": "`Dsig.Verifier.WiringCEval` proves the compiled `muOf`, target and weight equal to `Dsig.Verifier.WiringSpec`'s for words that satisfy `WordsOk` and decode to a wiring with `ok` (`Wiring::check_evaluable` and `validate_bounds` check those in Rust)."
+        }
+      ],
+      "ops": [
+        {"lean": "cMul", "symbol": "sw_mul", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_mul", "member": "Dsig.Verifier.WiringC.Ops.mul", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "the product in GF(2^320) of the two handles' values"},
+        {"lean": "cAdd", "symbol": "sw_add", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_add", "member": "Dsig.Verifier.WiringC.Ops.add", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "the sum in GF(2^320)"},
+        {"lean": "cZero", "symbol": "sw_zero", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_zero", "member": "Dsig.Verifier.WiringC.Ops.zero", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "a handle of 0"},
+        {"lean": "cOne", "symbol": "sw_one", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_one", "member": "Dsig.Verifier.WiringC.Ops.one", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "a handle of 1"},
+        {"lean": "cCoord", "symbol": "sw_coord", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_coord", "member": "Dsig.Verifier.WiringC.Ops.coord", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "coordinate i of the point, zero past it: at the receiver the i-th challenge drawn"},
+        {"lean": "cEq", "symbol": "sw_eq", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_eq", "member": "Dsig.Verifier.WiringC.Ops.eq", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "eq of the point's coordinates b .. b + n at the low n bits of i: the product over u < n of x_(b+u) where bit u of i is set, 1 + x_(b+u) where clear (the model: eqVec of WiringCSound.vec)"},
+        {"lean": "cWord", "symbol": "sw_word", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_word", "member": "Dsig.Verifier.WiringC.Ops.word", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "word i of the statement, zero past it"},
+        {"lean": "cPush", "symbol": "sw_push", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_push", "member": "Dsig.Verifier.WiringC.Ops.push", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "appends h when t is the scratch list's length and returns the new length; any other token fails the evaluation"},
+        {"lean": "cGet", "symbol": "sw_get", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_get", "member": "Dsig.Verifier.WiringC.Ops.get", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "entry i of the scratch list when i < t <= length; any other read fails the evaluation"},
+        {"lean": "cIsZero", "symbol": "sw_is_zero", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_is_zero", "member": "Dsig.Verifier.WiringC.Ops.isZero", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "true only if h's value is zero (it may answer false for a zero); the model's test is Env.isZ, true only for zero"},
+        {"lean": "cAddEqMul", "symbol": "sw_add_eq_mul", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_add_eq_mul", "member": "Dsig.Verifier.WiringC.Ops.addEqMul", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "a + h * eq(b, n, i) as one value (a itself when h or the eq factor is zero)"},
+        {"lean": "cRecv", "symbol": "sw_recv", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_recv", "member": "Dsig.Verifier.WiringC.RecvOps.recv", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "absorbs the next k values of the proof under the transcript label of tag and pushes them (the model: the first k values of the prover strategy Env.P's message tag after the challenges drawn so far)"},
+        {"lean": "cDraw", "symbol": "sw_draw", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_draw", "member": "Dsig.Verifier.WiringC.RecvOps.draw", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "draws the transcript's next challenge, pushes it and appends it to the point (the model: the next entry of the challenge list Env.ch)"},
+        {"lean": "cAssertZero", "symbol": "sw_assert_zero", "rust": "dsig-v2/crates/dsig-slab/src/wiring_lean.rs::sw_assert_zero", "member": "Dsig.Verifier.WiringC.RecvOps.assertZero", "model": "Dsig.Verifier.WiringCDyn.model", "meaning": "the evaluation fails unless h is zero; the token unchanged (the model: conjoins h = 0 to the verdict)"}
+      ]
+    },
+    "dsig-v2/lean/Dsig/Verifier/WordRowsC.lean": {
+      "namespace": "Dsig.Verifier.WordRowsC",
+      "linked_by": "dsig-v2/crates/dsig-slab/build.rs",
+      "model_files": [
+        "dsig-v2/lean/Dsig/Verifier/WordRowsCDyn.lean",
+        "dsig-v2/lean/Dsig/Verifier/WordRowsCSound.lean"
+      ],
+      "models": "Every operation at the receiver's model `Dsig.Verifier.WordRowsCDyn.model`. The evaluator's theorems are at `Dsig.Verifier.WordRowsCSound.instModel`. `strideSum`'s model is itself a compiled definition: `WiringC.strideSum` at `WiringCSound.instModel` of the point, which the Rust runs as the compiled `sw_stride_sum` on the same evaluation.",
+      "leaves_to_rust": [
+        {
+          "source": "dsig-v2/lean/Dsig/Verifier/WordRowsC.lean",
+          "text": "The header is the caller's: it absorbs the system's digest (or nothing, for a system the statement already binds), for the lanes their count, and the segment's index. That those absorbed bytes and the words evaluated here are one system is a precondition of the Rust caller, as for `WiringC.receive`; the words are `word_rows_lean::words` of the system the digest names."
+        }
+      ],
+      "ops": [
+        {"lean": "cMul", "symbol": "wr_mul", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_mul", "member": "Dsig.Verifier.WordRowsC.Ops.mul", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "the product in GF(2^320) of the two handles' values"},
+        {"lean": "cAdd", "symbol": "wr_add", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_add", "member": "Dsig.Verifier.WordRowsC.Ops.add", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "the sum in GF(2^320)"},
+        {"lean": "cZero", "symbol": "wr_zero", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_zero", "member": "Dsig.Verifier.WordRowsC.Ops.zero", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "a handle of 0"},
+        {"lean": "cOne", "symbol": "wr_one", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_one", "member": "Dsig.Verifier.WordRowsC.Ops.one", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "a handle of 1"},
+        {"lean": "cCoord", "symbol": "wr_coord", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_coord", "member": "Dsig.Verifier.WordRowsC.Ops.coord", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "coordinate i of the point, zero past it: at the receiver the i-th challenge drawn"},
+        {"lean": "cEq", "symbol": "wr_eq", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_eq", "member": "Dsig.Verifier.WordRowsC.Ops.eq", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "eq of the point's coordinates b .. b + n at the low n bits of i: the product over u < n of x_(b+u) where bit u of i is set, 1 + x_(b+u) where clear (the model: eqVec of WiringCSound.vec)"},
+        {"lean": "cWord", "symbol": "wr_word", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_word", "member": "Dsig.Verifier.WordRowsC.Ops.word", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "word i of the statement, zero past it"},
+        {"lean": "cPush", "symbol": "wr_push", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_push", "member": "Dsig.Verifier.WordRowsC.Ops.push", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "appends h when t is the scratch list's length and returns the new length; any other token fails the evaluation"},
+        {"lean": "cGet", "symbol": "wr_get", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_get", "member": "Dsig.Verifier.WordRowsC.Ops.get", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "entry i of the scratch list when i < t <= length; any other read fails the evaluation"},
+        {"lean": "cIsZero", "symbol": "wr_is_zero", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_is_zero", "member": "Dsig.Verifier.WordRowsC.Ops.isZero", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "true only if h's value is zero (it may answer false for a zero); the model's test is Env.isZ, true only for zero"},
+        {"lean": "cAddEqMul", "symbol": "wr_add_eq_mul", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_add_eq_mul", "member": "Dsig.Verifier.WordRowsC.Ops.addEqMul", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "a + h * eq(b, n, i) as one value (a itself when h or the eq factor is zero)"},
+        {"lean": "cStrideSum", "symbol": "wr_stride_sum", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_stride_sum", "member": "Dsig.Verifier.WordRowsC.Ops.strideSum", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "the compiled WiringC.strideSum (sw_stride_sum) on the same evaluation: pushes the carry automaton's rows of the strided sum (the model: WiringC.strideSum at WiringCSound.instModel of the point)"},
+        {"lean": "cRecv", "symbol": "wr_recv", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_recv", "member": "Dsig.Verifier.WordRowsC.RecvOps.recv", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "absorbs the next k values of the proof under the transcript label of tag and pushes them (the model: the first k values of the prover strategy Env.P's message tag after the challenges drawn so far)"},
+        {"lean": "cDraw", "symbol": "wr_draw", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_draw", "member": "Dsig.Verifier.WordRowsC.RecvOps.draw", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "draws the transcript's next challenge, pushes it and appends it to the point (the model: the next entry of the challenge list Env.ch)"},
+        {"lean": "cAssertZero", "symbol": "wr_assert_zero", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_assert_zero", "member": "Dsig.Verifier.WordRowsC.RecvOps.assertZero", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "the evaluation fails unless h is zero; the token unchanged (the model: conjoins h = 0 to the verdict)"},
+        {"lean": "cNode", "symbol": "wr_node", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_node", "member": "Dsig.Verifier.WordRowsC.RecvOps.node", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "Field::domain_node(i), the nodes a round's values are interpolated at (the model: Env.nd)"},
+        {"lean": "cInv", "symbol": "wr_inv", "rust": "dsig-v2/crates/dsig-slab/src/word_rows_lean.rs::wr_inv", "member": "Dsig.Verifier.WordRowsC.RecvOps.inv", "model": "Dsig.Verifier.WordRowsCDyn.model", "meaning": "the inverse of a public value (the model: LawfulField.inv)"}
+      ]
+    },
+    "dsig-v2/lean/Dsig/Verifier/ClaimBatchC.lean": {
+      "namespace": "Dsig.Verifier.ClaimBatchC",
+      "linked_by": "dsig-v2/crates/dsig-slab/build.rs",
+      "model_files": [
+        "dsig-v2/lean/Dsig/Verifier/ClaimBatchCDyn.lean",
+        "dsig-v2/lean/Dsig/Verifier/ClaimBatchCSound.lean"
+      ],
+      "models": "Every operation at the receiver's model `Dsig.Verifier.ClaimBatchCDyn.model`. The weight's theorems (`batchWeight_eq_weightAt'`) are at `Dsig.Verifier.ClaimBatchCSound.instModel`, which `ClaimBatchCDyn.hom` relates to the receiver's.",
+      "leaves_to_rust": [
+        {
+          "source": "dsig-v2/lean/Dsig/Verifier/ClaimBatchC.lean",
+          "text": "It binds the claims itself: it absorbs the count `K` (message `0`) and each claim's value (message `1`); a claim's point is bound before it reaches the batch (a coprocessor derives it from earlier challenges, or `BoundClaims::bind_external` absorbs it on entry)."
+        },
+        {
+          "source": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs",
+          "text": "The statement is a claim view's words (`ClaimView::shape_words` of `Layout`, `ReservedLayout` and `Identity`)."
+        }
+      ],
+      "ops": [
+        {"lean": "cMul", "symbol": "cb_mul", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_mul", "member": "Dsig.Verifier.ClaimBatchC.Ops.mul", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "the product in GF(2^320) of the two handles' values"},
+        {"lean": "cAdd", "symbol": "cb_add", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_add", "member": "Dsig.Verifier.ClaimBatchC.Ops.add", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "the sum in GF(2^320)"},
+        {"lean": "cZero", "symbol": "cb_zero", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_zero", "member": "Dsig.Verifier.ClaimBatchC.Ops.zero", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "a handle of 0"},
+        {"lean": "cOne", "symbol": "cb_one", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_one", "member": "Dsig.Verifier.ClaimBatchC.Ops.one", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "a handle of 1"},
+        {"lean": "cCoord", "symbol": "cb_coord", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_coord", "member": "Dsig.Verifier.ClaimBatchC.Ops.coord", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "coordinate i of the point: the claims' logical points, then every challenge drawn (Arena::coord); a coordinate not yet on it fails the evaluation"},
+        {"lean": "cEq", "symbol": "cb_eq", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_eq", "member": "Dsig.Verifier.ClaimBatchC.Ops.eq", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "eq of the point's coordinates b .. b + n at the low n bits of i (Arena::coord_eq; the model: eqVec of WiringCSound.vec of Env.x)"},
+        {"lean": "cWord", "symbol": "cb_word", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_word", "member": "Dsig.Verifier.ClaimBatchC.Ops.word", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "word i of the claim view's words, zero past them"},
+        {"lean": "cPush", "symbol": "cb_push", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_push", "member": "Dsig.Verifier.ClaimBatchC.Ops.push", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "appends h when t is the scratch list's length and returns the new length; any other token fails the evaluation"},
+        {"lean": "cGet", "symbol": "cb_get", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_get", "member": "Dsig.Verifier.ClaimBatchC.Ops.get", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "entry i of the scratch list when i < t <= length; any other read fails the evaluation"},
+        {"lean": "cIsZero", "symbol": "cb_is_zero", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_is_zero", "member": "Dsig.Verifier.ClaimBatchC.Ops.isZero", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "true only if h's value is zero (it may answer false for a zero); the model's test is Env.isZ, true only for zero"},
+        {"lean": "cRecv", "symbol": "cb_recv", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_recv", "member": "Dsig.Verifier.ClaimBatchC.RecvOps.recv", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "absorbs the next k values of the proof under the transcript label of tag and pushes them (the model: the first k values of the prover strategy Env.P's message tag after the challenges drawn so far)"},
+        {"lean": "cDraw", "symbol": "cb_draw", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_draw", "member": "Dsig.Verifier.ClaimBatchC.RecvOps.draw", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "draws the transcript's next challenge, pushes it and appends it to the point (the model: the next entry of the challenge list Env.ch)"},
+        {"lean": "cAssertZero", "symbol": "cb_assert_zero", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_assert_zero", "member": "Dsig.Verifier.ClaimBatchC.RecvOps.assertZero", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "the evaluation fails unless h is zero; the token unchanged (the model: conjoins h = 0 to the verdict)"},
+        {"lean": "cAbsorb", "symbol": "cb_absorb", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_absorb", "member": "Dsig.Verifier.ClaimBatchC.RecvOps.absorb", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "absorbs h's value as the mode binds it (Val::public_part) under the label of tag, the token unchanged; the model leaves the state as it is (its challenges are given as Env.ch)"},
+        {"lean": "cAbsorbWord", "symbol": "cb_absorb_word", "rust": "dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs::cb_absorb_word", "member": "Dsig.Verifier.ClaimBatchC.RecvOps.absorbWord", "model": "Dsig.Verifier.ClaimBatchCDyn.model", "meaning": "absorbs the word w under the label of tag, the token unchanged; the model leaves the state as it is"}
+      ]
+    },
+    "dsig-v2/lean/Dsig/Verifier/IntMulC.lean": {
+      "namespace": "Dsig.Verifier.IntMulC",
+      "linked_by": "dsig-v2/crates/dsig-slab/build.rs",
+      "model_files": [
+        "dsig-v2/lean/Dsig/Verifier/IntMulCSound.lean"
+      ],
+      "models": "One instance, `Dsig.Verifier.IntMulCSound.model`, for every operation.",
+      "leaves_to_rust": [
+        {
+          "source": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs",
+          "text": "A value is public (a field element) or as the mode carries it (`A::V`): a sum or difference with a carried value is carried, a product of a public value and a carried one is the carried value scaled, a product of two carried values is [`Algebra::mul`]."
+        },
+        {
+          "source": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs",
+          "text": "[`receive`] runs it for `IntMulCo::verify_in` on the statement words of [`plan_words`]."
+        }
+      ],
+      "ops": [
+        {"lean": "cMul", "symbol": "im_mul", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_mul", "member": "Dsig.Verifier.IntMulC.Ops.mul", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "the product in GF(2^320) of the two handles' values"},
+        {"lean": "cAdd", "symbol": "im_add", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_add", "member": "Dsig.Verifier.IntMulC.Ops.add", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "the sum in GF(2^320)"},
+        {"lean": "cSub", "symbol": "im_sub", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_sub", "member": "Dsig.Verifier.IntMulC.Ops.sub", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "the difference in GF(2^320) (the sum, in characteristic two)"},
+        {"lean": "cZero", "symbol": "im_zero", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_zero", "member": "Dsig.Verifier.IntMulC.Ops.zero", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "a handle of 0"},
+        {"lean": "cOne", "symbol": "im_one", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_one", "member": "Dsig.Verifier.IntMulC.Ops.one", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "a handle of 1"},
+        {"lean": "cIsZero", "symbol": "im_is_zero", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_is_zero", "member": "Dsig.Verifier.IntMulC.Ops.isZero", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "true only if h is zero (Rust: a public zero; false for a carried value); the model answers h = 0 exactly"},
+        {"lean": "cFrob", "symbol": "im_frob", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_frob", "member": "Dsig.Verifier.IntMulC.Ops.frob", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "h^(2^j), j squarings, of a public h; a carried h fails the evaluation (the model: sqIter h j)"},
+        {"lean": "cGpow", "symbol": "im_gpow", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_gpow", "member": "Dsig.Verifier.IntMulC.Ops.gpow", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "g^u, g the generator of order 2^320 - 1 and u the weight whose five little-endian limbs are the words o .. o + 4 (pow_weight; the model: npow Env.g (weight env o))"},
+        {"lean": "cBasis", "symbol": "im_basis", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_basis", "member": "Dsig.Verifier.IntMulC.Ops.basis", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "basis(t)^(2^j) for t, j < 320, basis(t) the element with only bit t set, zero past (BinExt::basis; the model: sqIter (Env.basis t) j)"},
+        {"lean": "cEqIdx", "symbol": "im_eq_idx", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_eq_idx", "member": "Dsig.Verifier.IntMulC.Ops.eqIdx", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "eq of the public scratch entries b .. b + n below the token at i, n <= 64, the low variable first (poly::eq_table; the model: Twist.eqTab of those entries); a carried coordinate or a read at or past the token fails the evaluation"},
+        {"lean": "cWord", "symbol": "im_word", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_word", "member": "Dsig.Verifier.IntMulC.Ops.word", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "word i of the statement, zero past it"},
+        {"lean": "cPush", "symbol": "im_push", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_push", "member": "Dsig.Verifier.IntMulC.Ops.push", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "appends h when t is the scratch list's length and returns the new length; any other token fails the evaluation"},
+        {"lean": "cGet", "symbol": "im_get", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_get", "member": "Dsig.Verifier.IntMulC.Ops.get", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "entry i of the scratch list when i < t <= length; any other read fails the evaluation"},
+        {"lean": "cRecv", "symbol": "im_recv", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_recv", "member": "Dsig.Verifier.IntMulC.Ops.recv", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "absorbs the next k values of the proof under the transcript label of tag and pushes them (the model: the first k values of the prover strategy Env.P's message tag after the challenges drawn so far)"},
+        {"lean": "cDraw", "symbol": "im_draw", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_draw", "member": "Dsig.Verifier.IntMulC.Ops.draw", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "draws the transcript's next challenge, pushes it and appends it to the point (the model: the next entry of the challenge list Env.ch)"},
+        {"lean": "cAssertZero", "symbol": "im_assert_zero", "rust": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs::im_assert_zero", "member": "Dsig.Verifier.IntMulC.Ops.assertZero", "model": "Dsig.Verifier.IntMulCSound.model", "meaning": "the evaluation fails unless h is zero; the token unchanged (the model: conjoins h = 0 to the verdict)"}
+      ]
+    },
+    "dsig-v2/lean/Dsig/Verifier/ArxC.lean": {
+      "namespace": "Dsig.Verifier.ArxC",
+      "linked_by": "dsig-v2/crates/dsig-slab/build.rs",
+      "model_files": [
+        "dsig-v2/lean/Dsig/Verifier/ArxCSound.lean"
+      ],
+      "models": "One instance, `Dsig.Verifier.ArxCSound.model`, for every operation (`ArxCModel.wordsOps` reads the statement's words only, for `wordsOk`).",
+      "leaves_to_rust": [
+        {
+          "source": "dsig-v2/lean/Dsig/Verifier/ArxC.lean",
+          "text": "`receive` follows `ArxCo::verify_in` after the public header (`ArxCo::bind`'s absorptions, which the caller makes)"
+        },
+        {
+          "source": "dsig-v2/crates/dsig-slab/src/arx/lean.rs",
+          "text": "This module writes the statement's words (`ArxC`'s module doc, \"The statement's words\")"
+        }
+      ],
+      "ops": [
+        {"lean": "cMul", "symbol": "ax_mul", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_mul", "member": "Dsig.Verifier.ArxC.Ops.mul", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "the product in GF(2^320) of the two handles' values"},
+        {"lean": "cAdd", "symbol": "ax_add", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_add", "member": "Dsig.Verifier.ArxC.Ops.add", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "the sum in GF(2^320)"},
+        {"lean": "cSub", "symbol": "ax_sub", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_sub", "member": "Dsig.Verifier.ArxC.Ops.sub", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "the difference in GF(2^320) (the sum, in characteristic two)"},
+        {"lean": "cZero", "symbol": "ax_zero", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_zero", "member": "Dsig.Verifier.ArxC.Ops.zero", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "a handle of 0"},
+        {"lean": "cOne", "symbol": "ax_one", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_one", "member": "Dsig.Verifier.ArxC.Ops.one", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "a handle of 1"},
+        {"lean": "cInv", "symbol": "ax_inv", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_inv", "member": "Dsig.Verifier.ArxC.Ops.inv", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "the inverse of a public h (BinExt::inverse); a carried h fails the evaluation (the model: LawfulField.inv)"},
+        {"lean": "cNode", "symbol": "ax_node", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_node", "member": "Dsig.Verifier.ArxC.Ops.node", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "Field::domain_node(i), the nodes of poly::interpolate_at (the model: Env.node)"},
+        {"lean": "cSkipPt", "symbol": "ax_skip_pt", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_skip_pt", "member": "Dsig.Verifier.ArxC.Ops.skipPt", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "SkipDomain::point j for j < 256, Lean Dsig.Compiler.ArxSkip.skipPoint (the model: Env.skipPt); past it the evaluation fails"},
+        {"lean": "cPinPt", "symbol": "ax_pin_pt", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_pin_pt", "member": "Dsig.Verifier.ArxC.Ops.pinPt", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "SkipDomain::pin_point i for i < 8, Lean pinPoint (the model: Env.pinPt); past it the evaluation fails"},
+        {"lean": "cEqIdx", "symbol": "ax_eq_idx", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_eq_idx", "member": "Dsig.Verifier.ArxC.Ops.eqIdx", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "eq of the public scratch entries b .. b + n below the token at i, n <= 64, the low variable first (poly::eq_table; the model: Twist.eqTab of those entries); a carried coordinate or a read at or past the token fails the evaluation"},
+        {"lean": "cWord", "symbol": "ax_word", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_word", "member": "Dsig.Verifier.ArxC.Ops.word", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "word i of the statement, zero past it"},
+        {"lean": "cPush", "symbol": "ax_push", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_push", "member": "Dsig.Verifier.ArxC.Ops.push", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "appends h when t is the scratch list's length and returns the new length; any other token fails the evaluation"},
+        {"lean": "cGet", "symbol": "ax_get", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_get", "member": "Dsig.Verifier.ArxC.Ops.get", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "entry i of the scratch list when i < t <= length; any other read fails the evaluation"},
+        {"lean": "cRecv", "symbol": "ax_recv", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_recv", "member": "Dsig.Verifier.ArxC.Ops.recv", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "absorbs the next k values of the proof as one message under the transcript label of tag and pushes them (the model: the first k values of the prover strategy's n-th message)"},
+        {"lean": "cDraw", "symbol": "ax_draw", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_draw", "member": "Dsig.Verifier.ArxC.Ops.draw", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "draws the transcript's next challenge, pushes it and appends it to the point (the model: the next entry of the challenge list Env.ch)"},
+        {"lean": "cAssertZero", "symbol": "ax_assert_zero", "rust": "dsig-v2/crates/dsig-slab/src/arx/lean.rs::ax_assert_zero", "member": "Dsig.Verifier.ArxC.Ops.assertZero", "model": "Dsig.Verifier.ArxCSound.model", "meaning": "the evaluation fails unless h is zero; the token unchanged (the model: conjoins h = 0 to the verdict)"}
+      ]
+    },
+    "dsig-v2/lean/Dsig/Verifier/UnifiedC.lean": {
+      "namespace": "Dsig.Verifier.UnifiedC",
+      "linked_by": null,
+      "model_files": [
+        "dsig-v2/lean/Dsig/Verifier/UnifiedCSound.lean"
+      ],
+      "models": "One instance, `Dsig.Verifier.UnifiedCSound.model`, for every operation. No crate links this module yet, so no Rust function supplies these symbols.",
+      "leaves_to_rust": [
+        {
+          "source": "dsig-v2/lean/Dsig/Verifier/UnifiedCSound.lean",
+          "text": "That the Rust operations compute these (products and sums of `GF(2^320)`, `Field::inverse`, `domain_node`, the transcript's absorb and draw in this order, a list that refuses a stale token) is outside the proof, as in `Dsig.Verifier.WiringCSound`."
+        }
+      ],
+      "ops": [
+        {"lean": "cMul", "symbol": "su_mul", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.mul", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "the product in GF(2^320) of the two handles' values"},
+        {"lean": "cAdd", "symbol": "su_add", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.add", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "the sum in GF(2^320)"},
+        {"lean": "cSub", "symbol": "su_sub", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.sub", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "the difference in GF(2^320) (the sum, in characteristic two)"},
+        {"lean": "cZero", "symbol": "su_zero", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.zero", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "a handle of 0"},
+        {"lean": "cOne", "symbol": "su_one", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.one", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "a handle of 1"},
+        {"lean": "cInv", "symbol": "su_inv", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.inv", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "Field::inverse (the model: Env.inv)"},
+        {"lean": "cNode", "symbol": "su_node", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.node", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "Field::domain_node(i), the interpolation nodes of poly::interpolate_at (the model: Env.node)"},
+        {"lean": "cWord", "symbol": "su_word", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.word", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "word i of the statement, zero past it"},
+        {"lean": "cPush", "symbol": "su_push", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.push", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "appends h when t is the scratch list's length and returns the new length; any other token fails the evaluation"},
+        {"lean": "cGet", "symbol": "su_get", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.get", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "entry i of the scratch list when i < t <= length; any other read fails the evaluation"},
+        {"lean": "cIsZero", "symbol": "su_is_zero", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.isZero", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "true only if h is zero (it may answer false for a zero); the model answers h = 0 exactly"},
+        {"lean": "cRecv", "symbol": "su_recv", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.recv", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "absorbs the next value the prover sent and pushes it (the model: the next entry of the stream Env.rs)"},
+        {"lean": "cDraw", "symbol": "su_draw", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.draw", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "draws the transcript's next challenge and pushes it (the model: the next entry of the stream Env.ch)"},
+        {"lean": "cAssertZero", "symbol": "su_assert_zero", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.assertZero", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "the evaluation fails unless h is zero; the token unchanged (the model: conjoins h = 0 to the verdict)"},
+        {"lean": "cTw", "symbol": "su_tw", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.tw", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "twiddle i of FFT step `step` in Subspaces::coset(d0, n), embedded in the field (the model: Env.emb of BinPcsVerify.twiddle of twBases)"},
+        {"lean": "cBasis", "symbol": "su_basis", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.basis", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "entry u of FFT step `step`'s basis in Subspaces::coset(d0, n), embedded, zero past the basis (the model: Radix4FftGkr.stepBasis mapped by Env.emb)"},
+        {"lean": "cGf", "symbol": "su_gf", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.gf", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "the GF(2^64) word w embedded in the field (BinExt::from_gf64; the model: Env.emb)"},
+        {"lean": "cCorr", "symbol": "su_corr", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.corr", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "the public target at the n scratch entries from b, UnifiedDyn.dyn's static value c (the model: Env.corr)"},
+        {"lean": "cWeight", "symbol": "su_weight", "rust": null, "member": "Dsig.Verifier.UnifiedC.Ops.weight", "model": "Dsig.Verifier.UnifiedCSound.model", "meaning": "the table weight at the n scratch entries from b, UnifiedDyn.dyn's static value w (the model: Env.wt)"}
+      ]
+    },
+    "dsig-v2/lean/Dsig/Verifier/BinPcsC.lean": {
+      "namespace": "Dsig.Verifier.BinPcsC",
+      "linked_by": "dsig-v2/crates/dsig-binfield/build.rs",
+      "model_files": [
+        "dsig-v2/lean/Dsig/Verifier/BinPcsCModel.lean"
+      ],
+      "models": "One instance, `Dsig.Verifier.BinPcsCModel.instModel`, for every operation, over any `Permutation` (the transcript's) and indexed by the statement's words, the proof and the claims.",
+      "leaves_to_rust": [
+        {
+          "source": "dsig-v2/lean/Dsig/Verifier/BinPcsCModel.lean",
+          "text": "What the instance assumes of the Rust (`dsig-binfield/src/lean_arena.rs`) is that its operations are these on the values it holds; of the proof, that `BinPcsProof::from_bytes` parsed what `BinPcsVerify.decodeProof` reads (the one named precondition of the compiled verifier)."
+        },
+        {
+          "source": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs",
+          "text": "The compiled verifier replaces `verify_inner`'s covered path at the switch; until then only the test beside the Rust replay runs it."
+        }
+      ],
+      "ops": [
+        {"lean": "cZero", "symbol": "bp_zero", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_zero", "member": "Dsig.Verifier.BinPcsC.Ops.zero", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "a handle of 0"},
+        {"lean": "cOne", "symbol": "bp_one", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_one", "member": "Dsig.Verifier.BinPcsC.Ops.one", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "a handle of 1"},
+        {"lean": "cWord", "symbol": "bp_word", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_word", "member": "Dsig.Verifier.BinPcsC.Ops.word", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "word i of the statement (BinPcsParams::descriptor_words), zero past it"},
+        {"lean": "cPext", "symbol": "bp_pext", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_pext", "member": "Dsig.Verifier.BinPcsC.Ops.pext", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the proof's GF(2^320) value of kind k at index i, zero past what it holds (the model: pextM)"},
+        {"lean": "cPword", "symbol": "bp_pword", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_pword", "member": "Dsig.Verifier.BinPcsC.Ops.pword", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the proof's word of kind k at index i, zero past them (the model: pwordM)"},
+        {"lean": "cPush", "symbol": "bp_push", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_push", "member": "Dsig.Verifier.BinPcsC.Ops.push", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "appends h to the handle list when t is the current token (len + 2^32 lenW) and returns the new token; anything else fails the evaluation"},
+        {"lean": "cGet", "symbol": "bp_get", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_get", "member": "Dsig.Verifier.BinPcsC.Ops.get", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "entry i of the handle list when i is below the token's length; anything else fails the evaluation"},
+        {"lean": "cPushW", "symbol": "bp_push_w", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_push_w", "member": "Dsig.Verifier.BinPcsC.Ops.pushW", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "appends the word w to the word list when t is the current token and returns the new token; anything else fails the evaluation"},
+        {"lean": "cGetW", "symbol": "bp_get_w", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_get_w", "member": "Dsig.Verifier.BinPcsC.Ops.getW", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "entry i of the word list when i is below the token's word length; anything else fails the evaluation"},
+        {"lean": "cAlign", "symbol": "bp_align", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_align", "member": "Dsig.Verifier.BinPcsC.Ops.align", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "BinTranscript's align (the model: Transcript.align)"},
+        {"lean": "cAbsorbWord", "symbol": "bp_absorb_word", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_absorb_word", "member": "Dsig.Verifier.BinPcsC.Ops.absorbWord", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "BinTranscript's absorb_word (the model: Transcript.absorbWord)"},
+        {"lean": "cAbsorbExt", "symbol": "bp_absorb_ext", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_absorb_ext", "member": "Dsig.Verifier.BinPcsC.Ops.absorbExt", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "BinTranscript's absorb_ext, the five limbs c0 first (the model: Transcript.absorbExt)"},
+        {"lean": "cDrawExt", "symbol": "bp_draw_ext", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_draw_ext", "member": "Dsig.Verifier.BinPcsC.Ops.drawExt", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "BinTranscript's challenge_ext, the element pushed on the handle list (the model: Transcript.challengeExt)"},
+        {"lean": "cDrawWord", "symbol": "bp_draw_word", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_draw_word", "member": "Dsig.Verifier.BinPcsC.Ops.drawWord", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "BinTranscript's draw_word, kept as the last drawn word (the model: Transcript.drawWord)"},
+        {"lean": "cDrawn", "symbol": "bp_drawn", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_drawn", "member": "Dsig.Verifier.BinPcsC.Ops.drawn", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the last word draw_word drew"},
+        {"lean": "cAssertZero", "symbol": "bp_assert_zero", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_assert_zero", "member": "Dsig.Verifier.BinPcsC.Ops.assertZero", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the evaluation fails unless h's value is zero; the token unchanged (the model: clears ok)"},
+        {"lean": "cClaim", "symbol": "bp_claim", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_claim", "member": "Dsig.Verifier.BinPcsC.Ops.claim", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "claim(0, _) the number of claims, claim(1, i) the number of coordinates of claim i's point, zero past them (the model: claimM)"},
+        {"lean": "cMul", "symbol": "bp_mul", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_mul", "member": "Dsig.Verifier.BinPcsC.Ops.mul", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the product in GF(2^320) of the two handles' values"},
+        {"lean": "cAdd", "symbol": "bp_add", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_add", "member": "Dsig.Verifier.BinPcsC.Ops.add", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the sum in GF(2^320)"},
+        {"lean": "cMulG", "symbol": "bp_mul_g", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_mul_g", "member": "Dsig.Verifier.BinPcsC.Ops.mulG", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the product with the GF(2^64) word g (BinExt::mul_gf64; the model: BinPcsVerify.mulG)"},
+        {"lean": "cOfG", "symbol": "bp_of_g", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_of_g", "member": "Dsig.Verifier.BinPcsC.Ops.ofG", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the word g as an element (BinExt::from_gf64; the model: RingSwitchSubfield.ofLimb0)"},
+        {"lean": "cMulY", "symbol": "bp_mul_y", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_mul_y", "member": "Dsig.Verifier.BinPcsC.Ops.mulY", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the product with Y (BinExt::mul_y; the model: BinPcsVerify.mulY)"},
+        {"lean": "cBit", "symbol": "bp_bit", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_bit", "member": "Dsig.Verifier.BinPcsC.Ops.bit", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "bit k of h's value (BinExt::bit), zero from k = 320 (the model: extBit)"},
+        {"lean": "cGmul", "symbol": "bp_gmul", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_gmul", "member": "Dsig.Verifier.BinPcsC.Ops.gmul", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the product of two words in GF(2^64)"},
+        {"lean": "cCpt", "symbol": "bp_cpt", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_cpt", "member": "Dsig.Verifier.BinPcsC.Ops.cpt", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "claim i's coordinate j as a handle, zero past them"},
+        {"lean": "cCval", "symbol": "bp_cval", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_cval", "member": "Dsig.Verifier.BinPcsC.Ops.cval", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "claim i's value as a handle, zero past them"},
+        {"lean": "cGinv", "symbol": "bp_ginv", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_ginv", "member": "Dsig.Verifier.BinPcsC.Ops.ginv", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the inverse of a word in GF(2^64) (GF2_64::inverse), zero at zero"}
+      ]
+    },
+    "dsig-v2/lean/Dsig/Sheetpan/KeyWeightC.lean": {
+      "namespace": "Dsig.Sheetpan.KeyWeightC",
+      "linked_by": "dsig-v2/crates/dsig-sheetpan/build.rs",
+      "model_files": [
+        "panzk/lean/PanZk/Zkvm/KeyWeightCSound.lean"
+      ],
+      "models": "One instance, `PanZk.Zkvm.KeyWeightCSound.instModel`, for every operation, its constants a `KeyWeight.Consts`. The Rust runs the exports once per key over operations that record steps and replays the steps at each point; `Dsig.Sheetpan.KeyWeightC.weight_hom` (`KeyWeightCHom`) carries the model's result across any map that commutes with the operations.",
+      "leaves_to_rust": [
+        {
+          "source": "dsig-v2/lean/Dsig/Sheetpan/KeyWeightCHom.lean",
+          "text": "That `\u03c6_x` commutes with each operation is the one-step statement about `key_weight.rs`: a product step replays to the product of its operands' values, a table read to the table's entry, a constant to the constant (and a repeated step to the step it repeats)."
+        },
+        {
+          "source": "dsig-v2/lean/Dsig/Sheetpan/KeyWeightCHom.lean",
+          "text": "The registration check in `key_weight::Code::new` (replay against a direct run at one drawn point) tests the one-step statement, not this theorem."
+        },
+        {
+          "source": "panzk/lean/PanZk/Zkvm/KeyWeightCSound.lean",
+          "text": "Rust serves them from tables (`dsig_field::poly::eq_table`, and the product table of `key_weight.rs`); that the tables hold those values is outside the proof, as the field operations are."
+        }
+      ],
+      "ops": [
+        {"lean": "cMul", "symbol": "sp_mul", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_mul", "member": "Dsig.Sheetpan.KeyWeightC.Ops.mul", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "the product in GF(2^320) of the two handles' values"},
+        {"lean": "cAdd", "symbol": "sp_add", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_add", "member": "Dsig.Sheetpan.KeyWeightC.Ops.add", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "the sum in GF(2^320)"},
+        {"lean": "cGf", "symbol": "sp_gf", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_gf", "member": "Dsig.Sheetpan.KeyWeightC.Ops.gf", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "the GF(2^64) word w as an element (BinExt::from_gf64; the model: KeyWeight.Consts.gf)"},
+        {"lean": "cExt", "symbol": "sp_ext", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_ext", "member": "Dsig.Sheetpan.KeyWeightC.Ops.ext", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "the element whose five limbs are the key's words o .. o + 4 (the model: KeyWeight.Consts.ext of those words)"},
+        {"lean": "cXFrob", "symbol": "sp_xfrob", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_xfrob", "member": "Dsig.Sheetpan.KeyWeightC.Ops.xFrob", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "the constant x_frob(t), t < 64 (the model: KeyWeight.Consts.xFrob)"},
+        {"lean": "cYPow", "symbol": "sp_ypow", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_ypow", "member": "Dsig.Sheetpan.KeyWeightC.Ops.yPow", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "(Y^(2^f))^k for f < 320, k < 5 (the model: KeyWeight.Consts.yPow)"},
+        {"lean": "cCoord", "symbol": "sp_coord", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_coord", "member": "Dsig.Sheetpan.KeyWeightC.Ops.coord", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "coordinate i of the point (the query coordinates, then the alpha, transcript and squeeze ladders), zero past it"},
+        {"lean": "cEq", "symbol": "sp_eq", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_eq", "member": "Dsig.Sheetpan.KeyWeightC.Ops.eq", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "KeyWeight.eqIdx of the coordinates b .. b + n at the low n bits of i, served from tables"},
+        {"lean": "cMono", "symbol": "sp_mono", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_mono", "member": "Dsig.Sheetpan.KeyWeightC.Ops.mono", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "the product of the coordinates b + u over the set bits u < n of i (KeyWeight.mono), served from tables"},
+        {"lean": "cWord", "symbol": "sp_word", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_word", "member": "Dsig.Sheetpan.KeyWeightC.Ops.word", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "word i of the encoded key, zero past it"}
+      ]
+    },
+    "panzk/lean/PanZk/WitnessedCall/LayoutC.lean": {
+      "namespace": "PanZk.WitnessedCall.LayoutC",
+      "linked_by": "identity/crates/dregg-toolcall/build.rs",
+      "model_files": [
+        "panzk/lean/PanZk/WitnessedCall/LayoutCSound.lean"
+      ],
+      "models": "One instance, `PanZk.WitnessedCall.LayoutCSound.instModel`: the input a list of naturals, the output a list a push appends to.",
+      "leaves_to_rust": [
+        {
+          "source": "identity/crates/dregg-toolcall/src/layout.rs",
+          "text": "This module supplies those two operations (`tl_word`, `tl_push`) over a [`Cx`] whose address every call passes, so the code keeps no global state, and writes the inputs in the encodings the Lean module's docstring fixes."
+        }
+      ],
+      "ops": [
+        {"lean": "cWord", "symbol": "tl_word", "rust": "identity/crates/dregg-toolcall/src/layout.rs::tl_word", "member": "PanZk.WitnessedCall.LayoutC.Ops.word", "model": "PanZk.WitnessedCall.LayoutCSound.instModel", "meaning": "word i of the input, zero past its end (the model: entry i of the list L)"},
+        {"lean": "cPush", "symbol": "tl_push", "rust": "identity/crates/dregg-toolcall/src/layout.rs::tl_push", "member": "PanZk.WitnessedCall.LayoutC.Ops.push", "model": "PanZk.WitnessedCall.LayoutCSound.instModel", "meaning": "appends w to the output, whose length is the token t, and returns the new length (the model: append)"}
+      ]
+    }
+  }
 }
