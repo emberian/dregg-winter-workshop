@@ -938,6 +938,129 @@ mod tests {
         }
     }
 
+    /// The compiled opening's phases timed beside `verify_bound` (ignored; a measurement). For each
+    /// shape of `$OPENING_SHAPES` (`n:target:dest:claims`, comma separated; default the
+    /// `Everyday80` chain rows at `2^18` bits with two claims and the off-chain rows at `2^27` bits,
+    /// the bank step's table, with one) it times, best of `$OPENING_RUNS` (default 5): the Rust
+    /// `verify_bound` whole (its phases under `DSIG_PCS_TRACE=1`: the part before the query phase,
+    /// the folds of the opened fibers, the Merkle openings, the final polynomial); the compiled
+    /// checks before the query phase (`algebra`); the compiled twiddle table and query sort; the
+    /// compiled Merkle checks of every stage (stage 0's and the later stages' calls, not the Rust
+    /// rebuild of the later stages' symbols they read); and the Rust `OpenedFibers::rebuild`
+    /// alone, the folds the compiled query phase does not yet run. Prints each with the compiled
+    /// code's counts (`GF(2^320)` products, products by a word, `GF(2^64)` products, inverses,
+    /// hashes) and the folds' count of `fold_pair`s.
+    #[test]
+    #[ignore = "timing; run with --ignored --nocapture (DSIG_PCS_TRACE=1 for the Rust phases)"]
+    fn compiled_opening_phases_timed() {
+        use std::time::Instant;
+        let shapes = std::env::var("OPENING_SHAPES").unwrap_or_else(|_| "18:everyday80:chain:2,27:everyday80:offchain:1".into());
+        let runs: usize = std::env::var("OPENING_RUNS").map_or(5, |v| v.parse().expect("OPENING_RUNS"));
+        for (i, shape) in shapes.split(',').enumerate() {
+            let f: Vec<&str> = shape.split(':').collect();
+            let n: usize = f[0].parse().expect("n");
+            let target = match f[1] {
+                "everyday80" => BinTarget::Everyday80,
+                "classical128" => BinTarget::Classical128,
+                "common128" => BinTarget::Common128,
+                "qrom128" => BinTarget::Qrom128,
+                other => panic!("target {other}"),
+            };
+            let dest = if f[2] == "chain" { Destination::Chain } else { Destination::Offchain };
+            let k: usize = f[3].parse().expect("claims");
+            let (params, comm, claims, proof, start) = honest_case(n, target, dest, k, 40 + i as u64);
+            let bound = BoundStatement::new(&params, &comm);
+            let desc = params.descriptor_words();
+            let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+            // Rust whole, compiled algebra, compiled twiddles + sort, compiled Merkle, Rust rebuild.
+            let mut best = [f64::INFINITY; 5];
+            let mut counts = ([0u64; 3], 0u64, 0u64, 0usize);
+            for r in 0..runs {
+                eprintln!("[opening 2^{n} {target:?} {dest:?} run {r}]");
+                let t = Instant::now();
+                assert_eq!(verify_bound(&bound, &comm, &claims, &proof, &mut start.clone()), Ok(()));
+                best[0] = best[0].min(ms(t));
+
+                let mut tl = start.clone();
+                let t = Instant::now();
+                let mut a = algebra(&desc, &claims, &proof, &mut tl);
+                best[1] = best[1].min(ms(t));
+                assert!(!a.failed());
+                let alg_counts = (a.products, a.inverses);
+                let s = a.scratch_values().expect("handles");
+                let folds: Vec<(BinExt, BinExt)> = (0..params.total_folds()).map(|j| (s[2 + 2 * j], s[3 + 2 * j])).collect();
+
+                let t0 = a.token();
+                let t = Instant::now();
+                // SAFETY: as in `words_ok`.
+                let tt = a.call(|cx| unsafe { bp_tw_table(cx, t0) });
+                // SAFETY: as in `words_ok`.
+                let t1 = a.call(|cx| unsafe { bp_sort_queries(cx, tt, 1, params.queries as u64) });
+                best[2] = best[2].min(ms(t));
+                assert!(!a.failed() && t1 == a.token());
+                let sb = tt >> 32;
+                let nq = (t1 >> 32) - sb;
+                let queries: Vec<usize> = a.scratch_words()[sb as usize..].iter().map(|&x| x as usize).collect();
+
+                let subs = params.subspaces(params.word_vars + 1);
+                let t = Instant::now();
+                let fibers = crate::pcs::OpenedFibers::rebuild(&params, &proof, queries, &folds, &subs).expect("the shape holds");
+                best[4] = best[4].min(ms(t));
+                let fold_pairs: usize = fibers.stages.iter().zip(&params.fold_schedule).map(|(st, &kf)| st.queries.len() * ((1usize << kf) - 1)).sum();
+
+                let rh = a.push_digest(comm.root);
+                let height0 = (params.word_vars + params.log_inv_rate - params.fold_schedule[0]) as u64;
+                let hashes0 = a.hashes;
+                let t = Instant::now();
+                // SAFETY: as in `words_ok`.
+                let mut tk = a.call(|cx| unsafe { bp_merkle_stage(cx, t1, 0, height0, sb, nq, 0, rh) });
+                let mut merkle = ms(t);
+                let mut table = Vec::new();
+                for st in &fibers.stages[1..] {
+                    table.push([tk >> 32, st.queries.len() as u64, tk & LOW]);
+                    for &x in &st.queries {
+                        tk = a.push_w(tk, x as u64);
+                    }
+                    for &v in &st.fibers {
+                        let h = a.make(v);
+                        tk = a.push(tk, h);
+                    }
+                }
+                let tb = tk >> 32;
+                for &w in table.iter().flatten() {
+                    tk = a.push_w(tk, w);
+                }
+                let t = Instant::now();
+                // SAFETY: as in `words_ok`.
+                let t3 = a.call(|cx| unsafe { bp_merkle_inner(cx, tk, tb) });
+                merkle += ms(t);
+                assert!(!a.failed() && t3 == a.token(), "the compiled Merkle checks take an honest opening");
+                best[3] = best[3].min(merkle);
+                counts = (alg_counts.0, alg_counts.1, a.hashes - hashes0, fold_pairs);
+            }
+            println!(
+                "opening 2^{n} {target:?} {dest:?} {k} claims (word_vars {}, rate 1/{}, folds {:?}, {} queries, pow {}): \
+                 Rust verify_bound {:.3} ms; compiled before the query phase {:.3} ms ({:?} products, {} inverses); \
+                 compiled twiddle table + query sort {:.3} ms; compiled Merkle checks {:.3} ms ({} hashes); \
+                 Rust fiber folds {:.3} ms ({} fold_pairs), not compiled yet",
+                params.word_vars,
+                1usize << params.log_inv_rate,
+                params.fold_schedule,
+                params.queries,
+                params.pow_bits,
+                best[0],
+                best[1],
+                counts.0,
+                counts.1,
+                best[2],
+                best[3],
+                counts.2,
+                best[4],
+                counts.3,
+            );
+        }
+    }
+
     /// A descriptor word the code does not take refuses the evaluation before it draws anything.
     #[test]
     fn compiled_coins_bound_refuse_a_descriptor_out_of_range() {
