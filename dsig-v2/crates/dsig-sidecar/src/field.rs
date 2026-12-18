@@ -1,8 +1,9 @@
-//! The field interface the prover is written against, and generic Montgomery prime fields.
+//! The field interface the prover is written against, and generic prime fields over 64-bit limbs.
 //!
 //! * [`PrimeField`]: a base field `F_p` the circuit's committed input lives in. `F_{p_256}`
 //!   ([`crate::fp256::Fp256`]) keeps its hand-scheduled CIOS kernels; every other prime is a
-//!   [`MontFp`], generic CIOS Montgomery arithmetic over `N` 64-bit limbs.
+//!   [`MontFp`] over `N` 64-bit limbs, held in Montgomery form (CIOS products) or, for a prime
+//!   `2^k - e` with small `e`, as the value itself ([`Form`]).
 //! * [`Scalar`]: the field the protocol's challenges, sumchecks and folded codewords live in, a
 //!   base field itself or its quadratic extension ([`Ext2`]); `Base` names the base field.
 //! * Each base field names its folding domain ([`PrimeField::domain`]): the circle group for
@@ -114,11 +115,11 @@ pub trait PrimeField:
     fn device_field() -> Option<DeviceField> {
         None
     }
-    /// The elements' Montgomery words, little-endian limbs (when [`Self::device_field`] is `Some`).
+    /// The elements' words, little-endian limbs (when [`Self::device_field`] is `Some`).
     fn device_words(_vals: &[Self]) -> Option<&[u64]> {
         None
     }
-    /// The elements whose Montgomery words are `words` (`None` if one is not below the modulus).
+    /// The elements whose words are `words` (`None` if one is not below the modulus).
     fn from_device_words(_words: &[u64]) -> Option<Vec<Self>> {
         None
     }
@@ -206,7 +207,7 @@ pub trait Scalar:
 }
 
 // ------------------------------------------------------------------------------------------------
-// Generic CIOS Montgomery prime fields
+// Generic prime fields: Montgomery or value form
 // ------------------------------------------------------------------------------------------------
 
 #[inline(always)]
@@ -415,12 +416,27 @@ pub const fn neg_inv_u64(m0: u64) -> u64 {
     inv.wrapping_neg()
 }
 
+/// How a [`MontFp`] holds its elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// Montgomery form `a 2^(64 N) mod p`, products by CIOS.
+    Montgomery,
+    /// The canonical value `a` itself, for a prime `p = 2^k - e` with a small `e` (`2^255 - 19`,
+    /// secp256k1's `2^256 - 2^32 - 977`): a product is the double-width integer product with its
+    /// high half folded down by `2^(64 N) = e 2^(64 N - k) mod p`, then the bits at and above
+    /// `k` by `e`.
+    Value,
+}
+
 /// The constants of one Montgomery prime field over `N` limbs.
 pub trait MontParams<const N: usize>:
     'static + Copy + Default + PartialEq + Eq + fmt::Debug + Send + Sync
 {
     const MODULUS: [u64; N];
     const MODULUS_BITS: u32;
+    /// How elements are held; [`Form::Value`] needs `p = 2^MODULUS_BITS - e` with `e < 2^34`
+    /// and `64 N - MODULUS_BITS < 2` (checked when the field is used).
+    const FORM: Form = Form::Montgomery;
     /// A quadratic non-residue `nr` (a small signed integer), so `F_p[i] / (i^2 - nr)` is a field.
     const EXT2_NR: i64;
     /// The pinned elliptic-curve FFT tree ([`crate::ecfft`]); `None` until one is pinned.
@@ -479,7 +495,7 @@ fn cached_ecfft_domain<const N: usize, P: MontParams<N>>(log_size: usize) -> &'s
     leaked
 }
 
-/// An element of `F_p` in Montgomery form (`a R mod p`, fully reduced). Transparent over its
+/// An element of `F_p` in its field's [`Form`] (`a R mod p` or `a`, fully reduced). Transparent over its
 /// limbs, so a slice of elements is a slice of `N`-limb words ([`PrimeField::device_words`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
@@ -493,11 +509,134 @@ impl<const N: usize, P: MontParams<N>> Default for MontFp<N, P> {
 
 impl<const N: usize, P: MontParams<N>> MontFp<N, P> {
     pub const ZERO: Self = Self([0; N], PhantomData);
-    pub const ONE: Self = Self(P::R, PhantomData);
+    pub const ONE: Self = Self(
+        if Self::VALUE {
+            let mut one = [0u64; N];
+            one[0] = 1;
+            one
+        } else {
+            P::R
+        },
+        PhantomData,
+    );
+
+    /// Whether elements are held as their values ([`Form::Value`]).
+    const VALUE: bool = matches!(P::FORM, Form::Value);
+
+    /// `e = 2^k - p` of a [`Form::Value`] prime (`k` the modulus' bit length); the field's use
+    /// fails to compile when `p` is not of that form with `e < 2^34`, `64 N - k < 2`.
+    const VALUE_E: u64 = if !Self::VALUE {
+        0
+    } else {
+        let k = P::MODULUS_BITS as usize;
+        assert!(64 * N - k < 2 && N >= 2);
+        // 2^k - p, limb by limb: the complement of p - 1 below bit k.
+        let mut e = [0u64; N];
+        let mut borrow = 1u64;
+        let mut i = 0;
+        while i < N {
+            let (d, b) = sbb(P::MODULUS[i], 0, borrow << 63);
+            let top_mask = if i == N - 1 && k < 64 * N { u64::MAX >> (64 * N - k) } else { u64::MAX };
+            e[i] = !d & top_mask;
+            borrow = b & 1;
+            i += 1;
+        }
+        let mut i = 1;
+        while i < N {
+            assert!(e[i] == 0);
+            i += 1;
+        }
+        assert!(e[0] < 1 << 34);
+        e[0]
+    };
 
     #[inline(always)]
     const fn raw(limbs: [u64; N]) -> Self {
         Self(limbs, PhantomData)
+    }
+
+    /// The product of two elements' words in this field's form: [`Self::mont_mul`] or
+    /// [`Self::value_mul`].
+    #[inline(always)]
+    const fn mul_words(a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+        if Self::VALUE { Self::value_mul(a, b) } else { Self::mont_mul(a, b) }
+    }
+
+    /// `a b mod p` on canonical values for `p = 2^k - e` ([`Form::Value`]): the `2N`-limb
+    /// product `lo + 2^(64 N) hi`, then `r + h 2^(64 N) = lo + c hi` with `c = e 2^(64 N - k)`,
+    /// then the bits of that at and above `k`, `top`, folded as `top e`, then one conditional
+    /// subtraction of `p`.
+    ///
+    /// Bounds: `h <= c`; for `k = 64 N - 1` (`2^255 - 19`: `c = 38`, `top <= 77`) the sum
+    /// `(r mod 2^k) + 19 top < 2^k + 1463 < 2p`; for `k = 64 N` (secp256k1: `c = e < 2^33`)
+    /// `r + h e < 2^256 + 2^66`, whose carry out of `2^256` is folded once more by `e` into a
+    /// remainder below `2^66`, leaving a sum below `2^256 < 2p`.
+    #[inline(always)]
+    const fn value_mul(a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+        let e = Self::VALUE_E;
+        let s = 64 * N - P::MODULUS_BITS as usize;
+        let c = e << s;
+        let mut w = [0u64; 16];
+        let mut i = 0;
+        while i < N {
+            let mut carry = 0u64;
+            let mut j = 0;
+            while j < N {
+                let (lo, hi) = mac(w[i + j], a[j], b[i], carry);
+                w[i + j] = lo;
+                carry = hi;
+                j += 1;
+            }
+            w[i + N] = carry;
+            i += 1;
+        }
+        let mut r = [0u64; N];
+        let mut h = 0u64;
+        let mut i = 0;
+        while i < N {
+            let (lo, hi) = mac(w[i], w[i + N], c, h);
+            r[i] = lo;
+            h = hi;
+            i += 1;
+        }
+        // `s` is 0 or 1.
+        let top = if s == 0 { h as u128 } else { ((h as u128) << 1) | ((r[N - 1] >> 63) as u128) };
+        if s > 0 {
+            r[N - 1] &= u64::MAX >> 1;
+        }
+        let t = top * (e as u128);
+        let (x, k0) = adc(r[0], t as u64, 0);
+        r[0] = x;
+        let (x, mut carry) = adc(r[1], (t >> 64) as u64, k0);
+        r[1] = x;
+        let mut i = 2;
+        while i < N {
+            let (x, k) = adc(r[i], 0, carry);
+            r[i] = x;
+            carry = k;
+            i += 1;
+        }
+        if s == 0 {
+            let (x, k0) = adc(r[0], carry * e, 0);
+            r[0] = x;
+            let mut carry = k0;
+            let mut i = 1;
+            while i < N {
+                let (x, k) = adc(r[i], 0, carry);
+                r[i] = x;
+                carry = k;
+                i += 1;
+            }
+        }
+        let (d, borrow) = sub_limbs(&r, &P::MODULUS);
+        let keep = 0u64.wrapping_sub(borrow >> 63);
+        let mut out = [0u64; N];
+        let mut i = 0;
+        while i < N {
+            out[i] = (r[i] & keep) | (d[i] & !keep);
+            i += 1;
+        }
+        out
     }
 
     /// CIOS Montgomery product `a b R^-1 mod p`.
@@ -553,9 +692,12 @@ impl<const N: usize, P: MontParams<N>> MontFp<N, P> {
         x
     };
 
-    /// [`Self::mont_mul`] at run time: the BMI2+ADX kernel where it applies, the same value.
+    /// [`Self::mul_words`] at run time: the BMI2+ADX kernel where it applies, the same value.
     #[inline(always)]
-    fn mont_mul_rt(a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+    fn mul_words_rt(a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+        if Self::VALUE {
+            return Self::value_mul(a, b);
+        }
         #[cfg(target_arch = "x86_64")]
         if Self::ADX6 && crate::fp256::x86::has_bmi2_adx() {
             let r = adx6::mont_mul(a.as_ptr(), b.as_ptr(), &Self::ADX6_PINV);
@@ -571,11 +713,17 @@ impl<const N: usize, P: MontParams<N>> MontFp<N, P> {
         if limbs_ge_n(&limbs, &P::MODULUS) {
             return None;
         }
+        if Self::VALUE {
+            return Some(Self::raw(limbs));
+        }
         Some(Self::raw(Self::mont_mul(&limbs, &P::R2)))
     }
 
     /// The canonical integer value, little-endian limbs.
     pub const fn to_canonical(self) -> [u64; N] {
+        if Self::VALUE {
+            return self.0;
+        }
         let mut one = [0u64; N];
         one[0] = 1;
         Self::mont_mul(&self.0, &one)
@@ -591,12 +739,12 @@ impl<const N: usize, P: MontParams<N>> MontFp<N, P> {
     }
 
     pub const fn mul_const(self, rhs: Self) -> Self {
-        Self::raw(Self::mont_mul(&self.0, &rhs.0))
+        Self::raw(Self::mul_words(&self.0, &rhs.0))
     }
 
     #[inline(always)]
     fn mul_rt(self, rhs: Self) -> Self {
-        Self::raw(Self::mont_mul_rt(&self.0, &rhs.0))
+        Self::raw(Self::mul_words_rt(&self.0, &rhs.0))
     }
 
     #[inline(always)]
@@ -933,10 +1081,12 @@ impl<const N: usize, P: MontParams<N>> PrimeField for MontFp<N, P> {
         self.pow_limbs(&Self::modulus_minus(2))
     }
     fn write_le(self, out: &mut [u8]) {
-        let c = {
+        let c = if Self::VALUE {
+            self.0
+        } else {
             let mut one = [0u64; N];
             one[0] = 1;
-            Self::mont_mul_rt(&self.0, &one)
+            Self::mul_words_rt(&self.0, &one)
         };
         for (i, b) in out[..<Self as PrimeField>::BYTES].iter_mut().enumerate() {
             *b = (c[i / 8] >> (8 * (i % 8))) as u8;
@@ -1351,9 +1501,58 @@ mod tests {
         vals.extend((0..1 << 9).map(|_| <F as PrimeField>::sample_rng(&mut rng)));
         for &x in &vals {
             for &y in &vals {
-                assert_eq!(F::mont_mul_rt(&x.0, &y.0), F::mont_mul(&x.0, &y.0), "{x:?} {y:?}");
+                assert_eq!(F::mul_words_rt(&x.0, &y.0), F::mont_mul(&x.0, &y.0), "{x:?} {y:?}");
             }
         }
+    }
+
+    /// The value-form product of `2^255 - 19` and secp256k1's prime equals the generic CIOS
+    /// product taken back to values (`mont(mont(a, b), R^2) = a b`) on every pair of the
+    /// extremes (`0`, `1`, `2`, `p - 1`, `p - 2`, `p - 2^33`, words with all low limbs set, a lone
+    /// top limb) and on 2^18 random pairs, and its output is canonical.
+    fn value_product_is_the_generic_product<P: MontParams<4>>() {
+        type F<P> = MontFp<4, P>;
+        assert_eq!(P::FORM, Form::Value);
+        let p = P::MODULUS;
+        let less = |k: u64| sub_limbs(&p, &[k, 0, 0, 0]).0;
+        let top = p[3];
+        let mut vals: Vec<[u64; 4]> = vec![
+            [0; 4],
+            [1, 0, 0, 0],
+            [2, 0, 0, 0],
+            less(1),
+            less(2),
+            less(1 << 33),
+            [u64::MAX, u64::MAX, u64::MAX, top >> 1],
+            [0, 0, 0, top],
+            [u64::MAX, 0, 0, 0],
+            [0, u64::MAX, u64::MAX, top - 1],
+        ];
+        let mut rng = dsig_field::rng::XofRng::from_seed([0x4c; 32]);
+        vals.extend((0..64).map(|_| <F<P> as PrimeField>::sample_rng(&mut rng).0));
+        let check = |a: &[u64; 4], b: &[u64; 4]| {
+            let got = F::<P>::value_mul(a, b);
+            assert!(!limbs_ge_n(&got, &p), "{} {a:x?} {b:x?}: not canonical", P::NAME);
+            assert_eq!(got, F::<P>::mont_mul(&F::<P>::mont_mul(a, b), &P::R2), "{} {a:x?} {b:x?}", P::NAME);
+            assert_eq!(F::<P>::mul_words_rt(a, b), got);
+        };
+        for a in &vals {
+            for b in &vals {
+                check(a, b);
+            }
+        }
+        for _ in 0..1 << 18 {
+            let (a, b) = (<F<P> as PrimeField>::sample_rng(&mut rng).0, <F<P> as PrimeField>::sample_rng(&mut rng).0);
+            check(&a, &b);
+        }
+    }
+
+    #[test]
+    fn value_products_are_the_generic_product() {
+        assert_eq!(MontFp::<4, P25519>::VALUE_E, 19);
+        assert_eq!(MontFp::<4, PSecp256k1>::VALUE_E, (1 << 32) + 977);
+        value_product_is_the_generic_product::<P25519>();
+        value_product_is_the_generic_product::<PSecp256k1>();
     }
 
     #[test]

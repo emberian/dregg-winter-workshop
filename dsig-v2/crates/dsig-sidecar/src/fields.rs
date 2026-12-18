@@ -1,5 +1,6 @@
 //! The prime fields of the curves the sidecar proves, as [`MontFp`] instances with their pinned
-//! elliptic-curve FFT trees.
+//! elliptic-curve FFT trees; `2^255 - 19` and secp256k1's prime hold values ([`Form::Value`]),
+//! BLS12-381's base field Montgomery form.
 //!
 //! * [`Fp25519`]: `2^255 - 19`, the base field of Ed25519 (Solana and Tower BFT votes).
 //! * [`FpSecp256k1`]: `2^256 - 2^32 - 977`, the base field of secp256k1 (Ethereum transactions).
@@ -10,7 +11,7 @@
 //! ECFFT tree ([`crate::ecfft`]) found by `examples/ecfft_curve_search.rs` and checked on load
 //! ([`crate::ecfft::EcfftParams::check`]).
 
-use crate::field::{EcfftRaw, Ext2, MontFp, MontParams};
+use crate::field::{EcfftRaw, Ext2, Form, MontFp, MontParams};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct P25519;
@@ -18,6 +19,7 @@ pub struct P25519;
 impl MontParams<4> for P25519 {
     const MODULUS: [u64; 4] = [0xffff_ffff_ffff_ffed, u64::MAX, u64::MAX, 0x7fff_ffff_ffff_ffff];
     const MODULUS_BITS: u32 = 255;
+    const FORM: Form = Form::Value;
     /// `p = 5 mod 8`, so `2` is a non-residue (`-1` is a residue).
     const EXT2_NR: i64 = 2;
     /// `y^2 = x (x - 1) (x - 0x731c24)`: found by `ecfft_search_25519` on hbox after 8,055,826
@@ -41,6 +43,7 @@ pub struct PSecp256k1;
 impl MontParams<4> for PSecp256k1 {
     const MODULUS: [u64; 4] = [0xffff_fffe_ffff_fc2f, u64::MAX, u64::MAX, u64::MAX];
     const MODULUS_BITS: u32 = 256;
+    const FORM: Form = Form::Value;
     /// `p = 3 mod 4`, so `-1` is a non-residue.
     const EXT2_NR: i64 = -1;
     /// `y^2 = x (x - 1) (x - 0x10f220)`: found by `ecfft_search_secp256k1` on hbox after

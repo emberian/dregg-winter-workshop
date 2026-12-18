@@ -1,13 +1,13 @@
-// Prime-field arithmetic on 32-bit limbs, the values of dsig_sidecar::field::MontFp. An element
-// is held fully reduced to [0, p) as FP_LIMBS little-endian 32-bit limbs, in its device form:
-//   * FP_CANONICAL (2^255 - 19): the value a itself. The product reduces the 512-bit a b by
+// Prime-field arithmetic on 32-bit limbs, the words of dsig_sidecar::field::MontFp. An element
+// is held fully reduced to [0, p) as FP_LIMBS little-endian 32-bit limbs, in the form MontFp
+// holds it (the host's words split in halves, nothing converted):
+//   * FP_CANONICAL (2^255 - 19, field::Form::Value): the value a itself. The product reduces the 512-bit a b by
 //     2^256 = 38 and 2^255 = 19 (mod p): 64 limb products and 8 small ones, against 136 for a
 //     Montgomery product.
 //   * otherwise: Montgomery form a R mod p, R = 2^(32 * FP_LIMBS) (= 2^(64 N) of MontFp<N, _>),
-//     the u64 limbs of MontFp split in halves; the product is the CIOS Montgomery product with one
-//     final conditional subtraction, the unique a b R^-1 mod p in [0, p), MontFp's.
-// fp_to_device and fp_from_device convert from and to MontFp's Montgomery words, fp_canonical
-// gives the value a (the bytes a proof writes).
+//     the product is the CIOS Montgomery product with one final conditional subtraction, the
+//     unique a b R^-1 mod p in [0, p), MontFp's.
+// fp_canonical gives the value a (the bytes a proof writes).
 //
 // The field is chosen at compile time:
 //   FIELD_FP25519   p = 2^255 - 19 (dsig_sidecar::fields::Fp25519), canonical form
@@ -19,10 +19,6 @@
 const uint FP_P[8] = uint[8](0xffffffedu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
                              0xffffffffu, 0xffffffffu, 0xffffffffu, 0x7fffffffu);
 const uint FP_ONE[8] = uint[8](1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-// MontFp's R = 2^256 mod p = 38, and R^-1 = 38^-1 mod p.
-const uint FP_R[8] = uint[8](38u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-const uint FP_RINV[8] = uint[8](0x9435e50au, 0x435e50d7u, 0x35e50d79u, 0x5e50d794u,
-                                0xe50d7943u, 0x50d79435u, 0x0d79435eu, 0x179435e5u);
 #endif
 
 #ifdef FIELD_BLS381
@@ -117,15 +113,6 @@ void fp_canonical(uint a[FP_LIMBS], out uint r[FP_LIMBS]) {
     r = a;
 }
 
-// MontFp's Montgomery word m = a R to the device form a = m R^-1, and back.
-void fp_to_device(uint m[FP_LIMBS], out uint r[FP_LIMBS]) {
-    fp_mul(m, FP_RINV, r);
-}
-
-void fp_from_device(uint a[FP_LIMBS], out uint r[FP_LIMBS]) {
-    fp_mul(a, FP_R, r);
-}
-
 #else
 
 // CIOS Montgomery product a b R^-1 mod p.
@@ -184,15 +171,6 @@ void fp_canonical(uint a[FP_LIMBS], out uint r[FP_LIMBS]) {
         fp_sub_p(t);
     }
     r = t;
-}
-
-// The device form is MontFp's Montgomery form.
-void fp_to_device(uint m[FP_LIMBS], out uint r[FP_LIMBS]) {
-    r = m;
-}
-
-void fp_from_device(uint a[FP_LIMBS], out uint r[FP_LIMBS]) {
-    r = a;
 }
 
 #endif
