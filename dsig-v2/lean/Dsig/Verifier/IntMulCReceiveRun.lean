@@ -31,13 +31,22 @@ set_option linter.unusedSectionVars false
 
 variable {F : Type} [LawfulIntegralDomain F] [DecidableEq F] {env : Env F}
 
-set_option maxHeartbeats 3000000 in
+open Lean Elab Tactic Meta in
+/-- Close `a = b` with `Eq.refl a` and leave the definitional check to the kernel, which decides
+`receive_eq` in milliseconds where the elaborator's unifier takes half a minute. -/
+elab "kernel_rfl" : tactic => do
+  let g ← getMainGoal
+  let t ← whnfR (← g.getType)
+  let some (_, a, _) := t.eq? | throwError "kernel_rfl: the goal is not an equality"
+  g.assign (← mkEqRefl a)
+  replaceMainGoal []
+
 /-- **`receive` is its phases.** -/
 theorem receive_eq (hP : IntMulC.planOk (Model env) = true) (t : Tok env) :
     IntMulC.receive (H := Model env) t = resFn env (phase1Fn t) := by
   unfold IntMulC.receive
   rw [hP, ite_eq_right (by decide)]
-  rfl
+  kernel_rfl
 
 /-! ## Runs: weakening, the same run, regrouping -/
 
