@@ -137,9 +137,10 @@ cited works for this note; their entries in section 3.4 are as Aker reports them
 128s for scale: qsag 2,121,729 calls (7 x 286,720 + 114,688 + 1); Aker prefix ~959,000; hybrid OTS ~549.
 
 Wall time: no qsag FIPS 205 threshold-signing time is recorded anywhere in the tree. The 128f
-parity test prints `SLH-DSA-SHAKE-128f MPC sign:`; it was requested from the integrator
-(`test qsag-core lib test_rss_slh_dsa_mpc_128f_exact_kat_parity_and_distributed_tsw -- --ignored
---nocapture`, bus msg#50176) and its result is recorded at the end of this section when it lands.
+parity test ran green through the integrator on hbox (batch 20261217-232218, HEAD eb293a9d4):
+52.6 s for the whole test (128f threshold key generation, threshold signing, the reference signer
+and a TSW sweep), box load not recorded. Its `MPC sign:` line is behind `cfg(feature = "std")`,
+which that test build did not enable, so the signing share is not separated.
 It is an in-process three-party run on one host, so it measures computation, not a network. Our
 recorded custody numbers are for our own formats: Jorts 2-of-3 prepared signing 1.0 ms in memory
 (81 ms with a modelled WAN), 3-of-4 Shamir Jorts 0.87 ms (`qsag/README.md:25,60`).
@@ -271,7 +272,17 @@ the signer's grinding budget:
 | Ax (w = 32, v ~ 39, T = 781, n = 24) | 952 | 428 | 6 (TurboSHAKE128, rate 168) / 7 (Keccak-256) / 15 (BLAKE3, SHA-256) | 19 | ~455 to 465 |
 | leanXMSS (as measured in leanVM) | ~1,500 (does not fit C1) | - | - | - | ~128 Keccak (2^17.37 / 1,300) |
 | Zero-bit vote (skip, final) | 24 | 1 | 0 | 19 | 20 |
-| qAx target | <= 1,120 | 100 to 200 by raising `T` (signer grinds more) | per hash | 19 | 130 to 250 |
+| qAx `q160` (w = 16, v = 40, T = 406, n = 24) | 968 | 194 | 8 (Keccak-256) | 18 | 221 |
+| qAx at 128-bit digest (w = 8, v = 46, T = 200) | 1,112 | 122 | 9 | 18 | 150 |
+
+The rows above the leanXMSS one are now Lean: `panzk/lean/Solana/QAx.lean` (`ax192`, `q160`,
+`callsFull`; `steps_eq_verifySteps` proves every accepted vote runs the same number of chain
+steps). A search over `(n, w, v, T)` with grinding at most 2^16 trials and a vote inside 1,120 B
+gives the floor: at Ax's 192-bit digest (`v log w >= 192`) the fewest verifier calls are ~414;
+at 160 bits, 203 (`q160`); only a 138-bit digest reaches ~132. leanXMSS's ~128 to 186 Keccak calls
+buy that with a 2,404-byte signature (`dsig-v2/crates/dsig-agg/src/leanxmss.rs:8-9`: `w = 2`,
+58 chains, 186 permutations per verification), which does not fit Solana's packet. A
+packet-sized vote at Ax's security costs a prover about 2.5x leanXMSS's hash calls.
 
 The hash, every column (ember asked for TurboSHAKE as a first-class candidate):
 
@@ -293,31 +304,56 @@ TurboSHAKE128 (one permutation per step at half price, same permutation as our r
 today: Keccak-256 (FIPS 202, existing syscall, our treasury's hash, the same permutation at 24
 rounds so the same coprocessor proves it) or BLAKE3 (cheapest syscall hash to prove on CPU). Make
 `H` a parameter of `qAx`; propose Keccak-256 first and TurboSHAKE with its syscall SIMD as the
-upgrade, with the measured proof-cost ratio as the argument.
+upgrade, with the measured proof-cost ratio as the argument. Measured 2026-12-18 (section 3.2(e)):
+the 12-round permutation halves our GKR run but its opening currently costs 8x the 24-round one's,
+so today TurboSHAKE gives no saving in our prover; the argument waits on that fix.
 
-#### (e) The certificate as a proof: projected cost (nothing here is measured)
+#### (e) The certificate as a proof: measured on one box, then projected
 
-Calls per certificate = signers x calls per vote. All 644 sign: 644 x 455 = 293,000 (Ax shape) or
-644 x 150 = 97,000 (qAx target). At 2,000: 910,000 or 300,000.
+Measured 2026-12-17/18 on persvati (24 threads; load 1 to 9, recorded per run in
+`persvati:~/mdpool/qsag/run-*.log`); leanVM at commit 029b584a0d, MIT/Apache-2.0, built with its
+own `target-cpu=native` (the `base` tier is the native build), cloned under `~/mdpool/qsag/leanvm`.
 
-| Prover | 644, Ax shape | 644, qAx target | 2,000, qAx target | Size | Status |
-| --- | ---: | ---: | ---: | ---: | --- |
-| leanVM, Keccak leanXMSS, M4 Max 12P CPU | - | ~0.37 s | ~1.15 s | 252 KiB | measured at 1,300 (0.746 s), scaled linearly |
-| ours, BLAKE3 at 37.6 us/core, 24 cores | ~0.46 s | ~0.15 s | ~0.47 s | ~50 KB at a 2^20-row tier (root's figure; `costmodel` to size) | hashing only, projected |
-| ours, Keccak at ~100 us/core, 24 cores | ~1.2 s | ~0.40 s | ~1.25 s | as above | projected |
-| ours, GPU Keccak at 7.5 us/call end to end | ~2.2 s | ~0.73 s | ~2.25 s | as above | projected; GPU commit/opening 7 to 12x faster than CPU per the root |
-| Hem / QSAGIVC2 (Poseidon2 Jorts), 9950X 24T | ~45 s | - | ~140 s | ~0.8 MB | measured 18.0 s at 256 leaves (`qsag/docs/PERFORMANCE.md:23`), scaled |
-| our BLS certificate today | 0.8 to 1.3 s + 69 s per epoch | | | | measured (root) |
+| Workload | leanVM | ours | Ratio |
+| --- | ---: | ---: | ---: |
+| 2^18 Keccak-f[1600] permutations, GKR + commitment + opening, all threads | **474.9 ms** (1.81 us/perm; layers 353.6 ms), 287 KiB, verify 7.3 ms | **4.03 s** at rate 1/2 (15.4 us/perm; GKR run 13.3 us), 1.21 MB; 4.74 s at rate 1/8, 292 KB (`arx_floor_bench`, Everyday80) | **8.5x** |
+| 2^16 permutations, all threads | 146 ms | 1.07 s (rate 1/8) | 7.3x |
+| 2^16 permutations, one thread | - | 6.32 s (96.5 us/perm) | - |
+| 2^16 Keccak-p[1600, 12] (TurboSHAKE), one thread | - | 6.72 s: the GKR run halves (82.3 to 43.0 us) but the opening grows (6.6 to 52.2 us) | - |
+| 644 leanXMSS signatures aggregated (log-inv-rate 2) | **0.597 s**, 243 KiB, verify 14.1 ms; one thread 3.95 s; 24 threads 0.81 s | requested (`dsig-agg` example `bench_leanxmss`, the same scheme verified by our wired Keccak-GKR) | - |
+| 2,000 leanXMSS signatures | **1.97 s**, 239 KiB, verify 19.8 ms, 7.3 GiB peak | - | - |
+| 1,300 leanXMSS (their README's size) | 1.40 s on persvati (0.746 s on their M4 Max) | - | - |
 
-Reading: with a qAx-shaped vote, a 644-signer certificate is projected inside one slot on 24 CPU
-cores; at 2,000 it needs either two to four provers working on alternate slots or a lag of one to
-three slots. Hem is two orders of magnitude off and is not the engine for this. **We do not lead
-the literature today:** leanVM's Keccak GKR proves 700,527 permutations per second on a 12-core
-laptop (same README), about 17 us per permutation per core against our ~100 us (Keccak) and
-37.6 us (BLAKE3); our GPU end-to-end rate (~133,000 per second) is below their laptop CPU. Where we
-can lead: proof size (~50 KB against 252 KiB, if the tier figure holds for this statement), a vote
-that fits Solana's packet (leanXMSS does not), the Solana-native verifier path and key reuse
-(treasury, migration), and a Lean statement tying the certificate to Votor's quorum.
+What this decides: at the Keccak permutation, the unit every hash-based vote certificate is made
+of, leanVM's prover is about 8.5x faster than ours on the same cores, and the gap is in the GKR
+layers, not the commitment. A 644-vote certificate of Ax-shaped votes (293,020 permutations,
+`Solana.QAx`) would take ours about 4.5 s and leanVM's about 0.53 s by these rates. **We do not
+lead.** The 12-round permutation, which should halve our cost, does not yet: its opening path
+costs 8x the 24-round one's (reported to `arxfloor`, bus 2026-12-18). Both points went to the
+`arxfloor` seat with what leanVM's Keccak GKR does differently (a state committed every 12 rounds,
+RMFE packing of 16 ANDs into one product over a degree-23 binary polynomial, GFNI/CLMUL kernels,
+a 192-bit tower field).
+
+Projected from those measured rates (the hash share only; the wiring and the stake tally are not in it):
+
+Calls per certificate = signers x calls per vote (`Solana.QAx.callsCertificate`): all 644 sign
+with `ax192`: 293,020; with `q160`: 142,324. At 2,000: 910,000 and 442,000.
+
+| Prover, rate per permutation measured on persvati (24 threads) | 644, `ax192` | 644, `q160` | 2,000, `q160` |
+| --- | ---: | ---: | ---: |
+| leanVM Keccak GKR, 1.81 us | ~0.53 s | ~0.26 s | ~0.80 s |
+| ours, Keccak-f KeccakCo, 15.4 us | ~4.5 s | ~2.2 s | ~6.8 s |
+| ours, BLAKE3 ArxCo, 17.7 us (2^16, rate 1/8; a BLAKE3 qAx would make about twice the calls of `ax192`'s Keccak-256 count for the leaf compression only) | ~5.2 s | ~2.5 s | ~7.8 s |
+| Hem / QSAGIVC2 (Poseidon2 Jorts, 9950X), from 18.0 s at 256 leaves | ~45 s | - | ~140 s |
+| our BLS certificate today (root's figure) | 0.8 to 1.3 s + 69 s per epoch | | |
+
+Reading: with our prover as it is, a qAx certificate does not fit in a slot at 644 votes; with
+leanVM's Keccak rate it would (0.26 to 0.53 s), and at 2,000 it would need one to two slots. The
+prover rate, not the signature, is what stands between us and Solana's 400 ms; Hem is two orders of
+magnitude off and is not the engine for this. Where we
+can still lead: proof size if a smaller opening tier holds for this statement, a vote that fits
+Solana's packet (leanXMSS does not), the Solana-native verifier path and key reuse (treasury,
+migration), and a Lean statement tying the certificate to Votor's quorum (`Solana.QAx`).
 
 #### (f) The literature table
 
@@ -326,14 +362,14 @@ that fits Solana's packet (leanXMSS does not), the Solana-native verifier path a
 | BLS (Alpenglow today) | 96 B | 96 B + bitmap (384 B cert at 1,500) | fast | ~1 ms | 0.3 to 0.5 ms | pairings (not post-quantum), stateless | v1.1 Table 11; v1.2 table |
 | Ax (Quantumglow) | 952 B; 24 B zero-bit | none on wire; external: ~0.93 / 2.9 MB of votes + paths | 202 us | none | 7.5 us per vote | hash; one-time keys, reuse = equivocation; 5.36 MiB keys/validator/epoch | v1.2 Sec. 5.2 (sol.college) |
 | ML-DSA-44 (SIMD-0772) | 2,420 B (3 datagrams) | set of votes with 60% in E and E+1; up to 1.6 / 5.0 MB | fast | none | fast per vote | module lattices; durable last-vote record | SIMD-0772 draft |
-| leanMultisig / leanVM (leanXMSS) | ~1.5 KB | 252 KiB at 1,300 | - | ~0.37 / ~1.15 s (M4 Max CPU) | 7.8 ms | hash + proof system; stateful XMSS | leanVM README |
+| leanMultisig / leanVM (leanXMSS) | 2,404 B (our implementation of its vectors) | 243 KiB at 644 | - | **0.597 / 1.97 s measured on persvati** (0.746 s at 1,300 on M4 Max) | 14 / 20 ms | hash + proof system; stateful XMSS | leanVM README; section 3.2(e) |
 | Lemur | ~78 KB | ~185 KB at ~1,000 | - | ~1 s | ~15 ms | lattice | v1.2 table |
 | Falcon-512 + LaZer | 666 B | ~70 KB at ~1,000 | - | ~500 ms | ~250 ms | lattice | v1.2 table |
 | Aker (threshold FIPS 205) | 17,088 B (128f) | one signature per quorum | 0.76 to 2.09 s for 2 parties at 2.3 ms RTT | N-of-N, interactive | FIPS 205 verify | Tinier, abort; stateful variants 2^31 to 2^39 | this paper |
 | Threshold FHE (Cheon et al.) | standard | one signature | ~4 min, 8 GPUs (256f) | - | standard | semi-honest, lattice | as cited by Aker |
 | Garbled circuits (Cozzo-Smart; KKV) | standard | one signature | >= 85 min; > 5 h | - | standard | estimates | as cited by Aker |
 | Hem / QSAGIVC2 (ours) | 4,172 to 4,776 B Jorts | ~0.8 MB | ~1 ms (2-of-3 prepared) | ~45 / ~140 s | 35 ms | Poseidon2; stateful | `qsag/docs/PERFORMANCE.md` |
-| qAx + our prover (proposed) | <= 1,120 B; 24 to 32 B zero-bit | ~50 KB | Ax-like | ~0.15 to 0.4 / 0.47 to 1.25 s | to measure | hash + our proof system; Ax's state rule | projected, section 3.2(e) |
+| qAx + our prover (proposed) | 944 to 1,112 B; 24 B zero-bit | ~0.3 to 1.2 MB at today's openings | Ax-like | ~2.2 to 4.5 / ~6.8 s at our measured Keccak rate; 0.26 to 0.53 / 0.80 s at leanVM's | to measure | hash + our proof system; Ax's state rule | projected from measured rates, section 3.2(e) |
 
 #### (g) What the Lean must say
 
@@ -366,7 +402,7 @@ Nothing goes to Anza on a projection. The first item is the measurement.
 
 | # | Build | Expected result | Control |
 | --- | --- | --- | --- |
-| 1 | qAx vote over Keccak-256 and TurboSHAKE128 (extend `wots_c.rs` / `jorts_keccak.rs`), 644 signers with epoch 1117's real stake weights and ranks, one certificate proof of Votor's fifths rule in our binary-field prover; same 644-vote workload run through leanVM on the same box | measured prove time (persvati bench cores, load recorded), bytes, verify time; the like-for-like ratio to leanVM | native verification of every vote; certificate rejected when stake is one unit short |
+| 1 | (Lean done: `panzk/lean/Solana/QAx.lean`; leanVM measured on persvati.) qAx vote over Keccak-256 and TurboSHAKE (extend `wots_c.rs` / `jorts_keccak.rs`, checked against the Lean signer's vectors), 644 signers with epoch 1117's real stake weights and ranks, one certificate proof of Votor's fifths rule in our binary-field prover; same 644-vote workload run through leanVM on the same box | measured prove time (persvati bench cores, load recorded), bytes, verify time; the like-for-like ratio to leanVM | native verification of every vote; certificate rejected when stake is one unit short |
 | 2 | Robustness run: 20% of signers send nothing, 20% send invalid votes | certificate from the remaining >= threshold stake, same cost per included vote | proof accepted only for the valid subset's bitmap |
 | 3 | Lean: `QAx.Scheme`, `provedCert`, `provedCert_safe`; parameter cost model | statements of 3.2(g) checked | `signed_safe` instantiated without new axioms |
 | 4 | On-chain verification of the receipt through the existing Solana verifier path | CU and transaction count | same receipt verified natively |
