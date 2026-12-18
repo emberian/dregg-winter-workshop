@@ -22,3 +22,9 @@ rev = "cbe7ff08e61866053c4d665bd0177b331310cd59"
 
 [[lean_lib]]
 name = "DsigReal"
+
+# Dreggference, for the EVM signature theorems stated here without their curve hypotheses
+# (`DsigReal.EvmSigners`): it requires jaune at the same revision as this package.
+[[require]]
+name = "dreggference"
+path = "../../dreggference/lean"
