@@ -162,7 +162,19 @@ void main() {
                     sh_split[e] = uint64_t(tab[at]) | (uint64_t(tab[at + 1u]) << 32);
                 }
                 barrier();
-                if (in_use) {
+                if (split == 1u && rows == 64u) {
+                    // A whole group of positions on a whole chunk: the fixed loop.
+                    [[unroll]] for (uint g = 0u; g < 16u; ++g) {
+                        uint x = 0u;
+                        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                            x |= uint((sh_w[(4u * g + i) * 4u + pos] >> u) & 1ul) << i;
+                        }
+                        uint at = (g * 16u + x) * 5u;
+                        [[unroll]] for (uint l = 0u; l < 5u; ++l) {
+                            a[l] ^= sh_split[at + l];
+                        }
+                    }
+                } else if (in_use) {
                     for (uint g = sub; 4u * g < rows; g += split) {
                         uint x = 0u;
                         [[unroll]] for (uint i = 0u; i < 4u; ++i) {
