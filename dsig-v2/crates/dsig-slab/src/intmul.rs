@@ -2595,6 +2595,40 @@ impl Coprocessor for IntMulCo {
     }
 }
 
+impl IntMulCo {
+    /// This coprocessor's run of the flat verifier (`crate::flat_lean`): the header's words and
+    /// the two claims of [`Coprocessor::verify_in`], described from the end of the receiver's
+    /// draws, which are the bit batching's six (`theta`), the segment gather's `m` (`rho_w`) and
+    /// the mask gather's `mm` (`rho_m`): the segment's value at `theta ‖ rho_w`, the mask's at
+    /// `theta ‖ rho_m`, the values pushed before the two points.
+    pub(crate) fn flat_run(&self, layout: &Layout, proof: &IntMulProof) -> Result<crate::flat_lean::FlatRun, IntMulError> {
+        use crate::flat_lean::{ClaimAt, FlatRun, Kind};
+        let mut header = Vec::new();
+        let mut h = PublicHeader::recording(&mut header);
+        self.bind(layout, &mut h)?;
+        if h.drew() {
+            return Err(IntMulError::Rejected);
+        }
+        let (m, mm) = (layout.segment(self.seg).vars - 6, layout.segment(self.mask).vars - 6);
+        let points = 6 + m + 6 + mm;
+        let theta = mm + m + 6;
+        Ok(FlatRun {
+            kind: Kind::Multiplier,
+            receive: intmul_lean::receive_raw::<Plain>,
+            a: 0,
+            b: 0,
+            header,
+            claims: vec![
+                ClaimAt::lifted(layout, self.seg, points + 1, (theta, 6 + m), (0, 0)),
+                ClaimAt::lifted(layout, self.mask, points, (theta, 6), (mm, mm)),
+            ],
+            words: self.statement_words(m),
+            labels: LABELS,
+            sent: proof.received_values(),
+        })
+    }
+}
+
 impl CoProver for IntMulCo {
     type Proof = IntMulProof;
     type Error = IntMulError;

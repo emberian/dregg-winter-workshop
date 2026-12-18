@@ -280,7 +280,26 @@ enum Pads<'a> {
 /// `absorb_ext` and `absorb_gf64` — so a [`Coprocessor::prove_in`] cannot accidentally absorb
 /// unpadded private witness field elements directly into the Fiat–Shamir transcript.
 pub struct PublicHeader<'a> {
-    t: &'a mut BinTranscript,
+    t: Sink<'a>,
+}
+
+/// Where a [`PublicHeader`]'s words go: into a transcript, or onto a list (the flat verifier's
+/// statement words, `crate::flat_lean`, which its compiled sequence absorbs in their place).
+enum Sink<'a> {
+    Transcript(&'a mut BinTranscript),
+    /// The words in the order the transcript would absorb them, and whether a draw was asked
+    /// for (a header that draws has no word list: its words depend on the transcript).
+    Words { out: &'a mut Vec<u64>, drew: bool },
+}
+
+/// Bytes as little-endian words, the last zero-padded (`BinTranscript`'s encoding of digests and
+/// byte strings).
+fn le_words(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    bytes.chunks(8).map(|c| {
+        let mut w = [0u8; 8];
+        w[..c.len()].copy_from_slice(c);
+        u64::from_le_bytes(w)
+    })
 }
 
 impl<'a> PublicHeader<'a> {
@@ -288,53 +307,77 @@ impl<'a> PublicHeader<'a> {
     /// routine as `prove_in`.
     #[inline]
     pub fn new(t: &'a mut BinTranscript) -> Self {
-        Self { t }
+        Self { t: Sink::Transcript(t) }
+    }
+
+    /// A header that writes onto `out` the words [`Self::new`] would absorb, in order.
+    pub(crate) fn recording(out: &'a mut Vec<u64>) -> Self {
+        Self { t: Sink::Words { out, drew: false } }
+    }
+
+    /// Whether a recording header was asked for a challenge.
+    pub(crate) fn drew(&self) -> bool {
+        matches!(self.t, Sink::Words { drew: true, .. })
+    }
+
+    fn words(&mut self, label: &[u8], words: impl Iterator<Item = u64>) {
+        match &mut self.t {
+            Sink::Transcript(t) => words.for_each(|w| t.absorb_word(label, w)),
+            Sink::Words { out, .. } => out.extend(words),
+        }
     }
 
     #[inline]
     pub fn absorb_digest32(&mut self, label: &[u8], digest: &[u8; 32]) {
-        self.t.absorb_digest32(label, digest);
+        self.words(label, le_words(digest));
     }
 
     /// An application digest (a key or statement digest), as [`BinTranscript::absorb_app_digest`].
     #[inline]
     pub fn absorb_app_digest(&mut self, label: &[u8], digest: &dsig_field::keccak::Digest) {
-        self.t.absorb_app_digest(label, digest);
+        self.words(label, le_words(digest));
     }
 
     #[inline]
     pub fn absorb_words(&mut self, label: &[u8], words: &[u64]) {
-        self.t.absorb_words(label, words);
+        self.words(label, words.iter().copied());
     }
 
     #[inline]
     pub fn absorb_word(&mut self, label: &[u8], word: u64) {
-        self.t.absorb_word(label, word);
+        self.words(label, core::iter::once(word));
     }
 
     #[inline]
     pub fn absorb_count(&mut self, label: &[u8], count: usize) {
-        self.t.absorb_count(label, count);
+        self.absorb_word(label, count as u64);
     }
 
+    /// A byte string: its length in bytes, then the bytes as little-endian words.
     #[inline]
     pub fn absorb_header(&mut self, label: &[u8], bytes: &[u8]) {
-        self.t.absorb_header(label, bytes);
+        self.words(label, core::iter::once(bytes.len() as u64).chain(le_words(bytes)));
     }
 
     #[inline]
     pub fn absorb_small(&mut self, label: &[u8], params: &[u8]) {
-        self.t.absorb_small(label, params);
+        self.words(label, params.iter().map(|&b| u64::from(b)));
     }
 
     #[inline]
     pub fn draw_challenge(&mut self) -> BinExt {
-        self.t.challenge_ext()
+        match &mut self.t {
+            Sink::Transcript(t) => t.challenge_ext(),
+            Sink::Words { drew, .. } => {
+                *drew = true;
+                BinExt::ZERO
+            }
+        }
     }
 
     #[inline]
     pub fn draw_challenges(&mut self, count: usize) -> Vec<BinExt> {
-        self.t.challenge_exts(count)
+        (0..count).map(|_| self.draw_challenge()).collect()
     }
 }
 
@@ -386,7 +429,7 @@ impl<'a> Tx<'a> {
             self.short = true;
         }
         self.header_bound = true;
-        let mut header = PublicHeader { t: self.t };
+        let mut header = PublicHeader::new(self.t);
         f(&mut header)
     }
 

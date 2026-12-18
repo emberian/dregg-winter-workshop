@@ -143,19 +143,23 @@ What else the theorems leave to Rust:
 
 ## `Dsig.Verifier.FlatC`
 
-`dsig-v2/lean/Dsig/Verifier/FlatC.lean`; linked by no crate yet; Rust: none; model: `Dsig.Verifier.FlatCModel.model`.
+`dsig-v2/lean/Dsig/Verifier/FlatC.lean`; linked by `dsig-v2/crates/dsig-slab/build.rs`; Rust: `dsig-v2/crates/dsig-slab/src/flat_lean.rs`; model: `Dsig.Verifier.FlatCModel.model`.
 
 Every operation at Dsig.Verifier.FlatCModel.model: the transcript as FlatFS's log, each run the receiver's compiled Lean receive at its logging instance (FlatFS.wiring_st and siblings: on st it is the receiver's model run).
 
 | Lean | C symbol | Rust function | model operation | meaning |
 |---|---|---|---|---|
-| `cWord` | `fl_word` | none | `Ops.word` | word i of the flat statement (the binding words, the run table, each run's record), zero past them |
-| `cAbsorbWord` | `fl_absorb_word` | none | `Ops.absorbWord` | absorb the word into the shared BinTranscript (absorb_word); the model logs it |
-| `cAlign` | `fl_align` | none | `Ops.align` | BinTranscript::align: close the pending block where the opening starts |
-| `cRun` | `fl_run` | none | `Ops.run` | run k: the compiled receiver of the kind (0 wr_receive, 1 im_receive, 2 ax_receive, 3 sw_wiring_receive with a b) over run k's words and proof values on the shared transcript; the model runs the same Lean receive at its logging instance (FlatFS) |
-| `cClaim` | `fl_claim` | none | `Ops.claim` | append the last run's scratch entry j from the end as a claim at the run's drawn challenges b .. b+n then the low m bits of sel |
-| `cBatch` | `fl_batch` | none | `Ops.batch` | the compiled claim batch (cb_receive, not deferred) on every claim collected, claim points as its point and values as its scratch; refused unless each point has the view's bit_vars coordinates |
-| `cFail` | `fl_fail` | none | `Ops.fail` | mark the evaluation failed |
+| `cWord` | `fl_word` | `fl_word` | `Ops.word` | word i of the flat statement (the binding words, the run table, each run's record), zero past them |
+| `cAbsorbWord` | `fl_absorb_word` | `fl_absorb_word` | `Ops.absorbWord` | absorb the word into the shared BinTranscript (absorb_word); the model logs it |
+| `cAlign` | `fl_align` | `fl_align` | `Ops.align` | BinTranscript::align: close the pending block where the opening starts |
+| `cRun` | `fl_run` | `fl_run` | `Ops.run` | run k: the compiled receiver of the kind (0 wr_receive, 1 im_receive, 2 ax_receive, 3 sw_wiring_receive with a b) over run k's words and proof values on the shared transcript; the model runs the same Lean receive at its logging instance (FlatFS) |
+| `cClaim` | `fl_claim` | `fl_claim` | `Ops.claim` | append the last run's scratch entry j from the end as a claim at the n run draws that start b before its last draw, then the n' that start b' before it, then the low m bits of sel |
+| `cBatch` | `fl_batch` | `fl_batch` | `Ops.batch` | the compiled claim batch (cb_receive, not deferred) on every claim collected, claim points as its point and values as its scratch; refused unless each point has the view's bit_vars coordinates |
+| `cFail` | `fl_fail` | `fl_fail` | `Ops.fail` | mark the evaluation failed |
+
+What else the theorems leave to Rust:
+
+* The flat statement's words are the Rust caller's: the binding words (transparent_binding), each run's header words (its coprocessor's public header in recording mode), its receiver's statement words and proof values, and its claims' descriptors (each coprocessor's flat_run). That they are the plan's is a precondition of the caller, as each receiver's header is. (`dsig-v2/crates/dsig-slab/src/flat_lean.rs`)
 
 ## `Dsig.Verifier.IntMulC`
 

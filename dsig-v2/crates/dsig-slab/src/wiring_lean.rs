@@ -312,10 +312,7 @@ pub(crate) fn receive<A: Algebra>(
 /// [`receive`] on an arena already made of the mode, transcript, labels [`LABELS`], values and
 /// words; the caller may read the arena's counts afterwards (tests).
 pub(crate) fn receive_on<A: Algebra>(arena: &mut RecvArena<'_, A>, bw: usize, blocks: usize) -> Option<(Vec<BinExt>, Vec<A::V>)> {
-    arena.set_point([]);
-    // SAFETY: the compiled code reaches the arena only through the operations above, each given
-    // `cx`; the arena is not otherwise used until the call returns.
-    let t = call(arena, |cx| unsafe { sw_wiring_receive(cx, 0, bw as u64, blocks as u64) });
+    let t = receive_raw(arena, &[], bw as u64, blocks as u64);
     if arena.failed() || !arena.all_received() || t != arena.scratch().len() as u64 || (t as usize) < blocks {
         return None;
     }
@@ -323,6 +320,16 @@ pub(crate) fn receive_on<A: Algebra>(arena: &mut RecvArena<'_, A>, bw: usize, bl
     let values: Vec<A::V> = handles.into_iter().map(|h| arena.carried(h)).collect();
     let point = arena.point().to_vec();
     (!arena.failed()).then_some((point, values))
+}
+
+/// `WiringC.receive t bw nb` (`sw_wiring_receive`) on `arena`, from an empty scratch list and
+/// point, `bw` the statement words before the block list and `nb` the blocks: the token after it.
+/// The flat verifier's run of the wiring (`crate::flat_lean::Receive`).
+pub(crate) fn receive_raw<A: Algebra>(arena: &mut RecvArena<'_, A>, _words: &[u64], bw: u64, nb: u64) -> u64 {
+    arena.set_point([]);
+    // SAFETY: the compiled code reaches the arena only through the operations above, each given
+    // `cx`; the arena is not otherwise used until the call returns.
+    call(arena, |cx| unsafe { sw_wiring_receive(cx, 0, bw, nb) })
 }
 
 /// `sum_{k < count} sum_{b < width} eq(r_k, k) eq(r_b, b) eq(rho, start + k stride + b)`

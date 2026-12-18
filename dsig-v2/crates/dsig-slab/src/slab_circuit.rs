@@ -184,6 +184,9 @@ pub enum SlabCircuitError {
     Transparent(SlabError<core::convert::Infallible>),
     /// The transparent opening ([`verify_slab_circuit_transparent`]).
     Opening(OpeningError),
+    /// The transparent verifier's compiled sequence (`Dsig.Verifier.FlatC.verify`) refused the
+    /// proof: a receiver's check, a claim read or the claim batch.
+    Refused,
 }
 
 /// A transparent coprocessor's error, or its slab error.
@@ -2309,17 +2312,6 @@ fn verify_slab_circuit_layout(
 // ------------------------------------------------------------------------------------------------
 
 const TRANSPARENT_TRANSCRIPT_TAG: &[u8] = b"dsig-slab/slab-circuit/transparent/v1";
-const WIRING_RECIPE_TAG: &[u8] = b"dsig-slab/slab-circuit/wiring-recipe/v1";
-
-/// The recipe key of a transparent proof's wiring ([`Wiring::generated_by`]): the wiring is
-/// [`LoadedSlabCircuit::build_plan`]'s for `pub_io`, a function of the descriptor `digest50`
-/// binds and of `pub_io`, and `statement` (which carries both) is absorbed when the commitment is
-/// bound, so the transcript holds the 40-byte recipe header in place of the constraint lists.
-fn wiring_key(statement: &[u8]) -> [u8; 32] {
-    let mut key = [0u8; 32];
-    turboshake256(&[WIRING_RECIPE_TAG, statement].concat(), DOMAIN_GATE_TABLE, &mut key);
-    key
-}
 
 /// Transparent proof of a slab circuit, for data that is public anyway (a Solana bank's images
 /// and hashes are chain data): every coprocessor of [`LoadedSlabCircuit::build_plan`] proved in
@@ -2424,8 +2416,10 @@ fn prove_transparent_opened(
             CallCo::KeccakF(k) => call_proofs.push(p.run(k, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?),
         }
     }
-    let wiring = plan.wiring.generated_by(wiring_key(&statement));
-    let wiring_proof = p.run(&wiring, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
+    // The wiring is `build_plan`'s for `pub_io`, a function of the descriptor `digest50` binds and
+    // of `pub_io`, which the statement absorbed with the commitment carries: the transcript holds
+    // the header word `WIREGEN2` in place of the constraint lists.
+    let wiring_proof = p.run(&plan.wiring.generated(), rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
     let opening = if direct { p.open_direct(&mut t) } else { p.open(&mut t) }
         .map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?;
     Ok(SlabCircuitTransparentProof { word_proof, mul_proofs, shout_proofs, arx_proofs, call_proofs, wiring_proof, opening })
@@ -2445,7 +2439,13 @@ pub fn verify_slab_circuit_transparent(
 }
 
 /// [`verify_slab_circuit_transparent`] of a proof whose claims were opened directly (`direct`) or
-/// through the claim batch.
+/// through the claim batch. The sequence up to the opening is the compiled Lean definition
+/// `Dsig.Verifier.FlatC.verify` (`crate::flat_lean`): it absorbs the binding words, runs every
+/// coprocessor's compiled receiver in order on one transcript, collects their claims at the
+/// points its statement words describe, and ends with the claim batch (`!direct` with two claims
+/// or more) or the claims as they are; the `BinPcs` opening is then checked on what it hands on.
+/// A plan with lookups or Keccak-f calls, whose receivers are not compiled Lean, runs the Rust
+/// sequence [`verify_transparent_rust`].
 fn verify_transparent_opened(
     circuit: &LoadedSlabCircuit,
     pub_io: &[u64],
@@ -2469,38 +2469,93 @@ fn verify_transparent_opened(
     }
     let statement = circuit.statement_bytes(pub_io, context);
     let params = transparent_params(&plan.layout, target, dest)?;
-    let mut t = BinTranscript::new(TRANSPARENT_TRANSCRIPT_TAG);
+    if !plan.shout_cos.is_empty() || !plan.call_cos.is_empty() {
+        return verify_transparent_rust(&plan, &statement, params, proof, direct);
+    }
+    let layout = &plan.layout;
+    let commitment = &proof.opening.commitment;
+    let mut runs = vec![plan.word_co.flat_run(layout, &proof.word_proof).map_err(SlabCircuitError::WordOps)?];
+    for (co, x) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
+        runs.push(co.flat_run(layout, x).map_err(SlabCircuitError::IntMul)?);
+    }
+    for (co, x) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
+        runs.push(co.flat_run(layout, x).map_err(SlabCircuitError::Arx)?);
+    }
+    runs.push(plan.wiring.generated().flat_run(layout, &proof.wiring_proof).map_err(SlabCircuitError::Wiring)?);
+    let claims: usize = runs.iter().map(|r| r.claims.len()).sum();
+    let batched = !direct && (claims >= 2 || (layout.is_tiled() && claims > 0));
+    let batch = match (batched, &proof.opening.batch) {
+        (true, Some(b)) => Some(crate::claim_batch::flat_batch(layout, claims, b).map_err(|e| SlabCircuitError::Opening(OpeningError::Batch(e)))?),
+        (false, None) => None,
+        _ => return Err(SlabCircuitError::Opening(OpeningError::Batch(crate::claim_batch::ClaimBatchError::Shape))),
+    };
+    if direct && (layout.is_tiled() || claims == 0 || claims > dsig_binfield::pcs::MAX_CLAIMS) {
+        return Err(SlabCircuitError::Opening(OpeningError::Batch(crate::claim_batch::ClaimBatchError::Shape)));
+    }
+    let binding = transparent_binding(layout, &params, &statement, commitment);
     laps.lap("verify: plan");
-    let mut v = SlabVerifier::new_with_params(plan.layout.clone(), &proof.opening.commitment, params, &statement, &mut t)
+    let (mut t, verdict) = crate::flat_lean::verify(&binding, runs, batch).ok_or(SlabCircuitError::Refused)?;
+    laps.lap("verify: compiled sequence");
+    let claims = match verdict.reduced {
+        Some(reduced) => vec![reduced],
+        None => verdict.claims,
+    };
+    // The opening's parameters and root are among the binding words the compiled sequence
+    // absorbed; `bind_with` on a scratch transcript only makes the token that says so.
+    let bound = dsig_binfield::pcs::BoundStatement::bind_with(&params, commitment, &mut BinTranscript::new(b""), b"", b"", |_| {}, |_| {});
+    dsig_binfield::pcs::verify_bound(&bound, commitment, &claims, &proof.opening.pcs, &mut t)
+        .map_err(|e| SlabCircuitError::Opening(OpeningError::Pcs(e)))?;
+    laps.lap("verify: opening");
+    Ok(())
+}
+
+/// The words a transparent proof binds before its first coprocessor, in the order
+/// `BinTranscript::new` and the slab's commitment binding absorb them: the format word, the
+/// transcript tag as a byte string, the opening's descriptor words, the layout's descriptor
+/// words, the statement as a byte string, the root's words at the opening's digest width.
+fn transparent_binding(layout: &Layout, params: &BinPcsParams, statement: &[u8], commitment: &dsig_binfield::pcs::BinCommitment) -> Vec<u64> {
+    let mut words = Vec::new();
+    let mut h = crate::hidden::PublicHeader::recording(&mut words);
+    h.absorb_word(b"format", dsig_binfield::transcript::FORMAT_WORD);
+    h.absorb_header(b"context", TRANSPARENT_TRANSCRIPT_TAG);
+    h.absorb_words(b"dsig-spine/pcs-params", &params.descriptor_words());
+    h.absorb_words(b"dsig-spine/layout", &layout.descriptor_words());
+    h.absorb_header(b"dsig-spine/statement", statement);
+    let root: Vec<u64> =
+        commitment.root.chunks(8).take(params.digest_width().words()).map(|c| u64::from_le_bytes(c.try_into().expect("whole words"))).collect();
+    h.absorb_words(b"dsig-spine/root", &root);
+    words
+}
+
+/// The Rust sequence of a transparent proof whose plan has lookups or Keccak-f calls: the
+/// coprocessors' Rust verifiers in order on one transcript ([`SlabVerifier`]), then the opening.
+fn verify_transparent_rust(
+    plan: &SlabCircuitPlan<'_>,
+    statement: &[u8],
+    params: BinPcsParams,
+    proof: &SlabCircuitTransparentProof,
+    direct: bool,
+) -> Result<(), SlabCircuitError> {
+    let mut t = BinTranscript::new(TRANSPARENT_TRANSCRIPT_TAG);
+    let mut v = SlabVerifier::new_with_params(plan.layout.clone(), &proof.opening.commitment, params, statement, &mut t)
         .map_err(SlabCircuitError::Transparent)?;
-    laps.lap("verify: bind");
     v.run(&plan.word_co, &proof.word_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::WordOps))?;
-    laps.lap("verify: word rows");
     for (co, x) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
         v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::IntMul))?;
-        laps.lap("verify: multiplier");
     }
     for (co, x) in plan.shout_cos.iter().zip(&proof.shout_proofs) {
         v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Shout))?;
-        laps.lap("verify: shout");
     }
     for (co, x) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
         v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Arx))?;
-        laps.lap("verify: arx program");
     }
     for (co, x) in plan.call_cos.iter().zip(&proof.call_proofs) {
         match co {
             CallCo::KeccakF(k) => v.run(k, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?,
         }
-        laps.lap("verify: call");
     }
-    let wiring = plan.wiring.generated_by(wiring_key(&statement));
-    v.run(&wiring, &proof.wiring_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
-    laps.lap("verify: wiring");
-    if direct { v.finish_direct(&proof.opening, &mut t) } else { v.finish(&proof.opening, &mut t) }
-        .map_err(SlabCircuitError::Opening)?;
-    laps.lap("verify: opening");
-    Ok(())
+    v.run(&plan.wiring.generated(), &proof.wiring_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
+    if direct { v.finish_direct(&proof.opening, &mut t) } else { v.finish(&proof.opening, &mut t) }.map_err(SlabCircuitError::Opening)
 }
 
 // ------------------------------------------------------------------------------------------------

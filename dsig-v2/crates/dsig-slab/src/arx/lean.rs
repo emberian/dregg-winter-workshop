@@ -31,7 +31,8 @@ use dsig_field::field::Field as _;
 use super::{
     ArxCo, ArxError, ArxOp, ArxProof, LABEL_FINALS, LABEL_POSITIONS, LABEL_ROWS, LABEL_SKIP, LABEL_VALUE, Sh, mask,
 };
-use crate::hidden::Algebra;
+use crate::flat_lean::{ClaimAt, FlatRun, Kind};
+use crate::hidden::{Algebra, Plain, PublicHeader};
 use crate::intmul_lean::{Arena, Labels, ONE_H, ZERO_H};
 use crate::layout::Layout;
 use crate::skip;
@@ -129,21 +130,7 @@ impl ArxCo<'_> {
         let vars = self.row_vars();
         let positions = p.sub.0 + p.half_vars();
         let per = self.values_per_part();
-        let shaped = proof.skip.skip.len() == skip::BITS
-            && proof.skip.rows.len() == vars
-            && proof.skip.rows.iter().all(|m| m.len() == 3)
-            && proof.finals.len() == parts
-            && proof.positions.len() == positions
-            && proof.positions.iter().all(|m| m.len() == 2)
-            && proof.values.len() == per * parts;
-        if !shaped {
-            return Err(ArxError::ProofShape);
-        }
-        let mut sent = proof.skip.skip.clone();
-        sent.extend(proof.skip.rows.iter().flatten());
-        sent.extend(proof.finals.iter().flatten());
-        sent.extend(proof.positions.iter().flatten());
-        sent.extend(&proof.values);
+        let sent = self.sent(proof)?;
         let words = self.statement_words();
         let mut arena = Arena::new(a, t, LABELS, &sent, &words);
         // SAFETY: the compiled code reaches the arena only through the operations below, each
@@ -165,6 +152,76 @@ impl ArxCo<'_> {
             return Err(ArxError::Refused);
         }
         Ok(self.claims(layout, &rho, &point[p.k_vars() - 1..], &values))
+    }
+}
+
+/// `ArxC.receive` (`ax_receive`) on `arena` made with the statement `words`: the token after it.
+/// The flat verifier's run of an `ArxCo` (`crate::flat_lean::Receive`).
+pub(crate) fn receive_raw<A: Algebra>(arena: &mut Arena<'_, A>, words: &[u64], _a: u64, _b: u64) -> u64 {
+    // SAFETY: the compiled code reaches the arena only through the operations below, each given
+    // `cx`; the arena is not otherwise used until the call returns.
+    call(arena, words, |cx| unsafe { ax_receive(cx, 0) })
+}
+
+impl ArxCo<'_> {
+    /// The proof's values in the order `ArxC.receive` takes them: the skip message, the row
+    /// rounds, the parts' finals, the positions rounds, the values.
+    fn sent(&self, proof: &ArxProof) -> Result<Vec<BinExt>, ArxError> {
+        let p = self.program;
+        let parts = self.parts.len();
+        let shaped = proof.skip.skip.len() == skip::BITS
+            && proof.skip.rows.len() == self.row_vars()
+            && proof.skip.rows.iter().all(|m| m.len() == 3)
+            && proof.finals.len() == parts
+            && proof.positions.len() == p.sub.0 + p.half_vars()
+            && proof.positions.iter().all(|m| m.len() == 2)
+            && proof.values.len() == self.values_per_part() * parts;
+        if !shaped {
+            return Err(ArxError::ProofShape);
+        }
+        let mut sent = proof.skip.skip.clone();
+        sent.extend(proof.skip.rows.iter().flatten());
+        sent.extend(proof.finals.iter().flatten());
+        sent.extend(proof.positions.iter().flatten());
+        sent.extend(&proof.values);
+        Ok(sent)
+    }
+
+    /// This program's run of the flat verifier (`crate::flat_lean`): the header's words, and the
+    /// claims of [`ArxCo::claims`] described from the end of the receiver's draws, which are the
+    /// skip zerocheck's `V` row rounds (`s`), `gamma`, then the `P` positions rounds (`rho`): part
+    /// `p`'s claims are its values at `rho ‖ s_g[..group vars]` (sub-slot B's at the first
+    /// `sb + hv` of `rho`), `s_g` being `s` from its coordinate `k_vars - 1` on.
+    pub(crate) fn flat_run(&self, layout: &Layout, proof: &ArxProof) -> Result<FlatRun, ArxError> {
+        let mut header = Vec::new();
+        let mut h = PublicHeader::recording(&mut header);
+        self.absorb_header(layout, &mut h)?;
+        if h.drew() {
+            return Err(ArxError::Refused);
+        }
+        let sent = self.sent(proof)?;
+        let words = self.statement_words();
+        let mut alg = Plain;
+        let mut tx = BinTranscript::new(b"dsig-slab/arx-lean/words");
+        let mut arena = Arena::new(&mut alg, &mut tx, LABELS, &[], &words);
+        // SAFETY: as in `receive`.
+        if call(&mut arena, &words, |cx| u64::from(unsafe { ax_words_ok(cx) })) != 1 || arena.failed() {
+            return Err(ArxError::Refused);
+        }
+        let p = self.program;
+        let (v, rho) = (self.row_vars(), p.sub.0 + p.half_vars());
+        let per = self.values_per_part();
+        let total = per * self.parts.len();
+        let s_g = rho + 1 + v - (p.k_vars() - 1);
+        let mut claims = Vec::with_capacity(total);
+        for (k, part) in self.parts.iter().enumerate() {
+            let gl = self.group_vars(part);
+            claims.push(ClaimAt::lifted(layout, part.seg, total - 1 - per * k, (rho, rho), (s_g, gl)));
+            if let (Some(seg_b), Some(sb)) = (part.seg_b, p.sub.1) {
+                claims.push(ClaimAt::lifted(layout, seg_b, total - 2 - per * k, (rho, sb + p.half_vars()), (s_g, gl)));
+            }
+        }
+        Ok(FlatRun { kind: Kind::Arx, receive: receive_raw::<Plain>, a: 0, b: 0, header, claims, words, labels: LABELS, sent })
     }
 }
 

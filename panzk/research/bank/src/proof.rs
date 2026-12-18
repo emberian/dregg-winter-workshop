@@ -471,7 +471,7 @@ pub fn execute_recorded(
             v.run(&co, &steps, &mut t).map_err(|_| "invalid XOF rows")?;
             if generated {
                 v.run(
-                    &wiring.generated_by(digest.try_into().unwrap()),
+                    &wiring.generated(),
                     &link,
                     &mut t,
                 )
@@ -516,7 +516,7 @@ pub fn execute_recorded(
             let steps = p.run(&co, &mut rng, &mut t).unwrap().to_bytes();
             let link = if generated {
                 p.run(
-                    &wiring.generated_by(digest.try_into().unwrap()),
+                    &wiring.generated(),
                     &mut rng,
                     &mut t,
                 )

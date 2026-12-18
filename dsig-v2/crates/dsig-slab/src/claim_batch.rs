@@ -635,6 +635,14 @@ fn shaped<V: ClaimView + ?Sized>(
     Ok(words)
 }
 
+/// The claim batch's statement words on `view` for `claims` claims of the view's claim
+/// variables, and the proof's values in the order the receiver takes them: what the flat
+/// verifier's `batch` runs (`crate::flat_lean`).
+pub(crate) fn flat_batch<V: ClaimView + ?Sized>(view: &V, claims: usize, proof: &ClaimBatchProof) -> Result<(Vec<u64>, Vec<BinExt>), ClaimBatchError> {
+    let n = view.claim_vars();
+    Ok((shaped(view, n, core::iter::repeat_n(n, claims), proof)?, sent(proof)))
+}
+
 /// The proof's values in the order the receiver takes them: each round's `[c0, c2]`, then `m~(r)`.
 fn sent(proof: &ClaimBatchProof) -> Vec<BinExt> {
     proof.rounds.iter().flatten().copied().chain([proof.value]).collect()
