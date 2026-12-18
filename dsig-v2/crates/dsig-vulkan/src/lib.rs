@@ -171,7 +171,7 @@ pub(crate) enum Kernel {
     BinextMulBitsliced = 38,
     BinextMulTable = 39,
     BinextMulShared = 40,
-    ArxOperands = 42,
+    ArxOperands = 41,
 }
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
