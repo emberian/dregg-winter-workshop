@@ -688,8 +688,8 @@ impl CertificateProof {
     }
 }
 
-/// The permutations of the included voters' verifications, padded to a power of two (at
-/// least 4), and the hints; fails on the first included signature [`verify`] rejects.
+/// The permutations of the included voters' verifications, at least 4 (zero states after a
+/// shorter list), and the hints; fails on the first included signature [`verify`] rejects.
 pub fn trace_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>]) -> Result<(Vec<Hint>, Vec<State>), CertError> {
     let signers = stmt.signers();
     if sigs.len() != signers.len() {
@@ -704,13 +704,13 @@ pub fn trace_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>]
     });
     let total: usize = per.iter().map(|r| r.as_ref().map_or(0, |(_, t)| t.len())).sum();
     let mut hints = Vec::with_capacity(signers.len());
-    let mut states = Vec::with_capacity(total.next_power_of_two().max(4));
+    let mut states = Vec::with_capacity(total.max(4));
     for (i, r) in per.into_iter().enumerate() {
         let (h, trace) = r.ok_or(CertError::InvalidSignature { rank: signers[i] })?;
         hints.push(h);
         states.extend(trace);
     }
-    states.resize(total.next_power_of_two().max(4), [0u64; 25]);
+    states.resize(total.max(4), [0u64; 25]);
     Ok((hints, states))
 }
 
@@ -727,8 +727,9 @@ pub fn prove_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>]
     st.mark("trace");
     let calls = stmt.calls(roster, &hints)?;
     st.mark("calls");
-    let instances = inputs.len();
-    debug_assert_eq!(wiring::total_permutations(&calls).next_power_of_two().max(4), instances);
+    // The committed table's instances: the GKR blocks of the batch, rounded up to a power of two.
+    let instances = dsig_keccak_gkr::table_instances(inputs.len());
+    debug_assert_eq!(wiring::total_permutations(&calls).max(4), inputs.len());
     let mut t = stmt.transcript(&hints);
     let wiring_ns = std::sync::atomic::AtomicU64::new(0);
     let pad = stmt.params.hash.pad();
@@ -796,7 +797,8 @@ pub fn verify_certificate(stmt: &CertStatement, roster: &Roster, proof: &Certifi
     st.mark("v.check");
     let calls = stmt.calls(roster, &proof.hints)?;
     st.mark("v.calls");
-    let instances = wiring::total_permutations(&calls).next_power_of_two().max(4);
+    let count = wiring::total_permutations(&calls).max(4);
+    let instances = dsig_keccak_gkr::table_instances(count);
     let mut t = stmt.transcript(&proof.hints);
     let wiring_ns = std::sync::atomic::AtomicU64::new(0);
     let pad = stmt.params.hash.pad();
@@ -804,7 +806,7 @@ pub fn verify_certificate(stmt: &CertStatement, roster: &Roster, proof: &Certifi
         Hash::Keccak256 => Variant::Keccak24,
         Hash::TurboShake256 => Variant::TurboShake12,
     };
-    verify_committed_with(variant, instances, target, dest, &proof.batch.commitment, &proof.batch, &mut t, |t| {
+    verify_committed_with(variant, count, target, dest, &proof.batch.commitment, &proof.batch, &mut t, |t| {
         let t0 = std::time::Instant::now();
         let claim = match variant {
             Variant::Keccak24 => wiring::verify(&calls, instances, &proof.wiring, t),
