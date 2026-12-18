@@ -191,11 +191,12 @@ theorem pinned_agreement_admits_any_value [LawfulField R]
   obtain ⟨A', hagree, hopen⟩ := unpinned_slot_admits_any_value g.masks pads A s hs hpad B
   exact ⟨A', fun t ht => hagree t (fun e => hfree (e ▸ ht)), hopen⟩
 
--- The first registered q22 leaf grammar: 78 of its 3246 slots are pinned (its regions batch,
--- which holds the entry's rows as region 0, is one run with products where there were two).
+-- The first registered q22 leaf grammar: 60 of its 2838 slots are pinned (its regions batch,
+-- which holds the entry's rows and the nine aligned-sponge companions' as regions, is its one
+-- run of the word-row family with products).
 -- A closed evaluation of the definitions above on the committed grammar file.
 #guard (FpPcs.grammar (include_str "../../../crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/grammar0.txt")).map
-    (fun g => ((pinnedSlots g).length, g.masks)) == some (78, 3246)
+    (fun g => ((pinnedSlots g).length, g.masks)) == some (60, 2838)
 
 #assert_std_axioms dot_fold opened_fold_iff derived_fold_forces_queries
 #assert_std_axioms unpinned_slot_admits_any_value pinned_agreement_admits_any_value

@@ -19,9 +19,12 @@ structure RegionSpec where
   constantsId : List Nat
   deriving Inhabited
 
+/-- A registered run grammar as the source row selects it: its mask and claim counts, and the
+shared outer rounds of its regions batch (`outerRoundsOf` of its first run's sends). -/
 structure Grammar where
   masks : Nat
   claims : Nat
+  outerRounds : Nat
   deriving Inhabited
 
 /-- The sends of a regions batch over `specs` with `outer` shared rounds
@@ -98,24 +101,37 @@ private def expectedSource (idx selectors firstSelectors : Nat)
 
 /-- One leaf-specific row. Its first check binds the newly appended section
 and the regions batch's run pointer (the child's first run: the entry's rows,
-then each region's, one row of `specs` each, with `outerRounds` shared rounds);
-later checks walk every registered source and every squeeze locator. Every
-count and offset is a function of `specs` and `outerRounds`. -/
-def sourceRow (id : Nat) (grammars : List Grammar)
-    (specs : List RegionSpec) (outerRounds : Nat) : SemSrc :=
+then each region's, one row of `specs` each); later checks walk every
+registered source and every squeeze locator. The child's grammar, selected by
+its mask and claim counts, fixes the batch's shared outer rounds; every count
+and offset is a function of `specs` and those rounds. -/
+def sourceRow (id : Nat) (grammars : List Grammar) (specs : List RegionSpec) : SemSrc :=
     SP.regionC id "fp_ragged_leaf_source" 1 8 do
   let k := specs.length
   let innerTotal := (specs.map (·.segmentVars)).sum
   let recordW := 16 + 8 * k
   let regionOf := specs.zipIdx.flatMap fun (s, j) => List.replicate s.segmentVars j
-  let gammaOff := 2 + 15 * outerRounds + 15 * k
-  let crossOff := gammaOff + 10 * innerTotal + 10 * k
+  let maxOuter := (grammars.map (·.outerRounds)).foldl max 0
   let one ← word 1; let z ← word 0
   let idx ← SP.arg0
   let pGroups ← SP.carryIn 0; let nGroups ← SP.carryIn 1
   let pAbsorbed ← SP.carryIn 2; let pSqueezed ← SP.carryIn 3
   let pCops ← SP.carryIn 4; let cumCops ← SP.carryIn 5
   let numMasks ← SP.carryIn 6; let nClaims ← SP.carryIn 7
+  -- Exactly one registered grammar matches the child's mask and claim counts (comparisons
+  -- yield all-ones masks, so the hits sum to the all-ones word); its outer rounds are `outer`.
+  let mut hits := z
+  let mut outer := z
+  for grammar in grammars do
+    let en ← SP.and (← SP.eq numMasks (← word grammar.masks))
+      (← SP.eq nClaims (← word grammar.claims))
+    hits ← SP.add hits en
+    outer ← SP.or outer (← SP.and en (← word grammar.outerRounds))
+  SP.trapIf (← SP.neZero (← SP.xor hits (← SP.const (BitVec.allOnes 64))))
+  -- `2 + 15 outer + 15 k`, `gammaOff + 10 innerTotal + 10 k`, `batchSends specs outer`.
+  let gammaOff ← SP.addK (← SP.sub (← SP.shl outer 4) outer) (BitVec.ofNat 64 (2 + 15 * k))
+  let crossOff ← SP.addK gammaOff (BitVec.ofNat 64 (10 * innerTotal + 10 * k))
+  let sends ← SP.addK (← SP.add (← SP.shl outer 1) outer) (BitVec.ofNat 64 (batchSends specs 0))
   let (nChildren, _) ← SP.consRead one (← word 4)
   let (nRecursive, _) ← SP.consRead one (← word 6)
   let pLeaf ← SP.add (← SP.shl pGroups 1) (← SP.shl nGroups 2)
@@ -127,7 +143,7 @@ def sourceRow (id : Nat) (grammars : List Grammar)
   let ptr ← SP.mux (← SP.isZero idx) first second
   let hdr ← arenaWordsDyn one ptr 16
   let regions := hdr.getD 4 z
-  let outerRounds := hdr.getD 5 z
+  let outerW := hdr.getD 5 z
   let finalRounds := hdr.getD 6 z
   let innerRounds := hdr.getD 7 z
   let productCount := hdr.getD 8 z
@@ -149,13 +165,13 @@ def sourceRow (id : Nat) (grammars : List Grammar)
     ← SP.neZero (← SP.shr pGroups 32),
     ← SP.neZero (← SP.shr pSqueezed 32),
     ← neqWords [sectionWords.getD 0 z, hdr.getD 0 z, regions, finalRounds,
-      outerRounds, innerRounds, productCount, crossCount]
-        [← word 2, idx, ← word k, ← word k, ← word outerRounds, ← word innerTotal,
+      outerW, innerRounds, productCount, crossCount]
+        [← word 2, idx, ← word k, ← word k, outer, ← word innerTotal,
          ← word k, ← word k],
     ← neqWords [recordWords] [← SP.addK (← SP.shl regions 3) 16#64],
     ← SP.isZero regions, ← SP.isZero outerSq, ← SP.neZero sourceHi,
     ← neqWords [gammaSq, innerSq, hdr.getD 3 z]
-        [← SP.add outerSq outerRounds, ← SP.addK gammaSq 1#64,
+        [← SP.add outerSq outerW, ← SP.addK gammaSq 1#64,
          ← SP.add innerSq innerRounds],
     ← neqWords [sectionWords.getD 1 z]
         [← SP.add (firstHdr.getD 15 z) recordWords],
@@ -165,16 +181,17 @@ def sourceRow (id : Nat) (grammars : List Grammar)
   SP.trapIf (← neqWords [cop.getD 2 z, cop.getD 3 z, cop.getD 4 z,
       cop.getD 5 z, cop.getD 6 z, cop.getD 7 z,
       productCount, crossCount]
-    [one, ← word (batchSends specs outerRounds), ← word k,
+    [one, sends, ← word k,
       hdr.getD 1 z, hdr.getD 2 z, hdr.getD 3 z, regions, regions])
-  let gammaEnd ← SP.addK (hdr.getD 1 z) (BitVec.ofNat 64 gammaOff)
-  SP.trapIf (← neqWords [hdr.getD 2 z] [← SP.addK (hdr.getD 1 z) (BitVec.ofNat 64 crossOff)])
+  let gammaEnd ← SP.add (hdr.getD 1 z) gammaOff
+  SP.trapIf (← neqWords [hdr.getD 2 z] [← SP.add (hdr.getD 1 z) crossOff])
   let startEnd ← endAt pAbsorbed pSqueezed (← SP.subK outerSq 1#64)
   SP.trapIf (← neqWords [startEnd] [← SP.addK (hdr.getD 1 z) 2#64])
-  for i in List.range outerRounds do
+  for i in List.range maxOuter do
+    let en ← SP.ltu (← word i) outer
     let got ← endAt pAbsorbed pSqueezed (← SP.addK outerSq (BitVec.ofNat 64 i))
-    SP.trapIf (← neqWords [got] [← SP.addK (hdr.getD 1 z)
-      (BitVec.ofNat 64 (2 + 15*(i+1)))])
+    SP.trapIf (← SP.and en (← neqWords [got] [← SP.addK (hdr.getD 1 z)
+      (BitVec.ofNat 64 (2 + 15*(i+1)))]))
   let gammaGot ← endAt pAbsorbed pSqueezed gammaSq
   SP.trapIf (← neqWords [gammaGot] [gammaEnd])
   for i in List.range innerTotal do
@@ -187,14 +204,6 @@ def sourceRow (id : Nat) (grammars : List Grammar)
   let gammaW := (← drawWords pSqueezed gammaSq).take 5
   let pole ← SP.isZero (← neqWords gammaW [one, z, z, z, z])
   SP.trapIf (← neqWords [selectors] [← SP.mux pole (← word 3) one])
-  let mut hits := z
-  for grammar in grammars do
-    let en ← SP.and (← SP.eq numMasks (← word grammar.masks))
-      (← SP.eq nClaims (← word grammar.claims))
-    hits ← SP.add hits en
-  -- Comparisons yield all-ones masks, so exactly one selected grammar sums
-  -- to the all-ones word.
-  SP.trapIf (← SP.neZero (← SP.xor hits (← SP.const (BitVec.allOnes 64))))
   let mids := (specs.flatMap fun s => [s.wiringId, s.constantsId]).eraseDups
   SP.trapIf (← neqWords [regions, nGroups]
     [← word specs.length, ← word mids.length])
