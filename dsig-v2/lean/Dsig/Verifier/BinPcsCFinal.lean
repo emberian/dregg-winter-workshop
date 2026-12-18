@@ -6,7 +6,7 @@ import Dsig.Spine.BinPcsVerifyEval
 At the model instance (`BinPcsCModel.instModel`):
 
 * `butterfly_eq_map`, `pairsOf_eq_map`: `butterfly` and `pairsOf` entry by entry;
-* `bflyGo_model`, `hcGo_model`: the compiled layers push `butterfly` of the block before, and
+* `bfly_model`, `hcGo_model`: the compiled layers push `butterfly` of the block before, and
   their last block is `hcLayers`;
 * `mleLayer_model`, `mleGo_model`: the compiled folds push the `mleEval` layers, the value last;
 * `finalEvalC_model`: `finalEvalC` pushes, last, `finalEvalOf fv fin rTail` of the proof's final
@@ -133,19 +133,19 @@ theorem pushFin_model (n : Nat) (hn : n < 2 ^ 63) (tk : Tok) :
     show (3 : UInt64) ≠ 2 from by decide, ↓reduceIte, toNat_small (show j < 2 ^ 64 by omega)]
 
 /-- **One compiled butterfly layer** of the block `v` at `b` pushes `butterfly half v`. -/
-theorem bflyGo_model (t0 : Tok) (pre v : List E) (hs : t0.s = pre ++ v) (half m : Nat) (hh : 0 < half)
+theorem bfly_model (t0 : Tok) (pre v : List E) (hs : t0.s = pre ++ v) (half m : Nat) (hh : 0 < half)
     (hv : v.length = m * (2 * half)) (hb : pre.length + v.length + 2 * half < 2 ^ 62) (tk : Tok) :
-    bflyGo (H := W) t0 (UInt64.ofNat pre.length) (UInt64.ofNat half) 0 (UInt64.ofNat v.length) tk =
+    bflyM t0 (UInt64.ofNat pre.length) (UInt64.ofNat half) 0 (UInt64.ofNat v.length) tk =
       { tk with s := tk.s ++ butterfly half v } := by
-  have hF : ∀ i n (t : Tok), bflyGo (H := W) t0 (UInt64.ofNat pre.length) (UInt64.ofNat half) i n t =
-      if 0 < n then bflyGo (H := W) t0 (UInt64.ofNat pre.length) (UInt64.ofNat half) (i + 1) (n - 1)
-        { t with s := t.s ++ [show E from ((if i % (2 * UInt64.ofNat half) < UInt64.ofNat half then
-            Ops.get (H := W) t0 (UInt64.ofNat pre.length + i)
-          else Ops.add (Ops.get (H := W) t0 (UInt64.ofNat pre.length + i))
-            (Ops.get (H := W) t0 (UInt64.ofNat pre.length + i - UInt64.ofNat half))) : W)] }
+  have hF : ∀ i n (t : Tok), bflyM t0 (UInt64.ofNat pre.length) (UInt64.ofNat half) i n t =
+      if 0 < n then bflyM t0 (UInt64.ofNat pre.length) (UInt64.ofNat half) (i + 1) (n - 1)
+        { t with s := t.s ++ [if i % (2 * UInt64.ofNat half) < UInt64.ofNat half then
+            t0.s.getD (UInt64.ofNat pre.length + i).toNat zero
+          else add (t0.s.getD (UInt64.ofNat pre.length + i).toNat zero)
+            (t0.s.getD (UInt64.ofNat pre.length + i - UInt64.ofNat half).toNat zero)] }
       else t := by
-    intro i n t; rw [bflyGo]; rfl
-  rw [acc_loop (fun i n t => bflyGo (H := W) t0 (UInt64.ofNat pre.length) (UInt64.ofNat half) i n t) _ hF v.length 0 tk
+    intro i n t; rw [bflyM]; rfl
+  rw [acc_loop (fun i n t => bflyM t0 (UInt64.ofNat pre.length) (UInt64.ofNat half) i n t) _ hF v.length 0 tk
     (by simp; omega), foldl_push, UInt64.toNat_zero, ← List.range_eq_range', butterfly_eq_map half hh m v hv]
   congr 2
   apply List.map_congr_left
@@ -157,7 +157,6 @@ theorem bflyGo_model (t0 : Tok) (pre v : List E) (hs : t0.s = pre ++ v) (half m 
     apply propext
     rw [show (2 : UInt64) = UInt64.ofNat 2 from rfl, ofNat_mul, UInt64.lt_iff_toNat_lt, UInt64.toNat_mod,
       toNat_small (by omega), toNat_small (by omega), toNat_small (by omega)]
-  dsimp only
   by_cases hci : i % (2 * half) < half
   · have hcu : UInt64.ofNat i % (2 * UInt64.ofNat half) < UInt64.ofNat half := hc ▸ hci
     simp only [hcu, hci, ↓reduceIte]
@@ -231,11 +230,13 @@ theorem hcGo_model (N : Nat) (hN : N < 2 ^ 40) : ∀ (n h : Nat) (pre v : List E
     have hv2 : v.length = (m * 2 ^ n) * (2 * h) := by
       rw [hv, hm, Nat.pow_succ]; simp only [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm]
     have hbl := butterfly_length h (m * 2 ^ n) hh v hv2
-    have hbf := bflyGo_model words pf claims tk pre v hs h (m * 2 ^ n) hh hv2 (by
+    have hbf0 := bfly_model tk pre v hs h (m * 2 ^ n) hh hv2 (by
       rw [hv]; have : 2 * h ≤ 2 * N := by omega
       have : N * (n + 1 + 1) = N * (n + 1) + N := Nat.mul_succ _ _
       omega) tk
-    rw [hv] at hbf
+    rw [hv] at hbf0
+    have hbf : Ops.bfly (H := W) tk (UInt64.ofNat pre.length) (UInt64.ofNat h) (UInt64.ofNat N) =
+        { tk with s := tk.s ++ butterfly h v } := hbf0
     rw [hbf, ofNat_add, show (2 : UInt64) * UInt64.ofNat h = UInt64.ofNat (2 * h) from ofNat_mul 2 h]
     have hpre : pre.length + N = (pre ++ v).length := by simp [hv]
     rw [hpre]
@@ -407,7 +408,7 @@ theorem finalEvalC_model (fv : Nat) (hfv : fv ≤ 16) (hfin : 2 ^ fv ≤ pf.fina
     rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by simp at h1; omega)]; rfl
   rw [htake, hv0l, Nat.log2_two_pow]
 
-#assert_std_axioms butterfly_eq_map pairsOf_eq_map pushFin_model bflyGo_model layers_split hcGo_model mleLayer_model
+#assert_std_axioms butterfly_eq_map pairsOf_eq_map pushFin_model bfly_model layers_split hcGo_model mleLayer_model
   mleGo_model finalEvalC_model
 
 end Dsig.Verifier.BinPcsCFinal

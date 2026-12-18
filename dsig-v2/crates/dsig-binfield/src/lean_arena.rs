@@ -22,8 +22,12 @@
 //!   `pack(t, b, k)` is the word whose bit `u` is bit `k` of entry `b + u`'s value (`u < 64`),
 //!   `prod(t, o, z, n, p)` the handle of `p (o_0 + z_0) ⋯ (o_(n-1) + z_(n-1))` (entries `o + j`,
 //!   `z + j`), `dot(t, p, w, n, acc)` that of `acc + Σ_(u < n) e_(p + u) w_(w + u)` (entries times
-//!   words, `mul_gf64`), and `sq_run(t, z, n)` pushes the squares of entries `z .. z + n` when `t`
-//!   is the current token, returning the new one;
+//!   words, `mul_gf64`), and, when `t` is the current token, returning the new one:
+//!   `sq_run(t, z, n)` pushes the squares of entries `z .. z + n`, `halve(t, s, x, n)` the entries
+//!   `e_(s + 2i) + e_(s + 2i + 1) x` (`i < n`), `fc_layer(t, s, w, hb, n)` the pairs of a layer of
+//!   `final_codeword` (`BinPcsCModel.fcLayerM`), `bfly(t, b, h, n)` the entries of `butterfly h`
+//!   (`BinPcsCModel.bflyM`), and `sq_w(t, w, n)` pushes on the word list the squares in `GF(2^64)`
+//!   of words `w .. w + n`;
 //! * `align`, `absorb_word`, `absorb_ext`, `draw_ext`, `draw_word` are `BinTranscript`'s;
 //!   `drawn` is the last word `draw_word` drew;
 //! * `assert_zero(t, h)` fails the evaluation unless `h`'s value is zero;
@@ -378,6 +382,86 @@ impl<'a> Arena<'a> {
         t
     }
 
+    fn halve(&mut self, t: u64, src: u64, x: u64, n: u64) -> u64 {
+        if !self.current(t) {
+            return self.token();
+        }
+        let (t0, mut t) = (t, t);
+        for i in 0..n {
+            let lo = self.entry(t0, src.wrapping_add(2 * i));
+            let hi = self.entry(t0, src.wrapping_add(2 * i + 1));
+            let h = self.make(lo + hi.mul_gf64(GF2_64(x)));
+            t = self.push(t, h);
+            if self.failed {
+                break;
+            }
+        }
+        self.products[1] += n;
+        t
+    }
+
+    fn fc_layer(&mut self, t: u64, src: u64, twb: u64, hb: u64, n: u64) -> u64 {
+        if !self.current(t) {
+            return self.token();
+        }
+        let (t0, mut t) = (t, t);
+        let half = 1u64.wrapping_shl(hb as u32);
+        for u in 0..n {
+            let j = u & half.wrapping_sub(1);
+            let base = src.wrapping_add(u.wrapping_shr(hb as u32).wrapping_shl(hb.wrapping_add(1) as u32));
+            let o = self.entry(t0, base.wrapping_add(half).wrapping_add(j));
+            let tw = GF2_64(self.get_w(t0, twb.wrapping_add(j)));
+            let lo = self.entry(t0, base.wrapping_add(j)) + o.mul_gf64(tw);
+            let (a, b) = (self.make(lo), self.make(lo + o));
+            t = self.push(t, a);
+            t = self.push(t, b);
+            if self.failed {
+                break;
+            }
+        }
+        self.products[1] += n;
+        t
+    }
+
+    fn sq_w(&mut self, t: u64, wb: u64, n: u64) -> u64 {
+        if !self.current(t) {
+            return self.token();
+        }
+        let (t0, mut t) = (t, t);
+        for u in 0..n {
+            let x = GF2_64(self.get_w(t0, wb.wrapping_add(u)));
+            t = self.push_w(t, (x * x).0);
+            if self.failed {
+                break;
+            }
+        }
+        self.products[2] += n;
+        t
+    }
+
+    fn bfly(&mut self, t: u64, b: u64, half: u64, n: u64) -> u64 {
+        if !self.current(t) {
+            return self.token();
+        }
+        let (t0, mut t) = (t, t);
+        let m = 2u64.wrapping_mul(half);
+        for i in 0..n {
+            let x = self.get(t0, b.wrapping_add(i));
+            let r = if m == 0 { i } else { i % m };
+            let h = if r < half {
+                x
+            } else {
+                let v = self.value(x) + self.entry(t0, b.wrapping_add(i).wrapping_sub(half));
+                self.make(v)
+            };
+            t = self.push(t, h);
+            if self.failed {
+                break;
+            }
+        }
+        t
+    }
+
     fn xor_bits(&mut self, t: u64, b: u64, j: u64, n: u64, acc: u64) -> u64 {
         let len = (t >> 32).min(self.scratch_w.len() as u64);
         let mut rest = if n < 64 { j & ((1u64 << n) - 1) } else { j };
@@ -656,6 +740,26 @@ unsafe extern "C" fn bp_sq_run(cx: u64, t: u64, z: u64, n: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bp_dot(cx: u64, t: u64, p: u64, w: u64, n: u64, acc: u64) -> u64 {
     unsafe { arena(cx) }.dot(t, p, w, n, acc)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_halve(cx: u64, t: u64, src: u64, x: u64, n: u64) -> u64 {
+    unsafe { arena(cx) }.halve(t, src, x, n)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_fc_layer(cx: u64, t: u64, src: u64, twb: u64, hb: u64, n: u64) -> u64 {
+    unsafe { arena(cx) }.fc_layer(t, src, twb, hb, n)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_sq_w(cx: u64, t: u64, wb: u64, n: u64) -> u64 {
+    unsafe { arena(cx) }.sq_w(t, wb, n)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_bfly(cx: u64, t: u64, b: u64, half: u64, n: u64) -> u64 {
+    unsafe { arena(cx) }.bfly(t, b, half, n)
 }
 
 #[unsafe(no_mangle)]

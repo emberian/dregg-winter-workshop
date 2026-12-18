@@ -19,7 +19,8 @@ meaning the theorems are about, in terms of `Dsig.Spine.BinPcsVerify`:
   the value is zero; the field operations are `E`'s (`mulG`, `mulY` and `ofLimb0` of the model,
   `sq a` the product `mul a a`, `foldPair` the model's `foldPair` (its words read as
   `GF2_64.ofNat`), `xorBits` the sum of selected words `xorBitsM`, `pack`, `prod`, `sqRun`, `dot` the loops
-  `packM`, `prodM`, `sqRunM`, `dotM` over the token's lists,
+  `packM`, `prodM`, `sqRunM`, `dotM` over the token's lists, `halve`, `fcLayer`, `sqW`, `bfly`
+  the loops `halveM`, `fcLayerM`, `sqWM`, `bflyM`,
   a word read as `GF2_64.ofNat`), `bit a k` is `extBit a k`, `gmul` and `ginv` are `GF2_64`'s
   product and inverse, and
   `cpt i j`, `cval i` are claim `i`'s coordinate `j` and value (zero past them); the digest
@@ -152,6 +153,54 @@ def dotM (t0 : Tok) (bP wb u n : UInt64) (acc : E) : E :=
 termination_by n.toNat
 decreasing_by exact BinPcsC.pred_lt _h
 
+/-- Entries `i, …, i + n - 1` of `butterfly half` of the block at `b` of `t0.s` pushed on `t`: entry
+`i` itself in the low half of its pair of halves, else plus the entry `half` before it. The model
+of `bfly`. -/
+def bflyM (t0 : Tok) (b half i n : UInt64) (t : Tok) : Tok :=
+  if _h : 0 < n then
+    bflyM t0 b half (i + 1) (n - 1) { t with s := t.s ++ [if i % (2 * half) < half then t0.s.getD (b + i).toNat zero
+      else add (t0.s.getD (b + i).toNat zero) (t0.s.getD (b + i - half).toNat zero)] }
+  else t
+termination_by n.toNat
+decreasing_by exact BinPcsC.pred_lt _h
+
+/-- The squares in `GF(2^64)` of the words `wb + u, …` (`n` of them) of `t0.ws` pushed on `t`: the
+model of `sqW`. -/
+def sqWM (t0 : Tok) (wb u n : UInt64) (t : Tok) : Tok :=
+  if _h : 0 < n then
+    let x := t0.ws.getD (wb + u).toNat 0
+    sqWM t0 wb (u + 1) (n - 1) { t with ws := t.ws ++ [UInt64.ofNat (mul (GF2_64.ofNat x.toNat) (GF2_64.ofNat x.toNat)).val] }
+  else t
+termination_by n.toNat
+decreasing_by exact BinPcsC.pred_lt _h
+
+/-- Entries `i, …, i + n - 1` of a step of `final_codeword_at` pushed on `t`: entry `i` is
+`s[src + 2i] + s[src + 2i + 1] x` of `t0.s`. The model of `halve`. -/
+def halveM (t0 : Tok) (src x i n : UInt64) (t : Tok) : Tok :=
+  if _h : 0 < n then
+    halveM t0 src x (i + 1) (n - 1) { t with s := t.s ++ [add (t0.s.getD (src + 2 * i).toNat zero)
+      (Spine.BinPcsVerify.mulG (t0.s.getD (src + 2 * i + 1).toNat zero) (GF2_64.ofNat x.toNat))] }
+  else t
+termination_by n.toNat
+decreasing_by exact BinPcsC.pred_lt _h
+
+/-- Pairs `u, …` (`n` of them) of a layer of `final_codeword` at half `2^hb` pushed on `t`, the
+layer before at `src` of `t0.s`, the step's twiddles from word `twb` of `t0.ws`: pair `u` of block
+`u >>> hb` at `j = u mod 2^hb` pushes `lo = c[base + j] + c[base + 2^hb + j] tw_j` and
+`lo + c[base + 2^hb + j]`. The model of `fcLayer`. -/
+def fcLayerM (t0 : Tok) (src twb hb u n : UInt64) (t : Tok) : Tok :=
+  if _h : 0 < n then
+    let half := (1 : UInt64) <<< hb
+    let j := u &&& (half - 1)
+    let base := src + ((u >>> hb) <<< (hb + 1))
+    let o := t0.s.getD (base + half + j).toNat zero
+    let lo := add (t0.s.getD (base + j).toNat zero)
+      (Spine.BinPcsVerify.mulG o (GF2_64.ofNat (t0.ws.getD (twb + j).toNat 0).toNat))
+    fcLayerM t0 src twb hb (u + 1) (n - 1) { t with s := t.s ++ [lo, add lo o] }
+  else t
+termination_by n.toNat
+decreasing_by exact BinPcsC.pred_lt _h
+
 /-- **The model instance.** -/
 instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E)) :
     Ops (V words pf claims) Tok where
@@ -187,6 +236,10 @@ instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List 
   prod t ob zb n p := prodM t ob zb 0 n (show E from p)
   sqRun t zb n := sqRunM t zb 0 n t
   dot t bP wb n acc := dotM t bP wb 0 n (show E from acc)
+  halve t src x n := halveM t src x 0 n t
+  fcLayer t src twb hb n := fcLayerM t src twb hb 0 n t
+  sqW t wb n := sqWM t wb 0 n t
+  bfly t b half n := bflyM t b half 0 n t
   bit a k := if Dsig.Spine.extBit (show E from a) k.toNat then 1 else 0
   gmul a b := UInt64.ofNat (mul (GF2_64.ofNat a.toNat) (GF2_64.ofNat b.toNat)).val
   cpt i j := ((claims.getD i.toNat ([], zero)).1.getD j.toNat zero : E)
