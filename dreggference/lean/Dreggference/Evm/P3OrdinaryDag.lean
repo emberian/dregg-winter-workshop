@@ -63,7 +63,7 @@ theorem Ext.trans {d₁ d₂ d₃ : Dag} (h₁ : Ext d₁ d₂) (h₂ : Ext d₂
 theorem den_ext {d d' : Dag} (h : Ext d d') (inp : Nat → R) :
     ∀ n, n < n0 + d.ops.size → den n0 d'.ops inp n = den n0 d.ops inp n := by
   intro n
-  induction n using Nat.strong_induction_on with
+  induction n using Nat.strongRecOn with
   | _ n ih =>
     intro hn
     rw [den, den]
