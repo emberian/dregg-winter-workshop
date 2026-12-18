@@ -28,7 +28,10 @@ fn main() {
     let args: Vec<usize> = std::env::args().skip(1).map(|a| a.parse().expect("integer")).collect();
     let signatures = args.first().copied().unwrap_or(700);
     let reps = args.get(1).copied().unwrap_or(3);
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/leanxmss/aggregate/signers5.bin");
+    // The crate directory at run time if the caller names it (a binary copied to another box),
+    // else where it was built.
+    let crate_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string());
+    let path = std::path::Path::new(&crate_dir).join("tests/vectors/leanxmss/aggregate/signers5.bin");
     let bytes = std::fs::read(path).expect("signers5.bin");
     let mut signers: Vec<(PublicKey, [u8; 32], Signature)> = bytes
         .chunks_exact(64 + SIG_SIZE)
