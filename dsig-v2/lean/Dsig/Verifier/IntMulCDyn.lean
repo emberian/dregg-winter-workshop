@@ -7,7 +7,7 @@ import Dsig.Spine.IntMulSound.Instance
 `Dsig.Verifier.IntMulC.receive` reads a multiplier statement as words (the layout is in
 `IntMulC`'s module doc). `decode` reads the same words back as the
 `Dsig.Spine.IntMulSound.Plan` whose receiver `Plan.chain` is: `n`, `m`, and per group its row
-count, its products `(u, la, lb)` and linear terms `(v, lc)` (a weight is the number whose five
+count, the field's width `d` (word `3`), its products `(u, la, lb)` and linear terms `(v, lc)` (a weight is the number whose five
 little-endian 64-bit limbs are its words) and its reads. A listed group's row `x` reads word
 `k` of the row at `at + x rowW + k`; a strided group's row `p 2^i + x` reads
 `hi 2^(s+i) + x 2^s + word(at + p rowW + k)`. Word `k` of run `ρ` in a row is the run's offset
@@ -36,7 +36,7 @@ def weightAt (o : Nat) : Nat := (List.range 5).foldr (fun i acc => wd w (o + i) 
 def wordsOf (b : Nat) : Nat := (b + 63) / 64
 
 /-- Group `g`'s record. -/
-def grpAt (g : Nat) : Nat := wd w (3 + g)
+def grpAt (g : Nat) : Nat := wd w (4 + g)
 
 /-- The products `(u, la, lb)` and linear terms `(v, lc)` of the group record at `o`. -/
 def prodsAt (o : Nat) : List (Nat × Nat × Nat) :=
@@ -78,28 +78,28 @@ def shapeAt (o : Nat) : Shape where
   lins := linsAt w o
   rd := rdAt w o
 
-/-- **The statement's plan.** The mask's width `d` is `5` words a column: `IntMulC`'s
-`basisTab`, `maskCols` and `maskGather` lay out five words per column. -/
+/-- **The statement's plan.** The mask's width `d` is word `3`, the challenge field's width in
+64-bit words: `IntMulC`'s `basisTab`, `maskCols` and `maskGather` lay out `d` words per column. -/
 def decode : Plan where
   n := wd w 0
   m := wd w 1
-  d := 5
+  d := wd w 3
   groups := (List.range (wd w 2)).map fun g => shapeAt w (grpAt w g)
 
-theorem decode_d : (decode w).d = 5 := rfl
+theorem decode_d : (decode w).d = wd w 3 := rfl
 
 /-- A small statement: one listed group of one row, one `64 × 64` product of weight one and one
 128-bit linear term, over `2^1` rows and `2^4` words. -/
 def example1 : List UInt64 :=
-  [1, 4, 1, 4,
-   1, 1, 1, 0, 26, 0, 0, 0, 0,
+  [1, 4, 1, 5, 5,
+   1, 1, 1, 0, 27, 0, 0, 0, 0,
    1, 0, 0, 0, 0, 64, 64,
    1, 0, 0, 0, 0, 128,
    3, 5, 6, 7]
 
 example :
     let P := decode (fun i => example1.getD i.toNat 0)
-    P.n = 1 ∧ P.m = 4 ∧ P.G = 1 ∧ (P.grp 0).count = 1 ∧ (P.grp 0).prods = [(1, 64, 64)]
+    P.n = 1 ∧ P.m = 4 ∧ P.d = 5 ∧ P.G = 1 ∧ (P.grp 0).count = 1 ∧ (P.grp 0).prods = [(1, 64, 64)]
       ∧ (P.grp 0).lins = [(1, 128)] ∧ (List.range 3).map (fun ρ => (P.grp 0).rd ρ 0 0) = [3, 5, 6]
       ∧ (P.grp 0).rd 2 0 1 = 7 := by
   decide +kernel

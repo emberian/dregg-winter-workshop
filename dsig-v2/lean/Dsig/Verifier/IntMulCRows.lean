@@ -95,7 +95,7 @@ end spec
 /-- One group of four listed rows (`n = 2`, `m = 4`), one 64 × 64 product with weight `1` and a
     128-bit linear run with weight `1`; row `x` names words `4 x .. 4 x + 3`. -/
 def exWords : List UInt64 :=
-  [2, 4, 1, 4, 4, 1, 1, 0, 26, 0, 0, 0, 0, 1, 0, 0, 0, 0, 64, 64, 1, 0, 0, 0, 0, 128] ++
+  [2, 4, 1, 5, 5, 4, 1, 1, 0, 27, 0, 0, 0, 0, 1, 0, 0, 0, 0, 64, 64, 1, 0, 0, 0, 0, 128] ++
     (List.range 16).map UInt64.ofNat
 
 def exW (i : UInt64) : UInt64 := exWords.getD i.toNat 0

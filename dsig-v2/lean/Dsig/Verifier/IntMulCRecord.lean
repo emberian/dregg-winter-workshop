@@ -185,14 +185,14 @@ theorem runC_hom (t : T₁) (th eb rb kc wo leaf lc W : UInt64) :
   exact runFold_hom hφ _ _ _ _ _ _ (fun t s => by
     simp only [apply_ite φ, hφ.mul, hφ.eqIdx, hφ.add, hφ.get, one_hom hφ, zero_hom hφ])
 
-theorem basisTab_hom (t : T₁) (th J : UInt64) :
-    ψ (basisTab (H := H₁) t th J) = basisTab (H := H₂) (ψ t) th J := by
+theorem basisTab_hom (t : T₁) (th d J : UInt64) :
+    ψ (basisTab (H := H₁) t th d J) = basisTab (H := H₂) (ψ t) th d J := by
   unfold basisTab
   refine loop_map ψ J _ _ (fun a j => ?_) 0 _ _ rfl
   exact pushAll_hom hφ _ _ _ _ (fun t u => by simp only [sum_hom hφ, hφ.mul, hφ.eqIdx, hφ.basis])
 
-theorem maskCols_hom (t : T₁) (bt eA eC rb kv i0 gb kb c0 lb : UInt64) :
-    ψ (maskCols (H := H₁) t bt eA eC rb kv i0 gb kb c0 lb) = maskCols (H := H₂) (ψ t) bt eA eC rb kv i0 gb kb c0 lb := by
+theorem maskCols_hom (t : T₁) (bt d eA eC rb kv i0 gb kb c0 lb : UInt64) :
+    ψ (maskCols (H := H₁) t bt d eA eC rb kv i0 gb kb c0 lb) = maskCols (H := H₂) (ψ t) bt d eA eC rb kv i0 gb kb c0 lb := by
   unfold maskCols
   refine loop_map ψ lb _ _ (fun a i => ?_) 0 _ _ rfl
   exact pushAll_hom hφ _ _ _ _ (fun t u => by simp only [hφ.add, hφ.mul, hφ.eqIdx, hφ.get])
@@ -236,7 +236,7 @@ theorem depthOf_fn_hom (second : Bool) : depthOf H₁ second = depthOf H₂ seco
 
 /-- Every reading of the statement's words, unfolded to `rd` and read at `H₂`. -/
 macro "words_hom" hφ:term : tactic => `(tactic|
-  simp only [nOf, mOf, gOf, grp, cntOf, kOf, jOf, kindOf, atOf, sOf, iOf, hiOf, pOf, prodAt, laOf,
+  simp only [nOf, mOf, gOf, dOf, grp, cntOf, kOf, jOf, kindOf, atOf, sOf, iOf, hiOf, pOf, prodAt, laOf,
     lbOf, linAt, lcOf, lbG, lcG, kbG, kcG, lbMax, abWords, rowW, cOffIn, kTot, lbTot, kOff, cOff,
     depthOf_fn_hom $hφ, treesOf, dMax, colOf, runBits, runOff, twistPos, rank, active, rd_hom $hφ,
     prodFrom_hom $hφ] <;>
@@ -397,8 +397,8 @@ theorem omegaMask_hom (t : T₁) (sb0 thB epB gB rmB : UInt64) :
   words_hom hφ
   simp only [← hφ.len, maskGather_hom hφ, basisTab_hom hφ]
   congr 1
-  refine loop_map ψ _ _ _ (fun a g => ?_) 0 _ _ (basisTab_hom hφ _ _ _)
-  exact loop_map ψ _ _ _ (fun a' k => maskCols_hom hφ _ _ _ _ _ _ _ _ _ _ _) 0 _ _ rfl
+  refine loop_map ψ _ _ _ (fun a g => ?_) 0 _ _ (basisTab_hom hφ _ _ _ _)
+  exact loop_map ψ _ _ _ (fun a' k => maskCols_hom hφ _ _ _ _ _ _ _ _ _ _ _ _) 0 _ _ rfl
 
 /-! ## The receiver -/
 
@@ -700,11 +700,11 @@ theorem evalHom {I : Interp F} {env : Env F} (hI : AtEnv I env) :
     exact and_congr_right fun _ => ⟨fun k => k h (List.mem_singleton_self _),
       fun k x hx => (List.mem_singleton.1 hx) ▸ k⟩
 
-/-- The receiver's outputs: the last `14 + m + depth (5 lb)` entries (`receive`'s doc), none for a
+/-- The receiver's outputs: the last `14 + m + depth (d lb)` entries (`receive`'s doc), none for a
     statement that fails `planOk`. -/
 def outCount (w : UInt64 → UInt64) : Nat :=
   if planOk (WiringCRecord.TreeOf w) then
-    (14 + mOf (WiringCRecord.TreeOf w) + depth (5 * lbTot (WiringCRecord.TreeOf w))).toNat
+    (14 + mOf (WiringCRecord.TreeOf w) + depth (dOf (WiringCRecord.TreeOf w) * lbTot (WiringCRecord.TreeOf w))).toNat
   else 0
 
 /-- The recorded receiver for the words `w`: the asserted trees, then the outputs. -/

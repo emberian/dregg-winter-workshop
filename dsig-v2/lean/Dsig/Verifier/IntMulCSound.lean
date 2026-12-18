@@ -746,22 +746,21 @@ theorem runC_eq (t : Tok env) (th eb rb kc wo leaf lc W : UInt64)
 def basisFold (env : Env F) (θ : List F) (j u : Nat) : F :=
   sumTo (fun j' => mul (eqTab θ j') (sqIter (env.basis (64 * u + j')) j)) 64
 
-/-- **`basisTab` pushes the basis folds**: for `j < J` and `u < 5`, entry `5 j + u` of what it
+/-- **`basisTab` pushes the basis folds**: for `j < J` and `u < d`, entry `d j + u` of what it
 appends is `basisFold θ j u`, `θ` the six entries from `th`. The position of `θ` is the Dyn
 receiver's layout. -/
-theorem basisTab_eq (t : Tok env) (th J : UInt64) (hth : th.toNat + 6 ≤ t.s.length) :
-    IntMulC.basisTab (H := Model env) t th J =
+theorem basisTab_eq (t : Tok env) (th d J : UInt64) (hd : d.toNat ≤ 5) (hth : th.toNat + 6 ≤ t.s.length) :
+    IntMulC.basisTab (H := Model env) t th d J =
       ({ t with s := (t.s ++ (List.range J.toNat).flatMap fun j =>
-        (List.range 5).map (basisFold env (vec t.s th.toNat 6) j)) } : St F) := by
+        (List.range d.toNat).map (basisFold env (vec t.s th.toNat 6) j)) } : St F) := by
   unfold IntMulC.basisTab
   apply loop_blocks
   intro k hk
   have hJ := J.toNat_lt
-  rw [pushAll_eq _ 5 _ (basisFold env (vec t.s th.toNat 6) k)]
+  rw [pushAll_eq _ d _ (basisFold env (vec t.s th.toNat 6) k)]
   · rw [List.range_succ (n := k), List.flatMap_append, List.flatMap_singleton]
-    simp only [List.append_assoc, UInt64.reduceToNat]
+    simp only [List.append_assoc]
   · intro u hu
-    simp only [UInt64.reduceToNat] at hu
     rw [sum_eq]
     simp only [UInt64.reduceToNat]
     apply sumTo_congr
@@ -771,47 +770,49 @@ theorem basisTab_eq (t : Tok env) (th J : UInt64) (hth : th.toNat + 6 ≤ t.s.le
     simp only [mul_def, eqIdx_def, basis_def, UInt64.reduceToNat]
     rw [h64, u_ofNat (by omega), u_ofNat (by omega), List.append_assoc, vec_left _ _ _ _ hth]
 
-theorem basisTab_getD (t : Tok env) (th J : UInt64) (hth : th.toNat + 6 ≤ t.s.length) (j u : Nat)
-    (hj : j < J.toNat) (hu : u < 5) :
-    (IntMulC.basisTab (H := Model env) t th J).s.getD (t.s.length + 5 * j + u) zero =
+theorem basisTab_getD (t : Tok env) (th d J : UInt64) (hd : d.toNat ≤ 5) (hth : th.toNat + 6 ≤ t.s.length)
+    (j u : Nat) (hj : j < J.toNat) (hu : u < d.toNat) :
+    (IntMulC.basisTab (H := Model env) t th d J).s.getD (t.s.length + d.toNat * j + u) zero =
       basisFold env (vec t.s th.toNat 6) j u := by
-  rw [basisTab_eq t th J hth, Nat.add_assoc, getD_mid, Nat.mul_comm,
-    flatMap_getD _ 5 (fun _ => by simp) _ _ _ hj hu, getD_range_map _ _ _ hu]
+  rw [basisTab_eq t th d J hd hth, Nat.add_assoc, getD_mid, Nat.mul_comm,
+    flatMap_getD _ d.toNat (fun _ => by simp) _ _ _ hj hu, getD_range_map _ _ _ hu]
 
-theorem basisTab_length (t : Tok env) (th J : UInt64) (hth : th.toNat + 6 ≤ t.s.length) :
-    (IntMulC.basisTab (H := Model env) t th J).s.length = t.s.length + J.toNat * 5 := by
-  rw [basisTab_eq t th J hth, List.length_append, flatMap_length _ 5 (fun _ => by simp)]
+theorem basisTab_length (t : Tok env) (th d J : UInt64) (hd : d.toNat ≤ 5) (hth : th.toNat + 6 ≤ t.s.length) :
+    (IntMulC.basisTab (H := Model env) t th d J).s.length = t.s.length + J.toNat * d.toNat := by
+  rw [basisTab_eq t th d J hd hth, List.length_append, flatMap_length _ d.toNat (fun _ => by simp)]
 
-/-- **`maskCols` pushes the mask word weights**: for column `c0 + i` (`i < lb`) and `u < 5`,
+/-- **`maskCols` pushes the mask word weights**: for column `c0 + i` (`i < lb`) and `u < d`,
 `η_A eq(ρ_v, i0 + i) bt(0, u) + η_C eq(γ, c0 + i) bt(lb - 1 - i, u)`, `bt(j, u)` the entry
-`bt + 5 j + u`, `η_A`, `η_C` the entries `eA`, `eC`, `ρ_v`, `γ` the `kv`, `kb` entries from `rb`,
+`bt + d j + u`, `η_A`, `η_C` the entries `eA`, `eC`, `ρ_v`, `γ` the `kv`, `kb` entries from `rb`,
 `gb`. The positions are the Dyn receiver's layout. -/
-theorem maskCols_eq (t : Tok env) (bt eA eC rb kv i0 gb kb c0 lb : UInt64)
+theorem maskCols_eq (t : Tok env) (bt d eA eC rb kv i0 gb kb c0 lb : UInt64)
     (heA : eA.toNat < t.s.length) (heC : eC.toNat < t.s.length) (hrb : rb.toNat + kv.toNat ≤ t.s.length)
-    (hgb : gb.toNat + kb.toNat ≤ t.s.length) (hbt : bt.toNat + 5 * lb.toNat ≤ t.s.length)
+    (hgb : gb.toNat + kb.toNat ≤ t.s.length) (hbt : bt.toNat + d.toNat * lb.toNat ≤ t.s.length)
     (hL : t.s.length < 2 ^ 64) (hi0 : i0.toNat + lb.toNat < 2 ^ 64) (hc0 : c0.toNat + lb.toNat < 2 ^ 64) :
-    IntMulC.maskCols (H := Model env) t bt eA eC rb kv i0 gb kb c0 lb =
-      ({ t with s := (t.s ++ (List.range lb.toNat).flatMap fun i => (List.range 5).map fun u =>
+    IntMulC.maskCols (H := Model env) t bt d eA eC rb kv i0 gb kb c0 lb =
+      ({ t with s := (t.s ++ (List.range lb.toNat).flatMap fun i => (List.range d.toNat).map fun u =>
         add (mul (mul (t.s.getD eA.toNat zero) (eqTab (vec t.s rb.toNat kv.toNat) (i0.toNat + i)))
             (t.s.getD (bt.toNat + u) zero))
           (mul (mul (t.s.getD eC.toNat zero) (eqTab (vec t.s gb.toNat kb.toNat) (c0.toNat + i)))
-            (t.s.getD (bt.toNat + 5 * (lb.toNat - 1 - i) + u) zero))) } : St F) := by
+            (t.s.getD (bt.toNat + d.toNat * (lb.toNat - 1 - i) + u) zero))) } : St F) := by
   unfold IntMulC.maskCols
   apply loop_blocks
   intro k hk
-  rw [pushAll_eq _ 5 _ (fun u =>
+  rw [pushAll_eq _ d _ (fun u =>
       add (mul (mul (t.s.getD eA.toNat zero) (eqTab (vec t.s rb.toNat kv.toNat) (i0.toNat + k)))
           (t.s.getD (bt.toNat + u) zero))
         (mul (mul (t.s.getD eC.toNat zero) (eqTab (vec t.s gb.toNat kb.toNat) (c0.toNat + k)))
-          (t.s.getD (bt.toNat + 5 * (lb.toNat - 1 - k) + u) zero)))]
+          (t.s.getD (bt.toNat + d.toNat * (lb.toNat - 1 - k) + u) zero)))]
   · rw [List.range_succ (n := k), List.flatMap_append, List.flatMap_singleton]
-    simp only [List.append_assoc, UInt64.reduceToNat]
+    simp only [List.append_assoc]
   · intro u hu
-    simp only [UInt64.reduceToNat] at hu
     have hq := lb_sub lb k hk
-    have h5 : (5 * (lb - 1 - UInt64.ofNat k)).toNat = 5 * (lb.toNat - 1 - k) := by
-      rw [u_mul (by rw [hq]; simp only [UInt64.reduceToNat]; omega), hq]; rfl
-    have hp2 : (bt + 5 * (lb - 1 - UInt64.ofNat k) + UInt64.ofNat u).toNat = bt.toNat + 5 * (lb.toNat - 1 - k) + u := by
+    have hdl : d.toNat * (lb.toNat - 1 - k) ≤ d.toNat * lb.toNat := Nat.mul_le_mul_left _ (by omega)
+    have hdl' : d.toNat * (lb.toNat - 1 - k) + d.toNat ≤ d.toNat * lb.toNat := by
+      rw [← Nat.mul_succ]; exact Nat.mul_le_mul_left _ (by omega)
+    have h5 : (d * (lb - 1 - UInt64.ofNat k)).toNat = d.toNat * (lb.toNat - 1 - k) := by
+      rw [u_mul (by rw [hq]; omega), hq]
+    have hp2 : (bt + d * (lb - 1 - UInt64.ofNat k) + UInt64.ofNat u).toNat = bt.toNat + d.toNat * (lb.toNat - 1 - k) + u := by
       rw [u_addk (by rw [u_add (by rw [h5]; omega), h5]; omega), u_add (by rw [h5]; omega), h5]
     simp only [mul_def, add_def, eqIdx_def, get_def]
     rw [hp2, u_addk (by omega), u_addk (by omega), u_addk (by omega), List.append_assoc,
@@ -845,27 +846,33 @@ extends `basisTab`'s output at `t0` (the folds at `θ`), word `u` of column `c0 
 `Σ_{j < 64} eq(θ, j) η_A (eq(ρ_v, i0 + i) basis(j + 64 u)) + Σ_{j < 64} eq(θ, j) η_C
 (eq(γ, c0 + i) basis(j + 64 u)^(2^(lb-1-i)))`: run `2c`'s and run `2c + 1`'s word weights with
 `Plan.maskRuns`' coefficients. `lb ≤ J` and the positions are the Dyn receiver's layout. -/
-theorem maskCols_basisTab (t0 t : Tok env) (th J eA eC rb kv i0 gb kb c0 lb : UInt64)
-    (hth : th.toNat + 6 ≤ t0.s.length) (hp : (IntMulC.basisTab (H := Model env) t0 th J).s <+: t.s)
+theorem maskCols_basisTab (t0 t : Tok env) (th d J eA eC rb kv i0 gb kb c0 lb : UInt64) (hd : d.toNat ≤ 5)
+    (hth : th.toNat + 6 ≤ t0.s.length) (hp : (IntMulC.basisTab (H := Model env) t0 th d J).s <+: t.s)
     (hlb : lb.toNat ≤ J.toNat)
     (heA : eA.toNat < t.s.length) (heC : eC.toNat < t.s.length) (hrb : rb.toNat + kv.toNat ≤ t.s.length)
     (hgb : gb.toNat + kb.toNat ≤ t.s.length) (hL : t.s.length < 2 ^ 64) (hi0 : i0.toNat + lb.toNat < 2 ^ 64)
     (hc0 : c0.toNat + lb.toNat < 2 ^ 64) :
-    IntMulC.maskCols (H := Model env) t (UInt64.ofNat t0.s.length) eA eC rb kv i0 gb kb c0 lb =
-      ({ t with s := (t.s ++ (List.range lb.toNat).flatMap fun i => (List.range 5).map fun u =>
+    IntMulC.maskCols (H := Model env) t (UInt64.ofNat t0.s.length) d eA eC rb kv i0 gb kb c0 lb =
+      ({ t with s := (t.s ++ (List.range lb.toNat).flatMap fun i => (List.range d.toNat).map fun u =>
         add (sumTo (fun j => mul (eqTab (vec t0.s th.toNat 6) j) (mul (t.s.getD eA.toNat zero)
               (mul (eqTab (vec t.s rb.toNat kv.toNat) (i0.toNat + i)) (env.basis (j + 64 * u))))) 64)
           (sumTo (fun j => mul (eqTab (vec t0.s th.toNat 6) j) (mul (t.s.getD eC.toNat zero)
               (mul (eqTab (vec t.s gb.toNat kb.toNat) (c0.toNat + i))
                 (sqIter (env.basis (j + 64 * u)) (lb.toNat - 1 - i))))) 64)) } : St F) := by
   obtain ⟨rest, hrest⟩ := hp
-  have hlen := basisTab_length t0 th J hth
+  have hlen := basisTab_length t0 th d J hd hth
   have hlt : t0.s.length < 2 ^ 64 := by
     have := congrArg List.length hrest; rw [List.length_append, hlen] at this; omega
-  have hread : ∀ j u, j < J.toNat → u < 5 → t.s.getD (t0.s.length + 5 * j + u) zero = basisFold env (vec t0.s th.toNat 6) j u := by
+  have hread : ∀ j u, j < J.toNat → u < d.toNat →
+      t.s.getD (t0.s.length + d.toNat * j + u) zero = basisFold env (vec t0.s th.toNat 6) j u := by
     intro j u hj hu
-    rw [← hrest, getD_left _ _ _ (by rw [hlen]; omega), basisTab_getD t0 th J hth j u hj hu]
-  rw [maskCols_eq t _ eA eC rb kv i0 gb kb c0 lb heA heC hrb hgb
+    have hju : d.toNat * j + u < J.toNat * d.toNat := by
+      have : d.toNat * (j + 1) ≤ d.toNat * J.toNat := Nat.mul_le_mul_left _ hj
+      rw [Nat.mul_succ] at this; rw [Nat.mul_comm J.toNat]; omega
+    rw [← hrest, getD_left _ _ _ (by rw [hlen]; omega), basisTab_getD t0 th d J hd hth j u hj hu]
+  have hdJ : d.toNat * lb.toNat ≤ J.toNat * d.toNat := by
+    rw [Nat.mul_comm J.toNat]; exact Nat.mul_le_mul_left _ hlb
+  rw [maskCols_eq t _ d eA eC rb kv i0 gb kb c0 lb heA heC hrb hgb
     (by rw [u_ofNat hlt]; have := congrArg List.length hrest; rw [List.length_append, hlen] at this; omega)
     hL hi0 hc0, u_ofNat hlt]
   congr 2

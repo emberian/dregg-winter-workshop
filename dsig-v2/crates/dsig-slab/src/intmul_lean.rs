@@ -21,7 +21,8 @@
 //!   evaluation (the receiver squares only public values).
 //! * `im_gpow(o)`: `g^u` for the generator of order `2^320 - 1` and the weight `u` whose five
 //!   little-endian limbs are the statement's words `o .. o + 4` ([`pow_weight`]).
-//! * `im_basis(t, j)`: `basis(t)^(2^j)` for `t, j < 320` (`BinExt::basis`); zero past.
+//! * `im_basis(t, j)`: `basis(t)^(2^j)` for `t, j < 64 d` (`BinExt::basis`), `d` the statement's
+//!   width word (word `3`, the field's `ChallengeField::WORDS`); zero past.
 //! * `im_eq_idx(tk, b, n, i)`: `prod_{u < n} (bit u of i ? x_{b+u} : 1 + x_{b+u})`, `x` the
 //!   public scratch entries `b .. b + n` below the token `tk`, `n <= 64` (from a table of the run
 //!   once it has been read a few times); a carried coordinate or a read at or past the token
@@ -37,7 +38,7 @@
 //!   holds.
 use std::collections::HashMap;
 use dsig_binfield::poly::eq_table;
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 use crate::hidden::{Algebra, Val};
 use crate::intmul::{frobenius, pow_weight};
 
@@ -51,9 +52,10 @@ unsafe extern "C" {
     fn im_run_a(cx: u64, t: u64, th: u64, eb: u64, rb: u64, ka: u64, wo: u64, la: u64, lb: u64, w: u64) -> u64;
     fn im_run_b(cx: u64, t: u64, th: u64, eb: u64, wb: u64, lb: u64, w: u64) -> u64;
     fn im_run_c(cx: u64, t: u64, th: u64, eb: u64, rb: u64, kc: u64, wo: u64, leaf: u64, lc: u64, w: u64) -> u64;
-    fn im_basis_tab(cx: u64, t: u64, th: u64, j: u64) -> u64;
+    fn im_basis_tab(cx: u64, t: u64, th: u64, d: u64, j: u64) -> u64;
     fn im_mask_cols(
-        cx: u64, t: u64, bt: u64, ea: u64, ec: u64, rb: u64, kv: u64, i0: u64, gb: u64, kb: u64, c0: u64, lb: u64,
+        cx: u64, t: u64, bt: u64, d: u64, ea: u64, ec: u64, rb: u64, kv: u64, i0: u64, gb: u64, kb: u64, c0: u64,
+        lb: u64,
     ) -> u64;
     fn im_gather_listed(
         cx: u64, t: u64, rw: u64, m: u64, xb: u64, nr: u64, count: u64, at: u64, stride: u64, off: u64, w: u64, wb: u64,
@@ -66,7 +68,7 @@ unsafe extern "C" {
 }
 
 /// Bits of a field element: `x^(2^320) = x`, and the exponent group has order `2^320 - 1`.
-const ORDER_BITS: usize = 320;
+const ORDER_BITS: usize = 64 * <BinExt as ChallengeField>::WORDS;
 /// `coord_eq` reads of up to this many coordinates are served from one table; longer reads
 /// multiply tables of this many.
 const EQ_BITS: u64 = 12;
@@ -75,6 +77,8 @@ const EQ_TABLE_AFTER: u8 = 3;
 /// `eq_idx` reads of up to this many scratch entries are served from one table once read often
 /// enough ([`eq_idx_after`]); longer reads multiply tables of this many.
 const EQ_IDX_BITS: u64 = 16;
+/// `eq_push` lays out tables of at most this many variables.
+const EQ_PUSH_BITS: u64 = 24;
 
 /// How often `eq_idx` reads a run of `n` entries before the run gets its table: `EQ_TABLE_AFTER`
 /// times, and a long run until its reads' products (`n` each) have cost about `2^n / 64 n`.
@@ -126,6 +130,9 @@ pub(crate) struct Arena<'a, A: Algebra> {
     /// and how often that run was read before it had one.
     ceq: Vec<u32>,
     ceq_reads: Vec<u8>,
+    /// Gather buffers of `dot`.
+    gx: Vec<BinExt>,
+    gy: Vec<BinExt>,
     /// Sums and products of two public values, and those with a carried operand, since the
     /// evaluation began (tests).
     #[cfg(test)]
@@ -143,6 +150,16 @@ const HID: u64 = 1 << 63;
 /// The handles of zero and one in every evaluation.
 pub(crate) const ZERO_H: u64 = 0;
 pub(crate) const ONE_H: u64 = 1;
+
+/// How a run of scratch entries names its values ([`Arena::run_kind`]).
+#[derive(Clone, Copy)]
+enum Run {
+    /// Consecutive public values from this index of the public values.
+    Pub(usize),
+    /// Every entry zero.
+    Zero,
+    Other,
+}
 
 impl<'a, A: Algebra> Arena<'a, A> {
     pub(crate) fn new(alg: &'a mut A, tx: &'a mut BinTranscript, labels: Labels, sent: &'a [BinExt], words: &'a [u64]) -> Self {
@@ -164,6 +181,8 @@ impl<'a, A: Algebra> Arena<'a, A> {
             coord_h: Vec::new(),
             ceq: Vec::new(),
             ceq_reads: Vec::new(),
+            gx: Vec::new(),
+            gy: Vec::new(),
             #[cfg(test)]
             public_ops: 0,
             #[cfg(test)]
@@ -543,6 +562,183 @@ impl<'a, A: Algebra> Arena<'a, A> {
         tk
     }
 
+    /// Whether the `n` entries from `b` lie below the token `tk`, itself at most the list's length.
+    fn run_below(&self, tk: u64, b: u64, n: u64) -> bool {
+        tk <= self.scratch.len() as u64 && b.checked_add(n).is_some_and(|e| e <= tk)
+    }
+
+    /// Push `eq(x[b .. b + n], i)` for `i < 2^n`, `x` the public scratch entries below `tk`, the
+    /// low variable first (`poly::eq_table`); the token after them.
+    pub(crate) fn eq_push(&mut self, tk: u64, b: u64, n: u64) -> u64 {
+        if tk != self.scratch.len() as u64 || n > EQ_PUSH_BITS || !self.run_below(tk, b, n) {
+            self.failed = true;
+            return self.scratch.len() as u64;
+        }
+        let mut point = Vec::with_capacity(n as usize);
+        for k in b..b + n {
+            let h = self.scratch[k as usize];
+            point.push(self.public(h));
+        }
+        let start = self.pubs.len() as u64;
+        self.pubs.extend(eq_table(&point));
+        self.scratch.extend(start..start + (1u64 << n));
+        self.scratch.len() as u64
+    }
+
+    /// How the `n` scratch entries from `b` name their values: consecutive public values from
+    /// `pubs[i]`, all zero, or otherwise.
+    fn run_kind(&self, b: u64, n: u64) -> Run {
+        let hs = &self.scratch[b as usize..(b + n) as usize];
+        let Some(&h0) = hs.first() else { return Run::Zero };
+        if hs.iter().all(|&h| h == ZERO_H) {
+            return Run::Zero;
+        }
+        if h0 & HID == 0
+            && (h0 + n) as usize <= self.pubs.len()
+            && hs.iter().enumerate().all(|(i, &h)| h == h0 + i as u64)
+        {
+            return Run::Pub(h0 as usize);
+        }
+        Run::Other
+    }
+
+    /// `Σ_{i < n} x[xb + i] y[yb + i]` over the scratch entries below `tk`: public operands are
+    /// multiplied in one inner product (read in place when their handles are consecutive,
+    /// gathered otherwise); a carried one takes the sums and products of [`Arena::add`] and
+    /// [`Arena::mul`].
+    pub(crate) fn dot(&mut self, tk: u64, xb: u64, yb: u64, n: u64) -> u64 {
+        if !self.run_below(tk, xb, n) || !self.run_below(tk, yb, n) {
+            self.failed = true;
+            return ZERO_H;
+        }
+        let (kx, ky) = (self.run_kind(xb, n), self.run_kind(yb, n));
+        if matches!(kx, Run::Zero) || matches!(ky, Run::Zero) {
+            return ZERO_H;
+        }
+        let (xs, ys) = (xb as usize..(xb + n) as usize, yb as usize..(yb + n) as usize);
+        let public = self.scratch[xs.clone()].iter().chain(&self.scratch[ys.clone()]).all(|&h| h & HID == 0);
+        if public {
+            #[cfg(test)]
+            {
+                self.public_ops += 2 * n;
+            }
+            let (mut gx, mut gy) = (std::mem::take(&mut self.gx), std::mem::take(&mut self.gy));
+            for (g, k, r) in [(&mut gx, kx, xs.clone()), (&mut gy, ky, ys.clone())] {
+                g.clear();
+                if !matches!(k, Run::Pub(_)) {
+                    for i in r {
+                        let h = self.scratch[i];
+                        g.push(self.pub_at(h));
+                    }
+                }
+            }
+            let at = |k: Run, g: &[BinExt]| -> (usize, bool) {
+                match k {
+                    Run::Pub(i) => (i, true),
+                    _ => (0, g.is_empty()),
+                }
+            };
+            let ((ix, px), (iy, py)) = (at(kx, &gx), at(ky, &gy));
+            let a: &[BinExt] = if px { &self.pubs[ix..ix + n as usize] } else { &gx };
+            let b: &[BinExt] = if py { &self.pubs[iy..iy + n as usize] } else { &gy };
+            let v = dsig_binfield::ext::dot(a, b);
+            (self.gx, self.gy) = (gx, gy);
+            return self.pubv(v);
+        }
+        let mut acc = ZERO_H;
+        for (i, j) in xs.zip(ys) {
+            let (hx, hy) = (self.scratch[i], self.scratch[j]);
+            let p = self.mul(hx, hy);
+            acc = self.add(acc, p);
+        }
+        acc
+    }
+
+    /// Push `x[xb + i] + y[yb + i] + z[zb + i]` for `i < n`, over the scratch entries below `tk`;
+    /// the token after them. Runs of consecutive public values or of zeros are added in place
+    /// into consecutive new values.
+    pub(crate) fn vadd(&mut self, tk: u64, xb: u64, yb: u64, zb: u64, n: u64) -> u64 {
+        if tk != self.scratch.len() as u64 || !self.run_below(tk, xb, n) || !self.run_below(tk, yb, n) || !self.run_below(tk, zb, n)
+        {
+            self.failed = true;
+            return self.scratch.len() as u64;
+        }
+        let kinds = [self.run_kind(xb, n), self.run_kind(yb, n), self.run_kind(zb, n)];
+        if kinds.iter().all(|k| !matches!(k, Run::Other)) {
+            #[cfg(test)]
+            {
+                self.public_ops += 2 * n;
+            }
+            let start = self.pubs.len() as u64;
+            self.pubs.reserve(n as usize);
+            for i in 0..n as usize {
+                let mut v = BinExt::ZERO;
+                for k in kinds {
+                    if let Run::Pub(a) = k {
+                        v ^= self.pubs[a + i];
+                    }
+                }
+                self.pubs.push(v);
+            }
+            self.scratch.extend(start..start + n);
+            return self.scratch.len() as u64;
+        }
+        self.scratch.reserve(n as usize);
+        for i in 0..n {
+            let (hx, hy, hz) = (
+                self.scratch[(xb + i) as usize],
+                self.scratch[(yb + i) as usize],
+                self.scratch[(zb + i) as usize],
+            );
+            let h = if (hx | hy | hz) & HID == 0 {
+                #[cfg(test)]
+                {
+                    self.public_ops += 2;
+                }
+                let (x, y, z) = (self.pub_at(hx), self.pub_at(hy), self.pub_at(hz));
+                match (x == BinExt::ZERO, y == BinExt::ZERO, z == BinExt::ZERO) {
+                    (_, true, true) => hx,
+                    (true, _, true) => hy,
+                    (true, true, _) => hz,
+                    _ => self.pubv(x ^ y ^ z),
+                }
+            } else {
+                let s = self.add(hx, hy);
+                self.add(s, hz)
+            };
+            self.scratch.push(h);
+        }
+        self.scratch.len() as u64
+    }
+
+    /// `Σ_{b < n, bit b of x set} e[xb + b]` over the scratch entries below `tk`, `n ≤ 64`.
+    pub(crate) fn msum(&mut self, tk: u64, xb: u64, x: u64, n: u64) -> u64 {
+        if n > 64 || !self.run_below(tk, xb, n) {
+            self.failed = true;
+            return ZERO_H;
+        }
+        let x = if n == 64 { x } else { x & ((1u64 << n) - 1) };
+        let mut acc = BinExt::ZERO;
+        let mut carried = ZERO_H;
+        let mut bits = x;
+        while bits != 0 {
+            let b = u64::from(bits.trailing_zeros());
+            bits &= bits - 1;
+            let h = self.scratch[(xb + b) as usize];
+            if h & HID == 0 {
+                acc ^= self.pub_at(h);
+            } else {
+                carried = self.add(carried, h);
+            }
+        }
+        #[cfg(test)]
+        {
+            self.public_ops += u64::from(x.count_ones());
+        }
+        let p = self.pubv(acc);
+        if carried == ZERO_H { p } else { self.add(carried, p) }
+    }
+
     /// Word `i` of the statement, zero past it.
     pub(crate) fn word(&self, i: u64) -> u64 {
         self.words.get(i as usize).copied().unwrap_or(0)
@@ -621,16 +817,17 @@ pub(crate) struct GroupWords<'a> {
     pub rows: GroupRows<'a>,
 }
 
-/// The statement words of `IntMulC`'s module doc ("The statement"): `n`, `m`, `G`, the
-/// directory of group records, each record, then every group's rows or template.
+/// The statement words of `IntMulC`'s module doc ("The statement"): `n`, `m`, `G`, the field's
+/// width `d` in 64-bit words, the directory of group records, each record, then every group's rows
+/// or template.
 pub(crate) fn plan_words(n: usize, m: usize, groups: &[GroupWords<'_>]) -> Vec<u64> {
     let gn = groups.len();
-    let mut out = vec![n as u64, m as u64, gn as u64];
-    out.resize(3 + gn, 0);
+    let mut out = vec![n as u64, m as u64, gn as u64, <BinExt as ChallengeField>::WORDS as u64];
+    out.resize(4 + gn, 0);
     let records: usize = groups.iter().map(|g| 9 + 7 * g.prods.len() + 6 * g.lins.len()).sum();
-    let mut rows_at = 3 + gn + records;
+    let mut rows_at = 4 + gn + records;
     for (gi, g) in groups.iter().enumerate() {
-        out[3 + gi] = out.len() as u64;
+        out[4 + gi] = out.len() as u64;
         let (kind, s, i, hi, p) = match g.rows {
             GroupRows::Listed(_) => (0, 0, 0, 0, 0),
             GroupRows::Strided { s, i, hi, p, .. } => (1, s, i, hi, p),
@@ -705,7 +902,12 @@ pub(crate) fn receive<A: Algebra>(
 
 /// `IntMulC.receive` (`im_receive`) on `arena`: the token after it. The flat verifier's run of a
 /// multiplier (`crate::flat_lean::Receive`).
-pub(crate) fn receive_raw<A: Algebra>(arena: &mut Arena<'_, A>, _words: &[u64], _a: u64, _b: u64) -> u64 {
+pub(crate) fn receive_raw<A: Algebra>(arena: &mut Arena<'_, A>, words: &[u64], _a: u64, _b: u64) -> u64 {
+    // The statement's width word must be this field's: the compiled code reads `d` words a mask
+    // column and `64 d` basis elements.
+    if words.get(3).copied() != Some(<BinExt as ChallengeField>::WORDS as u64) {
+        return arena.fail();
+    }
     // SAFETY: the compiled code reaches the arena only through the operations below, each given
     // `cx`; the arena is not otherwise used until the call returns.
     arena.call(|cx| unsafe { im_receive(cx, 0) })
@@ -1019,8 +1221,8 @@ mod tests {
         let s: Vec<BinExt> = theta.iter().chain([&ea, &ec]).chain(&rho_v).chain(&gamma).copied().collect();
         let got = eval_all(&s, &[], |cx, t| unsafe {
             let tb = t;
-            let t1 = im_basis_tab(cx, t, 0, lbm as u64);
-            im_mask_cols(cx, t1, tb, 6, 7, 8, kv as u64, i0 as u64, (8 + kv) as u64, kb as u64, c0 as u64, lbm as u64)
+            let t1 = im_basis_tab(cx, t, 0, 5, lbm as u64);
+            im_mask_cols(cx, t1, tb, 5, 6, 7, 8, kv as u64, i0 as u64, (8 + kv) as u64, kb as u64, c0 as u64, lbm as u64)
         })
         .expect("an evaluation");
         let got = &got[got.len() - 5 * lbm..];

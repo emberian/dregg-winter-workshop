@@ -268,11 +268,11 @@ variable (env)
 noncomputable def bT25 (t3 : Tok env) : Tok env :=
   IntMulC.quadRounds (H := Model env) (bT24 env t3)
     (IntMulC.Ops.get (bT24 env t3) (IntMulC.Ops.len (H := Model env) (bT18 env t3)) : Model env)
-    (IntMulC.depth (5 * IntMulC.lbTot (Model env))) 20
+    (IntMulC.depth (IntMulC.dOf (Model env) * IntMulC.lbTot (Model env))) 20
 
 noncomputable def bT26 (t3 : Tok env) : Tok env :=
   IntMulC.pointOf (H := Model env) (bT25 env t3) (IntMulC.Ops.len (H := Model env) (bT24 env t3)) 4
-    (IntMulC.depth (5 * IntMulC.lbTot (Model env)))
+    (IntMulC.depth (IntMulC.dOf (Model env) * IntMulC.lbTot (Model env)))
 
 noncomputable def bT27 (t3 : Tok env) : Tok env := IntMulC.Ops.recv (H := Model env) (bT26 env t3) 21 1
 
