@@ -223,13 +223,17 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
     | .error e => IO.eprintln s!"{path}: {e}"; return 2
   let s0 := elf.initI []
   let cache := elf.codeCache s0.mem
+  let t0 ← IO.monoMsNow
   let (pcs, sEnd) ← match traceRun cache s0 10_000_000_000 with
     | .ok r => pure r
     | .error e => IO.eprintln e; return 1
   unless sEnd.regs[10] == 0 do IO.eprintln s!"the run exits with code {sEnd.regs[10]}"; return 1
   let pub := sEnd.output.toList.map UInt8.toBitVec
+  let t1 ← IO.monoMsNow
   let regions := cutRegions pcs unroll target 4096
+  let t2 ← IO.monoMsNow
   let states := statesAt cache s0 (regions.map (·.start))
+  let t3 ← IO.monoMsNow
   IO.FS.createDirAll outDir
   let mut A := AState.init elf
   let mut k := 0
@@ -270,15 +274,18 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
     segs := segs.push g
     k := k + insts.size
     A := A'
+  let t4 ← IO.monoMsNow
   unless A.exits elf pub do IO.eprintln "the plan's final state is not the exit call with code 0 and the whole output"; return 1
   -- the receiver's computation from the ELF and the plan gives the same instances
   match expand elf pub segs.toList with
   | some (_, insts, A'') =>
     unless insts.size == k && A'' == A do IO.eprintln "expand disagrees with the emitter"; return 1
   | none => IO.eprintln "expand fails on the plan"; return 1
+  let t5 ← IO.monoMsNow
   IO.FS.writeFile (outDir ++ "/plan.txt") ("\n".intercalate plan.toList ++ "\n")
   for l in summary do IO.println l
   IO.println s!"run: {pcs.size} instructions with the exit call, {total} in {regions.size} segments and {k} instances; output {pub.length} bytes"
+  IO.println s!"emitter ms: run {t1 - t0}, cut {t2 - t1}, states {t3 - t2}, segments {t4 - t3}, receiver's expand {t5 - t4}"
   return 0
 
 def main (args : List String) : IO UInt32 := do
