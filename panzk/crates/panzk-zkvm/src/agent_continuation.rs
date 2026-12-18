@@ -17,7 +17,8 @@
 //! [`ResumeAction`]. [`verify_resume`] accepts it only if
 //!
 //! 1. the evidence proves the pinned spec for this form (the form's digest is the context of
-//!    every kernel proof, so a proof made for another call does not verify);
+//!    every kernel proof, and [`pqtlsn_tool_context`] of it the signed `context` of a pqtlsn
+//!    session's statement, so a proof or a notarization made for another call does not verify);
 //! 2. any action is a verified fill of the pinned membrane at the pinned hidden state that the
 //!    form's [`HolePredicate`] accepts, its debit is within [`ActionBounds::max_spend`], and the
 //!    capability in the pinned slot is the agent's, permits the operation on the target, covers
@@ -469,11 +470,12 @@ impl HttpsToolSpec {
 
 /// The terms of a pqtlsn-notarized HTTPS JSON call: the seats (their ML-DSA-87 key digests in seat
 /// order), the key-exchange groups admitted, the server name and the roots its chain must reach, the
-/// freshness window, the request's
-/// method and target (and, when given, its whole JSON body), the JSON path the result is read at,
-/// and the longest result taken. The evidence is the receipt itself
-/// ([`PqTlsnOracleTranscript`]); the result is read from the response it discloses, a disclosure
-/// the witnessed-call proof replaces.
+/// freshness window, the request's method and target and its whole JSON body when given (without
+/// one the request has no body), the JSON path the result is read at, and the longest result
+/// taken. The evidence is the receipt itself ([`PqTlsnOracleTranscript`]), of a session whose
+/// statement's `context` is [`pqtlsn_tool_context`] of the form's digest: the session was made
+/// for this form, and fills no other. The result is read from the response the receipt
+/// discloses, a disclosure the witnessed-call proof replaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqTlsnHttpsToolSpec {
     pub seat_pins: Vec<[u8; 32]>,
@@ -485,7 +487,8 @@ pub struct PqTlsnHttpsToolSpec {
     pub max_timestamp: u64,
     /// [`panzk_zktls::request_commitment`] of the exact HTTP/1.1 request method and target.
     pub request_commitment: [u8; 32],
-    /// Verifier-chosen JSON body with private, possibly repeated string slots.
+    /// Verifier-chosen JSON body with private, possibly repeated string slots; `None` admits only
+    /// a request without a body.
     pub request_template: Option<crate::zktls_oracle::PqTlsnJsonTemplate>,
     /// Structural JSON path into the HTTP `200 OK` response body.
     pub json_path: Vec<CaveatJsonSegment>,
@@ -553,6 +556,17 @@ impl PqTlsnHttpsToolSpec {
         }
         out
     }
+}
+
+/// The `context` a pqtlsn session made for the form with digest `form` carries in its signed
+/// statement: the first 32 bytes of `digest50("bushel.agent.tool.pqtlsn.context.v1", form)`.
+/// The agent's host sets it as the session's context before the session runs
+/// (`pqtlsn_mpc::session::Config::context`).
+pub fn pqtlsn_tool_context(form: &Digest50) -> [u8; 32] {
+    let d = digest50(b"bushel.agent.tool.pqtlsn.context.v1", &[form]);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&d[..32]);
+    out
 }
 
 /// What a tool call must prove to fill its form.
@@ -826,10 +840,13 @@ pub fn verify_tool_evidence(
             if json_value.is_empty() || json_value.len() > https.max_result_len as usize {
                 return Err(ContinuationError::SpecMismatch("result length"));
             }
-            https
+            let verified = https
                 .caveat(json_value)
-                .verify_transcript(transcript)
+                .verify_transcript_receipt(transcript)
                 .map_err(|e| ContinuationError::ToolProof(format!("{e:?}")))?;
+            if verified.statement.core.context != pqtlsn_tool_context(context) {
+                return Err(ContinuationError::SpecMismatch("pqtlsn session context"));
+            }
         }
         (
             ToolCallSpec::ModelReceipt {
@@ -1544,33 +1561,71 @@ mod tests {
         }
     }
 
+    /// `POST /v1/quote` to `api.oracle.example` with the `Authorization` value and the body's
+    /// `side` value private, answered `200 OK` with
+    /// `{"account":"private-user@oracle.example","quote":{"mint":"SOL","price_e6":187420000}}`,
+    /// notarized for the form of [`quote_spec`] (pqtlsn's `workshop_fixtures <dir> agent-quote`):
+    /// a two-party session of the authenticated engine whose seat key and test root come from
+    /// fixed seeds, so its pin and root are the same in every regeneration, and whose statement's
+    /// `context` is `agent-quote.context.hex`. `SATS_0` and `CATS_0` disclosed.
+    const AGENT_QUOTE: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../panzk-zktls/tests/fixtures/pqtlsn/agent-quote.pqtlsn"
+    ));
+    const AGENT_QUOTE_PINS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../panzk-zktls/tests/fixtures/pqtlsn/agent-quote.pins.hex"
+    ));
+    const AGENT_QUOTE_ROOT: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../panzk-zktls/tests/fixtures/pqtlsn/agent-quote.root.der"
+    ));
+    /// [`pqtlsn_tool_context`] of the digest of the quote form, in hex: the context the fixture's
+    /// session was made under (the generator reads it from this file).
+    const AGENT_QUOTE_CONTEXT: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../panzk-zktls/tests/fixtures/pqtlsn/agent-quote.context.hex"
+    ));
+
+    /// The terms of the agent's quote call, chosen before the call: the seat and root the
+    /// fixture's session used, `X25519MLKEM768`, December 2026 through November 2027, the quote
+    /// request with its `side` value a private slot, and the result at `quote.price_e6`.
+    fn quote_spec() -> PqTlsnHttpsToolSpec {
+        use crate::zktls_oracle::tests::pqtlsn::{pins, quote_template};
+        PqTlsnHttpsToolSpec {
+            seat_pins: pins(AGENT_QUOTE_PINS),
+            allowed_groups: vec![0x11EC],
+            sni_hostname: b"api.oracle.example".to_vec(),
+            trust_anchors: vec![AGENT_QUOTE_ROOT.to_vec()],
+            min_timestamp: 1_796_083_200,
+            max_timestamp: 1_827_619_200,
+            request_commitment: panzk_zktls::request_commitment(b"POST /v1/quote"),
+            request_template: Some(quote_template()),
+            json_path: vec![
+                CaveatJsonSegment::Key(b"quote".to_vec()),
+                CaveatJsonSegment::Key(b"price_e6".to_vec()),
+            ],
+            require_peek_resistant: true,
+            max_result_len: 32,
+        }
+    }
+
     #[test]
     fn pqtlsn_template_survives_suspension_and_evidence_delivery() {
-        use crate::zktls_oracle::tests::pqtlsn::discharge_pqtlsn;
+        let quote = |json_value: &[u8]| ToolEvidence::PqTlsnHttps {
+            transcript: Box::new(PqTlsnOracleTranscript { receipt: AGENT_QUOTE.to_vec() }),
+            json_value: json_value.to_vec(),
+        };
         let (form_bytes, evidence_bytes, expected) = {
-            let (terms, transcript) = discharge_pqtlsn(ADMIN, 192);
-            let spec = ToolCallSpec::PqTlsnHttps(PqTlsnHttpsToolSpec {
-                seat_pins: terms.seat_pins,
-                allowed_groups: terms.allowed_groups,
-                sni_hostname: terms.sni_hostname,
-                trust_anchors: terms.trust_anchors,
-                min_timestamp: terms.min_timestamp,
-                max_timestamp: terms.max_timestamp,
-                request_commitment: terms.expected_request_commitment.unwrap(),
-                request_template: terms.request_template,
-                json_path: terms.json_path,
-                require_peek_resistant: true,
-                max_result_len: 32,
-            });
+            let spec = ToolCallSpec::PqTlsnHttps(quote_spec());
             let pending = form(UmemBoundary::genesis([3; 50]), spec, b"private-quote", None);
-            let evidence = ToolEvidence::PqTlsnHttps {
-                transcript: Box::new(transcript),
-                json_value: terms.expected_value,
-            };
+            let evidence = quote(b"187420000");
             (pending.to_wire_bytes().unwrap(), evidence.to_wire_bytes().unwrap(), pending.digest())
         };
         let mut pending = AgentPendingForm::from_wire_bytes(&form_bytes).unwrap();
         assert_eq!(pending.digest(), expected);
+        let context: String = pqtlsn_tool_context(&expected).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(context, AGENT_QUOTE_CONTEXT.trim(), "agent-quote.context.hex names the quote form");
         let fill = ToolFill {
             evidence: ToolEvidence::from_wire_bytes(&evidence_bytes).unwrap(),
             action: None,
@@ -1583,6 +1638,29 @@ mod tests {
         assert_ne!(outcome.post_boundary.root(), pending.pre_boundary.root());
         eprintln!("PQ template form={} evidence={}", form_bytes.len(), evidence_bytes.len());
 
+        // Another call of the same agent on the same terms: the session was not made for it.
+        let another = form(UmemBoundary::genesis([3; 50]), pending.spec.clone(), b"another-quote", None);
+        assert_eq!(
+            verify_resume(&another, &fill, &kernels, &caps(), 2),
+            Err(ContinuationError::SpecMismatch("pqtlsn session context"))
+        );
+        // Under this form's context, the receipt states neither another body nor another value.
+        let ToolCallSpec::PqTlsnHttps(spec) = pending.spec.clone() else { unreachable!() };
+        let mut other_body = spec.clone();
+        other_body.request_template.as_mut().unwrap().body[9] = b'X';
+        let refused = |spec: PqTlsnHttpsToolSpec, evidence: &ToolEvidence| {
+            matches!(
+                verify_tool_evidence(&ToolCallSpec::PqTlsnHttps(spec), evidence, &expected, &kernels),
+                Err(ContinuationError::ToolProof(_))
+            )
+        };
+        assert!(refused(other_body, &fill.evidence));
+        assert!(refused(spec.clone(), &quote(b"987420000")));
+        // Terms without the template admit only a request without a body.
+        let bare = PqTlsnHttpsToolSpec { request_template: None, ..spec };
+        assert!(refused(bare, &fill.evidence));
+
+        // The suspended form without its template is another form, and this session is not its.
         let ToolCallSpec::PqTlsnHttps(ref mut https) = pending.spec else { unreachable!() };
         assert!(https.request_template.take().is_some());
         assert_ne!(pending.digest(), expected);
