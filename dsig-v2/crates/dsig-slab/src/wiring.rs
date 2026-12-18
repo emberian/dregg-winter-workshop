@@ -274,6 +274,59 @@ fn send_run(target: &mut impl WeightTarget, pos: usize, len: usize, e: BinExt, w
     }
 }
 
+/// A packed block's public weights before its six bit variables are bound, recorded by the walk
+/// that sorts them into blocks: each entry is a word of the block, a group (a bit `0..64`, or `64 +`
+/// a run shape) and a coefficient. At the point of the six rounds a bit `b` weighs `eq[b]` and a
+/// run `sum_b weights[b] eq[o + b]`.
+#[derive(Default)]
+struct PackedRecord {
+    words: Vec<u32>,
+    groups: Vec<u32>,
+    values: Vec<BinExt>,
+    shapes: Vec<(RunShape, Vec<BinExt>)>,
+}
+
+impl PackedRecord {
+    fn bit(&mut self, word: usize, bit: usize, e: BinExt) {
+        self.push(word, bit as u32, e);
+    }
+
+    fn run(&mut self, word: usize, shape: RunShape, e: BinExt, weights: &[BinExt]) {
+        let at = match self.shapes.iter().position(|(k, _)| *k == shape) {
+            Some(at) => at,
+            None => {
+                self.shapes.push((shape, weights[..shape.1].to_vec()));
+                self.shapes.len() - 1
+            }
+        };
+        self.push(word, 64 + at as u32, e);
+    }
+
+    fn push(&mut self, word: usize, group: u32, e: BinExt) {
+        if e != BinExt::ZERO {
+            self.words.push(word as u32);
+            self.groups.push(group);
+            self.values.push(e);
+        }
+    }
+
+    /// One weight per word of a block of `n_words` words at `eq = eq(point, .)` of the six bit
+    /// variables, as points: each entry's coefficient times its group's weight, across the pool.
+    fn bind(self, eq: &[BinExt; 64], n_words: usize) -> crate::quad::SparseWeights {
+        let scales: Vec<BinExt> =
+            eq.iter().copied().chain(self.shapes.iter().map(|&((o, len, _), ref w)| dot(w, &eq[o..o + len]))).collect();
+        let (groups, mut values) = (self.groups, self.values);
+        dsig_field::par::for_each_chunk_mut(&mut values, 1 << 12, |off, part| {
+            for (v, &g) in part.iter_mut().zip(&groups[off..]) {
+                *v = scales[g as usize] * *v;
+            }
+        });
+        let mut w = crate::quad::SparseWeights::new(n_words);
+        w.points(self.words, values);
+        w
+    }
+}
+
 /// The weights `e_i = eq(r, i)` of [`Wiring`], as the product of two half tables
 /// (`O(2^(mu/2))` field elements instead of `2^mu`).
 struct EqWeights {
@@ -1031,10 +1084,12 @@ impl Wiring {
     // T[i,j] = sum_word W(word,i) m(word,j). The diagonal is the claim.
     // Folding the same variable on both axes gives another such matrix.
     // This answers the first six rounds without expanding either bit table.
+    // The block's weights then come from `record`, bound at the six rounds' point: equal
+    // positions add, including cancellations.
     fn packed_sumcheck_in(
-        &self, ch: &WiringChallenges, off: usize, words: &[u64], mut cross: Vec<BinExt>, tx: &mut Tx<'_>,
+        words: &[u64], mut cross: Vec<BinExt>, record: PackedRecord, tx: &mut Tx<'_>,
     ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
-        assert!(off.is_multiple_of(64) && words.len().is_power_of_two());
+        assert!(words.len().is_power_of_two());
         let n = words.len().trailing_zeros() as usize + 6;
         let mut rounds = Vec::with_capacity(n);
         let mut point = Vec::with_capacity(n);
@@ -1061,41 +1116,8 @@ impl Wiring {
             }
         }
         let eq: [BinExt; 64] = eq_table(&point).try_into().unwrap();
-        // Re-emit the public weights, specializing directly into one field
-        // element per word. Equal positions add, including cancellations.
-        // A run's bit weights meet `eq` once per shape: `e sum_b weights[b] eq[o + b]`.
-        struct Bound<'a> {
-            off: usize,
-            eq: &'a [BinExt; 64],
-            w: Vec<BinExt>,
-            folds: Vec<(RunShape, BinExt)>,
-        }
-        impl WeightTarget for Bound<'_> {
-            fn bit(&mut self, pos: usize, e: BinExt) {
-                let local = pos.wrapping_sub(self.off);
-                if local / 64 < self.w.len() {
-                    self.w[local / 64] ^= e * self.eq[local % 64];
-                }
-            }
-            fn run(&mut self, pos: usize, len: usize, e: BinExt, weights: &[BinExt]) {
-                let local = pos.wrapping_sub(self.off) / 64;
-                if local < self.w.len() {
-                    let shape = (pos % 64, len, weights.len());
-                    let s = match self.folds.iter().find(|(k, _)| *k == shape) {
-                        Some(&(_, s)) => s,
-                        None => {
-                            let s = dot(&weights[..len], &self.eq[pos % 64..pos % 64 + len]);
-                            self.folds.push((shape, s));
-                            s
-                        }
-                    };
-                    self.w[local] ^= e * s;
-                }
-            }
-        }
-        let mut bound = Bound { off, eq: &eq, w: vec![BinExt::ZERO; words.len()], folds: Vec::new() };
-        self.for_each_weight_split(ch, &mut bound);
-        let value = crate::quad::prove_c02_rounds_on_words(bound.w, words, &eq, LABEL_ROUND, tx, &mut rounds, &mut point);
+        let w = record.bind(&eq, words.len());
+        let value = crate::quad::prove_c02_rounds_on_weights(w, words, &eq, LABEL_ROUND, tx, &mut rounds, &mut point);
         (rounds, point, value)
     }
 
@@ -1298,6 +1320,8 @@ impl Wiring {
             /// Per block, per run shape: the shape's bit weights and the column sums
             /// `sum_runs e bit_j(m(word))` of its runs.
             run_sums: Vec<Vec<(RunShape, Vec<BinExt>, [BinExt; 64])>>,
+            /// Per packed block, its weights for binding after the six rounds.
+            records: Vec<PackedRecord>,
             last: usize,
             stray: bool,
         }
@@ -1316,6 +1340,7 @@ impl Wiring {
                 match self.slot[last] {
                     usize::MAX => self.stray = true,
                     j if self.packed[last] => {
+                        self.records[j].bit((pos - self.cover[last].0) / 64, pos % 64, e);
                         let row = &mut self.w[j][(pos % 64) * 64..][..64];
                         let mut bits = self.words[pos / 64];
                         while bits != 0 {
@@ -1340,6 +1365,7 @@ impl Wiring {
                     usize::MAX => self.stray = true,
                     j if self.packed[last] => {
                         let shape = (pos % 64, len, weights.len());
+                        self.records[j].run((pos - off) / 64, shape, e, weights);
                         let sums = &mut self.run_sums[j];
                         let at = match sums.iter().position(|(k, _, _)| *k == shape) {
                             Some(at) => at,
@@ -1370,12 +1396,13 @@ impl Wiring {
             packed: &packed,
             words: table.words,
             run_sums: vec![Vec::new(); w.len()],
+            records: (0..w.len()).map(|_| PackedRecord::default()).collect(),
             w,
             last: 0,
             stray: false,
         };
         self.for_each_weight_split(&ch, &mut sort);
-        let Sort { mut w, run_sums, stray, .. } = sort;
+        let Sort { mut w, run_sums, records, stray, .. } = sort;
         for (wb, shapes) in w.iter_mut().zip(run_sums) {
             for ((o, _, _), weights, sums) in shapes {
                 for (b, &x) in weights.iter().enumerate() {
@@ -1421,10 +1448,10 @@ impl Wiring {
 
         let mut parts = Vec::with_capacity(blocks.len());
         let mut claims = Vec::with_capacity(blocks.len());
-        for ((&i, wb), sent_sum) in blocks.iter().zip(w).zip(sent_sums) {
+        for (((&i, wb), record), sent_sum) in blocks.iter().zip(w).zip(records).zip(sent_sums) {
             let (off, vars) = cover[i];
             let (rounds, point, value) = if packed[i] {
-                self.packed_sumcheck_in(&ch, off, block_words(i), wb, tx)
+                Self::packed_sumcheck_in(block_words(i), wb, record, tx)
             } else {
                 Self::block_sumcheck_in(block_words(i), wb, tx)
             };
@@ -2270,7 +2297,29 @@ mod block_wiring_tests {
         assert_eq!(b.challenge_exts(32), pads);
         let block = &words[offset / 64..];
         let expected = Wiring::block_sumcheck_in(block, dense, &mut Tx::padded(&mut a, &pads));
-        let actual = wiring.packed_sumcheck_in(&ch, offset, block, cross, &mut Tx::padded(&mut b, &pads));
+        // The block's record, as the sorting walk keeps it for a packed block.
+        struct Recorder {
+            off: usize,
+            words: usize,
+            rec: PackedRecord,
+        }
+        impl WeightTarget for Recorder {
+            fn bit(&mut self, pos: usize, e: BinExt) {
+                let local = pos.wrapping_sub(self.off) / 64;
+                if local < self.words {
+                    self.rec.bit(local, pos % 64, e);
+                }
+            }
+            fn run(&mut self, pos: usize, len: usize, e: BinExt, weights: &[BinExt]) {
+                let local = pos.wrapping_sub(self.off) / 64;
+                if local < self.words {
+                    self.rec.run(local, (pos % 64, len, weights.len()), e, weights);
+                }
+            }
+        }
+        let mut recorder = Recorder { off: offset, words: block.len(), rec: PackedRecord::default() };
+        wiring.for_each_weight_split(&ch, &mut recorder);
+        let actual = Wiring::packed_sumcheck_in(block, cross, recorder.rec, &mut Tx::padded(&mut b, &pads));
         assert_eq!(actual, expected);
         assert_eq!(a.challenge_ext(), b.challenge_ext());
     }
