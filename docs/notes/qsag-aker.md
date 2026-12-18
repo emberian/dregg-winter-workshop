@@ -386,6 +386,12 @@ commitment is one Reed-Solomon codeword of the whole table, and the GKR layers, 
 follow its challenges: about 0.3 s of the 0.34-0.40 s Offchain `q128` proof remains after the last
 vote, two 200 ms slots.
 
+One isolated Zen 5 core at 4.0 GHz, 644 signatures each, at ebe445a26 (`r13-1core.log`): ours, `q128`
+votes, common128 Offchain 1.54-1.59 s (GKR, commitment and opening 1.28-1.35 s, wiring 0.20-0.22 s),
+519,120 B, verify 18-21 ms; ours, `ax192` 10.1 s (8.86 s and 1.08 s), 686,720 B, verify 83-93 ms;
+leanVM, leanXMSS-160 at rate 1/4, 2.78 s, 243.2 KiB, verify 12.8 ms; Binary Jolt, the same
+leanXMSS, 9.44 s, 482,504 B, verify 6.1 ms.
+
 One core, `ax192` Keccak common128 Offchain (before 450818ca7): 11.05 s, of which the GKR, commitment
 and opening 8.28 s (28 us a permutation) and the wiring 2.62 s. The GPU path (hbox, RX 6750 XT, proof
 bytes identical to the CPU's) runs the GKR, commitment and opening of `ax192` in 1.8-2.2 s and of
