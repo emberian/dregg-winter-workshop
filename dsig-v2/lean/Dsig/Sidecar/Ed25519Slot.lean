@@ -733,7 +733,18 @@ Who discharges each hypothesis, beyond those of `slot_batch_sound`: `hR`, `hk` t
 signature copies' slots `1 .. 1024` (`R_enc | k` of both rows) to the binary hash circuit's words
 (`HashCircuit.sat_bytes`); `hA` the parity link of the key copies' slots `1 .. 512` to the binary
 side's key table row, together with the binary side's check that the `A_enc` each signature hashes is
-the row `key i` it is given (`hashco`); `hs` the verifier, from the signatures' bytes. -/
+the row `key i` it is given (`hashco`); `hs` the verifier, from the signatures' bytes.
+
+What the receiver supplies and what links bind (for the slot fold, which consumes this statement):
+* bound to the binary side by the parity link (`Ed25519SlotLink`): every signature's `R_enc` and `k`
+  (the binary hash proof binds them to the messages the block commits), and every key row's `A_enc`
+  (the binary side's key table);
+* supplied by the receiver today, one value per signature: `S` (`sOf`, in `σ` and `hs`) and the
+  coefficients `zv`, a hash of the bound data; and per slot: the revealed point `P`, the challenges
+  `ρ` and the chain challenges.
+To reach a receiver that holds only the block's commitment and the epoch key table's root, `S` is to
+be linked like `k`, and `σ = Σ z_i s_i` carried by a base-point row of the key proof with the same tie
+as the key rows; `z` drawn from one transcript seed. -/
 theorem ed25519_slot_verifyStrict (hG : GroupLaw) (hl2 : 2 ≤ lam) (hev : lam % 2 = 0) (hl : lam ≤ 128)
     (sigs : List (List UInt8 × List UInt8 × List UInt8))
     (hlen : ∀ s ∈ sigs, s.2.1.length = 32 ∧ s.2.2.length = 64)
