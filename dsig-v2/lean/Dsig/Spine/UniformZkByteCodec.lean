@@ -247,7 +247,10 @@ def decodeZku1Opening (bs : Bytes) : Option Zku1OpeningWire :=
               | none => none
               | some pcs => some ⟨profId, root, ⟨bRounds, bVal⟩, pcsBs, pcs⟩
 
-/-- Canonical `SLP1` decoder for word-AND-only `SlabCircuitProof` (`mul = 0`, `shouts = 0`, `ZKU1`). -/
+/-- Canonical `SLP1` decoder for word-AND-only `SlabCircuitProof` (`ZKU1`): the tag, the hidden
+`WordAndCo` proof, the counts of multiplication, lookup and arx proofs (each `0`), the hidden
+wiring proof and the length-prefixed opening (`SlabCircuitProof::to_bytes`; a proof with call
+proofs is tagged `SLPC` and is not of this shape). -/
 def decodeSlabProofWire (bs : Bytes) : Option SlabProofWire :=
   if bs.length > 16 * 1024 * 1024 then none else
   match WireDec.tag "SLP1" bs with
@@ -260,18 +263,21 @@ def decodeSlabProofWire (bs : Bytes) : Option SlabProofWire :=
       | some (0, s3) =>
         match Dec.word s3 with
         | some (0, s4) =>
-          match decodeHidden decodeWiringProof s4 with
-          | none => none
-          | some (wirPf, s5) =>
-            match Dec.word s5 with
+          match Dec.word s4 with
+          | some (0, s4') =>
+            match decodeHidden decodeWiringProof s4' with
             | none => none
-            | some (openLen, s6) =>
-              match Dec.take openLen s6 with
-              | some (openBs, []) =>
-                match decodeZku1Opening openBs with
-                | none => none
-                | some op => some ⟨andPf, wirPf, op⟩
-              | _ => none
+            | some (wirPf, s5) =>
+              match Dec.word s5 with
+              | none => none
+              | some (openLen, s6) =>
+                match Dec.take openLen s6 with
+                | some (openBs, []) =>
+                  match decodeZku1Opening openBs with
+                  | none => none
+                  | some op => some ⟨andPf, wirPf, op⟩
+                | _ => none
+          | _ => none
         | _ => none
       | _ => none
 

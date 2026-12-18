@@ -826,14 +826,16 @@ theorem decodeSlabProofWire_root_len (bs : Bytes) (w : SlabProofWire)
   split at h; · cases h
   split at h
   · split at h
-    · split at h; · cases h
-      split at h; · cases h
-      split at h
+    · split at h
       · split at h; · cases h
-        rename_i op hop
-        injection h with hw
-        subst hw
-        exact decodeZku1Opening_root_len _ op hop
+        split at h; · cases h
+        split at h
+        · split at h; · cases h
+          rename_i op hop
+          injection h with hw
+          subst hw
+          exact decodeZku1Opening_root_len _ op hop
+        · cases h
       · cases h
     · cases h
   · cases h
