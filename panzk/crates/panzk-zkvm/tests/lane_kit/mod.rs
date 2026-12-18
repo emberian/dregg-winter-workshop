@@ -519,6 +519,15 @@ impl Cost {
     }
 }
 
+/// The opening target of the transparent prover: `Everyday80`, or `Classical128` with
+/// `LANES_TARGET=classical128` (the target of the lane measurements before 2026-12-17 18:45).
+pub fn transparent_target() -> BinTarget {
+    match std::env::var("LANES_TARGET").as_deref() {
+        Ok("classical128") => BinTarget::Classical128,
+        _ => BinTarget::Everyday80,
+    }
+}
+
 /// Commit `words`, run `co`, the multiplier, the link (prover's, verifier's) and the wiring when
 /// there are, open, verify.
 pub fn run<C>(
@@ -535,7 +544,7 @@ where
     <C as CoProver>::Error: std::fmt::Debug,
     <C as CoVerifier>::Error: std::fmt::Debug,
 {
-    let target = BinTarget::Everyday80;
+    let target = transparent_target();
     let mut cost = Cost::default();
     let mut rng = XofRng::from_seed([0x5c; 32]);
     let mut t = BinTranscript::new(STATEMENT);
@@ -809,6 +818,7 @@ pub fn lanes_cost(
 ) {
     let threads = std::env::var("DSIG_THREADS").unwrap_or_else(|_| "default".into());
     let mode = Mode::from_env();
+    let target = transparent_target();
     eprintln!("\ntemplate {label}: {}", tpl.describe());
     for &n in sizes {
         let s = Instant::now();
@@ -832,7 +842,7 @@ pub fn lanes_cost(
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
         let peak = peak_rss_kib().map_or("n/a".into(), |k| format!("{:.1} MiB", k as f64 / 1024.0));
         eprintln!(
-            "LANES template={label} form={form:?} mode={mode:?} threads={threads} n={n} committed_bits=2^{} prove_ms={:.3} commit_ms={:.3} lanes_ms={:.3} mul_ms={:.3} links_ms={:.3} wiring_ms={:.3} open_ms={:.3} verify_ms={:.3} verify_links_ms={:.3} bytes={} (lanes {} mul {} links {} wiring {} opening {}) solve_ms={:.3} fill_ms={:.3} peak_rss={peak} reps_ms={all:.3?} us_per_lane={:.3}",
+            "LANES template={label} form={form:?} mode={mode:?} target={target:?} threads={threads} n={n} committed_bits=2^{} prove_ms={:.3} commit_ms={:.3} lanes_ms={:.3} mul_ms={:.3} links_ms={:.3} wiring_ms={:.3} open_ms={:.3} verify_ms={:.3} verify_links_ms={:.3} bytes={} (lanes {} mul {} links {} wiring {} opening {}) solve_ms={:.3} fill_ms={:.3} peak_rss={peak} reps_ms={all:.3?} us_per_lane={:.3}",
             layout.bit_vars(),
             ms(b.prove()),
             ms(b.commit),

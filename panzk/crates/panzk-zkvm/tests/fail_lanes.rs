@@ -24,6 +24,18 @@
 //!
 //! Lane `u` is run `u % 4` of the four transactions.
 //!
+//! Measured 2026-12-17 23:26-23:32 on persvati, one thread, bench mode on CPU 1 at 4.0 GHz (load of
+//! the other cores 1.6-8.9), sources of be693efe9 with this test's working tree, best of three
+//! (`LANES_TARGET`, `LANES_HIDING`). Lane form 125 words (stride 128), 110 rows, 3 multiplication
+//! rows; with the multiplier's mask segment the table is 2^30 bits at 65,536 lanes.
+//! Transparent, `Classical128`: 4,096 / 16,384 / 65,536 lanes 708 / 2,386 / 9,586 ms; slope 144.5 us
+//! per lane, 0.40 us per instruction (357); at 65,536 lanes commitment 1,529, AND rows 2,353,
+//! multiplier 3,852 (19.6 us per 64x64 row), links 345, opening 1,508 ms; 444,024 B; verification
+//! 72 ms; 7.06 GB peak. The SPL Token CPI lane (tx167 run 2) in the same session: slope 23.1 us.
+//! Transparent, `Everyday80` (the default since 18:45): 696 / 7,445 / 12,149 ms (its opening is 5.4
+//! s at 16,384 lanes and 4.1 s at 65,536); 353,768 B. Hiding: 4,096 / 16,384 / 65,536 lanes 751 /
+//! 4,101 / 32,670 ms (opening 24.2 s at 65,536); 355,976 B.
+//!
 //! ```sh
 //! cargo test --locked -p panzk-zkvm --test fail_lanes -- --nocapture
 //! FAIL_LANES=4096,65536 \
@@ -92,8 +104,8 @@ impl FailLanes {
 }
 
 /// Sixteen lanes (each of the four transactions four times) prove and verify. A changed word that
-/// only a multiplication row reads is refused by the multiplier; a changed word an AND row reads,
-/// by the word system.
+/// only a multiplication row reads is refused by the multiplier (its prover checks the rows); a
+/// changed word an AND row reads, by the word system.
 #[test]
 fn sixteen_fail_lanes() {
     let fl = FailLanes::load();
@@ -110,7 +122,8 @@ fn sixteen_fail_lanes() {
     traces[5][only_mul] ^= 1 << 40;
     let changed = Lanes { traces, ..ok.clone() };
     let e = prove(&fl.tpl, Form::Simd, &changed, table(&fl.tpl, &layout, &changed), None).unwrap_err();
-    assert!(e.starts_with("verify mul"), "word {only_mul} of lane 5: {e}");
+    // The multiplier's prover checks its rows before proving; either it or the verifier refuses.
+    assert!(e.starts_with("mul ") || e.starts_with("verify mul"), "word {only_mul} of lane 5: {e}");
 
     lane_kit::changed_word_fails(&fl.tpl, &ok, |l| table(&fl.tpl, &layout, l), Form::Simd);
 }
