@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Jaune
 import Dsig.Sidecar.Secp256k1
+import Dreggference.Evm.RecoverAgrees
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -14,11 +15,13 @@ Keccak-256 of `Q`'s 64 coordinate bytes (`keyAddress`).
 
 The `sidecar` prover's statement (`Dsig.Sidecar.Secp256k1.secp256k1Sidecar_ecrecover`) is
 `Dsig.Curves.Secp256k1.ecrecover e r s v = some Q`, with that module's affine Shamir ladder. The
-two recovery functions are different programs for one group operation; `RecoverAgrees` is the
-one equation between them this bridge takes, as a named hypothesis: for in-range `r` and `s`,
+two recovery functions are different programs for one group operation; `RecoverAgrees`
+(`Dreggference.Evm.RecoverAgrees`) is the one equation between them: for in-range `r` and `s`,
 when Dsig's `ecrecover` gives `Q`, Jaune's `recover` gives `keyAddress Q`. It is a statement about
-the two curve implementations only (no transaction, no circuit); `#guard`s below check it on
-the anvil transaction and on transaction 24 of mainnet block 26651203.
+the two curve implementations only (no transaction, no circuit), proved in the Mathlib project
+`dsig-v2/lean-real` (`DsigReal.Secp256k1Recover.recoverAgrees`); this project takes it as the
+hypothesis `hA`, and `DsigReal.EvmSigners` states each theorem here without it. The `#guard` below
+checks it on transaction 24 of mainnet block 26651203.
 
 * `recoverSender_typed`: for a typed transaction (EIP-2930, 1559, 4844, 7702), from the
   signing hash, `r`, `s`, `v` in range, low `s`, Dsig's `ecrecover` giving `Q` and `keyAddress Q`
@@ -35,28 +38,7 @@ namespace Dreggference.Evm.TxSig
 open Jaune
 set_option autoImplicit false
 
-/-- The address of a public key as Jaune's `secp256k1.recover` computes it: the low 20 bytes of
-Keccak-256 of the 32-byte big-endian coordinates. -/
-def keyAddress (Q : Nat × Nat) : Option Address :=
-  Bytes.toAddress? (List.drop 12 (Bytes.keccak (Q.1.toU256.toBytes ++ Q.2.toU256.toBytes)).toBytes)
-
 theorem order_eq : secp256k1.curveOrder = Dsig.Curves.Secp256k1.n := rfl
-
-/-- **The equation between the two curve definitions.** For every digest `h`, parity `v` and
-`r`, `s` in `[1, n)`: when `Dsig.Curves.Secp256k1.ecrecover` gives the key `Q`, Jaune's
-`secp256k1.recover` gives `Q`'s address.
-
-Who discharges it: the `sidecar` lane, by proving both programs compute `r⁻¹ (s R − h G)` in
-`E(F_p)`: Jaune's `jointMul` (Jacobian, Jaune/EC.lean) and Dsig's `Curve.shamir` (affine,
-`Dsig.Curves.Core`). It cannot be proved in the Mathlib project `dsig-v2/lean-real` while Jaune
-declares Mathlib's order names at the root, so it waits on that rename in Jaune or on a
-Mathlib-free proof of Jaune's Jacobian formulas against the affine law. This is the one place
-the bridge assumes it. -/
-def RecoverAgrees : Prop :=
-  ∀ (h r s : U256) (v : Bool) (Q : Nat × Nat),
-    0 < r.toNat → r.toNat < secp256k1.curveOrder → 0 < s.toNat → s.toNat < secp256k1.curveOrder →
-    Dsig.Curves.Secp256k1.ecrecover h.toNat r.toNat s.toNat v.toNat = some Q →
-    secp256k1.recover h v r s = keyAddress Q
 
 theorem toBool_toNat (v : Nat) (hv : v < 2) : (Nat.toBool v).toNat = v := by
   rcases v with _ | _ | v
@@ -150,7 +132,9 @@ its key is `snd`, then `recoverSender chainId tx = .ok snd`.
 
 Who discharges the hypotheses: `hG` is the sidecar lane's group-law step
 (`Secp256k1.GroupLaw`, proved as `DsigReal.Secp256k1Group.groupLaw` in the Mathlib project
-`dsig-v2/lean-real`, which this project does not import); `hA` the curve agreement (`RecoverAgrees`); `hc` the sidecar proof's
+`dsig-v2/lean-real`, which this project does not import); `hA` the curve agreement (`RecoverAgrees`,
+proved as `DsigReal.Secp256k1Recover.recoverAgrees`; `DsigReal.EvmSigners.recoverSender_sidecar'`
+is this theorem without `hG` and `hA`); `hc` the sidecar proof's
 verification; `he` the signing-hash circuit (Keccak-256 of the transaction's signing payload,
 linked to the sidecar's digest words); `hr`, `hs`, `hv` the transaction's signature words,
 published as the sidecar's public bits; `hslow` a comparison of `s` with `n / 2` on the
