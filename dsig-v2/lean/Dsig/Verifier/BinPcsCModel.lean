@@ -10,7 +10,8 @@ meaning the theorems are about, in terms of `Dsig.Spine.BinPcsVerify`:
   handle type of the instance (indexed by the statement and the proof so that instance search finds
   the one instance for them).
 * `Tok`: the transcript (`BinPcsVerify.Transcript`, over any `Permutation`), the two scratch lists,
-  the last drawn word, and whether every check so far held.
+  the last drawn word, whether every check so far held, and the digest list (Merkle digests as
+  byte strings; a digest handle is an index into it).
 * `instModel words pf`: `word i` is `words`'s entry `i` (zero past them); `pext`/`pword` read `pf`
   as the compiled instance reads `BinPcsProof` (`pextM`, `pwordM`: `getD` with the zero default
   past what the proof holds); the transcript operations are `BinPcsVerify.Transcript`'s
@@ -18,7 +19,10 @@ meaning the theorems are about, in terms of `Dsig.Spine.BinPcsVerify`:
   the value is zero; the field operations are `E`'s (`mulG`, `mulY` and `ofLimb0` of the model,
   a word read as `GF2_64.ofNat`), `bit a k` is `extBit a k`, `gmul` and `ginv` are `GF2_64`'s
   product and inverse, and
-  `cpt i j`, `cval i` are claim `i`'s coordinate `j` and value (zero past them).
+  `cpt i j`, `cval i` are claim `i`'s coordinate `j` and value (zero past them); the digest
+  kernels push `BinPcsVerify.hashLeafGf`, `hashLeafExt`, `hashNode` (in the suite the statement's
+  word 7 names, `suiteW`), an inner root or a sibling the proof sends (the empty string past
+  them) on the digest list, and `assertDigEq` clears `ok` unless two digests are equal.
 
 The statement the opening's verifier runs on is `BinPcsVerify.descriptorWords ms r`; `rowOk r` is
 the condition on the row under which the code's own check `BinPcsC.wordsOk` takes it
@@ -49,6 +53,7 @@ structure Tok where
   ws : List UInt64
   last : UInt64
   ok : Bool
+  ds : List Bytes := []
 
 /-- `pext k i` at the proof `pf` (`BinPcsC`'s table of kinds). -/
 def pextM (pf : Proof) (k i : UInt64) : E :=
@@ -78,6 +83,9 @@ def pwordM (pf : Proof) (k i : UInt64) : UInt64 :=
   if k = 0 then UInt64.ofNat (lengthM pf i.toNat)
   else if k = 1 then UInt64.ofNat pf.nonce
   else if k = 2 then UInt64.ofNat (leNat (((pf.roots.getD (i.toNat / 8) []).drop (8 * (i.toNat % 8))).take 8))
+  else if k = 3 then UInt64.ofNat (pf.openings.getD i.toNat default).sibs.length
+  else if k = 4 then UInt64.ofNat (pf.openings.getD i.toNat default).base.length
+  else if k = 5 then UInt64.ofNat (pf.openings.getD i.toNat default).ext.length
   else 0
 
 /-- `claim k i` at the claims `claims`. -/
@@ -85,6 +93,13 @@ def claimM (claims : List (List E × E)) (k i : UInt64) : UInt64 :=
   if k = 0 then UInt64.ofNat claims.length
   else if k = 1 then UInt64.ofNat (claims.getD i.toNat ([], zero)).1.length
   else 0
+
+/-- The Merkle suite the statement's word 7 names: the Keccak bit `2`, the width's code times
+`4` (`BinPcsVerify.suiteOf` on words; `suiteW_descriptorWords`). -/
+def suiteW (words : List Nat) : MerkleSuite :=
+  let w := words.getD 7 0
+  let db := (widthOfCode (w / 4)).getD 48
+  if (w / 2) % 2 = 1 then .keccak db else .turboShake db
 
 /-- **The model instance.** -/
 instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E)) :
@@ -118,6 +133,16 @@ instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List 
   cpt i j := ((claims.getD i.toNat ([], zero)).1.getD j.toNat zero : E)
   cval i := ((claims.getD i.toNat ([], zero)).2 : E)
   ginv a := UInt64.ofNat (GF2_64.inv (GF2_64.ofNat a.toNat)).val
+  leafGf t tree idx i n := { t with ds := t.ds ++ [hashLeafGf (suiteW words) tree.toNat idx.toNat
+    (((pf.openings.getD tree.toNat default).base.drop i.toNat).take n.toNat)] }
+  leafExt t tree idx b n := { t with ds := t.ds ++ [hashLeafExt (suiteW words) tree.toNat idx.toNat
+    ((t.s.drop b.toNat).take n.toNat)] }
+  node t tree lvl idx a b := { t with ds := t.ds ++ [hashNode (suiteW words) tree.toNat lvl.toNat idx.toNat
+    (t.ds.getD a.toNat []) (t.ds.getD b.toNat [])] }
+  iroot t i := { t with ds := t.ds ++ [pf.roots.getD i.toNat []] }
+  sib t s j := { t with ds := t.ds ++ [(pf.openings.getD s.toNat default).sibs.getD j.toNat []] }
+  lenD t := UInt64.ofNat t.ds.length
+  assertDigEq t a b := { t with ok := t.ok && decide (t.ds.getD a.toNat [] = t.ds.getD b.toNat []) }
 
 /-! ## The row the statement names -/
 
@@ -247,6 +272,17 @@ theorem queryBits_model : (queryBits W).toNat = d0 r - r.folds.headD 0 := by
   rfl
 
 end row
+
+omit [Permutation] in
+/-- The suite the statement's word 7 names is the suite. -/
+theorem suiteW_descriptorWords (ms : MerkleSuite) (r : Row) (hdb : ms.db ∈ digestWidths) :
+    suiteW (descriptorWords ms r) = ms := by
+  simp only [digestWidths, List.mem_cons, List.not_mem_nil, or_false] at hdb
+  unfold suiteW
+  rw [dw_7]
+  cases ms with
+  | turboShake db => rcases hdb with h | h | h <;> simp only [MerkleSuite.db] at h <;> subst h <;> decide
+  | keccak db => rcases hdb with h | h | h <;> simp only [MerkleSuite.db] at h <;> subst h <;> decide
 
 /-- The digest width the suite word names is the suite's. -/
 theorem widthOf_model (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E)) (hdb : ms.db ∈ digestWidths) :

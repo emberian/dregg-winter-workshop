@@ -26,14 +26,23 @@
 //! * `mul`, `add`, `mul_g` (`BinExt::mul_gf64` by a word), `of_g` (`BinExt::from_gf64`), `mul_y`
 //!   make the handle of the value they compute; `bit(h, k)` is bit `k` of `h`'s value
 //!   (`BinExt::bit`, zero from `k = 320`); `gmul` is `GF2_64`'s product of two words, `ginv`
-//!   its inverse of a word (zero at zero).
+//!   its inverse of a word (zero at zero);
+//! * digests are handles into the digest list, which only grows: `leaf_gf(t, tree, idx, i, n)`
+//!   pushes `hash_field_leaf(tree, idx)` of opening `tree`'s base symbols `i .. i + n`,
+//!   `leaf_ext(t, tree, idx, b, n)` that of the values of the scratch entries `b .. b + n`,
+//!   `node(t, tree, lvl, idx, a, b)` `hash_node(tree, lvl, idx)` of the digests `a` and `b`,
+//!   `iroot(t, i)` inner root `i`, `sib(t, s, j)` sibling `j` of opening `s`, all in the suite
+//!   statement word 7 names (`BinPcsCModel.suiteW`; past what the proof holds, or at a handle that
+//!   names no digest, the evaluation fails); `len_d` is the list's length, `assert_dig_eq(t, a, b)`
+//!   fails the evaluation unless the two digests are equal; `pword(3 | 4 | 5, s)` is opening `s`'s
+//!   number of siblings, base symbols, extension symbols.
 //!
 //! A failed evaluation has no result.
 // The compiled verifier replaces `verify_inner`'s covered path at the switch; until then only
 // the test beside the Rust replay runs it.
 #![cfg(test)]
 
-use crate::merkle::BinDigest;
+use crate::merkle::{BinDigest, BinMerkleHash, DigestWidth};
 use crate::{BinExt, BinPcsProof, BinTranscript, GF2_64};
 
 unsafe extern "C" {
@@ -44,6 +53,8 @@ unsafe extern "C" {
     fn bp_twiddle(cx: u64, t: u64, tb: u64, step: u64, j: u64) -> u64;
     fn bp_point(cx: u64, t: u64, tb: u64, step: u64, idx: u64) -> u64;
     fn bp_sort_queries(cx: u64, t: u64, qb: u64, q: u64) -> u64;
+    fn bp_merkle_stage(cx: u64, t: u64, tree: u64, h: u64, qb: u64, nq: u64, fb: u64, eh: u64) -> u64;
+    fn bp_merkle_inner(cx: u64, t: u64, tb: u64) -> u64;
 }
 
 const ZERO_H: u64 = 0;
@@ -59,12 +70,15 @@ pub(crate) struct Arena<'a> {
     claims: &'a [(Vec<BinExt>, BinExt)],
     proof: &'a BinPcsProof,
     t: &'a mut BinTranscript,
+    digs: Vec<BinDigest>,
     last: u64,
     failed: bool,
     /// Products in `GF(2^320)` (`mul`), by a `GF(2^64)` word (`mul_g`), and in `GF(2^64)` (`gmul`).
     pub(crate) products: [u64; 3],
     /// Inverses in `GF(2^64)` (`ginv`).
     pub(crate) inverses: u64,
+    /// Leaf and node hashes (`leaf_gf`, `leaf_ext`, `node`).
+    pub(crate) hashes: u64,
 }
 
 impl<'a> Arena<'a> {
@@ -83,10 +97,12 @@ impl<'a> Arena<'a> {
             claims,
             proof,
             t,
+            digs: Vec::new(),
             last: 0,
             failed: false,
             products: [0; 3],
             inverses: 0,
+            hashes: 0,
         }
     }
 
@@ -101,6 +117,12 @@ impl<'a> Arena<'a> {
 
     pub(crate) fn scratch_words(&self) -> &[u64] {
         &self.scratch_w
+    }
+
+    /// Put a digest the statement names (a commitment root) on the digest list; its handle.
+    pub(crate) fn push_digest(&mut self, d: BinDigest) -> u64 {
+        self.digs.push(d);
+        (self.digs.len() - 1) as u64
     }
 
     fn token(&self) -> u64 {
@@ -159,6 +181,9 @@ impl<'a> Arena<'a> {
                 _ => 0,
             }) as u64,
             1 => p.pow_nonce,
+            3 => p.openings.get(i as usize).map_or(0, |o| o.siblings.len() as u64),
+            4 => p.openings.get(i as usize).map_or(0, |o| o.base_fibers.len() as u64),
+            5 => p.openings.get(i as usize).map_or(0, |o| o.ext_fibers.len() as u64),
             2 => p.inner_roots.get(i as usize / 8).map_or(0, |d: &BinDigest| {
                 let w = (i % 8) as usize * 8;
                 u64::from_le_bytes(d[w..w + 8].try_into().expect("eight bytes"))
@@ -281,6 +306,81 @@ impl<'a> Arena<'a> {
     fn cval(&mut self, i: u64) -> u64 {
         let v = self.claims.get(i as usize).map(|(_, v)| *v);
         self.make(v.unwrap_or(BinExt::ZERO))
+    }
+
+    /// The Merkle suite statement word 7 names: bit 1 Keccak, the width's code from bit 2
+    /// (`BinPcsCModel.suiteW`).
+    fn suite(&self) -> BinMerkleHash {
+        let w = self.words.get(7).copied().unwrap_or(0);
+        let width = match w >> 2 {
+            1 => DigestWidth::W32,
+            2 => DigestWidth::W40,
+            _ => DigestWidth::W48,
+        };
+        if (w >> 1) & 1 == 1 { BinMerkleHash::keccak(width) } else { BinMerkleHash::turboshake(width) }
+    }
+
+    fn push_dig(&mut self, t: u64, d: Option<BinDigest>) -> u64 {
+        match d {
+            Some(d) if self.current(t) => self.digs.push(d),
+            _ => self.failed = true,
+        }
+        t
+    }
+
+    fn dig(&mut self, h: u64) -> Option<BinDigest> {
+        let d = self.digs.get(h as usize).copied();
+        self.failed |= d.is_none();
+        d
+    }
+
+    fn leaf_gf(&mut self, t: u64, tree: u64, idx: u64, i: u64, n: u64) -> u64 {
+        let base: &[GF2_64] = self.proof.openings.get(tree as usize).map_or(&[], |o| &o.base_fibers);
+        let a = (i as usize).min(base.len());
+        let b = a.saturating_add(n as usize).min(base.len());
+        self.hashes += 1;
+        let d = self.suite().hash_field_leaf(tree, idx, &base[a..b]);
+        self.push_dig(t, Some(d))
+    }
+
+    fn leaf_ext(&mut self, t: u64, tree: u64, idx: u64, b: u64, n: u64) -> u64 {
+        let len = (t & LOW) as usize;
+        let lo = (b as usize).min(len);
+        let hi = lo.saturating_add(n as usize).min(len);
+        let hs: Vec<u64> = self.scratch.get(lo..hi).map_or_else(Vec::new, <[u64]>::to_vec);
+        let vals: Vec<BinExt> = hs.into_iter().map(|h| self.value(h)).collect();
+        self.hashes += 1;
+        let d = self.suite().hash_field_leaf(tree, idx, &vals);
+        self.push_dig(t, Some(d))
+    }
+
+    fn node(&mut self, t: u64, tree: u64, lvl: u64, idx: u64, a: u64, b: u64) -> u64 {
+        let d = match (self.dig(a), self.dig(b), u32::try_from(lvl)) {
+            (Some(l), Some(r), Ok(lvl)) => {
+                self.hashes += 1;
+                Some(self.suite().hash_node(tree, lvl, idx, &l, &r))
+            }
+            _ => None,
+        };
+        self.push_dig(t, d)
+    }
+
+    fn iroot(&mut self, t: u64, i: u64) -> u64 {
+        let d = self.proof.inner_roots.get(i as usize).copied();
+        self.push_dig(t, d)
+    }
+
+    fn sib(&mut self, t: u64, s: u64, j: u64) -> u64 {
+        let d = self.proof.openings.get(s as usize).and_then(|o| o.siblings.get(j as usize)).copied();
+        self.push_dig(t, d)
+    }
+
+    fn assert_dig_eq(&mut self, t: u64, a: u64, b: u64) -> u64 {
+        match (self.dig(a), self.dig(b)) {
+            (Some(x), Some(y)) if x == y => {}
+            _ => self.failed = true,
+        }
+        t
     }
 
     /// Run `f` with the address the compiled code passes back to every operation.
@@ -442,6 +542,41 @@ unsafe extern "C" fn bp_cpt(cx: u64, i: u64, j: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bp_cval(cx: u64, i: u64) -> u64 {
     unsafe { arena(cx) }.cval(i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_leaf_gf(cx: u64, t: u64, tree: u64, idx: u64, i: u64, n: u64) -> u64 {
+    unsafe { arena(cx) }.leaf_gf(t, tree, idx, i, n)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_leaf_ext(cx: u64, t: u64, tree: u64, idx: u64, b: u64, n: u64) -> u64 {
+    unsafe { arena(cx) }.leaf_ext(t, tree, idx, b, n)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_node(cx: u64, t: u64, tree: u64, lvl: u64, idx: u64, a: u64, b: u64) -> u64 {
+    unsafe { arena(cx) }.node(t, tree, lvl, idx, a, b)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_iroot(cx: u64, t: u64, i: u64) -> u64 {
+    unsafe { arena(cx) }.iroot(t, i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_sib(cx: u64, t: u64, s: u64, j: u64) -> u64 {
+    unsafe { arena(cx) }.sib(t, s, j)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_len_d(cx: u64, _t: u64) -> u64 {
+    unsafe { arena(cx) }.digs.len() as u64
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_assert_dig_eq(cx: u64, t: u64, a: u64, b: u64) -> u64 {
+    unsafe { arena(cx) }.assert_dig_eq(t, a, b)
 }
 
 /// Whether the compiled code takes the statement `words` (`BinPcsC.wordsOk`).
@@ -703,6 +838,104 @@ mod tests {
         let t1 = a.call(|cx| unsafe { bp_sort_queries(cx, t0, 0, list.len() as u64) });
         assert!(!a.failed() && t1 == a.token());
         assert_eq!(a.scratch_words()[list.len()..], [0, 3, 7, 12, u64::MAX - 1]);
+    }
+
+    /// One evaluation of the compiled Merkle checks on `proof` against the commitment root `root`:
+    /// the checks before the query phase (for the coins), the drawn indices sorted by the compiled
+    /// sort, stage 0's check (`BinPcsC.merkleStage`), then the later stages' (`merkleGoC`) on the
+    /// symbols `OpenedFibers::rebuild` puts back. Whether stage 0 was refused, whether any stage
+    /// was, and the hashes the compiled checks asked for.
+    fn merkle_run(
+        params: &BinPcsParams,
+        claims: &[(Vec<BinExt>, BinExt)],
+        proof: &BinPcsProof,
+        root: BinDigest,
+        start: &BinTranscript,
+    ) -> (bool, bool, u64) {
+        let desc = params.descriptor_words();
+        let mut tl = start.clone();
+        let mut a = algebra(&desc, claims, proof, &mut tl);
+        let s = a.scratch_values().expect("handles");
+        let folds: Vec<(BinExt, BinExt)> = (0..params.total_folds()).map(|j| (s[2 + 2 * j], s[3 + 2 * j])).collect();
+        let t0 = a.token();
+        let qb = t0 >> 32;
+        // SAFETY: as in `words_ok`.
+        let t1 = a.call(|cx| unsafe { bp_sort_queries(cx, t0, 1, params.queries as u64) });
+        let nq = (t1 >> 32) - qb;
+        let queries: Vec<usize> = a.scratch_words()[qb as usize..].iter().map(|&x| x as usize).collect();
+        let rh = a.push_digest(root);
+        let height0 = (params.word_vars + params.log_inv_rate - params.fold_schedule[0]) as u64;
+        // SAFETY: as in `words_ok`.
+        let mut tk = a.call(|cx| unsafe { bp_merkle_stage(cx, t1, 0, height0, qb, nq, 0, rh) });
+        let stage0 = a.failed() || tk != a.token();
+        let subs = params.subspaces(params.word_vars + 1);
+        let fibers = crate::pcs::OpenedFibers::rebuild(params, proof, queries, &folds, &subs).expect("the shape holds");
+        let mut table = Vec::new();
+        for st in &fibers.stages[1..] {
+            table.push([tk >> 32, st.queries.len() as u64, tk & LOW]);
+            for &x in &st.queries {
+                tk = a.push_w(tk, x as u64);
+            }
+            for &v in &st.fibers {
+                let h = a.make(v);
+                tk = a.push(tk, h);
+            }
+        }
+        let tb = tk >> 32;
+        for &w in table.iter().flatten() {
+            tk = a.push_w(tk, w);
+        }
+        // SAFETY: as in `words_ok`.
+        let t3 = a.call(|cx| unsafe { bp_merkle_inner(cx, tk, tb) });
+        (stage0, a.failed() || t3 != a.token(), a.hashes)
+    }
+
+    /// The compiled Merkle checks take the openings of honest proofs at plan-table shapes (one and
+    /// several stages, TurboSHAKE and Keccak trees, 32- and 48-byte digests), asking for no more
+    /// hashes than the leaves and the nodes the openings climb; a changed sibling (of stage 0 and of
+    /// a later stage), a changed leaf symbol and a changed commitment root are each refused by them
+    /// and by `verify_bound`.
+    #[test]
+    fn compiled_merkle_checks_agree_with_the_rust_verifier() {
+        for (n, target, dest, k, seed) in [
+            (14usize, BinTarget::Qrom128, Destination::Offchain, 1usize, 31u64),
+            (16, BinTarget::Classical128, Destination::Offchain, 3, 32),
+            (18, BinTarget::Everyday80, Destination::Chain, 2, 33),
+            (20, BinTarget::Common128, Destination::Offchain, 1, 34),
+        ] {
+            let (params, comm, claims, proof, start) = honest_case(n, target, dest, k, seed);
+            let bound = BoundStatement::new(&params, &comm);
+            assert_eq!(verify_bound(&bound, &comm, &claims, &proof, &mut start.clone()), Ok(()));
+            let (stage0, any, hashes) = merkle_run(&params, &claims, &proof, comm.root, &start);
+            assert!(!stage0 && !any, "n = {n} {target:?}: the compiled Merkle checks take an honest opening");
+            let n_stages = params.fold_schedule.len();
+            let leaves_and_nodes: usize = proof.openings.len() * params.queries * (params.word_vars + params.log_inv_rate);
+            assert!(hashes > 0 && hashes as usize <= leaves_and_nodes, "n = {n} {target:?}: {hashes} hashes");
+
+            let mut cases: Vec<(&str, BinPcsProof, BinDigest, bool)> = Vec::new();
+            assert!(!proof.openings[0].siblings.is_empty(), "n = {n} {target:?}: stage 0 sends siblings");
+            let mut p = proof.clone();
+            p.openings[0].siblings[0][0] ^= 1;
+            cases.push(("stage-0 sibling", p, comm.root, true));
+            let mut p = proof.clone();
+            p.openings[0].base_fibers[0].0 ^= 1;
+            cases.push(("leaf symbol", p, comm.root, true));
+            let mut root = comm.root;
+            root[0] ^= 1;
+            cases.push(("commitment root", proof.clone(), root, true));
+            if n_stages > 1 && !proof.openings[1].siblings.is_empty() {
+                let mut p = proof.clone();
+                p.openings[1].siblings[0][0] ^= 1;
+                cases.push(("stage-1 sibling", p, comm.root, false));
+            }
+            for (what, p, root, at0) in &cases {
+                let c = crate::pcs::BinCommitment { root: *root };
+                assert!(verify_bound(&bound, &c, &claims, p, &mut start.clone()).is_err(), "n = {n} {target:?} {what}");
+                let (stage0, any, _) = merkle_run(&params, &claims, p, *root, &start);
+                assert_eq!(stage0, *at0, "n = {n} {target:?}: a changed {what} at stage 0");
+                assert!(any, "n = {n} {target:?}: a changed {what} is refused");
+            }
+        }
     }
 
     /// A descriptor word the code does not take refuses the evaluation before it draws anything.

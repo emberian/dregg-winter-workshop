@@ -1,6 +1,6 @@
 //! Link the `BinPcs` opening's verifier compiled from dsig-v2/lean/Dsig/Verifier/BinPcsC.lean
 //! (its transcript replay proved equal to `Dsig.Spine.BinPcsVerify.coinsBound` by
-//! `Dsig.Verifier.BinPcsCCoins`); `src/lean_arena.rs` supplies the operations the compiled code
+//! `Dsig.Verifier.BinPcsCCoins`, the checks before the query phase by `BinPcsCAlgebra`); `src/lean_arena.rs` supplies the operations the compiled code
 //! calls. A host without the pinned Lean toolchain of dsig-v2/lean/lean-toolchain cannot build
 //! the crate.
 
@@ -19,6 +19,8 @@ fn main() {
             ("bp_twiddle", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
             ("bp_point", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
             ("bp_sort_queries", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("bp_merkle_stage", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("bp_merkle_inner", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
         ],
         "binfield_binpcs",
     );
