@@ -6,7 +6,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
-// GF(2^320) product throughput, the product of include/binext_bitsliced.glsl.
+// GF(2^320) product throughput: the subgroup-bitsliced product of include/binext_bitsliced.glsl.
 
 #include "include/binext_bitsliced.glsl"
 

@@ -6,7 +6,7 @@
 use dsig_binfield::{BinExt, GF2_64};
 use dsig_field::rng::SplitMix64;
 use dsig_vulkan::Device;
-use dsig_vulkan::field_bench::{FORMS, MulRate, binext_mul_rate_reference};
+use dsig_vulkan::field_bench::{FORMS, MulRate, binext_mul_rate_reference, form_runs};
 
 fn arg(name: &str, default: u64) -> u64 {
     let args: Vec<String> = std::env::args().collect();
@@ -49,6 +49,9 @@ fn main() {
 
     for (form, name) in FORMS.iter().enumerate() {
         for mode in [MulRate::Chain, MulRate::Accumulate, MulRate::Shared] {
+            if !form_runs(form, mode) {
+                continue;
+            }
             let mut times = Vec::with_capacity(runs);
             for run in 0..runs {
                 let (out, ms) = dev.binext_mul_rate(form, mode, &a, &b, reps).expect("product kernel");
