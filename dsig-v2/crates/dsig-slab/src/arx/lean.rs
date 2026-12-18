@@ -13,6 +13,18 @@
 //! * `ax_skip_pt(j)`: [`skip::SkipDomain::point`] `j` for `j < 256` (Lean `skipPoint`);
 //!   `ax_pin_pt(i)`: `pin_point[i]` for `i < 8` (Lean `pinPoint`). Past them the evaluation
 //!   fails.
+//!
+//! What a hiding run ([`crate::hidden::Recorder`]) carries, in order: the skip message (128
+//! values), the row rounds (three values each), every part's finals `A~ B~ C~` (three per part),
+//! the positions rounds (two each) and the values (one or two per part). Products: `A~ B~` of
+//! each part, in part order, formed in the outer check (`ArxC.outer`). Checks: the outer one, then
+//! the positions one; the product check ([`crate::hidden`]) then adds the products, the cross
+//! terms and the opened values to the hidden proof and two checks per product.
+//! A hiding run's values take the next pad slots in the order received, and the checks become
+//! linear queries in the order stated; the Lean reader of hiding slab proofs
+//! (`Dsig.Spine.UniformZkByteVerify`, word, wiring and claim batch) replays these orders, and the
+//! pinned hiding proof bytes
+//! (`tests/uniform_zk_byte_verify_kat.rs`) change when they change.
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::field::Field as _;
 

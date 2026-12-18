@@ -18,6 +18,17 @@
 //! challenge drawn, `eq(b, n, i)` read on them, the receiver's `wr_recv`, `wr_draw`,
 //! `wr_assert_zero`, `wr_node` (`Field::domain_node`) and `wr_inv` (the inverse of a public
 //! value), and the labels of [`LABELS`].
+//!
+//! What a hiding run ([`crate::hidden::Recorder`]) carries, in order: the outer rounds (three
+//! values each), the finals `fa fb fc`, the inner rounds (two each) and the segment's value.
+//! One product, `fa fb`, formed in the outer check. Checks: the outer one, then the inner one;
+//! the product check ([`crate::hidden`]) then adds the product, its cross term and its opened
+//! value to the hidden proof and two checks.
+//! A hiding run's values take the next pad slots in the order received, and the checks become
+//! linear queries in the order stated; the Lean reader of hiding slab proofs
+//! (`Dsig.Spine.UniformZkByteVerify`, word, wiring and claim batch) replays these orders, and the
+//! pinned hiding proof bytes
+//! (`tests/uniform_zk_byte_verify_kat.rs`) change when they change.
 use dsig_binfield::{BinExt, BinTranscript};
 
 use crate::hidden::Algebra;
