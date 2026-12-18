@@ -755,6 +755,8 @@ impl RawBuffer {
 }
 
 const MAX_POOL_BYTES: u64 = 3 << 30;
+/// A pool miss at least this large first gives back as much idle pool memory (oldest first).
+const LARGE_MISS_BYTES: u64 = 64 << 20;
 
 struct BufferPool {
     free: Vec<RawBuffer>,
@@ -1595,7 +1597,23 @@ impl Engine {
             pool.free_bytes -= raw.size;
             return Ok(raw);
         }
+        // A large miss: the pool's idle buffers give back as much memory first, so the new buffer
+        // does not push the device past its memory and make the driver move live buffers to host
+        // memory (the slot's skip region of 2^24 rows took 140-250 ms to allocate with VRAM full).
+        let mut evicted = Vec::new();
+        if bucket >= LARGE_MISS_BYTES {
+            let mut freed = 0u64;
+            while freed < bucket && !pool.free.is_empty() {
+                let old = pool.free.remove(0);
+                pool.free_bytes -= old.size;
+                freed += old.size;
+                evicted.push(old);
+            }
+        }
         drop(pool);
+        if !evicted.is_empty() {
+            self.wipe_and_destroy(&evicted);
+        }
         let mut raw = match self.create_raw_buffer(bucket) {
             // VK_ERROR_OUT_OF_DEVICE_MEMORY: give the pool's free buffers back and try once more.
             Err(VulkanError::Vk { code: -2, .. }) => {
