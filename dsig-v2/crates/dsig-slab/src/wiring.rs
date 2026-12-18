@@ -36,6 +36,7 @@ use dsig_binfield::ext::{dot, pair_products_c02};
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
+use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
@@ -308,6 +309,30 @@ impl PackedRecord {
             self.groups.push(group);
             self.values.push(e);
         }
+    }
+
+    /// The records of `parts` (one block's, from tasks of the walk) as one: entries in order,
+    /// run shapes merged by shape.
+    fn merged(parts: &[PackedRecord]) -> Self {
+        let n: usize = parts.iter().map(|p| p.values.len()).sum();
+        let mut out = Self { words: Vec::with_capacity(n), groups: Vec::with_capacity(n), values: Vec::with_capacity(n), shapes: Vec::new() };
+        for part in parts {
+            let remap: Vec<u32> = part
+                .shapes
+                .iter()
+                .map(|(shape, weights)| {
+                    let at = out.shapes.iter().position(|(k, _)| k == shape).unwrap_or_else(|| {
+                        out.shapes.push((*shape, weights.clone()));
+                        out.shapes.len() - 1
+                    });
+                    64 + at as u32
+                })
+                .collect();
+            out.words.extend_from_slice(&part.words);
+            out.groups.extend(part.groups.iter().map(|&g| if g < 64 { g } else { remap[(g - 64) as usize] }));
+            out.values.extend_from_slice(&part.values);
+        }
+        out
     }
 
     /// The block's `64 x 64` matrix `T[b][j] = sum W(64 word + b) bit_j(words[word])` over the
@@ -1047,80 +1072,109 @@ impl Wiring {
             }
             return;
         }
+        let eq_r6 = (ch.r.len() >= 6).then(|| eq_table(&ch.r[..6]));
+        for b in 0..ch.blocks.len() {
+            self.for_each_weight_in(ch, b, 0..self.block_len(ch.blocks[b].kind), eq_r6.as_deref(), target);
+        }
+    }
+
+    /// The constraints of a block of `kind`.
+    fn block_len(&self, kind: BlockKind) -> usize {
+        match kind {
+            BlockKind::LegacyEqual => self.equal.len(),
+            BlockKind::LegacyFixed => self.fixed.len(),
+            BlockKind::WordCopies => self.word_copies.len(),
+            BlockKind::FixedWords => self.fixed_words.len(),
+            BlockKind::SubwordCopies => self.subword_copies.len(),
+            BlockKind::SubwordFixed => self.subword_fixed.len(),
+            BlockKind::StridedCopy(idx) => self.strided_copies[idx].count,
+            BlockKind::StridedZero(idx) => self.strided_zeros[idx].count,
+            BlockKind::FixedWordSlice(idx) => self.fixed_word_slices[idx].values.len(),
+        }
+    }
+
+    /// [`Self::for_each_weight_split`] on constraints `ks` of block `b` of `ch` (compact
+    /// numbering); `eq_r6` is `eq(r[..6], .)`.
+    fn for_each_weight_in(
+        &self,
+        ch: &WiringChallenges,
+        b: usize,
+        ks: core::ops::Range<usize>,
+        eq_r6: Option<&[BinExt]>,
+        target: &mut impl WeightTarget,
+    ) {
+        let blk = &ch.blocks[b];
+        if blk.hi_scale == BinExt::ZERO || ks.is_empty() {
+            return;
+        }
         let r = &ch.r;
-        let eq_r6 = if r.len() >= 6 { Some(eq_table(&r[..6])) } else { None };
-        for blk in &ch.blocks {
-            if blk.hi_scale == BinExt::ZERO {
-                continue;
+        let hi = blk.hi_scale;
+        let r_b = &r[..blk.b_vars];
+        let r_k = &r[blk.b_vars..blk.vars];
+        let ek = EqWeights::new(r_k);
+        match blk.kind {
+            BlockKind::LegacyEqual => {
+                for (k, &(p, q)) in self.equal.iter().enumerate().take(ks.end).skip(ks.start) {
+                    let e = hi * ek.at(k);
+                    target.bit(p, e);
+                    target.bit(q, e);
+                }
             }
-            let hi = blk.hi_scale;
-            let r_b = &r[..blk.b_vars];
-            let r_k = &r[blk.b_vars..blk.vars];
-            let ek = EqWeights::new(r_k);
-            match blk.kind {
-                BlockKind::LegacyEqual => {
-                    for (k, &(p, q)) in self.equal.iter().enumerate() {
-                        let e = hi * ek.at(k);
-                        target.bit(p, e);
-                        target.bit(q, e);
-                    }
+            BlockKind::LegacyFixed => {
+                for (k, &(p, _)) in self.fixed.iter().enumerate().take(ks.end).skip(ks.start) {
+                    target.bit(p, hi * ek.at(k));
                 }
-                BlockKind::LegacyFixed => {
-                    for (k, &(p, _)) in self.fixed.iter().enumerate() {
-                        target.bit(p, hi * ek.at(k));
-                    }
+            }
+            BlockKind::WordCopies => {
+                let eq6 = eq_r6.expect("six challenges");
+                for (k, &(wp, wq)) in self.word_copies.iter().enumerate().take(ks.end).skip(ks.start) {
+                    let e = hi * ek.at(k);
+                    target.run(wp << 6, 64, e, eq6);
+                    target.run(wq << 6, 64, e, eq6);
                 }
-                BlockKind::WordCopies => {
-                    let eq6 = eq_r6.as_ref().unwrap();
-                    for (k, &(wp, wq)) in self.word_copies.iter().enumerate() {
-                        let e = hi * ek.at(k);
-                        target.run(wp << 6, 64, e, eq6);
-                        target.run(wq << 6, 64, e, eq6);
-                    }
+            }
+            BlockKind::FixedWords => {
+                let eq6 = eq_r6.expect("six challenges");
+                for (k, &(wp, _)) in self.fixed_words.iter().enumerate().take(ks.end).skip(ks.start) {
+                    target.run(wp << 6, 64, hi * ek.at(k), eq6);
                 }
-                BlockKind::FixedWords => {
-                    let eq6 = eq_r6.as_ref().unwrap();
-                    for (k, &(wp, _)) in self.fixed_words.iter().enumerate() {
-                        target.run(wp << 6, 64, hi * ek.at(k), eq6);
-                    }
+            }
+            BlockKind::SubwordCopies => {
+                let eq6 = eq_r6.expect("six challenges");
+                for (k, &(p, q, len)) in self.subword_copies.iter().enumerate().take(ks.end).skip(ks.start) {
+                    let e = hi * ek.at(k);
+                    send_run(target, p, len as usize, e, eq6);
+                    send_run(target, q, len as usize, e, eq6);
                 }
-                BlockKind::SubwordCopies => {
-                    let eq6 = eq_r6.as_ref().unwrap();
-                    for (k, &(p, q, len)) in self.subword_copies.iter().enumerate() {
-                        let e = hi * ek.at(k);
-                        send_run(target, p, len as usize, e, eq6);
-                        send_run(target, q, len as usize, e, eq6);
-                    }
+            }
+            BlockKind::SubwordFixed => {
+                let eq6 = eq_r6.expect("six challenges");
+                for (k, &(p, _, len)) in self.subword_fixed.iter().enumerate().take(ks.end).skip(ks.start) {
+                    send_run(target, p, len as usize, hi * ek.at(k), eq6);
                 }
-                BlockKind::SubwordFixed => {
-                    let eq6 = eq_r6.as_ref().unwrap();
-                    for (k, &(p, _, len)) in self.subword_fixed.iter().enumerate() {
-                        send_run(target, p, len as usize, hi * ek.at(k), eq6);
-                    }
+            }
+            BlockKind::StridedCopy(idx) => {
+                let sc = &self.strided_copies[idx];
+                let eq_b = eq_table(r_b);
+                for k in ks.start..ks.end.min(sc.count) {
+                    let e = hi * ek.at(k);
+                    send_run(target, sc.src_bit + k * sc.src_stride, sc.bit_width, e, &eq_b);
+                    send_run(target, sc.dst_bit + k * sc.dst_stride, sc.bit_width, e, &eq_b);
                 }
-                BlockKind::StridedCopy(idx) => {
-                    let sc = &self.strided_copies[idx];
-                    let eq_b = eq_table(r_b);
-                    for k in 0..sc.count {
-                        let e = hi * ek.at(k);
-                        send_run(target, sc.src_bit + k * sc.src_stride, sc.bit_width, e, &eq_b);
-                        send_run(target, sc.dst_bit + k * sc.dst_stride, sc.bit_width, e, &eq_b);
-                    }
+            }
+            BlockKind::StridedZero(idx) => {
+                let sz = &self.strided_zeros[idx];
+                let eq_b = eq_table(r_b);
+                for k in ks.start..ks.end.min(sz.count) {
+                    send_run(target, sz.start_bit + k * sz.stride, sz.bit_width, hi * ek.at(k), &eq_b);
                 }
-                BlockKind::StridedZero(idx) => {
-                    let sz = &self.strided_zeros[idx];
-                    let eq_b = eq_table(r_b);
-                    for k in 0..sz.count {
-                        send_run(target, sz.start_bit + k * sz.stride, sz.bit_width, hi * ek.at(k), &eq_b);
-                    }
-                }
-                BlockKind::FixedWordSlice(idx) => {
-                    let fs = &self.fixed_word_slices[idx];
-                    let eq6 = eq_r6.as_ref().unwrap();
-                    let w0 = fs.start_bit >> 6;
-                    for k in 0..fs.values.len() {
-                        target.run((w0 + k * fs.stride_words) << 6, 64, hi * ek.at(k), eq6);
-                    }
+            }
+            BlockKind::FixedWordSlice(idx) => {
+                let fs = &self.fixed_word_slices[idx];
+                let eq6 = eq_r6.expect("six challenges");
+                let w0 = fs.start_bit >> 6;
+                for k in ks.start..ks.end.min(fs.values.len()) {
+                    target.run((w0 + k * fs.stride_words) << 6, 64, hi * ek.at(k), eq6);
                 }
             }
         }
@@ -1339,6 +1393,7 @@ impl Wiring {
         let n = table.layout.bit_vars();
         let mut phase = crate::slab::PhaseTimer::start();
         let (r, _) = tx.bind_public_header(|h| self.challenges_in(table.layout, h, recipe))?;
+        phase.lap("wiring: header and challenges");
         let ch = self.weights_for(r)?;
         phase.lap("wiring: challenges and weights");
         let cover = cover(table.layout);
@@ -1350,16 +1405,20 @@ impl Wiring {
         }
 
         let packed = packed_blocks(&cover, &blocks);
-        let w: Vec<Vec<BinExt>> = blocks.iter().map(|&i| if packed[i] { Vec::new() } else { vec![BinExt::ZERO; 1 << cover[i].1] }).collect();
         // Each block's weights: a block's own bit table, or for a packed block the record of its
         // bits and runs, from which its 64 x 64 matrix `T[b][j] = sum W(64 word + b) bit_j(m(word))`
         // is computed across the pool ([`PackedRecord::cross`]) and its word weights are bound
-        // after its six rounds.
+        // after its six rounds. The walk runs across the pool, each task over its own ranges of
+        // constraints into its own tables and records, which are then added up block by block
+        // (every weight is a sum, so the split does not change it).
+        let sizes: Vec<usize> = blocks.iter().map(|&i| if packed[i] { 0 } else { 1 << cover[i].1 }).collect();
         struct Sort<'a> {
             cover: &'a [(usize, usize)],
             slot: &'a [usize],
             packed: &'a [bool],
-            w: Vec<Vec<BinExt>>,
+            sizes: &'a [usize],
+            /// Per unpacked block, its bit table once a weight lands in it.
+            w: Vec<Option<Vec<BinExt>>>,
             /// Per packed block, its weights for binding after the six rounds.
             records: Vec<PackedRecord>,
             last: usize,
@@ -1373,6 +1432,11 @@ impl Wiring {
                 }
                 self.last
             }
+
+            fn table(&mut self, j: usize) -> &mut [BinExt] {
+                let n = self.sizes[j];
+                self.w[j].get_or_insert_with(|| vec![BinExt::ZERO; n])
+            }
         }
         impl WeightTarget for Sort<'_> {
             fn bit(&mut self, pos: usize, e: BinExt) {
@@ -1380,7 +1444,10 @@ impl Wiring {
                 match self.slot[last] {
                     usize::MAX => self.stray = true,
                     j if self.packed[last] => self.records[j].bit((pos - self.cover[last].0) / 64, pos % 64, e),
-                    j => self.w[j][pos - self.cover[last].0] ^= e,
+                    j => {
+                        let off = self.cover[last].0;
+                        self.table(j)[pos - off] ^= e;
+                    }
                 }
             }
             fn run(&mut self, pos: usize, len: usize, e: BinExt, weights: &[BinExt]) {
@@ -1398,24 +1465,86 @@ impl Wiring {
                     j if self.packed[last] => self.records[j].run((pos - off) / 64, (pos % 64, len, weights.len()), e, weights),
                     j => {
                         let base = pos - off;
+                        let t = self.table(j);
                         for (b, &x) in weights[..len].iter().enumerate() {
-                            self.w[j][base + b] ^= e * x;
+                            t[base + b] ^= e * x;
                         }
                     }
                 }
             }
         }
-        let mut sort = Sort {
+        let new_sort = || Sort {
             cover: &cover,
             slot: &slot,
             packed: &packed,
-            records: (0..w.len()).map(|_| PackedRecord::default()).collect(),
-            w,
+            sizes: &sizes,
+            w: (0..blocks.len()).map(|_| None).collect(),
+            records: (0..blocks.len()).map(|_| PackedRecord::default()).collect(),
             last: 0,
             stray: false,
         };
-        self.for_each_weight_split(&ch, &mut sort);
-        let Sort { mut w, records, stray, .. } = sort;
+        let parts: Vec<Sort<'_>> = if ch.legacy_e.is_some() {
+            let mut sort = new_sort();
+            self.for_each_weight_split(&ch, &mut sort);
+            vec![sort]
+        } else {
+            // Ranges of about equal numbers of constraints, a block split where a range ends.
+            let eq_r6 = (ch.r.len() >= 6).then(|| eq_table(&ch.r[..6]));
+            let lens: Vec<usize> =
+                ch.blocks.iter().map(|b| if b.hi_scale == BinExt::ZERO { 0 } else { self.block_len(b.kind) }).collect();
+            let per = lens.iter().sum::<usize>().div_ceil(4 * par::threads()).max(1 << 12);
+            let mut pieces: Vec<Vec<(usize, core::ops::Range<usize>)>> = vec![Vec::new()];
+            let mut room = per;
+            for (b, &len) in lens.iter().enumerate() {
+                let mut k = 0;
+                while k < len {
+                    let take = room.min(len - k);
+                    pieces.last_mut().expect("a piece").push((b, k..k + take));
+                    (k, room) = (k + take, room - take);
+                    if room == 0 {
+                        pieces.push(Vec::new());
+                        room = per;
+                    }
+                }
+            }
+            par::map_range(pieces.len(), 1, |t| {
+                let mut sort = new_sort();
+                for (b, ks) in &pieces[t] {
+                    self.for_each_weight_in(&ch, *b, ks.clone(), eq_r6.as_deref(), &mut sort);
+                }
+                sort
+            })
+        };
+        phase.lap("wiring: weight walk");
+        let stray = parts.iter().any(|p| p.stray);
+        let mut w_parts: Vec<Vec<Vec<BinExt>>> = (0..blocks.len()).map(|_| Vec::new()).collect();
+        let mut rec_parts: Vec<Vec<PackedRecord>> = (0..blocks.len()).map(|_| Vec::new()).collect();
+        for part in parts {
+            for (j, t) in part.w.into_iter().enumerate() {
+                w_parts[j].extend(t);
+            }
+            for (j, r) in part.records.into_iter().enumerate() {
+                if !r.values.is_empty() || !r.shapes.is_empty() {
+                    rec_parts[j].push(r);
+                }
+            }
+        }
+        let summed: Vec<(Vec<BinExt>, PackedRecord)> = par::map_range(blocks.len(), 1, |j| {
+            let mut tables = w_parts[j].iter();
+            let w = match tables.next() {
+                None => vec![BinExt::ZERO; sizes[j]],
+                Some(first) => {
+                    let mut w = first.clone();
+                    for t in tables {
+                        w.iter_mut().zip(t).for_each(|(a, b)| *a ^= *b);
+                    }
+                    w
+                }
+            };
+            (w, PackedRecord::merged(&rec_parts[j]))
+        });
+        drop((w_parts, rec_parts));
+        let (mut w, records): (Vec<Vec<BinExt>>, Vec<PackedRecord>) = summed.into_iter().unzip();
         for ((wb, record), &i) in w.iter_mut().zip(&records).zip(&blocks) {
             if packed[i] {
                 let (off, vars) = cover[i];
