@@ -28,8 +28,8 @@ The module imports nothing beyond the prelude (`lean-c-link` compiles it on its 
   check of a stage's opening (`merkleStage`: `climbGo`, `climbAllC`, `rootCheck`), and every
   stage's opened fibers rebuilt, checked and folded (`queryStages`: stage `0`'s base symbols,
   then per later stage its fiber indices `nextQGo`, its symbols `fillGo`, its Merkle check
-  against its inner root, the folds `foldsGo` / `foldFiberC`), which leaves the last stage's
-  fiber indices and folds for the final codeword's check.
+  against its inner root, the folds `foldsGo` / `foldFiberC`), and the final codeword at the
+  last stage's positions in the point form of `final_codeword_at` (`finalGo`).
 
 Values the code computes and reads back later are pushed on the scratch list; a computation
 that pushes returns the token, its value pushed last.
@@ -1062,14 +1062,63 @@ def fillGo (t0 : T) (s qb k pq np pfi x n c j : UInt64) (t : T) : T :=
 termination_by n.toNat
 decreasing_by all_goals exact pred_lt h
 
+/-! ## The query phase: the final codeword at the last stage's positions (`final_codeword_at`) -/
+
+/-- Entries `i, …, i + n - 1` of a step of `final_codeword_at`: entry `i` is `s[2i] + s[2i+1] x`
+of the step before at `src`. -/
+def fcPairs (t0 : T) (src x i n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    fcPairs t0 src x (i + 1) (n - 1)
+      (Ops.push t (Ops.add (Ops.get (H := H) t0 (src + 2 * i)) (Ops.mulG (Ops.get (H := H) t0 (src + 2 * i + 1)) x)))
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Steps `step, …, step + n - 1` of `final_codeword_at` at position `pos` from the `len` entries
+at `src`: each step pairs the entries at the point of `pos` (`pointC`) and halves `pos`; after the
+last step its one entry pushed again, last. -/
+def fcSteps (tb d steps step n pos src len : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let x := pointC (H := H) t tb d steps step pos
+    let nb := Ops.len (H := H) t
+    let t := fcPairs (H := H) t src x 0 (len >>> 1) t
+    fcSteps tb d steps (step + 1) (n - 1) (pos >>> 1) nb (len >>> 1) t
+  else Ops.push t (Ops.get (H := H) t src)
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- **The final codeword's check** (`queryPhase`'s last): for the last stage's positions `pq + i,
+…` (`n` of them) and their folds (scratch indices from word `pfi + i`), the final polynomial at
+the position (`final_codeword_at`: its `2^finalVars` low coefficients at `cb` paired step by step
+from round `totalFolds`, plus the high one times the point at round `wordVars`) is the fold. -/
+def finalGo (tb steps cb pq pfi i n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let fv := finalVars H
+    let pos := Ops.getW (H := H) t (pq + i)
+    let t := fcSteps (H := H) tb (d0 H) steps (totalFolds H) fv pos cb ((1 : UInt64) <<< fv) t
+    let v := Ops.add (Ops.get (H := H) t (Ops.len (H := H) t - 1))
+      (Ops.mulG (Ops.pext (H := H) 3 ((1 : UInt64) <<< fv)) (pointC (H := H) t tb (d0 H) steps (wordVars H) (pos >>> fv)))
+    finalGo tb steps cb pq pfi (i + 1) (n - 1) (Ops.assertZero t (Ops.add v (Ops.get (H := H) t (Ops.getW (H := H) t (pfi + i)))))
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- The last stage's fiber indices from word `pq` (`np` of them) and their folds' scratch indices
+from word `pfi` pushed (`pq`, `np`, `pfi`, in that order), the final polynomial's low
+coefficients pushed, then the final codeword's check (`finalGo`). -/
+def finalCheck (tb steps pq np pfi : UInt64) (t : T) : T :=
+  let t := Ops.pushW (H := H) (Ops.pushW (H := H) (Ops.pushW (H := H) t pq) np) pfi
+  let cb := Ops.len (H := H) t
+  let t := pushExts (H := H) 3 0 ((1 : UInt64) <<< finalVars H) t
+  finalGo (H := H) tb steps cb pq pfi 0 np t
+
 /-- **The stages after `0`** (`rebuildGo`, with `merkleGo`'s check of each): stages `s, …,
 s + n - 1`, the height before stage `s` `d`, its first round `step`, the previous stage's fiber
 indices from word `pq` (`np` of them) and their folds' scratch indices from word `pfi`. Per stage:
 its fiber indices (`nextQGo`); its opening's lengths (no base symbols, as many extension symbols
 as its fibers have positions the previous stage did not fold), else the evaluation is refused and
 ends; its symbols (`fillGo`); its Merkle check against inner root `s - 1` (`merkleStage`); its
-folds (`foldsGo`). After the last stage: its fiber indices' first word, their number and their
-folds' first word, pushed. -/
+folds (`foldsGo`). After the last stage, the final codeword's check (`finalCheck`). -/
 def stagesC (c0 tb steps s n d step pq np pfi : UInt64) (t : T) : T :=
   if h : 0 < n then
     let k := fold H s
@@ -1086,16 +1135,15 @@ def stagesC (c0 tb steps s n d step pq np pfi : UInt64) (t : T) : T :=
       let t := foldsGo (H := H) c0 tb (d0 H) steps k step qb fb 0 nq t
       stagesC c0 tb steps (s + 1) (n - 1) (d - k) (step + k) qb nq fi t
     else refuse (H := H) t
-  else Ops.pushW (H := H) (Ops.pushW (H := H) (Ops.pushW (H := H) t pq) np) pfi
+  else finalCheck (H := H) tb steps pq np pfi t
 termination_by n.toNat
 decreasing_by exact pred_lt h
 
-/-- **Every stage's opened fibers, rebuilt, checked and folded** (`BinPcsVerify.queryPhase` up to
-its final codeword's check), from the twiddle table at word `tb`, the sorted stage-`0` fiber
+/-- **The query phase** (`BinPcsVerify.queryPhase`), from the twiddle table at word `tb`, the sorted stage-`0` fiber
 indices from word `qb` (`nq` of them), the coins from scratch entry `c0` and the commitment root
 the digest `rh`: the proof's shape (an opening a stage, stage `0`'s base symbols `2^k` a fiber and
 no extension symbols), stage `0`'s Merkle check, its fibers' base symbols pushed as elements and
-folded, then the later stages (`stagesC`). -/
+folded, then the later stages and the final codeword's check (`stagesC`). -/
 def queryStages (c0 tb qb nq rh : UInt64) (t : T) : T :=
   let k := fold H 0
   if Ops.pword H 0 5 == nStages H && Ops.pword H 4 0 == nq <<< k && Ops.pword H 5 0 == 0 then
@@ -1139,7 +1187,8 @@ token `t`; the token after them. -/
 @[export bp_sort_queries] def sortQueriesC (cx t qb q : UInt64) : UInt64 :=
   sortGo (H := Hd cx) (T := Tk cx) t qb q 0 q t
 
-/-- Every stage's opened fibers rebuilt, checked and folded (`queryStages`), the coins from
+/-- The query phase (`queryStages`: every stage's opened fibers rebuilt, checked and folded, and
+the final codeword's check), the coins from
 scratch entry `c0`, the twiddle table at word `tb`, the sorted fiber indices from word `qb` (`nq`
 of them), the commitment root the digest `rh`; the token after them. -/
 @[export bp_query_stages] def queryStagesC (cx t c0 tb qb nq rh : UInt64) : UInt64 :=
