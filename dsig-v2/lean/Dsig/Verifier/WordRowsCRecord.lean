@@ -201,10 +201,12 @@ theorem blockRefs_hom (t : T₁) (kb wb wv sb r a tv iv count nRefs oRefs c : UI
   conv => lhs; rw [blockRefs]
   conv => rhs; rw [blockRefs]
   by_cases h : c < nRefs
-  · simp only [h, ↓reduceDIte, rd_hom hφ]
+  · simp only [h, ↓reduceDIte, rd_hom hφ, hφ.len]
     split
-    · rw [blockRefs_hom _ kb wb wv sb r a tv iv count nRefs oRefs (c + 1)]
-      simp only [hφ.add, mulz_hom hφ, top_hom hφ, refCoeff_hom hφ, hφ.strideSum]
+    · split
+      · rw [blockRefs_hom _ kb wb wv sb r a tv iv count nRefs oRefs (c + 1)]
+        simp only [hφ.add, mulz_hom hφ, top_hom hφ, refCoeff_hom hφ, hφ.strideSum]
+      · exact hφ.push _ _
     · rw [blockRefs_hom _ kb wb wv sb r a tv iv count nRefs oRefs (c + 1)]
   · simp only [h, ↓reduceDIte, hφ.push]
 termination_by (nRefs - c).toNat

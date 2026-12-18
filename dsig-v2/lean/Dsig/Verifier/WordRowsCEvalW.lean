@@ -19,11 +19,12 @@ of a table as `WordRowsBlocks.rowSum`; `flatWeight` is `flatAt`, `blockWeight` i
 `WordSys.weight_eq_items` assemble them over `WordSys.placed`.
 
 Scratch lengths: each theorem says its function extends the scratch list it is given, and that
-the pushed value is the specification's when the list it leaves has fewer than `2 ^ 62` entries.
-The Rust arena's scratch is a `Vec<u64>`, which cannot hold `2 ^ 60` entries, and
-`Arena::result` reads the value only when the token is the list's length; so that hypothesis
-holds of every run that returns a value. The blocks' instance sums append tails whose length
-depends on the strides, so no bound on the words alone would do. -/
+the pushed value is the specification's when the list it leaves has fewer than `2 ^ 58` entries
+(`blockRefs` stops its strided sums there). `weightAt_grow` bounds what it leaves: fewer than
+`max len 2 ^ 58 + 2 ^ 42` entries for every word system `wordsOk` admits.
+`WordRowsC.receive` refuses a run whose scratch list reaches `2 ^ 58` entries after the step
+weight, so its soundness needs no hypothesis on lengths; for the export `wr_weight` the Rust
+arena's scratch is a `Vec<u64>`, which cannot hold `2 ^ 58` entries. -/
 
 namespace Dsig.Verifier.WordRowsCEvalW
 
@@ -371,8 +372,18 @@ theorem refCoeff_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.toNat
       rw [beq_iff_eq]; intro e; apply hc; rw [← hw1, e]
     rw [ite_eq_right_of_not this, ite_eq_right_of_not hc, add_zero]
 
+omit hw hrv in
+/-- The guard of `blockRefs` and `receive` reads the scratch list's length exactly below `2 ^ 64`. -/
+theorem ofNat_lt_pow58 (n : Nat) (h : n < 2 ^ 64) : UInt64.ofNat n < WordRowsC.pow2 58 ↔ n < 2 ^ 58 := by
+  rw [UInt64.lt_iff_toNat_lt, u_ofNat h, show (WordRowsC.pow2 58).toNat = 2 ^ 58 from rfl]
+
+omit hw hrv in
+theorem len_guard (t : List F) (h : t.length < 2 ^ 64) :
+    Ops.len (H := Model env) t < WordRowsC.pow2 58 ↔ t.length < 2 ^ 58 := by
+  rw [len_def]; exact ofNat_lt_pow58 _ h
+
 /-- **A block's compiled reference sum** from code `c` on: it appends a tail, and when the list
-it leaves is below `2 ^ 62` entries its last entry is `acc` plus `refCoeff c' · refSum c'` over
+it leaves is below `2 ^ 58` entries its last entry is `acc` plus `refCoeff c' · refSum c'` over
 the codes `c' ≥ c` (`Block.weightAt`'s sum), the instances' sums through the environment's
 `Env.ss_ok`. -/
 theorem blockRefs_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.toNat ≤ 64)
@@ -386,7 +397,7 @@ theorem blockRefs_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.toNa
       ∃ tl, blockRefs (H := Model env) t kb (12 + rowVarsOf (Model env)) wv (12 + rowVarsOf (Model env) + wv)
           r a tv iv (rd (Model env) r) (rd (Model env) (r + 2)) (rd (Model env) (r + 3)) c acc = t ++ tl ∧
         tl.length ≤ n * 2 ^ 131 + 1 ∧
-        (KernAt (env := env) t kb.toNat rJ ρJ → (t ++ tl).length < 2 ^ 62 →
+        (KernAt (env := env) t kb.toNat rJ ρJ → (t ++ tl).length < 2 ^ 58 →
           (top (H := Model env) (t ++ tl) : F) = add acc (sumTo (fun k =>
             mul ((blockAt env.w b).refCoeff sides rJ ρJ (rI.take tv.toNat) (c.toNat + k))
               ((blockAt env.w b).refSum ((rI.drop tv.toNat).take iv.toNat) ρW (c.toNat + k))) n)) := by
@@ -430,6 +441,12 @@ theorem blockRefs_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.toNa
     rw [blockRefs, dite_eq_left hlt]
     by_cases hz : (rd (Model env) (rd (Model env) (r + 3) + 3 * c) == 0) = true
     · rw [ite_eq_left_of hz]
+      by_cases hg : Ops.len (H := Model env) t < WordRowsC.pow2 58
+      rotate_left
+      · rw [ite_eq_right_of_not hg, push_def]
+        refine ⟨[acc], rfl, by simp, fun _ hl => absurd ((len_guard t (by simp at hl; omega)).2
+          (by simp at hl; omega)) hg⟩
+      rw [ite_eq_left_of hg]
       dsimp only
       have hz' : wd env.w (wd env.w (wd env.w 6 + 5 * b + 3) + 3 * c.toNat) = 0 := by
         rw [← hkind]; rw [beq_iff_eq] at hz; rw [hz]; rfl
@@ -489,7 +506,7 @@ theorem blockRefs_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.toNa
       | (apply sumTo_congr; intro k _; rw [hc1, Nat.add_assoc, Nat.add_comm 1 k])
 
 /-- **A block's compiled step weight is `Block.weightAt`** of the block placed at `c`: it
-appends a tail, and when the list it leaves is below `2 ^ 62` entries its last entry is the
+appends a tail, and when the list it leaves is below `2 ^ 58` entries its last entry is the
 closed form. -/
 theorem blockWeight_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.toNat ≤ 64)
     (hp : PointW (env := env) rJ rI ρJ ρW sides wv.toNat) (kb bU : UInt64) (b : Nat) (hbU : bU.toNat = b)
@@ -497,7 +514,7 @@ theorem blockWeight_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.to
     (t : List F) :
     ∃ tl, blockWeight (H := Model env) t kb (rowVarsOf (Model env)) (12 + rowVarsOf (Model env)) wv
         (12 + rowVarsOf (Model env) + wv) bU c = t ++ tl ∧ tl.length ≤ 2 ^ 180 ∧
-      (KernAt (env := env) t kb.toNat rJ ρJ → (t ++ tl).length < 2 ^ 62 →
+      (KernAt (env := env) t kb.toNat rJ ρJ → (t ++ tl).length < 2 ^ 58 →
         (top (H := Model env) (t ++ tl) : F) =
           (decode env.w).itemAt sides rJ rI ρJ ρW ⟨it.kind, it.tv, it.iv, c.toNat⟩) := by
   obtain ⟨hR, hR56⟩ := rv_facts hw hrv
@@ -571,7 +588,7 @@ theorem blockWeight_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.to
 
 /-- **The compiled step weight is `WordSys.weight`**: at the point `r_j ++ r_i ++ ρ_j ++ ρ_w ++
 sides` (`PointW`, `ρ_w` of `wv ≤ 64` coordinates), `weightAt` extends the scratch list, and when the
-list it leaves has fewer than `2 ^ 62` entries its last entry is `(decode w).weight sides (r_j ++
+list it leaves has fewer than `2 ^ 58` entries its last entry is `(decode w).weight sides (r_j ++
 r_i) (ρ_j ++ ρ_w)`. Who discharges the hypotheses: `hw` the compiled `wordsOk`
 (`wordsOk_sound`), `hrv` `WordRowsEval::new` (it refuses `rv ≥ 64`), `hp` `WordRowsEval::step_weight`
 (it refuses slices of other lengths; `rv` is `rowVars` by `rowVarsOf_eq`), `ht` the scratch list
@@ -580,7 +597,7 @@ the evaluation starts from (empty in the Rust), the bound on the list it leaves 
 theorem weightAt_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.toNat ≤ 64)
     (hp : PointW (env := env) rJ rI ρJ ρW sides wv.toNat) (t : List F) (ht : t.length < 2 ^ 62) :
     ∃ tl, weightAt (H := Model env) t (rowVarsOf (Model env)) wv = t ++ tl ∧
-      ((t ++ tl).length < 2 ^ 62 →
+      ((t ++ tl).length < 2 ^ 58 →
         (top (H := Model env) (t ++ tl) : F) = (decode env.w).weight sides (rJ ++ rI) (ρJ ++ ρW)) := by
   obtain ⟨hR, hR56⟩ := rv_facts hw hrv
   have hx6 : (6 + rowVarsOf (Model env)).toNat = 6 + (decode env.w).rowVars := by
@@ -597,7 +614,7 @@ theorem weightAt_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.toNat
         (rowVarsOf (Model env)) (12 + rowVarsOf (Model env)) wv (12 + rowVarsOf (Model env) + wv) c : Model env)
       else blockWeight (H := Model env) t' (Ops.len (H := Model env) t) (rowVarsOf (Model env))
         (12 + rowVarsOf (Model env)) wv (12 + rowVarsOf (Model env) + wv) (j - 1) c)
-    ((decode env.w).itemAt sides rJ rI ρJ ρW) (2 ^ 180) (2 ^ 62)
+    ((decode env.w).itemAt sides rJ rI ρJ ρW) (2 ^ 180) (2 ^ 58)
     (by decide) (fun pre j c it hj hit => by
       by_cases h0 : j = 0
       · subst h0
@@ -633,7 +650,7 @@ last entry is `mle (fun x => mle (fun y => matrix (decode w).entries sides y x) 
 theorem weightAt_mle (h2 : Char2 F) (rJ rI ρJ ρW sides : List F)
     (hp : PointW (env := env) rJ rI ρJ ρW sides (decode env.w).wordVars) (t : List F) (ht : t.length < 2 ^ 62) :
     ∃ tl, weightAt (H := Model env) t (rowVarsOf (Model env)) (wordVarsOf (Model env)) = t ++ tl ∧
-      ((t ++ tl).length < 2 ^ 62 →
+      ((t ++ tl).length < 2 ^ 58 →
         (top (H := Model env) (t ++ tl) : F) =
           mle (fun x => mle (fun y => matrix (decode env.w).entries sides y x) (rJ ++ rI)) (ρJ ++ ρW)) := by
   have hwv : (wordVarsOf (Model env)).toNat ≤ 64 := by
@@ -642,6 +659,161 @@ theorem weightAt_mle (h2 : Char2 F) (rJ rI ρJ ρW sides : List F)
   refine ⟨tl, e1, fun hl => ?_⟩
   rw [e2 hl, WordSys.weight_eq_mle h2 _ hw.ok _ _ _ (by simp [hp.2.1, hp.2.2.1])
     (by simp [hp.2.2.2.1, hp.2.2.2.2.1])]
+
+/-! ## The scratch list the step weight leaves
+
+The strided sums append at most `2 ^ 40` entries each (`Env.ss_ok`) and `blockRefs` runs one only
+below `2 ^ 58` entries, so the step weight leaves fewer than `max len 2 ^ 58 + 2 ^ 42` entries,
+whatever the words `wordsOk` admits. -/
+
+omit hw hrv in
+/-- **A block's reference sum stops at `2 ^ 58` entries**: from a list below `2 ^ 63` entries it
+leaves at most `max len (2 ^ 58 + 2 ^ 40) + 1`. -/
+theorem blockRefs_grow (kb wb wv sb r a tv iv count nRefs oRefs : UInt64) :
+    ∀ (n : Nat) (c : UInt64) (t : List F) (acc : F), c.toNat + n = nRefs.toNat → t.length < 2 ^ 63 →
+      ∃ tl, blockRefs (H := Model env) t kb wb wv sb r a tv iv count nRefs oRefs c acc = t ++ tl ∧
+        (t ++ tl).length ≤ max t.length (2 ^ 58 + 2 ^ 40) + 1 := by
+  intro n
+  induction n with
+  | zero =>
+    intro c t acc hc _
+    have hlt : ¬ c < nRefs := by rw [UInt64.lt_iff_toNat_lt]; omega
+    rw [blockRefs, dite_eq_right hlt, push_def]
+    exact ⟨[acc], rfl, by simp; omega⟩
+  | succ n ih =>
+    intro c t acc hc ht
+    have hn := nRefs.toNat_lt
+    have hlt : c < nRefs := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have hc1 : (c + 1).toNat = c.toNat + 1 := by rw [u_add (by simp; omega)]; rfl
+    rw [blockRefs, dite_eq_left hlt]
+    split
+    · split
+      · next hg =>
+        have hg' := (len_guard t (by omega)).1 hg
+        obtain ⟨tl1, e1, l1, -⟩ := env.ss_ok t (6 + tv) iv wb wv (rd (Model env) (oRefs + 3 * c + 1))
+          (rd (Model env) (oRefs + 3 * c + 2)) count
+        have e1' : (Ops.strideSum (H := Model env) t (6 + tv) iv wb wv (rd (Model env) (oRefs + 3 * c + 1))
+            (rd (Model env) (oRefs + 3 * c + 2)) count : List F) = t ++ tl1 := e1
+        dsimp only
+        rw [e1']
+        obtain ⟨tl2, e2, l2⟩ := ih (c + 1) (t ++ tl1) _ (by rw [hc1]; omega) (by simp; omega)
+        rw [e2]
+        refine ⟨tl1 ++ tl2, by simp, ?_⟩
+        simp only [List.length_append] at l2 ⊢
+        omega
+      · rw [push_def]
+        exact ⟨[acc], rfl, by simp; omega⟩
+    · exact ih (c + 1) t acc (by rw [hc1]; omega) ht
+
+omit hw hrv in
+/-- A block's step weight leaves at most `max len (2 ^ 58 + 2 ^ 40) + 2` entries. -/
+theorem blockWeight_grow (t : List F) (kb rv wb wv sb bU c : UInt64) (ht : t.length < 2 ^ 63) :
+    ∃ tl, blockWeight (H := Model env) t kb rv wb wv sb bU c = t ++ tl ∧
+      (t ++ tl).length ≤ max t.length (2 ^ 58 + 2 ^ 40) + 2 := by
+  unfold blockWeight
+  dsimp only
+  split
+  · rw [push_def]
+    exact ⟨[_], rfl, by simp; omega⟩
+  · obtain ⟨tl, e, l⟩ := blockRefs_grow (env := env) kb wb wv sb (rd (Model env) 6 + 5 * bU)
+      (rd (Model env) (rd (Model env) 6 + 5 * bU + 4)) (clog (rd (Model env) (rd (Model env) (rd (Model env) 6 + 5 * bU + 4))))
+      (clog (rd (Model env) (rd (Model env) 6 + 5 * bU))) (rd (Model env) (rd (Model env) 6 + 5 * bU))
+      (rd (Model env) (rd (Model env) 6 + 5 * bU + 2)) (rd (Model env) (rd (Model env) 6 + 5 * bU + 3))
+      (rd (Model env) (rd (Model env) 6 + 5 * bU + 2)).toNat 0 t (WordRowsC.zero : Model env) (by simp) ht
+    rw [e, push_def]
+    exact ⟨_, List.append_assoc _ _ _, by simp only [List.length_append, List.length_singleton] at l ⊢; omega⟩
+
+omit hw hrv in
+/-- **The walk's scratch growth**: for an item function that, from a list below `B` entries,
+leaves at most `max len A + m`, the walk leaves at most `max len A + visits · m + 1`. -/
+theorem walk_grow (nI : UInt64) (item : List F → UInt64 → UInt64 → List F) (A m B : Nat)
+    (hG : ∀ (t : List F) (j c : UInt64), t.length < B →
+      ∃ tl, item t j c = t ++ tl ∧ (t ++ tl).length ≤ max t.length A + m)
+    (v j nxt c : UInt64) (acc : F) (t : List F)
+    (hB : max t.length A + (WiringCWords.visits (itemVars (Model env)) nI v j nxt).length * m < B) :
+    ∃ tl, walk (H := Model env) nI item t v j nxt c acc = t ++ tl ∧
+      (t ++ tl).length ≤ max t.length A + (WiringCWords.visits (itemVars (Model env)) nI v j nxt).length * m + 1 := by
+  by_cases h : j < nI
+  · by_cases hvj : itemVars (Model env) j == v
+    · have hvis : WiringCWords.visits (itemVars (Model env)) nI v j nxt =
+          j :: WiringCWords.visits (itemVars (Model env)) nI v (j + 1) nxt := by
+        rw [WiringCWords.visits, dite_eq_left h, ite_eq_left_of hvj]
+      rw [hvis, List.length_cons, Nat.succ_mul] at hB ⊢
+      rw [walk, dite_eq_left h]
+      dsimp only
+      rw [ite_eq_left_of hvj]
+      obtain ⟨tl1, e1, l1⟩ := hG t j c (by omega)
+      rw [e1]
+      obtain ⟨tl2, e2, l2⟩ := walk_grow nI item A m B hG v (j + 1) nxt (c + pow2 v)
+        (Ops.add (acc : Model env) (top (H := Model env) (t ++ tl1)) : Model env) (t ++ tl1) (by omega)
+      rw [e2]
+      refine ⟨tl1 ++ tl2, by simp, ?_⟩
+      rw [← List.append_assoc]
+      omega
+    · have hvis : WiringCWords.visits (itemVars (Model env)) nI v j nxt =
+          WiringCWords.visits (itemVars (Model env)) nI v (j + 1) (WiringC.nextLevel v (itemVars (Model env) j) nxt) := by
+        rw [WiringCWords.visits, dite_eq_left h, ite_eq_right_of_not hvj]
+      rw [hvis] at hB ⊢
+      rw [walk, dite_eq_left h]
+      dsimp only
+      rw [ite_eq_right_of_not hvj, nextLevel_same]
+      exact walk_grow nI item A m B hG v (j + 1) _ c acc t hB
+  · by_cases hlv : nxt < v
+    · have hvis : WiringCWords.visits (itemVars (Model env)) nI v j nxt =
+          WiringCWords.visits (itemVars (Model env)) nI nxt 0 nxt := by
+        rw [WiringCWords.visits, dite_eq_right h, dite_eq_left hlv]
+      rw [hvis] at hB ⊢
+      rw [walk, dite_eq_right h, dite_eq_left hlv]
+      exact walk_grow nI item A m B hG nxt 0 nxt c acc t hB
+    · rw [walk, dite_eq_right h, dite_eq_right hlv, push_def]
+      exact ⟨[acc], rfl, by simp; omega⟩
+termination_by (v.toNat, (nI - j).toNat)
+decreasing_by
+  · exact Prod.Lex.right _ (sub_succ_lt h)
+  · exact Prod.Lex.right _ (sub_succ_lt h)
+  · exact Prod.Lex.left _ _ (UInt64.lt_iff_toNat_lt.1 hlv)
+
+omit hrv in
+/-- **The step weight leaves fewer than `max len 2 ^ 58 + 2 ^ 42` entries**, from a list below
+`2 ^ 62`, for every word system `wordsOk` admits: the kernels add fewer than `2 ^ 40`, every item
+at most `max len (2 ^ 58 + 2 ^ 40) + 2` (`blockWeight_grow`), and there are at most `1 + nB`
+items (`WiringCWords.visits_length`). -/
+theorem weightAt_grow (t : List F) (rv wv : UInt64) (ht : t.length < 2 ^ 62) :
+    ∃ tl, weightAt (H := Model env) t rv wv = t ++ tl ∧ (t ++ tl).length ≤ max t.length (2 ^ 58) + 2 ^ 42 := by
+  unfold weightAt
+  dsimp only
+  have hK : ∃ K : List F, kernels (H := Model env) t (6 + rv) = t ++ K ∧ K.length = wd env.w 1 := by
+    unfold kernels
+    rw [loopPush_eq]
+    exact ⟨_, rfl, by simp [rd_toNat 1 1 rfl]⟩
+  obtain ⟨K, eK, hKl⟩ := hK
+  rw [eK]
+  have hI : WiringCWords.LevelInv (itemVars (Model env)) (maxLevel (Model env)) 0 (maxLevel (Model env)) :=
+    ⟨Nat.le_refl _, fun i hi => absurd hi (by simp)⟩
+  have hvl := WiringCWords.visits_length (itemVars (Model env)) (1 + rd (Model env) 3) (maxLevel (Model env)) 0
+    (maxLevel (Model env)) hI
+  rw [nI_toNat hw] at hvl
+  have h1 := hw.1
+  have h3 := hw.2.1
+  have hm : (WiringCWords.visits (itemVars (Model env)) (1 + rd (Model env) 3) (maxLevel (Model env)) 0
+      (maxLevel (Model env))).length * 2 ≤ (1 + 2 ^ 40) * 2 := Nat.mul_le_mul_right 2 (by omega)
+  obtain ⟨tl, e, l⟩ := walk_grow (1 + rd (Model env) 3)
+    (fun t' j c => if j == 0 then Ops.push t' (flatWeight (H := Model env) t' (Ops.len (H := Model env) t) rv
+        (12 + rv) wv (12 + rv + wv) c : Model env)
+      else blockWeight (H := Model env) t' (Ops.len (H := Model env) t) rv (12 + rv) wv (12 + rv + wv) (j - 1) c)
+    (2 ^ 58 + 2 ^ 40) 2 (2 ^ 63) (fun t' j c ht' => by
+      split
+      · rw [push_def]; exact ⟨[_], rfl, by simp; omega⟩
+      · obtain ⟨tl, e, l⟩ := blockWeight_grow t' (Ops.len (H := Model env) t) rv (12 + rv) wv (12 + rv + wv)
+          (j - 1) c ht'
+        exact ⟨tl, e, by omega⟩)
+    (maxLevel (Model env)) 0 (maxLevel (Model env)) 0 (WordRowsC.zero : Model env) (t ++ K)
+    (by simp only [List.length_append]; omega)
+  refine ⟨K ++ tl, ?_, ?_⟩
+  · exact e.trans (List.append_assoc _ _ _)
+  · rw [← List.append_assoc]
+    simp only [List.length_append] at l ⊢
+    omega
 
 end items
 
