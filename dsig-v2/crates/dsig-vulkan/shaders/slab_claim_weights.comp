@@ -25,6 +25,23 @@
 // commutes, so repeated indices give the same bits in any order).
 // Bindings: 0 points (uint), 1 unused, 2 values (BinExt), 3 w.
 // Push: 10 * point count, 0, 0, 1.
+//
+// Mode 2, products: w[prods[3k]] ^= tables[prods[3k + 1]] * tables[prods[3k + 2]], the products
+// of 32 entries a subgroup bitsliced, then one 32-bit limb an atomicXor (a public weight given as
+// two factors from small tables, so 12 bytes an entry cross the bus instead of 44).
+// Bindings: 0 prods (uint triples), 1 unused, 2 tables (BinExt), 3 w.
+// Push: product count, 0, 0, 2.
+//
+// Mode 3, cross sums of the entries of mode 2 against a block's words (dsig_slab::wiring, a
+// packed block's 64 x 64 matrix): out[g][j] ^= sum, over the entries k of group g whose word
+// m[prods[3k]] has bit j set, of tables[prods[3k + 1]] * tables[prods[3k + 2]]. The entries of
+// group g are the run [routes[g], routes[g + 1]); the words follow the offsets, two uints a word.
+// A subgroup takes a span of CROSS_SPAN entries: 32 products bitsliced at a time, and for every
+// bit j the sum over the lanes whose word has bit j set, limb plane by limb plane, is the parity
+// of the plane under the lanes' mask, gathered by one ballot a limb; lane j % 32 keeps columns
+// j and j + 32 of the current group in registers and XORs them out when the group changes.
+// Bindings: 0 prods (uint triples), 1 routes (n_groups + 1 offsets, then the words), 2 tables,
+// 3 out (64 BinExt a group, zeroed). Push: entry count, n_groups, offset of the words, 3.
 
 #include "include/binext_bitsliced.glsl"
 
@@ -58,9 +75,134 @@ void scatter_points() {
     }
 }
 
+void scatter_products() {
+    uint lid = gl_SubgroupInvocationID;
+    uint sg_global = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5u);
+    uint sg_stride = gl_NumWorkGroups.x * 4u;
+    uint total_sg = (pc.n + 31u) >> 5u;
+    for (uint g = sg_global; g < total_sg; g += sg_stride) {
+        uint k = (g << 5u) + lid;
+        bool live = k < pc.n;
+        uint at = live ? 3u * k : 0u;
+        uint al[5], ah[5], bl[5], bh[5];
+        load_table(live ? desc[at + 1u] : 0u, live, al, ah);
+        load_table(live ? desc[at + 2u] : 0u, live, bl, bh);
+        bs_transpose_binext(al, ah);
+        bs_transpose_binext(bl, bh);
+        uint a0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint a1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint a2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint a3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        bs_binext_mul_accum(al, ah, bl, bh, a0, a1, a2, a3);
+        uint ol[5], oh[5];
+        bs_binext_reduce(a0, a1, a2, a3, ol, oh);
+        bs_transpose_binext(ol, oh);
+        if (live) {
+            uint p = desc[at] * 10u;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                atomicXor(w_out[p + 2u * c], ol[c]);
+                atomicXor(w_out[p + 2u * c + 1u], oh[c]);
+            }
+        }
+    }
+}
+
+const uint CROSS_SPAN = 2048u;
+
+// The group of entry k: the last g with routes[g] <= k (n_groups = pc.block_log).
+uint group_of(uint k) {
+    uint lo = 0u, hi = pc.block_log;
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) >> 1u;
+        if (routes[mid] <= k) { lo = mid; } else { hi = mid; }
+    }
+    return lo;
+}
+
+void flush_cross(uint g, inout uint c0l[5], inout uint c0h[5], inout uint c1l[5], inout uint c1h[5]) {
+    uint lid = gl_SubgroupInvocationID;
+    uint at0 = (g * 64u + lid) * 10u;
+    uint at1 = (g * 64u + lid + 32u) * 10u;
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        if (c0l[c] != 0u) atomicXor(w_out[at0 + 2u * c], c0l[c]);
+        if (c0h[c] != 0u) atomicXor(w_out[at0 + 2u * c + 1u], c0h[c]);
+        if (c1l[c] != 0u) atomicXor(w_out[at1 + 2u * c], c1l[c]);
+        if (c1h[c] != 0u) atomicXor(w_out[at1 + 2u * c + 1u], c1h[c]);
+        c0l[c] = 0u; c0h[c] = 0u; c1l[c] = 0u; c1h[c] = 0u;
+    }
+}
+
+void cross_sums() {
+    uint lid = gl_SubgroupInvocationID;
+    uint sg_global = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5u);
+    uint sg_stride = gl_NumWorkGroups.x * 4u;
+    uint spans = (pc.n + CROSS_SPAN - 1u) / CROSS_SPAN;
+    for (uint sp = sg_global; sp < spans; sp += sg_stride) {
+        uint k0 = sp * CROSS_SPAN;
+        uint k1 = min(k0 + CROSS_SPAN, pc.n);
+        uint c0l[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c0h[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c1l[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c1h[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint cur = 0xFFFFFFFFu;
+        for (uint base = k0; base < k1; base += 32u) {
+            uint k = base + lid;
+            bool live = k < k1;
+            uint at = live ? 3u * k : 0u;
+            uint g = live ? group_of(k) : 0xFFFFFFFFu;
+            uint word = live ? desc[at] : 0u;
+            uint m_lo = live ? routes[pc.n_blocks + 2u * word] : 0u;
+            uint m_hi = live ? routes[pc.n_blocks + 2u * word + 1u] : 0u;
+            uint el[5], eh[5], bl[5], bh[5];
+            load_table(live ? desc[at + 1u] : 0u, live, el, eh);
+            load_table(live ? desc[at + 2u] : 0u, live, bl, bh);
+            bs_transpose_binext(el, eh);
+            bs_transpose_binext(bl, bh);
+            uint a0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+            uint a1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+            uint a2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+            uint a3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+            bs_binext_mul_accum(el, eh, bl, bh, a0, a1, a2, a3);
+            bs_binext_reduce(a0, a1, a2, a3, el, eh);
+            // `el`, `eh` hold the 32 products bitsliced: lane t has bit t (and 32 + t) of every
+            // limb of every lane's product.
+            uint todo = subgroupBallot(live).x;
+            while (todo != 0u) {
+                uint gg = subgroupShuffle(g, uint(findLSB(todo)));
+                uint sel = subgroupBallot(live && g == gg).x;
+                todo &= ~sel;
+                if (gg != cur) {
+                    if (cur != 0xFFFFFFFFu) flush_cross(cur, c0l, c0h, c1l, c1h);
+                    cur = gg;
+                }
+                for (uint j = 0u; j < 64u; ++j) {
+                    uint bit = j < 32u ? (m_lo >> j) & 1u : (m_hi >> (j - 32u)) & 1u;
+                    uint mask = subgroupBallot(bit != 0u).x & sel;
+                    if (mask == 0u) continue;
+                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                        uint sl = subgroupBallot((bitCount(el[c] & mask) & 1u) != 0u).x;
+                        uint sh = subgroupBallot((bitCount(eh[c] & mask) & 1u) != 0u).x;
+                        if (j == lid) { c0l[c] ^= sl; c0h[c] ^= sh; }
+                        if (j == lid + 32u) { c1l[c] ^= sl; c1h[c] ^= sh; }
+                    }
+                }
+            }
+        }
+        if (cur != 0xFFFFFFFFu) flush_cross(cur, c0l, c0h, c1l, c1h);
+    }
+}
+
 void main() {
+    if (pc.mode == 3u) {
+        cross_sums();
+        return;
+    }
     if (pc.mode == 1u) {
         scatter_points();
+        return;
+    }
+    if (pc.mode == 2u) {
+        scatter_products();
         return;
     }
     uint lid = gl_SubgroupInvocationID;

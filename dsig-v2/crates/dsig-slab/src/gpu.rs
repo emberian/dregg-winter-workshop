@@ -255,6 +255,20 @@ pub(crate) fn maybe_start_dense_gpu(
     Some((session, auto))
 }
 
+/// A packed wiring block's cross sums on the device ([`dsig_vulkan::Device::wiring_cross`]) when a
+/// backend applies to its `words.len()` words; `None` sends the caller to the CPU.
+pub(crate) fn maybe_wiring_cross(words: &[u64], tables: &[BinExt], products: &[u32], offsets: &[u32]) -> Option<Vec<BinExt>> {
+    let Backend { client, auto, .. } = backend_for(words.len())?;
+    match client.wiring_cross(words, tables, products, offsets) {
+        Ok(sums) => Some(sums),
+        Err(_) if auto => {
+            record_cpu_fallback();
+            None
+        }
+        Err(e) => panic!("Vulkan wiring cross sums failed inside try_with_gpu scope: {e}"),
+    }
+}
+
 /// [`maybe_start_dense_gpu`] with `m` the 64-bit `words` at a bound point `eq6` of their bit
 /// variables, expanded on the device.
 pub(crate) fn maybe_start_dense_gpu_on_words(

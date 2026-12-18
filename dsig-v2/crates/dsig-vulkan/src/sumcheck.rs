@@ -115,6 +115,47 @@ fn sg_groups(items: usize, cap: usize) -> Result<u32, Error> {
 }
 
 impl Device {
+    /// The cross sums of a packed block of public weights against its words
+    /// (`slab_claim_weights.comp` mode 3; `dsig_slab::wiring`'s 64 x 64 matrix): for each group `g`,
+    /// whose entries are `offsets[g] .. offsets[g + 1]` of the `(word, a, b)` triples `products`,
+    /// the 64 sums `sum_{entries with bit j of words[word] set} tables[a] tables[b]`, group by
+    /// group (`64 * groups` elements).
+    pub fn wiring_cross(&self, words: &[u64], tables: &[BinExt], products: &[u32], offsets: &[u32]) -> Result<Vec<BinExt>, Error> {
+        check_sg32(self)?;
+        let groups = offsets.len().checked_sub(1).ok_or_else(|| Error::Shape("wiring_cross needs group offsets".into()))?;
+        let n = products.len() / 3;
+        if products.len() % 3 != 0 || offsets[groups] as usize != n || offsets.windows(2).any(|o| o[0] > o[1]) {
+            return Err(Error::Shape("wiring_cross: products are triples and offsets partition them".into()));
+        }
+        let out_bytes = (groups * 64 * BIN_EXT_BYTES) as u64;
+        if n == 0 || groups == 0 {
+            return Ok(vec![BinExt::ZERO; groups * 64]);
+        }
+        let words_at = to_u32(offsets.len(), "group offsets")?;
+        let buf_p = self.buffer((products.len() * 4) as u64)?;
+        let buf_r = self.buffer((offsets.len() * 4 + words.len() * 8) as u64)?;
+        let buf_t = self.buffer((tables.len().max(1) * BIN_EXT_BYTES) as u64)?;
+        let buf_o = self.buffer(out_bytes)?;
+        let groups_dispatched = (n.div_ceil(2048).div_ceil(4)).clamp(1, 4096) as u32;
+        let steps = [
+            Step::Upload(&buf_p, u32s_as_bytes(products)),
+            Step::Upload(&buf_r, u32s_as_bytes(offsets)),
+            Step::UploadAt(&buf_r, (offsets.len() * 4) as u64, words_as_bytes(words)),
+            Step::Upload(&buf_t, binexts_as_bytes(tables)),
+            Step::Zero(&buf_o, out_bytes),
+            Step::TimerStart,
+            Step::Dispatch(
+                Kernel::SlabClaimWeights,
+                vec![&buf_p, &buf_r, &buf_t, &buf_o],
+                [to_u32(n, "entries")?, to_u32(groups, "groups")?, words_at, 3],
+                groups_dispatched,
+            ),
+            Step::TimerStop,
+            Step::Download(&buf_o, 0, out_bytes),
+        ];
+        self.run_with(&steps, |slices| copy_bytes_to_binexts(slices[0]))
+    }
+
     /// Multiply `a[i] * b[i]` in `BinExt = GF(2^320)` on the GPU (`slab_sumcheck.comp`, Mode 0).
     pub fn binext_mul_batch(&self, a: &[BinExt], b: &[BinExt]) -> Result<Vec<BinExt>, Error> {
         check_sg32(self)?;
@@ -254,7 +295,8 @@ impl Device {
 /// A table sum-check's weights `w` as streams and points (`dsig_slab::quad::SparseWeights`: the
 /// claim batch's `K'`, `UnifiedStepCo`'s table weights): stream `t` covers
 /// `[base_t, base_t + count_t)` and adds `s_t[j] lo_t[i]` at `base_t + (j << step_log_t) + i`;
-/// point `k` adds `point_values[k]` at `points[k]` (repeated indices add up).
+/// point `k` adds `point_values[k]` at `points[k]` (repeated indices add up); product `k` adds
+/// `tables[products[3k + 1]] * tables[products[3k + 2]]` at `products[3k]`.
 /// `desc` holds six words a stream (`base, count, step_log, lo_at, s_at, 0`; the last two index
 /// `tables`); `routes` holds `blocks + 1` offsets, then for each block of `2^block_log` entries
 /// the ids of the streams that meet it. Blocks hold at least 32 entries.
@@ -266,6 +308,7 @@ pub struct WeightStreams {
     pub blocks: u32,
     pub points: Vec<u32>,
     pub point_values: Vec<BinExt>,
+    pub products: Vec<u32>,
 }
 
 impl WeightStreams {
@@ -280,6 +323,9 @@ impl WeightStreams {
         }
         for (&i, &v) in self.points.iter().zip(&self.point_values) {
             w[i as usize] += v;
+        }
+        for p in self.products.chunks_exact(3) {
+            w[p[0] as usize] += self.tables[p[1] as usize] * self.tables[p[2] as usize];
         }
         w
     }
@@ -454,6 +500,9 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                 scratch.push(dev.buffer((st.points.len() * 4) as u64)?);
                 scratch.push(dev.buffer((st.point_values.len() * BIN_EXT_BYTES) as u64)?);
             }
+            if !st.products.is_empty() {
+                scratch.push(dev.buffer((st.products.len() * 4) as u64)?);
+            }
         }
         let mut steps = Vec::new();
         match m {
@@ -473,6 +522,10 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                 if !st.points.is_empty() {
                     steps.push(Step::Upload(&scratch[st_at + 3], u32s_as_bytes(&st.points)));
                     steps.push(Step::Upload(&scratch[st_at + 4], binexts_as_bytes(&st.point_values)));
+                }
+                if !st.products.is_empty() {
+                    let at = st_at + if st.points.is_empty() { 3 } else { 5 };
+                    steps.push(Step::Upload(&scratch[at], u32s_as_bytes(&st.products)));
                 }
             }
         }
@@ -501,6 +554,19 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                     Kernel::SlabClaimWeights,
                     vec![&scratch[st_at + 3], &scratch[st_at + 1], &scratch[st_at + 4], &w_cur],
                     [limbs, 0, 0, 1],
+                    groups,
+                ));
+            }
+            if !st.products.is_empty() {
+                // Mode 2: each product of two table entries XORed into `w`, 32 a subgroup.
+                assert_eq!(st.products.len() % 3, 0, "products come in triples");
+                let at = st_at + if st.points.is_empty() { 3 } else { 5 };
+                let count = to_u32(st.products.len() / 3, "products")?;
+                let groups = (count as usize).div_ceil(128).min(4096) as u32;
+                steps.push(Step::Dispatch(
+                    Kernel::SlabClaimWeights,
+                    vec![&scratch[at], &scratch[st_at + 1], &scratch[st_at + 2], &w_cur],
+                    [count, 0, 0, 2],
                     groups,
                 ));
             }
