@@ -51,6 +51,7 @@ pub mod wiring;
 pub mod zerocheck;
 
 pub use ffi::{DeviceInfo, EngineMeter};
+pub(crate) use ffi::ReleaseOnPressure;
 use ffi::{Engine, KernelSpec, Op, RawBuffer};
 
 /// Why the Vulkan runtime could not be used or a submission failed.
@@ -433,6 +434,18 @@ impl Device {
     /// Start [`EngineMeter::vram_peak`] over from the bytes allocated now.
     pub fn reset_vram_peak(&self) {
         self.eng.reset_vram_peak()
+    }
+
+    /// Ask `holder` for memory whenever an allocation finds the device full, after the idle
+    /// pool has been given back and before the allocation fails.
+    pub(crate) fn on_memory_pressure(&self, holder: std::rc::Weak<dyn ReleaseOnPressure>) {
+        self.eng.on_memory_pressure(holder)
+    }
+
+    /// `provers` provers share this device now: the idle buffer pool keeps a quarter of the
+    /// device's memory divided among them.
+    pub fn set_provers(&self, provers: usize) {
+        self.eng.set_provers(provers)
     }
 
     pub(crate) fn buffer(&self, bytes: u64) -> Result<Buffer, Error> {
