@@ -285,7 +285,7 @@ set_option maxHeartbeats 2000000 in
     instructions and whose instruction `m` names a deployed program with a runtime certificate,
     on a bank with mainnet's mapped input layout: if the instruction's input has the template's
     shape and a lane of the template's failing path is satisfied with the path's atoms on the
-    instruction's aligned buffer as its public words, then `Svm.executeTxn` executes the
+    instruction's aligned buffer and the bank's sysvar words as its public words, then `Svm.executeTxn` executes the
     transaction with the instruction error of instruction `m`, the program error of the lane's
     exit code, `L` left to the fee payer and the units the path charged.
 
@@ -295,10 +295,11 @@ set_option maxHeartbeats 2000000 in
     computations on the template, checked once (`decide` or the compiled lift).
 
     Who discharges the rest: `hs`, `hp`, what the proof system's verifier establishes of the lane;
-    `hsv`, the receiver, of the path's sysvar words against the bank's sysvar cache (the slot's
-    public sysvar table); `hco`, `Svm.SlotBank.sysvars_coherent` for a slot's bank; `hgs`, the
-    bank's feature set;
-    `hin`, `hcode`, the receiver, of the public words against the transaction's accounts (the
+    `hcache`, the receiver, of the bank's sysvar cache (each sysvar the lift reads held at its
+    size; the path's sysvar words are then `slotWords` of the cache, `svRel_slot`); `hco`,
+    `Svm.SlotBank.sysvars_coherent` for a slot's bank; `hgs`, the bank's feature set;
+    `hin`, `hcode`, the receiver, of the public words against the transaction's accounts and the
+    bank's sysvar cache (the
     aligned buffer `legacyBuf` is a function of the instruction's accounts, keys and data:
     `shape_bytes`); `admit`, `unseen`, `hfee`, `hload`, `hsys`, `budgetIxs`, `hix`, `room`, `hcu₀`,
     the bank and the transaction (evaluations of `Svm` definitions on the bank state the block
@@ -346,12 +347,9 @@ theorem executeTxn_of_failLane (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitte
     (hS : Shape.of (.ofFeatures bank.features) (a.instructionContext tx L) (tx.instrInfo a.writable ix) = S)
     (hW : ∀ k, k < (tx.instrInfo a.writable ix).accounts.size →
       canChange (a.instructionContext tx L) (tx.instrInfo a.writable ix) k = W k)
-    {vars : List UInt64}
-    (hsv : Decompile.Sym.SvRel (liftCtx rc.image rc.prog sh known)
-      (spaceEnv rc.prog (legacyBuf (.ofFeatures bank.features)
-        (a.instructionContext tx L) (tx.instrInfo a.writable ix) pk) vars) (tableOf bank.sysvars))
+    (hcache : ∀ sh ∈ slotSysvars, ∃ d, bank.sysvars.byId sh.id = some d ∧ d.size = sh.size)
     (hin : AtomsHold pub (spaceEnv rc.prog (legacyBuf (.ofFeatures bank.features)
-      (a.instructionContext tx L) (tx.instrInfo a.writable ix) pk) vars)
+      (a.instructionContext tx L) (tx.instrInfo a.writable ix) pk) (slotWords (tableOf bank.sysvars)))
       (exitSpec rc.prog.version final conds).atoms)
     (hcode : ((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64 ≠ 0#64)
     (hcu : a.budget.unitLimit - Svm.computeBudgetUnits * m < 2 ^ 63)
@@ -379,7 +377,10 @@ theorem executeTxn_of_failLane (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitte
   have fail := bpfExecute_fail_of_mappedLane (Svm.executeInstrN 4 env) env rc slots ran hc hL hs hp
     htpl hok hknownS hregs hstack hheap fm hco hgs (t := cleared tm instr m) count
     (by rw [same.programKey]; exact prog) (same.resolves res) (by rw [same.shape]; exact hS)
-    (fun k hk => by rw [same.canChange]; exact hW k hk) (by rw [same.legacyBuf]; exact hsv)
+    (fun k hk => by rw [same.canChange]; exact hW k hk)
+    (svRel_slot (fun sh hm => by
+      obtain ⟨d, hd, hs⟩ := hcache sh hm
+      exact ⟨d, by rw [find_tableOf]; exact hd, hs⟩) rfl rfl)
     (by rw [same.legacyBuf]; exact hin) hcode
     cu₀ hcu heapMax hbud
   have key : (tm.programKey? instr).isSome = true := by
