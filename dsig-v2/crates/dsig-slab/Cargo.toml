@@ -18,6 +18,9 @@ test-tamper = []
 hiding-check = []
 # Check bilinear identities on the actual pre-PCS claims without changing the wire.
 bilinear-probe = []
+# Count field products, permutations and the compiled receivers' zero checks (`dsig_field::opcount`);
+# the trace lines (`DSIG_SLAB_TRACE`, `DSIG_PCS_TRACE`) then print each phase's counts.
+opcount = ["dsig-field/opcount", "dsig-binfield/opcount"]
 
 [dependencies]
 dsig-field = { path = "../dsig-field" }

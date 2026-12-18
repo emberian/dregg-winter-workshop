@@ -20,6 +20,9 @@ pub struct Traffic {
     /// `perf_event_open`; worker threads are added only when they exit, so it is the whole count
     /// with `DSIG_THREADS=1`; `0` where no counter opens).
     pub instructions: u64,
+    /// The operations counted so far ([`crate::opcount::snapshot`]; zeros without the `opcount`
+    /// feature).
+    pub ops: [u64; crate::opcount::OPS.len()],
 }
 
 impl Traffic {
@@ -30,6 +33,7 @@ impl Traffic {
             written: self.written.wrapping_sub(earlier.written),
             faults: self.faults.wrapping_sub(earlier.faults),
             instructions: self.instructions.wrapping_sub(earlier.instructions),
+            ops: core::array::from_fn(|i| self.ops[i].wrapping_sub(earlier.ops[i])),
         }
     }
 }
@@ -40,6 +44,10 @@ impl core::fmt::Display for Traffic {
         write!(f, "r {:.1} MiB, w {:.1} MiB, {} faults", mb(self.read), mb(self.written), self.faults)?;
         if self.instructions > 0 {
             write!(f, ", {:.1} M instr", self.instructions as f64 / 1e6)?;
+        }
+        if self.ops.iter().any(|&n| n != 0) {
+            write!(f, "; ")?;
+            crate::opcount::fmt_counts(&self.ops, f)?;
         }
         Ok(())
     }
@@ -72,6 +80,7 @@ pub fn snapshot() -> Traffic {
         written: WRITTEN.load(core::sync::atomic::Ordering::Relaxed),
         faults: minor_faults(),
         instructions: instructions(),
+        ops: crate::opcount::snapshot(),
     };
     #[cfg(not(target_has_atomic = "64"))]
     Traffic::default()

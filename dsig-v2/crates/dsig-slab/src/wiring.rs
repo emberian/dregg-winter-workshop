@@ -2754,7 +2754,8 @@ mod compact_wiring_tests {
         literal_weights_at_independent_points(&layout, &w, b"flat-wiring");
     }
 
-    /// The Solana bank step's wiring (`SOLANA_STEP_DIR/solana_bank_step.slcl`; its public words a
+    /// The Solana bank step's wiring (`SOLANA_STEP_DIR/{SOLANA_STEP_STEM}.slcl`, default
+    /// `solana_bank_step`; its public words a
     /// fixed pattern, which moves only the values of the constants) evaluated as the receiver does:
     /// `W~` at a point of every touched block (its own variables random, its selector bits above)
     /// and the target, by the compiled evaluator. Prints the fastest of five passes (run with
@@ -2765,11 +2766,12 @@ mod compact_wiring_tests {
         use crate::slab_circuit::LoadedSlabCircuit;
         use std::time::Instant;
         let dirs = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
+        let stem = std::env::var("SOLANA_STEP_STEM").unwrap_or_else(|_| "solana_bank_step".into());
         let path = dirs
             .split(':')
-            .map(|d| std::path::Path::new(d).join("solana_bank_step.slcl"))
+            .map(|d| std::path::Path::new(d).join(format!("{stem}.slcl")))
             .find(|p| p.is_file())
-            .expect("a directory of SOLANA_STEP_DIR holds solana_bank_step.slcl");
+            .expect("a directory of SOLANA_STEP_DIR holds the step's .slcl");
         let circuit = LoadedSlabCircuit::from_slcl_bytes(&std::fs::read(path).unwrap()).unwrap();
         let io: Vec<u64> = (0..circuit.pub_io_words().len() as u64)
             .map(|i| (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32)
@@ -2817,6 +2819,12 @@ mod compact_wiring_tests {
             std::hint::black_box(arena.target(mu, &r).expect("evaluated"));
         });
         println!("touched blocks {}, mu {mu}: W~ at the block points {weights:.2} ms, target {target:.3} ms", points.len());
+        let before = dsig_field::traffic::snapshot();
+        for p in &points {
+            arena.weight(mu, &r, p);
+        }
+        arena.target(mu, &r);
+        println!("W~ at the block points and the target, once: {}", dsig_field::traffic::snapshot().since(before));
         for (block, p) in hit.iter().zip(&points) {
             arena.counts = Default::default();
             let t0 = Instant::now();

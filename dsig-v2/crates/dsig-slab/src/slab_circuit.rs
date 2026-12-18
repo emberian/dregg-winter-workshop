@@ -2371,6 +2371,10 @@ pub fn verify_slab_circuit_transparent(
     dest: Destination,
     proof: &SlabCircuitTransparentProof,
 ) -> Result<(), SlabCircuitError> {
+    // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>` (with the
+    // `opcount` feature, the field products, permutations and zero checks of each); the opening's
+    // parts under `DSIG_PCS_TRACE=1`.
+    let mut laps = crate::slab::PhaseTimer::start();
     let plan = circuit.build_plan(pub_io)?;
     if proof.mul_proofs.len() != plan.mul_cos.len()
         || proof.shout_proofs.len() != plan.shout_cos.len()
@@ -2382,26 +2386,36 @@ pub fn verify_slab_circuit_transparent(
     let statement = circuit.statement_bytes(pub_io, context);
     let params = transparent_params(&plan.layout, target, dest)?;
     let mut t = BinTranscript::new(TRANSPARENT_TRANSCRIPT_TAG);
+    laps.lap("verify: plan");
     let mut v = SlabVerifier::new_with_params(plan.layout.clone(), &proof.opening.commitment, params, &statement, &mut t)
         .map_err(SlabCircuitError::Transparent)?;
+    laps.lap("verify: bind");
     v.run(&plan.word_co, &proof.word_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::WordOps))?;
+    laps.lap("verify: word rows");
     for (co, x) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
         v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::IntMul))?;
+        laps.lap("verify: multiplier");
     }
     for (co, x) in plan.shout_cos.iter().zip(&proof.shout_proofs) {
         v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Shout))?;
+        laps.lap("verify: shout");
     }
     for (co, x) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
         v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Arx))?;
+        laps.lap("verify: arx program");
     }
     for (co, x) in plan.call_cos.iter().zip(&proof.call_proofs) {
         match co {
             CallCo::KeccakF(k) => v.run(k, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?,
         }
+        laps.lap("verify: call");
     }
     let wiring = plan.wiring.generated_by(wiring_key(&statement));
     v.run(&wiring, &proof.wiring_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
-    v.finish_direct(&proof.opening, &mut t).map_err(SlabCircuitError::Opening)
+    laps.lap("verify: wiring");
+    v.finish_direct(&proof.opening, &mut t).map_err(SlabCircuitError::Opening)?;
+    laps.lap("verify: opening");
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -4145,5 +4159,117 @@ mod tests {
             load(&with_block(u32::MAX, &fixed, template_and())),
             Err(SlabCircuitError::Unsupported("unrolled circuit has 2^32 or more terms"))
         );
+    }
+
+    /// The Solana bank step's transparent proof (`SOLANA_STEP_DIR/{SOLANA_STEP_STEM}.{slcl,vec,slrn}`,
+    /// default the tree-opened step; the witness from its run order) proved at `Everyday80` on the
+    /// rows of each destination in `SOLANA_COUNT_DESTS` (default `offchain,chain`) and verified once:
+    /// what a verifier recorded as cycle rows would hold. Prints the opening's parameters, the
+    /// proof's bytes by part, the opening's fibers and siblings by stage, prove and verify ms, and
+    /// the verifier's operations (`ext` products, `p12` Keccak-p[1600,12] permutations, `zero`
+    /// checks of the compiled receivers) in all; with `DSIG_SLAB_TRACE=1` and `DSIG_PCS_TRACE=1`
+    /// the same counts by stage. Counts need `--features opcount`; without it they are zero.
+    #[test]
+    #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
+    fn bank_step_transparent_counts() {
+        use dsig_binfield::pcs::BinPcsParams;
+        use dsig_field::opcount::{OPS, Op, snapshot};
+        use std::time::Instant;
+        let stem = std::env::var("SOLANA_STEP_STEM").unwrap_or_else(|_| "solana_bank_step_open".into());
+        let dirs = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
+        let read = |name: &str| {
+            dirs.split(':').map(|d| std::path::Path::new(d).join(name)).find(|p| p.is_file()).map(|p| std::fs::read(p).unwrap())
+        };
+        let circuit = LoadedSlabCircuit::from_slcl_bytes(&read(&format!("{stem}.slcl")).expect("slcl")).unwrap();
+        let vec = read(&format!("{stem}.vec")).expect("vec");
+        // The vector's placed words (`solana-consensus-emit`): runs of `count, first, values` until a
+        // zero count, then the frozen bank hash.
+        let word = |at: usize| u64::from_le_bytes(vec[at..at + 8].try_into().unwrap());
+        let (mut values, mut at) = (Vec::new(), 0);
+        loop {
+            let count = word(at) as usize;
+            at += 8;
+            if count == 0 {
+                break;
+            }
+            values.extend((0..count).map(|k| word(at + 8 + 8 * k)));
+            at += 8 + 8 * count;
+        }
+        let frozen = &vec[at..];
+        let witness = circuit.run(&read(&format!("{stem}.slrn")).expect("the step's run order"), &values).unwrap();
+        let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
+        let digest: Vec<u8> = io[io.len() - 8..].iter().flat_map(|&x| (x as u32).to_be_bytes()).collect();
+        assert_eq!(digest, frozen, "the circuit's output is the recorded bank hash");
+        let plan = circuit.build_plan(&io).unwrap();
+        println!(
+            "{stem}: {} words, {} rows, arx instances {:?}, table 2^{} logical, 2^{} committed; counting {}; threads {}",
+            circuit.num_words(),
+            circuit.word_system().num_rows(),
+            circuit.arx_instances(),
+            plan.layout.bit_vars(),
+            plan.layout.committed_vars(),
+            dsig_field::opcount::ENABLED,
+            dsig_field::par::threads(),
+        );
+        let committed = plan.layout.committed_vars();
+        drop(plan);
+        let delta = |b: [u64; OPS.len()]| -> String {
+            let a = snapshot();
+            OPS.iter().zip(a.iter().zip(b)).map(|(op, (x, y))| format!("{op:?} {}", x - y)).collect::<Vec<_>>().join(", ")
+        };
+        let target = BinTarget::Everyday80;
+        let context: &[u8] = b"dsig-slab/bank-step-counts";
+        let dests = std::env::var("SOLANA_COUNT_DESTS").unwrap_or_else(|_| "offchain,chain".into());
+        for name in dests.split(',') {
+            let dest = match name {
+                "offchain" => Destination::Offchain,
+                "chain" => Destination::Chain,
+                other => panic!("SOLANA_COUNT_DESTS: {other}"),
+            };
+            let p = BinPcsParams::for_destination(committed, target, dest).unwrap();
+            println!(
+                "[{name}] opening: rate 2^-{}, queries {}, fold schedule {:?}, final vars {}, grinding {} bits, word vars {}",
+                p.log_inv_rate, p.queries, p.fold_schedule, p.final_vars, p.pow_bits, p.word_vars
+            );
+            let before = snapshot();
+            let t0 = Instant::now();
+            let proof = prove_slab_circuit_transparent(&circuit, &io, &witness, context, target, dest, &mut XofRng::from_seed([0xB5; 32])).unwrap();
+            let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+            println!("[{name}] prove {prove_ms:.1} ms; prover {}", delta(before));
+            let pcs = &proof.opening.pcs;
+            println!(
+                "[{name}] bytes {}: word rows {}, arx {}, wiring {}, opening {} (lane evals {} claims, sum-check {} rounds, fold terms {}, inner roots {}, final coeffs {}, canopies {})",
+                proof.byte_len(),
+                proof.word_proof.byte_len(),
+                proof.arx_proofs.iter().map(|x| x.to_bytes().len()).sum::<usize>(),
+                proof.wiring_proof.byte_len(),
+                proof.opening.byte_len(),
+                pcs.lane_evals.len(),
+                pcs.sumcheck.len(),
+                pcs.fold_terms.len(),
+                pcs.inner_roots.len(),
+                pcs.final_coeffs.len(),
+                pcs.canopies.iter().map(Vec::len).sum::<usize>(),
+            );
+            for (i, o) in pcs.openings.iter().enumerate() {
+                println!(
+                    "[{name}] stage {i}: {} base fiber symbols, {} ext fiber symbols, {} sibling digests",
+                    o.base_fibers.len(),
+                    o.ext_fibers.len(),
+                    o.siblings.len()
+                );
+            }
+            let before = snapshot();
+            let t0 = Instant::now();
+            verify_slab_circuit_transparent(&circuit, &io, context, target, dest, &proof).unwrap();
+            let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let after = snapshot();
+            println!(
+                "[{name}] verify {verify_ms:.1} ms; verifier {}; p12 {} zero {}",
+                delta(before),
+                after[Op::Permutation12 as usize] - before[Op::Permutation12 as usize],
+                after[Op::ZeroCheck as usize] - before[Op::ZeroCheck as usize],
+            );
+        }
     }
 }

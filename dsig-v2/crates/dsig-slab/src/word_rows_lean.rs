@@ -642,7 +642,8 @@ mod tests {
         }
     }
 
-    /// The bank step's word system (`SOLANA_STEP_DIR`): the compiled weights against their sums
+    /// The bank step's word system (`SOLANA_STEP_DIR`, `$SOLANA_STEP_STEM.slcl`, default
+    /// `solana_bank_step`): the compiled weights against their sums
     /// over every placed row at random points, the operations the compiled code called, and the
     /// fastest of five passes of each (run with `DSIG_THREADS=1`).
     #[test]
@@ -651,11 +652,12 @@ mod tests {
         use crate::slab_circuit::LoadedSlabCircuit;
         use std::time::Instant;
         let dirs = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
+        let stem = std::env::var("SOLANA_STEP_STEM").unwrap_or_else(|_| "solana_bank_step".into());
         let path = dirs
             .split(':')
-            .map(|d| std::path::Path::new(d).join("solana_bank_step.slcl"))
+            .map(|d| std::path::Path::new(d).join(format!("{stem}.slcl")))
             .find(|p| p.is_file())
-            .expect("a directory of SOLANA_STEP_DIR holds solana_bank_step.slcl");
+            .expect("a directory of SOLANA_STEP_DIR holds the step's .slcl");
         let circuit = LoadedSlabCircuit::from_slcl_bytes(&std::fs::read(path).unwrap()).unwrap();
         let sys = circuit.word_system();
         let flat_terms = sys.row_offs.last().copied().unwrap_or(0);
@@ -705,6 +707,11 @@ mod tests {
         *ev.counts() = Default::default();
         assert_eq!(ev.row_dot(&tau_i, &r_i), Some(i_dot));
         println!("compiled row weight: {:?}", *ev.counts());
+        let before = dsig_field::traffic::snapshot();
+        ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides);
+        ev.const_sum(&r_j, &r_i, sides);
+        ev.row_dot(&tau_i, &r_i);
+        println!("step weight, constant offset and row weight, once: {}", dsig_field::traffic::snapshot().since(before));
         let compiled_w = fastest(&mut || {
             std::hint::black_box(ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides));
         });

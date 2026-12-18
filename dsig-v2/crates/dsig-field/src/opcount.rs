@@ -18,9 +18,28 @@ pub enum Op {
     Permutation12,
     /// `Keccak-f[1600]` permutations.
     Permutation24,
+    /// Zero checks of a compiled receiver (`assertZero`): each is one check row when the receiver
+    /// is recorded as cycle rows.
+    ZeroCheck,
 }
 
-pub const OPS: [Op; 7] = [Op::ExtMul, Op::ExtScalarMul, Op::ExtSquare, Op::BaseMul, Op::Clmul, Op::Permutation12, Op::Permutation24];
+pub const OPS: [Op; 8] =
+    [Op::ExtMul, Op::ExtScalarMul, Op::ExtSquare, Op::BaseMul, Op::Clmul, Op::Permutation12, Op::Permutation24, Op::ZeroCheck];
+
+/// The short names [`fmt_counts`] prints, in the order of [`OPS`].
+const NAMES: [&str; OPS.len()] = ["ext", "ext*base", "ext^2", "base", "clmul", "p12", "p24", "zero"];
+
+/// The nonzero counts of `counts` (in the order of [`OPS`]) as `name n` pairs, for trace lines.
+pub fn fmt_counts(counts: &[u64; OPS.len()], f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut first = true;
+    for (name, &n) in NAMES.iter().zip(counts) {
+        if n != 0 {
+            write!(f, "{}{name} {n}", if first { "" } else { ", " })?;
+            first = false;
+        }
+    }
+    Ok(())
+}
 
 #[cfg(feature = "opcount")]
 static COUNTERS: [core::sync::atomic::AtomicU64; OPS.len()] =
