@@ -2699,48 +2699,76 @@ fn factor_word_step_weights(
     let num_words = 1usize << sys.transparent_word_vars();
     let mut phase = crate::slab::PhaseTimer::start();
 
-    let mut op_index: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
-    let mut p_ops: Vec<[BinExt; 64]> = Vec::new();
+    let mut shifts = ShiftIndex::new(eq_r_j);
     let mut q_ops: Vec<WordCoefficients> = Vec::new();
-
-    let mut get_op_idx = |packed_op: u32, op: ShiftOp, q_ops: &mut Vec<WordCoefficients>| -> usize {
-        if let Some(&idx) = op_index.get(&packed_op) {
-            return idx;
-        }
-        let idx = p_ops.len();
-        op_index.insert(packed_op, idx);
-        let mut p = [BinExt::ZERO; 64];
-        for dst_bit in 0..64usize {
-            if let Some(src_bit) = op.src_bit(dst_bit) {
-                p[src_bit] ^= eq_r_j[dst_bit];
-            }
-        }
-        p_ops.push(p);
-        q_ops.push(WordCoefficients::Sparse(Default::default()));
-        idx
-    };
-
     let f = sys.consts.len();
     if f > 0 {
         let fv = layout.flat_vars;
         let flat_scale = eq_at_index(&r_i[fv..], layout.flat_base >> fv);
         let eq_flat = eq_table(&r_i[..fv]);
         for (op, q) in flat_word_coefficients(sys, &eq_flat, flat_scale, [s0, s1, s2], num_words) {
-            let oi = get_op_idx(op, ShiftOp::unpack(op).expect("PackedWordTerm holds canonical ShiftOp"), &mut q_ops);
+            let oi = shifts.index(op);
+            q_ops.resize_with(shifts.len(), || WordCoefficients::Sparse(Default::default()));
             q_ops[oi] = q;
         }
     }
     phase.lap("step weights: flat rows");
+    let (inst_weights, jobs) = block_ref_jobs(sys, &layout, r_i, [s0, s1, s2], &mut shifts);
+    q_ops.resize_with(shifts.len(), || WordCoefficients::Sparse(Default::default()));
+    let p_ops = shifts.p_ops;
+    phase.lap("step weights: block references");
+    finish_factored_word_weights(num_words, p_ops, q_ops, &inst_weights, &jobs, transpose, &mut phase)
+}
 
-    // The blocks' affine references: per block the instance weights `block_scale eq(r, .)`, and
-    // per reference and shift a coefficient `c`, adding `c s_r` at word `off + r stride`.
-    struct RefJob {
-        block: usize,
-        off: usize,
-        stride: usize,
-        count: usize,
-        c: BinExt,
+/// The distinct shifts of a system's step weights, each numbered in order of first use with its
+/// 64-entry bit profile `P_op[src_bit] = sum_{op.src_bit(dst) == src} eq_r_j[dst]`.
+struct ShiftIndex<'a> {
+    eq_r_j: &'a [BinExt],
+    index: std::collections::HashMap<u32, usize>,
+    p_ops: Vec<[BinExt; 64]>,
+}
+
+impl<'a> ShiftIndex<'a> {
+    fn new(eq_r_j: &'a [BinExt]) -> Self {
+        Self { eq_r_j, index: std::collections::HashMap::new(), p_ops: Vec::new() }
     }
+
+    fn len(&self) -> usize {
+        self.p_ops.len()
+    }
+
+    /// The number of the packed shift `packed_op`.
+    fn index(&mut self, packed_op: u32) -> usize {
+        if let Some(&idx) = self.index.get(&packed_op) {
+            return idx;
+        }
+        let op = ShiftOp::unpack(packed_op).expect("PackedWordTerm holds canonical ShiftOp");
+        let idx = self.p_ops.len();
+        self.index.insert(packed_op, idx);
+        let mut p = [BinExt::ZERO; 64];
+        for dst_bit in 0..64usize {
+            if let Some(src_bit) = op.src_bit(dst_bit) {
+                p[src_bit] ^= self.eq_r_j[dst_bit];
+            }
+        }
+        self.p_ops.push(p);
+        idx
+    }
+}
+
+/// A block's affine reference under one shift: `c s_r` at word `off + r stride` for every
+/// instance `r < count`, `s` the block's instance weights.
+struct RefJob {
+    block: usize,
+    off: usize,
+    stride: usize,
+    count: usize,
+    c: BinExt,
+}
+
+/// The blocks' affine references: per block the instance weights `block_scale eq(r, .)`, and per
+/// shift its jobs ([`RefJob`]); the shifts are numbered in `shifts`.
+fn block_ref_jobs(sys: &WordSystem, layout: &RowLayout, r_i: &[BinExt], [s0, s1, s2]: [BinExt; 3], shifts: &mut ShiftIndex<'_>) -> (Vec<Vec<BinExt>>, Vec<Vec<RefJob>>) {
     let mut inst_weights: Vec<Vec<BinExt>> = Vec::with_capacity(layout.blocks.len());
     let mut jobs: Vec<Vec<RefJob>> = Vec::new();
     for bp in &layout.blocks {
@@ -2766,7 +2794,7 @@ fn factor_word_step_weights(
                 for &term in blk.row_terms(t, side) {
                     let code = term.word_idx as usize;
                     if matches!(blk.refs[code], WordBlockRef::Affine { .. }) {
-                        let oi = get_op_idx(term.op, term.shift_op(), &mut q_ops);
+                        let oi = shifts.index(term.op);
                         let list = &mut ref_terms[code];
                         if let Some((_, c)) = list.iter_mut().find(|(k, _)| *k == oi) {
                             *c ^= coeff;
@@ -2788,8 +2816,21 @@ fn factor_word_step_weights(
             }
         }
     }
-    jobs.resize_with(q_ops.len(), Vec::new);
-    phase.lap("step weights: block references");
+    jobs.resize_with(shifts.len(), Vec::new);
+    (inst_weights, jobs)
+}
+
+/// The step weights' word coefficients: each shift's flat coefficients `q_ops` with its jobs
+/// added, held sparse or dense.
+fn finish_factored_word_weights(
+    num_words: usize,
+    p_ops: Vec<[BinExt; 64]>,
+    mut q_ops: Vec<WordCoefficients>,
+    inst_weights: &[Vec<BinExt>],
+    jobs: &[Vec<RefJob>],
+    transpose: bool,
+    phase: &mut crate::slab::PhaseTimer,
+) -> FactoredWordWeights {
     // A shift whose terms touch at least an eighth of the words is held dense, filled across the
     // pool by ranges of words; the others stay sparse, one task each. The words a shift touches
     // are counted exactly on a bitmap of the words before anything is written; a sparse shift's
@@ -2862,7 +2903,7 @@ fn factor_word_step_weights(
         Some(row)
     });
     phase.lap("step weights: words each shift touches, sparse shifts");
-    for ((q, js), sparse) in q_ops.iter_mut().zip(&jobs).zip(sparse_rows) {
+    for ((q, js), sparse) in q_ops.iter_mut().zip(jobs).zip(sparse_rows) {
         if js.is_empty() {
             continue;
         }
@@ -3059,6 +3100,16 @@ fn tern_extend(planes: &[u64; 64], leading: bool, out: &mut [u64; TERN]) {
     }
     *out = cur;
 }
+
+/// A packed zerocheck region's words on the device, from its bit sums to its session.
+#[cfg(feature = "vulkan")]
+type RegionWords = crate::gpu::ServiceZerocheckWords;
+#[cfg(not(feature = "vulkan"))]
+type RegionWords = core::convert::Infallible;
+
+/// Low variables of the row weight's factors in the device's bit sums (`|lo| = 2^12`).
+#[cfg(feature = "vulkan")]
+const BIT_SUM_LO_VARS: usize = 12;
 
 /// The row weight `e(row)` of an outer zerocheck region (`eq(tau_j, j)` aside).
 enum RowWeight {
@@ -3509,7 +3560,9 @@ impl DenseRegion {
         dense
     }
 
-    /// The region after its bit rounds bound `rho`: `e = eq(tau_j, rho) e_row`.
+    /// The region after its bit rounds bound `rho`: `e = eq(tau_j, rho) e_row`. `words` are its
+    /// words on the device, from its bit sums.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         tau_j: &[BinExt],
         rho: &[BinExt],
@@ -3518,6 +3571,7 @@ impl DenseRegion {
         a: Vec<u64>,
         b: Vec<u64>,
         c: Vec<u64>,
+        #[cfg_attr(not(feature = "vulkan"), allow(unused_mut, unused_variables))] mut words: Option<RegionWords>,
     ) -> Self {
         let eq6: [BinExt; 64] = eq_table(rho).try_into().expect("six bound variables");
         let e6 = dot(&eq6, &eq_table(tau_j));
@@ -3527,7 +3581,7 @@ impl DenseRegion {
         // (`DenseTables::Gpu::scale`).
         #[cfg(feature = "vulkan")]
         if let RowWeight::Live { tau_rows, live, period_log } = &weight
-            && let Some(mut session) = crate::gpu::maybe_start_zerocheck_words_live(&a, &b, &c, &eq6, || {
+            && let Some(mut session) = crate::gpu::maybe_start_zerocheck_words_live(words.take(), &a, &b, &c, &eq6, || {
                 let k = tau_rows.len().min(DENSE_EQ_LO);
                 (eq_table(&tau_rows[..k]), eq_table(&tau_rows[k..]))
             }, live, *period_log as u32)
@@ -3553,7 +3607,7 @@ impl DenseRegion {
         };
         #[cfg(feature = "vulkan")]
         if let DenseWeight::Eq { tau_rows, .. } = &weight
-            && let Some(mut session) = crate::gpu::maybe_start_zerocheck_words(&a, &b, &c, &eq6)
+            && let Some(mut session) = crate::gpu::maybe_start_zerocheck_words(words.take(), &a, &b, &c, &eq6)
         {
             let (lo, hi) = Self::eq_factors(tau_rows, 0);
             let pending = Some(GpuSums::Eq(session.sums(lo, hi)));
@@ -3966,6 +4020,204 @@ impl DenseRegion {
     }
 }
 
+/// The step weights `W_step(j, w) = sum_op P_op[j] Q_op[w]` as entries for the device
+/// ([`crate::gpu::BlockPlan`]): every term of `Q_op` a `(word, a, b)` triple of indices into the
+/// returned factor table under its shift's number (a flat row's term `eq_flat[i] scaled[side]`,
+/// a job's instance `s_r c`), the shifts' bit profiles `P_op` beside them. The CPU sums the same
+/// products into `Q_op` ([`factor_word_step_weights`]).
+#[cfg(feature = "vulkan")]
+fn word_step_entries(sys: &WordSystem, eq_r_j: &[BinExt], r_i: &[BinExt], scale_data: BinExt, gamma: BinExt) -> (Vec<[BinExt; 64]>, Vec<(u32, Vec<u32>)>, Vec<BinExt>) {
+    const CHUNK: usize = 1 << 14;
+    let layout = RowLayout::from_system(sys);
+    let g1 = scale_data * gamma;
+    let sides = [scale_data, g1, g1 * gamma];
+    let mut shifts = ShiftIndex::new(eq_r_j);
+    let mut tables: Vec<BinExt> = Vec::new();
+    // Per chunk of the work, per shift, its triples.
+    let mut parts: Vec<Vec<Vec<u32>>> = Vec::new();
+    let f = sys.consts.len();
+    if f > 0 {
+        let fv = layout.flat_vars;
+        let flat_scale = eq_at_index(&r_i[fv..], layout.flat_base >> fv);
+        let eq_flat = eq_table(&r_i[..fv]);
+        let scaled = sides.map(|s| flat_scale * s);
+        let (eq_at, side_at) = (tables.len() as u32, (tables.len() + f) as u32);
+        tables.extend_from_slice(&eq_flat[..f]);
+        tables.extend_from_slice(&scaled);
+        let terms = &sys.terms[..sys.row_offs[3 * f] as usize];
+        let mut flat_ops: Vec<u32> = par::fold_range(
+            terms.len().div_ceil(CHUNK),
+            1,
+            Vec::new,
+            |mut set, c| {
+                for t in &terms[c * CHUNK..((c + 1) * CHUNK).min(terms.len())] {
+                    if let Err(at) = set.binary_search(&t.op) {
+                        set.insert(at, t.op);
+                    }
+                }
+                set
+            },
+            |mut a, b| {
+                for op in b {
+                    if let Err(at) = a.binary_search(&op) {
+                        a.insert(at, op);
+                    }
+                }
+                a
+            },
+        );
+        flat_ops.sort_unstable();
+        let numbers: Vec<usize> = flat_ops.iter().map(|&op| shifts.index(op)).collect();
+        let n_shifts = shifts.len();
+        // Rows in chunks of about `CHUNK` terms.
+        let mut cuts = vec![0usize];
+        for i in 0..f {
+            if sys.row_offs[3 * i + 3] as usize - sys.row_offs[3 * cuts[cuts.len() - 1]] as usize >= CHUNK {
+                cuts.push(i + 1);
+            }
+        }
+        if *cuts.last().expect("a cut") != f {
+            cuts.push(f);
+        }
+        parts.extend(par::map_range(cuts.len() - 1, 1, |c| {
+            let mut out: Vec<Vec<u32>> = vec![Vec::new(); n_shifts];
+            for (i, &e) in eq_flat.iter().enumerate().take(cuts[c + 1]).skip(cuts[c]) {
+                if e == BinExt::ZERO {
+                    continue;
+                }
+                for (side, &s) in scaled.iter().enumerate() {
+                    if s == BinExt::ZERO {
+                        continue;
+                    }
+                    for t in &sys.terms[sys.row_offs[3 * i + side] as usize..sys.row_offs[3 * i + side + 1] as usize] {
+                        let oi = numbers[flat_ops.binary_search(&t.op).expect("a listed shift")];
+                        out[oi].extend([t.word_idx, eq_at + i as u32, side_at + side as u32]);
+                    }
+                }
+            }
+            out
+        }));
+    }
+    let (inst_weights, jobs) = block_ref_jobs(sys, &layout, r_i, sides, &mut shifts);
+    let n_shifts = shifts.len();
+    let inst_at: Vec<u32> = inst_weights
+        .iter()
+        .map(|s| {
+            tables.extend_from_slice(s);
+            (tables.len() - s.len()) as u32
+        })
+        .collect();
+    let c_at: Vec<Vec<u32>> = jobs
+        .iter()
+        .map(|js| {
+            js.iter()
+                .map(|j| {
+                    tables.push(j.c);
+                    (tables.len() - 1) as u32
+                })
+                .collect()
+        })
+        .collect();
+    assert!(tables.len() <= u32::MAX as usize, "factor tables indexed by u32");
+    parts.extend(par::map_range(n_shifts, 1, |oi| {
+        let mut out: Vec<Vec<u32>> = vec![Vec::new(); n_shifts];
+        for (j, &c) in jobs[oi].iter().zip(&c_at[oi]) {
+            let s = &inst_weights[j.block];
+            for (r, &sr) in s.iter().enumerate().take(j.count) {
+                if sr != BinExt::ZERO {
+                    out[oi].extend([(j.off + r * j.stride) as u32, inst_at[j.block] + r as u32, c]);
+                }
+            }
+        }
+        out
+    }));
+    let host: Vec<(u32, Vec<u32>)> = (0..n_shifts)
+        .filter_map(|oi| {
+            // The flat rows' parts know only the shifts numbered before the block references.
+            let len: usize = parts.iter().map(|p| p.get(oi).map_or(0, Vec::len)).sum();
+            let mut t = Vec::with_capacity(len);
+            parts.iter().filter_map(|p| p.get(oi)).for_each(|x| t.extend_from_slice(x));
+            (!t.is_empty()).then_some((oi as u32, t))
+        })
+        .collect();
+    (shifts.p_ops, host, tables)
+}
+
+/// [`prove_word_inner_factored`] without lanes on the device of a scope: the step weights go
+/// there as entries by shift ([`word_step_entries`]), each shift's bit profile is its 64 cross
+/// sums against the segment's words, and after the six bit rounds the device builds `w_word` at
+/// the shifts' bit-round values and runs the word rounds; the words cross the bus once. `None`
+/// (nothing sent) outside a scope.
+#[cfg(feature = "vulkan")]
+#[allow(clippy::too_many_arguments)]
+fn prove_word_inner_on_device(
+    sys: &WordSystem,
+    eq_r_j: &[BinExt],
+    r_i: &[BinExt],
+    scale_data: BinExt,
+    gamma: BinExt,
+    seg_words: &[u64],
+    label: &[u8],
+    tx: &mut Tx<'_>,
+) -> Option<(Vec<[BinExt; 2]>, Vec<BinExt>, BinExt)> {
+    let mut phase = crate::slab::PhaseTimer::start();
+    let mut p_ops = Vec::new();
+    let (gpu, placed) = crate::gpu::maybe_word_inner_block(seg_words, || {
+        let (p, host, tables) = word_step_entries(sys, eq_r_j, r_i, scale_data, gamma);
+        if crate::slab::trace_enabled() {
+            let entries: usize = host.iter().map(|(_, t)| t.len() / 3).sum();
+            eprintln!("word inner on the device: {} shifts, {entries} entries, {} factors, {} words", p.len(), tables.len(), seg_words.len());
+        }
+        p_ops = p;
+        (host, tables)
+    })?;
+    phase.lap("word inner: step weight entries and bit profiles on the device");
+    // A shift's group is its number; a shift with no entry has no group and a zero profile.
+    let mut s_ops: Vec<Vec<BinExt>> = (0..p_ops.len())
+        .map(|oi| match placed.raw.binary_search(&(oi as u32)) {
+            Ok(g) => placed.sums[64 * g..64 * g + 64].to_vec(),
+            Err(_) => vec![BinExt::ZERO; 64],
+        })
+        .collect();
+    let mut p_vecs: Vec<Vec<BinExt>> = p_ops.iter().map(|p| p.to_vec()).collect();
+    let mut rounds = Vec::with_capacity(BIT_VARS + seg_words.len().trailing_zeros() as usize);
+    let mut point = Vec::with_capacity(rounds.capacity());
+    for _ in 0..BIT_VARS {
+        let mut msg = [BinExt::ZERO; 2];
+        for (p, s) in p_vecs.iter().zip(&s_ops) {
+            let [c0, c2] = pair_products_c02(p, s);
+            msg[0] ^= c0;
+            msg[1] ^= c2;
+        }
+        rounds.push(tx.send_pair(label, msg));
+        let r = tx.draw_challenge();
+        point.push(r);
+        for p in &mut p_vecs {
+            *p = fold(p, r);
+        }
+        for s in &mut s_ops {
+            *s = fold(s, r);
+        }
+    }
+    let eq_j: [BinExt; 64] = eq_table(&point[..BIT_VARS]).try_into().expect("64 bit weights");
+    let scales: Vec<BinExt> = placed.raw.iter().map(|&g| p_vecs.get(g as usize).map_or(BinExt::ZERO, |p| p[0])).collect();
+    let seg_val = crate::quad::prove_c02_rounds_on_wiring_block(
+        &gpu,
+        0,
+        &scales,
+        seg_words,
+        &eq_j,
+        || unreachable!("an explicit scope's word rounds finish on the device"),
+        label,
+        tx,
+        &mut rounds,
+        &mut point,
+    )
+    .expect("the device holds the segment's block");
+    phase.lap("word inner: word rounds on the device");
+    Some((rounds, point, seg_val))
+}
+
 /// Word-granular shift-profiled inner sumcheck (`64×` inner RAM & `clmul` cut, 0 wire change):
 ///
 /// 1. Factors `W_step(j, w) = sum_{op} P_op[j] * Q_op[w]` over distinct [`ShiftOp`]s.
@@ -3987,6 +4239,12 @@ fn prove_word_inner_factored(
     label: &[u8],
     tx: &mut Tx<'_>,
 ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+    #[cfg(feature = "vulkan")]
+    if eq_rho_lane.is_none()
+        && let Some(out) = prove_word_inner_on_device(sys, eq_r_j, r_i, scale_data, gamma, seg_words, label, tx)
+    {
+        return out;
+    }
     let wv = sys.transparent_word_vars();
     let num_words = 1usize << wv;
     let transpose = eq_rho_lane.is_some_and(|lanes| lanes.len() >= num_words);
@@ -4428,9 +4686,28 @@ fn prove_joint_outer(
             }
         }
         let scale = reg.weight * suf[reg.w_m];
-        let reg_acc = bit_round_sums(&reg.rows, &reg.a_words, &reg.b_words, &reg.c_words);
+        // A region the device takes uploads its words once: its bit sums run there and its
+        // session starts there from the same words after the six bit rounds.
+        #[cfg(feature = "vulkan")]
+        let words = crate::gpu::maybe_upload_zerocheck_words(&reg.a_words, &reg.b_words, &reg.c_words);
+        #[cfg(not(feature = "vulkan"))]
+        let words: Option<RegionWords> = None;
+        let reg_acc = match &words {
+            #[cfg(feature = "vulkan")]
+            Some(words) => {
+                let (tau_rows, live) = match &reg.rows {
+                    RowWeight::Eq(tau_rows) => (tau_rows, None),
+                    RowWeight::Live { tau_rows, live, period_log } => (tau_rows, Some((&live[..], *period_log as u32))),
+                };
+                let k = tau_rows.len().min(BIT_SUM_LO_VARS);
+                crate::gpu::zerocheck_bit_sums(words, &eq_table(&tau_rows[..k]), &eq_table(&tau_rows[k..]), live)
+            }
+            #[cfg(not(feature = "vulkan"))]
+            Some(never) => match *never {},
+            None => bit_round_sums(&reg.rows, &reg.a_words, &reg.b_words, &reg.c_words),
+        };
         mul_add_slice(scale, &reg_acc, &mut acc);
-        packed.push((reg, reg_acc));
+        packed.push((reg, reg_acc, words));
     }
     phase.lap("zerocheck: bit sums of the packed regions");
     let mut rounds = Vec::with_capacity(w_max);
@@ -4473,24 +4750,24 @@ fn prove_joint_outer(
             let mut becoming: Vec<(usize, BinExt, usize, Becoming)> = packed
                 .drain(..)
                 .enumerate()
-                .map(|(m, (reg, reg_acc))| (m, reg.weight, reg.w_m, Becoming::Words(reg, reg_acc)))
+                .map(|(m, (reg, reg_acc, words))| (m, reg.weight, reg.w_m, Becoming::Words(reg, reg_acc, words)))
                 .collect();
             on_regions(
                 &mut becoming,
                 |(_, _, _, b)| match b {
-                    Becoming::Words(reg, _) => reg.a_words.len(),
+                    Becoming::Words(reg, _, _) => reg.a_words.len(),
                     Becoming::Dense(dense) => dense.len(),
                     Becoming::Taken => 0,
                 },
                 |(_, _, _, b)| {
-                    let Becoming::Words(reg, reg_acc) = core::mem::replace(b, Becoming::Taken) else { unreachable!("each region once") };
+                    let Becoming::Words(reg, reg_acc, words) = core::mem::replace(b, Becoming::Taken) else { unreachable!("each region once") };
                     let start = crate::slab::Span::now();
                     let (rows, eq_weight) = (reg.a_words.len(), matches!(reg.rows, RowWeight::Eq(_)));
                     let claim = match &reg.rows {
                         RowWeight::Eq(_) => eval_bit_claim(&reg_acc, &challenges),
                         RowWeight::Live { .. } => BinExt::ZERO,
                     };
-                    let dense = DenseRegion::new(&tau[..BIT_VARS], &challenges, claim, reg.rows, reg.a_words, reg.b_words, reg.c_words);
+                    let dense = DenseRegion::new(&tau[..BIT_VARS], &challenges, claim, reg.rows, reg.a_words, reg.b_words, reg.c_words, words);
                     if crate::slab::trace_enabled() {
                         let on = if dense.on_gpu() { "GPU start" } else { "CPU message" };
                         let weight = if eq_weight { "eq" } else { "table" };
@@ -4516,7 +4793,7 @@ fn prove_joint_outer(
 
 /// A packed region on its way to [`DenseRegion`] after the six bit rounds.
 enum Becoming {
-    Words(OuterRegion, Vec<BinExt>),
+    Words(OuterRegion, Vec<BinExt>, Option<RegionWords>),
     Taken,
     Dense(DenseRegion),
 }

@@ -757,6 +757,77 @@ fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
     }
 }
 
+/// A packed zerocheck region's 729 bit sums on the device equal their definition on the host:
+/// `sum_row e(row) (A_v B_v + C_v)` at every point of `{0, 1, inf}^6`, with the row weight from
+/// its two factors, with and without a live mask and a `C` side.
+#[test]
+fn zerocheck_bit_sums_have_the_cpu_sums() {
+    use dsig_binfield::{BinExt, GF2_64};
+    use dsig_vulkan::zerocheck::{BIT_SUM_POINTS, ZerocheckWords};
+
+    let Some(dev) = gpu("zerocheck_bit_sums") else { return };
+    if !dev.info().has_subgroup_size_control_32 {
+        eprintln!("zerocheck_bit_sums: skipped (no subgroup size 32 control)");
+        return;
+    }
+    let mut rng = SplitMix64::new(0xB175_2026_u64);
+    let ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    // The bit polynomial of `word` at the point `v` (digit 2: the sum of both halves, or zero).
+    let at = |word: u64, v: usize, leading: bool| -> bool {
+        let (mut base, mut free, mut v) = (0usize, 0usize, v);
+        for k in 0..6 {
+            match v % 3 {
+                1 => base |= 1 << k,
+                2 => free |= 1 << k,
+                _ => {}
+            }
+            v /= 3;
+        }
+        if free != 0 && !leading {
+            return false;
+        }
+        let mut bit = false;
+        let mut s = 0usize;
+        loop {
+            bit ^= (word >> (base | s)) & 1 == 1;
+            s = s.wrapping_sub(free) & free;
+            if s == 0 {
+                break;
+            }
+        }
+        bit
+    };
+    for (lo_log, hi_len, has_c, live) in [(7u32, 64usize, true, Some(5u32)), (6, 32, false, None), (12, 4, true, Some(12))] {
+        let rows = (1usize << lo_log) * hi_len;
+        let word = |rng: &mut SplitMix64, i: usize| if i % 9 == 0 { 0 } else { rng.next_u64() };
+        let a: Vec<u64> = (0..rows).map(|i| word(&mut rng, i)).collect();
+        let b: Vec<u64> = (0..rows).map(|i| word(&mut rng, i + 1)).collect();
+        let c: Vec<u64> = if has_c { (0..rows).map(|i| word(&mut rng, i + 2)).collect() } else { Vec::new() };
+        let lo: Vec<BinExt> = (0..1usize << lo_log).map(|_| ext(&mut rng)).collect();
+        let hi: Vec<BinExt> = (0..hi_len).map(|_| ext(&mut rng)).collect();
+        let mask: Vec<u64> = live.map_or(Vec::new(), |p| (0..(1usize << p).div_ceil(64)).map(|_| rng.next_u64()).collect());
+        let mut want = vec![BinExt::ZERO; BIT_SUM_POINTS];
+        for row in 0..rows {
+            if let Some(p) = live {
+                let i = row & ((1 << p) - 1);
+                if mask[i / 64] >> (i % 64) & 1 == 0 {
+                    continue;
+                }
+            }
+            let e = lo[row & ((1 << lo_log) - 1)] * hi[row >> lo_log];
+            for (v, w) in want.iter_mut().enumerate() {
+                let cv = has_c && at(c[row], v, false);
+                if (at(a[row], v, true) && at(b[row], v, true)) ^ cv {
+                    *w += e;
+                }
+            }
+        }
+        let words = ZerocheckWords::upload(&dev, &a, &b, &c).unwrap();
+        let got = words.bit_sums(&lo, &hi, live.map(|p| (&mask[..], p))).unwrap();
+        assert_eq!(got, want, "lo 2^{lo_log}, {hi_len} high, C {has_c}, live {live:?}");
+    }
+}
+
 #[test]
 fn zerocheck_rounds_on_the_gpu_have_the_cpu_sums() {
     use dsig_binfield::poly::{WordBitMap, eq_table, fold};

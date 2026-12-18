@@ -31,6 +31,138 @@ const MAX_GROUPS: usize = 1024;
 /// Fewest chunks of pairs (subgroup work items) the chunked eq-weight sums keep the device busy with.
 const MIN_CHUNKS: usize = 512;
 
+/// A packed region's words on the device (one word a row a side), before its six bit rounds:
+/// [`Self::bit_sums`] gives the 729 sums those rounds read (`word_bit_sums.comp`), and the region's
+/// session then starts from the same words at the rounds' point ([`Self::start`],
+/// [`Self::start_live`]), so they cross the bus once.
+pub struct ZerocheckWords<D: Deref<Target = Device>> {
+    dev: D,
+    words: Buffer,
+    rows: usize,
+    has_c: bool,
+}
+
+/// Points of `{0, 1, inf}^6` the bit sums are taken at.
+pub const BIT_SUM_POINTS: usize = 729;
+
+impl<D: Deref<Target = Device>> ZerocheckWords<D> {
+    /// Upload the sides' words (`c` empty for a region without a `C` side).
+    pub fn upload(dev: D, a: &[u64], b: &[u64], c: &[u64]) -> Result<Self, Error> {
+        crate::sumcheck::check_sg32(&dev)?;
+        let rows = a.len();
+        let has_c = !c.is_empty();
+        if b.len() != rows || (has_c && c.len() != rows) || rows < 2 || !rows.is_power_of_two() {
+            return Err(Error::Shape(format!("GpuZerocheck sides of {rows}, {} and {} words", b.len(), c.len())));
+        }
+        let sides = if has_c { 3 } else { 2 };
+        let words = dev.buffer((sides * rows) as u64 * 8)?;
+        let mut steps = vec![Step::UploadAt(&words, 0, words_as_bytes(a)), Step::UploadAt(&words, (rows * 8) as u64, words_as_bytes(b))];
+        if has_c {
+            steps.push(Step::UploadAt(&words, (2 * rows * 8) as u64, words_as_bytes(c)));
+        }
+        dev.run_with(&steps, |_| ())?;
+        drop(steps);
+        Ok(Self { dev, words, rows, has_c })
+    }
+
+    /// The region's sums `acc[v] = sum_row e(row) (A_v(row) B_v(row) + C_v(row))` at every point
+    /// `v = sum_k d_k 3^k` of `{0, 1, inf}^6` (digit `2` the point at infinity: the sum of the two
+    /// halves for `A` and `B`, zero for `C`), with `e(row) = lo[row mod |lo|] hi[row / |lo|]` and,
+    /// given `live = (mask, period_log)`, zero on the rows whose bit `row mod 2^period_log` of the
+    /// mask is clear. `|lo|` is a power of two of at least 64 entries.
+    pub fn bit_sums(&self, lo: &[BinExt], hi: &[BinExt], live: Option<(&[u64], u32)>) -> Result<Vec<BinExt>, Error> {
+        if lo.len() < 64 || !lo.len().is_power_of_two() || lo.len() * hi.len() != self.rows {
+            return Err(Error::Shape(format!("bit sums: factors of {} and {} entries for {} rows", lo.len(), hi.len(), self.rows)));
+        }
+        let mut flags = u32::from(self.has_c);
+        let mask: &[u64] = match live {
+            Some((mask, period_log)) => {
+                if (1usize << period_log) > self.rows || mask.len() != (1usize << period_log).div_ceil(64) {
+                    return Err(Error::Shape(format!("bit sums: a live mask of {} words for period 2^{period_log}", mask.len())));
+                }
+                flags |= 2 | (period_log << 8);
+                mask
+            }
+            None => &[],
+        };
+        let fac = self.dev.buffer(((lo.len() + hi.len()) * BIN_EXT_BYTES + mask.len().max(1) * 8) as u64)?;
+        let out_bytes = (BIT_SUM_POINTS * BIN_EXT_BYTES) as u64;
+        let out = self.dev.buffer(out_bytes)?;
+        let steps = [
+            Step::UploadAt(&fac, 0, binexts_as_bytes(lo)),
+            Step::UploadAt(&fac, (lo.len() * BIN_EXT_BYTES) as u64, binexts_as_bytes(hi)),
+            Step::UploadAt(&fac, ((lo.len() + hi.len()) * BIN_EXT_BYTES) as u64, words_as_bytes(mask)),
+            Step::Zero(&out, out_bytes),
+            Step::TimerStart,
+            Step::Dispatch(
+                Kernel::WordBitSums,
+                vec![&self.words, &fac, &out],
+                [to_u32(self.rows, "rows")?, lo.len().trailing_zeros(), flags, 0],
+                hi.len().clamp(1, 1024) as u32,
+            ),
+            Step::TimerStop,
+            Step::Download(&out, 0, out_bytes),
+        ];
+        self.dev.run_with(&steps, |slices| copy_bytes_to_binexts(slices[0]))
+    }
+
+    /// [`GpuZerocheck::start_words`] from these words.
+    pub fn start(self, eq6: &[BinExt; 64]) -> Result<GpuZerocheck<D>, Error> {
+        self.expand(eq6, None, false)
+    }
+
+    /// [`GpuZerocheck::start_words_live`] from these words.
+    pub fn start_live(self, eq6: &[BinExt; 64], (lo, hi): (&[BinExt], &[BinExt]), live: &[u64], period_log: u32) -> Result<GpuZerocheck<D>, Error> {
+        let rows = self.rows;
+        if !lo.len().is_power_of_two() || lo.len() * hi.len() != rows || (1usize << period_log) > rows || live.len() != (1usize << period_log).div_ceil(64) {
+            return Err(Error::Shape(format!(
+                "GpuZerocheck live weight: factors of {} and {} entries, mask of {} words, period 2^{period_log}, {rows} rows",
+                lo.len(),
+                hi.len(),
+                live.len()
+            )));
+        }
+        let mut s = self.expand(eq6, None, true)?;
+        let fac = s.dev.buffer(((lo.len() + hi.len()) * BIN_EXT_BYTES + live.len() * 8) as u64)?;
+        let flags = period_log << 8;
+        let groups = rows.div_ceil(128).min(4096) as u32;
+        let steps = [
+            Step::UploadAt(&fac, 0, binexts_as_bytes(lo)),
+            Step::UploadAt(&fac, (lo.len() * BIN_EXT_BYTES) as u64, binexts_as_bytes(hi)),
+            Step::UploadAt(&fac, ((lo.len() + hi.len()) * BIN_EXT_BYTES) as u64, words_as_bytes(live)),
+            Step::TimerStart,
+            Step::Dispatch(Kernel::SlabZerocheck, vec![&s.cur, &s.cur, &fac, &s.aux], [to_u32(rows, "rows")?, MODE_WEIGHT, lo.len().trailing_zeros(), flags], groups),
+            Step::TimerStop,
+        ];
+        s.dev.run_with(&steps, |_| ())?;
+        s.kernel_ms += s.dev.last_kernel_ms().unwrap_or(0.0);
+        Ok(s)
+    }
+
+    /// The tables at `eq6` from the words (and a weight table `e` as the fourth side).
+    fn expand(self, eq6: &[BinExt; 64], e: Option<&[BinExt]>, weighted: bool) -> Result<GpuZerocheck<D>, Error> {
+        let Self { dev, words, rows: len, has_c } = self;
+        let mut s = GpuZerocheck::alloc(dev, len, has_c, weighted)?;
+        let sides = if has_c { 3 } else { 2 };
+        let eq = s.dev.buffer(64 * BIN_EXT_BYTES as u64)?;
+        let groups = len.div_ceil(256).min(4096) as u32;
+        let n = to_u32(len, "rows")?;
+        let mut steps = vec![Step::Upload(&eq, binexts_as_bytes(eq6))];
+        if let Some(e) = e {
+            steps.push(Step::UploadAt(&s.cur, (3 * len * BIN_EXT_BYTES) as u64, binexts_as_bytes(e)));
+        }
+        steps.push(Step::TimerStart);
+        for side in 0..sides as u32 {
+            steps.push(Step::Dispatch(Kernel::SlabWordValues, vec![&words, &eq, &s.cur], [n, side * n, side * n, 0], groups));
+        }
+        steps.push(Step::TimerStop);
+        s.dev.run_with(&steps, |_| ())?;
+        drop(steps);
+        s.kernel_ms += s.dev.last_kernel_ms().unwrap_or(0.0);
+        Ok(s)
+    }
+}
+
 /// One region's tables on the device.
 pub struct GpuZerocheck<D: Deref<Target = Device>> {
     dev: D,
@@ -90,67 +222,15 @@ impl<D: Deref<Target = Device>> GpuZerocheck<D> {
         b: &[u64],
         c: &[u64],
         eq6: &[BinExt; 64],
-        (lo, hi): (&[BinExt], &[BinExt]),
+        factors: (&[BinExt], &[BinExt]),
         live: &[u64],
         period_log: u32,
     ) -> Result<Self, Error> {
-        let rows = a.len();
-        if !lo.len().is_power_of_two() || lo.len() * hi.len() != rows || (1usize << period_log) > rows || live.len() != (1usize << period_log).div_ceil(64) {
-            return Err(Error::Shape(format!(
-                "GpuZerocheck live weight: factors of {} and {} entries, mask of {} words, period 2^{period_log}, {rows} rows",
-                lo.len(),
-                hi.len(),
-                live.len()
-            )));
-        }
-        let mut s = Self::start_words_in(dev, a, b, c, eq6, None, true)?;
-        let fac = s.dev.buffer(((lo.len() + hi.len()) * BIN_EXT_BYTES + live.len() * 8) as u64)?;
-        let flags = period_log << 8;
-        let groups = rows.div_ceil(128).min(4096) as u32;
-        let steps = [
-            Step::UploadAt(&fac, 0, binexts_as_bytes(lo)),
-            Step::UploadAt(&fac, (lo.len() * BIN_EXT_BYTES) as u64, binexts_as_bytes(hi)),
-            Step::UploadAt(&fac, ((lo.len() + hi.len()) * BIN_EXT_BYTES) as u64, words_as_bytes(live)),
-            Step::TimerStart,
-            Step::Dispatch(Kernel::SlabZerocheck, vec![&s.cur, &s.cur, &fac, &s.aux], [to_u32(rows, "rows")?, MODE_WEIGHT, lo.len().trailing_zeros(), flags], groups),
-            Step::TimerStop,
-        ];
-        s.dev.run_with(&steps, |_| ())?;
-        s.kernel_ms += s.dev.last_kernel_ms().unwrap_or(0.0);
-        Ok(s)
+        ZerocheckWords::upload(dev, a, b, c)?.start_live(eq6, factors, live, period_log)
     }
 
     fn start_words_in(dev: D, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64], e: Option<&[BinExt]>, weighted: bool) -> Result<Self, Error> {
-        let len = a.len();
-        let has_c = !c.is_empty();
-        if b.len() != len || (has_c && c.len() != len) {
-            return Err(Error::Shape(format!("GpuZerocheck sides of {len}, {} and {} words", b.len(), c.len())));
-        }
-        let mut s = Self::alloc(dev, len, has_c, weighted)?;
-        let sides = if has_c { 3 } else { 2 };
-        let words = s.dev.buffer((sides * len) as u64 * 8)?;
-        let eq = s.dev.buffer(64 * BIN_EXT_BYTES as u64)?;
-        let groups = len.div_ceil(256).min(4096) as u32;
-        let n = to_u32(len, "rows")?;
-        let mut steps = vec![
-            Step::UploadAt(&words, 0, words_as_bytes(a)),
-            Step::UploadAt(&words, (len * 8) as u64, words_as_bytes(b)),
-            Step::Upload(&eq, binexts_as_bytes(eq6)),
-        ];
-        if has_c {
-            steps.push(Step::UploadAt(&words, (2 * len * 8) as u64, words_as_bytes(c)));
-        }
-        if let Some(e) = e {
-            steps.push(Step::UploadAt(&s.cur, (3 * len * BIN_EXT_BYTES) as u64, binexts_as_bytes(e)));
-        }
-        steps.push(Step::TimerStart);
-        for side in 0..sides as u32 {
-            steps.push(Step::Dispatch(Kernel::SlabWordValues, vec![&words, &eq, &s.cur], [n, side * n, side * n, 0], groups));
-        }
-        steps.push(Step::TimerStop);
-        s.dev.run_with(&steps, |_| ())?;
-        s.kernel_ms += s.dev.last_kernel_ms().unwrap_or(0.0);
-        Ok(s)
+        ZerocheckWords::upload(dev, a, b, c)?.expand(eq6, e, weighted)
     }
 
     /// Tables of `rows` rows of 128 bits (two words a row) at their bit weights `bitw`, from the
