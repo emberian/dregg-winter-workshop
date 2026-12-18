@@ -21,6 +21,15 @@
 //! * a call with `expect` has its truncated digest (output bytes `0..expect.len()`) equal to
 //!   `expect`.
 //!
+//! [`prove_calls`] and [`verify_calls`] prove the same equations read off the calls' segments
+//! directly ([`analyze_calls`], Lean `Solana.QAxWiring.blockInfo`), with no public columns and no
+//! descriptor derivation, and bind a digest of the data the calls are laid out from (a qAx
+//! certificate's statement, which its transcript has already absorbed) instead of hashing the
+//! encoded calls. `Solana.QAxWiring.callsHold_of_table` proves that a table satisfying those
+//! equations whose rows are permutation pairs makes every call hold under the sponge. The qAx
+//! certificate uses them; `calls_analysis_is_the_descriptor_derivation` checks that they are the
+//! descriptor's equations.
+//!
 //! Free bytes are left unconstrained. Every constrained table bit `x` (an "anchor") has exactly
 //! one equation `e_x = T[x] + c_x + sum_{y in S_x} T[y] = 0`, and the verifier checks
 //! `sum_x eq(s, x) e_x = 0` at a random `s in GF(2^320)^n`: a violated equation leaves a nonzero
@@ -54,7 +63,7 @@ use std::sync::OnceLock;
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::ext::dot;
 use dsig_binfield::{BinExt, BinTranscript};
-use dsig_field::keccak::{RATE, State, keccak_f, permutations};
+use dsig_field::keccak::{Digest, RATE, State, keccak_f, permutations};
 use dsig_field::{Fp, par};
 use dsig_piop::ir::ColumnKind;
 use dsig_piop::{PiopDescriptor, Witness};
@@ -75,6 +84,8 @@ const STATE_BYTES: usize = 200;
 const LANES: usize = 25;
 const WORDS_PER_STATE: usize = 32;
 const PROTOCOL: &[u8] = b"dsig-agg/wiring/v2";
+/// The label of a statement whose calls are read off their segments ([`prove_calls`]).
+const CALLS_PROTOCOL: &[u8] = b"dsig-agg/wiring/calls/v1";
 /// The pinned descriptor bytes.
 pub const WOTS_MERKLE_CBOR: &[u8] = include_bytes!("../../dsig-piop/descriptors/wots_merkle_wiring.dsig.cbor");
 const WOTS_MERKLE_PIN: &str = "ca5a5e1ab4c7806fcba466fc33d40e7da8c22b24d9c44f437bcb06afd5803008";
@@ -537,13 +548,14 @@ fn wots_merkle_relation() -> &'static Relation {
 /// A lane family: the `(lane, byte mask)` keys anchored by exactly the same permutations, which
 /// share one `X` (weight `eq(s_hi, (in, p))` on `(in, p)` for every member `p`, and on
 /// `(out, p - 1)` too when `p` continues a sponge).
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct LaneFamily {
     lanes: Vec<(u8, u8)>,
 }
 
 /// The `X` terms of digest lane `l`: copies `(dest perm, dest lane, src perm)` and expected
 /// digests `perm`.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct DigestFamily {
     copies: Vec<(u32, u8, u32)>,
     expects: Vec<u32>,
@@ -603,8 +615,61 @@ fn nibble_at(nib: &[[BinExt; 16]], c: usize, v: u8) -> BinExt {
     nib[2 * c][(v & 15) as usize] ^ nib[2 * c + 1][(v >> 4) as usize]
 }
 
-fn analyze(rel: &Relation, calls: &[Call], instances: usize, consts: Option<(&[[BinExt; 16]], &[BinExt])>) -> Result<(Layout, BinExt), WiringError> {
+fn analyze(rel: &Relation, calls: &[Call], instances: usize, consts: Option<ConstWeights>) -> Result<(Layout, BinExt), WiringError> {
     analyze_with_pad(rel, calls, instances, 0x01, consts)
+}
+
+/// `eq(point, (side, p)) = f[side] e[side][p]` on the input (`side = 0`) and output rows of
+/// the statement's permutations `p`: the two halves of a full table with `f = 1`, or one table
+/// `e` of `eq(point[..n], p)` on both sides with the side variable's factors ([`eq_sides`]).
+#[derive(Clone, Copy)]
+struct SideEq<'a> {
+    e: [&'a [BinExt]; 2],
+    f: [BinExt; 2],
+}
+
+impl<'a> SideEq<'a> {
+    fn full(eq: &'a [BinExt], instances: usize) -> Self {
+        let (inp, out) = eq.split_at(instances);
+        Self { e: [inp, out], f: [BinExt::ONE; 2] }
+    }
+
+    fn factored((e, f): &'a (Vec<BinExt>, [BinExt; 2])) -> Self {
+        Self { e: [e, e], f: *f }
+    }
+}
+
+/// What the constant term `sum_x eq(s, x) c_x` reads: the nibble tables of `eq(s_lo, .)` and
+/// `eq(s_hi, .)` on the rows of each permutation.
+#[derive(Clone, Copy)]
+struct ConstWeights<'a> {
+    nib: &'a [[BinExt; 16]],
+    eq: SideEq<'a>,
+}
+
+impl<'a> ConstWeights<'a> {
+    /// The weights of the full tables of `tab` over `instances` states.
+    fn of(tab: &'a Tables, instances: usize) -> Self {
+        Self { nib: &tab.nibble_lut, eq: SideEq::full(&tab.eq_hi, instances) }
+    }
+
+    /// The constant term from its sums over the input and output rows (without the side
+    /// factors).
+    fn total(&self, [a_in, a_out]: [BinExt; 2]) -> BinExt {
+        (self.eq.f[0] * a_in) ^ (self.eq.f[1] * a_out)
+    }
+
+    /// `sum_i nib(at + i, bytes[i])`: the weight of state bytes `at ..` holding `bytes`.
+    #[inline]
+    fn bytes_weight(&self, at: usize, bytes: &[u8]) -> BinExt {
+        bytes.iter().enumerate().filter(|&(_, &v)| v != 0).fold(BinExt::ZERO, |a, (i, &v)| a ^ nibble_at(self.nib, at + i, v))
+    }
+
+    /// `e_in(p) sum_c nib(c, consts[c])` and `e_out(p) sum_c nib(c, expect[c])`.
+    #[inline]
+    fn of_perm(&self, p: usize, consts: &[u8], expect: &[u8]) -> [BinExt; 2] {
+        [self.eq.e[0][p] * self.bytes_weight(0, consts), self.eq.e[1][p] * self.bytes_weight(0, expect)]
+    }
 }
 
 /// Families of `calls` (and, with the nibble tables and `eq(s_hi, .)`, the constant term
@@ -614,7 +679,7 @@ fn analyze_with_pad(
     calls: &[Call],
     instances: usize,
     pad_byte: u8,
-    consts: Option<(&[[BinExt; 16]], &[BinExt])>,
+    consts: Option<ConstWeights>,
 ) -> Result<(Layout, BinExt), WiringError> {
     let st = crate::stages::Stages::start();
     let columns = public_columns_with_pad(calls, instances, pad_byte)?;
@@ -624,27 +689,16 @@ fn analyze_with_pad(
     let mut chain: Vec<bool> = Vec::new();
     let mut of: Vec<u32> = Vec::with_capacity(columns.perms);
     let mut digest: Vec<DigestFamily> = Vec::new();
-    let mut constant = BinExt::ZERO;
+    let mut sums = [BinExt::ZERO; 2];
     let mut overflow = false;
     // The constant term of a permutation, on the worker that derived its equations.
-    let constant_of = |info: &PermInfo| -> BinExt {
-        let Some((nib, eq_hi)) = consts else { return BinExt::ZERO };
-        if info.perm as usize >= instances {
-            return BinExt::ZERO;
+    let constant_of = |info: &PermInfo| -> [BinExt; 2] {
+        let Some(w) = consts else { return [BinExt::ZERO; 2] };
+        if info.perm as usize >= w.eq.e[0].len().min(instances) {
+            return [BinExt::ZERO; 2];
         }
-        let mut acc = BinExt::ZERO;
-        for (c, &v) in info.consts.iter().enumerate() {
-            if v != 0 {
-                acc ^= nibble_at(nib, c, v);
-            }
-        }
-        let mut out_acc = BinExt::ZERO;
-        if let Some(e) = &info.expect {
-            for (c, &v) in e[..8 * info.expect_lanes as usize].iter().enumerate() {
-                out_acc ^= nibble_at(nib, c, v);
-            }
-        }
-        (eq_hi[info.perm as usize] * acc) ^ (eq_hi[instances + info.perm as usize] * out_acc)
+        let expect = info.expect.as_ref().map_or(&[][..], |e| &e[..8 * info.expect_lanes as usize]);
+        w.of_perm(info.perm as usize, &info.consts, expect)
     };
     let total = rel.for_each_perm_mapped(&columns, constant_of, |info, c| {
         if info.perm as usize >= instances {
@@ -669,12 +723,22 @@ fn analyze_with_pad(
                 d.expects.push(info.perm);
             }
         }
-        constant ^= c;
+        sums[0] ^= c[0];
+        sums[1] ^= c[1];
     })?;
+    let constant = consts.map_or(BinExt::ZERO, |w| w.total(sums));
     st.mark("a.derive");
     if overflow || total > instances {
         return Err(WiringError::TooManyPermutations { needed: total, instances });
     }
+    let layout = layout_of(&masks, chain, of, digest);
+    st.mark("a.families");
+    Ok((layout, constant))
+}
+
+/// The layout of permutations whose templates are `(masks[t], chain[t])` (`of[p]`: the template
+/// of permutation `p`) and whose digest copies and expected digests are `digest`.
+fn layout_of(masks: &[[u8; LANES]], chain: Vec<bool>, of: Vec<u32>, digest: Vec<DigestFamily>) -> Layout {
     // Two keys anchored by the same permutations are anchored by the same templates (each
     // permutation has one template, each template a permutation): one family per distinct set of
     // templates, in the order of its smallest key, its keys ascending.
@@ -715,8 +779,251 @@ fn analyze_with_pad(
         fams.extend(f);
         first.push(fams.len() as u32);
     }
-    st.mark("a.families");
-    Ok((Layout { lane_families, templates: Templates { of, chain, first, fams }, digest }, constant))
+    Layout { lane_families, templates: Templates { of, chain, first, fams }, digest }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Statement: calls -> equations, read off the segments
+// ------------------------------------------------------------------------------------------------
+
+/// The templates, digest copies and constant term of one range of calls ([`analyze_calls`]),
+/// templates numbered in order of first appearance within the range.
+#[derive(Default)]
+struct CallsPart {
+    masks: Vec<[u8; LANES]>,
+    chain: Vec<bool>,
+    of: Vec<u32>,
+    digest: Vec<DigestFamily>,
+    /// The constant term's sums over the input and output rows ([`ConstWeights::total`]).
+    sums: [BinExt; 2],
+}
+
+/// Set the mask bits of state bytes `x .. x + len`.
+#[inline]
+fn anchor_bytes(masks: &mut [u8; LANES], x: usize, len: usize) {
+    let end = x + len;
+    let mut c = x;
+    while c < end {
+        let (lane, lo) = (c / 8, c % 8);
+        let hi = (end - 8 * lane).min(8);
+        masks[lane] |= ((0xFFu16 << lo) & (0xFFu16 >> (8 - hi))) as u8;
+        c = 8 * lane + hi;
+    }
+}
+
+/// The concatenation of `parts`, each value mapped by `f(part, value)`, copied in parallel.
+fn concat_par<T: Copy + Send + Sync>(parts: &[&[T]], zero: T, f: impl Fn(usize, T) -> T + Sync) -> Vec<T> {
+    let mut starts = Vec::with_capacity(parts.len() + 1);
+    starts.push(0usize);
+    for p in parts {
+        starts.push(starts[starts.len() - 1] + p.len());
+    }
+    par::fill_vec(starts[parts.len()], zero, 1 << 14, |off, out| {
+        let mut k = starts.partition_point(|&s| s <= off) - 1;
+        let mut i = 0;
+        while i < out.len() {
+            while starts[k + 1] <= off + i {
+                k += 1;
+            }
+            let src = &parts[k][off + i - starts[k]..];
+            let n = src.len().min(out.len() - i);
+            for (o, &v) in out[i..i + n].iter_mut().zip(&src[..n]) {
+                *o = f(k, v);
+            }
+            i += n;
+        }
+    })
+}
+
+/// The equations of every block of every call read off the calls' segments (Lean
+/// `Solana.QAxWiring.blockInfo`), without public columns or a descriptor derivation: block `b`
+/// of a call anchors every input byte that is not free (the message's public bytes, its padding
+/// `pad_byte .. 0x80`, the zero capacity, and the digest lanes it copies), xors in the previous
+/// permutation's output when `b > 0`, copies lane `k` of call `j`'s digest (the last permutation
+/// of `j`) into each lane a [`Seg::Digest`] covers, and the last block of a call with `expect`
+/// fixes the first `expect.len()` output bytes. Digest copies must start at a lane boundary of
+/// the message and be whole lanes, and name an earlier call (the Lean statement's `CallWired`).
+/// With `consts`, also the constant term `sum_x eq(s, x) c_x`.
+///
+/// `Solana.QAxWiring.callsHold_of_table` proves that a table satisfying these equations whose
+/// rows are permutation pairs makes every call hold under the sponge.
+fn analyze_calls(calls: &[Call], instances: usize, pad_byte: u8, consts: Option<ConstWeights>) -> Result<(Layout, BinExt), WiringError> {
+    let st = crate::stages::Stages::start();
+    let lanes_ok = |n: usize| n % 8 == 0 && (8..=DIGEST_BYTES).contains(&n);
+    let mut firsts: Vec<usize> = Vec::with_capacity(calls.len() + 1);
+    firsts.push(0);
+    for (ci, call) in calls.iter().enumerate() {
+        firsts.push(firsts[ci] + call.permutations());
+    }
+    let total = firsts[calls.len()];
+    if total > instances {
+        return Err(WiringError::TooManyPermutations { needed: total, instances });
+    }
+    let chunk = calls.len().div_ceil(4 * par::threads()).max(256);
+    let parts = par::map_range(calls.len().div_ceil(chunk), 1, |k| -> Result<CallsPart, WiringError> {
+        let range = k * chunk..((k + 1) * chunk).min(calls.len());
+        let mut part = CallsPart { of: Vec::with_capacity(firsts[range.end] - firsts[range.start]), ..CallsPart::default() };
+        let mut index: HashMap<([u8; LANES], bool), u32> = HashMap::new();
+        // The templates of the last few blocks (most calls repeat a recent template).
+        let mut recent: [([u8; LANES], bool, u32); 4] = [([0; LANES], false, u32::MAX); 4];
+        let mut next_recent = 0;
+        // The weight of the last constant word seen in each rate lane (most calls repeat the
+        // previous call's seed, address prefix and padding words).
+        let mut lane_weight: [(u64, BinExt); RATE / 8] = [(0, BinExt::ZERO); RATE / 8];
+        // Per block of the current call: anchored-byte masks and constant bytes.
+        let mut masks: Vec<[u8; LANES]> = Vec::new();
+        let mut konst: Vec<[u8; RATE]> = Vec::new();
+        let mut copies: Vec<(usize, u8, u32, u8)> = Vec::new();
+        for ci in range {
+            let call = &calls[ci];
+            let n = call.len();
+            let blocks = n / RATE + 1;
+            if call.expect.as_ref().is_some_and(|e| !lanes_ok(e.len())) {
+                return Err(WiringError::DigestWidth { call: ci });
+            }
+            masks.clear();
+            masks.resize(blocks, core::array::from_fn(|l| if l < RATE / 8 { 0 } else { 0xFF }));
+            konst.clear();
+            konst.resize(blocks, [0; RATE]);
+            copies.clear();
+            let mut off = 0usize;
+            for seg in &call.data {
+                match seg {
+                    Seg::Const(bytes) => {
+                        let mut i = 0;
+                        while i < bytes.len() {
+                            let (b, x) = ((off + i) / RATE, (off + i) % RATE);
+                            let len = (RATE - x).min(bytes.len() - i);
+                            konst[b][x..x + len].copy_from_slice(&bytes[i..i + len]);
+                            anchor_bytes(&mut masks[b], x, len);
+                            i += len;
+                        }
+                        off += bytes.len();
+                    }
+                    Seg::Digest(j, w) => {
+                        if *j >= ci {
+                            return Err(WiringError::ForwardDigest { call: ci });
+                        }
+                        if !lanes_ok(*w) {
+                            return Err(WiringError::DigestWidth { call: ci });
+                        }
+                        if off % 8 != 0 {
+                            return Err(WiringError::Unaligned { call: ci });
+                        }
+                        let src = (firsts[*j + 1] - 1) as u32;
+                        for l in 0..w / 8 {
+                            let (b, x) = ((off + 8 * l) / RATE, (off + 8 * l) % RATE);
+                            masks[b][x / 8] = 0xFF;
+                            copies.push((b, (x / 8) as u8, src, l as u8));
+                        }
+                        off += w;
+                    }
+                    Seg::Free(len) => off += len,
+                }
+            }
+            // The padding: every byte from the message's end to the last block's end.
+            let last = blocks - 1;
+            anchor_bytes(&mut masks[last], n % RATE, RATE - n % RATE);
+            konst[last][n % RATE] ^= pad_byte;
+            konst[last][RATE - 1] ^= 0x80;
+            let expect = call.expect.as_deref().unwrap_or(&[]);
+            let mut c = 0;
+            for b in 0..blocks {
+                let p = firsts[ci] + b;
+                let key = (masks[b], b > 0);
+                let t = match recent.iter().find(|r| r.2 != u32::MAX && r.0 == key.0 && r.1 == key.1) {
+                    Some(r) => r.2,
+                    None => {
+                        let t = *index.entry(key).or_insert_with(|| {
+                            part.masks.push(key.0);
+                            part.chain.push(key.1);
+                            (part.chain.len() - 1) as u32
+                        });
+                        recent[next_recent] = (key.0, key.1, t);
+                        next_recent = (next_recent + 1) % recent.len();
+                        t
+                    }
+                };
+                part.of.push(t);
+                while c < copies.len() && copies[c].0 == b {
+                    let (_, dl, sp, sl) = copies[c];
+                    if part.digest.len() <= sl as usize {
+                        part.digest.resize_with(sl as usize + 1, DigestFamily::default);
+                    }
+                    part.digest[sl as usize].copies.push((p as u32, dl, sp));
+                    c += 1;
+                }
+                let is_last = b == last;
+                if is_last && !expect.is_empty() {
+                    if part.digest.len() < expect.len() / 8 {
+                        part.digest.resize_with(expect.len() / 8, DigestFamily::default);
+                    }
+                    for d in &mut part.digest[..expect.len() / 8] {
+                        d.expects.push(p as u32);
+                    }
+                }
+                if let Some(w) = consts {
+                    // The constant bytes lane by lane (the capacity's are zero), then the
+                    // expected digest's.
+                    let mut acc = BinExt::ZERO;
+                    for (l, cached) in lane_weight.iter_mut().enumerate() {
+                        let v = u64::from_le_bytes(konst[b][8 * l..8 * l + 8].try_into().expect("a lane"));
+                        if v != 0 {
+                            if cached.0 != v {
+                                *cached = (v, w.bytes_weight(8 * l, &v.to_le_bytes()));
+                            }
+                            acc ^= cached.1;
+                        }
+                    }
+                    part.sums[0] ^= w.eq.e[0][p] * acc;
+                    if is_last && !expect.is_empty() {
+                        part.sums[1] ^= w.eq.e[1][p] * w.bytes_weight(0, expect);
+                    }
+                }
+            }
+        }
+        Ok(part)
+    });
+    st.mark("c.blocks");
+    let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
+    // Templates numbered in order of first appearance, as one pass over the calls would.
+    let mut index: HashMap<([u8; LANES], bool), u32> = HashMap::new();
+    let mut masks: Vec<[u8; LANES]> = Vec::new();
+    let mut chain: Vec<bool> = Vec::new();
+    let global: Vec<Vec<u32>> = parts
+        .iter()
+        .map(|part| {
+            part.masks
+                .iter()
+                .zip(&part.chain)
+                .map(|(&m, &c)| {
+                    *index.entry((m, c)).or_insert_with(|| {
+                        masks.push(m);
+                        chain.push(c);
+                        (chain.len() - 1) as u32
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    let of = concat_par(&parts.iter().map(|p| &p.of[..]).collect::<Vec<_>>(), 0, |k, t| global[k][t as usize]);
+    let lanes = parts.iter().map(|p| p.digest.len()).max().unwrap_or(0);
+    let none = DigestFamily::default();
+    let digest = (0..lanes)
+        .map(|l| {
+            let fams: Vec<&DigestFamily> = parts.iter().map(|p| p.digest.get(l).unwrap_or(&none)).collect();
+            DigestFamily {
+                copies: concat_par(&fams.iter().map(|f| &f.copies[..]).collect::<Vec<_>>(), (0, 0, 0), |_, c| c),
+                expects: concat_par(&fams.iter().map(|f| &f.expects[..]).collect::<Vec<_>>(), 0, |_, p| p),
+            }
+        })
+        .collect();
+    let sums = parts.iter().fold([BinExt::ZERO; 2], |a, p| [a[0] ^ p.sums[0], a[1] ^ p.sums[1]]);
+    let constant = consts.map_or(BinExt::ZERO, |w| w.total(sums));
+    st.mark("c.merge");
+    let layout = layout_of(&masks, chain, of, digest);
+    st.mark("c.families");
+    Ok((layout, constant))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -749,13 +1056,36 @@ fn subset_lut<const N: usize>(weights: &[BinExt]) -> [BinExt; N] {
 
 impl Tables {
     fn new(s: &[BinExt]) -> Self {
+        Self { eq_hi: eq_table(&s[ROW_VARS..]), ..Self::lo(s) }
+    }
+
+    /// The row tables only (`eq_hi` empty): what a verifier needs besides [`eq_sides`].
+    fn lo(s: &[BinExt]) -> Self {
         let eq_lo = eq_table(&s[..ROW_VARS]);
         let eq_lo6 = eq_table(&s[..6]);
         let eq_lane = eq_table(&s[6..ROW_VARS]);
-        let eq_hi = eq_table(&s[ROW_VARS..]);
         let nibble_lut = (0..2 * STATE_BYTES).map(|h| subset_lut(&eq_lo[4 * h..4 * h + 4])).collect();
-        Self { eq_lo, eq_lo6, eq_lane, eq_hi, nibble_lut }
+        Self { eq_lo, eq_lo6, eq_lane, eq_hi: Vec::new(), nibble_lut }
     }
+}
+
+/// `eq(point[..n], p)` for the first `perms` instances `p` of a table of `2^n` instances and two
+/// sides (`point`: the `n` instance variables, then the side), and the side variable's factors
+/// `[1 - point[n], point[n]]`: the entries of `eq_table(point)` below `perms` on side `b` are
+/// `f[b] e[p]`, without the rest of the table.
+fn eq_sides(point: &[BinExt], perms: usize) -> (Vec<BinExt>, [BinExt; 2]) {
+    let (inst, top) = point.split_at(point.len() - 1);
+    let k = inst.len().min(ROW_VARS);
+    let lo = eq_table(&inst[..k]);
+    let hi = eq_table(&inst[k..]);
+    let mask = (1usize << k) - 1;
+    let e = par::fill_vec(perms, BinExt::ZERO, 4096, |off, out| {
+        for (i, o) in out.iter_mut().enumerate() {
+            let p = off + i;
+            *o = lo[p & mask] * hi[p >> k];
+        }
+    });
+    (e, [BinExt::ONE ^ top[0], top[0]])
 }
 
 fn bind_statement(t: &mut BinTranscript, rel: &Relation, calls: &[Call], instances: usize) -> Vec<BinExt> {
@@ -817,29 +1147,44 @@ fn dense_x(layout: &Layout, tab: &Tables, instances: usize) -> Vec<BinExt> {
 /// template, then per family over its templates. A digest copy into lane `dl` contributes
 /// `eq_lane[dl] eq_hi[dp] eq_r[instances + sp]`: summed per destination lane, then weighed.
 fn eval_x(layout: &Layout, tab: &Tables, eq_r: &[BinExt], instances: usize) -> Vec<BinExt> {
+    eval_x_sides(layout, &tab.eq_lane, SideEq::full(&tab.eq_hi, instances), SideEq::full(eq_r, instances))
+}
+
+/// [`eval_x`] from `eq(s_hi, .)` and `eq(r_hi, .)` on the rows of the layout's permutations.
+/// The side factors are applied to each family's sums once.
+fn eval_x_sides(layout: &Layout, eq_lane: &[BinExt], h: SideEq, r: SideEq) -> Vec<BinExt> {
+    let ([h_in, h_out], [r_in, r_out]) = (h.e, r.e);
     let tm = &layout.templates;
     let xor = |mut a: Vec<BinExt>, b: Vec<BinExt>| {
         a.iter_mut().zip(b).for_each(|(x, y)| *x ^= y);
         a
     };
+    // Per template, the sums over its members' input rows and over the previous output rows of
+    // its continued members: `[sum h_in r_in, sum h_in r_out(p - 1)]`.
+    let n_t = tm.count();
     let per_template = par::fold_range(
         layout.perms(),
         4096,
-        || vec![BinExt::ZERO; tm.count()],
+        || vec![BinExt::ZERO; 2 * n_t],
         |mut acc, p| {
             let t = tm.of[p] as usize;
-            let w = if tm.chain[t] { eq_r[p] ^ eq_r[instances + p - 1] } else { eq_r[p] };
-            acc[t] ^= tab.eq_hi[p] * w;
+            acc[t] ^= h_in[p] * r_in[p];
+            if tm.chain[t] {
+                acc[n_t + t] ^= h_in[p] * r_out[p - 1];
+            }
             acc
         },
         xor,
     );
+    let (f_in, f_chain) = (h.f[0] * r.f[0], h.f[0] * r.f[1]);
     let mut out = vec![BinExt::ZERO; layout.lane_families.len()];
-    for (t, &v) in per_template.iter().enumerate() {
+    for t in 0..n_t {
+        let v = (f_in * per_template[t]) ^ (f_chain * per_template[n_t + t]);
         for &g in tm.families(t as u32) {
             out[g as usize] ^= v;
         }
     }
+    let (f_copy, f_expect) = (h.f[0] * r.f[1], h.f[1] * r.f[1]);
     for (l, fam) in layout.digest.iter().enumerate() {
         let by_lane = par::fold_range(
             fam.copies.len(),
@@ -847,7 +1192,7 @@ fn eval_x(layout: &Layout, tab: &Tables, eq_r: &[BinExt], instances: usize) -> V
             || vec![BinExt::ZERO; LANES],
             |mut acc, i| {
                 let (dp, dl, sp) = fam.copies[i];
-                acc[dl as usize] ^= tab.eq_hi[dp as usize] * eq_r[instances + sp as usize];
+                acc[dl as usize] ^= h_in[dp as usize] * r_out[sp as usize];
                 acc
             },
             xor,
@@ -857,12 +1202,13 @@ fn eval_x(layout: &Layout, tab: &Tables, eq_r: &[BinExt], instances: usize) -> V
             4096,
             || BinExt::ZERO,
             |acc, i| {
-                let hi = instances + fam.expects[i] as usize;
-                acc ^ (tab.eq_hi[hi] * eq_r[hi])
+                let p = fam.expects[i] as usize;
+                acc ^ (h_out[p] * r_out[p])
             },
             |a, b| a ^ b,
         );
-        out.push(by_lane.iter().zip(&tab.eq_lane).fold(tab.eq_lane[l] * expects, |a, (&v, &e)| a ^ (e * v)));
+        let copies = by_lane.iter().zip(eq_lane).fold(BinExt::ZERO, |a, (&v, &e)| a ^ (e * v));
+        out.push((f_expect * eq_lane[l] * expects) ^ (f_copy * copies));
     }
     out
 }
@@ -1075,14 +1421,65 @@ fn prove_with_pad(
     st.mark("w.bind");
     let tab = Tables::new(&s);
     st.mark("w.tables");
-    let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some((&tab.nibble_lut, &tab.eq_hi)))?;
+    let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some(ConstWeights::of(&tab, instances)))?;
     st.mark("w.analyze");
-    let hp = hi::HiProver::new(&layout, &tab, words, instances);
-    let (hi_rounds, r_hi, family_evals, mut tr) = hp.rounds(t, &st);
+    Ok(prove_layout(&layout, constant, &tab, words, instances, t, &st))
+}
+
+/// Draw the wiring point for calls that `statement` determines: the transcript has already
+/// bound `statement` (the digest of the data the calls are laid out from), and this absorbs it
+/// again with the pad byte, the table's instances and the call count.
+fn bind_calls(t: &mut BinTranscript, statement: &Digest, calls: usize, instances: usize, pad_byte: u8) -> Vec<BinExt> {
+    t.absorb_app_digest(CALLS_PROTOCOL, statement);
+    t.absorb_small(b"wiring/pad-byte", &[pad_byte]);
+    t.absorb_count(b"wiring/instances", instances);
+    t.absorb_count(b"wiring/calls", calls);
+    t.challenge_exts(ROW_VARS + instances.trailing_zeros() as usize + 1)
+}
+
+/// Prove that the committed boundary table `words` satisfies the equations of `calls` read off
+/// their segments ([`analyze_calls`]; Lean `Solana.QAxWiring.blockInfo`), at sponge pad byte
+/// `pad_byte`. `statement` is a digest the transcript has already absorbed, of data that
+/// determines `calls` (a qAx certificate's statement): the call list itself is not hashed.
+/// Returns the proof and the claim on the table, as [`prove`].
+pub fn prove_calls(
+    statement: &Digest,
+    calls: &[Call],
+    words: &[u64],
+    instances: usize,
+    pad_byte: u8,
+    t: &mut BinTranscript,
+) -> Result<(WiringProof, (Vec<BinExt>, BinExt)), WiringError> {
+    if !instances.is_power_of_two() || words.len() != 2 * instances * WORDS_PER_STATE {
+        return Err(WiringError::TableShape);
+    }
+    let st = crate::stages::Stages::start();
+    let s = bind_calls(t, statement, calls.len(), instances, pad_byte);
+    st.mark("w.bind");
+    let tab = Tables::new(&s);
+    st.mark("w.tables");
+    let (layout, constant) = analyze_calls(calls, instances, pad_byte, Some(ConstWeights::of(&tab, instances)))?;
+    st.mark("w.analyze");
+    Ok(prove_layout(&layout, constant, &tab, words, instances, t, &st))
+}
+
+/// The sumchecks over `hi` and `lo` of the wiring weights of `layout` (constant term
+/// `constant`) against the table `words`.
+fn prove_layout(
+    layout: &Layout,
+    constant: BinExt,
+    tab: &Tables,
+    words: &[u64],
+    instances: usize,
+    t: &mut BinTranscript,
+    st: &crate::stages::Stages,
+) -> (WiringProof, (Vec<BinExt>, BinExt)) {
+    let hp = hi::HiProver::new(layout, tab, words, instances);
+    let (hi_rounds, r_hi, family_evals, mut tr) = hp.rounds(t, st);
     #[cfg(debug_assertions)]
     {
         let claim = hi_rounds.iter().zip(&r_hi).fold(constant, |c, (&rp, &r)| round_next(c, rp, r));
-        let xs = eval_x(&layout, &tab, &eq_table(&r_hi), instances);
+        let xs = eval_x(layout, tab, &eq_table(&r_hi), instances);
         debug_assert_eq!(dot(&xs, &family_evals), claim, "the hi rounds end at sum_g X_g~ U_g~");
     }
     #[cfg(not(debug_assertions))]
@@ -1098,7 +1495,7 @@ fn prove_with_pad(
         gammas.push(gp);
         gp *= gamma;
     }
-    let mut weight = y_weight(&layout, &tab, &gammas);
+    let mut weight = y_weight(layout, tab, &gammas);
     st.mark("w.y_weight");
     let mut lo_rounds = Vec::with_capacity(ROW_VARS);
     let mut r_lo = Vec::with_capacity(ROW_VARS);
@@ -1121,7 +1518,7 @@ fn prove_with_pad(
     debug_assert_eq!(weight[0] * table_eval, claim2);
     t.absorb_ext(b"wiring/table-eval", &[table_eval]);
     let point: Vec<BinExt> = r_lo.into_iter().chain(r_hi).collect();
-    Ok((WiringProof { hi_rounds, family_evals, lo_rounds, table_eval }, (point, table_eval)))
+    (WiringProof { hi_rounds, family_evals, lo_rounds, table_eval }, (point, table_eval))
 }
 
 /// Verify the wiring of `calls` over a committed table of `instances` states, replaying
@@ -1172,10 +1569,54 @@ fn verify_with_pad(
     let st = crate::stages::Stages::start();
     let s = bind_statement_with_pad(t, rel, calls, instances, pad_byte);
     st.mark("vw.bind");
-    let tab = Tables::new(&s);
+    let perms = total_permutations(calls).min(instances);
+    let (tab, h) = (Tables::lo(&s), eq_sides(&s[ROW_VARS..], perms));
     st.mark("vw.tables");
-    let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some((&tab.nibble_lut, &tab.eq_hi)))?;
+    let w = ConstWeights { nib: &tab.nibble_lut, eq: SideEq::factored(&h) };
+    let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some(w))?;
     st.mark("vw.analyze");
+    verify_layout(&layout, constant, &tab, w.eq, instances, proof, t, &st)
+}
+
+/// Verify the wiring of `calls` read off their segments ([`analyze_calls`]) over a committed
+/// table of `instances` states, replaying [`prove_calls`] (same `statement` and `pad_byte`).
+/// Returns the claim on the table, as [`verify`].
+pub fn verify_calls(
+    statement: &Digest,
+    calls: &[Call],
+    instances: usize,
+    proof: &WiringProof,
+    pad_byte: u8,
+    t: &mut BinTranscript,
+) -> Result<(Vec<BinExt>, BinExt), WiringError> {
+    if !instances.is_power_of_two() {
+        return Err(WiringError::TableShape);
+    }
+    let st = crate::stages::Stages::start();
+    let s = bind_calls(t, statement, calls.len(), instances, pad_byte);
+    st.mark("vw.bind");
+    let perms = total_permutations(calls).min(instances);
+    let (tab, h) = (Tables::lo(&s), eq_sides(&s[ROW_VARS..], perms));
+    st.mark("vw.tables");
+    let w = ConstWeights { nib: &tab.nibble_lut, eq: SideEq::factored(&h) };
+    let (layout, constant) = analyze_calls(calls, instances, pad_byte, Some(w))?;
+    st.mark("vw.analyze");
+    verify_layout(&layout, constant, &tab, w.eq, instances, proof, t, &st)
+}
+
+/// Replay the sumchecks of [`prove_layout`]: `h` is `eq(s_hi, .)` on the rows of the layout's
+/// permutations.
+#[allow(clippy::too_many_arguments)]
+fn verify_layout(
+    layout: &Layout,
+    constant: BinExt,
+    tab: &Tables,
+    h: SideEq,
+    instances: usize,
+    proof: &WiringProof,
+    t: &mut BinTranscript,
+    st: &crate::stages::Stages,
+) -> Result<(Vec<BinExt>, BinExt), WiringError> {
     let n_hi = (2 * instances).trailing_zeros() as usize;
     if proof.hi_rounds.len() != n_hi || proof.family_evals.len() != layout.families() || proof.lo_rounds.len() != ROW_VARS {
         return Err(WiringError::ProofShape);
@@ -1188,9 +1629,9 @@ fn verify_with_pad(
         claim = round_next(claim, rp, r);
         r_hi.push(r);
     }
-    let eq_r = eq_table(&r_hi);
+    let r = eq_sides(&r_hi, layout.perms());
     st.mark("vw.eq_r");
-    let xs = eval_x(&layout, &tab, &eq_r, instances);
+    let xs = eval_x_sides(layout, &tab.eq_lane, h, SideEq::factored(&r));
     st.mark("vw.eval_x");
     let combined = xs.iter().zip(&proof.family_evals).fold(BinExt::ZERO, |a, (&x, &u)| a ^ (x * u));
     if combined != claim {
@@ -1213,7 +1654,7 @@ fn verify_with_pad(
         claim2 = round_next(claim2, rp, r);
         r_lo.push(r);
     }
-    let ys = eval_y(&layout, &tab, &r_lo);
+    let ys = eval_y(layout, tab, &r_lo);
     let weight = ys.iter().zip(&gammas).fold(BinExt::ZERO, |a, (&y, &g)| a ^ (y * g));
     if weight * proof.table_eval != claim2 {
         return Err(WiringError::Rejected("lo sumcheck final"));
@@ -1541,7 +1982,7 @@ mod tests {
             let mut t = BinTranscript::new(b"wiring-hi");
             let s = bind_statement(&mut t, rel, &calls, instances);
             let tab = Tables::new(&s);
-            let (layout, _) = analyze(rel, &calls, instances, Some((&tab.nibble_lut, &tab.eq_hi))).unwrap();
+            let (layout, _) = analyze(rel, &calls, instances, Some(ConstWeights::of(&tab, instances))).unwrap();
             let mut tw = t.clone();
             let want = dense_hi_rounds(&layout, &tab, &words, instances, &mut t);
             let (rounds, r, evals, tr) = hi::HiProver::new(&layout, &tab, &words, instances).rounds(&mut tw, &crate::stages::Stages::start());
@@ -1989,6 +2430,108 @@ mod tests {
         // Widths that are not whole lanes are refused.
         calls[2].expect.as_mut().unwrap().truncate(20);
         assert_eq!(check_direct(&calls, &words, instances), Err(WiringError::DigestWidth { call: 2 }));
+    }
+
+    /// Three qAx votes of the `tiny` parameters (one-block chain and path calls, a two-block
+    /// leaf call), keys and hints made up: the layout does not read signatures.
+    fn qax_tiny_calls() -> Vec<Call> {
+        use crate::qax::{Kinds, calls, message, tiny};
+        let p = tiny();
+        let mut out = Vec::new();
+        for (i, d0) in [0xFFu8, 0xF0, 0x3C].into_iter().enumerate() {
+            let key: Vec<u8> = (0..32u8).map(|b| b.wrapping_mul(7).wrapping_add(i as u8)).collect();
+            let mut d = [0u8; 32];
+            d[0] = d0;
+            d[1] = [0x00, 0x0F, 0x3C][i];
+            d[5] = 0x5A;
+            calls::append(&mut out, &p, &Kinds { zero_bit: 0 }, &message(0, 1, &[1, 2, 3]), &key, Some(&d)).expect("a tiny layout");
+        }
+        out
+    }
+
+    /// The equations read off the calls' segments are the descriptor derivation's: the same
+    /// templates, lane families, digest copies and expected digests, and the same constant term,
+    /// on XMSS verifications, on three- and four-lane copies and digests across blocks, and on
+    /// qAx votes.
+    #[test]
+    fn calls_analysis_is_the_descriptor_derivation() {
+        let lanes34 = vec![
+            Call { data: vec![Seg::Const(vec![1; 40])], expect: None },
+            Call { data: vec![Seg::Const(vec![2; 40]), Seg::Digest(0, 24)], expect: Some(vec![5; 24]) },
+            Call { data: vec![Seg::Const(vec![3; 8]), Seg::Digest(1, 32), Seg::Const(vec![4; 100]), Seg::Free(9), Seg::Const(vec![6; 3])], expect: Some(vec![7; 32]) },
+            Call { data: vec![Seg::Free(136), Seg::Digest(2, 16), Seg::Const(vec![0; 5])], expect: None },
+        ];
+        for (calls, pad) in [(many_xmss_calls(4), 0x01), (lanes34, 0x01), (qax_tiny_calls(), 0x01), (qax_tiny_calls(), 0x51)] {
+            let instances = total_permutations(&calls).next_power_of_two();
+            let s: Vec<BinExt> = (0..ROW_VARS + instances.trailing_zeros() as usize + 1).map(|i| BinExt::basis(5 * i + 1) + BinExt::Y).collect();
+            let tab = Tables::new(&s);
+            let w = Some(ConstWeights::of(&tab, instances));
+            let (a, ca) = analyze_with_pad(wots_merkle_relation(), &calls, instances, pad, w).unwrap();
+            let (b, cb) = analyze_calls(&calls, instances, pad, w).unwrap();
+            assert_eq!(ca, cb);
+            assert_eq!(a.templates.of, b.templates.of);
+            assert_eq!(a.templates.chain, b.templates.chain);
+            assert_eq!((&a.templates.first, &a.templates.fams), (&b.templates.first, &b.templates.fams));
+            let lanes = |l: &Layout| l.lane_families.iter().map(|f| f.lanes.clone()).collect::<Vec<_>>();
+            assert_eq!(lanes(&a), lanes(&b));
+            assert_eq!(a.digest, b.digest);
+            assert_ne!(ca, BinExt::ZERO);
+        }
+    }
+
+    /// `eq_sides` is `eq_table` below the permutation count on both sides.
+    #[test]
+    fn eq_sides_are_the_table_entries() {
+        let point: Vec<BinExt> = (0..14).map(|i| BinExt::basis(3 * i + 4) + BinExt::ONE).collect();
+        let full = eq_table(&point);
+        for perms in [1, 1000, 2048, 5000, 8192] {
+            let (e, f) = eq_sides(&point, perms);
+            assert_eq!(e.iter().map(|&x| f[0] * x).collect::<Vec<_>>(), full[..perms]);
+            assert_eq!(e.iter().map(|&x| f[1] * x).collect::<Vec<_>>(), full[8192..8192 + perms]);
+        }
+    }
+
+    /// `prove_calls` and `verify_calls` agree, end at a true claim on the table, and reject a
+    /// changed copied digest byte, a changed expected byte, a different statement digest and
+    /// a different pad byte.
+    #[test]
+    fn calls_wiring_proves_and_rejects() {
+        let mut calls = vec![
+            Call { data: vec![Seg::Const(vec![1; 40])], expect: None },
+            Call { data: vec![Seg::Const(vec![2; 40]), Seg::Digest(0, 24)], expect: None },
+            Call { data: vec![Seg::Const(vec![3; 8]), Seg::Digest(1, 32), Seg::Const(vec![4; 140])], expect: None },
+        ];
+        let (states, digests) = sponge_trace(&calls);
+        calls[1].expect = Some(digests[1][..24].to_vec());
+        calls[2].expect = Some(digests[2].to_vec());
+        let instances = total_permutations(&calls).next_power_of_two();
+        let statement = [9u8; 50];
+        let run = |calls: &[Call], words: &[u64], statement: &Digest, vpad: u8| -> Result<(), WiringError> {
+            let mut tp = BinTranscript::new(b"wiring-test");
+            let (proof, claim) = prove_calls(&[9u8; 50], calls, words, instances, 0x01, &mut tp)?;
+            let mut tv = BinTranscript::new(b"wiring-test");
+            let vclaim = verify_calls(statement, calls, instances, &proof, vpad, &mut tv)?;
+            assert_eq!(claim, vclaim);
+            if dsig_binfield::poly::mle_eval_bits(words, &claim.0) != claim.1 {
+                return Err(WiringError::Rejected("table claim"));
+            }
+            Ok(())
+        };
+        let words = table(&states, instances);
+        run(&calls, &words, &statement, 0x01).unwrap();
+        assert!(run(&calls, &words, &[8u8; 50], 0x01).is_err());
+        assert!(run(&calls, &words, &statement, 0x1F).is_err());
+        // Byte 56 of permutation 1's input is byte 16 of call 0's copied digest.
+        let mut changed = states.clone();
+        changed[1][7] ^= 1;
+        assert!(run(&calls, &table(&changed, instances), &statement, 0x01).is_err());
+        let mut wrong = calls.clone();
+        wrong[2].expect.as_mut().unwrap()[28] ^= 1;
+        assert!(run(&wrong, &words, &statement, 0x01).is_err());
+        // Copies that do not start on a lane of the message are refused.
+        let mut shifted = calls.clone();
+        shifted[1].data[0] = Seg::Const(vec![2; 41]);
+        assert_eq!(analyze_calls(&shifted, instances, 0x01, None).err(), Some(WiringError::Unaligned { call: 1 }));
     }
 
     #[test]

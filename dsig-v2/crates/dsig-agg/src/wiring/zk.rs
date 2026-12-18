@@ -27,7 +27,7 @@ impl Weights {
             rel,
             calls,
             instances,
-            Some((&tab.nibble_lut, &tab.eq_hi)),
+            Some(ConstWeights::of(&tab, instances)),
         )?;
         Ok((
             Self {

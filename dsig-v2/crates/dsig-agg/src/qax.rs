@@ -433,6 +433,13 @@ pub mod calls {
     /// `qaxCalls_sound` proves that calls laid out this way, holding under the sponge, give a
     /// signature `verify` accepts; `tests/qax_vectors.rs` compares the two layouts' encodings.
     pub fn append(calls: &mut Vec<Call>, p: &Params, ks: &Kinds, msg: &[u8], key: &[u8], hint: Option<&[u8; 32]>) -> Option<()> {
+        let at = calls.len();
+        append_at(calls, at, p, ks, msg, key, hint)
+    }
+
+    /// [`append`] for calls that will sit at index `at` of the full list (their digest
+    /// references are offset by `at - calls.len()`): one vote's calls laid out on their own.
+    pub fn append_at(calls: &mut Vec<Call>, at: usize, p: &Params, ks: &Kinds, msg: &[u8], key: &[u8], hint: Option<&[u8; 32]>) -> Option<()> {
         let n = p.n;
         if key.len() != 2 * n || msg.len() < 9 || n % 8 != 0 || n > wiring::DIGEST_BYTES {
             return None;
@@ -445,10 +452,12 @@ pub mod calls {
             return None;
         }
         let start = calls.len();
+        // The index in the full list of the last call pushed.
+        let last = |calls: &Vec<Call>| at + calls.len() - start - 1;
         let node = match (ks.is_zero_bit(kind), hint) {
             (true, None) if msg.len() == 9 => {
                 calls.push(Call { data: vec![prefix(seed, adrs(ROLE_ZERO, leaf, 0, 0)), Seg::Free(n)], expect: None });
-                calls.len() - 1
+                last(calls)
             }
             (false, Some(d)) => {
                 let ds = digits(p, d);
@@ -465,14 +474,14 @@ pub mod calls {
                     for pos in x..p.w() - 1 {
                         let value = prev.map_or(Seg::Free(n), |c| Seg::Digest(c, n));
                         calls.push(Call { data: vec![prefix(seed, adrs(ROLE_CHAIN, leaf, j as u128, pos as u128)), value], expect: None });
-                        prev = Some(calls.len() - 1);
+                        prev = Some(last(calls));
                     }
                     ends.push(prev);
                 }
                 let mut data = vec![prefix(seed, adrs(ROLE_LEAF, leaf, 0, 0))];
                 data.extend(ends.iter().map(|e| e.map_or(Seg::Free(n), |c| Seg::Digest(c, n))));
                 calls.push(Call { data, expect: None });
-                calls.len() - 1
+                last(calls)
             }
             _ => return None,
         };
@@ -482,10 +491,10 @@ pub mod calls {
             let mut data = vec![prefix(seed, adrs(ROLE_NODE, lvl as u128, idx / 2, 0))];
             data.extend(children);
             calls.push(Call { data, expect: None });
-            cur = calls.len() - 1;
+            cur = last(calls);
             idx /= 2;
         }
-        calls[cur].expect = Some(root.to_vec());
+        calls[start + (cur - at)].expect = Some(root.to_vec());
         debug_assert!(calls.len() > start);
         Some(())
     }
@@ -620,11 +629,17 @@ impl CertStatement {
         Ok(())
     }
 
+    /// The statement's digest: parameters, kinds, threshold, roster commitment, message and
+    /// bitmap.
+    pub fn digest(&self) -> dsig_field::keccak::Digest {
+        hash_leaf(&self.encode())
+    }
+
     /// The transcript every proof of this statement starts from: it binds the statement and the
-    /// hints.
+    /// hints, which determine the wired calls ([`Self::calls`]).
     pub fn transcript(&self, hints: &[Hint]) -> BinTranscript {
         let mut t = BinTranscript::new(PROTOCOL);
-        t.absorb_app_digest(b"statement", &hash_leaf(&self.encode()));
+        t.absorb_app_digest(b"statement", &self.digest());
         let mut hb = Vec::with_capacity(33 * hints.len());
         for h in hints {
             match h {
@@ -649,13 +664,24 @@ impl CertStatement {
         let msg = self.message();
         let p = &self.params;
         let per = if self.kinds.is_zero_bit(u64::from(self.kind)) {
-            2 + p.height
+            1 + p.height
         } else {
             2 + p.verify_steps() + p.height
         };
+        // Every accepted vote of one kind has `per` calls (`steps_eq_verifySteps`): lay the votes
+        // out in parallel at their indices, then check the count.
+        let votes = dsig_field::par::map_range(signers.len(), 8, |i| -> Result<Vec<Call>, CertError> {
+            let rank = signers[i];
+            let mut one = Vec::with_capacity(per);
+            calls::append_at(&mut one, i * per, p, &self.kinds, &msg, &roster.keys[rank], hints[i].as_ref()).ok_or(CertError::Hint { rank })?;
+            if one.len() != per {
+                return Err(CertError::Hint { rank });
+            }
+            Ok(one)
+        });
         let mut calls = Vec::with_capacity(signers.len() * per);
-        for (&rank, h) in signers.iter().zip(hints) {
-            calls::append(&mut calls, p, &self.kinds, &msg, &roster.keys[rank], h.as_ref()).ok_or(CertError::Hint { rank })?;
+        for v in votes {
+            calls.extend(v?);
         }
         Ok(calls)
     }
@@ -740,16 +766,14 @@ pub fn prove_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>]
     let mut t = stmt.transcript(&hints);
     let wiring_ns = std::sync::atomic::AtomicU64::new(0);
     let pad = stmt.params.hash.pad();
+    let digest = stmt.digest();
     let variant = match stmt.params.hash {
         Hash::Keccak256 => Variant::Keccak24,
         Hash::TurboShake256 => Variant::TurboShake12,
     };
     let (_, batch, wiring) = prove_committed_with(variant, &inputs, target, dest, &mut t, |t, words, _| {
         let t0 = std::time::Instant::now();
-        let r = match variant {
-            Variant::Keccak24 => wiring::prove(&calls, words, instances, t),
-            _ => wiring::prove_turboshake(&calls, words, instances, pad, t),
-        };
+        let r = wiring::prove_calls(&digest, &calls, words, instances, pad, t);
         wiring_ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let (proof, claim) = r.map_err(TickError::Wiring)?;
         Ok::<_, TickError>((vec![claim], proof))
@@ -772,17 +796,14 @@ pub fn verify_certificate(stmt: &CertStatement, roster: &Roster, proof: &Certifi
     let mut t = stmt.transcript(&proof.hints);
     let wiring_ns = std::sync::atomic::AtomicU64::new(0);
     let pad = stmt.params.hash.pad();
+    let digest = stmt.digest();
     let variant = match stmt.params.hash {
         Hash::Keccak256 => Variant::Keccak24,
         Hash::TurboShake256 => Variant::TurboShake12,
     };
     verify_committed_with(variant, count, target, dest, &proof.batch.commitment, &proof.batch, &mut t, |t| {
         let t0 = std::time::Instant::now();
-        let claim = match variant {
-            Variant::Keccak24 => wiring::verify(&calls, instances, &proof.wiring, t),
-            _ => wiring::verify_turboshake(&calls, instances, &proof.wiring, pad, t),
-        }
-        .map_err(TickError::Wiring);
+        let claim = wiring::verify_calls(&digest, &calls, instances, &proof.wiring, pad, t).map_err(TickError::Wiring);
         wiring_ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok::<_, TickError>(vec![claim?])
     })?;
