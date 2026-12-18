@@ -3928,7 +3928,6 @@ mod fiber_pads;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::merkle::bin_canopy_root;
     use crate::poly::mle_eval_bits;
     use dsig_field::rng::SplitMix64;
 
@@ -4732,7 +4731,7 @@ mod tests {
         let bad_fiber = 37 % fibers;
         let mut code0 = honest.code0.clone();
         code0[bad_fiber * f0 + 1] ^= GF2_64(1);
-        let tree0 = crate::merkle::tree_of_gf64_fibers(0, &code0, f0);
+        let tree0 = params.merkle_hash().tree_of_gf64_fibers(0, &code0, f0);
         let comm = BinCommitment { root: tree0.root() };
         let state = BinProverState { params: params.clone(), commitment: comm.clone(), coeffs: honest.coeffs.clone(), code0, tree0: Some(tree0), accel: None };
         let z: Vec<BinExt> = (0..16).map(|_| rand_ext(&mut rng)).collect();
@@ -4855,7 +4854,7 @@ mod tests {
         for (stage, can) in canopies.iter().enumerate() {
             let expected_root = if stage == 0 { comm.root } else { proof.inner_roots[stage - 1] };
             assert_eq!(
-                bin_canopy_root(stage as u64, heights[stage], can),
+                params.merkle_hash().canopy_root(stage as u64, heights[stage], can),
                 Some(expected_root),
                 "canopy root stage {stage}"
             );
