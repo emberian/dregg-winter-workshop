@@ -180,8 +180,8 @@ pub trait DeviceGkr: Send + Sync {
     /// Fold both tables by `r` (`x0 + r (x1 - x0)` per pair) and return the folded tables' sums
     /// (empty when they hold one entry).
     fn fold_sums(&mut self, r: &[u64]) -> Result<Vec<u64>, String>;
-    /// `(f0, f1, v0, v1)` of tables of two entries.
-    fn pair(&mut self) -> Result<Vec<u64>, String>;
+    /// The current `f` and `v` tables, for the host to finish the phase.
+    fn tables(&mut self) -> Result<(Vec<u64>, Vec<u64>), String>;
 }
 
 /// One term of a weight vector for the device ([`crate::linear_form::Term`] with its high bits'

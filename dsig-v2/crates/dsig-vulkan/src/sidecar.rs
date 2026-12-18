@@ -1064,17 +1064,4 @@ impl GpuGkr {
         let b = &self.values[0];
         self.run(&[Step::Download(b, 0, b.size())], |s| crate::copy_bytes_to_words(s[0]))
     }
-
-    /// `(f0, f1, v0, v1)` of tables of two entries.
-    pub fn pair(&mut self) -> Result<Vec<u64>, Error> {
-        if self.len != 2 {
-            return Err(Error::Shape("a pair needs tables of two entries".into()));
-        }
-        let eb = self.eb() as u64;
-        self.run(&[Step::Download(&self.f[self.cur], 0, 2 * eb), Step::Download(self.v_buf(), 0, 2 * eb)], |s| {
-            let mut out = crate::copy_bytes_to_words(s[0]);
-            out.extend(crate::copy_bytes_to_words(s[1]));
-            out
-        })
-    }
 }

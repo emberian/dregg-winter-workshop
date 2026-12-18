@@ -1386,8 +1386,8 @@ impl DeviceGkr for ServiceGkr {
         self.with(move |g| g.fold_sums(&r))
     }
 
-    fn pair(&mut self) -> Result<Vec<u64>, String> {
-        self.with(|g| g.pair())
+    fn tables(&mut self) -> Result<(Vec<u64>, Vec<u64>), String> {
+        self.with(|g| g.tables())
     }
 }
 
