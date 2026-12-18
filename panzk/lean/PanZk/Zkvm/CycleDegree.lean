@@ -5,7 +5,11 @@ import PanZk.Zkvm.KeyWeightDegree
 
 `docs/notes/cycle-degree.md` states that the registered polynomial of a
 registration restricted to a line has degree at most 80 for a chain and 81
-for a tree (the `hw`/`hc` premises of `CycleSound.adaptive` are 81 and 80).
+for a tree (the `hw`/`hc` premises of `CycleSound.adaptive` are 81 and 80
+at the default play). A key list with a third selector, whose indices 4 to
+7 hold deferred maps (a flat key's weight a verified leaf carries a claim
+on), has degree 82 and is checked by a play of quotient degree 80
+(`adaptive_premises` at `deg = 80`).
 The argument has three parts.
 
 1. **Selection** (`maps_bounded`): the listed keys' maps are blended over
@@ -53,11 +57,14 @@ theorem maps_bounded (K : KeyList ι)
     Bounded (79 + K.sel.length) K.blended.weight ∧ Bounded (78 + K.sel.length) K.blended.correction :=
   ⟨select_degree K.sel _ hw, select_degree K.sel _ hc⟩
 
-/-- At most two selectors (a chain or a tree) meet `adaptive`'s premises
-    `Bounded 81` and `Bounded 80`. -/
-theorem adaptive_premises (K : KeyList ι) (hs : K.sel.length ≤ 2)
+/-- A play of quotient degree `deg` meets `adaptive`'s premises
+    `Bounded (deg + 2)` and `Bounded (deg + 1)` for a key list of at most
+    `deg - 77` selectors: the default play (`deg = 79`, line degree 81)
+    for a chain or a tree, `deg = 80` (82) for a tree with up to four
+    deferred maps beside its four keys over a third selector. -/
+theorem adaptive_premises {deg : Nat} (K : KeyList ι) (hs : K.sel.length + 77 ≤ deg)
     (h : Bounded (79 + K.sel.length) K.blended.weight ∧ Bounded (78 + K.sel.length) K.blended.correction) :
-    Bounded 81 K.blended.weight ∧ Bounded 80 K.blended.correction :=
+    Bounded (deg + 2) K.blended.weight ∧ Bounded (deg + 1) K.blended.correction :=
   ⟨bounded_mono h.1 (by omega), bounded_mono h.2 (by omega)⟩
 
 /-! ## The keys' own degree
@@ -101,15 +108,16 @@ theorem evaluated_degree (e : Envelope) (c : Consts E) (K : KeyList ι)
 
 set_option exponentiation.threshold 321 in
 /-- `CycleSound.full_field` with its degree premises discharged by the
-    envelope and `KeyDegree` of the listed keys (for example by
-    `Evaluated.degree`), for a registration of at most two selectors. -/
-theorem full_field_of_envelope (A : Type) (R : List Word → List Word → List Word → Prop)
+    envelope and `KeyDegree` of the listed maps (for example by
+    `Evaluated.degree`), for a play of quotient degree `deg` and a
+    registration of at most `deg - 77` selectors. -/
+theorem full_field_of_envelope {deg : Nat} (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine)
-    (K : KeyList ι) (p : Play ι) (κ : Kind) (count : PanZk.Zkvm.CycleCounter.Counter) (rounds : Nat)
-    (e : Envelope) (hs : K.sel.length ≤ 2) (h : ∀ k < 2 ^ K.sel.length, KeyDegree e (K.maps k)) :
+    (K : KeyList ι) (p : Play ι deg) (κ : Kind) (count : PanZk.Zkvm.CycleCounter.Counter) (rounds : Nat)
+    (e : Envelope) (hs : K.sel.length + 77 ≤ deg) (h : ∀ k < 2 ^ K.sel.length, KeyDegree e (K.maps k)) :
     failures A R J L H G K p κ count rounds Dsig.BinField.BinExt320.elems * 2^320 ≤
-      81 * rounds * (2^320)^rounds :=
+      (deg + 2) * rounds * (2^320)^rounds :=
   full_field A R J L H G K p κ count rounds (adaptive_premises K hs (list_degree e K h)).1
     (adaptive_premises K hs (list_degree e K h)).2
 
