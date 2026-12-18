@@ -840,11 +840,12 @@ mod tests {
         assert_eq!(a.scratch_words()[list.len()..], [0, 3, 7, 12, u64::MAX - 1]);
     }
 
-    /// One evaluation of the compiled query phase up to the final codeword on `proof` against the
-    /// commitment root `root`: the checks before the query phase (for the coins), the twiddle
-    /// table, the drawn indices sorted by the compiled sort, then `BinPcsC.queryStages` (every
-    /// stage's fibers rebuilt, its Merkle opening checked, its fibers folded). Whether it was
-    /// refused, the hashes it asked for, and the last stage's fiber indices with their folds.
+    /// One evaluation of the compiled query phase on `proof` against the commitment root `root`:
+    /// the checks before the query phase (for the coins), the twiddle table, the drawn indices
+    /// sorted by the compiled sort, then `BinPcsC.queryStages` (every stage's fibers rebuilt, its
+    /// Merkle opening checked, its fibers folded, the final codeword at the last stage's
+    /// positions). Whether it was refused, the hashes it asked for, and the last stage's fiber
+    /// indices with their folds.
     fn query_run(
         params: &BinPcsParams,
         claims: &[(Vec<BinExt>, BinExt)],
@@ -879,8 +880,9 @@ mod tests {
     }
 
     /// The compiled query phase takes the openings of honest proofs at plan-table shapes (one and
-    /// several stages, TurboSHAKE and Keccak trees, 32- and 48-byte digests), folds the last
-    /// stage's fibers to the values `OpenedFibers::rebuild` folds them to, and asks for no more
+    /// several stages, TurboSHAKE and Keccak trees, 32- and 48-byte digests), the final codeword's
+    /// check included, folds the last stage's fibers to the values `OpenedFibers::rebuild` folds
+    /// them to, and asks for no more
     /// hashes than the leaves and the nodes the openings climb; a changed sibling (of stage 0 and
     /// of a later stage), a changed base symbol, a changed extension symbol of a later stage, a
     /// changed commitment root and an opening with a symbol missing are each refused by it and by
@@ -955,9 +957,10 @@ mod tests {
     /// `verify_bound` whole (its phases under `DSIG_PCS_TRACE=1`: the part before the query phase,
     /// the folds of the opened fibers, the Merkle openings, the final polynomial); the compiled
     /// checks before the query phase (`algebra`); the compiled twiddle table and query sort; the
-    /// compiled query stages (`queryStages`: every stage's fibers rebuilt, its Merkle opening
-    /// checked, its fibers folded); and the Rust final codeword at the last stage's positions, the
-    /// check the compiled query phase does not yet run. Prints each with the compiled code's counts
+    /// compiled query phase (`queryStages`: every stage's fibers rebuilt, its Merkle opening
+    /// checked, its fibers folded, the final codeword at the last stage's positions); and, for
+    /// comparison, the Rust final codeword (`final_codeword`, the whole transform) read at those
+    /// positions. Prints each with the compiled code's counts
     /// (`GF(2^320)` products, products by a word, `GF(2^64)` products, inverses, hashes).
     #[test]
     #[ignore = "timing; run with --ignored --nocapture (DSIG_PCS_TRACE=1 for the Rust phases)"]
@@ -1014,7 +1017,7 @@ mod tests {
                 // SAFETY: as in `words_ok`.
                 let t2 = a.call(|cx| unsafe { bp_query_stages(cx, t1, 0, tb, qb, nq, rh) });
                 best[3] = best[3].min(ms(t));
-                assert!(!a.failed() && t2 == a.token(), "the compiled query stages take an honest opening");
+                assert!(!a.failed() && t2 == a.token(), "the compiled query phase takes an honest opening");
                 let w = a.scratch_words();
                 let [pq, np] = [w[w.len() - 3], w[w.len() - 2]].map(|x| x as usize);
                 let positions: Vec<usize> = w[pq..pq + np].iter().map(|&x| x as usize).collect();
@@ -1031,8 +1034,8 @@ mod tests {
             println!(
                 "opening 2^{n} {target:?} {dest:?} {k} claims (word_vars {}, rate 1/{}, folds {:?}, {} queries, pow {}): \
                  Rust verify_bound {:.3} ms; compiled before the query phase {:.3} ms ({:?} products, {} inverses); \
-                 compiled twiddle table + query sort {:.3} ms; compiled query stages {:.3} ms ({:?} products, {} hashes); \
-                 Rust final codeword {:.3} ms, not compiled yet",
+                 compiled twiddle table + query sort {:.3} ms; compiled query phase {:.3} ms ({:?} products, {} hashes); \
+                 Rust final_codeword at the last positions {:.3} ms",
                 params.word_vars,
                 1usize << params.log_inv_rate,
                 params.fold_schedule,
