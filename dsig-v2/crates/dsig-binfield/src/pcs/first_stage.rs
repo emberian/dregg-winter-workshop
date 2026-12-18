@@ -320,11 +320,12 @@ pub struct StageClaim<'a> {
 }
 
 /// One round's column `tau` ([`StageColumns::column`]): the last block value `l[2^(n-k) - 1]`,
-/// the lanes of `tau`'s five limbs over each claim's block weights, and `tau` at the blocks asked
+/// per claim the contractions of the lanes of `tau`'s five limbs over its block weights by its
+/// scalars (`limbs[c][l K + b'] = contract(lanes_l, es[c][b'])`), and `tau` at the blocks asked
 /// for.
 pub struct Column {
     pub last: BinExt,
-    pub lanes: Vec<Vec<[BinExt; 64]>>,
+    pub limbs: Vec<Vec<BinExt>>,
     pub at: Vec<BinExt>,
 }
 
@@ -340,8 +341,21 @@ pub trait StageColumns {
     /// Round `j`'s column: `l[h] = sum_(from <= b) last[b] p(h, b)` and from it
     /// `tau[h] = A (l[h - 1] + l[h | (2^r - 1)])`, `r` the trailing zeros of `h` and `A` the
     /// scale `sc[lg_pairs + r]` (none at `lg_pairs + r = 0`; `tau[0] = 0`), kept for
-    /// [`Self::fold`]; the lanes of `tau`'s limbs over each of `his`, and `tau` at `at`.
-    fn column(&mut self, last: &[BinExt], from: usize, sc: &[GF2_64], lg_pairs: usize, his: &[&StreamingEq], at: &[usize]) -> Column;
+    /// [`Self::fold`]; the lanes of `tau`'s limbs over each of `his`, contracted by the scalars
+    /// `es` of the same claim ([`Self::contracts`]), and `tau` at `at`.
+    #[allow(clippy::too_many_arguments)]
+    fn column(
+        &mut self,
+        last: &[BinExt],
+        from: usize,
+        sc: &[GF2_64],
+        lg_pairs: usize,
+        his: &[&StreamingEq],
+        es: &[&[BinExt]],
+        phi: &PhiLut,
+        pows: &[BinExt; 320],
+        at: &[usize],
+    ) -> Column;
     /// `delta += beta tau` for the last column's `tau`.
     fn fold(&mut self, beta: BinExt);
     /// The folded coefficients `sum_b fk[b] p(h, b) + delta[h]`, the folded weight
@@ -396,7 +410,18 @@ impl<C: StageCoeffs + ?Sized> StageColumns for HostColumns<'_, C> {
         &self.factors
     }
 
-    fn column(&mut self, last: &[BinExt], from: usize, sc: &[GF2_64], lg_pairs: usize, his: &[&StreamingEq], at: &[usize]) -> Column {
+    fn column(
+        &mut self,
+        last: &[BinExt],
+        from: usize,
+        sc: &[GF2_64],
+        lg_pairs: usize,
+        his: &[&StreamingEq],
+        es: &[&[BinExt]],
+        phi: &PhiLut,
+        pows: &[BinExt; 320],
+        at: &[usize],
+    ) -> Column {
         let l_tab = self.dots(last, from);
         let h_len = l_tab.len();
         self.tau = par::fill_vec(h_len, BinExt::ZERO, 1 << 10, |off, part| {
@@ -413,7 +438,8 @@ impl<C: StageCoeffs + ?Sized> StageColumns for HostColumns<'_, C> {
         });
         let tau = &self.tau;
         let lanes = if his.is_empty() { Vec::new() } else { lane_evals_multi(h_len, 5, |w| tau[w / 5].0[w % 5].0, his) };
-        Column { last: l_tab[h_len - 1], lanes, at: at.iter().map(|&h| tau[h]).collect() }
+        let limbs = lanes.iter().zip(es).map(|(tl, e)| self.contracts(tl, e, phi, pows)).collect();
+        Column { last: l_tab[h_len - 1], limbs, at: at.iter().map(|&h| tau[h]).collect() }
     }
 
     fn fold(&mut self, beta: BinExt) {
@@ -486,6 +512,7 @@ pub fn run<S: StageColumns>(
     let phi = &PhiLut::new(pows);
     // A claim's `e[b'] = ep z_lo^b'`, the scalars its weight puts on the block positions.
     let es: Vec<Vec<BinExt>> = claims.iter().map(|c| c.banks[0].lo.iter().map(|&l| c.ep * l).collect()).collect();
+    let es_refs: Vec<&[BinExt]> = es.iter().map(Vec::as_slice).collect();
     // Gamma[b][b'] = sum_h p(h, b) W(h, b').
     let mut gamma = vec![BinExt::ZERO; kk * kk];
     for (c, e) in claims.iter().zip(&es) {
@@ -518,11 +545,10 @@ pub fn run<S: StageColumns>(
         let last = &f[m - 1];
         let from = last.iter().position(|&x| x != BinExt::ZERO).unwrap_or(kk);
         let lg_pairs = pairs.trailing_zeros() as usize;
-        let column = cols.column(last, from, sc, lg_pairs, &his, &word_blocks);
-        // Y_j[b'] from the lanes of tau's five limbs over z_hi.
+        let column = cols.column(last, from, sc, lg_pairs, &his, &es_refs, phi, pows, &word_blocks);
+        // Y_j[b'] from the contracted lanes of tau's five limbs over z_hi.
         let mut y_j = vec![BinExt::ZERO; kk];
-        for ((c, tl), e) in claims.iter().zip(&column.lanes).zip(&es) {
-            let limbs = cols.contracts(tl, e, phi, pows);
+        for (c, limbs) in claims.iter().zip(&column.limbs) {
             for (b2, y) in y_j.iter_mut().enumerate() {
                 let mut part = BinExt::ZERO;
                 for l in (0..5).rev() {
@@ -581,17 +607,22 @@ pub fn run<S: StageColumns>(
     // The folded tables at 2^(n-k): the weight's map psi_c = outside_c sum_b gk[b] phi(ep_c z_lo^b .)
     // of each claim, by its images of the basis.
     let (fk, gk) = (&f[0], &g[0]);
+    // The image of basis element v: the claim's scalars times it, phi over all of them in one
+    // batch, dotted with gk; the 320 images in parallel.
     let psis: Vec<([BinExt; 320], &StreamingEq)> = claims
         .iter()
         .zip(&his)
-        .map(|(c, &hi)| {
-            let images: [BinExt; 320] = core::array::from_fn(|v| {
+        .zip(&es)
+        .map(|((c, &hi), e)| {
+            let images = par::map_range(320, 4, |v| {
                 let mut basis = BinExt::ZERO;
                 basis.0[v / 64] = GF2_64(1u64 << (v % 64));
-                let img = gk.iter().zip(&c.banks[0].lo).fold(BinExt::ZERO, |acc, (&gb, &l)| acc ^ gb * phi.apply(c.ep * l * basis));
-                scaled(c.outside, img)
+                let prods: Vec<BinExt> = e.iter().map(|&x| x * basis).collect();
+                let mut ph = vec![BinExt::ZERO; prods.len()];
+                phi.apply_xor_slice(&prods, &mut ph);
+                scaled(c.outside, dot(gk, &ph))
             });
-            (images, hi)
+            (images.try_into().expect("320 images"), hi)
         })
         .collect();
     let adds = words.map(|ws| ws.weight(gk)).unwrap_or_default();
