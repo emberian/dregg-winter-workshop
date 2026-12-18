@@ -170,15 +170,15 @@ only where many independent signers are combined, which is section 3.2.
 
 | Item | Value | Source |
 | --- | --- | --- |
-| Slot | 400 ms (`Delta_block`) | Alpenglow v1.1 Table 10 (`~/paperbin/2025-alpenglow-whitepaper-v1.1.txt:2137-2160`) |
-| Finality | `min(delta_80%, 2 delta_60%)`; simulated median ~115 ms, last node < 270 ms (leader in Zurich) | v1.1 abstract; Figure 13 |
+| Slot | 200 ms (`Delta_block`; 400 ms in v1.1) | Alpenglow v1.2 Table 21 (`~/paperbin/2026-alpenglow-whitepaper-v1.2.txt:3191`) |
+| Finality | `min(delta_80%, 2 delta_60%)`; simulated median ~110 ms, last node < 200 ms (Figure 27); ~130 ms median with random leaders (Figure 28) | v1.2 |
 | Thresholds (stake-weighted) | fast-finalisation 80% of notarisation votes; notarisation, finalisation, skip 60% | v1.1 Section 2 tables |
 | Fault model | < 20% Byzantine plus up to 20% crashed ("20+20") | v1.1 abstract |
-| Validators | n ~ 1,500 assumed (~1,300 at writing), `n_max` = 2,000 | v1.1 Table 10 and line 2137 |
-| Epoch | 18,000 slots in the paper's table (mainnet's L is 432,000) | v1.1 Table 10, line 384 |
-| Votes per validator per slot | common case: notarise + finalise; Quantumglow reserves 9 one-time keys and 4 zero-bit commitments per slot | v1.1 Section 3.6; v1.2 Section 5.2 as read by sol.college |
-| BLS certificate today | 96 B aggregate + bitmap; notarisation cert 384 B at n = 1,500; aggregate ~1 ms, verify 0.3 to 0.5 ms | v1.1 Table 11; v1.2 comparison table (sol.college) |
-| Packet | QUIC datagram payload 1,160 B; signatures up to 1,120 B fit beside ~40 B of payload | v1.2 Section 5.1 (sol.college) |
+| Validators | n ~ 1,500 assumed, `n_max` = 2,000; "reality ... closer to n ≈ 750" | v1.2 L3178-3179, Table 21 |
+| Epoch | L = 18,000 slots; 432,000 "possible" | v1.2 Table 21 L3189-3192 |
+| Votes per validator per slot | common case: notarise + notar approval + finalise (1,036 + 1,036 + 76 B on the wire); 9 one-time keys and 4 zero-bit commitments reserved per slot (Anza's code: 14, adding a final approval) | v1.2 L3257-3262, Table 14 L2428-2432, Table 24; qkniep/alpenglow `src/crypto/ax.rs:47,72-75` |
+| BLS certificate today | notar and fast-final certs 368 B at n = 1,500; aggregate ~1 ms, verify 0.3 to 0.5 ms | v1.2 Table 22 L3217-3223, Table 12 L2329-2334 |
+| Packet | QUIC datagram payload 1,160 B; signatures up to 1,120 B fit beside ~40 B of payload | v1.2 L2267-2269, L2300-2303 |
 | Who verifies a certificate | validators (Pool), light clients and bridges, programs | our model: `panzk/lean/Solana/Consensus.lean`, `Votor.lean` |
 | Our captured data | 644 ranked voters (mainnet epoch 1117); a fast-finalisation certificate with 432 signers at 80.4% of stake; our light client proves today's BLS certificate in 0.8 to 1.3 s plus 69 s once per epoch | the root's captures; not re-derived here |
 
@@ -187,18 +187,30 @@ the Alpenglow paper assumes n ~ 1,500 and caps admission at `n_max` = 2,000 (v1.
 The only run reported is Anza's private prototype cluster: **ten machines, eight validators** (Sam
 Kim, Anza, "Solana's Post-Quantum Path In the AI Era", 2026-12-03, anza.xyz/blog/solanas-post-quantum-path-in-the-ai-era).
 
-**Ax as published** (Alpenglow white paper v1.2, Section 5.2, 2026-07-29, as summarised at
-sol.college; the v1.2 PDF is not on the authors' GitHub, which holds v1.0 and v1.1): Winternitz
-one-time signatures with target-sum encoding, 192-bit security, 24-byte public keys; at `w` = 32,
-target 781: 952 B signatures, sign 202 us, verify 7.5 us (Apple M4 Max), 1,000 verifications
-7.5 ms on one core; skip, skip-fallback and final votes and approvals sign a zero-bit message by
-opening one committed secret: 24 B. Per validator and 18,000-slot epoch: 13 x 18,000 x 24 B =
-5.36 MiB of one-time public keys, sent to every validator ahead of the epoch and checked against one
-root per validator on chain (19-level tree). Merkle paths are omitted on the wire; one-time-key
-reuse is mapped to equivocation. Certificates are local events (weak certs from votes or 20%
-approvals; strong certs from 60% approvals). Consequences: each validator stores n x 5.36 MiB per
-epoch (3.4 GiB at 644, 10.5 GiB at 2,000; 24x that at mainnet's epoch length), and nothing
-portable certifies finality to anyone outside the validator set.
+**Ax as published** (Alpenglow white paper v1.2, Section 5.2, 2026-07-29, linked from Anza's
+Quantumglow post of 2026-07-30; `~/paperbin/2026-alpenglow-whitepaper-v1.2.{pdf,txt}`, lines below are
+of the .txt; Anza's implementation is github.com/qkniep/alpenglow branch
+`stack/qkniep/qkniep/wots-ax/...` at 6e8cf86104): Winternitz one-time signatures with target-sum
+encoding, 192 bits, "24 byte public keys and NIST category 3" (L2386-2389); `w` = 32, target 781,
+about 2^14 grinding steps (L2393-2412); 39 chains (`wots.rs:45`); 952 B signatures (13 B randomness,
+3 B counter, 39 x 24 B), sign 202 us, verify 7.5 us on an Apple M4 Max (L2395, L2407). The paper
+names no hash ("e.g., SHA256", L553); Anza's code uses SHA-256 truncated to 24 B, one compression a
+chain step (`wots.rs:26-30`): 446 compressions a verification. Skip, skip-fallback and final votes and
+skip approvals open a committed secret: 24 B (L2422-2426). Each validator sends all 13 L one-time
+keys to every other validator before the epoch: 13 x 18,000 x 24 B = 5,616,000 B (L2475-2482), one
+root per validator on chain; Merkle paths are omitted on the wire and validators cache the keys
+(L2498-2505). Certificates are local events: weak certs from votes or 20% approvals, strong certs
+from 60% approvals (Def 59-64, L2715-2785); "Quantumglow does not use any aggregate signature
+scheme" (L2695). A finalisation proof for a party outside the validator set is defined (L2977-2985,
+Lemma 73): the votes themselves, each "accompanied with the OTS public key and the Merkle path to the
+on-chain root", O(n) in size; no message carries it and nothing retains or commits votes.
+
+Ax's floor at n = 644 (the paper's own counting, 13 keys a slot): each validator receives 1,383,312 B
+of votes a 200 ms slot in the common case (55 Mbit/s), verifies 2n full votes (563,500 calls of our
+Keccak count, 575,092 SHA-256 compressions in Anza's: ~9.7 ms of a core at 7.5 us), and stores
+n x 5,616,000 B = 3.62 GB of one-time keys an epoch (86.8 GB at 432,000 slots). Outside the validator
+set, the 432-signer fast-finalisation certificate is 619-754 KB of votes with keys and paths and
+196,560 Keccak permutations (214,704 SHA-256 compressions) to check, per slot.
 
 **SIMD-0772** (draft, Li and Sekar, created 2026-10-16, PR #772 opened 2026-12-16): opt-in
 ML-DSA-44 *finalisation* votes after Alpenglow finality, 2,420 B each in three datagram chunks;
@@ -211,7 +223,7 @@ both `E` and `E+1`; no aggregation; validators keep their last post-quantum vote
 | --- | --- |
 | C1 | A vote fits one packet: signature at most 1,120 B with its ~40 B payload. |
 | C2 | Consensus latency unchanged: a vote is verified on receipt in microseconds; the certificate *event* forms as soon as threshold stake has voted (fast path ~100 to 150 ms). |
-| C3 | A portable certificate for light clients, bridges and programs, produced within a slot (400 ms) or a stated small lag, verifiable on chain inside Solana's per-transaction budget. |
+| C3 | A portable certificate for light clients, bridges and programs, produced within a few slots (200 ms each) or a stated small lag, verifiable on chain inside Solana's per-transaction budget. |
 | C4 | Robust at 20% Byzantine plus 20% crashed: no subset outside the voters can block it; it uses whichever stake voted. |
 | C5 | No trusted dealer; per-validator keys; per-epoch rotation by an on-chain root. |
 | C6 | Key bandwidth and storage no worse than Ax. |
@@ -235,10 +247,9 @@ voted. **D1 cannot pass C2, C4 or C5 at any measured or plausible rate.** It sta
 technique (section 3.1).
 
 **D2. Individual votes aggregated by a proof as the consensus certificate.** Any prover adds
-hundreds of milliseconds to a path whose budget is ~115 ms. leanVM, the fastest published
-aggregator, proves 1,300 Keccak leanXMSS signatures in 0.746 s on an M4 Max CPU
-(github.com/leanEthereum/leanVM README, commit 029b584a0d, 2026-12-17): 644 would be ~0.37 s,
-2,000 ~1.15 s. **D2 cannot meet Alpenglow's finality latency.** This is Quantumglow's own
+hundreds of milliseconds to a path whose budget is ~110 ms. leanVM proves 644 leanXMSS
+signatures in 0.547 s on 16 threads of persvati (section 3.2(e)); Binary Jolt reports 1,300 in
+1.89 s on an M5 Max against leanVM's 1.10 s. **D2 cannot meet Alpenglow's finality latency.** This is Quantumglow's own
 conclusion and we agree with it.
 
 **D3. Hybrid: Ax-shaped individual votes for consensus, plus a proof certificate within the slot
@@ -308,78 +319,74 @@ upgrade, with the measured proof-cost ratio as the argument. Measured 2026-12-18
 the 12-round permutation halves our GKR run but its opening currently costs 8x the 24-round one's,
 so today TurboSHAKE gives no saving in our prover; the argument waits on that fix.
 
-#### (e) The certificate as a proof: measured on one box, then projected
+#### (e) The certificate as a proof: measured
 
-Measured 2026-12-17/18 on persvati (24 threads; load 1 to 9, recorded per run in
-`persvati:~/mdpool/qsag/run-*.log`); leanVM at commit 029b584a0d, MIT/Apache-2.0, built with its
-own `target-cpu=native` (the `base` tier is the native build), cloned under `~/mdpool/qsag/leanvm`.
+Measured 2026-12-18 on persvati (AMD Ryzen AI 9 HX PRO 370): one-core runs on its isolated Zen 5
+core at 4.0 GHz (`bench-mode exec`), 16-thread runs on its 16 Zen5c CPUs (load 1 to 15 recorded per
+run), measure-profile binaries (no debug assertions), logs `persvati:~/mdpool/qsag/runs/`. Ours at
+HEAD 450362f90 (Keccak-GKR with the constant-tail prover, 016de17d6; the wiring prover of 450818ca7);
+leanVM at 029b584a0d with its own `target-cpu=native` build. `dsig-agg` tests
+`qax_certificate_bench` (`QAX_BENCH`, `DSIG_QAX_TRACE` stages) and example `bench_leanxmss`.
 
-| Workload | leanVM | ours | Ratio |
-| --- | ---: | ---: | ---: |
-| 2^18 Keccak-f[1600] permutations, GKR + commitment + opening, all threads | **474.9 ms** (1.81 us/perm; layers 353.6 ms), 287 KiB, verify 7.3 ms | **4.03 s** at rate 1/2 (15.4 us/perm; GKR run 13.3 us), 1.21 MB; 4.74 s at rate 1/8, 292 KB (`arx_floor_bench`, Everyday80) | **8.5x** |
-| 2^16 permutations, all threads | 146 ms | 1.07 s (rate 1/8) | 7.3x |
-| 2^16 permutations, one thread | - | 6.32 s (96.5 us/perm) | - |
-| 2^16 Keccak-p[1600, 12] (TurboSHAKE), one thread | - | 6.72 s: the GKR run halves (82.3 to 43.0 us) but the opening grows (6.6 to 52.2 us) | - |
-| 644 leanXMSS signatures aggregated (log-inv-rate 2) | **0.597 s**, 243 KiB, verify 14.1 ms; one thread 3.95 s; 24 threads 0.81 s | requested (`dsig-agg` example `bench_leanxmss`, the same scheme verified by our wired Keccak-GKR) | - |
-| 2,000 leanXMSS signatures | **1.97 s**, 239 KiB, verify 19.8 ms, 7.3 GiB peak | - | - |
-| qAx certificate, epoch 1117, all 644 sign, `ax192` Keccak-256 (293,020 permutations, padded 2^19), Qrom128 | - | 24 threads **8.65 s**, 1 core **43.6 s**; 722,488 B (hints 20,608, GKR 109,776, opening 588,664, wiring 3,440); verify 0.218 s (1 core 0.265 s); 10.6 GB peak | vs ~0.53 s projected for leanVM: ~16x |
-| same, Classical128 | - | 24 threads 8.89 s; 558,992 B; verify 0.214 s | - |
-| same, fast-finalisation bitmap (432 signers, 80.4%; 196,560 permutations, padded 2^18) | - | 24 threads **4.77 s**, 1 core **22.8 s**; 662,344 B; verify 0.157 s (1 core 0.169 s) | - |
-| same, all 644, `q160` Keccak-256 (142,324 permutations, padded 2^18) | - | 24 threads **4.49 s**; 670,408 B; verify 0.108 s | - |
-| same, all 644, `ax192` TurboSHAKE256 (12-round GKR) | - | 24 threads **6.09 s**; 665,800 B (GKR 55,536); verify 0.220 s | - |
-| 1,300 leanXMSS (their README's size) | 1.40 s on persvati (0.746 s on their M4 Max) | - | - |
+The same workload, 644 leanXMSS aggregated, at the same accounting (128 bits round by round at the
+Johnson radius, grinding credited: leanVM's README "128-bit ROM (64-bit QROM), no proximity gap
+conjecture", `verifier/src/whir.rs` 223 level-0 queries at rate 1/2 with 17 grinding bits; ours
+`BinTarget::Common128`):
 
-What this decides: at the Keccak permutation, the unit every hash-based vote certificate is made
-of, leanVM's prover is about 8.5x faster than ours on the same cores, and the gap is in the GKR
-layers, not the commitment. A 644-vote certificate of Ax-shaped votes (293,020 permutations,
-`Solana.QAx`) would take ours about 4.5 s and leanVM's about 0.53 s by these rates; measured
-end to end (qax-cert, 2026-12-18, `dsig-agg` test `qax_certificate_bench`, persvati, 24-thread runs
-at load 3 to 16 with bench mode off, 1-core runs under `bench-mode exec --cpu 1` at 4.0 GHz) it
-takes 8.65 s, because the table pads 293,020 permutations to 2^19 and the wiring and opening are
-on top. The verifier (0.22 s) is mostly the serial layout of 288,512 calls and their wiring
-statement, linear in the signers. **We do not
-lead.** The 12-round permutation, which should halve our cost, does not yet: its opening path
-costs 8x the 24-round one's (reported to `arxfloor`, bus 2026-12-18). Both points went to the
-`arxfloor` seat with what leanVM's Keccak GKR does differently (a state committed every 12 rounds,
-RMFE packing of 16 ANDs into one product over a degree-23 binary polynomial, GFNI/CLMUL kernels,
-a 192-bit tower field).
+| Prover | 1 core | 16 threads | Bytes | Verify |
+| --- | ---: | ---: | ---: | ---: |
+| leanVM, rate 1/4 | 2.78 s | 0.547 s | 243.2 KiB | 12-15 ms |
+| leanVM, rate 1/2 | - | 0.442 s | 335.6 KiB | 17 ms |
+| ours, Offchain row (119,784 permutations, 186 a signature) | 3.63 s | 1.46 s | 576,008 B | 89-123 ms |
+| ours, Chain row | 8.27 s | 2.66 s | 324,184 B | 89-123 ms |
 
-Projected from those measured rates (the hash share only; the wiring and the stake tally are not in it):
+leanVM's leanXMSS is its 160-bit variant (n = 20, `w` = 4, 80 chains, one 32-level tree, ~2.3 KB
+signatures, 2^16.36 Keccak calls for 644); ours is the two-layer EthLib leanXMSS (186 permutations a
+signature). The 16-thread leanXMSS row predates the wiring prover of 450818ca7.
 
-Calls per certificate = signers x calls per vote (`Solana.QAx.callsCertificate`): all 644 sign
-with `ax192`: 293,020; with `q160`: 142,324. At 2,000: 910,000 and 442,000.
+qAx certificates of epoch 1117 (644 voters, all signing unless noted), 16 threads, 2 reps:
 
-| Prover, rate per permutation measured on persvati (24 threads) | 644, `ax192` | 644, `q160` | 2,000, `q160` |
-| --- | ---: | ---: | ---: |
-| leanVM Keccak GKR, 1.81 us | ~0.53 s | ~0.26 s | ~0.80 s |
-| ours, Keccak-f KeccakCo, 15.4 us | ~4.5 s | ~2.2 s | ~6.8 s |
-| ours, BLAKE3 ArxCo, 17.7 us (2^16, rate 1/8; a BLAKE3 qAx would make about twice the calls of `ax192`'s Keccak-256 count for the leaf compression only) | ~5.2 s | ~2.5 s | ~7.8 s |
-| Hem / QSAGIVC2 (Poseidon2 Jorts, 9950X), from 18.0 s at 256 leaves | ~45 s | - | ~140 s |
-| our BLS certificate today (root's figure) | 0.8 to 1.3 s + 69 s per epoch | | |
+| Vote, hash, tier, destination | Permutations | Prove | Bytes | Verify |
+| --- | ---: | ---: | ---: | ---: |
+| `ax192` Keccak Qrom128 Offchain, 2026-12-17 (24 threads, debug assertions, 2^19 padded) | 293,020 | 8.65 s | 722,488 | 0.218 s |
+| `ax192` Keccak common128 Offchain | 293,020 | 3.2-3.4 s | 675,216 | 0.24-0.30 s |
+| `ax192` Keccak common128 Chain | 293,020 | 6.7-7.5 s | 360,592 | 0.24-0.36 s |
+| fast-finalisation bitmap (432 signers, 80.4%) `ax192` common128 Offchain | 196,560 | 2.1-2.4 s | 623,728 | 0.17-0.25 s |
+| `q160` TurboSHAKE everyday80 Chain | 142,324 | 3.0-3.4 s | 371,016 | 0.12-0.18 s |
+| `q128` Keccak common128 Offchain | 56,672 | 0.62-0.71 s | 513,760 | 52-80 ms |
+| `q128` Keccak common128 Chain | 56,672 | 1.00-1.10 s | 302,952 | 54-73 ms |
+| `q128` TurboSHAKE common128 Chain | 56,672 | 0.90-1.07 s | 250,920 | 64-75 ms |
+| robust: 19 voters send nothing, 21 a changed vote (each group under 1/5 of stake); 604 included at 60.00%; 4/5 refused | 274,820 | 8.9 s | 357,336 | 0.27 s |
 
-Reading: with our prover as it is, a qAx certificate does not fit in a slot at 644 votes; with
-leanVM's Keccak rate it would (0.26 to 0.53 s), and at 2,000 it would need one to two slots. The
-prover rate, not the signature, is what stands between us and Solana's 400 ms; Hem is two orders of
-magnitude off and is not the engine for this. Where we
-can still lead: proof size if a smaller opening tier holds for this statement, a vote that fits
-Solana's packet (leanXMSS does not), the Solana-native verifier path and key reuse (treasury,
-migration), and a Lean statement tying the certificate to Votor's quorum (`Solana.QAx`).
+One core, `ax192` Keccak common128 Offchain (before 450818ca7): 11.05 s, of which the GKR, commitment
+and opening 8.28 s (28 us a permutation) and the wiring 2.62 s. The GPU path (hbox, RX 6750 XT, proof
+bytes identical to the CPU's) runs the GKR, commitment and opening of `ax192` in 1.8-2.2 s and of
+`q128` in 0.35-0.50 s; the box's CPU was at load 40-58, so its end-to-end times are not given.
+
+What the numbers say: the gap to leanVM was mostly parameterisation and the wiring prover, not the
+Keccak arithmetic: at matched accounting we are 1.3x leanVM's one-core time and 2.7x its 16-thread
+time on its own workload, before the wiring change. The vote parameters are the largest lever left:
+`q128` (`Solana.QAx.q128`, 88 calls a vote, 1,032 B on the wire) proves 644 votes in 0.62-0.71 s,
+against `ax192`'s 455 calls. Its 128-bit digest and 16-byte values match the common128 tier;
+`ax192` keeps Ax's 192 bits and costs 5x the permutations. The verifier is still linear in the
+signers' calls (0.2-0.3 s at `ax192`, mostly the wiring's layout); the GKR and opening verify in
+7-10 ms.
 
 #### (f) The literature table
 
 | Scheme | Vote / sig | Certificate at 644 / 2,000 | Sign | Aggregate at 644 / 2,000 | Verify | Assumptions, state | Source |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | BLS (Alpenglow today) | 96 B | 96 B + bitmap (384 B cert at 1,500) | fast | ~1 ms | 0.3 to 0.5 ms | pairings (not post-quantum), stateless | v1.1 Table 11; v1.2 table |
-| Ax (Quantumglow) | 952 B; 24 B zero-bit | none on wire; external: ~0.93 / 2.9 MB of votes + paths | 202 us | none | 7.5 us per vote | hash; one-time keys, reuse = equivocation; 5.36 MiB keys/validator/epoch | v1.2 Sec. 5.2 (sol.college) |
+| Ax (Quantumglow) | 952 B; 24 B zero-bit | none on wire; external: votes + keys + paths, 619-754 KB for the 432-signer certificate | 202 us | none | 7.5 us per vote | hash (SHA-256 in Anza's code); one-time keys, reuse = equivocation; 5.36 MiB keys/validator/epoch | v1.2 Sec. 5.2 |
 | ML-DSA-44 (SIMD-0772) | 2,420 B (3 datagrams) | set of votes with 60% in E and E+1; up to 1.6 / 5.0 MB | fast | none | fast per vote | module lattices; durable last-vote record | SIMD-0772 draft |
-| leanMultisig / leanVM (leanXMSS) | 2,404 B (our implementation of its vectors) | 243 KiB at 644 | - | **0.597 / 1.97 s measured on persvati** (0.746 s at 1,300 on M4 Max) | 14 / 20 ms | hash + proof system; stateful XMSS | leanVM README; section 3.2(e) |
+| leanMultisig / leanVM (leanXMSS-160) | ~2.3 KB | 243 KiB at 644 | - | 644: 0.547 s at 16 threads, 2.78 s one core (persvati); 2,000: 1.97 s (all threads) | 12-20 ms | hash + proof system; stateful XMSS | leanVM README; section 3.2(e) |
 | Lemur | ~78 KB | ~185 KB at ~1,000 | - | ~1 s | ~15 ms | lattice | v1.2 table |
 | Falcon-512 + LaZer | 666 B | ~70 KB at ~1,000 | - | ~500 ms | ~250 ms | lattice | v1.2 table |
 | Aker (threshold FIPS 205) | 17,088 B (128f) | one signature per quorum | 0.76 to 2.09 s for 2 parties at 2.3 ms RTT | N-of-N, interactive | FIPS 205 verify | Tinier, abort; stateful variants 2^31 to 2^39 | this paper |
 | Threshold FHE (Cheon et al.) | standard | one signature | ~4 min, 8 GPUs (256f) | - | standard | semi-honest, lattice | as cited by Aker |
 | Garbled circuits (Cozzo-Smart; KKV) | standard | one signature | >= 85 min; > 5 h | - | standard | estimates | as cited by Aker |
 | Hem / QSAGIVC2 (ours) | 4,172 to 4,776 B Jorts | ~0.8 MB | ~1 ms (2-of-3 prepared) | ~45 / ~140 s | 35 ms | Poseidon2; stateful | `qsag/docs/PERFORMANCE.md` |
-| qAx + our prover (`dsig_agg::qax`) | 944 to 1,112 B; 24 B zero-bit | 0.56 to 0.72 MB at 644 (measured) | Ax-like | 644: 8.65 s `ax192`, 4.49 s `q160`, 4.77 s for the 432-signer fast bitmap (24 threads, measured); 2,000 not measured | 0.11 to 0.22 s | hash + our proof system; Ax's state rule | measured on persvati, section 3.2(e) |
+| qAx + our prover (`dsig_agg::qax`) | 1,032 B (`q128`) to 952 B (`ax192`); 24 B zero-bit | 251-360 KB at 644 (Chain rows) | Ax-like | 644, 16 threads: `q128` 0.62-1.10 s, `ax192` 3.2-7.5 s (measured); 2,000 not measured | 52 ms to 0.36 s | hash + our proof system; Ax's state rule | section 3.2(e) |
 
 #### (g) What the Lean must say
 
