@@ -25,9 +25,13 @@ whenever the two states' views (`BlockLog.view`) agree at the key the instructio
 * `transfer_reState`: a message's value transfer reads the world's state only at the caller's and
   the recipient's nonce, balance and code (`AcctEq`), and leaves `xferSt`.
 
-Not yet stated in this form: a call child's entry (`enter`: the transfer above, then a precompile's
-run and `settle`), its settlement (`settle` of a finished call reads the recipient's emptiness,
-`recordTouch`, a read `Tree.acc` does not yet record) and the caller's resumption (`resumeCaller`).
+* `enter_re`: entering a call child reads the world's state only at its transfer's accounts and, for
+  a precompile, where its settlement does; `runPrecompile_re`: a precompile reads nothing of it.
+* `settle_re`, `SettleAgree`: a call's settlement reads whether its recipient exists and is empty
+  (a finished child's touch; a failed child's RIPEMD-160 flag). Existence is a fact of Jaune's state
+  map that the view (`BlockLog.view`) does not show, so it is a condition of its own, not a read.
+* `resumeCaller_re`: the caller's resumption reads nothing of the world's state; it takes the
+  child's world after a success and the checkpoint's after a failure.
 -/
 
 namespace Dreggference.Evm.Sym
@@ -480,5 +484,192 @@ theorem transfer_reState (m : Message) (w : World) (S : State)
   · simp only [hx, ↓reduceIte]
 
 #assert_std_axioms acctEq_of_view acctEq_setBalance transfer_reState
+
+/-! ## The caller's resumption -/
+
+/-- A settled result with the state of the world it hands back (a success's) replaced by `S`. -/
+def reRes (S : State) : Frame.Result → Frame.Result
+  | .success out gl sg w sub tr => .success out gl sg { w with state := S } sub tr
+  | r => r
+
+/-- A resumption's outcome with the world's state of the frame state it carries replaced by `S`. -/
+def reResume (S : State) : Except (Except Fault Frame.Exit) Frame.State → Except (Except Fault Frame.Exit) Frame.State
+  | .ok s => .ok (reState S s)
+  | .error (.ok (.halted reason s)) => .error (.ok (.halted reason (reState S s)))
+  | e => e
+
+theorem reRes_failed (S : State) (r : Frame.Result) : (reRes S r).failed = r.failed := by
+  cases r <;> rfl
+
+/-- **The caller's resumption reads nothing of the world's state.** Without state gas, resuming a
+caller whose checkpoint's world has the state `S` with a result whose world has the state `S'`
+ends as resuming with the original checkpoint and result does, with the world's state `S'` after a
+success and `S` after a failure. -/
+theorem resumeCaller_re {rules : ForkRules} (hsg : rules.stateGas = none) (child : Frame) (p : Pending)
+    (O S S' : State) (r : Frame.Result) :
+    resumeCaller rules ⟨reMsg O child.message, reState S child.checkpoint⟩ p (.ok (reRes S' r)) =
+      reResume (if r.failed then S else S') (resumeCaller rules child p (.ok r)) := by
+  have hsome : rules.stateGas.isSome = false := by rw [hsg]; rfl
+  have hfin : ∀ r' m, finishTarget p.target (reRes S' r') m = finishTarget p.target r' m := by
+    intro r' m; cases r' <;> (try rfl) <;> (unfold finishTarget; cases p.target <;> rfl)
+  unfold resumeCaller resume
+  simp only [hsome, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, hfin]
+  cases r with
+  | success o gl sg w sub tr =>
+    have e2 : (Frame.Result.success o gl sg ⟨S', w.transientStorage, w.storageWrites⟩ sub tr).trail = tr := rfl
+    simp only [reRes, Frame.Result.failed, Bool.false_eq_true, ↓reduceIte]
+    simp only [e2]
+    by_cases hl : (absorbMeters rules p child.checkpoint.machine
+        (.success o gl sg ⟨S', w.transientStorage, w.storageWrites⟩ sub tr)).stack.length < 1024
+    · have hl' : (absorbMeters rules p child.checkpoint.machine (.success o gl sg w sub tr)).stack.length < 1024 := hl
+      simp only [hl, hl', ↓reduceIte, reResume, reState]; rfl
+    · have hl' : ¬ (absorbMeters rules p child.checkpoint.machine (.success o gl sg w sub tr)).stack.length < 1024 := hl
+      simp only [hl, hl', ↓reduceIte, reResume, reState]; rfl
+  | revert o gl sg tr =>
+    by_cases hl : (absorbMeters rules p child.checkpoint.machine (.revert o gl sg tr)).stack.length < 1024 <;>
+      simp only [reRes, Frame.Result.failed, ↓reduceIte, hl, reResume, reState] <;> rfl
+  | halt rs sg tr =>
+    by_cases hl : (absorbMeters rules p child.checkpoint.machine (.halt rs sg tr)).stack.length < 1024 <;>
+      simp only [reRes, Frame.Result.failed, ↓reduceIte, hl, reResume, reState] <;> rfl
+
+#assert_std_axioms resumeCaller_re
+
+/-! ## A child's settlement -/
+
+/-- A frame's exit with the world's state of the frame state it carries replaced by `S`. -/
+def reExit (S : State) : Frame.Exit → Frame.Exit
+  | .finished out s => .finished out (reState S s)
+  | .reverted out s => .reverted out (reState S s)
+  | .halted h s => .halted h (reState S s)
+
+/-- **Where a call's settlement reads the world's state**, for a child whose checkpoint's world has
+the state `Sc` and whose exit's world has the state `S` in place of their own: a finished child
+records a touch of its recipient when that account exists and is empty in the world it finished
+in; a failed child sets the RIPEMD-160 flag when its recipient exists and is empty in the world it
+was entered on (read only for RIPEMD-160's address under the touched-account sweep). Existence is
+a fact of Jaune's state map that the view does not show. -/
+def SettleAgree (child : Frame) (Sc S : State) : Frame.Exit → Prop
+  | .finished _ s => accountExistsAndIsEmpty S child.message.context.recipient ↔
+      accountExistsAndIsEmpty s.world.state child.message.context.recipient
+  | _ => accountExistsAndIsEmpty Sc child.message.context.recipient ↔
+      accountExistsAndIsEmpty child.checkpoint.world.state child.message.context.recipient
+
+/-- **A call's settlement reads the world's state only where `SettleAgree` says.** Settling a call
+child whose checkpoint and exit carry the world's states `Sc` and `S`, in a context with the
+original state `O`, gives the settled result of the original child and exit with the success's
+world's state `S`. -/
+theorem settle_re {child : Frame} (hk : child.message.kind = .call) (O Sc S : State) (x : Frame.Exit)
+    (h : SettleAgree child Sc S x) :
+    Jaune.settle ⟨reMsg O child.message, reState Sc child.checkpoint⟩ (reExit S x) =
+      (Jaune.settle child x).map (reRes S) := by
+  have hk' : (reMsg O child.message).kind = .call := hk
+  have hent : (⟨reMsg O child.message, reState Sc child.checkpoint⟩ : Frame).enteredWorld.state = Sc := by
+    simp only [Frame.enteredWorld, hk']; rfl
+  have hent0 : child.enteredWorld.state = child.checkpoint.world.state := by
+    simp only [Frame.enteredWorld, hk]
+  cases x with
+  | finished out s =>
+    simp only [SettleAgree] at h
+    simp only [Jaune.settle, reExit, hk, hk', Except.map]
+    show Except.ok (Frame.Result.ofSuccess out ((reState S s).recordTouch _ true _)) = _
+    simp only [Frame.State.recordTouch, Frame.State.withSubstate, reState, Frame.Result.ofSuccess, reRes]
+    rw [show (reMsg O child.message).context.recipient = child.message.context.recipient from rfl,
+      show (reMsg O child.message).context.block = child.message.context.block from rfl]
+    simp only [h]
+  | reverted out s =>
+    simp only [SettleAgree] at h
+    have hd : decide (accountExistsAndIsEmpty Sc child.message.context.recipient) =
+        decide (accountExistsAndIsEmpty child.checkpoint.world.state child.message.context.recipient) := by
+      by_cases h1 : accountExistsAndIsEmpty child.checkpoint.world.state child.message.context.recipient
+      · rw [decide_eq_true h1, decide_eq_true (h.mpr h1)]
+      · rw [decide_eq_false h1, decide_eq_false (fun h2 => h1 (h.mp h2))]
+    simp only [Jaune.settle, reExit, Except.map, reRes]
+    rw [hent, hent0, show (reMsg O child.message).context.recipient = child.message.context.recipient from rfl,
+      show (reMsg O child.message).context.block = child.message.context.block from rfl, hd]
+    rfl
+  | halted r s =>
+    simp only [SettleAgree] at h
+    have hd : decide (accountExistsAndIsEmpty Sc child.message.context.recipient) =
+        decide (accountExistsAndIsEmpty child.checkpoint.world.state child.message.context.recipient) := by
+      by_cases h1 : accountExistsAndIsEmpty child.checkpoint.world.state child.message.context.recipient
+      · rw [decide_eq_true h1, decide_eq_true (h.mpr h1)]
+      · rw [decide_eq_false h1, decide_eq_false (fun h2 => h1 (h.mp h2))]
+    simp only [Jaune.settle, reExit, Except.map, reRes]
+    rw [hent, hent0, show (reMsg O child.message).context.recipient = child.message.context.recipient from rfl,
+      show (reMsg O child.message).context.block = child.message.context.block from rfl, hd]
+    rfl
+
+#assert_std_axioms settle_re
+
+/-! ## Entering a child -/
+
+/-- An entry with its running frame's world's state replaced by `S` and its context's original
+state by `O`, and a settled success's world's state by `S`. -/
+def reEntry (O S : State) : Frame.Entry → Frame.Entry
+  | .run cr => .run ⟨cr.pc, reCtx O cr.context, reState S cr.state⟩
+  | .done r => .done (r.map (reRes S))
+
+theorem reMsg_transfer (O : State) (m : Message) (w : World) : (reMsg O m).transfer w = m.transfer w := rfl
+
+/-- A precompile reads nothing of the world's state: its input is the call data, the gas left and
+the fork. -/
+theorem runPrecompile_re (O S : State) (cr : Frame.Running) (a : Address) :
+    runPrecompile ⟨cr.pc, reCtx O cr.context, reState S cr.state⟩ a = (runPrecompile cr a).map (reExit S) := by
+  unfold runPrecompile Frame.Exit.ofPrecompileResult
+  simp only [Frame.Running.precompileInput, reCtx, reState, Frame.State.gasLeft]
+  generalize Precompile.run _ a = res
+  cases res with
+  | ok c o => rfl
+  | error r c => cases r <;> rfl
+
+/-- **Entering a call child reads the world's state only at its value transfer's accounts, and a
+precompile's settlement where `SettleAgree` says.** For a call child whose checkpoint's world has
+the state `Sc` and whose context has the original state `O`: unless the child's value transfer
+fails, the child is entered as the original child is, with the world's state the transfer leaves on
+`Sc` (`xferSt`) and the original state `O`; a precompile settles as the original's, with that
+world's state. Who discharges the hypotheses: `hc`, `hr` the read/write table (the transfer's
+account reads, `xferAcc`); `hpre` a precompile child's settlement (`settle_re`). -/
+theorem enter_re {child : Frame} (hk : child.message.kind = .call) (O Sc : State)
+    (hc : child.message.transfersValue ∧ child.message.context.value ≠ 0 →
+      AcctEq Sc child.checkpoint.world.state child.message.context.caller)
+    (hr : child.message.transfersValue ∧ child.message.context.value ≠ 0 →
+      AcctEq Sc child.checkpoint.world.state child.message.context.recipient)
+    (hpre : ∀ w a x, child.message.transfer child.checkpoint.world = .ok w →
+      runPrecompile (Frame.entered child child.startState w) a = .ok x →
+      SettleAgree child Sc (xferSt child.message Sc) x) :
+    enter ⟨reMsg O child.message, reState Sc child.checkpoint⟩ =
+      reEntry O (xferSt child.message Sc) (enter child) := by
+  have hk' : (reMsg O child.message).kind = .call := hk
+  unfold enter enterWith
+  simp only [Frame.enteredWorld, hk, hk']
+  rw [reMsg_transfer, show (reState Sc child.checkpoint).world = { child.checkpoint.world with state := Sc } from rfl,
+    transfer_reState _ _ Sc hc hr]
+  cases ht : child.message.transfer child.checkpoint.world with
+  | error f => rfl
+  | ok w =>
+    have hrun : Frame.entered ⟨reMsg O child.message, reState Sc child.checkpoint⟩
+        (Frame.startState ⟨reMsg O child.message, reState Sc child.checkpoint⟩)
+        { w with state := xferSt child.message Sc } =
+        ⟨(Frame.entered child child.startState w).pc, reCtx O (Frame.entered child child.startState w).context,
+          reState (xferSt child.message Sc) (Frame.entered child child.startState w).state⟩ := rfl
+    dsimp only
+    rw [hrun, show (reMsg O child.message).codeAddress = child.message.codeAddress from rfl,
+      show (reMsg O child.message).disablePrecompiles = child.message.disablePrecompiles from rfl,
+      show (reMsg O child.message).context.block = child.message.context.block from rfl]
+    cases hca : child.message.codeAddress with
+    | none => rfl
+    | some a =>
+      dsimp only
+      split
+      · rw [runPrecompile_re]
+        simp only [reEntry]
+        cases hp : runPrecompile (Frame.entered child child.startState w) a with
+        | error f => rfl
+        | ok x =>
+          show Frame.Entry.done (Jaune.settle _ (reExit _ x)) = Frame.Entry.done ((Jaune.settle child x).map (reRes _))
+          rw [settle_re hk O Sc _ x (hpre w a x ht hp)]
+      · rfl
+
+#assert_std_axioms runPrecompile_re enter_re
 
 end Dreggference.Evm.Sym
