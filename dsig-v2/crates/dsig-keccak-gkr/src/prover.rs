@@ -431,6 +431,9 @@ fn pack_fold(trace: &Trace, shape: Shape, seg: usize, rest: &[BinExt]) -> Vec<Bi
     let pack = shape.pack();
     let eq = eq_table(rest);
     let per_seg = eq.len();
+    if pack == 16 && per_seg % 8 == 0 {
+        return pack_fold_octets(trace, seg, &eq);
+    }
     let mask = if pack == 64 { u64::MAX } else { (1u64 << pack) - 1 };
     let mut out = vec![BinExt::ZERO; pack * ROWS];
     // Positions in chunks, every pack per chunk: the chunks are disjoint columns of `out`.
@@ -458,4 +461,108 @@ fn pack_fold(trace: &Trace, shape: Shape, seg: usize, rest: &[BinExt]) -> Vec<Bi
         }
     }
     out
+}
+
+/// [`pack_fold`] for packs of sixteen, eight packs (two blocks) at a time: for each position and
+/// place `i`, the eight packs' bits at `i` form a byte (the even or odd bytes of the two words,
+/// compacted and bit-transposed), which a table of the eight packs' `eq` sums looks up.
+fn pack_fold_octets(trace: &Trace, seg: usize, eq: &[BinExt]) -> Vec<BinExt> {
+    let per_seg = eq.len();
+    let octets = per_seg / 8;
+    let tasks = octets.min(4 * par::threads()).max(1);
+    let f = par::fold_range(
+        tasks,
+        1,
+        || (vec![BinExt::ZERO; 16 * ROWS], [BinExt::ZERO; 256]),
+        |(mut f, mut lut), t| {
+            for o in (t * octets / tasks)..((t + 1) * octets / tasks) {
+                let e = &eq[8 * o..8 * o + 8];
+                for v in 1usize..256 {
+                    lut[v] = lut[v & (v - 1)] ^ e[v.trailing_zeros() as usize];
+                }
+                // Packs `seg per_seg + 8 o ..`: instances `16` times that, blocks `2 (..)`.
+                let b0 = (16 * (seg * per_seg + 8 * o)) / 64;
+                let (w0s, w1s) = (trace.block(b0, 0), trace.block(b0 + 1, 0));
+                for j in 0..STATE_BITS {
+                    let (w0, w1) = (w0s[j], w1s[j]);
+                    for h in 0..2 {
+                        // Byte `k` of `x`: pack `k`'s places `8 h .. 8 h + 8`.
+                        let x = compact_even(w0 >> (8 * h)) | compact_even(w1 >> (8 * h)) << 32;
+                        let t = transpose8(x);
+                        for i in 0..8 {
+                            f[(8 * h + i) * ROWS + j] ^= lut[(t >> (8 * i)) as usize & 0xff];
+                        }
+                    }
+                }
+            }
+            (f, lut)
+        },
+        |(mut a, l), (b, _)| {
+            for (x, y) in a.iter_mut().zip(&b) {
+                *x ^= *y;
+            }
+            (a, l)
+        },
+    );
+    f.0
+}
+
+/// The even bytes of `w` in the low four bytes.
+#[inline(always)]
+fn compact_even(w: u64) -> u64 {
+    let t = w & 0x00ff_00ff_00ff_00ff;
+    let t = (t | t >> 8) & 0x0000_ffff_0000_ffff;
+    (t | t >> 16) & 0xffff_ffff
+}
+
+/// The 8x8 bit transpose of the bytes of `x`: bit `c` of byte `r` becomes bit `r` of byte `c`.
+#[inline(always)]
+fn transpose8(mut x: u64) -> u64 {
+    let t = (x ^ (x >> 7)) & 0x00aa_00aa_00aa_00aa;
+    x ^= t ^ (t << 7);
+    let t = (x ^ (x >> 14)) & 0x0000_cccc_0000_cccc;
+    x ^= t ^ (t << 14);
+    let t = (x ^ (x >> 28)) & 0x0000_0000_f0f0_f0f0;
+    x ^ t ^ (t << 28)
+}
+
+#[cfg(test)]
+mod pack_fold_tests {
+    use super::*;
+    use crate::layout::Variant;
+    use dsig_field::rng::SplitMix64;
+
+    /// The octet fold is the bit-by-bit fold, on whole and segmented traces.
+    #[test]
+    fn octet_pack_fold_is_the_bitwise_fold() {
+        let mut rng = SplitMix64::new(91);
+        let mut ext = || BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64(rng.next_u64())));
+        for (count, mixed) in [(128usize, false), (512, false), (256, true)] {
+            let mut srng = SplitMix64::new(count as u64);
+            let inputs: Vec<State> = (0..count).map(|_| [(); 25].map(|_| srng.next_u64())).collect();
+            let variant = if mixed { Variant::Keccak24Checkpointed } else { Variant::Keccak24 };
+            let (trace, _, _) = Trace::build(variant, &inputs);
+            let halves = trace.total_halves;
+            let segments = if mixed { 2 } else { 1 };
+            let per_seg = halves / 16 / segments;
+            for seg in 0..segments {
+                let rest: Vec<BinExt> = (0..per_seg.trailing_zeros()).map(|_| ext()).collect();
+                let eq = eq_table(&rest);
+                let mut want = vec![BinExt::ZERO; 16 * ROWS];
+                for (yr, &e) in eq.iter().enumerate() {
+                    let n0 = 16 * (seg * per_seg + yr);
+                    for i in 0..16 {
+                        let n = n0 + i;
+                        let blk = trace.block(n / 64, 0);
+                        for j in 0..STATE_BITS {
+                            if blk[j] >> (n % 64) & 1 == 1 {
+                                want[i * ROWS + j] ^= e;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(pack_fold_octets(&trace, seg, &eq), want, "count {count} mixed {mixed} seg {seg}");
+            }
+        }
+    }
 }
