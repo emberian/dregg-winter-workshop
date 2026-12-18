@@ -365,4 +365,5 @@ f192-rust	dsig-binfield	lib	-	pcs::tests::opening_at_192_verifies_and_refuses_a_
 lv-flat	dsig-slab	test:slab_arx_circuit	-	transparent_proof_of_the_arx_circuits	light	-	--nocapture
 lv-flat	dsig-slab	lib	-	slab_circuit::tests::transparent_batched_ending_runs_the_compiled_claim_batch	light	-	--nocapture
 lv-flat	dsig-slab	lib	-	hidden::tests slab_circuit::tests::slab_circuit_all_coprocessors_prove_and_verify_in_every_mode	light	-	-
+lv-flat	dsig-slab	lib	-	slab_circuit::tests::hiding_verifier_runs_the_compiled_sequence zk::tests	light	-	-
 sf-wire	dsig-slab	lib	-	slab_circuit::tests::transparent_proof_wire_form_roundtrips	light	-	-
