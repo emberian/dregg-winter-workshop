@@ -2986,7 +2986,7 @@ mod block_wiring_tests {
         let mut recorder = Recorder { off: offset, words: block.len(), rec: PackedRecord::default() };
         wiring.for_each_weight_split(&ch, &mut recorder);
         assert_eq!(recorder.rec.cross(block, &ch.sources), cross, "the record's matrix is the dense weights' matrix");
-        let actual = Wiring::packed_sumcheck_in(block, cross, recorder.rec, &ch.sources, &mut Tx::padded(&mut b, &pads));
+        let actual = Wiring::packed_sumcheck_in(block, cross, None, recorder.rec, &ch.sources, &mut Tx::padded(&mut b, &pads));
         assert_eq!(actual, expected);
         assert_eq!(a.challenge_ext(), b.challenge_ext());
     }
