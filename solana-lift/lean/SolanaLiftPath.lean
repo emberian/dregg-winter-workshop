@@ -62,22 +62,19 @@ def condHolds (ρ : Env) : Cond → Bool
   | .jcc w32 jc a b t => evalJcc w32 jc (a.eval ρ) (b.eval ρ) == t
 
 /-- The words of lane `L` its definitions compute from the atom values `xs`: the steps of
-`Circuit.run`, each value kept in an array as `LoadedSlabCircuit::run` keeps them. (`Circuit.run`
-itself, compiled, nests one closure per step and recomputes each value at every read.) -/
+`Circuit.run`, each value kept in an array as `LoadedSlabCircuit::run` keeps them. Each step's
+values are `Step.exec`'s at the step's own `dsts`, so every kind of step `Circuit.run` takes is
+taken here too. (`Circuit.run` itself, compiled, nests one closure per step and recomputes each
+value at every read.) -/
 def runLane (L : Dsig.Compiler.SlabCircuit.SlabCircuit) (xs : List UInt64) : Array (BitVec 64) :=
   let init := ((laneInputs L xs.length).zip xs).foldl (fun a p => a.set! p.1 p.2.toBitVec)
     (Array.replicate L.numWords 0#64)
   match (Dsig.Compiler.SlabCall.Circuit.mk L []).steps (fun _ => none) (laneDefs L xs.length) with
   | none => init
   | some ss => ss.foldl (fun a s =>
-      let w := fun i => a.getD i 0#64
-      match s with
-      | .row dst r => a.set! dst (Dsig.Compiler.SlabCall.rowVal dst r w)
-      | .carry dst x y cin _ =>
-        a.set! dst (Dsig.Compiler.SlabCall.carryWord (x.eval w) (y.eval w) ((cin.eval w).getLsbD 0))
-      | .mul lo hi r =>
-        (a.set! lo (Dsig.Compiler.SlabCall.mulLo r w)).set! hi (Dsig.Compiler.SlabCall.mulHi r w)
-      | .call .. => a) init
+      let w' := s.exec (fun i => a.getD i 0#64)
+      let vs := s.dsts.map fun d => (d, w' d)
+      vs.foldl (fun a (d, v) => a.set! d v) a) init
 
 def rowHolds (w : Nat → BitVec 64) (r : Dsig.Compiler.SlabCircuit.SlabAndRow) : Bool :=
   ((r.a.eval w &&& r.b.eval w) ^^^ r.c.eval w) == 0#64
