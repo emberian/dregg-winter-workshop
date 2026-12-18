@@ -1,11 +1,11 @@
-//! The word coprocessors' public weights and the flat coprocessor's receiver, the Lean
+//! The word coprocessors' public weights and the receiver of one system's lanes, the Lean
 //! definitions compiled to C (`dsig-v2/lean/Dsig/Verifier/WordRowsC.lean`, linked by `build.rs`):
 //! the step weight `eval_step_weight_sides`, the constant offset `compute_const_sum_sides` and
 //! the row weight `eval_i_dot` of a [`WordSystem`], in the closed forms
 //! `Dsig.Verifier.WordRowsBlocks` proves equal to `Dsig.Verifier.WordRowsSpec`'s sums over the
 //! system's entries (`WordSys.weight_eq_items`, `WordSys.constSum_eq_items`,
 //! `WordSys.rowDot_eq_items`); and [`receive`], `WordRowsC.receive`, the whole verifier of
-//! `crate::word_ops::WordAndCo` after its header.
+//! `crate::word_ops::WordAndCo` and `crate::word_ops::SimdWordAndCo` after their headers.
 //!
 //! The compiled code calls the operations `wr_mul`, ..., `wr_get`, `wr_add_eq_mul` and
 //! `wr_stride_sum`, which is the compiled `WiringC.strideSum` (`sw_stride_sum`) on the same
@@ -43,6 +43,7 @@ unsafe extern "C" {
     fn wr_word_vars(cx: u64) -> u64;
     fn wr_weight(cx: u64, t: u64, rv: u64) -> u64;
     fn wr_const(cx: u64, t: u64, rv: u64) -> u64;
+    #[cfg(test)]
     fn wr_row_dot(cx: u64, t: u64, rv: u64) -> u64;
     fn wr_receive(cx: u64, t: u64) -> u64;
 }
@@ -129,14 +130,31 @@ pub(crate) const LABELS: Labels = &[
     Some((crate::word_ops::LABEL_PLAIN_VAL, false)),
 ];
 
-/// Run `WordRowsC.receive` on `sys` and the proof's values `sent` (the outer rounds, three values
-/// each, the finals, the inner rounds, two each, the segment's value), drawing and absorbing on
-/// `tx` in the mode of `alg`, after the caller absorbed the header. The inner point `rho` and the
-/// segment's value as the mode carries it; `None` when the evaluation failed: words the code
-/// refuses, a check that did not hold, a proof of too few or too many values.
-pub(crate) fn receive<A: Algebra>(alg: &mut A, tx: &mut BinTranscript, sys: &WordSystem, sent: &[BinExt]) -> Option<(Vec<BinExt>, A::V)> {
-    let words = words(sys);
-    let mut arena = RecvArena::new(alg, tx, LABELS, sent, &words);
+/// The same messages for `crate::word_ops::SimdWordAndCo`, under its labels.
+pub(crate) const LABELS_SIMD: Labels = &[
+    Some((crate::word_ops::LABEL_SIMD_OUTER, false)),
+    Some((crate::word_ops::LABEL_SIMD_FINALS, false)),
+    Some((crate::word_ops::LABEL_SIMD_INNER, false)),
+    Some((crate::word_ops::LABEL_SIMD_VAL, false)),
+];
+
+/// Run `WordRowsC.receive` on `sys` with `lanes` lane variables and the proof's values `sent`
+/// (the outer rounds, three values each, the finals, the inner rounds, two each, the segment's
+/// value), drawing and absorbing on `tx` in the mode of `alg` under `labels`, after the caller
+/// absorbed the header. The segment's point `rho ‖ r_lane` (the inner point, then the outer
+/// point's lane coordinates) and the segment's value as the mode carries it; `None` when the
+/// evaluation failed: words the code refuses, a check that did not hold, a proof of too few or
+/// too many values.
+pub(crate) fn receive<A: Algebra>(
+    alg: &mut A,
+    tx: &mut BinTranscript,
+    sys: &WordSystem,
+    lanes: usize,
+    labels: Labels,
+    sent: &[BinExt],
+) -> Option<(Vec<BinExt>, A::V)> {
+    let words = words(sys, lanes);
+    let mut arena = RecvArena::new(alg, tx, labels, sent, &words);
     arena.set_point([]);
     // SAFETY: the compiled code reaches the arena only through the operations above, each given
     // `cx`; the arena is not otherwise used until the call returns.
@@ -145,11 +163,13 @@ pub(crate) fn receive<A: Algebra>(alg: &mut A, tx: &mut BinTranscript, sys: &Wor
         return None;
     }
     let n = 6 + sys.transparent_row_vars();
+    let outer = n + lanes;
     let point = arena.point();
-    if point.len() != 2 * n + 1 + 6 + sys.transparent_word_vars() {
+    if point.len() != 2 * outer + 1 + 6 + sys.transparent_word_vars() {
         return None;
     }
-    let rho = point[2 * n + 1..].to_vec();
+    let mut rho = point[2 * outer + 1..].to_vec();
+    rho.extend_from_slice(&point[outer + n..2 * outer]);
     let h = arena.scratch()[t as usize - 1];
     let value = arena.carried(h);
     (!arena.failed()).then_some((rho, value))
@@ -175,13 +195,15 @@ fn push_table(out: &mut Vec<u64>, consts: &[[u64; 3]], row_offs: &[u32], terms: 
     a as u64
 }
 
-/// The words of a word system, in the layout of `WordRowsC`'s module doc: what the compiled code
-/// reads through `wr_word`.
-pub(crate) fn words(sys: &WordSystem) -> Vec<u64> {
+/// The words of a word system with `lanes` lane variables (word `7`; `0` for the evaluator and
+/// `crate::word_ops::WordAndCo`), in the layout of `WordRowsC`'s module doc: what the compiled
+/// code reads through `wr_word`.
+pub(crate) fn words(sys: &WordSystem, lanes: usize) -> Vec<u64> {
     let mut ops: Vec<u32> = sys.terms.iter().chain(sys.blocks.iter().flat_map(|b| b.terms.iter())).map(|t| t.op).collect();
     ops.sort_unstable();
     ops.dedup();
-    let mut out = vec![sys.word_count as u64, ops.len() as u64, sys.consts.len() as u64, sys.blocks.len() as u64, 0, 0, 0];
+    let mut out =
+        vec![sys.word_count as u64, ops.len() as u64, sys.consts.len() as u64, sys.blocks.len() as u64, 0, 0, 0, lanes as u64];
     out[4] = out.len() as u64;
     out.extend(ops.iter().map(|&o| o as u64));
     out[5] = push_table(&mut out, &sys.consts, &sys.row_offs, &sys.terms, &ops);
@@ -218,7 +240,7 @@ impl WordRowsEval {
     /// are the hypotheses of `WordRowsCEval`'s theorems that concern the words. The word
     /// variables are the compiled `wordVarsOf` (`WordSys.wordVars`).
     pub(crate) fn new(sys: &WordSystem) -> Option<Self> {
-        let mut arena = Arena::for_statement(words(sys));
+        let mut arena = Arena::for_statement(words(sys, 0));
         arena.reset([]);
         // SAFETY: the compiled code reaches the arena only through the operations above, each
         // given `cx`; `arena` is not otherwise used until the calls return.
@@ -268,7 +290,9 @@ impl WordRowsEval {
     }
 
     /// The row weight `Σ_{active row i} eq(τ_i, i) · eq(r_i, i)` (`eval_i_dot`,
-    /// `WordSys.rowDot`).
+    /// `WordSys.rowDot`), which the receiver computes inside itself; the tests check the compiled
+    /// export against the sum.
+    #[cfg(test)]
     pub(crate) fn row_dot(&mut self, tau_i: &[BinExt], r_i: &[BinExt]) -> Option<BinExt> {
         if tau_i.len() != self.rv || r_i.len() != self.rv {
             return None;
@@ -405,21 +429,21 @@ mod tests {
         sys.push_lin(&lin(&[(0, ShiftOp::Rotr64(7))], 0), &lin(&[], 255), &lin(&[(3, ShiftOp::Id)], 0));
         sys.validate().expect("a valid system");
         #[rustfmt::skip]
-        let lit: [u64; 62] = [
-            4, 4, 2, 1, 7, 11, 36,
+        let lit: [u64; 63] = [
+            4, 4, 2, 1, 8, 12, 37, 0,
             0, 769, 1026, 1797,
-            2, 15, 21, 28,
+            2, 16, 22, 29,
             5, 0, 0, 0, 255, 0,
             0, 1, 2, 2, 3, 3, 4,
             1, 0, 2, 1, 0, 3, 3, 0,
-            2, 9, 2, 41, 47,
+            2, 9, 2, 42, 48,
             0, 1, 2, 1, 0, 0,
-            1, 51, 54, 58,
+            1, 52, 55, 59,
             0, 0, 1,
             0, 1, 2, 2,
             0, 2, 1, 0,
         ];
-        assert_eq!(words(&sys), lit);
+        assert_eq!(words(&sys, 0), lit);
         let ev = WordRowsEval::new(&sys).expect("placed");
         assert_eq!((ev.row_vars(), ev.word_vars()), (2, 2));
     }

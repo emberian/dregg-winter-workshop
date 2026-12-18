@@ -16,17 +16,17 @@ namespace Dsig.Verifier.WordRowsCWordsValue
 
 open Dsig.Verifier.WordRowsSpec Dsig.Verifier.WordRowsCWords
 
-/-- The words `word_rows_lean::words` writes for the test's system. -/
+/-- The words `word_rows_lean::words` writes for the test's system (no lanes: word `7` is `0`). -/
 def lit : List UInt64 :=
-  [4, 4, 2, 1, 7, 11, 36,
+  [4, 4, 2, 1, 8, 12, 37, 0,
    0, 769, 1026, 1797,
-   2, 15, 21, 28,
+   2, 16, 22, 29,
    5, 0, 0, 0, 255, 0,
    0, 1, 2, 2, 3, 3, 4,
    1, 0, 2, 1, 0, 3, 3, 0,
-   2, 9, 2, 41, 47,
+   2, 9, 2, 42, 48,
    0, 1, 2, 1, 0, 0,
-   1, 51, 54, 58,
+   1, 52, 55, 59,
    0, 0, 1,
    0, 1, 2, 2,
    0, 2, 1, 0]
@@ -66,5 +66,6 @@ instance : WordRowsC.Ops Lit Unit where
 #guard WordRowsC.wordsOk Lit
 #guard WordRowsC.rowVarsOf Lit == 2
 #guard WordRowsC.wordVarsOf Lit == 2
+#guard WordRowsC.lanesOf Lit == 0
 
 end Dsig.Verifier.WordRowsCWordsValue
