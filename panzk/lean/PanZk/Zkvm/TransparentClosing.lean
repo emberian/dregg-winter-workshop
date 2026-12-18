@@ -96,7 +96,7 @@ def Closing.ok (C : Closing) : Bool :=
     && match C.tiling with
       | none => C.claimVars == C.committedVars
       | some segs => segs.all fun s =>
-        s.vars ≤ C.claimVars && s.sel < 2 ^ (C.claimVars - s.vars)
+        6 ≤ s.vars && s.vars ≤ C.claimVars && s.sel < 2 ^ (C.claimVars - s.vars)
           && s.parts.all (fun axes => 6 + axes.sum == s.vars)
           && s.pieces.all fun p =>
             6 ≤ p.vars && p.vars ≤ C.committedVars && p.vars == 6 + (p.covers.map Cover.free).sum
