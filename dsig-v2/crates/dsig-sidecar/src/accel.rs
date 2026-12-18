@@ -92,6 +92,8 @@ pub struct CommitJob<'a> {
     pub salt_bytes: usize,
     pub prefix: u8,
     pub digest_bytes: usize,
+    /// Keep a copy of the coefficients beside the codeword, for [`DeviceCodeword::pair`].
+    pub keep_coeffs: bool,
 }
 
 /// What a device returns for the queried leaves.
@@ -109,6 +111,17 @@ pub struct DeviceOpening {
 pub trait DeviceCodeword: Send + Sync {
     /// The fibers, mask scalars and Merkle siblings of the sorted unique `leaves`.
     fn open(&self, leaves: &[usize]) -> Result<DeviceOpening, String>;
+    /// A sumcheck over `f` = the committed coefficients (kept by [`CommitJob::keep_coeffs`; base
+    /// elements, one slot]) and `v` = `weights`.
+    fn pair(&self, weights: PairWeights<'_>) -> Result<Box<dyn DevicePair>, String>;
+}
+
+/// The weights of a [`DeviceCodeword::pair`].
+pub enum PairWeights<'a> {
+    /// Montgomery words, one element per coefficient.
+    Dense(&'a [u64]),
+    /// The sum of the terms, built on the device.
+    Form(&'a [FormTerm]),
 }
 
 /// One GKR layer's wiring for the device, per copy (copy `c`'s outputs are `c 2^log_out ..`, its
@@ -184,16 +197,20 @@ pub trait DeviceGkr: Send + Sync {
     fn tables(&mut self) -> Result<(Vec<u64>, Vec<u64>), String>;
 }
 
-/// One term of a weight vector for the device ([`crate::linear_form::Term`] with its high bits'
-/// product table expanded): entry `x + (i << low_bits)` gains `c v` for every sparse entry
-/// `(x, c)` (distinct `x`) and every nonzero product entry `(i, v)`. Values are Montgomery words.
+/// One term of a weight vector for the device ([`crate::linear_form::Term`] with the nonzero
+/// entries of its high bits' product table as the products of two half tables): entry
+/// `x + ((lo_idx[a] | hi_idx[b]) << low_bits)` gains `c lo_val[a] hi_val[b]` for every sparse
+/// entry `(x, c)` (distinct `x`) and every `a`, `b` (the product indices `lo_idx[a] | hi_idx[b]`
+/// distinct). Values are Montgomery words.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FormTerm {
     pub low_bits: usize,
     pub sparse_idx: Vec<u32>,
     pub sparse_val: Vec<u64>,
-    pub high_idx: Vec<u32>,
-    pub high_val: Vec<u64>,
+    pub lo_idx: Vec<u32>,
+    pub lo_val: Vec<u64>,
+    pub hi_idx: Vec<u32>,
+    pub hi_val: Vec<u64>,
 }
 
 /// Two tables `f`, `v` of one plain sumcheck on the device (BaseFold's first rounds over the
@@ -214,10 +231,6 @@ pub trait SidecarAccelerator {
     fn commit(&self, job: &CommitJob<'_>) -> Result<(Vec<u8>, Box<dyn DeviceCodeword>), String>;
     /// A GKR session over the job's layers.
     fn gkr(&self, job: &GkrJob<'_>) -> Result<Box<dyn DeviceGkr>, String>;
-    /// A sumcheck over the tables `f`, `v` (Montgomery words of the field, equal lengths).
-    fn pair(&self, field: DeviceField, f: &[u64], v: &[u64]) -> Result<Box<dyn DevicePair>, String>;
-    /// [`Self::pair`] with `v` the sum of `terms` over the length of `f`, built on the device.
-    fn pair_form(&self, field: DeviceField, f: &[u64], terms: &[FormTerm]) -> Result<Box<dyn DevicePair>, String>;
     /// The least nonce that clears `bits` for `seed` ([`dsig_field::keccak::pow::grind_pow`]).
     fn grind(&self, seed: &[u64; 4], bits: u32) -> Result<u64, String>;
 }

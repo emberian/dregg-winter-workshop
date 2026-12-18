@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use dsig_sidecar::PrimeField;
-use dsig_sidecar::accel::{CommitJob, DeviceField, DeviceOpening, DomainSource, DomainWords, EcfftWords, FormTerm, GkrJob};
+use dsig_sidecar::accel::{CommitJob, DeviceField, DeviceOpening, DomainSource, DomainWords, EcfftWords, FormTerm, GkrJob, PairWeights};
 
 use crate::merkle::{check_open_indices, octopus_sibling_nodes};
 use crate::{Buffer, Device, Error, Kernel, Step, to_u32, u32s_as_bytes, words_as_bytes};
@@ -216,6 +216,9 @@ pub struct GpuCodeword {
     leaves: usize,
     digest_bytes: usize,
     root: Vec<u8>,
+    /// The field and a copy of the coefficients ([`CommitJob::keep_coeffs`]) and their count.
+    field: DeviceField,
+    coeffs: Option<(Buffer, usize)>,
 }
 
 impl GpuBaseFold {
@@ -488,9 +491,17 @@ impl GpuBaseFold {
         let salts = self.dev.buffer(job.salts.len().max(8) as u64)?;
         let digest_words = job.digest_bytes / 8;
         let nodes = self.dev.buffer((2 * leaves * digest_words * 8) as u64)?;
+        let coeff_bytes = (job.coeffs.len() * 8) as u64;
+        if job.keep_coeffs && job.slots != 1 {
+            return Err(shape("kept coefficients of one slot"));
+        }
+        let kept = if job.keep_coeffs { Some(self.dev.buffer(coeff_bytes)?) } else { None };
 
         let t = Instant::now();
         let mut up = vec![Step::Upload(&chunks[0], words_as_bytes(job.coeffs))];
+        if let Some(kept) = &kept {
+            up.push(Step::Copy(&chunks[0], 0, kept, 0, coeff_bytes));
+        }
         if let Some((m, _)) = &mask {
             up.push(Step::Upload(m, words_as_bytes(job.mask)));
         }
@@ -561,6 +572,8 @@ impl GpuBaseFold {
             leaves,
             digest_bytes: job.digest_bytes,
             root,
+            field: job.field,
+            coeffs: kept.map(|b| (b, c_scalars)),
         })
     }
 
@@ -578,6 +591,12 @@ impl GpuBaseFold {
 impl GpuCodeword {
     pub fn root(&self) -> &[u8] {
         &self.root
+    }
+
+    /// A sumcheck session over the kept coefficients and `weights` ([`GpuGkr::two_tables`]).
+    pub fn pair(&self, weights: PairWeights<'_>) -> Result<GpuGkr, Error> {
+        let (f, n) = self.coeffs.as_ref().ok_or_else(|| Error::Shape("a codeword committed without keeping its coefficients".into()))?;
+        GpuGkr::two_tables(self.dev.clone(), &self.field, f, *n, weights)
     }
 
     /// The fibers, mask scalars and Octopus siblings of the sorted unique `leaves`.
@@ -655,7 +674,32 @@ pub struct GkrGpuStats {
     /// Jobs (submissions) of weights, phase tables and rounds, and their wall time.
     pub jobs: u64,
     pub job_ms: f64,
+    /// Wall time and device time (GPU timestamps) of the jobs by kind: weight and phase tables,
+    /// round sums and folds, downloads of tables, an opening's weight terms.
+    pub kind_ms: [f64; 4],
+    pub kind_device_ms: [f64; 4],
 }
+
+impl GkrGpuStats {
+    /// Add `o`'s counts and times.
+    pub fn add(&mut self, o: &Self) {
+        self.sessions += o.sessions;
+        self.upload_ms += o.upload_ms;
+        self.upload_bytes += o.upload_bytes;
+        self.jobs += o.jobs;
+        self.job_ms += o.job_ms;
+        for k in 0..4 {
+            self.kind_ms[k] += o.kind_ms[k];
+            self.kind_device_ms[k] += o.kind_device_ms[k];
+        }
+    }
+}
+
+/// [`GkrGpuStats::kind_ms`] indices.
+const JOB_TABLES: usize = 0;
+const JOB_ROUND: usize = 1;
+const JOB_DOWNLOAD: usize = 2;
+const JOB_FORM: usize = 3;
 
 /// One GKR proof's tables on the device ([`dsig_sidecar::accel::DeviceGkr`]): every layer's
 /// values and wiring resident, the phase tables and their folds in ping-pong buffers.
@@ -789,13 +833,18 @@ impl GpuGkr {
         self.k.limbs32 * 4
     }
 
-    /// One job, counted.
-    fn run<R>(&self, steps: &[Step<'_>], f: impl FnOnce(&[&[u8]]) -> R) -> Result<R, Error> {
+    /// One job of `kind`, counted and timed on the device.
+    fn run<'a, R>(&self, kind: usize, mut steps: Vec<Step<'a>>, f: impl FnOnce(&[&[u8]]) -> R) -> Result<R, Error> {
         let t = Instant::now();
-        let out = self.dev.run_with(steps, f)?;
+        steps.insert(0, Step::TimerStart);
+        steps.push(Step::TimerStop);
+        let out = self.dev.run_with(&steps, f)?;
+        let ms = t.elapsed().as_secs_f64() * 1e3;
         let mut st = self.stats.get();
         st.jobs += 1;
-        st.job_ms += t.elapsed().as_secs_f64() * 1e3;
+        st.job_ms += ms;
+        st.kind_ms[kind] += ms;
+        st.kind_device_ms[kind] += self.dev.last_kernel_ms().unwrap_or(0.0);
         self.stats.set(st);
         Ok(out)
     }
@@ -834,8 +883,7 @@ impl GpuGkr {
         let all = self.put_terms(log_lo, n, terms)?;
         let mut steps = Vec::new();
         self.table_steps(&self.w, log_lo, n, terms.len(), &all, &mut steps)?;
-        self.run(&steps, |_| ())?;
-        drop(steps);
+        self.run(JOB_TABLES, steps, |_| ())?;
         Ok(())
     }
 
@@ -865,8 +913,7 @@ impl GpuGkr {
         let n_in = 1usize << (l.log_in + self.log_copies);
         let mut steps = Vec::new();
         self.phase_steps(j, 0, &self.values[j + 1], &mut steps)?;
-        self.run(&steps, |_| ())?;
-        drop(steps);
+        self.run(JOB_TABLES, steps, |_| ())?;
         (self.cur, self.vt, self.len) = (0, VTable::Values(j + 1), n_in);
         Ok(())
     }
@@ -879,38 +926,41 @@ impl GpuGkr {
         let mut steps = Vec::new();
         self.table_steps(&self.e, log_lo, n_in, eq.len(), &all, &mut steps)?;
         self.phase_steps(j, 1, &self.e, &mut steps)?;
-        self.run(&steps, |_| ())?;
-        drop(steps);
+        self.run(JOB_TABLES, steps, |_| ())?;
         (self.cur, self.vt, self.len) = (0, VTable::Values(j + 1), n_in);
         Ok(())
     }
 
-    /// A session over two tables only (no layers): `f`, and `v` of the same power-of-two length
-    /// (zero when not given).
-    pub fn two_tables(dev: Rc<Device>, field: &DeviceField, f: &[u64], v: Option<&[u64]>) -> Result<Self, Error> {
+    /// A session over two tables only (no layers): `f` the first `n` elements of `f_src` (copied
+    /// on the device), `v` the `weights`: given, or the sum of the terms
+    /// ([`dsig_sidecar::accel::FormTerm`]) built on the device one term a dispatch.
+    pub fn two_tables(dev: Rc<Device>, field: &DeviceField, f_src: &Buffer, n: usize, weights: PairWeights<'_>) -> Result<Self, Error> {
         let k = kernels_for(field)?;
         let limbs = k.limbs32 / 2;
         let eb = (k.limbs32 * 4) as u64;
-        let n = f.len() / limbs;
-        if v.is_some_and(|v| v.len() != f.len()) || n < 2 || !n.is_power_of_two() || f.len() != n * limbs {
+        let bytes = eb * n as u64;
+        if n < 2 || !n.is_power_of_two() || f_src.size() < bytes || matches!(weights, PairWeights::Dense(v) if v.len() != n * limbs) {
             return Err(Error::Shape("a pair session takes two tables of one power-of-two length".into()));
         }
         let t = Instant::now();
-        let bytes = eb * n as u64;
         let (f0, v0) = (dev.buffer(bytes)?, dev.buffer(bytes)?);
-        let mut uploads = vec![(&f0, words_as_bytes(f))];
-        match v {
-            Some(v) => uploads.push((&v0, words_as_bytes(v))),
-            None => dev.run_with(&[Step::Zero(&v0, bytes)], |_| ())?,
-        }
-        for (buf, data) in uploads {
-            for (c, part) in data.chunks(UPLOAD_BYTES).enumerate() {
-                dev.run_with(&[Step::UploadAt(buf, (c * UPLOAD_BYTES) as u64, part)], |_| ())?;
+        dev.run_with(&[Step::Copy(f_src, 0, &f0, 0, bytes)], |_| ())?;
+        let mut up = 0;
+        let mut form: Option<(Vec<u32>, Vec<u64>, Vec<([u32; 8], usize)>)> = None;
+        match weights {
+            PairWeights::Dense(v) => {
+                for (c, part) in words_as_bytes(v).chunks(UPLOAD_BYTES).enumerate() {
+                    dev.run_with(&[Step::UploadAt(&v0, (c * UPLOAD_BYTES) as u64, part)], |_| ())?;
+                }
+                up = bytes;
+            }
+            PairWeights::Form(terms) => {
+                dev.run_with(&[Step::Zero(&v0, bytes)], |_| ())?;
+                form = Some(Self::form_dispatches(terms, n, limbs)?);
             }
         }
-        let up = if v.is_some() { 2 * bytes } else { bytes };
         let stats = GkrGpuStats { sessions: 1, upload_ms: t.elapsed().as_secs_f64() * 1e3, upload_bytes: up, ..Default::default() };
-        Ok(Self {
+        let s = Self {
             k,
             copies: 0,
             log_copies: 0,
@@ -928,68 +978,55 @@ impl GpuGkr {
             partials: dev.buffer(eb * 3 * SUM_GROUPS as u64)?,
             stats: std::cell::Cell::new(stats),
             dev,
-        })
+        };
+        if let Some((idx, vals, pushes)) = form.filter(|f| !f.2.is_empty()) {
+            let ib = s.dev.buffer((idx.len() * 4) as u64)?;
+            let vb = s.dev.buffer((vals.len() * 8) as u64)?;
+            s.run(JOB_FORM, vec![Step::Upload(&ib, u32s_as_bytes(&idx)), Step::Upload(&vb, words_as_bytes(&vals))], |_| ())?;
+            for batch in pushes.chunks(512) {
+                let mut steps = Vec::with_capacity(batch.len());
+                for (push, items) in batch {
+                    steps.push(Step::Dispatch8(s.k.form_term, vec![&s.v[0], &ib, &vb], *push, groups(&s.dev, *items)?));
+                }
+                s.run(JOB_FORM, steps, |_| ())?;
+            }
+        }
+        Ok(s)
     }
 
-    /// [`Self::two_tables`] with `v` the sum of `terms` ([`dsig_sidecar::accel::FormTerm`]),
-    /// built on the device one term a dispatch.
-    pub fn two_tables_form(dev: Rc<Device>, field: &DeviceField, f: &[u64], terms: &[FormTerm]) -> Result<Self, Error> {
-        let k = kernels_for(field)?;
-        let limbs = k.limbs32 / 2;
-        let n = f.len() / limbs;
-        let s = Self::two_tables(dev, field, f, None)?;
+    /// The index and value lists of `terms` over a table of `n` entries and each term's push
+    /// constants and thread count (`shaders/sidecar_form_term.comp`).
+    #[allow(clippy::type_complexity)]
+    fn form_dispatches(terms: &[FormTerm], n: usize, limbs: usize) -> Result<(Vec<u32>, Vec<u64>, Vec<([u32; 8], usize)>), Error> {
         let mut idx: Vec<u32> = Vec::new();
         let mut vals: Vec<u64> = Vec::new();
         let mut pushes = Vec::with_capacity(terms.len());
         for t in terms {
-            let (ns, nh) = (t.sparse_idx.len(), t.high_idx.len());
-            if ns == 0 || nh == 0 || t.sparse_val.len() != ns * limbs || t.high_val.len() != nh * limbs {
+            let (ns, nl, nh) = (t.sparse_idx.len(), t.lo_idx.len(), t.hi_idx.len());
+            if ns == 0 || nl == 0 || nh == 0 || t.sparse_val.len() != ns * limbs || t.lo_val.len() != nl * limbs || t.hi_val.len() != nh * limbs {
                 return Err(Error::Shape("a weight term's lists".into()));
             }
-            let top = t.sparse_idx.iter().max().copied().unwrap_or(0) as usize + ((t.high_idx.iter().max().copied().unwrap_or(0) as usize) << t.low_bits);
-            if top >= n {
+            let max = |v: &[u32]| v.iter().max().copied().unwrap_or(0) as usize;
+            if max(&t.sparse_idx) + ((max(&t.lo_idx) | max(&t.hi_idx)) << t.low_bits) >= n || max(&t.sparse_idx) >= 1 << t.low_bits {
                 return Err(Error::Shape("a weight term past the table".into()));
             }
-            let push = [
-                to_u32(ns, "sparse")?,
-                to_u32(nh, "product")?,
-                t.low_bits as u32,
-                to_u32(idx.len(), "index")?,
-                to_u32(idx.len() + ns, "index")?,
-                to_u32(vals.len() / limbs, "value")?,
-                to_u32(vals.len() / limbs + ns, "value")?,
-                0,
-            ];
+            let items = ns.checked_mul(nl).and_then(|x| x.checked_mul(nh)).filter(|&x| x <= u32::MAX as usize).ok_or_else(|| Error::Shape("a weight term of too many entries".into()))?;
+            let push = [to_u32(ns, "sparse")?, to_u32(nl, "low half")?, to_u32(nh, "high half")?, t.low_bits as u32, to_u32(idx.len(), "index")?, to_u32(vals.len() / limbs, "value")?, 0, 0];
             idx.extend_from_slice(&t.sparse_idx);
-            idx.extend_from_slice(&t.high_idx);
+            idx.extend_from_slice(&t.lo_idx);
+            idx.extend_from_slice(&t.hi_idx);
             vals.extend_from_slice(&t.sparse_val);
-            vals.extend_from_slice(&t.high_val);
-            pushes.push((push, ns * nh));
+            vals.extend_from_slice(&t.lo_val);
+            vals.extend_from_slice(&t.hi_val);
+            pushes.push((push, items));
         }
-        if pushes.is_empty() {
-            return Ok(s);
-        }
-        let ib = s.dev.buffer((idx.len() * 4) as u64)?;
-        let vb = s.dev.buffer((vals.len() * 8) as u64)?;
-        s.run(&[Step::Upload(&ib, u32s_as_bytes(&idx)), Step::Upload(&vb, words_as_bytes(&vals))], |_| ())?;
-        let vt = match s.vt {
-            VTable::Ping(i) => i,
-            VTable::Values(_) => 0,
-        };
-        for batch in pushes.chunks(512) {
-            let mut steps = Vec::with_capacity(batch.len());
-            for (push, items) in batch {
-                steps.push(Step::Dispatch8(k.form_term, vec![&s.v[vt], &ib, &vb], *push, groups(&s.dev, *items)?));
-            }
-            s.run(&steps, |_| ())?;
-        }
-        Ok(s)
+        Ok((idx, vals, pushes))
     }
 
     /// The current `f` and `v` tables.
     pub fn tables(&self) -> Result<(Vec<u64>, Vec<u64>), Error> {
         let bytes = (self.eb() * self.len) as u64;
-        self.run(&[Step::Download(&self.f[self.cur], 0, bytes), Step::Download(self.v_buf(), 0, bytes)], |s| {
+        self.run(JOB_DOWNLOAD, vec![Step::Download(&self.f[self.cur], 0, bytes), Step::Download(self.v_buf(), 0, bytes)], |s| {
             (crate::copy_bytes_to_words(s[0]), crate::copy_bytes_to_words(s[1]))
         })
     }
@@ -1024,7 +1061,8 @@ impl GpuGkr {
         let g = self.sum_groups(self.len / 2);
         let eb = self.eb() as u64;
         let bytes = self.run(
-            &[
+            JOB_ROUND,
+            vec![
                 Step::Dispatch(self.k.gkr_fold, vec![&self.f[self.cur], self.v_buf(), &self.f[1 - self.cur], &self.v[0], &self.r_buf, &self.partials], [0, to_u32(self.len, "len")?, 0, 0], g as u32),
                 Step::Download(&self.partials, 0, 3 * eb * g as u64),
             ],
@@ -1053,8 +1091,7 @@ impl GpuGkr {
         if len2 >= 2 {
             steps.push(Step::Download(&self.partials, 0, 3 * eb * g as u64));
         }
-        let bytes = self.run(&steps, |s| s.first().map(|b| b.to_vec()).unwrap_or_default())?;
-        drop(steps);
+        let bytes = self.run(JOB_ROUND, steps, |s| s.first().map(|b| b.to_vec()).unwrap_or_default())?;
         (self.cur, self.vt, self.len) = (next, VTable::Ping(v_out), len2);
         if len2 >= 2 { self.reduce(&bytes, g) } else { Ok(Vec::new()) }
     }
@@ -1062,6 +1099,6 @@ impl GpuGkr {
     /// `V_0`, the output layer's values.
     pub fn outputs(&self) -> Result<Vec<u64>, Error> {
         let b = &self.values[0];
-        self.run(&[Step::Download(b, 0, b.size())], |s| crate::copy_bytes_to_words(s[0]))
+        self.run(JOB_DOWNLOAD, vec![Step::Download(b, 0, b.size())], |s| crate::copy_bytes_to_words(s[0]))
     }
 }

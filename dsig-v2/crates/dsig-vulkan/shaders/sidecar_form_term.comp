@@ -4,12 +4,12 @@
 #extension GL_EXT_control_flow_attributes : require
 
 // One term of an opening's weight vector (dsig_sidecar::accel::FormTerm), one thread per
-// (sparse entry s, product entry i):
-//   W[x_s + (idx_i << low_bits)] += c_s v_i
-// The sparse slots x_s are distinct and so are the product indices idx_i, so no two threads of
-// one dispatch touch one entry; terms run one dispatch after another. Idx holds the sparse slots
-// from sp_idx and the product indices from hi_idx; Vals the sparse values from sp_val and the
-// product values from hi_val (element offsets).
+// (sparse entry s, low-half entry a, high-half entry b):
+//   W[x_s + ((lo_idx_a | hi_idx_b) << low_bits)] += c_s lo_a hi_b
+// The sparse slots x_s are distinct and so are the product indices lo_idx_a | hi_idx_b, so no two
+// threads of one dispatch touch one entry; terms run one dispatch after another. Idx holds the
+// term's sparse slots, then its low-half and high-half indices, from element `idx`; Vals its
+// sparse values, then its low-half and high-half values, from element `val`.
 
 #include "include/montfp.glsl"
 #include "include/fp_vec.glsl"
@@ -22,32 +22,39 @@ layout(std430, set = 0, binding = 2) readonly buffer Vals { uvec4 vals[]; };
 
 layout(push_constant) uniform Push {
     uint n_sparse;
-    uint n_high;
+    uint n_lo;
+    uint n_hi;
     uint low_bits;
-    uint sp_idx;
-    uint hi_idx;
-    uint sp_val;
-    uint hi_val;
-    uint pad;
+    uint idx;
+    uint val;
+    uint pad0;
+    uint pad1;
 } pc;
 
 void entry(uint t) {
     uint s = t % pc.n_sparse;
-    uint i = t / pc.n_sparse;
-    uint at = idx[pc.sp_idx + s] + (idx[pc.hi_idx + i] << pc.low_bits);
+    uint r = t / pc.n_sparse;
+    uint a = r % pc.n_lo;
+    uint b = r / pc.n_lo;
+    uint lo_at = pc.n_sparse + a;
+    uint hi_at = pc.n_sparse + pc.n_lo + b;
+    uint at = idx[pc.idx + s] + ((idx[pc.idx + lo_at] | idx[pc.idx + hi_at]) << pc.low_bits);
     uint c[FP_LIMBS];
+    uint u[FP_LIMBS];
     uint v[FP_LIMBS];
     uint cur[FP_LIMBS];
-    FP_LOAD(vals, pc.sp_val + s, c);
-    FP_LOAD(vals, pc.hi_val + i, v);
+    FP_LOAD(vals, pc.val + s, c);
+    FP_LOAD(vals, pc.val + lo_at, u);
+    FP_LOAD(vals, pc.val + hi_at, v);
     FP_LOAD(w, at, cur);
-    fp_mul(c, v, c);
+    fp_mul(u, v, u);
+    fp_mul(c, u, c);
     fp_add(cur, c, cur);
     FP_STORE(w, at, cur);
 }
 
 void main() {
-    uint n = pc.n_sparse * pc.n_high;
+    uint n = pc.n_sparse * pc.n_lo * pc.n_hi;
     uint stride = gl_NumWorkGroups.x * 64u;
     for (uint t = gl_GlobalInvocationID.x; t < n; t += stride) {
         entry(t);
