@@ -596,7 +596,8 @@ mod tests {
     #[test]
     fn bls_loaded_checks_vanish_and_the_compiled_template_agrees() {
         use crate::qcir::{QCircuit, tests::failing_checks};
-        use crate::template::{build_z_powers, eval_all, make_layer_views};
+        use crate::quad_gkr::eval_layers as eval_all;
+        use crate::template::{build_z_powers, make_layer_views};
         for (name, qcir, wit) in
             [("key", BLS_KEY_QCIR, KEYS8_WIT), ("cert", BLS_CERT_QCIR, CERT8_WIT), ("pairing", BLS_PAIRING_QCIR, PAIRING_WIT)]
         {

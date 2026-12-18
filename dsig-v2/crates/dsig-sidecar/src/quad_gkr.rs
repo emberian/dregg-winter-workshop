@@ -77,6 +77,8 @@ pub(crate) trait QuadLayerOps<B: PrimeField> {
     /// The wiring's multilinear extension `Σ c (alpha eq(p, g) + beta eq(q, g)) eq(u, l) eq(v, r)`
     /// at the verifier's points (`q` absent at the output layer).
     fn eval_wiring<S: Scalar<Base = B>>(&self, pt: &WiringPoint<'_, S>) -> S;
+    /// `V_out` from `V_in` over the base field.
+    fn eval_layer(&self, v_in: &[B]) -> Vec<B>;
     /// The wiring as a device reads it ([`crate::accel::GkrWiring`]).
     fn device_wiring(&self) -> Result<OwnedWiring, GkrError> {
         Err(GkrError::Accelerator("this layer form has no device wiring".into()))
@@ -97,6 +99,9 @@ pub(crate) struct OwnedWiring {
     pub p2_start: Vec<u32>,
     pub p2_groups: Vec<u32>,
     pub p2_terms: Vec<u32>,
+    pub fw_start: Vec<u32>,
+    pub fw_groups: Vec<u32>,
+    pub fw_terms: Vec<u32>,
     pub coeffs: Vec<u64>,
     pub z1: Vec<u64>,
     pub z2: Vec<u64>,
@@ -115,31 +120,33 @@ impl OwnedWiring {
             p2_start: &self.p2_start,
             p2_groups: &self.p2_groups,
             p2_terms: &self.p2_terms,
+            fw_start: &self.fw_start,
+            fw_groups: &self.fw_groups,
+            fw_terms: &self.fw_terms,
             coeffs: &self.coeffs,
             z1: &self.z1,
             z2: &self.z2,
         }
     }
 
-    /// The compressed form of `(key, src, other, code)` tuples over `2^key_bits` keys: per key its
-    /// groups `(src, term start, term count)`, terms `(other, code)` (see [`GkrWiring`]).
-    pub(crate) fn compress(mut tuples: Vec<(u32, u32, u32, u32)>, key_bits: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    /// The compressed form of `(key, src, term)` tuples over `2^key_bits` keys: per key its
+    /// groups `(src, term start, term count)`, the terms' words in order (see [`GkrWiring`]).
+    pub(crate) fn compress<const W: usize>(mut tuples: Vec<(u32, u32, [u32; W])>, key_bits: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         tuples.sort_unstable();
         let mut start = Vec::with_capacity((1usize << key_bits) + 1);
         let mut groups = Vec::new();
-        let mut terms = Vec::with_capacity(2 * tuples.len());
+        let mut terms = Vec::with_capacity(W * tuples.len());
         let mut i = 0;
         for key in 0..1u32 << key_bits {
             start.push((groups.len() / 3) as u32);
             while i < tuples.len() && tuples[i].0 == key {
                 let src = tuples[i].1;
-                let t0 = terms.len() / 2;
+                let t0 = terms.len() / W;
                 while i < tuples.len() && tuples[i].0 == key && tuples[i].1 == src {
-                    terms.push(tuples[i].2);
-                    terms.push(tuples[i].3);
+                    terms.extend(tuples[i].2);
                     i += 1;
                 }
-                groups.extend([src, t0 as u32, (terms.len() / 2 - t0) as u32]);
+                groups.extend([src, t0 as u32, (terms.len() / W - t0) as u32]);
             }
         }
         start.push((groups.len() / 3) as u32);
@@ -302,6 +309,8 @@ impl<S: Scalar, L: QuadLayerOps<S::Base>> LayerTables<S> for HostTables<'_, S, L
 /// field (`S::BASE_SLOTS == 1`).
 struct DeviceTables<S: Scalar> {
     dev: Box<dyn DeviceGkr>,
+    /// `V_0`, which the device computed from the input.
+    outputs: Vec<S::Base>,
     /// The sums of the tables a fold produced, returned by the next [`LayerTables::sums`].
     pending: Option<[S; 3]>,
 }
@@ -311,18 +320,19 @@ fn device_error(e: String) -> GkrError {
 }
 
 impl<S: Scalar> DeviceTables<S> {
-    fn new<L: QuadLayerOps<S::Base>>(accel: &dyn SidecarAccelerator, layers: &[L], vals: &[Vec<S::Base>]) -> Result<Self, GkrError> {
+    /// A device session whose layers' values the device computes from the input `v_in`.
+    fn new<L: QuadLayerOps<S::Base>>(accel: &dyn SidecarAccelerator, layers: &[L], v_in: &[S::Base]) -> Result<Self, GkrError> {
         let field = <S::Base as PrimeField>::device_field()
             .filter(|_| S::BASE_SLOTS == 1)
             .ok_or_else(|| GkrError::Accelerator("no device GKR for this scalar field".into()))?;
         let wiring: Vec<OwnedWiring> = layers.iter().map(|l| l.device_wiring()).collect::<Result<_, _>>()?;
         let (copies, log_copies) = wiring.first().map_or((1, 0), |w| (w.copies, w.log_copies));
-        let values: Vec<&[u64]> = vals
-            .iter()
-            .map(|v| <S::Base as PrimeField>::device_words(v).ok_or_else(|| GkrError::Accelerator("layer values without device words".into())))
-            .collect::<Result<_, _>>()?;
-        let job = GkrJob { field, copies, log_copies, layers: wiring.iter().map(OwnedWiring::view).collect(), values };
-        Ok(Self { dev: accel.gkr(&job).map_err(device_error)?, pending: None })
+        let input = <S::Base as PrimeField>::device_words(v_in).ok_or_else(|| GkrError::Accelerator("layer values without device words".into()))?;
+        let job = GkrJob { field, copies, log_copies, layers: wiring.iter().map(OwnedWiring::view).collect(), input };
+        let mut dev = accel.gkr(&job).map_err(device_error)?;
+        let outputs = <S::Base as PrimeField>::from_device_words(&dev.outputs().map_err(device_error)?)
+            .ok_or_else(|| GkrError::Accelerator("the device returned an element not below the modulus".into()))?;
+        Ok(Self { dev, outputs, pending: None })
     }
 
     fn words(vals: &[S]) -> Vec<u64> {
@@ -490,6 +500,10 @@ impl<B: PrimeField> QuadLayerOps<B> for QuadLayer<B> {
         }
     }
 
+    fn eval_layer(&self, v_in: &[B]) -> Vec<B> {
+        self.eval_base(v_in)
+    }
+
     fn eval_wiring<S: Scalar<Base = B>>(&self, pt: &WiringPoint<'_, S>) -> S {
         let w_g = pt.output_table(self.log_out, |_| S::ONE);
         let eq_u = eq_table(pt.u);
@@ -543,13 +557,7 @@ impl<B: PrimeField> QuadProgram<B> {
     /// Evaluate all layers from bottom (`V_D = input`) up to top (`V_0`), returning
     /// `[V_0, V_1, ..., V_D]`.
     pub fn eval_all(&self, input: Vec<B>) -> Vec<Vec<B>> {
-        let d = self.layers.len();
-        let mut vals = vec![Vec::new(); d + 1];
-        vals[d] = input;
-        for j in (0..d).rev() {
-            vals[j] = self.layers[j].eval_base(&vals[j + 1]);
-        }
-        vals
+        eval_layers(&self.layers, input)
     }
 
     /// Total number of `S` mask scalars required across all layers.
@@ -1166,23 +1174,53 @@ pub fn prove<S: Scalar>(
     t: &mut Transcript,
 ) -> Result<(QuadGkrProof<S>, FinalLinearClaim<S>), GkrError> {
     let input = DirectInput { log_len: prog.log_input(), one_wire: prog.one_wire };
-    prove_layers(&input, &prog.layers, layer_vals, masks, t)
+    let v_in = layer_vals.last().ok_or(GkrError::Shape)?.clone();
+    prove_layers(&input, &prog.layers, v_in, masks, t)
+}
+
+/// Every layer's values from the input `V_D` (`vals[j]` is `V_j`).
+pub(crate) fn eval_layers<B: PrimeField, L: QuadLayerOps<B>>(layers: &[L], input: Vec<B>) -> Vec<Vec<B>> {
+    let d = layers.len();
+    let mut vals = vec![Vec::new(); d + 1];
+    vals[d] = input;
+    for j in (0..d).rev() {
+        vals[j] = layers[j].eval_layer(&vals[j + 1]);
+    }
+    vals
 }
 
 pub(crate) fn prove_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>(
     input: &I,
     layers: &[L],
-    layer_vals: &[Vec<S::Base>],
+    v_in: Vec<S::Base>,
     masks: &QuadGkrMasks<S>,
     t: &mut Transcript,
 ) -> Result<(QuadGkrProof<S>, FinalLinearClaim<S>), GkrError> {
     let d = layers.len();
-    if layer_vals.len() != d + 1 {
+    if d == 0 || v_in.len() != 1usize << layers[d - 1].log_in() {
         return Err(GkrError::Shape);
     }
-    if layer_vals[0].iter().any(|x| !PrimeField::is_zero(*x)) {
-        return Err(GkrError::NonZeroOutput);
-    }
+    // Every layer's values from the input: on the device inside an accelerator scope (they stay
+    // there), on the host otherwise. The circuit holds iff the output layer vanishes.
+    let (mut host, mut device, layer_vals);
+    let tables: &mut dyn LayerTables<S> = match crate::accel::active() {
+        Some(accel) => {
+            device = DeviceTables::<S>::new(&*accel, layers, &v_in)?;
+            if device.outputs.iter().any(|x| !PrimeField::is_zero(*x)) {
+                return Err(GkrError::NonZeroOutput);
+            }
+            &mut device
+        }
+        None => {
+            let vals = eval_layers(layers, v_in);
+            if vals[0].iter().any(|x| !PrimeField::is_zero(*x)) {
+                return Err(GkrError::NonZeroOutput);
+            }
+            layer_vals = vals;
+            host = HostTables::new(layers, &layer_vals);
+            &mut host
+        }
+    };
 
     let r0: Vec<S> = (0..layers[0].log_out()).map(|_| S::sample_transcript(t)).collect();
     let mut cur_p = r0;
@@ -1193,18 +1231,6 @@ pub(crate) fn prove_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>(
 
     let mut layer_proofs = Vec::with_capacity(d);
     let mut relations = Vec::with_capacity(3 * d);
-
-    let (mut host, mut device);
-    let tables: &mut dyn LayerTables<S> = match crate::accel::active() {
-        Some(accel) => {
-            device = DeviceTables::<S>::new(&*accel, layers, layer_vals)?;
-            &mut device
-        }
-        None => {
-            host = HostTables::new(layers, layer_vals);
-            &mut host
-        }
-    };
 
     for (j, layer) in layers.iter().enumerate() {
         tables.weights(j, &cur_p, cur_alpha, cur_q.as_deref().map(|q| (q, cur_beta)))?;

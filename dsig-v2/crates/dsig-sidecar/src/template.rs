@@ -208,15 +208,6 @@ pub(crate) fn make_layer_views<'a, B: PrimeField>(
         .collect()
 }
 
-pub(crate) fn eval_all<B: PrimeField>(layers: &[LayerView<'_, B>], input: Vec<B>) -> Vec<Vec<B>> {
-    let d = layers.len();
-    let mut vals = vec![Vec::new(); d + 1];
-    vals[d] = input;
-    for j in (0..d).rev() {
-        vals[j] = layers[j].eval_base(&vals[j + 1]);
-    }
-    vals
-}
 
 #[inline(always)]
 fn mul_skip<B: PrimeField>(vl: B, vr: B) -> B {
@@ -485,21 +476,26 @@ impl<'a, B: PrimeField> QuadLayerOps<B> for LayerView<'a, B> {
         };
         let mut by_left = Vec::with_capacity(tmpl.static_entries.len() + tmpl.zero_terms.len());
         let mut by_right = Vec::with_capacity(by_left.capacity());
+        let mut by_out = Vec::with_capacity(by_left.capacity() + tmpl.zero_terms.len());
         for e in &tmpl.static_entries {
             let c = code(e.coeff);
-            by_left.push((e.left, e.out, e.right, c));
-            by_right.push((e.right, e.out, e.left, c));
+            by_left.push((e.left, e.out, [e.right, c]));
+            by_right.push((e.right, e.out, [e.left, c]));
+            by_out.push((e.out, 0, [e.left, e.right, c]));
         }
         for zc in &tmpl.zero_checks {
             let src = CHECK | zc.check_idx;
             for t in &tmpl.zero_terms[zc.terms_start as usize..(zc.terms_start + zc.terms_len) as usize] {
                 let c = code(t.coeff);
-                by_left.push((t.left, src, t.right, c));
-                by_right.push((t.right, src, t.left, c));
+                by_left.push((t.left, src, [t.right, c]));
+                by_right.push((t.right, src, [t.left, c]));
+                by_out.push((tmpl.o1, src, [t.left, t.right, c]));
+                by_out.push((tmpl.o2, src, [t.left, t.right, c]));
             }
         }
         let (p1_start, p1_groups, p1_terms) = OwnedWiring::compress(by_left, tmpl.log_in);
         let (p2_start, p2_groups, p2_terms) = OwnedWiring::compress(by_right, tmpl.log_in);
+        let (fw_start, fw_groups, fw_terms) = OwnedWiring::compress(by_out, tmpl.log_out);
         Ok(OwnedWiring {
             copies: self.copies,
             log_copies: self.log_copies,
@@ -513,10 +509,17 @@ impl<'a, B: PrimeField> QuadLayerOps<B> for LayerView<'a, B> {
             p2_start,
             p2_groups,
             p2_terms,
+            fw_start,
+            fw_groups,
+            fw_terms,
             coeffs: B::device_words(&others).ok_or_else(no_words)?.to_vec(),
             z1: B::device_words(self.z1_pows).ok_or_else(no_words)?.to_vec(),
             z2: B::device_words(self.z2_pows).ok_or_else(no_words)?.to_vec(),
         })
+    }
+
+    fn eval_layer(&self, v_in: &[B]) -> Vec<B> {
+        self.eval_base(v_in)
     }
 
     /// One copy's wiring at the per-copy parts of the points, the output table scaled by the copy

@@ -38,6 +38,7 @@ struct FieldKernels {
     gkr_weights: Kernel,
     gkr_phase: Kernel,
     gkr_fold: Kernel,
+    gkr_eval: Kernel,
     ecfft_points: Kernel,
     ecfft_psi: Kernel,
     /// `a + b` on the host (the GKR's partial sums).
@@ -56,6 +57,7 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
             gkr_weights: Kernel::SidecarGkrWeightsFp25519,
             gkr_phase: Kernel::SidecarGkrPhaseFp25519,
             gkr_fold: Kernel::SidecarGkrFoldFp25519,
+            gkr_eval: Kernel::SidecarGkrEvalFp25519,
             ecfft_points: Kernel::SidecarEcfftPointsFp25519,
             ecfft_psi: Kernel::SidecarEcfftPsiFp25519,
             add: add_words::<dsig_sidecar::fields::Fp25519>,
@@ -491,8 +493,8 @@ struct GkrLayer {
     log_in: usize,
     o1: u32,
     o2: u32,
-    /// Phase 1 and phase 2 wiring (`start | groups | terms`) and their terms' offsets.
-    wire: [(Buffer, usize); 2],
+    /// Phase 1, phase 2 and forward wiring (`start | groups | terms`) and their terms' offsets.
+    wire: [(Buffer, usize); 3],
     consts: Buffer,
     z1_off: usize,
     z2_off: usize,
@@ -544,33 +546,32 @@ impl GpuGkr {
         let limbs = k.limbs32 / 2;
         let eb = (k.limbs32 * 4) as u64;
         let d = job.layers.len();
-        if d == 0 || job.values.len() != d + 1 {
-            return Err(Error::Shape("a GKR job needs D layers and D + 1 value tables".into()));
+        if d == 0 || job.input.len() != limbs << (job.layers[d - 1].log_in + job.log_copies) {
+            return Err(Error::Shape("a GKR job needs layers and an input of the last layer's size".into()));
         }
         let t = Instant::now();
         let mut bytes = 0u64;
         let mut values = Vec::with_capacity(d + 1);
-        for (j, words) in job.values.iter().enumerate() {
-            let want = if j < d { job.layers[j].log_out } else { job.layers[d - 1].log_in } + job.log_copies;
-            if words.len() != limbs << want {
-                return Err(Error::Shape(format!("GKR values {j}: {} words, want {}", words.len(), limbs << want)));
-            }
-            let data = words_as_bytes(words);
-            let buf = dev.buffer(data.len() as u64)?;
-            for (c, part) in data.chunks(UPLOAD_BYTES).enumerate() {
-                dev.run_with(&[Step::UploadAt(&buf, (c * UPLOAD_BYTES) as u64, part)], |_| ())?;
-            }
-            bytes += data.len() as u64;
-            values.push(buf);
+        for l in &job.layers {
+            values.push(dev.buffer(eb << (l.log_out + job.log_copies))?);
         }
+        let input = dev.buffer(eb << (job.layers[d - 1].log_in + job.log_copies))?;
+        let data = words_as_bytes(job.input);
+        for (c, part) in data.chunks(UPLOAD_BYTES).enumerate() {
+            dev.run_with(&[Step::UploadAt(&input, (c * UPLOAD_BYTES) as u64, part)], |_| ())?;
+        }
+        bytes += data.len() as u64;
+        values.push(input);
         let mut layers = Vec::with_capacity(d);
         for (j, l) in job.layers.iter().enumerate() {
             if j + 1 < d && job.layers[j + 1].log_out != l.log_in {
                 return Err(Error::Shape(format!("GKR layer {j}: inputs differ from layer {}'s outputs", j + 1)));
             }
-            let mut wire = Vec::with_capacity(2);
-            for (start, groups, terms) in [(l.p1_start, l.p1_groups, l.p1_terms), (l.p2_start, l.p2_groups, l.p2_terms)] {
-                if start.len() != (1usize << l.log_in) + 1 {
+            let mut wire = Vec::with_capacity(3);
+            for (keys, start, groups, terms) in
+                [(l.log_in, l.p1_start, l.p1_groups, l.p1_terms), (l.log_in, l.p2_start, l.p2_groups, l.p2_terms), (l.log_out, l.fw_start, l.fw_groups, l.fw_terms)]
+            {
+                if start.len() != (1usize << keys) + 1 {
                     return Err(Error::Shape(format!("GKR layer {j}: wiring keys")));
                 }
                 let mut all: Vec<u32> = Vec::with_capacity(start.len() + groups.len() + terms.len());
@@ -594,9 +595,28 @@ impl GpuGkr {
                 dev.run_with(&[Step::Upload(&cbuf, words_as_bytes(&consts))], |_| ())?;
             }
             bytes += (consts.len() * 8) as u64;
-            let [w1, w2]: [(Buffer, usize); 2] = wire.try_into().map_err(|_| Error::Shape("two phases".into()))?;
-            layers.push(GkrLayer { log_out: l.log_out, log_in: l.log_in, o1: l.o1, o2: l.o2, wire: [w1, w2], consts: cbuf, z1_off, z2_off });
+            let wire: [(Buffer, usize); 3] = wire.try_into().map_err(|_| Error::Shape("three wiring forms".into()))?;
+            layers.push(GkrLayer { log_out: l.log_out, log_in: l.log_in, o1: l.o1, o2: l.o2, wire, consts: cbuf, z1_off, z2_off });
         }
+        // Every layer's values from the input, top layer last.
+        let mut steps = Vec::with_capacity(2 * d);
+        for j in (0..d).rev() {
+            let l = &layers[j];
+            steps.push(Step::Zero(&values[j], eb << (l.log_out + job.log_copies)));
+            let push = [
+                to_u32(job.copies, "copies")?,
+                l.log_out as u32,
+                l.log_in as u32,
+                l.o1,
+                l.o2,
+                to_u32(l.wire[2].1, "terms")?,
+                to_u32(l.z1_off, "z1")?,
+                to_u32(l.z2_off, "z2")?,
+            ];
+            steps.push(Step::Dispatch8(k.gkr_eval, vec![&values[j], &values[j + 1], &l.wire[2].0, &l.consts], push, groups(&dev, job.copies << l.log_out)?));
+        }
+        dev.run_with(&steps, |_| ())?;
+        drop(steps);
         let max_out = layers.iter().map(|l| l.log_out).max().unwrap_or(0) + job.log_copies;
         let max_in = layers.iter().map(|l| l.log_in).max().unwrap_or(0) + job.log_copies;
         let (n_out, n_in) = ((1u64 << max_out) * eb, (1u64 << max_in) * eb);
@@ -789,6 +809,12 @@ impl GpuGkr {
         drop(steps);
         (self.cur, self.vt, self.len) = (next, VTable::Ping(v_out), len2);
         if len2 >= 2 { self.reduce(&bytes, g) } else { Ok(Vec::new()) }
+    }
+
+    /// `V_0`, the output layer's values.
+    pub fn outputs(&self) -> Result<Vec<u64>, Error> {
+        let b = &self.values[0];
+        self.run(&[Step::Download(b, 0, b.size())], |s| crate::copy_bytes_to_words(s[0]))
     }
 
     /// `(f0, f1, v0, v1)` of tables of two entries.

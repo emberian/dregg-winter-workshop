@@ -1202,7 +1202,7 @@ impl SidecarAccelerator for ServiceBaseFold {
             log_in: usize,
             o1: u32,
             o2: u32,
-            arrays: [Lent<u32>; 6],
+            arrays: [Lent<u32>; 9],
             words: [Lent<u64>; 3],
         }
         let (field, copies, log_copies) = (job.field, job.copies, job.log_copies);
@@ -1214,11 +1214,11 @@ impl SidecarAccelerator for ServiceBaseFold {
                 log_in: l.log_in,
                 o1: l.o1,
                 o2: l.o2,
-                arrays: [l.p1_start, l.p1_groups, l.p1_terms, l.p2_start, l.p2_groups, l.p2_terms].map(Lent::new),
+                arrays: [l.p1_start, l.p1_groups, l.p1_terms, l.p2_start, l.p2_groups, l.p2_terms, l.fw_start, l.fw_groups, l.fw_terms].map(Lent::new),
                 words: [l.coeffs, l.z1, l.z2].map(Lent::new),
             })
             .collect();
-        let values: Vec<Lent<u64>> = job.values.iter().map(|v| Lent::new(v)).collect();
+        let input = Lent::new(job.input);
         let id = self.client.call(false, move |s| -> Result<u64, String> {
             // SAFETY: the lender blocks in `call` until this job has finished.
             let job = unsafe {
@@ -1239,12 +1239,15 @@ impl SidecarAccelerator for ServiceBaseFold {
                             p2_start: l.arrays[3].get(),
                             p2_groups: l.arrays[4].get(),
                             p2_terms: l.arrays[5].get(),
+                            fw_start: l.arrays[6].get(),
+                            fw_groups: l.arrays[7].get(),
+                            fw_terms: l.arrays[8].get(),
                             coeffs: l.words[0].get(),
                             z1: l.words[1].get(),
                             z2: l.words[2].get(),
                         })
                         .collect(),
-                    values: values.iter().map(|v| v.get()).collect(),
+                    input: input.get(),
                 }
             };
             let g = GpuGkr::new(s.dev.clone(), &job).map_err(|e| format!("GPU GKR session: {e}"))?;
@@ -1287,6 +1290,10 @@ impl Drop for ServiceGkr {
 }
 
 impl DeviceGkr for ServiceGkr {
+    fn outputs(&mut self) -> Result<Vec<u64>, String> {
+        self.with(|g| g.outputs())
+    }
+
     fn weights(&mut self, j: usize, log_lo: usize, terms: &[(&[u64], &[u64])]) -> Result<(), String> {
         let terms: Vec<(Lent<u64>, Lent<u64>)> = terms.iter().map(|(a, b)| (Lent::new(a), Lent::new(b))).collect();
         // SAFETY: the lender blocks in `call` until this job has finished.

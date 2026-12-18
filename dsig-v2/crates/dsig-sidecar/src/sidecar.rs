@@ -53,7 +53,7 @@ use crate::qcir::QCircuit;
 use crate::quad_gkr::{
     self, FinalLinearClaim, GkrError, InputMap, LinearBatch, MaskLayout, QuadGkrMasks, QuadGkrProof,
 };
-use crate::template::{Template, build_z_powers, eval_all, make_layer_views};
+use crate::template::{Template, build_z_powers, make_layer_views};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidecarError {
@@ -863,13 +863,10 @@ impl<B: PrimeField> Sidecar<B> {
         let z2 = B::sample_transcript(&mut t);
         let (z1p, z2p) = build_z_powers(self.template.num_checks(), z1, z2);
         let layers = make_layer_views(&self.template, &z1p, &z2p);
-        let vals = eval_all(&layers, v_in);
-        if vals[0].iter().any(|v| !v.is_zero()) {
-            return Err(SidecarError::Witness("the circuit does not hold on this witness"));
-        }
-        phase.mark("eval");
-        let (gkr, mut lin) = quad_gkr::prove_layers(&self.input_map(&pub_bits, fin), &layers, &vals, &masks, &mut t)?;
-        drop(vals);
+        let (gkr, mut lin) = match quad_gkr::prove_layers(&self.input_map(&pub_bits, fin), &layers, v_in, &masks, &mut t) {
+            Err(GkrError::NonZeroOutput) => return Err(SidecarError::Witness("the circuit does not hold on this witness")),
+            r => r?,
+        };
         phase.mark("gkr");
         let mut table_parts = None;
         if let Some((tc, tst)) = &table {
