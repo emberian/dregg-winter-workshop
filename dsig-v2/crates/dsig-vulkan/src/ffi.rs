@@ -796,6 +796,79 @@ impl Staging {
     }
 }
 
+/// Slots of the upload ring and the bytes of each.
+const RING_SLOTS: usize = 4;
+const RING_SLOT_BYTES: u64 = 32 << 20;
+/// A job whose leading uploads reach this many bytes streams them through the ring.
+const RING_MIN_BYTES: u64 = 16 << 20;
+
+/// The upload ring: a job's leading uploads go to the device a slot at a time, each slot copied by
+/// its own submission while the host fills the next, instead of the whole upload copied into the
+/// staging buffer before one submission (host copy, then transfer, then wipe, one after another).
+/// A slot is refilled only after its fence; the bytes the job left in the slots are wiped once its
+/// work has finished ([`RingGuard`]), as the staging buffer's are.
+struct Ring {
+    buffer: VkBuffer,
+    memory: VkDeviceMemory,
+    mapped: *mut u8,
+    pools: [VkCommandPool; RING_SLOTS],
+    cmds: [VkCommandBuffer; RING_SLOTS],
+    fences: [VkFence; RING_SLOTS],
+    /// Submitted and its fence not yet waited for.
+    busy: [bool; RING_SLOTS],
+    /// Bytes `[0, dirty)` of the slot hold a job's uploads.
+    dirty: [u64; RING_SLOTS],
+    next: usize,
+}
+
+impl Ring {
+    const EMPTY: Self = Self {
+        buffer: 0,
+        memory: 0,
+        mapped: null_mut(),
+        pools: [0; RING_SLOTS],
+        cmds: [null_mut(); RING_SLOTS],
+        fences: [0; RING_SLOTS],
+        busy: [false; RING_SLOTS],
+        dirty: [0; RING_SLOTS],
+        next: 0,
+    };
+}
+
+/// Waits for every ring submission and wipes the ring's dirty bytes, on every exit of a job that
+/// used the ring.
+struct RingGuard<'a> {
+    ring: std::cell::RefMut<'a, Ring>,
+    device: VkDevice,
+    fns: &'a DeviceFns,
+}
+
+impl Drop for RingGuard<'_> {
+    fn drop(&mut self) {
+        let r = &mut *self.ring;
+        // SAFETY: the fences and mapping belong to this engine; the host touches a slot only after
+        // its submission finished.
+        unsafe {
+            for k in 0..RING_SLOTS {
+                if r.busy[k] {
+                    if (self.fns.wait_for_fences)(self.device, 1, &r.fences[k], 1, u64::MAX) != VK_SUCCESS {
+                        let _ = (self.fns.device_wait_idle)(self.device);
+                    }
+                    r.busy[k] = false;
+                }
+            }
+            for k in 0..RING_SLOTS {
+                if r.dirty[k] > 0 {
+                    let slot = core::slice::from_raw_parts_mut(r.mapped.add(k * RING_SLOT_BYTES as usize), r.dirty[k] as usize);
+                    dsig_field::par::for_each_chunk_mut(slot, HOST_COPY_CHUNK, |_, chunk| chunk.fill(0));
+                    r.dirty[k] = 0;
+                }
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 pub(crate) struct Engine {
     lib: *mut c_void,
     destroy_instance: PfnDestroyInstance,
@@ -813,6 +886,9 @@ pub(crate) struct Engine {
     query_pool: VkQueryPool,
     pool: core::cell::RefCell<BufferPool>,
     staging: core::cell::RefCell<Staging>,
+    ring: core::cell::RefCell<Ring>,
+    /// The compute queue's family.
+    qfi: u32,
     /// Set once construction succeeded; before that the caller owns instance and library.
     owns_instance: bool,
     pub info: DeviceInfo,
@@ -1300,6 +1376,8 @@ impl Engine {
             query_pool: 0,
             pool: core::cell::RefCell::new(BufferPool { free: Vec::new(), free_bytes: 0 }),
             staging: core::cell::RefCell::new(Staging { buffer: 0, memory: 0, size: 0, mapped: null_mut(), dirty: 0 }),
+            ring: core::cell::RefCell::new(Ring::EMPTY),
+            qfi: 0,
             owns_instance: false,
             info,
         };
@@ -1310,6 +1388,7 @@ impl Engine {
     }
 
     unsafe fn init_objects(&mut self, qfi: u32, spirv: &[KernelSpec<'_>]) -> Result<(), VulkanError> {
+        self.qfi = qfi;
         let d = self.device;
         let fns = &self.fns;
         unsafe { (fns.get_device_queue)(d, qfi, 0, &mut self.queue) };
@@ -1649,8 +1728,137 @@ impl Engine {
         Ok(())
     }
 
+    /// The ring's command pools, command buffers, fences and buffer, made on first use (a failed
+    /// attempt leaves what it made for the next one, or for `Drop`).
+    fn ensure_ring(&self) -> Result<(), VulkanError> {
+        let mut r = self.ring.borrow_mut();
+        if !r.mapped.is_null() {
+            return Ok(());
+        }
+        let (d, f) = (self.device, &self.fns);
+        // SAFETY: every handle made here is this engine's and destroyed in `Drop`.
+        unsafe {
+            for k in 0..RING_SLOTS {
+                if r.pools[k] == 0 {
+                    let cpci = VkCommandPoolCreateInfo { s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, p_next: null(), flags: 0, queue_family_index: self.qfi };
+                    check("vkCreateCommandPool", (f.create_command_pool)(d, &cpci, null(), &mut r.pools[k]))?;
+                }
+                if r.cmds[k].is_null() {
+                    let cbai = VkCommandBufferAllocateInfo {
+                        s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                        p_next: null(),
+                        command_pool: r.pools[k],
+                        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                        command_buffer_count: 1,
+                    };
+                    check("vkAllocateCommandBuffers", (f.allocate_command_buffers)(d, &cbai, &mut r.cmds[k]))?;
+                }
+                if r.fences[k] == 0 {
+                    let fci = VkFenceCreateInfo { s_type: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, p_next: null(), flags: 0 };
+                    check("vkCreateFence", (f.create_fence)(d, &fci, null(), &mut r.fences[k]))?;
+                }
+            }
+        }
+        let (buffer, memory, _) = self.alloc(
+            RING_SLOTS as u64 * RING_SLOT_BYTES,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        )?;
+        let mut ptr: *mut c_void = null_mut();
+        // SAFETY: host-visible memory, mapped whole once and kept mapped.
+        let rc = unsafe { (f.map_memory)(d, memory, 0, VK_WHOLE_SIZE, 0, &mut ptr) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                (f.destroy_buffer)(d, buffer, null());
+                (f.free_memory)(d, memory, null());
+            }
+            return Err(VulkanError::Vk { op: "vkMapMemory", code: rc });
+        }
+        r.buffer = buffer;
+        r.memory = memory;
+        r.mapped = ptr.cast();
+        Ok(())
+    }
+
+    /// Send `uploads` to the device through the ring: each slot is filled on the host (across the
+    /// pool) and copied by its own submission, the next slot filled meanwhile. The caller's later
+    /// submissions on the queue follow these in order; it starts them with a transfer barrier.
+    ///
+    /// # Safety
+    /// `guard` is the ring of this engine; the destinations' ranges were checked.
+    unsafe fn stream_uploads(&self, guard: &mut RingGuard<'_>, uploads: &[(&RawBuffer, u64, &[u8])]) -> Result<(), VulkanError> {
+        let (d, f) = (self.device, &self.fns);
+        let r = &mut *guard.ring;
+        let mut pieces = uploads.iter().flat_map(|&(dst, offset, data)| {
+            data.chunks(RING_SLOT_BYTES as usize).enumerate().map(move |(i, part)| (dst, offset + (i as u64) * RING_SLOT_BYTES, part))
+        });
+        let mut pending = pieces.next();
+        while pending.is_some() {
+            let k = r.next;
+            r.next = (k + 1) % RING_SLOTS;
+            if r.busy[k] {
+                let rc = unsafe { (f.wait_for_fences)(d, 1, &r.fences[k], 1, u64::MAX) };
+                if rc != VK_SUCCESS {
+                    return Err(VulkanError::Vk { op: "vkWaitForFences", code: rc });
+                }
+                r.busy[k] = false;
+            }
+            let base = k as u64 * RING_SLOT_BYTES;
+            // SAFETY: slot `k` is `RING_SLOT_BYTES` of the mapping and no submission reads it.
+            let slot = unsafe { core::slice::from_raw_parts_mut(r.mapped.add(base as usize), RING_SLOT_BYTES as usize) };
+            let mut regions: Vec<(&RawBuffer, VkBufferCopy)> = Vec::new();
+            let mut used = 0u64;
+            while let Some((dst, at, part)) = pending {
+                let len = part.len() as u64;
+                if used + len > RING_SLOT_BYTES {
+                    break;
+                }
+                host_copy(part, &mut slot[used as usize..(used + len) as usize]);
+                regions.push((dst, VkBufferCopy { src_offset: base + used, dst_offset: at, size: len }));
+                used = (used + len).next_multiple_of(256).min(RING_SLOT_BYTES);
+                pending = pieces.next();
+            }
+            r.dirty[k] = r.dirty[k].max(used);
+            // SAFETY: the slot's command pool is idle (its fence was waited for).
+            unsafe {
+                let cmd = r.cmds[k];
+                check("vkResetCommandPool", (f.reset_command_pool)(d, r.pools[k], 0))?;
+                let bi = VkCommandBufferBeginInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    p_next: null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    p_inheritance_info: null(),
+                };
+                check("vkBeginCommandBuffer", (f.begin_command_buffer)(cmd, &bi))?;
+                for (dst, region) in &regions {
+                    if region.size > 0 {
+                        (f.cmd_copy_buffer)(cmd, r.buffer, dst.buffer, 1, region);
+                    }
+                }
+                check("vkEndCommandBuffer", (f.end_command_buffer)(cmd))?;
+                let si = VkSubmitInfo {
+                    s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    p_next: null(),
+                    wait_semaphore_count: 0,
+                    p_wait_semaphores: null(),
+                    p_wait_dst_stage_mask: null(),
+                    command_buffer_count: 1,
+                    p_command_buffers: &cmd,
+                    signal_semaphore_count: 0,
+                    p_signal_semaphores: null(),
+                };
+                check("vkResetFences", (f.reset_fences)(d, 1, &r.fences[k]))?;
+                check("vkQueueSubmit", (f.queue_submit)(self.queue, 1, &si, r.fences[k]))?;
+            }
+            r.busy[k] = true;
+        }
+        Ok(())
+    }
+
     /// Record `ops` into one command buffer (full barrier between operations), submit, wait, and
     /// pass borrowed `HOST_CACHED` staging slices directly to `map_out` without intermediate heap copies.
+    /// Leading uploads of at least [`RING_MIN_BYTES`] go ahead through the ring ([`Ring`]).
     pub(crate) fn run_with<R>(&self, ops: &[Op<'_>], map_out: impl FnOnce(&[&[u8]], Option<f64>) -> R) -> Result<R, VulkanError> {
         let align = |x: u64| x.next_multiple_of(256);
         let mut staging_need = 0u64;
@@ -1692,6 +1900,27 @@ impl Engine {
         if sets_need > MAX_SETS {
             return Err(VulkanError::TooManyDispatches(sets_need as usize));
         }
+        // The uploads before the job's first other operation, and their bytes.
+        let lead = ops.iter().take_while(|op| matches!(op, Op::Upload { .. })).count();
+        let lead_bytes: u64 = ops[..lead].iter().map(|op| if let Op::Upload { data, .. } = op { data.len() as u64 } else { 0 }).sum();
+        let (ops, mut ring_guard) = if lead_bytes >= RING_MIN_BYTES {
+            self.ensure_ring()?;
+            let uploads: Vec<(&RawBuffer, u64, &[u8])> = ops[..lead]
+                .iter()
+                .map(|op| match op {
+                    Op::Upload { dst, offset, data } => (*dst, *offset, *data),
+                    _ => unreachable!("leading uploads"),
+                })
+                .collect();
+            let mut guard = RingGuard { ring: self.ring.borrow_mut(), device: self.device, fns: &self.fns };
+            // SAFETY: the ring is this engine's and the ranges were checked above.
+            unsafe { self.stream_uploads(&mut guard, &uploads)? };
+            staging_need -= ops[..lead].iter().map(|op| if let Op::Upload { data, .. } = op { (data.len() as u64).next_multiple_of(256) } else { 0 }).sum::<u64>();
+            (&ops[lead..], Some(guard))
+        } else {
+            (ops, None)
+        };
+        let streamed = ring_guard.is_some();
         self.ensure_staging(staging_need.max(256))?;
         // RAII guard ensures mapped host-visible staging memory is zeroized even if command
         // recording, submission, wait, or `map_out` returns early with `?` or unwinds.
@@ -1737,7 +1966,9 @@ impl Engine {
             let stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
             let mut cursor = 0u64;
             for (k, op) in ops.iter().enumerate() {
-                if k > 0 {
+                // After streamed uploads the first operation waits for their transfers too (the
+                // ring's submissions come before this one on the queue).
+                if k > 0 || streamed {
                     (f.cmd_pipeline_barrier)(cmd, stages, stages | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, null(), 0, null());
                 }
                 match op {
@@ -1878,6 +2109,7 @@ impl Engine {
                 map_out(&borrowed, kernel_ns)
             };
             drop(st_guard);
+            drop(ring_guard.take());
             Ok(out)
         }
     }
@@ -1895,6 +2127,20 @@ impl Drop for Engine {
             for b in pooled {
                 (f.destroy_buffer)(d, b.buffer, null());
                 (f.free_memory)(d, b.memory, null());
+            }
+            let r = self.ring.get_mut();
+            for k in 0..RING_SLOTS {
+                if r.fences[k] != 0 {
+                    (f.destroy_fence)(d, r.fences[k], null());
+                }
+                if r.pools[k] != 0 {
+                    (f.destroy_command_pool)(d, r.pools[k], null());
+                }
+            }
+            if r.buffer != 0 {
+                (f.unmap_memory)(d, r.memory);
+                (f.destroy_buffer)(d, r.buffer, null());
+                (f.free_memory)(d, r.memory, null());
             }
             let st = self.staging.get_mut();
             if st.buffer != 0 {
