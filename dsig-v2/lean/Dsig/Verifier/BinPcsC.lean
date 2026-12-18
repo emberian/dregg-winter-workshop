@@ -100,6 +100,13 @@ set_option autoImplicit false
 @[extern "bp_cpt", never_extract] opaque cCpt : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_cval", never_extract] opaque cCval : UInt64 → UInt64 → UInt64
 @[extern "bp_ginv", never_extract] opaque cGinv : UInt64 → UInt64 → UInt64
+@[extern "bp_leaf_gf", never_extract] opaque cLeafGf : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_leaf_ext", never_extract] opaque cLeafExt : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_node", never_extract] opaque cNode : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_iroot", never_extract] opaque cIroot : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_sib", never_extract] opaque cSib : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_len_d", never_extract] opaque cLenD : UInt64 → UInt64 → UInt64
+@[extern "bp_assert_dig_eq", never_extract] opaque cAssertDigEq : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 
 /-- The operations the code is written over: handles `H`, tokens `T`. -/
 class Ops (H : Type) (T : outParam Type) where
@@ -132,6 +139,13 @@ class Ops (H : Type) (T : outParam Type) where
   cpt : UInt64 → UInt64 → H
   cval : UInt64 → H
   ginv : UInt64 → UInt64
+  leafGf : T → UInt64 → UInt64 → UInt64 → UInt64 → T
+  leafExt : T → UInt64 → UInt64 → UInt64 → UInt64 → T
+  node : T → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → T
+  iroot : T → UInt64 → T
+  sib : T → UInt64 → UInt64 → T
+  lenD : T → UInt64
+  assertDigEq : T → UInt64 → UInt64 → T
 
 /-- A handle of the evaluation whose state the caller passes as `cx`. -/
 def Hd (_ : UInt64) : Type := UInt64
@@ -169,6 +183,13 @@ instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) where
   cpt := cCpt cx
   cval := cCval cx
   ginv := cGinv cx
+  leafGf := cLeafGf cx
+  leafExt := cLeafExt cx
+  node := cNode cx
+  iroot := cIroot cx
+  sib := cSib cx
+  lenD := cLenD cx
+  assertDigEq := cAssertDigEq cx
 
 theorem pred_lt {j : UInt64} (h : 0 < j) : (j - 1).toNat < j.toNat := by
   have h' : 0 < j.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -183,6 +204,11 @@ theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).t
   rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)),
     UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)), hi]
   omega
+
+theorem sub_two_lt {n : UInt64} (h : 1 < n) : (n - 2).toNat < n.toNat := by
+  have h' : 1 < n.toNat := UInt64.lt_iff_toNat_lt.1 h
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp; omega))]
+  simp; omega
 
 /-- Every `i` from `i` below `n` has `p i`. -/
 @[specialize] def allFrom (n : UInt64) (p : UInt64 → Bool) (i : UInt64) : Bool :=
@@ -821,6 +847,137 @@ def sortGo (t0 : T) (qb Q lb n : UInt64) (t : T) : T :=
 termination_by n.toNat
 decreasing_by exact pred_lt h
 
+/-! ## The query phase: the Merkle openings (`BinPcsVerify.climb`, `climbAll`, `rootFromOpening`)
+
+Digests are handles into the digest list (`lenD` of them; the kernels `leafGf`, `leafExt`, `node`,
+`iroot`, `sib` each push one). A level of a climb lies on the word list as pairs: a node's heap
+index, then its digest's handle. -/
+
+/-- What a refused climb pushes last: no sibling cursor is `2^64 - 1`. -/
+@[inline] def stopW : UInt64 := 0xffffffffffffffff
+
+/-- The evaluation refused. -/
+@[inline] def refuse (t : T) : T := Ops.assertZero t (Ops.one : H)
+
+/-- One level `lvl` (`half = 2^(height - lvl)`) of tree `tree`'s climb (`BinPcsVerify.climb`), on
+the `n` pairs from pair `i` of the level at `lb` (read from `t0`), the siblings of opening `s` from
+the cursor `sc` (`ns` of them): a node with its partner, or with the next sibling; the next level's
+pairs pushed, then the cursor after the siblings used. A lone node with no sibling left refuses
+the evaluation and pushes `stopW`. -/
+def climbGo (t0 : T) (tree lvl half lb s ns i n sc : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let nd := Ops.getW (H := H) t0 (lb + 2 * i)
+    let d := Ops.getW (H := H) t0 (lb + 2 * i + 1)
+    let p := nd >>> 1
+    if h2 : (decide (1 < n) && Ops.getW (H := H) t0 (lb + 2 * i + 2) == nd ^^^ 1) = true then
+      let dh := Ops.lenD (H := H) t
+      let t := Ops.node (H := H) t tree lvl (p - half) d (Ops.getW (H := H) t0 (lb + 2 * i + 3))
+      climbGo t0 tree lvl half lb s ns (i + 2) (n - 2) sc (Ops.pushW (H := H) (Ops.pushW (H := H) t p) dh)
+    else if sc < ns then
+      let sh := Ops.lenD (H := H) t
+      let t := Ops.sib (H := H) t s sc
+      let dh := Ops.lenD (H := H) t
+      let t := if nd &&& 1 == 0 then Ops.node (H := H) t tree lvl (p - half) d sh
+        else Ops.node (H := H) t tree lvl (p - half) sh d
+      climbGo t0 tree lvl half lb s ns (i + 1) (n - 1) (sc + 1) (Ops.pushW (H := H) (Ops.pushW (H := H) t p) dh)
+    else Ops.pushW (H := H) (refuse (H := H) t) stopW
+  else Ops.pushW (H := H) t sc
+termination_by n.toNat
+decreasing_by
+  · exact sub_two_lt (by simp only [Bool.and_eq_true, decide_eq_true_eq] at h2; exact h2.1)
+  · exact pred_lt h
+
+/-- `rem` levels of tree `tree`'s climb from level `lvl` (`BinPcsVerify.climbAll`), the level's
+`m` pairs at `lb`, the siblings of opening `s` (`ns` of them) from the cursor `sc`: `climbGo` per
+level at `half = 2^(rem - 1)`; after the last level its first digest handle and the cursor pushed.
+A refused level ends it (`stopW` pushed last). -/
+def climbAllC (tree s ns rem lvl lb m sc : UInt64) (t : T) : T :=
+  if h : 0 < rem then
+    let nb := Ops.lenW (H := H) t
+    let t := climbGo (H := H) t tree lvl ((1 : UInt64) <<< (rem - 1)) lb s ns 0 m sc t
+    let e := Ops.lenW (H := H) t - 1
+    let c := Ops.getW (H := H) t e
+    if c == stopW then t else climbAllC tree s ns (rem - 1) (lvl + 1) nb ((e - nb) >>> 1) c t
+  else Ops.pushW (H := H) (Ops.pushW (H := H) t (Ops.getW (H := H) t (lb + 1))) sc
+termination_by rem.toNat
+decreasing_by exact pred_lt h
+
+/-- Whether the pairs `i, …, i + n` at `lb` have strictly increasing indices. -/
+def incrGo (t0 : T) (lb i n : UInt64) : Bool :=
+  if h : 0 < n then
+    Ops.getW (H := H) t0 (lb + 2 * i) < Ops.getW (H := H) t0 (lb + 2 * i + 2) && incrGo t0 lb (i + 1) (n - 1)
+  else true
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Push the `n` pairs at `lb` from pair `i`, `hp` added to each index. -/
+def pushHeap (t0 : T) (lb hp i n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    pushHeap t0 lb hp (i + 1) (n - 1) (Ops.pushW (H := H)
+      (Ops.pushW (H := H) t (hp + Ops.getW (H := H) t0 (lb + 2 * i))) (Ops.getW (H := H) t0 (lb + 2 * i + 1)))
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- **The root of tree `tree`'s opening is the digest `eh`** (`BinPcsVerify.rootFromOpening` at
+height `h` is `some` of it), the leaves' `m` pairs (index, digest handle) at `lb`, the siblings
+opening `tree`'s; else the evaluation is refused. -/
+def rootCheck (tree h lb m eh : UInt64) (t : T) : T :=
+  let ns := Ops.pword H 3 tree
+  if m == 0 || !incrGo (H := H) t lb 0 (m - 1) then refuse (H := H) t
+  else if h == 0 then
+    if m == 1 && Ops.getW (H := H) t lb == 0 && ns == 0 then
+      Ops.assertDigEq (H := H) t (Ops.getW (H := H) t (lb + 1)) eh
+    else refuse (H := H) t
+  else if 64 ≤ h || Ops.getW (H := H) t (lb + 2 * (m - 1)) >>> h != 0 then refuse (H := H) t
+  else
+    let nb := Ops.lenW (H := H) t
+    let t := pushHeap (H := H) t lb ((1 : UInt64) <<< h) 0 m t
+    let t := climbAllC (H := H) tree tree ns h 1 nb m 0 t
+    let e := Ops.lenW (H := H) t - 1
+    let c := Ops.getW (H := H) t e
+    if c == stopW then t
+    else if c == ns then Ops.assertDigEq (H := H) t (Ops.getW (H := H) t (e - 1)) eh
+    else refuse (H := H) t
+
+/-- Push the leaves of opening `tree` for the `n` queried fiber indices from `i` (word `qb + i`):
+per query the pair (the index, the handle of its leaf digest), the leaf of its `2^k` symbols:
+opening `0`'s base symbols at tree `0` (`leafGf`), else the scratch list's from `fb` (`leafExt`). -/
+def leaves (t0 : T) (tree qb fb k i n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let q := Ops.getW (H := H) t0 (qb + i)
+    let dh := Ops.lenD (H := H) t
+    let t := if tree == 0 then Ops.leafGf (H := H) t 0 q (i <<< k) ((1 : UInt64) <<< k)
+      else Ops.leafExt (H := H) t tree q (fb + (i <<< k)) ((1 : UInt64) <<< k)
+    leaves t0 tree qb fb k (i + 1) (n - 1) (Ops.pushW (H := H) (Ops.pushW (H := H) t q) dh)
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- **The Merkle check of stage `tree`**: the leaves of its `nq` queried fiber indices (words from
+`qb`; their symbols `2^k` each, opening `0`'s base symbols at tree `0`, else the scratch list's
+from `fb`), climbed at height `h` to the digest `eh` (`rootCheck`). -/
+def merkleStage (tree h qb nq fb k eh : UInt64) (t : T) : T :=
+  let lb := Ops.lenW (H := H) t
+  rootCheck (H := H) tree h lb nq eh (leaves (H := H) t tree qb fb k 0 nq t)
+
+/-- The Merkle checks of the stages `s, …, s + n - 1` after stage `0` (`BinPcsVerify.merkleGo`),
+the height before stage `s` `d`: stage `s`'s queries and symbols named by the table at `tb`
+(words `tb + 3 (s - 1)`, `+ 1`, `+ 2`: the queries' first word, their number, the symbols' first
+scratch entry), its root inner root `s - 1`. -/
+def merkleGoC (tb s n d : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let k := fold H s
+    let e := tb + 3 * (s - 1)
+    let rh := Ops.lenD (H := H) t
+    let t := Ops.iroot (H := H) t (s - 1)
+    let t := merkleStage (H := H) s (d - k) (Ops.getW (H := H) t e) (Ops.getW (H := H) t (e + 1))
+      (Ops.getW (H := H) t (e + 2)) k rh t
+    merkleGoC tb (s + 1) (n - 1) (d - k) t
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
 end ops
 
 /-! ## Exports -/
@@ -852,5 +1009,15 @@ token `t`; the token after them. -/
 /-- The `q` words from `qb` sorted without repeats, pushed (`sortGo`); the token after them. -/
 @[export bp_sort_queries] def sortQueriesC (cx t qb q : UInt64) : UInt64 :=
   sortGo (H := Hd cx) (T := Tk cx) t qb q 0 q t
+
+/-- The Merkle check of stage `tree` (`merkleStage`) at height `h`, the stage's `fold tree` folds;
+the token after it. -/
+@[export bp_merkle_stage] def merkleStageC (cx t tree h qb nq fb eh : UInt64) : UInt64 :=
+  merkleStage (H := Hd cx) (T := Tk cx) tree h qb nq fb (fold (Hd cx) tree) eh t
+
+/-- The Merkle checks of every stage after `0` (`merkleGoC`), the stages' table at `tb`; the token
+after them. -/
+@[export bp_merkle_inner] def merkleInnerC (cx t tb : UInt64) : UInt64 :=
+  merkleGoC (H := Hd cx) (T := Tk cx) tb 1 (nStages (Hd cx) - 1) (d0 (Hd cx) - fold (Hd cx) 0) t
 
 end Dsig.Verifier.BinPcsC

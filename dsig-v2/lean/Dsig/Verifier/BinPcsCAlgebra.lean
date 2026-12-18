@@ -216,8 +216,8 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
     have hX : 30000 * claims.length ≤ 30000 * 1024 := Nat.mul_le_mul_left _ hK
     generalize 30000 * claims.length = X at hmwl hX
     omega
-  have hf3 : tk3.tr = tk.tr ∧ tk3.ws = tk.ws ∧ tk3.last = tk.last ∧ tk3.ok = tk.ok := by
-    rw [← htk3, ← htk2]; exact ⟨rfl, rfl, rfl, rfl⟩
+  have hf3 : tk3.tr = tk.tr ∧ tk3.ws = tk.ws ∧ tk3.last = tk.last ∧ tk3.ok = tk.ok ∧ tk3.ds = tk.ds := by
+    rw [← htk3, ← htk2]; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
   have hfin : (claimLoop (H := W) tk2 (UInt64.ofNat (pre.length + 2)) (UInt64.ofNat (r.bitVars - 6 - r.finalVars)) 0
       (UInt64.ofNat (r.bitVars - 6)) (sigGo (H := W) tk2 (UInt64.ofNat tk.s.length) c.alpha 0 320) : E) =
       claimGo pf (r.bitVars - 6 - r.finalVars) 0 (sigmaOf pf claims.length c.eta c.alpha) c.rs := hloop
@@ -226,8 +226,8 @@ theorem sumcheckC_model (hr : rowOk r = true) (hcl : claimsBad r claims = false)
   dsimp only
   rw [heta, halpha, hwvU, htfU, hfvU, hKU, hc2, hrb, hnt, hpc, m_len (descriptorWords ms r) pf claims tk]
   rw [hfe, hfe', hwe, hwe' _ rfl, m_assertZero]
-  obtain ⟨e1, e2, e3, e4⟩ := hf3
-  simp only [Tok.mk.injEq, e1, e2, e3, e4, true_and]
+  obtain ⟨e1, e2, e3, e4, e5⟩ := hf3
+  simp only [Tok.mk.injEq, e1, e2, e3, e4, e5, true_and, and_true]
   congr 1
   have hz : (Ops.add (H := W) (claimLoop (H := W) tk2 (UInt64.ofNat (pre.length + 2))
       (UInt64.ofNat (r.bitVars - 6 - r.finalVars)) 0 (UInt64.ofNat (r.bitVars - 6))
