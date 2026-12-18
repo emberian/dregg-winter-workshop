@@ -36,7 +36,12 @@ of the leaf, the registration says which starts it admits
 (`Experiment.start`, a predicate), and the leaf's digest is `L s`, so the
 tree digest binds the start of every leaf as it binds the published words
 of every node. A receiver that holds the starts recomputes the digest from
-them as it does from the published words. A constant start is the
+them as it does from the published words. A leaf carries a claim like
+every node: a leaf whose rows take a value they do not check (the weight of
+a flat proof's key, for a leaf that verifies that proof) carries the claim
+that the value is that map's, and its start is admitted when the claim
+holds (`Residual.base`), which the final receiver's evaluation of the blend
+makes true for every leaf of an accepted tree. A constant start is the
 instance `fun _ s => s = start`; a registered checkpoint `C` with a hash
 port is `fun _ s => hash s = C`.
 
@@ -770,9 +775,20 @@ variable {A : Type}
     extraction experiment accepts under the four keys. Nothing in Lean
     instantiates it for the Rust keys. Each field names its discharger.
 
-    * `base`: an accepted leaf states a start `s` the registration admits,
-      its state is `s`, its digest the leaf digest `L s`, its size zero and
-      its carry neutral. A theorem for the registered Base key at
+    * `base`: an accepted leaf states a start `s`, its state is `s`, its
+      digest the leaf digest `L s` and its size zero; and when its carried
+      claim holds of the blended maps and no fold on its own tape failed,
+      the registration admits `s`. A leaf whose rows take a value they do
+      not check (a flat key's weight at the flat proof's point, the input
+      of a recorded verifier) carries the claim that the value is that
+      map's, and the final receiver's one evaluation of the blend makes it
+      true: the extraction hands every leaf a true carry (`unwind`,
+      `unfan`), so its start follows. A leaf may fold several such claims
+      into its one carry with coins of its own tape; their failures are
+      counted with every other fold's by `adaptive`. A Base key that checks
+      everything it uses carries `neutral` and admits its start
+      unconditionally: `base_of_neutral` gives the field from that form.
+      A theorem for the registered Base key at
       `L := CycleWork.leafDigest perm`: `CycleBase.base_field` proves this
       field for the experiment whose Base shells are the tables on which
       the Base key's two Lean pieces hold (`Work.Base.template`,
@@ -941,7 +957,8 @@ structure Residual (R : List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine)
     (k : KeyList ι) (p : Play ι) (e : Experiment A ι) : Prop where
   base : ∀ tape a f c y, e.shell tape (k.digest .base) a f c y →
-    ∃ s, e.start a s ∧ f.state = s ∧ f.digest = L s ∧ value c = 0 ∧ y = neutral
+    ∃ s, f.state = s ∧ f.digest = L s ∧ value c = 0 ∧
+      (y.Holds k.blended → ¬Leak budget p k.blended tape → e.start a s)
   step : k.Has .step → ∀ tape a f new out, e.shell tape (k.digest .step) a f new out →
     ∃ t b past g old κ prev x w c, tape = t :: b :: past ∧
       Link k p past b t κ prev out x w c ∧
@@ -977,18 +994,32 @@ variable {R : List Word → List Word → List Word → Prop}
   {J : List Word → List Word → List Word → List Word → Prop}
   {L : Leaf} {H : Compress} {G : Combine} {k : KeyList ι}
 
+/-- **A leaf that carries nothing.** A Base key whose accepted shells
+    admit their start unconditionally and carry `neutral` satisfies the
+    `base` field: the carried-claim premise is not needed. The registered
+    Base key (`CycleBase.base_field`) is of this form. -/
+theorem base_of_neutral {e : Experiment A ι} {p : Play ι}
+    (h : ∀ tape a f c y, e.shell tape (k.digest .base) a f c y →
+      ∃ s, e.start a s ∧ f.state = s ∧ f.digest = L s ∧ value c = 0 ∧ y = neutral) :
+    ∀ tape a f c y, e.shell tape (k.digest .base) a f c y →
+      ∃ s, f.state = s ∧ f.digest = L s ∧ value c = 0 ∧
+        (y.Holds k.blended → ¬Leak budget p k.blended tape → e.start a s) :=
+  fun tape a f c y sh =>
+    let ⟨s, st, hs, dg, z, _⟩ := h tape a f c y sh
+    ⟨s, hs, dg, z, fun _ _ => st⟩
+
 /-- The extracted lineage of an accepted receipt: leaves at starts the
     registration admits, with the leaf digest of their start, and one
     application of `R`, or a comb of applications of `J`, with a true carry
-    at every inner node. A Join node records which Join key accepted it and
+    at every node, leaves included. A Join node records which Join key accepted it and
     that its children are as many as that key's arity. -/
 inductive History (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine)
     (k : KeyList ι) (e : Experiment A ι) (a : A) :
     List E → Counter → Frame → Carry ι → Prop where
-  | leaf {tape f c} (s : List Word) : value c = 0 → e.start a s → f.state = s →
-      f.digest = L s → History R J L H G k e a tape c f neutral
+  | leaf {tape f c y} (s : List Word) : value c = 0 → e.start a s → f.state = s →
+      f.digest = L s → y.Holds k.blended → History R J L H G k e a tape c f y
   | step {past old g prev b t new f out} :
       History R J L H G k e a past old g prev →
       value new = value old + 1 →
@@ -1011,8 +1042,8 @@ theorem History.reaches {e : Experiment A ι} {a : A}
     ∃ log : Log, log.size = value count ∧ Run R J (e.start a) log f.state ∧
       log.digest L H G = f.digest := by
   induction tr with
-  | leaf s z st hs dg =>
-    refine ⟨neutral_valid k, .leaf s, by simp [Log.size, z], ?_, ?_⟩
+  | leaf s z st hs dg hy =>
+    refine ⟨hy, .leaf s, by simp [Log.size, z], ?_, ?_⟩
     · rw [hs]
       exact .leaf st
     · rw [dg]
@@ -1110,8 +1141,8 @@ private theorem lineage {e : Experiment A ι} {p : Play ι}
     intro tape len κ count f y has outer last clean
     cases κ with
     | base =>
-      obtain ⟨s,st,hs,dg,z,rfl⟩ := localOK.base tape a f count y outer
-      exact .leaf s z st hs dg
+      obtain ⟨s,hs,dg,z,st⟩ := localOK.base tape a f count y outer
+      exact .leaf s z (st last clean) hs dg last
     | step =>
       obtain ⟨t,b,past,g,old,κ',prev,x,w,c,rfl,h,inc,rel,dig,pend⟩ :=
         localOK.step has tape a f count y outer
@@ -1151,7 +1182,7 @@ theorem induction_at {e : Experiment A ι} {p : Play ι}
     History R J L H G k e a tape count f y :=
   lineage localOK a tape.length tape rfl κ count f y has outer last clean
 
-#assert_std_axioms closed_children shared_children History.reaches induction_at
+#assert_std_axioms base_of_neutral closed_children shared_children History.reaches induction_at
 
 /-! ## The failure event and its count -/
 
@@ -1196,7 +1227,8 @@ private theorem escape (k : KeyList ι) (p : Play ι)
     one to the size; a Join of `n` children draws `3n - 1` (two per child
     and one per merge) and adds `n - 1`, and `3n - 1 ≤ 5 (n - 1)` for
     `n ≥ 2`, so the experiment of a receipt of size `s` has at most `5 * s`
-    rounds. -/
+    rounds besides the coins its leaves draw to fold their own carried
+    claims (none for a leaf that carries one claim or `neutral`). -/
 noncomputable def failures (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine) (k : KeyList ι) (p : Play ι) (κ : Kind) (count : Counter)

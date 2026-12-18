@@ -169,7 +169,7 @@ theorem chain_residual {G : Combine} (perm : List UInt64 → List UInt64) (V : C
     (split : Split k V) (ext : Extraction k V (chained perm V.alone k p St b sk R)) :
     Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (fun _ _ _ _ => False)
       (leafDigest perm) (stepDigest perm) G k p (chained perm V.alone k p St b sk R) where
-  base := chain_base_field perm V.alone k p b sk R St hst hs hwidth hne
+  base := base_of_neutral (chain_base_field perm V.alone k p b sk R St hst hs hwidth hne)
   step := fun _ => chain_step_field perm V.alone k p St b sk R hsel hmul hk1 hs0 hlen hports hg hR
   join := fun has => absurd has (chain_no_join k hsel .closed)
   shared := fun has => absurd has (chain_no_join k hsel .shared)
@@ -238,8 +238,8 @@ theorem tree_residual (perm : List UInt64 → List UInt64) (e : Experiment A ι)
           q.2.carry) :
     Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (t.j2.J perm) (leafDigest perm)
       (stepDigest perm) (joinDigest perm) k play (treeExp perm (e.verifying V) k play St b sk t R) where
-  base := lift hd.base_shared (lift hd.base_join
-    (CycleStep.base_field perm _ k play b sk R St hst hs hwidth hd.base_step))
+  base := base_of_neutral (lift hd.base_shared (lift hd.base_join
+    (CycleStep.base_field perm _ k play b sk R St hst hs hwidth hd.base_step)))
   step := fun _ => lift hd.step_shared (lift hd.step_join
     (CycleStep.step_field perm _ k play sk R hsel hmul hk1 hs0 hlen hports hgs hRs))
   join := fun _ => lift hd.join_shared (join_field perm _ k play t.j2 R hsel h2 jmul js0 jlen jports hk2 hgj hRj)

@@ -906,7 +906,7 @@ example {A : Type} {J : List Word → List Word → List Word → List Word → 
     Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) J (leafDigest perm) (stepDigest perm) G k p
       (stepped (CycleBase.registered e (k.digest .base) (fun _ => True) (CycleBase.baseShell perm b)) k p perm sk R) :=
   { h with
-    base := base_field perm e k p b sk R _ (fun _ _ => trivial) hs hwidth hne
+    base := base_of_neutral (base_field perm e k p b sk R _ (fun _ _ => trivial) hs hwidth hne)
     step := fun _ => step_field perm _ k p sk R hsel hmul hk1 hs0 hlen hports hg hR }
 
 /-! ## The Step key of a chain registration -/
@@ -1102,7 +1102,7 @@ example {A : Type} {G : Combine} (perm : List UInt64 → List UInt64) (e : Exper
     Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (fun _ _ _ _ => False) (leafDigest perm)
       (stepDigest perm) G k p (chained perm e k p (fun _ => True) b sk R) :=
   { h with
-    base := chain_base_field perm e k p b sk R _ (fun _ _ => trivial) hs hwidth hne
+    base := base_of_neutral (chain_base_field perm e k p b sk R _ (fun _ _ => trivial) hs hwidth hne)
     step := fun _ => chain_step_field perm e k p _ b sk R hsel hmul hk1 hs0 hlen hports hg hR
     join := fun has => absurd has (chain_no_join k hsel .closed)
     shared := fun has => absurd has (chain_no_join k hsel .shared) }

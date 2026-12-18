@@ -19,12 +19,15 @@ such tables:
   pieces hold, read as a frame, a size and a carry;
 * `registered e kb St sh`: the experiment `e` admitting the starts `St`
   under every anchor, with Base shells `sh` under key digest `kb`;
-* `base_field`: `Residual.base` for `registered e (k.digest .base) St (baseShell perm b)`
-  for every start predicate `St` that admits what the key's rows allow
-  (`BaseKey.Allows`), with exactly the type of that field, so an instance
-  of `Residual` for this experiment is
-  `⟨base_field …, step, join, shared, resolve, resolve2⟩` with the other
-  five fields still to discharge;
+* `base_frame`: what the two pieces fix besides the carry (an allowed
+  start, its leaf digest, size zero), at any line width;
+* `base_field`: for `registered e (k.digest .base) St (baseShell perm b)`
+  and every start predicate `St` that admits what the key's rows allow
+  (`BaseKey.Allows`), every Base shell admits its start and carries
+  `neutral`; `CycleSound.base_of_neutral` turns it into `Residual.base`,
+  so an instance of `Residual` for this experiment is
+  `⟨base_of_neutral (base_field …), step, join, shared, resolve, resolve2⟩`
+  with the other five fields still to discharge;
 * its three instances: `base_stated` (`Start::Stated`: any start, bound by
   the digest alone), `base_constant` (`Start::Constant`:
   `St := (· = b.start)`), `base_checkpoint` (`Start::Checkpoint C`:
@@ -135,7 +138,30 @@ theorem ext5_zero (x : Nat → UInt64) (pos0 : Nat) (h : ∀ j < 5, x (pos0 + j)
   simp only [ext5, h0, h1, h2, h3, h4, UInt64.toNat_zero]
   decide +kernel
 
-/-- **`Residual.base` for the registered Base key.** Every Base shell of
+/-- **What the Base key's two pieces fix of a table, besides its carry.**
+    On every table on which they hold, the stated frame's state is a start
+    the key's rows allow, its digest is the leaf digest of that start, and
+    its size is zero. The carry is left to the leaf piece's line width:
+    `base_field` reads it at the registered width, and a leaf whose further
+    rows hold its carry (`CycleVerified.base_verified`) registers width 0. -/
+theorem base_frame (perm : List UInt64 → List UInt64) (b : BaseKey) (seg segL : Nat → Seg)
+    (x : Nat → UInt64) (hs : 0 < b.p.stateOut.length) (hold : b.Holds perm seg segL x) :
+    b.Allows perm (statementFrame x b.pos b.p.stateOut.length b.p.pub.length b.pad).state ∧
+      (statementFrame x b.pos b.p.stateOut.length b.p.pub.length b.pad).digest =
+        leafDigest perm (statementFrame x b.pos b.p.stateOut.length b.p.pub.length b.pad).state ∧
+      value (countOf x (sizeAt b.leaf)) = 0 := by
+  obtain ⟨hW, hL, hP, hX, hW', hX'⟩ := hold
+  obtain ⟨hdig, hstart, hchk, -, -⟩ :=
+    base_sound perm b.c b.p b.start b.checkpoint b.pad b.pos b.wordVars b.instances
+      b.first b.treeLaneVars seg x hs hW hL hP hX
+  obtain ⟨-, hsize, -⟩ := LeafSound.leaf_holds ops b.leaf segL x ops_zero hW' hX'
+  refine ⟨⟨by simp [statementFrame], hstart, fun h4 => hdig.symm.trans (hchk h4)⟩, hdig, ?_⟩
+  have hz : ∀ i : Fin 5, countOf x (sizeAt b.leaf) i = 0 := fun i => by
+    simp only [countOf, sizeAt, hsize i.val i.isLt, word]; rfl
+  simp [value, hz]
+
+/-- **`Residual.base` for the registered Base key**, in the form
+    `CycleSound.base_of_neutral` takes. Every Base shell of
     `registered e (k.digest .base) St (baseShell perm b)` states a start `s` that
     `St` admits, with state `s`, digest `leafDigest perm s`, size zero and
     the neutral carry. `hst` (that `St` admits every start the key's rows
@@ -149,24 +175,20 @@ theorem base_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
       ∃ s, (registered e (k.digest .base) St (baseShell perm b)).start a s ∧ f.state = s ∧
         f.digest = leafDigest perm s ∧ value n = 0 ∧ y = neutral := by
   intro tape a f n y hsh
-  obtain ⟨-, seg, segL, x, ⟨hW, hL, hP, hX, hW', hX'⟩, rfl, rfl, rfl⟩ | ⟨hne, -⟩ := hsh
-  · obtain ⟨hdig, hstart, hchk, -, -⟩ :=
-      base_sound perm b.c b.p b.start b.checkpoint b.pad b.pos b.wordVars b.instances
-        b.first b.treeLaneVars seg x hs hW hL hP hX
-    obtain ⟨-, hsize, hcarry⟩ := LeafSound.leaf_holds ops b.leaf segL x ops_zero hW' hX'
-    refine ⟨_, hst _ ⟨by simp [statementFrame], hstart, fun h4 => hdig.symm.trans (hchk h4)⟩, rfl, hdig, ?_, ?_⟩
-    · have hz : ∀ i : Fin 5, countOf x (sizeAt b.leaf) i = 0 := fun i => by
-        simp only [countOf, sizeAt, hsize i.val i.isLt, word]; rfl
-      simp [value, hz]
-    · have hc : ∀ i < 224, ext5 x (carryAt b.leaf + 5 * i) = 0 := fun i hi =>
-        ext5_zero x _ fun j hj => by
-          have := hcarry i (by omega) j hj
-          simpa [carryAt, sizeAt, Nat.add_assoc] using this
-      simp only [carryOf, neutral]
-      congr 1
-      · funext i; exact hc i.val (by omega)
-      · exact hc 222 (by decide)
-      · exact hc 223 (by decide)
+  obtain ⟨-, seg, segL, x, hold, rfl, rfl, rfl⟩ | ⟨hne, -⟩ := hsh
+  · obtain ⟨hall, hdig, hval⟩ := base_frame perm b seg segL x hs hold
+    obtain ⟨-, -, -, -, hW', hX'⟩ := hold
+    obtain ⟨-, -, hcarry⟩ := LeafSound.leaf_holds ops b.leaf segL x ops_zero hW' hX'
+    refine ⟨_, hst _ hall, rfl, hdig, hval, ?_⟩
+    have hc : ∀ i < 224, ext5 x (carryAt b.leaf + 5 * i) = 0 := fun i hi =>
+      ext5_zero x _ fun j hj => by
+        have := hcarry i (by omega) j hj
+        simpa [carryAt, sizeAt, Nat.add_assoc] using this
+    simp only [carryOf, neutral]
+    congr 1
+    · funext i; exact hc i.val (by omega)
+    · exact hc 222 (by decide)
+    · exact hc 223 (by decide)
   · exact absurd rfl hne
 
 /-- **A' (`Start::Stated`).** Any start: the leaf digest is its only
@@ -219,8 +241,8 @@ example {A : Type} {R : List Word → List Word → List Word → Prop}
     (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0)
     (h : Residual R J (leafDigest perm) H G k p (registered e (k.digest .base) (fun _ => True) (baseShell perm b))) :
     Residual R J (leafDigest perm) H G k p (registered e (k.digest .base) (fun _ => True) (baseShell perm b)) :=
-  { h with base := base_stated perm e k b hs hwidth }
+  { h with base := base_of_neutral (base_stated perm e k b hs hwidth) }
 
-#assert_std_axioms base_field base_stated base_constant base_checkpoint
+#assert_std_axioms base_frame base_field base_stated base_constant base_checkpoint
 
 end PanZk.Zkvm.CycleBase
