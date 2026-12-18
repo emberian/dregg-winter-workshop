@@ -4,7 +4,59 @@ import Dsig.Tactics.StdAxioms
 /-!
 # `Dsig.Compiler.SlabPlan` — the whole proof's key as a function of code and plan
 
-(module statement: written with Part 4.)
+`SlabKey.Canon` lets the key a proof is checked under be a total function of public code, with
+one soundness theorem for every code. This module makes that code a *plan*: the prover cuts a
+run into regions and chooses, region by region, which templates prove it. The key of the whole
+proof is a function of (initial abstract state, plan), and soundness holds for every plan.
+
+## The protocol
+
+* **Instances.** A template (`Tmpl`) is a flat key whose public words are its ports, the first
+  `nin` its inputs and the rest its outputs. An instance (`Inst`) names a template, says where
+  each input word comes from (`AVal`: a constant, or output `q` of instance `k`) and may pin
+  output words to constants. `Inst.Ok rel W k` is what instance `k` is worth when the instances'
+  outputs are `W`: its template's relation of its linked inputs and its outputs, and its pins.
+* **One interface, several tiers.** A machine names its states between instances through an
+  `Iface`: abstract states the receiver computes, and `Desc a W s`, that `s` is the state `a`
+  names under the outputs `W`. A `Tier` is one family of templates over that interface: a region
+  expands to the next abstract state and its instances, and the tier's `sound` is the machine
+  lane's local theorem for one region. `Tier.plan_run`: if every instance of a plan holds, the
+  run from the initial state passes through a state the final abstract state describes.
+  `Tier.sum` puts two tiers over one interface into one plan, so a region one tier cannot
+  produce (a lifter that refuses a stretch) is produced by the other (one-instruction templates
+  that never refuse), at the cost of that stretch's instances and never of the run.
+* **The plan's key.** `planKey lib insts` is the plan's one key, with no public words. Each
+  instance's template sits in its own slot of words, except that an input port linked to an
+  earlier output is renamed onto that output's word: a link is the renaming, not a row, so a
+  linked word is committed once. An input linked to a constant, and each pin, is one row. The
+  key is `none` when a template is missing or not flat, a link count is not the template's input
+  count, a link names an instance that is not earlier or an output it does not have, or a pin
+  names an output the template does not have. `planKey` is total and canonical: its arguments
+  are the library and the instances, it takes no advice, and two receivers compute the same
+  key. `planKey_sat`: any witness of the key makes every instance hold of the outputs it reads
+  in that witness, because renaming by any map is a backward simulation (`renRow_sat`,
+  `renMul_sat`, `renForm_sat`).
+* **One rewriting.** `planCanon` is the `Canon` whose code is (initial abstract state, plan)
+  and whose key is `planKey` of the expanded plan; its specification is that every state the
+  initial abstract state describes runs to one the final abstract state describes, with every
+  instance holding of the same outputs. `plan_received` is `planned_child` at it: a receiver that
+  computes the key's wiring value from the code and checks the rest of the proof establishes the
+  specification, or the proof system's failure event.
+
+`Small` discharges every hypothesis for a machine whose step XORs one of two constants: two
+tiers, their sum, the rewriting, and a three-region plan mixing both tiers whose key exists and
+has a witness.
+
+## What stays outside
+
+* The layout that makes repeated templates uniform blocks: `planKey` writes each instance's
+  rows out; a key with the repeated rows folded into a block is an equivalent key
+  (`Dsig.Compiler.SlabCall.formBlock_sat`, in `SlabBlock`).
+* The receiver's fast evaluator of the wiring value: it is `hw` of `plan_received`.
+* Memory between instances: a hand-off through memory goes through a read/write table whose
+  records are ordinary ports of the instances, linked like any other word.
+* Completeness (template witnesses agreeing on linked words give a witness of `planKey`) is not
+  proved here; `Small` exhibits a witness for its plan.
 -/
 
 namespace Dsig.Compiler.SlabPlan
@@ -485,7 +537,216 @@ theorem planKey_sat {T : Type} (R : Rels) (lib : T → Option Tmpl) (insts : Lis
   obtain ⟨b, hb⟩ := hall k hk (hlen ▸ hk)
   exact slot_ok R lib ss w hs k (hlen ▸ hk) _ b (by simpa using hb)
 
+theorem planKey_pub {T : Type} {lib : T → Option Tmpl} {insts : List (Inst T)} {K : Key}
+    (h : planKey lib insts = some K) : K.base.pubIoWords = [] := by
+  unfold planKey at h
+  obtain ⟨ss, _, rfl⟩ := Option.map_eq_some_iff.1 h
+  rfl
+
+/-! ## One rewriting for the whole proof -/
+
+/-- Two tiers over template libraries `lib₁` and `lib₂` are one tier over their union. -/
+def Tier.sumLib {State : Type} {Leads : State → State → Prop} {I : Iface State} {R : Rels}
+    {T₁ T₂ : Type} {lib₁ : T₁ → Option Tmpl} {lib₂ : T₂ → Option Tmpl}
+    (t₁ : Tier Leads I T₁ (libRel R lib₁)) (t₂ : Tier Leads I T₂ (libRel R lib₂)) :
+    Tier Leads I (T₁ ⊕ T₂) (libRel R (Sum.elim lib₁ lib₂)) :=
+  (t₁.sum t₂).mono fun x _ _ h => by cases x <;> exact h
+
+/-- **The rewriting of a whole proof.** The code is the initial abstract state and the plan (the
+tier's regions, which the prover chooses); the key is the plan's one key; the specification is
+that every state the initial abstract state describes runs to a state the final abstract state
+describes, with every instance holding of the same outputs. -/
+def planCanon {State : Type} {Leads : State → State → Prop} (R : Rels) (I : Iface State) {T : Type}
+    (lib : T → Option Tmpl) (tier : Tier Leads I T (libRel R lib)) (refl : ∀ s, Leads s s)
+    (trans : ∀ s₁ s₂ s₃, Leads s₁ s₂ → Leads s₂ s₃ → Leads s₁ s₃) :
+    Canon R (I.A × List tier.Region) where
+  spec := fun c _ => ∀ s, (∀ W, I.Desc c.1 W s) →
+    ∃ a' insts W s', tier.expand c.1 0 c.2 = some (a', insts) ∧ Leads s s' ∧ I.Desc a' W s' ∧
+      ∀ k (hk : k < insts.length), (insts[k]).Ok (libRel R lib) W k
+  key := fun c => (tier.expand c.1 0 c.2).bind fun r => planKey lib r.2
+  sound := by
+    intro c K hK pub ⟨w, hw⟩ s hs
+    obtain ⟨⟨a', insts⟩, hex, hk⟩ := Option.bind_eq_some_iff.1 hK
+    have hpub : pub = [] := by
+      have := hw.1.1
+      rw [planKey_pub hk] at this
+      exact List.eq_nil_of_length_eq_zero this
+    subst hpub
+    have hok := planKey_sat R lib insts K w hk hw
+    obtain ⟨s', hlead, hd⟩ := tier.plan_run refl trans c.2 c.1 0 a' insts hex
+      (planOuts lib insts w) s (fun j hj => by simpa using hok j hj) (hs _)
+    exact ⟨a', insts, planOuts lib insts w, s', hex, hlead, hd, hok⟩
+
+/-- **What a receiver establishes of a whole proof named by its plan.** The claim carries the
+initial abstract state and the plan; the receiver computes the wiring value of the plan's key
+at the proof's point from them and runs the rest of the verification with it. Then every state
+the initial abstract state describes runs to one the final abstract state describes, with every
+instance holding, or `Bad` occurred. Who discharges the hypotheses: `sound` is the proof system's
+soundness with the key entering as its one wiring value (the verifier of
+`dsig_slab::slab_circuit`); `hw` is the theorem of the receiver's evaluator (`SlabKey.expand_spec`
+for the one that materialises `planKey`); the tier's `sound`, inside `tier`, is the machine
+lane's local theorem (`Dreggference.Evm.Seg.segKey_inst` for EVM segments,
+`RvLift.Arx.lift_sound` for RISC-V lifted segments, a one-instruction template's step theorem);
+`refl` and `trans` are the machine's; `hval` and `hcheck` are the receiver's computation and
+check. -/
+theorem plan_received {State : Type} {Leads : State → State → Prop} {R : Rels} {I : Iface State}
+    {T : Type} {lib : T → Option Tmpl} {tier : Tier Leads I T (libRel R lib)}
+    (refl : ∀ s, Leads s s) (trans : ∀ s₁ s₂ s₃, Leads s₁ s₂ → Leads s₂ s₃ → Leads s₁ s₃)
+    {Proof Pt Val : Type} {Bad : Prop} {wiring : Key → Pt → Val}
+    {point : List Word → Proof → Pt} {check : List Word → Proof → Val → Prop}
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    {weight : I.A × List tier.Region → Pt → Option Val}
+    (hw : ∀ c x v, weight c x = some v →
+      ∃ K, ((tier.expand c.1 0 c.2).bind fun r => planKey lib r.2) = some K ∧ wiring K x = v)
+    {c : I.A × List tier.Region} {pub : List Word} {π : Proof} {v : Val}
+    (hval : weight c (point pub π) = some v) (hcheck : check pub π v) :
+    Bad ∨ ∀ s, (∀ W, I.Desc c.1 W s) →
+      ∃ a' insts W s', tier.expand c.1 0 c.2 = some (a', insts) ∧ Leads s s' ∧ I.Desc a' W s' ∧
+        ∀ k (hk : k < insts.length), (insts[k]).Ok (libRel R lib) W k :=
+  planned_child (C := planCanon R I lib tier refl trans) sound hw hval hcheck
+
+/-! ## A small machine with every hypothesis discharged
+
+The state is one word and a step XORs it with `c₁` or `c₂`. Each step has a template of one row
+(`w₁ = w₀ ^^^ c`, ports `[in, out]`) and a tier of one-step regions; the plan below mixes the
+two tiers. -/
+
+namespace Small
+
+def c₁ : Word := 0x5
+def c₂ : Word := 0x30
+
+/-- The run from `s` passes through `s'`: zero or more steps. -/
+inductive Leads : Word → Word → Prop
+  | refl (s : Word) : Leads s s
+  | step₁ {s s' : Word} : Leads (s ^^^ c₁) s' → Leads s s'
+  | step₂ {s s' : Word} : Leads (s ^^^ c₂) s' → Leads s s'
+
+theorem Leads.trans : ∀ {s₁ s₂ s₃ : Word}, Leads s₁ s₂ → Leads s₂ s₃ → Leads s₁ s₃
+  | _, _, _, .refl _, h => h
+  | _, _, _, .step₁ h₁, h => .step₁ (Leads.trans h₁ h)
+  | _, _, _, .step₂ h₁, h => .step₂ (Leads.trans h₁ h)
+
+/-- XOR with `c`: port 0 the input, port 1 the output. -/
+def xorTmpl (c : Word) : Tmpl :=
+  ⟨⟨{ numWords := 2, pubIoWords := [0, 1],
+      andRows := [SlabAndRow.eqLin (SlabLin.word 1) ((SlabLin.word 0).xor (SlabLin.const c))] }, []⟩, 1⟩
+
+theorem xorTmpl_rel (R : Rels) (c x : Word) (outs : Nat → Word) (h : (xorTmpl c).rel R [x] outs) :
+    outs 0 = x ^^^ c := by
+  obtain ⟨w, ⟨_, hpub, hand, _⟩, _⟩ := h
+  have h0 : w 0 = x := hpub 0 (by simp [xorTmpl]) (by simp [xorTmpl])
+  have h1 : w 1 = outs 0 := hpub 1 (by simp [xorTmpl]) (by simp [xorTmpl])
+  have hr := hand _ (List.mem_singleton_self _)
+  simp only [SlabAndRow.eqLin, SlabAndRow.Sat, SlabLin.eval, SlabLin.zero, SlabLin.xor,
+    SlabLin.word, SlabLin.const, List.foldl_cons, List.foldl_nil, List.cons_append, List.nil_append,
+    SlabShiftOp.eval, BitVec.and_self, BitVec.zero_xor] at hr
+  rw [← h1, ← h0]
+  rw [← BitVec.xor_eq_zero_iff.1 hr, BitVec.xor_comm c, BitVec.xor_assoc, BitVec.xor_self,
+    BitVec.xor_zero]
+
+def iface : Iface Word := ⟨AVal, fun a W s => s = AVal.eval W a⟩
+
+def lib (c : Word) : Unit → Option Tmpl := fun _ => some (xorTmpl c)
+
+/-- One step XOR `c` per region: one instance, input the current word, output the next. -/
+def xorTier (R : Rels) (c : Word) (hstep : ∀ s s', Leads (s ^^^ c) s' → Leads s s') :
+    Tier Leads iface Unit (libRel R (lib c)) where
+  Region := Unit
+  next := fun a k _ => some (AVal.out k 0, [⟨(), [a], []⟩])
+  sound := by
+    intro a k _ a' xs hn W s hok hd
+    simp only [Option.some.injEq] at hn
+    obtain ⟨rfl, rfl⟩ := hn
+    obtain ⟨⟨tm, htm, hrel⟩, _⟩ := hok 0 (by simp)
+    cases htm
+    have hW := xorTmpl_rel R c _ _ hrel
+    refine ⟨s ^^^ c, hstep _ _ (Leads.refl _), ?_⟩
+    show s ^^^ c = W k 0
+    have hd' : s = AVal.eval W a := hd
+    simpa [hd'] using hW.symm
+
+def libSum : Unit ⊕ Unit → Option Tmpl := Sum.elim (lib c₁) (lib c₂)
+
+def tierSum (R : Rels) : Tier Leads iface (Unit ⊕ Unit) (libRel R libSum) :=
+  Tier.sumLib (xorTier R c₁ fun _ _ h => .step₁ h) (xorTier R c₂ fun _ _ h => .step₂ h)
+
+def canon (R : Rels) : Canon R (AVal × List (Unit ⊕ Unit)) :=
+  planCanon R iface libSum (tierSum R) Leads.refl fun _ _ _ => Leads.trans
+
+/-- Start at 7, step with `c₁`, then `c₂`, then `c₁`. -/
+def code : AVal × List (Unit ⊕ Unit) := (.const 7, [.inl (), .inr (), .inl ()])
+
+/-- The instances the plan expands to. -/
+def insts : List (Inst (Unit ⊕ Unit)) :=
+  [⟨.inl (), [.const 7], []⟩, ⟨.inr (), [.out 0 0], []⟩, ⟨.inl (), [.out 1 0], []⟩]
+
+example (R : Rels) : (tierSum R).expand code.1 0 code.2 = some (.out 2 0, insts) := rfl
+
+/-- The plan's witness: instance 0 on words 0-1, instance 1 on 2-3 with its input aliased to
+word 1, instance 2 on 4-5 with its input aliased to word 3. -/
+def wit (i : Nat) : Word :=
+  [7, 7 ^^^ c₁, 0, 7 ^^^ c₁ ^^^ c₂, 0, 7 ^^^ c₁ ^^^ c₂ ^^^ c₁].getD i 0
+
+def key : Key := (planKey libSum insts).getD default
+
+/-- A key of AND rows only, no public words, each row holding of `w`, as one check. -/
+def rowsOnly (k : Key) (w : Nat → Word) : Bool :=
+  k.base.pubIoWords.isEmpty && k.base.mulRows.isEmpty && k.base.allShoutReads.isEmpty &&
+    k.calls.isEmpty &&
+    k.base.allAndRows.all fun r => decide ((r.a.eval w &&& r.b.eval w) ^^^ r.c.eval w = 0#64)
+
+theorem rowsOnly_sat (R : Rels) (k : Key) (w : Nat → Word) (h : rowsOnly k w = true) :
+    k.Sat R [] w := by
+  simp only [rowsOnly, Bool.and_eq_true, List.isEmpty_iff, List.all_eq_true,
+    decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨hpub, hmul⟩, hrd⟩, hcalls⟩, hrows⟩ := h
+  refine ⟨⟨by simp [hpub], fun k hk => absurd hk (by simp), hrows, ?_, ?_⟩, ?_⟩
+  · intro r hr
+    rw [hmul] at hr
+    cases hr
+  · intro rd hr
+    rw [hrd] at hr
+    cases hr
+  · intro b hb
+    rw [hcalls] at hb
+    cases hb
+
+/-- The plan has a key, and the key a satisfying witness. -/
+example (R : Rels) : ∃ K w, planKey libSum insts = some K ∧ K.Sat R [] w :=
+  ⟨key, wit, by decide, rowsOnly_sat R key wit (by decide)⟩
+
+/-- The rewriting's specification of the code holds of a proof under its key. -/
+example (R : Rels) : (canon R).spec code [] := by
+  refine (canon R).sound code key ?_ [] ⟨wit, rowsOnly_sat R key wit (by decide)⟩
+  show ((tierSum R).expand code.1 0 code.2).bind (fun r => planKey libSum r.2) = some key
+  rw [show (tierSum R).expand code.1 0 code.2 = some (.out 2 0, insts) from rfl]
+  decide
+
+/-- The key has the three templates' rows and the constant input's row and nothing else: a
+linked input is the earlier output's word itself, with no row copying it. -/
+example : key.base.andRows.length = 4 ∧ key.base.numWords = 6 := by decide
+
+/-- A witness whose word 3 is not word 1 XOR `c₂` (instance 1 does not step) does not satisfy
+the key. -/
+example : rowsOnly key (fun i => if i = 3 then 0 else wit i) = false := by decide
+
+/-- A link to a later instance has no key. -/
+example : planKey libSum [⟨.inl (), [.out 1 0], []⟩, ⟨.inl (), [.const 3], []⟩] = none := by decide
+
+/-- A pin on an output the template does not have has no key; one on its output gives
+the key three rows: the template's, the constant input's and the pin's. -/
+example : planKey libSum [⟨.inl (), [.const 3], [(1, 3 ^^^ c₁)]⟩] = none := by decide
+example : ((planKey libSum [⟨.inl (), [.const 3], [(0, 3 ^^^ c₁)]⟩]).map
+    fun k => k.base.andRows.length) = some 3 := by decide
+
+end Small
+
 end Dsig.Compiler.SlabPlan
 
 #assert_std_axioms Dsig.Compiler.SlabPlan.Tier.plan_run Dsig.Compiler.SlabPlan.Tier.sum
-  Dsig.Compiler.SlabPlan.renForm_sat Dsig.Compiler.SlabPlan.eqConst_sat Dsig.Compiler.SlabPlan.planKey_sat
+  Dsig.Compiler.SlabPlan.Tier.sumLib Dsig.Compiler.SlabPlan.renForm_sat
+  Dsig.Compiler.SlabPlan.eqConst_sat Dsig.Compiler.SlabPlan.planKey_sat
+  Dsig.Compiler.SlabPlan.planCanon Dsig.Compiler.SlabPlan.plan_received
+  Dsig.Compiler.SlabPlan.Small.xorTmpl_rel Dsig.Compiler.SlabPlan.Small.tierSum
+  Dsig.Compiler.SlabPlan.Small.canon Dsig.Compiler.SlabPlan.Small.rowsOnly_sat
