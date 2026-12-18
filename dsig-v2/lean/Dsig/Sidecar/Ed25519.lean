@@ -378,14 +378,16 @@ theorem rSlots_split : rSlots = rSlots.take 255 ++ [512] := slots_split 257 255
 
 /-- What the committed encoding of a point establishes: the encoding decodes to the committed
 coordinates, which are on the curve. -/
-theorem decode_sound (hsel : ∀ s k, k < 64 → input (bit s k) = 0 ∨ input (bit s k) = 1)
+theorem decode_sound {bit' : Nat → Nat → Nat}
+    (hsel : ∀ s k, k < 64 → input (bit' s k) = 0 ∨ input (bit' s k) = 1)
     (encS : List Nat) (sign : Nat) (extra : List Nat) (xs ys : Nat)
     (hsplit : encS = encS.take 255 ++ [sign]) (hlen : encS.length = 256) (hext : extra.length = 254)
     (h0 : input 0 = 1) (hb : Bits input (encS ++ extra))
-    (hpy : (pack (q := p) (encS.take 255) ys).Sem bit input) (hpx : (pack (q := p) (sign :: extra) xs).Sem bit input)
-    (hly : (LtTree.cmpGadget (q := p) (encS.take 255) 8 p).Sem bit input)
-    (hlx : (LtTree.cmpGadget (q := p) (sign :: extra) 8 p).Sem bit input)
-    (hon : (onCurve xs ys).Sem bit input) :
+    (hpy : (pack (q := p) (encS.take 255) ys).Sem bit' input)
+    (hpx : (pack (q := p) (sign :: extra) xs).Sem bit' input)
+    (hly : (LtTree.cmpGadget (q := p) (encS.take 255) 8 p).Sem bit' input)
+    (hlx : (LtTree.cmpGadget (q := p) (sign :: extra) 8 p).Sem bit' input)
+    (hon : (onCurve xs ys).Sem bit' input) :
     DecodesTo (bitsVal input encS) (input xs).val (input ys).val := by
   have hq : 2 ≤ p := by decide
   have hbe : Bits input encS := hb.mono fun x hx => List.mem_append_left _ hx
@@ -439,8 +441,8 @@ theorem chain (E2 E3 : Pt) (Q : Nat → Pt) (w : Nat → BitVec 64) (h0 : SameXY
       ← ladder_sameXYZ _ _ _ _ (chain E2 E3 Q w h0 hstep c (by omega)) _ hne]
     exact hstep c (by omega)
 
-theorem strict_sound {x y x8 i : Nat} (hsel : ∀ ops, SelBool bit input ops)
-    (he : (eight x y x8).Sem bit input) (hi : (inv x8 i).Sem bit input) :
+theorem strict_sound {bit' : Nat → Nat → Nat} {x y x8 i : Nat} (hsel : ∀ ops, SelBool bit' input ops)
+    (he : (eight x y x8).Sem bit' input) (hi : (inv x8 i).Sem bit' input) :
     (Strict.times8 (Strict.aff (input x) (input y))).X ≠ 0 := by
   have e8 := (he (hsel _)).1 (42, x8) (List.mem_singleton_self _)
   have i8 := (hi (hsel _)).2 4 (List.mem_singleton_self _)
