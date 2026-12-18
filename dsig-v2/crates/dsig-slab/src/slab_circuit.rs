@@ -2200,6 +2200,17 @@ fn verify_slab_circuit_layout(
 // ------------------------------------------------------------------------------------------------
 
 const TRANSPARENT_TRANSCRIPT_TAG: &[u8] = b"dsig-slab/slab-circuit/transparent/v1";
+const WIRING_RECIPE_TAG: &[u8] = b"dsig-slab/slab-circuit/wiring-recipe/v1";
+
+/// The recipe key of a transparent proof's wiring ([`Wiring::generated_by`]): the wiring is
+/// [`LoadedSlabCircuit::build_plan`]'s for `pub_io`, a function of the descriptor `digest50`
+/// binds and of `pub_io`, and `statement` (which carries both) is absorbed when the commitment is
+/// bound, so the transcript holds the 40-byte recipe header in place of the constraint lists.
+fn wiring_key(statement: &[u8]) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    turboshake256(&[WIRING_RECIPE_TAG, statement].concat(), DOMAIN_GATE_TABLE, &mut key);
+    key
+}
 
 /// Transparent proof of a slab circuit, for data that is public anyway (a Solana bank's images
 /// and hashes are chain data): every coprocessor of [`LoadedSlabCircuit::build_plan`] proved in
@@ -2279,7 +2290,8 @@ pub fn prove_slab_circuit_transparent(
             CallCo::KeccakF(k) => call_proofs.push(p.run(k, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?),
         }
     }
-    let wiring_proof = p.run(&plan.wiring, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
+    let wiring = plan.wiring.generated_by(wiring_key(&statement));
+    let wiring_proof = p.run(&wiring, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
     let opening = p.open_direct(&mut t).map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?;
     Ok(SlabCircuitTransparentProof { word_proof, mul_proofs, shout_proofs, arx_proofs, call_proofs, wiring_proof, opening })
 }
@@ -2322,7 +2334,8 @@ pub fn verify_slab_circuit_transparent(
             CallCo::KeccakF(k) => v.run(k, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?,
         }
     }
-    v.run(&plan.wiring, &proof.wiring_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
+    let wiring = plan.wiring.generated_by(wiring_key(&statement));
+    v.run(&wiring, &proof.wiring_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
     v.finish_direct(&proof.opening, &mut t).map_err(SlabCircuitError::Opening)
 }
 

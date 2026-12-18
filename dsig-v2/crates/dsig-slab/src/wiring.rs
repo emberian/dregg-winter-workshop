@@ -914,10 +914,15 @@ impl Wiring {
     fn header_in(&self, layout: &Layout, h: &mut PublicHeader<'_>, recipe: Option<&[u8; 32]>) -> Result<(), WiringError> {
         self.validate_bounds(layout)?;
         self.check_evaluable(layout.bit_vars())?;
-        if self.is_legacy_flat() {
-            if recipe.is_some() {
-                return Err(WiringError::Shape);
-            }
+        if let Some(key) = recipe {
+            // The 40-byte recipe header, flat or compact: an explicit flat header is
+            // 16 + 16 e + 9 f bytes and a compact one at least 72, so neither is 40 bytes long.
+            // Labels are documentary, so the domain tag must be absorbed as data.
+            let mut header = [0u8; 40];
+            header[..8].copy_from_slice(b"WIREGEN1");
+            header[8..].copy_from_slice(key);
+            h.absorb_header(LABEL_COMPACT, &header);
+        } else if self.is_legacy_flat() {
             let mut bytes = Vec::with_capacity(16 + 16 * self.equal.len() + 9 * self.fixed.len());
             bytes.extend_from_slice(&(self.equal.len() as u64).to_le_bytes());
             bytes.extend_from_slice(&(self.fixed.len() as u64).to_le_bytes());
@@ -930,13 +935,6 @@ impl Wiring {
                 bytes.push(c as u8);
             }
             h.absorb_header(LABEL, &bytes);
-        } else if let Some(key) = recipe {
-            // A full compact header is at least 72 bytes. Labels are documentary,
-            // so the domain tag must be absorbed as data.
-            let mut header = [0u8; 40];
-            header[..8].copy_from_slice(b"WIREGEN1");
-            header[8..].copy_from_slice(key);
-            h.absorb_header(LABEL_COMPACT, &header);
         } else {
             self.bind_explicit(h);
         }
