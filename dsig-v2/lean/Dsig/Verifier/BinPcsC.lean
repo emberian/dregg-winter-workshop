@@ -29,7 +29,9 @@ The module imports nothing beyond the prelude (`lean-c-link` compiles it on its 
   stage's opened fibers rebuilt, checked and folded (`queryStages`: stage `0`'s base symbols,
   then per later stage its fiber indices `nextQGo`, its symbols `fillGo`, its Merkle check
   against its inner root, the folds `foldsGo` / `foldFiberC`), and the final codeword at the
-  last stage's positions in the point form of `final_codeword_at` (`finalGo`).
+  last stage's positions: with many positions the codeword whole (`final_codeword`: `fcFill`,
+  `fcLayers`) read at them, else the point form of `final_codeword_at` at each (`finalGo`), the
+  choice `final_evaluator`'s (`fcWhole`).
 * All of it in order, the one entry: `verifyBoundC`, exported as `bp_verify_bound`.
 
 Values the code computes and reads back later are pushed on the scratch list; a computation
@@ -1107,14 +1109,113 @@ def finalGo (tb steps cb pq pfi i n : UInt64) (t : T) : T :=
 termination_by n.toNat
 decreasing_by exact pred_lt h
 
+/-! ### The final codeword whole (`BinPcsVerify.finalCodeword`, `final_codeword`) -/
+
+/-- `acc` followed by bits `i, …, i + n - 1` of `x`, the first highest: `bitRev x n` from `i = 0`,
+`acc = 0`. -/
+def bitRevW (x i n acc : UInt64) : UInt64 :=
+  if h : 0 < n then bitRevW x (i + 1) (n - 1) ((acc <<< 1) ||| ((x >>> i) &&& 1)) else acc
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Push `x` `n` times. -/
+def pushRep (x : H) (n : UInt64) (t : T) : T :=
+  if h : 0 < n then pushRep x (n - 1) (Ops.push t x) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Blocks `b, …, b + n - 1` of `final_codeword`'s first layer, `rep` entries each: block `b`
+holds the final polynomial's coefficient `bitRev b vars`. -/
+def fcFill (vars rep b n : UInt64) (t : T) : T :=
+  if h : 0 < n then fcFill vars rep (b + 1) (n - 1) (pushRep (Ops.pext (H := H) 3 (bitRevW b 0 vars 0)) rep t)
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Push `w ^^^ e` for the words `wb + j, …` (`n` of them). -/
+def xorGo (wb e j n : UInt64) (t : T) : T :=
+  if h : 0 < n then xorGo wb e (j + 1) (n - 1) (Ops.pushW (H := H) t (Ops.getW (H := H) t (wb + j) ^^^ e)) else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- With `twiddle(step, j)` for `j < 2^i` from word `wb` (the table's row of the step at `rb`), push
+it for `j < 2^(i + n)`: the entries `2^i ≤ j < 2^(i + 1)` are those below `2^i` plus basis entry
+`i`. -/
+def twAll (rb wb i n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    twAll rb wb (i + 1) (n - 1) (xorGo (H := H) wb (Ops.getW (H := H) t (rb + 1 + i)) 0 ((1 : UInt64) <<< i) t)
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Pairs `u, …` (`n` of them) of a layer of `final_codeword` at half `2^hb` (`fcLayer`), the layer
+before at `src`, the step's twiddles from word `twb`: pair `u` of block `u >>> hb` at `j = u mod
+2^hb` pushes `lo = c[base + j] + c[base + 2^hb + j] tw_j` and `lo + c[base + 2^hb + j]`. -/
+def fcPairsT (t0 : T) (src twb hb u n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let half := (1 : UInt64) <<< hb
+    let j := u &&& (half - 1)
+    let base := src + ((u >>> hb) <<< (hb + 1))
+    let o := Ops.get (H := H) t0 (base + half + j)
+    let lo := Ops.add (Ops.get (H := H) t0 (base + j)) (Ops.mulG o (Ops.getW (H := H) t0 (twb + j)))
+    fcPairsT t0 src twb hb (u + 1) (n - 1) (Ops.push (Ops.push t lo) (Ops.add lo o))
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Layers `s = n - 1, …, 0` of `final_codeword` on `2^dF` entries, the first at `src`: layer `s`
+at step `tf + s` and half `2^(dF - s - 1)`, its twiddles pushed first (`twAll` from the step's row
+of the table at `tb`, `d + 1` words a row). -/
+def fcLayers (tb d dF tf src n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let s := n - 1
+    let hb := dF - s - 1
+    let rb := tb + (tf + s) * (d + 1)
+    let twb := Ops.lenW (H := H) t
+    let t := twAll (H := H) rb twb 0 hb (Ops.pushW (H := H) t (Ops.getW (H := H) t rb))
+    let nb := Ops.len (H := H) t
+    fcLayers tb d dF tf nb (n - 1) (fcPairsT (H := H) t src twb hb 0 ((1 : UInt64) <<< (dF - 1)) t)
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- For the last stage's positions `pq + i, …` (`n` of them) and their folds (scratch indices
+from word `pfi + i`), the codeword's entry at the position (the `N` entries from `cw`, zero past
+them) is the fold. -/
+def finalAtGo (cw N pq pfi i n : UInt64) (t : T) : T :=
+  if h : 0 < n then
+    let pos := Ops.getW (H := H) t (pq + i)
+    let c := if pos < N then Ops.get (H := H) t (cw + pos) else Ops.zero
+    finalAtGo cw N pq pfi (i + 1) (n - 1) (Ops.assertZero t (Ops.add c (Ops.get (H := H) t (Ops.getW (H := H) t (pfi + i)))))
+  else t
+termination_by n.toNat
+decreasing_by exact pred_lt h
+
+/-- Whether the final codeword's check takes the whole codeword (the transform: `finalVars + 1`
+layers of `2^(dF - 1)` products, `dF = finalVars + logInvRate`) rather than the point form at each
+of the `np` positions (`2^finalVars` products each): `final_evaluator`'s choice, more positions
+than `(finalVars + 1) 2^(logInvRate - 1)`. -/
+@[inline] def fcWhole (H : Type) {T : Type} [Ops H T] (np : UInt64) : Bool :=
+  1 ≤ logInvRate H && logInvRate H < 32 && ((finalVars H + 1) <<< (logInvRate H - 1)) < np
+
 /-- The last stage's fiber indices from word `pq` (`np` of them) and their folds' scratch indices
-from word `pfi` pushed (`pq`, `np`, `pfi`, in that order), the final polynomial's low
-coefficients pushed, then the final codeword's check (`finalGo`). -/
+from word `pfi` pushed (`pq`, `np`, `pfi`, in that order), then the final codeword's check: with
+many positions (`fcWhole`) the codeword whole (`fcFill`, `fcLayers`) read at them (`finalAtGo`),
+else the final polynomial's low coefficients pushed and the point form at each (`finalGo`). -/
 def finalCheck (tb steps pq np pfi : UInt64) (t : T) : T :=
   let t := Ops.pushW (H := H) (Ops.pushW (H := H) (Ops.pushW (H := H) t pq) np) pfi
-  let cb := Ops.len (H := H) t
-  let t := pushExts (H := H) 3 0 ((1 : UInt64) <<< finalVars H) t
-  finalGo (H := H) tb steps cb pq pfi 0 np t
+  if fcWhole H np then
+    let fv := finalVars H
+    let dF := fv + logInvRate H
+    let src := Ops.len (H := H) t
+    let t := fcFill (H := H) (fv + 1) ((1 : UInt64) <<< (dF - (fv + 1))) 0 ((1 : UInt64) <<< (fv + 1)) t
+    let t := fcLayers (H := H) tb (d0 H) dF (totalFolds H) src (fv + 1) t
+    let N := (1 : UInt64) <<< dF
+    finalAtGo (H := H) (Ops.len (H := H) t - N) N pq pfi 0 np t
+  else
+    let cb := Ops.len (H := H) t
+    let t := pushExts (H := H) 3 0 ((1 : UInt64) <<< finalVars H) t
+    finalGo (H := H) tb steps cb pq pfi 0 np t
 
 /-- **The stages after `0`** (`rebuildGo`, with `merkleGo`'s check of each): stages `s, …,
 s + n - 1`, the height before stage `s` `d`, its first round `step`, the previous stage's fiber

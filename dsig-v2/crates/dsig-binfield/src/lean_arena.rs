@@ -943,7 +943,7 @@ mod tests {
             let a = algebra(&desc, &claims, &proof, &mut tl);
             let s = a.scratch_values().expect("handles");
             let folds: Vec<(BinExt, BinExt)> = (0..params.total_folds()).map(|j| (s[2 + 2 * j], s[3 + 2 * j])).collect();
-            let mut queries: Vec<usize> = a.scratch_words()[1..].iter().map(|&x| x as usize).collect();
+            let mut queries: Vec<usize> = a.scratch_words()[1..1 + params.queries].iter().map(|&x| x as usize).collect();
             queries.sort_unstable();
             queries.dedup();
             let subs = params.subspaces(params.word_vars + 1);
@@ -986,18 +986,37 @@ mod tests {
         }
     }
 
+    /// The number of the last stage's distinct positions in the honest run of `proof` (the
+    /// positions the final codeword's check reads), from the compiled coins and
+    /// `OpenedFibers::rebuild`.
+    fn last_positions(params: &BinPcsParams, claims: &[(Vec<BinExt>, BinExt)], proof: &BinPcsProof, start: &BinTranscript) -> usize {
+        let desc = params.descriptor_words();
+        let mut tl = start.clone();
+        let a = algebra(&desc, claims, proof, &mut tl);
+        let s = a.scratch_values().expect("handles");
+        let folds: Vec<(BinExt, BinExt)> = (0..params.total_folds()).map(|j| (s[2 + 2 * j], s[3 + 2 * j])).collect();
+        let mut queries: Vec<usize> = a.scratch_words()[1..1 + params.queries].iter().map(|&x| x as usize).collect();
+        queries.sort_unstable();
+        queries.dedup();
+        let subs = params.subspaces(params.word_vars + 1);
+        crate::pcs::OpenedFibers::rebuild(params, proof, queries, &folds, &subs).expect("the shape holds").last_folds.len()
+    }
+
     /// The compiled verifier as one entry (`BinPcsC.verifyBoundC`) decides as `verify_bound` does:
     /// at plan-table shapes (one and several stages and claims, chain and off-chain rows, with and
-    /// without grinding) it takes the honest opening and leaves the transcript where the Rust
-    /// verifier leaves it, and on an opening with one value changed (a lane, a claim value, a
-    /// sum-check message, a fold term, a final coefficient, the grinding nonce, a stage-0 sibling,
-    /// a base symbol, the commitment root, a later stage's sibling and extension symbol, a
-    /// later stage's symbol missing) it refuses exactly when `verify_bound` does, which for every
-    /// change but the nonce's is always.
+    /// without grinding, the final codeword's check in the point form and whole, both reached) it
+    /// takes the honest opening and leaves the transcript where the Rust verifier leaves it, and on
+    /// an opening with one value changed (a lane, a claim value, a sum-check message, a fold term,
+    /// a low and the high final coefficient, the grinding nonce, a stage-0 sibling, a base symbol,
+    /// the commitment root, a later stage's sibling and extension symbol, a later stage's symbol
+    /// missing) it refuses exactly when `verify_bound` does, which for every change but the
+    /// nonce's is always.
     #[test]
     fn compiled_verifier_decides_as_verify_bound() {
+        let mut forms = [false; 2];
         for (n, target, dest, k, seed) in [
             (14usize, BinTarget::Qrom128, Destination::Offchain, 1usize, 51u64),
+            (14, BinTarget::Everyday80, Destination::Offchain, 1, 57),
             (16, BinTarget::Classical128, Destination::Offchain, 3, 52),
             (18, BinTarget::Everyday80, Destination::Chain, 2, 53),
             (18, BinTarget::Everyday80, Destination::Offchain, 2, 54),
@@ -1012,6 +1031,8 @@ mod tests {
             let mut tl = start.clone();
             let a = compiled_verify_bound(&desc, &claims, &proof, comm.root, &mut tl);
             assert!(!a.failed(), "n = {n} {target:?} {dest:?}: the compiled verifier takes an honest opening");
+            let np = last_positions(&params, &claims, &proof, &start);
+            forms[usize::from(np > (params.final_vars + 1) << (params.log_inv_rate - 1))] = true;
             assert!(a.hashes > 0 && a.products.iter().all(|&p| p > 0));
             drop(a);
             assert_eq!(tl.state(), tr.state(), "n = {n} {target:?}: the transcript ends where the Rust's does");
@@ -1035,11 +1056,16 @@ mod tests {
             p.final_coeffs[0] += one;
             cases.push(("final coefficient", claims.clone(), p, comm.root, true));
             let mut p = proof.clone();
+            p.final_coeffs[1 << params.final_vars] += one;
+            cases.push(("high final coefficient", claims.clone(), p, comm.root, true));
+            let mut p = proof.clone();
             p.pow_nonce ^= 1;
             cases.push(("grinding nonce", claims.clone(), p, comm.root, false));
-            let mut p = proof.clone();
-            p.openings[0].siblings[0][0] ^= 1;
-            cases.push(("stage-0 sibling", claims.clone(), p, comm.root, true));
+            if !proof.openings[0].siblings.is_empty() {
+                let mut p = proof.clone();
+                p.openings[0].siblings[0][0] ^= 1;
+                cases.push(("stage-0 sibling", claims.clone(), p, comm.root, true));
+            }
             let mut p = proof.clone();
             p.openings[0].base_fibers[0].0 ^= 1;
             cases.push(("base symbol", claims.clone(), p, comm.root, true));
@@ -1070,6 +1096,7 @@ mod tests {
                 assert_eq!(refused, rust.is_err(), "n = {n} {target:?} {dest:?}: a changed {what}");
             }
         }
+        assert_eq!(forms, [true, true], "the shapes reach the point form and the whole codeword");
     }
 
     /// The compiled opening's phases timed beside `verify_bound` (ignored; a measurement). For each
