@@ -549,7 +549,7 @@ where
     let mut rng = XofRng::from_seed([0x5c; 32]);
     let mut t = BinTranscript::new(STATEMENT);
     let s = Instant::now();
-    let mut sp = SlabProver::commit(layout.clone(), words, target, STATEMENT, &mut t).map_err(|e| format!("commit {e:?}"))?;
+    let mut sp = SlabProver::commit(layout.clone(), words, target, dsig_binfield::Destination::Offchain, STATEMENT, &mut t).map_err(|e| format!("commit {e:?}"))?;
     cost.commit = s.elapsed();
     let s = Instant::now();
     let lanes = sp.run(co, &mut rng, &mut t).map_err(|e| format!("lanes {e:?}"))?;
@@ -583,7 +583,7 @@ where
 
     let s = Instant::now();
     let mut tv = BinTranscript::new(STATEMENT);
-    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, STATEMENT, &mut tv).map_err(|e| format!("verify {e:?}"))?;
+    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, dsig_binfield::Destination::Offchain, STATEMENT, &mut tv).map_err(|e| format!("verify {e:?}"))?;
     sv.run(co, &lanes, &mut tv).map_err(|e| format!("verify lanes {e:?}"))?;
     if let (Some(m), Some(proof)) = (mul, &muls) {
         sv.run(m, proof, &mut tv).map_err(|e| format!("verify mul {e:?}"))?;

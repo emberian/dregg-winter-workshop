@@ -147,14 +147,14 @@ fn setup(p: &ArxProgram, n: usize) -> (Layout, ArxCo<'_>, Vec<u64>) {
 fn run(co: &ArxCo<'_>, layout: &Layout, words: &[u64]) -> Result<usize, SlabError<ArxError>> {
     let mut rng = XofRng::from_seed([5; 32]);
     let mut tp = BinTranscript::new(b"arx-test");
-    let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Everyday80, b"s", &mut tp).unwrap();
+    let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tp).unwrap();
     let proof = sp.run(co, &mut rng, &mut tp)?;
     let opening = sp.open(&mut tp).unwrap();
     let bytes = proof.to_bytes();
     let decoded = ArxProof::from_bytes(&bytes).expect("decodes");
     assert_eq!(decoded, proof);
     let mut tv = BinTranscript::new(b"arx-test");
-    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"s", &mut tv).unwrap();
+    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tv).unwrap();
     sv.run(co, &decoded, &mut tv)?;
     sv.finish(&opening, &mut tv).map_err(SlabError::from)?;
     Ok(bytes.len())
@@ -514,12 +514,12 @@ fn run_products(p: &ArxProgram, n: usize, change: Option<(usize, usize)>) -> Res
     let mut xr = XofRng::from_seed([6; 32]);
     mul.fill_mask(&layout, &mut words, &mut xr);
     let mut tp = BinTranscript::new(b"arx-products");
-    let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, b"s", &mut tp).unwrap();
+    let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tp).unwrap();
     let ap = sp.run(&co, &mut xr, &mut tp).map_err(|e| format!("{e:?}"))?;
     let mp = sp.run(&mul, &mut xr, &mut tp).map_err(|e| format!("{e:?}"))?;
     let opening = sp.open(&mut tp).unwrap();
     let mut tv = BinTranscript::new(b"arx-products");
-    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"s", &mut tv).unwrap();
+    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tv).unwrap();
     sv.run(&co, &ap, &mut tv).map_err(|e| format!("{e:?}"))?;
     sv.run(&mul, &mp, &mut tv).map_err(|e| format!("{e:?}"))?;
     sv.finish(&opening, &mut tv).map_err(|e| format!("{e:?}"))
@@ -584,18 +584,18 @@ fn sub_slots_place_every_slot_bit_once() {
 fn run_direct(co: &ArxCo<'_>, layout: &Layout, words: &[u64]) -> Result<(), String> {
     let mut rng = XofRng::from_seed([5; 32]);
     let mut tp = BinTranscript::new(b"arx-direct");
-    let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Everyday80, b"s", &mut tp).unwrap();
+    let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tp).unwrap();
     let proof = sp.run(co, &mut rng, &mut tp).map_err(|e| format!("{e:?}"))?;
     let opening = sp.open_direct(&mut tp).map_err(|e| format!("{e:?}"))?;
     assert!(opening.batch.is_none());
     let mut tv = BinTranscript::new(b"arx-direct");
-    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"s", &mut tv).unwrap();
+    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tv).unwrap();
     sv.run(co, &proof, &mut tv).map_err(|e| format!("{e:?}"))?;
     // The batched check does not accept a direct opening of two claims or more (one claim per
     // sub-slot and part; a single claim's direct opening is its batched one).
     if co.parts.len() * (1 + co.program.sub_slots().1.is_some() as usize) >= 2 {
         let mut tb = BinTranscript::new(b"arx-direct");
-        let mut sb = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"s", &mut tb).unwrap();
+        let mut sb = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tb).unwrap();
         sb.run(co, &proof, &mut tb).map_err(|e| format!("{e:?}"))?;
         assert!(sb.finish(&opening, &mut tb).is_err());
     }

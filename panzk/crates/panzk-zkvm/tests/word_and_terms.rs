@@ -83,7 +83,7 @@ where
     let mut rng = XofRng::from_seed([0x7e; 32]);
     let mut t = BinTranscript::new(STATEMENT);
     let s = Instant::now();
-    let mut sp = SlabProver::commit(layout.clone(), words, target, STATEMENT, &mut t).unwrap();
+    let mut sp = SlabProver::commit(layout.clone(), words, target, dsig_binfield::Destination::Offchain, STATEMENT, &mut t).unwrap();
     let commit = s.elapsed();
     let s = Instant::now();
     let proof = sp.run(co, &mut rng, &mut t).unwrap();
@@ -93,7 +93,7 @@ where
     let open = s.elapsed();
     let s = Instant::now();
     let mut tv = BinTranscript::new(STATEMENT);
-    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, STATEMENT, &mut tv).unwrap();
+    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, dsig_binfield::Destination::Offchain, STATEMENT, &mut tv).unwrap();
     sv.run(co, &proof, &mut tv).unwrap();
     sv.finish(&opening, &mut tv).unwrap();
     let verify = s.elapsed();

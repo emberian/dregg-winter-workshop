@@ -1384,7 +1384,7 @@ fn prove_batch_nullifier_insert_inner(
     let mut rng = XofRng::from_seed(seed);
     let mut t = BinTranscript::new(PROTOCOL_GAP_NFT);
     let stmt_bytes = stmt.to_bytes(&run_lengths);
-    let mut sp = SlabProver::commit(layout.clone(), table_words, target, &stmt_bytes, &mut t)
+    let mut sp = SlabProver::commit(layout.clone(), table_words, target, dsig_binfield::Destination::Chain, &stmt_bytes, &mut t)
         .map_err(|e| GapNftError::Prove(format!("slab commit: {e:?}")))?;
 
     let co = plan.prove_coprocessors(&layout, "", &mut sp, &mut rng, &mut t)?;
@@ -1427,6 +1427,7 @@ pub fn verify_batch_nullifier_insert(
         layout.clone(),
         &proof.opening.commitment,
         target,
+        dsig_binfield::Destination::Chain,
         &stmt_bytes,
         &mut t,
     )

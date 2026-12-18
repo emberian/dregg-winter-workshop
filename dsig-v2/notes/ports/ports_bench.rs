@@ -37,7 +37,7 @@ where
     let (mut op_p, mut op_v, mut nb) = (String::new(), String::new(), 0);
     for rep in 0..reps {
         let mut t = BinTranscript::new(b"ports-bench");
-        let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Classical128, b"", &mut t).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Classical128, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         let b = snapshot();
         let t0 = Instant::now();
         let proof = sp.run(co, &mut XofRng::from_seed([1; 32]), &mut t).unwrap();
@@ -48,7 +48,7 @@ where
         }
         let opening = sp.open(&mut t).unwrap();
         let mut t = BinTranscript::new(b"ports-bench");
-        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"", &mut t).unwrap();
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         let b = snapshot();
         let t1 = Instant::now();
         sv.run(co, &proof, &mut t).unwrap();

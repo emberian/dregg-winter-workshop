@@ -49,6 +49,7 @@ pub use gf64::GF2_64;
 pub use merkle::{BIN_DIGEST_BYTES, BinDigest, BinMerkleTree};
 pub use pcs::prefix as pcs_prefix;
 pub use pcs::{BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState, BinTarget};
+pub use pcs_plan::Destination;
 pub use rmfe::{Rmfe3_5, Rmfe4_8, Rmfe16_64, Rmfe96_320};
 pub use robp::{ExactIntervalTilingOracle, IntervalRobpW2, PrefixRobpW2, WeightedIntervalSegment};
 pub use tower::{Wiedemann8, Wiedemann16, Wiedemann32, Wiedemann64, Wiedemann128, Wiedemann256};

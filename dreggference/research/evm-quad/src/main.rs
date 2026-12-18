@@ -248,7 +248,7 @@ struct Proof(Vec<u8>, Vec<u8>, Vec<u8>);
 fn prove(p: Plan, public: &[u8], words: Vec<u64>) -> Proof {
     let mut t = BinTranscript::new(DOMAIN);
     let mut rng = XofRng::from_seed([0; 32]); // transparent, deterministic benchmark
-    let mut prover = SlabProver::commit(p.layout, words, TARGET, public, &mut t).unwrap();
+    let mut prover = SlabProver::commit(p.layout, words, TARGET, dsig_binfield::Destination::Offchain, public, &mut t).unwrap();
     let sponge = prover.run(&p.sponge, &mut rng, &mut t).unwrap();
     let links = prover.run(&p.links, &mut rng, &mut t).unwrap();
     let opening = prover.open(&mut t).unwrap();
@@ -265,7 +265,7 @@ fn verify_mode(mode: Mode, public: &[u8], proof: &Proof) -> Result<(), &'static 
     let sponge = SpongeProof::from_bytes(&proof.0).ok_or("sponge encoding")?;
     let links = WiringProof::from_bytes(&proof.1).ok_or("wiring encoding")?;
     let opening = SlabOpening::from_bytes(&proof.2).ok_or("opening encoding")?;
-    let mut v = SlabVerifier::new(p.layout, &opening.commitment, TARGET, public, &mut t)
+    let mut v = SlabVerifier::new(p.layout, &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, public, &mut t)
         .map_err(|_| "commit")?;
     v.run(&p.sponge, &sponge, &mut t).map_err(|_| "sponge")?;
     v.run(&p.links, &links, &mut t).map_err(|_| "wiring")?;

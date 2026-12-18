@@ -68,7 +68,7 @@ fn jspq_recursive_tree() {
     let context = public.vault_spend_digest();
     let mut t = BinTranscript::new(DOMAIN);
     let mut rng = XofRng::from_os().unwrap();
-    let mut prover = SlabProver::commit(layout.clone(), words, target, &context, &mut t).unwrap();
+    let mut prover = SlabProver::commit(layout.clone(), words, target, dsig_binfield::Destination::Chain, &context, &mut t).unwrap();
     let rows = prover.run(&co, &mut rng, &mut t).unwrap();
     let hashes = prover.run(&perm, &mut rng, &mut t).unwrap();
     let outer = prover.open(&mut t).unwrap();
@@ -77,7 +77,7 @@ fn jspq_recursive_tree() {
         let co = WordAndCo::new(&layout, "tree", sys).unwrap();
         let mut t = BinTranscript::new(DOMAIN);
         let mut verifier =
-            SlabVerifier::new(layout.clone(), &outer.commitment, target, &context, &mut t).unwrap();
+            SlabVerifier::new(layout.clone(), &outer.commitment, target, dsig_binfield::Destination::Chain, &context, &mut t).unwrap();
         verifier.run(&co, &rows, &mut t).is_ok()
             && verifier.run(&perm, &hashes, &mut t).is_ok()
             && verifier.finish(&outer, &mut t).is_ok()

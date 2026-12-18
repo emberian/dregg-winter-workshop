@@ -78,7 +78,7 @@ fn xorand(block: &[u8; 64], h: &[u32; 8], runs: usize) {
         let mut words = vec![0u64; layout.words()];
         co.fill(&layout, &wires, &mut words);
         let mut t = BinTranscript::new(b"bench");
-        let mut p = SlabProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         let c0 = Instant::now();
         let sha = p.run(&co, &mut rng, &mut t).unwrap();
         let co_time = c0.elapsed();
@@ -89,7 +89,7 @@ fn xorand(block: &[u8; 64], h: &[u32; 8], runs: usize) {
         let prove = start.elapsed();
         let start = Instant::now();
         let mut t = BinTranscript::new(b"bench");
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         v.run(&co, &sha, &mut t).unwrap();
         v.run(&wiring, &wire, &mut t).unwrap();
         v.finish(&opening, &mut t).unwrap();
@@ -123,7 +123,7 @@ fn fp(block: &[u8; 64], h: &[u32; 8], runs: usize) {
         let mut words = vec![0u64; layout.words()];
         map.fill(&layout, &witness, &mut words).unwrap();
         let mut t = BinTranscript::new(b"bench");
-        let mut p = SlabProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         let c0 = Instant::now();
         let sha = p.run(&PiopProver { map: &map, witness: &witness }, &mut rng, &mut t).unwrap();
         let co_time = c0.elapsed();
@@ -134,7 +134,7 @@ fn fp(block: &[u8; 64], h: &[u32; 8], runs: usize) {
         let prove = start.elapsed();
         let start = Instant::now();
         let mut t = BinTranscript::new(b"bench");
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         v.run(&PiopVerifier { map: &map, public: &public }, &sha, &mut t).unwrap();
         v.run(&wiring, &wire, &mut t).unwrap();
         v.finish(&opening, &mut t).unwrap();

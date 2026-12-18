@@ -457,7 +457,7 @@ fn prove_sheetpan_nft_block_inner(
     let mut t = BinTranscript::new(SHEETPAN_NFT_PROTOCOL_LABEL);
     let stmt_bytes = stmt.to_bytes(&run_lengths);
 
-    let mut sp = SlabProver::commit(layout.clone(), table_words, target, &stmt_bytes, &mut t)
+    let mut sp = SlabProver::commit(layout.clone(), table_words, target, dsig_binfield::Destination::Chain, &stmt_bytes, &mut t)
         .map_err(|e| StepError::Prover(format!("slab commit: {e:?}")))?;
     let exec_batch = sp
         .run(&exec_co, &mut rng, &mut t)
@@ -517,6 +517,7 @@ pub fn verify_sheetpan_nft_block(
         layout.clone(),
         &proof.opening.commitment,
         target,
+        dsig_binfield::Destination::Chain,
         &stmt_bytes,
         &mut t,
     )

@@ -2604,13 +2604,13 @@ mod tests {
 
         let mut xrng = XofRng::from_seed([99; 32]);
         let mut tp = BinTranscript::new(b"vm-mb-test");
-        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, b"vm", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"vm", &mut tp).unwrap();
         let uni = UnifiedStepCo { spec: &spec, vk_digest: [0x33; 50], dynamic_values: &[], prior_claims: &[], bound: false };
         let proof = sp.run(&uni, &mut xrng, &mut tp).unwrap();
         let op = sp.open(&mut tp).unwrap();
 
         let mut tv = BinTranscript::new(b"vm-mb-test");
-        let mut sv = SlabVerifier::new(layout, &op.commitment, BinTarget::Everyday80, b"vm", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout, &op.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"vm", &mut tv).unwrap();
         sv.run(&uni, &proof, &mut tv).unwrap();
         sv.finish(&op, &mut tv).unwrap();
     }

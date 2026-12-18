@@ -281,7 +281,7 @@ fn bench_pcs(reps: usize) {
     for rep in 0..reps {
         let mut t = BinTranscript::new(b"bench-pcs-2p24");
         let tc0 = Instant::now();
-        let mut sp = SlabProver::commit(layout.clone(), w2.clone(), BinTarget::Everyday80, b"pcs", &mut t).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), w2.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"pcs", &mut t).unwrap();
         let tc = tc0.elapsed().as_secs_f64() * 1e3;
         let proof = sp.run(&co, &mut XofRng::from_seed([0x56; 32]), &mut t).unwrap();
         let to0 = Instant::now();
@@ -296,7 +296,7 @@ fn bench_pcs(reps: usize) {
         if rep == 0 {
             let mut tv = BinTranscript::new(b"bench-pcs-2p24");
             let tv0 = Instant::now();
-            let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"pcs", &mut tv).unwrap();
+            let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"pcs", &mut tv).unwrap();
             sv.run(&co, &proof, &mut tv).unwrap();
             sv.finish(&opening, &mut tv).unwrap();
             verify_ms = tv0.elapsed().as_secs_f64() * 1e3;

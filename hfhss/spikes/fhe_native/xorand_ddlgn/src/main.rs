@@ -90,14 +90,14 @@ fn main() {
         let mut words = vec![0u64; layout.words()];
         co.fill(&layout, &wires, &mut words);
         let mut tr = BinTranscript::new(b"ddlgn");
-        let mut p = SlabProver::commit(layout.clone(), words, TARGET, b"", &mut tr).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"", &mut tr).unwrap();
         let cp = p.run(&co, &mut rng, &mut tr).unwrap();
         let wp = p.run(&wiring, &mut rng, &mut tr).unwrap();
         let opening = p.open(&mut tr).unwrap();
         prove.push(t.elapsed());
         let t = Instant::now();
         let mut tv = BinTranscript::new(b"ddlgn");
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut tv).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut tv).unwrap();
         v.run(&co, &cp, &mut tv).unwrap();
         v.run(&wiring, &wp, &mut tv).unwrap();
         v.finish(&opening, &mut tv).unwrap();
@@ -126,7 +126,7 @@ fn main() {
     forged[j] = !forged[j];
     let wrong = statement(&co, &layout, &circuit, &pin, &forged);
     let mut tv = BinTranscript::new(b"ddlgn");
-    let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut tv).unwrap();
+    let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut tv).unwrap();
     let refused = v.run(&co, &cp, &mut tv).is_err()
         || v.run(&wrong, &wp, &mut tv).is_err()
         || v.finish(&opening, &mut tv).is_err();

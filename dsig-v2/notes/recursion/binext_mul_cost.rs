@@ -44,7 +44,7 @@ fn main() {
         let t_all = Instant::now();
         let mut t = BinTranscript::new(b"binext-mul-cost");
         let t0 = Instant::now();
-        let mut sp = SlabProver::commit(layout.clone(), words, target, b"stmt", &mut t).expect("commit");
+        let mut sp = SlabProver::commit(layout.clone(), words, target, dsig_binfield::Destination::Offchain, b"stmt", &mut t).expect("commit");
         let commit_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = Instant::now();
         let mut prng = XofRng::from_seed([9; 32]);
@@ -56,7 +56,7 @@ fn main() {
         let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
         let mut vt = BinTranscript::new(b"binext-mul-cost");
         let before = snapshot();
-        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, b"stmt", &mut vt).expect("sv");
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, dsig_binfield::Destination::Offchain, b"stmt", &mut vt).expect("sv");
         sv.run(&co, &proof, &mut vt).expect("verify co");
         sv.finish(&opening, &mut vt).expect("finish");
         let after = snapshot();

@@ -639,11 +639,11 @@ fn bank_step_and_term_with_deferred_arx_tables() {
     let steps = [(&step, step_io.as_slice(), step_w.as_slice()), (&term, term_io.as_slice(), term_w.as_slice())];
     let mut rng = XofRng::from_seed([0xD2; 32]);
     let t0 = Instant::now();
-    let (proof, times) = prove_deferred_block(&steps, CONTEXT, target, &mut rng).unwrap();
+    let (proof, times) = prove_deferred_block(&steps, CONTEXT, target, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
     let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
     let receiver = [(&step, step_io.as_slice()), (&term, term_io.as_slice())];
     let t0 = Instant::now();
-    let vtimes = verify_deferred_block(&receiver, CONTEXT, target, &proof).unwrap();
+    let vtimes = verify_deferred_block(&receiver, CONTEXT, target, dsig_binfield::Destination::Offchain, &proof).unwrap();
     let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
     println!(
         "deferred block (bank step, 174-byte term), {} table programs of {:?} instances: prove {prove_ms:.1} ms \
@@ -667,7 +667,7 @@ fn bank_step_and_term_with_deferred_arx_tables() {
     let last = other.len() - 1;
     other[last] ^= 1;
     let changed = [(&step, other.as_slice()), (&term, term_io.as_slice())];
-    assert!(verify_deferred_block(&changed, CONTEXT, target, &proof).is_err());
+    assert!(verify_deferred_block(&changed, CONTEXT, target, dsig_binfield::Destination::Offchain, &proof).is_err());
 
     let items = [
         SlabBatchItem { circuit: &step, pub_io: &step_io, context: CONTEXT },

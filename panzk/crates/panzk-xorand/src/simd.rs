@@ -831,7 +831,7 @@ mod tests {
         let sponge = KeccakSponge1BlockCo::new(Variant::Keccak24, bt.layout.id("sponge").unwrap(), 1, 8, 0x01).unwrap();
         let mut rng = XofRng::from_seed([2; 32]);
         let mut t = BinTranscript::new(b"rollup-batch");
-        let mut sp = SlabProver::commit(bt.layout.clone(), bt.words.clone(), target, &bt.digest, &mut t).unwrap();
+        let mut sp = SlabProver::commit(bt.layout.clone(), bt.words.clone(), target, dsig_binfield::Destination::Offchain, &bt.digest, &mut t).unwrap();
         let p1 = sp.run(&simd, &mut rng, &mut t).unwrap();
         let p2 = sp.run(&shout, &mut rng, &mut t).unwrap();
         let p3 = sp.run(&sponge, &mut rng, &mut t).unwrap();
@@ -867,7 +867,7 @@ mod tests {
         let p3 = SpongeProof::from_bytes(&p.sponge).ok_or(Reject::Decode)?;
         let p4 = WiringProof::from_bytes(&p.wiring).ok_or(Reject::Decode)?;
         let mut t = BinTranscript::new(b"rollup-batch");
-        let mut sv = SlabVerifier::new(bt.layout.clone(), &opening.commitment, target, digest, &mut t).unwrap();
+        let mut sv = SlabVerifier::new(bt.layout.clone(), &opening.commitment, target, dsig_binfield::Destination::Offchain, digest, &mut t).unwrap();
         lap(0);
         sv.run(&simd, &p1, &mut t).map_err(Reject::Simd)?;
         lap(1);

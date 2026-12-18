@@ -621,7 +621,9 @@ impl UniformPlan {
     /// of `2^s` words a row, `s = ceil(log2(queries + 2))`. [`BinPcsError::Size`] when the rows
     /// are too short to hold a pad block and the columns [`Self::general_position`] works on, or
     /// `uniform_rows` is below [`MIN_UNIFORM_ROWS_128`] (`16`, required so first-rank failure is
-    /// `< 10 * 2^-256 < 2^-252` on 128-bit hiding plans).
+    /// `< 10 * 2^-256 < 2^-252` on 128-bit hiding plans). `target` is a tier with one row a size
+    /// ([`BinPcsParams::for_target`]); a tier whose rows depend on the destination takes its
+    /// hiding rows from [`crate::pcs_plan::hiding_plans`] and [`Self::from_params`].
     pub fn new(bit_vars: usize, target: BinTarget, uniform_rows: usize) -> Result<Self, BinPcsError> {
         Self::from_params(BinPcsParams::for_target(bit_vars, target)?, uniform_rows)
     }

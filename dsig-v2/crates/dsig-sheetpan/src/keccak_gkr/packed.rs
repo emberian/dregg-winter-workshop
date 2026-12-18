@@ -796,14 +796,14 @@ mod tests {
         };
         let mut tp = BinTranscript::new(label);
         let mut sp =
-            SlabProver::commit(layout.clone(), words.clone(), target, label, &mut tp).unwrap();
+            SlabProver::commit(layout.clone(), words.clone(), target, dsig_binfield::Destination::Chain, label, &mut tp).unwrap();
         let p = sp
             .run(&co, &mut XofRng::from_seed([11; 32]), &mut tp)
             .unwrap();
         let opening = sp.open(&mut tp).unwrap();
         let mut tv = BinTranscript::new(label);
         let mut sv =
-            SlabVerifier::new(layout.clone(), &opening.commitment, target, label, &mut tv).unwrap();
+            SlabVerifier::new(layout.clone(), &opening.commitment, target, dsig_binfield::Destination::Chain, label, &mut tv).unwrap();
         sv.run(&co, &p, &mut tv).unwrap();
         sv.finish(&opening, &mut tv).unwrap();
 

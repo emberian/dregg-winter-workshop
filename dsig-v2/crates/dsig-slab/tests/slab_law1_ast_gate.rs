@@ -537,13 +537,13 @@ fn transparent_provers_open_only_where_the_witness_is_public() {
 #[test]
 fn the_transparent_rule_bites_on_code_and_not_on_the_hiding_prover() {
     let planted = r#"
-        fn leak(w: Vec<u64>) { let p = SlabProver::commit(l, w, t, s, &mut tr); }
+        fn leak(w: Vec<u64>) { let p = SlabProver::commit(l, w, t, d, s, &mut tr); }
         fn leak2(w: Vec<u64>) { let p = dsig_slab::SlabProver::commit_with_params(l, w, pp, s, &mut tr); }
         fn tip(w: Vec<u64>) { let p = SlabOuterLabProver::commit(a, l, w, s, &mut r, &mut tr); }
         fn hide(w: &[u64]) { let p = ZkSlabProver::commit(l, w, &sh, s, &mut r, &mut tr); }
-        // SlabProver::commit(l, w, t, s, &mut tr) in prose
+        // SlabProver::commit(l, w, t, d, s, &mut tr) in prose
         #[cfg(test)]
-        mod tests { fn fixture() { SlabProver::commit(l, w, t, s, &mut tr); } }
+        mod tests { fn fixture() { SlabProver::commit(l, w, t, d, s, &mut tr); } }
     "#;
     assert_eq!(transparent_sites(planted), [2, 3, 4]);
 

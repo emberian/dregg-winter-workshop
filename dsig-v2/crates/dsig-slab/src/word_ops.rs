@@ -5942,7 +5942,7 @@ mod tests {
 
         let mut rng = XofRng::from_seed([0x11; 32]);
         let mut tp = BinTranscript::new(b"test-word-and-plain");
-        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"st", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"st", &mut tp).unwrap();
         let proof = sp.run(&co, &mut rng, &mut tp).unwrap();
         let opening = sp.open(&mut tp).unwrap();
 
@@ -5953,7 +5953,7 @@ mod tests {
         assert!(WordAndProof::from_bytes(&[raw.as_slice(), &[0]].concat()).is_none());
 
         let mut tv = BinTranscript::new(b"test-word-and-plain");
-        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"st", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"st", &mut tv).unwrap();
         sv.run(&co, &dec, &mut tv).unwrap();
         sv.finish(&opening, &mut tv).unwrap();
 
@@ -5962,11 +5962,11 @@ mod tests {
         let bit_pos = co.bit_position(&layout, ch_layout.keystream[4], 23);
         bad_words[bit_pos / 64] ^= 1 << (bit_pos % 64);
         let mut tp2 = BinTranscript::new(b"test-word-and-plain-bad");
-        let mut sp2 = SlabProver::commit(layout.clone(), bad_words, BinTarget::Everyday80, b"st", &mut tp2).unwrap();
+        let mut sp2 = SlabProver::commit(layout.clone(), bad_words, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"st", &mut tp2).unwrap();
         let bad_proof = sp2.run(&co, &mut rng, &mut tp2).unwrap();
         let bad_opening = sp2.open(&mut tp2).unwrap();
         let mut tv2 = BinTranscript::new(b"test-word-and-plain-bad");
-        let mut sv2 = SlabVerifier::new(layout, &bad_opening.commitment, BinTarget::Everyday80, b"st", &mut tv2).unwrap();
+        let mut sv2 = SlabVerifier::new(layout, &bad_opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"st", &mut tv2).unwrap();
         assert_eq!(sv2.run(&co, &bad_proof, &mut tv2), Err(SlabError::Coprocessor(WordOpsError::Refused)));
     }
 
@@ -6074,7 +6074,7 @@ mod tests {
             co.fill(&layout, &lanes, &mut words);
 
             let mut tp = BinTranscript::new(b"test-simd-word-and");
-            let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"simd", &mut tp).unwrap();
+            let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"simd", &mut tp).unwrap();
             let proof = sp.run(&co, &mut rng, &mut tp).unwrap();
             let opening = sp.open(&mut tp).unwrap();
 
@@ -6091,7 +6091,7 @@ mod tests {
             assert!(SimdWordAndProof::from_bytes(&[raw.as_slice(), &[0]].concat()).is_none());
 
             let mut tv = BinTranscript::new(b"test-simd-word-and");
-            let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"simd", &mut tv).unwrap();
+            let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"simd", &mut tv).unwrap();
             sv.run(&co, &dec, &mut tv).unwrap();
             sv.finish(&opening, &mut tv).unwrap();
 
@@ -6100,11 +6100,11 @@ mod tests {
             let p = co.bit_position(&layout, b_lanes - 1, 4, 37);
             bad_words[p / 64] ^= 1 << (p % 64);
             let mut tp2 = BinTranscript::new(b"test-simd-word-and-bad");
-            let mut sp2 = SlabProver::commit(layout.clone(), bad_words, BinTarget::Everyday80, b"simd", &mut tp2).unwrap();
+            let mut sp2 = SlabProver::commit(layout.clone(), bad_words, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"simd", &mut tp2).unwrap();
             let bad_proof = sp2.run(&co, &mut rng, &mut tp2).unwrap();
             let bad_opening = sp2.open(&mut tp2).unwrap();
             let mut tv2 = BinTranscript::new(b"test-simd-word-and-bad");
-            let mut sv2 = SlabVerifier::new(layout, &bad_opening.commitment, BinTarget::Everyday80, b"simd", &mut tv2).unwrap();
+            let mut sv2 = SlabVerifier::new(layout, &bad_opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"simd", &mut tv2).unwrap();
             assert_eq!(sv2.run(&co, &bad_proof, &mut tv2), Err(SlabError::Coprocessor(WordOpsError::Refused)));
         }
         assert_eq!(inner_rounds_by_b[0], inner_rounds_by_b[1]);
@@ -6255,7 +6255,7 @@ mod tests {
 
         let mut tp = BinTranscript::new(b"test-ragged-simd-word-and");
         let mut sp =
-            SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"ragged", &mut tp).unwrap();
+            SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ragged", &mut tp).unwrap();
         let proof = sp.run(&ragged, &mut rng, &mut tp).unwrap();
         let opening = sp.open(&mut tp).unwrap();
 
@@ -6287,7 +6287,7 @@ mod tests {
 
         let mut tv = BinTranscript::new(b"test-ragged-simd-word-and");
         let mut sv =
-            SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"ragged", &mut tv)
+            SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ragged", &mut tv)
                 .unwrap();
         sv.run(&ragged, &dec, &mut tv).unwrap();
         sv.finish(&opening, &mut tv).unwrap();
@@ -6298,7 +6298,7 @@ mod tests {
             bad_fin.finals[m][2] ^= BinExt::ONE;
             let mut tv_f = BinTranscript::new(b"test-ragged-simd-word-and");
             let mut sv_f =
-                SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"ragged", &mut tv_f)
+                SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ragged", &mut tv_f)
                     .unwrap();
             assert_eq!(
                 sv_f.run(&ragged, &bad_fin, &mut tv_f),
@@ -6309,7 +6309,7 @@ mod tests {
             bad_val.seg_vals[m] ^= BinExt::ONE;
             let mut tv_v = BinTranscript::new(b"test-ragged-simd-word-and");
             let mut sv_v =
-                SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"ragged", &mut tv_v)
+                SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ragged", &mut tv_v)
                     .unwrap();
             assert_eq!(
                 sv_v.run(&ragged, &bad_val, &mut tv_v),
@@ -6329,7 +6329,7 @@ mod tests {
 
             let mut tp_bad = BinTranscript::new(b"test-ragged-simd-word-and-bad");
             let mut sp_bad =
-                SlabProver::commit(layout.clone(), bad_words, BinTarget::Everyday80, b"ragged", &mut tp_bad)
+                SlabProver::commit(layout.clone(), bad_words, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ragged", &mut tp_bad)
                     .unwrap();
             let bad_proof = sp_bad.run(&ragged, &mut rng, &mut tp_bad).unwrap();
             let bad_open = sp_bad.open(&mut tp_bad).unwrap();
@@ -6339,6 +6339,7 @@ mod tests {
                 layout.clone(),
                 &bad_open.commitment,
                 BinTarget::Everyday80,
+                dsig_binfield::Destination::Offchain,
                 b"ragged",
                 &mut tv_bad,
             )
@@ -6755,14 +6756,14 @@ mod tests {
 
         // 1. Transparent SlabProver / SlabVerifier end-to-end (WordAndCo + IntMulCo + Wiring).
         let mut tp = BinTranscript::new(b"test-lean-wprg-plain");
-        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"wprg", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"wprg", &mut tp).unwrap();
         let wp = sp.run(&word_co, &mut rng, &mut tp).unwrap();
         let mp = sp.run(&mul_co, &mut rng, &mut tp).unwrap();
         let wire_p = sp.run(&wiring, &mut rng, &mut tp).unwrap();
         let opening = sp.open(&mut tp).unwrap();
 
         let mut tv = BinTranscript::new(b"test-lean-wprg-plain");
-        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"wprg", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"wprg", &mut tv).unwrap();
         sv.run(&word_co, &wp, &mut tv).unwrap();
         sv.run(&mul_co, &mp, &mut tv).unwrap();
         sv.run(&wiring, &wire_p, &mut tv).unwrap();
@@ -6772,7 +6773,7 @@ mod tests {
         // assertions, otherwise by the verifier.
         let bad_words = fill(&false_ext, &mut rng);
         let mut tp_bad = BinTranscript::new(b"test-lean-wprg-plain-bad");
-        let mut sp_bad = SlabProver::commit(layout.clone(), bad_words, BinTarget::Everyday80, b"wprg", &mut tp_bad).unwrap();
+        let mut sp_bad = SlabProver::commit(layout.clone(), bad_words, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"wprg", &mut tp_bad).unwrap();
         let wp_bad = sp_bad.run(&word_co, &mut rng, &mut tp_bad).unwrap();
         match sp_bad.run(&mul_co, &mut rng, &mut tp_bad) {
             Err(e) => {
@@ -6783,7 +6784,7 @@ mod tests {
                 assert!(!cfg!(debug_assertions), "the debug replay refuses a false product");
                 let mut tv_bad = BinTranscript::new(b"test-lean-wprg-plain-bad");
                 let mut sv_bad =
-                    SlabVerifier::new(layout.clone(), sp_bad.commitment(), BinTarget::Everyday80, b"wprg", &mut tv_bad).unwrap();
+                    SlabVerifier::new(layout.clone(), sp_bad.commitment(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"wprg", &mut tv_bad).unwrap();
                 sv_bad.run(&word_co, &wp_bad, &mut tv_bad).unwrap();
                 assert_eq!(sv_bad.run(&mul_co, &mp_bad, &mut tv_bad), Err(SlabError::Coprocessor(IntMulError::Rejected)));
             }

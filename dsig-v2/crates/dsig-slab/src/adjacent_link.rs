@@ -1258,14 +1258,14 @@ mod tests {
         // One true claim of the table's first bit, so the opening has a claim with the link off.
         let anchor = (vec![BinExt::ZERO; layout.bit_vars()], BinExt::from_bit(table[0] & 1 == 1));
         let mut t = BinTranscript::new(b"adj");
-        let mut sp = SlabProver::commit(layout.clone(), table, BinTarget::Everyday80, b"", &mut t).map_err(|e| format!("{e:?}"))?;
+        let mut sp = SlabProver::commit(layout.clone(), table, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut t).map_err(|e| format!("{e:?}"))?;
         sp.push_claims([anchor.clone()], &mut t).unwrap();
         // `check = false` is the mutation: the adjacent link is run by neither side.
         let proof = if check { Some(sp.run(&co, &mut XofRng::from_seed([1; 32]), &mut t).map_err(|e| format!("{e:?}"))?) } else { None };
         let opening = sp.open(&mut t).map_err(|e| format!("{e:?}"))?;
         let proof = proof.map(|p| AdjacentLinkProof::from_bytes(&p.to_bytes()).unwrap());
         let mut t = BinTranscript::new(b"adj");
-        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Everyday80, b"", &mut t).map_err(|e| format!("{e:?}"))?;
+        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut t).map_err(|e| format!("{e:?}"))?;
         sv.push_claims([anchor], &mut t).unwrap();
         if let Some(proof) = &proof {
             sv.run(&co, proof, &mut t).map_err(|e| format!("{e:?}"))?;
@@ -1441,13 +1441,13 @@ mod tests {
         .unwrap();
         let anchor = (vec![BinExt::ZERO; layout.bit_vars()], BinExt::from_bit(table[0] & 1 == 1));
         let mut t = BinTranscript::new(b"static");
-        let mut sp = SlabProver::commit(layout.clone(), table, BinTarget::Everyday80, b"", &mut t).map_err(|e| format!("{e:?}"))?;
+        let mut sp = SlabProver::commit(layout.clone(), table, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut t).map_err(|e| format!("{e:?}"))?;
         sp.push_claims([anchor.clone()], &mut t).unwrap();
         let proof = if check { Some(sp.run(&co, &mut XofRng::from_seed([1; 32]), &mut t).map_err(|e| format!("{e:?}"))?) } else { None };
         let opening = sp.open(&mut t).map_err(|e| format!("{e:?}"))?;
         let proof = proof.map(|p| AdjacentLinkProof::from_bytes(&p.to_bytes()).unwrap());
         let mut t = BinTranscript::new(b"static");
-        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Everyday80, b"", &mut t).map_err(|e| format!("{e:?}"))?;
+        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut t).map_err(|e| format!("{e:?}"))?;
         sv.push_claims([anchor], &mut t).unwrap();
         if let Some(proof) = &proof {
             sv.run(&co, proof, &mut t).map_err(|e| format!("{e:?}"))?;
@@ -1776,13 +1776,13 @@ mod tests {
         let words2 = make_words(2);
         let prove_verify = |co: &AdjacentLinkCo, tbl: &[u64]| -> Result<usize, String> {
             let mut t = BinTranscript::new(b"mp-adj");
-            let mut sp = SlabProver::commit(layout.clone(), tbl.to_vec(), BinTarget::Everyday80, b"", &mut t).map_err(|e| format!("{e:?}"))?;
+            let mut sp = SlabProver::commit(layout.clone(), tbl.to_vec(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut t).map_err(|e| format!("{e:?}"))?;
             let pf = sp.run(co, &mut XofRng::from_seed([7; 32]), &mut t).map_err(|e| format!("{e:?}"))?;
             let opening = sp.open(&mut t).map_err(|e| format!("{e:?}"))?;
             let bytes = pf.to_bytes();
             let pf = AdjacentLinkProof::from_bytes(&bytes).unwrap();
             let mut t = BinTranscript::new(b"mp-adj");
-            let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"", &mut t).map_err(|e| format!("{e:?}"))?;
+            let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut t).map_err(|e| format!("{e:?}"))?;
             sv.run(co, &pf, &mut t).map_err(|e| format!("{e:?}"))?;
             sv.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))?;
             Ok(bytes.len())

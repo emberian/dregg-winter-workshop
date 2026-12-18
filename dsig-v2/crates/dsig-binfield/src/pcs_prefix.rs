@@ -111,7 +111,8 @@ impl PrefixBinPcs {
         })
     }
 
-    /// Construct a transparent Prefix `BinPcs` plan from the shipped `(bit_vars, target)` plan row.
+    /// Construct a transparent Prefix `BinPcs` plan from the shipped `(bit_vars, target)` plan row
+    /// of a one-row tier ([`BinPcsParams::for_target`]).
     pub fn for_target(bit_vars: usize, live_rows: usize, target: BinTarget) -> Result<Self, BinPcsError> {
         Self::new(BinPcsParams::for_target(bit_vars, target)?, live_rows)
     }

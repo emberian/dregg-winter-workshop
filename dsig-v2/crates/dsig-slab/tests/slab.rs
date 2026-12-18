@@ -45,7 +45,7 @@ fn keccak_and_an_ext5_claim_share_one_opening() {
 
     let prove = |words: Vec<u64>, rng: &mut XofRng| {
         let mut t = BinTranscript::new(b"spine-test");
-        let mut p = SlabProver::commit(layout.clone(), words, TARGET, b"stmt", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut t).unwrap();
         let gkr = p.run(&keccak, rng, &mut t).unwrap();
         let bitz = p.run(&claim, rng, &mut t).unwrap();
         assert_eq!(p.claims(), 3);
@@ -55,7 +55,7 @@ fn keccak_and_an_ext5_claim_share_one_opening() {
 
     let verify = |statement: &[u8], claim: &Ext5Claim, gkr, bitz, opening: &dsig_slab::SlabOpening| -> Result<(), String> {
         let mut t = BinTranscript::new(b"spine-test");
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, statement, &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, statement, &mut t).unwrap();
         v.run(&keccak, gkr, &mut t).map_err(|e| format!("{e:?}"))?;
         v.run(claim, bitz, &mut t).map_err(|e| format!("{e:?}"))?;
         v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
@@ -76,12 +76,12 @@ fn keccak_and_an_ext5_claim_share_one_opening() {
     forged[out_bit / 64] ^= 1 << (out_bit % 64);
     let claim2 = Ext5Claim::of(&Bits { layout: &layout, words: &forged }, seg, claim.r_p.clone()).unwrap();
     let mut t = BinTranscript::new(b"spine-test");
-    let mut p = SlabProver::commit(layout.clone(), forged, TARGET, b"stmt", &mut t).unwrap();
+    let mut p = SlabProver::commit(layout.clone(), forged, TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut t).unwrap();
     let gkr = p.run(&keccak, &mut rng, &mut t).unwrap();
     let bitz = p.run(&claim2, &mut rng, &mut t).unwrap();
     let opening = p.open(&mut t).unwrap();
     let mut t = BinTranscript::new(b"spine-test");
-    let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"stmt", &mut t).unwrap();
+    let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut t).unwrap();
     v.run(&keccak, &gkr, &mut t).unwrap();
     v.run(&claim2, &bitz, &mut t).unwrap();
     assert!(v.finish(&opening, &mut t).is_err(), "the batched opening is what binds the coprocessors to the table");
@@ -113,14 +113,14 @@ fn a_tiled_layout_commits_its_pieces_and_opens_the_logical_claims() {
 
     let prove = |layout: &Layout, words: Vec<u64>, rng: &mut XofRng| {
         let mut t = BinTranscript::new(b"spine-test");
-        let mut p = SlabProver::commit(layout.clone(), words, TARGET, b"stmt", &mut t)?;
+        let mut p = SlabProver::commit(layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut t)?;
         let gkr = p.run(&keccak, rng, &mut t).unwrap();
         let bitz = p.run(&claim, rng, &mut t).unwrap();
         Ok::<_, SlabError<core::convert::Infallible>>((gkr, bitz, p.open(&mut t).unwrap()))
     };
     let verify = |layout: &Layout, claim: &Ext5Claim, gkr, bitz, opening: &dsig_slab::SlabOpening| -> Result<(), String> {
         let mut t = BinTranscript::new(b"spine-test");
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"stmt", &mut t).map_err(|e| format!("{e:?}"))?;
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut t).map_err(|e| format!("{e:?}"))?;
         v.run(&keccak, gkr, &mut t).map_err(|e| format!("{e:?}"))?;
         v.run(claim, bitz, &mut t).map_err(|e| format!("{e:?}"))?;
         v.finish(opening, &mut t).map_err(|e| format!("{e:?}"))
@@ -164,7 +164,7 @@ fn a_tiled_layout_commits_its_pieces_and_opens_the_logical_claims() {
     forged[out_bit / 64] ^= 1 << (out_bit % 64);
     let claim2 = Ext5Claim::of(&Bits { layout: &layout, words: &forged }, seg, claim.r_p.clone()).unwrap();
     let mut t = BinTranscript::new(b"spine-test");
-    let mut p = SlabProver::commit(layout.clone(), forged, TARGET, b"stmt", &mut t).unwrap();
+    let mut p = SlabProver::commit(layout.clone(), forged, TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut t).unwrap();
     let gkr = p.run(&keccak, &mut rng, &mut t).unwrap();
     let bitz = p.run(&claim2, &mut rng, &mut t).unwrap();
     let opening = p.open(&mut t).unwrap();
@@ -194,13 +194,13 @@ fn the_opening_batches_its_claims_and_rejects_what_does_not_hold() {
         .collect();
     let prove = |claims: &[(Vec<BinExt>, BinExt)]| {
         let mut t = BinTranscript::new(b"spine-batch");
-        let mut p = SlabProver::commit(layout.clone(), words.clone(), TARGET, b"stmt", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words.clone(), TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut t).unwrap();
         p.push_claims(claims.iter().cloned(), &mut t).unwrap();
         p.open(&mut t).unwrap()
     };
     let verify = |claims: &[(Vec<BinExt>, BinExt)], opening: &SlabOpening| {
         let mut t = BinTranscript::new(b"spine-batch");
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"stmt", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut t).unwrap();
         v.push_claims(claims.iter().cloned(), &mut t).unwrap();
         v.finish(opening, &mut t)
     };
@@ -229,7 +229,7 @@ fn the_opening_batches_its_claims_and_rejects_what_does_not_hold() {
     let mut other = opening.clone();
     other.commitment.root[0] ^= 1;
     let mut t = BinTranscript::new(b"spine-batch");
-    let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"stmt", &mut t).unwrap();
+    let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut t).unwrap();
     v.push_claims(claims.iter().cloned(), &mut t).unwrap();
     assert_eq!(v.finish(&other, &mut t), Err(OpeningError::Commitment));
 
@@ -272,13 +272,13 @@ fn external_claim_points_are_bound_before_an_inside_opening() {
 
     let prove = |claims: &[(Vec<BinExt>, BinExt)]| -> SlabOpening {
         let mut t = BinTranscript::new(b"spine-ext-points");
-        let mut p = SlabProver::commit(layout.clone(), words.clone(), TARGET, b"stmt", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words.clone(), TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut t).unwrap();
         p.push_claims(claims.iter().cloned(), &mut t).unwrap();
         p.open(&mut t).unwrap()
     };
     let verify = |claims: &[(Vec<BinExt>, BinExt)], opening: &SlabOpening| {
         let mut t = BinTranscript::new(b"spine-ext-points");
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"stmt", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut t).unwrap();
         v.push_claims(claims.iter().cloned(), &mut t).unwrap();
         v.finish(opening, &mut t)
     };
@@ -302,7 +302,7 @@ fn external_claim_points_are_bound_before_an_inside_opening() {
     let n = layout.bit_vars();
     let gamma_probe = {
         let mut tp = BinTranscript::new(b"spine-ext-adaptive");
-        let _ = SlabProver::commit(layout.clone(), indicator.clone(), TARGET, b"stmt", &mut tp).unwrap();
+        let _ = SlabProver::commit(layout.clone(), indicator.clone(), TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut tp).unwrap();
         tp.absorb_count(b"head", 2);
         tp.absorb_ext(b"val", &[BinExt::ONE]);
         tp.absorb_ext(b"val", &[BinExt::ONE]);
@@ -317,12 +317,12 @@ fn external_claim_points_are_bound_before_an_inside_opening() {
     let adaptive_false = [(z0_false, BinExt::ONE), (z1_false, BinExt::ONE)];
     let forged_opening = {
         let mut t = BinTranscript::new(b"spine-ext-adaptive");
-        let mut p = SlabProver::commit(layout.clone(), indicator, TARGET, b"stmt", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), indicator, TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut t).unwrap();
         p.push_claims(adaptive_false.iter().cloned(), &mut t).unwrap();
         p.open(&mut t).unwrap()
     };
     let mut tv = BinTranscript::new(b"spine-ext-adaptive");
-    let mut v = SlabVerifier::new(layout.clone(), &forged_opening.commitment, TARGET, b"stmt", &mut tv).unwrap();
+    let mut v = SlabVerifier::new(layout.clone(), &forged_opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"stmt", &mut tv).unwrap();
     v.push_claims(adaptive_false, &mut tv).unwrap();
     assert!(v.finish(&forged_opening, &mut tv).is_err(), "adaptive false-claim point forgery must be refused");
 }
@@ -351,11 +351,11 @@ fn wiring_accepts_what_holds_and_rejects_one_flipped_bit() {
 
     let run = |words: Vec<u64>, wiring: &Wiring, rng: &mut XofRng| -> Result<(), String> {
         let mut t = BinTranscript::new(b"wiring-test");
-        let mut p = SlabProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         let proof = p.run(wiring, rng, &mut t).unwrap();
         let opening = p.open(&mut t).unwrap();
         let mut t = BinTranscript::new(b"wiring-test");
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         v.run(wiring, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
         v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
     };
@@ -430,7 +430,7 @@ fn sha256_compression_on_the_spine() {
 
     let prove = |words: Vec<u64>, witness: &dsig_piop::Witness, wiring: &Wiring, rng: &mut XofRng| {
         let mut t = BinTranscript::new(b"sha-spine");
-        let mut p = SlabProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         let sha = p.run(&PiopProver { map: &map, witness }, rng, &mut t).unwrap();
         let wire = p.run(wiring, rng, &mut t).unwrap();
         (sha, wire, p.open(&mut t).unwrap())
@@ -438,7 +438,7 @@ fn sha256_compression_on_the_spine() {
     let verify = |h: &[u32; 8], sha, wire, opening: &dsig_slab::SlabOpening| -> Result<(), String> {
         let public = circuit.public_inputs(&H0, h);
         let mut t = BinTranscript::new(b"sha-spine");
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         v.run(&PiopVerifier { map: &map, public: &public }, sha, &mut t).map_err(|e| format!("{e:?}"))?;
         v.run(&digest_wiring(h), wire, &mut t).map_err(|e| format!("{e:?}"))?;
         v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
@@ -468,12 +468,12 @@ fn sha256_compression_on_the_spine() {
     // opened and verified to the end, is accepted under any digest.
     {
         let mut t = BinTranscript::new(b"sha-spine");
-        let mut p = SlabProver::commit(layout.clone(), words.clone(), TARGET, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words.clone(), TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         let sha_only = p.run(&PiopProver { map: &map, witness: &witness }, &mut rng, &mut t).unwrap();
         let opening_only = p.open(&mut t).unwrap();
         let public = circuit.public_inputs(&H0, &wrong);
         let mut t = BinTranscript::new(b"sha-spine");
-        let mut v = SlabVerifier::new(layout.clone(), &opening_only.commitment, TARGET, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening_only.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         v.run(&PiopVerifier { map: &map, public: &public }, &sha_only, &mut t).unwrap();
         v.finish(&opening_only, &mut t).unwrap();
     }
@@ -546,11 +546,11 @@ mod twist {
     fn run(layout: &Layout, co: &TwistCo, words: Vec<u64>) -> Result<(), String> {
         let mut rng = XofRng::from_seed([1; 32]);
         let mut t = BinTranscript::new(b"twist-spine");
-        let mut p = SlabProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         let proof = p.run(co, &mut rng, &mut t).map_err(|e| format!("prover: {e:?}"))?;
         let opening = p.open(&mut t).unwrap();
         let mut t = BinTranscript::new(b"twist-spine");
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         v.run(co, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
         v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
     }
@@ -643,12 +643,12 @@ mod circuit {
     fn run(layout: &Layout, co: &CircuitCo<'_>, wiring: &Wiring, words: Vec<u64>) -> Result<(), String> {
         let mut rng = XofRng::from_seed([2; 32]);
         let mut t = BinTranscript::new(b"gates-test");
-        let mut p = SlabProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         let gp = p.run(co, &mut rng, &mut t).unwrap();
         let wp = p.run(wiring, &mut rng, &mut t).unwrap();
         let opening = p.open(&mut t).unwrap();
         let mut t = BinTranscript::new(b"gates-test");
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         v.run(co, &gp, &mut t).map_err(|e| format!("gates: {e:?}"))?;
         v.run(wiring, &wp, &mut t).map_err(|e| format!("wiring: {e:?}"))?;
         v.finish(&opening, &mut t).map_err(|e| format!("opening: {e:?}"))

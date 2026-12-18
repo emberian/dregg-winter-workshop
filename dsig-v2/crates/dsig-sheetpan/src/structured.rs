@@ -3046,7 +3046,7 @@ mod tests {
         let run = |tbl: Vec<u64>| -> Result<(), ()> {
             let mut xrng = XofRng::from_seed([3; 32]);
             let mut tp = BinTranscript::new(b"struct-test");
-            let mut sp = SlabProver::commit(layout.clone(), tbl, BinTarget::Everyday80, b"st", &mut tp).unwrap();
+            let mut sp = SlabProver::commit(layout.clone(), tbl, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"st", &mut tp).unwrap();
             let p_alg = sp.run(&alg_co, &mut xrng, &mut tp).unwrap();
             let p_w = sp.run(&word_co, &mut xrng, &mut tp).unwrap();
             let p_l = sp.run(&link_co, &mut xrng, &mut tp).unwrap();
@@ -3057,7 +3057,7 @@ mod tests {
             assert_eq!(StructuredLinkProof::from_bytes(&p_l.to_bytes()).unwrap(), p_l);
 
             let mut tv = BinTranscript::new(b"struct-test");
-            let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Everyday80, b"st", &mut tv).unwrap();
+            let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"st", &mut tv).unwrap();
             sv.run(&alg_co, &p_alg, &mut tv).map_err(|_| ())?;
             sv.run(&word_co, &p_w, &mut tv).map_err(|_| ())?;
             sv.run(&link_co, &p_l, &mut tv).map_err(|_| ())?;
@@ -3134,11 +3134,11 @@ mod tests {
         let run = |tbl: Vec<u64>| -> Result<(), ()> {
             let mut xrng = XofRng::from_seed([9; 32]);
             let mut tp = BinTranscript::new(b"gf64-pack");
-            let mut sp = SlabProver::commit(layout.clone(), tbl, BinTarget::Everyday80, b"g", &mut tp).unwrap();
+            let mut sp = SlabProver::commit(layout.clone(), tbl, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"g", &mut tp).unwrap();
             let p = sp.run(&co, &mut xrng, &mut tp).unwrap();
             let op = sp.open(&mut tp).unwrap();
             let mut tv = BinTranscript::new(b"gf64-pack");
-            let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Everyday80, b"g", &mut tv).unwrap();
+            let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"g", &mut tv).unwrap();
             sv.run(&co, &p, &mut tv).map_err(|_| ())?;
             sv.finish(&op, &mut tv).map_err(|_| ())
         };

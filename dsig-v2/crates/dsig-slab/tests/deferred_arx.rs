@@ -117,7 +117,7 @@ impl Block {
     }
 
     fn verify(&self, proof: &DeferredBlockProof) -> Result<(), DeferredError> {
-        verify_deferred_block(&self.receiver(), CONTEXT, TARGET, proof).map(|_| ())
+        verify_deferred_block(&self.receiver(), CONTEXT, TARGET, dsig_binfield::Destination::Offchain, proof).map(|_| ())
     }
 }
 
@@ -128,7 +128,7 @@ fn steps(b: &Block) -> Vec<(&LoadedSlabCircuit, &[u64], &[u64])> {
 #[test]
 fn deferred_arx_block_of_three_sha256_steps_is_accepted() {
     let b = block();
-    let (proof, times) = prove_deferred_block(&steps(&b), CONTEXT, TARGET, &mut XofRng::from_seed([3; 32])).unwrap();
+    let (proof, times) = prove_deferred_block(&steps(&b), CONTEXT, TARGET, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([3; 32])).unwrap();
     assert_eq!(proof.mains.len(), 3);
     assert_eq!(proof.table.arx.len(), 1);
     // One range of two entries per step: the table is their sum.
@@ -153,7 +153,7 @@ fn deferred_arx_block_of_three_sha256_steps_is_accepted() {
     assert!(other.verify(&proof).is_err());
     // Fewer steps than the proof has.
     let receiver = b.receiver();
-    assert_eq!(verify_deferred_block(&receiver[..2], CONTEXT, TARGET, &proof), Err(DeferredError::ProofShape));
+    assert_eq!(verify_deferred_block(&receiver[..2], CONTEXT, TARGET, dsig_binfield::Destination::Offchain, &proof), Err(DeferredError::ProofShape));
 }
 
 /// Blocks of five compressions take ranges of 4 and 2 entries (`ArxCo::capacity(5) = 6`), the
@@ -165,7 +165,7 @@ fn deferred_arx_split_blocks_fill_an_exact_table() {
     assert_eq!(ArxCo::capacity(&prog, 5), 6);
     let b = split_block();
     assert_eq!(table_instances(&b.circuit_refs()), vec![6 + 2 + 6]);
-    let (proof, _) = prove_deferred_block(&steps(&b), CONTEXT, TARGET, &mut XofRng::from_seed([7; 32])).unwrap();
+    let (proof, _) = prove_deferred_block(&steps(&b), CONTEXT, TARGET, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([7; 32])).unwrap();
     assert_eq!(proof.mains.iter().map(|m| m.link.len()).collect::<Vec<_>>(), vec![64, 32, 64]);
     assert_eq!(b.verify(&proof), Ok(()));
 
@@ -182,7 +182,7 @@ fn deferred_arx_split_blocks_fill_an_exact_table() {
             assert_eq!((p, inputs.len()), (0, 14));
             inputs[entry][3] ^= 1 << 11;
         };
-        let proved = prove_deferred_block_unchecked(&steps(&b), CONTEXT, TARGET, &mut XofRng::from_seed([8; 32]), &mut edit);
+        let proved = prove_deferred_block_unchecked(&steps(&b), CONTEXT, TARGET, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([8; 32]), &mut edit);
         if let Ok((proof, _)) = proved {
             assert!(b.verify(&proof).is_err(), "table entry {entry}");
         }
@@ -194,7 +194,7 @@ fn deferred_arx_split_blocks_fill_an_exact_table() {
 #[test]
 fn deferred_arx_proof_bytes_decode_to_the_proof() {
     let b = split_block();
-    let (proof, _) = prove_deferred_block(&steps(&b), CONTEXT, TARGET, &mut XofRng::from_seed([9; 32])).unwrap();
+    let (proof, _) = prove_deferred_block(&steps(&b), CONTEXT, TARGET, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([9; 32])).unwrap();
     let bytes = proof.to_bytes();
     assert_eq!(bytes.len(), proof.byte_len());
     let circuits = b.circuit_refs();
@@ -218,7 +218,7 @@ fn deferred_arx_proof_bytes_decode_to_the_proof() {
 #[test]
 fn deferred_arx_changed_link_value_is_not_accepted() {
     let b = block();
-    let (proof, _) = prove_deferred_block(&steps(&b), CONTEXT, TARGET, &mut XofRng::from_seed([4; 32])).unwrap();
+    let (proof, _) = prove_deferred_block(&steps(&b), CONTEXT, TARGET, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([4; 32])).unwrap();
     for (step, q) in [(0, 0), (1, 30), (2, 31)] {
         let mut changed = proof.clone();
         changed.mains[step].link[q] ^= BinExt::ONE;
@@ -238,7 +238,7 @@ fn deferred_arx_changed_table_entry_is_not_accepted() {
         inputs[2][5] ^= 1 << 7;
         seen = true;
     };
-    let proved = prove_deferred_block_unchecked(&steps(&b), CONTEXT, TARGET, &mut XofRng::from_seed([5; 32]), &mut edit);
+    let proved = prove_deferred_block_unchecked(&steps(&b), CONTEXT, TARGET, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([5; 32]), &mut edit);
     assert!(seen);
     if let Ok((proof, _)) = proved {
         assert!(b.verify(&proof).is_err());
@@ -253,8 +253,8 @@ fn deferred_arx_changed_port_word_is_not_accepted() {
     let mut b = block();
     b.witnesses[2][26] ^= 1 << 3;
     b.pub_ios[2] = b.witnesses[2][24..32].to_vec();
-    assert!(prove_deferred_block(&steps(&b), CONTEXT, TARGET, &mut XofRng::from_seed([6; 32])).is_err());
-    let proved = prove_deferred_block_unchecked(&steps(&b), CONTEXT, TARGET, &mut XofRng::from_seed([6; 32]), &mut |_, _| {});
+    assert!(prove_deferred_block(&steps(&b), CONTEXT, TARGET, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([6; 32])).is_err());
+    let proved = prove_deferred_block_unchecked(&steps(&b), CONTEXT, TARGET, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([6; 32]), &mut |_, _| {});
     if let Ok((proof, _)) = proved {
         assert!(b.verify(&proof).is_err());
     }
@@ -274,7 +274,7 @@ fn deferred_arx_takes_no_packed_block() {
     let pub_io = pack(&DIGEST);
     assert_eq!(w[12..16], pub_io);
     let refused = |e: &DeferredError| matches!(e, DeferredError::Step(0, _));
-    let proved = prove_deferred_block(&[(&c, &pub_io, &w)], CONTEXT, TARGET, &mut XofRng::from_seed([5; 32]));
+    let proved = prove_deferred_block(&[(&c, &pub_io, &w)], CONTEXT, TARGET, dsig_binfield::Destination::Offchain, &mut XofRng::from_seed([5; 32]));
     assert!(proved.is_err_and(|e| refused(&e)));
 }
 

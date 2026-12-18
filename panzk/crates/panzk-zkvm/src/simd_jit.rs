@@ -1769,11 +1769,11 @@ mod tests {
         table[layout.word_range(co.seg)].copy_from_slice(&seg_simd);
         let mut rng = XofRng::from_seed([0x71; 32]);
         let mut tp = BinTranscript::new(b"simd-jit-test");
-        let mut sp = SlabProver::commit(layout.clone(), table, BinTarget::Everyday80, b"jit", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), table, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"jit", &mut tp).unwrap();
         let proof = sp.run(&co, &mut rng, &mut tp).unwrap();
         let opening = sp.open(&mut tp).unwrap();
         let mut tv = BinTranscript::new(b"simd-jit-test");
-        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Everyday80, b"jit", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"jit", &mut tv).unwrap();
         sv.run(&co, &proof, &mut tv).unwrap();
         sv.finish(&opening, &mut tv).unwrap();
 

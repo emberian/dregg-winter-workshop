@@ -1174,7 +1174,7 @@ mod tests {
 
         let mut xrng = XofRng::from_seed([9; 32]);
         let mut tp = BinTranscript::new(b"fft-test");
-        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"fft", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"fft", &mut tp).unwrap();
         let proof = sp.run(&co, &mut xrng, &mut tp).unwrap();
         let opening = sp.open(&mut tp).unwrap();
 
@@ -1182,7 +1182,7 @@ mod tests {
         assert_eq!(AdditiveFftProof::from_bytes(&wire).unwrap(), proof);
 
         let mut tv = BinTranscript::new(b"fft-test");
-        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"fft", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"fft", &mut tv).unwrap();
         sv.run(&co, &proof, &mut tv).unwrap();
         sv.finish(&opening, &mut tv).unwrap();
 
@@ -1190,11 +1190,11 @@ mod tests {
         let mut bad_words = words.clone();
         bad_words[layout.word_range(co.cw_seg).start + 17] ^= 1;
         let mut tp2 = BinTranscript::new(b"fft-test");
-        let mut sp2 = SlabProver::commit(layout.clone(), bad_words, BinTarget::Everyday80, b"fft", &mut tp2).unwrap();
+        let mut sp2 = SlabProver::commit(layout.clone(), bad_words, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"fft", &mut tp2).unwrap();
         let bad_proof = sp2.run(&co, &mut xrng, &mut tp2).unwrap();
         let bad_opening = sp2.open(&mut tp2).unwrap();
         let mut tv2 = BinTranscript::new(b"fft-test");
-        let mut sv2 = SlabVerifier::new(layout, &bad_opening.commitment, BinTarget::Everyday80, b"fft", &mut tv2).unwrap();
+        let mut sv2 = SlabVerifier::new(layout, &bad_opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"fft", &mut tv2).unwrap();
         let res = sv2.run(&co, &bad_proof, &mut tv2).and_then(|()| sv2.finish(&bad_opening, &mut tv2).map_err(dsig_slab::SlabError::from));
         assert!(res.is_err(), "corrupted CW must be rejected");
     }

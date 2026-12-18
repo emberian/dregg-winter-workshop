@@ -9,7 +9,7 @@
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState, BoundStatement};
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::merkle::DigestWidth;
-use dsig_binfield::{BinExt, BinTarget, BinTranscript};
+use dsig_binfield::{BinExt, BinTarget, BinTranscript, Destination};
 use dsig_field::rng::XofRng;
 
 use crate::claim_batch::{BoundClaims, ClaimBatchError, ClaimBatchProof, prove_claim_batch_bound_in, verify_claim_batch_bound_in};
@@ -289,8 +289,8 @@ fn bind(layout: &Layout, pcs_params: &BinPcsParams, statement: &[u8], commitment
     )
 }
 
-fn params<E>(layout: &Layout, target: BinTarget) -> Result<BinPcsParams, SlabError<E>> {
-    BinPcsParams::for_target(layout.committed_vars(), target).map_err(SlabError::Pcs)
+fn params<E>(layout: &Layout, target: BinTarget, dest: Destination) -> Result<BinPcsParams, SlabError<E>> {
+    BinPcsParams::for_destination(layout.committed_vars(), target, dest).map_err(SlabError::Pcs)
 }
 
 fn check_claims<E>(layout: &Layout, claims: &[Claim]) -> Result<(), SlabError<E>> {
@@ -313,15 +313,18 @@ pub struct SlabProver {
 
 impl SlabProver {
     /// Commit the logical table `words` (`layout.words()` words; under a tiled layout its committed
-    /// table) and bind the layout, the public `statement` and the root into `t`.
+    /// table) and bind the layout, the public `statement` and the root into `t`. The opening takes
+    /// `target`'s row for a proof that goes to `dest` (`BinPcsParams::for_destination`); the
+    /// verifier names the same pair.
     pub fn commit(
         layout: Layout,
         words: Vec<u64>,
         target: BinTarget,
+        dest: Destination,
         statement: &[u8],
         t: &mut BinTranscript,
     ) -> Result<Self, SlabError<core::convert::Infallible>> {
-        let pcs_params = params(&layout, target)?;
+        let pcs_params = params(&layout, target, dest)?;
         Self::commit_with_params(layout, words, pcs_params, statement, t)
     }
 
@@ -486,15 +489,17 @@ pub struct SlabVerifier {
 }
 
 impl SlabVerifier {
-    /// Bind the layout, the public `statement` and the root of `opening` into `t`.
+    /// Bind the layout, the public `statement` and the root of `opening` into `t`, the opening at
+    /// `target`'s row for `dest` (as the prover's [`SlabProver::commit`]).
     pub fn new(
         layout: Layout,
         commitment: &BinCommitment,
         target: BinTarget,
+        dest: Destination,
         statement: &[u8],
         t: &mut BinTranscript,
     ) -> Result<Self, SlabError<core::convert::Infallible>> {
-        let pcs_params = params(&layout, target)?;
+        let pcs_params = params(&layout, target, dest)?;
         Self::new_with_params(layout, commitment, pcs_params, statement, t)
     }
 

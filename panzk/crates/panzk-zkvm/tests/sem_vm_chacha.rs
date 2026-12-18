@@ -210,11 +210,11 @@ fn chacha_block_forged_round_word_refused_by_region_rows() {
             .collect();
         let co = dsig_slab::RaggedSimdWordAndCo::bound(&tbl.layout, &specs).unwrap();
         let mut tp = dsig_binfield::BinTranscript::new(b"chacha-regions");
-        let mut sp = dsig_slab::SlabProver::commit(tbl.layout.clone(), tbl.words, BinTarget::Everyday80, b"", &mut tp).unwrap();
+        let mut sp = dsig_slab::SlabProver::commit(tbl.layout.clone(), tbl.words, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut tp).unwrap();
         let pf = sp.run(&co, &mut dsig_field::rng::XofRng::from_seed([0x5a; 32]), &mut tp).unwrap();
         let op = sp.open(&mut tp).unwrap();
         let mut tv = dsig_binfield::BinTranscript::new(b"chacha-regions");
-        let mut sv = dsig_slab::SlabVerifier::new(tbl.layout, &op.commitment, BinTarget::Everyday80, b"", &mut tv).unwrap();
+        let mut sv = dsig_slab::SlabVerifier::new(tbl.layout, &op.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut tv).unwrap();
         sv.run(&co, &pf, &mut tv).map_err(|e| format!("{e:?}"))?;
         sv.finish(&op, &mut tv).map_err(|e| format!("{e:?}"))
     };

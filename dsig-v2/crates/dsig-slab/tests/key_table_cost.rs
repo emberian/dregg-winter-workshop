@@ -14,7 +14,7 @@
 //!   weight at a random point, and `verify_slab_circuit` split by coprocessor.
 //! * `key_committed_opening`: the table packed one entry per 64-bit word (row index, side, word
 //!   index and op index side by side, then the constants as `3 rows` dense words), committed
-//!   with the transparent `BinPcs` at `Everyday80` (the default tier, chain rows),
+//!   with the transparent `BinPcs` at `Everyday80`'s chain rows (the EVM verifier reads the key),
 //!   one opening; then `k` separately committed tables in one `pcs::forest` opening.
 //! * `key_book_opening`: `k` tables in ONE commitment (a book), opened once with one claim per
 //!   table at the common point (`KEYCOST_BOOK=64,640` by default).
@@ -31,7 +31,7 @@ use std::time::Instant;
 
 use dsig_binfield::pcs::{self, forest};
 use dsig_binfield::poly::mle_eval_bits;
-use dsig_binfield::{BinExt, BinPcsParams, BinProverState, BinTarget, BinTranscript, BinZkProfile, GF2_64};
+use dsig_binfield::{BinExt, BinPcsParams, BinProverState, BinTarget, BinTranscript, BinZkProfile, Destination, GF2_64};
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{CallCo, CallProof};
 use dsig_slab::word_ops::WordSystem;
@@ -326,7 +326,7 @@ fn key_held_by_verifier() {
 }
 
 fn params_for(words: usize) -> BinPcsParams {
-    BinPcsParams::for_target(words.trailing_zeros() as usize + 6, BinTarget::Everyday80).expect("an Everyday80 row")
+    BinPcsParams::for_destination(words.trailing_zeros() as usize + 6, BinTarget::Everyday80, Destination::Chain).expect("an Everyday80 row")
 }
 
 /// `k` tables in one forest opening at the common point `z`: (open ms, verify ms, bytes).
@@ -495,7 +495,7 @@ fn shout_cost(log_k: usize, log_n: usize, reps: usize) -> (f64, f64, f64, usize)
     co.fill_arena(&layout, &arena, &mut words);
     co.fill_queries(&layout, &queries, &mut words);
     let (commit_ms, _) = least(reps, || {
-        SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"keycost", &mut BinTranscript::new(OPEN_TAG))
+        SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"keycost", &mut BinTranscript::new(OPEN_TAG))
             .expect("commit")
             .commitment()
             .clone()
@@ -503,13 +503,13 @@ fn shout_cost(log_k: usize, log_n: usize, reps: usize) -> (f64, f64, f64, usize)
     let (prove_ms, (proof, opening)) = least(reps, || {
         let mut t = BinTranscript::new(OPEN_TAG);
         let mut p =
-            SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"keycost", &mut t).expect("commit");
+            SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"keycost", &mut t).expect("commit");
         let proof = p.run(&co, &mut XofRng::from_seed([3; 32]), &mut t).expect("reads");
         (proof, p.open(&mut t).expect("open"))
     });
     let (verify_ms, ()) = least(reps, || {
         let mut t = BinTranscript::new(OPEN_TAG);
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"keycost", &mut t)
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"keycost", &mut t)
             .expect("verifier");
         v.run(&co, &proof, &mut t).expect("reads");
         v.finish(&opening, &mut t).expect("opening");

@@ -903,12 +903,12 @@ mod tests {
             let target = dsig_binfield::BinTarget::Everyday80;
             let mut rng = dsig_field::rng::XofRng::from_seed([7; 32]);
             let mut tp = BinTranscript::new(b"kg");
-            let mut sp = dsig_slab::SlabProver::commit(run.layout.clone(), run.words.clone(), target, b"kg", &mut tp).unwrap();
+            let mut sp = dsig_slab::SlabProver::commit(run.layout.clone(), run.words.clone(), target, dsig_binfield::Destination::Chain, b"kg", &mut tp).unwrap();
             let uni = crate::unified::UnifiedStepCo { spec: &spec, vk_digest: [0x11; 50], dynamic_values: &[], prior_claims: &[], bound: false };
             let proof = sp.run(&uni, &mut rng, &mut tp).unwrap();
             let opening = sp.open(&mut tp).unwrap();
             let mut tv = BinTranscript::new(b"kg");
-            let mut sv = dsig_slab::SlabVerifier::new(run.layout.clone(), &opening.commitment, target, b"kg", &mut tv).unwrap();
+            let mut sv = dsig_slab::SlabVerifier::new(run.layout.clone(), &opening.commitment, target, dsig_binfield::Destination::Chain, b"kg", &mut tv).unwrap();
             sv.run(&uni, &proof, &mut tv).unwrap();
             sv.finish(&opening, &mut tv).unwrap();
         }

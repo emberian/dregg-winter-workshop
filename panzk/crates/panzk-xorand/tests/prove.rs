@@ -48,7 +48,7 @@ impl Setup {
 
     fn verify(&self, h: &[u32; 8], sha: &XorAndProof, wire: &dsig_slab::wiring::WiringProof, opening: &SlabOpening, skip: Skip) -> Result<(), String> {
         let mut t = BinTranscript::new(PROTOCOL);
-        let mut v = SlabVerifier::new(self.layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(self.layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         // `SlabVerifier::run` with `verify_skipping` in place of `CoVerifier::verify`.
         struct Skipping<'a>(XorAndCo<'a>, Skip);
         impl dsig_slab::CoVerifier for Skipping<'_> {
@@ -79,7 +79,7 @@ fn honest_and_wrong_digest() {
     let wires = s.circuit.eval(&sha256_inputs(&H0, &blk));
     let mut rng = XofRng::from_seed([2; 32]);
     let mut t = BinTranscript::new(PROTOCOL);
-    let mut p = SlabProver::commit(s.layout.clone(), s.table(&wires), TARGET, b"", &mut t).unwrap();
+    let mut p = SlabProver::commit(s.layout.clone(), s.table(&wires), TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
     let sha = p.run(&s.co(), &mut rng, &mut t).unwrap();
     let wire = p.run(&s.wiring(&h), &mut rng, &mut t).unwrap();
     let opening = p.open(&mut t).unwrap();
@@ -109,7 +109,7 @@ fn falsifier_outer_check_rejects_broken_row() {
 
     let mut rng = XofRng::from_seed([4; 32]);
     let mut t = BinTranscript::new(PROTOCOL);
-    let mut p = SlabProver::commit(s.layout.clone(), s.table(&wires), TARGET, b"", &mut t).unwrap();
+    let mut p = SlabProver::commit(s.layout.clone(), s.table(&wires), TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
     let sha = p.run(&s.co(), &mut rng, &mut t).unwrap();
     let wire = p.run(&s.wiring(&lie), &mut rng, &mut t).unwrap();
     let opening = p.open(&mut t).unwrap();
@@ -151,7 +151,7 @@ fn falsifier_inner_check_rejects_lying_row_vectors() {
     }
     let mut rng = XofRng::from_seed([6; 32]);
     let mut t = BinTranscript::new(PROTOCOL);
-    let mut p = SlabProver::commit(s.layout.clone(), words.clone(), TARGET, b"", &mut t).unwrap();
+    let mut p = SlabProver::commit(s.layout.clone(), words.clone(), TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
     // The lying coprocessor, run through the spine like any other.
     struct Lying<'a> {
         co: XorAndCo<'a>,

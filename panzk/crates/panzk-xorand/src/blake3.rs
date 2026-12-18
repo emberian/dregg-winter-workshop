@@ -16,7 +16,7 @@
 
 use std::sync::OnceLock;
 
-use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
+use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use dsig_slab::hidden::{Coprocessor, HiddenProof};
 use dsig_slab::wiring::{Wiring, WiringProof};
@@ -552,6 +552,7 @@ pub fn prove_blake3_compress(
     block_len: u32,
     flags: u32,
     target: BinTarget,
+    dest: Destination,
     rng: &mut XofRng,
 ) -> Result<([u8; 32], Blake3SpineProof), String> {
     let circuit = blake3_compress();
@@ -569,7 +570,7 @@ pub fn prove_blake3_compress(
     co.fill(&layout, &wires, &mut words);
     let stmt = blake3_statement_bytes(cv, counter, block_len, flags, &digest);
     let mut t = BinTranscript::new(BLAKE3_SPINE_DOMAIN);
-    let mut prover = SlabProver::commit(layout, words, target, &stmt, &mut t).map_err(|e| format!("{e:?}"))?;
+    let mut prover = SlabProver::commit(layout, words, target, dest, &stmt, &mut t).map_err(|e| format!("{e:?}"))?;
     let co_proof = prover.run(&co, rng, &mut t).map_err(|e| format!("{e:?}"))?;
     let wiring_proof = prover.run(&wiring, rng, &mut t).map_err(|e| format!("{e:?}"))?;
     let opening = prover.open(&mut t).map_err(|e| format!("{e:?}"))?;
@@ -585,6 +586,7 @@ pub fn verify_blake3_compress(
     digest: &[u8; 32],
     proof: &Blake3SpineProof,
     target: BinTarget,
+    dest: Destination,
 ) -> Result<(), String> {
     let circuit = blake3_compress();
     let layout = Layout::new(&[("blake3", circuit.segment_vars())]).map_err(|e| format!("{e:?}"))?;
@@ -594,7 +596,7 @@ pub fn verify_blake3_compress(
 
     let stmt = blake3_statement_bytes(cv, counter, block_len, flags, digest);
     let mut t = BinTranscript::new(BLAKE3_SPINE_DOMAIN);
-    let mut verifier = SlabVerifier::new(layout, &proof.opening.commitment, target, &stmt, &mut t)
+    let mut verifier = SlabVerifier::new(layout, &proof.opening.commitment, target, dest, &stmt, &mut t)
         .map_err(|e| format!("{e:?}"))?;
     verifier.run(&co, &proof.co_proof, &mut t).map_err(|e| format!("{e:?}"))?;
     verifier.run(&wiring, &proof.wiring_proof, &mut t).map_err(|e| format!("{e:?}"))?;

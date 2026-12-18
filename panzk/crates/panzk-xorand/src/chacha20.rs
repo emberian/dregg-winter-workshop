@@ -23,7 +23,7 @@
 
 use std::sync::OnceLock;
 
-use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
+use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use dsig_slab::hidden::{Coprocessor, HiddenProof};
 use dsig_slab::wiring::{Wiring, WiringProof};
@@ -714,6 +714,7 @@ pub fn prove_chacha20_poly1305(
     aad: &[u8],
     plaintext: &[u8],
     target: BinTarget,
+    dest: Destination,
     rng: &mut XofRng,
 ) -> Result<(Vec<u8>, [u8; 16], ChaCha20Poly1305Proof), String> {
     let chacha_circ = chacha20_xor_block();
@@ -763,7 +764,7 @@ pub fn prove_chacha20_poly1305(
 
     let stmt = aead_statement_bytes(nonce, aad, &ciphertext, &tag);
     let mut t = BinTranscript::new(AEAD_SPINE_DOMAIN);
-    let mut prover = SlabProver::commit(layout, words, target, &stmt, &mut t)
+    let mut prover = SlabProver::commit(layout, words, target, dest, &stmt, &mut t)
         .map_err(|e| format!("{e:?}"))?;
     let mut chacha_proofs = Vec::with_capacity(chacha_cos.len());
     for co in &chacha_cos {
@@ -796,6 +797,7 @@ pub fn verify_chacha20_poly1305(
     tag: &[u8; 16],
     proof: &ChaCha20Poly1305Proof,
     target: BinTarget,
+    dest: Destination,
 ) -> Result<(), String> {
     let chacha_circ = chacha20_xor_block();
     let poly_circ = poly1305_step();
@@ -838,7 +840,7 @@ pub fn verify_chacha20_poly1305(
 
     let stmt = aead_statement_bytes(nonce, aad, ciphertext, tag);
     let mut t = BinTranscript::new(AEAD_SPINE_DOMAIN);
-    let mut verifier = SlabVerifier::new(layout, &proof.opening.commitment, target, &stmt, &mut t)
+    let mut verifier = SlabVerifier::new(layout, &proof.opening.commitment, target, dest, &stmt, &mut t)
         .map_err(|e| format!("{e:?}"))?;
     for (co, pr) in chacha_cos.iter().zip(&proof.chacha_proofs) {
         verifier.run(co, pr, &mut t).map_err(|e| format!("{e:?}"))?;

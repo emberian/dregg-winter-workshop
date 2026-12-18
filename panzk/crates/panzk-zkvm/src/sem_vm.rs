@@ -7688,11 +7688,11 @@ mod tests {
             let cos = prog.exec_links(&tbl.layout, &entry, &tbl.shape).map_err(|x| format!("{x:?}"))?;
             assert!(!cos.is_empty());
             let mut t = BinTranscript::new(b"exec-link-only");
-            let mut sp = dsig_slab::SlabProver::commit(tbl.layout.clone(), tbl.words, BinTarget::Everyday80, b"", &mut t).unwrap();
+            let mut sp = dsig_slab::SlabProver::commit(tbl.layout.clone(), tbl.words, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
             let proofs: Vec<_> = cos.iter().map(|co| sp.run(co, &mut XofRng::from_seed([4; 32]), &mut t).unwrap()).collect();
             let opening = sp.open(&mut t).unwrap();
             let mut t = BinTranscript::new(b"exec-link-only");
-            let mut sv = dsig_slab::SlabVerifier::new(tbl.layout, &opening.commitment, BinTarget::Everyday80, b"", &mut t).unwrap();
+            let mut sv = dsig_slab::SlabVerifier::new(tbl.layout, &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
             for (co, proof) in cos.iter().zip(&proofs) {
                 sv.run(co, proof, &mut t).map_err(|x| format!("{x:?}"))?;
             }

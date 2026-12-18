@@ -492,11 +492,11 @@ mod tests {
     fn roundtrip(f: &Fixture) {
         let co = f.table.channel().unwrap();
         let mut t = BinTranscript::new(b"mem-table-roundtrip");
-        let mut sp = SlabProver::commit(f.layout.clone(), f.words.clone(), BinTarget::Everyday80, b"mem", &mut t).unwrap();
+        let mut sp = SlabProver::commit(f.layout.clone(), f.words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"mem", &mut t).unwrap();
         let proof = sp.run(&co, &mut XofRng::from_seed([8; 32]), &mut t).unwrap();
         let opening = sp.open(&mut t).unwrap();
         let mut tv = BinTranscript::new(b"mem-table-roundtrip");
-        let mut sv = SlabVerifier::new(f.layout.clone(), &opening.commitment, BinTarget::Everyday80, b"mem", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(f.layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"mem", &mut tv).unwrap();
         sv.run(&co, &proof, &mut tv).unwrap();
         sv.finish(&opening, &mut tv).unwrap();
     }

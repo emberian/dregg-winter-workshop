@@ -41,14 +41,14 @@ fn main() {
         let mut words = vec![0u64; layout.words()];
         co.fill(&layout, &wires, &mut words);
         let mut t = BinTranscript::new(b"bench");
-        let mut p = SlabProver::commit(layout.clone(), words, BinTarget::Qrom128, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words, BinTarget::Qrom128, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         let sha = p.run(&co, &mut rng, &mut t).unwrap();
         let wire = p.run(&wiring, &mut rng, &mut t).unwrap();
         let opening = p.open(&mut t).unwrap();
         pt.push(start.elapsed());
         let start = Instant::now();
         let mut t = BinTranscript::new(b"bench");
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Qrom128, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Qrom128, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         v.run(&co, &sha, &mut t).unwrap();
         v.run(&wiring, &wire, &mut t).unwrap();
         v.finish(&opening, &mut t).unwrap();
