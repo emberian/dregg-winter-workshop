@@ -28,6 +28,7 @@
 
 #![deny(warnings)]
 
+pub mod accel;
 pub mod basefold;
 pub mod bls12381;
 pub mod circle;

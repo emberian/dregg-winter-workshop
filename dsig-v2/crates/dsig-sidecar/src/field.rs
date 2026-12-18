@@ -16,6 +16,7 @@ use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use dsig_field::Transcript;
 use dsig_field::rng::XofRng;
 
+use crate::accel::DeviceField;
 use crate::domain::{FoldDomain, PathTwiddles};
 
 /// A prime field the committed input vector lives in.
@@ -107,6 +108,20 @@ pub trait PrimeField:
         let needs: Vec<(usize, usize)> = queries.iter().flat_map(|q| q.1.iter().copied()).collect();
         PathTwiddles::from_domain(Self::domain(log_size), &needs)
     }
+
+    /// The field as a BaseFold device computes it ([`crate::accel`]); `None` for a representation
+    /// no device reads.
+    fn device_field() -> Option<DeviceField> {
+        None
+    }
+    /// The elements' Montgomery words, little-endian limbs (when [`Self::device_field`] is `Some`).
+    fn device_words(_vals: &[Self]) -> Option<&[u64]> {
+        None
+    }
+    /// The elements whose Montgomery words are `words` (`None` if one is not below the modulus).
+    fn from_device_words(_words: &[u64]) -> Option<Vec<Self>> {
+        None
+    }
 }
 
 /// The field challenges, sumcheck messages and folded codewords live in.
@@ -169,6 +184,8 @@ pub trait Scalar:
         }
     }
     fn write_base_slots(self, dst: &mut [Self::Base]);
+    /// The scalar whose base slots are `slots[..BASE_SLOTS]` (inverse of [`Self::write_base_slots`]).
+    fn from_base_slots(slots: &[Self::Base]) -> Self;
     fn add_slot_weight(weight: Self, slot: usize, weights: &mut [Self]);
     fn append_bytes(&self, out: &mut Vec<u8>);
     fn read_bytes(input: &mut &[u8]) -> Option<Self>;
@@ -327,6 +344,8 @@ pub trait MontParams<const N: usize>:
     const R: [u64; N] = pow2_mod(64 * N, &Self::MODULUS);
     const R2: [u64; N] = pow2_mod(128 * N, &Self::MODULUS);
     const INV: u64 = neg_inv_u64(Self::MODULUS[0]);
+    /// [`Self::MODULUS`] as a slice.
+    const MODULUS_SLICE: &'static [u64] = &Self::MODULUS;
 }
 
 /// An ECFFT tree as canonical little-endian integers: the curve `y^2 = x^3 + a2 x^2 + a4 x + a6`,
@@ -375,8 +394,10 @@ fn cached_ecfft_domain<const N: usize, P: MontParams<N>>(log_size: usize) -> &'s
     leaked
 }
 
-/// An element of `F_p` in Montgomery form (`a R mod p`, fully reduced).
+/// An element of `F_p` in Montgomery form (`a R mod p`, fully reduced). Transparent over its
+/// limbs, so a slice of elements is a slice of `N`-limb words ([`PrimeField::device_words`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(transparent)]
 pub struct MontFp<const N: usize, P: MontParams<N>>(pub [u64; N], PhantomData<P>);
 
 impl<const N: usize, P: MontParams<N>> Default for MontFp<N, P> {
@@ -835,6 +856,25 @@ impl<const N: usize, P: MontParams<N>> PrimeField for MontFp<N, P> {
     fn path_twiddles(log_size: usize, queries: &[(usize, Vec<(usize, usize)>)]) -> PathTwiddles<Self> {
         crate::ecfft::path_twiddles(&Self::ecfft_params(), log_size, queries)
     }
+    fn device_field() -> Option<DeviceField> {
+        Some(DeviceField { name: P::NAME, modulus: P::MODULUS_SLICE })
+    }
+    fn device_words(vals: &[Self]) -> Option<&[u64]> {
+        // SAFETY: `MontFp` is `repr(transparent)` over `[u64; N]` (its other field is a ZST).
+        Some(unsafe { core::slice::from_raw_parts(vals.as_ptr().cast::<u64>(), vals.len() * N) })
+    }
+    fn from_device_words(words: &[u64]) -> Option<Vec<Self>> {
+        if !words.len().is_multiple_of(N) {
+            return None;
+        }
+        words
+            .chunks_exact(N)
+            .map(|c| {
+                let limbs: [u64; N] = c.try_into().expect("N limbs");
+                (!limbs_ge_n(&limbs, &P::MODULUS)).then_some(Self::raw(limbs))
+            })
+            .collect()
+    }
 }
 
 /// A base field used as its own scalar field.
@@ -894,6 +934,10 @@ macro_rules! base_scalar_body {
         #[inline(always)]
         fn write_base_slots(self, dst: &mut [Self]) {
             dst[0] = self;
+        }
+        #[inline(always)]
+        fn from_base_slots(slots: &[Self]) -> Self {
+            slots[0]
         }
         #[inline(always)]
         fn add_slot_weight(weight: Self, slot: usize, weights: &mut [Self]) {
@@ -1065,6 +1109,10 @@ impl<B: HasExt2> Scalar for Ext2<B> {
     fn write_base_slots(self, dst: &mut [B]) {
         dst[0] = self.c0;
         dst[1] = self.c1;
+    }
+    #[inline(always)]
+    fn from_base_slots(slots: &[B]) -> Self {
+        Self { c0: slots[0], c1: slots[1] }
     }
     #[inline(always)]
     fn add_slot_weight(weight: Self, slot: usize, weights: &mut [Self]) {

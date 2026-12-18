@@ -51,6 +51,7 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
+use crate::accel::{BaseFoldAccelerator, CommitJob, DeviceCodeword, DomainWords};
 use crate::domain::{FoldDomain, PairTwiddles, fold_scalar_in_place};
 use crate::field::{PrimeField, Scalar};
 use crate::linear_form::LinearForm;
@@ -378,6 +379,8 @@ pub enum BaseFoldError {
     Merkle,
     FoldConsistency,
     Wire,
+    /// The attached device failed or does not serve this field ([`crate::accel`]).
+    Accelerator(String),
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -751,6 +754,12 @@ impl VarMerkleTree {
     }
 }
 
+/// A later round's committed codeword: in host memory with its tree, or on the device.
+enum RoundCodeword<S: Scalar> {
+    Host(VarMerkleTree, Vec<S>),
+    Device(Box<dyn DeviceCodeword>),
+}
+
 // ------------------------------------------------------------------------------------------------
 // PoW grinding (`dsig_field::keccak::pow`)
 // ------------------------------------------------------------------------------------------------
@@ -783,17 +792,102 @@ pub struct CircleProverState<S: Scalar> {
     pub params: CircleBaseFoldParams,
     pub domain: &'static FoldDomain<S::Base>,
     pub coeffs: Vec<S::Base>,
-    pub code0: Vec<S::Base>,
     pub mask_r: Vec<S>,
-    pub code_r: Vec<S>,
     salts: Vec<u8>,
-    tree: VarMerkleTree,
+    codeword: Codeword<S>,
+}
+
+/// A committed codeword and its tree: in host memory, or resident on the attached device.
+enum Codeword<S: Scalar> {
+    Host { code0: Vec<S::Base>, code_r: Vec<S>, tree: VarMerkleTree },
+    Device { root: Vec<u8>, resident: Box<dyn DeviceCodeword> },
 }
 
 impl<S: Scalar> CircleProverState<S> {
     pub fn commitment(&self) -> CircleCommitment {
-        CircleCommitment { root: self.tree.root() }
+        CircleCommitment { root: self.root() }
     }
+
+    fn root(&self) -> Vec<u8> {
+        match &self.codeword {
+            Codeword::Host { tree, .. } => tree.root(),
+            Codeword::Device { root, .. } => root.clone(),
+        }
+    }
+}
+
+/// The twiddles of `domain` in device words.
+fn domain_words<B: PrimeField>(domain: &'static FoldDomain<B>) -> Result<DomainWords<'static>, BaseFoldError> {
+    let words = |v: &'static [B]| B::device_words(v).ok_or_else(|| device_field_error::<B>());
+    Ok(DomainWords {
+        key: domain as *const FoldDomain<B> as usize,
+        log_size: domain.log_size,
+        tw0: domain.tw0.iter().map(|t| words(t)).collect::<Result<_, _>>()?,
+        tw1: match &domain.tw1 {
+            None => None,
+            Some(tw1) => Some(tw1.iter().map(|t| words(t)).collect::<Result<_, _>>()?),
+        },
+    })
+}
+
+fn device_field_error<B: PrimeField>() -> BaseFoldError {
+    BaseFoldError::Accelerator(format!("no device kernels for a {}-bit field of this representation", B::MODULUS_BITS))
+}
+
+/// The base slots of `vals`, in order.
+fn base_slots<S: Scalar>(vals: &[S]) -> Vec<S::Base> {
+    let mut out = vec![<S::Base as PrimeField>::ZERO; vals.len() * S::BASE_SLOTS];
+    for (v, dst) in vals.iter().zip(out.chunks_exact_mut(S::BASE_SLOTS)) {
+        v.write_base_slots(dst);
+    }
+    out
+}
+
+/// The scalars of a device's Montgomery words (`S::BASE_SLOTS` base elements each).
+fn scalars_of_words<S: Scalar>(words: &[u64]) -> Result<Vec<S>, BaseFoldError> {
+    let base = <S::Base as PrimeField>::from_device_words(words)
+        .ok_or_else(|| BaseFoldError::Accelerator("the device returned an element not below the modulus".into()))?;
+    Ok(base.chunks_exact(S::BASE_SLOTS).map(S::from_base_slots).collect())
+}
+
+/// Commit one codeword on `accel` ([`CommitJob`]): the encoding of `coeffs` (`slots` base
+/// elements a scalar) on the domain folded `layer` times, leaves of `2^fiber_log` scalars, with the
+/// mask codeword's scalars (`mask_slots` each) and the salts when given.
+#[allow(clippy::too_many_arguments)]
+fn device_commit<B: PrimeField>(
+    accel: &dyn BaseFoldAccelerator,
+    domain: &'static FoldDomain<B>,
+    layer: usize,
+    coeffs: &[B],
+    slots: usize,
+    fiber_log: usize,
+    mask: &[B],
+    mask_slots: usize,
+    salts: &[u8],
+    salt_bytes: usize,
+    prefix: u8,
+    digest_bytes: usize,
+) -> Result<(Vec<u8>, Box<dyn DeviceCodeword>), BaseFoldError> {
+    let field = B::device_field().ok_or_else(|| device_field_error::<B>())?;
+    let words = |v: &[B]| -> Result<Vec<u64>, BaseFoldError> {
+        Ok(B::device_words(v).ok_or_else(|| device_field_error::<B>())?.to_vec())
+    };
+    let (coeffs, mask) = (words(coeffs)?, words(mask)?);
+    let job = CommitJob {
+        field,
+        domain: domain_words(domain)?,
+        layer,
+        coeffs: &coeffs,
+        slots,
+        fiber_log,
+        mask: &mask,
+        mask_slots,
+        salts,
+        salt_bytes,
+        prefix,
+        digest_bytes,
+    };
+    accel.commit(&job).map_err(BaseFoldError::Accelerator)
 }
 
 /// One later round of a multi-round opening: the commitment to a folded codeword of `g`, the
@@ -1033,6 +1127,9 @@ pub fn commit<S: Scalar>(
     if coeffs.len() != deg {
         return Err(BaseFoldError::Shape);
     }
+    if let Some(accel) = crate::accel::active() {
+        return commit_on_device(&*accel, params, coeffs, rng);
+    }
     let mut phase = crate::sidecar::Phases::new();
     let domain = <S::Base as PrimeField>::domain(params.log_domain());
     phase.mark("domain");
@@ -1046,17 +1143,7 @@ pub fn commit<S: Scalar>(
 
     let num_leaves = params.num_leaves();
     debug_assert_eq!(code_r.len(), num_leaves);
-    let mut salts = vec![0u8; num_leaves * params.salt_bytes];
-    {
-        let mut chunks = salts.chunks_exact_mut(8);
-        for chunk in &mut chunks {
-            chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
-        }
-        let rem = chunks.into_remainder();
-        if !rem.is_empty() {
-            rem.copy_from_slice(&rng.next_u64().to_le_bytes()[..rem.len()]);
-        }
-    }
+    let salts = sample_salts(rng, num_leaves * params.salt_bytes);
     let fiber_len = params.fiber_len();
     let d = params.digest_bytes;
     let s_bytes = params.salt_bytes;
@@ -1072,18 +1159,57 @@ pub fn commit<S: Scalar>(
     });
     phase.mark("merkle");
     phase.print_as(|| format!("sidecar commit log_deg={} log_domain={} leaves={num_leaves}", params.log_deg, params.log_domain()));
-    let commitment = CircleCommitment { root: tree.root() };
-    let state = CircleProverState {
-        params: *params,
+    let codeword = Codeword::Host { code0, code_r, tree };
+    let state = CircleProverState { params: *params, domain, coeffs, mask_r, salts, codeword };
+    Ok((state.commitment(), state))
+}
+
+/// [`commit`] on the attached device: the same randomness drawn in the same order, the codewords
+/// and the tree computed and kept on the device.
+fn commit_on_device<S: Scalar>(
+    accel: &dyn BaseFoldAccelerator,
+    params: &CircleBaseFoldParams,
+    coeffs: Vec<S::Base>,
+    rng: &mut XofRng,
+) -> Result<(CircleCommitment, CircleProverState<S>), BaseFoldError> {
+    let mut phase = crate::sidecar::Phases::new();
+    let domain = <S::Base as PrimeField>::domain(params.log_domain());
+    phase.mark("domain");
+    let mask_r: Vec<S> = (0..params.folded_deg()).map(|_| S::sample_rng(rng)).collect();
+    let salts = sample_salts(rng, params.num_leaves() * params.salt_bytes);
+    phase.mark("salts");
+    let (root, resident) = device_commit(
+        accel,
         domain,
-        coeffs,
-        code0,
-        mask_r,
-        code_r,
-        salts,
-        tree,
-    };
-    Ok((commitment, state))
+        0,
+        &coeffs,
+        1,
+        params.fold0,
+        &base_slots(&mask_r),
+        S::BASE_SLOTS,
+        &salts,
+        params.salt_bytes,
+        LEAF_PREFIX,
+        params.digest_bytes,
+    )?;
+    phase.mark("device");
+    phase.print_as(|| format!("sidecar commit (device) log_deg={} log_domain={}", params.log_deg, params.log_domain()));
+    let state = CircleProverState { params: *params, domain, coeffs, mask_r, salts, codeword: Codeword::Device { root, resident } };
+    Ok((state.commitment(), state))
+}
+
+/// `len` salt bytes from `rng`, eight at a time.
+fn sample_salts(rng: &mut XofRng, len: usize) -> Vec<u8> {
+    let mut salts = vec![0u8; len];
+    let mut chunks = salts.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+    }
+    let rem = chunks.into_remainder();
+    if !rem.is_empty() {
+        rem.copy_from_slice(&rng.next_u64().to_le_bytes()[..rem.len()]);
+    }
+    salts
 }
 
 /// Evaluate univariate degree-2 polynomial given `p(0), p(1), p(2)` at point `r`:
@@ -1171,8 +1297,12 @@ fn open_with<S: Scalar>(
         return Err(BaseFoldError::Shape);
     }
     t.absorb(b"cbf/params", &params.descriptor());
-    t.absorb(b"cbf/root", &state.tree.root());
+    t.absorb(b"cbf/root", &state.root());
     S::absorb_slice(t, b"cbf/claim", &[claim]);
+    let accel = crate::accel::active();
+    if accel.is_some() && shifted_round.is_some() {
+        return Err(BaseFoldError::Accelerator("a shifted later round is a host-only test layout".into()));
+    }
 
     let mut cur_claim = claim;
     let mut fold_sumcheck = Vec::with_capacity(params.fold0);
@@ -1243,24 +1373,45 @@ fn open_with<S: Scalar>(
     let mut g_claim = cur_claim + beta * mask_claim;
     let mut layer = params.fold0;
     for (j, &s) in steps.iter().enumerate() {
-        let mut code = state.domain.fft_folded_scalar(&g, layer);
-        if shifted_round == Some(j) {
-            for v in &mut code {
-                *v += S::ONE;
+        let (root, committed) = match &accel {
+            Some(accel) => {
+                let (root, resident) = device_commit(
+                    &**accel,
+                    state.domain,
+                    layer,
+                    &base_slots(&g),
+                    S::BASE_SLOTS,
+                    s,
+                    &[],
+                    0,
+                    &[],
+                    0,
+                    FOLD_LEAF_PREFIX,
+                    d,
+                )?;
+                (root, RoundCodeword::Device(resident))
             }
-        }
-        let fiber_len = 1usize << s;
-        let tree = VarMerkleTree::build(d, code.len() >> s, fold_leaf_len::<S>(fiber_len), |i, buf| {
-            write_fold_leaf(&code[i * fiber_len..(i + 1) * fiber_len], buf);
-        });
-        let root = tree.root();
+            None => {
+                let mut code = state.domain.fft_folded_scalar(&g, layer);
+                if shifted_round == Some(j) {
+                    for v in &mut code {
+                        *v += S::ONE;
+                    }
+                }
+                let fiber_len = 1usize << s;
+                let tree = VarMerkleTree::build(d, code.len() >> s, fold_leaf_len::<S>(fiber_len), |i, buf| {
+                    write_fold_leaf(&code[i * fiber_len..(i + 1) * fiber_len], buf);
+                });
+                (tree.root(), RoundCodeword::Host(tree, code))
+            }
+        };
         t.absorb(b"cbf/fold_root", &root);
         let mut sumcheck = Vec::with_capacity(s);
         for _ in 0..s {
             sumcheck.push(sumcheck_round(&mut g, &mut cur_w, &mut g_claim, t)?);
         }
         rounds.push(CircleFoldRound { root, sumcheck, opened: Vec::new(), merkle_siblings: Vec::new() });
-        round_trees.push((tree, code));
+        round_trees.push(committed);
         layer += s;
     }
     let final_poly = g;
@@ -1275,24 +1426,51 @@ fn open_with<S: Scalar>(
     let fiber_len = params.fiber_len();
     let s_bytes = params.salt_bytes;
 
-    let mut opened_fibers = Vec::with_capacity(indices.len() * fiber_len);
-    let mut opened_r = Vec::with_capacity(indices.len());
     let mut opened_salts = Vec::with_capacity(indices.len() * s_bytes);
     for &idx in &indices {
-        opened_fibers.extend_from_slice(&state.code0[idx * fiber_len..(idx + 1) * fiber_len]);
-        opened_r.push(state.code_r[idx]);
         opened_salts.extend_from_slice(&state.salts[idx * s_bytes..(idx + 1) * s_bytes]);
     }
-    let merkle_siblings = state.tree.open_octopus(&indices);
+    let (opened_fibers, opened_r, merkle_siblings) = match &state.codeword {
+        Codeword::Host { code0, code_r, tree } => {
+            let mut opened_fibers = Vec::with_capacity(indices.len() * fiber_len);
+            let mut opened_r = Vec::with_capacity(indices.len());
+            for &idx in &indices {
+                opened_fibers.extend_from_slice(&code0[idx * fiber_len..(idx + 1) * fiber_len]);
+                opened_r.push(code_r[idx]);
+            }
+            (opened_fibers, opened_r, tree.open_octopus(&indices))
+        }
+        Codeword::Device { resident, .. } => {
+            let o = resident.open(&indices).map_err(BaseFoldError::Accelerator)?;
+            let fibers = <S::Base as PrimeField>::from_device_words(&o.fibers)
+                .ok_or_else(|| BaseFoldError::Accelerator("the device returned an element not below the modulus".into()))?;
+            if fibers.len() != indices.len() * fiber_len {
+                return Err(BaseFoldError::Accelerator("the device opened fibers of another length".into()));
+            }
+            (fibers, scalars_of_words::<S>(&o.mask)?, o.siblings)
+        }
+    };
 
     let mut pos = indices;
-    for ((round, (tree, code)), &s) in rounds.iter_mut().zip(&round_trees).zip(&steps) {
+    for ((round, committed), &s) in rounds.iter_mut().zip(&round_trees).zip(&steps) {
         let leaves = shifted_unique(&pos, s);
-        round.opened.reserve_exact(leaves.len() << s);
-        for &l in &leaves {
-            round.opened.extend_from_slice(&code[l << s..(l + 1) << s]);
+        match committed {
+            RoundCodeword::Host(tree, code) => {
+                round.opened.reserve_exact(leaves.len() << s);
+                for &l in &leaves {
+                    round.opened.extend_from_slice(&code[l << s..(l + 1) << s]);
+                }
+                round.merkle_siblings = tree.open_octopus(&leaves);
+            }
+            RoundCodeword::Device(resident) => {
+                let o = resident.open(&leaves).map_err(BaseFoldError::Accelerator)?;
+                round.opened = scalars_of_words::<S>(&o.fibers)?;
+                if round.opened.len() != leaves.len() << s {
+                    return Err(BaseFoldError::Accelerator("the device opened fibers of another length".into()));
+                }
+                round.merkle_siblings = o.siblings;
+            }
         }
-        round.merkle_siblings = tree.open_octopus(&leaves);
         pos = leaves;
     }
 
