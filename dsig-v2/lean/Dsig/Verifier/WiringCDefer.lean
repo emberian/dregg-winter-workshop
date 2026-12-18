@@ -247,7 +247,7 @@ theorem checkBlocksD_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (ho
         obtain ⟨tl, e1, e2, e3⟩ := WiringCEval.evalAt_weight_eq
           (env := env.fenv (muOf (Model env)) pb (blkVars (H := Model env) bw i)
             (shr (blkOff (H := Model env) bw i) (blkVars (H := Model env) bw i)))
-          hw hok t.s (env.w 0) (by omega) h6 (by omega)
+          hw hok h2 t.s (env.w 0) (by omega) h6 (by omega)
         have hmuF : muOf (WiringCSound.Model (env.fenv (muOf (Model env)) pb (blkVars (H := Model env) bw i)
             (shr (blkOff (H := Model env) bw i) (blkVars (H := Model env) bw i)))) = muOf (Model env) :=
           (WiringCWords.muOf_eq (env := env.fenv _ _ _ _) hw hok).1.trans hmuE.symm
