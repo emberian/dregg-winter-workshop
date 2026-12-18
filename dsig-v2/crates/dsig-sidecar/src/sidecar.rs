@@ -53,8 +53,9 @@ use crate::field::{PrimeField, Scalar};
 use crate::linear_form::{LinearForm, Term, eq_at, eq_pairs, index_pairs};
 use crate::qcir::QCircuit;
 use crate::quad_gkr::{
-    self, FinalLinearClaim, GkrError, InputMap, LinearBatch, MaskLayout, QuadGkrMasks, QuadGkrProof,
+    self, FinalLinearClaim, GkrError, InputMap, LinearBatch, MaskLayout, QuadGkrMasks, QuadGkrProof, QuadLayerOps,
 };
+use crate::accel::{GkrJob, SidecarAccelerator};
 use crate::template::{Template, build_z_powers, make_layer_views};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -925,6 +926,10 @@ impl<B: PrimeField> Sidecar<B> {
         let masks =
             QuadGkrMasks::<S>::sample_and_write_log_ins(self.template.log_ins(), self.gkr_mask_base, &mut v_d, rng)?;
         phase.mark("input");
+        let _reservation = match crate::accel::active() {
+            Some(accel) => Some(self.reserve_device::<S>(&*accel, &mode)?),
+            None => None,
+        };
         let (commitment, state) = basefold::commit::<S>(&self.params, v_d, rng)?;
         phase.mark("commit");
         let mut t = self.transcript(&pub_bits, fin);
@@ -1007,6 +1012,49 @@ impl<B: PrimeField> Sidecar<B> {
         };
         phase.print(self.n, self.params.log_deg);
         Ok((pub_bits, SidecarProof { commitment, gkr, basefold: bf, table: table_opening }, committed))
+    }
+
+    /// Reserve on `accel` the device memory of one proof ([`Self::prove_inner`]) before its device
+    /// work starts. The proof holds its batch's codeword (and a table's it commits) to its end;
+    /// beside them it runs, one after another, the table's commitment, the GKR's session, the
+    /// batch's opening and the table's opening. Its domains are shared with every other proof.
+    fn reserve_device<S: Scalar<Base = B>>(&self, accel: &dyn SidecarAccelerator, mode: &TableMode<'_, S>) -> Result<Box<dyn std::any::Any>, SidecarError> {
+        let err = |e: String| SidecarError::BaseFold(BaseFoldError::Accelerator(e));
+        let field = B::device_field().ok_or_else(|| err("a field without device kernels".into()))?;
+        let (batch, open_batch) = basefold::device_bytes::<S>(accel, &self.params)?;
+        let table = match (mode, &self.table) {
+            (TableMode::Off, _) | (_, None) => None,
+            (_, Some((_, tl))) => Some((tl, basefold::device_bytes::<S>(accel, &tl.params)?)),
+        };
+        let (table_peak, table_resident, open_table) = match (mode, &table) {
+            (TableMode::Commit, Some((_, (c, open)))) => (c.peak, c.resident, *open),
+            (TableMode::Open(_), Some((_, (_, open)))) => (0, 0, *open),
+            _ => (0, 0, 0),
+        };
+        let zeros = vec![B::ZERO; self.template.num_checks()];
+        let layers = make_layer_views(&self.template, &zeros, &zeros);
+        let wiring: Vec<quad_gkr::OwnedWiring> = layers.iter().map(|l| l.device_wiring()).collect::<Result<_, _>>()?;
+        let job = GkrJob {
+            field,
+            copies: self.template.copies(),
+            log_copies: self.template.log_copies(),
+            layers: wiring.iter().map(quad_gkr::OwnedWiring::view).collect(),
+            input: &[],
+        };
+        let gkr = accel.gkr_bytes(&job).map_err(err)?;
+        let own = batch.peak.max(batch.resident + table_peak).max(batch.resident + table_resident + gkr.max(open_batch).max(open_table));
+        let mut domains = vec![basefold::device_domain::<B>(&self.params)?];
+        if let Some((tl, _)) = table {
+            domains.push(basefold::device_domain::<B>(&tl.params)?);
+        }
+        let phase = match (mode, field.name) {
+            (TableMode::Commit, _) => "sidecar proof committing a table",
+            (TableMode::Open(_), _) => "sidecar proof on a table",
+            (TableMode::Off, "2^255-19") => "sidecar proof over 2^255-19",
+            (TableMode::Off, "bls12-381") => "sidecar proof over bls12-381",
+            (TableMode::Off, _) => "sidecar proof",
+        };
+        accel.reserve(phase, &field, own, &domains.iter().collect::<Vec<_>>()).map_err(err)
     }
 
     /// A table committed by an earlier proof, as a later proof's transcript binds it.

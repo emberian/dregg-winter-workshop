@@ -50,9 +50,15 @@ pub mod whir;
 pub mod wiring;
 pub mod zerocheck;
 
-pub use ffi::{DeviceInfo, EngineMeter};
-pub(crate) use ffi::ReleaseOnPressure;
+pub use ffi::{Account, DeviceInfo, EngineMeter, SharedKey};
+pub(crate) use ffi::DeviceCache;
 use ffi::{Engine, KernelSpec, Op, RawBuffer};
+
+/// Device bytes a buffer of `need` bytes takes on a device of `info` (its pool bucket): what a
+/// phase's reservation counts for each buffer it will hold.
+pub fn buffer_bytes(info: &DeviceInfo, need: u64) -> u64 {
+    ffi::bucket_of(need, info.max_storage_buffer_range as u64)
+}
 
 /// Why the Vulkan runtime could not be used or a submission failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +83,16 @@ pub enum VulkanError {
     OutOfBounds,
     /// A dispatch was given the wrong number of buffers.
     BindingMismatch { expected: usize, got: usize },
+    /// An allocation would take a prover phase past the device bytes it reserved (`estimate`,
+    /// of which `used` are allocated): the phase's estimate is wrong. Outside every phase,
+    /// `estimate` is the room the open phases leave.
+    OverEstimate { phase: &'static str, estimate: u64, used: u64, need: u64 },
+    /// A phase reserving `need` bytes can never be granted: `room` bytes of the `capacity` are
+    /// free with no other phase open (the rest is resident outside every phase).
+    NoRoom { phase: &'static str, need: u64, capacity: u64, room: u64 },
+    /// The device refused an allocation that its budget had room for: `allocated` of
+    /// `capacity` bytes were in use, so the driver holds more than the budget allows it.
+    DeviceFull { phase: &'static str, estimate: u64, used: u64, need: u64, allocated: u64, capacity: u64 },
 }
 
 impl fmt::Display for VulkanError {
@@ -92,6 +108,16 @@ impl fmt::Display for VulkanError {
             Self::TooManyDispatches(n) => write!(f, "job records {n} dispatches, more than the descriptor pool holds"),
             Self::OutOfBounds => write!(f, "transfer outside buffer bounds"),
             Self::BindingMismatch { expected, got } => write!(f, "kernel expects {expected} buffers, got {got}"),
+            Self::OverEstimate { phase, estimate, used, need } => {
+                write!(f, "{phase}: {need} more device bytes would pass its reservation of {estimate} ({used} in use)")
+            }
+            Self::NoRoom { phase, need, capacity, room } => {
+                write!(f, "{phase} reserves {need} device bytes, more than the {room} of {capacity} free with no other phase open")
+            }
+            Self::DeviceFull { phase, estimate, used, need, allocated, capacity } => write!(
+                f,
+                "{phase}: the device refused {need} bytes (reservation {estimate}, {used} in use) with {allocated} of {capacity} allocated"
+            ),
         }
     }
 }
@@ -438,20 +464,67 @@ impl Device {
         self.eng.reset_vram_peak()
     }
 
-    /// Ask `holder` for memory whenever an allocation finds the device full, after the idle
-    /// pool has been given back and before the allocation fails.
-    pub(crate) fn on_memory_pressure(&self, holder: std::rc::Weak<dyn ReleaseOnPressure>) {
-        self.eng.on_memory_pressure(holder)
+    /// Ask `holder` for room whenever an allocation needs it, after the idle pool.
+    pub(crate) fn add_cache(&self, holder: std::rc::Weak<dyn DeviceCache>) {
+        self.eng.add_cache(holder)
     }
 
-    /// `provers` provers share this device now: the idle buffer pool keeps a quarter of the
-    /// device's memory divided among them.
-    pub fn set_provers(&self, provers: usize) {
-        self.eng.set_provers(provers)
+    /// Bytes of device memory the buffers may take together: the device-local heap less the
+    /// driver's share.
+    pub fn capacity(&self) -> u64 {
+        self.eng.capacity()
     }
 
+    /// Bytes a new account may reserve now: the capacity less the open accounts' estimates and
+    /// what is resident outside them that no cache can give back.
+    pub fn headroom(&self) -> u64 {
+        self.eng.headroom()
+    }
+
+    /// Open an account reserving `estimate` bytes for `phase`; buffers acquired while it is
+    /// current ([`Self::set_account`]) are charged to it, and none may take it past `estimate`.
+    /// The caller checks [`Self::headroom`] first.
+    pub fn open_account(&self, phase: &'static str, estimate: u64) -> u64 {
+        self.eng.open_account(phase, estimate)
+    }
+
+    /// Close account `id`, returning its estimate and peak; its buffers still live stay resident.
+    pub fn close_account(&self, id: u64) -> Option<Account> {
+        self.eng.close_account(id)
+    }
+
+    /// Charge buffers acquired from now on to account `id` (0: none); returns the previous one.
+    pub fn set_account(&self, id: u64) -> u64 {
+        self.eng.set_account(id)
+    }
+
+    pub fn account(&self, id: u64) -> Option<Account> {
+        self.eng.account(id)
+    }
+
+    /// Under `DSIG_VK_VRAM_TRACE`, close an interval of the current account: print its bytes now,
+    /// the most since the last mark and each site's most in between.
+    pub fn trace_mark(&self, label: &str) {
+        self.eng.trace_mark(label)
+    }
+
+    /// Hold (`true`) or let go of shared object `key`, which its cache keeps while held.
+    pub fn pin(&self, key: SharedKey, hold: bool) {
+        self.eng.pin(key, hold)
+    }
+
+    pub(crate) fn is_pinned(&self, key: SharedKey) -> bool {
+        self.eng.is_pinned(key)
+    }
+
+    /// Whether `b` is charged to an open account.
+    pub(crate) fn charged_to_open(&self, b: &Buffer) -> bool {
+        self.eng.charged_to_open(&b.raw)
+    }
+
+    #[track_caller]
     pub(crate) fn buffer(&self, bytes: u64) -> Result<Buffer, Error> {
-        let raw = self.eng.acquire_buffer(bytes)?;
+        let raw = self.eng.acquire_buffer(bytes, core::panic::Location::caller())?;
         Ok(Buffer { eng: self.eng.clone(), raw })
     }
 

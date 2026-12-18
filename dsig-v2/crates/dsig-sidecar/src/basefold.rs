@@ -51,7 +51,7 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
-use crate::accel::{CommitJob, DeviceCodeword, DevicePair, DomainSource, DomainWords, PairWeights, SaltStream, SidecarAccelerator};
+use crate::accel::{CommitBytes, CommitJob, CommitShape, DeviceCodeword, DevicePair, DomainSource, DomainWords, PairWeights, SaltStream, SidecarAccelerator};
 use crate::domain::{PairTwiddles, fold_scalar_in_place};
 use crate::field::{PrimeField, Scalar};
 use crate::linear_form::LinearForm;
@@ -1232,25 +1232,82 @@ fn commit_on_device<S: Scalar>(
     rng.skip(len.div_ceil(8) as u64 * 8);
     let salts = SaltStream { seed, pos };
     phase.mark("salts");
+    let shape = commit_shape::<S>(params);
     let (root, resident) = device_commit(
         accel,
-        params.log_domain(),
-        0,
+        shape.log_size,
+        shape.layer,
         &coeffs,
-        1,
-        params.fold0,
+        shape.slots,
+        shape.fiber_log,
         &base_slots(&mask_r),
-        S::BASE_SLOTS,
+        shape.mask_slots,
         Some(salts),
-        params.salt_bytes,
+        shape.salt_bytes,
         LEAF_PREFIX,
-        params.digest_bytes,
-        device_rounds::<S>(params),
+        shape.digest_bytes,
+        shape.keep_coeffs,
     )?;
     phase.mark("device");
     phase.print_as(|| format!("sidecar commit (device) log_deg={} log_domain={}", params.log_deg, params.log_domain()));
     let state = CircleProverState { params: *params, coeffs, mask_r, salts: Salts::Stream(salts), codeword: Codeword::Device { root, resident } };
     Ok((state.commitment(), state))
+}
+
+/// The sizes of [`commit_on_device`]'s job with `params`: the `2^log_deg` coefficients on the
+/// whole domain in fibers of `2^fold0`, the folded mask, the salts, the coefficients kept when the
+/// opening's first rounds run on the device.
+fn commit_shape<S: Scalar>(params: &CircleBaseFoldParams) -> CommitShape {
+    CommitShape {
+        log_size: params.log_domain(),
+        layer: 0,
+        coeffs: 1 << params.log_deg,
+        slots: 1,
+        fiber_log: params.fold0,
+        mask_scalars: params.folded_deg(),
+        mask_slots: S::BASE_SLOTS,
+        salts: true,
+        salt_bytes: params.salt_bytes,
+        digest_bytes: params.digest_bytes,
+        keep_coeffs: device_rounds::<S>(params),
+    }
+}
+
+/// Device bytes of a commitment with `params` on `accel` ([`commit_on_device`]), and of opening
+/// it at the opening's peak ([`open_with`] with the accelerator attached): the pair over the kept
+/// coefficients when the first rounds run on the device, and every later round's codeword,
+/// which the opening holds to its end, the largest round's commitment beside them.
+pub(crate) fn device_bytes<S: Scalar>(accel: &dyn SidecarAccelerator, params: &CircleBaseFoldParams) -> Result<(CommitBytes, u64), BaseFoldError> {
+    let field = <S::Base as PrimeField>::device_field().ok_or_else(|| device_field_error::<S::Base>())?;
+    let commit = accel.commit_bytes(&field, &commit_shape::<S>(params)).map_err(BaseFoldError::Accelerator)?;
+    let on_device = device_rounds::<S>(params);
+    let mut open = if on_device { accel.pair_bytes(&field, 1 << params.log_deg).map_err(BaseFoldError::Accelerator)? } else { 0 };
+    let (mut layer, mut extra) = (params.fold0, 0u64);
+    for s in params.round_steps() {
+        let shape = CommitShape {
+            log_size: params.log_domain(),
+            layer,
+            coeffs: 1 << (params.log_deg - layer),
+            slots: if on_device { 1 } else { S::BASE_SLOTS },
+            fiber_log: s,
+            mask_scalars: 0,
+            mask_slots: 0,
+            salts: false,
+            salt_bytes: 0,
+            digest_bytes: params.digest_bytes,
+            keep_coeffs: false,
+        };
+        let b = accel.commit_bytes(&field, &shape).map_err(BaseFoldError::Accelerator)?;
+        open += b.resident;
+        extra = extra.max(b.peak - b.resident);
+        layer += s;
+    }
+    Ok((commit, open + extra))
+}
+
+/// The resident domain a commitment with `params` encodes on ([`domain_words`]).
+pub(crate) fn device_domain<B: PrimeField>(params: &CircleBaseFoldParams) -> Result<DomainWords<'static>, BaseFoldError> {
+    domain_words::<B>(params.log_domain())
 }
 
 /// Whether an opening's first rounds run on an attached device: scalars of one base slot and at

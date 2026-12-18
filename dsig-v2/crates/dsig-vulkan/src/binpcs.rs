@@ -2085,6 +2085,23 @@ impl AcceleratedBinProverState for GpuBinProverState {
     }
 }
 
+/// Device bytes of a GPU commitment with `params` on a device of `info`
+/// ([`GpuBinPcsAccelerator::commit_checked`]): while it runs (the coefficients, the codeword and
+/// its ping-pong partner, the tree, the subspace twiddles) and resident after it
+/// ([`GpuBinProverState`]: coefficients, codeword, tree).
+pub fn commit_state_bytes(info: &crate::DeviceInfo, params: &BinPcsParams) -> Result<(u64, u64), Error> {
+    let b = |n: u64| crate::buffer_bytes(info, n);
+    let fold0 = *params.fold_schedule.first().ok_or_else(|| Error::Shape("BinPcsParams fold_schedule is empty".into()))?;
+    let m = params.word_vars;
+    let d0 = m + params.log_inv_rate;
+    let leaves = (1u64 << d0) >> fold0;
+    let code = b((1u64 << d0) * 8);
+    let resident = b((1u64 << m) * 8) + code + b(2 * leaves * BIN_DIGEST_STRIDE_BYTES as u64);
+    let tw = pack_subspaces(&params.subspaces(m + 1), m + 1).len() as u64;
+    let peak = resident + if fft_needs_pingpong(m, d0) { code } else { 0 } + b(tw * 8) + b(16);
+    Ok((peak, resident))
+}
+
 /// Explicit Vulkan GPU accelerator implementing both [`BinPcsAccelerator`] and
 /// [`PrefixBinPcsAccelerator`] with cumulative kernel telemetry and zero silent CPU fallback.
 #[derive(Clone)]

@@ -98,6 +98,54 @@ pub struct CommitJob<'a> {
     pub keep_coeffs: bool,
 }
 
+impl CommitJob<'_> {
+    /// The job's sizes, without its data ([`CommitShape`]): `coeffs` scalars from the job's words,
+    /// or `from_device` (a [`DevicePair::commit_f`] job, whose coefficients are the pair's `f`).
+    pub fn shape(&self, from_device: usize) -> CommitShape {
+        let limbs = self.field.limbs();
+        let mask_words = (self.mask_slots * limbs).max(1);
+        CommitShape {
+            log_size: self.domain.log_size,
+            layer: self.layer,
+            coeffs: if self.coeffs.is_empty() { from_device } else { self.coeffs.len() / (self.slots * limbs).max(1) },
+            slots: self.slots,
+            fiber_log: self.fiber_log,
+            mask_scalars: self.mask.len() / mask_words,
+            mask_slots: self.mask_slots,
+            salts: self.salts.is_some(),
+            salt_bytes: self.salt_bytes,
+            digest_bytes: self.digest_bytes,
+            keep_coeffs: self.keep_coeffs,
+        }
+    }
+}
+
+/// The sizes of a [`CommitJob`] ([`SidecarAccelerator::commit_bytes`]): its domain's size and the
+/// layer it is committed on, its coefficient scalars, slots and fibers, its mask scalars, whether it
+/// has salts and their bytes a leaf, its digests, and whether the coefficients are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitShape {
+    pub log_size: usize,
+    pub layer: usize,
+    pub coeffs: usize,
+    pub slots: usize,
+    pub fiber_log: usize,
+    pub mask_scalars: usize,
+    pub mask_slots: usize,
+    pub salts: bool,
+    pub salt_bytes: usize,
+    pub digest_bytes: usize,
+    pub keep_coeffs: bool,
+}
+
+/// Device bytes of a commitment: at its peak (while the encodes and the tree are built) and of
+/// the codeword it leaves resident.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommitBytes {
+    pub peak: u64,
+    pub resident: u64,
+}
+
 /// Salts drawn from a prover's coin stream: bytes `pos ..` of the stream of `seed`
 /// ([`dsig_field::rng::XofRng`], which a device computes from the seed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +299,19 @@ pub trait SidecarAccelerator {
     fn gkr(&self, job: &GkrJob<'_>) -> Result<Box<dyn DeviceGkr>, String>;
     /// The least nonce that clears `bits` for `seed` ([`dsig_field::keccak::pow::grind_pow`]).
     fn grind(&self, seed: &[u64; 4], bits: u32) -> Result<u64, String>;
+    /// Device bytes of committing `shape` in `field` ([`CommitBytes`]).
+    fn commit_bytes(&self, field: &DeviceField, shape: &CommitShape) -> Result<CommitBytes, String>;
+    /// Device bytes of a GKR session over `job`'s layers at its peak (the job's `input` may be
+    /// empty: its size follows from the last layer).
+    fn gkr_bytes(&self, job: &GkrJob<'_>) -> Result<u64, String>;
+    /// Device bytes of a [`DeviceCodeword::pair`] over `n` coefficients at its peak (its tables,
+    /// a mask over them, the weights' term lists), the codeword aside.
+    fn pair_bytes(&self, field: &DeviceField, n: usize) -> Result<u64, String>;
+    /// Reserve the device memory of one proof before its device work starts: `own` bytes for what
+    /// the proof allocates, and each of `domains` made resident (counted once however many
+    /// proofs use it). Blocks until the device has room; the proof's device work on this thread
+    /// is charged to the reservation until the returned guard drops.
+    fn reserve(&self, phase: &'static str, field: &DeviceField, own: u64, domains: &[&DomainWords<'_>]) -> Result<Box<dyn std::any::Any>, String>;
 }
 
 thread_local! {

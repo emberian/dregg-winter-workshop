@@ -410,3 +410,26 @@ impl<D: Deref<Target = Device>> GpuZerocheck<D> {
         })
     }
 }
+
+/// Device bytes of a region's tables of `rows` rows on a device of `info` ([`GpuZerocheck::alloc`]):
+/// three sides (four with a weight table) and their folded half, the round factors and the sums;
+/// beside them while it starts, the bit point table, or a live weight's `factors` entries
+/// (`|lo| + |hi|`) and mask ([`GpuZerocheck::start_rows`], [`ZerocheckWords::start_live`]).
+pub fn session_bytes(info: &crate::DeviceInfo, rows: usize, weighted: bool, factors: usize) -> u64 {
+    let b = |n: u64| crate::buffer_bytes(info, n);
+    let elem = BIN_EXT_BYTES as u64;
+    let sides = if weighted { 4 } else { 3 };
+    let wts = if weighted { 1 } else { 4096 + rows / 2 + 1 } as u64;
+    let start = b(128 * elem).max(b(factors as u64 * elem + (rows as u64).div_ceil(64) * 8));
+    b(sides * rows as u64 * elem) + b(sides * (rows / 2) as u64 * elem) + b(wts * elem) + b(SUMS_BYTES + elem) + start
+}
+
+/// Device bytes of a packed region's words on a device of `info` ([`ZerocheckWords::upload`]),
+/// with its bit sums' `factors` entries (`|lo| + |hi|`), mask and output
+/// ([`ZerocheckWords::bit_sums`]).
+pub fn words_bytes(info: &crate::DeviceInfo, rows: usize, has_c: bool, factors: usize) -> u64 {
+    let b = |n: u64| crate::buffer_bytes(info, n);
+    let elem = BIN_EXT_BYTES as u64;
+    let sides = if has_c { 3 } else { 2 };
+    b(sides * rows as u64 * 8) + b(factors as u64 * elem + (rows as u64).div_ceil(64).max(1) * 8) + b(BIT_SUM_POINTS as u64 * elem)
+}

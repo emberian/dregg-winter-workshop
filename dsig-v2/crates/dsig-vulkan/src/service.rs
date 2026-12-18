@@ -27,9 +27,18 @@
 //!
 //! A job that panics on the service thread (a Vulkan error inside an explicit accelerator)
 //! re-raises the panic on the prover thread that sent it; the service keeps running.
+//!
+//! Device memory: each GPU phase of a prover (a bank step's proof, a signature batch's, a
+//! certificate's) reserves its peak device bytes before it starts ([`GpuClient::reserve`]); the
+//! service grants reservations in arrival order as the card has room, and the phase's buffers
+//! are charged to it, none past its estimate. What is kept between proofs (idle buffers, the
+//! sidecar's twiddle domains) lives in the part no reservation holds and is given back when an
+//! allocation needs the room. So any number of provers share one card without running it out of
+//! memory: a phase waits for room instead.
 
 use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -50,7 +59,7 @@ use dsig_field::keccak::State;
 use dsig_keccak_gkr::rmfe::PRODUCT_BITS;
 use dsig_keccak_gkr::{DeviceTrace, KeccakGkrAccelerator, Variant};
 use dsig_sidecar::accel::{
-    CommitJob, DeviceCodeword, DeviceGkr, DeviceOpening, DevicePair, DomainSource, DomainWords, EcfftWords, FormTerm, GkrJob, GkrWiring, PairWeights,
+    CommitBytes, CommitJob, CommitShape, DeviceCodeword, DeviceField, DeviceGkr, DeviceOpening, DevicePair, DomainSource, DomainWords, EcfftWords, FormTerm, GkrJob, GkrWiring, PairWeights,
     SidecarAccelerator,
 };
 
@@ -62,7 +71,7 @@ use crate::wiring::{BlockPlan, CopyLists, EntryCounts, PlacedBlock, WiringBlocks
 use crate::skip::{GpuSkip, SKIP_POINTS, SkipTables};
 use crate::sidecar::{BaseFoldGpuStats, GkrGpuStats, GpuBaseFold, GpuCodeword, GpuGkr};
 use crate::zerocheck::{GpuZerocheck, ZerocheckWords};
-use crate::{Device, DeviceInfo, Error, TransferStats};
+use crate::{Device, DeviceInfo, Error, SharedKey, TransferStats, VulkanError};
 
 mod table;
 use crate::Buffer;
@@ -131,9 +140,11 @@ pub struct Server {
     /// When the thread started serving, and how long it has waited for a job since.
     started: std::time::Instant,
     idle_ns: u64,
-    /// Prover threads holding a scope ([`with_service`], [`with_sidecar_service`]) now; the
-    /// device's idle buffer pool is divided among them ([`Device::set_provers`]).
-    provers: usize,
+    /// Reservations not yet granted, in arrival order; the shared objects each granted one
+    /// holds; what the closed ones reserved and used, by phase.
+    waiting: VecDeque<Waiting>,
+    held: HashMap<u64, (Vec<SharedKey>, std::time::Instant)>,
+    phases: BTreeMap<&'static str, PhaseStat>,
 }
 
 impl Server {
@@ -187,10 +198,66 @@ impl Server {
         }
     }
 
-    /// A prover thread entered (`true`) or left its outermost scope.
-    fn prover(&mut self, entered: bool) {
-        self.provers = if entered { self.provers + 1 } else { self.provers.saturating_sub(1) };
-        self.dev.set_provers(self.provers.max(1));
+    /// Queue a reservation and grant what fits.
+    fn request(&mut self, w: Waiting) {
+        self.waiting.push_back(w);
+        self.admit();
+    }
+
+    /// Bytes reservation `need` takes now: its own, and each shared object not yet resident.
+    fn bytes_of(&self, need: &PhaseBytes) -> u64 {
+        let resident = |k: &SharedKey| self.sidecar.as_ref().is_some_and(|b| b.is_resident(*k));
+        need.own + need.shared.iter().filter(|(k, _)| !resident(k)).map(|(_, b)| b).sum::<u64>()
+    }
+
+    /// Grant waiting reservations in arrival order while the device has room for the first.
+    /// One that cannot fit with no reservation open is refused: nothing would make room for it.
+    fn admit(&mut self) {
+        while let Some(w) = self.waiting.front() {
+            let bytes = self.bytes_of(&w.need);
+            let room = self.dev.headroom();
+            if bytes > room && !self.held.is_empty() {
+                return;
+            }
+            let w = self.waiting.pop_front().expect("a waiting reservation");
+            let waited = w.since.elapsed();
+            let stat = self.phases.entry(w.need.phase).or_default();
+            stat.waited_ns += waited.as_nanos() as u64;
+            if bytes > room {
+                let _ = w.reply.send(Err(Error::Vulkan(VulkanError::NoRoom {
+                    phase: w.need.phase,
+                    need: bytes,
+                    capacity: self.dev.capacity(),
+                    room,
+                })));
+                continue;
+            }
+            let id = self.dev.open_account(w.need.phase, bytes);
+            let keys: Vec<SharedKey> = w.need.shared.iter().map(|(k, _)| *k).collect();
+            for &k in &keys {
+                self.dev.pin(k, true);
+            }
+            self.held.insert(id, (keys, std::time::Instant::now()));
+            if w.reply.send(Ok(id)).is_err() {
+                self.release(id);
+            }
+        }
+    }
+
+    /// Close reservation `id`, record what it used, and grant what now fits.
+    fn release(&mut self, id: u64) {
+        let Some((keys, since)) = self.held.remove(&id) else { return };
+        for k in keys {
+            self.dev.pin(k, false);
+        }
+        if let Some(a) = self.dev.close_account(id) {
+            let stat = self.phases.entry(a.phase).or_default();
+            stat.count += 1;
+            stat.estimate = stat.estimate.max(a.estimate);
+            stat.peak = stat.peak.max(a.peak);
+            stat.held_ns += since.elapsed().as_nanos() as u64;
+        }
+        self.admit();
     }
 
     /// Run `f` with scope `scope`'s accelerator attached on this thread, as the prover thread
@@ -245,8 +312,8 @@ impl GpuService {
                     prefix: HashMap::new(),
                     dense: HashMap::new(),
                     wiring: HashMap::new(),
-            zero: HashMap::new(),
-            zero_words: HashMap::new(),
+                    zero: HashMap::new(),
+                    zero_words: HashMap::new(),
                     skip: HashMap::new(),
                     tables: HashMap::new(),
                     rows: HashMap::new(),
@@ -258,7 +325,9 @@ impl GpuService {
                     sidecar_gkr_done: GkrGpuStats::default(),
                     started: std::time::Instant::now(),
                     idle_ns: 0,
-                    provers: 0,
+                    waiting: VecDeque::new(),
+                    held: HashMap::new(),
+                    phases: BTreeMap::new(),
                 };
                 while let Some(job) = server.next_job() {
                     job(&mut server);
@@ -310,13 +379,24 @@ impl GpuClient {
         &self.info
     }
 
+    /// Queue `f` on the service thread, its buffers charged to this thread's reservation.
+    fn send(&self, short: bool, f: impl FnOnce(&mut Server) + Send + 'static) -> Result<(), ()> {
+        let account = ACCOUNT.with(Cell::get);
+        let run: Job = Box::new(move |s| {
+            let prev = s.dev.set_account(account);
+            f(s);
+            s.dev.set_account(prev);
+        });
+        self.tx.send(Msg::Job { short, run }).map_err(|_| ())
+    }
+
     /// Run `f` on the service thread and wait for its value (or its panic).
     fn call<T: Send + 'static>(&self, short: bool, f: impl FnOnce(&mut Server) -> T + Send + 'static) -> T {
         let (tx, rx) = mpsc::channel::<Result<T, Box<dyn Any + Send>>>();
-        let run: Job = Box::new(move |s| {
+        self.send(short, move |s| {
             let _ = tx.send(catch_unwind(AssertUnwindSafe(|| f(s))));
-        });
-        self.tx.send(Msg::Job { short, run }).unwrap_or_else(|_| stopped());
+        })
+        .unwrap_or_else(|_| stopped());
         match rx.recv() {
             Ok(Ok(v)) => v,
             Ok(Err(p)) => resume_unwind(p),
@@ -326,7 +406,36 @@ impl GpuClient {
 
     /// Queue `f` on the service thread without waiting.
     fn post(&self, short: bool, f: impl FnOnce(&mut Server) + Send + 'static) {
-        let _ = self.tx.send(Msg::Job { short, run: Box::new(f) });
+        let _ = self.send(short, f);
+    }
+
+    /// Reserve the device memory of one prover phase before it starts: block until the card has
+    /// room for it (reservations are granted in arrival order), then charge every buffer this
+    /// thread's GPU jobs acquire to it until the returned [`Reservation`] drops. An allocation
+    /// past the estimate is [`VulkanError::OverEstimate`]. Inside another reservation this one
+    /// is part of it (its bytes are counted against the outer estimate). Fails at once when the
+    /// phase can never fit ([`VulkanError::NoRoom`]).
+    pub fn reserve(&self, need: PhaseBytes) -> Result<Reservation, Error> {
+        if ACCOUNT.with(Cell::get) != 0 {
+            return Ok(Reservation { client: self.clone(), id: 0 });
+        }
+        let (reply, rx) = mpsc::channel();
+        let w = Waiting { need, reply, since: std::time::Instant::now() };
+        self.tx.send(Msg::Job { short: true, run: Box::new(move |s| s.request(w)) }).unwrap_or_else(|_| stopped());
+        let id = rx.recv().unwrap_or_else(|_| stopped())?;
+        ACCOUNT.with(|a| a.set(id));
+        Ok(Reservation { client: self.clone(), id })
+    }
+
+    /// Under `DSIG_VK_VRAM_TRACE`, close an interval of this thread's reservation
+    /// ([`Device::trace_mark`]): its bytes now and at most since the last mark, by site.
+    pub fn trace_mark(&self, label: &'static str) {
+        self.post(true, move |s| s.dev.trace_mark(label));
+    }
+
+    /// What the closed reservations reserved and used, by phase.
+    pub fn phase_stats(&self) -> Vec<PhaseStat> {
+        self.call(true, |s| s.phases.iter().map(|(&phase, st)| PhaseStat { phase, ..*st }).collect())
     }
 
     /// Queue `f` on the service thread and return at once; [`Pending::wait`] collects its result.
@@ -356,8 +465,10 @@ impl GpuClient {
                 wall_ns,
                 busy_ns: wall_ns.saturating_sub(s.idle_ns),
                 engine: s.dev.meter(),
-                device_local_bytes: s.dev.info().device_local_bytes,
+                capacity: s.dev.capacity(),
                 domain_bytes: s.sidecar.as_ref().map_or(0, |b| b.resident_domains().1),
+                reservations: s.phases.values().map(|p| p.count).sum(),
+                waited_ns: s.phases.values().map(|p| p.waited_ns).sum(),
             }
         })
     }
@@ -370,15 +481,18 @@ impl GpuClient {
 
 /// The service thread's time: since it started (`wall_ns`), the part it spent in jobs
 /// (`busy_ns`, the rest it waited for one), and its device's [`EngineMeter`]: jobs, their wall
-/// time in Vulkan, the time the queue held them, and device-local bytes; the device's memory and
-/// the bytes of the sidecar's resident domains now.
+/// time in Vulkan, the time the queue held them, device-local bytes and caches evicted; the bytes
+/// its buffers may take, the bytes of the sidecar's resident domains now, and the phases that
+/// reserved device memory and the time they waited for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ServiceStats {
     pub wall_ns: u64,
     pub busy_ns: u64,
     pub engine: crate::EngineMeter,
-    pub device_local_bytes: u64,
+    pub capacity: u64,
     pub domain_bytes: u64,
+    pub reservations: u64,
+    pub waited_ns: u64,
 }
 
 impl ServiceStats {
@@ -394,23 +508,26 @@ impl ServiceStats {
                 submitted_ns: a.submitted_ns - b.submitted_ns,
                 vram_bytes: a.vram_bytes,
                 vram_peak: a.vram_peak,
-                pressure_retries: a.pressure_retries - b.pressure_retries,
-                pressure_freed: a.pressure_freed - b.pressure_freed,
+                evicted_bytes: a.evicted_bytes - b.evicted_bytes,
             },
-            device_local_bytes: self.device_local_bytes,
+            capacity: self.capacity,
             domain_bytes: self.domain_bytes,
+            reservations: self.reservations - earlier.reservations,
+            waited_ns: self.waited_ns - earlier.waited_ns,
         }
     }
 
     /// One line: the service thread's busy share, the shares of its wall time spent in Vulkan jobs
     /// and with work on the queue, jobs, device-local bytes now (the resident domains' part) and
-    /// at the peak against the device's, and the allocations retried after memory was released.
+    /// at the peak against the capacity, the caches evicted, and the phases' reservations and
+    /// the time they waited for room.
     pub fn line(&self) -> String {
         let w = self.wall_ns.max(1) as f64;
         let e = &self.engine;
         format!(
             "GPU service over {:.1} s: thread busy {:.0}%, in Vulkan jobs {:.0}%, queue holding work {:.0}% ({} jobs); \
-             VRAM {:.2} GB now ({:.2} GB resident domains), {:.2} GB peak of {:.2} GB; {} allocations retried after releasing {:.2} GB of domains",
+             VRAM {:.2} GB now ({:.2} GB resident domains), {:.2} GB peak of {:.2} GB, {:.2} GB of caches evicted; \
+             {} phases reserved, {:.2} s waiting for room",
             w / 1e9,
             100.0 * self.busy_ns as f64 / w,
             100.0 * e.run_ns as f64 / w,
@@ -419,10 +536,77 @@ impl ServiceStats {
             e.vram_bytes as f64 / 1e9,
             self.domain_bytes as f64 / 1e9,
             e.vram_peak as f64 / 1e9,
-            self.device_local_bytes as f64 / 1e9,
-            e.pressure_retries,
-            e.pressure_freed as f64 / 1e9,
+            self.capacity as f64 / 1e9,
+            e.evicted_bytes as f64 / 1e9,
+            self.reservations,
+            self.waited_ns as f64 / 1e9,
         )
+    }
+}
+
+/// Device memory one prover phase needs ([`GpuClient::reserve`]): the peak of its own buffers,
+/// and each shared resident object it uses (a sidecar twiddle domain) with the bytes of making it
+/// resident, counted only while it is not, and held for the phase once it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhaseBytes {
+    pub phase: &'static str,
+    pub own: u64,
+    pub shared: Vec<(SharedKey, u64)>,
+}
+
+/// What the reservations of one phase reserved and used: how many closed, the largest estimate
+/// and peak, the time they waited for room and the time they were held.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhaseStat {
+    pub phase: &'static str,
+    pub count: u64,
+    pub estimate: u64,
+    pub peak: u64,
+    pub waited_ns: u64,
+    pub held_ns: u64,
+}
+
+impl PhaseStat {
+    pub fn line(&self) -> String {
+        format!(
+            "{}: {} reservations, estimate {:.2} GB, peak {:.2} GB, waited {:.2} s, held {:.2} s",
+            self.phase,
+            self.count,
+            self.estimate as f64 / 1e9,
+            self.peak as f64 / 1e9,
+            self.waited_ns as f64 / 1e9,
+            self.held_ns as f64 / 1e9
+        )
+    }
+}
+
+/// A reservation waiting for room.
+struct Waiting {
+    need: PhaseBytes,
+    reply: Sender<Result<u64, Error>>,
+    since: std::time::Instant,
+}
+
+thread_local! {
+    /// The reservation this thread's GPU jobs are charged to ([`GpuClient::reserve`]); 0: none.
+    static ACCOUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A phase's reservation of device memory ([`GpuClient::reserve`]): this thread's GPU jobs are
+/// charged to it until it drops, which gives its room to the next phase waiting.
+pub struct Reservation {
+    client: GpuClient,
+    /// 0 when part of an enclosing reservation.
+    id: u64,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            ACCOUNT.with(|a| a.set(0));
+            let id = self.id;
+            self.client.post(true, move |s| s.release(id));
+        }
     }
 }
 
@@ -469,7 +653,6 @@ impl Drop for ServiceAccelerator {
 /// opening and every proof-of-work grind on this thread (no CPU fallback inside), and return
 /// what the scope ran on the device.
 pub fn with_service<R>(client: &GpuClient, f: impl FnOnce() -> R) -> Result<(R, BinPcsGpuStats), Error> {
-    let _prover = ProverScope::enter(client);
     let a = Rc::new(ServiceAccelerator::open(client)?);
     let _scope = ScopeMark::enter(a.scope);
     let k = Rc::new(ServiceKeccakGkr { client: client.clone() });
@@ -479,39 +662,6 @@ pub fn with_service<R>(client: &GpuClient, f: impl FnOnce() -> R) -> Result<(R, 
         })
     });
     Ok((out, a.stats()))
-}
-
-thread_local! {
-    /// Scopes this thread holds on a GPU service, nested ones included.
-    static SCOPE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// While alive, this thread counts as one prover on the service (its outermost scope does).
-struct ProverScope {
-    client: GpuClient,
-    outermost: bool,
-}
-
-impl ProverScope {
-    fn enter(client: &GpuClient) -> Self {
-        let outermost = SCOPE_DEPTH.with(|d| {
-            d.set(d.get() + 1);
-            d.get() == 1
-        });
-        if outermost {
-            client.post(true, |s| s.prover(true));
-        }
-        Self { client: client.clone(), outermost }
-    }
-}
-
-impl Drop for ProverScope {
-    fn drop(&mut self) {
-        SCOPE_DEPTH.with(|d| d.set(d.get() - 1));
-        if self.outermost {
-            self.client.post(true, |s| s.prover(false));
-        }
-    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1604,6 +1754,29 @@ impl SidecarAccelerator for ServiceBaseFold {
         let base = dsig_field::keccak::pow::pow_state(seed, 0);
         self.client.call(true, move |s| s.dev.turboshake_pow_grind(&base, 4, bits).map(|(n, _)| n).map_err(|e| format!("GPU grind: {e}")))
     }
+
+    fn commit_bytes(&self, field: &DeviceField, shape: &CommitShape) -> Result<CommitBytes, String> {
+        crate::sidecar::commit_bytes(self.client.info(), field, shape).map_err(|e| e.to_string())
+    }
+
+    fn gkr_bytes(&self, job: &GkrJob<'_>) -> Result<u64, String> {
+        crate::sidecar::gkr_bytes(self.client.info(), job).map_err(|e| e.to_string())
+    }
+
+    fn pair_bytes(&self, field: &DeviceField, n: usize) -> Result<u64, String> {
+        crate::sidecar::pair_bytes(self.client.info(), field, n).map_err(|e| e.to_string())
+    }
+
+    fn reserve(&self, phase: &'static str, field: &DeviceField, own: u64, domains: &[&DomainWords<'_>]) -> Result<Box<dyn Any>, String> {
+        let info = self.client.info();
+        let shared = domains
+            .iter()
+            .map(|d| crate::sidecar::domain_bytes(info, field, d).map(|bytes| (d.key, bytes)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let r = self.client.reserve(PhaseBytes { phase, own, shared }).map_err(|e| e.to_string())?;
+        Ok(Box::new(r))
+    }
 }
 
 /// A prover thread's handle to a [`GpuGkr`] on the service thread; each call is a short job.
@@ -1763,6 +1936,5 @@ impl DeviceCodeword for ServiceCodeword {
 /// sidecar GKR's tables on this thread ([`dsig_sidecar::accel`]): a field without kernels is an
 /// error inside the scope, not a host fallback.
 pub fn with_sidecar_service<R>(client: &GpuClient, f: impl FnOnce() -> R) -> R {
-    let _prover = ProverScope::enter(client);
     dsig_sidecar::accel::with_sidecar_accelerator(Rc::new(ServiceBaseFold::new(client)), f)
 }

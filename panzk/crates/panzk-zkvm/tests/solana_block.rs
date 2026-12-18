@@ -501,6 +501,17 @@ fn service_since(_: &Option<()>) -> String {
     "CPU only".into()
 }
 
+/// Each GPU phase's device-memory reservations so far: their count, largest estimate and peak,
+/// and the time they waited for room.
+fn print_phases() {
+    #[cfg(feature = "vulkan")]
+    if gpu_mode() != GpuMode::Cpu {
+        for p in gpu_client().phase_stats() {
+            println!("  reserved {}", p.line());
+        }
+    }
+}
+
 /// Run a native-field (sidecar) prover where [`gpu_mode`] says: its BaseFold commitments and GKR
 /// tables on the GPU service ([`dsig_sidecar::accel`]), printing what ran there. `compare` proves
 /// on the CPU first and requires the same result.
@@ -840,12 +851,13 @@ struct SlotWork<'a> {
     bank_slrn: Option<Vec<u8>>,
 }
 
-/// One slot's prove wall ms by part, in the order [`SlotWork::prove`] runs them.
+/// One slot's wall ms by part, in the order [`SlotWork::prove`] runs them: the proofs, then the
+/// receivers' checks of the signature batches and the bank step (0 when not received).
 #[derive(Clone, Copy, Default)]
-struct PartMs([f64; 5]);
+struct PartMs([f64; 6]);
 
 impl PartMs {
-    const NAMES: [&'static str; 5] = ["certificate", "Ed25519 inputs", "Ed25519 proof", "bank witness", "bank proof"];
+    const NAMES: [&'static str; 6] = ["certificate", "Ed25519 inputs", "Ed25519 proof", "bank witness", "bank proof", "receive"];
 
     fn total(&self) -> f64 {
         self.0.iter().sum()
@@ -868,11 +880,12 @@ impl PartMs {
 }
 
 impl SlotWork<'_> {
-    /// Prove the three parts one after another on the calling thread; each proof is checked by
-    /// its verifier. Returns the prove wall ms of each part.
-    fn prove(&self, seed: u8) -> PartMs {
+    /// Prove the three parts one after another on the calling thread, and when `receive` check
+    /// the signature batches' and the bank step's proofs by their verifiers. Returns the wall ms
+    /// of each part.
+    fn prove(&self, seed: u8, receive: bool) -> PartMs {
         let mut rng = XofRng::from_seed([seed; 32]);
-        let mut ms = [0.0; 5];
+        let mut ms = [0.0; 6];
         let mut lap = {
             let mut t = Instant::now();
             move || {
@@ -906,10 +919,13 @@ impl SlotWork<'_> {
             run_on_gpu(false, || prove_slab_circuit_transparent(&self.bank, &self.bank_io, &witness, CONTEXT, target, dest, &mut rng).unwrap());
         ms[4] = lap();
         assert!(cproof.byte_len(self.cert) > 0);
-        for ((sc, _), (pubs, sproof)) in self.sigs.iter().zip(&sproofs) {
-            sc.verify(pubs, sproof).unwrap();
+        if receive {
+            for ((sc, _), (pubs, sproof)) in self.sigs.iter().zip(&sproofs) {
+                sc.verify(pubs, sproof).unwrap();
+            }
+            verify_slab_circuit_transparent(&self.bank, &self.bank_io, CONTEXT, target, dest, &bproof).unwrap();
+            ms[5] = lap();
         }
-        verify_slab_circuit_transparent(&self.bank, &self.bank_io, CONTEXT, target, dest, &bproof).unwrap();
         PartMs(ms)
     }
 }
@@ -925,8 +941,8 @@ struct Proved {
 }
 
 /// A stream of slots arriving every `interval` seconds (all at once at 0), proved by `workers`
-/// threads that each take the next slot that has arrived.
-fn stream(work: &SlotWork, slots: usize, workers: usize, interval: f64) -> Vec<Proved> {
+/// threads that each take the next slot that has arrived (and receive it when `receive`).
+fn stream(work: &SlotWork, slots: usize, workers: usize, interval: f64, receive: bool) -> Vec<Proved> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let next = AtomicUsize::new(0);
@@ -945,7 +961,7 @@ fn stream(work: &SlotWork, slots: usize, workers: usize, interval: f64) -> Vec<P
                     std::thread::sleep(std::time::Duration::from_secs_f64(arrival - now));
                 }
                 let start = t0.elapsed().as_secs_f64();
-                let parts = work.prove(i as u8);
+                let parts = work.prove(i as u8, receive);
                 done.lock().unwrap()[i] = Proved { arrival, start, finish: t0.elapsed().as_secs_f64(), parts };
             });
         }
@@ -1025,8 +1041,8 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
         bank_values: values,
         bank_slrn: slrn,
     };
-    work.prove(0xFF);
-    let alone = work.prove(0xFE);
+    work.prove(0xFF, true);
+    let alone = work.prove(0xFE, true);
     let c = alone.total() / 1e3;
     let mode = match gpu_mode() {
         GpuMode::Cpu => "CPU".to_string(),
@@ -1041,28 +1057,37 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
         load()
     );
 
-    let mark = service_mark();
-    reset_peak();
-    let all = stream(&work, slots, workers, 0.0);
-    let mut finish: Vec<f64> = all.iter().map(|p| p.finish).collect();
-    finish.sort_by(f64::total_cmp);
+    // Slots per second over the second half of the finishes (the workers all busy by then), with
+    // each slot received and without; the first sets the lag runs' intervals.
     let half = slots / 2;
-    let rate = (slots - half) as f64 / (finish[slots - 1] - finish[half - 1]);
-    let loaded = PartMs::mean(all.iter().map(|p| p.parts));
-    let latency = all.iter().map(|p| p.finish - p.start).sum::<f64>() / slots as f64;
-    println!(
-        "throughput: {rate:.3} slots/s ({:.2} s a slot; {slots} slots in {:.1} s), a slot's latency under load {latency:.2} s ({}); {}; peak RSS {} MB; load {}",
-        1.0 / rate,
-        finish[slots - 1],
-        loaded.line(),
-        service_since(&mark),
-        peak_mb().map_or("-".into(), |m| m.to_string()),
-        load()
-    );
+    let throughput = |receive: bool| {
+        let mark = service_mark();
+        reset_peak();
+        let all = stream(&work, slots, workers, 0.0, receive);
+        let mut finish: Vec<f64> = all.iter().map(|p| p.finish).collect();
+        finish.sort_by(f64::total_cmp);
+        let rate = (slots - half) as f64 / (finish[slots - 1] - finish[half - 1]);
+        let loaded = PartMs::mean(all.iter().map(|p| p.parts));
+        let latency = all.iter().map(|p| p.finish - p.start).sum::<f64>() / slots as f64;
+        println!(
+            "throughput{}: {rate:.3} slots/s ({:.2} s a slot; {slots} slots in {:.1} s), a slot's latency under load {latency:.2} s ({}); {}; peak RSS {} MB; load {}",
+            if receive { " proved and received" } else { " proved only" },
+            1.0 / rate,
+            finish[slots - 1],
+            loaded.line(),
+            service_since(&mark),
+            peak_mb().map_or("-".into(), |m| m.to_string()),
+            load()
+        );
+        (rate, latency)
+    };
+    let (rate, latency) = throughput(true);
+    throughput(false);
+    print_phases();
 
     for spacing in [1.25, 0.8] {
         let interval = spacing / rate;
-        let lags: Vec<f64> = stream(&work, slots, workers, interval).iter().map(|p| p.finish - p.arrival).collect();
+        let lags: Vec<f64> = stream(&work, slots, workers, interval, true).iter().map(|p| p.finish - p.arrival).collect();
         let max = |xs: &[f64]| xs.iter().copied().fold(0.0f64, f64::max);
         println!(
             "interval {interval:.2} s ({spacing} / throughput): lag per slot {:?} s; max lag first half {:.1} s, second half {:.1} s",

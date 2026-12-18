@@ -278,3 +278,17 @@ pub fn arx_run(
     drop(steps);
     Ok((bits, dev.last_kernel_ms().unwrap_or(0.0)))
 }
+
+/// Device bytes of a skip region of `rows` rows on a device of `info`: held until its row rounds
+/// start (its `A` and `B` rows and the lookup tables, [`GpuSkip`]), and beside them while it is made
+/// from an ARX program of `program_words` words over sub-slot segments of `segment_words` words
+/// ([`GpuSkip::from_program`]) or while its products run ([`GpuSkip::products`]).
+pub fn region_bytes(info: &crate::DeviceInfo, rows: usize, program_words: usize, segment_words: usize) -> (u64, u64) {
+    let b = |n: u64| crate::buffer_bytes(info, n);
+    // [`SkipTables::as_u32s`]: the two LDE tables' bytes and the round constants' words.
+    let tables = (2 * 16 * SKIP_POINTS + 256 * 8) as u64;
+    let held = b(4 * rows as u64 * 8) + b(tables);
+    let made = b(segment_words.max(1) as u64 * 8) + b(4 * program_words as u64);
+    let products = b((rows / SKIP_BLOCK_ROWS) as u64 * BIN_EXT_BYTES as u64) + b(SKIP_POINTS as u64 * BIN_EXT_BYTES as u64);
+    (held, made.max(products))
+}
