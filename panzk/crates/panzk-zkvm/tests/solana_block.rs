@@ -365,56 +365,71 @@ fn signatures(slot: u64, rows: &mut Vec<Row>) -> (usize, usize) {
     let n = copies.len();
     assert_eq!(n, items.len(), "one input vector per signature of the slot");
     let profile = CircleP256Profile::Everyday80;
-    reset_peak();
-    let t = Instant::now();
-    let sc = ed25519::batch::<Fp25519>(n, profile).unwrap();
-    let setup_ms = t.elapsed().as_secs_f64() * 1e3;
-    let mut rng = XofRng::from_seed([0x25; 32]);
-    let t = Instant::now();
-    let (pubs, proof) = sc.prove::<Fp25519>(&copies, &mut rng).unwrap();
-    let (p_ms, mb) = (t.elapsed().as_secs_f64() * 1e3 + setup_ms, peak_mb());
-    let receiver = ed25519::batch::<Fp25519>(n, profile).unwrap();
-    let t = Instant::now();
-    if status == Status::Proved {
-        ed25519::verify_batch(&receiver, &items, &proof).unwrap();
-        let mut other = items.clone();
-        other[n / 2].2[0] ^= 1;
-        assert!(ed25519::verify_batch(&receiver, &other, &proof).is_err(), "the proof is for the slot's own challenges");
-    } else {
-        receiver.verify(&pubs, &proof).unwrap();
+    // One batch holds as many copies as the prover's largest domain allows: split the slot into
+    // the fewest equal batches the prover accepts.
+    let mut parts = 1;
+    while ed25519::batch::<Fp25519>(n.div_ceil(parts), profile).is_err() {
+        parts += 1;
+        assert!(parts <= n, "no batch size the prover accepts");
     }
-    let v_ms = t.elapsed().as_secs_f64() * 1e3;
+    let per = n.div_ceil(parts);
+    let (mut p_ms, mut v_ms, mut setup_ms, mut bytes) = (0.0, 0.0, 0.0, 0);
+    reset_peak();
+    for (b, (copies, items)) in copies.chunks(per).zip(items.chunks(per)).enumerate() {
+        let k = copies.len();
+        let t = Instant::now();
+        let sc = ed25519::batch::<Fp25519>(k, profile).unwrap();
+        setup_ms += t.elapsed().as_secs_f64() * 1e3;
+        let mut rng = XofRng::from_seed([0x25 + b as u8; 32]);
+        let t = Instant::now();
+        let (pubs, proof) = sc.prove::<Fp25519>(copies, &mut rng).unwrap();
+        p_ms += t.elapsed().as_secs_f64() * 1e3;
+        let receiver = ed25519::batch::<Fp25519>(k, profile).unwrap();
+        let t = Instant::now();
+        if status == Status::Proved {
+            ed25519::verify_batch(&receiver, items, &proof).unwrap();
+            let mut other = items.to_vec();
+            other[k / 2].2[0] ^= 1;
+            assert!(ed25519::verify_batch(&receiver, &other, &proof).is_err(), "the proof is for the slot's own challenges");
+        } else {
+            receiver.verify(&pubs, &proof).unwrap();
+        }
+        v_ms += t.elapsed().as_secs_f64() * 1e3;
+        bytes += proof.byte_len(&receiver);
+    }
+    let mb = peak_mb();
+    p_ms += setup_ms;
     let msg_bytes: usize = sigs.iter().map(|s| s.2.len()).sum();
     rows.push(Row {
         part: "signatures: Ed25519 verify_strict",
         statement: "Dsig.Sidecar.Ed25519.ed25519Sidecar_batch_sound; Dsig.Sidecar.Link.public_verifyStrict",
-        instances: format!("{n} signatures, one batch"),
+        instances: format!("{n} signatures, {parts} batch(es) of up to {per}"),
         status,
         prove_ms: Some(p_ms),
         verify_ms: Some(v_ms),
-        bytes: Some(proof.byte_len(&receiver)),
+        bytes: Some(bytes),
         peak_mb: mb,
         core_s: p_ms / 1e3 * threads() as f64,
         note: format!(
-            "{what}; prove includes the batch's setup at this size ({:.1} s); k by the receiver over {msg_bytes} message bytes; {}",
+            "{what}; prove includes the batches' setup ({:.1} s); k by the receiver over {msg_bytes} message bytes; {}",
             setup_ms / 1e3,
             profile.name()
         ),
     });
     // `sidecar-emit ed25519-wire` wrote 1,664 vectors (slots 482,658,242 and 482,658,308) in 85.6 s
-    // on the Mac (compiled Lean, one thread, 2.0 GB).
+    // on the Mac (compiled Lean, one thread, 2.0 GB), for the circuit of 3,343 slots a copy.
     let per_sig = 85.6 / 1664.0;
     rows.push(Row {
         part: "signatures: witnesses",
         statement: "Dsig.Sidecar.Ed25519.Witness.witness",
-        instances: format!("{n} input vectors of 3,343 elements"),
+        instances: format!("{n} input vectors of {} elements", ed25519::IN_SIZE),
         status: Status::Outside,
         prove_ms: None,
         verify_ms: None,
         bytes: None,
         peak_mb: None,
         core_s: per_sig * n as f64,
-        note: format!("sidecar-emit ed25519-wire, {:.0} ms a signature (85.6 s for 1,664, Mac, one thread)", per_sig * 1e3),
+        note: format!("sidecar-emit ed25519-wire, {:.0} ms a signature (85.6 s for 1,664, Mac, one thread, before the 1,936-slot circuit)", per_sig * 1e3),
     });
     (txs, n)
 }
@@ -685,8 +700,8 @@ struct SlotWork<'a> {
     table: &'a dsig_sidecar::sidecar::TableState<FpBls381>,
     cert_copies: Vec<Vec<FpBls381>>,
     pairing_copy: Vec<FpBls381>,
-    sigs: dsig_sidecar::sidecar::Sidecar<Fp25519>,
-    sig_copies: Vec<Vec<Fp25519>>,
+    /// The signature batches: each prover and its copies.
+    sigs: Vec<(dsig_sidecar::sidecar::Sidecar<Fp25519>, Vec<Vec<Fp25519>>)>,
     bank: LoadedSlabCircuit,
     bank_io: Vec<u64>,
     bank_witness: Vec<u64>,
@@ -699,13 +714,15 @@ impl SlotWork<'_> {
         let mut rng = XofRng::from_seed([seed; 32]);
         let t = Instant::now();
         let (_, cproof) = self.cert.prove::<FpBls381>(self.table, &self.cert_copies, &self.pairing_copy, &mut rng).unwrap();
-        let (pubs, sproof) = self.sigs.prove::<Fp25519>(&self.sig_copies, &mut rng).unwrap();
+        let sproofs: Vec<_> = self.sigs.iter().map(|(sc, copies)| sc.prove::<Fp25519>(copies, &mut rng).unwrap()).collect();
         let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
         let bproof =
             prove_slab_circuit_transparent(&self.bank, &self.bank_io, &self.bank_witness, CONTEXT, target, dest, &mut rng).unwrap();
         let ms = t.elapsed().as_secs_f64() * 1e3;
         assert!(cproof.byte_len(self.cert) > 0);
-        self.sigs.verify(&pubs, &sproof).unwrap();
+        for ((sc, _), (pubs, sproof)) in self.sigs.iter().zip(&sproofs) {
+            sc.verify(pubs, sproof).unwrap();
+        }
         verify_slab_circuit_transparent(&self.bank, &self.bank_io, CONTEXT, target, dest, &bproof).unwrap();
         ms
     }
@@ -793,8 +810,16 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
         pairing_copy: parse_witnesses(&sidecar_circuit(&format!("alpenglow_pairing_{certified}_notarize.wit")), cert.pairing.circuit.in_size)
             .unwrap()
             .remove(0),
-        sigs: ed25519::batch::<Fp25519>(sig_copies.len(), profile).unwrap(),
-        sig_copies,
+        sigs: {
+            let mut parts = 1;
+            while ed25519::batch::<Fp25519>(sig_copies.len().div_ceil(parts), profile).is_err() {
+                parts += 1;
+            }
+            sig_copies
+                .chunks(sig_copies.len().div_ceil(parts))
+                .map(|c| (ed25519::batch::<Fp25519>(c.len(), profile).unwrap(), c.to_vec()))
+                .collect()
+        },
         bank,
         bank_io,
         bank_witness,
@@ -804,7 +829,7 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
     println!(
         "\nslot {slot}'s work (certificate, {} signatures, bank step): {c:.2} s on one worker; {workers} workers, {slots} slots, \
          prover threads {}, load {}",
-        work.sig_copies.len(),
+        work.sigs.iter().map(|b| b.1.len()).sum::<usize>(),
         threads(),
         load()
     );
