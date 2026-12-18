@@ -927,7 +927,7 @@ struct PrefixMessages {
 }
 
 /// `(Y^{2^f})^k` for `k < 5`.
-fn frob_y_powers(f: usize) -> [BinExt; 5] {
+pub(crate) fn frob_y_powers(f: usize) -> [BinExt; 5] {
     let mut y = BinExt::Y;
     for _ in 0..f {
         y = y.square();
@@ -941,7 +941,7 @@ fn frob_y_powers(f: usize) -> [BinExt; 5] {
 
 /// Add `coeff * (X^j)^{2^f}` at bit `j` of `word` for every `(word, f, coeff)`. The words of
 /// one `f` share their 64 bit weights.
-fn add_frob_words(w_table: &mut (impl WeightSink + ?Sized), mut entries: Vec<(usize, u16, BinExt)>) {
+pub(crate) fn add_frob_words(w_table: &mut (impl WeightSink + ?Sized), mut entries: Vec<(usize, u16, BinExt)>) {
     entries.sort_unstable_by_key(|&(_, f, _)| f);
     let mut rest = entries.as_slice();
     while let Some(&(_, f, _)) = rest.first() {

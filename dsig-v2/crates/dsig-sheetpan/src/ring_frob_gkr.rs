@@ -18,7 +18,7 @@ use dsig_binfield::wire::{Reader, Writer};
 use dsig_slab::{Layout, SegId};
 
 use crate::structured::{
-    LaneRef, RowBinExtLin, RowBinExtRegion, RowBinExtTerm, eq_range_sum, expand_binext_frob_weights,
+    LaneRef, RowBinExtLin, RowBinExtRegion, RowBinExtTerm, eq_range_sum,
     read_quad_rounds, verify_quad_inner, write_quad_rounds,
 };
 use crate::transcript_tape::{geom_range_weight, pow_ext};
@@ -664,9 +664,27 @@ impl RingFrobGkrSpec {
         }
         let seg_bit_start = layout.segment(self.seg).offset;
         let base = self.base_lane;
+        // A slot's Frobenius image weighs bit `64 k + j` by `coeff (Y^{2^f})^k (X^{2^f})^j`: five
+        // word terms under the X basis of `f mod 64`, all slots gathered for one pass per `f`.
+        let mut frob_words: Vec<(usize, u16, BinExt)> = Vec::new();
+        let mut y_pows: Vec<(usize, [BinExt; 5])> = Vec::new();
         let mut add_slot = |lane: usize, slot: usize, frob: u16, coeff: BinExt| {
-            let off = seg_bit_start + (((lane << 3) | slot) << SLOT_BIT_VARS);
-            w_table.expand::<320>(off, |dst| expand_binext_frob_weights(dst, frob, coeff));
+            if coeff == BinExt::ZERO {
+                return;
+            }
+            let word = (seg_bit_start + (((lane << 3) | slot) << SLOT_BIT_VARS)) >> 6;
+            let f = frob as usize % 320;
+            let y = match y_pows.iter().find(|(g, _)| *g == f) {
+                Some(&(_, y)) => y,
+                None => {
+                    let y = crate::unified::frob_y_powers(f);
+                    y_pows.push((f, y));
+                    y
+                }
+            };
+            for (k, &yk) in y.iter().enumerate() {
+                frob_words.push((word + k, (f & 63) as u16, coeff * yk));
+            }
         };
 
         // 1. `w_eval` (`scale * 1`).
@@ -712,6 +730,7 @@ impl RingFrobGkrSpec {
             }
             bf *= ob.beta_f;
         }
+        crate::unified::add_frob_words(w_table, frob_words);
     }
 
     /// Exact closed-form analytical weight at `rho` matching [`Self::accumulate_weights`].
