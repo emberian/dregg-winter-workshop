@@ -13,31 +13,26 @@ pub use dsig_field::keccak::bitsliced::STATE_BITS;
 /// `u64` words per padded state (`2048 / 64 = 32`: words `0..25` hold `State`, `25..32` are zero).
 pub const WORDS_PER_STATE: usize = ROWS / 64;
 
-/// Fewest instance variables of a block of a committed batch past its first ([`instance_blocks`]):
-/// one pack of sixteen.
-pub const MIN_BLOCK_VARS: usize = 4;
+/// Fewest instance variables of a committed batch's second block ([`instance_blocks`]): the GKR
+/// prover's cost per instance is flat from about `2^12` instances up, and below it a block costs
+/// more per instance than padding does.
+pub const MIN_BLOCK_VARS: usize = 12;
 
-/// The GKR blocks of a committed batch of `count` permutations, as `(offset, log2 size)`: the
-/// binary digits of `count` rounded up to a multiple of `2^g`, `g = max(MIN_BLOCK_VARS,
-/// floor(log2 count) - 7)`, in decreasing size, so every offset is a multiple of its block's size.
-/// One block of `count` when `count` is a power of two; otherwise at most eight blocks and fewer
-/// than `max(16, count / 128)` padding instances (293,020 permutations: `2^18 + 2^15`, 1,892
-/// padding, where one power of two pads 231,268).
+/// The GKR blocks of a committed batch of `count` permutations, as `(offset, log2 size)`. One block
+/// of `count` when `count` is a power of two. Otherwise `2^k` (`k = floor(log2 count)`) and, when it
+/// is at most `2^(k-1)`, a second block of the remainder rounded up to a power of two of at least
+/// `2^MIN_BLOCK_VARS`; else one block of `2^(k+1)`. Each block carries its own GKR proof (50 to 100
+/// KB), so two blocks are used only where they cut at least a quarter of the GKR's instances:
+/// 293,020 permutations are `2^18 + 2^15` (where one power of two pads 231,268), 142,324 are
+/// `2^17 + 2^14`, 196,560 are `2^17 + 2^16`.
 pub fn instance_blocks(count: usize) -> Vec<(usize, usize)> {
     assert!(count > 0, "a batch has a permutation");
-    let padded = if count.is_power_of_two() {
-        count
-    } else {
-        let g = (count.ilog2() as usize).saturating_sub(7).max(MIN_BLOCK_VARS);
-        count.next_multiple_of(1 << g)
-    };
-    let mut blocks = Vec::with_capacity(padded.count_ones() as usize);
-    let mut offset = 0;
-    for v in (0..usize::BITS as usize).rev().filter(|&v| (padded >> v) & 1 == 1) {
-        blocks.push((offset, v));
-        offset += 1 << v;
+    let k = count.ilog2() as usize;
+    if count.is_power_of_two() {
+        return vec![(0, k)];
     }
-    blocks
+    let rest = (count - (1 << k)).next_power_of_two().max(1 << MIN_BLOCK_VARS);
+    if 2 * rest <= 1 << k { vec![(0, k), (1 << k, rest.trailing_zeros() as usize)] } else { vec![(0, k + 1)] }
 }
 
 /// Instances of the committed `Input || Output` table of a batch of `count` permutations: its
