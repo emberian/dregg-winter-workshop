@@ -1,5 +1,7 @@
-//! Vulkan 1.2 SPIR-V subgroup-32 bitsliced `PointerLinkCo` Gruen row-sumcheck & multi-table
-//! multilinear folder (`pointer_link_row.comp`) over `BinExt = GF(2^64)[Y] / (Y^5 + Y^2 + 1)`.
+//! `PointerLinkCo` Gruen row-sumcheck & multi-table multilinear folder (`pointer_link_row.comp`)
+//! over `BinExt = GF(2^64)[Y] / (Y^5 + Y^2 + 1)`, one pair an invocation: products of two table
+//! values through per-invocation LDS window tables (`include/binext_tab.glsl`), folds by the
+//! round's challenge through the workgroup's table of it (`include/binext_ctab.glsl`).
 //!
 //! Keeps all `T = (if en_all_one { 1 } else { 2 }) + 2*d` tables (`v_scaled`, `chunks[0..d]`,
 //! `mirrors[0..d]`, optional `en`) resident in ping-pong VRAM buffers across GPU rounds, fusing

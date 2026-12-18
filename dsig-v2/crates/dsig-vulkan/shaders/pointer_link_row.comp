@@ -3,28 +3,30 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_shuffle : require
-#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Vulkan 1.2 SPIR-V subgroup-32 bitsliced Gruen row sumcheck & multi-table multilinear folder for
-// `PointerLinkCo` over `BinExt = GF(2^64)[Y] / (Y^5 + Y^2 + 1)`.
-//
-// Optimized for low register pressure (`local_size_x = 64` = 2 subgroups of 32):
-//   * `EVAL_MIRROR`: shared-rotation `bs_binext_pair_products_accum` (-33% subgroup shuffles).
-//   * `EVAL_LOOKUP`: caches bitsliced `(c0, dc)` for all `d` chunks ONCE per 32 pairs in LDS
-//     (cutting global loads and bit-transposes by `q_deg + 1 = 4..6x`!), skips disabled `en == 0`
-//     subgroups via `subgroupAll`, and uses 0-mul `bs_binext_mul_small` for domain nodes `u >= 2`.
-//   * `FOLD_TABLES`: single coalesced dispatch folding all `num_tables` tables in VRAM.
-
-#include "include/binext_bitsliced.glsl"
+// Gruen row sum-check and multi-table multilinear folder for `PointerLinkCo` over
+// `BinExt = GF(2^64)[Y] / (Y^5 + Y^2 + 1)`, one pair an invocation (workgroup = 2 subgroups of 32):
+// products of two table values through per-invocation LDS window tables (include/binext_tab.glsl),
+// folds by the round's r through the workgroup's table of r (include/binext_ctab.glsl).
+//   * `EVAL_MIRROR` (mode 0): weighted pair products [p0, p1, pinf] of chunk `pc.param`
+//     (w = eq_lo eq_hi; w's tables serve w c0 and w c1).
+//   * `EVAL_LOOKUP` (mode 1): e[u] = sum_j eq(j) en_u (prod_i c_u[i] + v_u) for u = 0..=d+1,
+//     skipping subgroups whose pairs are all disabled (en0 = en1 = 0); domain nodes u >= 2 are
+//     products by the small element GF2_64(u) (shifts, no table).
+//   * `FOLD_TABLES` (mode 2): every one of `num_tables` tables folded by r in one dispatch.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer TablesIn { uint t_in[]; };
-layout(std430, set = 0, binding = 1) writeonly buffer TablesOut { uint t_out[]; };
-layout(std430, set = 0, binding = 2) readonly buffer EqBuf { uint eq_buf[]; };
-layout(std430, set = 0, binding = 3) readonly buffer Params { uint params[]; };
+#define BX_LANES 64u
+#include "include/binext_tab.glsl"
+#include "include/binext_ctab.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer TablesIn { uint64_t t_in[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer TablesOut { uint64_t t_out[]; };
+layout(std430, set = 0, binding = 2) readonly buffer EqBuf { uint64_t eq_buf[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Params { uint64_t params[]; };
 layout(std430, set = 0, binding = 4) buffer OutAcc { uint out_acc[]; };
 
 layout(push_constant) uniform Push {
@@ -38,69 +40,86 @@ layout(push_constant) uniform Push {
     uint num_tables; // (en_all_one ? 1 : 2) + 2*d
 } pc;
 
-// Per-subgroup accumulator for EVAL_LOOKUP (2 subgroups x 8 u-slots x 10 u32s = 640 B).
+// Per-subgroup sums of EVAL_LOOKUP (2 subgroups x 8 u-slots x 10 u32s = 640 B).
 shared uint sh_e[2u * 8u * 10u];
-// Per-subgroup bitsliced chunk cache for EVAL_LOOKUP when d <= 4:
-// 2 subgroups x 4 chunks x 2 (c0, dc) x 10 u32s x 32 lanes = 20 KiB (fits 32 KiB AMDVLK LDS!).
-shared uint sh_c[2u * 4u * 2u * 10u * 32u];
 
-void zero_ext(out uint lo[5], out uint hi[5]) {
+void zero5(out uint64_t x[5]) {
     [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        lo[c] = 0u;
-        hi[c] = 0u;
+        x[c] = 0ul;
     }
 }
 
-void load_tin(uint elem_idx, out uint lo[5], out uint hi[5]) {
-    uint base = elem_idx * 10u;
+void load_tin(uint e, bool act, out uint64_t x[5]) {
     [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        lo[c] = t_in[base + 2u * c];
-        hi[c] = t_in[base + 2u * c + 1u];
+        x[c] = act ? t_in[5u * e + c] : 0ul;
     }
 }
 
-void store_tout(uint elem_idx, uint lo[5], uint hi[5]) {
-    uint base = elem_idx * 10u;
+// x0 = T[2j], dx = T[2j] + T[2j + 1] of the table at element offset `base`; returns whether nonzero.
+bool load_pair(uint base, uint j, bool act, out uint64_t x0[5], out uint64_t dx[5]) {
+    uint64_t x1[5];
+    load_tin(base + 2u * j, act, x0);
+    load_tin(base + 2u * j + 1u, act, x1);
+    uint64_t nz = 0ul;
     [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        t_out[base + 2u * c] = lo[c];
-        t_out[base + 2u * c + 1u] = hi[c];
+        dx[c] = x0[c] ^ x1[c];
+        nz |= x0[c] | x1[c];
     }
+    return nz != 0ul;
 }
 
-// Compute bitsliced `w = eq_lo[j & lo_mask] * eq_hi[j >> lo_bits]` for 32 aligned pairs `j = j0 + lid`.
-void load_eq_bs(uint j0, bool act, out uint wl[5], out uint wh[5]) {
-    uint lid = gl_SubgroupInvocationID;
-    uint lo_len = 1u << pc.lo_bits;
-    uint lo_idx = (j0 & (lo_len - 1u)) + lid;
-    uint hi_idx = j0 >> pc.lo_bits;
-    uint el[5], eh[5], hl[5], hh[5];
-    if (act) {
-        uint lb = lo_idx * 10u;
+// x GF2_64(u) for a small domain node u < 256: sum of x X^b over the set bits b of u.
+void mul_small(uint64_t x[5], uint u, out uint64_t o[5]) {
+    uint64_t cur[5];
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        cur[c] = x[c];
+        o[c] = (u & 1u) != 0u ? x[c] : 0ul;
+    }
+    for (uint rem = u >> 1u; rem != 0u; rem >>= 1u) {
         [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-            el[c] = eq_buf[lb + 2u * c];
-            eh[c] = eq_buf[lb + 2u * c + 1u];
+            cur[c] = (cur[c] << 1) ^ ((0ul - (cur[c] >> 63)) & 0x1Bul);
         }
-    } else {
-        zero_ext(el, eh);
+        if ((rem & 1u) != 0u) {
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                o[c] ^= cur[c];
+            }
+        }
     }
-    uint hb = (lo_len + hi_idx) * 10u;
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        hl[c] = eq_buf[hb + 2u * c];
-        hh[c] = eq_buf[hb + 2u * c + 1u];
-    }
-    bs_transpose_binext(el, eh);
-    bs_binext_mul_scalar(el, eh, hl, hh, wl, wh);
 }
 
-void commit_slot_unreduced(uint slot, uint a0[5], uint a1[5], uint a2[5], uint a3[5]) {
-    uint rl[5], rh[5], sl[5], sh[5];
-    bs_binext_reduce(a0, a1, a2, a3, rl, rh);
-    bs_subgroup_xor_sum(rl, rh, sl, sh);
-    if (gl_SubgroupInvocationID == 0u) {
-        uint base = slot * 10u;
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-            if (sl[c] != 0u) atomicXor(out_acc[base + 2u * c], sl[c]);
-            if (sh[c] != 0u) atomicXor(out_acc[base + 2u * c + 1u], sh[c]);
+// x0 + u dx, the pair's value at domain node u.
+void at_node(uint64_t x0[5], uint64_t dx[5], uint u, out uint64_t o[5]) {
+    if (u == 0u) {
+        o = x0;
+    } else if (u == 1u) {
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) o[c] = x0[c] ^ dx[c];
+    } else {
+        mul_small(dx, u, o);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) o[c] ^= x0[c];
+    }
+}
+
+// w = eq_lo[j & lo_mask] eq_hi[j >> lo_bits].
+void load_eq(uint j, bool act, out uint64_t w[5]) {
+    uint lo_len = 1u << pc.lo_bits;
+    uint64_t el[5], eh[5];
+    uint lo_idx = act ? (j & (lo_len - 1u)) : 0u;
+    uint hi_idx = act ? (j >> pc.lo_bits) : 0u;
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        el[c] = act ? eq_buf[5u * lo_idx + c] : 0ul;
+        eh[c] = eq_buf[5u * (lo_len + hi_idx) + c];
+    }
+    bx_mul(gl_LocalInvocationID.x, el, eh, w);
+}
+
+void commit_slot(uint slot, BxAcc acc) {
+    uint64_t r[5];
+    bx_reduce(acc, r);
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        uvec2 v = subgroupXor(unpackUint2x32(r[c]));
+        if (gl_SubgroupInvocationID == 0u) {
+            if (v.x != 0u) atomicXor(out_acc[10u * slot + 2u * c], v.x);
+            if (v.y != 0u) atomicXor(out_acc[10u * slot + 2u * c + 1u], v.y);
         }
     }
 }
@@ -113,278 +132,108 @@ void main() {
     uint stride_sgs = gl_NumWorkGroups.x * 2u;
     uint first_sg = gl_WorkGroupID.x * 2u + sg;
 
-    // --------------------------------------------------------------------------------------------
-    // Mode 0: EVAL_MIRROR (shared-rotation weighted pair products [p0, p1, pinf] for chunk `pc.param`)
-    // --------------------------------------------------------------------------------------------
+    // ----------------------------------------------------------------------------------------
+    // Mode 0: EVAL_MIRROR (weighted pair products [p0, p1, pinf] for chunk `pc.param`)
+    // ----------------------------------------------------------------------------------------
     if (pc.mode == 0u) {
         uint c_base = (1u + pc.param) * pc.in_stride;
         uint m_base = (1u + pc.d + pc.param) * pc.in_stride;
-
-        uint p0_0[5] = uint[5](0u,0u,0u,0u,0u), p0_1[5] = uint[5](0u,0u,0u,0u,0u), p0_2[5] = uint[5](0u,0u,0u,0u,0u), p0_3[5] = uint[5](0u,0u,0u,0u,0u);
-        uint p1_0[5] = uint[5](0u,0u,0u,0u,0u), p1_1[5] = uint[5](0u,0u,0u,0u,0u), p1_2[5] = uint[5](0u,0u,0u,0u,0u), p1_3[5] = uint[5](0u,0u,0u,0u,0u);
-        uint pi_0[5] = uint[5](0u,0u,0u,0u,0u), pi_1[5] = uint[5](0u,0u,0u,0u,0u), pi_2[5] = uint[5](0u,0u,0u,0u,0u), pi_3[5] = uint[5](0u,0u,0u,0u,0u);
-
+        BxAcc p0, p1, pi;
+        bx_zero(p0);
+        bx_zero(p1);
+        bx_zero(pi);
         for (uint g = first_sg; g < total_sgs; g += stride_sgs) {
-            uint j0 = g << 5u;
-            uint j = j0 + lid;
-            bool act = (j < pc.pairs);
-
-            uint c0l[5], c0h[5], c1l[5], c1h[5];
-            uint c_nz = 0u;
-            if (act) {
-                load_tin(c_base + 2u * j, c0l, c0h);
-                load_tin(c_base + 2u * j + 1u, c1l, c1h);
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                    c_nz |= c0l[c] | c0h[c] | c1l[c] | c1h[c];
-                }
-            } else {
-                zero_ext(c0l, c0h);
-                zero_ext(c1l, c1h);
+            uint j = (g << 5u) + lid;
+            bool act = j < pc.pairs;
+            uint64_t c0[5], c1[5], m0[5], m1[5], dx[5];
+            bool cnz = load_pair(c_base, j, act, c0, dx);
+            if (subgroupAll(!cnz)) continue;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) c1[c] = c0[c] ^ dx[c];
+            bool mnz = load_pair(m_base, j, act, m0, dx);
+            if (subgroupAll(!mnz)) continue;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) m1[c] = m0[c] ^ dx[c];
+            uint64_t w[5], wc0[5], wc1[5];
+            load_eq(j, act, w);
+            BxAcc a0, a1;
+            bx_zero(a0);
+            bx_zero(a1);
+            bx_mul_accum2(tid, w, c0, c1, a0, a1);
+            bx_reduce(a0, wc0);
+            bx_reduce(a1, wc1);
+            bx_mul_accum(tid, wc0, m0, p0);
+            bx_mul_accum(tid, wc1, m1, p1);
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                wc1[c] ^= wc0[c];
+                m1[c] ^= m0[c];
             }
-            if (subgroupAll(c_nz == 0u)) {
-                continue;
-            }
-
-            uint m0l[5], m0h[5], m1l[5], m1h[5];
-            uint m_nz = 0u;
-            if (act) {
-                load_tin(m_base + 2u * j, m0l, m0h);
-                load_tin(m_base + 2u * j + 1u, m1l, m1h);
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                    m_nz |= m0l[c] | m0h[c] | m1l[c] | m1h[c];
-                }
-            } else {
-                zero_ext(m0l, m0h);
-                zero_ext(m1l, m1h);
-            }
-            if (subgroupAll(m_nz == 0u)) {
-                continue;
-            }
-
-            uint wl[5], wh[5];
-            load_eq_bs(j0, act, wl, wh);
-
-            bs_transpose_binext(c0l, c0h);
-            bs_transpose_binext(c1l, c1h);
-
-            uint wc0l[5], wc0h[5], wc1l[5], wc1h[5];
-            bs_binext_mul(wl, wh, c0l, c0h, wc0l, wc0h);
-            bs_binext_mul(wl, wh, c1l, c1h, wc1l, wc1h);
-
-            bs_transpose_binext(m0l, m0h);
-            bs_transpose_binext(m1l, m1h);
-
-            // Shared-rotation 3-product accumulation: wc0*m0, wc1*m1, (wc0^wc1)*(m0^m1).
-            bs_binext_pair_products_accum(
-                wc0l, wc0h, wc1l, wc1h, m0l, m0h, m1l, m1h,
-                p0_0, p0_1, p0_2, p0_3,
-                p1_0, p1_1, p1_2, p1_3,
-                pi_0, pi_1, pi_2, pi_3
-            );
+            bx_mul_accum(tid, wc1, m1, pi);
         }
-
         uint slot_base = (pc.d + 2u) + 3u * pc.param;
-        commit_slot_unreduced(slot_base + 0u, p0_0, p0_1, p0_2, p0_3);
-        commit_slot_unreduced(slot_base + 1u, p1_0, p1_1, p1_2, p1_3);
-        commit_slot_unreduced(slot_base + 2u, pi_0, pi_1, pi_2, pi_3);
+        commit_slot(slot_base + 0u, p0);
+        commit_slot(slot_base + 1u, p1);
+        commit_slot(slot_base + 2u, pi);
         return;
     }
 
-    // --------------------------------------------------------------------------------------------
-    // Mode 1: EVAL_LOOKUP (`e_acc[u] = sum_j eq(j) * en_u * (prod_i c_u[i] ^ v_u)` for u=0..=d+1)
-    // --------------------------------------------------------------------------------------------
+    // ----------------------------------------------------------------------------------------
+    // Mode 1: EVAL_LOOKUP (e[u] = sum_j eq(j) en_u (prod_i c_u[i] + v_u) for u = 0..=d+1)
+    // ----------------------------------------------------------------------------------------
     if (pc.mode == 1u) {
         uint q_deg = pc.d + 1u;
         bool en_all_one = (pc.flags & 1u) != 0u;
         bool need_u1 = (pc.flags & 2u) != 0u;
         uint en_base = (1u + 2u * pc.d) * pc.in_stride;
-        bool cache_chunks = (pc.d <= 4u);
-        uint sg_c_base = sg * (4u * 2u * 10u * 32u);
-
         for (uint k = tid; k < 2u * 8u * 10u; k += 64u) {
             sh_e[k] = 0u;
         }
         barrier();
-
         for (uint g = first_sg; g < total_sgs; g += stride_sgs) {
-            uint j0 = g << 5u;
-            uint j = j0 + lid;
-            bool act = (j < pc.pairs);
-
-            uint en0l[5], en0h[5], denl[5], denh[5];
+            uint j = (g << 5u) + lid;
+            bool act = j < pc.pairs;
+            uint64_t en0[5], den[5];
             if (!en_all_one) {
-                uint nz_bits = 0u;
-                if (act) {
-                    uint en1l[5], en1h[5];
-                    load_tin(en_base + 2u * j, en0l, en0h);
-                    load_tin(en_base + 2u * j + 1u, en1l, en1h);
-                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                        denl[c] = en0l[c] ^ en1l[c];
-                        denh[c] = en0h[c] ^ en1h[c];
-                        nz_bits |= en0l[c] | en0h[c] | en1l[c] | en1h[c];
-                    }
-                } else {
-                    zero_ext(en0l, en0h);
-                    zero_ext(denl, denh);
-                }
-                // Fast skip when all 32 pairs in this subgroup are disabled (en0 == en1 == 0)!
-                if (subgroupAll(nz_bits == 0u)) {
-                    continue;
-                }
-                bs_transpose_binext(en0l, en0h);
-                bs_transpose_binext(denl, denh);
+                bool enz = load_pair(en_base, j, act, en0, den);
+                if (subgroupAll(!enz)) continue;
             }
-
-            uint wl[5], wh[5];
-            load_eq_bs(j0, act, wl, wh);
-
-            uint v0l[5], v0h[5], dvl[5], dvh[5];
-            if (act) {
-                uint v1l[5], v1h[5];
-                load_tin(2u * j, v0l, v0h);
-                load_tin(2u * j + 1u, v1l, v1h);
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                    dvl[c] = v0l[c] ^ v1l[c];
-                    dvh[c] = v0h[c] ^ v1h[c];
-                }
-            } else {
-                zero_ext(v0l, v0h);
-                zero_ext(dvl, dvh);
-            }
-            bs_transpose_binext(v0l, v0h);
-            bs_transpose_binext(dvl, dvh);
-
-            // Load & transpose all `d` chunks ONCE into per-subgroup LDS when `d <= 4`!
-            if (cache_chunks) {
-                for (uint i = 0u; i < pc.d; ++i) {
-                    uint cb = (1u + i) * pc.in_stride;
-                    uint c0l[5], c0h[5], dcl[5], dch[5];
-                    if (act) {
-                        uint c1l[5], c1h[5];
-                        load_tin(cb + 2u * j, c0l, c0h);
-                        load_tin(cb + 2u * j + 1u, c1l, c1h);
-                        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                            dcl[c] = c0l[c] ^ c1l[c];
-                            dch[c] = c0h[c] ^ c1h[c];
-                        }
-                    } else {
-                        zero_ext(c0l, c0h);
-                        zero_ext(dcl, dch);
-                    }
-                    bs_transpose_binext(c0l, c0h);
-                    bs_transpose_binext(dcl, dch);
-                    uint dst0 = sg_c_base + (i * 2u) * 320u;
-                    uint dst1 = dst0 + 320u;
-                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                        sh_c[dst0 + (2u * c) * 32u + lid]      = c0l[c];
-                        sh_c[dst0 + (2u * c + 1u) * 32u + lid] = c0h[c];
-                        sh_c[dst1 + (2u * c) * 32u + lid]      = dcl[c];
-                        sh_c[dst1 + (2u * c + 1u) * 32u + lid] = dch[c];
-                    }
-                }
-            }
-
+            uint64_t w[5], v0[5], dv[5];
+            load_eq(j, act, w);
+            load_pair(0u, j, act, v0, dv);
             for (uint u = 0u; u <= q_deg; ++u) {
-                if (u == 1u && !need_u1) {
-                    continue;
-                }
-                uint prodl[5], prodh[5];
+                if (u == 1u && !need_u1) continue;
+                uint64_t prod[5];
                 for (uint i = 0u; i < pc.d; ++i) {
-                    uint c0l[5], c0h[5], dcl[5], dch[5];
-                    if (cache_chunks) {
-                        uint src0 = sg_c_base + (i * 2u) * 320u;
-                        uint src1 = src0 + 320u;
-                        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                            c0l[c] = sh_c[src0 + (2u * c) * 32u + lid];
-                            c0h[c] = sh_c[src0 + (2u * c + 1u) * 32u + lid];
-                            dcl[c] = sh_c[src1 + (2u * c) * 32u + lid];
-                            dch[c] = sh_c[src1 + (2u * c + 1u) * 32u + lid];
-                        }
-                    } else {
-                        uint cb = (1u + i) * pc.in_stride;
-                        if (act) {
-                            uint c1l[5], c1h[5];
-                            load_tin(cb + 2u * j, c0l, c0h);
-                            load_tin(cb + 2u * j + 1u, c1l, c1h);
-                            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                                dcl[c] = c0l[c] ^ c1l[c];
-                                dch[c] = c0h[c] ^ c1h[c];
-                            }
-                        } else {
-                            zero_ext(c0l, c0h);
-                            zero_ext(dcl, dch);
-                        }
-                        bs_transpose_binext(c0l, c0h);
-                        bs_transpose_binext(dcl, dch);
-                    }
-                    uint cul[5], cuh[5];
-                    if (u == 0u) {
-                        [[unroll]] for (uint c = 0u; c < 5u; ++c) { cul[c] = c0l[c]; cuh[c] = c0h[c]; }
-                    } else if (u == 1u) {
-                        [[unroll]] for (uint c = 0u; c < 5u; ++c) { cul[c] = c0l[c] ^ dcl[c]; cuh[c] = c0h[c] ^ dch[c]; }
-                    } else {
-                        uint scl[5], sch[5];
-                        bs_binext_mul_small(dcl, dch, u, scl, sch);
-                        [[unroll]] for (uint c = 0u; c < 5u; ++c) { cul[c] = c0l[c] ^ scl[c]; cuh[c] = c0h[c] ^ sch[c]; }
-                    }
+                    uint64_t c0[5], dc[5], cu[5];
+                    load_pair((1u + i) * pc.in_stride, j, act, c0, dc);
+                    at_node(c0, dc, u, cu);
                     if (i == 0u) {
-                        [[unroll]] for (uint c = 0u; c < 5u; ++c) { prodl[c] = cul[c]; prodh[c] = cuh[c]; }
+                        prod = cu;
                     } else {
-                        uint nl[5], nh[5];
-                        bs_binext_mul(prodl, prodh, cul, cuh, nl, nh);
-                        [[unroll]] for (uint c = 0u; c < 5u; ++c) { prodl[c] = nl[c]; prodh[c] = nh[c]; }
+                        uint64_t n[5];
+                        bx_mul(tid, prod, cu, n);
+                        prod = n;
                     }
                 }
-
-                // Add `v_u` into `prod_u`.
-                if (u == 0u) {
-                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                        prodl[c] ^= v0l[c];
-                        prodh[c] ^= v0h[c];
-                    }
-                } else if (u == 1u) {
-                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                        prodl[c] ^= v0l[c] ^ dvl[c];
-                        prodh[c] ^= v0h[c] ^ dvh[c];
-                    }
-                } else {
-                    uint svl[5], svh[5];
-                    bs_binext_mul_small(dvl, dvh, u, svl, svh);
-                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                        prodl[c] ^= v0l[c] ^ svl[c];
-                        prodh[c] ^= v0h[c] ^ svh[c];
-                    }
-                }
-
-                // Multiply by `en_u` when `!en_all_one`.
+                uint64_t vu[5];
+                at_node(v0, dv, u, vu);
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) prod[c] ^= vu[c];
                 if (!en_all_one) {
-                    uint eul[5], euh[5], nl[5], nh[5];
-                    if (u == 0u) {
-                        [[unroll]] for (uint c = 0u; c < 5u; ++c) { eul[c] = en0l[c]; euh[c] = en0h[c]; }
-                    } else if (u == 1u) {
-                        [[unroll]] for (uint c = 0u; c < 5u; ++c) { eul[c] = en0l[c] ^ denl[c]; euh[c] = en0h[c] ^ denh[c]; }
-                    } else {
-                        uint sel[5], seh[5];
-                        bs_binext_mul_small(denl, denh, u, sel, seh);
-                        [[unroll]] for (uint c = 0u; c < 5u; ++c) { eul[c] = en0l[c] ^ sel[c]; euh[c] = en0h[c] ^ seh[c]; }
-                    }
-                    bs_binext_mul(eul, euh, prodl, prodh, nl, nh);
-                    [[unroll]] for (uint c = 0u; c < 5u; ++c) { prodl[c] = nl[c]; prodh[c] = nh[c]; }
+                    uint64_t eu[5], n[5];
+                    at_node(en0, den, u, eu);
+                    bx_mul(tid, eu, prod, n);
+                    prod = n;
                 }
-
-                uint terml[5], termh[5], sl[5], sh[5];
-                bs_binext_mul(wl, wh, prodl, prodh, terml, termh);
-                bs_subgroup_xor_sum(terml, termh, sl, sh);
-                if (lid == 0u) {
-                    uint sb = sg * 80u + u * 10u;
-                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                        sh_e[sb + 2u * c]      ^= sl[c];
-                        sh_e[sb + 2u * c + 1u] ^= sh[c];
+                uint64_t term[5];
+                bx_mul(tid, w, prod, term);
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    uvec2 s = subgroupXor(unpackUint2x32(term[c]));
+                    if (lid == 0u) {
+                        uint sb = sg * 80u + u * 10u + 2u * c;
+                        sh_e[sb] ^= s.x;
+                        sh_e[sb + 1u] ^= s.y;
                     }
                 }
             }
         }
-
         barrier();
         uint out_words = (q_deg + 1u) * 10u;
         for (uint k = tid; k < out_words; k += 64u) {
@@ -396,50 +245,31 @@ void main() {
         return;
     }
 
-    // --------------------------------------------------------------------------------------------
-    // Mode 2: FOLD_TABLES (fold all `pc.num_tables` tables of `pc.pairs` pairs by scalar `r`)
-    // --------------------------------------------------------------------------------------------
-    uint r_lo[5], r_hi[5];
+    // ----------------------------------------------------------------------------------------
+    // Mode 2: FOLD_TABLES (fold all `pc.num_tables` tables of `pc.pairs` pairs by r)
+    // ----------------------------------------------------------------------------------------
+    uint64_t r[5];
     [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        r_lo[c] = params[2u * c];
-        r_hi[c] = params[2u * c + 1u];
+        r[c] = params[c];
     }
-    uint sgs_per_table = total_sgs;
-    uint all_sgs = pc.num_tables * sgs_per_table;
+    bxc_build(r);
+    uint all_sgs = pc.num_tables * total_sgs;
     for (uint g = first_sg; g < all_sgs; g += stride_sgs) {
-        uint t_idx = g / sgs_per_table;
-        uint pair_sg = g - t_idx * sgs_per_table;
-        uint j = (pair_sg << 5u) + lid;
-        bool act = (j < pc.pairs);
-
-        uint in_base = t_idx * pc.in_stride;
-        uint e0l[5], e0h[5], dl[5], dh[5];
-        uint d_nz = 0u;
-        if (act) {
-            uint e1l[5], e1h[5];
-            load_tin(in_base + 2u * j, e0l, e0h);
-            load_tin(in_base + 2u * j + 1u, e1l, e1h);
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                dl[c] = e0l[c] ^ e1l[c];
-                dh[c] = e0h[c] ^ e1h[c];
-                d_nz |= dl[c] | dh[c];
-            }
-        } else {
-            zero_ext(e0l, e0h);
-            zero_ext(dl, dh);
-        }
-        if (!subgroupAll(d_nz == 0u)) {
-            bs_transpose_binext(dl, dh);
-            uint pl[5], ph[5];
-            bs_binext_mul_scalar(dl, dh, r_lo, r_hi, pl, ph);
-            bs_transpose_binext(pl, ph);
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                e0l[c] ^= pl[c];
-                e0h[c] ^= ph[c];
-            }
+        uint t_idx = g / total_sgs;
+        uint j = ((g - t_idx * total_sgs) << 5u) + lid;
+        bool act = j < pc.pairs;
+        uint64_t e0[5], dx[5], p[5];
+        load_pair(t_idx * pc.in_stride, j, act, e0, dx);
+        uint64_t dnz = 0ul;
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) dnz |= dx[c];
+        if (!subgroupAll(dnz == 0ul)) {
+            bxc_mul(dx, p);
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) e0[c] ^= p[c];
         }
         if (act) {
-            store_tout(t_idx * pc.pairs + j, e0l, e0h);
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                t_out[5u * (t_idx * pc.pairs + j) + c] = e0[c];
+            }
         }
     }
 }

@@ -1,8 +1,11 @@
-//! 32-invocation subgroup-bitsliced `GF(2^64)` / `GF(2^320)` Karatsuba + `SumCATS` (`BDT-2`) +
-//! `Chimera` GPU-resident degree-2 product sumcheck kernels over `BinExt`.
+//! `Chimera` GPU-resident degree-2 product sumcheck kernels over `BinExt` and `SumCATS` (`BDT-2`).
+//! `slab_sumcheck.comp` takes one element (or pair) an invocation and multiplies two table entries
+//! through per-invocation LDS window tables (`include/binext_tab.glsl`) and by a round's challenge
+//! through the workgroup's table of it (`include/binext_ctab.glsl`); `slab_sumcats_bitsliced.comp`
+//! uses the 32-invocation subgroup-bitsliced product (`include/binext_bitsliced.glsl`).
 //!
-//! * [`Device::binext_mul_batch`]: direct 32-element subgroup-bitsliced `GF(2^320)` batch multiply,
-//!   bit-identical to `dsig_binfield::BinExt` multiplication.
+//! * [`Device::binext_mul_batch`]: direct `GF(2^320)` batch multiply, bit-identical to
+//!   `dsig_binfield::BinExt` multiplication.
 //! * [`Device::binext_pair_products`] & [`Device::binext_fold`]: single-round GPU `pair_products`
 //!   and `fold` primitives.
 //! * [`GpuDenseSumcheck`]: `Chimera`-style GPU-resident sumcheck keeping folded `(w, m)` tables in
@@ -112,8 +115,7 @@ fn sg_groups(items: usize, cap: usize) -> Result<u32, Error> {
 }
 
 impl Device {
-    /// Multiply `a[i] * b[i]` in `BinExt = GF(2^320)` on the GPU via 32-invocation
-    /// subgroup-bitsliced Karatsuba (`slab_sumcheck_bitsliced.comp`, Mode 0).
+    /// Multiply `a[i] * b[i]` in `BinExt = GF(2^320)` on the GPU (`slab_sumcheck.comp`, Mode 0).
     pub fn binext_mul_batch(&self, a: &[BinExt], b: &[BinExt]) -> Result<Vec<BinExt>, Error> {
         check_sg32(self)?;
         if a.len() != b.len() {
@@ -137,7 +139,7 @@ impl Device {
             Step::Upload(&buf_b, binexts_as_bytes(b)),
             Step::TimerStart,
             Step::Dispatch(
-                Kernel::SlabSumcheckBitsliced,
+                Kernel::SlabSumcheck,
                 vec![&buf_a, &buf_b, &buf_out, &dummy, &dummy],
                 push,
                 groups,
@@ -149,7 +151,7 @@ impl Device {
     }
 
     /// Compute one round's `pair_products` `[c0, c1, c2]` over dense `BinExt` tables `(w, m)` on
-    /// the GPU via 32-invocation subgroup-bitsliced Karatsuba (`slab_sumcheck_bitsliced.comp`, Mode 1).
+    /// the GPU (`slab_sumcheck.comp`, Mode 1).
     pub fn binext_pair_products(&self, w: &[BinExt], m: &[BinExt]) -> Result<[BinExt; 3], Error> {
         check_sg32(self)?;
         if w.len() != m.len() || w.is_empty() || !w.len().is_multiple_of(2) {
@@ -173,7 +175,7 @@ impl Device {
             Step::Zero(&aux, 120),
             Step::TimerStart,
             Step::Dispatch(
-                Kernel::SlabSumcheckBitsliced,
+                Kernel::SlabSumcheck,
                 vec![&buf_w, &buf_m, &dummy, &dummy, &aux],
                 push,
                 groups,
@@ -185,7 +187,7 @@ impl Device {
     }
 
     /// Fold dense `BinExt` tables `(w, m)` by scalar challenge `r` on the GPU
-    /// (`slab_sumcheck_bitsliced.comp`, Mode 3).
+    /// (`slab_sumcheck.comp`, Mode 3).
     pub fn binext_fold(&self, w: &[BinExt], m: &[BinExt], r: BinExt) -> Result<(Vec<BinExt>, Vec<BinExt>), Error> {
         check_sg32(self)?;
         if w.len() != m.len() || w.is_empty() || !w.len().is_multiple_of(2) {
@@ -214,7 +216,7 @@ impl Device {
             Step::Upload(&aux, u32s_as_bytes(&r_u32)),
             Step::TimerStart,
             Step::Dispatch(
-                Kernel::SlabSumcheckBitsliced,
+                Kernel::SlabSumcheck,
                 vec![&buf_wi, &buf_mi, &buf_wo, &buf_mo, &aux],
                 push,
                 groups,
@@ -570,7 +572,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                 Step::Zero(&aux, 120),
                 Step::TimerStart,
                 Step::Dispatch(
-                    Kernel::SlabSumcheckBitsliced,
+                    Kernel::SlabSumcheck,
                     vec![&w_cur, &m_cur, &w_next, &m_next, &aux],
                     push,
                     groups,
@@ -636,7 +638,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                     Step::Zero(aux, 120),
                     Step::TimerStart,
                     Step::Dispatch(
-                        Kernel::SlabSumcheckBitsliced,
+                        Kernel::SlabSumcheck,
                         vec![w_cur, m_cur, w_next, m_next, aux],
                         push,
                         groups,
@@ -684,7 +686,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                         Step::Upload(aux, u32s_as_bytes(&aux_in)),
                         Step::TimerStart,
                         Step::Dispatch(
-                            Kernel::SlabSumcheckBitsliced,
+                            Kernel::SlabSumcheck,
                             vec![w_cur, m_cur, w_next, m_next, aux],
                             push,
                             groups,
@@ -711,7 +713,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                         Step::Upload(aux, u32s_as_bytes(&r_u32)),
                         Step::TimerStart,
                         Step::Dispatch(
-                            Kernel::SlabSumcheckBitsliced,
+                            Kernel::SlabSumcheck,
                             vec![w_cur, m_cur, w_next, m_next, aux],
                             push,
                             groups,
@@ -944,7 +946,7 @@ impl<D: Deref<Target = Device>> GpuBitSumcheck<D> {
                     Step::Zero(aux, 120),
                     Step::TimerStart,
                     Step::Dispatch(
-                        Kernel::SlabSumcheckBitsliced,
+                        Kernel::SlabSumcheck,
                         vec![w_cur, m_cur, w_next, m_next, aux],
                         push,
                         groups,
@@ -1007,7 +1009,7 @@ impl<D: Deref<Target = Device>> GpuBitSumcheck<D> {
                         Step::Upload(aux, u32s_as_bytes(&r_u32)),
                         Step::TimerStart,
                         Step::Dispatch(
-                            Kernel::SlabSumcheckBitsliced,
+                            Kernel::SlabSumcheck,
                             vec![w_cur, m_bits_buf, w_next, w_next, aux],
                             push,
                             groups,
@@ -1148,7 +1150,7 @@ impl<D: Deref<Target = Device>> GpuBitSumcheck<D> {
                         Step::Upload(aux, u32s_as_bytes(&aux_in)),
                         Step::TimerStart,
                         Step::Dispatch(
-                            Kernel::SlabSumcheckBitsliced,
+                            Kernel::SlabSumcheck,
                             vec![w_cur, m_cur, w_next, m_next, aux],
                             push,
                             groups,
@@ -1174,7 +1176,7 @@ impl<D: Deref<Target = Device>> GpuBitSumcheck<D> {
                         Step::Upload(aux, u32s_as_bytes(&r_u32)),
                         Step::TimerStart,
                         Step::Dispatch(
-                            Kernel::SlabSumcheckBitsliced,
+                            Kernel::SlabSumcheck,
                             vec![w_cur, m_cur, w_next, m_next, aux],
                             push,
                             groups,

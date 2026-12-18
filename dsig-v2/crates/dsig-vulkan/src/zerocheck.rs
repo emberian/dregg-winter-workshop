@@ -5,7 +5,7 @@
 //! The tables `A | B | C` stay in VRAM: a session starts from the region's packed 64-bit words at
 //! the point of their six bit rounds (`slab_word_values.comp` expands them, `8 B` an entry over
 //! the bus) or from field tables, and each round is one dispatch of
-//! `slab_zerocheck_bitsliced.comp` that folds the three tables by the round's challenge and returns
+//! `slab_zerocheck.comp` that folds the three tables by the round's challenge and returns
 //! `[T0, Tinf] = [sum_k e_k (A_{2k} B_{2k} + C_{2k}), sum_k e_k (A_{2k} + A_{2k+1}) (B_{2k} + B_{2k+1})]`
 //! of the folded tables (`80 B` back). The host keeps every scalar of the round message
 //! (`T1` from the running claim, the factor `k`), so the messages are the CPU prover's.
@@ -162,7 +162,7 @@ impl<D: Deref<Target = Device>> GpuZerocheck<D> {
             steps.push(Step::UploadAt(&self.wts, (lo.len() * BIN_EXT_BYTES) as u64, binexts_as_bytes(hi)));
         }
         steps.push(Step::TimerStart);
-        steps.push(Step::Dispatch(Kernel::SlabZerocheckBitsliced, vec![src, dst, &self.wts, &self.aux], push, groups));
+        steps.push(Step::Dispatch(Kernel::SlabZerocheck, vec![src, dst, &self.wts, &self.aux], push, groups));
         steps.push(Step::TimerStop);
         if factors.is_some() {
             steps.push(Step::Download(&self.aux, 0, SUMS_BYTES));

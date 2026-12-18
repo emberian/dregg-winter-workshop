@@ -275,8 +275,8 @@ impl GpuKeccakTrace {
             Step::Dispatch(
                 Kernel::KeccakGkrScale,
                 vec![&b.weights, &b.eq_hi, &b.scaled],
-                [crate::to_u32(groups * STATE_BITS, "weights")?, 0, 0, 0],
-                crate::groups64(groups * STATE_BITS)?,
+                [0; 4],
+                crate::to_u32(groups, "groups")?,
             ),
             Step::Dispatch(Kernel::KeccakGkrGrid, vec![&b.u, &b.scaled, &self.accel.consts, &b.partial], push, ranges as u32),
             Step::Dispatch(Kernel::KeccakGkrReduce, vec![&b.partial, &b.sums], [GRID_WORDS as u32, ranges as u32, 0, 0], crate::groups64(GRID_WORDS)?),
