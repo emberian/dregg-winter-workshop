@@ -303,8 +303,9 @@ words `w`, generator, basis, strategy `env.P`, challenges `env.ch`) whose statem
 `planOk`, every committed segment `seg` and mask `mbit`, on exactly `chain.N` challenges:
 `IntMulC.receive` from the empty token accepts exactly when `Plan.chain` accepts on the
 strategy's messages and the challenges, has then drawn all of them, and its scratch list ends in
-the segment value, the mask value, `θ ++ ρ_w` and `θ ++ ρ_m` of the evaluation claims
-`Plan.chain` hands over (the last `2 + 12 + m + mm` entries `IntMulCo::verify_in` reads).
+the segment value, the mask value, `θ ++ ρ_w` (`6 + m` entries) and `θ ++ ρ_m` (`6 + mm`) of the
+evaluation claims `Plan.chain` hands over (the last `2 + 12 + m + mm` entries
+`IntMulCo::verify_in` reads).
 
 Hypotheses: `hP` is what the receiver checks first (`IntMulCo::batch` refuses a statement that
 fails `intmul_lean::plan_ok`); `hch` fixes the number of challenges the transcript supplies.
@@ -316,6 +317,7 @@ theorem receive_chain (hP : IntMulC.planOk (Model env) = true) (seg : Nat → Bi
         (((decode env.w).chain seg env.g env.basis mbit).run env.P () env.ch).isSome) ∧
       ∀ b, ((decode env.w).chain seg env.g env.basis mbit).run env.P () env.ch = some b →
         (IntMulC.receive (H := Model env) (t0 env)).d = env.ch.length ∧
+        b.2.2.1.length = 6 + (decode env.w).m ∧ b.2.2.2.length = 6 + (decode env.w).mm ∧
         ∃ pre : List F, (IntMulC.receive (H := Model env) (t0 env)).s
           = pre ++ [b.1, b.2.1] ++ b.2.2.1 ++ b.2.2.2 := by
   have hW := planOk_words hP
@@ -337,8 +339,13 @@ theorem receive_chain (hP : IntMulC.planOk (Model env) = true) (seg : Nat → Bi
   have hc0 : (2 : Nat) ^ 30 ≤ 2 ^ 39 := Nat.pow_le_pow_right (by omega) (by omega)
   rw [resFn_eq hW (phase1Fn (t0 env)) hbt.1 (by omega) (by omega) (2 ^ 39) (Nat.pow_le_pow_right (by omega) (by omega))
     bt bt1 (encBT_mono hc0 hbt) hbt1 hLb hNm]
-  refine ⟨by rw [hd, hch]; omega, (bT29 env (phase1Fn (t0 env))).s, ?_⟩
-  rfl
+  have hth := thv_length hW (phase1Fn (t0 env)) (by omega) (by omega)
+  have hrw := rwv_length hW (phase1Fn (t0 env)) (by omega) (by omega)
+  have hrm := rmv_length hW (phase1Fn (t0 env)) hbt.1 (by omega) (by omega) (2 ^ 39)
+    (Nat.pow_le_pow_right (by omega) (by omega)) bt bt1 (encBT_mono hc0 hbt) hbt1 hLb hNm
+  refine ⟨by rw [hd, hch]; omega, ?_, ?_, (bT29 env (phase1Fn (t0 env))).s, rfl⟩
+  · show (thv env _ ++ rwv env _).length = _; simp [hth, hrw]
+  · show (thv env _ ++ rmv env _).length = _; simp [hth, hrm]
 
 end Dsig.Verifier.IntMulCReceiveRun
 
