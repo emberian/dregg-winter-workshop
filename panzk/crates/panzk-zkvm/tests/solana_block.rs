@@ -456,17 +456,27 @@ fn solve(circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64]) -> Vec<u6
     witness
 }
 
+/// A bank step's witness: its run order when given, else the generic solver.
+fn bank_witness(circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64], slrn: Option<&[u8]>) -> Vec<u64> {
+    match slrn {
+        Some(slrn) => circuit.run(slrn, values).unwrap(),
+        None => solve(circuit, index, values),
+    }
+}
+
 /// Solve, prove and receive one bank-step circuit; its output must be the bank hash the vector's
 /// trailer records. Chain data is public and the step is only folded, so the proof is the
 /// transparent one (`prove_slab_circuit_transparent`, Everyday80's off-chain rows, the claims
 /// opened directly). Returns prove ms, verify ms, bytes, peak MB, the instances of each arx block
 /// (the lattice terms' BLAKE3, the bank hash's SHA-256, the XOF's BLAKE3), the circuit's words and
-/// the witness ms (row solver compiled over the unrolled rows, then run).
-fn bank_proof(slcl: &[u8], vec: &[u8]) -> (f64, f64, usize, Option<u64>, Vec<usize>, usize, f64) {
+/// the witness ms: the step's run order (`{stem}.slrn`, `solana-consensus-emit`, checked by
+/// `Circuit.runOkFast`) run on the vector's values when given, else the generic row solver compiled
+/// over the unrolled rows.
+fn bank_proof(slcl: &[u8], vec: &[u8], slrn: Option<&[u8]>) -> (f64, f64, usize, Option<u64>, Vec<usize>, usize, f64) {
     let circuit = LoadedSlabCircuit::from_slcl_bytes(slcl).unwrap();
     let (index, values, frozen) = placed(vec);
     let t = Instant::now();
-    let witness = solve(&circuit, &index, &values);
+    let witness = bank_witness(&circuit, &index, &values, slrn);
     let w_ms = t.elapsed().as_secs_f64() * 1e3;
     let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
     let digest: Vec<u8> = io[io.len() - 8..].iter().flat_map(|&x| (x as u32).to_be_bytes()).collect();
@@ -497,9 +507,9 @@ fn bank(slot: u64, rows: &mut Vec<Row>) {
     let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{name}"));
     let own = [("solana_bank_step_open", "Solana.OpenStep.stepCircuit_step", "changed chunks opened"), ("solana_bank_step", "Solana.Step.stepCircuit_step", "every image hashed whole")]
         .into_iter()
-        .find_map(|(stem, st, how)| Some((at(&format!("{stem}.slcl"))?, at(&format!("{stem}.vec"))?, st, how)));
-    if let Some((slcl, vec, statement, how)) = own {
-        let (p, v, b, mb, arx, words, w) = bank_proof(&slcl, &vec);
+        .find_map(|(stem, st, how)| Some((at(&format!("{stem}.slcl"))?, at(&format!("{stem}.vec"))?, at(&format!("{stem}.slrn")), st, how)));
+    if let Some((slcl, vec, slrn, statement, how)) = own {
+        let (p, v, b, mb, arx, words, w) = bank_proof(&slcl, &vec, slrn.as_deref());
         rows.push(Row {
             part: "bank: lattice hash and bank hash",
             statement,
@@ -522,7 +532,10 @@ fn bank(slot: u64, rows: &mut Vec<Row>) {
             bytes: None,
             peak_mb: None,
             core_s: w / 1e3 * th,
-            note: "generic solver setup (CompiledWordWitness compiled over the unrolled rows, then run); a run order from the step's definitions removes it".into(),
+            note: match slrn {
+                Some(_) => "the step's run order (solana-consensus-emit .slrn, checked by Circuit.runOkFast) on the vector's values".into(),
+                None => "generic solver setup (CompiledWordWitness compiled over the unrolled rows, then run); a run order from the step's definitions removes it".into(),
+            },
         });
         return;
     }
@@ -536,7 +549,8 @@ fn bank(slot: u64, rows: &mut Vec<Row>) {
         ));
         return;
     };
-    let (p, v, b, mb, arx, _, w) = bank_proof(&slcl, &vec);
+    let slrn = from_dirs("SOLANA_STEP_DIR", "solana_bank_step_open.slrn");
+    let (p, v, b, mb, arx, _, w) = bank_proof(&slcl, &vec, slrn.as_deref());
     let n: usize = arx.iter().sum();
     let per = p / 1e3 * th / n as f64;
     let wper = w / 1e3 * th / n as f64;
@@ -568,7 +582,8 @@ fn bank(slot: u64, rows: &mut Vec<Row>) {
         peak_mb: None,
         core_s: wper * REF_BLAKE3_OPENED as f64,
         note: format!(
-            "generic solver setup on the private bank ({:.0} us a compression), scaled; a run order removes it; slot 482,658,308's own: 75.3 s (hashco, bench core)",
+            "{} on the private bank ({:.0} us a compression), scaled; slot 482,658,308's own: 76.6 s by the generic solver, 0.46 s by its run order (solcons, bench core)",
+            if slrn.is_some() { "run order" } else { "generic solver" },
             wper * 1e6
         ),
     });
@@ -692,9 +707,10 @@ fn one_slot_every_part() {
     print_table(slot, txs, sigs, &rows);
 }
 
-/// One slot's proving work with its inputs loaded and witnesses solved: the certificate on the
-/// epoch's committed table, the signature batch, and the bank step (the slot's own from
-/// `$SOLANA_BLOCK_DIR`, else the private bank's tree-opened step from `$SOLANA_STEP_DIR`).
+/// One slot's proving work with its inputs loaded: the certificate on the epoch's committed table,
+/// the signature batches, and the bank step (the slot's own from `$SOLANA_BLOCK_DIR`, else the
+/// private bank's tree-opened step from `$SOLANA_STEP_DIR`), whose witness each proof computes
+/// again (its run order when given), since a prover pays it every slot.
 struct SlotWork<'a> {
     cert: &'a BlsCertificate,
     table: &'a dsig_sidecar::sidecar::TableState<FpBls381>,
@@ -704,7 +720,9 @@ struct SlotWork<'a> {
     sigs: Vec<(dsig_sidecar::sidecar::Sidecar<Fp25519>, Vec<Vec<Fp25519>>)>,
     bank: LoadedSlabCircuit,
     bank_io: Vec<u64>,
-    bank_witness: Vec<u64>,
+    bank_index: Vec<usize>,
+    bank_values: Vec<u64>,
+    bank_slrn: Option<Vec<u8>>,
 }
 
 impl SlotWork<'_> {
@@ -716,8 +734,8 @@ impl SlotWork<'_> {
         let (_, cproof) = self.cert.prove::<FpBls381>(self.table, &self.cert_copies, &self.pairing_copy, &mut rng).unwrap();
         let sproofs: Vec<_> = self.sigs.iter().map(|(sc, copies)| sc.prove::<Fp25519>(copies, &mut rng).unwrap()).collect();
         let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
-        let bproof =
-            prove_slab_circuit_transparent(&self.bank, &self.bank_io, &self.bank_witness, CONTEXT, target, dest, &mut rng).unwrap();
+        let witness = bank_witness(&self.bank, &self.bank_index, &self.bank_values, self.bank_slrn.as_deref());
+        let bproof = prove_slab_circuit_transparent(&self.bank, &self.bank_io, &witness, CONTEXT, target, dest, &mut rng).unwrap();
         let ms = t.elapsed().as_secs_f64() * 1e3;
         assert!(cproof.byte_len(self.cert) > 0);
         for ((sc, _), (pubs, sproof)) in self.sigs.iter().zip(&sproofs) {
@@ -791,18 +809,22 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
         }
     };
     let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{name}"));
-    let own = ["solana_bank_step_open", "solana_bank_step"].into_iter().find_map(|stem| Some((at(&format!("{stem}.slcl"))?, at(&format!("{stem}.vec"))?)));
-    let (slcl, vec) = match own {
+    let own = ["solana_bank_step_open", "solana_bank_step"]
+        .into_iter()
+        .find_map(|stem| Some((at(&format!("{stem}.slcl"))?, at(&format!("{stem}.vec"))?, at(&format!("{stem}.slrn")))));
+    let (slcl, vec, slrn) = match own {
         Some(sv) => sv,
         None => (
             from_dirs("SOLANA_STEP_DIR", "solana_bank_step_open.slcl").expect("a bank step in SOLANA_BLOCK_DIR or SOLANA_STEP_DIR"),
             from_dirs("SOLANA_STEP_DIR", "solana_bank_step_open.vec").unwrap(),
+            from_dirs("SOLANA_STEP_DIR", "solana_bank_step_open.slrn"),
         ),
     };
     let bank = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
     let (index, values, _) = placed(&vec);
-    let bank_witness = solve(&bank, &index, &values);
-    let bank_io = bank.pub_io_words().iter().map(|&i| bank_witness[i]).collect();
+    let witness = bank_witness(&bank, &index, &values, slrn.as_deref());
+    let bank_io = bank.pub_io_words().iter().map(|&i| witness[i]).collect();
+    drop(witness);
     let work = SlotWork {
         cert: &cert,
         table: &table,
@@ -822,7 +844,9 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
         },
         bank,
         bank_io,
-        bank_witness,
+        bank_index: index,
+        bank_values: values,
+        bank_slrn: slrn,
     };
     work.prove(0xFF);
     let c = work.prove(0xFE) / 1e3;
