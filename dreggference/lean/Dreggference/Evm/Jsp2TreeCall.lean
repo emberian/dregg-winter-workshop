@@ -492,6 +492,280 @@ theorem tail_spec (Y : Nat → UInt8) {i lvl wp base : Nat} {Out rest : List (Na
     · rw [knode_apart _ (by omega) (by omega)]; exact vap (by omega)
     · rw [knode_high _ h]; exact vap (by omega)
 
+/-- The 32-byte call-data siblings from `cp` to `E`. -/
+def sibsAt (cd : Bytes) (cp E : Nat) : List Bytes :=
+  (List.range ((E - cp) / 32)).map fun k => cd.sliceD (cp + 32 * k) 32 0
+
+theorem sibsAt_cons (cd : Bytes) {cp E : Nat} (h : cp + 32 ≤ E) (hm : (E - cp) % 32 = 0) :
+    sibsAt cd cp E = cd.sliceD cp 32 0 :: sibsAt cd (cp + 32) E := by
+  unfold sibsAt
+  rw [show (E - cp) / 32 = (E - (cp + 32)) / 32 + 1 by omega, List.range_succ_eq_map, List.map_cons,
+    List.map_map]
+  congr 1
+  apply List.map_congr_left
+  intro k _
+  simp only [Function.comp]
+  congr 1
+  omega
+
+theorem sibsAt_nil (cd : Bytes) (E : Nat) : sibsAt cd E E = [] := by simp [sibsAt]
+
+theorem passRows_pair (lvl i j : Nat) (d e : Bytes) (rest : List (Nat × Bytes)) (S : List Bytes)
+    (h : j = i ^^^ 1) :
+    passRows lvl ((i, d) :: (j, e) :: rest) S =
+      (passRows lvl rest S).map fun (l, s) => ((i / 2, hashNode (.keccak 32) 0 lvl (i / 2) d e) :: l, s) := by
+  simp [passRows, h]
+
+theorem passRows_sib (lvl i : Nat) (d s : Bytes) (rest : List (Nat × Bytes)) (ss : List Bytes)
+    (h : ∀ j e rest', rest = (j, e) :: rest' → j ≠ i ^^^ 1) :
+    passRows lvl ((i, d) :: rest) (s :: ss) =
+      (passRows lvl rest ss).map fun (l, s') => (one lvl i d s :: l, s') := by
+  rcases rest with _ | ⟨⟨j, e⟩, rest'⟩
+  · rfl
+  · simp [passRows, h j e rest' rfl]
+
+/-- The words and rows during a level's pass: `r` rows read, `Out` written, `Rem` unread, the
+sibling pointer at `cp`, the level's end `E` of the call data. -/
+structure PState (lvl N E : Nat) (G : Nat → UInt8) (Out Rem : List (Nat × Bytes)) (r cp : Nat) : Prop where
+  rp : val G 1056 = 1280 + 64 * r
+  wp : val G 1088 = 1280 + 64 * Out.length
+  out_le : Out.length ≤ r
+  count : r + Rem.length = N
+  stop : val G 1024 = 1280 + 64 * N
+  nmax : N ≤ 58
+  outRows : RowsAt G 1280 Out
+  remRows : RowsAt G (1280 + 64 * r) Rem
+  cdp : val G 1120 = cp
+  cp_le : cp ≤ E
+  cp_mod : (E - cp) % 32 = 0
+  cde : val G 1152 = E
+  e_lt : E < 2 ^ 32
+  tree : val G 128 = 0
+  lvlw : val G 160 = lvl
+  lvl_lt : lvl < 2 ^ 64
+  idx : ∀ x ∈ Rem, x.1 < 2 ^ 17
+
+theorem and_one (i : Nat) : i &&& 1 = i % 2 := Nat.and_one_is_mod i
+
+/-- The digests the sibling branch hands to the node: the row's and the sibling's, ordered by the
+row's low bit. -/
+theorem sib_order (i : Nat) (d s : Bytes) (hd : d.length = 32) (hs : s.length = 32) :
+    let A := ((i &&& 1) * (Bytes.toNat d ^^^ Bytes.toNat s)) % 2 ^ 256
+    (if i % 2 = 0 then (d, s) else (s, d)) =
+      (word (Bytes.toNat d ^^^ A), word (Bytes.toNat s ^^^ A)) := by
+  intro A
+  have ld := Bytes.toNat_lt d
+  have ls := Bytes.toNat_lt s
+  rw [hd] at ld; rw [hs] at ls
+  have wd := word_toNat hd
+  have ws := word_toNat hs
+  have hA : A = if i % 2 = 0 then 0 else Bytes.toNat d ^^^ Bytes.toNat s := by
+    show ((i &&& 1) * _) % 2 ^ 256 = _
+    rw [and_one]
+    by_cases hb : i % 2 = 0
+    · rw [hb, ite_eq_left rfl, Nat.zero_mul, Nat.zero_mod]
+    · rw [show i % 2 = 1 by omega, ite_eq_right (by decide), Nat.one_mul,
+        Nat.mod_eq_of_lt (Nat.xor_lt_two_pow ld ls)]
+  rw [hA]
+  by_cases hb : i % 2 = 0
+  · simp only [hb, ↓reduceIte, Nat.xor_zero, wd, ws]
+  · simp only [hb, ↓reduceIte]
+    rw [← Nat.xor_assoc, Nat.xor_self, Nat.zero_xor, Nat.xor_comm (Bytes.toNat d), ← Nat.xor_assoc,
+      Nat.xor_self, Nat.zero_xor, wd, ws]
+
+theorem one_eq (lvl i : Nat) (d s : Bytes) :
+    one lvl i d s = (i / 2, hashNode (.keccak 32) 0 lvl (i / 2)
+      (if i % 2 = 0 then (d, s) else (s, d)).1 (if i % 2 = 0 then (d, s) else (s, d)).2) := by
+  unfold one; by_cases h : i % 2 = 0 <;> simp [h]
+
+/-- **One parent is one step of `passRows`**: from a pass state with unread rows `(i, d) :: rest`,
+the memory `parentMem` leaves is the pass state after the step `passRows` takes there. -/
+theorem parent_spec (cd : Bytes) {lvl N E r cp i : Nat} {d : Bytes} {G : Nat → UInt8}
+    {Out rest : List (Nat × Bytes)} (P : PState lvl N E G Out ((i, d) :: rest) r cp)
+    (hok : sibOk (p3 (p2 (p1 G)))) :
+    ∃ o rest2 r2 cp2, passRows lvl ((i, d) :: rest) (sibsAt cd cp E) =
+        (passRows lvl rest2 (sibsAt cd cp2 E)).map (fun (l, s) => (o :: l, s)) ∧
+      PState lvl N E (parentMem cd G) (Out ++ [o]) rest2 r2 cp2 ∧
+      val (parentMem cd G) 1184 = val G 1184 := by
+  obtain ⟨⟨hi, hdd⟩, hrest⟩ := P.remRows.cons
+  simp only at hi hdd
+  have hd32 : d.length = 32 := by rw [← hdd, rd_length]
+  have iB : i < 2 ^ 17 := P.idx _ List.mem_cons_self
+  have hN := P.count
+  have hN58 := P.nmax
+  have hOl := P.out_le
+  simp only [List.length_cons] at hN
+  have q1e : p1 G = ViewCall.upd G 224 (word i) := by
+    show ViewCall.upd G 224 (word (val G (val G 1056))) = _; rw [P.rp, hi]
+  have q2e : p2 (p1 G) = ViewCall.upd (p1 G) 64 (word (Bytes.toNat d)) := by
+    show ViewCall.upd (p1 G) 64 (word (val (p1 G) ((val (p1 G) 1056 + 32) % 2 ^ 256))) = _
+    rw [q1e, vap (b := 1056) (by omega), P.rp, Nat.mod_eq_of_lt (by omega), vap (by omega)]
+    show ViewCall.upd _ 64 (word (Bytes.toNat (rd G (1280 + 64 * r + 32) 32))) = _
+    rw [hdd]
+  have q3e : p3 (p2 (p1 G)) = ViewCall.upd (p2 (p1 G)) 1056 (word (1280 + 64 * r + 64)) := by
+    show ViewCall.upd _ 1056 (word ((val (p2 (p1 G)) 1056 + 64) % 2 ^ 256)) = _
+    rw [q2e, vap (by omega), q1e, vap (by omega), P.rp, Nat.mod_eq_of_lt (by omega)]
+  generalize hX : p3 (p2 (p1 G)) = X at hok
+  have hXX : X = ViewCall.upd (ViewCall.upd (ViewCall.upd G 224 (word i)) 64 (word (Bytes.toNat d))) 1056
+      (word (1280 + 64 * r + 64)) := by rw [← hX, q3e, q2e, q1e]
+  have xv : ∀ b, b + 32 ≤ 64 ∨ (96 ≤ b ∧ b + 32 ≤ 224) ∨ (256 ≤ b ∧ b + 32 ≤ 1056) ∨ 1088 ≤ b →
+      val X b = val G b := by
+    intro b hb; rw [hXX, vap (by omega), vap (by omega), vap (by omega)]
+  have x1056 : val X 1056 = 1280 + 64 * r + 64 := by rw [hXX, val_upd_same _ _ (by omega)]
+  have x224 : val X 224 = i := by rw [hXX, vap (by omega), vap (by omega), val_upd_same _ _ (by omega)]
+  have x64 : rd X 64 32 = d := by rw [hXX, rap (by omega), rd_upd_word, word_toNat hd32]
+  have xOut : RowsAt X 1280 Out := by
+    rw [hXX]; exact ((P.outRows.upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)).upd _
+      (by rw [word_length]; omega)
+  have xrest : RowsAt X (1280 + 64 * r + 64) rest := by
+    rw [hXX]; exact ((hrest.upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)).upd _
+      (by rw [word_length]; omega)
+  have hpm : parentMem cd G = a3 (a2 (a1 (knodeMem (q1 (ifMem cd X))))) := by
+    rw [parentMem, hX]
+  have hpc : pc X = (if 1280 + 64 * r + 64 < 1280 + 64 * N then 1 else 0) &&&
+      (if val X (1280 + 64 * r + 64) = i ^^^ 1 then 1 else 0) := by
+    unfold pc; rw [x1056, xv _ (by omega), P.stop, x224]
+  have hiB := Nat.lt_of_lt_of_le iB (by decide : 2 ^ 17 ≤ 2 ^ 256)
+  by_cases hpair : ∃ j e rest', rest = (j, e) :: rest' ∧ j = i ^^^ 1
+  · obtain ⟨j, e, rest', rfl, hj⟩ := hpair
+    obtain ⟨⟨hjv, hev⟩, hrest'⟩ := xrest.cons
+    simp only at hjv hev
+    have he32 : e.length = 32 := by rw [← hev, rd_length]
+    simp only [List.length_cons] at hN
+    have pc1 : pc X ≠ 0 := by
+      rw [hpc, hjv, ite_eq_left (by omega), ite_eq_left hj]; decide
+    have hif : ifMem cd X = p3 (t1 X) := by unfold ifMem; rw [ite_eq_left pc1]
+    have et1 : t1 X = ViewCall.upd X 96 (word (Bytes.toNat e)) := by
+      show ViewCall.upd X 96 (word (val X ((val X 1056 + 32) % 2 ^ 256))) = _
+      rw [x1056, Nat.mod_eq_of_lt (by omega)]
+      show ViewCall.upd X 96 (word (Bytes.toNat (rd X (1280 + 64 * r + 64 + 32) 32))) = _
+      rw [hev]
+    have eY : p3 (t1 X) = ViewCall.upd (t1 X) 1056 (word (1280 + 64 * r + 128)) := by
+      show ViewCall.upd _ 1056 (word ((val (t1 X) 1056 + 64) % 2 ^ 256)) = _
+      rw [et1, vap (by omega), x1056, Nat.mod_eq_of_lt (by omega)]
+    generalize hY : p3 (t1 X) = Y at hif
+    have hYY : Y = ViewCall.upd (ViewCall.upd X 96 (word (Bytes.toNat e))) 1056
+        (word (1280 + 64 * r + 128)) := by rw [← hY, eY, et1]
+    have yv : ∀ b, b + 32 ≤ 96 ∨ (128 ≤ b ∧ b + 32 ≤ 1056) ∨ 1088 ≤ b → val Y b = val X b := by
+      intro b hb; rw [hYY, vap (by omega), vap (by omega)]
+    have T := tail_spec Y (i := i) (lvl := lvl) (wp := 1280 + 64 * Out.length)
+      (base := 1280 + 64 * r + 128) (Out := Out) (rest := rest')
+      (by rw [yv _ (by omega), x224]) iB (by rw [yv _ (by omega), xv _ (by omega), P.tree])
+      (by rw [yv _ (by omega), xv _ (by omega), P.lvlw]) P.lvl_lt
+      (by rw [yv _ (by omega), xv _ (by omega), P.wp]) rfl (by omega) (by omega)
+      (by rw [hYY]; exact (xOut.upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega))
+      (by rw [hYY]; exact ((hrest'.upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)))
+    obtain ⟨t1088, tOut, tRest, tv⟩ := T
+    have y64 : rd Y 64 32 = d := by rw [hYY, rap (by omega), rap (by omega), x64]
+    have y96 : rd Y 96 32 = e := by rw [hYY, rap (by omega), rd_upd_word, word_toNat he32]
+    rw [y64, y96] at tOut
+    rw [hpm, hif]
+    refine ⟨_, rest', r + 2, cp, passRows_pair lvl i j d e rest' _ hj, ?_, ?_⟩
+    · exact { rp := by rw [tv _ (by omega) (by omega) (by omega), hYY, val_upd_same _ _ (by omega)]; omega
+              wp := by rw [t1088]; simp; omega
+              out_le := by simp; omega
+              count := by omega
+              stop := by rw [tv _ (by omega) (by omega) (by omega), yv _ (by omega), xv _ (by omega), P.stop]
+              nmax := P.nmax
+              outRows := tOut
+              remRows := by rw [show 1280 + 64 * (r + 2) = 1280 + 64 * r + 128 by omega]; exact tRest
+              cdp := by rw [tv _ (by omega) (by omega) (by omega), yv _ (by omega), xv _ (by omega), P.cdp]
+              cp_le := P.cp_le
+              cp_mod := P.cp_mod
+              cde := by rw [tv _ (by omega) (by omega) (by omega), yv _ (by omega), xv _ (by omega), P.cde]
+              e_lt := P.e_lt
+              tree := by rw [tv _ (by omega) (by omega) (by omega), yv _ (by omega), xv _ (by omega), P.tree]
+              lvlw := by rw [tv _ (by omega) (by omega) (by omega), yv _ (by omega), xv _ (by omega), P.lvlw]
+              lvl_lt := P.lvl_lt
+              idx := fun x hx => P.idx x (by simp [hx]) }
+    · rw [tv _ (by omega) (by omega) (by omega), yv _ (by omega), xv _ (by omega)]
+  · have pc0 : pc X = 0 := by
+      rw [hpc]
+      rcases rest with _ | ⟨⟨j, e⟩, rest'⟩
+      · simp only [List.length_nil] at hN
+        rw [ite_eq_right (by omega), Nat.zero_and]
+      · obtain ⟨⟨hjv, _⟩, _⟩ := xrest.cons
+        simp only at hjv
+        rw [hjv, ite_eq_right (fun h => hpair ⟨j, e, rest', rfl, h⟩), Nat.and_zero]
+    have hsib := hok pc0
+    rw [xv _ (by omega), xv _ (by omega), P.cdp, P.cde, Nat.mod_eq_of_lt (by have := P.e_lt; have := P.cp_le; omega)] at hsib
+    have hif : ifMem cd X = sibMem cd X := by unfold ifMem; rw [ite_eq_right (by simpa using pc0)]
+    let sN := cw cd cp
+    have s32 : (cd.sliceD cp 32 0).length = 32 := sliceD_length _ _ _
+    let A := ((i &&& 1) * (Bytes.toNat d ^^^ sN)) % 2 ^ 256
+    have hYY : sibMem cd X = ViewCall.upd (ViewCall.upd (ViewCall.upd (ViewCall.upd
+        (ViewCall.upd X 96 (word sN)) 1120 (word (cp + 32))) 352 (word A)) 64
+          (word (Bytes.toNat d ^^^ A))) 96 (word (sN ^^^ A)) := by
+      have f1 : e1 cd X = ViewCall.upd X 96 (word sN) := by
+        show ViewCall.upd X 96 (word (cw cd (val X 1120))) = _; rw [xv _ (by omega), P.cdp]
+      have f2 : e2 (e1 cd X) = ViewCall.upd (e1 cd X) 1120 (word (cp + 32)) := by
+        show ViewCall.upd _ 1120 (word ((val (e1 cd X) 1120 + 32) % 2 ^ 256)) = _
+        rw [f1, vap (by omega), xv _ (by omega), P.cdp, Nat.mod_eq_of_lt (by have := P.e_lt; have := P.cp_le; omega)]
+      have g64 : val (e2 (e1 cd X)) 64 = Bytes.toNat d := by
+        rw [f2, vap (by omega), f1, vap (by omega)]
+        show Bytes.toNat (rd X 64 32) = _; rw [x64]
+      have g96 : val (e2 (e1 cd X)) 96 = sN := by
+        rw [f2, vap (by omega), f1, val_upd_same _ _ (cw_lt _ _)]
+      have g224 : val (e2 (e1 cd X)) 224 = i := by rw [f2, vap (by omega), f1, vap (by omega), x224]
+      have f3 : e3 (e2 (e1 cd X)) = ViewCall.upd (e2 (e1 cd X)) 352 (word A) := by
+        show ViewCall.upd _ 352 (word (((val _ 224 &&& 1) * (val _ 64 ^^^ val _ 96)) % 2 ^ 256)) = _
+        rw [g224, g64, g96]
+      have hA : A < 2 ^ 256 := Nat.mod_lt _ (by decide)
+      have f4 : e4 (e3 (e2 (e1 cd X))) = ViewCall.upd (e3 (e2 (e1 cd X))) 64
+          (word (Bytes.toNat d ^^^ A)) := by
+        show ViewCall.upd _ 64 (word (val _ 64 ^^^ val _ 352)) = _
+        rw [f3, vap (by omega), g64, val_upd_same _ _ hA]
+      have f5 : e5 (e4 (e3 (e2 (e1 cd X)))) = ViewCall.upd (e4 (e3 (e2 (e1 cd X)))) 96
+          (word (sN ^^^ A)) := by
+        show ViewCall.upd _ 96 (word (val _ 96 ^^^ val _ 352)) = _
+        rw [f4, vap (by omega), vap (by omega), f3, vap (by omega), g96, val_upd_same _ _ hA]
+      show e5 (e4 (e3 (e2 (e1 cd X)))) = _
+      rw [f5, f4, f3, f2, f1]
+    generalize hY : sibMem cd X = Y at hif hYY
+    have yv : ∀ b, b + 32 ≤ 64 ∨ (128 ≤ b ∧ b + 32 ≤ 352) ∨ (384 ≤ b ∧ b + 32 ≤ 1120) ∨ 1152 ≤ b →
+        val Y b = val X b := by
+      intro b hb; rw [hYY, vap (by omega), vap (by omega), vap (by omega), vap (by omega), vap (by omega)]
+    have T := tail_spec Y (i := i) (lvl := lvl) (wp := 1280 + 64 * Out.length)
+      (base := 1280 + 64 * r + 64) (Out := Out) (rest := rest)
+      (by rw [yv _ (by omega), x224]) iB (by rw [yv _ (by omega), xv _ (by omega), P.tree])
+      (by rw [yv _ (by omega), xv _ (by omega), P.lvlw]) P.lvl_lt
+      (by rw [yv _ (by omega), xv _ (by omega), P.wp]) rfl (by omega) (by omega)
+      (by rw [hYY]; exact ((((xOut.upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)).upd _
+        (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega))
+      (by rw [hYY]; exact ((((xrest.upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)).upd _
+        (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega)).upd _ (by rw [word_length]; omega))
+    obtain ⟨t1088, tOut, tRest, tv⟩ := T
+    have y64 : rd Y 64 32 = word (Bytes.toNat d ^^^ A) := by rw [hYY, rap (by omega), rd_upd_word]
+    have y96 : rd Y 96 32 = word (sN ^^^ A) := by rw [hYY, rd_upd_word]
+    have ord := sib_order i d (cd.sliceD cp 32 0) hd32 s32
+    have hnode : (i / 2, hashNode (.keccak 32) 0 lvl (i / 2) (rd Y 64 32) (rd Y 96 32)) =
+        one lvl i d (cd.sliceD cp 32 0) := by
+      rw [one_eq, y64, y96, ord]; rfl
+    rw [hnode] at tOut
+    rw [hpm, hif]
+    refine ⟨one lvl i d (cd.sliceD cp 32 0), rest, r + 1, cp + 32, ?_, ?_, ?_⟩
+    · rw [sibsAt_cons cd hsib P.cp_mod]
+      exact passRows_sib lvl i d _ rest _ (fun j e rest' h hj => hpair ⟨j, e, rest', h, hj⟩)
+    · exact { rp := by rw [tv _ (by omega) (by omega) (by omega), yv _ (by omega), x1056]; omega
+              wp := by rw [t1088]; simp; omega
+              out_le := by simp; omega
+              count := by omega
+              stop := by rw [tv _ (by omega) (by omega) (by omega), yv _ (by omega), xv _ (by omega), P.stop]
+              nmax := P.nmax
+              outRows := tOut
+              remRows := by rw [show 1280 + 64 * (r + 1) = 1280 + 64 * r + 64 by omega]; exact tRest
+              cdp := by rw [tv _ (by omega) (by omega) (by omega), hYY, vap (by omega), vap (by omega),
+                vap (by omega), val_upd_same _ _ (by have := P.e_lt; have := P.cp_le; omega)]
+              cp_le := hsib
+              cp_mod := by have := P.cp_mod; omega
+              cde := by rw [tv _ (by omega) (by omega) (by omega), yv _ (by omega), xv _ (by omega), P.cde]
+              e_lt := P.e_lt
+              tree := by rw [tv _ (by omega) (by omega) (by omega), yv _ (by omega), xv _ (by omega), P.tree]
+              lvlw := by rw [tv _ (by omega) (by omega) (by omega), yv _ (by omega), xv _ (by omega), P.lvlw]
+              lvl_lt := P.lvl_lt
+              idx := fun x hx => P.idx x (by simp [hx]) }
+    · rw [tv _ (by omega) (by omega) (by omega), yv _ (by omega), xv _ (by omega)]
+
 #assert_std_axioms climb_rows climbAll_rows rootFromOpening_rows
 
 end Dreggference.Evm.Jsp2TreeCall
