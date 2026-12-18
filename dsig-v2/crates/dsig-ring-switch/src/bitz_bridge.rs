@@ -27,7 +27,7 @@
 //!    `(5 2^l2_vars + 5) 2^-MASK_SLACK_BITS` of a message built from `(r_p, v_p)` alone (see
 //!    [`simulate_masked_round`]).
 //! 2. **Integer claims in the exponent.** With `g` a generator of `GF(2^320)^*` (order
-//!    `2^320 - 1`, certified by [`GENERATOR`]'s test against the full factorization) and every
+//!    `2^320 - 1`, certified by `dsig_binfield::ext::has_full_order` against the full factorization) and every
 //!    integer involved below `2^256`, `hat[j][k] = mu[j][k] + b[j][k]` holds over the integers iff
 //!    `g^hat = prod_i ((g^U1[i][k] - 1) bits[i, j] + 1) * prod_t ((g^(2^t) - 1) b_t + 1)`, and the
 //!    `R[c]` relation iff `g^R = prod_{j,k,t} ((g^(M[c][k] 2^t) - 1) b_t + 1) * prod_t ((g^(p 2^t) - 1) e_t + 1)`.
@@ -76,7 +76,7 @@ use std::sync::OnceLock;
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof};
 use dsig_binfield::poly::{eq_table, mle_eval};
-use dsig_binfield::{BIN_DIGEST_BYTES, BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinExt, BinTranscript, ChallengeField};
 use dsig_field::fp::P;
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{quadratic_message, quadratic_step};
@@ -97,28 +97,9 @@ const T_VARS: usize = 8;
 const K_VARS: usize = 3;
 const COORDS: usize = 5;
 
-/// `g = 1 + X Y`, a generator of `GF(2^320)^*`.
-pub const GENERATOR: BinExt = BinExt([GF2_64(1), GF2_64(2), GF2_64(0), GF2_64(0), GF2_64(0)]);
-
-/// The prime factorization of `2^320 - 1` (prime, exponent).
-pub const ORDER_FACTORS: [(u128, u32); 16] = [
-    (3, 1),
-    (5, 2),
-    (11, 1),
-    (17, 1),
-    (31, 1),
-    (41, 1),
-    (257, 1),
-    (641, 1),
-    (61681, 1),
-    (65537, 1),
-    (414721, 1),
-    (3602561, 1),
-    (6700417, 1),
-    (4278255361, 1),
-    (44479210368001, 1),
-    (94455684953484563055991838558081, 1),
-];
+/// `g = 1 + X Y`, a generator of `GF(2^320)^*` ([`ChallengeField::GENERATOR`] of [`BinExt`]): the
+/// bridge's integers are below `2^256`, so it runs at `GF(2^320)` only.
+const GENERATOR: BinExt = <BinExt as ChallengeField>::GENERATOR;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BitzError {
@@ -270,29 +251,6 @@ pub fn g_pow_u64(e: u64) -> BinExt {
         }
     }
     acc
-}
-
-fn pow_u128(mut b: BinExt, mut e: u128) -> BinExt {
-    let mut r = BinExt::ONE;
-    while e > 0 {
-        if e & 1 == 1 {
-            r *= b;
-        }
-        b = b.square();
-        e >>= 1;
-    }
-    r
-}
-
-/// `x^((2^320 - 1) / q)` for the `skip`-th prime `q` of [`ORDER_FACTORS`] (`skip >= 16`: `x^(2^320 - 1)`).
-pub fn cofactor_pow(x: BinExt, skip: usize) -> BinExt {
-    let mut y = x;
-    for (i, &(q, e)) in ORDER_FACTORS.iter().enumerate() {
-        for _ in 0..if i == skip { e - 1 } else { e } {
-            y = pow_u128(y, q);
-        }
-    }
-    y
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1154,6 +1112,7 @@ pub fn verify_opening(params: &BitzParams, r_p: &[Ext5], v_p: Ext5, op: &BitzOpe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_binfield::GF2_64;
 
     fn random_words(log_n: usize, seed: u8) -> Vec<u64> {
         let mut rng = XofRng::from_seed([seed; 32]);
@@ -1173,40 +1132,10 @@ mod tests {
 
     #[test]
     fn generator_has_full_order() {
-        assert_eq!(cofactor_pow(GENERATOR, usize::MAX), BinExt::ONE);
-        for i in 0..ORDER_FACTORS.len() {
-            assert_ne!(cofactor_pow(GENERATOR, i), BinExt::ONE, "g^((2^320-1)/q_{i}) = 1");
-        }
-        // The factor table multiplies out to exactly 2^320 - 1.
-        let mut acc = [0u64; 6];
-        acc[0] = 1;
-        for &(q, e) in &ORDER_FACTORS {
-            for _ in 0..e {
-                let (lo, hi) = (q as u64 as u128, (q >> 64) as u64 as u128);
-                let mut out = [0u64; 6];
-                for i in 0..6 {
-                    let a = acc[i] as u128;
-                    let p0 = a * lo;
-                    let p1 = a * hi;
-                    let mut add = |at: usize, v: u128| {
-                        let mut carry = v;
-                        let mut k = at;
-                        while carry != 0 && k < 6 {
-                            let s = out[k] as u128 + (carry & u64::MAX as u128);
-                            out[k] = s as u64;
-                            carry = (carry >> 64) + (s >> 64);
-                            k += 1;
-                        }
-                    };
-                    add(i, p0);
-                    add(i + 1, p1);
-                }
-                acc = out;
-            }
-        }
-        assert_eq!(acc, [u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0]);
-        assert_eq!(g_pow(&U256::from_u128(1 << 100)), pow_u128(GENERATOR, 1 << 100));
-        assert_eq!(g_pow_u64(P), pow_u128(GENERATOR, P as u128));
+        assert!(dsig_binfield::ext::has_full_order(GENERATOR));
+        let pow = dsig_binfield::ext::pow_u128::<BinExt>;
+        assert_eq!(g_pow(&U256::from_u128(1 << 100)), pow(GENERATOR, 1 << 100));
+        assert_eq!(g_pow_u64(P), pow(GENERATOR, P as u128));
     }
 
     #[test]

@@ -1859,6 +1859,26 @@ impl ChallengeField for BinExt192 {
     const BITS: usize = 192;
     const BYTES: usize = BIN_EXT192_BYTES;
     const Y: Self = BinExt192::Z;
+    /// `X^3 + Z` (Lean `Dsig.Spine.IntMulOrder.F192.generator`, `ofWords 8 1 0`).
+    const GENERATOR: Self = BinExt192([GF2_64(8), GF2_64(1), GF2_64(0)]);
+    /// `2^192 - 1` (Lean `Dsig.Spine.IntMulOrder.F192.orderFactors`).
+    const ORDER_FACTORS: &'static [(u128, u32)] = &[
+        (3, 2),
+        (5, 1),
+        (7, 1),
+        (13, 1),
+        (17, 1),
+        (97, 1),
+        (193, 1),
+        (241, 1),
+        (257, 1),
+        (641, 1),
+        (673, 1),
+        (65537, 1),
+        (6700417, 1),
+        (22253377, 1),
+        (18446744069414584321, 1),
+    ];
     type Bits<T: Copy> = [T; 192];
     type Bytes = [u8; BIN_EXT192_BYTES];
 

@@ -40,6 +40,12 @@ pub trait ChallengeField:
     const BYTES: usize;
     /// The generator `Y` of `E` over `GF(2^64)`.
     const Y: Self;
+    /// A generator of `E^*`, of order `2^BITS - 1` (Lean `Dsig.BinField.ChallengeField.generator`
+    /// with `generator_hasOrder`): the base of the multiplier's exponents.
+    const GENERATOR: Self;
+    /// The prime factorization of `2^BITS - 1` as `(prime, exponent)` (Lean `orderFactors`, each
+    /// prime proved there), from which [`has_full_order`] certifies [`Self::GENERATOR`].
+    const ORDER_FACTORS: &'static [(u128, u32)];
     /// An array of [`Self::BITS`] entries (an array cannot be sized by an associated constant).
     type Bits<T: Copy>: AsRef<[T]> + AsMut<[T]> + Copy;
     /// The encoding, [`Self::BYTES`] bytes.
@@ -3830,6 +3836,27 @@ impl ChallengeField for BinExt {
     const BITS: usize = 320;
     const BYTES: usize = BIN_EXT_BYTES;
     const Y: Self = BinExt::Y;
+    /// `1 + X Y` (Lean `Dsig.Spine.IntMulOrder.generator`, `ofWords 1 2 0 0 0`).
+    const GENERATOR: Self = BinExt([GF2_64(1), GF2_64(2), GF2_64(0), GF2_64(0), GF2_64(0)]);
+    /// `2^320 - 1` (Lean `Dsig.Spine.IntMulOrder.orderFactors`).
+    const ORDER_FACTORS: &'static [(u128, u32)] = &[
+        (3, 1),
+        (5, 2),
+        (11, 1),
+        (17, 1),
+        (31, 1),
+        (41, 1),
+        (257, 1),
+        (641, 1),
+        (61681, 1),
+        (65537, 1),
+        (414721, 1),
+        (3602561, 1),
+        (6700417, 1),
+        (4278255361, 1),
+        (44479210368001, 1),
+        (94455684953484563055991838558081, 1),
+    ];
     type Bits<T: Copy> = [T; 320];
     type Bytes = [u8; BIN_EXT_BYTES];
 
@@ -4087,6 +4114,68 @@ impl ChallengeField for BinExt {
     fn accelerated(state: &dyn crate::pcs::AcceleratedBinProverState) -> &dyn crate::pcs::AcceleratedOpening<Self> {
         state
     }
+}
+
+/// `x^e` by squaring and multiplying.
+pub fn pow_u128<E: ChallengeField>(mut x: E, mut e: u128) -> E {
+    let mut acc = E::ONE;
+    while e > 0 {
+        if e & 1 == 1 {
+            acc *= x;
+        }
+        x = x.square();
+        e >>= 1;
+    }
+    acc
+}
+
+/// Whether `x` has order `2^BITS - 1` in `E^*`, by [`ChallengeField::ORDER_FACTORS`]: `x^(2^BITS - 1)
+/// = 1` and `x^((2^BITS - 1) / q) != 1` for every prime `q` of the list. The product of the list
+/// being `2^BITS - 1` is checked too, so a wrong list cannot certify.
+pub fn has_full_order<E: ChallengeField>(x: E) -> bool {
+    // The product of the factors as little-endian words: `prod * q = prod * q0 + (prod * q1) 2^64`.
+    let mul_word = |a: &[u64], m: u64, shift: usize| -> Vec<u64> {
+        let mut out = vec![0u64; shift + a.len() + 1];
+        let mut carry = 0u128;
+        for (i, &w) in a.iter().enumerate() {
+            let v = u128::from(w) * u128::from(m) + carry;
+            out[shift + i] = v as u64;
+            carry = v >> 64;
+        }
+        out[shift + a.len()] = carry as u64;
+        out
+    };
+    let mut prod = vec![1u64];
+    for &(q, e) in E::ORDER_FACTORS {
+        for _ in 0..e {
+            let (lo, hi) = (mul_word(&prod, q as u64, 0), mul_word(&prod, (q >> 64) as u64, 1));
+            let mut sum = vec![0u64; hi.len() + 1];
+            let mut carry = 0u64;
+            for (i, slot) in sum.iter_mut().enumerate() {
+                let (s1, c1) = lo.get(i).copied().unwrap_or(0).overflowing_add(hi.get(i).copied().unwrap_or(0));
+                let (s2, c2) = s1.overflowing_add(carry);
+                *slot = s2;
+                carry = u64::from(c1) + u64::from(c2);
+            }
+            while sum.last() == Some(&0) {
+                sum.pop();
+            }
+            prod = sum;
+        }
+    }
+    if prod.len() != E::WORDS || prod.iter().any(|&w| w != u64::MAX) {
+        return false;
+    }
+    let cofactor = |skip: usize| {
+        let mut y = x;
+        for (i, &(q, e)) in E::ORDER_FACTORS.iter().enumerate() {
+            for _ in 0..if i == skip { e - 1 } else { e } {
+                y = pow_u128(y, q);
+            }
+        }
+        y
+    };
+    cofactor(usize::MAX) == E::ONE && (0..E::ORDER_FACTORS.len()).all(|i| cofactor(i) != E::ONE)
 }
 
 /// `sum_i a_i b_i`, products added unreduced and reduced once at the end.
@@ -4492,6 +4581,21 @@ mod tests {
             c[k - 5] += t;
         }
         BinExt([c[0], c[1], c[2], c[3], c[4]])
+    }
+
+    /// The generator of each field has order `2^BITS - 1` by its factor list, and elements of
+    /// smaller order (in `GF(2^64)`, or the generator's cube, of order `(2^BITS - 1) / 3`) do not.
+    #[test]
+    fn generators_have_full_order() {
+        fn check<E: ChallengeField>() {
+            assert!(has_full_order(E::GENERATOR));
+            assert!(!has_full_order(E::from_gf64(GF2_64(2))));
+            assert!(!has_full_order(E::GENERATOR * E::GENERATOR * E::GENERATOR));
+            assert!(has_full_order(E::GENERATOR.square()));
+            assert!(!has_full_order(E::ONE));
+        }
+        check::<BinExt>();
+        check::<BinExt192>();
     }
 
     #[test]

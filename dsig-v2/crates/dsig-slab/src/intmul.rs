@@ -109,10 +109,9 @@ use dsig_binfield::ext::{
 };
 use dsig_binfield::poly::{WordBitMap, eq_eval, eq_table};
 use dsig_binfield::wire::{Reader, Writer};
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, ChallengeField, GF2_64};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
-use dsig_ring_switch::bitz_bridge::{GENERATOR, ORDER_FACTORS};
 
 use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
 use crate::intmul_lean::{self, GroupRows, GroupWords, Labels};
@@ -180,34 +179,13 @@ const ROW_BLOCK: usize = 32;
 // The generator and its tables
 // ------------------------------------------------------------------------------------------------
 
-fn pow_u128(mut base: BinExt, mut exp: u128) -> BinExt {
-    let mut acc = BinExt::ONE;
-    while exp > 0 {
-        if exp & 1 == 1 {
-            acc *= base;
-        }
-        base = base.square();
-        exp >>= 1;
-    }
-    acc
-}
+/// `g = 1 + X Y`, of order `2^320 - 1`.
+const GENERATOR: BinExt = <BinExt as ChallengeField>::GENERATOR;
 
-/// Certify that [`GENERATOR`] has exact multiplicative order `2^320 - 1` using [`ORDER_FACTORS`].
+/// Certify that [`GENERATOR`] has exact multiplicative order `2^320 - 1` from its factor list
+/// ([`dsig_binfield::ext::has_full_order`]).
 pub fn verify_generator_order() -> bool {
-    let cofactor = |skip: usize| -> BinExt {
-        let mut y = GENERATOR;
-        for (idx, &(q, e)) in ORDER_FACTORS.iter().enumerate() {
-            let reps = if idx == skip { e - 1 } else { e };
-            for _ in 0..reps {
-                y = pow_u128(y, q);
-            }
-        }
-        y
-    };
-    if cofactor(ORDER_FACTORS.len()) != BinExt::ONE {
-        return false;
-    }
-    (0..ORDER_FACTORS.len()).all(|skip| cofactor(skip) != BinExt::ONE)
+    dsig_binfield::ext::has_full_order(GENERATOR)
 }
 
 /// `g^(2^s)` for `s < 320` (`g^(2^320) = g`).
