@@ -288,7 +288,7 @@ pub fn prove_jorts_standard128_wrapped_traced(
     let calls = stmt.calls(&hints)?;
     let mut t = stmt.transcript(&hints);
     let (_, proof, wiring) = prove_wrapped(params, Variant::TurboShake12, inputs, &mut t, |t, words, _| {
-        let (w, claim) = wiring::prove_turboshake(&calls, words, params.instances, t)?;
+        let (w, claim) = wiring::prove_turboshake(&calls, words, params.instances, 0x1F, t)?;
         Ok::<_, QromWrapError>((vec![claim], w))
     })?;
     Ok(QromStandard128WrapProof { hints, wiring, proof })
@@ -304,7 +304,7 @@ pub fn verify_jorts_standard128_wrapped(
     let calls = stmt.calls(&proof.hints)?;
     let mut t = stmt.transcript(&proof.hints);
     verify_wrapped(params, Variant::TurboShake12, &proof.proof, &mut t, |t| {
-        Ok::<_, QromWrapError>(vec![wiring::verify_turboshake(&calls, params.instances, &proof.wiring, t)?])
+        Ok::<_, QromWrapError>(vec![wiring::verify_turboshake(&calls, params.instances, &proof.wiring, 0x1F, t)?])
     })
 }
 
@@ -518,7 +518,7 @@ pub fn prove_jorts_labinius71_standard128(
             (pt, c.value)
         })
         .collect();
-    let (wiring, wclaim) = wiring::prove_turboshake(&calls, &table, instances, &mut t)?;
+    let (wiring, wclaim) = wiring::prove_turboshake(&calls, &table, instances, 0x1F, &mut t)?;
     claims.push(wclaim);
     prover.push_claims(claims, &mut t);
     let labinius = prover.open(&mut t)?;
@@ -564,7 +564,7 @@ pub fn verify_jorts_labinius71_standard128(
             Ok((pt, c.value))
         })
         .collect::<Result<_, QromWrapError>>()?;
-    let wclaim = wiring::verify_turboshake(&calls, instances, &proof.wiring, &mut t)?;
+    let wclaim = wiring::verify_turboshake(&calls, instances, &proof.wiring, 0x1F, &mut t)?;
     claims.push(wclaim);
     verifier.push_claims(claims, &mut t);
     verifier.finish(&proof.labinius, &mut t)?;
