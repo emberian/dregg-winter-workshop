@@ -366,6 +366,34 @@ def St.writeOut (cfg : Cfg) : St → Word → Nat → Option St
   | σ, _, 0 => some σ
   | σ, a, n + 1 => (σ.outByte cfg a).bind fun σ => σ.writeOut cfg (a + 1) n
 
+/-- The register holding `r_i`'s value whole: `r_i` itself when it is an input or a product or copy
+register, which the multiplier reads as committed words, else a copy of it. -/
+def B.whole (b : B) (i : Nat) : B × Nat :=
+  if i < b.nin then (b, i)
+  else match b.ops[i - b.nin]? with
+    | some (.mul ..) | some (.mulhi ..) | some (.copy _) => (b, i)
+    | _ => b.push (.copy i)
+
+/-- `x * y` as the adjacent `mul i j`, `mulhi i j` pair the multiplier proves: the low word's and
+the high word's registers. -/
+def B.mulPair (b : B) (x y : Sym) : Option (B × Nat × Nat) :=
+  (b.asReg x).bind fun p => (p.1.asReg y).map fun q =>
+    let u := q.1.whole p.2
+    let v := u.1.whole q.2
+    let l := v.1.push (.mul u.2 v.2)
+    let h := l.1.push (.mulhi u.2 v.2)
+    (h.1, l.2, h.2)
+
+/-- The low word of `x * y`. -/
+def B.mul (b : B) : Sym → Sym → Option (B × Sym)
+  | .const x, .const y => some (b, .const (x * y))
+  | x, y => (b.mulPair x y).map fun p => (p.1, .reg p.2.1 ones)
+
+/-- The high word of the unsigned `x * y`. -/
+def B.mulhu (b : B) : Sym → Sym → Option (B × Sym)
+  | .const x, .const y => some (b, .const (MOp.eval .mulhu x y))
+  | x, y => (b.mulPair x y).map fun p => (p.1, .reg p.2.2 ones)
+
 /-! ## The operators over the lifter's values
 
 The lifter's value for an operator's result, from its operands' (`RvLift.Isa.Op1`, `Op2`: the
@@ -408,8 +436,15 @@ def _root_.RvLift.Isa.Op2.sym (b : B) : Op2 → Sym → Sym → Option (B × Sym
     | .addw => (b.add x y).bind fun p => p.1.shlSar 0 0 p.2
     | .subw => (b.sub x y).bind fun p => p.1.shlSar 0 0 p.2
     | _ => none
-  | .m _, _, _ => none
-  | .mw _, _, _ => none
+  | .m op, x, y =>
+    match op with
+    | .mul => b.mul x y
+    | .mulhu => b.mulhu x y
+    | _ => none
+  | .mw op, x, y =>
+    match op with
+    | .mulw => (b.mul x y).bind fun p => p.1.shlSar 0 0 p.2
+    | _ => none
 
 /-- Write `rd`, then go to `pc'`. -/
 def St.wrTo (σ : St) (rd : Reg) (b : B) (y : Sym) (pc' : Word) : St :=
