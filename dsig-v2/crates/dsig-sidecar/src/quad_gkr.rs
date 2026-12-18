@@ -1280,6 +1280,7 @@ pub(crate) fn prove_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>(
     }
     // Every layer's values from the input: on the device inside an accelerator scope (they stay
     // there), on the host otherwise. The circuit holds iff the output layer vanishes.
+    let mut phase = crate::sidecar::Phases::new();
     let (mut host, mut device, layer_vals);
     let tables: &mut dyn LayerTables<S> = match crate::accel::active() {
         Some(accel) => {
@@ -1299,6 +1300,7 @@ pub(crate) fn prove_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>(
             &mut host
         }
     };
+    phase.mark("tables");
 
     let r0: Vec<S> = (0..layers[0].log_out()).map(|_| S::sample_transcript(t)).collect();
     let mut cur_p = r0;
@@ -1392,6 +1394,7 @@ pub(crate) fn prove_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>(
         cur_claim = next_alpha * y_u + next_beta * y_v;
     }
 
+    phase.mark("layers");
     let log_ins: Vec<usize> = layers.iter().map(|l| l.log_in()).collect();
     let final_claim = build_final_linear_claim(
         input,
@@ -1405,6 +1408,8 @@ pub(crate) fn prove_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>(
         &relations,
         t,
     );
+    phase.mark("claim");
+    phase.print_as(|| format!("gkr d={d}"));
     Ok((QuadGkrProof { layers: layer_proofs }, final_claim))
 }
 

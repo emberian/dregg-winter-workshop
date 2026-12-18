@@ -461,16 +461,18 @@ impl<'a, B: PrimeField> QuadLayerOps<B> for LayerView<'a, B> {
         let tmpl = self.tmpl;
         let no_words = || GkrError::Accelerator("a field without device words".into());
         let mut others: Vec<B> = Vec::new();
+        // Each distinct coefficient's index, keyed by its words (a circuit has thousands).
+        let mut index: std::collections::HashMap<Vec<u64>, u32> = std::collections::HashMap::new();
         let mut code = |c: Coeff<B>| -> u32 {
             match c {
                 Coeff::One => 0,
                 Coeff::NegOne => 1,
                 Coeff::Other(x) => {
-                    let i = others.iter().position(|&y| y == x).unwrap_or_else(|| {
+                    let key = B::device_words(std::slice::from_ref(&x)).map(<[u64]>::to_vec).unwrap_or_default();
+                    2 + *index.entry(key).or_insert_with(|| {
                         others.push(x);
-                        others.len() - 1
-                    });
-                    2 + i as u32
+                        (others.len() - 1) as u32
+                    })
                 }
             }
         };
