@@ -1,5 +1,6 @@
 import PanZk.Zkvm.TransparentClosingSpec
 import Dsig.Verifier.ClaimBatchSpec
+import PanZk.Zkvm.TransparentClosingTiling
 
 /-! # The closing step's acceptance is the claim batch's
 
@@ -24,7 +25,13 @@ checks the degree-two rounds as `Sumcheck.verifyQuad` does, on messages
   value, as linear claims on the committed table through `L.linClaim`), the
   strategy `quadProver` on the absorbed round messages and the reduced value
   `e` absorbed after them. These are the pairs `claim_batch_sound` and
-  `ClaimBatchSpec.shape_claim_batch_sound` bound. -/
+  `ClaimBatchSpec.shape_claim_batch_sound` bound.
+* `closing_accepts_iff`: for parameters `Closing.ok` accepts, the closing
+  step's program accepts exactly when `Checks` holds with the tiling weight
+  of the layout the parameters spell (`TransparentClosingTiling.layout`);
+  `closing_accepts_batch`: an accepted closing step gives `batchAccepts` on
+  the exported claims, with `TransparentClosingTiling.layout_wf` and
+  `claims_length` the other hypotheses of `shape_claim_batch_sound`. -/
 
 namespace PanZk.Zkvm.TransparentClosingBatch
 
@@ -158,6 +165,44 @@ theorem closing_batchAccepts (C : Closing) (L : Dsig.Verifier.ClaimBatchSpec.Sha
   rw [hw, heq]
   exact LawfulCommRing.mul_comm _ _
 
-#assert_std_axioms scRun_quad verifyQuad_scRun closing_batchAccepts
+/-! ## The closing step's meaning -/
+
+open PanZk.Zkvm.TransparentVmSpec (accepts_iff inv_init)
+open PanZk.Zkvm.TransparentClosingTiling (layout closingTiling ok_claims layout_wf)
+
+/-- **What the closing step's acceptance means.** For parameters `Closing.ok`
+accepts (the emitter builds no closing step otherwise), the program built for
+the closing step from the duplex position `cur` and the exports position
+`epos` accepts on streams `S` exactly when `Checks` holds with the tiling
+weight `Shape.weight` of the layout the parameters spell. -/
+theorem closing_accepts_iff (C : Closing) (hok : C.ok = true) (cur : Cursor) (epos : Nat) :
+    accepts ((closing C).run { cur, epos }).2.prog S ↔
+      Checks S C (fun z ρ => (layout C).weight z ρ) cur.apos cur.sblocks epos :=
+  accepts_iff _ cur epos
+    (closing_spec (inv_init cur epos) C (by have := ok_claims hok; omega) (closingTiling S C hok)).1
+
+/-- **An accepted closing step is an accepting claim batch.** The claims the
+runs exported, as linear claims on the committed table of the layout
+`layout C`, are accepted by `ClaimBatch.batchAccepts` at the transcript's
+`(γ, ρ)` with the strategy of its absorbed round messages and its absorbed
+reduced value: a pair of the set `ClaimBatchSpec.shape_claim_batch_sound`
+bounds, whose remaining hypotheses are `layout_wf` and `claims_length`. -/
+theorem closing_accepts_batch (C : Closing) (hok : C.ok = true) (cur : Cursor) (epos : Nat)
+    (h : accepts ((closing C).run { cur, epos }).2.prog S) :
+    ClaimBatch.batchAccepts ((claims S C).map (layout C).linClaim)
+      (fun _ => quadProver (rlc (gam S cur.sblocks) (vals S C cur.apos)) (msgs S C cur.apos)
+        (roundCh S (cur.sblocks + 1)))
+      (fun _ _ => ePt S C cur.apos) (gam S cur.sblocks) (pt S C cur.sblocks) = true :=
+  closing_batchAccepts C (layout C) ((closing_accepts_iff C hok cur epos).mp h)
+
+/-- Every exported claim's point is over the logical table's variables. -/
+theorem claims_length (C : Closing) : ∀ c ∈ claims S C, c.1.length = (layout C).bitVars := by
+  intro c hc
+  simp only [claims, List.mem_map, List.mem_range] at hc
+  obtain ⟨k, -, rfl⟩ := hc
+  simp [claimPt, layout]
+
+#assert_std_axioms scRun_quad verifyQuad_scRun closing_batchAccepts closing_accepts_iff closing_accepts_batch
+  claims_length
 
 end PanZk.Zkvm.TransparentClosingBatch
