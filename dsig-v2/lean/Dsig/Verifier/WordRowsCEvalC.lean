@@ -116,12 +116,12 @@ theorem profiles_eq (t : List F) (rJ : List F) (hJ : vec env.x 0 6 = rJ) :
 omit hw in
 /-- **A row's compiled constants are `WordRowsBlocks.rowConst`** of the decoded row. -/
 theorem rowConstAt_eq (sides rJ : List F) (hJ : vec env.x 0 6 = rJ) (sb : UInt64)
-    (hS : SidesAt (env := env) sb.toNat sides) (nOps nW : Nat) (a i : UInt64) (an n : Nat) (ha : a.toNat = an)
-    (hT : TableOk env.w nOps nW an n) (hi : i.toNat < n) :
+    (hS : SidesAt (env := env) sb.toNat sides) (a i : UInt64) (an n : Nat) (ha : a.toNat = an)
+    (hT : an < 2 ^ 40 ∧ n < 2 ^ 40 ∧ wd env.w (an + 1) < 2 ^ 40) (hi : i.toNat < n) :
     (rowConstAt (H := Model env) sb a i : F) = rowConst sides (rowAt env.w an i.toNat) rJ := by
   have han : an < 2 ^ 40 := hT.1
   have hn : n < 2 ^ 40 := hT.2.1
-  have b1 := hT.2.2.1
+  have b1 := hT.2.2
   unfold rowConstAt
   rw [sum_eq, show (3 : UInt64).toNat = 3 from rfl]
   unfold rowConst
@@ -140,14 +140,17 @@ theorem rowConstAt_eq (sides rJ : List F) (hJ : vec env.x 0 6 = rJ) (sb : UInt64
   rw [rd_toNat _ (wd env.w (an + 1) + 3 * i.toNat + s) (by
     simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h1, xs]; omega)]
 
+omit hw in
+/-- A template's row has the constants of the flat-table reading of its header. -/
+theorem rowConst_templ (sides rJ : List F) (a N i : Nat) :
+    rowConst sides (templRowAt env.w a N i) rJ = rowConst sides (rowAt env.w a i) rJ := by
+  unfold rowConst
+  exact sumTo_congr 3 fun s hs => by
+    rcases (show s = 0 ∨ s = 1 ∨ s = 2 by omega) with rfl | rfl | rfl <;> rfl
+
 end words
 
 /-! ## Sums of zeros -/
-
-theorem sumList_zeros {α : Type} (l : List α) : sumList (l.map fun _ => (zero : F)) = zero := by
-  induction l with
-  | nil => rfl
-  | cons a l ih => show add zero (sumList (l.map fun _ => (zero : F))) = zero; rw [ih, zero_add]
 
 theorem rowSum_zero (sides : List F) (R : Row) : rowSum sides R (fun _ => zero) = zero := by
   unfold rowSum
@@ -210,8 +213,9 @@ theorem flatConst_eq (rJ rI sides : List F) (hp : PointC (env := env) rJ rI side
     have hrow : (decode env.w).flat.getD k {} = rowAt env.w (wd env.w 5) k := by
       simp [decode, tableAt, hk2]
     rw [hrow]
-    exact Eq.trans (rowConstAt_eq sides rJ (hp.sliceJ hR56) _ (hp.sidesAt hR56 _ h6) _ _ (rd (Model env) 5)
-      (UInt64.ofNat k) (wd env.w 5) (wd env.w 2) (rd_toNat 5 5 rfl) hT0 (by rw [xk]; exact hk2)) (by rw [xk])
+    exact Eq.trans (rowConstAt_eq sides rJ (hp.sliceJ hR56) _ (hp.sidesAt hR56 _ h6) (rd (Model env) 5)
+      (UInt64.ofNat k) (wd env.w 5) (wd env.w 2) (rd_toNat 5 5 rfl) ⟨hT0.1, hT0.2.1, hT0.2.2.1⟩
+      (by rw [xk]; exact hk2)) (by rw [xk])
 
 /-- **A block's compiled `.index` bit weight is `Block.indexW`** at bit `src`, read with the
 profiles at `pb ..` of the scratch list. -/
@@ -233,52 +237,86 @@ theorem indexWAt_eq (rJ rI sides : List F) (hp : PointC (env := env) rJ rI sides
   have hnR := rd_toNat (env := env) _ _ (hrN 2 (by decide))
   have hoR := rd_toNat (env := env) _ _ (hrN 3 (by decide))
   simp only [UInt64.reduceToNat] at hnR hoR
-  unfold indexWAt Block.indexW
-  rw [sumEq_eq, rd_toNat a _ ha]
-  simp only [blockAt, tableAt, List.length_map, List.length_range]
-  apply sumTo_congr
-  intro k hk
-  have xk : (UInt64.ofNat k).toNat = k := u_ofNat (by have := hT0.2.1; omega)
-  rw [mul_comm, xk, hp.sliceI hR56 _ _ 0 tv.toNat (by rfl) rfl (by omega)]
-  simp only [List.drop_zero]
-  congr 1
-  have hrow : ((List.range (wd env.w (wd env.w (wd env.w 6 + 5 * b + 4)))).map
-      (rowAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)))).getD k {} =
-      rowAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)) k := by simp [hk]
-  rw [hrow]
-  refine Eq.trans (rowFold_eq sides _ (hp.sidesAt hR56 _ h6) _ _ a (UInt64.ofNat k)
-    _ _ ha hT0 (by rw [xk]; exact hk) _ _ ?_) (by rw [xk])
-  intro acc kk idx u hw1 ho hidx hu2 hu1
-  have hcU : termWord (Model env) a kk < rd (Model env) (r + 2) := by
-    rw [UInt64.lt_iff_toNat_lt, hw1, hnR]; exact hu1
-  have ek : (rd (Model env) (r + 3) + 3 * termWord (Model env) a kk).toNat =
-      wd env.w (wd env.w 6 + 5 * b + 3) + 3 * u.1 := by
-    have := hB.2.2.1
-    simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, hoR, hw1]; omega
-  have hkind := rd_toNat (env := env) _ _ ek
-  have href : ((List.range (wd env.w (wd env.w 6 + 5 * b + 2))).map
-      (refAt env.w (wd env.w (wd env.w 6 + 5 * b + 3))))[u.1]? =
-      some (refAt env.w (wd env.w (wd env.w 6 + 5 * b + 3)) u.1) := by simp [hu1]
-  rw [href]
-  have hk1 := (hB.2.2.2.2.2 u.1 hu1).1
-  by_cases h1 : wd env.w (wd env.w (wd env.w 6 + 5 * b + 3) + 3 * u.1) = 1
-  · have hcond : (decide (termWord (Model env) a kk < rd (Model env) (r + 2)) &&
-        rd (Model env) (rd (Model env) (r + 3) + 3 * termWord (Model env) a kk) == 1) = true := by
-      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
-      exact ⟨hcU, UInt64.toNat_inj.mp (by rw [hkind, h1]; rfl)⟩
-    simp only [hcond, ↓reduceIte, refAt, h1, Nat.one_ne_zero, add_def, get_def]
-    have hP1 := hP.1
-    rw [show (pb + 64 * termOp (Model env) a kk + src).toNat = pb.toNat + 64 * idx + src.toNat by
-      simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, ho]; omega,
-      hP.2 idx hidx src.toNat hs, hu2]
-  · have h0 : wd env.w (wd env.w (wd env.w 6 + 5 * b + 3) + 3 * u.1) = 0 := by omega
-    have hcond : ¬ (decide (termWord (Model env) a kk < rd (Model env) (r + 2)) &&
-        rd (Model env) (rd (Model env) (r + 3) + 3 * termWord (Model env) a kk) == 1) = true := by
-      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, not_and]
-      intro _ e; apply h1; rw [← hkind, e]; rfl
-    rw [ite_eq_right_of_not hcond]
-    simp only [refAt, h0, ↓reduceIte]
-    rw [add_zero]
+  have hS := hp.sidesAt hR56 _ h6
+  have hP1 := hP.1
+  generalize hA : wd env.w (wd env.w 6 + 5 * b + 4) = A at ha hT0
+  unfold Block.indexW
+  simp only [blockAt, hA]
+  rw [templAt_length, templ_rows_sum env.w _ _ _ (fun c hc => templOk_entries hT0 c hc)]
+  unfold indexWAt
+  rw [loop_eq, hnR]
+  suffices h : ∀ m, m ≤ wd env.w (wd env.w 6 + 5 * b + 2) →
+      (List.range m).foldl (fun acc k =>
+        if rd (Model env) (rd (Model env) (r + 3) + 3 * UInt64.ofNat k) == 1 then
+          groupFold (H := Model env) a (UInt64.ofNat k) (fun acc e => entryAdd (6 + rowVarsOf (Model env)) tv e acc
+            (Ops.get t (pb + 64 * rd (Model env) (e + 2) + src))) acc
+        else acc) (WordRowsC.zero : Model env) =
+      sumTo (fun c => sumList ((groupAt env.w A c).map fun e =>
+        mul (eqVec (rI.take tv.toNat) e.1) (mul (sideW sides e.2.1)
+          (match ((List.range (wd env.w (wd env.w 6 + 5 * b + 2))).map
+              (refAt env.w (wd env.w (wd env.w 6 + 5 * b + 3))))[(c, e.2.2).1]? with
+            | some .index => srcW (c, e.2.2).2 src.toNat rJ
+            | _ => zero)))) m from h _ (Nat.le_refl _)
+  intro m
+  induction m with
+  | zero => intro _; rfl
+  | succ m ih =>
+    intro hm
+    rw [List.range_succ, List.foldl_append, ih (by omega)]
+    simp only [List.foldl_cons, List.foldl_nil]
+    show _ = add _ _
+    have xm : (UInt64.ofNat m).toNat = m := u_ofNat (by have := hB.2.1; omega)
+    have ek : (rd (Model env) (r + 3) + 3 * UInt64.ofNat m).toNat = wd env.w (wd env.w 6 + 5 * b + 3) + 3 * m := by
+      have := hB.2.2.1
+      simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, hoR, xm]; omega
+    have hkind := rd_toNat (env := env) _ _ ek
+    have href : ((List.range (wd env.w (wd env.w 6 + 5 * b + 2))).map
+        (refAt env.w (wd env.w (wd env.w 6 + 5 * b + 3))))[m]? =
+        some (refAt env.w (wd env.w (wd env.w 6 + 5 * b + 3)) m) := by
+      simp [show m < wd env.w (wd env.w 6 + 5 * b + 2) by omega]
+    simp only [href]
+    have hk1 := (hB.2.2.2.2.2 m (by omega)).1
+    by_cases h1 : wd env.w (wd env.w (wd env.w 6 + 5 * b + 3) + 3 * m) = 1
+    · have hcond : (rd (Model env) (rd (Model env) (r + 3) + 3 * UInt64.ofNat m) == 1) = true := by
+        rw [beq_iff_eq]; exact UInt64.toNat_inj.mp (by rw [hkind, h1]; rfl)
+      rw [ite_eq_left_of hcond]
+      simp only [refAt, h1, Nat.one_ne_zero, ↓reduceIte]
+      rw [groupFold_eq a (UInt64.ofNat m) A ha hT0 (by rw [xm]; omega) hB.2.1 _ (fun k =>
+          mul (eqVec (rI.take tv.toNat) (wd env.w (entryAt env.w A m k)))
+            (mul (sideW sides (wd env.w (entryAt env.w A m k + 1)))
+              (srcW (wd env.w (wd env.w 4 + wd env.w (entryAt env.w A m k + 2))) src.toNat rJ))) ?_]
+      · rw [xm]
+        congr 1
+        unfold groupAt
+        rw [List.map_map, sumList_range]
+        rfl
+      · intro acc e k hk he
+        rw [xm] at hk he
+        obtain ⟨hrow, hside, hop⟩ := (hT0.2.2.2.2.2 m (by omega)).2.2 k hk
+        have hE := hT0.2.2.2.2.1
+        have er : (rd (Model env) e).toNat = wd env.w (entryAt env.w A m k) := rd_toNat _ _ he
+        have e1 : (e + 1).toNat = entryAt env.w A m k + 1 := by
+          rw [UInt64.toNat_add, he]; unfold entryAt at he ⊢; simp only [UInt64.reduceToNat]
+          have := hT0.2.2.2.2.2 m (by omega); omega
+        have e2 : (e + 2).toNat = entryAt env.w A m k + 2 := by
+          rw [UInt64.toNat_add, he]; unfold entryAt at he ⊢; simp only [UInt64.reduceToNat]
+          have := hT0.2.2.2.2.2 m (by omega); omega
+        have es := rd_toNat (env := env) _ _ e1
+        have eop := rd_toNat (env := env) _ _ e2
+        unfold entryAdd
+        simp only [addEqMul_def, mul_def, coord_def, get_def]
+        rw [u_add (by rw [es]; have := hS.1; omega), es, hS.2 _ hside,
+          show (pb + 64 * rd (Model env) (e + 2) + src).toNat = pb.toNat + 64 * wd env.w (entryAt env.w A m k + 2) + src.toNat by
+            simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, eop]; omega,
+          hP.2 _ hop src.toNat hs, er, hp.sliceI hR56 _ _ 0 tv.toNat (by rfl) rfl (by omega)]
+        simp only [List.drop_zero, sideW]
+        rw [mul_comm]
+    · have h0 : wd env.w (wd env.w (wd env.w 6 + 5 * b + 3) + 3 * m) = 0 := by omega
+      have hcond : ¬ (rd (Model env) (rd (Model env) (r + 3) + 3 * UInt64.ofNat m) == 1) = true := by
+        rw [beq_iff_eq]; intro e; apply h1; rw [← hkind, e]; rfl
+      rw [ite_eq_right_of_not hcond]
+      simp only [refAt, h0, ↓reduceIte, mul_zero]
+      rw [sumList_zeros, add_zero]
 
 omit hw hrv in
 /-- What `hasIndex` answering `false` says: no code from `c` on is an `.index` one. -/
@@ -322,7 +360,7 @@ theorem blockConst_eq (rJ rI sides : List F) (hp : PointC (env := env) rJ rI sid
   split at hit
   · exact absurd hit (by simp)
   cases hit
-  simp only [Item.vars, blockAt, tableAt, List.length_map, List.length_range] at hvr ⊢
+  simp only [Item.vars, blockAt, templAt, List.length_map, List.length_range] at hvr ⊢
   have hgb : (decode env.w).blocks.getD b default = blockAt env.w b := by
     rw [List.getD_eq_getElem?_getD, decode_block b hb]; rfl
   simp only [WordSys.itemConstAt, hgb]
@@ -366,7 +404,7 @@ theorem blockConst_eq (rJ rI sides : List F) (hp : PointC (env := env) rJ rI sid
       (blockAt env.w b).constBase sides rJ (rI.take tv.toNat) := by
     unfold Block.constBase
     rw [sumEq_eq, hn]
-    simp only [blockAt, tableAt, List.length_map, List.length_range]
+    simp only [blockAt, templAt, List.length_map, List.length_range]
     apply sumTo_congr
     intro k hk
     have xk : (UInt64.ofNat k).toNat = k := u_ofNat (by have := hT0.2.1; omega)
@@ -374,11 +412,11 @@ theorem blockConst_eq (rJ rI sides : List F) (hp : PointC (env := env) rJ rI sid
     simp only [List.drop_zero]
     congr 1
     have hrow : ((List.range (wd env.w (wd env.w (wd env.w 6 + 5 * b + 4)))).map
-        (rowAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)))).getD k {} =
-        rowAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)) k := by simp [hk]
-    rw [hrow]
-    exact Eq.trans (rowConstAt_eq sides rJ (hp.sliceJ hR56) _ (hp.sidesAt hR56 _ h6) _ _ _ (UInt64.ofNat k)
-      _ _ ha hT0 (by rw [xk]; exact hk)) (by rw [xk])
+        (templRowAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)) (wd env.w (wd env.w 6 + 5 * b + 2)))).getD k {} =
+        templRowAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)) (wd env.w (wd env.w 6 + 5 * b + 2)) k := by simp [hk]
+    rw [hrow, rowConst_templ]
+    exact Eq.trans (rowConstAt_eq sides rJ (hp.sliceJ hR56) _ (hp.sidesAt hR56 _ h6) _ (UInt64.ofNat k)
+      _ _ ha ⟨hT0.1, hT0.2.1, hT0.2.2.1⟩ (by rw [xk]; exact hk)) (by rw [xk])
   have hown : (mulz (H := Model env) (sumEq (H := Model env) (rd (Model env) (rd (Model env) (rd (Model env) 6 + 5 * bU + 4))) 6 tv
       (fun tr => rowConstAt (H := Model env) (6 + rowVarsOf (Model env)) (rd (Model env) (rd (Model env) 6 + 5 * bU + 4)) tr))
       (eqPrefix (H := Model env) (6 + tv) iv (rd (Model env) (rd (Model env) 6 + 5 * bU))) : F) =

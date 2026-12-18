@@ -175,8 +175,8 @@ pub(crate) fn receive<A: Algebra>(
     (!arena.failed()).then_some((rho, value))
 }
 
-/// One row table in the layout `WordRowsC`'s module doc fixes: `[n, oC, oO, oT]`, the constants,
-/// the `3 n + 1` term offsets, then each term as its word (or code) and its shift's index.
+/// The flat rows' table in the layout `WordRowsC`'s module doc fixes: `[n, oC, oO, oT]`, the
+/// constants, the `3 n + 1` term offsets, then each term as its word and its shift's index.
 fn push_table(out: &mut Vec<u64>, consts: &[[u64; 3]], row_offs: &[u32], terms: &[crate::word_ops::PackedWordTerm], ops: &[u32]) -> u64 {
     let a = out.len();
     let n = consts.len();
@@ -191,6 +191,44 @@ fn push_table(out: &mut Vec<u64>, consts: &[[u64; 3]], row_offs: &[u32], terms: 
     for t in &terms[..used] {
         let o = ops.binary_search(&t.op).expect("every shift is listed");
         out.extend([t.word_idx as u64, o as u64]);
+    }
+    a as u64
+}
+
+/// A block's template in the layout `WordRowsC`'s module doc fixes: `[n, oC, oG, oE]`, the
+/// constants, the `codes + 1` group offsets, then the entries code by code, each its row, its side
+/// and its shift's index (within a code in row, side and term order). A template with a term whose
+/// code names no reference (which `WordSystem::validate` refuses) is written with `2^40` rows,
+/// which the compiled `wordsOk` refuses, so such a system fails the evaluation.
+fn push_template(out: &mut Vec<u64>, blk: &crate::word_ops::UniformWordBlock, ops: &[u32]) -> u64 {
+    let a = out.len();
+    let n = blk.consts.len();
+    let codes = blk.refs.len();
+    let rows = if n == 0 { 0 } else { 3 * n };
+    let slot = |k: usize| blk.row_offs[k] as usize;
+    let terms = || (0..rows).flat_map(move |k| blk.terms[slot(k)..slot(k + 1)].iter().map(move |t| (k, t)));
+    let named = terms().all(|(_, t)| (t.word_idx as usize) < codes);
+    out.extend([if named { n as u64 } else { 1 << 40 }, 0, 0, 0]);
+    out[a + 1] = out.len() as u64;
+    out.extend(blk.consts.iter().flatten().copied());
+    let mut starts = vec![0usize; codes + 1];
+    for (_, t) in terms().filter(|(_, t)| (t.word_idx as usize) < codes) {
+        starts[t.word_idx as usize + 1] += 1;
+    }
+    for c in 0..codes {
+        starts[c + 1] += starts[c];
+    }
+    out[a + 2] = out.len() as u64;
+    out.extend(starts.iter().map(|&s| s as u64));
+    out[a + 3] = out.len() as u64;
+    let base = out.len();
+    out.resize(base + 3 * starts[codes], 0);
+    let mut next = starts;
+    for (k, t) in terms().filter(|(_, t)| (t.word_idx as usize) < codes) {
+        let o = ops.binary_search(&t.op).expect("every shift is listed");
+        let e = base + 3 * next[t.word_idx as usize];
+        next[t.word_idx as usize] += 1;
+        out[e..e + 3].copy_from_slice(&[(k / 3) as u64, (k % 3) as u64, o as u64]);
     }
     a as u64
 }
@@ -218,7 +256,7 @@ pub(crate) fn words(sys: &WordSystem, lanes: usize) -> Vec<u64> {
                 WordBlockRef::Index => [1, 0, 0],
             });
         }
-        let table = push_table(&mut out, &blk.consts, &blk.row_offs, &blk.terms, &ops);
+        let table = push_template(&mut out, blk, &ops);
         let r = records + 5 * b;
         out[r..r + 5].copy_from_slice(&[blk.count as u64, blk.idx_base as u64, blk.refs.len() as u64, o_refs as u64, table]);
     }
@@ -429,7 +467,7 @@ mod tests {
         sys.push_lin(&lin(&[(0, ShiftOp::Rotr64(7))], 0), &lin(&[], 255), &lin(&[(3, ShiftOp::Id)], 0));
         sys.validate().expect("a valid system");
         #[rustfmt::skip]
-        let lit: [u64; 63] = [
+        let lit: [u64; 64] = [
             4, 4, 2, 1, 8, 12, 37, 0,
             0, 769, 1026, 1797,
             2, 16, 22, 29,
@@ -438,14 +476,27 @@ mod tests {
             1, 0, 2, 1, 0, 3, 3, 0,
             2, 9, 2, 42, 48,
             0, 1, 2, 1, 0, 0,
-            1, 52, 55, 59,
+            1, 52, 55, 58,
             0, 0, 1,
-            0, 1, 2, 2,
-            0, 2, 1, 0,
+            0, 1, 2,
+            0, 0, 2, 0, 1, 0,
         ];
         assert_eq!(words(&sys, 0), lit);
         let ev = WordRowsEval::new(&sys).expect("placed");
         assert_eq!((ev.row_vars(), ev.word_vars()), (2, 2));
+    }
+
+    /// A template term whose code names no reference of its block (a system `validate` refuses)
+    /// is written so that the compiled `wordsOk` refuses the words, and the evaluator is `None`.
+    #[test]
+    fn a_template_code_past_its_references_is_refused() {
+        let lin = |terms: &[(usize, ShiftOp)]| WordLin { terms: terms.to_vec(), constant: 0 };
+        let mut sys = WordSystem::new(4);
+        let mut blk = UniformWordBlock::new(2, 0, vec![WordBlockRef::Affine { off: 0, stride: 1 }]);
+        blk.push_lin(&lin(&[(0, ShiftOp::Id)]), &lin(&[(1, ShiftOp::Id)]), &lin(&[]));
+        sys.push_block(blk);
+        assert!(sys.validate().is_err());
+        assert!(WordRowsEval::new(&sys).is_none());
     }
 
     /// A system shaped like a block-state EVM circuit's uniform blocks (300 blocks of 8 to 15
