@@ -1590,7 +1590,7 @@ mod tests {
         let mut rng = XofRng::from_seed([0xA1; 32]);
         let mut tp = BinTranscript::new(b"channel-test");
         let mut p =
-            SlabProver::commit(layout.clone(), table.to_vec(), BinTarget::Everyday80, b"ch", &mut tp).unwrap();
+            SlabProver::commit(layout.clone(), table.to_vec(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ch", &mut tp).unwrap();
         let proof = match p.run(co, &mut rng, &mut tp) {
             Ok(pr) => pr,
             Err(SlabError::Coprocessor(e)) => return Err(e),
@@ -1599,7 +1599,7 @@ mod tests {
         let opening = p.open(&mut tp).unwrap();
         let mut tv = BinTranscript::new(b"channel-test");
         let mut v =
-            SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"ch", &mut tv).unwrap();
+            SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ch", &mut tv).unwrap();
         match v.run(co, &proof, &mut tv) {
             Ok(()) => {}
             Err(SlabError::Coprocessor(e)) => return Err(e),
@@ -1693,10 +1693,10 @@ mod tests {
         let mut forged = proof.clone();
         forged.emit[0].seg_val ^= BinExt::ONE;
         let mut tp = BinTranscript::new(b"channel-test");
-        let p = SlabProver::commit(layout.clone(), table.clone(), BinTarget::Everyday80, b"ch", &mut tp).unwrap();
+        let p = SlabProver::commit(layout.clone(), table.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ch", &mut tp).unwrap();
         let mut tv = BinTranscript::new(b"channel-test");
         let mut v =
-            SlabVerifier::new(layout.clone(), p.commitment(), BinTarget::Everyday80, b"ch", &mut tv).unwrap();
+            SlabVerifier::new(layout.clone(), p.commitment(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ch", &mut tv).unwrap();
         assert_eq!(v.run(&co, &forged, &mut tv), Err(SlabError::Coprocessor(ChannelError::LinearFinal)));
 
         // All-inactive channel succeeds directly with 0 claims and 0 port proofs, and composes cleanly in a spine.

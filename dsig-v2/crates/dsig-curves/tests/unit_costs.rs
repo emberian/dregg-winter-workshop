@@ -134,7 +134,7 @@ where
     let target = BinTarget::Everyday80;
     let mut t = BinTranscript::new(b"unit-costs");
     let t0 = Instant::now();
-    let mut sp = SlabProver::commit(layout.clone(), words, target, b"stmt", &mut t).unwrap();
+    let mut sp = SlabProver::commit(layout.clone(), words, target, dsig_binfield::Destination::Offchain, b"stmt", &mut t).unwrap();
     let commit_ms = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
     let mut prng = XofRng::from_seed([9; 32]);
@@ -145,7 +145,7 @@ where
     let open_ms = t2.elapsed().as_secs_f64() * 1e3;
     let mut vt = BinTranscript::new(b"unit-costs");
     let t3 = Instant::now();
-    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, b"stmt", &mut vt).unwrap();
+    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, dsig_binfield::Destination::Offchain, b"stmt", &mut vt).unwrap();
     sv.run(co, &proof, &mut vt).unwrap_or_else(|_| panic!("verify coprocessor"));
     sv.finish(&opening, &mut vt).unwrap();
     (commit_ms, co_ms, open_ms, t3.elapsed().as_secs_f64() * 1e3)

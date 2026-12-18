@@ -2518,7 +2518,7 @@ mod word_wiring_tests {
         assert!(ww.holds(&bits_view));
 
         let mut tp = BinTranscript::new(b"test-word-wiring");
-        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"ww", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ww", &mut tp).unwrap();
         let proof = sp.run(&ww, &mut rng, &mut tp).unwrap();
         let opening = sp.open(&mut tp).unwrap();
 
@@ -2532,7 +2532,7 @@ mod word_wiring_tests {
 
         let mut tv = BinTranscript::new(b"test-word-wiring");
         let mut sv =
-            SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"ww", &mut tv).unwrap();
+            SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ww", &mut tv).unwrap();
         sv.run(&ww, &decoded, &mut tv).unwrap();
         sv.finish(&opening, &mut tv).unwrap();
 
@@ -2542,12 +2542,12 @@ mod word_wiring_tests {
         assert!(!ww.holds(&Bits { layout: &layout, words: &bad_copy }));
         let mut tp_bad = BinTranscript::new(b"test-word-wiring-bad-copy");
         let mut sp_bad =
-            SlabProver::commit(layout.clone(), bad_copy, BinTarget::Everyday80, b"ww", &mut tp_bad).unwrap();
+            SlabProver::commit(layout.clone(), bad_copy, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ww", &mut tp_bad).unwrap();
         let bad_proof = sp_bad.run(&ww, &mut rng, &mut tp_bad).unwrap();
         let bad_open = sp_bad.open(&mut tp_bad).unwrap();
         let mut tv_bad = BinTranscript::new(b"test-word-wiring-bad-copy");
         let mut sv_bad =
-            SlabVerifier::new(layout.clone(), &bad_open.commitment, BinTarget::Everyday80, b"ww", &mut tv_bad)
+            SlabVerifier::new(layout.clone(), &bad_open.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ww", &mut tv_bad)
                 .unwrap();
         assert_eq!(sv_bad.run(&ww, &bad_proof, &mut tv_bad), Err(SlabError::Coprocessor(WiringError::Final)));
 
@@ -2556,12 +2556,12 @@ mod word_wiring_tests {
         bad_const[rc.start + 2] ^= 1u64 << 0;
         let mut tp_bad2 = BinTranscript::new(b"test-word-wiring-bad-const");
         let mut sp_bad2 =
-            SlabProver::commit(layout.clone(), bad_const, BinTarget::Everyday80, b"ww", &mut tp_bad2).unwrap();
+            SlabProver::commit(layout.clone(), bad_const, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ww", &mut tp_bad2).unwrap();
         let bad_proof2 = sp_bad2.run(&ww, &mut rng, &mut tp_bad2).unwrap();
         let bad_open2 = sp_bad2.open(&mut tp_bad2).unwrap();
         let mut tv_bad2 = BinTranscript::new(b"test-word-wiring-bad-const");
         let mut sv_bad2 =
-            SlabVerifier::new(layout.clone(), &bad_open2.commitment, BinTarget::Everyday80, b"ww", &mut tv_bad2)
+            SlabVerifier::new(layout.clone(), &bad_open2.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ww", &mut tv_bad2)
                 .unwrap();
         assert_eq!(sv_bad2.run(&ww, &bad_proof2, &mut tv_bad2), Err(SlabError::Coprocessor(WiringError::Final)));
 
@@ -2569,7 +2569,7 @@ mod word_wiring_tests {
         let mut oob = WordWiring::new();
         oob.equal_word(0, layout.words());
         let mut tp_oob = BinTranscript::new(b"test-word-wiring-oob");
-        let mut sp_oob = SlabProver::commit(layout, words, BinTarget::Everyday80, b"ww", &mut tp_oob).unwrap();
+        let mut sp_oob = SlabProver::commit(layout, words, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"ww", &mut tp_oob).unwrap();
         assert_eq!(sp_oob.run(&oob, &mut rng, &mut tp_oob), Err(SlabError::Coprocessor(WiringError::Position)));
     }
 }
@@ -2863,11 +2863,11 @@ mod compact_wiring_tests {
 
         // Transparent mode roundtrip.
         let mut tp = BinTranscript::new(b"compact-transparent");
-        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"cw", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"cw", &mut tp).unwrap();
         let proof = sp.run(&w, &mut rng, &mut tp).unwrap();
         let open = sp.open(&mut tp).unwrap();
         let mut tv = BinTranscript::new(b"compact-transparent");
-        let mut sv = SlabVerifier::new(layout.clone(), &open.commitment, BinTarget::Everyday80, b"cw", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout.clone(), &open.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"cw", &mut tv).unwrap();
         sv.run(&w, &proof, &mut tv).unwrap();
         sv.finish(&open, &mut tv).unwrap();
 
@@ -2912,14 +2912,14 @@ mod block_wiring_tests {
 
     fn prove(layout: &Layout, words: &[u64], w: &Wiring) -> (WiringProof, SlabOpening) {
         let mut t = BinTranscript::new(b"block-wiring");
-        let mut p = SlabProver::commit(layout.clone(), words.to_vec(), TARGET, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(layout.clone(), words.to_vec(), TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         let proof = p.run(w, &mut XofRng::from_seed([3; 32]), &mut t).unwrap();
         (proof, p.open(&mut t).unwrap())
     }
 
     fn verify(layout: &Layout, w: &Wiring, proof: &WiringProof, opening: &SlabOpening) -> Result<(), String> {
         let mut t = BinTranscript::new(b"block-wiring");
-        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         v.run(w, proof, &mut t).map_err(|e| format!("{e:?}"))?;
         v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
     }

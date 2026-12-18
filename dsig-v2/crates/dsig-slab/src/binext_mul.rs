@@ -2433,11 +2433,11 @@ mod tests {
             BinExtSystem::write_slot(&mut words[bx_range.clone()], idx, v);
         }
         let mut tp = BinTranscript::new(b"test-binext-coef");
-        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, b"bx", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"bx", &mut tp).unwrap();
         let proof = sp.run(&co, &mut rng, &mut tp).unwrap();
         let opening = sp.open(&mut tp).unwrap();
         let mut tv = BinTranscript::new(b"test-binext-coef");
-        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Everyday80, b"bx", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"bx", &mut tv).unwrap();
         sv.run(&co, &proof, &mut tv)?;
         sv.finish(&opening, &mut tv).expect("the opening of an honest commitment verifies");
         Ok(())
@@ -2497,7 +2497,7 @@ mod tests {
 
         let t_prove = Instant::now();
         let mut tp = BinTranscript::new(b"test-binext-mul");
-        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"bx", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"bx", &mut tp).unwrap();
         let proof = sp.run(&co, &mut rng, &mut tp).unwrap();
         let ww_proof = sp.run(&ww, &mut rng, &mut tp).unwrap();
         let opening = sp.open(&mut tp).unwrap();
@@ -2512,7 +2512,7 @@ mod tests {
         let t_ver = Instant::now();
         let mut tv = BinTranscript::new(b"test-binext-mul");
         let mut sv =
-            SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"bx", &mut tv).unwrap();
+            SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"bx", &mut tv).unwrap();
         sv.run(&co, &dec, &mut tv).unwrap();
         sv.run(&ww, &ww_proof, &mut tv).unwrap();
         sv.finish(&opening, &mut tv).unwrap();
@@ -2523,12 +2523,12 @@ mod tests {
         let p_prod = co.bit_position(&layout, 6, 137);
         bad_prod[p_prod / 64] ^= 1u64 << (p_prod % 64);
         let mut tp1 = BinTranscript::new(b"bad-prod");
-        let mut sp1 = SlabProver::commit(layout.clone(), bad_prod, BinTarget::Everyday80, b"bx", &mut tp1).unwrap();
+        let mut sp1 = SlabProver::commit(layout.clone(), bad_prod, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"bx", &mut tp1).unwrap();
         let pr1 = sp1.run(&co, &mut rng, &mut tp1).unwrap();
         let op1 = sp1.open(&mut tp1).unwrap();
         let mut tv1 = BinTranscript::new(b"bad-prod");
         let mut sv1 =
-            SlabVerifier::new(layout.clone(), &op1.commitment, BinTarget::Everyday80, b"bx", &mut tv1).unwrap();
+            SlabVerifier::new(layout.clone(), &op1.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"bx", &mut tv1).unwrap();
         assert_eq!(sv1.run(&co, &pr1, &mut tv1), Err(SlabError::Coprocessor(BinExtMulError::OuterFinal)));
 
         // 2. Wrong Frobenius input slot 2 (used under frob=64 and frob=319) -> `OuterFinal` rejection!
@@ -2536,12 +2536,12 @@ mod tests {
         let p_frob = co.bit_position(&layout, 2, 299);
         bad_frob[p_frob / 64] ^= 1u64 << (p_frob % 64);
         let mut tp2 = BinTranscript::new(b"bad-frob");
-        let mut sp2 = SlabProver::commit(layout.clone(), bad_frob, BinTarget::Everyday80, b"bx", &mut tp2).unwrap();
+        let mut sp2 = SlabProver::commit(layout.clone(), bad_frob, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"bx", &mut tp2).unwrap();
         let pr2 = sp2.run(&co, &mut rng, &mut tp2).unwrap();
         let op2 = sp2.open(&mut tp2).unwrap();
         let mut tv2 = BinTranscript::new(b"bad-frob");
         let mut sv2 =
-            SlabVerifier::new(layout.clone(), &op2.commitment, BinTarget::Everyday80, b"bx", &mut tv2).unwrap();
+            SlabVerifier::new(layout.clone(), &op2.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"bx", &mut tv2).unwrap();
         assert_eq!(sv2.run(&co, &pr2, &mut tv2), Err(SlabError::Coprocessor(BinExtMulError::OuterFinal)));
 
         // 3. Nonzero high tail bit in `320..511` (`words 5, 6, 7`) -> `InnerFinal` rejection!
@@ -2551,12 +2551,12 @@ mod tests {
             bad_tail[p_tail / 64] ^= 1u64 << (p_tail % 64);
             let mut tp3 = BinTranscript::new(b"bad-tail");
             let mut sp3 =
-                SlabProver::commit(layout.clone(), bad_tail, BinTarget::Everyday80, b"bx", &mut tp3).unwrap();
+                SlabProver::commit(layout.clone(), bad_tail, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"bx", &mut tp3).unwrap();
             let pr3 = sp3.run(&co, &mut rng, &mut tp3).unwrap();
             let op3 = sp3.open(&mut tp3).unwrap();
             let mut tv3 = BinTranscript::new(b"bad-tail");
             let mut sv3 =
-                SlabVerifier::new(layout.clone(), &op3.commitment, BinTarget::Everyday80, b"bx", &mut tv3).unwrap();
+                SlabVerifier::new(layout.clone(), &op3.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"bx", &mut tv3).unwrap();
             assert_eq!(
                 sv3.run(&co, &pr3, &mut tv3),
                 Err(SlabError::Coprocessor(BinExtMulError::InnerFinal)),
@@ -2614,7 +2614,7 @@ mod tests {
             let t0 = Instant::now();
             let mut tp = BinTranscript::new(b"test-simd-bx");
             let mut sp =
-                SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"sbx", &mut tp).unwrap();
+                SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"sbx", &mut tp).unwrap();
             let proof = sp.run(&co, &mut rng, &mut tp).unwrap();
             let opening = sp.open(&mut tp).unwrap();
             let dt_prove = t0.elapsed();
@@ -2632,7 +2632,7 @@ mod tests {
             let t_v = Instant::now();
             let mut tv = BinTranscript::new(b"test-simd-bx");
             let mut sv =
-                SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"sbx", &mut tv)
+                SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"sbx", &mut tv)
                     .unwrap();
             sv.run(&co, &dec, &mut tv).unwrap();
             sv.finish(&opening, &mut tv).unwrap();
@@ -2647,12 +2647,12 @@ mod tests {
             bad_lane[p_bad / 64] ^= 1u64 << (p_bad % 64);
             let mut tp_bad = BinTranscript::new(b"test-simd-bx-bad");
             let mut sp_bad =
-                SlabProver::commit(layout.clone(), bad_lane, BinTarget::Everyday80, b"sbx", &mut tp_bad).unwrap();
+                SlabProver::commit(layout.clone(), bad_lane, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"sbx", &mut tp_bad).unwrap();
             let bad_proof = sp_bad.run(&co, &mut rng, &mut tp_bad).unwrap();
             let bad_open = sp_bad.open(&mut tp_bad).unwrap();
             let mut tv_bad = BinTranscript::new(b"test-simd-bx-bad");
             let mut sv_bad =
-                SlabVerifier::new(layout.clone(), &bad_open.commitment, BinTarget::Everyday80, b"sbx", &mut tv_bad)
+                SlabVerifier::new(layout.clone(), &bad_open.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"sbx", &mut tv_bad)
                     .unwrap();
             assert_eq!(
                 sv_bad.run(&co, &bad_proof, &mut tv_bad),
@@ -2665,7 +2665,7 @@ mod tests {
             bad_tail[p_tail / 64] ^= 1u64 << (p_tail % 64);
             let mut tp_tail = BinTranscript::new(b"test-simd-bx-tail");
             let mut sp_tail =
-                SlabProver::commit(layout.clone(), bad_tail, BinTarget::Everyday80, b"sbx", &mut tp_tail).unwrap();
+                SlabProver::commit(layout.clone(), bad_tail, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"sbx", &mut tp_tail).unwrap();
             let tail_proof = sp_tail.run(&co, &mut rng, &mut tp_tail).unwrap();
             let tail_open = sp_tail.open(&mut tp_tail).unwrap();
             let mut tv_tail = BinTranscript::new(b"test-simd-bx-tail");
@@ -2673,6 +2673,7 @@ mod tests {
                 layout,
                 &tail_open.commitment,
                 BinTarget::Everyday80,
+                dsig_binfield::Destination::Offchain,
                 b"sbx",
                 &mut tv_tail,
             )

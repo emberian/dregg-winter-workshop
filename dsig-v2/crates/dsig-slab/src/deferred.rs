@@ -126,7 +126,7 @@ use core::convert::Infallible;
 
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::wire::{Reader, Writer};
-use dsig_binfield::{BinDigest, BinExt, BinTarget, BinTranscript};
+use dsig_binfield::{BinDigest, BinExt, BinTarget, BinTranscript, Destination};
 use dsig_field::rng::XofRng;
 
 use crate::arx::{ArxCo, ArxError, ArxProgram, ArxProof};
@@ -705,12 +705,13 @@ pub fn prove_deferred_block(
     steps: &[DeferredStep<'_>],
     context: &[u8],
     target: BinTarget,
+    dest: Destination,
     rng: &mut XofRng,
 ) -> Result<(DeferredBlockProof, DeferredTimes), DeferredError> {
     for (s, &(c, pub_io, witness)) in steps.iter().enumerate() {
         c.check_witness(pub_io, witness).map_err(|e| DeferredError::Step(s, e))?;
     }
-    prove_deferred_block_unchecked(steps, context, target, rng, &mut |_, _| {})
+    prove_deferred_block_unchecked(steps, context, target, dest, rng, &mut |_, _| {})
 }
 
 /// [`prove_deferred_block`] without the witness check, with the table's instance inputs passed
@@ -720,6 +721,7 @@ pub fn prove_deferred_block_unchecked(
     steps: &[DeferredStep<'_>],
     context: &[u8],
     target: BinTarget,
+    dest: Destination,
     rng: &mut XofRng,
     table_inputs: &mut dyn FnMut(usize, &mut [Vec<u64>]),
 ) -> Result<(DeferredBlockProof, DeferredTimes), DeferredError> {
@@ -756,7 +758,7 @@ pub fn prove_deferred_block_unchecked(
     let mut t0 = BinTranscript::new(TABLE_TRANSCRIPT_TAG);
     let tstatement = table_statement(&circuits, &pl, context);
     let mut table =
-        SlabProver::commit(tlayout.clone(), twords, target, &tstatement, &mut t0).map_err(DeferredError::TableSlab)?;
+        SlabProver::commit(tlayout.clone(), twords, target, dest, &tstatement, &mut t0).map_err(DeferredError::TableSlab)?;
     let root = table.commitment().root;
     times.table_commit_ms = clock.ms();
 
@@ -778,7 +780,7 @@ pub fn prove_deferred_block_unchecked(
             }
         }
         let mut t = BinTranscript::new(MAIN_TRANSCRIPT_TAG);
-        let mut prover = SlabProver::commit(plan.layout.clone(), data, target, &statement, &mut t)
+        let mut prover = SlabProver::commit(plan.layout.clone(), data, target, dest, &statement, &mut t)
             .map_err(|e| DeferredError::MainSlab(s, e))?;
         let word = prover.run(&plan.word_co, rng, &mut t).map_err(step_err(s, SlabCircuitError::WordOps))?;
         let mut muls = Vec::with_capacity(plan.mul_cos.len());
@@ -831,6 +833,7 @@ pub fn verify_deferred_block(
     steps: &[(&LoadedSlabCircuit, &[u64])],
     context: &[u8],
     target: BinTarget,
+    dest: Destination,
     proof: &DeferredBlockProof,
 ) -> Result<DeferredTimes, DeferredError> {
     let mut times = DeferredTimes::default();
@@ -852,7 +855,7 @@ pub fn verify_deferred_block(
     let mut t0 = BinTranscript::new(TABLE_TRANSCRIPT_TAG);
     let tstatement = table_statement(&circuits, &pl, context);
     let root = proof.table.opening.commitment.root;
-    let mut table = SlabVerifier::new(tlayout.clone(), &proof.table.opening.commitment, target, &tstatement, &mut t0)
+    let mut table = SlabVerifier::new(tlayout.clone(), &proof.table.opening.commitment, target, dest, &tstatement, &mut t0)
         .map_err(DeferredError::TableSlab)?;
     times.table_commit_ms = clock.ms();
 
@@ -871,7 +874,7 @@ pub fn verify_deferred_block(
         }
         let statement = main_statement(c, pub_io, context, &root, s, steps.len());
         let mut t = BinTranscript::new(MAIN_TRANSCRIPT_TAG);
-        let mut v = SlabVerifier::new(plan.layout.clone(), &mp_proof.opening.commitment, target, &statement, &mut t)
+        let mut v = SlabVerifier::new(plan.layout.clone(), &mp_proof.opening.commitment, target, dest, &statement, &mut t)
             .map_err(|e| DeferredError::MainSlab(s, e))?;
         v.run(&plan.word_co, &mp_proof.word, &mut t).map_err(step_err(s, SlabCircuitError::WordOps))?;
         for (co, p) in plan.mul_cos.iter().zip(&mp_proof.muls) {

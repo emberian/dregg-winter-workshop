@@ -55,14 +55,14 @@ fn fixture(seed: u8) -> Fixture {
 
 fn prove(f: &Fixture, words: Vec<u64>) -> (PointerLinkProof, SlabOpening) {
     let mut t = BinTranscript::new(b"pointer-link-test");
-    let mut p = SlabProver::commit(f.layout.clone(), words, TARGET, b"", &mut t).unwrap();
+    let mut p = SlabProver::commit(f.layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
     let proof = p.run(&f.co, &mut XofRng::from_seed([9; 32]), &mut t).unwrap();
     (proof, p.open(&mut t).unwrap())
 }
 
 fn verify(f: &Fixture, proof: &PointerLinkProof, opening: &SlabOpening) -> Result<(), String> {
     let mut t = BinTranscript::new(b"pointer-link-test");
-    let mut v = SlabVerifier::new(f.layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+    let mut v = SlabVerifier::new(f.layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
     v.run(&f.co, proof, &mut t).map_err(|e| format!("{e:?}"))?;
     v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
 }
@@ -451,12 +451,12 @@ mod records {
 
     fn check_rec(r: &Rec, words: Vec<u64>) -> Result<(), String> {
         let mut t = BinTranscript::new(b"records");
-        let mut p = SlabProver::commit(r.layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(r.layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         let proof = p.run(&r.co, &mut XofRng::from_seed([1; 32]), &mut t).unwrap();
         let opening = p.open(&mut t).unwrap();
         assert_eq!(PointerLinkProof::from_bytes(&proof.to_bytes()).unwrap(), proof);
         let mut t = BinTranscript::new(b"records");
-        let mut v = SlabVerifier::new(r.layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(r.layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         v.run(&r.co, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
         v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
     }
@@ -689,13 +689,13 @@ mod parts {
 
     fn check(f: &Parts, words: Vec<u64>) -> Result<(), String> {
         let mut t = BinTranscript::new(b"parts");
-        let mut p = SlabProver::commit(f.layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let mut p = SlabProver::commit(f.layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         let proof = p.run(&f.co, &mut XofRng::from_seed([1; 32]), &mut t).map_err(|e| format!("{e:?}"))?;
         let opening = p.open(&mut t).unwrap();
         assert_eq!(proof.target_batches.len(), 2);
         assert_eq!(PointerLinkProof::from_bytes(&proof.to_bytes()).unwrap(), proof);
         let mut t = BinTranscript::new(b"parts");
-        let mut v = SlabVerifier::new(f.layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        let mut v = SlabVerifier::new(f.layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
         v.run(&f.co, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
         v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
     }

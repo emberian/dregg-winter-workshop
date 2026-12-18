@@ -778,7 +778,7 @@ pub const STANDARD128: HidingTarget = HidingTarget { qrom_bits: 128, log_qrom_qu
 pub const QROM148: HidingTarget = HidingTarget { qrom_bits: 148, log_qrom_queries: 64, classical_bits: 220, digest_bits: 384, pow_bits: 20 };
 
 /// Security profile selector for hiding binary-slab proofs: maps to [`crate::pcs::BinTarget::Everyday80`]
-/// (`Everyday80`: its own rows at [`crate::pcs_plan::DEFAULT_DESTINATION`], 32-byte digests),
+/// (`Everyday80`: its own rows at the destination its protocol names, 32-byte digests),
 /// [`crate::pcs::BinTarget::Qrom128`] (`Standard128`), or
 /// [`crate::pcs::BinTarget::Qrom148`] (`Qrom148`, `+20`-bit recursive causal-cone headroom) under
 /// uniform coset `BinPcs`.

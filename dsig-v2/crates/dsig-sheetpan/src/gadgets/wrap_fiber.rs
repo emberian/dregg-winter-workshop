@@ -726,7 +726,7 @@ mod tests {
         let run = |w: Vec<u64>| {
             let mut rng = XofRng::from_seed([0x71; 32]);
             let mut tp = BinTranscript::new(b"wrap-fiber");
-            let mut sp = SlabProver::commit(layout.clone(), w, BinTarget::Everyday80, b"w", &mut tp).unwrap();
+            let mut sp = SlabProver::commit(layout.clone(), w, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"w", &mut tp).unwrap();
             let kp = sp.run(&keccak, &mut rng, &mut tp).unwrap();
             let prior = sp.take_claims();
             let uni = UnifiedStepCo { spec: &spec, vk_digest: spec.spec_digest(), dynamic_values: &public, prior_claims: &prior, bound: false };
@@ -743,7 +743,7 @@ mod tests {
                 );
             }
             let mut tv = BinTranscript::new(b"wrap-fiber");
-            let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"w", &mut tv).unwrap();
+            let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"w", &mut tv).unwrap();
             sv.run(&keccak, &kp, &mut tv).unwrap();
             let prior = sv.take_claims();
             let uni = UnifiedStepCo { prior_claims: &prior, ..uni };

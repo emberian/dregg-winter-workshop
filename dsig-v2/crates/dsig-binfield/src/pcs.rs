@@ -479,11 +479,14 @@ impl BinPcsParams {
     /// Sizes the table does not cover are [`BinPcsError::Size`]. The comparison-only
     /// [`BinTarget::Conventional128`] takes the `Classical128` row's shape and sizes its queries by
     /// the conventional accounting. A tier with a row per destination
-    /// ([`BinTarget::rows_by_destination`]) takes its row at
-    /// [`crate::pcs_plan::DEFAULT_DESTINATION`] (the chain rows); a protocol that wants the other
-    /// names it with [`Self::for_destination`] on both sides.
+    /// ([`BinTarget::rows_by_destination`]: `Everyday80`, `Common128`) is [`BinPcsError::Size`]
+    /// here: its row depends on where the proof goes, which its protocol names on both sides with
+    /// [`Self::for_destination`].
     pub fn for_target(bit_vars: usize, target: BinTarget) -> Result<Self, BinPcsError> {
-        Self::for_destination(bit_vars, target, crate::pcs_plan::DEFAULT_DESTINATION)
+        if target.rows_by_destination() {
+            return Err(BinPcsError::Size);
+        }
+        Self::for_destination(bit_vars, target, crate::pcs_plan::Destination::Offchain)
     }
 
     /// The parameters an opening of a `2^bit_vars`-bit table uses at `target` for a proof that
@@ -1235,6 +1238,12 @@ pub trait AcceleratedBinProverState: first_stage::StageCoeffs {
         t: &mut BinTranscript,
         apply_pow: &mut dyn FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
     ) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins), BinPcsError>;
+
+    /// The key under which the accelerator keeps the committed words on its device, for work
+    /// that reads them there instead of sending them again; `None` when it does not.
+    fn device_table(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Explicit hardware accelerator for [`commit`] and [`open`] (no silent CPU fallback when active).
@@ -1400,6 +1409,11 @@ impl BinProverState {
     }
 
     /// The `2^min(depth, height_0)` depth-`depth` Merkle canopy nodes for stage 0.
+    /// [`AcceleratedBinProverState::device_table`] of a device-resident state; `None` on the host.
+    pub fn device_table(&self) -> Option<u64> {
+        self.accel.as_ref().and_then(|accel| accel.with(|a| a.device_table()))
+    }
+
     pub fn stage0_canopy(&self, depth: usize) -> Vec<BinDigest> {
         if let Some(accel) = &self.accel {
             accel.with(|a| a.stage0_canopy(depth))
@@ -4493,7 +4507,7 @@ mod tests {
         let mut rng = SplitMix64::new(3305);
         let (mut full, mut collapsed) = (0, 0);
         for bit_vars in [22usize, 13] {
-            let merged = BinPcsParams::for_target(bit_vars, BinTarget::Everyday80).unwrap();
+            let merged = BinPcsParams::for_destination(bit_vars, BinTarget::Everyday80, crate::pcs_plan::Destination::Chain).unwrap();
             let params = merged.clone().with_encoding(OpeningEncoding::CanopyPaths);
             let words: Vec<u64> = (0..1 << params.word_vars).map(|_| rng.next_u64()).collect();
             let (comm, state) = commit(&params, &words);
@@ -4564,8 +4578,8 @@ mod tests {
     #[test]
     fn a_bound_opening_refuses_a_root_or_parameters_it_was_not_bound_to() {
         let mut rng = SplitMix64::new(3304);
-        let params = BinPcsParams::for_target(13, BinTarget::Everyday80).unwrap();
-        let other = BinPcsParams::for_target(14, BinTarget::Everyday80).unwrap();
+        let params = BinPcsParams::for_destination(13, BinTarget::Everyday80, crate::pcs_plan::Destination::Offchain).unwrap();
+        let other = BinPcsParams::for_destination(14, BinTarget::Everyday80, crate::pcs_plan::Destination::Offchain).unwrap();
         let words: Vec<u64> = (0..1 << params.word_vars).map(|_| rng.next_u64()).collect();
         let (comm, state) = commit(&params, &words);
         let (comm2, _) = commit(&params, &words.iter().map(|w| w ^ 1).collect::<Vec<_>>());
@@ -4588,7 +4602,7 @@ mod tests {
     #[test]
     fn canopy_paths_round_trip_and_each_refusal_is_its_check() {
         let mut rng = SplitMix64::new(3303);
-        let merged = BinPcsParams::for_target(22, BinTarget::Everyday80).unwrap();
+        let merged = BinPcsParams::for_destination(22, BinTarget::Everyday80, crate::pcs_plan::Destination::Chain).unwrap();
         assert!(merged.fold_schedule.len() >= 2, "{:?}", merged.fold_schedule);
         let params = merged.clone().with_encoding(OpeningEncoding::CanopyPaths);
         assert_eq!(params.canonical().unwrap(), params);
@@ -5084,7 +5098,7 @@ mod tests {
     #[test]
     fn canopy_paths_reject_wrong_length_order_fiber_and_sibling() {
         let mut rng = SplitMix64::new(0xCA40_9911);
-        let params = BinPcsParams::for_target(22, BinTarget::Everyday80)
+        let params = BinPcsParams::for_destination(22, BinTarget::Everyday80, crate::pcs_plan::Destination::Chain)
             .unwrap()
             .with_encoding(OpeningEncoding::CanopyPaths);
         let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
@@ -5161,7 +5175,7 @@ mod tests {
     #[test]
     fn bound_opening_alignment_binds_pending_words() {
         let mut rng = SplitMix64::new(0xA116_4BD0);
-        let params = BinPcsParams::for_target(14, BinTarget::Everyday80).unwrap();
+        let params = BinPcsParams::for_destination(14, BinTarget::Everyday80, crate::pcs_plan::Destination::Offchain).unwrap();
         let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
         let (comm, state) = commit(&params, &words);
         let z: Vec<BinExt> = (0..14).map(|_| rand_ext(&mut rng)).collect();

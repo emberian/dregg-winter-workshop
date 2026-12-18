@@ -225,16 +225,16 @@ fn blake3_spine_plain_and_zk_prove_and_reject_tampering() {
     let target = BinTarget::Qrom128;
 
     // 1. Plain `XorAndCo` proof + tamper falsifier checks:
-    let (digest, proof) = prove_blake3_compress(&IV, &secret_block, 0, 3, flags, target, &mut rng).unwrap();
+    let (digest, proof) = prove_blake3_compress(&IV, &secret_block, 0, 3, flags, target, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
     assert_eq!(
         hex_of(&digest),
         "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
     );
-    verify_blake3_compress(&IV, 0, 3, flags, &digest, &proof, target).unwrap();
+    verify_blake3_compress(&IV, 0, 3, flags, &digest, &proof, target, dsig_binfield::Destination::Offchain).unwrap();
 
     let mut bad_digest = digest;
     bad_digest[11] ^= 0x04;
-    let err_plain = verify_blake3_compress(&IV, 0, 3, flags, &bad_digest, &proof, target).unwrap_err();
+    let err_plain = verify_blake3_compress(&IV, 0, 3, flags, &bad_digest, &proof, target, dsig_binfield::Destination::Offchain).unwrap_err();
     assert!(
         err_plain.contains("Outer"),
         "Round-0 Fiat-Shamir binding must reject tampered public digest at the very first sumcheck: {err_plain}"
@@ -242,20 +242,20 @@ fn blake3_spine_plain_and_zk_prove_and_reject_tampering() {
     let mut bad_cv = IV;
     bad_cv[0] ^= 1;
     assert!(
-        verify_blake3_compress(&bad_cv, 0, 3, flags, &digest, &proof, target)
+        verify_blake3_compress(&bad_cv, 0, 3, flags, &digest, &proof, target, dsig_binfield::Destination::Offchain)
             .unwrap_err()
             .contains("Outer"),
         "wrong chaining value must reject in Round-0 sumcheck"
     );
-    assert!(verify_blake3_compress(&IV, 1, 3, flags, &digest, &proof, target).is_err(), "wrong counter must reject");
-    assert!(verify_blake3_compress(&IV, 0, 4, flags, &digest, &proof, target).is_err(), "wrong block_len must reject");
+    assert!(verify_blake3_compress(&IV, 1, 3, flags, &digest, &proof, target, dsig_binfield::Destination::Offchain).is_err(), "wrong counter must reject");
+    assert!(verify_blake3_compress(&IV, 0, 4, flags, &digest, &proof, target, dsig_binfield::Destination::Offchain).is_err(), "wrong block_len must reject");
     assert!(
-        verify_blake3_compress(&IV, 0, 3, flags | KEYED_HASH, &digest, &proof, target).is_err(),
+        verify_blake3_compress(&IV, 0, 3, flags | KEYED_HASH, &digest, &proof, target, dsig_binfield::Destination::Offchain).is_err(),
         "wrong domain flags must reject"
     );
     let mut bad_proof = proof.clone();
     bad_proof.co_proof.finals[0] += BinExt::ONE;
-    assert!(verify_blake3_compress(&IV, 0, 3, flags, &digest, &bad_proof, target).is_err());
+    assert!(verify_blake3_compress(&IV, 0, 3, flags, &digest, &bad_proof, target, dsig_binfield::Destination::Offchain).is_err());
 
     // 2. Zero-knowledge `run_hidden` + `Uniform` proof + tamper falsifier checks:
     let (zk_digest, zk_proof) = prove_blake3_compress_zk(&IV, &secret_block, 0, 3, flags, &mut rng).unwrap();
@@ -442,27 +442,27 @@ fn chacha20_poly1305_aead_spine_plain_and_zk_prove_rfc8439_and_reject_tampering(
     let want_tag: [u8; 16] = unhex("1a e1 0b 59 4f 09 e2 6a 7e 90 2e cb d0 60 06 91").try_into().unwrap();
 
     let (ct, tag, proof) =
-        prove_chacha20_poly1305(&aead_key, &aead_nonce, &aad, sunscreen, target, &mut rng).unwrap();
+        prove_chacha20_poly1305(&aead_key, &aead_nonce, &aad, sunscreen, target, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
     assert_eq!(tag, want_tag);
-    verify_chacha20_poly1305(&aead_nonce, &aad, &ct, &tag, &proof, target).unwrap();
+    verify_chacha20_poly1305(&aead_nonce, &aad, &ct, &tag, &proof, target, dsig_binfield::Destination::Offchain).unwrap();
 
     // Tamper falsifier checks on plain AEAD proof (verifying Round-0 Fiat-Shamir binding rejects
     // at segment 0 `Outer` sumcheck before `Wiring` runs):
     let mut bad_ct = ct.clone();
     bad_ct[50] ^= 0x01;
-    let err_ct = verify_chacha20_poly1305(&aead_nonce, &aad, &bad_ct, &tag, &proof, target).unwrap_err();
+    let err_ct = verify_chacha20_poly1305(&aead_nonce, &aad, &bad_ct, &tag, &proof, target, dsig_binfield::Destination::Offchain).unwrap_err();
     assert!(err_ct.contains("Outer"), "1-bit ciphertext tamper rejected in Round-0 sumcheck: {err_ct}");
     let mut bad_aad = aad.clone();
     bad_aad[3] ^= 0x80;
-    let err_aad = verify_chacha20_poly1305(&aead_nonce, &bad_aad, &ct, &tag, &proof, target).unwrap_err();
+    let err_aad = verify_chacha20_poly1305(&aead_nonce, &bad_aad, &ct, &tag, &proof, target, dsig_binfield::Destination::Offchain).unwrap_err();
     assert!(err_aad.contains("Outer"), "1-bit AAD tamper rejected in Round-0 sumcheck: {err_aad}");
     let mut bad_tag = tag;
     bad_tag[15] ^= 0x01;
-    let err_tag = verify_chacha20_poly1305(&aead_nonce, &aad, &ct, &bad_tag, &proof, target).unwrap_err();
+    let err_tag = verify_chacha20_poly1305(&aead_nonce, &aad, &ct, &bad_tag, &proof, target, dsig_binfield::Destination::Offchain).unwrap_err();
     assert!(err_tag.contains("Outer"), "1-bit Poly1305 tag tamper rejected in Round-0 sumcheck: {err_tag}");
     let mut bad_nonce = aead_nonce;
     bad_nonce[0] ^= 0x01;
-    let err_nonce = verify_chacha20_poly1305(&bad_nonce, &aad, &ct, &tag, &proof, target).unwrap_err();
+    let err_nonce = verify_chacha20_poly1305(&bad_nonce, &aad, &ct, &tag, &proof, target, dsig_binfield::Destination::Offchain).unwrap_err();
     assert!(err_nonce.contains("Outer"), "1-bit nonce tamper rejected in Round-0 sumcheck: {err_nonce}");
 
     // Zero-knowledge `run_hidden` + `Uniform` AEAD proof (32-byte secret message + 12-byte AAD ->

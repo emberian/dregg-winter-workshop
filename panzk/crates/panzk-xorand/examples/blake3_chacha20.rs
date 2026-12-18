@@ -46,10 +46,10 @@ fn bench_blake3(runs: usize) {
     let mut plain_bytes = [0usize; 4];
     for _ in 0..runs {
         let t0 = Instant::now();
-        let (digest, proof) = prove_blake3_compress(&IV, &block, 0, 64, flags, TARGET, &mut rng).unwrap();
+        let (digest, proof) = prove_blake3_compress(&IV, &block, 0, 64, flags, TARGET, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
         plain_prove.push(t0.elapsed());
         let t1 = Instant::now();
-        verify_blake3_compress(&IV, 0, 64, flags, &digest, &proof, TARGET).unwrap();
+        verify_blake3_compress(&IV, 0, 64, flags, &digest, &proof, TARGET, dsig_binfield::Destination::Offchain).unwrap();
         plain_verify.push(t1.elapsed());
         plain_bytes = [
             proof.byte_len(),
@@ -129,10 +129,10 @@ fn bench_chacha20_poly1305(runs: usize) {
     for _ in 0..runs {
         let t0 = Instant::now();
         let (ct, tag, proof) =
-            prove_chacha20_poly1305(&key, &nonce, &aad, &plaintext, TARGET, &mut rng).unwrap();
+            prove_chacha20_poly1305(&key, &nonce, &aad, &plaintext, TARGET, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
         plain_prove.push(t0.elapsed());
         let t1 = Instant::now();
-        verify_chacha20_poly1305(&nonce, &aad, &ct, &tag, &proof, TARGET).unwrap();
+        verify_chacha20_poly1305(&nonce, &aad, &ct, &tag, &proof, TARGET, dsig_binfield::Destination::Offchain).unwrap();
         plain_verify.push(t1.elapsed());
         plain_total = proof.byte_len();
     }

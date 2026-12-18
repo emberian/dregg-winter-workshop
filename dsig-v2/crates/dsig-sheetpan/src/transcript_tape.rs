@@ -1994,13 +1994,13 @@ mod tests {
         let run = |tbl: Vec<u64>| -> Result<(), ()> {
             let mut xrng = XofRng::from_seed([88; 32]);
             let mut tp = BinTranscript::new(b"cw-sqz-uni");
-            let mut sp = SlabProver::commit(layout.clone(), tbl, BinTarget::Everyday80, b"cs", &mut tp).unwrap();
+            let mut sp = SlabProver::commit(layout.clone(), tbl, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"cs", &mut tp).unwrap();
             let uni = UnifiedStepCo { spec: &uni_spec, vk_digest: [0x44; 50], dynamic_values: &[], prior_claims: &[], bound: false };
             let uproof = sp.run(&uni, &mut xrng, &mut tp).unwrap();
             let op = sp.open(&mut tp).unwrap();
 
             let mut tv = BinTranscript::new(b"cw-sqz-uni");
-            let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Everyday80, b"cs", &mut tv).unwrap();
+            let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Chain, b"cs", &mut tv).unwrap();
             sv.run(&uni, &uproof, &mut tv).map_err(|_| ())?;
             sv.finish(&op, &mut tv).map_err(|_| ())
         };

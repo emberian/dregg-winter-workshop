@@ -647,6 +647,7 @@ fn spine_outerlab_multi_coprocessor_simd_self_shout_channel_compresses_opening()
         layout.clone(),
         table.clone(),
         dsig_binfield::BinTarget::Qrom128,
+        dsig_binfield::Destination::Chain,
         b"multi-co",
         &mut ref_tp,
     )

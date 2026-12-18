@@ -16,7 +16,9 @@
 //! profile) have two rows a size, one per [`Destination`], written with the Lean rows
 //! (`Dsig.ConcreteSecurity.EverydayRows`, `Dsig.ConcreteSecurity.CommonRows`) by `cost-model
 //! everyday-rows-write` and `profile-rows-write` ([`everyday_rows`], [`common_rows`]). The other
-//! targets have one row a size and take no notice of the destination.
+//! targets have one row a size and take no notice of the destination. No destination is assumed:
+//! a protocol names its own on both sides ([`BinPcsParams::for_destination`], dsig-slab
+//! `PlanChoice::Table`), and [`BinPcsParams::for_target`] serves only the one-row tiers.
 
 use crate::pcs::{BinPcsError, BinPcsParams, BinTarget};
 
@@ -43,12 +45,7 @@ pub enum Destination {
     Offchain,
 }
 
-/// The destination an opening's plan takes when its protocol names none, transparent
-/// ([`BinPcsParams::for_target`]) and hiding (dsig-slab `PlanChoice::DEFAULT`, Twist's memory)
-/// alike; Lean `defaultDestination`: the chain rows, so an opening is never bigger than the row it
-/// replaces. A protocol whose proofs only a receiver checks natively, and whose prover time matters
-/// more than its bytes, names [`Destination::Offchain`] on both sides
-/// ([`BinPcsParams::for_destination`], `PlanChoice::Table`).
+/// The destination of the callers that do not name one yet; it goes when the last caller moves.
 pub const DEFAULT_DESTINATION: Destination = Destination::Chain;
 
 /// The transparent rows of `target` for `dest`, every size.
@@ -216,6 +213,8 @@ mod tests {
                 let off = plan(n, tier, Destination::Offchain).unwrap();
                 assert_eq!((chain.bit_vars, off.bit_vars, chain.target, off.target), (n, n, tier, tier));
                 assert_eq!(BinPcsParams::for_destination(n, tier, Destination::Chain).unwrap(), BinPcsParams::from_row(chain).unwrap());
+                assert_eq!(BinPcsParams::for_destination(n, tier, Destination::Offchain).unwrap(), BinPcsParams::from_row(off).unwrap());
+                assert_eq!(BinPcsParams::for_target(n, tier), Err(BinPcsError::Size));
             }
             for t in TARGETS {
                 assert_eq!(plan(n, t, Destination::Chain), plan(n, t, Destination::Offchain));

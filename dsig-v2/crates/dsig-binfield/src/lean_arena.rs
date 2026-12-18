@@ -496,7 +496,7 @@ mod tests {
     use super::*;
     use crate::pcs::{BinPcsParams, BoundStatement, commit, open_bound_with_coins, verify_bound};
     use crate::poly::mle_eval_bits;
-    use crate::BinTarget;
+    use crate::{BinTarget, Destination};
     use dsig_field::rng::SplitMix64;
 
     fn rand_ext(rng: &mut SplitMix64) -> BinExt {
@@ -508,14 +508,16 @@ mod tests {
     /// claims, with and without grinding).
     #[test]
     fn compiled_coins_bound_match_the_rust_replay() {
-        for (n, target, k, seed) in [
-            (14usize, BinTarget::Qrom128, 1usize, 1u64),
-            (16, BinTarget::Classical128, 3, 2),
-            (18, BinTarget::Everyday80, 2, 3),
-            (20, BinTarget::Common128, 1, 4),
+        for (n, target, dest, k, seed) in [
+            (14usize, BinTarget::Qrom128, Destination::Offchain, 1usize, 1u64),
+            (16, BinTarget::Classical128, Destination::Offchain, 3, 2),
+            (18, BinTarget::Everyday80, Destination::Chain, 2, 3),
+            (18, BinTarget::Everyday80, Destination::Offchain, 2, 5),
+            (20, BinTarget::Common128, Destination::Chain, 1, 4),
+            (20, BinTarget::Common128, Destination::Offchain, 1, 6),
         ] {
             let mut rng = SplitMix64::new(seed);
-            let params = BinPcsParams::for_target(n, target).expect("a plan-table shape");
+            let params = BinPcsParams::for_destination(n, target, dest).expect("a plan-table shape");
             let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
             let (comm, state) = commit(&params, &words);
             let claims: Vec<(Vec<BinExt>, BinExt)> = (0..k)
@@ -565,11 +567,12 @@ mod tests {
     fn honest_case(
         n: usize,
         target: BinTarget,
+        dest: Destination,
         k: usize,
         seed: u64,
     ) -> (BinPcsParams, crate::pcs::BinCommitment, Vec<(Vec<BinExt>, BinExt)>, BinPcsProof, BinTranscript) {
         let mut rng = SplitMix64::new(seed);
-        let params = BinPcsParams::for_target(n, target).expect("a plan-table shape");
+        let params = BinPcsParams::for_destination(n, target, dest).expect("a plan-table shape");
         let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
         let (comm, state) = commit(&params, &words);
         let claims: Vec<(Vec<BinExt>, BinExt)> = (0..k)
@@ -592,13 +595,13 @@ mod tests {
     /// message, fold term or final coefficient, which the Rust verifier refuses too.
     #[test]
     fn compiled_algebra_agrees_with_the_rust_verifier() {
-        for (n, target, k, seed) in [
-            (14usize, BinTarget::Qrom128, 1usize, 11u64),
-            (16, BinTarget::Classical128, 3, 12),
-            (18, BinTarget::Everyday80, 2, 13),
-            (20, BinTarget::Common128, 1, 14),
+        for (n, target, dest, k, seed) in [
+            (14usize, BinTarget::Qrom128, Destination::Offchain, 1usize, 11u64),
+            (16, BinTarget::Classical128, Destination::Offchain, 3, 12),
+            (18, BinTarget::Everyday80, Destination::Chain, 2, 13),
+            (20, BinTarget::Common128, Destination::Offchain, 1, 14),
         ] {
-            let (params, comm, claims, proof, start) = honest_case(n, target, k, seed);
+            let (params, comm, claims, proof, start) = honest_case(n, target, dest, k, seed);
             let bound = BoundStatement::new(&params, &comm);
             let desc = params.descriptor_words();
             let mut tl = start.clone();
@@ -643,13 +646,13 @@ mod tests {
     /// openings at plan-table shapes and on a list with repeats.
     #[test]
     fn compiled_twiddles_and_query_sort_match_the_rust() {
-        for (n, target, k, seed) in [
-            (14usize, BinTarget::Qrom128, 1usize, 21u64),
-            (16, BinTarget::Classical128, 3, 22),
-            (18, BinTarget::Everyday80, 2, 23),
-            (20, BinTarget::Common128, 1, 24),
+        for (n, target, dest, k, seed) in [
+            (14usize, BinTarget::Qrom128, Destination::Offchain, 1usize, 21u64),
+            (16, BinTarget::Classical128, Destination::Offchain, 3, 22),
+            (18, BinTarget::Everyday80, Destination::Chain, 2, 23),
+            (20, BinTarget::Common128, Destination::Offchain, 1, 24),
         ] {
-            let (params, _comm, claims, proof, start) = honest_case(n, target, k, seed);
+            let (params, _comm, claims, proof, start) = honest_case(n, target, dest, k, seed);
             let desc = params.descriptor_words();
             let mut tl = start.clone();
             let mut a = coins_bound(&desc, &claims, &proof, &mut tl);
@@ -690,7 +693,7 @@ mod tests {
         // A list with repeats, the largest word the code takes and zero.
         let params = BinPcsParams::for_target(14, BinTarget::Qrom128).expect("a plan-table shape");
         let desc = params.descriptor_words();
-        let (_, _, _, proof, start) = honest_case(14, BinTarget::Qrom128, 1, 25);
+        let (_, _, _, proof, start) = honest_case(14, BinTarget::Qrom128, Destination::Offchain, 1, 25);
         let mut t = start.clone();
         let mut a = Arena::new(&desc, &[], &proof, &mut t);
         let list = [7u64, 3, 7, 0, u64::MAX - 1, 3, 12, 0, 7];
