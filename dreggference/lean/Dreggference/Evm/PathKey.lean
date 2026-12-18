@@ -448,6 +448,7 @@ def Expr.avoids (ns : List Nat) : Expr → Bool
   | .keccak ws => ws.avoids ns
   | .load h k => h.avoids ns && k.avoids ns
   | .word d => d.avoids ns
+  | .keccakR h x l => h.avoids ns && x.avoids ns && l.avoids ns
 def Data.avoids (ns : List Nat) : Data → Bool
   | .nil => true
   | .cons w ws => w.avoids ns && ws.avoids ns
@@ -461,6 +462,7 @@ def Store.avoids (ns : List Nat) : Store → Bool
 def Mem.avoids (ns : List Nat) : Mem → Bool
   | .zero | .entry _ => true
   | .write h c _ d => h.avoids ns && c.avoids ns && d.avoids ns
+  | .copy h c _ o l => h.avoids ns && c.avoids ns && o.avoids ns && l.avoids ns
 end
 
 mutual
@@ -503,6 +505,10 @@ theorem Expr.eval_avoids {F : Env} {ob : Nat → U256} {ns : List Nat}
     simp only [Expr.avoids] at hb
     simp only [Expr.eval]
     rw [Data.bytes_avoids h d hb]
+  | .keccakR hm x l, hb => by
+    simp only [Expr.avoids, Bool.and_eq_true] at hb
+    simp only [Expr.eval]
+    rw [Mem.byte_avoids h hm hb.1.1, Expr.eval_avoids h x hb.1.2, Expr.eval_avoids h l hb.2]
 theorem Data.bytes_avoids {F : Env} {ob : Nat → U256} {ns : List Nat}
     (h : ∀ j, j ∉ ns → ob j = F.obs j) :
     ∀ d : Data, d.avoids ns = true → d.bytes { F with obs := ob } = d.bytes F
@@ -553,6 +559,13 @@ theorem Mem.byte_avoids {F : Env} {ob : Nat → U256} {ns : List Nat} (h : ∀ j
     funext j
     simp only [Mem.byte]
     rw [Mem.byte_avoids h hm hb.1.1, Expr.eval_avoids h c hb.1.2, Data.bytes_avoids h d hb.2]
+  | .copy hm c s o l, hb => by
+    simp only [Mem.avoids, Bool.and_eq_true] at hb
+    funext j
+    simp only [Mem.byte]
+    rw [Mem.byte_avoids h hm hb.1.1.1, Expr.eval_avoids h c hb.1.1.2, Expr.eval_avoids h o hb.1.2,
+      Expr.eval_avoids h l hb.2]
+    rfl
 end
 
 /-- Each definition's observation is defined once, and its expression reads neither its own

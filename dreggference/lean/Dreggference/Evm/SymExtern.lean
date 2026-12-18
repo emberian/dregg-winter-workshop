@@ -185,6 +185,87 @@ theorem extcopy_cont {env : Env} {σ : SymState} {k : Tree}
       view_strip]
     rfl
 
+/-- The symbolic state after `EXTCODECOPY` whose code offset or size is a word. -/
+def extcopyPostR (σ : SymState) (rest : List Expr) (dx nx : Expr) : SymState :=
+  { σ with pc := σ.pc + 1, stack := rest, obs := σ.obs + 1
+           mem := .copy σ.mem dx (.rd σ.obs) (.lit 0) nx
+           msize := .afterR σ.msize dx nx }
+
+/-- **`EXTCODECOPY` is its `extcopy` node**, as `extcopy_cont`, for any code offset and size
+words: every frame state that is the symbolic state runs as the node does wherever the node
+describes the run: wherever the bytes the instruction copies are the environment's byte
+observation `Env.rd σ.obs`. Its price, warming, read record and memory growth are Jaune's own
+row's. Who discharges the hypotheses: `hat` the code's decoder (`Reads`), `hσ` the lifter's
+`plainStep`, `hk` the lift of the rest of the code. -/
+theorem extcopyR_cont {env : Env} {σ : SymState} {k : Tree}
+    (hat : PlainOp.At env.ctx.code σ.pc .extcodecopy)
+    {ax dx ox nx : Expr} {rest : List Expr} (hσ : σ.stack = ax :: dx :: ox :: nx :: rest)
+    (hk : Cont env (extcopyPostR σ rest dx nx) k) :
+    Cont env σ (.extcopy [ax, dx, ox, nx] σ.msize σ.obs k) := by
+  intro s hm
+  have hs : s.machine.stack = ax.eval env :: dx.eval env :: ox.eval env :: nx.eval env ::
+      rest.map (Expr.eval env) := by rw [hm.stack, hσ]; rfl
+  have hstep : step ⟨σ.pc, env.ctx, s⟩ = .ok (Step.ofHalt (σ.pc + 1)
+      (PlainOp.stepCore σ.pc env.ctx s .extcodecopy)) := by
+    rw [step_of_next (r := ⟨σ.pc, env.ctx, s⟩) (n := .plain .extcodecopy) hat]; rfl
+  rw [res_ofHalt hstep]
+  have hcore : ∀ pc (u : Frame.State), PlainOp.stepCore pc env.ctx u .extcodecopy =
+      u.liftRead env.ctx.block.rules (extcopyRow.step env.ctx.block.rules env.ctx u.readView) :=
+    fun _ _ => rfl
+  simp only [Tree.run, List.map_cons, List.map_nil, List.getD_cons_succ, List.getD_cons_zero]
+  rw [hcore, hcore]
+  let B : Frame.State := bareCall (strip s) [ax.eval env, dx.eval env, ox.eval env,
+    nx.eval env] (σ.msize.eval env) 0 []
+  have hB : B.machine.stack = ax.eval env :: dx.eval env :: ox.eval env :: nx.eval env :: [] := rfl
+  have hBsz : B.machine.memory.size = s.machine.memory.size := by
+    show (callMem (σ.msize.eval env) 0 []).size = _
+    rw [hm.size]; rfl
+  have hv : B.readView = s.readView := rfl
+  rw [show bareCall (strip s) [ax.eval env, dx.eval env, ox.eval env,
+    nx.eval env] (σ.msize.eval env) 0 [] = B from rfl]
+  unfold Frame.State.liftRead
+  rw [extcopy_closed _ _ _ _ hs, extcopy_closed _ _ _ _ hB, hv, hBsz]
+  have hgB : B.machine.gasLeft = s.machine.gasLeft := rfl
+  rw [hgB]
+  by_cases hg : extcopyCost env.ctx.block.rules env.ctx s.readView (ax.eval env).toAddress
+      s.machine.memory.size ((dx.eval env).toNat) (nx.eval env).toNat ≤ s.machine.gasLeft
+  · simp only [hg, ite_true, Res.cont]
+    have hlen := length_extcopyBytes s.readView (ax.eval env).toAddress (ox.eval env).toNat (nx.eval env).toNat
+    split
+    · rename_i hc
+      have hbytes : extcopyBytes s.readView (ax.eval env).toAddress (ox.eval env).toNat (nx.eval env).toNat = env.rd σ.obs := by
+        have h1 := hc.1
+        simp only [applyReadTouch_withMachine] at h1
+        have h2 := sliceD_write B.machine.memory ((dx.eval env).toNat)
+          (extcopyBytes s.readView (ax.eval env).toAddress (ox.eval env).toNat (nx.eval env).toNat)
+        rw [hlen] at h2
+        exact h2.symm.trans h1
+      refine Res.Agrees.trans_eq (hk _ (Match.applyReadTouch ?_ _ _)) ?_
+      · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+        · rfl
+        · show rest.length ≤ 1024
+          have := hm.len; rw [hσ] at this; simp at this; omega
+        · show mb (s.machine.memory.write (dx.eval env).toNat _) =
+            (Mem.copy σ.mem dx (.rd σ.obs) (.lit 0) nx).byte env
+          rw [hbytes]
+          refine mb_write_copy hm.mem dx (.rd σ.obs) (.lit 0) nx _ hc.2 (fun q _ => ?_)
+          simp only [Src.byte, Expr.eval, toU256_zero_toNat, Nat.zero_add]
+        · show (s.machine.memory.write ((dx.eval env).toNat) _).size = _
+          rw [MemoryEffect.write_size (by rw [hm.size]; exact hm.aligned), hlen, hm.size]
+          rfl
+        · exact MemoryEffect.memorySizeAfterAccess_dvd _ _ hm.aligned
+        · exact hm.store
+        · exact hm.rd
+      · simp only [applyReadTouch_withMachine, B, bareCall, ← strip_applyReadTouch]
+        rfl
+    · exact .off _
+  · simp only [hg, ite_false, Res.cont]
+    refine Res.Agrees.of_eq (congrArg Res.halted ?_)
+    simp only [applyReadTouch_withMachine, view_withMachine, B, bareCall, ← strip_applyReadTouch,
+      view_strip]
+    rfl
+
+
 variable {rest : List U256} {M0 B0 : Memory}
 
 /-- How a halting instruction's body ends on the real and the bare state: both halt with the same

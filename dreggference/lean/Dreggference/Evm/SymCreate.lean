@@ -515,6 +515,170 @@ theorem create_cont {env : Env} {σ : SymState} {op : MessageOp} {m : Nat} (hop 
               (by rw [hmemq, hcp.size, hcpsz]) (by rw [hrdq]; exact hc.2.1) hc)
           · rw [if_neg hc]; exact .off _
 
+/-- The symbolic state after a creation whose init code size is a word. -/
+def createPostR (σ : SymState) (rest : List Expr) (io il : Expr) (i : Nat) : SymState :=
+  { σ with pc := σ.pc + 1, stack := .obs i :: rest, obs := i + 1, rd := some i, called := true
+           msize := σ.msize.growR io il }
+
+/-- A creation's init code offset and size, as the instruction reads them. -/
+theorem createArg_words {env : Env} {op : MessageOp} {m : Nat} (hop : createArity op = some m)
+    {v io il : Expr} {more : List Expr} {args : List Expr}
+    (hargs : args = v :: io :: il :: more) (hn : args.length = m) :
+    callArg op (args.map (·.eval env)) 0 = (io.eval env).toNat ∧
+      callArg op (args.map (·.eval env)) 1 = (il.eval env).toNat := by
+  subst hargs
+  cases op <;> simp only [createArity, Option.some.injEq, reduceCtorEq] at hop <;>
+    simp only [callArg, callInPos, List.map_cons, List.getD_cons_succ, List.getD_cons_zero] <;>
+    exact ⟨trivial, trivial⟩
+
+theorem match_post_createR {env : Env} {σ : SymState} {s t b : Frame.State} {rest : List Expr}
+    {io il : Expr} {i : Nat} (hm : Match env σ s)
+    (hstack : t.machine.stack = b.machine.stack ++ rest.map (Expr.eval env))
+    (hlen : rest.length < 1024) (hmem : mb t.machine.memory = mb s.machine.memory)
+    (hsize : t.machine.memory.size =
+      memorySizeAfterAccesses (σ.msize.eval env) [((io.eval env).toNat, (il.eval env).toNat)])
+    (hrd : t.machine.returnData = env.rd i)
+    (hc : b.machine.stack = [env.obs i] ∧ b.machine.returnData = env.rd i ∧ (env.rd i).length < W) :
+    Match env (createPostR σ rest io il i) t := by
+  obtain ⟨hbs, _, hlt⟩ := hc
+  refine ⟨?_, ?_, hmem.trans hm.mem, ?_, ?_, ?_, ?_⟩
+  · rw [hstack, hbs]; rfl
+  · show rest.length + 1 ≤ 1024; omega
+  · show _ = (σ.msize.growR io il).eval env
+    rw [hsize, Size.eval_growR]; rfl
+  · show 32 ∣ (σ.msize.growR io il).eval env
+    rw [Size.eval_growR]; exact MemoryEffect.memorySizeAfterAccess_dvd _ _ hm.aligned
+  · intro h; cases h
+  · intro j hj
+    cases hj
+    exact ⟨hrd, hlt⟩
+
+/-- **A creation whose init code size is a word is its `callR` node**, as `create_cont`. For `CREATE` and `CREATE2` at the program counter, with the
+operands `args` on top of the symbolic stack and the init code's offset and size literal, every
+frame state that is the symbolic state runs as the node does wherever the node describes the run:
+wherever the status word Jaune pushes (the new address, or zero) is the observation `i` and the
+return data is `Env.rd i` (shorter than `2^256`). The new address, the creator's nonce, the
+endowment, the init code's run and the deposit of the code it returns are Jaune's own. Who
+discharges the hypotheses: `hat` the code's decoder (`Reads`), `hσ`, `hn` and `hargs` the lifter's
+`createStep`, `hk` the lift of the rest of the code. -/
+theorem createR_cont {env : Env} {σ : SymState} {op : MessageOp} {m : Nat} (hop : createArity op = some m)
+    (hat : NextOp.At env.ctx.code σ.pc (.message op))
+    {args rest : List Expr} (hσ : σ.stack = args ++ rest) (hn : args.length = m)
+    {v io il : Expr} {more : List Expr} (hargs : args = v :: io :: il :: more)
+    {i : Nat} {k : Tree} (hk : Cont env (createPostR σ rest io il i) k) :
+    Cont env σ (.callR op args σ.msize σ.mem i k) := by
+  intro s hm
+  obtain ⟨h0, h1⟩ := createArg_words (env := env) hop hargs hn
+  have hm3 : 3 ≤ m := by rw [← hn, hargs]; simp
+  have hs : s.machine.stack = args.map (·.eval env) ++ rest.map (·.eval env) := by
+    rw [hm.stack, hσ, List.map_append]
+  have hroom : rest.length < 1024 := by
+    have := hm.len
+    rw [hσ, List.length_append] at this; omega
+  have hroom' : (rest.map (·.eval env)).length < 1024 := by simpa using hroom
+  let input : Bytes := (List.range (il.eval env).toNat).map fun q => σ.mem.byte env ((io.eval env).toNat + q)
+  have hl : input.length = (il.eval env).toNat := by simp [input]
+  have hR : CallRel (rest.map (·.eval env)) s.machine.memory
+      (callMem (σ.msize.eval env) (callArg op (args.map (·.eval env)) 0)
+        input) s
+      (bareCall (strip s) (args.map (·.eval env)) (σ.msize.eval env) (callArg op (args.map (·.eval env)) 0)
+        input) :=
+    ⟨rfl, rfl, rfl, hs, rfl, rfl, rfl, hm.size, rfl, rfl⟩
+  have hin : ∀ q, q < callArg op (args.map (·.eval env)) 1 →
+      mb s.machine.memory (callArg op (args.map (·.eval env)) 0 + q) =
+        mb (callMem (σ.msize.eval env) (callArg op (args.map (·.eval env)) 0)
+          input) (callArg op (args.map (·.eval env)) 0 + q) := by
+    intro q hq
+    rw [h1] at hq
+    rw [h0, mb_callMem, hl]
+    by_cases hlt : (io.eval env).toNat + q < σ.msize.eval env
+    · rw [if_pos ⟨hlt, by omega, by omega⟩, congrFun hm.mem, Nat.add_sub_cancel_left]
+      simp [input, List.getD_eq_getElem?_getD, List.getElem?_range hq]
+    · rw [if_neg (by omega), mb_of_size_le _ (by rw [hm.size]; omega)]
+  have hlen' : (args.map (·.eval env)).length = m := by rw [List.length_map, hn]
+  have hbs : (bareCall (strip s) (args.map (·.eval env)) (σ.msize.eval env) (callArg op (args.map (·.eval env)) 0)
+      input).machine.stack = args.map (·.eval env) := rfl
+  have hrel := createStep_rel (ctx := env.ctx) hop hR hbs hlen' hroom' hin
+  have hsz : (bareCall (strip s) (args.map (·.eval env)) (σ.msize.eval env) (callArg op (args.map (·.eval env)) 0)
+      input).machine.memory.size = σ.msize.eval env := rfl
+  rw [hsz, h0, h1] at hrel
+  have hstep : step ⟨σ.pc, env.ctx, s⟩ = .ok ((MessageOp.step env.ctx s op).toStep (σ.pc + 1)) := by
+    rw [step_of_next (r := ⟨σ.pc, env.ctx, s⟩) (n := .message op) hat]; rfl
+  simp only [Tree.run]
+  rw [h0, h1]
+  generalize MessageOp.step env.ctx s op = oT at hrel hstep
+  generalize MessageOp.step env.ctx (bareCall (strip s) (args.map (·.eval env)) (σ.msize.eval env)
+    ((io.eval env).toNat) input) op = oB at hrel ⊢
+  cases oT with
+  | done xT =>
+    cases oB with
+    | spawn _ _ => cases xT <;> exact hrel.elim
+    | done xB =>
+      cases xT with
+      | error eT =>
+        cases xB with
+        | ok _ => exact hrel.elim
+        | error eB =>
+          obtain ⟨reason, st⟩ := eT
+          obtain ⟨reason', sb⟩ := eB
+          rw [run_exit (e := .halted reason st) hstep]
+          exact Or.inr (congrArg Res.halted hrel)
+      | ok tT =>
+        cases xB with
+        | error _ => exact hrel.elim
+        | ok tB =>
+          obtain ⟨hR', hbsz, _⟩ := hrel
+          rw [run_next (pc := σ.pc + 1) (s' := tT) hstep]
+          dsimp only
+          by_cases hc : tB.machine.stack = [env.obs i] ∧ tB.machine.returnData = env.rd i ∧
+              (env.rd i).length < W
+          · rw [if_pos hc, ← hR'.strip_eq]
+            exact hk tT (match_post_createR hm hR'.stack hroom hR'.mem (by rw [hR'.size, hbsz])
+              (by rw [hR'.returnData, hc.2.1]) hc)
+          · rw [if_neg hc]; exact .off _
+  | spawn cT pT =>
+    cases oB with
+    | done xB => cases xB <;> exact hrel.elim
+    | spawn cB pB =>
+      rw [run_spawn (pc := σ.pc + 1) hstep]
+      obtain ⟨mT, cpT⟩ := cT
+      obtain ⟨mB, cpB⟩ := cB
+      obtain ⟨hmsg, rfl, hcp, hcps, hcpsz, a, htgt⟩ := hrel
+      simp only at hmsg hcp hcps hcpsz
+      subst hmsg
+      obtain ⟨tgt, nac⟩ := pT
+      simp only at htgt
+      subst htgt
+      dsimp only
+      rw [settled_congr mT hcp.world hcp.substate hcp.trail]
+      generalize settled ⟨mT, cpB⟩ = x
+      cases x with
+      | error f => exact Or.inr rfl
+      | ok r =>
+        have lT : cpT.machine.stack.length < 1024 := by rw [hcp.stack, hcps]; simpa using hroom
+        have lB : cpB.machine.stack.length < 1024 := by rw [hcps]; decide
+        have hT := resume_room env.ctx.block.rules ⟨.create a, nac⟩ r lT lB
+        have hB := resume_room env.ctx.block.rules ⟨.create a, nac⟩ r lB lB
+        simp only [resumeCaller]
+        rw [hT]
+        cases hres : resume env.ctx.block.rules ⟨.create a, nac⟩ cpB r with
+        | error f => exact Or.inr rfl
+        | ok y =>
+          rw [hres] at hB
+          simp only [Except.map, Except.ok.injEq] at hB
+          subst hB
+          obtain ⟨hw, hsub, htr, hg, hsg, hrdq, hstk, hmemq⟩ :=
+            resumedState_create_rel hcp env.ctx.block.rules a nac r
+          simp only [Except.map]
+          by_cases hc : (resumedState env.ctx.block.rules ⟨.create a, nac⟩ cpB r).machine.stack =
+                [env.obs i] ∧
+              (resumedState env.ctx.block.rules ⟨.create a, nac⟩ cpB r).machine.returnData =
+                env.rd i ∧ (env.rd i).length < W
+          · rw [if_pos hc, ← strip_eq_of hw hsub htr hg hsg hrdq]
+            exact hk _ (match_post_createR hm hstk hroom (by rw [hmemq]; exact hcp.mem)
+              (by rw [hmemq, hcp.size, hcpsz]) (by rw [hrdq]; exact hc.2.1) hc)
+          · rw [if_neg hc]; exact .off _
+
 /-- **The lifter's creation is its node.** Whatever `createStep` returns is a `Cont` step. -/
 theorem createStep_cont {env : Env} {σ σ' : SymState} {op : MessageOp} {m : Nat}
     {node : Tree → Tree} (hop : createArity op = some m)
@@ -530,6 +694,9 @@ theorem createStep_cont {env : Env} {σ σ' : SymState} {op : MessageOp} {m : Na
     · rename_i v io is more
       cases h
       exact create_cont hop hat hσ hn rfl hk
+    · rename_i v io il more _
+      cases h
+      exact createR_cont hop hat hσ hn rfl hk
     · cases h
 
 /-! ## The record of a creation -/

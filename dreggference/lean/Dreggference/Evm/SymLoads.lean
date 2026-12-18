@@ -32,6 +32,7 @@ def Expr.loads (env : Env) : Expr → List U256
   | .keccak ws => ws.loads env
   | .load h k => k.eval env :: (h.loads env ++ k.loads env)
   | .word d => d.loads env
+  | .keccakR h x l => h.loads env ++ x.loads env ++ l.loads env
 def Data.loads (env : Env) : Data → List U256
   | .nil => []
   | .cons w ws => w.loads env ++ ws.loads env
@@ -48,12 +49,14 @@ def Mem.loads (env : Env) : Mem → List U256
   | .zero => []
   | .entry _ => []
   | .write h c _ d => h.loads env ++ c.loads env ++ d.loads env
+  | .copy h c _ o l => h.loads env ++ c.loads env ++ o.loads env ++ l.loads env
 end
 
 def Size.loads (env : Env) : Size → List U256
   | .lit _ => []
   | .entry _ => []
   | .after s x _ => s.loads env ++ x.loads env
+  | .afterR s x l => s.loads env ++ x.loads env ++ l.loads env
 
 /-- The keys a list of expressions loads. -/
 def Expr.loadsAll (env : Env) (es : List Expr) : List U256 := es.flatMap (Expr.loads env)
@@ -77,6 +80,14 @@ def Tree.loads (env : Env) : Tree → List U256
   | .stop => []
   | .selfdestruct donee msize => donee.loads env ++ msize.loads env
   | .invalid => []
+  | .growR _ _ _ len s rs k =>
+    len.loads env ++ s.loads env ++ Expr.loadsAll env (rs.map Prod.fst) ++
+      Expr.loadsAll env (rs.map Prod.snd) ++ k.loads env
+  | .logR topics h x l k =>
+    Expr.loadsAll env topics ++ h.loads env ++ x.loads env ++ l.loads env ++ k.loads env
+  | .callR _ args msize h _ k => Expr.loadsAll env args ++ msize.loads env ++ h.loads env ++ k.loads env
+  | .retR h x l => h.loads env ++ x.loads env ++ l.loads env
+  | .revertR h x l => h.loads env ++ x.loads env ++ l.loads env
 
 /-- `σ` agrees with the environment's entry storage at the keys `ks`. -/
 def StoreAt (env : Env) (σ : U256 → U256) (ks : List U256) : Prop := ∀ k ∈ ks, σ k = env.store k
@@ -86,6 +97,14 @@ theorem StoreAt.left {env : Env} {σ : U256 → U256} {a b : List U256} (h : Sto
 
 theorem StoreAt.right {env : Env} {σ : U256 → U256} {a b : List U256} (h : StoreAt env σ (a ++ b)) :
     StoreAt env σ b := fun k hk => h k (List.mem_append_right _ hk)
+
+theorem Src.byte_store (env : Env) (σ : U256 → U256) (s : Src) :
+    s.byte { env with store := σ } = s.byte env := by
+  cases s <;> rfl
+
+theorem Src.count_store (env : Env) (σ : U256 → U256) (s : Src) :
+    s.count { env with store := σ } = s.count env := by
+  cases s <;> rfl
 
 mutual
 /-- **An expression reads the entry storage only at its loads.** -/
@@ -112,6 +131,10 @@ theorem Expr.eval_store (env : Env) (σ : U256 → U256) : ∀ e : Expr, StoreAt
     have hh : StoreAt env σ (hs.loads env) := fun x hx => h x (List.mem_cons_of_mem _ (List.mem_append_left _ hx))
     simp only [Expr.eval, Expr.eval_store env σ k hk]
     exact Store.eval_store env σ hs hh _ (h _ (List.mem_cons_self ..))
+  | .keccakR hm x l, h => by
+    simp only [Expr.loads] at h
+    simp only [Expr.eval, Mem.byte_store env σ hm h.left.left, Expr.eval_store env σ x h.left.right,
+      Expr.eval_store env σ l h.right]
 theorem Data.bytes_store (env : Env) (σ : U256 → U256) : ∀ d : Data, StoreAt env σ (d.loads env) →
     d.bytes { env with store := σ } = d.bytes env
   | .nil, _ => rfl
@@ -147,6 +170,12 @@ theorem Mem.byte_store (env : Env) (σ : U256 → U256) : ∀ h : Mem, StoreAt e
     funext j
     simp only [Mem.byte, Mem.byte_store env σ hm h.left.left, Expr.eval_store env σ c h.left.right,
       Data.bytes_store env σ d h.right]
+  | .copy hm c s o l, h => by
+    simp only [Mem.loads] at h
+    funext j
+    simp only [Mem.byte, Mem.byte_store env σ hm h.left.left.left, Expr.eval_store env σ c h.left.left.right,
+      Expr.eval_store env σ o h.left.right, Expr.eval_store env σ l h.right, Src.count_store]
+    rfl
 end
 
 theorem Size.eval_store (env : Env) (σ : U256 → U256) : ∀ s : Size, StoreAt env σ (s.loads env) →
@@ -156,6 +185,16 @@ theorem Size.eval_store (env : Env) (σ : U256 → U256) : ∀ s : Size, StoreAt
   | .after s x _, h => by
     simp only [Size.loads] at h
     simp only [Size.eval, Size.eval_store env σ s h.left, Expr.eval_store env σ x h.right]
+  | .afterR s x l, h => by
+    simp only [Size.loads] at h
+    simp only [Size.eval, Size.eval_store env σ s h.left.left, Expr.eval_store env σ x h.left.right,
+      Expr.eval_store env σ l h.right]
+
+theorem Mem.range_store (env : Env) (σ : U256 → U256) (h : Mem) (x l : Expr)
+    (hl : StoreAt env σ (h.loads env ++ x.loads env ++ l.loads env)) :
+    Mem.range { env with store := σ } h x l = Mem.range env h x l := by
+  simp only [Mem.range, Mem.byte_store env σ h hl.left.left, Expr.eval_store env σ x hl.left.right,
+    Expr.eval_store env σ l hl.right]
 
 theorem Expr.map_eval_store (env : Env) (σ : U256 → U256) (es : List Expr)
     (h : StoreAt env σ (Expr.loadsAll env es)) :
@@ -233,6 +272,42 @@ theorem Tree.run_store (env : Env) (σ : U256 → U256) :
     simp only [Tree.loads] at h
     simp only [Tree.run, Expr.eval_store env σ donee h.left, Size.eval_store env σ msize h.right]
   | invalid => intro e h; rfl
+  | growR n w b len s rs k ih =>
+    intro e h
+    simp only [Tree.loads] at h
+    have hr : rs.map (fun r => ((r.1.eval { env with store := σ }).toNat, (r.2.eval { env with store := σ }).toNat)) =
+        rs.map (fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat)) := by
+      apply List.map_congr_left
+      intro r hr
+      rw [Expr.eval_store env σ r.1 (fun k hk => h.left.left.right k
+        (List.mem_flatMap.mpr ⟨r.1, List.mem_map_of_mem hr, hk⟩)),
+        Expr.eval_store env σ r.2 (fun k hk => h.left.right k
+        (List.mem_flatMap.mpr ⟨r.2, List.mem_map_of_mem hr, hk⟩))]
+    simp only [Tree.run, Expr.eval_store env σ len h.left.left.left.left,
+      Size.eval_store env σ s h.left.left.left.right, hr, ih _ h.right]
+  | logR ts hm x l k ih =>
+    intro e h
+    simp only [Tree.loads] at h
+    simp only [Tree.run, Expr.map_eval_store env σ ts h.left.left.left.left,
+      Mem.range_store env σ hm x l (fun q hq => by
+        simp only [List.mem_append] at hq
+        rcases hq with (hq | hq) | hq
+        · exact h.left.left.left.right q hq
+        · exact h.left.left.right q hq
+        · exact h.left.right q hq), ih _ h.right]
+  | callR op args msize hm i k ih =>
+    intro e h
+    simp only [Tree.loads] at h
+    simp only [Tree.run, Expr.map_eval_store env σ args h.left.left.left,
+      Size.eval_store env σ msize h.left.left.right, Mem.byte_store env σ hm h.left.right]
+    split
+    · rfl
+    · split <;> simp only [ih _ h.right]
+    · split
+      · rfl
+      · split <;> simp only [ih _ h.right]
+  | retR hm x l => intro e h; simp only [Tree.run, Tree.loads] at h ⊢; rw [Mem.range_store env σ hm x l h]
+  | revertR hm x l => intro e h; simp only [Tree.run, Tree.loads] at h ⊢; rw [Mem.range_store env σ hm x l h]
 
 #assert_std_axioms Expr.eval_store Data.bytes_store Store.eval_store Mem.byte_store Size.eval_store
   Tree.run_store

@@ -285,6 +285,56 @@ theorem revert_cont {env : Env} {σ : SymState} (hat : HaltOp.At env.ctx.code σ
       (.revert (readAt σ.mem x (span (len % W))) (len % W))) :=
   data_cont .reverted .reverted .revert (fun _ => rfl) (fun _ _ => rfl) (fun _ _ _ => rfl) hat hσ
 
+/-- `RETURN` and `REVERT` of a memory range whose length is a word: the range's bytes. -/
+theorem dataR_cont {env : Env} {σ : SymState} {l : HaltOp}
+    (mkExit : Bytes → Frame.State → Frame.Exit) (mkRes : Bytes → Frame.State → Res)
+    (leaf : Mem → Expr → Expr → Tree)
+    (hstep : ∀ s : Frame.State, HaltOp.step env.ctx s l = Frame.Exit.catchHalt (do
+      let (start, s) ← s.popToNat
+      let (size, s) ← s.popToNat
+      let s ← s.chargeGas (s.memoryExpansionCost [(start, size)])
+      let (output, s) := s.readMemory start size
+      return .ok (mkExit output s)))
+    (hres : ∀ out s, Res.of (.ok (mkExit out s)) = mkRes out (strip s))
+    (hleaf : ∀ h x n e, (leaf h x n).run env e = mkRes (Mem.range env h x n) e)
+    (hat : HaltOp.At env.ctx.code σ.pc l)
+    {x len : Expr} {rest : List Expr} (hσ : σ.stack = x :: len :: rest) :
+    Cont env σ (.growR 0 0 0 len σ.msize [(x, len)] (leaf σ.mem x len)) := by
+  intro s hm
+  rw [growR_run, List.map_cons, List.map_nil,
+    show ∀ m a b, expCosts m [(a, b)] = expCost m a b from fun _ _ _ => rfl]
+  simp only [Nat.zero_mul, Nat.zero_add]
+  apply Res.Agrees.of_eq
+  have hs : s.machine.stack = x.eval env :: len.eval env :: rest.map (Expr.eval env) := by
+    rw [hm.stack, hσ]; rfl
+  have he := hstep s
+  simp only [bind, Except.bind, state_popToNat _ hs, Frame.State.withMachine] at he
+  rw [state_popToNat (s := { s with machine := { s.machine with
+    stack := len.eval env :: rest.map (Expr.eval env) } }) rfl] at he
+  simp only [state_chargeGas, Frame.State.withMachine, Frame.State.memoryExpansionCost,
+    expansion_one, hm.size] at he
+  simp only [Tree.run, strip_gasLeft]
+  by_cases hg : expCost (σ.msize.eval env) (x.eval env).toNat (len.eval env).toNat ≤ s.machine.gasLeft
+  · simp only [hg, ite_true, pure, Except.pure, Frame.Exit.catchHalt, Frame.State.readMemory,
+      Machine.readMemory] at he ⊢
+    rw [res_halt (r := ⟨σ.pc, env.ctx, s⟩) hat he, hres, hleaf]
+    congr 1
+    · show (s.machine.memory.read (x.eval env).toNat (len.eval env).toNat).1 = _
+      exact read_of_match_range hm.mem _ _
+  · simp only [hg, ite_false, Frame.Exit.catchHalt] at he ⊢
+    rw [res_halt (r := ⟨σ.pc, env.ctx, s⟩) hat he]
+    try rfl
+
+theorem returnR_cont {env : Env} {σ : SymState} (hat : HaltOp.At env.ctx.code σ.pc .return_)
+    {x len : Expr} {rest : List Expr} (hσ : σ.stack = x :: len :: rest) :
+    Cont env σ (.growR 0 0 0 len σ.msize [(x, len)] (.retR σ.mem x len)) :=
+  dataR_cont .finished .finished .retR (fun _ => rfl) (fun _ _ => rfl) (fun _ _ _ _ => rfl) hat hσ
+
+theorem revertR_cont {env : Env} {σ : SymState} (hat : HaltOp.At env.ctx.code σ.pc .revert)
+    {x len : Expr} {rest : List Expr} (hσ : σ.stack = x :: len :: rest) :
+    Cont env σ (.growR 0 0 0 len σ.msize [(x, len)] (.revertR σ.mem x len)) :=
+  dataR_cont .reverted .reverted .revertR (fun _ => rfl) (fun _ _ => rfl) (fun _ _ _ _ => rfl) hat hσ
+
 /-! ## Logs -/
 
 theorem takeN_spec : ∀ (n : Nat) (more ts rest : List Expr), takeN n more = some (ts, rest) →
@@ -383,6 +433,88 @@ theorem log_cont {env : Env} {σ : SymState} {k : Tree} {n : Fin 5}
     show _ = (setGas (strip s) _).addLog ⟨env.ctx.recipient, topics.map (Expr.eval env),
       (readAt σ.mem x (len % W)).bytes env⟩
     rw [lit_toNat, read_of_match hm.mem]
+    rfl
+
+/-- `LOG` of a memory range whose length is a word. -/
+theorem logR_cont {env : Env} {σ : SymState} {k : Tree} {n : Fin 5}
+    (hat : PlainOp.At env.ctx.code σ.pc (.log n))
+    {x l : Expr} {more topics rest : List Expr} (hσ : σ.stack = x :: l :: more)
+    (hlen : σ.stack.length ≤ 1024)
+    (ht : takeN n.val more = some (topics, rest))
+    (hk : Cont env { σ with pc := σ.pc + 1, stack := rest, msize := .afterR σ.msize x l } k) :
+    Cont env σ (.growR (Gas.log + Gas.logTopic * n.val) 0 Gas.logData l σ.msize [(x, l)]
+      (.logR topics σ.mem x l k)) := by
+  intro s hm
+  rw [growR_run, List.map_cons, List.map_nil,
+    show ∀ m a b, expCosts m [(a, b)] = expCost m a b from fun _ _ _ => rfl]
+  obtain ⟨hmore, htl⟩ := takeN_spec _ _ _ _ ht
+  have hs : s.machine.stack = x.eval env :: l.eval env ::
+      (topics.map (Expr.eval env) ++ rest.map (Expr.eval env)) := by
+    rw [hm.stack, hσ, hmore, List.map_cons, List.map_cons, List.map_append]
+  have hl : rest.length ≤ 1024 := by
+    rw [hσ, hmore] at hlen; simp at hlen; omega
+  have hstep : step ⟨σ.pc, env.ctx, s⟩ = .ok (Step.ofHalt (σ.pc + 1)
+      (s.liftLog (LogRow.step { topics := n } env.ctx s.machine))) := by
+    rw [step_of_next (r := ⟨σ.pc, env.ctx, s⟩) (n := .plain (.log n)) hat]
+    rfl
+  rw [res_ofHalt hstep]
+  have hcost : ∀ m : Machine, m.memory = s.machine.memory →
+      LogRow.cost { topics := n } m (x.eval env).toNat (l.eval env).toNat =
+      Gas.log + Gas.logTopic * n.val + 0 * ceilDiv (l.eval env).toNat 32 + Gas.logData * (l.eval env).toNat +
+        expCost (σ.msize.eval env) (x.eval env).toNat (l.eval env).toNat := by
+    intro m hmm
+    unfold LogRow.cost
+    rw [expansion_one, hmm, hm.size]
+    simp only [Nat.zero_mul, Nat.add_zero]
+    omega
+  simp only [Tree.run]
+  cases hr : LogRow.step { topics := n } env.ctx s.machine with
+  | error e =>
+    obtain ⟨reason, m'⟩ := e
+    simp only [Frame.State.liftLog, hr, Res.cont]
+    rcases LogRow.step_error hr with ⟨_, hshort, _⟩ | ⟨o, sz, tp, rs, hst, _, hlt, _, hout⟩ |
+      ⟨o, sz, tp, rs, hst, _, hle, hstatic, _, hout⟩
+    · rw [hs] at hshort; simp at hshort; omega
+    · rw [hs] at hst
+      injection hst with h1 hst; injection hst with h2 _
+      subst h1 h2
+      rw [hcost s.machine rfl] at hlt
+      rw [strip_gasLeft, ite_eq_right (by intro hc; omega), hout]
+      rfl
+    · rw [hs] at hst
+      injection hst with h1 hst; injection hst with h2 _
+      subst h1 h2
+      rw [hcost s.machine rfl] at hle
+      rw [strip_gasLeft, ite_eq_left hle, hout]
+      simp only [hstatic, ite_true]
+      rfl
+  | ok p =>
+    obtain ⟨m', lg⟩ := p
+    simp only [Frame.State.liftLog, hr, Res.cont]
+    obtain ⟨hstatic, o, sz, tp, rs, hst, htp, hle, hlg, hm'⟩ := LogRow.step_ok hr
+    rw [hs] at hst
+    injection hst with h1 hst; injection hst with h2 hst
+    subst h1 h2
+    have htl' : (topics.map (Expr.eval env)).length = tp.length := by simp [htl, htp]
+    obtain ⟨rfl, rfl⟩ := List.append_inj hst htl'
+    have hc := hcost s.machine rfl
+    rw [hc] at hm'
+    rw [hc] at hle
+    rw [strip_gasLeft, ite_eq_left hle]
+    simp only [hstatic, Bool.false_eq_true, ite_false]
+    subst hm' hlg
+    refine Res.Agrees.trans_eq (hk _ ?hm) ?_
+    case hm =>
+      refine ⟨rfl, by simpa using hl, ?_, ?_, ?_, hm.store, hm.rd⟩
+      · show mb (s.machine.memory.read _ _).2 = _
+        exact (mb_extend _ _ _).trans hm.mem
+      · show memorySizeAfterAccess s.machine.memory.size _ _ = (Size.afterR σ.msize x l).eval env
+        rw [hm.size]; rfl
+      · exact MemoryEffect.memorySizeAfterAccess_dvd _ _ hm.aligned
+    congr 1
+    show _ = (setGas (strip s) _).addLog ⟨env.ctx.recipient, topics.map (Expr.eval env),
+      Mem.range env σ.mem x l⟩
+    rw [read_of_match_range hm.mem]
     rfl
 
 end Dreggference.Evm.Sym

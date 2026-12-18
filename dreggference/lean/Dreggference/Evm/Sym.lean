@@ -260,6 +260,22 @@ def expCharge (n : Nat) : Nat := Gas.exp + Gas.expByte * n
 
 /-! ## Expressions -/
 
+/-- Where a copy into memory (`Mem.copy`) reads its bytes. -/
+inductive Src where
+  /-- The call data, zero past its end (`CALLDATACOPY`). -/
+  | cd
+  /-- The running code, zero past its end (`CODECOPY`). -/
+  | code
+  /-- The return data of the frame's call `j` (`Env.rd j`), zero past its end (`RETURNDATACOPY`;
+  `EXTCODECOPY`'s bytes, an observation of the same table). -/
+  | rd (j : Nat)
+  /-- The return data of call `j` as the call writes it to its output range: only the bytes it
+  has, at most the range's length. -/
+  | out (j : Nat)
+  /-- The memory copied into, as it was before the copy (`MCOPY`). -/
+  | mem
+  deriving DecidableEq, Repr
+
 mutual
 /-- A 256-bit word as a function of the call, of the recipient's storage at frame entry and of the
 words the run observed. -/
@@ -287,6 +303,9 @@ inductive Expr where
   /-- The length of the return data of the frame's call `j` (`Env.rd`), as `RETURNDATASIZE`
   reads it. -/
   | rdsize (j : Nat)
+  /-- Keccak-256 of the `len` bytes of the memory `h` from byte `off` on, both words read as
+  naturals: the hash of a range whose length is not a literal (`Mem.range`). -/
+  | keccakR (h : Mem) (off len : Expr)
 /-- A byte string as a function of the environment, a sequence of pieces of static lengths. -/
 inductive Data where
   | nil
@@ -319,6 +338,10 @@ inductive Mem where
   | entry (b : Nat)
   /-- The bytes of `d` written from byte `base + off` on (`base` read as a natural). -/
   | write (h : Mem) (base : Expr) (off : Nat) (d : Data)
+  /-- The memory `h` with `len` bytes copied to it from byte `dst` on, read from the source `src`
+  from byte `off` on (the three words read as naturals): a copy whose length or source offset is
+  not a literal. `Src.out` writes only the bytes the return data has (`Src.count`). -/
+  | copy (h : Mem) (dst : Expr) (src : Src) (off len : Expr)
 end
 
 /-- What an expression is read against. -/
@@ -335,6 +358,19 @@ structure Env where
   /-- The memory size in bytes of snapshot `b` (`Size.entry`). -/
   msize : Nat → Nat := fun _ => 0
 
+/-- The byte at `i` of a copy's source; `m` is the memory copied into, before the copy. -/
+def Src.byte (env : Env) (m : Nat → UInt8) : Src → Nat → UInt8
+  | .cd, i => env.ctx.calldata.getD i 0
+  | .code, i => env.ctx.code.byteD i
+  | .rd j, i | .out j, i => (env.rd j).getD i 0
+  | .mem, i => m i
+
+/-- How many bytes a copy of `n` bytes from the source writes: `n`, or for a call's output at
+most the bytes its return data has. -/
+def Src.count (env : Env) : Src → Nat → Nat
+  | .out j, n => min n (env.rd j).length
+  | _, n => n
+
 mutual
 def Expr.eval (env : Env) : Expr → U256
   | .lit n => n.toU256
@@ -348,6 +384,8 @@ def Expr.eval (env : Env) : Expr → U256
   | .load h k => h.eval env (k.eval env)
   | .word d => Bytes.toU256 (d.bytes env)
   | .rdsize j => (env.rd j).length.toU256
+  | .keccakR h x l =>
+    Bytes.keccak ((List.range (l.eval env).toNat).map (fun k => h.byte env ((x.eval env).toNat + k)))
 def Data.bytes (env : Env) : Data → Bytes
   | .nil => []
   | .cons w ws => (w.eval env).toBytes ++ ws.bytes env
@@ -368,7 +406,16 @@ def Mem.byte (env : Env) : Mem → Nat → UInt8
     if (c.eval env).toNat + o ≤ j ∧ j < (c.eval env).toNat + o + (d.bytes env).length then
       (d.bytes env).getD (j - ((c.eval env).toNat + o)) 0
     else h.byte env j
+  | .copy h c s o l, j =>
+    if (c.eval env).toNat ≤ j ∧ j < (c.eval env).toNat + s.count env (l.eval env).toNat then
+      s.byte env (h.byte env) ((o.eval env).toNat + (j - (c.eval env).toNat))
+    else h.byte env j
 end
+
+/-- The `len` bytes of the memory from byte `off` on, both words read as naturals: the range a
+`RETURN`, `REVERT`, `LOG`, `KECCAK256` or call input reads at a length that is not a literal. -/
+def Mem.range (env : Env) (h : Mem) (off len : Expr) : Bytes :=
+  (List.range (len.eval env).toNat).map (fun k => h.byte env ((off.eval env).toNat + k))
 
 deriving instance DecidableEq for Expr
 
@@ -379,12 +426,15 @@ inductive Size where
   | entry (b : Nat)
   /-- The size after an access of `len` bytes from the word `off` (`memorySizeAfterAccess`). -/
   | after (s : Size) (off : Expr) (len : Nat)
+  /-- The size after an access of the length word `len` from the word `off`. -/
+  | afterR (s : Size) (off len : Expr)
   deriving DecidableEq
 
 def Size.eval (env : Env) : Size → Nat
   | .lit n => n
   | .entry b => env.msize b
   | .after s x l => memorySizeAfterAccess (s.eval env) (x.eval env).toNat l
+  | .afterR s x l => memorySizeAfterAccess (s.eval env) (x.eval env).toNat (l.eval env).toNat
 
 /-- The size after an access: a literal of a literal size at a literal offset, unchanged by an
 empty access. -/
@@ -394,6 +444,12 @@ def Size.grow (s : Size) (x : Expr) (l : Nat) : Size :=
     match s, x with
     | .lit m, .lit o => .lit (memorySizeAfterAccess m (o % W) l)
     | s, x => .after s x l
+
+/-- The size after an access of the length word `l`: `grow` at a literal length. -/
+def Size.growR (s : Size) (x l : Expr) : Size :=
+  match l with
+  | .lit n => s.grow x (n % W)
+  | l => .afterR s x l
 
 /-- The size after accesses, in order. -/
 def Size.grows (s : Size) : List (Expr × Nat) → Size
@@ -569,6 +625,22 @@ inductive Tree where
   /-- An exceptional halt that no gas avoids: an undefined instruction, or `RETURNDATACOPY` past
   the end of the return data. -/
   | invalid
+  /-- Charge `n`, `w` per 32-byte word and `b` per byte of the length word `len`, and the
+  extension of a memory of size `s` over the ranges `rs` (each an offset word and a length word),
+  in order; too little gas is an exceptional halt. The instructions over a range whose length is
+  not a literal charge with it. -/
+  | growR (n w b : Nat) (len : Expr) (s : Size) (rs : List (Expr × Expr)) (k : Tree)
+  /-- `log` of the memory range `h` from `off`, of the length word `len` (`Mem.range`). -/
+  | logR (topics : List Expr) (h : Mem) (off len : Expr) (k : Tree)
+  /-- `call` whose input is the memory range of `h` at the operation's input offset and size
+  operands (`callArg` 0 and 1), whatever their words: Jaune's own message operation on the bare
+  machine, the status word the observation `i`, the return data `Env.rd i`. What the call writes
+  to its output range follows in the symbolic memory (`Src.out i`). -/
+  | callR (op : MessageOp) (args : List Expr) (msize : Size) (h : Mem) (i : Nat) (k : Tree)
+  /-- Return the memory range of `h` from `off`, of the length word `len`. -/
+  | retR (h : Mem) (off len : Expr)
+  /-- Revert with the memory range of `h` from `off`, of the length word `len`. -/
+  | revertR (h : Mem) (off len : Expr)
 
 /-- A frame state without its stack and memory. -/
 def strip (s : Frame.State) : Frame.State :=
@@ -681,16 +753,43 @@ def Tree.run (env : Env) : Tree → Frame.State → Res
   | .selfdestruct donee msize, e =>
     Res.of (HaltOp.step env.ctx (bareCall e [donee.eval env] (msize.eval env) 0 []) .selfdestruct)
   | .invalid, e => .halted (HaltView.of e)
+  | .growR n w b len s rs k, e =>
+    let l := (len.eval env).toNat
+    let c := n + w * ceilDiv l 32 + b * l +
+      expCosts (s.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
+    if c ≤ e.machine.gasLeft then k.run env (setGas e (e.machine.gasLeft - c))
+    else .halted (HaltView.of e)
+  | .logR topics h x l k, e =>
+    if env.ctx.isStatic then .halted (HaltView.of e)
+    else k.run env (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
+  | .callR op args msize h i k, e =>
+    let vs := args.map (·.eval env)
+    let input := (List.range (callArg op vs 1)).map fun q => h.byte env (callArg op vs 0 + q)
+    let go : Frame.State → Res := fun s =>
+      if s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W then
+        k.run env (strip s)
+      else .off
+    match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) input) op with
+    | .done (.error (_, s)) => .halted (HaltView.of s)
+    | .done (.ok s) => go s
+    | .spawn child p =>
+      match resumeCaller env.ctx.block.rules child p (settled child) with
+      | .error out => Res.of out
+      | .ok s => go s
+  | .retR h x l, e => .finished (Mem.range env h x l) e
+  | .revertR h x l, e => .reverted (Mem.range env h x l) e
 
 /-- A tree without guards, without observing instructions and without `SELFDESTRUCT`: its run is
 never `off` (`Tree.run_ne_off`) and it changes no account but the recipient's storage
 (`Tree.callFree_of_closed`). -/
 def Tree.closed : Tree → Bool
   | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k => k.closed
+  | .growR _ _ _ _ _ _ k | .logR _ _ _ _ k => k.closed
   | .branch _ nz z => nz.closed && z.closed
   | .guard _ _ _ | .eff _ _ _ _ | .extcopy _ _ _ _ | .call _ _ _ _ _ _ _ => false
+  | .callR _ _ _ _ _ _ => false
   | .selfdestruct _ _ => false
-  | .ret _ _ | .revert _ _ | .stop | .invalid => true
+  | .ret _ _ | .revert _ _ | .stop | .invalid | .retR _ _ _ | .revertR _ _ _ => true
 
 /-! ## The symbolic machine -/
 
@@ -774,6 +873,7 @@ def readLit : Mem → Nat → Nat → Data
         let hi := min (off + len) (o + d.size)
         (readLit h off (lo - off)).cat ((d.slice (lo - o) (hi - lo)).cat (readLit h hi (off + len - hi)))
     | _ => Data.mkMem (.write h c o d) (.lit 0) off len .nil
+  | .copy h c s o l, off, len => Data.mkMem (.copy h c s o l) (.lit 0) off len .nil
 
 /-- The bytes `[x, x + len)` of a memory, at a computed offset `x`: zero in the empty memory; the
 bytes of the newest write where it was made at the same offset word and covers the range; else
@@ -897,15 +997,6 @@ def Stuck.Why.lits (stack : List Expr) : Nat → Nat → Stuck.Why
     | .lit _ :: rest => Stuck.Why.lits rest k (p + 1)
     | _ :: _ => .literal p
 
-/-- Where an instruction whose operands at the positions `ps` must be literals (its lengths)
-stops: a stack shorter than `n`, else the first of `ps` that is not a literal. -/
-def Stuck.Why.lens (stack : List Expr) (n : Nat) (ps : List Nat) : Stuck.Why :=
-  if stack.length < n then .stack
-  else
-    match ps.find? (fun p => match stack[p]? with | some (.lit _) => false | _ => true) with
-    | some p => .literal p
-    | none => .stack
-
 /-! ## One execution -/
 
 /-- What `trace` reads of the execution it follows, by the number of instructions since it
@@ -971,6 +1062,13 @@ def rdCopy (j o n : Nat) (c : Tree → Tree) : Tree → Tree :=
   if W ≤ o + n then fun _ => .invalid
   else fun k => .branch (.op2 .lt (.rdsize j) (.lit (o + n))) .invalid (c k)
 
+/-- `RETURNDATACOPY` over the words `o` and `n` of the return data of call `j`, with the charge
+`c`: an exceptional halt where `o + n` passes `2^256` (the sum wraps below `o`) or the return
+data's length (EIP-211), else the charge. -/
+def rdCopyR (j : Nat) (o n : Expr) (c : Tree → Tree) : Tree → Tree :=
+  fun k => .branch (.op2 .lt (.op2 .add o n) o) .invalid
+    (.branch (.op2 .lt (.rdsize j) (.op2 .add o n)) .invalid (c k))
+
 /-! ## One instruction -/
 
 /-- One plain instruction: the tree node it adds and the next symbolic state, or where the lifter
@@ -1020,7 +1118,10 @@ def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
       .ok (chargeMem (Gas.keccak256 + Gas.keccak256Word * ceilDiv (len % W) 32) σ.msize [(x, len % W)],
         { σ with pc := next, stack := .keccak (readAt σ.mem x (len % W)) :: rest
                  msize := σ.msize.grow x (len % W) })
-    | _ => stuck (Stuck.Why.lens σ.stack 2 [1])
+    | x :: l :: rest =>
+      .ok (.growR Gas.keccak256 Gas.keccak256Word 0 l σ.msize [(x, l)],
+        { σ with pc := next, stack := .keccakR σ.mem x l :: rest, msize := .afterR σ.msize x l })
+    | _ => stuck .stack
   | .mstore8 =>
     match σ.stack with
     | x :: v :: rest =>
@@ -1034,7 +1135,10 @@ def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
       .ok (chargeMem (Gas.veryLow + Gas.copy * ceilDiv (n % W) 32) σ.msize [(d, n % W)],
         { σ with pc := next, stack := rest, mem := σ.mem.put d (Data.mkCd (offBase o) (offDisp o) (n % W) .nil)
                  msize := σ.msize.grow d (n % W) })
-    | _ => stuck (Stuck.Why.lens σ.stack 3 [2])
+    | d :: o :: n :: rest =>
+      .ok (.growR Gas.veryLow Gas.copy 0 n σ.msize [(d, n)],
+        { σ with pc := next, stack := rest, mem := .copy σ.mem d .cd o n, msize := .afterR σ.msize d n })
+    | _ => stuck .stack
   | .codecopy =>
     match σ.stack with
     | d :: .lit o :: .lit n :: rest =>
@@ -1043,8 +1147,14 @@ def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
         .ok (chargeMem (Gas.veryLow + Gas.copy * ceilDiv (n % W) 32) σ.msize [(d, n % W)],
           { σ with pc := next, stack := rest, mem := σ.mem.put d (c.copy (o % W) (n % W))
                    msize := σ.msize.grow d (n % W) })
-      | none => stuck .outside
-    | _ => stuck (Stuck.Why.lens σ.stack 3 [1, 2])
+      | none =>
+        .ok (.growR Gas.veryLow Gas.copy 0 (.lit n) σ.msize [(d, .lit n)],
+          { σ with pc := next, stack := rest, mem := .copy σ.mem d .code (.lit o) (.lit n)
+                   msize := .afterR σ.msize d (.lit n) })
+    | d :: o :: n :: rest =>
+      .ok (.growR Gas.veryLow Gas.copy 0 n σ.msize [(d, n)],
+        { σ with pc := next, stack := rest, mem := .copy σ.mem d .code o n, msize := .afterR σ.msize d n })
+    | _ => stuck .stack
   | .extcodecopy =>
     match σ.stack with
     | a :: d :: .lit o :: .lit n :: rest =>
@@ -1053,7 +1163,12 @@ def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
         { σ with pc := next, stack := rest, obs := j + 1
                  mem := σ.mem.put d (Data.mkRd j 0 (n % W) .nil)
                  msize := σ.msize.grow d (n % W) })
-    | _ => stuck (Stuck.Why.lens σ.stack 4 [2, 3])
+    | a :: d :: o :: n :: rest =>
+      let j := σ.obs
+      .ok (.extcopy [a, d, o, n] σ.msize j,
+        { σ with pc := next, stack := rest, obs := j + 1, mem := .copy σ.mem d (.rd j) (.lit 0) n
+                 msize := .afterR σ.msize d n })
+    | _ => stuck .stack
   | .returndatacopy =>
     match σ.stack with
     | d :: .lit o :: .lit n :: rest =>
@@ -1064,7 +1179,14 @@ def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
           { σ with pc := next, stack := rest, mem := σ.mem.put d (Data.mkRd j (o % W) (n % W) .nil)
                    msize := σ.msize.grow d (n % W) })
       | none => stuck .outside
-    | _ => stuck (Stuck.Why.lens σ.stack 3 [1, 2])
+    | d :: o :: n :: rest =>
+      match σ.rd with
+      | some j =>
+        .ok (rdCopyR j o n (.growR Gas.veryLow Gas.returnDataCopy 0 n σ.msize [(d, n)]),
+          { σ with pc := next, stack := rest, mem := .copy σ.mem d (.rd j) o n
+                   msize := .afterR σ.msize d n })
+      | none => stuck .outside
+    | _ => stuck .stack
   | .mcopy =>
     match σ.stack with
     | d :: x :: .lit n :: rest =>
@@ -1074,7 +1196,14 @@ def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
         .ok (chargeMem (Gas.veryLow + Gas.copy * ceilDiv (n % W) 32) σ.msize [(x, n % W), (d, n % W)],
           { σ with pc := next, stack := rest, mem := σ.mem.put d (readAt σ.mem x (n % W))
                    msize := σ.msize.grows [(x, n % W), (d, n % W)] })
-    | _ => stuck (Stuck.Why.lens σ.stack 3 [2])
+    | d :: x :: n :: rest =>
+      match cfg.missing (some .mcopy) with
+      | some f => stuck (.fork f)
+      | none =>
+        .ok (.growR Gas.veryLow Gas.copy 0 n σ.msize [(x, n), (d, n)],
+          { σ with pc := next, stack := rest, mem := .copy σ.mem d .mem x n
+                   msize := .afterR (.afterR σ.msize x n) d n })
+    | _ => stuck .stack
   | .sload =>
     match σ.stack with
     | k :: rest =>
@@ -1096,7 +1225,14 @@ def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
               [(x, len % W)] (.log topics (readAt σ.mem x (len % W)) k),
           { σ with pc := next, stack := rest, msize := σ.msize.grow x (len % W) })
       | none => stuck .stack
-    | _ => stuck (Stuck.Why.lens σ.stack 2 [1])
+    | x :: l :: more =>
+      match takeN n.val more with
+      | some (topics, rest) =>
+        .ok (fun k => .growR (Gas.log + Gas.logTopic * n.val) 0 Gas.logData l σ.msize [(x, l)]
+              (.logR topics σ.mem x l k),
+          { σ with pc := next, stack := rest, msize := .afterR σ.msize x l })
+      | none => stuck .stack
+    | _ => stuck .stack
   | .exp =>
     match σ.stack with
     | a :: x :: rest =>
@@ -1182,7 +1318,13 @@ def callStep (ev : Option Steps) (σ : SymState) (op : MessageOp) (m : Nat) :
         { σ with pc := σ.pc + 1, stack := .obs i :: rest, obs := i + 1, rd := some i, called := true
                  msize := σ.msize.grows [(io, is % W), (oo, os % W)]
                  mem := if n = 0 then σ.mem else σ.mem.put oo (.rd i 0 n .nil) })
-    | _ => stuck (Stuck.Why.lens σ.stack m [m - 3, m - 1])
+    | [io, il, oo, ol] =>
+      let i := σ.obs
+      .ok (.callR op args σ.msize σ.mem i,
+        { σ with pc := σ.pc + 1, stack := .obs i :: rest, obs := i + 1, rd := some i, called := true
+                 msize := (σ.msize.growR io il).growR oo ol
+                 mem := .copy σ.mem oo (.out i) (.lit 0) ol })
+    | _ => stuck .stack
 
 /-- A creation (`CREATE`, `CREATE2`) whose init code range is literal: the `call` node with the
 creation as its operation, and the state after it. The status word (the new address, or zero) is
@@ -1201,7 +1343,12 @@ def createStep (σ : SymState) (op : MessageOp) (m : Nat) : Except Stuck ((Tree 
       .ok (.call op args σ.msize (readAt σ.mem io (is % W)) i 0,
         { σ with pc := σ.pc + 1, stack := .obs i :: rest, obs := i + 1, rd := some i, called := true
                  msize := σ.msize.grows [(io, is % W)] })
-    | _ => stuck (Stuck.Why.lens σ.stack m [2])
+    | _ :: io :: il :: _ =>
+      let i := σ.obs
+      .ok (.callR op args σ.msize σ.mem i,
+        { σ with pc := σ.pc + 1, stack := .obs i :: rest, obs := i + 1, rd := some i, called := true
+                 msize := σ.msize.growR io il })
+    | _ => stuck .stack
 
 /-- `STOP`; `RETURN` or `REVERT` of a memory range at literal offsets, read as the words that
 cover it (`span`); `SELFDESTRUCT` of the beneficiary on top of the stack, as Jaune's own step. -/
@@ -1213,12 +1360,14 @@ def haltStep (σ : SymState) (h : HaltOp) : Except Stuck Tree :=
     match σ.stack with
     | x :: .lit len :: _ =>
       .ok (chargeMem 0 σ.msize [(x, len % W)] (.ret (readAt σ.mem x (span (len % W))) (len % W)))
-    | _ => stuck (Stuck.Why.lens σ.stack 2 [1])
+    | x :: l :: _ => .ok (.growR 0 0 0 l σ.msize [(x, l)] (.retR σ.mem x l))
+    | _ => stuck .stack
   | .revert =>
     match σ.stack with
     | x :: .lit len :: _ =>
       .ok (chargeMem 0 σ.msize [(x, len % W)] (.revert (readAt σ.mem x (span (len % W))) (len % W)))
-    | _ => stuck (Stuck.Why.lens σ.stack 2 [1])
+    | x :: l :: _ => .ok (.growR 0 0 0 l σ.msize [(x, l)] (.revertR σ.mem x l))
+    | _ => stuck .stack
   | .selfdestruct =>
     match σ.stack with
     | x :: _ => .ok (.selfdestruct x σ.msize)
@@ -1382,7 +1531,8 @@ def Lifted : Except Stuck Tree → Bool
 
 def Tree.paths : Tree → Nat
   | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k
-  | .extcopy _ _ _ k | .call _ _ _ _ _ _ k => k.paths
+  | .extcopy _ _ _ k | .call _ _ _ _ _ _ k | .growR _ _ _ _ _ _ k | .logR _ _ _ _ k
+  | .callR _ _ _ _ _ k => k.paths
   | .branch _ nz z => nz.paths + z.paths
   | _ => 1
 
@@ -1405,15 +1555,15 @@ def Census.add (a b : Census) : Census :=
     a.calls + b.calls⟩
 
 def Tree.census : Tree → Census
-  | .charge _ k | .grow _ _ _ k => Census.add { charges := 1 } k.census
+  | .charge _ k | .grow _ _ _ k | .growR _ _ _ _ _ _ k => Census.add { charges := 1 } k.census
   | .sload _ k => Census.add { sloads := 1 } k.census
   | .sstore _ _ k => Census.add { sstores := 1 } k.census
-  | .log _ _ k => Census.add { logs := 1 } k.census
+  | .log _ _ k | .logR _ _ _ _ k => Census.add { logs := 1 } k.census
   | .branch _ nz z => Census.add { branches := 1 } (Census.add nz.census z.census)
   | .guard _ _ k => Census.add { guards := 1 } k.census
   | .extcopy _ _ _ k => Census.add { effs := 1 } k.census
   | .eff _ _ _ k => Census.add { effs := 1 } k.census
-  | .call _ _ _ _ _ _ k => Census.add { calls := 1 } k.census
+  | .call _ _ _ _ _ _ k | .callR _ _ _ _ _ k => Census.add { calls := 1 } k.census
   | _ => { leaves := 1 }
 
 end Dreggference.Evm.Sym

@@ -191,6 +191,13 @@ def concMem (env : Env) (size : Nat) : Mem → Array UInt8
     let base := (c.eval env).toNat + o
     (d.bytes env).zipIdx.foldl (fun a (x, k) => if base + k < size then a.set! (base + k) x else a)
       (concMem env size h)
+  | .copy h c s o l =>
+    let a := concMem env size h
+    let dst := (c.eval env).toNat
+    let off := (o.eval env).toNat
+    let n := s.count env (l.eval env).toNat
+    (List.range (min n (size - min size dst))).foldl (fun acc k =>
+      acc.set! (dst + k) (s.byte env (fun i => if i < size then a.getD i 0 else h.byte env i) (off + k))) a
 
 /-! ## Expressions too large to read as trees
 
@@ -210,6 +217,7 @@ partial def Expr.within : Nat → Expr → Nat
     | .op3 _ a b c => Expr.within (Expr.within (Expr.within n a) b) c
     | .keccak d | .word d => Data.within n d
     | .load h k => Store.within (Expr.within n k) h
+    | .keccakR h x l => Mem.within (Expr.within (Expr.within n x) l) h
 partial def Data.within : Nat → Data → Nat
   | 0, _ => 0
   | n + 1, d =>
@@ -226,12 +234,14 @@ partial def Mem.within : Nat → Mem → Nat
   | 0, _ => 0
   | n + 1, .zero | n + 1, .entry _ => n
   | n + 1, .write h c _ d => Mem.within (Data.within (Expr.within n c) d) h
+  | n + 1, .copy h c _ o l => Mem.within (Expr.within (Expr.within (Expr.within n c) o) l) h
 end
 
 partial def Size.within : Nat → Size → Nat
   | 0, _ => 0
   | n + 1, .lit _ | n + 1, .entry _ => n
   | n + 1, .after s x _ => Size.within (Expr.within n x) s
+  | n + 1, .afterR s x l => Size.within (Expr.within (Expr.within n x) l) s
 
 def exprsWithin (n : Nat) (es : List Expr) : Nat := es.foldl Expr.within n
 
@@ -251,6 +261,11 @@ partial def Tree.within : Nat → Tree → Nat
     | .ret d _ | .revert d _ => Data.within n d
     | .selfdestruct x s => Size.within (Expr.within n x) s
     | .stop | .invalid => n
+    | .growR _ _ _ len s rs k =>
+      Tree.within (exprsWithin (Size.within (Expr.within n len) s) (rs.map (·.1) ++ rs.map (·.2))) k
+    | .logR ts h x l k => Tree.within (Mem.within (exprsWithin n (x :: l :: ts)) h) k
+    | .callR _ args s h _ k => Tree.within (Mem.within (Size.within (exprsWithin n args) s) h) k
+    | .retR h x l | .revertR h x l => Mem.within (exprsWithin n [x, l]) h
 
 /-- The node budget of one stage's tree and words. -/
 def budget : Nat := 200000

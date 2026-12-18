@@ -33,6 +33,9 @@ def Tree.walk : Tree → List Bool → Option (List (Expr × Bool) × Tree)
   | .extcopy args msize j k, ds => (k.walk ds).map fun (cs, t) => (cs, .extcopy args msize j t)
   | .call op args msize input i n k, ds =>
     (k.walk ds).map fun (cs, t) => (cs, .call op args msize input i n t)
+  | .growR n w b len sz rs k, ds => (k.walk ds).map fun (cs, t) => (cs, .growR n w b len sz rs t)
+  | .logR ts h x l k, ds => (k.walk ds).map fun (cs, t) => (cs, .logR ts h x l t)
+  | .callR op args msize h i k, ds => (k.walk ds).map fun (cs, t) => (cs, .callR op args msize h i t)
   | .guard c d k, ds => (k.walk ds).map fun (cs, t) => ((c, d) :: cs, t)
   | .branch c nz _, true :: ds => (nz.walk ds).map fun (cs, t) => ((c, true) :: cs, t)
   | .branch c _ z, false :: ds => (z.walk ds).map fun (cs, t) => ((c, false) :: cs, t)
@@ -129,6 +132,43 @@ theorem walk_run (env : Env) : ∀ (t : Tree) (ds : List Bool) (cs : List (Expr 
     simp only [Prod.mk.injEq] at he
     obtain ⟨rfl, rfl⟩ := he
     simp only [Tree.run, ih ds cs' t'' hw hc]
+  | growR n w b len sz rs k ih =>
+    intro ds cs t' h hc e
+    simp only [Tree.walk] at h
+    obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    simp only [Tree.run]
+    split
+    · rw [ih ds cs' t'' hw hc]
+    · rfl
+  | logR ts hm x l k ih =>
+    intro ds cs t' h hc e
+    simp only [Tree.walk] at h
+    obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    simp only [Tree.run]
+    split
+    · rfl
+    · rw [ih ds cs' t'' hw hc]
+  | callR op args msize hm i k ih =>
+    intro ds cs t' h hc e
+    simp only [Tree.walk] at h
+    obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    simp only [Tree.run, ih ds cs' t'' hw hc]
+  | retR hm x l =>
+    intro ds cs t' h hc e
+    cases ds with
+    | nil => simp only [Tree.walk, Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨rfl, rfl⟩ := h; rfl
+    | cons _ _ => simp [Tree.walk] at h
+  | revertR hm x l =>
+    intro ds cs t' h hc e
+    cases ds with
+    | nil => simp only [Tree.walk, Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨rfl, rfl⟩ := h; rfl
+    | cons _ _ => simp [Tree.walk] at h
   | guard c d k ih =>
     intro ds cs t' h hc e
     simp only [Tree.walk] at h
@@ -330,6 +370,11 @@ theorem run_linear (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat
     split
     · exact Or.inl ⟨_, rfl⟩
     · exact ih hl _
+  | growR _ _ _ _ _ _ _ _ => intro o d n hl; cases hl
+  | logR _ _ _ _ _ _ => intro o d n hl; cases hl
+  | callR _ _ _ _ _ _ _ => intro o d n hl; cases hl
+  | retR _ _ _ => intro o d n hl; cases hl
+  | revertR _ _ _ => intro o d n hl; cases hl
   | branch _ _ _ _ _ => intro o d n hl; cases hl
   | guard _ _ _ _ => intro o d n hl; cases hl
   | eff _ _ _ _ _ => intro o d n hl; cases hl

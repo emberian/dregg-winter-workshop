@@ -749,7 +749,7 @@ def memWordW (L : Loads) (m : Memo) (h : Mem) (a : MAddr) (al : List SlabLin) :
     assertLins al kc
     pure (vc, m)
   | none, .zero => pure (litLins 0, m)
-  | none, .entry _ => do failW; pure (litLins 0, m)
+  | none, .entry _ | none, .copy .. => do failW; pure (litLins 0, m)
   | none, .write h' c o d =>
     match winHit a c o d with
     | .miss => memWordW L m h' a al
@@ -1387,7 +1387,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : Loa
     · next ls hls =>
       exact SlabSound.pure w _ ⟨hm' _ ls (Inputs.find_mem hls), hm', hrb.keys.trans hk'⟩
     · exact (failW_sound w).step fun _ h => h.elim
-  | .env _ | .obs _ | .rdsize _ =>
+  | .env _ | .obs _ | .rdsize _ | .keccakR _ _ _ =>
     rw [compileE.eq_def, hf]
     exact (failW_sound w).step fun _ h => h.elim
 termination_by (sizeOf e, 2)
@@ -1735,6 +1735,9 @@ theorem memWordW_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : Loa
     rw [memWordW.eq_def, hf]
     exact SlabSound.pure w _ ⟨⟨rfl, by rw [linsVal_litLins, memWord_zero]; rfl⟩, hm, List.Subset.refl _⟩
   | .entry b =>
+    rw [memWordW.eq_def, hf]
+    exact (failW_sound w).step fun _ h => h.elim
+  | .copy .. =>
     rw [memWordW.eq_def, hf]
     exact (failW_sound w).step fun _ h => h.elim
   | .write h' c o d =>
@@ -2158,6 +2161,9 @@ theorem memWordW_noPub (L : Loads) (m : Memo) (h : Mem) (a : MAddr) (al : List S
   match h with
   | .zero => rw [memWordW.eq_def, hf]; exact NoPub.pure _
   | .entry b =>
+    rw [memWordW.eq_def, hf]
+    exact NoPub.bind failW_noPub fun _ => NoPub.pure _
+  | .copy .. =>
     rw [memWordW.eq_def, hf]
     exact NoPub.bind failW_noPub fun _ => NoPub.pure _
   | .write h' c o d =>

@@ -237,6 +237,7 @@ def infoOf (look : Sym.Expr → Info) (defI : Nat → Option Info) : Sym.Expr �
   | .word d => let (b, h) := dataInfo look d; ⟨8 * (d.size - min d.size (leadZeroBytes d)), b, mixHash 17 h⟩
   | .load _ _ => ⟨256, false, 18⟩
   | .rdsize j => ⟨32, false, mixHash 19 (hash j)⟩
+  | .keccakR _ _ _ => ⟨256, false, 20⟩
 
 /-! ## Narrow gadgets -/
 

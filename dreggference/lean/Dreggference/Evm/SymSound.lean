@@ -182,6 +182,9 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
     · rename_i off len rest heq
       cases h
       exact (keccak_lifts hat heq hlen).cont hk
+    · rename_i off len rest _ heq
+      cases h
+      exact (keccakR_lifts hat heq hlen).cont hk
     · cases h
   · split at h
     · rename_i off x rest heq
@@ -192,6 +195,9 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
     · rename_i d o n rest heq
       cases h
       exact (calldatacopy_lifts hat heq hlen).cont hk
+    · rename_i d o n rest _ heq
+      cases h
+      exact (calldatacopyR_lifts hat heq hlen).cont hk
     · cases h
   · split at h
     · rename_i d o n rest heq
@@ -200,11 +206,18 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
         cases h
         exact (codecopy_lifts (hcfg.code c hc) hat heq hlen).cont hk
       · cases h
+        exact (codecopyR_lifts hat heq hlen).cont hk
+    · rename_i d o n rest _ heq
+      cases h
+      exact (codecopyR_lifts hat heq hlen).cont hk
     · cases h
   · split at h
     · rename_i a d o n rest heq
       cases h
       exact extcopy_cont hat heq hk
+    · rename_i a d o n rest _ heq
+      cases h
+      exact extcopyR_cont hat heq hk
     · cases h
   · split at h
     · rename_i d o n rest heq
@@ -212,6 +225,12 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
       · rename_i j hj
         cases h
         exact (returndatacopy_lifts hj hat heq hlen).cont hk
+      · cases h
+    · rename_i d o n rest _ heq
+      split at h
+      · rename_i j hj
+        cases h
+        exact (returndatacopyR_lifts hj hat heq hlen).cont hk
       · cases h
     · cases h
   · split at h
@@ -221,6 +240,12 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
       · rename_i hmiss
         cases h
         exact (mcopy_lifts hat (Cfg.avail hcfg hmiss) heq hlen).cont hk
+    · rename_i d s n rest _ heq
+      split at h
+      · cases h
+      · rename_i hmiss
+        cases h
+        exact (mcopyR_lifts hat (Cfg.avail hcfg hmiss) heq hlen).cont hk
     · cases h
   · split at h
     · rename_i kx rest heq
@@ -246,6 +271,12 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
       · rename_i topics rest ht
         cases h
         exact log_cont hat heq hlen ht hk
+      · cases h
+    · rename_i off len more _ heq
+      split at h
+      · rename_i topics rest ht
+        cases h
+        exact logR_cont hat heq hlen ht hk
       · cases h
     · cases h
   · split at h
@@ -336,11 +367,17 @@ theorem haltStep_cont {env : Env} {σ : SymState} {l : HaltOp} {t : Tree}
     · rename_i off len rest heq
       cases h
       exact return_cont hat heq
+    · rename_i off len rest _ heq
+      cases h
+      exact returnR_cont hat heq
     · cases h
   · split at h
     · rename_i off len rest heq
       cases h
       exact revert_cont hat heq
+    · rename_i off len rest _ heq
+      cases h
+      exact revertR_cont hat heq
     · cases h
   · split at h
     · rename_i x rest heq
@@ -827,6 +864,21 @@ theorem Tree.run_ne_off (env : Env) : ∀ (t : Tree), t.closed = true → ∀ e,
   | stop => intro _ _ h; cases h
   | selfdestruct _ _ => intro hc; cases hc
   | invalid => intro _ _ h; cases h
+  | growR n w b len sz rs k ih =>
+    intro hc e
+    simp only [Tree.run]
+    split
+    · exact ih hc _
+    · exact fun h => by cases h
+  | logR ts h x l k ih =>
+    intro hc e
+    simp only [Tree.run]
+    split
+    · exact fun h => by cases h
+    · exact ih hc _
+  | callR _ _ _ _ _ _ _ => intro hc; cases hc
+  | retR _ _ _ => intro _ _ h; cases h
+  | revertR _ _ _ => intro _ _ h; cases h
 
 /-- On a closed tree, `Cont` is an equality. -/
 theorem Cont.eq {env : Env} {σ : SymState} {t : Tree} (h : Cont env σ t) (hcl : t.closed = true)

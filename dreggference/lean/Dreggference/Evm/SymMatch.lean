@@ -445,6 +445,10 @@ theorem readLit_bytes (env : Env) : ∀ (h : Mem) (off len : Nat),
             omega
     · rw [Data.mkMem_bytes]
       simp [Data.bytes, Expr.eval, toU256_zero_toNat]
+  | .copy h c s o l, off, len => by
+    show (Data.mkMem _ _ off len .nil).bytes env = _
+    rw [Data.mkMem_bytes]
+    simp [Data.bytes, Expr.eval, toU256_zero_toNat]
 
 /-- The lifter's read at a computed offset is the bytes of the symbolic memory there. -/
 theorem readSym_bytes (env : Env) (h : Mem) (x : Expr) (len : Nat) :
@@ -504,6 +508,18 @@ theorem Size.eval_grows (env : Env) : ∀ (s : Size) (rs : List (Expr × Nat)),
     show ((s.grow x l).grows rs).eval env = _
     rw [Size.eval_grows env _ rs, Size.eval_grow]
     rfl
+
+theorem Size.eval_growR (env : Env) (s : Size) (x l : Expr) :
+    (s.growR x l).eval env = memorySizeAfterAccess (s.eval env) (x.eval env).toNat (l.eval env).toNat := by
+  unfold Size.growR
+  split
+  · rw [Size.eval_grow]; simp only [Expr.eval, lit_toNat]
+  · rfl
+
+/-- The range a memory read of a length word is: `Mem.range`. -/
+theorem Mem.range_length (env : Env) (h : Mem) (x l : Expr) :
+    (Mem.range env h x l).length = (l.eval env).toNat := by
+  simp [Mem.range]
 
 structure Match (env : Env) (σ : SymState) (s : Frame.State) : Prop where
   stack : s.machine.stack = σ.stack.map (Expr.eval env)
@@ -615,6 +631,28 @@ theorem mb_write_data {env : Env} {h : Mem} {m : Memory} (hm : mb m = h.byte env
   funext j
   rw [mb_write, hm]
   simp only [Mem.put, Mem.byte, offBase_toNat]
+
+/-- Jaune's read of a range of a length word is the symbolic memory's range (`Mem.range`). -/
+theorem read_of_match_range {env : Env} {σ : SymState} {m : Machine}
+    (hm : mb m.memory = σ.mem.byte env) (x l : Expr) :
+    (m.memory.read (x.eval env).toNat (l.eval env).toNat).1 = Mem.range env σ.mem x l := by
+  rw [read_eq, hm]; rfl
+
+/-- **Writing a copy's bytes is the symbolic copy.** Jaune writes the byte string `bs` at the
+destination word `c`; where `bs` has the source's count of bytes and its bytes are the source's
+from the offset word `o` on, the memory's bytes are `Mem.copy`'s. -/
+theorem mb_write_copy {env : Env} {h : Mem} {m : Memory} (hm : mb m = h.byte env)
+    (c : Expr) (s : Src) (o l : Expr) (bs : Bytes)
+    (hlen : bs.length = s.count env (l.eval env).toNat)
+    (hbs : ∀ q, q < bs.length → bs.getD q 0 = s.byte env (h.byte env) ((o.eval env).toNat + q)) :
+    mb (m.write (c.eval env).toNat bs) = (Mem.copy h c s o l).byte env := by
+  funext j
+  rw [mb_write, hm]
+  simp only [Mem.byte, hlen]
+  split
+  · rename_i hj
+    rw [hbs _ (by rw [hlen]; omega)]
+  · rfl
 
 /-! ## Stripped states -/
 

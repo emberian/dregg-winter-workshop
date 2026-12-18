@@ -87,6 +87,7 @@ def memPrefixes : Mem → List Mem
   | .write h c o d => memPrefixes h ++ [.write h c o d]
   | .zero => [.zero]
   | .entry b => [.entry b]
+  | .copy h c s o l => [.copy h c s o l]
 
 /-- The address word of the aligned word of form `(c, o)`. -/
 def addrWord (c : Expr) (o : Nat) : Expr :=

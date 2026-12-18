@@ -1143,7 +1143,8 @@ def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (cut : Option (Sym.Stuck × Na
 /-- The first branch along a tree's spine: its condition's shape and which side is `invalid`. -/
 def firstBranch : Sym.Tree → String
   | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k
-  | .extcopy _ _ _ k | .call _ _ _ _ _ _ k => firstBranch k
+  | .extcopy _ _ _ k | .call _ _ _ _ _ _ k | .growR _ _ _ _ _ _ k | .logR _ _ _ _ k
+  | .callR _ _ _ _ _ k => firstBranch k
   | .branch c nz z =>
     let cond := match c with
       | .op2 .lt (.rdsize _) (.lit _) => "RETURNDATACOPY bounds"
@@ -1159,6 +1160,9 @@ def leafKind : Sym.Tree → String
   | .extcopy _ _ _ k | .call _ _ _ _ _ _ k => leafKind k
   | .ret .. => "ret" | .revert .. => "revert" | .stop => "stop" | .selfdestruct .. => "selfdestruct"
   | .invalid => "invalid" | .branch .. => "branch"
+  | .growR .. => "a range node (charge over a length word)" | .logR .. => "a range node (LOG)"
+  | .callR .. => "a range node (call)" | .retR .. => "a range node (RETURN)"
+  | .revertR .. => "a range node (REVERT)"
 
 /-- Why a template tree has no key (`segPlan`'s `planTree` fails: no walk without directions, or
 no ending), or `none`. -/
