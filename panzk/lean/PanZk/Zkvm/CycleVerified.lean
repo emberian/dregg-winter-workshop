@@ -15,8 +15,12 @@ they add is a property of the start.
   where each slot is) is a parameter of the key, not one of the registration's existing sizes.
 * `base_verified`: `Residual.base` at `L := leafDigest perm` for
   `registered e (k.digest .base) St (verifiedShell perm b Rows)`, for every start predicate `St`
-  that a table's rows give (`hV`: the pieces and `Rows` hold, then `St` holds of the stated
-  start). With `Rows := fun _ _ => True` and `St := fun _ => True` it is `base_stated`.
+  that a table's rows give when the leaf's carried claim holds (`hV`: the pieces and `Rows` hold
+  and the carry holds of the blended maps, then `St` holds of the stated start). A leaf's rows
+  that take a deferred value (a flat key's weight at the flat proof's point) publish the claim
+  that the value is that map's as the leaf's carry; the extraction hands every leaf a true carry
+  (`CycleSound.lineage`), so the deferred value is the map's exactly where it matters. Such a
+  key registers `Leaf.template` at line width 0, and its rows write the carry words.
 * `claimBatch_base`: the instance for the recorded claim-batch receiver laid in segment `j`
   (`Dsig.Verifier.LeafSound.claimBatch_leaf`): its rows, check rows and zero row, and its
   transcript port. Its start predicate is that the compiled `ClaimBatchC.receive` run at the
@@ -47,29 +51,31 @@ def verifiedShell {A : Type} (perm : List UInt64 → List UInt64) (b : BaseKey)
     n = countOf x (sizeAt b.leaf) ∧ y = carryOf x (carryAt b.leaf)
 
 /-- **`Residual.base` for a verified leaf key.** Every Base shell of
-`registered e (k.digest .base) St (verifiedShell perm b Rows)` states a start `s` that `St`
-admits, with state `s`, digest `leafDigest perm s`, size zero and the neutral carry. Who
-discharges the hypotheses: `hV` is the theorem of the key's rows (for a recorded receiver, its
-`*_leaf` theorem composed with what binds its inputs to the start); `hs` and `hwidth` as in
-`base_field`. -/
+`registered e (k.digest .base) St (verifiedShell perm b Rows)` states a start `s`, with state `s`,
+digest `leafDigest perm s` and size zero, and when its carried claim holds of the blended maps the
+registration admits `s`. The conclusion is the type of `Residual.base` for that experiment. The
+carry is the claim the key's rows `Rows` write into the statement's carry words: a leaf key whose
+rows take a value they do not check (a flat key's weight at the flat proof's point) registers
+`Leaf.template` at line width 0 and publishes that value's claim as its carry, so `hV` may use
+the claim. Who discharges the hypotheses: `hV` is the theorem of the key's rows (for a recorded
+receiver, its `*_leaf` theorem composed with what binds its inputs to the start and its deferred
+value to the carry); `hs` as in `base_field`. -/
 theorem base_verified (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι)
-    (k : KeyList ι) (b : BaseKey) (Rows : (Nat → Seg) → (Nat → UInt64) → Prop)
+    (k : KeyList ι) {deg : Nat} (p : Play ι deg) (b : BaseKey) (Rows : (Nat → Seg) → (Nat → UInt64) → Prop)
     (St : List Word → Prop)
     (hV : ∀ seg segL x, b.Holds perm seg segL x → Rows seg x →
+      (carryOf x (carryAt b.leaf)).Holds k.blended →
       St (statementFrame x b.pos b.p.stateOut.length b.p.pub.length b.pad).state)
-    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) :
+    (hs : 0 < b.p.stateOut.length) :
     ∀ tape a f n y, (registered e (k.digest .base) St (verifiedShell perm b Rows)).shell tape
         (k.digest .base) a f n y →
-      ∃ s, (registered e (k.digest .base) St (verifiedShell perm b Rows)).start a s ∧ f.state = s ∧
-        f.digest = leafDigest perm s ∧ value n = 0 ∧ y = neutral := by
+      ∃ s, f.state = s ∧ f.digest = leafDigest perm s ∧ value n = 0 ∧
+        (y.Holds k.blended → ¬Leak (budget deg) p k.blended tape →
+          (registered e (k.digest .base) St (verifiedShell perm b Rows)).start a s) := by
   intro tape a f n y hsh
-  obtain ⟨-, seg, segL, x, hold, rows, hf, hn, hy⟩ | ⟨hne, -⟩ := hsh
-  · obtain ⟨s, -, hst, hdig, hval, hneu⟩ := base_stated perm e k b hs hwidth tape a f n y
-      (.inl ⟨rfl, seg, segL, x, hold, hf, hn, hy⟩)
-    refine ⟨s, ?_, hst, hdig, hval, hneu⟩
-    show St s
-    rw [← hst, hf]
-    exact hV seg segL x hold rows
+  obtain ⟨-, seg, segL, x, hold, rows, rfl, rfl, rfl⟩ | ⟨hne, -⟩ := hsh
+  · obtain ⟨-, hdig, hval⟩ := base_frame perm b seg segL x hs hold
+    exact ⟨_, rfl, hdig, hval, fun hy _ => hV seg segL x hold rows hy⟩
   · exact absurd rfl hne
 
 /-! ## The recorded claim-batch receiver as a leaf's rows -/
@@ -106,20 +112,22 @@ def ClaimBatchAccepts : Prop :=
           fun e => limbs seg (L.drawSlot e)
 
 /-- **The claim-batch receiver's leaf**: `base_verified` at `claimBatchRows`, its start predicate
-`ClaimBatchAccepts` discharged by `LeafSound.claimBatch_leaf`. Who discharges `hd`, `hone`: the
-row semantics of the leaf key's field (`Decode.Lawful`, the unit's limbs). -/
+`ClaimBatchAccepts` discharged by `LeafSound.claimBatch_leaf` without the carry: the claim batch
+takes no value it does not check. Who discharges `hd`, `hone`: the row semantics of the leaf
+key's field (`Decode.Lawful`, the unit's limbs). -/
 theorem claimBatch_base (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1)
-    (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι) (b : BaseKey)
-    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) :
+    (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι) {deg : Nat} (p : Play ι deg)
+    (b : BaseKey) (hs : 0 < b.p.stateOut.length) :
     ∀ tape a f n y,
       (registered e (k.digest .base) (fun _ => ClaimBatchAccepts d L A' np ptSlot w K defer init d0)
         (verifiedShell perm b (claimBatchRows d ps j L A' np ptSlot w K defer init maxT n0 d0))).shell tape
           (k.digest .base) a f n y →
-      ∃ s, (registered e (k.digest .base) (fun _ => ClaimBatchAccepts d L A' np ptSlot w K defer init d0)
-          (verifiedShell perm b (claimBatchRows d ps j L A' np ptSlot w K defer init maxT n0 d0))).start a s ∧
-        f.state = s ∧ f.digest = leafDigest perm s ∧ value n = 0 ∧ y = neutral :=
-  base_verified perm e k b _ _ (fun seg _ _ _ ⟨hz, h, hc, ht⟩ =>
-    ⟨seg j, claimBatch_leaf ps hd hone L A' np ptSlot w K defer init maxT n0 d0 hz h hc ht⟩) hs hwidth
+      ∃ s, f.state = s ∧ f.digest = leafDigest perm s ∧ value n = 0 ∧
+        (y.Holds k.blended → ¬Leak (budget deg) p k.blended tape →
+          (registered e (k.digest .base) (fun _ => ClaimBatchAccepts d L A' np ptSlot w K defer init d0)
+            (verifiedShell perm b (claimBatchRows d ps j L A' np ptSlot w K defer init maxT n0 d0))).start a s) :=
+  base_verified perm e k p b _ _ (fun seg _ _ _ ⟨hz, h, hc, ht⟩ _ =>
+    ⟨seg j, claimBatch_leaf ps hd hone L A' np ptSlot w K defer init maxT n0 d0 hz h hc ht⟩) hs
 
 end claimBatch
 
