@@ -59,19 +59,19 @@ use super::*;
 
 /// One opening of `2^k` committed tables ([`open`], [`verify`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ForestProof {
+pub struct ForestProof<E = BinExt> {
     /// Per table, per claim on it, the 64 lane evaluations.
-    pub lane_evals: Vec<Vec<[BinExt; 64]>>,
+    pub lane_evals: Vec<Vec<[E; 64]>>,
     /// `(c0, c2)` of each round over the table index, low bit first.
-    pub index_rounds: Vec<[BinExt; 2]>,
+    pub index_rounds: Vec<[E; 2]>,
     /// Per table, its stage-0 fibers at the shared (sorted, distinct) query positions and their
     /// siblings in its own tree.
-    pub stage0: Vec<TreeOpening>,
+    pub stage0: Vec<TreeOpening<E>>,
     /// The opening of the combined polynomial: no lane evaluations and an empty first opening.
-    pub rest: BinPcsProof,
+    pub rest: BinPcsProof<E>,
 }
 
-impl ForestProof {
+impl<E: ChallengeField> ForestProof<E> {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.count(self.lane_evals.len());
@@ -100,15 +100,15 @@ impl ForestProof {
         let n = r.count_within(MAX_TABLES, 2 * COUNT_BYTES)?;
         let mut lane_evals = Vec::with_capacity(n);
         for _ in 0..n {
-            let claims = r.count_within(MAX_CLAIMS, 64 * BIN_EXT_BYTES)?;
+            let claims = r.count_within(MAX_CLAIMS, 64 * E::BYTES)?;
             lane_evals.push(
                 (0..claims)
-                    .map(|_| r.exts(64).map(|v| <[BinExt; 64]>::try_from(v).expect("64 elements")))
+                    .map(|_| r.fields(64).map(|v| <[E; 64]>::try_from(v).expect("64 elements")))
                     .collect::<Option<Vec<_>>>()?,
             );
         }
-        let rounds = r.count_within(MAX_TABLES.trailing_zeros() as usize, 2 * BIN_EXT_BYTES)?;
-        let index_rounds = (0..rounds).map(|_| Some([r.ext()?, r.ext()?])).collect::<Option<Vec<_>>>()?;
+        let rounds = r.count_within(MAX_TABLES.trailing_zeros() as usize, 2 * E::BYTES)?;
+        let index_rounds = (0..rounds).map(|_| Some([r.field()?, r.field()?])).collect::<Option<Vec<_>>>()?;
         let trees = r.count_within(MAX_TABLES, 2 * COUNT_BYTES)?;
         let mut stage0 = Vec::with_capacity(trees);
         for _ in 0..trees {
@@ -129,9 +129,9 @@ impl ForestProof {
 pub const MAX_TABLES: usize = 256;
 
 /// A table's claims: bit-level points and values, as [`open`](super::open) takes them.
-pub type Claims = [(Vec<BinExt>, BinExt)];
+pub type Claims<E = BinExt> = [(Vec<E>, E)];
 
-fn shape(params: &BinPcsParams, tables: usize, claims: &[&Claims]) -> Result<usize, BinPcsError> {
+fn shape<E: ChallengeField>(params: &BinPcsParams, tables: usize, claims: &[&Claims<E>]) -> Result<usize, BinPcsError> {
     if !tables.is_power_of_two() || !(2..=MAX_TABLES).contains(&tables) || claims.len() != tables {
         return Err(BinPcsError::Shape);
     }
@@ -146,7 +146,7 @@ fn shape(params: &BinPcsParams, tables: usize, claims: &[&Claims]) -> Result<usi
 
 /// Bind the statement: the parameters, each root and each claim, unless the caller's transcript
 /// already depends on all of them (`bound`); then the table count.
-fn bind(params: &BinPcsParams, roots: &[BinDigest], claims: &[&Claims], bound: bool, t: &mut BinTranscript) {
+fn bind<E: ChallengeField>(params: &BinPcsParams, roots: &[BinDigest], claims: &[&Claims<E>], bound: bool, t: &mut BinTranscript) {
     if !bound {
         t.absorb_words(b"binpcs/params", &params.descriptor_words());
         for (root, table) in roots.iter().zip(claims) {
@@ -163,8 +163,8 @@ fn bind(params: &BinPcsParams, roots: &[BinDigest], claims: &[&Claims], bound: b
 }
 
 /// `e_i = eq(r, i)`, bit `j` of `i` bound by `r[j]`: the weight of table `i` after the index rounds.
-pub fn index_weights(r: &[BinExt]) -> Vec<BinExt> {
-    let mut e = vec![BinExt::ONE];
+pub fn index_weights<E: ChallengeField>(r: &[E]) -> Vec<E> {
+    let mut e = vec![E::ONE];
     for &rj in r.iter().rev() {
         e = e.iter().flat_map(|&x| [x ^ (x * rj), x * rj]).collect();
     }
@@ -173,11 +173,11 @@ pub fn index_weights(r: &[BinExt]) -> Vec<BinExt> {
 
 /// Each claim's power of `eta`, counted within its own table from `1`: a table's claims are
 /// batched as its own opening batches them.
-fn eta_powers(eta: BinExt, claims: &[&Claims]) -> Vec<Vec<BinExt>> {
+fn eta_powers<E: ChallengeField>(eta: E, claims: &[&Claims<E>]) -> Vec<Vec<E>> {
     claims
         .iter()
         .map(|table| {
-            let mut cur = BinExt::ONE;
+            let mut cur = E::ONE;
             table
                 .iter()
                 .map(|_| {
@@ -191,14 +191,14 @@ fn eta_powers(eta: BinExt, claims: &[&Claims]) -> Vec<Vec<BinExt>> {
 }
 
 /// `gamma^i` for each of `n` tables.
-fn gamma_powers(gamma: BinExt, n: usize) -> Vec<BinExt> {
-    core::iter::successors(Some(BinExt::ONE), |&g| Some(g * gamma)).take(n).collect()
+fn gamma_powers<E: ChallengeField>(gamma: E, n: usize) -> Vec<E> {
+    core::iter::successors(Some(E::ONE), |&g| Some(g * gamma)).take(n).collect()
 }
 
 /// Each table's weight at the sum-check point `r'`: `gamma^i W_i~(r')`, where `W_i~(r')` is the
 /// weight of table `i`'s own opening (its claims at the powers of `eta` from `1`). `gamma^i`
 /// multiplies outside `phi_alpha`, as `e_i` does.
-fn table_weights(frob: &RingFrobCoeffs, r_prime: &[BinExt], claims: &[&Claims], eta: BinExt, gamma: BinExt) -> Vec<BinExt> {
+fn table_weights<E: ChallengeField>(frob: &RingFrobCoeffs<E>, r_prime: &[E], claims: &[&Claims<E>], eta: E, gamma: E) -> Vec<E> {
     claims
         .iter()
         .zip(eta_powers(eta, claims))
@@ -208,8 +208,8 @@ fn table_weights(frob: &RingFrobCoeffs, r_prime: &[BinExt], claims: &[&Claims], 
 }
 
 /// `sigma_i` of one table: [`ring_sigma`] of its lanes combined with its claims' powers.
-fn table_sigma(lanes: &[[BinExt; 64]], powers: &[BinExt], pows: &[BinExt; 320]) -> BinExt {
-    let mut combined = [BinExt::ZERO; 64];
+fn table_sigma<E: ChallengeField>(lanes: &[[E; 64]], powers: &[E], pows: &E::Bits<E>) -> E {
+    let mut combined = [E::ZERO; 64];
     for (s, &ep) in lanes.iter().zip(powers) {
         for u in 0..64 {
             combined[u] ^= ep * s[u];
@@ -220,13 +220,13 @@ fn table_sigma(lanes: &[[BinExt; 64]], powers: &[BinExt], pows: &[BinExt; 320]) 
 
 /// Open every claim of `claims[i]` on `tables[i]` together. With `bound`, `t` already depends
 /// on every root and claim and nothing of the statement is absorbed.
-pub fn open(
+pub fn open<E: ChallengeField>(
     params: &BinPcsParams,
     tables: &[&BinProverState],
-    claims: &[&Claims],
+    claims: &[&Claims<E>],
     bound: bool,
     t: &mut BinTranscript,
-) -> Result<ForestProof, BinPcsError> {
+) -> Result<ForestProof<E>, BinPcsError> {
     let k = shape(params, tables.len(), claims)?;
     if tables.iter().any(|s| s.params != *params)
         || t.is_evm()
@@ -241,24 +241,24 @@ pub fn open(
 
     // Every claim's block lanes on every table ([`first_stage`]); on its own table their sum over
     // the block positions is the lanes its table's opening absorbs.
-    let points: Vec<(usize, &[BinExt])> =
+    let points: Vec<(usize, &[E])> =
         claims.iter().enumerate().flat_map(|(i, table)| table.iter().map(move |(z, _)| (i, &z[..]))).collect();
-    let banks: Vec<Vec<first_stage::ClaimBanks>> =
+    let banks: Vec<Vec<first_stage::ClaimBanks<E>>> =
         points.iter().map(|&(_, z)| tables.iter().map(|&s| first_stage::ClaimBanks::new(s, z, k0)).collect()).collect();
-    let lanes_on: Vec<Vec<[BinExt; 64]>> = banks.iter().map(|b| b.iter().map(first_stage::ClaimBanks::lanes).collect()).collect();
-    let mut lane_evals: Vec<Vec<[BinExt; 64]>> = vec![Vec::new(); tables.len()];
+    let lanes_on: Vec<Vec<[E; 64]>> = banks.iter().map(|b| b.iter().map(first_stage::ClaimBanks::lanes).collect()).collect();
+    let mut lane_evals: Vec<Vec<[E; 64]>> = vec![Vec::new(); tables.len()];
     for (&(own, _), lanes) in points.iter().zip(&lanes_on) {
         t.absorb_ext(b"binpcs/lanes", &lanes[own]);
         lane_evals[own].push(lanes[own]);
     }
-    let eta = t.challenge_ext();
-    let alpha = t.challenge_ext();
-    let gamma = t.challenge_ext();
+    let eta = t.challenge_field();
+    let alpha: E = t.challenge_field();
+    let gamma = t.challenge_field();
     let pows = powers_alpha(alpha);
     let phi = PhiLut::new(&pows);
     let powers = eta_powers(eta, claims);
     let gammas = gamma_powers(gamma, tables.len());
-    let eps: Vec<BinExt> = powers.iter().flatten().copied().collect();
+    let eps: Vec<E> = powers.iter().flatten().copied().collect();
 
     let subs = params.subspaces(params.word_vars + 1);
     let total_folds = params.total_folds();
@@ -268,35 +268,35 @@ pub fn open(
     // The claim `sum_i gamma^i sigma_i`, and the tables' inner products with each other's weights,
     // `m[i][i'] = <p_i, gamma^i' W_i'>`, read off the lanes: every index round is a quadratic form
     // in them and no weight is written.
-    let mut claim = BinExt::ZERO;
+    let mut claim = E::ZERO;
     for ((lanes, eps), &g) in lane_evals.iter().zip(&powers).zip(&gammas) {
         claim ^= g * table_sigma(lanes, eps, &pows);
     }
     let nt = tables.len();
-    let m: Vec<BinExt> = par::map_range(nt * nt, 1, |ii| {
+    let m: Vec<E> = par::map_range(nt * nt, 1, |ii| {
         let (i, i2) = (ii / nt, ii % nt);
         let inner = points
             .iter()
             .zip(&lanes_on)
             .zip(&eps)
             .filter(|((point, _), _)| point.0 == i2)
-            .fold(BinExt::ZERO, |acc, ((_, lanes), &ep)| acc ^ first_stage::contract(&lanes[i], ep, &phi));
+            .fold(E::ZERO, |acc, ((_, lanes), &ep)| acc ^ first_stage::contract(&lanes[i], ep, &phi));
         gammas[i2] * inner
     });
-    let quad = |a: &[BinExt]| -> BinExt {
-        a.iter().enumerate().fold(BinExt::ZERO, |acc, (i, &ai)| acc ^ ai * dot(&m[i * nt..(i + 1) * nt], a))
+    let quad = |a: &[E]| -> E {
+        a.iter().enumerate().fold(E::ZERO, |acc, (i, &ai)| acc ^ ai * dot(&m[i * nt..(i + 1) * nt], a))
     };
     trace.lap(format_args!("forest: lanes of {} claims on {nt} tables", points.len()));
 
     // The index rounds, on each current table's coefficients over the committed ones.
     let mut index_rounds = Vec::with_capacity(k);
     let mut r_index = Vec::with_capacity(k);
-    let mut combos: Vec<Vec<BinExt>> =
-        (0..nt).map(|i| (0..nt).map(|j| if i == j { BinExt::ONE } else { BinExt::ZERO }).collect()).collect();
+    let mut combos: Vec<Vec<E>> =
+        (0..nt).map(|i| (0..nt).map(|j| if i == j { E::ONE } else { E::ZERO }).collect()).collect();
     while combos.len() > 1 {
-        let mut msg = [BinExt::ZERO; 2];
+        let mut msg = [E::ZERO; 2];
         for pair in combos.chunks_exact(2) {
-            let sum: Vec<BinExt> = pair[0].iter().zip(&pair[1]).map(|(&x, &y)| x ^ y).collect();
+            let sum: Vec<E> = pair[0].iter().zip(&pair[1]).map(|(&x, &y)| x ^ y).collect();
             msg = [msg[0] ^ quad(&pair[0]), msg[1] ^ quad(&sum)];
         }
         index_rounds.push(msg);
@@ -317,7 +317,7 @@ pub fn open(
         None if params.final_vars > 0 => first_stage::After::Tail,
         None => first_stage::After::End,
     };
-    let stage_claims: Vec<first_stage::StageClaim<'_>> = points
+    let stage_claims: Vec<first_stage::StageClaim<'_, E>> = points
         .iter()
         .zip(&banks)
         .zip(&eps)
@@ -334,7 +334,7 @@ pub fn open(
     trace.lap(format_args!("forest: stage 0 on block lanes"));
 
     let mut inner_roots = Vec::with_capacity(params.fold_schedule.len() - 1);
-    let mut inner_trees: Vec<(Vec<BinExt>, BinMerkleTree, usize)> = Vec::with_capacity(params.fold_schedule.len() - 1);
+    let mut inner_trees: Vec<(Vec<E>, BinMerkleTree, usize)> = Vec::with_capacity(params.fold_schedule.len() - 1);
     for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
         let stage_first = step;
         let mut stage_coins = Vec::with_capacity(k_fold);
@@ -434,11 +434,11 @@ pub fn open(
 }
 
 /// Verify `proof` for the claims `claims[i]` on the table committed at `roots[i]`.
-pub fn verify(
+pub fn verify<E: ChallengeField>(
     params: &BinPcsParams,
     roots: &[BinCommitment],
-    claims: &[&Claims],
-    proof: &ForestProof,
+    claims: &[&Claims<E>],
+    proof: &ForestProof<E>,
     bound: bool,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
@@ -471,22 +471,22 @@ pub fn verify(
         for (s, (z, expected)) in lanes.iter().zip(table.iter()) {
             t.absorb_ext(b"binpcs/lanes", s);
             let eq_lo = eq_table(&z[..6]);
-            let got = s.iter().zip(&eq_lo).fold(BinExt::ZERO, |acc, (&su, &eu)| acc ^ (su * eu));
+            let got = s.iter().zip(&eq_lo).fold(E::ZERO, |acc, (&su, &eu)| acc ^ (su * eu));
             if got != *expected {
                 return Err(BinPcsError::RingSwitch);
             }
         }
     }
-    let eta = t.challenge_ext();
-    let alpha = t.challenge_ext();
-    let gamma = t.challenge_ext();
+    let eta = t.challenge_field();
+    let alpha: E = t.challenge_field();
+    let gamma = t.challenge_field();
     let pows = powers_alpha(alpha);
     let powers = eta_powers(eta, claims);
-    let mut claim = BinExt::ZERO;
+    let mut claim = E::ZERO;
     for ((lanes, eps), g) in proof.lane_evals.iter().zip(&powers).zip(gamma_powers(gamma, roots.len())) {
         claim ^= g * table_sigma(lanes, eps, &pows);
     }
-    let r_index: Vec<BinExt> = proof.index_rounds.iter().map(|msg| sumcheck_challenge(t, &mut claim, *msg)).collect();
+    let r_index: Vec<E> = proof.index_rounds.iter().map(|msg| sumcheck_challenge(t, &mut claim, *msg)).collect();
     let e = index_weights(&r_index);
 
     let mut r_prime = Vec::with_capacity(params.word_vars);
@@ -514,7 +514,7 @@ pub fn verify(
     // `W*~(r') = sum_i e_i gamma^i W_i~(r')`: `e_i` and `gamma^i` multiply outside `phi_alpha`,
     // so each table's weight is evaluated on its own.
     let frob = RingFrobCoeffs::new(&pows);
-    let w_eval = table_weights(&frob, &r_prime, claims, eta, gamma).iter().zip(&e).fold(BinExt::ZERO, |acc, (&w, &ei)| acc ^ (ei * w));
+    let w_eval = table_weights(&frob, &r_prime, claims, eta, gamma).iter().zip(&e).fold(E::ZERO, |acc, (&w, &ei)| acc ^ (ei * w));
     if claim != final_mle * w_eval {
         return Err(BinPcsError::Sumcheck);
     }
@@ -581,19 +581,19 @@ pub fn verify(
 /// challenges), and the later stages' fibers with the symbols folded from the stage before put
 /// back ([`OpenedFibers::rebuild`]). It checks only lengths: [`verify`] and a circuit of the
 /// verifier check each table's fibers against its root, and the later stages against theirs.
-pub fn combined_fibers(
+pub fn combined_fibers<E: ChallengeField>(
     params: &BinPcsParams,
-    proof: &ForestProof,
-    e: &[BinExt],
+    proof: &ForestProof<E>,
+    e: &[E],
     queries: Vec<usize>,
-    fold_challenges: &[(BinExt, BinExt)],
+    fold_challenges: &[(E, E)],
     subs: &Subspaces,
-) -> Result<OpenedFibers, BinPcsError> {
+) -> Result<OpenedFibers<E>, BinPcsError> {
     let len = queries.len() << params.fold_schedule[0];
     if e.len() != proof.stage0.len() || proof.rest.openings.is_empty() {
         return Err(BinPcsError::Shape);
     }
-    let mut combined = vec![BinExt::ZERO; len];
+    let mut combined = vec![E::ZERO; len];
     for (op, &ei) in proof.stage0.iter().zip(e) {
         if !op.ext_fibers.is_empty() || op.base_fibers.len() != len {
             return Err(BinPcsError::Shape);
@@ -610,7 +610,7 @@ pub fn unshared_hash_calls(params: &BinPcsParams, block_bytes: usize) -> (usize,
     let mut d = params.word_vars + params.log_inv_rate;
     let mut per_stage = Vec::with_capacity(params.fold_schedule.len());
     for (i, &k) in params.fold_schedule.iter().enumerate() {
-        let leaf_bytes = (if i == 0 { 8 } else { BIN_EXT_BYTES }) << k;
+        let leaf_bytes = (if i == 0 { 8 } else { (params.target.field_bits() / 8) as usize }) << k;
         d -= k;
         per_stage.push(params.queries * (leaf_bytes.div_ceil(block_bytes) + d));
     }
