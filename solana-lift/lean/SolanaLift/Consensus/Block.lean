@@ -1,6 +1,5 @@
 import SolanaLift.Consensus.Emit
 import Std.Data.HashMap
-import Std.Data.HashSet
 
 /-!
 # A bank from Svm's replay of a block
@@ -153,41 +152,25 @@ def afterP : Parse (UInt64 × Array (ByteArray × ByteArray)) := do
     if let some x ← sideP key then out := out.push (key, x)
   return (slot, out)
 
-/-- `OUT_DIR replay-lookup FILE PREV ...`: the bank of `FILE` with every old side that equals an
-after image of its address in one of the earlier banks `PREV ...` read instead of opened
-(`BankOpen.Change.read`), and the after records of the bank just before it (the latest `PREV`)
-held as the circuit's last words; written as `solana_bank_step_open_lookup` (`lookup<n>` for `n`
-earlier banks) with its run order. Prints how many old sides are read and from how many banks
-back. -/
-def emitReplayLookup (dir : System.FilePath) (file : String) (prevs : List String) : IO UInt32 := do
+/-- `OUT_DIR replay-lookup FILE PREV`: the bank of `FILE` with the after records of the bank
+`PREV` just before it as its PREV region, in that bank's change order (the order of its after
+region), and every old side equal to the PREV record of its address read from it instead of
+opened (`BankOpen.Change.read`); written as `solana_bank_step_open_lookup` with its run order. -/
+def emitReplayLookup (dir : System.FilePath) (file prev : String) : IO UInt32 := do
   let (slot, b) ← IO.ofExcept (Bank.ofReplay (← IO.FS.readBinFile file))
-  let keys : Std.HashSet String := b.changes.foldl (fun m c => m.insert (hex c.key)) {}
-  let mut banks : Array (UInt64 × Array (ByteArray × ByteArray)) := #[]
-  for f in prevs do
-    banks := banks.push (← IO.ofExcept ((afterP.run (← IO.FS.readBinFile f)).run' 0))
-  banks := banks.qsort (·.1 < ·.1)
-  let some last := banks.back? | throw (IO.userError "replay-lookup needs an earlier bank")
-  unless last.1 < slot do throw (IO.userError s!"bank {last.1} is not before slot {slot}")
-  -- For every address of this bank, the earlier banks' after images of it, with their slots.
-  let mut after : Std.HashMap String (Array (UInt64 × ByteArray)) := {}
-  for (s, recs) in banks do
-    for (key, img) in recs do
-      let k := hex key
-      if keys.contains k then after := after.insert k ((after.getD k #[]).push (s, img))
-  let back (c : Change) : Option Nat := do
+  let (pslot, recs) ← IO.ofExcept ((afterP.run (← IO.FS.readBinFile prev)).run' 0)
+  unless pslot < slot do throw (IO.userError s!"bank {pslot} is not before slot {slot}")
+  let recs := recs.qsort fun x y => keyLt x.1 y.1
+  let mut index : Std.HashMap String Nat := {}
+  for j in [0:recs.size] do index := index.insert (hex recs[j]!.1) j
+  let read (c : Change) : Option Nat := do
     let x ← c.old
-    let hits := (after.getD (hex c.key) #[]).filter (·.2 == x)
-    let (s, _) ← hits.back?
-    return (slot - s).toNat
-  let mut hist : Array Nat := Array.replicate 65 0
-  let mut olds := 0
-  for c in b.changes do
-    if c.old.isSome then olds := olds + 1
-    if let some d := back c then hist := hist.modify (min d 64) (· + 1)
-  let reads := hist.foldl (· + ·) 0
-  IO.println s!"slot {slot}: {olds} old sides, {reads} equal an after image of their address in the {banks.size} earlier banks (slots {banks[0]!.1}..{last.1}); by slots back: {(List.range 65).filterMap fun d => if hist[d]! = 0 then none else some (d, hist[d]!)}"
-  let tag := if banks.size == 1 then "lookup" else s!"lookup{banks.size}"
-  emitOpenStep dir b tag (fun c => (back c).isSome) last.2
+    let j ← index.get? (hex c.key)
+    if recs[j]!.2 == x then some j else none
+  let olds := (b.changes.filter (·.old.isSome)).size
+  let reads := (b.changes.filter fun c => (read c).isSome).size
+  IO.println s!"slot {slot}: {olds} old sides, {reads} equal the after record of their address in bank {pslot} ({recs.size} records)"
+  emitOpenStep dir b "lookup" read recs
   return 0
 
 end SolanaLift.Consensus
