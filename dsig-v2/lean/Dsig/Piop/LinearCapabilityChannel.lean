@@ -1,5 +1,6 @@
 import Dsig.Piop.Core
 import Dsig.BinField.BinExt
+import Dsig.BinField.ChallengeField
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -22,8 +23,9 @@ over characteristic-2 extension fields (`GF(2^320)` = `Dsig.BinField.BinExt320`)
    * `linear_capability_no_double_spend_or_unminted`: when minted capabilities have unique IDs
      (`Nodup`), exact UFD balance enforces no unminted consumption, no double-spend, and no silent
      capability leak.
-   * `ufd_channel_eval_sound_bound` / `ufd_channel_eval_sound_bound_binExt320`: constructive
-     Schwartz–Zippel bound `≤ max |active emits| |active recvs| / 2^320` on random `γ ← GF(2^320)`.
+   * `ufd_channel_eval_sound_bound` / `ufd_channel_eval_sound_bound_field`: constructive
+     Schwartz–Zippel bound `≤ max |active emits| |active recvs| / 2^bits` on random `γ` from a
+     challenge field (`GF(2^320)` or `GF(2^192)`).
    * `ufd_rejects_double_mint` and `ufd_rejects_triple_spend`: direct polynomial separation and
      concrete `≤ 2 / 2^320`, `≤ 3 / 2^320` evaluation error bounds on the exact attacks that break
      char-2 LogUp with probability `1`.
@@ -479,16 +481,15 @@ theorem ufd_channel_eval_sound_bound {F : Type} [LawfulIntegralDomain F] [Decida
   rw [hfilt]
   exact hsz
 
-/-- Concrete `BinExt320 = GF(2^320)` instantiation: at most `max |emits| |recvs|` bad challenges
-out of `2^320`. -/
-theorem ufd_channel_eval_sound_bound_binExt320
-    (emits recvs : List (CapRow BinExt320))
+/-- At a challenge field (`Dsig.BinField.ChallengeField`: `bin320`, `bin192`): at most
+`max |emits| |recvs|` bad challenges out of `2^bits`. -/
+theorem ufd_channel_eval_sound_bound_field (F : Dsig.BinField.ChallengeField)
+    (emits recvs : List (CapRow F.E))
     (hne : ¬ (activeCaps emits).Perm (activeCaps recvs)) :
-    (BinExt320.elems.filter fun γ => decide (evalCapProduct γ emits = evalCapProduct γ recvs)).length ≤
+    (F.elems.filter fun γ => decide (evalCapProduct γ emits = evalCapProduct γ recvs)).length ≤
       max (activeCaps emits).length (activeCaps recvs).length ∧
-    BinExt320.elems.length = 2 ^ 320 :=
-  ⟨ufd_channel_eval_sound_bound emits recvs BinExt320.elems BinExt320.nodup_elems hne,
-   BinExt320.length_elems⟩
+    F.elems.length = 2 ^ F.bits :=
+  ⟨ufd_channel_eval_sound_bound emits recvs F.elems F.nodup_elems hne, F.length_elems⟩
 
 /-- **Direct UFD Refutation of the Double-Mint Attack (`ufd_rejects_double_mint`).**
 In sharp contrast to `double_mint_binExt320_logup_forges` (where naive char-2 LogUp accepts with
@@ -505,8 +506,8 @@ theorem ufd_rejects_double_mint (xStar : BinExt320) :
     have hlen := hperm.length_eq
     simp [activeCaps] at hlen
   refine ⟨fun heq => hne ((ufd_grand_product_multiset_sound _ _).mp heq), ?_⟩
-  simpa [activeCaps] using
-    (ufd_channel_eval_sound_bound_binExt320 [] [(true, xStar), (true, xStar)] hne).1
+  exact Nat.le_trans (ufd_channel_eval_sound_bound_field Dsig.BinField.bin320 [] [(true, xStar), (true, xStar)] hne).1
+    (by simp [activeCaps]; exact Nat.le_of_eq rfl)
 
 /-- **Direct UFD Refutation of the Triple-Spend Attack (`ufd_rejects_triple_spend`).**
 In sharp contrast to `triple_spend_binExt320_logup_forges` (where naive char-2 LogUp accepts with
@@ -522,8 +523,8 @@ theorem ufd_rejects_triple_spend (v : BinExt320) :
     have hlen := hperm.length_eq
     simp [activeCaps] at hlen
   refine ⟨fun heq => hne ((ufd_grand_product_multiset_sound _ _).mp heq), ?_⟩
-  simpa [activeCaps] using
-    (ufd_channel_eval_sound_bound_binExt320 [(true, v)] [(true, v), (true, v), (true, v)] hne).1
+  exact Nat.le_trans (ufd_channel_eval_sound_bound_field Dsig.BinField.bin320 [(true, v)] [(true, v), (true, v), (true, v)] hne).1
+    (by simp [activeCaps]; exact Nat.le_of_eq rfl)
 
 end Dsig.Piop.LinearCapabilityChannel
 
@@ -542,6 +543,6 @@ end Dsig.Piop.LinearCapabilityChannel
   Dsig.Piop.LinearCapabilityChannel.ufd_grand_product_exact_count
   Dsig.Piop.LinearCapabilityChannel.linear_capability_no_double_spend_or_unminted
   Dsig.Piop.LinearCapabilityChannel.ufd_channel_eval_sound_bound
-  Dsig.Piop.LinearCapabilityChannel.ufd_channel_eval_sound_bound_binExt320
+  Dsig.Piop.LinearCapabilityChannel.ufd_channel_eval_sound_bound_field
   Dsig.Piop.LinearCapabilityChannel.ufd_rejects_double_mint
   Dsig.Piop.LinearCapabilityChannel.ufd_rejects_triple_spend
