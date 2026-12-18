@@ -650,6 +650,10 @@ fn table(trace: &Trace, layer: usize, shape: Shape, rho: &[BinExt], mu: &[BinExt
     }
     let (group, groups, mask) = (shape.group(), shape.groups(), shape.mask());
     let eq_k = eq_table(rho);
+    #[cfg(target_arch = "x86_64")]
+    if shape.pack() == PACK && shape.skip == MAX_SKIP && crate::table_gfni::available() {
+        return table_gfni(trace, layer, shape, &eq_k, mu);
+    }
     // `half[h][v] = sum_{t : bit t of v} mu[8 h + t]`, then scaled per pack.
     let mut half = [[BinExt::ZERO; 256]; 2];
     for (h, tab) in half.iter_mut().enumerate() {
@@ -692,6 +696,23 @@ fn table(trace: &Trace, layer: usize, shape: Shape, rho: &[BinExt], mu: &[BinExt
                 }
                 *slot = v;
             }
+        }
+    });
+    out
+}
+
+/// [`table`] by byte maps ([`crate::table_gfni`]), a group a task: the same rows.
+#[cfg(target_arch = "x86_64")]
+fn table_gfni(trace: &Trace, layer: usize, shape: Shape, eq_k: &[BinExt], mu: &[BinExt]) -> Vec<BinExt> {
+    let maps = crate::table_gfni::TableMaps::new(eq_k, mu);
+    let nb = shape.group_blocks();
+    let mut out = vec![BinExt::ZERO; shape.groups() * STATE_BITS];
+    dsig_field::traffic::stream(trace.blocks.len() * core::mem::size_of::<Block>(), core::mem::size_of_val(out.as_slice()));
+    par::for_each_aligned_chunk_mut(&mut out, STATE_BITS, 1, |off, rows| {
+        let mut bs = vec![[0u64; STATE_BITS]; nb];
+        for (i, row) in rows.chunks_exact_mut(STATE_BITS).enumerate() {
+            group_linear(trace, layer, shape, off / STATE_BITS + i, &mut bs);
+            maps.row(&bs, row);
         }
     });
     out
@@ -1307,6 +1328,55 @@ mod tests {
                 let buckets = product_sums_buckets(&trace, layer, shape, &claim);
                 let outer = product_sums_gfni(&trace, layer, shape, &claim);
                 assert!(outer == buckets, "count {count} mixed {mixed} layer {layer} sparse {sparse}");
+            }
+        }
+    }
+
+    /// The byte-map table is the lookup table, on both variants' shapes.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn byte_map_table_is_the_lookup_table() {
+        if !crate::table_gfni::available() {
+            eprintln!("no AVX-512 VBMI with GFNI on this CPU: the byte-map table is not run");
+            return;
+        }
+        let mut rng = SplitMix64::new(83);
+        for (count, mixed) in [(256usize, false), (1024, false), (512, true)] {
+            let inputs: Vec<crate::State> = (0..count).map(|_| [(); 25].map(|_| rng.next_u64())).collect();
+            let variant = if mixed { Variant::Keccak24Checkpointed } else { Variant::Keccak24 };
+            let (trace, _, _) = Trace::build(variant, &inputs);
+            let shape = Shape::new(count.trailing_zeros() as usize, mixed);
+            for layer in [0, 6, 12] {
+                let rho: Vec<BinExt> = (0..shape.skip).map(|_| rand_ext(&mut rng)).collect();
+                let mut mu: Vec<BinExt> = (0..shape.pack()).map(|_| rand_ext(&mut rng)).collect();
+                mu[1] = BinExt::ZERO;
+                mu[2] = BinExt::ONE;
+                let lookup = {
+                    // The lookup path, as `table` runs it without the byte maps.
+                    let eq_k = eq_table(&rho);
+                    let mut half = [[BinExt::ZERO; 256]; 2];
+                    for (h, tab) in half.iter_mut().enumerate() {
+                        for v in 1usize..256 {
+                            tab[v] = tab[v & (v - 1)] ^ mu[8 * h + v.trailing_zeros() as usize];
+                        }
+                    }
+                    let mut out = vec![BinExt::ZERO; shape.groups() * STATE_BITS];
+                    let mut bs = vec![[0u64; STATE_BITS]; shape.group_blocks()];
+                    for g in 0..shape.groups() {
+                        group_linear(&trace, layer, shape, g, &mut bs);
+                        for j in 0..STATE_BITS {
+                            let mut v = BinExt::ZERO;
+                            for k in 0..shape.group() {
+                                let a = chunk(&bs, shape.pack_loc(k), shape.mask(), j);
+                                v ^= eq_k[k] * (half[0][(a & 0xff) as usize] ^ half[1][(a >> 8) as usize]);
+                            }
+                            out[g * STATE_BITS + j] = v;
+                        }
+                    }
+                    out
+                };
+                let maps = table_gfni(&trace, layer, shape, &eq_table(&rho), &mu);
+                assert!(maps == lookup, "count {count} mixed {mixed} layer {layer}");
             }
         }
     }

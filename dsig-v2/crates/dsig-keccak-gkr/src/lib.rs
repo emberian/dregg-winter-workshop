@@ -50,6 +50,8 @@ mod gf2p8;
 mod products_gfni;
 #[cfg(target_arch = "x86_64")]
 mod skip_gfni;
+#[cfg(target_arch = "x86_64")]
+mod table_gfni;
 mod sumcheck;
 mod verifier;
 pub mod wiring;
