@@ -268,26 +268,35 @@ pub(crate) struct WiringGpu {
     pub(crate) lists: bool,
 }
 
-/// Count the copy lists' runs into the `slots` packed blocks on the device when a backend
-/// applies to blocks of up to `words` words (`lists` gives them, inside an explicit scope only);
-/// `None` sends the caller to the CPU.
-pub(crate) fn maybe_wiring_count(
+/// Upload the copy lists and mark the table blocks (`cover`, first and last bit) their runs
+/// meet on the device, when a backend applies to a table of `words` words (`lists` gives them,
+/// inside an explicit scope only: an automatic session keeps every entry on the host); `None`
+/// sends the caller to the CPU, and no block marked means the host marks them all.
+pub(crate) fn maybe_wiring_touch(
     words: usize,
     lists: impl FnOnce() -> (Vec<u32>, Vec<u32>, [(u32, u32, u32); 2]),
-    cover: &[(u32, u32, Option<u32>)],
-    slots: usize,
-) -> Option<(WiringGpu, EntryCounts)> {
+    cover: &[(u32, u32)],
+) -> Option<(WiringGpu, Vec<bool>)> {
     let Backend { client, tail_threshold, auto } = backend_for(words)?;
     let lists = (!auto).then(lists);
     let copy = lists.as_ref().map(|(w, sw, factors)| CopyLists { words: w, subwords: sw, factors: *factors });
-    match ServiceWiringBlocks::count(&client, copy, cover, slots) {
-        Ok((blocks, counts)) => {
-            let lists = counts.overflow.is_some() && lists.is_some();
-            Some((WiringGpu { blocks, tail_threshold, auto, lists }, counts))
-        }
+    match ServiceWiringBlocks::touch(&client, copy, cover) {
+        Ok((blocks, touched)) => Some((WiringGpu { blocks, tail_threshold, auto, lists: lists.is_some() }, touched)),
         Err(_) if auto => {
             record_cpu_fallback();
             None
+        }
+        Err(e) => panic!("Vulkan wiring copy lists failed inside try_with_gpu scope: {e}"),
+    }
+}
+
+/// Count the copy lists' runs into the `n_slots` packed blocks (`slots`, each cover block's);
+/// the runs left to the host, or `None` when the host walks the lists itself.
+pub(crate) fn wiring_count(gpu: &mut WiringGpu, slots: &[Option<u32>], n_slots: usize) -> Option<Vec<Overflow>> {
+    match gpu.blocks.count(slots, n_slots) {
+        Ok(counts) => {
+            gpu.lists &= counts.overflow.is_some();
+            counts.overflow.filter(|_| gpu.lists)
         }
         Err(e) => panic!("Vulkan wiring entries failed inside try_with_gpu scope: {e}"),
     }

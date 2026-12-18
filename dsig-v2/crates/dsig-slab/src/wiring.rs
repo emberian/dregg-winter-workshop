@@ -1124,6 +1124,11 @@ impl Wiring {
     /// Which blocks of `cover` hold a constrained position, read off the public lists without
     /// expanding the compact descriptors. Call after [`Self::validate_bounds`].
     pub fn touched_blocks(&self, cover: &[(usize, usize)]) -> Vec<bool> {
+        self.touched_blocks_in(cover, true)
+    }
+
+    /// [`Self::touched_blocks`], leaving out the word and subword copies unless `copies`.
+    fn touched_blocks_in(&self, cover: &[(usize, usize)], copies: bool) -> Vec<bool> {
         let mut t = vec![false; cover.len()];
         for &(p, q) in &self.equal {
             mark_range(cover, &mut t, p, 1);
@@ -1132,16 +1137,18 @@ impl Wiring {
         for &(p, _) in &self.fixed {
             mark_range(cover, &mut t, p, 1);
         }
-        for &(wp, wq) in &self.word_copies {
-            mark_range(cover, &mut t, wp << 6, 64);
-            mark_range(cover, &mut t, wq << 6, 64);
+        if copies {
+            for &(wp, wq) in &self.word_copies {
+                mark_range(cover, &mut t, wp << 6, 64);
+                mark_range(cover, &mut t, wq << 6, 64);
+            }
+            for &(p, q, len) in &self.subword_copies {
+                mark_range(cover, &mut t, p, len as usize);
+                mark_range(cover, &mut t, q, len as usize);
+            }
         }
         for &(wp, _) in &self.fixed_words {
             mark_range(cover, &mut t, wp << 6, 64);
-        }
-        for &(p, q, len) in &self.subword_copies {
-            mark_range(cover, &mut t, p, len as usize);
-            mark_range(cover, &mut t, q, len as usize);
         }
         for &(p, _, len) in &self.subword_fixed {
             mark_range(cover, &mut t, p, len as usize);
@@ -1832,7 +1839,27 @@ impl Wiring {
         let ch = self.weights_for(r)?;
         phase.lap("wiring: challenges and weights");
         let cover = cover(table.layout);
+        // With a device, it takes the copy lists and marks the blocks they meet (inside an
+        // explicit scope; [`crate::gpu::maybe_wiring_touch`]); the host marks the rest.
+        #[cfg(feature = "vulkan")]
+        let mut gpu = if ch.legacy_e.is_none() && n <= 32 {
+            let cover32: Vec<(u32, u32)> = cover.iter().map(|&(off, vars)| (off as u32, (off + (1 << vars) - 1) as u32)).collect();
+            crate::gpu::maybe_wiring_touch(table.words.len(), || self.copy_lists(&ch), &cover32)
+        } else {
+            None
+        };
+        #[cfg(feature = "vulkan")]
+        let touched = match &gpu {
+            Some((g, marked)) if g.lists => {
+                let mut t = self.touched_blocks_in(&cover, false);
+                t.iter_mut().zip(marked).for_each(|(t, &m)| *t |= m);
+                t
+            }
+            _ => self.touched_blocks(&cover),
+        };
+        #[cfg(not(feature = "vulkan"))]
         let touched = self.touched_blocks(&cover);
+        phase.lap("wiring: blocks the constraints touch");
         let blocks: Vec<usize> = (0..cover.len()).filter(|&i| touched[i]).collect();
         if crate::slab::trace_enabled() {
             let kinds: Vec<String> =
@@ -1931,29 +1958,16 @@ impl Wiring {
             pslot[j] = p;
         }
         let eq_r6 = (ch.r.len() >= 6).then(|| eq_table(&ch.r[..6]));
-        // With a device, it counts the copy lists' runs into the packed blocks and, inside an
-        // explicit scope, builds their entries itself; the host walks the other constraints and
-        // the runs the device left to it ([`crate::gpu::maybe_wiring_count`]).
-        #[cfg(feature = "vulkan")]
-        let mut gpu = if ch.legacy_e.is_none() && !packed_js.is_empty() && n <= 32 {
-            let words = packed_js.iter().map(|&j| 1usize << cover[blocks[j]].1.saturating_sub(6)).max().unwrap_or(0);
-            let cover32: Vec<(u32, u32, Option<u32>)> = cover
-                .iter()
-                .enumerate()
-                .map(|(i, &(off, vars))| {
-                    let p = (slot[i] != usize::MAX && packed[i]).then(|| pslot[slot[i]] as u32);
-                    (off as u32, (off + (1 << vars) - 1) as u32, p)
-                })
-                .collect();
-            let gpu = crate::gpu::maybe_wiring_count(words, || self.copy_lists(&ch), &cover32, packed_js.len());
-            phase.lap("wiring: copy runs counted on the device");
-            gpu
-        } else {
-            None
-        };
+        // The device counts the copy lists' runs into the packed blocks and builds their entries
+        // itself; the host walks the other constraints and the runs the device left to it.
         #[cfg(feature = "vulkan")]
         let device_lists: Option<Vec<(u8, u8, u32)>> = match gpu.as_mut() {
-            Some((g, counts)) if g.lists => counts.overflow.take().map(|o| o.into_iter().map(|x| (x.list, x.side, x.k)).collect()),
+            Some((g, _)) if g.lists => {
+                let slots: Vec<Option<u32>> = (0..cover.len()).map(|i| (slot[i] != usize::MAX && packed[i]).then(|| pslot[slot[i]] as u32)).collect();
+                let over = crate::gpu::wiring_count(g, &slots, packed_js.len());
+                phase.lap("wiring: copy runs counted on the device");
+                over.map(|o| o.into_iter().map(|x| (x.list, x.side, x.k)).collect())
+            }
             _ => None,
         };
         #[cfg(not(feature = "vulkan"))]
@@ -2047,7 +2061,7 @@ impl Wiring {
         #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
         let mut device_shapes: Vec<Option<Vec<(RunShape, Vec<BinExt>)>>> = (0..blocks.len()).map(|_| None).collect();
         #[cfg(feature = "vulkan")]
-        if let Some((g, _)) = &gpu {
+        if let Some((g, _)) = gpu.as_ref().filter(|_| !packed_js.is_empty()) {
             let factors = SharedFactors::new(&ch.sources, packed_js.iter().map(|&j| records[j].values.as_slice()));
             let plans: Vec<crate::gpu::BlockPlan<'_>> = packed_js
                 .iter()

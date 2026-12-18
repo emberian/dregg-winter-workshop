@@ -5,10 +5,12 @@
 //! group (a bit of the word, or a run shape weighed by `eq(r[..6], .)`). [`WiringBlocks`] keeps
 //! every packed block of a proof on the device:
 //!
-//! 1. [`WiringBlocks::count`] uploads the circuit's word and subword copy lists and counts, per
-//!    block and run key `65 o + len` ([`KEYS`] of them), the runs they send into each block
-//!    (`wiring_entries.comp` mode 0); a run that crosses a word or a block's end, or lands in a
-//!    block that is not packed, comes back to the host as an [`Overflow`].
+//! 1. [`WiringBlocks::touch`] uploads the circuit's word and subword copy lists and marks the
+//!    table blocks their runs meet (`wiring_entries.comp` mode 2), from which the host picks the
+//!    packed blocks; [`WiringBlocks::count`] then counts, per packed block and run key
+//!    `65 o + len` ([`KEYS`] of them), the runs they send into each block (mode 0); a run that
+//!    crosses a word or a block's end, or lands in a block that is not packed, comes back to the
+//!    host as an [`Overflow`].
 //! 2. [`WiringBlocks::place`] lays each block's groups out (bits first, then every raw group that
 //!    holds an entry, by raw id), uploads the host's entries into their groups, writes the lists'
 //!    entries after them on the device (mode 1), uploads the block's words and returns each
@@ -86,6 +88,7 @@ struct Resident {
 pub struct WiringBlocks<D: Deref<Target = Device> + Clone> {
     dev: D,
     lists: Option<(Buffer, Buffer, usize, usize)>,
+    cover: usize,
     slots: usize,
     keys: Vec<u32>,
     prods: Option<Rc<Buffer>>,
@@ -97,76 +100,112 @@ pub struct WiringBlocks<D: Deref<Target = Device> + Clone> {
 const OVERFLOW_CAP: usize = 1 << 20;
 
 impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
-    /// Upload `lists` and count their runs into the `slots` packed blocks. `cover` gives every
-    /// block of the table `(first bit, last bit, packed slot)`, sorted by first bit. Without
-    /// lists nothing is dispatched and every count is zero.
-    pub fn count(dev: D, lists: Option<CopyLists<'_>>, cover: &[(u32, u32, Option<u32>)], slots: usize) -> Result<(Self, EntryCounts), Error> {
+    /// Upload `lists` and mark the cover blocks their runs meet. `cover` gives every block of the
+    /// table `(first bit, last bit)`, sorted by first bit. Without lists nothing is dispatched,
+    /// no block is marked and every count of [`Self::count`] is zero.
+    pub fn touch(dev: D, lists: Option<CopyLists<'_>>, cover: &[(u32, u32)]) -> Result<(Self, Vec<bool>), Error> {
         crate::sumcheck::check_sg32(&dev)?;
-        if cover.is_empty() || cover.windows(2).any(|c| c[0].0 >= c[1].0) || cover.iter().any(|c| c.2.is_some_and(|s| s as usize >= slots)) {
-            return Err(Error::Shape("wiring cover blocks sorted by first bit, slots below the block count".into()));
+        if cover.is_empty() || cover.windows(2).any(|c| c[0].0 >= c[1].0 || c[0].1 >= c[1].0) || cover.iter().any(|c| c.0 > c.1) {
+            return Err(Error::Shape("wiring cover blocks disjoint and sorted by first bit".into()));
         }
-        let mut out = Self { dev, lists: None, slots, keys: vec![0; slots * KEYS], prods: None, tables: None, blocks: (0..slots).map(|_| None).collect() };
-        let Some(lists) = lists else {
-            let counts = EntryCounts { keys: out.keys.clone(), overflow: Some(Vec::new()) };
-            return Ok((out, counts));
-        };
+        let mut out = Self { dev, lists: None, cover: cover.len(), slots: 0, keys: Vec::new(), prods: None, tables: None, blocks: Vec::new() };
+        let Some(lists) = lists else { return Ok((out, vec![false; cover.len()])) };
         if lists.words.len() % 2 != 0 || lists.subwords.len() % 3 != 0 {
             return Err(Error::Shape("word copies come in pairs and subword copies in triples".into()));
         }
         let (n_words, n_sub) = (lists.words.len() / 2, lists.subwords.len() / 3);
         let mut params = vec![0u32; 16 + 3 * cover.len()];
-        let cap = OVERFLOW_CAP.min(2 * (n_words + n_sub)).max(1);
         params[0] = to_u32(cover.len(), "cover blocks")?;
-        params[1] = to_u32(cap, "overflow capacity")?;
         for (l, &(lo_at, hi_at, lv)) in lists.factors.iter().enumerate() {
             params[4 + 4 * l..7 + 4 * l].copy_from_slice(&[lo_at, hi_at, lv]);
         }
-        for (c, &(first, last, slot)) in cover.iter().enumerate() {
-            params[16 + 3 * c..19 + 3 * c].copy_from_slice(&[first, last, slot.unwrap_or(u32::MAX)]);
+        for (c, &(first, last)) in cover.iter().enumerate() {
+            params[16 + 3 * c..19 + 3 * c].copy_from_slice(&[first, last, u32::MAX]);
         }
         let list_buf = out.dev.buffer(((lists.words.len() + lists.subwords.len()).max(1) * 4) as u64)?;
         let params_buf = out.dev.buffer((params.len() * 4) as u64)?;
-        let keys_buf = out.dev.buffer((slots.max(1) * KEYS * 4) as u64)?;
-        let over_buf = out.dev.buffer(((1 + 2 * cap) * 4) as u64)?;
-        let keys_bytes = (slots * KEYS * 4) as u64;
+        let flags = out.dev.buffer((cover.len() * 4) as u64)?;
+        let unused = out.dev.buffer(4)?;
         let mut steps = vec![
             Step::Upload(&list_buf, u32s_as_bytes(lists.words)),
             Step::UploadAt(&list_buf, (lists.words.len() * 4) as u64, u32s_as_bytes(lists.subwords)),
             Step::Upload(&params_buf, u32s_as_bytes(&params)),
-            Step::Zero(&keys_buf, keys_bytes.max(4)),
-            Step::Zero(&over_buf, 4),
+            Step::Zero(&flags, (cover.len() * 4) as u64),
             Step::TimerStart,
         ];
         for (list, count, at) in [(0u32, n_words, 0usize), (1, n_sub, lists.words.len())] {
             if count > 0 {
                 steps.push(Step::Dispatch(
                     Kernel::WiringEntries,
-                    vec![&list_buf, &params_buf, &keys_buf, &over_buf],
+                    vec![&list_buf, &params_buf, &flags, &unused],
+                    [to_u32(count, "copies")?, list, 2, to_u32(at, "list offset")?],
+                    count.div_ceil(128).min(4096) as u32,
+                ));
+            }
+        }
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&flags, 0, (cover.len() * 4) as u64));
+        let touched = out.dev.run_with(&steps, |slices| copy_bytes_to_u32s(slices[0]).iter().map(|&f| f != 0).collect())?;
+        drop(steps);
+        out.lists = Some((list_buf, params_buf, n_words, n_sub));
+        Ok((out, touched))
+    }
+
+    /// Count the lists' runs into the packed blocks: `slots` gives each cover block's packed slot,
+    /// `n_slots` the packed blocks. The runs that cross a word or a block's end, or land in a block
+    /// that is not packed, come back as the host's ([`EntryCounts::overflow`]).
+    pub fn count(&mut self, slots: &[Option<u32>], n_slots: usize) -> Result<EntryCounts, Error> {
+        if slots.len() != self.cover || slots.iter().any(|s| s.is_some_and(|s| s as usize >= n_slots)) {
+            return Err(Error::Shape("a packed slot for each cover block, below the packed blocks".into()));
+        }
+        self.slots = n_slots;
+        self.keys = vec![0; n_slots * KEYS];
+        self.blocks = (0..n_slots).map(|_| None).collect();
+        let Some((list_buf, params_buf, n_words, n_sub)) = &self.lists else {
+            return Ok(EntryCounts { keys: self.keys.clone(), overflow: Some(Vec::new()) });
+        };
+        let (n_words, n_sub) = (*n_words, *n_sub);
+        let cap = OVERFLOW_CAP.min(2 * (n_words + n_sub)).max(1);
+        // The overflow comes back in one download when it is short, else in a second.
+        let first = cap.min(1 << 14);
+        let column: Vec<u32> = slots.iter().map(|s| s.unwrap_or(u32::MAX)).collect();
+        let keys_bytes = (n_slots.max(1) * KEYS * 4) as u64;
+        let keys_buf = self.dev.buffer(keys_bytes)?;
+        let over_buf = self.dev.buffer(((1 + 2 * cap) * 4) as u64)?;
+        let cap_word = [to_u32(cap, "overflow capacity")?];
+        let mut steps = vec![Step::UploadAt(params_buf, 4, u32s_as_bytes(&cap_word))];
+        for (c, s) in column.iter().enumerate() {
+            steps.push(Step::UploadAt(params_buf, ((18 + 3 * c) * 4) as u64, u32s_as_bytes(core::slice::from_ref(s))));
+        }
+        steps.extend([Step::Zero(&keys_buf, keys_bytes), Step::Zero(&over_buf, 4), Step::TimerStart]);
+        for (list, count, at) in [(0u32, n_words, 0usize), (1, n_sub, 2 * n_words)] {
+            if count > 0 {
+                steps.push(Step::Dispatch(
+                    Kernel::WiringEntries,
+                    vec![list_buf, params_buf, &keys_buf, &over_buf],
                     [to_u32(count, "copies")?, list, 0, to_u32(at, "list offset")?],
                     count.div_ceil(128).min(4096) as u32,
                 ));
             }
         }
         steps.push(Step::TimerStop);
-        steps.push(Step::Download(&keys_buf, 0, keys_bytes.max(4)));
-        steps.push(Step::Download(&over_buf, 0, ((1 + 2 * cap) * 4) as u64));
-        let (keys, overflow) = out.dev.run_with(&steps, |slices| {
-            let mut keys = copy_bytes_to_u32s(slices[0]);
-            keys.truncate(slots * KEYS);
-            let over = copy_bytes_to_u32s(slices[1]);
-            let n = over[0] as usize;
-            let overflow = (n <= cap).then(|| {
-                over[1..1 + 2 * n].chunks_exact(2).map(|p| Overflow { list: (p[0] >> 1) as u8, side: (p[0] & 1) as u8, k: p[1] }).collect::<Vec<_>>()
-            });
-            (keys, overflow)
-        })?;
+        steps.push(Step::Download(&keys_buf, 0, keys_bytes));
+        steps.push(Step::Download(&over_buf, 0, ((1 + 2 * first) * 4) as u64));
+        let (mut keys, mut over) = self.dev.run_with(&steps, |slices| (copy_bytes_to_u32s(slices[0]), copy_bytes_to_u32s(slices[1])))?;
         drop(steps);
-        if overflow.is_some() {
-            out.lists = Some((list_buf, params_buf, n_words, n_sub));
-            out.keys = keys;
+        let n = over[0] as usize;
+        if n > first && n <= cap {
+            let rest = self.dev.run_with(&[Step::Download(&over_buf, ((1 + 2 * first) * 4) as u64, (2 * (n - first) * 4) as u64)], |slices| copy_bytes_to_u32s(slices[0]))?;
+            over.extend(rest);
         }
-        let counts = EntryCounts { keys: out.keys.clone(), overflow };
-        Ok((out, counts))
+        let overflow = (n <= cap).then(|| over[1..1 + 2 * n].chunks_exact(2).map(|p| Overflow { list: (p[0] >> 1) as u8, side: (p[0] & 1) as u8, k: p[1] }).collect::<Vec<_>>());
+        keys.truncate(n_slots * KEYS);
+        if overflow.is_some() {
+            self.keys = keys;
+        } else {
+            self.lists = None;
+        }
+        Ok(EntryCounts { keys: self.keys.clone(), overflow })
     }
 
     /// Lay out and upload every packed block (`blocks[slot]`), write the lists' entries into

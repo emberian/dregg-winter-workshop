@@ -23,7 +23,10 @@
 //   bit; 2 keys (uint, KEYS a slot): mode 0 counts, mode 1 the next free entry of each key;
 //   3 mode 0: overflow ([0] count, then (2 list + side, k) pairs); mode 1: the entries (uint
 //   triples, indexed by the keys' cursors).
-// Push: constraints in the list, list (0 or 1), mode (0 count, 1 scatter), first uint of the list.
+// Mode 2 marks the cover blocks every run meets (keys[c] = 1), before any block has a slot: the
+// blocks the prover's wiring touches, from which the host picks the packed ones.
+// Push: constraints in the list, list (0 or 1), mode (0 count, 1 scatter, 2 touch), first uint of
+// the list.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -73,6 +76,15 @@ void main() {
                     pos = x;
                     len = lists[pc.at + 3u * k + 2u];
                 }
+            }
+            if (pc.mode == 2u) {
+                if (live) {
+                    uint c1 = block_of(pos + (len - 1u));
+                    for (uint c = block_of(pos); c <= c1; ++c) {
+                        if (keys[c] == 0u) atomicOr(keys[c], 1u);
+                    }
+                }
+                continue;
             }
             uint o = pos & 63u;
             uint c = live ? block_of(pos) : 0u;
