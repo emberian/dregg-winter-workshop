@@ -1,0 +1,89 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// One slice of a layer of an elliptic-curve FFT domain from the previous one (dsig_sidecar::ecfft::
+// ecfft_domain): the next layer's coordinate b is psi(x) = (X^2 + A X + B) / X, X = x - xk, of
+// the previous layer's first pair member x = In[b] (Iso2::psi_batch), written to Out0[b / 2]
+// (even b) or Out1[b / 2] (odd b). The X are inverted in batches: thread th takes
+// b = th + j threads, j < chunk (prefix products in Scratch). Consts: (xk, A, B) per layer.
+
+#include "include/montfp.glsl"
+#include "include/fp_vec.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer In { uvec4 src[]; };
+layout(std430, set = 0, binding = 1) buffer Scratch { uvec4 scratch[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Consts { uvec4 consts[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Out0 { uvec4 out0[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Out1 { uvec4 out1[]; };
+
+layout(push_constant) uniform Push {
+    // Elements of this slice, which starts at element base.
+    uint n;
+    uint iso;
+    uint threads;
+    uint chunk;
+    uint base;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+void layer(uint th) {
+    uint xk[FP_LIMBS];
+    uint ca[FP_LIMBS];
+    uint cb[FP_LIMBS];
+    FP_LOAD(consts, 3u * pc.iso, xk);
+    FP_LOAD(consts, 3u * pc.iso + 1u, ca);
+    FP_LOAD(consts, 3u * pc.iso + 2u, cb);
+    uint acc[FP_LIMBS] = FP_ONE;
+    for (uint j = 0u; j < pc.chunk; ++j) {
+        uint b = th + j * pc.threads;
+        if (b >= pc.n) {
+            break;
+        }
+        FP_STORE(scratch, b, acc);
+        b += pc.base;
+        uint x[FP_LIMBS];
+        FP_LOAD(src, b, x);
+        fp_sub(x, xk, x);
+        fp_mul(acc, x, acc);
+    }
+    uint inv[FP_LIMBS];
+    fp_inv(acc, inv);
+    for (uint jj = pc.chunk; jj > 0u; --jj) {
+        uint b = th + (jj - 1u) * pc.threads;
+        if (b >= pc.n) {
+            continue;
+        }
+        uint pre[FP_LIMBS];
+        FP_LOAD(scratch, b, pre);
+        b += pc.base;
+        uint x[FP_LIMBS];
+        FP_LOAD(src, b, x);
+        fp_sub(x, xk, x);
+        uint xi[FP_LIMBS];
+        fp_mul(inv, pre, xi);
+        fp_mul(inv, x, inv);
+        uint num[FP_LIMBS];
+        fp_add(x, ca, num);
+        fp_mul(num, x, num);
+        fp_add(num, cb, num);
+        fp_mul(num, xi, num);
+        if ((b & 1u) == 0u) {
+            FP_STORE(out0, b >> 1u, num);
+        } else {
+            FP_STORE(out1, b >> 1u, num);
+        }
+    }
+}
+
+void main() {
+    uint stride = gl_NumWorkGroups.x * 64u;
+    for (uint th = gl_GlobalInvocationID.x; th < pc.threads; th += stride) {
+        layer(th);
+    }
+}

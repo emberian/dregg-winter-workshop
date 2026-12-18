@@ -1,0 +1,119 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// The coset of one elliptic-curve FFT domain (dsig_sidecar::ecfft::ecfft_domain) on the device:
+//   mode 0, one doubling of the table: Pts[count + i] = Pts[i] + step for i < count, affine
+//     (lambda = (sy - y) / (sx - x), x3 = lambda^2 - a2 - x - sx, y3 = lambda (x - x3) - y), the
+//     denominators inverted in batches: thread th takes i = th + j threads, j < chunk, one
+//     inversion per thread (prefix products in Scratch);
+//   mode 1, the coset's coordinates into layer 0: position pos = first + i of the domain holds
+//     x(Pts[bitrev_k(i)]), written to Tw0[pos / 2] (even pos) or Tw1[pos / 2] (odd).
+// Points are (x, y) element pairs. Consts: a2, then the steps [2^t] g as points.
+
+#include "include/montfp.glsl"
+#include "include/fp_vec.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Pts { uvec4 pts[]; };
+layout(std430, set = 0, binding = 1) buffer Scratch { uvec4 scratch[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Consts { uvec4 consts[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Tw0 { uvec4 tw0[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Tw1 { uvec4 tw1[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;
+    // mode 0: points in the table; mode 1: k (the coset has 2^k points).
+    uint count;
+    // mode 0: the step's index; mode 1: the coset's first domain position.
+    uint step;
+    uint threads;
+    uint chunk;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+void add_step(uint th) {
+    uint sx[FP_LIMBS];
+    uint sy[FP_LIMBS];
+    uint a2[FP_LIMBS];
+    FP_LOAD(consts, 0u, a2);
+    FP_LOAD(consts, 1u + 2u * pc.step, sx);
+    FP_LOAD(consts, 2u + 2u * pc.step, sy);
+    uint acc[FP_LIMBS] = FP_ONE;
+    for (uint j = 0u; j < pc.chunk; ++j) {
+        uint i = th + j * pc.threads;
+        if (i >= pc.count) {
+            break;
+        }
+        FP_STORE(scratch, i, acc);
+        uint x[FP_LIMBS];
+        FP_LOAD(pts, 2u * i, x);
+        uint d[FP_LIMBS];
+        fp_sub(sx, x, d);
+        fp_mul(acc, d, acc);
+    }
+    uint inv[FP_LIMBS];
+    fp_inv(acc, inv);
+    for (uint jj = pc.chunk; jj > 0u; --jj) {
+        uint i = th + (jj - 1u) * pc.threads;
+        if (i >= pc.count) {
+            continue;
+        }
+        uint x[FP_LIMBS];
+        uint y[FP_LIMBS];
+        FP_LOAD(pts, 2u * i, x);
+        FP_LOAD(pts, 2u * i + 1u, y);
+        uint d[FP_LIMBS];
+        fp_sub(sx, x, d);
+        uint pre[FP_LIMBS];
+        FP_LOAD(scratch, i, pre);
+        uint di[FP_LIMBS];
+        fp_mul(inv, pre, di);
+        fp_mul(inv, d, inv);
+        uint lam[FP_LIMBS];
+        fp_sub(sy, y, lam);
+        fp_mul(lam, di, lam);
+        uint x3[FP_LIMBS];
+        fp_mul(lam, lam, x3);
+        fp_sub(x3, a2, x3);
+        fp_sub(x3, x, x3);
+        fp_sub(x3, sx, x3);
+        uint y3[FP_LIMBS];
+        fp_sub(x, x3, y3);
+        fp_mul(lam, y3, y3);
+        fp_sub(y3, y, y3);
+        FP_STORE(pts, 2u * (pc.count + i), x3);
+        FP_STORE(pts, 2u * (pc.count + i) + 1u, y3);
+    }
+}
+
+void emit(uint i) {
+    uint k = pc.count;
+    uint src = k == 0u ? 0u : bitfieldReverse(i) >> (32u - k);
+    uint x[FP_LIMBS];
+    FP_LOAD(pts, 2u * src, x);
+    uint pos = pc.step + i;
+    if ((pos & 1u) == 0u) {
+        FP_STORE(tw0, pos >> 1u, x);
+    } else {
+        FP_STORE(tw1, pos >> 1u, x);
+    }
+}
+
+void main() {
+    uint stride = gl_NumWorkGroups.x * 64u;
+    if (pc.mode == 0u) {
+        for (uint th = gl_GlobalInvocationID.x; th < pc.threads; th += stride) {
+            add_step(th);
+        }
+    } else {
+        uint n = 1u << pc.count;
+        for (uint i = gl_GlobalInvocationID.x; i < n; i += stride) {
+            emit(i);
+        }
+    }
+}

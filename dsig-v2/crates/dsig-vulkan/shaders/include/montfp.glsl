@@ -13,6 +13,8 @@ const uint FP_P[8] = uint[8](0xffffffedu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
                              0xffffffffu, 0xffffffffu, 0xffffffffu, 0x7fffffffu);
 // -p^-1 mod 2^32.
 const uint FP_INV = 0x286bca1bu;
+// R mod p = 2^256 mod p (the Montgomery form of 1).
+const uint FP_ONE[8] = uint[8](38u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
 #endif
 
 #ifndef FP_LIMBS
@@ -141,4 +143,18 @@ void fp_sub(uint a[FP_LIMBS], uint b[FP_LIMBS], out uint r[FP_LIMBS]) {
         }
     }
     r = t;
+}
+
+// a^(p - 2) = a^-1 (0 for 0), by square and multiply over the bits of p - 2 from the top.
+void fp_inv(uint a[FP_LIMBS], out uint r[FP_LIMBS]) {
+    uint e[FP_LIMBS] = FP_P;
+    e[0] -= 2u;
+    uint acc[FP_LIMBS] = FP_ONE;
+    for (int i = FP_LIMBS * 32 - 1; i >= 0; --i) {
+        fp_mul(acc, acc, acc);
+        if (((e[i >> 5] >> uint(i & 31)) & 1u) != 0u) {
+            fp_mul(acc, a, acc);
+        }
+    }
+    r = acc;
 }

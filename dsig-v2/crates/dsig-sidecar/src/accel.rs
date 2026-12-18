@@ -38,15 +38,32 @@ impl DeviceField {
     }
 }
 
-/// The twiddles of a [`crate::domain::FoldDomain`] in device words: `tw0[s]`, `tw1[s]` of layer
-/// `s`, `tw1` absent for a symmetric domain (`tw1 = -tw0`).
+/// A [`crate::domain::FoldDomain`] for the device: its twiddles, or how to build them there.
 pub struct DomainWords<'a> {
-    /// Identifies the domain for the device's cache of resident twiddles (the address of the
-    /// process-wide domain; equal keys mean equal twiddles).
-    pub key: usize,
+    /// Identifies the domain for the device's cache of resident twiddles: the field's name and
+    /// the domain's size (each field has one domain of each size).
+    pub key: (&'static str, usize),
     pub log_size: usize,
-    pub tw0: Vec<&'a [u64]>,
-    pub tw1: Option<Vec<&'a [u64]>>,
+    pub source: DomainSource<'a>,
+}
+
+/// Where a device's twiddles come from.
+pub enum DomainSource<'a> {
+    /// `tw0[s]`, `tw1[s]` of layer `s`, `tw1` absent for a symmetric domain (`tw1 = -tw0`).
+    Twiddles { tw0: Vec<&'a [u64]>, tw1: Option<Vec<&'a [u64]>> },
+    /// An elliptic-curve FFT domain the device builds ([`crate::ecfft::DevicePlan`]).
+    Ecfft(&'a EcfftWords),
+}
+
+/// [`crate::ecfft::DevicePlan`] in Montgomery words: `a2`; `layers` steps and the coset offsets
+/// as `(x, y)` element pairs; `layers - 1` isogenies as `(xk, A, B)` element triples.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EcfftWords {
+    pub layers: usize,
+    pub a2: Vec<u64>,
+    pub steps: Vec<u64>,
+    pub offsets: Vec<u64>,
+    pub isos: Vec<u64>,
 }
 
 /// One codeword and its Merkle tree.
