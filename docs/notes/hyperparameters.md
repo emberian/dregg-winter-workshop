@@ -527,6 +527,69 @@ Off chain a split saves 8 to 12% of the bytes for about 1% more time; on chain t
 0 to 7%. The opening phase (2.2 to 2.7 s at 2^30) does not depend on the rate, and the first
 segment's queries stay at its own high rate. Only the first segment should grind.
 
+## Limits and where they come from
+
+Audit of 2026-12-18 (ember: "what other 'round numbers' are 'constraining' us as if they have
+power but really don't"), after the parity link's 1,024 copies turned out to be a round number in
+the theorem rather than its need (now `k <= 17`, 2^24 positions, `23aabf6e3`). Every cap, bound,
+pinned size and magic constant found that refuses a statement, sizes a table or fixes a shape, by
+kind: **(a)** required by a proof (the theorem, and the true bound when the stated one is slack),
+**(b)** a representation width, **(c)** a resource guard, **(d)** a number someone chose. Ranked by
+what lifting or right-sizing it would buy. Read from source; estimates are marked. The owning lane
+makes each change.
+
+| # | limit, value | where | kind | what it costs today | what lifting it buys |
+|---|---|---|---|---|---|
+| 1 | Power-of-two lane stride and segment size (words rounded up to `2^v`) | `dsig-slab` `word_ops.rs:1550` `transparent_word_vars`; `Dsig/Cost/Circuit.lean` `stride` | (d) layout. `Layout::tiled` with `Axis::zero(v, live)` (`Dsig.Spine.Tiling`) already commits a non-power-of-two axis by binary digits, but only a flat circuit's zero tail uses it | up to 2x commitment, opening and memory a table; the block-state circuit ran out of memory at 50.2 GB with 4.48M words padded to 2^23 (`evmlift` STATE); a multiplier mask one word over doubles its table | tile lanes as `[Axis::zero(wv, words), Axis::repeat(lv, lanes)]`: about half the worst cases for popcount(words) more claim terms; the cost model then prices `words`, not stride words |
+| 2 | Everyday80's query budgets: `2^-80` at `2^40` quantum and `2^-104` at `2^64` classical queries | `BinPcsPlan.lean` `everyday80Envelope`, `rbrBits 168`; `accounting.rs` | (d): ember, "pulled out of my ass" | the 80-bit tier asks `2^-168` a round, 40 bits more than common128: +41-43% queries at the same shape (2^20 chain q55 against q39; 2^24 off chain q167 against q117) | about 30% fewer queries on the default tier, per bit of budget dropped about 1/40 of that; and 13-17 bits of field width |
+| 3 | `SlabBatchProof::MAX_WIRE_MEMBERS` 4,096 | `slab_circuit.rs:2797`, at prove time and in decoding | (d), described as an allocation guard, but `MAX_WIRE_BYTES` 16 MiB with `count_within` already bounds every allocation | the zkEVM's 16-29K distinct templates a block cannot be members; 2,340 templates went into uniform blocks of one circuit at 4 equality rows a link; it also caps call blocks, ARX blocks and Shout batches a circuit | delete it and let the byte cap bound counts |
+| 4 | Hiding plans' 16 uniform rows (`MIN_UNIFORM_ROWS_128`, `uniformRows128`) | `pcs_uniform.rs:70`; `Cost/Opening.lean`; `UniformZkByteVerify.lean` pins 16 | (d). The construction needs `J >= 6` (`checkShape`: `J - 5` columns) and a full first rank, which the prover checks and retries (`MAX_GP_RETRIES` 16); `2^-252` counts a retry as a failure | at first fold 5, 16 of 32 rows are uniform: half the table (2^21 hiding: 37.5% data) | `J = 10` at fold 5: +37% data rows (a rank failure of `2^-65` a try is a retry); needs the hiding statement to cover retries |
+| 5 | Solana: uploads and cranks in separate transactions | `zk_stage_packets_v1` against `pool_tab/compact.rs` `CompactPlan::next` (writes and a crank in one packet, used by PayWord and market only) | (d) structure; the real limits are 1.4M CU and 4,096 B a transaction, an upload about 760 CU | banked JoinSplit: 45 upload + 38 crank = 83 transactions, 38.5M CU (`solcost` keycost table) | carry opening bytes inside the eq/weight cranks: about 83 to 50 transactions a verification (estimate) |
+| 6 | Solana coset table `MAX_COSET_D` 20 (`codeVars + rate <= 20` in `SolanaOpening.shapeOk`); `MAX_WORD_VARS`/`MAX_ROW_VARS` 14 (the "2^13 cap" is 2^14 words in source); `MAX_LOG_BATCH` 3 | `dsig-solana-wire` `field.rs:1718`, `slab.rs`, `build.rs` `COSET_WINDOWS`, `wprg.rs:14,21` | (d)/(b): sized for the depth-12 spend (11,982 words); the domains need only `d <= 32`; 24 costs about 3 KB of static table | no statement above 2^14 words verifies on chain; a d12 key cannot be batched; rate 1/32 is ruled out at `m = 16` | batching 2-8 JoinSplits under one opening (about 5.6M opening CU and most of 176 KB saved per extra statement, estimate); scratch sized from the key |
+| 7 | Digest width 48 B at Classical128, Qrom128, Qrom148 | `Target.digestBytes`; recursion rows pinned at 48 (`SheetpanIvcBridge.lean`) | (d) above the envelopes' need: classical `4 t^2 / 2^d` at `t = 2^64` needs 259 bits (33 B), QROM `6380 t^3 / 2^d` about 333 (42 B), Qrom148 about 45 B, Everyday80 about 30 B (32 today) | siblings are half of an opening's bytes | 40 B (priced) or 34 B for Classical128: about 29% of digest bytes; also the in-circuit recursion verifier |
+| 8 | `Kit.Class` three ticks (`maxTicks <= 3`) | `panzk/lean/PanZk/Bushel/ClassCell.lean:117,396` against the small bucket's fuel 4 (`Translate.lean` `EnvelopeBucket.fuel small = 4, large = 16`) | (d): `padTo_run` and `padToBucket_exact_fuel_all_paths` hold for any bucket; `Class` hard-codes the small one | the chain's block step was written straight-line around it (median by counting, no division, quotients as hints) | parameterise `Class` by its bucket (fuel 16: 15 ticks); a tick costs padding rows only |
+| 9 | Multiplier `planOk` caps: groups, products, linear terms `< 2^10`, linear runs `<= 2^12` bits, strided `< 2^20`, run widths `<= 320` | `Dsig/Verifier/IntMulC.lean:412-431`; Rust `intmul.rs:1219` | (c): only so `planOk_words` shows no `UInt64` sum wraps in the compiled receiver; `IntMulSound`'s `Plan.OK` needs `count <= 2^n` and reads `< 2^m` | dot products past 1,023 terms are split into rows with carried partial sums (`intmul`, `zkinfer`); 381-bit runs are cut into limbs | one lemma "every derived total `< 2^40`" in `WordsOk` instead of the literals: K and J to about 2^20 |
+| 10 | Solana committed word 4x the witness (`code_word_vars = wv + 2`; the upper half holds 192 mask and 512 pad slots, over 98% empty) | `dsig-solana-wire` `pcs.rs:338,1131`, `prover.rs`, `slab.rs` `zk_mask_offset` | (d) layout (not checked: whether `Crypto/ZkBaseFold.lean` needs a separate top half) | every tree one level taller | `m = wv + 1`: about 22 KB, 6 transactions, 0.2M CU a proof and half the prover's encoding |
+| 11 | Ethereum's per-transaction gas cap (EIP-7825, `2^24`) | not modelled: Jaune runs at a 30M block gas limit | (c), a real limit we do not enforce | Everyday80 `pcsVerify` measures 19.11M gas, over the cap as one transaction | model the cap in Lean; split or shrink the verifier |
+| 12 | Qrom148's +20 bits for `2^20`-node cones | `DagPcdQromUnionBound.lean`; `accounting.rs:776` | (a), argued slack: the union charges every node the full `2^64` queries; under one shared oracle `sum t_i eps <= T max eps` needs no extra bits. No multi-instance theorem states it | +8% queries (2^20: q190 against q176) | the shared-budget statement would make Qrom148 cost what Qrom128 does |
+| 13 | Pad block `2^ceil(log2(q + 2))` against `padOk`'s `q + 5` | `pcs_uniform.rs:613`; `Cost/Opening.lean` `padOk`; `UniformZkByteVerify.lean` | (d) plus a mismatch: rows with `q` in `[2^s - 4, 2^s - 2]` are refused (2^18 needed 21 grinding bits to reach q59). Unverified: the need is any prefix `P >= q + 5`; Lean states it for `2^rb` | q179 pads to 256 words for 184 (7% of each 1,024-word data row) | up to 2x less pad |
+| 14 | Solana final `<= 3` (`MAX_FINAL_COEFFS` 8) and odd fold count | `pcs.rs:235`, `slab.rs` stack arrays, `SolanaOpening.lean` | (b)/(d): 16 coefficients cost about 192 B of stack | odd-`m` keys pay 109 queries against 98 | about 0.33M CU and 15 KB a proof (if final 4 reaches 98: `leastQueries` can say) |
+| 15 | `Row.maxClaims` / `MAX_CLAIMS` 1,024 | `BinPcsPlan.lean:128`; `pcs.rs`, `pcs_forest.rs`, `slab.rs:415`; decoder | (a), slack: it enters only as `l (K - 1) / q`; the true bound is `l (K - 1) <= 2^(b - rbrBits)` (about `2^29` claims at Qrom148 over 320 bits). It is the binding term of the field width ("The challenge field's width by tier") | no queries; refusals and chunking above 1,024 claims | a per-row `K` with that premise; batching with independent coins would drop the term by `K - 1` |
+| 16 | Parity link `MAX_K` 17 | `dsig-sidecar` `parity_link.rs:54`; `ParityLink.lean` `bound_lt_two128`, `bound_lt_secpP` | (b): revealed sums sent as `u128`; `bound_lt_secpP` is stated at `k <= 17` but `2^7 129^k < P` holds to `k <= 35` for 256-bit primes | 1,110 Ed25519 signatures now fit | restate `bound_lt_secpP` at 35 now (free); 32-byte sums (2-6 KB more) would allow 2^42 positions |
+| 17 | Keccak GKR: instance count a power of two; `MIN_INSTANCES` 256; `MIN_ZK_TABLE_VARS` 18 | `dsig-keccak-gkr` `layout.rs:76`, `accel.rs:41`, `zk.rs:31` | (d); (c)/(b) for the minimum (Qrom128's table floor) | up to 2x Keccak-f work just over a power of two (not measured) | binary-digit tiling as in 1 |
+| 18 | Stale numbers: the Lean Solana model's 1.37M crank and 3,805-byte payload (deployed 1.25M and 3,800); `pad_vars` 9 (sized for 195 queries; 109 needs 8); Standard128's 307 queries (a ZK-Ligero count, never re-derived for BaseFold); `Q_CAP` 200 / `MAX_QUERIES` 196 / Lean `queries <= 200` | `Cost/Solana.lean:47-57`; `dsig-solana-wire` `pcs.rs:219-221,267`, `slab.rs:372`, `SolanaOpening.lean:128` | (d) | transaction predictions off (138 against 159 measured); Standard128 proofs carry 307 queries where an affine-combiner row would take a third to a quarter; the Lean search cannot see rows above 200 | correct predictions; Standard128 3-4x smaller |
+| 19 | Opening shape caps: `finalVars <= 12` (decoder `vec 4097`), grinding levels to 24 in the plan table, fold arity `<= 8`, `logInvRate <= 9` | `BinPcsPlan.shapeOk`; `pcs.rs:371-376`; `PlanTable.powLevels` | (c) decode guard / (d); the proof needs `wordVars + rate <= 63` and `n <= 2^64`; `[CWYZ26]` is arity-free | rows sit at the caps: `wrapRow29` and `sheetpanRow` at final 12, hiding rows 2^30-2^38 at 24 grinding bits, hiding first folds at 8, small chain rows near rate 1/512 | unmeasured; `sizeRow` past each cap would say |
+| 20 | Solana meter budget 1.25M | `meter.rs:93,122`; `Cost/Solana.lean` (`budget * 10 <= txLimit * 9`) | (c); the real limit is 1.4M CU | cranks average 1.01M, peak 1.229M | about 1.37M: 38 to 35 cranks |
+| 21 | Join arity `{2, 4}` | `cycle.rs:990`, `cycle_key.rs:172` | (d): `fanGate_sound` holds for every `n >= 2`; only the fan-4 gate is emitted | not measured | other arities by emitting gates |
+| 22 | Chooser conventions: `chainProverCap` 4, `grindThreadsBox` 10, `psPerByte` 0.3 ms/KB, `PlanTable.maxSlowdown` 1.25 | `Cost/Profile.lean`, `PlanTable.lean` | (d), objectives (the cap is ember's) | chain rows at 26-28 grinding bits cost seconds on a one-thread prover (`profile`: 2^28 took 145M tries, 5.3 s) | per-destination thread counts |
+
+**Required and tight** (a proof or the platform needs them as stated): the multiplier's exact-row widths
+(`SlabSum.SumRow.exact`: `a + b <= 320`, `c <= 319` under `order = 2^320 - 1`; GF(2^384) would cost
+6/5 everywhere and still take two rows for 256x256); `piop` `MAX_WIDTH` 60 (`2^60 < p < 2^61`);
+Solana's 1.4M CU, 4,096-byte transactions, 10,240-byte resize step and 10 MiB accounts, and the
+Keccak syscall's cost behind `SBF_VK_SINGLE_HASH_LIMIT`.
+
+**Slack against its theorem, no cost today**: `rounds_le_256_of_meets` (true `3 + wordVars <= 62`,
+6 bits instead of 8 in `openingBits`); the separate round-by-round floors (`rbrBits`), which every
+envelope already implies except common128's; `bitVars + logInvRate <= 66` (69); `Jsp2Tree.maxQueries`
+58 (increasing indices below `2^17` already bound it).
+
+**Resource guards with room** (no cost found): channel `MAX_ROW_STRIDE_VARS` 30, `MAX_CALL_PORT_WORDS`
+`2^26`, `MAX_ADDR_BITS` 32, `MAX_LOG_INSTANCES` 40, `MAX_WIRE_BYTES` 16 MiB, `MAX_VK_BYTES` 4 MiB,
+`MAX_PROOF_BYTES` 640 KiB, `forest::MAX_TABLES` 256 (its real limit is prover memory),
+`WORD_CLAIM_INDEX_BITS` 22, Twist `log_k, log_t <= 30`, SemVM `region_lane_vars <= 24` (its
+power-of-two quantization is a privacy choice), `MAX_BLIND_PORT_WORDS` 11 (one rate block).
+
+**Chosen and harmless**: the RV64 interpreter's 64 steps and 16-word RAM (`rv64im_gpt.rs`: a demo
+nothing outside the file calls; the RV64 work is the `rvlift` lane's); ARX skip's 8 pinned
+coordinates.
+
+**Already lifted or not found**: 1,232-byte chunking (deployed uploads use 3,800-byte chunks in v1
+transactions; only `qsag-solana-sbf` still chunks at 960/1,232); the parity link's 1,024 copies;
+"token lists under 2^29" and the opening's "below 2^24" lane and final counts were not found (the
+decoders cap lanes at 1,024, final coefficients at 4,097, fibers and siblings at `2^20`, stages at
+64).
+
 ## What would move these verdicts
 
 - A per-level fold schedule search (the first segment's own folds), if per-level rates are reopened.
