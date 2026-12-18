@@ -54,6 +54,7 @@ unsafe extern "C" {
     fn bp_point(cx: u64, t: u64, tb: u64, step: u64, idx: u64) -> u64;
     fn bp_sort_queries(cx: u64, t: u64, qb: u64, q: u64) -> u64;
     fn bp_query_stages(cx: u64, t: u64, c0: u64, tb: u64, qb: u64, nq: u64, rh: u64) -> u64;
+    fn bp_verify_bound(cx: u64, t: u64, rh: u64) -> u64;
 }
 
 const ZERO_H: u64 = 0;
@@ -627,6 +628,27 @@ pub(crate) fn algebra<'a>(
     a
 }
 
+/// Run the compiled verifier of an opening inside a proof (`BinPcsC.verifyBoundC`, the export
+/// `bp_verify_bound`) on `proof` for `claims` against the commitment root `root` at the statement
+/// `words`, drawing from `t`: the checks before the query phase, the twiddle table, the drawn
+/// indices sorted, the query phase. The arena after it; a refusal is `failed()`.
+pub(crate) fn compiled_verify_bound<'a>(
+    words: &'a [u64],
+    claims: &'a [(Vec<BinExt>, BinExt)],
+    proof: &'a BinPcsProof,
+    root: BinDigest,
+    t: &'a mut BinTranscript,
+) -> Arena<'a> {
+    let mut a = Arena::new(words, claims, proof, t);
+    let rh = a.push_digest(root);
+    // SAFETY: as in `words_ok`.
+    let tk = a.call(|cx| unsafe { bp_verify_bound(cx, 0, rh) });
+    if tk != a.token() {
+        a.failed = true;
+    }
+    a
+}
+
 mod tests {
     use super::*;
     use crate::pcs::{BinPcsParams, BoundStatement, commit, open_bound_with_coins, verify_bound};
@@ -950,6 +972,92 @@ mod tests {
         }
     }
 
+    /// The compiled verifier as one entry (`BinPcsC.verifyBoundC`) decides as `verify_bound` does:
+    /// at plan-table shapes (one and several stages and claims, chain and off-chain rows, with and
+    /// without grinding) it takes the honest opening and leaves the transcript where the Rust
+    /// verifier leaves it, and on an opening with one value changed (a lane, a claim value, a
+    /// sum-check message, a fold term, a final coefficient, the grinding nonce, a stage-0 sibling,
+    /// a base symbol, the commitment root, a later stage's sibling and extension symbol, a
+    /// later stage's symbol missing) it refuses exactly when `verify_bound` does, which for every
+    /// change but the nonce's is always.
+    #[test]
+    fn compiled_verifier_decides_as_verify_bound() {
+        for (n, target, dest, k, seed) in [
+            (14usize, BinTarget::Qrom128, Destination::Offchain, 1usize, 51u64),
+            (16, BinTarget::Classical128, Destination::Offchain, 3, 52),
+            (18, BinTarget::Everyday80, Destination::Chain, 2, 53),
+            (18, BinTarget::Everyday80, Destination::Offchain, 2, 54),
+            (20, BinTarget::Common128, Destination::Chain, 1, 55),
+            (20, BinTarget::Common128, Destination::Offchain, 1, 56),
+        ] {
+            let (params, comm, claims, proof, start) = honest_case(n, target, dest, k, seed);
+            let bound = BoundStatement::new(&params, &comm);
+            let desc = params.descriptor_words();
+            let mut tr = start.clone();
+            assert_eq!(verify_bound(&bound, &comm, &claims, &proof, &mut tr), Ok(()));
+            let mut tl = start.clone();
+            let a = compiled_verify_bound(&desc, &claims, &proof, comm.root, &mut tl);
+            assert!(!a.failed(), "n = {n} {target:?} {dest:?}: the compiled verifier takes an honest opening");
+            assert!(a.hashes > 0 && a.products.iter().all(|&p| p > 0));
+            drop(a);
+            assert_eq!(tl.state(), tr.state(), "n = {n} {target:?}: the transcript ends where the Rust's does");
+            assert_eq!((tl.pending_len(), tl.squeeze_pos()), (tr.pending_len(), tr.squeeze_pos()));
+
+            let one = BinExt::ONE;
+            let mut cases: Vec<(&str, Vec<(Vec<BinExt>, BinExt)>, BinPcsProof, BinDigest, bool)> = Vec::new();
+            let mut p = proof.clone();
+            p.lane_evals[k - 1][5] += one;
+            cases.push(("lane", claims.clone(), p, comm.root, true));
+            let mut c = claims.clone();
+            c[0].1 += one;
+            cases.push(("claim value", c, proof.clone(), comm.root, true));
+            let mut p = proof.clone();
+            p.sumcheck[params.word_vars - 1][0] += one;
+            cases.push(("last sum-check message", claims.clone(), p, comm.root, true));
+            let mut p = proof.clone();
+            p.fold_terms[0][1] += one;
+            cases.push(("fold term", claims.clone(), p, comm.root, true));
+            let mut p = proof.clone();
+            p.final_coeffs[0] += one;
+            cases.push(("final coefficient", claims.clone(), p, comm.root, true));
+            let mut p = proof.clone();
+            p.pow_nonce ^= 1;
+            cases.push(("grinding nonce", claims.clone(), p, comm.root, false));
+            let mut p = proof.clone();
+            p.openings[0].siblings[0][0] ^= 1;
+            cases.push(("stage-0 sibling", claims.clone(), p, comm.root, true));
+            let mut p = proof.clone();
+            p.openings[0].base_fibers[0].0 ^= 1;
+            cases.push(("base symbol", claims.clone(), p, comm.root, true));
+            let mut root = comm.root;
+            root[0] ^= 1;
+            cases.push(("commitment root", claims.clone(), proof.clone(), root, true));
+            if params.fold_schedule.len() > 1 {
+                if !proof.openings[1].siblings.is_empty() {
+                    let mut p = proof.clone();
+                    p.openings[1].siblings[0][0] ^= 1;
+                    cases.push(("stage-1 sibling", claims.clone(), p, comm.root, true));
+                }
+                if !proof.openings[1].ext_fibers.is_empty() {
+                    let mut p = proof.clone();
+                    p.openings[1].ext_fibers[0] = p.openings[1].ext_fibers[0] ^ BinExt::ONE;
+                    cases.push(("stage-1 extension symbol", claims.clone(), p, comm.root, true));
+                    let mut p = proof.clone();
+                    p.openings[1].ext_fibers.pop();
+                    cases.push(("stage-1 symbol missing", claims.clone(), p, comm.root, true));
+                }
+            }
+            for (what, c, p, root, always) in &cases {
+                let cm = crate::pcs::BinCommitment { root: *root };
+                let rust = verify_bound(&BoundStatement::new(&params, &cm), &cm, c, p, &mut start.clone());
+                assert!(!always || rust.is_err(), "n = {n} {target:?} {what}");
+                let mut tl = start.clone();
+                let refused = compiled_verify_bound(&desc, c, p, *root, &mut tl).failed();
+                assert_eq!(refused, rust.is_err(), "n = {n} {target:?} {dest:?}: a changed {what}");
+            }
+        }
+    }
+
     /// The compiled opening's phases timed beside `verify_bound` (ignored; a measurement). For each
     /// shape of `$OPENING_SHAPES` (`n:target:dest:claims`, comma separated; default the
     /// `Everyday80` chain rows at `2^18` bits with two claims and the off-chain rows at `2^27` bits,
@@ -960,8 +1068,9 @@ mod tests {
     /// compiled query phase (`queryStages`: every stage's fibers rebuilt, its Merkle opening
     /// checked, its fibers folded, the final codeword at the last stage's positions); and, for
     /// comparison, the Rust final codeword (`final_codeword`, the whole transform) read at those
-    /// positions. Prints each with the compiled code's counts
-    /// (`GF(2^320)` products, products by a word, `GF(2^64)` products, inverses, hashes).
+    /// positions; then the compiled verifier whole, the one entry (`verifyBoundC`). Prints each with
+    /// the compiled code's counts (`GF(2^320)` products, products by a word, `GF(2^64)` products,
+    /// inverses, hashes).
     #[test]
     #[ignore = "timing; run with --ignored --nocapture (DSIG_PCS_TRACE=1 for the Rust phases)"]
     fn compiled_opening_phases_timed() {
@@ -984,9 +1093,11 @@ mod tests {
             let bound = BoundStatement::new(&params, &comm);
             let desc = params.descriptor_words();
             let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
-            // Rust whole, compiled algebra, compiled twiddles + sort, compiled query stages, Rust final codeword.
-            let mut best = [f64::INFINITY; 5];
+            // Rust whole, compiled algebra, compiled twiddles + sort, compiled query stages, Rust final
+            // codeword, compiled whole.
+            let mut best = [f64::INFINITY; 6];
             let mut counts = ([0u64; 3], 0u64, [0u64; 3], 0u64);
+            let mut whole = ([0u64; 3], 0u64, 0u64);
             for r in 0..runs {
                 eprintln!("[opening 2^{n} {target:?} {dest:?} run {r}]");
                 let t = Instant::now();
@@ -1030,12 +1141,21 @@ mod tests {
                 assert_eq!(at.len(), np);
                 let q = a.products;
                 counts = (alg.0, alg.1, [q[0] - before.0[0], q[1] - before.0[1], q[2] - before.0[2]], a.hashes - before.1);
+                drop(a);
+
+                let mut tl = start.clone();
+                let t = Instant::now();
+                let a = compiled_verify_bound(&desc, &claims, &proof, comm.root, &mut tl);
+                best[5] = best[5].min(ms(t));
+                assert!(!a.failed(), "the compiled verifier takes an honest opening");
+                whole = (a.products, a.inverses, a.hashes);
             }
             println!(
                 "opening 2^{n} {target:?} {dest:?} {k} claims (word_vars {}, rate 1/{}, folds {:?}, {} queries, pow {}): \
                  Rust verify_bound {:.3} ms; compiled before the query phase {:.3} ms ({:?} products, {} inverses); \
                  compiled twiddle table + query sort {:.3} ms; compiled query phase {:.3} ms ({:?} products, {} hashes); \
-                 Rust final_codeword at the last positions {:.3} ms",
+                 Rust final_codeword at the last positions {:.3} ms; compiled verifier whole {:.3} ms \
+                 ({:?} products, {} inverses, {} hashes)",
                 params.word_vars,
                 1usize << params.log_inv_rate,
                 params.fold_schedule,
@@ -1050,6 +1170,10 @@ mod tests {
                 counts.2,
                 counts.3,
                 best[4],
+                best[5],
+                whole.0,
+                whole.1,
+                whole.2,
             );
         }
     }

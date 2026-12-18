@@ -20,6 +20,7 @@ fn main() {
             ("bp_point", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
             ("bp_sort_queries", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
             ("bp_query_stages", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("bp_verify_bound", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
         ],
         "binfield_binpcs",
     );
