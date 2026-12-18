@@ -23,8 +23,8 @@
 //! * `claim(0, _)` is the number of claims, `claim(1, i)` the number of coordinates of claim
 //!   `i`'s point, zero past them (`BinPcsCModel.claimM`); `cpt(i, j)` and `cval(i)` are claim
 //!   `i`'s coordinate `j` and value as handles, zero past them;
-//! * `mul`, `add`, `mul_g` (`BinExt::mul_gf64` by a word), `of_g` (`BinExt::from_gf64`), `mul_y`
-//!   make the handle of the value they compute; `bit(h, k)` is bit `k` of `h`'s value
+//! * `mul`, `add`, `mul_g` (`BinExt::mul_gf64` by a word), `of_g` (`BinExt::from_gf64`), `mul_y`,
+//!   `sq` (`BinExt::square`) make the handle of the value they compute; `bit(h, k)` is bit `k` of `h`'s value
 //!   (`BinExt::bit`, zero from `k = 320`); `gmul` is `GF2_64`'s product of two words, `ginv`
 //!   its inverse of a word (zero at zero);
 //! * digests are handles into the digest list, which only grows: `leaf_gf(t, tree, idx, i, n)`
@@ -75,6 +75,8 @@ pub(crate) struct Arena<'a> {
     failed: bool,
     /// Products in `GF(2^320)` (`mul`), by a `GF(2^64)` word (`mul_g`), and in `GF(2^64)` (`gmul`).
     pub(crate) products: [u64; 3],
+    /// Squares in `GF(2^320)` (`sq`).
+    pub(crate) squares: u64,
     /// Inverses in `GF(2^64)` (`ginv`).
     pub(crate) inverses: u64,
     /// Leaf and node hashes (`leaf_gf`, `leaf_ext`, `node`).
@@ -101,6 +103,7 @@ impl<'a> Arena<'a> {
             last: 0,
             failed: false,
             products: [0; 3],
+            squares: 0,
             inverses: 0,
             hashes: 0,
         }
@@ -286,6 +289,12 @@ impl<'a> Arena<'a> {
     fn mul_g(&mut self, a: u64, g: u64) -> u64 {
         self.products[1] += 1;
         let v = self.value(a).mul_gf64(GF2_64(g));
+        self.make(v)
+    }
+
+    fn sq(&mut self, a: u64) -> u64 {
+        self.squares += 1;
+        let v = self.value(a).square();
         self.make(v)
     }
 
@@ -514,6 +523,11 @@ unsafe extern "C" fn bp_of_g(cx: u64, g: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bp_mul_y(cx: u64, a: u64) -> u64 {
     unsafe { arena(cx) }.mul_y(a)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_sq(cx: u64, a: u64) -> u64 {
+    unsafe { arena(cx) }.sq(a)
 }
 
 #[unsafe(no_mangle)]
@@ -1097,7 +1111,7 @@ mod tests {
             // codeword, compiled whole.
             let mut best = [f64::INFINITY; 6];
             let mut counts = ([0u64; 3], 0u64, [0u64; 3], 0u64);
-            let mut whole = ([0u64; 3], 0u64, 0u64);
+            let mut whole = ([0u64; 3], 0u64, 0u64, 0u64);
             for r in 0..runs {
                 eprintln!("[opening 2^{n} {target:?} {dest:?} run {r}]");
                 let t = Instant::now();
@@ -1148,14 +1162,14 @@ mod tests {
                 let a = compiled_verify_bound(&desc, &claims, &proof, comm.root, &mut tl);
                 best[5] = best[5].min(ms(t));
                 assert!(!a.failed(), "the compiled verifier takes an honest opening");
-                whole = (a.products, a.inverses, a.hashes);
+                whole = (a.products, a.squares, a.inverses, a.hashes);
             }
             println!(
                 "opening 2^{n} {target:?} {dest:?} {k} claims (word_vars {}, rate 1/{}, folds {:?}, {} queries, pow {}): \
                  Rust verify_bound {:.3} ms; compiled before the query phase {:.3} ms ({:?} products, {} inverses); \
                  compiled twiddle table + query sort {:.3} ms; compiled query phase {:.3} ms ({:?} products, {} hashes); \
                  Rust final_codeword at the last positions {:.3} ms; compiled verifier whole {:.3} ms \
-                 ({:?} products, {} inverses, {} hashes)",
+                 ({:?} products, {} squares, {} inverses, {} hashes)",
                 params.word_vars,
                 1usize << params.log_inv_rate,
                 params.fold_schedule,
@@ -1174,6 +1188,7 @@ mod tests {
                 whole.0,
                 whole.1,
                 whole.2,
+                whole.3,
             );
         }
     }

@@ -187,7 +187,7 @@ theorem frobGo_model (C o : List E) (cb ob m : Nat) (ho : o.length = m) (hm : m 
     have hsq := pushSqE_model words pf claims tk pre.length z m hz hzb (by omega) tk
     have hlen : Ops.len (H := W) tk = UInt64.ofNat (pre ++ z).length := by rw [m_len, hs]
     rw [hsq, hlen]
-    obtain ⟨mid, hml, hmid⟩ := frobGo_model C o cb ob m ho hm n (i + 1) (Ops.mul w w) (pre ++ z) (z.map fun x => mul x x)
+    obtain ⟨mid, hml, hmid⟩ := frobGo_model C o cb ob m ho hm n (i + 1) (Ops.sq w) (pre ++ z) (z.map fun x => mul x x)
       (Ops.add acc (Ops.mul (Ops.get (H := W) tk (UInt64.ofNat cb + UInt64.ofNat i))
         (prodGo (H := W) tk (UInt64.ofNat ob) (UInt64.ofNat pre.length) 0 (UInt64.ofNat m) w)))
       { tk with s := tk.s ++ z.map fun x => mul x x } (by rw [hs]) (by simp [hz]) (by simp; omega)
