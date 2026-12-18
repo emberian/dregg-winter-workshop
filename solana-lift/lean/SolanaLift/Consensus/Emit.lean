@@ -3,6 +3,7 @@ import Svm.Spec.Crypto.Blake3
 import Svm.Spec.Crypto.Sha256
 import PanZk.Solana.BankStep
 import PanZk.Solana.BankOpen
+import PanZk.Solana.BankRun
 import PanZk.Solana.FoldJoinRows
 import Dsig.Compiler.SlabCallArx
 
@@ -13,7 +14,9 @@ What `solana-consensus-emit` (`SolanaConsensusEmit.lean`) writes. The circuits a
 the theorems are about (`LatticeSlab.termCircuit`, `BankSlab.bankCircuit`, `BankStep.stepCircuit`,
 `FoldJoin.joinCircuit`). A slab circuit is written as `SLCL` (`Dsig.Compiler.SlabCall.encode`; a
 circuit with `arx` blocks through `SlabCall.ofSlabArx`, which has the same satisfying witnesses:
-`ofSlabArx_sat`). A lattice vector the circuits hold is 256 words, coordinate `4 r + k` in bits
+`ofSlabArx_sat`). Beside each bank step circuit is its run order (`SLRN`, `emitRun`): the
+definitions in an order checked by `Circuit.runOkFast`, which a prover runs from the vector's values
+to get the witness (`BankOpen.stepCircuit_run_eq`). A lattice vector the circuits hold is 256 words, coordinate `4 r + k` in bits
 `16 k ..` of word `r` (`LatticePack.coordOf`): word `r` is bytes `8 r .. 8 r + 7` of the vector
 read little-endian (`packedWord`). The fold's Step
 and Join programs are written by `solana-fold-blocks` (panzk), with their compressions as one block
@@ -206,30 +209,32 @@ def Bank.load (json : Json) (name : String) : Except String Bank := do
 
 /-! ## Vectors -/
 
-/-- A vector under construction: the bytes so far, and the open run (the offset of its count in
-`buf`, its number of words, the word after its last; `count = 0` when none is open). -/
+/-- A vector under construction: the bytes so far, the open run (the offset of its count in
+`buf`, its number of words, the word after its last; `count = 0` when none is open), and every
+word written, in order: value `j` of the vector is word `words[j]`, the run order's inputs. -/
 structure Vec where
   buf : ByteArray
   run : Nat
   count : Nat
   next : Nat
+  words : Array Nat
 
-def Vec.empty : Vec := ⟨ByteArray.emptyWithCapacity 4096, 0, 0, 0⟩
+def Vec.empty : Vec := ⟨ByteArray.emptyWithCapacity 4096, 0, 0, 0, #[]⟩
 
 /-- End the open run, writing its count. -/
 def Vec.close (v : Vec) : Vec :=
   if v.count = 0 then v else
     match v with
-    | ⟨buf, run, count, next⟩ => ⟨setU64 buf run count.toUInt64, run, 0, next⟩
+    | ⟨buf, run, count, next, ws⟩ => ⟨setU64 buf run count.toUInt64, run, 0, next, ws⟩
 
 /-- Word `i` holds `x`. -/
 def Vec.put : Vec → Nat → UInt64 → Vec
-  | ⟨buf, run, count, next⟩, i, x =>
-    if count != 0 && i == next then ⟨pushU64 buf x, run, count + 1, i + 1⟩
+  | ⟨buf, run, count, next, ws⟩, i, x =>
+    if count != 0 && i == next then ⟨pushU64 buf x, run, count + 1, i + 1, ws.push i⟩
     else
       let buf := if count = 0 then buf else setU64 buf run count.toUInt64
       let run := buf.size
-      ⟨pushU64 (pushU64 (pushU64 buf 0) i.toUInt64) x, run, 1, i + 1⟩
+      ⟨pushU64 (pushU64 (pushU64 buf 0) i.toUInt64) x, run, 1, i + 1, ws.push i⟩
 
 /-- Words `at j` for `j < n` hold `val j`. -/
 @[specialize] def Vec.fill (v : Vec) (n : Nat) (at_ : Nat → Nat) (val : Nat → UInt64) : Vec := Id.run do
@@ -246,7 +251,7 @@ def Vec.drain (v : Vec) (h : IO.FS.Handle) : IO Vec := do
   if v.buf.size < 65536 then return v
   let v := v.close
   h.write v.buf
-  return ⟨ByteArray.emptyWithCapacity 65536, 0, 0, 0⟩
+  return ⟨ByteArray.emptyWithCapacity 65536, 0, 0, 0, v.words⟩
 
 /-- The words an image read from word `ib` occupies (`LatticeSlab.imageWords`): every full word,
 then the free word the circuit masks to the image's last bytes, or two zero words when the length
@@ -363,6 +368,46 @@ def emitKey (out : System.FilePath) (shapeFile : System.FilePath) : IO Unit := d
   IO.FS.writeBinFile out (encodeCircuit c)
   IO.println s!"bank key of {s.length} changes: {stats c}"
 
+/-! ## Run orders -/
+
+open Dsig.Compiler.SlabCall (Def Fns) in
+/-- Why `defs` does not reach every word: the unreached words and a row reading the first. -/
+def runGaps (c : Dsig.Compiler.SlabCall.Circuit) (fn : Fns) (inputs : Array Nat) (defs : List Def) : String := Id.run do
+  let x := c.ix
+  let mut known : Array Bool := Array.replicate c.base.numWords false
+  for i in inputs do known := known.set! i true
+  for d in defs do
+    if let some s := x.step fn d then
+      for i in s.dsts do known := known.set! i true
+  let mut gaps : Array Nat := #[]
+  for i in [0:c.base.numWords] do
+    if !known[i]! then gaps := gaps.push i
+  let some g := gaps[0]? | return "every word is reached; an order fails runOkFast's checks"
+  let mut row := "no AND row reads it"
+  for r in c.base.allAndRows do
+    if (Dsig.Compiler.SlabCall.rowWords r).contains g then
+      row := s!"{repr r}"
+      break
+  return s!"{gaps.size} words unreached, first {gaps.toList.take 8}; a row with word {g}: {row}"
+
+open Dsig.Compiler.SlabCall (Fns) in
+/-- The circuit's run order from the vector's words (`Circuit.schedule`), written as `SLRN` to
+`path` only when `Circuit.runOkFast` accepts it: then `BankStep.stepCircuit_run_eq` /
+`BankOpen.stepCircuit_run_eq` say running it from the vector's values gives the witness. -/
+def emitRun (path : System.FilePath) (c : Dsig.Compiler.SlabCall.Circuit) (fn : Fns) (words : Array Nat) :
+    IO Unit := do
+  let t0 ← IO.monoMsNow
+  let inputs := words.toList
+  let defs := c.schedule inputs
+  let t1 ← IO.monoMsNow
+  unless c.runOkFast fn inputs defs do
+    throw (IO.userError s!"run order of {path} not written: {runGaps c fn words defs}")
+  let t2 ← IO.monoMsNow
+  let bytes := Dsig.Compiler.SlabCall.encodeRun c (inputs.zipIdx) defs
+  IO.FS.writeBinFile path bytes
+  let t3 ← IO.monoMsNow
+  IO.println s!"run order {path}: {words.size} inputs, {defs.length} definitions, {bytes.size} bytes; schedule {t1 - t0} ms, runOkFast {t2 - t1} ms, encode {t3 - t2} ms"
+
 /-- `BankStep.stepCircuit` of the whole bank and its vector: every image, the parent coordinates,
 the message words of the bank hash and of the parent opening (the parent's inner hash, then the
 parent vector), then the frozen bank hash. With a `tag`, the files are
@@ -384,6 +429,7 @@ def emitStep (dir : System.FilePath) (b : Bank) (tag : String := "") : IO Unit :
     if let (some x, some (_, base)) := (ch.new, p.new) then v ← (v.image x base).drain h
   h.write (v.finish b.frozen)
   IO.println s!"bank step {tag}, {b.changes.size} changes: {stats c}"
+  emitRun (dir / s!"{stem}.slrn") c (Dsig.Compiler.SlabCall.arxFns (BankStep.stepCalls s)) v.words
 
 /-! ## The bank step with tree openings -/
 
@@ -474,6 +520,7 @@ def emitOpenStep (dir : System.FilePath) (b : Bank) (tag : String := "") : IO Un
   h.write (v.finish b.frozen)
   let pairs := s.filter (·.paired)
   IO.println s!"bank step with tree openings {tag}, {b.changes.size} changes ({pairs.length} pairs, {pairs.foldl (fun n c => n + c.opened.length) 0} changed chunks): {stats c}"
+  emitRun (dir / s!"{stem}.slrn") c (Dsig.Compiler.SlabCall.arxFns (BankOpen.stepCalls s)) v.words
 
 open PanZk.Solana.FoldJoin in
 open PanZk.Solana.Fold (stateWords tagAt h0At hAt kAt nAt firstAt lastAt accAt) in

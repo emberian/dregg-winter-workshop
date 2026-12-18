@@ -249,7 +249,7 @@ fn bank_step_on_vulkan_has_the_cpu_proof_bytes() {
     set_gpu_policy(GpuPolicy::Off);
     let circuit = LoadedSlabCircuit::from_slcl_bytes(&step_file("solana_bank_step.slcl")).unwrap();
     let (index, values, _) = placed(&step_file("solana_bank_step.vec"));
-    let witness = solve(&circuit, &index, &values);
+    let (witness, _) = step_witness("solana_bank_step", &circuit, &index, &values);
     let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
     let profile = BinZkProfile::Everyday80;
     let prove = || {
@@ -311,7 +311,7 @@ fn bank_step_queue_on_cpu_and_vulkan() {
     set_gpu_policy(GpuPolicy::Off);
     let circuit = LoadedSlabCircuit::from_slcl_bytes(&step_file("solana_bank_step.slcl")).unwrap();
     let (index, values, _) = placed(&step_file("solana_bank_step.vec"));
-    let witness = solve(&circuit, &index, &values);
+    let (witness, _) = step_witness("solana_bank_step", &circuit, &index, &values);
     let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
     let profile = BinZkProfile::Everyday80;
     let prove = || {
@@ -380,22 +380,27 @@ fn solana_package_on_vulkan_has_the_cpu_proof_bytes() {
     let dirs = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
     let optional = |name: &str| dirs.split(':').map(|d| std::path::Path::new(d).join(name)).find(|p| p.is_file()).map(|p| std::fs::read(p).unwrap());
     let mut parts: Vec<(String, LoadedSlabCircuit, Vec<u64>, Vec<u64>, u8)> = Vec::new();
-    let mut add = |label: &str, slcl: &[u8], vec: &[u8], seed: u8| {
+    let mut add = |label: &str, stem: Option<&str>, slcl: &[u8], vec: &[u8], seed: u8| {
         let circuit = LoadedSlabCircuit::from_slcl_bytes(slcl).unwrap();
         let (index, values, _) = placed(vec);
-        let witness = solve(&circuit, &index, &values);
+        let witness = match stem {
+            Some(stem) => step_witness(stem, &circuit, &index, &values).0,
+            None => solve(&circuit, &index, &values),
+        };
         let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
         circuit.check_witness(&io, &witness).unwrap();
         parts.push((label.to_string(), circuit, io, witness, seed));
     };
-    add("bank step with tree openings", &step_file("solana_bank_step_open.slcl"), &step_file("solana_bank_step_open.vec"), 0xB5);
-    add("bank step", &step_file("solana_bank_step.slcl"), &step_file("solana_bank_step.vec"), 0xB5);
-    add("bank hash", BANK_SLCL, BANK_VEC, 0xB4);
-    add("SlotHistory lattice term", &step_file("solana_lattice_term_131170.slcl"), &step_file("solana_lattice_term_131170.vec"), 0xB3);
+    add("bank step with tree openings", Some("solana_bank_step_open"), &step_file("solana_bank_step_open.slcl"), &step_file("solana_bank_step_open.vec"), 0xB5);
+    add("bank step", Some("solana_bank_step"), &step_file("solana_bank_step.slcl"), &step_file("solana_bank_step.vec"), 0xB5);
+    add("bank hash", None, BANK_SLCL, BANK_VEC, 0xB4);
+    add("SlotHistory lattice term", None, &step_file("solana_lattice_term_131170.slcl"), &step_file("solana_lattice_term_131170.vec"), 0xB3);
     let mut missing = Vec::new();
     for (name, seed) in [("rollback", 0xB7), ("fill", 0xB8)] {
         match (optional(&format!("solana_bank_step_{name}.slcl")), optional(&format!("solana_bank_step_{name}.vec"))) {
-            (Some(slcl), Some(vec)) => add(&format!("bank {name}"), &slcl, &vec, seed),
+            (Some(slcl), Some(vec)) => {
+                add(&format!("bank {name}"), Some(&format!("solana_bank_step_{name}")), &slcl, &vec, seed)
+            }
             _ => missing.push(name),
         }
     }
@@ -469,6 +474,23 @@ fn step_file(name: &str) -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
 
+/// The file `name` from the first directory of `$SOLANA_STEP_DIR` that holds it, if one does.
+fn optional_step_file(name: &str) -> Option<Vec<u8>> {
+    let dirs = std::env::var("SOLANA_STEP_DIR").ok()?;
+    dirs.split(':').map(|d| std::path::Path::new(d).join(name)).find(|p| p.is_file()).map(|p| std::fs::read(p).unwrap())
+}
+
+/// The witness of the bank step `stem`: run from its run order `{stem}.slrn` when the directory
+/// holds one (`LoadedSlabCircuit::run`; Lean `BankOpen.stepCircuit_run_eq`: for every satisfying
+/// witness whose arx output words are 32-bit values, the run is it), else solved by `solve`. The
+/// run is not checked here: the callers check the witness or prove it.
+fn step_witness(stem: &str, circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64]) -> (Vec<u64>, &'static str) {
+    match optional_step_file(&format!("{stem}.slrn")) {
+        Some(slrn) => (circuit.run(&slrn, values).unwrap(), "run order"),
+        None => (solve(circuit, index, values), "generic solver"),
+    }
+}
+
 fn prove_bank_step(stem: &str, label: &str) {
     let t = Instant::now();
     let slcl = step_file(&format!("{stem}.slcl"));
@@ -479,7 +501,7 @@ fn prove_bank_step(stem: &str, label: &str) {
     let frozen: [u8; 32] = frozen.try_into().unwrap();
 
     let t = Instant::now();
-    let witness = solve(&circuit, &index, &values);
+    let (witness, how) = step_witness(stem, &circuit, &index, &values);
     let solve_ms = t.elapsed().as_secs_f64() * 1e3;
     let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
     assert_eq!(io.len(), 18 + 8);
@@ -505,7 +527,7 @@ fn prove_bank_step(stem: &str, label: &str) {
     let checksum = proof.to_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
     println!(
         "{label}: {} words, {} rows, table 2^{} bits; \
-         load {load_ms:.0} ms, witness {solve_ms:.0} ms, prove {prove_ms:.1} ms, verify {verify_ms:.1} ms, \
+         load {load_ms:.0} ms, witness {solve_ms:.0} ms ({how}), prove {prove_ms:.1} ms, verify {verify_ms:.1} ms, \
          proof {} B, checksum {checksum:016x} (DSIG_THREADS {:?})",
         circuit.num_words(),
         circuit.word_system().num_rows(),
@@ -529,14 +551,17 @@ fn bank_step_transparent_offchain_and_hiding() {
         let circuit = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
         let (index, values, frozen) = placed(&vec);
         let t = Instant::now();
-        let witness = solve(&circuit, &index, &values);
+        let (witness, how) = step_witness(stem, &circuit, &index, &values);
         let solve_ms = t.elapsed().as_secs_f64() * 1e3;
         let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
         let digest: Vec<u8> = io[io.len() - 8..].iter().flat_map(|&x| (x as u32).to_be_bytes()).collect();
         assert_eq!(digest, frozen, "circuit output is the recorded bank hash");
+        let t = Instant::now();
+        circuit.check_witness(&io, &witness).unwrap();
+        let check_ms = t.elapsed().as_secs_f64() * 1e3;
         let plan = circuit.build_plan(&io).unwrap();
         println!(
-            "{stem}: {} words, {} rows, {:?} arx instances, table 2^{} logical, 2^{} committed; witness {solve_ms:.0} ms",
+            "{stem}: {} words, {} rows, {:?} arx instances, table 2^{} logical, 2^{} committed; witness {solve_ms:.0} ms ({how}), check {check_ms:.0} ms",
             circuit.num_words(),
             circuit.word_system().num_rows(),
             circuit.arx_instances(),
@@ -595,7 +620,7 @@ fn bank_step_and_term_with_deferred_arx_tables() {
     let step_vec = std::fs::read(format!("{dir}/solana_bank_step.vec")).unwrap();
     let step = LoadedSlabCircuit::from_slcl_bytes(&step_slcl).unwrap();
     let (index, values, _) = placed(&step_vec);
-    let step_w = solve(&step, &index, &values);
+    let (step_w, _) = step_witness("solana_bank_step", &step, &index, &values);
     let step_io: Vec<u64> = step.pub_io_words().iter().map(|&i| step_w[i]).collect();
     step.check_witness(&step_io, &step_w).unwrap();
 

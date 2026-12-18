@@ -139,7 +139,7 @@ pyret-g5	dreggference-sdk	example:private_purchase	-	tender::tests	light	-	-
 evmlift	dreggference-sdk	test:evm_weth9_transfer	-	weth9_transfer	light	-	--nocapture
 mesh-market	dreggference-node	lib	-	open_agent::tests::mail_is_sealed_thought_about_paid_for_and_kept	light	-	--nocapture
 solcons	panzk-zkvm	test:solana_lattice_term	-	proves	light	-	--nocapture
-solcons-step	panzk-zkvm	test:solana_lattice_term	-	bank_step_with_tree_openings_proves_agaves_frozen_bank	light	SOLANA_STEP_DIR=/tank/lanes/solcons/step:/home/ember/mdpool/solcons/step	--ignored --exact --nocapture
+solcons-step	panzk-zkvm	test:solana_lattice_term	-	bank_step_with_tree_openings_proves_agaves_frozen_bank	light	SOLANA_STEP_DIR=descriptors:/tank/lanes/solcons/step:/home/ember/mdpool/solcons/step	--ignored --exact --nocapture
 mesh-market	dreggference-lease	bin:supervisor	-	sponsor_routes_need_the_fee_payer_signature_on_the_sponsor_port origins_are_exactly_what_a_browser_sends websocket_admission_origin_single_nonce_and_offer	light	-	-
 mesh-market	dreggference-lease	bin:model-status	-	status_is_one_uncached_snapshot_per_connection	light	-	-
 mesh-market	dreggference-wire	lib	-	a_route_is_the_same_as_text_and_as_entries entry_lists_are_framed_exactly	light	-	-
