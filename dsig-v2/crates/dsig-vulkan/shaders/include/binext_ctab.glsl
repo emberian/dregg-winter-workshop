@@ -4,7 +4,7 @@
 // `d r = sum_c Y^c (d_c r)` and `d_c r` is GF(2)-linear in the limb d_c of GF(2^64): table
 // `bxc_tab[i][v] = (v X^(4 i)) r` (16 nibble positions x 16 values x 40 B = 10 KiB, reduced field
 // elements) makes `d_c r` the XOR of 16 entries, and Horner in Y (Y^5 = Y^2 + 1) adds the five.
-// No carry-less product, no reduction, no shifts: 80 table reads of 40 B and ~1,000 integer ops a
+// No carry-less product, no reduction, no shifts: 80 table reads of 40 B and ~600 integer ops a
 // product. The workgroup builds the table once (bxc_build, invocations 0..15 one nibble position
 // each, then a barrier) and every invocation reads it.
 
@@ -62,11 +62,19 @@ void bxc_mul(uint64_t d[5], out uint64_t o[5]) {
         }
         uint dl = uint(d[l]);
         uint dh = uint(d[l] >> 32);
-        [[unroll]] for (uint i = 0u; i < 16u; ++i) {
-            uint v = bitfieldExtract(i < 8u ? dl : dh, int(4u * (i & 7u)), 4);
-            uint base = (16u * i + v) * 5u;
+        // Four entries read before they are added (one wait a group, not one a read).
+        [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+            uint64_t e[4][5];
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                uint i = 4u * g + q;
+                uint v = bitfieldExtract(i < 8u ? dl : dh, int(4u * (i & 7u)), 4);
+                uint base = (16u * i + v) * 5u;
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    e[q][c] = bxc_tab[base + c];
+                }
+            }
             [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                o[c] ^= bxc_tab[base + c];
+                o[c] ^= e[0][c] ^ e[1][c] ^ e[2][c] ^ e[3][c];
             }
         }
     }
