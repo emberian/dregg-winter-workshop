@@ -300,6 +300,72 @@ theorem window_eq_of_rlc [LawfulIntegralDomain R] [DecidableEq R] (F G : Nat →
   exact window_eq F G (j + 1) s t
     (SpanRlc.eq_of_rlc_roots j _ _ (hl F s (j + 1)) (hl G t (j + 1)) S hS hgt)
 
+/-! ## Sets: the constant run -/
+
+theorem rlc_append [LawfulIntegralDomain R] : ∀ (a b : List R) (r : R),
+    SpanRlc.rlc (a ++ b) r = add (SpanRlc.rlc a r) (mul (pw r a.length) (SpanRlc.rlc b r))
+  | [], b, r => by
+    show SpanRlc.rlc b r = add zero (mul one (SpanRlc.rlc b r))
+    field_alg
+  | x :: a, b, r => by
+    show add x (mul r (SpanRlc.rlc (a ++ b) r)) =
+      add (add x (mul r (SpanRlc.rlc a r))) (mul (mul r (pw r a.length)) (SpanRlc.rlc b r))
+    rw [rlc_append a b r]
+    field_alg
+
+theorem rlc_replicate_mul [LawfulIntegralDomain R] (c r : R) : ∀ n,
+    SpanRlc.rlc (List.replicate n c) r = mul c (SpanRlc.rlc (List.replicate n one) r)
+  | 0 => by show (zero : R) = mul c zero; field_alg
+  | n + 1 => by
+    show add c (mul r (SpanRlc.rlc (List.replicate n c) r)) = mul c (add one (mul r (SpanRlc.rlc (List.replicate n one) r)))
+    rw [rlc_replicate_mul c r n]
+    field_alg
+
+/-- `Σ_{i<n} r^i` by halving, the verifier's `O(log n)` evaluation (Rust `window::geom`). -/
+def geom [CommRingOps R] (r : R) (n : Nat) : R :=
+  if h : n = 0 then zero else
+    let half := mul (geom r (n / 2)) (add one (pw r (n / 2)))
+    if n % 2 = 1 then add half (pw r (n - 1)) else half
+termination_by n
+decreasing_by omega
+
+/-- **The set's value**: `geom r n` is the identity side of the run of `n` ones, so a run of `n`
+copies of `c` has `rlc = c · geom r n` (`rlc_replicate_mul`). -/
+theorem geom_eq [LawfulIntegralDomain R] (r : R) : ∀ n, geom r n = SpanRlc.rlc (List.replicate n one) r := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+    unfold geom
+    by_cases h0 : n = 0
+    · subst h0; rfl
+    · rw [dite_eq_right h0]
+      have hm := ih (n / 2) (by omega)
+      have hsplit : ∀ m, List.replicate (m + m) (one : R) = List.replicate m one ++ List.replicate m one := by
+        intro m
+        have g : ∀ a b, List.replicate (a + b) (one : R) = List.replicate a one ++ List.replicate b one := by
+          intro a b
+          induction a with
+          | zero => simp
+          | succ a iha => rw [Nat.add_right_comm, List.replicate_succ, List.replicate_succ, iha, List.cons_append]
+        exact g m m
+      by_cases hodd : n % 2 = 1
+      · simp only [hodd, ↓reduceIte]
+        obtain ⟨m, rfl⟩ : ∃ m, n = m + m + 1 := ⟨n / 2, by omega⟩
+        have e1 : (m + m + 1) / 2 = m := by omega
+        have e2 : m + m + 1 - 1 = m + m := by omega
+        rw [e1] at hm ⊢
+        rw [e2, hm, List.replicate_succ', rlc_append, hsplit, rlc_append]
+        simp only [List.length_append, List.length_replicate]
+        show _ = add (add (SpanRlc.rlc (List.replicate m one) r) (mul (pw r m) (SpanRlc.rlc (List.replicate m one) r)))
+          (mul (pw r (m + m)) (add one (mul r zero)))
+        field_alg
+      · simp only [hodd, ↓reduceIte]
+        obtain ⟨m, rfl⟩ : ∃ m, n = m + m := ⟨n / 2, by omega⟩
+        have e1 : (m + m) / 2 = m := by omega
+        rw [e1] at hm ⊢
+        rw [hm, hsplit, rlc_append, List.length_replicate]
+        field_alg
+
 /-! ## Frozen sources and run records -/
 
 section Mem
