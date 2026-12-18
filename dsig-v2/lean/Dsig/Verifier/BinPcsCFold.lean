@@ -161,7 +161,7 @@ theorem foldGo_step (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_64
 /-- **The compiled layers of a fiber's fold are `foldFiberGo`'s**: from layer `loc` on (`n + 1`
 layers, `loc + n + 1 = k`), the layer `cur` on the scratch list from `src`, the fold challenges of
 the rounds `step + loc, …` at `c0 + 2 + 2 r`, `c0 + 3 + 2 r`, the twiddle table `rowWords d L` on
-the word list: `foldGo` pushes some entries, then `foldFiberGo`'s last layer. -/
+the word list: `foldGo` pushes fewer than `2^(n + 1)` entries, then `foldFiberGo`'s last layer. -/
 theorem foldGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_64))
     (hL : ∀ p ∈ L, p.2.length ≤ d) (hLn : L.length < 2 ^ 20) (pre X : List UInt64) (hb : pre.length < 2 ^ 40)
     (c0 q k step : Nat) (fc : Array (E × E)) (hk : k ≤ 16) (hq : q * 2 ^ k < 2 ^ 64)
@@ -172,7 +172,8 @@ theorem foldGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_6
       (∀ r, step + loc ≤ r → r ≤ step + loc + n → c0 + 3 + 2 * r < t.s.length ∧
         t.s.getD (c0 + 2 + 2 * r) zero = (fc.getD r (zero, zero)).1 ∧
         t.s.getD (c0 + 3 + 2 * r) zero = (fc.getD r (zero, zero)).2) →
-      ∃ mid, foldGo (H := W) (UInt64.ofNat c0) (UInt64.ofNat pre.length) (UInt64.ofNat d) (UInt64.ofNat L.length)
+      ∃ mid, mid.length < 2 ^ (n + 1) ∧
+        foldGo (H := W) (UInt64.ofNat c0) (UInt64.ofNat pre.length) (UInt64.ofNat d) (UInt64.ofNat L.length)
           (UInt64.ofNat q) (UInt64.ofNat k) (UInt64.ofNat step) (UInt64.ofNat loc) (UInt64.ofNat (n + 1))
           (UInt64.ofNat src) t =
         { t with s := t.s ++ mid ++ (foldFiberGo L.toArray fc q k step (n + 1) loc cur).toList } := by
@@ -184,7 +185,7 @@ theorem foldGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_6
       hcur hsrc hroom (hfc (step + loc) (by omega) (by omega)), foldGo]
     simp only [not_lt_zero', ↓reduceDIte]
     rw [foldFiberGo_succ, foldFiberGo]
-    exact ⟨[], by simp⟩
+    exact ⟨[], by simp, by simp⟩
   | succ n ih =>
     intro loc src cur t hkl hws hsz hcur hsrc hroom hfc
     rw [foldGo_step words pf claims d hd L hL hLn pre X hb c0 q k step fc hk hq hstep hc0 (n + 1) loc src cur t hkl hws hsz
@@ -195,7 +196,7 @@ theorem foldGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_6
       rw [← hN, nextLayer, Array.size_map, List.size_toArray, List.length_range, hsz, Nat.pow_succ, Nat.mul_div_cancel _ (by decide)]
     have hs3 : 2 ^ (n + 1 + 2) = 2 * 2 ^ (n + 2) := Nat.pow_succ'
     have hs4 : 2 ^ (n + 2) = 2 * 2 ^ (n + 1) := Nat.pow_succ'
-    obtain ⟨mid, hmid⟩ := ih (loc + 1) t.s.length N { t with s := t.s ++ N.toList } (by omega) hws hNs
+    obtain ⟨mid, hml, hmid⟩ := ih (loc + 1) t.s.length N { t with s := t.s ++ N.toList } (by omega) hws hNs
       (fun i hi => by
         simp only
         rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), Nat.add_sub_cancel_left,
@@ -207,7 +208,7 @@ theorem foldGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_6
         · simp only; rw [BinPcsCClimb.getD_append_left _ _ _ _ (by omega), ha]
         · simp only; rw [BinPcsCClimb.getD_append_left _ _ _ _ (by omega), hb'])
     rw [hmid]
-    exact ⟨N.toList ++ mid, by simp⟩
+    exact ⟨N.toList ++ mid, by simp [hNs]; omega, by simp⟩
 
 omit [Permutation] in
 theorem foldFiberGo_size (tws : Subspaces) (fc : Array (E × E)) (q k step : Nat) :
@@ -226,7 +227,7 @@ theorem toList_single (a : Array E) (h : a.size = 1) : a.toList = [a.getD 0 zero
 /-- **The compiled fold of a fiber is `BinPcsVerify.foldFiber`**: fiber index `q`'s `2^k` symbols
 on the scratch list from `src`, the fold challenges of rounds `step, …, step + k - 1` at
 `c0 + 2 + 2 r`, `c0 + 3 + 2 r`, the twiddle table `rowWords d L` on the word list: `foldFiberC`
-pushes some entries, then `foldFiber L.toArray fc q k step fiber`. -/
+pushes fewer than `2^k` entries, then `foldFiber L.toArray fc q k step fiber`. -/
 theorem foldFiberC_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_64))
     (hL : ∀ p ∈ L, p.2.length ≤ d) (hLn : L.length < 2 ^ 20) (pre X : List UInt64) (hb : pre.length < 2 ^ 40)
     (c0 q k step : Nat) (fc : Array (E × E)) (hk : k ≤ 16) (hq : q * 2 ^ k < 2 ^ 64)
@@ -237,7 +238,8 @@ theorem foldFiberC_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List G
     (hfc : ∀ r, step ≤ r → r < step + k → c0 + 3 + 2 * r < t.s.length ∧
         t.s.getD (c0 + 2 + 2 * r) zero = (fc.getD r (zero, zero)).1 ∧
         t.s.getD (c0 + 3 + 2 * r) zero = (fc.getD r (zero, zero)).2) :
-    ∃ mid, foldFiberC (H := W) (UInt64.ofNat c0) (UInt64.ofNat pre.length) (UInt64.ofNat d) (UInt64.ofNat L.length)
+    ∃ mid, mid.length < 2 ^ k ∧
+      foldFiberC (H := W) (UInt64.ofNat c0) (UInt64.ofNat pre.length) (UInt64.ofNat d) (UInt64.ofNat L.length)
         (UInt64.ofNat q) (UInt64.ofNat k) (UInt64.ofNat step) (UInt64.ofNat src) t =
       { t with s := t.s ++ mid ++ [foldFiber L.toArray fc q k step fiber] } := by
   unfold foldFiberC foldFiber
@@ -245,7 +247,7 @@ theorem foldFiberC_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List G
   match k, hk, hq, hstep, hc0, hlen, hcur, hsrc, hroom, hfc with
   | 0, _, _, _, _, hlen, hcur, hsrc, _, _ =>
     simp only [beq_self_eq_true, ↓reduceIte, foldFiberGo]
-    refine ⟨[], ?_⟩
+    refine ⟨[], by simp, ?_⟩
     rw [m_push, m_get, toNat_small (by omega)]
     have h0 := hcur 0 (by decide)
     rw [Nat.add_zero] at h0
@@ -261,9 +263,9 @@ theorem foldFiberC_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List G
       (by simp [hlen]; omega) (by simpa using hroom)
       (fun r h1 h2 => hfc r (by omega) (by omega))
     rw [show UInt64.ofNat 0 = (0 : UInt64) from rfl] at hg
-    obtain ⟨mid, hmid⟩ := hg
+    obtain ⟨mid, hml, hmid⟩ := hg
     rw [hmid, toList_single _ (by rw [foldFiberGo_size]; simp [hlen]; exact Nat.div_self (Nat.two_pow_pos _))]
-    exact ⟨mid, rfl⟩
+    exact ⟨mid, hml, rfl⟩
 
 end model
 
