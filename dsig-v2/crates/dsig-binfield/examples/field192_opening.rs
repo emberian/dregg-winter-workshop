@@ -64,7 +64,7 @@ fn run<E: ChallengeField>(params: &BinPcsParams, words: &[u64], reps: usize) -> 
         let (i, t) = (instructions(), Instant::now());
         pcs::verify(params, &commitment, &claims, &proof, &mut BinTranscript::new(b"field192/open")).expect("verify");
         let vi = (ms(t), instructions() - i);
-        if rep > 0 {
+        if rep > 0 || reps == 0 {
             c = (c.0.min(ci.0), ci.1);
             o = (o.0.min(oi.0), oi.1);
             v = (v.0.min(vi.0), vi.1);
