@@ -27,11 +27,11 @@
    "type": "git",
    "subDir": null,
    "scope": "",
-   "rev": "799e45e6e164996a14a73a928cc2d04f2db65708",
+   "rev": "e7ada2390e519ba928c30b249c80db102d1cefae",
    "name": "trjitt",
    "manifestFile": "lake-manifest.json",
    "inherited": false,
-   "inputRev": "799e45e6e164996a14a73a928cc2d04f2db65708",
+   "inputRev": "e7ada2390e519ba928c30b249c80db102d1cefae",
    "configFile": "lakefile.lean"
   },
   {

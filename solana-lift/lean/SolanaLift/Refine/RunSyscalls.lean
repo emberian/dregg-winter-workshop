@@ -7,14 +7,16 @@ import SolanaLift.Path.Lift
 
 trjitt's handler for lifted paths is `memLogHandler c`: its built-in handler under the
 syscall configuration `c` on the keys of `memLogKeys`, every other key stopping the
-program. It meets the symbolic executor's assumption on the executor keys it keeps
-(`sysOk_memLog`, `memLogSymKeys`), so `Sym.run_sound` applies to it for a context whose keys
-are those (`sol_memcmp_`, which the executor also has a rule for, waits for its key relation),
-and against the runtime's `Svm.syscallHandler`
-it meets `HandlerRel` (`handlerRel_memLog`) whenever `c` translates slices as the runtime
-does for the program (`CfgRel`, which the program certificate gives for
-`SyscallCfg.ofProgram`): trjitt's slice helpers translate a v0 stack across its frame
-gaps, so this holds for a stack of any length.
+program, and `sol_memcmp_` stopping it unless its result slot is on the stack or the heap
+(`cmpOnFrame`, the only placement the executor's rule makes). It meets the symbolic
+executor's assumption on every key the executor has a rule for (`sysOk_memLog`,
+`memLogSymKeys`), so `Sym.run_sound` applies to it for a context whose keys are those, and
+against the runtime's `Svm.syscallHandler` it meets `HandlerRel` (`handlerRel_memLog`)
+whenever `c` translates slices as the runtime does for the program (`CfgRel`, which the
+program certificate gives for `SyscallCfg.ofProgram`) and checks pointer alignment: trjitt's
+slice helpers translate a v0 stack across its frame gaps and reach every input region, so this
+holds for a stack of any length, for mainnet's directly mapped accounts, and with or without
+`virtual_address_space_adjustments`.
 
 * `run_memLog`: a trjitt run under `memLogHandler` that halts with `.ok` is a
   completed `Svm.run` under the runtime's handler, with the context unchanged,
@@ -31,47 +33,81 @@ set_option autoImplicit false
 
 /-- The syscalls whose runtime bodies are proved to match trjitt's. -/
 def memLogKeys : List UInt32 :=
-  [SYS_SOL_MEMCPY, SYS_SOL_LOG, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_LOG_64,
+  [SYS_SOL_MEMCPY, SYS_SOL_LOG, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG_64,
     SYS_SOL_LOG_COMPUTE_UNITS, SYS_SOL_LOG_PUBKEY]
 
-/-- trjitt's built-in handler under the configuration `c`, on `memLogKeys`. -/
+/-- trjitt's built-in handler under the configuration `c`, on `memLogKeys`, its `sol_memcmp_`
+    writing its result on the stack or the heap only. -/
 def memLogHandler (c : SyscallCfg) : SyscallHandler :=
-  restrict memLogKeys (solanaBuiltinSyscallHandler c)
+  restrict memLogKeys (cmpOnFrame c.vm (solanaBuiltinSyscallHandler c))
 
-/-- The executor's syscall keys whose runtime bodies are proved to match trjitt's
-    (`sol_memcmp_` joins when a `memcmp_keyRel` exists). -/
-def memLogSymKeys : List UInt32 := [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_LOG]
+/-- The executor's syscall keys, every one with its runtime body proved to match trjitt's. -/
+def memLogSymKeys : List UInt32 :=
+  [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG]
+
+theorem cmpOnFrame_ne {cfg : AgaveConfig} {sys : SyscallHandler} {key : UInt32}
+    (hk : key ≠ SYS_SOL_MEMCMP) (t : VmState) : cmpOnFrame cfg sys key t = sys key t := by
+  unfold cmpOnFrame
+  rw [if_neg (fun h => hk h.1)]
+
+/-- `cmpOnFrame` keeps the executor's assumption: its rule for `sol_memcmp_` places the result on
+    the stack or the heap. -/
+theorem sysOk_cmpOnFrame {ks : List UInt32} {cfg : AgaveConfig} {sys : SyscallHandler}
+    (h : Decompile.Sym.SysOkOn ks cfg sys) : Decompile.Sym.SysOkOn ks cfg (cmpOnFrame cfg sys) := by
+  refine ⟨fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hpre => ?_,
+    fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hz h1 h2 h4 => ?_,
+    fun hm t hc' hcost hpre => ?_⟩
+  · rw [cmpOnFrame_ne (by decide)]; exact h.memcpy hm t hc' hcost hpre
+  · rw [cmpOnFrame_ne (by decide)]; exact h.memmove hm t hc' hcost hpre
+  · rw [cmpOnFrame_ne (by decide)]; exact h.memset hm t hc' hcost hpre
+  · have ⟨rid, off, hl, _, hr, _⟩ := h4
+    have hslot : cmpSlot cfg t = true := by
+      unfold cmpSlot; rw [hl]; rcases hr with rfl | rfl <;> rfl
+    unfold cmpOnFrame
+    rw [if_neg (fun h => by rw [h.2] at hslot; cases hslot)]
+    exact h.memcmp hm t hc' hcost hz h1 h2 h4
+  · rw [cmpOnFrame_ne (by decide)]; exact h.log hm t hc' hcost hpre
 
 /-- The symbolic executor's assumption holds of `memLogHandler` on `memLogSymKeys`. -/
 theorem sysOk_memLog (c : SyscallCfg) :
     Decompile.Sym.SysOkOn memLogSymKeys c.vm (memLogHandler c) :=
-  sysOk_restrict (Decompile.Sym.sys_ok_builtin_on _ c) (by
+  sysOk_restrict (sysOk_cmpOnFrame (Decompile.Sym.sys_ok_builtin_on _ c)) (by
     intro k hk
     simp only [memLogSymKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
-    rcases hk with rfl | rfl | rfl | rfl <;> simp [memLogKeys])
+    rcases hk with rfl | rfl | rfl | rfl | rfl <;> simp [memLogKeys])
 
+theorem keyRel_cmpOnFrame {p : Svm.Program} {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop} {key : UInt32}
+    {cfg : AgaveConfig} {sys : SyscallHandler} {h : Svm.SyscallHandler Svm.InvokeCtx}
+    (hk : key ≠ SYS_SOL_MEMCMP) (hr : KeyRel p E key sys h) : KeyRel p E key (cmpOnFrame cfg sys) h := by
+  intro j s env hs hP
+  rw [cmpOnFrame_ne hk]
+  exact hr j s env hs hP
+
+/-- Who discharges the hypotheses: `hcr` the program certificate (`ProgRel.cfgRel`), `hal` the
+    syscall configuration (`rfl` for `SyscallCfg.ofProgram`). -/
 theorem keyRel_memLog {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p)
-    (hv : p.vasAdjust = false) (f : Svm.FeatureSet) (invoke : Svm.Invoker) (key : UInt32) :
+    (hal : c.checkAligned = true) (f : Svm.FeatureSet) (invoke : Svm.Invoker) (key : UInt32) :
     KeyRel p Eq key (memLogHandler c) (Svm.syscallHandler f p.memCfg invoke) := by
   refine keyRel_restrict (fun k hk => ?_) key
   simp only [memLogKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
-  rcases hk with rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  · exact memcpy_keyRel hcr hv f invoke
-  · exact log_keyRel hcr f invoke
-  · exact memmove_keyRel hcr hv f invoke
-  · exact memset_keyRel hcr hv f invoke
-  · exact log64_keyRel f invoke
-  · exact logComputeUnits_keyRel f invoke
-  · exact logPubkey_keyRel hcr f invoke
+  rcases hk with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact keyRel_cmpOnFrame (by decide) (memcpy_keyRel hcr f invoke)
+  · exact keyRel_cmpOnFrame (by decide) (log_keyRel hcr f invoke)
+  · exact keyRel_cmpOnFrame (by decide) (memmove_keyRel hcr f invoke)
+  · exact keyRel_cmpOnFrame (by decide) (memset_keyRel hcr f invoke)
+  · exact memcmp_keyRel hcr hal f invoke
+  · exact keyRel_cmpOnFrame (by decide) (log64_keyRel f invoke)
+  · exact keyRel_cmpOnFrame (by decide) (logComputeUnits_keyRel f invoke)
+  · exact keyRel_cmpOnFrame (by decide) (logPubkey_keyRel hcr f invoke)
 
-/-- **The handlers agree** (`HandlerRel`) for every program without account
-    growth on stores, every configuration translating slices as the runtime
-    does for it, every feature set, invoker and context `ctx`, which the
+/-- **The handlers agree** (`HandlerRel`) for every program, every configuration translating
+    slices as the runtime does for it and checking alignment, every feature set (with or
+    without `virtual_address_space_adjustments`), invoker and context `ctx`, which the
     runtime's handler leaves as it was. -/
 theorem handlerRel_memLog {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p)
-    (hv : p.vasAdjust = false) (f : Svm.FeatureSet) (invoke : Svm.Invoker) (ctx : Svm.InvokeCtx) :
+    (hal : c.checkAligned = true) (f : Svm.FeatureSet) (invoke : Svm.Invoker) (ctx : Svm.InvokeCtx) :
     HandlerRel p (· = ctx) (memLogHandler c) (Svm.syscallHandler f p.memCfg invoke) :=
-  handlerRel_of_keyRel (keyRel_memLog hcr hv f invoke) (fun _ _ ha hb => hb ▸ ha)
+  handlerRel_of_keyRel (keyRel_memLog hcr hal f invoke) (fun _ _ ha hb => hb ▸ ha)
 
 /-- **A lifted run with memory and log syscalls is a completed `Svm.run`.**
     From related states, a trjitt run under `memLogHandler` of the program's own
@@ -80,18 +116,16 @@ theorem handlerRel_memLog {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm 
     related state, with the account-growth total kept.
 
     Who discharges the hypotheses: `hp` is the program certificate's
-    (`RuntimeCertificate.progRel`); `hv` the feature set (the copy and set keys are proved for a
-    runtime without `virtual_address_space_adjustments`); `hs` the start state (`start_rel`);
+    (`RuntimeCertificate.progRel`); `hs` the start state (`start_rel`);
     `hr` the lifted run (`Sym.run_sound` with `sysOk_memLog`, for a context whose keys are `memLogSymKeys`). -/
 theorem run_memLog {prog : VerifiedProgram} {p : Svm.Program} (hp : ProgRel prog p)
-    (hv : p.vasAdjust = false)
     (f : Svm.FeatureSet) (invoke : Svm.Invoker) (ctx : Svm.InvokeCtx) {fuel : Nat}
     {j out : VmState} {s : Svm.VmState} (hs : StateRel p j s)
     (hr : runFuel prog (memLogHandler (.ofProgram prog)) fuel j = .halt .ok out) :
     ∃ s', Svm.run p (Svm.syscallHandler f p.memCfg invoke) s ctx = .exit s' ctx ∧
       StateRel p out s' ∧ s'.mem.resizeDelta = s.mem.resizeDelta := by
   obtain ⟨s', c', hrun, hc, hrel, hres⟩ :=
-    run_keyRel hp (keyRel_memLog (c := .ofProgram prog) hp.cfgRel hv f invoke) (I := (· = ctx))
+    run_keyRel hp (keyRel_memLog (c := .ofProgram prog) hp.cfgRel rfl f invoke) (I := (· = ctx))
       (fun _ _ ha hb => hb ▸ ha) hs rfl hr
   subst hc
   exact ⟨s', hrun, hrel, hres⟩
@@ -141,7 +175,7 @@ theorem bpfExecute_of_path (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : Byt
     (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false) :
     Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
       ⟨t', cu - Svm.heapCost env.heapSize - N, .ok ()⟩ := by
-  refine (bpfExecute_of_runWith invoke env rc (keyRel_memLog (c := .ofProgram rc.prog) rc.progRel.cfgRel hvas env.features invoke)
+  refine (bpfExecute_of_runWith invoke env rc (keyRel_memLog (c := .ofProgram rc.prog) rc.progRel.cfgRel rfl env.features invoke)
     ok input regions small cu N hcu heap heapMax budget 0 size ?_ (fun _ => back)).trans (ite_eq_left rfl)
   obtain ⟨out, k, hk, r0, left, hsz, hbytes⟩ := run _
   exact ⟨out, k + 0, hk 0, r0, cu_sub (by omega) (by omega) left,
