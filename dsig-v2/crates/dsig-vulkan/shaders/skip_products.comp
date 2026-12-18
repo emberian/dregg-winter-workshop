@@ -2,6 +2,7 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 
 // The skip zerocheck's products on the coset (dsig_slab::skip::SkipDomain::products), bit-identical:
 //   out[i] = sum_g eq_hi[g] M_g[i],   i < 128 the points Lambda_i,
@@ -13,8 +14,14 @@
 // Everything is table lookups and XORs: the row values by 4-bit split tables of lde in shared memory
 // (lane u of a subgroup holds the four points 4u .. 4u + 3 as one uint, so a row's sixteen lookups
 // per nibble are conflict-free reads of one table line permuted by u ^ 2c), the GF(2^8) product of
-// four bytes at once in registers, and the product of each block's M_g by its public weight eq_hi[g]
-// by 4-bit tables of eq_hi[g]'s limbs, built once a block, with GF(2^64) reduced entries.
+// four bytes at once in registers by shifts and masks, and the product of each block's M_g by its
+// public weight eq_hi[g] by 4-bit tables of eq_hi[g]'s limbs, built once a block, with GF(2^64)
+// reduced entries.
+//
+// A subgroup reads its rows eight at a time, one coalesced uint a lane per side, the next eight
+// while it works on these, and takes each row's words from the lanes by subgroupBroadcast: they are
+// uniform, so the table line of a byte is a scalar offset and the branch on an empty row a scalar
+// branch.
 //
 // Bindings: 0 words (a rows then b rows, 2 u64 = 4 uint a row), 1 tables (lde low nibbles [16][32]
 // uint, lde high nibbles [16][32] uint, iota [256] u64), 2 eq_hi (10 uint per block), 3 out (128 x 10
@@ -50,14 +57,16 @@ uint64_t reduce128(uint64_t lo, uint64_t hi) {
 }
 
 uint xtime4(uint y) {
-    return ((y & 0x7F7F7F7Fu) << 1) ^ (((y >> 7) & 0x01010101u) * 0x1Bu);
+    uint h = (y >> 7) & 0x01010101u;
+    return ((y & 0x7F7F7F7Fu) << 1) ^ h ^ (h << 1) ^ (h << 3) ^ (h << 4);
 }
 
 // Four GF(2^8) products of the AES field at once.
 uint gf8_mul4(uint a, uint b) {
     uint r = 0u;
     [[unroll]] for (uint k = 0u; k < 8u; ++k) {
-        r ^= a & (((b >> k) & 0x01010101u) * 0xFFu);
+        uint bit = (b >> k) & 0x01010101u;
+        r ^= a & ((bit << 8) - bit);
         a = xtime4(a);
     }
     return r;
@@ -73,6 +82,21 @@ uint extend(uint w0, uint w1, uint w2, uint w3, uint u) {
         r ^= sh_lde[(v & 15u) * 32u + at] ^ sh_lde[512u + (v >> 4u) * 32u + at];
     }
     return r;
+}
+
+// Row t of the current eight: y = x y + (A B + C)(the lane's points), C = A & B.
+#define ROW(T) { \
+    y = xtime4(y); \
+    uint a0 = subgroupBroadcast(ca, 4 * T), a1 = subgroupBroadcast(ca, 4 * T + 1); \
+    uint a2 = subgroupBroadcast(ca, 4 * T + 2), a3 = subgroupBroadcast(ca, 4 * T + 3); \
+    uint b0 = subgroupBroadcast(cb, 4 * T), b1 = subgroupBroadcast(cb, 4 * T + 1); \
+    uint b2 = subgroupBroadcast(cb, 4 * T + 2), b3 = subgroupBroadcast(cb, 4 * T + 3); \
+    if ((a0 | a1 | a2 | a3) != 0u && (b0 | b1 | b2 | b3) != 0u) { \
+        uint ea = extend(a0, a1, a2, a3, u); \
+        uint eb = extend(b0, b1, b2, b3, u); \
+        uint ec = extend(a0 & b0, a1 & b1, a2 & b2, a3 & b3, u); \
+        y ^= gf8_mul4(ea, eb) ^ ec; \
+    } \
 }
 
 void main() {
@@ -110,30 +134,28 @@ void main() {
         }
         barrier();
 
-        // Subgroup s: rows 64 s .. 64 s + 63, highest first (Horner in x^t and X^j).
+        // Subgroup s: rows 64 s .. 64 s + 63, highest first (Horner in x^t and X^j); lane q of a
+        // batch of eight rows holds uint q % 4 of row q / 4 of each side.
         uint64_t l0 = 0ul, l1 = 0ul, l2 = 0ul, l3 = 0ul;
         uint row0 = 256u * g + 64u * s;
+        uint at8 = 4u * (row0 + 56u) + u;
+        uint ca = words[at8], cb = words[pc.b_at + at8];
         for (int j = 7; j >= 0; --j) {
-            uint y = 0u;
-            for (int t = 7; t >= 0; --t) {
-                y = xtime4(y);
-                uint row = row0 + 8u * uint(j) + uint(t);
-                uint at = 4u * row;
-                uint a0 = words[at], a1 = words[at + 1u], a2 = words[at + 2u], a3 = words[at + 3u];
-                uint bt = pc.b_at + at;
-                uint b0 = words[bt], b1 = words[bt + 1u], b2 = words[bt + 2u], b3 = words[bt + 3u];
-                if ((a0 | a1 | a2 | a3) != 0u && (b0 | b1 | b2 | b3) != 0u) {
-                    uint ea = extend(a0, a1, a2, a3, u);
-                    uint eb = extend(b0, b1, b2, b3, u);
-                    uint ec = extend(a0 & b0, a1 & b1, a2 & b2, a3 & b3, u);
-                    y ^= gf8_mul4(ea, eb) ^ ec;
-                }
+            uint na = 0u, nb = 0u;
+            if (j > 0) {
+                uint at = 4u * (row0 + 8u * uint(j - 1)) + u;
+                na = words[at];
+                nb = words[pc.b_at + at];
             }
+            uint y = 0u;
+            ROW(7) ROW(6) ROW(5) ROW(4) ROW(3) ROW(2) ROW(1) ROW(0)
+            ca = na;
+            cb = nb;
             // L = L X + iota(y_j), per point.
-            l0 = (l0 << 1) ^ ((l0 >> 63) * 0x1Bul) ^ sh_iota[y & 0xFFu];
-            l1 = (l1 << 1) ^ ((l1 >> 63) * 0x1Bul) ^ sh_iota[(y >> 8u) & 0xFFu];
-            l2 = (l2 << 1) ^ ((l2 >> 63) * 0x1Bul) ^ sh_iota[(y >> 16u) & 0xFFu];
-            l3 = (l3 << 1) ^ ((l3 >> 63) * 0x1Bul) ^ sh_iota[y >> 24u];
+            l0 = (l0 << 1) ^ ((0ul - (l0 >> 63)) & 0x1Bul) ^ sh_iota[y & 0xFFu];
+            l1 = (l1 << 1) ^ ((0ul - (l1 >> 63)) & 0x1Bul) ^ sh_iota[(y >> 8u) & 0xFFu];
+            l2 = (l2 << 1) ^ ((0ul - (l2 >> 63)) & 0x1Bul) ^ sh_iota[(y >> 16u) & 0xFFu];
+            l3 = (l3 << 1) ^ ((0ul - (l3 >> 63)) & 0x1Bul) ^ sh_iota[y >> 24u];
         }
         sh_l[s * 128u + 4u * u] = l0;
         sh_l[s * 128u + 4u * u + 1u] = l1;
