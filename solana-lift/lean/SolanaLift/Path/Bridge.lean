@@ -616,7 +616,7 @@ theorem bpfExecute_fail_of_quietLane (invoke : Svm.Invoker) (env : Svm.ExecEnv) 
   obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hw' (spaceEnv rc.prog space) rfl hin
   obtain ⟨out, k, hk, rel⟩ := quiet_path_rel slots ran
     (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) hok hknown
-    (by rw [hc0]; omega) hconds
+    (by rw [hc0]; omega) (pruneConds_holds hconds)
   have hr0 : out.regs[0]!.toBitVec =
       ((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64 := by
     rw [houts 0 (by simp [exitSpec]), rel.regs 0 (by omega)]
