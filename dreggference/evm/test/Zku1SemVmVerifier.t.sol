@@ -19,6 +19,7 @@ interface Zku1Vm {
 interface IZku1SemVmVerifier {
     function keccakP12(uint256[25] calldata st) external view returns (uint256[25] memory);
     function duplexRun(uint256[] calldata ops) external view returns (uint256[] memory);
+    function chainRun(uint256[] calldata ops) external view returns (uint256[] memory);
     function gf64Mul(uint256 a, uint256 b) external view returns (uint256);
     function extMul(uint256[5] calldata a, uint256[5] calldata b) external view returns (uint256[5] memory);
     function binHashLeaf(uint256 tree, uint256 index, bytes calldata leaf) external view returns (bytes32);
@@ -110,6 +111,30 @@ contract Zku1SemVmVerifierTest {
         ops[3] = (1 << 64) + 2;
         vm.expectRevert();
         z.duplexRun(ops);
+    }
+
+    /// The same word schedule on the in-EVM `Keccak-p[1600, 12]` duplex and on the native
+    /// Keccak-256 chain (`Dsig.Emit.KeccakChain`): 40 rounds of 16 absorbed words and 5 drawn ones,
+    /// the shape of a sum-check transcript (840 ops; the duplex makes about 80 permutations, the
+    /// chain about 80 closes of two KECCAK256 each).
+    function test_TranscriptEngineGas() public {
+        uint256[] memory ops = new uint256[](840);
+        uint256 n = 0;
+        for (uint256 r = 0; r < 40; r++) {
+            for (uint256 i = 0; i < 16; i++) ops[n++] = uint256(keccak256(abi.encode(r, i))) >> 192;
+            for (uint256 i = 0; i < 5; i++) ops[n++] = 1 << 64;
+        }
+        uint256[] memory a = z.duplexRun(ops);
+        emit log_named_uint("duplexRun 640 absorbs + 200 draws (keccakP12 in EVM)", _last());
+        uint256[] memory b = z.chainRun(ops);
+        emit log_named_uint("chainRun 640 absorbs + 200 draws (native KECCAK256)", _last());
+        _check(a.length == 200 && b.length == 200, "draws", b.length);
+        uint256[] memory few = new uint256[](40);
+        for (uint256 i = 0; i < 40; i++) few[i] = ops[i];
+        z.chainRun(few);
+        emit log_named_uint("chainRun first 40 ops", _last());
+        z.duplexRun(few);
+        emit log_named_uint("duplexRun first 40 ops", _last());
     }
 
     function test_FieldProductsMatchRust() public {

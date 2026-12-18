@@ -2,6 +2,7 @@
 import Dreggference.Evm.CompileSound
 import Dsig.Emit.Duplex
 import Dsig.Emit.DuplexKatData
+import Dsig.Emit.KeccakChain
 import Dsig.BinField.BinExt
 import Dsig.Spine.BinPcsVerify
 import Dsig.Tactics.StdAxioms
@@ -228,6 +229,10 @@ def fnLdLe : Nat := 11
 def fnKClimb : Nat := 12
 def fnLdExt : Nat := 13
 def fnRoundChain : Nat := 14
+def fnCAbsorb : Nat := 15
+def fnCClose : Nat := 16
+def fnCDraw : Nat := 17
+def fnCAlign : Nat := 18
 
 /-! ## 3. Tables -/
 
@@ -560,6 +565,71 @@ private def fRoundChain : EvmFn := {
   ]
 }
 
+/-! ### The transcript as a native Keccak-256 hash chain (`Dsig.Emit.KeccakChain`)
+
+The frame `limb | op | consumed | "DRGF1" | chain | pending words` lives at `cF`; `cLEN` is its
+length in bytes, `cHAS` whether a block was read since the last close or absorb and `cP` how many
+of its words were read. A close costs two `KECCAK256` over the frame. -/
+
+def cF : Nat := 0x6000
+def cOP : Nat := 0x1540
+def cLEN : Nat := 0x1560
+def cHAS : Nat := 0x1580
+def cP : Nat := 0x15a0
+/-- Most ops a `chainRun` call takes, and where its drawn words go (past the largest frame). -/
+def maxChainOps : Nat := 1024
+def cOUT : Nat := 0x8100
+
+/-- The frame's first word: `4 | 0 | 0 | "DRGF1"`, then zeros. -/
+def cHeaderWord : Nat := (4 <<< 248) ||| (0x4452474631 <<< 192)
+
+/-- The initial frame: the header and a zero chain. -/
+def cInit : EvmStmt := seqList [
+  sw cF (pushNat cHeaderWord), sw (cF + 32) (pushNat 0), sw (cF + 40) (pushNat 0),
+  sw cLEN (pushNat 72), sw cHAS (pushNat 0), sw cP (pushNat 0)]
+
+/-- `fn 15`: `Chain::absorb(vW)`: its eight little-endian bytes after the frame. -/
+private def fCAbsorb : EvmFn := {
+  name := "_chain_absorb"
+  body := seqList [
+    sw vBX (ld vW), .callFn fnBswap,
+    mstore (eAdd (pushNat cF) (ld cLEN)) (eShl (ld vBY) (pushNat 192)),
+    sw cLEN (eAdd (ld cLEN) (pushNat 8)), sw cHAS (pushNat 0)]
+}
+
+/-- `fn 16`: `Chain::close(cOP)`: `lo = keccak256(4 | op | rest)`, `hi = keccak256(5 | op | rest)`,
+the next frame `4 | 0 | 0 | "DRGF1" | lo | hi`. -/
+private def fCClose : EvmFn := {
+  name := "_chain_close"
+  body := seqList [
+    mstore8 (pushNat cF) (pushNat 4), mstore8 (pushNat (cF + 1)) (ld cOP),
+    sw vT3 (eKeccakMem (pushNat cF) (ld cLEN)),
+    mstore8 (pushNat cF) (pushNat 5),
+    sw vT4 (eKeccakMem (pushNat cF) (ld cLEN)),
+    sw cF (pushNat cHeaderWord), sw (cF + 8) (ld vT3), sw (cF + 40) (ld vT4),
+    sw cLEN (pushNat 72), sw cHAS (pushNat 0), sw cP (pushNat 0)]
+}
+
+/-- `fn 17`: `Chain::draw() -> vW`: close first when no word was read since the last close or
+absorb, or all eight were; then word `cP` of the chain, little-endian, and `consumed = cP + 1`. -/
+private def fCDraw : EvmFn := {
+  name := "_chain_draw"
+  body := seqList [
+    whenDo (eOr (eIsZero (ld cHAS)) (eEq (ld cP) (pushNat 8)))
+      (seqList [sw cOP (pushNat 0), .callFn fnCClose]),
+    sw vBX (eShr (eMload (eAdd (pushNat (cF + 8)) (eShl (ld cP) (pushNat 3)))) (pushNat 192)),
+    .callFn fnBswap, sw vW (ld vBY),
+    sw cP (eAdd (ld cP) (pushNat 1)), sw cHAS (pushNat 1),
+    mstore8 (pushNat (cF + 2)) (ld cP)]
+}
+
+/-- `fn 18`: `Chain::align()`: close with op `1` when a word was read or one is pending. -/
+private def fCAlign : EvmFn := {
+  name := "_chain_align"
+  body := whenDo (eOr (ld cHAS) (eGt (ld cLEN) (pushNat 72)))
+    (seqList [sw cOP (pushNat 1), .callFn fnCClose])
+}
+
 /-! ## 6. Entry points -/
 
 /-- A `bytes` argument whose offset is head word `k`: data pointer into `pv`, length into `lv`. -/
@@ -643,6 +713,27 @@ private def hDuplexRun : EvmStmt := seqList [
     inc vT1]),
   sw mOUT (pushNat 0x20), sw (mOUT + 32) (ld vND),
   pushNat 64, eShl (ld vND) (pushNat 5), rawOp 0x01, pushNat mOUT, .halt .returnOp]
+
+/-- `chainRun(uint256[] ops)`: the ops of `duplexRun` on a fresh `KeccakChain` (no format word or
+context: the ops carry them), at most `maxChainOps`; returns the drawn words. -/
+private def hChainRun : EvmStmt := seqList [
+  need (eGe eCalldataSize (pushNat 68)),
+  need (eEq (cd (pushNat 4)) (pushNat 0x20)),
+  sw vT0 (cd (pushNat 36)),
+  need (eLe (ld vT0) (pushNat maxChainOps)),
+  need (eLe (eAdd (pushNat 68) (eShl (ld vT0) (pushNat 5))) eCalldataSize),
+  cInit,
+  sw vND (pushNat 0), sw vT1 (pushNat 0),
+  whileDo (eLt (ld vT1) (ld vT0)) (seqList [
+    sw vT2 (cd (eAdd (pushNat 68) (eShl (ld vT1) (pushNat 5)))),
+    ifThenElse (lt64 (ld vT2))
+      (seqList [sw vW (ld vT2), .callFn fnCAbsorb])
+      (ifThenElse (eEq (ld vT2) (pushNat (2 ^ 64)))
+        (seqList [.callFn fnCDraw, swI (cOUT + 64) (ld vND) (ld vW), inc vND])
+        (ifThenElse (eEq (ld vT2) (pushNat (2 ^ 64 + 1))) (.callFn fnCAlign) bad)),
+    inc vT1]),
+  sw cOUT (pushNat 0x20), sw (cOUT + 32) (ld vND),
+  pushNat 64, eShl (ld vND) (pushNat 5), rawOp 0x01, pushNat cOUT, .halt .returnOp]
 
 private def hGf64Mul : EvmStmt := seqList [
   need (eGe eCalldataSize (pushNat 68)),
@@ -731,7 +822,7 @@ private def nonPayable (h : EvmStmt) : EvmStmt :=
 /-- The structured program of `Zku1SemVmVerifier`. -/
 def zku1Prog : EvmProg := {
   fns := #[fInit, fBswap, fPermute, fDxCall, fDxAbsorb, fDxDraw, fDxAlign, fClmul2, fRed,
-    fExtMul, fKNode, fLdLe, fKClimb, fLdExt, fRoundChain]
+    fExtMul, fKNode, fLdLe, fKClimb, fLdExt, fRoundChain, fCAbsorb, fCClose, fCDraw, fCAlign]
   main := selectorDispatch [
     ("binHashNode(uint256,uint256,uint256,bytes32,bytes32)", kPay hKNode),
     ("binHashLeaf(uint256,uint256,bytes)", kPay hKLeaf),
@@ -739,6 +830,7 @@ def zku1Prog : EvmProg := {
     ("binVerifyPath(uint256,uint256,bytes,bytes,bytes32)", kPay hKVerifyPath),
     ("keccakP12(uint256[25])", nonPayable hKeccakP12),
     ("duplexRun(uint256[])", nonPayable hDuplexRun),
+    ("chainRun(uint256[])", nonPayable hChainRun),
     ("gf64Mul(uint256,uint256)", nonPayable hGf64Mul),
     ("extMul(uint256[5],uint256[5])", nonPayable hExtMul),
     ("binPcsRoundChain(uint256[25],uint256[5],uint256[],bytes)", nonPayable hRoundChain)
@@ -804,6 +896,28 @@ def callKeccak (ws : List Nat) : Option (List Nat) :=
 def callDuplex (ops : List Nat) : Option (List Nat) :=
   (runOut (sel "duplexRun(uint256[])" ++ w32 0x20 ++ w32 ops.length ++ ops.flatMap w32)).map
     fun o => (outWords o).drop 2
+def callChain (ops : List Nat) : Option (List Nat) :=
+  (runOut (sel "chainRun(uint256[])" ++ w32 0x20 ++ w32 ops.length ++ ops.flatMap w32)).map
+    fun o => (outWords o).drop 2
+
+/-- The words `Dsig.Emit.KeccakChain` draws on a `duplexRun`-style op list. -/
+def chainModel (ops : List Nat) : List Nat :=
+  (ops.foldl (fun (c, ws) w =>
+    if w < 2 ^ 64 then (Dsig.Emit.KeccakChain.absorb c (UInt64.ofNat w), ws)
+    else if w = 2 ^ 64 then
+      let (x, c) := Dsig.Emit.KeccakChain.draw c
+      (c, ws ++ [x.toNat])
+    else (Dsig.Emit.KeccakChain.align c, ws)) (Dsig.Emit.KeccakChain.init, ([] : List Nat))).2
+
+/-- The `evm_public_calls_match_osaka_fixture` schedule as op words: `new_evm(b"row")`, nine draws,
+18 words, a five-word draw, two aligns, eight draws, an align, eight words, then four draws. -/
+def osakaOps : List Nat :=
+  let seq (stop : Nat) : List Nat := (List.range (stop / 8)).map fun k =>
+    (List.range 8).foldr (fun i acc => acc * 256 + (8 * k + i)) 0
+  [Dsig.Emit.KeccakChain.formatWord.toNat, 3, 0x776f72] ++ List.replicate 9 (2 ^ 64) ++ seq 144 ++
+    List.replicate 5 (2 ^ 64) ++ [2 ^ 64 + 1, 2 ^ 64 + 1] ++ List.replicate 8 (2 ^ 64) ++
+    [2 ^ 64 + 1] ++ seq 64 ++ List.replicate 4 (2 ^ 64)
+
 def callGf64 (a b : Nat) : Option Nat :=
   (runOut (sel "gf64Mul(uint256,uint256)" ++ w32 a ++ w32 b)).bind fun o => (outWords o).head?
 def callExt (a b : List Nat) : Option (List Nat) :=
@@ -924,6 +1038,11 @@ def katChecks (_ : Unit) : List (String × Bool) := [
     callDuplex ops == some want),
   ("duplex: transcript schedule", callDuplex Kat.transcriptOps == some Kat.transcriptDrawn),
   -- A changed absorbed word changes the draws.
+  -- The native Keccak-256 chain transcript: the bytecode draws what `Dsig.Emit.KeccakChain` draws
+  -- (checked against the Rust fixture's frame digest in `Dsig.Emit.KeccakChain`).
+  ("chain: osaka schedule", callChain osakaOps == some (chainModel osakaOps) && (chainModel osakaOps).length == 26),
+  ("chain: transcript schedule", callChain Kat.transcriptOps == some (chainModel Kat.transcriptOps)),
+  ("chain: changed word", callChain (osakaOps.set 20 (osakaOps.getD 20 0 ^^^ 1)) != some (chainModel osakaOps)),
   ("duplex: changed word", callDuplex (Kat.transcriptOps.set 3 (Kat.transcriptOps.getD 3 0 ^^^ 1)) != some Kat.transcriptDrawn),
   -- `GF(2^64)` and `GF(2^320)` products: the Rust products, which are also the Lean models'.
   ("gf64 products", (Kat.gf64A.zip (Kat.gf64B.zip Kat.gf64C)).all fun (a, b, c) =>
