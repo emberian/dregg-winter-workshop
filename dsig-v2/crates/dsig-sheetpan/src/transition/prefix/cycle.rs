@@ -10,6 +10,10 @@ use super::*;
 use crate::transcript_tape::SqueezeDstSpan;
 use dsig_binfield::{BinExt as E, GF2_64, pcs::forest};
 
+#[cfg(test)]
+#[path = "leaf_rows.rs"]
+pub(super) mod leaf_rows;
+
 const WIDTH: usize = 224;
 const B: usize = WIDTH - 2;
 const S: usize = WIDTH - 1;
@@ -909,6 +913,9 @@ fn leaf(
         &mut spec,
         &mut public,
     )?;
+    // Prototype, unproved: the rows of a test's leaf (`leaf_rows`).
+    #[cfg(test)]
+    leaf_rows::install(&layout, &mut words, &mut spec)?;
     let mut a = successor::childless(layout, words, spec)?;
     base_bind(programs.form(), &mut a, &mut public, step, tree)?;
     Ok((a, public))

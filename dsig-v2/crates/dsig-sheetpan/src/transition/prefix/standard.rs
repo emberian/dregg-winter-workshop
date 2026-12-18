@@ -594,6 +594,11 @@ fn cycle_layout(programs: cycle::Programs<'_>, vars: usize) -> Result<Layout, St
         // the fourth key's applications.
         segments.push(("join", comb.vars()));
     }
+    // Prototype, unproved: the segment of a test leaf's rows (`cycle::leaf_rows`).
+    #[cfg(test)]
+    if let Some(v) = cycle::leaf_rows::segment_vars() {
+        segments.push((cycle::leaf_rows::SEGMENT, v));
+    }
     let mut layout = Layout::new(&segments).map_err(reason)?;
     if layout.bit_vars() < vars {
         segments.push(("spare", vars - 1));
