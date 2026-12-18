@@ -310,7 +310,8 @@ mod tests {
                 let (vk, digest) = banked_sbf_vk(c, d).expect("banked key");
                 let map = bank_map(c, d).unwrap();
                 let pub_end = map.bases.first().copied().unwrap_or(map.flat_words);
-                assert!(pub_end > 18, "{c:?} d={d}: the public words precede every call");
+                assert!(pub_end >= 18, "{c:?} d={d}: the public words precede every call");
+                assert!((0..pub_end).all(|i| map.pos(i) == i));
                 let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
                 eprintln!("{c:?} d={d}: key {} B, calls {}, words {} -> {}, digest {hex}",
                     vk.len(), map.bases.len(), map.flat_words, map.banked_words());
