@@ -20,6 +20,7 @@ set_option autoImplicit false
 open Dsig.Piop Dsig.Piop.Twist Dsig.BinField CommRingOps LawfulCommRing
 open Dsig.Spine.IntMulExponent (HasOrder)
 open Dsig.Sidecar.Prime (IsPrime)
+open Dsig.Compiler.SlabSum (order)
 open Dsig.BinField.GF64 (spread mulP redS redS_xor)
 open Dsig.Spine.IntMulOrder (powGoW hasOrder_of_cert enc frobL pmul_self_char2 gf_char2 nat_xor
   spread_add_val spread_mul_val)
@@ -98,15 +99,12 @@ theorem mulN_enc (a b : K192) : mulN (enc a) (enc b) = enc (mul a b) := by
   | [a0, a1, a2], _, [b0, b1, b2], _ =>
     simp only [mulL, mulN, List.map, spread_add_val, spread_mul_val, nat_xor, redS_xor]
 
-/-- `|GF(2^192)^*|`. -/
-def order : Nat := 2 ^ 192 - 1
-
 /-- The prime factorization of `2^192 - 1`. -/
 def orderFactors : List (Nat × Nat) :=
   [(3, 2), (5, 1), (7, 1), (13, 1), (17, 1), (97, 1), (193, 1), (241, 1), (257, 1), (641, 1),
     (673, 1), (65537, 1), (6700417, 1), (22253377, 1), (18446744069414584321, 1)]
 
-theorem prodPow_orderFactors : Dsig.Sidecar.Prime.prodPow orderFactors = order := by
+theorem prodPow_orderFactors : Dsig.Sidecar.Prime.prodPow orderFactors = order 192 := by
   decide +kernel
 
 /-- Primality chain for the fifteen primes: `2^64 - 2^32 + 1` by Pocklington with base `7` over
@@ -134,7 +132,7 @@ theorem orderFactors_prime : ∀ f ∈ orderFactors, IsPrime f.1 := by
 def generator : K192 := ofWords 8 1 0
 
 /-- Fermat: every nonzero element of the field of `2^192` elements has `x^(2^192 - 1) = 1`. -/
-theorem generator_pow_order : npow generator order = one := by
+theorem generator_pow_order : npow generator (order 192) = one := by
   have h := npow_card_sub_one K192.elems K192.nodup_elems K192.mem_elems
     (a := generator) (by decide)
   rw [K192.length_elems] at h
@@ -143,13 +141,14 @@ theorem generator_pow_order : npow generator order = one := by
 /-- The fifteen cofactor powers `generator^(order / q)`, evaluated on spread words in one
 declaration. -/
 theorem cofactor_ne : ∀ f ∈ orderFactors,
-    powGoW sqN mulN ((order / f.1).log2 + 1) (enc generator) (order / f.1) (enc (one : K192))
+    powGoW sqN mulN ((order 192 / f.1).log2 + 1) (enc generator) (order 192 / f.1) (enc (one : K192))
       ≠ enc (one : K192) := by
   decide +kernel
 
 /-- **The generator `X^3 + Z` has order `2^192 - 1`.** -/
-theorem generator_hasOrder : HasOrder generator order :=
-  hasOrder_of_cert enc sqN mulN sqN_enc mulN_enc (by decide) generator_pow_order orderFactors
+theorem generator_hasOrder : HasOrder generator (order 192) :=
+  hasOrder_of_cert enc sqN mulN sqN_enc mulN_enc (Dsig.Compiler.SlabSum.order_pos (by decide))
+    generator_pow_order orderFactors
     prodPow_orderFactors orderFactors_prime cofactor_ne
 
 #assert_std_axioms mul_self_eq mul_eq sqN_enc mulN_enc prodPow_orderFactors orderFactors_prime

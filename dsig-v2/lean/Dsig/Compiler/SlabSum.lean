@@ -1,20 +1,23 @@
 import Dsig.Compiler.SlabCircuit
 
 /-!
-# `Dsig.Compiler.SlabSum` — sums of products of committed bit runs, modulo `2^320 - 1`
+# `Dsig.Compiler.SlabSum` — sums of products of committed bit runs, modulo `2^bits - 1`
 
 The row kind of the integer multiplier `dsig_slab::intmul::IntMulCo`. A `BitRun` is the low
 `bits` bits of the little-endian value of whole witness words, read in place (bare word indices,
 no linear forms). A `SumRow` is
 
-  `sum_k weight_k * a_k * b_k  ≡  sum_j weight_j * c_j   (mod 2^320 - 1)`
+  `sum_k weight_k * a_k * b_k  ≡  sum_j weight_j * c_j   (mod 2^bits - 1)`
 
-over bit runs `a_k`, `b_k`, `c_j` and constant weights below `2^320`. The multiplier argues the
-congruence in the exponent of a generator of `GF(2^320)^*`
-(`Dsig.Spine.IntMulExponent.sum_row_roots`), so the congruence is what a row means. Three uses:
+over bit runs `a_k`, `b_k`, `c_j` and constant weights below `2^bits`, `bits` the width of the
+tier's challenge field (`Dsig.BinField.ChallengeField`: `320` for the strict tiers, `192` for
+Everyday80). The multiplier argues the congruence in the exponent of a generator of
+`GF(2^bits)^*` (`Dsig.Spine.IntMulExponent.sum_row_roots`), so the congruence is what a row
+means, and a row means different things in the two fields. Three uses:
 
-* **Exact rows.** When neither side can reach `2^320 - 1` the congruence is equality over the
-  naturals (`SumRow.exact`): `64 × 64 → 128`, `128 × 128 → 256`, any sum of partial products.
+* **Exact rows.** When neither side can reach `2^bits - 1` the congruence is equality over the
+  naturals (`SumRow.exact`): `64 × 64 → 128` in both fields, `128 × 128 → 256` at 320 bits, any
+  sum of partial products below the order.
 * **A term on the other side.** A weighted run that belongs on the left is written on the right
   with weight `negWeight u` (`sat_neg`).
 * **Rows wider than the order.** A product of two 256-bit runs is meant modulo `2^320 - 1`; a
@@ -24,7 +27,7 @@ congruence in the exponent of a generator of `GF(2^320)^*`
 ## Encoding
 
 Little-endian. A run is `bits : u32`, `words.length : u32`, the word indices as `u32`s. A weight
-is five `u64` words. A product term is its weight, `a`, `b`; a linear term its weight and its
+is five `u64` words (a weight is below `2^bits ≤ 2^320`). A product term is its weight, `a`, `b`; a linear term its weight and its
 run. A row is `prods.length : u32`, the product terms, `lins.length : u32`, the linear terms.
 `SLBC` v4 (`encodeSlbc4`) is the v2 header with version `4` (block count included, possibly `0`)
 followed by the number of sum rows, the v2 body, then the sum rows. `dsig_slab::slab_circuit`
@@ -39,10 +42,16 @@ open Dsig.Compiler.SlabCircuit
 set_option autoImplicit false
 set_option exponentiation.threshold 512
 
-/-- The order of the multiplier's exponent group, `|GF(2^320)^*|`. -/
-def order : Nat := 2 ^ 320 - 1
+/-- The order of the multiplier's exponent group, `|GF(2^bits)^*|`. -/
+def order (bits : Nat) : Nat := 2 ^ bits - 1
 
-theorem order_pos : 0 < order := by decide
+theorem order_pos {bits : Nat} (h : 0 < bits) : 0 < order bits := by
+  have : 2 ^ 1 ≤ 2 ^ bits := Nat.pow_le_pow_right (by decide) h
+  unfold order; simp at this; omega
+
+theorem order_lt (bits : Nat) : order bits < 2 ^ bits := by
+  have := Nat.two_pow_pos bits
+  unfold order; omega
 
 /-- Little-endian value of the witness words `idx`. -/
 def wordsVal (w : Nat → BitVec 64) : List Nat → Nat
@@ -121,14 +130,14 @@ structure SumRow where
   lins : List LinTerm
   deriving DecidableEq, Repr, Inhabited
 
-/-- **What a row means**: the weighted products and the weighted runs are congruent modulo
-`2^320 - 1`. -/
-def SumRow.Sat (row : SumRow) (w : Nat → BitVec 64) : Prop :=
-  prodsVal w row.prods % order = linsVal w row.lins % order
+/-- **What a row means** in the field of `bits` bits: the weighted products and the weighted
+runs are congruent modulo `2^bits - 1`. -/
+def SumRow.Sat (bits : Nat) (row : SumRow) (w : Nat → BitVec 64) : Prop :=
+  prodsVal w row.prods % order bits = linsVal w row.lins % order bits
 
-def SumRow.WF (numWords : Nat) (row : SumRow) : Prop :=
-  (∀ t ∈ row.prods, t.weight < 2 ^ 320 ∧ t.a.WF numWords ∧ t.b.WF numWords) ∧
-    ∀ t ∈ row.lins, t.weight < 2 ^ 320 ∧ t.run.WF numWords
+def SumRow.WF (bits numWords : Nat) (row : SumRow) : Prop :=
+  (∀ t ∈ row.prods, t.weight < 2 ^ bits ∧ t.a.WF numWords ∧ t.b.WF numWords) ∧
+    ∀ t ∈ row.lins, t.weight < 2 ^ bits ∧ t.run.WF numWords
 
 /-- What rows of one `IntMulCo` share: every weight and bit count, in order. -/
 def SumRow.shape (row : SumRow) : List (Nat × Nat × Nat) × List (Nat × Nat) :=
@@ -161,23 +170,24 @@ theorem linsVal_le (w : Nat → BitVec 64) : ∀ ts : List LinTerm, linsVal w ts
 
 /-- **A row neither side of which can reach the order is an equation over the naturals.** The
 two bounds are closed terms: `by decide` for a concrete row. -/
-theorem SumRow.exact {row : SumRow} {w : Nat → BitVec 64} (hl : prodsMax row.prods < order)
-    (hr : linsMax row.lins < order) (h : row.Sat w) : prodsVal w row.prods = linsVal w row.lins := by
+theorem SumRow.exact {bits : Nat} {row : SumRow} {w : Nat → BitVec 64}
+    (hl : prodsMax row.prods < order bits) (hr : linsMax row.lins < order bits) (h : row.Sat bits w) :
+    prodsVal w row.prods = linsVal w row.lins := by
   have h1 := Nat.lt_of_le_of_lt (prodsVal_le w row.prods) hl
   have h2 := Nat.lt_of_le_of_lt (linsVal_le w row.lins) hr
-  have h' : prodsVal w row.prods % order = linsVal w row.lins % order := h
+  have h' : prodsVal w row.prods % order bits = linsVal w row.lins % order bits := h
   rwa [Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2] at h'
 
 /-! ## A term on the other side -/
 
-/-- The weight that puts `u * run` on the left when written on the right. -/
-def negWeight (u : Nat) : Nat := order - u % order
+/-- The weight that puts `u * run` on the left when written on the right, in the field of
+`bits` bits. -/
+def negWeight (bits u : Nat) : Nat := order bits - u % order bits
 
-theorem negWeight_lt (u : Nat) : negWeight u < 2 ^ 320 := by
-  have : 0 < order := by decide
+theorem negWeight_lt (bits u : Nat) : negWeight bits u < 2 ^ bits := by
   unfold negWeight
-  have h : order - u % order ≤ order := Nat.sub_le _ _
-  have : order < 2 ^ 320 := by decide
+  have h : order bits - u % order bits ≤ order bits := Nat.sub_le _ _
+  have := order_lt bits
   omega
 
 /-- Congruent sums stay congruent without a common summand. -/
@@ -193,17 +203,20 @@ theorem mod_add_right_cancel {n a b c : Nat} (h : (a + c) % n = (b + c) % n) : a
   · exact (key hle h.symm).symm
 
 /-- `P ≡ R + negWeight u * d` says `P + u * d ≡ R`: both modulo the order. -/
-theorem sat_neg {P R u d : Nat} (h : P % order = (R + negWeight u * d) % order) :
-    (P + u * d) % order = R % order := by
-  have hpos : 0 < order := by decide
-  have hu : u % order ≤ order := Nat.le_of_lt (Nat.mod_lt _ hpos)
+theorem sat_neg {bits P R u d : Nat} (hb : 0 < bits)
+    (h : P % order bits = (R + negWeight bits u * d) % order bits) :
+    (P + u * d) % order bits = R % order bits := by
+  have hpos : 0 < order bits := order_pos hb
+  have hu : u % order bits ≤ order bits := Nat.le_of_lt (Nat.mod_lt _ hpos)
   -- `(order - u % order) * d + (u % order) * d = order * d`
-  have hsum : negWeight u * d + u % order * d = order * d := by
+  have hsum : negWeight bits u * d + u % order bits * d = order bits * d := by
     unfold negWeight
     rw [← Nat.add_mul, Nat.sub_add_cancel hu]
-  have e1 : (P + u * d) % order = (P + u % order * d) % order := by
-    rw [Nat.add_mod, Nat.mul_mod, Nat.add_mod P (u % order * d), Nat.mul_mod (u % order) d, Nat.mod_mod]
-  have e2 : (P + u % order * d) % order = (R + negWeight u * d + u % order * d) % order := by
+  have e1 : (P + u * d) % order bits = (P + u % order bits * d) % order bits := by
+    rw [Nat.add_mod, Nat.mul_mod, Nat.add_mod P (u % order bits * d), Nat.mul_mod (u % order bits) d,
+      Nat.mod_mod]
+  have e2 : (P + u % order bits * d) % order bits
+      = (R + negWeight bits u * d + u % order bits * d) % order bits := by
     rw [Nat.add_mod, h, ← Nat.add_mod]
   rw [e1, e2, Nat.add_assoc, hsum, Nat.add_mul_mod_self_left]
 
@@ -224,13 +237,14 @@ theorem eq_of_mod_eq_of_coprime {M N u v : Nat} (hc : Nat.Coprime M N) (hu : u <
   · exact (key hle hv hM.symm hN.symm).symm
 
 /-- The order `2^320 - 1` is coprime to `2^200`. -/
-theorem coprime_order_two_pow : Nat.Coprime order (2 ^ 200) := by decide +kernel
+theorem coprime_order_two_pow : Nat.Coprime (order 320) (2 ^ 200) := by decide +kernel
 
-/-- **Two rows for one wide equation.** Numbers below `(2^320 - 1) * 2^200` that a row makes
-congruent modulo the order and that agree modulo `2^200` are equal. Hypotheses: `hM` by a
-satisfied `SumRow`; `hN` by an exact row on the low bits; the bounds by the runs' widths. -/
-theorem eq_of_row_and_low {u v : Nat} (hu : u < order * 2 ^ 200) (hv : v < order * 2 ^ 200)
-    (hM : u % order = v % order) (hN : u % 2 ^ 200 = v % 2 ^ 200) : u = v :=
+/-- **Two rows for one wide equation** in the field of 320 bits. Numbers below
+`(2^320 - 1) * 2^200` that a row makes congruent modulo the order and that agree modulo `2^200`
+are equal. Hypotheses: `hM` by a satisfied `SumRow`; `hN` by an exact row on the low bits; the
+bounds by the runs' widths. -/
+theorem eq_of_row_and_low {u v : Nat} (hu : u < order 320 * 2 ^ 200) (hv : v < order 320 * 2 ^ 200)
+    (hM : u % order 320 = v % order 320) (hN : u % 2 ^ 200 = v % 2 ^ 200) : u = v :=
   eq_of_mod_eq_of_coprime coprime_order_two_pow hu hv hM hN
 
 /-! ## The standard rows -/
@@ -239,23 +253,35 @@ theorem eq_of_row_and_low {u v : Nat} (hu : u < order * 2 ^ 200) (hv : v < order
 def SumRow.product (a b c : List Nat) : SumRow :=
   ⟨[⟨1, ⟨a, 64 * a.length⟩, ⟨b, 64 * b.length⟩⟩], [⟨1, ⟨c, 64 * c.length⟩⟩]⟩
 
-/-- A product row of at most five words on each side is exact. -/
-theorem SumRow.product_sound {a b c : List Nat} {w : Nat → BitVec 64}
-    (hab : 64 * a.length + 64 * b.length ≤ 319) (hc : 64 * c.length ≤ 319)
-    (h : (SumRow.product a b c).Sat w) : wordsVal w a * wordsVal w b = wordsVal w c := by
+/-- A product row whose operands' words together, and whose result's words, stay below the
+width is exact. -/
+theorem SumRow.product_sound {bits : Nat} {a b c : List Nat} {w : Nat → BitVec 64}
+    (hab : 64 * a.length + 64 * b.length ≤ bits - 1) (hc : 64 * c.length ≤ bits - 1)
+    (h : (SumRow.product a b c).Sat bits w) : wordsVal w a * wordsVal w b = wordsVal w c := by
   have ha := wordsVal_lt w a
   have hb := wordsVal_lt w b
   have hcv := wordsVal_lt w c
-  have hprod : wordsVal w a * wordsVal w b < 2 ^ 319 := by
+  have hprod : wordsVal w a * wordsVal w b < 2 ^ (bits - 1) := by
     have h1 : wordsVal w a * wordsVal w b < 2 ^ (64 * a.length) * 2 ^ (64 * b.length) :=
       Nat.mul_lt_mul'' ha hb
     rw [← Nat.pow_add] at h1
     exact Nat.lt_of_lt_of_le h1 (Nat.pow_le_pow_right (by decide) hab)
-  have hcl : wordsVal w c < 2 ^ 319 :=
+  have hcl : wordsVal w c < 2 ^ (bits - 1) :=
     Nat.lt_of_lt_of_le hcv (Nat.pow_le_pow_right (by decide) hc)
-  have hord : 2 ^ 319 < order := by decide
-  have h' : (1 * ((BitRun.mk a (64 * a.length)).val w * (BitRun.mk b (64 * b.length)).val w) + 0) % order =
-      (1 * (BitRun.mk c (64 * c.length)).val w + 0) % order := h
+  by_cases hb : 2 ≤ bits
+  case neg =>
+    have h0 : bits - 1 = 0 := by omega
+    rw [h0] at hab hc
+    rw [List.length_eq_zero_iff.mp (by omega : a.length = 0), List.length_eq_zero_iff.mp (by omega : b.length = 0),
+      List.length_eq_zero_iff.mp (by omega : c.length = 0)]
+    rfl
+  have hord : 2 ^ (bits - 1) < order bits := by
+    have e : 2 ^ bits = 2 * 2 ^ (bits - 1) := by
+      rw [← Nat.pow_succ', Nat.succ_eq_add_one, Nat.sub_add_cancel (by omega)]
+    have : 2 ^ 1 ≤ 2 ^ (bits - 1) := Nat.pow_le_pow_right (by decide) (by omega)
+    unfold order; simp at this; omega
+  have h' : (1 * ((BitRun.mk a (64 * a.length)).val w * (BitRun.mk b (64 * b.length)).val w) + 0)
+      % order bits = (1 * (BitRun.mk c (64 * c.length)).val w + 0) % order bits := h
   rw [BitRun.val_whole, BitRun.val_whole, BitRun.val_whole, Nat.one_mul, Nat.one_mul, Nat.add_zero,
     Nat.add_zero, Nat.mod_eq_of_lt (Nat.lt_trans hprod hord), Nat.mod_eq_of_lt (Nat.lt_trans hcl hord)] at h'
   exact h'

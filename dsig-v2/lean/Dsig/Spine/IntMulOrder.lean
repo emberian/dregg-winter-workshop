@@ -3,8 +3,8 @@
 
 `Dsig.Spine.IntMulExponent` argues in the exponent of an element `g` of `GF(2^320)` and takes
 `HasOrder g M` (`g^k = 1` exactly for the multiples of `M`) as a hypothesis. This module proves it
-for the element the Rust uses, `generator_hasOrder : HasOrder generator order` with
-`order = 2^320 - 1` (`Dsig.Compiler.SlabSum.order`).
+for the element the Rust uses, `generator_hasOrder : HasOrder generator (order 320)` with
+`order 320 = 2^320 - 1` (`Dsig.Compiler.SlabSum.order`).
 
 `generator` is `BinExt320.ofWords 1 2 0 0 0`, the element `1 + X Y` of
 `GF(2^64)[Y] / (Y^5 + Y^2 + 1)`; under the representation map of `Dsig.BinField.Kat`
@@ -244,7 +244,7 @@ def orderFactors : List (Nat × Nat) :=
     (65537, 1), (414721, 1), (3602561, 1), (6700417, 1), (4278255361, 1),
     (44479210368001, 1), (94455684953484563055991838558081, 1)]
 
-theorem prodPow_orderFactors : Dsig.Sidecar.Prime.prodPow orderFactors = order := by
+theorem prodPow_orderFactors : Dsig.Sidecar.Prime.prodPow orderFactors = order 320 := by
   decide +kernel
 
 /-- Primality chain for the sixteen primes; the three largest by Pocklington's criterion over
@@ -285,7 +285,7 @@ theorem orderFactors_prime : ∀ f ∈ orderFactors, IsPrime f.1 := by
 def generator : BinExt320 := BinExt320.ofWords 1 2 0 0 0
 
 /-- Fermat: every nonzero element of the field of `2^320` elements has `x^(2^320 - 1) = 1`. -/
-theorem generator_pow_order : npow generator order = one := by
+theorem generator_pow_order : npow generator (order 320) = one := by
   have h := npow_card_sub_one BinExt320.elems BinExt320.nodup_elems BinExt320.mem_elems
     (a := generator) (by decide)
   rw [BinExt320.length_elems] at h
@@ -355,15 +355,16 @@ theorem mulN_enc (a b : BinExt320) : mulN (enc a) (enc b) = enc (mulK a b) := by
 /-- The sixteen cofactor powers `generator^(order / q)`, evaluated on spread words in one
 declaration. -/
 theorem cofactor_ne : ∀ f ∈ orderFactors,
-    powGoW sqN mulN ((order / f.1).log2 + 1) (enc generator) (order / f.1) (enc (one : BinExt320)) ≠ enc (one : BinExt320) := by
+    powGoW sqN mulN ((order 320 / f.1).log2 + 1) (enc generator) (order 320 / f.1) (enc (one : BinExt320)) ≠ enc (one : BinExt320) := by
   decide +kernel
 
 /-- **The generator has order `2^320 - 1`.** `generator^k = 1` exactly when `2^320 - 1` divides
-`k`: the hypothesis `HasOrder g order` of `Dsig.Spine.IntMulExponent.sumRow_sat_iff_roots`,
+`k`: the hypothesis `HasOrder g (order 320)` of `Dsig.Spine.IntMulExponent.sumRow_sat_iff_roots`,
 `row_exact` and `wide_row_exact` for `g = generator`. -/
-theorem generator_hasOrder : HasOrder generator order :=
+theorem generator_hasOrder : HasOrder generator (order 320) :=
   hasOrder_of_cert enc sqN mulN (fun a => by rw [sqN_enc, mul_self_eq_sqK])
-    (fun a b => by rw [mulN_enc, mul_eq_mulK]) Dsig.Compiler.SlabSum.order_pos generator_pow_order
+    (fun a b => by rw [mulN_enc, mul_eq_mulK]) (Dsig.Compiler.SlabSum.order_pos (by decide))
+    generator_pow_order
     orderFactors prodPow_orderFactors orderFactors_prime cofactor_ne
 
 #assert_std_axioms hasOrder_of_cofactors powGo_eq_powGoW powGoW_map hasOrder_of_cert

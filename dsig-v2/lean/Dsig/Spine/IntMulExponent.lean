@@ -4,9 +4,10 @@
 The algebra under `dsig_slab::intmul::IntMulCo`. A row (`Dsig.Compiler.SlabSum.SumRow`) names
 runs of committed bits read in place from 64-bit words and means
 
-  `sum_k weight_k * a_k * b_k  ≡  sum_j weight_j * c_j   (mod 2^320 - 1)`.
+  `sum_k weight_k * a_k * b_k  ≡  sum_j weight_j * c_j   (mod 2^bits - 1)`
 
-With `g` of multiplicative order `M` (`2^320 - 1` in `GF(2^320)`), the prover exhibits product
+in the challenge field of `bits` bits. With `g` of multiplicative order `M` (`2^bits - 1` in
+`GF(2^bits)`), the prover exhibits product
 trees over leaves that are `1` or a public or derived power:
 
 * base trees, one per product: `prod_s sel a_s (g^(u 2^s)) = g^(u a)` with `u = weight 2^(lb-1)`
@@ -30,12 +31,13 @@ squarings of the row-weighted sum of a leaf column equal the same sum with every
 that product's base tree, and the squarings fall on the verifier's public weights and on a
 public masked value, never on a hidden one (`masked_twist`).
 
-`HasOrder g M` is a hypothesis here. For the generator the Rust uses (`1 + X Y`) it is the
-theorem `Dsig.Spine.IntMulOrder.generator_hasOrder`, from the factorization of `2^320 - 1`
-with a primality certificate for each factor and the sixteen cofactor powers evaluated by the
-kernel; the Rust test `generator_has_order_2_320_minus_1` repeats the computation.
+`HasOrder g M` is a hypothesis here. For the generators the Rust uses it is a field of
+`Dsig.BinField.ChallengeField` (`1 + X Y` in `GF(2^320)`, `Dsig.Spine.IntMulOrder.generator_hasOrder`;
+`X^3 + Z` in `GF(2^192)`, `Dsig.Spine.IntMulOrder.F192.generator_hasOrder`), from the
+factorization of `2^bits - 1` with a primality certificate for each factor and the cofactor
+powers evaluated by the kernel.
 
-The error of the reduction itself is `errorNumerator` over `2^320`. Each of its summands is the
+The error of the reduction itself is `errorNumerator` over the field's size `2^bits`. Each of its summands is the
 round-by-round bound of one step proved in `Dsig.Spine.IntMulSound.Steps`,
 `Dsig.Spine.IntMulSound.Tree` and `Dsig.Spine.IntMulSound.Bits` (root, the two batched tree
 GKRs, columns and Frobenius step, bit batching with the mask claims and the two gathers);
@@ -161,8 +163,8 @@ private theorem pred_mul_pred_lt {A B : Nat} (hA : 2 ≤ A) (hB : 2 ≤ B) {a b 
 /-- **The row.** For bit runs of `la`, `lb` and `lc` bits with `2^(la+lb) <= M + 1` and
 `2^lc <= M`, the variable-base root over the base root equals the product root exactly when
 the integer product relation holds. Hypotheses: `h` by the generator's order certificate;
-`hcap`, `hc` by the shape check of `IntMulCo::new` (`a_bits + b_bits <= 320`,
-`c_bits <= 319`); `hla`, `hlb` by the same check (no empty operand). -/
+`hcap`, `hc` by the shape check of `IntMulCo::new` (`a_bits + b_bits <= bits`,
+`c_bits <= bits - 1`); `hla`, `hlb` by the same check (no empty operand). -/
 theorem row_exact {g : R} {M : Nat} (h : HasOrder g M) (abit bbit cbit : Nat → Bool)
     {la lb lc : Nat} (hla : 0 < la) (hlb : 0 < lb)
     (hcap : 2 ^ (la + lb) ≤ M + 1) (hc : 2 ^ lc ≤ M) :
@@ -407,14 +409,15 @@ theorem linSum_linBits (w : Nat → BitVec 64) : ∀ ts : List LinTerm,
   | t :: ts => by
     rw [List.map_cons, linBits, linSum, bitsVal_runBit, linSum_linBits w ts, linsVal_cons]
 
-/-- **A sum row is the equality of its two tree roots.** For a generator of order `2^320 - 1`,
+/-- **A sum row is the equality of its two tree roots.** For a generator of order `2^bits - 1`,
 the root of the variable-base tree over the row's product terms equals the root of the linear
-tree over its runs, both on the bits the witness `w` holds, exactly when the row is satisfied.
-Hypothesis `h` by the generator's order certificate. -/
-theorem sumRow_sat_iff_roots {R : Type} [LawfulIntegralDomain R] {g : R} (h : HasOrder g order)
-    (row : SumRow) (w : Nat → BitVec 64) :
-    varRoot g (row.prods.map (prodBits w)) = linRoot g (row.lins.map (linBits w)) ↔ row.Sat w := by
-  rw [sum_row_roots h order_pos, prodSum_prodBits, linSum_linBits]
+tree over its runs, both on the bits the witness `w` holds, exactly when the row is satisfied in
+the field of `bits` bits. Hypothesis `h` by the generator's order certificate
+(`Dsig.BinField.ChallengeField.generator_hasOrder`). -/
+theorem sumRow_sat_iff_roots {R : Type} [LawfulIntegralDomain R] {g : R} {bits : Nat} (hb : 0 < bits)
+    (h : HasOrder g (order bits)) (row : SumRow) (w : Nat → BitVec 64) :
+    varRoot g (row.prods.map (prodBits w)) = linRoot g (row.lins.map (linBits w)) ↔ row.Sat bits w := by
+  rw [sum_row_roots h (order_pos hb), prodSum_prodBits, linSum_linBits]
   exact Iff.rfl
 
 end SumRow
@@ -428,7 +431,7 @@ def batchNumerator (T n : Nat) : Nat → Nat
   | 0 => 0
   | l + 1 => batchNumerator T n l + ((T - 1) + 3 * (n + l) + 1)
 
-/-- The numerator of the reduction's error over `2^320` for `2^n` rows, `G` row groups, `K`
+/-- The numerator of the reduction's error over the field's size for `2^n` rows, `G` row groups, `K`
 products over all groups, a segment of `2^m` words, a mask segment of `2^mm` words, `kb` column
 batching coordinates, and batched tree GKRs of `D0` layers (the variable-base and linear trees
 of every group, `2 G` trees) and `D1` layers (the `K` base trees), summed in protocol order (the

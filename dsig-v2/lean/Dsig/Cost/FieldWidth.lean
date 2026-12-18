@@ -45,7 +45,7 @@ Each is the numerator of a counted soundness theorem over `GF(2^320)`; as a roun
 bound it is the sum over the sub-protocol's rounds, which bounds each round's (conservative by at
 most the round count):
 
-* the multiplier (`chain_count_generator`): `IntMulExponent.errorNumerator n m mm kb G K D0 D1`;
+* the multiplier (`chain_count_field`): `IntMulExponent.errorNumerator n m mm kb G K D0 D1`;
 * the hash coprocessor's skip zerocheck (`ArxSkipSound.skipZerocheck_count`):
   `(V - min 8 V) + (M - 1) + 255 + 3 V`;
 * the channel (`LinearCapabilityChannel.ufd_channel_eval_sound_bound`): `max(|emits|, |recvs|)`,
