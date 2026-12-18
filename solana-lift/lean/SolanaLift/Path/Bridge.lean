@@ -1,4 +1,5 @@
 import SolanaLift.Path.RunLift
+import SolanaLift.Path.Mapped
 import SolanaLift.Refine.RunSyscalls
 
 /-!
@@ -41,27 +42,6 @@ namespace SolanaLift.Path
 open Trjitt Trjitt.Sbpf Trjitt.MainnetBench SolanaLift.Refine
 
 set_option autoImplicit false
-
-/-- The shape of one of the runtime's input regions: its offset, size and writability. -/
-def regionShape (r : Svm.InputRegion) : RegionShape := ⟨r.vaddrOffset, r.data.size, r.writable⟩
-
-/-- The runtime's input regions lie as `MemRel` relates them: a writable first region at
-    offset 0, each region's bytes inside its reserved range and below the input region's
-    4 GiB, and the reserved ranges in order. -/
-structure Laid (rs : Array Svm.InputRegion) : Prop where
-  nonempty : 0 < rs.size
-  first : (rs[0]'nonempty).vaddrOffset = 0
-  firstWritable : (rs[0]'nonempty).writable = true
-  reserved : ∀ i (h : i < rs.size), rs[i].data.size ≤ rs[i].addressSpaceReserved
-  small : ∀ i (h : i < rs.size), rs[i].vaddrOffset + rs[i].data.size ≤ 2 ^ 32
-  ordered : ∀ i k (hik : i < k) (hk : k < rs.size),
-    (rs[i]'(Nat.lt_trans hik hk)).vaddrOffset + (rs[i]'(Nat.lt_trans hik hk)).addressSpaceReserved ≤
-      rs[k].vaddrOffset
-
-/-- The input space holds each region's bytes at the region's offset. -/
-def SpaceHolds (space : ByteArray) (rs : Array Svm.InputRegion) : Prop :=
-  ∀ i (h : i < rs.size),
-    space.extract rs[i].vaddrOffset (rs[i].vaddrOffset + rs[i].data.size) = rs[i].data
 
 /-- The registers the runtime starts a program with (v0 and v3: r10 at the top of the first
     frame). -/
