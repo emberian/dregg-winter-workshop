@@ -74,6 +74,34 @@ What the root's figures become on a real slot:
   instruction) is a floor; the slot's mix has 0.021 multiplies per instruction
   at 23 µs each, which is half the modelled cost.
 
+## Measured: slot 482,658,308 on one bench core
+
+`panzk-zkvm/tests/solana_block.rs` (`one_slot_every_part`, `SOLANA_BLOCK_SLOT=482658308`) on
+persvati CPU 2 under `bench-mode exec` (4.0 GHz pinned, box load 2-3), one prover thread, the
+integrator's binary of 20261217-232218; 254.8 s wall, 4.17 T instructions, 909 G cycles. The slot
+has 804 transactions, 1,110 signatures and 1,654 changed accounts (3,258 images). Every PROVED part
+is the slot's own data, checked by a receiver built afresh from the slot's footer, transactions
+and the epoch's stakes.
+
+| part | status | prove s | verify ms | proof bytes | peak GB | core-s |
+|---|---|---|---|---|---|---|
+| fast certificate (432 of 644 voters) | proved | 1.32 | 76 | 582,158 | 3.4 | 1.3 |
+| epoch key table (644 keys, once per epoch) | proved | 65.2 | 53 | 538,570 | 6.3 | 0.0002 |
+| Ed25519, all 1,110 signatures, one batch | proved | 76.5 (69 ms each) | 28 | 339,824 | 13.6 | 76.5 |
+| bank step, tree-opened, transparent (6.35 M words, 195,367 compressions) | proved | 30.9 | 2,859 | 877,672 | 13.0 | 30.9 |
+| bank witness (generic row solver; a run order removes it) | proved | 76.4 | | | | 76.4 |
+| signature witnesses (sidecar-emit, Mac) | measured elsewhere | | | | | 57.1 |
+| certificate witnesses (alpenglow-cert-emit, Mac, at most) | measured elsewhere | | | | | 27.9 |
+| execution, k, PoH and Merkle roots, BlockId opening, join | estimated (rows above) | | | | | 30.5 |
+| cold tier, Ed25519 link to the binary side | no price | | | | | ? |
+
+**300.6 core-seconds a slot, 752 cores at 400 ms** (185 proved, 85 measured elsewhere, 31
+estimated); 2.34 MB of proofs and 3.0 s of receiver work a slot. Half of it is witness generation
+(the bank's row solver, the Lean witness emitters), which no proof needs to be slower for. One
+slot's latency on one core is its largest part, 76.5 s. The same run on hbox at load 11-21 took
+566.7 core-seconds (integrator batch 20261217-232218): timings on the shared boxes are not
+prices.
+
 ## Cores, and what moves them
 
 | assumption | core-s per slot | cores at 400 ms |
