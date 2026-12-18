@@ -13,34 +13,10 @@ pub use dsig_field::keccak::bitsliced::STATE_BITS;
 /// `u64` words per padded state (`2048 / 64 = 32`: words `0..25` hold `State`, `25..32` are zero).
 pub const WORDS_PER_STATE: usize = ROWS / 64;
 
-/// Fewest instance variables of a committed batch's second block ([`instance_blocks`]): the GKR
-/// prover's cost per instance is flat from about `2^12` instances up, and below it a block costs
-/// more per instance than padding does.
-pub const MIN_BLOCK_VARS: usize = 12;
-
-/// The GKR blocks of a committed batch of `count` permutations, as `(offset, log2 size)`. One block
-/// of `count` when `count` is a power of two. Otherwise `2^k` (`k = floor(log2 count)`) and, when it
-/// is at most `2^(k-1)`, a second block of the remainder rounded up to a power of two of at least
-/// `2^MIN_BLOCK_VARS`; else one block of `2^(k+1)`. Each block carries its own GKR proof (50 to 100
-/// KB), so two blocks are used only where they cut at least a quarter of the GKR's instances:
-/// 293,020 permutations are `2^18 + 2^15` (where one power of two pads 231,268), 142,324 are
-/// `2^17 + 2^14`, 196,560 are `2^17 + 2^16`.
-pub fn instance_blocks(count: usize) -> Vec<(usize, usize)> {
-    assert!(count > 0, "a batch has a permutation");
-    let k = count.ilog2() as usize;
-    if count.is_power_of_two() {
-        return vec![(0, k)];
-    }
-    let rest = (count - (1 << k)).next_power_of_two().max(1 << MIN_BLOCK_VARS);
-    if 2 * rest <= 1 << k { vec![(0, k), (1 << k, rest.trailing_zeros() as usize)] } else { vec![(0, k + 1)] }
-}
-
-/// Instances of the committed `Input || Output` table of a batch of `count` permutations: its
-/// blocks' cover ([`instance_blocks`]) rounded up to a power of two. Past the blocks the table is
-/// zero words.
+/// Instances of the committed `Input || Output` table of a batch of `count` permutations, and of
+/// its GKR: `count` rounded up to a power of two, the rest permutations of the zero state.
 pub fn table_instances(count: usize) -> usize {
-    let &(offset, v) = instance_blocks(count).last().expect("a block");
-    (offset + (1 << v)).next_power_of_two()
+    count.next_power_of_two()
 }
 
 
@@ -135,6 +111,11 @@ pub fn stacked_boundary_words(inputs: &[State], outputs: &[State]) -> Vec<u64> {
 /// (what every pass of a layer reads), then the output `A_rounds`; or, when an accelerator holds
 /// it (`on_device`), none here: the prover asks the device. The layers are one buffer from the
 /// process's pool ([`dsig_field::arena`]): a prover that proves again finds its pages resident.
+///
+/// A batch padded with permutations of the zero state ([`Trace::build_padded`]) keeps the blocks
+/// that hold a live instance and, after them, one block of 64 pads: every later block is that one
+/// ([`Trace::layers_of`]), so the layer kernels visit the live blocks and weigh the pad block once
+/// by the sum of `eq` over the pads ([`Trace::live_blocks`]).
 pub(crate) struct Trace {
     pub rounds: usize,
     pub total_halves: usize,
@@ -142,22 +123,31 @@ pub(crate) struct Trace {
     pub on_device: bool,
     /// Round `l`'s constant at `rcs[l - 1]`, for [`Trace::state`]; empty for a segmented trace.
     pub rcs: Vec<u64>,
+    /// Blocks kept one by one; blocks from here on are the pad block kept after them.
+    pub stored: usize,
 }
 
 impl Trace {
-    /// The 64-instance blocks the trace keeps.
+    /// The 64-instance blocks of the batch, the pad blocks included.
     pub(crate) fn blocks(&self) -> usize {
-        self.layers.len() / (self.rounds + 2)
+        self.total_halves.div_ceil(64)
     }
 
-    /// Every layer kept of block `b`.
+    /// The blocks before the first block of pads only: every block from here on is the same.
+    pub(crate) fn live_blocks(&self) -> usize {
+        self.stored
+    }
+
+    /// Every layer kept of block `b` (the pad block's for `b >= stored`).
     pub(crate) fn layers_of(&self, b: usize) -> &[Block] {
         let stride = self.rounds + 2;
+        let b = b.min(self.stored);
         &self.layers[b * stride..(b + 1) * stride]
     }
 
     #[cfg(test)]
     fn layers_of_mut(&mut self, b: usize) -> &mut [Block] {
+        assert!(b < self.stored, "a pad block is shared");
         let stride = self.rounds + 2;
         &mut self.layers[b * stride..(b + 1) * stride]
     }
@@ -212,38 +202,83 @@ impl Trace {
         variant: Variant,
         inputs: &[State],
     ) -> (Self, Vec<State>, Vec<State>, Option<Box<dyn crate::accel::DeviceTrace>>) {
-        let Some(accel) = crate::accel::active_for(variant, inputs.len()) else {
-            let (trace, outputs, midpoints) = Self::build(variant, inputs);
+        Self::build_proving_padded(variant, inputs, inputs.len())
+    }
+
+    /// [`Trace::build_proving`] of `inputs` followed by permutations of the zero state up to
+    /// `total` (a power of two) instances, for the variants without segments: the outputs are
+    /// `inputs`' alone. A device trace keeps every instance.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn build_proving_padded(
+        variant: Variant,
+        inputs: &[State],
+        total: usize,
+    ) -> (Self, Vec<State>, Vec<State>, Option<Box<dyn crate::accel::DeviceTrace>>) {
+        let Some(accel) = crate::accel::active_for(variant, total) else {
+            let (trace, outputs, midpoints) =
+                if total == inputs.len() { Self::build(variant, inputs) } else { Self::build_padded(variant, inputs, total) };
             return (trace, outputs, midpoints, None);
         };
-        let device = accel.trace(variant, inputs);
-        let outputs = device.outputs();
-        assert_eq!(outputs.len(), inputs.len(), "the device returns one final state per permutation");
-        (Trace { rounds: variant.gkr_rounds(), total_halves: inputs.len(), layers: Buf::empty(), on_device: true, rcs: Vec::new() }, outputs, Vec::new(), Some(device))
+        let mut padded = inputs.to_vec();
+        padded.resize(total, [0u64; 25]);
+        let device = accel.trace(variant, &padded);
+        let mut outputs = device.outputs();
+        assert_eq!(outputs.len(), total, "the device returns one final state per permutation");
+        outputs.truncate(inputs.len());
+        let trace = Trace {
+            rounds: variant.gkr_rounds(),
+            total_halves: total,
+            layers: Buf::empty(),
+            on_device: true,
+            rcs: Vec::new(),
+            stored: total.div_ceil(64),
+        };
+        (trace, outputs, Vec::new(), Some(device))
+    }
+
+    /// The trace of `inputs` followed by permutations of the zero state up to `total` (a power of
+    /// two) instances, for a variant without segments: the blocks holding an input, then one block
+    /// of pads standing for every later block. Returns the outputs of `inputs`.
+    pub(crate) fn build_padded(variant: Variant, inputs: &[State], total: usize) -> (Self, Vec<State>, Vec<State>) {
+        assert!(!variant.mixed(), "pads of a segmented trace are not a suffix");
+        let count = inputs.len();
+        assert!(count <= total && total.is_power_of_two());
+        let rounds = variant.gkr_rounds();
+        let blocks = total.div_ceil(64);
+        let stored = count.div_ceil(64);
+        let active_mask = if total >= 64 { u64::MAX } else { (1u64 << total) - 1 };
+        let kept = if stored < blocks { stored + 1 } else { stored };
+        let layers = layers_by_block(kept, rounds, |blk_idx, out| {
+            let start = (blk_idx * 64).min(count);
+            let end = (blk_idx * 64 + 64).min(count);
+            rounds_into(bitsliced::pack(&inputs[start..end]), out, |l, u| chi_iota(u, RC[variant.rc_index(l)], active_mask))
+        });
+        let rcs = (1..=rounds).map(|l| RC[variant.rc_index(l)]).collect();
+        let trace = Trace { rounds, total_halves: total, layers, on_device: false, rcs, stored };
+        let mut outputs = Vec::with_capacity(count);
+        for blk_idx in 0..stored {
+            let take = (count - blk_idx * 64).min(64);
+            outputs.extend(bitsliced::unpack(&trace.layers_of(blk_idx)[rounds + 1], take));
+        }
+        (trace, outputs, Vec::new())
+    }
+
+    /// The output of a pad instance (the permutation of the zero state), when the batch has one past
+    /// `count` instances.
+    pub(crate) fn pad_output(&self, count: usize) -> Option<State> {
+        if count >= self.total_halves || self.on_device {
+            return None;
+        }
+        let last = self.total_halves - 1;
+        let out = bitsliced::unpack(&self.layers_of(last / 64)[self.rounds + 1], last % 64 + 1);
+        Some(out[last % 64])
     }
 
     pub(crate) fn build(variant: Variant, inputs: &[State]) -> (Self, Vec<State>, Vec<State>) {
         let count = inputs.len();
         assert!(count.is_power_of_two());
-        let rounds = variant.gkr_rounds();
         match variant {
-            Variant::TurboShake12 | Variant::Keccak24 => {
-                let num_blocks = count.div_ceil(64);
-                let active_mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
-                let layers = layers_by_block(num_blocks, rounds, |blk_idx, out| {
-                    let start = blk_idx * 64;
-                    let end = (start + 64).min(count);
-                    rounds_into(bitsliced::pack(&inputs[start..end]), out, |l, u| chi_iota(u, RC[variant.rc_index(l)], active_mask))
-                });
-                let rcs = (1..=rounds).map(|l| RC[variant.rc_index(l)]).collect();
-                let trace = Trace { rounds, total_halves: count, layers, on_device: false, rcs };
-                let mut outputs = Vec::with_capacity(count);
-                for blk_idx in 0..num_blocks {
-                    let take = (count - blk_idx * 64).min(64);
-                    outputs.extend(bitsliced::unpack(&trace.layers_of(blk_idx)[rounds + 1], take));
-                }
-                (trace, outputs, Vec::new())
-            }
+            Variant::TurboShake12 | Variant::Keccak24 => Self::build_padded(variant, inputs, count),
             Variant::Keccak24Checkpointed => {
                 // First run low 12 rounds on `inputs` to obtain `midpoints`, then stack `inputs || midpoints`.
                 let num_in_blocks = count.div_ceil(64);
@@ -310,7 +345,7 @@ impl Trace {
                 out
             })
         });
-        Trace { rounds, total_halves, layers, on_device: false, rcs: Vec::new() }
+        Trace { rounds, total_halves, layers, on_device: false, rcs: Vec::new(), stored: total_halves.div_ceil(64) }
     }
 
     #[cfg(test)]

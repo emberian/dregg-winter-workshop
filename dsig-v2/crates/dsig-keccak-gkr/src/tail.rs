@@ -179,38 +179,60 @@ impl Out {
     }
 }
 
+/// The rows of a round: the first `live` of `n` kept in `rows`, each later one the row `pad`
+/// (the row of every group of pads, which a fold leaves as it is: its weights sum to one).
+#[derive(Clone, Copy)]
+struct Rows<'a> {
+    rows: &'a [u64],
+    live: usize,
+    n: usize,
+    pad: &'a [u64],
+}
+
+impl<'a> Rows<'a> {
+    #[inline]
+    fn get(&self, r: usize) -> &'a [u64] {
+        if r < self.live { &self.rows[r * ROW..(r + 1) * ROW] } else { self.pad }
+    }
+}
+
 /// One pass: fold the rows of `src` at `bound` (no challenge: `src` as it is) into `dst`, and sum
 /// over what it wrote, quads of rows when `quads` (weights `eq(later)` a quad), else pairs summed as
-/// the quads `(R0, R1, R0, R1)` (weights `eq(later)` a pair). Returns the sums and the rows' count.
-fn pass(weights: &Weights, src: &[u64], dst: &mut [u64], bound: &[BinExt], quads: bool, later: &[BinExt]) -> (Sums, usize) {
+/// the quads `(R0, R1, R0, R1)` (weights `eq(later)` a pair). Only the rows with a live row among
+/// their sources are folded and summed; the groups of pad rows add the pad row's sums once, weighted
+/// by the sum of their `eq`. Returns the sums and the live rows written.
+fn pass(weights: &Weights, src: Rows<'_>, dst: &mut [u64], bound: &[BinExt], quads: bool, later: &[BinExt]) -> (Sums, usize) {
     let fan = 1usize << bound.len();
-    let rows = src.len() / ROW / fan;
+    let live = src.live.div_ceil(fan);
     let group = if quads { 4 } else { 2 };
     let eq = dsig_binfield::poly::eq_table(later);
-    debug_assert_eq!(eq.len() * group, rows);
+    debug_assert_eq!(eq.len() * group * fan, src.n);
+    let live_groups = live.div_ceil(group);
     let e = dsig_binfield::poly::eq_table(bound);
     let out = Out(dst.as_mut_ptr());
-    debug_assert!(bound.is_empty() || dst.len() >= rows * ROW);
-    let sums = par::fold_range(
-        eq.len(),
+    debug_assert!(bound.is_empty() || dst.len() >= live * ROW);
+    let mut sums = par::fold_range(
+        live_groups,
         1,
         || [BinExt::ZERO; 8],
         |mut acc, g| {
             let first = g * group;
-            let written: Vec<&[u64]> = if bound.is_empty() {
-                (first..first + group).map(|r| &src[r * ROW..(r + 1) * ROW]).collect()
-            } else {
-                (first..first + group)
-                    .map(|r| {
-                        // SAFETY: task `g` alone writes rows `first .. first + group` of `dst`,
-                        // which holds `rows` rows.
-                        let row = unsafe { core::slice::from_raw_parts_mut(out.at(r * ROW), ROW) };
-                        let from: Vec<&[u64]> = (0..fan).map(|b| &src[(r * fan + b) * ROW..(r * fan + b + 1) * ROW]).collect();
-                        fold(row, &from, &e);
-                        &*row
-                    })
-                    .collect()
-            };
+            let written: Vec<&[u64]> = (first..first + group)
+                .map(|r| {
+                    if bound.is_empty() {
+                        return src.get(r);
+                    }
+                    if r >= live {
+                        return src.pad;
+                    }
+                    // SAFETY: task `g` alone writes rows `first .. first + group` of `dst`, which
+                    // holds the `live` rows.
+                    let row = unsafe { core::slice::from_raw_parts_mut(out.at(r * ROW), ROW) };
+                    let from: Vec<&[u64]> = (0..fan).map(|b| src.get(r * fan + b)).collect();
+                    fold(row, &from, &e);
+                    &*row
+                })
+                .collect();
             let quad = if quads { [written[0], written[1], written[2], written[3]] } else { [written[0], written[1], written[0], written[1]] };
             let s = quad_sums(weights, quad);
             for (a, v) in acc.iter_mut().zip(s) {
@@ -220,20 +242,35 @@ fn pass(weights: &Weights, src: &[u64], dst: &mut [u64], bound: &[BinExt], quads
         },
         |a, b| core::array::from_fn(|k| a[k] ^ b[k]),
     );
-    (sums, rows)
+    if live_groups < eq.len() {
+        let w = eq[live_groups..].iter().fold(BinExt::ZERO, |a, &x| a ^ x);
+        let p = src.pad;
+        for (a, v) in sums.iter_mut().zip(quad_sums(weights, [p, p, p, p])) {
+            *a ^= w * v;
+        }
+    }
+    (sums, if bound.is_empty() { src.live } else { live })
 }
 
 /// `q(1)` of a round from its rows: `sum over pairs of eq(later) F(R1)`.
-fn value_at_one(weights: &Weights, rows: &[u64], later: &[BinExt]) -> BinExt {
+fn value_at_one(weights: &Weights, rows: Rows<'_>, later: &[BinExt]) -> BinExt {
     let eq = dsig_binfield::poly::eq_table(later);
-    eq.iter().enumerate().fold(BinExt::ZERO, |acc, (a, &e)| acc ^ e * row_value(weights, &rows[(2 * a + 1) * ROW..(2 * a + 2) * ROW]))
+    let live = (rows.live / 2).min(eq.len());
+    let at = eq[..live].iter().enumerate().fold(BinExt::ZERO, |acc, (a, &e)| acc ^ e * row_value(weights, rows.get(2 * a + 1)));
+    if live == eq.len() {
+        return at;
+    }
+    at ^ eq[live..].iter().fold(BinExt::ZERO, |a, &x| a ^ x) * row_value(weights, rows.pad)
 }
 
-/// The pack rounds on `table` (rows of [`ROW`] words, one per group, the count `2^point.len()`):
+/// The pack rounds on `table` (rows of [`ROW`] words, one per group, the count `2^point.len()`;
+/// with `live`, only the first `live` rows and then the row of every later group, the pad row):
 /// sends each round's `(c1, c2)`, pushes its challenge to `rho_y` and its message to `packs`, keeps
 /// `value`, and returns the last row, folded at every challenge, position by position.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_tail<C: GkrChannel>(
     table: Buf<u64>,
+    live: Option<usize>,
     weights: &Weights,
     point: &[BinExt],
     value: &mut BinExt,
@@ -242,31 +279,37 @@ pub(crate) fn prove_tail<C: GkrChannel>(
     rho_y: &mut Vec<BinExt>,
 ) -> Vec<BinExt> {
     let v = point.len();
-    debug_assert_eq!(table.len(), ROW << v);
-    // The rows of the round about to be summed are the first `live` of `src`; a pass that folds
-    // writes them into `spare` (from the pool, sized by the first fold) and the two swap.
+    let mut n = 1usize << v;
+    let (mut live, pad) = match live {
+        Some(l) => (l, table[l * ROW..(l + 1) * ROW].to_vec()),
+        None => (n, Vec::new()),
+    };
+    debug_assert!(live <= n && table.len() >= live * ROW);
+    // The live rows of the round about to be summed are the first `live` of `src`; a pass that
+    // folds writes them into `spare` (from the pool, sized by the first fold) and the two swap.
     let mut src = table;
-    let mut live = 1usize << v;
     let mut spare: Buf<u64> = Buf::empty();
     let mut bound: Vec<BinExt> = Vec::new();
     let mut i = 0;
     while i < v {
         let quads = v - i >= 2 && point[i + 1] != BinExt::ZERO;
         let later = if quads { &point[i + 2..] } else { &point[i + 1..] };
+        let rows = Rows { rows: &src[..live * ROW], live, n, pad: &pad };
         let sums = if bound.is_empty() {
-            pass(weights, &src[..live * ROW], &mut [], &bound, quads, later).0
+            pass(weights, rows, &mut [], &bound, quads, later).0
         } else {
-            let rows = live >> bound.len();
-            if spare.len() < rows * ROW {
+            let want = live.div_ceil(1 << bound.len());
+            if spare.len() < want * ROW {
                 // SAFETY: a pass writes every word of the rows it folds into before anything reads them.
-                spare = unsafe { dsig_field::arena::uninit(rows * ROW) };
+                spare = unsafe { dsig_field::arena::uninit(want * ROW) };
             }
-            let (sums, _) = pass(weights, &src[..live * ROW], &mut spare[..rows * ROW], &bound, quads, later);
+            let (sums, written) = pass(weights, rows, &mut spare[..want * ROW], &bound, quads, later);
             core::mem::swap(&mut src, &mut spare);
-            live = rows;
+            n >>= bound.len();
+            live = written;
             sums
         };
-        debug_assert_eq!(live << i, 1 << v);
+        debug_assert_eq!(n << i, 1 << v);
         bound.clear();
         let [f0, q01, f2, q23, f1, q02, q13, q0123] = sums;
         let (q0, qinf) = if quads {
@@ -277,7 +320,11 @@ pub(crate) fn prove_tail<C: GkrChannel>(
         };
         let r = point[i];
         // The claim is `(1 + r) q(0) + r q(1)`.
-        let q1 = if r == BinExt::ZERO { value_at_one(weights, &src[..live * ROW], &point[i + 1..]) } else { (*value ^ q0 ^ r * q0) * r.inverse() };
+        let q1 = if r == BinExt::ZERO {
+            value_at_one(weights, Rows { rows: &src[..live * ROW], live, n, pad: &pad }, &point[i + 1..])
+        } else {
+            (*value ^ q0 ^ r * q0) * r.inverse()
+        };
         let x = pack_round_with(ch, packs, q0, q1, qinf, value);
         rho_y.push(x);
         bound.push(x);
@@ -292,11 +339,12 @@ pub(crate) fn prove_tail<C: GkrChannel>(
             i += 1;
         }
     }
+    let rows = Rows { rows: &src[..live * ROW], live, n, pad: &pad };
     let mut last = vec![0u64; ROW];
     if bound.is_empty() {
-        last.copy_from_slice(&src[..ROW]);
+        last.copy_from_slice(rows.get(0));
     } else {
-        let from: Vec<&[u64]> = src[..live * ROW].chunks_exact(ROW).collect();
+        let from: Vec<&[u64]> = (0..n).map(|r| rows.get(r)).collect();
         fold(&mut last, &from, &dsig_binfield::poly::eq_table(&bound));
     }
     (0..STATE_BITS).map(|j| get(&last, j)).collect()
@@ -837,16 +885,26 @@ mod tests {
     }
 
     /// Every round's message, challenge and the last row are the one-round-a-pass tail's, for odd and
-    /// even round counts and for coordinates that are zero (the value at one summed directly).
+    /// even round counts and for coordinates that are zero (the value at one summed directly), and
+    /// so they are when the rows past a live prefix are one pad row, given once.
     #[test]
     fn passes_are_the_one_round_tail() {
         let mut rng = SplitMix64::new(77);
         let m = maps();
-        for (vars, zero_at) in [(0usize, None), (1, None), (2, None), (3, None), (4, Some(1usize)), (5, Some(0)), (6, Some(4))] {
+        let cases = [(0usize, None), (1, None), (2, None), (3, None), (4, Some(1usize)), (5, Some(0)), (6, Some(4)), (6, None), (7, Some(6))];
+        for ((vars, zero_at), live) in cases.into_iter().flat_map(|c| {
+            let n = 1usize << c.0;
+            [None, Some(1), Some(5 * n / 8), Some(n - 1)].into_iter().filter(move |l| l.is_none_or(|l| l >= 1 && l < n)).map(move |l| (c, l))
+        }) {
             let weights: Vec<BinExt> = (0..STATE_BITS).map(|_| rand_ext(&mut rng)).collect();
             let kappa = rand_ext(&mut rng);
             let lin: Vec<BinExt> = (0..STATE_BITS).map(|j| kappa * (weights[j] ^ weights[m.prev2[j] as usize])).collect();
-            let aos: Vec<Vec<BinExt>> = (0..1 << vars).map(|_| (0..STATE_BITS).map(|_| rand_ext(&mut rng)).collect()).collect();
+            let mut aos: Vec<Vec<BinExt>> = (0..1 << vars).map(|_| (0..STATE_BITS).map(|_| rand_ext(&mut rng)).collect()).collect();
+            if let Some(l) = live {
+                for r in l + 1..aos.len() {
+                    aos[r] = aos[l].clone();
+                }
+            }
             let mut point: Vec<BinExt> = (0..vars).map(|_| rand_ext(&mut rng)).collect();
             if let Some(z) = zero_at {
                 point[z] = BinExt::ZERO;
@@ -875,11 +933,12 @@ mod tests {
 
             let mut got_ch = Ch(SplitMix64::new(seed), Vec::new());
             let (mut value, mut packs, mut rho) = (start, Vec::new(), Vec::new());
-            let last = prove_tail(dsig_field::arena::copied(&rows_of(&aos)), &Weights::new(&weights, kappa), &point, &mut value, &mut got_ch, &mut packs, &mut rho);
-            assert_eq!(packs, want_packs, "vars {vars}: messages");
-            assert_eq!(rho, want_rho, "vars {vars}: challenges");
-            assert_eq!(value, want_value, "vars {vars}: claim");
-            assert_eq!(last, rows, "vars {vars}: last row");
+            let kept = live.map_or(aos.len(), |l| l + 1);
+            let last = prove_tail(dsig_field::arena::copied(&rows_of(&aos[..kept])), live, &Weights::new(&weights, kappa), &point, &mut value, &mut got_ch, &mut packs, &mut rho);
+            assert_eq!(packs, want_packs, "vars {vars} live {live:?}: messages");
+            assert_eq!(rho, want_rho, "vars {vars} live {live:?}: challenges");
+            assert_eq!(value, want_value, "vars {vars} live {live:?}: claim");
+            assert_eq!(last, rows, "vars {vars} live {live:?}: last row");
         }
     }
 

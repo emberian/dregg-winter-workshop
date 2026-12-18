@@ -61,6 +61,7 @@ fn lying_about_one_layer_bit_is_caught() {
                 layers: honest.layers.clone(),
                 on_device: false,
                 rcs: honest.rcs.clone(),
+                stored: honest.stored,
             };
             bad.flip_bit(half, layer, j);
             assert!(!accepted(variant, count, &inputs, &bad), "{variant:?} layer {layer} isolated lie");
@@ -92,6 +93,7 @@ fn lying_about_one_layer_bit_is_caught() {
                 layers: honest.layers.clone(),
                 on_device: false,
                 rcs: honest.rcs.clone(),
+                stored: honest.stored,
             };
             let mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
             let mut a = *honest.state(0, 0);

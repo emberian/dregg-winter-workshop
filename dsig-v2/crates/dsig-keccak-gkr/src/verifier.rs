@@ -7,10 +7,10 @@ use dsig_field::keccak::RC;
 
 use crate::layer::{GkrAlgebra, Shape, mix_iota, verify_layer_deferred, verify_layer_with};
 use crate::wiring::{linear_sides, round_sides};
-use crate::layout::{ROW_VARS, Variant, instance_blocks, table_instances};
+use crate::layout::{ROW_VARS, Variant, table_instances};
 use crate::proof::{GkrProof, Mode};
 use crate::prover::{
-    BatchCommitProof, LABEL_INPUT_ROUND, LABEL_INPUT_VALUES, bind_params, combine_halves, layer_rcs, lift_block_point,
+    BatchCommitProof, LABEL_INPUT_ROUND, LABEL_INPUT_VALUES, bind_params, combine_halves, layer_rcs,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -704,11 +704,10 @@ pub fn verify_committed_with_target(
 }
 
 /// Verifier of [`crate::prove_committed_with`] for a batch of `num_instances` permutations (any
-/// count): per block ([`crate::instance_blocks`]) the GKR, whose two boundary claims are lifted to
-/// the block's place in the table; after them `extra(transcript)` replays the extra protocol on
-/// the GKR transcript and returns its claims `(z, table~(z))` on the committed `Input || Output`
-/// table of [`crate::table_instances`] instances; the single `BinPcs` opening must then prove
-/// every block's `[Output, Input]`, in block order, then `extra...`, together.
+/// count, padded to [`crate::table_instances`] by permutations of the zero state): the GKR of the
+/// padded batch, then `extra(transcript)` replays the extra protocol on the GKR transcript and
+/// returns its claims `(z, table~(z))` on the committed `Input || Output` table; the single
+/// `BinPcs` opening must then prove `[Output, Input, extra...]` together.
 pub fn verify_committed_with<E: From<GkrError>>(
     variant: Variant,
     num_instances: usize,
@@ -728,23 +727,19 @@ pub fn verify_committed_with<E: From<GkrError>>(
     if proof.commitment != *expected_commitment {
         return Err(GkrError::CommitmentMismatch.into());
     }
-    let blocks = instance_blocks(num_instances);
-    if proof.gkr.len() != blocks.len() {
-        return Err(GkrError::ProofShape.into());
-    }
-    let table_vars = table_instances(num_instances).trailing_zeros() as usize;
-    let bit_vars = ROW_VARS + table_vars + 1;
+    let total = table_instances(num_instances);
+    let bit_vars = ROW_VARS + total.trailing_zeros() as usize + 1;
     let pcs_params = BinPcsParams::for_destination(bit_vars, target, dest).map_err(GkrError::Pcs)?;
 
     transcript.absorb_small(b"keccak-bin-gkr/target", &[target.transcript_tag()]);
-    let mut pcs_claims = Vec::with_capacity(2 * blocks.len());
-    for (&(offset, v), gkr) in blocks.iter().zip(&proof.gkr) {
-        let claims = verify(variant, 1 << v, &expected_commitment.root, gkr, transcript)?;
-        debug_assert_eq!(claims.len(), 2);
-        // In `stacked_boundary_words(inputs, outputs)`, top bit `0` = `Input`, `1` = `Output`.
-        pcs_claims.push((lift_block_point(&claims[0].point, offset, v, table_vars, BinExt::ONE), claims[0].value));
-        pcs_claims.push((lift_block_point(&claims[1].point, offset, v, table_vars, BinExt::ZERO), claims[1].value));
-    }
+    let claims = verify(variant, total, &expected_commitment.root, &proof.gkr, transcript)?;
+    debug_assert_eq!(claims.len(), 2);
+    // In `stacked_boundary_words(inputs, outputs)`, top bit `0` = `Input`, `1` = `Output`.
+    let mut out_pt = claims[0].point.clone();
+    out_pt.push(BinExt::ONE);
+    let mut in_pt = claims[1].point.clone();
+    in_pt.push(BinExt::ZERO);
+    let mut pcs_claims = vec![(out_pt, claims[0].value), (in_pt, claims[1].value)];
     let more = extra(transcript)?;
     if more.iter().any(|(z, _)| z.len() != bit_vars) {
         return Err(GkrError::Pcs(BinPcsError::Claims).into());

@@ -12,7 +12,7 @@ use dsig_field::par;
 
 use crate::layer::{Claim, GkrChannel, Shape, iota_shift, prove_layer_with};
 use crate::accel::DeviceTrace;
-use crate::layout::{ROW_VARS, ROWS, STATE_BITS, Trace, Variant, instance_blocks, stacked_boundary_words, table_instances};
+use crate::layout::{ROW_VARS, ROWS, STATE_BITS, Trace, Variant, stacked_boundary_words, table_instances};
 use crate::profile::{Phase, report, time};
 use crate::proof::{GkrProof, Mode};
 use crate::sumcheck::fold_instances_bitsliced;
@@ -31,31 +31,22 @@ pub struct BoundaryStates {
     pub claims: Vec<BoundaryClaim>,
 }
 
-/// Complete self-contained Keccak batch proof with committed `Input || Output` boundary PCS: one
-/// GKR proof per block of the batch ([`crate::instance_blocks`]; one for a power-of-two count),
-/// one commitment and one opening of every block's boundary claims.
+/// Complete self-contained Keccak batch proof with committed `Input || Output` boundary PCS.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchCommitProof {
     pub commitment: BinCommitment,
-    pub gkr: Vec<GkrProof>,
+    pub gkr: GkrProof,
     pub pcs: BinPcsProof,
 }
 
-/// Most GKR blocks a [`BatchCommitProof`] decodes (a count has at most nine digits in its window).
-const MAX_BLOCKS: usize = 64;
-
 impl BatchCommitProof {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let gkr_bytes: Vec<Vec<u8>> = self.gkr.iter().map(GkrProof::to_bytes).collect();
+        let gkr_bytes = self.gkr.to_bytes();
         let pcs_bytes = self.pcs.to_bytes();
-        let gkr_len: usize = gkr_bytes.iter().map(|b| COUNT_BYTES + b.len()).sum();
-        let mut w = Writer::with_capacity(BIN_DIGEST_BYTES + 2 * COUNT_BYTES + gkr_len + pcs_bytes.len());
+        let mut w = Writer::with_capacity(BIN_DIGEST_BYTES + 2 * COUNT_BYTES + gkr_bytes.len() + pcs_bytes.len());
         w.digest_at(self.pcs.digest_width, &self.commitment.root);
         w.count(gkr_bytes.len());
-        for b in &gkr_bytes {
-            w.count(b.len());
-            w.part(b);
-        }
+        w.part(&gkr_bytes);
         w.count(pcs_bytes.len());
         w.part(&pcs_bytes);
         w.finish()
@@ -66,12 +57,8 @@ impl BatchCommitProof {
     pub fn from_bytes(bytes: &[u8], digest_width: dsig_binfield::merkle::DigestWidth) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let root = r.digest_at(digest_width)?;
-        let blocks = r.count_within(MAX_BLOCKS, COUNT_BYTES)?;
-        let mut gkr = Vec::with_capacity(blocks);
-        for _ in 0..blocks {
-            let len = r.count()?;
-            gkr.push(GkrProof::from_bytes(r.part(len)?)?);
-        }
+        let gkr_len = r.count()?;
+        let gkr = GkrProof::from_bytes(r.part(gkr_len)?)?;
         let pcs_len = r.count()?;
         if r.remaining() != pcs_len {
             return None;
@@ -80,20 +67,28 @@ impl BatchCommitProof {
         Some(Self { commitment: BinCommitment { root }, gkr, pcs })
     }
 
-    /// Bytes of the GKR proofs, every block's.
+    /// Bytes of the GKR proof.
     pub fn gkr_size_bytes(&self) -> usize {
-        self.gkr.iter().map(GkrProof::proof_size_bytes).sum()
+        self.gkr.proof_size_bytes()
     }
 }
 
-/// `point` lifted from block `(offset, v)` of a table of `2^table_vars` instances to the table,
-/// with the top `Input || Output` selector `io`: the block's instance variables, then the bits of
-/// `offset >> v`, least significant first.
-pub(crate) fn lift_block_point(point: &[BinExt], offset: usize, v: usize, table_vars: usize, io: BinExt) -> Vec<BinExt> {
-    let mut z = point.to_vec();
-    z.extend((0..table_vars - v).map(|j| if (offset >> (v + j)) & 1 == 1 { BinExt::ONE } else { BinExt::ZERO }));
-    z.push(io);
-    z
+/// The [`stacked_boundary_words`] table of `total` instances: `inputs` then zero states, over
+/// `outputs` (of `inputs`) then `pad` (the permutation of the zero state).
+fn stacked_padded_words(inputs: &[State], outputs: &[State], pad: State, total: usize) -> Vec<u64> {
+    use crate::layout::WORDS_PER_STATE;
+    let half = WORDS_PER_STATE * total;
+    let mut out = vec![0u64; 2 * half];
+    par::for_each_chunk_mut(&mut out, WORDS_PER_STATE * 256, |off, chunk| {
+        for (k, state) in chunk.chunks_exact_mut(WORDS_PER_STATE).enumerate() {
+            let i = off / WORDS_PER_STATE + k;
+            let src = if i < total { inputs.get(i) } else { Some(outputs.get(i - total).unwrap_or(&pad)) };
+            if let Some(st) = src {
+                state[..25].copy_from_slice(st);
+            }
+        }
+    });
+    out
 }
 
 pub(crate) fn bind_params(
@@ -227,19 +222,18 @@ pub fn prove_committed(
 /// [`prove_committed`] with further multilinear claims on the same committed table batched into
 /// its single `BinPcs` opening.
 ///
-/// `inputs` may have any length. The GKR runs once per block ([`crate::instance_blocks`]); the
-/// last block's instances past `inputs` permute the zero state. Every block's inputs and outputs
-/// sit at their own instance offsets of one [`stacked_boundary_words`] table of
-/// [`crate::table_instances`] instances, zero past the blocks, and each block's two boundary
-/// claims are lifted to it by the block's selector bits ([`lift_block_point`]). A power-of-two
-/// count is one block: the table, the transcript and the claims are those of one batch.
+/// `inputs` may have any length: the batch is padded to [`crate::table_instances`] instances by
+/// permutations of the zero state, and the GKR runs over all of them, but its prover visits only
+/// the instances up to the last input and one block of pads, which stands for every other
+/// ([`Trace::build_padded`]): the proof is the one of the padded batch, at the cost of the live
+/// instances.
 ///
 /// After the GKR, `extra(transcript, stacked, outputs)` runs on the GKR transcript with the
-/// committed `Input || Output` bit table (`stacked`, the [`stacked_boundary_words`] layout:
-/// `ROW_VARS + log2(table_instances)` row-and-instance variables, then the top variable `0 = Input`,
-/// `1 = Output`) and the outputs of `inputs`, and returns claims `(z, table~(z))` plus its own
-/// proof data. The opening then covers every block's `[Output, Input]`, in block order, then
-/// `extra...`, so the verifier side ([`crate::verify_committed_with`]) must derive the same claims
+/// committed `Input || Output` bit table (`stacked`, the [`stacked_boundary_words`] layout of the
+/// padded batch: `ROW_VARS + log2(table_instances)` row-and-instance variables, then the top
+/// variable `0 = Input`, `1 = Output`) and the outputs of `inputs`, and returns claims
+/// `(z, table~(z))` plus its own proof data. The opening then covers `[Output, Input, extra...]` in
+/// that order, so the verifier side ([`crate::verify_committed_with`]) must derive the same claims
 /// from the same transcript state.
 pub fn prove_committed_with<X, E: From<BinPcsError>>(
     variant: Variant,
@@ -254,51 +248,30 @@ pub fn prove_committed_with<X, E: From<BinPcsError>>(
     if count == 0 {
         return Err(BinPcsError::Size.into());
     }
-    let blocks = instance_blocks(count);
-    let table = table_instances(count);
-    let table_vars = table.trailing_zeros() as usize;
-    let bit_vars = ROW_VARS + table_vars + 1;
+    let total = table_instances(count);
+    let bit_vars = ROW_VARS + total.trailing_zeros() as usize + 1;
     let pcs_params = BinPcsParams::for_destination(bit_vars, target, dest)?;
 
-    let &(last, last_vars) = blocks.last().expect("a block");
-    let covered = last + (1 << last_vars);
-    let mut padded = Vec::new();
-    let ins: &[State] = if covered == count {
-        inputs
-    } else {
-        padded.extend_from_slice(inputs);
-        padded.resize(covered, [0u64; 25]);
-        &padded
-    };
-    let traces: Vec<_> = blocks
-        .iter()
-        .map(|&(offset, v)| time(Phase::Trace, || Trace::build_proving(variant, &ins[offset..offset + (1 << v)])))
-        .collect();
-    let mut outputs: Vec<State> = traces.iter().flat_map(|(_, out, _, _)| out.iter().copied()).collect();
+    let (trace, outputs, _, device) = time(Phase::Trace, || Trace::build_proving_padded(variant, inputs, total));
     let stacked = time(Phase::Commit, || {
-        if table == covered {
-            stacked_boundary_words(ins, &outputs)
-        } else {
-            let mut tin = ins.to_vec();
-            tin.resize(table, [0u64; 25]);
-            let mut tout = outputs.clone();
-            tout.resize(table, [0u64; 25]);
-            stacked_boundary_words(&tin, &tout)
+        if count == total {
+            return stacked_boundary_words(inputs, &outputs);
         }
+        // A device trace keeps no pad block on the host: a block of pads alone gives its output.
+        let pad = trace.pad_output(count).or_else(|| Trace::build_padded(variant, &[], 64).0.pad_output(0)).expect("a pad");
+        stacked_padded_words(inputs, &outputs, pad, total)
     });
-    outputs.truncate(count);
     let (commitment, pcs_state) = time(Phase::Commit, || pcs::commit(&pcs_params, &stacked));
     transcript.absorb_small(b"keccak-bin-gkr/target", &[target.transcript_tag()]);
 
-    let mut gkr = Vec::with_capacity(blocks.len());
-    let mut pcs_claims = Vec::with_capacity(2 * blocks.len());
-    for (&(offset, v), (trace, _, _, device)) in blocks.iter().zip(&traces) {
-        let (proof, top_point, bottom_point) = prove_trace_inner(variant, &commitment.root, trace, device.as_deref(), transcript);
-        pcs_claims.push((lift_block_point(&top_point, offset, v, table_vars, BinExt::ONE), proof.top[0]));
-        pcs_claims.push((lift_block_point(&bottom_point, offset, v, table_vars, BinExt::ZERO), proof.below[0]));
-        gkr.push(proof);
-    }
-    drop(traces);
+    let (gkr, top_point, bottom_point) = prove_trace_inner(variant, &commitment.root, &trace, device.as_deref(), transcript);
+    drop(trace);
+    let (out_val, in_val) = (gkr.top[0], gkr.below[0]);
+    let mut out_pt = top_point;
+    out_pt.push(BinExt::ONE);
+    let mut in_pt = bottom_point;
+    in_pt.push(BinExt::ZERO);
+    let mut pcs_claims = vec![(out_pt, out_val), (in_pt, in_val)];
     let (more, x) = extra(transcript, &stacked, &outputs)?;
     if more.iter().any(|(z, _)| z.len() != bit_vars) {
         return Err(BinPcsError::Claims.into());
@@ -537,6 +510,21 @@ fn pack_fold(trace: &Trace, shape: Shape, seg: usize, rest: &[BinExt]) -> Vec<Bi
 fn pack_fold_octets(trace: &Trace, seg: usize, eq: &[BinExt]) -> Vec<BinExt> {
     let per_seg = eq.len();
     let octets = per_seg / 8;
+    // Octets of pad blocks only ([`Trace::live_blocks`]) are all the same and the fold is linear in
+    // their `eq`: they are one octet of pad blocks with the sum of their `eq` at each pack.
+    let first = 2 * seg * octets;
+    let live = trace.live_blocks().saturating_sub(first).div_ceil(2).min(octets);
+    let pad: Option<[BinExt; 8]> = (live < octets).then(|| {
+        let mut e = [BinExt::ZERO; 8];
+        for o in live..octets {
+            for (s, &x) in e.iter_mut().zip(&eq[8 * o..8 * o + 8]) {
+                *s ^= x;
+            }
+        }
+        e
+    });
+    let octet_eq = |o: usize| -> &[BinExt] { if o < live { &eq[8 * o..8 * o + 8] } else { pad.as_ref().expect("a pad octet") } };
+    let octets = live + pad.is_some() as usize;
     let tasks = octets.min(4 * par::threads()).max(1);
     let f = par::fold_range(
         tasks,
@@ -544,7 +532,7 @@ fn pack_fold_octets(trace: &Trace, seg: usize, eq: &[BinExt]) -> Vec<BinExt> {
         || (vec![BinExt::ZERO; 16 * ROWS], [BinExt::ZERO; 256]),
         |(mut f, mut lut), t| {
             for o in (t * octets / tasks)..((t + 1) * octets / tasks) {
-                let e = &eq[8 * o..8 * o + 8];
+                let e = octet_eq(o);
                 for v in 1usize..256 {
                     lut[v] = lut[v & (v - 1)] ^ e[v.trailing_zeros() as usize];
                 }

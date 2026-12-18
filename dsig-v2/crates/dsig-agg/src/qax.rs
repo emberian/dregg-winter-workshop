@@ -727,7 +727,7 @@ pub fn prove_certificate(stmt: &CertStatement, roster: &Roster, sigs: &[Vec<u8>]
     st.mark("trace");
     let calls = stmt.calls(roster, &hints)?;
     st.mark("calls");
-    // The committed table's instances: the GKR blocks of the batch, rounded up to a power of two.
+    // The committed table's instances and the GKR's: the batch rounded up to a power of two.
     let instances = dsig_keccak_gkr::table_instances(inputs.len());
     debug_assert_eq!(wiring::total_permutations(&calls).max(4), inputs.len());
     let mut t = stmt.transcript(&hints);

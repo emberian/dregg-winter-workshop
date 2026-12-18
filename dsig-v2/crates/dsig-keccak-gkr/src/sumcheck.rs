@@ -6,7 +6,8 @@ use dsig_field::par;
 
 use crate::layout::{ROWS, STATE_BITS, Trace};
 
-/// Evaluate `V(u) = A^{(layer_idx)}(u, rb)` for all `u in 0..2048` over bitsliced `blocks[start_blk..end_blk]`.
+/// Evaluate `V(u) = A^{(layer_idx)}(u, rb)` for all `u in 0..2048` over bitsliced `blocks[start_blk..end_blk]`, the pad
+/// blocks ([`Trace::live_blocks`]) once.
 pub(crate) fn fold_instances_bitsliced(
     trace: &Trace,
     layer_idx: usize,
@@ -44,8 +45,17 @@ pub(crate) fn fold_instances_bitsliced(
     }
     let start_blk = start_half / 64;
     let n_blks = count / 64;
+    // The blocks past the trace's live ones are one pad block: it is visited once, weighted by
+    // the sum of their `eq`.
+    let live = trace.live_blocks().saturating_sub(start_blk).min(n_blks);
+    let mut eq_hi = eq_hi;
+    if live < n_blks {
+        let pad = eq_hi[live..].iter().fold(BinExt::ZERO, |a, &e| a ^ e);
+        eq_hi.truncate(live);
+        eq_hi.push(pad);
+    }
     par::fold_range(
-        n_blks,
+        eq_hi.len(),
         4,
         || vec![BinExt::ZERO; ROWS],
         |mut acc, k| {
