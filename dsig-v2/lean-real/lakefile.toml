@@ -13,5 +13,12 @@ name = "mathlib"
 git = "https://github.com/leanprover-community/mathlib4"
 rev = "v4.37.0-rc2"
 
+# Jaune, the EVM implementation dreggference lifts: DsigReal proves that its secp256k1 key
+# recovery agrees with Dsig's (`DsigReal.Secp256k1Recover`).
+[[require]]
+name = "jaune"
+git = "https://github.com/emberian/jaune.git"
+rev = "cbe7ff08e61866053c4d665bd0177b331310cd59"
+
 [[lean_lib]]
 name = "DsigReal"
