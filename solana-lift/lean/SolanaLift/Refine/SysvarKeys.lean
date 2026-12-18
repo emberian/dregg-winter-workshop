@@ -128,13 +128,15 @@ theorem typedLen_of {key : UInt32} {id : ByteArray} {size n : Nat} {cost : UInt6
 /-- `svOnFrame` keeps the executor's assumption: its rule for the typed getters writes on the
     stack or the heap. -/
 theorem sysOk_svOnFrame {ks : List UInt32} {cfg : AgaveConfig} {sv : SysvarTable}
-    {sys : SyscallHandler} (h : Decompile.Sym.SysOkOn ks cfg sv sys) :
-    Decompile.Sym.SysOkOn ks cfg sv (svOnFrame cfg sys) := by
+    {height : Nat} {cr : Trjitt.SvmSyscalls.Crypto}
+    {sys : SyscallHandler} (h : Decompile.Sym.SysOkOn ks cfg sv height cr sys) :
+    Decompile.Sym.SysOkOn ks cfg sv height cr (svOnFrame cfg sys) := by
   refine ⟨fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hpre => ?_,
     fun hm t hc' hcost hpre => ?_, fun hm t hc' hcost hz h1 h2 h4 => ?_,
     fun hm t hc' hcost hpre => ?_,
     fun key id size n cost hty hm t hc' hcost hout hloc b hf hsz => ?_,
-    fun hm t hc' hcost hout hdst buf o hres hov b hf => ?_⟩
+    fun hm t hc' hcost hout hdst buf o hres hov b hf => ?_, fun hm t hc' hcost => ?_,
+    fun hm t hc' hcost hd seeds pid hr hsz => ?_⟩
   · rw [svOnFrame_ne (by decide) (by decide)]; exact h.memcpy hm t hc' hcost hpre
   · rw [svOnFrame_ne (by decide) (by decide)]; exact h.memmove hm t hc' hcost hpre
   · rw [svOnFrame_ne (by decide) (by decide)]; exact h.memset hm t hc' hcost hpre
@@ -151,6 +153,8 @@ theorem sysOk_svOnFrame {ks : List UInt32} {cfg : AgaveConfig} {sv : SysvarTable
     rw [if_pos hkey, if_pos hslot]
     exact h.typed key id size n cost hty hm t hc' hcost hout ⟨d, off, hl, hw, hd, hal8⟩ b hf hsz
   · rw [svOnFrame_ne (by decide) (by decide)]; exact h.getSysvar hm t hc' hcost hout hdst buf o hres hov b hf
+  · rw [svOnFrame_ne (by decide) (by decide)]; exact h.stackHeight hm t hc' hcost
+  · rw [svOnFrame_ne (by decide) (by decide)]; exact h.create hm t hc' hcost hd seeds pid hr hsz
 
 /-! ## Runs under a context invariant -/
 
@@ -732,6 +736,14 @@ theorem keyRelOn_congr {P : VmState → Svm.InvokeCtx → Prop} {p : Svm.Program
 def liftKeys : List UInt32 :=
   memLogKeys ++ [SYS_SOL_GET_CLOCK_SYSVAR, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR]
 
+/-- The executor's syscall rules `liftHandler` meets with a runtime body proved to match: the
+    memory and log rules and the three sysvar getters. A context for paths that reach
+    `Svm.bpfExecute` (`SolanaLift.Path.liftCtx`) has these keys; the executor's rules for
+    `sol_get_stack_height` and `sol_create_program_address` join them with their `KeyRelOn`. -/
+def liftSymKeys : List UInt32 :=
+  [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG,
+    SYS_SOL_GET_CLOCK_SYSVAR, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR]
+
 /-- trjitt's built-in handler under `c` on `liftKeys`, `sol_memcmp_`'s result and the typed
     getters' destinations on the stack or the heap. -/
 def liftHandler (c : SyscallCfg) : SyscallHandler :=
@@ -739,10 +751,10 @@ def liftHandler (c : SyscallCfg) : SyscallHandler :=
 
 /-- The symbolic executor's assumption holds of `liftHandler` on every key it has a rule for. -/
 theorem sysOk_lift (c : SyscallCfg) (hal : c.checkAligned = true) :
-    Decompile.Sym.SysOkOn Decompile.Sym.allKeys c.vm c.sysvars (liftHandler c) :=
+    Decompile.Sym.SysOkOn liftSymKeys c.vm c.sysvars c.stackHeight c.crypto (liftHandler c) :=
   sysOk_restrict (sysOk_cmpOnFrame (sysOk_svOnFrame (Decompile.Sym.sys_ok_builtin_on _ c hal))) (by
     intro k hk
-    simp only [Decompile.Sym.allKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
+    simp only [liftSymKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
     rcases hk with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [liftKeys, memLogKeys])
 
 /-- **Every key of `liftHandler` is the runtime's**, on contexts the table describes, with the

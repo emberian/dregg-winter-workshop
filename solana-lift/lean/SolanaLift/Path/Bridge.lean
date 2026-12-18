@@ -378,13 +378,13 @@ theorem bpfExecute_fail_of_space (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf
 
 /-! ## Paths with the proved syscalls -/
 
-/-- The executor's context for runs of shape `sh`: every syscall rule of the executor
-    (`Sym.allKeys`: memory, log and sysvar getters), the slot's sysvars read as the words
-    `slotSysvars` lays out. The handler its paths run under is `liftHandler`, whose keys are all
-    the runtime's (`keyRel_lift`). -/
+/-- The executor's context for runs of shape `sh`: the executor's syscall rules whose runtime
+    bodies are proved to match (`liftSymKeys`: memory, log and sysvar getters), the slot's sysvars
+    read as the words `slotSysvars` lays out. The handler its paths run under is `liftHandler`,
+    whose keys are all the runtime's (`keyRel_lift`). -/
 def liftCtx (image : LoadedElf) (prog : VerifiedProgram) (sh : RunShape)
     (known : List (Nat × UInt8)) : Decompile.Sym.Ctx :=
-  runCtx image prog sh known slotSysvars
+  runCtx image prog sh known slotSysvars liftSymKeys
 
 /-- `run_path_rel` for `liftCtx` under `liftHandler` of a bank's feature set `f` and sysvar
     cache `sv`, the path's sysvar words `vars` holding the bytes of the cache's table (`hsv`). -/

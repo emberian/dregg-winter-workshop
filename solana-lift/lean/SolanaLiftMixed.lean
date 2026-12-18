@@ -108,8 +108,10 @@ def layoutOf (space : ByteArray) : Except String SolanaLift.Path.Shape := do
   if space.size == base.size then return base
   throw s!"the space has {space.size} bytes; the layout gives {base.size}, or {ptrs.size} with account pointers"
 
-def taken : Cond → Bool
-  | .jcc _ _ _ _ t => t
+/-- The direction a branch condition records; a call record is not a branch. -/
+def taken : Cond → Option Bool
+  | .jcc _ _ _ _ t => some t
+  | .call _ => none
 
 def eStr : E → String
   | .k v => s!"{v}"
@@ -125,9 +127,12 @@ def eStr : E → String
 def condStr : Cond → String
   | .jcc w32 c a b t =>
     s!"{if w32 then "jmp32" else "jmp64"} {reprStr c} ({eStr a}) ({eStr b}) taken={t}"
+  | .call c => s!"call record: {c.msg.length} message bytes, results from var {c.out}"
 
 def condHolds (ρ : Env) : Cond → Bool
   | .jcc w32 jc a b t => evalJcc w32 jc (a.eval ρ) (b.eval ρ) == t
+  | .call c => (ρ.crypto.sha256 (c.msgBytes ρ)).data == (c.digest ρ).data &&
+      c.curve.eval ρ == (if ρ.crypto.onCurve (c.digest ρ) then 1 else 0)
 
 /-- The multiplications and divisions of an expression tree, each node once per occurrence. -/
 partial def mulsOf : E → Nat
@@ -191,7 +196,7 @@ def liftOne (d : RunDump.Run) : ExceptT String IO Lifted := do
     throw s!"the entry registers {sh.regs} are not the runtime's"
   unless sh.stack ≤ Svm.stackMax do throw "the stack is larger than the runtime's"
   let cx := runCtx image prog sh known slotSysvars
-  let env := spaceEnv prog space (slotVars (← liftExcept (RunDump.sysvarReads prog image d)))
+  let env0 := spaceEnv prog space (slotVars (← liftExcept (RunDump.sysvarReads prog image d)))
   let σ0 := runSt prog sh []
   let budget := d.cu
   let fuel := d.steps + 16
@@ -200,19 +205,25 @@ def liftOne (d : RunDump.Run) : ExceptT String IO Lifted := do
   let isJcc : Option Insn → Bool
     | some (.jcc64Imm ..) | some (.jcc64Reg ..) | some (.jcc32Imm ..) | some (.jcc32Reg ..) => true
     | _ => false
-  let oracle : Except String (List Bool × List UInt64) := Id.run do
+  -- A call record's results (a derivation's digest and curve decision) join the environment.
+  let oracle : Except String (List Bool × List UInt64 × Env) := Id.run do
     let mut σ := σ0
+    let mut env := env0
     let mut hs : Array Bool := #[]
     for _ in [0:fuel] do
       match step cx (some env) σ [] with
       | .error e => return .error e
-      | .ok (.exit f, _, _) => return .ok (hs.toList, f.guessed.reverse)
+      | .ok (.exit f, _, cs) => return .ok (hs.toList, f.guessed.reverse, withCalls cx.crypto env cs)
       | .ok (.next σ', _, cs) =>
-        if isJcc (cx.code.fetch σ.pc) then hs := hs ++ cs.map taken
+        if isJcc (cx.code.fetch σ.pc) then hs := hs ++ cs.filterMap taken
+        env := withCalls cx.crypto env cs
         σ := σ'
     return .error "symbolic fuel exhausted"
+  let env := match oracle with
+    | .ok (_, _, e) => e
+    | .error _ => env0
   let (hints, gs) ← match oracle with
-    | .ok r => pure r
+    | .ok (h, g, _) => pure (h, g)
     | .error e =>
       -- the state where it refused: the run to the last instruction it reached
       let pcOf (s : String) : Option Nat := ((s.splitOn " at ").getLast?).bind String.toNat?
@@ -258,7 +269,9 @@ def liftMain (files : List String) (outDir : Option String) : IO UInt32 := do
   IO.println s!"address values the path takes: {L.gs}"
   IO.println s!"stores: {(writes L.final).length} into the first region, {(extWrites L.final).length} into further regions; outputs {P.outs.length}"
   for x in L.conds.reverse do IO.println s!"  condition {condStr x}"
-  let muls := L.conds.foldl (fun n c => match c with | .jcc _ _ a b _ => n + mulsOf a + mulsOf b) 0
+  let muls := L.conds.foldl (fun n c => match c with
+    | .jcc _ _ a b _ => n + mulsOf a + mulsOf b
+    | .call _ => n) 0
   IO.println s!"conditions the circuit asserts (no other implies them, `pruneConds`): {P.conds.length} of {L.conds.length}"
   IO.println s!"atoms ({P.atoms.length}): {P.atoms.map eStr}"
   IO.println s!"multiplications or divisions in the conditions: {muls}"
@@ -307,7 +320,7 @@ def liftDiff (f : String) : IO UInt32 := do
   let space := d.space
   let known := (← IO.ofExcept (layoutOf space)).known
   let cx := runCtx image prog sh known slotSysvars
-  let ρ := spaceEnv prog space (slotVars (← IO.ofExcept (RunDump.sysvarReads prog image d)))
+  let mut ρ := spaceEnv prog space (slotVars (← IO.ofExcept (RunDump.sysvarReads prog image d)))
   let mut σ := runSt prog sh []
   let mut st := RunDump.entryVm image prog d
   for i in [0:d.steps + 2] do
@@ -317,7 +330,8 @@ def liftDiff (f : String) : IO UInt32 := do
     match step cx (some ρ) σ [] with
     | .error e => IO.println s!"step {i} pc {σ.pc}: executor: {e}"; return 1
     | .ok (.exit _, _, _) => IO.println s!"step {i} pc {σ.pc}: executor exits ({reprStr insn}), frames {σ.frames.size}, machine frames {st.frames.size}"; return 0
-    | .ok (.next σ', _, _) =>
+    | .ok (.next σ', _, cs) =>
+      ρ := withCalls cx.crypto ρ cs
       match stepInsn prog (fun _ s => .halt .syscallAbort s) st with
       | .halt c _ => IO.println s!"step {i} pc {st.pc}: machine halts {reprStr c} ({reprStr insn})"; return 0
       | .cont st' =>

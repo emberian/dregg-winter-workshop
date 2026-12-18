@@ -207,7 +207,7 @@ certificate and of the handler (`sys_ok_builtin` for the built-in one); `ran`
 is the evaluation of `Sym.run`, a computation; `hsize`, `hknown` and `hc` are
 what the path's circuit states of its input words. -/
 theorem path_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
-    (slots : prog.insns.size = prog.numSlots) {sv : Trjitt.SvmSyscalls.SysvarTable} (hsys : SysOk prog.cfg sv sys) {size : Nat}
+    (slots : prog.insns.size = prog.numSlots) {sv : Trjitt.SvmSyscalls.SysvarTable} (hsys : SysOk prog.cfg sv 1 {} sys) {size : Nat}
     {known : List (Nat × UInt8)} {budget fuel : Nat} {hints rest : List Bool} {final : St}
     {conds : List Cond}
     (ran : run (entryCtx loaded prog size known) none (fun _ => false) budget fuel
@@ -223,7 +223,7 @@ theorem path_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHan
         ((final.cell (entryCtx loaded prog size known) .input j).eval (envOf prog b r2)).toUInt8 := by
   obtain ⟨out, rel, k, hk⟩ :=
     run_sound (p := prog) (sys := sys) (ρ := envOf prog b r2) (c0 := cu.toInt)
-      (entry_agrees loaded prog size known slots) rfl hsys (Trjitt.Decompile.Sym.SvRel.nil rfl _ _) hbud fuel _ _ hints [] _ rest conds
+      (entry_agrees loaded prog size known slots) rfl hsys (Trjitt.Decompile.Sym.SvRel.nil rfl _ _) rfl hbud fuel _ _ hints [] _ rest conds
       (entry_rel loaded prog cu r2 hsize hknown) ran hc
   exact ⟨out, k, hk, rel.regs 0 (by omega), rel.cu, rel.input.size, rel.input.bytes⟩
 

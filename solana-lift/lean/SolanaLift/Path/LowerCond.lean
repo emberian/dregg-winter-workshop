@@ -353,13 +353,24 @@ def compileCond (ver : Version) (ins : Inputs) : Cond → SlabM Inputs
     let y' ← liftW w32 y.1
     jcc64W c x' y' t
     return y.2
+  | .call _ => pure ins
 
-/-- The conditions `compileCond` lowers when `keys` are held: both operands `Supported`. -/
+/-- The conditions `compileCond` lowers when `keys` are held: both operands `Supported`. A
+call record (`Cond.call`: a hash and curve decision) is not lowered here. -/
 def CondSupported (keys : List E) : Cond → Bool
   | .jcc _ _ a b _ => Supported keys a && Supported keys b
+  | .call _ => false
+
+theorem CondSupported_mono {keys keys' : List E} (hk : ∀ k ∈ keys, k ∈ keys') :
+    ∀ c : Cond, CondSupported keys c = true → CondSupported keys' c = true
+  | .jcc _ _ a b _, h => by
+    simp only [CondSupported, Bool.and_eq_true] at h ⊢
+    exact ⟨Supported_mono hk a h.1, Supported_mono hk b h.2⟩
+  | .call _, h => h
 
 theorem compileCond_noPub (ver : Version) (ins : Inputs) (c : Cond) : NoPub (compileCond ver ins c) := by
   cases c
+  case call => exact NoPub.pure _
   exact NoPub.bind (shareE_noPub _ _ _) fun _ => NoPub.bind (shareE_noPub _ _ _) fun _ =>
     NoPub.bind (liftW_noPub _ _) fun _ => NoPub.bind (liftW_noPub _ _) fun _ =>
     NoPub.bind (jcc64W_noPub _ _ _ _) fun _ => NoPub.pure _
@@ -384,5 +395,6 @@ theorem compileCond_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hv
     cases w32
     · exact h
     · rw [jcc32_shift]; exact h
+  | call => simp [CondSupported] at hs
 
 end SolanaLift.Path

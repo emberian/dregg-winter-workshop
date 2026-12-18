@@ -214,12 +214,6 @@ theorem stable_insOk (ρ : Env) (ins : Inputs) : Stable (InsOk ρ ins) :=
   fun _ _ _ _ hn ha h => ⟨fun e l hm => by rw [(h.2 _ hm).eval_eq ha]; exact h.1 e l hm,
     fun p hp => (h.2 p hp).mono hn⟩
 
-theorem CondSupported_mono {keys keys' : List E} (hk : ∀ k ∈ keys, k ∈ keys') (c : Cond)
-    (h : CondSupported keys c = true) : CondSupported keys' c = true := by
-  cases c
-  simp only [CondSupported, Bool.and_eq_true] at h ⊢
-  exact ⟨Supported_mono hk _ h.1, Supported_mono hk _ h.2⟩
-
 theorem liftW_comp (w32 : Bool) (l : SlabLin) :
     SlabComp (liftW w32 l) (fun n _ => LinLt n l) (fun n _ r => LinLt n r) := by
   unfold liftW
@@ -233,6 +227,7 @@ theorem compileCond_comp (ver : Version) (ρ : Env) (hver : ρ.ver = ver) (ins :
     SlabComp (compileCond ver ins c) (InsOk ρ ins)
       (fun n w i => (∀ k ∈ ins.map Prod.fst, k ∈ i.map Prod.fst) ∧ InsOk ρ i n w) := by
   cases c with
+  | call => simp [CondSupported] at hsup
   | jcc w32 jc a b t =>
   simp only [CondSupported, Bool.and_eq_true] at hsup
   let A : UInt64 := if w32 then a.eval ρ <<< 32 else a.eval ρ

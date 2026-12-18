@@ -106,7 +106,7 @@ def absSt (σ : St) (st : VmState) : St × Abs := Id.run do
   let lsInput := logs[2]!
   let σ' : St :=
     { σ with regs := regs, frames := frames, stack := lsStack, heap := lsHeap, input := lsInput,
-             ext := ext.toList, guesses := [], guessed := [] }
+             ext := ext.toList, guesses := [], guessed := [], nvar := a.vals.size }
   return (σ', a)
 
 /-- Whether an expression has more than `cap` nodes (counting shared nodes once per use). -/
@@ -213,7 +213,8 @@ partial def whyE : E → Option String
 /-- Why a segment's spec does not lower: the first construct of its conditions or outputs. -/
 def whyP (P : PathSpec) : String :=
   let r := P.conds.foldl (fun r c => r.orElse fun _ => match c with
-    | .jcc _ _ a b _ => (whyE a).orElse fun _ => whyE b) none
+    | .jcc _ _ a b _ => (whyE a).orElse fun _ => whyE b
+    | .call _ => some "call record") none
   let r := P.outs.foldl (fun r e => r.orElse fun _ => whyE e) r
   r.getD "unsupported atom"
 
@@ -319,7 +320,7 @@ def faultWhere (cx : Ctx) (i : Option Insn) (st : VmState) : String :=
 /-- One segment from `c` (at a cut that is not a syscall). -/
 def segment (F : Fixed) (c : CS) (k : Nat) : Except String (CS × Bool) := do
   let (σa, a) := absSt c.σ c.st
-  let ρ := segEnv F.prog F.space a
+  let mut ρ := segEnv F.prog F.space a
   let mut σ := σa
   let mut st := c.st
   let mut si := c.si
@@ -341,14 +342,14 @@ def segment (F : Fixed) (c : CS) (k : Nat) : Except String (CS × Bool) := do
         | _, _ => ([], [])
       match step F.cx (some ρ) { σ with guesses := gs } hs with
       | .error e => o := { o with refusal := some (e ++ faultWhere F.cx i st) }
-      | .ok (.exit σ', _, cs) => conds := cs ++ conds; σ := σ'
+      | .ok (.exit σ', _, cs) => conds := cs ++ conds; σ := σ'; ρ := withCalls F.cx.crypto ρ cs
       | .ok (.next σ', _, cs) =>
         if isJcc i then
           o := { o with dirs := mix o.dirs (match hs with
             | [t] => if cs.isEmpty then 2 else if t then 1 else 0
             | _ => 3) }
         o := { o with guessed := o.guessed + (σ'.guessed.length - σ.guessed.length) }
-        conds := cs ++ conds; σ := σ'
+        conds := cs ++ conds; σ := σ'; ρ := withCalls F.cx.crypto ρ cs
         if let some d := i.bind dst then
           if bigE 4096 (σ.reg d) then cut := true
     match next with
@@ -387,11 +388,12 @@ def record (F : Fixed) (c : CS) : Except String (CS × Bool) := do
     return ({ c with lines := c.lines.push line }, true)
   | some (st', si') =>
     let gs := (drive σa c.st st' (.callSyscall e.key)).2
-    let (ruled, why) := match step F.cx (some ρ) { σa with guesses := gs } [] with
-      | .ok (.next σ', _, _) =>
-        if σ'.pc == c.st.pc + 1 then (some σ', "") else (none, s!"executor at pc {σ'.pc}")
-      | .ok (.exit _, _, _) => (none, "executor exits")
-      | .error m => (none, m)
+    let (ruled, why, ρ) := match step F.cx (some ρ) { σa with guesses := gs } [] with
+      | .ok (.next σ', _, cs) =>
+        if σ'.pc == c.st.pc + 1 then (some σ', "", withCalls F.cx.crypto ρ cs)
+        else (none, s!"executor at pc {σ'.pc}", ρ)
+      | .ok (.exit _, _, _) => (none, "executor exits", ρ)
+      | .error m => (none, m, ρ)
     let line := s!"SYS\t{F.d.tx}\t{F.d.index}\t{e.key}\t{if ruled.isSome then "rule" else "record"}\t{bytes}\t{why}"
     let c' : CS := match ruled with
       | some σ' => { σ := σ', env := ρ, st := st', si := si', lines := c.lines.push line }

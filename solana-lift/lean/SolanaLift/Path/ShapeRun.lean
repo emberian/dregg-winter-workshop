@@ -36,7 +36,7 @@ the syscall handler); `ran` is a computation; `hc` is the layout of the feature 
 first reference resolving); `hbud` and `hcond` are the receiver's, of its units and of the
 buffer. -/
 theorem shape_path_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
-    (slots : prog.insns.size = prog.numSlots) {sv : Trjitt.SvmSyscalls.SysvarTable} (hsys : Sym.SysOk prog.cfg sv sys) {cfg : Svm.SerializeCfg}
+    (slots : prog.insns.size = prog.numSlots) {sv : Trjitt.SvmSyscalls.SysvarTable} (hsys : Sym.SysOk prog.cfg sv 1 {} sys) {cfg : Svm.SerializeCfg}
     (hc : cfg.vasAdjust = false) {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk : Svm.Pubkey}
     (count : instr.accounts.size ≤ Svm.maxInstrAccounts) (hpk : t.programKey? instr = some pk)
     (res : Resolves t instr) {budget fuel : Nat} {hints rest : List Bool} {final : Sym.St}
@@ -64,7 +64,7 @@ receiver's: the first public words are the path's atoms on the buffer (`shape_wo
 `shape_ix` say what each atom is). The other hypotheses are discharged as in
 `shape_path_run`. -/
 theorem shape_lowerPath_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
-    (slots : prog.insns.size = prog.numSlots) {sv : Trjitt.SvmSyscalls.SysvarTable} (hsys : Sym.SysOk prog.cfg sv sys) {cfg : Svm.SerializeCfg}
+    (slots : prog.insns.size = prog.numSlots) {sv : Trjitt.SvmSyscalls.SysvarTable} (hsys : Sym.SysOk prog.cfg sv 1 {} sys) {cfg : Svm.SerializeCfg}
     (hc : cfg.vasAdjust = false) {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk : Svm.Pubkey}
     (count : instr.accounts.size ≤ Svm.maxInstrAccounts) (hpk : t.programKey? instr = some pk)
     (res : Resolves t instr) {budget fuel : Nat} {hints rest : List Bool} {final : Sym.St}
