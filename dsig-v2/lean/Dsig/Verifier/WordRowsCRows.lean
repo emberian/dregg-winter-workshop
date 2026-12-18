@@ -143,4 +143,42 @@ def coordSlots : Leaf → Nat
 #guard [64, 8, 2].map (fun m => cost (constRows tinyW 4 coordSlots m 64) 64) == [(33, 33), (33, 33), (34, 34)]
 #guard [64, 8, 2].map (fun m => cost (rowDotRows tinyW 4 coordSlots m 64) 64) == [(18, 18), (18, 18), (18, 18)]
 
+/-! ## A block's affine reference sum: the automaton at every count
+
+`blockRefs` takes a block's affine reference sum `Σ_{k < count} eq(z, k) · eq(w, base + k · stride)`
+by the carry automaton (`Ops.strideSum`, recorded as `WiringC.strideSum`) at every count. The direct
+sum `sumEq count zb K (k ↦ eq(w, base + k · stride))` would be cheaper in the native run (`2 count + 1`
+arena operations against the automaton's 22 to 481 at 1 to 16 instances,
+`word_rows_lean::tests::affine_ref_sum_operations`), but it never records fewer products: below, for
+20 references at fixed random bases taken together (a linearized program shares equal subtrees, as
+the step weight's does), at 12, 18 and 22 word variables, strides 1, 3, 6 and 64 and 1 to 16
+instances, the automaton's products are at most the direct sum's, equal at one instance and an odd
+stride. So no count is cheaper in both measures, and the step weight keeps one way. -/
+
+/-- The words the two sums read: none. -/
+def noWords : UInt64 → UInt64 := fun _ => 0
+
+/-- The products of the programs of the affine sums of `refs` taken together (`z` the coordinates
+from `0`, `w` the `wv` from `16`): by the automaton (`direct = false`) or term by term. -/
+def affineProducts (direct : Bool) (wv count stride : UInt64) (bases : List UInt64) : Nat :=
+  let K := clog count
+  let tree (b : UInt64) : Tree :=
+    if direct then sumEq (H := TreeOf noWords) count 0 K fun k => (Ops.eq 16 wv (b + k * stride) : TreeOf noWords)
+    else top (H := TreeOf noWords) (Ops.strideSum (H := TreeOf noWords) (#[] : Array Tree) 0 K 16 wv b stride count)
+  (counts (linearizeAll (bases.map tree)).1).2.1
+
+/-- `n` bases below `2 ^ wv - (count - 1) stride` from a linear congruential sequence. -/
+def someBases (wv count stride : UInt64) (n : Nat) : List UInt64 :=
+  let room := (1 <<< wv) - (count - 1) * stride
+  ((List.range n).foldl (fun (acc : List UInt64 × UInt64) _ =>
+    let s := acc.2 * 6364136223846793005 + 1442695040888963407
+    ((s >>> 20) % room :: acc.1, s)) ([], 7)).1
+
+#guard [12, 18, 22].all fun wv => [1, 3, 6, 64].all fun stride => (List.range 16).all fun c =>
+  let count := UInt64.ofNat (c + 1)
+  let bs := someBases wv count stride 20
+  affineProducts false wv count stride bs ≤ affineProducts true wv count stride bs
+#guard [12, 18, 22].all fun wv => [1, 3].all fun stride =>
+  affineProducts false wv 1 stride (someBases wv 1 stride 20) == affineProducts true wv 1 stride (someBases wv 1 stride 20)
+
 end Dsig.Verifier.WordRowsCRows

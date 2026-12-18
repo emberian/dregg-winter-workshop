@@ -14,7 +14,9 @@ names and meanings, and one more: `strideSum t zb K wb n base stride count` push
 `Σ_{k < count} eq(z, k) · eq(w, base + k · stride)` (`WiringSums.strideSum`). Its
 implementation is the compiled `WiringC.strideSum` on the same arena (`sw_stride_sum`), which
 `Dsig.Verifier.WiringCSound.strideSum_eq` proves equal to that sum; so the carry automaton over
-a block's instances has one definition.
+a block's instances has one definition. `blockRefs` takes it at every count: the sum term by term
+would cost fewer arena operations in the native run but never records fewer products in the
+recording instance (measured in `WordRowsCRows`' last section), so no count is cheaper in both.
 
 ## The statement's words
 

@@ -607,6 +607,41 @@ mod tests {
         );
     }
 
+    /// A block's affine reference sum `Σ_{k < count} eq(z, k) · eq(w, base + k · stride)` as
+    /// `blockRefs` takes it, the compiled carry automaton (`WiringC.strideSum`): the arena
+    /// operations of the native run per reference, over 50 references at random bases, for 12, 18
+    /// and 22 word variables, 1 to 16 instances and strides 1, 3, 6 and 64. The direct sum
+    /// `sumEq count zb K (k ↦ eq(w, base + k · stride))` makes `count` `eq` and `count`
+    /// `add_eq_mul` calls and one push by its definition; the products each records in the
+    /// recording instance are in `WordRowsC`'s module doc.
+    #[test]
+    #[ignore = "a measurement: prints the operations per reference"]
+    fn affine_ref_sum_operations() {
+        let mut rng = XofRng::from_seed([0x5e; 32]);
+        for wv in [12u64, 18, 22] {
+            for stride in [1u64, 3, 6, 64] {
+                let mut line = format!("wv {wv} stride {stride}:");
+                for count in 1u64..=16 {
+                    let k = if count <= 1 { 0 } else { 64 - (count - 1).leading_zeros() as u64 };
+                    let mut arena = Arena::for_statement(vec![]);
+                    arena.reset((0..4 + wv).map(|_| rand_ext(&mut rng)));
+                    let room = (1u64 << wv) - (count - 1) * stride;
+                    arena.counts = Default::default();
+                    let mut t = 0;
+                    for _ in 0..50 {
+                        let base = rng.next_u64() % room;
+                        t = crate::wiring_lean::stride_sum(&mut arena, t, 0, k, 4, wv, base, stride, count);
+                    }
+                    assert!(!arena.failed);
+                    let c = arena.counts;
+                    let ops = c.mul + c.add + c.eq + c.push + c.get + c.word + c.is_zero + c.add_eq_mul;
+                    line += &format!(" {count}:{}/{}", ops / 50, c.mul / 50);
+                }
+                println!("{line}");
+            }
+        }
+    }
+
     /// The bank step's word system (`SOLANA_STEP_DIR`): the compiled weights against their sums
     /// over every placed row at random points, the operations the compiled code called, and the
     /// fastest of five passes of each (run with `DSIG_THREADS=1`).
