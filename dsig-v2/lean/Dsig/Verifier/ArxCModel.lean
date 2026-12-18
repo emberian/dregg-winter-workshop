@@ -82,6 +82,10 @@ instance wordsOps (w : UInt64 → UInt64) : ArxC.Ops (Wd w) Unit where
   recv _ _ _ := ()
   draw _ := ()
   assertZero _ _ := ()
+  eqPush _ _ _ := ()
+  dot _ _ _ _ := ()
+  vadd _ _ _ _ _ := ()
+  msum _ _ _ _ := ()
 
 /-- The row variables `V` of the zerocheck, as a number. -/
 def nV (w : UInt64 → UInt64) : Nat := (ArxC.rowVars (H := Wd w)).toNat
@@ -515,9 +519,40 @@ theorem ok_quadRounds (t : Tok env) (dn : UInt64) (claim : F) (vars tag : UInt64
   rw [loop_ok St.ok vars _ _ (fun a i => by rfl)]
   rfl
 
-theorem ok_regsFrom_k (rb lo nv RB : UInt64) :
+@[simp] theorem ok_vadd (t : Tok env) (xb yb zb n : UInt64) :
+    (ArxC.Ops.vadd (H := Model env) t xb yb zb n).ok = t.ok := rfl
+
+@[simp] theorem ok_eqPush (t : Tok env) (b n : UInt64) : (ArxC.Ops.eqPush (H := Model env) t b n).ok = t.ok := rfl
+
+theorem ok_linSegs (tb lo nv RB Z o : UInt64) :
+    ∀ k s (t : Tok env), (ArxC.wOf (Model env) - s).toNat = k →
+      (ArxC.linSegs (H := Model env) t tb lo nv RB Z o s).ok = t.ok := by
+  intro k
+  induction k using Nat.strongRecOn with
+  | _ k ih =>
+    intro s t hk
+    rw [ArxC.linSegs]
+    split
+    · rename_i h
+      rw [ih _ (by rw [← hk]; exact ArxC.seg_lt h) _ _ rfl]
+      rfl
+    · rfl
+
+theorem ok_opRegs (t : Tok env) (tb lo nv RB Z o a : UInt64) :
+    (ArxC.opRegs (H := Model env) t tb lo nv RB Z o a).ok = t.ok := by
+  unfold ArxC.opRegs
+  dsimp only
+  split
+  · rfl
+  · split
+    · rfl
+    · split
+      · exact ok_linSegs tb lo nv RB Z o _ 0 t rfl
+      · split <;> (try split) <;> rfl
+
+theorem ok_regsFrom_k (tb lo nv RB Z : UInt64) :
     ∀ k o a (t : Tok env), (ArxC.nOps (Model env) - o).toNat = k →
-      (ArxC.regsFrom (H := Model env) t rb lo nv RB o a).ok = t.ok := by
+      (ArxC.regsFrom (H := Model env) t tb lo nv RB Z o a).ok = t.ok := by
   intro k
   induction k using Nat.strongRecOn with
   | _ k ih =>
@@ -525,12 +560,15 @@ theorem ok_regsFrom_k (rb lo nv RB : UInt64) :
     rw [ArxC.regsFrom]
     split
     · rename_i h
-      rw [ih _ (by rw [← hk]; exact ArxC.sub_succ_lt h) (o + 1) _ _ rfl, ok_pushAll]
+      rw [ih _ (by rw [← hk]; exact ArxC.sub_succ_lt h) (o + 1) _ _ rfl]
+      split
+      · exact ok_opRegs t tb lo nv RB Z o a
+      · exact ok_pushAll _ _ _
     · rfl
 
-theorem ok_regsFrom (t : Tok env) (rb lo nv RB o a : UInt64) :
-    (ArxC.regsFrom (H := Model env) t rb lo nv RB o a).ok = t.ok :=
-  ok_regsFrom_k rb lo nv RB _ o a t rfl
+theorem ok_regsFrom (t : Tok env) (tb lo nv RB Z o a : UInt64) :
+    (ArxC.regsFrom (H := Model env) t tb lo nv RB Z o a).ok = t.ok :=
+  ok_regsFrom_k tb lo nv RB Z _ o a t rfl
 
 omit [LawfulField F] in
 theorem ok_ite (c : Prop) [Decidable c] (a b : St F) : (if c then a else b).ok = if c then a.ok else b.ok := by
@@ -543,7 +581,7 @@ theorem receive_ok (t0 : Tok env) :
       = ((ArxC.outer (H := Model env) t0).ok && @decide (h = zero) (Classical.propDecidable _)) := by
   unfold ArxC.receive
   simp only [ok_pushAll, assertZero_def, ok_sideTabs, ok_pointOf, ok_quadRounds, ok_ite, ite_self, ok_regsFrom,
-    ok_recv, ok_draw]
+    ok_recv, ok_draw, ok_eqPush]
   exact ⟨_, rfl⟩
 
 end okay
@@ -1016,7 +1054,7 @@ theorem wordsOk_sound (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true)
 end decode
 
 #assert_std_axioms foldl_and allW_true clog2_le words_facts range_getD vec_eq check_eq head_tau head_alpha head_msg
-  head_lam qlam_gen top_rounds rounds_chal points_eq outer_eq loop_ok ok_regsFrom_k receive_ok
+  head_lam qlam_gen top_rounds rounds_chal points_eq outer_eq loop_ok ok_linSegs ok_opRegs ok_regsFrom_k receive_ok
   pre_cons foldl_onePlus_pre onePlusProd_pre tauL_eq ptsL_eq finAt_eq outerVal_eq outer_model receive_sound
   opsWF_range regOk_nat lin_wf wordsOk_sound
 

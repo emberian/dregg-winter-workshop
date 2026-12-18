@@ -91,6 +91,10 @@ set_option autoImplicit false
 @[extern "ax_recv", never_extract] opaque cRecv : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "ax_draw", never_extract] opaque cDraw : UInt64 → UInt64 → UInt64
 @[extern "ax_assert_zero", never_extract] opaque cAssertZero : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "ax_eq_push", never_extract] opaque cEqPush : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "ax_dot", never_extract] opaque cDot : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "ax_vadd", never_extract] opaque cVadd : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "ax_msum", never_extract] opaque cMsum : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 
 /-- The operations the receiver is written over: handles `H`, scratch tokens `T`. -/
 class Ops (H : Type) (T : outParam Type) where
@@ -111,6 +115,10 @@ class Ops (H : Type) (T : outParam Type) where
   recv : T → UInt64 → UInt64 → T
   draw : T → T
   assertZero : T → H → T
+  eqPush : T → UInt64 → UInt64 → T
+  dot : T → UInt64 → UInt64 → UInt64 → H
+  vadd : T → UInt64 → UInt64 → UInt64 → UInt64 → T
+  msum : T → UInt64 → UInt64 → UInt64 → H
 
 /-- A handle of the evaluation whose state the caller passes as `cx`. -/
 def Hd (_ : UInt64) : Type := UInt64
@@ -120,7 +128,8 @@ def Tk (_ : UInt64) : Type := UInt64
 
 instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) :=
   ⟨cMul cx, cAdd cx, cSub cx, cZero cx, cOne cx, cInv cx, cNode cx, cSkipPt cx, cPinPt cx,
-    cEqIdx cx, cWord cx, cPush cx, cGet cx, fun t => t, cRecv cx, cDraw cx, cAssertZero cx⟩
+    cEqIdx cx, cWord cx, cPush cx, cGet cx, fun t => t, cRecv cx, cDraw cx, cAssertZero cx,
+    cEqPush cx, cDot cx, cVadd cx, cMsum cx⟩
 
 theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).toNat := by
   have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -130,6 +139,17 @@ theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).t
   rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)),
     UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)), hi]
   omega
+
+theorem seg_lt {s e w : UInt64} (h : s < w) :
+    (w - (if s < e && e ≤ w then e else s + 1)).toNat < (w - s).toNat := by
+  split
+  · rename_i hc
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+    have h1 := UInt64.lt_iff_toNat_lt.1 hc.1
+    have h2 := UInt64.le_iff_toNat_le.1 hc.2
+    rw [UInt64.toNat_sub_of_le _ _ hc.2, UInt64.toNat_sub_of_le _ _ (UInt64.le_of_lt h)]
+    omega
+  · exact sub_succ_lt h
 
 theorem pred_lt {k : UInt64} (h : 0 < k) : (k - 1).toNat < k.toNat := by
   have h' : 0 < k.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -436,54 +456,154 @@ entries long with its challenge last but one: the sum-check's point, contiguous.
 /-! ## The slot weights
 
 A run reads the slot whose bit at position `pos` is `eq(ρ, pos - lo)` for
-`lo ≤ pos < lo + 2^nv` (`ρ` the `nv` entries from `rb`) and zero elsewhere (`xAt`), and keeps
-the bits of op `o`'s register at `RB + o w`. -/
+`lo ≤ pos < lo + 2^nv` and zero elsewhere: `eqPush` lays `eq(ρ, ·)` out from the entry `tb`
+(`xAt`). It keeps the bits of op `o`'s register at `RB + o w` and reads a run of `w` zeros at
+`Z`. A slot word lies wholly inside the sub-slot or wholly outside it (`wordFast`) for every
+statement `wordsOk` accepts; such a word's bits are `w` consecutive entries (`wordAt`), and an
+op whose words are all of that kind is computed a register (`vadd`) or a constraint side
+(`dot`) at a time. The bit-by-bit forms (`opBit`, `opTerm`) are the definitions the vector forms
+are proved equal to, and run for any other op. -/
 
 /-- The run's slot bit at position `pos`. -/
-@[inline] def xAt (t : T) (rb lo nv pos : UInt64) : H :=
-  if lo ≤ pos then (if pos - lo < (1 <<< nv) then Ops.eqIdx t rb nv (pos - lo) else zero) else zero
+@[inline] def xAt (t : T) (tb lo nv pos : UInt64) : H :=
+  if lo ≤ pos then (if pos - lo < (1 <<< nv) then Ops.get t (tb + (pos - lo)) else zero) else zero
 
 /-- Bit `b` of register `r` in the run. -/
-@[inline] def rbit (t : T) (rb lo nv RB r b : UInt64) : H :=
-  if r < nIn H then xAt t rb lo nv (slotPos H r b) else Ops.get t (RB + (r - nIn H) * wOf H + b)
+@[inline] def rbit (t : T) (tb lo nv RB r b : UInt64) : H :=
+  if r < nIn H then xAt t tb lo nv (slotPos H r b) else Ops.get t (RB + (r - nIn H) * wOf H + b)
 
 /-- Bit `b` of register `r` under the shift `code` (`Sh::apply`; zero where it shifts in). -/
-@[inline] def sbit (t : T) (rb lo nv RB r code b : UInt64) : H :=
+@[inline] def sbit (t : T) (tb lo nv RB r code b : UInt64) : H :=
   let w := wOf H
   let k := code &&& 255
   let tg := code >>> 8
-  if tg == 0 then rbit t rb lo nv RB r b
-  else if tg == 1 then rbit t rb lo nv RB r ((b + k) % w)
-  else if tg == 2 then (if b + k < w then rbit t rb lo nv RB r (b + k) else zero)
-  else (if k ≤ b then rbit t rb lo nv RB r (b - k) else zero)
+  if tg == 0 then rbit t tb lo nv RB r b
+  else if tg == 1 then rbit t tb lo nv RB r ((b + k) % w)
+  else if tg == 2 then (if b + k < w then rbit t tb lo nv RB r (b + k) else zero)
+  else (if k ≤ b then rbit t tb lo nv RB r (b - k) else zero)
 
 /-- Bit `b` of advice word `a` in the run. -/
-@[inline] def abit (t : T) (rb lo nv a b : UInt64) : H := xAt t rb lo nv (slotPos H (nIn H + a) b)
+@[inline] def abit (t : T) (tb lo nv a b : UInt64) : H := xAt t tb lo nv (slotPos H (nIn H + a) b)
 
 /-- Bit `b` of `L = c ≪ 1`, `c` advice word `a`. -/
-@[inline] def carry (t : T) (rb lo nv a b : UInt64) : H := if b == 0 then zero else abit t rb lo nv a (b - 1)
+@[inline] def carry (t : T) (tb lo nv a b : UInt64) : H := if b == 0 then zero else abit t tb lo nv a (b - 1)
 
 /-- Bit `b` of op `o`'s register, its constant left out: a sum `x ⊕ y ⊕ (c ≪ 1)` (a difference
 `x ⊕ ¬y ⊕ (c ≪ 1) ⊕ 1` the same), a comparison `c_(w-1)` at bit 0, a `lin` op its shifted terms,
 an AND-XOR `z ⊕ r_k`, a mask `x_b` where the mask is set, an arithmetic shift `x_(min (b + k) (w - 1))`,
 a product or copy its advice word. `a` is `o`'s advice index. -/
-@[inline] def opBit (t : T) (rb lo nv RB o a b : UInt64) : H :=
+@[inline] def opBit (t : T) (tb lo nv RB o a b : UInt64) : H :=
   let tg := tagOf H o
-  if tg == 0 || tg == 7 then rbit t rb lo nv RB (opA H o) b ⊞ rbit t rb lo nv RB (opB H o) b ⊞ carry t rb lo nv a b
-  else if tg == 1 then rbit t rb lo nv RB (opA H o) b ⊞ carry t rb lo nv a b
+  if tg == 0 || tg == 7 then rbit t tb lo nv RB (opA H o) b ⊞ rbit t tb lo nv RB (opB H o) b ⊞ carry t tb lo nv a b
+  else if tg == 1 then rbit t tb lo nv RB (opA H o) b ⊞ carry t tb lo nv a b
   else if tg == 2 then
-    sum (opC H o) fun u => sbit t rb lo nv RB (termReg H (opB H o + u)) (termCode H (opB H o + u)) b
-  else if tg == 3 then abit t rb lo nv a b ⊞ rbit t rb lo nv RB (opC H o) b
-  else if tg == 8 then (if b == 0 then abit t rb lo nv a (wOf H - 1) else zero)
-  else if tg == 9 then (if (opB H o >>> b) &&& 1 == 1 then rbit t rb lo nv RB (opA H o) b else zero)
+    sum (opC H o) fun u => sbit t tb lo nv RB (termReg H (opB H o + u)) (termCode H (opB H o + u)) b
+  else if tg == 3 then abit t tb lo nv a b ⊞ rbit t tb lo nv RB (opC H o) b
+  else if tg == 8 then (if b == 0 then abit t tb lo nv a (wOf H - 1) else zero)
+  else if tg == 9 then (if (opB H o >>> b) &&& 1 == 1 then rbit t tb lo nv RB (opA H o) b else zero)
   else if tg == 10 then
-    rbit t rb lo nv RB (opA H o) (if b + opB H o < wOf H then b + opB H o else wOf H - 1)
-  else abit t rb lo nv a b
+    rbit t tb lo nv RB (opA H o) (if b + opB H o < wOf H then b + opB H o else wOf H - 1)
+  else abit t tb lo nv a b
+
+/-! ### Words a run reads as runs of entries -/
+
+/-- Whether slot word `k` lies wholly inside the run's sub-slot `[lo, lo + 2^nv)` or wholly
+outside it. -/
+@[inline] def wordFast (lo nv k : UInt64) : Bool :=
+  let p := committed H k * wOf H
+  let e := lo + (1 <<< nv)
+  (lo ≤ p && p + wOf H ≤ e) || p + wOf H ≤ lo || e ≤ p
+
+/-- The entry holding bit 0 of slot word `k` (its bits follow), or the zero run `Z` for a word
+outside the sub-slot. -/
+@[inline] def wordAt (tb lo nv Z k : UInt64) : UInt64 :=
+  let p := committed H k * wOf H
+  if lo ≤ p then (if p - lo < (1 <<< nv) then tb + (p - lo) else Z) else Z
+
+/-- Whether register `r`'s bits are a run of entries: an op's always, an input's when
+`wordFast`. -/
+@[inline] def regFast (lo nv r : UInt64) : Bool := nIn H ≤ r || wordFast (H := H) lo nv r
+
+/-- The entry holding bit 0 of register `r` (`wordAt` for an input). -/
+@[inline] def regAt (tb lo nv RB Z r : UInt64) : UInt64 :=
+  if r < nIn H then wordAt (H := H) tb lo nv Z r else RB + (r - nIn H) * wOf H
+
+/-- Term `u` of a `lin` op: the entry holding its shifted bit `b`, `Z` where it shifts in zero. -/
+@[inline] def termSrc (tb lo nv RB Z u b : UInt64) : UInt64 :=
+  let w := wOf H
+  let code := termCode H u
+  let k := code &&& 255
+  let tg := code >>> 8
+  let R := regAt (H := H) tb lo nv RB Z (termReg H u)
+  if tg == 0 then R + b
+  else if tg == 1 then (if b + k % w < w then R + (b + k % w) else R + (b + k % w - w))
+  else if tg == 2 then (if b + k < w then R + (b + k) else Z)
+  else (if k ≤ b then R + (b - k) else Z)
+
+/-- The first bit after `s` at which term `u`'s source stops being a run, `w` if none. -/
+@[inline] def termBrk (u s : UInt64) : UInt64 :=
+  let w := wOf H
+  let code := termCode H u
+  let k := code &&& 255
+  let tg := code >>> 8
+  let x := if tg == 0 then w else if tg == 1 then w - k % w else if tg == 2 then w - k else k
+  if s < x && x < w then x else w
+
+/-- Term `u` of op `o` (zero past its `c` terms): its source at `s`, and its break after `s`. -/
+@[inline] def segSrc (tb lo nv RB Z o u s : UInt64) : UInt64 :=
+  if u < opC H o then termSrc (H := H) tb lo nv RB Z (opB H o + u) s else Z
+@[inline] def segBrk (o u s : UInt64) : UInt64 :=
+  if u < opC H o then termBrk (H := H) (opB H o + u) s else wOf H
+
+/-- Push the bits `s ..` of a `lin` op of at most three terms, one segment between breaks at a
+time. -/
+@[specialize] def linSegs (t : T) (tb lo nv RB Z o s : UInt64) : T :=
+  if _h : s < wOf H then
+    let e0 := segBrk (H := H) o 0 s
+    let e1 := segBrk (H := H) o 1 s
+    let e2 := segBrk (H := H) o 2 s
+    let e := if e0 < e1 then (if e0 < e2 then e0 else e2) else (if e1 < e2 then e1 else e2)
+    let e' := if s < e && e ≤ wOf H then e else s + 1
+    linSegs (Ops.vadd (H := H) t (segSrc (H := H) tb lo nv RB Z o 0 s) (segSrc (H := H) tb lo nv RB Z o 1 s)
+      (segSrc (H := H) tb lo nv RB Z o 2 s) (e' - s)) tb lo nv RB Z o e'
+  else t
+termination_by (wOf H - s).toNat
+decreasing_by exact seg_lt _h
+
+/-- Whether op `o` (advice index `a`) reads only runs of entries: then `opRegs` and `opTermV`
+compute it. -/
+@[inline] def opFast (lo nv o a : UInt64) : Bool :=
+  let tg := tagOf H o
+  let fa := regFast (H := H) lo nv (opA H o)
+  let fb := regFast (H := H) lo nv (opB H o)
+  let fv := wordFast (H := H) lo nv (nIn H + a)
+  if tg == 0 || tg == 7 || tg == 8 then fa && fb && fv
+  else if tg == 1 then fa && fv
+  else if tg == 2 then
+    opC H o ≤ 3 && allW (opC H o) fun u => regFast (H := H) lo nv (termReg H (opB H o + u))
+  else if tg == 3 then fa && fb && fv && regFast (H := H) lo nv (opC H o)
+  else if tg == 4 || tg == 5 || tg == 6 then fa && fv
+  else false
+
+/-- Push op `o`'s register a run at a time (`opFast`). -/
+@[inline] def opRegs (t : T) (tb lo nv RB Z o a : UInt64) : T :=
+  let w := wOf H
+  let tg := tagOf H o
+  let ra := regAt (H := H) tb lo nv RB Z (opA H o)
+  let rb := regAt (H := H) tb lo nv RB Z (opB H o)
+  let av := wordAt (H := H) tb lo nv Z (nIn H + a)
+  if tg == 0 || tg == 7 then Ops.vadd (H := H) (Ops.vadd (H := H) t ra rb Z 1) (ra + 1) (rb + 1) av (w - 1)
+  else if tg == 1 then Ops.vadd (H := H) (Ops.vadd (H := H) t ra Z Z 1) (ra + 1) av Z (w - 1)
+  else if tg == 2 then linSegs (H := H) t tb lo nv RB Z o 0
+  else if tg == 3 then Ops.vadd (H := H) t av (regAt (H := H) tb lo nv RB Z (opC H o)) Z w
+  else if tg == 8 then Ops.vadd (H := H) (Ops.vadd (H := H) t (av + (w - 1)) Z Z 1) Z Z Z (w - 1)
+  else Ops.vadd (H := H) t av Z Z w
 
 /-- Push the registers of ops `o, o + 1, …` (`w` bits each), `a` the advice index of `o`. -/
-@[specialize] def regsFrom (t : T) (rb lo nv RB o a : UInt64) : T :=
+@[specialize] def regsFrom (t : T) (tb lo nv RB Z o a : UInt64) : T :=
   if _h : o < nOps H then
-    regsFrom (pushAll (H := H) t (wOf H) fun t' b => opBit t' rb lo nv RB o a b) rb lo nv RB (o + 1) (a + advised H o)
+    regsFrom (if opFast (H := H) lo nv o a then opRegs (H := H) t tb lo nv RB Z o a
+      else pushAll (H := H) t (wOf H) fun t' b => opBit t' tb lo nv RB o a b) tb lo nv RB Z (o + 1) (a + advised H o)
   else t
 termination_by (nOps H - o).toNat
 decreasing_by exact sub_succ_lt _h
@@ -514,46 +634,72 @@ eq(e, h) bw_(64 j + h w + b)` (`2 w` entries, `e` the `he` entries from `eb`), t
 `(x ⊕ L, y ⊕ L, c ⊕ L)` (a subtraction or comparison `(x ⊕ L, ¬y ⊕ L, c ⊕ L)` with
 `L = (c ≪ 1) ⊕ 1`, the same up to constants), an AND-XOR `(r_i, r_j, z)`, a copy
 `(0, 0, z ⊕ r_i)`; a product has none. -/
-@[inline] def opTerm (t : T) (rb lo nv RB cw o a : UInt64) : H :=
+@[inline] def opTerm (t : T) (tb lo nv RB cw o a : UInt64) : H :=
   let j := a &&& 1
   let tg := tagOf H o
   if tg == 0 || tg == 7 || tg == 8 then
     sum (wOf H) fun b =>
-      tw t cw 0 j b ⊠ rbit t rb lo nv RB (opA H o) b ⊞ tw t cw 1 j b ⊠ rbit t rb lo nv RB (opB H o) b
-        ⊞ tw t cw 2 j b ⊠ abit t rb lo nv a b ⊞ tw t cw 3 j b ⊠ carry t rb lo nv a b
+      tw t cw 0 j b ⊠ rbit t tb lo nv RB (opA H o) b ⊞ tw t cw 1 j b ⊠ rbit t tb lo nv RB (opB H o) b
+        ⊞ tw t cw 2 j b ⊠ abit t tb lo nv a b ⊞ tw t cw 3 j b ⊠ carry t tb lo nv a b
   else if tg == 1 then
     sum (wOf H) fun b =>
-      tw t cw 0 j b ⊠ rbit t rb lo nv RB (opA H o) b ⊞ tw t cw 2 j b ⊠ abit t rb lo nv a b
-        ⊞ tw t cw 3 j b ⊠ carry t rb lo nv a b
+      tw t cw 0 j b ⊠ rbit t tb lo nv RB (opA H o) b ⊞ tw t cw 2 j b ⊠ abit t tb lo nv a b
+        ⊞ tw t cw 3 j b ⊠ carry t tb lo nv a b
   else if tg == 3 then
     sum (wOf H) fun b =>
-      tw t cw 0 j b ⊠ rbit t rb lo nv RB (opA H o) b ⊞ tw t cw 1 j b ⊠ rbit t rb lo nv RB (opB H o) b
-        ⊞ tw t cw 2 j b ⊠ abit t rb lo nv a b
+      tw t cw 0 j b ⊠ rbit t tb lo nv RB (opA H o) b ⊞ tw t cw 1 j b ⊠ rbit t tb lo nv RB (opB H o) b
+        ⊞ tw t cw 2 j b ⊠ abit t tb lo nv a b
   else if tg == 6 then
-    sum (wOf H) fun b => tw t cw 2 j b ⊠ (abit t rb lo nv a b ⊞ rbit t rb lo nv RB (opA H o) b)
+    sum (wOf H) fun b => tw t cw 2 j b ⊠ (abit t tb lo nv a b ⊞ rbit t tb lo nv RB (opA H o) b)
+  else zero
+
+/-- `opTerm` as inner products of runs of entries (`opFast`). -/
+@[inline] def opTermV (t : T) (tb lo nv RB Z cw o a : UInt64) : H :=
+  let w := wOf H
+  let j := a &&& 1
+  let tg := tagOf H o
+  let t0 := cw + j * w
+  let t1 := cw + (2 + j) * w
+  let t2 := cw + (4 + j) * w
+  let t3 := cw + (6 + j) * w
+  let ra := regAt (H := H) tb lo nv RB Z (opA H o)
+  let rb := regAt (H := H) tb lo nv RB Z (opB H o)
+  let av := wordAt (H := H) tb lo nv Z (nIn H + a)
+  if tg == 0 || tg == 7 || tg == 8 then
+    Ops.dot t t0 ra w ⊞ Ops.dot t t1 rb w ⊞ Ops.dot t t2 av w ⊞ Ops.dot t (t3 + 1) av (w - 1)
+  else if tg == 1 then Ops.dot t t0 ra w ⊞ Ops.dot t t2 av w ⊞ Ops.dot t (t3 + 1) av (w - 1)
+  else if tg == 3 then Ops.dot t t0 ra w ⊞ Ops.dot t t1 rb w ⊞ Ops.dot t t2 av w
+  else if tg == 6 then Ops.dot t t2 av w ⊞ Ops.dot t t2 ra w
   else zero
 
 /-- `acc + Σ_{o' ≥ o advised} eq(s_k, a' ≫ 1) opTerm o' a'`, `s_k` the `kv1` entries from `sk`. -/
-@[specialize] def opsSum (t : T) (rb lo nv RB cw sk kv1 o a : UInt64) (acc : H) : H :=
+@[specialize] def opsSum (t : T) (tb lo nv RB Z cw sk kv1 o a : UInt64) (acc : H) : H :=
   if _h : o < nOps H then
-    opsSum t rb lo nv RB cw sk kv1 (o + 1) (a + advised H o)
-      (if advised H o == 0 then acc else acc ⊞ Ops.eqIdx t sk kv1 (a >>> 1) ⊠ opTerm t rb lo nv RB cw o a)
+    opsSum t tb lo nv RB Z cw sk kv1 (o + 1) (a + advised H o)
+      (if advised H o == 0 then acc
+       else acc ⊞ Ops.eqIdx t sk kv1 (a >>> 1) ⊠
+         (if opFast (H := H) lo nv o a then opTermV t tb lo nv RB Z cw o a else opTerm t tb lo nv RB cw o a))
   else acc
 termination_by (nOps H - o).toNat
 decreasing_by exact sub_succ_lt _h
 
 /-- The run's `f` less `f(0)`: the ops' constraints, then each output `q` (constraint `A + q`,
 `(0, 0, out_q ⊕ r_o)`). -/
-@[inline] def runSum (t : T) (rb lo nv RB cw sk kv1 : UInt64) : H :=
-  opsSum t rb lo nv RB cw sk kv1 0 0 zero
+@[inline] def runSum (t : T) (tb lo nv RB Z cw sk kv1 : UInt64) : H :=
+  opsSum t tb lo nv RB Z cw sk kv1 0 0 zero
     ⊞ sum (nOut H) fun q =>
       let k := nAdv H + q
-      Ops.eqIdx t sk kv1 (k >>> 1) ⊠ sum (wOf H) fun b =>
-        tw t cw 2 (k &&& 1) b ⊠ (xAt t rb lo nv (slotPos H (nIn H + nAdv H + q) b) ⊞ rbit t rb lo nv RB (outReg H q) b)
+      let r := outReg H q
+      let ow := nIn H + nAdv H + q
+      let tq := cw + (4 + (k &&& 1)) * wOf H
+      Ops.eqIdx t sk kv1 (k >>> 1) ⊠
+        (if wordFast (H := H) lo nv ow && regFast (H := H) lo nv r then
+          Ops.dot t tq (wordAt (H := H) tb lo nv Z ow) (wOf H) ⊞ Ops.dot t tq (regAt (H := H) tb lo nv RB Z r) (wOf H)
+        else sum (wOf H) fun b =>
+          tw t cw 2 (k &&& 1) b ⊠ (xAt t tb lo nv (slotPos H ow b) ⊞ rbit t tb lo nv RB r b))
 
 /-- `Σ_{b < w, bit b of x} T_s[j][b]`. -/
-@[inline] def wdot (t : T) (cw s j x : UInt64) : H :=
-  sum (wOf H) fun b => if (x >>> b) &&& 1 == 1 then tw t cw s j b else zero
+@[inline] def wdot (t : T) (cw s j x : UInt64) : H := Ops.msum t (cw + (2 * s + j) * wOf H) x (wOf H)
 
 /-- Op `o`'s constraint at the zero slot: its operands' constants against the side tables (a
 subtraction's or comparison's `L` contributes `1` to every side). -/
@@ -677,19 +823,25 @@ B's when the slot is split). -/
   let t14 := pointOf (H := H) t13 rq 4 P
   let vB := Ops.len (H := H) t14
   let t15 := Ops.recv (H := H) t14 4 (per * M)
-  -- sub-slot A's weight at `ρ`
-  let ca := Ops.len (H := H) t15
-  let t16 := sideTabs (H := H) t15 bw g (rho + sa) hv
+  -- a run of `w` zeros; sub-slot A's weight at `ρ`
+  let Z := Ops.len (H := H) t15
+  let tz := pushAll (H := H) t15 w fun _ _ => zero
+  let ca := Ops.len (H := H) tz
+  let t16a := sideTabs (H := H) tz bw g (rho + sa) hv
+  let ea := Ops.len (H := H) t16a
+  let t16 := Ops.eqPush (H := H) t16a rho sa
   let ra := Ops.len (H := H) t16
-  let t17 := regsFrom (H := H) t16 rho 0 sa ra 0 0
-  let wA := runSum t17 rho 0 sa ra (ca + 2 * w) sB kv1
+  let t17 := regsFrom (H := H) t16 ea 0 sa ra Z 0 0
+  let wA := runSum t17 ea 0 sa ra Z (ca + 2 * w) sB kv1
   -- sub-slot B's, zero-extended to A's variables
   let cb := Ops.len (H := H) t17
-  let t18 := if sp then sideTabs (H := H) t17 bw g (rho + sbv) hv else t17
+  let t18a := if sp then sideTabs (H := H) t17 bw g (rho + sbv) hv else t17
+  let eb := Ops.len (H := H) t18a
+  let t18 := if sp then Ops.eqPush (H := H) t18a rho sbv else t18a
   let rb := Ops.len (H := H) t18
-  let t19 := if sp then regsFrom (H := H) t18 rho (1 <<< sa) sbv rb 0 0 else t18
+  let t19 := if sp then regsFrom (H := H) t18 eb (1 <<< sa) sbv rb Z 0 0 else t18
   let z : H := onePlus t19 rho (sbv + hv) P
-  let wB : H := if sp then z ⊠ z ⊠ runSum t19 rho (1 <<< sa) sbv rb (cb + 2 * w) sB kv1 else zero
+  let wB : H := if sp then z ⊠ z ⊠ runSum t19 eb (1 <<< sa) sbv rb Z (cb + 2 * w) sB kv1 else zero
   -- the positions check
   let t20 := Ops.assertZero t19 (red2 ⊞ sum M fun m =>
     Ops.get t19 (vB + per * m) ⊠ (wA ⊠ pow g3 m)

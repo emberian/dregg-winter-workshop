@@ -111,7 +111,7 @@ theorem wHV (hok : ArxC.wordsOk (Wd env.w) = true) :
 
 /-- **`sideTabs` pushes the bit weights `baseV` and the four sides times them.** -/
 theorem sideTabs_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t : Tok env) (bw g eb he : UInt64)
-    (hlen : t.s.length < 2 ^ 40) (hbw : bw.toNat + 128 ≤ t.s.length) (hg : g.toNat < t.s.length)
+    (hlen : t.s.length < 2 ^ 42) (hbw : bw.toNat + 128 ≤ t.s.length) (hg : g.toNat < t.s.length)
     (heb : eb.toNat + he.toNat ≤ t.s.length) :
     ArxC.sideTabs (H := Model env) t bw g eb he =
       { t with s := t.s ++ (List.range (2 * W env)).map (baseV env t.s bw.toNat eb.toNat he.toNat)

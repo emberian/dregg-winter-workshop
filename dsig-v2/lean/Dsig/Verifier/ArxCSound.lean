@@ -126,6 +126,11 @@ noncomputable instance model (env : Env F) : ArxC.Ops (Model env) (Tok env) wher
     ⟨t.s ++ (List.range k.toNat).map (fun i => (env.P (env.ch.take t.d) t.n).getD i zero), t.d, t.n + 1, t.ok⟩
   draw t := { t with s := t.s ++ [env.ch.getD t.d zero], d := t.d + 1 }
   assertZero t h := { t with ok := t.ok && @decide ((h : F) = zero) (Classical.propDecidable _) }
+  eqPush t b n := { t with s := t.s ++ (List.range (2 ^ n.toNat)).map (eqTab (vec t.s b.toNat n.toNat)) }
+  dot t xb yb n := sumTo (fun i => mul (t.s.getD (xb.toNat + i) zero) (t.s.getD (yb.toNat + i) zero)) n.toNat
+  vadd t xb yb zb n := { t with s := t.s ++ (List.range n.toNat).map (fun i =>
+    add (add (t.s.getD (xb.toNat + i) zero) (t.s.getD (yb.toNat + i) zero)) (t.s.getD (zb.toNat + i) zero)) }
+  msum t xb x n := sumTo (fun b => if x.toNat.testBit b then t.s.getD (xb.toNat + b) zero else zero) n.toNat
 
 section model
 
@@ -144,6 +149,19 @@ variable {env : Env F}
 @[simp] theorem push_def (t : Tok env) (h : Model env) :
     ArxC.Ops.push t h = ({ t with s := t.s ++ [(h : F)] } : St F) := rfl
 @[simp] theorem len_def (t : Tok env) : ArxC.Ops.len (H := Model env) t = UInt64.ofNat t.s.length := rfl
+theorem eqPush_def (t : Tok env) (b n : UInt64) :
+    ArxC.Ops.eqPush (H := Model env) t b n =
+      ({ t with s := t.s ++ (List.range (2 ^ n.toNat)).map (eqTab (vec t.s b.toNat n.toNat)) } : St F) := rfl
+theorem dot_def (t : Tok env) (xb yb n : UInt64) :
+    (ArxC.Ops.dot t xb yb n : Model env) =
+      sumTo (fun i => mul (t.s.getD (xb.toNat + i) zero) (t.s.getD (yb.toNat + i) zero)) n.toNat := rfl
+theorem vadd_def (t : Tok env) (xb yb zb n : UInt64) :
+    ArxC.Ops.vadd (H := Model env) t xb yb zb n =
+      ({ t with s := t.s ++ (List.range n.toNat).map (fun i =>
+        add (add (t.s.getD (xb.toNat + i) zero) (t.s.getD (yb.toNat + i) zero)) (t.s.getD (zb.toNat + i) zero)) } : St F) := rfl
+theorem msum_def (t : Tok env) (xb x n : UInt64) :
+    (ArxC.Ops.msum t xb x n : Model env) =
+      sumTo (fun b => if x.toNat.testBit b then t.s.getD (xb.toNat + b) zero else zero) n.toNat := rfl
 
 end model
 

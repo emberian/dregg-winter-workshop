@@ -1,4 +1,5 @@
 import Dsig.Verifier.ArxCSlots
+import Dsig.Verifier.ArxCVec
 
 /-! # The compiled slot weights are `ArxCSlots`' weights
 
@@ -124,6 +125,14 @@ theorem nAdv_eq (hok : ArxC.wordsOk (Wd w) = true) : (ArxC.nAdv (Wd w)).toNat = 
   obtain ⟨_, hN, _, _, _, hA, _⟩ := wfacts w hok
   rw [hA, ArxC.sumW, loop_eq, advSum w _ (Nat.le_refl _) hN, ← decode_length, advAt_length]
 
+theorem nAdv_small (hok : ArxC.wordsOk (Wd w) = true) : (ArxC.nAdv (Wd w)).toNat < 2 ^ 25 := by
+  obtain ⟨_, hN, _⟩ := wfacts w hok
+  have hAle : (decode w).adviceWords ≤ (ArxC.nOps (Wd w)).toNat := by
+    rw [← advAt_length, decode_length]
+    unfold advAt
+    exact Nat.le_trans (List.length_filter_le _ _) (by rw [List.length_take]; exact Nat.min_le_left _ _)
+  rw [nAdv_eq w hok]; omega
+
 end facts
 
 /-! ## The run's slot -/
@@ -140,15 +149,36 @@ theorem one_shl (nv : UInt64) (h : nv.toNat < 64) : ((1 : UInt64) <<< nv).toNat 
   rw [UInt64.toNat_shiftLeft, Nat.mod_eq_of_lt h, Nat.shiftLeft_eq, show (1 : UInt64).toNat = 1 from rfl, Nat.one_mul]
   exact Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by omega) h)
 
+/-- **The table of `eq(ρ, ·)`** laid out from entry `tb` of `s`: `ArxC.receive` pushes it with
+`eqPush` before each run, and the run reads its slot bits from it (`ArxC.xAt`). -/
+structure TabAt (s : List E) (tb nv : UInt64) (ρ : List E) : Prop where
+  len : ρ.length = nv.toNat
+  le : tb.toNat + 2 ^ nv.toNat ≤ s.length
+  get : ∀ i, i < 2 ^ nv.toNat → s.getD (tb.toNat + i) zero = eqTab ρ i
+
+/-- A run of `n` zeros from entry `Z` of `s` (`ArxC.receive` pushes `w` of them). -/
+structure ZeroAt (s : List E) (Z : UInt64) (n : Nat) : Prop where
+  le : Z.toNat + n ≤ s.length
+  get : ∀ i, i < n → s.getD (Z.toNat + i) zero = zero
+
+theorem TabAt.app {s : List E} {tb nv : UInt64} {ρ : List E} (h : TabAt s tb nv ρ) (L : List E) :
+    TabAt (s ++ L) tb nv ρ :=
+  ⟨h.len, by have := h.le; simp; omega, fun i hi => by rw [getD_left _ _ _ (by have := h.le; omega)]; exact h.get i hi⟩
+
+theorem ZeroAt.app {s : List E} {Z : UInt64} {n : Nat} (h : ZeroAt s Z n) (L : List E) : ZeroAt (s ++ L) Z n :=
+  ⟨by have := h.le; simp; omega, fun i hi => by rw [getD_left _ _ _ (by have := h.le; omega)]; exact h.get i hi⟩
+
 section run
 
 variable (env : Env E)
 
-theorem xAt_eq (t : Tok env) (rb lo nv pos : UInt64) (hnv : nv.toNat < 64) :
-    (ArxC.xAt (H := Model env) t rb lo nv pos : E) = xSlot (vec t.s rb.toNat nv.toNat) lo.toNat pos.toNat := by
+/-- **The slot bit a run reads** from the table of `eq(ρ, ·)` laid out at `tb` (`ArxC.receive`
+pushes it with `eqPush`): `xSlot ρ lo`. -/
+theorem xAt_eq (t : Tok env) (tb lo nv pos : UInt64) (hnv : nv.toNat < 64) (ρ : List E) (hρ : ρ.length = nv.toNat)
+    (hE : ∀ i, i < 2 ^ nv.toNat → t.s.getD (tb.toNat + i) zero = eqTab ρ i) (hov : tb.toNat + 2 ^ nv.toNat < 2 ^ 64) :
+    (ArxC.xAt (H := Model env) t tb lo nv pos : E) = xSlot ρ lo.toNat pos.toNat := by
   unfold ArxC.xAt xSlot
-  have hlen : (vec t.s rb.toNat nv.toNat).length = nv.toNat := by simp [vec]
-  rw [hlen]
+  rw [hρ]
   by_cases h1 : lo ≤ pos
   · have h1' := UInt64.le_iff_toNat_le.1 h1
     have hs : (pos - lo).toNat = pos.toNat - lo.toNat := UInt64.toNat_sub_of_le _ _ h1
@@ -156,8 +186,7 @@ theorem xAt_eq (t : Tok env) (rb lo nv pos : UInt64) (hnv : nv.toNat < 64) :
     · have h2' := UInt64.lt_iff_toNat_lt.1 h2
       rw [hs, one_shl nv hnv] at h2'
       simp only [h1, h2, ite_true]
-      rw [if_pos ⟨h1', by omega⟩, ← hs]
-      rfl
+      rw [if_pos ⟨h1', by omega⟩, get_def, u_add (by rw [hs]; omega), hs, hE _ (by omega)]
     · have h2' := mt UInt64.lt_iff_toNat_lt.2 h2
       rw [hs, one_shl nv hnv] at h2'
       simp only [h1, h2, ite_true, ite_false]
@@ -165,6 +194,14 @@ theorem xAt_eq (t : Tok env) (rb lo nv pos : UInt64) (hnv : nv.toNat < 64) :
   · have h1' := mt UInt64.le_iff_toNat_le.2 h1
     simp only [h1, ite_false]
     rw [if_neg (by omega)]; rfl
+
+/-- `xAt` on a state whose list extends one holding the table of `eq(ρ, ·)` at `tb`. -/
+theorem xAt_app (t0 : Tok env) (L : List E) (tb lo nv pos : UInt64) (hnv : nv.toNat < 64) (ρ : List E)
+    (hrb : TabAt t0.s tb nv ρ) (hlen : t0.s.length < 2 ^ 63) :
+    (ArxC.xAt (H := Model env) ({ t0 with s := t0.s ++ L } : St E) tb lo nv pos : E) = xSlot ρ lo.toNat pos.toNat :=
+  xAt_eq env _ tb lo nv pos hnv ρ hrb.len (fun i hi => by
+    show (t0.s ++ L).getD _ _ = _
+    rw [getD_left _ _ _ (by have := hrb.le; omega)]; exact hrb.get i hi) (by have := hrb.le; omega)
 
 end run
 
@@ -415,12 +452,12 @@ theorem getD_tab (s : List E) (X : Nat → E) (m i : Nat) (hi : i < m) :
 
 /-- A register bit of the run, read from a state whose list is `t0`'s and then entries past it:
 an input's from the slot, an op's from the entries past `t0`. -/
-theorem rbit_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (rb lo nv RB : UInt64)
-    (hRB : RB.toNat = t0.s.length) (hlen : t0.s.length < 2 ^ 40) (hrb : rb.toNat + nv.toNat ≤ t0.s.length)
-    (hnv : nv.toNat < 64) (r : Nat) (hr : r < (decode env.w).inputs + (ArxC.nOps (Wd env.w)).toNat)
+theorem rbit_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (tb lo nv RB : UInt64)
+    (hRB : RB.toNat = t0.s.length) (hlen : t0.s.length < 2 ^ 42) (ρ : List E) (hrb : TabAt t0.s tb nv ρ)
+    (hnv : nv.toNat ≤ 40) (r : Nat) (hr : r < (decode env.w).inputs + (ArxC.nOps (Wd env.w)).toNat)
     (b : Nat) (hb : b < wdOf env.w) (L : List E) :
-    (ArxC.rbit (H := Model env) { t0 with s := t0.s ++ L } rb lo nv RB (UInt64.ofNat r) (UInt64.ofNat b) : E) =
-      if r < (decode env.w).inputs then xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat (posN env.w r b)
+    (ArxC.rbit (H := Model env) { t0 with s := t0.s ++ L } tb lo nv RB (UInt64.ofNat r) (UInt64.ofNat b) : E) =
+      if r < (decode env.w).inputs then xSlot ρ lo.toNat (posN env.w r b)
       else (t0.s ++ L).getD (t0.s.length + ((r - (decode env.w).inputs) * (wdOf env.w) + b)) zero := by
   obtain ⟨hn, hN, _, _, _, _, _, _⟩ := wfacts env.w hok
   obtain ⟨_, _, hin, _, _⟩ := wordsOk_sound env.w hok
@@ -430,7 +467,7 @@ theorem rbit_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (rb lo nv 
   by_cases hrn : r < (decode env.w).inputs
   · have hc : UInt64.ofNat r < ArxC.nIn (Model env) := by
       apply UInt64.lt_iff_toNat_lt.2; rw [u_ofNat (by omega)]; change r < (ArxC.nIn (Wd env.w)).toNat; omega
-    rw [if_pos hc, if_pos hrn, xAt_eq env _ rb lo nv _ hnv, vec_prefix _ _ _ _ hrb]
+    rw [if_pos hc, if_pos hrn, xAt_app env t0 L tb lo nv _ (by omega) ρ hrb (by omega)]
     rfl
   · have hc : ¬ UInt64.ofNat r < ArxC.nIn (Model env) := by
       intro h; have := UInt64.lt_iff_toNat_lt.1 h; rw [u_ofNat (by omega)] at this
@@ -454,21 +491,21 @@ theorem rbit_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (rb lo nv 
 
 /-- **`regsFrom` pushes the register table** of the decoded program's forward run over the slot
 `xSlot ρ lo`, `ρ` the `nv` entries from `rb`, constants left out. -/
-theorem regsFrom_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (rb lo nv RB : UInt64)
-    (hRB : RB.toNat = t0.s.length) (hlen : t0.s.length < 2 ^ 40) (hrb : rb.toNat + nv.toNat ≤ t0.s.length)
-    (hnv : nv.toNat < 64) :
-    ArxC.regsFrom (H := Model env) t0 rb lo nv RB 0 0 =
+theorem regsFrom_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (tb lo nv RB Z : UInt64)
+    (hRB : RB.toNat = t0.s.length) (hlen : t0.s.length < 2 ^ 42) (ρ : List E) (hrb : TabAt t0.s tb nv ρ)
+    (hZ : ZeroAt t0.s Z (wdOf env.w)) (hnv : nv.toNat ≤ 40) (hlo : lo.toNat < 2 ^ 42) :
+    ArxC.regsFrom (H := Model env) t0 tb lo nv RB Z 0 0 =
       ({ t0 with
-        s := t0.s ++ List.map (tab env (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat)) (List.range ((ArxC.nOps (Wd env.w)).toNat * wdOf env.w)) } : St E) := by
+        s := t0.s ++ List.map (tab env (xSlot ρ lo.toNat)) (List.range ((ArxC.nOps (Wd env.w)).toNat * wdOf env.w)) } : St E) := by
   obtain ⟨hn, hN, _, _, _, _, _, _⟩ := wfacts env.w hok
   obtain ⟨_, hwf, hin, _, _⟩ := wordsOk_sound env.w hok
   have hW := wdOf_pos env.w hok
   have hplen : (decode env.w).ops.length = (ArxC.nOps (Wd env.w)).toNat := decode_length env.w
   have hpin : (decode env.w).inputs = (ArxC.nIn (Wd env.w)).toNat := hin
-  have hpw := fun r hr b hb L => rbit_eq env hok t0 rb lo nv RB hRB hlen hrb hnv r hr b hb L
-  have key : ∀ k o, (ArxC.nOps (Wd env.w)).toNat - o = k → o ≤ (ArxC.nOps (Wd env.w)).toNat → ∀ t : St E, t = ({ t0 with s := t0.s ++ (List.range (o * (wdOf env.w))).map (tab env (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat)) } : St E) →
-      ArxC.regsFrom (H := Model env) t rb lo nv RB (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o)) =
-        ({ t0 with s := t0.s ++ (List.range ((ArxC.nOps (Wd env.w)).toNat * (wdOf env.w))).map (tab env (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat)) } : St E) := by
+  have hpw := fun r hr b hb L => rbit_eq env hok t0 tb lo nv RB hRB hlen ρ hrb hnv r hr b hb L
+  have key : ∀ k o, (ArxC.nOps (Wd env.w)).toNat - o = k → o ≤ (ArxC.nOps (Wd env.w)).toNat → ∀ t : St E, t = ({ t0 with s := t0.s ++ (List.range (o * (wdOf env.w))).map (tab env (xSlot ρ lo.toNat)) } : St E) →
+      ArxC.regsFrom (H := Model env) t tb lo nv RB Z (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o)) =
+        ({ t0 with s := t0.s ++ (List.range ((ArxC.nOps (Wd env.w)).toNat * (wdOf env.w))).map (tab env (xSlot ρ lo.toNat)) } : St E) := by
     intro k
     induction k with
     | zero =>
@@ -491,25 +528,24 @@ theorem regsFrom_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (rb lo
       have hwfo : (opAt env.w o).WF ((decode env.w).inputs + o) := by
         have := opsWF_get (decode env.w).ops (decode env.w).inputs hwf.1 o (by omega)
         rwa [decode_getD env.w o hoN] at this
-      have hpush : ArxC.pushAll (H := Model env) t (ArxC.wOf (Model env))
-          (fun t' b => ArxC.opBit t' rb lo nv RB (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o)) b) =
-          ({ t0 with s := t0.s ++ (List.range ((o + 1) * (wdOf env.w))).map (tab env (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat)) } : St E) := by
-        rw [pushAll_eq t _ _ (fun b => tab env (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat) (o * (wdOf env.w) + b)) ?_]
-        · rw [ht]
-          simp only [List.append_assoc]
-          congr 2
-          rw [Nat.succ_mul, List.range_add, List.map_append, List.map_map]
-          rfl
-        · intro b hb
-          change b < (wdOf env.w) at hb
-          rw [opBit_eq env _ rb lo nv RB hok hoN _ hb]
+      have hlt : t.s.length = t0.s.length + o * wdOf env.w := by rw [ht]; simp
+      have hNw : o * wdOf env.w ≤ 2 ^ 24 * 64 := Nat.mul_le_mul (by omega) hW.2
+      have hTt : TabAt t.s tb nv ρ := by rw [ht]; exact hrb.app _
+      have hZt : ZeroAt t.s Z (wdOf env.w) := by rw [ht]; exact hZ.app _
+      -- the bit `opBit` reads at every state past `t`
+      have hbit : ∀ (L : List E) (b : Nat), b < wdOf env.w →
+          (ArxC.opBit (H := Model env) ({ t with s := t.s ++ L } : St E) tb lo nv RB (UInt64.ofNat o)
+            (UInt64.ofNat (advAt (decode env.w).ops o)) (UInt64.ofNat b) : E) =
+            tab env (xSlot ρ lo.toNat) (o * wdOf env.w + b) := by
+          intro L b hb
+          rw [opBit_eq env _ tb lo nv RB hok hoN _ hb]
           have hd : (o * (wdOf env.w) + b) / (wdOf env.w) = o := by
             rw [Nat.add_comm, Nat.add_mul_div_right _ _ (by omega), Nat.div_eq_of_lt hb, Nat.zero_add]
           have hm : (o * (wdOf env.w) + b) % (wdOf env.w) = b := by
             rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hb]
-          have hst : tab env (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat) (o * (wdOf env.w) + b) = regT add zero κ0 (decode env.w).inputs (decode env.w).ops (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat) (posN env.w) (o + 1) ((decode env.w).inputs + o) b := by
+          have hst : tab env (xSlot ρ lo.toNat) (o * (wdOf env.w) + b) = regT add zero κ0 (decode env.w).inputs (decode env.w).ops (xSlot ρ lo.toNat) (posN env.w) (o + 1) ((decode env.w).inputs + o) b := by
             rw [tab, hd, hm, show (decode env.w).ops.length = (o + 1) + ((decode env.w).ops.length - (o + 1)) by omega,
-              regT_stable add zero κ0 (decode env.w).inputs (decode env.w).ops (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat) (posN env.w) (o + 1) _ _ _ (by omega)]
+              regT_stable add zero κ0 (decode env.w).inputs (decode env.w).ops (xSlot ρ lo.toNat) (posN env.w) (o + 1) _ _ _ (by omega)]
           rw [hst]
           simp only [regT, ite_true]
           rw [decode_getD env.w o hoN]
@@ -519,27 +555,93 @@ theorem regsFrom_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (rb lo
             rw [List.append_assoc, hpw r (by omega) b' hb' _]
             split
             · rename_i hrn
-              rw [regT_low add zero κ0 (decode env.w).inputs (decode env.w).ops (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat) (posN env.w) o r b' hrn]
+              rw [regT_low add zero κ0 (decode env.w).inputs (decode env.w).ops (xSlot ρ lo.toNat) (posN env.w) o r b' hrn]
             · rename_i hrn
               have hro : r - (decode env.w).inputs + 1 ≤ o := by omega
               have hj : (r - (decode env.w).inputs) * (wdOf env.w) + b' < o * (wdOf env.w) :=
                 calc (r - (decode env.w).inputs) * (wdOf env.w) + b' < (r - (decode env.w).inputs) * (wdOf env.w) + (wdOf env.w) := by omega
                   _ = (r - (decode env.w).inputs + 1) * (wdOf env.w) := by rw [Nat.succ_mul]
                   _ ≤ o * (wdOf env.w) := Nat.mul_le_mul_right _ hro
-              rw [← List.append_assoc, getD_left _ _ _ (by simp; omega), getD_tab env _ (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat) _ _ hj]
+              rw [← List.append_assoc, getD_left _ _ _ (by simp; omega), getD_tab env _ (xSlot ρ lo.toNat) _ _ hj]
               have hd' : ((r - (decode env.w).inputs) * (wdOf env.w) + b') / (wdOf env.w) = r - (decode env.w).inputs := by
                 rw [Nat.add_comm, Nat.add_mul_div_right _ _ (by omega), Nat.div_eq_of_lt hb', Nat.zero_add]
               have hm' : ((r - (decode env.w).inputs) * (wdOf env.w) + b') % (wdOf env.w) = b' := by
                 rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hb']
               rw [tab, hd', hm', show (decode env.w).inputs + (r - (decode env.w).inputs) = r by omega,
                 show (decode env.w).ops.length = o + ((decode env.w).ops.length - o) by omega,
-                regT_stable add zero κ0 (decode env.w).inputs (decode env.w).ops (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat) (posN env.w) o _ _ _ hr]
-          · show ArxC.xAt (H := Model env) _ rb lo nv
+                regT_stable add zero κ0 (decode env.w).inputs (decode env.w).ops (xSlot ρ lo.toNat) (posN env.w) o _ _ _ hr]
+          · show ArxC.xAt (H := Model env) _ tb lo nv
                 (ArxC.slotPos (Model env) (ArxC.nIn (Model env) + UInt64.ofNat (advAt (decode env.w).ops o)) (UInt64.ofNat b')) = _
             have hpa : ArxC.nIn (Model env) + UInt64.ofNat (advAt (decode env.w).ops o) = UInt64.ofNat ((decode env.w).inputs + advAt (decode env.w).ops o) := by
               rw [hpin, ← ofNat_add _ _ (by omega), UInt64.ofNat_toNat]; rfl
-            rw [ht, hpa, xAt_eq env _ rb lo nv _ hnv, List.append_assoc, vec_prefix _ _ _ _ hrb]
+            rw [hpa, xAt_app env t L tb lo nv _ (by omega) ρ hTt (by omega)]
             rfl
+      have hfin : ({ t with s := t.s ++ (List.range (wdOf env.w)).map (fun b => tab env (xSlot ρ lo.toNat) (o * wdOf env.w + b)) } : St E) =
+          ({ t0 with s := t0.s ++ (List.range ((o + 1) * (wdOf env.w))).map (tab env (xSlot ρ lo.toNat)) } : St E) := by
+        rw [ht]
+        simp only [List.append_assoc]
+        congr 2
+        rw [Nat.succ_mul, List.range_add, List.map_append, List.map_map]
+        rfl
+      have hpush : (if ArxC.opFast (H := Model env) lo nv (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o)) = true then
+            ArxC.opRegs (H := Model env) t tb lo nv RB Z (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o))
+          else ArxC.pushAll (H := Model env) t (ArxC.wOf (Model env))
+            (fun t' b => ArxC.opBit t' tb lo nv RB (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o)) b)) =
+          ({ t0 with s := t0.s ++ (List.range ((o + 1) * (wdOf env.w))).map (tab env (xSlot ρ lo.toNat)) } : St E) := by
+        rw [← hfin]
+        split
+        · rename_i hf
+          have hbit0 : ∀ b, b < wdOf env.w → (ArxC.opBit (H := Model env) t tb lo nv RB (UInt64.ofNat o)
+              (UInt64.ofNat (advAt (decode env.w).ops o)) (UInt64.ofNat b) : E) = tab env (xSlot ρ lo.toNat) (o * wdOf env.w + b) := by
+            intro b hb
+            have ht0 : t = ({ t with s := t.s ++ [] } : St E) := by cases t; simp
+            rw [ht0]; exact hbit [] b hb
+          have hAn : (ArxC.nAdv (Model env)).toNat < 2 ^ 25 := by
+            exact nAdv_small env.w hok
+          have huo : (UInt64.ofNat o).toNat = o := u_ofNat (by omega)
+          have hua : (UInt64.ofNat (advAt (decode env.w).ops o)).toNat = advAt (decode env.w).ops o := u_ofNat (by omega)
+          have hro : (ArxC.nIn (Model env)).toNat + (UInt64.ofNat o).toNat < 2 ^ 25 := by
+            rw [huo]; change (ArxC.nIn (Wd env.w)).toNat + o < _; omega
+          have hRBt : RB.toNat + (UInt64.ofNat o).toNat * wdOf env.w ≤ t.s.length := by rw [huo, hlt, hRB]; omega
+          have hop : ArxC.opOk (Model env) (UInt64.ofNat o) = true := (wfacts env.w hok).2.2.2.2.2.2.1 o hoN
+          have hreg : ∀ r : UInt64, ArxC.regOk (Model env) (UInt64.ofNat o) r = true →
+              r.toNat < (ArxC.nIn (Model env)).toNat + (UInt64.ofNat o).toNat := fun r h => by
+            unfold ArxC.regOk at h
+            have := UInt64.lt_iff_toNat_lt.1 (of_decide_eq_true h)
+            rwa [u_add (by omega)] at this
+          have hregs : ArxC.opRegs (H := Model env) t tb lo nv RB Z (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o)) =
+              ({ t with s := t.s ++ (List.range (wdOf env.w)).map fun b =>
+                (ArxC.opBit (H := Model env) t tb lo nv RB (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o)) (UInt64.ofNat b) : E) } : St E) := by
+            by_cases h2 : ArxC.tagOf (Model env) (UInt64.ofNat o) = 2
+            · have hl : ArxC.opRegs (H := Model env) t tb lo nv RB Z (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o)) =
+                  ArxC.linSegs (H := Model env) ({ t with s := t.s ++ [] } : St E) tb lo nv RB Z (UInt64.ofNat o) (UInt64.ofNat 0) := by
+                have ht0 : ({ t with s := t.s ++ [] } : St E) = t := by cases t; simp
+                rw [ht0]
+                unfold ArxC.opRegs
+                simp only [h2, show ((2 : UInt64) == 0) = false from rfl, show ((2 : UInt64) == 7) = false from rfl,
+                  show ((2 : UInt64) == 1) = false from rfl, Bool.or_false, Bool.false_eq_true, ite_false, beq_self_eq_true, ite_true]
+                rfl
+              unfold ArxC.opFast at hf
+              unfold ArxC.opOk at hop
+              simp only [h2, show ((2 : UInt64) == 0) = false from rfl, show ((2 : UInt64) == 7) = false from rfl,
+                show ((2 : UInt64) == 8) = false from rfl, show ((2 : UInt64) == 1) = false from rfl, Bool.or_false,
+                Bool.false_eq_true, ite_false, beq_self_eq_true, ite_true, Bool.and_eq_true, decide_eq_true_eq] at hf hop
+              rw [hl]
+              exact ArxCVec.linSegs_eq env t tb lo nv RB Z (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o))
+                (by omega) (by omega) (by have := hTt.le; omega) (by have := hZt.le; omega) hZt.get hRBt (by omega) hAn hro hW h2
+                (UInt64.le_iff_toNat_le.1 hf.1)
+                (fun u hu => by
+                  have h1 := allW_true _ _ hop.2 u hu
+                  simp only [Bool.and_eq_true] at h1
+                  exact ⟨hreg _ h1.1.1, allW_true _ _ hf.2 u hu⟩)
+                (wdOf env.w) 0 [] (by omega) (by omega) (by simp)
+            · exact ArxCVec.opRegs_eq env t tb lo nv RB Z (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o))
+                (by omega) (by omega) (by have := hTt.le; omega) (by have := hZt.le; omega) hZt.get hRBt (by omega) hAn hro
+                (by rw [hua, huo]; exact hA) hW hop h2 hf
+          rw [hregs]
+          congr 2
+          exact List.map_congr_left fun b hb => hbit0 b (List.mem_range.1 hb)
+        · exact pushAll_eq t _ _ _ fun b hb => hbit _ b hb
       have hnext : UInt64.ofNat o + 1 = UInt64.ofNat (o + 1) := ofNat_add o 1 (by omega)
       have hanext : UInt64.ofNat (advAt (decode env.w).ops o) + ArxC.advised (Model env) (UInt64.ofNat o) =
           UInt64.ofNat (advAt (decode env.w).ops (o + 1)) := by
@@ -568,20 +670,20 @@ section sums
 variable (env : Env E)
 
 /-- The state `regsFrom` leaves: `t0`'s list, then the register table. -/
-abbrev finS (t0 : Tok env) (rb lo nv : UInt64) : St E :=
-  { t0 with s := t0.s ++ (List.range ((ArxC.nOps (Wd env.w)).toNat * wdOf env.w)).map (tab env (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat)) }
+abbrev finS (t0 : Tok env) (ρ : List E) (lo : UInt64) : St E :=
+  { t0 with s := t0.s ++ (List.range ((ArxC.nOps (Wd env.w)).toNat * wdOf env.w)).map (tab env (xSlot ρ lo.toNat)) }
 
 /-- The register table read back: `regT` at every register of the program. -/
-theorem rbit_fin (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (rb lo nv RB : UInt64)
-    (hRB : RB.toNat = t0.s.length) (hlen : t0.s.length < 2 ^ 40) (hrb : rb.toNat + nv.toNat ≤ t0.s.length)
-    (hnv : nv.toNat < 64) (r : Nat) (hr : r < (decode env.w).inputs + (ArxC.nOps (Wd env.w)).toNat)
+theorem rbit_fin (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (tb lo nv RB : UInt64)
+    (hRB : RB.toNat = t0.s.length) (hlen : t0.s.length < 2 ^ 42) (ρ : List E) (hrb : TabAt t0.s tb nv ρ)
+    (hnv : nv.toNat ≤ 40) (r : Nat) (hr : r < (decode env.w).inputs + (ArxC.nOps (Wd env.w)).toNat)
     (b : Nat) (hb : b < wdOf env.w) :
-    (ArxC.rbit (H := Model env) (finS env t0 rb lo nv) rb lo nv RB (UInt64.ofNat r) (UInt64.ofNat b) : E) =
-      regTF (decode env.w) (posN env.w) κ0 (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat) r b := by
+    (ArxC.rbit (H := Model env) (finS env t0 ρ lo) tb lo nv RB (UInt64.ofNat r) (UInt64.ofNat b) : E) =
+      regTF (decode env.w) (posN env.w) κ0 (xSlot ρ lo.toNat) r b := by
   have hW := wdOf_pos env.w hok
   have hplen := decode_length env.w
   unfold finS
-  rw [rbit_eq env hok t0 rb lo nv RB hRB hlen hrb hnv r hr b hb]
+  rw [rbit_eq env hok t0 tb lo nv RB hRB hlen ρ hrb hnv r hr b hb]
   split
   · rename_i hrn
     rw [regTF, regT_low add zero κ0 _ _ _ _ _ r b hrn]
@@ -598,20 +700,20 @@ theorem rbit_fin (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (rb lo nv
       rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hb]
     rw [hd', hm', show (decode env.w).inputs + (r - (decode env.w).inputs) = r by omega]
 
-theorem abit_fin (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (rb lo nv : UInt64)
-    (hrb : rb.toNat + nv.toNat ≤ t0.s.length) (hnv : nv.toNat < 64) (L : List E) (a : Nat) (ha : a < 2 ^ 25) (b : Nat) :
-    (ArxC.abit (H := Model env) { t0 with s := t0.s ++ L } rb lo nv (UInt64.ofNat a) (UInt64.ofNat b) : E) =
-      xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat (posN env.w ((decode env.w).inputs + a) b) := by
+theorem abit_fin (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (tb lo nv : UInt64) (hlen : t0.s.length < 2 ^ 42)
+    (ρ : List E) (hrb : TabAt t0.s tb nv ρ) (hnv : nv.toNat ≤ 40) (L : List E) (a : Nat) (ha : a < 2 ^ 25) (b : Nat) :
+    (ArxC.abit (H := Model env) { t0 with s := t0.s ++ L } tb lo nv (UInt64.ofNat a) (UInt64.ofNat b) : E) =
+      xSlot ρ lo.toNat (posN env.w ((decode env.w).inputs + a) b) := by
   obtain ⟨hn, _⟩ := wfacts env.w hok
   obtain ⟨_, _, hin, _, _⟩ := wordsOk_sound env.w hok
-  show ArxC.xAt (H := Model env) _ rb lo nv
+  show ArxC.xAt (H := Model env) _ tb lo nv
       (ArxC.slotPos (Model env) (ArxC.nIn (Model env) + UInt64.ofNat a) (UInt64.ofNat b)) = _
   have hpa : ArxC.nIn (Model env) + UInt64.ofNat a = UInt64.ofNat ((decode env.w).inputs + a) := by
     rw [hin, ← ofNat_add _ _ (by omega), UInt64.ofNat_toNat]; rfl
-  rw [hpa, xAt_eq env _ rb lo nv _ hnv, vec_prefix _ _ _ _ hrb]
+  rw [hpa, xAt_app env t0 L tb lo nv _ (by omega) ρ hrb (by omega)]
   rfl
 
-theorem tw_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (cw : UInt64) (base : Nat → Nat → E) (γ : E) (hlen : t0.s.length < 2 ^ 40)
+theorem tw_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (cw : UInt64) (base : Nat → Nat → E) (γ : E) (hlen : t0.s.length < 2 ^ 42)
     (hcw : cw.toNat + 8 * wdOf env.w ≤ t0.s.length)
     (htw : ∀ i jj b, i < 4 → jj < 2 → b < wdOf env.w →
       t0.s.getD (cw.toNat + (2 * i + jj) * wdOf env.w + b) zero = mul (sideC γ i) (base jj b))
@@ -638,36 +740,37 @@ theorem tw_eq (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (cw : UInt64
         _ ≤ 8 * wdOf env.w := Nat.mul_le_mul_right _ (by omega)
     omega), htw _ _ _ hi hj hb]
 
-variable (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (rb lo nv RB cw : UInt64)
-  (hRB : RB.toNat = t0.s.length) (hlen : t0.s.length < 2 ^ 40) (hrb : rb.toNat + nv.toNat ≤ t0.s.length)
-  (hnv : nv.toNat < 64) (base : Nat → Nat → E) (γ : E) (hcw : cw.toNat + 8 * wdOf env.w ≤ t0.s.length)
+variable (hok : ArxC.wordsOk (Wd env.w) = true) (t0 : Tok env) (tb lo nv RB Z cw : UInt64)
+  (hRB : RB.toNat = t0.s.length) (hlen : t0.s.length < 2 ^ 42) (ρ : List E) (hrb : TabAt t0.s tb nv ρ)
+  (hnv : nv.toNat ≤ 40) (hZ : ZeroAt t0.s Z (wdOf env.w)) (hlo : lo.toNat < 2 ^ 42)
+  (base : Nat → Nat → E) (γ : E) (hcw : cw.toNat + 8 * wdOf env.w ≤ t0.s.length)
   (htw : ∀ i jj b, i < 4 → jj < 2 → b < wdOf env.w →
     t0.s.getD (cw.toNat + (2 * i + jj) * wdOf env.w + b) zero = mul (sideC γ i) (base jj b))
 
 include hok hRB hlen hrb hnv in
 theorem rbitU (r : UInt64) (hr : r.toNat < (decode env.w).inputs + (ArxC.nOps (Wd env.w)).toNat)
     (b : Nat) (hb : b < wdOf env.w) :
-    (ArxC.rbit (H := Model env) (finS env t0 rb lo nv) rb lo nv RB r (UInt64.ofNat b) : E) =
-      regTF (decode env.w) (posN env.w) κ0 (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat) r.toNat b := by
-  rw [← rbit_fin env hok t0 rb lo nv RB hRB hlen hrb hnv r.toNat hr b hb, UInt64.ofNat_toNat]
+    (ArxC.rbit (H := Model env) (finS env t0 ρ lo) tb lo nv RB r (UInt64.ofNat b) : E) =
+      regTF (decode env.w) (posN env.w) κ0 (xSlot ρ lo.toNat) r.toNat b := by
+  rw [← rbit_fin env hok t0 tb lo nv RB hRB hlen ρ hrb hnv r.toNat hr b hb, UInt64.ofNat_toNat]
 
-include hok hrb hnv in
+include hok hlen hrb hnv in
 theorem carry_fin (a : Nat) (ha : a < 2 ^ 25) (b : Nat) (hb : b < 2 ^ 64) :
-    (ArxC.carry (H := Model env) (finS env t0 rb lo nv) rb lo nv (UInt64.ofNat a) (UInt64.ofNat b) : E) =
-      carryG zero (fun b => xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat (posN env.w ((decode env.w).inputs + a) b)) b := by
-  rw [carry_eq env _ rb lo nv a b hb]
+    (ArxC.carry (H := Model env) (finS env t0 ρ lo) tb lo nv (UInt64.ofNat a) (UInt64.ofNat b) : E) =
+      carryG zero (fun b => xSlot ρ lo.toNat (posN env.w ((decode env.w).inputs + a) b)) b := by
+  rw [carry_eq env _ tb lo nv a b hb]
   unfold carryG
   split
   · rfl
-  · exact abit_fin env hok t0 rb lo nv hrb hnv _ a ha _
+  · exact abit_fin env hok t0 tb lo nv hlen ρ hrb hnv _ a ha _
 
 include hok hRB hlen hrb hnv hcw htw in
 /-- **An advised op's term in `runSum` is `kSum` of its constraint sides** in the run. -/
 theorem opTerm_eq {o : Nat} (ho : o < (ArxC.nOps (Wd env.w)).toNat) (hadv : (opAt env.w o).advised = true) :
-    (ArxC.opTerm (H := Model env) (finS env t0 rb lo nv) rb lo nv RB cw (UInt64.ofNat o)
+    (ArxC.opTerm (H := Model env) (finS env t0 ρ lo) tb lo nv RB cw (UInt64.ofNat o)
         (UInt64.ofNat (advAt (decode env.w).ops o)) : E) =
       kSum (w := wdOf env.w) base γ (advAt (decode env.w).ops o)
-        (runSide (decode env.w) (posN env.w) κ0 (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat) o) := by
+        (runSide (decode env.w) (posN env.w) κ0 (xSlot ρ lo.toNat) o) := by
   obtain ⟨hn, hN, _, _, _, _, hops, _⟩ := wfacts env.w hok
   obtain ⟨_, hwf, hin, _, _⟩ := wordsOk_sound env.w hok
   have hW := wdOf_pos env.w hok
@@ -683,10 +786,10 @@ theorem opTerm_eq {o : Nat} (ho : o < (ArxC.nOps (Wd env.w)).toNat) (hadv : (opA
     rw [UInt64.toNat_and, u_ofNat (by omega), show (1 : UInt64).toNat = 1 from rfl, Nat.and_one_is_mod]
   have hj2 : (UInt64.ofNat (advAt (decode env.w).ops o) &&& 1).toNat < 2 := by rw [hj]; omega
   have tw := tw_eq env hok t0 cw base γ hlen hcw htw
-  have rU := rbitU env hok t0 rb lo nv RB hRB hlen hrb hnv
-  have cF := carry_fin env hok t0 rb lo nv hrb hnv (advAt (decode env.w).ops o) (by omega)
-  have aF := abit_fin env hok t0 rb lo nv hrb hnv
-    ((List.range ((ArxC.nOps (Wd env.w)).toNat * wdOf env.w)).map (tab env (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat)))
+  have rU := rbitU env hok t0 tb lo nv RB hRB hlen ρ hrb hnv
+  have cF := carry_fin env hok t0 tb lo nv hlen ρ hrb hnv (advAt (decode env.w).ops o) (by omega)
+  have aF := abit_fin env hok t0 tb lo nv hlen ρ hrb hnv
+    ((List.range ((ArxC.nOps (Wd env.w)).toNat * wdOf env.w)).map (tab env (xSlot ρ lo.toNat)))
     (advAt (decode env.w).ops o) (by omega)
   unfold ArxC.opTerm runSide
   rw [decode_getD env.w o ho]
@@ -827,15 +930,15 @@ noncomputable def opTermS (sk kv1 : UInt64) (o : Nat) : E :=
   if ((decode env.w).ops.getD o (.copy 0)).advised then
     mul (eqTab (vec t0.s sk.toNat kv1.toNat) (advAt (decode env.w).ops o / 2))
       (kSum (w := wdOf env.w) base γ (advAt (decode env.w).ops o)
-        (runSide (decode env.w) (posN env.w) κ0 (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat) o))
+        (runSide (decode env.w) (posN env.w) κ0 (xSlot ρ lo.toNat) o))
   else zero
 
-include hok hRB hlen hrb hnv hcw htw in
+include hok hRB hlen hrb hnv hZ hlo hcw htw in
 theorem opsSum_eq (sk kv1 : UInt64) (hsk : sk.toNat + kv1.toNat ≤ t0.s.length) :
     ∀ k o, (ArxC.nOps (Wd env.w)).toNat - o = k → o ≤ (ArxC.nOps (Wd env.w)).toNat →
-      (ArxC.opsSum (H := Model env) (finS env t0 rb lo nv) rb lo nv RB cw sk kv1 (UInt64.ofNat o)
-          (UInt64.ofNat (advAt (decode env.w).ops o)) (sumTo (opTermS env t0 rb lo nv base γ sk kv1) o) : E) =
-        sumTo (opTermS env t0 rb lo nv base γ sk kv1) (ArxC.nOps (Wd env.w)).toNat := by
+      (ArxC.opsSum (H := Model env) (finS env t0 ρ lo) tb lo nv RB Z cw sk kv1 (UInt64.ofNat o)
+          (UInt64.ofNat (advAt (decode env.w).ops o)) (sumTo (opTermS env t0 lo ρ base γ sk kv1) o) : E) =
+        sumTo (opTermS env t0 lo ρ base γ sk kv1) (ArxC.nOps (Wd env.w)).toNat := by
   obtain ⟨hn, hN, _⟩ := wfacts env.w hok
   intro k
   induction k with
@@ -866,13 +969,34 @@ theorem opsSum_eq (sk kv1 : UInt64) (hsk : sk.toNat + kv1.toNat ≤ t0.s.length)
         u_ofNat (by omega), u_ofNat (by rw [hadv]; split <;> omega), hadv]
       change _ + (ArxC.advised (Wd env.w) (UInt64.ofNat o)).toNat = _
       rw [h1]
-    have hacc : (if ArxC.advised (Model env) (UInt64.ofNat o) == 0 then (sumTo (opTermS env t0 rb lo nv base γ sk kv1) o : Model env)
-        else ArxC.Ops.add (H := Model env) (sumTo (opTermS env t0 rb lo nv base γ sk kv1) o)
-          (ArxC.Ops.mul (H := Model env) (ArxC.Ops.eqIdx (H := Model env) (finS env t0 rb lo nv) sk kv1 (UInt64.ofNat (advAt (decode env.w).ops o) >>> 1))
-            (ArxC.opTerm (H := Model env) (finS env t0 rb lo nv) rb lo nv RB cw (UInt64.ofNat o)
+    have hV : (if ArxC.opFast (H := Model env) lo nv (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o)) = true then
+          ArxC.opTermV (H := Model env) (finS env t0 ρ lo) tb lo nv RB Z cw (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o))
+        else ArxC.opTerm (H := Model env) (finS env t0 ρ lo) tb lo nv RB cw (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o)) : Model env) =
+        ArxC.opTerm (H := Model env) (finS env t0 ρ lo) tb lo nv RB cw (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o)) := by
+      split
+      · rename_i hf
+        have hW := wdOf_pos env.w hok
+        have hNw : (ArxC.nOps (Wd env.w)).toNat * wdOf env.w ≤ 2 ^ 24 * 64 := Nat.mul_le_mul (by omega) hW.2
+        have hlF : (finS env t0 ρ lo).s.length = t0.s.length + (ArxC.nOps (Wd env.w)).toNat * wdOf env.w := by simp [finS]
+        have huo : (UInt64.ofNat o).toNat = o := u_ofNat (by omega)
+        have hua : (UInt64.ofNat (advAt (decode env.w).ops o)).toNat = advAt (decode env.w).ops o := u_ofNat (by omega)
+        have hZF := hZ.app ((List.range ((ArxC.nOps (Wd env.w)).toNat * wdOf env.w)).map (tab env (xSlot ρ lo.toNat)))
+        have hoW : o * wdOf env.w ≤ (ArxC.nOps (Wd env.w)).toNat * wdOf env.w := Nat.mul_le_mul_right _ (by omega)
+        exact ArxCVec.opTermV_eq env (finS env t0 ρ lo) tb lo nv RB Z (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o))
+          hnv hlo (by rw [hlF]; have := hrb.le; omega) (by rw [hlF]; have := hZ.le; omega) hZF.get
+          (by rw [hlF, huo, hRB]; omega) (by rw [hlF]; omega) (nAdv_small env.w hok)
+          (by rw [huo]; change (ArxC.nIn (Wd env.w)).toNat + o < _; omega) (by rw [hua, huo]; exact hA) hW cw
+          (by rw [hlF]; omega) ((wfacts env.w hok).2.2.2.2.2.2.1 o hoN) hf
+      · rfl
+    have hacc : (if ArxC.advised (Model env) (UInt64.ofNat o) == 0 then (sumTo (opTermS env t0 lo ρ base γ sk kv1) o : Model env)
+        else ArxC.Ops.add (H := Model env) (sumTo (opTermS env t0 lo ρ base γ sk kv1) o)
+          (ArxC.Ops.mul (H := Model env) (ArxC.Ops.eqIdx (H := Model env) (finS env t0 ρ lo) sk kv1 (UInt64.ofNat (advAt (decode env.w).ops o) >>> 1))
+            (if ArxC.opFast (H := Model env) lo nv (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o)) = true then
+              ArxC.opTermV (H := Model env) (finS env t0 ρ lo) tb lo nv RB Z cw (UInt64.ofNat o) (UInt64.ofNat (advAt (decode env.w).ops o))
+            else ArxC.opTerm (H := Model env) (finS env t0 ρ lo) tb lo nv RB cw (UInt64.ofNat o)
               (UInt64.ofNat (advAt (decode env.w).ops o))))) =
-        sumTo (opTermS env t0 rb lo nv base γ sk kv1) (o + 1) := by
-      show _ = add (sumTo (opTermS env t0 rb lo nv base γ sk kv1) o) (opTermS env t0 rb lo nv base γ sk kv1 o)
+        sumTo (opTermS env t0 lo ρ base γ sk kv1) (o + 1) := by
+      show _ = add (sumTo (opTermS env t0 lo ρ base γ sk kv1) o) (opTermS env t0 lo ρ base γ sk kv1 o)
       unfold opTermS
       rw [decode_getD env.w o hoN]
       by_cases ha : (opAt env.w o).advised = true
@@ -882,7 +1006,7 @@ theorem opsSum_eq (sk kv1 : UInt64) (hsk : sk.toNat + kv1.toNat ≤ t0.s.length)
           rw [h1, if_pos ha] at this; omega
         rw [hb, if_pos ha]
         simp only [Bool.false_eq_true, ite_false]
-        rw [opTerm_eq env hok t0 rb lo nv RB cw hRB hlen hrb hnv base γ hcw htw hoN ha, eqIdx_m]
+        rw [hV, opTerm_eq env hok t0 tb lo nv RB cw hRB hlen ρ hrb hnv base γ hcw htw hoN ha, eqIdx_m]
         rw [vec_prefix _ _ _ _ hsk]
         congr 3
         rw [UInt64.toNat_shiftRight, u_ofNat (by omega), show (1 : UInt64).toNat % 64 = 1 from rfl, Nat.shiftRight_eq_div_pow, Nat.pow_one]
@@ -896,13 +1020,13 @@ theorem opsSum_eq (sk kv1 : UInt64) (hsk : sk.toNat + kv1.toNat ≤ t0.s.length)
     rw [hacc, hnext, hanext]
     exact ih (o + 1) (by omega) (by omega)
 
-include hok hRB hlen hrb hnv hcw htw in
+include hok hRB hlen hrb hnv hZ hlo hcw htw in
 /-- **`runSum` after `regsFrom` is `ArxCSlots.runF`** of the decoded program over the slot
-`xSlot ρ lo` (`ρ` the `nv` entries from `rb`), at the constraint point `s` (the `kv1` entries
+`xSlot ρ lo` (`ρ` laid out as `eq(ρ, ·)` from `tb`), at the constraint point `s` (the `kv1` entries
 from `sk`), with the side tables at `cw`. -/
 theorem runSum_run (sk kv1 : UInt64) (hsk : sk.toNat + kv1.toNat ≤ t0.s.length) :
-    (ArxC.runSum (H := Model env) (finS env t0 rb lo nv) rb lo nv RB cw sk kv1 : E) =
-      runF (decode env.w) (posN env.w) base γ (vec t0.s sk.toNat kv1.toNat) (xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat) := by
+    (ArxC.runSum (H := Model env) (finS env t0 ρ lo) tb lo nv RB Z cw sk kv1 : E) =
+      runF (decode env.w) (posN env.w) base γ (vec t0.s sk.toNat kv1.toNat) (xSlot ρ lo.toNat) := by
   obtain ⟨hn, hN, hQ, _, _, _, _, houts⟩ := wfacts env.w hok
   obtain ⟨_, hwf, hin, _, hout⟩ := wordsOk_sound env.w hok
   have hW := wdOf_pos env.w hok
@@ -911,20 +1035,45 @@ theorem runSum_run (sk kv1 : UInt64) (hsk : sk.toNat + kv1.toNat ≤ t0.s.length
     rw [← advAt_length, decode_length]
     unfold advAt
     exact Nat.le_trans (List.length_filter_le _ _) (by rw [List.length_take]; exact Nat.min_le_left _ _)
-  have h0 : (ArxC.opsSum (H := Model env) (finS env t0 rb lo nv) rb lo nv RB cw sk kv1 0 0 ArxC.zero : E) =
-      sumTo (opTermS env t0 rb lo nv base γ sk kv1) (ArxC.nOps (Wd env.w)).toNat :=
-    opsSum_eq env hok t0 rb lo nv RB cw hRB hlen hrb hnv base γ hcw htw sk kv1 hsk (ArxC.nOps (Wd env.w)).toNat 0 (by omega) (by omega)
+  have h0 : (ArxC.opsSum (H := Model env) (finS env t0 ρ lo) tb lo nv RB Z cw sk kv1 0 0 ArxC.zero : E) =
+      sumTo (opTermS env t0 lo ρ base γ sk kv1) (ArxC.nOps (Wd env.w)).toNat :=
+    opsSum_eq env hok t0 tb lo nv RB Z cw hRB hlen ρ hrb hnv hZ hlo base γ hcw htw sk kv1 hsk (ArxC.nOps (Wd env.w)).toNat 0
+      (by omega) (by omega)
+  have hNw : (ArxC.nOps (Wd env.w)).toNat * wdOf env.w ≤ 2 ^ 24 * 64 := Nat.mul_le_mul (by omega) hW.2
+  have hlF : (finS env t0 ρ lo).s.length = t0.s.length + (ArxC.nOps (Wd env.w)).toNat * wdOf env.w := by simp [finS]
+  have hZF := hZ.app ((List.range ((ArxC.nOps (Wd env.w)).toNat * wdOf env.w)).map (tab env (xSlot ρ lo.toNat)))
   unfold ArxC.runSum runF fSum
   rw [add_def, h0]
   have hdl := decode_length env.w
   rw [hdl]
   congr 1
-  rw [sum_eq]
-  simp only [nOut_m, nAdv_m, nIn_m, outReg_m, wOf_m]
-  rw [hout]
+  rw [sum_eq, show (ArxC.nOut (Model env)).toNat = (decode env.w).outputs.length from hout.symm]
   refine sumTo_congr _ fun q hq => ?_
   have hq' : q < 2 ^ 24 := by
-    omega
+    rw [hout] at hq; omega
+  have hoq := houts q (by simpa [decode] using hq)
+  have hoq' : (ArxC.outReg (Wd env.w) (UInt64.ofNat q)).toNat < (decode env.w).inputs + (ArxC.nOps (Wd env.w)).toNat := by
+    have := UInt64.lt_iff_toNat_lt.1 hoq
+    rw [u_add (by omega)] at this
+    rw [hin]; exact this
+  have hOV := ArxCVec.outV_eq env (finS env t0 ρ lo) tb lo nv RB Z (ArxC.nOps (Model env)) hnv hlo
+    (by rw [hlF]; have := hrb.le; omega) (by rw [hlF]; have := hZ.le; omega) hZF.get (by rw [hlF, hRB]; exact Nat.le_refl _)
+    (by rw [hlF]; omega) (nAdv_small env.w hok) (by change (ArxC.nIn (Wd env.w)).toNat + (ArxC.nOps (Wd env.w)).toNat < _; omega)
+    hW cw (by rw [hlF]; omega) ((ArxC.nAdv (Model env) + UInt64.ofNat q) &&& 1)
+    (ArxC.nIn (Model env) + ArxC.nAdv (Model env) + UInt64.ofNat q) (ArxC.outReg (Model env) (UInt64.ofNat q))
+    (by rw [UInt64.toNat_and]; exact Nat.lt_of_le_of_lt Nat.and_le_right (by decide))
+    (by
+      have h3 : (ArxC.nIn (Model env) + ArxC.nAdv (Model env) + UInt64.ofNat q).toNat =
+          (decode env.w).inputs + (decode env.w).adviceWords + q := by
+        change (ArxC.nIn (Wd env.w) + ArxC.nAdv (Wd env.w) + UInt64.ofNat q).toNat = _
+        rw [u_add (by rw [u_add (by rw [hA]; omega), hA, u_ofNat (by omega)]; omega), u_add (by rw [hA]; omega), hA,
+          u_ofNat (by omega), hin]
+      rw [h3]; omega)
+    (by change (ArxC.outReg (Wd env.w) (UInt64.ofNat q)).toNat < (ArxC.nIn (Wd env.w)).toNat + (ArxC.nOps (Wd env.w)).toNat
+        rw [← hin]; exact hoq')
+  dsimp only at hOV ⊢
+  rw [hOV]
+  simp only [nOut_m, nAdv_m, nIn_m, outReg_m, wOf_m]
   have hk : ArxC.nAdv (Wd env.w) + UInt64.ofNat q = UInt64.ofNat ((decode env.w).adviceWords + q) := by
     apply UInt64.toNat_inj.1
     rw [u_add (by rw [hA, u_ofNat (by omega)]; omega), hA, u_ofNat (by omega), u_ofNat (by omega)]
@@ -943,15 +1092,8 @@ theorem runSum_run (sk kv1 : UInt64) (hsk : sk.toNat + kv1.toNat ≤ t0.s.length
   · unfold kSum
     refine sumTo_congr _ fun b hb => ?_
     change b < wdOf env.w at hb
-    have hoq := houts q (by simpa [decode] using hq)
-    have hoq' : (ArxC.outReg (Wd env.w) (UInt64.ofNat q)).toNat < (decode env.w).inputs + (ArxC.nOps (Wd env.w)).toNat := by
-      have := UInt64.lt_iff_toNat_lt.1 hoq
-      rw [u_add (by omega)] at this
-      rw [hin]; exact this
     rw [tw_eq env hok t0 cw base γ hlen hcw htw _ 2 _ (by decide) (by rw [hj]; omega) b hb, hj,
-      rbitU env hok t0 rb lo nv RB hRB hlen hrb hnv _ hoq' b hb, xAt_eq env _ rb lo nv _ hnv]
-    simp only [finS]
-    rw [vec_prefix _ _ _ _ hrb]
+      rbitU env hok t0 tb lo nv RB hRB hlen ρ hrb hnv _ hoq' b hb, xAt_app env t0 _ tb lo nv _ (by omega) ρ hrb (by omega)]
     have hgo : (decode env.w).outputs.getD q 0 = (ArxC.outReg (Wd env.w) (UInt64.ofNat q)).toNat := by
       simp [decode, List.getD_eq_getElem?_getD, show q < (ArxC.nOut (Wd env.w)).toNat by simpa [decode] using hq]
     simp only [runOut, hgo, sideC, sel3, tri, show ((2 : UInt64).toNat = 0) = False by decide,
@@ -972,26 +1114,27 @@ theorem xSlot_sum (ρ : List E) (lo P : Nat) :
   · rw [if_neg (by omega)]
     exact (sumTo_eq_zero _ fun j _ => by rw [if_neg (by omega), mul_zero]).symm
 
-include hok hRB hlen hrb hnv hcw htw in
+include hok hRB hlen hrb hnv hZ hlo hcw htw in
 /-- **The slot weight run equals the weights at `ρ`**: for a statement the compiled `wordsOk`
 accepts, the positions check's weight `runSum` after `regsFrom` over the sub-slot at `lo` with
 `nv` variables is `Σ_{pos < 2^nv} eq(ρ, pos) Wt(lo + pos)`, `Wt` the slot weight of
 `ArxCSlots` for the decoded program at the receiver's slot positions, the bit weights `base`
 and `γ` of the side tables at `cw`, and the constraint point `s` (the `kv1` entries from `sk`).
-Hypotheses: the scratch list's layout (`ρ`, `s` and the side tables below its end, which
-`ArxC.receive` pushes before the call: `ArxCSlotsRun` takes them as given), `nv < 64`. -/
+Hypotheses: the scratch list's layout (the table of `eq(ρ, ·)` at `tb`, `w` zeros at `Z`, `s` and
+the side tables below its end, which `ArxC.receive` pushes before the call and
+`ArxCPosTail.pos_tail` discharges), `nv ≤ 40`, `lo < 2^42`. -/
 theorem runSum_eq (sk kv1 : UInt64) (hsk : sk.toNat + kv1.toNat ≤ t0.s.length) :
-    (ArxC.runSum (H := Model env) (ArxC.regsFrom (H := Model env) t0 rb lo nv RB 0 0) rb lo nv RB cw sk kv1 : E) =
-      sumTo (fun pos => mul (eqTab (vec t0.s rb.toNat nv.toNat) pos)
+    (ArxC.runSum (H := Model env) (ArxC.regsFrom (H := Model env) t0 tb lo nv RB Z 0 0) tb lo nv RB Z cw sk kv1 : E) =
+      sumTo (fun pos => mul (eqTab ρ pos)
         (Wt (decode env.w) (posN env.w) base γ (vec t0.s sk.toNat kv1.toNat) (lo.toNat + pos))) (2 ^ nv.toNat) := by
   obtain ⟨_, hwf, _⟩ := wordsOk_sound env.w hok
-  rw [regsFrom_eq env hok t0 rb lo nv RB hRB hlen hrb hnv]
-  have h := runSum_run env hok t0 rb lo nv RB cw hRB hlen hrb hnv base γ hcw htw sk kv1 hsk
+  rw [regsFrom_eq env hok t0 tb lo nv RB Z hRB hlen ρ hrb hZ hnv hlo]
+  have h := runSum_run env hok t0 tb lo nv RB Z cw hRB hlen ρ hrb hnv hZ hlo base γ hcw htw sk kv1 hsk
   unfold finS at h
   rw [h]
-  have hlen' : (vec t0.s rb.toNat nv.toNat).length = nv.toNat := by simp [vec]
-  have hX : xSlot (vec t0.s rb.toNat nv.toNat) lo.toNat = fun P =>
-      sumTo (fun j => mul (eqTab (vec t0.s rb.toNat nv.toNat) j) (if P = lo.toNat + j then one else zero)) (2 ^ nv.toNat) := by
+  have hlen' : ρ.length = nv.toNat := hrb.len
+  have hX : xSlot ρ lo.toNat = fun P =>
+      sumTo (fun j => mul (eqTab ρ j) (if P = lo.toNat + j then one else zero)) (2 ^ nv.toNat) := by
     funext P; rw [xSlot_sum, hlen']
   rw [hX, runF_sum]
   exact sumTo_congr _ fun j _ => by rw [Wt_eq _ _ _ _ _ hwf]
