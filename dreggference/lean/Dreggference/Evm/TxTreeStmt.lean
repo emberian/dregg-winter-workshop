@@ -682,13 +682,21 @@ records), the accesses (`KeyTree.acc` is `evs`) and the ending, gas, refund and 
 composed result. The recorded run of a transaction is an instance on its own pre-state. The
 theorem that discharges it on every such state is not built. Built so far: each path frame's
 environment is a function of its published words (`CallTree.keyStmt`, entry storage from the
-record reads, `SymLoads.Tree.run_store`), and every instruction a frame runs, except a child's
-entry, settlement and resumption, reads the world's state only at the keys `Tree.acc` records, in
-any original state (`CallTreeSwap.stepCore_reState`, `effStep_sstore_reState`, `effRun_reState`,
-`extcopy_reState`, `CallTreeAcc.step_swap`). Still to build: those three steps; the induction over
-`Tree` and `KeyTree` from them (two states on which the accesses replay run the tree alike); and
-each frame's gas as a word its circuit constrains (`SymGas.Tree.meter` over every node), which the
-path circuits do not yet do (`LowerStatement`). -/
+record reads, `SymLoads.Tree.run_store`); every instruction a frame runs reads the world's state
+only at the keys `Tree.acc` records, in any original state (`CallTreeSwap.stepCore_reState`,
+`effStep_sstore_reState`, `effRun_reState`, `extcopy_reState`, `CallTreeAcc.step_swap`), halts
+alike on every state (`stepCore_error_reState`), and a child's entry, settlement and resumption
+read it only at the transfer's accounts and the recipient's existence (`enter_re`,
+`enter_run_re`, `settle_re`, `resumeCaller_re`); and one frame's induction
+(`CallTreeSwap.Tree.acc_re`): two states on which a shaped, linked frame's accesses replay, with
+children that run alike (`ChildRe`), give the same accesses, links and result but for the
+world's state, the original words at the root by `origAt_of_replays`. Still to build: the
+induction over `KeyTree` (`ChildRe` from the children's statements: a path statement's entry
+storage at `keyLoads` as reads of the accesses, a basic-block frame's whole-storage environment,
+and the recipient's existence at each settlement, which the view does not show); the root's
+entry states on two admitted states; and each frame's gas as a word its circuit constrains
+(`SymGas.Tree.meter` over every node), which the path circuits do not yet do (`LowerStatement`).
+Without the meter the induction reduces `hdet` to one state, never to none. -/
 theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} {code : ByteArray}
     {A : Transaction.Admitted → Prop} {evs : List Acc} {o : RootEnd} (hsg : block.rules.stateGas = none)
     (T : KeyTree) (hacc : T.Accepted)
