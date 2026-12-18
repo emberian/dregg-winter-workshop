@@ -356,7 +356,22 @@ qAx certificates of epoch 1117 (644 voters, all signing unless noted), 16 thread
 | `q128` Keccak common128 Offchain | 56,672 | 0.62-0.71 s | 513,760 | 52-80 ms |
 | `q128` Keccak common128 Chain | 56,672 | 1.00-1.10 s | 302,952 | 54-73 ms |
 | `q128` TurboSHAKE common128 Chain | 56,672 | 0.90-1.07 s | 250,920 | 64-75 ms |
+| after the wiring prover's second step (bf71b51a9), quiet box (load 1-4): `q128` Keccak common128 Offchain | 56,672 | 0.34-0.40 s | 513,760 | 33-34 ms |
+| same, Chain | 56,672 | 0.53-0.60 s | 302,952 | 33-34 ms |
+| same, `q128` TurboSHAKE Chain | 56,672 | 0.55-0.58 s | 250,920 | 36-38 ms |
+| same, `ax192` Keccak common128 Offchain | 293,020 | 1.78-2.03 s | 675,216 | 0.15-0.16 s |
 | robust: 19 voters send nothing, 21 a changed vote (each group under 1/5 of stake); 604 included at 60.00%; 4/5 refused | 274,820 | 8.9 s | 357,336 | 0.27 s |
+
+Binary Jolt (bdc5117, its `lean-agg` guest, 644 leanXMSS at leanVM 0d52495's parameters) on the
+same box: 2.11 and 2.85 s at 16 threads, 2.40 s at 24 (load 8-9), 482,504 B, verify 3.7-5.7 ms,
+5.79 M cycles and 81,523 Keccak calls. Interleaved rounds at load 17-25 (`r11-inter.log`): leanVM
+0.58-1.13 s, Binary Jolt 1.99-5.50 s, ours 0.43-0.56 s for 644 `q128` votes.
+
+Latency after the quorum's last vote: of the 0.53-0.60 s `q128` Chain proof, only the vote tracing,
+the call layout and the GKR's bitsliced trace (50-60 ms) need nothing but the votes and can run as
+they arrive. The commitment is one Reed-Solomon codeword of the whole table, and the GKR layers,
+wiring and opening follow its challenges, so about 0.48 s remains after the last vote: two to three
+200 ms slots.
 
 One core, `ax192` Keccak common128 Offchain (before 450818ca7): 11.05 s, of which the GKR, commitment
 and opening 8.28 s (28 us a permutation) and the wiring 2.62 s. The GPU path (hbox, RX 6750 XT, proof
