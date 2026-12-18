@@ -39,7 +39,7 @@
 //! and `prefix(z, n) = sum_{l < n} eq(z, l)` ([`Layout::terms`]; Lean `Dsig.Spine.Tiling`). The
 //! claim batch ([`crate::claim_batch`]) proves these linear claims on `W`.
 
-use dsig_binfield::BinExt;
+use dsig_binfield::{BinExt, ChallengeField};
 use dsig_field::par;
 
 use crate::claim_batch::{ClaimView, Term};
@@ -473,12 +473,12 @@ impl Layout {
     }
 
     /// The table point at which the table's extension equals the segment's extension at `point`.
-    pub fn lift(&self, id: SegId, point: &[BinExt]) -> Vec<BinExt> {
+    pub fn lift<E: ChallengeField>(&self, id: SegId, point: &[E]) -> Vec<E> {
         let s = &self.segments[id.0];
         assert_eq!(point.len(), s.vars, "one coordinate per segment variable");
         let sel = s.offset_bits >> s.vars;
         let mut z = point.to_vec();
-        z.extend((0..self.bit_vars - s.vars).map(|i| BinExt::from_bit((sel >> i) & 1 == 1)));
+        z.extend((0..self.bit_vars - s.vars).map(|i| if (sel >> i) & 1 == 1 { E::ONE } else { E::ZERO }));
         z
     }
 

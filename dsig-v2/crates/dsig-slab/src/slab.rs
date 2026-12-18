@@ -9,14 +9,15 @@
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState, BoundStatement};
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::merkle::DigestWidth;
-use dsig_binfield::{BinExt, BinTarget, BinTranscript, Destination};
+use dsig_binfield::{BinExt, BinTarget, BinTranscript, ChallengeField, Destination};
 use dsig_field::rng::XofRng;
 
 use crate::claim_batch::{BoundClaims, ClaimBatchError, ClaimBatchProof, prove_claim_batch_bound_in, verify_claim_batch_bound_in};
 use crate::layout::{Layout, PaddingError, SegId};
 
-/// `P~(z) = v` on the whole logical table (`z.len() == layout.bit_vars()`).
-pub type Claim = (Vec<BinExt>, BinExt);
+/// `P~(z) = v` on the whole logical table (`z.len() == layout.bit_vars()`), over the challenge
+/// field `E`.
+pub type Claim<E = BinExt> = (Vec<E>, E);
 
 const LABEL_LAYOUT: &[u8] = b"dsig-spine/layout";
 const LABEL_STATEMENT: &[u8] = b"dsig-spine/statement";
@@ -134,22 +135,22 @@ impl Bits<'_> {
     }
 }
 
-/// The proving half of a coprocessor.
-pub trait CoProver {
+/// The proving half of a coprocessor, over the challenge field `E`.
+pub trait CoProver<E: ChallengeField = BinExt> {
     type Proof;
     type Error;
     /// Run on `t`, which has absorbed the table's root, and return the proof together with the
     /// claims on the table that it reduces to. Must absorb everything [`CoVerifier::verify`] does.
-    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(Self::Proof, Vec<Claim>), Self::Error>;
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(Self::Proof, Vec<Claim<E>>), Self::Error>;
 }
 
-/// The verifying half of a coprocessor.
-pub trait CoVerifier {
+/// The verifying half of a coprocessor, over the challenge field `E`.
+pub trait CoVerifier<E: ChallengeField = BinExt> {
     type Proof;
     type Error;
     /// Replay the prover's transcript. If every returned claim is true of the committed table,
     /// the coprocessor's relation holds on its segments up to its own soundness error.
-    fn verify(&self, layout: &Layout, proof: &Self::Proof, t: &mut BinTranscript) -> Result<Vec<Claim>, Self::Error>;
+    fn verify(&self, layout: &Layout, proof: &Self::Proof, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, Self::Error>;
 }
 
 /// The root, the claim batch (with two claims or more) and the one `BinPcs` opening.
