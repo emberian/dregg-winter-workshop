@@ -292,6 +292,27 @@ theorem run_lane {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHand
 
 /-! ## Runs that succeed: their writes -/
 
+theorem extByteAt_none : ∀ (log : List (Nat × Nat × MemWidth × E)) (i j : Nat),
+    (∀ p ∈ log.map (fun e => (e.1, e.2.1, e.2.2.1)),
+      ¬ (p.1 = i ∧ p.2.1 ≤ j ∧ j < p.2.1 + p.2.2.bytes.toNat)) →
+    extByteAt log i j = none
+  | [], _, _, _ => rfl
+  | (i', o, w, v) :: l, i, j, h => by
+    simp only [extByteAt]
+    rw [if_neg (h (i', o, w) List.mem_cons_self)]
+    exact extByteAt_none l i j fun p hp => h p (List.mem_cons_of_mem _ hp)
+
+/-- A first-region byte no store covers is the entry's: the known byte or the input byte. -/
+theorem input_cell_unwritten (cx : Ctx) (final : St) (j : Nat)
+    (hj : ∀ p ∈ writes final, ¬ (p.1 ≤ j ∧ j < p.1 + p.2.bytes.toNat)) :
+    final.cell cx .input j = inputByte cx j := by
+  have hn : Log.byteAt final.input j = none :=
+    byteAt_none _ j fun p hp => hj p ((mem_uniqInto p [] _).mpr (Or.inr hp))
+  simp only [St.cell, hn]
+  unfold inputByte
+  cases lookup cx.known j <;> rfl
+
+
 /-- The region, offset and width of each store into a further input region, without repeats. -/
 def extWrites (final : St) : List (Nat × Nat × MemWidth) :=
   uniqInto [] (final.ext.map fun e => (e.1, e.2.1, e.2.2.1))
@@ -325,7 +346,9 @@ and written regions (`hc`), and public words and a witness satisfying it (`hsat`
 public words are the path's atoms on the space (`hin`): trjitt's machine halts successfully
 from `spaceVm` with register 0 the first output, the path's units spent, byte `i` of the
 `m`-th store into the first region (`writes`) byte `i` of output `m + 1`, and byte `i` of the
-`m`-th store into a further region (`extWrites`) byte `i` of output `|writes| + m + 1`.
+`m`-th store into a further region (`extWrites`) byte `i` of output `|writes| + m + 1`; every byte of the
+first region no store covers, and every byte of a further region no store into that region
+covers, is the input space's byte at its offset, as the runtime entered the run.
 
 Who discharges the hypotheses: as in `run_lowerPath`. -/
 theorem run_lowerWrites {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
@@ -355,10 +378,15 @@ theorem run_lowerWrites {image : LoadedElf} {prog : VerifiedProgram} {sys : Sysc
         ((out.mem.extRegions[(extWrites final)[m].1]!).data.get!
             ((extWrites final)[m].2.1 + i)).toBitVec =
           (((writeSpec (runCtx image prog sh known) final conds).outputs pubIo).getD
-            ((writes final).length + m + 1) 0#64).extractLsb' (8 * i) 8) := by
+            ((writes final).length + m + 1) 0#64).extractLsb' (8 * i) 8) ∧
+      (∀ j, j < sh.first.size → (∀ p ∈ writes final, ¬ (p.1 ≤ j ∧ j < p.1 + p.2.bytes.toNat)) →
+        out.mem.input.data.get! j = space.get! j) ∧
+      (∀ r (hr : r < sh.rest.size) j, j < sh.rest[r].size →
+        (∀ p ∈ extWrites final, ¬ (p.1 = r ∧ p.2.1 ≤ j ∧ j < p.2.1 + p.2.2.bytes.toNat)) →
+        (out.mem.extRegions[r]!).data.get! j = space.get! (sh.rest[r].off + j)) := by
   obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hsat (spaceEnv prog space) rfl hin
   obtain ⟨out, k, hrun, rel⟩ := run_path_rel slots hsys ran cu hok hknown hbud hconds
-  refine ⟨out, k, hrun, ?_, rel.cu, ?_, ?_⟩
+  refine ⟨out, k, hrun, ?_, rel.cu, ?_, ?_, ?_, ?_⟩
   · rw [houts 0 (by simp [writeSpec]), rel.regs 0 (by omega)]
     rfl
   · intro m hm i hi hsz
@@ -381,5 +409,30 @@ theorem run_lowerWrites {image : LoadedElf} {prog : VerifiedProgram} {sys : Sysc
       simp [runCtx]
     rw [houts _ (by simp [writeSpec]; omega), hout, extPiece_byte _ _ _ _ i hi,
       hx.bytes _ (by rw [hxs]; exact hsz)]
+  · intro j hj hcov
+    obtain ⟨-, -, -, -⟩ := ok_parts hok
+    rw [rel.input.bytes j hj, input_cell_unwritten _ _ j hcov]
+    exact inputByte_eval hknown _ rfl prog.version j
+  · intro r hr j hj hcov
+    obtain ⟨-, hoff, -, -, hfit⟩ := ok_parts hok
+    have hr' : r < (runCtx image prog sh known).ext.size := by simpa [runCtx] using hr
+    have hx := rel.ext r hr'
+    have hxs : ((runCtx image prog sh known).ext[r]!).size = sh.rest[r].size := by
+      rw [getElem!_pos (runCtx image prog sh known).ext r hr']
+      simp [runCtx]
+    have hb : (runCtx image prog sh known).extBase r = sh.rest[r].off := by
+      have hlt : sh.rest[r].off < 2 ^ 64 := by
+        have := hfit _ (rest_mem hr); have := (ok_parts hok).2.2.2.1; omega
+      unfold Ctx.extBase
+      simp only [runCtx, Array.getElem?_map, Array.getElem?_eq_getElem hr, Option.map_some,
+        Option.getD_some, hoff]
+      rw [show ((0 : Nat).toUInt64) = 0 from rfl, UInt64.add_zero, UInt64.add_comm inputBase,
+        UInt64.add_sub_cancel]
+      simp [Nat.toUInt64, Nat.mod_eq_of_lt hlt]
+    have hn : extByteAt final.ext r j = none :=
+      extByteAt_none _ r j fun p hp => hcov p ((mem_uniqInto p [] _).mpr (Or.inr hp))
+    rw [hx.bytes j (by rw [hxs]; exact hj)]
+    simp only [St.cell, hn, Option.getD_none, hb]
+    exact inputByte_eval hknown _ rfl prog.version _
 
 end SolanaLift.Path
