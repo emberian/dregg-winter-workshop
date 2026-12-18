@@ -3,13 +3,15 @@
 //! the captured `SOLCAP01` sidecar of block 482,658,310, and the bitmap of the fast-finalisation
 //! certificate in that block's footer (432 signers, 80.4% of the stake).
 //!
-//! `robust`: every voter signs, but the ranks `i % 5 == 1` (a fifth) send nothing and the ranks
-//! `i % 5 == 2` (another fifth) send a vote with one byte of a chain value changed. The aggregator
+//! `robust`: Alpenglow's 20 + 20 fault model by stake. Walking the ranks, voters go in turn to
+//! a group that sends nothing and a group that sends a vote with one byte of a chain value
+//! changed, each group taking a voter only while its stake stays under a fifth of the total; the
+//! rest vote correctly (at least 3/5 of the stake). The aggregator
 //! must include exactly the valid votes; the certificate is proved at Votor's 3/5 when their stake
 //! reaches it, a 4/5 statement over the same votes is refused unless their stake reaches 4/5, and
 //! dropping the heaviest included voters until the stake is under 3/5 makes `collect` refuse.
 //!
-//! `QAX_BENCH='[all|fast|robust] [ax192|q160] [keccak|turboshake] [qrom128|classical128|common128|everyday80] [reps] [offchain|chain]' cargo
+//! `QAX_BENCH='[all|fast|robust] [ax192|q160|q128] [keccak|turboshake] [qrom128|classical128|common128|everyday80] [reps] [offchain|chain]' cargo
 //! test -p dsig-agg --test qax_certificate_bench -- --ignored --nocapture` (default
 //! `all ax192 keccak qrom128 3`;
 //! `DSIG_THREADS` sets the threads; `DSIG_GKR_TRACE=1` prints the Keccak-GKR prover's phases).
@@ -57,6 +59,7 @@ fn qax_certificate_epoch_1117() {
     let params = match arg(1, "ax192").as_str() {
         "ax192" => qax::ax192(hash),
         "q160" => qax::q160(hash),
+        "q128" => qax::q128(hash),
         p => panic!("preset {p}"),
     };
     let target = match arg(3, "qrom128").as_str() {
@@ -88,7 +91,21 @@ fn qax_certificate_epoch_1117() {
     let robust = which == "robust";
     let signing: Vec<bool> = if which == "fast" { cert.bits.clone() } else { vec![true; voters] };
     // In `robust`, the voters whose vote is included: not absent, not changed.
-    let bits: Vec<bool> = (0..voters).map(|i| signing[i] && !(robust && matches!(i % 5, 1 | 2))).collect();
+    // `robust`: 0 votes correctly, 1 sends nothing, 2 sends a changed vote; groups 1 and 2 each
+    // hold under a fifth of the stake.
+    let total_stake: u128 = stakes.iter().map(|&s| u128::from(s)).sum();
+    let mut group = vec![0u8; voters];
+    if robust {
+        let mut held = [0u128; 3];
+        for i in 0..voters {
+            let g = 1 + (i % 2);
+            if 5 * (held[g] + u128::from(stakes[i])) < total_stake {
+                held[g] += u128::from(stakes[i]);
+                group[i] = g as u8;
+            }
+        }
+    }
+    let bits: Vec<bool> = (0..voters).map(|i| signing[i] && group[i] == 0).collect();
     let signers = bits.iter().filter(|&&b| b).count();
     println!("epoch 1117: {voters} ranked voters, {signers} signing ({which}), slot {}, preset n={} w={} v={} target={} height={}, {hash:?}, {target:?}",
         cert.slot, params.n, params.w(), params.v, params.target, params.height);
@@ -110,12 +127,12 @@ fn qax_certificate_epoch_1117() {
     let roster = Roster { keys: keyed.iter().map(|k| k.0.clone()).collect(), stakes: stakes.clone() };
     let payload = cert.block_id;
     // Absent voters send nothing; changed voters send their vote with a chain value's byte flipped.
-    let senders: Vec<usize> = (0..voters).filter(|&i| signing[i] && !(robust && i % 5 == 1)).collect();
+    let senders: Vec<usize> = (0..voters).filter(|&i| signing[i] && group[i] != 1).collect();
     let votes: Vec<(usize, Vec<u8>)> = dsig_field::par::map_range(senders.len(), 1, |j| {
         let i = senders[j];
         let (key, path) = &keyed[i];
         let mut sig = kps[i].sign_with_path(&key[params.n..], path, 0, cert.slot, &payload, 1 << 30).expect("a counter");
-        if robust && i % 5 == 2 {
+        if group[i] == 2 {
             sig[8 + 3] ^= 1;
         }
         (i, sig)
@@ -154,7 +171,7 @@ fn qax_certificate_epoch_1117() {
         let fewer: Vec<(usize, Vec<u8>)> = votes.iter().filter(|(i, _)| !dropped.contains(i)).cloned().collect();
         assert!(collect(params, KINDS, &roster, cert.slot, 0, &payload, &fewer, 3, 5).is_err(), "under 3/5 is refused");
         println!("robust: {} absent, {} changed votes excluded, {} included at {:.2}% of stake; 4/5 {}; dropping the {} heaviest leaves {:.2}% and is refused",
-            (0..voters).filter(|i| i % 5 == 1).count(), (0..voters).filter(|i| i % 5 == 2).count(), signers,
+            group.iter().filter(|&&g| g == 1).count(), group.iter().filter(|&&g| g == 2).count(), signers,
             100.0 * signed as f64 / total as f64, if at45.is_ok() { "reached" } else { "refused" }, dropped.len(), 100.0 * kept as f64 / total as f64);
     }
 
@@ -171,6 +188,14 @@ fn qax_certificate_epoch_1117() {
         proof = Some(p);
     }
     let proof = proof.expect("one rep");
+    // Every byte of the proof but the hints (which the statement fixes): the control a change to
+    // the prover's algorithms is held to.
+    let mut all = proof.batch.to_bytes();
+    let w = &proof.wiring;
+    for x in w.hi_rounds.iter().flatten().chain(&w.family_evals).chain(w.lo_rounds.iter().flatten()).chain([&w.table_eval]) {
+        all.extend_from_slice(&x.to_bytes());
+    }
+    println!("proof digest: keccak256 {} over {} bytes", keccak256(&all).iter().map(|b| format!("{b:02x}")).collect::<String>(), all.len());
     let b = proof.bytes();
     let median = |v: &mut Vec<f64>| {
         v.sort_by(f64::total_cmp);

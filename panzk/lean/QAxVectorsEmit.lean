@@ -10,7 +10,7 @@ answer on each signature and on variants of it (another payload, another slot, a
 several offsets, a truncated signature, another key). The Rust verifier and signer of
 `dsig_agg::qax` are checked line by line against this file.
 
-The presets `ax192` and `q160` are taken at a small tree (`HEIGHT`, default 3, with two slots of
+The presets `ax192`, `q160` and `q128` are taken at a small tree (`HEIGHT`, default 3, with two slots of
 `2 ^ HEIGHT / 2` keys) so that signing in Lean builds the whole tree: the tree height is a
 parameter of the scheme, and every other parameter (`n`, `w`, `v`, `target`, the hash) is the
 preset's.
@@ -93,5 +93,6 @@ def main (args : List String) : IO UInt32 := do
     emitSet h "tiny-turboshake" { tiny with hash := .turboShake256 } 2
     emitSet h "ax192-keccak" (small (ax192 .keccak256)) mask
     emitSet h "q160-keccak" (small (q160 .keccak256)) mask
+    emitSet h "q128-keccak" (small (q128 .keccak256)) mask
     emitSet h "ax192-turboshake" (small (ax192 .turboShake256)) mask
   return 0

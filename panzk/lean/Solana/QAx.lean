@@ -321,6 +321,15 @@ def q160 (hash : Hash) : Params :=
   { hash, n := 24, logW := 4, v := 40, target := 406, height := 18, epochSlots := 18000,
     keysPerSlot := 13 }
 
+/-- The fewest verifier calls at a 128-bit digest and 16-byte values, the level of leanVM's
+"128-bit ROM (64-bit QROM)" and of the `common128` proof tier: `w = 4`, 64 chains, target 131.
+An exact count of the digit sums gives about 2^15.7 expected grinding trials; among all
+`(n, w, v, target)` with a vote inside 1,120 bytes and at most 2^16 expected trials, none at a
+128-bit digest has fewer calls. 1,032 bytes on the wire. -/
+def q128 (hash : Hash) : Params :=
+  { hash, n := 16, logW := 2, v := 64, target := 131, height := 18, epochSlots := 18000,
+    keysPerSlot := 13 }
+
 /-- A notarisation message: kind, slot, 32-byte block hash. -/
 def notarMsgLen : Nat := 41
 
@@ -336,8 +345,14 @@ example (h : Hash) :
 example (h : Hash) : (q160 h).verifySteps = 194 ∧ callsFull (q160 h) notarMsgLen = 221 := by
   cases h <;> decide
 
+example (h : Hash) : (q128 h).wireBytes + 40 ≤ 1120 := by cases h <;> decide
+example (h : Hash) : (q128 h).verifySteps = 61 ∧ callsFull (q128 h) notarMsgLen = 88 := by
+  cases h <;> decide
+
 /-- 644 notarisation votes (all of epoch 1117's ranked voters) under `ax192`: 293,020 permutations. -/
 example (h : Hash) : callsCertificate (ax192 h) notarMsgLen 644 0 = 293020 := by cases h <;> decide
+/-- The same 644 votes under `q128`: 56,672 permutations, a fifth of `ax192`'s. -/
+example (h : Hash) : callsCertificate (q128 h) notarMsgLen 644 0 = 56672 := by cases h <;> decide
 
 /-! ## The certificate regime -/
 
