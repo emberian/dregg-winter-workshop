@@ -22,6 +22,8 @@ cross terms and opened values the proof sent, and the challenge `e` the transcri
   transcript absorbed before `e` was drawn.
 * `fold_ok`: the bank fold (`SealC.fold`, `se_fold`) on `n ≥ 1` queries accepts iff
   `Σ_{i < n} e^i q_i = 0` (`psum`), `q_i` query `i`'s value under the bank and `e` the drawn `λ`.
+* `fold_binds`: when some query is not zero under the bank, at most `n - 1` of any distinct values
+  of `λ` make the fold accept (they are roots of `Σ q_i X^i`, `psum_eq_eval`).
 
 The theorem is about the definition `se_seal` runs, at this model. That the facts being zero
 under the bank binds each product (`w_j` is `a b` except when `e` is one of few values) is
@@ -337,7 +339,59 @@ theorem fold_ok (hn : env.w 0 ≠ 0) :
   rw [← hq0, ← hl] at e
   simp only [Bool.true_and, decide_eq_true_eq, e]
 
+/-! ## The bank fold binds every query -/
+
+/-- `Σ_{i < n+1} λ^i q_i = q_0 + λ Σ_{i < n} λ^i q_{i+1}`. -/
+theorem psum_succ' (q : Nat → F) (lam : F) (n : Nat) :
+    psum q lam (n + 1) = add (q 0) (mul lam (psum (fun i => q (i + 1)) lam n)) := by
+  induction n with
+  | zero => show add zero (mul one (q 0)) = add (q 0) (mul lam zero); field_alg
+  | succ n ih =>
+    show add (psum q lam (n + 1)) (mul (mul (pw lam n) lam) (q (n + 1)))
+      = add (q 0) (mul lam (add (psum (fun i => q (i + 1)) lam n) (mul (pw lam n) (q (n + 1)))))
+    rw [ih]; field_alg
+
+/-- The fold's sum is the polynomial with coefficients `q_0 .. q_{n-1}` at `λ` (Horner's form,
+`UniPoly.eval`). -/
+theorem psum_eq_eval (q : Nat → F) (lam : F) (n : Nat) :
+    psum q lam n = UniPoly.eval ⟨(List.range n).map q⟩ lam := by
+  induction n generalizing q with
+  | zero => rfl
+  | succ n ih =>
+    rw [psum_succ', ih, List.range_succ_eq_map, List.map_cons, List.map_map]
+    rfl
+
+/-- **The compiled bank fold binds every query.** Fix the queries' values under the bank
+(`env.q`, which the transcript fixes before it draws `λ`) and suppose one of the `n ≥ 1` of them is
+not zero. Then among any distinct candidate values of `λ` at most `n - 1` make `fold` (what
+`se_fold` runs, at its model with `e := λ`) accept: they are roots of the nonzero polynomial
+`Σ_{i < n} q_i X^i`. So acceptance at a `λ` drawn after the queries implies every query is zero
+under the bank except with probability `(n - 1) / |F|`. Hypotheses: `hn` and `hq` are what is
+being bounded (the word `0` the queries' count, some query nonzero); `hS` that the candidates are
+distinct. About the definition that runs, at its model. -/
+theorem fold_binds {K : Type} [LawfulField K] [DecidableEq K] (env : Env K) (hn : env.w 0 ≠ 0)
+    (hq : ∃ i < (env.w 0).toNat, env.q i ≠ zero) (S : List K) (hS : S.Nodup) :
+    (S.filter fun l => (fold (Model { env with e := l }) (⟨[], true⟩ : Tok { env with e := l })).ok).length
+      ≤ (env.w 0).toNat - 1 := by
+  have hcongr : (S.filter fun l => (fold (Model { env with e := l })
+      (⟨[], true⟩ : Tok { env with e := l })).ok)
+      = S.filter fun l => decide (UniPoly.eval ⟨(List.range (env.w 0).toNat).map env.q⟩ l = zero) := by
+    apply List.filter_congr
+    intro l _
+    have h := fold_ok (env := { env with e := l }) hn
+    rw [psum_eq_eval] at h
+    simp only [] at h
+    by_cases hz : UniPoly.eval ⟨(List.range (env.w 0).toNat).map env.q⟩ l = zero
+    · rw [decide_eq_true hz]; exact h.2 hz
+    · rw [decide_eq_false hz]; exact Bool.eq_false_iff.2 fun h' => hz (h.1 h')
+  rw [hcongr]
+  obtain ⟨i, hi, hne⟩ := hq
+  have hpos : 0 < (env.w 0).toNat := by omega
+  exact schwartzZippel_roots_le_deg ((env.w 0).toNat - 1) _ S hS (by simp; omega)
+    ⟨env.q i, List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩, hne⟩
+
 end Dsig.Verifier.SealCModel
 
 #assert_std_axioms Dsig.Verifier.SealCModel.check_ok Dsig.Verifier.SealCModel.fold_ok
   Dsig.Verifier.SealCModel.facts_bind Dsig.Verifier.SealCModel.check_binds
+  Dsig.Verifier.SealCModel.psum_eq_eval Dsig.Verifier.SealCModel.fold_binds
