@@ -1,5 +1,6 @@
 import Dsig.Spine.BinPcsBridge
 import Dsig.ConcreteSecurity.BinZkPlan
+import Dsig.ConcreteSecurity.SolanaOpening
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -88,6 +89,20 @@ def Target.digestBytes : Target → Nat
   | .common128 | .everyday80 => 32
   | _ => 48
 
+/-- The width in bits of the target's challenge field (`BinTarget::field_bits`,
+`Dsig.BinField.ChallengeField`): `320`, `GF(2^320)` (`Dsig.BinField.bin320`), for every target.
+`everyday80` moves to `192` (`Dsig.BinField.bin192`) in the switch commit; its rows meet their
+level there at their own query counts (`Dsig.Cost.FieldWidth.everyday80_chain_192`,
+`everyday80_offchain_192`). -/
+def Target.fieldBits : Target → Nat
+  | .classical128 | .qrom128 | .qrom148 | .common128 | .everyday80 => 320
+
+/-- Every target's field is `GF(2^320)` until the switch commit; `Row.OpeningSound` is the
+opening's model over `GF(2^320)`, and `Row.openingSound_of_meets` uses this. When `everyday80`
+moves to `192` this is false for it, and the opening's model is stated over the challenge field
+(`Dsig.BinField.ChallengeField`) instead. -/
+theorem Target.fieldBits_eq_320 (t : Target) : t.fieldBits = 320 := by cases t <;> rfl
+
 /-- One plan row (`BinPlan`). -/
 structure Row where
   bitVars : Nat
@@ -127,8 +142,125 @@ def credit (r : Row) : Nat :=
 /-- The most claims one opening accepts (`bind_pcs_statement`, `MAX_CLAIMS`). -/
 def maxClaims : Nat := 1024
 
-/-- The round-by-round error of the row under the accounting, at the row's list bound. -/
-def rbr (r : Row) : Frac := binPcsRbrErrorPow r.shape r.credit r.shape.listBound maxClaims
+end Row
+
+/-! ## The round-by-round error at a width `b`
+
+The opening's accounting with the challenge field's size `q = 2^b`:
+`max(l (K - 1)/q, (b - 1) l/q, 2 l/q, theta^t 2^-credit + mca_b/q^2)`, where `l (K - 1)` is the
+claim batch, `(b - 1) l` the ring switch (the combined lanes' `b` bits as a polynomial of degree
+below `b` in `alpha`), `2 l` the fold rounds' sum-check, and `mca_b = SolanaOpening.mcaSumAt b`
+`[CWYZ26]` Theorem 4.10's numerator at every level with `q = 2^b` (its hypotheses do not involve
+`q`; `max(q, C(n, 2)) = q` needs `q ≥ 2^128`, true for every width here). `Row.rbr` is `rbrAt` at
+the target's width `Target.fieldBits`; at `320` it is `binPcsRbrErrorPow` (`rbrAt_320`), the
+accounting the opening's model over `GF(2^320)` (`Dsig.Spine.Batch`) is proved against. -/
+
+section Width
+
+open Dsig.Spine (binPcsQueryTerm binPcsRbrErrorPow)
+
+
+theorem levelBoundAt_320 (n d a m bigD : Nat) :
+    SolanaOpening.levelBoundAt 320 n d a m bigD = BinPcsAffine.levelBound n d a m bigD := by
+  unfold SolanaOpening.levelBoundAt
+  cases h : BinPcsAffine.levelBound n d a m bigD with
+  | none => rfl
+  | some big =>
+    have hlB : ∃ lB, BinPcsAffine.johnsonList n (BinPcsAffine.levelB n d a) (d + 1) = some lB ∧
+        lB * 2 ^ 320 ≤ big := by
+      unfold BinPcsAffine.levelBound at h
+      dsimp only at h
+      split at h
+      · cases h
+      split at h
+      · cases h
+      split at h
+      · rename_i hb
+        cases hj : BinPcsAffine.johnsonList n (BinPcsAffine.levelB n d a) (d + 1) with
+        | none => rw [hj] at h; cases h
+        | some lB =>
+          rw [hj] at h
+          cases hi : BinPcsAffine.interpolationHolds n d a m bigD with
+          | none => rw [hi] at h; cases h
+          | some bigM =>
+            rw [hi] at h
+            simp only [Option.some.injEq] at h
+            refine ⟨lB, rfl, ?_⟩
+            rw [← h]
+            exact Nat.le_add_right_of_le (Nat.le_add_right _ _)
+      · cases h
+    obtain ⟨lB, hj, hle⟩ := hlB
+    simp only [Option.bind_eq_bind, Option.bind_some, hj, Option.pure_def, Option.some.injEq]
+    show big - lB * 2 ^ 320 + lB * 2 ^ 320 = big
+    exact Nat.sub_add_cancel hle
+
+theorem mcaSumAt_320 (w r f c m bigD : Nat) :
+    SolanaOpening.mcaSumAt 320 w r f c m bigD = BinPcsAffine.mcaSum w r f c m bigD := by
+  unfold SolanaOpening.mcaSumAt BinPcsAffine.mcaSum
+  congr 1
+  funext acc i
+  cases acc <;> cases BinPcsAffine.level w r f c (i + 1) <;> simp [levelBoundAt_320]
+
+/-! ## The opening's round-by-round error at width `b` -/
+
+/-- `BinPcsAffine.proximity` at `q = 2^b`: the list bound `l` (its hypotheses do not involve `q`)
+and `mca_b`. -/
+def proximityAt (b : Nat) (r : Row) : Option (Nat × Nat) :=
+  match r.shape.proximity with
+  | none => none
+  | some (l, _) => (SolanaOpening.mcaSumAt b r.shape.wordVars r.logInvRate r.finalVars r.agreement
+      r.mcaM r.mcaD).map fun mca => (l, mca)
+
+theorem proximityAt_320 (r : Row) : proximityAt 320 r = r.shape.proximity := by
+  unfold proximityAt
+  cases hp : r.shape.proximity with
+  | none => rfl
+  | some lm =>
+    obtain ⟨l, mca⟩ := lm
+    simp only
+    rw [mcaSumAt_320]
+    unfold Dsig.Spine.BinPcsShape.proximity BinPcsAffine.proximity at hp
+    split at hp
+    · cases hp
+    · split at hp
+      · rename_i l' mca' _ hm
+        simp only [Option.some.injEq, Prod.mk.injEq] at hp
+        obtain ⟨rfl, rfl⟩ := hp
+        simp only [Dsig.Spine.BinPcsShape.wordVars, Row.shape] at hm ⊢
+        rw [hm]; rfl
+      · cases hp
+
+/-- `binPcsRbrErrorPow` at `q = 2^b` (at the list bound and `mca` the analysis gives; `0` and `0`
+when it fails, as `listBound` and `mcaNum` are). -/
+def rbrAt (b : Nat) (r : Row) : Frac :=
+  let lm := (proximityAt b r).getD (0, 0)
+  Frac.max (Frac.max ⟨lm.1 * (Row.maxClaims - 1), 2 ^ b, Nat.two_pow_pos b⟩
+      ⟨(b - 1) * lm.1, 2 ^ b, Nat.two_pow_pos b⟩)
+    (Frac.max ⟨2 * lm.1, 2 ^ b, Nat.two_pow_pos b⟩
+      (binPcsQueryTerm r.shape * Frac.twoNeg r.credit + ⟨lm.2, 2 ^ (2 * b), Nat.two_pow_pos _⟩))
+
+/-- At `b = 320`, `rbrAt` is the opening's accounting `binPcsRbrErrorPow` over `GF(2^320)`. -/
+theorem rbrAt_320 (r : Row) :
+    rbrAt 320 r = binPcsRbrErrorPow r.shape r.credit r.shape.listBound Row.maxClaims := by
+  unfold rbrAt binPcsRbrErrorPow Dsig.Spine.BinPcsShape.listBound
+    Dsig.Spine.BinPcsShape.mcaNum
+  rw [proximityAt_320]
+  cases r.shape.proximity with
+  | none => simp only [Option.getD_none]; rfl
+  | some lm => simp only [Option.getD_some]; rfl
+
+end Width
+
+namespace Row
+
+/-- The round-by-round error of the row under the accounting, at the row's list bound and its
+target's field width. -/
+def rbr (r : Row) : Frac := rbrAt r.target.fieldBits r
+
+/-- In a field of `320` bits the row's error is the opening's accounting over `GF(2^320)`. -/
+theorem rbr_of_320 {r : Row} (h : r.target.fieldBits = 320) :
+    r.rbr = binPcsRbrErrorPow r.shape r.credit r.shape.listBound maxClaims := by
+  rw [rbr, h, rbrAt_320]
 
 /-- The round-by-round level the targets are held to: `2^-192` classical, `2^-264` QROM, `2^-284`
 QROM-148 (`2^-(148 + 136)`), `2^-128` common, `2^-168` Everyday80 (`104 + 64`; its envelopes,
@@ -322,8 +454,10 @@ theorem Row.credit_le (r : Row) : r.credit ≤ r.powBits := by
 
 /-- The conditional verifier argument uses the error and round bounds.
 Keeping those premises explicit allows a research schedule to be checked
-without expanding the production constructor's accepted shapes. -/
-theorem Row.openingSound_of_bounds {r : Row} (herr : r.rbr ≤ Frac.twoNeg r.rbrBits)
+without expanding the production constructor's accepted shapes. `h320`: the statement is the
+opening's model over `GF(2^320)`, so the row's error is taken at `320` bits. -/
+theorem Row.openingSound_of_bounds {r : Row} (h320 : r.target.fieldBits = 320)
+    (herr : r.rbr ≤ Frac.twoNeg r.rbrBits)
     (hrounds : 3 + r.shape.wordVars ≤ 256) : r.OpeningSound := by
   intro N hN claims hK hclLen laneEvals ringP finalOf finalEval wEval baseFoldAccepts
     merkleCollision members hhonest hbf hfalse hnocoll
@@ -339,7 +473,7 @@ theorem Row.openingSound_of_bounds {r : Row} (herr : r.rbr ≤ Frac.twoNeg r.rbr
   have hrbr : binPcsRbrErrorPow r.shape r.credit members.length claims.length ≤
       Frac.twoNeg (r.openingBits + 8) := by
     rw [← Row.rbrBits_eq]
-    exact Frac.le_trans (binPcsRbrErrorPow_mono r.shape r.credit hl hK) herr
+    exact Frac.le_trans (binPcsRbrErrorPow_mono r.shape r.credit hl hK) (Row.rbr_of_320 h320 ▸ herr)
   exact Frac.le_trans hpow (Frac.le_trans hbridge
     (rounds_mul_twoNeg _ r.openingBits hrounds _ hrbr))
 
@@ -348,7 +482,8 @@ theorem Row.openingSound_of_bounds {r : Row} (herr : r.rbr ≤ Frac.twoNeg r.rbr
 the `CWYZ26` hypothesis) and the claim count, the bridge to the round-by-round error
 (`binPcsSoundnessErrorPow_le_rounds_mul_rbr`, `3 + wordVars` rounds), and the row's level. -/
 theorem Row.openingSound_of_meets {r : Row} (h : r.meets = true) : r.OpeningSound :=
-  Row.openingSound_of_bounds (Row.rbr_le_of_meets h) (Row.rounds_le_256_of_meets h)
+  Row.openingSound_of_bounds r.target.fieldBits_eq_320 (Row.rbr_le_of_meets h)
+    (Row.rounds_le_256_of_meets h)
 
 /-- **`rows_opening_sound`.** Every row of a list whose rows all `meet` has the verifier
 statement `Row.OpeningSound`. -/

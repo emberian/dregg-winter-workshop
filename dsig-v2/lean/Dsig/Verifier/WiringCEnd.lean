@@ -1,23 +1,24 @@
 import Dsig.Verifier.WiringCRecv
 import Dsig.Verifier.WiringCRunSound
 import Dsig.Piop.TwistEndToEndChar2
+import Dsig.BinField.ChallengeField
 
-/-! # The compiled wiring receiver over `GF(2^320)`, with the trust in Rust named
+/-! # The compiled wiring receiver over a challenge field, with the trust in Rust named
 
 `WiringC.wiringReceiveC` (`sw_wiring_receive`) is `WiringC.receive` at `instRecv cx`, whose
 operations are the bodiless externs `sw_*` that `dsig-slab/src/wiring_lean.rs` supplies. As
 `Dsig.Verifier.ClaimBatchCEnd` does for the claim batch (its module documentation gives the
 reasons for the form), this module states what those externs must do, per call, in one named
-hypothesis `OpsSound`, and ends `WiringCRunSound.receive_sound` at `BinExt320`.
+hypothesis `OpsSound`, and ends `WiringCRunSound.receive_sound` at a challenge field (`Dsig.BinField.ChallengeField`: `GF(2^320)` or `GF(2^192)`).
 
 * `no_universal_hom`: the trust cannot be a map of instances for every argument.
 * `Arena`, `Call.<member>` (one per extern, by its member's name), `pair`, `run_model`,
   `OpsSound`, `pair_isZero`, `pair_word`, `accepts`: as in `ClaimBatchCEnd`, with the wiring's
   `addEqMul` and without `absorb`.
-* `receive_sound_ops`, `receive_sound_binExt`: `WiringCRunSound.receive_sound` with acceptance
+* `receive_sound_ops`, `receive_sound_field`: `WiringCRunSound.receive_sound` with acceptance
   "Rust's evaluation did not fail" and each block's value read from Rust's scratch list, for every
   family of evaluations, one per challenge tuple, each satisfying `OpsSound`. The receiver's own
-  first check (`recvOk`) is discharged; `Char2` is discharged at `BinExt320`; Rust's checks of the
+  first check (`recvOk`) is discharged; `Char2` is discharged by the challenge field; Rust's checks of the
   statement (`WordsOk`, `(decode w).ok`) and the layout's facts stay, named.
 
 `OpsSound` describes the transparent arena: in the hiding mode a handle holds a carried value,
@@ -355,7 +356,7 @@ the model with the challenges `ch`, the tuples on which the evaluation did not f
 block's claim `(ρ_B ‖ bits(sel_B), value_B)` is true of `m` are at most
 `(μ + 2 v_max) |S|^(μ + Σ v_B) / |S|`, when the wiring fails on `m`.
 
-Hypotheses and who discharges them: `h2` (the field; `receive_sound_binExt`); `hw`, `hok` (Rust's
+Hypotheses and who discharges them: `h2` (the field; `receive_sound_field`); `hw`, `hok` (Rust's
 `Wiring::check_evaluable` and `Wiring::validate_bounds`, before the compiled receiver); `hL`,
 `hbits`, `hnB`, `hblk` (the layout and the blocks `Wiring::verify_bound` builds with
 `touched_blocks(cover)`); `hS` (the challenge set); `hfail` (the false statement); `hrun`
@@ -415,20 +416,20 @@ theorem receive_sound_ops (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w)
 
 end count
 
-open Dsig.BinField in
-/-- **`receive_sound_ops` over `GF(2^320)`**: the field's characteristic discharged
-(`binExt_char2`). What remains: Rust's checks of the statement (`hw`, `hok`), the layout's facts
-(`hL`, `hbits`, `hnB`, `hblk`), the challenge set (`hS`), the false statement (`hfail`), and
-`OpsSound` of each evaluation (`hrun`). -/
-theorem receive_sound_binExt (env : Env BinExt320) (hw : WordsOk env.w)
+open Dsig.BinField (ChallengeField) in
+/-- **`receive_sound_ops` over a challenge field** (`bin320`: `GF(2^320)`; `bin192`:
+`GF(2^192)`): the field's characteristic discharged (`ChallengeField.char2`). What remains: Rust's
+checks of the statement (`hw`, `hok`), the layout's facts (`hL`, `hbits`, `hnB`, `hblk`), the
+challenge set (`hS`), the false statement (`hfail`), and `OpsSound` of each evaluation (`hrun`). -/
+theorem receive_sound_field (F : ChallengeField) (env : Env F.E) (hw : WordsOk env.w)
     (hok : (decode env.w).ok) (bw nB : UInt64)
     (L : Layout) (hL : L.ok) (hbits : L.bitVars = (decode env.w).bitVars)
     (hnB : nB.toNat = ((decode env.w).blocks L).length)
     (hblk : ∀ j, j < nB.toNat →
       (blkOff (H := Model env) bw (UInt64.ofNat j)).toNat = (((decode env.w).blocks L).getD j (0, 0)).1 ∧
       vB env bw j = (((decode env.w).blocks L).getD j (0, 0)).2)
-    (S : List BinExt320) (hS : S.Nodup) (m : Nat → Bool) (hfail : ¬ (decode env.w).Holds m)
-    (cx : List BinExt320 → UInt64) (A : List BinExt320 → Arena BinExt320)
+    (S : List F.E) (hS : S.Nodup) (m : Nat → Bool) (hfail : ¬ (decode env.w).Holds m)
+    (cx : List F.E → UInt64) (A : List F.E → Arena F.E)
     (hrun : ∀ ch, OpsSound (cx ch) (withCh env ch) (A ch) bw nB) :
     ((tuples S (dB env bw (decode env.w).mu nB.toNat)).filter (fun ch =>
         (A ch).ok
@@ -436,9 +437,9 @@ theorem receive_sound_binExt (env : Env BinExt320) (hw : WordsOk env.w)
               = mle (fun x => bitVal (m x))
                   (fullB (withCh env ch) bw (decode env.w).bitVars (decode env.w).mu j)))).length * S.length
       ≤ ((decode env.w).mu + 2 * vMax (vB env bw) nB.toNat) * S.length ^ (dB env bw (decode env.w).mu nB.toNat) :=
-  receive_sound_ops binExt_char2 env hw hok bw nB L hL hbits hnB hblk S hS m hfail cx A hrun
+  receive_sound_ops F.char2 env hw hok bw nB L hL hbits hnB hblk S hS m hfail cx A hrun
 
 #assert_std_axioms no_universal_hom sndHom run_model accepts pair_isZero pair_word receive_sound_ops
-  receive_sound_binExt
+  receive_sound_field
 
 end Dsig.Verifier.WiringCEnd

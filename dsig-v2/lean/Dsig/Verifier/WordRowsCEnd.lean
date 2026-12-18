@@ -1,14 +1,15 @@
 import Dsig.Verifier.WordRowsCRecv
 import Dsig.Verifier.WordRowsCRunSound
 import Dsig.Verifier.WiringCEnd
+import Dsig.BinField.ChallengeField
 
-/-! # The compiled word-row receiver over `GF(2^320)`, with the trust in Rust named
+/-! # The compiled word-row receiver over a challenge field, with the trust in Rust named
 
 `WordRowsC.receiveC` (`wr_receive`) is `WordRowsC.receive` at `instRecv cx`, whose operations
 are the bodiless externs `wr_*` that `dsig-slab/src/word_rows_lean.rs` supplies. As
 `Dsig.Verifier.ClaimBatchCEnd` does for the claim batch (its module documentation gives the
 reasons for the form), this module states what those externs must do, per call, in one named
-hypothesis `OpsSound`, and ends `WordRowsCRunSound.receive_sound_lanes` at `BinExt320`.
+hypothesis `OpsSound`, and ends `WordRowsCRunSound.receive_sound_lanes` at a challenge field (`Dsig.BinField.ChallengeField`: `GF(2^320)` or `GF(2^192)`).
 
 * `Call.<member>`, one per extern by its member's name, over the arena of `WiringCEnd.Arena`.
   `Call.node` ties the model's nodes `Env.nd` to Rust's. `Call.strideSum` is stated through
@@ -18,10 +19,10 @@ hypothesis `OpsSound`, and ends `WordRowsCRunSound.receive_sound_lanes` at `BinE
   `WiringCEnd.sndHom` and `WiringCDyn.hom`.
 * `pair`, `run_model` (by `WordRowsCRecv.receive_hom`), `OpsSound`, `pair_isZero`, `pair_word`,
   `accepts`, as in `ClaimBatchCEnd`.
-* `receive_sound_ops`, `receive_sound_binExt`: `receive_sound_lanes` with acceptance "Rust's
+* `receive_sound_ops`, `receive_sound_field`: `receive_sound_lanes` with acceptance "Rust's
   evaluation did not fail", for every family of evaluations, one per challenge tuple, each
-  satisfying `OpsSound`. The receiver's own first check (`recvOk`) is discharged; `Char2` at
-  `BinExt320`. The returned claim's value is stated as the model reads it (`val`, the prover's
+  satisfying `OpsSound`. The receiver's own first check (`recvOk`) is discharged; `Char2` by
+  the challenge field. The returned claim's value is stated as the model reads it (`val`, the prover's
   last message), as `receive_sound_lanes` has it.
 
 `OpsSound` describes the transparent arena: in the hiding mode a handle holds a carried value,
@@ -384,7 +385,7 @@ satisfying `OpsSound` against the model with the challenges `ch`, the tuples on 
 evaluation did not fail and the returned claim `v = m~(ρ ‖ r_l)` is true are at most
 `(N + 3N + 2 + 2(6 + wv)) |S|^(2N + 1 + 6 + wv) / |S|`, when a lane of `m` has a false active row.
 
-Hypotheses and who discharges them: `h2` (the field; `receive_sound_binExt`); `hnd` (the node
+Hypotheses and who discharges them: `h2` (the field; `receive_sound_field`); `hnd` (the node
 Rust serves for `2` is neither `0` nor `1`; `Call.node` ties `env.nd` to it); `hS` (the challenge
 set); `hfalse` (the false statement); `hrun` (`OpsSound`, the Rust arena). The receiver's own
 first check `recvOk` is not assumed. -/
@@ -422,15 +423,16 @@ theorem receive_sound_ops (h2 : Char2 F) (env : Env F)
 
 end count
 
-open Dsig.BinField in
-/-- **`receive_sound_ops` over `GF(2^320)`**: the field's characteristic discharged
-(`binExt_char2`). What remains: the node (`hnd`), the challenge set (`hS`), the false statement
-(`hfalse`), and `OpsSound` of each evaluation (`hrun`). -/
-theorem receive_sound_binExt (env : Env BinExt320)
-    (hnd : env.nd 2 ≠ zero ∧ env.nd 2 ≠ one) (S : List BinExt320) (hS : S.Nodup) (m : Nat → BinExt320)
+open Dsig.BinField (ChallengeField) in
+/-- **`receive_sound_ops` over a challenge field** (`bin320`: `GF(2^320)`; `bin192`:
+`GF(2^192)`): the field's characteristic discharged (`ChallengeField.char2`). What remains: the
+node (`hnd`), the challenge set (`hS`), the false statement (`hfalse`), and `OpsSound` of each
+evaluation (`hrun`). -/
+theorem receive_sound_field (F : ChallengeField) (env : Env F.E)
+    (hnd : env.nd 2 ≠ zero ∧ env.nd 2 ≠ one) (S : List F.E) (hS : S.Nodup) (m : Nat → F.E)
     (hfalse : ∃ l, l < 2 ^ lanes env ∧ ∃ p ∈ (decode env.w).rows, ∃ b, b < 64 ∧
       gateAt (decode env.w) (fun x => m (x + 2 ^ nIn env * l)) (64 * p + b) ≠ zero)
-    (cx : List BinExt320 → UInt64) (A : List BinExt320 → Arena BinExt320)
+    (cx : List F.E → UInt64) (A : List F.E → Arena F.E)
     (hrun : ∀ ch, OpsSound (cx ch) (withCh env ch) (A ch)) :
     ((tuples S (2 * nAll env + 1 + nIn env)).filter fun ch =>
         (A ch).ok &&
@@ -438,9 +440,9 @@ theorem receive_sound_binExt (env : Env BinExt320)
           mle m (WordRowsCRun.seg ch (2 * nAll env + 1) (nIn env) ++ WordRowsCRun.seg ch (nAll env + nOut env) (lanes env)))).length
       * S.length
     ≤ (nAll env + 3 * nAll env + 2 + 2 * nIn env) * S.length ^ (2 * nAll env + 1 + nIn env) :=
-  receive_sound_ops binExt_char2 env hnd S hS m hfalse cx A hrun
+  receive_sound_ops F.char2 env hnd S hS m hfalse cx A hrun
 
 #assert_std_axioms no_universal_hom sndHom run_model accepts pair_isZero pair_word receive_sound_ops
-  receive_sound_binExt
+  receive_sound_field
 
 end Dsig.Verifier.WordRowsCEnd

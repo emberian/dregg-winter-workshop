@@ -1,13 +1,14 @@
 import Dsig.Verifier.ClaimBatchCRecv
 import Dsig.Verifier.ClaimBatchCRun
 import Dsig.Piop.TwistEndToEndChar2
+import Dsig.BinField.ChallengeField
 
-/-! # The compiled claim-batch receiver over `GF(2^320)`, with the trust in Rust named
+/-! # The compiled claim-batch receiver over a challenge field, with the trust in Rust named
 
 `ClaimBatchC.receiveC` (`cb_receive`) is `ClaimBatchC.receive` at `instRecv cx`, whose operations
 are the bodiless externs `cb_*` that `dsig-slab/src/claim_batch_lean.rs` supplies. This module
 states, in one place, what those externs must do for the soundness count of
-`ClaimBatchCRun.receive_sound` to describe the run, and ends the count at `BinExt320`.
+`ClaimBatchCRun.receive_sound` to describe the run, and ends the count at a challenge field (`Dsig.BinField.ChallengeField`: `GF(2^320)` or `GF(2^192)`).
 
 ## Why the trust is stated per call
 
@@ -42,10 +43,10 @@ not a field element, and nothing here describes that mode.
 
 * `accepts`: under `OpsSound`, if Rust's evaluation did not fail then the model's run accepts,
   and Rust's scratch list reads, entry by entry, as the model's.
-* `receive_sound_ops`, `receive_sound_binExt`: `ClaimBatchCRun.receive_sound` with acceptance
+* `receive_sound_ops`, `receive_sound_field`: `ClaimBatchCRun.receive_sound` with acceptance
   "Rust's evaluation did not fail" and the reduced claim's value read from Rust's scratch list,
   for every family of runs, one per challenge pair, each satisfying `OpsSound`. The receiver's own
-  first check (`wordsOk`, `countOk`) is discharged; `Char2` is discharged at `BinExt320`. -/
+  first check (`wordsOk`, `countOk`) is discharged; `Char2` is discharged at a challenge field (`Dsig.BinField.ChallengeField`: `GF(2^320)` or `GF(2^192)`). -/
 
 namespace Dsig.Verifier.ClaimBatchCEnd
 
@@ -407,7 +408,7 @@ challenge pair `p = (γ, ρ ∈ S^nc)`, each satisfying `OpsSound` against the m
 challenges `γ :: ρ`, the pairs on which the evaluation did not fail and the value Rust hands on
 (`Arena.last`) is `W~(ρ)` are at most `((K - 1) |S| + |S| · 2 nc) · |S|^nc / |S|`.
 
-Hypotheses and who discharges them: `h2` (the field; `receive_sound_binExt`); `hvs`, `hpts`
+Hypotheses and who discharges them: `h2` (the field; `receive_sound_field`); `hvs`, `hpts`
 (the driver `claim_batch_lean::receive` lays out one value and `n` coordinates per claim); `hS`
 (the challenge set); `hfalse` (the false statement); `hrun` (`OpsSound`, the Rust arena). The
 receiver's own check of the words and of `K` is not assumed: a statement it refuses fails every
@@ -456,21 +457,22 @@ theorem receive_sound_ops (h2 : Char2 F) (env : Env F) (K : UInt64) (vs : List F
 
 end count
 
-open Dsig.BinField in
-/-- **`receive_sound_ops` over `GF(2^320)`**: the field's characteristic discharged
-(`binExt_char2`). What remains: the input layout (`hvs`, `hpts`), the challenge set (`hS`), the
-false statement (`hfalse`), and `OpsSound` of each evaluation (`hrun`). -/
-theorem receive_sound_binExt (env : Env BinExt320) (K : UInt64) (vs : List BinExt320) (hvs : vs.length = K.toNat)
-    (hpts : env.pts.length = K.toNat * (env.w 1).toNat) (S : List BinExt320) (hS : S.Nodup)
-    (W : List Bool → BinExt320) (hfalse : ∃ c ∈ claimsOf env K vs, ¬ c.Holds ((decode env.w).logical W))
-    (cx : BinExt320 × List BinExt320 → UInt64) (A : BinExt320 × List BinExt320 → Arena BinExt320) (t0 : UInt64)
+open Dsig.BinField (ChallengeField) in
+/-- **`receive_sound_ops` over a challenge field** (`bin320`: `GF(2^320)`; `bin192`:
+`GF(2^192)`): the field's characteristic discharged (`ChallengeField.char2`). What remains: the
+input layout (`hvs`, `hpts`), the challenge set (`hS`), the false statement (`hfalse`), and
+`OpsSound` of each evaluation (`hrun`). -/
+theorem receive_sound_field (F : ChallengeField) (env : Env F.E) (K : UInt64) (vs : List F.E) (hvs : vs.length = K.toNat)
+    (hpts : env.pts.length = K.toNat * (env.w 1).toNat) (S : List F.E) (hS : S.Nodup)
+    (W : List Bool → F.E) (hfalse : ∃ c ∈ claimsOf env K vs, ¬ c.Holds ((decode env.w).logical W))
+    (cx : F.E × List F.E → UInt64) (A : F.E × List F.E → Arena F.E) (t0 : UInt64)
     (hrun : ∀ p, OpsSound (cx p) (envAt env p.1 p.2) (A p) t0 vs K false) :
     ((coinPairs S (tuples S (env.w 2).toNat)).filter (fun p =>
         (A p).ok && decide (mle p.2 W = (A p).last))).length * S.length
       ≤ ((K.toNat - 1) * S.length + S.length * ((env.w 2).toNat * 2)) * S.length ^ (env.w 2).toNat :=
-  receive_sound_ops binExt_char2 env K vs hvs hpts S hS W hfalse cx A t0 hrun
+  receive_sound_ops F.char2 env K vs hvs hpts S hS W hfalse cx A t0 hrun
 
 #assert_std_axioms no_universal_hom sndHom run_model accepts pair_isZero pair_word receive_sound_ops
-  receive_sound_binExt
+  receive_sound_field
 
 end Dsig.Verifier.ClaimBatchCEnd
