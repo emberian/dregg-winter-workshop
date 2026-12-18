@@ -219,6 +219,10 @@ root = "Dreggference.Evm.BlockCostMain"
 name = "evm-seg-cost"
 root = "Dreggference.Evm.SegCostMain"
 
+[[lean_exe]]
+name = "evm-seg-ranges"
+root = "Dreggference.Evm.SegRangesMain"
+
 # The rewriting census on a recorded block's basic-block templates: how often each candidate
 # circuit rewriting applies, in distinct templates and in executed instances, and what it saves.
 [[lean_exe]]
