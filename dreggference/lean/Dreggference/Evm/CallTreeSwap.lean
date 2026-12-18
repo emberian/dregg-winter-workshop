@@ -672,4 +672,135 @@ theorem enter_re {child : Frame} (hk : child.message.kind = .call) (O Sc : State
 
 #assert_std_axioms runPrecompile_re enter_re
 
+/-! ## An instruction that halts halts on every world's state -/
+
+/-- A read's result halts the same on every world: the world gives only the word it pushes or the
+bytes it copies. -/
+theorem finish_error_world {t : ReadTarget} (res : ReadResult t) (ctx : CallContext) (w w' : World)
+    (key : t.Key) (q : Nat) (wa r : Option ReadAccessKey) (m : Machine) {x : ExceptionalHalt × Machine × ReadTouch}
+    (h : res.finish ctx w key q wa r m = .error x) : res.finish ctx w' key q wa r m = .error x := by
+  cases res with
+  | push f =>
+    simp only [ReadResult.finish] at h ⊢
+    cases hc : m.chargeGas q with
+    | error p => rw [hc] at h; exact h
+    | ok m1 =>
+      rw [hc] at h
+      dsimp only at h ⊢
+      simp only [Machine.push] at h ⊢
+      by_cases hl : m1.stack.length < 1024
+      · rw [if_pos hl] at h; cases h
+      · rw [if_neg hl] at h ⊢; exact h
+  | copyCode perWord =>
+    simp only [ReadResult.finish] at h ⊢
+    cases h1 : m.popToNat with
+    | error p => rw [h1] at h; exact h
+    | ok p1 =>
+      obtain ⟨d, m1⟩ := p1
+      rw [h1] at h; dsimp only at h ⊢
+      cases h2 : m1.popToNat with
+      | error p => rw [h2] at h; exact h
+      | ok p2 =>
+        obtain ⟨o, m2⟩ := p2
+        rw [h2] at h; dsimp only at h ⊢
+        cases h3 : m2.popToNat with
+        | error p => rw [h3] at h; exact h
+        | ok p3 =>
+          obtain ⟨n, m3⟩ := p3
+          rw [h3] at h; dsimp only at h ⊢
+          cases h4 : m3.chargeGas (q + perWord * ceilDiv n 32 + m3.memoryExpansionCost [(d, n)]) with
+          | error p => rw [h4] at h; exact h
+          | ok m4 => rw [h4] at h; cases h
+
+theorem readRow_step_error (row : ReadRow) (rules : ForkRules) (ctx : CallContext) (v v' : ReadView)
+    (m : Machine) (ha : v'.accessedAddresses = v.accessedAddresses)
+    (hk : v'.accessedStorageKeys = v.accessedStorageKeys) {x : ExceptionalHalt × Machine × ReadTouch}
+    (h : row.step rules ctx v m = .error x) : row.step rules ctx v' m = .error x := by
+  obtain ⟨w', aa', ak'⟩ := v'
+  obtain ⟨w, aa, ak⟩ := v
+  simp only at ha hk
+  subst ha hk
+  unfold ReadRow.step at h ⊢
+  split
+  · rename_i hav; rw [if_pos hav] at h; exact h
+  · rename_i hav
+    rw [if_neg hav] at h
+    cases hp : row.target.pop m with
+    | error p => rw [hp] at h; exact h
+    | ok p =>
+      obtain ⟨key, m'⟩ := p
+      rw [hp] at h
+      dsimp only at h ⊢
+      have hq : row.price.quote rules ctx ⟨w', aa', ak'⟩ key = row.price.quote rules ctx ⟨w, aa', ak'⟩ key := by
+        obtain ⟨avail, target, price, result⟩ := row
+        cases price <;> rfl
+      rw [hq]
+      exact finish_error_world _ _ _ _ _ _ _ _ _ h
+
+/-- **A plain instruction but `SSTORE` that halts halts alike on every world's state.** -/
+theorem stepCore_error_reState {pc : Nat} {ctx : CallContext} {s : Frame.State} {op : PlainOp} (S : State)
+    (hop : op ≠ .sstore) {h : ExceptionalHalt} {s1 : Frame.State}
+    (he : PlainOp.stepCore pc ctx s op = .error (h, s1)) :
+    PlainOp.stepCore pc ctx (reState S s) op = .error (h, reState S s1) := by
+  unfold PlainOp.stepCore at he ⊢
+  rcases hf : PlainOp.family op with row | row | row | row | row | kind <;> rw [hf] at he
+  · simp only [Family.step] at he ⊢; rw [liftMachine_reState, he]; rfl
+  · simp only [Family.step] at he ⊢; rw [liftMachine_reState, he]; rfl
+  · simp only [Family.step] at he ⊢; rw [liftMachine_reState, he]; rfl
+  · simp only [Family.step] at he ⊢; rw [liftLog_reState, show (reState S s).machine = s.machine from rfl, he]; rfl
+  · simp only [Family.step, Frame.State.liftRead] at he ⊢
+    cases hc : row.step ctx.block.rules ctx s.readView s.machine with
+    | ok p => rw [hc] at he; cases he
+    | error x =>
+      obtain ⟨e, m, t⟩ := x
+      rw [hc] at he
+      simp only [Except.error.injEq, Prod.mk.injEq] at he
+      obtain ⟨rfl, rfl⟩ := he
+      rw [show (reState S s).machine = s.machine from rfl,
+        readRow_step_error row _ ctx s.readView (reState S s).readView s.machine rfl rfl hc]
+      simp only [reState_withMachine, applyReadTouch_reState]
+  · cases kind with
+    | persistent => exact absurd (by cases op <;> simp_all [PlainOp.family]) hop
+    | transient =>
+      simp only [Family.step, Frame.State.liftStore] at he ⊢
+      rw [show (reState S s).machine = s.machine from rfl]
+      have hn := tstore_noStorage (TstoreRow.ofRules ctx.block.rules) ctx.block.rules.opcodes ctx.isStatic s.machine
+      generalize (TstoreRow.ofRules ctx.block.rules).step ctx.block.rules.opcodes ctx.isStatic s.machine = r at hn he ⊢
+      rcases r with ⟨e, m, t⟩ | ⟨m, t⟩
+      · simp only [Except.error.injEq, Prod.mk.injEq] at he
+        obtain ⟨rfl, rfl⟩ := he
+        simp only [reState_withMachine]
+        rw [applyStoreTouch_transient_reState _ _ _ S _ (hn.1 e m t rfl)]
+      · cases he
+
+theorem effRun_error_reState {ctx : CallContext} {op : PlainOp} {args : List U256} {e : Frame.State} (O S : State)
+    (hop : op ≠ .sstore) {v : HaltView} (h : effRun ctx op args e = .error v) :
+    effRun (reCtx O ctx) op args (reState S e) = .error v := by
+  unfold effRun at h ⊢
+  rw [stepCore_reCtx O _ _ _ _ hop, show (reState S e).withMachine { (reState S e).machine with stack := args } =
+    reState S (e.withMachine { e.machine with stack := args }) from rfl]
+  cases hs : PlainOp.stepCore 0 ctx (e.withMachine { e.machine with stack := args }) op with
+  | ok s => rw [hs] at h; cases h
+  | error p =>
+    obtain ⟨hh, s1⟩ := p
+    rw [hs] at h
+    rw [stepCore_error_reState S hop hs]
+    cases h; rfl
+
+theorem effStep_error_reState {ctx : CallContext} {op : PlainOp} {args : List U256} {e : Frame.State} (O S : State)
+    (hop : op ≠ .sstore) {v : HaltView} (h : effStep ctx op args e = .error v) :
+    effStep (reCtx O ctx) op args (reState S e) = .error v := by
+  unfold effStep at h ⊢
+  rw [stepCore_reCtx O _ _ _ _ hop, show (reState S e).withMachine { (reState S e).machine with stack := args } =
+    reState S (e.withMachine { e.machine with stack := args }) from rfl]
+  cases hs : PlainOp.stepCore 0 ctx (e.withMachine { e.machine with stack := args }) op with
+  | ok s => rw [hs] at h; cases h
+  | error p =>
+    obtain ⟨hh, s1⟩ := p
+    rw [hs] at h
+    rw [stepCore_error_reState S hop hs]
+    cases h; rfl
+
+#assert_std_axioms finish_error_world readRow_step_error stepCore_error_reState effRun_error_reState effStep_error_reState
+
 end Dreggference.Evm.Sym
