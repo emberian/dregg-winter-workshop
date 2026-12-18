@@ -297,8 +297,31 @@ def segKey (feats : List Feature) (code : ByteArray) (start : Nat) : Dsig.Compil
   | some p => keyOf (SlabM.build (lowerPath p.spec))
   | none => ⟨noKey, []⟩
 
+/-- **The path circuit of a segment template**: `lowerPath` of its plan's spec (`noKey` where the
+block has no template). Its key `segKey` is this circuit with its Keccak-f permutations as calls,
+eliminated; a witness of the key gives one of the path circuit (`segPath_of_key`), and so does a
+witness of a stack of its instances (`SegStack.stack_sat`). The segment theorems start from it. -/
+def segPath (feats : List Feature) (code : ByteArray) (start : Nat) : SlabCircuit :=
+  match segPlan feats code start with
+  | some p => SlabM.build (lowerPath p.spec)
+  | none => noKey
+
+/-- A witness of a template's key gives a witness of its path circuit on the same public words. -/
+theorem segPath_of_key {feats : List Feature} {code : ByteArray} {start : Nat}
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (segKey feats code start).Sat pubIo w) :
+    ∃ w', (segPath feats code start).Sat pubIo w' := by
+  unfold segKey at hsat
+  unfold segPath
+  cases hp : segPlan feats code start with
+  | none =>
+    rw [hp] at hsat
+    exact absurd ((Dsig.Compiler.SlabCall.Circuit.sat_base _ _ _).1 hsat) (noKey_unsat pubIo w)
+  | some p =>
+    rw [hp] at hsat
+    exact keyOf_carries _ pubIo _ (fun w h => ⟨w, h⟩) w hsat
+
 /-- **A segment template's circuit, against Jaune's run, for every code and start.** If a witness
-satisfies `segKey feats code start` with public words `pubIo`, the key was built from a plan `p`
+satisfies the template's path circuit `segPath feats code start` with public words `pubIo`, the key was built from a plan `p`
 (the receiver recomputes it with `segPlan`), lifted at `p.depth = segDepth` of the code's table,
 and for every environment whose call runs `code` at a fork with the extensions `feats` and whose
 words are `pubIo` (`KeyHyp`):
@@ -315,7 +338,8 @@ words are `pubIo` (`KeyHyp`):
 * where the block ends the frame, the planned path describes the run from every entry with
   `p.depth + k` words.
 
-Who discharges the hypotheses: `hsat` is the proof's verification; `env.ctx.code = code` and the
+Who discharges the hypotheses: `hsat` is the proof's verification (of the key, through
+`segPath_of_key`, or of a stack of the template's instances, through `SegStack.stack_sat`); `env.ctx.code = code` and the
 features that the frame runs the code the receiver keyed at the block's fork; `KeyHyp` what the
 receiver checks of the published words: the atoms are the handed-in words (links to the
 producing segments, read through the producer's route map: `link_drop`), the entry memory
@@ -326,7 +350,7 @@ block; the continuation by the next stage's statement (`SegChain.chain_cont`). A
 `p.depth + k` stack words is the segment entry in the environment built from it (`entry_match`). -/
 theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat}
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
-    (hsat : (segKey feats code start).Sat pubIo w) :
+    (hsat : (segPath feats code start).Sat pubIo w) :
     ∃ p, segPlan feats code start = some p ∧ p.depth = segDepth (codeTable code).getOp start ∧
       ∀ env : Env, env.ctx.code = code → (∀ f ∈ feats, f.get env.ctx.block.rules.opcodes = true) →
         KeyHyp p.spec pubIo env →
@@ -341,16 +365,15 @@ theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat}
               Cont env (segEntry start (p.depth + k)) (st.pre kt)
         | none => ∀ k, p.depth + k + blockLen (codeTable code).getOp start ≤ 1024 →
             Cont env (segEntry start (p.depth + k)) p.path := by
-  unfold segKey at hsat
+  unfold segPath at hsat
   cases hp : segPlan feats code start with
   | none =>
     rw [hp] at hsat
-    exact absurd ((Dsig.Compiler.SlabCall.Circuit.sat_base _ _ _).1 hsat) (noKey_unsat pubIo w)
+    exact absurd hsat (noKey_unsat pubIo w)
   | some p =>
     rw [hp] at hsat
     obtain ⟨hd, hw, ⟨hcs, hbs, -⟩, -, -, hcut⟩ := segPlan_spec hp
     refine ⟨p, rfl, hd, ?_⟩
-    refine keyOf_carries _ pubIo _ (fun w hsat => ?_) w hsat
     intro env hcode hf hyp
     obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w p.spec) hsat
     generalize ((lowerPath p.spec).run SlabSt.empty).1 = pub at hpub hP
@@ -389,7 +412,7 @@ structure KeyRest (P : PathSpec) (pubIo : List (BitVec 64)) (env : Env) : Prop w
 theorem KeyRest.hyp {P : PathSpec} {pubIo : List (BitVec 64)} {env : Env} (r : KeyRest P pubIo env)
     (m : MemsHold P pubIo env) : KeyHyp P pubIo env := ⟨r.defs, r.atoms, r.reads, r.cds, m⟩
 
-/-- **A segment template's staged checks.** If a witness satisfies `segKey feats code start` with
+/-- **A segment template's staged checks.** If a witness satisfies the template's path circuit `segPath feats code start` with
 public words `pubIo`, the key was built from the plan `p`, and for every environment whose call runs
 `code` at a fork with the extensions `feats`, whose words pass the receiver's checks but for the
 memory records (`KeyRest`), and every `T`: if the memory records of memories at most `T` writes over
@@ -397,27 +420,27 @@ the entry are right (`MemsHoldTo`), then every published output of stage at most
 the writes after which at most `T` writes come before, `segStg`) is its expression's value, and every
 base of stage at most `T` is a multiple of 32 below `2^128`.
 
-Who discharges the hypotheses: `hsat` the proof's verification; the code and features as for
+Who discharges the hypotheses: `hsat` the proof's verification (of the key through
+`segPath_of_key`, or of a stack of instances through `SegStack.stack_sat`); the code and features as for
 `segKey_sound`; `KeyRest` the receiver's links, call data and storage checks; `MemsHoldTo` the
 frame's read/write table for the accesses before the stage's write (`Seg.chain_mems`). -/
 theorem segKey_staged {feats : List Feature} {code : ByteArray} {start : Nat}
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
-    (hsat : (segKey feats code start).Sat pubIo w) :
+    (hsat : (segPath feats code start).Sat pubIo w) :
     ∃ p, segPlan feats code start = some p ∧
       ∀ env : Env, KeyRest p.spec pubIo env → ∀ T, MemsHoldTo p.spec pubIo env T →
         (∀ (j s : Nat) (e : Expr), p.spec.ostg[j]?.join = some s → s ≤ T → p.spec.outs[j]? = some e →
           pubNat pubIo (p.spec.nb + 2 * p.spec.nl + j) = (e.eval env).toNat) ∧
         (∀ (j s : Nat) (c : Expr), p.spec.bstg[j]? = some s → s ≤ T → p.spec.bases[j]? = some c →
           (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128) := by
-  unfold segKey at hsat
+  unfold segPath at hsat
   cases hp : segPlan feats code start with
   | none =>
     rw [hp] at hsat
-    exact absurd ((Dsig.Compiler.SlabCall.Circuit.sat_base _ _ _).1 hsat) (noKey_unsat pubIo w)
+    exact absurd hsat (noKey_unsat pubIo w)
   | some p =>
     rw [hp] at hsat
     refine ⟨p, rfl, ?_⟩
-    refine keyOf_carries _ pubIo _ (fun w hsat => ?_) w hsat
     intro env hr T hm
     obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_staged w p.spec) hsat
     generalize ((lowerPath p.spec).run SlabSt.empty).1 = pub at hpub hP

@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.SegMem
+import Dreggference.Evm.SegStack
 
 /-!
 # A frame of basic-block instances, its memory from the read/write table
@@ -183,6 +184,22 @@ theorem chain_run {feats : List Feature} {code : ByteArray} {env : Env} (hcode :
   exact hc s0 (entry_match (by rw [hs]; rfl) (fun j hj => absurd hj (Nat.not_lt_zero _))
     (by rw [hmem, hm]; rfl) (by rw [hsize, hm]; rfl) (by rw [hm]; exact ⟨0, rfl⟩) (by decide))
 
+/-- **A stack of a template's instances accepts each of them.** A witness of `SegStack.stack` of the
+template's path circuit gives every instance a witness of the path circuit on its own slice of the
+stack's public words: `Accepted` for every stage whose public words are such a slice, which is how a
+block's instances proved as one batch member per template (`emit-evm-tx --segs .. --out`) enter
+`chain_run`. Who discharges `hplain`: the receiver, deciding `SegStack.Plain` of the circuit it
+computes from the code. -/
+theorem stack_accepted {feats : List Feature} {code : ByteArray} {start n : Nat} {pub : List (BitVec 64)}
+    {w : Nat → BitVec 64} (hplain : SegStack.Plain (segPath feats code start))
+    (h : (SegStack.stack (segPath feats code start) n).Sat pub w) :
+    pub = (List.range n).flatMap (fun r => (segPath feats code start).pubIoWords.map
+      (SegStack.inst w (segPath feats code start).numWords r)) ∧
+    ∀ r, r < n → ∃ w', (segPath feats code start).Sat ((segPath feats code start).pubIoWords.map
+      (SegStack.inst w (segPath feats code start).numWords r)) w' :=
+  let h' := SegStack.stack_sat hplain h
+  ⟨h'.1, fun r hr => ⟨_, h'.2 r hr⟩⟩
+
 /-! ## The frame statement -/
 
 open Classical in
@@ -255,6 +272,6 @@ theorem segStmt_env {feats : List Feature} {code : ByteArray} {stages : List Sta
   · cases h
 
 #assert_std_axioms planned_mem planned_of_mem chain_planned chain_memsOk chain_entry chain_run
-  segStmt_sound segStmt_env
+  stack_accepted segStmt_sound segStmt_env
 
 end Dreggference.Evm.Seg

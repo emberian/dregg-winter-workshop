@@ -239,9 +239,11 @@ structure Stage where
   /-- How the block hands the frame to the next (unused for the last block). -/
   hand : Handoff := .fall
 
-/-- Every instance's proof verifies against its template's key. -/
+/-- Every instance's public words have a witness of its template's path circuit (`segPath`): a
+proof of the instance against its template's key gives one (`segPath_of_key`), and so does a proof
+of a stack of the template's instances (`SegStack.stack_sat`). -/
 def Accepted (feats : List Feature) (code : ByteArray) (ss : List Stage) : Prop :=
-  ∀ s ∈ ss, ∃ w, (segKey feats code s.start).Sat s.pubIo w
+  ∀ s ∈ ss, ∃ w, (segPath feats code s.start).Sat s.pubIo w
 
 /-- What the receiver checks of one instance's words and depth. -/
 structure Inst (feats : List Feature) (code : ByteArray) (env : Env) (s : Stage) (p : SegPlan) : Prop where
