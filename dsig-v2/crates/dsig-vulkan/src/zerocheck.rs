@@ -20,6 +20,7 @@ use crate::{Buffer, Device, Error, Kernel, Step, binexts_as_bytes, copy_bytes_to
 
 const MODE_SUMS: u32 = 0;
 const MODE_FOLD: u32 = 1;
+const MODE_WEIGHT: u32 = 2;
 const FLAG_C: u32 = 1;
 const FLAG_SUMS: u32 = 2;
 const FLAG_TABLE: u32 = 4;
@@ -65,7 +66,7 @@ impl<D: Deref<Target = Device>> GpuZerocheck<D> {
     /// Tables from packed words, one word a row (`c` empty for a region without a `C` side), each
     /// entry `sum_b bit_b(word) eq6[b]`.
     pub fn start_words(dev: D, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64]) -> Result<Self, Error> {
-        Self::start_words_in(dev, a, b, c, eq6, None)
+        Self::start_words_in(dev, a, b, c, eq6, None, false)
     }
 
     /// [`Self::start_words`] with the weight table `e` (one entry a row): a weighted session,
@@ -74,16 +75,56 @@ impl<D: Deref<Target = Device>> GpuZerocheck<D> {
         if e.len() != a.len() {
             return Err(Error::Shape(format!("GpuZerocheck weight of {} entries for {} rows", e.len(), a.len())));
         }
-        Self::start_words_in(dev, a, b, c, eq6, Some(e))
+        Self::start_words_in(dev, a, b, c, eq6, Some(e), true)
     }
 
-    fn start_words_in(dev: D, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64], e: Option<&[BinExt]>) -> Result<Self, Error> {
+    /// [`Self::start_words_weighted`] with the weight `E_i = eq(tau, i)` on the rows whose bit
+    /// `i mod 2^period_log` of `live` is set and zero on the others, built on the device from the
+    /// factors `lo` (`eq` of the low `log2 |lo|` variables of `tau`) and `hi` (of the rest), so
+    /// only the factors and the mask cross the bus.
+    pub fn start_words_live(
+        dev: D,
+        a: &[u64],
+        b: &[u64],
+        c: &[u64],
+        eq6: &[BinExt; 64],
+        (lo, hi): (&[BinExt], &[BinExt]),
+        live: &[u64],
+        period_log: u32,
+    ) -> Result<Self, Error> {
+        let rows = a.len();
+        if !lo.len().is_power_of_two() || lo.len() * hi.len() != rows || (1usize << period_log) > rows || live.len() != (1usize << period_log).div_ceil(64) {
+            return Err(Error::Shape(format!(
+                "GpuZerocheck live weight: factors of {} and {} entries, mask of {} words, period 2^{period_log}, {rows} rows",
+                lo.len(),
+                hi.len(),
+                live.len()
+            )));
+        }
+        let mut s = Self::start_words_in(dev, a, b, c, eq6, None, true)?;
+        let fac = s.dev.buffer(((lo.len() + hi.len()) * BIN_EXT_BYTES + live.len() * 8) as u64)?;
+        let flags = period_log << 8;
+        let groups = rows.div_ceil(128).min(4096) as u32;
+        let steps = [
+            Step::UploadAt(&fac, 0, binexts_as_bytes(lo)),
+            Step::UploadAt(&fac, (lo.len() * BIN_EXT_BYTES) as u64, binexts_as_bytes(hi)),
+            Step::UploadAt(&fac, ((lo.len() + hi.len()) * BIN_EXT_BYTES) as u64, words_as_bytes(live)),
+            Step::TimerStart,
+            Step::Dispatch(Kernel::SlabZerocheck, vec![&s.cur, &s.cur, &fac, &s.aux], [to_u32(rows, "rows")?, MODE_WEIGHT, lo.len().trailing_zeros(), flags], groups),
+            Step::TimerStop,
+        ];
+        s.dev.run_with(&steps, |_| ())?;
+        s.kernel_ms += s.dev.last_kernel_ms().unwrap_or(0.0);
+        Ok(s)
+    }
+
+    fn start_words_in(dev: D, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64], e: Option<&[BinExt]>, weighted: bool) -> Result<Self, Error> {
         let len = a.len();
         let has_c = !c.is_empty();
         if b.len() != len || (has_c && c.len() != len) {
             return Err(Error::Shape(format!("GpuZerocheck sides of {len}, {} and {} words", b.len(), c.len())));
         }
-        let mut s = Self::alloc(dev, len, has_c, e.is_some())?;
+        let mut s = Self::alloc(dev, len, has_c, weighted)?;
         let sides = if has_c { 3 } else { 2 };
         let words = s.dev.buffer((sides * len) as u64 * 8)?;
         let eq = s.dev.buffer(64 * BIN_EXT_BYTES as u64)?;

@@ -731,6 +731,42 @@ fn weighted_zerocheck_rounds_on_the_gpu_have_the_cpu_messages() {
 }
 
 #[test]
+fn live_row_weight_built_on_the_gpu_is_the_masked_eq_table() {
+    use dsig_binfield::poly::{eq_table, fold};
+    use dsig_binfield::{BinExt, GF2_64};
+    use dsig_vulkan::zerocheck::GpuZerocheck;
+
+    let Some(dev) = gpu("live_row_weight") else { return };
+    if !dev.info().has_subgroup_size_control_32 {
+        eprintln!("live_row_weight: skipped (no subgroup size 32 control)");
+        return;
+    }
+    let mut rng = SplitMix64::new(0x11FE_0E16_u64);
+    let ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    // (rows, low factor variables, mask period): one period, and a mask repeated over lanes.
+    for (vars, lo_vars, period_log) in [(9usize, 4usize, 9u32), (14, 12, 14), (13, 5, 10)] {
+        let n = 1usize << vars;
+        let eq6: [BinExt; 64] = core::array::from_fn(|_| ext(&mut rng));
+        let words = |rng: &mut SplitMix64| -> Vec<u64> { (0..n).map(|_| rng.next_u64()).collect() };
+        let (a, b, c) = (words(&mut rng), words(&mut rng), words(&mut rng));
+        let tau: Vec<BinExt> = (0..vars).map(|_| ext(&mut rng)).collect();
+        let period = 1usize << period_log;
+        let live: Vec<u64> = (0..period.div_ceil(64)).map(|_| rng.next_u64()).collect();
+        let is_live = |i: usize| (live[(i % period) / 64] >> (i % 64)) & 1 == 1;
+        let eq = eq_table(&tau);
+        let e: Vec<BinExt> = (0..n).map(|i| if is_live(i) { eq[i] } else { BinExt::ZERO }).collect();
+        let (lo, hi) = (eq_table(&tau[..lo_vars]), eq_table(&tau[lo_vars..]));
+        let mut z = GpuZerocheck::start_words_live(&dev, &a, &b, &c, &eq6, (&lo, &hi), &live, period_log).unwrap();
+        assert_eq!(z.weight().unwrap(), e, "vars={vars} weight");
+        let mut want = GpuZerocheck::start_words_weighted(&dev, &a, &b, &c, &eq6, &e).unwrap();
+        assert_eq!(z.sums_weighted().unwrap(), want.sums_weighted().unwrap(), "vars={vars} first message");
+        let r = ext(&mut rng);
+        assert_eq!(z.bind_weighted(r, true).unwrap(), want.bind_weighted(r, true).unwrap(), "vars={vars} second message");
+        assert_eq!(z.weight().unwrap(), fold(&e, r), "vars={vars} folded weight");
+    }
+}
+
+#[test]
 fn bitsliced_binext_mul_and_sumcheck_match_cpu_bit_for_bit() {
     use dsig_binfield::{BinExt, GF2_64};
     use dsig_binfield::poly::fold;

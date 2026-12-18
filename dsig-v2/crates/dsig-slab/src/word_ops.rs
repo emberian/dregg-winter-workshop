@@ -2673,6 +2673,7 @@ fn factor_word_step_weights(
     let g1 = scale_data * gamma;
     let [s0, s1, s2] = [scale_data, g1, g1 * gamma];
     let num_words = 1usize << sys.transparent_word_vars();
+    let mut phase = crate::slab::PhaseTimer::start();
 
     let mut op_index: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     let mut p_ops: Vec<[BinExt; 64]> = Vec::new();
@@ -2763,6 +2764,7 @@ fn factor_word_step_weights(
         }
     }
     jobs.resize_with(q_ops.len(), Vec::new);
+    phase.lap("step weights: flat rows and block references");
     // A shift whose terms touch at least an eighth of the words is held dense and filled across
     // the pool by ranges of words; the others stay sparse, one task each. The words a shift
     // touches are counted exactly, on a bitmap of the words, before anything is written.
@@ -2801,6 +2803,7 @@ fn factor_word_step_weights(
             }
         })
         .collect();
+    phase.lap("step weights: words each shift touches");
     for (q, js) in q_ops.iter_mut().zip(&jobs) {
         let WordCoefficients::Dense(row) = q else { continue };
         if js.is_empty() {
@@ -2825,6 +2828,7 @@ fn factor_word_step_weights(
             }
         });
     }
+    phase.lap("step weights: dense shifts");
     let sparse: Vec<usize> = (0..q_ops.len()).filter(|&oi| matches!(q_ops[oi], WordCoefficients::Sparse(_)) && !jobs[oi].is_empty()).collect();
     let filled: Vec<WordCoefficients> = par::map_range(sparse.len(), 1, |k| {
         let WordCoefficients::Sparse(row) = &q_ops[sparse[k]] else { unreachable!("a sparse shift") };
@@ -2842,6 +2846,7 @@ fn factor_word_step_weights(
     for (oi, q) in sparse.into_iter().zip(filled) {
         q_ops[oi] = q;
     }
+    phase.lap("step weights: sparse shifts");
 
     // Only the word-outer SIMD path needs the transpose.
     let mut word_terms = Vec::new();
@@ -3024,31 +3029,39 @@ enum RowWeight {
     /// 64 rows at a time from its factored form ([`StreamingEq`]), the dense rounds factor it
     /// out of their sums ([`DenseRegion`]).
     Eq(Vec<BinExt>),
-    /// Any weight, as a table (zero on padding and blinding rows).
-    Table(Vec<BinExt>),
+    /// `eq(tau_rows, row)` on the live rows and zero on the others (padding rows of a template
+    /// layout): row `x` is live when bit `x mod 2^period_log` of `live` is set (one mask a lane
+    /// for lane-major rows). Never a table on the GPU, which builds it from `eq`'s factors and
+    /// the mask; the CPU's dense rounds write it once ([`DenseRegion::new`]).
+    Live { tau_rows: Vec<BinExt>, live: Vec<u64>, period_log: usize },
 }
 
-impl RowWeight {
-    /// The rows the weight covers out of `rows` (a table may be shorter: the rows past it weigh zero).
-    fn live_rows(&self, rows: usize) -> usize {
-        match self {
-            Self::Eq(_) => rows,
-            Self::Table(e) => e.len().min(rows),
-        }
-    }
+/// Whether row `x` is live in the mask `live` of period `2^period_log` ([`RowWeight::Live`]).
+fn is_live(live: &[u64], period_log: usize, x: usize) -> bool {
+    let p = x & ((1 << period_log) - 1);
+    (live[p >> 6] >> (p & 63)) & 1 == 1
+}
+
+/// The live mask of `sys`'s rows (`2^rv` of them) under `layout`, one bit a row, built across the pool.
+fn live_mask(layout: &RowLayout, sys: &WordSystem, rv: usize) -> Vec<u64> {
+    let rows = 1usize << rv;
+    par::fill_vec(rows.div_ceil(64), 0u64, 1 << 10, |off, chunk| {
+        let (lo, hi) = (off * 64, ((off + chunk.len()) * 64).min(rows));
+        layout.visit_active_in(sys, lo, hi, |row, _| chunk[row / 64 - off] |= 1 << (row % 64));
+    })
 }
 
 /// The 729 sums `acc[v] = sum_row e(row) (A(v) B(v) + C(v))` over the rows of `weight` (a row
 /// past the packed words, or with weight zero, adds nothing). Uses a 2.5 KiB L1-resident
 /// [`WordBitMap`] (`eval8`) per 64-row group instead of an 80 KiB byte table.
 fn bit_round_sums(weight: &RowWeight, a_words: &[u64], b_words: &[u64], c_words: &[u64]) -> Vec<BinExt> {
-    let rows = weight.live_rows(a_words.len());
-    let eq = match weight {
-        RowWeight::Eq(tau_rows) => Some(StreamingEq::new(tau_rows)),
-        RowWeight::Table(_) => None,
+    let rows = a_words.len();
+    let (tau_rows, live) = match weight {
+        RowWeight::Eq(tau_rows) => (tau_rows, None),
+        RowWeight::Live { tau_rows, live, period_log } => (tau_rows, Some((live, *period_log))),
     };
-    let e_bytes = if eq.is_some() { 0 } else { rows * core::mem::size_of::<BinExt>() };
-    dsig_field::traffic::stream(e_bytes + rows * 3 * 8, 0);
+    let eq = StreamingEq::new(tau_rows);
+    dsig_field::traffic::stream(rows * 3 * 8, 0);
     struct Work {
         acc: Vec<BinExt>,
         e: [BinExt; 64],
@@ -3079,20 +3092,21 @@ fn bit_round_sums(weight: &RowWeight, a_words: &[u64], b_words: &[u64], c_words:
             }
             w.e[n..].fill(BinExt::ZERO);
             let ew = &mut w.e[..n];
-            match (weight, &eq) {
-                (RowWeight::Table(e), _) => ew.copy_from_slice(&e[lo..hi]),
-                (RowWeight::Eq(_), Some(eq)) => {
-                    if eq.lo_len() >= 64 {
-                        let s = eq.block_scale(lo / eq.lo_len());
-                        let at = lo % eq.lo_len();
-                        scale_slice(s, &eq.lo_table()[at..at + n], ew);
-                    } else {
-                        for (i, slot) in ew.iter_mut().enumerate() {
-                            *slot = eq.eval_at(lo + i);
-                        }
+            if eq.lo_len() >= 64 {
+                let s = eq.block_scale(lo / eq.lo_len());
+                let at = lo % eq.lo_len();
+                scale_slice(s, &eq.lo_table()[at..at + n], ew);
+            } else {
+                for (i, slot) in ew.iter_mut().enumerate() {
+                    *slot = eq.eval_at(lo + i);
+                }
+            }
+            if let Some((live, period_log)) = live {
+                for (i, slot) in ew.iter_mut().enumerate() {
+                    if !is_live(live, period_log, lo + i) {
+                        *slot = BinExt::ZERO;
                     }
                 }
-                (RowWeight::Eq(_), None) => unreachable!("an eq weight has its factored table"),
             }
             if w.e[..n].iter().all(|&e| e == BinExt::ZERO) {
                 return w;
@@ -3471,20 +3485,15 @@ impl DenseRegion {
         let eq6: [BinExt; 64] = eq_table(rho).try_into().expect("six bound variables");
         let e6 = dot(&eq6, &eq_table(tau_j));
         let rows = a.len();
-        // A weight table goes to the GPU as given: the device's sums and folded table are linear in
-        // it, so the host scales them by `e6` (`DenseTables::Gpu::scale`) instead of the table.
+        // A live-row weight is built on the GPU from `eq`'s factors and the mask; the device's sums
+        // and folded table are linear in it, so the host scales them by `e6`
+        // (`DenseTables::Gpu::scale`).
         #[cfg(feature = "vulkan")]
-        if let RowWeight::Table(e_rows) = &weight
-            && rows >= crate::gpu::ZEROCHECK_GPU_MIN_ROWS
-            && let e_full = if e_rows.len() >= rows {
-                std::borrow::Cow::Borrowed(&e_rows[..rows])
-            } else {
-                // Rows past a shorter table weigh zero.
-                let mut e = e_rows.clone();
-                e.resize(rows, BinExt::ZERO);
-                std::borrow::Cow::Owned(e)
-            }
-            && let Some(mut session) = crate::gpu::maybe_start_zerocheck_words_weighted(&a, &b, &c, &eq6, &e_full)
+        if let RowWeight::Live { tau_rows, live, period_log } = &weight
+            && let Some(mut session) = crate::gpu::maybe_start_zerocheck_words_live(&a, &b, &c, &eq6, || {
+                let k = tau_rows.len().min(DENSE_EQ_LO);
+                (eq_table(&tau_rows[..k]), eq_table(&tau_rows[k..]))
+            }, live, *period_log as u32)
         {
             let pending = Some(GpuSums::Table(session.sums_weighted()));
             let tables = DenseTables::Gpu { session, rows, start: crate::slab::Span::now(), pending, scale: e6 };
@@ -3493,13 +3502,14 @@ impl DenseRegion {
         }
         let weight = match weight {
             RowWeight::Eq(tau_rows) => DenseWeight::Eq { tau_rows, k: e6 },
-            RowWeight::Table(e_rows) => {
-                let live = e_rows.len().min(rows);
-                dsig_field::traffic::stream(live * core::mem::size_of::<BinExt>(), rows * core::mem::size_of::<BinExt>());
+            RowWeight::Live { tau_rows, live, period_log } => {
+                let eq = eq_table(&tau_rows);
+                dsig_field::traffic::stream(rows * core::mem::size_of::<BinExt>(), rows * core::mem::size_of::<BinExt>());
                 DenseWeight::Table(par::fill_vec(rows, BinExt::ZERO, 1 << 12, |off, chunk| {
-                    let n = live.saturating_sub(off).min(chunk.len());
-                    if n > 0 {
-                        scale_slice(e6, &e_rows[off..off + n], &mut chunk[..n]);
+                    for (i, e) in chunk.iter_mut().enumerate() {
+                        if is_live(&live, period_log, off + i) {
+                            *e = e6 * eq[off + i];
+                        }
                     }
                 }))
             }
@@ -3945,6 +3955,11 @@ fn prove_word_inner_factored(
     let transpose = eq_rho_lane.is_some_and(|lanes| lanes.len() >= num_words);
     let mut phase = crate::slab::PhaseTimer::start();
     let factored = factor_word_step_weights(sys, eq_r_j, r_i, scale_data, gamma, transpose);
+    if crate::slab::trace_enabled() {
+        let dense = factored.q_ops.iter().filter(|q| matches!(q, WordCoefficients::Dense(_))).count();
+        let entries: usize = factored.q_ops.iter().map(|q| if let WordCoefficients::Sparse(row) = q { row.len() } else { 0 }).sum();
+        eprintln!("word inner: {} shifts, {dense} dense, sparse entries {entries}, {} words", factored.q_ops.len(), 1usize << wv);
+    }
     phase.lap("word inner: factored step weights");
     let k_op = factored.p_ops.len();
 
@@ -4370,7 +4385,10 @@ fn prove_joint_outer(
         assert!(reg.a_words.len() == words_m && reg.b_words.len() == words_m && reg.c_words.len() == words_m);
         match &reg.rows {
             RowWeight::Eq(tau_rows) => assert_eq!(tau_rows.len(), reg.w_m - BIT_VARS),
-            RowWeight::Table(e) => assert_eq!(e.len(), words_m),
+            RowWeight::Live { tau_rows, live, period_log } => {
+                assert_eq!(tau_rows.len(), reg.w_m - BIT_VARS);
+                assert!(*period_log <= tau_rows.len() && live.len() == (1usize << period_log).div_ceil(64));
+            }
         }
         let scale = reg.weight * suf[reg.w_m];
         let reg_acc = bit_round_sums(&reg.rows, &reg.a_words, &reg.b_words, &reg.c_words);
@@ -4433,7 +4451,7 @@ fn prove_joint_outer(
                     let (rows, eq_weight) = (reg.a_words.len(), matches!(reg.rows, RowWeight::Eq(_)));
                     let claim = match &reg.rows {
                         RowWeight::Eq(_) => eval_bit_claim(&reg_acc, &challenges),
-                        RowWeight::Table(_) => BinExt::ZERO,
+                        RowWeight::Live { .. } => BinExt::ZERO,
                     };
                     let dense = DenseRegion::new(&tau[..BIT_VARS], &challenges, claim, reg.rows, reg.a_words, reg.b_words, reg.c_words);
                     if crate::slab::trace_enabled() {
@@ -4725,28 +4743,47 @@ impl Coprocessor for WordAndCo<'_> {
         let rv = row_layout.row_vars_transparent();
         let rows_pad = 1usize << rv;
 
-        // Each row's `(A, B, C)` words across the pool, then one side at a time.
+        // Each row's `(A, B, C)` words across the pool, every task writing its own range of rows of
+        // the three sides.
         const ROWS_JOB: usize = 1 << 12;
         let sys = self.system;
         let full_flat = sys.blocks.is_empty() && sys.consts.len() == rows_pad;
-        let rows: Vec<[u64; 3]> = par::fill_vec(rows_pad, [0u64; 3], ROWS_JOB, |off, chunk| {
-            row_layout.visit_active_in(sys, off, off + chunk.len(), |row, at| {
-                chunk[row - off] = match at {
-                    Some((blk, r, t)) => blk.eval_instance_row(r, t, seg_words),
-                    None => sys.eval_flat_row(row - row_layout.flat_base, seg_words),
-                };
+        let mut a_words = par::fill_vec(rows_pad, 0u64, ROWS_JOB, |_, _| {});
+        let mut b_words = par::fill_vec(rows_pad, 0u64, ROWS_JOB, |_, _| {});
+        let mut c_words = par::fill_vec(rows_pad, 0u64, ROWS_JOB, |_, _| {});
+        {
+            struct Sides(*mut u64, *mut u64);
+            // SAFETY: tasks write only the rows of their own chunk of `a_words` (below).
+            unsafe impl Sync for Sides {}
+            impl Sides {
+                /// # Safety
+                /// `row < rows_pad`, and no other task writes `row`.
+                unsafe fn put(&self, row: usize, vb: u64, vc: u64) {
+                    unsafe {
+                        *self.0.add(row) = vb;
+                        *self.1.add(row) = vc;
+                    }
+                }
+            }
+            let bc = Sides(b_words.as_mut_ptr(), c_words.as_mut_ptr());
+            par::for_each_chunk_mut(&mut a_words, ROWS_JOB, |off, chunk| {
+                row_layout.visit_active_in(sys, off, off + chunk.len(), |row, at| {
+                    let [va, vb, vc] = match at {
+                        Some((blk, r, t)) => blk.eval_instance_row(r, t, seg_words),
+                        None => sys.eval_flat_row(row - row_layout.flat_base, seg_words),
+                    };
+                    chunk[row - off] = va;
+                    // SAFETY: `row` lies in this task's chunk `off .. off + chunk.len()` of rows,
+                    // inside `b_words` and `c_words` (each `rows_pad` long), and no other task writes it.
+                    unsafe { bc.put(row, vb, vc) };
+                });
             });
-        });
-        let side = |s: usize| par::fill_vec(rows_pad, 0u64, ROWS_JOB, |off, chunk| chunk.iter_mut().zip(&rows[off..]).for_each(|(o, v)| *o = v[s]));
-        let (a_words, b_words, c_words) = (side(0), side(1), side(2));
-        drop(rows);
+        }
+        phase.lap("word_and: row words");
         let rows_weight = if full_flat {
             RowWeight::Eq(tau_i.clone())
         } else {
-            let eq_tau_i = eq_table(&tau_i);
-            RowWeight::Table(par::fill_vec(rows_pad, BinExt::ZERO, ROWS_JOB, |off, chunk| {
-                row_layout.visit_active_in(sys, off, off + chunk.len(), |row, _| chunk[row - off] = eq_tau_i[row]);
-            }))
+            RowWeight::Live { tau_rows: tau_i.clone(), live: live_mask(&row_layout, sys, rv), period_log: rv }
         };
         phase.lap("word_and: rows");
 
@@ -4988,7 +5025,6 @@ impl Coprocessor for SimdWordAndCo<'_> {
         let m = self.system.num_rows();
 
         // `(A, B, C)` across all `2^lane_vars` lanes, in 64-lane batches.
-        let total_row_words = num_lanes << rv;
         let [a_words, b_words, c_words] = self.system.eval_lane_rows(seg_words, lane_stride, num_lanes, rv);
 
         let tau: Vec<BinExt> = tau_j.iter().chain(&tau_i).chain(&tau_l).copied().collect();
@@ -4996,16 +5032,9 @@ impl Coprocessor for SimdWordAndCo<'_> {
         let rows_weight = if m == (1usize << rv) {
             RowWeight::Eq(tau[BIT_VARS..w].to_vec())
         } else {
-            let eq_tau_i = eq_table(&tau_i);
-            let eq_tau_l = eq_table(&tau_l);
-            let mut e_rows = vec![BinExt::ZERO; total_row_words];
+            // Rows are lane-major: every lane's rows have the system's live rows.
             let layout = RowLayout::from_system(self.system);
-            for (l, &etl) in eq_tau_l.iter().enumerate() {
-                layout.visit_active(self.system, |row, _| {
-                    e_rows[(l << rv) + row] = etl * eq_tau_i[row];
-                });
-            }
-            RowWeight::Table(e_rows)
+            RowWeight::Live { tau_rows: tau[BIT_VARS..w].to_vec(), live: live_mask(&layout, self.system, rv), period_log: rv }
         };
 
         let region = OuterRegion { w_m: w, weight: BinExt::ONE, rows: rows_weight, a_words, b_words, c_words };
