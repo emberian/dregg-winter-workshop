@@ -366,43 +366,54 @@ impl ProductSums {
     }
 
     /// Phase 2 on 512-bit registers: per pair of staged registers (one load), every active lane
-    /// byte through twenty of its matrices at a time, the accumulators in registers, two lane bytes
-    /// per three-way XOR.
+    /// byte through eight of its matrices at a time ([`accumulate_chunk`]), the accumulators in
+    /// registers, two lane bytes per three-way XOR.
     #[inline(always)]
     unsafe fn accumulate_512(&self, staged: &[V], n_active: usize, acc: &mut [V]) {
         unsafe {
-            const HALF: usize = WEIGHT_BYTES / 2;
             assert!(staged.len() >= STAGED * n_active && acc.len() >= STAGED * WEIGHT_BYTES);
-            let base = staged.as_ptr();
             for pair in 0..STAGED / 2 {
-                for b0 in [0, HALF] {
-                    let mut sums = [_mm512_setzero_si512(); HALF];
-                    let mut a = 0;
-                    while a + 1 < n_active {
-                        let c0 = _mm512_loadu_si512(base.add(staged_index(2 * pair, a, n_active)).cast());
-                        let c1 = _mm512_loadu_si512(base.add(staged_index(2 * pair, a + 1, n_active)).cast());
-                        let (m0, m1) = (self.matrices.get_unchecked(a), self.matrices.get_unchecked(a + 1));
-                        for b in 0..HALF {
-                            let g0 = _mm512_gf2p8affine_epi64_epi8::<0>(c0, _mm512_set1_epi64(m0[b0 + b] as i64));
-                            let g1 = _mm512_gf2p8affine_epi64_epi8::<0>(c1, _mm512_set1_epi64(m1[b0 + b] as i64));
-                            sums[b] = _mm512_ternarylogic_epi64::<0x96>(sums[b], g0, g1);
-                        }
-                        a += 2;
-                    }
-                    if a < n_active {
-                        let c0 = _mm512_loadu_si512(base.add(staged_index(2 * pair, a, n_active)).cast());
-                        let m0 = self.matrices.get_unchecked(a);
-                        for b in 0..HALF {
-                            sums[b] = _mm512_xor_si512(sums[b], _mm512_gf2p8affine_epi64_epi8::<0>(c0, _mm512_set1_epi64(m0[b0 + b] as i64)));
-                        }
-                    }
-                    // The low half is staged register `2 pair`, the high one `2 pair + 1`.
-                    for b in 0..HALF {
-                        acc[2 * pair * WEIGHT_BYTES + b0 + b] = _mm512_castsi512_si256(sums[b]);
-                        acc[(2 * pair + 1) * WEIGHT_BYTES + b0 + b] = _mm512_extracti64x4_epi64::<1>(sums[b]);
-                    }
-                }
+                let columns = staged.as_ptr().add(staged_index(2 * pair, 0, n_active));
+                accumulate_chunk::<0>(columns, &self.matrices, pair, acc);
+                accumulate_chunk::<8>(columns, &self.matrices, pair, acc);
+                accumulate_chunk::<16>(columns, &self.matrices, pair, acc);
+                accumulate_chunk::<24>(columns, &self.matrices, pair, acc);
+                accumulate_chunk::<32>(columns, &self.matrices, pair, acc);
             }
+        }
+    }
+}
+
+/// Weight bytes `B0 .. B0 + 8` of [`ProductSums::accumulate_512`]'s pair `pair`: `columns` the pair's
+/// registers of lane byte 0 (lane byte `a`'s at `2 a` registers further).
+#[inline(always)]
+unsafe fn accumulate_chunk<const B0: usize>(columns: *const V, matrices: &[[u64; WEIGHT_BYTES]], pair: usize, acc: &mut [V]) {
+    unsafe {
+        let n_active = matrices.len();
+        let mut sums = [_mm512_setzero_si512(); 8];
+        let mut a = 0;
+        while a + 1 < n_active {
+            let c0 = _mm512_loadu_si512(columns.add(2 * a).cast());
+            let c1 = _mm512_loadu_si512(columns.add(2 * a + 2).cast());
+            let (m0, m1) = (matrices.get_unchecked(a), matrices.get_unchecked(a + 1));
+            for b in 0..8 {
+                let g0 = _mm512_gf2p8affine_epi64_epi8::<0>(c0, _mm512_set1_epi64(m0[B0 + b] as i64));
+                let g1 = _mm512_gf2p8affine_epi64_epi8::<0>(c1, _mm512_set1_epi64(m1[B0 + b] as i64));
+                sums[b] = _mm512_ternarylogic_epi64::<0x96>(sums[b], g0, g1);
+            }
+            a += 2;
+        }
+        if a < n_active {
+            let c0 = _mm512_loadu_si512(columns.add(2 * a).cast());
+            let m0 = matrices.get_unchecked(a);
+            for b in 0..8 {
+                sums[b] = _mm512_xor_si512(sums[b], _mm512_gf2p8affine_epi64_epi8::<0>(c0, _mm512_set1_epi64(m0[B0 + b] as i64)));
+            }
+        }
+        // The low half is staged register `2 pair`, the high one `2 pair + 1`.
+        for b in 0..8 {
+            acc[2 * pair * WEIGHT_BYTES + B0 + b] = _mm512_castsi512_si256(sums[b]);
+            acc[(2 * pair + 1) * WEIGHT_BYTES + B0 + b] = _mm512_extracti64x4_epi64::<1>(sums[b]);
         }
     }
 }
