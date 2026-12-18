@@ -117,12 +117,16 @@ def run (dir : System.FilePath) (tx : Nat) (out : Option String) : IO UInt32 := 
 
 end Dreggference.Evm.TxEmit
 
+/-- A transaction index, or `all`. -/
+def txArg (s : String) : Option Nat := if s == "all" then none else some s.toNat!
+
 def main (args : List String) : IO UInt32 := do
   match args with
-  | ["--segs", dir, tx] => Dreggference.Evm.TxSegs.run dir tx.toNat! true
-  | ["--segs-nowit", dir, tx] => Dreggference.Evm.TxSegs.run dir tx.toNat! false
-  | ["--segs", dir, tx, fr] => Dreggference.Evm.TxSegs.run dir tx.toNat! true (some fr.toNat!)
-  | ["--segs-nowit", dir, tx, fr] => Dreggference.Evm.TxSegs.run dir tx.toNat! false (some fr.toNat!)
+  | ["--segs", dir, tx, "--out", o] => Dreggference.Evm.TxSegs.run dir (txArg tx) true none (some o)
+  | ["--segs", dir, tx] => Dreggference.Evm.TxSegs.run dir (txArg tx) true
+  | ["--segs-nowit", dir, tx] => Dreggference.Evm.TxSegs.run dir (txArg tx) false
+  | ["--segs", dir, tx, fr] => Dreggference.Evm.TxSegs.run dir (txArg tx) true (some fr.toNat!)
+  | ["--segs-nowit", dir, tx, fr] => Dreggference.Evm.TxSegs.run dir (txArg tx) false (some fr.toNat!)
   | [dir, tx] => Dreggference.Evm.TxEmit.run dir tx.toNat! none
   | [dir, tx, out] => Dreggference.Evm.TxEmit.run dir tx.toNat! (some out)
-  | _ => IO.eprintln "usage: emit-evm-tx <recording dir> <tx index> [<outDir>] | emit-evm-tx --segs[-nowit] <recording dir> <tx index>"; return 2
+  | _ => IO.eprintln "usage: emit-evm-tx <recording dir> <tx index> [<outDir>] | emit-evm-tx --segs[-nowit] <recording dir> <tx index>|all [<frame> | --out <dir>]"; return 2
