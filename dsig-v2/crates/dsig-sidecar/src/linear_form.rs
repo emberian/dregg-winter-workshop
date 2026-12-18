@@ -196,6 +196,47 @@ impl<S: Scalar> LinearForm<S> {
         w
     }
 
+    /// The terms as a device builds the weight vector ([`crate::accel::FormTerm`]), `None` for a
+    /// form with chain terms or a scalar field of more than one slot or without device words.
+    pub fn device_terms(&self) -> Option<Vec<crate::accel::FormTerm>> {
+        if !self.chains.is_empty() || S::BASE_SLOTS != 1 {
+            return None;
+        }
+        let words = |v: &[S]| -> Option<Vec<u64>> {
+            let base: Vec<S::Base> = v.iter().map(|x| {
+                let mut b = [<S::Base as crate::field::PrimeField>::ZERO];
+                x.write_base_slots(&mut b);
+                b[0]
+            }).collect();
+            Some(<S::Base as crate::field::PrimeField>::device_words(&base)?.to_vec())
+        };
+        let mut out = Vec::with_capacity(self.terms.len());
+        for term in &self.terms {
+            // Repeated sparse slots add.
+            let mut sparse: Vec<(usize, S)> = term.sparse.clone();
+            sparse.sort_unstable_by_key(|e| e.0);
+            let mut merged: Vec<(usize, S)> = Vec::with_capacity(sparse.len());
+            for (x, c) in sparse {
+                match merged.last_mut() {
+                    Some(last) if last.0 == x => last.1 += c,
+                    _ => merged.push((x, c)),
+                }
+            }
+            let (idx, val) = if term.high.is_empty() { (vec![0usize], vec![S::ONE]) } else { product_support(&term.high) };
+            if idx.is_empty() || merged.is_empty() {
+                continue;
+            }
+            out.push(crate::accel::FormTerm {
+                low_bits: term.low_bits,
+                sparse_idx: merged.iter().map(|e| e.0 as u32).collect(),
+                sparse_val: words(&merged.iter().map(|e| e.1).collect::<Vec<_>>())?,
+                high_idx: idx.iter().map(|&i| i as u32).collect(),
+                high_val: words(&val)?,
+            });
+        }
+        Some(out)
+    }
+
     /// `<w, v>` on a base-field vector (tests and the prover's self-check).
     pub fn eval_dense(&self, v: &[S::Base]) -> S {
         let w = self.materialize();

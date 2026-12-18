@@ -885,16 +885,15 @@ impl<B: PrimeField> Sidecar<B> {
             self.add_table_rows(&mut lin, &rho, &gpow, u, lambda);
             table_parts = Some((tc.clone(), *tst, rho, gpow, u));
         }
-        let weights = lin.form.materialize();
-        phase.mark("weights");
-        let bf = basefold::open(&state, &weights, lin.claim, &mut t)?;
+        phase.mark("table claim");
+        let bf = basefold::open_form(&state, &lin.form, lin.claim, &mut t)?;
         phase.mark("open");
         let table_opening = match table_parts {
             None => None,
             Some((tc, tst, rho, gpow, u)) => {
                 let mu = S::sample_transcript(&mut t);
                 let form = self.table_form(&rho, &gpow, &tc.zeta, mu);
-                let opening = basefold::open(tst, &form.materialize(), u + mu * tc.value, &mut t)?;
+                let opening = basefold::open_form(tst, &form, u + mu * tc.value, &mut t)?;
                 phase.mark("table");
                 let committed = matches!(mode, TableMode::Commit).then(|| (tc.root.clone(), tc.value));
                 Some(TableOpening { committed, u, opening })

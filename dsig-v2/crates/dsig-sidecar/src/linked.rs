@@ -453,7 +453,7 @@ impl<B: PrimeField, S: Scalar<Base = B>> SidecarLinkedPhase2<'_, B, S> {
         let gamma = S::sample_transcript(t);
         let mut form = lin.form;
         form.add_scaled(gamma, form_l);
-        let basefold = basefold::open(&c.state, &form.materialize(), lin.claim + gamma * claim_l, t)?;
+        let basefold = basefold::open_form(&c.state, &form, lin.claim + gamma * claim_l, t)?;
         Ok(SidecarLinkedProof { commitment: c.commitment, gkr, link, basefold })
     }
 }
