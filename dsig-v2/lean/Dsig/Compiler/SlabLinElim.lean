@@ -173,6 +173,13 @@ theorem SlabShiftOp.eval_xor (op : SlabShiftOp) (a b : BitVec 64) :
   | rotr64 s => exact rotr_xor a b _
   | sll32 s => simp only [SlabShiftOp.eval]; split <;> simp [extract_xor, shl32_xor, append_xor']
   | srl32 s => simp only [SlabShiftOp.eval]; split <;> simp [extract_xor, shr32_xor, append_xor']
+  | sll16 s =>
+    by_cases hs : s.toNat < 16
+    · apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      simp only [BitVec.getLsbD_xor, SlabShiftOp.sll16_getLsbD s hs _ i hi]
+      cases decide (s.toNat ≤ i % 16) <;> simp
+    · simp only [SlabShiftOp.eval, show s.toNat ≥ 16 by omega, ↓reduceIte, BitVec.zero_xor]
 
 theorem SlabShiftOp.eval_zero (op : SlabShiftOp) : op.eval 0#64 = 0#64 := by
   have h := SlabShiftOp.eval_xor op 0#64 0#64

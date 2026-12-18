@@ -70,6 +70,13 @@ theorem SlabShiftOp.eval_and (op : SlabShiftOp) (a b : BitVec 64) :
   | rotr64 s => exact rotr_and a b _
   | sll32 s => simp only [SlabShiftOp.eval]; split <;> simp [extract_and, shl32_and, append_and']
   | srl32 s => simp only [SlabShiftOp.eval]; split <;> simp [extract_and, shr32_and, append_and']
+  | sll16 s =>
+    by_cases hs : s.toNat < 16
+    · apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      simp only [BitVec.getLsbD_and, SlabShiftOp.sll16_getLsbD s hs _ i hi]
+      cases decide (s.toNat ≤ i % 16) <;> simp
+    · simp only [SlabShiftOp.eval, show s.toNat ≥ 16 by omega, ↓reduceIte, BitVec.zero_and]
 
 /-! ## Masks -/
 

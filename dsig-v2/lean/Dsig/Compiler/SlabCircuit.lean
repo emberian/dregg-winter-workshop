@@ -39,8 +39,9 @@ namespace Dsig.Compiler.SlabCircuit
 
 set_option autoImplicit false
 
-/-- Bit-level shift or rotation applied to a 64-bit word (or parallel 32-bit half-words),
-matching `dsig-slab` `ShiftOp` and `PanZk.Zkvm.WordCompile.ShiftOp` tag-for-tag (`0..7`). -/
+/-- Bit-level shift or rotation applied to a 64-bit word (or parallel 32-bit half-words, or four
+parallel 16-bit lanes), matching `dsig-slab` `ShiftOp` and `PanZk.Zkvm.WordCompile.ShiftOp`
+tag-for-tag (`0..7`, and `16` for `sll16`). -/
 inductive SlabShiftOp where
   | id
   | sll (s : UInt8)
@@ -50,6 +51,8 @@ inductive SlabShiftOp where
   | rotr64 (s : UInt8)
   | sll32 (s : UInt8)
   | srl32 (s : UInt8)
+  /-- Four parallel 16-bit logical left shifts: no bit crosses from one lane into the next. -/
+  | sll16 (s : UInt8)
   deriving DecidableEq, Repr, Inhabited
 
 /-- Evaluate a `SlabShiftOp` on a 64-bit word. -/
@@ -77,6 +80,62 @@ def SlabShiftOp.eval (op : SlabShiftOp) (x : BitVec 64) : BitVec 64 :=
       let lo := (BitVec.extractLsb' 0 32 x) >>> s.toNat
       let hi := (BitVec.extractLsb' 32 32 x) >>> s.toNat
       BitVec.append hi lo
+  | .sll16 s =>
+    if s.toNat ≥ 16 then 0#64
+    else
+      let l := fun k => (BitVec.extractLsb' (16 * k) 16 x) <<< s.toNat
+      BitVec.append (BitVec.append (l 3) (l 2)) (BitVec.append (l 1) (l 0))
+
+/-- Bit `i` of a 16-bit lane shift: bit `i - s` of the word when `i` is at least `s` into its lane,
+else `0`. -/
+theorem SlabShiftOp.sll16_getLsbD (s : UInt8) (hs : s.toNat < 16) (x : BitVec 64) (i : Nat) (hi : i < 64) :
+    ((SlabShiftOp.sll16 s).eval x).getLsbD i = (decide (s.toNat ≤ i % 16) && x.getLsbD (i - s.toNat)) := by
+  simp only [SlabShiftOp.eval, show ¬ s.toNat ≥ 16 by omega, ↓reduceIte, BitVec.append_eq,
+    BitVec.getLsbD_append, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_extractLsb']
+  rcases (by omega : i < 16 ∨ (16 ≤ i ∧ i < 32) ∨ (32 ≤ i ∧ i < 48) ∨ (48 ≤ i ∧ i < 64)) with
+    h | ⟨h1, h2⟩ | ⟨h1, h2⟩ | ⟨h1, h2⟩
+  · simp only [show i < 32 by omega, show i < 16 by omega, ↓reduceIte, decide_true, Bool.true_and,
+      Nat.mod_eq_of_lt h]
+    by_cases hsi : s.toNat ≤ i
+    · simp [show ¬ i < s.toNat by omega, hsi, show 16 * 0 + (i - s.toNat) = i - s.toNat by omega,
+        show i - s.toNat < 16 by omega]
+    · simp [show i < s.toNat by omega, hsi]
+  · simp only [show i < 32 by omega, show ¬ i < 16 by omega, ↓reduceIte, show i - 16 < 16 by omega,
+      decide_true, Bool.true_and, show i % 16 = i - 16 by omega]
+    by_cases hsi : s.toNat ≤ i - 16
+    · simp [show ¬ i - 16 < s.toNat by omega, hsi, show 16 * 1 + (i - 16 - s.toNat) = i - s.toNat by omega,
+        show i - 16 - s.toNat < 16 by omega]
+    · simp [show i - 16 < s.toNat by omega, hsi]
+  · simp only [show ¬ i < 32 by omega, show i - 32 < 16 by omega, ↓reduceIte, decide_true,
+      Bool.true_and, show i % 16 = i - 32 by omega]
+    by_cases hsi : s.toNat ≤ i - 32
+    · simp [show ¬ i - 32 < s.toNat by omega, hsi, show 16 * 2 + (i - 32 - s.toNat) = i - s.toNat by omega,
+        show i - 32 - s.toNat < 16 by omega]
+    · simp [show i - 32 < s.toNat by omega, hsi]
+  · simp only [show ¬ i < 32 by omega, show ¬ i - 32 < 16 by omega, ↓reduceIte,
+      show i - 32 - 16 < 16 by omega, decide_true, Bool.true_and, show i % 16 = i - 48 by omega]
+    by_cases hsi : s.toNat ≤ i - 48
+    · simp [show ¬ i - 32 - 16 < s.toNat by omega, hsi,
+        show 16 * 3 + (i - 32 - 16 - s.toNat) = i - s.toNat by omega, show i - 32 - 16 - s.toNat < 16 by omega]
+    · simp [show i - 32 - 16 < s.toNat by omega, hsi]
+
+/-- Bits `0 .. 14` of every 16-bit lane. -/
+def lane16Mask : BitVec 64 := 0x7FFF7FFF7FFF7FFF#64
+
+theorem lane16Mask_getLsbD : ∀ i, i < 64 → lane16Mask.getLsbD i = decide (i % 16 ≠ 15) := by decide
+
+/-- A lane shift by one is the word's lane-local bits shifted by one. -/
+theorem SlabShiftOp.sll16_one (x : BitVec 64) : (SlabShiftOp.sll16 1).eval x = (x &&& lane16Mask) <<< 1 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [SlabShiftOp.sll16_getLsbD 1 (by decide) x i hi, BitVec.getLsbD_shiftLeft]
+  simp only [show (1 : UInt8).toNat = 1 from rfl, decide_eq_true hi, Bool.true_and]
+  by_cases h0 : i < 1
+  · simp [h0, show i % 16 = 0 by omega]
+  · rw [BitVec.getLsbD_and, lane16Mask_getLsbD (i - 1) (by omega)]
+    by_cases e : i % 16 = 0
+    · simp [h0, e, show (i - 1) % 16 = 15 by omega]
+    · simp [h0, show 1 ≤ i % 16 by omega, show (i - 1) % 16 ≠ 15 by omega]
 
 /-- Tag + immediate byte encoding of `SlabShiftOp` (`tag : UInt8`, `amt : UInt8`). -/
 def SlabShiftOp.toPair : SlabShiftOp → UInt8 × UInt8
@@ -88,6 +147,7 @@ def SlabShiftOp.toPair : SlabShiftOp → UInt8 × UInt8
   | .rotr64 s => (5, s)
   | .sll32 s => (6, s)
   | .srl32 s => (7, s)
+  | .sll16 s => (16, s)
 
 def SlabShiftOp.ofPair? : UInt8 → UInt8 → Option SlabShiftOp
   | 0, 0 => some .id
@@ -98,6 +158,7 @@ def SlabShiftOp.ofPair? : UInt8 → UInt8 → Option SlabShiftOp
   | 5, s => some (.rotr64 s)
   | 6, s => some (.sll32 s)
   | 7, s => some (.srl32 s)
+  | 16, s => some (.sll16 s)
   | _, _ => none
 
 /-- `GF(2)`-linear combination of shifted 64-bit witness words plus a 64-bit constant. -/

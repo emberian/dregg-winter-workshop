@@ -49,6 +49,8 @@ def opBit : SlabShiftOp → Nat → Option Nat
     if s.toNat < 32 ∧ s.toNat ≤ b % 32 then some (b - s.toNat) else none
   | .srl32 s, b =>
     if s.toNat + b % 32 < 32 then some (s.toNat + b) else none
+  | .sll16 s, b =>
+    if s.toNat < 16 ∧ s.toNat ≤ b % 16 then some (b - s.toNat) else none
 
 theorem opBit_lt (op : SlabShiftOp) (b : Nat) (hb : b < 64) (s : Nat) (h : opBit op b = some s) :
     s < 64 := by
@@ -164,6 +166,16 @@ theorem opBit_eval (op : SlabShiftOp) (x : BitVec 64) (b : Nat) (hb : b < 64) :
           omega
         · rw [ite_eq_right lt]
           simp [show ¬ s.toNat + (b - 32) < 32 by omega]
+  | sll16 s =>
+    by_cases small : s.toNat < 16
+    · rw [SlabShiftOp.sll16_getLsbD s small x b hb]
+      simp only [opBit]
+      by_cases le : s.toNat ≤ b % 16
+      · simp [le, small]
+      · simp [le]
+    · simp only [SlabShiftOp.eval, opBit, show s.toNat ≥ 16 by omega, ↓reduceIte,
+        show ¬ (s.toNat < 16 ∧ s.toNat ≤ b % 16) by omega]
+      simp
 
 /-! ## Bit forms of a row -/
 

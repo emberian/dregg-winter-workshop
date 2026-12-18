@@ -326,6 +326,7 @@ theorem pack_slab (op : SlabShiftOp) :
   | rotr64 s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.toPair] using key' 5 s (by decide)
   | sll32 s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.toPair] using key' 6 s (by decide)
   | srl32 s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.toPair] using key' 7 s (by decide)
+  | sll16 s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.toPair] using key' 16 s (by decide)
 
 theorem slotTermsW_form (k s0 : Nat) (refs : List BlockRef) : ∀ ts : List (Nat × SlabShiftOp),
     (slotTermsW k s0 refs ts).map (List.map fun t => (t.1, t.2.pack.toNat)) =

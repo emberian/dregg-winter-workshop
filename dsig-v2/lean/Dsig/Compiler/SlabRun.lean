@@ -20,7 +20,8 @@ remainder words of a one-word division (`Dsig.Compiler.SlabDiv.divW`) are determ
 from the dividend and divisor words (`divOk` re-emits the gadget's rows and finds each in the
 circuit; `divW_sound`);
 a carry row whose carry in is its own masked carries determines `dst` with its mask row
-(`mcarry_unique`; `LatticePack.laneRows`);
+(`mcarry_unique`), and one whose carry in is its own carries shifted within 16-bit lanes
+(`sll16 1`) determines `dst` alone (`lcarry_unique`; `LatticePack.laneRows`);
 a row of an instance of a uniform block determines `dst` or is its carry row, as a flat row does
 (`UniformRowBlock.instAnd`: the template row read in that instance); or an instance of a call
 block determines its output words (for a coprocessor that is a function: `FnOk`; one that fixes
@@ -52,7 +53,9 @@ row `row` of instance `instance` of uniform block `block` defines `dst`, or is i
 `hi`), `6 q r n d` (`q`, `r` are `n / d` and `n % d`, both `0` when `d = 0`: the advice of
 `SlabDiv.divW n d`), `7 dst m idx midx` (row `idx` is the carry row of `dst` whose carry in is
 `(m ≪ 1) ⊕ K`, row `midx` its mask row `m = dst ∧ M`: `mcWord`), `8 dst m block instance row mrow`
-(the same for template rows `row`, `mrow` of one instance of a uniform block).
+(the same for template rows `row`, `mrow` of one instance of a uniform block), `9 dst idx` (row `idx`
+is the carry row of `dst` whose carry in is `sll16 (dst, 1) ⊕ K`: `mcWord` with the mask
+`lane16Mask`) and `10 dst block instance row` (the same for a template row).
 -/
 
 namespace Dsig.Compiler.SlabCall
@@ -297,6 +300,33 @@ theorem mcarry_unique {dst m : Nat} {A B : SlabLin} {M K : BitVec 64} {rc rm : S
   rw [mcWord_bit _ _ _ _ i hi]
   exact mcarry_bits hc i hi
 
+/-! ## A carry row whose carry in is its own lane-shifted carries
+
+With the lane shift `sll16 1` a carry row reads the lane-local part of its own carries directly:
+`L = sll16 (c, 1) ⊕ K` is `((c ∧ lane16Mask) ≪ 1) ⊕ K` (`SlabShiftOp.sll16_one`), so the one row
+fixes `c` bit by bit as `mcarry_bits` says for the mask `lane16Mask`, with no mask row or word. -/
+
+/-- The carry row of `dst` whose carry in is `sll16 (dst, 1) ⊕ K`. -/
+def lcarryRow (A B : SlabLin) (dst : Nat) (K : BitVec 64) : SlabAndRow :=
+  let L := (SlabLin.shift dst (.sll16 1)).xor (SlabLin.const K)
+  ⟨A.xor L, B.xor L, (SlabLin.word dst).xor L⟩
+
+/-- What the scheduler and `Step.wf` check of the row. -/
+def rowLCarries (dst : Nat) (A B : SlabLin) (K : BitVec 64) (r : SlabAndRow) : Bool :=
+  lcarryRow A B dst K == r
+
+theorem lcarry_unique {dst : Nat} {A B : SlabLin} {K : BitVec 64} {r : SlabAndRow}
+    (h : rowLCarries dst A B K r = true) (w : Nat → BitVec 64) (hs : r.Sat w) :
+    w dst = mcWord (A.eval w) (B.eval w) lane16Mask K := by
+  simp only [rowLCarries, beq_iff_eq] at h
+  subst h
+  simp only [SlabAndRow.Sat, lcarryRow, eval_xor, eval_word, eval_shift, eval_const,
+    SlabShiftOp.sll16_one] at hs
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [mcWord_bit _ _ _ _ i hi]
+  exact mcarry_bits hs i hi
+
 /-! ## A multiplication row determines its two result words -/
 
 /-- The word `l` is, when it is one bare word. -/
@@ -397,6 +427,7 @@ inductive Step where
   | call (run : List (BitVec 64) → List (BitVec 64)) (ins outs : List Nat)
   | mul (lo hi : Nat) (r : SlabMul64Row)
   | mcarry (dst m : Nat) (A B : SlabLin) (M K : BitVec 64) (rc rm : SlabAndRow)
+  | lcarry (dst : Nat) (A B : SlabLin) (K : BitVec 64) (r : SlabAndRow)
 
 def Step.dsts : Step → List Nat
   | .row dst _ => [dst]
@@ -404,6 +435,7 @@ def Step.dsts : Step → List Nat
   | .mul lo hi _ => [lo, hi]
   | .call _ _ outs => outs
   | .mcarry dst .. => [dst]
+  | .lcarry dst .. => [dst]
 
 def Step.reads : Step → List Nat
   | .row dst r => rowReads dst r
@@ -411,6 +443,7 @@ def Step.reads : Step → List Nat
   | .call _ ins _ => ins
   | .mul _ _ r => linWords r.lhs ++ linWords r.rhs
   | .mcarry _ _ A B .. => linWords A ++ linWords B
+  | .lcarry _ A B .. => linWords A ++ linWords B
 
 def Step.wf : Step → Bool
   | .row dst r => rowDefines dst r
@@ -418,6 +451,7 @@ def Step.wf : Step → Bool
   | .mul lo hi r => mulDefines lo hi r
   | .call .. => true
   | .mcarry dst m A B M K rc rm => rowMCarries dst m A B M K rc rm
+  | .lcarry dst A B K r => rowLCarries dst A B K r
 
 /-- What a step says of a witness. -/
 def Step.Holds (w : Nat → BitVec 64) : Step → Prop
@@ -426,6 +460,7 @@ def Step.Holds (w : Nat → BitVec 64) : Step → Prop
   | .call run ins outs => outs.map w = run (ins.map w)
   | .mul _ _ r => r.Sat w
   | .mcarry _ _ _ _ _ _ rc rm => rc.Sat w ∧ rm.Sat w
+  | .lcarry _ _ _ _ r => r.Sat w
 
 def Step.exec (w : Nat → BitVec 64) : Step → Nat → BitVec 64
   | .row dst r => upd w dst (rowVal dst r w)
@@ -433,6 +468,7 @@ def Step.exec (w : Nat → BitVec 64) : Step → Nat → BitVec 64
   | .call run ins outs => updMany w outs (run (ins.map w))
   | .mul lo hi r => upd (upd w lo (mulLo r w)) hi (mulHi r w)
   | .mcarry dst _ A B M K _ _ => upd w dst (mcWord (A.eval w) (B.eval w) M K)
+  | .lcarry dst A B K _ => upd w dst (mcWord (A.eval w) (B.eval w) lane16Mask K)
 
 def runSteps : List Step → (Nat → BitVec 64) → Nat → BitVec 64
   | [], w => w
@@ -568,6 +604,24 @@ theorem runSteps_eq (w : Nat → BitVec 64) : ∀ (ss : List Step) (known : Std.
           rcases contains_insAll _ _ _ hi with h1 | h1
           · exact absurd (List.mem_singleton.1 h1) hid
           · exact hk i h1
+      | lcarry dst A B K r =>
+        have hA : A.eval cur = A.eval w := eval_congr fun j hj =>
+          hk j (hreads j (List.mem_append.2 (.inl hj)))
+        have hB : B.eval cur = B.eval w := eval_congr fun j hj =>
+          hk j (hreads j (List.mem_append.2 (.inr hj)))
+        have hval : mcWord (A.eval cur) (B.eval cur) lane16Mask K = w dst := by
+          rw [hA, hB]
+          exact (lcarry_unique hwf w hs).symm
+        show upd cur dst (mcWord (A.eval cur) (B.eval cur) lane16Mask K) i = w i
+        unfold upd
+        by_cases hid : i = dst
+        · subst hid
+          simp only [↓reduceIte]
+          exact hval
+        · simp only [hid, ↓reduceIte]
+          rcases contains_insAll _ _ _ hi with h1 | h1
+          · exact absurd (List.mem_singleton.1 h1) hid
+          · exact hk i h1
     exact runSteps_eq w ss _ _ hrest (fun t ht => hh t (List.mem_cons_of_mem _ ht)) hnext
 
 /-! ## The definitions of a circuit -/
@@ -589,13 +643,22 @@ def mcarryStep (dst m : Nat) (rc rm : SlabAndRow) : Step :=
   let cut := fun (l : SlabLin) => (⟨l.constWord ^^^ K, l.terms.take (l.terms.length - 1)⟩ : SlabLin)
   .mcarry dst m (cut rc.a) (cut rc.b) rm.b.constWord K rc rm
 
+/-- The step of a carry row `r` of `dst` whose carry in is `sll16 (dst, 1) ⊕ K`: the operands are
+the row's sides without their last term (`sll16 (dst, 1)`) and constant `K` (the constant of
+`r.c`). `Step.wf` checks them. -/
+def lcarryStep (dst : Nat) (r : SlabAndRow) : Step :=
+  let K := r.c.constWord
+  let cut := fun (l : SlabLin) => (⟨l.constWord ^^^ K, l.terms.take (l.terms.length - 1)⟩ : SlabLin)
+  .lcarry dst (cut r.a) (cut r.b) K r
+
 /-- What determines a word: row `idx` of the circuit's AND rows determines `dst`, row `idx` is
 the carry row of `dst`, instance
 `inst` of family `fam` of call block `block` determines its output words, multiplication row
 `idx` determines its two result words, a one-word division of `n` by `d` determines its
 quotient `q` and remainder `r`, or row `idx` is the carry row of `dst` whose carry in is its
 masked carries `m`, row `midx` the mask row (`mcarry`; `bmcarry` for template rows `j`, `jm` of
-one instance of a uniform block). -/
+one instance of a uniform block), or row `idx` is the carry row of `dst` whose carry in is its
+lane-shifted carries (`lcarry`; `blcarry` for template row `j` of one instance). -/
 inductive Def where
   | row (dst idx : Nat)
   | carry (dst idx : Nat)
@@ -606,6 +669,8 @@ inductive Def where
   | div (q r n d : Nat)
   | mcarry (dst m idx midx : Nat)
   | bmcarry (dst m block inst j jm : Nat)
+  | lcarry (dst idx : Nat)
+  | blcarry (dst block inst j : Nat)
   deriving DecidableEq, Repr, Inhabited
 
 /-- The result words of a multiplication row whose result forms are bare words. -/
@@ -680,6 +745,8 @@ def Circuit.step (c : Circuit) (fn : Fns) : Def → Option Step
     match c.blockRow k i j, c.blockRow k i jm with
     | some rc, some rm => some (mcarryStep dst m rc rm)
     | _, _ => none
+  | .lcarry dst idx => (c.base.andRows[idx]?).map (lcarryStep dst)
+  | .blcarry dst k i j => (c.blockRow k i j).map (lcarryStep dst)
 
 def Circuit.steps (c : Circuit) (fn : Fns) : List Def → Option (List Step)
   | [] => some []
@@ -751,6 +818,14 @@ theorem Circuit.step_holds (c : Circuit) (fn : Fns) {canon : Nat → List (BitVe
       cases h
       exact ⟨hs.1.2.2.1 rc (Circuit.blockRow_mem h1), hs.1.2.2.1 rm (Circuit.blockRow_mem h2)⟩
     · cases h
+  | lcarry dst idx =>
+    simp only [Circuit.step, Option.map_eq_some_iff] at h
+    obtain ⟨r, hr, rfl⟩ := h
+    exact hs.1.2.2.1 r (List.mem_append.2 (.inr (List.mem_of_getElem? hr)))
+  | blcarry dst k i j =>
+    simp only [Circuit.step, Option.map_eq_some_iff] at h
+    obtain ⟨r, hr, rfl⟩ := h
+    exact hs.1.2.2.1 r (Circuit.blockRow_mem hr)
 
 theorem Circuit.steps_hold (c : Circuit) (fn : Fns) {canon : Nat → List (BitVec 64) → Prop}
     (hfn : FnOkOn c fn canon) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c.Sat pubIo w)
@@ -872,6 +947,8 @@ def Circuit.Ix.step (x : Circuit.Ix) (fn : Fns) : Def → Option Step
     match x.blockRow k i j, x.blockRow k i jm with
     | some rc, some rm => some (mcarryStep dst m rc rm)
     | _, _ => none
+  | .lcarry dst idx => (x.rows[idx]?).map (lcarryStep dst)
+  | .blcarry dst k i j => (x.blockRow k i j).map (lcarryStep dst)
 
 theorem Circuit.ix_blockRow (c : Circuit) (k i j : Nat) : c.ix.blockRow k i j = c.blockRow k i j := by
   simp only [Circuit.Ix.blockRow, Circuit.blockRow, Circuit.ix, List.getElem?_toArray, List.getElem?_map]
@@ -885,6 +962,7 @@ theorem Circuit.ix_step (c : Circuit) (fn : Fns) (d : Def) : c.ix.step fn d = c.
   | brow => simp only [Circuit.Ix.step, Circuit.step, Circuit.ix_blockRow]
   | bcarry => simp only [Circuit.Ix.step, Circuit.step, Circuit.ix_blockRow]
   | bmcarry => simp only [Circuit.Ix.step, Circuit.step, Circuit.ix_blockRow]
+  | blcarry => simp only [Circuit.Ix.step, Circuit.step, Circuit.ix_blockRow]
   | div => rfl
   | _ => simp [Circuit.Ix.step, Circuit.step, Circuit.ix, List.getElem?_toArray]
 
@@ -1080,6 +1158,12 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
             | some (k, i, j) => .bcarry dst k i j)
           newly := [dst]
           done := done.set! id true
+        else if (lcarryStep dst r).wf then
+          defs := defs.push (match src with
+            | none => .lcarry dst id
+            | some (k, i, j) => .blcarry dst k i j)
+          newly := [dst]
+          done := done.set! id true
       | [u, v] =>
         -- a carry row whose carry in is its own masked carries
         match r.c.terms with
@@ -1192,6 +1276,8 @@ def encodeRun (c : Circuit) (inputs : List (Nat × Nat)) (ds : List Def) : ByteA
       | .div q r n d => u a [6, q, r, n, d]
       | .mcarry dst m idx midx => u a [7, dst, m, idx, midx]
       | .bmcarry dst m k i j jm => u a [8, dst, m, k, i, j, jm]
+      | .lcarry dst idx => u a [9, dst, idx]
+      | .blcarry dst k i j => u a [10, dst, k, i, j]
   return a
 
 /-- A carry row whose carry in is its own masked carries (`LatticePack.laneRows` on words
@@ -1216,6 +1302,27 @@ private def laneDemoBlock : Circuit :=
   laneDemoBlock.runOkFast (fun _ => none) [0, 1, 5, 6] (laneDemoBlock.schedule [0, 1, 5, 6])
 #guard laneDemo.run (fun _ => none) (laneDemo.schedule [0, 1])
     (fun i => if i = 0 then 0x0001FFFF80007FFF#64 else if i = 1 then 0x0001000180010001#64 else 0#64) 4 ==
+  0x0002000000018000#64
+
+/-- The same with the lane shift: a carry row whose carry in is `sll16 (c, 1)`, no mask row (words
+`0` (a term), `1` (the accumulator), `2` (`c`), `3` (the sum)). -/
+private def lane16DemoRows (b : Nat) : List SlabAndRow :=
+  let L := (SlabLin.shift (b + 2) (.sll16 1)).xor (SlabLin.const 0#64)
+  [⟨(SlabLin.word b).xor L, (SlabLin.word (b + 1)).xor L, (SlabLin.word (b + 2)).xor L⟩,
+   SlabAndRow.eqLin (SlabLin.word (b + 3)) (((SlabLin.word b).xor (SlabLin.word (b + 1))).xor L)]
+
+private def lane16Demo : Circuit := ⟨{ numWords := 4, pubIoWords := [], andRows := lane16DemoRows 0 }, []⟩
+
+private def lane16DemoBlock : Circuit :=
+  ⟨{ numWords := 8, pubIoWords := [], andRows := [],
+     blocks := [{ count := 2, idxBase := 0, refs := (List.range 4).map (.affine · 4),
+                  templateAndRows := lane16DemoRows 0 }] }, []⟩
+
+#guard lane16Demo.schedule [0, 1] == [.lcarry 2 0, .row 3 1] &&
+  lane16Demo.runOkFast (fun _ => none) [0, 1] (lane16Demo.schedule [0, 1]) &&
+  lane16DemoBlock.runOkFast (fun _ => none) [0, 1, 4, 5] (lane16DemoBlock.schedule [0, 1, 4, 5])
+#guard lane16Demo.run (fun _ => none) (lane16Demo.schedule [0, 1])
+    (fun i => if i = 0 then 0x0001FFFF80007FFF#64 else if i = 1 then 0x0001000180010001#64 else 0#64) 3 ==
   0x0002000000018000#64
 
 end Dsig.Compiler.SlabCall
