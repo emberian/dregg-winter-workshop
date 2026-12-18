@@ -452,6 +452,134 @@ part of the run in the word of `p` and the part in the next. -/
 /-- `Σ_{b < len, bit b of v} eq(r_<6, b)`. -/
 @[inline] def bitsAt (v len : UInt64) : H := sumIf len (fun b => bit v b) fun b => Ops.eq 0 6 b
 
+/-! ## Runs of records
+
+The ports of one instance are consecutive words on both sides, in consecutive records. A
+*stretch* is `m` records `k .. k + m` inside one group of 64 indices whose positions step by one
+unit `d` (32 or 64 bits) a record on each side, each a run of `len` bits inside its unit. Its sum
+is, per side, the run's bit weight times `Σ_j eq(K, k + j) · eq(ρ_{≥ g}, x + j)`, `x` the first
+unit, `d = 2^g`; the second factor comes from a table of diagonal prefix sums of the six low index
+bits against the six low unit bits, one product per group of 64 units the stretch meets (the
+difference of two prefix sums is their sum in characteristic two). `Dsig.Verifier.WiringCRuns`
+proves these sums equal to the records' runs. -/
+
+theorem sub_lt_of_le {m s : UInt64} (h1 : 1 ≤ s) (h2 : s ≤ m) : (m - s).toNat < m.toNat := by
+  have a : (1 : UInt64).toNat ≤ s.toNat := UInt64.le_iff_toNat_le.1 h1
+  rw [UInt64.toNat_sub_of_le _ _ h2]
+  have b : s.toNat ≤ m.toNat := UInt64.le_iff_toNat_le.1 h2
+  simp at a; omega
+
+theorem sub_add_lt {k kend m : UInt64} (h : k < kend) (h1 : 1 ≤ m) (h2 : m ≤ kend - k) :
+    (kend - (k + m)).toNat < (kend - k).toNat := by
+  have hk : k.toNat < kend.toNat := UInt64.lt_iff_toNat_lt.1 h
+  have a : (1 : UInt64).toNat ≤ m.toNat := UInt64.le_iff_toNat_le.1 h1
+  have b : m.toNat ≤ (kend - k).toNat := UInt64.le_iff_toNat_le.1 h2
+  have hke : (kend - k).toNat = kend.toNat - k.toNat :=
+    UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega))
+  rw [hke] at b
+  have hn : kend.toNat < 2 ^ 64 := kend.toNat_lt
+  have hkm : (k + m).toNat = k.toNat + m.toNat := by
+    rw [UInt64.toNat_add]; simp; omega
+  rw [hke, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)), hkm]
+  simp at a; omega
+
+/-- Push the diagonal table of the six coordinates from `rb` against the six from `xb`: for
+`d < 64` and `m ≤ 64`, entry `65 d + m` from the list's length before the call is
+`Σ_{y < m} eq(rb .. rb + 6, y) · eq(xb .. xb + 6, (y + d) mod 64)`. -/
+@[specialize] def diagTable (t : T) (rb xb : UInt64) : T :=
+  loop 4160 (fun (t' : T) i =>
+    let m := i % 65
+    Ops.push t' (if m == 0 then (zero : H)
+      else top (H := H) t' ⊞ (Ops.eq rb 6 (m - 1) : H) ⊠ Ops.eq xb 6 ((m - 1 + i / 65) &&& 63))) 0 t
+
+/-- `acc + Σ_{j < m} eq(K, ok + j) · eq(xb .. xb + nx, x + j)` for `ok + m ≤ 64`, `K` the six
+coordinates the table at `td` was made for against `xb .. xb + 6` (`diagTable _ _ xb`): per group
+of 64 units the run meets, one `eq` of the high coordinates and one product. -/
+def band (t : T) (td xb nx ok x m : UInt64) (acc : H) : H :=
+  if _h : 0 < m then
+    let ox := x &&& 63
+    let s := if m ≤ 64 - ox then m else 64 - ox
+    if hs : 1 ≤ s ∧ s ≤ m then
+      let d := (ox - ok) &&& 63
+      let e : H := Ops.eq (xb + 6) (nx - 6) (x >>> 6)
+      band t td xb nx (ok + s) (x + s) (m - s)
+        (if Ops.isZero e then acc
+         else acc ⊞ (Ops.get t (td + 65 * d + ok + s) ⊞ Ops.get t (td + 65 * d + ok)) ⊠ e)
+    else acc
+  else acc
+termination_by m.toNat
+decreasing_by exact sub_lt_of_le hs.1 hs.2
+
+/-- The bit position of side `e` (0, 1) of record `k` of the list at `o` with records of `rs`
+words: a word copy (`rs = 2`) names words. -/
+@[inline] def recPos (H : Type) {T : Type} [Ops H T] (o rs k e : UInt64) : UInt64 :=
+  if rs == 2 then rd H (o + rs * k + e) <<< 6 else rd H (o + rs * k + e)
+
+/-- The run length of record `k`: 64 for a word copy. -/
+@[inline] def recLen (H : Type) {T : Type} [Ops H T] (o rs k : UInt64) : UInt64 :=
+  if rs == 2 then 64 else rd H (o + rs * k + 2)
+
+/-- How many records from `k` (the `j`-th of the stretch) up to `kend` continue the stretch of
+`(p0, q0, len)` with steps `dp`, `dq`: `j` plus those. -/
+def stretchN (H : Type) {T : Type} [Ops H T] (o rs kend p0 q0 len dp dq k j : UInt64) : UInt64 :=
+  if h : k < kend then
+    if recPos H o rs k 0 == p0 + j * dp && recPos H o rs k 1 == q0 + j * dq && recLen H o rs k == len then
+      stretchN H o rs kend p0 q0 len dp dq (k + 1) (j + 1)
+    else j
+  else j
+termination_by (kend - k).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- A step of 32 or 64 bits whose unit holds the run of `len` bits from `p`. -/
+@[inline] def unitOk (d p len : UInt64) : Bool := (d == 64 || d == 32) && (p &&& (d - 1)) + len ≤ d
+
+/-- One side of a stretch of `m` records from index bits `ok`: positions `p + j d`, `d` 32 or
+64, each a run of `len` bits inside its unit. The tables: runs at `tb`, diagonals of 64-bit units at
+`tb + 8192`, of 32-bit units at `tb + 12352`. -/
+@[inline] def sideAt (t : T) (tb wb n d p len ok m : UInt64) : H :=
+  if d == 64 then
+    mulz (band (H := H) t (tb + 8192) (wb + 6) (n - 6) ok (p >>> 6) m zero)
+      (Ops.get t (tb + 2 * (64 * (p &&& 63) + (len - 1))))
+  else
+    mulz (band (H := H) t (tb + 12352) (wb + 5) (n - 5) ok (p >>> 5) m zero)
+      (Ops.get t (tb + 2 * (64 * (p &&& 31) + (len - 1))) ⊞ Ops.get t (tb + 2 * (64 * ((p &&& 31) + 32) + (len - 1))))
+
+/-- `acc + Σ_{k ≤ k' < kend} eq(K, k' mod 64) · G(k')` over records of one group of 64 indices,
+`G` a record's two runs at `ρ`: stretch by stretch (the steps read off the next record, which the
+count then skips), and a record whose runs leave their units by `runAt`. -/
+def grp (t : T) (tb wb n o rs k kend : UInt64) (acc : H) : H :=
+  if h : k < kend then
+    let p := recPos H o rs k 0
+    let q := recPos H o rs k 1
+    let len := recLen H o rs k
+    let ok := k &&& 63
+    let more := k + 1 < kend && recLen H o rs (k + 1) == len
+    let dp := if more then recPos H o rs (k + 1) 0 - p else 64
+    let dq := if more then recPos H o rs (k + 1) 1 - q else 64
+    if 1 ≤ len && p < pow2 62 && q < pow2 62 && unitOk dp p len && unitOk dq q len then
+      let m := if more then stretchN H o rs kend p q len dp dq (k + 2) 2 else 1
+      if _hm : 1 ≤ m ∧ m ≤ kend - k then
+        let sp : H := sideAt (H := H) t tb wb n dp p len ok m
+        let acc1 : H := if Ops.isZero sp then acc else acc ⊞ sp
+        let sq : H := sideAt (H := H) t tb wb n dq q len ok m
+        grp t tb wb n o rs (k + m) kend (if Ops.isZero sq then acc1 else acc1 ⊞ sq)
+      else acc
+    else
+      grp t tb wb n o rs (k + 1) kend
+        (Ops.addEqMul acc (runAt (runAt (zero : H) t tb wb n p len) t tb wb n q len) 6 6 ok)
+  else acc
+termination_by (kend - k).toNat
+decreasing_by
+  · exact sub_add_lt h _hm.1 _hm.2
+  · exact sub_succ_lt h
+
+/-- `Σ_{k < c} eq(6 .. 6 + kV, k) · G(k)` over the `c` records at `o`, for `kV ≥ 6`: group by
+group of 64 indices, `eq` of the index's six low bits at coordinates `6 .. 12` from the tables. -/
+@[inline] def sumRuns (t : T) (tb wb n o rs c kV : UInt64) : H :=
+  sumEq ((c + 63) >>> 6) 12 (kV - 6) fun g =>
+    let k := g <<< 6
+    grp (H := H) t tb wb n o rs k (if c - k < 64 then c else k + 64) zero
+
 /-- The sum of list item `j < 6` at `ρ` (`tgt = false`: `WiringSpec.Wiring.contrib`) or its share
 of the target (`tgt = true`: `targetContrib`), with `kV` instance variables above `bV` bit
 variables. -/
@@ -468,6 +596,7 @@ variables. -/
   else if j == 2 then
     let o := oWc H
     if tgt then zero
+    else if kV ≥ 6 && n ≥ 12 then sumRuns (H := H) t tb wb n o 2 (cnt H 2) kV
     else Ops.get t (tb + 2 * 63) ⊠ sumEq (cnt H 2) bV kV fun k => w (rd H (o + 2 * k)) ⊞ w (rd H (o + 2 * k + 1))
   else if j == 3 then
     let o := oFw H
@@ -476,6 +605,7 @@ variables. -/
   else if j == 4 then
     let o := oSc H
     if tgt then zero
+    else if kV ≥ 6 && n ≥ 12 then sumRuns (H := H) t tb wb n o 3 (cnt H 4) kV
     else sumEq (cnt H 4) bV kV fun k =>
       let len := rd H (o + 3 * k + 2)
       runAt (runAt zero t tb wb n (rd H (o + 3 * k)) len) t tb wb n (rd H (o + 3 * k + 1)) len
@@ -560,6 +690,7 @@ then `ρ` of `n` coordinates. -/
     let tb := Ops.len (H := H) t
     let words := cnt H 2 != 0 || cnt H 3 != 0 || cnt H 4 != 0 || cnt H 5 != 0
     let t0 := if words && !tgt then runTable (H := H) t wb else t
+    let t0 := if words && !tgt && n ≥ 12 && mu ≥ 12 then diagTable (H := H) (diagTable (H := H) t0 6 (wb + 6)) 6 (wb + 5) else t0
     let v := maxFrom H c6 c7 o6 o7 o8 nI 0 0
     walk (H := H) tgt mu n nI tb c6 c7 o6 o7 o8 t0 v 0 v 0 zero
 
