@@ -65,7 +65,8 @@ def pextM (pf : Proof) (k i : UInt64) : E :=
     let p := pf.terms.getD (i.toNat / 2) (zero, zero)
     if i.toNat % 2 = 0 then p.1 else p.2
   else if k = 3 then pf.final.getD i.toNat zero
-  else zero
+  else if k = 4 then Dsig.Crypto.RingSwitchSubfield.ofLimb0 ((pf.openings.getD 0 default).base.getD i.toNat (zero : GF2_64))
+  else (pf.openings.getD (k.toNat - 4) default).ext.getD i.toNat zero
 
 /-- The proof's lengths by index (`pword 0 i`). -/
 def lengthM (pf : Proof) : Nat → Nat
@@ -149,9 +150,9 @@ instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List 
 /-- A row whose descriptor the code computes on exactly (`wordsOk_model`). -/
 def rowOk (r : Row) : Bool :=
   decide (6 ≤ r.bitVars) && decide (r.bitVars ≤ 70) && decide (r.logInvRate ≤ 63)
-    && decide (r.finalVars ≤ r.bitVars - 6) && decide (r.folds.length ≤ 64) && r.folds.all (· ≤ 64)
+    && decide (r.finalVars ≤ r.bitVars - 6) && decide (r.folds.length ≤ 64) && r.folds.all (· ≤ 16)
     && decide (r.folds.headD 0 ≤ r.bitVars - 6 + r.logInvRate)
-    && decide (r.bitVars - 6 + r.logInvRate - r.folds.headD 0 < 64) && decide (r.queries < 2 ^ 24)
+    && decide (r.bitVars - 6 + r.logInvRate < 64) && decide (r.queries < 2 ^ 24)
     && decide (r.finalVars ≤ 16) && decide (r.powBits ≤ 63) && decide (1 ≤ r.folds.length)
     && decide (r.folds.sum = r.bitVars - 6 - r.finalVars)
 
@@ -161,7 +162,7 @@ structure RowOk (r : Row) : Prop where
   lir : r.logInvRate ≤ 63
   fv : r.finalVars ≤ r.bitVars - 6
   nst : r.folds.length ≤ 64
-  folds : ∀ k ∈ r.folds, k ≤ 64
+  folds : ∀ k ∈ r.folds, k ≤ 16
   f0 : r.folds.headD 0 ≤ r.bitVars - 6 + r.logInvRate
   bits : r.bitVars - 6 + r.logInvRate - r.folds.headD 0 < 64
   q : r.queries < 2 ^ 24
@@ -169,11 +170,12 @@ structure RowOk (r : Row) : Prop where
   pow : r.powBits ≤ 63
   nst1 : 1 ≤ r.folds.length
   sum : r.folds.sum = r.bitVars - 6 - r.finalVars
+  d0 : r.bitVars - 6 + r.logInvRate < 64
 
 theorem RowOk.of {r : Row} (h : rowOk r = true) : RowOk r := by
   simp only [rowOk, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩, h13⟩ := h
-  exact ⟨h1, h2, h3, h4, h5, fun k hk => by simpa using h6 k hk, h7, h8, h9, h10, h11, h12, h13⟩
+  exact ⟨h1, h2, h3, h4, h5, fun k hk => by simpa using h6 k hk, h7, by omega, h9, h10, h11, h12, h13, h8⟩
 
 /-- Every row a descriptor may name has `rowOk`. -/
 theorem descriptorRows_rowOk : descriptorRows.all rowOk = true := by decide +kernel
@@ -240,7 +242,7 @@ theorem fold_model (j : UInt64) (hj : j.toNat < 2 ^ 32) : (fold W j).toNat = r.f
   have h10 : (10 + j).toNat = 10 + j.toNat := by rw [UInt64.toNat_add]; simp; omega
   rw [fold, rd_model, h10, dw_fold]
   apply toNat_ofNat_lt
-  have : r.folds.getD j.toNat 0 ≤ 64 := by
+  have : r.folds.getD j.toNat 0 ≤ 16 := by
     rw [List.getD_eq_getElem?_getD]
     cases h : r.folds[j.toNat]? with
     | none => simp

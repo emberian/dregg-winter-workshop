@@ -53,8 +53,7 @@ unsafe extern "C" {
     fn bp_twiddle(cx: u64, t: u64, tb: u64, step: u64, j: u64) -> u64;
     fn bp_point(cx: u64, t: u64, tb: u64, step: u64, idx: u64) -> u64;
     fn bp_sort_queries(cx: u64, t: u64, qb: u64, q: u64) -> u64;
-    fn bp_merkle_stage(cx: u64, t: u64, tree: u64, h: u64, qb: u64, nq: u64, fb: u64, eh: u64) -> u64;
-    fn bp_merkle_inner(cx: u64, t: u64, tb: u64) -> u64;
+    fn bp_query_stages(cx: u64, t: u64, c0: u64, tb: u64, qb: u64, nq: u64, rh: u64) -> u64;
 }
 
 const ZERO_H: u64 = 0;
@@ -162,7 +161,8 @@ impl<'a> Arena<'a> {
             1 => p.sumcheck.get(i / 2).map(|m| m[i % 2]),
             2 => p.fold_terms.get(i / 2).map(|m| m[i % 2]),
             3 => p.final_coeffs.get(i).copied(),
-            _ => None,
+            4 => p.openings.first().and_then(|o| o.base_fibers.get(i)).map(|&x| BinExt::from_gf64(x)),
+            _ => p.openings.get((k - 4) as usize).and_then(|o| o.ext_fibers.get(i)).copied(),
         };
         self.make(v.unwrap_or(BinExt::ZERO))
     }
@@ -840,63 +840,53 @@ mod tests {
         assert_eq!(a.scratch_words()[list.len()..], [0, 3, 7, 12, u64::MAX - 1]);
     }
 
-    /// One evaluation of the compiled Merkle checks on `proof` against the commitment root `root`:
-    /// the checks before the query phase (for the coins), the drawn indices sorted by the compiled
-    /// sort, stage 0's check (`BinPcsC.merkleStage`), then the later stages' (`merkleGoC`) on the
-    /// symbols `OpenedFibers::rebuild` puts back. Whether stage 0 was refused, whether any stage
-    /// was, and the hashes the compiled checks asked for.
-    fn merkle_run(
+    /// One evaluation of the compiled query phase up to the final codeword on `proof` against the
+    /// commitment root `root`: the checks before the query phase (for the coins), the twiddle
+    /// table, the drawn indices sorted by the compiled sort, then `BinPcsC.queryStages` (every
+    /// stage's fibers rebuilt, its Merkle opening checked, its fibers folded). Whether it was
+    /// refused, the hashes it asked for, and the last stage's fiber indices with their folds.
+    fn query_run(
         params: &BinPcsParams,
         claims: &[(Vec<BinExt>, BinExt)],
         proof: &BinPcsProof,
         root: BinDigest,
         start: &BinTranscript,
-    ) -> (bool, bool, u64) {
+    ) -> (bool, u64, Vec<(usize, BinExt)>) {
         let desc = params.descriptor_words();
         let mut tl = start.clone();
         let mut a = algebra(&desc, claims, proof, &mut tl);
-        let s = a.scratch_values().expect("handles");
-        let folds: Vec<(BinExt, BinExt)> = (0..params.total_folds()).map(|j| (s[2 + 2 * j], s[3 + 2 * j])).collect();
+        assert!(!a.failed(), "the checks before the query phase take the proof");
         let t0 = a.token();
-        let qb = t0 >> 32;
         // SAFETY: as in `words_ok`.
-        let t1 = a.call(|cx| unsafe { bp_sort_queries(cx, t0, 1, params.queries as u64) });
+        let tt = a.call(|cx| unsafe { bp_tw_table(cx, t0) });
+        // SAFETY: as in `words_ok`.
+        let t1 = a.call(|cx| unsafe { bp_sort_queries(cx, tt, 1, params.queries as u64) });
+        let (tb, qb) = (t0 >> 32, tt >> 32);
         let nq = (t1 >> 32) - qb;
-        let queries: Vec<usize> = a.scratch_words()[qb as usize..].iter().map(|&x| x as usize).collect();
         let rh = a.push_digest(root);
-        let height0 = (params.word_vars + params.log_inv_rate - params.fold_schedule[0]) as u64;
         // SAFETY: as in `words_ok`.
-        let mut tk = a.call(|cx| unsafe { bp_merkle_stage(cx, t1, 0, height0, qb, nq, 0, rh) });
-        let stage0 = a.failed() || tk != a.token();
-        let subs = params.subspaces(params.word_vars + 1);
-        let fibers = crate::pcs::OpenedFibers::rebuild(params, proof, queries, &folds, &subs).expect("the shape holds");
-        let mut table = Vec::new();
-        for st in &fibers.stages[1..] {
-            table.push([tk >> 32, st.queries.len() as u64, tk & LOW]);
-            for &x in &st.queries {
-                tk = a.push_w(tk, x as u64);
-            }
-            for &v in &st.fibers {
-                let h = a.make(v);
-                tk = a.push(tk, h);
-            }
-        }
-        let tb = tk >> 32;
-        for &w in table.iter().flatten() {
-            tk = a.push_w(tk, w);
-        }
-        // SAFETY: as in `words_ok`.
-        let t3 = a.call(|cx| unsafe { bp_merkle_inner(cx, tk, tb) });
-        (stage0, a.failed() || t3 != a.token(), a.hashes)
+        let t2 = a.call(|cx| unsafe { bp_query_stages(cx, t1, 0, tb, qb, nq, rh) });
+        let refused = a.failed() || t2 != a.token();
+        let w = a.scratch_words();
+        let last = if refused {
+            Vec::new()
+        } else {
+            let [pq, np, pfi] = [w[w.len() - 3], w[w.len() - 2], w[w.len() - 1]].map(|x| x as usize);
+            let s = a.scratch_values().expect("handles");
+            (0..np).map(|i| (w[pq + i] as usize, s[w[pfi + i] as usize])).collect()
+        };
+        (refused, a.hashes, last)
     }
 
-    /// The compiled Merkle checks take the openings of honest proofs at plan-table shapes (one and
-    /// several stages, TurboSHAKE and Keccak trees, 32- and 48-byte digests), asking for no more
-    /// hashes than the leaves and the nodes the openings climb; a changed sibling (of stage 0 and of
-    /// a later stage), a changed leaf symbol and a changed commitment root are each refused by them
-    /// and by `verify_bound`.
+    /// The compiled query phase takes the openings of honest proofs at plan-table shapes (one and
+    /// several stages, TurboSHAKE and Keccak trees, 32- and 48-byte digests), folds the last
+    /// stage's fibers to the values `OpenedFibers::rebuild` folds them to, and asks for no more
+    /// hashes than the leaves and the nodes the openings climb; a changed sibling (of stage 0 and
+    /// of a later stage), a changed base symbol, a changed extension symbol of a later stage, a
+    /// changed commitment root and an opening with a symbol missing are each refused by it and by
+    /// `verify_bound`.
     #[test]
-    fn compiled_merkle_checks_agree_with_the_rust_verifier() {
+    fn compiled_query_stages_agree_with_the_rust_verifier() {
         for (n, target, dest, k, seed) in [
             (14usize, BinTarget::Qrom128, Destination::Offchain, 1usize, 31u64),
             (16, BinTarget::Classical128, Destination::Offchain, 3, 32),
@@ -906,34 +896,54 @@ mod tests {
             let (params, comm, claims, proof, start) = honest_case(n, target, dest, k, seed);
             let bound = BoundStatement::new(&params, &comm);
             assert_eq!(verify_bound(&bound, &comm, &claims, &proof, &mut start.clone()), Ok(()));
-            let (stage0, any, hashes) = merkle_run(&params, &claims, &proof, comm.root, &start);
-            assert!(!stage0 && !any, "n = {n} {target:?}: the compiled Merkle checks take an honest opening");
-            let n_stages = params.fold_schedule.len();
+            let (refused, hashes, last) = query_run(&params, &claims, &proof, comm.root, &start);
+            assert!(!refused, "n = {n} {target:?}: the compiled query phase takes an honest opening");
             let leaves_and_nodes: usize = proof.openings.len() * params.queries * (params.word_vars + params.log_inv_rate);
             assert!(hashes > 0 && hashes as usize <= leaves_and_nodes, "n = {n} {target:?}: {hashes} hashes");
+            let mut tl = start.clone();
+            let desc = params.descriptor_words();
+            let a = algebra(&desc, &claims, &proof, &mut tl);
+            let s = a.scratch_values().expect("handles");
+            let folds: Vec<(BinExt, BinExt)> = (0..params.total_folds()).map(|j| (s[2 + 2 * j], s[3 + 2 * j])).collect();
+            let mut queries: Vec<usize> = a.scratch_words()[1..].iter().map(|&x| x as usize).collect();
+            queries.sort_unstable();
+            queries.dedup();
+            let subs = params.subspaces(params.word_vars + 1);
+            let fibers = crate::pcs::OpenedFibers::rebuild(&params, &proof, queries, &folds, &subs).expect("the shape holds");
+            assert_eq!(last, fibers.last_folds, "n = {n} {target:?}: the last stage's folds");
 
-            let mut cases: Vec<(&str, BinPcsProof, BinDigest, bool)> = Vec::new();
+            let n_stages = params.fold_schedule.len();
+            let mut cases: Vec<(&str, BinPcsProof, BinDigest)> = Vec::new();
             assert!(!proof.openings[0].siblings.is_empty(), "n = {n} {target:?}: stage 0 sends siblings");
             let mut p = proof.clone();
             p.openings[0].siblings[0][0] ^= 1;
-            cases.push(("stage-0 sibling", p, comm.root, true));
+            cases.push(("stage-0 sibling", p, comm.root));
             let mut p = proof.clone();
             p.openings[0].base_fibers[0].0 ^= 1;
-            cases.push(("leaf symbol", p, comm.root, true));
+            cases.push(("base symbol", p, comm.root));
             let mut root = comm.root;
             root[0] ^= 1;
-            cases.push(("commitment root", proof.clone(), root, true));
-            if n_stages > 1 && !proof.openings[1].siblings.is_empty() {
-                let mut p = proof.clone();
-                p.openings[1].siblings[0][0] ^= 1;
-                cases.push(("stage-1 sibling", p, comm.root, false));
+            cases.push(("commitment root", proof.clone(), root));
+            if n_stages > 1 {
+                if !proof.openings[1].siblings.is_empty() {
+                    let mut p = proof.clone();
+                    p.openings[1].siblings[0][0] ^= 1;
+                    cases.push(("stage-1 sibling", p, comm.root));
+                }
+                if !proof.openings[1].ext_fibers.is_empty() {
+                    let mut p = proof.clone();
+                    p.openings[1].ext_fibers[0] = p.openings[1].ext_fibers[0] ^ BinExt::ONE;
+                    cases.push(("stage-1 extension symbol", p, comm.root));
+                    let mut p = proof.clone();
+                    p.openings[1].ext_fibers.pop();
+                    cases.push(("stage-1 symbol missing", p, comm.root));
+                }
             }
-            for (what, p, root, at0) in &cases {
+            for (what, p, root) in &cases {
                 let c = crate::pcs::BinCommitment { root: *root };
                 assert!(verify_bound(&bound, &c, &claims, p, &mut start.clone()).is_err(), "n = {n} {target:?} {what}");
-                let (stage0, any, _) = merkle_run(&params, &claims, p, *root, &start);
-                assert_eq!(stage0, *at0, "n = {n} {target:?}: a changed {what} at stage 0");
-                assert!(any, "n = {n} {target:?}: a changed {what} is refused");
+                let (refused, _, _) = query_run(&params, &claims, p, *root, &start);
+                assert!(refused, "n = {n} {target:?}: a changed {what} is refused");
             }
         }
     }
@@ -945,11 +955,10 @@ mod tests {
     /// `verify_bound` whole (its phases under `DSIG_PCS_TRACE=1`: the part before the query phase,
     /// the folds of the opened fibers, the Merkle openings, the final polynomial); the compiled
     /// checks before the query phase (`algebra`); the compiled twiddle table and query sort; the
-    /// compiled Merkle checks of every stage (stage 0's and the later stages' calls, not the Rust
-    /// rebuild of the later stages' symbols they read); and the Rust `OpenedFibers::rebuild`
-    /// alone, the folds the compiled query phase does not yet run. Prints each with the compiled
-    /// code's counts (`GF(2^320)` products, products by a word, `GF(2^64)` products, inverses,
-    /// hashes) and the folds' count of `fold_pair`s.
+    /// compiled query stages (`queryStages`: every stage's fibers rebuilt, its Merkle opening
+    /// checked, its fibers folded); and the Rust final codeword at the last stage's positions, the
+    /// check the compiled query phase does not yet run. Prints each with the compiled code's counts
+    /// (`GF(2^320)` products, products by a word, `GF(2^64)` products, inverses, hashes).
     #[test]
     #[ignore = "timing; run with --ignored --nocapture (DSIG_PCS_TRACE=1 for the Rust phases)"]
     fn compiled_opening_phases_timed() {
@@ -972,9 +981,9 @@ mod tests {
             let bound = BoundStatement::new(&params, &comm);
             let desc = params.descriptor_words();
             let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
-            // Rust whole, compiled algebra, compiled twiddles + sort, compiled Merkle, Rust rebuild.
+            // Rust whole, compiled algebra, compiled twiddles + sort, compiled query stages, Rust final codeword.
             let mut best = [f64::INFINITY; 5];
-            let mut counts = ([0u64; 3], 0u64, 0u64, 0usize);
+            let mut counts = ([0u64; 3], 0u64, [0u64; 3], 0u64);
             for r in 0..runs {
                 eprintln!("[opening 2^{n} {target:?} {dest:?} run {r}]");
                 let t = Instant::now();
@@ -986,9 +995,7 @@ mod tests {
                 let mut a = algebra(&desc, &claims, &proof, &mut tl);
                 best[1] = best[1].min(ms(t));
                 assert!(!a.failed());
-                let alg_counts = (a.products, a.inverses);
-                let s = a.scratch_values().expect("handles");
-                let folds: Vec<(BinExt, BinExt)> = (0..params.total_folds()).map(|j| (s[2 + 2 * j], s[3 + 2 * j])).collect();
+                let alg = (a.products, a.inverses);
 
                 let t0 = a.token();
                 let t = Instant::now();
@@ -998,51 +1005,34 @@ mod tests {
                 let t1 = a.call(|cx| unsafe { bp_sort_queries(cx, tt, 1, params.queries as u64) });
                 best[2] = best[2].min(ms(t));
                 assert!(!a.failed() && t1 == a.token());
-                let sb = tt >> 32;
-                let nq = (t1 >> 32) - sb;
-                let queries: Vec<usize> = a.scratch_words()[sb as usize..].iter().map(|&x| x as usize).collect();
+                let (tb, qb) = (t0 >> 32, tt >> 32);
+                let nq = (t1 >> 32) - qb;
+
+                let rh = a.push_digest(comm.root);
+                let before = (a.products, a.hashes);
+                let t = Instant::now();
+                // SAFETY: as in `words_ok`.
+                let t2 = a.call(|cx| unsafe { bp_query_stages(cx, t1, 0, tb, qb, nq, rh) });
+                best[3] = best[3].min(ms(t));
+                assert!(!a.failed() && t2 == a.token(), "the compiled query stages take an honest opening");
+                let w = a.scratch_words();
+                let [pq, np] = [w[w.len() - 3], w[w.len() - 2]].map(|x| x as usize);
+                let positions: Vec<usize> = w[pq..pq + np].iter().map(|&x| x as usize).collect();
 
                 let subs = params.subspaces(params.word_vars + 1);
                 let t = Instant::now();
-                let fibers = crate::pcs::OpenedFibers::rebuild(&params, &proof, queries, &folds, &subs).expect("the shape holds");
+                let code = crate::pcs::final_codeword(&params, &proof.final_coeffs, &subs);
+                let at: Vec<BinExt> = positions.iter().map(|&p| code[p]).collect();
                 best[4] = best[4].min(ms(t));
-                let fold_pairs: usize = fibers.stages.iter().zip(&params.fold_schedule).map(|(st, &kf)| st.queries.len() * ((1usize << kf) - 1)).sum();
-
-                let rh = a.push_digest(comm.root);
-                let height0 = (params.word_vars + params.log_inv_rate - params.fold_schedule[0]) as u64;
-                let hashes0 = a.hashes;
-                let t = Instant::now();
-                // SAFETY: as in `words_ok`.
-                let mut tk = a.call(|cx| unsafe { bp_merkle_stage(cx, t1, 0, height0, sb, nq, 0, rh) });
-                let mut merkle = ms(t);
-                let mut table = Vec::new();
-                for st in &fibers.stages[1..] {
-                    table.push([tk >> 32, st.queries.len() as u64, tk & LOW]);
-                    for &x in &st.queries {
-                        tk = a.push_w(tk, x as u64);
-                    }
-                    for &v in &st.fibers {
-                        let h = a.make(v);
-                        tk = a.push(tk, h);
-                    }
-                }
-                let tb = tk >> 32;
-                for &w in table.iter().flatten() {
-                    tk = a.push_w(tk, w);
-                }
-                let t = Instant::now();
-                // SAFETY: as in `words_ok`.
-                let t3 = a.call(|cx| unsafe { bp_merkle_inner(cx, tk, tb) });
-                merkle += ms(t);
-                assert!(!a.failed() && t3 == a.token(), "the compiled Merkle checks take an honest opening");
-                best[3] = best[3].min(merkle);
-                counts = (alg_counts.0, alg_counts.1, a.hashes - hashes0, fold_pairs);
+                assert_eq!(at.len(), np);
+                let q = a.products;
+                counts = (alg.0, alg.1, [q[0] - before.0[0], q[1] - before.0[1], q[2] - before.0[2]], a.hashes - before.1);
             }
             println!(
                 "opening 2^{n} {target:?} {dest:?} {k} claims (word_vars {}, rate 1/{}, folds {:?}, {} queries, pow {}): \
                  Rust verify_bound {:.3} ms; compiled before the query phase {:.3} ms ({:?} products, {} inverses); \
-                 compiled twiddle table + query sort {:.3} ms; compiled Merkle checks {:.3} ms ({} hashes); \
-                 Rust fiber folds {:.3} ms ({} fold_pairs), not compiled yet",
+                 compiled twiddle table + query sort {:.3} ms; compiled query stages {:.3} ms ({:?} products, {} hashes); \
+                 Rust final codeword {:.3} ms, not compiled yet",
                 params.word_vars,
                 1usize << params.log_inv_rate,
                 params.fold_schedule,
@@ -1055,8 +1045,8 @@ mod tests {
                 best[2],
                 best[3],
                 counts.2,
-                best[4],
                 counts.3,
+                best[4],
             );
         }
     }
