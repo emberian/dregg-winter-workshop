@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.SymExtend
+import Dreggference.Evm.SymEq
 
 /-!
 # Segment templates: one basic block of a code, lifted from a symbolic entry

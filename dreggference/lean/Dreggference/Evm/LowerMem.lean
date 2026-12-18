@@ -2,6 +2,7 @@
 import Dreggference.Evm.LowerBytes
 import Dreggference.Evm.LowerKeccak
 import Dreggference.Evm.LowerBits
+import Dreggference.Evm.SymEq
 
 /-!
 # Memory words for the lowering
@@ -33,117 +34,6 @@ open Jaune
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open PanZk.Zkvm.Word256
 set_option autoImplicit false
-
-deriving instance DecidableEq for Data
-deriving instance DecidableEq for Store
-deriving instance DecidableEq for Mem
-
-/-! ## Equality that short-cuts on shared nodes -/
-
-/-- Decide `r`, which is `p ∧ q`, by deciding `p` and then, only if it holds, `q`. -/
-@[inline] def decAndThen {p q r : Prop} (h : r = (p ∧ q)) (dp : Decidable p)
-    (dq : Unit → Decidable q) : Decidable r :=
-  match dp with
-  | isFalse hp => isFalse fun hr => hp (cast h hr).1
-  | isTrue hp => match dq () with
-    | isFalse hq => isFalse fun hr => hq (cast h hr).2
-    | isTrue hq => isTrue (cast h.symm ⟨hp, hq⟩)
-
-/-- Decide `r`, which is `p`. -/
-@[inline] def decOf {p r : Prop} (h : r = p) (dp : Decidable p) : Decidable r :=
-  match dp with
-  | isFalse hp => isFalse fun hr => hp (cast h hr)
-  | isTrue hp => isTrue (cast h.symm hp)
-
-mutual
-/-- Equality of expressions that checks pointer equality first at every node
-(`withPtrEqDecEq`): comparing two graphs that share subterms costs the size of the graphs, not
-of the trees they denote. Constructors that differ fall to the derived instance, which answers
-on the constructors alone. -/
-def Expr.decEqP (a b : Expr) : Decidable (a = b) :=
-  withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) a b fun _ =>
-    match a, b with
-    | .lit n, .lit m => decOf (Expr.lit.injEq n m) inferInstance
-    | .arg b n, .arg b' m =>
-      decAndThen (Expr.arg.injEq b n b' m) (Expr.decEqP b b') fun _ => inferInstance
-    | .env n, .env m => decOf (Expr.env.injEq n m) inferInstance
-    | .obs n, .obs m => decOf (Expr.obs.injEq n m) inferInstance
-    | .rdsize n, .rdsize m => decOf (Expr.rdsize.injEq n m) inferInstance
-    | .op1 o x, .op1 o' x' =>
-      decAndThen (Expr.op1.injEq o x o' x') inferInstance fun _ => Expr.decEqP x x'
-    | .op2 o x y, .op2 o' x' y' =>
-      decAndThen (Expr.op2.injEq o x y o' x' y') inferInstance fun _ =>
-        decAndThen rfl (Expr.decEqP x x') fun _ => Expr.decEqP y y'
-    | .op3 o x y z, .op3 o' x' y' z' =>
-      decAndThen (Expr.op3.injEq o x y z o' x' y' z') inferInstance fun _ =>
-        decAndThen rfl (Expr.decEqP x x') fun _ =>
-          decAndThen rfl (Expr.decEqP y y') fun _ => Expr.decEqP z z'
-    | .keccak d, .keccak d' => decOf (Expr.keccak.injEq d d') (Data.decEqP d d')
-    | .load h k, .load h' k' =>
-      decAndThen (Expr.load.injEq h k h' k') (Store.decEqP h h') fun _ => Expr.decEqP k k'
-    | .word d, .word d' => decOf (Expr.word.injEq d d') (Data.decEqP d d')
-    | x, y => decEq x y
-/-- `Expr.decEqP` for byte strings. -/
-def Data.decEqP (a b : Data) : Decidable (a = b) :=
-  withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) a b fun _ =>
-    match a, b with
-    | .nil, .nil => isTrue rfl
-    | .cons x xs, .cons x' xs' =>
-      decAndThen (Data.cons.injEq x xs x' xs') (Expr.decEqP x x') fun _ => Data.decEqP xs xs'
-    | .part e s l xs, .part e' s' l' xs' =>
-      decAndThen (Data.part.injEq e s l xs e' s' l' xs') (Expr.decEqP e e') fun _ =>
-        decAndThen rfl inferInstance fun _ => decAndThen rfl inferInstance fun _ =>
-          Data.decEqP xs xs'
-    | .cd b o l xs, .cd b' o' l' xs' =>
-      decAndThen (Data.cd.injEq b o l xs b' o' l' xs') (Expr.decEqP b b') fun _ =>
-        decAndThen rfl inferInstance fun _ => decAndThen rfl inferInstance fun _ =>
-          Data.decEqP xs xs'
-    | .lit bs xs, .lit bs' xs' =>
-      decAndThen (Data.lit.injEq bs xs bs' xs') inferInstance fun _ => Data.decEqP xs xs'
-    | .rd j o l xs, .rd j' o' l' xs' =>
-      decAndThen (Data.rd.injEq j o l xs j' o' l' xs') inferInstance fun _ =>
-        decAndThen rfl inferInstance fun _ => decAndThen rfl inferInstance fun _ =>
-          Data.decEqP xs xs'
-    | .zeros l xs, .zeros l' xs' =>
-      decAndThen (Data.zeros.injEq l xs l' xs') inferInstance fun _ => Data.decEqP xs xs'
-    | .mem h c o l xs, .mem h' c' o' l' xs' =>
-      decAndThen (Data.mem.injEq h c o l xs h' c' o' l' xs') (Mem.decEqP h h') fun _ =>
-        decAndThen rfl (Expr.decEqP c c') fun _ => decAndThen rfl inferInstance fun _ =>
-          decAndThen rfl inferInstance fun _ => Data.decEqP xs xs'
-    | x, y => decEq x y
-/-- `Expr.decEqP` for stores. -/
-def Store.decEqP (a b : Store) : Decidable (a = b) :=
-  withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) a b fun _ =>
-    match a, b with
-    | .init, .init => isTrue rfl
-    | .write h k v, .write h' k' v' =>
-      decAndThen (Store.write.injEq h k v h' k' v') (Store.decEqP h h') fun _ =>
-        decAndThen rfl (Expr.decEqP k k') fun _ => Expr.decEqP v v'
-    | x, y => decEq x y
-/-- `Expr.decEqP` for memories. -/
-def Mem.decEqP (a b : Mem) : Decidable (a = b) :=
-  withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) a b fun _ =>
-    match a, b with
-    | .write h c o d, .write h' c' o' d' =>
-      decAndThen (Mem.write.injEq h c o d h' c' o' d') (Mem.decEqP h h') fun _ =>
-        decAndThen rfl (Expr.decEqP c c') fun _ => decAndThen rfl inferInstance fun _ =>
-          Data.decEqP d d'
-    | x, y => decEq x y
-end
-
-/-- Boolean equality of expressions through `Expr.decEqP`. -/
-def Expr.beqP (a b : Expr) : Bool := @decide (a = b) (Expr.decEqP a b)
-
-theorem Expr.beqP_eq (a b : Expr) : a.beqP b = decide (a = b) :=
-  Bool.eq_iff_iff.mpr ⟨fun h => decide_eq_true (@of_decide_eq_true _ (Expr.decEqP a b) h),
-    fun h => @decide_eq_true _ (Expr.decEqP a b) (of_decide_eq_true h)⟩
-
-/-- Boolean equality of memories through `Mem.decEqP`. -/
-def Mem.beqP (a b : Mem) : Bool := @decide (a = b) (Mem.decEqP a b)
-
-theorem Mem.beqP_eq (a b : Mem) : a.beqP b = decide (a = b) :=
-  Bool.eq_iff_iff.mpr ⟨fun h => decide_eq_true (@of_decide_eq_true _ (Mem.decEqP a b) h),
-    fun h => @decide_eq_true _ (Mem.decEqP a b) (of_decide_eq_true h)⟩
 
 /-- The number of writes a memory is over its root. -/
 def Mem.depth : Mem → Nat
