@@ -125,7 +125,8 @@ def costsOf (prices : Dsig.Cost.Circuit.Prices) (s : Dsig.Cost.Circuit.Shape) (o
 `meter::MeterPrices`. `budget` is what a crank alone in its transaction passes; `crank` is charged
 to every crank; each metered sub-step pays its start (`*Setup`) and then its units: an
 equality-table parent (and a tiled table's tile factors), a chunk of 400 constant work units, a
-weight row and each of its wiring terms (more per term on a compact stage's sparse word table), a five-row Keccak chi cycle and the start of a run of
+weight row and each of its wiring terms (more per term on a factored word table: a banked key
+with fewer flat terms than words, in every layout), a five-row Keccak chi cycle and the start of a run of
 them, a folded shift bucket, an `SLIR` work unit of a template-row run (`slirUnit`) or of a static
 block (`slirStatic`), a closing `SLIR` sub-step (`slirTail`); a rotation class (blocks with one
 template the rotation kernel contracts together, `Dsig.Verifier.WordRowsShared`) pays its
