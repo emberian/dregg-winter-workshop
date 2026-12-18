@@ -32,7 +32,8 @@ set_option maxHeartbeats 1000000 in
     Who discharges the hypotheses: `hchain`, `htpl`, `hok`, `hknownS`, `hregs`, `hstack`, the
     template, computed once; `hconds`, the instances' circuits and the plan's wiring; `hser`,
     `hplan`, computations the receiver makes on the instruction; `count`, `prog`, `res`, `hS`,
-    `hW`, the instruction against the template; `hcache`, `hco`, `hgs`, `fm`, the bank; `hcu`,
+    `hW`, the instruction against the template; `hcache`, `hco`, `hgs`, `fm`, the bank; `htop`,
+    the transaction's executor (a top-level instruction runs at stack height 1); `hcu`,
     `heapMax`, `hbud`, `hheap`, the invocation. -/
 theorem bpfExecute_of_mappedChain (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) (slots : rc.prog.insns.size = rc.prog.numSlots)
@@ -44,7 +45,7 @@ theorem bpfExecute_of_mappedChain (invoke : Svm.Invoker) (env : Svm.ExecEnv) {el
     (hstack : sh.stack ≤ Svm.stackMax) (hheap : sh.heap ≤ env.heapSize)
     (fm : Mapped env.features)
     (hco : env.sysvars.Coherent) (hgs : env.features.active .get_sysvar_syscall_enabled = true)
-    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk : Svm.Pubkey}
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk : Svm.Pubkey} (htop : t.stackHeight = 1)
     (count : instr.accounts.size ≤ Svm.maxInstrAccounts) (prog : t.programKey? instr = some pk)
     (res : Resolves t instr)
     (hS : Shape.of (.ofFeatures env.features) t instr = S)
@@ -94,7 +95,7 @@ theorem bpfExecute_of_mappedChain (invoke : Svm.Invoker) (env : Svm.ExecEnv) {el
     rw [hknownS, ← hS] at h
     exact legacyBuf_known _ t instr pk count prog res j v h
   obtain ⟨I', rest', hp', h⟩ := bpfExecute_of_chain invoke env rc slots hchain hconds hcache hser
-    (mo.laid (by omega)) hsh mo.space hok' hregs' hstack hheap hknown hco hgs cu hcu heapMax hbud
+    (mo.laid (by omega)) hsh mo.space hok' hregs' hstack hheap hknown hco hgs htop cu hcu heapMax hbud
   rw [hplan] at hp'
   cases hp'
   exact h
@@ -211,7 +212,7 @@ theorem executeTxn_of_chain (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitted)
   have prog' : (pushed tm instr m).programKey? instr = some pk := by rw [sameP.programKey]; exact prog
   have hd := dispatch_deployed (Svm.executeInstrN 4 env) env rc prog' plain (dep.same sameP) cu₀
   have hb := bpfExecute_of_mappedChain (Svm.executeInstrN 4 env) env rc slots hchain htpl hok hknownS
-    hregs hstack hheap fm hco hgs (t := cleared tm instr m) count (by rw [same.programKey]; exact prog)
+    hregs hstack hheap fm hco hgs (t := cleared tm instr m) rfl count (by rw [same.programKey]; exact prog)
     (same.resolves res) (by rw [same.shape]; exact hS) (fun k hk => by rw [same.canChange]; exact hW k hk)
     hcache (by rw [same.legacyBuf]; exact hconds) hser (by rw [same.legacyBuf]; exact hplan) cu₀ hcu
     heapMax hbud
