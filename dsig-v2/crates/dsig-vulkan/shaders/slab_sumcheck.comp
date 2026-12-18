@@ -1,0 +1,215 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// GF(2^320) batch products and the Chimera dense degree-2 sum-check rounds over (w, m), one
+// element (or pair) an invocation: products of two table entries through per-invocation window
+// tables (include/binext_tab.glsl), folds by the round's r through the workgroup's table of r
+// (include/binext_ctab.glsl).
+//
+// Modes (pc.mode):
+//   0: w_out[i] = w_in[i] m_in[i]                          (i < pc.count)
+//   1: pair products of pc.count pairs (w0 = w[2p], w1 = w[2p + 1], m likewise):
+//      [c0, c1, c2] = sum_p [w0 m0, w1 m1, (w0 + w1)(m0 + m1)] -> atomicXor aux[0..30]
+//   2: fold 2 pc.count pairs of w_in and m_in by r = aux[0..10] into w_out, m_out
+//      (x'_i = x_{2i} + r (x_{2i} + x_{2i+1})), then the pair products of the pc.count folded
+//      pairs -> atomicXor aux[10..40]
+//   3: fold pc.count pairs of w_in by r = aux[0..10] into w_out, and of m_in into m_out unless
+//      pc.flags & 1
+// pc.flags & 2 (modes 1, 2): c1 is not formed (stays zero).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#define BX_LANES 128u
+#include "include/binext_tab.glsl"
+#include "include/binext_ctab.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufWIn { uint64_t w_in[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufMIn { uint64_t m_in[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufWOut { uint64_t w_out[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer BufMOut { uint64_t m_out[]; };
+layout(std430, set = 0, binding = 4) buffer BufAux { uint aux[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint mode;
+    uint param;
+    uint flags;
+} pc;
+
+shared uint shRed[4u * 30u];
+
+void load_w(uint i, bool live, out uint64_t x[5]) {
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        x[c] = live ? w_in[5u * i + c] : 0ul;
+    }
+}
+
+void load_m(uint i, bool live, out uint64_t x[5]) {
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        x[c] = live ? m_in[5u * i + c] : 0ul;
+    }
+}
+
+void store_w(uint i, bool live, uint64_t x[5]) {
+    if (!live) return;
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        w_out[5u * i + c] = x[c];
+    }
+}
+
+void store_m(uint i, bool live, uint64_t x[5]) {
+    if (!live) return;
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        m_out[5u * i + c] = x[c];
+    }
+}
+
+// x0 + r (x0 + x1), r the workgroup's table.
+void fold(uint64_t x0[5], uint64_t x1[5], out uint64_t o[5]) {
+    uint64_t d[5], p[5];
+    uint64_t nz = 0ul;
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        d[c] = x0[c] ^ x1[c];
+        nz |= d[c];
+    }
+    if (subgroupAll(nz == 0ul)) {
+        o = x0;
+        return;
+    }
+    bxc_mul(d, p);
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        o[c] = x0[c] ^ p[c];
+    }
+}
+
+void pair_products(uint slot, uint64_t w0[5], uint64_t w1[5], uint64_t m0[5], uint64_t m1[5], bool skip_c1, inout BxAcc c0, inout BxAcc c1, inout BxAcc c2) {
+    uint64_t nz = 0ul;
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) nz |= w0[c] | w1[c];
+    if (subgroupAll(nz == 0ul)) return;
+    bx_mul_accum(slot, w0, m0, c0);
+    if (!skip_c1) {
+        bx_mul_accum(slot, w1, m1, c1);
+    }
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        w1[c] ^= w0[c];
+        m1[c] ^= m0[c];
+    }
+    bx_mul_accum(slot, w1, m1, c2);
+}
+
+void commit_triple(uint off, BxAcc c0, BxAcc c1, BxAcc c2) {
+    uint64_t s[3][5];
+    bx_reduce(c0, s[0]);
+    bx_reduce(c1, s[1]);
+    bx_reduce(c2, s[2]);
+    uint lid = gl_SubgroupInvocationID;
+    uint sg = gl_LocalInvocationID.x >> 5u;
+    [[unroll]] for (uint t = 0u; t < 3u; ++t) {
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            uvec2 v = subgroupXor(unpackUint2x32(s[t][c]));
+            if (lid == 0u) {
+                shRed[sg * 30u + 10u * t + 2u * c] = v.x;
+                shRed[sg * 30u + 10u * t + 2u * c + 1u] = v.y;
+            }
+        }
+    }
+    barrier();
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < 30u) {
+        uint v = shRed[tid] ^ shRed[30u + tid] ^ shRed[60u + tid] ^ shRed[90u + tid];
+        if (v != 0u) {
+            atomicXor(aux[off + tid], v);
+        }
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lid = gl_SubgroupInvocationID;
+    uint sg_global = gl_WorkGroupID.x * 4u + (tid >> 5u);
+    uint sg_stride = gl_NumWorkGroups.x * 4u;
+    uint total_sg = (pc.count + 31u) >> 5u;
+    bool skip_c1 = (pc.flags & 2u) != 0u;
+
+    if (pc.mode >= 2u) {
+        uint64_t r[5];
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            r[c] = packUint2x32(uvec2(aux[2u * c], aux[2u * c + 1u]));
+        }
+        bxc_build(r);
+    }
+
+    if (pc.mode == 0u) {
+        for (uint g = sg_global; g < total_sg; g += sg_stride) {
+            uint i = (g << 5u) + lid;
+            bool live = i < pc.count;
+            uint64_t a[5], b[5], o[5];
+            load_w(i, live, a);
+            load_m(i, live, b);
+            bx_mul(tid, a, b, o);
+            store_w(i, live, o);
+        }
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        bool fold_m = (pc.flags & 1u) == 0u;
+        for (uint g = sg_global; g < total_sg; g += sg_stride) {
+            uint p = (g << 5u) + lid;
+            bool live = p < pc.count;
+            uint64_t x0[5], x1[5], o[5];
+            load_w(2u * p, live, x0);
+            load_w(2u * p + 1u, live, x1);
+            fold(x0, x1, o);
+            store_w(p, live, o);
+            if (fold_m) {
+                load_m(2u * p, live, x0);
+                load_m(2u * p + 1u, live, x1);
+                fold(x0, x1, o);
+                store_m(p, live, o);
+            }
+        }
+        return;
+    }
+
+    BxAcc c0, c1, c2;
+    bx_zero(c0);
+    bx_zero(c1);
+    bx_zero(c2);
+    for (uint g = sg_global; g < total_sg; g += sg_stride) {
+        uint p = (g << 5u) + lid;
+        bool live = p < pc.count;
+        uint64_t w0[5], w1[5], m0[5], m1[5];
+        if (pc.mode == 1u) {
+            load_w(2u * p, live, w0);
+            load_w(2u * p + 1u, live, w1);
+            load_m(2u * p, live, m0);
+            load_m(2u * p + 1u, live, m1);
+        } else {
+            uint64_t x0[5], x1[5];
+            load_w(4u * p, live, x0);
+            load_w(4u * p + 1u, live, x1);
+            fold(x0, x1, w0);
+            load_w(4u * p + 2u, live, x0);
+            load_w(4u * p + 3u, live, x1);
+            fold(x0, x1, w1);
+            store_w(2u * p, live, w0);
+            store_w(2u * p + 1u, live, w1);
+            load_m(4u * p, live, x0);
+            load_m(4u * p + 1u, live, x1);
+            fold(x0, x1, m0);
+            load_m(4u * p + 2u, live, x0);
+            load_m(4u * p + 3u, live, x1);
+            fold(x0, x1, m1);
+            store_m(2u * p, live, m0);
+            store_m(2u * p + 1u, live, m1);
+        }
+        pair_products(tid, w0, w1, m0, m1, skip_c1, c0, c1, c2);
+    }
+    commit_triple(pc.mode == 1u ? 0u : 10u, c0, c1, c2);
+}
