@@ -78,18 +78,18 @@ theorem segKey_inst {feats : List Feature} {code : ByteArray} {start : Nat}
     hcode ▸ codeTable_reads env.ctx.code
   have hcfg : (keyCfg feats code).Holds env.ctx := hcode ▸ keyCfg_holds hf
   refine ⟨fun j e hj => by rw [hout j e hj, Expr.eval_rename], ?_⟩
-  obtain ⟨-, -, -, -, hcut⟩ := segPlan_spec hp
+  obtain ⟨-, -, -, -, -, hcut⟩ := segPlan_spec hp
   have hr := segLiftAt_rename (keyCfg feats code) (codeTable code).getOp (codeTable code).jumpOk b start p.depth
   cases hpc : p.cut with
   | some st =>
     rw [hpc] at hcut
-    obtain ⟨hl, hfuel, -, -⟩ := hcut
+    obtain ⟨hl, hfuel, -, -, -, -⟩ := hcut
     rw [hl] at hr
     obtain ⟨st', hst', hf', -, hs', hpre⟩ := hr hfuel
     exact ⟨st', hst', hs', hpre, fun k hroom kt hk => seg_cut_deep hcfg hc hst' hf' hroom kt hk⟩
   | none =>
     rw [hpc] at hcut
-    rw [hcut] at hr
+    rw [hcut.1] at hr
     intro k hroom
     exact seg_ends_deep hcfg hc hr hroom
 

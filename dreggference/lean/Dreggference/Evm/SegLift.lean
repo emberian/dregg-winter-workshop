@@ -13,7 +13,8 @@ before the cut; `Stuck.state`, the symbolic state at the cut), or ends the frame
 
 **The words a template publishes and the route map.** At its cut a template publishes only the
 words it computed (`pubWords`: each stack word that is neither a literal nor a handed-in word,
-once), then its memory writes; every position of the stack at the cut has a route that is a
+once), then those of its memory records (`SegKey`: `segOuts`, `memRecs`); every position of the
+stack at the cut has a route that is a
 function of the code (`routeAt`): a literal, the handed-in word at an entry depth (the link goes
 on to that word's own producer), or a published word by index. Positions below the template's
 stack are the deeper entry words in place.
@@ -181,23 +182,6 @@ def segLift (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) (sta
     Except Stuck Tree :=
   segLiftAt cfg getOp jumpOk 0 start depth
 
-/-- The writes a memory holds over the memory it started from, oldest first: each as its base,
-displacement and bytes (`Mem.write`). -/
-def memWrites : Mem → List (Expr × Nat × Data)
-  | .write h c o d => memWrites h ++ [(c, o, d)]
-  | _ => []
-
-/-- The offset word of a write at base `c` and displacement `o`. -/
-def addrWord (c : Expr) (o : Nat) : Expr :=
-  match c with
-  | .lit 0 => .lit o
-  | c => if o = 0 then c else .op2 .add c (.lit o)
-
-/-- The bytes of a write as words of 32 bytes, the last one shorter where the length is not a
-multiple of 32. -/
-def dataWords (d : Data) : List Expr :=
-  (List.range ((d.size + 31) / 32)).map fun i => wordOf (d.slice (32 * i) 32)
-
 /-- The entry depth of a word that is a handed-in word of an entry with `depth` words numbered
 from `b`. -/
 def entrySlot (b depth : Nat) : Expr → Option Nat
@@ -248,17 +232,5 @@ def Route.eval (env : Env) (b : Nat) (pub : Nat → U256) : Route → U256
   | .lit n => n.toU256
   | .slot i => env.obs (b + i)
   | .pub k => pub k
-
-/-- **The words a template publishes at its cut**: the computed stack words (`pubWords`), then
-each memory write of the block in order, as its offset word followed by its bytes in words
-(`dataWords`). -/
-def segOuts (σ : SymState) (depth : Nat) : List Expr :=
-  pubWords 0 depth σ.stack ++ (memWrites σ.mem).flatMap fun (c, o, d) => addrWord c o :: dataWords d
-
-/-- The leaf a template ends with at its cut: it returns the published words (so that the path
-lowering outputs them). -/
-def cutLeaf (σ : SymState) (depth : Nat) : Tree :=
-  let out := segOuts σ depth
-  .ret (out.foldr (fun e d => Data.cons e d) Data.nil) (32 * out.length)
 
 end Dreggference.Evm.Seg
