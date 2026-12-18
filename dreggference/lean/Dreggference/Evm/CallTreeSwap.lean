@@ -235,4 +235,113 @@ theorem stepCore_reState {pc : Nat} {ctx : CallContext} {s : Frame.State} {op : 
 
 #assert_std_axioms acctSame_of_view rdSame_of_view stepCore_reState
 
+/-! ## `SSTORE` -/
+
+theorem sstoreRow_congr (row : SstoreRow) (st : Bool) (f g : U256 → SlotView) (m : Machine) (k v : U256)
+    (X : List U256) (hs : m.stack = k :: v :: X) (h : f k = g k) : row.step st f m = row.step st g m := by
+  unfold SstoreRow.step
+  simp only [Machine.pop, hs, h]
+
+theorem applyStoreTouch_reState_write (rules : ForkRules) (a : Address) (t : StoreTouch) (S : State)
+    (s : Frame.State) {k v : U256} (ht : t.write = some (.storage k v)) :
+    (reState S s).applyStoreTouch rules a t = reState (S.setStorageValue a k v) (s.applyStoreTouch rules a t) := by
+  obtain ⟨rd, wk, nr, ra, w⟩ := t
+  simp only at ht
+  subst ht
+  rcases rd <;> rcases wk <;> rcases nr <;> cases ra <;> rfl
+
+theorem haltView_applyStoreTouch_reState (rules : ForkRules) (a : Address) (t : StoreTouch) (S : State)
+    (s : Frame.State) :
+    HaltView.of ((reState S s).applyStoreTouch rules a t) = HaltView.of (s.applyStoreTouch rules a t) := by
+  obtain ⟨rd, wk, nr, ra, w⟩ := t
+  rcases rd <;> rcases wk <;> rcases nr <;> cases ra <;> rcases w with _ | ⟨_, _⟩ | ⟨_, _⟩ <;> rfl
+
+/-- **`SSTORE` reads the world's state and the original state only at its slot.** On a frame state
+whose world's state is replaced by `S`, in a context whose transaction's original state is `O`,
+`SSTORE` of `v` to slot `k` halts as it does on the frame state itself, or goes on in the same state
+with the world's state `S` with the slot written, whenever `S` holds the frame's current word at the
+slot and `O` its original word. -/
+theorem effStep_sstore_reState {ctx : CallContext} {k v : U256} {e : Frame.State} (O S : State)
+    (hcur : (S.get ctx.recipient).storage.get k = (e.world.state.get ctx.recipient).storage.get k)
+    (horig : (O.get ctx.recipient).storage.get k = (ctx.tx.originalState.get ctx.recipient).storage.get k) :
+    effStep (reCtx O ctx) .sstore [k, v] (reState S e) =
+      match effStep ctx .sstore [k, v] e with
+      | .ok e' => .ok (reState (S.setStorageValue ctx.recipient k v) e')
+      | .error h => .error h := by
+  unfold effStep
+  rw [stepCore_sstore, stepCore_sstore, show (reState S e).withMachine { (reState S e).machine with stack := [k, v] } =
+    reState S (e.withMachine { e.machine with stack := [k, v] }) from rfl]
+  generalize he1 : e.withMachine { e.machine with stack := [k, v] } = e1
+  have hst : e1.machine.stack = [k, v] := by rw [← he1]; rfl
+  have hw : e1.world = e.world := by rw [← he1]; rfl
+  unfold Frame.State.liftStore
+  rw [show (reState S e1).machine = e1.machine from rfl]
+  have hslot : (reState S e1).slotView ctx.recipient (reCtx O ctx).tx.originalState k =
+      e1.slotView ctx.recipient ctx.tx.originalState k := by
+    simp only [Frame.State.slotView, Frame.State.originalStorageValue, Frame.State.storageValue,
+      Frame.State.account, Frame.State.state, Frame.State.createdAccounts, reState, reCtx, horig, hcur, hw]
+  rw [show (reCtx O ctx).block = ctx.block from rfl, show (reCtx O ctx).isStatic = ctx.isStatic from rfl,
+    show (reCtx O ctx).recipient = ctx.recipient from rfl,
+    sstoreRow_congr _ _ _ (e1.slotView ctx.recipient ctx.tx.originalState) e1.machine k v [] hst hslot]
+  cases hr : (SstoreRow.ofRules ctx.block.rules).step ctx.isStatic (e1.slotView ctx.recipient ctx.tx.originalState)
+      e1.machine with
+  | error p =>
+    obtain ⟨_, m, t⟩ := p
+    show Except.error (HaltView.of ((reState S e1).withMachine m |>.applyStoreTouch _ _ t)) = _
+    rw [reState_withMachine, haltView_applyStoreTouch_reState]
+  | ok p =>
+    obtain ⟨m, t⟩ := p
+    obtain ⟨key, nv, rs, _, hstk, _, _, _, _, _, _, ht⟩ := SstoreRow.step_ok hr
+    rw [hst] at hstk
+    injection hstk with h1 hstk
+    injection hstk with h2 _
+    subst h1 h2
+    simp only [reState_withMachine]
+    rw [applyStoreTouch_reState_write _ _ _ S _ (by rw [ht])]
+    rfl
+
+/-! ## The tree's instructions -/
+
+/-- **An observing or plain instruction of a tree, on another world's state.** (`Tree.eff`'s
+`effRun`.) -/
+theorem effRun_reState {ctx : CallContext} {op : PlainOp} {args : List U256} {e : Frame.State} (O S : State)
+    (hop : op ≠ .sstore) (hv : RdSame S e.world.state (rdKey ctx op args)) :
+    effRun (reCtx O ctx) op args (reState S e) =
+      match effRun ctx op args e with
+      | .ok (e', outs) => .ok (reState S e', outs)
+      | .error h => .error h := by
+  unfold effRun
+  rw [stepCore_reCtx O _ _ _ _ hop, show (reState S e).withMachine { (reState S e).machine with stack := args } =
+    reState S (e.withMachine { e.machine with stack := args }) from rfl, stepCore_reState S hop hv]
+  cases PlainOp.stepCore 0 ctx (e.withMachine { e.machine with stack := args }) op with
+  | error p => obtain ⟨_, _⟩ := p; rfl
+  | ok _ => rfl
+
+/-- `Tree.sload`'s and `Tree.eff`'s `effStep`, on another world's state. -/
+theorem effStep_reState {ctx : CallContext} {op : PlainOp} {args : List U256} {e : Frame.State} (O S : State)
+    (hop : op ≠ .sstore) (hv : RdSame S e.world.state (rdKey ctx op args)) :
+    effStep (reCtx O ctx) op args (reState S e) =
+      match effStep ctx op args e with
+      | .ok e' => .ok (reState S e')
+      | .error h => .error h := by
+  unfold effStep
+  rw [stepCore_reCtx O _ _ _ _ hop, show (reState S e).withMachine { (reState S e).machine with stack := args } =
+    reState S (e.withMachine { e.machine with stack := args }) from rfl, stepCore_reState S hop hv]
+  cases PlainOp.stepCore 0 ctx (e.withMachine { e.machine with stack := args }) op with
+  | error p => obtain ⟨_, _⟩ := p; rfl
+  | ok _ => rfl
+
+theorem bareCall_reState (S : State) (e : Frame.State) (vs : List U256) (msize off : Nat) (bs : Bytes) :
+    bareCall (reState S e) vs msize off bs = reState S (bareCall e vs msize off bs) := rfl
+
+/-- `Tree.extcopy`'s `EXTCODECOPY`, on another world's state: it reads the copied account's code. -/
+theorem extcopy_reState {ctx : CallContext} {vs : List U256} {e : Frame.State} {msize : Nat} (O S : State)
+    (hv : RdSame S e.world.state (rdKey ctx .extcodecopy vs)) :
+    PlainOp.stepCore 0 (reCtx O ctx) (bareCall (reState S e) vs msize 0 []) .extcodecopy =
+      reStateX S (PlainOp.stepCore 0 ctx (bareCall e vs msize 0 []) .extcodecopy) := by
+  rw [stepCore_reCtx O _ _ _ _ (by intro h; cases h), bareCall_reState]
+  exact stepCore_reState S (by intro h; cases h) hv
+
+#assert_std_axioms sstoreRow_congr effStep_sstore_reState effRun_reState effStep_reState extcopy_reState
+
 end Dreggference.Evm.Sym
