@@ -10,6 +10,12 @@
 //! ARX_PLAN=<dir with plan.txt and seg*.arxp>
 //! ARX_FLOOR_TARGET=everyday80|classical128  ARX_FLOOR_DEST=chain|offchain  ARX_FLOOR_RATE=1..4  ARX_FLOOR_TRIALS=2
 //! ARX_FLOOR_OPEN=direct|batch  ARX_PLAN_PARTS=6 (instances rounded to a 2^(1-parts) of their power of two)
+//! ```
+//!
+//! `fib_guest_proves_whole_in_one_proof` runs on the plan `scripts/emit-all rvlift/fib-plan` writes
+//! to tests/data/rvlift/fib (the Fibonacci guest, unrolled 37 times, at Everyday80 off chain).
+//!
+//! ```text
 //! DSIG_THREADS=1 cargo test -p dsig-slab --test arx_plan -- --ignored --nocapture
 //! ```
 
@@ -143,30 +149,29 @@ fn fix_runs(fixed: &[(usize, u64)], w: &mut Wiring) -> usize {
     runs
 }
 
-#[test]
-#[ignore = "benchmark; run with ARX_PLAN set"]
-fn whole_guest_one_proof() {
-    let dir = std::env::var("ARX_PLAN").expect("ARX_PLAN=<rv-arx whole output directory>");
-    let env = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
-    let target = match env("ARX_FLOOR_TARGET").as_deref() {
-        None | Some("classical128") => BinTarget::Classical128,
-        Some("everyday80") => BinTarget::Everyday80,
-        Some(o) => panic!("ARX_FLOOR_TARGET={o}"),
-    };
-    let dest = match env("ARX_FLOOR_DEST").as_deref() {
-        None | Some("chain") => Destination::Chain,
-        Some("offchain") => Destination::Offchain,
-        Some(o) => panic!("ARX_FLOOR_DEST={o}"),
-    };
-    let rate: Option<usize> = env("ARX_FLOOR_RATE").map(|v| v.parse().expect("rate"));
-    let trials: usize = env("ARX_FLOOR_TRIALS").map_or(2, |v| v.parse().expect("trials"));
-    let direct = match env("ARX_FLOOR_OPEN").as_deref() {
-        None | Some("direct") => true,
-        Some("batch") => false,
-        Some(o) => panic!("ARX_FLOOR_OPEN={o}"),
-    };
+struct Opts {
+    target: BinTarget,
+    dest: Destination,
+    rate: Option<usize>,
+    /// The claims go straight to the opening; else through the claim batch.
+    direct: bool,
+    trials: usize,
+    /// Instances rounded up to a multiple of `2^(1 - parts)` of their leading power of two.
+    parts: usize,
+}
 
-    let plan = parse(&dir);
+/// The best trial's seconds (witness, commit, programs, wiring, open, prove, verify), the proof's
+/// bytes, the guest's instructions, and whether a receiver whose public output differs in one byte
+/// accepted the proof.
+struct Outcome {
+    t: [f64; 7],
+    bytes: usize,
+    instructions: usize,
+    changed_output_accepted: bool,
+}
+
+fn prove_plan(dir: &str, o: &Opts) -> Outcome {
+    let plan = parse(dir);
     // each instance's segment-local index
     let mut count = vec![0usize; plan.progs.len()];
     let local: Vec<usize> = plan
@@ -177,10 +182,8 @@ fn whole_guest_one_proof() {
             count[x.seg] - 1
         })
         .collect();
-    // Each program's instances rounded up to a multiple of a 32nd of their leading power of two (at
-    // most six parts), so a program whose count is just under a power of two does not double the
-    // table; ARX_PLAN_PARTS=4 for `ArxCo::capacity` (an eighth).
-    let fine = env("ARX_PLAN_PARTS").map_or(6, |v| v.parse().expect("parts"));
+    // Each program's instances rounded up to a multiple of a 2^(1 - parts) of their leading power
+    // of two, so a program whose count is just under a power of two need not double the table.
     let caps: Vec<usize> = plan
         .progs
         .iter()
@@ -189,7 +192,7 @@ fn whole_guest_one_proof() {
             p.as_ref().map_or(0, |p| {
                 assert_eq!(p.width, 64, "64-bit programs");
                 let top = c.max(1).ilog2() as usize;
-                c.max(1).next_multiple_of(1usize << top.saturating_sub(fine - 1))
+                c.max(1).next_multiple_of(1usize << top.saturating_sub(o.parts - 1))
             })
         })
         .collect();
@@ -209,45 +212,55 @@ fn whole_guest_one_proof() {
         .collect();
     let pos = |s: usize, i: usize, word: usize| cos[s].as_ref().expect("a program").word_position(&layout, i, word, 0);
 
-    // the wiring and pins, from the plan alone (the receiver's side)
-    let mut copies: Vec<Vec<(usize, usize)>> = vec![Vec::new(); 64];
-    let mut fixed: Vec<Vec<(usize, u64)>> = vec![Vec::new(); 64];
-    let mut links = 0;
-    for (k, x) in plan.insts.iter().enumerate() {
-        let Some(co) = cos[x.seg].as_ref() else { continue };
-        for (j, l) in x.links.iter().enumerate() {
-            let dst = pos(x.seg, local[k], j);
-            match *l {
-                Link::Const(v) => fixed[j % 64].push((dst, v)),
-                Link::Out(k2, q) => {
-                    let s2 = plan.insts[k2].seg;
-                    let src = pos(s2, local[k2], cos[s2].as_ref().expect("a program").output_word(q));
-                    copies[j % 64].push((src, dst));
-                    links += 1;
+    // The wiring and pins, from the plan alone (the receiver's side). With `change`, the last
+    // pinned word (the public output's last byte) is pinned to another value.
+    let wiring_of = |change: bool| {
+        let mut copies: Vec<Vec<(usize, usize)>> = vec![Vec::new(); 64];
+        let mut fixed: Vec<Vec<(usize, u64)>> = vec![Vec::new(); 64];
+        let mut links = 0;
+        let last = plan.insts.iter().rposition(|x| !x.pins.is_empty());
+        for (k, x) in plan.insts.iter().enumerate() {
+            let Some(co) = cos[x.seg].as_ref() else { continue };
+            for (j, l) in x.links.iter().enumerate() {
+                let dst = pos(x.seg, local[k], j);
+                match *l {
+                    Link::Const(v) => fixed[j % 64].push((dst, v)),
+                    Link::Out(k2, q) => {
+                        let s2 = plan.insts[k2].seg;
+                        let src = pos(s2, local[k2], cos[s2].as_ref().expect("a program").output_word(q));
+                        copies[j % 64].push((src, dst));
+                        links += 1;
+                    }
                 }
             }
+            for (i, &(q, v)) in x.pins.iter().enumerate() {
+                let v = if change && Some(k) == last && i + 1 == x.pins.len() { v ^ 1 } else { v };
+                fixed[(32 + q) % 64].push((pos(x.seg, local[k], co.output_word(q)), v));
+            }
         }
-        for &(q, v) in &x.pins {
-            fixed[(32 + q) % 64].push((pos(x.seg, local[k], co.output_word(q)), v));
-        }
-    }
-    let mut wiring = Wiring::default();
-    let copy_runs_n: usize = copies.iter().map(|c| copy_runs(c, &mut wiring)).sum();
-    let fix_runs_n: usize = fixed.iter().map(|f| fix_runs(f, &mut wiring)).sum();
+        let mut wiring = Wiring::default();
+        let copy_runs_n: usize = copies.iter().map(|c| copy_runs(c, &mut wiring)).sum();
+        let fix_runs_n: usize = fixed.iter().map(|f| fix_runs(f, &mut wiring)).sum();
+        (wiring, links, copy_runs_n, fix_runs_n)
+    };
+    let (wiring, links, copy_runs_n, fix_runs_n) = wiring_of(false);
+    let changed = wiring_of(true).0;
 
     let params = {
-        let p = BinPcsParams::for_destination(layout.committed_vars(), target, dest).expect("a plan row");
-        match rate {
+        let p = BinPcsParams::for_destination(layout.committed_vars(), o.target, o.dest).expect("a plan row");
+        match o.rate {
             None => p,
-            Some(r) => BinPcsParams::new_with_pow(layout.committed_vars(), r, 5, target, p.pow_bits).expect("parameters"),
+            Some(r) => BinPcsParams::new_with_pow(layout.committed_vars(), r, 5, o.target, p.pow_bits).expect("parameters"),
         }
     };
     println!(
-        "plan {dir}: {} instructions, {} instances, {} programs, table 2^{} bits, {links} links in {copy_runs_n} runs, {fix_runs_n} fixed runs, instances {caps:?}, [{target:?} {dest:?} rate 1/{} {} queries {} pow bits]",
+        "plan {dir}: {} instructions, {} instances, {} programs, table 2^{} bits, {links} links in {copy_runs_n} runs, {fix_runs_n} fixed runs, instances {caps:?}, [{:?} {:?} rate 1/{} {} queries {} pow bits]",
         plan.instructions,
         plan.insts.len(),
         plan.progs.iter().filter(|p| p.is_some()).count(),
         layout.committed_vars(),
+        o.target,
+        o.dest,
         1usize << params.log_inv_rate,
         params.queries,
         params.pow_bits
@@ -255,7 +268,8 @@ fn whole_guest_one_proof() {
 
     let mut best: Option<[f64; 7]> = None;
     let mut bytes = 0;
-    for trial in 0..=trials {
+    let mut changed_output_accepted = false;
+    for trial in 0..=o.trials {
         let t0 = Instant::now();
         // witness: every instance's outputs, in order; then each program's table segment
         let mut outs: Vec<Vec<u64>> = Vec::with_capacity(plan.insts.len());
@@ -274,12 +288,12 @@ fn whole_guest_one_proof() {
                     Link::Out(k2, q) => outs[k2][q],
                 })
                 .collect();
-            let o = p.outputs_of(&inp);
+            let out = p.outputs_of(&inp);
             for &(q, v) in &x.pins {
-                assert_eq!(o[q], v, "instance {k}: output {q} is not the pinned value");
+                assert_eq!(out[q], v, "instance {k}: output {q} is not the pinned value");
             }
             inputs[x.seg][local[k]] = inp;
-            outs.push(o);
+            outs.push(out);
         }
         let mut words = vec![0u64; layout.words()];
         for (s, co) in cos.iter().enumerate() {
@@ -302,22 +316,34 @@ fn whole_guest_one_proof() {
         let wproof = sp.run(&wiring, &mut rng, &mut tp).expect("the wiring proves");
         let wire = t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
-        let opening = if direct { sp.open_direct(&mut tp) } else { sp.open(&mut tp) }.expect("opens");
+        let opening = if o.direct { sp.open_direct(&mut tp) } else { sp.open(&mut tp) }.expect("opens");
         let open = t0.elapsed().as_secs_f64();
         bytes = opening.to_bytes().len() + proofs.iter().map(|p| p.to_bytes().len()).sum::<usize>() + wproof.to_bytes().len();
 
+        // The receiver: the programs' instances, the links and pins, the opening; then the same
+        // proof against a public output one byte different.
+        let verify_with = |w: &Wiring| -> bool {
+            let mut tv = BinTranscript::new(b"rvlift-guest");
+            let Ok(mut sv) = SlabVerifier::new_with_params(layout.clone(), &opening.commitment, params.clone(), b"s", &mut tv) else {
+                return false;
+            };
+            for (co, p) in cos.iter().flatten().zip(&proofs) {
+                if sv.run(co, p, &mut tv).is_err() {
+                    return false;
+                }
+            }
+            if sv.run(w, &wproof, &mut tv).is_err() {
+                return false;
+            }
+            if o.direct { sv.finish_direct(&opening, &mut tv).is_ok() } else { sv.finish(&opening, &mut tv).is_ok() }
+        };
         let t0 = Instant::now();
-        let mut tv = BinTranscript::new(b"rvlift-guest");
-        let mut sv = SlabVerifier::new_with_params(layout.clone(), &opening.commitment, params.clone(), b"s", &mut tv).expect("binds");
-        for (co, p) in cos.iter().flatten().zip(&proofs) {
-            sv.run(co, p, &mut tv).expect("a program's instances verify");
-        }
-        sv.run(&wiring, &wproof, &mut tv).expect("the links and pins verify");
-        if direct { sv.finish_direct(&opening, &mut tv) } else { sv.finish(&opening, &mut tv) }.expect("the opening verifies");
+        assert!(verify_with(&wiring), "the receiver accepts the proof");
         let verify = t0.elapsed().as_secs_f64();
+        changed_output_accepted |= verify_with(&changed);
         let t = [witness, commit, run, wire, open, witness + commit + run + wire + open, verify];
         eprintln!("[plan] trial {trial}: prove {:.4} s", t[5]);
-        if trial > 0 && best.is_none_or(|b| t[5] < b[5]) {
+        if (trial > 0 || o.trials == 0) && best.is_none_or(|b| t[5] < b[5]) {
             best = Some(t);
         }
     }
@@ -334,4 +360,47 @@ fn whole_guest_one_proof() {
         plan.instructions as f64 / t[5] / 1e6,
         t[6] * 1e3
     );
+    Outcome { t, bytes, instructions: plan.instructions, changed_output_accepted }
+}
+
+#[test]
+#[ignore = "benchmark; run with ARX_PLAN set"]
+fn whole_guest_one_proof() {
+    let dir = std::env::var("ARX_PLAN").expect("ARX_PLAN=<rv-arx whole output directory>");
+    let env = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
+    let o = Opts {
+        target: match env("ARX_FLOOR_TARGET").as_deref() {
+            None | Some("classical128") => BinTarget::Classical128,
+            Some("everyday80") => BinTarget::Everyday80,
+            Some(x) => panic!("ARX_FLOOR_TARGET={x}"),
+        },
+        dest: match env("ARX_FLOOR_DEST").as_deref() {
+            None | Some("chain") => Destination::Chain,
+            Some("offchain") => Destination::Offchain,
+            Some(x) => panic!("ARX_FLOOR_DEST={x}"),
+        },
+        rate: env("ARX_FLOOR_RATE").map(|v| v.parse().expect("rate")),
+        direct: match env("ARX_FLOOR_OPEN").as_deref() {
+            None | Some("direct") => true,
+            Some("batch") => false,
+            Some(x) => panic!("ARX_FLOOR_OPEN={x}"),
+        },
+        trials: env("ARX_FLOOR_TRIALS").map_or(2, |v| v.parse().expect("trials")),
+        parts: env("ARX_PLAN_PARTS").map_or(6, |v| v.parse().expect("parts")),
+    };
+    let out = prove_plan(&dir, &o);
+    assert!(!out.changed_output_accepted, "a public output one byte different is not accepted");
+}
+
+/// The Fibonacci guest (rvlift/guests, 300,000 iterations), whole, as one proof at the default
+/// tier: `rv-arx whole` writes its plan (scripts/artifacts.tsv job rvlift/fib-plan); the receiver
+/// accepts the proof and does not accept it for a public output one byte different.
+#[test]
+fn fib_guest_proves_whole_in_one_proof() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rvlift/fib");
+    let o = Opts { target: BinTarget::Everyday80, dest: Destination::Offchain, rate: None, direct: false, trials: 0, parts: 6 };
+    let out = prove_plan(dir, &o);
+    assert_eq!(out.instructions, 1_500_090, "the guest's instructions, the exit call included");
+    assert!(out.bytes > 0 && out.t[5] > 0.0);
+    assert!(!out.changed_output_accepted, "a public output one byte different is not accepted");
 }
