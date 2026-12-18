@@ -50,7 +50,7 @@ pub mod whir;
 pub mod wiring;
 pub mod zerocheck;
 
-pub use ffi::DeviceInfo;
+pub use ffi::{DeviceInfo, EngineMeter};
 use ffi::{Engine, KernelSpec, Op, RawBuffer};
 
 /// Why the Vulkan runtime could not be used or a submission failed.
@@ -421,6 +421,16 @@ impl Device {
     /// Host<->device traffic of every job run on this device so far.
     pub fn transfer_stats(&self) -> TransferStats {
         self.transfers.get()
+    }
+
+    /// Jobs, their wall time, the time the queue held them, and device-local memory, so far.
+    pub fn meter(&self) -> EngineMeter {
+        self.eng.meter()
+    }
+
+    /// Start [`EngineMeter::vram_peak`] over from the bytes allocated now.
+    pub fn reset_vram_peak(&self) {
+        self.eng.reset_vram_peak()
     }
 
     pub(crate) fn buffer(&self, bytes: u64) -> Result<Buffer, Error> {

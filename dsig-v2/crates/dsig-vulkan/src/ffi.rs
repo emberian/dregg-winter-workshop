@@ -786,6 +786,23 @@ impl RawBuffer {
     }
 }
 
+/// Where an engine's time and device memory went, over every job so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EngineMeter {
+    /// Jobs run ([`Engine::run_with`]).
+    pub jobs: u64,
+    /// Wall nanoseconds inside `run_with`: staging copies, recording, the device's work, the
+    /// reads of the downloads and the staging wipe.
+    pub run_ns: u64,
+    /// Wall nanoseconds during which the queue held a submission of this engine: from a job's
+    /// first submission (a ring slot's, else the job's own) to its fence, and the wipes of
+    /// released buffers. The device is busy or idle-waiting on a transfer for all of it.
+    pub submitted_ns: u64,
+    /// Device-local bytes allocated now (idle pool buffers included), and the most at once.
+    pub vram_bytes: u64,
+    pub vram_peak: u64,
+}
+
 const MAX_POOL_BYTES: u64 = 3 << 30;
 /// A pool miss at least this large first gives back as much idle pool memory (oldest first).
 const LARGE_MISS_BYTES: u64 = 64 << 20;
@@ -923,6 +940,9 @@ pub(crate) struct Engine {
     pool: core::cell::RefCell<BufferPool>,
     staging: core::cell::RefCell<Staging>,
     ring: core::cell::RefCell<Ring>,
+    meter: core::cell::Cell<EngineMeter>,
+    /// When the running job's first submission went to the queue (a ring slot's).
+    first_submit: core::cell::Cell<Option<std::time::Instant>>,
     /// The compute queue's family.
     qfi: u32,
     /// Set once construction succeeded; before that the caller owns instance and library.
@@ -1423,6 +1443,8 @@ impl Engine {
             pool: core::cell::RefCell::new(BufferPool { free: Vec::new(), free_bytes: 0 }),
             staging: core::cell::RefCell::new(Staging { buffer: 0, memory: 0, size: 0, mapped: null_mut(), dirty: 0 }),
             ring: core::cell::RefCell::new(Ring::EMPTY),
+            meter: core::cell::Cell::new(EngineMeter::default()),
+            first_submit: core::cell::Cell::new(None),
             qfi: 0,
             owns_instance: false,
             info,
@@ -1611,7 +1633,30 @@ impl Engine {
         }
         let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         let (buffer, memory, size) = self.alloc(size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)?;
+        let mut m = self.meter.get();
+        m.vram_bytes += size;
+        m.vram_peak = m.vram_peak.max(m.vram_bytes);
+        self.meter.set(m);
         Ok(RawBuffer { buffer, memory, size, logical_size: size })
+    }
+
+    /// Time and device memory so far ([`EngineMeter`]).
+    pub(crate) fn meter(&self) -> EngineMeter {
+        self.meter.get()
+    }
+
+    /// Start the peak of device-local bytes over from the bytes allocated now.
+    pub(crate) fn reset_vram_peak(&self) {
+        let mut m = self.meter.get();
+        m.vram_peak = m.vram_bytes;
+        self.meter.set(m);
+    }
+
+    /// Count `since`..now as time the queue held this engine's work.
+    fn add_submitted(&self, since: std::time::Instant) {
+        let mut m = self.meter.get();
+        m.submitted_ns += since.elapsed().as_nanos() as u64;
+        self.meter.set(m);
     }
 
     pub(crate) fn acquire_buffer(&self, need: u64) -> Result<RawBuffer, VulkanError> {
@@ -1743,8 +1788,10 @@ impl Engine {
                 p_signal_semaphores: null(),
             };
             check("vkResetFences", (f.reset_fences)(d, 1, &self.fence))?;
+            let submitted = std::time::Instant::now();
             check("vkQueueSubmit", (f.queue_submit)(self.queue, 1, &si, self.fence))?;
             let rc = (f.wait_for_fences)(d, 1, &self.fence, 1, u64::MAX);
+            self.add_submitted(submitted);
             if rc != VK_SUCCESS {
                 let _ = (f.device_wait_idle)(d);
                 return Err(VulkanError::Vk { op: "vkWaitForFences", code: rc });
@@ -1759,6 +1806,9 @@ impl Engine {
     }
 
     pub(crate) fn destroy_buffer(&self, b: &RawBuffer) {
+        let mut m = self.meter.get();
+        m.vram_bytes -= b.size;
+        self.meter.set(m);
         // SAFETY: every job waits for its fence, so no submission references `b` any more.
         unsafe {
             (self.fns.destroy_buffer)(self.device, b.buffer, null());
@@ -1924,6 +1974,9 @@ impl Engine {
                 };
                 check("vkResetFences", (f.reset_fences)(d, 1, &r.fences[k]))?;
                 check("vkQueueSubmit", (f.queue_submit)(self.queue, 1, &si, r.fences[k]))?;
+                if self.first_submit.get().is_none() {
+                    self.first_submit.set(Some(std::time::Instant::now()));
+                }
             }
             r.busy[k] = true;
         }
@@ -1934,6 +1987,17 @@ impl Engine {
     /// pass borrowed `HOST_CACHED` staging slices directly to `map_out` without intermediate heap copies.
     /// Leading uploads of at least [`RING_MIN_BYTES`] go ahead through the ring ([`Ring`]).
     pub(crate) fn run_with<R>(&self, ops: &[Op<'_>], map_out: impl FnOnce(&[&[u8]], Option<f64>) -> R) -> Result<R, VulkanError> {
+        let started = std::time::Instant::now();
+        self.first_submit.set(None);
+        let out = self.run_job(ops, map_out);
+        let mut m = self.meter.get();
+        m.jobs += 1;
+        m.run_ns += started.elapsed().as_nanos() as u64;
+        self.meter.set(m);
+        out
+    }
+
+    fn run_job<R>(&self, ops: &[Op<'_>], map_out: impl FnOnce(&[&[u8]], Option<f64>) -> R) -> Result<R, VulkanError> {
         let align = |x: u64| x.next_multiple_of(256);
         let mut staging_need = 0u64;
         let mut sets_need = 0u32;
@@ -2171,8 +2235,10 @@ impl Engine {
                 p_signal_semaphores: null(),
             };
             check("vkResetFences", (f.reset_fences)(d, 1, &self.fence))?;
+            let submitted = std::time::Instant::now();
             check("vkQueueSubmit", (f.queue_submit)(self.queue, 1, &si, self.fence))?;
             let rc = (f.wait_for_fences)(d, 1, &self.fence, 1, u64::MAX);
+            self.add_submitted(self.first_submit.take().unwrap_or(submitted));
             if rc != VK_SUCCESS {
                 // Never let the host touch staging or free buffers while the device may still run.
                 let _ = (f.device_wait_idle)(d);

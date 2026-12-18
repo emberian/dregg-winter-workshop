@@ -480,6 +480,11 @@ fn gpu_client() -> &'static dsig_slab::gpu::GpuClient {
 /// host<->device traffic of the scope (the service's, so with several provers at once it counts
 /// theirs too).
 fn on_gpu<R>(f: impl FnOnce() -> R) -> R {
+    run_on_gpu(true, f)
+}
+
+/// [`on_gpu`], printing its line only when `report`.
+fn run_on_gpu<R>(report: bool, f: impl FnOnce() -> R) -> R {
     if gpu_mode() == GpuMode::Cpu {
         return f();
     }
@@ -489,6 +494,9 @@ fn on_gpu<R>(f: impl FnOnce() -> R) -> R {
         let before = gpu.transfer_stats();
         let (r, stats) = dsig_slab::gpu::try_with_gpu(gpu, f).expect("a GPU scope");
         let moved = gpu.transfer_stats().since(&before);
+        if !report {
+            return r;
+        }
         println!(
             "  on {}: {} commits, {} opens, pcs kernels {:.1} ms, {} dense sessions ({:.1} ms), {} row sessions ({:.1} ms), \
              {} CPU fallbacks; {} jobs, up {} B, down {} B",
@@ -508,7 +516,38 @@ fn on_gpu<R>(f: impl FnOnce() -> R) -> R {
         r
     }
     #[cfg(not(feature = "vulkan"))]
-    panic!("SOLANA_BLOCK_GPU needs a build with --features vulkan")
+    {
+        let _ = report;
+        panic!("SOLANA_BLOCK_GPU needs a build with --features vulkan")
+    }
+}
+
+/// The GPU service's counters ([`ServiceStats`](dsig_slab::gpu::dsig_vulkan::service::ServiceStats))
+/// when the provers run on it, with its peak of device-local bytes started over.
+#[cfg(feature = "vulkan")]
+fn service_mark() -> Option<dsig_slab::gpu::dsig_vulkan::service::ServiceStats> {
+    (gpu_mode() != GpuMode::Cpu).then(|| {
+        let gpu = gpu_client();
+        gpu.reset_vram_peak();
+        gpu.service_stats()
+    })
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn service_mark() -> Option<()> {
+    None
+}
+
+/// The GPU service's line since `mark`: its thread's busy share, the share of wall time the
+/// device's queue held work, jobs and device-local bytes.
+#[cfg(feature = "vulkan")]
+fn service_since(mark: &Option<dsig_slab::gpu::dsig_vulkan::service::ServiceStats>) -> String {
+    mark.as_ref().map_or_else(|| "CPU only".into(), |m| gpu_client().service_stats().since(m).line())
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn service_since(_: &Option<()>) -> String {
+    "CPU only".into()
 }
 
 /// Run a native-field (sidecar) prover where [`gpu_mode`] says: its BaseFold commitments and GKR
@@ -846,45 +885,95 @@ struct SlotWork<'a> {
     bank_slrn: Option<Vec<u8>>,
 }
 
+/// One slot's prove wall ms by part, in the order [`SlotWork::prove`] runs them.
+#[derive(Clone, Copy, Default)]
+struct PartMs([f64; 5]);
+
+impl PartMs {
+    const NAMES: [&'static str; 5] = ["certificate", "Ed25519 inputs", "Ed25519 proof", "bank witness", "bank proof"];
+
+    fn total(&self) -> f64 {
+        self.0.iter().sum()
+    }
+
+    fn line(&self) -> String {
+        Self::NAMES.iter().zip(self.0).map(|(n, ms)| format!("{n} {ms:.0}")).collect::<Vec<_>>().join(", ")
+    }
+
+    fn mean(xs: impl Iterator<Item = PartMs>) -> PartMs {
+        let (mut sum, mut n) = (PartMs::default(), 0.0);
+        for x in xs {
+            for (a, b) in sum.0.iter_mut().zip(x.0) {
+                *a += b;
+            }
+            n += 1.0;
+        }
+        PartMs(sum.0.map(|a| a / f64::max(n, 1.0)))
+    }
+}
+
 impl SlotWork<'_> {
     /// Prove the three parts one after another on the calling thread; each proof is checked by
-    /// its verifier. Returns the prove wall ms.
-    fn prove(&self, seed: u8) -> f64 {
+    /// its verifier. Returns the prove wall ms of each part.
+    fn prove(&self, seed: u8) -> PartMs {
         let mut rng = XofRng::from_seed([seed; 32]);
-        let t = Instant::now();
+        let mut ms = [0.0; 5];
+        let mut lap = {
+            let mut t = Instant::now();
+            move || {
+                let e = t.elapsed().as_secs_f64() * 1e3;
+                t = Instant::now();
+                e
+            }
+        };
         let (cproof, sproofs) = in_sidecar_scope(|| {
             let (_, cproof) = self.cert.prove::<FpBls381>(self.table, &self.cert_copies, &self.pairing_copy, &mut rng).unwrap();
+            ms[0] = lap();
             let sproofs: Vec<_> = self
                 .sigs
                 .iter()
                 .map(|(sc, items)| {
                     let copies: Vec<Vec<Fp25519>> = items.iter().map(|(k, s, m)| ed25519::witness(k, s, m)).collect();
-                    sc.prove::<Fp25519>(&copies, &mut rng).unwrap()
+                    ms[1] += lap();
+                    let p = sc.prove::<Fp25519>(&copies, &mut rng).unwrap();
+                    ms[2] += lap();
+                    p
                 })
                 .collect();
             (cproof, sproofs)
         });
         let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
         let witness = bank_witness(&self.bank, &self.bank_index, &self.bank_values, self.bank_slrn.as_deref());
-        let bproof = on_gpu(|| prove_slab_circuit_transparent(&self.bank, &self.bank_io, &witness, CONTEXT, target, dest, &mut rng).unwrap());
-        let ms = t.elapsed().as_secs_f64() * 1e3;
+        ms[3] = lap();
+        let bproof =
+            run_on_gpu(false, || prove_slab_circuit_transparent(&self.bank, &self.bank_io, &witness, CONTEXT, target, dest, &mut rng).unwrap());
+        ms[4] = lap();
         assert!(cproof.byte_len(self.cert) > 0);
         for ((sc, _), (pubs, sproof)) in self.sigs.iter().zip(&sproofs) {
             sc.verify(pubs, sproof).unwrap();
         }
         verify_slab_circuit_transparent(&self.bank, &self.bank_io, CONTEXT, target, dest, &bproof).unwrap();
-        ms
+        PartMs(ms)
     }
 }
 
-/// A stream of slots arriving every `interval` seconds, proved by `workers` threads that each
-/// take the next slot that has arrived. Returns per slot (arrival, finish) in seconds from the
-/// stream's start.
-fn stream(work: &SlotWork, slots: usize, workers: usize, interval: f64) -> Vec<(f64, f64)> {
+/// One slot of a stream: when it arrived, when a worker started it and when its proofs were
+/// done (seconds from the stream's start), and its parts' times.
+#[derive(Clone, Copy, Default)]
+struct Proved {
+    arrival: f64,
+    start: f64,
+    finish: f64,
+    parts: PartMs,
+}
+
+/// A stream of slots arriving every `interval` seconds (all at once at 0), proved by `workers`
+/// threads that each take the next slot that has arrived.
+fn stream(work: &SlotWork, slots: usize, workers: usize, interval: f64) -> Vec<Proved> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let next = AtomicUsize::new(0);
-    let done = Mutex::new(vec![(0.0, 0.0); slots]);
+    let done = Mutex::new(vec![Proved::default(); slots]);
     let t0 = Instant::now();
     std::thread::scope(|s| {
         for _ in 0..workers {
@@ -898,8 +987,9 @@ fn stream(work: &SlotWork, slots: usize, workers: usize, interval: f64) -> Vec<(
                 if arrival > now {
                     std::thread::sleep(std::time::Duration::from_secs_f64(arrival - now));
                 }
-                work.prove(i as u8);
-                done.lock().unwrap()[i] = (arrival, t0.elapsed().as_secs_f64());
+                let start = t0.elapsed().as_secs_f64();
+                let parts = work.prove(i as u8);
+                done.lock().unwrap()[i] = Proved { arrival, start, finish: t0.elapsed().as_secs_f64(), parts };
             });
         }
     });
@@ -907,20 +997,23 @@ fn stream(work: &SlotWork, slots: usize, workers: usize, interval: f64) -> Vec<(
 }
 
 /// Consecutive slots proved in parallel: a stream of `SOLANA_STREAM_SLOTS` slots (default three
-/// per worker), each the slot's work of [`SlotWork`], arriving at a fixed interval and proved by
-/// `SOLANA_STREAM_WORKERS` threads (default 4; run with `DSIG_THREADS=1` so a worker is one
-/// core). One slot's cost `c` is measured first; the stream then runs at an interval of
-/// `c / workers` times 1.25 (enough cores) and times 0.8 (too few). With enough cores every slot's
-/// lag (finish minus arrival) stays about one slot's latency however long the stream runs; with
-/// too few it grows with every slot. A 400 ms slot needs `c / 0.4` such cores. The certificate is
-/// the slot's when captured, else slot 482,658,308's; the signatures are the slot's when their
-/// witnesses are emitted, else copies of the vectors.
+/// per worker), each the slot's work of [`SlotWork`], proved by `SOLANA_STREAM_WORKERS` threads
+/// (default 4) that share the process's pool of `DSIG_THREADS` and, with `SOLANA_BLOCK_GPU=1`, one
+/// GPU service. One slot alone is measured first. Then the throughput: every slot queued at
+/// once, slots per second over the second half of the finishes (the workers are all busy by
+/// then), each part's mean time under that load, the GPU service's busy shares and device memory,
+/// the process's peak resident set. Then the stream at an interval of 1.25 and 0.8 times one
+/// slot per throughput: with the slower arrivals every slot's lag (finish minus arrival) stays
+/// about one loaded slot's latency however long the stream runs; with the faster ones it grows
+/// with every slot. Keeping up with 400 ms slots takes `2.5 / throughput` copies of this box. The
+/// certificate is the slot's when captured, else slot 482,658,308's; the signatures are the slot's.
 #[test]
 #[ignore = "proves the epoch's key table and then a stream of slots on several threads (several GB each)"]
 fn consecutive_slots_in_parallel_keep_a_finite_lag() {
     let slot = slot();
     let workers: usize = std::env::var("SOLANA_STREAM_WORKERS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
     let slots: usize = std::env::var("SOLANA_STREAM_SLOTS").ok().and_then(|s| s.parse().ok()).unwrap_or(3 * workers);
+    assert!(slots >= 2, "a throughput needs two slots");
 
     let (certified, carrier) = CERTIFICATES.iter().find(|c| c.0 == slot).copied().unwrap_or(CERTIFICATES[0]);
     let (_, stakes) = solcap_rows(&repo(&format!("consensus/helius/mainnet/block-{carrier}.footer.solcap"))).unwrap();
@@ -973,31 +1066,58 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
         bank_slrn: slrn,
     };
     work.prove(0xFF);
-    let c = work.prove(0xFE) / 1e3;
+    let alone = work.prove(0xFE);
+    let c = alone.total() / 1e3;
+    let mode = match gpu_mode() {
+        GpuMode::Cpu => "CPU".to_string(),
+        _ => format!("GPU {}", std::env::var("VK_DRIVER_FILES").map_or("default ICD".into(), |p| p.rsplit('/').next().unwrap_or("").to_string())),
+    };
     println!(
-        "\nslot {slot}'s work (certificate, {} signatures, bank step): {c:.2} s on one worker; {workers} workers, {slots} slots, \
+        "\nslot {slot}'s work (certificate, {} signatures, bank step) on {mode}: {c:.2} s alone ({}); {workers} workers, {slots} slots, \
          prover threads {}, load {}",
         work.sigs.iter().map(|b| b.1.len()).sum::<usize>(),
+        alone.line(),
         threads(),
         load()
     );
+
+    let mark = service_mark();
+    reset_peak();
+    let all = stream(&work, slots, workers, 0.0);
+    let mut finish: Vec<f64> = all.iter().map(|p| p.finish).collect();
+    finish.sort_by(f64::total_cmp);
+    let half = slots / 2;
+    let rate = (slots - half) as f64 / (finish[slots - 1] - finish[half - 1]);
+    let loaded = PartMs::mean(all.iter().map(|p| p.parts));
+    let latency = all.iter().map(|p| p.finish - p.start).sum::<f64>() / slots as f64;
+    println!(
+        "throughput: {rate:.3} slots/s ({:.2} s a slot; {slots} slots in {:.1} s), a slot's latency under load {latency:.2} s ({}); {}; peak RSS {} MB; load {}",
+        1.0 / rate,
+        finish[slots - 1],
+        loaded.line(),
+        service_since(&mark),
+        peak_mb().map_or("-".into(), |m| m.to_string()),
+        load()
+    );
+
     for spacing in [1.25, 0.8] {
-        let interval = c / workers as f64 * spacing;
-        let lags: Vec<f64> = stream(&work, slots, workers, interval).iter().map(|(a, f)| f - a).collect();
-        let half = slots / 2;
+        let interval = spacing / rate;
+        let lags: Vec<f64> = stream(&work, slots, workers, interval).iter().map(|p| p.finish - p.arrival).collect();
         let max = |xs: &[f64]| xs.iter().copied().fold(0.0f64, f64::max);
         println!(
-            "interval {interval:.2} s ({spacing} x cost/workers): lag per slot {:?} s; max lag first half {:.1} s, second half {:.1} s",
+            "interval {interval:.2} s ({spacing} / throughput): lag per slot {:?} s; max lag first half {:.1} s, second half {:.1} s",
             lags.iter().map(|l| (l * 10.0).round() / 10.0).collect::<Vec<_>>(),
             max(&lags[..half]),
             max(&lags[half..]),
         );
         if spacing > 1.0 {
-            assert!(max(&lags[half..]) < 2.5 * c, "with enough workers the lag stays near one slot's latency");
+            assert!(max(&lags[half..]) < 2.5 * latency.max(c), "with arrivals slower than the throughput the lag stays near one slot's latency");
         }
     }
     println!(
-        "at 400 ms slots this work keeps a finite lag of about {c:.1} s (one slot's latency, plus the join tree) on {:.0} cores",
-        c / SLOT_SECONDS
+        "at 400 ms slots: {:.1} copies of this setup ({mode}, {workers} workers, {} prover threads) keep a finite lag of about {latency:.1} s \
+         (one loaded slot's latency, plus the join tree)",
+        0.4f64.recip() / rate,
+        threads()
     );
 }
