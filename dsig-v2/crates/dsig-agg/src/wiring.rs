@@ -986,15 +986,21 @@ fn prove_with_pad(
     if !instances.is_power_of_two() || words.len() != 2 * instances * WORDS_PER_STATE {
         return Err(WiringError::TableShape);
     }
+    let st = crate::stages::Stages::start();
     let s = bind_statement_with_pad(t, rel, calls, instances, pad_byte);
+    st.mark("w.bind");
     let tab = Tables::new(&s, true);
+    st.mark("w.tables");
     let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some((ConstLut::Byte(&tab.byte_lut), &tab.eq_hi)))?;
+    st.mark("w.analyze");
     let g_count = layout.families();
     let rows_hi = 2 * instances;
     let n_hi = rows_hi.trailing_zeros() as usize;
 
     let mut x = dense_x(&layout, &tab, instances);
+    st.mark("w.dense_x");
     let mut u = dense_u(&layout, &tab, words, rows_hi);
+    st.mark("w.dense_u");
     let mut claim = constant;
     let mut hi_rounds = Vec::with_capacity(n_hi);
     let mut r_hi = Vec::with_capacity(n_hi);
@@ -1028,6 +1034,7 @@ fn prove_with_pad(
         x = fold_rows(&x, g_count, r);
         u = fold_rows(&u, g_count, r);
     }
+    st.mark("w.hi_rounds");
     let family_evals = u;
     debug_assert_eq!(family_evals.len(), g_count);
     t.absorb_ext(b"wiring/family-evals", &family_evals);
@@ -1042,7 +1049,9 @@ fn prove_with_pad(
         gp *= gamma;
     }
     let mut weight = y_weight(&layout, &tab, &gammas);
+    st.mark("w.y_weight");
     let mut tr = table_at_hi(words, &eq_table(&r_hi));
+    st.mark("w.table_at_hi");
     let mut lo_rounds = Vec::with_capacity(ROW_VARS);
     let mut r_lo = Vec::with_capacity(ROW_VARS);
     for _ in 0..ROW_VARS {
@@ -1060,6 +1069,7 @@ fn prove_with_pad(
         tr = dsig_binfield::poly::fold(&tr, r);
     }
     let table_eval = tr[0];
+    st.mark(&format!("w.lo_rounds g={g_count}"));
     debug_assert_eq!(weight[0] * table_eval, claim2);
     t.absorb_ext(b"wiring/table-eval", &[table_eval]);
     let point: Vec<BinExt> = r_lo.into_iter().chain(r_hi).collect();
@@ -1126,9 +1136,13 @@ fn verify_with_pad(
     if !instances.is_power_of_two() {
         return Err(WiringError::TableShape);
     }
+    let st = crate::stages::Stages::start();
     let s = bind_statement_with_pad(t, rel, calls, instances, pad_byte);
+    st.mark("vw.bind");
     let tab = Tables::new(&s, false);
+    st.mark("vw.tables");
     let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some((ConstLut::Nibble(&tab.nibble_lut), &tab.eq_hi)))?;
+    st.mark("vw.analyze");
     let n_hi = (2 * instances).trailing_zeros() as usize;
     if proof.hi_rounds.len() != n_hi || proof.family_evals.len() != layout.families() || proof.lo_rounds.len() != ROW_VARS {
         return Err(WiringError::ProofShape);
@@ -1142,7 +1156,9 @@ fn verify_with_pad(
         r_hi.push(r);
     }
     let eq_r = eq_table(&r_hi);
+    st.mark("vw.eq_r");
     let xs = eval_x(&layout, &tab, &eq_r, instances);
+    st.mark("vw.eval_x");
     let combined = xs.iter().zip(&proof.family_evals).fold(BinExt::ZERO, |a, (&x, &u)| a ^ (x * u));
     if combined != claim {
         return Err(WiringError::Rejected("hi sumcheck final"));
