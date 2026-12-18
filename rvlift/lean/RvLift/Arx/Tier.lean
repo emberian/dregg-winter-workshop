@@ -104,6 +104,73 @@ theorem arxTmpl_rel {R : Rels} (hR : ArxRel R) {p : Prog 64} {ins : List Word} {
   simp only [arxCo, BitVec.setWidth_eq, List.map_id'] at hrel
   exact ⟨p.advice ins, hrel ▸ honest_rel p ins hin⟩
 
+/-- The node accepts every instance in a program's relation under that program's name and ARXP
+bytes: the converse of `ArxRel`, what the prover needs. -/
+def ArxComplete (R : Rels) : Prop :=
+  ∀ (p : Prog 64) i o, (arxCo 64 p).Rel i o → R (arxCo 64 p).tag (arxCo 64 p).params i o
+
+/-- **The prover's side of a lifted program's template.** If the node accepts the programs'
+relations (`ArxComplete`), then for every program, inputs `ins` of its input count and outputs
+`outs` whose first `p.outputs.length` words are `p.eval ins`, the template's statement holds: the
+witness is the inputs, then the outputs. With `SlabPlan.planKey_complete` this gives a witness of a
+plan's key from its instances' runs. -/
+theorem arxTmpl_rel_of {R : Rels} (hR : ArxComplete R) {p : Prog 64} {ins : List Word}
+    {outs : Nat → Word} (hlen : ins.length = p.inputs)
+    (h : (List.range p.outputs.length).map outs = p.eval ins) : (arxTmpl p).rel R ins outs := by
+  have hn : (arxTmpl p).key.base.pubIoWords.length - (arxTmpl p).nin = p.outputs.length := by
+    simp [arxTmpl]
+  let w : Nat → Word := fun m => if m < p.inputs then ins.getD m 0 else outs (m - p.inputs)
+  have hw : ∀ m (hm : m < (ins ++ (List.range ((arxTmpl p).key.base.pubIoWords.length -
+      (arxTmpl p).nin)).map outs).length), w m = (ins ++ (List.range ((arxTmpl p).key.base.pubIoWords.length -
+      (arxTmpl p).nin)).map outs)[m] := by
+    intro m hm
+    simp only [hn] at hm ⊢
+    simp only [w]
+    split
+    · rename_i hlt
+      rw [List.getElem_append_left (by omega), List.getD_eq_getElem?_getD,
+        List.getElem?_eq_getElem (by omega), Option.getD_some]
+    · rename_i hge
+      rw [List.getElem_append_right (by omega)]
+      simp [hlen]
+  have hi : (List.range p.inputs).map w = ins := by
+    apply List.ext_getElem
+    · simp [hlen]
+    · intro m h₁ h₂
+      simp only [List.getElem_map, List.getElem_range]
+      rw [hw m (by simp [hn]; omega), List.getElem_append_left h₂]
+  have ho : ((List.range p.outputs.length).map (p.inputs + ·)).map w =
+      (List.range p.outputs.length).map outs := by
+    apply List.ext_getElem
+    · simp
+    · intro q h₁ h₂
+      simp only [List.length_map, List.length_range] at h₁
+      simp only [List.getElem_map, List.getElem_range, w,
+        show ¬(p.inputs + q < p.inputs) by omega, ↓reduceIte, Nat.add_sub_cancel_left]
+  refine ⟨w, ⟨⟨?_, ?_, ?_, ?_, ?_⟩, ?_⟩⟩
+  · rw [hn]; simp [arxTmpl, hlen]
+  · intro m hm hmw
+    have : (arxTmpl p).key.base.pubIoWords[m] = m := by simp [arxTmpl]
+    rw [this]
+    exact hw m hm
+  · intro r hr
+    simp [arxTmpl, Dsig.Compiler.SlabCircuit.SlabCircuit.allAndRows] at hr
+  · intro r hr
+    simp [arxTmpl] at hr
+  · intro rd hrd
+    simp [arxTmpl, Dsig.Compiler.SlabCircuit.SlabCircuit.allShoutReads] at hrd
+  · intro b hb f hf r hr
+    simp only [arxTmpl, List.mem_singleton] at hb
+    subst hb
+    simp only [Dsig.Compiler.SlabKey.CallBlock.form, List.mem_singleton] at hf
+    subst hf
+    have hr0 : r = 0 := by simpa [Family.one] using hr
+    subst hr0
+    simp only [Dsig.Compiler.SlabKey.CallBlock.form, Family.one_inWords, Family.one_outWords, hi, ho]
+    apply hR
+    simp only [arxCo, BitVec.setWidth_eq, List.map_id']
+    exact h
+
 /-! ## The segment tier over the library of lifted programs -/
 
 /-- An instance of a lifted program's template holds of its program (`arxTmpl_rel`). -/
@@ -181,6 +248,6 @@ theorem whole_received {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)}
     Bad ∨ ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub :=
   tier_received he (segTier he pub hR) sound hw hval hcheck hx hex
 
-#assert_std_axioms arxTmpl_readsIn arxTmpl_rel progRel_of_arx segTier tier_received whole_received
+#assert_std_axioms arxTmpl_readsIn arxTmpl_rel arxTmpl_rel_of progRel_of_arx segTier tier_received whole_received
 
 end RvLift.Arx
