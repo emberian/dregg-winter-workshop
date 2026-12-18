@@ -14,6 +14,7 @@ use std::time::Instant;
 use dsig_binfield::BinTranscript;
 use dsig_field::rng::XofRng;
 use dsig_slab::mem_table::{AccCore, AccessGroup, EntryGroup, Lanes, MemTable, PairGroup};
+use dsig_slab::channel::{BatchField, ChannelBatch, ChannelCo, ChannelPort};
 use dsig_slab::{Bits, CoProver, CoVerifier, Layout};
 
 struct Shape {
@@ -233,5 +234,67 @@ fn mem_table_prices_on_consumer_shapes() {
     }
     for log in [14, 16, 18] {
         bench_pairs(&format!("sbpf-2^{log}"), 1 << (log - 2), 1 << log, reps);
+    }
+}
+
+/// One side of a span as a batch port (public keys, a run at an unaligned offset, a broadcast
+/// time word) against the same tuples committed row by row, and both sides committed row by row:
+/// the difference is the batch side's price per word.
+fn bench_batch(log: usize, reps: usize) {
+    let n = 1usize << log;
+    let layout = Layout::new(&[("src", 6 + log + 1), ("dst", 6 + 2 + log), ("dst2", 6 + 2 + log)]).unwrap();
+    let (src, dst, dst2) = (layout.id("src").unwrap(), layout.id("dst").unwrap(), layout.id("dst2").unwrap());
+    let mut words = vec![0u64; layout.words()];
+    let mut rng = XofRng::from_seed([0x4f; 32]);
+    let s0 = layout.word_range(src).start;
+    for w in 0..2 * n {
+        words[s0 + w] = rng.next_u64();
+    }
+    let (base, at, tw) = (0x3_0000_0000u64, 3usize, 2 * n - 1);
+    for d in [dst, dst2] {
+        let d0 = layout.word_range(d).start;
+        for i in 0..n {
+            let row = [1, base + 8 * i as u64, words[s0 + at + i], words[s0 + tw]];
+            for (j, x) in row.into_iter().enumerate() {
+                words[d0 + (i << 2) + j] = x;
+            }
+        }
+    }
+    let port = |seg| ChannelPort::from_word_layout(seg, n, 2, 0, 0, &[1, 2, 3]).unwrap();
+    let batch = ChannelBatch {
+        n,
+        row_vars: log,
+        fields: vec![BatchField::Key { base, stride_log: 3 }, BatchField::Run { seg: src, at }, BatchField::Word { seg: src, word: tw }],
+    };
+    let with_batch = ChannelCo::new(vec![], vec![port(dst)]).unwrap().with_batches(vec![batch], vec![]);
+    let rows_only = ChannelCo::new(vec![port(dst2)], vec![port(dst)]).unwrap();
+    let bits = Bits { layout: &layout, words: &words };
+    let time = |co: &ChannelCo| {
+        let mut best = f64::INFINITY;
+        for _ in 0..reps {
+            let mut t = BinTranscript::new(b"batch-bench");
+            let t0 = Instant::now();
+            let (p, c) = co.prove(&bits, &mut XofRng::from_seed([0x50; 32]), &mut t).unwrap();
+            best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+            let mut tv = BinTranscript::new(b"batch-bench");
+            assert_eq!(co.verify(&layout, &p, &mut tv).unwrap(), c);
+        }
+        best
+    };
+    let (tb, tr) = (time(&with_batch), time(&rows_only));
+    println!(
+        "BENCH batch_port 2^{log} rows: batch+rows prove={tb:.2} ms, rows+rows prove={tr:.2} ms; batch side {:.3} us/word, committed side {:.3} us/word (channel only; the committed side also commits 4 words a row)",
+        (tb - tr / 2.0) * 1e3 / n as f64,
+        tr / 2.0 * 1e3 / n as f64,
+    );
+}
+
+#[test]
+#[ignore = "price measurement; run with --ignored --nocapture"]
+fn batch_port_prices() {
+    let reps: usize = std::env::var("SLAB_BENCH_REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+    println!("batch_port_prices threads={} reps={reps}", dsig_field::par::threads());
+    for log in [12, 14, 16] {
+        bench_batch(log, reps);
     }
 }
