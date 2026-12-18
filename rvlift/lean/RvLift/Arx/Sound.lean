@@ -10,7 +10,11 @@ gives the program its inputs, and every condition register of the program's run 
 running the machine for the region's length leaves it running at the region's exit pc with every
 register, the memory (the region's stores over the entry memory) and the output (the bytes its
 `write` calls appended) as the lifter's final state says, read off the program's registers.
-`lift_out` restates it for the words an `ArxCo` instance commits. Loads read stores through
+`lift_out` restates it for the words an `ArxCo` instance commits. One instruction is one proof for
+every instruction (`liftCore_ok`): `Term.sym_ok` by induction on the meaning's terms from the
+operators' laws (`Op1.sym_res`, `Op2.sym_res`) and the memory's (`bytesAt_ok`), `effects_ok` and
+`commit_ok` for the write and the store, `liftSem_ok` for the continuation, and the bridge
+`RvLift.Isa.sem_run` from the meaning's run to the machine's step. Loads read stores through
 `RvLift.Arx.Mem` (`bytesAt_ok`); `write` calls append bytes (`outByte_ok`, `writeOut_ok`).
 
 Sums the lifter keeps lazily (`Sym.off`) are written into registers where an operation reads them
@@ -24,34 +28,7 @@ namespace RvLift.Arx
 open RvLift.Isa
 open Dsig.Compiler.Arx
 
-/-! ## Instructions that write a register and fall through -/
-
-/-- What an instruction of `St.alu`'s classes writes on the machine, and the value. -/
-def aluEval (s : State) : Instr → Option (Reg × Word)
-  | .rtype op rd rs1 rs2 => some (rd, op.eval (s.reg rs1) (s.reg rs2))
-  | .itype op rd rs1 imm => some (rd, op.eval (s.reg rs1) imm)
-  | .shiftiop op rd rs1 sh => some (rd, op.eval (s.reg rs1) sh)
-  | .rtypew op rd rs1 rs2 => some (rd, op.eval (s.reg rs1) (s.reg rs2))
-  | .shiftiwop op rd rs1 sh => some (rd, op.evalW (s.reg rs1) sh)
-  | .addiw rd rs1 imm => some (rd, addiwEval (s.reg rs1) imm)
-  | .utype .lui rd imm => some (rd, uimm imm)
-  | .utype .auipc rd imm => some (rd, s.pc + uimm imm)
-  | _ => none
-
-theorem step_alu {s : State} {i : Instr} {rd : Reg} {v : Word} (h : Fetched s i)
-    (he : aluEval s i = some (rd, v)) : Effect s (step s) rd v (s.pc + 4) := by
-  cases i
-  case rtype => simp only [aluEval, Option.some.injEq, Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he; exact step_rtype h
-  case itype => simp only [aluEval, Option.some.injEq, Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he; exact step_itype h
-  case shiftiop => simp only [aluEval, Option.some.injEq, Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he; exact step_shiftiop h
-  case rtypew => simp only [aluEval, Option.some.injEq, Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he; exact step_rtypew h
-  case shiftiwop => simp only [aluEval, Option.some.injEq, Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he; exact step_shiftiwop h
-  case addiw => simp only [aluEval, Option.some.injEq, Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he; exact step_addiw h
-  case utype op _ _ =>
-    cases op <;> simp only [aluEval, Option.some.injEq, Prod.mk.injEq] at he <;> obtain ⟨rfl, rfl⟩ := he
-    · exact step_lui h
-    · exact step_auipc h
-  all_goals simp [aluEval] at he
+/-! ## The operators' laws -/
 
 theorem lo32_sub (a b : Word) : lo32 (a - b) = lo32 a - lo32 b := by
   simp only [lo32]; bv_omega
@@ -66,91 +43,87 @@ theorem addw_eq (a b : Word) : sext32 (lo32 a + lo32 b) = ((a + b) <<< (32 + 0))
 theorem subw_eq (a b : Word) : sext32 (lo32 a - lo32 b) = ((a - b) <<< (32 + 0)).sshiftRight (32 + 0) := by
   rw [← lo32_sub, ← sext_lo]
 
+section laws
+variable {s0 : State} {inp : List Word} {b : B}
+
+/-- **A one-operand operator's law**: the lifter's value of `f` on `x` is `f.eval` of `x`'s. -/
+theorem Op1.sym_res {f : Op1} {x : Sym} {p : B × Sym} (hl : inp.length = b.nin) (h : f.sym b x = some p)
+    (hx : x.Ok (b.vals inp)) : Res (s0 := s0) inp b p (f.eval (x.val s0 (b.vals inp))) := by
+  cases f with
+  | i op imm =>
+    cases op <;> simp only [Op1.sym, reduceCtorEq] at h
+    · exact add_res hl h hx trivial
+    · exact ltu_res hl h hx trivial
+    · exact xor_res hl h hx trivial
+    · exact or_res hl h hx trivial
+    · exact and_res hl h hx trivial
+  | s op sh =>
+    cases op <;> simp only [Op1.sym] at h
+    · exact shl_res hl h hx
+    · exact shr_res hl h hx
+    · exact sar_res hl h hx
+  | sw op sh =>
+    have hk : sh.toNat < 32 := sh.isLt
+    cases op <;> simp only [Op1.sym] at h
+    · have := shlSar_res (s0 := s0) hl h hx
+      rw [Nat.add_zero, ← slliw_eq _ _ hk] at this; exact this
+    · split at h
+      · rename_i h0
+        have := shlSar_res (s0 := s0) hl h hx
+        rw [Nat.add_zero, ← sext_lo] at this
+        simp only [Op1.eval, SOp.evalW, BitVec.ushiftRight_eq', h0, BitVec.ushiftRight_zero]; exact this
+      · rename_i h0
+        have := shlShr_res (s0 := s0) hl h hx
+        rw [← srliw_eq _ _ (by omega) hk] at this; exact this
+    · have := shlSar_res (s0 := s0) hl h hx
+      rw [Nat.add_zero, ← sraiw_eq _ _ hk] at this; exact this
+  | addiw imm =>
+    simp only [Op1.sym] at h
+    obtain ⟨p1, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+    have r1 := add_res (s0 := s0) hl h1 hx trivial
+    have r2 := shlSar_res (s0 := s0) (r1.nin hl) h2 r1.2.1
+    rw [r1.2.2, Nat.add_zero, ← sext_lo] at r2
+    change Res _ _ _ (sext32 (lo32 (x.val s0 (b.vals inp) + imm.signExtend 64))) at r2
+    rw [show lo32 (x.val s0 (b.vals inp) + imm.signExtend 64) = lo32 (x.val s0 (b.vals inp)) + imm.signExtend 32 by
+      rw [← lo32_sext]; exact BitVec.setWidth_add _ _ (by decide)] at r2
+    exact Res.seq r1 r2
+
+/-- **A two-operand operator's law**: the lifter's value of `f` on `x` and `y` is `f.eval` of
+theirs. -/
+theorem Op2.sym_res {f : Op2} {x y : Sym} {p : B × Sym} (hl : inp.length = b.nin)
+    (h : f.sym b x y = some p) (hx : x.Ok (b.vals inp)) (hy : y.Ok (b.vals inp)) :
+    Res (s0 := s0) inp b p (f.eval (x.val s0 (b.vals inp)) (y.val s0 (b.vals inp))) := by
+  cases f with
+  | r op =>
+    cases op <;> simp only [Op2.sym, reduceCtorEq] at h
+    · exact add_res hl h hx hy
+    · exact sub_res hl h hx hy
+    · exact ltu_res hl h hx hy
+    · exact xor_res hl h hx hy
+    · exact or_res hl h hx hy
+    · exact and_res hl h hx hy
+  | rw op =>
+    cases op <;> simp only [Op2.sym, reduceCtorEq] at h
+    all_goals obtain ⟨p1, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+    · have r1 := add_res (s0 := s0) hl h1 hx hy
+      have r2 := shlSar_res (s0 := s0) (r1.nin hl) h2 r1.2.1
+      rw [r1.2.2, ← addw_eq] at r2
+      exact Res.seq r1 r2
+    · have r1 := sub_res (s0 := s0) hl h1 hx hy
+      have r2 := shlSar_res (s0 := s0) (r1.nin hl) h2 r1.2.1
+      rw [r1.2.2, ← subw_eq] at r2
+      exact Res.seq r1 r2
+  | m op => simp [Op2.sym] at h
+  | mw op => simp [Op2.sym] at h
+
+end laws
+
 /-- The lifter's registers read the machine's. -/
 def RegsAgree (s0 : State) (inp : List Word) (σ : St) (s : State) : Prop :=
   ∀ r, s.reg r = (σ.rd r).val s0 (σ.b.vals inp)
 
 /-- Every register symbol of the lifter is `Ok`. -/
 def RegsOk (inp : List Word) (σ : St) : Prop := ∀ r, (σ.rd r).Ok (σ.b.vals inp)
-
-section alu
-variable {s0 : State} {inp : List Word} {σ : St} {s : State}
-
-theorem alu_res {i : Instr} {rd : Reg} {b' : B} {y : Sym}
-    (hl : inp.length = σ.b.nin) (hok : RegsOk inp σ) (hreg : RegsAgree s0 inp σ s) (hpc : s.pc = σ.pc)
-    (h : σ.alu i = some (rd, b', y)) :
-    ∃ v, aluEval s i = some (rd, v) ∧ Res (s0 := s0) inp σ.b (b', y) v := by
-  cases i
-  case rtype op rd' rs1 rs2 =>
-    cases op <;> simp only [St.alu, Option.map_eq_some_iff, reduceCtorEq, false_and, exists_false] at h
-    all_goals obtain ⟨p, hp, he⟩ := h; cases he; refine ⟨_, rfl, ?_⟩
-    · have := add_res (s0 := s0) hl hp (hok rs1) (hok rs2); rw [← hreg, ← hreg] at this; exact this
-    · have := sub_res (s0 := s0) hl hp (hok rs1) (hok rs2); rw [← hreg, ← hreg] at this; exact this
-    · have := ltu_res (s0 := s0) hl hp (hok rs1) (hok rs2); rw [← hreg, ← hreg] at this; exact this
-    · have := xor_res (s0 := s0) hl hp (hok rs1) (hok rs2); rw [← hreg, ← hreg] at this; exact this
-    · have := or_res (s0 := s0) hl hp (hok rs1) (hok rs2); rw [← hreg, ← hreg] at this; exact this
-    · have := and_res (s0 := s0) hl hp (hok rs1) (hok rs2); rw [← hreg, ← hreg] at this; exact this
-  case itype op rd' rs1 imm =>
-    cases op <;> simp only [St.alu, Option.map_eq_some_iff, reduceCtorEq, false_and, exists_false] at h
-    all_goals obtain ⟨p, hp, he⟩ := h; cases he; refine ⟨_, rfl, ?_⟩
-    · have := add_res (s0 := s0) hl hp (hok rs1) trivial; rw [← hreg] at this; exact this
-    · have := ltu_res (s0 := s0) hl hp (hok rs1) trivial; rw [← hreg] at this; exact this
-    · have := xor_res (s0 := s0) hl hp (hok rs1) trivial; rw [← hreg] at this; exact this
-    · have := or_res (s0 := s0) hl hp (hok rs1) trivial; rw [← hreg] at this; exact this
-    · have := and_res (s0 := s0) hl hp (hok rs1) trivial; rw [← hreg] at this; exact this
-  case shiftiop op rd' rs1 sh =>
-    cases op <;> simp only [St.alu, Option.map_eq_some_iff] at h
-    all_goals obtain ⟨p, hp, he⟩ := h; cases he; refine ⟨_, rfl, ?_⟩
-    · have := shl_res (s0 := s0) hl hp (hok rs1); rw [← hreg] at this; exact this
-    · have := shr_res (s0 := s0) hl hp (hok rs1); rw [← hreg] at this; exact this
-    · have := sar_res (s0 := s0) hl hp (hok rs1); rw [← hreg] at this; exact this
-  case rtypew op rd' rs1 rs2 =>
-    cases op <;> simp only [St.alu, Option.map_eq_some_iff, reduceCtorEq, false_and, exists_false] at h
-    all_goals obtain ⟨p, hp, he⟩ := h; cases he; refine ⟨_, rfl, ?_⟩
-    all_goals obtain ⟨p1, h1, h2⟩ := Option.bind_eq_some_iff.1 hp
-    · have r1 := add_res (s0 := s0) hl h1 (hok rs1) (hok rs2)
-      have r2 := shlSar_res (s0 := s0) (r1.nin hl) h2 r1.2.1
-      rw [r1.2.2, ← hreg, ← hreg, ← addw_eq] at r2
-      exact Res.seq r1 r2
-    · have r1 := sub_res (s0 := s0) hl h1 (hok rs1) (hok rs2)
-      have r2 := shlSar_res (s0 := s0) (r1.nin hl) h2 r1.2.1
-      rw [r1.2.2, ← hreg, ← hreg, ← subw_eq] at r2
-      exact Res.seq r1 r2
-  case shiftiwop op rd' rs1 sh =>
-    have hk : sh.toNat < 32 := sh.isLt
-    cases op <;> simp only [St.alu, Option.map_eq_some_iff] at h
-    all_goals obtain ⟨p, hp, he⟩ := h; cases he; refine ⟨_, rfl, ?_⟩
-    · have := shlSar_res (s0 := s0) hl hp (hok rs1)
-      rw [← hreg, Nat.add_zero, ← slliw_eq _ _ hk] at this; exact this
-    · split at hp
-      · rename_i h0
-        have := shlSar_res (s0 := s0) hl hp (hok rs1)
-        rw [← hreg, Nat.add_zero, ← sext_lo] at this
-        simp only [SOp.evalW, BitVec.ushiftRight_eq', h0, BitVec.ushiftRight_zero]; exact this
-      · rename_i h0
-        have := shlShr_res (s0 := s0) hl hp (hok rs1)
-        rw [← hreg, ← srliw_eq _ _ (by omega) hk] at this; exact this
-    · have := shlSar_res (s0 := s0) hl hp (hok rs1)
-      rw [← hreg, Nat.add_zero, ← sraiw_eq _ _ hk] at this; exact this
-  case addiw rd' rs1 imm =>
-    simp only [St.alu, Option.map_eq_some_iff] at h
-    obtain ⟨p, hp, he⟩ := h; cases he; refine ⟨_, rfl, ?_⟩
-    obtain ⟨p1, h1, h2⟩ := Option.bind_eq_some_iff.1 hp
-    have r1 := add_res (s0 := s0) hl h1 (hok rs1) trivial
-    have r2 := shlSar_res (s0 := s0) (r1.nin hl) h2 r1.2.1
-    rw [r1.2.2, ← hreg, Nat.add_zero, ← sext_lo] at r2
-    simp only [Sym.val] at r2
-    rw [show lo32 (s.reg rs1 + imm.signExtend 64) = lo32 (s.reg rs1) + imm.signExtend 32 by
-      rw [← lo32_sext]; exact BitVec.setWidth_add _ _ (by decide)] at r2
-    exact Res.seq r1 r2
-  case utype op rd' imm =>
-    cases op <;> simp only [St.alu, Option.some.injEq, Prod.mk.injEq] at h <;> obtain ⟨rfl, rfl, rfl⟩ := h <;>
-      refine ⟨_, rfl, Res.self trivial ?_⟩
-    · rfl
-    · simp only [Sym.val, hpc]
-  all_goals simp [St.alu] at h
-
-end alu
 
 /-! ## The invariants -/
 
@@ -489,200 +462,561 @@ theorem writeOut_ok (hinp : inp = cfg.srcs.map (srcVal s0)) :
     have := m9 _ (k9 s ha hrom1) hrom
     simpa [Mem.readBytes, List.append_assoc] using this
 
+end inv
+
+/-! ## One instruction, from its meaning -/
+
+/-- `σ'` is `σ` with ops appended and read-only reads added, and nothing else changed. -/
+structure St.Grow (σ σ' : St) : Prop where
+  pc : σ'.pc = σ.pc
+  regs : σ'.regs = σ.regs
+  log : σ'.log = σ.log
+  conds : σ'.conds = σ.conds
+  pend : σ'.pend = σ.pend
+  pcs : σ'.pcs = σ.pcs
+  out : σ'.out = σ.out
+  ext : σ.b.Ext σ'.b
+  roms : ∃ tr, σ'.roms.toList = σ.roms.toList ++ tr
+
+theorem St.Grow.eq {σ σ' : St} (g : σ.Grow σ') : σ' = { σ with b := σ'.b, roms := σ'.roms } := by
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, -, -⟩ := g
+  cases σ; cases σ'
+  simp_all
+
+theorem St.Grow.refl (σ : St) : σ.Grow σ := ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, B.Ext.refl _, [], by simp⟩
+
+theorem St.Grow.trans {a b c : St} (h1 : a.Grow b) (h2 : b.Grow c) : a.Grow c := by
+  obtain ⟨t1, e1⟩ := h1.roms
+  obtain ⟨t2, e2⟩ := h2.roms
+  exact ⟨h2.pc.trans h1.pc, h2.regs.trans h1.regs, h2.log.trans h1.log, h2.conds.trans h1.conds,
+    h2.pend.trans h1.pend, h2.pcs.trans h1.pcs, h2.out.trans h1.out, h1.ext.trans h2.ext,
+    t1 ++ t2, by rw [e2, e1, List.append_assoc]⟩
+
+theorem St.Grow.withB {σ : St} {b' : B} (h : σ.b.Ext b') : σ.Grow { σ with b := b' } :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, h, [], by simp⟩
+
+theorem St.Grow.ok {cfg : Cfg} {inp : List Word} {σ σ' : St} (h : OkInv cfg inp σ) (g : σ.Grow σ') :
+    OkInv cfg inp σ' := by
+  rw [g.eq]; exact ok_roms (h.ext g.ext)
+
+theorem St.Grow.agrees {cfg : Cfg} {s0 : State} {inp : List Word} {σ σ' : St} {s : State}
+    (ha : Agrees s0 inp σ s) (h : OkInv cfg inp σ) (g : σ.Grow σ') : Agrees s0 inp σ' s := by
+  rw [g.eq]; exact agrees_roms (ha.ext h g.ext)
+
+theorem St.Grow.le {σ σ' : St} (g : σ.Grow σ') : σ.Le σ' :=
+  ⟨g.ext, ⟨[], by rw [g.conds]; simp⟩, ⟨[], by rw [g.pcs]; simp⟩, ⟨[], by rw [g.pend]; simp⟩,
+    LogLe.of_eq g.log, g.roms⟩
+
+theorem St.Grow.romOk {cfg : Cfg} {s0 : State} {σ σ' : St} (g : σ.Grow σ') (hr : RomOk cfg s0 σ') :
+    RomOk cfg s0 σ := fun x hx => hr x (by obtain ⟨t, e⟩ := g.roms; rw [e]; exact List.mem_append_left _ hx)
+
+section sem
+variable {cfg : Cfg} {s0 : State} {inp : List Word}
+
+/-- **A term's value in the lifter is the machine's.** For every term, from a lifter state with
+its invariant: if `Term.sym` gives a state and a value, the state only grew, the value names a
+register of the program, and at every machine state the lifter's state describes (with the
+read-only bytes it read), the value is the term's at that state. By induction on the term, from
+the operators' laws (`Op1.sym_res`, `Op2.sym_res`) and the memory's (`bytesAt_ok`). -/
+theorem Term.sym_ok (hinp : inp = cfg.srcs.map (srcVal s0)) : ∀ (t : Term) {σ σ' : St} {y : Sym},
+    OkInv cfg inp σ → t.sym cfg σ = some (σ', y) → σ.Grow σ' ∧ y.Ok (σ'.b.vals inp) ∧
+      ∀ s, Agrees s0 inp σ s → RomOk cfg s0 σ' → y.val s0 (σ'.b.vals inp) = t.eval s
+  | .reg r, σ, σ', y, h, ht => by
+    simp only [Term.sym, Option.some.injEq, Prod.mk.injEq] at ht
+    obtain ⟨rfl, rfl⟩ := ht
+    exact ⟨St.Grow.refl _, h.regs r, fun s ha _ => (ha.regs r).symm⟩
+  | .pc, σ, σ', y, h, ht => by
+    simp only [Term.sym, Option.some.injEq, Prod.mk.injEq] at ht
+    obtain ⟨rfl, rfl⟩ := ht
+    exact ⟨St.Grow.refl _, trivial, fun s ha _ => ha.pc.symm⟩
+  | .imm c, σ, σ', y, h, ht => by
+    simp only [Term.sym, Option.some.injEq, Prod.mk.injEq] at ht
+    obtain ⟨rfl, rfl⟩ := ht
+    exact ⟨St.Grow.refl _, trivial, fun _ _ _ => rfl⟩
+  | .un f a, σ, σ', y, h, ht => by
+    simp only [Term.sym] at ht
+    obtain ⟨⟨σ1, x⟩, h1, h2⟩ := Option.bind_eq_some_iff.1 ht
+    obtain ⟨q, hq, he⟩ := Option.map_eq_some_iff.1 h2
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    obtain ⟨g1, ox, vx⟩ := Term.sym_ok hinp a h h1
+    have ok1 := g1.ok h
+    have r := Op1.sym_res (s0 := s0) ok1.nin hq ox
+    have g2 : σ1.Grow { σ1 with b := q.1 } := St.Grow.withB r.1
+    refine ⟨g1.trans g2, r.2.1, fun s ha hrom => ?_⟩
+    rw [r.2.2, vx s ha (g2.romOk hrom)]
+    rfl
+  | .bin f a c, σ, σ', y, h, ht => by
+    simp only [Term.sym] at ht
+    obtain ⟨⟨σ1, x⟩, h1, h2⟩ := Option.bind_eq_some_iff.1 ht
+    obtain ⟨⟨σ2, z⟩, h3, h4⟩ := Option.bind_eq_some_iff.1 h2
+    obtain ⟨q, hq, he⟩ := Option.map_eq_some_iff.1 h4
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    obtain ⟨g1, ox, vx⟩ := Term.sym_ok hinp a h h1
+    have ok1 := g1.ok h
+    obtain ⟨g2, oz, vz⟩ := Term.sym_ok hinp c ok1 h3
+    have ok2 := g2.ok ok1
+    obtain ⟨ox2, ex2⟩ := Sym.ok_ext (s0 := s0) g2.ext ox
+    have r := Op2.sym_res (s0 := s0) ok2.nin hq ox2 oz
+    have g3 : σ2.Grow { σ2 with b := q.1 } := St.Grow.withB r.1
+    refine ⟨g1.trans (g2.trans g3), r.2.1, fun s ha hrom => ?_⟩
+    have hrom2 := g3.romOk hrom
+    rw [r.2.2, ex2, vx s ha (g2.romOk hrom2), vz s (g1.agrees ha h) hrom2]
+    rfl
+  | .load op a, σ, σ', y, h, ht => by
+    simp only [Term.sym] at ht
+    obtain ⟨⟨σ1, x⟩, h1, h2⟩ := Option.bind_eq_some_iff.1 ht
+    obtain ⟨g1, ox, vx⟩ := Term.sym_ok hinp a h h1
+    have ok1 := g1.ok h
+    cases x with
+    | const addr =>
+      obtain ⟨⟨σ2, yy, d⟩, hb, h3⟩ := Option.bind_eq_some_iff.1 h2
+      obtain ⟨q, hq, he⟩ := Option.map_eq_some_iff.1 h3
+      simp only [Prod.mk.injEq] at he
+      obtain ⟨rfl, rfl⟩ := he
+      obtain ⟨e1, ⟨tr, htr⟩, hy, hload⟩ := bytesAt_ok hinp ok1 (by cases op <;> decide) hb
+      have hb1 : σ2.b = σ1.b := by rw [e1]
+      obtain ⟨p1, hp1, hp2⟩ := Option.bind_eq_some_iff.1 hq
+      rw [hb1] at hp1
+      have r1 := shr_res (s0 := s0) ok1.nin hp1 hy
+      have r2 := ext_res (s0 := s0) (r1.nin ok1.nin) hp2 r1.2.1
+      rw [r1.2.2] at r2
+      have r := Res.seq r1 r2
+      have g2 : σ1.Grow σ2 :=
+        ⟨by rw [e1], by rw [e1], by rw [e1], by rw [e1], by rw [e1], by rw [e1], by rw [e1],
+          by rw [hb1]; exact B.Ext.refl _, tr, htr⟩
+      have g3 : σ2.Grow { σ2 with b := q.1 } := St.Grow.withB (by rw [hb1]; exact r.1)
+      refine ⟨g1.trans (g2.trans g3), r.2.1, fun s ha hrom => ?_⟩
+      have hrom2 := g3.romOk hrom
+      have hl := hload s (g1.agrees ha h) hrom2 op rfl
+      have ha1 := vx s ha (g2.romOk hrom2)
+      simp only [Sym.val] at ha1
+      show _ = op.load s.mem (a.eval s)
+      rw [← ha1, hl]
+      exact r.2.2
+    | _ => simp at h2
+
+/-- What a meaning's written value is worth at a machine state: the same register, the term's
+value. -/
+def WriteOk (s0 : State) (vs : List Word) (s : State) : Option (Reg × Term) → Option (Reg × Sym) → Prop
+  | some (rd, t), some (rd', y) => rd' = rd ∧ y.val s0 vs = t.eval s
+  | none, none => True
+  | _, _ => False
+
+/-- What a meaning's store record is worth at a machine state: the store's address, width and
+value. -/
+def StoreOk (s0 : State) (vs : List Word) (s : State) :
+    Option (SWidth × Term × Term) → Option (Rec Sym) → Prop
+  | some (wd, a, v), some r => r.a = a.eval s ∧ r.w = wd ∧ r.y.val s0 vs = v.eval s
+  | none, none => True
+  | _, _ => False
+
+theorem WriteOk.ext {vs vs' : List Word} {s : State} {mw : Option (Reg × Term)} {w : Option (Reg × Sym)}
+    (hv : ∀ rd y, w = some (rd, y) → y.val s0 vs' = y.val s0 vs) (h : WriteOk s0 vs s mw w) :
+    WriteOk s0 vs' s mw w := by
+  rcases mw with _ | ⟨rd, t⟩ <;> rcases w with _ | ⟨rd', y⟩ <;> simp only [WriteOk] at h ⊢
+  · exact ⟨h.1, by rw [hv rd' y rfl]; exact h.2⟩
+
+theorem StoreOk.ext {vs vs' : List Word} {s : State} {ms : Option (SWidth × Term × Term)}
+    {r : Option (Rec Sym)} (hv : ∀ r', r = some r' → r'.y.val s0 vs' = r'.y.val s0 vs)
+    (h : StoreOk s0 vs s ms r) : StoreOk s0 vs' s ms r := by
+  rcases ms with _ | ⟨wd, a, v⟩ <;> rcases r with _ | r' <;> simp only [StoreOk] at h ⊢
+  · exact ⟨h.1, h.2.1, by rw [hv r' rfl]; exact h.2.2⟩
+
+/-- The written value and the store record name registers of the program. -/
+def EffOk (vs : List Word) (w : Option (Reg × Sym)) (r : Option (Rec Sym)) : Prop :=
+  (∀ rd y, w = some (rd, y) → y.Ok vs) ∧ ∀ r', r = some r' → r'.y.Ok vs
+
+theorem EffOk.ext {inp : List Word} {b b' : B} {w : Option (Reg × Sym)} {r : Option (Rec Sym)}
+    (h : EffOk (b.vals inp) w r) (he : b.Ext b') {s : State} {m : Sem}
+    (hw : WriteOk s0 (b.vals inp) s m.write w) (hs : StoreOk s0 (b.vals inp) s m.store r) :
+    EffOk (b'.vals inp) w r ∧ WriteOk s0 (b'.vals inp) s m.write w ∧ StoreOk s0 (b'.vals inp) s m.store r := by
+  refine ⟨⟨fun rd y hy => (Sym.ok_ext (s0 := s0) he (h.1 rd y hy)).1,
+    fun r' hr => (Sym.ok_ext (s0 := s0) he (h.2 r' hr)).1⟩, ?_, ?_⟩
+  · exact WriteOk.ext (fun rd y hy => (Sym.ok_ext (s0 := s0) he (h.1 rd y hy)).2) hw
+  · exact StoreOk.ext (fun r' hr => (Sym.ok_ext (s0 := s0) he (h.2 r' hr)).2) hs
+
+/-- **A meaning's written value and store, in the lifter.** -/
+theorem effects_ok (hinp : inp = cfg.srcs.map (srcVal s0)) {m : Sem} {σ σ1 : St}
+    {w : Option (Reg × Sym)} {r : Option (Rec Sym)} (h : OkInv cfg inp σ)
+    (he : σ.effects cfg m = some (σ1, w, r)) :
+    σ.Grow σ1 ∧ EffOk (σ1.b.vals inp) w r ∧ ∀ s, Agrees s0 inp σ s → RomOk cfg s0 σ1 →
+      WriteOk s0 (σ1.b.vals inp) s m.write w ∧ StoreOk s0 (σ1.b.vals inp) s m.store r := by
+  unfold St.effects at he
+  obtain ⟨⟨σa, wa⟩, hwa, he2⟩ := Option.bind_eq_some_iff.1 he
+  obtain ⟨⟨σb, rb⟩, hsb, hp⟩ := Option.map_eq_some_iff.1 he2
+  simp only [Prod.mk.injEq] at hp
+  obtain ⟨rfl, rfl, rfl⟩ := hp
+  -- the written value
+  have hw : σ.Grow σa ∧ (∀ rd y, wa = some (rd, y) → y.Ok (σa.b.vals inp)) ∧
+      ∀ s, Agrees s0 inp σ s → RomOk cfg s0 σa → WriteOk s0 (σa.b.vals inp) s m.write wa := by
+    unfold St.writeSym at hwa
+    rcases hmw : m.write with _ | ⟨rd, t⟩ <;> simp only [hmw] at hwa
+    · simp only [Option.some.injEq, Prod.mk.injEq] at hwa
+      obtain ⟨rfl, rfl⟩ := hwa
+      exact ⟨St.Grow.refl _, fun _ _ h => absurd h (by simp), fun _ _ _ => trivial⟩
+    · obtain ⟨⟨σt, y⟩, ht, hp⟩ := Option.map_eq_some_iff.1 hwa
+      simp only [Prod.mk.injEq] at hp
+      obtain ⟨rfl, rfl⟩ := hp
+      obtain ⟨g, oy, vy⟩ := Term.sym_ok hinp t h ht
+      refine ⟨g, fun rd' y' hy => ?_, fun s ha hrom => ⟨rfl, vy s ha hrom⟩⟩
+      simp only [Option.some.injEq, Prod.mk.injEq] at hy
+      obtain ⟨-, rfl⟩ := hy
+      exact oy
+  obtain ⟨ga, oa, va⟩ := hw
+  have oka := ga.ok h
+  unfold St.storeSym at hsb
+  rcases hms : m.store with _ | ⟨wd, a, v⟩ <;> simp only [hms] at hsb
+  · simp only [Option.some.injEq, Prod.mk.injEq] at hsb
+    obtain ⟨rfl, rfl⟩ := hsb
+    exact ⟨ga, ⟨oa, fun _ h => absurd h (by simp)⟩, fun s ha hrom => ⟨va s ha hrom, trivial⟩⟩
+  · obtain ⟨⟨σc, x⟩, hx, he3⟩ := Option.bind_eq_some_iff.1 hsb
+    obtain ⟨gb, ox, vx⟩ := Term.sym_ok hinp a oka hx
+    have okb := gb.ok oka
+    cases x with
+    | const addr =>
+      obtain ⟨⟨σd, z⟩, hz, hp⟩ := Option.map_eq_some_iff.1 he3
+      simp only [Prod.mk.injEq] at hp
+      obtain ⟨rfl, rfl⟩ := hp
+      obtain ⟨gc, oz, vz⟩ := Term.sym_ok hinp v okb hz
+      have gbc := gb.trans gc
+      refine ⟨ga.trans gbc, ⟨fun rd y hy => (Sym.ok_ext (s0 := s0) gbc.ext (oa rd y hy)).1,
+        fun r' hr => ?_⟩, fun s ha hrom => ?_⟩
+      · simp only [Option.some.injEq] at hr; subst hr; exact oz
+      · have hromb := gc.romOk hrom
+        have aa := ga.agrees ha h
+        have ab := gb.agrees aa oka
+        refine ⟨WriteOk.ext (fun rd y hy => (Sym.ok_ext (s0 := s0) gbc.ext (oa rd y hy)).2)
+          (va s ha (gb.romOk hromb)), ?_, rfl, vz s ab hrom⟩
+        have := vx s aa hromb
+        simp only [Sym.val] at this
+        exact this
+    | _ => simp at he3
+
+theorem Sem.apply_pc (m : Sem) (s : State) : (m.apply s).pc = s.pc := by
+  unfold Sem.apply
+  split <;> split <;> simp only [State.setReg] <;> (try split) <;> rfl
+
+theorem Sem.apply_status (m : Sem) (s : State) : (m.apply s).status = s.status := by
+  unfold Sem.apply
+  split <;> split <;> simp only [State.setReg] <;> (try split) <;> rfl
+
+theorem Sem.apply_mem (m : Sem) (s : State) : (m.apply s).mem = match m.store with
+    | some (w, a, v) => w.store s.mem (a.eval s) (v.eval s)
+    | none => s.mem := by
+  unfold Sem.apply
+  dsimp only
+  rcases hs : m.store with _ | ⟨w, a, v⟩ <;> rcases hw : m.write with _ | ⟨rd, t⟩ <;>
+    simp only [setReg_mem]
+
+theorem storeMem_snoc {α : Type} (m : Mem) (val : α → Word) (l : List (Rec α)) (r : Rec α) :
+    storeMem m val (l.filter (fun r' => !r'.within r) ++ [r]) = r.w.store (storeMem m val l) r.a (val r.y) := by
+  rw [storeMem_drop, storeMem_append]
+  rfl
+
+/-- **Committing a meaning's effects** keeps the invariant, and the committed state describes the
+machine state the meaning's store and write give, at the new pc. -/
+theorem commit_ok {σ : St} {w : Option (Reg × Sym)} {r : Option (Rec Sym)} {pc' : Word}
+    (h : OkInv cfg inp σ) (he : EffOk (σ.b.vals inp) w r) :
+    OkInv cfg inp (σ.commit w r pc') ∧ σ.Le (σ.commit w r pc') ∧ (σ.commit w r pc').pcs = σ.pcs ∧
+      (σ.commit w r pc').b = σ.b ∧ (σ.commit w r pc').conds = σ.conds ∧ (σ.commit w r pc').pc = pc' ∧
+      (σ.commit w r pc').roms = σ.roms ∧
+      ∀ (m : Sem) (s : State), Agrees s0 inp σ s → WriteOk s0 (σ.b.vals inp) s m.write w →
+        StoreOk s0 (σ.b.vals inp) s m.store r → Agrees s0 inp (σ.commit w r pc') ((m.apply s).setPc pc') := by
+  -- the state after the store
+  have hS : (σ.storeRec r).b = σ.b ∧ (σ.storeRec r).regs = σ.regs ∧ (σ.storeRec r).out = σ.out ∧
+      (σ.storeRec r).conds = σ.conds ∧ (σ.storeRec r).pend = σ.pend ∧ (σ.storeRec r).pcs = σ.pcs ∧
+      (σ.storeRec r).roms = σ.roms := by
+    cases r <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  obtain ⟨hb1, hregs1, ho1, hc1, hp1, hpcs1, hr1⟩ := hS
+  have hrd1 : ∀ r', (σ.storeRec r).rd r' = σ.rd r' := fun r' => by simp only [St.rd, hregs1]
+  have hlog1 : (∀ e ∈ (σ.storeRec r).log, e.y.Ok (σ.b.vals inp)) ∧ LogLe σ.log (σ.storeRec r).log := by
+    cases r with
+    | none => exact ⟨h.log, LogLe.of_eq rfl⟩
+    | some r0 =>
+      refine ⟨fun e he' => ?_, fun r' hr' => ?_⟩
+      · rcases List.mem_append.1 he' with he' | he'
+        · exact h.log e (List.mem_filter.1 he').1
+        · rw [List.mem_singleton.1 he']; exact he.2 r0 rfl
+      · by_cases hw : r'.within r0 = true
+        · exact ⟨_, List.mem_append_right _ (List.mem_singleton_self _), hw⟩
+        · exact ⟨r', List.mem_append_left _ (List.mem_filter.2 ⟨hr', by simpa using hw⟩), within_refl r'⟩
+  -- the registers after the write
+  have hrd : ∀ r', (σ.commit w r pc').rd r' = match w with
+      | some (rd, y) => if r' = rd ∧ r' ≠ 0 then y else σ.rd r'
+      | none => σ.rd r' := by
+    intro r'
+    cases w with
+    | none => exact hrd1 r'
+    | some p =>
+      obtain ⟨rd, y⟩ := p
+      have := St.set_rd (σ.storeRec r) rd y r'
+      simp only [St.commit, St.rd] at this ⊢
+      rw [this]
+      split
+      · rfl
+      · exact hrd1 r'
+  have hfields : (σ.commit w r pc').b = σ.b ∧ (σ.commit w r pc').log = (σ.storeRec r).log ∧
+      (σ.commit w r pc').out = σ.out ∧ (σ.commit w r pc').conds = σ.conds ∧
+      (σ.commit w r pc').pend = σ.pend ∧ (σ.commit w r pc').pcs = σ.pcs ∧
+      (σ.commit w r pc').roms = σ.roms ∧ (σ.commit w r pc').pc = pc' := by
+    cases w with
+    | none => exact ⟨hb1, rfl, ho1, hc1, hp1, hpcs1, hr1, rfl⟩
+    | some p =>
+      obtain ⟨rd, y⟩ := p
+      simp only [St.commit, St.set]
+      split <;> refine ⟨hb1, rfl, ho1, hc1, hp1, hpcs1, hr1, ?_⟩ <;> trivial
+  obtain ⟨fb, flog, fout, fconds, fpend, fpcs, froms, fpc⟩ := hfields
+  refine ⟨⟨by rw [fb]; exact h.nin, fun r' => ?_, by rw [flog, fb]; exact hlog1.1, by rw [fout, fb]; exact h.out,
+    by rw [fconds, fb]; exact h.conds, by rw [fpend, fb]; exact h.pend⟩,
+    ⟨by rw [fb]; exact B.Ext.refl _, ⟨[], by rw [fconds]; simp⟩, ⟨[], by rw [fpcs]; simp⟩,
+      ⟨[], by rw [fpend]; simp⟩, by rw [flog]; exact hlog1.2, ⟨[], by rw [froms]; simp⟩⟩,
+    fpcs, fb, fconds, fpc, froms, fun m s ha hw hs => ?_⟩
+  · rw [hrd r', fb]
+    cases w with
+    | none => exact h.regs r'
+    | some p =>
+      obtain ⟨rd, y⟩ := p
+      dsimp only
+      split
+      · exact he.1 rd y rfl
+      · exact h.regs r'
+  · have hst := Sem.apply_status m s
+    have hfr := m.apply_frame s
+    refine ⟨by simp only [State.setPc]; rw [hst]; exact ha.running, fpc.symm ▸ rfl,
+      fun r' => ?_, ?_, ?_, ?_⟩
+    · -- registers
+      show (m.apply s).reg r' = _
+      rw [hrd r', fb]
+      unfold Sem.apply
+      rcases hmw : m.write with _ | ⟨rd, t⟩ <;> rcases w with _ | ⟨rd', y⟩ <;>
+        simp only [WriteOk, hmw] at hw ⊢
+      · split <;> exact ha.regs r'
+      · obtain ⟨rfl, hv⟩ := hw
+        rw [reg_setReg]
+        split
+        · exact hv.symm
+        · split <;> exact ha.regs r'
+    · -- memory
+      show (m.apply s).mem = _
+      rw [flog, fb]
+      rw [Sem.apply_mem]
+      rcases hms : m.store with _ | ⟨wd, a, v⟩ <;> rcases r with _ | r0 <;>
+        simp only [StoreOk, hms] at hs ⊢
+      · exact ha.mem
+      · obtain ⟨ha1, hw1, hv1⟩ := hs
+        show wd.store s.mem (a.eval s) (v.eval s) = storeMem _ _ (σ.log.filter _ ++ [r0])
+        rw [storeMem_snoc, ← ha.mem, ha1, hw1, hv1]
+    · show (m.apply s).input = _
+      rw [hfr.2.2.1]; exact ha.input
+    · show (m.apply s).output = _
+      rw [hfr.2.2.2, ha.output, fout, fb]
+
+/-- The environment call, in the lifter (`St.liftEcall`): a marker or a `write` of constant
+arguments. -/
+theorem liftEcall_ok (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ' : St} {dirs dirs' : List Bool}
+    (h : OkInv cfg inp σ) (hl : σ.liftEcall cfg dirs = some (σ', dirs')) :
+    OkInv cfg inp σ' ∧ σ.Le σ' ∧ σ'.pcs = σ.pcs ∧
+      ∀ s, Agrees s0 inp σ s → Fetched s .ecall → RomOk cfg s0 σ' → Agrees s0 inp σ' (step s) := by
+  unfold St.liftEcall at hl
+  split at hl
+  · rename_i k hk
+    have h7 : ∀ s, Agrees s0 inp σ s → s.reg ABI.regA7 = k := fun s ha => by rw [ha.regs, hk]; rfl
+    split at hl
+    · rename_i hm; subst hm
+      simp only [Option.some.injEq, Prod.mk.injEq] at hl
+      obtain ⟨rfl, rfl⟩ := hl
+      refine ⟨⟨h.nin, h.regs, h.log, h.out, h.conds, h.pend⟩,
+        ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq (by simp), ⟨[], by simp⟩⟩, rfl,
+        fun s ha hf _ => ?_⟩
+      have hef := step_marker hf (h7 s ha)
+      rw [ha.pc] at hef
+      exact agrees_move (cs := σ.conds) ha h (B.Ext.refl _) hef
+    · split at hl
+      · rename_i hw; subst hw
+        split at hl
+        · rename_i f a n hf ha1 hn
+          split at hl
+          · rename_i hfn
+            obtain ⟨σ2, hw2, he⟩ := Option.map_eq_some_iff.1 hl
+            simp only [Prod.mk.injEq] at he
+            obtain ⟨rfl, rfl⟩ := he
+            obtain ⟨m1, m2, m3, m4, m5, m6, m7, m8, m9⟩ := writeOut_ok hinp n.toNat h hw2
+            obtain ⟨b1, c1, p1, q1, l1, r1⟩ := m2
+            refine ⟨⟨m1.nin, m1.regs, m1.log, m1.out, m1.conds, m1.pend⟩,
+              ⟨b1, by simpa using c1, by simpa using p1, by simpa using q1, by simpa using l1, by simpa using r1⟩,
+              m3, fun s ha hfe hrom => ?_⟩
+            have hs := step_write hfe (h7 s ha) (by rw [ha.regs, hf, hfn.1]; rfl)
+            have ha' := m9 s ha hrom
+            have ea : s.reg ABI.regA1 = a := by rw [ha.regs, ha1]; rfl
+            have en : s.reg ABI.regA2 = n := by rw [ha.regs, hn]; rfl
+            rw [hs, ea, en]
+            exact ⟨ha'.running, by simp [ha.pc], ha'.regs, ha'.mem, ha'.input, ha'.output⟩
+          · simp at hl
+        · simp at hl
+      · simp at hl
+  · simp at hl
+
+/-- **A meaning that falls through, jumps or branches, in the lifter.** For every meaning whose
+continuation is not the environment call, from a state with the invariant: if `St.liftSem` gives
+a state, it keeps the invariant and continues the old one, and at every machine state the old
+one describes, if the new state's condition registers are `1` and its read-only bytes are the
+entry memory's, the new state describes the meaning's run (`Sem.run`). One proof for every
+instruction: `Term.sym_ok` for each term, `effects_ok`, `commit_ok`, and the branch's condition
+(`dirCond_res`, `branchTo_ok`). -/
+theorem liftSem_ok (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ' : St} {m : Sem} {dirs dirs' : List Bool}
+    (hm : m.next ≠ .ecall) (h : OkInv cfg inp σ) (hl : σ.liftSem cfg m dirs = some (σ', dirs')) :
+    OkInv cfg inp σ' ∧ σ.Le σ' ∧ σ'.pcs = σ.pcs ∧
+      ∀ s, Agrees s0 inp σ s → (∀ q ∈ σ'.conds.toList, (σ'.b.vals inp).getD q 0 = 1) →
+        RomOk cfg s0 σ' → Agrees s0 inp σ' (m.run s) := by
+  unfold St.liftSem at hl
+  unfold Sem.run
+  -- the effects' values carried to a later builder
+  have carry : ∀ {σ1 σ2 : St} {w : Option (Reg × Sym)} {r : Option (Rec Sym)}, σ1.Grow σ2 →
+      EffOk (σ1.b.vals inp) w r → EffOk (σ2.b.vals inp) w r ∧ ∀ s, WriteOk s0 (σ1.b.vals inp) s m.write w →
+        StoreOk s0 (σ1.b.vals inp) s m.store r →
+        WriteOk s0 (σ2.b.vals inp) s m.write w ∧ StoreOk s0 (σ2.b.vals inp) s m.store r :=
+    fun g e => ⟨⟨fun rd y hy => (Sym.ok_ext (s0 := s0) g.ext (e.1 rd y hy)).1,
+        fun r' hr => (Sym.ok_ext (s0 := s0) g.ext (e.2 r' hr)).1⟩,
+      fun _ hw hs => ⟨WriteOk.ext (fun rd y hy => (Sym.ok_ext (s0 := s0) g.ext (e.1 rd y hy)).2) hw,
+        StoreOk.ext (fun r' hr => (Sym.ok_ext (s0 := s0) g.ext (e.2 r' hr)).2) hs⟩⟩
+  rcases hn : m.next with _ | t | ⟨op, a, b, t⟩ | _ | _ <;> simp only [hn] at hl ⊢
+  · -- fall through
+    obtain ⟨⟨σ1, w, r⟩, he, hp⟩ := Option.map_eq_some_iff.1 hl
+    simp only [Prod.mk.injEq] at hp
+    obtain ⟨rfl, rfl⟩ := hp
+    obtain ⟨g, eok, ev⟩ := effects_ok hinp h he
+    obtain ⟨c1, c2, c3, -, -, -, c7, c8⟩ := commit_ok (pc' := σ.pc + 4) (g.ok h) eok
+    refine ⟨c1, g.le.trans c2, c3.trans g.pcs, fun s ha _ hrom => ?_⟩
+    obtain ⟨hw, hs⟩ := ev s ha fun x hx => hrom x (by rw [c7]; exact hx)
+    rw [show (m.apply s).nextPc = (m.apply s).setPc (σ.pc + 4) by
+      simp only [State.nextPc, State.setPc, Sem.apply_pc, ha.pc]]
+    exact c8 m s (g.agrees ha h) hw hs
+  · -- jump
+    obtain ⟨⟨σ1, w, r⟩, he, h2⟩ := Option.bind_eq_some_iff.1 hl
+    obtain ⟨⟨σ2, y⟩, ht, h3⟩ := Option.bind_eq_some_iff.1 h2
+    obtain ⟨g1, eok1, ev⟩ := effects_ok hinp h he
+    have ok1 := g1.ok h
+    obtain ⟨g2, -, vy⟩ := Term.sym_ok hinp t ok1 ht
+    obtain ⟨eok2, cw⟩ := carry g2 eok1
+    cases y with
+    | const v =>
+      dsimp only at h3
+      split at h3
+      · rename_i hal
+        simp only [Option.some.injEq, Prod.mk.injEq] at h3
+        obtain ⟨rfl, rfl⟩ := h3
+        obtain ⟨c1, c2, c3, -, -, -, c7, c8⟩ := commit_ok (pc' := v) (g2.ok ok1) eok2
+        refine ⟨c1, g1.le.trans (g2.le.trans c2), c3.trans (g2.pcs.trans g1.pcs), fun s ha _ hrom => ?_⟩
+        have hrom2 : RomOk cfg s0 σ2 := fun x hx => hrom x (by rw [c7]; exact hx)
+        obtain ⟨hw, hs⟩ := ev s ha (g2.romOk hrom2)
+        obtain ⟨hw2, hs2⟩ := cw s hw hs
+        have hv : v = t.eval s := vy s (g1.agrees ha h) hrom2
+        rw [← hv]
+        unfold Sem.jumpTo
+        simp only [hal, ↓reduceIte]
+        exact c8 m s ((g1.trans g2).agrees ha h) hw2 hs2
+      · cases h3
+    | _ => simp at h3
+  · -- branch
+    rcases dirs with _ | ⟨d, dirs''⟩
+    · simp at hl
+    obtain ⟨⟨σ1, w, r⟩, he, h2⟩ := Option.bind_eq_some_iff.1 hl
+    obtain ⟨⟨σa, xa⟩, hxa, h3⟩ := Option.bind_eq_some_iff.1 h2
+    obtain ⟨⟨σb, xb⟩, hxb, h4⟩ := Option.bind_eq_some_iff.1 h3
+    obtain ⟨⟨σt, y⟩, ht, h5⟩ := Option.bind_eq_some_iff.1 h4
+    obtain ⟨g1, eok1, ev⟩ := effects_ok hinp h he
+    have ok1 := g1.ok h
+    obtain ⟨ga, oxa, vxa⟩ := Term.sym_ok hinp a ok1 hxa
+    have oka := ga.ok ok1
+    obtain ⟨gb, oxb, vxb⟩ := Term.sym_ok hinp b oka hxb
+    have okb := gb.ok oka
+    obtain ⟨gt, -, vt⟩ := Term.sym_ok hinp t okb ht
+    have okt := gt.ok okb
+    have g1t := ga.trans (gb.trans gt)
+    obtain ⟨eokt, cw⟩ := carry g1t eok1
+    cases y with
+    | const v =>
+      dsimp only at h5
+      split at h5
+      · cases h5
+      · rename_i hal
+        obtain ⟨q, hq, h6⟩ := Option.bind_eq_some_iff.1 h5
+        obtain ⟨σ'', hbr, h7⟩ := Option.map_eq_some_iff.1 h6
+        simp only [Prod.mk.injEq] at h7
+        obtain ⟨rfl, rfl⟩ := h7
+        obtain ⟨c1, c2, c3, c4, -, c6, c7, c8⟩ := commit_ok (pc' := σ.pc) okt eokt
+        -- the condition's value
+        obtain ⟨oxa', exa⟩ := Sym.ok_ext (s0 := s0) (gb.trans gt).ext oxa
+        obtain ⟨oxb', exb⟩ := Sym.ok_ext (s0 := s0) gt.ext oxb
+        have rq := dirCond_res (s0 := s0) okt.nin hq oxa' oxb'
+        rw [← c4] at rq
+        obtain ⟨k1, k2, k3, k4, k5⟩ := branchTo_ok c1 rq hbr
+        refine ⟨k1, g1.le.trans (g1t.le.trans (c2.trans k2)), by rw [k3, c3, g1t.pcs, g1.pcs],
+          fun s ha hc hrom => ?_⟩
+        have hromc : RomOk cfg s0 (σt.commit w r σ.pc) := fun x hx => hrom x (by
+          obtain ⟨-, -, -, -, -, ⟨tr, htr⟩⟩ := k2; rw [htr]; exact List.mem_append_left _ hx)
+        have hromt : RomOk cfg s0 σt := fun x hx => hromc x (by rw [c7]; exact hx)
+        obtain ⟨hw, hs⟩ := ev s ha (g1t.romOk hromt)
+        obtain ⟨hw2, hs2⟩ := cw s hw hs
+        have aa := g1.agrees ha h
+        have ac := c8 m s (g1t.agrees aa ok1) hw2 hs2
+        have hb1 := bit_eq_one (k5 hc)
+        rw [c4, exa, exb, vxa s aa (gb.romOk (gt.romOk hromt)),
+          vxb s (ga.agrees aa ok1) (gt.romOk hromt)] at hb1
+        have hcd : op.cond (a.eval s) (b.eval s) = d := by
+          cases d
+          · simpa using hb1
+          · simpa using hb1
+        have hv : v = t.eval s := vt s ((ga.trans gb).agrees aa ok1) hromt
+        -- the machine's next state, from the state after the effects at the old pc
+        have hnext : (if op.cond (a.eval s) (b.eval s) then m.jumpTo s (t.eval s) else (m.apply s).nextPc) =
+            ((m.apply s).setPc σ.pc).setPc (if d then v else σ.pc + 4) := by
+          rw [hcd, ← hv]
+          cases d
+          · simp only [Bool.false_eq_true, ↓reduceIte, State.nextPc, State.setPc, Sem.apply_pc, ha.pc]
+          · simp only [Bool.true_and, Bool.not_eq_true'] at hal
+            simp only [↓reduceIte, Sem.jumpTo, show aligned4 v = true by
+              cases hv4 : aligned4 v
+              · exact absurd hv4 hal
+              · rfl, State.setPc]
+        rw [hnext, k4]
+        exact agrees_move ac c1 rq.1 ⟨rfl, fun r' => by simp; rfl, rfl, rfl, rfl, rfl⟩
+    | _ => simp at h5
+  · exact absurd hn hm
+  · simp at hl
+
+/-- **One instruction in the lifter** (`liftCore`, its meaning's `St.liftSem`): the invariant is
+kept, and at every machine state the old lifter state describes that fetches the instruction,
+with the new state's condition registers `1` and its read-only bytes the entry memory's, the
+new state describes the machine's next step. `liftSem_ok` through the bridge `sem_run`, and
+`liftEcall_ok` for the environment call. -/
 theorem liftCore_ok (hinp : inp = cfg.srcs.map (srcVal s0)) {σ σ' : St} {i : Instr} {dirs dirs' : List Bool}
     (h : OkInv cfg inp σ) (hl : liftCore cfg σ i dirs = some (σ', dirs')) :
     OkInv cfg inp σ' ∧ σ.Le σ' ∧ σ'.pcs = σ.pcs ∧
       ∀ s, Agrees s0 inp σ s → Fetched s i → (∀ q ∈ σ'.conds.toList, (σ'.b.vals inp).getD q 0 = 1) →
         RomOk cfg s0 σ' → Agrees s0 inp σ' (step s) := by
   unfold liftCore at hl
-  split at hl
-  · -- jal
-    rename_i rd imm
-    split at hl
-    · rename_i ht
-      simp only [Option.some.injEq, Prod.mk.injEq] at hl
-      obtain ⟨rfl, rfl⟩ := hl
-      have hr : Res (s0 := s0) inp σ.b (σ.b, .const (σ.pc + 4)) (σ.pc + 4) := Res.self trivial rfl
-      obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ.pc + imm.signExtend 64) h hr
-      refine ⟨k1, k2, wrTo_pcs .., fun s ha hf _ _ => ?_⟩
-      have he := step_jal hf (by rw [ha.pc]; exact ht)
-      rw [ha.pc] at he
-      exact wrTo_agrees ha h hr he
-    · simp at hl
-  · -- jalr
-    rename_i rd rs1 imm
-    split at hl
-    · rename_i c hc
-      split at hl
-      · rename_i ht
-        simp only [Option.some.injEq, Prod.mk.injEq] at hl
-        obtain ⟨rfl, rfl⟩ := hl
-        have hr : Res (s0 := s0) inp σ.b (σ.b, .const (σ.pc + 4)) (σ.pc + 4) := Res.self trivial rfl
-        obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := (c + imm.signExtend 64) &&& ~~~1) h hr
-        refine ⟨k1, k2, wrTo_pcs .., fun s ha hf _ _ => ?_⟩
-        have hx : s.reg rs1 = c := by rw [ha.regs rs1, hc]; rfl
-        have he := step_jalr hf (by rw [hx]; exact ht)
-        rw [ha.pc, hx] at he
-        exact wrTo_agrees ha h hr he
-      · simp at hl
-    · simp at hl
-  · -- branch
-    rename_i op rs1 rs2 imm
-    split at hl
-    · simp at hl
-    · rename_i d dirs''
-      obtain ⟨σ'', hb, he⟩ := Option.map_eq_some_iff.1 hl
-      simp only [Prod.mk.injEq] at he
-      obtain ⟨rfl, rfl⟩ := he
-      unfold St.branch at hb
-      split at hb
-      · simp at hb
-      · rename_i hal
-        obtain ⟨p, hp, hq⟩ := Option.bind_eq_some_iff.1 hb
-        have r := dirCond_res (s0 := s0) h.nin hp (h.regs rs1) (h.regs rs2)
-        obtain ⟨k1, k2, k3, k4, k5⟩ := branchTo_ok h r hq
-        refine ⟨k1, k2, k3, fun s ha hf hc _ => ?_⟩
-        have h1 := k5 hc
-        rw [← ha.regs, ← ha.regs] at h1
-        have hb1 := bit_eq_one h1
-        have hcd : op.cond (s.reg rs1) (s.reg rs2) = d := by
-          cases d
-          · simpa using hb1
-          · simpa using hb1
-        have hal' : d = true → aligned4 (σ.pc + imm.signExtend 64) = true := by
-          intro hd; subst hd
-          cases ha4 : aligned4 (σ.pc + imm.signExtend 64)
-          · exact absurd (by simp [ha4]) hal
-          · rfl
-        have hef := step_branch hf (fun hcnd => by rw [ha.pc]; exact hal' (by rw [← hcd]; exact hcnd))
-        rw [hcd, ha.pc] at hef
-        rw [k4]
-        exact agrees_move ha h r.1 hef
-  · -- load
-    rename_i op rd rs1 imm
-    split at hl
-    · rename_i c hc
-      obtain ⟨⟨σ1, y, d⟩, hb, hl2⟩ := Option.bind_eq_some_iff.1 hl
-      obtain ⟨p, hp, he⟩ := Option.map_eq_some_iff.1 hl2
-      simp only [Prod.mk.injEq] at he
-      obtain ⟨rfl, rfl⟩ := he
-      obtain ⟨e1, ⟨tr, htr⟩, hy, hload⟩ := bytesAt_ok hinp h (by cases op <;> decide) hb
-      have h1 : OkInv cfg inp σ1 := by rw [e1]; exact ok_roms h
-      have hb1 : σ1.b = σ.b := by rw [e1]
-      obtain ⟨p1, hp1, hp2⟩ := Option.bind_eq_some_iff.1 hp
-      rw [hb1] at hp1
-      have r1 := shr_res (s0 := s0) h.nin hp1 hy
-      have r2 := ext_res (s0 := s0) (r1.nin h.nin) hp2 r1.2.1
-      rw [r1.2.2] at r2
-      have r : Res (s0 := s0) inp σ1.b p (op.ext (y.val s0 (σ.b.vals inp) >>> (8 * d))) := by
-        rw [hb1]; exact Res.seq r1 r2
-      obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ1.pc + 4) h1 r
-      have le1 : σ.Le σ1 := by
-        rw [e1]; exact ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq rfl,
-          ⟨tr, by rw [← htr, e1]⟩⟩
-      have hpcs : σ1.pcs = σ.pcs := by rw [e1]
-      refine ⟨k1, le1.trans k2, by simp only [St.wr, wrTo_pcs, hpcs], fun s ha hf _ hrom => ?_⟩
-      have a1 : Agrees s0 inp σ1 s := by rw [e1]; exact agrees_roms ha
-      have hrom1 : RomOk cfg s0 σ1 := fun x hx => hrom x (by simpa [St.wr] using hx)
-      have he := step_load hf
-      have hx : s.reg rs1 = c := by rw [ha.regs rs1, hc]; rfl
-      rw [hx, hload s ha hrom1 op rfl, ha.pc] at he
-      have hpc1 : σ1.pc = σ.pc := by rw [e1]
-      rw [← hpc1] at he
-      exact wrTo_agrees a1 h1 r he
-    · simp at hl
-  · -- store
-    rename_i w rs1 rs2 imm
-    split at hl
-    · rename_i c hc
-      simp only [Option.some.injEq, Prod.mk.injEq] at hl
-      obtain ⟨rfl, rfl⟩ := hl
-      refine ⟨⟨h.nin, h.regs, fun e he => ?_, h.out, h.conds, h.pend⟩,
-        ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, fun r' hr' => ?_, ⟨[], by simp⟩⟩, rfl,
-        fun s ha hf _ _ => ?_⟩
-      · rcases List.mem_append.1 he with he | he
-        · exact h.log e (List.mem_filter.1 he).1
-        · rw [List.mem_singleton.1 he]; exact h.regs rs2
-      · by_cases hw : r'.within ⟨c + imm.signExtend 64, w, σ.rd rs2⟩ = true
-        · exact ⟨_, List.mem_append_right _ (List.mem_singleton_self _), hw⟩
-        · exact ⟨r', List.mem_append_left _ (List.mem_filter.2 ⟨hr', by simpa using hw⟩), within_refl r'⟩
-      · obtain ⟨hmem, hef⟩ := step_store hf
-        obtain ⟨hpc, hreg, -, hin, hout, hst⟩ := hef
-        have hx : s.reg rs1 = c := by rw [ha.regs rs1, hc]; rfl
-        refine ⟨hst ▸ ha.running, by rw [show (step s).pc = _ from hpc, ha.pc], fun r => ?_, ?_,
-          hin ▸ ha.input, hout ▸ ha.output⟩
-        · have := hreg r
-          rw [if_r0] at this
-          rw [show (step s).reg r = _ from this]; exact ha.regs r
-        · rw [hmem, hx, ha.mem, ha.regs rs2]
-          show _ = storeMem s0.mem _ (List.filter _ σ.log ++ [_])
-          rw [storeMem_drop, storeMem_append]; rfl
-    · simp at hl
-  · -- ecall
-    split at hl
-    · rename_i k hk
-      have h7 : ∀ s, Agrees s0 inp σ s → s.reg ABI.regA7 = k := fun s ha => by rw [ha.regs, hk]; rfl
-      split at hl
-      · rename_i hm; subst hm
-        simp only [Option.some.injEq, Prod.mk.injEq] at hl
-        obtain ⟨rfl, rfl⟩ := hl
-        refine ⟨⟨h.nin, h.regs, h.log, h.out, h.conds, h.pend⟩,
-          ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq (by simp), ⟨[], by simp⟩⟩, rfl,
-          fun s ha hf _ _ => ?_⟩
-        have hef := step_marker hf (h7 s ha)
-        rw [ha.pc] at hef
-        exact agrees_move (cs := σ.conds) ha h (B.Ext.refl _) hef
-      · split at hl
-        · rename_i hw; subst hw
-          split at hl
-          · rename_i f a n hf ha1 hn
-            split at hl
-            · rename_i hfn
-              obtain ⟨σ2, hw2, he⟩ := Option.map_eq_some_iff.1 hl
-              simp only [Prod.mk.injEq] at he
-              obtain ⟨rfl, rfl⟩ := he
-              obtain ⟨m1, m2, m3, m4, m5, m6, m7, m8, m9⟩ := writeOut_ok hinp n.toNat h hw2
-              obtain ⟨b1, c1, p1, q1, l1, r1⟩ := m2
-              refine ⟨⟨m1.nin, m1.regs, m1.log, m1.out, m1.conds, m1.pend⟩,
-                ⟨b1, by simpa using c1, by simpa using p1, by simpa using q1, by simpa using l1, by simpa using r1⟩,
-                m3, fun s ha hfe _ hrom => ?_⟩
-              have hs := step_write hfe (h7 s ha) (by rw [ha.regs, hf, hfn.1]; rfl)
-              have ha' := m9 s ha hrom
-              have ea : s.reg ABI.regA1 = a := by rw [ha.regs, ha1]; rfl
-              have en : s.reg ABI.regA2 = n := by rw [ha.regs, hn]; rfl
-              rw [hs, ea, en]
-              exact ⟨ha'.running, by simp [ha.pc], ha'.regs, ha'.mem, ha'.input, ha'.output⟩
-            · simp at hl
-          · simp at hl
-        · simp at hl
-    · simp at hl
-  · -- fence
-    simp only [Option.some.injEq, Prod.mk.injEq] at hl
-    obtain ⟨rfl, rfl⟩ := hl
-    refine ⟨⟨h.nin, h.regs, h.log, h.out, h.conds, h.pend⟩, ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[], by simp⟩, LogLe.of_eq (by simp), ⟨[], by simp⟩⟩, rfl,
-      fun s ha hf _ _ => ?_⟩
-    have hef := step_fence hf
-    rw [ha.pc] at hef
-    exact agrees_move (cs := σ.conds) ha h (B.Ext.refl _) hef
-  · -- an instruction that writes a register and falls through
-    obtain ⟨⟨rd, b', y⟩, ha', he⟩ := Option.map_eq_some_iff.1 hl
-    simp only [Prod.mk.injEq] at he
-    obtain ⟨rfl, rfl⟩ := he
-    -- a machine state whose registers are the lifter's, for the parts that do not depend on one
-    let s1 : State := ⟨σ.pc, fun r => (σ.rd r).val s0 (σ.b.vals inp), s0.mem, [], [], .running⟩
-    have hreg1 : RegsAgree s0 inp σ s1 := by
-      intro r
-      show (if r = 0 then 0 else (σ.rd r).val s0 (σ.b.vals inp)) = _
-      split
-      · rename_i hr; subst hr; rfl
-      · rfl
-    obtain ⟨v1, -, r1⟩ := alu_res (s := s1) h.nin h.regs hreg1 rfl ha'
-    obtain ⟨k1, k2⟩ := wrTo_ok (rd := rd) (pc' := σ.pc + 4) h r1
-    refine ⟨k1, k2, wrTo_pcs .., fun s ha hf _ _ => ?_⟩
-    obtain ⟨v, hv, r⟩ := alu_res h.nin h.regs ha.regs ha.pc ha'
-    have he := step_alu hf hv
-    rw [ha.pc] at he
-    exact wrTo_agrees ha h r he
+  by_cases hi : i = .ecall
+  · subst hi
+    obtain ⟨k1, k2, k3, k4⟩ := liftEcall_ok hinp h hl
+    exact ⟨k1, k2, k3, fun s ha hf _ hr => k4 s ha hf hr⟩
+  · have hm : (sem i).next ≠ .ecall := by
+      cases i with
+      | utype op => cases op <;> simp [sem]
+      | _ => simp_all [sem]
+    obtain ⟨k1, k2, k3, k4⟩ := liftSem_ok hinp hm h hl
+    refine ⟨k1, k2, k3, fun s ha hf hc hr => ?_⟩
+    rw [step_of_fetched hf, ← sem_run]
+    exact k4 s ha hc hr
+
+#assert_std_axioms Op1.sym_res Op2.sym_res Term.sym_ok effects_ok commit_ok liftEcall_ok liftSem_ok liftCore_ok
+
+end sem
+
+section inv
+variable {cfg : Cfg} {s0 : State} {inp : List Word}
 
 /-! ## Sums written lazily, branches on them pending -/
 
@@ -1400,7 +1734,7 @@ theorem lift_out {cfg : Cfg} {pc : Word} {n : Nat} {dirs : List Bool} {L : Lifte
     rw [hmem _ (Or.inr (Or.inr hy)), hp]; rfl
 
 #assert_std_axioms lift_sound lift_out liftN_sound liftInstr_ok liftCore_ok lazy_ok force_ok finish_ok chks_res
-  chk_sound addiw_offVal alu_res bytesAt_ok outByte_ok writeOut_ok load_storeMem_some load_storeMem_none
+  chk_sound addiw_offVal Op1.sym_res Op2.sym_res Term.sym_ok bytesAt_ok outByte_ok writeOut_ok load_storeMem_some load_storeMem_none
   add_res sub_res or_res and_res cond_res srliw_eq slliw_eq sraiw_eq sext_lo ext_res lookup_ok assemble_bits
   block_res bits_res
 

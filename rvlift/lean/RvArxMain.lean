@@ -18,12 +18,6 @@ open RvLift RvLift.Isa RvLift.Arx RvLift.Run
 open Dsig.Compiler.Arx (Op Prog encode)
 open Dsig.Compiler.SlabPlan (AVal Inst Tier)
 
-/-- The register an instruction writes. -/
-def writes : Instr → Option Reg
-  | .rtype _ d _ _ | .itype _ d _ _ | .shiftiop _ d _ _ | .rtypew _ d _ _ | .shiftiwop _ d _ _ | .addiw d _ _
-  | .utype _ d _ | .jal d _ | .jalr d _ _ | .load _ d _ _ | .mul _ d _ _ | .mulw _ d _ _ => some d
-  | _ => none
-
 structure Walk where
   srcs : Array Src := #[]
   written : Array Reg := #[]
@@ -54,7 +48,7 @@ def walk (e : Elf) (c : DCache) (known : Reg → Bool) (rom : UInt64 → Bool) :
       let a := s.reg rs1 + UInt64.ofBitVec (imm.signExtend 64)
       for k in List.range sw.bytes do w := { w with stored := w.stored.insert (a + k.toUInt64) }
     | _ => pure ()
-    if let some d := writes i then
+    if let some d := (sem i).writeReg then
       unless w.written.contains d do w := { w with written := w.written.push d }
     let s' := stepI c s
     if let .branch .. := i then w := { w with dirs := w.dirs.push (s'.pc != s.pc + 4) }

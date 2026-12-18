@@ -5,6 +5,7 @@ import RvLift.Isa.Exec
 import RvLift.Isa.MemLemmas
 import RvLift.Isa.DecodeLemmas
 import RvLift.Isa.StepLemmas
+import RvLift.Isa.Sem
 import RvLift.Run.Word
 import RvLift.Run.Mem
 import RvLift.Run.Machine
