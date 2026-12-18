@@ -516,7 +516,7 @@ Who discharges each hypothesis:
 * `hx`: the circuit's bit checks (`Secp256k1.slotBit_le_one`); `hx'`: the binary side's bits.
 * `hS`, `hμ`: the verifier's checks of the revealed sums (`parity_link::check_sums`: each at
   most `bound k`, and their parities the MACs the binary side's verifier holds).
-* `hP`: `bound_lt_secpP` for `k ≤ 14`, or the field's characteristic above the bound.
+* `hP`: `bound_lt_secpP` for `k ≤ 17`, or the field's characteristic above the bound.
 * `hopen`: the opening of `V_D` (BaseFold, with the GKR's claim `w_G`, `c_G`). -/
 theorem link_claim_sound {K : Type} [Lean.Grind.Field K] [DecidableEq K] {P : Nat} [Lean.Grind.IsCharP K P]
     (univ : List G) (hnd : univ.Nodup) (univK : List K) (hndK : univK.Nodup) (k Rn : Nat)
@@ -688,7 +688,7 @@ def SecpPlaced (lc L n : Nat) (V : Nat → K) (input : Nat → K) : Prop :=
 theorem p_eq_secpP : p = secpP := by decide
 
 /-- **The secp256k1 sidecar's parity link, from the opening**: `n` copies at link positions
-`2^11 c + s`, `2^lc` copy blocks (`k = lc + 4 ≤ 14`), in `2^L` committed slots. If the batch holds
+`2^11 c + s`, `2^lc` copy blocks (`k = lc + 4 ≤ 17`: the revealed sums fit in 128 bits, `bound_lt_two128`), in `2^L` committed slots. If the batch holds
 with every copy's slot `0` one, `V_D` holds the copies' slots, the verifier's checks pass and the
 opening proves the `γ'`-batched claim, then the copies are `Linked` to the binary side's
 integers `vals`, or a challenge lies in one of the counted sets of `link_claim_sound`.
@@ -698,7 +698,7 @@ Who discharges each hypothesis: `h`, `hones` the GKR and the slot-0 pins
 `hfit`, `hn` the shape (`ParityShape::new`, `InputLayout::new`, `Sidecar::build`); the rest as in
 `link_claim_sound`, with the binary side's bits `linkBit vals n`. -/
 theorem secp256k1_link_sound (univ : List G) (hnd : univ.Nodup) (univK : List K) (hndK : univK.Nodup)
-    (lc L n Rn : Nat) (hlc : lc ≤ 10) (hfit : inSize * 2 ^ lc < 2 ^ L) (hn0 : 0 < n) (hn : n ≤ 2 ^ lc)
+    (lc L n Rn : Nat) (hlc : lc ≤ 13) (hfit : inSize * 2 ^ lc < 2 ^ L) (hn0 : 0 < n) (hn : n ≤ 2 ^ lc)
     (A : List (List G)) (hA : A ∈ prodN (prodN univ (lc + 4 + 1)) Rn)
     (γ : List K) (hγ : γ ∈ prodN univK (128 * Rn)) (γ' : K) (hγ' : γ' ∈ univK)
     {input : Nat → K} (h : (stack n circuit circuit.lgStride).Holds input)
@@ -850,7 +850,7 @@ copies are `Linked` to the binary side's integers, or the MAC challenge lies in 
 `((k+1) 2^(128 k))^R` of the `2^(128 (k+1) R)` (`k = lc + 4`), or `γ` or `γ'` in the counted sets of
 `link_claim_sound`. Who discharges each hypothesis: as in `secp256k1_link_sound`. -/
 theorem secp256k1_link_sound_gf128 (univK : List K) (hndK : univK.Nodup)
-    (lc L n Rn : Nat) (hlc : lc ≤ 10) (hfit : inSize * 2 ^ lc < 2 ^ L) (hn0 : 0 < n) (hn : n ≤ 2 ^ lc)
+    (lc L n Rn : Nat) (hlc : lc ≤ 13) (hfit : inSize * 2 ^ lc < 2 ^ L) (hn0 : 0 < n) (hn : n ≤ 2 ^ lc)
     (A : List (List GF2_128)) (hA : A ∈ prodN (prodN GF2_128.elems (lc + 4 + 1)) Rn)
     (γ : List K) (hγ : γ ∈ prodN univK (128 * Rn)) (γ' : K) (hγ' : γ' ∈ univK)
     {input : Nat → K} (h : (stack n circuit circuit.lgStride).Holds input)

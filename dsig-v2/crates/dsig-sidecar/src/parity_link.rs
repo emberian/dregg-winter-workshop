@@ -48,10 +48,14 @@ pub const fn reps(profile: CircleP256Profile) -> usize {
     }
 }
 
-/// `2^7 · 129^k`, the bound on every sum `S_c` (`ParityLink.lift_sum_le`); below `2^105` for
-/// `k ≤ 14`, so far below the sidecar's primes (`ParityLink.bound_lt_secpP`).
+/// The largest `k` (`2^(7 + k)` link positions) whose sums fit the `u128` they are sent in:
+/// `2^7 · 129^17 < 2^128 ≤ 2^7 · 129^18` (`ParityLink.bound_lt_two128`). The sidecar's primes
+/// would allow far more (`ParityLink.bound_lt_secpP`); the sums' width is what binds.
+pub const MAX_K: usize = 17;
+
+/// `2^7 · 129^k`, the bound on every sum `S_c` (`ParityLink.lift_sum_le`), for `k ≤ MAX_K`.
 pub fn sum_bound(k: usize) -> u128 {
-    assert!(k <= 14, "at most 2^21 positions");
+    assert!(k <= MAX_K, "at most 2^24 positions");
     (0..k).fold(1u128 << 7, |b, _| b * 129)
 }
 
@@ -69,7 +73,7 @@ pub struct ParityShape {
 impl ParityShape {
     pub fn new(profile: CircleP256Profile, log_block: usize, log_copies: usize, n: usize, link_start: usize, link_count: usize) -> Option<Self> {
         let d = log_block + log_copies;
-        if !(7..=21).contains(&d) || link_count == 0 || link_start + link_count > 1usize << log_block || n > 1usize << log_copies {
+        if !(7..=7 + MAX_K).contains(&d) || link_count == 0 || link_start + link_count > 1usize << log_block || n > 1usize << log_copies {
             return None;
         }
         Some(Self { reps: reps(profile), k: d - 7, log_block, n, link_start, link_end: link_start + link_count })
