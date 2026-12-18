@@ -7,8 +7,12 @@
 // words gathered from the sub-slot segments, its registers evaluated op by op in the slots the host
 // allocated them (Rows::device_program: a register's slot is reused after its last read), held in
 // shared memory, and the A and B words of every constraint written at [g kp + advice index] of each
-// side. An op's advice word is gathered from the segments while the op before it runs. Words of a
-// side a constraint does not have stay as they are (the host zeroes the output).
+// side. Words of a side a constraint does not have stay as they are (the host zeroes the output).
+//
+// A group's ops are one dependent chain and the dispatch has few groups, so the time is the chain's
+// latency: the ops run in batches of BATCH, and the segment words of the next batch's advice words
+// are loaded while the current batch runs (raw 64-bit words, the bits taken out when an op reads
+// them), so no op waits on memory; a `lin` op reads its terms four at a time.
 //
 // Bindings: 0 program, 1 segments (sub-slot A words then sub-slot B words, 2 uint a word), 2 out (A
 // words then B words, 2 uint a word).
@@ -16,6 +20,8 @@
 
 #define MAX_SLOTS 120u
 #define LANES 32u
+#define BATCH 8u
+#define NONE 0x00FFFFFFu
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -32,28 +38,27 @@ layout(push_constant) uniform Push {
 
 shared uint64_t sh_slot[MAX_SLOTS * LANES];
 
+uint g;
+uint lane;
+uint w;
+uint per;
+uint sa;
+uint sb;
+uint64_t lo;
+uint places_at;
+
 uint64_t word64(uint at) {
     return uint64_t(prog[at]) | (uint64_t(prog[at + 1u]) << 32);
 }
 
-// An op record (Rows::device_program).
-struct Rec {
-    uint head;
-    uint at;
-    uint i;
-    uint j;
-    uint k;
-    uint64_t c;
-    uint64_t d;
-};
-
-Rec load_rec(uint rec) {
-    return Rec(prog[rec], prog[rec + 1u], prog[rec + 2u], prog[rec + 3u], prog[rec + 4u], word64(rec + 5u), word64(rec + 7u));
+// The first segment word of instance g per + h's sub-slot A or B.
+uint seg_word(bool in_b, uint h) {
+    return (in_b ? pc.seg_b_at : 0u) + (((g * per + h) << (in_b ? sb : sa)) >> 6);
 }
 
-// Slot word k (an input or advice word) of group g's instances, as a row word.
-uint64_t gather(uint k, uint g, uint w, uint per, uint sa, uint sb, uint64_t lo) {
-    uint pl = prog[16u + k];
+// Slot word k of group g's instances as a row word, gathered at once (any width).
+uint64_t gather(uint k) {
+    uint pl = prog[places_at + k];
     bool in_b = (pl >> 31) != 0u;
     uint bit = pl & 0x7FFFFFFFu;
     uint64_t v = 0ul;
@@ -65,99 +70,166 @@ uint64_t gather(uint k, uint g, uint w, uint per, uint sa, uint sb, uint64_t lo)
     return v;
 }
 
+// Slot word k's raw segment words for per <= 2 (a w-bit word at a multiple of w never straddles
+// two segment words; main takes this path only when sub-slots start at multiples of 64 bits).
+void load_raw(uint k, out uint64_t r0, out uint64_t r1) {
+    uint pl = prog[places_at + k];
+    bool in_b = (pl >> 31) != 0u;
+    uint at = (pl & 0x7FFFFFFFu) >> 6;
+    r0 = segs[seg_word(in_b, 0u) + at];
+    r1 = per == 2u ? segs[seg_word(in_b, 1u) + at] : 0ul;
+}
+
+uint64_t from_raw(uint k, uint64_t r0, uint64_t r1) {
+    uint s = prog[places_at + k] & 63u;
+    uint64_t v = (r0 >> s) & lo;
+    return per == 2u ? v | (((r1 >> s) & lo) << 32) : v;
+}
+
+// The place index of op n's advice word (a valid place when it has none: its value is not read).
+uint advice_place(uint ops_at, uint inputs, uint n_ops, uint n) {
+    uint at = prog[ops_at + 10u * min(n, n_ops - 1u) + 1u];
+    return inputs + (at == NONE ? 0u : at);
+}
+
+uint64_t slot(uint s) {
+    return sh_slot[s * LANES + lane];
+}
+
+uint64_t lin_term(uint th, uint tk, uint64_t m, uint64_t x) {
+    uint tkind = th >> 24;
+    if (tkind == 0u) return x;
+    if (tkind == 1u) return ((x >> tk) & m) | ((x << (w - tk)) & ~m);
+    if (tkind == 2u) return (x >> tk) & m;
+    return (x << tk) & m;
+}
+
+void run_op(uint rec, uint64_t adv, uint64_t shl1, uint64_t top, uint64_t one, uint terms_at, uint out_g) {
+    uint head = prog[rec];
+    uint kind = head & 0xFFu;
+    uint dst = head >> 8;
+    uint at = prog[rec + 1u];
+    uint i = prog[rec + 2u];
+    uint j = prog[rec + 3u];
+    uint k = prog[rec + 4u];
+    uint64_t c = word64(rec + 5u);
+    uint64_t res = 0ul;
+    if (kind == 0u || kind == 1u || kind == 5u || kind == 6u) {
+        // A sum x + y (y a register, the constant, or !y with a carry of one into bit 0).
+        uint64_t x = slot(i);
+        uint64_t y = kind == 1u ? c : slot(j);
+        uint64_t l1 = (adv << 1) & shl1;
+        uint64_t cin = 0ul;
+        if (kind >= 5u) {
+            y = ~y;
+            cin = one;
+        }
+        uint64_t xa = x ^ l1 ^ cin;
+        uint64_t yb = y ^ l1 ^ cin;
+        res = kind == 6u ? (((adv >> (w - 1u)) & one) ^ one) : (xa ^ y);
+        outw[out_g + at] = xa;
+        outw[pc.out_b_at + out_g + at] = yb;
+    } else if (kind == 2u) {
+        res = c;
+        for (uint t = i; t < j; t += 4u) {
+            uint th[4];
+            uint tk[4];
+            uint64_t tm[4];
+            uint64_t x[4];
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                uint tr = terms_at + 4u * min(t + q, j - 1u);
+                th[q] = prog[tr];
+                tk[q] = prog[tr + 1u];
+                tm[q] = word64(tr + 2u);
+                x[q] = slot(th[q] & 0x00FFFFFFu);
+            }
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                if (t + q < j) res ^= lin_term(th[q], tk[q], tm[q], x[q]);
+            }
+        }
+    } else if (kind == 3u) {
+        uint64_t xi = slot(i);
+        uint64_t xj = slot(j);
+        res = adv ^ slot(k);
+        outw[out_g + at] = xi;
+        outw[pc.out_b_at + out_g + at] = xj;
+    } else if (kind == 4u) {
+        res = adv;
+    } else if (kind == 7u) {
+        res = slot(i) & c;
+    } else {
+        uint64_t x = slot(i);
+        res = ((x >> k) & c) | (((x & top) >> (w - 1u)) * word64(rec + 7u));
+    }
+    if (dst != NONE) sh_slot[dst * LANES + lane] = res;
+}
+
 void main() {
-    uint g = gl_GlobalInvocationID.x;
-    uint lane = gl_LocalInvocationID.x;
+    g = gl_GlobalInvocationID.x;
+    lane = gl_LocalInvocationID.x;
     if (g >= pc.groups) return;
-    uint w = prog[0];
+    w = prog[0];
     uint inputs = prog[1];
     uint n_ops = prog[3];
     uint kp = prog[5];
-    uint sa = prog[6];
-    uint sb = prog[7];
+    sa = prog[6];
+    sb = prog[7];
     uint64_t shl1 = word64(8u);
     uint64_t top = word64(10u);
     uint64_t one = word64(12u);
     uint ops_at = prog[14];
     uint terms_at = prog[15];
-    uint per = 64u / w;
-    uint64_t lo = w == 64u ? ~0ul : ((1ul << w) - 1ul);
+    per = 64u / w;
+    lo = w == 64u ? ~0ul : ((1ul << w) - 1ul);
+    places_at = 16u;
     uint places = inputs + prog[2];
-    const uint NONE = 0x00FFFFFFu;
+    uint out_g = g * kp;
 
-    for (uint k = 0u; k < inputs; ++k) {
-        uint sl = prog[16u + places + k];
-        if (sl != NONE) sh_slot[sl * LANES + lane] = gather(k, g, w, per, sa, sb, lo);
+    if (per > 2u || sa < 6u || (sb != 0u && sb < 6u)) {
+        // Narrow words or sub-slots: each op gathers its advice word when it runs.
+        for (uint k = 0u; k < inputs; ++k) {
+            uint sl = prog[16u + places + k];
+            if (sl != NONE) sh_slot[sl * LANES + lane] = gather(k);
+        }
+        for (uint n = 0u; n < n_ops; ++n) {
+            uint rec = ops_at + 10u * n;
+            uint at = prog[rec + 1u];
+            run_op(rec, at != NONE ? gather(inputs + at) : 0ul, shl1, top, one, terms_at, out_g);
+        }
+        return;
     }
 
-    uint out_g = g * kp;
-    // The next op's record and advice word are read while the current op runs.
+    for (uint k0 = 0u; k0 < inputs; k0 += BATCH) {
+        uint64_t r0[BATCH];
+        uint64_t r1[BATCH];
+        [[unroll]] for (uint b = 0u; b < BATCH; ++b) load_raw(min(k0 + b, inputs - 1u), r0[b], r1[b]);
+        [[unroll]] for (uint b = 0u; b < BATCH; ++b) {
+            uint k = k0 + b;
+            if (k < inputs) {
+                uint sl = prog[16u + places + k];
+                if (sl != NONE) sh_slot[sl * LANES + lane] = from_raw(k, r0[b], r1[b]);
+            }
+        }
+    }
     if (n_ops == 0u) return;
-    Rec nxt = load_rec(ops_at);
-    uint64_t adv_next = nxt.at != NONE ? gather(inputs + nxt.at, g, w, per, sa, sb, lo) : 0ul;
-    for (uint n = 0u; n < n_ops; ++n) {
-        Rec r = nxt;
-        uint64_t adv = adv_next;
-        if (n + 1u < n_ops) {
-            nxt = load_rec(ops_at + 10u * (n + 1u));
-            adv_next = nxt.at != NONE ? gather(inputs + nxt.at, g, w, per, sa, sb, lo) : 0ul;
-        }
-        uint kind = r.head & 0xFFu;
-        uint dst = r.head >> 8;
-        uint at = r.at;
-        uint i = r.i;
-        uint j = r.j;
-        uint k = r.k;
-        uint64_t c = r.c;
-        uint64_t res = 0ul;
-        if (kind == 0u || kind == 1u || kind == 5u || kind == 6u) {
-            // A sum x + y (y a register, the constant, or !y with a carry of one into bit 0).
-            uint64_t x = sh_slot[i * LANES + lane];
-            uint64_t l1 = (adv << 1) & shl1;
-            uint64_t y = kind == 1u ? c : sh_slot[j * LANES + lane];
-            uint64_t cin = 0ul;
-            if (kind >= 5u) {
-                y = ~y;
-                cin = one;
+
+    uint64_t c0[BATCH];
+    uint64_t c1[BATCH];
+    [[unroll]] for (uint b = 0u; b < BATCH; ++b) load_raw(advice_place(ops_at, inputs, n_ops, b), c0[b], c1[b]);
+    for (uint n0 = 0u; n0 < n_ops; n0 += BATCH) {
+        uint64_t n0w[BATCH];
+        uint64_t n1w[BATCH];
+        [[unroll]] for (uint b = 0u; b < BATCH; ++b) load_raw(advice_place(ops_at, inputs, n_ops, n0 + BATCH + b), n0w[b], n1w[b]);
+        [[unroll]] for (uint b = 0u; b < BATCH; ++b) {
+            uint n = n0 + b;
+            if (n < n_ops) {
+                uint64_t adv = from_raw(advice_place(ops_at, inputs, n_ops, n), c0[b], c1[b]);
+                run_op(ops_at + 10u * n, adv, shl1, top, one, terms_at, out_g);
             }
-            uint64_t xa = x ^ l1 ^ cin;
-            uint64_t yb = y ^ l1 ^ cin;
-            res = kind == 6u ? (((adv >> (w - 1u)) & one) ^ one) : (xa ^ y);
-            outw[out_g + at] = xa;
-            outw[pc.out_b_at + out_g + at] = yb;
-        } else if (kind == 2u) {
-            res = c;
-            for (uint t = i; t < j; ++t) {
-                uint tr = terms_at + 4u * t;
-                uint th = prog[tr];
-                uint tk = prog[tr + 1u];
-                uint64_t m = word64(tr + 2u);
-                uint64_t x = sh_slot[(th & 0x00FFFFFFu) * LANES + lane];
-                uint tkind = th >> 24;
-                if (tkind == 0u) {
-                    res ^= x;
-                } else if (tkind == 1u) {
-                    res ^= ((x >> tk) & m) | ((x << (w - tk)) & ~m);
-                } else if (tkind == 2u) {
-                    res ^= (x >> tk) & m;
-                } else {
-                    res ^= (x << tk) & m;
-                }
-            }
-        } else if (kind == 3u) {
-            uint64_t xi = sh_slot[i * LANES + lane];
-            uint64_t xj = sh_slot[j * LANES + lane];
-            res = adv ^ sh_slot[k * LANES + lane];
-            outw[out_g + at] = xi;
-            outw[pc.out_b_at + out_g + at] = xj;
-        } else if (kind == 4u) {
-            res = adv;
-        } else if (kind == 7u) {
-            res = sh_slot[i * LANES + lane] & c;
-        } else {
-            uint64_t x = sh_slot[i * LANES + lane];
-            res = ((x >> k) & c) | (((x & top) >> (w - 1u)) * r.d);
         }
-        if (dst != NONE) sh_slot[dst * LANES + lane] = res;
+        [[unroll]] for (uint b = 0u; b < BATCH; ++b) {
+            c0[b] = n0w[b];
+            c1[b] = n1w[b];
+        }
     }
 }
