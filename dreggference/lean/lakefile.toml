@@ -17,7 +17,7 @@ path = "../../panzk/lean"
 [[require]]
 name = "jaune"
 git = "https://github.com/emberian/jaune.git"
-rev = "cdd80ef4cb264a75f07387081739cee7dac20b02"
+rev = "cbe7ff08e61866053c4d665bd0177b331310cd59"
 
 # trjitt: the Lean to Solana bytecode compiler; Dreggference.Evm.Weth9Solana imports its WETH9
 # transfer program (Trjitt.Compile.WethSpec).

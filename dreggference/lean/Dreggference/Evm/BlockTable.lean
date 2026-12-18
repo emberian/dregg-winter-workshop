@@ -243,7 +243,7 @@ theorem memValid_of_valid (before after : List (Key × Val)) (ops : List (List R
 /-- **Fewer reads keep memory valid**: a trace whose reads are among another's, with the same
 writes, is valid wherever the other is. -/
 theorem memValid_of_sub : ∀ (cur : List (Key × Val)) (t t' : List (List (Key × Val) × List (Key × Val))),
-    List.Forall₂ (fun x y => (∀ e ∈ x.1, e ∈ y.1) ∧ x.2 = y.2) t t' → MemValid cur t' → MemValid cur t
+    Jaune.List.Forall₂ (fun x y => (∀ e ∈ x.1, e ∈ y.1) ∧ x.2 = y.2) t t' → MemValid cur t' → MemValid cur t
   | _, [], [], _, _ => trivial
   | cur, (rs, ws) :: t, (rs', ws') :: t', .cons ⟨hsub, hw⟩ hrest, ⟨hr, hm⟩ => by
     simp only at hw
