@@ -292,7 +292,7 @@ impl ProductSums {
     unsafe fn block_sums_512(&self, s: &mut Scratch, bs: &[&Block]) {
         unsafe {
             let n_active = self.matrices.len();
-            self.stage(bs, &mut s.staged, n_active);
+            self.stage_512(bs, &mut s.staged, n_active);
             self.accumulate_512::<5>(&s.staged, n_active, &mut s.acc);
             to_bytes(&s.acc, &mut s.out);
         }
@@ -305,7 +305,7 @@ impl ProductSums {
     pub(crate) unsafe fn block_sums_narrow_512(&self, s: &mut Scratch, bs: &[&Block]) {
         unsafe {
             let n_active = self.matrices.len();
-            self.stage(bs, &mut s.staged, n_active);
+            self.stage_512(bs, &mut s.staged, n_active);
             self.accumulate_512::<3>(&s.staged, n_active, &mut s.acc);
             to_bytes(&s.acc, &mut s.out);
         }
@@ -339,6 +339,47 @@ impl ProductSums {
                             words[b] = bs[b][j];
                         }
                         values[x][k] = evaluate(&words);
+                    }
+                }
+                for x in 0..5 {
+                    if mask >> x & 1 == 1 {
+                        assert!(a < n_active, "one staged column per active lane byte");
+                        stage_lane_byte(&values[x], &values[(x + 1) % 5], &values[(x + 2) % 5], staged.as_mut_ptr(), a, n_active);
+                        a += 1;
+                    }
+                }
+            }
+            assert_eq!(a, n_active, "every active lane byte staged");
+        }
+    }
+
+    /// [`Self::stage`] on 512-bit registers: a lane's eight positions of the eight blocks are eight
+    /// loads, and an 8x8 transpose of their quadwords in registers gives each position's eight
+    /// words, where the 256-bit tier gathers them a word at a time through memory.
+    #[inline(always)]
+    unsafe fn stage_512(&self, bs: &[&Block], staged: &mut [V], n_active: usize) {
+        unsafe {
+            assert!(staged.len() >= STAGED * n_active && bs.len() == 8);
+            let zero = _mm256_setzero_si256();
+            let mut values = [[[zero; POINTS]; 8]; 5];
+            let mut a = 0;
+            for &(y, zb, mask) in &self.row_bytes {
+                let (y, zb) = (y as usize, zb as usize);
+                for x in 0..5 {
+                    let j0 = 64 * (x + 5 * y) + 8 * zb;
+                    let rows = [
+                        _mm512_loadu_si512(bs[0].as_ptr().add(j0).cast()),
+                        _mm512_loadu_si512(bs[1].as_ptr().add(j0).cast()),
+                        _mm512_loadu_si512(bs[2].as_ptr().add(j0).cast()),
+                        _mm512_loadu_si512(bs[3].as_ptr().add(j0).cast()),
+                        _mm512_loadu_si512(bs[4].as_ptr().add(j0).cast()),
+                        _mm512_loadu_si512(bs[5].as_ptr().add(j0).cast()),
+                        _mm512_loadu_si512(bs[6].as_ptr().add(j0).cast()),
+                        _mm512_loadu_si512(bs[7].as_ptr().add(j0).cast()),
+                    ];
+                    let t = transpose_8x8_qwords(&rows);
+                    for k in 0..8 {
+                        values[x][k] = evaluate_halves(_mm512_castsi512_si256(t[k]), _mm512_extracti64x4_epi64::<1>(t[k]));
                     }
                 }
                 for x in 0..5 {
@@ -464,10 +505,16 @@ unsafe fn to_bytes(acc: &[V], out: &mut [[u8; WEIGHT_BYTES]]) {
 /// `i`, pack `16 s + 8 l + u` at byte `16 l + 8 s + u`.
 #[inline(always)]
 unsafe fn evaluate(words: &[u64; 8]) -> [V; POINTS] {
+    unsafe { evaluate_halves(_mm256_loadu_si256(words.as_ptr().cast()), _mm256_loadu_si256(words.as_ptr().add(4).cast())) }
+}
+
+/// [`evaluate`] of the words of blocks `0..4` in `lo` and `4..8` in `hi`.
+#[inline(always)]
+unsafe fn evaluate_halves(lo: V, hi: V) -> [V; POINTS] {
     unsafe {
         let split = _mm256_loadu_si256(SPLIT.as_ptr().cast());
-        let w0 = _mm256_shuffle_epi8(_mm256_loadu_si256(words.as_ptr().cast()), split);
-        let w1 = _mm256_shuffle_epi8(_mm256_loadu_si256(words.as_ptr().add(4).cast()), split);
+        let w0 = _mm256_shuffle_epi8(lo, split);
+        let w1 = _mm256_shuffle_epi8(hi, split);
         let (low, high) = (_mm256_unpacklo_epi64(w0, w1), _mm256_unpackhi_epi64(w0, w1));
         let mut out = [_mm256_setzero_si256(); POINTS];
         for i in 0..POINTS {
@@ -477,6 +524,46 @@ unsafe fn evaluate(words: &[u64; 8]) -> [V; POINTS] {
             );
         }
         out
+    }
+}
+
+/// The 8x8 transpose of quadwords: quadword `b` of output `k` is quadword `k` of input `b`.
+#[inline(always)]
+unsafe fn transpose_8x8_qwords(r: &[__m512i; 8]) -> [__m512i; 8] {
+    unsafe {
+        // Pairs within 128-bit lanes, then lanes of four, then halves.
+        let a: [__m512i; 8] = [
+            _mm512_unpacklo_epi64(r[0], r[1]),
+            _mm512_unpackhi_epi64(r[0], r[1]),
+            _mm512_unpacklo_epi64(r[2], r[3]),
+            _mm512_unpackhi_epi64(r[2], r[3]),
+            _mm512_unpacklo_epi64(r[4], r[5]),
+            _mm512_unpackhi_epi64(r[4], r[5]),
+            _mm512_unpacklo_epi64(r[6], r[7]),
+            _mm512_unpackhi_epi64(r[6], r[7]),
+        ];
+        // `b[0]`: qwords 0 and 4 of inputs 0..4; `b[1]`: 2 and 6; `b[2]`: 1 and 5; `b[3]`: 3 and 7;
+        // `b[4..8]` the same of inputs 4..8.
+        let b: [__m512i; 8] = [
+            _mm512_shuffle_i64x2::<0x88>(a[0], a[2]),
+            _mm512_shuffle_i64x2::<0xdd>(a[0], a[2]),
+            _mm512_shuffle_i64x2::<0x88>(a[1], a[3]),
+            _mm512_shuffle_i64x2::<0xdd>(a[1], a[3]),
+            _mm512_shuffle_i64x2::<0x88>(a[4], a[6]),
+            _mm512_shuffle_i64x2::<0xdd>(a[4], a[6]),
+            _mm512_shuffle_i64x2::<0x88>(a[5], a[7]),
+            _mm512_shuffle_i64x2::<0xdd>(a[5], a[7]),
+        ];
+        [
+            _mm512_shuffle_i64x2::<0x88>(b[0], b[4]),
+            _mm512_shuffle_i64x2::<0x88>(b[2], b[6]),
+            _mm512_shuffle_i64x2::<0x88>(b[1], b[5]),
+            _mm512_shuffle_i64x2::<0x88>(b[3], b[7]),
+            _mm512_shuffle_i64x2::<0xdd>(b[0], b[4]),
+            _mm512_shuffle_i64x2::<0xdd>(b[2], b[6]),
+            _mm512_shuffle_i64x2::<0xdd>(b[1], b[5]),
+            _mm512_shuffle_i64x2::<0xdd>(b[3], b[7]),
+        ]
     }
 }
 

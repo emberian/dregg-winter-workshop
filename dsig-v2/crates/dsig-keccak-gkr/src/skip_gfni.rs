@@ -474,16 +474,21 @@ unsafe fn residues_256(half: &[u64], out: &mut [u64; PADDED]) {
     unsafe { residues::<Avx2>(half, out) }
 }
 
-/// Per-task scratch: the residue sums of each half (`2 R SLOTS` registers) and the cofactors.
+/// Per-task scratch: the residue sums of each half (`2 R SLOTS` registers), the cofactors, and the
+/// group's bytes transposed once for every register of points (`BYTES` quadwords).
 pub(crate) struct Scratch {
     acc: Vec<u64>,
     values: Vec<u64>,
+    bytes: Vec<u64>,
 }
+
+/// Quadwords of a group's transposed bytes: 32 for each of the 25 lanes' eight octets of positions.
+const BYTES: usize = 25 * 8 * 32;
 
 impl Scratch {
     pub(crate) fn new() -> Self {
         // Registers of the widest tier, as quadwords.
-        Self { acc: vec![0; 2 * SLOTS * PADDED], values: vec![0; 9 * GROUP * PADDED] }
+        Self { acc: vec![0; 2 * SLOTS * PADDED], values: vec![0; 9 * GROUP * PADDED], bytes: vec![0; BYTES] }
     }
 }
 
@@ -532,18 +537,24 @@ unsafe fn group_sums_with<W: Width, const F: usize, const H: usize>(bs: &[&Block
         let acc = scratch.acc.as_mut_ptr();
         let values = scratch.values.as_mut_ptr();
         let lanes = W::LANES;
+        // Per octet `o = 8 lane + zo` of positions `64 lane + 8 zo + z`, at quadwords `32 o ..`:
+        // byte `z` of quadword `2 q + h` is byte `h` of pack `q` at position `z`. Transposed once,
+        // read by every register of points.
+        assert!(scratch.bytes.len() >= BYTES);
+        let tb = scratch.bytes.as_mut_ptr();
+        for o in 0..BYTES / 32 {
+            let j0 = 8 * o;
+            let out = &mut *tb.add(32 * o).cast::<[u64; 32]>();
+            W::transpose(&[bs[0][j0..].as_ptr(), bs[1][j0..].as_ptr(), bs[2][j0..].as_ptr(), bs[3][j0..].as_ptr()], out);
+        }
+        let tb = tb as *const u64;
+        let mut octets = [0usize; 5];
         // Register `m` of the points outermost: a pass over the group's rows touches only that
         // register's sums (2 SLOTS registers) and weights, which stay in the first-level cache.
-        let mut bytes = [[0u64; 32]; 5];
-        let mut octets = [0usize; 5];
         for m in 0..r {
             for y in 0..5 {
                 for zo in 0..8 {
-                    // Per `x`, the eight positions `64 (x + 5 y) + 8 zo + z`: byte `z` of quadword
-                    // `2 q + h` is byte `h` of pack `q` at position `z`.
                     for x in 0..5 {
-                        let j0 = 64 * (x + 5 * y) + 8 * zo;
-                        W::transpose(&[bs[0][j0..].as_ptr(), bs[1][j0..].as_ptr(), bs[2][j0..].as_ptr(), bs[3][j0..].as_ptr()], &mut bytes[x]);
                         octets[x] = 8 * (x + 5 * y) + zo;
                     }
                     let ev0 = W::load(EVAL[0].as_ptr().add(lanes * m));
@@ -557,7 +568,8 @@ unsafe fn group_sums_with<W: Width, const F: usize, const H: usize>(bs: &[&Block
                     for q in 0..GROUP {
                         let mut e = [W::splat(0); 5];
                         for x in 0..5 {
-                            e[x] = W::xor(W::map(W::splat(bytes[x][2 * q]), ev0), W::map(W::splat(bytes[x][2 * q + 1]), ev1));
+                            let b = tb.add(32 * octets[x] + 2 * q);
+                            e[x] = W::xor(W::map(W::splat(*b), ev0), W::map(W::splat(*b.add(1)), ev1));
                         }
                         // `e2 (w0 e1 + w1 e3) + e4 (w2 e3 + w3 e0) + e0 (w4 e1)`, per half: value `v`
                         // of pack `q` at register `(v GROUP + q)`.
