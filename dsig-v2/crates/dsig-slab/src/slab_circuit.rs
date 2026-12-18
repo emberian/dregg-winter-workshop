@@ -107,6 +107,7 @@ use dsig_binfield::pcs::BinPcsParams;
 use dsig_binfield::pcs_plan::Destination;
 use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
 use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_GATE_TABLE, turboshake256};
+use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::arx::{ArxCo, ArxError, ArxProgram, ArxProof};
@@ -1380,12 +1381,14 @@ impl LoadedSlabCircuit {
 
     fn extend(&self, witness: &[u64]) -> Vec<u64> {
         let mut ext = witness.to_vec();
-        ext.extend(self.projections.iter().map(|lin| lin.eval(witness)));
+        ext.extend(par::map_range(self.projections.len(), 1 << 10, |i| self.projections[i].eval(witness)));
         ext
     }
 
     /// Check `SlabCircuit.Sat pub_io witness` directly, naming the first failing constraint
-    /// (AND rows and reads by their position in `allAndRows` / `allShoutReads`).
+    /// (AND rows and reads by their position in `allAndRows` / `allShoutReads`). Each kind of
+    /// constraint is checked in parallel and the least failing index of the first kind that fails
+    /// is named, as a check in order would.
     pub fn check_witness(&self, pub_io: &[u64], witness: &[u64]) -> Result<(), SlabCircuitError> {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
@@ -1400,61 +1403,67 @@ impl LoadedSlabCircuit {
         let mut row_idx = 0usize;
         for blk in &self.system.blocks {
             let t_rows = blk.template_rows();
-            for inst in 0..blk.count {
-                for t in 0..t_rows {
-                    let [a, b, c] = blk.eval_instance_row(inst, t, &ext);
-                    if (a & b) ^ c != 0 {
-                        return Err(SlabCircuitError::AndRowUnsatisfied(row_idx));
-                    }
-                    row_idx += 1;
-                }
+            let failing = first_failing(blk.count * t_rows, 1 << 12, |r| {
+                let [a, b, c] = blk.eval_instance_row(r / t_rows, r % t_rows, &ext);
+                (a & b) ^ c == 0
+            });
+            if let Some(r) = failing {
+                return Err(SlabCircuitError::AndRowUnsatisfied(row_idx + r));
             }
+            row_idx += blk.count * t_rows;
         }
         let flat_and_rows = self.and_rows - row_idx;
-        for i in 0..flat_and_rows {
+        if let Some(i) = first_failing(flat_and_rows, 1 << 12, |i| {
             let [a, b, c] = self.system.eval_flat_row(i, &ext);
-            if (a & b) ^ c != 0 {
-                return Err(SlabCircuitError::AndRowUnsatisfied(row_idx + i));
-            }
+            (a & b) ^ c == 0
+        }) {
+            return Err(SlabCircuitError::AndRowUnsatisfied(row_idx + i));
         }
-        for (i, &[lhs, rhs, lo, hi]) in self.mul_slots.iter().enumerate() {
-            let prod = u128::from(ext[lo]) | (u128::from(ext[hi]) << 64);
-            if u128::from(ext[lhs]) * u128::from(ext[rhs]) != prod {
-                return Err(SlabCircuitError::MulRowUnsatisfied(i));
-            }
+        if let Some(i) = first_failing(self.mul_slots.len(), 1 << 12, |i| {
+            let [lhs, rhs, lo, hi] = self.mul_slots[i];
+            u128::from(ext[lhs]) * u128::from(ext[rhs]) == u128::from(ext[lo]) | (u128::from(ext[hi]) << 64)
+        }) {
+            return Err(SlabCircuitError::MulRowUnsatisfied(i));
         }
+        // Entry i of the sum order is the next row of its shape: its rank among the shape's entries.
         let mut next_in_shape = vec![0usize; self.sum_rows.len()];
-        for (i, &k) in self.sum_order.iter().enumerate() {
-            let (shape, rows) = &self.sum_rows[k];
+        let rank: Vec<usize> = self
+            .sum_order
+            .iter()
+            .map(|&k| {
+                next_in_shape[k] += 1;
+                next_in_shape[k] - 1
+            })
+            .collect();
+        if let Some(i) = first_failing(self.sum_order.len(), 1 << 10, |i| {
+            let (shape, rows) = &self.sum_rows[self.sum_order[i]];
             let rw = shape.row_words();
-            let row = &rows[next_in_shape[k] * rw..(next_in_shape[k] + 1) * rw];
-            next_in_shape[k] += 1;
-            let values: Vec<u64> = row.iter().map(|&w| ext[w as usize]).collect();
-            if !shape.holds(&values) {
-                return Err(SlabCircuitError::MulRowUnsatisfied(self.mul_slots.len() + i));
-            }
+            let values: Vec<u64> = rows[rank[i] * rw..(rank[i] + 1) * rw].iter().map(|&w| ext[w as usize]).collect();
+            shape.holds(&values)
+        }) {
+            return Err(SlabCircuitError::MulRowUnsatisfied(self.mul_slots.len() + i));
         }
-        for (i, rd) in self.reads.iter().enumerate() {
+        if let Some(i) = first_failing(self.reads.len(), 1 << 10, |i| {
+            let rd = &self.reads[i];
             let table = &self.tables[rd.table];
-            let ok = ext[rd.addr] >> table.addr_bits == 0
-                && (0..rd.vals.len()).all(|j| ext[rd.vals[j]] == table.entry(witness, ext[rd.addr] as usize, j));
-            if !ok {
-                return Err(SlabCircuitError::ShoutReadUnsatisfied(i));
-            }
+            ext[rd.addr] >> table.addr_bits == 0 && (0..rd.vals.len()).all(|j| ext[rd.vals[j]] == table.entry(witness, ext[rd.addr] as usize, j))
+        }) {
+            return Err(SlabCircuitError::ShoutReadUnsatisfied(i));
         }
         for (k, b) in self.arx.iter().enumerate() {
-            if let Some(i) = (0..b.instances.len()).find(|&i| !b.holds(witness, i)) {
+            if let Some(i) = first_failing(b.instances.len(), 1 << 6, |i| b.holds(witness, i)) {
                 return Err(SlabCircuitError::ArxUnsatisfied(k, i));
             }
         }
         for (k, b) in self.calls.iter().enumerate() {
             match b {
                 CallBlock::KeccakF(ports) => {
-                    for (i, p) in ports.iter().enumerate() {
+                    if let Some(i) = first_failing(ports.len(), 1 << 4, |i| {
+                        let p = &ports[i];
                         let state = keccak_f_of(witness, p);
-                        if p.out_words.iter().zip(state).any(|(&o, v)| witness[o] != v) {
-                            return Err(SlabCircuitError::CallUnsatisfied(k, i));
-                        }
+                        p.out_words.iter().zip(state).all(|(&o, v)| witness[o] == v)
+                    }) {
+                        return Err(SlabCircuitError::CallUnsatisfied(k, i));
                     }
                 }
             }
@@ -1562,8 +1571,11 @@ impl LoadedSlabCircuit {
         pub_io: &[u64],
         wiring: &mut Wiring,
     ) -> Result<InstanceCos<'_>, SlabCircuitError> {
+        let mut laps = crate::slab::PhaseTimer::start();
         let (word_co, mul_cos, shout_cos) = self.lower_base(layout, prefix, pub_io, wiring)?;
+        laps.lap("plan: word system, multipliers and lookups");
         let arx_cos = lower_arx(&[self], &[&word_co], layout, prefix, wiring)?;
+        laps.lap("plan: arx blocks");
         Ok((word_co, mul_cos, shout_cos, arx_cos))
     }
 
@@ -1856,10 +1868,14 @@ impl LoadedSlabCircuit {
     /// witness, so every coin drawn from `rng` afterwards (mask bank pads, uniform PCS padding
     /// words) is bound to the witness and a seed reused with another witness draws unrelated blinds.
     pub fn fill_table_words(&self, plan: &SlabCircuitPlan<'_>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Vec<u64> {
+        let mut laps = crate::slab::PhaseTimer::start();
         rng.rebind(PROVER_RNG_TAG, &[&self.digest50, statement], &[witness]);
+        laps.lap("table words: prover randomness bound to the witness");
         let mut data = vec![0u64; plan.layout.words()];
         self.fill_instance(&plan.layout, &plan.word_co, &plan.mul_cos, &plan.shout_cos, witness, rng, &mut data);
+        laps.lap("table words: words, multipliers and lookups");
         fill_arx_slots(&[self], &[witness], &plan.arx_cos, &plan.layout, &mut data);
+        laps.lap("table words: arx slots");
         data
     }
 
@@ -2249,6 +2265,11 @@ impl SlabCircuitTransparentProof {
 fn transparent_params(layout: &Layout, target: BinTarget, dest: Destination) -> Result<BinPcsParams, SlabCircuitError> {
     BinPcsParams::for_destination(layout.committed_vars(), target, dest)
         .map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))
+}
+
+/// The least `i < n` with `!holds(i)`, the indices checked in parallel.
+fn first_failing(n: usize, min_chunk: usize, holds: impl Fn(usize) -> bool + Sync) -> Option<usize> {
+    par::fold_range(n, min_chunk, || None, |found: Option<usize>, i| found.or_else(|| (!holds(i)).then_some(i)), |a, b| a.or(b))
 }
 
 /// Prove `circuit` on `witness` transparently at `target` with `dest`'s rows. Refuses an
