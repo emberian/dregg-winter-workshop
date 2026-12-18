@@ -5395,6 +5395,7 @@ impl SemVmProgram {
             eprint!("RV64 bits={bits} rate={rate} folds={folds:?} queries={} ", params.queries);
             let schedule = || SemZkSchedule {
                 profile,
+                dest: Destination::Offchain,
                 rows: vec![SmallTableRow::new(bits, rate, folds, last, 18)],
                 plan_table: false,
                 protocol: b"panzk-zkvm/sem-vm/rv64-test/v1",
@@ -7941,13 +7942,13 @@ mod tests {
         let shape = prog.compute_shape(&lie, true, false);
         // 1. Planting a forged lane into tail padding is refused immediately by tiled `Uniform`
         //    zero-padding enforcement at commitment time (`Padding`).
-        let forged_padded = prog.prove_zk_with_shape(&lie, &lie.statement, shape.clone(), None, SemZkSchedule::standard(profile, false), [6; 32], Some(&plant));
+        let forged_padded = prog.prove_zk_with_shape(&lie, &lie.statement, shape.clone(), None, SemZkSchedule::standard(profile, Destination::Offchain, false), [6; 32], Some(&plant));
         let err_pad = format!("{:?}", forged_padded.expect_err("a false statement was proved through planted padding"));
         assert!(err_pad.contains("Padding"), "{err_pad}");
         // 2. Without planted padding, `entry` and `regions` pass, and the hiding `exec_link`
         //    (`PointerLinkCo` under `run_hidden`) refuses the table when replaying its checks
         //    against the mask bank.
-        let forged = prog.prove_zk_with_shape(&lie, &lie.statement, shape, None, SemZkSchedule::standard(profile, false), [6; 32], None);
+        let forged = prog.prove_zk_with_shape(&lie, &lie.statement, shape, None, SemZkSchedule::standard(profile, Destination::Offchain, false), [6; 32], None);
         let err = format!("{:?}", forged.expect_err("a false statement was proved through an unconstrained lane"));
         assert!(err.contains("exec_link") && err.contains("Masks"), "{err}");
 
@@ -8001,7 +8002,7 @@ mod tests {
         let profile = BinZkProfile::Everyday80;
         let shape = prog.compute_shape(&exec, true, false);
         let prove = |tamper: Option<&dyn Fn(&Layout, &mut [u64])>| {
-            prog.prove_zk_with_shape(&exec, &exec.statement, shape.clone(), None, SemZkSchedule::standard(profile, false), [7; 32], tamper)
+            prog.prove_zk_with_shape(&exec, &exec.statement, shape.clone(), None, SemZkSchedule::standard(profile, Destination::Offchain, false), [7; 32], tamper)
         };
         let honest = prove(None).unwrap();
         prog.verify(&exec.statement, &honest, &SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain)).unwrap();
@@ -9327,7 +9328,7 @@ mod tests {
             words[base + 1] ^= 1 << 5;
         };
         let err = prog
-            .prove_zk_with_shape(&exec, &exec.statement, shape, None, SemZkSchedule::standard(profile, false), [0xA2; 32], Some(&flip_entry))
+            .prove_zk_with_shape(&exec, &exec.statement, shape, None, SemZkSchedule::standard(profile, Destination::Offchain, false), [0xA2; 32], Some(&flip_entry))
             .expect_err("false entry row refused");
         assert!(format!("{err:?}").contains("Masks"), "{err:?}");
 
