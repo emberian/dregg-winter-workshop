@@ -50,7 +50,7 @@ use dsig_field::keccak::State;
 use dsig_keccak_gkr::rmfe::PRODUCT_BITS;
 use dsig_keccak_gkr::{DeviceTrace, KeccakGkrAccelerator, Variant};
 use dsig_sidecar::accel::{
-    CommitJob, DeviceCodeword, DeviceField, DeviceGkr, DeviceOpening, DevicePair, DomainSource, DomainWords, EcfftWords, FormTerm, GkrJob, GkrWiring,
+    CommitJob, DeviceCodeword, DeviceGkr, DeviceOpening, DevicePair, DomainSource, DomainWords, EcfftWords, FormTerm, GkrJob, GkrWiring, PairWeights,
     SidecarAccelerator,
 };
 
@@ -315,6 +315,13 @@ impl GpuClient {
     /// Device time of the last job that recorded one (any client's).
     pub fn last_kernel_ms(&self) -> Option<f64> {
         self.call(true, |s| s.dev.last_kernel_ms())
+    }
+
+    /// [`Device::wiring_cross`] on the service's device.
+    pub fn wiring_cross(&self, words: &[u64], tables: &[BinExt], products: &[u32], offsets: &[u32]) -> Result<Vec<BinExt>, Error> {
+        let (w, t, p, o) = (Lent::new(words), Lent::new(tables), Lent::new(products), Lent::new(offsets));
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        self.call(false, move |s| unsafe { s.dev.wiring_cross(w.get(), t.get(), p.get(), o.get()) })
     }
 }
 
@@ -1140,12 +1147,7 @@ impl GpuClient {
         self.call(true, |s| {
             let mut t = s.sidecar_gkr_done;
             for g in s.sidecar_gkrs.values() {
-                let st = g.stats();
-                t.sessions += st.sessions;
-                t.upload_ms += st.upload_ms;
-                t.upload_bytes += st.upload_bytes;
-                t.jobs += st.jobs;
-                t.job_ms += st.job_ms;
+                t.add(&g.stats());
             }
             t
         })
@@ -1179,8 +1181,8 @@ impl SidecarAccelerator for ServiceBaseFold {
             DomainSource::Ecfft(plan) => Source::Ecfft((*plan).clone()),
         };
         let (coeffs, mask, salts) = (Lent::new(job.coeffs), Lent::new(job.mask), Lent::new(job.salts));
-        let (layer, slots, fiber_log, mask_slots, salt_bytes, prefix, digest_bytes) =
-            (job.layer, job.slots, job.fiber_log, job.mask_slots, job.salt_bytes, job.prefix, job.digest_bytes);
+        let (layer, slots, fiber_log, mask_slots, salt_bytes, prefix, digest_bytes, keep_coeffs) =
+            (job.layer, job.slots, job.fiber_log, job.mask_slots, job.salt_bytes, job.prefix, job.digest_bytes, job.keep_coeffs);
         let (root, id) = self.client.call(false, move |s| -> Result<(Vec<u8>, u64), String> {
             // SAFETY: the lender blocks in `call` until this job has finished.
             let job = unsafe {
@@ -1207,6 +1209,7 @@ impl SidecarAccelerator for ServiceBaseFold {
                     salt_bytes,
                     prefix,
                     digest_bytes,
+                    keep_coeffs,
                 }
             };
             let cw = s.sidecar().commit(&job).map_err(|e| format!("GPU BaseFold commitment: {e}"))?;
@@ -1284,31 +1287,6 @@ impl SidecarAccelerator for ServiceBaseFold {
         let base = dsig_field::keccak::pow::pow_state(seed, 0);
         self.client.call(true, move |s| s.dev.turboshake_pow_grind(&base, 4, bits).map(|(n, _)| n).map_err(|e| format!("GPU grind: {e}")))
     }
-
-    fn pair_form(&self, field: DeviceField, f: &[u64], terms: &[FormTerm]) -> Result<Box<dyn DevicePair>, String> {
-        let (f, terms) = (Lent::new(f), Lent::new(terms));
-        let id = self.client.call(false, move |s| -> Result<u64, String> {
-            // SAFETY: the lender blocks in `call` until this job has finished.
-            let g = GpuGkr::two_tables_form(s.dev.clone(), &field, unsafe { f.get() }, unsafe { terms.get() })
-                .map_err(|e| format!("GPU opening weights: {e}"))?;
-            let id = s.id();
-            s.sidecar_gkrs.insert(id, g);
-            Ok(id)
-        })?;
-        Ok(Box::new(ServiceGkr { client: self.client.clone(), id }))
-    }
-
-    fn pair(&self, field: DeviceField, f: &[u64], v: &[u64]) -> Result<Box<dyn DevicePair>, String> {
-        let (f, v) = (Lent::new(f), Lent::new(v));
-        let id = self.client.call(false, move |s| -> Result<u64, String> {
-            // SAFETY: the lender blocks in `call` until this job has finished.
-            let g = GpuGkr::two_tables(s.dev.clone(), &field, unsafe { f.get() }, Some(unsafe { v.get() })).map_err(|e| format!("GPU sumcheck tables: {e}"))?;
-            let id = s.id();
-            s.sidecar_gkrs.insert(id, g);
-            Ok(id)
-        })?;
-        Ok(Box::new(ServiceGkr { client: self.client.clone(), id }))
-    }
 }
 
 /// A prover thread's handle to a [`GpuGkr`] on the service thread; each call is a short job.
@@ -1329,13 +1307,7 @@ impl Drop for ServiceGkr {
         let id = self.id;
         self.client.post(true, move |s| {
             if let Some(g) = s.sidecar_gkrs.remove(&id) {
-                let st = g.stats();
-                let t = &mut s.sidecar_gkr_done;
-                t.sessions += st.sessions;
-                t.upload_ms += st.upload_ms;
-                t.upload_bytes += st.upload_bytes;
-                t.jobs += st.jobs;
-                t.job_ms += st.job_ms;
+                s.sidecar_gkr_done.add(&g.stats());
             }
         });
     }
@@ -1413,6 +1385,33 @@ impl DeviceCodeword for ServiceCodeword {
             // SAFETY: the lender blocks in `call` until this job has finished.
             s.sidecar.as_ref().expect("made with the codeword").open(cw, unsafe { leaves.get() }).map_err(|e| format!("GPU BaseFold opening: {e}"))
         })
+    }
+
+    fn pair(&self, weights: PairWeights<'_>) -> Result<Box<dyn DevicePair>, String> {
+        enum Lw {
+            Dense(Lent<u64>),
+            Form(Lent<FormTerm>),
+        }
+        let lw = match weights {
+            PairWeights::Dense(v) => Lw::Dense(Lent::new(v)),
+            PairWeights::Form(t) => Lw::Form(Lent::new(t)),
+        };
+        let id = self.id;
+        let pid = self.client.call(false, move |s| -> Result<u64, String> {
+            let cw = s.sidecar_codewords.get(&id).expect("sidecar codeword live on the GPU service");
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let weights = unsafe {
+                match &lw {
+                    Lw::Dense(v) => PairWeights::Dense(v.get()),
+                    Lw::Form(t) => PairWeights::Form(t.get()),
+                }
+            };
+            let g = cw.pair(weights).map_err(|e| format!("GPU sumcheck tables: {e}"))?;
+            let pid = s.id();
+            s.sidecar_gkrs.insert(pid, g);
+            Ok(pid)
+        })?;
+        Ok(Box::new(ServiceGkr { client: self.client.clone(), id: pid }))
     }
 }
 

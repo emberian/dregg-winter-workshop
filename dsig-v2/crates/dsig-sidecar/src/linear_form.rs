@@ -101,11 +101,16 @@ fn product_support<S: Scalar>(pairs: &[[S; 2]]) -> (Vec<usize>, Vec<S>) {
             (false, false) => free.push(t),
         }
     }
+    expand_support(pairs, &free, base, scale)
+}
+
+/// The entries `(base | bits, scale Π_t pairs[t](bit t))` over every setting of the bits `free`.
+fn expand_support<S: Scalar>(pairs: &[[S; 2]], free: &[usize], base: usize, scale: S) -> (Vec<usize>, Vec<S>) {
     let mut idx = Vec::with_capacity(1usize << free.len());
     let mut val = Vec::with_capacity(1usize << free.len());
     idx.push(base);
     val.push(scale);
-    for &t in &free {
+    for &t in free {
         let n = idx.len();
         for j in 0..n {
             let (i, v) = (idx[j], val[j]);
@@ -115,6 +120,29 @@ fn product_support<S: Scalar>(pairs: &[[S; 2]]) -> (Vec<usize>, Vec<S>) {
         }
     }
     (idx, val)
+}
+
+/// [`product_support`] as the products of two halves: the entries are `(lo_idx[a] | hi_idx[b],
+/// lo_val[a] hi_val[b])` over every `a`, `b`, the free bits split in two. `None` when every entry
+/// is zero.
+#[allow(clippy::type_complexity)]
+fn product_support_halves<S: Scalar>(pairs: &[[S; 2]]) -> Option<((Vec<usize>, Vec<S>), (Vec<usize>, Vec<S>))> {
+    let mut base = 0usize;
+    let mut scale = S::ONE;
+    let mut free = Vec::new();
+    for (t, p) in pairs.iter().enumerate() {
+        match (p[0].is_zero(), p[1].is_zero()) {
+            (true, true) => return None,
+            (false, true) => scale *= p[0],
+            (true, false) => {
+                scale *= p[1];
+                base |= 1usize << t;
+            }
+            (false, false) => free.push(t),
+        }
+    }
+    let (lo, hi) = free.split_at(free.len() / 2);
+    Some((expand_support(pairs, lo, base, scale), expand_support(pairs, hi, 0, S::ONE)))
 }
 
 impl<S: Scalar> LinearForm<S> {
@@ -222,16 +250,19 @@ impl<S: Scalar> LinearForm<S> {
                     _ => merged.push((x, c)),
                 }
             }
-            let (idx, val) = if term.high.is_empty() { (vec![0usize], vec![S::ONE]) } else { product_support(&term.high) };
-            if idx.is_empty() || merged.is_empty() {
+            let Some(((lo_idx, lo_val), (hi_idx, hi_val))) = product_support_halves(&term.high) else { continue };
+            if merged.is_empty() {
                 continue;
             }
+            let u32s = |v: &[usize]| v.iter().map(|&i| i as u32).collect();
             out.push(crate::accel::FormTerm {
                 low_bits: term.low_bits,
                 sparse_idx: merged.iter().map(|e| e.0 as u32).collect(),
                 sparse_val: words(&merged.iter().map(|e| e.1).collect::<Vec<_>>())?,
-                high_idx: idx.iter().map(|&i| i as u32).collect(),
-                high_val: words(&val)?,
+                lo_idx: u32s(&lo_idx),
+                lo_val: words(&lo_val)?,
+                hi_idx: u32s(&hi_idx),
+                hi_val: words(&hi_val)?,
             });
         }
         Some(out)

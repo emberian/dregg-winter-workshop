@@ -51,7 +51,7 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
-use crate::accel::{CommitJob, DeviceCodeword, DomainSource, DomainWords, SidecarAccelerator};
+use crate::accel::{CommitJob, DeviceCodeword, DomainSource, DomainWords, PairWeights, SidecarAccelerator};
 use crate::domain::{PairTwiddles, fold_scalar_in_place};
 use crate::field::{PrimeField, Scalar};
 use crate::linear_form::LinearForm;
@@ -880,25 +880,23 @@ fn device_commit<B: PrimeField>(
     salt_bytes: usize,
     prefix: u8,
     digest_bytes: usize,
+    keep_coeffs: bool,
 ) -> Result<(Vec<u8>, Box<dyn DeviceCodeword>), BaseFoldError> {
     let field = B::device_field().ok_or_else(|| device_field_error::<B>())?;
-    let words = |v: &[B]| -> Result<Vec<u64>, BaseFoldError> {
-        Ok(B::device_words(v).ok_or_else(|| device_field_error::<B>())?.to_vec())
-    };
-    let (coeffs, mask) = (words(coeffs)?, words(mask)?);
     let job = CommitJob {
         field,
         domain: domain_words::<B>(log_size)?,
         layer,
-        coeffs: &coeffs,
+        coeffs: B::device_words(coeffs).ok_or_else(|| device_field_error::<B>())?,
         slots,
         fiber_log,
-        mask: &mask,
+        mask: B::device_words(mask).ok_or_else(|| device_field_error::<B>())?,
         mask_slots,
         salts,
         salt_bytes,
         prefix,
         digest_bytes,
+        keep_coeffs,
     };
     accel.commit(&job).map_err(BaseFoldError::Accelerator)
 }
@@ -1202,6 +1200,7 @@ fn commit_on_device<S: Scalar>(
         params.salt_bytes,
         LEAF_PREFIX,
         params.digest_bytes,
+        device_rounds::<S>(params),
     )?;
     phase.mark("device");
     phase.print_as(|| format!("sidecar commit (device) log_deg={} log_domain={}", params.log_deg, params.log_domain()));
@@ -1209,14 +1208,19 @@ fn commit_on_device<S: Scalar>(
     Ok((state.commitment(), state))
 }
 
-/// `len` salt bytes from `rng`, eight at a time.
+/// Whether an opening's first rounds run on an attached device: scalars of one base slot and at
+/// least 2^12 coefficients (the device keeps the coefficients of such a commitment).
+fn device_rounds<S: Scalar>(params: &CircleBaseFoldParams) -> bool {
+    S::BASE_SLOTS == 1 && params.log_deg >= 12
+}
+
+/// `len` salt bytes from `rng`: the stream's next `len` bytes, and a partial last word drawn
+/// as a whole `next_u64`.
 fn sample_salts(rng: &mut XofRng, len: usize) -> Vec<u8> {
     let mut salts = vec![0u8; len];
-    let mut chunks = salts.chunks_exact_mut(8);
-    for chunk in &mut chunks {
-        chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
-    }
-    let rem = chunks.into_remainder();
+    let whole = len / 8 * 8;
+    rng.fill(&mut salts[..whole]);
+    let rem = &mut salts[whole..];
     if !rem.is_empty() {
         rem.copy_from_slice(&rng.next_u64().to_le_bytes()[..rem.len()]);
     }
@@ -1323,7 +1327,12 @@ fn open_with<S: Scalar>(
     let params = &state.params;
     let mut phase = crate::sidecar::Phases::new();
     let accel_now = crate::accel::active();
-    let device_rounds = accel_now.is_some() && S::BASE_SLOTS == 1 && state.coeffs.len() >= 1 << 12;
+    // The first rounds run on the device over the coefficients it kept at the commitment.
+    let resident = match &state.codeword {
+        Codeword::Device { resident, .. } if accel_now.is_some() && device_rounds::<S>(params) => Some(&**resident),
+        _ => None,
+    };
+    let device_rounds = resident.is_some();
     // The device builds the weights from a chain-free form; otherwise they are a host vector.
     let device_terms = match &weights {
         Weights::Form(form) if device_rounds && form.log_len == params.log_deg => form.device_terms(),
@@ -1356,20 +1365,18 @@ fn open_with<S: Scalar>(
     // The first `fold0` rounds over the coefficients and the weights: on the attached device
     // (the same sums and folds) when the scalars are the base field, else on the host, round 0
     // directly on base-field `state.coeffs` via lazy `WideAcc`.
-    let device_pair = match &accel {
-        Some(accel) if device_rounds => {
-            let field = <S::Base as PrimeField>::device_field().ok_or_else(|| device_field_error::<S::Base>())?;
-            let c = <S::Base as PrimeField>::device_words(&state.coeffs).ok_or_else(|| device_field_error::<S::Base>())?;
-            Some(match &device_terms {
-                Some(terms) => accel.pair_form(field, c, terms),
+    let device_pair = match resident {
+        Some(resident) => Some(
+            match &device_terms {
+                Some(terms) => resident.pair(PairWeights::Form(terms)),
                 None => {
-                    let w = <S::Base as PrimeField>::device_words(&base_slots(weights)).ok_or_else(|| device_field_error::<S::Base>())?.to_vec();
-                    accel.pair(field, c, &w)
+                    let w = base_slots(weights);
+                    resident.pair(PairWeights::Dense(<S::Base as PrimeField>::device_words(&w).ok_or_else(|| device_field_error::<S::Base>())?))
                 }
             }
-            .map_err(BaseFoldError::Accelerator)?)
-        }
-        _ => None,
+            .map_err(BaseFoldError::Accelerator)?,
+        ),
+        None => None,
     };
     phase.mark("fold0 tables");
     let (mut cur_c, mut cur_w) = if let Some(mut pair) = device_pair {
@@ -1479,6 +1486,7 @@ fn open_with<S: Scalar>(
                     0,
                     FOLD_LEAF_PREFIX,
                     d,
+                    false,
                 )?;
                 (root, RoundCodeword::Device(resident))
             }
