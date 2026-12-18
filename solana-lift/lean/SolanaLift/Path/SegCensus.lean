@@ -21,7 +21,7 @@ and its outputs: the non-constant registers at its end and the non-constant valu
 lowers (`pathCircuit?`) or why not, link words read from registers, link words read from memory,
 non-constant outputs, conditions, address values taken (`addrOf`: table accesses at computed
 addresses), and a template key (program, entry pc, branch directions). Per call record one
-`SYS` line: tx, run, key, `rule` or `record`, bytes written. Nothing here is a proof: it measures
+`SYS` line: tx, run, key, `rule` or `record`, bytes written, and for a record the executor's reason. Nothing here is a proof: it measures
 what a plan of segments would cover.
 -/
 
@@ -387,10 +387,12 @@ def record (F : Fixed) (c : CS) : Except String (CS × Bool) := do
     return ({ c with lines := c.lines.push line }, true)
   | some (st', si') =>
     let gs := (drive σa c.st st' (.callSyscall e.key)).2
-    let ruled := match step F.cx (some ρ) { σa with guesses := gs } [] with
-      | .ok (.next σ', _, _) => if σ'.pc == c.st.pc + 1 then some σ' else none
-      | _ => none
-    let line := s!"SYS\t{F.d.tx}\t{F.d.index}\t{e.key}\t{if ruled.isSome then "rule" else "record"}\t{bytes}"
+    let (ruled, why) := match step F.cx (some ρ) { σa with guesses := gs } [] with
+      | .ok (.next σ', _, _) =>
+        if σ'.pc == c.st.pc + 1 then (some σ', "") else (none, s!"executor at pc {σ'.pc}")
+      | .ok (.exit _, _, _) => (none, "executor exits")
+      | .error m => (none, m)
+    let line := s!"SYS\t{F.d.tx}\t{F.d.index}\t{e.key}\t{if ruled.isSome then "rule" else "record"}\t{bytes}\t{why}"
     let c' : CS := match ruled with
       | some σ' => { σ := σ', env := ρ, st := st', si := si', lines := c.lines.push line }
       | none =>
