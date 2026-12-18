@@ -1167,17 +1167,20 @@ impl UniformPlan {
         let mut unit = vec![GF2_64::ZERO; unit_rows * unit_stride];
         for (c_idx, (z, _)) in claims.iter().enumerate() {
             let columns = StreamingEq::new_monomial(&z[6 + f0..6 + f0 + col_bits]);
-            let lanes: Vec<[BinExt; 64]> = vw.iter().map(|p| lane_evals_by(cols, 1, |c| p[c].0, &columns)[0]).collect();
+            let lanes: Vec<[BinExt; 64]> = par::map_range(vw.len(), 1, |i| lane_evals_by(cols, 1, |c| vw[i][c].0, &columns)[0]);
             let lane_off = 320 * c_idx;
-            for v in 0..j {
-                let u = rows - j + v;
-                let row_mono = (0..f0).filter(|t| (u >> t) & 1 == 1).fold(BinExt::ONE, |acc, t| acc * z[6 + t]);
-                for (i, s) in lanes.iter().enumerate() {
-                    let row_start = (v * vw.len() + i) * unit_stride + lane_off;
-                    let packed = pack_lanes(&s.map(|x| x * row_mono));
-                    unit[row_start..row_start + 320].copy_from_slice(&packed);
+            let row_monos: Vec<BinExt> = (rows - j..rows)
+                .map(|u| (0..f0).filter(|t| (u >> t) & 1 == 1).fold(BinExt::ONE, |acc, t| acc * z[6 + t]))
+                .collect();
+            // Row `v |vw| + i` of the views: vw[i]'s lanes times row v's monomial, the rows in parallel.
+            par::for_each_aligned_chunk_mut(&mut unit, unit_stride, 8, |off, part| {
+                for (k, row) in part.chunks_exact_mut(unit_stride).enumerate() {
+                    let at = off / unit_stride + k;
+                    let (v, i) = (at / vw.len(), at % vw.len());
+                    let packed = pack_lanes(&lanes[i].map(|x| x * row_monos[v]));
+                    row[lane_off..lane_off + 320].copy_from_slice(&packed);
                 }
-            }
+            });
         }
         // Its rounds: the stage's transpose on the uniform rows, against `vw[i]`, whose
         // coefficients end at its degree.
