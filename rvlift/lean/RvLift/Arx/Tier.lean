@@ -106,16 +106,20 @@ theorem arxTmpl_rel {R : Rels} (hR : ArxRel R) {p : Prog 64} {ins : List Word} {
 
 /-! ## The segment tier over the library of lifted programs -/
 
+/-- An instance of a lifted program's template holds of its program (`arxTmpl_rel`). -/
+theorem progRel_of_arx {R : Rels} (hR : ArxRel R) :
+    ∀ p ins outs, libRel R arxLib p ins outs → progRel p ins outs := fun _ _ _ h => by
+  obtain ⟨tm, htm, h⟩ := h
+  cases htm
+  exact arxTmpl_rel hR h
+
 /-- **The segment tier with its templates.** `liftTier` (a region is a segment, its instances
 `segNext`'s) whose instances are the templates `arxTmpl` of their programs: a plan's instances
 hold under the library `arxLib` when a witness of its key exists (`planKey_sat`), and then they
 hold under `progRel` by `arxTmpl_rel`. -/
 def segTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) {R : Rels} (hR : ArxRel R) :
     Tier Leads (iface e pub) (Prog 64) (libRel R arxLib) :=
-  (liftTier he pub).mono fun _ _ _ h => by
-    obtain ⟨tm, htm, h⟩ := h
-    cases htm
-    exact arxTmpl_rel hR h
+  (liftTier he pub).mono (progRel_of_arx hR)
 
 /-! ## What the receiver establishes -/
 
@@ -177,6 +181,6 @@ theorem whole_received {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)}
     Bad ∨ ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub :=
   tier_received he (segTier he pub hR) sound hw hval hcheck hx hex
 
-#assert_std_axioms arxTmpl_readsIn arxTmpl_rel segTier tier_received whole_received
+#assert_std_axioms arxTmpl_readsIn arxTmpl_rel progRel_of_arx segTier tier_received whole_received
 
 end RvLift.Arx
