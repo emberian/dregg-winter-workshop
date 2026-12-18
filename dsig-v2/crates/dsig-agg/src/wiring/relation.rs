@@ -655,6 +655,7 @@ impl Relation {
             src_byte: u8,
             src_perm: u32,
         }
+        let st = crate::stages::Stages::start();
         let mut incoming: Vec<(Vec<u32>, Vec<Ptr>)> = Vec::with_capacity(self.buses.len());
         for b in &self.buses {
             let (ptr_side, active) = if b.addr_is_push { (b.pop_side, &b.pop_active) } else { (b.push_side, &b.push_active) };
@@ -688,6 +689,7 @@ impl Relation {
             incoming.push((offs, sorted));
         }
 
+        st.mark("d.buckets");
         let range = |start: usize, len: usize| -> [u64; 4] {
             // Bits `start..start + len` of a 256-bit mask (`len >= 1`).
             let ones = |n: usize| if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
@@ -984,11 +986,13 @@ impl Relation {
                 .collect();
             handles.into_iter().map(|h| h.join().expect("wiring worker panicked")).collect()
         });
+        st.mark("d.perms");
         for part in parts {
             for (info, t) in part? {
                 f(&info, t);
             }
         }
+        st.mark("d.fold");
         Ok(perms)
     }
 }
