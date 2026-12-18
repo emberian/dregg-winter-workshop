@@ -559,7 +559,11 @@ impl SlabVerifier {
     pub fn run<C: CoVerifier>(&mut self, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SlabError<C::Error>> {
         t.absorb_word(LABEL_RUN, self.runs);
         self.runs += 1;
+        let start = Span::now();
         let claims = c.verify(&self.layout, proof, t).map_err(SlabError::Coprocessor)?;
+        if trace_enabled() {
+            trace("verify run", start, format_args!("{} claims", claims.len()));
+        }
         check_claims(&self.layout, &claims)?;
         self.claims.extend(claims);
         Ok(())
