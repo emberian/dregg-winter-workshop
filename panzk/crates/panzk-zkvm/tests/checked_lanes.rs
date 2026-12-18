@@ -527,6 +527,7 @@ fn shift_code(op: ShiftOp) -> [u8; 2] {
         ShiftOp::Rotr64(s) => [5, s],
         ShiftOp::Sll32(s) => [6, s],
         ShiftOp::Srl32(s) => [7, s],
+        ShiftOp::Sll16(s) => [16, s],
         ShiftOp::LaneRot32 { .. } => panic!("no SLBC code for {op:?}"),
     }
 }

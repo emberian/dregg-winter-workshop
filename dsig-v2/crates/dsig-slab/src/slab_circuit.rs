@@ -93,7 +93,10 @@
 //! flat row `midx` the mask row `m = dst & M`: bit `i` of `dst` is the majority of the operands' bit
 //! `i` and the carry in, bit `i + 1` of the carry in is bit `i` of `dst & M` xor bit `i + 1` of `K`;
 //! Lean `mcarry_unique`) and `8 dst m block instance row mrow` (the same for template rows `row`,
-//! `mrow` of one instance of a uniform block).
+//! `mrow` of one instance of a uniform block), `9 dst idx` (flat AND row `idx` is the carry row of
+//! `dst` whose carry in is `sll16(dst, 1) ^ K`: the masked carries with the mask
+//! `0x7FFF7FFF7FFF7FFF`; Lean `lcarry_unique`) and `10 dst block instance row` (the same for a
+//! template row).
 //! Lean `Circuit.run_eq` says the result is the witness whenever the circuit has one with those
 //! input words; [`LoadedSlabCircuit::check_witness`] still decides whether it has.
 //!
@@ -132,6 +135,10 @@ const SLCL_MAGIC: &[u8; 4] = b"SLCL";
 const SLCL_V1: usize = 1;
 const SLRN_MAGIC: &[u8; 4] = b"SLRN";
 const SLRN_V1: usize = 1;
+/// Bits `0 .. 14` of every 16-bit lane (Lean `lane16Mask`).
+const LANE16_MASK: u64 = 0x7FFF_7FFF_7FFF_7FFF;
+/// Bit `0` of every 16-bit lane.
+const LANE16_ONES: u64 = 0x0001_0001_0001_0001;
 /// The most port words (instances times ports) the call blocks of one circuit may name.
 const MAX_CALL_PORT_WORDS: usize = 1 << 26;
 const WORD_OUT_OF_RANGE: &str = "term word index out of range";
@@ -572,6 +579,14 @@ fn port_pieces(b: &SlabArxBlock, co: &ArxCo<'_>, layout: &Layout) -> Vec<Vec<(us
 /// The carries of `x + y` whose carry into bit `i + 1` is bit `i` of the carries where `mask` is
 /// set, xor bit `i + 1` of `k`, and into bit `0` bit `0` of `k` (Lean `SlabCall.mcWord`).
 fn masked_carries(x: u64, y: u64, mask: u64, k: u64) -> u64 {
+    if mask == LANE16_MASK && k & !LANE16_ONES == 0 {
+        // Four 16-bit lanes, each with carry in `k`'s bit at its first bit: add the lanes without
+        // letting a carry cross (top bits added apart), then the carries of each bit from the sums.
+        const TOP: u64 = !LANE16_MASK;
+        let sum = ((x & LANE16_MASK) + (y & LANE16_MASK) + k) ^ ((x ^ y) & TOP);
+        let cin = x ^ y ^ sum;
+        return (x & y) | ((x ^ y) & cin);
+    }
     let mut c = 0u64;
     let mut l = k & 1;
     for i in 0..64 {
@@ -728,6 +743,7 @@ impl Reader<'_> {
                 (5, s) => ShiftOp::Rotr64(s),
                 (6, s) => ShiftOp::Sll32(s),
                 (7, s) => ShiftOp::Srl32(s),
+                (16, s) => ShiftOp::Sll16(s),
                 _ => return Err(SlabCircuitError::Malformed("unknown shift op")),
             };
             terms.push((idx, op));
@@ -1133,6 +1149,32 @@ impl LoadedSlabCircuit {
                         let sum = x.wrapping_add(y).wrapping_add(c & 1);
                         (x & y) | ((x ^ y) & !sum)
                     };
+                }
+                kind @ (9 | 10) => {
+                    // Carry row of `dst` whose carry in is `sll16(dst, 1) ^ K`: with `dst` read as
+                    // zero its sides are `A ^ K`, `B ^ K` and `K` (Lean `lcarry_unique`).
+                    let dst = r.u32()?;
+                    if dst >= self.num_words {
+                        return Err(SlabCircuitError::Malformed("run definition out of range"));
+                    }
+                    w[dst] = 0;
+                    let [a, b, c] = if kind == 9 {
+                        let idx = r.u32()?;
+                        if idx >= flat_rows {
+                            return Err(SlabCircuitError::Malformed("run definition out of range"));
+                        }
+                        self.system.eval_flat_row(idx, &w)
+                    } else {
+                        let (block, instance, row) = (r.u32()?, r.u32()?, r.u32()?);
+                        let Some(blk) = self.system.blocks.get(block) else {
+                            return Err(SlabCircuitError::Malformed("run block out of range"));
+                        };
+                        if instance >= blk.count || row >= blk.template_rows() {
+                            return Err(SlabCircuitError::Malformed("run block definition out of range"));
+                        }
+                        blk.eval_instance_row(instance, row, &w)
+                    };
+                    w[dst] = masked_carries(a ^ c, b ^ c, LANE16_MASK, c);
                 }
                 kind @ (7 | 8) => {
                     let (dst, m) = (r.u32()?, r.u32()?);

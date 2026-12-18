@@ -2215,7 +2215,7 @@ impl EvalVmBuilder {
                 let b = self.eq_shifted_range(r_j, rho_j, 64 - k, 0, k);
                 self.xor(a, b)
             }
-            ShiftOp::Sll32(_) | ShiftOp::Srl32(_) | ShiftOp::Rotr32(_) | ShiftOp::LaneRot32 { .. } => {
+            ShiftOp::Sll32(_) | ShiftOp::Srl32(_) | ShiftOp::Rotr32(_) | ShiftOp::LaneRot32 { .. } | ShiftOp::Sll16(_) => {
                 let er = self.eq_table(r_j);
                 let erho = self.eq_table(rho_j);
                 let mut a_t = Vec::new();

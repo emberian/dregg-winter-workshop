@@ -96,6 +96,9 @@ pub enum ShiftOp {
     /// Extract one 32-bit lane (`src_hi`), rotate right by `rotr & 31`, optionally shift left by 1
     /// within the 32-bit lane (`sll1`), and place in destination 32-bit lane (`dst_hi`).
     LaneRot32 { src_hi: bool, dst_hi: bool, rotr: u8, sll1: bool },
+    /// Four parallel 16-bit logical left shifts (no bit crosses from one 16-bit lane into the
+    /// next): Lean `SlabShiftOp.sll16`, tag `16`.
+    Sll16(u8),
 }
 
 impl ShiftOp {
@@ -115,6 +118,7 @@ impl ShiftOp {
                 let flags = (src_hi as u32) | ((dst_hi as u32) << 1) | ((sll1 as u32) << 2);
                 8 | ((rotr as u32) << 8) | (flags << 16)
             }
+            ShiftOp::Sll16(s) => 16 | ((s as u32) << 8),
         }
     }
 
@@ -140,6 +144,7 @@ impl ShiftOp {
                 rotr: arg,
                 sll1: (hi & 4) != 0,
             }),
+            16 if hi == 0 => Some(ShiftOp::Sll16(arg)),
             _ => None,
         }
     }
@@ -161,6 +166,7 @@ impl ShiftOp {
             ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1 } => {
                 Some((8 | (src_hi as u8) | ((dst_hi as u8) << 1) | ((sll1 as u8) << 2), rotr))
             }
+            ShiftOp::Sll16(s) => Some((16, s)),
         }
     }
 
@@ -183,6 +189,7 @@ impl ShiftOp {
                 rotr: arg,
                 sll1: tag & 4 != 0,
             }),
+            16 => Some(ShiftOp::Sll16(arg)),
             _ => None,
         }
     }
@@ -225,6 +232,15 @@ impl ShiftOp {
                     lane <<= 1;
                 }
                 if dst_hi { (lane as u64) << 32 } else { lane as u64 }
+            }
+            ShiftOp::Sll16(s) => {
+                if s >= 16 {
+                    return 0;
+                }
+                // Each lane shifted within the word, then the bits that crossed into the next
+                // lane cleared.
+                let keep = (0xFFFFu64 << s) & 0xFFFF;
+                (x << s) & (keep * 0x0001_0001_0001_0001)
             }
         }
     }
@@ -275,6 +291,10 @@ impl ShiftOp {
                 }
                 let src_lane_bit = (lane_bit + (rotr as usize & 31)) & 31;
                 Some(src_lane_bit + if src_hi { 32 } else { 0 })
+            }
+            ShiftOp::Sll16(s) => {
+                let s = s as usize;
+                (dst_bit & 15 >= s).then(|| dst_bit - s)
             }
         }
     }

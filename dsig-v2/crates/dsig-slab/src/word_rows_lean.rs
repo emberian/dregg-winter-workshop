@@ -372,7 +372,7 @@ mod tests {
 
     fn rand_op(rng: &mut XofRng) -> ShiftOp {
         let s = (rng.next_u64() % 40) as u8;
-        match rng.next_u64() % 10 {
+        match rng.next_u64() % 11 {
             0 => ShiftOp::Id,
             1 => ShiftOp::Sll(s),
             2 => ShiftOp::Srl(s),
@@ -382,6 +382,7 @@ mod tests {
             6 => ShiftOp::Sll32(s % 33),
             7 => ShiftOp::Srl32(s % 33),
             8 => ShiftOp::LaneRot32 { src_hi: s & 1 == 1, dst_hi: s & 2 == 2, rotr: s, sll1: s & 4 == 4 },
+            9 => ShiftOp::Sll16(s % 17),
             _ => ShiftOp::Rotr64(63),
         }
     }
