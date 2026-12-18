@@ -364,6 +364,7 @@ import Dsig.Prelude.ProbabilisticRelationalHoare
 import Dsig.Crypto.SecGatedRelease
 import Dsig.Compiler.DarkFbaMembraneEmit
 import Dsig.ConcreteSecurity.DagPcdQromUnionBound
+import Dsig.ConcreteSecurity.Join
 import Dsig.Spine.UniformZkVerifySound
 import Dsig.Crypto.CoOuterLab71
 import Dsig.Crypto.UniformZkWholeProofHvzk
