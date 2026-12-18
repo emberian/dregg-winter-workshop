@@ -2186,18 +2186,29 @@ impl RowLayout {
         }
     }
 
-    /// What row `row` holds: `Some(Some((block, r, t)))` instance `r`'s template row `t` of a
-    /// block, `Some(None)` a flat row, `None` a padding row.
-    fn active_at<'s>(&self, sys: &'s WordSystem, row: usize) -> Option<Option<(&'s UniformWordBlock, usize, usize)>> {
+    /// [`Self::visit_active`] on the rows `lo .. hi` only: `emit(row, Some((block, r, t)))` for
+    /// instance `r`'s template row `t` of a block, `emit(row, None)` for a flat row.
+    fn visit_active_in<'s>(&self, sys: &'s WordSystem, lo: usize, hi: usize, mut emit: impl FnMut(usize, Option<(&'s UniformWordBlock, usize, usize)>)) {
         for bp in &self.blocks {
-            let rel = row.wrapping_sub(bp.row_base);
-            if rel < 1 << (bp.tpl_vars + bp.inst_vars) {
-                let blk = &sys.blocks[bp.block_idx];
+            let span = 1usize << (bp.tpl_vars + bp.inst_vars);
+            let (a, b) = (lo.max(bp.row_base), hi.min(bp.row_base + span));
+            if a >= b {
+                continue;
+            }
+            let blk = &sys.blocks[bp.block_idx];
+            let t_rows = blk.template_rows();
+            for row in a..b {
+                let rel = row - bp.row_base;
                 let (r, t) = (rel >> bp.tpl_vars, rel & ((1 << bp.tpl_vars) - 1));
-                return (r < blk.count && t < blk.template_rows()).then_some(Some((blk, r, t)));
+                if r < blk.count && t < t_rows {
+                    emit(row, Some((blk, r, t)));
+                }
             }
         }
-        row.checked_sub(self.flat_base).is_some_and(|i| i < sys.consts.len()).then_some(None)
+        let f0 = self.flat_base;
+        for row in lo.max(f0)..hi.min(f0 + sys.consts.len()) {
+            emit(row, None);
+        }
     }
 
     fn try_from_system(sys: &WordSystem) -> Result<Self, WordOpsError> {
@@ -2752,20 +2763,36 @@ fn factor_word_step_weights(
         }
     }
     jobs.resize_with(q_ops.len(), Vec::new);
-    // A shift whose references can reach an eighth of the words is held dense (as
-    // `WordCoefficients::accumulate` would switch it) and filled across the pool by ranges of
-    // words; the others stay sparse, one task each.
+    // A shift whose terms touch at least an eighth of the words is held dense and filled across
+    // the pool by ranges of words; the others stay sparse, one task each. The words a shift
+    // touches are counted exactly, on a bitmap of the words, before anything is written.
     let dense_at = num_words.div_ceil(8);
+    let touched: Vec<usize> = par::map_range(q_ops.len(), 1, |oi| {
+        let (q, js) = (&q_ops[oi], &jobs[oi]);
+        let at_least = js.iter().map(|j| if j.stride == 0 { 1 } else { j.count }).max().unwrap_or(0);
+        if matches!(q, WordCoefficients::Dense(_)) || js.is_empty() || at_least >= dense_at {
+            return at_least;
+        }
+        let mut seen = vec![0u64; num_words.div_ceil(64)];
+        let mut mark = |w: usize| seen[w / 64] |= 1 << (w % 64);
+        if let WordCoefficients::Sparse(row) = q {
+            row.keys().for_each(|&w| mark(w));
+        }
+        for j in js {
+            for (r, &sr) in inst_weights[j.block].iter().enumerate() {
+                if sr != BinExt::ZERO {
+                    mark(j.off + r * j.stride);
+                }
+            }
+        }
+        seen.iter().map(|x| x.count_ones() as usize).sum()
+    });
     let mut q_ops: Vec<WordCoefficients> = q_ops
         .into_iter()
-        .zip(&jobs)
-        .map(|(q, js)| {
-            let bound = js.iter().map(|j| j.count).sum::<usize>() + match &q {
-                WordCoefficients::Sparse(row) => row.len(),
-                WordCoefficients::Dense(_) => 0,
-            };
+        .zip(touched)
+        .map(|(q, touched)| {
             match q {
-                WordCoefficients::Sparse(row) if bound >= dense_at => {
+                WordCoefficients::Sparse(row) if touched >= dense_at => {
                     let mut dense = vec![BinExt::ZERO; num_words];
                     row.into_iter().for_each(|(w, v)| dense[w] = v);
                     WordCoefficients::Dense(dense)
@@ -3201,6 +3228,9 @@ enum DenseTables {
         start: crate::slab::Span,
         /// The queued sums of the current round, collected by [`DenseRegion::settle`].
         pending: Option<GpuSums>,
+        /// The factor of a weight table the device holds unscaled (`e = scale E`); one for an eq
+        /// weight.
+        scale: BinExt,
     },
 }
 
@@ -3441,6 +3471,26 @@ impl DenseRegion {
         let eq6: [BinExt; 64] = eq_table(rho).try_into().expect("six bound variables");
         let e6 = dot(&eq6, &eq_table(tau_j));
         let rows = a.len();
+        // A weight table goes to the GPU as given: the device's sums and folded table are linear in
+        // it, so the host scales them by `e6` (`DenseTables::Gpu::scale`) instead of the table.
+        #[cfg(feature = "vulkan")]
+        if let RowWeight::Table(e_rows) = &weight
+            && rows >= crate::gpu::ZEROCHECK_GPU_MIN_ROWS
+            && let e_full = if e_rows.len() >= rows {
+                std::borrow::Cow::Borrowed(&e_rows[..rows])
+            } else {
+                // Rows past a shorter table weigh zero.
+                let mut e = e_rows.clone();
+                e.resize(rows, BinExt::ZERO);
+                std::borrow::Cow::Owned(e)
+            }
+            && let Some(mut session) = crate::gpu::maybe_start_zerocheck_words_weighted(&a, &b, &c, &eq6, &e_full)
+        {
+            let pending = Some(GpuSums::Table(session.sums_weighted()));
+            let tables = DenseTables::Gpu { session, rows, start: crate::slab::Span::now(), pending, scale: e6 };
+            let weight = DenseWeight::Table(Vec::new());
+            return Self { tables, weight, round: 0, u_claim, cur_t: [BinExt::ZERO; 3], msg: [BinExt::ZERO; 4] };
+        }
         let weight = match weight {
             RowWeight::Eq(tau_rows) => DenseWeight::Eq { tau_rows, k: e6 },
             RowWeight::Table(e_rows) => {
@@ -3455,27 +3505,13 @@ impl DenseRegion {
             }
         };
         #[cfg(feature = "vulkan")]
+        if let DenseWeight::Eq { tau_rows, .. } = &weight
+            && let Some(mut session) = crate::gpu::maybe_start_zerocheck_words(&a, &b, &c, &eq6)
         {
-            let started = match &weight {
-                DenseWeight::Eq { tau_rows, .. } => crate::gpu::maybe_start_zerocheck_words(&a, &b, &c, &eq6).map(|mut session| {
-                    let (lo, hi) = Self::eq_factors(tau_rows, 0);
-                    let pending = GpuSums::Eq(session.sums(lo, hi));
-                    (session, pending)
-                }),
-                DenseWeight::Table(e) => crate::gpu::maybe_start_zerocheck_words_weighted(&a, &b, &c, &eq6, e).map(|mut session| {
-                    let pending = GpuSums::Table(session.sums_weighted());
-                    (session, pending)
-                }),
-            };
-            if let Some((session, pending)) = started {
-                // A weight table lives on the device with the tables until they come back.
-                let weight = match weight {
-                    DenseWeight::Table(_) => DenseWeight::Table(Vec::new()),
-                    eq => eq,
-                };
-                let tables = DenseTables::Gpu { session, rows, start: crate::slab::Span::now(), pending: Some(pending) };
-                return Self { tables, weight, round: 0, u_claim, cur_t: [BinExt::ZERO; 3], msg: [BinExt::ZERO; 4] };
-            }
+            let (lo, hi) = Self::eq_factors(tau_rows, 0);
+            let pending = Some(GpuSums::Eq(session.sums(lo, hi)));
+            let tables = DenseTables::Gpu { session, rows, start: crate::slab::Span::now(), pending, scale: BinExt::ONE };
+            return Self { tables, weight, round: 0, u_claim, cur_t: [BinExt::ZERO; 3], msg: [BinExt::ZERO; 4] };
         }
         let mut region = Self {
             tables: DenseTables::Words { luts: vec![crate::bit_stream::ByteLut::new(&eq6)], weights: vec![eq6], a, b, c },
@@ -3516,10 +3552,14 @@ impl DenseRegion {
     /// once they are [`crate::gpu::ZEROCHECK_CPU_TAIL_ROWS`] long. Nothing for a CPU region.
     fn settle(&mut self) {
         #[cfg(feature = "vulkan")]
-        if let DenseTables::Gpu { session, rows, start, pending } = &mut self.tables
+        if let DenseTables::Gpu { session, rows, start, pending, scale } = &mut self.tables
             && let Some(sums) = pending.take()
         {
-            let sums = sums.wait().unwrap_or_else(|e| panic!("Vulkan zerocheck round failed inside try_with_gpu scope: {e}"));
+            let scale = *scale;
+            let sums = sums
+                .wait()
+                .unwrap_or_else(|e| panic!("Vulkan zerocheck round failed inside try_with_gpu scope: {e}"))
+                .map(|s| s.map(|x| scale * x));
             if session.len() <= crate::gpu::ZEROCHECK_CPU_TAIL_ROWS {
                 fn download_failed<T>(e: dsig_vulkan::Error) -> T {
                     panic!("Vulkan zerocheck download failed inside try_with_gpu scope: {e}")
@@ -3527,7 +3567,8 @@ impl DenseRegion {
                 let (tables, ms) = match &mut self.weight {
                     DenseWeight::Eq { .. } => session.download().unwrap_or_else(download_failed),
                     DenseWeight::Table(e) => {
-                        let (tables, weight, ms) = session.download_weighted().unwrap_or_else(download_failed);
+                        let (tables, mut weight, ms) = session.download_weighted().unwrap_or_else(download_failed);
+                        weight.iter_mut().for_each(|x| *x *= scale);
                         *e = weight;
                         (tables, ms)
                     }
@@ -4689,14 +4730,12 @@ impl Coprocessor for WordAndCo<'_> {
         let sys = self.system;
         let full_flat = sys.blocks.is_empty() && sys.consts.len() == rows_pad;
         let rows: Vec<[u64; 3]> = par::fill_vec(rows_pad, [0u64; 3], ROWS_JOB, |off, chunk| {
-            for (i, v) in chunk.iter_mut().enumerate() {
-                let row = off + i;
-                *v = match row_layout.active_at(sys, row) {
-                    Some(Some((blk, r, t))) => blk.eval_instance_row(r, t, seg_words),
-                    Some(None) => sys.eval_flat_row(row - row_layout.flat_base, seg_words),
-                    None => [0; 3],
+            row_layout.visit_active_in(sys, off, off + chunk.len(), |row, at| {
+                chunk[row - off] = match at {
+                    Some((blk, r, t)) => blk.eval_instance_row(r, t, seg_words),
+                    None => sys.eval_flat_row(row - row_layout.flat_base, seg_words),
                 };
-            }
+            });
         });
         let side = |s: usize| par::fill_vec(rows_pad, 0u64, ROWS_JOB, |off, chunk| chunk.iter_mut().zip(&rows[off..]).for_each(|(o, v)| *o = v[s]));
         let (a_words, b_words, c_words) = (side(0), side(1), side(2));
@@ -4706,11 +4745,7 @@ impl Coprocessor for WordAndCo<'_> {
         } else {
             let eq_tau_i = eq_table(&tau_i);
             RowWeight::Table(par::fill_vec(rows_pad, BinExt::ZERO, ROWS_JOB, |off, chunk| {
-                for (i, e) in chunk.iter_mut().enumerate() {
-                    if row_layout.active_at(sys, off + i).is_some() {
-                        *e = eq_tau_i[off + i];
-                    }
-                }
+                row_layout.visit_active_in(sys, off, off + chunk.len(), |row, _| chunk[row - off] = eq_tau_i[row]);
             }))
         };
         phase.lap("word_and: rows");
