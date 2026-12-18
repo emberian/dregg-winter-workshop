@@ -2324,6 +2324,22 @@ pub fn prove_slab_circuit_transparent(
     dest: Destination,
     rng: &mut XofRng,
 ) -> Result<SlabCircuitTransparentProof, SlabCircuitError> {
+    prove_transparent_opened(circuit, pub_io, witness, context, target, dest, rng, true)
+}
+
+/// [`prove_slab_circuit_transparent`], the claims opened directly (`direct`) or through the claim
+/// batch ([`SlabProver::open`]); the tests measure both.
+#[allow(clippy::too_many_arguments)]
+fn prove_transparent_opened(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    rng: &mut XofRng,
+    direct: bool,
+) -> Result<SlabCircuitTransparentProof, SlabCircuitError> {
     let mut laps = crate::slab::PhaseTimer::start();
     circuit.check_witness(pub_io, witness)?;
     laps.lap("transparent: witness checked");
@@ -2357,7 +2373,8 @@ pub fn prove_slab_circuit_transparent(
     }
     let wiring = plan.wiring.generated_by(wiring_key(&statement));
     let wiring_proof = p.run(&wiring, rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
-    let opening = p.open_direct(&mut t).map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?;
+    let opening = if direct { p.open_direct(&mut t) } else { p.open(&mut t) }
+        .map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?;
     Ok(SlabCircuitTransparentProof { word_proof, mul_proofs, shout_proofs, arx_proofs, call_proofs, wiring_proof, opening })
 }
 
@@ -2370,6 +2387,20 @@ pub fn verify_slab_circuit_transparent(
     target: BinTarget,
     dest: Destination,
     proof: &SlabCircuitTransparentProof,
+) -> Result<(), SlabCircuitError> {
+    verify_transparent_opened(circuit, pub_io, context, target, dest, proof, true)
+}
+
+/// [`verify_slab_circuit_transparent`] of a proof whose claims were opened directly (`direct`) or
+/// through the claim batch.
+fn verify_transparent_opened(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    proof: &SlabCircuitTransparentProof,
+    direct: bool,
 ) -> Result<(), SlabCircuitError> {
     // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>` (with the
     // `opcount` feature, the field products, permutations and zero checks of each); the opening's
@@ -2413,7 +2444,8 @@ pub fn verify_slab_circuit_transparent(
     let wiring = plan.wiring.generated_by(wiring_key(&statement));
     v.run(&wiring, &proof.wiring_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
     laps.lap("verify: wiring");
-    v.finish_direct(&proof.opening, &mut t).map_err(SlabCircuitError::Opening)?;
+    if direct { v.finish_direct(&proof.opening, &mut t) } else { v.finish(&proof.opening, &mut t) }
+        .map_err(SlabCircuitError::Opening)?;
     laps.lap("verify: opening");
     Ok(())
 }
@@ -4169,6 +4201,7 @@ mod tests {
     /// the verifier's operations (`ext` products, `p12` Keccak-p[1600,12] permutations, `zero`
     /// checks of the compiled receivers) in all; with `DSIG_SLAB_TRACE=1` and `DSIG_PCS_TRACE=1`
     /// the same counts by stage. Counts need `--features opcount`; without it they are zero.
+    /// `SOLANA_COUNT_BATCH=1` opens the claims through the claim batch instead of directly.
     #[test]
     #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
     fn bank_step_transparent_counts() {
@@ -4219,6 +4252,8 @@ mod tests {
         };
         let target = BinTarget::Everyday80;
         let context: &[u8] = b"dsig-slab/bank-step-counts";
+        let direct = std::env::var("SOLANA_COUNT_BATCH").map_or(true, |v| v != "1");
+        println!("claims opened {}", if direct { "directly" } else { "through the claim batch" });
         let dests = std::env::var("SOLANA_COUNT_DESTS").unwrap_or_else(|_| "offchain,chain".into());
         for name in dests.split(',') {
             let dest = match name {
@@ -4233,17 +4268,19 @@ mod tests {
             );
             let before = snapshot();
             let t0 = Instant::now();
-            let proof = prove_slab_circuit_transparent(&circuit, &io, &witness, context, target, dest, &mut XofRng::from_seed([0xB5; 32])).unwrap();
+            let proof =
+                prove_transparent_opened(&circuit, &io, &witness, context, target, dest, &mut XofRng::from_seed([0xB5; 32]), direct).unwrap();
             let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
             println!("[{name}] prove {prove_ms:.1} ms; prover {}", delta(before));
             let pcs = &proof.opening.pcs;
             println!(
-                "[{name}] bytes {}: word rows {}, arx {}, wiring {}, opening {} (lane evals {} claims, sum-check {} rounds, fold terms {}, inner roots {}, final coeffs {}, canopies {})",
+                "[{name}] bytes {}: word rows {}, arx {}, wiring {}, opening {} (claim batch {} B; lane evals {} claims, sum-check {} rounds, fold terms {}, inner roots {}, final coeffs {}, canopies {})",
                 proof.byte_len(),
                 proof.word_proof.byte_len(),
                 proof.arx_proofs.iter().map(|x| x.to_bytes().len()).sum::<usize>(),
                 proof.wiring_proof.byte_len(),
                 proof.opening.byte_len(),
+                proof.opening.batch.as_ref().map_or(0, crate::claim_batch::ClaimBatchProof::byte_len),
                 pcs.lane_evals.len(),
                 pcs.sumcheck.len(),
                 pcs.fold_terms.len(),
@@ -4261,7 +4298,7 @@ mod tests {
             }
             let before = snapshot();
             let t0 = Instant::now();
-            verify_slab_circuit_transparent(&circuit, &io, context, target, dest, &proof).unwrap();
+            verify_transparent_opened(&circuit, &io, context, target, dest, &proof, direct).unwrap();
             let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
             let after = snapshot();
             println!(
