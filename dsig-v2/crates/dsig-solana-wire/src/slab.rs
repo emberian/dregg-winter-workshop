@@ -3167,8 +3167,9 @@ const RUN_LO: usize = RUN_T + 32;
 const RUN_ROT: usize = RUN_LO + 16;
 const RUN_META: usize = RUN_ROT + 64;
 const RUN_SLOT: usize = RUN_META + 1;
-/// Blocks one rotation class contracts at most (one fixed sub-step's work).
-const ROT_CLASS: usize = 3;
+/// Blocks one rotation class contracts at most (slots for its strip windows); a class also stops
+/// growing where its price would pass a crank's budget.
+const ROT_CLASS: usize = 4;
 /// 16-word strips a class's references span at most: `(15 + 100 + 15) / 16`.
 const ROT_STRIPS: usize = 8;
 /// A slot: its tag, an instance table of up to 32 entries, a window of strip sums.
@@ -3464,12 +3465,15 @@ fn contract_class<L: TierLayout>(
 }
 
 /// The class `lead` (block `b`) leads: it, then the later blocks that join it and are not in
-/// `done`, at most [`ROT_CLASS`] in all; how many, their bits, and how many later blocks it read.
+/// `done`, at most [`ROT_CLASS`] in all and only while `fits` accepts the class with the next one
+/// (a class is one unit of work: a crank runs it whole); how many, their bits, and how many later
+/// blocks it read.
 fn gather_class<'a>(
     s: &crate::slbc::SlbcVk<'a>,
     b: usize,
     lead: RotMember<'a>,
     done: u64,
+    fits: impl Fn(&[RotMember<'_>], usize) -> bool,
 ) -> ([RotMember<'a>; ROT_CLASS], usize, u64, usize) {
     let mut class = [lead; ROT_CLASS];
     let (mut n, mut bits, mut scanned) = (1usize, 1u64 << b, 0usize);
@@ -3484,6 +3488,9 @@ fn gather_class<'a>(
         }
         if let Some(m) = joins_class(&lead, &c) {
             class[n] = m;
+            if !fits(&class[..n + 1], scanned) {
+                break;
+            }
             n += 1;
             bits |= 1 << idx;
         }
@@ -3497,7 +3504,7 @@ fn gather_class<'a>(
 pub(crate) fn rotation_class_bits(s: &crate::slbc::SlbcVk<'_>, b: usize) -> Option<u64> {
     let blk = s.block(b)?;
     let (off, stride) = rotation_run(&blk)?;
-    Some(gather_class(s, b, RotMember { blk, off, stride }, 0).2)
+    Some(gather_class(s, b, RotMember { blk, off, stride }, 0, |_, _| true).2)
 }
 
 /// `STEP_SLIR_WEIGHTS` at a rotation block `b`: every block from `b` on not yet contracted leads
@@ -3539,7 +3546,9 @@ fn crank_rotation_classes<L: TierLayout>(
             }
             break;
         };
-        let (class, n, bits, scanned) = gather_class(s, next, RotMember { blk, off, stride }, done);
+        let room = METER.budget - METER.crank;
+        let fits = |c: &[RotMember<'_>], scanned| class_price::<L::F>(c, tbl, valid, first, scanned) <= room;
+        let (class, n, bits, scanned) = gather_class(s, next, RotMember { blk, off, stride }, done, fits);
         if !units.more(class_price::<L::F>(&class[..n], tbl, valid, first, scanned)) {
             if first {
                 return Ok(true);
