@@ -1,0 +1,103 @@
+import Dsig.Spine.IntMulExponent
+
+/-!
+# `Dsig.Spine.IntMulBitz` — the integer facts under a BitZ front for the multiplier
+
+A design step towards protocol v4 of `dsig_slab::intmul::IntMulCo` (the prototype is
+`dsig-slab/src/intmul/bitz_proto.rs`; design notes `~/.dww-xbus/bjmul/design-p2.md`): the rows'
+products are argued over a prime field `F_q` by a zero-check, and only a LINEAR form in the rows'
+bits reaches the exponent of a generator `g` of order `M`, with public bases. These are the three
+integer facts that chain needs, independent of the sum-checks that produce its claims:
+
+* `SumRow.exact_mod`: a row whose two sides stay below `q` holds over the naturals when it holds
+  modulo `q` (every 64 x 64 row with `q > 2^128`, as `SumRow.exact` is for the order);
+* `leafProd_npow`: a product tree over leaves `sel(bit_y, g^(e_y))` with public exponents is
+  `g` to the sum of the selected exponents, so a column's root is `g^(A_j)` for its partial sum
+  `A_j = sum_y e_y bit_y`;
+* `query_of_columns`: if every column's root equals `g^(T_j)` for the sent `T_j`, both exponents
+  below `M`, and the sent sums satisfy `sum_j c_j T_j = u (mod q)`, then the partial sums do
+  (`A_j = T_j` by `npow_inj_of_lt`), which is the integer query of the zero-check's claims.
+-/
+
+namespace Dsig.Spine.IntMulBitz
+
+open Dsig.Piop Dsig.Piop.Twist Dsig.BinField CommRingOps LawfulCommRing
+open Dsig.Spine.IntMulExponent
+open Dsig.Compiler.SlabSum
+
+set_option autoImplicit false
+
+/-! ## Exact rows modulo a prime above both sides -/
+
+/-- Two naturals below `q` with the same residue are equal. -/
+theorem eq_of_mod_eq_of_lt {q u v : Nat} (hu : u < q) (hv : v < q) (h : u % q = v % q) : u = v := by
+  rwa [Nat.mod_eq_of_lt hu, Nat.mod_eq_of_lt hv] at h
+
+/-- **A row holds over the naturals when it holds modulo a modulus above both of its sides.**
+`hl`, `hr` are closed terms for a concrete shape (`by decide`), as in `SumRow.exact`. -/
+theorem SumRow.exact_mod {row : SumRow} {w : Nat → BitVec 64} {q : Nat} (hl : prodsMax row.prods < q)
+    (hr : linsMax row.lins < q) (h : prodsVal w row.prods % q = linsVal w row.lins % q) :
+    prodsVal w row.prods = linsVal w row.lins :=
+  eq_of_mod_eq_of_lt (Nat.lt_of_le_of_lt (prodsVal_le w row.prods) hl)
+    (Nat.lt_of_le_of_lt (linsVal_le w row.lins) hr) h
+
+/-! ## A column's root -/
+
+/-- The sum of the exponents `e y` over the leaves `y < n` whose bit is set. -/
+def selSum (bit : Nat → Bool) (e : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 => selSum bit e n + (if bit n then e n else 0)
+
+section Ring
+
+variable {R : Type} [LawfulCommRing R]
+
+/-- **A product tree over public bases is `g` to the selected exponents' sum.** -/
+theorem leafProd_npow (g : R) (bit : Nat → Bool) (e : Nat → Nat) :
+    ∀ n, leafProd bit (fun y => npow g (e y)) n = npow g (selSum bit e n)
+  | 0 => rfl
+  | n + 1 => by
+    show mul (leafProd bit (fun y => npow g (e y)) n) (sel (bit n) (npow g (e n)))
+      = npow g (selSum bit e n + (if bit n then e n else 0))
+    rw [leafProd_npow g bit e n, npow_add]
+    unfold sel
+    cases bit n
+    · show mul (npow g (selSum bit e n)) one = mul (npow g (selSum bit e n)) one
+      rfl
+    · rfl
+
+end Ring
+
+/-! ## The integer query from the columns -/
+
+/-- `sum_{j < C} c j * t j` over the naturals. -/
+def wsum (c t : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 => wsum c t n + c n * t n
+
+theorem wsum_congr {c a t : Nat → Nat} : ∀ {C : Nat}, (∀ j, j < C → a j = t j) → wsum c a C = wsum c t C
+  | 0, _ => rfl
+  | C + 1, h => by
+    rw [wsum, wsum, wsum_congr (fun j hj => h j (by omega)), h C (by omega)]
+
+section Domain
+
+variable {R : Type} [LawfulIntegralDomain R]
+
+/-- **The columns give the integer query.** Column `j`'s root is `g` to its partial sum `A j`
+(`leafProd_npow`); if it equals `g^(T j)` for the sent `T j`, both below the order `M` of `g`, and
+the sent sums satisfy the receiver's check `sum_j c j * T j = u (mod q)`, then the partial sums
+satisfy it: `sum_j c j * A j = u (mod q)`. Hypotheses: `h` by the generator's order certificate;
+`hA` by the shape (`A j < 2^r q <= M`), `hT` by the receiver's range check on what it read. -/
+theorem query_of_columns {g : R} {M q u C : Nat} (h : HasOrder g M) (c A T : Nat → Nat)
+    (hA : ∀ j, j < C → A j < M) (hT : ∀ j, j < C → T j < M)
+    (hroot : ∀ j, j < C → npow g (A j) = npow g (T j))
+    (hsum : wsum c T C % q = u % q) : wsum c A C % q = u % q := by
+  rwa [wsum_congr (fun j hj => npow_inj_of_lt h (hA j hj) (hT j hj) (hroot j hj))]
+
+end Domain
+
+end Dsig.Spine.IntMulBitz
+
+#assert_std_axioms Dsig.Spine.IntMulBitz.SumRow.exact_mod Dsig.Spine.IntMulBitz.leafProd_npow
+  Dsig.Spine.IntMulBitz.query_of_columns
