@@ -502,6 +502,7 @@ dreggference/web/public/*.wasm
 /dragons-breath/docs/dragons_breath.wasm
 
 # emit-all (panzk): written by scripts/emit-all, listed in scripts/artifacts.tsv
+/dsig-v2/crates/dsig-agg/tests/vectors/qax/qax.vectors
 /dsig-v2/crates/dsig-sidecar/circuits/alpenglow_cert_482658308_notarize.wit
 /dsig-v2/crates/dsig-sidecar/circuits/alpenglow_cert_482658395_notarize.wit
 /dsig-v2/crates/dsig-sidecar/circuits/alpenglow_keys_1117.wit

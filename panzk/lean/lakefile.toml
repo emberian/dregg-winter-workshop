@@ -85,6 +85,12 @@ root = "ArxEmit"
 name = "alpenglow-cert-emit"
 root = "AlpenglowCertEmit"
 
+# qAx signatures from `Solana.QAx.sign` and `verify`'s answers on them and their variants, which
+# dsig_agg::qax is tested against (QAxVectorsEmit.lean): `lake exe qax-vectors-emit OUT [HEIGHT]`.
+[[lean_exe]]
+name = "qax-vectors-emit"
+root = "QAxVectorsEmit"
+
 [[require]]
 name = "dsig"
 path = "../../dsig-v2/lean"
