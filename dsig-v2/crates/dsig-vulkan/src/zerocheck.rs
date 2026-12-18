@@ -1,6 +1,7 @@
-//! GPU-resident dense rounds of an outer zerocheck `sum_x e(x) (A(x) B(x) + C(x))` with an `eq`
-//! weight factored as `e(pair k) = lo[k mod |lo|] hi[k / |lo|]` (`dsig_slab::word_ops`'s
-//! `DenseRegion` with `BlockWeight::Eq`).
+//! GPU-resident dense rounds of an outer zerocheck `sum_x e(x) (A(x) B(x) + C(x))`
+//! (`dsig_slab::word_ops`'s `DenseRegion`), with an `eq` weight factored as
+//! `e(pair k) = lo[k mod |lo|] hi[k / |lo|]` (`BlockWeight::Eq`) or a weight table `E` folded with
+//! the tables (`BlockWeight::Table`, a weighted session).
 //!
 //! The tables `A | B | C` stay in VRAM: a session starts from the region's packed 64-bit words at
 //! the point of their six bit rounds (`slab_word_values.comp` expands them, `8 B` an entry over
@@ -8,7 +9,8 @@
 //! `slab_zerocheck.comp` that folds the three tables by the round's challenge and returns
 //! `[T0, Tinf] = [sum_k e_k (A_{2k} B_{2k} + C_{2k}), sum_k e_k (A_{2k} + A_{2k+1}) (B_{2k} + B_{2k+1})]`
 //! of the folded tables (`80 B` back). The host keeps every scalar of the round message
-//! (`T1` from the running claim, the factor `k`), so the messages are the CPU prover's.
+//! (`T1` from the running claim, the factor `k`), so the messages are the CPU prover's. A weighted
+//! session returns the message itself, `sum_k E_k(n) q_k(n)` at the nodes `n = 0..=3` (`160 B`).
 
 use core::ops::Deref;
 
@@ -20,8 +22,10 @@ const MODE_SUMS: u32 = 0;
 const MODE_FOLD: u32 = 1;
 const FLAG_C: u32 = 1;
 const FLAG_SUMS: u32 = 2;
-/// Bytes of the sums at the front of the aux buffer; the challenge follows them.
-const SUMS_BYTES: u64 = 2 * BIN_EXT_BYTES as u64;
+const FLAG_TABLE: u32 = 4;
+/// Bytes of the sums at the front of the aux buffer (four for a weighted session); the challenge
+/// follows them.
+const SUMS_BYTES: u64 = 4 * BIN_EXT_BYTES as u64;
 const MAX_GROUPS: usize = 1024;
 
 /// One region's tables on the device.
@@ -34,11 +38,13 @@ pub struct GpuZerocheck<D: Deref<Target = Device>> {
     aux: Buffer,
     len: usize,
     has_c: bool,
+    /// A weight table `E` is the fourth side of the tables.
+    weighted: bool,
     kernel_ms: f64,
 }
 
 impl<D: Deref<Target = Device>> GpuZerocheck<D> {
-    fn alloc(dev: D, len: usize, has_c: bool) -> Result<Self, Error> {
+    fn alloc(dev: D, len: usize, has_c: bool, weighted: bool) -> Result<Self, Error> {
         if !dev.info().has_subgroup_size_control_32 {
             return Err(Error::Unsupported("VK_EXT_subgroup_size_control (compute subgroup size 32) not supported on this GPU"));
         }
@@ -46,24 +52,38 @@ impl<D: Deref<Target = Device>> GpuZerocheck<D> {
             return Err(Error::Shape(format!("GpuZerocheck needs a power-of-two length >= 2, got {len}")));
         }
         let elem = BIN_EXT_BYTES as u64;
-        let cur = dev.buffer(3 * len as u64 * elem)?;
-        let next = dev.buffer(3 * (len / 2) as u64 * elem)?;
+        let sides = if weighted { 4 } else { 3 };
+        let cur = dev.buffer(sides * len as u64 * elem)?;
+        let next = dev.buffer(sides * (len / 2) as u64 * elem)?;
         // `|lo| + |hi|` of a round's factors: at most 4,096 low entries and `pairs / |lo|` high ones.
-        let wts_cap = 4096 + len / 2 + 1;
+        let wts_cap = if weighted { 1 } else { 4096 + len / 2 + 1 };
         let wts = dev.buffer(wts_cap as u64 * elem)?;
         let aux = dev.buffer(SUMS_BYTES + elem)?;
-        Ok(Self { dev, cur, next, wts, wts_cap, aux, len, has_c, kernel_ms: 0.0 })
+        Ok(Self { dev, cur, next, wts, wts_cap, aux, len, has_c, weighted, kernel_ms: 0.0 })
     }
 
     /// Tables from packed words, one word a row (`c` empty for a region without a `C` side), each
     /// entry `sum_b bit_b(word) eq6[b]`.
     pub fn start_words(dev: D, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64]) -> Result<Self, Error> {
+        Self::start_words_in(dev, a, b, c, eq6, None)
+    }
+
+    /// [`Self::start_words`] with the weight table `e` (one entry a row): a weighted session,
+    /// driven by [`Self::sums_weighted`] and [`Self::bind_weighted`].
+    pub fn start_words_weighted(dev: D, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64], e: &[BinExt]) -> Result<Self, Error> {
+        if e.len() != a.len() {
+            return Err(Error::Shape(format!("GpuZerocheck weight of {} entries for {} rows", e.len(), a.len())));
+        }
+        Self::start_words_in(dev, a, b, c, eq6, Some(e))
+    }
+
+    fn start_words_in(dev: D, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64], e: Option<&[BinExt]>) -> Result<Self, Error> {
         let len = a.len();
         let has_c = !c.is_empty();
         if b.len() != len || (has_c && c.len() != len) {
             return Err(Error::Shape(format!("GpuZerocheck sides of {len}, {} and {} words", b.len(), c.len())));
         }
-        let mut s = Self::alloc(dev, len, has_c)?;
+        let mut s = Self::alloc(dev, len, has_c, e.is_some())?;
         let sides = if has_c { 3 } else { 2 };
         let words = s.dev.buffer((sides * len) as u64 * 8)?;
         let eq = s.dev.buffer(64 * BIN_EXT_BYTES as u64)?;
@@ -76,6 +96,9 @@ impl<D: Deref<Target = Device>> GpuZerocheck<D> {
         ];
         if has_c {
             steps.push(Step::UploadAt(&words, (2 * len * 8) as u64, words_as_bytes(c)));
+        }
+        if let Some(e) = e {
+            steps.push(Step::UploadAt(&s.cur, (3 * len * BIN_EXT_BYTES) as u64, binexts_as_bytes(e)));
         }
         steps.push(Step::TimerStart);
         for side in 0..sides as u32 {
@@ -91,7 +114,7 @@ impl<D: Deref<Target = Device>> GpuZerocheck<D> {
     /// device buffer `words` holding the `A` rows and then the `B` rows; the `C` side is `A & B`
     /// (`dsig_slab::skip`'s row rounds).
     pub(crate) fn start_rows(dev: D, words: &Buffer, rows: usize, bitw: &[BinExt; 128]) -> Result<Self, Error> {
-        let s = Self::alloc(dev, rows, true)?;
+        let s = Self::alloc(dev, rows, true, false)?;
         let eq = s.dev.buffer(128 * BIN_EXT_BYTES as u64)?;
         let groups = rows.div_ceil(256).min(4096) as u32;
         let n = to_u32(rows, "rows")?;
@@ -116,7 +139,7 @@ impl<D: Deref<Target = Device>> GpuZerocheck<D> {
         if b.len() != len || (has_c && c.len() != len) {
             return Err(Error::Shape(format!("GpuZerocheck sides of {len}, {} and {} entries", b.len(), c.len())));
         }
-        let s = Self::alloc(dev, len, has_c)?;
+        let s = Self::alloc(dev, len, has_c, false)?;
         let side = (len * BIN_EXT_BYTES) as u64;
         let mut steps = vec![Step::UploadAt(&s.cur, 0, binexts_as_bytes(a)), Step::UploadAt(&s.cur, side, binexts_as_bytes(b))];
         if has_c {
@@ -147,12 +170,16 @@ impl<D: Deref<Target = Device>> GpuZerocheck<D> {
         Ok(lo.len().trailing_zeros())
     }
 
-    fn dispatch(&mut self, mode: u32, pairs: usize, r: BinExt, factors: Option<(&[BinExt], &[BinExt])>) -> Result<Option<[BinExt; 2]>, Error> {
+    /// One dispatch of `mode` over `pairs` pairs; with `sums`, the round's sums come back (two for
+    /// an eq weight, whose factors `factors` gives, four for a weighted session).
+    fn dispatch(&mut self, mode: u32, pairs: usize, r: BinExt, sums: bool, factors: Option<(&[BinExt], &[BinExt])>) -> Result<Option<Vec<BinExt>>, Error> {
         let (param, flags) = match factors {
             Some((lo, hi)) => (self.check_factors(pairs, lo, hi)?, FLAG_SUMS),
+            None if sums => (0, FLAG_SUMS),
             None => (0, 0),
         };
-        let flags = flags | if self.has_c { FLAG_C } else { 0 };
+        let flags = flags | if self.has_c { FLAG_C } else { 0 } | if self.weighted { FLAG_TABLE } else { 0 };
+        let count = if self.weighted { 4 } else { 2 };
         let groups = pairs.div_ceil(128).clamp(1, MAX_GROUPS) as u32;
         let push = [to_u32(pairs, "pairs")?, mode, param, flags];
         let (src, dst) = (&self.cur, &self.next);
@@ -164,35 +191,74 @@ impl<D: Deref<Target = Device>> GpuZerocheck<D> {
         steps.push(Step::TimerStart);
         steps.push(Step::Dispatch(Kernel::SlabZerocheck, vec![src, dst, &self.wts, &self.aux], push, groups));
         steps.push(Step::TimerStop);
-        if factors.is_some() {
-            steps.push(Step::Download(&self.aux, 0, SUMS_BYTES));
+        if flags & FLAG_SUMS != 0 {
+            steps.push(Step::Download(&self.aux, 0, (count * BIN_EXT_BYTES) as u64));
         }
-        let sums = self.dev.run_with(&steps, |slices| {
-            slices.first().map(|b| {
-                let v = copy_bytes_to_binexts(b);
-                [v[0], v[1]]
-            })
-        })?;
+        let sums = self.dev.run_with(&steps, |slices| slices.first().map(|b| copy_bytes_to_binexts(b)))?;
         self.kernel_ms += self.dev.last_kernel_ms().unwrap_or(0.0);
         Ok(sums)
     }
 
+    fn eq_session(&self) -> Result<(), Error> {
+        if self.weighted {
+            return Err(Error::Shape("a weighted GpuZerocheck takes no eq factors".into()));
+        }
+        Ok(())
+    }
+
+    fn weighted_session(&self) -> Result<(), Error> {
+        if !self.weighted {
+            return Err(Error::Shape("an eq-weight GpuZerocheck has no weight table".into()));
+        }
+        Ok(())
+    }
+
     /// `[T0, Tinf]` of the current tables, `e_k = lo[k mod |lo|] hi[k / |lo|]`.
     pub fn sums(&mut self, lo: &[BinExt], hi: &[BinExt]) -> Result<[BinExt; 2], Error> {
+        self.eq_session()?;
         let pairs = self.len / 2;
-        Ok(self.dispatch(MODE_SUMS, pairs, BinExt::ZERO, Some((lo, hi)))?.expect("sums requested"))
+        let v = self.dispatch(MODE_SUMS, pairs, BinExt::ZERO, true, Some((lo, hi)))?.expect("sums requested");
+        Ok([v[0], v[1]])
     }
 
     /// Fold the tables at `r` (`x_j <- x_{2j} + r (x_{2j} + x_{2j+1})`) and, given the next round's
     /// factors, return its `[T0, Tinf]`. The tables hold at least four entries.
     pub fn bind(&mut self, r: BinExt, next: Option<(&[BinExt], &[BinExt])>) -> Result<Option<[BinExt; 2]>, Error> {
+        self.eq_session()?;
+        Ok(self.fold(r, next.is_some(), next)?.map(|v| [v[0], v[1]]))
+    }
+
+    /// A weighted session's round message: `sum_k E_k(n) q_k(n)` at the nodes `n = 0..=3`, with
+    /// `x(n) = x_{2k} + n (x_{2k} + x_{2k+1})` for each of `E`, `A`, `B`, `C` and `q = A B + C`.
+    pub fn sums_weighted(&mut self) -> Result<[BinExt; 4], Error> {
+        self.weighted_session()?;
+        let pairs = self.len / 2;
+        let v = self.dispatch(MODE_SUMS, pairs, BinExt::ZERO, true, None)?.expect("sums requested");
+        Ok([v[0], v[1], v[2], v[3]])
+    }
+
+    /// Fold a weighted session's tables and weight at `r` and, with `next`, return the next
+    /// round's message ([`Self::sums_weighted`]). The tables hold at least four entries.
+    pub fn bind_weighted(&mut self, r: BinExt, next: bool) -> Result<Option<[BinExt; 4]>, Error> {
+        self.weighted_session()?;
+        Ok(self.fold(r, next, None)?.map(|v| [v[0], v[1], v[2], v[3]]))
+    }
+
+    fn fold(&mut self, r: BinExt, sums: bool, factors: Option<(&[BinExt], &[BinExt])>) -> Result<Option<Vec<BinExt>>, Error> {
         if self.len < 4 {
             return Err(Error::Shape(format!("GpuZerocheck folds tables of at least 4 entries, not {}", self.len)));
         }
-        let out = self.dispatch(MODE_FOLD, self.len / 4, r, next)?;
+        let out = self.dispatch(MODE_FOLD, self.len / 4, r, sums, factors)?;
         core::mem::swap(&mut self.cur, &mut self.next);
         self.len /= 2;
         Ok(out)
+    }
+
+    /// A weighted session's weight table `E`.
+    pub fn weight(&self) -> Result<Vec<BinExt>, Error> {
+        self.weighted_session()?;
+        let side = (self.len * BIN_EXT_BYTES) as u64;
+        self.dev.run_with(&[Step::Download(&self.cur, 3 * side, side)], |slices| copy_bytes_to_binexts(slices[0]))
     }
 
     /// The tables `[A, B, C]` (`C` empty without a `C` side).
