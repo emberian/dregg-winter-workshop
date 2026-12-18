@@ -56,7 +56,8 @@ theorem sysOk_restrict {cfg : AgaveConfig} {sv : Trjitt.SvmSyscalls.SysvarTable}
     fun hm t hc' hcost hpre => ?_,
     fun key id size n cost hty hm t hc' hcost hout hloc b hf hsz => ?_,
     fun hm t hc' hcost hout hdst buf o hres hov b hf => ?_, fun hm t hc' hcost => ?_,
-    fun hm t hc' hcost hd seeds pid hr hsz => ?_⟩
+    fun hm t hc' hcost hd seeds pid hr hsz => ?_,
+    fun hm t hc' hd seeds pid hr k hh hf hsz hcost ho hb hap => ?_⟩
   · simpa [restrict, hk _ hm] using h.memcpy hm t hc' hcost hpre
   · simpa [restrict, hk _ hm] using h.memmove hm t hc' hcost hpre
   · simpa [restrict, hk _ hm] using h.memset hm t hc' hcost hpre
@@ -66,6 +67,7 @@ theorem sysOk_restrict {cfg : AgaveConfig} {sv : Trjitt.SvmSyscalls.SysvarTable}
   · simpa [restrict, hk _ hm] using h.getSysvar hm t hc' hcost hout hdst buf o hres hov b hf
   · simpa [restrict, hk _ hm] using h.stackHeight hm t hc' hcost
   · simpa [restrict, hk _ hm] using h.create hm t hc' hcost hd seeds pid hr hsz
+  · simpa [restrict, hk _ hm] using h.find hm t hc' hd seeds pid hr k hh hf hsz hcost ho hb hap
 
 /-- trjitt's machine configuration translates syscall slices as the runtime does for `p`: the same
     stack frame gaps and 4 KiB frames. `ProgRel` gives it for the verified program's
