@@ -456,29 +456,65 @@ fn solve(circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64]) -> Vec<u6
     witness
 }
 
-/// Run a binary-field prover inside a Vulkan scope ([`dsig_slab::gpu::try_with_gpu`]) when built
-/// with the `vulkan` feature and run with `SOLANA_BLOCK_GPU=1`, printing what ran on the device;
-/// otherwise on the CPU. The proof's bytes are the CPU's either way.
+/// Where the binary-field provers run: `SOLANA_BLOCK_GPU=1` on the GPU (a Vulkan scope,
+/// [`dsig_slab::gpu::try_with_gpu`], on one GPU service the whole process shares), `compare` on
+/// both, the CPU first, requiring equal proofs; otherwise on the CPU. Needs the `vulkan` feature.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GpuMode {
+    Cpu,
+    Gpu,
+    Compare,
+}
+
+fn gpu_mode() -> GpuMode {
+    match std::env::var("SOLANA_BLOCK_GPU").as_deref() {
+        Ok("1") => GpuMode::Gpu,
+        Ok("compare") => GpuMode::Compare,
+        _ => GpuMode::Cpu,
+    }
+}
+
+#[cfg(feature = "vulkan")]
+fn gpu_client() -> &'static dsig_slab::gpu::GpuClient {
+    static CLIENT: std::sync::OnceLock<dsig_slab::gpu::GpuClient> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        dsig_slab::gpu::GpuService::start().expect("a Vulkan device with subgroup-32 compute").detach()
+    })
+}
+
+/// Run a binary-field prover where [`gpu_mode`] says, printing what ran on the device and the
+/// host<->device traffic of the scope (the service's, so with several provers at once it counts
+/// theirs too).
 fn on_gpu<R>(f: impl FnOnce() -> R) -> R {
+    if gpu_mode() == GpuMode::Cpu {
+        return f();
+    }
     #[cfg(feature = "vulkan")]
-    if std::env::var("SOLANA_BLOCK_GPU").is_ok_and(|v| v == "1") {
-        use dsig_slab::gpu::{GpuService, try_with_gpu};
-        let service = GpuService::start().expect("a Vulkan device with subgroup-32 compute");
-        let gpu = service.client();
-        let (r, stats) = try_with_gpu(&gpu, f).expect("a GPU scope");
+    {
+        let gpu = gpu_client();
+        let before = gpu.transfer_stats();
+        let (r, stats) = dsig_slab::gpu::try_with_gpu(gpu, f).expect("a GPU scope");
+        let moved = gpu.transfer_stats().since(&before);
         println!(
-            "  on {}: {} commits, {} opens, pcs kernels {:.1} ms, {} dense sessions ({:.1} ms), {} CPU fallbacks",
+            "  on {}: {} commits, {} opens, pcs kernels {:.1} ms, {} dense sessions ({:.1} ms), {} row sessions ({:.1} ms), \
+             {} CPU fallbacks; {} jobs, up {} B, down {} B",
             gpu.info().name,
             stats.binpcs_commits,
             stats.binpcs_opens,
             stats.binpcs_gpu_kernel_ms,
             stats.dense_sessions_started,
             stats.dense_gpu_kernel_ms,
+            stats.pointer_link_row_sessions,
+            stats.pointer_link_row_gpu_kernel_ms,
             stats.cpu_fallbacks,
+            moved.jobs,
+            moved.upload_bytes,
+            moved.download_bytes,
         );
-        return r;
+        r
     }
-    f()
+    #[cfg(not(feature = "vulkan"))]
+    panic!("SOLANA_BLOCK_GPU needs a build with --features vulkan")
 }
 
 /// A bank step's witness: its run order when given, else the generic solver.
@@ -508,11 +544,19 @@ fn bank_proof(slcl: &[u8], vec: &[u8], slrn: Option<&[u8]>) -> (f64, f64, usize,
     assert_eq!(digest, frozen, "the circuit's output is the recorded bank hash");
     circuit.check_witness(&io, &witness).unwrap();
     let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
-    let mut rng = XofRng::from_seed([0xB5; 32]);
+    let prove = || prove_slab_circuit_transparent(&circuit, &io, &witness, CONTEXT, target, dest, &mut XofRng::from_seed([0xB5; 32])).unwrap();
+    let on_cpu = (gpu_mode() == GpuMode::Compare).then(|| {
+        let t = Instant::now();
+        (prove(), t.elapsed().as_secs_f64() * 1e3)
+    });
     reset_peak();
     let t = Instant::now();
-    let proof = on_gpu(|| prove_slab_circuit_transparent(&circuit, &io, &witness, CONTEXT, target, dest, &mut rng).unwrap());
+    let proof = on_gpu(prove);
     let (p_ms, mb) = (t.elapsed().as_secs_f64() * 1e3, peak_mb());
+    if let Some((cpu, cpu_ms)) = on_cpu {
+        assert!(cpu == proof, "the GPU bank-step proof differs from the CPU's");
+        println!("  bank step: CPU {cpu_ms:.1} ms, GPU {p_ms:.1} ms ({:.2}x), proofs identical (load {})", cpu_ms / p_ms, load());
+    }
     // The receiver: the circuit loaded afresh, the public words.
     let receiver = LoadedSlabCircuit::from_slcl_bytes(slcl).unwrap();
     let t = Instant::now();
