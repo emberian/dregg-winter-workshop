@@ -78,8 +78,8 @@ name = "panzk-arx-emit"
 root = "ArxEmit"
 
 # Mainnet Alpenglow certificates received (Votor's quorum with blsVerify, the opening of the
-# certified BlockId to its bank hash) and the BLS sidecar's epoch, certificate and pairing copies of
-# their aggregates (AlpenglowCertEmit.lean):
+# certified BlockId to its bank hash) and the BLS sidecar's key copies of their epoch
+# (AlpenglowCertEmit.lean):
 # `lake exe alpenglow-cert-emit OUT_DIR (FOOTER.json FOOTER.solcap OPENING.json CERTIFIED.solcap)...`.
 [[lean_exe]]
 name = "alpenglow-cert-emit"

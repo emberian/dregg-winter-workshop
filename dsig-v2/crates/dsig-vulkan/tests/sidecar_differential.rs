@@ -320,11 +320,12 @@ fn ed25519_batch_on_vulkan_has_the_cpu_proof_bytes() {
 }
 
 /// The slot's Alpenglow fast certificate over BLS12-381 (epoch 1117's 644 keys, slot 482,658,308's
-/// certificate and pairing) proved on the host and with the GPU service attached, from the same
+/// certificate from block 482,658,310's footer, its copies computed by `bls12381::cert_copies` and
+/// `witness::pairing_copy`) proved on the host and with the GPU service attached, from the same
 /// seed: the same epoch proof and certificate proof. Prints the prove times.
 #[test]
 fn bls_certificate_on_vulkan_has_the_cpu_proof_bytes() {
-    use dsig_sidecar::bls12381::{BlsCertificate, BlsEpoch, parse_witnesses};
+    use dsig_sidecar::bls12381::{BlsCertificate, BlsEpoch, alpenglow::FastCertificate, cert_copies, parse_witnesses, witness::pairing_copy};
     let Some(svc) = service("bls_certificate") else { return };
     let client = svc.client();
     let circuits = concat!(env!("CARGO_MANIFEST_DIR"), "/../dsig-sidecar/circuits");
@@ -334,8 +335,11 @@ fn bls_certificate_on_vulkan_has_the_cpu_proof_bytes() {
     let epoch = BlsEpoch::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
     let cert = BlsCertificate::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
     let keys = parse_witnesses(&read("alpenglow_keys_1117.wit"), epoch.keys.circuit.in_size).unwrap();
-    let cert_copies = parse_witnesses(&read("alpenglow_cert_482658308_notarize.wit"), cert.cert.circuit.in_size).unwrap();
-    let pairing = parse_witnesses(&read("alpenglow_pairing_482658308_notarize.wit"), cert.pairing.circuit.in_size).unwrap().remove(0);
+    let footer = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../consensus/helius/mainnet/block-482658310.footer.json")).unwrap();
+    let fc = FastCertificate::from_footer(&footer, n).expect("a fast certificate");
+    assert_eq!(fc.slot, 482_658_308);
+    let (cert_copies, end) = cert_copies(&keys, &fc.bits);
+    let pairing = pairing_copy(&fc.sig, &hash_to_g2(&fc.payload()), &[end[1], end[2]]).expect("the signature decodes");
     let prove = || {
         let mut rng = XofRng::from_seed([0x5b; 32]);
         let t = Instant::now();
@@ -355,4 +359,19 @@ fn bls_certificate_on_vulkan_has_the_cpu_proof_bytes() {
         client.sidecar_stats(),
         client.sidecar_gkr_stats()
     );
+}
+
+/// blst's `H = hash_to_curve(msg, DST_POP)` (RFC 9380), as the receiver computes it.
+fn hash_to_g2(msg: &[u8]) -> dsig_sidecar::bls12381::G2Coords {
+    const DST_POP: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+    let mut p = blst::blst_p2::default();
+    let mut a = blst::blst_p2_affine::default();
+    let mut ser = [0u8; 192];
+    // SAFETY: blst writes into the three locals and reads `msg` and `DST_POP` within their lengths.
+    unsafe {
+        blst::blst_hash_to_g2(&mut p, msg.as_ptr(), msg.len(), DST_POP.as_ptr(), DST_POP.len(), core::ptr::null(), 0);
+        blst::blst_p2_to_affine(&mut a, &p);
+        blst::blst_p2_affine_serialize(ser.as_mut_ptr(), &a);
+    }
+    dsig_sidecar::bls12381::g2_from_uncompressed(&ser).unwrap()
 }

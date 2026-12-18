@@ -13,6 +13,8 @@ dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
 dsig-sidecar = { path = "../dsig-sidecar" }
 
 [dev-dependencies]
+# blst's hash to G2 for an Alpenglow certificate's pairing copy (`H` of the vote's payload).
+blst = "0.3.17"
 dsig-lattice-pcs = { path = "../dsig-lattice-pcs" }
 dsig-whir = { path = "../dsig-whir" }
 

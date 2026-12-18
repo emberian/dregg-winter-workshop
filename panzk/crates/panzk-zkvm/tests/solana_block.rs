@@ -31,11 +31,11 @@
 //! The slot's transactions and signatures are counted from its wire; a part is proved on the slot
 //! when its inputs exist:
 //!
-//! * finality: `dsig-sidecar/circuits/alpenglow_{cert,pairing}_<slot>_notarize.wit`
-//!   (`scripts/emit-all panzk/alpenglow-cert`); for another slot, slot 482,658,308's certificate
+//! * finality: the epoch's key copies `dsig-sidecar/circuits/alpenglow_keys_1117.wit`
+//!   (`scripts/emit-all panzk/alpenglow-cert`) and the carrier's captured footer and stakes; the
+//!   certificate's copies are computed from them; for another slot, slot 482,658,308's certificate
 //!   over the same 644 voters is the stand-in;
-//! * signatures: `dsig-sidecar/circuits/ed25519_<slot>.wit` (`scripts/emit-all dsig/ed25519-slots`,
-//!   `sidecar-emit ed25519-wire` of the slot's wire); otherwise copies of `ed25519_vectors.wit`;
+//! * signatures: the slot's wire; each input vector is computed by `ed25519::witness`;
 //! * bank: `<dir>/<slot>/solana_bank_step_open.{slcl,vec}` (the tree-opened step,
 //!   `Solana.OpenStep.stepCircuit_step`, the one the theorem reads) or
 //!   `<dir>/<slot>/solana_bank_step.{slcl,vec}` (whole images, `Solana.Step.stepCircuit_step`) for a
@@ -298,10 +298,8 @@ fn wire_signatures(b: &[u8]) -> (usize, Vec<([u8; 32], [u8; 64], Vec<u8>)>) {
 /// key, signature and message from the slot's transactions (`block-<slot>.wire`, captured) and
 /// computes `k = SHA-512(R || A || M) mod L` itself ([`ed25519::challenge`]); the proof verifies
 /// against exactly those, so it gives `verify_strict` of every signature of the slot
-/// (`Dsig.Sidecar.Link.public_verifyStrict`). The witnesses are `sidecar-emit ed25519-wire`'s
-/// (`ed25519_<slot>.wit`, `scripts/emit-all dsig/ed25519-slots`); without them the batch is the
-/// same size of copies of `ed25519_vectors.wit`, a stand-in. Returns the transaction and signature
-/// counts.
+/// (`Dsig.Sidecar.Link.public_verifyStrict`). The input vectors are computed from each signature
+/// by the circuit's run order (`ed25519::witness`). Returns the transaction and signature counts.
 fn signatures(slot: u64, rows: &mut Vec<Row>) -> (usize, usize) {
     let (txs, sigs) = wire_signatures(&repo(&format!("consensus/solcap/mainnet/block-{slot}.wire")));
     let items: Vec<([u8; 32], [u8; 64], [u8; 32])> =

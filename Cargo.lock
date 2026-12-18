@@ -2517,6 +2517,7 @@ dependencies = [
 name = "dsig-vulkan"
 version = "0.1.0"
 dependencies = [
+ "blst",
  "dsig-binfield",
  "dsig-field",
  "dsig-keccak-gkr",
