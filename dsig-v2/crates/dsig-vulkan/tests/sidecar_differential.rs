@@ -107,6 +107,7 @@ fn kernels_match_montfp<F: PrimeField + std::fmt::Debug>(dev: &Device) {
     let diff: Vec<F> = elems(&run(2, 0));
     let canon = run(3, 0);
     let chain: Vec<F> = elems(&run(4, 5));
+    let inv: Vec<F> = elems(&run(5, 0));
     let n = field.limbs();
     for i in 0..a.len() {
         let (x, y) = (a[i], b[i]);
@@ -118,6 +119,9 @@ fn kernels_match_montfp<F: PrimeField + std::fmt::Debug>(dev: &Device) {
         let want: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(&canon[i * n..(i + 1) * n], &want[..], "{} canonical value {i}: {x:?}", field.name);
         assert_eq!(chain[i], x * y * y * y * y * y, "{} chain {i}: {x:?} {y:?}", field.name);
+        if !x.is_zero() {
+            assert_eq!(inv[i], x.inverse(), "{} inverse {i}: {x:?}", field.name);
+        }
     }
 }
 

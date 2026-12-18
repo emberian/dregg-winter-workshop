@@ -1,6 +1,10 @@
 //! The sidecar's prime-field BaseFold commitment on the GPU ([`dsig_sidecar::accel`]), bit for
-//! bit the host prover's: Montgomery products on 32-bit limbs (`shaders/include/montfp.glsl`,
-//! the same fully reduced `a b R^-1 mod p` as `MontFp`), the DIF layers of the elliptic-curve FFT
+//! bit the host prover's: products on 32-bit limbs (`shaders/include/montfp.glsl`) of the values
+//! `MontFp` holds, each element in its field's device form (2^255 - 19: the canonical value,
+//! reduced by the special form; BLS12-381: `MontFp`'s Montgomery form), converted at the
+//! boundary (MontFp's words in, MontFp's words out: [`FieldKernels::to_device`],
+//! [`FieldKernels::from_device`], and `shaders/sidecar_convert.comp` for large tables), the DIF
+//! layers of the elliptic-curve FFT
 //! (or circle) domain with its twiddles resident in VRAM, the leaf messages assembled from the
 //! canonical bytes of the codeword, the mask codeword and the salts, and the TurboSHAKE256 tree.
 //! The codewords stay on the device: a commitment downloads its root, an opening its queried
@@ -45,8 +49,13 @@ struct FieldKernels {
     form_term: Kernel,
     /// Base elements of one shared-memory tile of `tile`.
     tile_elems: usize,
-    /// `a + b` on the host (the GKR's partial sums).
+    /// `a + b` on the host (the GKR's partial sums; the same in either form).
     add: fn(&[u64], &[u64]) -> Result<Vec<u64>, Error>,
+    /// MontFp's words to the device form and back, on the host and (when the forms differ) on
+    /// the device.
+    to_device: fn(&[u64]) -> Result<Vec<u64>, Error>,
+    from_device: fn(&[u64]) -> Result<Vec<u64>, Error>,
+    convert: Option<Kernel>,
 }
 
 /// The fields the kernels are compiled for.
@@ -68,6 +77,9 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
             form_term: Kernel::SidecarFormTermFp25519,
             tile_elems: 1024,
             add: add_words::<dsig_sidecar::fields::Fp25519>,
+            to_device: canonical_words::<dsig_sidecar::fields::Fp25519>,
+            from_device: montgomery_words::<dsig_sidecar::fields::Fp25519>,
+            convert: Some(Kernel::SidecarConvertFp25519),
         });
     }
     const PBLS381: [u64; 6] = [
@@ -94,6 +106,9 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
             form_term: Kernel::SidecarFormTermBls381,
             tile_elems: 512,
             add: add_words::<dsig_sidecar::fields::FpBls381>,
+            to_device: same_words,
+            from_device: same_words,
+            convert: None,
         });
     }
     Err(Error::Unsupported("no sidecar kernels for this field (compiled: 2^255 - 19, BLS12-381)"))
@@ -107,13 +122,54 @@ fn add_words<F: PrimeField>(a: &[u64], b: &[u64]) -> Result<Vec<u64>, Error> {
     Ok(F::device_words(&sum).expect("a device field").to_vec())
 }
 
+/// MontFp's words of `F` as the canonical values (a device form of `F`).
+fn canonical_words<F: PrimeField>(w: &[u64]) -> Result<Vec<u64>, Error> {
+    let elems = F::from_device_words(w).ok_or_else(|| Error::Shape("a host element not below the modulus".into()))?;
+    let limbs = w.len() / elems.len().max(1);
+    let mut bytes = vec![0u8; 8 * limbs];
+    let mut out = Vec::with_capacity(w.len());
+    for x in elems {
+        x.write_le(&mut bytes);
+        out.extend(bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("eight bytes"))));
+    }
+    Ok(out)
+}
+
+/// Canonical values of `F` as MontFp's words.
+fn montgomery_words<F: PrimeField>(w: &[u64]) -> Result<Vec<u64>, Error> {
+    let limbs = F::device_field().expect("a device field").limbs();
+    let mut bytes = vec![0u8; 8 * limbs];
+    let mut elems: Vec<F> = Vec::with_capacity(w.len() / limbs);
+    for c in w.chunks_exact(limbs) {
+        for (b, l) in bytes.chunks_exact_mut(8).zip(c) {
+            b.copy_from_slice(&l.to_le_bytes());
+        }
+        elems.push(F::read_le(&bytes).ok_or_else(|| Error::Shape("a device element not below the modulus".into()))?);
+    }
+    Ok(F::device_words(&elems).expect("a device field").to_vec())
+}
+
+/// The words of a field whose device form is MontFp's.
+fn same_words(w: &[u64]) -> Result<Vec<u64>, Error> {
+    Ok(w.to_vec())
+}
+
+/// Convert elements `at .. at + n` of `buf` in place, MontFp's words to the device form
+/// (`to_device`) or back; nothing when the forms agree.
+fn convert_step<'a>(k: &FieldKernels, dev: &Device, buf: &'a Buffer, at: usize, n: usize, to_device: bool) -> Result<Option<Step<'a>>, Error> {
+    let Some(kernel) = k.convert else { return Ok(None) };
+    let push = [to_u32(n, "elements")?, to_device as u32, to_u32(at, "element")?, to_u32(at, "element")?];
+    Ok(Some(Step::Dispatch(kernel, vec![buf, buf], push, groups(dev, n)?)))
+}
+
 /// Element-wise operations of `shaders/sidecar_fp_ops.comp` on Montgomery words of `field`
-/// (`a`, `b` of equal length): `op` 0 product, 1 sum, 2 difference, 3 canonical value of `a`,
-/// 4 `a b^iters`. Returns the result words and the kernel time.
+/// (`a`, `b` of equal length), each through the device form and back: `op` 0 product, 1 sum,
+/// 2 difference, 3 canonical value of `a`, 4 `a b^iters`, 5 `a^-1`. Returns the result words and
+/// the kernel time.
 pub fn fp_ops(dev: &Device, field: &DeviceField, op: u32, a: &[u64], b: &[u64], iters: u32) -> Result<(Vec<u64>, f64), Error> {
     let k = kernels_for(field)?;
     let limbs = k.limbs32 / 2;
-    if a.len() != b.len() || !a.len().is_multiple_of(limbs) || a.is_empty() || op > 4 {
+    if a.len() != b.len() || !a.len().is_multiple_of(limbs) || a.is_empty() || op > 5 {
         return Err(Error::Shape("fp_ops takes two equal whole-element word slices and op 0..=4".into()));
     }
     let n = a.len() / limbs;
@@ -150,6 +206,7 @@ const PSI_SLICE_LOG: usize = 22;
 /// A domain's twiddles in VRAM: layer 0's table in one buffer, layers `1 ..` packed in a
 /// second at [`layer_offset`] (each at most 2^(n-1) elements: 1 GiB at 2^26 and 256 bits).
 pub struct ResidentDomain {
+    kernels: FieldKernels,
     log_size: usize,
     layers: usize,
     tw0: [Buffer; 2],
@@ -206,6 +263,7 @@ pub struct GpuBaseFold {
 /// A committed codeword in VRAM (and its mask codeword and tree).
 pub struct GpuCodeword {
     dev: Rc<Device>,
+    kernels: FieldKernels,
     limbs32: usize,
     chunks: Vec<Buffer>,
     chunk_scalars: usize,
@@ -259,7 +317,8 @@ impl GpuBaseFold {
         let d = match &domain.source {
             DomainSource::Twiddles { tw0, tw1 } => {
                 let m = domain.log_size;
-                let eb = (kernels_for(field)?.limbs32 * 4) as u64;
+                let k = kernels_for(field)?;
+                let eb = (k.limbs32 * 4) as u64;
                 let mut upload = |layers: &[&[u64]]| -> Result<[Buffer; 2], Error> {
                     let pair = [self.dev.buffer(eb << (m - 1))?, self.dev.buffer((eb << (m - 1)).max(eb))?];
                     for (s, w) in layers.iter().enumerate() {
@@ -268,8 +327,11 @@ impl GpuBaseFold {
                             return Err(Error::Shape(format!("twiddles of layer {s}: {} bytes", data.len())));
                         }
                         let (buf, at) = if s == 0 { (&pair[0], 0) } else { (&pair[1], layer_offset(m, s) as u64 * eb) };
-                        for (k, part) in data.chunks(UPLOAD_BYTES).enumerate() {
-                            self.dev.run_with(&[Step::UploadAt(buf, at + (k * UPLOAD_BYTES) as u64, part)], |_| ())?;
+                        for (c, part) in data.chunks(UPLOAD_BYTES).enumerate() {
+                            self.dev.run_with(&[Step::UploadAt(buf, at + (c * UPLOAD_BYTES) as u64, part)], |_| ())?;
+                        }
+                        if let Some(step) = convert_step(&k, &self.dev, buf, (at / eb) as usize, w.len() / (k.limbs32 / 2), true)? {
+                            self.dev.run_with(&[step], |_| ())?;
                         }
                         bytes += data.len() as u64;
                     }
@@ -278,7 +340,7 @@ impl GpuBaseFold {
                 let layers = tw0.len();
                 let tw0 = upload(tw0)?;
                 let tw1 = tw1.as_ref().map(|t| upload(t)).transpose()?;
-                ResidentDomain { log_size: m, layers, tw0, tw1 }
+                ResidentDomain { kernels: k, log_size: m, layers, tw0, tw1 }
             }
             DomainSource::Ecfft(plan) => self.build_ecfft(field, domain.log_size, plan)?,
         };
@@ -309,11 +371,14 @@ impl GpuBaseFold {
         let scratch = self.dev.buffer(eb << PSI_SLICE_LOG.max(layers - 1))?;
         let mut consts = plan.a2.clone();
         consts.extend_from_slice(&plan.steps);
+        let consts = (k.to_device)(&consts)?;
+        let isos = (k.to_device)(&plan.isos)?;
+        let offsets = (k.to_device)(&plan.offsets)?;
         let cbuf = self.dev.buffer((consts.len() * 8) as u64)?;
-        let ibuf = self.dev.buffer((plan.isos.len() * 8).max(64) as u64)?;
+        let ibuf = self.dev.buffer((isos.len() * 8).max(64) as u64)?;
         let mut up = vec![Step::Upload(&cbuf, words_as_bytes(&consts))];
-        if !plan.isos.is_empty() {
-            up.push(Step::Upload(&ibuf, words_as_bytes(&plan.isos)));
+        if !isos.is_empty() {
+            up.push(Step::Upload(&ibuf, words_as_bytes(&isos)));
         }
         self.dev.run_with(&up, |_| ())?;
         let split = |count: usize| -> (usize, usize) {
@@ -321,7 +386,7 @@ impl GpuBaseFold {
             (count.div_ceil(chunk), chunk)
         };
         for c in 0..cosets {
-            let offset = &plan.offsets[2 * limbs * c..2 * limbs * (c + 1)];
+            let offset = &offsets[2 * limbs * c..2 * limbs * (c + 1)];
             let mut steps = vec![Step::Upload(&pts, words_as_bytes(offset))];
             for t in 0..layers {
                 let count = 1usize << t;
@@ -359,7 +424,7 @@ impl GpuBaseFold {
         if !steps.is_empty() {
             self.dev.run_with(&steps, |_| ())?;
         }
-        Ok(ResidentDomain { log_size: m, layers, tw0, tw1: Some(tw1) })
+        Ok(ResidentDomain { kernels: k, log_size: m, layers, tw0, tw1: Some(tw1) })
     }
 
     /// Layer `layer`'s resident twiddles `(tw0, tw1)` of a domain already made resident (the
@@ -372,9 +437,10 @@ impl GpuBaseFold {
         let eb = (d.tw0[0].size() >> (d.log_size - 1)) as u64;
         let len = eb << (d.log_size - 1 - layer);
         let ((b0, o0), (b1, o1)) = (d.table(layer, false), d.table(layer, true));
-        self.dev.run_with(&[Step::Download(b0, o0 as u64 * eb, len), Step::Download(b1, o1 as u64 * eb, len)], |s| {
+        let (t0, t1) = self.dev.run_with(&[Step::Download(b0, o0 as u64 * eb, len), Step::Download(b1, o1 as u64 * eb, len)], |s| {
             (crate::copy_bytes_to_words(s[0]), crate::copy_bytes_to_words(s[1]))
-        })
+        })?;
+        Ok(((d.kernels.from_device)(&t0)?, (d.kernels.from_device)(&t1)?))
     }
 
     /// The encoding of `2^live` scalars (`slots` elements each, already in `bufs` block 0 of
@@ -469,9 +535,10 @@ impl GpuBaseFold {
             return Err(shape("a block wider than one chunk"));
         }
         let leaves = n_scalars >> job.fiber_log;
-        if leaves < 2 || job.digest_bytes != 32 || !job.salt_bytes.is_multiple_of(8) || job.salts.len() != leaves * job.salt_bytes {
+        if leaves < 2 || job.digest_bytes != 32 || !job.salt_bytes.is_multiple_of(8) || job.salts.is_none() != (job.salt_bytes == 0) {
             return Err(shape("leaves, digest width (32 bytes) or salts"));
         }
+        let salt_len = leaves * job.salt_bytes;
         let elem_bytes = (k.limbs32 * 4) as u64;
         let chunk_bytes = (chunk_scalars * job.slots) as u64 * elem_bytes;
         let chunks: Vec<Buffer> = (0..n_scalars / chunk_scalars).map(|_| self.dev.buffer(chunk_bytes)).collect::<Result<_, _>>()?;
@@ -488,7 +555,19 @@ impl GpuBaseFold {
             }
             Some((self.dev.buffer(leaves as u64 * job.mask_slots as u64 * elem_bytes)?, m_scalars.trailing_zeros() as usize))
         };
-        let salts = self.dev.buffer(job.salts.len().max(8) as u64)?;
+        let salts = self.dev.buffer(salt_len.max(8) as u64)?;
+        // The salts' stretch of the coin stream: its whole blocks, then shifted to its first byte.
+        const RATE: u64 = 136;
+        let stream = job.salts.map(|st| {
+            let first = st.pos / RATE;
+            let blocks = (st.pos + salt_len as u64).div_ceil(RATE) - first;
+            (st, first, blocks)
+        });
+        let (xof_scratch, xof_seed) = match &stream {
+            Some((_, _, blocks)) => (Some(self.dev.buffer(blocks * RATE + 8)?), Some(self.dev.buffer(32)?)),
+            None => (None, None),
+        };
+        let seed_bytes: Vec<u8> = stream.map(|(st, _, _)| st.seed.iter().flat_map(|w| w.to_le_bytes()).collect()).unwrap_or_default();
         let digest_words = job.digest_bytes / 8;
         let nodes = self.dev.buffer((2 * leaves * digest_words * 8) as u64)?;
         let coeff_bytes = (job.coeffs.len() * 8) as u64;
@@ -499,14 +578,21 @@ impl GpuBaseFold {
 
         let t = Instant::now();
         let mut up = vec![Step::Upload(&chunks[0], words_as_bytes(job.coeffs))];
+        up.extend(convert_step(&k, &self.dev, &chunks[0], 0, job.coeffs.len() / limbs, true)?);
         if let Some(kept) = &kept {
             up.push(Step::Copy(&chunks[0], 0, kept, 0, coeff_bytes));
         }
         if let Some((m, _)) = &mask {
             up.push(Step::Upload(m, words_as_bytes(job.mask)));
+            up.extend(convert_step(&k, &self.dev, m, 0, job.mask.len() / limbs, true)?);
         }
-        if !job.salts.is_empty() {
-            up.push(Step::Upload(&salts, job.salts));
+        if let (Some((st, first, blocks)), Some(scratch), Some(seed)) = (stream, &xof_scratch, &xof_seed) {
+            up.push(Step::Upload(seed, &seed_bytes));
+            let block_push = [0, to_u32(blocks as usize, "stream blocks")?, first as u32, (first >> 32) as u32, 0, 0, 0, 0];
+            up.push(Step::Dispatch8(Kernel::SidecarXof, vec![scratch, &salts, seed], block_push, groups(&self.dev, blocks as usize)?));
+            let words = salt_len / 8;
+            let shift_push = [1, to_u32(words, "salt words")?, 0, 0, (st.pos - first * RATE) as u32, 0, 0, 0];
+            up.push(Step::Dispatch8(Kernel::SidecarXof, vec![scratch, &salts, seed], shift_push, groups(&self.dev, words)?));
         }
         self.dev.run_with(&up, |_| ())?;
         let upload_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -558,10 +644,11 @@ impl GpuBaseFold {
         st.leaf_ms += leaf_ms;
         st.node_ms += node_ms;
         st.upload_ms += upload_ms;
-        st.upload_bytes += (job.coeffs.len() * 8 + job.mask.len() * 8 + job.salts.len()) as u64;
+        st.upload_bytes += (job.coeffs.len() * 8 + job.mask.len() * 8) as u64;
         drop(st);
         Ok(GpuCodeword {
             dev: self.dev.clone(),
+            kernels: k,
             limbs32: k.limbs32,
             chunks,
             chunk_scalars,
@@ -626,7 +713,7 @@ impl GpuCodeword {
         steps.push(Step::DownloadGather(&self.nodes, &sib_offsets, self.digest_bytes as u64));
         let nc = self.chunks.len();
         let has_mask = self.mask.is_some();
-        self.dev.run_with(&steps, |s| {
+        let o = self.dev.run_with(&steps, |s| {
             let mut fibers = Vec::with_capacity(leaves.len() * (fiber_bytes as usize / 8));
             for part in &s[..nc] {
                 fibers.extend(crate::copy_bytes_to_words(part));
@@ -634,7 +721,8 @@ impl GpuCodeword {
             let mask = if has_mask { crate::copy_bytes_to_words(s[nc]) } else { Vec::new() };
             let siblings = s[nc + has_mask as usize].to_vec();
             DeviceOpening { fibers, mask, siblings }
-        })
+        })?;
+        Ok(DeviceOpening { fibers: (self.kernels.from_device)(&o.fibers)?, mask: (self.kernels.from_device)(&o.mask)?, siblings: o.siblings })
     }
 }
 
@@ -743,6 +831,9 @@ impl GpuGkr {
         for (c, part) in data.chunks(UPLOAD_BYTES).enumerate() {
             dev.run_with(&[Step::UploadAt(&input, (c * UPLOAD_BYTES) as u64, part)], |_| ())?;
         }
+        if let Some(step) = convert_step(&k, &dev, &input, 0, job.input.len() / limbs, true)? {
+            dev.run_with(&[step], |_| ())?;
+        }
         bytes += data.len() as u64;
         values.push(input);
         let mut layers = Vec::with_capacity(d);
@@ -773,6 +864,7 @@ impl GpuGkr {
             consts.extend_from_slice(l.z1);
             let z2_off = consts.len() / limbs;
             consts.extend_from_slice(l.z2);
+            let consts = (k.to_device)(&consts)?;
             let cbuf = dev.buffer((consts.len() * 8).max(64) as u64)?;
             if !consts.is_empty() {
                 dev.run_with(&[Step::Upload(&cbuf, words_as_bytes(&consts))], |_| ())?;
@@ -867,7 +959,7 @@ impl GpuGkr {
         if (self.tabs.size() as usize) < all.len() * 8 {
             self.tabs = self.dev.buffer((all.len() * 8) as u64)?;
         }
-        Ok(all)
+        (self.k.to_device)(&all)
     }
 
     fn table_steps<'a>(&'a self, dst: &'a Buffer, log_lo: usize, n: usize, terms: usize, all: &'a [u64], steps: &mut Vec<Step<'a>>) -> Result<(), Error> {
@@ -952,11 +1044,15 @@ impl GpuGkr {
                 for (c, part) in words_as_bytes(v).chunks(UPLOAD_BYTES).enumerate() {
                     dev.run_with(&[Step::UploadAt(&v0, (c * UPLOAD_BYTES) as u64, part)], |_| ())?;
                 }
+                if let Some(step) = convert_step(&k, &dev, &v0, 0, n, true)? {
+                    dev.run_with(&[step], |_| ())?;
+                }
                 up = bytes;
             }
             PairWeights::Form(terms) => {
                 dev.run_with(&[Step::Zero(&v0, bytes)], |_| ())?;
-                form = Some(Self::form_dispatches(terms, n, limbs)?);
+                let (idx, vals, pushes) = Self::form_dispatches(terms, n, limbs)?;
+                form = Some((idx, (k.to_device)(&vals)?, pushes));
             }
         }
         let stats = GkrGpuStats { sessions: 1, upload_ms: t.elapsed().as_secs_f64() * 1e3, upload_bytes: up, ..Default::default() };
@@ -1023,12 +1119,20 @@ impl GpuGkr {
         Ok((idx, vals, pushes))
     }
 
-    /// The current `f` and `v` tables.
+    /// The current `f` and `v` tables, MontFp's words (converted on the device into scratch).
     pub fn tables(&self) -> Result<(Vec<u64>, Vec<u64>), Error> {
         let bytes = (self.eb() * self.len) as u64;
-        self.run(JOB_DOWNLOAD, vec![Step::Download(&self.f[self.cur], 0, bytes), Step::Download(self.v_buf(), 0, bytes)], |s| {
-            (crate::copy_bytes_to_words(s[0]), crate::copy_bytes_to_words(s[1]))
-        })
+        let read = |s: &[&[u8]]| (crate::copy_bytes_to_words(s[0]), crate::copy_bytes_to_words(s[1]));
+        if self.k.convert.is_none() {
+            return self.run(JOB_DOWNLOAD, vec![Step::Download(&self.f[self.cur], 0, bytes), Step::Download(self.v_buf(), 0, bytes)], read);
+        }
+        let (sf, sv) = (self.dev.buffer(bytes)?, self.dev.buffer(bytes)?);
+        let mut steps = vec![Step::Copy(&self.f[self.cur], 0, &sf, 0, bytes), Step::Copy(self.v_buf(), 0, &sv, 0, bytes)];
+        steps.extend(convert_step(&self.k, &self.dev, &sf, 0, self.len, false)?);
+        steps.extend(convert_step(&self.k, &self.dev, &sv, 0, self.len, false)?);
+        steps.push(Step::Download(&sf, 0, bytes));
+        steps.push(Step::Download(&sv, 0, bytes));
+        self.run(JOB_DOWNLOAD, steps, read)
     }
 
     fn v_buf(&self) -> &Buffer {
@@ -1046,7 +1150,7 @@ impl GpuGkr {
         for g in 1..groups {
             acc = (self.k.add)(&acc, &words[g * w3..(g + 1) * w3])?;
         }
-        Ok(acc)
+        (self.k.from_device)(&acc)
     }
 
     fn sum_groups(&self, pairs: usize) -> usize {
@@ -1076,6 +1180,8 @@ impl GpuGkr {
         if self.len < 2 || r.len() != self.k.limbs32 / 2 {
             return Err(Error::Shape("a fold needs a pair and one element".into()));
         }
+        let r = (self.k.to_device)(r)?;
+        let r = &r[..];
         let len2 = self.len / 2;
         let g = if len2 >= 2 { self.sum_groups(len2 / 2) } else { 1 };
         let eb = self.eb() as u64;
@@ -1099,6 +1205,7 @@ impl GpuGkr {
     /// `V_0`, the output layer's values.
     pub fn outputs(&self) -> Result<Vec<u64>, Error> {
         let b = &self.values[0];
-        self.run(JOB_DOWNLOAD, vec![Step::Download(b, 0, b.size())], |s| crate::copy_bytes_to_words(s[0]))
+        let w = self.run(JOB_DOWNLOAD, vec![Step::Download(b, 0, b.size())], |s| crate::copy_bytes_to_words(s[0]))?;
+        (self.k.from_device)(&w)
     }
 }

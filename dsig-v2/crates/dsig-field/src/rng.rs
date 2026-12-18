@@ -166,6 +166,39 @@ impl XofRng {
         }
     }
 
+    /// The stream's seed words and the number of bytes drawn from it so far.
+    pub fn position(&self) -> ([u64; 4], u64) {
+        (self.seed_words, self.counter * RATE as u64 - (XOF_BUF_BYTES - self.used) as u64)
+    }
+
+    /// Draw `n` bytes without producing them: the stream goes on as after a [`Self::fill`] of
+    /// `n` bytes (a device that holds the seed makes them; [`Self::bytes_at`] reads any of them).
+    pub fn skip(&mut self, n: u64) {
+        let to = self.position().1 + n;
+        if self.used as u64 + n <= XOF_BUF_BYTES as u64 {
+            self.used += n as usize;
+            return;
+        }
+        let block = to / RATE as u64;
+        fill_blocks_simd(&self.seed_words, block, &mut self.buf);
+        self.counter = block + XOF_BATCH_BLOCKS as u64;
+        self.used = (to % RATE as u64) as usize;
+    }
+
+    /// Bytes `pos .. pos + out.len()` of the stream of `seed_words`.
+    #[cfg(feature = "alloc")]
+    pub fn bytes_at(seed_words: &[u64; 4], pos: u64, out: &mut [u8]) {
+        if out.is_empty() {
+            return;
+        }
+        let first = pos / RATE as u64;
+        let last = (pos + out.len() as u64 - 1) / RATE as u64;
+        let mut blocks = alloc::vec![0u8; (last - first + 1) as usize * RATE];
+        fill_blocks_simd(seed_words, first, &mut blocks);
+        let at = (pos - first * RATE as u64) as usize;
+        out.copy_from_slice(&blocks[at..at + out.len()]);
+    }
+
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
         if self.used + 8 <= XOF_BUF_BYTES {
@@ -340,6 +373,23 @@ mod tests {
         let mut rng2 = XofRng::from_seed(seed);
         for (i, chunk) in ref_bytes.chunks_exact(8).take(400).enumerate() {
             assert_eq!(rng2.next_u64(), u64::from_le_bytes(chunk.try_into().unwrap()), "u64 {i}");
+        }
+
+        // Skipping bytes leaves the stream where drawing them would, at its position; any bytes
+        // can be read back from the seed.
+        let mut rng3 = XofRng::from_seed(seed);
+        let mut pos = 0usize;
+        for &(skip, take) in &[(0usize, 3usize), (5, 8), (1080, 16), (2, 1), (7000, 40), (136, 136), (13, 9)] {
+            rng3.skip(skip as u64);
+            pos += skip;
+            assert_eq!(rng3.position(), (XofRng::from_seed(seed).seed_words, pos as u64));
+            let mut got = alloc::vec![0u8; take];
+            rng3.fill(&mut got);
+            assert_eq!(got, ref_bytes[pos..pos + take], "after skipping to {pos}");
+            let mut again = alloc::vec![0u8; take];
+            XofRng::bytes_at(&rng3.position().0, pos as u64, &mut again);
+            assert_eq!(again, got, "bytes at {pos}");
+            pos += take;
         }
     }
 }

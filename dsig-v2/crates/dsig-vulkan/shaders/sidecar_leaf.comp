@@ -66,7 +66,7 @@ void absorb_word(uint64_t w) {
 
 void absorb_element(uint x[FP_LIMBS]) {
     uint c[FP_LIMBS];
-    fp_from_mont(x, c);
+    fp_canonical(x, c);
     [[unroll]] for (int k = 0; k < FP_LIMBS / 2; ++k) {
         absorb_word(uint64_t(c[2 * k]) | (uint64_t(c[2 * k + 1]) << 32));
     }
