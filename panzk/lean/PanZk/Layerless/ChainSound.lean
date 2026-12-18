@@ -97,6 +97,36 @@ variable {P : Params} {D : NecessityState → List W}
   {RG : ChainBlock.Dg50 → ChainBlock.D32} {h : List W → List W}
   {c : Chain} {b : Block} {l' : NecessityState} {s : St} {x : Call}
 
+theorem timeHi_val (enc : Encodes P D s c) :
+    nv (blockEnv x s) (.add (ChainProg.c Cell.tipTime) (mulN 3 (.lit 6) (ChainProg.c Cell.spacing))) =
+      c.tipTime + 6 * P.spacing := by
+  have hS := enc.spacingLt
+  have e6 : nv (blockEnv x s) (mulN 3 (.lit 6) (ChainProg.c Cell.spacing)) = 6 * P.spacing := by
+    rw [nv_mulN _ 3 _ _ (by rw [nv_lit _ 6 (by decide)]; decide)
+      (by rw [nv_lit _ 6 (by decide), nvc x _, enc.spacing]; omega), nv_lit _ 6 (by decide),
+      nvc x _, enc.spacing]
+  have htt := enc.tipTimeLt
+  rw [nv_add, e6, nvc x _, enc.tipTime, Nat.mod_eq_of_lt (by omega)]
+
+theorem len_val (enc : Encodes P D s c) (f : BlockFacts (blockEnv x s) blockOut) :
+    nv (blockEnv x s) blockOut.len = c.recent.length := by
+  rw [f.len, nvc x _, enc.count, enc.recentLen]
+
+theorem cnt_val (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
+    (f : BlockFacts (blockEnv x s) blockOut) :
+    nv (blockEnv x s) blockOut.cnt = c.recent.countP (fun v => decide (v < b.ticket.time)) := by
+  rw [f.cnt, cntOf]
+  have e : ∀ i ∈ List.range 11, (decide (i < nv (blockEnv x s) (ChainProg.c Cell.count) ∧
+      nv (blockEnv x s) (ChainProg.c (Cell.recent + i)) < nv (blockEnv x s) (o Op.time))) =
+      decide (i < c.recent.length ∧ c.recent.getD i 0 < b.ticket.time) := by
+    intro i hi
+    rw [List.mem_range] at hi
+    rw [nvc x _, nvc x (Cell.recent + i) (by unfold Cell.recent Cell.count_; omega), nvo x _,
+      enc.count, enc.recent i hi, tk.time, enc.recentLen]
+    exact decide_iff ⟨fun ⟨a, b⟩ => ⟨by omega, b⟩, fun ⟨a, b⟩ => ⟨by omega, b⟩⟩
+  rw [List.countP_congr (fun i hi => by rw [e i hi])]
+  exact countP_range _ _ _ (by rw [enc.recentLen]; omega)
+
 /-- The guards' and the bound words' conditions, as the chain's numbers. -/
 theorem time_ok (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
     (g : GuardFacts (blockEnv x s) blockOut) (f : BlockFacts (blockEnv x s) blockOut) :
@@ -105,32 +135,11 @@ theorem time_ok (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
   have hhi := g.timeHi
   have hm := g.median
   rw [nvc x _, nvo x _, enc.tipTime, tk.time] at hlo
-  have hS := enc.spacingLt
-  have e6 : nv (blockEnv x s) (mulN 3 (.lit 6) (ChainProg.c Cell.spacing)) = 6 * P.spacing := by
-    rw [nv_mulN _ 3 _ _ (by rw [nv_lit _ 6 (by decide)]; decide)
-      (by rw [nv_lit _ 6 (by decide), nvc x _, enc.spacing]; omega), nv_lit _ 6 (by decide),
-      nvc x _, enc.spacing]
-  rw [nv_add, e6, nvc x _, nvo x _, enc.tipTime, tk.time] at hhi
-  have htt := enc.tipTimeLt
-  rw [Nat.mod_eq_of_lt (by omega)] at hhi
-  have hlen : nv (blockEnv x s) blockOut.len = c.recent.length := by
-    rw [f.len, nvc x _, enc.count, enc.recentLen]
-  have hcnt : nv (blockEnv x s) blockOut.cnt = c.recent.countP (fun v => decide (v < b.ticket.time)) := by
-    rw [f.cnt, cntOf]
-    have e : ∀ i ∈ List.range 11, (decide (i < nv (blockEnv x s) (ChainProg.c Cell.count) ∧
-        nv (blockEnv x s) (ChainProg.c (Cell.recent + i)) < nv (blockEnv x s) (o Op.time))) =
-        decide (i < c.recent.length ∧ c.recent.getD i 0 < b.ticket.time) := by
-      intro i hi
-      rw [List.mem_range] at hi
-      rw [nvc x _, nvc x (Cell.recent + i) (by unfold Cell.recent Cell.count_; omega), nvo x _,
-        enc.count, enc.recent i hi, tk.time, enc.recentLen]
-      exact decide_iff ⟨fun ⟨a, b⟩ => ⟨by omega, b⟩, fun ⟨a, b⟩ => ⟨by omega, b⟩⟩
-    rw [List.countP_congr (fun i hi => by rw [e i hi])]
-    exact countP_range _ _ _ (by rw [enc.recentLen]; omega)
-  rw [hlen, nv_add, nv_shr, nv_lit _ 1 (by decide), hlen, hcnt] at hm
+  rw [timeHi_val enc, nvo x _, tk.time] at hhi
+  rw [len_val enc f, nv_add, nv_shr, nv_lit _ 1 (by decide), len_val enc f, cnt_val enc tk f] at hm
   unfold ChainBlock.timeOk
   simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true]
-  refine ⟨⟨hlo, by omega⟩, ?_⟩
+  refine ⟨⟨hlo, hhi⟩, ?_⟩
   by_cases he : c.recent = []
   · left; simp [he]
   · right
@@ -140,13 +149,11 @@ theorem time_ok (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
     · exact absurd (List.length_eq_zero_iff.mp h0) he
     · rw [Nat.mod_eq_of_lt (by omega)] at h1; exact h1
 
-
 /-- The block's work is the governed work of `c`, from the canonical hints. -/
-theorem work_ok (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
-    (lf : LeafWords P D TR RG x c b l')
-    (g : GuardFacts (blockEnv x s) blockOut) (f : BlockFacts (blockEnv x s) blockOut)
+theorem work_val (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
+    (lf : LeafWords P D TR RG x c b l') (f : BlockFacts (blockEnv x s) blockOut)
     (cn : Canonical (blockEnv x s)) :
-    b.body.work = ChainBlock.work P c b := by
+    valL (blockEnv x s) blockOut.w.work = ChainBlock.work P c b := by
   have hreq := required_pos P c enc.anchorTargetPos enc.minPos enc.minLeMax
   have hreqlt : required P c < 2 ^ 64 := by rw [← enc.required]; exact (cw s _).isLt
   have hw := cn.w
@@ -175,18 +182,7 @@ theorem work_ok (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
       exact Nat.mul_le_mul_left _ (by omega)
     have h2 : 1 ≤ ChainBlock.targetWork (required P c) := Nat.le_max_right _ _
     omega
-  have hwk := f.work hle
-  -- the guard: the work words are the body's
-  have hg := g.work
-  obtain ⟨w0, w1, hw01⟩ := list_two blockOut.w.work f.workLen
-  rw [hw01] at hg hwk
-  rw [nv_bit _ _ _ (eqL_eval _ [w0, w1] [o Op.work, o (Op.work + 1)] rfl)] at hg
-  have heq : valL (blockEnv x s) [w0, w1] = b.body.work := by
-    rw [← lf.work, ← nvo x _, ← nvo x _, ← valL_two]
-    by_cases hne : valL (blockEnv x s) [w0, w1] = valL (blockEnv x s) [o Op.work, o (Op.work + 1)]
-    · exact hne
-    · simp [hne] at hg
-  rw [← heq, hwk, hidle, hw]
+  rw [f.work hle, hidle, hw]
   unfold ChainBlock.work ChainBlock.blockWork ChainBlock.perBurn
   rw [htw, ← hpb, nvo x Op.fee, lf.fee, nvo x Op.useful]
   have hk := tk.kind
@@ -199,6 +195,22 @@ theorem work_ok (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
     simp [hk.1, Kind.isIdle]
 
 
+/-- The block's work is the governed work of `c`, from the canonical hints. -/
+theorem work_ok (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
+    (lf : LeafWords P D TR RG x c b l')
+    (g : GuardFacts (blockEnv x s) blockOut) (f : BlockFacts (blockEnv x s) blockOut)
+    (cn : Canonical (blockEnv x s)) :
+    b.body.work = ChainBlock.work P c b := by
+  have hv := work_val enc tk lf f cn
+  have hg := g.work
+  obtain ⟨w0, w1, hw01⟩ := list_two blockOut.w.work f.workLen
+  rw [hw01] at hg hv
+  rw [nv_bit _ _ _ (eqL_eval _ [w0, w1] [o Op.work, o (Op.work + 1)] rfl)] at hg
+  rw [← hv, ← lf.work, ← nvo x _, ← nvo x _, ← valL_two]
+  by_cases hne : valL (blockEnv x s) [w0, w1] = valL (blockEnv x s) [o Op.work, o (Op.work + 1)]
+  · exact hne.symm
+  · simp [hne] at hg
+
 /-- A word whose number is a constant below `2 ^ 64` is that constant's word. -/
 theorem word_of_nv {x : Call} {s : St} {i : Nat} (hi : i < Op.count) {n : Nat} (hn : n < 2 ^ 64)
     (h : nv (blockEnv x s) (o i) = n) : opw x i = BitVec.ofNat 64 n := by
@@ -209,6 +221,43 @@ theorem word_of_nv {x : Call} {s : St} {i : Nat} (hi : i < Op.count) {n : Nat} (
 theorem take4_len {l : List W} {k : List W} (h : k = l.take 4) (hk : k.length = 4) :
     (l.take 4).length = 4 := by rw [← h]; exact hk
 
+/-- The content commitment of the block is the content port's words. -/
+theorem content_eq (lf : LeafWords P D TR RG x c b l') (port : cls.Ported h x s)
+    (dC : opw x Op.domContent = BitVec.ofNat 64 domContentW) :
+    ChainBlock.contentOf P (hashesOf h TR RG D) c b = of4 (ops x Op.content 4) := by
+  have hfee : opw x Op.fee = BitVec.ofNat 64 (ChainBlock.fee P c b.body) := by
+    rw [← lf.fee, ofNat_toNat]
+  have pc := port_content port
+  rw [dC, lf.turns, lf.nft, hfee] at pc
+  unfold ChainBlock.contentOf; rw [pc]; rfl
+
+/-- The bound content of a useful block is the bound port's words, when the template's words are
+the chain's tip, count and required target. -/
+theorem bound_eq (lf : LeafWords P D TR RG x c b l') (port : cls.Ported h x s)
+    (dC : opw x Op.domContent = BitVec.ofNat 64 domContentW)
+    (dS : opw x Op.domSigma = BitVec.ofNat 64 domSigmaW)
+    (dB : opw x Op.domBound = BitVec.ofNat 64 domBoundW)
+    (hprev : ops x Op.prev 4 = w4 c.tip) (hht : opw x Op.height = BitVec.ofNat 64 c.count)
+    (htg : opw x Op.target = BitVec.ofNat 64 (required P c)) {job : Nat} {pay : ChainBlock.D32}
+    (hjob : (opw x Op.jobId).toNat = job) (hpay : ops x Op.payload 4 = w4 pay)
+    (hcb : ops x Op.coinbase 4 = w4 b.ticket.coinbase) :
+    (hashesOf h TR RG D).bindContent
+      ((hashesOf h TR RG D).jobSigma c.tip c.count (required P c) job pay b.ticket.coinbase)
+      (ChainBlock.contentOf P (hashesOf h TR RG D) c b) = of4 (ops x Op.bound 4) := by
+  have hjb : opw x Op.jobId = BitVec.ofNat 64 job := by rw [← hjob, ofNat_toNat]
+  have ps := port_sigma port
+  rw [dS, hprev, hht, htg, hjb, hpay, hcb] at ps
+  have pb := port_bound port
+  rw [dB] at pb
+  have hσ : w4 ((hashesOf h TR RG D).jobSigma c.tip c.count (required P c) job pay
+      b.ticket.coinbase) = ops x Op.sigma 4 := by
+    show w4 (of4 _) = _
+    rw [w4_of4 _ (take4_len ps (ops_length x _ _)), ps]
+  have hct : w4 (ChainBlock.contentOf P (hashesOf h TR RG D) c b) = ops x Op.content 4 := by
+    rw [content_eq lf port dC, w4_of4 _ (ops_length x _ _)]
+  show of4 ((h ([BitVec.ofNat 64 domBoundW] ++ w4 _ ++ w4 _)).take 4) = of4 (ops x Op.bound 4)
+  rw [hσ, hct, pb]
+
 /-- **The template's transaction root binds the block's content**, through the job's sigma for a
 useful ticket, with the hashes the ports compute. -/
 theorem txRoot_ok (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
@@ -218,12 +267,6 @@ theorem txRoot_ok (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
   have dC := word_of_nv (by decide) (by unfold domContentW; decide) g.domContent
   have dS := word_of_nv (by decide) (by unfold domSigmaW; decide) g.domSigma
   have dB := word_of_nv (by decide) (by unfold domBoundW; decide) g.domBound
-  have hfee : opw x Op.fee = BitVec.ofNat 64 (ChainBlock.fee P c b.body) := by
-    rw [← lf.fee, ofNat_toNat]
-  have pc := port_content port
-  rw [dC, lf.turns, lf.nft, hfee] at pc
-  have hcontent : ChainBlock.contentOf P (hashesOf h TR RG D) c b = of4 (ops x Op.content 4) := by
-    unfold ChainBlock.contentOf; rw [pc]; rfl
   have hk := tk.kind
   have hu := g.unbound
   have htx : b.ticket.txRoot = of4 (ops x Op.txRoot 4) := by rw [tk.txRoot, of4_w4]
@@ -233,7 +276,7 @@ theorem txRoot_ok (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
     rw [hkind] at hk
     have hu0 : nv (blockEnv x s) (o Op.useful) = 0 := by rw [nvo x _, hk]; rfl
     rcases hu with ⟨-, ht⟩ | ⟨hne, -⟩
-    · rw [htx, ops_eq_ops x s _ _ 4 (by decide) (by decide) ht, hcontent]
+    · rw [htx, ops_eq_ops x s _ _ 4 (by decide) (by decide) ht, content_eq lf port dC]
     · exact absurd hu0 hne
   | useful job pay =>
     rw [hkind] at hk
@@ -252,20 +295,7 @@ theorem txRoot_ok (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
       have := g.target
       rw [nvc x _, enc.required] at this
       exact word_of_nv (by decide) (by rw [← enc.required]; exact (cw s _).isLt) this
-    have hjb : opw x Op.jobId = BitVec.ofNat 64 job := by rw [← hjob, ofNat_toNat]
-    have ps := port_sigma port
-    rw [dS, hprev, hht, htg, hjb, hpay, tk.coinbase] at ps
-    have pb := port_bound port
-    rw [dB] at pb
-    have hσ : w4 ((hashesOf h TR RG D).jobSigma c.tip c.count (required P c) job pay
-        b.ticket.coinbase) = ops x Op.sigma 4 := by
-      show w4 (of4 _) = _
-      rw [w4_of4 _ (take4_len ps (ops_length x _ _)), ps]
-    have hct : w4 (ChainBlock.contentOf P (hashesOf h TR RG D) c b) = ops x Op.content 4 := by
-      rw [hcontent, w4_of4 _ (ops_length x _ _)]
-    show of4 (ops x Op.bound 4) = of4 ((h ([BitVec.ofNat 64 domBoundW] ++ w4 _ ++ w4 _)).take 4)
-    rw [hσ, hct, pb]
-
+    exact (bound_eq lf port dC dS dB hprev hht htg hjob hpay tk.coinbase).symm
 
 /-- **An accepted block step is an accepted `blockStep`.** For every state `s` encoding a chain
 `c`, every block `b` and every call `x` whose words are `b`'s ticket and the ledger leaf's true
@@ -328,6 +358,6 @@ theorem block_accepts (enc : Encodes P D s c) (tk : TicketWords x b.ticket)
 
 end Accept
 
-#assert_std_axioms time_ok work_ok txRoot_ok block_accepts
+#assert_std_axioms time_ok work_val work_ok content_eq bound_eq txRoot_ok block_accepts
 
 end PanZk.Layerless.ChainProg

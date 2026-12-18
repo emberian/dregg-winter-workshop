@@ -55,11 +55,11 @@ def stagesOf (pf : Proof) (L : Nat → List Nat) (V : Nat → List E) : List Nat
       stagesOf pf L V ks (s + 1)
 
 /-- **Every stage after `0` reaches its root**: stage `s` of height `d - k` opens its fibers' leaf
-digests to the inner root `s - 1`. -/
-def MerkleLater (pf : Proof) : List Nat → Nat → Nat → List (List Nat × List E) → Prop
+digests to the inner root `s - 1`, in the Merkle suite `ms`. -/
+def MerkleLater (ms : MerkleSuite) (pf : Proof) : List Nat → Nat → Nat → List (List Nat × List E) → Prop
   | k :: ks, s, d, (qs, fibers) :: rest =>
-    rootFromOpening (.turboShake 48) s (d - k) ((qs.zip (chunks (2 ^ k) fibers)).map fun (q, f) => (q, hashLeafExt (.turboShake 48) s q f))
-      (pf.openings.getD s default).sibs = some (pf.roots.getD (s - 1) []) ∧ MerkleLater pf ks (s + 1) (d - k) rest
+    rootFromOpening ms s (d - k) ((qs.zip (chunks (2 ^ k) fibers)).map fun (q, f) => (q, hashLeafExt ms s q f))
+      (pf.openings.getD s default).sibs = some (pf.roots.getD (s - 1) []) ∧ MerkleLater ms pf ks (s + 1) (d - k) rest
   | _, _, _, _ => True
 
 theorem rebuildGo_ok (tws : Subspaces) (fc : Array (E × E)) (pf : Proof) (L : Nat → List Nat) (V : Nat → List E) :
@@ -79,11 +79,11 @@ theorem rebuildGo_ok (tws : Subspaces) (fc : Array (E × E)) (pf : Proof) (L : N
     rw [hf, ih]
     simp only [stagesOf, fibersOf, List.length_cons, show s - 1 + (ks.length + 1) = s + ks.length by omega]
 
-theorem merkleGo_ok (pf : Proof) : ∀ (ks : List Nat) (s d : Nat) (st : List (List Nat × List E)),
-    MerkleLater pf ks s d st → merkleGo (.turboShake 48) pf ks s d st = .ok ()
+theorem merkleGo_ok (ms : MerkleSuite) (pf : Proof) : ∀ (ks : List Nat) (s d : Nat) (st : List (List Nat × List E)),
+    MerkleLater ms pf ks s d st → merkleGo ms pf ks s d st = .ok ()
   | k :: ks, s, d, (qs, fibers) :: rest, ⟨h, hr⟩ => by
     simp only [merkleGo, h, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-    exact merkleGo_ok pf ks (s + 1) (d - k) rest hr
+    exact merkleGo_ok ms pf ks (s + 1) (d - k) rest hr
   | [], _, _, _, _ => by simp [merkleGo]
   | _ :: _, _, _, [], _ => by simp [merkleGo]
 
@@ -93,7 +93,7 @@ the query phase accepts when the proof has a stage per fold and the fold challen
 per query and no field symbols, folds its base fibers to `V 0` and opens their leaf digests to the
 root, the later stages rebuild (`LaterOk`) and reach their roots (`MerkleLater`), and the last
 stage's folds are the final codeword's values at its queries. -/
-theorem queryPhase_ok_of (r : Row) (root : Bytes) (pf : Proof) (rFold : List (E × E)) (fin : List E)
+theorem queryPhase_ok_of (ms : MerkleSuite) (r : Row) (root : Bytes) (pf : Proof) (rFold : List (E × E)) (fin : List E)
     (qIdx : List Nat) (L : Nat → List Nat) (V : Nat → List E)
     (hop : pf.openings.length = r.folds.length) (hrf : rFold.length = totalFolds r)
     (hL0 : L 0 = dedupSorted (qIdx.mergeSort (· ≤ ·)))
@@ -101,14 +101,14 @@ theorem queryPhase_ok_of (r : Row) (root : Bytes) (pf : Proof) (rFold : List (E 
     (he : (pf.openings.headD default).ext = [])
     (hV0 : V 0 = ((L 0).zip (chunks (2 ^ r.folds.headD 0) (pf.openings.headD default).base)).map fun (q, f) =>
       foldFiber (twBases (d0 r) (wordVars r + 1)) rFold.toArray q (r.folds.headD 0) 0 (f.map ofLimb0))
-    (hroot : rootFromOpening (.turboShake 48) 0 (d0 r - r.folds.headD 0)
+    (hroot : rootFromOpening ms 0 (d0 r - r.folds.headD 0)
       (((L 0).zip (chunks (2 ^ r.folds.headD 0) (pf.openings.headD default).base)).map fun (q, f) =>
-        (q, hashLeafGf (.turboShake 48) 0 q f)) (pf.openings.headD default).sibs = some root)
+        (q, hashLeafGf ms 0 q f)) (pf.openings.headD default).sibs = some root)
     (hlater : LaterOk (twBases (d0 r) (wordVars r + 1)) rFold.toArray pf L V r.folds.tail 1 (r.folds.headD 0))
-    (hmerkle : MerkleLater pf r.folds.tail 1 (d0 r - r.folds.headD 0) (stagesOf pf L V r.folds.tail 1))
+    (hmerkle : MerkleLater ms pf r.folds.tail 1 (d0 r - r.folds.headD 0) (stagesOf pf L V r.folds.tail 1))
     (hfin : ((L r.folds.tail.length).zip (V r.folds.tail.length)).all (fun (pos, f) =>
       (finalCodeword r (twBases (d0 r) (wordVars r + 1)) fin).getD pos zero == f) = true) :
-    queryPhase (.turboShake 48) r root pf rFold fin qIdx = .ok () := by
+    queryPhase ms r root pf rFold fin qIdx = .ok () := by
   have hrb := rebuildGo_ok (twBases (d0 r) (wordVars r + 1)) rFold.toArray pf L V r.folds.tail 1
     (r.folds.headD 0) (Nat.le_refl _) hlater
   simp only [Nat.sub_self, Nat.zero_add] at hrb
@@ -116,7 +116,7 @@ theorem queryPhase_ok_of (r : Row) (root : Bytes) (pf : Proof) (rFold : List (E 
   simp only [hop, hrf, bne_self_eq_false, Bool.or_false, Bool.false_eq_true, ↓reduceIte, ← hL0, hb, he,
     List.isEmpty_nil, Bool.not_true]
   rw [← hV0, hrb]
-  simp only [hroot, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, merkleGo_ok pf _ _ _ _ hmerkle]
+  simp only [hroot, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, merkleGo_ok ms pf _ _ _ _ hmerkle]
   simp only [hfin, ↓reduceIte]
 
 #assert_std_axioms rebuildGo_ok merkleGo_ok queryPhase_ok_of

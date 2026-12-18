@@ -1376,23 +1376,6 @@ theorem KeyTree.firstAcc_of_linked : ∀ (ks : List KeyTree) (cr : Frame.Running
       rw [this]
       exact KeyTree.firstAcc_of_linked ks cr h
 
-/-- A key statement is read in its frame's context and entry storage. -/
-theorem keyStmt_env {feats : List Feature} {code : ByteArray} {sh : Shape} {pubIo : List (BitVec 64)}
-    {obs : Nat → U256} {rd : Nat → Bytes} {cr : Frame.Running} {t : Tree} {env : Env}
-    (h : keyStmt feats code sh pubIo obs rd cr = some (t, env)) : env.ctx = cr.context := by
-  unfold keyStmt at h
-  split at h
-  · cases h
-  · dsimp only at h
-    split at h
-    · simp only [Option.some.injEq, Prod.mk.injEq] at h
-      obtain ⟨_, rfl⟩ := h
-      exact (Env.withDefs_ctx _ _).1
-    · cases h
-
-theorem keyFrame_env {k : KeyFrame} {cr : Frame.Running} {t : Tree} {env : Env}
-    (h : k.stmt cr = some (t, env)) : env.ctx = cr.context := keyStmt_env h
-
 mutual
 /-- **A call tree's accesses replaying on the view settle every frame.** Unless Keccak-256 has a
 collision, without state gas: for a running frame a key tree applies to, if the tree's frames are

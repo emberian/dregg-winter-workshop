@@ -4324,6 +4324,15 @@ impl SemVmProgram {
         systems
     }
 
+    /// Every word system [`Self::regions_batch_systems`] can name for some shape: the plain entry
+    /// circuit, every region's and the hiding sponge's. A receiver registers their wiring and
+    /// constant matrices from the book alone.
+    pub(crate) fn batch_word_systems(&self) -> impl Iterator<Item = &WordSystem> {
+        core::iter::once(self.plain_entry_system())
+            .chain(self.regions.iter().map(|r| &r.system))
+            .chain(core::iter::once(keccak_zk_system(self.hash_kind)))
+    }
+
     /// The regions batch: one [`RaggedSimdWordAndCo`] over the entry's rows (region 0, one lane
     /// of the entry circuit in the `"entry"` segment), every active region's lanes, and, for a
     /// hiding proof with hashes (`sponge_lanes`, `lh`), the sponge's word rows in the `"keccak"`
@@ -8954,9 +8963,21 @@ mod tests {
         let err = format!("{:?}", SemVmProgram::from_lean_book_bytes(&cut).unwrap_err());
         assert!(err.contains("hash port of the wrong shape"), "{err}");
         // A field block that is not aligned in the lane, or a field system cut short, is refused.
+        // The book ends with its one region's slot base, the length of its field system's book
+        // encoding (SVB7: zero constants and unit coefficients as bits, so not the BXPR length)
+        // and that encoding.
         let sc = SemVmProgram::embedded_sumcheck_rounds().unwrap();
-        let bx_len = sc.regions[0].field.as_ref().unwrap().system.to_bytes().len();
-        let base_at = SUMCHECK_ROUNDS_SEMBOOK.len() - bx_len - 8;
+        assert_eq!(sc.regions.len(), 1);
+        let n = SUMCHECK_ROUNDS_SEMBOOK.len();
+        let bx_len = (1..n - 8)
+            .find(|&l| {
+                u32::from_le_bytes(SUMCHECK_ROUNDS_SEMBOOK[n - l - 4..n - l].try_into().unwrap()) as usize == l
+                    && field_system_bxpr(&SUMCHECK_ROUNDS_SEMBOOK[n - l..]).is_ok_and(|b| {
+                        BinExtSystem::from_bytes(&b).as_ref() == Some(&sc.regions[0].field.as_ref().unwrap().system)
+                    })
+            })
+            .unwrap();
+        let base_at = n - bx_len - 8;
         let mut moved = SUMCHECK_ROUNDS_SEMBOOK.to_vec();
         moved[base_at..base_at + 4].copy_from_slice(&72u32.to_le_bytes());
         let err = format!("{:?}", SemVmProgram::from_lean_book_bytes(&moved).unwrap_err());

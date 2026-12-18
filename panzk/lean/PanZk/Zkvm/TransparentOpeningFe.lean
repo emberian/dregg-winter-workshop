@@ -711,7 +711,7 @@ codeword cell derives with status `0`. -/
 theorem opening_fe (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
-      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+      (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
     (hchk : bookChecked steps calls op = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
     (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
@@ -750,7 +750,7 @@ Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
 theorem obligations_fe (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
-      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+      (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
     (hchk : bookChecked steps calls op = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
     (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)

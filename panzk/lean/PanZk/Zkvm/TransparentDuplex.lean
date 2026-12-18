@@ -937,7 +937,7 @@ theorem driver_sound_real (steps : List Step) (calls : List (Nat × Bool)) (op :
 open PanZk.Zkvm.TransparentOpening (bindPairs bindProg bind_accepts) in
 /-- **The opening's inputs are the transcript's.** For a book the emitter
 writes, whose binding step is `bindProg (bindPairs (drawnWords calls) rootPos
-claimOff cv stateW rootW claimW)` (as `TransparentEmit.emit` builds it, with
+claimOff cv stateW rootW claimW dw)` (as `TransparentEmit.emit` builds it, with
 `stateW`, `rootW`, `claimW` the word offsets of the opening's start state,
 root and claim in its arena): in an accepted run over the real sponge, with
 `A`, `Q`, `E` the absorbed, drawn and exports streams and `O` the opening's
@@ -945,7 +945,7 @@ arena, the heap's words from cell `0`,
 
 * the opening's start state is the state of the duplex run of `calls` on `A`:
   `O (stateW + i) = (stateOf (perm rounds) calls A)[i]` for `i < 25`;
-* its commitment root is the six words of `A` from `rootPos`;
+* its commitment root is the `dw ≤ 10` words of `A` from `rootPos`;
 * its claim (`cv` coordinates, then the value, five words each) is the
   `cv + 1` field values of `E` from `claimOff`, six words apart
   (`TransparentVm.exportWords`): limb `k` of value `j` is word
@@ -954,15 +954,15 @@ arena, the heap's words from cell `0`,
 and a record of the opening's entry derives with status `0`. Who discharges the hypotheses: `driver_sound_real`'s; `hop` is how
 `emit` builds the binding step. -/
 theorem opening_inputs (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
-    (rootPos claimOff cv stateW rootW claimW : Nat)
-    (hop : op.bind = bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff cv stateW rootW claimW))
+    (rootPos claimOff cv stateW rootW claimW dw : Nat) (hdw : dw ≤ 10)
+    (hop : op.bind = bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff cv stateW rootW claimW dw))
     (hchk : bookChecked steps calls op = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (rounds : Nat) (dom : UInt8) (r : SRec)
     (hder : BookSem (book steps calls op) heap (realSponge rounds dom) r) (hreg : r.region = 0#64)
     (hsel : r.arg1 = 0#64) (hstatus : r.status = 0#64) :
     (∀ i < 25, heapStream heap 0#64 (stateW + i) =
       (stateOf (perm rounds) calls (heapStream heap (heap r.arg0).1)).getD i 0#64) ∧
-    (∀ i < 6, heapStream heap 0#64 (rootW + i) = heapStream heap (heap r.arg0).1 (rootPos + i)) ∧
+    (∀ i < dw, heapStream heap 0#64 (rootW + i) = heapStream heap (heap r.arg0).1 (rootPos + i)) ∧
     (∀ j ≤ cv, ∀ k < 5, heapStream heap 0#64 (claimW + 5 * j + k) =
       heapStream heap (heap (r.arg0 + 1#64)).1 (claimOff + 6 * j + k)) ∧
     ∃ f ret fuel, PanZk.Zkvm.ExecLookup.Derives (Runs (book steps calls op) heap (realSponge rounds dom))
@@ -980,17 +980,21 @@ theorem opening_inputs (steps : List Step) (calls : List (Nat × Bool)) (op : Op
       show 17 * drawn calls + 5 * (i / 5) + i % 5 = 17 * drawn calls + i by omega] at this
     rw [← this]
     exact hT i hi
-  · by_cases h5 : i < 5
-    · have := B (0, rootPos, 3, rootW)
-        (by simp only [bindPairs, List.mem_append, List.mem_map, List.mem_range, List.mem_cons]; simp) i h5
+  · have hblk : ∀ j ∈ TransparentOpening.rootOffs dw, ∀ k < 5,
+        heapStream heap (heap r.arg0).1 (rootPos + j + k) = heapStream heap 0#64 (rootW + j + k) := fun j hj k hk => by
+      have := B (0, rootPos + j, 3, rootW + j)
+        (List.mem_append_left _ (List.mem_append_right _ (List.mem_map.mpr ⟨j, hj, rfl⟩))) k hk
       simp only at this
-      rw [laneStreams_three] at this
+      rwa [laneStreams_three] at this
+    by_cases h5 : i < 5
+    · have := hblk 0 (by unfold TransparentOpening.rootOffs; split <;> simp) i h5
+      rw [Nat.add_zero, Nat.add_zero] at this
       exact this.symm
-    · have := B (0, rootPos + 1, 3, rootW + 1)
-        (by simp only [bindPairs, List.mem_append, List.mem_map, List.mem_range, List.mem_cons]; simp) 4 (by decide)
-      simp only at this
-      rw [laneStreams_three, show rootW + 1 + 4 = rootW + i by omega, show rootPos + 1 + 4 = rootPos + i by omega]
-        at this
+    · have hmem : dw - 5 ∈ TransparentOpening.rootOffs dw := by
+        unfold TransparentOpening.rootOffs; rw [if_neg (by omega)]; simp
+      have := hblk (dw - 5) hmem (i - (dw - 5)) (by omega)
+      rw [show rootPos + (dw - 5) + (i - (dw - 5)) = rootPos + i by omega,
+        show rootW + (dw - 5) + (i - (dw - 5)) = rootW + i by omega] at this
       exact this.symm
   · have := B (2, claimOff + 6 * j, 3, claimW + 5 * j)
       (by simp only [bindPairs, List.mem_append, List.mem_map, List.mem_range]; exact Or.inr ⟨j, by omega, rfl⟩) k hk

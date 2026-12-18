@@ -466,12 +466,13 @@ fn measure_bls12381_aggregate() {
 /// The BLS12-381 aggregate at one batch rate, for comparing rates (`dsig_sidecar::BatchRate`):
 /// `SIDECAR_RATE` (`16`, `8` or `4`, required), `BLS_PROFILE` (`everyday80` or `standard128`) and
 /// `BLS_WORKLOAD`: `aggregate512` (the Sepolia committee's 512-key epoch and certificate and the
-/// pairing proof of its aggregate) or `alpenglow680` (an epoch of the first 680 keys of the
-/// 1,000-key batch, a certificate on it with every row included, and the same pairing proof, the
-/// shape of one Alpenglow aggregate). One rate and profile per process, so the peak resident set
-/// is that rate's: the epoch, the certificate and the pairing are proved twice (`cold`, with the
-/// domains still to build, then `warm`) and verified, each round printing prove and verify times,
-/// bytes, and the peak resident set; `SIDECAR_TRACE=1` adds the phase times (`encode` among them).
+/// pairing proof of its aggregate) or `alpenglow644` (an epoch of the first 644 keys of the
+/// 1,000-key batch, the size of epoch 1117's rank map, a certificate on it with every row
+/// included, and the same pairing proof: the shape of one Alpenglow aggregate). One rate and
+/// profile per process, so the peak resident set is that rate's: the epoch, the certificate and
+/// the pairing are proved twice (`cold`, with the domains still to build, then `warm`) and
+/// verified, each round printing prove and verify times, bytes, and the peak resident set;
+/// `SIDECAR_TRACE=1` adds the phase times (`encode` among them).
 #[test]
 #[ignore = "measurement"]
 fn measure_bls_rate() {
@@ -486,8 +487,8 @@ fn measure_bls_rate() {
     fn run<S: dsig_sidecar::Scalar<Base = FpBls381>>(profile: CircleP256Profile, rate: BatchRate, inv: usize, workload: &str) {
         let (keys, cert, n) = match workload {
             "aggregate512" => ("bls_keys_sepolia.wit", "bls_cert_sepolia.wit", 512),
-            "alpenglow680" => ("bls_keys_1000.wit", "bls_cert_1000.wit", 680),
-            other => panic!("BLS_WORKLOAD {other}: aggregate512 or alpenglow680"),
+            "alpenglow644" => ("bls_keys_1000.wit", "bls_cert_1000.wit", 644),
+            other => panic!("BLS_WORKLOAD {other}: aggregate512 or alpenglow644"),
         };
         let (kcopies, ccopies) = bls_workload(keys, cert, n).expect("lake exe sidecar-emit writes the witnesses");
         let esc = epoch_batch_at::<S>(n, profile, rate).unwrap();

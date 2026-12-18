@@ -46,7 +46,10 @@ theorem descriptorWordsEnc_injective (r₁ r₂ : Row) (enc₁ enc₂ : OpeningE
   unfold descriptorWordsEnc at h
   simp only [List.cons_append, List.nil_append, List.cons.injEq] at h
   obtain ⟨_, hbv, hlir, hq, htag, hpow, hfv, henc, _, _, hfolds⟩ := h
-  exact ⟨hbv, hlir, hq, htag, hpow, hfv, openingEncoding_eq_of_tag_eq henc, hfolds⟩
+  have ht : ∀ e : OpeningEncoding, e.tag ≤ 1 := fun e => by cases e <;> simp [OpeningEncoding.tag]
+  have h1 := ht enc₁
+  have h2 := ht enc₂
+  exact ⟨hbv, hlir, hq, htag, hpow, hfv, openingEncoding_eq_of_tag_eq (by omega), hfolds⟩
 
 /-- **Tooth (`tooth_weak_pow_params_separated`):** two rows differing in `powBits` (e.g. production
 grinding vs `powBits = 0`) never share `descriptorWordsEnc`. -/

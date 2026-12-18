@@ -162,6 +162,7 @@ import PanZk.Layerless.ChainSteps
 import PanZk.Layerless.ChainAccept
 import PanZk.Layerless.ChainSound
 import PanZk.Layerless.ChainNext
+import PanZk.Layerless.ChainComplete
 import PanZk.Bushel.Authmesh
 import PanZk.Bushel.DelegatedOracle
 import PanZk.Bushel.CapGraph

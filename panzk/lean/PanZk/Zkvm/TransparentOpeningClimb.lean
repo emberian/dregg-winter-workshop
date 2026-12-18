@@ -489,7 +489,7 @@ sibling pointer and sibling count, level `1` and half `2 ^ (h - 1)`, meets `Clim
 theorem opening_climbs (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
     (r : Dsig.ConcreteSecurity.BinPcsPlan.Row) (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
-      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+      (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
     (hchk : bookChecked steps calls op = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
     (hder : BookSem (book steps calls op) heap (PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) r0)
@@ -555,7 +555,7 @@ chain checks. Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
 theorem opening_roots (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
     (r : Dsig.ConcreteSecurity.BinPcsPlan.Row) (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
-      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+      (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
     (hchk : bookChecked steps calls op = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
     (hder : BookSem (book steps calls op) heap (PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) r0)

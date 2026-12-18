@@ -198,8 +198,8 @@ theorem arenaWordsAt_grows (en w0 n : Nat) : Grows (arenaWordsAt en w0 n) := by
 theorem spongeState_grows (m : List Nat) (dom : UInt8) : Grows (spongeState m dom) := by
   unfold spongeState; grows
 
-theorem stmtWords_grows (pws : List (BitVec 64)) (fd : FdShape) (rootPos : Nat) (sp : List Nat) :
-    Grows (stmtWords pws fd rootPos sp) := by
+theorem stmtWords_grows (pws : List (BitVec 64)) (fd : FdShape) (dw rootPos : Nat) (sp : List Nat) :
+    Grows (stmtWords pws fd dw rootPos sp) := by
   unfold stmtWords streamDigest
   grows
   all_goals first | exact arenaWordsAt_grows .. | exact spongeState_grows ..

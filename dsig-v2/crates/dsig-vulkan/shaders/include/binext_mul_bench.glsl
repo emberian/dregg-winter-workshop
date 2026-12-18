@@ -1,0 +1,76 @@
+// Body of the GF(2^320) product throughput kernels (binext_mul_bench_*.comp). The including file
+// defines the product under test:
+//   BENCH_MUL(al, ah, bl, bh, ol, oh)          reduced product of bitsliced a, b
+//   BENCH_ACC_DECL                              declares the lazy accumulator `acc`
+//   BENCH_MUL_ACC(al, ah, bl, bh)               acc += a b, unreduced
+//   BENCH_ACC_REDUCE(ol, oh)                    reduce acc into (ol, oh)
+// BENCH_NATURAL: the product takes one element per invocation (no transposes).
+// Element e = 32 subgroup + lane. Mode 0: out[e] = a[e] b[e]^reps (a chain of reduced products).
+// Mode 1: out[e] = sum_{k < reps} a_k[e] b[e], a_k = a with the low 32 bits of limb 0 complemented
+// when bit (e mod 32) of k is set (products added unreduced, reduced once). Mode 2:
+// out[e] = a[e] r^reps for r = b[0], shared by every invocation (BENCH_SHARED_CHAIN(al, ah, rl, rh,
+// reps) replaces (al, ah) by a r^reps for natural-layout r).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufA { uint a_w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufB { uint b_w[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufOut { uint o_w[]; };
+
+layout(push_constant) uniform Push {
+    uint reps;
+    uint mode;
+} pc;
+
+void main() {
+    uint e = gl_GlobalInvocationID.x;
+    uint al[5], ah[5], bl[5], bh[5], ol[5], oh[5];
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        al[c] = a_w[10u * e + 2u * c];
+        ah[c] = a_w[10u * e + 2u * c + 1u];
+        bl[c] = b_w[10u * e + 2u * c];
+        bh[c] = b_w[10u * e + 2u * c + 1u];
+    }
+#ifndef BENCH_NATURAL
+    bs_transpose_binext(al, ah);
+    bs_transpose_binext(bl, bh);
+#endif
+    if (pc.mode == 0u) {
+        for (uint r = 0u; r < pc.reps; ++r) {
+            BENCH_MUL(al, ah, bl, bh, ol, oh);
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                al[c] = ol[c];
+                ah[c] = oh[c];
+            }
+        }
+    } else if (pc.mode == 2u) {
+        uint rl[5], rh[5];
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            rl[c] = b_w[2u * c];
+            rh[c] = b_w[2u * c + 1u];
+        }
+        BENCH_SHARED_CHAIN(al, ah, rl, rh, pc.reps);
+    } else {
+        BENCH_ACC_DECL;
+        for (uint k = 0u; k < pc.reps; ++k) {
+            uint kl[5];
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                kl[c] = al[c];
+            }
+#ifdef BENCH_NATURAL
+            kl[0] ^= 0u - ((k >> (e & 31u)) & 1u);
+#else
+            kl[0] ^= k;
+#endif
+            BENCH_MUL_ACC(kl, ah, bl, bh);
+        }
+        BENCH_ACC_REDUCE(al, ah);
+    }
+#ifndef BENCH_NATURAL
+    bs_transpose_binext(al, ah);
+#endif
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        o_w[10u * e + 2u * c] = al[c];
+        o_w[10u * e + 2u * c + 1u] = ah[c];
+    }
+}

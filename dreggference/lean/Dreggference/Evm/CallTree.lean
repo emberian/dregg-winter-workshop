@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.PathKey
+import Dreggference.Evm.SegChain
 import Dreggference.Evm.SymCallLink
 import Dreggference.Evm.TxAccess
 
@@ -26,8 +27,11 @@ with those settled results is the parent's tree with Jaune's (`Tree.runWith_offO
 first instruction that runs the keyed code and whose words are the published words (`KeyHyp`, in
 the environment the frame's context, entry storage, the observations and return data give), and
 gives the template's path tree. `keyStmt_sound`: a key some witness satisfies gives a sound
-statement. A call tree of accepted keys is therefore sound (`keyTree_sound`), and the root frame
-of the transaction runs as the linked result of its frames' path trees.
+statement. A frame may instead be supplied as its executed basic blocks, each an instance of its
+template keyed by the code and the block's start pc (`FrameKey.segs`, `Seg.segStmt`,
+`Seg.segStmt_sound`: the instances linked through their route maps compose to the frame's run).
+A call tree of accepted frames, of either form, is therefore sound (`keyTree_sound`), and the root
+frame of the transaction runs as the linked result of its frames' trees.
 
 What links a parent to a child is the child's running frame: the parent's tree computes the
 child's message and entry state (Jaune's `MessageOp.step` on the parent's state), and the child's
@@ -200,25 +204,71 @@ theorem keyStmt_sound {feats : List Feature} {code : ByteArray} {sh : Shape} {pu
     exact h1
   · cases h
 
-/-- A frame's path template, the words it publishes and the environment's observations and return
-data, with its children's, and the words the block's table gives its accesses
-(`CallTreeAcc.Tree.acc`). -/
+/-- How a frame's circuit is supplied: one whole-path circuit (`pathKey` of the frame's shape, with
+its public words), the specification and the form for hot paths; or the frame's executed basic
+blocks, each an instance of its template (`segKey` of the code and the block's start pc, with the
+instance's public words: `Seg.Stage`). -/
+inductive FrameKey where
+  | path (shape : Shape) (pubIo : List (BitVec 64))
+  | segs (stages : List Seg.Stage)
+
+/-- A frame's circuit, the environment's observations, return data and memory snapshots, with its
+children's, and the words the block's table gives its accesses (`CallTreeAcc.Tree.acc`). -/
 structure KeyFrame where
   feats : List Feature
   code : ByteArray
-  shape : Shape
-  pubIo : List (BitVec 64)
+  key : FrameKey
   obs : Nat → U256
   rd : Nat → Bytes
+  /-- The memory snapshots the instances of a frame of basic blocks enter on (`Env.mem`). -/
+  mem : Nat → Nat → UInt8 := fun _ _ => 0
+  msize : Nat → Nat := fun _ => 0
   words : BlockLog.Words := {}
 
-/-- The key's circuit accepts the published words. -/
-def KeyFrame.Accepted (k : KeyFrame) : Prop := ∃ w, (pathKey k.feats k.code k.shape).Sat k.pubIo w
+/-- The frame's circuits accept the published words: the path's key, or every instance's template
+key. -/
+def KeyFrame.Accepted (k : KeyFrame) : Prop :=
+  match k.key with
+  | .path sh pubIo => ∃ w, (pathKey k.feats k.code sh).Sat pubIo w
+  | .segs stages => Seg.Accepted k.feats k.code stages
 
 noncomputable def KeyFrame.stmt (k : KeyFrame) : Frame.Running → Option (Tree × Env) :=
-  keyStmt k.feats k.code k.shape k.pubIo k.obs k.rd
+  match k.key with
+  | .path sh pubIo => keyStmt k.feats k.code sh pubIo k.obs k.rd
+  | .segs stages => Seg.segStmt k.feats k.code stages k.obs k.rd k.mem k.msize
 
-/-- A call tree of path templates. -/
+/-- **An accepted frame's statement is its frame's.** Who discharges `hk`: the verification of the
+frame's proof against its path key, or of every instance's proof against its template's key. -/
+theorem KeyFrame.stmt_sound {k : KeyFrame} (hk : k.Accepted) :
+    ∀ cr t env, k.stmt cr = some (t, env) → (Res.of (Frame.run cr)).Agrees (t.run env (strip cr.state)) := by
+  obtain ⟨feats, code, key, obs, rd, mem, msize, words⟩ := k
+  cases key with
+  | path sh pubIo => exact keyStmt_sound hk obs rd
+  | segs stages => exact Seg.segStmt_sound hk obs rd mem msize
+
+/-- A path statement is read in its frame's context. -/
+theorem keyStmt_env {feats : List Feature} {code : ByteArray} {sh : Shape} {pubIo : List (BitVec 64)}
+    {obs : Nat → U256} {rd : Nat → Bytes} {cr : Frame.Running} {t : Tree} {env : Env}
+    (h : keyStmt feats code sh pubIo obs rd cr = some (t, env)) : env.ctx = cr.context := by
+  unfold keyStmt at h
+  split at h
+  · cases h
+  · dsimp only at h
+    split at h
+    · simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨_, rfl⟩ := h
+      exact (Env.withDefs_ctx _ _).1
+    · cases h
+
+/-- A frame's statement is read in its frame's context. -/
+theorem keyFrame_env {k : KeyFrame} {cr : Frame.Running} {t : Tree} {env : Env}
+    (h : k.stmt cr = some (t, env)) : env.ctx = cr.context := by
+  obtain ⟨feats, code, key, obs, rd, mem, msize, words⟩ := k
+  cases key with
+  | path sh pubIo => exact keyStmt_env h
+  | segs stages => exact Seg.segStmt_env h
+
+/-- A call tree of frame circuits (path templates or chains of basic-block instances). -/
 inductive KeyTree where
   | node (k : KeyFrame) (kids : List KeyTree)
 
@@ -243,7 +293,7 @@ mutual
 theorem KeyTree.sound : ∀ T : KeyTree, T.Accepted → T.toCall.Sound
   | .node k kids, ⟨hk, hkids⟩ => by
     simp only [KeyTree.toCall, CallTree.Sound]
-    exact ⟨keyStmt_sound hk k.obs k.rd, KeyTree.allSound kids hkids⟩
+    exact ⟨KeyFrame.stmt_sound hk, KeyTree.allSound kids hkids⟩
 theorem KeyTree.allSound : ∀ ks : List KeyTree, KeyTree.AllAccepted ks → CallTree.AllSound (KeyTree.toCalls ks)
   | [], _ => by simp only [KeyTree.toCalls, CallTree.AllSound]
   | k :: ks, ⟨hk, hks⟩ => by
@@ -251,9 +301,10 @@ theorem KeyTree.allSound : ∀ ks : List KeyTree, KeyTree.AllAccepted ks → Cal
     exact ⟨KeyTree.sound k hk, KeyTree.allSound ks hks⟩
 end
 
-/-- **A transaction's frames, each a path template's accepted circuit, linked through their call
-records.** For a call tree whose every key some witness satisfies, every frame state at the root's
-first instruction runs (Jaune's `Frame.run`) as the call tree's result: the root's path tree with
+/-- **A transaction's frames, each a path template's accepted circuit or a chain of accepted
+basic-block instances, linked through their call records.** For a call tree whose every key some
+witness satisfies, every frame state at the root's
+first instruction runs (Jaune's `Frame.run`) as the call tree's result: the root's tree with
 each child's settled result taken from the first child statement whose published words are the
 child's frame (recursively), precompile and codeless children from Jaune's entry, wherever that
 result is not `off` (a child that no statement applies to, or an observed word that is not the
@@ -437,7 +488,7 @@ theorem keyTree_run_eq (T : KeyTree) (hacc : T.Accepted) (cr : Frame.Running) {t
     rfl
   exact (keyTree_sound _ hacc cr _ hres).eq (Tree.runWith_ne_off _ env t _ hobs)
 
-#assert_std_axioms CallTree.res_sound keyStmt_sound KeyTree.sound keyTree_sound Tree.runWith_ne_off
+#assert_std_axioms CallTree.res_sound keyStmt_sound KeyFrame.stmt_sound keyFrame_env KeyTree.sound keyTree_sound Tree.runWith_ne_off
   keyTree_run_eq
 
 end Dreggference.Evm.Sym

@@ -47,7 +47,7 @@
 
 use super::{
     BinExt, BinTranscript, GF2_64, OpeningCoins, PhiLut, RoundMessage, StreamingEq, WordClaim, block_message, dot, dot_gf64,
-    extract_bits, fold_challenge, lane_evals_by, lane_evals_multi, mul_add_slice, par, times_y_odd_ext, xor_messages,
+    extract_bits, fold_challenge, lane_evals_by, lane_evals_multi, mul_add_slice, par, scale_slice, times_y_odd_ext, xor_messages,
 };
 
 /// The passes of the first stage over the committed coefficients `p` (`2^n` `GF(2^64)` words),
@@ -150,9 +150,14 @@ impl ClaimBanks {
 /// `sum_u X^u phi(e lanes[u])`: the ring-switching contraction of `sum_u X^u (x) e lanes[u]`; for
 /// the lanes of a table at a point `z`, the table's inner product with the weight `phi(e z^.)`.
 pub(crate) fn contract(lanes: &[BinExt; 64], e: BinExt, phi: &PhiLut) -> BinExt {
+    // The 64 products in one slice kernel and their images in the map's 8-wide batches.
+    let mut prods = [BinExt::ZERO; 64];
+    scale_slice(e, lanes, &mut prods);
+    let mut images = [BinExt::ZERO; 64];
+    phi.apply_xor_slice(&prods, &mut images);
     let mut acc = BinExt::ZERO;
     for u in (0..64).rev() {
-        acc = acc.mul_x() ^ phi.apply(e * lanes[u]);
+        acc = acc.mul_x() ^ images[u];
     }
     acc
 }

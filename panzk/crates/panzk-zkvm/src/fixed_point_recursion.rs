@@ -1113,9 +1113,10 @@ impl<'a> FixedPointVerifier<'a> {
         let iota = KeccakIotaOracle::new();
         matrices.insert(linear.matrix_id(), Box::new(linear));
         matrices.insert(iota.matrix_id(), Box::new(iota));
-        for r in leaf.regions().iter().chain(verifier.regions()) {
-            let wiring = WordSystemWiringOracle::new(&r.system);
-            let constants = WordSystemConstOracle::new(&r.system);
+        // The regions batch carries a wiring and a constants claim for each of its systems.
+        for system in leaf.batch_word_systems().chain(verifier.batch_word_systems()) {
+            let wiring = WordSystemWiringOracle::new(system);
+            let constants = WordSystemConstOracle::new(system);
             matrices.entry(wiring.matrix_id()).or_insert_with(|| Box::new(wiring));
             matrices.entry(constants.matrix_id()).or_insert_with(|| Box::new(constants));
         }

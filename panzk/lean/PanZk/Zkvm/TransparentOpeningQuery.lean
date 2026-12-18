@@ -58,7 +58,7 @@ theorem openingChecked_query (r : Row) (p : TxPlan) (srcs : List SemSrc) (base :
 theorem opening_queryChecked (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
-      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+      (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
     (hchk : bookChecked steps calls op = true) : queryChecked r (openingPlan r) = true := by
   obtain ⟨-, -, -, -, -, -, -, -, hoc, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
   rw [hop] at hoc
@@ -174,7 +174,7 @@ arena holds. Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
 theorem obligations_queries (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
-      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+      (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
     (hchk : bookChecked steps calls op = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
     (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
@@ -536,7 +536,7 @@ climb chain and the next stage run on). Hypotheses as `TransparentOpeningEntry.o
 theorem opening_stages (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
     (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
-      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+      (stateWord r) (rootWord r) (claimWord r) (SemVmTranscript.digestWords r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
     (hchk : bookChecked steps calls op = true)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
     (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
