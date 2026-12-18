@@ -334,6 +334,50 @@ struct Times {
     forest_gkr: f64,
     column_evals: f64,
     partial_sums: f64,
+    /// The forest's leaf layer, its first round: from the materialized leaves (what [`prove_batch`]
+    /// does) and from masked sums of the `eq` weights under the bits (no leaf, no field product
+    /// per pair).
+    r0_materialized: f64,
+    r0_masked: f64,
+}
+
+/// The first round's `[sum w a0 b0, sum w a1 b1, sum w (a0 + a1)(b0 + b1)]` of the leaf layer of a
+/// forest whose leaves are `1 + bit (B + 1)`, from the bits: slot `y` of block `y / 64` is bit
+/// `y % 64` of `opnd[y / 64][x]` for row `x`, its base `bases[y]`; the halves pair slot `s` with
+/// slot `s + slots / 2`; `point` is the layer's point (rows low, slots high), `w` its `eq` over all
+/// but the first coordinate.
+fn leaf_round0_masked(opnd: &[Vec<u64>], bases: &[BinExt], rows: usize, point: &[BinExt]) -> [BinExt; 3] {
+    let rv = rows.trailing_zeros() as usize;
+    let e_row = eq_table(&point[1..rv]);
+    let e_slot = eq_table(&point[rv..]);
+    let half = bases.len() / 2;
+    let e_all = e_row.iter().fold(BinExt::ZERO, |acc, &e| acc ^ e);
+    let mut out = [BinExt::ZERO; 3];
+    for s in 0..half {
+        let (sa, sb) = (s, s + half);
+        let (wa, ba) = (&opnd[sa / 64], sa % 64);
+        let (wb, bb) = (&opnd[sb / 64], sb % 64);
+        let mut m = [BinExt::ZERO; 7];
+        for (xp, &e) in e_row.iter().enumerate() {
+            let a0 = (wa[2 * xp] >> ba) & 1;
+            let a1 = (wa[2 * xp + 1] >> ba) & 1;
+            let b0 = (wb[2 * xp] >> bb) & 1;
+            let b1 = (wb[2 * xp + 1] >> bb) & 1;
+            for (slot, bit) in m.iter_mut().zip([a0, b0, a0 & b0, a1, b1, a1 & b1, (a0 ^ a1) & (b0 ^ b1)]) {
+                *slot ^= masked(0u64.wrapping_sub(bit), e);
+            }
+        }
+        let (pa, pb) = (bases[sa] ^ BinExt::ONE, bases[sb] ^ BinExt::ONE);
+        let pab = pa * pb;
+        let t0 = e_all ^ (pa * m[0]) ^ (pb * m[1]) ^ (pab * m[2]);
+        let t1 = e_all ^ (pa * m[3]) ^ (pb * m[4]) ^ (pab * m[5]);
+        let t2 = pab * m[6];
+        let es = e_slot[s];
+        out[0] ^= es * t0;
+        out[1] ^= es * t1;
+        out[2] ^= es * t2;
+    }
+    out
 }
 
 /// One honest run over `2^n` random rows with `k` row bits in the forest's rows; returns the phase
@@ -426,6 +470,19 @@ fn run(n: usize, k: usize, seed: u8) -> Times {
     let depth = 8 + k;
     let (mut levels, root) = build_tree(fixed_leaves(cols, &fixed, &mut spare), depth, cols, &mut spare);
     let leaves_build_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    // The leaf layer's first round both ways, at a point of its length.
+    let layer_point = tx.draw_challenges((n - k) + depth - 1);
+    let all_bases: Vec<BinExt> = blocks.iter().flat_map(|(_, b)| b.iter().copied()).collect();
+    let t0 = Instant::now();
+    let half = levels[0].len() / 2;
+    let w0 = eq_table(&layer_point[1..]);
+    let r0_mat = round_terms(&w0, &levels[0][..half], &levels[0][half..], true);
+    let r0_materialized = t0.elapsed().as_secs_f64() * 1e3;
+    let t0 = Instant::now();
+    let r0_msk = leaf_round0_masked(&opnd, &all_bases, cols, &layer_point);
+    let r0_masked = t0.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(r0_mat, r0_msk, "the leaf layer's first round from masked sums");
     for (j, t) in partial.iter().enumerate().take(4) {
         assert_eq!(root[j], g_pow_wide(*t), "column {j}'s root is g^(T_j)");
     }
@@ -458,6 +515,8 @@ fn run(n: usize, k: usize, seed: u8) -> Times {
         forest_gkr: forest_gkr_ms,
         column_evals: column_evals_ms,
         partial_sums: partial_ms,
+        r0_materialized,
+        r0_masked,
     }
 }
 
@@ -476,7 +535,7 @@ fn bitz_prototype_prices() {
         let per = |ms: f64| ms * 1e3 / (1u64 << n) as f64;
         let total = t.to_fq + t.zero_check + t.bases + t.leaves_build + t.forest_gkr + t.column_evals + t.partial_sums;
         println!(
-            "bitz prototype 2^{n} rows k={k} ({} columns): us/row to_fq {:.3} zero_check {:.3} bases {:.3} leaves+build {:.3} forest_gkr {:.3} column_evals {:.3} partial_sums {:.3} total {:.3} | threads {}",
+            "bitz prototype 2^{n} rows k={k} ({} columns): us/row to_fq {:.3} zero_check {:.3} bases {:.3} leaves+build {:.3} forest_gkr {:.3} column_evals {:.3} partial_sums {:.3} total {:.3} | leaf layer round 0: materialized {:.3} masked {:.3} | threads {}",
             1usize << (n - k),
             per(t.to_fq),
             per(t.zero_check),
@@ -486,6 +545,8 @@ fn bitz_prototype_prices() {
             per(t.column_evals),
             per(t.partial_sums),
             per(total),
+            per(t.r0_materialized),
+            per(t.r0_masked),
             par::threads()
         );
     }
