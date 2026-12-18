@@ -27,8 +27,9 @@ proof is a function of (initial abstract state, plan), and soundness holds for e
   that never refuse), at the cost of that stretch's instances and never of the run.
 * **The plan's key.** `planKey lib insts` is the plan's one key, with no public words. Each
   instance's template sits in its own slot of words, except that an input port linked to an
-  earlier output is renamed onto that output's word: a link is the renaming, not a row, so a
-  linked word is committed once. An input linked to a constant, and each pin, is one row. The
+  earlier output is renamed onto that output's word: a link is the renaming, not a row. A slot
+  holds only the template's words that are not renamed, in order, and the next slot starts after
+  them, so a linked word is committed once and the key's words have no holes. An input linked to a constant, and each pin, is one row. The
   key is `none` when a template is missing or not flat, a link count is not the template's input
   count, a link names an instance that is not earlier or an output it does not have, or a pin
   names an output the template does not have. `planKey` is total and canonical: its arguments
@@ -278,11 +279,12 @@ theorem eqConst_sat (x : Nat) (c : Word) (w : Nat → Word) : (eqConst x c).Sat 
     subst h
     simp
 
-/-- One instance placed in the plan: its template, the map from the template's words to the
-plan's, the plan words of its outputs, and the rows the plan adds for it (constant inputs and
-pins). -/
+/-- One instance placed in the plan: its template, the template's words its slot holds (slot word
+`r` holds word `free[r]`), the map from the template's words to the plan's, the plan words of
+its outputs, and the rows the plan adds for it (constant inputs and pins). -/
 structure Slot where
   tm : Tmpl
+  free : List Nat
   ρ : Nat → Nat
   outs : List Nat
   rows : List SlabAndRow
@@ -301,12 +303,31 @@ def portOk (ρ : Nat → Nat) (prev : List (List Nat)) (port : Nat) : AVal → B
     | some x => ρ port == x
     | none => false
 
-/-- The word map of an instance whose slot starts at `base`: an input port linked to an earlier
-output is that output's word; every other word `i` is `base + i`. -/
-def slotMap (base : Nat) (ins : List Nat) (al : List (Option Nat)) (i : Nat) : Nat :=
+/-- The first position of `x` in a list. -/
+def posOf {α : Type} [DecidableEq α] (x : α) : List α → Option Nat
+  | [] => none
+  | y :: ys => if y = x then some 0 else (posOf x ys).map (· + 1)
+
+/-- The plan word an input port's word is renamed onto, if the port is linked to an earlier
+output. -/
+def aliasOf (ins : List Nat) (al : List (Option Nat)) (i : Nat) : Option Nat :=
   match (ins.zip al).find? (fun pa => pa.1 == i && pa.2.isSome) with
-  | some (_, some x) => x
-  | _ => base + i
+  | some (_, some x) => some x
+  | _ => none
+
+/-- The words of a template of `n` words that its slot holds: those not renamed onto an earlier
+output, in order. -/
+def slotFree (n : Nat) (ins : List Nat) (al : List (Option Nat)) : List Nat :=
+  (List.range n).filter fun x => (aliasOf ins al x).isNone
+
+/-- The word map of an instance whose slot starts at `base`: an input port linked to an earlier
+output is that output's word; every other word is `base` plus its rank among the slot's words,
+so the slots have no holes. -/
+def slotMap (base : Nat) (ins : List Nat) (al : List (Option Nat)) (free : List Nat) (i : Nat) :
+    Nat :=
+  match aliasOf ins al i with
+  | some x => x
+  | none => base + (posOf i free).getD free.length
 
 /-- One row `word = c` per input port linked to a constant. -/
 def linkRows (ρ : Nat → Nat) (ins : List Nat) (links : List AVal) : List SlabAndRow :=
@@ -326,13 +347,17 @@ def placeOne {T : Type} (lib : T → Option Tmpl) (base : Nat) (prev : List (Lis
   | some tm =>
     if flatKey tm.key && i.links.length == tm.nin && decide (tm.nin ≤ tm.key.base.pubIoWords.length) &&
         ((tm.key.base.pubIoWords.take tm.nin).zip i.links).all (fun pl =>
-          portOk (slotMap base (tm.key.base.pubIoWords.take tm.nin) (i.links.map (linkTarget prev)))
+          portOk (slotMap base (tm.key.base.pubIoWords.take tm.nin) (i.links.map (linkTarget prev))
+            (slotFree tm.key.base.numWords (tm.key.base.pubIoWords.take tm.nin)
+              (i.links.map (linkTarget prev))))
             prev pl.1 pl.2) &&
         i.pins.all (fun pn => decide (pn.1 < tm.key.base.pubIoWords.length - tm.nin))
     then
-      let ρ := slotMap base (tm.key.base.pubIoWords.take tm.nin) (i.links.map (linkTarget prev))
+      let free := slotFree tm.key.base.numWords (tm.key.base.pubIoWords.take tm.nin)
+        (i.links.map (linkTarget prev))
+      let ρ := slotMap base (tm.key.base.pubIoWords.take tm.nin) (i.links.map (linkTarget prev)) free
       let outs := (tm.key.base.pubIoWords.drop tm.nin).map ρ
-      some ⟨tm, ρ, outs, linkRows ρ (tm.key.base.pubIoWords.take tm.nin) i.links ++
+      some ⟨tm, free, ρ, outs, linkRows ρ (tm.key.base.pubIoWords.take tm.nin) i.links ++
         i.pins.map fun pn => eqConst (outs.getD pn.1 0) pn.2⟩
     else none
 
@@ -343,14 +368,14 @@ def place {T : Type} (lib : T → Option Tmpl) : Nat → List (List Nat) → Lis
     match placeOne lib base prev i with
     | none => none
     | some s =>
-      match place lib (base + s.tm.key.base.numWords) (prev ++ [s.outs]) rest with
+      match place lib (base + s.free.length) (prev ++ [s.outs]) rest with
       | none => none
       | some ss => some (s :: ss)
 
 /-- The key of placed instances: every template's rows, multiplication rows and calls through its
 word map, and the rows of constant inputs and pins. No public words. -/
 def slotsKey (ss : List Slot) : Key :=
-  ⟨{ numWords := (ss.map fun s => s.tm.key.base.numWords).sum
+  ⟨{ numWords := (ss.map fun s => s.free.length).sum
      pubIoWords := []
      andRows := ss.flatMap fun s => s.tm.key.base.andRows.map (renRow s.ρ) ++ s.rows
      mulRows := ss.flatMap fun s => s.tm.key.base.mulRows.map (renMul s.ρ) },
@@ -683,10 +708,10 @@ def insts : List (Inst (Unit ⊕ Unit)) :=
 
 example (R : Rels) : (tierSum R).expand code.1 0 code.2 = some (.out 2 0, insts) := rfl
 
-/-- The plan's witness: instance 0 on words 0-1, instance 1 on 2-3 with its input aliased to
-word 1, instance 2 on 4-5 with its input aliased to word 3. -/
+/-- The plan's witness: instance 0 on words 0-1, instance 1's output on word 2 with its input
+the word 1, instance 2's output on word 3 with its input the word 2. -/
 def wit (i : Nat) : Word :=
-  [7, 7 ^^^ c₁, 0, 7 ^^^ c₁ ^^^ c₂, 0, 7 ^^^ c₁ ^^^ c₂ ^^^ c₁].getD i 0
+  [7, 7 ^^^ c₁, 7 ^^^ c₁ ^^^ c₂, 7 ^^^ c₁ ^^^ c₂ ^^^ c₁].getD i 0
 
 def key : Key := (planKey libSum insts).getD default
 
@@ -723,13 +748,14 @@ example (R : Rels) : (canon R).spec code [] := by
   rw [show (tierSum R).expand code.1 0 code.2 = some (.out 2 0, insts) from rfl]
   decide
 
-/-- The key has the three templates' rows and the constant input's row and nothing else: a
-linked input is the earlier output's word itself, with no row copying it. -/
-example : key.base.andRows.length = 4 ∧ key.base.numWords = 6 := by decide
+/-- The key has the three templates' rows and the constant input's row and nothing else, and four
+words: a linked input is the earlier output's word itself, with no row copying it and no word
+left for it in its slot. -/
+example : key.base.andRows.length = 4 ∧ key.base.numWords = 4 := by decide
 
-/-- A witness whose word 3 is not word 1 XOR `c₂` (instance 1 does not step) does not satisfy
+/-- A witness whose word 2 is not word 1 XOR `c₂` (instance 1 does not step) does not satisfy
 the key. -/
-example : rowsOnly key (fun i => if i = 3 then 0 else wit i) = false := by decide
+example : rowsOnly key (fun i => if i = 2 then 0 else wit i) = false := by decide
 
 /-- A link to a later instance has no key. -/
 example : planKey libSum [⟨.inl (), [.out 1 0], []⟩, ⟨.inl (), [.const 3], []⟩] = none := by decide
