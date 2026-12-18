@@ -680,10 +680,15 @@ Who discharges the hypotheses: `hacc`, the verification of each frame's proof ag
 replay, the links (`KeyTree.Linked`: guards, the observed words' table and code links, the call
 records), the accesses (`KeyTree.acc` is `evs`) and the ending, gas, refund and logs of the
 composed result. The recorded run of a transaction is an instance on its own pre-state. The
-theorem that discharges it on every such state is not built: it defines the accesses from the
-published words alone (children by call-record index) and shows that a state on which they replay
-runs along the tree; the gas of each frame must then be a word its circuit constrains
-(`SymGas.Tree.meter` over every node), which the path circuits do not yet do (`LowerStatement`). -/
+theorem that discharges it on every such state is not built. Built so far: each path frame's
+environment is a function of its published words (`CallTree.keyStmt`, entry storage from the
+record reads, `SymLoads.Tree.run_store`), and every instruction a frame runs, except a child's
+entry, settlement and resumption, reads the world's state only at the keys `Tree.acc` records, in
+any original state (`CallTreeSwap.stepCore_reState`, `effStep_sstore_reState`, `effRun_reState`,
+`extcopy_reState`, `CallTreeAcc.step_swap`). Still to build: those three steps; the induction over
+`Tree` and `KeyTree` from them (two states on which the accesses replay run the tree alike); and
+each frame's gas as a word its circuit constrains (`SymGas.Tree.meter` over every node), which the
+path circuits do not yet do (`LowerStatement`). -/
 theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} {code : ByteArray}
     {A : Transaction.Admitted → Prop} {evs : List Acc} {o : RootEnd} (hsg : block.rules.stateGas = none)
     (T : KeyTree) (hacc : T.Accepted)

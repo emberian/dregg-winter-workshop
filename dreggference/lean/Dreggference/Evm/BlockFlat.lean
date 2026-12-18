@@ -91,8 +91,14 @@ who discharges it:
 * Transactions (each statement's own hypotheses):
   - the top-level frame, `RootRuns`: a frame circuit (`TxCallStmt.callStmt` through
     `frameRuns_rootRuns`; one frame, WETH9's `transfer` instantiated), or a call tree
-    (`TxTreeStmt.treeStmt`, whose `hdet` on every admitted state no theorem yet discharges: the
-    call tree's determinism in its reads and its gas as a constrained word); none for a codeless
+    (`TxTreeStmt.treeStmt`, whose `hdet` on every admitted state no theorem yet discharges. Its
+    parts so far: a path frame's environment is a function of its published words, the statement
+    applying to every state that holds the published entry storage at the keys it loads
+    (`CallTree.keyStmt`, `SymLoads`); every instruction a frame runs reads the world's state only
+    at the keys its accesses record, in any original state (`CallTreeSwap`,
+    `CallTreeAcc.step_swap`), except a child's entry, settlement and resumption, not yet stated.
+    Open: those three, the induction over the tree, and each frame's gas as a word its circuit
+    constrains, `SymGas.Tree.meter` over every node); none for a codeless
     target (`TxTreeStmt.emptyRuns` is proved); for a delegating target, the delegate's frame; for
     a precompile target (`preStmt`), the precompile's run at entry, a circuit per precompile (none
     built);
