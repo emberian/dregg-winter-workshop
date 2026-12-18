@@ -1029,8 +1029,9 @@ pub(crate) trait InputMap<S: Scalar> {
     /// `log2 |V_D|`.
     fn log_len(&self) -> usize;
     /// Add the linear weights on `V_D` whose value is `scale * V_in~(point)`, `V_in` the GKR's
-    /// input layer.
-    fn add_eval(&self, point: &[S], scale: S, form: &mut LinearForm<S>);
+    /// input layer, less the returned part, which the verifier knows without `V_D` (input
+    /// blocks that are not committed).
+    fn add_eval(&self, point: &[S], scale: S, form: &mut LinearForm<S>) -> S;
     /// Add the pinned slots (the constant ones, public values) to the batch.
     fn add_pins(&self, batch: &mut LinearBatch<S>, t: &mut Transcript);
 }
@@ -1045,8 +1046,9 @@ impl<S: Scalar> InputMap<S> for DirectInput {
     fn log_len(&self) -> usize {
         self.log_len
     }
-    fn add_eval(&self, point: &[S], scale: S, form: &mut LinearForm<S>) {
+    fn add_eval(&self, point: &[S], scale: S, form: &mut LinearForm<S>) -> S {
         form.add_eq(scale, point);
+        S::ZERO
     }
     fn add_pins(&self, batch: &mut LinearBatch<S>, _t: &mut Transcript) {
         let sc = batch.next_scale();
@@ -1545,9 +1547,12 @@ fn build_final_linear_claim<S: Scalar, I: InputMap<S>>(
     // 1. The input layer's evaluation claim: `alpha V_in~(p_in) + beta V_in~(q_in) == claim_in`.
     {
         let sc = batch.next_scale();
-        input.add_eval(p_in, sc * alpha_in, &mut batch.form);
-        input.add_eval(q_in, sc * beta_in, &mut batch.form);
+        let known_p = input.add_eval(p_in, sc * alpha_in, &mut batch.form);
+        let known_q = input.add_eval(q_in, sc * beta_in, &mut batch.form);
         batch.claim += sc * claim_in;
+        if !(known_p.is_zero() && known_q.is_zero()) {
+            batch.claim -= known_p + known_q;
+        }
     }
 
     // 2. The pinned slots.

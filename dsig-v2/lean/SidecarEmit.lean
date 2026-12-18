@@ -1,5 +1,6 @@
 import Dsig.Sidecar.Ed25519Witness
 import Dsig.Sidecar.Ed25519Run
+import Dsig.Sidecar.Ed25519BatchRun
 import Dsig.Sidecar.Secp256k1Witness
 import Dsig.Sidecar.P256Witness
 import Dsig.Sidecar.Bls.PairingWitness
@@ -36,8 +37,15 @@ each certificate's chain ends at the aggregate of its included keys. -/
 
 open Dsig.Sidecar
 
+/-- The Ed25519 batch's copy circuits (`Ed25519Sig.circuit` at `lam = 128` and `80`, `Ed25519Key.circuit`)
+and their run orders (`Ed25519BatchRun`). -/
+def ed25519Batch (_ : Unit) : List (String × ByteArray) :=
+  [("ed25519_sig128.qcir", Dsig.Sidecar.encode (Ed25519Sig.circuit 128)), ("ed25519_sig128.qrun", Ed25519BatchRun.sigArtifact 128),
+    ("ed25519_sig80.qcir", Dsig.Sidecar.encode (Ed25519Sig.circuit 80)), ("ed25519_sig80.qrun", Ed25519BatchRun.sigArtifact 80),
+    ("ed25519_key.qcir", Dsig.Sidecar.encode Ed25519Key.circuit), ("ed25519_key.qrun", Ed25519BatchRun.keyArtifact)]
+
 def artifacts (_ : Unit) : List (String × ByteArray) :=
-  [("ed25519.qcir", Ed25519.artifact), ("ed25519.qrun", Ed25519Run.artifact)] ++
+  [("ed25519.qcir", Ed25519.artifact), ("ed25519.qrun", Ed25519Run.artifact)] ++ ed25519Batch () ++
     (Ed25519.Witness.tv1.map fun a => [("ed25519_tv1.wit", encodeWitness a)]).getD [] ++
     (Ed25519.Witness.vectors.map fun vs =>
       [("ed25519_vectors.wit", vs.foldl (fun b a => b ++ encodeWitness a) ByteArray.empty)]).getD [] ++
@@ -160,6 +168,13 @@ def main (args : List String) : IO UInt32 := do
       | [] => pure 0
       | _ => do IO.eprintln "usage: sidecar-emit ed25519-wire (OUT WIRE)..."; pure 2
     return ← go pairs
+  if let "ed25519-batch" :: rest := args then
+    let dir := rest.headD "../crates/dsig-sidecar/circuits"
+    IO.FS.createDirAll dir
+    for (name, bytes) in ed25519Batch () do
+      IO.FS.writeBinFile (dir ++ "/" ++ name) bytes
+      IO.println s!"{name} {bytes.size} fnv1a64 {fnv1a64 bytes}"
+    return 0
   let dir := args.headD "../crates/dsig-sidecar/circuits"
   IO.FS.createDirAll dir
   for (name, bytes) in artifacts () ++ (← blsKeys ()) do
