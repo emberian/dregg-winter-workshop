@@ -23,21 +23,12 @@ open Trjitt Trjitt.Sbpf SolanaLift.Refine Trjitt.Decompile.Sym
 
 set_option autoImplicit false
 
-set_option maxHeartbeats 1000000 in
-/-- **A plan on the instruction's mapped input is `Svm.bpfExecute`.** As
-    `bpfExecute_fail_of_mappedLane`: the serialization (`hser`), its regions and the space (the
-    instruction's aligned buffer `legacyBuf`) come from the instruction's shape (`hS`, `hW`) and
-    the template's (`htpl`, `hok`, `hknownS`, `hregs`).
-
-    Who discharges the hypotheses: `hchain`, `htpl`, `hok`, `hknownS`, `hregs`, `hstack`, the
-    template, computed once; `hconds`, the instances' circuits and the plan's wiring; `hser`,
-    `hplan`, computations the receiver makes on the instruction; `count`, `prog`, `res`, `hS`,
-    `hW`, the instruction against the template; `hcache`, `hco`, `hgs`, `fm`, the bank; `htop`,
-    the transaction's executor (a top-level instruction runs at stack height 1); `hcu`,
-    `heapMax`, `hbud`, `hheap`, the invocation. -/
-theorem bpfExecute_of_mappedChain (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
+/-- What `bpfExecute_of_mappedChain` says of a template: the plan descriptions `ds` with the
+    budget `budget`. A generated plan of a recorded run states it of its own descriptions. -/
+abbrev PlanExecutes (ds : List Desc) (budget : Nat) : Prop :=
+  ∀ (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) (slots : rc.prog.insns.size = rc.prog.numSlots)
-    {sh : RunShape} {known : List (Nat × UInt8)} {budget : Nat} {ds : List Desc} {segs : List Seg}
+    {sh : RunShape} {known : List (Nat × UInt8)} {segs : List Seg}
     (hchain : chain (liftCtx rc.image rc.prog sh known) budget (slotWords (tableOf env.sysvars)).length
       (runSt rc.prog sh []) ds = .ok segs)
     {S : Shape} {W : Nat → Bool} (htpl : sh.regions = S.mapped W) (hok : sh.ok S.size = true)
@@ -61,13 +52,28 @@ theorem bpfExecute_of_mappedChain (invoke : Svm.Invoker) (env : Svm.ExecEnv) {el
       (spaceEnv rc.prog (legacyBuf (.ofFeatures env.features) t instr pk) (slotWords (tableOf env.sysvars)))
       segs = I :: rest)
     (cu : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
-    (hbud : Svm.heapCost env.heapSize + budget ≤ cu) :
+    (hbud : Svm.heapCost env.heapSize + budget ≤ cu),
     Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
       spaceReturn (.ofFeatures env.features) sr t instr (sr.inputRegions t instr)
         (fun i => finalBytes (liftCtx rc.image rc.prog sh known) (planLast I rest).out.st
           (planLast I rest).ρ (sh.regions[i]!).size i)
         (((planLast I rest).out.st.regs[0]!).eval (planLast I rest).ρ)
-        (cu - Svm.heapCost env.heapSize - (planLast I rest).out.st.used) := by
+        (cu - Svm.heapCost env.heapSize - (planLast I rest).out.st.used)
+
+set_option maxHeartbeats 1000000 in
+/-- **A plan on the instruction's mapped input is `Svm.bpfExecute`.** As
+    `bpfExecute_fail_of_mappedLane`: the serialization (`hser`), its regions and the space (the
+    instruction's aligned buffer `legacyBuf`) come from the instruction's shape (`hS`, `hW`) and
+    the template's (`htpl`, `hok`, `hknownS`, `hregs`).
+
+    Who discharges the hypotheses: `hchain`, `htpl`, `hok`, `hknownS`, `hregs`, `hstack`, the
+    template, computed once; `hconds`, the instances' circuits and the plan's wiring; `hser`,
+    `hplan`, computations the receiver makes on the instruction; `count`, `prog`, `res`, `hS`,
+    `hW`, the instruction against the template; `hcache`, `hco`, `hgs`, `fm`, the bank; `htop`,
+    the transaction's executor (a top-level instruction runs at stack height 1); `hcu`,
+    `heapMax`, `hbud`, `hheap`, the invocation. -/
+theorem bpfExecute_of_mappedChain {ds : List Desc} {budget : Nat} : PlanExecutes ds budget := by
+  intro invoke env elf rc slots sh known segs hchain S W htpl hok hknownS hregs hstack hheap fm hco hgs t instr pk htop count prog res hS hW hcache hconds sr hser I rest hplan cu hcu heapMax hbud
   obtain ⟨sr', ok, mo, addr, -⟩ := serialize_mapped (.ofFeatures env.features) fm.vas fm.direct t instr
     pk count prog res
   rw [hser] at ok

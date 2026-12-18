@@ -181,6 +181,8 @@ structure CS where
   breaks : Nat := 0
   unlowered : Nat := 0
   outside : Nat := 0
+  /-- The descriptions of the instances since the last break, for a run with none its plan. -/
+  descs : Array Desc := #[]
 
 /-- What stays fixed over one run's census. -/
 structure Fixed where
@@ -351,7 +353,8 @@ def segment (F : Fixed) (c : CS) : Except String (CS × Bool) := do
   let c' : CS := match inst with
     | some I =>
       { c with τ := I.out.st, env := I.ρ, first := false, st, si, lines := c.lines.push line,
-               insts := c.insts + 1, unlowered := c.unlowered + (if o.lowered == "low" then 0 else 1) }
+               insts := c.insts + 1, unlowered := c.unlowered + (if o.lowered == "low" then 0 else 1),
+               descs := c.descs.push ⟨if ended then [] else [stopPc], o.insns + 2, hints.toList, gs.toList⟩ }
     | none =>
       { c with τ := resync F.cx c.τ st stores (F.d.cu - st.cu.toInt.toNat), first := false, st, si,
                lines := c.lines.push line, insts := c.insts + 1, breaks := c.breaks + 1 }
@@ -385,8 +388,9 @@ def atSys (F : Fixed) (c : CS) : Except String (CS × Bool) := do
       return ({ c with τ := { τ with regs := c.τ.regs.set! 0 r0, frames := c.τ.frames }, first := false,
                        st := st', si := si', lines := c.lines.push line, breaks := c.breaks + 1 }, false)
 
-/-- Census of one recorded run. `calls`: cut after every call and return too. -/
-def census (d : Run) (calls : Bool) : Except String (Array String) := do
+/-- The census of one recorded run: what stays fixed and the state at its end. `calls`: cut after
+every call and return too. -/
+def runCensus (d : Run) (calls : Bool) : Except String (Fixed × CS) := do
   let (image, prog) ← program d
   let sh := d.shape image prog
   let space := d.space
@@ -401,6 +405,11 @@ def census (d : Run) (calls : Bool) : Except String (Array String) := do
     let (c', ended) ← if F.isSys c.st.pc then atSys F c else segment F c
     c := c'
     if ended then break
+  return (F, c)
+
+/-- Census of one recorded run: its lines and its `PLAN` line. -/
+def census (d : Run) (calls : Bool) : Except String (Array String) := do
+  let (_, c) ← runCensus d calls
   let plan := s!"PLAN\t{d.tx}\t{d.index}\t{d.status}\t{c.insts}\t{c.breaks}\t{c.unlowered}\t{c.outside}"
   return c.lines.push plan
 
