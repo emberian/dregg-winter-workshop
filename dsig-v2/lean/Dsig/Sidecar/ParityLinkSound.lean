@@ -48,9 +48,10 @@ that the claim the verifier checks is `hcheck`, and composes the link from the o
 
 ## What the Rust computes and this module states
 
-* `Succinct.regions` is the closed form of `InputLayout::new`: the cells of the digits of the
-  input size and of `n`, larger first (a stable sort), stacked down from `2^L`; `sidecar.rs`'s
-  tests compare the Rust's regions with it.
+* `InputLayout::new` transcribes `Succinct.regions`: the cells of the digits of the input size
+  and of `n` in the same order, larger first (a stable sort), stacked down from `2^L`. This is by
+  reading; `sidecar.rs`'s test `input_layout_places_every_copy_slot_once_and_its_form_reads_the_virtual_input`
+  checks that the Rust places every copy slot once, aligned, in the top `inSize · n` slots.
 * `chainBlock` (`Dsig.Sidecar.SuccinctChain`) is `chain_term`'s block, with `dyadic` and
   `cubeDigits` transcribed from `parity_link::dyadic` and `cube_digits`; a region with no linked
   slot gets an empty low list and weighs `0`, where the Rust skips it. This correspondence is by
