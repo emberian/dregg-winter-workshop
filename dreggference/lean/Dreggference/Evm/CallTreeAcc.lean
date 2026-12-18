@@ -24,6 +24,9 @@ What one instruction does to the world:
   words, provided neither account is left empty (`XferOk`).
 * `step_callPost`: without state gas, `CALL`, `CALLCODE`, `DELEGATECALL` and `STATICCALL` keep the
   caller's world, and a child they open is a call message whose checkpoint has that world.
+* `callKeys`, `step_swap`: a call instruction reads the world only at the code address, the
+  account its code delegates to and, for a nonzero value transfer, the caller; on any state whose
+  view agrees there it ends the same way.
 * `resumeCaller_world`, `resumeCaller_halted`, `enter_run_world`, `enter_done_world`,
   `settle_finished_world`: a child starts in the world its transfer leaves; a caller resumes in
   the world its successful child leaves, or in its checkpoint's.
@@ -636,6 +639,225 @@ def callKeys (rules : ForkRules) (ctx : CallContext) (op : MessageOp) (vs : List
   .acct to :: ((if rules.delegationEnabled then
       ((getDelegatedCodeAddress (st.get to).code).map Key.acct).toList else []) ++
     (if movesValue op = true ∧ vs.getD 2 0 ≠ 0 then [Key.acct ctx.recipient] else []))
+
+/-! ## What a call instruction reads of the world
+
+`step_swap`: a call instruction's outcome depends on the world's state only through the accounts
+`callKeys` names, so a frame's reads at a call are complete for the call instruction itself. -/
+
+/-- The frame state `s` with its world's state replaced by `S`. -/
+def reState (S : State) (s : Frame.State) : Frame.State := { s with world := { s.world with state := S } }
+
+/-- A message operation's outcome with the world's state of the frame state it carries replaced by
+`S`. -/
+def reStateOut (S : State) : MessageOp.Outcome → MessageOp.Outcome
+  | .done (.ok s) => .done (.ok (reState S s))
+  | .done (.error (h, s)) => .done (.error (h, reState S s))
+  | .spawn c p => .spawn ⟨c.message, reState S c.checkpoint⟩ p
+
+/-- What a call instruction reads of the world agrees between the states `S` and `S0`: the code of
+the code address `to`, the code of the account it delegates to, `to`'s emptiness, and, for a
+nonzero value transfer, the caller `r`'s balance. -/
+structure CallAgree (rules : ForkRules) (op : MessageOp) (to r : Address) (value : U256) (S S0 : State) : Prop where
+  code : (S.get to).code = (S0.get to).code
+  del : rules.delegationEnabled = true → ∀ d, getDelegatedCodeAddress (S0.get to).code = some d →
+    (S.get d).code = (S0.get d).code
+  empty : (S.get to).isEmpty ↔ (S0.get to).isEmpty
+  bal : movesValue op = true → value ≠ 0 → (S.get r).balance = (S0.get r).balance
+
+local macro "call_head" : tactic => `(tactic| (
+    generalize Machine.chargeGas _ _ = r
+    rcases r with ⟨e, m'⟩ | m' <;>
+      simp only [*, MessageOp.Outcome.ofExcept, reStateOut, reState, prepareCall.step, Frame.State.withReturnData,
+        Frame.State.withMachine, pure, Except.pure, Frame.State.gasLeft, Frame.State.extendMemoryForAccesses,
+        Frame.State.account, Frame.State.state, bind, Except.bind]))
+
+local macro "call_fin" : tactic => `(tactic| (repeat (first
+      | rfl
+      | (generalize Machine.push _ _ = r2; rcases r2 with ⟨e, m''⟩ | m'' <;> rfl)
+      | (split <;> rename_i hsp <;> simp only [hsp, ite_true, ite_false, not_false_eq_true, MessageOp.Outcome.ofExcept,
+          reStateOut, reState, Frame.State.push, Frame.State.liftMachine, Frame.State.withGasLeft, Frame.State.withMachine,
+          Frame.State.withReturnData, bind, Except.bind, pure, Except.pure, Frame.State.gasLeft]))))
+
+local macro "call_tail" : tactic => `(tactic| (call_head; all_goals call_fin))
+
+theorem staticcall_swap (ctx : CallContext) (hsg : ctx.block.rules.stateGas = none) (a0 a1 a2 a3 a4 a5 : U256)
+    (mem : Memory) (g : Nat) (sg : StateGasMeter) (rd : Bytes) (S0 S : State)
+    (ts : TransientStorage) (sw : KeySet) (sub : Substate) (tr : Trail)
+    (h : CallAgree ctx.block.rules .staticcall a1.toAddress ctx.recipient 0 S S0) :
+    MessageOp.step ctx ⟨⟨[a0, a1, a2, a3, a4, a5], mem, g, sg, rd⟩, ⟨S, ts, sw⟩, sub, tr⟩ .staticcall =
+      reStateOut S (MessageOp.step ctx ⟨⟨[a0, a1, a2, a3, a4, a5], mem, g, sg, rd⟩, ⟨S0, ts, sw⟩, sub, tr⟩ .staticcall) := by
+  simp only [MessageOp.step, hsg, Frame.State.pop, Frame.State.popToNat, Frame.State.popToAddress,
+    Frame.State.liftMachineValue, Frame.State.liftMachine, Frame.State.chargeGas, bind, Except.bind,
+    Frame.State.withMachine, Machine.pop, Machine.popToNat, Machine.popToAddress]
+  simp only [ForkRules.accessDelegation, GasSchedule.accessDelegation, Frame.State.code,
+    Frame.State.account, Frame.State.state, Frame.State.addAccessedAddress, Frame.State.withSubstate]
+  rcases hacc : ctx.block.rules.access with _ | _ <;> cases hde : ctx.block.rules.delegationEnabled <;>
+    simp only [h.code, Bool.false_eq_true, ite_false, ite_true, Frame.State.gasLeft,
+      Frame.State.memoryExpansionCost, Frame.State.accessedAddresses] <;>
+    (try (rcases hd : getDelegatedCodeAddress (S0.get a1.toAddress).code with _ | d <;>
+      simp only [hd] <;> (try simp only [h.del hde _ hd])))
+  all_goals call_tail
+
+theorem delegatecall_swap (ctx : CallContext) (hsg : ctx.block.rules.stateGas = none) (a0 a1 a2 a3 a4 a5 : U256)
+    (mem : Memory) (g : Nat) (sg : StateGasMeter) (rd : Bytes) (S0 S : State)
+    (ts : TransientStorage) (sw : KeySet) (sub : Substate) (tr : Trail)
+    (h : CallAgree ctx.block.rules .delegatecall a1.toAddress ctx.recipient 0 S S0) :
+    MessageOp.step ctx ⟨⟨[a0, a1, a2, a3, a4, a5], mem, g, sg, rd⟩, ⟨S, ts, sw⟩, sub, tr⟩ .delegatecall =
+      reStateOut S (MessageOp.step ctx ⟨⟨[a0, a1, a2, a3, a4, a5], mem, g, sg, rd⟩, ⟨S0, ts, sw⟩, sub, tr⟩ .delegatecall) := by
+  simp only [MessageOp.step, hsg, Frame.State.pop, Frame.State.popToNat, Frame.State.popToAddress,
+    Frame.State.liftMachineValue, Frame.State.liftMachine, Frame.State.chargeGas, bind, Except.bind,
+    Frame.State.withMachine, Machine.pop, Machine.popToNat, Machine.popToAddress]
+  simp only [ForkRules.accessDelegation, GasSchedule.accessDelegation, Frame.State.code,
+    Frame.State.account, Frame.State.state, Frame.State.addAccessedAddress, Frame.State.withSubstate]
+  rcases hacc : ctx.block.rules.access with _ | _ <;> cases hde : ctx.block.rules.delegationEnabled <;>
+    simp only [h.code, Bool.false_eq_true, ite_false, ite_true, Frame.State.gasLeft,
+      Frame.State.memoryExpansionCost, Frame.State.accessedAddresses] <;>
+    (try (rcases hd : getDelegatedCodeAddress (S0.get a1.toAddress).code with _ | d <;>
+      simp only [hd] <;> (try simp only [h.del hde _ hd])))
+  all_goals call_tail
+
+theorem callcode_swap (ctx : CallContext) (hsg : ctx.block.rules.stateGas = none) (a0 a1 a2 a3 a4 a5 a6 : U256)
+    (mem : Memory) (g : Nat) (sg : StateGasMeter) (rd : Bytes) (S0 S : State)
+    (ts : TransientStorage) (sw : KeySet) (sub : Substate) (tr : Trail)
+    (h : CallAgree ctx.block.rules .callcode a1.toAddress ctx.recipient a2 S S0) :
+    MessageOp.step ctx ⟨⟨[a0, a1, a2, a3, a4, a5, a6], mem, g, sg, rd⟩, ⟨S, ts, sw⟩, sub, tr⟩ .callcode =
+      reStateOut S (MessageOp.step ctx ⟨⟨[a0, a1, a2, a3, a4, a5, a6], mem, g, sg, rd⟩, ⟨S0, ts, sw⟩, sub, tr⟩ .callcode) := by
+  simp only [MessageOp.step, hsg, Frame.State.pop, Frame.State.popToNat, Frame.State.popToAddress,
+    Frame.State.liftMachineValue, Frame.State.liftMachine, Frame.State.chargeGas, bind, Except.bind,
+    Frame.State.withMachine, Machine.pop, Machine.popToNat, Machine.popToAddress]
+  simp only [ForkRules.accessDelegation, GasSchedule.accessDelegation, Frame.State.code,
+    Frame.State.account, Frame.State.state, Frame.State.addAccessedAddress, Frame.State.withSubstate]
+  have hbal : ((S.get ctx.recipient).balance < a2) ↔ ((S0.get ctx.recipient).balance < a2) := by
+    by_cases hv : a2 = 0
+    · subst hv
+      have hz : ∀ x : U256, ¬ x < 0 := fun x hx => Nat.not_lt_zero _ (by
+        have := U256.lt_iff_toNat_lt_toNat.mp hx; exact this)
+      exact iff_of_false (hz _) (hz _)
+    · rw [h.bal rfl hv]
+  rcases hacc : ctx.block.rules.access with _ | _ <;> cases hde : ctx.block.rules.delegationEnabled <;>
+    simp only [h.code, hbal, Bool.false_eq_true, ite_false, ite_true, Frame.State.gasLeft,
+      Frame.State.memoryExpansionCost, Frame.State.accessedAddresses] <;>
+    (try (rcases hd : getDelegatedCodeAddress (S0.get a1.toAddress).code with _ | d <;>
+      simp only [hd] <;> (try simp only [h.del hde _ hd])))
+  all_goals (
+    call_head
+    all_goals (by_cases hb : (S0.get ctx.recipient).balance < a2 <;>
+      simp only [hb, ite_true, ite_false, MessageOp.Outcome.ofExcept, bind, Except.bind, pure, Except.pure,
+        Frame.State.push, Frame.State.liftMachine, Frame.State.withGasLeft, Frame.State.withReturnData,
+        Frame.State.withMachine, reStateOut, reState, Frame.State.gasLeft])
+    all_goals (try (generalize Machine.push _ _ = r2; rcases r2 with ⟨e2, m2⟩ | m2 <;>
+      simp only [reStateOut, reState, Frame.State.withGasLeft, Frame.State.withReturnData, Frame.State.withMachine,
+        Frame.State.gasLeft, MessageOp.Outcome.ofExcept]))
+    all_goals (try (split <;> rename_i hsp <;> simp only [hsp, ite_true, ite_false, not_false_eq_true, MessageOp.Outcome.ofExcept,
+          reStateOut, reState, Frame.State.push, Frame.State.liftMachine, Frame.State.withGasLeft, Frame.State.withMachine,
+          Frame.State.withReturnData, bind, Except.bind, pure, Except.pure, Frame.State.gasLeft])))
+
+
+theorem call_swap (ctx : CallContext) (hsg : ctx.block.rules.stateGas = none) (a0 a1 a2 a3 a4 a5 a6 : U256)
+    (mem : Memory) (g : Nat) (sg : StateGasMeter) (rd : Bytes) (S0 S : State)
+    (ts : TransientStorage) (sw : KeySet) (sub : Substate) (tr : Trail)
+    (h : CallAgree ctx.block.rules .call a1.toAddress ctx.recipient a2 S S0) :
+    MessageOp.step ctx ⟨⟨[a0, a1, a2, a3, a4, a5, a6], mem, g, sg, rd⟩, ⟨S, ts, sw⟩, sub, tr⟩ .call =
+      reStateOut S (MessageOp.step ctx ⟨⟨[a0, a1, a2, a3, a4, a5, a6], mem, g, sg, rd⟩, ⟨S0, ts, sw⟩, sub, tr⟩ .call) := by
+  have hbal : ((S.get ctx.recipient).balance < a2) ↔ ((S0.get ctx.recipient).balance < a2) := by
+    by_cases hv : a2 = 0
+    · subst hv
+      have hz : ∀ x : U256, ¬ x < 0 := fun x hx => Nat.not_lt_zero _ (by
+        have := U256.lt_iff_toNat_lt_toNat.mp hx; exact this)
+      exact iff_of_false (hz _) (hz _)
+    · rw [h.bal rfl hv]
+  have hcc : (if ¬ (S.get a1.toAddress).isEmpty ∨ a2 = 0 then 0 else Gas.newAccount) =
+      (if ¬ (S0.get a1.toAddress).isEmpty ∨ a2 = 0 then 0 else Gas.newAccount) := by
+    by_cases he : (S0.get a1.toAddress).isEmpty
+    · have he' := h.empty.mpr he
+      simp only [he, he', not_true_eq_false, false_or]
+    · have he' : ¬ (S.get a1.toAddress).isEmpty := fun x => he (h.empty.mp x)
+      simp only [he, he', not_false_eq_true, true_or, ite_true]
+  rcases hacc : ctx.block.rules.access with _ | _ <;> cases hde : ctx.block.rules.delegationEnabled <;>
+    simp only [MessageOp.step, hsg, Frame.State.pop, Frame.State.popToNat, Frame.State.popToAddress,
+      Frame.State.liftMachineValue, Frame.State.liftMachine, Frame.State.chargeGas, bind, Except.bind,
+      Frame.State.withMachine, Machine.pop, Machine.popToNat, Machine.popToAddress, hacc, hde,
+      ForkRules.accessDelegation, GasSchedule.accessDelegation, Frame.State.code,
+      Frame.State.account, Frame.State.state, Frame.State.addAccessedAddress, Frame.State.withSubstate] <;>
+    simp only [h.code, hcc, Bool.false_eq_true, ite_false, ite_true, Frame.State.gasLeft,
+      Frame.State.memoryExpansionCost, Frame.State.accessedAddresses] <;>
+    (try (rcases hd : getDelegatedCodeAddress (S0.get a1.toAddress).code with _ | d <;>
+      simp only [hd] <;> (try simp only [h.del hde _ hd])))
+  all_goals (try rw [hcc])
+  all_goals (
+    call_head
+    all_goals (by_cases hst : ((!ctx.isStatic) = true ∨ a2 = 0) <;>
+      simp only [Except.assert, hst, ite_true, ite_false, MessageOp.Outcome.ofExcept, reStateOut, reState, bind,
+        Except.bind, pure, Except.pure])
+    all_goals (try (by_cases hb : (S0.get ctx.recipient).balance < a2 <;>
+      simp only [hb, ite_true, ite_false, MessageOp.Outcome.ofExcept, bind, Except.bind, pure, Except.pure,
+        Frame.State.push, Frame.State.liftMachine, Frame.State.withGasLeft, Frame.State.withReturnData,
+        Frame.State.withMachine, reStateOut, reState, Frame.State.gasLeft, Frame.State.extendMemoryForAccesses,
+        Frame.State.account, Frame.State.state, prepareCall.step]))
+    all_goals (try (generalize Machine.push _ _ = r2; rcases r2 with ⟨e2, m2⟩ | m2 <;>
+      simp only [reStateOut, reState, Frame.State.withGasLeft, Frame.State.withReturnData, Frame.State.withMachine,
+        Frame.State.gasLeft, MessageOp.Outcome.ofExcept]))
+    all_goals (try (split <;> rename_i hsp <;> simp only [hsp, ite_true, ite_false, not_false_eq_true,
+      MessageOp.Outcome.ofExcept, reStateOut, reState, Frame.State.push, Frame.State.liftMachine, Frame.State.withGasLeft,
+      Frame.State.withMachine, Frame.State.withReturnData, bind, Except.bind, pure, Except.pure,
+      Frame.State.gasLeft])))
+
+theorem acctW_eq_of_view {S S0 : State} {a : Address} (h : view S (.acct a) = view S0 (.acct a)) :
+    acctW (S.get a) = acctW (S0.get a) := by
+  simp only [view, Val.acct.injEq] at h; exact h
+
+theorem callAgree_of_view (hc : ¬ Collision) {rules : ForkRules} {ctx : CallContext} {op : MessageOp}
+    {vs : List U256} {S S0 : State}
+    (hv : ∀ k ∈ callKeys rules ctx op vs S0, view S k = view S0 k) :
+    CallAgree rules op (vs.getD 1 0).toAddress ctx.recipient (vs.getD 2 0) S S0 := by
+  have hto := acctW_eq_of_view (hv _ (List.mem_cons_self ..))
+  refine ⟨?_, fun hde d hd => ?_, ?_, fun hm hv0 => ?_⟩
+  · exact code_eq_of_kec (congrArg AcctW.code hto) hc
+  · have hk : Key.acct d ∈ callKeys rules ctx op vs S0 := by
+      unfold callKeys
+      apply List.mem_cons_of_mem
+      apply List.mem_append_left
+      simp only [hde, ite_true, hd, Option.map_some, Option.toList_some]
+      exact List.mem_singleton_self _
+    exact code_eq_of_kec (congrArg AcctW.code (acctW_eq_of_view (hv _ hk))) hc
+  · rw [acctW_empty_iff hc, acctW_empty_iff hc, hto]
+  · have hk : Key.acct ctx.recipient ∈ callKeys rules ctx op vs S0 := by
+      unfold callKeys
+      apply List.mem_cons_of_mem
+      apply List.mem_append_right
+      rw [if_pos ⟨hm, hv0⟩]
+      exact List.mem_singleton_self _
+    exact U256.toNat_inj _ _ (congrArg AcctW.balance (acctW_eq_of_view (hv _ hk)))
+
+/-- **A call instruction reads the world only at `callKeys`.** Unless Keccak-256 has a collision,
+without state gas: for `CALL`, `CALLCODE`, `DELEGATECALL` and `STATICCALL` on a frame state whose
+stack is exactly the call's operands (a tree's `bareCall`), replacing the world's state by any
+state `S` whose view agrees with it at `callKeys` (the code address, the account its code
+delegates to, and the caller for a nonzero value transfer) gives the same outcome with the world's
+state replaced: the same halt, the same frame state going on, or the same child message with the
+same checkpoint and pending return. So the reads `Tree.acc` records at a call are everything the
+call instruction reads of the world before its child runs. Who discharges `hv`: the block's
+read/write table, on which those reads replay. -/
+theorem step_swap (hc : ¬ Collision) {ctx : CallContext} (hsg : ctx.block.rules.stateGas = none)
+    {op : MessageOp} {n : Nat} (hop : callArity op = some n) (s : Frame.State) (S : State)
+    (hn : s.machine.stack.length = n)
+    (hv : ∀ k ∈ callKeys ctx.block.rules ctx op s.machine.stack s.world.state, view S k = view s.world.state k) :
+    MessageOp.step ctx (reState S s) op = reStateOut S (MessageOp.step ctx s op) := by
+  have h := callAgree_of_view hc hv
+  obtain ⟨⟨stk, mem, g, sg, rd⟩, ⟨S0, ts, sw⟩, sub, tr⟩ := s
+  simp only at hn h
+  cases op <;> simp only [callArity, Option.some.injEq, reduceCtorEq] at hop <;> subst hop <;>
+    rcases stk with _|⟨a0,_|⟨a1,_|⟨a2,_|⟨a3,_|⟨a4,_|⟨a5,_|⟨a6,_|⟨_,_⟩⟩⟩⟩⟩⟩⟩⟩ <;>
+    (try simp at hn)
+  · exact call_swap ctx hsg a0 a1 a2 a3 a4 a5 a6 mem g sg rd S0 S ts sw sub tr h
+  · exact callcode_swap ctx hsg a0 a1 a2 a3 a4 a5 a6 mem g sg rd S0 S ts sw sub tr h
+  · exact delegatecall_swap ctx hsg a0 a1 a2 a3 a4 a5 mem g sg rd S0 S ts sw sub tr
+      ⟨h.code, h.del, h.empty, fun hm => by cases hm⟩
+  · exact staticcall_swap ctx hsg a0 a1 a2 a3 a4 a5 mem g sg rd S0 S ts sw sub tr
+      ⟨h.code, h.del, h.empty, fun hm => by cases hm⟩
+
+#assert_std_axioms callAgree_of_view step_swap
 
 /-! ## A frame's accesses along its linked run -/
 
