@@ -19,10 +19,10 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use dsig_sidecar::PrimeField;
-use dsig_sidecar::accel::{CommitJob, DeviceField, DeviceOpening, DomainSource, DomainWords, EcfftWords, FormTerm, GkrJob, PairWeights};
+use dsig_sidecar::accel::{CommitBytes, CommitJob, CommitShape, DeviceField, DeviceOpening, DomainSource, DomainWords, EcfftWords, FormTerm, GkrJob, PairWeights};
 
 use crate::merkle::{check_open_indices, octopus_sibling_nodes};
-use crate::{Buffer, Device, Error, Kernel, ReleaseOnPressure, Step, to_u32, u32s_as_bytes, words_as_bytes};
+use crate::{Buffer, Device, DeviceCache, Error, Kernel, Step, to_u32, u32s_as_bytes, words_as_bytes};
 
 /// Base elements of one codeword buffer, log2.
 const CHUNK_LOG: usize = 25;
@@ -157,14 +157,113 @@ fn groups(dev: &Device, threads: usize) -> Result<u32, Error> {
     to_u32(threads.div_ceil(64).clamp(1, cap), "workgroups")
 }
 
-/// VRAM the resident domains of one [`GpuBaseFold`] may hold together: half the device's memory
-/// (6 GB of a 12 GB card). The domains serve every prover on the device, so the share does not
-/// shrink with their number; the least recently used are dropped (and built again when needed)
-/// to stay under it, and those not in use are dropped when an allocation finds the device full
-/// ([`ReleaseOnPressure`]). The slot's Ed25519 domain of 2^26 points is 4 GiB, BLS12-381's epoch
-/// domain about 3 GiB.
-fn domain_bytes_max(dev: &Device) -> u64 {
-    dev.info().device_local_bytes / 2
+/// Device bytes of making `domain` resident on a device of `info`, at the peak of
+/// [`GpuBaseFold::domain`]: the two tables of `tw0` and of `tw1` (a symmetric uploaded domain has
+/// no `tw1`), and while an elliptic-curve FFT domain is built, its points, `psi` scratch and
+/// constants.
+pub fn domain_bytes(info: &crate::DeviceInfo, field: &DeviceField, domain: &DomainWords<'_>) -> Result<u64, Error> {
+    let b = |n: u64| crate::buffer_bytes(info, n);
+    let eb = (kernels_for(field)?.limbs32 * 4) as u64;
+    let m = domain.log_size;
+    let pair = b(eb << (m - 1)) + b((eb << (m - 1)).max(eb));
+    Ok(match &domain.source {
+        DomainSource::Twiddles { tw1, .. } => pair * if tw1.is_some() { 2 } else { 1 },
+        DomainSource::Ecfft(plan) => {
+            let layers = plan.layers.max(1);
+            2 * pair
+                + b(2 * eb << layers)
+                + b(eb << PSI_SLICE_LOG.max(layers - 1))
+                + b(((plan.a2.len() + plan.steps.len()) * 8) as u64)
+                + b((plan.isos.len() * 8).max(64) as u64)
+        }
+    })
+}
+
+/// Device bytes of committing `shape` in `field` on a device of `info`: the buffers
+/// [`GpuBaseFold::commit_from`] allocates, the codeword's chunks, mask, tree and kept
+/// coefficients resident after it, the salts and their stream's scratch while it runs. The
+/// salts' stream may start inside a block, so its scratch is counted for one block more.
+pub fn commit_bytes(info: &crate::DeviceInfo, field: &DeviceField, shape: &CommitShape) -> Result<CommitBytes, Error> {
+    let b = |n: u64| crate::buffer_bytes(info, n);
+    let k = kernels_for(field)?;
+    let limbs = k.limbs32 / 2;
+    let eb = (k.limbs32 * 4) as u64;
+    if shape.layer >= shape.log_size || shape.slots == 0 {
+        return Err(Error::Shape("sidecar commit: layer or slots".into()));
+    }
+    let n_scalars = 1usize << (shape.log_size - shape.layer);
+    let chunk_scalars = n_scalars.min((1usize << CHUNK_LOG) / shape.slots);
+    let leaves = (n_scalars >> shape.fiber_log) as u64;
+    let chunks = (n_scalars / chunk_scalars) as u64 * b((chunk_scalars * shape.slots) as u64 * eb);
+    let mask = if shape.mask_scalars > 0 { b(leaves * shape.mask_slots as u64 * eb) } else { 0 };
+    let nodes = b(2 * leaves * (shape.digest_bytes / 8 * 8) as u64);
+    let kept = if shape.keep_coeffs { b((shape.coeffs * shape.slots * limbs * 8) as u64) } else { 0 };
+    let salt_len = leaves * shape.salt_bytes as u64;
+    const RATE: u64 = 136;
+    let stream = if shape.salts { b((salt_len.div_ceil(RATE) + 1) * RATE + 8) + b(32) } else { 0 };
+    let resident = chunks + mask + nodes + kept;
+    Ok(CommitBytes { peak: resident + b(salt_len.max(8)) + stream, resident })
+}
+
+/// Device bytes of a GKR session over `job`'s layers on a device of `info` at its peak: the
+/// buffers [`GpuGkr::new`] allocates (every layer's values and the input, each layer's three wiring
+/// forms and their work items, its constants, the split keys' partial sums, the weight, equality,
+/// phase and fold tables), and the largest weight or equality terms
+/// [`GpuGkr::weights`]/[`GpuGkr::phase2`] upload (while the table they replace is still held).
+/// `job.input` is not read.
+pub fn gkr_bytes(info: &crate::DeviceInfo, job: &GkrJob<'_>) -> Result<u64, Error> {
+    let b = |n: u64| crate::buffer_bytes(info, n);
+    let k = kernels_for(&job.field)?;
+    let limbs = k.limbs32 / 2;
+    let eb = (k.limbs32 * 4) as u64;
+    let lc = job.log_copies;
+    let d = job.layers.len();
+    if d == 0 {
+        return Err(Error::Shape("a GKR job needs layers".into()));
+    }
+    let mut total = b(eb << (job.layers[d - 1].log_in + lc));
+    let mut part_slots = 1usize;
+    for l in &job.layers {
+        total += b(eb << (l.log_out + lc));
+        for (start, groups, terms) in [(l.p1_start, l.p1_groups, l.p1_terms), (l.p2_start, l.p2_groups, l.p2_terms), (l.fw_start, l.fw_groups, l.fw_terms)] {
+            total += b(((start.len() + groups.len() + terms.len()) * 4).max(16) as u64);
+            let (list, _, _) = work_items(start, groups)?;
+            total += b((list.len() * 4).max(16) as u64);
+            part_slots = part_slots.max(list[1] as usize);
+        }
+        total += b(((l.coeffs.len() + l.z1.len() + l.z2.len()) * 8).max(64) as u64);
+    }
+    let max_out = job.layers.iter().map(|l| l.log_out).max().unwrap_or(0) + lc;
+    let max_in = job.layers.iter().map(|l| l.log_in).max().unwrap_or(0) + lc;
+    let (n_out, n_in) = ((1u64 << max_out) * eb, (1u64 << max_in) * eb);
+    // The `lo ⊗ hi` terms of a weight or equality table over 2^max_in entries: at most two terms,
+    // the low half of the point's variables in `lo`.
+    let terms_words = |vars: usize| 2 * ((1u64 << (vars / 2)) + (1u64 << (vars - vars / 2))) * limbs as u64;
+    // A larger table replaces `tabs` while the one it replaces is still held.
+    let tabs = b(eb * 64).max(b(terms_words(max_out.max(max_in)) * 8));
+    total += b(eb * (job.copies * part_slots) as u64)
+        + b(n_out)
+        + b(n_in)
+        + 2 * tabs
+        + b(n_in)
+        + b((n_in / 2).max(eb))
+        + b((n_in / 2).max(eb))
+        + b((n_in / 4).max(eb))
+        + b(eb)
+        + b(eb * 3 * SUM_GROUPS as u64);
+    Ok(total)
+}
+
+/// Device bytes of a pair session over `n` coefficients of `field` ([`GpuCodeword::pair`]) on a
+/// device of `info` at its peak: [`GpuGkr::two_tables`]' tables, the form buffers
+/// ([`FORM_PIECE`]) and a mask as long as the tables ([`GpuGkr::mask_claim`]).
+pub fn pair_bytes(info: &crate::DeviceInfo, field: &DeviceField, n: usize) -> Result<u64, Error> {
+    let b = |n: u64| crate::buffer_bytes(info, n);
+    let k = kernels_for(field)?;
+    let limbs = (k.limbs32 / 2) as u64;
+    let eb = (k.limbs32 * 4) as u64;
+    let bytes = eb * n as u64;
+    Ok(2 * b(bytes) + 2 * b(bytes / 2) + 5 * b(eb) + b(eb * 3 * SUM_GROUPS as u64) + b(3 * FORM_PIECE as u64 * 4) + b(3 * FORM_PIECE as u64 * limbs * 8) + b(bytes))
 }
 
 /// Elements of one `psi` dispatch of the device domain build, log2 (its scratch).
@@ -244,13 +343,31 @@ pub struct GpuCodeword {
     coeffs: Option<(Buffer, usize)>,
 }
 
-impl ReleaseOnPressure for GpuBaseFold {
-    /// Drop resident domains no commitment or opening holds, least recently used first, until
-    /// `need` bytes are released. Nothing while the cache is being changed (a domain being made
-    /// resident asked for the memory).
-    fn release_on_pressure(&self, need: u64) -> u64 {
+impl GpuBaseFold {
+    /// Whether domain `d` under `key` is the cache's alone to give back: no commitment or opening
+    /// holds it, no open phase declared it ([`Device::pin`]), and no open phase is charged for it.
+    fn idle(&self, key: (&'static str, usize), d: &Rc<ResidentDomain>) -> bool {
+        Rc::strong_count(d) == 1 && !self.dev.is_pinned(key) && !self.dev.charged_to_open(&d.tw0[0])
+    }
+
+    /// Whether the domain under `key` is resident now.
+    pub fn is_resident(&self, key: (&'static str, usize)) -> bool {
+        self.domains.try_borrow().is_ok_and(|d| d.contains_key(&key))
+    }
+}
+
+impl DeviceCache for GpuBaseFold {
+    fn evictable(&self) -> u64 {
+        let Ok(domains) = self.domains.try_borrow() else { return 0 };
+        domains.iter().filter(|(k, (d, _))| self.idle(**k, d)).map(|(_, (d, _))| d.bytes()).sum()
+    }
+
+    /// Drop idle resident domains ([`Self::idle`]), least recently used first, until `need` bytes
+    /// are released. Nothing while the cache is being changed (a domain being made resident
+    /// asked for the memory).
+    fn evict(&self, need: u64) -> u64 {
         let Ok(mut domains) = self.domains.try_borrow_mut() else { return 0 };
-        let mut idle: Vec<_> = domains.iter().filter(|(_, (d, _))| Rc::strong_count(d) == 1).map(|(k, (d, used))| (*used, *k, d.bytes())).collect();
+        let mut idle: Vec<_> = domains.iter().filter(|(k, (d, _))| self.idle(**k, d)).map(|(k, (d, used))| (*used, *k, d.bytes())).collect();
         idle.sort_unstable_by_key(|&(used, _, _)| used);
         let mut freed = 0;
         let mut dropped = Vec::new();
@@ -268,11 +385,11 @@ impl ReleaseOnPressure for GpuBaseFold {
 }
 
 impl GpuBaseFold {
-    /// The kernels on `dev`, registered to give unused domains back when the device is full.
+    /// The kernels on `dev`, registered to give idle domains back when an allocation needs the room.
     pub fn new(dev: Rc<Device>) -> Rc<Self> {
         let bf = Rc::new(Self { dev, domains: RefCell::new(HashMap::new()), stats: RefCell::new(BaseFoldGpuStats::default()) });
-        let weak: std::rc::Weak<dyn ReleaseOnPressure> = Rc::downgrade(&bf) as std::rc::Weak<GpuBaseFold>;
-        bf.dev.on_memory_pressure(weak);
+        let weak: std::rc::Weak<dyn DeviceCache> = Rc::downgrade(&bf) as std::rc::Weak<GpuBaseFold>;
+        bf.dev.add_cache(weak);
         bf
     }
 
@@ -291,18 +408,6 @@ impl GpuBaseFold {
         if let Some((d, used)) = self.domains.borrow_mut().get_mut(&domain.key) {
             *used = now;
             return Ok(d.clone());
-        }
-        // Make room: drop the least recently used domains while this one would pass the cap.
-        let eb = (kernels_for(field)?.limbs32 * 4) as u64;
-        let need = 4 * (eb << (domain.log_size - 1));
-        loop {
-            let mut domains = self.domains.borrow_mut();
-            let held: u64 = domains.values().map(|(d, _)| d.bytes()).sum();
-            if held + need <= domain_bytes_max(&self.dev) {
-                break;
-            }
-            let Some(oldest) = domains.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k) else { break };
-            domains.remove(&oldest);
         }
         let t = Instant::now();
         let mut bytes = 0u64;
@@ -740,6 +845,20 @@ impl GpuCodeword {
 /// Workgroups of a round-sum pass (each writes three partial sums).
 const SUM_GROUPS: usize = 1024;
 
+/// Entries of one list (sparse, low or high) of a weight term that one form-term dispatch takes:
+/// a pair's weights given as a form go to the device through two buffers of `3 FORM_PIECE`
+/// indices and values, however many terms the form has ([`GpuGkr::form_batches`]).
+const FORM_PIECE: usize = 1 << 16;
+
+/// Form-term dispatches whose lists fit the form buffers: the index and value lists, and each
+/// dispatch's push constants and thread count.
+#[derive(Default)]
+struct FormBatch {
+    idx: Vec<u32>,
+    vals: Vec<u64>,
+    pushes: Vec<([u32; 8], usize)>,
+}
+
 /// One layer's wiring in VRAM.
 struct GkrLayer {
     log_out: usize,
@@ -987,8 +1106,10 @@ impl GpuGkr {
             w: dev.buffer(n_out)?,
             e: dev.buffer(n_in)?,
             tabs: dev.buffer(eb * 64)?,
-            f: [dev.buffer(n_in)?, dev.buffer(n_in)?],
-            v: [dev.buffer(n_in)?, dev.buffer(n_in)?],
+            // A phase writes `f[0]` (`n_in` entries); each fold halves the tables into the other
+            // buffer, `v` first from the layer's values into `v[0]`.
+            f: [dev.buffer(n_in)?, dev.buffer((n_in / 2).max(eb))?],
+            v: [dev.buffer((n_in / 2).max(eb))?, dev.buffer((n_in / 4).max(eb))?],
             cur: 0,
             vt: VTable::Values(0),
             len: 0,
@@ -1126,7 +1247,7 @@ impl GpuGkr {
         let (f0, v0) = (dev.buffer(bytes)?, dev.buffer(bytes)?);
         dev.run_with(&[Step::Copy(f_src, 0, &f0, 0, bytes)], |_| ())?;
         let mut up = 0;
-        let mut form: Option<(Vec<u32>, Vec<u64>, Vec<([u32; 8], usize)>)> = None;
+        let mut form: Option<Vec<FormBatch>> = None;
         match weights {
             PairWeights::Dense(v) => {
                 for (c, part) in words_as_bytes(v).chunks(UPLOAD_BYTES).enumerate() {
@@ -1136,8 +1257,7 @@ impl GpuGkr {
             }
             PairWeights::Form(terms) => {
                 dev.run_with(&[Step::Zero(&v0, bytes)], |_| ())?;
-                let (idx, vals, pushes) = Self::form_dispatches(terms, n, limbs)?;
-                form = Some((idx, vals, pushes));
+                form = Some(Self::form_batches(terms, n, limbs)?);
             }
         }
         let stats = GkrGpuStats { sessions: 1, upload_ms: t.elapsed().as_secs_f64() * 1e3, upload_bytes: up, ..Default::default() };
@@ -1162,28 +1282,30 @@ impl GpuGkr {
             stats: std::cell::Cell::new(stats),
             dev,
         };
-        if let Some((idx, vals, pushes)) = form.filter(|f| !f.2.is_empty()) {
-            let ib = s.dev.buffer((idx.len() * 4) as u64)?;
-            let vb = s.dev.buffer((vals.len() * 8) as u64)?;
-            s.run(JOB_FORM, vec![Step::Upload(&ib, u32s_as_bytes(&idx)), Step::Upload(&vb, words_as_bytes(&vals))], |_| ())?;
-            for batch in pushes.chunks(512) {
-                let mut steps = Vec::with_capacity(batch.len());
-                for (push, items) in batch {
-                    steps.push(Step::Dispatch8(s.k.form_term, vec![&s.v[0], &ib, &vb], *push, groups(&s.dev, *items)?));
+        if let Some(batches) = form.filter(|b| !b.is_empty()) {
+            // Every batch through the same two buffers ([`FORM_PIECE`]).
+            let ib = s.dev.buffer(3 * FORM_PIECE as u64 * 4)?;
+            let vb = s.dev.buffer(3 * FORM_PIECE as u64 * limbs as u64 * 8)?;
+            for b in &batches {
+                let mut first = vec![Step::Upload(&ib, u32s_as_bytes(&b.idx)), Step::Upload(&vb, words_as_bytes(&b.vals))];
+                for (k, part) in b.pushes.chunks(512).enumerate() {
+                    let mut steps = if k == 0 { std::mem::take(&mut first) } else { Vec::with_capacity(part.len()) };
+                    for (push, items) in part {
+                        steps.push(Step::Dispatch8(s.k.form_term, vec![&s.v[0], &ib, &vb], *push, groups(&s.dev, *items)?));
+                    }
+                    s.run(JOB_FORM, steps, |_| ())?;
                 }
-                s.run(JOB_FORM, steps, |_| ())?;
             }
         }
         Ok(s)
     }
 
-    /// The index and value lists of `terms` over a table of `n` entries and each term's push
-    /// constants and thread count (`shaders/sidecar_form_term.comp`).
-    #[allow(clippy::type_complexity)]
-    fn form_dispatches(terms: &[FormTerm], n: usize, limbs: usize) -> Result<(Vec<u32>, Vec<u64>, Vec<([u32; 8], usize)>), Error> {
-        let mut idx: Vec<u32> = Vec::new();
-        let mut vals: Vec<u64> = Vec::new();
-        let mut pushes = Vec::with_capacity(terms.len());
+    /// The dispatches of `terms` over a table of `n` entries, in batches whose index and value
+    /// lists fit the two buffers of [`FORM_PIECE`]: a term's sparse, low and high lists are cut into
+    /// pieces of at most `FORM_PIECE` entries, and each choice of one piece of each is a dispatch
+    /// (`shaders/sidecar_form_term.comp`) adding its share of the term's entries.
+    fn form_batches(terms: &[FormTerm], n: usize, limbs: usize) -> Result<Vec<FormBatch>, Error> {
+        let mut batches = vec![FormBatch::default()];
         for t in terms {
             let (ns, nl, nh) = (t.sparse_idx.len(), t.lo_idx.len(), t.hi_idx.len());
             if ns == 0 || nl == 0 || nh == 0 || t.sparse_val.len() != ns * limbs || t.lo_val.len() != nl * limbs || t.hi_val.len() != nh * limbs {
@@ -1193,17 +1315,39 @@ impl GpuGkr {
             if max(&t.sparse_idx) + ((max(&t.lo_idx) | max(&t.hi_idx)) << t.low_bits) >= n || max(&t.sparse_idx) >= 1 << t.low_bits {
                 return Err(Error::Shape("a weight term past the table".into()));
             }
-            let items = ns.checked_mul(nl).and_then(|x| x.checked_mul(nh)).filter(|&x| x <= u32::MAX as usize).ok_or_else(|| Error::Shape("a weight term of too many entries".into()))?;
-            let push = [to_u32(ns, "sparse")?, to_u32(nl, "low half")?, to_u32(nh, "high half")?, t.low_bits as u32, to_u32(idx.len(), "index")?, to_u32(vals.len() / limbs, "value")?, 0, 0];
-            idx.extend_from_slice(&t.sparse_idx);
-            idx.extend_from_slice(&t.lo_idx);
-            idx.extend_from_slice(&t.hi_idx);
-            vals.extend_from_slice(&t.sparse_val);
-            vals.extend_from_slice(&t.lo_val);
-            vals.extend_from_slice(&t.hi_val);
-            pushes.push((push, items));
+            let pieces = |len: usize| (0..len.div_ceil(FORM_PIECE)).map(move |p| p * FORM_PIECE..((p + 1) * FORM_PIECE).min(len));
+            for s in pieces(ns) {
+                for l in pieces(nl) {
+                    for h in pieces(nh) {
+                        let entries = s.len() + l.len() + h.len();
+                        if batches.last().is_some_and(|b| b.idx.len() + entries > 3 * FORM_PIECE) {
+                            batches.push(FormBatch::default());
+                        }
+                        let b = batches.last_mut().expect("a batch");
+                        let items = s.len() * l.len() * h.len();
+                        let push = [
+                            to_u32(s.len(), "sparse")?,
+                            to_u32(l.len(), "low half")?,
+                            to_u32(h.len(), "high half")?,
+                            t.low_bits as u32,
+                            to_u32(b.idx.len(), "index")?,
+                            to_u32(b.vals.len() / limbs, "value")?,
+                            0,
+                            0,
+                        ];
+                        b.idx.extend_from_slice(&t.sparse_idx[s.clone()]);
+                        b.idx.extend_from_slice(&t.lo_idx[l.clone()]);
+                        b.idx.extend_from_slice(&t.hi_idx[h.clone()]);
+                        b.vals.extend_from_slice(&t.sparse_val[s.start * limbs..s.end * limbs]);
+                        b.vals.extend_from_slice(&t.lo_val[l.start * limbs..l.end * limbs]);
+                        b.vals.extend_from_slice(&t.hi_val[h.start * limbs..h.end * limbs]);
+                        b.pushes.push((push, items));
+                    }
+                }
+            }
         }
-        Ok((idx, vals, pushes))
+        batches.retain(|b| !b.pushes.is_empty());
+        Ok(batches)
     }
 
     /// The current `f` and `v` tables, MontFp's words.

@@ -30,7 +30,7 @@ use dsig_field::par;
 use crate::domain::eq_table;
 use crate::field::{PrimeField, Scalar};
 use crate::accel::CHECK;
-use crate::quad_gkr::{GkrError, OwnedWiring, QuadEntry, QuadLayerOps, WiringPoint};
+use crate::quad_gkr::{GkrError, OwnedWiring, QuadEntry, QuadLayerOps, StaticWiring, WiringPoint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Coeff<B: PrimeField> {
@@ -100,6 +100,9 @@ pub(crate) struct LayerTemplate<B: PrimeField> {
     pub static_entries: Vec<StaticEntry<B>>,
     pub zero_checks: Vec<ZeroCheck>,
     pub zero_terms: Vec<ZeroTerm<B>>,
+    /// The layer's device wiring, made on first use ([`StaticWiring`]; `None` for a field without
+    /// device words).
+    pub device: std::sync::OnceLock<Option<std::sync::Arc<StaticWiring>>>,
 }
 
 /// A compiled circuit of depth `layers.len()`, run as `copies` copies.
@@ -189,6 +192,61 @@ pub(crate) fn build_z_powers<B: PrimeField>(num_checks: usize, z1: B, z2: B) -> 
         c2 *= z2;
     }
     (p1, p2)
+}
+
+/// A layer template's device wiring ([`StaticWiring`]): its static entries and zero-check terms
+/// by left input, by right input and by output, `None` for a field without device words.
+fn static_wiring<B: PrimeField>(tmpl: &LayerTemplate<B>) -> Option<std::sync::Arc<StaticWiring>> {
+    let mut others: Vec<B> = Vec::new();
+    // Each distinct coefficient's index, keyed by its words (a circuit has thousands).
+    let mut index: std::collections::HashMap<Vec<u64>, u32> = std::collections::HashMap::new();
+    let mut code = |c: Coeff<B>| -> u32 {
+        match c {
+            Coeff::One => 0,
+            Coeff::NegOne => 1,
+            Coeff::Other(x) => {
+                let key = B::device_words(std::slice::from_ref(&x)).map(<[u64]>::to_vec).unwrap_or_default();
+                2 + *index.entry(key).or_insert_with(|| {
+                    others.push(x);
+                    (others.len() - 1) as u32
+                })
+            }
+        }
+    };
+    let mut by_left = Vec::with_capacity(tmpl.static_entries.len() + tmpl.zero_terms.len());
+    let mut by_right = Vec::with_capacity(by_left.capacity());
+    let mut by_out = Vec::with_capacity(by_left.capacity() + tmpl.zero_terms.len());
+    for e in &tmpl.static_entries {
+        let c = code(e.coeff);
+        by_left.push((e.left, e.out, [e.right, c]));
+        by_right.push((e.right, e.out, [e.left, c]));
+        by_out.push((e.out, 0, [e.left, e.right, c]));
+    }
+    for zc in &tmpl.zero_checks {
+        let src = CHECK | zc.check_idx;
+        for t in &tmpl.zero_terms[zc.terms_start as usize..(zc.terms_start + zc.terms_len) as usize] {
+            let c = code(t.coeff);
+            by_left.push((t.left, src, [t.right, c]));
+            by_right.push((t.right, src, [t.left, c]));
+            by_out.push((tmpl.o1, src, [t.left, t.right, c]));
+            by_out.push((tmpl.o2, src, [t.left, t.right, c]));
+        }
+    }
+    let (p1_start, p1_groups, p1_terms) = OwnedWiring::compress(by_left, tmpl.log_in);
+    let (p2_start, p2_groups, p2_terms) = OwnedWiring::compress(by_right, tmpl.log_in);
+    let (fw_start, fw_groups, fw_terms) = OwnedWiring::compress(by_out, tmpl.log_out);
+    Some(std::sync::Arc::new(StaticWiring {
+        p1_start,
+        p1_groups,
+        p1_terms,
+        p2_start,
+        p2_groups,
+        p2_terms,
+        fw_start,
+        fw_groups,
+        fw_terms,
+        coeffs: B::device_words(&others)?.to_vec(),
+    }))
 }
 
 pub(crate) fn make_layer_views<'a, B: PrimeField>(
@@ -456,65 +514,19 @@ impl<'a, B: PrimeField> QuadLayerOps<B> for LayerView<'a, B> {
     }
 
     /// The copy's static entries and zero-check terms by left input (phase 1) and by right input
-    /// (phase 2), a zero check's terms weighted by `CHECK | k`.
+    /// (phase 2), a zero check's terms weighted by `CHECK | k`: the template's arrays, made once,
+    /// with this proof's `z` powers.
     fn device_wiring(&self) -> Result<OwnedWiring, GkrError> {
-        let tmpl = self.tmpl;
         let no_words = || GkrError::Accelerator("a field without device words".into());
-        let mut others: Vec<B> = Vec::new();
-        // Each distinct coefficient's index, keyed by its words (a circuit has thousands).
-        let mut index: std::collections::HashMap<Vec<u64>, u32> = std::collections::HashMap::new();
-        let mut code = |c: Coeff<B>| -> u32 {
-            match c {
-                Coeff::One => 0,
-                Coeff::NegOne => 1,
-                Coeff::Other(x) => {
-                    let key = B::device_words(std::slice::from_ref(&x)).map(<[u64]>::to_vec).unwrap_or_default();
-                    2 + *index.entry(key).or_insert_with(|| {
-                        others.push(x);
-                        (others.len() - 1) as u32
-                    })
-                }
-            }
-        };
-        let mut by_left = Vec::with_capacity(tmpl.static_entries.len() + tmpl.zero_terms.len());
-        let mut by_right = Vec::with_capacity(by_left.capacity());
-        let mut by_out = Vec::with_capacity(by_left.capacity() + tmpl.zero_terms.len());
-        for e in &tmpl.static_entries {
-            let c = code(e.coeff);
-            by_left.push((e.left, e.out, [e.right, c]));
-            by_right.push((e.right, e.out, [e.left, c]));
-            by_out.push((e.out, 0, [e.left, e.right, c]));
-        }
-        for zc in &tmpl.zero_checks {
-            let src = CHECK | zc.check_idx;
-            for t in &tmpl.zero_terms[zc.terms_start as usize..(zc.terms_start + zc.terms_len) as usize] {
-                let c = code(t.coeff);
-                by_left.push((t.left, src, [t.right, c]));
-                by_right.push((t.right, src, [t.left, c]));
-                by_out.push((tmpl.o1, src, [t.left, t.right, c]));
-                by_out.push((tmpl.o2, src, [t.left, t.right, c]));
-            }
-        }
-        let (p1_start, p1_groups, p1_terms) = OwnedWiring::compress(by_left, tmpl.log_in);
-        let (p2_start, p2_groups, p2_terms) = OwnedWiring::compress(by_right, tmpl.log_in);
-        let (fw_start, fw_groups, fw_terms) = OwnedWiring::compress(by_out, tmpl.log_out);
+        let wiring = self.tmpl.device.get_or_init(|| static_wiring(self.tmpl)).clone().ok_or_else(no_words)?;
         Ok(OwnedWiring {
             copies: self.copies,
             log_copies: self.log_copies,
-            log_out: tmpl.log_out,
-            log_in: tmpl.log_in,
-            o1: tmpl.o1,
-            o2: tmpl.o2,
-            p1_start,
-            p1_groups,
-            p1_terms,
-            p2_start,
-            p2_groups,
-            p2_terms,
-            fw_start,
-            fw_groups,
-            fw_terms,
-            coeffs: B::device_words(&others).ok_or_else(no_words)?.to_vec(),
+            log_out: self.tmpl.log_out,
+            log_in: self.tmpl.log_in,
+            o1: self.tmpl.o1,
+            o2: self.tmpl.o2,
+            wiring,
             z1: B::device_words(self.z1_pows).ok_or_else(no_words)?.to_vec(),
             z2: B::device_words(self.z2_pows).ok_or_else(no_words)?.to_vec(),
         })
@@ -670,6 +682,7 @@ impl<B: PrimeField> TemplateBuilder<B> {
                     static_entries: merged,
                     zero_checks,
                     zero_terms,
+                    device: std::sync::OnceLock::new(),
                 }
             })
             .collect();

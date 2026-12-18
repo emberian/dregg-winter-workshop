@@ -777,6 +777,10 @@ pub(crate) struct RawBuffer {
     memory: VkDeviceMemory,
     pub size: u64,
     pub logical_size: u64,
+    /// The account its bytes are charged to, 0 for none ([`Engine::open_account`]).
+    owner: u64,
+    /// The caller of `Device::buffer` that asked for it.
+    site: &'static core::panic::Location<'static>,
 }
 
 impl RawBuffer {
@@ -804,38 +808,131 @@ pub struct EngineMeter {
     /// Device-local bytes allocated now (idle pool buffers included), and the most at once.
     pub vram_bytes: u64,
     pub vram_peak: u64,
-    /// Allocations the device refused (`VK_ERROR_OUT_OF_DEVICE_MEMORY`) even with the idle pool
-    /// given back, that succeeded once the memory-pressure holders ([`ReleaseOnPressure`])
-    /// released memory, and the bytes those holders released.
-    pub pressure_retries: u64,
-    pub pressure_freed: u64,
+    /// Bytes of caches (idle pool buffers, [`DeviceCache`] holders) given back to make room for
+    /// an allocation.
+    pub evicted_bytes: u64,
 }
 
-/// A holder of device memory kept for reuse (resident twiddle domains, say) that gives it back
-/// when an allocation finds the device full. Registered on an engine by
-/// [`Device::on_memory_pressure`](crate::Device::on_memory_pressure), held weakly.
-pub(crate) trait ReleaseOnPressure {
-    /// Drop held buffers not in use, least recently used first, until about `need` bytes are
-    /// released or nothing more can be; return the bytes released.
-    fn release_on_pressure(&self, need: u64) -> u64;
+/// A holder of device memory kept for reuse between proofs (resident twiddle domains) that
+/// lives in the part of the device no account reserves, and gives it back when an allocation
+/// needs the room. Registered on an engine by [`Device::add_cache`](crate::Device::add_cache),
+/// held weakly.
+pub(crate) trait DeviceCache {
+    /// Bytes [`Self::evict`] could give back now.
+    fn evictable(&self) -> u64;
+    /// Drop held buffers not in use, least recently used first, until `need` bytes are released
+    /// or nothing more can be; return the bytes released.
+    fn evict(&self, need: u64) -> u64;
 }
 
-/// A pool miss at least this large first gives back as much idle pool memory (oldest first).
-const LARGE_MISS_BYTES: u64 = 64 << 20;
+/// Device bytes reserved for one phase of a prover and the bytes allocated for it
+/// ([`Engine::open_account`]): every buffer acquired while the account is current is charged to
+/// it until released, and no allocation may take it past its estimate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub phase: &'static str,
+    pub estimate: u64,
+    pub used: u64,
+    pub peak: u64,
+}
+
+/// Key of a resident object shared by the phases of every prover (a sidecar twiddle domain).
+pub type SharedKey = (&'static str, usize);
+
+/// The open accounts, the one charged now, and the shared objects open phases hold.
+#[derive(Default)]
+struct Budget {
+    open: std::collections::HashMap<u64, Account>,
+    next: u64,
+    current: u64,
+    /// Sums over `open` of the estimates and of the bytes used.
+    reserved: u64,
+    used: u64,
+    pins: std::collections::HashMap<SharedKey, usize>,
+    /// `DSIG_VK_VRAM_TRACE`: each open account's live buffers and, at its peak, its bytes by the
+    /// site that asked for them.
+    trace: Option<std::collections::HashMap<u64, AccountTrace>>,
+}
+
+type Site = &'static core::panic::Location<'static>;
+
+#[derive(Default)]
+struct AccountTrace {
+    live: std::collections::HashMap<VkBuffer, (Site, u64)>,
+    at_peak: Vec<(Site, u64, u32)>,
+    /// Every site's live bytes and buffers now and the most of each at once.
+    sites: std::collections::HashMap<Site, [u64; 4]>,
+    /// The most bytes charged at once and every site's most since the last mark
+    /// ([`Engine::trace_mark`]).
+    mark_peak: u64,
+    mark_sites: std::collections::HashMap<Site, u64>,
+}
+
+impl AccountTrace {
+    fn add(&mut self, buffer: VkBuffer, site: Site, size: u64, used: u64) {
+        self.live.insert(buffer, (site, size));
+        let e = self.sites.entry(site).or_default();
+        e[0] += size;
+        e[1] += 1;
+        e[2] = e[2].max(e[0]);
+        e[3] = e[3].max(e[1]);
+        let m = self.mark_sites.entry(site).or_default();
+        *m = (*m).max(e[0]);
+        self.mark_peak = self.mark_peak.max(used);
+    }
+
+    fn remove(&mut self, buffer: VkBuffer) {
+        if let Some((site, size)) = self.live.remove(&buffer) {
+            let e = self.sites.entry(site).or_default();
+            e[0] -= size;
+            e[1] -= 1;
+        }
+    }
+
+    fn snapshot(&mut self) {
+        let mut by: std::collections::HashMap<&'static core::panic::Location<'static>, (u64, u32)> = std::collections::HashMap::new();
+        for &(site, size) in self.live.values() {
+            let e = by.entry(site).or_default();
+            e.0 += size;
+            e.1 += 1;
+        }
+        self.at_peak = by.into_iter().map(|(s, (b, n))| (s, b, n)).collect();
+        self.at_peak.sort_unstable_by_key(|&(_, b, _)| std::cmp::Reverse(b));
+    }
+}
+
+fn vram_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DSIG_VK_VRAM_TRACE").is_some_and(|v| v != "0"))
+}
+
 const VK_ERROR_OUT_OF_DEVICE_MEMORY: i32 = -2;
 
-/// Idle pool bytes for one of `provers` provers sharing a device of `vram` bytes: a quarter of
-/// the device among them (3 GB of a 12 GB card for one prover).
-fn pool_cap(vram: u64, provers: usize) -> u64 {
-    vram / 4 / provers.max(1) as u64
+/// Bytes of device memory the engine lets its buffers take: the device-local heap less a 64th
+/// (200 MB of a 12.9 GB card) for the driver's own objects (pipelines, descriptor and command
+/// pools, query pools), which it allocates there outside this accounting.
+fn capacity_of(heap: u64) -> u64 {
+    heap - heap / 64
 }
 
-/// Idle buffers kept for reuse, at most `cap` bytes of them: a quarter of the device's memory
-/// shared by the provers using it ([`Engine::set_provers`]).
+/// Bytes of the buffer [`Engine::acquire_buffer`] allocates for `need` bytes on a device whose
+/// largest storage buffer is `limit`: 4 KiB at least, powers of two below 32 MiB, multiples of
+/// 4 MiB above.
+pub(crate) fn bucket_of(need: u64, limit: u64) -> u64 {
+    if need <= 4096 {
+        4096
+    } else if need >= (32 << 20) {
+        need.next_multiple_of(4 << 20).min(limit)
+    } else {
+        need.next_power_of_two().min(limit)
+    }
+}
+
+/// Idle buffers kept for reuse: a cache in the unreserved part of the device, given back
+/// (oldest first) whenever an allocation needs the room.
 struct BufferPool {
     free: Vec<RawBuffer>,
     free_bytes: u64,
-    cap: u64,
 }
 
 struct Staging {
@@ -964,8 +1061,9 @@ pub(crate) struct Engine {
     /// Whether jobs time each dispatch ([`PROFILE`]).
     prof: bool,
     pool: core::cell::RefCell<BufferPool>,
-    /// Asked for memory when an allocation fails ([`ReleaseOnPressure`]).
-    pressure: core::cell::RefCell<Vec<std::rc::Weak<dyn ReleaseOnPressure>>>,
+    /// Caches asked for room when an allocation needs it ([`DeviceCache`]).
+    caches: core::cell::RefCell<Vec<std::rc::Weak<dyn DeviceCache>>>,
+    budget: core::cell::RefCell<Budget>,
     staging: core::cell::RefCell<Staging>,
     ring: core::cell::RefCell<Ring>,
     meter: core::cell::Cell<EngineMeter>,
@@ -1474,8 +1572,9 @@ impl Engine {
             fence: 0,
             query_pool: 0,
             prof: profiling_enabled(),
-            pool: core::cell::RefCell::new(BufferPool { free: Vec::new(), free_bytes: 0, cap: pool_cap(info.device_local_bytes, 1) }),
-            pressure: core::cell::RefCell::new(Vec::new()),
+            pool: core::cell::RefCell::new(BufferPool { free: Vec::new(), free_bytes: 0 }),
+            caches: core::cell::RefCell::new(Vec::new()),
+            budget: core::cell::RefCell::new(Budget { trace: vram_trace_enabled().then(Default::default), ..Default::default() }),
             staging: core::cell::RefCell::new(Staging { buffer: 0, memory: 0, size: 0, mapped: null_mut(), dirty: 0 }),
             ring: core::cell::RefCell::new(Ring::EMPTY),
             meter: core::cell::Cell::new(EngineMeter::default()),
@@ -1662,7 +1761,7 @@ impl Engine {
         }
     }
 
-    fn create_raw_buffer(&self, size: u64) -> Result<RawBuffer, VulkanError> {
+    fn create_raw_buffer(&self, size: u64, site: &'static core::panic::Location<'static>) -> Result<RawBuffer, VulkanError> {
         if size > self.info.max_storage_buffer_range as u64 {
             return Err(VulkanError::TooLarge { bytes: size, limit: self.info.max_storage_buffer_range as u64 });
         }
@@ -1672,7 +1771,7 @@ impl Engine {
         m.vram_bytes += size;
         m.vram_peak = m.vram_peak.max(m.vram_bytes);
         self.meter.set(m);
-        Ok(RawBuffer { buffer, memory, size, logical_size: size })
+        Ok(RawBuffer { buffer, memory, size, logical_size: size, owner: 0, site })
     }
 
     /// Time and device memory so far ([`EngineMeter`]).
@@ -1694,22 +1793,192 @@ impl Engine {
         self.meter.set(m);
     }
 
-    pub(crate) fn acquire_buffer(&self, need: u64) -> Result<RawBuffer, VulkanError> {
+    /// Bytes of device memory this engine's buffers may take together ([`capacity_of`]).
+    pub(crate) fn capacity(&self) -> u64 {
+        capacity_of(self.info.device_local_bytes)
+    }
+
+    /// Bytes the caches (the idle pool, [`DeviceCache`] holders) could give back now.
+    fn evictable(&self) -> u64 {
+        let holders: Vec<std::rc::Rc<dyn DeviceCache>> = self.caches.borrow().iter().filter_map(std::rc::Weak::upgrade).collect();
+        self.pool.borrow().free_bytes + holders.iter().map(|h| h.evictable()).sum::<u64>()
+    }
+
+    /// Bytes resident on the device that no open account is charged for and no cache can give
+    /// back: buffers allocated outside every account, or kept after their account closed (a
+    /// committed table that later proofs open, a domain an open phase holds).
+    fn fixed_bytes(&self) -> u64 {
+        let used = self.budget.borrow().used;
+        self.meter.get().vram_bytes.saturating_sub(used + self.evictable())
+    }
+
+    /// Bytes a new account may reserve now: the capacity less the open accounts' estimates and
+    /// the fixed bytes. Caches do not count: they give their memory back on demand.
+    pub(crate) fn headroom(&self) -> u64 {
+        let reserved = self.budget.borrow().reserved;
+        self.capacity().saturating_sub(reserved + self.fixed_bytes())
+    }
+
+    /// Open an account of `estimate` bytes for `phase` (the caller has checked
+    /// [`Self::headroom`]); return its id.
+    pub(crate) fn open_account(&self, phase: &'static str, estimate: u64) -> u64 {
+        let mut b = self.budget.borrow_mut();
+        b.next += 1;
+        let id = b.next;
+        b.open.insert(id, Account { phase, estimate, used: 0, peak: 0 });
+        b.reserved += estimate;
+        if let Some(t) = b.trace.as_mut() {
+            t.insert(id, AccountTrace::default());
+        }
+        id
+    }
+
+    /// Close account `id` and return it. The buffers still charged to it stay resident, fixed
+    /// until released ([`Self::fixed_bytes`]). Under `DSIG_VK_VRAM_TRACE` prints its peak by site.
+    pub(crate) fn close_account(&self, id: u64) -> Option<Account> {
+        let mut b = self.budget.borrow_mut();
+        let a = b.open.remove(&id)?;
+        b.reserved -= a.estimate;
+        b.used -= a.used;
+        if b.current == id {
+            b.current = 0;
+        }
+        if let Some(t) = b.trace.as_mut().and_then(|t| t.remove(&id)) {
+            let name = |s: Site| format!("{}:{}:{}", s.file().rsplit('/').next().unwrap_or(""), s.line(), s.column());
+            let at_peak: Vec<String> = t.at_peak.iter().map(|&(s, bytes, n)| format!("{} {:.1} MB ({n})", name(s), bytes as f64 / 1e6)).collect();
+            let mut sites: Vec<(Site, [u64; 4])> = t.sites.into_iter().collect();
+            sites.sort_unstable_by_key(|&(s, e)| (std::cmp::Reverse(e[2]), s.file(), s.line(), s.column()));
+            let sites: Vec<String> = sites.iter().map(|&(s, e)| format!("{} {:.1} MB ({})", name(s), e[2] as f64 / 1e6, e[3])).collect();
+            eprintln!(
+                "vram account {}: estimate {:.1} MB, peak {:.1} MB, left {:.1} MB; at peak: {}; every site at its most: {}",
+                a.phase,
+                a.estimate as f64 / 1e6,
+                a.peak as f64 / 1e6,
+                a.used as f64 / 1e6,
+                at_peak.join(", "),
+                sites.join(", ")
+            );
+        }
+        Some(a)
+    }
+
+    /// Under `DSIG_VK_VRAM_TRACE`, print the current account's bytes now, the most at once since
+    /// the last mark and each site's most in that interval, then start the next interval.
+    pub(crate) fn trace_mark(&self, label: &str) {
+        let mut b = self.budget.borrow_mut();
+        let id = b.current;
+        let Some(a) = b.open.get(&id).copied() else { return };
+        let Some(t) = b.trace.as_mut().and_then(|t| t.get_mut(&id)) else { return };
+        let mut sites: Vec<(Site, u64)> = t.mark_sites.drain().filter(|&(_, bytes)| bytes > 0).collect();
+        sites.sort_unstable_by_key(|&(s, bytes)| (std::cmp::Reverse(bytes), s.file(), s.line(), s.column()));
+        let sites: Vec<String> = sites
+            .iter()
+            .map(|&(s, bytes)| format!("{}:{}:{} {:.1} MB", s.file().rsplit('/').next().unwrap_or(""), s.line(), s.column(), bytes as f64 / 1e6))
+            .collect();
+        eprintln!("vram mark {} {label}: {:.1} MB now, {:.1} MB at most since the last mark: {}", a.phase, a.used as f64 / 1e6, t.mark_peak as f64 / 1e6, sites.join(", "));
+        t.mark_peak = a.used;
+        for (&site, e) in &t.sites {
+            if e[0] > 0 {
+                t.mark_sites.insert(site, e[0]);
+            }
+        }
+    }
+
+    /// Charge the buffers acquired from now on to account `id` (0: none); return the previous.
+    pub(crate) fn set_account(&self, id: u64) -> u64 {
+        std::mem::replace(&mut self.budget.borrow_mut().current, id)
+    }
+
+    pub(crate) fn account(&self, id: u64) -> Option<Account> {
+        self.budget.borrow().open.get(&id).copied()
+    }
+
+    /// Hold (`true`) or let go of shared object `key`: a held one is not given back by its cache.
+    pub(crate) fn pin(&self, key: SharedKey, hold: bool) {
+        let mut b = self.budget.borrow_mut();
+        let n = b.pins.entry(key).or_default();
+        *n = if hold { *n + 1 } else { n.saturating_sub(1) };
+        if *n == 0 {
+            b.pins.remove(&key);
+        }
+    }
+
+    pub(crate) fn is_pinned(&self, key: SharedKey) -> bool {
+        self.budget.borrow().pins.contains_key(&key)
+    }
+
+    /// Whether `b` is charged to an open account (so not a cache's to give back).
+    pub(crate) fn charged_to_open(&self, b: &RawBuffer) -> bool {
+        b.owner != 0 && self.budget.borrow().open.contains_key(&b.owner)
+    }
+
+    /// Charge `raw` to the current account (none outside one).
+    fn charge(&self, raw: &mut RawBuffer) {
+        let mut b = self.budget.borrow_mut();
+        let id = b.current;
+        let Some(a) = b.open.get_mut(&id) else {
+            raw.owner = 0;
+            return;
+        };
+        raw.owner = id;
+        a.used += raw.size;
+        let new_peak = a.used > a.peak;
+        a.peak = a.peak.max(a.used);
+        let used = a.used;
+        b.used += raw.size;
+        if let Some(t) = b.trace.as_mut().and_then(|t| t.get_mut(&id)) {
+            t.add(raw.buffer, raw.site, raw.size, used);
+            if new_peak {
+                t.snapshot();
+            }
+        }
+    }
+
+    /// Take `raw`'s bytes off the account it is charged to, if that is still open.
+    fn uncharge(&self, raw: &RawBuffer) {
+        let mut b = self.budget.borrow_mut();
+        let Some(a) = b.open.get_mut(&raw.owner) else { return };
+        a.used -= raw.size;
+        b.used -= raw.size;
+        if let Some(t) = b.trace.as_mut().and_then(|t| t.get_mut(&raw.owner)) {
+            t.remove(raw.buffer);
+        }
+    }
+
+    /// A buffer of at least `need` bytes for the current account. Inside an account the
+    /// allocation may not take it past its estimate ([`VulkanError::OverEstimate`]); outside
+    /// every account it may not take the device past what the open accounts leave. Caches give
+    /// back memory first when the device would pass its capacity; a device that still refuses is
+    /// [`VulkanError::DeviceFull`].
+    pub(crate) fn acquire_buffer(&self, need: u64, site: &'static core::panic::Location<'static>) -> Result<RawBuffer, VulkanError> {
         let limit = self.info.max_storage_buffer_range as u64;
         if need > limit {
             return Err(VulkanError::TooLarge { bytes: need, limit });
         }
-        let bucket = if need <= 4096 {
-            4096
-        } else if need >= (32 << 20) {
-            need.next_multiple_of(4 << 20).min(limit)
-        } else {
-            need.next_power_of_two().min(limit)
+        let bucket = bucket_of(need, limit);
+        let account = {
+            let b = self.budget.borrow();
+            b.open.get(&b.current).copied()
         };
+        // Room left in the account; outside one, room left on the device beside the accounts.
+        let room = match account {
+            Some(a) => a.estimate - a.used,
+            None => {
+                let reserved = self.budget.borrow().reserved;
+                self.capacity().saturating_sub(reserved + self.fixed_bytes())
+            }
+        };
+        let full = |need: u64| {
+            let a = account.unwrap_or(Account { phase: "no phase", estimate: room, used: 0, peak: 0 });
+            VulkanError::OverEstimate { phase: a.phase, estimate: a.estimate, used: a.used, need }
+        };
+        // Inside an account only a buffer of exactly the bucket's size is reused, so what the
+        // phase is charged follows from its sizes alone, not from what the pool holds.
+        let widest = if account.is_some() { bucket } else { bucket.saturating_mul(2) };
         let mut pool = self.pool.borrow_mut();
         let mut best_idx: Option<usize> = None;
         for (i, b) in pool.free.iter().enumerate() {
-            if b.size >= bucket && b.size <= bucket.saturating_mul(2) {
+            if b.size >= bucket && b.size <= widest && b.size <= room {
                 if best_idx.is_none_or(|bi| b.size < pool.free[bi].size) {
                     best_idx = Some(i);
                 }
@@ -1717,104 +1986,95 @@ impl Engine {
         }
         if let Some(i) = best_idx {
             let mut raw = pool.free.swap_remove(i);
-            raw.logical_size = need;
             pool.free_bytes -= raw.size;
+            drop(pool);
+            raw.logical_size = need;
+            raw.site = site;
+            self.charge(&mut raw);
             return Ok(raw);
         }
-        // A large miss: the pool's idle buffers give back as much memory first, so the new buffer
-        // does not push the device past its memory and make the driver move live buffers to host
-        // memory (the slot's skip region of 2^24 rows took 140-250 ms to allocate with VRAM full).
-        let mut evicted = Vec::new();
-        if bucket >= LARGE_MISS_BYTES {
-            let mut freed = 0u64;
-            while freed < bucket && !pool.free.is_empty() {
-                let old = pool.free.remove(0);
-                pool.free_bytes -= old.size;
-                freed += old.size;
-                evicted.push(old);
-            }
-        }
         drop(pool);
-        if !evicted.is_empty() {
-            self.wipe_and_destroy(&evicted);
+        if bucket > room {
+            return Err(full(bucket));
         }
-        let mut raw = match self.create_raw_buffer(bucket) {
-            Err(VulkanError::Vk { code: VK_ERROR_OUT_OF_DEVICE_MEMORY, .. }) => self.create_under_pressure(bucket)?,
+        self.make_room(bucket);
+        let mut raw = match self.create_raw_buffer(bucket, site) {
+            Err(VulkanError::Vk { code: VK_ERROR_OUT_OF_DEVICE_MEMORY, .. }) => {
+                let a = account.unwrap_or(Account { phase: "no phase", estimate: 0, used: 0, peak: 0 });
+                return Err(VulkanError::DeviceFull {
+                    phase: a.phase,
+                    estimate: a.estimate,
+                    used: a.used,
+                    need: bucket,
+                    allocated: self.meter.get().vram_bytes,
+                    capacity: self.capacity(),
+                });
+            }
             r => r?,
         };
         raw.logical_size = need;
+        self.charge(&mut raw);
         Ok(raw)
     }
 
-    /// The device refused `bucket` bytes: give the idle pool back and retry; then ask every
-    /// [`ReleaseOnPressure`] holder for the bytes (their buffers come back through the pool),
-    /// give the pool back again and retry; only then fail.
-    fn create_under_pressure(&self, bucket: u64) -> Result<RawBuffer, VulkanError> {
-        self.drain_pool();
-        match self.create_raw_buffer(bucket) {
-            Err(VulkanError::Vk { code: VK_ERROR_OUT_OF_DEVICE_MEMORY, .. }) => {}
-            r => return r,
+    /// Give back cache memory (the idle pool oldest first, then the [`DeviceCache`] holders)
+    /// until `need` more bytes fit within [`Self::capacity`], or nothing more can be given.
+    fn make_room(&self, need: u64) {
+        let over = |e: &Self| (e.meter.get().vram_bytes + need).saturating_sub(e.capacity());
+        let before = self.meter.get().vram_bytes;
+        self.evict_pool(over(self));
+        if over(self) > 0 {
+            let holders: Vec<std::rc::Rc<dyn DeviceCache>> = {
+                let mut hooks = self.caches.borrow_mut();
+                hooks.retain(|w| w.strong_count() > 0);
+                hooks.iter().filter_map(std::rc::Weak::upgrade).collect()
+            };
+            for h in holders {
+                let short = over(self) + self.pool.borrow().free_bytes;
+                if short == 0 {
+                    break;
+                }
+                h.evict(short);
+                // What the holder released came back through the pool.
+                self.evict_pool(over(self));
+            }
         }
-        let holders: Vec<std::rc::Rc<dyn ReleaseOnPressure>> = {
-            let mut hooks = self.pressure.borrow_mut();
-            hooks.retain(|w| w.strong_count() > 0);
-            hooks.iter().filter_map(std::rc::Weak::upgrade).collect()
-        };
-        let freed: u64 = holders.iter().map(|h| h.release_on_pressure(bucket)).sum();
-        drop(holders);
-        self.drain_pool();
-        let raw = self.create_raw_buffer(bucket)?;
         let mut m = self.meter.get();
-        m.pressure_retries += 1;
-        m.pressure_freed += freed;
+        m.evicted_bytes += before.saturating_sub(m.vram_bytes);
         self.meter.set(m);
-        Ok(raw)
     }
 
-    /// Zero and free every idle pool buffer.
-    fn drain_pool(&self) {
-        let freed: Vec<RawBuffer> = {
-            let mut pool = self.pool.borrow_mut();
-            pool.free_bytes = 0;
-            pool.free.drain(..).collect()
-        };
-        self.wipe_and_destroy(&freed);
-    }
-
-    /// Register `holder` to be asked for memory when an allocation finds the device full.
-    pub(crate) fn on_memory_pressure(&self, holder: std::rc::Weak<dyn ReleaseOnPressure>) {
-        self.pressure.borrow_mut().push(holder);
-    }
-
-    /// `provers` provers share this device: the idle pool keeps at most a quarter of the device's
-    /// memory divided among them (the rest of each one's share is its live working set).
-    pub(crate) fn set_provers(&self, provers: usize) {
-        self.pool.borrow_mut().cap = pool_cap(self.info.device_local_bytes, provers);
-    }
-
-    /// Return `b` to the pool. Buffers that leave the pool (too large to keep, or evicted to
-    /// stay under its cap) are zeroed on the device before their memory goes back to the driver,
-    /// so a later allocation, possibly another process's, cannot read their contents.
-    pub(crate) fn release_buffer(&self, b: RawBuffer) {
-        let mut pool = self.pool.borrow_mut();
-        let cap = pool.cap;
-        if b.size > cap {
-            drop(pool);
-            self.wipe_and_destroy(&[b]);
+    /// Zero and free idle pool buffers, oldest first, until `bytes` are freed or the pool is empty.
+    fn evict_pool(&self, bytes: u64) {
+        if bytes == 0 {
             return;
         }
-        let mut evicted = Vec::new();
-        while pool.free_bytes + b.size > cap && !pool.free.is_empty() {
-            let old = pool.free.remove(0);
-            pool.free_bytes -= old.size;
-            evicted.push(old);
-        }
+        let evicted: Vec<RawBuffer> = {
+            let mut pool = self.pool.borrow_mut();
+            let (mut freed, mut k) = (0, 0);
+            while freed < bytes && k < pool.free.len() {
+                freed += pool.free[k].size;
+                k += 1;
+            }
+            pool.free_bytes -= freed;
+            pool.free.drain(..k).collect()
+        };
+        self.wipe_and_destroy(&evicted);
+    }
+
+    /// Register `holder` to be asked for room when an allocation needs it.
+    pub(crate) fn add_cache(&self, holder: std::rc::Weak<dyn DeviceCache>) {
+        self.caches.borrow_mut().push(holder);
+    }
+
+    /// Return `b` to the pool, off its account. Buffers that leave the pool (evicted for room,
+    /// or dropping the engine) are zeroed on the device before their memory goes back to the
+    /// driver, so a later allocation, possibly another process's, cannot read their contents.
+    pub(crate) fn release_buffer(&self, b: RawBuffer) {
+        self.uncharge(&b);
+        let mut pool = self.pool.borrow_mut();
         pool.free_bytes += b.size;
         pool.free.push(b);
-        drop(pool);
-        if !evicted.is_empty() {
-            self.wipe_and_destroy(&evicted);
-        }
     }
 
     /// Zero `bufs` on the device in one submission (`vkCmdFillBuffer`), wait for it, then destroy
@@ -2438,7 +2698,7 @@ mod tests {
 
     #[test]
     fn pooled_capacity_does_not_extend_the_logical_range() {
-        let raw = RawBuffer { buffer: 0, memory: 0, size: 4096, logical_size: 48 };
+        let raw = RawBuffer { buffer: 0, memory: 0, size: 4096, logical_size: 48, owner: 0, site: core::panic::Location::caller() };
         assert!(raw.check_range(32, 16).is_ok());
         for (offset, length) in [(32, 17), (49, 0), (u64::MAX, 2)] {
             assert!(matches!(raw.check_range(offset, length), Err(VulkanError::OutOfBounds)));

@@ -85,14 +85,9 @@ pub(crate) trait QuadLayerOps<B: PrimeField> {
     }
 }
 
-/// One layer's [`GkrWiring`] with its arrays, and the copies it runs.
-pub(crate) struct OwnedWiring {
-    pub copies: usize,
-    pub log_copies: usize,
-    pub log_out: usize,
-    pub log_in: usize,
-    pub o1: u32,
-    pub o2: u32,
+/// One layer's wiring arrays as a device reads them ([`GkrWiring`]): fixed by its template, so
+/// made once and shared by every proof.
+pub(crate) struct StaticWiring {
     pub p1_start: Vec<u32>,
     pub p1_groups: Vec<u32>,
     pub p1_terms: Vec<u32>,
@@ -103,27 +98,40 @@ pub(crate) struct OwnedWiring {
     pub fw_groups: Vec<u32>,
     pub fw_terms: Vec<u32>,
     pub coeffs: Vec<u64>,
+}
+
+/// One layer's [`GkrWiring`]: its template's arrays, the copies it runs and the proof's `z`
+/// powers.
+pub(crate) struct OwnedWiring {
+    pub copies: usize,
+    pub log_copies: usize,
+    pub log_out: usize,
+    pub log_in: usize,
+    pub o1: u32,
+    pub o2: u32,
+    pub wiring: std::sync::Arc<StaticWiring>,
     pub z1: Vec<u64>,
     pub z2: Vec<u64>,
 }
 
 impl OwnedWiring {
-    fn view(&self) -> GkrWiring<'_> {
+    pub(crate) fn view(&self) -> GkrWiring<'_> {
+        let w = &*self.wiring;
         GkrWiring {
             log_out: self.log_out,
             log_in: self.log_in,
             o1: self.o1,
             o2: self.o2,
-            p1_start: &self.p1_start,
-            p1_groups: &self.p1_groups,
-            p1_terms: &self.p1_terms,
-            p2_start: &self.p2_start,
-            p2_groups: &self.p2_groups,
-            p2_terms: &self.p2_terms,
-            fw_start: &self.fw_start,
-            fw_groups: &self.fw_groups,
-            fw_terms: &self.fw_terms,
-            coeffs: &self.coeffs,
+            p1_start: &w.p1_start,
+            p1_groups: &w.p1_groups,
+            p1_terms: &w.p1_terms,
+            p2_start: &w.p2_start,
+            p2_groups: &w.p2_groups,
+            p2_terms: &w.p2_terms,
+            fw_start: &w.fw_start,
+            fw_groups: &w.fw_groups,
+            fw_terms: &w.fw_terms,
+            coeffs: &w.coeffs,
             z1: &self.z1,
             z2: &self.z2,
         }
@@ -362,9 +370,9 @@ impl<S: Scalar> DeviceTables<S> {
                     "gkr layer {j}: log_out {} log_in {}; phase 1 {}; phase 2 {}; forward {}",
                     w.log_out,
                     w.log_in,
-                    shape(&w.p1_start, &w.p1_groups),
-                    shape(&w.p2_start, &w.p2_groups),
-                    shape(&w.fw_start, &w.fw_groups)
+                    shape(&w.wiring.p1_start, &w.wiring.p1_groups),
+                    shape(&w.wiring.p2_start, &w.wiring.p2_groups),
+                    shape(&w.wiring.fw_start, &w.wiring.fw_groups)
                 );
             }
         }
