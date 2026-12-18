@@ -24,6 +24,8 @@ The forms and the hypotheses tested here are those of:
   `plainStmt`'s, a fork from Prague to BPO2, a legacy or EIP-1559 transaction with no access
   list, a sender without code, a target above the precompile range;
 * `TxTreeStmt.preStmt` (a call to a precompile, which Jaune runs at the frame's entry);
+* `TxCreate.createStmt` (a contract creation; its init frame is an `InitRuns` hypothesis) and
+  `TxCreate.collideStmt` (a creation whose new address already has code or a nonce);
 * `TxTreeStmt.delStmt` (a call to a target whose code is an EIP-7702 designator) and
   `TxTreeStmt.noCodeStmt` (a call to a codeless target whose words are not left empty);
 * `SysStmt.sysStmt`, `SysStmt.requestStmt`, `SysStmt.depositStmt`, `SysStmt.buildStmt`,
@@ -42,6 +44,7 @@ open Jaune Recording
 /-- What a transaction is, on the state it runs on. -/
 structure TxShape where
   create : Bool
+  createCollide : Bool
   auth : Bool
   authWhy : Option String
   precompile : Bool
@@ -96,6 +99,9 @@ def shape (block : BlockContext) (st : State) (tx : Jaune.Transaction) : TxShape
   let tCode := match t with | some a => st.getCode a | none => .empty
   let tAcc := match t with | some a => st.get a | none => Account.nil
   { create := t.isNone
+    createCollide := match snd with
+      | some s => accountHasCodeOrNonce (st.incrementNonce s) (computeContractAddress s tx.nonce)
+      | none => false
     auth := !tx.authorizationList.isEmpty
     authWhy := authCover block st snd tx
     precompile := match t with | some a => decide (block.rules.isPrecompile a) | none => false
@@ -115,7 +121,7 @@ def shape (block : BlockContext) (st : State) (tx : Jaune.Transaction) : TxShape
 
 /-- The covering form and, where none covers, the hypotheses the nearest form fails. -/
 def classifyTx (s : TxShape) : String × List String :=
-  if s.create then ("none", ["hto: creation"]) else
+  if s.create then (if s.createCollide then ("collideStmt", []) else ("createStmt", [])) else
   if s.auth then
     match s.authWhy with
     | some why => ("none", [why])
