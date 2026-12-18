@@ -16,7 +16,9 @@ memory that no record holding an output word covers is a constant the receiver k
 A **plan** (`Seg` list) says how the run is cut: per segment the region (pc, length, branch
 directions), how many instances in a row run it, the input words its program reads (`srcs`), the
 registers it takes as constants (`known`) and the bytes it does not take as constants (`drop`).
-`expand` is what the receiver computes from the ELF and the plan: it lifts each segment's region
+The plan is a plan of the protocol `Dsig.Compiler.SlabPlan`: a segment is a region of the segment
+tier, whose `next` is `segNext`, and what the receiver computes from the ELF and the plan is
+`Tier.expand` of it from `AState.init`. `segNext` lifts the segment's region
 once, with the constants of the abstract state where the segment starts (`segCfg`), and for each
 instance checks that the abstract state agrees with the constants the program was lifted with
 (`AState.check`), computes where each input word comes from (`AState.links`: a constant or an
@@ -28,7 +30,7 @@ condition registers to `1`, output bytes to the public output) and the abstract 
 namespace RvLift.Arx
 
 open RvLift RvLift.Isa Dsig.Compiler.Arx
-open Dsig.Compiler.SlabPlan (AVal Outs)
+open Dsig.Compiler.SlabPlan (AVal Outs Inst)
 
 structure AState where
   pc : Word
@@ -249,39 +251,31 @@ def AState.pins (L : Lifted) (A : AState) (pub : List (BitVec 8)) : Option (List
 
 /-! ## The whole plan -/
 
-/-- One instance as the receiver computes it: its segment, its input words' sources and its pinned
-output words. -/
-structure Inst where
-  seg : Nat
-  /-- The program the instance's words are in the relation of. -/
-  prog : Prog 64
-  links : List AVal
-  pins : List (Nat × Word)
-
-instance : Inhabited Inst := ⟨⟨0, ⟨0, [], []⟩, [], []⟩⟩
-
-/-- `reps` instances of `L` from instance number `k` in state `A`. -/
-def expandReps (e : Elf) (pub : List (BitVec 8)) (gi : Nat) (g : Seg) (cfg : Cfg) (L : Lifted) :
-    Nat → Nat → AState → Array Inst → Option (Nat × AState × Array Inst)
-  | 0, k, A, acc => some (k, A, acc)
-  | r + 1, k, A, acc =>
-    if A.check e cfg L g.pc then do
-      let ls ← A.links e g.srcs
-      let ps ← A.pins L pub
-      let A' ← A.next L k
-      expandReps e pub gi g cfg L r (k + 1) A' (acc.push ⟨gi, L.prog, ls, ps⟩)
+/-- `reps` instances of `L` from instance number `k` in state `A`: each one's program, the sources of
+its input words and its pinned output words, and the abstract state after them. -/
+def expandReps (e : Elf) (pub : List (BitVec 8)) (g : Seg) (cfg : Cfg) (L : Lifted) :
+    Nat → Nat → AState → Option (AState × List (Inst (Prog 64)))
+  | 0, _, A => some (A, [])
+  | r + 1, k, A =>
+    if A.check e cfg L g.pc then
+      match A.links e g.srcs, A.pins L pub, A.next L k with
+      | some ls, some ps, some A' =>
+        (expandReps e pub g cfg L r (k + 1) A').map fun res => (res.1, ⟨L.prog, ls, ps⟩ :: res.2)
+      | _, _, _ => none
     else none
 
-/-- The instances of a plan and the abstract state after them, with each segment's lifted region. -/
-def expand (e : Elf) (pub : List (BitVec 8)) (plan : List Seg) : Option (Array Lifted × Array Inst × AState) :=
-  let rec go : List Seg → Nat → Nat → AState → Array Lifted → Array Inst → Option (Array Lifted × Array Inst × AState)
-    | [], _, _, A, Ls, acc => some (Ls, acc, A)
-    | g :: gs, gi, k, A, Ls, acc => do
-      let cfg := segCfg e A g
-      let L := (← lift cfg g.pc g.n g.dirs).flat
-      let (k', A', acc') ← expandReps e pub gi g cfg L g.reps k A acc
-      go gs (gi + 1) k' A' (Ls.push L) acc'
-  go plan 0 0 (AState.init e) #[] #[]
+instance : Inhabited (Inst (Prog 64)) := ⟨⟨⟨0, [], []⟩, [], []⟩⟩
+
+/-- **One segment of the plan**, from instance number `k` in state `A`: its region lifted once with
+every constant `A` knows (`segCfg`), then `reps` instances of the lifted program. This is the
+segment tier's `next` (`RvLift.Arx.liftTier`); a plan's instances are `Tier.expand` of it from
+`AState.init`. -/
+def segNext (e : Elf) (pub : List (BitVec 8)) (A : AState) (k : Nat) (g : Seg) :
+    Option (AState × List (Inst (Prog 64))) :=
+  let cfg := segCfg e A g
+  match lift cfg g.pc g.n g.dirs with
+  | some L => expandReps e pub g cfg L.flat g.reps k A
+  | none => none
 
 /-- The abstract state at the end of a plan is the exit call with code `0`, all of `pub` written. -/
 def AState.exits (e : Elf) (A : AState) (pub : List (BitVec 8)) : Bool :=
