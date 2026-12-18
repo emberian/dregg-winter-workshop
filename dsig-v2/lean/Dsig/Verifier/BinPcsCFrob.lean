@@ -124,16 +124,17 @@ theorem row_zero : (List.range 64).map (fun u => dualW (UInt64.ofNat u)) = row 0
   rw [← h]; exact (Nat.mod_eq_of_lt (UInt64.toNat_lt _)).symm
 
 /-- **The compiled squares of a row**: the words of row `a + 1`. -/
-theorem pushSq_model (t0 : Tok) (wpre : List UInt64) (a : Nat) (hws : t0.ws = wpre ++ row a)
-    (hw : wpre.length + 64 < 2 ^ 32) (tk : Tok) :
-    pushSq (H := W) t0 (UInt64.ofNat wpre.length) 0 64 tk = { tk with ws := tk.ws ++ row (a + 1) } := by
-  have hF : ∀ i n (t : Tok), pushSq (H := W) t0 (UInt64.ofNat wpre.length) i n t =
-      if 0 < n then pushSq (H := W) t0 (UInt64.ofNat wpre.length) (i + 1) (n - 1)
+theorem sqW_model (t0 : Tok) (wpre : List UInt64) (a : Nat) (hws : t0.ws = wpre ++ row a)
+    (hw : wpre.length + 64 < 2 ^ 32) :
+    Ops.sqW (H := W) t0 (UInt64.ofNat wpre.length) 64 = { t0 with ws := t0.ws ++ row (a + 1) } := by
+  have hF : ∀ i n (t : Tok), sqWM t0 (UInt64.ofNat wpre.length) i n t =
+      if 0 < n then sqWM t0 (UInt64.ofNat wpre.length) (i + 1) (n - 1)
         { t with ws := t.ws ++ [Ops.gmul W (Ops.getW (H := W) t0 (UInt64.ofNat wpre.length + i))
           (Ops.getW (H := W) t0 (UInt64.ofNat wpre.length + i))] } else t := by
-    intro i n t; rw [pushSq]; rfl
-  rw [show (64 : UInt64) = UInt64.ofNat 64 from rfl, acc_loop (fun i n t => pushSq (H := W) t0 (UInt64.ofNat wpre.length) i n t)
-    _ hF 64 0 tk (by decide), foldl_pushW, UInt64.toNat_zero, ← List.range_eq_range']
+    intro i n t; rw [sqWM]; rfl
+  show sqWM t0 (UInt64.ofNat wpre.length) 0 64 t0 = _
+  rw [show (64 : UInt64) = UInt64.ofNat 64 from rfl, acc_loop (fun i n t => sqWM t0 (UInt64.ofNat wpre.length) i n t)
+    _ hF 64 0 t0 (by decide), foldl_pushW, UInt64.toNat_zero, ← List.range_eq_range']
   congr 2
   unfold row
   apply List.map_congr_left
@@ -202,7 +203,7 @@ theorem sTabGo_model (bP : Nat) (P : List E) (hbP32 : bP + 64 < 2 ^ 32) :
     rw [hpush]
     have hlw : Ops.lenW (H := W) ({ tk with s := tk.s ++ [sTabM P a] } : Tok) = UInt64.ofNat (wpre ++ row a).length := by
       rw [m_lenW]; show UInt64.ofNat tk.ws.length = _; rw [hws]
-    rw [hlw, pushSq_model words pf claims ({ tk with s := tk.s ++ [sTabM P a] } : Tok) wpre a hws (by omega)]
+    rw [hlw, sqW_model words pf claims ({ tk with s := tk.s ++ [sTabM P a] } : Tok) wpre a hws (by omega)]
     have hrl : (row a).length = 64 := by simp [row]
     obtain ⟨wsx, hwsx⟩ := sTabGo_model bP P hbP32 n (a + 1)
       { ({ tk with s := tk.s ++ [sTabM P a] } : Tok) with ws := ({ tk with s := tk.s ++ [sTabM P a] } : Tok).ws ++ row (a + 1) }
@@ -430,7 +431,7 @@ theorem frobCoeffsC_model (alpha : W) (tk : Tok) (hl : tk.s.length < 2 ^ 30) (hw
   erw [h5]
   simp only [List.append_assoc]
 
-#assert_std_axioms dualW_eq dualYw_eq powGo_model pushDual_model row_zero pushSq_model sTabGo_model tInner_model
+#assert_std_axioms dualW_eq dualYw_eq powGo_model pushDual_model row_zero sqW_model sTabGo_model tInner_model
   tOuter_model pushT_model pushCoef_model frobCoeffs_toList frobCoeffsC_model
 
 end Dsig.Verifier.BinPcsCFrob

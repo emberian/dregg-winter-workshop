@@ -77,7 +77,11 @@ that pushes returns the token, its value pushed last.
   scratch entries, `pack t b k` the word whose bit `u` is bit `k` of entry `b + u` (`u < 64`),
   `prod t o z n p` the product `p (o_0 + z_0) ⋯ (o_(n-1) + z_(n-1))` of entries `o + j`, `z + j`,
   `sqRun t z n` the squares of entries `z, …, z + n - 1` pushed, `dot t p w n acc` the sum
-  `acc + Σ_(u < n) e_(p + u) w_(w + u)` of entries times words (`mul_g`); `bit h k` bit `k` of `h` (`BinExt::bit`, zero from `k = 320`); `gmul a b` the
+  `acc + Σ_(u < n) e_(p + u) w_(w + u)` of entries times words (`mul_g`), `halve t s x n` the
+  entries `e_(s + 2i) + e_(s + 2i + 1) x` (`i < n`) pushed, `fcLayer t s w hb n` the `n` pairs of a
+  layer of `final_codeword` (`fcLayerM`) pushed, `bfly t b h n` the `n` entries of `butterfly h` of
+  the block at `b` pushed; over words, `sqW t w n` the squares of words `w, …, w + n - 1` in
+  `GF(2^64)` pushed; `bit h k` bit `k` of `h` (`BinExt::bit`, zero from `k = 320`); `gmul a b` the
   product of two words in `GF(2^64)`, `ginv a` the inverse of `a` (`GF2_64::inverse`, zero at
   zero).
 
@@ -117,6 +121,10 @@ set_option autoImplicit false
 @[extern "bp_prod", never_extract] opaque cProd : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_sq_run", never_extract] opaque cSqRun : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_dot", never_extract] opaque cDot : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_halve", never_extract] opaque cHalve : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_fc_layer", never_extract] opaque cFcLayer : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_sq_w", never_extract] opaque cSqW : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "bp_bfly", never_extract] opaque cBfly : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_bit", never_extract] opaque cBit : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_gmul", never_extract] opaque cGmul : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "bp_cpt", never_extract] opaque cCpt : UInt64 → UInt64 → UInt64 → UInt64
@@ -163,6 +171,10 @@ class Ops (H : Type) (T : outParam Type) where
   prod : T → UInt64 → UInt64 → UInt64 → H → H
   sqRun : T → UInt64 → UInt64 → T
   dot : T → UInt64 → UInt64 → UInt64 → H → H
+  halve : T → UInt64 → UInt64 → UInt64 → T
+  fcLayer : T → UInt64 → UInt64 → UInt64 → UInt64 → T
+  sqW : T → UInt64 → UInt64 → T
+  bfly : T → UInt64 → UInt64 → UInt64 → T
   bit : H → UInt64 → UInt64
   gmul : UInt64 → UInt64 → UInt64
   cpt : UInt64 → UInt64 → H
@@ -214,6 +226,10 @@ instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) where
   prod := cProd cx
   sqRun := cSqRun cx
   dot := cDot cx
+  halve := cHalve cx
+  fcLayer := cFcLayer cx
+  sqW := cSqW cx
+  bfly := cBfly cx
   bit := cBit cx
   gmul := cGmul cx
   cpt := cCpt cx
@@ -487,20 +503,9 @@ def pushFin (i n : UInt64) (t : T) : T :=
 termination_by n.toNat
 decreasing_by exact pred_lt h
 
-/-- Entries `i, …, i + n - 1` of `butterfly half` of the block at `b`: entry `i` itself in the
-low half of its pair of halves, else plus the entry `half` before it. -/
-def bflyGo (t0 : T) (b half i n : UInt64) (t : T) : T :=
-  if h : 0 < n then
-    let x := Ops.get (H := H) t0 (b + i)
-    let v := if i % (2 * half) < half then x else Ops.add x (Ops.get (H := H) t0 (b + i - half))
-    bflyGo t0 b half (i + 1) (n - 1) (Ops.push t v)
-  else t
-termination_by n.toNat
-decreasing_by exact pred_lt h
-
 /-- `hcLayers n half` of the block of `N` entries at `b`, each layer pushed after the one before. -/
 def hcGo (b N half n : UInt64) (t : T) : T :=
-  if h : 0 < n then hcGo (b + N) N (2 * half) (n - 1) (bflyGo (H := H) t b half 0 N t) else t
+  if h : 0 < n then hcGo (b + N) N (2 * half) (n - 1) (Ops.bfly (H := H) t b half N) else t
 termination_by n.toNat
 decreasing_by exact pred_lt h
 
@@ -625,22 +630,13 @@ def pushDual (u n : UInt64) (t : T) : T :=
 termination_by n.toNat
 decreasing_by exact pred_lt h
 
-/-- Push the squares of the words `wb + u, …` (`n` entries). -/
-def pushSq (t0 : T) (wb u n : UInt64) (t : T) : T :=
-  if h : 0 < n then
-    let x := Ops.getW (H := H) t0 (wb + u)
-    pushSq t0 wb (u + 1) (n - 1) (Ops.pushW (H := H) t (Ops.gmul H x x))
-  else t
-termination_by n.toNat
-decreasing_by exact pred_lt h
-
 /-- `s_tab[a]` for `n` values of `a` (`sum_u pows[u] dual_u^(2^a)`), the words
 `dual_u^(2^a)` at `wb`; the next row of words is pushed as their squares. -/
 def sTabGo (bP wb n : UInt64) (t : T) : T :=
   if h : 0 < n then
     let t := Ops.push t (Ops.dot t bP wb 64 (Ops.zero : H))
     let wb' := Ops.lenW (H := H) t
-    sTabGo bP wb' (n - 1) (pushSq (H := H) t wb 0 64 t)
+    sTabGo bP wb' (n - 1) (Ops.sqW (H := H) t wb 64)
   else t
 termination_by n.toNat
 decreasing_by exact pred_lt h
@@ -1053,16 +1049,6 @@ decreasing_by all_goals exact pred_lt h
 
 /-! ## The query phase: the final codeword at the last stage's positions (`final_codeword_at`) -/
 
-/-- Entries `i, …, i + n - 1` of a step of `final_codeword_at`: entry `i` is `s[2i] + s[2i+1] x`
-of the step before at `src`. -/
-def fcPairs (t0 : T) (src x i n : UInt64) (t : T) : T :=
-  if h : 0 < n then
-    fcPairs t0 src x (i + 1) (n - 1)
-      (Ops.push t (Ops.add (Ops.get (H := H) t0 (src + 2 * i)) (Ops.mulG (Ops.get (H := H) t0 (src + 2 * i + 1)) x)))
-  else t
-termination_by n.toNat
-decreasing_by exact pred_lt h
-
 /-- Steps `step, …, step + n - 1` of `final_codeword_at` at position `pos` from the `len` entries
 at `src`: each step pairs the entries at the point of `pos` (`pointC`) and halves `pos`; after the
 last step its one entry pushed again, last. -/
@@ -1070,7 +1056,7 @@ def fcSteps (tb d steps step n pos src len : UInt64) (t : T) : T :=
   if h : 0 < n then
     let x := pointC (H := H) t tb d steps step pos
     let nb := Ops.len (H := H) t
-    let t := fcPairs (H := H) t src x 0 (len >>> 1) t
+    let t := Ops.halve (H := H) t src x (len >>> 1)
     fcSteps tb d steps (step + 1) (n - 1) (pos >>> 1) nb (len >>> 1) t
   else Ops.push t (Ops.get (H := H) t src)
 termination_by n.toNat
@@ -1131,21 +1117,6 @@ def twAll (rb wb i n : UInt64) (t : T) : T :=
 termination_by n.toNat
 decreasing_by exact pred_lt h
 
-/-- Pairs `u, …` (`n` of them) of a layer of `final_codeword` at half `2^hb` (`fcLayer`), the layer
-before at `src`, the step's twiddles from word `twb`: pair `u` of block `u >>> hb` at `j = u mod
-2^hb` pushes `lo = c[base + j] + c[base + 2^hb + j] tw_j` and `lo + c[base + 2^hb + j]`. -/
-def fcPairsT (t0 : T) (src twb hb u n : UInt64) (t : T) : T :=
-  if h : 0 < n then
-    let half := (1 : UInt64) <<< hb
-    let j := u &&& (half - 1)
-    let base := src + ((u >>> hb) <<< (hb + 1))
-    let o := Ops.get (H := H) t0 (base + half + j)
-    let lo := Ops.add (Ops.get (H := H) t0 (base + j)) (Ops.mulG o (Ops.getW (H := H) t0 (twb + j)))
-    fcPairsT t0 src twb hb (u + 1) (n - 1) (Ops.push (Ops.push t lo) (Ops.add lo o))
-  else t
-termination_by n.toNat
-decreasing_by exact pred_lt h
-
 /-- Layers `s = n - 1, …, 0` of `final_codeword` on `2^dF` entries, the first at `src`: layer `s`
 at step `tf + s` and half `2^(dF - s - 1)`, its twiddles pushed first (`twAll` from the step's row
 of the table at `tb`, `d + 1` words a row). -/
@@ -1157,7 +1128,7 @@ def fcLayers (tb d dF tf src n : UInt64) (t : T) : T :=
     let twb := Ops.lenW (H := H) t
     let t := twAll (H := H) rb twb 0 hb (Ops.pushW (H := H) t (Ops.getW (H := H) t rb))
     let nb := Ops.len (H := H) t
-    fcLayers tb d dF tf nb (n - 1) (fcPairsT (H := H) t src twb hb 0 ((1 : UInt64) <<< (dF - 1)) t)
+    fcLayers tb d dF tf nb (n - 1) (Ops.fcLayer (H := H) t src twb hb ((1 : UInt64) <<< (dF - 1)))
   else t
 termination_by n.toNat
 decreasing_by exact pred_lt h
