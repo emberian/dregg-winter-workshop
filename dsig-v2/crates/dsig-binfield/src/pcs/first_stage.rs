@@ -229,17 +229,19 @@ impl WordStage {
         let terms: Vec<(usize, usize, BinExt)> =
             claim.terms.iter().map(|&(i, w)| (extract_bits(i >> k, mask_hi), i & (kk - 1), scale * w)).collect();
         cube_sums(&mut rows, kk, ph, true);
-        let mut gamma = vec![BinExt::ZERO; kk * kk];
-        for &(rank, lo, w) in &terms {
-            for (b, &z) in rows[rank * kk..(rank + 1) * kk].iter().enumerate() {
+        // Row b of gamma, the rows in parallel: one product a term.
+        let gamma = par::map_range(kk, 1, |b| {
+            let mut row = vec![BinExt::ZERO; kk];
+            for &(rank, lo, w) in &terms {
+                let z = rows[rank * kk + b];
                 if z != GF2_64::ZERO {
-                    gamma[b * kk + lo] ^= w.mul_gf64(z);
+                    row[lo] ^= w.mul_gf64(z);
                 }
             }
-        }
-        for row in gamma.chunks_exact_mut(kk) {
-            cube_sums(row, 1, k, false);
-        }
+            cube_sums(&mut row, 1, k, false);
+            row
+        })
+        .concat();
         Self { k, mask_hi, terms, gamma }
     }
 

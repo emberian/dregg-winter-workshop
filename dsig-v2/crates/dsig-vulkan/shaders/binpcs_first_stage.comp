@@ -33,6 +33,9 @@
 //   values u each: the products of the uniform lane by the bitsliced e, phi by table lookups,
 //   Horner in X^8, each subgroup's sum times X^s, the eight sums added in LDS. One workgroup per
 //   (a, 32 values b): A ceil(B / 32) workgroups.
+// Mode 5: GATHER — `out[i len + j] = src[idx[i] len + j]` for i < p1, j < len = p2 (u32 units), `idx`
+//   = `scales`, `src` = `tab` (p3 = 0) or `words` read as u32 pairs (p3 = 1): the entries a word
+//   claim reads, packed for one download.
 
 #include "include/binext_bitsliced.glsl"
 #include "include/gf64_tab.glsl"
@@ -296,6 +299,17 @@ void main() {
                 }
             }
         }
+    }
+
+    if (pc.mode == 5u) {
+        uint len = pc.p2;
+        uint total = pc.p1 * len;
+        for (uint g = gl_GlobalInvocationID.x; g < total; g += gl_NumWorkGroups.x * 256u) {
+            uint i = g / len;
+            uint at = scales[i] * len + (g - i * len);
+            out_buf[g] = pc.p3 == 0u ? tab[at] : uint(words[at >> 1u] >> (32u * (at & 1u)));
+        }
+        return;
     }
 
     if (pc.mode == 4u) {
