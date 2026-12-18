@@ -49,6 +49,8 @@
 use dsig_field::rng::XofRng;
 
 pub mod alpenglow;
+pub mod witness;
+mod witness_consts;
 
 use crate::basefold::{BatchRate, CircleP256Profile};
 use crate::field::{PrimeField, Scalar};
