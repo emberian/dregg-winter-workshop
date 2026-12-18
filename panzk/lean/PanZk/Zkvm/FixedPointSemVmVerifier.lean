@@ -570,14 +570,15 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   let large ← orAll (← [streamStart, childCops, aStmtHdrOff, stmtTotalWords, firstDrawEnd].mapM
     fun w => do SP.neZero (← SP.shr w 31))
   SP.trapIf (← SP.and sequential (← orAll [
-    large, badPrefix, ← neqWords runSeg [z, z], ← neqWords shapeCount [childCops],
+    large, badPrefix, ← neqWords (runSeg.take 1) [z], ← neqWords shapeCount [childCops],
     ← SP.ltu aStmtHdrOff (← SP.addK shapeEnd 3#64), ← SP.ltu start firstDrawEnd,
     ← neqWords [snap.getD 25 z, aParamsOff, aUnifOff, aProfOff, aRootOff]
       [expectedBounds, ← SP.addK streamStart 10#64, ← SP.add aParamsOff descLen,
        ← SP.addK (← SP.add aStmtHdrOff stmtTotalWords) 1#64, ← SP.addK aProfOff 1#64]]))
   -- Bind this child's shape table to its first coprocessor, the regions
-  -- batch (`RaggedSimdWordAndCo`, the entry's rows its region 0): run and
-  -- segment words, then `sends` five-word sends, the last of them the last
+  -- batch (`RaggedSimdWordAndCo`, the entry's rows its region 0): its run
+  -- word (zero) and its region count (one product a region: `products`),
+  -- then `sends` five-word sends, the last of them the last
   -- region's masked segment value, then the run's products and cross values.
   -- Its claims are the claim batch's first `products`, the last of them that
   -- segment value. The registered parallel leaf bank checker also follows
@@ -607,7 +608,7 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   -- The first segment of every ordinary SemVM layout is `entry`.
   let layoutVars := layoutHdr.getD 0 z
   SP.trapIf (← SP.and sequential (← orAll [
-    regionsShape, ← neqWords lastClaim segVal,
+    regionsShape, ← neqWords lastClaim segVal, ← neqWords (runSeg.drop 1) [products],
     ← SP.ltu start runEnd,
     ← SP.ltu aStmtHdrOff (← SP.addK shapeEnd 7#64),
     ← SP.ltu layoutVars (← SP.const (BitVec.ofNat 64 entrySegmentVars)),
