@@ -20,6 +20,9 @@
 //   0: sums of the tables in tin             (pc.count pairs; n_in = 2 pc.count)
 //   1: fold tin by r = aux[40..50] into tout  (x'_j = x_{2j} + r (x_{2j} + x_{2j+1});
 //      n_in = 4 pc.count, n_out = 2 pc.count), then, when pc.flags & 2, the sums of tout
+//   2: write the weight table E of pc.count rows into side 3 of tout:
+//      E_i = lo[i mod 2^param] hi[i >> param] where bit (i mod 2^(pc.flags >> 8)) of the live mask
+//      is set, else 0; wts holds lo, hi, then the mask's 64-bit words (an eq weight on the live rows).
 // pc.flags & 1: the region has a C side (otherwise C reads as zero and is not written).
 // pc.flags & 4: the weight is the table E (param unused).
 // Sums (atomicXor; the host zeroes them): aux[0..10] T0, aux[10..20] Tinf, or aux[10 n..10 n + 10] S_n.
@@ -198,8 +201,42 @@ void main_table(uint tid, uint lid, uint sg_local, uint sg_global, uint sg_strid
     reduce_sums(4u, sg_local, lid, tid, s);
 }
 
+// Mode 2: the weight table of the live rows.
+void main_weight(uint tid) {
+    uint rows = pc.count;
+    uint lo_len = 1u << pc.param;
+    uint hi_len = rows >> pc.param;
+    uint mask_at = (lo_len + hi_len) * 5u;
+    uint period_mask = (1u << (pc.flags >> 8u)) - 1u;
+    uint stride = gl_NumWorkGroups.x * 128u;
+    for (uint i = gl_GlobalInvocationID.x; i < rows; i += stride) {
+        uint p = i & period_mask;
+        bool live = ((wts[mask_at + (p >> 6u)] >> (p & 63u)) & 1ul) != 0ul;
+        uint64_t e[5];
+        if (live) {
+            uint64_t w[5], h[5];
+            uint lo_at = (i & (lo_len - 1u)) * 5u;
+            uint hi_at = (lo_len + (i >> pc.param)) * 5u;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                w[c] = wts[lo_at + c];
+                h[c] = wts[hi_at + c];
+            }
+            bx_mul(tid, w, h, e);
+        } else {
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) e[c] = 0ul;
+        }
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            tout[(3u * rows + i) * 5u + c] = e[c];
+        }
+    }
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 2u) {
+        main_weight(tid);
+        return;
+    }
     uint lid = gl_SubgroupInvocationID;
     uint sg_local = tid >> 5u;
     uint sg_global = gl_WorkGroupID.x * 4u + sg_local;

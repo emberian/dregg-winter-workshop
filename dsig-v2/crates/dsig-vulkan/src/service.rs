@@ -917,6 +917,25 @@ impl ServiceZerocheck {
     /// [`GpuZerocheck::sums_weighted`], queued.
     pub fn sums_weighted(&mut self) -> Pending<Result<Option<[BinExt; 4]>, Error>> {
         let id = self.id;
+    /// [`GpuZerocheck::start_words_live`] on the service's device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_words_live(
+        client: &GpuClient,
+        a: &[u64],
+        b: &[u64],
+        c: &[u64],
+        eq6: &[BinExt; 64],
+        factors: (Vec<BinExt>, Vec<BinExt>),
+        live: &[u64],
+        period_log: u32,
+    ) -> Result<Self, Error> {
+        let (la, lb, lc, ll, eq6) = (Lent::new(a), Lent::new(b), Lent::new(c), Lent::new(live), *eq6);
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        Self::start(client, a.len(), move |dev| unsafe {
+            GpuZerocheck::start_words_live(dev, la.get(), lb.get(), lc.get(), &eq6, (&factors.0, &factors.1), ll.get(), period_log)
+        })
+    }
+
         self.client.spawn(true, move |s| s.zero.get_mut(&id).expect("zerocheck session live").sums_weighted().map(Some))
     }
 
