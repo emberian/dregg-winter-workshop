@@ -1176,7 +1176,7 @@ def noPathWhy (t : Sym.Tree) : Option String :=
 where it ends the frame), or why the block has none. -/
 inductive Tmpl where
   | tree (key : UInt64) (t : Sym.Tree) (nHand : Option Nat) (ms : List Sym.Expr) (nw : Nat)
-  | stop (why : String)
+  | stop (why : String) (pc : Nat) (pos : Option Nat)
 
 def tmplOf (cfg : Sym.Cfg) (c : Sym.Code) (start : Nat) : Tmpl :=
   let depth := Seg.segDepth c.getOp start
@@ -1186,7 +1186,7 @@ def tmplOf (cfg : Sym.Cfg) (c : Sym.Code) (start : Nat) : Tmpl :=
     if st.why == .fuel then
       let t := st.pre (Seg.cutLeaf st.state depth)
       .tree (treeKey false 7 t) t (some (Seg.pubWords 0 depth st.state.stack).length) (Seg.memBases st.state.mem) (Seg.memForms st.state.mem).length
-    else .stop (stopKey st)
+    else .stop (stopKey st) st.pc (match st.why with | .literal p => some p | _ => none)
 
 /-- Per distinct template: instances, instances with a link, linked ports. -/
 structure TUse where
@@ -1227,6 +1227,11 @@ structure LiftBook where
   /-- Covered executions whose template has no word (nothing to check), by block length, last
   instruction and stack depth change. -/
   emptyLanes : Std.HashMap String Nat := {}
+  /-- Per (code, start) whose template stops at an operand that must be a literal: the stop, its
+  pc and the operand's position. -/
+  stopAt : Std.HashMap (Nat × Nat × Nat × Nat) (String × Nat × Nat) := {}
+  /-- The words the executions have at those operands: per (stop, code, start), each value's count. -/
+  stopVals : Std.HashMap (String × Nat × Nat) (Std.HashMap Nat Nat) := {}
 deriving Inhabited
 
 /-- Lift and lower every executed basic block of a frame; `segs` are the frame's rule-A segment
@@ -1270,11 +1275,21 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
             if let some why := noPathWhy t then lb := { lb with noPath := lb.noPath.insert key why }
           lb := { lb with lifted := lb.lifted.insert k (some key) }
           pure (some key)
-        | .stop why =>
+        | .stop why pc pos =>
+          if let some p := pos then lb := { lb with stopAt := lb.stopAt.insert k (why, pc, p) }
           lb := { lb with lifted := lb.lifted.insert k none, stops := lb.stops.insert why (lb.stops.getD why 0 + 1) }
           pure none
     let fits := Seg.segDepth c.getOp start ≤ d && d + Seg.blockLen c.getOp start ≤ 1024
     if !fits then lb := { lb with shallow := lb.shallow + 1 }
+    if key.isNone then
+      if let some (why, pc, p) := lb.stopAt[k]? then
+        -- the execution's word at the operand the template needed as a literal
+        let mut q := i
+        while q < j && (runs[q]?.map (·.pc)) != some pc do q := q + 1
+        if let some w := (runs[q]?).bind (·.state.machine.stack[p]?) then
+          let kk := (why, h, start)
+          let m := lb.stopVals.getD kk {}
+          lb := { lb with stopVals := lb.stopVals.insert kk (m.insert w.toNat (m.getD w.toNat 0 + 1)) }
     if let some key := (if fits then key else none) then
       let e := segs.getD x { key := 0 }
       let u := lb.use.getD key {}
@@ -1321,7 +1336,7 @@ def library (feats : List Sym.Feature) (code : ByteArray) : Nat × Nat × Nat ×
     let n := Seg.blockLen c.getOp start
     match tmplOf cfg c start with
     | .tree _ t nHand ms nw => (nb + 1, nt + 1, instrs + n, st.add (lowerTmpl t nHand ms nw false), stops)
-    | .stop why => (nb + 1, nt, instrs, st, stops.insert why (stops.getD why 0 + 1))) (0, 0, 0, {}, {})
+    | .stop why _ _ => (nb + 1, nt, instrs, st, stops.insert why (stops.getD why 0 + 1))) (0, 0, 0, {}, {})
 
 def printBrk (rows : List (String × Sym.Cost × Sym.Cost)) : IO Unit := do
   IO.println "   source | templates' instances: AND, mul, words | form C on the same instructions: AND, mul, words"
@@ -1397,6 +1412,21 @@ def runLift (contracts : System.FilePath) (dirs : List String) : IO UInt32 := do
     IO.println "stops before the cut (instruction: reason | lifts of (code, start)):"
     for (k, v) in (lb.stops.toArray.qsort fun a b => a.2 > b.2).extract 0 12 do
       IO.println s!"   {k}\t{fmt v}"
+    IO.println "operands that must be literals, by the executions' words (stop | lifts | executions | distinct words summed over lifts | distinct 32-byte word counts summed over lifts | ceil(w/32) summed over executions | largest | most common word x executions):"
+    let mut agg : Std.HashMap String (Nat × Nat × Nat × Nat × Nat × Nat × Std.HashMap Nat Nat) := {}
+    for ((why, _, _), m) in lb.stopVals.toList do
+      let (l, e, dv, dc, wB, mx, hist) := agg.getD why (0, 0, 0, 0, 0, 0, {})
+      let vs := m.toList
+      let ex := vs.foldl (fun a (_, c) => a + c) 0
+      let cls := (vs.map fun (v, _) => (v + 31) / 32).eraseDups.length
+      let wb := vs.foldl (fun a (v, c) => a + c * ((min v (2 ^ 32) + 31) / 32)) 0
+      let mx' := vs.foldl (fun a (v, _) => max a v) mx
+      let hist' := vs.foldl (fun hh (v, c) => hh.insert v (hh.getD v 0 + c)) hist
+      agg := agg.insert why (l + 1, e + ex, dv + vs.length, dc + cls, wB + wb, mx', hist')
+    for (why, (l, e, dv, dc, wB, mx, hist)) in agg.toArray.qsort (fun a b => a.2.1 > b.2.1) do
+      let top := ((hist.toArray.qsort fun a b => a.2 > b.2).extract 0 8).toList.map fun (v, c) =>
+        s!"{if v < 2 ^ 32 then toString v else "big"}x{c}"
+      IO.println s!"   {why}\t{fmt l}\t{fmt e}\t{fmt dv}\t{fmt dc}\t{fmt wB}\t{if mx < 2 ^ 32 then toString mx else "≥2^32"}\t{top}"
     IO.println s!"templates with no key (segPlan has no walk or no ending; noKey): {fmt lb.noPath.size} templates; covered executions by reason:"
     for (k, v) in (lb.noPathLanes.toArray.qsort fun a b => a.2 > b.2).extract 0 12 do
       IO.println s!"   {k}\t{fmt v}"
