@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.StateHolds
 import Dreggference.Evm.TxPlain
+import Dreggference.Evm.StateInvBody
 
 /-!
 # A block's access log: every operation of a block body between two states, as words
@@ -48,6 +49,12 @@ open Dreggference.Finality
 open Dreggference.Finality.History (Raw)
 open Dreggference.Evm.StateTrie Dreggference.Evm.StateHolds
 set_option autoImplicit false
+
+open Dreggference.Evm.StateInv (StateOk Rules)
+
+/- `X`: the exception set of `StorInv` (EIP-7610's accounts on mainnet): statements may assume
+`StateOk X` of the state they run on, and the block keeps it (`Body.step_ok`). -/
+variable {X : Address → Prop}
 
 /-! ## Views -/
 
@@ -225,12 +232,13 @@ it needs of the block output before it (`pre`) and gives after it (`post`). `run
 Keccak-256 has a collision, for every prefix whose state has the read words at the read keys and
 whose block output meets `pre`, `Body.step` succeeds, the output after meets `post`, and the view
 after is the view before updated by the writes. -/
-structure OpStmt (block : BlockContext) (op : BodyOperation) where
+structure OpStmt (X : Address → Prop) (block : BlockContext) (op : BodyOperation) where
   reads : List (Key × Val)
   writes : List (Key × Val)
   pre : BlockOutput → Prop
   post : BlockOutput → Prop
-  run : ¬ Collision → ∀ p : Body.Prefix, (∀ e ∈ reads, view p.state e.1 = e.2) → pre p.toBlockOutput →
+  run : ¬ Collision → ∀ p : Body.Prefix, StateOk X p.state → (∀ e ∈ reads, view p.state e.1 = e.2) →
+    pre p.toBlockOutput →
     ∃ p', Body.step block p op = .ok p' ∧ post p'.toBlockOutput ∧ view p'.state = upd (view p.state) writes
 
 /-- **A transaction's statement**: as `OpStmt`, on Jaune's `Transaction.run`. This is what a
@@ -238,35 +246,36 @@ per-transaction circuit's theorem must give the block: the words it reads (its r
 words it writes (its write set), the block output it needs (the gas the block has used so far,
 for admission) and the one it leaves, and the frame condition: nothing else of the state changes,
 and what it writes depends on the state only through what it reads. -/
-structure TxStmt (block : BlockContext) (tx : Jaune.Transaction) (index : Nat) where
+structure TxStmt (X : Address → Prop) (block : BlockContext) (tx : Jaune.Transaction) (index : Nat) where
   reads : List (Key × Val)
   writes : List (Key × Val)
   pre : BlockOutput → Prop
   post : BlockOutput → Prop
-  run : ¬ Collision → ∀ (st : State) (bout : BlockOutput), (∀ e ∈ reads, view st e.1 = e.2) → pre bout →
+  run : ¬ Collision → ∀ (st : State) (bout : BlockOutput), StateOk X st → (∀ e ∈ reads, view st e.1 = e.2) →
+    pre bout →
     ∃ r out', Transaction.run block st bout tx index = .ok (r, out') ∧ post out' ∧
       view r.state = upd (view st) writes
 
 /-- A transaction's statement is its operation's. -/
-def TxStmt.op {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (s : TxStmt block tx index) :
-    OpStmt block (.transaction tx index) where
+def TxStmt.op {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (s : TxStmt X block tx index) :
+    OpStmt X block (.transaction tx index) where
   reads := s.reads
   writes := s.writes
   pre := s.pre
   post := s.post
-  run := fun hc p hr hp => by
-    obtain ⟨r, out', hrun, hpost, hv⟩ := s.run hc p.state p.toBlockOutput hr hp
+  run := fun hc p hI hr hp => by
+    obtain ⟨r, out', hrun, hpost, hv⟩ := s.run hc p.state p.toBlockOutput hI hr hp
     refine ⟨Body.Prefix.ofBlockOutput r.state out', ?_, hpost, hv⟩
     simp only [Body.step, Body.stepWith, hrun, bind, Except.bind, pure, Except.pure]
 
 /-- Statements for a list of operations. -/
-inductive Stmts (block : BlockContext) : List BodyOperation → Type
-  | nil : Stmts block []
-  | cons {op : BodyOperation} {ops : List BodyOperation} : OpStmt block op → Stmts block ops →
-      Stmts block (op :: ops)
+inductive Stmts (X : Address → Prop) (block : BlockContext) : List BodyOperation → Type
+  | nil : Stmts X block []
+  | cons {op : BodyOperation} {ops : List BodyOperation} : OpStmt X block op → Stmts X block ops →
+      Stmts X block (op :: ops)
 
 /-- Every write, in order. -/
-def Stmts.writes {block : BlockContext} : {ops : List BodyOperation} → Stmts block ops → List (Key × Val)
+def Stmts.writes {block : BlockContext} : {ops : List BodyOperation} → Stmts X block ops → List (Key × Val)
   | _, .nil => []
   | _, .cons s ss => s.writes ++ ss.writes
 
@@ -274,7 +283,7 @@ def Stmts.writes {block : BlockContext} : {ops : List BodyOperation} → Stmts b
 writes so far) and a block output meeting `P`, each statement's `pre` holds, its reads are the
 log's last entries at their keys, and the rest fit the log extended by its writes from its
 `post`. -/
-def Stmts.Fits {block : BlockContext} : {ops : List BodyOperation} → Stmts block ops →
+def Stmts.Fits {block : BlockContext} : {ops : List BodyOperation} → Stmts X block ops →
     List (Key × Val) → (BlockOutput → Prop) → Prop
   | _, .nil, _, _ => True
   | _, .cons s ss, cur, P =>
@@ -291,18 +300,19 @@ Who discharges the hypotheses: `hfit` is the block statement's consistency betwe
 (each read is the last write before it, or the block's `before` entry; each `post` gives the next
 `pre`); `hP` is the block output the fold starts from; `hcur` is the block's openings before it
 (`BlockTrie`). -/
-theorem fold_view {block : BlockContext} (hc : ¬ Collision) :
-    ∀ {ops : List BodyOperation} (ss : Stmts block ops) (cur : List (Key × Val)) (P : BlockOutput → Prop)
-      (p : Body.Prefix), ss.Fits cur P → P p.toBlockOutput →
+theorem fold_view {block : BlockContext} (hc : ¬ Collision) (hR : Rules block.rules) :
+    ∀ {ops : List BodyOperation} (ss : Stmts X block ops) (cur : List (Key × Val)) (P : BlockOutput → Prop)
+      (p : Body.Prefix), StateOk X p.state → ss.Fits cur P → P p.toBlockOutput →
       (∀ k v, look cur k = some v → view p.state k = v) →
       ∃ q, ops.foldlM (Body.step block) p = .ok q ∧ view q.state = upd (view p.state) ss.writes
-  | _, .nil, _, _, p, _, _, _ => ⟨p, rfl, rfl⟩
-  | _, .cons s ss, cur, P, p, hfit, hP, hcur => by
+  | _, .nil, _, _, p, _, _, _, _ => ⟨p, rfl, rfl⟩
+  | _, .cons s ss, cur, P, p, hI, hfit, hP, hcur => by
     obtain ⟨hpre, hreads, hrest⟩ := hfit
-    obtain ⟨p', hstep, hpost, hv⟩ := s.run hc p (fun e he => hcur e.1 e.2 (hreads e he)) (hpre _ hP)
+    obtain ⟨p', hstep, hpost, hv⟩ := s.run hc p hI (fun e he => hcur e.1 e.2 (hreads e he)) (hpre _ hP)
     have hcur' : ∀ k v, look (cur ++ s.writes) k = some v → view p'.state k = v := by
       rw [hv]; exact agree_append hcur
-    obtain ⟨q, hq, hqv⟩ := fold_view hc ss (cur ++ s.writes) s.post p' hrest hpost hcur'
+    obtain ⟨q, hq, hqv⟩ := fold_view hc hR ss (cur ++ s.writes) s.post p'
+      (Dreggference.Evm.StateInv.Body.step_ok hR hI hstep) hrest hpost hcur'
     refine ⟨q, ?_, ?_⟩
     · simp only [List.foldlM_cons, hstep, bind, Except.bind, hq]
     · rw [hqv, hv, Stmts.writes, upd_append]
@@ -322,12 +332,13 @@ the lifted contracts' like any transaction's); `hfit` and `hP` the block stateme
 consistency; `hbefore` the openings before the block (`BlockTrie`). -/
 theorem runBody_view {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List Jaune.Transaction}
     (hdec : blk.transactions.mapM (decodeTransaction (initBlockContext fork parent blk.header).rules) = .ok txs)
-    (ss : Stmts (initBlockContext fork parent blk.header)
+    (ss : Stmts X (initBlockContext fork parent blk.header)
       (Body.operations (initBlockContext fork parent blk.header) txs blk.ommers blk.withdrawals))
     (before : List (Key × Val)) (P : BlockOutput → Prop) (hfit : ss.Fits before P) (hP : P BlockOutput.init)
-    (hbefore : ∀ k v, look before k = some v → view parent.state k = v) (hc : ¬ Collision) :
+    (hbefore : ∀ k v, look before k = some v → view parent.state k = v) (hc : ¬ Collision)
+    (hR : Rules (initBlockContext fork parent blk.header).rules) (hI : StateOk X parent.state) :
     ∃ q, Block.runBody fork parent blk = .ok q ∧ view q.state = upd (view parent.state) ss.writes := by
-  obtain ⟨q, hq, hv⟩ := fold_view hc ss before P (Body.Prefix.init parent.state) hfit hP hbefore
+  obtain ⟨q, hq, hv⟩ := fold_view hc hR ss before P (Body.Prefix.init parent.state) hI hfit hP hbefore
   refine ⟨q, ?_, hv⟩
   rw [Block.runBody_eq_runStreaming]
   simp only [Body.runStreaming, hdec, bind, Except.bind, hq]
@@ -377,26 +388,26 @@ theorem look_of_source : ∀ {cur : List (Key × Val)} {e : Key × Val} {i : Nat
 /-- **(i) A wired block fits the log**: when every read of every statement has a source in the
 log at its position (the block plan), and the statements' `pre`/`post` chain, the statements fit
 the log. -/
-def Stmts.Wired {block : BlockContext} : {ops : List BodyOperation} → Stmts block ops →
+def Stmts.Wired {block : BlockContext} : {ops : List BodyOperation} → Stmts X block ops →
     List (Key × Val) → (BlockOutput → Prop) → Prop
   | _, .nil, _, _ => True
   | _, .cons s ss, cur, P =>
     (∀ o, P o → s.pre o) ∧ (∀ e ∈ s.reads, ∃ i, Source cur e i) ∧ ss.Wired (cur ++ s.writes) s.post
 
-theorem Stmts.fits_of_wired {block : BlockContext} : ∀ {ops : List BodyOperation} (ss : Stmts block ops)
+theorem Stmts.fits_of_wired {block : BlockContext} : ∀ {ops : List BodyOperation} (ss : Stmts X block ops)
     (cur : List (Key × Val)) (P : BlockOutput → Prop), ss.Wired cur P → ss.Fits cur P
   | _, .nil, _, _, _ => trivial
   | _, .cons s ss, cur, P, h =>
     ⟨h.1, fun e he => by obtain ⟨i, hi⟩ := h.2.1 e he; exact look_of_source hi, ss.fits_of_wired _ _ h.2.2⟩
 
 /-- The statements' accesses in order: each statement's reads and writes. -/
-def Stmts.trace {block : BlockContext} : {ops : List BodyOperation} → Stmts block ops →
+def Stmts.trace {block : BlockContext} : {ops : List BodyOperation} → Stmts X block ops →
     List (List (Key × Val) × List (Key × Val))
   | _, .nil => []
   | _, .cons s ss => (s.reads, s.writes) :: ss.trace
 
 /-- Each `post` gives the next `pre`, from `P`. -/
-def Stmts.Chained {block : BlockContext} : {ops : List BodyOperation} → Stmts block ops →
+def Stmts.Chained {block : BlockContext} : {ops : List BodyOperation} → Stmts X block ops →
     (BlockOutput → Prop) → Prop
   | _, .nil, _ => True
   | _, .cons s ss, P => (∀ o, P o → s.pre o) ∧ ss.Chained s.post
@@ -407,7 +418,7 @@ def MemValid (cur : List (Key × Val)) : List (List (Key × Val) × List (Key ×
   | [] => True
   | (rs, ws) :: t => (∀ e ∈ rs, look cur e.1 = some e.2) ∧ MemValid (cur ++ ws) t
 
-theorem Stmts.fits_iff {block : BlockContext} : ∀ {ops : List BodyOperation} (ss : Stmts block ops)
+theorem Stmts.fits_iff {block : BlockContext} : ∀ {ops : List BodyOperation} (ss : Stmts X block ops)
     (cur : List (Key × Val)) (P : BlockOutput → Prop), ss.Fits cur P ↔ MemValid cur ss.trace ∧ ss.Chained P
   | _, .nil, _, _ => by simp [Stmts.Fits, Stmts.trace, MemValid, Stmts.Chained]
   | _, .cons s ss, cur, P => by
@@ -543,12 +554,12 @@ balance (every mainnet withdrawal credits a positive amount below the supply). -
 def withdrawalsStmt (block : BlockContext) (ws : List Withdrawal) (index : Nat) (cur : Address → AcctW)
     (hok : WdOk cur ws) (Q : BlockOutput → Prop)
     (hQ : ∀ o tr bal, Q o → Q { o with withdrawalsTrie := tr, blockAccessListBuilder := bal }) :
-    OpStmt block (.withdrawals ws index) where
+    OpStmt X block (.withdrawals ws index) where
   reads := ws.map fun w => (.acct w.address, .acct (cur w.address))
   writes := wdWrites cur ws
   pre := Q
   post := Q
-  run := fun _ p hr hQp => by
+  run := fun _ p _ hr hQp => by
     refine ⟨_, rfl, hQ _ _ _ hQp, ?_⟩
     refine view_processWithdrawals ws cur p.state hok fun w hw => ?_
     have := hr _ (List.mem_map_of_mem (f := fun w => (Key.acct w.address, Val.acct (cur w.address))) hw)
@@ -759,7 +770,7 @@ theorem run_outW {block : BlockContext} {st : State} {bout out' : BlockOutput} {
 #assert_std_axioms parse_eq parse_snoc depOf_none run_blobGas run_outW
 
 /-- A chain from `P` is a chain from anything that implies `P`. -/
-theorem Stmts.chained_mono {block : BlockContext} : ∀ {ops : List BodyOperation} (ss : Stmts block ops)
+theorem Stmts.chained_mono {block : BlockContext} : ∀ {ops : List BodyOperation} (ss : Stmts X block ops)
     {P Q : BlockOutput → Prop}, (∀ o, Q o → P o) → ss.Chained P → ss.Chained Q
   | _, .nil, _, _, _, _ => trivial
   | _, .cons _ _, _, _, hQ, h => ⟨fun o ho => h.1 o (hQ o ho), h.2⟩
@@ -767,27 +778,27 @@ theorem Stmts.chained_mono {block : BlockContext} : ∀ {ops : List BodyOperatio
 /-- **Statements that start where the one before ends**, from the words `m` to the words `e`. Each
 operation's statement needs no more of the block output before it than the words it starts from
 (`OutW.Holds`) and gives the words the next one starts from. -/
-inductive OutStmts (block : BlockContext) : OutW → List BodyOperation → OutW → Type
-  | nil (m : OutW) : OutStmts block m [] m
-  | cons {m m' e : OutW} {op : BodyOperation} {ops : List BodyOperation} (s : OpStmt block op)
+inductive OutStmts (X : Address → Prop) (block : BlockContext) : OutW → List BodyOperation → OutW → Type
+  | nil (m : OutW) : OutStmts X block m [] m
+  | cons {m m' e : OutW} {op : BodyOperation} {ops : List BodyOperation} (s : OpStmt X block op)
       (hpre : ∀ o, m.Holds o → s.pre o) (hpost : ∀ o, s.post o → m'.Holds o) :
-      OutStmts block m' ops e → OutStmts block m (op :: ops) e
+      OutStmts X block m' ops e → OutStmts X block m (op :: ops) e
 
 /-- The statements. -/
 def OutStmts.stmts {block : BlockContext} : {m e : OutW} → {ops : List BodyOperation} →
-    OutStmts block m ops e → Stmts block ops
+    OutStmts X block m ops e → Stmts X block ops
   | _, _, _, .nil _ => .nil
   | _, _, _, .cons s _ _ c => .cons s c.stmts
 
 /-- **They chain**, from the words they start from. -/
 theorem OutStmts.chained {block : BlockContext} : ∀ {m e : OutW} {ops : List BodyOperation}
-    (c : OutStmts block m ops e), c.stmts.Chained m.Holds
+    (c : OutStmts X block m ops e), c.stmts.Chained m.Holds
   | _, _, _, .nil _ => trivial
   | _, _, _, .cons _ hpre hpost c => ⟨hpre, c.stmts.chained_mono hpost c.chained⟩
 
 /-- Statement lists concatenate where one ends and the next starts. -/
 def OutStmts.append {block : BlockContext} : {m m' e : OutW} → {ops ops' : List BodyOperation} →
-    OutStmts block m ops m' → OutStmts block m' ops' e → OutStmts block m (ops ++ ops') e
+    OutStmts X block m ops m' → OutStmts X block m' ops' e → OutStmts X block m (ops ++ ops') e
   | _, _, _, _, _, .nil _, c' => c'
   | _, _, _, _, _, .cons s hpre hpost c, c' => .cons s hpre hpost (c.append c')
 

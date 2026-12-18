@@ -47,6 +47,8 @@ template would have to hash), an access list, and forks before Prague.
 -/
 
 namespace Dreggference.Evm.TxPlainTmpl
+
+variable {X : Jaune.Address → Prop}
 open Jaune
 open Dreggference.Finality
 open Dreggference.Finality.History (Raw)
@@ -84,14 +86,14 @@ def plainStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (hcfit : C.balance + gu * (p - block.baseFeePerGas) < 2 ^ 256)
     (htne : ¬ (T.nonce = 0 ∧ T.balance + tx.value = 0))
     (hcne : ¬ (C.nonce = 0 ∧ C.balance + gu * (p - block.baseFeePerGas) = 0 ∧ C.code = kec [])) :
-    TxStmt block tx m.txs where
+    TxStmt X block tx m.txs where
   reads := [(.acct snd, .acct S), (.acct t, .acct T), (.acct block.coinbase, .acct C)]
   writes := [(.acct snd, .acct ⟨S.nonce + 1, S.balance - gu * p - tx.value, S.code⟩),
     (.acct t, .acct ⟨T.nonce, T.balance + tx.value, T.code⟩),
     (.acct block.coinbase, .acct ⟨C.nonce, C.balance + gu * (p - block.baseFeePerGas), C.code⟩)]
   pre := m.Holds
   post := (m.tx gu (getTotalBlobGas tx) m.deps).Holds
-  run := fun hc st bout hr hG => by
+  run := fun hc st bout _ hr hG => by
     have rS : acctW (st.get snd) = S := by
       have := hr _ (List.mem_cons_self ..); simpa [view] using this
     have rT : acctW (st.get t) = T := by
@@ -654,9 +656,9 @@ def tmplCore {pubIo : List (BitVec 64)} (ok : TmplOk pubIo)
     (hcb : Sym.pubNat pubIo 9 = block.coinbase.toNat) (hBL : natAt pubIo 41 1 = block.gasLimit)
     (hZ : natAt pubIo 42 1 = tx.data.count 0) (hNz : natAt pubIo 43 1 = tx.data.length - tx.data.count 0)
     (hG0 : m.gas = natAt pubIo 40 1) :
-    TxStmt block tx m.txs :=
+    TxStmt X block tx m.txs :=
   let hF := forkFacts hfork
-  let P := plainStmt (block := block) (tx := tx) snd t m (Sym.pubNat pubIo 6)
+  let P := plainStmt (X := X) (block := block) (tx := tx) snd t m (Sym.pubNat pubIo 6)
     (price pubIo) (acctAt pubIo oS) (acctAt pubIo oT) (acctAt pubIo oC) hF.stateGas hto hauth hblob
     (fun h => by have := pre_small block.fork t h; have := ok.rcpBig; omega)
     (fun h => ok.dst (by rw [hs, ht, h])) (fun h => ok.dsc (by rw [hs, hcb, h]))
@@ -716,7 +718,7 @@ def tmplStmt {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : plainTmp
     (hcb : Sym.pubNat pubIo 9 = block.coinbase.toNat) (hBL : natAt pubIo 41 1 = block.gasLimit)
     (hZ : natAt pubIo 42 1 = tx.data.count 0) (hNz : natAt pubIo 43 1 = tx.data.length - tx.data.count 0)
     (hG0 : m.gas = natAt pubIo 40 1) :
-    TxStmt block tx m.txs :=
+    TxStmt X block tx m.txs :=
   let ok := tmpl_proved hsat
   let hFF := forkFacts hfork
   have hto : tx.type.to? = some t := by rw [htype]; rfl
@@ -753,7 +755,7 @@ def tmplStmt_legacy {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : p
     (hcb : Sym.pubNat pubIo 9 = block.coinbase.toNat) (hBL : natAt pubIo 41 1 = block.gasLimit)
     (hZ : natAt pubIo 42 1 = tx.data.count 0) (hNz : natAt pubIo 43 1 = tx.data.length - tx.data.count 0)
     (hG0 : m.gas = natAt pubIo 40 1) :
-    TxStmt block tx m.txs :=
+    TxStmt X block tx m.txs :=
   let ok := tmpl_proved hsat
   let hFF := forkFacts hfork
   have hto : tx.type.to? = some t := by rw [htype]; rfl
@@ -780,9 +782,9 @@ theorem tmplStmt_reads {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat 
     (hfork : CallFork block.fork) (htype : tx.type = .eip1559 block.chainId prio maxFee (some t) [])
     (hrec : recoverSender block.chainId tx = .ok snd)
     (hval hF hP hB hN hG hs ht hcb hBL hZ hNz hG0) :
-    (tmplStmt hsat m hfork htype hrec hval hF hP hB hN hG hs ht hcb hBL hZ hNz hG0).reads =
+    (tmplStmt (X := X) hsat m hfork htype hrec hval hF hP hB hN hG hs ht hcb hBL hZ hNz hG0).reads =
         readsOf pubIo snd t block.coinbase ∧
-      (tmplStmt hsat m hfork htype hrec hval hF hP hB hN hG hs ht hcb hBL hZ hNz hG0).writes =
+      (tmplStmt (X := X) hsat m hfork htype hrec hval hF hP hB hN hG hs ht hcb hBL hZ hNz hG0).writes =
         writesOf pubIo snd t block.coinbase := ⟨rfl, rfl⟩
 
 #assert_std_axioms tmplStmt tmplStmt_legacy tmplStmt_reads

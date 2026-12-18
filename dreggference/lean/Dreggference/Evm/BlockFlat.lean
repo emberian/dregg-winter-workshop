@@ -36,6 +36,8 @@ so the block's gas used, blob gas used, receipt count, deposits and requests are
 -/
 
 namespace Dreggference.Evm.BlockFlat
+
+variable {X : Jaune.Address → Prop}
 open Jaune
 open Dreggference.Finality
 open Dreggference.Finality.History (Raw)
@@ -49,20 +51,20 @@ set_option autoImplicit false
 for statements from the words `m` to `e` that fit the log `cur`, a prefix whose output holds `m`
 and whose state agrees with `cur`, every result of Jaune's fold of `Body.step` over the operations
 holds `e`. -/
-theorem OutStmts.fold_out {block : BlockContext} (hc : ¬ Collision) :
-    ∀ {m e : OutW} {ops : List BodyOperation} (c : OutStmts block m ops e) (cur : List (Key × Val))
-      (p q : Body.Prefix), c.stmts.Fits cur m.Holds → m.Holds p.toBlockOutput →
+theorem OutStmts.fold_out {block : BlockContext} (hc : ¬ Collision) (hR : StateInv.Rules block.rules) :
+    ∀ {m e : OutW} {ops : List BodyOperation} (c : OutStmts X block m ops e) (cur : List (Key × Val))
+      (p q : Body.Prefix), StateInv.StateOk X p.state → c.stmts.Fits cur m.Holds → m.Holds p.toBlockOutput →
       (∀ k v, look cur k = some v → view p.state k = v) →
       ops.foldlM (Body.step block) p = .ok q → e.Holds q.toBlockOutput
-  | _, _, _, .nil _, _, p, q, _, hm, _, hq => by
+  | _, _, _, .nil _, _, p, q, _, _, hm, _, hq => by
     cases hq; exact hm
-  | _, _, _, .cons s _ hpost c, cur, p, q, hfit, hm, hcur, hq => by
+  | _, _, _, .cons s _ hpost c, cur, p, q, hI, hfit, hm, hcur, hq => by
     obtain ⟨hpre, hreads, hrest⟩ := hfit
-    obtain ⟨p', hstep, hp', hv⟩ := s.run hc p (fun e he => hcur e.1 e.2 (hreads e he)) (hpre _ hm)
+    obtain ⟨p', hstep, hp', hv⟩ := s.run hc p hI (fun e he => hcur e.1 e.2 (hreads e he)) (hpre _ hm)
     rw [List.foldlM_cons, hstep] at hq
     have hcur' : ∀ k v, look (cur ++ s.writes) k = some v → view p'.state k = v := by
       rw [hv]; exact agree_append hcur
-    exact OutStmts.fold_out hc c (cur ++ s.writes) p' q
+    exact OutStmts.fold_out hc hR c (cur ++ s.writes) p' q (StateInv.Body.step_ok hR hI hstep)
       ((c.stmts.fits_iff _ _).2 ⟨((c.stmts.fits_iff _ _).1 hrest).1, c.chained⟩) (hpost _ hp') hcur' hq
 
 #assert_std_axioms OutStmts.fold_out
@@ -151,20 +153,27 @@ theorem block_flat (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {w
     {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List Jaune.Transaction}
     (hdec : blk.transactions.mapM (decodeTransaction (initBlockContext fork parent blk.header).rules) = .ok txs)
     {e : OutW}
-    (c : OutStmts (initBlockContext fork parent blk.header) OutW.init
+    (c : OutStmts X (initBlockContext fork parent blk.header) OutW.init
       (Body.operations (initBlockContext fork parent blk.header) txs blk.ommers blk.withdrawals) e)
     (ops : List (List Rec))
     (hops : List.Forall₂ (fun x y => (∀ e ∈ x.1, e ∈ y.1) ∧ x.2 = y.2) c.stmts.trace (trace ops))
     (hv : Valid ((B.log w).flatMap entBefore) (accesses 0 ops) ((B.log w).flatMap entAfter))
-    (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0) :
+    (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0)
+    (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
+    (hI : StateInv.StateOk X parent.state) :
     Collision ∨ ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
-      (∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1) ∧ e.Holds q.toBlockOutput := by
+      (∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1) ∧ e.Holds q.toBlockOutput ∧
+      StateInv.StateOk X q.state := by
   rcases block_state_table B hB hsat hdec c.stmts OutW.init.Holds OutW.init_holds c.chained ops hops hv T0 hT0
-      hr0 with hc | ⟨q, hq, hT', hU⟩
+      hr0 hR hI with hc | ⟨q, hq, hT', hU⟩
   · exact .inl hc
   by_cases hc : Collision
   · exact .inl hc
-  refine .inr ⟨q, hq, hT', hU, ?_⟩
+  have hq' := hq
+  rw [Block.runBody_eq_runStreaming] at hq'
+  simp only [Body.runStreaming, hdec, bind, Except.bind] at hq'
+  have hIq : StateInv.StateOk X q.state := StateInv.Body.fold_ok hR _ hI hq'
+  refine .inr ⟨q, hq, hT', hU, ?_, hIq⟩
   -- the fold that `Block.runBody` runs, from the parent's state
   have hb : (((B.log w).flatMap entBefore).map (·.1)).Nodup := by
     obtain ⟨L, P, P', ho, _, _, hbe, _⟩ := state_proved B hB hsat
@@ -182,7 +191,7 @@ theorem block_flat (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {w
     rw [← hbe]; exact before_agrees ho hT0 href hc
   rw [Block.runBody_eq_runStreaming] at hq
   simp only [Body.runStreaming, hdec, bind, Except.bind] at hq
-  exact OutStmts.fold_out hc c _ (Body.Prefix.init parent.state) q hfit OutW.init_holds hbefore hq
+  exact OutStmts.fold_out hc hR c _ (Body.Prefix.init parent.state) q hI hfit OutW.init_holds hbefore hq
 
 #assert_std_axioms block_flat
 
