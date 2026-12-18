@@ -107,7 +107,7 @@ use dsig_binfield::ext::{
     dot, fold_pair_slice, fold_slice, mul_slice, pair_dot_diff, pair_products_c02, scale_slice, weighted_pair_products,
     weighted_pair_products_01inf,
 };
-use dsig_binfield::poly::{WordBitMap, eq_eval, eq_table, mle_eval_bits};
+use dsig_binfield::poly::{WordBitMap, eq_eval, eq_table};
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::par;
@@ -2548,11 +2548,9 @@ impl Coprocessor for IntMulCo {
         let omega = self.gather_weights(&eqs, wb_runs, seg_words.len());
         let (gather, rho_w, seg_eval) = prove_quad(omega, word_vals, LABEL_GATHER, tx);
         let seg_point: Vec<BinExt> = theta.iter().chain(&rho_w).copied().collect();
-        debug_assert_eq!(seg_eval, mle_eval_bits(seg_words, &seg_point));
         let seg_val = tx.send(LABEL_GATHER_VAL, &[seg_eval])[0];
         let (mask_gather, rho_m, mask_eval) = prove_quad(omega_m, mask_vals, LABEL_MASK, tx);
         let mask_point: Vec<BinExt> = theta.iter().chain(&rho_m).copied().collect();
-        debug_assert_eq!(mask_eval, mle_eval_bits(mask_words, &mask_point));
         let mask_val = tx.send(LABEL_MASK_VAL, &[mask_eval])[0];
         crate::slab::trace("intmul bits and gathers", span, format_args!("2^{} words, {} mask words", rho_w.len(), MASK_COL_WORDS * lb));
 

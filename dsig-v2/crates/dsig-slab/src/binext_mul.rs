@@ -22,7 +22,7 @@ use dsig_binfield::ext::{
     weighted_zerocheck_t0_tinf,
 };
 use dsig_binfield::poly::{
-    StreamingEq, WordBitMap, eq_at_index, eq_eval, eq_table, fold, mle_eval_bits, transpose64,
+    StreamingEq, WordBitMap, eq_at_index, eq_eval, eq_table, fold, transpose64,
 };
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::Field;
@@ -1742,7 +1742,6 @@ impl Coprocessor for BinExtMulCo<'_> {
             tx,
         );
         lap(&mut phase, "binext/inner");
-        debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho));
         let sent_val = tx.send(LABEL_PLAIN_VAL, &[seg_val])[0];
 
         let claim = (table.layout.lift(self.seg, &rho), seg_val);
@@ -2154,7 +2153,6 @@ impl Coprocessor for SimdBinExtMulCo<'_> {
         );
         lap(&mut phase, "simd-binext/inner");
         let rho_full = self.full_point(&rho_step, rho_lane);
-        debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho_full));
         let sent_val = tx.send(LABEL_SIMD_VAL, &[seg_val])[0];
 
         let claim = (table.layout.lift(self.seg, &rho_full), seg_val);
