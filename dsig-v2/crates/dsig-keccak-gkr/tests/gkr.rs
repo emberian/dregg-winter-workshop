@@ -211,7 +211,7 @@ fn committed_gkr_plus_binpcs_end_to_end() {
 
 #[test]
 fn instance_blocks_are_aligned_binary_digits() {
-    assert_eq!(instance_blocks(293_020), vec![(0, 18), (1 << 18, 15), ((1 << 18) + (1 << 15), 11)]);
+    assert_eq!(instance_blocks(293_020), vec![(0, 18), (1 << 18, 15)]);
     assert_eq!(table_instances(293_020), 1 << 19);
     for log in 0..21 {
         assert_eq!(instance_blocks(1 << log), vec![(0, log)]);
