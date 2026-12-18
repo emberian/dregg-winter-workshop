@@ -81,7 +81,7 @@ fn turboshake_votes_certify() {
 }
 
 /// Two of ten voters send nothing and two send a vote with one changed byte: the aggregator
-/// includes exactly the six valid votes, whose 66 of 100 stake meets `3 / 5`, and the
+/// includes exactly the six valid votes, whose 60 of 100 stake meets `3 / 5` exactly, and the
 /// certificate verifies; a statement that includes an invalid vote cannot be proved.
 #[test]
 fn absent_and_invalid_votes_are_left_out() {
@@ -101,12 +101,12 @@ fn absent_and_invalid_votes_are_left_out() {
     let (stmt, sigs) = collect(PARAMS, KINDS, &roster, SLOT, 0, &BLOCK, &votes, 3, 5).unwrap();
     let want: Vec<bool> = (0..10).map(|i| !absent.contains(&i) && !invalid.contains(&i)).collect();
     assert_eq!(stmt.bits, want);
-    assert_eq!(roster.tally(&stmt.bits), (66, 100));
+    assert_eq!(roster.tally(&stmt.bits), (60, 100));
     let proof = prove_certificate(&stmt, &roster, &sigs, TARGET).unwrap();
     verify_certificate(&stmt, &roster, &proof, TARGET).unwrap();
 
-    // The same voters at the fast threshold: 66% is short of 80%.
-    assert!(matches!(collect(PARAMS, KINDS, &roster, SLOT, 0, &BLOCK, &votes, 4, 5), Err(CertError::Threshold { signed: 66, total: 100 })));
+    // The same voters at the fast threshold: 60% is short of 80%.
+    assert!(matches!(collect(PARAMS, KINDS, &roster, SLOT, 0, &BLOCK, &votes, 4, 5), Err(CertError::Threshold { signed: 60, total: 100 })));
 
     // Including voter 3's changed vote.
     let mut bits = stmt.bits.clone();
