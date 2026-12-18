@@ -1984,7 +1984,8 @@ impl Coprocessor for ChannelCo {
                 .iter()
                 .map(|&s| 2 * (layout.segment(s).vars - 6) + 1 + 2 * 6 + 1)
                 .sum::<usize>();
-        let products = n_emit.saturating_sub(1) + n_recv.saturating_sub(1) + n_max + n_ports;
+        // One product per port's leaf check; a batch port's enable is public, so its check has none.
+        let products = n_emit.saturating_sub(1) + n_recv.saturating_sub(1) + n_max + active_emit.len() + active_recv.len();
         HiddenShape { sends: gkr_sends + port_sends, products }
     }
 
