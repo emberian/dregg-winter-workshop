@@ -709,4 +709,140 @@ theorem getSysvar_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p
       rw [r3, r4]
       exact Sys.Ret.ite_neg (by omega) (Sys.Ret.bind hWr (Sys.Ret.setR0 _ _))
 
+/-! ## The handler lifted paths run under -/
+
+/-- A key related on contexts of `P` is related on any narrower `P'`. -/
+theorem KeyRelOn.mono {P P' : VmState → Svm.InvokeCtx → Prop} {p : Svm.Program}
+    {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop} {key : UInt32} {sysJ : SyscallHandler}
+    {h : Svm.SyscallHandler Svm.InvokeCtx} (hPP : ∀ j c, P' j c → P j c) (hr : KeyRelOn P p E key sysJ h) :
+    KeyRelOn P' p E key sysJ h :=
+  fun j s env hs hP => hr j s env hs (hPP j env hP)
+
+/-- Two handlers that agree on `key` are related alike there. -/
+theorem keyRelOn_congr {P : VmState → Svm.InvokeCtx → Prop} {p : Svm.Program}
+    {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop} {key : UInt32} {sys1 sys2 : SyscallHandler}
+    {h : Svm.SyscallHandler Svm.InvokeCtx} (he : ∀ t, sys1 key t = sys2 key t)
+    (hr : KeyRelOn P p E key sys1 h) : KeyRelOn P p E key sys2 h := by
+  intro j s env hs hP
+  rw [← he]
+  exact hr j s env hs hP
+
+/-- The syscalls whose runtime bodies are proved to match trjitt's: the memory and log keys and
+    the three sysvar getters. -/
+def liftKeys : List UInt32 :=
+  memLogKeys ++ [SYS_SOL_GET_CLOCK_SYSVAR, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR]
+
+/-- trjitt's built-in handler under `c` on `liftKeys`, `sol_memcmp_`'s result and the typed
+    getters' destinations on the stack or the heap. -/
+def liftHandler (c : SyscallCfg) : SyscallHandler :=
+  restrict liftKeys (cmpOnFrame c.vm (svOnFrame c.vm (solanaBuiltinSyscallHandler c)))
+
+/-- The symbolic executor's assumption holds of `liftHandler` on every key it has a rule for. -/
+theorem sysOk_lift (c : SyscallCfg) (hal : c.checkAligned = true) :
+    Decompile.Sym.SysOkOn Decompile.Sym.allKeys c.vm c.sysvars (liftHandler c) :=
+  sysOk_restrict (sysOk_cmpOnFrame (sysOk_svOnFrame (Decompile.Sym.sys_ok_builtin_on _ c hal))) (by
+    intro k hk
+    simp only [Decompile.Sym.allKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
+    rcases hk with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [liftKeys, memLogKeys])
+
+/-- **Every key of `liftHandler` is the runtime's**, on contexts the table describes, with the
+    feature `get_sysvar_syscall_enabled` active (`hf`). Who discharges the hypotheses: `hcr` the
+    program certificate (`ProgRel.cfgRel`); `hal` the syscall configuration; `hf` the bank's
+    feature set. -/
+theorem keyRel_lift {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p) (hal : c.checkAligned = true)
+    (f : Svm.FeatureSet) (hf : f.active .get_sysvar_syscall_enabled = true) (invoke : Svm.Invoker)
+    (key : UInt32) :
+    KeyRelOn (fun _ env => SysvarCtx c env) p Eq key (liftHandler c) (Svm.syscallHandler f p.memCfg invoke) := by
+  refine keyRelOn_restrict (fun k hk => ?_) key
+  have hsv : ∀ k, k ≠ SYS_SOL_GET_CLOCK_SYSVAR → k ≠ SYS_SOL_GET_RENT_SYSVAR → ∀ t,
+      cmpOnFrame c.vm (solanaBuiltinSyscallHandler c) k t =
+        cmpOnFrame c.vm (svOnFrame c.vm (solanaBuiltinSyscallHandler c)) k t := by
+    intro k h1 h2 t
+    unfold cmpOnFrame
+    rw [svOnFrame_ne h1 h2]
+  have hm : ∀ k, k ≠ SYS_SOL_GET_CLOCK_SYSVAR → k ≠ SYS_SOL_GET_RENT_SYSVAR →
+      KeyRel p Eq k (cmpOnFrame c.vm (solanaBuiltinSyscallHandler c)) (Svm.syscallHandler f p.memCfg invoke) →
+      KeyRelOn (fun _ env => SysvarCtx c env) p Eq k
+        (cmpOnFrame c.vm (svOnFrame c.vm (solanaBuiltinSyscallHandler c)))
+        (Svm.syscallHandler f p.memCfg invoke) :=
+    fun k h1 h2 hr => keyRelOn_congr (hsv k h1 h2) (KeyRel.on hr _)
+  simp only [liftKeys, memLogKeys, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil,
+    or_false] at hk
+  rcases hk with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (memcpy_keyRel hcr f invoke))
+  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (log_keyRel hcr f invoke))
+  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (memmove_keyRel hcr f invoke))
+  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (memset_keyRel hcr f invoke))
+  · exact hm _ (by decide) (by decide) (memcmp_keyRel hcr hal f invoke)
+  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (log64_keyRel f invoke))
+  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (logComputeUnits_keyRel f invoke))
+  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (logPubkey_keyRel hcr f invoke))
+  · exact keyRelOn_cmpOnFrame (by decide) (clock_keyRel hcr f invoke)
+  · exact keyRelOn_cmpOnFrame (by decide) (rent_keyRel hcr f invoke)
+  · exact keyRelOn_cmpOnFrame (by decide) (getSysvar_keyRel hcr f hf invoke)
+
+/-! ## The slot's table, from the runtime's cache -/
+
+/-- The ids of the sysvars the runtime's cache serves (`Svm.SysvarCache.byId`), in its order. -/
+def sysvarIds : List ByteArray :=
+  [Svm.Pubkey.sysvarClock.bytes, Svm.Pubkey.sysvarEpochSchedule.bytes,
+    Svm.Pubkey.sysvarEpochRewards.bytes, Svm.Pubkey.sysvarRent.bytes,
+    Svm.Pubkey.sysvarSlotHashes.bytes, Svm.Pubkey.sysvarStakeHistory.bytes,
+    Svm.Pubkey.sysvarLastRestartSlot.bytes]
+
+/-- The table of the sysvars the cache `sv` holds. -/
+def tableOf (sv : Svm.SysvarCache) : SysvarTable :=
+  sysvarIds.filterMap fun k => (sv.byId k).map (k, ·)
+
+theorem find_filterMap (g : ByteArray → Option ByteArray) : ∀ (L : List ByteArray) (id : ByteArray),
+    SysvarTable.find (L.filterMap fun k => (g k).map (k, ·)) id = if id ∈ L then g id else none
+  | [], _ => rfl
+  | k :: L, id => by
+    rw [List.filterMap_cons]
+    by_cases hk : k = id
+    · subst hk
+      cases hg : g k with
+      | none =>
+        simp only [Option.map_none]
+        rw [find_filterMap g L k]
+        split <;> simp [hg]
+      | some d => simp [SysvarTable.find]
+    · have hk' : (k == id) = false := by simpa using hk
+      cases hg : g k with
+      | none =>
+        simp only [Option.map_none]
+        rw [find_filterMap g L id]
+        simp [List.mem_cons, Ne.symm hk]
+      | some d =>
+        simp only [Option.map_some]
+        unfold SysvarTable.find
+        rw [hk', find_filterMap g L id]
+        simp [List.mem_cons, Ne.symm hk]
+
+theorem byId_of_not_mem (sv : Svm.SysvarCache) {id : ByteArray} (h : id ∉ sysvarIds) : sv.byId id = none := by
+  simp only [sysvarIds, List.mem_cons, List.not_mem_nil, or_false, not_or] at h
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7⟩ := h
+  simp [Svm.SysvarCache.byId, h1, h2, h3, h4, h5, h6, h7]
+
+/-- The table serves what the cache serves, for every id. -/
+theorem find_tableOf (sv : Svm.SysvarCache) (id : ByteArray) : (tableOf sv).find id = sv.byId id := by
+  unfold tableOf
+  rw [find_filterMap]
+  split
+  · rfl
+  · rename_i h; exact (byId_of_not_mem sv h).symm
+
+/-- The syscall configuration of a verified program in a bank with feature set `f` and sysvar
+    cache `sv`. -/
+def svmCfg (prog : VerifiedProgram) (f : Svm.FeatureSet) (sv : Svm.SysvarCache) : SyscallCfg :=
+  { vm := prog.cfg, sysvars := tableOf sv,
+    paramAddrRestrict := f.active .syscall_parameter_address_restrictions }
+
+/-- The invocation context of a program not owned by the deprecated loader, in a bank whose cache
+    is coherent, is one `svmCfg` describes. -/
+theorem sysvarCtx_svm (prog : VerifiedProgram) {f : Svm.FeatureSet} {sv : Svm.SysvarCache}
+    (hco : sv.Coherent) {env : Svm.InvokeCtx} (hf : env.features = f) (hs : env.sysvars = sv)
+    (hd : env.isDeprecated = false) : SysvarCtx (svmCfg prog f sv) env :=
+  ⟨fun id => by rw [hs]; exact find_tableOf sv id, hs ▸ hco, hd, by rw [hf]; rfl⟩
+
 end SolanaLift.Refine

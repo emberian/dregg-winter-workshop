@@ -295,6 +295,9 @@ set_option maxHeartbeats 2000000 in
     computations on the template, checked once (`decide` or the compiled lift).
 
     Who discharges the rest: `hs`, `hp`, what the proof system's verifier establishes of the lane;
+    `hsv`, the receiver, of the path's sysvar words against the bank's sysvar cache (the slot's
+    public sysvar table); `hco`, `Svm.SlotBank.sysvars_coherent` for a slot's bank; `hgs`, the
+    bank's feature set;
     `hin`, `hcode`, the receiver, of the public words against the transaction's accounts (the
     aligned buffer `legacyBuf` is a function of the instruction's accounts, keys and data:
     `shape_bytes`); `admit`, `unseen`, `hfee`, `hload`, `hsys`, `budgetIxs`, `hix`, `room`, `hcu₀`,
@@ -325,7 +328,7 @@ theorem executeTxn_of_failLane (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitte
     (slots : rc.prog.insns.size = rc.prog.numSlots)
     {sh : RunShape} {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat}
     {hints rest : List Bool} {final : Decompile.Sym.St} {conds : List Decompile.Sym.Cond}
-    (ran : Decompile.Sym.run (quietCtx rc.image rc.prog sh known) none (fun _ => false) budget fuel
+    (ran : Decompile.Sym.run (liftCtx rc.image rc.prog sh known) none (fun _ => false) budget fuel
       (runSt rc.prog sh gs) hints [] = .ok (.exit final, rest, conds))
     {c : Dsig.Compiler.SlabCircuit.SlabCircuit}
     (hc : pathCircuit? (exitSpec rc.prog.version final conds) = some c)
@@ -336,14 +339,19 @@ theorem executeTxn_of_failLane (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitte
     {S : Shape} {W : Nat → Bool} (htpl : sh.regions = S.mapped W) (hok : sh.ok S.size = true)
     (hknownS : known = S.known) (hregs : sh.regs = entryRegs (r2Of bank.features S))
     (hstack : sh.stack ≤ Svm.stackMax) (hheap : sh.heap ≤ a.budget.heapSize)
-    (fm : Mapped bank.features)
+    (fm : Mapped bank.features) (hco : bank.sysvars.Coherent)
+    (hgs : bank.features.active .get_sysvar_syscall_enabled = true)
     (count : (tx.instrInfo a.writable ix).accounts.size ≤ Svm.maxInstrAccounts)
     (res : Resolves (a.instructionContext tx L) (tx.instrInfo a.writable ix))
     (hS : Shape.of (.ofFeatures bank.features) (a.instructionContext tx L) (tx.instrInfo a.writable ix) = S)
     (hW : ∀ k, k < (tx.instrInfo a.writable ix).accounts.size →
       canChange (a.instructionContext tx L) (tx.instrInfo a.writable ix) k = W k)
+    {vars : List UInt64}
+    (hsv : Decompile.Sym.SvRel (liftCtx rc.image rc.prog sh known)
+      (spaceEnv rc.prog (legacyBuf (.ofFeatures bank.features)
+        (a.instructionContext tx L) (tx.instrInfo a.writable ix) pk) vars) (tableOf bank.sysvars))
     (hin : AtomsHold pub (spaceEnv rc.prog (legacyBuf (.ofFeatures bank.features)
-      (a.instructionContext tx L) (tx.instrInfo a.writable ix) pk))
+      (a.instructionContext tx L) (tx.instrInfo a.writable ix) pk) vars)
       (exitSpec rc.prog.version final conds).atoms)
     (hcode : ((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64 ≠ 0#64)
     (hcu : a.budget.unitLimit - Svm.computeBudgetUnits * m < 2 ^ 63)
@@ -369,9 +377,10 @@ theorem executeTxn_of_failLane (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitte
   have prog' : (pushed tm instr m).programKey? instr = some pk := by rw [sameP.programKey]; exact prog
   have hd := dispatch_deployed (Svm.executeInstrN 4 env) env rc prog' plain (dep.same sameP) cu₀
   have fail := bpfExecute_fail_of_mappedLane (Svm.executeInstrN 4 env) env rc slots ran hc hL hs hp
-    htpl hok hknownS hregs hstack hheap fm (t := cleared tm instr m) count
+    htpl hok hknownS hregs hstack hheap fm hco hgs (t := cleared tm instr m) count
     (by rw [same.programKey]; exact prog) (same.resolves res) (by rw [same.shape]; exact hS)
-    (fun k hk => by rw [same.canChange]; exact hW k hk) (by rw [same.legacyBuf]; exact hin) hcode
+    (fun k hk => by rw [same.canChange]; exact hW k hk) (by rw [same.legacyBuf]; exact hsv)
+    (by rw [same.legacyBuf]; exact hin) hcode
     cu₀ hcu heapMax hbud
   have key : (tm.programKey? instr).isSome = true := by
     rw [show tm.programKey? instr = ctx.programKey? instr from (⟨facc, fkeys⟩ : Same ctx tm).programKey instr,
