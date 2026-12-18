@@ -120,6 +120,9 @@ pub struct Server {
     sidecar_gkrs: HashMap<u64, GpuGkr>,
     /// Counters of the GKR sessions that have ended.
     sidecar_gkr_done: GkrGpuStats,
+    /// When the thread started serving, and how long it has waited for a job since.
+    started: std::time::Instant,
+    idle_ns: u64,
 }
 
 impl Server {
@@ -151,7 +154,10 @@ impl Server {
             if self.stopping {
                 return None;
             }
-            match self.rx.recv() {
+            let waiting = std::time::Instant::now();
+            let m = self.rx.recv();
+            self.idle_ns += waiting.elapsed().as_nanos() as u64;
+            match m {
                 Ok(m) => self.enqueue(m),
                 Err(_) => return None,
             }
@@ -231,6 +237,8 @@ impl GpuService {
                     sidecar_codewords: HashMap::new(),
                     sidecar_gkrs: HashMap::new(),
                     sidecar_gkr_done: GkrGpuStats::default(),
+                    started: std::time::Instant::now(),
+                    idle_ns: 0,
                 };
                 while let Some(job) = server.next_job() {
                     job(&mut server);
@@ -320,6 +328,63 @@ impl GpuClient {
         self.call(true, |s| s.dev.last_kernel_ms())
     }
 
+    /// Where the service's time and device memory went so far ([`ServiceStats`]).
+    pub fn service_stats(&self) -> ServiceStats {
+        self.call(true, |s| {
+            let wall_ns = s.started.elapsed().as_nanos() as u64;
+            ServiceStats { wall_ns, busy_ns: wall_ns.saturating_sub(s.idle_ns), engine: s.dev.meter() }
+        })
+    }
+
+    /// Start the device's peak of device-local bytes over from the bytes allocated now.
+    pub fn reset_vram_peak(&self) {
+        self.call(true, |s| s.dev.reset_vram_peak())
+    }
+}
+
+/// The service thread's time: since it started (`wall_ns`), the part it spent in jobs
+/// (`busy_ns`, the rest it waited for one), and its device's [`EngineMeter`]: jobs, their wall
+/// time in Vulkan, the time the queue held them, and device-local bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ServiceStats {
+    pub wall_ns: u64,
+    pub busy_ns: u64,
+    pub engine: crate::EngineMeter,
+}
+
+impl ServiceStats {
+    /// The counters between `earlier` and `self` (the byte counts are `self`'s).
+    pub fn since(&self, earlier: &Self) -> Self {
+        let (a, b) = (&self.engine, &earlier.engine);
+        Self {
+            wall_ns: self.wall_ns - earlier.wall_ns,
+            busy_ns: self.busy_ns - earlier.busy_ns,
+            engine: crate::EngineMeter {
+                jobs: a.jobs - b.jobs,
+                run_ns: a.run_ns - b.run_ns,
+                submitted_ns: a.submitted_ns - b.submitted_ns,
+                vram_bytes: a.vram_bytes,
+                vram_peak: a.vram_peak,
+            },
+        }
+    }
+
+    /// One line: the service thread's busy share, the shares of its wall time spent in Vulkan jobs
+    /// and with work on the queue, jobs, and device-local bytes now and at the peak.
+    pub fn line(&self) -> String {
+        let w = self.wall_ns.max(1) as f64;
+        let e = &self.engine;
+        format!(
+            "GPU service over {:.1} s: thread busy {:.0}%, in Vulkan jobs {:.0}%, queue holding work {:.0}% ({} jobs); VRAM {:.2} GB now, {:.2} GB peak",
+            w / 1e9,
+            100.0 * self.busy_ns as f64 / w,
+            100.0 * e.run_ns as f64 / w,
+            100.0 * e.submitted_ns as f64 / w,
+            e.jobs,
+            e.vram_bytes as f64 / 1e9,
+            e.vram_peak as f64 / 1e9,
+        )
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
