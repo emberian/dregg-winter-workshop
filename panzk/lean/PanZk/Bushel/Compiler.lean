@@ -2161,10 +2161,10 @@ theorem compileBushelProg_panSem_sound (sg : ProgSig) (p : BushelProg) (h : p.ok
 /-- The size counters of a circuit fit 32 bits: `FitsU32`, given that its word indices do once
 its word count does. For a concrete circuit this is seven numeric facts. -/
 def CountsFit (c : WordCircuit) : Prop :=
-  (c.numWords < 2 ^ 32 → ∀ lin ∈ c.allLins, ∀ t ∈ lin.terms, t.1 < 2 ^ 32) → c.FitsU32
+  (∀ lin ∈ c.allLins, lin.Bounded c.numWords) → c.FitsU32
 
 theorem countsFit_of_counters (c : WordCircuit) (h : c.CountersFit) : CountsFit c :=
-  fun hb => ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2.1, h.2.2.2.2.2.2, hb h.1⟩
+  fun hb => c.fitsU32_of_counters h hb
 
 /-- Decide the seven size counters of a compiled circuit from one number read off its region's
 syntax, `a + r.wordCost + 4 * b < 2 ^ 32` (`compileWordRegion_countersFit`): the kernel
@@ -2177,14 +2177,12 @@ the word indices, the one clause of `FitsU32` that ranges over every term, comes
 compiler. -/
 theorem compileBushelProg_fitsU32 (sg : ProgSig) (p : BushelProg) (h : p.ok sg = true)
     (hc : CountsFit (progCircuit sg p)) : (progCircuit sg p).FitsU32 :=
-  hc fun hn lin hl t ht =>
-    Nat.lt_trans (compileWordRegion_bounded _ (progWordRegion_isWord sg p h) lin hl t ht) hn
+  hc (compileWordRegion_bounded _ (progWordRegion_isWord sg p h))
 
 /-- The same for the circuit of any certified operation, hand-written or compiled. -/
 theorem OpCert.fitsU32 {B : BushelSpec} {src : OpSource B} {body : Stmt} (cert : OpCert src body)
     (hc : CountsFit (opCircuit src body)) : (opCircuit src body).FitsU32 :=
-  hc fun hn lin hl t ht =>
-    Nat.lt_trans (compileWordRegion_bounded _ cert.wordIsWord lin hl t ht) hn
+  hc (compileWordRegion_bounded _ cert.wordIsWord)
 
 /-- **Soundness for the emitted bytes.** Any circuit decoded from the emitted `WPRG` bytes is the
 compiled circuit, so its satisfying traces compute `BushelProg.run`. -/

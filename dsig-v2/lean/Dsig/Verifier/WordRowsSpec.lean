@@ -107,8 +107,8 @@ structure WordSys where
 
 /-! ## A circuit's word system (`LoadedSlabCircuit`) -/
 
-/-- `ShiftOp::pack` of a slab shift: the tag in the low byte, the amount in the next. -/
-def packOp (op : SlabShiftOp) : Nat := op.toPair.1.toNat + 256 * op.toPair.2.toNat
+/-- `ShiftOp::pack` of a slab shift (`SlabShiftOp.pack`). -/
+def packOp (op : SlabShiftOp) : Nat := op.pack
 
 def sideOf (lin : SlabLin) : Side := ⟨lin.constWord.toNat, lin.terms.map fun t => (t.1, packOp t.2)⟩
 

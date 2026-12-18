@@ -124,7 +124,7 @@ def pushU16LE (buf : ByteArray) (v : Nat) : ByteArray :=
   (buf.push (UInt8.ofNat (v % 256))).push (UInt8.ofNat (v / 256 % 256))
 
 def encodeSide (buf : ByteArray) (l : SlabLin) : ByteArray :=
-  l.terms.foldl (fun acc t => ((pushU16LE acc t.1).push t.2.toPair.1).push t.2.toPair.2)
+  l.terms.foldl (fun acc t => t.2.bytes.foldl ByteArray.push (pushU16LE acc t.1))
     ((pushU64LE buf l.constWord).push (UInt8.ofNat l.terms.length))
 
 def encodeRow (buf : ByteArray) (r : SlabAndRow) : ByteArray :=

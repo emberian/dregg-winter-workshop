@@ -50,8 +50,9 @@ inductive ShiftOp where
   /-- One 32-bit lane (`srcHi`) rotated right by `rotr % 32`, shifted left by one within the lane
   when `sll1`, placed in lane `dstHi` with the other lane zero (`dsig_slab::word_ops::ShiftOp::LaneRot32`). -/
   | laneRot32 (srcHi dstHi : Bool) (rotr : UInt8) (sll1 : Bool)
-  /-- Four parallel 16-bit logical left shifts (`dsig_slab::word_ops::ShiftOp::Sll16`). -/
-  | sll16 (s : UInt8)
+  /-- Rotate right by `rot`, shift right arithmetically by `ash`, AND with the run `m`
+  (`Dsig.Compiler.SlabCircuit.SlabShiftOp.rsm`, `dsig_slab::word_ops::ShiftOp::Rsm`). -/
+  | rsm (rot ash : Fin 64) (m : Dsig.Compiler.SlabCircuit.MaskCode)
   deriving DecidableEq, Repr, Inhabited
 
 /-- The low or high 32-bit lane of a 64-bit word. -/
@@ -91,11 +92,13 @@ def ShiftOp.eval (op : ShiftOp) (x : BitVec 64) : BitVec 64 :=
     let lane0 := (getLane32 srcHi x).rotateRight (rotr.toNat % 32)
     let lane1 := if sll1 then lane0 <<< 1 else lane0
     putLane32 dstHi lane1
-  | .sll16 s =>
-    if s.toNat ≥ 16 then 0#64
-    else
-      let l := fun k => (BitVec.extractLsb' (16 * k) 16 x) <<< s.toNat
-      BitVec.append (BitVec.append (l 3) (l 2)) (BitVec.append (l 1) (l 0))
+  | .rsm r a m => ((x.rotateRight r.val).sshiftRight a.val) &&& m.bits
+
+/-- The operations the two-byte tags carry: all but `rsm`, which only the packed `u32` form
+(`ShiftOp.pack`) and `SLBC` carry. -/
+def ShiftOp.InWprg : ShiftOp → Bool
+  | .rsm .. => false
+  | _ => true
 
 /-- `GF(2)`-linear combination of shifted 64-bit witness words plus a 64-bit constant. -/
 structure WordLin where
@@ -241,9 +244,10 @@ theorem WordAndRow.sat_eqLin_iff (lhs rhs : WordLin) (w : Nat → BitVec 64) :
   · intro h; exact (bitvec_xor_eq_zero_iff _ _).mp h.symm
   · intro h; exact ((bitvec_xor_eq_zero_iff _ _).mpr h).symm
 
-/-- Word indices referenced by a `WordLin` are all strictly below `n`. -/
+/-- Word indices referenced by a `WordLin` are all strictly below `n`, and every term's operation
+has a two-byte `WPRG` tag (`ShiftOp.InWprg`). -/
 def WordLin.Bounded (n : Nat) (lin : WordLin) : Prop :=
-  ∀ t ∈ lin.terms, t.1 < n
+  ∀ t ∈ lin.terms, t.1 < n ∧ t.2.InWprg = true
 
 def WordAndRow.Bounded (n : Nat) (row : WordAndRow) : Prop :=
   row.a.Bounded n ∧ row.b.Bounded n ∧ row.c.Bounded n
@@ -257,11 +261,12 @@ theorem WordLin.bounded_const (n : Nat) (c : BitVec 64) : (WordLin.const c).Boun
   fun _ h => nomatch h
 
 theorem WordLin.bounded_word {n idx : Nat} (h : idx < n) : (WordLin.word idx).Bounded n := by
-  intro t ht; simp [WordLin.word] at ht; subst ht; exact h
+  intro t ht; simp [WordLin.word] at ht; subst ht; exact ⟨h, rfl⟩
 
-theorem WordLin.bounded_shift {n idx : Nat} (op : ShiftOp) (h : idx < n) :
+theorem WordLin.bounded_shift {n idx : Nat} (op : ShiftOp) (h : idx < n)
+    (hop : op.InWprg = true := by first | rfl | decide | assumption) :
     (WordLin.shift idx op).Bounded n := by
-  intro t ht; simp [WordLin.shift] at ht; subst ht; exact h
+  intro t ht; simp [WordLin.shift] at ht; subst ht; exact ⟨h, hop⟩
 
 theorem WordLin.bounded_xor {n : Nat} {x y : WordLin}
     (hx : x.Bounded n) (hy : y.Bounded n) : (x.xor y).Bounded n := by
@@ -276,7 +281,7 @@ theorem WordAndRow.bounded_eqLin {n : Nat} {lhs rhs : WordLin}
   ⟨WordLin.bounded_zero n, WordLin.bounded_zero n, WordLin.bounded_xor hl hr⟩
 
 theorem WordLin.bounded_mono {m n : Nat} (hmn : m ≤ n) {lin : WordLin} (hb : lin.Bounded m) :
-    lin.Bounded n := fun t ht => Nat.lt_of_lt_of_le (hb t ht) hmn
+    lin.Bounded n := fun t ht => ⟨Nat.lt_of_lt_of_le (hb t ht).1 hmn, (hb t ht).2⟩
 
 theorem WordAndRow.bounded_mono {m n : Nat} (hmn : m ≤ n) {row : WordAndRow} (hb : row.Bounded m) :
     row.Bounded n :=
@@ -295,7 +300,7 @@ theorem WordLin.eval_congr {n : Nat} {lin : WordLin} (hb : lin.Bounded n)
       (∀ t ∈ ts, t.1 < n) →
       ts.foldl (fun a t => a ^^^ t.2.eval (w1 t.1)) acc =
         ts.foldl (fun a t => a ^^^ t.2.eval (w2 t.1)) acc from
-    this lin.terms lin.constWord hb
+    this lin.terms lin.constWord fun t ht => (hb t ht).1
   intro ts
   induction ts with
   | nil => intro _ _; rfl
@@ -408,8 +413,8 @@ theorem mem_toggleTerm {t u : Nat × ShiftOp} :
 theorem WordLin.bounded_xorC {n : Nat} {x y : WordLin} (hx : x.Bounded n) (hy : y.Bounded n) :
     (x.xorC y).Bounded n := by
   suffices ∀ (ys xs : List (Nat × ShiftOp)),
-      (∀ t ∈ xs, t.1 < n) → (∀ t ∈ ys, t.1 < n) →
-      ∀ t ∈ ys.foldl (fun acc u => toggleTerm u acc) xs, t.1 < n from
+      (∀ t ∈ xs, t.1 < n ∧ t.2.InWprg = true) → (∀ t ∈ ys, t.1 < n ∧ t.2.InWprg = true) →
+      ∀ t ∈ ys.foldl (fun acc u => toggleTerm u acc) xs, t.1 < n ∧ t.2.InWprg = true from
     this y.terms x.terms hx hy
   intro ys
   induction ys with
@@ -438,7 +443,7 @@ def slabShiftToWord : SlabShiftOp → ShiftOp
   | .rotr64 s => .rotr64 s
   | .sll32 s => .sll32 s
   | .srl32 s => .srl32 s
-  | .sll16 s => .sll16 s
+  | .rsm r a m => .rsm r a m
 
 theorem slabShiftToWord_eval (op : SlabShiftOp) (x : BitVec 64) :
     (slabShiftToWord op).eval x = op.eval x := by
@@ -2508,7 +2513,7 @@ def ShiftOp.encodeTag : ShiftOp → UInt8 × UInt8
   | .srl32 s => (7, s)
   | .laneRot32 srcHi dstHi rotr sll1 =>
     (8 + (if srcHi then 1 else 0) + (if dstHi then 2 else 0) + (if sll1 then 4 else 0), rotr)
-  | .sll16 s => (16, s)
+  | .rsm .. => (0x80, 0)
 
 /-- Decode a `ShiftOp` from `(tag, arg)`. -/
 def ShiftOp.decodeTag (tag arg : UInt8) : Except String ShiftOp :=
@@ -2529,14 +2534,14 @@ def ShiftOp.decodeTag (tag arg : UInt8) : Except String ShiftOp :=
   | 13 => .ok (.laneRot32 true false arg true)
   | 14 => .ok (.laneRot32 false true arg true)
   | 15 => .ok (.laneRot32 true true arg true)
-  | 16 => .ok (.sll16 arg)
   | t => .error s!"unknown ShiftOp tag {t}"
 
-theorem ShiftOp.decodeTag_encodeTag (op : ShiftOp) :
+theorem ShiftOp.decodeTag_encodeTag (op : ShiftOp) (h : op.InWprg = true) :
     let (tag, arg) := op.encodeTag
     ShiftOp.decodeTag tag arg = .ok op := by
   cases op with
   | laneRot32 srcHi dstHi rotr sll1 => cases srcHi <;> cases dstHi <;> cases sll1 <;> rfl
+  | rsm => cases h
   | _ => rfl
 
 /-- Pack an `ShiftOp` into a canonical `UInt32` matching `dsig_slab::word_ops::ShiftOp::pack`. -/
@@ -2555,7 +2560,7 @@ def ShiftOp.pack : ShiftOp → UInt32
       (if dstHi then (2 : UInt32) else 0) |||
       (if sll1 then (4 : UInt32) else 0)
     (8 : UInt32) ||| (rotr.toUInt32 <<< 8) ||| (flags <<< 16)
-  | .sll16 s => (16 : UInt32) ||| (s.toUInt32 <<< 8)
+  | .rsm r a m => UInt32.ofNat (Dsig.Compiler.SlabCircuit.SlabShiftOp.rsm r a m).pack
 
 /-- Unpack a canonical `UInt32` matching `dsig_slab::word_ops::ShiftOp::unpack`. -/
 def ShiftOp.unpack (bits : UInt32) : Option ShiftOp :=
@@ -2582,8 +2587,10 @@ def ShiftOp.unpack (bits : UInt32) : Option ShiftOp :=
     if hi < 8 then
       some (.laneRot32 ((hi &&& 1) != 0) ((hi &&& 2) != 0) arg ((hi &&& 4) != 0))
     else none
-  else if tag == 16 then
-    if hi == 0 then some (.sll16 arg) else none
+  else if bits.toNat % 256 ≥ 128 then
+    match Dsig.Compiler.SlabCircuit.SlabShiftOp.unpack? bits.toNat with
+    | some (.rsm r a m) => some (.rsm r a m)
+    | _ => none
   else none
 
 private theorem pack_unpack_tag_arg (tag : UInt32) (htag : tag.toNat < 256) (s : UInt8) :
@@ -2792,9 +2799,26 @@ theorem ShiftOp.unpack_pack (op : ShiftOp) : ShiftOp.unpack op.pack = some op :=
     obtain ⟨h1, h2, h3⟩ := pack_unpack_laneRot32 srcHi dstHi sll1 rotr
     simp only [ShiftOp.pack, ShiftOp.unpack, h1, h2, h3]
     cases srcHi <;> cases dstHi <;> cases sll1 <;> rfl
-  | sll16 s =>
-    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 16 (by decide) s
-    simp only [ShiftOp.pack, ShiftOp.unpack, h1, h2, h3]; rfl
+  | rsm r a m =>
+    have hlt := Dsig.Compiler.SlabCircuit.SlabShiftOp.pack_rsm_lt r a m
+    have hn : (UInt32.ofNat (Dsig.Compiler.SlabCircuit.SlabShiftOp.rsm r a m).pack).toNat =
+        (Dsig.Compiler.SlabCircuit.SlabShiftOp.rsm r a m).pack := by
+      simp only [UInt32.toNat_ofNat']; omega
+    have htag := Dsig.Compiler.SlabCircuit.SlabShiftOp.pack_rsm_tag r a m
+    have hand : ∀ x : UInt32, (x &&& 0xFF).toNat = x.toNat % 256 := fun x => by
+      rw [UInt32.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod _ 8
+    simp only [ShiftOp.pack, ShiftOp.unpack]
+    have hne : ∀ t : UInt32, t.toNat < 128 →
+        (UInt32.ofNat (Dsig.Compiler.SlabCircuit.SlabShiftOp.rsm r a m).pack &&& 255 == t) = false := by
+      intro t ht
+      rw [beq_eq_false_iff_ne]
+      intro he
+      have := congrArg UInt32.toNat he
+      rw [hand, hn] at this
+      omega
+    simp only [hne 0 (by decide), hne 1 (by decide), hne 2 (by decide), hne 3 (by decide),
+      hne 4 (by decide), hne 5 (by decide), hne 6 (by decide), hne 7 (by decide), hne 8 (by decide),
+      Bool.false_eq_true, ↓reduceIte, hn, if_pos htag, Dsig.Compiler.SlabCircuit.SlabShiftOp.unpack?_pack]
 
 /-- Flatten all `WordLin` expressions of a `WordCircuit` in canonical CSR order:
 `3 * andRows.length` (`a, b, c` per row) followed by `4 * mulRows.length` (`lhs, rhs, lo, hi`). -/
@@ -2922,7 +2946,14 @@ def decodeWordCircuitWprg (ba : ByteArray) : Except String WordCircuit := do
     .error "trailing WPRG linear forms"
   .ok { numWords, inputWords, outputOffset, outputWords, andRows, mulRows }
 
-/-- All `WPRG` v1 header counts, CSR offsets, and word indices fit in 32-bit unsigned integers. -/
+/-- Every term's operation has a two-byte `WPRG` tag (no `rsm`, `ShiftOp.InWprg`). -/
+def WordCircuit.InWprg (c : WordCircuit) : Prop :=
+  ∀ lin ∈ c.allLins, ∀ t ∈ lin.terms, t.2.InWprg = true
+
+instance (c : WordCircuit) : Decidable c.InWprg := by unfold WordCircuit.InWprg; infer_instance
+
+/-- All `WPRG` v1 header counts, CSR offsets, and word indices fit in 32-bit unsigned integers,
+and every term has a two-byte tag. -/
 def WordCircuit.FitsU32 (c : WordCircuit) : Prop :=
   c.numWords < 2 ^ 32 ∧
   c.inputWords < 2 ^ 32 ∧
@@ -2931,7 +2962,9 @@ def WordCircuit.FitsU32 (c : WordCircuit) : Prop :=
   c.andRows.length < 2 ^ 32 ∧
   c.mulRows.length < 2 ^ 32 ∧
   totalTermCount c.allLins < 2 ^ 32 ∧
-  ∀ lin ∈ c.allLins, ∀ t ∈ lin.terms, t.1 < 2 ^ 32
+  (∀ lin ∈ c.allLins, ∀ t ∈ lin.terms, t.1 < 2 ^ 32) ∧
+  c.InWprg
+
 
 /-- The seven size counters of `FitsU32`: everything but its clause over every term. -/
 def WordCircuit.CountersFit (c : WordCircuit) : Prop :=
@@ -2946,7 +2979,7 @@ instance (c : WordCircuit) : Decidable c.CountersFit := by
 theorem WordCircuit.fitsU32_of_counters (c : WordCircuit) (h : c.CountersFit)
     (hb : ∀ lin ∈ c.allLins, lin.Bounded c.numWords) : c.FitsU32 :=
   ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2.1, h.2.2.2.2.2.2,
-    fun lin hl t ht => Nat.lt_trans (hb lin hl t ht) h.1⟩
+    fun lin hl t ht => Nat.lt_trans (hb lin hl t ht).1 h.1, fun lin hl t ht => (hb lin hl t ht).2⟩
 
 theorem emitCopyOutputs_bounded (outs : Array Nat) : ∀ (js : List Nat) (st : WBuild),
     (∀ j ∈ js, outs.getD j 0 < st.nextWord) → st.Bounded → (emitCopyOutputs outs js st).Bounded
@@ -3575,15 +3608,17 @@ private theorem decodeTermsRange_eq (ba : ByteArray) (termsBase baseIdx : Nat) :
         readU32LE ba pos = ts[j].1 ∧
         ba.get! (pos + 4) = ts[j].2.encodeTag.1 ∧
         ba.get! (pos + 5) = ts[j].2.encodeTag.2) →
+      (∀ t ∈ ts, t.2.InWprg = true) →
       decodeTermsRange ba termsBase baseIdx ts.length = .ok ts
-  | [], _ => rfl
-  | t :: ts, h => by
+  | [], _, _ => rfl
+  | t :: ts, h, hw => by
     have ⟨h0, h1, h2⟩ := h 0 (Nat.zero_lt_succ _)
     simp only [Nat.add_zero, List.getElem_cons_zero] at h0 h1 h2
-    have htag := ShiftOp.decodeTag_encodeTag t.2
+    have htag := ShiftOp.decodeTag_encodeTag t.2 (hw t (List.mem_cons_self ..))
     have hrest := decodeTermsRange_eq ba termsBase (baseIdx + 1) ts (fun j hj => by
       have := h (j + 1) (Nat.succ_lt_succ hj)
       simpa [Nat.add_assoc, Nat.add_comm 1 j] using this)
+      (fun u hu => hw u (List.mem_cons_of_mem _ hu))
     simp only [List.length_cons, decodeTermsRange, h0, h1, h2]
     dsimp only at htag
     rw [htag]
@@ -3599,19 +3634,20 @@ private theorem decodeLinsAux_eq (ba : ByteArray) (constsBase offsetsBase termsB
         readU32LE ba pos = lins[i].terms[j].1 ∧
         ba.get! (pos + 4) = lins[i].terms[j].2.encodeTag.1 ∧
         ba.get! (pos + 5) = lins[i].terms[j].2.encodeTag.2) →
+      (∀ lin ∈ lins, ∀ t ∈ lin.terms, t.2.InWprg = true) →
       decodeLinsAux ba constsBase offsetsBase termsBase (totalTermCount lins) k rem =
         .ok (lins.drop k)
-  | k, 0, hkr, _, _, _ => by
+  | k, 0, hkr, _, _, _, _ => by
     rw [List.drop_eq_nil_of_le (by omega)]; rfl
-  | k, rem + 1, hkr, hc, ho, ht => by
+  | k, rem + 1, hkr, hc, ho, ht, hw => by
     have hk : k < lins.length := by omega
     have hs0 := ho k (by omega)
     have hs1 := ho (k + 1) (by omega)
     have hsucc := prefixTermSum_succ lins k hk
     have hle := prefixTermSum_le_total lins (k + 1) (by omega)
     have hterms := decodeTermsRange_eq ba termsBase (prefixTermSum lins k) lins[k].terms
-      (fun j hj => ht k hk j hj)
-    have hih := decodeLinsAux_eq ba constsBase offsetsBase termsBase lins (k + 1) rem (by omega) hc ho ht
+      (fun j hj => ht k hk j hj) (hw _ (List.getElem_mem hk))
+    have hih := decodeLinsAux_eq ba constsBase offsetsBase termsBase lins (k + 1) rem (by omega) hc ho ht hw
     simp only [decodeLinsAux, hc k hk, hs0, hs1, hsucc]
     have hcond : (prefixTermSum lins k + lins[k].terms.length < prefixTermSum lins k ||
         totalTermCount lins < prefixTermSum lins k + lins[k].terms.length) = false := by
@@ -3653,7 +3689,7 @@ private theorem allLins_length (c : WordCircuit) :
 /-- **Exact `WPRG` v1 binary roundtrip theorem (`decodeWordCircuitWprg_encode`).** -/
 theorem decodeWordCircuitWprg_encode (c : WordCircuit) (hfit : c.FitsU32) :
     decodeWordCircuitWprg (encodeWordCircuitWprg c) = .ok c := by
-  obtain ⟨hNW, hIW, hOO, hOW, hAR, hMR, hTT, hTerms⟩ := hfit
+  obtain ⟨hNW, hIW, hOO, hOW, hAR, hMR, hTT, hTerms, hWprg⟩ := hfit
   let lins := c.allLins
   let tot := totalTermCount lins
   let b0 := wprgMagic
@@ -3746,7 +3782,7 @@ theorem decodeWordCircuitWprg_encode (c : WordCircuit) (hfit : c.FitsU32) :
     rw [hs10, hs9, hs8]
   have hDecodeLins := decodeLinsAux_eq ba 36 (36 + 8 * lins.length)
     (36 + 8 * lins.length + 4 * (lins.length + 1)) lins 0 lins.length (Nat.zero_add _)
-    hConsts hOffsets (fun i hi j hj => by rw [← hb10sz]; exact hgetBa i hi j hj)
+    hConsts hOffsets (fun i hi j hj => by rw [← hb10sz]; exact hgetBa i hi j hj) hWprg
   have hOff0 : readU32LE ba (36 + 8 * lins.length) = 0 := by
     simpa [prefixTermSum] using hOffsets 0 (Nat.zero_le _)
   have hOffEnd : readU32LE ba (36 + 8 * lins.length + 4 * lins.length) = tot := by

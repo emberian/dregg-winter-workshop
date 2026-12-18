@@ -128,9 +128,7 @@ def rdMany {α : Type} (p : Parser α) : Nat → Parser (List α)
 
 def rdTerm : Parser (Nat × SlabShiftOp) := fun s =>
   (rdU32 s).bind fun (idx, s) =>
-    match s with
-    | tag :: amt :: s => (SlabShiftOp.ofPair? tag amt).bind fun op => some ((idx, op), s)
-    | _ => none
+    (SlabShiftOp.read? s).bind fun (op, s) => some ((idx, op), s)
 
 def rdLin : Parser SlabLin := fun s =>
   (rdU64 s).bind fun (c, s) =>
@@ -243,7 +241,7 @@ def u64Bytes (w : BitVec 64) : List UInt8 :=
   u32Bytes (w.toNat % 4294967296) ++ u32Bytes (w.toNat / 4294967296)
 
 def termBytes (t : Nat × SlabShiftOp) : List UInt8 :=
-  u32Bytes t.1 ++ [t.2.toPair.1, t.2.toPair.2]
+  u32Bytes t.1 ++ t.2.bytes
 
 def linBytes (lin : SlabLin) : List UInt8 :=
   u64Bytes lin.constWord ++ u32Bytes lin.terms.length ++ lin.terms.flatMap termBytes
@@ -312,8 +310,9 @@ theorem toL_encodeSlabLin (buf : ByteArray) (lin : SlabLin) :
   · simp [linBytes, toL_pushU64, toL_pushU32, List.append_assoc]
   · intro acc t
     rcases t with ⟨idx, op⟩
-    cases op <;>
-      simp [termBytes, SlabShiftOp.toPair, toL_push, toL_pushU32, List.append_assoc]
+    simp only [termBytes, toL_pushU32, List.append_assoc]
+    rw [toL_foldl (fun b => [b]) (fun acc b => toL_push acc b)]
+    simp [toL_pushU32]
 
 theorem toL_magic : toL (ByteArray.mk #[0x53, 0x4C, 0x42, 0x43]) = u32Bytes 1128418387 := by
   decide
@@ -392,15 +391,11 @@ theorem rdMany_enc {α : Type} (p : Parser α) (g : α → List UInt8) (l : List
     have ih' := ih (fun b hb => h b (List.mem_cons_of_mem _ hb))
     simp [rdMany, List.flatMap_cons, List.append_assoc, ha, ih']
 
-theorem ofPair_toPair (op : SlabShiftOp) :
-    SlabShiftOp.ofPair? op.toPair.1 op.toPair.2 = some op := by
-  cases op <;> first | rfl | simp [SlabShiftOp.toPair, SlabShiftOp.ofPair?]
-
 theorem rdTerm_enc (t : Nat × SlabShiftOp) (h : t.1 < 2 ^ 32) (rest : List UInt8) :
     rdTerm (termBytes t ++ rest) = some (t, rest) := by
   rcases t with ⟨idx, op⟩
   have h' : idx < 2 ^ 32 := h
-  simp [rdTerm, termBytes, List.append_assoc, rdU32_enc _ _ h', ofPair_toPair]
+  simp [rdTerm, termBytes, List.append_assoc, rdU32_enc _ _ h', SlabShiftOp.read?_bytes]
 
 theorem rdLin_enc (lin : SlabLin) (h : lin.FitsU32) (rest : List UInt8) :
     rdLin (linBytes lin ++ rest) = some (lin, rest) := by

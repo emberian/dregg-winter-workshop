@@ -319,14 +319,17 @@ theorem pack_slab (op : SlabShiftOp) :
     simpa using this
   cases op with
   | id => rfl
-  | sll s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.toPair] using key' 1 s (by decide)
-  | srl s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.toPair] using key' 2 s (by decide)
-  | sar s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.toPair] using key' 3 s (by decide)
-  | rotr32 s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.toPair] using key' 4 s (by decide)
-  | rotr64 s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.toPair] using key' 5 s (by decide)
-  | sll32 s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.toPair] using key' 6 s (by decide)
-  | srl32 s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.toPair] using key' 7 s (by decide)
-  | sll16 s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.toPair] using key' 16 s (by decide)
+  | sll s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.pack, Nat.mul_comm] using key' 1 s (by decide)
+  | srl s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.pack, Nat.mul_comm] using key' 2 s (by decide)
+  | sar s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.pack, Nat.mul_comm] using key' 3 s (by decide)
+  | rotr32 s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.pack, Nat.mul_comm] using key' 4 s (by decide)
+  | rotr64 s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.pack, Nat.mul_comm] using key' 5 s (by decide)
+  | sll32 s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.pack, Nat.mul_comm] using key' 6 s (by decide)
+  | srl32 s => simpa [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp, SlabShiftOp.pack, Nat.mul_comm] using key' 7 s (by decide)
+  | rsm r a m =>
+    simp only [slabShiftToWord, ShiftOp.pack, Dsig.Compiler.SlabCall.packOp]
+    have := SlabShiftOp.pack_rsm_lt r a m
+    simp only [UInt32.toNat_ofNat']; omega
 
 theorem slotTermsW_form (k s0 : Nat) (refs : List BlockRef) : ∀ ts : List (Nat × SlabShiftOp),
     (slotTermsW k s0 refs ts).map (List.map fun t => (t.1, t.2.pack.toNat)) =

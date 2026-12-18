@@ -37,145 +37,14 @@ open Dreggference.Evm.NativePaymentSound Dreggference.Evm.P3Linear Dreggference.
 
 /-! ## Bits of a shifted word -/
 
-/-- The bit of `x` that bit `b` of `op.eval x` copies, if any. -/
-def opBit : SlabShiftOp → Nat → Option Nat
-  | .id, b => some b
-  | .sll s, b => if s.toNat ≤ b then some (b - s.toNat) else none
-  | .srl s, b => if s.toNat + b < 64 then some (s.toNat + b) else none
-  | .sar s, b => some (if min s.toNat 63 + b < 64 then min s.toNat 63 + b else 63)
-  | .rotr64 s, b => some ((b + s.toNat % 64 % 64) % 64)
-  | .rotr32 s, b => some (if b < 32 then (b + s.toNat % 32) % 32 else 32 + (b - 32 + s.toNat % 32) % 32)
-  | .sll32 s, b =>
-    if s.toNat < 32 ∧ s.toNat ≤ b % 32 then some (b - s.toNat) else none
-  | .srl32 s, b =>
-    if s.toNat + b % 32 < 32 then some (s.toNat + b) else none
-  | .sll16 s, b =>
-    if s.toNat < 16 ∧ s.toNat ≤ b % 16 then some (b - s.toNat) else none
+/-- The bit of `x` that bit `b` of `op.eval x` copies, if any (`SlabShiftOp.src`). -/
+abbrev opBit : SlabShiftOp → Nat → Option Nat := SlabShiftOp.src
 
 theorem opBit_lt (op : SlabShiftOp) (b : Nat) (hb : b < 64) (s : Nat) (h : opBit op b = some s) :
-    s < 64 := by
-  cases op <;> simp only [opBit] at h
-  · cases h; exact hb
-  all_goals first
-    | (split at h <;> first | (cases h; omega) | cases h)
-    | (cases h; split <;> omega)
-    | (cases h; omega)
+    s < 64 := op.src_lt b hb s h
 
 theorem opBit_eval (op : SlabShiftOp) (x : BitVec 64) (b : Nat) (hb : b < 64) :
-    (op.eval x).getLsbD b = (opBit op b).elim false x.getLsbD := by
-  cases op with
-  | id => rfl
-  | sll s =>
-    simp only [SlabShiftOp.eval, opBit]
-    by_cases big : s.toNat ≥ 64
-    · rw [ite_eq_left big, ite_eq_right (show ¬ s.toNat ≤ b by omega)]
-      simp
-    · rw [ite_eq_right big, BitVec.getLsbD_shiftLeft]
-      by_cases le : s.toNat ≤ b
-      · rw [ite_eq_left le]
-        simp [hb, show ¬ b < s.toNat by omega]
-      · rw [ite_eq_right le]
-        simp [show b < s.toNat by omega]
-  | srl s =>
-    simp only [SlabShiftOp.eval, opBit]
-    by_cases big : s.toNat ≥ 64
-    · rw [ite_eq_left big, ite_eq_right (show ¬ s.toNat + b < 64 by omega)]
-      simp
-    · rw [ite_eq_right big, BitVec.getLsbD_ushiftRight]
-      by_cases lt : s.toNat + b < 64
-      · rw [ite_eq_left lt]
-        rfl
-      · rw [ite_eq_right lt]
-        exact BitVec.getLsbD_of_ge _ _ (by omega)
-  | sar s =>
-    simp only [SlabShiftOp.eval, opBit, Option.elim]
-    rw [BitVec.getLsbD_sshiftRight, BitVec.msb_eq_getLsbD_last]
-    simp only [show ¬ 64 ≤ b by omega, decide_false, Bool.not_false, Bool.true_and]
-    split <;> rfl
-  | rotr64 s =>
-    simp only [opBit, Option.elim]
-    rw [eval_rotr64, rotr_bit _ _ _ hb]
-  | rotr32 s =>
-    simp only [SlabShiftOp.eval, opBit, Option.elim]
-    rw [BitVec.append_eq, BitVec.getLsbD_append]
-    by_cases lo : b < 32
-    · simp only [lo, ite_true, BitVec.getLsbD_rotateRight, BitVec.getLsbD_extractLsb']
-      have m : s.toNat % 32 % 32 = s.toNat % 32 := Nat.mod_mod _ _
-      rw [m]
-      split
-      · simp only [show s.toNat % 32 + b < 32 by omega, decide_true, Bool.true_and, Nat.zero_add]
-        congr 1
-        omega
-      · simp only [show b - (32 - s.toNat % 32) < 32 by omega, decide_true, Bool.true_and,
-          Nat.zero_add]
-        congr 1
-        omega
-    · simp only [lo, ite_false, BitVec.getLsbD_rotateRight, BitVec.getLsbD_extractLsb']
-      have m : s.toNat % 32 % 32 = s.toNat % 32 := Nat.mod_mod _ _
-      rw [m]
-      split
-      · simp only [show s.toNat % 32 + (b - 32) < 32 by omega, decide_true, Bool.true_and]
-        congr 1
-        omega
-      · simp only [show b - 32 < 32 by omega, show b - 32 - (32 - s.toNat % 32) < 32 by omega,
-          decide_true, Bool.true_and]
-        congr 1
-        omega
-  | sll32 s =>
-    simp only [SlabShiftOp.eval, opBit]
-    by_cases big : s.toNat ≥ 32
-    · rw [ite_eq_left big, ite_eq_right (show ¬ (s.toNat < 32 ∧ s.toNat ≤ b % 32) by omega)]
-      simp
-    · rw [ite_eq_right big, BitVec.append_eq, BitVec.getLsbD_append]
-      by_cases lo : b < 32
-      · simp only [lo, ite_true, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_extractLsb']
-        by_cases le : s.toNat ≤ b % 32
-        · rw [ite_eq_left ⟨by omega, le⟩]
-          simp [show ¬ b < s.toNat by omega, show b - s.toNat < 32 by omega]
-        · rw [ite_eq_right (fun h => le h.2)]
-          simp [show b < s.toNat by omega]
-      · simp only [lo, ite_false, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_extractLsb']
-        by_cases le : s.toNat ≤ b % 32
-        · rw [ite_eq_left ⟨by omega, le⟩]
-          simp only [show b - 32 < 32 by omega, show ¬ b - 32 < s.toNat by omega,
-            show b - 32 - s.toNat < 32 by omega, decide_true, decide_false, Bool.not_false,
-            Bool.true_and, Option.elim]
-          congr 1
-          omega
-        · rw [ite_eq_right (fun h => le h.2)]
-          simp [show b - 32 < s.toNat by omega]
-  | srl32 s =>
-    simp only [SlabShiftOp.eval, opBit]
-    by_cases big : s.toNat ≥ 32
-    · rw [ite_eq_left big, ite_eq_right (show ¬ s.toNat + b % 32 < 32 by omega)]
-      simp
-    · rw [ite_eq_right big, BitVec.append_eq, BitVec.getLsbD_append]
-      by_cases lo : b < 32
-      · simp only [lo, ite_true, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_extractLsb']
-        by_cases lt : s.toNat + b % 32 < 32
-        · rw [ite_eq_left lt]
-          simp [show s.toNat + b < 32 by omega]
-        · rw [ite_eq_right lt]
-          simp [show ¬ s.toNat + b < 32 by omega]
-      · simp only [lo, ite_false, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_extractLsb']
-        by_cases lt : s.toNat + b % 32 < 32
-        · rw [ite_eq_left lt]
-          simp only [show s.toNat + (b - 32) < 32 by omega, decide_true, Bool.true_and,
-            Option.elim]
-          congr 1
-          omega
-        · rw [ite_eq_right lt]
-          simp [show ¬ s.toNat + (b - 32) < 32 by omega]
-  | sll16 s =>
-    by_cases small : s.toNat < 16
-    · rw [SlabShiftOp.sll16_getLsbD s small x b hb]
-      simp only [opBit]
-      by_cases le : s.toNat ≤ b % 16
-      · simp [le, small]
-      · simp [le]
-    · simp only [SlabShiftOp.eval, opBit, show s.toNat ≥ 16 by omega, ↓reduceIte,
-        show ¬ (s.toNat < 16 ∧ s.toNat ≤ b % 16) by omega]
-      simp
+    (op.eval x).getLsbD b = (opBit op b).elim false x.getLsbD := op.getLsbD_eval x b hb
 
 /-! ## Bit forms of a row -/
 

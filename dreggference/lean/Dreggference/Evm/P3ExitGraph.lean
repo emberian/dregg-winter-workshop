@@ -396,8 +396,7 @@ def joinMap {α : Type} (f : α → String) (xs : List α) : String := ",".inter
 
 def sideJson (l : SlabLin) : String :=
   "[" ++ toString l.constWord.toNat ++ ",[" ++ joinMap (fun t : Nat × SlabShiftOp =>
-    "[" ++ toString t.1 ++ "," ++ toString t.2.toPair.1.toNat ++ "," ++
-      toString t.2.toPair.2.toNat ++ "]") l.terms ++ "]]"
+    "[" ++ ",".intercalate (toString t.1 :: t.2.bytes.map (toString ·.toNat)) ++ "]") l.terms ++ "]]"
 
 def rowJson (r : SlabAndRow) : String :=
   "[" ++ sideJson r.a ++ "," ++ sideJson r.b ++ "," ++ sideJson r.c ++ "]"

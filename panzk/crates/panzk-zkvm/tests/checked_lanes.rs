@@ -517,17 +517,17 @@ fn lanes_cost() {
 }
 
 /// SLBC term code of a shift (Lean `encodeSlabCircuitSlbc`).
-fn shift_code(op: ShiftOp) -> [u8; 2] {
+fn shift_code(op: ShiftOp) -> Vec<u8> {
     match op {
-        ShiftOp::Id => [0, 0],
-        ShiftOp::Sll(s) => [1, s],
-        ShiftOp::Srl(s) => [2, s],
-        ShiftOp::Sar(s) => [3, s],
-        ShiftOp::Rotr32(s) => [4, s],
-        ShiftOp::Rotr64(s) => [5, s],
-        ShiftOp::Sll32(s) => [6, s],
-        ShiftOp::Srl32(s) => [7, s],
-        ShiftOp::Sll16(s) => [16, s],
+        ShiftOp::Id => vec![0, 0],
+        ShiftOp::Sll(s) => vec![1, s],
+        ShiftOp::Srl(s) => vec![2, s],
+        ShiftOp::Sar(s) => vec![3, s],
+        ShiftOp::Rotr32(s) => vec![4, s],
+        ShiftOp::Rotr64(s) => vec![5, s],
+        ShiftOp::Sll32(s) => vec![6, s],
+        ShiftOp::Srl32(s) => vec![7, s],
+        ShiftOp::Rsm { rot, ash, mask } => vec![0x80, rot, ash, mask.k, mask.start, mask.lenm1],
         ShiftOp::LaneRot32 { .. } => panic!("no SLBC code for {op:?}"),
     }
 }

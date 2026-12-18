@@ -362,7 +362,7 @@ impl WordRowsEval {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::word_ops::{ShiftOp, UniformWordBlock, WordLin, brute_word_weights};
+    use crate::word_ops::{MaskCode, ShiftOp, UniformWordBlock, WordLin, brute_word_weights};
     use dsig_binfield::GF2_64;
     use dsig_field::rng::XofRng;
 
@@ -382,7 +382,11 @@ mod tests {
             6 => ShiftOp::Sll32(s % 33),
             7 => ShiftOp::Srl32(s % 33),
             8 => ShiftOp::LaneRot32 { src_hi: s & 1 == 1, dst_hi: s & 2 == 2, rotr: s, sll1: s & 4 == 4 },
-            9 => ShiftOp::Sll16(s % 17),
+            9 => ShiftOp::Rsm {
+                rot: s % 64,
+                ash: (s / 3) % 64,
+                mask: MaskCode { k: s % 7, start: (s % 7) % (1 << (s % 7)), lenm1: (s / 7) % (1 << (s % 7)) },
+            },
             _ => ShiftOp::Rotr64(63),
         }
     }

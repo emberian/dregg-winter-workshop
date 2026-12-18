@@ -37,25 +37,19 @@ set_option autoImplicit false
 
 /-! ## Shift codes -/
 
-/-- `ShiftOp::pack` of `dsig_slab::word_ops`: the tag, and the amount from bit 8. -/
-def packOp (op : SlabShiftOp) : Nat := op.toPair.1.toNat + op.toPair.2.toNat * 256
+/-- `ShiftOp::pack` of `dsig_slab::word_ops` (`SlabShiftOp.pack`). -/
+def packOp (op : SlabShiftOp) : Nat := op.pack
 
 /-- The shift a packed code names (zero for a code that names none). -/
 def slabOps (n : Nat) (x : UInt64) : UInt64 :=
-  match SlabShiftOp.ofPair? (UInt8.ofNat (n % 256)) (UInt8.ofNat (n / 256)) with
+  match SlabShiftOp.unpack? n with
   | some op => ⟨op.eval x.toBitVec⟩
   | none => 0
 
-theorem ofPair_toPair (op : SlabShiftOp) : SlabShiftOp.ofPair? op.toPair.1 op.toPair.2 = some op := by
-  cases op <;> rfl
-
 theorem slabOps_pack (op : SlabShiftOp) (x : UInt64) :
     slabOps (packOp op) x = ⟨op.eval x.toBitVec⟩ := by
-  have h1 : op.toPair.1.toNat < 256 := op.toPair.1.toNat_lt
-  have h2 : (op.toPair.1.toNat + op.toPair.2.toNat * 256) % 256 = op.toPair.1.toNat := by omega
-  have h3 : (op.toPair.1.toNat + op.toPair.2.toNat * 256) / 256 = op.toPair.2.toNat := by omega
   unfold slabOps packOp
-  rw [h2, h3, UInt8.ofNat_toNat, UInt8.ofNat_toNat, ofPair_toPair]
+  rw [SlabShiftOp.unpack?_pack]
 
 /-! ## Rows -/
 

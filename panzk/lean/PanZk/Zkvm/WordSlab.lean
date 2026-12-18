@@ -38,7 +38,7 @@ def shiftToSlab? : ShiftOp → Option SlabShiftOp
   | .sll32 s => some (.sll32 s)
   | .srl32 s => some (.srl32 s)
   | .laneRot32 .. => none
-  | .sll16 s => some (.sll16 s)
+  | .rsm r a m => some (.rsm r a m)
 
 theorem shiftToSlab?_inv {op : ShiftOp} {s : SlabShiftOp} (h : shiftToSlab? op = some s) :
     slabShiftToWord s = op := by

@@ -792,15 +792,15 @@ def wprgOffsets : List SlabLin → Nat → List Nat
   | l :: ls, off => (off + l.terms.length) :: wprgOffsets ls (off + l.terms.length)
 
 def pushWprgTerm (acc : ByteArray) (t : Nat × SlabShiftOp) : ByteArray :=
-  let pr := t.2.toPair
-  ((pushU32LE acc t.1).push pr.1).push pr.2
+  t.2.bytes.foldl ByteArray.push (pushU32LE acc t.1)
 
 /-- `WPRG` v1 bytes (little-endian) of a circuit's `andRows`:
 - `[0..4]` `"WPRG"`, then `u32`: version `1`, `numWords`, `inputWords`, `outputOffset`,
   `outputWords`, `andRows.length`, mul rows `0`, total terms (36 bytes);
 - `3 * rows` `u64` constants in row order, sides `a, b, c`;
 - `3 * rows + 1` `u32` cumulative term offsets starting at `0`;
-- each term as `u32` word index, `u8` tag, `u8` argument (`SlabShiftOp.toPair`).
+- each term as `u32` word index, `u8` tag, `u8` argument (`SlabShiftOp.bytes`; an `rsm` term has
+  no two-byte tag and the decoders refuse its tag `0x80`).
 
 `mulRows`, `shoutReads` and `blocks` are not written. -/
 def encodeSlabCircuitWprg (c : SlabCircuit) (inputWords outputOffset outputWords : Nat) :

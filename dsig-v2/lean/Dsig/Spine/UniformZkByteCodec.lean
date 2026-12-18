@@ -403,23 +403,9 @@ def constBitSum (w : BitVec 64) (eqRJ : Array E) : E :=
   let v := w.toNat
   (List.range 64).foldl (fun acc j => if v.testBit j then add acc (eqRJ.getD j zero) else acc) zero
 
-def shiftSrcBit (op : SlabShiftOp) (dst : Nat) : Option Nat :=
-  match op with
-  | .id => some dst
-  | .sll s => if dst ≥ s.toNat then some (dst - s.toNat) else none
-  | .srl s => if dst + s.toNat < 64 then some (dst + s.toNat) else none
-  | .sar s => some (min (dst + min s.toNat 63) 63)
-  | .rotr32 s =>
-    let half := if dst ≥ 32 then 32 else 0
-    some (half + ((dst % 32) + (s.toNat % 32)) % 32)
-  | .rotr64 s => some ((dst + s.toNat % 64) % 64)
-  | .sll32 s =>
-    let lane := dst % 32
-    if lane ≥ s.toNat then some ((if dst ≥ 32 then 32 else 0) + lane - s.toNat) else none
-  | .srl32 s =>
-    let lane := dst % 32
-    if lane + s.toNat < 32 then some ((if dst ≥ 32 then 32 else 0) + lane + s.toNat) else none
-  | .sll16 s => if dst % 16 ≥ s.toNat then some (dst - s.toNat) else none
+/-- The bit of a term's word that destination bit `dst` reads (`SlabShiftOp.src`, proved to be
+what `SlabShiftOp.eval` does by `SlabShiftOp.getLsbD_eval`). -/
+def shiftSrcBit (op : SlabShiftOp) (dst : Nat) : Option Nat := op.src dst
 
 def shiftBilinear (op : SlabShiftOp) (eqRJ eqRhoJ : Array E) : E :=
   (List.range 64).foldl (fun acc dst =>
