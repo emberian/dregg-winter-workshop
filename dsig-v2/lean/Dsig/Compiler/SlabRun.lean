@@ -988,12 +988,15 @@ def Circuit.divisions (c : Circuit) : Array (Nat × Nat × Nat × Nat) := Id.run
     | _, _ => pure ()
   return out
 
-/-- An order of definitions from the words `inputs`: passes over the rows, the multiplication rows,
-the divisions and the call instances, taking each row with one unknown word that it defines or
-carries, each multiplication row and division whose operands are known, and each instance whose
-inputs are known, until a pass adds nothing. Its output is checked by `Circuit.runOk`, not
-trusted. -/
+/-- An order of definitions from the words `inputs`, found by a work list: each row, call instance,
+multiplication row and division waits on its distinct unknown words, and each word lists who reads
+it. When a word becomes known its readers' counts drop; a row with one unknown word that it
+defines or carries, or two that are a carry word and its mask (`mcarryStep`), and an instance,
+multiplication row or division whose operands are known, is taken. Every row, instance and word is
+visited a bounded number of times, so millions of rows are scheduled in one sweep. Its output is
+checked by `Circuit.runOk` (`runOkFast`), not trusted. -/
 def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
+  let n := c.base.numWords
   -- every row: the flat rows, then each block's instance rows, with where it came from
   let mut rows : Array (SlabAndRow × Option (Nat × Nat × Nat)) := c.base.andRows.toArray.map (·, none)
   let mut bk := 0
@@ -1005,103 +1008,128 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
         j := j + 1
     bk := bk + 1
   let insts := c.instances
+  let muls := c.base.mulRows.toArray
+  let divs := c.divisions
+  let nR := rows.size
+  let nI := insts.size
+  let nM := muls.size
+  let total := nR + nI + nM + divs.size
   -- the mask rows `⟨d, M, m⟩`, by `(d, m)`
   let mut masks : Std.HashMap (Nat × Nat) Nat := {}
-  for idx in [0:rows.size] do
+  for idx in [0:nR] do
     let r := rows[idx]!.1
     if r.b.terms.isEmpty then
       match bareWord? r.a, bareWord? r.c with
       | some d, some m => if !masks.contains (d, m) then masks := masks.insert (d, m) idx
       | _, _ => pure ()
-  let mut known : Array Bool := Array.replicate c.base.numWords false
+  -- the distinct words each item reads
+  let mut waits : Array (Array Nat) := Array.mkEmpty total
+  for (r, _) in rows do waits := waits.push (rowWords r).eraseDups.toArray
+  for (_, _, _, ins, _) in insts do waits := waits.push ins.eraseDups.toArray
+  for m in muls do waits := waits.push (linWords m.lhs ++ linWords m.rhs).eraseDups.toArray
+  for (_, _, nn, dd) in divs do waits := waits.push [nn, dd].eraseDups.toArray
+  -- who reads each word, as offsets into one array
+  let mut off : Array Nat := Array.replicate (n + 1) 0
+  for ws in waits do
+    for x in ws do
+      if x < n then off := off.modify (x + 1) (· + 1)
+  for x in [0:n] do off := off.set! (x + 1) (off[x + 1]! + off[x]!)
+  let mut cur := off
+  let mut readers : Array Nat := Array.replicate (off[n]!) 0
+  for id in [0:total] do
+    for x in waits[id]! do
+      if x < n then
+        let p := cur[x]!
+        readers := readers.set! p id
+        cur := cur.set! x (p + 1)
+  let mut known : Array Bool := Array.replicate n false
   for i in inputs do
-    known := known.set! i true
-  let mut rowDone : Array Bool := Array.replicate rows.size false
-  let mut instDone : Array Bool := Array.replicate insts.size false
-  let muls := c.base.mulRows.toArray
-  let divs := c.divisions
-  let mut mulDone : Array Bool := Array.replicate muls.size false
-  let mut divDone : Array Bool := Array.replicate divs.size false
+    if i < n then known := known.set! i true
+  let mut unk : Array Nat := Array.mkEmpty total
+  for ws in waits do
+    unk := unk.push (ws.foldl (fun a x => if known.getD x false then a else a + 1) 0)
+  -- a row is worth a look with at most two unknown words, anything else with none
+  let ready := fun (id u : Nat) => if id < nR then decide (u ≤ 2) else u == 0
+  let mut queue : Array Nat := #[]
+  for id in [0:total] do
+    if ready id unk[id]! then queue := queue.push id
+  let mut done : Array Bool := Array.replicate total false
   let mut defs : Array Def := #[]
-  let mut progress := true
-  let mut fuel := rows.size + insts.size + muls.size + divs.size + 1
-  while progress && fuel > 0 do
-    progress := false
+  let mut head := 0
+  let mut fuel := 4 * (total + readers.size) + 4
+  while head < queue.size && fuel > 0 do
     fuel := fuel - 1
-    for idx in [0:rows.size] do
-      if !rowDone[idx]! then
-        let (r, src) := rows[idx]!
-        match (rowWords r).filter fun i => !(known.getD i false) with
-        | [] => rowDone := rowDone.set! idx true
-        | dst :: rest =>
-          if rest.all (· == dst) then
-            if rowDefines dst r then
-              defs := defs.push (match src with
-                | none => .row dst idx
-                | some (k, i, j) => .brow dst k i j)
-              known := known.set! dst true
-              rowDone := rowDone.set! idx true
-              progress := true
-            else if (carryStep dst r).wf then
-              defs := defs.push (match src with
-                | none => .carry dst idx
-                | some (k, i, j) => .bcarry dst k i j)
-              known := known.set! dst true
-              rowDone := rowDone.set! idx true
-              progress := true
-          else
-            -- two unknown words: a carry row whose carry in is its own masked carries
-            match r.c.terms with
-            | [(d, _), (m, _)] =>
-              if d != m && (dst :: rest).all (fun i => i == d || i == m) then
-                match masks[(d, m)]? with
-                | some mi =>
-                  let (rm, msrc) := rows[mi]!
-                  let def? : Option Def := match src, msrc with
-                    | none, none => some (.mcarry d m idx mi)
-                    | some (k, i, j), some (k', i', jm) =>
-                      if k == k' && i == i' then some (.bmcarry d m k i j jm) else none
-                    | _, _ => none
-                  match def? with
-                  | some df =>
-                    if (mcarryStep d m r rm).wf then
-                      defs := defs.push df
-                      known := known.set! d true
-                      progress := true
-                  | none => pure ()
-                | none => pure ()
-            | _ => pure ()
-    for idx in [0:muls.size] do
-      if !mulDone[idx]! then
-        let r := muls[idx]!
-        match mulOut r with
-        | some (lo, hi) =>
-          if known.getD lo false && known.getD hi false then mulDone := mulDone.set! idx true
-          else if mulDefines lo hi r &&
-              (linWords r.lhs ++ linWords r.rhs).all (fun i => known.getD i false) then
-            defs := defs.push (.mul idx)
-            known := (known.set! lo true).set! hi true
-            mulDone := mulDone.set! idx true
-            progress := true
-        | none => mulDone := mulDone.set! idx true
-    for j in [0:divs.size] do
-      if !divDone[j]! then
-        let (q, r, n, d) := divs[j]!
-        if known.getD n false && known.getD d false then
-          if !(known.getD q false && known.getD r false) then
-            defs := defs.push (.div q r n d)
-            known := (known.set! q true).set! r true
-            progress := true
-          divDone := divDone.set! j true
-    for j in [0:insts.size] do
-      if !instDone[j]! then
-        let (k, f, r, ins, outs) := insts[j]!
-        if ins.all (fun i => known.getD i false) then
-          defs := defs.push (.call k f r)
-          for o in outs do
-            known := known.set! o true
-          instDone := instDone.set! j true
-          progress := true
+    let id := queue[head]!
+    head := head + 1
+    if done[id]! then continue
+    let mut newly : List Nat := []
+    if id < nR then
+      let (r, src) := rows[id]!
+      match (waits[id]!).toList.filter fun i => !(known.getD i false) with
+      | [] => done := done.set! id true
+      | [dst] =>
+        if rowDefines dst r then
+          defs := defs.push (match src with
+            | none => .row dst id
+            | some (k, i, j) => .brow dst k i j)
+          newly := [dst]
+          done := done.set! id true
+        else if (carryStep dst r).wf then
+          defs := defs.push (match src with
+            | none => .carry dst id
+            | some (k, i, j) => .bcarry dst k i j)
+          newly := [dst]
+          done := done.set! id true
+      | [u, v] =>
+        -- a carry row whose carry in is its own masked carries
+        match r.c.terms with
+        | [(d, _), (m, _)] =>
+          if (u == d && v == m) || (u == m && v == d) then
+            match masks[(d, m)]? with
+            | some mi =>
+              let (rm, msrc) := rows[mi]!
+              let def? : Option Def := match src, msrc with
+                | none, none => some (.mcarry d m id mi)
+                | some (k, i, j), some (k', i', jm) =>
+                  if k == k' && i == i' then some (.bmcarry d m k i j jm) else none
+                | _, _ => none
+              match def? with
+              | some df =>
+                if (mcarryStep d m r rm).wf then
+                  defs := defs.push df
+                  newly := [d]
+              | none => pure ()
+            | none => pure ()
+        | _ => pure ()
+      | _ => pure ()
+    else if id < nR + nI then
+      let (k, f, r, _, outs) := insts[id - nR]!
+      defs := defs.push (.call k f r)
+      newly := outs
+      done := done.set! id true
+    else if id < nR + nI + nM then
+      let r := muls[id - nR - nI]!
+      match mulOut r with
+      | some (lo, hi) =>
+        if !(known.getD lo false && known.getD hi false) && mulDefines lo hi r then
+          defs := defs.push (.mul (id - nR - nI))
+          newly := [lo, hi]
+      | none => pure ()
+      done := done.set! id true
+    else
+      let (q, r, nn, dd) := divs[id - nR - nI - nM]!
+      if !(known.getD q false && known.getD r false) then
+        defs := defs.push (.div q r nn dd)
+        newly := [q, r]
+      done := done.set! id true
+    for x in newly do
+      if x < n && !known[x]! then
+        known := known.set! x true
+        for p in [off[x]!:off[x + 1]!] do
+          let j := readers[p]!
+          let u := unk[j]! - 1
+          unk := unk.set! j u
+          if !done[j]! && ready j u then queue := queue.push j
   return defs.toList
 
 private def runDemoBlock : UniformRowBlock :=
