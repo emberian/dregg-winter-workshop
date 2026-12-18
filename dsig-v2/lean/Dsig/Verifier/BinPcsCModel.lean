@@ -36,8 +36,8 @@ open Dsig.BinField Dsig.Piop CommRingOps
 open Dsig.ConcreteSecurity.BinPcsPlan (Row)
 open Dsig.Emit.Duplex (Permutation)
 
-/-- `GF(2^320)` as the handles of the evaluation of `words` and `pf`. -/
-def V (_ : List Nat) (_ : Proof) : Type := E
+/-- `GF(2^320)` as the handles of the evaluation of `words`, `pf` and the claims. -/
+def V (_ : List Nat) (_ : Proof) (_ : List (List E × E)) : Type := E
 
 /-- The model's token. -/
 structure Tok where
@@ -77,8 +77,15 @@ def pwordM (pf : Proof) (k i : UInt64) : UInt64 :=
   else if k = 2 then UInt64.ofNat (leNat (((pf.roots.getD (i.toNat / 8) []).drop (8 * (i.toNat % 8))).take 8))
   else 0
 
+/-- `claim k i` at the claims `claims`. -/
+def claimM (claims : List (List E × E)) (k i : UInt64) : UInt64 :=
+  if k = 0 then UInt64.ofNat claims.length
+  else if k = 1 then UInt64.ofNat (claims.getD i.toNat ([], zero)).1.length
+  else 0
+
 /-- **The model instance.** -/
-instance instModel [Permutation] (words : List Nat) (pf : Proof) : Ops (V words pf) Tok where
+instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E)) :
+    Ops (V words pf claims) Tok where
   zero := (zero : E)
   one := (one : E)
   word i := UInt64.ofNat (words.getD i.toNat 0)
@@ -97,6 +104,7 @@ instance instModel [Permutation] (words : List Nat) (pf : Proof) : Ops (V words 
   drawWord t := { t with tr := t.tr.drawWord.2, last := UInt64.ofNat t.tr.drawWord.1 }
   drawn t := t.last
   assertZero t h := { t with ok := t.ok && decide ((show E from h) = zero) }
+  claim := claimM claims
 
 /-! ## The row the statement names -/
 
@@ -106,6 +114,7 @@ def rowOk (r : Row) : Bool :=
     && decide (r.finalVars ≤ r.bitVars - 6) && decide (r.folds.length ≤ 64) && r.folds.all (· ≤ 64)
     && decide (r.folds.headD 0 ≤ r.bitVars - 6 + r.logInvRate)
     && decide (r.bitVars - 6 + r.logInvRate - r.folds.headD 0 < 64) && decide (r.queries < 2 ^ 24)
+    && decide (r.finalVars ≤ 32) && decide (r.powBits ≤ 63) && decide (1 ≤ r.folds.length)
 
 structure RowOk (r : Row) : Prop where
   bv6 : 6 ≤ r.bitVars
@@ -117,11 +126,14 @@ structure RowOk (r : Row) : Prop where
   f0 : r.folds.headD 0 ≤ r.bitVars - 6 + r.logInvRate
   bits : r.bitVars - 6 + r.logInvRate - r.folds.headD 0 < 64
   q : r.queries < 2 ^ 24
+  fv32 : r.finalVars ≤ 32
+  pow : r.powBits ≤ 63
+  nst1 : 1 ≤ r.folds.length
 
 theorem RowOk.of {r : Row} (h : rowOk r = true) : RowOk r := by
   simp only [rowOk, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩ := h
-  exact ⟨h1, h2, h3, h4, h5, fun k hk => by simpa using h6 k hk, h7, h8, h9⟩
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩ := h
+  exact ⟨h1, h2, h3, h4, h5, fun k hk => by simpa using h6 k hk, h7, h8, h9, h10, h11, h12⟩
 
 /-- Every row a descriptor may name has `rowOk`. -/
 theorem descriptorRows_rowOk : descriptorRows.all rowOk = true := by decide +kernel
@@ -133,6 +145,7 @@ variable (ms : MerkleSuite) (r : Row)
 theorem dw_1 : (descriptorWords ms r).getD 1 0 = r.bitVars := rfl
 theorem dw_2 : (descriptorWords ms r).getD 2 0 = r.logInvRate := rfl
 theorem dw_3 : (descriptorWords ms r).getD 3 0 = r.queries := rfl
+theorem dw_5 : (descriptorWords ms r).getD 5 0 = r.powBits := rfl
 theorem dw_6 : (descriptorWords ms r).getD 6 0 = r.finalVars := rfl
 theorem dw_7 : (descriptorWords ms r).getD 7 0 = 2 * ms.keccakBit + 4 * widthCode ms.db := rfl
 theorem dw_9 : (descriptorWords ms r).getD 9 0 = r.folds.length := rfl
@@ -145,8 +158,8 @@ end words
 variable [Permutation]
 
 /-- The statement's word `i` at the model, as a `UInt64`. -/
-theorem rd_model (words : List Nat) (pf : Proof) (i : UInt64) :
-    rd (V words pf) i = UInt64.ofNat (words.getD i.toNat 0) := rfl
+theorem rd_model (words : List Nat) (pf : Proof) (claims : List (List E × E)) (i : UInt64) :
+    rd (V words pf claims) i = UInt64.ofNat (words.getD i.toNat 0) := rfl
 
 omit [Permutation] in
 theorem toNat_ofNat_lt {n : Nat} (h : n < 2 ^ 64) : (UInt64.ofNat n).toNat = n := by
@@ -154,10 +167,10 @@ theorem toNat_ofNat_lt {n : Nat} (h : n < 2 ^ 64) : (UInt64.ofNat n).toNat = n :
 
 section row
 
-variable (ms : MerkleSuite) (r : Row) (pf : Proof) (hr : RowOk r)
+variable (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E)) (hr : RowOk r)
 include hr
 
-local notation "W" => V (descriptorWords ms r) pf
+local notation "W" => V (descriptorWords ms r) pf claims
 
 theorem bitVars_model : (bitVars W).toNat = r.bitVars := by
   show (UInt64.ofNat ((descriptorWords ms r).getD 1 0)).toNat = _
@@ -175,6 +188,10 @@ theorem finalVars_model : (finalVars W).toNat = r.finalVars := by
   show (UInt64.ofNat ((descriptorWords ms r).getD 6 0)).toNat = _
   rw [dw_6]; exact toNat_ofNat_lt (by have := hr.fv; have := hr.bv70; omega)
 
+theorem powBits_model : (powBits W).toNat = r.powBits := by
+  show (UInt64.ofNat ((descriptorWords ms r).getD 5 0)).toNat = _
+  rw [dw_5]; exact toNat_ofNat_lt (by have := hr.pow; omega)
+
 theorem nStages_model : (nStages W).toNat = r.folds.length := by
   show (UInt64.ofNat ((descriptorWords ms r).getD 9 0)).toNat = _
   rw [dw_9]; exact toNat_ofNat_lt (by have := hr.nst; omega)
@@ -191,24 +208,24 @@ theorem fold_model (j : UInt64) (hj : j.toNat < 2 ^ 32) : (fold W j).toNat = r.f
   omega
 
 theorem wordVars_model : (BinPcsC.wordVars W).toNat = r.bitVars - 6 := by
-  have h := bitVars_model ms r pf hr
+  have h := bitVars_model ms r pf claims hr
   rw [BinPcsC.wordVars, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [h]; simpa using hr.bv6)), h]
   rfl
 
 theorem totalFolds_model : (BinPcsC.totalFolds W).toNat = r.wordVars - r.finalVars := by
-  have h := wordVars_model ms r pf hr
-  have h' := finalVars_model ms r pf hr
+  have h := wordVars_model ms r pf claims hr
+  have h' := finalVars_model ms r pf claims hr
   rw [BinPcsC.totalFolds, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [h, h']; exact hr.fv)), h, h']
   rfl
 
 theorem d0_model : (BinPcsC.d0 W).toNat = r.bitVars - 6 + r.logInvRate := by
-  rw [BinPcsC.d0, UInt64.toNat_add, wordVars_model ms r pf hr, logInvRate_model ms r pf hr]
+  rw [BinPcsC.d0, UInt64.toNat_add, wordVars_model ms r pf claims hr, logInvRate_model ms r pf claims hr]
   have := hr.bv70; have := hr.lir
   exact Nat.mod_eq_of_lt (by omega)
 
 theorem queryBits_model : (queryBits W).toNat = d0 r - r.folds.headD 0 := by
-  have h0 := fold_model ms r pf hr 0 (by decide)
-  have hd := d0_model ms r pf hr
+  have h0 := fold_model ms r pf claims hr 0 (by decide)
+  have hd := d0_model ms r pf claims hr
   have hf : r.folds.getD (0 : UInt64).toNat 0 = r.folds.headD 0 := by cases r.folds <;> rfl
   rw [hf] at h0
   rw [queryBits, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [h0, hd]; exact hr.f0)), h0, hd]
@@ -217,8 +234,8 @@ theorem queryBits_model : (queryBits W).toNat = d0 r - r.folds.headD 0 := by
 end row
 
 /-- The digest width the suite word names is the suite's. -/
-theorem widthOf_model (ms : MerkleSuite) (r : Row) (pf : Proof) (hdb : ms.db ∈ digestWidths) :
-    (digestBytes (V (descriptorWords ms r) pf)).toNat = ms.db := by
+theorem widthOf_model (ms : MerkleSuite) (r : Row) (pf : Proof) (claims : List (List E × E)) (hdb : ms.db ∈ digestWidths) :
+    (digestBytes (V (descriptorWords ms r) pf claims)).toNat = ms.db := by
   unfold digestBytes widthOf
   rw [rd_model]
   show (if (UInt64.ofNat ((descriptorWords ms r).getD 7 0) >>> 2 == 1) = true then (32 : UInt64) else
