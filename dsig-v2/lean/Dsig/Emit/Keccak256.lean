@@ -8,30 +8,11 @@ import Dsig.Emit.Duplex
 over it at rate `136` with the original Keccak padding (`0x01`, then `0x80` at the rate's last
 byte), squeezed to `32` bytes: the `keccak256` of `dsig_field::keccak` and the EVM's `SHA3` opcode.
 It is `Duplex.spongeWith` at that permutation and domain byte, the sponge `TurboSHAKE256` uses at
-`keccakP12`.
+`keccakP12`. Both are defined in `Dsig.Emit.Duplex`, where the hash instance `Permutation.keccak`
+names `keccak256` as its Keccak-256; this module checks them against `cast keccak`.
 -/
 
 namespace Dsig.Emit
-
-/-- Keccak-f[1600]: rounds `0 .. 11`, then `keccakP12` (rounds `12 .. 23`). -/
-def keccakF1600 (s0 : KeccakState) : KeccakState :=
-  let s1  := keccakRound s0  0x0000000000000001
-  let s2  := keccakRound s1  0x0000000000008082
-  let s3  := keccakRound s2  0x800000000000808A
-  let s4  := keccakRound s3  0x8000000080008000
-  let s5  := keccakRound s4  0x000000000000808B
-  let s6  := keccakRound s5  0x0000000080000001
-  let s7  := keccakRound s6  0x8000000080008081
-  let s8  := keccakRound s7  0x8000000000008009
-  let s9  := keccakRound s8  0x000000000000008A
-  let s10 := keccakRound s9  0x0000000000000088
-  let s11 := keccakRound s10 0x0000000080008009
-  let s12 := keccakRound s11 0x000000008000000A
-  keccakP12 s12
-
-/-- Keccak-256: the sponge over `keccakF1600` at rate `136`, domain byte `0x01`, `32` bytes out. -/
-def keccak256 (bytes : List UInt8) : List UInt8 :=
-  Duplex.spongeWith keccakF1600 bytes 0x01 32
 
 /-- The empty message and `"abc"`. -/
 example : keccak256 [] =

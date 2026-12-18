@@ -113,27 +113,63 @@ theorem spongeWith_keccakP12 : spongeWith keccakP12 = turboShake256List := by
   funext bytes dom outLen
   simp only [spongeWith, turboShake256List, absorbWith_keccakP12, squeezeWith_keccakP12]
 
-/-- The permutation the duplex and the Merkle hashes call, and the sponge hash over it. -/
+/-- Keccak-f[1600]: rounds `0 .. 11`, then `keccakP12` (rounds `12 .. 23`). -/
+def _root_.Dsig.Emit.keccakF1600 (s0 : KeccakState) : KeccakState :=
+  let s1  := keccakRound s0  0x0000000000000001
+  let s2  := keccakRound s1  0x0000000000008082
+  let s3  := keccakRound s2  0x800000000000808A
+  let s4  := keccakRound s3  0x8000000080008000
+  let s5  := keccakRound s4  0x000000000000808B
+  let s6  := keccakRound s5  0x0000000080000001
+  let s7  := keccakRound s6  0x8000000080008081
+  let s8  := keccakRound s7  0x8000000000008009
+  let s9  := keccakRound s8  0x000000000000008A
+  let s10 := keccakRound s9  0x0000000000000088
+  let s11 := keccakRound s10 0x0000000080008009
+  let s12 := keccakRound s11 0x000000008000000A
+  keccakP12 s12
+
+/-- Keccak-256: the sponge over `keccakF1600` at rate `136`, domain byte `0x01`, `32` bytes out. -/
+def _root_.Dsig.Emit.keccak256 (bytes : List UInt8) : List UInt8 :=
+  spongeWith keccakF1600 bytes 0x01 32
+
+/-- The hashes the binary proof system calls: the permutation the duplex and the TurboSHAKE256
+Merkle trees call and the sponge hash over it, and the Keccak-256 the chain transcript
+(`Dsig.Emit.KeccakChain`) and the Keccak Merkle suite call. -/
 class Permutation where
   perm : KeccakState → KeccakState
   sponge : List UInt8 → UInt8 → Nat → List UInt8
   sponge_eq : sponge = spongeWith perm
+  /-- Keccak-256 (`keccak256` when deployed; any function of byte strings in a random-oracle
+  statement, `Permutation.ofOracle`). -/
+  hash : List UInt8 → List UInt8
 
 /-- The deployed permutation: `Keccak-p[1600, 12]`, its sponge `TurboSHAKE256`. -/
-instance Permutation.keccak : Permutation := ⟨keccakP12, turboShake256List, spongeWith_keccakP12.symm⟩
+instance Permutation.keccak : Permutation :=
+  ⟨keccakP12, turboShake256List, spongeWith_keccakP12.symm, Dsig.Emit.keccak256⟩
 
 /-- The duplex and the hashes over a permutation `p`. -/
-@[instance_reducible] def Permutation.of (p : KeccakState → KeccakState) : Permutation := ⟨p, spongeWith p, rfl⟩
+@[instance_reducible] def Permutation.of (p : KeccakState → KeccakState) : Permutation :=
+  ⟨p, spongeWith p, rfl, Dsig.Emit.keccak256⟩
+
+/-- The hashes over a permutation `p` with `h` as Keccak-256: a statement over a random oracle
+takes `h` uniformly. -/
+@[instance_reducible] def Permutation.ofOracle (p : KeccakState → KeccakState)
+    (h : List UInt8 → List UInt8) : Permutation :=
+  ⟨p, spongeWith p, rfl, h⟩
+
+/-- The deployed instance's Keccak-256 is `keccak256`. -/
+@[simp] theorem keccak_hash : @Permutation.hash Permutation.keccak = Dsig.Emit.keccak256 := rfl
 
 theorem keccak_eq_of : Permutation.keccak = Permutation.of keccakP12 := by
-  have ext : ∀ a b : Permutation, a.perm = b.perm → a.sponge = b.sponge → a = b := by
-    intro a b h1 h2
-    rcases a with ⟨p1, s1, e1⟩
-    rcases b with ⟨p2, s2, e2⟩
-    simp only at h1 h2
-    subst h1 h2
+  have ext : ∀ a b : Permutation, a.perm = b.perm → a.sponge = b.sponge → a.hash = b.hash → a = b := by
+    intro a b h1 h2 h3
+    rcases a with ⟨p1, s1, e1, k1⟩
+    rcases b with ⟨p2, s2, e2, k2⟩
+    simp only at h1 h2 h3
+    subst h1 h2 h3
     rfl
-  exact ext _ _ rfl spongeWith_keccakP12.symm
+  exact ext _ _ rfl spongeWith_keccakP12.symm rfl
 
 /-! ## The duplex -/
 

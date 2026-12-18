@@ -423,7 +423,7 @@ theorem knode_hash (G : Nat → UInt8) {t l i : Nat} (ht : val G 128 = t) (hl : 
     rd_upd_prefix _ _ _ _ (by rw [word_length]; omega),
     show 448 + 26 = 474 from rfl, show (64 : Nat) = 32 + 32 from rfl, rd_split,
     rd_upd_apart _ _ _ _ _ (by rw [word_length]; omega), rd_upd_word, rd_upd_word, w64, w96,
-    ht, hl, hi, word_hdrW ht' hl' hi', word_keccak, hashNode, keccakDigest, ite_eq_left (by decide),
+    ht, hl, hi, word_hdrW ht' hl' hi', word_keccak, hashNode, keccakDigest, Dsig.Emit.Duplex.keccak_hash, ite_eq_left (by decide),
     keccak256_take, List.take_left' (keccakHeader_length _ _ _ _ _)]
 
 /-! ## Selector dispatch -/
@@ -768,7 +768,7 @@ theorem leaf_hash (cd : Bytes) (F : Nat → UInt8) {t i p L : Nat} (ht : val F 1
     rd_upd_apart _ _ _ _ _ (by omega), rd_upd_prefix _ _ _ _ (by rw [word_length]; omega),
     show 448 + 26 = 474 from rfl, rd_upd_prefix _ _ _ _ (by rw [sliceD_length]),
     List.take_of_length_le (show (cd.sliceD p L 0).length ≤ L by rw [sliceD_length]), ht, hi, word_lhdW ht' hi', word_keccak, hashLeaf,
-    keccakDigest, ite_eq_left (by decide), keccak256_take,
+    keccakDigest, Dsig.Emit.Duplex.keccak_hash, ite_eq_left (by decide), keccak256_take,
     List.take_left' (keccakHeader_length _ _ _ _ _)]
 
 end Args
