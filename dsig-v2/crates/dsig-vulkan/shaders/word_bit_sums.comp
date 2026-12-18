@@ -1,0 +1,181 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+// The 729 sums of a packed zerocheck region before its six bit rounds (dsig_slab::word_ops's
+// bit_round_sums): for every point v of {0, 1, inf}^6 of the six bit variables,
+//   acc[v] = sum_row e(row) (A_v(row) B_v(row) + C_v(row)),
+// where X_v(row) is the bit polynomial of the row's 64-bit word X at v (at an inf coordinate the
+// sum of its two halves for A and B, zero for C) and e(row) = lo[row mod |lo|] hi[row / |lo|],
+// zero on the rows whose bit (row mod 2^period_log) of the live mask is clear.
+//
+// A workgroup takes the rows of one high index h (|lo| >= 64 rows, 64 at a time). For 64 rows the
+// three words' bit planes (bit j of the 64 rows) come from one ballot a bit; X_v is the XOR of the
+// planes the 0/1 digits of v select, over every value of its inf digits; the 64 rows' low weights
+// go into 16 split tables of 16 sums (rows 4n .. 4n + 3), and a v's sum is 16 lookups under its
+// mask. Each invocation keeps the sums of three points (v = t, t + 256, t + 512) and multiplies
+// them by hi[h] once at the end, 32 points a subgroup bitsliced; the products go out by atomicXor.
+//
+// Bindings: 0 words (A rows, B rows, then C rows, two uint a word), 1 factors (lo, hi: ten uint a
+// BinExt; then the live mask, two uint a word), 2 out (729 BinExt, zeroed).
+// Push: rows, log2 |lo|, flags (bit 0: a C side; bit 1: a live mask; bits 8..: period_log), 0.
+
+#include "include/binext_bitsliced.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufWords { uint words[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufFactors { uint factors[]; };
+layout(std430, set = 0, binding = 2) buffer BufOut { uint out_v[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint lo_log;
+    uint flags;
+    uint unused;
+} pc;
+
+const uint TERN = 729u;
+
+// planes[side][bit][half]: bit `bit` of the 64 rows' words of `side` (rows 32 half .. 32 half + 31).
+shared uint planes[3u * 64u * 2u];
+// tab[n][x][limb]: the sum of the low weights of rows 4n + k for the set bits k of x.
+shared uint tab[16u * 16u * 10u];
+
+bool live_row(uint row) {
+    if ((pc.flags & 2u) == 0u) return true;
+    uint period_log = pc.flags >> 8u;
+    uint i = row & ((1u << period_log) - 1u);
+    uint lo_len = 1u << pc.lo_log;
+    uint hi_len = pc.rows >> pc.lo_log;
+    uint at = 10u * (lo_len + hi_len) + 2u * (i >> 6u) + ((i >> 5u) & 1u);
+    return ((factors[at] >> (i & 31u)) & 1u) != 0u;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lid = gl_SubgroupInvocationID;
+    uint sg = t >> 5u;
+    uint lo_len = 1u << pc.lo_log;
+    uint lo_mask = lo_len - 1u;
+    uint n_hi = pc.rows >> pc.lo_log;
+    bool has_c = (pc.flags & 1u) != 0u;
+
+    // The points this invocation keeps: the 0/1 digits as a bit index and the inf digits as a mask.
+    uint base[3], free_bits[3];
+    [[unroll]] for (uint i = 0u; i < 3u; ++i) {
+        uint v = t + 256u * i;
+        uint b = 0u, f = 0u;
+        for (uint k = 0u; k < 6u; ++k) {
+            uint d = v % 3u;
+            v /= 3u;
+            if (d == 1u) b |= 1u << k;
+            if (d == 2u) f |= 1u << k;
+        }
+        base[i] = b;
+        free_bits[i] = f;
+    }
+
+    for (uint h = gl_WorkGroupID.x; h < n_hi; h += gl_NumWorkGroups.x) {
+        uint acc[3][10];
+        [[unroll]] for (uint i = 0u; i < 3u; ++i) {
+            [[unroll]] for (uint c = 0u; c < 10u; ++c) acc[i][c] = 0u;
+        }
+        for (uint g = 0u; g < lo_len; g += 64u) {
+            uint r0 = h * lo_len + g;
+            barrier();
+            // Bit planes: subgroups 0..5 hold 32 rows of one side each.
+            if (sg < 6u) {
+                uint side = sg >> 1u;
+                uint hf = sg & 1u;
+                uint row = r0 + 32u * hf + lid;
+                uint w_lo = 0u, w_hi = 0u;
+                if (side < 2u || has_c) {
+                    uint at = 2u * (side * pc.rows + row);
+                    w_lo = words[at];
+                    w_hi = words[at + 1u];
+                }
+                for (uint j = 0u; j < 64u; ++j) {
+                    uint bit = j < 32u ? (w_lo >> j) & 1u : (w_hi >> (j - 32u)) & 1u;
+                    uint plane = subgroupBallot(bit != 0u).x;
+                    if (lid == (j & 31u)) planes[(side * 64u + j) * 2u + hf] = plane;
+                }
+            }
+            // Split tables of the 64 rows' low weights: entry t = (n, x).
+            {
+                uint n = t >> 4u;
+                uint x = t & 15u;
+                uint s[10];
+                [[unroll]] for (uint c = 0u; c < 10u; ++c) s[c] = 0u;
+                for (uint k = 0u; k < 4u; ++k) {
+                    uint row = r0 + 4u * n + k;
+                    if (((x >> k) & 1u) != 0u && live_row(row)) {
+                        uint at = 10u * (row & lo_mask);
+                        [[unroll]] for (uint c = 0u; c < 10u; ++c) s[c] ^= factors[at + c];
+                    }
+                }
+                [[unroll]] for (uint c = 0u; c < 10u; ++c) tab[t * 10u + c] = s[c];
+            }
+            barrier();
+            [[unroll]] for (uint i = 0u; i < 3u; ++i) {
+                if (t + 256u * i >= TERN) continue;
+                uint f = free_bits[i];
+                uint a_lo = 0u, a_hi = 0u, b_lo = 0u, b_hi = 0u;
+                uint s = 0u;
+                for (;;) {
+                    uint x = base[i] | s;
+                    a_lo ^= planes[x * 2u];
+                    a_hi ^= planes[x * 2u + 1u];
+                    b_lo ^= planes[(64u + x) * 2u];
+                    b_hi ^= planes[(64u + x) * 2u + 1u];
+                    s = (s - f) & f;
+                    if (s == 0u) break;
+                }
+                uint m_lo = a_lo & b_lo, m_hi = a_hi & b_hi;
+                if (f == 0u && has_c) {
+                    m_lo ^= planes[(128u + base[i]) * 2u];
+                    m_hi ^= planes[(128u + base[i]) * 2u + 1u];
+                }
+                if ((m_lo | m_hi) == 0u) continue;
+                [[unroll]] for (uint n = 0u; n < 16u; ++n) {
+                    uint nib = n < 8u ? (m_lo >> (4u * n)) & 15u : (m_hi >> (4u * (n - 8u))) & 15u;
+                    if (nib != 0u) {
+                        uint at = ((n << 4u) | nib) * 10u;
+                        [[unroll]] for (uint c = 0u; c < 10u; ++c) acc[i][c] ^= tab[at + c];
+                    }
+                }
+            }
+        }
+        // acc times hi[h], 32 points a subgroup bitsliced, then out.
+        uint r_lo[5], r_hi[5];
+        uint hat = 10u * (lo_len + h);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            r_lo[c] = factors[hat + 2u * c];
+            r_hi[c] = factors[hat + 2u * c + 1u];
+        }
+        [[unroll]] for (uint i = 0u; i < 3u; ++i) {
+            uint v = t + 256u * i;
+            uint pl[5], ph[5];
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                pl[c] = acc[i][2u * c];
+                ph[c] = acc[i][2u * c + 1u];
+            }
+            bs_transpose_binext(pl, ph);
+            uint ol[5], oh[5];
+            bs_binext_mul_scalar(pl, ph, r_lo, r_hi, ol, oh);
+            bs_transpose_binext(ol, oh);
+            if (v < TERN) {
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    if (ol[c] != 0u) atomicXor(out_v[v * 10u + 2u * c], ol[c]);
+                    if (oh[c] != 0u) atomicXor(out_v[v * 10u + 2u * c + 1u], oh[c]);
+                }
+            }
+        }
+    }
+}

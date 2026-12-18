@@ -21,7 +21,7 @@ pub use dsig_vulkan;
 pub use dsig_vulkan::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 pub use dsig_vulkan::pointer_link::{MAX_POINTER_LINK_CHUNKS, POINTER_LINK_ROW_CPU_TAIL, PointerLinkRowStats};
 pub use dsig_vulkan::service::{
-    GpuClient, GpuService, Pending, ServiceDenseSumcheck, ServicePointerLinkRowSumcheck, ServiceSkip, ServiceWiringBlocks, ServiceZerocheck,
+    GpuClient, GpuService, Pending, ServiceDenseSumcheck, ServicePointerLinkRowSumcheck, ServiceSkip, ServiceWiringBlocks, ServiceZerocheck, ServiceZerocheckWords,
 };
 pub use dsig_vulkan::skip::SkipTables;
 pub use dsig_vulkan::{Device, TransferStats, VulkanError};
@@ -302,6 +302,24 @@ pub(crate) fn wiring_count(gpu: &mut WiringGpu, slots: &[Option<u32>], n_slots: 
     }
 }
 
+/// A WordAndCo segment's step weights on the device of a scope as one block of entries by shift
+/// ([`dsig_vulkan::wiring::WiringBlocks`], no copy lists): `host` gives the entries by shift and
+/// their factor table; returns the block, kept for its word rounds, and each shift's 64 cross
+/// sums against the segment's `words`. `None` outside a scope and below
+/// [`ZEROCHECK_GPU_MIN_ROWS`] words (`host` is not called).
+pub(crate) fn maybe_word_inner_block(words: &[u64], host: impl FnOnce() -> (Vec<(u32, Vec<u32>)>, Vec<BinExt>)) -> Option<(WiringGpu, PlacedBlock)> {
+    if words.len() < ZEROCHECK_GPU_MIN_ROWS || words.len() > 1 << 26 {
+        return None;
+    }
+    let Backend { client, tail_threshold, auto: false } = backend_for(words.len())? else { return None };
+    let (host, tables) = host();
+    let fail = |e: dsig_vulkan::Error| -> ! { panic!("Vulkan word inner block failed inside try_with_gpu scope: {e}") };
+    let (blocks, _) = ServiceWiringBlocks::touch(&client, None, &[(0, (words.len() * 64 - 1) as u32)]).unwrap_or_else(|e| fail(e));
+    blocks.count(&[Some(0)], 1).unwrap_or_else(|e| fail(e));
+    let placed = blocks.place(vec![BlockPlan { words, host }], &tables).unwrap_or_else(|e| fail(e)).pop().expect("one block");
+    Some((WiringGpu { blocks, tail_threshold, auto: false, lists: false }, placed))
+}
+
 /// Place the packed blocks on the device and return their raw groups and cross sums; `None`
 /// after an automatic session's error.
 pub(crate) fn wiring_place(gpu: &WiringGpu, plans: Vec<BlockPlan<'_>>, tables: &[BinExt]) -> Option<Vec<PlacedBlock>> {
@@ -365,15 +383,42 @@ fn scoped_client() -> Option<GpuClient> {
     ACTIVE_GPU.with(|slot| slot.borrow().as_ref().map(|s| s.client.clone()))
 }
 
-/// Start a GPU zerocheck region from packed words (one a row) at the bit point `eq6`, inside a
-/// scope and from [`ZEROCHECK_GPU_MIN_ROWS`] rows.
-pub(crate) fn maybe_start_zerocheck_words(a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64]) -> Option<ServiceZerocheck> {
+/// Upload a packed zerocheck region's words (one a row a side) inside a scope, from
+/// [`ZEROCHECK_GPU_MIN_ROWS`] rows: for its bit sums and then its session, from the same words.
+pub(crate) fn maybe_upload_zerocheck_words(a: &[u64], b: &[u64], c: &[u64]) -> Option<ServiceZerocheckWords> {
     if a.len() < ZEROCHECK_GPU_MIN_ROWS {
         return None;
     }
     let client = scoped_client()?;
-    let session = ServiceZerocheck::start_words(&client, a, b, c, eq6)
-        .unwrap_or_else(|e| panic!("Vulkan zerocheck start failed inside try_with_gpu scope: {e}"));
+    Some(ServiceZerocheckWords::upload(&client, a, b, c).unwrap_or_else(|e| panic!("Vulkan zerocheck words failed inside try_with_gpu scope: {e}")))
+}
+
+/// A packed region's 729 bit sums on the device that holds its words
+/// ([`dsig_vulkan::zerocheck::ZerocheckWords::bit_sums`]).
+pub(crate) fn zerocheck_bit_sums(words: &ServiceZerocheckWords, lo: &[BinExt], hi: &[BinExt], live: Option<(&[u64], u32)>) -> Vec<BinExt> {
+    let (sums, ms) = words.bit_sums(lo, hi, live).unwrap_or_else(|e| panic!("Vulkan zerocheck bit sums failed inside try_with_gpu scope: {e}"));
+    record_zerocheck_kernel_ms(ms);
+    sums
+}
+
+/// Start a GPU zerocheck region from packed words (one a row) at the bit point `eq6`, inside a
+/// scope and from [`ZEROCHECK_GPU_MIN_ROWS`] rows; from `words` when the device holds them.
+pub(crate) fn maybe_start_zerocheck_words(
+    words: Option<ServiceZerocheckWords>,
+    a: &[u64],
+    b: &[u64],
+    c: &[u64],
+    eq6: &[BinExt; 64],
+) -> Option<ServiceZerocheck> {
+    if a.len() < ZEROCHECK_GPU_MIN_ROWS {
+        return None;
+    }
+    let client = scoped_client()?;
+    let session = match words {
+        Some(words) => words.start(eq6),
+        None => ServiceZerocheck::start_words(&client, a, b, c, eq6),
+    }
+    .unwrap_or_else(|e| panic!("Vulkan zerocheck start failed inside try_with_gpu scope: {e}"));
     record(|s| s.zerocheck_regions += 1);
     Some(session)
 }
@@ -382,7 +427,9 @@ pub(crate) fn maybe_start_zerocheck_words(a: &[u64], b: &[u64], c: &[u64], eq6: 
 /// (`dsig_vulkan::zerocheck::GpuZerocheck::start_words_live`): `factors` gives `eq`'s low and high
 /// factor tables, `live` the mask of period `2^period_log`. The device builds the weight, folds it
 /// with the tables and returns each round's message.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn maybe_start_zerocheck_words_live(
+    words: Option<ServiceZerocheckWords>,
     a: &[u64],
     b: &[u64],
     c: &[u64],
@@ -395,8 +442,11 @@ pub(crate) fn maybe_start_zerocheck_words_live(
         return None;
     }
     let client = scoped_client()?;
-    let session = ServiceZerocheck::start_words_live(&client, a, b, c, eq6, factors(), live, period_log)
-        .unwrap_or_else(|e| panic!("Vulkan zerocheck start failed inside try_with_gpu scope: {e}"));
+    let session = match words {
+        Some(words) => words.start_live(eq6, factors(), live, period_log),
+        None => ServiceZerocheck::start_words_live(&client, a, b, c, eq6, factors(), live, period_log),
+    }
+    .unwrap_or_else(|e| panic!("Vulkan zerocheck start failed inside try_with_gpu scope: {e}"));
     record(|s| s.zerocheck_regions += 1);
     Some(session)
 }

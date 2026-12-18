@@ -61,7 +61,7 @@ use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats, WeightStreams};
 use crate::wiring::{BlockPlan, CopyLists, EntryCounts, PlacedBlock, WiringBlocks};
 use crate::skip::{GpuSkip, SKIP_POINTS, SkipTables};
 use crate::sidecar::{BaseFoldGpuStats, GkrGpuStats, GpuBaseFold, GpuCodeword, GpuGkr};
-use crate::zerocheck::GpuZerocheck;
+use crate::zerocheck::{GpuZerocheck, ZerocheckWords};
 use crate::{Device, DeviceInfo, Error, TransferStats};
 
 type Job = Box<dyn FnOnce(&mut Server) + Send>;
@@ -109,6 +109,7 @@ pub struct Server {
     dense: HashMap<u64, GpuDenseSumcheck<Rc<Device>>>,
     wiring: HashMap<u64, WiringBlocks<Rc<Device>>>,
     zero: HashMap<u64, GpuZerocheck<Rc<Device>>>,
+    zero_words: HashMap<u64, ZerocheckWords<Rc<Device>>>,
     skip: HashMap<u64, GpuSkip<Rc<Device>>>,
     rows: HashMap<u64, GpuPointerLinkRowSumcheck<Rc<Device>>>,
     /// The Keccak GKR kernels' accelerator, made on first use, and the traces it holds.
@@ -229,6 +230,7 @@ impl GpuService {
                     dense: HashMap::new(),
                     wiring: HashMap::new(),
             zero: HashMap::new(),
+            zero_words: HashMap::new(),
                     skip: HashMap::new(),
                     rows: HashMap::new(),
                     keccak_gkr: None,
@@ -981,6 +983,68 @@ impl<T> Pending<T> {
     }
 }
 
+/// A [`ZerocheckWords`] on the service thread: a packed region's words, for its bit sums and then
+/// its session.
+pub struct ServiceZerocheckWords {
+    client: GpuClient,
+    id: u64,
+    rows: usize,
+}
+
+impl ServiceZerocheckWords {
+    /// [`ZerocheckWords::upload`] on the service's device.
+    pub fn upload(client: &GpuClient, a: &[u64], b: &[u64], c: &[u64]) -> Result<Self, Error> {
+        let (la, lb, lc) = (Lent::new(a), Lent::new(b), Lent::new(c));
+        let id = client.call(false, move |s| -> Result<u64, Error> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let words = unsafe { ZerocheckWords::upload(s.dev.clone(), la.get(), lb.get(), lc.get()) }?;
+            let id = s.id();
+            s.zero_words.insert(id, words);
+            Ok(id)
+        })?;
+        Ok(Self { client: client.clone(), id, rows: a.len() })
+    }
+
+    /// [`ZerocheckWords::bit_sums`] on the service's device, and its kernel milliseconds.
+    pub fn bit_sums(&self, lo: &[BinExt], hi: &[BinExt], live: Option<(&[u64], u32)>) -> Result<(Vec<BinExt>, f64), Error> {
+        let (id, lo, hi) = (self.id, Lent::new(lo), Lent::new(hi));
+        let live = live.map(|(m, p)| (Lent::new(m), p));
+        self.client.call(false, move |s| {
+            let words = s.zero_words.get(&id).expect("zerocheck words live");
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let sums = unsafe { words.bit_sums(lo.get(), hi.get(), live.as_ref().map(|(m, p)| (m.get(), *p))) }?;
+            Ok((sums, s.dev.last_kernel_ms().unwrap_or(0.0)))
+        })
+    }
+
+    fn into_session(self, start: impl FnOnce(ZerocheckWords<Rc<Device>>) -> Result<GpuZerocheck<Rc<Device>>, Error> + Send + 'static) -> Result<ServiceZerocheck, Error> {
+        let (words, client, rows) = (self.id, self.client.clone(), self.rows);
+        ServiceZerocheck::start(&client, rows, move |s| start(s.zero_words.remove(&words).expect("zerocheck words live")))
+    }
+
+    /// [`ZerocheckWords::start`] on the service's device.
+    pub fn start(self, eq6: &[BinExt; 64]) -> Result<ServiceZerocheck, Error> {
+        let eq6 = *eq6;
+        self.into_session(move |w| w.start(&eq6))
+    }
+
+    /// [`ZerocheckWords::start_live`] on the service's device.
+    pub fn start_live(self, eq6: &[BinExt; 64], factors: (Vec<BinExt>, Vec<BinExt>), live: &[u64], period_log: u32) -> Result<ServiceZerocheck, Error> {
+        let (eq6, ll) = (*eq6, Lent::new(live));
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        self.into_session(move |w| unsafe { w.start_live(&eq6, (&factors.0, &factors.1), ll.get(), period_log) })
+    }
+}
+
+impl Drop for ServiceZerocheckWords {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.client.post(true, move |s| {
+            s.zero_words.remove(&id);
+        });
+    }
+}
+
 /// A [`GpuZerocheck`] on the service thread, driven round by round from a prover thread: each
 /// round's work is queued without waiting, so the rounds of several regions follow each other on
 /// the device while the prover thread goes on.
@@ -991,9 +1055,9 @@ pub struct ServiceZerocheck {
 }
 
 impl ServiceZerocheck {
-    fn start(client: &GpuClient, len: usize, start: impl FnOnce(Rc<Device>) -> Result<GpuZerocheck<Rc<Device>>, Error> + Send + 'static) -> Result<Self, Error> {
+    fn start(client: &GpuClient, len: usize, start: impl FnOnce(&mut Server) -> Result<GpuZerocheck<Rc<Device>>, Error> + Send + 'static) -> Result<Self, Error> {
         let id = client.call(false, move |s| -> Result<u64, Error> {
-            let session = start(s.dev.clone())?;
+            let session = start(s)?;
             let id = s.id();
             s.zero.insert(id, session);
             Ok(id)
@@ -1005,7 +1069,7 @@ impl ServiceZerocheck {
     pub fn start_words(client: &GpuClient, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64]) -> Result<Self, Error> {
         let (la, lb, lc, eq6) = (Lent::new(a), Lent::new(b), Lent::new(c), *eq6);
         // SAFETY: the lender blocks in `call` until this job has finished.
-        Self::start(client, a.len(), move |dev| unsafe { GpuZerocheck::start_words(dev, la.get(), lb.get(), lc.get(), &eq6) })
+        Self::start(client, a.len(), move |s| unsafe { GpuZerocheck::start_words(s.dev.clone(), la.get(), lb.get(), lc.get(), &eq6) })
     }
 
     fn with<T: Send + 'static>(&self, f: impl FnOnce(&mut GpuZerocheck<Rc<Device>>) -> T + Send + 'static) -> T {
@@ -1046,7 +1110,7 @@ impl ServiceZerocheck {
     pub fn start_words_weighted(client: &GpuClient, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64], e: &[BinExt]) -> Result<Self, Error> {
         let (la, lb, lc, le, eq6) = (Lent::new(a), Lent::new(b), Lent::new(c), Lent::new(e), *eq6);
         // SAFETY: the lender blocks in `call` until this job has finished.
-        Self::start(client, a.len(), move |dev| unsafe { GpuZerocheck::start_words_weighted(dev, la.get(), lb.get(), lc.get(), &eq6, le.get()) })
+        Self::start(client, a.len(), move |s| unsafe { GpuZerocheck::start_words_weighted(s.dev.clone(), la.get(), lb.get(), lc.get(), &eq6, le.get()) })
     }
 
     /// [`GpuZerocheck::start_words_live`] on the service's device.
@@ -1063,8 +1127,8 @@ impl ServiceZerocheck {
     ) -> Result<Self, Error> {
         let (la, lb, lc, ll, eq6) = (Lent::new(a), Lent::new(b), Lent::new(c), Lent::new(live), *eq6);
         // SAFETY: the lender blocks in `call` until this job has finished.
-        Self::start(client, a.len(), move |dev| unsafe {
-            GpuZerocheck::start_words_live(dev, la.get(), lb.get(), lc.get(), &eq6, (&factors.0, &factors.1), ll.get(), period_log)
+        Self::start(client, a.len(), move |s| unsafe {
+            GpuZerocheck::start_words_live(s.dev.clone(), la.get(), lb.get(), lc.get(), &eq6, (&factors.0, &factors.1), ll.get(), period_log)
         })
     }
 
