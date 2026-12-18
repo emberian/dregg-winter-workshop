@@ -136,6 +136,25 @@ theorem mfold_snoc (W : Nat → Bool) (l : List Pos) (p : Pos) :
     mfold W (l ++ [p]) = mstep W (mfold W l) p := by
   simp [mfold, List.foldl_append]
 
+theorem mfold_congr {W W' : Nat → Bool} :
+    ∀ (l : List Pos) (m : MSt), (∀ k, m.k ≤ k → k < m.k + l.length → W k = W' k) →
+      l.foldl (mstep W) m = l.foldl (mstep W') m
+  | [], _, _ => rfl
+  | p :: ps, m, h => by
+    have e : mstep W m p = mstep W' m p := by
+      cases p with
+      | dup _ => rfl
+      | acct _ _ _ _ => simp only [mstep, h m.k (Nat.le_refl _) (by simp)]
+    simp only [List.foldl_cons, e]
+    exact mfold_congr ps _ (fun k h1 h2 => h k (by cases p <;> simp [mstep] at h1 <;> omega)
+      (by cases p <;> simp [mstep] at h2 <;> simp <;> omega))
+
+/-- `Shape.mapped` reads `W` only at the shape's positions. -/
+theorem Shape.mapped_congr (s : Shape) {W W' : Nat → Bool}
+    (h : ∀ k, k < s.accounts.length → W k = W' k) : s.mapped W = s.mapped W' := by
+  unfold Shape.mapped mfold
+  rw [mfold_congr s.accounts _ (fun k _ hk => h k (by simpa using hk))]
+
 /-! ## The serializer's regions -/
 
 /-- The bytes of the input region a descriptor gives, as `Svm.Serialized.inputRegions` reads

@@ -12,10 +12,10 @@ buffer and a region that maps the account's data. trjitt's machine enters such a
 (`run_lowerWrites`, `run_lane`) conclude about runs from it. This file joins those runs to the
 runtime model.
 
-* `Laid`: the facts of the runtime's input regions `MemRel` uses: they start at offset 0 with a
-  writable region, each region's bytes lie inside its reserved range and the input region's
-  4 GiB, and the reserved ranges come in order. `SpaceHolds`: the space holds each region's
-  bytes at its offset. `regionShape`: a region's offset, size and writability.
+* `Laid`, `SpaceHolds`, `regionShape` (`SolanaLift.Path.Mapped`): the facts of the runtime's
+  input regions `MemRel` uses, the space holding each region's bytes at its offset, and a
+  region's offset, size and writability. `serialize_mapped` proves them for every instruction,
+  with the aligned layout's buffer as the space.
 * `space_rel`: `Svm.Program.initState` on those regions, with the runtime's zero stack and heap
   and the ELF's read-only image, is related (`StateRel`) to `spaceVm` of their shape and space.
 * `bpfExecute_return`: a run of trjitt's machine from there to a normal exit makes
@@ -30,12 +30,12 @@ runtime model.
   `Svm.bpfExecute` returning `spaceReturn` of its register 0 and its final cells
   (`finalBytes`, `inputAt_final`). `bpfExecute_fail_of_quietLane`: a satisfied lane of a failing
   path's exit circuit (`exitSpec`) fails the instruction with the lane's exit code.
+* `bpfExecute_fail_of_mappedLane`: the same on mainnet's layout for every instruction of the
+  template's shape, the region facts discharged by `serialize_mapped`.
 
-What is open: the closed form of the runtime's multi-region serialization (which regions and
-bytes `sr.inputRegions` holds as a function of the instruction's shape and its accounts), from
-which `Laid`, `hsh` and `hspace` follow for every input of a shape; the read-back
-`deserializeParameters` after direct mapping in closed form; syscall keys under
-`virtual_address_space_adjustments` (the memory and log keys are proved with it inactive).
+What is open: the read-back `deserializeParameters` after direct mapping in closed form (for
+succeeding paths); syscall keys under `virtual_address_space_adjustments` (the memory and log
+keys are proved with it inactive).
 -/
 
 namespace SolanaLift.Path
@@ -606,5 +606,93 @@ theorem bpfExecute_fail_of_quietLane (invoke : Svm.Invoker) (env : Svm.ExecEnv) 
     (UInt64.ofBitVec (((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64))
     (fun e => hcode (congrArg UInt64.toBitVec e))
     ⟨out, k + 0, hk 0, UInt64.eq_of_toBitVec_eq hr0, cu_sub (by omega) (by omega) (by rw [rel.cu, hc0])⟩
+
+/-! ## On current mainnet's input, for every instruction of a shape -/
+
+/-- The layout feature set of current mainnet: `virtual_address_space_adjustments` and
+    `account_data_direct_mapping` active. -/
+structure Mapped (f : Svm.FeatureSet) : Prop where
+  vas : f.active .virtual_address_space_adjustments = true
+  direct : f.active .account_data_direct_mapping = true
+
+/-- The instruction-data address the runtime passes in r2 on a shape (SIMD-0321). -/
+def r2Of (f : Svm.FeatureSet) (S : Shape) : UInt64 :=
+  UInt64.ofNat (if f.active .provide_instruction_data_offset_in_vm_r2 then
+    Svm.inputRegionStart.toNat + S.ixOff else 0)
+
+set_option maxHeartbeats 1000000 in
+/-- **A failing path, proved as a lane, fails every instruction of its shape on mainnet's
+    input.** `bpfExecute_fail_of_quietLane` with the region facts discharged by
+    `serialize_mapped`: on a feature set with the mapped layout (`fm`), for an instruction whose
+    input has the template's shape `S` (`hS`) and whose program may change the data of the
+    template's accounts (`hW`), the runtime's regions are the template's (`htpl`), laid out as
+    `MemRel` needs, and held by the aligned buffer `legacyBuf`, which is the input space; the
+    lane's public words are the path's atoms on that buffer (`hin`).
+
+    Who discharges the hypotheses: `rc`, `certifyRuntime`; `slots`, the program certificate;
+    `ran`, `hc`, `hL`, computations of the template (the executor, the lowering, the lane form);
+    `htpl`, `hok`, `hknownS`, `hregs`, `hstack`, computations on the template's shape (`decide`
+    on the template); `hs`, `hp`, what the proof system's verifier establishes of the lane; `hin`,
+    `hcode`, the receiver's, of the public words and the transaction's accounts; `fm`, the bank's
+    feature set; `count`, `prog`, `res`, transaction loading; `hS`, `hW`, the instruction's shape
+    and its accounts' owners against the template's; `hheap`, `hcu`, `heapMax`, `hbud`, the
+    invocation. -/
+theorem bpfExecute_fail_of_mappedLane (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
+    (rc : RuntimeCertificate env.features elf) (slots : rc.prog.insns.size = rc.prog.numSlots)
+    {sh : RunShape} {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat}
+    {hints rest : List Bool} {final : Decompile.Sym.St} {conds : List Decompile.Sym.Cond}
+    (ran : Decompile.Sym.run (quietCtx rc.image rc.prog sh known) none (fun _ => false) budget fuel
+      (runSt rc.prog sh gs) hints [] = .ok (.exit final, rest, conds))
+    {c : Dsig.Compiler.SlabCircuit.SlabCircuit}
+    (hc : pathCircuit? (exitSpec rc.prog.version final conds) = some c)
+    {c3 : Dsig.Compiler.SlabCall.Circuit} {forms : List Dsig.Compiler.SlabLinElim.PortForm}
+    {kept : Array Nat} (hL : laneForm c = some (c3, forms, kept))
+    {w f : Nat → BitVec 64} (hs : c3.Sat [] w) {pub : List (BitVec 64)}
+    (hp : forms.map (·.eval w f) = pub ++ [1#64])
+    {S : Shape} {W : Nat → Bool} (htpl : sh.regions = S.mapped W) (hok : sh.ok S.size = true)
+    (hknownS : known = S.known) (hregs : sh.regs = entryRegs (r2Of env.features S))
+    (hstack : sh.stack ≤ Svm.stackMax) (hheap : sh.heap ≤ env.heapSize)
+    (fm : Mapped env.features)
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk : Svm.Pubkey}
+    (count : instr.accounts.size ≤ Svm.maxInstrAccounts) (prog : t.programKey? instr = some pk)
+    (res : Resolves t instr)
+    (hS : Shape.of (.ofFeatures env.features) t instr = S)
+    (hW : ∀ k, k < instr.accounts.size → canChange t instr k = W k)
+    (hin : AtomsHold pub (spaceEnv rc.prog (legacyBuf (.ofFeatures env.features) t instr pk))
+      (exitSpec rc.prog.version final conds).atoms)
+    (hcode : ((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64 ≠ 0#64)
+    (cu : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
+    (hbud : Svm.heapCost env.heapSize + budget ≤ cu) :
+    (Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false).result =
+        .fail (Svm.programError
+          (((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64).toNat) ∧
+      (Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false).cu =
+        cu - Svm.heapCost env.heapSize - final.used := by
+  obtain ⟨sr, ok, mo, addr, -⟩ := serialize_mapped (.ofFeatures env.features) fm.vas fm.direct t instr
+    pk count prog res
+  have hsize : (legacyBuf (.ofFeatures env.features) t instr pk).size = S.size := by
+    rw [legacyBuf_size, hS]
+  have hok' : sh.ok (legacyBuf (.ofFeatures env.features) t instr pk).size = true := by
+    rw [hsize]; exact hok
+  have small := (ok_parts hok).2.2.2.1
+  have hlen : (Shape.of (.ofFeatures env.features) t instr).accounts.length = instr.accounts.size :=
+    posList_length _ _ _
+  have hsh : sh.regions = (sr.inputRegions t instr).map regionShape := by
+    rw [mo.shape, htpl, ← hS]
+    exact Shape.mapped_congr _ (fun k hk => (hW k (by omega)).symm)
+  have hregs' : sh.regs = entryRegs (UInt64.ofNat
+      (if env.features.active .provide_instruction_data_offset_in_vm_r2 then sr.instrDataAddr else 0)) := by
+    rw [hregs, r2Of, addr, ← hS, Shape.ixOff, legacyRecords_size',
+      show 16 + recsSize (Shape.of (.ofFeatures env.features) t instr).accounts =
+        8 + recsSize (posList t instr instr.accounts.size) + 8 by
+          rw [show (Shape.of (.ofFeatures env.features) t instr).accounts =
+            posList t instr instr.accounts.size from rfl]; omega]
+  have hknown : ∀ j v, Decompile.Sym.lookup known j = some v →
+      (legacyBuf (.ofFeatures env.features) t instr pk).get! j = v := by
+    intro j v h
+    rw [hknownS, ← hS] at h
+    exact legacyBuf_known _ t instr pk count prog res j v h
+  exact bpfExecute_fail_of_quietLane invoke env rc slots ran hc hL hs hp ok (mo.laid (by omega)) hsh
+    mo.space hok' hregs' hstack hheap hknown hin hcode cu hcu heapMax hbud
 
 end SolanaLift.Path
