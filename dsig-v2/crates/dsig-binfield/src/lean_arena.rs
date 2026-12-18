@@ -25,7 +25,8 @@
 //!   `i`'s coordinate `j` and value as handles, zero past them;
 //! * `mul`, `add`, `mul_g` (`BinExt::mul_gf64` by a word), `of_g` (`BinExt::from_gf64`), `mul_y`
 //!   make the handle of the value they compute; `bit(h, k)` is bit `k` of `h`'s value
-//!   (`BinExt::bit`, zero from `k = 320`); `gmul` is `GF2_64`'s product of two words.
+//!   (`BinExt::bit`, zero from `k = 320`); `gmul` is `GF2_64`'s product of two words, `ginv`
+//!   its inverse of a word (zero at zero).
 //!
 //! A failed evaluation has no result.
 // The compiled verifier replaces `verify_inner`'s covered path at the switch; until then only
@@ -39,6 +40,10 @@ unsafe extern "C" {
     fn bp_words_ok(cx: u64) -> u64;
     fn bp_coins_bound(cx: u64, t: u64) -> u64;
     fn bp_algebra(cx: u64, t: u64) -> u64;
+    fn bp_tw_table(cx: u64, t: u64) -> u64;
+    fn bp_twiddle(cx: u64, t: u64, tb: u64, step: u64, j: u64) -> u64;
+    fn bp_point(cx: u64, t: u64, tb: u64, step: u64, idx: u64) -> u64;
+    fn bp_sort_queries(cx: u64, t: u64, qb: u64, q: u64) -> u64;
 }
 
 const ZERO_H: u64 = 0;
@@ -58,6 +63,8 @@ pub(crate) struct Arena<'a> {
     failed: bool,
     /// Products in `GF(2^320)` (`mul`), by a `GF(2^64)` word (`mul_g`), and in `GF(2^64)` (`gmul`).
     pub(crate) products: [u64; 3],
+    /// Inverses in `GF(2^64)` (`ginv`).
+    pub(crate) inverses: u64,
 }
 
 impl<'a> Arena<'a> {
@@ -79,6 +86,7 @@ impl<'a> Arena<'a> {
             last: 0,
             failed: false,
             products: [0; 3],
+            inverses: 0,
         }
     }
 
@@ -420,6 +428,13 @@ unsafe extern "C" fn bp_gmul(cx: u64, a: u64, b: u64) -> u64 {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn bp_ginv(cx: u64, a: u64) -> u64 {
+    let ar = unsafe { arena(cx) };
+    ar.inverses += 1;
+    GF2_64(a).inverse().0
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn bp_cpt(cx: u64, i: u64, j: u64) -> u64 {
     unsafe { arena(cx) }.cpt(i, j)
 }
@@ -620,6 +635,71 @@ mod tests {
                 assert!(algebra(&desc, c, p, &mut tl).failed(), "n = {n} {target:?}: a changed {what} is refused");
             }
         }
+    }
+
+    /// The compiled twiddle table (`BinPcsC.twTable`) with `twiddleC` and `pointC` read from it is
+    /// `Subspaces::coset(d0, word_vars + 1)` at every step, and the compiled sort of the drawn
+    /// stage-0 fiber indices (`BinPcsC.sortGo`) is `sort_unstable` then `dedup`, on the coins of
+    /// openings at plan-table shapes and on a list with repeats.
+    #[test]
+    fn compiled_twiddles_and_query_sort_match_the_rust() {
+        for (n, target, k, seed) in [
+            (14usize, BinTarget::Qrom128, 1usize, 21u64),
+            (16, BinTarget::Classical128, 3, 22),
+            (18, BinTarget::Everyday80, 2, 23),
+            (20, BinTarget::Common128, 1, 24),
+        ] {
+            let (params, _comm, claims, proof, start) = honest_case(n, target, k, seed);
+            let desc = params.descriptor_words();
+            let mut tl = start.clone();
+            let mut a = coins_bound(&desc, &claims, &proof, &mut tl);
+            assert!(!a.failed(), "n = {n} {target:?}");
+            let t0 = a.token();
+            let tb = t0 >> 32;
+            // SAFETY: as in `words_ok`.
+            let t1 = a.call(|cx| unsafe { bp_tw_table(cx, t0) });
+            assert!(!a.failed() && t1 == a.token(), "n = {n} {target:?}: the table is pushed");
+            let d0 = params.word_vars + params.log_inv_rate;
+            let steps = params.word_vars + 1;
+            assert_eq!((t1 >> 32) - tb, (steps * (d0 + 1)) as u64);
+            let sub = crate::pcs::Subspaces::coset(d0, steps);
+            let mut rng = SplitMix64::new(seed);
+            for step in 0..steps {
+                let width = d0.saturating_sub(step + 1);
+                for r in 0..24u64 {
+                    let j = if r < 4 { r } else { rng.next_u64() } & ((1u64 << width) - 1);
+                    // SAFETY: as in `words_ok`.
+                    let got = a.call(|cx| unsafe { bp_twiddle(cx, t1, tb, step as u64, j) });
+                    assert_eq!(got, sub.twiddle(step, j as usize).0, "n = {n} step {step} j {j}");
+                    let idx = (j << 1) | (r & 1);
+                    // SAFETY: as in `words_ok`.
+                    let got = a.call(|cx| unsafe { bp_point(cx, t1, tb, step as u64, idx) });
+                    assert_eq!(got, sub.point(step, idx as usize).0, "n = {n} step {step} idx {idx}");
+                }
+            }
+            assert_eq!(a.inverses, steps as u64);
+            let q = params.queries as u64;
+            // SAFETY: as in `words_ok`.
+            let t2 = a.call(|cx| unsafe { bp_sort_queries(cx, t1, 1, q) });
+            assert!(!a.failed() && t2 == a.token());
+            let mut want = a.scratch_words()[1..1 + q as usize].to_vec();
+            want.sort_unstable();
+            want.dedup();
+            assert_eq!(a.scratch_words()[(t1 >> 32) as usize..], want[..], "n = {n} {target:?}: the sorted queries");
+        }
+        // A list with repeats, the largest word the code takes and zero.
+        let params = BinPcsParams::for_target(14, BinTarget::Qrom128).expect("a plan-table shape");
+        let desc = params.descriptor_words();
+        let (_, _, _, proof, start) = honest_case(14, BinTarget::Qrom128, 1, 25);
+        let mut t = start.clone();
+        let mut a = Arena::new(&desc, &[], &proof, &mut t);
+        let list = [7u64, 3, 7, 0, u64::MAX - 1, 3, 12, 0, 7];
+        a.scratch_w.extend_from_slice(&list);
+        let t0 = a.token();
+        // SAFETY: as in `words_ok`.
+        let t1 = a.call(|cx| unsafe { bp_sort_queries(cx, t0, 0, list.len() as u64) });
+        assert!(!a.failed() && t1 == a.token());
+        assert_eq!(a.scratch_words()[list.len()..], [0, 3, 7, 12, u64::MAX - 1]);
     }
 
     /// A descriptor word the code does not take refuses the evaluation before it draws anything.

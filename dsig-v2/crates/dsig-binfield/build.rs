@@ -15,6 +15,10 @@ fn main() {
             ("bp_words_ok", "uint64_t %(uint64_t)"),
             ("bp_coins_bound", "uint64_t %(uint64_t,uint64_t)"),
             ("bp_algebra", "uint64_t %(uint64_t,uint64_t)"),
+            ("bp_tw_table", "uint64_t %(uint64_t,uint64_t)"),
+            ("bp_twiddle", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("bp_point", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("bp_sort_queries", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
         ],
         "binfield_binpcs",
     );
