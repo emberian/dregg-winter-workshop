@@ -274,6 +274,116 @@ theorem receive_sound_full (node pin : Nat → E) (w : UInt64 → UInt64) (P : L
   rw [hq]
   exact hpo.trans hacc.2
 
-#assert_std_axioms skip_strat pos_run vec_app posOut_ret positions_model receive_sound_full
+/-! ## The committed tables' rows hold exactly when every instance's constraints do -/
+
+/-- A part's row variables from the words: `kv - 1 + lp_m - hv`, with `kv ≥ 1` and `hv ≤ lp_m`. -/
+theorem vm_facts (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (m : Nat) (hm : m < nM w) :
+    1 ≤ (ArxC.kvOf (Wd w)).toNat ∧ (ArxC.hvOf (Wd w)).toNat ≤ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat ∧
+      vmOf w m = (ArxC.kvOf (Wd w)).toNat - 1 + (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat -
+        (ArxC.hvOf (Wd w)).toNat := by
+  simp only [ArxC.wordsOk, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, and_assoc] at hok
+  obtain ⟨_, _, _, _, _, _, _, _, _, hkv, _, _, _, _, _, _, hlp⟩ := hok
+  have hkv1 : 1 ≤ (ArxC.kvOf (Wd w)).toNat ∧ (ArxC.kvOf (Wd w)).toNat ≤ 64 := by
+    rw [hkv]; unfold ArxC.maxW
+    have := clog2_le (ArxC.nAdv (Wd w) + ArxC.nOut (Wd w))
+    split
+    · rename_i h; have := UInt64.lt_iff_toNat_lt.1 h; simp at this; omega
+    · simp
+  have h := allW_true _ _ hlp m hm
+  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  have hl : (ArxC.hvOf (Wd w)).toNat ≤ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat := UInt64.le_iff_toNat_le.1 h.1.1
+  have hl40 : (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat ≤ 40 := by simpa using UInt64.le_iff_toNat_le.1 h.1.2
+  refine ⟨hkv1.1, hl, ?_⟩
+  have hk1 : (ArxC.kvOf (Wd w) - 1).toNat = (ArxC.kvOf (Wd w)).toNat - 1 :=
+    UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp; omega))
+  have hsum : (ArxC.kvOf (Wd w) - 1 + ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat =
+      (ArxC.kvOf (Wd w)).toNat - 1 + (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat := by
+    rw [u_add (by rw [hk1]; omega), hk1]
+  unfold vmOf
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [hsum]; omega)), hsum]
+
+/-- From an instance `i`, a constraint `k` and a bit `b` to the zerocheck's row and bit. -/
+theorem idx_fwd (P Q W G i k b : Nat) (hP : 0 < P) (hWQ : W * Q = 64) (hi : i < G * Q) (hk : k < 2 * P)
+    (hb : b < W) :
+    i / Q * P + k / 2 < G * P ∧ 64 * (k % 2) + (i % Q * W + b) < 128 ∧
+      (i / Q * P + k / 2) / P = i / Q ∧ (i / Q * P + k / 2) % P = k / 2 ∧
+      (64 * (k % 2) + (i % Q * W + b)) / 64 = k % 2 ∧ (64 * (k % 2) + (i % Q * W + b)) % 64 / W = i % Q ∧
+      (64 * (k % 2) + (i % Q * W + b)) % 64 % W = b := by
+  have hQ : 0 < Q := Nat.pos_of_ne_zero fun h => by rw [h, Nat.mul_zero] at hWQ; cases hWQ
+  have hW : 0 < W := Nat.pos_of_ne_zero fun h => by rw [h, Nat.zero_mul] at hWQ; cases hWQ
+  have hg : i / Q < G := (Nat.div_lt_iff_lt_mul hQ).2 hi
+  have hk2 : k / 2 < P := (Nat.div_lt_iff_lt_mul (by decide)).2 (by rw [Nat.mul_comm]; exact hk)
+  have hh : i % Q < Q := Nat.mod_lt _ hQ
+  have hA : i % Q * W + b < 64 := by
+    have := Nat.mul_le_mul_right W (show i % Q + 1 ≤ Q by omega)
+    rw [Nat.succ_mul, Nat.mul_comm Q W, hWQ] at this; omega
+  have hx : i / Q * P + k / 2 < G * P := by
+    have := Nat.mul_le_mul_right P (show i / Q + 1 ≤ G by omega)
+    rw [Nat.succ_mul] at this; omega
+  have hd : (i / Q * P + k / 2) / P = i / Q := by
+    rw [Nat.add_comm, Nat.add_mul_div_right _ _ hP, Nat.div_eq_of_lt hk2, Nat.zero_add]
+  have hm : (i / Q * P + k / 2) % P = k / 2 := by
+    rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hk2]
+  have hj1 : (64 * (k % 2) + (i % Q * W + b)) / 64 = k % 2 := by omega
+  have hj2 : (64 * (k % 2) + (i % Q * W + b)) % 64 = i % Q * W + b := by omega
+  refine ⟨hx, by omega, hd, hm, hj1, ?_, ?_⟩
+  · rw [hj2, Nat.add_comm, Nat.add_mul_div_right _ _ hW, Nat.div_eq_of_lt hb, Nat.zero_add]
+  · rw [hj2, Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hb]
+
+/-- From the zerocheck's row `x` and bit `j` to an instance, a constraint and a bit. -/
+theorem idx_bwd (P Q W G x j : Nat) (hP : 0 < P) (hWQ : W * Q = 64) (hx : x < G * P) (hj : j < 128) :
+    x / P * Q + j % 64 / W < G * Q ∧ 2 * (x % P) + j / 64 < 2 * P ∧ j % 64 % W < W := by
+  have hQ : 0 < Q := Nat.pos_of_ne_zero fun h => by rw [h, Nat.mul_zero] at hWQ; cases hWQ
+  have hW : 0 < W := Nat.pos_of_ne_zero fun h => by rw [h, Nat.zero_mul] at hWQ; cases hWQ
+  have hg : x / P < G := (Nat.div_lt_iff_lt_mul hP).2 hx
+  have hh : j % 64 / W < Q := (Nat.div_lt_iff_lt_mul hW).2 (by rw [Nat.mul_comm, hWQ]; omega)
+  have hr : x % P < P := Nat.mod_lt _ hP
+  refine ⟨?_, by omega, Nat.mod_lt _ hW⟩
+  have := Nat.mul_le_mul_right Q (show x / P + 1 ≤ G by omega)
+  rw [Nat.succ_mul] at this; omega
+
+theorem not_xor_iff (u c : Bool) : (!(u ^^ c)) = true ↔ u = c := by
+  cases u <;> cases c <;> decide
+
+/-- **The committed tables' rows (`tabC`) satisfy `A ∧ B = C` exactly when every instance's slot
+meets every constraint at every bit**: part `m`, instance `i < 2^lp_m`, constraint `k < 2^kv`,
+bit `b < w`, the sides `consSide … 0`, `1`, `2` of the decoded program on the instance's slot
+have `side0 ∧ side1 = side2`. Hypothesis: the compiled `wordsOk`. -/
+theorem regOk_tabC (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) (A B : Nat → Nat → Bool) :
+    regOk (vsOf w) (ArxCPos.tabC (cfgOf w A B)) = true ↔
+      ∀ m, m < nM w → ∀ i, i < 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat → ∀ k, k < 2 ^ (ArxC.kvOf (Wd w)).toNat →
+        ∀ b, b < wdOf w →
+          (ArxCPos.consSide (decode w) (posN w) (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i) k 0 b &&
+            ArxCPos.consSide (decode w) (posN w) (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i) k 1 b) =
+          ArxCPos.consSide (decode w) (posN w) (ArxCPos.slotOf (cfgOf w A B) (A m) (B m) i) k 2 b := by
+  have hWQ : (cfgOf w A B).w * 2 ^ (cfgOf w A B).hv = 64 := cfg_hw w hok A B
+  have hP : 0 < 2 ^ (cfgOf w A B).kv1 := Nat.two_pow_pos _
+  unfold regOk Dsig.Compiler.ArxSkipSound.relOk
+  simp only [List.all_eq_true, List.mem_range, vsOf_length, not_xor_iff, Dsig.Compiler.ArxSkipSound.err]
+  refine forall_congr' fun m => imp_congr_right fun hm => ?_
+  obtain ⟨hK1, hHL, hvm⟩ := vm_facts w hok m hm
+  have hkv1 : (cfgOf w A B).kv1 = (ArxC.kvOf (Wd w)).toNat - 1 :=
+    UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp; omega))
+  have hhv : (cfgOf w A B).hv = (ArxC.hvOf (Wd w)).toNat := rfl
+  have hV : 2 ^ rv (vsOf w) m = 2 ^ ((ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat - (cfgOf w A B).hv) *
+      2 ^ (cfgOf w A B).kv1 := by
+    rw [rv_vsOf w m hm, hvm, ← Nat.pow_add, hkv1, hhv]; congr 1; omega
+  have hL : 2 ^ (ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat =
+      2 ^ ((ArxC.lpOf (Wd w) (UInt64.ofNat m)).toNat - (cfgOf w A B).hv) * 2 ^ (cfgOf w A B).hv := by
+    rw [← Nat.pow_add]; congr 1; rw [hhv]; omega
+  have hK : 2 ^ (ArxC.kvOf (Wd w)).toNat = 2 * 2 ^ (cfgOf w A B).kv1 := by
+    rw [hkv1, ← Nat.pow_succ']; congr 1; omega
+  rw [hV, hL, hK]
+  constructor
+  · intro h i hi k hk b hb
+    obtain ⟨hx, hj, hd, hmd, hj1, hj2, hj3⟩ := idx_fwd _ _ _ _ i k b hP hWQ hi hk hb
+    have := h _ hx _ hj
+    simp only [ArxCPos.tabC, ArxCPos.rowsOf, ArxCPos.rowBit] at this
+    rwa [hd, hmd, hj1, hj2, hj3, Nat.div_add_mod' i, Nat.div_add_mod k 2] at this
+  · intro h x hx j hj
+    obtain ⟨hi, hk, hb⟩ := idx_bwd _ _ _ _ x j hP hWQ hx hj
+    exact h _ hi _ hk _ hb
+
+#assert_std_axioms vm_facts idx_fwd idx_bwd not_xor_iff regOk_tabC skip_strat pos_run vec_app posOut_ret positions_model receive_sound_full
 
 end Dsig.Verifier.ArxCPosSound
