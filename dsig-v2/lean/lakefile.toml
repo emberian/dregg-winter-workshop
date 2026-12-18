@@ -71,6 +71,11 @@ root = "SmallWoodVectors"
 name = "sheetpan-pieces"
 root = "SheetpanPieces"
 
+# The rows a verified cycle leaf holds for one compiled receiver's run (dsig-sheetpan leaf_rows.rs).
+[[lean_exe]]
+name = "leaf-rows"
+root = "LeafRows"
+
 # ARXP programs (SHA-256 and SHA-512 compression) for dsig-v2/crates/dsig-slab/descriptors.
 [[lean_exe]]
 name = "arx-emit"
