@@ -358,3 +358,5 @@ rvlift-whole	dsig-slab	test:arx_plan	-	fib_guest_proves_whole_in_one_proof	light
 keccakfloor	dsig-keccak-gkr	test:gkr	-	padded_batch_proof_is_the_padded_provers proof_bytes_of_fixed_inputs_are_pinned	light	-	-
 keccakfloor	dsig-keccak-gkr	lib	-	tail:: octet layer::tests::	light	-	-
 sf-bundle	panzk-zkvm	test:solana_slot	-	slot_receipt_binds_its_parts	heavy	DSIG_THREADS=1 SOLANA_BLOCK_DIR=/tank/lanes/solblock:/home/ember/mdpool/solblock SLOT_RECEIVE=/tank/lanes/dww-integ/src/panzk/lean/.lake/build/bin/slot-receive	--ignored --exact --nocapture
+f192-rust	dsig-binfield	lib	-	ext::k192::tests	light	-	-
+f192-rust	dsig-binfield	lib	-	ext::k192::tests	light	DSIG_CLMUL=portable	-
