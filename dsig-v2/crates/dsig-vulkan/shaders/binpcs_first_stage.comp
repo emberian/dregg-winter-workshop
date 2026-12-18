@@ -15,8 +15,9 @@
 //   a workgroup holds one block position q of a group of four and one bit u; each workgroup takes
 //   every `n_bgroups`-th block of `lo_len` rows, sums eq_lo over the rows whose bit is set, scales
 //   the block's sum by its weight (subgroup-bitsliced, unreduced) and adds its total with atomics.
-//   The sums over 64 rows go four rows at a time: the subset sums of each four eq_lo entries are a
-//   16-entry table in LDS and the four bits u of the rows index it.
+//   The sums over 64 rows go four rows at a time: the subset sums of each four eq_lo entries
+//   (`tab`, from the host: `tab[(g 16 + x) 5 + l]` limb l of the sum of eq_lo[4 g + i] over the
+//   bits i of x, as u64) are a 16-entry table in LDS and the four bits u of the rows index it.
 // Mode 1: BLOCK_DOT — `out[h] = sum_(from <= b < K) row[b] words[h K + b]` for h < n_rows: two h
 //   per invocation, 512 per workgroup. The row entry is public: per entry the workgroup writes the
 //   4-bit split tables of its five limbs, `split[l][p][x] = row[b]_l x X^(4p)` (reduced, 10 KiB,
@@ -28,8 +29,10 @@
 // Mode 3: DELTA — `out[h] ^= beta tau[h]`, `tau` = `tab`, `beta` = `scales[0..10]`.
 // Mode 4: CONTRACT — `out[a B + b] = sum_u X^u phi(e[b] L[a][u])` for a < A = p1, b < B = p2:
 //   `L` = `tab` (A x 64 BinExt), `e` = `scales` (B BinExt), phi's 4-bit table (80 x 16 x 10 u32)
-//   in `words`. A subgroup takes 32 values b of one a: the products of the uniform lane by the
-//   bitsliced e, phi by table lookups, Horner in X.
+//   in `words`. A workgroup takes 32 values b of one a, one per lane, its eight subgroups eight
+//   values u each: the products of the uniform lane by the bitsliced e, phi by table lookups,
+//   Horner in X^8, each subgroup's sum times X^s, the eight sums added in LDS. One workgroup per
+//   (a, 32 values b): A ceil(B / 32) workgroups.
 
 #include "include/binext_bitsliced.glsl"
 #include "include/gf64_tab.glsl"
@@ -126,21 +129,12 @@ void main() {
                     uint qq = qg * 4u + (tid & 3u);
                     sh_w[tid] = (r < rows && qq < stride) ? words[(blk * lo_len + r0 + r) * stride + qq] : 0ul;
                 }
-                // sh_split[(g 16 + x) 5 + l] = limb l of sum_(bit i of x) eq_lo[r0 + 4 g + i].
-                for (uint e = tid; e < 1280u; e += 256u) {
-                    uint gx = e / 5u;
-                    uint l = e - 5u * gx;
-                    uint g = gx >> 4u;
-                    uint x = gx & 15u;
-                    uint64_t v = 0ul;
-                    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-                        uint r = 4u * g + i;
-                        if (((x >> i) & 1u) != 0u && r < rows) {
-                            uint at = (r0 + r) * 10u + 2u * l;
-                            v ^= uint64_t(tab[at]) | (uint64_t(tab[at + 1u]) << 32);
-                        }
-                    }
-                    sh_split[e] = v;
+                // sh_split[(g 16 + x) 5 + l] = limb l of sum_(bit i of x) eq_lo[r0 + 4 g + i], the
+                // chunk's slice of the host's subset sums.
+                uint n_e = ((rows + 3u) >> 2u) * 80u;
+                for (uint e = tid; e < n_e; e += 256u) {
+                    uint at = (r0 * 20u + e) * 2u;
+                    sh_split[e] = uint64_t(tab[at]) | (uint64_t(tab[at + 1u]) << 32);
                 }
                 barrier();
                 for (uint g = 0u; 4u * g < rows; ++g) {
@@ -305,15 +299,14 @@ void main() {
     }
 
     if (pc.mode == 4u) {
+        // Workgroup (a, 32 values b); subgroup s takes u = s + 8 t, t < 8, Horner in X^8 from the
+        // top, then X^s; the eight partial sums meet in LDS (sh_w).
         uint n_a = pc.p1;
         uint n_b = pc.p2;
-        uint b_pad = (n_b + 31u) & ~31u;
-        uint gid = gl_GlobalInvocationID.x;
-        uint a = gid / b_pad;
-        uint b = gid - a * b_pad;
-        if (a >= n_a) {
-            return;
-        }
+        uint b_groups = (n_b + 31u) >> 5u;
+        uint a = gl_WorkGroupID.x / b_groups;
+        uint b = ((gl_WorkGroupID.x - a * b_groups) << 5u) + gl_SubgroupInvocationID;
+        uint s = tid >> 5u;
         bool act = b < n_b;
         uint e_lo[5], e_hi[5];
         [[unroll]] for (uint c = 0u; c < 5u; ++c) {
@@ -321,12 +314,13 @@ void main() {
             e_hi[c] = act ? scales[b * 10u + 2u * c + 1u] : 0u;
         }
         bs_transpose_binext(e_lo, e_hi);
-        uint acc[10] = uint[10](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-        for (int u = 63; u >= 0; --u) {
+        uint64_t acc[5] = uint64_t[5](0ul, 0ul, 0ul, 0ul, 0ul);
+        for (int t = 7; t >= 0; --t) {
+            uint u = s + 8u * uint(t);
             uint l_lo[5], l_hi[5];
             [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                l_lo[c] = tab[(a * 64u + uint(u)) * 10u + 2u * c];
-                l_hi[c] = tab[(a * 64u + uint(u)) * 10u + 2u * c + 1u];
+                l_lo[c] = tab[(a * 64u + u) * 10u + 2u * c];
+                l_hi[c] = tab[(a * 64u + u) * 10u + 2u * c + 1u];
             }
             uint p_lo[5], p_hi[5];
             bs_binext_mul_scalar(e_lo, e_hi, l_lo, l_hi, p_lo, p_hi);
@@ -347,20 +341,25 @@ void main() {
                     }
                 }
             }
-            // acc = acc * X ^ phi(..), X multiplying each GF(2^64) limb.
             [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                uint lo = acc[2u * c];
-                uint hi = acc[2u * c + 1u];
-                uint carry = hi >> 31u;
-                hi = (hi << 1u) | (lo >> 31u);
-                lo = (lo << 1u) ^ (carry * 0x1Bu);
-                acc[2u * c] = lo ^ ph[2u * c];
-                acc[2u * c + 1u] = hi ^ ph[2u * c + 1u];
+                acc[c] = gf64_mul_xk(acc[c], 8u) ^ (uint64_t(ph[2u * c]) | (uint64_t(ph[2u * c + 1u]) << 32));
             }
         }
-        if (act) {
-            [[unroll]] for (uint q = 0u; q < 10u; ++q) {
-                out_buf[(a * n_b + b) * 10u + q] = acc[q];
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            sh_w[(s * 32u + gl_SubgroupInvocationID) * 5u + c] = gf64_mul_xk(acc[c], s);
+        }
+        barrier();
+        if (tid < 160u) {
+            uint bl = tid / 5u;
+            uint c = tid - 5u * bl;
+            uint bo = ((gl_WorkGroupID.x - a * b_groups) << 5u) + bl;
+            uint64_t v = 0ul;
+            [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                v ^= sh_w[(q * 32u + bl) * 5u + c];
+            }
+            if (bo < n_b) {
+                out_buf[(a * n_b + bo) * 10u + 2u * c] = uint(v);
+                out_buf[(a * n_b + bo) * 10u + 2u * c + 1u] = uint(v >> 32);
             }
         }
     }

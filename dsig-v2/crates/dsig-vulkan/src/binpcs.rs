@@ -955,7 +955,7 @@ impl GpuBinProverState {
         }
         let lo_len = hi.lo_len();
         let n_blocks = h_len / lo_len;
-        let eq = pack_exts_u32(hi.lo_table());
+        let eq = pack_eq_subsets(hi);
         let scales: Vec<BinExt> = (0..n_blocks).map(|b| hi.block_scale(b)).collect();
         let sc = pack_exts_u32(&scales);
         let q_groups = kk.div_ceil(4);
@@ -1570,8 +1570,9 @@ impl GpuBinProverState {
 
 /// The first stage's work on its `2^(n - k)`-entry tables for one GPU table, all of it in VRAM
 /// ([`StageColumns`]): each round is one submission (the pending fold of `delta`, the block
-/// column, `tau`, `tau`'s limb lanes over each claim's block weights) downloading only the lanes,
-/// one entry of the column and `tau` at the requested blocks; the folded tables, the word claim's
+/// column, `tau`, `tau`'s limb lanes over each claim's block weights and their contractions by
+/// the claim's scalars) downloading only the contractions, one entry of the column and `tau` at
+/// the requested blocks; the folded tables, the word claim's
 /// weight and the next message are one more. The folded coefficients and weight stay in VRAM.
 struct GpuColumns<'a> {
     st: &'a GpuBinProverState,
@@ -1600,6 +1601,41 @@ fn pack_block_weights(hi: &StreamingEq) -> (Vec<u32>, Vec<u32>, usize, usize) {
     (pack_exts_u32(hi.lo_table()), pack_exts_u32(&scales), hi.lo_len(), hi.lo_vars())
 }
 
+/// `binpcs_first_stage` mode 4: `out[a |e| + b] = contract(lanes[a], e[b])` for `n_a` lanes of 64
+/// BinExt each, one workgroup per lane and 32 scalars.
+fn contract_dispatch<'b>(lut: &'b Buffer, lanes: &'b Buffer, e: &'b Buffer, out: &'b Buffer, n_a: usize, n_b: usize) -> Result<Step<'b>, Error> {
+    Ok(Step::Dispatch8(
+        Kernel::BinPcsFirstStage,
+        vec![lut, lanes, e, out],
+        [MODE_FS_CONTRACT, to_u32(n_a, "lanes")?, to_u32(n_b, "scalars")?, 0, 0, 0, 0, 0],
+        to_u32(n_a * n_b.div_ceil(32), "groups")?,
+    ))
+}
+
+/// The subset sums of a block weight's low table four entries at a time, the BANKS kernel's
+/// `tab`: `out[(g 16 + x) 5 + l]` (a u64 as two u32) is limb `l` of the sum of `eq_lo[4 g + i]`
+/// over the bits `i` of `x` (entries past the table count as zero).
+fn pack_eq_subsets(hi: &StreamingEq) -> Vec<u32> {
+    let lo = hi.lo_table();
+    let groups = lo.len().div_ceil(4);
+    let mut out = vec![0u32; groups * 16 * 5 * 2];
+    for g in 0..groups {
+        for x in 1..16usize {
+            let i = x.trailing_zeros() as usize;
+            let prev = x & (x - 1);
+            let e = lo.get(4 * g + i).copied().unwrap_or(BinExt::ZERO);
+            for l in 0..5 {
+                let at = ((g * 16 + prev) * 5 + l) * 2;
+                let v = (u64::from(out[at]) | (u64::from(out[at + 1]) << 32)) ^ e.0[l].0;
+                let to = ((g * 16 + x) * 5 + l) * 2;
+                out[to] = v as u32;
+                out[to + 1] = (v >> 32) as u32;
+            }
+        }
+    }
+    out
+}
+
 impl<'a> GpuColumns<'a> {
     fn new(st: &'a GpuBinProverState, k: usize) -> Result<Self, Error> {
         let h_len = (1usize << st.params.word_vars) >> k;
@@ -1613,22 +1649,62 @@ impl<'a> GpuColumns<'a> {
         panic!("Vulkan first stage failed inside explicit GPU accelerator (no silent CPU fallback): {e}")
     }
 
-    fn column_on_device(&mut self, last: &[BinExt], from: usize, sc: &[GF2_64], lg_pairs: usize, his: &[&StreamingEq], at: &[usize]) -> Result<Column, Error> {
+    /// phi's 4-bit table, uploaded at its first use.
+    fn phi_lut(&self, pows: &[BinExt; 320]) -> Result<std::cell::Ref<'_, Buffer>, Error> {
+        if self.phi_lut.borrow().is_none() {
+            let dev = &self.st.dev;
+            let lut = pack_phi_nibble_lut(pows);
+            let buf = dev.buffer((lut.len() * 4) as u64)?;
+            dev.run_with(&[Step::Upload(&buf, u32s_as_bytes(&lut))], |_| ())?;
+            *self.phi_lut.borrow_mut() = Some(buf);
+        }
+        Ok(std::cell::Ref::map(self.phi_lut.borrow(), |b| b.as_ref().expect("phi table uploaded")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn column_on_device(
+        &mut self,
+        last: &[BinExt],
+        from: usize,
+        sc: &[GF2_64],
+        lg_pairs: usize,
+        his: &[&StreamingEq],
+        es: &[&[BinExt]],
+        pows: &[BinExt; 320],
+        at: &[usize],
+    ) -> Result<Column, Error> {
+        if es.len() != his.len() {
+            return Err(Error::Shape(format!("{} claims' scalars for {} block weights", es.len(), his.len())));
+        }
+        let beta = self.pending.take().map(|b| pack_exts_u32(&[b]));
+        let lut = self.phi_lut(pows)?;
         let dev = &self.st.dev;
         let h = to_u32(self.h_len, "blocks")?;
         let row = pack_exts_u32(last);
         let sc_words: Vec<u32> = sc.iter().flat_map(|x| [x.0 as u32, (x.0 >> 32) as u32]).collect();
-        let beta = self.pending.take().map(|b| pack_exts_u32(&[b]));
         let row_buf = dev.buffer((row.len() * 4) as u64)?;
         let sc_buf = dev.buffer((sc_words.len().max(1) * 4) as u64)?;
         let beta_buf = dev.buffer(BIN_EXT_BYTES as u64)?;
         let dummy = dev.buffer(16)?;
-        let packed: Vec<(Vec<u32>, Vec<u32>, usize, usize)> = his.iter().map(|hi| pack_block_weights(hi)).collect();
-        let mut tables = Vec::with_capacity(his.len());
-        for (eq, bs, _, _) in &packed {
-            tables.push((dev.buffer((eq.len() * 4) as u64)?, dev.buffer((bs.len() * 4) as u64)?, dev.buffer((5 * 64 * BIN_EXT_BYTES) as u64)?));
-        }
+        let packed: Vec<(Vec<u32>, Vec<u32>, usize, usize, Vec<u32>)> = his
+            .iter()
+            .zip(es)
+            .map(|(hi, e)| {
+                let (_, bs, lo_len, lo_vars) = pack_block_weights(hi);
+                (pack_eq_subsets(hi), bs, lo_len, lo_vars, pack_exts_u32(e))
+            })
+            .collect();
         let lanes_bytes = (5 * 64 * BIN_EXT_BYTES) as u64;
+        let mut tables = Vec::with_capacity(his.len());
+        for ((eq, bs, _, _, e), es) in packed.iter().zip(es) {
+            tables.push((
+                dev.buffer((eq.len() * 4) as u64)?,
+                dev.buffer((bs.len() * 4) as u64)?,
+                dev.buffer(lanes_bytes)?,
+                dev.buffer((e.len() * 4) as u64)?,
+                dev.buffer((5 * es.len() * BIN_EXT_BYTES) as u64)?,
+            ));
+        }
         let groups = groups_capped(dev, self.h_len.div_ceil(256))?;
         let mut steps = vec![Step::Upload(&row_buf, u32s_as_bytes(&row))];
         if !sc_words.is_empty() {
@@ -1637,10 +1713,11 @@ impl<'a> GpuColumns<'a> {
         if let Some(beta) = &beta {
             steps.push(Step::Upload(&beta_buf, u32s_as_bytes(beta)));
         }
-        for ((eq, bs, _, _), (eq_buf, bs_buf, out)) in packed.iter().zip(&tables) {
+        for ((eq, bs, _, _, e), (eq_buf, bs_buf, lanes, e_buf, _)) in packed.iter().zip(&tables) {
             steps.push(Step::Upload(eq_buf, u32s_as_bytes(eq)));
             steps.push(Step::Upload(bs_buf, u32s_as_bytes(bs)));
-            steps.push(Step::Zero(out, lanes_bytes));
+            steps.push(Step::Upload(e_buf, u32s_as_bytes(e)));
+            steps.push(Step::Zero(lanes, lanes_bytes));
         }
         steps.push(Step::TimerStart);
         if beta.is_some() {
@@ -1658,20 +1735,23 @@ impl<'a> GpuColumns<'a> {
             [MODE_FS_TAU, h, 0, to_u32(lg_pairs, "lg_pairs")?, 0, 0, 0, 0],
             groups,
         ));
-        for ((_, _, lo_len, _), (eq_buf, bs_buf, out)) in packed.iter().zip(&tables) {
+        for ((_, _, lo_len, _, _), (eq_buf, bs_buf, lanes, _, _)) in packed.iter().zip(&tables) {
             let n_blocks = self.h_len / lo_len;
             let n_bgroups = n_blocks.min(32);
             steps.push(Step::Dispatch8(
                 Kernel::BinPcsFirstStage,
-                vec![&self.tau, eq_buf, bs_buf, out],
+                vec![&self.tau, eq_buf, bs_buf, lanes],
                 [MODE_FS_BANKS, to_u32(n_blocks, "n_blocks")?, 5, to_u32(*lo_len, "lo_len")?, 2, to_u32(n_bgroups, "n_bgroups")?, 0, 0],
                 to_u32(2 * n_bgroups, "groups")?,
             ));
         }
+        for ((_, _, lanes, e_buf, out), e) in tables.iter().zip(es) {
+            steps.push(contract_dispatch(&lut, lanes, e_buf, out, 5, e.len())?);
+        }
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&self.l, ((self.h_len - 1) * BIN_EXT_BYTES) as u64, BIN_EXT_BYTES as u64));
-        for (_, _, out) in &tables {
-            steps.push(Step::Download(out, 0, lanes_bytes));
+        for (_, _, _, _, out) in &tables {
+            steps.push(Step::Download(out, 0, out.size()));
         }
         let offsets: Vec<u64> = at.iter().map(|&b| (b * BIN_EXT_BYTES) as u64).collect();
         if !offsets.is_empty() {
@@ -1679,42 +1759,26 @@ impl<'a> GpuColumns<'a> {
         }
         let col = dev.run_with(&steps, |slices| {
             let last = unpack_exts_bytes(slices[0])[0];
-            let lanes = (0..tables.len())
-                .map(|c| unpack_exts_bytes(slices[1 + c]).chunks_exact(64).map(|x| x.try_into().expect("64 lanes")).collect())
-                .collect();
+            let limbs = (0..tables.len()).map(|c| unpack_exts_bytes(slices[1 + c])).collect();
             let at = if offsets.is_empty() { Vec::new() } else { unpack_exts_bytes(slices[1 + tables.len()]) };
-            Column { last, lanes, at }
+            Column { last, limbs, at }
         })?;
         self.st.record_kernel_ms();
         Ok(col)
     }
 
     fn contracts_on_device(&self, lanes: &[[BinExt; 64]], es: &[BinExt], pows: &[BinExt; 320]) -> Result<Vec<BinExt>, Error> {
+        let lut = self.phi_lut(pows)?;
         let dev = &self.st.dev;
-        let mut lut_slot = self.phi_lut.borrow_mut();
-        if lut_slot.is_none() {
-            let lut = pack_phi_nibble_lut(pows);
-            let buf = dev.buffer((lut.len() * 4) as u64)?;
-            dev.run_with(&[Step::Upload(&buf, u32s_as_bytes(&lut))], |_| ())?;
-            *lut_slot = Some(buf);
-        }
-        let lut = lut_slot.as_ref().expect("phi table uploaded");
         let flat: Vec<BinExt> = lanes.iter().flatten().copied().collect();
         let (l_words, e_words) = (pack_exts_u32(&flat), pack_exts_u32(es));
-        let (n_a, n_b) = (lanes.len(), es.len());
-        let out_bytes = (n_a * n_b * BIN_EXT_BYTES) as u64;
+        let out_bytes = (lanes.len() * es.len() * BIN_EXT_BYTES) as u64;
         let (l_buf, e_buf, out) = (dev.buffer((l_words.len() * 4) as u64)?, dev.buffer((e_words.len() * 4) as u64)?, dev.buffer(out_bytes)?);
-        let threads = n_a * n_b.div_ceil(32) * 32;
         let steps = [
             Step::Upload(&l_buf, u32s_as_bytes(&l_words)),
             Step::Upload(&e_buf, u32s_as_bytes(&e_words)),
             Step::TimerStart,
-            Step::Dispatch8(
-                Kernel::BinPcsFirstStage,
-                vec![lut, &l_buf, &e_buf, &out],
-                [MODE_FS_CONTRACT, to_u32(n_a, "lanes")?, to_u32(n_b, "scalars")?, 0, 0, 0, 0, 0],
-                to_u32(threads.div_ceil(256), "groups")?,
-            ),
+            contract_dispatch(&lut, &l_buf, &e_buf, &out, lanes.len(), es.len())?,
             Step::TimerStop,
             Step::Download(&out, 0, out_bytes),
         ];
@@ -1838,8 +1902,19 @@ impl StageColumns for GpuColumns<'_> {
         &self.factors
     }
 
-    fn column(&mut self, last: &[BinExt], from: usize, sc: &[GF2_64], lg_pairs: usize, his: &[&StreamingEq], at: &[usize]) -> Column {
-        self.column_on_device(last, from, sc, lg_pairs, his, at).unwrap_or_else(|e| Self::fail(e))
+    fn column(
+        &mut self,
+        last: &[BinExt],
+        from: usize,
+        sc: &[GF2_64],
+        lg_pairs: usize,
+        his: &[&StreamingEq],
+        es: &[&[BinExt]],
+        _phi: &PhiLut,
+        pows: &[BinExt; 320],
+        at: &[usize],
+    ) -> Column {
+        self.column_on_device(last, from, sc, lg_pairs, his, es, pows, at).unwrap_or_else(|e| Self::fail(e))
     }
 
     fn fold(&mut self, beta: BinExt) {
