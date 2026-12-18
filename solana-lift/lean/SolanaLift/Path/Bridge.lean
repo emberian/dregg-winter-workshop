@@ -17,6 +17,24 @@ runtime model.
   bytes at its offset. `regionShape`: a region's offset, size and writability.
 * `space_rel`: `Svm.Program.initState` on those regions, with the runtime's zero stack and heap
   and the ELF's read-only image, is related (`StateRel`) to `spaceVm` of their shape and space.
+* `bpfExecute_return`: a run of trjitt's machine from there to a normal exit makes
+  `Svm.bpfExecute` return `Svm.bpfReturn` of a related state.
+* `bpfExecute_of_space`: with the run's exit code and final region bytes, the result is
+  `spaceReturn`: the program error of a nonzero code, or the runtime's read-back of the regions
+  (`pullAccounts`, `bufferAfter`, `deserializeParameters`). `bpfExecute_fail_of_space`: a nonzero
+  code fails the instruction whatever the run left in memory.
+* `quietCtx`, `quiet_path_rel`: the executor without syscall rules, whose paths are runs under
+  trjitt's handler that stops at every syscall, so every key meets `KeyRel` (`keyRel_default`).
+* `bpfExecute_of_quietPath`: a path the executor follows to the outermost exit is
+  `Svm.bpfExecute` returning `spaceReturn` of its register 0 and its final cells
+  (`finalBytes`, `inputAt_final`). `bpfExecute_fail_of_quietLane`: a satisfied lane of a failing
+  path's exit circuit (`exitSpec`) fails the instruction with the lane's exit code.
+
+What is open: the closed form of the runtime's multi-region serialization (which regions and
+bytes `sr.inputRegions` holds as a function of the instruction's shape and its accounts), from
+which `Laid`, `hsh` and `hspace` follow for every input of a shape; the read-back
+`deserializeParameters` after direct mapping in closed form; syscall keys under
+`virtual_address_space_adjustments` (the memory and log keys are proved with it inactive).
 -/
 
 namespace SolanaLift.Path
@@ -202,6 +220,56 @@ def spaceReturn (cfg : Svm.SerializeCfg) (sr : Svm.Serialized) (t : Svm.TxnCtx)
 /-! ## The theorem -/
 
 set_option maxHeartbeats 1000000 in
+/-- **The runtime's execution of the instruction is its read-back of a related state.** Under
+    the hypotheses of `bpfExecute_of_space` about the program, the serialization, the shape and
+    the space, a run of trjitt's machine from `spaceVm` to a normal exit after `N` units with
+    `code` in r0 gives an `Svm` state `sv'` related to its end state, with the account-growth
+    total of the transaction and `N` units spent, such that `Svm.bpfExecute` returns
+    `Svm.bpfReturn` of `sv'`. Who discharges the hypotheses: as in `bpfExecute_of_space`. -/
+theorem bpfExecute_return (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
+    (rc : RuntimeCertificate env.features elf) {sysJ : SyscallHandler}
+    (hk : ∀ key, KeyRel (rc.loaded.toProgram env.features) Eq key sysJ
+      (Svm.syscallHandler env.features (rc.loaded.toProgram env.features).memCfg invoke))
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {sr : Svm.Serialized}
+    (ok : Svm.serializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false = .ok sr)
+    (lay : Laid (sr.inputRegions t instr)) {sh : RunShape} {space : ByteArray}
+    (hsh : sh.regions = (sr.inputRegions t instr).map regionShape)
+    (hspace : SpaceHolds space (sr.inputRegions t instr))
+    (hregs : sh.regs = entryRegs (UInt64.ofNat
+      (if env.features.active .provide_instruction_data_offset_in_vm_r2 then sr.instrDataAddr else 0)))
+    (hstack : sh.stack ≤ Svm.stackMax) (hheap : sh.heap ≤ env.heapSize)
+    (cu N : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
+    (budget : Svm.heapCost env.heapSize + N ≤ cu) {out : VmState} {F : Nat}
+    (hrun : runFuel rc.prog sysJ F (spaceVm rc.image rc.prog sh space
+      (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int))) = .halt .ok out)
+    (left : out.cu = Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int) - OfNat.ofNat N) :
+    ∃ sv' : Svm.VmState, StateRel (rc.loaded.toProgram env.features) out sv' ∧
+      sv'.mem.resizeDelta = t.resizeDelta ∧ sv'.cu = cu - Svm.heapCost env.heapSize - N ∧
+      Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
+        Svm.bpfReturn (.ofFeatures env.features) sr t instr false sv' := by
+  generalize hr2 : UInt64.ofNat
+    (if env.features.active .provide_instruction_data_offset_in_vm_r2 then sr.instrDataAddr else 0) =
+    r2 at hregs
+  generalize hcost : Svm.heapCost env.heapSize = cost at budget hrun left ⊢
+  have hmax : env.heapSize ≤ 2 ^ 32 := by unfold Svm.heapMax at heapMax; omega
+  have start := space_rel rc lay hsh hspace hregs hstack hheap hmax (cu - cost) (by omega)
+    t.resizeDelta
+  let ctx : Svm.InvokeCtx :=
+    { features := env.features, txn := t, instr := instr, isDeprecated := false
+      sysvars := env.sysvars, epochStakes := env.epochStakes, accMetas := sr.metas
+      regions := sr.regions }
+  obtain ⟨sv', c', any, hc', hs', resize⟩ := run_keyRel rc.progRel hk (I := (· = ctx))
+    (fun a b ha hb => hb ▸ ha) start rfl hrun
+  subst hc'
+  simp only [ctx] at any
+  have left' : sv'.cu = cu - cost - N :=
+    cu_after (by omega) (by omega) hs'.cuSmall left hs'.cu
+  refine ⟨sv', hs', resize, left', ?_⟩
+  simp only [Svm.bpfExecute, ok, hcost, pure_bind, Id.run, show ¬ cost > cu by omega,
+    show ¬ env.heapSize > Svm.heapMax by omega, ite_false, hr2, any]
+  rfl
+
+set_option maxHeartbeats 1000000 in
 /-- **`Svm.bpfExecute` of a certified program from a run on its multi-region input.** The
     runtime serializes the instruction (`ok`) into input regions `rs = sr.inputRegions t instr`
     that lie as `Laid` asks. If trjitt's machine, entered as `spaceVm` on their shape and a
@@ -216,8 +284,8 @@ set_option maxHeartbeats 1000000 in
     runtime's handler (`keyRel_default` for a run without syscalls); `ok`, `lay`, the
     serialization (computations on the instruction); `hsh`, `hspace`, `hregs`, `hstack`,
     `hheap`, the shape and space against the serialized regions (computations); `hcu`,
-    `heapMax`, `budget`, the invocation; `run`, the lifted path (`run_path_rel`, with
-    `run_lowerWrites` for the bytes `D`). -/
+    `heapMax`, `budget`, the invocation; `run`, the lifted path (`bpfExecute_of_quietPath`
+    discharges it from the symbolic executor's run). -/
 theorem bpfExecute_of_space (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) {sysJ : SyscallHandler}
     (hk : ∀ key, KeyRel (rc.loaded.toProgram env.features) Eq key sysJ
@@ -243,28 +311,14 @@ theorem bpfExecute_of_space (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : By
     Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
       spaceReturn (.ofFeatures env.features) sr t instr (sr.inputRegions t instr) D code
         (cu - Svm.heapCost env.heapSize - N) := by
-  generalize hr2 : UInt64.ofNat
-    (if env.features.active .provide_instruction_data_offset_in_vm_r2 then sr.instrDataAddr else 0) =
-    r2 at hregs
-  generalize hrs : sr.inputRegions t instr = rs at lay hsh hspace run
-  obtain ⟨out, F, hrun₀, r0, left, hext, hfin⟩ := run
-  generalize hcost : Svm.heapCost env.heapSize = cost at budget hrun₀ left ⊢
-  have hmax : env.heapSize ≤ 2 ^ 32 := by unfold Svm.heapMax at heapMax; omega
-  have start := space_rel rc lay hsh hspace hregs hstack hheap hmax (cu - cost) (by omega)
-    t.resizeDelta
-  let ctx : Svm.InvokeCtx :=
-    { features := env.features, txn := t, instr := instr, isDeprecated := false
-      sysvars := env.sysvars, epochStakes := env.epochStakes, accMetas := sr.metas
-      regions := sr.regions }
-  obtain ⟨sv', c', any, hc', hs', resize⟩ := run_keyRel rc.progRel hk (I := (· = ctx))
-    (fun a b ha hb => hb ▸ ha) start rfl hrun₀
-  subst hc'
-  simp only [ctx] at any
+  obtain ⟨out, F, hrun, r0, left, hext, hfin⟩ := run
+  obtain ⟨sv', hs', resize, left', hex⟩ := bpfExecute_return invoke env rc hk ok lay hsh hspace
+    hregs hstack hheap cu N hcu heapMax budget hrun left
+  rw [hex]
+  generalize hrs : sr.inputRegions t instr = rs at hext hfin ⊢
   have status : (sv'.getReg 0).toNat = code.toNat := by
     rw [← hs'.reg 0 (by decide)]
     exact congrArg UInt64.toNat r0
-  have left' : sv'.cu = cu - cost - N :=
-    cu_after (by omega) (by omega) hs'.cuSmall left hs'.cu
   have hsize : sv'.mem.input.size = rs.size := by rw [hs'.mem.count, hext]
   have hseen : sv'.mem.input.map seen = (withData rs D).map seen := by
     apply Array.ext (by simp [withData, hsize])
@@ -279,16 +333,298 @@ theorem bpfExecute_of_space (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : By
     pull_congr _ _ _ resize hseen
   have after : sr.bufferAfter sv'.mem.input = sr.bufferAfter (withData rs D) :=
     bufferAfter_congr sr hseen
-  rw [← hrs] at pull after ⊢
-  subst hrs
   by_cases hc : code.toNat = 0
-  · simp only [Svm.bpfExecute, ok, hcost, pure_bind, Id.run, show ¬ cost > cu by omega,
-      show ¬ env.heapSize > Svm.heapMax by omega, ite_false, hr2, any, Svm.bpfReturn, pull,
-      status, hc, ne_eq, not_true_eq_false, after, left', spaceReturn]
+  · simp only [Svm.bpfReturn, pull, status, hc, ne_eq, not_true_eq_false, after, left',
+      spaceReturn, Id.run, ite_false, pure_bind]
     rfl
-  · simp only [Svm.bpfExecute, ok, hcost, pure_bind, Id.run, show ¬ cost > cu by omega,
-      show ¬ env.heapSize > Svm.heapMax by omega, ite_false, hr2, any, Svm.bpfReturn, pull,
-      status, hc, ne_eq, not_false_eq_true, ite_true, left', spaceReturn]
+  · simp only [Svm.bpfReturn, pull, status, hc, ne_eq, not_false_eq_true, ite_true, left',
+      spaceReturn, Id.run]
     rfl
+
+/-- **A run that stops with an error code fails the instruction.** Under the hypotheses of
+    `bpfExecute_return`, a run of trjitt's machine from `spaceVm` to a normal exit after `N`
+    units with `code ≠ 0` in r0 makes `Svm.bpfExecute` fail with the program error of `code`,
+    charging the heap cost and `N`. Nothing is assumed of the memory the run leaves: the
+    runtime keeps of it only what `Svm.pullAccounts` copies into the accounts, and a failed
+    instruction's transaction is rolled back. Who discharges the hypotheses: as in
+    `bpfExecute_of_space`; `hcode`, the path's exit (`exitSpec`). -/
+theorem bpfExecute_fail_of_space (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
+    (rc : RuntimeCertificate env.features elf) {sysJ : SyscallHandler}
+    (hk : ∀ key, KeyRel (rc.loaded.toProgram env.features) Eq key sysJ
+      (Svm.syscallHandler env.features (rc.loaded.toProgram env.features).memCfg invoke))
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {sr : Svm.Serialized}
+    (ok : Svm.serializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false = .ok sr)
+    (lay : Laid (sr.inputRegions t instr)) {sh : RunShape} {space : ByteArray}
+    (hsh : sh.regions = (sr.inputRegions t instr).map regionShape)
+    (hspace : SpaceHolds space (sr.inputRegions t instr))
+    (hregs : sh.regs = entryRegs (UInt64.ofNat
+      (if env.features.active .provide_instruction_data_offset_in_vm_r2 then sr.instrDataAddr else 0)))
+    (hstack : sh.stack ≤ Svm.stackMax) (hheap : sh.heap ≤ env.heapSize)
+    (cu N : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
+    (budget : Svm.heapCost env.heapSize + N ≤ cu) (code : UInt64) (hcode : code ≠ 0)
+    (run : ∃ out : VmState, ∃ F : Nat, runFuel rc.prog sysJ F
+        (spaceVm rc.image rc.prog sh space
+          (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int))) = .halt .ok out ∧
+      out.getReg 0 = code ∧
+      out.cu = Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int) - OfNat.ofNat N) :
+    (Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false).result =
+        .fail (Svm.programError code.toNat) ∧
+      (Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false).cu =
+        cu - Svm.heapCost env.heapSize - N := by
+  obtain ⟨out, F, hrun, r0, left⟩ := run
+  obtain ⟨sv', hs', -, left', hex⟩ := bpfExecute_return invoke env rc hk ok lay hsh hspace
+    hregs hstack hheap cu N hcu heapMax budget hrun left
+  have status : (sv'.getReg 0).toNat = code.toNat := by
+    rw [← hs'.reg 0 (by decide)]
+    exact congrArg UInt64.toNat r0
+  have hc : code.toNat ≠ 0 := fun e => hcode (UInt64.toNat_inj.mp e)
+  rw [hex]
+  simp only [Svm.bpfReturn, status, hc, ne_eq, not_false_eq_true, ite_true, left', Id.run]
+  exact ⟨rfl, rfl⟩
+
+/-! ## Paths that make no syscall -/
+
+/-- The executor's context for runs of shape `sh` without syscalls: `runCtx` with no syscall
+    rules, so the executor refuses every syscall, and the handler that stops at every syscall
+    meets its assumption (`sysOk_nil`). -/
+def quietCtx (image : LoadedElf) (prog : VerifiedProgram) (sh : RunShape)
+    (known : List (Nat × UInt8)) : Decompile.Sym.Ctx :=
+  { runCtx image prog sh known with keys := [] }
+
+theorem sysOk_nil (cfg : AgaveConfig) (sys : SyscallHandler) : Decompile.Sym.SysOkOn [] cfg sys :=
+  ⟨nofun, nofun, nofun, nofun, nofun⟩
+
+/-- `run_path_rel` for `quietCtx` under trjitt's handler that stops at every syscall. -/
+theorem quiet_path_rel {image : LoadedElf} {prog : VerifiedProgram}
+    (slots : prog.insns.size = prog.numSlots) {sh : RunShape} {known : List (Nat × UInt8)}
+    {gs : List UInt64} {budget fuel : Nat} {hints rest : List Bool} {final : Decompile.Sym.St}
+    {conds : List Decompile.Sym.Cond}
+    (ran : Decompile.Sym.run (quietCtx image prog sh known) none (fun _ => false) budget fuel
+      (runSt prog sh gs) hints [] = .ok (.exit final, rest, conds))
+    {space : ByteArray} (cu : Int64) (hok : sh.ok space.size = true)
+    (hknown : ∀ j v, Decompile.Sym.lookup known j = some v → space.get! j = v)
+    (hbud : (budget : Int) ≤ cu.toInt) (hc : ∀ x ∈ conds, x.holds (spaceEnv prog space)) :
+    ∃ out k, (∀ F, runFuel prog defaultSyscallHandler (k + F) (spaceVm image prog sh space cu) =
+        .halt .ok out) ∧
+      Decompile.Sym.Rel (quietCtx image prog sh known) (spaceEnv prog space) cu.toInt final out := by
+  have ha := runCtx_agrees image prog sh known slots
+  obtain ⟨out, rel, k, hk⟩ :=
+    Decompile.Sym.run_sound (p := prog) (sys := defaultSyscallHandler) (ρ := spaceEnv prog space)
+      (c0 := cu.toInt) (cx := quietCtx image prog sh known) ⟨ha.ver, ha.cfg, ha.code⟩ rfl
+      (sysOk_nil _ _) hbud fuel _ _ hints [] _ rest conds
+      (let h := run_entry_rel image prog gs cu hok (ok_nonempty hok) hknown
+       { h with rodata := ⟨h.rodata.vaddr, h.rodata.size, h.rodata.bytes⟩ }) ran hc
+  exact ⟨out, k, hk, rel⟩
+
+/-- A run of the executor that reaches the outermost exit charged at most its budget. -/
+theorem run_exit_used (cx : Decompile.Sym.Ctx) (oracle : Option Decompile.Sym.Env)
+    (stop : Nat → Bool) (budget : Nat) :
+    ∀ (n : Nat) (σ : Decompile.Sym.St) (hints : List Bool) (conds : List Decompile.Sym.Cond)
+      (final : Decompile.Sym.St) (rest : List Bool) (cs : List Decompile.Sym.Cond),
+      Decompile.Sym.run cx oracle stop budget n σ hints conds = .ok (.exit final, rest, cs) →
+      final.used ≤ budget := by
+  intro n
+  induction n with
+  | zero => intro σ hints conds final rest cs hr; simp [Decompile.Sym.run] at hr
+  | succ n ih =>
+    intro σ hints conds final rest cs hr
+    simp only [Decompile.Sym.run] at hr
+    split at hr
+    · cases hr
+    split at hr
+    · cases hr
+    · split at hr
+      · rename_i hu
+        cases hr; exact hu
+      · cases hr
+    · split at hr
+      · exact ih _ _ _ _ _ _ hr
+      · cases hr
+
+/-- The executor's region of trjitt's input region `i`: `input`, then the further regions. -/
+def rgnAt (i : Nat) : Decompile.Sym.Rgn := if i = 0 then .input else .ext (i - 1)
+
+/-- The bytes of trjitt's input region `i` (of `n` bytes) at the end of a path: the executor's
+    final cells, evaluated on `ρ`. -/
+def finalBytes (cx : Decompile.Sym.Ctx) (final : Decompile.Sym.St) (ρ : Decompile.Sym.Env)
+    (n i : Nat) : ByteArray :=
+  ⟨(Array.range n).map fun j => ((final.cell cx (rgnAt i) j).eval ρ).toUInt8⟩
+
+theorem finalBytes_size (cx : Decompile.Sym.Ctx) (final : Decompile.Sym.St)
+    (ρ : Decompile.Sym.Env) (n i : Nat) : (finalBytes cx final ρ n i).size = n := by
+  simp [finalBytes, ByteArray.size]
+
+theorem finalBytes_get (cx : Decompile.Sym.Ctx) (final : Decompile.Sym.St)
+    (ρ : Decompile.Sym.Env) {n j : Nat} (i : Nat) (hj : j < n) :
+    (finalBytes cx final ρ n i).get! j = ((final.cell cx (rgnAt i) j).eval ρ).toUInt8 := by
+  simp [finalBytes, ByteArray.get!, Array.getElem!_eq_getD, Array.getD_eq_getD_getElem?, hj]
+
+/-- **The regions a quiet path leaves.** At the end of a path the executor followed from
+    `runSt`, trjitt's input region `i` holds the executor's final cells and keeps the shape's
+    writability. -/
+theorem inputAt_final {image : LoadedElf} {prog : VerifiedProgram} {sh : RunShape}
+    {known : List (Nat × UInt8)} {ρ : Decompile.Sym.Env} {c0 : Int} {final : Decompile.Sym.St}
+    {out : VmState} (rel : Decompile.Sym.Rel (quietCtx image prog sh known) ρ c0 final out)
+    {n : Nat} (hok : sh.ok n = true) {i : Nat} (hi : i < sh.regions.size) :
+    (inputAt out.mem i).data =
+        finalBytes (quietCtx image prog sh known) final ρ (sh.regions[i]).size i ∧
+      (inputAt out.mem i).writable = (sh.regions[i]).writable := by
+  obtain ⟨-, hoff, hw, -, -⟩ := ok_parts hok
+  by_cases h0 : i = 0
+  · subst h0
+    have hf : sh.first = sh.regions[0] := by
+      unfold RunShape.first
+      rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem hi, Option.getD_some]
+    have hr := rel.input
+    refine ⟨ba_ext ?_ (fun j hj => ?_), ?_⟩
+    · rw [finalBytes_size, inputAt_zero, hr.size]; simp [quietCtx, runCtx, hf]
+    · have hj' : j < sh.regions[0].size := by
+        rw [inputAt_zero, hr.size] at hj; simpa [quietCtx, runCtx, hf] using hj
+      rw [finalBytes_get _ _ _ 0 hj', inputAt_zero, hr.bytes j (by simpa [quietCtx, runCtx, hf] using hj')]
+      rfl
+    · rw [inputAt_zero, hr.writable, ← hf, hw]
+  · have hi' : i - 1 < sh.rest.size := by simp [RunShape.rest]; omega
+    have hcx : i - 1 < (quietCtx image prog sh known).ext.size := by simpa [quietCtx, runCtx] using hi'
+    have hr := rel.ext (i - 1) hcx
+    have hx : (quietCtx image prog sh known).ext[i - 1]! =
+        ⟨inputBase + sh.rest[i - 1].off.toUInt64, sh.rest[i - 1].size, sh.rest[i - 1].writable⟩ := by
+      rw [getElem!_pos (quietCtx image prog sh known).ext (i - 1) hcx]
+      simp [quietCtx, runCtx]
+    have hrest : sh.rest[i - 1] = sh.regions[i] := by
+      simp only [RunShape.rest, Array.getElem_extract]
+      congr 1; omega
+    have hat : inputAt out.mem i = out.mem.extRegions[i - 1]! := by
+      unfold inputAt; rw [if_neg h0]
+    rw [hx] at hr
+    have hrg : rgnAt i = .ext (i - 1) := by unfold rgnAt; rw [if_neg h0]
+    refine ⟨ba_ext ?_ (fun j hj => ?_), ?_⟩
+    · rw [finalBytes_size, hat, hr.size, hrest]
+    · have hj' : j < sh.regions[i].size := by rw [hat, hr.size, hrest] at hj; exact hj
+      rw [finalBytes_get _ _ _ i hj', hat, hr.bytes j (by rw [hrest]; exact hj'), hrg]
+    · rw [hat, hr.writable, hrest]
+
+set_option maxHeartbeats 1000000 in
+/-- **A path the executor follows without syscalls is `Svm.bpfExecute` of the instruction.**
+    For a certified program, a run of the symbolic executor without syscall rules (`quietCtx`)
+    from `runSt` to the outermost exit (`ran`), on a space and shape that are the runtime's
+    serialized regions (`lay`, `hsh`, `hspace`, `hok`, `hregs`, `hstack`, `hheap`) holding the
+    known bytes (`hknown`), where the path's conditions hold (`hc`): `Svm.bpfExecute` charges
+    the heap cost and the path's units and returns the runtime's read-back (`spaceReturn`) of
+    the path's register 0 and of the regions holding the executor's final cells
+    (`finalBytes`).
+
+    Who discharges the hypotheses: `rc`, `certifyRuntime`; `slots`, the program certificate;
+    `ran`, the evaluation of `Sym.run`; `ok`, `lay`, `hsh`, `hspace`, `hok`, `hregs`,
+    `hstack`, `hheap`, computations on the instruction and its serialized regions; `hknown`,
+    the shape's known bytes against the space; `hc`, the path's conditions on the space (the
+    circuit of the path: `pathCircuit_sound`); `hcu`, `heapMax`, `hbud`, the invocation. -/
+theorem bpfExecute_of_quietPath (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
+    (rc : RuntimeCertificate env.features elf) (slots : rc.prog.insns.size = rc.prog.numSlots)
+    {sh : RunShape} {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat}
+    {hints rest : List Bool} {final : Decompile.Sym.St} {conds : List Decompile.Sym.Cond}
+    (ran : Decompile.Sym.run (quietCtx rc.image rc.prog sh known) none (fun _ => false) budget fuel
+      (runSt rc.prog sh gs) hints [] = .ok (.exit final, rest, conds))
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {sr : Svm.Serialized}
+    (ok : Svm.serializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false = .ok sr)
+    (lay : Laid (sr.inputRegions t instr)) {space : ByteArray}
+    (hsh : sh.regions = (sr.inputRegions t instr).map regionShape)
+    (hspace : SpaceHolds space (sr.inputRegions t instr)) (hok : sh.ok space.size = true)
+    (hregs : sh.regs = entryRegs (UInt64.ofNat
+      (if env.features.active .provide_instruction_data_offset_in_vm_r2 then sr.instrDataAddr else 0)))
+    (hstack : sh.stack ≤ Svm.stackMax) (hheap : sh.heap ≤ env.heapSize)
+    (hknown : ∀ j v, Decompile.Sym.lookup known j = some v → space.get! j = v)
+    (hc : ∀ x ∈ conds, x.holds (spaceEnv rc.prog space))
+    (cu : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
+    (hbud : Svm.heapCost env.heapSize + budget ≤ cu) :
+    Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
+      spaceReturn (.ofFeatures env.features) sr t instr (sr.inputRegions t instr)
+        (fun i => finalBytes (quietCtx rc.image rc.prog sh known) final (spaceEnv rc.prog space)
+          (sh.regions[i]!).size i)
+        ((final.regs[0]!).eval (spaceEnv rc.prog space))
+        (cu - Svm.heapCost env.heapSize - final.used) := by
+  have hused := run_exit_used _ _ _ _ _ _ _ _ _ _ _ ran
+  have hc0 : (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)).toInt =
+      ((cu - Svm.heapCost env.heapSize : Nat) : Int) := by
+    rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by simp [Int64.size]) (by simp [Int64.size]; omega)]
+  obtain ⟨out, k, hk, rel⟩ := quiet_path_rel slots ran
+    (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) hok hknown
+    (by rw [hc0]; omega) hc
+  have hsz : sh.regions.size = (sr.inputRegions t instr).size := by rw [hsh, Array.size_map]
+  refine bpfExecute_of_space invoke env rc (keyRel_default _ _ · _) ok lay hsh hspace hregs hstack
+    hheap cu final.used hcu heapMax (by omega) _ _ ⟨out, k + 0, hk 0, rel.regs 0 (by omega),
+      cu_sub (by omega) (by omega) (by rw [rel.cu, hc0]), ?_, fun i hi => ?_⟩
+  · rw [rel.next, ← hsz]
+    have := ok_nonempty hok
+    simp [quietCtx, runCtx, RunShape.rest]; omega
+  · obtain ⟨hd, hw⟩ := inputAt_final rel hok (hsz ▸ hi)
+    refine ⟨by rw [hd, getElem!_pos _ _ (hsz ▸ hi)], ?_⟩
+    rw [hw]
+    simp only [hsh, Array.getElem_map, regionShape]
+
+
+set_option maxHeartbeats 1000000 in
+/-- **A failing path, proved as a lane, fails the instruction in `Svm.bpfExecute`.** For a
+    certified program, a run of the symbolic executor without syscall rules (`quietCtx`) from
+    `runSt` to the outermost exit (`ran`), the circuit of its conditions and register 0
+    (`exitSpec`, `hc`), its lane form (`hL`) and a satisfied lane (`hs`, `hp`) whose public
+    words are the path's atoms on the space (`hin`), and an exit code that is not zero
+    (`hcode`): on the runtime's serialized regions (`lay`, `hsh`, `hspace`, `hok`, `hregs`,
+    `hstack`, `hheap`, `hknown`), `Svm.bpfExecute` fails with the program error of the lane's
+    exit code and charges the heap cost and the path's units.
+
+    Who discharges the hypotheses: `rc`, `certifyRuntime`; `slots`, the program certificate;
+    `ran`, `hc`, `hL`, computations (the executor, the lowering and the lane form); `hs`, `hp`,
+    what the proof system's verifier establishes of the lane; `hin`, `hknown`, `hcode`, the
+    receiver's, of the public words and the space; `ok`, `lay`, `hsh`, `hspace`, `hok`,
+    `hregs`, `hstack`, `hheap`, computations on the instruction and its serialized regions;
+    `hcu`, `heapMax`, `hbud`, the invocation. -/
+theorem bpfExecute_fail_of_quietLane (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
+    (rc : RuntimeCertificate env.features elf) (slots : rc.prog.insns.size = rc.prog.numSlots)
+    {sh : RunShape} {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat}
+    {hints rest : List Bool} {final : Decompile.Sym.St} {conds : List Decompile.Sym.Cond}
+    (ran : Decompile.Sym.run (quietCtx rc.image rc.prog sh known) none (fun _ => false) budget fuel
+      (runSt rc.prog sh gs) hints [] = .ok (.exit final, rest, conds))
+    {c : Dsig.Compiler.SlabCircuit.SlabCircuit}
+    (hc : pathCircuit? (exitSpec rc.prog.version final conds) = some c)
+    {c3 : Dsig.Compiler.SlabCall.Circuit} {forms : List Dsig.Compiler.SlabLinElim.PortForm}
+    {kept : Array Nat} (hL : laneForm c = some (c3, forms, kept))
+    {w f : Nat → BitVec 64} (hs : c3.Sat [] w) {pub : List (BitVec 64)}
+    (hp : forms.map (·.eval w f) = pub ++ [1#64])
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {sr : Svm.Serialized}
+    (ok : Svm.serializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false = .ok sr)
+    (lay : Laid (sr.inputRegions t instr)) {space : ByteArray}
+    (hsh : sh.regions = (sr.inputRegions t instr).map regionShape)
+    (hspace : SpaceHolds space (sr.inputRegions t instr)) (hok : sh.ok space.size = true)
+    (hregs : sh.regs = entryRegs (UInt64.ofNat
+      (if env.features.active .provide_instruction_data_offset_in_vm_r2 then sr.instrDataAddr else 0)))
+    (hstack : sh.stack ≤ Svm.stackMax) (hheap : sh.heap ≤ env.heapSize)
+    (hknown : ∀ j v, Decompile.Sym.lookup known j = some v → space.get! j = v)
+    (hin : AtomsHold pub (spaceEnv rc.prog space) (exitSpec rc.prog.version final conds).atoms)
+    (hcode : ((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64 ≠ 0#64)
+    (cu : Nat) (hcu : cu < 2 ^ 63) (heapMax : env.heapSize ≤ Svm.heapMax)
+    (hbud : Svm.heapCost env.heapSize + budget ≤ cu) :
+    (Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false).result =
+        .fail (Svm.programError
+          (((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64).toNat) ∧
+      (Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false).cu =
+        cu - Svm.heapCost env.heapSize - final.used := by
+  have hused := run_exit_used _ _ _ _ _ _ _ _ _ _ _ ran
+  have hc0 : (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)).toInt =
+      ((cu - Svm.heapCost env.heapSize : Nat) : Int) := by
+    rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by simp [Int64.size]) (by simp [Int64.size]; omega)]
+  obtain ⟨w', hw'⟩ := laneForm_sound hL hs hp
+  obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hw' (spaceEnv rc.prog space) rfl hin
+  obtain ⟨out, k, hk, rel⟩ := quiet_path_rel slots ran
+    (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) hok hknown
+    (by rw [hc0]; omega) hconds
+  have hr0 : out.regs[0]!.toBitVec =
+      ((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64 := by
+    rw [houts 0 (by simp [exitSpec]), rel.regs 0 (by omega)]
+    rfl
+  exact bpfExecute_fail_of_space invoke env rc (keyRel_default _ _ · _) ok lay hsh hspace hregs
+    hstack hheap cu final.used hcu heapMax (by omega)
+    (UInt64.ofBitVec (((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64))
+    (fun e => hcode (congrArg UInt64.toBitVec e))
+    ⟨out, k + 0, hk 0, UInt64.eq_of_toBitVec_eq hr0, cu_sub (by omega) (by omega) (by rw [rel.cu, hc0])⟩
 
 end SolanaLift.Path
