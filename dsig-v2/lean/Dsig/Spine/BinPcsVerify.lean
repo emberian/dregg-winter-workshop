@@ -1,5 +1,6 @@
 import Dsig.Emit.Duplex
 import Dsig.Emit.Keccak256
+import Dsig.Emit.KeccakChain
 import Dsig.ConcreteSecurity.EverydayRows
 import Dsig.ConcreteSecurity.CommonRows
 import Dsig.ConcreteSecurity.BinPcsShipped
@@ -146,11 +147,23 @@ def MerkleSuite.keccakBit : MerkleSuite → Nat
   | .turboShake _ => 0
   | .keccak _ => 1
 
-/-! ## The transcript (`dsig_field::Duplex`, `BinTranscript`) -/
+/-! ## The transcript (`BinTranscript`: the word duplex or the Keccak-256 hash chain) -/
 
-/-- The word duplex transcript: `Keccak-p[1600, 12]` at capacity 512, 16 message words a call. -/
-structure Transcript where
-  d : Dsig.Emit.Duplex.Duplex
+/-- The transcript's engine (`BinTranscript`'s `Engine`): the word duplex over the permutation
+(`dsig_field::Duplex`, `Keccak-p[1600, 12]` at capacity 512, 16 message words a call), for proofs
+verified off chain or inside a proof; or the native Keccak-256 hash chain
+(`Dsig.Emit.KeccakChain`, `BinTranscript::new_evm`), for proofs a chain verifies with its
+`KECCAK256`. Both run the same word schedule: every absorb, draw and alignment of the verifier
+below is one of the three operations, by case. -/
+inductive Transcript where
+  | duplex (d : Dsig.Emit.Duplex.Duplex)
+  | chain (c : Dsig.Emit.KeccakChain.Chain)
+
+/-- Which engine a suite's transcript runs. -/
+inductive TranscriptKind where
+  | duplex
+  | chain
+  deriving DecidableEq, Repr
 
 namespace Transcript
 
@@ -158,8 +171,9 @@ namespace Transcript
 def formatWord : Nat := leNat (lbl "dsig/w1" ++ [0])
 
 /-- `BinTranscript::absorb_word`. -/
-def absorbWord [Permutation] (t : Transcript) (w : Nat) : Transcript :=
-  ⟨Dsig.Emit.Duplex.absorb t.d (UInt64.ofNat w)⟩
+def absorbWord [Permutation] : Transcript → Nat → Transcript
+  | .duplex d, w => .duplex (Dsig.Emit.Duplex.absorb d (UInt64.ofNat w))
+  | .chain c, w => .chain (Dsig.Emit.KeccakChain.absorb c (UInt64.ofNat w))
 
 /-- `BinTranscript::absorb_words`. -/
 def absorbWords [Permutation] (t : Transcript) (ws : List Nat) : Transcript :=
@@ -169,11 +183,13 @@ def absorbWords [Permutation] (t : Transcript) (ws : List Nat) : Transcript :=
 def absorbBytes [Permutation] (t : Transcript) (bs : Bytes) : Transcript :=
   (t.absorbWord bs.length).absorbWords ((chunks 8 bs).map leNat)
 
-/-- `Duplex::align`: permute pending words if absorbing and non-empty, drop unread output. -/
-def align [Permutation] (t : Transcript) : Transcript :=
-  let d := t.d
-  let d := if !d.squeezing && !d.pending.isEmpty then d.doCall d.pending else d
-  ⟨{ d with pending := [], squeezing := false, pos := 0 }⟩
+/-- `Duplex::align`: permute pending words if absorbing and non-empty, drop unread output;
+`Chain::align`: close when anything is pending or drawn. -/
+def align [Permutation] : Transcript → Transcript
+  | .duplex d =>
+    let d := if !d.squeezing && !d.pending.isEmpty then d.doCall d.pending else d
+    .duplex { d with pending := [], squeezing := false, pos := 0 }
+  | .chain c => .chain (Dsig.Emit.KeccakChain.align c)
 
 /-- `BinTranscript::absorb_digest_at`: a digest of width `db` as its `db / 8` little-endian words. -/
 def absorbDigest [Permutation] (t : Transcript) (db : Nat) (d : Bytes) : Transcript :=
@@ -187,10 +203,14 @@ def absorbExt [Permutation] (t : Transcript) (a : E) : Transcript :=
 def absorbExts [Permutation] (t : Transcript) (as : List E) : Transcript :=
   as.foldl absorbExt t
 
+/-- `BinTranscript::draw_word`, as the 64-bit word the engine reads. -/
+def drawWord64 [Permutation] : Transcript → UInt64 × Transcript
+  | .duplex d => ((Dsig.Emit.Duplex.draw d).1, .duplex (Dsig.Emit.Duplex.draw d).2)
+  | .chain c => ((Dsig.Emit.KeccakChain.draw c).1, .chain (Dsig.Emit.KeccakChain.draw c).2)
+
 /-- `BinTranscript::draw_word`. -/
 def drawWord [Permutation] (t : Transcript) : Nat × Transcript :=
-  let (w, d) := Dsig.Emit.Duplex.draw t.d
-  (w.toNat, ⟨d⟩)
+  (t.drawWord64.1.toNat, t.drawWord64.2)
 
 /-- `BinTranscript::challenge_ext`: five drawn words, `c₀` first. -/
 def challengeExt [Permutation] (t : Transcript) : E × Transcript :=
@@ -206,11 +226,46 @@ def challengeIndex [Permutation] (t : Transcript) (bits : Nat) : Nat × Transcri
   let (w, t) := t.drawWord
   (if bits = 0 then 0 else w % 2 ^ bits, t)
 
-/-- `BinTranscript::new(context)`. -/
-def new [Permutation] (context : Bytes) : Transcript :=
-  ((⟨Dsig.Emit.Duplex.init⟩ : Transcript).absorbWord formatWord).absorbBytes context
+/-- `BinTranscript::new(context)` (the duplex) or `BinTranscript::new_evm(context)` (the chain):
+the format word, then the context as a byte string. -/
+def newOf [Permutation] (k : TranscriptKind) (context : Bytes) : Transcript :=
+  let t : Transcript := match k with
+    | .duplex => .duplex Dsig.Emit.Duplex.init
+    | .chain => .chain Dsig.Emit.KeccakChain.init
+  (t.absorbWord formatWord).absorbBytes context
+
+/-- `BinTranscript::new(context)`: the duplex. -/
+def new [Permutation] (context : Bytes) : Transcript := newOf .duplex context
+
+/-- The duplex's state words (meaningful as a hand-over when aligned); the chain has none. -/
+def duplexState? : Transcript → Option KeccakState
+  | .duplex d => some d.st
+  | .chain _ => none
 
 end Transcript
+
+/-- A proof's hash suite: the Merkle trees' hash and width, and the transcript's engine. A proof
+a chain verifies takes `.keccak db` trees and the `.chain` transcript (every node and every
+transcript block one `KECCAK256`); a proof verified off chain or inside a proof takes the
+`TurboSHAKE256` trees and the `.duplex` transcript (`Keccak-p[1600, 12]`, half the rows in a
+circuit and the fastest native hash). -/
+structure Suite where
+  merkle : MerkleSuite
+  transcript : TranscriptKind
+  deriving DecidableEq, Repr
+
+/-- The transcript a suite's proofs run, for the application context `context`. -/
+def Suite.newTranscript [Permutation] (s : Suite) (context : Bytes) : Transcript :=
+  Transcript.newOf s.transcript context
+
+/-- The chain-bound suite at 32-byte digests (`Everyday80` on a chain). -/
+def Suite.evm32 : Suite := ⟨.keccak 32, .chain⟩
+
+/-- The chain transcript of `Transcript.newOf` is `KeccakChain.new`: on `b"row"`, the frame
+`BinTranscript::new_evm` writes (`evm_pair_frames_and_cursor`). -/
+example : (match @Transcript.newOf Permutation.keccak .chain [0x72, 0x6f, 0x77] with
+    | .chain c => c.frame | .duplex _ => []) = (Dsig.Emit.KeccakChain.new [0x72, 0x6f, 0x77]).frame := by
+  decide +kernel
 
 /-! ## The proof (`BinPcsProof`) and its decoding -/
 

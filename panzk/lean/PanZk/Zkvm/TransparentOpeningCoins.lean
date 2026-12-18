@@ -201,9 +201,16 @@ theorem sim_draw {t : KD} {d : TD} (h : Sim t d) :
         fun _ => by show t.pos + 1 ≤ 17; omega⟩, ?_⟩
       rw [toBitVec_wordAt _ t.pos (by omega), h.lanes t.pos (by omega), h.pos]
 
+/-- The duplex of a duplex transcript (the statements below take `.duplex` transcripts; a chain
+transcript has none and reads as the initial duplex). -/
+def duplexOf : Transcript → Dsig.Emit.Duplex.Duplex
+  | .duplex d => d
+  | .chain _ => Dsig.Emit.Duplex.init
+
 theorem sim_align {t : KD} {d : TD} (h : Sim t d) :
-    Sim (Transcript.align ⟨t⟩).d (d.align (perm 12)) := by
-  unfold Transcript.align TransparentDuplex.Duplex.align
+    Sim (duplexOf (Transcript.align (.duplex t))) (d.align (perm 12)) := by
+  simp only [Transcript.align, duplexOf]
+  unfold TransparentDuplex.Duplex.align
   have hl : d.pending.length = t.pending.length := by rw [← h.pending, List.length_map]
   have hc : (!t.squeezing && !t.pending.isEmpty) = (!d.squeezing && decide (d.pending.length > 0)) := by
     rw [← h.squeezing, hl]
@@ -221,8 +228,7 @@ def runT : List Event → Transcript → List UInt64 × Transcript
   | [], t => ([], t)
   | .absorb w :: es, t => runT es (t.absorbWord w.toNat)
   | .draw :: es, t =>
-    ((Dsig.Emit.Duplex.draw t.d).1 :: (runT es ⟨(Dsig.Emit.Duplex.draw t.d).2⟩).1,
-      (runT es ⟨(Dsig.Emit.Duplex.draw t.d).2⟩).2)
+    (t.drawWord64.1 :: (runT es t.drawWord64.2).1, (runT es t.drawWord64.2).2)
   | .align :: es, t => runT es t.align
 
 theorem ofNat_toNat (w : BitVec 64) : UInt64.ofNat w.toNat = UInt64.ofBitVec w := by
@@ -231,20 +237,20 @@ theorem ofNat_toNat (w : BitVec 64) : UInt64.ofNat w.toNat = UInt64.ofBitVec w :
 
 /-- **The transcript model is the word model.** From agreeing states, the two models draw the
 same words on every event list and end agreeing. -/
-theorem runT_sim : ∀ (es : List Event) (t : Transcript) (d : TD), Sim t.d d →
-    Sim (runT es t).2.d (TransparentDuplex.Duplex.run (perm 12) es d).2 ∧
-      (runT es t).1.map UInt64.toBitVec = (TransparentDuplex.Duplex.run (perm 12) es d).1
+theorem runT_sim : ∀ (es : List Event) (t : Dsig.Emit.Duplex.Duplex) (d : TD), Sim t d →
+    Sim (duplexOf (runT es (.duplex t)).2) (TransparentDuplex.Duplex.run (perm 12) es d).2 ∧
+      (runT es (.duplex t)).1.map UInt64.toBitVec = (TransparentDuplex.Duplex.run (perm 12) es d).1
   | [], _, _, h => ⟨h, rfl⟩
   | .absorb w :: es, t, d, h => by
     simp only [runT, TransparentDuplex.Duplex.run]
     apply runT_sim es
-    show Sim (Dsig.Emit.Duplex.absorb t.d (UInt64.ofNat w.toNat)) _
+    show Sim (Dsig.Emit.Duplex.absorb t (UInt64.ofNat w.toNat)) _
     rw [ofNat_toNat]
     exact sim_absorb h w
   | .draw :: es, t, d, h => by
-    simp only [runT, TransparentDuplex.Duplex.run, List.map_cons]
+    simp only [runT, TransparentDuplex.Duplex.run, List.map_cons, Transcript.drawWord64]
     obtain ⟨h1, h2⟩ := sim_draw h
-    obtain ⟨i1, i2⟩ := runT_sim es ⟨(Dsig.Emit.Duplex.draw t.d).2⟩ _ h1
+    obtain ⟨i1, i2⟩ := runT_sim es (Dsig.Emit.Duplex.draw t).2 _ h1
     exact ⟨i1, by rw [h2, i2]⟩
   | .align :: es, t, d, h => by
     simp only [runT, TransparentDuplex.Duplex.run]
@@ -265,23 +271,23 @@ the transcript model draws as many words as the cursor gives draw offsets, and t
 drawn is `squeezedFrom (perm 12) A calls st0 0 0` at the `k`-th offset, below `17 * drawn calls`,
 `calls` the cursor's call table. -/
 theorem runT_draws (es : List Event) (A : Nat → BitVec 64)
-    (hA : ∀ k (h : k < (absorbs es).length), A k = (absorbs es)[k]) (t : Transcript) (st0 : List (BitVec 64))
-    (hsim : Sim t.d ⟨st0, [], false, 0⟩) :
-    (runT es t).1.length = (cursorRun es {}).doffs.length ∧
-      ∀ k < (runT es t).1.length,
-        ((runT es t).1.getD k 0).toBitVec =
+    (hA : ∀ k (h : k < (absorbs es).length), A k = (absorbs es)[k]) (t₀ : Dsig.Emit.Duplex.Duplex)
+    (st0 : List (BitVec 64)) (hsim : Sim t₀ ⟨st0, [], false, 0⟩) :
+    (runT es (.duplex t₀)).1.length = (cursorRun es {}).doffs.length ∧
+      ∀ k < (runT es (.duplex t₀)).1.length,
+        ((runT es (.duplex t₀)).1.getD k 0).toBitVec =
             squeezedFrom (perm 12) A (cursorRun es {}).calls st0 0 0 ((cursorRun es {}).doffs.getD k 0) ∧
           (cursorRun es {}).doffs.getD k 0 < 17 * drawn (cursorRun es {}).calls := by
   obtain ⟨-, -, -, i4, i5⟩ := TransparentDuplex.run_inv (perm 12) A st0 es ⟨st0, [], false, 0⟩ {} []
     (TransparentDuplex.inv_new (perm 12) A st0) (fun k hk => by
       rw [show ({} : TransparentVm.Cursor).apos = 0 from rfl, Nat.zero_add]; exact hA k hk)
-  obtain ⟨-, hm⟩ := runT_sim es t _ hsim
+  obtain ⟨-, hm⟩ := runT_sim es t₀ _ hsim
   rw [List.nil_append] at i5
-  have hlen : (runT es t).1.length = (TransparentDuplex.Duplex.run (perm 12) es ⟨st0, [], false, 0⟩).1.length := by
+  have hlen : (runT es (.duplex t₀)).1.length = (TransparentDuplex.Duplex.run (perm 12) es ⟨st0, [], false, 0⟩).1.length := by
     rw [← hm, List.length_map]
   refine ⟨hlen.trans i4, fun k hk => ?_⟩
   obtain ⟨e1, e2⟩ := i5 k (by omega) (by omega)
-  have hx : ((runT es t).1.getD k 0).toBitVec = (TransparentDuplex.Duplex.run (perm 12) es ⟨st0, [], false, 0⟩).1[k]'(by omega) := by
+  have hx : ((runT es (.duplex t₀)).1.getD k 0).toBitVec = (TransparentDuplex.Duplex.run (perm 12) es ⟨st0, [], false, 0⟩).1[k]'(by omega) := by
     simp only [← hm, List.getElem_map, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hk, Option.getD_some]
   have hd : (cursorRun es {}).doffs.getD k 0 = (cursorRun es {}).doffs[k]'(by omega) := by
     rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), Option.getD_some]
@@ -497,7 +503,7 @@ theorem ofDraws_drop (l : List UInt64) (k j : Nat) : ofDraws (l.drop k) j = ofDr
   simp only [List.getD_eq_getElem?_getD, List.getElem?_drop, Nat.add_assoc]
 
 theorem nDraws_abs (W : Nat → BitVec 64) (l : List (Option Nat)) : nDraws ((l.map OEv.abs).map (OEv.inst W)) = 0 := by
-  rw [← runT_length _ ⟨Dsig.Emit.Duplex.init⟩, runT_abs]; rfl
+  rw [← runT_length _ (.duplex Dsig.Emit.Duplex.init), runT_abs]; rfl
 
 theorem nDraws_wordsO (W : Nat → BitVec 64) (o : Option Nat) (n : Nat) : nDraws ((wordsO o n).map (OEv.inst W)) = 0 := by
   rw [wordsO_eq, nDraws_abs]
@@ -667,7 +673,7 @@ theorem sampleQueries_runT (bits : Nat) : ∀ (n : Nat) (t : Transcript),
   | 0, _ => rfl
   | n + 1, t => by
     simp only [sampleQueries, List.replicate_succ, runT]
-    rw [show t.challengeIndex bits = (qv bits (Dsig.Emit.Duplex.draw t.d).1, ⟨(Dsig.Emit.Duplex.draw t.d).2⟩) from rfl,
+    rw [show t.challengeIndex bits = (qv bits t.drawWord64.1, t.drawWord64.2) from rfl,
       sampleQueries_runT bits n]
     simp only [List.range_succ_eq_map, List.map_cons, List.map_map, List.getD_cons_zero]
     rfl
@@ -937,9 +943,10 @@ theorem coins_eq (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (ks : K
         (List.range n).map (heapStream heap 0#64) := by
       rw [absorbs_inst, habs, List.map_map]; rfl
     simp only [e, List.getElem_map, List.getElem_range]
-  have hsim : Sim (resumed ks).d ⟨st, [], false, 0⟩ :=
-    ⟨fun j hj => hst j hj, rfl, by simp [resumed], rfl, rfl, fun h => absurd h (by simp [resumed])⟩
-  obtain ⟨hDlen, hDk⟩ := runT_draws _ _ hA (resumed ks) st hsim
+  have hsim : Sim ⟨ks, [], [], false, 0⟩ ⟨st, [], false, 0⟩ :=
+    ⟨fun j hj => hst j hj, rfl, by simp, rfl, rfl, fun h => absurd h (by simp)⟩
+  obtain ⟨hDlen, hDk⟩ := runT_draws _ _ hA ⟨ks, [], [], false, 0⟩ st hsim
+  rw [show (Transcript.duplex ⟨ks, [], [], false, 0⟩) = resumed ks from rfl] at hDlen hDk
   obtain ⟨hdo, hca⟩ := cursorRun_inst (heapStream heap 0#64) (coinsO r (openingPlan r).offsets) {}
   rw [hdo, hca, hcl] at hDk
   rw [hdo] at hDlen
@@ -1027,9 +1034,9 @@ theorem draw_bound (r : Row) (hco : coinsChecked r (openingPlan r) = true) :
     have e : absorbs ((coinsO r (openingPlan r).offsets).map (OEv.inst W)) = (List.range n).map W := by
       rw [absorbs_inst, habs, List.map_map]; rfl
     simp only [e, List.getElem_map, List.getElem_range]
-  have hsim : Sim (resumed (ksOf [])).d ⟨[], [], false, 0⟩ :=
-    ⟨fun j hj => lanesOf_ksOf [] j hj, rfl, by simp [resumed], rfl, rfl, fun h => absurd h (by simp [resumed])⟩
-  obtain ⟨hDlen, hDk⟩ := runT_draws _ _ hA (resumed (ksOf [])) [] hsim
+  have hsim : Sim ⟨ksOf [], [], [], false, 0⟩ ⟨[], [], false, 0⟩ :=
+    ⟨fun j hj => lanesOf_ksOf [] j hj, rfl, by simp, rfl, rfl, fun h => absurd h (by simp)⟩
+  obtain ⟨hDlen, hDk⟩ := runT_draws _ _ hA ⟨ksOf [], [], [], false, 0⟩ [] hsim
   obtain ⟨hdo, hca⟩ := cursorRun_inst W (coinsO r (openingPlan r).offsets) {}
   rw [hdo, hca, hcl] at hDk
   rw [hdo] at hDlen
