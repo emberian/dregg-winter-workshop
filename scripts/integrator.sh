@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# The integrator: a compile loop over the Mac working tree (an early warning) and a test loop over
-# the committed tree (HEAD), so one lane's half-saved file never blocks another lane's tests.
+# The integrator: a compile loop over the Mac working tree and a test loop over that working tree,
+# healed where a crate does not compile (heal_snapshot), so no lane's broken file, committed or not,
+# blocks another lane's tests, and no lane has to commit to get its edit tested.
 #
 #   scripts/integrator.sh start | stop | status | web
 #
 # Fast loop, persvati, never waits for tests (a pass every few minutes):
 #   snapshot the Mac tree ($ST/snap), sync it to persvati:wt, `cargo check --locked --workspace
 #   --all-targets --keep-going` on its own warm target, the standalone workspaces whose files
-#   changed; publish verdict.txt at once. It gates nothing.
+#   changed; publish verdict.txt at once. Its snapshot ($ST/snap) is what the test loop takes.
 # Lean, persvati, beside it: each Lean project holding or requiring a changed file is rebuilt
 #   (`lake build` plus every lean_lib and lean_exe; warm oleans), in its own copy of the tree.
-# Test loop, hbox: on HEAD (exported, with the Mac's emitted artifacts staged), a workspace check that
-#   decides which crates build and names the commit and lane behind each that does not, then every
+# Test loop, hbox: on the latest working-tree snapshot, healed (heal_snapshot: files that do not
+#   compile replaced from HEAD or the last good tree, each substitution named), then every
 #   narrow test in scripts/integrator-gates.tsv whose
 #   crate or a dependency changed (one `cargo test --no-run` per crate, panzk/dsig and the rest in
 #   two targets in parallel; light runs three at a time at 6 GB, heavy ones one at a time at 32 GB),
@@ -401,7 +402,7 @@ select_gates() { # cycle loop-id: mark stale gates, write run.<cyc> (blocked one
   : > "$ST/run.$cyc"; : > "$ST/run.$cyc.keyed"
   lib_blocked "$ST/logs/$lid.log"
   while IFS=$'\t' read -r lane crate target features filters class env args; do
-    [[ "$env" == *INTEG_TREE=1* ]] && continue    # a --tree request: tree_requests runs it
+    [[ "$env" == *INTEG_BASE=* ]] && continue    # a request on another base: alt_requests runs it
     line="$lane	$crate	$target	$features	$filters	$class	$env	$args"; gid=$(gate_id "$line")
     gset "$gid" line "$line"
     grep -qxF "$line" "$ST/oneoff.tsv" 2>/dev/null && gset "$gid" oneoff 1
@@ -499,11 +500,22 @@ gate_cmd() { # gid -> the bash snippet that runs its executables on the box that
 # One-off requests (`test <crate> ...` sent to integrator on the bus) are gates for one run: the
 # requester hears the result line and log path once, and the line leaves oneoff.tsv.
 oneoff_lines() { cat "$ST/oneoff.tsv" 2>/dev/null; }
+# Which tree a one-off ran on, with the batch's substitutions that touched its crate.
+oneoff_base() { # line
+  local env crate sub; env=$(cut -f7 <<< "$1"); crate=$(cut -f2 <<< "$1")
+  case "$env" in
+    *INTEG_BASE=head*) echo "HEAD$(grep -oE 'INTEG_WITH=[^ ]+' <<< "$env" | sed 's/INTEG_WITH=/ with /; s/,/ /g')" ;;
+    *INTEG_BASE=heal*) echo "the batch's tree with$(grep -oE 'INTEG_WITH=[^ ]+' <<< "$env" | sed 's/INTEG_WITH=/ /; s/,/ /g') from your working tree" ;;
+    *) sub=$(awk -F'\t' '{printf "%s%s: %s from %s", (NR > 1 ? "; " : ""), $1, $2, $3}' "$ST/healed.txt" 2>/dev/null | cut -c1-300)
+       echo "the working tree of $(s=$(cat "$ST/slow-snap" 2>/dev/null); echo "${s:9:2}:${s:11:2}")${sub:+ (substituted because they did not compile: $sub)}" ;;
+  esac
+}
+
 oneoff_done() { # gid
   local gid=$1 line lane
   [ -n "$(gget "$gid" oneoff)" ] || return 0
   line=$(gget "$gid" line); lane=${line%%	*}
-  "${XBUS[@]}" send "$ME" "$lane" "integrator: your test $(cut -f2-5 <<< "$line" | tr '\t' ' ' | sed 's/ - / /g') -> $(gget "$gid" status) at $(gget "$gid" cycle), on $( [[ "$line" == *INTEG_TREE=1* ]] && echo "your working tree" || echo "HEAD $(cut -c1-9 "$ST/slow-snap")"). $(gget "$gid" note | cut -c1-500) log: $(gget "$gid" log)" > /dev/null
+  "${XBUS[@]}" send "$ME" "$lane" "integrator: your test $(cut -f2-5 <<< "$line" | tr '\t' ' ' | sed 's/ - / /g') -> $(gget "$gid" status) at $(gget "$gid" cycle), on $(oneoff_base "$line"). $(gget "$gid" note | cut -c1-500) log: $(gget "$gid" log)" > /dev/null
   grep -vxF "$line" "$ST/oneoff.tsv" > "$ST/oneoff.tsv.new"; mv "$ST/oneoff.tsv.new" "$ST/oneoff.tsv"
   rm -f "$GS/$gid/oneoff"
 }
@@ -716,8 +728,10 @@ fast_loop() {
   P=$(hroot persvati)
   while :; do
     t0=$(date +%s); id=$(date +%Y%m%d-%H%M%S)
-    until mkdir "$ST/snap.lock" 2>/dev/null; do sleep 1; done   # tree_requests reads snap
-    rsync -a --delete "${EXCLUDES[@]}" "$REPO/" "$ST/snap/" 2>> "$ST/serve.log"
+    until mkdir "$ST/snap.lock" 2>/dev/null; do sleep 1; done   # the test loop copies snap under this lock
+    if rsync -a --delete --itemize-changes "${EXCLUDES[@]}" "$REPO/" "$ST/snap/" 2>> "$ST/serve.log" | grep -q . || [ ! -s "$ST/snap.id" ]; then
+      echo "$id" > "$ST/snap.id"    # the snapshot the next test batch takes
+    fi
     rmdir "$ST/snap.lock"
     sync_to persvati "$P/wt" "$ST/snap" > "$ST/fast-changed"
     if [ ! -s "$ST/fast-changed" ] && [ -f "$ST/fast-done" ]; then
@@ -769,92 +783,121 @@ stall_watch() { # the fast loop silent 15 min, or the slow loop 90 min: the root
   done
 }
 
-# The committed tree a test batch builds: HEAD exported (git archive) with the generated artifacts
-# staged from the Mac checkout as they are on disk (scripts/emit-all --stage), in $ST/head.
-head_export() { # sha
-  rm -rf "$ST/head.new" && mkdir -p "$ST/head.new" \
-    && (cd "$REPO" && git archive "$1" | tar -x -C "$ST/head.new") \
-    && (cd "$REPO" && bash scripts/emit-all --stage "$ST/head.new") > "$ST/stage.log" 2>&1 \
-    && rm -rf "$ST/head" && mv "$ST/head.new" "$ST/head"
+# A test batch's tree: the Mac working tree as the compile loop last snapshotted it ($ST/snap),
+# uncommitted edits included, healed so that nobody's broken file stops anyone else's tests
+# (ember, 2026-12-18: "we need to be more fluid and less rigid"). heal_snapshot checks the workspace
+# on hbox and, for each crate that does not compile, substitutes and checks again:
+#   round 1: each file its errors name, from HEAD (absent from HEAD: from the last good tree);
+#   round 2: the crate's directory, from HEAD (its edited and new files; ignored artifacts stay);
+#   round 3: the crate's directory from the last good tree ($ST/lastgood: per crate, the directory
+#            as it was in the last snapshot in which that crate built).
+# What is still red after that is blocked. $ST/healed.txt names every substitution (crate, path,
+# source, the error that caused it); the lane whose file was replaced hears once.
+
+# HEAD exported (git archive) with the emitted artifacts staged from the Mac checkout, into <dir>.
+head_export() { # dir
+  local d=$1 sha; sha=$(cd "$REPO" && git rev-parse HEAD)
+  rm -rf "$d.new" && mkdir -p "$d.new" \
+    && (cd "$REPO" && git archive "$sha" | tar -x -C "$d.new") \
+    && (cd "$REPO" && bash scripts/emit-all --stage "$d.new") > "$ST/stage.log" 2>&1 \
+    && rm -rf "$d" && mv "$d.new" "$d"
 }
 
-# The workspace check of a batch's HEAD on hbox (in the test target, whose build scripts and proc
-# macros it shares). Which libraries fail decides which gates are blocked; each crate that fails is
-# attributed (head_attrib).
-head_check() { # cycle sha
-  local id=hc-$1
-  JOB_SLOT=integ-build JOB_JOBS=16 JOB_TARGET=$(hroot hbox)/target-test JOB_ENV=$TEST_ENV rjob hbox "$id" 16G 1h \
+# The workspace check of hbox:wt (the test target's build scripts and proc macros are shared).
+ws_check() { # job id
+  JOB_SLOT=integ-build JOB_JOBS=16 JOB_TARGET=$(hroot hbox)/target-test JOB_ENV=$TEST_ENV rjob hbox "$1" 16G 1h \
     cargo check --locked --workspace --all-targets --keep-going --message-format=short
-  echo "$id" > "$ST/head-check-id"; echo "$RC" > "$ST/head-check-rc"
-  head_attrib "$2" "$ST/logs/$id.log"
-  echo "$1 $2" > "$ST/head-check.info"; write_verdict
 }
 
-# A crate that does not build at HEAD: its first error, the commits since the HEAD at which it last
-# built (lastgreen.tsv) that touched the erroring file (or the crate), and the lane: the one that
-# announced that commit on the bus, else the last to lock the file there, else its owner. That lane
-# hears once per breaking commit. head-reds.txt holds one line per crate for the verdict.
-head_attrib() { # sha check-log
-  local sha=$1 lg=$2 c dir first f prev commits top lane key t
-  [ -s "$lg" ] || return 0
-  grep -oE 'could not compile `[^`]+` \([^)]*\)' "$lg" | sort -u > "$ST/head-failed"
-  node -e '
-    const fs = require("fs"); const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-    const ws = new Set(m.workspace_members); for (const p of m.packages) if (ws.has(p.id)) console.log(p.name);' \
-    "$ST/metadata.json" 2>/dev/null | sort -u > "$ST/ws-members"
-  if grep -q 'Finished\|could not compile' "$lg"; then   # the check ran: every member that compiled is green at sha
-    lib_blocked "$lg"    # crates skipped because a dependency failed did not build either
-    { cut -d'`' -f2 "$ST/head-failed"; cut -f1 "$ST/libs-blocked"; } | sort -u > "$ST/head-failed-crates"
-    { grep -vxFf "$ST/head-failed-crates" "$ST/ws-members" | awk -v s="$sha" '{print $0 "\t" s}'
-      [ ! -f "$ST/lastgreen.tsv" ] || awk -F'\t' 'NR==FNR{f[$1]=1; next} ($1 in f)' "$ST/head-failed-crates" "$ST/lastgreen.tsv"; } \
-      | sort -u -t$'\t' -k1,1 > "$ST/lastgreen.tsv.new" && mv "$ST/lastgreen.tsv.new" "$ST/lastgreen.tsv"
+# The lane to tell about a path: the last to lock it on the bus, else its owner.
+lane_of_path() {
+  local l; l=$(grep -F "\"file:$1\"" "$HOME/.dww-xbus/xbus.jsonl" 2>/dev/null | grep '"type":"lock"' | tail -1 | grep -o '"from":"[^"]*"' | cut -d'"' -f4)
+  echo "${l:-$(owner_of "$1")}"
+}
+
+# Record a substitution and tell the lane once (per path and error).
+healed_note() { # crate path source error
+  local c=$1 f=$2 src=$3 err=$4 lane key
+  printf '%s\t%s\t%s\t%s\n' "$c" "$f" "$src" "$err" >> "$ST/healed.txt.new"
+  lane=$(lane_of_path "$f"); key=$(printf '%s %s' "$f" "$err" | md5 -q | cut -c1-12)
+  mkdir -p "$ST/notified"
+  if [ "$lane" != unowned ] && [ ! -e "$ST/notified/$key" ] && ! grep -qx "$lane" "$ST/parked.txt" 2>/dev/null; then
+    touch "$ST/notified/$key"
+    "${XBUS[@]}" send "$ME" "$lane" "integrator: $c does not compile in the working tree, so this test batch took $f from $src and tested everything else as you have it. The error: ${err:0:300}. Your file is untouched on the Mac; fix it when you can." > /dev/null
   fi
-  mkdir -p "$ST/notified"; : > "$ST/head-reds.txt"
-  for c in $(cut -d'`' -f2 "$ST/head-failed" | sort -u); do
-    t=$(grep "\`$c\`" "$ST/head-failed" | sed -E 's/.*\((.*)\)/\1/' | tr '\n' ',' | sed 's/,$//; s/,/, /g')
-    dir=$(crate_dir_rel "$c")
-    first=$(grep -m1 -E "^${dir:-NONE}/[^ ]*:[0-9]+:[0-9]+: (error|warning)" "$lg" | cut -c1-200)
-    [ -n "$first" ] || first=$(grep -m1 -E "^error" "$lg" | cut -c1-200)
-    f=${first%%:*}; [ -e "$REPO/$f" ] || f=$dir
-    prev=$(awk -F'\t' -v c="$c" '$1==c{print $2}' "$ST/lastgreen.tsv" 2>/dev/null)
-    if [ -n "$prev" ]; then commits=$(cd "$REPO" && git log --format='%h %s' "$prev..$sha" -- "$f" | head -3 | cut -c1-90)
-    else commits=$(cd "$REPO" && git log --format='%h %s' -2 "$sha" -- "$f" | cut -c1-90); fi
-    top=${commits%% *}
-    lane=""
-    [ -n "$top" ] && lane=$(grep -m1 -F "${top:0:9}" "$HOME/.dww-xbus/xbus.jsonl" 2>/dev/null | grep -o '"from":"[^"]*"' | head -1 | cut -d'"' -f4)
-    [ -n "$lane" ] || lane=$(grep -F "\"file:$f\"" "$HOME/.dww-xbus/xbus.jsonl" 2>/dev/null | grep '"type":"lock"' | tail -1 | grep -o '"from":"[^"]*"' | cut -d'"' -f4)
-    [ -n "$lane" ] || lane=$(owner_of "$f")
-    echo "$c ($t): $first | lane $lane | $( [ -n "$prev" ] && echo "built at ${prev:0:9}; since then on $f:" || echo "last commits on $f:") $(tr '\n' ';' <<< "$commits" | sed 's/;$//; s/;/; /g')" >> "$ST/head-reds.txt"
-    key="$c-${top:-none}"
-    if [ -n "$top" ] && [ ! -e "$ST/notified/$key" ] && [ "$lane" != unowned ] && ! grep -qx "$lane" "$ST/parked.txt" 2>/dev/null; then
-      touch "$ST/notified/$key"
-      "${XBUS[@]}" send "$ME" "$lane" "integrator: $c does not build at HEAD ${sha:0:9} ($t), so its gates and every crate depending on it are blocked for all lanes. First error: $first. Commits on $f since it last built: $(tr '\n' ';' <<< "$commits" | sed 's/;$//'). Fix forward in a commit; the next batch builds HEAD again." > /dev/null
-    fi
-  done
 }
 
-converge() { # the test loop, on hbox, over the committed tree: HEAD with the Mac's emitted artifacts
-  local cyc t0 lid sha fgp sbp
-  while :; do
-    cyc=$(date +%Y%m%d-%H%M%S); t0=$(date +%s)
-    sha=$(cd "$REPO" && git rev-parse --short=12 HEAD)
-    # A HEAD already tested waits for the next commit, unless requests are queued.
-    if [ "$sha" = "$(cat "$ST/slow-snap" 2>/dev/null)" ] && [ -f "$ST/cycle-done" ] && [ ! -s "$ST/oneoff.tsv" ]; then
-      touch "$ST/cycle-idle"; progress "$cyc" "idle (HEAD $sha tested; waiting for a commit or a request)"; sleep 20; continue
-    fi
-    progress "$cyc" "export HEAD $sha"
-    if ! head_export "$sha"; then log "batch $cyc: exporting HEAD $sha failed (see $ST/stage.log)"; sleep 60; continue; fi
-    sync_to hbox "$(hroot hbox)/wt" "$ST/head" > "$ST/changed.$cyc"
-    echo "$sha" > "$ST/slow-snap"; touch "$ST/last-sync"
-    cat "$ST/changed.$cyc" >> "$ST/changed.pending"; rm -f "$ST/changed.$cyc"
-    log "batch $cyc on HEAD $sha: $(wc -l < "$ST/changed.pending" | tr -d ' ') changed path(s)"
-    "${XBUS[@]}" send "$ME" all "integrator: test batch $cyc builds HEAD ${sha:0:9} ($(cd "$REPO" && git log -1 --format='%cd: %s' --date=format:%H:%M "$sha" | cut -c1-90)); commits after it go in the next batch. Queued requests: $(grep -c . "$ST/oneoff.tsv" 2>/dev/null || echo 0)." > /dev/null
-    if [ ! -s "$ST/metadata.json" ] || grep -qE '(^|/)Cargo\.(toml|lock)$' "$ST/changed.pending"; then
+heal_snapshot() { # cycle: $ST/heal (a copy of the working-tree snapshot) -> hbox:wt, healed and checked
+  local cyc=$1 round lid c dir f err files
+  : > "$ST/healed.txt.new"
+  for round in 0 1 2 3; do
+    sync_to hbox "$(hroot hbox)/wt" "$ST/heal" >> "$ST/changed.pending"
+    if [ "$round" = 0 ] && { [ ! -s "$ST/metadata.json" ] || grep -qE '(^|/)Cargo\.(toml|lock)$' "$ST/changed.pending"; }; then
       hssh hbox "cd $(hroot hbox)/wt && \$HOME/.cargo/bin/cargo metadata --format-version 1 --locked 2>/dev/null" < /dev/null > "$ST/metadata.json.new" \
         && [ -s "$ST/metadata.json.new" ] && mv "$ST/metadata.json.new" "$ST/metadata.json"
     fi
-    progress "$cyc" "workspace check of HEAD $sha"
-    head_check "$cyc" "$sha"; lid=$(cat "$ST/head-check-id")
+    progress "$cyc" "workspace check $round of the working tree$( [ "$round" -gt 0 ] && echo ", healed")"
+    lid=hc-$cyc-$round; ws_check "$lid"
+    grep -oE 'could not compile `[^`]+`' "$ST/logs/$lid.log" | cut -d'`' -f2 | sort -u > "$ST/heal-failed"
+    [ -s "$ST/heal-failed" ] && [ "$round" -lt 3 ] || break
+    for c in $(cat "$ST/heal-failed"); do
+      dir=$(crate_dir_rel "$c"); [ -n "$dir" ] || continue
+      err=$(grep -m1 -E "^$dir/[^ ]*:[0-9]+:[0-9]+: error" "$ST/logs/$lid.log" || grep -m1 -E '^error' "$ST/logs/$lid.log"); err=${err:0:300}
+      case $round in
+        0) files=$(grep -E '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/logs/$lid.log" | cut -d: -f1 | grep "^$dir/" | sort -u)
+           for f in $files; do
+             [ -f "$REPO/$f" ] || continue
+             if (cd "$REPO" && git diff --quiet HEAD -- "$f" 2>/dev/null) && (cd "$REPO" && git cat-file -e "HEAD:$f" 2>/dev/null); then continue; fi   # already HEAD's
+             if (cd "$REPO" && git cat-file -e "HEAD:$f" 2>/dev/null); then
+               rm -f "$ST/heal/$f"; mkdir -p "$(dirname "$ST/heal/$f")" && (cd "$REPO" && git show "HEAD:$f") > "$ST/heal/$f" && healed_note "$c" "$f" HEAD "$err"
+             elif [ -f "$ST/lastgood/$f" ]; then
+               rm -f "$ST/heal/$f"; mkdir -p "$(dirname "$ST/heal/$f")" && cp -p "$ST/lastgood/$f" "$ST/heal/$f" && healed_note "$c" "$f" "the last good tree" "$err"
+             fi
+           done ;;
+        1) files=$(cd "$REPO" && { git ls-files -m -d -o --exclude-standard -- "$dir"; } | sort -u)
+           [ -n "$files" ] || continue
+           for f in $files; do rm -f "$ST/heal/$f"; done
+           (cd "$REPO" && git archive HEAD -- "$dir") | tar -x -C "$ST/heal" 2>/dev/null
+           healed_note "$c" "$dir/ ($(wc -w <<< "$files" | tr -d ' ') edited or new files)" HEAD "$err" ;;
+        2) [ -d "$ST/lastgood/$dir" ] || continue
+           rsync -a --delete "$ST/lastgood/$dir/" "$ST/heal/$dir/"
+           healed_note "$c" "$dir/" "the last good tree" "$err" ;;
+      esac
+    done
+  done
+  mv "$ST/healed.txt.new" "$ST/healed.txt"
+  echo "$lid" > "$ST/head-check-id"; echo "$cyc $(cat "$ST/slow-snap")" > "$ST/head-check.info"
+  # The last good tree: every crate that built in this snapshot keeps its directory as it is now.
+  lib_blocked "$ST/logs/$lid.log"
+  { cat "$ST/heal-failed"; cut -f1 "$ST/libs-blocked"; } | sort -u > "$ST/heal-red"
+  if [ ! -d "$ST/lastgood" ]; then cp -R "$ST/heal" "$ST/lastgood"
+  else
+    awk -F'\t' 'NR==FNR{r[$1]=1; next} !($1 in r){print $2}' "$ST/heal-red" "$ST/crates.tsv" | while read -r dir; do
+      dir=${dir#"$REPO"/}; [ -d "$ST/heal/$dir" ] && mkdir -p "$ST/lastgood/$dir" && rsync -a --delete "$ST/heal/$dir/" "$ST/lastgood/$dir/"
+    done
+  fi
+  # check requests start from this healed tree
+  rsync -a --delete "$ST/heal/" "$ST/healed/"
+  write_verdict
+}
+
+converge() { # the test loop, on hbox, over the working tree healed by heal_snapshot
+  local cyc t0 lid sid fgp sbp
+  while :; do
+    cyc=$(date +%Y%m%d-%H%M%S); t0=$(date +%s)
+    sid=$(cat "$ST/snap.id" 2>/dev/null)
+    # A snapshot already tested waits for the next change, unless requests are queued.
+    if [ -z "$sid" ] || { [ "$sid" = "$(cat "$ST/slow-snap" 2>/dev/null)" ] && [ -f "$ST/cycle-done" ] && [ ! -s "$ST/oneoff.tsv" ]; }; then
+      touch "$ST/cycle-idle"; progress "$cyc" "idle (working tree ${sid:-not yet snapshotted} tested; waiting for a change or a request)"; sleep 20; continue
+    fi
+    progress "$cyc" "copy of the working-tree snapshot $sid"
+    until mkdir "$ST/snap.lock" 2>/dev/null; do sleep 1; done
+    sid=$(cat "$ST/snap.id"); rsync -a --delete "$ST/snap/" "$ST/heal/"
+    rmdir "$ST/snap.lock"
+    echo "$sid" > "$ST/slow-snap"; touch "$ST/last-sync"
+    log "batch $cyc on the working tree of $sid"
+    "${XBUS[@]}" send "$ME" all "integrator: test batch $cyc tests the working tree as of ${sid:9:2}:${sid:11:2}:${sid:13:2} (uncommitted edits included); a crate that does not compile is healed from HEAD or its last good tree, named in verdict.txt. Queued requests: $(grep -c . "$ST/oneoff.tsv" 2>/dev/null || echo 0)." > /dev/null
+    heal_snapshot "$cyc"; lid=$(cat "$ST/head-check-id")
     progress "$cyc" "selecting gates"
     cp "$ST/changed.pending" "$ST/changed.used.$cyc"
     affected_crates "$ST/changed.used.$cyc" | sort -u > "$ST/affected.$cyc"
@@ -870,11 +913,11 @@ converge() { # the test loop, on hbox, over the committed tree: HEAD with the Ma
     fi
     progress "$cyc" "gate runs"
     gate_runs "$cyc"
-    tree_requests "$cyc"
+    alt_requests "$cyc"
     if [ -f "$ST/lock-retry.$cyc" ]; then progress "$cyc" "Cargo.lock resolution"; lock_resolve hbox; fi
     progress "$cyc" "fast gate"
     wait "$fgp"
-    echo "$cyc $(( $(date +%s) - t0 )) $sha" > "$ST/slow-batch.info"
+    echo "$cyc $(( $(date +%s) - t0 )) $sid" > "$ST/slow-batch.info"
     write_verdict
     touch "$ST/cycle-done"; echo "$cyc $(( $(date +%s) - t0 ))" >> "$ST/cycles.log"
     progress "$cyc" "measuring my hbox tree"; tree_trim
@@ -883,23 +926,23 @@ converge() { # the test loop, on hbox, over the committed tree: HEAD with the Ma
   done
 }
 
-# One-off requests sent with --tree test the Mac working tree as the fast loop last synced it,
-# uncommitted edits included: after the HEAD gates, in hbox:wt-tree, with the same targets (its
-# workspace crates build under their own paths there; registry dependencies are shared).
-tree_requests() { # cycle
-  local cyc=$1 tc=${1}t gid
-  : > "$ST/run.$tc"
+# One-off requests on another base (INTEG_BASE in their env column): --head (HEAD, plus --with files)
+# or --with alone (the batch's healed tree plus exactly those files from the working tree). Each runs
+# after the batch's gates in hbox:wt-alt, one tree per request, with the same test target.
+alt_requests() { # cycle
+  local cyc=$1 line gid env base with n=0 tc p
   while IFS= read -r line; do
-    [[ "$(cut -f7 <<< "$line")" == *INTEG_TREE=1* ]] || continue
-    gid=$(gate_id "$line"); gset "$gid" line "$line"; gset "$gid" oneoff 1; echo "$gid" >> "$ST/run.$tc"
+    env=$(cut -f7 <<< "$line"); [[ "$env" == *INTEG_BASE=* ]] || continue
+    base=$(grep -oE 'INTEG_BASE=[a-z]+' <<< "$env" | cut -d= -f2); with=$(grep -oE 'INTEG_WITH=[^ ]+' <<< "$env" | cut -d= -f2 | tr ',' ' ')
+    n=$((n + 1)); tc=${cyc}a$n; gid=$(gate_id "$line")
+    gset "$gid" line "$line"; gset "$gid" oneoff 1; echo "$gid" > "$ST/run.$tc"
+    progress "$cyc" "request $n on $base${with:+ with $with}"
+    if [ "$base" = head ]; then head_export "$ST/alt" || continue; else rsync -a --delete "$ST/heal/" "$ST/alt/"; fi
+    for p in $with; do if [ -e "$REPO/$p" ]; then mkdir -p "$ST/alt/$(dirname "$p")" && cp -p "$REPO/$p" "$ST/alt/$p"; else rm -f "$ST/alt/$p"; fi; done
+    sync_to hbox "$(hroot hbox)/wt-alt" "$ST/alt" > /dev/null
+    WT=wt-alt gate_builds "$tc"
+    WT=wt-alt gate_runs "$tc"
   done < <(oneoff_lines)
-  [ -s "$ST/run.$tc" ] || return 0
-  progress "$cyc" "working-tree requests"
-  until mkdir "$ST/snap.lock" 2>/dev/null; do sleep 1; done
-  sync_to hbox "$(hroot hbox)/wt-tree" "$ST/snap" > /dev/null
-  rmdir "$ST/snap.lock"
-  WT=wt-tree gate_builds "$tc"
-  WT=wt-tree gate_runs "$tc"
 }
 
 gate_shown() { # a gate due to rerun shows "stale" with its last result
@@ -938,13 +981,12 @@ write_verdict() { # from the loops' state files; called by each loop when it fin
     echo "Written $(date '+%H:%M:%S'). HEAD $(cd "$REPO" && git log -1 --format='%h %s' | cut -c1-100)"
     echo "Boxes ($(date -r "$ST/boxes.txt" '+%H:%M' 2>/dev/null)): $(paste -sd ';' "$ST/boxes.txt" 2>/dev/null | sed 's/;/; /')"
     local hb; for hb in hbox persvati; do [ -d "$ST/disk-low.$hb" ] && echo "DISK: $hb is under its $(hfloor "$hb") GB floor; no job of mine starts there until it is above it (since $(date -r "$ST/disk-low.$hb" '+%H:%M'))"; done
-    # HEAD, as the test batch checked it: the crates that do not build, with commit and lane.
-    local hcyc hsha; read -r hcyc hsha < "$ST/head-check.info" 2>/dev/null
-    if [ -s "$ST/head-reds.txt" ]; then
-      echo "HEAD ${hsha:0:9} (checked in test batch ${hcyc:-?}): $(wc -l < "$ST/head-reds.txt" | tr -d ' ') crate(s) do not build; their gates and their dependents' are blocked:"
-      head -8 "$ST/head-reds.txt" | cut -c1-300 | sed 's/^/    /'
-    elif [ -n "${hsha:-}" ]; then
-      echo "HEAD ${hsha:0:9} (checked in test batch ${hcyc:-?}): every workspace crate builds."
+    # The batch's tree: what was substituted because it did not compile, and what still does not.
+    local hcyc hsid; read -r hcyc hsid < "$ST/head-check.info" 2>/dev/null
+    if [ -n "${hsid:-}" ]; then
+      echo "Test tree (batch ${hcyc:-?}): the working tree of ${hsid:9:2}:${hsid:11:2}, $( [ -s "$ST/healed.txt" ] && echo "with $(wc -l < "$ST/healed.txt" | tr -d ' ') substitution(s) because the original did not compile:" || echo "as it was (every crate compiled)")"
+      awk -F'\t' '{printf "    %s: %s taken from %s: %s\n", $1, $2, $3, substr($4, 1, 160)}' "$ST/healed.txt" 2>/dev/null | head -10
+      [ -s "$ST/heal-failed" ] && echo "    still not compiling after healing (gates blocked): $(tr '\n' ' ' < "$ST/heal-failed")"
     fi
     n=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/latest-errors.txt")
     if grep -q ': green,' "$ST/latest-errors.txt"; then
@@ -974,7 +1016,7 @@ write_verdict() { # from the loops' state files; called by each loop when it fin
       $7 == cyc { R++; ran[s]++ }
       $6 == 1 { D++ }
       END {
-        printf "Tests: batch %s on HEAD %s (%s s): %d of %d registered gates have a result from it (", cyc, snap, secs, R+0, N
+        printf "Tests: batch %s on the working tree of %s (%s s): %d of %d registered gates have a result from it (", cyc, snap, secs, R+0, N
         sep=""; for (k in ran) { printf "%s%s %d", sep, k, ran[k]; sep=", " } ; printf ")"
         printf "; heavy runs queued %d", H+0; printf "; blocked %d", B+0; if (B) { printf " (behind"; for (k in by) printf " %s %d", k, by[k]; printf ")" }
         printf "; due to rerun %d; never run %d.\n", D+0, V+0
@@ -1037,17 +1079,19 @@ next_requests() { # "from<TAB>text" for bus messages to integrator after our off
 # remote command and its parentheses and apostrophes broke it). Parsing stops at the first word the
 # grammar does not take; what came before must be a whole request, and the rest is ignored and named
 # in the reply.
-#   test  <crate> [target] [filter...] [VAR=value...] [-- test-arg...] [--tree]
-#   bin   <crate> <target> [--tree]
-#   check <crate> [lib|tests|all] [--with <path>...]
+#   test  <crate> [target] [filter...] [VAR=value...] [-- test-arg...] [--head] [--with <path>...]
+#   bin   <crate> <target> [--head] [--with <path>...]
+#   check <crate> [lib|tests|all] [--head] [--with <path>...]
+#   The base is the batch's tree (the working tree, healed) unless --head; --with lays exactly those
+#   files from the working tree over the base (--tree, the old default's name, is accepted and ignored).
 #   crate: a workspace member; target: lib, tests, all, --test|--bin|--bench|--example NAME,
 #   test:|bin:|bench:|example:NAME, or the name of a file in the crate's tests/ (NAME [A-Za-z0-9_-]+);
 #   filter [A-Za-z0-9_:.-]+; VAR=value [A-Z][A-Z0-9_]*=[A-Za-z0-9_:./,+=-]*; test-arg --?[A-Za-z0-9_][A-Za-z0-9_=.:-]*;
 #   path: repository-relative, [A-Za-z0-9_./+-]+, no "..", in the working tree or in HEAD.
-# Sets R_CRATE R_TARGET R_FILTERS R_ENV R_ARGS R_TREE R_WITH R_IGNORED; prints the refusal and returns 1.
+# Sets R_CRATE R_TARGET R_FILTERS R_ENV R_ARGS R_HEAD R_WITH R_IGNORED; prints the refusal and returns 1.
 parse_request() { # verb text
   local verb=$1 toks t i=0 n dir state=open name
-  R_CRATE=""; R_TARGET=""; R_FILTERS=""; R_ENV=""; R_ARGS=""; R_TREE=0; R_WITH=""; R_IGNORED=""
+  R_CRATE=""; R_TARGET=""; R_FILTERS=""; R_ENV=""; R_ARGS=""; R_HEAD=0; R_WITH=""; R_IGNORED=""
   read -ra toks <<< "$2"; n=${#toks[@]}
   t=${toks[0]:-}
   if ! [[ "$t" =~ ^[A-Za-z0-9_-]+$ ]] || ! grep -q "^$t	" "$ST/crates.tsv"; then echo "the crate '${t:0:60}' is not a workspace member"; return 1; fi
@@ -1055,8 +1099,9 @@ parse_request() { # verb text
   while [ "$i" -lt "$n" ]; do
     t=${toks[$i]}
     case "$state:$t" in
-      *:--tree) [ "$verb" = check ] && break; R_TREE=1 ;;
-      *:--with) [ "$verb" = check ] || break; state=with ;;
+      *:--tree) ;;
+      *:--head) R_HEAD=1 ;;
+      *:--with) state=with ;;
       with:*)
         if [[ "$t" =~ ^[A-Za-z0-9_./+-]+$ ]] && [[ "$t" != /* ]] && [[ "$t" != *..* ]]; then
           [ -e "$REPO/$t" ] || (cd "$REPO" && git cat-file -e "HEAD:$t" 2>/dev/null) || { echo "the path '$t' is neither in the working tree nor in HEAD"; return 1; }
@@ -1106,16 +1151,17 @@ qwords() { local w out=""; for w in $1; do printf -v w '%q' "$w"; out="$out $w";
 # tests, or all targets) and of every workspace crate depending on it (their libs), on hbox in its
 # own tree (wt-check) and target (target-check), one at a time. A lane checks its own edit against a
 # tree no other lane's uncommitted file can break; the reply comes within a few minutes.
-check_request() { # from crate target withs
-  local from=$1 crate=$2 sel withs sha id tdir deps p out errs n c
+check_request() { # from crate target withs head(0|1)
+  local from=$1 crate=$2 sel withs sha id tdir deps p out errs n c base
   case "$3" in tests) sel=--tests ;; all) sel=--all-targets ;; *) sel=--lib ;; esac
   read -ra withs <<< "$4"
   until mkdir "$ST/check.lock" 2>/dev/null; do sleep 2; done
   id=ck-$(date +%Y%m%d-%H%M%S); sha=$(cd "$REPO" && git rev-parse --short=12 HEAD); tdir=$ST/check-tree
+  # the base: the last healed snapshot of the working tree (HEAD with --head, or before the first batch)
+  if [ "${5:-0}" = 1 ] || [ ! -d "$ST/healed" ]; then base="HEAD ${sha:0:9}"; else base="the healed snapshot of $(s=$(cat "$ST/slow-snap"); echo "${s:9:2}:${s:11:2}")"; fi
   {
-    rm -rf "$tdir" && mkdir -p "$tdir" && (cd "$REPO" && git archive "$sha" | tar -x -C "$tdir") \
-      && (cd "$REPO" && bash scripts/emit-all --stage "$tdir") > /dev/null 2>&1 \
-      || { rmdir "$ST/check.lock"; "${XBUS[@]}" send "$ME" "$from" "integrator: check $crate: exporting HEAD failed on the Mac; tell the root." > /dev/null; return; }
+    if [[ "$base" == HEAD* ]]; then head_export "$tdir"; else rsync -a --delete "$ST/healed/" "$tdir/"; fi \
+      || { rmdir "$ST/check.lock"; "${XBUS[@]}" send "$ME" "$from" "integrator: check $crate: preparing its tree failed on the Mac; tell the root." > /dev/null; return; }
     for p in ${withs[@]+"${withs[@]}"}; do
       if [ -e "$REPO/$p" ]; then mkdir -p "$tdir/$(dirname "$p")" && cp -p "$REPO/$p" "$tdir/$p"; else rm -f "$tdir/$p"; fi
     done
@@ -1134,8 +1180,8 @@ check_request() { # from crate target withs
   rmdir "$ST/check.lock"
   errs=$(errors_of "$ST/logs/$id.log"); n=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: error' <<< "$errs")
   if [ "$RC" = 0 ]; then out="clean"; else out="RED, $n error(s) at file positions; first: $(grep -E '^[^ ]+:[0-9]+:[0-9]+: error' <<< "$errs" | head -3 | tr '\n' ' ' | cut -c1-600)$( [ "$n" = 0 ] && grep -m1 -E '^error' "$ST/logs/$id.log" | cut -c1-300)"; fi
-  log "check from $from: $crate $sel with ${withs[*]-nothing} on HEAD $sha: rc $RC"
-  "${XBUS[@]}" send "$ME" "$from" "integrator: check $crate $sel (and $(wc -w <<< "$deps" | awk '{print $1/2}') dependent crates' libs) on HEAD ${sha:0:9} with ${withs[*]-no files} of yours: $out. log: $ST/logs/$id.log" > /dev/null
+  log "check from $from: $crate $sel with ${withs[*]-nothing} on $base: rc $RC"
+  "${XBUS[@]}" send "$ME" "$from" "integrator: check $crate $sel (and $(wc -w <<< "$deps" | awk '{print $1/2}') dependent crates' libs) on $base with ${withs[*]-no files} of yours: $out. log: $ST/logs/$id.log" > /dev/null
 }
 
 take_requests() {
@@ -1146,18 +1192,22 @@ take_requests() {
     verb=${text%% *}
     case "$verb" in test|bin|check) ;; *) continue ;; esac
     if ! why=$(parse_request "$verb" "${text#* }"); then
-      "${XBUS[@]}" send "$ME" "$from" "integrator: not taken: $why. Forms: test <crate> [lib|<tests/ file>|--bin|--bench|--example NAME] <filter...> [VAR=value...] [-- test-arg...] [--tree]; bin <crate> <target> [--tree]; check <crate> [lib|tests|all] --with <path>... Free text after the request is ignored." > /dev/null
+      "${XBUS[@]}" send "$ME" "$from" "integrator: not taken: $why. Forms: test <crate> [lib|<tests/ file>|--bin|--bench|--example NAME] <filter...> [VAR=value...] [-- test-arg...]; bin <crate> <target>; check <crate> [lib|tests|all]; each takes [--head] [--with <path>...]. Free text after the request is ignored." > /dev/null
       log "refused from $from: $verb: $why"; continue
     fi
     parse_request "$verb" "${text#* }" > /dev/null   # in this shell, for the R_ values
     ign=${R_IGNORED:+ (ignored from '${R_IGNORED%% *}' on)}
+    where=$( [ "$R_HEAD" = 1 ] && echo "HEAD" || echo "the latest healed snapshot of the working tree")${R_WITH:+ with $R_WITH from your working tree}
     if [ "$verb" = check ]; then
-      check_request "$from" "$R_CRATE" "$R_TARGET" "$R_WITH" &
-      "${XBUS[@]}" send "$ME" "$from" "integrator: checking $R_CRATE ${R_TARGET:-lib} over HEAD with: ${R_WITH:-no files of yours}$ign. Reply in a few minutes." > /dev/null
+      check_request "$from" "$R_CRATE" "$R_TARGET" "$R_WITH" "$R_HEAD" &
+      "${XBUS[@]}" send "$ME" "$from" "integrator: checking $R_CRATE ${R_TARGET:-lib} on $where$ign. Reply in a few minutes." > /dev/null
       continue
     fi
-    [ "$R_TREE" = 1 ] && R_ENV="$R_ENV INTEG_TREE=1"; R_ENV=${R_ENV# }
-    where=$( [ "$R_TREE" = 1 ] && echo "your working tree as the fast loop last synced it, after the HEAD gates" || echo "HEAD (send --tree for your uncommitted edits)")
+    # another base than the batch's own tree: alt_requests runs it after the batch's gates
+    if [ "$R_HEAD" = 1 ] || [ -n "$R_WITH" ]; then
+      R_ENV="$R_ENV INTEG_BASE=$( [ "$R_HEAD" = 1 ] && echo head || echo heal )${R_WITH:+ INTEG_WITH=$(tr ' ' ',' <<< "$R_WITH")}"
+    fi
+    R_ENV=${R_ENV# }; where=$( [ "$R_HEAD" = 1 ] || [ -n "$R_WITH" ] && echo "$where, after the batch's gates" || echo "the batch's tree (your working tree, healed where something does not compile)")
     target=${R_TARGET:-all}
     if [ "$verb" = bin ]; then
       printf '%s\t%s\t%s\t-\t-\tbin\t%s\t-\n' "$from" "$R_CRATE" "$target" "${R_ENV:--}" >> "$ST/oneoff.tsv"
@@ -1194,7 +1244,7 @@ selftest() ( # a subshell: it points ST at a scratch directory
   fails=0
   ST=$(mktemp -d); cp "$HOME/.dww-xbus/integrator/crates.tsv" "$ST/"
   t() { # verb text expected("ok:<crate>|<target>|<filters>|<env>|<args>|<tree>|<with>|<ignored first word>" or "refused")
-    if parse_request "$1" "$2" > /dev/null; then got="ok:$R_CRATE|$R_TARGET|$R_FILTERS|$R_ENV|$R_ARGS|$R_TREE|$R_WITH|${R_IGNORED%% *}"; else got=refused; fi
+    if parse_request "$1" "$2" > /dev/null; then got="ok:$R_CRATE|$R_TARGET|$R_FILTERS|$R_ENV|$R_ARGS|$R_HEAD|$R_WITH|${R_IGNORED%% *}"; else got=refused; fi
     if [ "$got" != "$3" ]; then echo "selftest FAIL: $1 $2"; echo "  got  $got"; echo "  want $3"; fails=$((fails + 1)); fi
   }
   t test "dsig-slab lib mem_table::tests:: (memtable: it's \`rm -rf\`; echo (x)" "ok:dsig-slab|lib|mem_table::tests::|||0||(memtable:"
@@ -1203,7 +1253,9 @@ selftest() ( # a subshell: it points ST at a scratch directory
   t test "dsig-slab; rm -rf ~" refused
   t test "nosuch lib x" refused
   t test "dsig-slab --bench a;b" refused
-  t test "dsig-slab lib x --tree" "ok:dsig-slab|lib|x|||1||"
+  t test "dsig-slab lib x --tree" "ok:dsig-slab|lib|x|||0||"
+  t test "dsig-slab lib x --head --with dsig-v2/crates/dsig-slab/Cargo.toml (mine)" "ok:dsig-slab|lib|x|||1|dsig-v2/crates/dsig-slab/Cargo.toml|(mine)"
+  t bin "dsig-slab lib --with dsig-v2/crates/dsig-slab/Cargo.toml" "ok:dsig-slab|lib||||0|dsig-v2/crates/dsig-slab/Cargo.toml|"
   t bin "dsig-slab --bench slab_floor please (now)" "ok:dsig-slab|bench:slab_floor||||0||please"
   t bin "dsig-slab" refused
   t check "dsig-slab lib --with dsig-v2/crates/dsig-slab/Cargo.toml (it's mine; \`x\`)" "ok:dsig-slab|lib||||0|dsig-v2/crates/dsig-slab/Cargo.toml|(it's"

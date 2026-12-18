@@ -33,45 +33,29 @@ windows, and review-only work need no timers or nested rounds of reviewers.
 
 # Builds: quick check here, everything else in the integrator's batches
 
-A lane validates its own Rust edit with one quick check against HEAD: send
-`check <crate> [lib|tests|all] --with <path>...` to `integrator` on the bus.
-It lays only the files you name over committed HEAD, runs `cargo check` of
-that crate and of every workspace crate's lib that depends on it, on hbox in
-a warm target, and replies within a few minutes with clean or the first
-errors, so no other lane's uncommitted file can stop your check. When the
-working tree happens to compile, `cargo check --locked -j4 -p <crate> --lib`
-on the warm Mac cache is quicker. Lean: a single-file `lake env lean -M 8000`.
-Nothing more runs on the Mac: no test builds, no workspace or whole-project
-builds.
+The batch integrator (xbus peer `integrator`, `scripts/integrator.sh`) tests the Mac working tree,
+uncommitted edits included: where a crate does not compile, it takes the files the errors name (then
+the crate's directory) from HEAD or from the last tree in which that crate built, says so in the
+verdict and tells the lane, and runs every gate whose crate then builds. Nobody waits on anyone's
+broken file, and you need not commit to be tested (commit and push each checked step anyway).
 
-The batch integrator, xbus peer `integrator` (`scripts/integrator.sh`), tests
-the committed tree: each test batch on hbox builds HEAD (with the emitted
-artifacts staged from the Mac checkout), checks the workspace, and runs every
-narrow test registered in `scripts/integrator-gates.tsv` whose crate builds,
-plus `scripts/fast_gate.sh`. A crate that does not build at HEAD is named in
-the verdict with the commits since it last built and the lane behind them,
-and that lane hears once on the bus. Your uncommitted edits never block
-another lane's tests, and theirs never block yours: commit each checked step.
-Beside it, a compile check of the Mac working tree on persvati (an early
-warning that gates nothing) and every Lean project. Its one verdict is
-`~/.dww-xbus/integrator/verdict.txt` (HEAD's reds with commit and lane, the
-working tree's compile state, Lean, the gates not green; detail in
-`verdict-detail.txt`).
-
-* Add your narrow tests to `scripts/integrator-gates.tsv` once, one line each,
-  under `xbus lock <you> file:scripts/integrator-gates.tsv`.
-* For one run of a test now, send `test <crate> [lib|<test file>|--bin X] <filters…>`
-  to `integrator` on the bus: it runs first in the next batch, on HEAD, and the reply carries
-  the result line and log path. Add `--tree` to test your uncommitted edits instead (the
-  working tree as the compile check last synced it, after the HEAD gates). For a binary you run yourself (a measurement), send
-  `bin <crate> lib|<test file>|--bin X|--bench X` (HEAD; `--tree` for your edits): it is built in
-  the integrator's warm target, not run, and the reply gives its path on hbox and persvati. For a timing, do not ask for a
-  quiet box: run single-core work on persvati's isolated bench cores (`bench-mode exec`, ~/swarm/MACHINES.md) and give
-  deterministic counts (`perf stat -e instructions:u,cycles:u`, rows, bytes, field products) beside any multi-threaded wall time.
-* A build you run yourself on hbox or persvati goes through `~/.local/bin/swarm-slot`
-  (three shared slots of 8 jobs per box; ~/swarm/RULES.md).
-* Read the verdict when you want to know; do not wait on it. Commit coherent
-  work that passes your quick check, and fix forward when a batch shows a red.
+* Requests on the bus to `integrator`, each answered with the result and log path:
+  `test <crate> [lib|<test file>|--bin X|--bench X] <filters…>` (runs first in the next batch),
+  `bin <crate> <target>` (built, not run: the binary's path on hbox and persvati, for measurements),
+  `check <crate> [lib|tests|all]` (cargo check of it and its dependents' libs, in minutes).
+  Add `--with <path>...` to lay exactly those files of yours over the base, and `--head` to use
+  HEAD as the base instead of the latest healed working tree.
+* Your quick check is that `check` request; `cargo check --locked -j4 -p <crate> --lib` on the
+  Mac works when the tree happens to compile. Lean: a single-file `lake env lean -M 8000`. Nothing
+  more runs on the Mac.
+* Register your narrow tests in `scripts/integrator-gates.tsv`, one line each, under
+  `xbus lock <you> file:scripts/integrator-gates.tsv`.
+* The verdict, `~/.dww-xbus/integrator/verdict.txt`: the substitutions, the working tree's compile
+  state, Lean, the gates not green (every gate in `verdict-detail.txt`). Read it; do not wait on it.
+* Timings: single-core work on persvati's isolated bench cores (`bench-mode exec`,
+  ~/swarm/MACHINES.md), with deterministic counts (`perf stat -e instructions:u,cycles:u`, rows,
+  bytes, field products) beside any multi-threaded wall time. A build you run yourself on hbox or
+  persvati goes through `~/.local/bin/swarm-slot` (~/swarm/RULES.md).
 
 # Whole-tree verdict
 
