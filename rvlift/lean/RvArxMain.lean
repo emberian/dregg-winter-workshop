@@ -179,7 +179,7 @@ def tryReps (e : Elf) (pub : List (BitVec 8)) (g : Seg) (cfg : Cfg) (L : Lifted)
     let some ls := A.links e g.srcs | throw s!"instance {k}: an input word has no source"
     let some ps := A.pins L pub | throw s!"instance {k}: an output byte is not the public output's"
     let some A' := A.next L k | throw s!"instance {k}: a value of the final state is not known to the receiver"
-    tryReps e pub g cfg L r (k + 1) A' (acc.push ⟨0, ls, ps⟩)
+    tryReps e pub g cfg L r (k + 1) A' (acc.push ⟨0, L.prog, ls, ps⟩)
 
 /-- The segment for a region whose first instance starts in abstract state `A` and machine state
 `s`: every register and byte `A` knows is taken as a constant, except those on which a later

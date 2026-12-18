@@ -112,10 +112,8 @@ def segCfg (e : Elf) (A : AState) (g : Seg) : Cfg where
 closure per write) and its read-only addresses without repeats, which `expand` reads once per
 instance. -/
 def Lifted.flat (L : Lifted) : Lifted :=
-  let regs := (List.finRange 32).toArray.map L.fin.regs
-  let roms := (L.fin.roms.foldl (fun (seen : Std.HashSet Nat × Array Word) x =>
-    if seen.1.contains x.toNat then seen else (seen.1.insert x.toNat, seen.2.push x)) ({}, #[])).2
-  { L with fin := { L.fin with regs := fun r => regs[r.val]!, roms } }
+  let regs := regArr L.fin.regs
+  { L with fin := { L.fin with regs := fun r => regs[r.val]!, roms := L.fin.roms.toList.eraseDups.toArray } }
 
 /-- The bytes from the lowest to the end of the highest instruction a region fetched: the first
 byte and the count. Each instruction's four bytes lie inside it. -/
@@ -178,9 +176,12 @@ def AState.pins (L : Lifted) (A : AState) (pub : List (BitVec 8)) : Option (List
 output words. -/
 structure Inst where
   seg : Nat
+  /-- The program the instance's words are in the relation of. -/
+  prog : Prog 64
   links : List AVal
   pins : List (Nat × Word)
-  deriving Repr, Inhabited
+
+instance : Inhabited Inst := ⟨⟨0, ⟨0, [], []⟩, [], []⟩⟩
 
 /-- `reps` instances of `L` from instance number `k` in state `A`. -/
 def expandReps (e : Elf) (pub : List (BitVec 8)) (gi : Nat) (g : Seg) (cfg : Cfg) (L : Lifted) :
@@ -191,7 +192,7 @@ def expandReps (e : Elf) (pub : List (BitVec 8)) (gi : Nat) (g : Seg) (cfg : Cfg
       let ls ← A.links e g.srcs
       let ps ← A.pins L pub
       let A' ← A.next L k
-      expandReps e pub gi g cfg L r (k + 1) A' (acc.push ⟨gi, ls, ps⟩)
+      expandReps e pub gi g cfg L r (k + 1) A' (acc.push ⟨gi, L.prog, ls, ps⟩)
     else none
 
 /-- The instances of a plan and the abstract state after them, with each segment's lifted region. -/
@@ -207,7 +208,7 @@ def expand (e : Elf) (pub : List (BitVec 8)) (plan : List Seg) : Option (Array L
 
 /-- The abstract state at the end of a plan is the exit call with code `0`, all of `pub` written. -/
 def AState.exits (e : Elf) (A : AState) (pub : List (BitVec 8)) : Bool :=
-  decode (e.codeWord A.pc) == some .ecall && A.reg ABI.regA7 == .const ABI.callExit &&
+  aligned4 A.pc && decode (e.codeWord A.pc) == some .ecall && A.reg ABI.regA7 == .const ABI.callExit &&
     A.reg ABI.regA0 == .const 0 && A.outLen == pub.length &&
     A.log.all fun r => !r.overlaps A.pc 4
 
