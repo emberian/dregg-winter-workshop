@@ -9,8 +9,9 @@ import Dsig.Tactics.StdAxioms
 /-!
 # The challenge field's width by tier: which widths each target admits, and the term that binds
 
-The binary-field proof system draws its challenges from `GF(2^320)` everywhere
-(`Dsig.BinField.BinExt320`, `BIN_EXT_BYTES = 40`). Every soundness term with the field's size `q`
+The binary-field proof system draws its challenges from the target's challenge field
+(`Target.fieldBits`, `Dsig.BinField.ChallengeField`: `GF(2^320)` today, `GF(2^192)` for
+Everyday80 after the switch). Every soundness term with the field's size `q`
 in its denominator is a count of bad challenges over `q`; at a width of `b` bits the same counts
 stand over `2^b`. This module states the accounting the row sets use (`Row.levelOk`: every round at
 most `2^-rbrBits`, and the target's envelope at most `2^-soundnessBits`) at any width `b`, and the
@@ -19,7 +20,7 @@ computed, not estimated.
 
 ## The opening (`Row`, the row sets of `Dsig.ConcreteSecurity`)
 
-`rbrAt b r` is `binPcsRbrErrorPow` with `q = 2^b`:
+`rbrAt b r` (`Dsig.ConcreteSecurity.BinPcsPlan.rbrAt`) is `binPcsRbrErrorPow` with `q = 2^b`:
 `max(l (K - 1)/q, (b - 1) l/q, 2 l/q, theta^t 2^-credit + mca_b/q^2)`, where
 
 * `l (K - 1)` is the claim batch (`K = Row.maxClaims = 1024` claims combined by powers of one
@@ -31,8 +32,11 @@ computed, not estimated.
   every level with `q = 2^b` (its hypotheses do not involve `q`; `max(q, C(n, 2)) = q` needs
   `q >= 2^128`, true for every width here).
 
-`rbrAt_320`: at `b = 320` it is `Row.rbr`; `levelOkAt_320`: `levelOkAt 320` is `Row.levelOk`. So
-every statement here at `320` is the kernel-checked accounting of the row sets.
+`Row.rbr` is `rbrAt r.target.fieldBits r` (`Dsig.ConcreteSecurity.BinPcsPlan.rbrAt`), and
+`levelOkAt_fieldBits`: `levelOkAt` at the target's width is `Row.levelOk`. So every statement here
+at a target's width is the kernel-checked accounting of the row sets, and `everyday80_chain_192`,
+`everyday80_offchain_192` are `Row.levelOk` of the Everyday80 rows once `Target.fieldBits
+everyday80 = 192`.
 
 `bindingTerm b r` names the largest of the terms no query count lowers (the three field terms and
 `mca_b/q^2`). `levelOkAt_false_of_narrow`: below `b = rbrBits + 10` the claim batch alone
@@ -69,77 +73,10 @@ set_option exponentiation.threshold 8192
 open Dsig.ConcreteSecurity Dsig.ConcreteSecurity.BinPcsPlan
 open Dsig.Spine (binPcsQueryTerm binPcsRbrErrorPow binPcsFieldSize classicalEnvelopeAt qromEnvelopeAt)
 
-/-! ## Theorem 4.10's numerator at `q = 2^b` -/
+/-! ## The opening's round-by-round error at width `b`
 
-theorem levelBoundAt_320 (n d a m bigD : Nat) :
-    SolanaOpening.levelBoundAt 320 n d a m bigD = BinPcsAffine.levelBound n d a m bigD := by
-  unfold SolanaOpening.levelBoundAt
-  cases h : BinPcsAffine.levelBound n d a m bigD with
-  | none => rfl
-  | some big =>
-    have hlB : ∃ lB, BinPcsAffine.johnsonList n (BinPcsAffine.levelB n d a) (d + 1) = some lB ∧
-        lB * 2 ^ 320 ≤ big := by
-      unfold BinPcsAffine.levelBound at h
-      dsimp only at h
-      split at h
-      · cases h
-      split at h
-      · cases h
-      split at h
-      · rename_i hb
-        cases hj : BinPcsAffine.johnsonList n (BinPcsAffine.levelB n d a) (d + 1) with
-        | none => rw [hj] at h; cases h
-        | some lB =>
-          rw [hj] at h
-          cases hi : BinPcsAffine.interpolationHolds n d a m bigD with
-          | none => rw [hi] at h; cases h
-          | some bigM =>
-            rw [hi] at h
-            simp only [Option.some.injEq] at h
-            refine ⟨lB, rfl, ?_⟩
-            rw [← h]
-            exact Nat.le_add_right_of_le (Nat.le_add_right _ _)
-      · cases h
-    obtain ⟨lB, hj, hle⟩ := hlB
-    simp only [Option.bind_eq_bind, Option.bind_some, hj, Option.pure_def, Option.some.injEq]
-    show big - lB * 2 ^ 320 + lB * 2 ^ 320 = big
-    exact Nat.sub_add_cancel hle
-
-theorem mcaSumAt_320 (w r f c m bigD : Nat) :
-    SolanaOpening.mcaSumAt 320 w r f c m bigD = BinPcsAffine.mcaSum w r f c m bigD := by
-  unfold SolanaOpening.mcaSumAt BinPcsAffine.mcaSum
-  congr 1
-  funext acc i
-  cases acc <;> cases BinPcsAffine.level w r f c (i + 1) <;> simp [levelBoundAt_320]
-
-/-! ## The opening's round-by-round error at width `b` -/
-
-/-- `BinPcsAffine.proximity` at `q = 2^b`: the list bound `l` (its hypotheses do not involve `q`)
-and `mca_b`. -/
-def proximityAt (b : Nat) (r : Row) : Option (Nat × Nat) :=
-  match r.shape.proximity with
-  | none => none
-  | some (l, _) => (SolanaOpening.mcaSumAt b r.shape.wordVars r.logInvRate r.finalVars r.agreement
-      r.mcaM r.mcaD).map fun mca => (l, mca)
-
-theorem proximityAt_320 (r : Row) : proximityAt 320 r = r.shape.proximity := by
-  unfold proximityAt
-  cases hp : r.shape.proximity with
-  | none => rfl
-  | some lm =>
-    obtain ⟨l, mca⟩ := lm
-    simp only
-    rw [mcaSumAt_320]
-    unfold Dsig.Spine.BinPcsShape.proximity BinPcsAffine.proximity at hp
-    split at hp
-    · cases hp
-    · split at hp
-      · rename_i l' mca' _ hm
-        simp only [Option.some.injEq, Prod.mk.injEq] at hp
-        obtain ⟨rfl, rfl⟩ := hp
-        simp only [Dsig.Spine.BinPcsShape.wordVars, Row.shape] at hm ⊢
-        rw [hm]; rfl
-      · cases hp
+`Dsig.ConcreteSecurity.BinPcsPlan.rbrAt` (with `proximityAt`), of which `Row.rbr` is the value at
+the target's width. -/
 
 /-- The opening's round terms at `q = 2^b` from `(l, mca)`: the claim batch `l (K - 1)`, the ring
 switch `(b - 1) l`, the sum-check `2 l`, and the query round with the proximity gap. -/
@@ -148,23 +85,6 @@ def termsAt (b : Nat) (lm : Nat × Nat) : List (String × Frac) :=
     ("ring switch", ⟨(b - 1) * lm.1, 2 ^ b, Nat.two_pow_pos b⟩),
     ("sum-check", ⟨2 * lm.1, 2 ^ b, Nat.two_pow_pos b⟩),
     ("proximity gap", ⟨lm.2, 2 ^ (2 * b), Nat.two_pow_pos _⟩) ]
-
-/-- `binPcsRbrErrorPow` at `q = 2^b` (at the list bound and `mca` the analysis gives; `0` and `0`
-when it fails, as `listBound` and `mcaNum` are). -/
-def rbrAt (b : Nat) (r : Row) : Frac :=
-  let lm := (proximityAt b r).getD (0, 0)
-  Frac.max (Frac.max ⟨lm.1 * (Row.maxClaims - 1), 2 ^ b, Nat.two_pow_pos b⟩
-      ⟨(b - 1) * lm.1, 2 ^ b, Nat.two_pow_pos b⟩)
-    (Frac.max ⟨2 * lm.1, 2 ^ b, Nat.two_pow_pos b⟩
-      (binPcsQueryTerm r.shape * Frac.twoNeg r.credit + ⟨lm.2, 2 ^ (2 * b), Nat.two_pow_pos _⟩))
-
-theorem rbrAt_320 (r : Row) : rbrAt 320 r = r.rbr := by
-  unfold rbrAt Row.rbr binPcsRbrErrorPow Dsig.Spine.BinPcsShape.listBound
-    Dsig.Spine.BinPcsShape.mcaNum
-  rw [proximityAt_320]
-  cases r.shape.proximity with
-  | none => simp only [Option.getD_none]; rfl
-  | some lm => simp only [Option.getD_some]; rfl
 
 /-- The largest of the round terms no query count lowers, by name (`none` when the analysis
 fails at the row's witness). -/
@@ -191,9 +111,11 @@ def levelOkAt (b : Nat) (r : Row) : Bool :=
   decide (rbrAt b r ≤ Frac.twoNeg r.rbrBits) &&
     decide (envelope r.target r.challengeRounds (rbrAt b r) ≤ Frac.twoNeg r.soundnessBits)
 
-theorem levelOkAt_320 (r : Row) : levelOkAt 320 r = r.levelOk := by
+/-- `levelOkAt` at the target's width is `Row.levelOk`: the row sets' kernel-checked accounting. -/
+theorem levelOkAt_fieldBits (r : Row) : levelOkAt r.target.fieldBits r = r.levelOk := by
   unfold levelOkAt Row.levelOk
-  rw [rbrAt_320, envelope_rbr]
+  rw [← envelope_rbr]
+  rfl
 
 /-- **Below `rbrBits + 10` bits no query count meets the level.** The claim batch alone,
 `1023 l / 2^b`, exceeds `2^-rbrBits` when `2^b < 1023 · 2^rbrBits` and the analysis at `b` gives a
@@ -327,7 +249,7 @@ theorem classical128_hidingRows_256 :
     (hidingRows.filter fun r => r.target == .classical128).all (levelOkAt 256) = true := by
   decide +kernel
 
-#assert_std_axioms levelBoundAt_320 mcaSumAt_320 proximityAt_320 rbrAt_320 envelope_rbr levelOkAt_320
+#assert_std_axioms envelope_rbr levelOkAt_fieldBits
   rbrAt_gt_of_narrow levelOkAt_false_of_narrow narrow_fields_fail everyday80_chain_192 everyday80_offchain_192
   classical128_hidingRows_256
 

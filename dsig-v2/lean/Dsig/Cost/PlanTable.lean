@@ -109,20 +109,20 @@ def shortestFolds (ex : Expected) (wordVars rate finalVars stages : Nat) (exact 
 
 /-! ### The level at a known proximity analysis
 
-`Row.levelOk` runs the proximity analysis (`Row.shape.proximity`) twice each time it is asked, and
-the query search asks it at every count it tries. `levelOkAt r l mca` takes the analysis's list
-bound and MCA numerator instead, and `levelOkAt_eq` shows it is `Row.levelOk` whenever they are the
-analysis's. -/
+`Row.levelOk` runs the proximity analysis (`BinPcsPlan.proximityAt` at the target's field width)
+twice each time it is asked, and the query search asks it at every count it tries.
+`levelOkAt r l mca` takes the analysis's list bound and MCA numerator at that width instead, and
+`levelOkAt_eq` shows it is `Row.levelOk` whenever they are the analysis's. -/
 
 open Dsig.Spine in
-/-- `Row.rbr` at list bound `l` and MCA numerator `mca`. -/
+/-- `Row.rbr` at list bound `l` and MCA numerator `mca`, at the target's field width `b`:
+`max(l (K - 1)/2^b, (b - 1) l/2^b, 2 l/2^b, theta^t 2^-credit + mca/2^(2b))`. -/
 def rbrAt (r : Row) (l mca : Nat) : Frac :=
-  let tBatch : Frac := ⟨l * (Row.maxClaims - 1), binPcsFieldSize, binPcsFieldSize_pos⟩
-  let tAlpha : Frac := ⟨319 * l, binPcsFieldSize, binPcsFieldSize_pos⟩
-  let tSc : Frac := ⟨2 * l, binPcsFieldSize, binPcsFieldSize_pos⟩
-  let tQueryMca : Frac := binPcsQueryTerm r.shape * Frac.twoNeg r.credit +
-    ⟨mca, 2 ^ 640, Nat.two_pow_pos 640⟩
-  Frac.max (Frac.max tBatch tAlpha) (Frac.max tSc tQueryMca)
+  let b := r.target.fieldBits
+  Frac.max (Frac.max ⟨l * (Row.maxClaims - 1), 2 ^ b, Nat.two_pow_pos b⟩
+      ⟨(b - 1) * l, 2 ^ b, Nat.two_pow_pos b⟩)
+    (Frac.max ⟨2 * l, 2 ^ b, Nat.two_pow_pos b⟩
+      (binPcsQueryTerm r.shape * Frac.twoNeg r.credit + ⟨mca, 2 ^ (2 * b), Nat.two_pow_pos _⟩))
 
 open Dsig.Spine in
 /-- `Row.soundness` at round-by-round error `e`. -/
@@ -138,9 +138,10 @@ def levelOkAt (r : Row) (l mca : Nat) : Bool :=
   decide (e ≤ Frac.twoNeg r.rbrBits) && decide (soundnessAt r e ≤ Frac.twoNeg r.soundnessBits)
 
 open Dsig.Spine in
-theorem rbrAt_eq {r : Row} {l mca : Nat} (h : r.shape.proximity = some (l, mca)) :
+theorem rbrAt_eq {r : Row} {l mca : Nat}
+    (h : BinPcsPlan.proximityAt r.target.fieldBits r = some (l, mca)) :
     rbrAt r l mca = r.rbr := by
-  simp only [rbrAt, Row.rbr, binPcsRbrErrorPow, BinPcsShape.listBound, BinPcsShape.mcaNum, h]
+  simp only [rbrAt, Row.rbr, BinPcsPlan.rbrAt, h, Option.getD_some]
 
 theorem soundnessAt_rbr (r : Row) : soundnessAt r r.rbr = r.soundness := by
   obtain ⟨_, t, _, _, _, _, _, _, _, _⟩ := r
@@ -148,7 +149,8 @@ theorem soundnessAt_rbr (r : Row) : soundnessAt r r.rbr = r.soundness := by
 
 /-- **`levelOkAt_eq`.** At the proximity analysis's list bound and MCA numerator, `levelOkAt` is
 `Row.levelOk`. -/
-theorem levelOkAt_eq {r : Row} {l mca : Nat} (h : r.shape.proximity = some (l, mca)) :
+theorem levelOkAt_eq {r : Row} {l mca : Nat}
+    (h : BinPcsPlan.proximityAt r.target.fieldBits r = some (l, mca)) :
     levelOkAt r l mca = r.levelOk := by
   simp only [levelOkAt, Row.levelOk, rbrAt_eq h, soundnessAt_rbr]
 
@@ -158,7 +160,8 @@ def leastQueriesAt (r : Row) (l mca : Nat) : Option Nat :=
   if ok 4096 then some (bisect ok 1 4096) else none
 
 /-- **`leastQueriesAt_eq`.** It is `leastQueries`: the query count is not an input of the analysis. -/
-theorem leastQueriesAt_eq {r : Row} {l mca : Nat} (h : r.shape.proximity = some (l, mca)) :
+theorem leastQueriesAt_eq {r : Row} {l mca : Nat}
+    (h : BinPcsPlan.proximityAt r.target.fieldBits r = some (l, mca)) :
     leastQueriesAt r l mca = leastQueries r := by
   have hq : ∀ t, levelOkAt { r with queries := t } l mca = ({ r with queries := t } : Row).levelOk :=
     fun t => levelOkAt_eq h
@@ -181,15 +184,14 @@ structure Witness where
   mcaM : Nat
   mcaD : Nat
   listBound : Nat
-  mcaNum : Nat
 
 /-- The witness of each final size `6..12` at `n` bits and the rate, found once for every grinding
 level and target. -/
 def witnesses (n rate : Nat) : Array (Option Witness) :=
   (List.range (maxFinalVars - 5)).toArray.map fun i => do
     let (c, m, bigD) ← leastProximity (n - 6) rate (6 + i)
-    let (l, mca) ← Dsig.ConcreteSecurity.BinPcsAffine.proximity (n - 6) rate (6 + i) c m bigD
-    return ⟨c, m, bigD, l, mca⟩
+    let (l, _) ← Dsig.ConcreteSecurity.BinPcsAffine.proximity (n - 6) rate (6 + i) c m bigD
+    return ⟨c, m, bigD, l⟩
 
 /-- **`bestSchedule`.** The row of `n` bits at `target`, rate and grinding with the fewest expected
 bytes at one claim over final sizes and stage counts, each pair's folds by `shortestFolds`; `none`
@@ -204,6 +206,9 @@ def bestScheduleWith (wit : Array (Option Witness)) (n : Nat) (target : Target)
   for final in [6:(min maxFinalVars (w - 1)) + 1] do
     let some wf := wit[final - 6]?.getD none | continue
     let total := w - final
+    -- `[CWYZ26]` Theorem 4.10's numerator at the target's field width.
+    let some mca := Dsig.ConcreteSecurity.SolanaOpening.mcaSumAt target.fieldBits w rate final
+      wf.agreement wf.mcaM wf.mcaD | continue
     let mut prevQ : Option Nat := none
     let mut prevEx : Option (Nat × Expected) := none
     for stages in [(total + maxFold - 1) / maxFold:(min total 64) + 1] do
@@ -211,8 +216,8 @@ def bestScheduleWith (wit : Array (Option Witness)) (n : Nat) (target : Target)
       unless 1 ≤ rate && rate ≤ 9 && n + rate ≤ 66 && pow ≤ 63 do continue
       let r0 : Row := ⟨n, target, rate, probe, final, pow, wf.agreement, wf.mcaM, wf.mcaD, 0⟩
       let some q := (match prevQ with
-        | some lo => leastQueriesFrom r0 wf.listBound wf.mcaNum lo
-        | none => leastQueriesAt r0 wf.listBound wf.mcaNum) | break
+        | some lo => leastQueriesFrom r0 wf.listBound mca lo
+        | none => leastQueriesAt r0 wf.listBound mca) | break
       prevQ := some q
       let ex ← match prevEx with
         | some (q', ex) => if q' == q then pure ex else pure (Expected.of (w + rate) q)
