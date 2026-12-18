@@ -6,19 +6,23 @@
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Dense rounds of an outer zerocheck sum_x e(x) (A(x) B(x) + C(x)) with an eq weight
-// e(pair k) = lo[k mod 2^param] hi[k >> param] (dsig_slab::word_ops::DenseRegion, BlockWeight::Eq),
-// bit-identical to dsig_binfield's weighted_zerocheck_t0_tinf:
+// Dense rounds of an outer zerocheck sum_x e(x) (A(x) B(x) + C(x)) (dsig_slab::word_ops::DenseRegion).
+// An eq weight e(pair k) = lo[k mod 2^param] hi[k >> param] (BlockWeight::Eq), bit-identical to
+// dsig_binfield's weighted_zerocheck_t0_tinf:
 //   T0   += e_k (A_{2k} B_{2k} + C_{2k})
 //   Tinf += e_k (A_{2k} + A_{2k+1}) (B_{2k} + B_{2k+1})
+// A weight table E (pc.flags & 4, BlockWeight::Table): the sums at the nodes n = 0..3,
+//   S_n += E_k(n) q_k(n),  q(X) = A(X) B(X) + C(X),  x(n) = x_{2k} + n (x_{2k} + x_{2k+1}),
+// with q(2) = q0 + 2 (q0 + q1) + 6 dA dB and q(3) = q(2) + q0 + q1 (2 and 6 elements of GF(2^64)).
 //
-// Tables: tin holds A | B | C (each n_in entries of 10 uint), tout A' | B' | C' (each n_out).
+// Tables: tin holds A | B | C | E (each n_in entries of 10 uint), tout A' | B' | C' | E' (each n_out).
 // Modes (pc.mode):
 //   0: sums of the tables in tin             (pc.count pairs; n_in = 2 pc.count)
-//   1: fold tin by r = aux[20..30] into tout  (x'_j = x_{2j} + r (x_{2j} + x_{2j+1});
+//   1: fold tin by r = aux[40..50] into tout  (x'_j = x_{2j} + r (x_{2j} + x_{2j+1});
 //      n_in = 4 pc.count, n_out = 2 pc.count), then, when pc.flags & 2, the sums of tout
 // pc.flags & 1: the region has a C side (otherwise C reads as zero and is not written).
-// Sums: aux[0..10] T0, aux[10..20] Tinf (atomicXor; the host zeroes them).
+// pc.flags & 4: the weight is the table E (param unused).
+// Sums (atomicXor; the host zeroes them): aux[0..10] T0, aux[10..20] Tinf, or aux[10 n..10 n + 10] S_n.
 // Each subgroup takes 32 pairs at a time: lane l holds entries 2l and 2l + 1 of its block, one
 // element an invocation. Folds multiply by r through the workgroup's table of r
 // (include/binext_ctab.glsl); e = lo hi, A0 B0, (A0 + A1)(B0 + B1) and e's two products through
@@ -42,7 +46,7 @@ layout(push_constant) uniform Push {
     uint flags;
 } pc;
 
-shared uint shRed[4u * 20u];
+shared uint shRed[4u * 40u];
 
 void load_elem(uint base, uint idx, bool live, out uint64_t x[5]) {
     [[unroll]] for (uint c = 0u; c < 5u; ++c) {
@@ -75,6 +79,125 @@ void fold_lane(uint64_t x0[5], uint64_t x1[5], out uint64_t o[5]) {
     }
 }
 
+// x X in GF(2^64), each limb (a product by the node 2).
+void mul_x1(uint64_t x[5], out uint64_t o[5]) {
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        o[c] = bxc_mul_xk(x[c], 1u);
+    }
+}
+
+// The pair (2k, 2k + 1) of side `side` (A 0, B 1, C 2, E 3): folded from tin into tout, or read.
+void pair_of(uint side, uint k, bool live, bool fold, uint n_in, uint n_out, out uint64_t x0[5], out uint64_t x1[5]) {
+    if (fold) {
+        uint src = side * n_in * 5u;
+        uint dst = side * n_out * 5u;
+        uint64_t x[5], y[5];
+        load_elem(src, 4u * k, live, x);
+        load_elem(src, 4u * k + 1u, live, y);
+        fold_lane(x, y, x0);
+        load_elem(src, 4u * k + 2u, live, x);
+        load_elem(src, 4u * k + 3u, live, y);
+        fold_lane(x, y, x1);
+        store_elem(dst, 2u * k, live, x0);
+        store_elem(dst, 2u * k + 1u, live, x1);
+    } else {
+        load_elem(side * n_in * 5u, 2u * k, live, x0);
+        load_elem(side * n_in * 5u, 2u * k + 1u, live, x1);
+    }
+}
+
+// XOR the workgroup's `count` sums (s[n] in lanes' registers) into aux[10 n..].
+void reduce_sums(uint count, uint sg_local, uint lid, uint tid, uint64_t s[4][5]) {
+    for (uint n = 0u; n < count; ++n) {
+        uvec2 u[5];
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            u[c] = subgroupXor(unpackUint2x32(s[n][c]));
+        }
+        if (lid == 0u) {
+            uint base = sg_local * 40u + 10u * n;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                shRed[base + 2u * c] = u[c].x;
+                shRed[base + 2u * c + 1u] = u[c].y;
+            }
+        }
+    }
+    barrier();
+    if (tid < 10u * count) {
+        uint v = shRed[tid] ^ shRed[40u + tid] ^ shRed[80u + tid] ^ shRed[120u + tid];
+        if (v != 0u) atomicXor(aux[tid], v);
+    }
+}
+
+// The rounds with a weight table: E is folded with the tables and the sums are S_0..S_3.
+void main_table(uint tid, uint lid, uint sg_local, uint sg_global, uint sg_stride, bool has_c, bool fold, bool sums, uint pairs, uint n_in, uint n_out) {
+    uint64_t s[4][5];
+    [[unroll]] for (uint n = 0u; n < 4u; ++n) {
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) s[n][c] = 0ul;
+    }
+    uint total_sg = (pairs + 31u) >> 5u;
+    for (uint g = sg_global; g < total_sg; g += sg_stride) {
+        uint k = (g << 5u) + lid;
+        bool live = k < pairs;
+        uint64_t a0[5], a1[5], b0[5], b1[5], c0[5], c1[5], w0[5], w1[5];
+        pair_of(0u, k, live, fold, n_in, n_out, a0, a1);
+        pair_of(1u, k, live, fold, n_in, n_out, b0, b1);
+        if (has_c) {
+            pair_of(2u, k, live, fold, n_in, n_out, c0, c1);
+        } else {
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) { c0[c] = 0ul; c1[c] = 0ul; }
+        }
+        pair_of(3u, k, live, fold, n_in, n_out, w0, w1);
+        if (!sums) continue;
+        // A pair with A = C = 0 on both entries, or E = 0 on both, adds nothing.
+        uint64_t nz = 0ul, nw = 0ul;
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            nz |= a0[c] | a1[c] | c0[c] | c1[c];
+            nw |= w0[c] | w1[c];
+        }
+        if (subgroupAll(nz == 0ul || nw == 0ul)) continue;
+        // q0 = A0 B0 + C0, q1 = A1 B1 + C1, pd = dA dB.
+        uint64_t q0[5], q1[5], pd[5], t[5], u[5];
+        bx_mul(tid, a0, b0, q0);
+        bx_mul(tid, a1, b1, q1);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            q0[c] ^= c0[c];
+            q1[c] ^= c1[c];
+            a1[c] ^= a0[c];
+            b1[c] ^= b0[c];
+        }
+        bx_mul(tid, a1, b1, pd);
+        // Node 0 and node 1.
+        bx_mul(tid, w0, q0, t);
+        bx_mul(tid, w1, q1, u);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            s[0][c] ^= t[c];
+            s[1][c] ^= u[c];
+            q1[c] ^= q0[c];          // dq
+            w1[c] ^= w0[c];          // de
+        }
+        // q2 = q0 + 2 dq + 6 pd (6 pd = 2 (2 pd + pd)), e2 = e0 + 2 de.
+        uint64_t x2[5];
+        mul_x1(pd, t);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) t[c] ^= pd[c];
+        mul_x1(t, x2);
+        mul_x1(q1, t);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) q0[c] ^= t[c] ^ x2[c];
+        mul_x1(w1, t);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) w0[c] ^= t[c];
+        // Node 2 and node 3 (q3 = q2 + dq, e3 = e2 + de).
+        bx_mul(tid, w0, q0, t);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            s[2][c] ^= t[c];
+            q0[c] ^= q1[c];
+            w0[c] ^= w1[c];
+        }
+        bx_mul(tid, w0, q0, t);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) s[3][c] ^= t[c];
+    }
+    if (!sums) return;
+    reduce_sums(4u, sg_local, lid, tid, s);
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint lid = gl_SubgroupInvocationID;
@@ -92,9 +215,14 @@ void main() {
     if (fold) {
         uint64_t r[5];
         [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-            r[c] = packUint2x32(uvec2(aux[20u + 2u * c], aux[20u + 2u * c + 1u]));
+            r[c] = packUint2x32(uvec2(aux[40u + 2u * c], aux[40u + 2u * c + 1u]));
         }
         bxc_build(r);
+    }
+
+    if ((pc.flags & 4u) != 0u) {
+        main_table(tid, lid, sg_local, sg_global, sg_stride, has_c, fold, sums, pairs, n_in, n_out);
+        return;
     }
 
     BxAcc t0, ti;
@@ -106,34 +234,13 @@ void main() {
         uint k = (g << 5u) + lid;
         bool live = k < pairs;
         // The lane's pair (2k, 2k + 1) of A, B, C, folded from tin or read from it.
-        uint64_t a0[5], a1[5], b0[5], b1[5], c0[5];
-        if (fold) {
-            for (uint side = 0u; side < 3u; ++side) {
-                if (side == 2u && !has_c) {
-                    [[unroll]] for (uint c = 0u; c < 5u; ++c) { c0[c] = 0ul; }
-                    break;
-                }
-                uint src = side * n_in * 5u;
-                uint dst = side * n_out * 5u;
-                uint64_t x[5], y[5], e0[5], e1[5];
-                load_elem(src, 4u * k, live, x);
-                load_elem(src, 4u * k + 1u, live, y);
-                fold_lane(x, y, e0);
-                load_elem(src, 4u * k + 2u, live, x);
-                load_elem(src, 4u * k + 3u, live, y);
-                fold_lane(x, y, e1);
-                store_elem(dst, 2u * k, live, e0);
-                store_elem(dst, 2u * k + 1u, live, e1);
-                if (side == 0u) { a0 = e0; a1 = e1; }
-                else if (side == 1u) { b0 = e0; b1 = e1; }
-                else { c0 = e0; }
-            }
+        uint64_t a0[5], a1[5], b0[5], b1[5], c0[5], c1[5];
+        pair_of(0u, k, live, fold, n_in, n_out, a0, a1);
+        pair_of(1u, k, live, fold, n_in, n_out, b0, b1);
+        if (has_c) {
+            pair_of(2u, k, live, fold, n_in, n_out, c0, c1);
         } else {
-            load_elem(0u, 2u * k, live, a0);
-            load_elem(0u, 2u * k + 1u, live, a1);
-            load_elem(n_in * 5u, 2u * k, live, b0);
-            load_elem(n_in * 5u, 2u * k + 1u, live, b1);
-            load_elem(2u * n_in * 5u, 2u * k, live && has_c, c0);
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) { c0[c] = 0ul; }
         }
         if (!sums) continue;
         // A pair with A = C = 0 on both entries adds nothing.
@@ -161,26 +268,8 @@ void main() {
         bx_mul_accum2(tid, e, v0, v2, t0, ti);
     }
     if (!sums) return;
-    uint64_t s0[5], s1[5];
-    bx_reduce(t0, s0);
-    bx_reduce(ti, s1);
-    uvec2 u0[5], u1[5];
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        u0[c] = subgroupXor(unpackUint2x32(s0[c]));
-        u1[c] = subgroupXor(unpackUint2x32(s1[c]));
-    }
-    if (lid == 0u) {
-        uint base = sg_local * 20u;
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-            shRed[base + 2u * c] = u0[c].x;
-            shRed[base + 2u * c + 1u] = u0[c].y;
-            shRed[base + 10u + 2u * c] = u1[c].x;
-            shRed[base + 10u + 2u * c + 1u] = u1[c].y;
-        }
-    }
-    barrier();
-    if (tid < 20u) {
-        uint v = shRed[tid] ^ shRed[20u + tid] ^ shRed[40u + tid] ^ shRed[60u + tid];
-        if (v != 0u) atomicXor(aux[tid], v);
-    }
+    uint64_t s[4][5];
+    bx_reduce(t0, s[0]);
+    bx_reduce(ti, s[1]);
+    reduce_sums(2u, sg_local, lid, tid, s);
 }

@@ -672,6 +672,65 @@ fn zerocheck_rounds_on_the_gpu_have_the_cpu_sums() {
 }
 
 #[test]
+fn weighted_zerocheck_rounds_on_the_gpu_have_the_cpu_messages() {
+    use dsig_binfield::poly::{WordBitMap, fold};
+    use dsig_binfield::{BinExt, GF2_64};
+    use dsig_vulkan::zerocheck::GpuZerocheck;
+
+    let Some(dev) = gpu("weighted_zerocheck_rounds") else { return };
+    if !dev.info().has_subgroup_size_control_32 {
+        eprintln!("weighted_zerocheck_rounds: skipped (no subgroup size 32 control)");
+        return;
+    }
+    let mut rng = SplitMix64::new(0x7AB1_E0E5_u64);
+    let ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    // `sum_k E(n) (A(n) B(n) + C(n))` at the nodes n = 0..=3, each side evaluated as
+    // `x(n) = x_{2k} + n (x_{2k} + x_{2k+1})` with `n` the GF(2^64) element `n`.
+    let message = |t: &[Vec<BinExt>; 3], e: &[BinExt]| -> [BinExt; 4] {
+        core::array::from_fn(|n| {
+            let node = BinExt::from_gf64(GF2_64(n as u64));
+            let at = |x: &[BinExt], k: usize| x[2 * k] + node * (x[2 * k] + x[2 * k + 1]);
+            (0..e.len() / 2).fold(BinExt::ZERO, |acc, k| {
+                let c = if t[2].is_empty() { BinExt::ZERO } else { at(&t[2], k) };
+                acc + at(e, k) * (at(&t[0], k) * at(&t[1], k) + c)
+            })
+        })
+    };
+    for (vars, with_c) in [(7usize, true), (11, false), (15, true)] {
+        let n = 1usize << vars;
+        let eq6: [BinExt; 64] = core::array::from_fn(|_| ext(&mut rng));
+        let mut word = |i: usize| match i % 7 { 0 => 0, 1 => u64::MAX, _ => rng.next_u64() };
+        let a: Vec<u64> = (0..n).map(&mut word).collect();
+        let b: Vec<u64> = (0..n).map(&mut word).collect();
+        let c: Vec<u64> = if with_c { (0..n).map(&mut word).collect() } else { Vec::new() };
+        // A weight that is zero on runs of rows, as on the padding rows of a template layout.
+        let mut e: Vec<BinExt> = (0..n).map(|i| if i % 13 < 4 { BinExt::ZERO } else { ext(&mut rng) }).collect();
+        let map = WordBitMap::new(&eq6);
+        let mut t: [Vec<BinExt>; 3] = [&a, &b, &c].map(|w| w.iter().map(|&x| map.eval(x)).collect());
+        let mut z = GpuZerocheck::start_words_weighted(&dev, &a, &b, &c, &eq6, &e).unwrap();
+        assert!(z.sums(&[BinExt::ONE], &[BinExt::ONE]).is_err(), "a weighted session takes no eq factors");
+        assert_eq!(z.sums_weighted().unwrap(), message(&t, &e), "vars={vars} first message");
+        for round in 0..vars - 2 {
+            let r = ext(&mut rng);
+            for side in t.iter_mut().filter(|x| !x.is_empty()) {
+                *side = fold(side, r);
+            }
+            e = fold(&e, r);
+            let has_next = t[0].len() >= 4;
+            let got = z.bind_weighted(r, has_next).unwrap();
+            if has_next {
+                assert_eq!(got, Some(message(&t, &e)), "vars={vars} round={round}");
+            } else {
+                assert_eq!(got, None);
+            }
+            assert_eq!(z.len(), t[0].len());
+        }
+        assert_eq!(z.download().unwrap(), t, "vars={vars} tables");
+        assert_eq!(z.weight().unwrap(), e, "vars={vars} weight");
+    }
+}
+
+#[test]
 fn bitsliced_binext_mul_and_sumcheck_match_cpu_bit_for_bit() {
     use dsig_binfield::{BinExt, GF2_64};
     use dsig_binfield::poly::fold;
