@@ -77,15 +77,15 @@ def slotWords (sv : SvmSyscalls.SysvarTable) : List UInt64 :=
   slotSysvars.flatMap fun sh => svWords sh ((sv.find sh.id).getD ByteArray.empty)
 
 /-- Shapes laid out one after another from word `b`. -/
-def Laid : List SvShape → Nat → Prop
+def SvLaid : List SvShape → Nat → Prop
   | [], _ => True
-  | sh :: L, b => sh.base = b ∧ Laid L (b + (sh.size + 7) / 8)
+  | sh :: L, b => sh.base = b ∧ SvLaid L (b + (sh.size + 7) / 8)
 
-theorem slotSysvars_laid : Laid slotSysvars 0 := by
+theorem slotSysvars_laid : SvLaid slotSysvars 0 := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, trivial⟩
 
 theorem laid_getD (f : SvShape → List UInt64) (hf : ∀ sh, (f sh).length = (sh.size + 7) / 8) :
-    ∀ (L : List SvShape) (pre : List UInt64), Laid L pre.length → ∀ sh ∈ L, ∀ w, w < (sh.size + 7) / 8 →
+    ∀ (L : List SvShape) (pre : List UInt64), SvLaid L pre.length → ∀ sh ∈ L, ∀ w, w < (sh.size + 7) / 8 →
       (pre ++ L.flatMap f).getD (sh.base + w) 0 = (f sh).getD w 0
   | [], _, _, _, h, _, _ => by cases h
   | sh' :: L, pre, ⟨hb, hl⟩, sh, hm, w, hw => by
