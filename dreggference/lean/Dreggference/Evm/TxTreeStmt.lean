@@ -363,7 +363,7 @@ def rootCore {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
   pre := m.Holds
   post := (m.tx (o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 (authR block.rules ws))
     (getTotalBlobGas tx) D').Holds
-  run := fun hc st bout _ hr hG => by
+  run := fun hc st bout hI hr hG => by
     have hall := (Acc.net_iff _ (view st) (upd (view st) writes)).mpr ⟨reads, writes, hnet, hr, rfl⟩
     simp only [txAcc] at hall
     obtain ⟨hvS, h1⟩ := steps_rd hall
@@ -387,7 +387,9 @@ def rootCore {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     rw [← hvc] at hA
     -- the authorization tuples: the world after them
     have hWf : view (acp block st a tx t ws).world.state = ga :=
-      (authLoop hc hsk (prepared block st a tx t).input 0 ga rfl hA).2
+      (authLoop hc hsk (prepared block st a tx t).input 0 ga rfl
+        (by rw [show (prepared block st a tx t).input.checkpoint.world.state = charged block st a tx from
+          checkpoint_world_state ..]; exact TxAuth.noEmpty_charged hI.1) hA).2
     rw [← hWf] at hvT hfr h3 hvD
     -- the target's code, and the code the frame runs
     have hcodeT : (acp block st a tx t ws).world.state.getCode t = C := getCode_of_view hc hvT hTc
@@ -399,7 +401,7 @@ def rootCore {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
       | some dD =>
         obtain ⟨d, D⟩ := dD
         exact getCode_of_view hc (hvD d D rfl) hcode
-    have htop := topRuns_auth hc hsg hto hsk hen hA hdelA (pc := pc)
+    have htop := topRuns_auth hc hI.1 hsg hto hsk hen hA hdelA (pc := pc)
       (by rw [hpc, Option.map_eq_none_iff]) hadm
     have htf := atop_facts block st a tx t ws (dl.map Prod.fst)
     -- the frame's entry

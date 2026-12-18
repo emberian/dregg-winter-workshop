@@ -137,11 +137,11 @@ who discharges it:
   both with `X` empty (`evm-block-replay --ops`). Every statement's `run` may assume both of the
   state it runs on. `noCodeStmt`'s `hTe` holds on every fork without the touched-account sweep.
 * Not covered by any form: creation transactions and precompile targets (none occurs in the
-  recorded blocks; precompile targets have `preStmt`); a set-code tuple applied to an authority
-  absent from the state map (`TxAuth.Auths.apply` asks the authority's words not to be the empty
-  account's; under `NoEmpty` an absent authority's words are the empty account's and its refund
-  is 0, which `Auths` does not state yet: transactions 177 of 26651203 and 331, 332, 353 of
-  26652316); the kinds `OpCensus` reports as `none`. -/
+  recorded blocks; precompile targets have `preStmt`); a set-code tuple whose code write erases a
+  nonempty authority (the zero address delegated by an authority with a designator and neither
+  nonce nor balance); the kinds `OpCensus` reports as `none`. A tuple applied to an authority
+  absent from the state map is `TxAuth.Auths.apply` with the empty account's words: under
+  `NoEmpty` it pays no refund and the authority held no storage. -/
 theorem block_flat (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (stateCircuit B).Sat pubIo w)
     {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List Jaune.Transaction}
