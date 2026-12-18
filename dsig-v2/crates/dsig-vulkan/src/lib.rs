@@ -199,11 +199,13 @@ pub(crate) enum Kernel {
     BinPcsLchFftGlobal = 65,
     SidecarConvertFp25519 = 66,
     SidecarXof = 67,
+    SidecarEcfftRadix8Fp25519 = 68,
+    SidecarEcfftRadix8Bls381 = 69,
 }
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 68] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 70] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
@@ -272,6 +274,8 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 68] = [
     (include_bytes!("../shaders/binpcs_lch_fft_global.spv"), 3, Some(32), true, false),
     (include_bytes!("../shaders/sidecar_convert_fp25519.spv"), 2, None, false, false),
     (include_bytes!("../shaders/sidecar_xof.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/sidecar_ecfft_radix8_fp25519.spv"), 5, None, false, false),
+    (include_bytes!("../shaders/sidecar_ecfft_radix8_bls381.spv"), 5, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
