@@ -521,7 +521,7 @@ fn dense_session_on_words_has_the_cpu_messages() {
         return;
     }
     let mut rng = SplitMix64::new(0x3070_5D5E_u64);
-    let mut rand_ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    let rand_ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
     for (log_n, thresh) in [(6usize, 4usize), (13, 1024), (18, 1024)] {
         let n = 1usize << log_n;
         let eq6: [BinExt; 64] = core::array::from_fn(|_| rand_ext(&mut rng));
@@ -566,7 +566,7 @@ fn dense_session_on_streams_and_points_has_the_cpu_messages() {
         return;
     }
     let mut rng = SplitMix64::new(0x5EA7_2B01_u64);
-    let mut rand_ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    let rand_ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
     for log_n in [13usize, 18] {
         let n = 1usize << log_n;
         let block = 1usize << 11;
@@ -623,7 +623,7 @@ fn dense_session_on_streams_and_points_has_the_cpu_messages() {
 fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
     use dsig_binfield::poly::{WordBitMap, fold};
     use dsig_binfield::{BinExt, GF2_64};
-    use dsig_vulkan::wiring::{BlockPlan, CopyLists, KEYS, Overflow, RAW_OTHER, WiringBlocks};
+    use dsig_vulkan::wiring::{BlockPlan, BlockWords, CopyLists, KEYS, Overflow, RAW_OTHER, WiringBlocks};
     use std::collections::{BTreeMap, BTreeSet};
 
     let Some(dev) = gpu("wiring_blocks") else { return };
@@ -713,7 +713,7 @@ fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
             .collect();
         host.push(groups);
     }
-    let plans: Vec<BlockPlan<'_>> = words.iter().zip(&host).map(|(w, h)| BlockPlan { words: w, host: h.clone() }).collect();
+    let plans: Vec<BlockPlan<'_>> = words.iter().zip(&host).map(|(w, h)| BlockPlan { words: BlockWords::Host(w), host: h.clone() }).collect();
     let placed = device.place(&plans, &tables).unwrap();
     for (slot, (block, w)) in placed.iter().zip(&words).enumerate() {
         // Every group's entries, host's and device's, in the device's group order.
@@ -1132,5 +1132,43 @@ fn every_binext_product_form_has_the_cpu_products() {
                 assert_eq!(out[e], binext_mul_rate_reference(mode, e, a[e], f, 5), "{name} {mode:?} element {e}");
             }
         }
+    }
+}
+
+/// ArxCo's sub-slots folded at a point on the device (`slab_fold_slots.comp`) have the host's
+/// sums: blocks of 1, 3, 4 and 64 words, block counts around the kernel's 64-block chunks, from
+/// host words and from a range of a resident table.
+#[test]
+fn folded_slots_have_the_cpu_sums() {
+    use dsig_binfield::{BinExt, GF2_64};
+    use dsig_vulkan::service::{GpuService, ServiceTable, fold_slots};
+    use dsig_vulkan::wiring::BlockWords;
+    let Some(dev) = gpu("folded_slots") else { return };
+    let fold = |words: &[u64], slot_words: usize, eq: &[BinExt]| -> Vec<BinExt> {
+        let mut out = vec![BinExt::ZERO; 64 * slot_words];
+        for (i, &e) in eq.iter().enumerate() {
+            for (p, o) in out.iter_mut().enumerate() {
+                if words[i * slot_words + p / 64] >> (p % 64) & 1 == 1 {
+                    *o += e;
+                }
+            }
+        }
+        out
+    };
+    let mut rng = SplitMix64::new(0xf01d);
+    let rand_ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    let service = GpuService::start().unwrap();
+    let client = service.client();
+    for (slot_words, n) in [(1usize, 1usize), (1, 64), (3, 65), (4, 63), (4, 200), (64, 129), (5, 1000)] {
+        let words: Vec<u64> = (0..slot_words * n + 7).map(|k| if k % 5 == 0 { 0 } else { rng.next_u64() }).collect();
+        let eq: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+        let want = fold(&words, slot_words, &eq);
+        let (got, _) = dsig_vulkan::skip::fold_slots(&dev, BlockWords::Host(&words[..slot_words * n]), slot_words, &eq).unwrap();
+        assert_eq!(got, want, "host words, {n} blocks of {slot_words}");
+        // The same blocks 7 words into a resident table.
+        let table: Vec<u64> = (0..7).map(|_| rng.next_u64()).chain(words[..slot_words * n].iter().copied()).collect();
+        let resident = ServiceTable::upload(&client, &table).unwrap();
+        let (got, _) = fold_slots(&client, resident.slice(7, slot_words * n), slot_words, &eq).unwrap();
+        assert_eq!(got, want, "resident words, {n} blocks of {slot_words}");
     }
 }

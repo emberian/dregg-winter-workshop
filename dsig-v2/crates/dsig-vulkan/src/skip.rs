@@ -9,14 +9,15 @@
 //! rounds of the sum-check.
 //!
 //! The rows come from the host ([`GpuSkip::start`]) or, for an ARX program's operand rows
-//! (`dsig_slab::arx`), from its sub-slot segments: [`GpuSkip::from_program`] uploads the segments
-//! and evaluates the program on the device (`arx_operands.comp`), so the rows themselves never
-//! cross the bus.
+//! (`dsig_slab::arx`), from its sub-slot segments: [`GpuSkip::from_program`] takes the segments
+//! (from the prover's resident table on the device, or uploaded) and evaluates the program on the
+//! device (`arx_operands.comp`), so the rows themselves never cross the bus.
 
 use core::ops::Deref;
 
 use dsig_binfield::{BIN_EXT_BYTES, BinExt};
 
+use crate::wiring::BlockWords;
 use crate::zerocheck::GpuZerocheck;
 use crate::{Buffer, Device, Error, Kernel, Step, binexts_as_bytes, copy_bytes_to_binexts, to_u32, u32s_as_bytes, words_as_bytes};
 
@@ -86,7 +87,7 @@ impl<D: Deref<Target = Device>> GpuSkip<D> {
     /// `Rows::device_program`, for `kp` constraint words a group and at most [`ARX_OPERAND_SLOTS`]
     /// register slots) evaluated on the `groups` groups of the sub-slot segments `seg_a`, `seg_b`;
     /// `kp groups / 2` rows of two words (a power of two, at least one block).
-    pub fn from_program(dev: D, program: &[u32], seg_a: &[u64], seg_b: &[u64], groups: usize, kp: usize, tables: &SkipTables) -> Result<Self, Error> {
+    pub fn from_program(dev: D, program: &[u32], seg_a: BlockWords<'_>, seg_b: BlockWords<'_>, groups: usize, kp: usize, tables: &SkipTables) -> Result<Self, Error> {
         let words_a = kp * groups;
         let rows = words_a / 2;
         if words_a % 2 != 0 || !rows.is_power_of_two() || rows < SKIP_BLOCK_ROWS || program.len() < 16 || program[5] as usize != kp || program[4] as usize > ARX_OPERAND_SLOTS {
@@ -99,7 +100,7 @@ impl<D: Deref<Target = Device>> GpuSkip<D> {
         let tables = dev.buffer(4 * table_words.len() as u64)?;
         let mut steps = vec![
             Step::Upload(&prog, u32s_as_bytes(program)),
-            Step::UploadAt(&segs, 0, words_as_bytes(seg_a)),
+            seg_a.write_to(&segs, 0),
             Step::Upload(&tables, u32s_as_bytes(&table_words)),
             Step::Zero(&words, 2 * words_a as u64 * 8),
             Step::TimerStart,
@@ -112,7 +113,7 @@ impl<D: Deref<Target = Device>> GpuSkip<D> {
             Step::TimerStop,
         ];
         if !seg_b.is_empty() {
-            steps.insert(2, Step::UploadAt(&segs, seg_a.len() as u64 * 8, words_as_bytes(seg_b)));
+            steps.insert(2, seg_b.write_to(&segs, seg_a.len() as u64 * 8));
         }
         dev.run_with(&steps, |_| ())?;
         drop(steps);
@@ -158,4 +159,122 @@ impl<D: Deref<Target = Device>> GpuSkip<D> {
     pub fn into_zerocheck(self, bitw: &[BinExt; 128]) -> Result<GpuZerocheck<D>, Error> {
         GpuZerocheck::start_rows(self.dev, &self.words, self.rows, bitw)
     }
+}
+
+/// ArxCo's sub-slots folded at the row point (`dsig_slab::arx::ArxCo::fold_instances`) on the
+/// device, `slab_fold_slots.comp`: `out[p]` the sum of the weights `eq[i]` of the blocks `i <
+/// eq.len()` whose bit `p` is set, block `i` the `64 slot_words` bits from word `i slot_words` of
+/// `words`; with the job's device milliseconds. No product is formed: a weight times a bit is the
+/// weight or nothing, summed by split tables in shared memory.
+pub fn fold_slots(dev: &Device, words: BlockWords<'_>, slot_words: usize, eq: &[BinExt]) -> Result<(Vec<BinExt>, f64), Error> {
+    let n = eq.len();
+    if slot_words == 0 || n == 0 || words.len() < n * slot_words {
+        return Err(Error::Shape(format!("{n} blocks of {slot_words} words folded from {} words", words.len())));
+    }
+    let positions = 64 * slot_words;
+    let out_bytes = (positions * BIN_EXT_BYTES) as u64;
+    let out = dev.buffer(out_bytes)?;
+    let eq_buf = dev.buffer((n * BIN_EXT_BYTES) as u64)?;
+    let own = match words {
+        BlockWords::Host(w) => Some(dev.buffer((w.len() * 8) as u64)?),
+        BlockWords::Device(..) => None,
+    };
+    let (src, at): (&Buffer, usize) = match (&own, words) {
+        (Some(b), _) => (b, 0),
+        (None, BlockWords::Device(b, at, _)) => (b, at),
+        (None, BlockWords::Host(_)) => unreachable!("host words have their buffer"),
+    };
+    to_u32(at + n * slot_words, "segment end")?;
+    // About 4,096 workgroups: four position words each, by ranges of whole 64-block chunks.
+    let qs = slot_words.div_ceil(4);
+    let chunks = n.div_ceil(64);
+    let ranges = 4096usize.div_ceil(qs).clamp(1, chunks);
+    let per = 64 * chunks.div_ceil(ranges);
+    let groups = qs * n.div_ceil(per);
+    let mut steps = vec![Step::Upload(&eq_buf, binexts_as_bytes(eq)), Step::Zero(&out, out_bytes)];
+    if let (Some(b), BlockWords::Host(w)) = (&own, words) {
+        steps.push(Step::Upload(b, words_as_bytes(w)));
+    }
+    steps.extend([
+        Step::TimerStart,
+        Step::Dispatch(
+            Kernel::SlabFoldSlots,
+            vec![src, &eq_buf, &out],
+            [to_u32(n, "blocks")?, to_u32(slot_words, "slot words")?, to_u32(at, "segment start")?, to_u32(per, "blocks a workgroup")?],
+            to_u32(groups, "workgroups")?,
+        ),
+        Step::TimerStop,
+        Step::Download(&out, 0, out_bytes),
+    ]);
+    let sums = dev.run_with(&steps, |slices| copy_bytes_to_binexts(slices[0]))?;
+    drop(steps);
+    Ok((sums, dev.last_kernel_ms().unwrap_or(0.0)))
+}
+
+/// One part of an ARX program's instances for [`arx_run`]: its groups (instances a row word side
+/// by side), the first words of its sub-slot segments in the table, and its first instance.
+#[derive(Clone, Copy, Debug)]
+pub struct ArxRunPart {
+    pub groups: usize,
+    pub seg_a_at: usize,
+    pub seg_b_at: usize,
+    pub first: usize,
+}
+
+/// An ARX program's honest slots written into the slab table `table` on the device
+/// (`arx_run.comp`, `dsig_slab::arx::lanes::Rows::run` bit for bit): `program` the words of
+/// `Rows::device_run_program`, each instance's input values `codes_in` (`inputs` a instance: `2 word
+/// + half` of `witness`, `u32::MAX` for zero) and output port values `codes_out` (`outputs` a
+/// instance), part by part. Returns a bit an instance, set where one of its first `live`
+/// instances' outputs differ from its port values, and the device milliseconds.
+#[allow(clippy::too_many_arguments)]
+pub fn arx_run(
+    dev: &Device,
+    program: &[u32],
+    witness: &Buffer,
+    codes_in: &[u32],
+    codes_out: &[u32],
+    table: &Buffer,
+    parts: &[ArxRunPart],
+    instances: usize,
+    live: usize,
+) -> Result<(Vec<u32>, f64), Error> {
+    let (inputs, outputs) = (*program.get(1).unwrap_or(&0) as usize, *program.get(5).unwrap_or(&0) as usize);
+    if program.len() < 20 || codes_in.len() != instances * inputs || codes_out.len() != instances * outputs || live > instances {
+        return Err(Error::Shape(format!("an ARX run of {instances} instances: {} input and {} output codes", codes_in.len(), codes_out.len())));
+    }
+    let prog = dev.buffer((program.len() * 4) as u64)?;
+    let cin = dev.buffer((codes_in.len().max(1) * 4) as u64)?;
+    let cout = dev.buffer((codes_out.len().max(1) * 4) as u64)?;
+    let fail_words = instances.div_ceil(32).max(1);
+    let fail = dev.buffer((fail_words * 4) as u64)?;
+    let mut steps = vec![
+        Step::Upload(&prog, u32s_as_bytes(program)),
+        Step::Upload(&cin, u32s_as_bytes(codes_in)),
+        Step::Upload(&cout, u32s_as_bytes(codes_out)),
+        Step::Zero(&fail, (fail_words * 4) as u64),
+        Step::TimerStart,
+    ];
+    for p in parts {
+        steps.push(Step::Dispatch8(
+            Kernel::ArxRun,
+            vec![&prog, witness, &cin, &cout, table, &fail],
+            [
+                to_u32(p.groups, "groups")?,
+                to_u32(p.seg_a_at, "sub-slot A")?,
+                to_u32(p.seg_b_at, "sub-slot B")?,
+                to_u32(p.first, "first instance")?,
+                to_u32(live, "live instances")?,
+                0,
+                0,
+                0,
+            ],
+            to_u32(p.groups.div_ceil(32), "workgroups")?,
+        ));
+    }
+    steps.push(Step::TimerStop);
+    steps.push(Step::Download(&fail, 0, (fail_words * 4) as u64));
+    let bits = dev.run_with(&steps, |slices| crate::copy_bytes_to_u32s(slices[0]))?;
+    drop(steps);
+    Ok((bits, dev.last_kernel_ms().unwrap_or(0.0)))
 }

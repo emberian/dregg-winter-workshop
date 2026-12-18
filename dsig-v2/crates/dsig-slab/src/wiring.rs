@@ -1700,15 +1700,15 @@ fn block_table_point(point: &[BinExt], off: usize, vars: usize, n: usize) -> Vec
     point.iter().copied().chain((0..n - vars).map(|i| BinExt::from_bit((sel >> i) & 1 == 1))).collect()
 }
 
-// Specializing the public weights requires one replay per packed block.
-// Bound that cost even on fragmented layouts. Sorting by size rather than
-// fraction of total keeps a small extra segment from evicting all four.
+/// The touched blocks the prover keeps packed: every one of at least `2^16` bits. A packed block's
+/// weights are a record of its bits and runs, filled in the same single walk of the constraints as
+/// every other block's, and its matrix and sum-check cost what its words and records hold; a dense
+/// block's weights are a table of a `BinExt` for each of its bits (a `2^25`-bit block is 1.3 GB).
+/// The receiver does not see the choice: both forms send the same rounds.
 fn packed_blocks(cover: &[(usize, usize)], blocks: &[usize]) -> Vec<bool> {
     let mut selected = vec![false; cover.len()];
-    let mut candidates: Vec<_> = blocks.iter().copied().filter(|&i| cover[i].1 >= 16).collect();
-    candidates.sort_by_key(|&i| core::cmp::Reverse(cover[i].1));
-    for i in candidates.into_iter().take(4) {
-        selected[i] = true;
+    for &i in blocks {
+        selected[i] = cover[i].1 >= 16;
     }
     selected
 }
@@ -2061,10 +2061,12 @@ impl Wiring {
         #[cfg(feature = "vulkan")]
         if let Some((g, _)) = gpu.as_ref().filter(|_| !packed_js.is_empty()) {
             let factors = SharedFactors::new(&ch.sources, packed_js.iter().map(|&j| records[j].values.as_slice()));
+            // A block's words are read from the prover's resident table when it has one.
+            let ranges: Vec<crate::gpu::TableRange<'_>> = packed_js.iter().map(|&j| crate::gpu::table_range(block_words(blocks[j]))).collect();
             let plans: Vec<crate::gpu::BlockPlan<'_>> = packed_js
                 .iter()
                 .enumerate()
-                .map(|(p, &j)| crate::gpu::BlockPlan { words: block_words(blocks[j]), host: records[j].host_groups(|src| factors.ab(p, src, &ch.sources)) })
+                .map(|(p, &j)| crate::gpu::BlockPlan { words: ranges[p].words(), host: records[j].host_groups(|src| factors.ab(p, src, &ch.sources)) })
                 .collect();
             if let Some(placed) = crate::gpu::wiring_place(g, plans, &factors.table) {
                 let eq6 = eq_r6.as_deref().unwrap_or(&[]);
@@ -3065,12 +3067,15 @@ mod block_wiring_tests {
     }
 
     #[test]
-    fn small_extra_segment_does_not_disable_streaming() {
+    fn every_touched_block_from_2_16_bits_is_packed() {
         let mut blocks = vec![(0, 22); 4];
         blocks.push((0, 6));
         assert_eq!(packed_blocks(&blocks, &[0, 1, 2, 3, 4]), [true, true, true, true, false]);
         blocks.push((0, 23));
-        assert_eq!(packed_blocks(&blocks, &[0, 1, 2, 3, 4, 5]), [true, true, true, false, false, true]);
+        blocks.push((0, 16));
+        blocks.push((0, 15));
+        assert_eq!(packed_blocks(&blocks, &[0, 1, 2, 3, 4, 5, 6, 7]), [true, true, true, true, false, true, true, false]);
+        assert_eq!(packed_blocks(&blocks, &[1, 5]), [false, true, false, false, false, true, false, false]);
     }
 
     #[test]

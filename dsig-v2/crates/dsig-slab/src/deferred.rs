@@ -769,7 +769,7 @@ pub fn prove_deferred_block_unchecked(
         let mp = main_plan(c, pub_io, ranges).map_err(|e| DeferredError::Step(s, e))?;
         let plan = &mp.plan;
         let statement = main_statement(c, pub_io, context, &root, s, steps.len());
-        let mut data = c.fill_table_words(plan, witness, &statement, rng);
+        let mut data = c.fill_table_words(plan, witness, &statement, rng).map_err(|e| DeferredError::Step(s, e))?;
         let lanes: Vec<Vec<u64>> = mp.ranges.iter().map(|b| b.lanes(witness)).collect();
         for (b, lanes) in mp.ranges.iter().zip(&lanes) {
             let start = plan.layout.word_range(b.seg).start;

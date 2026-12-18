@@ -309,6 +309,9 @@ pub struct SlabProver {
     claims: Vec<Claim>,
     bound_claims: BoundClaims,
     runs: u64,
+    /// The table's device copy inside a GPU scope, freed with the prover.
+    #[cfg(feature = "vulkan")]
+    _resident: Option<crate::gpu::ResidentGuard>,
 }
 
 impl SlabProver {
@@ -337,6 +340,39 @@ impl SlabProver {
         statement: &[u8],
         t: &mut BinTranscript,
     ) -> Result<Self, SlabError<core::convert::Infallible>> {
+        Self::commit_in(
+            layout,
+            words,
+            pcs_params,
+            statement,
+            t,
+            #[cfg(feature = "vulkan")]
+            None,
+        )
+    }
+
+    /// [`Self::commit_with_params`] of a table already resident on the device of the scope
+    /// (`resident`, made from `words` and written there since): committed from VRAM.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn commit_resident(
+        layout: Layout,
+        words: Vec<u64>,
+        pcs_params: BinPcsParams,
+        statement: &[u8],
+        t: &mut BinTranscript,
+        resident: crate::gpu::ResidentGuard,
+    ) -> Result<Self, SlabError<core::convert::Infallible>> {
+        Self::commit_in(layout, words, pcs_params, statement, t, Some(resident))
+    }
+
+    fn commit_in(
+        layout: Layout,
+        words: Vec<u64>,
+        pcs_params: BinPcsParams,
+        statement: &[u8],
+        t: &mut BinTranscript,
+        #[cfg(feature = "vulkan")] resident: Option<crate::gpu::ResidentGuard>,
+    ) -> Result<Self, SlabError<core::convert::Infallible>> {
         if words.len() != layout.words() {
             return Err(SlabError::TableSize);
         }
@@ -353,12 +389,41 @@ impl SlabProver {
             trace("tile", start, format_args!("2^{} -> 2^{} bits, {} pieces", layout.bit_vars(), layout.committed_vars(), layout.pieces()));
         }
         let start = Span::now();
+        // Inside a GPU scope an untiled table goes to the device once, for its commitment and for
+        // every coprocessor that reads a range of it ([`crate::gpu::maybe_resident_table`]).
+        #[cfg(feature = "vulkan")]
+        let resident = match resident {
+            Some(guard) => {
+                assert!(dense.is_none(), "a resident table is committed as it is: an untiled layout");
+                Some(guard)
+            }
+            None if dense.is_none() => crate::gpu::maybe_resident_table(&words),
+            None => None,
+        };
+        #[cfg(feature = "vulkan")]
+        let (commitment, state) = match &resident {
+            Some(guard) => crate::gpu::commit_resident(guard, &pcs_params),
+            None => pcs::commit(&pcs_params, dense.as_deref().unwrap_or(&words)),
+        };
+        #[cfg(not(feature = "vulkan"))]
         let (commitment, state) = pcs::commit(&pcs_params, dense.as_deref().unwrap_or(&words));
         if trace_enabled() {
             trace("commit", start, format_args!("2^{} bits", layout.committed_vars()));
         }
         let bound = bind(&layout, &pcs_params, statement, &commitment, t);
-        Ok(Self { layout, params: pcs_params, bound, words, dense, state, claims: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
+        Ok(Self {
+            layout,
+            params: pcs_params,
+            bound,
+            words,
+            dense,
+            state,
+            claims: Vec::new(),
+            bound_claims: BoundClaims::empty(),
+            runs: 0,
+            #[cfg(feature = "vulkan")]
+            _resident: resident,
+        })
     }
 
     pub fn layout(&self) -> &Layout {

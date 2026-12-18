@@ -1192,6 +1192,40 @@ impl<'a> ArxCo<'a> {
         }
     }
 
+    /// The device run of [`ArxCo::fill`] (`dsig_vulkan`'s `arx_run.comp`): the program's run words
+    /// and each part's groups, sub-slot segments in `layout` and first instance; `None` when the
+    /// program does not fit the kernel (its live registers, its width, sub-slots under a word).
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn device_run(&self, layout: &Layout) -> Option<(Vec<u32>, Vec<crate::gpu::ArxRunPart>)> {
+        let program = lanes::Rows::new(self.program).device_run_program(crate::gpu::dsig_vulkan::skip::ARX_OPERAND_SLOTS)?;
+        let per = self.program.per_word();
+        let parts = self
+            .parts
+            .iter()
+            .map(|p| crate::gpu::ArxRunPart {
+                groups: p.instances / per,
+                seg_a_at: layout.position(p.seg, 0) / 64,
+                seg_b_at: p.seg_b.map_or(0, |s| layout.position(s, 0) / 64),
+                first: p.first,
+            })
+            .collect();
+        Some((program, parts))
+    }
+
+    /// The table words each part's sub-slot segments hold: `(first word, words)` per segment.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn segment_words(&self, layout: &Layout) -> Vec<(usize, usize)> {
+        self.parts
+            .iter()
+            .flat_map(|p| [Some(p.seg), p.seg_b])
+            .flatten()
+            .map(|seg| {
+                let r = layout.word_range(seg);
+                (r.start, r.len())
+            })
+            .collect()
+    }
+
     /// Write arbitrary slot words (inputs, advice, outputs per instance) into the table `words`.
     pub fn write_slots(&self, layout: &Layout, words: &mut [u64], slots: &[Vec<u64>]) {
         let w = self.program.width;
@@ -1300,6 +1334,10 @@ impl<'a> ArxCo<'a> {
             return out;
         }
         let slot_words = slot_bits / 64;
+        #[cfg(feature = "vulkan")]
+        if let Some(out) = crate::gpu::maybe_fold_slots(seg, slot_words, &eq_i) {
+            return out;
+        }
         // Block by block of 64 slots, which lie together and stay in cache while every position
         // word of the block is transposed and weighed; each worker sums its blocks into a table
         // of its own. (Position-major order reads the segment with a stride of a slot at every

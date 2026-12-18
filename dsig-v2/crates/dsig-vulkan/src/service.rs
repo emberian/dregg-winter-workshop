@@ -64,6 +64,11 @@ use crate::sidecar::{BaseFoldGpuStats, GkrGpuStats, GpuBaseFold, GpuCodeword, Gp
 use crate::zerocheck::{GpuZerocheck, ZerocheckWords};
 use crate::{Device, DeviceInfo, Error, TransferStats};
 
+mod table;
+use crate::Buffer;
+use table::{LentWords, ScopeMark};
+pub use table::{ServiceBlockPlan, ServiceTable, ServiceWords, arx_run, fold_slots};
+
 type Job = Box<dyn FnOnce(&mut Server) + Send>;
 
 enum Msg {
@@ -111,6 +116,8 @@ pub struct Server {
     zero: HashMap<u64, GpuZerocheck<Rc<Device>>>,
     zero_words: HashMap<u64, ZerocheckWords<Rc<Device>>>,
     skip: HashMap<u64, GpuSkip<Rc<Device>>>,
+    /// The slab provers' resident tables ([`ServiceTable`]).
+    tables: HashMap<u64, Rc<Buffer>>,
     rows: HashMap<u64, GpuPointerLinkRowSumcheck<Rc<Device>>>,
     /// The Keccak GKR kernels' accelerator, made on first use, and the traces it holds.
     keccak_gkr: Option<GpuKeccakGkrAccelerator>,
@@ -241,6 +248,7 @@ impl GpuService {
             zero: HashMap::new(),
             zero_words: HashMap::new(),
                     skip: HashMap::new(),
+                    tables: HashMap::new(),
                     rows: HashMap::new(),
                     keccak_gkr: None,
                     keccak_traces: HashMap::new(),
@@ -463,6 +471,7 @@ impl Drop for ServiceAccelerator {
 pub fn with_service<R>(client: &GpuClient, f: impl FnOnce() -> R) -> Result<(R, BinPcsGpuStats), Error> {
     let _prover = ProverScope::enter(client);
     let a = Rc::new(ServiceAccelerator::open(client)?);
+    let _scope = ScopeMark::enter(a.scope);
     let k = Rc::new(ServiceKeccakGkr { client: client.clone() });
     let out = dsig_keccak_gkr::with_keccak_gkr_accelerator(k, || {
         dsig_field::duplex::with_pow_accelerator(a.clone(), || {
@@ -997,13 +1006,15 @@ impl ServiceWiringBlocks {
     }
 
     /// [`WiringBlocks::place`] on the service's device.
-    pub fn place(&self, blocks: Vec<BlockPlan<'_>>, tables: &[BinExt]) -> Result<Vec<PlacedBlock>, Error> {
-        let plans: Vec<(Lent<u64>, Vec<(u32, Vec<u32>)>)> = blocks.into_iter().map(|p| (Lent::new(p.words), p.host)).collect();
+    pub fn place(&self, blocks: Vec<ServiceBlockPlan<'_>>, tables: &[BinExt]) -> Result<Vec<PlacedBlock>, Error> {
+        let plans: Vec<(LentWords, Vec<(u32, Vec<u32>)>)> = blocks.into_iter().map(|p| (p.words.lend(), p.host)).collect();
         let (id, t) = (self.id, Lent::new(tables));
         self.client.call(false, move |s| {
+            let (words, hosts): (Vec<LentWords>, Vec<_>) = plans.into_iter().unzip();
+            let bufs: Vec<Option<Rc<Buffer>>> = words.iter().map(|w| w.table(s)).collect();
             // SAFETY: the lender blocks in `call` until this job has finished.
-            let (words, hosts): (Vec<Lent<u64>>, Vec<_>) = plans.into_iter().unzip();
-            let plans: Vec<BlockPlan<'_>> = words.iter().zip(hosts).map(|(w, host)| BlockPlan { words: unsafe { w.get() }, host }).collect();
+            let plans: Vec<BlockPlan<'_>> =
+                words.iter().zip(&bufs).zip(hosts).map(|((w, b), host)| BlockPlan { words: unsafe { w.get(b.as_deref()) }, host }).collect();
             s.wiring.get_mut(&id).expect("wiring blocks live").place(&plans, unsafe { t.get() })
         })
     }
@@ -1246,11 +1257,22 @@ impl ServiceSkip {
     }
 
     /// [`GpuSkip::from_program`] on the service's device.
-    pub fn from_program(client: &GpuClient, program: &[u32], seg_a: &[u64], seg_b: &[u64], groups: usize, kp: usize, tables: &SkipTables) -> Result<Self, Error> {
-        let (lp, la, lb, lt) = (Lent::new(program), Lent::new(seg_a), Lent::new(seg_b), Lent::new(core::slice::from_ref(tables)));
+    pub fn from_program(
+        client: &GpuClient,
+        program: &[u32],
+        seg_a: ServiceWords<'_>,
+        seg_b: ServiceWords<'_>,
+        groups: usize,
+        kp: usize,
+        tables: &SkipTables,
+    ) -> Result<Self, Error> {
+        let (lp, la, lb, lt) = (Lent::new(program), seg_a.lend(), seg_b.lend(), Lent::new(core::slice::from_ref(tables)));
         let id = client.call(false, move |s| -> Result<u64, Error> {
+            let (ta, tb) = (la.table(s), lb.table(s));
             // SAFETY: the lender blocks in `call` until this job has finished.
-            let session = unsafe { GpuSkip::from_program(s.dev.clone(), lp.get(), la.get(), lb.get(), groups, kp, &lt.get()[0]) }?;
+            let session = unsafe {
+                GpuSkip::from_program(s.dev.clone(), lp.get(), la.get(ta.as_deref()), lb.get(tb.as_deref()), groups, kp, &lt.get()[0])
+            }?;
             let id = s.id();
             s.skip.insert(id, session);
             Ok(id)

@@ -63,10 +63,39 @@ pub struct EntryCounts {
     pub overflow: Option<Vec<Overflow>>,
 }
 
+/// A block's words: lent by the host, or `len` words from word `at` of a buffer already on the
+/// device (a slab prover's resident table), copied on the device.
+#[derive(Clone, Copy)]
+pub enum BlockWords<'a> {
+    Host(&'a [u64]),
+    Device(&'a Buffer, usize, usize),
+}
+
+impl BlockWords<'_> {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Host(w) => w.len(),
+            Self::Device(_, _, len) => *len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The step that writes the words at byte `offset` of `dst`.
+    pub(crate) fn write_to<'b>(&'b self, dst: &'b Buffer, offset: u64) -> Step<'b> {
+        match *self {
+            Self::Host(w) => Step::UploadAt(dst, offset, words_as_bytes(w)),
+            Self::Device(src, at, len) => Step::Copy(src, (at * 8) as u64, dst, offset, (len * 8) as u64),
+        }
+    }
+}
+
 /// A packed block as [`WiringBlocks::place`] takes it: its words, and the host's entries, by
 /// raw group in increasing order, each group's `(word, a, b)` triples.
 pub struct BlockPlan<'a> {
-    pub words: &'a [u64],
+    pub words: BlockWords<'a>,
     pub host: Vec<(u32, Vec<u32>)>,
 }
 
@@ -285,7 +314,7 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
         let (prods_buf, tables_ref): (&Buffer, &Buffer) = (&prods, &tables_buf);
         let mut steps = vec![Step::Upload(tables_ref, binexts_as_bytes(tables))];
         for (((plan, (raw, offsets, segments)), r), o) in blocks.iter().zip(&layouts).zip(&routes).zip(&outs) {
-            steps.push(Step::Upload(r, words_as_bytes(plan.words)));
+            steps.push(plan.words.write_to(r, 0));
             steps.push(Step::UploadAt(r, (plan.words.len() * 8) as u64, u32s_as_bytes(offsets)));
             for &(at, t) in segments {
                 steps.push(Step::UploadAt(prods_buf, (at * 12) as u64, u32s_as_bytes(t)));

@@ -2117,6 +2117,17 @@ impl GpuBinPcsAccelerator {
         params: &BinPcsParams,
         bit_words: &[u64],
     ) -> Result<(BinCommitment, GpuBinProverState), Error> {
+        self.commit_from(params, TableWords::Host(bit_words))
+    }
+
+    /// Commit the table words `words` already in VRAM (a slab prover's resident table,
+    /// [`crate::service::ServiceTable`]): they are copied on the device and transformed there, so
+    /// the table crosses the bus once for the whole proof.
+    pub(crate) fn commit_resident(&self, params: &BinPcsParams, words: &Buffer) -> Result<(BinCommitment, GpuBinProverState), Error> {
+        self.commit_from(params, TableWords::Device(words))
+    }
+
+    fn commit_from(&self, params: &BinPcsParams, table: TableWords<'_>) -> Result<(BinCommitment, GpuBinProverState), Error> {
         check_sg32(&self.dev)?;
         if params.uses_keccak_merkle() {
             return Err(Error::Unsupported("the GPU Merkle shaders hash TurboSHAKE256 digests, not the Keccak suite"));
@@ -2135,12 +2146,12 @@ impl GpuBinPcsAccelerator {
         let expected_words = 1usize
             .checked_shl(params.word_vars as u32)
             .ok_or_else(|| Error::Shape(format!("word_vars={} overflows usize", params.word_vars)))?;
-        if bit_words.len() != expected_words {
-            return Err(Error::Shape(format!(
-                "bit_words length {} != 2^{} = {expected_words}",
-                bit_words.len(),
-                params.word_vars
-            )));
+        let given = match table {
+            TableWords::Host(w) => w.len(),
+            TableWords::Device(b) => (b.size() / 8) as usize,
+        };
+        if given != expected_words {
+            return Err(Error::Shape(format!("bit_words length {given} != 2^{} = {expected_words}", params.word_vars)));
         }
         let m = params.word_vars;
         let f0 = 1usize << fold0;
@@ -2162,7 +2173,10 @@ impl GpuBinPcsAccelerator {
         let dummy = self.dev.buffer(16)?;
 
         let mut steps = vec![
-            Step::Upload(&coeffs_buf, words_as_bytes(bit_words)),
+            match table {
+                TableWords::Host(w) => Step::Upload(&coeffs_buf, words_as_bytes(w)),
+                TableWords::Device(b) => Step::Copy(b, 0, &coeffs_buf, 0, coeffs_bytes),
+            },
             Step::Upload(&tw_buf, words_as_bytes(&tw)),
             Step::Zero(&nodes_buf, BIN_DIGEST_STRIDE_BYTES as u64),
             Step::TimerStart,
@@ -2261,6 +2275,13 @@ impl dsig_field::duplex::PowGrindAccelerator for GpuBinPcsAccelerator {
             ),
         }
     }
+}
+
+/// The words a commitment transforms: lent by the host, or already in a device buffer.
+#[derive(Clone, Copy)]
+enum TableWords<'a> {
+    Host(&'a [u64]),
+    Device(&'a Buffer),
 }
 
 impl BinPcsAccelerator for GpuBinPcsAccelerator {
