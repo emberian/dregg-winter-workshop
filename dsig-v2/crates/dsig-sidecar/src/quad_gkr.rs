@@ -173,6 +173,30 @@ pub(crate) trait LayerTables<S: Scalar> {
     fn pair(&mut self) -> Result<[S; 4], GkrError>;
 }
 
+/// `(Σ f0 v0, Σ f1 v1, Σ (2 f1 - f0)(2 v1 - v0))` over the pairs of two scalar tables.
+fn pair_sums<S: Scalar>(f: &[S], v: &[S]) -> [S; 3] {
+    let (a0, a1, a2) = par::fold_range(
+        f.len() / 2,
+        PAR_MIN_PAIRS,
+        || (S::wide_zero(), S::wide_zero(), S::wide_zero()),
+        |(mut a0, mut a1, mut a2), i| {
+            let (f0, f1) = (f[2 * i], f[2 * i + 1]);
+            let (v0, v1) = (v[2 * i], v[2 * i + 1]);
+            S::wide_add_prod(&mut a0, f0, v0);
+            S::wide_add_prod(&mut a1, f1, v1);
+            S::wide_add_prod(&mut a2, f1.double() - f0, v1.double() - v0);
+            (a0, a1, a2)
+        },
+        |mut x, y| {
+            S::wide_merge(&mut x.0, &y.0);
+            S::wide_merge(&mut x.1, &y.1);
+            S::wide_merge(&mut x.2, &y.2);
+            x
+        },
+    );
+    [S::wide_reduce(a0), S::wide_reduce(a1), S::wide_reduce(a2)]
+}
+
 /// [`LayerTables`] in host memory.
 struct HostTables<'a, S: Scalar, L> {
     layers: &'a [L],
@@ -252,23 +276,7 @@ impl<S: Scalar, L: QuadLayerOps<S::Base>> LayerTables<S> for HostTables<'_, S, L
                 merge,
             )
         } else {
-            let v_tbl = &self.v;
-            par::fold_range(
-                pairs,
-                PAR_MIN_PAIRS,
-                || (S::wide_zero(), S::wide_zero(), S::wide_zero()),
-                |(mut a0, mut a1, mut a2), i| {
-                    let i0 = 2 * i;
-                    let i1 = i0 + 1;
-                    let (f0, f1) = (f_tbl[i0], f_tbl[i1]);
-                    let (v0, v1) = (v_tbl[i0], v_tbl[i1]);
-                    S::wide_add_prod(&mut a0, f0, v0);
-                    S::wide_add_prod(&mut a1, f1, v1);
-                    S::wide_add_prod(&mut a2, f1.double() - f0, v1.double() - v0);
-                    (a0, a1, a2)
-                },
-                merge,
-            )
+            return Ok(pair_sums(f_tbl, &self.v));
         };
         Ok([S::wide_reduce(a0), S::wide_reduce(a1), S::wide_reduce(a2)])
     }
@@ -305,14 +313,25 @@ impl<S: Scalar, L: QuadLayerOps<S::Base>> LayerTables<S> for HostTables<'_, S, L
     }
 }
 
+/// Tables of at most this many entries finish their phase on the host: one download replaces
+/// a device job a round, each a round trip that costs more than the host's sums and folds.
+const DEVICE_TAIL: usize = 1 << 12;
+
 /// [`LayerTables`] on the attached device ([`crate::accel::DeviceGkr`]); scalars that are the base
-/// field (`S::BASE_SLOTS == 1`).
+/// field (`S::BASE_SLOTS == 1`). A phase's tables move to the host once they hold at most
+/// [`DEVICE_TAIL`] entries.
 struct DeviceTables<S: Scalar> {
     dev: Box<dyn DeviceGkr>,
     /// `V_0`, which the device computed from the input.
     outputs: Vec<S::Base>,
     /// The sums of the tables a fold produced, returned by the next [`LayerTables::sums`].
     pending: Option<[S; 3]>,
+    /// Each layer's input size, `log_in + log_copies`.
+    log_ins: Vec<usize>,
+    /// Entries in each of the current tables.
+    len: usize,
+    /// The current `f` and `v`, once downloaded.
+    host: Option<(Vec<S>, Vec<S>)>,
 }
 
 fn device_error(e: String) -> GkrError {
@@ -332,7 +351,29 @@ impl<S: Scalar> DeviceTables<S> {
         let mut dev = accel.gkr(&job).map_err(device_error)?;
         let outputs = <S::Base as PrimeField>::from_device_words(&dev.outputs().map_err(device_error)?)
             .ok_or_else(|| GkrError::Accelerator("the device returned an element not below the modulus".into()))?;
-        Ok(Self { dev, outputs, pending: None })
+        let log_ins = wiring.iter().map(|w| w.log_in + w.log_copies).collect();
+        Ok(Self { dev, outputs, pending: None, log_ins, len: 0, host: None })
+    }
+
+    /// A new phase's tables of layer `j`, on the device.
+    fn start(&mut self, j: usize) -> Result<(), GkrError> {
+        self.pending = None;
+        self.host = None;
+        self.len = 1usize << *self.log_ins.get(j).ok_or(GkrError::Shape)?;
+        Ok(())
+    }
+
+    /// The tables on the host, downloaded if they are still on the device.
+    fn host_tables(&mut self) -> Result<&mut (Vec<S>, Vec<S>), GkrError> {
+        if self.host.is_none() {
+            let (f, v) = self.dev.tables().map_err(device_error)?;
+            let (f, v) = (Self::scalars(&f)?, Self::scalars(&v)?);
+            if f.len() != self.len || v.len() != self.len {
+                return Err(GkrError::Accelerator("the device returned tables of another length".into()));
+            }
+            self.host = Some((f, v));
+        }
+        Ok(self.host.as_mut().expect("set above"))
     }
 
     fn words(vals: &[S]) -> Vec<u64> {
@@ -377,32 +418,47 @@ impl<S: Scalar> LayerTables<S> for DeviceTables<S> {
     }
 
     fn phase1(&mut self, j: usize) -> Result<(), GkrError> {
-        self.pending = None;
+        self.start(j)?;
         self.dev.phase1(j).map_err(device_error)
     }
 
     fn phase2(&mut self, j: usize, u_star: &[S]) -> Result<(), GkrError> {
-        self.pending = None;
+        self.start(j)?;
         let (lo_bits, lo, hi) = Self::eq_term(u_star, S::ONE);
         self.dev.phase2(j, lo_bits, &[(&lo, &hi)]).map_err(device_error)
     }
 
     fn sums(&mut self) -> Result<[S; 3], GkrError> {
-        match self.pending.take() {
-            Some(s) => Ok(s),
-            None => Self::three(self.dev.sums().map_err(device_error)?),
+        if let Some(s) = self.pending.take() {
+            return Ok(s);
         }
+        if self.host.is_some() || self.len <= DEVICE_TAIL {
+            let (f, v) = self.host_tables()?;
+            return Ok(pair_sums(f, v));
+        }
+        Self::three(self.dev.sums().map_err(device_error)?)
     }
 
     fn fold(&mut self, r: S) -> Result<(), GkrError> {
-        let next = self.dev.fold_sums(&Self::words(&[r])).map_err(device_error)?;
-        self.pending = if next.is_empty() { None } else { Some(Self::three(next)?) };
+        self.pending = None;
+        if self.host.is_some() || self.len <= DEVICE_TAIL {
+            let (f, v) = self.host_tables()?;
+            fold_scalar_in_place(f, r);
+            fold_scalar_in_place(v, r);
+        } else {
+            let next = self.dev.fold_sums(&Self::words(&[r])).map_err(device_error)?;
+            self.pending = if next.is_empty() { None } else { Some(Self::three(next)?) };
+        }
+        self.len /= 2;
         Ok(())
     }
 
     fn pair(&mut self) -> Result<[S; 4], GkrError> {
-        let s = Self::scalars(&self.dev.pair().map_err(device_error)?)?;
-        s.try_into().map_err(|_| GkrError::Accelerator("the device returned other than a pair".into()))
+        if self.len != 2 {
+            return Err(GkrError::Shape);
+        }
+        let (f, v) = self.host_tables()?;
+        Ok([f[0], f[1], v[0], v[1]])
     }
 }
 
