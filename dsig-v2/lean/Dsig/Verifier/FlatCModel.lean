@@ -89,15 +89,21 @@ noncomputable def runOf (E : FlatEnv F) (k kind a b : UInt64) : RunOut F :=
     ⟨r.log, r.st.ok, r.st.s, drawnOf env.ch r.st.d⟩
   else ⟨[], false, [], []⟩
 
-/-- A claim's point: the challenges `b .. b + n` of `ch`, then the low `m` bits of `sel` as `0`
-and `1` (`layout.lift`, `block_table_point`). -/
-def pointOf (ch : List F) (b n sel m : UInt64) : List F :=
-  (List.range n.toNat).map (fun u => ch.getD (b.toNat + u) zero) ++
+/-- The `n` challenges of `ch` that start `b` before its end (`ch.length - b .. ch.length - b + n`),
+zero past its end. -/
+def rangeOf (ch : List F) (b n : UInt64) : List F :=
+  (List.range n.toNat).map (fun u => ch.getD (ch.length - b.toNat + u) zero)
+
+/-- A claim's point: `rangeOf ch b n`, then `rangeOf ch b' n'`, then the low `m` bits of `sel` as
+`0` and `1` (`layout.lift`, `block_table_point`). -/
+def pointOf (ch : List F) (b n b' n' sel m : UInt64) : List F :=
+  rangeOf ch b n ++ rangeOf ch b' n' ++
     (List.range m.toNat).map (fun u => if sel.toNat.testBit u then one else zero)
 
-/-- A claim: output `j` of the scratch list `s` (counted from its end) at `pointOf ch b n sel m`. -/
-def claimOf (s ch : List F) (j b n sel m : UInt64) : List F × F :=
-  (pointOf ch b n sel m, s.getD (s.length - 1 - j.toNat) zero)
+/-- A claim: output `j` of the scratch list `s` (counted from its end) at
+`pointOf ch b n b' n' sel m`. -/
+def claimOf (s ch : List F) (j b n b' n' sel m : UInt64) : List F × F :=
+  (pointOf ch b n b' n' sel m, s.getD (s.length - 1 - j.toNat) zero)
 
 /-- The state of the flat evaluation: the transcript's log, the verdict, the last run's scratch
 list and drawn challenges, the claims collected, the reduced claim once batched, and whether the
@@ -149,7 +155,7 @@ noncomputable instance model (E : FlatEnv F) : FlatC.Ops (MTk E) where
   run t k kind a b :=
     let r := runOf E k kind a b
     { t with log := t.log ++ r.log, ok := t.ok && r.ok, s := r.s, ch := r.ch }
-  claim t j b n sel m := { t with claims := t.claims ++ [claimOf t.s t.ch j b n sel m] }
+  claim t j b n b' n' sel m := { t with claims := t.claims ++ [claimOf t.s t.ch j b n b' n' sel m] }
   batch t := batchSt E t
   fail t := { t with ok := false }
 
@@ -166,8 +172,9 @@ variable {E : FlatEnv F}
       { t with
         log := t.log ++ (runOf E k kind a b).log, ok := t.ok && (runOf E k kind a b).ok,
         s := (runOf E k kind a b).s, ch := (runOf E k kind a b).ch } := rfl
-@[simp] theorem claim_def (t : FlatSt F) (j b n sel m : UInt64) :
-    FlatC.Ops.claim (T := MTk E) t j b n sel m = { t with claims := t.claims ++ [claimOf t.s t.ch j b n sel m] } := rfl
+@[simp] theorem claim_def (t : FlatSt F) (j b n b' n' sel m : UInt64) :
+    FlatC.Ops.claim (T := MTk E) t j b n b' n' sel m =
+      { t with claims := t.claims ++ [claimOf t.s t.ch j b n b' n' sel m] } := rfl
 @[simp] theorem batch_def (t : FlatSt F) : FlatC.Ops.batch (T := MTk E) t = batchSt E t := rfl
 
 end defs
@@ -196,10 +203,10 @@ theorem absorbFrom_eq (o e i : UInt64) (t : FlatSt F) :
 termination_by (e - i).toNat
 decreasing_by exact FlatC.sub_succ_lt h
 
-/-- Claim `j` of the descriptors at `o` (five words each). -/
+/-- Claim `j` of the descriptors at `o` (seven words each). -/
 def claimAt (s ch : List F) (o j : UInt64) : List F × F :=
-  let q := o + 5 * j
-  claimOf s ch (E.w q) (E.w (q + 1)) (E.w (q + 2)) (E.w (q + 3)) (E.w (q + 4))
+  let q := o + 7 * j
+  claimOf s ch (E.w q) (E.w (q + 1)) (E.w (q + 2)) (E.w (q + 3)) (E.w (q + 4)) (E.w (q + 5)) (E.w (q + 6))
 
 theorem claimsFrom_eq (o c j : UInt64) (t : FlatSt F) :
     FlatC.claimsFrom (T := MTk E) o c j t =
