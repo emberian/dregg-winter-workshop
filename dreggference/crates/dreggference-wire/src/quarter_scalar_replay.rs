@@ -25,7 +25,8 @@ fn quarter_scalar_replay() {
         let mut rng = XofRng::from_seed([23; 32]);
         let data = relation
             .circuit
-            .fill_table_words(&plan, &trace, &statement, &mut rng);
+            .fill_table_words(&plan, &trace, &statement, &mut rng)
+            .unwrap();
         let bits = Bits {
             layout: &plan.layout,
             words: &data,
