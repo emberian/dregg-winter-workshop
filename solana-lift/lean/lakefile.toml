@@ -56,6 +56,14 @@ root = "SolanaLiftPath"
 name = "solana-lift-mixed"
 root = "SolanaLiftMixed"
 
+# The syscall slices of recorded runs, one line each: kind, length, region, alignment, whether a
+# source is unwritten before the call, whether addresses and lengths are literals for the
+# executor, and how a written slice's bytes are read later (SolanaLift.Path.SliceCensus):
+# `solana-lift-slices <run.bin>...`.
+[[lean_exe]]
+name = "solana-lift-slices"
+root = "SolanaLiftSlices"
+
 # How often candidate circuit rewritings apply to a block's recorded runs and what they would
 # save, each operation priced with the lowering's own gadgets (SolanaLiftRewriteCensus):
 # `solana-lift-rewrite-census replay <block dir> [lift-block.tsv]`.
