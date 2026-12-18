@@ -8,7 +8,7 @@
 #extension GL_KHR_shader_subgroup_vote : require
 
 // A table sum-check's weights w (dsig_slab::quad::SparseWeights: the claim batch's K',
-// UnifiedStepCo's table weights), in two dispatches.
+// UnifiedStepCo's table weights) from streams and points, and a packed wiring block's weights and cross sums.
 //
 // Mode 0, streams: w(y) = sum over streams t covering y of
 //   s_t[(y - base_t) >> step_log_t] * lo_t[(y - base_t) & (2^step_log_t - 1)]
@@ -26,22 +26,27 @@
 // Bindings: 0 points (uint), 1 unused, 2 values (BinExt), 3 w.
 // Push: 10 * point count, 0, 0, 1.
 //
-// Mode 2, products: w[prods[3k]] ^= tables[prods[3k + 1]] * tables[prods[3k + 2]], the products
-// of 32 entries a subgroup bitsliced, then one 32-bit limb an atomicXor (a public weight given as
-// two factors from small tables, so 12 bytes an entry cross the bus instead of 44).
-// Bindings: 0 prods (uint triples), 1 unused, 2 tables (BinExt), 3 w.
-// Push: product count, 0, 0, 2.
+// Modes 2 and 3 serve a packed block of dsig_slab::wiring, whose entries are (word, a, b) triples
+// of factor indices grouped by group (the entries of group g are [routes[off + g],
+// routes[off + g + 1]) with off = pc.n_blocks), uploaded once for both: routes holds the block's
+// words (two uints a word), then the n_groups + 1 group offsets, then a scale per group (ten
+// uints a scale, written once the block's six bit variables are bound).
 //
-// Mode 3, cross sums of the entries of mode 2 against a block's words (dsig_slab::wiring, a
-// packed block's 64 x 64 matrix): out[g][j] ^= sum, over the entries k of group g whose word
-// m[prods[3k]] has bit j set, of tables[prods[3k + 1]] * tables[prods[3k + 2]]. The entries of
-// group g are the run [routes[g], routes[g + 1]); the words follow the offsets, two uints a word.
+// Mode 2, the block's weights: w[prods[3k]] ^= (tables[prods[3k + 1]] * tables[prods[3k + 2]])
+// * scale[g] for every entry k of group g, the products of 32 entries a subgroup bitsliced, then
+// one 32-bit limb an atomicXor (XOR commutes, so repeated words give the same bits in any order).
+// Bindings: 0 prods (uint triples), 1 routes, 2 tables (BinExt), 3 w (BinExt, zeroed).
+// Push: entry count, n_groups, offset of the group offsets, 2.
+//
+// Mode 3, the block's cross sums against its words (its 64 x 64 matrix): out[g][j] ^= sum, over
+// the entries k of group g whose word m[prods[3k]] has bit j set, of tables[prods[3k + 1]] *
+// tables[prods[3k + 2]].
 // A subgroup takes a span of CROSS_SPAN entries: 32 products bitsliced at a time, and for every
 // bit j the sum over the lanes whose word has bit j set, limb plane by limb plane, is the parity
 // of the plane under the lanes' mask, gathered by one ballot a limb; lane j % 32 keeps columns
 // j and j + 32 of the current group in registers and XORs them out when the group changes.
-// Bindings: 0 prods (uint triples), 1 routes (n_groups + 1 offsets, then the words), 2 tables,
-// 3 out (64 BinExt a group, zeroed). Push: entry count, n_groups, offset of the words, 3.
+// Bindings: 0 prods (uint triples), 1 routes, 2 tables, 3 out (64 BinExt a group, zeroed).
+// Push: entry count, n_groups, offset of the group offsets, 3.
 
 #include "include/binext_bitsliced.glsl"
 
@@ -75,25 +80,47 @@ void scatter_points() {
     }
 }
 
-void scatter_products() {
+// The group of entry k: the last g with routes[off + g] <= k (n_groups = pc.block_log, off =
+// pc.n_blocks).
+uint group_of(uint k) {
+    uint lo = 0u, hi = pc.block_log;
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) >> 1u;
+        if (routes[pc.n_blocks + mid] <= k) { lo = mid; } else { hi = mid; }
+    }
+    return lo;
+}
+
+void block_weights() {
     uint lid = gl_SubgroupInvocationID;
     uint sg_global = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5u);
     uint sg_stride = gl_NumWorkGroups.x * 4u;
     uint total_sg = (pc.n + 31u) >> 5u;
+    uint scales_at = pc.n_blocks + pc.block_log + 1u;
     for (uint g = sg_global; g < total_sg; g += sg_stride) {
         uint k = (g << 5u) + lid;
         bool live = k < pc.n;
         uint at = live ? 3u * k : 0u;
-        uint al[5], ah[5], bl[5], bh[5];
+        uint s_at = scales_at + 10u * (live ? group_of(k) : 0u);
+        uint al[5], ah[5], bl[5], bh[5], sl[5], sh[5];
         load_table(live ? desc[at + 1u] : 0u, live, al, ah);
         load_table(live ? desc[at + 2u] : 0u, live, bl, bh);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            sl[c] = live ? routes[s_at + 2u * c] : 0u;
+            sh[c] = live ? routes[s_at + 2u * c + 1u] : 0u;
+        }
         bs_transpose_binext(al, ah);
         bs_transpose_binext(bl, bh);
+        bs_transpose_binext(sl, sh);
         uint a0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
         uint a1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
         uint a2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
         uint a3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
         bs_binext_mul_accum(al, ah, bl, bh, a0, a1, a2, a3);
+        uint pl[5], ph[5];
+        bs_binext_reduce(a0, a1, a2, a3, pl, ph);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) { a0[c] = 0u; a1[c] = 0u; a2[c] = 0u; a3[c] = 0u; }
+        bs_binext_mul_accum(pl, ph, sl, sh, a0, a1, a2, a3);
         uint ol[5], oh[5];
         bs_binext_reduce(a0, a1, a2, a3, ol, oh);
         bs_transpose_binext(ol, oh);
@@ -108,16 +135,6 @@ void scatter_products() {
 }
 
 const uint CROSS_SPAN = 2048u;
-
-// The group of entry k: the last g with routes[g] <= k (n_groups = pc.block_log).
-uint group_of(uint k) {
-    uint lo = 0u, hi = pc.block_log;
-    while (hi - lo > 1u) {
-        uint mid = (lo + hi) >> 1u;
-        if (routes[mid] <= k) { lo = mid; } else { hi = mid; }
-    }
-    return lo;
-}
 
 void flush_cross(uint g, inout uint c0l[5], inout uint c0h[5], inout uint c1l[5], inout uint c1h[5]) {
     uint lid = gl_SubgroupInvocationID;
@@ -151,8 +168,8 @@ void cross_sums() {
             uint at = live ? 3u * k : 0u;
             uint g = live ? group_of(k) : 0xFFFFFFFFu;
             uint word = live ? desc[at] : 0u;
-            uint m_lo = live ? routes[pc.n_blocks + 2u * word] : 0u;
-            uint m_hi = live ? routes[pc.n_blocks + 2u * word + 1u] : 0u;
+            uint m_lo = live ? routes[2u * word] : 0u;
+            uint m_hi = live ? routes[2u * word + 1u] : 0u;
             uint el[5], eh[5], bl[5], bh[5];
             load_table(live ? desc[at + 1u] : 0u, live, el, eh);
             load_table(live ? desc[at + 2u] : 0u, live, bl, bh);
@@ -202,7 +219,7 @@ void main() {
         return;
     }
     if (pc.mode == 2u) {
-        scatter_products();
+        block_weights();
         return;
     }
     uint lid = gl_SubgroupInvocationID;

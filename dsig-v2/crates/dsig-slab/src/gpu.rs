@@ -20,7 +20,9 @@ use dsig_binfield::BinExt;
 pub use dsig_vulkan;
 pub use dsig_vulkan::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 pub use dsig_vulkan::pointer_link::{MAX_POINTER_LINK_CHUNKS, POINTER_LINK_ROW_CPU_TAIL, PointerLinkRowStats};
-pub use dsig_vulkan::service::{GpuClient, GpuService, Pending, ServiceDenseSumcheck, ServicePointerLinkRowSumcheck, ServiceSkip, ServiceZerocheck};
+pub use dsig_vulkan::service::{
+    GpuClient, GpuService, Pending, ServiceDenseSumcheck, ServicePointerLinkRowSumcheck, ServiceSkip, ServiceWiringBlock, ServiceZerocheck,
+};
 pub use dsig_vulkan::skip::SkipTables;
 pub use dsig_vulkan::{Device, TransferStats, VulkanError};
 use dsig_vulkan::sumcheck::{CHIMERA_CPU_TAIL_ELEMS, SumcheckStats};
@@ -255,18 +257,42 @@ pub(crate) fn maybe_start_dense_gpu(
     Some((session, auto))
 }
 
-/// A packed wiring block's cross sums on the device ([`dsig_vulkan::Device::wiring_cross`]) when a
-/// backend applies to its `words.len()` words; `None` sends the caller to the CPU.
-pub(crate) fn maybe_wiring_cross(words: &[u64], tables: &[BinExt], products: &[u32], offsets: &[u32]) -> Option<Vec<BinExt>> {
-    let Backend { client, auto, .. } = backend_for(words.len())?;
-    match client.wiring_cross(words, tables, products, offsets) {
-        Ok(sums) => Some(sums),
+/// A packed wiring block kept on the device from its cross sums to its sum-check
+/// ([`dsig_vulkan::sumcheck::WiringBlock`]).
+pub(crate) struct WiringBlockGpu {
+    block: ServiceWiringBlock,
+    tail_threshold: usize,
+    auto: bool,
+}
+
+/// A packed wiring block's cross sums on the device, and the block kept there, when a backend
+/// applies to its `words.len()` words; `None` sends the caller to the CPU.
+pub(crate) fn maybe_wiring_block(words: &[u64], tables: &[BinExt], products: &[u32], offsets: &[u32]) -> Option<(Vec<BinExt>, WiringBlockGpu)> {
+    let Backend { client, tail_threshold, auto } = backend_for(words.len())?;
+    match ServiceWiringBlock::start(&client, words, tables, products, offsets) {
+        Ok((block, sums)) => Some((sums, WiringBlockGpu { block, tail_threshold, auto })),
         Err(_) if auto => {
             record_cpu_fallback();
             None
         }
-        Err(e) => panic!("Vulkan wiring cross sums failed inside try_with_gpu scope: {e}"),
+        Err(e) => panic!("Vulkan wiring block failed inside try_with_gpu scope: {e}"),
     }
+}
+
+/// Start a wiring block's sum-check on the device at its group `scales` and the bit point `eq6`
+/// ([`dsig_vulkan::sumcheck::WiringBlock::sumcheck`]); `None` after an automatic session's error.
+pub(crate) fn maybe_start_wiring_sumcheck(block: WiringBlockGpu, scales: &[BinExt], eq6: &[BinExt; 64]) -> Option<(ServiceDenseSumcheck, bool)> {
+    let WiringBlockGpu { block, tail_threshold, auto } = block;
+    let session = match block.sumcheck(scales, eq6, tail_threshold) {
+        Ok(session) => session,
+        Err(_) if auto => {
+            record_cpu_fallback();
+            return None;
+        }
+        Err(e) => panic!("Vulkan wiring block sum-check failed inside try_with_gpu scope: {e}"),
+    };
+    record(|s| s.dense_sessions_started += 1);
+    Some((session, auto))
 }
 
 /// [`maybe_start_dense_gpu`] with `m` the 64-bit `words` at a bound point `eq6` of their bit
