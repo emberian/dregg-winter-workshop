@@ -17,7 +17,8 @@ meaning the theorems are about, in terms of `Dsig.Spine.BinPcsVerify`:
   past what the proof holds); the transcript operations are `BinPcsVerify.Transcript`'s
   `align`, `absorbWord`, `absorbExt`, `challengeExt`, `drawWord`; `assertZero` clears `ok` unless
   the value is zero; the field operations are `E`'s (`mulG`, `mulY` and `ofLimb0` of the model,
-  `sq a` the product `mul a a`,
+  `sq a` the product `mul a a`, `foldPair` the model's `foldPair` (its words read as
+  `GF2_64.ofNat`), `xorBits` the sum of selected words `xorBitsM`,
   a word read as `GF2_64.ofNat`), `bit a k` is `extBit a k`, `gmul` and `ginv` are `GF2_64`'s
   product and inverse, and
   `cpt i j`, `cval i` are claim `i`'s coordinate `j` and value (zero past them); the digest
@@ -103,6 +104,15 @@ def suiteW (words : List Nat) : MerkleSuite :=
   let db := (widthOfCode (w / 4)).getD 48
   if (w / 2) % 2 = 1 then .keccak db else .turboShake db
 
+/-- `acc` xor the words `base + i` of `ws` (zero past them) for the set bits `i` of `j` from bit `i`
+(`n` bits): the model of `xorBits`. -/
+def xorBitsM (ws : List UInt64) (base j i n acc : UInt64) : UInt64 :=
+  if _h : 0 < n then
+    xorBitsM ws base j (i + 1) (n - 1) (if (j >>> i) &&& 1 == 1 then acc ^^^ ws.getD (base + i).toNat 0 else acc)
+  else acc
+termination_by n.toNat
+decreasing_by exact BinPcsC.pred_lt _h
+
 /-- **The model instance.** -/
 instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List (List E × E)) :
     Ops (V words pf claims) Tok where
@@ -131,6 +141,9 @@ instance instModel [Permutation] (words : List Nat) (pf : Proof) (claims : List 
   ofG g := Dsig.Crypto.RingSwitchSubfield.ofLimb0 (GF2_64.ofNat g.toNat)
   mulY a := Spine.BinPcsVerify.mulY (show E from a)
   sq a := (mul (show E from a) (show E from a) : E)
+  foldPair lo hi x y a b := Spine.BinPcsVerify.foldPair (show E from lo) (show E from hi)
+    (GF2_64.ofNat x.toNat) (GF2_64.ofNat y.toNat) (show E from a) (show E from b)
+  xorBits t base j n acc := xorBitsM t.ws base j 0 n acc
   bit a k := if Dsig.Spine.extBit (show E from a) k.toNat then 1 else 0
   gmul a b := UInt64.ofNat (mul (GF2_64.ofNat a.toNat) (GF2_64.ofNat b.toNat)).val
   cpt i j := ((claims.getD i.toNat ([], zero)).1.getD j.toNat zero : E)
