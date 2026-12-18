@@ -45,7 +45,11 @@ for src in "$root"/shaders/*.comp; do
     case "$name" in
         # The sidecar's prime-field kernels: one module per field (shaders/include/montfp.glsl).
         sidecar_node) ;;
-        sidecar_*) compile "${name}_fp25519" -DFIELD_FP25519=1; continue ;;
+        sidecar_*)
+            compile "${name}_fp25519" -DFIELD_FP25519=1
+            compile "${name}_bls381" -DFIELD_BLS381=1
+            continue
+            ;;
     esac
     compile "$name"
     case "$name" in

@@ -8,7 +8,7 @@ use std::time::Instant;
 use dsig_field::Transcript;
 use dsig_field::rng::XofRng;
 use dsig_sidecar::basefold::{self, CircleBaseFoldParams, CircleP256Profile};
-use dsig_sidecar::fields::Fp25519;
+use dsig_sidecar::fields::{Fp25519, FpBls381};
 use dsig_sidecar::{PrimeField, Scalar};
 use dsig_vulkan::service::{GpuService, with_sidecar_service};
 use dsig_vulkan::{Device, sidecar};
@@ -41,46 +41,54 @@ fn service(test: &str) -> Option<GpuService> {
     }
 }
 
-fn words(v: &[Fp25519]) -> Vec<u64> {
-    Fp25519::device_words(v).expect("MontFp words").to_vec()
+fn words<F: PrimeField>(v: &[F]) -> Vec<u64> {
+    F::device_words(v).expect("MontFp words").to_vec()
 }
 
-fn elems(w: &[u64]) -> Vec<Fp25519> {
-    Fp25519::from_device_words(w).expect("the device's results are below p")
+fn elems<F: PrimeField>(w: &[u64]) -> Vec<F> {
+    F::from_device_words(w).expect("the device's results are below p")
 }
 
 /// Elements whose Montgomery words or canonical values sit at the edges: 0, 1, -1, the
-/// Montgomery words 1 and p - 1, p - 2, and canonical values near 2^255 and 2^128.
-fn edge_values() -> Vec<Fp25519> {
-    let p = Fp25519::device_field().unwrap().modulus.to_vec();
+/// Montgomery words 1, p - 1, p - 2, 2^128 - 1 and a top-limb bit, and the canonical values
+/// p - 1, p - 2 and 2^128.
+fn edge_values<F: PrimeField>() -> Vec<F> {
+    let p = F::device_field().unwrap().modulus.to_vec();
+    let n = p.len();
     let minus = |k: u64| {
         let mut w = p.clone();
         w[0] -= k;
         w
     };
-    let mut out = vec![<Fp25519 as PrimeField>::ZERO, <Fp25519 as PrimeField>::ONE, <Fp25519 as PrimeField>::NEG_ONE];
-    for w in [vec![1u64, 0, 0, 0], minus(1), minus(2), vec![u64::MAX, u64::MAX, 0, 0], vec![0, 0, 0, 1 << 62]] {
-        out.extend(elems(&w));
+    let unit = |i: usize, v: u64| {
+        let mut w = vec![0u64; n];
+        w[i] = v;
+        w
+    };
+    let mut wide = vec![0u64; n];
+    wide[0] = u64::MAX;
+    wide[1] = u64::MAX;
+    let mut out = vec![F::ZERO, F::ONE, F::NEG_ONE];
+    for w in [unit(0, 1), minus(1), minus(2), wide, unit(n - 1, 1 << ((F::MODULUS_BITS - 2) % 64))] {
+        out.extend(elems::<F>(&w));
     }
-    for canonical in [minus(1), minus(2), vec![0, 0, 1, 0], vec![u64::MAX - 7, u64::MAX, u64::MAX, 0x7fff_ffff_ffff_fffe]] {
-        let mut bytes = [0u8; 32];
+    for canonical in [minus(1), minus(2), unit(2, 1)] {
+        let mut bytes = vec![0u8; 8 * n];
         for (i, l) in canonical.iter().enumerate() {
             bytes[8 * i..8 * i + 8].copy_from_slice(&l.to_le_bytes());
         }
-        out.push(Fp25519::read_le(&bytes).expect("below p"));
+        out.push(F::read_le(&bytes).expect("below p"));
     }
     out
 }
 
-/// Products, sums, differences, canonical values and chains of products of 2^255 - 19 on the
-/// GPU are MontFp's, on every pair of edge values and on random pairs.
-#[test]
-fn fp25519_kernels_match_montfp() {
-    let Some(dev) = gpu("fp25519_kernels") else { return };
-    let field = Fp25519::device_field().unwrap();
-    let edges = edge_values();
-    let mut a: Vec<Fp25519> = Vec::new();
-    let mut b: Vec<Fp25519> = Vec::new();
+/// Products, sums, differences, canonical values and chains of products of `F` on the GPU are
+/// MontFp's, on every pair of edge values and on random pairs.
+fn kernels_match_montfp<F: PrimeField + std::fmt::Debug>(dev: &Device) {
+    let field = F::device_field().unwrap();
+    let edges = edge_values::<F>();
+    let mut a: Vec<F> = Vec::new();
+    let mut b: Vec<F> = Vec::new();
     for &x in &edges {
         for &y in &edges {
             a.push(x);
@@ -89,24 +97,36 @@ fn fp25519_kernels_match_montfp() {
     }
     let mut rng = XofRng::from_seed([0x5c; 32]);
     for _ in 0..4096 {
-        a.push(<Fp25519 as PrimeField>::sample_rng(&mut rng));
-        b.push(<Fp25519 as PrimeField>::sample_rng(&mut rng));
+        a.push(F::sample_rng(&mut rng));
+        b.push(F::sample_rng(&mut rng));
     }
     let (wa, wb) = (words(&a), words(&b));
-    let run = |op: u32, iters: u32| elems(&sidecar::fp_ops(&dev, &field, op, &wa, &wb, iters).unwrap().0);
-    let prod = run(0, 0);
-    let sum = run(1, 0);
-    let diff = run(2, 0);
+    let run = |op: u32, iters: u32| sidecar::fp_ops(dev, &field, op, &wa, &wb, iters).unwrap().0;
+    let prod: Vec<F> = elems(&run(0, 0));
+    let sum: Vec<F> = elems(&run(1, 0));
+    let diff: Vec<F> = elems(&run(2, 0));
     let canon = run(3, 0);
-    let chain = run(4, 5);
+    let chain: Vec<F> = elems(&run(4, 5));
+    let n = field.limbs();
     for i in 0..a.len() {
         let (x, y) = (a[i], b[i]);
-        assert_eq!(prod[i], x * y, "product {i}: {x:?} {y:?}");
-        assert_eq!(sum[i], x + y, "sum {i}: {x:?} {y:?}");
-        assert_eq!(diff[i], x - y, "difference {i}: {x:?} {y:?}");
-        assert_eq!(canon[i].0, x.to_canonical(), "canonical value {i}: {x:?}");
-        assert_eq!(chain[i], x * y * y * y * y * y, "chain {i}: {x:?} {y:?}");
+        assert_eq!(prod[i], x * y, "{} product {i}: {x:?} {y:?}", field.name);
+        assert_eq!(sum[i], x + y, "{} sum {i}: {x:?} {y:?}", field.name);
+        assert_eq!(diff[i], x - y, "{} difference {i}: {x:?} {y:?}", field.name);
+        let mut bytes = vec![0u8; 8 * n];
+        x.write_le(&mut bytes);
+        let want: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(&canon[i * n..(i + 1) * n], &want[..], "{} canonical value {i}: {x:?}", field.name);
+        assert_eq!(chain[i], x * y * y * y * y * y, "{} chain {i}: {x:?} {y:?}", field.name);
     }
+}
+
+/// The field kernels of 2^255 - 19 and of BLS12-381's base field against MontFp.
+#[test]
+fn field_kernels_match_montfp() {
+    let Some(dev) = gpu("field_kernels") else { return };
+    kernels_match_montfp::<Fp25519>(&dev);
+    kernels_match_montfp::<FpBls381>(&dev);
 }
 
 /// The product rate of the 2^255 - 19 kernel: `PRODUCT_RATE_N` elements (default 2^20) times
@@ -133,7 +153,7 @@ fn fp25519_product_rate() {
 
 /// The elliptic-curve FFT domain of 2^255 - 19 built on the GPU from its plan (coset tables,
 /// bit-reversed layer 0, isogeny layers) has the host domain's twiddles at every layer: one coset
-/// (2^12, 2^16) and two cosets of the 2^22-point tree (2^23).
+/// (2^12, 2^16) and two cosets of the 2^22-point tree (2^23); BLS12-381's at 2^12 and 2^17.
 #[test]
 fn ecfft_domain_built_on_vulkan_is_the_host_domain() {
     use dsig_sidecar::accel::{DomainSource, DomainWords};
@@ -157,6 +177,19 @@ fn ecfft_domain_built_on_vulkan_is_the_host_domain() {
             assert_eq!(d1, words(&tw1[s]), "m {m} layer {s} tw1");
         }
         println!("ecfft domain 2^{m}: GPU {dev_ms:.1} ms, host {host_ms:.1} ms");
+    }
+    let field = FpBls381::device_field().unwrap();
+    for m in [12usize, 17] {
+        let plan = FpBls381::device_domain(m).expect("an ECFFT field");
+        let key = (field.name, m);
+        gb.domain(&field, &DomainWords { key, log_size: m, source: DomainSource::Ecfft(plan) }).unwrap();
+        let host = FpBls381::domain(m);
+        let tw1 = host.tw1.as_ref().expect("a general domain");
+        for s in 0..plan.layers {
+            let (d0, d1) = gb.domain_twiddles(key, s).unwrap();
+            assert_eq!(d0, words(&host.tw0[s]), "bls m {m} layer {s} tw0");
+            assert_eq!(d1, words(&tw1[s]), "bls m {m} layer {s} tw1");
+        }
     }
 }
 
@@ -232,6 +265,44 @@ fn ed25519_batch_on_vulkan_has_the_cpu_proof_bytes() {
     println!(
         "ed25519 n={n} log_deg {}: host prove {host_ms:.1} ms (first {cold_ms:.1} ms with the domain), GPU prove {dev_ms:.1} ms (first {dev_cold_ms:.1} ms with the domain built on the device); {:?}; {:?}",
         sc.params.log_deg,
+        client.sidecar_stats(),
+        client.sidecar_gkr_stats()
+    );
+}
+
+/// The slot's Alpenglow fast certificate over BLS12-381 (epoch 1117's 644 keys, slot 482,658,308's
+/// certificate and pairing) proved on the host and with the GPU service attached, from the same
+/// seed: the same epoch proof and certificate proof. Prints the prove times.
+#[test]
+fn bls_certificate_on_vulkan_has_the_cpu_proof_bytes() {
+    use dsig_sidecar::bls12381::{BlsCertificate, BlsEpoch, parse_witnesses};
+    let Some(svc) = service("bls_certificate") else { return };
+    let client = svc.client();
+    let circuits = concat!(env!("CARGO_MANIFEST_DIR"), "/../dsig-sidecar/circuits");
+    let read = |name: &str| std::fs::read(format!("{circuits}/{name}")).unwrap_or_else(|e| panic!("{name}: {e} (scripts/emit-all dsig)"));
+    let n = 644;
+    let profile = CircleP256Profile::Everyday80;
+    let epoch = BlsEpoch::new::<FpBls381>(n, profile).unwrap();
+    let cert = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
+    let keys = parse_witnesses(&read("alpenglow_keys_1117.wit"), epoch.keys.circuit.in_size).unwrap();
+    let cert_copies = parse_witnesses(&read("alpenglow_cert_482658308_notarize.wit"), cert.cert.circuit.in_size).unwrap();
+    let pairing = parse_witnesses(&read("alpenglow_pairing_482658308_notarize.wit"), cert.pairing.circuit.in_size).unwrap().remove(0);
+    let prove = || {
+        let mut rng = XofRng::from_seed([0x5b; 32]);
+        let t = Instant::now();
+        let (_, eproof, table) = epoch.prove::<FpBls381>(&keys, &mut rng).unwrap();
+        let epoch_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        let (_, cproof) = cert.prove::<FpBls381>(&table, &cert_copies, &pairing, &mut rng).unwrap();
+        (eproof, cproof, epoch_ms, t.elapsed().as_secs_f64() * 1e3)
+    };
+    let (host_e, host_c, he_ms, hc_ms) = prove();
+    let (dev_e, dev_c, de_ms, dc_ms) = with_sidecar_service(&client, prove);
+    assert_eq!(dev_e, host_e, "epoch proof");
+    assert_eq!(dev_c, host_c, "certificate proof");
+    let (_, _, de2_ms, dc2_ms) = with_sidecar_service(&client, prove);
+    println!(
+        "bls epoch n={n}: host {he_ms:.1} ms, GPU {de_ms:.1} ms first, {de2_ms:.1} ms again; certificate: host {hc_ms:.1} ms, GPU {dc_ms:.1} ms first, {dc2_ms:.1} ms again; {:?}; {:?}",
         client.sidecar_stats(),
         client.sidecar_gkr_stats()
     );
