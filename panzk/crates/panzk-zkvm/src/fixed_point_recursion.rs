@@ -1766,6 +1766,9 @@ impl ClosedFixedPointRecursiveProver {
                 - child_entries.iter().map(|c| c.source_counts.len()).sum::<usize>());
         #[cfg(test)]
         if steps > 0 && inline_pcs_dir().is_some() {
+            // The changes below are measured against an honest run that ends `Ok`.
+            let honest = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], arena.clone())?;
+            assert_eq!(honest.statement.outcome, SemOutcome::Ok, "honest inline run, activations {:?}", honest.activation_counts);
             for (i, child) in child_entries.iter().enumerate() {
                 let desc = 2 * arena[9] as usize + 36 * i;
                 let batch = 2 * arena[desc + 34] as usize;
@@ -1786,7 +1789,8 @@ impl ClosedFixedPointRecursiveProver {
                 assert_eq!(bad.statement.outcome, SemOutcome::Trap, "child {i} batch tail");
                 let previous: usize = child_entries[..i].iter().filter(|c| c.trace.pcs_view.is_some())
                     .map(|c| c.trace.uniform_plan.params.bit_vars).sum();
-                assert_eq!(bad.activation_counts.last(), Some(&(previous + 1)));
+                assert_eq!(bad.activation_counts.last(), Some(&(previous + 1)),
+                    "child {i} batch tail: activations {:?}, honest {:?}", bad.activation_counts, honest.activation_counts);
                 // The new schedule must catch an inconsistent product
                 // weight before the shared reverse walk or the PCS digest.
                 let bits = child.trace.uniform_plan.params.bit_vars;
