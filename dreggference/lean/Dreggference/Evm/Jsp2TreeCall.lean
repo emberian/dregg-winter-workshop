@@ -1258,6 +1258,189 @@ theorem leaves_line (hR : NoFinOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds) {q
 
 end Leaves
 
+/-! ## The handler -/
+
+/-- What a normal return of `verify` says about the call data: `q` records with indices below
+`2^17` strictly increasing, the 17 levels of `passRows` from their leaf rows use up the siblings
+and leave one row whose digest is `r`, and the output is the word `1` exactly when the call data's
+root is `r`. -/
+def JOk (cd : Bytes) (o : Bytes) : Prop :=
+  ∃ q E L, q = cw cd 100 ∧ 1 ≤ q ∧ q ≤ 58 ∧ E = cw cd 36 + 68 ∧ 132 + 544 * q ≤ E ∧
+    (E - (132 + 544 * q)) % 32 = 0 ∧ (∀ j < q, recIdx cd j < 2 ^ 17) ∧
+    (∀ j, j + 1 < q → recIdx cd j < recIdx cd (j + 1)) ∧
+    levels 17 1 ((List.range q).map (leafRow cd)) (sibsAt cd (132 + 544 * q) E) = some (L, []) ∧
+    o = Zku1.w32 (if cd.sliceD 68 32 0 = (L.headD (0, [])).2 then 1 else 0)
+
+def JExit (cd : Bytes) (w0 : World) : Except Fault Frame.Exit → Prop
+  | .ok (.finished o t) => JOk cd o ∧ t.world = w0
+  | _ => True
+
+theorem jexit_nofin (cd : Bytes) (w0 : World) : NoFinOk (JExit cd w0) := by
+  intro e he
+  rcases e with f | x
+  · trivial
+  · cases x with
+    | finished o t => exact absurd rfl (he o t)
+    | reverted _ _ => trivial
+    | halted _ _ => trivial
+
+theorem jexit_obs {cd : Bytes} {w0 : World} (e₁ e₂ : Except Fault Frame.Exit)
+    (h : ExitObsEq e₁ e₂) (h2 : JExit cd w0 e₂) : JExit cd w0 e₁ := by
+  rcases e₁ with f₁ | x₁ <;> rcases e₂ with f₂ | x₂
+  · trivial
+  · cases x₂ <;> exact h.elim
+  · cases x₁ <;> exact h.elim
+  · cases x₁ <;> cases x₂ <;> first | exact h.elim | trivial | skip
+    exact ⟨h.1 ▸ h2.1, h.2.world.trans h2.2⟩
+
+theorem w32_word {v : Nat} (h : v < 2 ^ 256) : Zku1.w32 v = word v := (word_eq_w32 h).symm
+
+section Verify
+variable {ctx : CallContext} {w : World}
+
+theorem verify_body {cds : Nat} (hc : CtxVals ctx 0 cds) (G : Nat → UInt8) :
+    EvmHoare Jsp2Tree.prog.fns ctx Jsp2Tree.prog.fns.size 0 (Line w G []) (fun _ => False)
+      (JExit ctx.calldata w) verifyS := by
+  have hR := jexit_nofin ctx.calldata w
+  have hH := hR.haltOk
+  have hfn := prog_fn10
+  have hrank : 10 < Jsp2Tree.prog.fns.size := by rw [prog_size]; decide
+  let cd := ctx.calldata
+  let q := cw cd 100
+  let len := cw cd 36
+  have c1 : krun 0 cds cd (EvmDsl.eIsZero EvmDsl.eCallvalue) (G, []) = some (G, [1]) := rfl
+  have c2 : krun 0 cds cd (EvmDsl.eEq (EvmDsl.eCalldataLoad (EvmDsl.pushNat 4)) (EvmDsl.pushNat 32)) (G, []) =
+      some (G, [if cw cd 4 = 32 then 1 else 0]) := rfl
+  have c3 : krun 0 cds cd (EvmDsl.eLe (EvmDsl.eCalldataLoad (EvmDsl.pushNat 36))
+      (EvmDsl.pushNat (64 + 58 * (544 + 17 * 32)))) (G, []) =
+      some (G, [if (if 63168 < len then 1 else 0) = 0 then 1 else 0]) := rfl
+  refine hoare_seq (chk_line hR hc c1) (hoare_assume fun _ =>
+    hoare_seq (chk_line hR hc c2) (hoare_assume fun _ => hoare_seq (chk_line hR hc c3)
+      (hoare_assume fun h3 => ?_)))
+  have hlen : len ≤ 63168 := Nat.le_of_not_lt fun h => h3 (by simp [h])
+  let E := len + 68
+  let G1 := ViewCall.upd G 1152 (word E)
+  have s4 : krun 0 cds cd (put 0x480 (plus (EvmDsl.eCalldataLoad (EvmDsl.pushNat 36)) 68)) (G, []) =
+      some (G1, []) := by
+    show some (ViewCall.upd G 1152 (word ((len + 68) % 2 ^ 256)), []) = _
+    rw [Nat.mod_eq_of_lt (by omega)]
+  have g1E : val G1 1152 = E := val_upd_same _ _ (by omega)
+  have c5 : krun 0 cds cd (EvmDsl.eLe (ld 0x480) EvmDsl.eCalldataSize) (G1, []) =
+      some (G1, [if (if cds < val G1 1152 then 1 else 0) = 0 then 1 else 0]) := rfl
+  have c6 : krun 0 cds cd (EvmDsl.eAnd (EvmDsl.eGt (EvmDsl.eCalldataLoad (EvmDsl.pushNat 100)) (EvmDsl.pushNat 0))
+      (EvmDsl.eLe (EvmDsl.eCalldataLoad (EvmDsl.pushNat 100)) (EvmDsl.pushNat 58))) (G1, []) =
+      some (G1, [(if 0 < q then 1 else 0) &&& (if (if 58 < q then 1 else 0) = 0 then 1 else 0)]) := rfl
+  refine hoare_seq (krun_line hH hc s4) (hoare_seq (chk_line hR hc c5) (hoare_assume fun _ =>
+    hoare_seq (chk_line hR hc c6) (hoare_assume fun h6 => ?_)))
+  have hq1 : 0 < q := Nat.pos_of_ne_zero fun h => h6 (by simp [h])
+  have hq58 : q ≤ 58 := Nat.le_of_not_lt fun h => h6 (by simp [h])
+  have c7 : krun 0 cds cd (EvmDsl.eLe (EvmDsl.eAdd (EvmDsl.pushNat 132)
+      (EvmDsl.eMul (EvmDsl.eCalldataLoad (EvmDsl.pushNat 100)) (EvmDsl.pushNat 544))) (ld 0x480)) (G1, []) =
+      some (G1, [if (if val G1 1152 < (132 + q * 544 % 2 ^ 256) % 2 ^ 256 then 1 else 0) = 0 then 1 else 0]) :=
+    rfl
+  have c8 : krun 0 cds cd (EvmDsl.eIsZero (EvmDsl.eAnd (EvmDsl.eSub (ld 0x480)
+      (EvmDsl.eAdd (EvmDsl.pushNat 132) (EvmDsl.eMul (EvmDsl.eCalldataLoad (EvmDsl.pushNat 100))
+        (EvmDsl.pushNat 544)))) (EvmDsl.pushNat 31))) (G1, []) =
+      some (G1, [if ((2 ^ 256 + val G1 1152 - (132 + q * 544 % 2 ^ 256) % 2 ^ 256) % 2 ^ 256) &&& 31 = 0
+        then 1 else 0]) := rfl
+  refine hoare_seq (chk_line hR hc c7) (hoare_assume fun h7 => hoare_seq (chk_line hR hc c8)
+    (hoare_assume fun h8 => ?_))
+  rw [g1E, Nat.mod_eq_of_lt (show q * 544 < 2 ^ 256 by omega),
+    Nat.mod_eq_of_lt (show 132 + q * 544 < 2 ^ 256 by omega)] at h7 h8
+  have hrec : 132 + 544 * q ≤ E := by
+    have : ¬ (E < 132 + q * 544) := fun h => h7 (by simp [h])
+    omega
+  have hmod : (E - (132 + 544 * q)) % 32 = 0 := by
+    have h8' : (2 ^ 256 + E - (132 + q * 544)) % 2 ^ 256 &&& 31 = 0 := by simpa using h8
+    rw [show (2 ^ 256 + E - (132 + q * 544)) % 2 ^ 256 = E - (132 + 544 * q) by omega,
+      show (31 : Nat) = 2 ^ 5 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod] at h8'
+    omega
+  let G2 := ViewCall.upd G1 1024 (word (1280 + 64 * q))
+  have s9 : krun 0 cds cd (put 0x400 (EvmDsl.eAdd (EvmDsl.pushNat 0x500)
+      (EvmDsl.eMul (EvmDsl.eCalldataLoad (EvmDsl.pushNat 100)) (EvmDsl.pushNat 64)))) (G1, []) =
+      some (G2, []) := by
+    show some (ViewCall.upd G1 1024 (word ((1280 + q * 64 % 2 ^ 256) % 2 ^ 256)), []) = _
+    rw [Nat.mod_eq_of_lt (show q * 64 < 2 ^ 256 by omega),
+      Nat.mod_eq_of_lt (show 1280 + q * 64 < 2 ^ 256 by omega), Nat.mul_comm q 64]
+  have hE32 : E < 2 ^ 32 := by omega
+  refine hoare_seq (krun_line hH hc s9) (hoare_seq (Tactics.hoare_weaken
+    (fun t ht => ⟨G2, ht, val_upd_same _ _ (by omega), by rw [vap (by omega), g1E]⟩)
+    (fun t ⟨G3, ht, K⟩ => (⟨⟨K.lt17, K.inc⟩, G3, ht, K⟩ : ((∀ j < q, recIdx cd j < 2 ^ 17) ∧
+      (∀ j, j + 1 < q → recIdx cd j < recIdx cd (j + 1))) ∧ ∃ G3, Line w G3 [] t ∧ KState cd q E G3 q))
+    (fun _ h => h) (leaves_line (q := q) (E := E) hR hc hq58 hE32))
+    (hoare_assume fun hidx => ?_))
+  let top := levels 17 1 ((List.range q).map (leafRow cd)) (sibsAt cd (132 + 544 * q) E)
+  refine hoare_seq (Tactics.hoare_weaken (fun t ⟨G3, ht, K⟩ => (⟨G3, (List.range q).map (leafRow cd),
+      132 + 544 * q, ht, ?_, rfl⟩ : ∃ G L cp, Line w G [] t ∧ LState E (val G 1184) G L cp ∧
+        top = levels 17 1 L (sibsAt cd cp E))) (fun _ h => h) (fun _ h => h)
+    (climb_line (top := top) hR hc hfn hrank)) ?_
+  · intro t ⟨G4, L', cp', ht, P, htop⟩
+    have c10 : krun 0 cds cd (EvmDsl.eEq (ld 0x460) (ld 0x480)) (G4, []) =
+        some (G4, [if val G4 1120 = val G4 1152 then 1 else 0]) := rfl
+    have c11 : krun 0 cds cd (EvmDsl.eEq (ld 0x400) (EvmDsl.pushNat (0x500 + 64))) (G4, []) =
+        some (G4, [if val G4 1024 = 1344 then 1 else 0]) := rfl
+    let G5 := ViewCall.upd G4 352 (word (if val G4 1312 = cw cd 68 then 1 else 0))
+    have s12 : krun 0 cds cd (put Zku1.kA (EvmDsl.eEq (ld (0x500 + 32))
+        (EvmDsl.eCalldataLoad (EvmDsl.pushNat 68)))) (G4, []) = some (G5, []) := rfl
+    have r1 : krun 0 cds cd (EvmDsl.pushNat 32) (G5, []) = some (G5, [32]) := rfl
+    have r2 : krun 0 cds cd (EvmDsl.pushNat Zku1.kA) (G5, [32]) = some (G5, [352, 32]) := rfl
+    refine (hoare_seq (chk_line hR hc c10) (hoare_assume fun h10 => hoare_seq (chk_line hR hc c11)
+      (hoare_assume fun h11 => hoare_seq (krun_line hH hc s12) (hoare_seq (krun_sound hH hc _ r1)
+        (hoare_seq (krun_sound hH hc _ r2) (Tactics.hoare_weaken (fun _ h => h) (fun _ h => h)
+          (fun o ho => ?_) (line_ret (out := rd G5 352 32) rfl))))))) t ht
+    rcases o with f | x
+    · trivial
+    · cases x with
+      | finished o u =>
+        refine ⟨?_, ho.2⟩
+        have hcp : cp' = E := by rw [← P.cdp, ← P.cde]; simpa using h10
+        have hone : L'.length = 1 := by
+          have := P.stop; rw [show val G4 1024 = 1344 by simpa using h11] at this; omega
+        obtain ⟨⟨i0, d0⟩, hL⟩ : ∃ x, L' = [x] := by
+          match L', hone with
+          | [x], _ => exact ⟨x, rfl⟩
+        subst hL
+        have hrow := (P.rows 0 (by simp)).2
+        simp only [Nat.mul_zero, Nat.add_zero, List.getElem_cons_zero] at hrow
+        rw [hcp, sibsAt_nil] at htop
+        refine ⟨q, E, [(i0, d0)], rfl, hq1, hq58, rfl, hrec, hmod,
+          hidx.1, hidx.2, htop, ?_⟩
+        have hrow' : rd G4 1312 32 = d0 := hrow
+        have hd0 : d0.length = 32 := by rw [← hrow', rd_length]
+        have hv : val G4 1312 = Bytes.toNat d0 := by show Bytes.toNat (rd G4 1312 32) = _; rw [hrow']
+        rw [ho.1]
+        show rd (ViewCall.upd G4 352 (word (if val G4 1312 = cw cd 68 then 1 else 0))) 352 32 = _
+        rw [rd_upd_word]
+        by_cases e : cd.sliceD 68 32 0 = d0
+        · have h1 : val G4 1312 = cw cd 68 := by rw [hv, cw, e]
+          rw [show ([(i0, d0)].headD (0, [])).2 = d0 from rfl]
+          have e' : ctx.calldata.sliceD 68 32 0 = d0 := e
+          simp only [h1, e', ↓reduceIte]
+          exact word_eq_w32 (v := 1) (by decide)
+        · have h0 : val G4 1312 ≠ cw cd 68 := fun h =>
+            e (toNat_inj (by rw [sliceD_length, hd0]) (by rw [← hv]; exact h.symm))
+          rw [show ([(i0, d0)].headD (0, [])).2 = d0 from rfl]
+          have e' : ¬ ctx.calldata.sliceD 68 32 0 = d0 := e
+          simp only [h0, e', ↓reduceIte]
+          exact word_eq_w32 (v := 0) (by decide)
+      | reverted _ _ => trivial
+      | halted _ _ => trivial
+  · exact { lvl := rfl
+            rows := K.rows
+            stop := by rw [K.stop]; simp
+            lmax := by simp; omega
+            cdp := K.cdp
+            cp_le := hrec
+            cp_mod := hmod
+            cde := K.cde
+            e_lt := hE32
+            tree := K.tree
+            idx := fun x hx => by
+              simp only [List.mem_map, List.mem_range] at hx
+              obtain ⟨j, hj, rfl⟩ := hx
+              exact K.lt17 j hj }
+end Verify
+
 #assert_std_axioms climb_rows climbAll_rows rootFromOpening_rows
 
 end Dreggference.Evm.Jsp2TreeCall
