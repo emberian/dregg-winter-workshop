@@ -88,7 +88,12 @@
 //! row `row` of instance `instance` of uniform block `block`), `5 lo hi idx` (multiplication row
 //! `idx`, on bare words `a * b = lo + 2^64 hi`, gives `lo` and `hi` the halves of the product of its
 //! operand words) and `6 q r n d` (`q = n / d`, `r = n % d`, both `0` when `d = 0`: the advice
-//! of Lean `Dsig.Compiler.SlabDiv.divW`, whose rows the circuit carries).
+//! of Lean `Dsig.Compiler.SlabDiv.divW`, whose rows the circuit carries), `7 dst m idx midx` (flat
+//! AND row `idx` is the carry row of `dst` whose carry in is `(m << 1) ^ K`, `K` its constant, and
+//! flat row `midx` the mask row `m = dst & M`: bit `i` of `dst` is the majority of the operands' bit
+//! `i` and the carry in, bit `i + 1` of the carry in is bit `i` of `dst & M` xor bit `i + 1` of `K`;
+//! Lean `mcarry_unique`) and `8 dst m block instance row mrow` (the same for template rows `row`,
+//! `mrow` of one instance of a uniform block).
 //! Lean `Circuit.run_eq` says the result is the witness whenever the circuit has one with those
 //! input words; [`LoadedSlabCircuit::check_witness`] still decides whether it has.
 //!
@@ -544,6 +549,22 @@ fn port_pieces(b: &SlabArxBlock, co: &ArxCo<'_>, layout: &Layout) -> Vec<Vec<(us
             if adjacent { vec![(0, s0, 64)] } else { vec![(0, s0, 32), (32, s1, 32)] }
         })
         .collect()
+}
+
+/// The carries of `x + y` whose carry into bit `i + 1` is bit `i` of the carries where `mask` is
+/// set, xor bit `i + 1` of `k`, and into bit `0` bit `0` of `k` (Lean `SlabCall.mcWord`).
+fn masked_carries(x: u64, y: u64, mask: u64, k: u64) -> u64 {
+    let mut c = 0u64;
+    let mut l = k & 1;
+    for i in 0..64 {
+        let (xi, yi) = ((x >> i) & 1, (y >> i) & 1);
+        let ci = (xi & yi) | (xi & l) | (yi & l);
+        c |= ci << i;
+        if i < 63 {
+            l = (ci & (mask >> i) & 1) ^ ((k >> (i + 1)) & 1);
+        }
+    }
+    c
 }
 
 /// The instances of one called coprocessor of an `SLCL` circuit (Lean `SlabCall.CallBlock`),
@@ -1094,6 +1115,35 @@ impl LoadedSlabCircuit {
                         let sum = x.wrapping_add(y).wrapping_add(c & 1);
                         (x & y) | ((x ^ y) & !sum)
                     };
+                }
+                kind @ (7 | 8) => {
+                    let (dst, m) = (r.u32()?, r.u32()?);
+                    if dst >= self.num_words || m >= self.num_words {
+                        return Err(SlabCircuitError::Malformed("run definition out of range"));
+                    }
+                    // With `dst` and `m` read as zero the carry row's sides are `A ^ K`, `B ^ K`
+                    // and `K`, and the mask row's `b` side is the mask.
+                    let saved = w[m];
+                    w[dst] = 0;
+                    w[m] = 0;
+                    let ([a, b, c], [_, mask, _]) = if kind == 7 {
+                        let (idx, midx) = (r.u32()?, r.u32()?);
+                        if idx >= flat_rows || midx >= flat_rows {
+                            return Err(SlabCircuitError::Malformed("run definition out of range"));
+                        }
+                        (self.system.eval_flat_row(idx, &w), self.system.eval_flat_row(midx, &w))
+                    } else {
+                        let (block, instance, row, mrow) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                        let Some(blk) = self.system.blocks.get(block) else {
+                            return Err(SlabCircuitError::Malformed("run block out of range"));
+                        };
+                        if instance >= blk.count || row >= blk.template_rows() || mrow >= blk.template_rows() {
+                            return Err(SlabCircuitError::Malformed("run block definition out of range"));
+                        }
+                        (blk.eval_instance_row(instance, row, &w), blk.eval_instance_row(instance, mrow, &w))
+                    };
+                    w[m] = saved;
+                    w[dst] = masked_carries(a ^ c, b ^ c, mask, c);
                 }
                 5 => {
                     let (lo, hi, idx) = (r.u32()?, r.u32()?, r.u32()?);
