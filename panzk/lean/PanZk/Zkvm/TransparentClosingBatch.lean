@@ -1,0 +1,163 @@
+import PanZk.Zkvm.TransparentClosingSpec
+import Dsig.Verifier.ClaimBatchSpec
+
+/-! # The closing step's acceptance is the claim batch's
+
+`Dsig.Spine.ClaimBatch.claim_batch_sound` counts the challenge pairs `(η, ρ)`
+at which `batchAccepts` holds for a prover strategy `P` (round polynomials
+as functions of the challenges so far) and reduced values `e`. The
+transparent child's closing step (`TransparentClosingSpec.closing_spec`)
+checks the degree-two rounds as `Sumcheck.verifyQuad` does, on messages
+`(c0, c2)`. This file connects the two.
+
+* `quadProver`: the strategy that sends the rounds `(c0, c2)` of a fixed
+  message list, as the polynomial `c0 + (claim_i + c2) X + c2 X^2` of round
+  `i` (`claim_i` the claim reduced over the rounds before it).
+* `scRun_quad`, `verifyQuad_scRun`: **`Sumcheck.verifyQuad`'s run is
+  `Twist.scRun`'s** on that strategy at degree two, in characteristic two:
+  where `verifyQuad` returns the point `ρ` and the claim `c`, the sum-check
+  run of `scRun` along `ρ` passes every round and ends at `c`.
+* `closing_batchAccepts`: when the closing step's checks hold
+  (`TransparentClosingSpec.Checks`) with the tiling weight of a layout
+  `L : ClaimBatchSpec.Shape`, `batchAccepts` holds at `(γ, ρ)` for the claims
+  the runs exported (claim `k` at its exported point with its exported
+  value, as linear claims on the committed table through `L.linClaim`), the
+  strategy `quadProver` on the absorbed round messages and the reduced value
+  `e` absorbed after them. These are the pairs `claim_batch_sound` and
+  `ClaimBatchSpec.shape_claim_batch_sound` bound. -/
+
+namespace PanZk.Zkvm.TransparentClosingBatch
+
+open PanZk.Zkvm.TransparentRun PanZk.Zkvm.TransparentVm PanZk.Zkvm.TransparentVmSumcheck
+open PanZk.Zkvm.TransparentClosing PanZk.Zkvm.TransparentClosingSpec
+open Dsig.BinField Dsig.Spine Dsig.Piop
+
+set_option autoImplicit false
+
+variable {S : Streams}
+
+/-! ## Degree-two rounds as a sum-check run -/
+
+/-- The strategy that sends the degree-two rounds `msgs` from `claim`: in
+round `i` (after `i` challenges) the polynomial `c0 + (claim_i + c2) X + c2 X^2`
+of the round's message `(c0, c2)`, `claim_i` the claim after the rounds
+before it along the challenges `ch`. Its values at `0` and `1` sum to
+`claim_i` in characteristic two, and its value at `r` is
+`HiddenAlgebra.quadNext claim_i c0 c2 r`. -/
+def quadProver (claim : BinExt320) (msgs : List (BinExt320 × BinExt320)) (ch : Nat → BinExt320)
+    (pref : List BinExt320) : UniPoly BinExt320 :=
+  ⟨[(msgs.getD pref.length (0, 0)).1,
+    Sumcheck.quadRounds ch 0 claim (msgs.take pref.length) + (msgs.getD pref.length (0, 0)).2,
+    (msgs.getD pref.length (0, 0)).2]⟩
+
+theorem quadRounds_take_succ (ch : Nat → BinExt320) (claim : BinExt320) (msgs : List (BinExt320 × BinExt320))
+    (j : Nat) (hj : j < msgs.length) :
+    Sumcheck.quadRounds ch 0 claim (msgs.take (j + 1)) =
+      Dsig.Crypto.HiddenAlgebra.quadNext (Sumcheck.quadRounds ch 0 claim (msgs.take j))
+        (msgs.getD j (0, 0)).1 (msgs.getD j (0, 0)).2 (ch j) := by
+  rw [List.take_add_one, List.getElem?_eq_getElem hj, Option.toList_some, quadRounds_snoc, List.length_take,
+    Nat.min_eq_left (Nat.le_of_lt hj), Nat.zero_add]
+  simp [List.getD_eq_getElem?_getD, hj]
+
+/-- **`scRun` on `quadProver`.** From a prefix of `j` challenges and the claim
+of the first `j` rounds, along challenges that are `ch`'s from position `j`,
+the sum-check run passes every remaining round and ends at the claim of all
+the rounds. -/
+theorem scRun_quad (claim : BinExt320) (msgs : List (BinExt320 × BinExt320)) (ch : Nat → BinExt320) :
+    ∀ (rs pref : List BinExt320) (c : BinExt320),
+      pref.length + rs.length = msgs.length →
+      (∀ k, k < rs.length → rs.getD k 0 = ch (pref.length + k)) →
+      c = Sumcheck.quadRounds ch 0 claim (msgs.take pref.length) →
+      Twist.scRun (quadProver claim msgs ch) (fun _ => 2) pref c rs = some (Sumcheck.quadRounds ch 0 claim msgs)
+  | [], pref, c, hl, _, hc => by
+    rw [hc, show pref.length = msgs.length by simpa using hl, List.take_length]; rfl
+  | r :: rs, pref, c, hl, hr, hc => by
+    have hj : pref.length < msgs.length := by simp at hl; omega
+    have hr0 : r = ch pref.length := by simpa using hr 0 (by simp)
+    have hev : ∀ x : BinExt320, (quadProver claim msgs ch pref).eval x =
+        (msgs.getD pref.length (0, 0)).1 + x * (Sumcheck.quadRounds ch 0 claim (msgs.take pref.length) +
+          (msgs.getD pref.length (0, 0)).2 + x * ((msgs.getD pref.length (0, 0)).2 + x * 0)) := fun _ => rfl
+    have hsum : CommRingOps.add ((quadProver claim msgs ch pref).eval CommRingOps.zero)
+        ((quadProver claim msgs ch pref).eval CommRingOps.one) = c := by
+      change (quadProver claim msgs ch pref).eval 0 + (quadProver claim msgs ch pref).eval 1 = c
+      rw [hev, hev, hc]
+      grind
+    simp only [Twist.scRun]
+    rw [ite_eq_left ⟨Nat.le_refl _, hsum⟩]
+    refine scRun_quad claim msgs ch rs (pref ++ [r]) _ (by simp at hl ⊢; omega) (fun k hk => ?_) ?_
+    · have := hr (k + 1) (by simp; omega)
+      rw [List.getD_cons_succ] at this
+      rw [this, List.length_append, List.length_singleton]
+      congr 1; omega
+    · rw [List.length_append, List.length_singleton, quadRounds_take_succ ch claim msgs _ hj, hev, ← hc, hr0]
+      simp only [Dsig.Crypto.HiddenAlgebra.quadNext]
+      grind
+
+/-- **`Sumcheck.verifyQuad` is a sum-check run.** Where `verifyQuad` on the
+messages `msgs` returns the point `ρ` and the reduced claim `c`, `scRun` with
+the strategy `quadProver` at degree two passes every round along `ρ` and
+ends at `c`. -/
+theorem verifyQuad_scRun {claim : BinExt320} {msgs : List (BinExt320 × BinExt320)} {vars : Nat}
+    {ch : Nat → BinExt320} {ρ : List BinExt320} {c : BinExt320}
+    (h : Sumcheck.verifyQuad claim msgs vars ch 0 = some (ρ, c)) :
+    Twist.scRun (quadProver claim msgs ch) (fun _ => 2) [] claim ρ = some c := by
+  unfold Sumcheck.verifyQuad at h
+  split at h
+  · exact absurd h (by simp)
+  · rename_i hl
+    simp only [Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    have hl' : msgs.length = vars := by simpa using hl
+    refine scRun_quad claim msgs ch _ [] claim (by simp [hl']) (fun k hk => ?_) (by simp; rfl)
+    simp only [List.length_map, List.length_range] at hk
+    simp [hk]
+
+/-! ## The closing step -/
+
+/-- The claims the closing step batches: claim `k` at its exported point
+with its exported value. -/
+def claims (S : Streams) (C : Closing) : List (Claim BinExt320) :=
+  (List.range C.claims.length).map fun k => (claimPt S C k, expVal S C k C.claimVars)
+
+/-- The degree-two round messages the closing step absorbs. -/
+def msgs (S : Streams) (C : Closing) (a : Nat) : List (BinExt320 × BinExt320) :=
+  quadMsgs S (a + 1 + 5 * C.claims.length) C.committedVars
+
+/-- **The closing step's acceptance gives `batchAccepts`.** If the closing
+step's checks hold from a position with `a` absorbed words and `b` drawn-from
+calls, with the tiling weight of the layout `L`, then the claim batch's
+verifier accepts at `(γ, ρ)` (`gam S b`, `pt S C b`) the exported claims as
+`L`'s linear claims, with the strategy `quadProver` on the absorbed round
+messages and the reduced value `ePt S C a`. -/
+theorem closing_batchAccepts (C : Closing) (L : Dsig.Verifier.ClaimBatchSpec.Shape) {a b epos : Nat}
+    (h : Checks S C (fun z ρ => L.weight z ρ) a b epos) :
+    ClaimBatch.batchAccepts ((claims S C).map L.linClaim)
+      (fun _ => quadProver (rlc (gam S b) (vals S C a)) (msgs S C a) (roundCh S (b + 1)))
+      (fun _ _ => ePt S C a) (gam S b) (pt S C b) = true := by
+  obtain ⟨-, hv, hk, heq, -⟩ := h
+  have hvals : ((claims S C).map L.linClaim).map (fun c => c.2) = vals S C a := by
+    simp only [claims, vals, List.map_map]
+    refine List.map_congr_left fun k hkm => ?_
+    exact (hv k (List.mem_range.mp hkm)).symm
+  have hq := quadRounds_model (S := S) (a + 1 + 5 * C.claims.length) (b + 1) (rlc (gam S b) (vals S C a))
+    C.committedVars
+  have hrun := verifyQuad_scRun hq
+  have hw : ClaimBatch.weightAt (gam S b) ((claims S C).map L.linClaim) (pt S C b) =
+      rlc (gam S b) (tws S C (fun z ρ => L.weight z ρ) b) := by
+    rw [← Dsig.Verifier.ClaimBatchSpec.batchWeight_eq_weightAt]
+    simp only [Dsig.Verifier.ClaimBatchSpec.Shape.batchWeight, claims, tws, List.map_map]
+    congr 1
+    refine List.map_congr_left fun k hkm => ?_
+    show L.weight (claimPt S C k) (pt S C b) = L.weight (coPt S C k (maskOf C k) (bitsOf C k)) (pt S C b)
+    rw [coPt_eq (hk k (List.mem_range.mp hkm))]
+  unfold ClaimBatch.batchAccepts
+  rw [hvals]
+  simp only [msgs, pt] at hrun hw ⊢
+  rw [hrun]
+  apply decide_eq_true
+  rw [hw, heq]
+  exact LawfulCommRing.mul_comm _ _
+
+#assert_std_axioms scRun_quad verifyQuad_scRun closing_batchAccepts
+
+end PanZk.Zkvm.TransparentClosingBatch
