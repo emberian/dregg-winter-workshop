@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Solana.QAx
+import Solana.QAxCert
 
 /-!
 # qAx test vectors from `Solana.QAx.sign` and `Solana.QAx.verify`
@@ -20,6 +20,8 @@ Lines:
   `k` is zero-bit when bit `k` of `zeroBitMask` is set;
 * `K key`: the epoch key of the secret `sk = [0, 1, ...]` and seed `[100, 101, ...]` (`n` bytes);
 * `S kind slot payload sig`: `sign` at grinding bound `2 ^ 22`;
+* `L hash`: after each `S`, `Keccak-256` of `encodeCalls` of `Solana.QAx.qaxCalls` for that vote
+  at base 0 with its hint (the message digest of a full vote), `-` if there is no layout;
 * `V ok key msg sig`: `verify` answers `ok` (`0` or `1`).
 All byte strings are lowercase hex (`-` for empty).
 -/
@@ -59,6 +61,11 @@ def emitSet (h : IO.FS.Handle) (name : String) (p : Params) (mask : Nat) : IO Un
       | some sig =>
         h.putStrLn s!"S {kind} {slot} {hexOf payload} {hexOf sig}"
         let msg := message kind slot payload
+        let counter := readLe ((sig.drop 4).take 4)
+        let hint := if ks.zeroBit kind then none else some (digest p seed (key.drop p.n) msg counter)
+        match qaxCalls p ks msg key hint 0 with
+        | none => h.putStrLn "L -"
+        | some cs => h.putStrLn s!"L {hexOf (Dsig.Emit.keccak256 (encodeCalls cs))}"
         v (verify p ks msg key sig) key msg sig
         v (verify p ks msg otherKey sig) otherKey msg sig
         let other := message kind slot (if ks.zeroBit kind then [0] else payloadOf kind (slot + 1))

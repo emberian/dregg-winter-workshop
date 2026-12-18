@@ -301,6 +301,12 @@ pub fn verify(p: &Params, ks: &Kinds, msg: &[u8], key: &[u8], sig: &[u8]) -> boo
     verify_opened(p, ks, msg, key, sig, &mut ()).is_some()
 }
 
+/// The hint a certificate carries for a vote [`verify`] accepts: its message digest for a full
+/// vote, nothing for a zero-bit one (`None` if the vote does not verify).
+pub fn hint_of(p: &Params, ks: &Kinds, msg: &[u8], key: &[u8], sig: &[u8]) -> Option<Hint> {
+    verify_opened(p, ks, msg, key, sig, &mut ())
+}
+
 /// [`verify`], recording the input state of every permutation into `t`.
 pub fn verify_traced(p: &Params, ks: &Kinds, msg: &[u8], key: &[u8], sig: &[u8], t: &mut impl KeccakTrace) -> bool {
     verify_opened(p, ks, msg, key, sig, t).is_some()
@@ -415,6 +421,10 @@ pub mod calls {
     /// message digest `hint` (`None` for a zero-bit kind). `None` if the message or hint
     /// cannot describe an accepted vote (a kind out of range, a hint whose digits miss the
     /// target, a hint on a zero-bit kind or none on a full one); `calls` is then unchanged.
+    ///
+    /// This is `Solana.QAxCert.qaxCalls` (`panzk/lean/Solana/QAxCert.lean`), whose
+    /// `qaxCalls_sound` proves that calls laid out this way, holding under the sponge, give a
+    /// signature `verify` accepts; `tests/qax_vectors.rs` compares the two layouts' encodings.
     pub fn append(calls: &mut Vec<Call>, p: &Params, ks: &Kinds, msg: &[u8], key: &[u8], hint: Option<&[u8; 32]>) -> Option<()> {
         let n = p.n;
         if key.len() != 2 * n || msg.len() < 9 || n % 8 != 0 || n > wiring::DIGEST_BYTES {
@@ -424,7 +434,7 @@ pub mod calls {
         let kind = u64::from(msg[0]);
         let slot = read_le(&msg[1..9]) as u64;
         let leaf = p.leaf_of(slot, kind);
-        if kind >= p.keys_per_slot || (p.height < 128 && leaf >> p.height != 0) {
+        if kind >= p.keys_per_slot || (p.height < 128 && leaf >> p.height != 0) || leaf >> 32 != 0 {
             return None;
         }
         let start = calls.len();
