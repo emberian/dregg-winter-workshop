@@ -748,7 +748,25 @@ structure PC where
   refTmplT : Nat := 0
   refInstT : Nat := 0
   refSums : Nat := 0
+  /-- Flat (no groups): every instance's rows' terms. -/
+  flatT : Nat := 0
+  /-- Aligned groups (each template with slot-only rows: its slot rounded up to a power of two,
+  its group aligned): range-sum products (`2 log2 count` a template), table reads (one a slot
+  word), and the committed slot words exact, with slots rounded up, and with groups rounded up. -/
+  rangeProd : Nat := 0
+  tableReads : Nat := 0
+  wordsExact : Nat := 0
+  wordsSlot : Nat := 0
+  wordsGroup : Nat := 0
+  /-- Templates and their instances by instance count (bucket `k`: `2^(k-1) < count <= 2^k`). -/
+  byCount : Array (Nat × Nat) := Array.replicate 20 (0, 0)
 deriving Inhabited
+
+/-- The least power of two at least `n` (1 for 0). -/
+def pow2Up (n : Nat) : Nat := if n ≤ 1 then 1 else 2 ^ (Nat.log2 (n - 1) + 1)
+
+/-- `ceil (log2 n)`. -/
+def log2Up (n : Nat) : Nat := if n ≤ 1 then 0 else Nat.log2 (n - 1) + 1
 
 /-- The odd part of a stride and whether the compiled strided sum takes it term by term. -/
 def termByTerm (stride count : Nat) : Bool :=
@@ -810,7 +828,7 @@ def planCount (atoms : Array Atom) (pstat : Std.HashMap UInt64 PStat) (slotAtom 
     for X in [0:2] do
       acc := acc.modify X fun c =>
         { c with insts := c.insts + 1, portT := c.portT + portT[X]!, mulP := c.mulP + mulP,
-                 refInstT := c.refInstT + ref[X]! }
+                 refInstT := c.refInstT + ref[X]!, flatT := c.flatT + rowsT }
     let k := sym[s]!
     match bySym[k]? with
     | some (u, v) => bySym := bySym.insert k (u + 1, v)
@@ -828,7 +846,13 @@ def planCount (atoms : Array Atom) (pstat : Std.HashMap UInt64 PStat) (slotAtom 
           sums := c.sums + (if any then fr else 0),
           sumsAuto := c.sumsAuto + (if any && !tb then fr else 0),
           sumsTerm := c.sumsTerm + (if any && tb then fr else 0),
-          sumsTermCount := c.sumsTermCount + (if any && tb then fr * u else 0) }
+          sumsTermCount := c.sumsTermCount + (if any && tb then fr * u else 0),
+          rangeProd := c.rangeProd + (if any then 2 * log2Up u else 0),
+          tableReads := c.tableReads + (if any then fr else 0),
+          wordsExact := c.wordsExact + u * fr,
+          wordsSlot := c.wordsSlot + u * (if any then pow2Up fr else fr),
+          wordsGroup := c.wordsGroup + (if any then pow2Up (u * pow2Up fr) else u * fr),
+          byCount := c.byCount.modify (log2Up u) fun (t, i) => (t + 1, i + u) }
   return acc
 
 def adapterName (X : Nat) : String := if X == 0 then "S (entry stack words are the inputs)" else "R (every word the template does not compute is an input)"
@@ -842,6 +866,13 @@ def planLines (what : String) (pcs : Array PC) (pool : Nat) : IO Unit := do
     say s!"      landed (planKey_evalCount): pure rows' terms once per template {fmt c.pureT} + pool {fmt pool} + per instance: port rows' terms {fmt c.portT} + mulProj {fmt c.mulP} + pins 0 = evalTerms {fmt landed} = {ms (usTerm * landed.toFloat)} ms; evalSums {fmt c.sums} (automaton {fmt c.sumsAuto}, term by term {fmt c.sumsTerm} over {fmt c.sumsTermCount} instance terms)"
     say s!"      per-instance block reference: template terms reading no input once {fmt c.refTmplT} + pool {fmt pool} + per instance: terms reading an input {fmt c.refInstT} + mulProj {fmt c.mulP} = {fmt refT} = {ms (usTerm * refT.toFloat)} ms; strided sums {fmt c.refSums}"
     say s!"      landed / reference: {f1 (100 * landed.toFloat / (max refT 1).toFloat)}%; per-instance terms {fmt (c.portT + c.mulP)} against {fmt (c.refInstT + c.mulP)}"
+    let flatT := c.flatT + c.mulP + pool
+    let grouped := usTerm * landed.toFloat + 5.0 * c.sums.toFloat
+    let aligned := usTerm * landed.toFloat + 0.025 * (c.rangeProd + c.tableReads).toFloat
+    say s!"      FLAT {fmt flatT} terms = {ms (usTerm * flatT.toFloat)} ms | GROUPED as landed {ms (usTerm * landed.toFloat)} ms terms + {fmt c.sums} strided sums x 5 us (200 products x 25 ns, lv-wiring) {ms (5.0 * c.sums.toFloat)} ms = {ms grouped} ms | ALIGNED {ms (usTerm * landed.toFloat)} ms terms + {fmt c.rangeProd} range-sum products + {fmt c.tableReads} table reads at 25 ns each {ms (0.025 * (c.rangeProd + c.tableReads).toFloat)} ms = {ms aligned} ms"
+    say s!"      aligned padding: committed slot words exact {fmt c.wordsExact}, slots rounded up {fmt c.wordsSlot} ({f1 (100 * c.wordsSlot.toFloat / (max c.wordsExact 1).toFloat)}%, +{ms (0.4 * (c.wordsSlot - c.wordsExact).toFloat)} ms at 0.4 us a word), groups rounded up too {fmt c.wordsGroup} ({f1 (100 * c.wordsGroup.toFloat / (max c.wordsExact 1).toFloat)}%, +{ms (0.4 * (c.wordsGroup - c.wordsExact).toFloat)} ms)"
+    if X == 0 then
+      say s!"      templates / instances by instances per template: {", ".intercalate ((List.range 20).filterMap fun k => let (t, i) := c.byCount[k]!; if t == 0 then none else some s!"{if k == 0 then "1" else s!"{2 ^ (k - 1) + 1}-{2 ^ k}"}: {fmt t} / {fmt i} ({pct i c.insts})")}"
 
 /-- Shares of a template's rows and terms that are port rows, over the covered instances. -/
 def shareLines (cov : Array Atom) (pstat : Std.HashMap UInt64 PStat) : IO Unit := do
