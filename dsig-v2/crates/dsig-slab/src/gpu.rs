@@ -317,8 +317,12 @@ pub(crate) fn maybe_start_zerocheck_words_weighted(a: &[u64], b: &[u64], c: &[u6
 }
 
 /// Rows from which a skip-zerocheck region (`crate::skip`) runs on the GPU of a scope: its
-/// products on the coset, then its row rounds until [`ZEROCHECK_CPU_TAIL_ROWS`].
-pub const SKIP_GPU_MIN_ROWS: usize = 1 << 14;
+/// products on the coset, then its row rounds until [`ZEROCHECK_CPU_TAIL_ROWS`]. Below it the
+/// CPU's whole region is faster: the bank step's small ArxCo region (216 slots, hbox RADV, load 2)
+/// took 0.2 + 3.3 + 1.4 ms on the CPU (operand words, products, row rounds) against 2.8 + 1.1 +
+/// 3.1 ms on the GPU, whose operand kernel is one dependent chain of the program's ops (about 2 ms
+/// for SHA-512) and whose row rounds pay a device round trip each.
+pub const SKIP_GPU_MIN_ROWS: usize = 1 << 17;
 
 /// Upload a skip-zerocheck region's rows (two words a row) inside a scope, from
 /// [`SKIP_GPU_MIN_ROWS`] rows.
