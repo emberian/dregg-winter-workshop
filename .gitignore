@@ -351,6 +351,7 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-sidecar/circuits/secp256k1_eip155.wit
 /dsig-v2/crates/dsig-sheetpan/descriptors/blocks.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/bs.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/carry.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain2.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain3.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain2l.spg
@@ -878,6 +879,7 @@ dreggference/web/public/*.wasm
 # emit-all (late): written by scripts/emit-all, listed in scripts/artifacts.tsv
 /dsig-v2/crates/dsig-sheetpan/descriptors/blocks.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/bs.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/carry.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain2.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain3.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain2l.spg
