@@ -16,6 +16,38 @@ unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> i32;
+    fn atexit(f: extern "C" fn()) -> i32;
+}
+
+/// `DSIG_VK_PROF`: device milliseconds and dispatches per `(kernel, mode)` (the first push word)
+/// over every engine of the process, from a timestamp before and after each dispatch, printed to
+/// stderr at exit (a device service's engine is never dropped).
+type KernelProfile = std::collections::BTreeMap<(usize, u32), (u64, f64)>;
+static PROFILE: std::sync::Mutex<Option<KernelProfile>> = std::sync::Mutex::new(None);
+
+fn profiling_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DSIG_VK_PROF").is_some();
+        if on {
+            *PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(KernelProfile::new());
+            // SAFETY: registers a plain function with the C runtime once.
+            unsafe { atexit(print_profile) };
+        }
+        on
+    })
+}
+
+extern "C" fn print_profile() {
+    let guard = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_ref() else { return };
+    let total: f64 = m.values().map(|v| v.1).sum();
+    eprintln!("[vk-prof] {total:.3} ms in {} dispatches", m.values().map(|v| v.0).sum::<u64>());
+    let mut rows: Vec<_> = m.iter().collect();
+    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    for ((k, mode), (n, ms)) in rows {
+        eprintln!("[vk-prof] kernel {k:>3} mode {mode:>3}  {n:>7} dispatches  {ms:>10.3} ms");
+    }
 }
 
 const VK_SUCCESS: i32 = 0;
@@ -886,9 +918,8 @@ pub(crate) struct Engine {
     cmd: VkCommandBuffer,
     fence: VkFence,
     query_pool: VkQueryPool,
-    /// `DSIG_VK_PROF`: device milliseconds and dispatches per `(kernel, mode)` (the first push
-    /// word), from a timestamp before and after each dispatch, printed when the engine drops.
-    prof: Option<core::cell::RefCell<std::collections::BTreeMap<(usize, u32), (u64, f64)>>>,
+    /// Whether jobs time each dispatch ([`PROFILE`]).
+    prof: bool,
     pool: core::cell::RefCell<BufferPool>,
     staging: core::cell::RefCell<Staging>,
     ring: core::cell::RefCell<Ring>,
@@ -949,14 +980,14 @@ fn loader_candidates() -> Result<(Vec<std::ffi::CString>, bool), VulkanError> {
     Ok((out, false))
 }
 
-/// Dispatches a job times one by one under `DSIG_VK_PROF` (two timestamps each).
+/// Dispatches a job times one by one under `DSIG_VK_PROF` (two timestamps each; [`PROFILE`]).
 const PROF_DISPATCHES: u32 = 1024;
 
 impl Engine {
     /// Timestamp queries a job may write: the kernel timer's two, and two a dispatch under
     /// `DSIG_VK_PROF`.
     fn query_count(&self) -> u32 {
-        if self.prof.is_some() { 2 + 2 * PROF_DISPATCHES } else { 2 }
+        if self.prof { 2 + 2 * PROF_DISPATCHES } else { 2 }
     }
 
     /// Load the Vulkan loader, pick a hardware GPU with `shaderInt64` and a compute queue, and
@@ -1388,7 +1419,7 @@ impl Engine {
             cmd: null_mut(),
             fence: 0,
             query_pool: 0,
-            prof: std::env::var_os("DSIG_VK_PROF").map(|_| core::cell::RefCell::new(std::collections::BTreeMap::new())),
+            prof: profiling_enabled(),
             pool: core::cell::RefCell::new(BufferPool { free: Vec::new(), free_bytes: 0 }),
             staging: core::cell::RefCell::new(Staging { buffer: 0, memory: 0, size: 0, mapped: null_mut(), dirty: 0 }),
             ring: core::cell::RefCell::new(Ring::EMPTY),
@@ -2000,7 +2031,7 @@ impl Engine {
             if self.query_pool != 0 {
                 (f.cmd_reset_query_pool)(cmd, self.query_pool, 0, self.query_count());
             }
-            let profiling = self.prof.is_some() && self.query_pool != 0;
+            let profiling = self.prof && self.query_pool != 0;
             let mut profiled: Vec<(usize, u32)> = Vec::new();
             let barrier = VkMemoryBarrier {
                 s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -2154,7 +2185,7 @@ impl Engine {
                 check("vkGetQueryPoolResults", rc)?;
                 kernel_ns = Some(ts[1].wrapping_sub(ts[0]) as f64 * period);
             }
-            if let (Some(prof), Some(period)) = (&self.prof, self.info.timestamp_period_ns)
+            if let Some(period) = self.info.timestamp_period_ns
                 && !profiled.is_empty()
             {
                 let mut ts = vec![0u64; 2 * profiled.len()];
@@ -2169,7 +2200,8 @@ impl Engine {
                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
                 );
                 check("vkGetQueryPoolResults", rc)?;
-                let mut m = prof.borrow_mut();
+                let mut guard = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+                let m = guard.get_or_insert_with(KernelProfile::new);
                 for (i, key) in profiled.iter().enumerate() {
                     let e = m.entry(*key).or_insert((0, 0.0));
                     e.0 += 1;
@@ -2192,16 +2224,6 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Some(prof) = &self.prof {
-            let m = prof.borrow();
-            let total: f64 = m.values().map(|v| v.1).sum();
-            eprintln!("[vk-prof] {} on {}: {total:.3} ms in {} dispatches", m.len(), self.info.name, m.values().map(|v| v.0).sum::<u64>());
-            let mut rows: Vec<_> = m.iter().collect();
-            rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
-            for ((k, mode), (n, ms)) in rows {
-                eprintln!("[vk-prof] kernel {k:>3} mode {mode:>3}  {n:>7} dispatches  {ms:>10.3} ms");
-            }
-        }
         // SAFETY: handles are destroyed once, children before parents, after the device is idle.
         unsafe {
             let d = self.device;
