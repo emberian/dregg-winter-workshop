@@ -20,10 +20,11 @@ constant), and the pins are fixed words of the same wiring.
 namespace RvLift.Arx
 
 open RvLift RvLift.Isa Dsig.Compiler.Arx
+open Dsig.Compiler.SlabPlan (AVal Outs)
 
 /-- The machine state `s` is what `A` says, given every instance's output words `W`, and its
 output is the first `A.outLen` bytes of `pub`. -/
-structure Desc (e : Elf) (pub : List (BitVec 8)) (W : List (List Word)) (A : AState) (s : State) : Prop where
+structure Desc (e : Elf) (pub : List (BitVec 8)) (W : Outs) (A : AState) (s : State) : Prop where
   running : s.status = .running
   pc : s.pc = A.pc
   regs : ∀ r, s.reg r = (A.reg r).eval W
@@ -32,7 +33,7 @@ structure Desc (e : Elf) (pub : List (BitVec 8)) (W : List (List Word)) (A : ASt
   output : s.output = pub.take A.outLen
 
 section
-variable {e : Elf} {pub : List (BitVec 8)} {W : List (List Word)} {A : AState} {s : State}
+variable {e : Elf} {pub : List (BitVec 8)} {W : Outs} {A : AState} {s : State}
 
 theorem initMem_fun (he : e.imageOk = true) : e.initMem = e.imageByte := funext (initMem_eq e he)
 
@@ -202,16 +203,28 @@ theorem getD_isSome {β : Type} {o : Option β} {d : β} (h : o.isSome = true) :
   cases o <;> simp_all
 
 section
-variable {e : Elf} {pub : List (BitVec 8)} {W : List (List Word)} {A : AState} {s : State}
+variable {e : Elf} {pub : List (BitVec 8)} {W : Outs} {A : AState} {s : State}
+
+theorem getD_range_map {f : Nat → Word} {m q : Nat} (h : q < m) : ((List.range m).map f).getD q 0 = f q := by
+  simp [List.getD_eq_getElem?_getD, h]
+
+/-- A lifted region's condition registers are among its program's outputs (the first ones). -/
+theorem conds_le {cfg : Cfg} {pc : Word} {n : Nat} {dirs : List Bool} {L : Lifted}
+    (hL : lift cfg pc n dirs = some L) : L.fin.conds.size ≤ L.prog.outputs.length := by
+  rw [(lift_prog hL).1]
+  simp only [outputsOf, List.length_append, Array.length_toList]
+  omega
 
 theorem symA_ok (hd : Desc e pub W A s) {L : Lifted} {k : Nat} {y : Sym} {v : AVal}
-    (h : symA L k A y = some v) : L.outVal s (W.getD k []) y = v.eval W := by
+    (h : symA L k A y = some v) : L.outVal s ((List.range L.prog.outputs.length).map (W k)) y = v.eval W := by
   cases y with
   | const c => simp only [symA, Option.some.injEq] at h; subst h; rfl
   | reg i nz =>
     simp only [symA] at h
     split at h
-    · simp only [Option.some.injEq] at h; subst h; rfl
+    · rename_i hi
+      simp only [Option.some.injEq] at h; subst h
+      exact getD_range_map (List.idxOf_lt_length_of_mem hi)
     · cases h
   | init r =>
     simp only [symA, Option.some.injEq] at h; subst h
@@ -228,8 +241,8 @@ theorem inst_sound (he : e.imageOk = true) (hd : Desc e pub W A s) {cfg : Cfg} (
     {pc : Word} {n : Nat} {dirs : List Bool} {L : Lifted} (hL : lift cfg pc n dirs = some L)
     (hc : A.check e cfg L.flat pc = true) {k : Nat} {A' : AState} (hnx : A.next L.flat k = some A')
     {P : List (Nat × Word)} (hp : A.pins L.flat pub = some P) {ls : List AVal} (hls : A.links e cfg.srcs = some ls)
-    {adv : List Word} (hrel : Rel L.prog (ls.map (AVal.eval W)) adv (W.getD k []))
-    (hpin : ∀ q ∈ P, (W.getD k []).getD q.1 0 = q.2) :
+    {adv : List Word} (hrel : Rel L.prog (ls.map (AVal.eval W)) adv ((List.range L.prog.outputs.length).map (W k)))
+    (hpin : ∀ q ∈ P, W k q.1 = q.2) :
     Desc e pub W A' (run n s).2 := by
   have hm := initMem_fun he
   rcases hcs : codeSpan L.fin.pcs with ⟨lo, len⟩
@@ -277,7 +290,8 @@ theorem inst_sound (he : e.imageOk = true) (hd : Desc e pub W A s) {cfg : Cfg} (
   split at hp
   · rename_i hpo
     simp only [Option.some.injEq] at hp; subst hp
-    have hcond : ∀ q < L.fin.conds.size, (W.getD k []).getD q 0 = 1 := fun q hq =>
+    have hcond : ∀ q < L.fin.conds.size, ((List.range L.prog.outputs.length).map (W k)).getD q 0 = 1 :=
+      fun q hq => (getD_range_map (Nat.lt_of_lt_of_le hq (conds_le hL))).trans <|
       hpin (q, 1) (List.mem_append_left _ (List.mem_map.2 ⟨q, List.mem_range.2 hq, rfl⟩))
     obtain ⟨_, a1, a2, a3, a4, a5, a6⟩ := lift_out hL s hd.running (by rw [hd.pc, hpc]) _ adv _ hinp'
       hknown hcode' hrom' hrel hcond
@@ -340,8 +354,9 @@ theorem inst_sound (he : e.imageOk = true) (hd : Desc e pub W A s) {cfg : Cfg} (
           | reg i nz =>
             have hq := hpin (L.prog.outputs.idxOf i, (pub.getD (A.outLen + j) 0).setWidth 64)
               (List.mem_append_right _ (List.mem_filterMap.2 ⟨_, hmem, rfl⟩))
-            show ((W.getD k []).getD (L.prog.outputs.idxOf i) 0).setWidth 8 = _
-            rw [hq, BitVec.setWidth_setWidth_of_le _ (by decide), BitVec.setWidth_eq, hpub]
+            have hi : i ∈ L.prog.outputs := of_decide_eq_true hj
+            show (((List.range L.prog.outputs.length).map (W k)).getD (L.prog.outputs.idxOf i) 0).setWidth 8 = _
+            rw [getD_range_map (List.idxOf_lt_length_of_mem hi), hq, BitVec.setWidth_setWidth_of_le _ (by decide), BitVec.setWidth_eq, hpub]
           | init r => simp at hj
           | off => simp at hj
     · cases hnx
@@ -353,13 +368,14 @@ end
 
 /-- Instance `k`'s words are in its program's relation with its links' values as inputs (`adv k`
 the advice words, `W k` the outputs), and its pinned output words hold. -/
-def InstOk (W adv : List (List Word)) (k : Nat) (x : Inst) : Prop :=
-  Rel x.prog (x.links.map (AVal.eval W)) (adv.getD k []) (W.getD k []) ∧ ∀ q ∈ x.pins, (W.getD k []).getD q.1 0 = q.2
+def InstOk (W : Outs) (adv : List (List Word)) (k : Nat) (x : Inst) : Prop :=
+  Rel x.prog (x.links.map (AVal.eval W)) (adv.getD k []) ((List.range x.prog.outputs.length).map (W k)) ∧
+    ∀ q ∈ x.pins, W k q.1 = q.2
 
 /-- Every instance of the list is `InstOk`. -/
-def AllOk (W adv : List (List Word)) (F : List Inst) : Prop := ∀ j x, F[j]? = some x → InstOk W adv j x
+def AllOk (W : Outs) (adv : List (List Word)) (F : List Inst) : Prop := ∀ j x, F[j]? = some x → InstOk W adv j x
 
-theorem AllOk.prefix {W adv : List (List Word)} {l F : List Inst} (h : l <+: F) (hF : AllOk W adv F) : AllOk W adv l := by
+theorem AllOk.prefix {W : Outs} {adv : List (List Word)} {l F : List Inst} (h : l <+: F) (hF : AllOk W adv F) : AllOk W adv l := by
   obtain ⟨t, rfl⟩ := h
   intro j x hx
   apply hF j x
@@ -386,7 +402,7 @@ theorem expandReps_prefix {e : Elf} {pub : List (BitVec 8)} {gi : Nat} {g : Seg}
       rw [h2, Array.toList_push, List.length_append]; simp; omega
     · cases h
 
-theorem expandReps_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {W adv : List (List Word)}
+theorem expandReps_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {W : Outs} {adv : List (List Word)}
     {gi : Nat} {g : Seg} {cfg : Cfg} (hcode : cfg.code = e.codeWord) (hsrcs : cfg.srcs = g.srcs) {L0 : Lifted}
     (hL : lift cfg g.pc g.n g.dirs = some L0) :
     ∀ (r k : Nat) (A : AState) (acc : Array Inst) {res : Nat × AState × Array Inst},
@@ -409,7 +425,7 @@ theorem expandReps_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8
       rwa [show (r + 1) * g.n = g.n + r * g.n by rw [Nat.succ_mul, Nat.add_comm], run_add]
     · cases h
 
-theorem go_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {W adv : List (List Word)} :
+theorem go_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {W : Outs} {adv : List (List Word)} :
     ∀ (gs : List Seg) (gi k : Nat) (A : AState) (Ls : Array Lifted) (acc : Array Inst)
       {res : Array Lifted × Array Inst × AState},
       expand.go e pub gs gi k A Ls acc = some res → acc.toList.length = k →
@@ -428,7 +444,7 @@ theorem go_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {W ad
     obtain ⟨N, hN⟩ := q2 hall _ hd'
     exact ⟨g.reps * g.n + N, by rw [run_add]; exact hN⟩
 
-theorem init_desc (e : Elf) (pub : List (BitVec 8)) (W : List (List Word)) :
+theorem init_desc (e : Elf) (pub : List (BitVec 8)) (W : Outs) :
     Desc e pub W (AState.init e) (e.initState []) := by
   refine ⟨rfl, rfl, fun r => ?_, rfl, rfl, by simp [AState.init, Elf.initState]⟩
   have hr := r.isLt
@@ -449,7 +465,7 @@ then the machine run from the ELF's initial state halts with exit code `0` and h
 `pub`. -/
 theorem plan_sound {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {plan : List Seg}
     {Ls : Array Lifted} {insts : Array Inst} {Af : AState} (hx : expand e pub plan = some (Ls, insts, Af))
-    (hex : Af.exits e pub = true) (W adv : List (List Word))
+    (hex : Af.exits e pub = true) (W : Outs) (adv : List (List Word))
     (hok : ∀ k (h : k < insts.size), InstOk W adv k insts[k]) :
     ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub := by
   have hall : AllOk W adv insts.toList := by
