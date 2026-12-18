@@ -53,9 +53,6 @@ log() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" >> "$ST/serve.log"; }
 # ---------------------------------------------------------------------------------------------
 hdest() { case $1 in hbox) echo hbox ;; persvati) echo persvati-lan ;; esac; }
 hroot() { case $1 in hbox) echo /home/hbox/lanes/dww-integ ;; persvati) echo /home/ember/mdpool/dww-integ ;; esac; }
-# Build output (cargo targets, per-request binaries): on hbox under /tank (1.1 TB), never on the root
-# disk, which the integrator's targets (181 GB) took under its floor for seven hours on 2026-12-18.
-hout() { case $1 in hbox) echo /tank/lanes/dww-integ/integ ;; persvati) echo /home/ember/mdpool/dww-integ ;; esac; }
 hfloor() { case $1 in hbox) echo 60 ;; persvati) echo 60 ;; esac; }   # GB free on / below which no job starts
 SSHO=(-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
   -o ControlMaster=auto -o "ControlPath=$ST/cm-%h" -o ControlPersist=10m)
@@ -73,15 +70,59 @@ sync_to() { # box dir [source]
     | awk '/^[<>ch*]/{ $1=""; sub(/^ /,""); print }'
 }
 
-# Under the floor (60 GB free on /), no job of the integrator starts on that box: it waits, the
-# verdict's header says so, and the root hears once. Nothing is deleted to make room (ember,
-# 2026-12-17: warm targets stay; a cold rebuild costs far more than the disk).
+# The integrator's own tree on hbox (/home/hbox/lanes/dww-integ, on the root nvme: ember, 2026-12-18:
+# "keep it on /, it's way faster than /tank") stays under TREE_CAP GB. After each batch, and whenever
+# hbox is under its floor, tree_trim removes per-request binaries older than six hours, then, while
+# the tree is over the cap (or, under the floor, until 20 GB above it), whole build directories of its
+# own that no running job of it uses, least costly to rebuild first: target-check, bins, target-web,
+# target-sbf, target-test (the warm test target; the next batch rebuilds it). target-head belongs to
+# lanes' hbox_verdict runs and the source trees stay. Steady state with one test target is about 95 GB
+# (target-test 62, target-head 10, target-check 7, trees 9, the rest small), hence a cap of 110.
+TREE_CAP=110
+tree_trim() { # [force]
+  mkdir "$ST/trim.lock" 2>/dev/null || return 0
+  local out removed
+  out=$(hssh hbox "bash -s -- $(hroot hbox) $TREE_CAP $(hfloor hbox) ${1:-}" < <(cat <<'EOS'
+cd "$1" || exit 1; cap=$2; floor=$3; force=${4:-}
+find bins -mindepth 1 -maxdepth 1 -mmin +360 -exec rm -rf {} + 2>/dev/null
+busy() { local f i; for f in logs/rust/$1*.pid; do [ -e "$f" ] || continue; i=${f%.pid}; [ -f "$i.rc" ] && continue; kill -0 "$(cat "$f")" 2>/dev/null && return 0; done; return 1; }
+total() { timeout 600 du -s --block-size=1G . 2>/dev/null | cut -f1; }
+free() { df -B1G --output=avail / | tail -1 | tr -d ' '; }
+t=$(total)
+for spec in target-check:ck- bins:- target-web:web- target-sbf:sbf- target-test:gb-,gr-,gh-,fg-,hc-; do
+  if [ -n "$force" ]; then [ "$(free)" -ge $((floor + 20)) ] && break; else [ "${t:-0}" -le "$cap" ] && break; fi
+  d=${spec%%:*}; pre=${spec#*:}; [ -d "$d" ] || continue
+  inuse=0; for p in ${pre//,/ }; do [ "$p" != - ] && busy "$p" && inuse=1; done
+  [ "$inuse" = 1 ] && continue
+  sz=$(du -s --block-size=1G "$d" | cut -f1); rm -rf "$d"; echo "removed $d ${sz}G"; t=$(total)
+done
+echo "size ${t:-?}"
+EOS
+) 2>/dev/null)
+  rmdir "$ST/trim.lock"
+  grep -m1 '^size ' <<< "$out" | cut -d' ' -f2 > "$ST/tree-size.hbox"
+  removed=$(grep '^removed ' <<< "$out" | cut -d' ' -f2- | tr '\n' ' ')
+  if [ -n "$removed" ]; then
+    log "tree: removed my own $removed on hbox; my tree is now $(cat "$ST/tree-size.hbox") GB"
+    "$REPO/scripts/board" post integrator all "integrator: cleaned my own build output on hbox ($removed$( [ -n "${1:-}" ] && echo "; hbox was under its 60 GB floor" || echo "; my tree was over its $TREE_CAP GB cap")); my tree is now $(cat "$ST/tree-size.hbox") GB. The next batch rebuilds what it needs." > /dev/null 2>&1
+  fi
+}
+
+# Under the floor (60 GB free on /), no job of the integrator starts on that box. On hbox it first
+# cleans its own tree (tree_trim force, at most once an hour); if that is not enough, it waits, the
+# verdict's header says so, and the root hears once. Nothing that is not the integrator's own is touched.
 disk_wait() { # box
   local h=$1 free
   while :; do
     free=$(hssh "$h" "df -B1G --output=avail / | tail -1" < /dev/null 2>/dev/null | tr -d ' ')
     [ -n "$free" ] && [ "$free" -ge "$(hfloor "$h")" ] && { rm -rf "$ST/disk-low.$h"; return 0; }
     [ -z "$free" ] && { sleep 30; continue; }
+    # under the floor on hbox: my own tree is the first thing to clean (the root reads it in the verdict)
+    if [ "$h" = hbox ] && [ -z "$(find "$ST/trim-forced" -mmin -60 2>/dev/null)" ]; then
+      touch "$ST/trim-forced"; tree_trim force
+      free=$(hssh "$h" "df -B1G --output=avail / | tail -1" < /dev/null 2>/dev/null | tr -d ' ')
+      [ -n "$free" ] && [ "$free" -ge "$(hfloor "$h")" ] && { rm -rf "$ST/disk-low.$h"; return 0; }
+    fi
     if mkdir "$ST/disk-low.$h" 2>/dev/null; then
       local sizes; sizes=$(hssh "$h" "cd $(hroot "$h") && timeout 120 du -s --block-size=1G * 2>/dev/null | sort -rn | head -6 | tr '\n' ' '" < /dev/null)
       log "disk: $h has $free GB free (< $(hfloor "$h")); jobs there wait"
@@ -107,7 +148,7 @@ job_sh() { # box id memcap: the job's environment, slot and memory cap around it
   cat <<EOF
 export PATH=\$HOME/.cargo/bin:\$HOME/.elan/bin:\$HOME/.local/bin:\$HOME/.foundry/bin:\$PATH
 cd ${JOB_DIR:-$R/wt}
-export CARGO_TARGET_DIR=${JOB_TARGET:-$(hout "$h")/target} CARGO_TERM_COLOR=never RUSTC_WRAPPER=\$HOME/.cargo/bin/sccache ${JOB_ENV:-}
+export CARGO_TARGET_DIR=${JOB_TARGET:-$(hroot "$h")/target} CARGO_TERM_COLOR=never RUSTC_WRAPPER=\$HOME/.cargo/bin/sccache ${JOB_ENV:-}
 SWARM_MEM_MAX=$3 ${JOB_SLOT:+\$HOME/.local/bin/swarm-slot --lane integrator --slot $JOB_SLOT --jobs ${JOB_JOBS:-8} }swarm-build bash $R/logs/rust/$2.run
 EOF
 }
@@ -192,7 +233,7 @@ lock_resolve() { # box
   local h=$1 W L before after moved
   W=$(hroot "$h")/wt; L=$(hroot "$h")/logs/rust
   log "lock: resolving Cargo.lock on $h"
-  hssh "$h" "cd $W && flock $W.sync-lock sh -c 'cp Cargo.lock $L/Cargo.lock.before && CARGO_TARGET_DIR=$(hout "$h")/target-misc timeout 600 \$HOME/.cargo/bin/cargo metadata --format-version 1 > /dev/null 2> $L/lock-resolve.err; cp Cargo.lock $L/Cargo.lock.resolved; cp $L/Cargo.lock.before Cargo.lock'" < /dev/null
+  hssh "$h" "cd $W && flock $W.sync-lock sh -c 'cp Cargo.lock $L/Cargo.lock.before && CARGO_TARGET_DIR=$(hroot "$h")/target-misc timeout 600 \$HOME/.cargo/bin/cargo metadata --format-version 1 > /dev/null 2> $L/lock-resolve.err; cp Cargo.lock $L/Cargo.lock.resolved; cp $L/Cargo.lock.before Cargo.lock'" < /dev/null
   hssh "$h" "cat $L/Cargo.lock.resolved" < /dev/null > "$ST/Cargo.lock.resolved"
   hssh "$h" "cat $L/Cargo.lock.before" < /dev/null > "$ST/Cargo.lock.before"
   cmp -s "$ST/Cargo.lock.before" "$ST/Cargo.lock.resolved" && { log "lock: nothing to add"; return; }
@@ -434,7 +475,7 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
   }
   # One test target, every group one after the other at 16 jobs: two targets in parallel built
   # every shared crate (dsig-slab, panzk-zkvm and their dependencies) twice and took 148 GB.
-  build_family all "$(hout hbox)/target-test"
+  build_family all "$(hroot hbox)/target-test"
   rm -f "$ST/groups.order.$cyc"
 }
 
@@ -483,7 +524,7 @@ bin_out() { # gid cycle kid
   local gid=$1 cyc=$2 kid=$3 h line lane crate dir rel d pd exes
   h=$(cat "$ST/buildhost.$kid"); line=$(gget "$gid" line); lane=${line%%	*}; crate=$(cut -f2 <<< "$line")
   case "$crate" in path:*) rel=${crate#path:} ;; *) rel=$(crate_dir_rel "$crate") ;; esac
-  d=$(hout "$h")/bins/$lane-$cyc-${gid:0:6}; pd=$(hout persvati)/bins/$lane-$cyc-${gid:0:6}
+  d=$(hroot "$h")/bins/$lane-$cyc-${gid:0:6}; pd=$(hroot persvati)/bins/$lane-$cyc-${gid:0:6}
   exes=$(tr '\n' ' ' < "$ST/exes.$kid")
   if hssh "$h" "mkdir -p $d && cp $exes $d/" < /dev/null \
     && { [ "$h" = persvati ] || hssh "$h" "tar -C $d -cf - ." < /dev/null | hssh persvati "mkdir -p $pd && tar -C $pd -xf -"; }; then
@@ -568,7 +609,7 @@ sbf_build() { # cycle
   # declare the workspace's rust 1.99.1, above the platform tools' 1.89). weth-transfer-rs (a
   # standalone workspace, the Rust twin the Lean sBPF WETH program is compared with) and voice-cell-rs
   # (the same for the voice cell) are SBPFv3 too.
-  JOB_SLOT=integ-sbf JOB_JOBS=4 JOB_TARGET=$(hout hbox)/target-sbf JOB_ENV=CARGO_BUILD_JOBS=4 rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute qsag/crates/qsag-solana-sbf dreggference/crates/weth-transfer-rs dreggference/crates/voice-cell-rs; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x= && case \$m in qsag/*) x=\"--arch v3 -- --locked --ignore-rust-version\" ;; */weth-transfer-rs|*/voice-cell-rs) x=\"--arch v3 -- --locked\" ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
+  JOB_SLOT=integ-sbf JOB_JOBS=4 JOB_TARGET=$(hroot hbox)/target-sbf JOB_ENV=CARGO_BUILD_JOBS=4 rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute qsag/crates/qsag-solana-sbf dreggference/crates/weth-transfer-rs dreggference/crates/voice-cell-rs; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x= && case \$m in qsag/*) x=\"--arch v3 -- --locked --ignore-rust-version\" ;; */weth-transfer-rs|*/voice-cell-rs) x=\"--arch v3 -- --locked\" ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
   echo "$( [ "$RC" = 0 ] && echo green || echo "red ($(grep -m1 '^failed:' "$ST/logs/sbf-$1.log"))" ) $1 $ST/logs/sbf-$1.log" > "$ST/sbf.txt"
 }
 
@@ -581,7 +622,7 @@ web_build() {
   local R id; R=$(hroot hbox); id=web-$(date +%Y%m%d-%H%M%S)
   mkdir "$ST/web.lock" 2>/dev/null || return 0
   sync_to hbox "$R/web-src" > /dev/null
-  JOB_SLOT=integ-web JOB_JOBS=2 JOB_DIR=$R/web-src/dreggference/web JOB_TARGET=$(hout hbox)/target-web rjob hbox "$id" 24G 2h \
+  JOB_SLOT=integ-web JOB_JOBS=2 JOB_DIR=$R/web-src/dreggference/web JOB_TARGET=$(hroot hbox)/target-web rjob hbox "$id" 24G 2h \
     bash -c 'bash scripts/build-wasm.sh && bash scripts/build-explorer.sh && sh buyer-wasm/build.sh'
   if [ "$RC" = 0 ]; then
     rsync -rc --include '*.wasm' --include confidential-buyer.json --include 'finality/***' --exclude '*' \
@@ -595,7 +636,7 @@ web_build() {
 
 fast_gate() { # cycle: scripts/fast_gate.sh on hbox
   local id=fg-$1
-  JOB_SLOT=integ-fastgate JOB_TARGET=$(hout hbox)/target-test JOB_ENV="$TEST_ENV $RUN_ENV" rjob hbox "$id" 24G 1h bash scripts/fast_gate.sh
+  JOB_SLOT=integ-fastgate JOB_TARGET=$(hroot hbox)/target-test JOB_ENV="$TEST_ENV $RUN_ENV" rjob hbox "$id" 24G 1h bash scripts/fast_gate.sh
   { echo "$( [ "$RC" = 0 ] && echo green || echo red ) $1 $ST/logs/$id.log"; grep -E '^FAIL' "$ST/logs/$id.log"; } > "$ST/fastgate.txt"
 }
 
@@ -655,14 +696,14 @@ box_status() {
   for h in hbox persvati; do
     # The shared sccache server runs outside every job's cgroup (lanes on the box use it too), and
     # per-request binaries older than a day go.
-    hssh "$h" "SCCACHE_IDLE_TIMEOUT=0 \$HOME/.cargo/bin/sccache --start-server > /dev/null 2>&1; find $(hout "$h")/bins -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + 2>/dev/null" < /dev/null > /dev/null 2>&1
+    hssh "$h" "SCCACHE_IDLE_TIMEOUT=0 \$HOME/.cargo/bin/sccache --start-server > /dev/null 2>&1; find $(hroot "$h")/bins -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + 2>/dev/null" < /dev/null > /dev/null 2>&1
     read -r l f < <(hssh "$h" "cut -d' ' -f1 /proc/loadavg; df -B1G --output=avail / | tail -1" < /dev/null 2>/dev/null | tr '\n' ' ')
     top=""
     if [ -n "$l" ] && [ "${l%%.*}" -ge 48 ]; then
       top=$(hssh "$h" "find /proc -mindepth 2 -maxdepth 2 -name cwd -printf '%l\n' 2>/dev/null | sed -nE 's#^/(tank/lanes|home/hbox/lanes|home/ember/mdpool)/([^/]+).*#\2#p' | sort | uniq -c | sort -rn | head -3" < /dev/null 2>/dev/null \
         | awk '{printf "%s%s %s", (NR > 1 ? ", " : ""), $2, $1}')
     fi
-    echo "$h load ${l:-?} on 24 threads${top:+ (most processes: $top)}, ${f:-?} GB free on /$( [ -n "$f" ] && [ "$f" -lt 60 ] && echo ' (UNDER 60 GB: clean your own build output)')"
+    echo "$h load ${l:-?} on 24 threads${top:+ (most processes: $top)}, ${f:-?} GB free on /$( [ "$h" = hbox ] && [ -s "$ST/tree-size.hbox" ] && echo " (my tree $(cat "$ST/tree-size.hbox") GB, cap $TREE_CAP)")$( [ -n "$f" ] && [ "$f" -lt 60 ] && echo ' (UNDER 60 GB: clean your own build output)')"
   done > "$ST/boxes.txt.new"
   mv "$ST/boxes.txt.new" "$ST/boxes.txt"
 }
@@ -742,7 +783,7 @@ head_export() { # sha
 # attributed (head_attrib).
 head_check() { # cycle sha
   local id=hc-$1
-  JOB_SLOT=integ-build JOB_JOBS=16 JOB_TARGET=$(hout hbox)/target-test JOB_ENV=$TEST_ENV rjob hbox "$id" 16G 1h \
+  JOB_SLOT=integ-build JOB_JOBS=16 JOB_TARGET=$(hroot hbox)/target-test JOB_ENV=$TEST_ENV rjob hbox "$id" 16G 1h \
     cargo check --locked --workspace --all-targets --keep-going --message-format=short
   echo "$id" > "$ST/head-check-id"; echo "$RC" > "$ST/head-check-rc"
   head_attrib "$2" "$ST/logs/$id.log"
@@ -836,6 +877,7 @@ converge() { # the test loop, on hbox, over the committed tree: HEAD with the Ma
     echo "$cyc $(( $(date +%s) - t0 )) $sha" > "$ST/slow-batch.info"
     write_verdict
     touch "$ST/cycle-done"; echo "$cyc $(( $(date +%s) - t0 ))" >> "$ST/cycles.log"
+    progress "$cyc" "measuring my hbox tree"; tree_trim
     progress "$cyc" "done in $(( $(date +%s) - t0 )) s"
     rm -f "$ST"/changed.used.20* "$ST"/affected.20* 2>/dev/null
   done
@@ -1087,7 +1129,7 @@ check_request() { # from crate target withs
     sync_to hbox "$(hroot hbox)/wt-check" "$tdir" > /dev/null
     c="cargo check --locked --message-format=short -p $crate $sel"   # crate and deps: validated member names
     [ -n "$deps" ] && c="$c && cargo check --locked --message-format=short --keep-going $deps --lib"
-    JOB_DIR=$(hroot hbox)/wt-check JOB_SLOT=integ-checkreq JOB_JOBS=12 JOB_TARGET=$(hout hbox)/target-check rjob hbox "$id" 16G 30m bash -c "$c"
+    JOB_DIR=$(hroot hbox)/wt-check JOB_SLOT=integ-checkreq JOB_JOBS=12 JOB_TARGET=$(hroot hbox)/target-check rjob hbox "$id" 16G 30m bash -c "$c"
   }
   rmdir "$ST/check.lock"
   errs=$(errors_of "$ST/logs/$id.log"); n=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: error' <<< "$errs")
