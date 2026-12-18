@@ -7,7 +7,7 @@
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsAffine.lean": "f2a306b5cb9af080ba3607b5277a0ea581565b08d587d45d55784de60670e2ae",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsPlan.lean": "3e1797afa1382bdf99bda0835f2b69a8a601e543f279c18323ae5ed624ccf3ec",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsShipped.lean": "aa92dadc726323a263a63b070472fd6766916e4a1fea79b4775bff4b6b67e95e",
-    "dsig-v2/lean/Dsig/ConcreteSecurity/BinZkPlan.lean": "b52952fa68d123605956ab2746ac04987333c969ee4df3790b8c637b32d717cd",
+    "dsig-v2/lean/Dsig/ConcreteSecurity/BinZkPlan.lean": "71a19ce35163da9eae8d230784692c095205e07a11a9724cb1637bb6b17395ab",
     "dsig-v2/lean/Dsig/Crypto/OpeningMask.lean": "6c4e74e1517797982c980f3ab50f4f7a8391f7ccf0606eac9702d58e747e48f0",
     "dsig-v2/lean/Dsig/Crypto/OpeningPads.lean": "cb52789491c17a07c6c72c8c2d624f6e143b6836c253124841757ec739cb2058",
     "dsig-v2/lean/Dsig/Curves/Core.lean": "f95c9b04d5dedd623eed0c382ebc7a2cd54dc75e343d36b5816226bcb667443b",

@@ -16,7 +16,7 @@ unique-decoding radius of their rate `2^-R` (`R = 3`). Their profiles (`BinZkPro
 
 `Row.rbr` is the round-by-round error of `accounting::hiding_rbr`: `t` queries at the
 unique-decoding radius, each passed with probability at most `(1 + rho)/2 = (2^R + 1)/2^(R+1)`,
-`credit` grinding bits, and the proximity term `2^mcaLog / |E|`, `|E| = 2^320` (`[BCIKS20]`
+`credit` grinding bits, and the proximity term `2^mcaLog / |E|`, `|E| = 2^fieldBits` (`[BCIKS20]`
 Theorem 1.4 for the codeword length times the combination's degree). `Row.meets` is
 `accounting::hiding_meets` with the transparent table's crediting rule (`BinPcsPlan.Row.credit`):
 the QROM envelope `Dsig.Spine.qromEnvelopeAt` with `⌊powBits / 2⌋` grinding bits credited
@@ -63,11 +63,14 @@ structure Target where
   classicalBits : Nat
   digestBits : Nat
   powBits : Nat
+  /-- The challenge field's width (`Dsig.BinField.ChallengeField`): `320` for both profiles until
+  the switch commit moves Everyday80 to `192`. -/
+  fieldBits : Nat
   deriving DecidableEq, Repr
 
 def Profile.target : Profile → Target
-  | .everyday80 => ⟨80, 40, 104, 256, 20⟩
-  | .standard128 => ⟨128, 64, 200, 384, 20⟩
+  | .everyday80 => ⟨80, 40, 104, 256, 20, 320⟩
+  | .standard128 => ⟨128, 64, 200, 384, 20, 320⟩
 
 /-- The rate exponent of both openings: `rho = 1/8`. -/
 def logInvRate : Nat := 3
@@ -76,10 +79,11 @@ def logInvRate : Nat := 3
 def ligeroMcaLog : Nat := 20 + 5
 def ligeroRounds : Nat := 64
 
-/-- `((2^R + 1)/2^(R+1))^t 2^-credit + 2^mcaLog / 2^320` (`accounting::hiding_rbr`). -/
-def hidingRbr (queries credit mcaLog : Nat) : Frac :=
+/-- `((2^R + 1)/2^(R+1))^t 2^-credit + 2^mcaLog / 2^bits` (`accounting::hiding_rbr`), `bits` the
+challenge field's width. -/
+def hidingRbr (bits queries credit mcaLog : Nat) : Frac :=
   ⟨(2 ^ logInvRate + 1) ^ queries, 2 ^ ((logInvRate + 1) * queries + credit), Nat.pow_pos (by decide)⟩ +
-    ⟨2 ^ mcaLog, 2 ^ 320, Nat.pow_pos (by decide)⟩
+    ⟨2 ^ mcaLog, 2 ^ bits, Nat.pow_pos (by decide)⟩
 
 /-- Which opening a row is: ZK-Ligero, or a ZK-BaseFold schedule (first fold `f0`, message size
 `2^m`, the folds, the final size and the pad size `2^padVars`). -/
@@ -115,11 +119,11 @@ def rounds (r : Row) : Nat :=
 /-- The QROM error, `⌊powBits / 2⌋` grinding bits credited. -/
 def qromError (r : Row) : Frac :=
   qromEnvelopeAt r.target.logQromQueries r.rounds r.target.digestBits
-    (hidingRbr r.queries (r.target.powBits / 2) r.mcaLog)
+    (hidingRbr r.target.fieldBits r.queries (r.target.powBits / 2) r.mcaLog)
 
 /-- The classical error, all `powBits` credited. -/
 def classicalError (r : Row) : Frac :=
-  classicalEnvelopeAt r.target.digestBits (hidingRbr r.queries r.target.powBits r.mcaLog)
+  classicalEnvelopeAt r.target.digestBits (hidingRbr r.target.fieldBits r.queries r.target.powBits r.mcaLog)
 
 /-- The target at the row's count (`accounting::hiding_meets`). -/
 def levelOk (r : Row) : Bool :=
@@ -187,7 +191,7 @@ theorem ligero_standard128_at_297_misses :
 /-- Crediting all 20 grinding bits against the quantum adversary, 297 queries would have passed
 the QROM envelope: the shipped count's error was the crediting, not the arithmetic. -/
 theorem ligero_standard128_297_full_credit :
-    qromEnvelopeAt 64 ligeroRounds 384 (hidingRbr 297 20 ligeroMcaLog) ≤ Frac.twoNeg 128 := by
+    qromEnvelopeAt 64 ligeroRounds 384 (hidingRbr 320 297 20 ligeroMcaLog) ≤ Frac.twoNeg 128 := by
   decide +kernel
 
 #assert_std_axioms Row.qromError_le_of_meets Row.classicalError_le_of_meets
