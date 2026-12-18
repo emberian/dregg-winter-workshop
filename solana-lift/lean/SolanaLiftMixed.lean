@@ -1,5 +1,6 @@
 import SolanaLift.Path.RunDump
 import SolanaLift.Path.RunLift
+import SolanaLift.Path.Bridge
 import SolanaLift.Path.Shape
 import PanZk.Zkvm.LaneBytes
 
@@ -168,6 +169,27 @@ def liftOne (d : RunDump.Run) : ExceptT String IO Lifted := do
   let known := lay.known
   for (j, v) in known do
     unless space.get! j == v do throw s!"known byte {j} is {space.get! j}, the layout gives {v}"
+  -- The template facts `executeTxn_of_failLane` takes, on the record the runtime made: its
+  -- regions are `Shape.mapped` of the layout with the record's writability of each data region,
+  -- their reserved ranges are consecutive from 0 (`serialize_mapped`), and its registers are
+  -- the runtime's entry registers with r2 the instruction data's address or 0 (`r2Of`).
+  let W : Nat → Bool := fun k =>
+    ((sh.regions.find? (·.off == lay.recStart k + 88)).map (·.writable)).getD false
+  unless sh.regions == lay.mapped W do
+    throw s!"the regions are not the layout's mapped regions: {reprStr (sh.regions.toList.take 4)} against {reprStr ((lay.mapped W).toList.take 4)}"
+  unless sh.ok lay.size do throw "the shape is not ok on the layout's size"
+  for i in [0:d.input.size] do
+    let r := d.input[i]!
+    if i == 0 then
+      unless r.off == 0 do throw "the first region is not at offset 0"
+    else
+      let p := d.input[i - 1]!
+      unless r.off == p.off + p.reserved do throw s!"region {i} does not start where region {i - 1}'s reserved range ends"
+    unless r.data.size ≤ r.reserved do throw s!"region {i} holds more than its reserved range"
+  let r2 := UInt64.ofNat (Svm.inputRegionStart.toNat + lay.ixOff)
+  unless sh.regs == entryRegs r2 || sh.regs == entryRegs 0 do
+    throw s!"the entry registers {sh.regs} are not the runtime's"
+  unless sh.stack ≤ Svm.stackMax do throw "the stack is larger than the runtime's"
   let cx := runCtx image prog sh known
   let σ0 := runSt prog sh []
   let budget := d.cu
@@ -224,6 +246,7 @@ def liftMain (files : List String) (outDir : Option String) : IO UInt32 := do
     | .ok L =>
       let P := L.P
       IO.println s!"{f}: sBPF v{d.version}, {d.input.size} input regions, {L.known.length} known bytes, {L.final.steps} instructions, {L.conds.length} conditions, units {L.final.used}, register 0 = {eStr (L.final.regs[0]!)} ({d.r0})"
+      IO.println s!"  template facts of executeTxn_of_failLane hold on the record: regions = Shape.mapped of the layout ({L.sh.regions.size} regions, {L.space.size} bytes), reserved ranges consecutive from 0, entry registers r2 = {L.sh.regs[2]!}"
       lifted := lifted.push L
   let some L := lifted[0]? | IO.println "no runs"; return 1
   let P := L.P
