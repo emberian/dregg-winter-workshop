@@ -193,7 +193,7 @@ def message (kind slot : Nat) (payload : Bytes) : Bytes := [kind.toUInt8] ++ le6
 
 /-- **The receiver's check of one vote** under the epoch key `seed ++ root`. A full vote's
 signature is `leaf, counter, v chain values, height path nodes`; a zero-bit vote's is
-`leaf, 0, secret, path`. -/
+`leaf, 0, secret, path`, its counter field zero so that each zero-bit vote has one encoding. -/
 def verify (p : Params) (ks : Kinds) (msg key sig : Bytes) : Bool :=
   let seed := key.take p.n
   let root := key.drop p.n
@@ -205,7 +205,7 @@ def verify (p : Params) (ks : Kinds) (msg key sig : Bytes) : Bool :=
   decide (key.length = 2 * p.n ∧ msg.length ≥ 9 ∧ kind < p.keysPerSlot ∧
       leaf = leafOf p slot kind ∧ leaf < 2 ^ p.height) &&
     if ks.zeroBit kind then
-      decide (msg.length = 9 ∧ sig.length = 8 + (1 + p.height) * p.n ∧
+      decide (msg.length = 9 ∧ counter = 0 ∧ sig.length = 8 + (1 + p.height) * p.n ∧
         climb p seed 0 leaf (zeroLeaf p seed leaf (body.take p.n)) (chunks p.n p.height (body.drop p.n)) = root)
     else
       let ds := digits p (digest p seed root msg counter)
