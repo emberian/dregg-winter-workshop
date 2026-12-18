@@ -194,6 +194,52 @@ impl UnifiedStepSpec {
         self.max_word_outer_vars().max(self.max_be_outer_vars())
     }
 
+    /// Print the size of each rule family under `DSIG_SLAB_TRACE`, beside the phase laps of
+    /// [`UnifiedStepCo`]: per segment, the word regions' and extension regions' rows and outer
+    /// points (the outer zero-check's terms), and per pair of segments the word pairs and
+    /// triples the link rules weigh.
+    pub fn trace_families(&self, layout: &Layout) {
+        use std::collections::BTreeMap;
+        let name = |s: SegId| layout.segment(s).name.clone();
+        let mut words: BTreeMap<String, [usize; 3]> = BTreeMap::new();
+        for r in &self.word_regions {
+            let e = words.entry(name(r.seg)).or_default();
+            *e = [e[0] + 1, e[1] + r.rows.len(), e[2] + (1usize << r.outer_vars())];
+        }
+        let mut exts: BTreeMap<String, [usize; 3]> = BTreeMap::new();
+        for r in &self.binext_regions {
+            let e = exts.entry(name(r.seg)).or_default();
+            *e = [e[0] + 1, e[1] + r.rows.len(), e[2] + (1usize << r.outer_vars())];
+        }
+        let mut links: BTreeMap<String, [usize; 2]> = BTreeMap::new();
+        for r in &self.link_ranges {
+            let e = links.entry(format!("{}->{}", name(r.src_seg), name(r.dst_seg))).or_default();
+            *e = [e[0] + 1, e[1] + r.count * r.word_pairs.len()];
+        }
+        for r in &self.link_triples {
+            let e = links.entry(format!("{}^{}->{}", name(r.a_seg), name(r.b_seg), name(r.c_seg))).or_default();
+            *e = [e[0] + 1, e[1] + r.count * r.word_triples.len()];
+        }
+        let fmt3 = |m: &BTreeMap<String, [usize; 3]>| {
+            m.iter().map(|(k, [n, rows, pts])| format!("{k}: {n} regions {rows} rows {pts} points")).collect::<Vec<_>>().join("; ")
+        };
+        eprintln!("[uni] families: word regions {{{}}}", fmt3(&words));
+        eprintln!("[uni] families: extension regions {{{}}}", fmt3(&exts));
+        eprintln!(
+            "[uni] families: links (rules, word pairs or triples) {{{}}}",
+            links.iter().map(|(k, [n, w])| format!("{k}: {n} {w}")).collect::<Vec<_>>().join("; ")
+        );
+        eprintln!(
+            "[uni] families: dynamic positions {}, transcript calls {}, shout {}, Frobenius GKR {}, FFT GKR {}, squeeze {}",
+            self.dynamic_positions.len(),
+            self.transcript.as_ref().map_or(0, |t| t.t_calls),
+            self.bshout.is_some(),
+            self.ring_frob.is_some(),
+            self.fft_gkr.is_some(),
+            self.squeeze.is_some(),
+        );
+    }
+
     /// Evaluation of the fixed copy and XOR incidence matrix. Excludes
     /// the low-bit equality factor, dynamic pins and outer link scale.
     pub(crate) fn link_weight(
@@ -964,6 +1010,9 @@ impl<'a> UnifiedStepCo<'a> {
     /// rounds and recorded, then the record is bound at those rounds' point.
     fn prove_tx(&self, table: &Bits<'_>, tx: &mut Tx<'_>) -> Result<(UnifiedStepProof, Vec<Claim>), UnifiedError> {
         assert_eq!(table.words.len()*64,1usize<<table.layout.bit_vars());
+        if dsig_slab::slab::trace_enabled() {
+            self.spec.trace_families(table.layout);
+        }
         let mut phase = dsig_slab::slab::PhaseTimer::start();
         let sent = self.prove_messages(table, tx)?;
         phase.lap("uni/messages");
@@ -1061,6 +1110,7 @@ impl<'a> UnifiedStepCo<'a> {
                 }
                 [aw, bw, cw]
             });
+            phase.lap("uni/messages/row values: word regions");
 
             let active_be = par::map_range(k_be, 1, |m| {
                 let reg = &self.spec.binext_regions[m];
@@ -1083,7 +1133,7 @@ impl<'a> UnifiedStepCo<'a> {
                 [a, b, c]
             });
 
-            phase.lap("uni/messages/row values");
+            phase.lap("uni/messages/row values: binext regions");
             let (rounds, point, mut word_finals) =
                 dsig_slab::word_ops::prove_mixed_zerocheck_in(&tau, alpha, packed_w, active_be, LABEL_UNI_OUTER, tx);
             phase.lap("uni/messages/outer zero-check");
