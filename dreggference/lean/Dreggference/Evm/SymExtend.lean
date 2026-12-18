@@ -151,7 +151,12 @@ theorem callStep_extend {ev : Option Steps} {σ σ' : SymState} {op : MessageOp}
   · rename_i args rest ht
     rw [takeN_append_eq ext ht]
     have := takeN_length ht
-    split at h <;> (try cases h) <;> (try split) <;> simp_all <;> omega
+    dsimp only
+    split at h
+    · split at h <;> cases h <;> simp_all [callRStep] <;> omega
+    · cases h
+      simp_all [callRStep]; omega
+    · cases h
 
 /-- **A creation** below which the stack has the words `ext`. -/
 theorem createStep_extend {σ σ' : SymState} {op : MessageOp} {m : Nat}

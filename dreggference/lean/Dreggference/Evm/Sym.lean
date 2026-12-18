@@ -1295,12 +1295,27 @@ def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
           else stuck .stack
       | none, none, none, none => stuck .outside
 
-/-- A message call whose four memory operands are literal: the `call` node, and the state after
-it. The status word is the next observation `i`, the return data is the call's (`Env.rd i`), the
-memory grows over the input and output ranges, and the first `n` bytes of the return data are
-written to the output range: in `exec` the whole range (the node is `off` where the return data is
-shorter), in `trace` the length of the return data after the call in the execution. After it
-`SLOAD` is an observation (`called`). -/
+/-- A message call over the memory ranges at the operands `io il oo ol`: the `callR` node, and
+the state after it. The status word is the next observation `i`, the return data is the call's
+(`Env.rd i`), the memory grows over the input and output ranges, and what the call writes to its
+output range is its return data's bytes, at most the output length (`Src.out`): exact for every
+length of the return data. After it `SLOAD` is an observation (`called`). -/
+def callRStep (σ : SymState) (op : MessageOp) (args rest : List Expr) (io il oo ol : Expr) :
+    (Tree → Tree) × SymState :=
+  let i := σ.obs
+  (.callR op args σ.msize σ.mem i,
+    { σ with pc := σ.pc + 1, stack := .obs i :: rest, obs := i + 1, rd := some i, called := true
+             msize := (σ.msize.growR io il).growR oo ol
+             mem := .copy σ.mem oo (.out i) (.lit 0) ol })
+
+/-- A message call. With the four memory operands literal, in `trace` it is the `call` node: the
+status word is the next observation `i`, the return data is the call's (`Env.rd i`), the memory
+grows over the input and output ranges, and the first `n` bytes of the return data are written to
+the output range, `n` the length the call writes in the execution. In `exec` the literal form is
+taken only for an empty output range (`n = 0` whatever the return data); any other call is
+`callRStep`, whose output write is exact for every length of the return data, so a template
+describes a callee that returns fewer bytes than the output length (a token whose `transfer`
+returns nothing). After it `SLOAD` is an observation (`called`). -/
 def callStep (ev : Option Steps) (σ : SymState) (op : MessageOp) (m : Nat) :
     Except Stuck ((Tree → Tree) × SymState) :=
   let stuck : Stuck.Why → Except Stuck ((Tree → Tree) × SymState) :=
@@ -1310,20 +1325,17 @@ def callStep (ev : Option Steps) (σ : SymState) (op : MessageOp) (m : Nat) :
   | some (args, rest) =>
     match args.drop (m - 4) with
     | [io, .lit is, oo, .lit os] =>
-      let i := σ.obs
-      let n : Nat := match ev with
-        | none => os % W
-        | some f => min (os % W) (f.rdsize i)
-      .ok (.call op args σ.msize (readAt σ.mem io (is % W)) i n,
-        { σ with pc := σ.pc + 1, stack := .obs i :: rest, obs := i + 1, rd := some i, called := true
-                 msize := σ.msize.grows [(io, is % W), (oo, os % W)]
-                 mem := if n = 0 then σ.mem else σ.mem.put oo (.rd i 0 n .nil) })
-    | [io, il, oo, ol] =>
-      let i := σ.obs
-      .ok (.callR op args σ.msize σ.mem i,
-        { σ with pc := σ.pc + 1, stack := .obs i :: rest, obs := i + 1, rd := some i, called := true
-                 msize := (σ.msize.growR io il).growR oo ol
-                 mem := .copy σ.mem oo (.out i) (.lit 0) ol })
+      if ev.isNone ∧ os % W ≠ 0 then .ok (callRStep σ op args rest io (.lit is) oo (.lit os))
+      else
+        let i := σ.obs
+        let n : Nat := match ev with
+          | none => os % W
+          | some f => min (os % W) (f.rdsize i)
+        .ok (.call op args σ.msize (readAt σ.mem io (is % W)) i n,
+          { σ with pc := σ.pc + 1, stack := .obs i :: rest, obs := i + 1, rd := some i, called := true
+                   msize := σ.msize.grows [(io, is % W), (oo, os % W)]
+                   mem := if n = 0 then σ.mem else σ.mem.put oo (.rd i 0 n .nil) })
+    | [io, il, oo, ol] => .ok (callRStep σ op args rest io il oo ol)
     | _ => stuck .stack
 
 /-- A creation (`CREATE`, `CREATE2`) whose init code range is literal: the `call` node with the
