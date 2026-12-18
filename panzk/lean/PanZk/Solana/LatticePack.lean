@@ -2,6 +2,7 @@ import PanZk.Solana.Blake3Tree
 import PanZk.Solana.Blake3Arx
 import PanZk.Passkey.Sha256Slab
 import Dsig.Compiler.SlabCallArx
+import Dsig.Compiler.SlabRun
 
 /-!
 # Lattice coordinates four to a word
@@ -12,25 +13,24 @@ write exactly that layout when they run as packed calls (`Dsig.Compiler.SlabCall
 32-bit values a word): output word `j` of root block `t` holds output values `2 j`, `2 j + 1`, so
 its four lanes are coordinates `32 t + 4 j .. 32 t + 4 j + 3` (`pinst`, `pinst_lanes`).
 
-Adding a term to an accumulator is a carry row and a sum row per word (`laneRows`): the carry
-word `c` with the carry-in `L = sll16 (c, 1) ⊕ cin` (`c` shifted by one within each 16-bit lane,
-`cin = 0` to add, `0x0001000100010001` to subtract the complement) and the sum `s = x ⊕ acc ⊕ L`.
-The lane shift drops each lane's carry out, so each lane adds modulo `2^16` (`lane_bits`,
-`laneCarry_sound`, `laneRows_sound`). A sum need not be committed: the next term's carry row can
-read it as its accumulator operand, the linear form `x ⊕ acc ⊕ L` (`Acc.pend`), so a term whose sum
-is left open costs one row and one word per word. The `256` words of one term are one uniform row
-block of `256` instances, every port of stride `1` but the committed accumulator's (`laneBlock`,
-`laneBlock_sound`).
+Adding a term to an accumulator is one row per word and no carry word (`laneRow`, Binary Jolt's
+adder, `SlabCall.laddRow`): with the sum `s`, the carry into every bit is the linear form
+`L = x ⊕ acc ⊕ s`, and one AND row `(sll16 (x ⊕ s) ∧ sll16 (acc ⊕ s)) ⊕ sll16 L ⊕ L ⊕ cin = 0`
+(`sll16` shifting by one within each 16-bit lane; `cin = 0` to add, `x` complemented and
+`cin = 0x0001000100010001` to subtract) says that each bit's carry in is the carry out of the bit
+below and each lane's first carry in is `cin`. So each lane adds modulo `2^16` (`lane_bits`,
+`laddWord_lane`, `laneRow_sound`). The `256` words of one term are one uniform row block of `256`
+instances, every port of stride `1` but the accumulator's (`laneBlock`, `laneBlock_sound`).
 
-Value functions, for a trace built from values (`laneCarry`, `laneSum`): the carry and sum words
-of the lane-wise sum `a + x + cin`, on which the rows hold (`laneRows_complete`,
-`laneBlock_complete`).
+The value function, for a trace built from values: the sum word `laneSum`, on which the row holds
+(`laneRow_complete`, `laneBlock_complete`).
 -/
 
 namespace PanZk.Solana.LatticePack
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
-open Dsig.Compiler.SlabCall (unpackList)
+open Dsig.Compiler.SlabCall (unpackList laddRow laddWord laddIn ladd_unique ladd_complete lane16Ones
+  lane16Ones_getLsbD mcWord mcWord_bit mcBit_ladd laddIn_zero laddIn_succ)
 open PanZk.Passkey.Sha256Slab (u wd andRow_eq)
 open PanZk.Solana.Blake3
 
@@ -101,49 +101,30 @@ theorem laneMask_bit : ∀ i, i < 64 → laneMask.getLsbD i = decide (i % 16 ≠
 
 theorem laneOnes_bit : ∀ i, i < 64 → laneOnes.getLsbD i = decide (i % 16 = 0) := by decide
 
-/-- The operand: the term (`add`), or its complement. -/
-def laneX (add : Bool) (x : SlabLin) : SlabLin := if add then x else x.not
+/-- The constant the term is xored with: `0` to add, all ones to subtract its complement. -/
+def laneK (add : Bool) : BitVec 64 := if add then 0#64 else BitVec.allOnes 64
 
 /-- The carry-in word: `0` to add, a one in every lane to subtract. -/
 def laneCin (add : Bool) : BitVec 64 := if add then 0#64 else laneOnes
 
-/-- The carry into every bit from the carries `c`: `c` shifted by one within each lane, and `cin`. -/
-def laneL (add : Bool) (c : Nat) : SlabLin :=
-  (SlabLin.shift c (.sll16 1)).xor (SlabLin.const (laneCin add))
-
-/-- The sum of the accumulator operand `a` and the term `x` (or `a - x`), lane by lane, as a
-linear form of `a`, `x` and the carries `c`. -/
-def laneSumLin (add : Bool) (a x : SlabLin) (c : Nat) : SlabLin := ((laneX add x).xor a).xor (laneL add c)
-
-/-- The carry row: `c` holds the carries of `a + x` (or `a + ~x + 1`) lane by lane. -/
-def laneCarryRow (add : Bool) (a x : SlabLin) (c : Nat) : SlabAndRow :=
-  ⟨(laneX add x).xor (laneL add c), a.xor (laneL add c), (wd c).xor (laneL add c)⟩
-
-/-- `s` holds `a + x` (`add`) or `a - x` lane by lane, with carry word `c`: the carry row and the
-sum row. -/
-def laneRows (add : Bool) (a x : SlabLin) (c s : Nat) : List SlabAndRow :=
-  [laneCarryRow add a x c, SlabAndRow.eqLin (wd s) (laneSumLin add a x c)]
-
 /-- The lane-wise operand: `x`, or its complement. -/
 def laneXv (add : Bool) (x : BitVec 64) : BitVec 64 := if add then x else ~~~x
 
-/-- The word a carry row's sum form takes on the accumulator word `a`, the term word `x` and the
-carry word `c`. -/
-def laneSumV (add : Bool) (a x c : BitVec 64) : BitVec 64 :=
-  laneXv add x ^^^ a ^^^ (((c &&& laneMask) <<< 1) ^^^ laneCin add)
+theorem laneXv_eq (add : Bool) (x : BitVec 64) : x ^^^ laneK add = laneXv add x := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  cases add
+  · simp only [laneK, laneXv, Bool.false_eq_true, ↓reduceIte, BitVec.getLsbD_xor, BitVec.getLsbD_allOnes,
+      BitVec.getLsbD_not, hi, decide_true, Bool.true_and]
+    cases x.getLsbD i <;> rfl
+  · simp [laneK, laneXv]
 
-theorem eval_laneL (add : Bool) (c : Nat) (w : Nat → BitVec 64) :
-    (laneL add c).eval w = ((w c &&& laneMask) <<< 1) ^^^ laneCin add := by
-  simp only [laneL, eval_xor, eval_shift, eval_const, SlabShiftOp.sll16_one]
-  rfl
+theorem laneCin_ok (add : Bool) : laneCin add &&& ~~~lane16Ones = 0#64 := by
+  cases add <;> decide
 
-theorem eval_laneX (add : Bool) (x : SlabLin) (w : Nat → BitVec 64) :
-    (laneX add x).eval w = laneXv add (x.eval w) := by
-  cases add <;> simp [laneX, laneXv, eval_not]
-
-theorem eval_laneSumLin (add : Bool) (a x : SlabLin) (c : Nat) (w : Nat → BitVec 64) :
-    (laneSumLin add a x c).eval w = laneSumV add (a.eval w) (x.eval w) (w c) := by
-  simp only [laneSumLin, eval_xor, eval_laneX, eval_laneL, laneSumV]
+/-- `s` holds `a + x` (`add`) or `a - x` lane by lane: one row and no carry word
+(`SlabCall.laddRow`, Binary Jolt's adder). -/
+def laneRow (add : Bool) (a x s : Nat) : SlabAndRow := laddRow a x (laneK add) (laneCin add) s
 
 theorem laneOf_not (x : BitVec 64) (k : Nat) (hk : k < 4) : laneOf (~~~x) k = 65535 - laneOf x k := by
   unfold laneOf
@@ -152,294 +133,126 @@ theorem laneOf_not (x : BitVec 64) (k : Nat) (hk : k < 4) : laneOf (~~~x) k = 65
   rcases (by omega : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3) with rfl | rfl | rfl | rfl <;>
     simp only [Nat.mul_zero, Nat.mul_one, Nat.reduceMul, Nat.reducePow] <;> omega
 
-/-- **The lane adder's carry row.** On a trace satisfying it, each lane `k < 4` of the sum form
-is lane `k` of `a` plus (or minus) lane `k` of `x`, modulo `2^16`. -/
-theorem laneCarry_sound (add : Bool) (a x : SlabLin) (c : Nat) (w : Nat → BitVec 64)
-    (h : (laneCarryRow add a x c).Sat w) (k : Nat) (hk : k < 4) :
-    (laneOf ((laneSumLin add a x c).eval w) k : Int) =
-      ((laneOf (a.eval w) k : Int) + (if add then 1 else -1) * (laneOf (x.eval w) k : Int)) % 65536 := by
-  have hcr : ((((laneX add x).eval w ^^^ (laneL add c).eval w) &&& (a.eval w ^^^ (laneL add c).eval w)) ^^^
-      (w c ^^^ (laneL add c).eval w)) = 0#64 := by
-    have := h
-    unfold SlabAndRow.Sat laneCarryRow at this
-    simpa only [eval_xor, eval_word] using this
-  have eL := eval_laneL add c w
-  have hb := lane_bits _ (a.eval w) (w c) _ (16 * k) (!add) (by omega) hcr
-    (by
-      rw [eL, BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft]
-      have hlow : (decide (16 * k < 64) && !decide (16 * k < 1) && (w c &&& laneMask).getLsbD (16 * k - 1)) = false := by
-        rcases Nat.eq_zero_or_pos k with e | e
-        · subst e; simp
-        · rw [BitVec.getLsbD_and, laneMask_bit _ (by omega)]
-          simp [show (16 * k - 1) % 16 = 15 by omega]
-      rw [hlow, Bool.false_xor]
-      cases add <;> simp [laneCin, laneOnes_bit _ (show 16 * k < 64 by omega)])
-    (by
-      intro j hj
-      rw [eL, BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_and,
-        laneMask_bit _ (by omega)]
-      have hc0 : (laneCin add).getLsbD (16 * k + (j + 1)) = false := by
-        cases add <;> simp [laneCin, laneOnes_bit _ (show 16 * k + (j + 1) < 64 by omega)] <;> omega
-      rw [hc0, Bool.xor_false, show 16 * k + (j + 1) - 1 = 16 * k + j by omega]
-      simp [show 16 * k + (j + 1) < 64 by omega, show j % 16 ≠ 15 by omega])
-  have es : (laneSumLin add a x c).eval w = (laneX add x).eval w ^^^ a.eval w ^^^ (laneL add c).eval w := by
-    simp only [laneSumLin, eval_xor]
-  rw [← es] at hb
-  have hn := congrArg BitVec.toNat hb
-  rw [BitVec.toNat_add, BitVec.toNat_add, BitVec.toNat_setWidth, BitVec.toNat_ofBool,
-    ← laneOf_extract, ← laneOf_extract, ← laneOf_extract] at hn
-  have la := laneOf_lt (a.eval w) k
-  have lx := laneOf_lt (x.eval w) k
-  cases add with
-  | true =>
-    simp only [laneX, ↓reduceIte, Bool.not_true, Bool.toNat_false] at hn ⊢
-    rw [hn]; omega
-  | false =>
-    simp only [laneX, Bool.false_eq_true, ↓reduceIte, Bool.not_false, Bool.toNat_true, eval_not] at hn ⊢
-    rw [hn, laneOf_not _ _ hk]; omega
-
-/-- **The lane adder.** On a trace satisfying `laneRows`, each lane `k < 4` of `s` is lane `k` of
-`a` plus (or minus) lane `k` of `x`, modulo `2^16`. -/
-theorem laneRows_sound (add : Bool) (a x : SlabLin) (c s : Nat) (w : Nat → BitVec 64)
-    (h : ∀ r ∈ laneRows add a x c s, r.Sat w) (k : Nat) (hk : k < 4) :
-    (laneOf (w s) k : Int) =
-      ((laneOf (a.eval w) k : Int) + (if add then 1 else -1) * (laneOf (x.eval w) k : Int)) % 65536 := by
-  simp only [laneRows, List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at h
-  have es := (eqLin_sat_iff w _ _).1 h.2
-  rw [eval_word] at es
-  rw [es]
-  exact laneCarry_sound add a x c w h.1 k hk
-
-/-! ## Values: the words a trace built from values holds -/
-
-/-- The carry into bit `i` of `X + a` lane by lane: `cin`'s bit at a lane's first bit, else the
-carry out of the bit below. -/
-def laneIn (X a cin : BitVec 64) : Nat → Bool
-  | 0 => cin.getLsbD 0
-  | i + 1 => if (i + 1) % 16 = 0 then cin.getLsbD (i + 1)
-    else Bool.atLeastTwo (X.getLsbD i) (a.getLsbD i) (laneIn X a cin i)
-
-/-- The carry word of `X + a + cin` lane by lane: bit `i` is the carry out of bit `i`. -/
-def laneCarryOf (X a cin : BitVec 64) : BitVec 64 :=
-  (BitVec.ofBoolListLE ((List.range 64).map fun i =>
-    Bool.atLeastTwo (X.getLsbD i) (a.getLsbD i) (laneIn X a cin i))).setWidth 64
-
-/-- The carry word of `a + x` (`add`) or `a + ~x + 1`, lane by lane. -/
-def laneCarry (add : Bool) (a x : BitVec 64) : BitVec 64 := laneCarryOf (laneXv add x) a (laneCin add)
-
-/-- The sum word: `a + x` or `a - x` lane by lane (`laneRows_sound`). -/
-def laneSum (add : Bool) (a x : BitVec 64) : BitVec 64 := laneSumV add a x (laneCarry add a x)
-
-theorem laneCarryOf_bit (X a cin : BitVec 64) (i : Nat) (hi : i < 64) :
-    (laneCarryOf X a cin).getLsbD i = Bool.atLeastTwo (X.getLsbD i) (a.getLsbD i) (laneIn X a cin i) := by
-  unfold laneCarryOf
-  rw [BitVec.getLsbD_setWidth, BitVec.getLsbD_ofBoolListLE]
-  simp [hi, List.getD_eq_getElem?_getD]
-
-theorem laneCin_bit (add : Bool) (i : Nat) (hi : i < 64) :
-    (laneCin add).getLsbD i = (!add && decide (i % 16 = 0)) := by
-  cases add <;> simp [laneCin, laneOnes_bit i hi]
-
 theorem maj_row (x y l : Bool) :
     (((x ^^ l) && (y ^^ l)) ^^ (Bool.atLeastTwo x y l ^^ l)) = false := by
   cases x <;> cases y <;> cases l <;> decide
 
-/-- **The carry row holds** on the carry word `laneCarry`. -/
-theorem laneCarryRow_complete (add : Bool) (a x : SlabLin) (c : Nat) (w : Nat → BitVec 64)
-    (hc : w c = laneCarry add (a.eval w) (x.eval w)) : (laneCarryRow add a x c).Sat w := by
-  show (((laneX add x).xor (laneL add c)).eval w &&& (a.xor (laneL add c)).eval w) ^^^
-    ((wd c).xor (laneL add c)).eval w = 0#64
-  simp only [eval_xor, PanZk.Passkey.Sha256Slab.wd, eval_word, eval_laneX, eval_laneL]
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  have bitL : (((w c &&& laneMask) <<< 1) ^^^ laneCin add).getLsbD i =
-      laneIn (laneXv add (x.eval w)) (a.eval w) (laneCin add) i := by
-    cases i with
-    | zero =>
-      rw [BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft, laneIn]
-      simp
-    | succ j =>
-      rw [BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft, laneCin_bit add (j + 1) hi]
-      simp only [Nat.add_sub_cancel, decide_eq_true hi, decide_eq_false (show ¬ (j + 1 < 1) by omega),
-        Bool.not_false, Bool.true_and]
-      rw [BitVec.getLsbD_and, laneMask_bit j (by omega), hc, laneCarry, laneCarryOf_bit _ _ _ j (by omega)]
-      by_cases e : (j + 1) % 16 = 0
-      · rw [laneIn, ite_cond_eq_true _ _ (eq_true e), laneCin_bit add (j + 1) hi]
-        simp [e, show j % 16 = 15 by omega]
-      · rw [laneIn, ite_cond_eq_false _ _ (eq_false e)]
-        simp [e, show j % 16 ≠ 15 by omega]
-  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_zero, bitL]
-  rw [hc, laneCarry, laneCarryOf_bit _ _ _ i hi]
-  exact maj_row _ _ _
+/-- **The lanes of the one-row adder's sum.** Lane `k` of `laddWord A B cin` is lane `k` of `A`
+plus lane `k` of `B` plus `cin`'s bit at the lane's first bit, modulo `2^16`. -/
+theorem laddWord_lane (A B cin : BitVec 64) (hcin : cin &&& ~~~lane16Ones = 0#64) (k : Nat) (hk : k < 4) :
+    laneOf (laddWord A B cin) k = (laneOf A k + laneOf B k + (cin.getLsbD (16 * k)).toNat) % 65536 := by
+  have c0 : ∀ i, i < 64 → i % 16 ≠ 0 → cin.getLsbD i = false := by
+    intro i hi hn
+    have := congrArg (fun x => BitVec.getLsbD x i) hcin
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_not, lane16Ones_getLsbD i hi, BitVec.getLsbD_zero,
+      hi, decide_true, hn, decide_false, Bool.not_false, Bool.and_true] at this
+    exact this
+  have h : ((A ^^^ laddIn A B cin) &&& (B ^^^ laddIn A B cin)) ^^^
+      (mcWord A B lane16Mask cin ^^^ laddIn A B cin) = 0#64 := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_zero, mcWord_bit _ _ _ _ i hi,
+      mcBit_ladd _ _ _ i hi]
+    exact maj_row _ _ _
+  have hb := lane_bits A B (mcWord A B lane16Mask cin) (laddIn A B cin) (16 * k) (cin.getLsbD (16 * k))
+    (by omega) h
+    (by
+      rcases Nat.eq_zero_or_pos k with e | e
+      · subst e; exact laddIn_zero A B cin
+      · obtain ⟨j, hj⟩ : ∃ j, 16 * k = j + 1 := ⟨16 * k - 1, by omega⟩
+        rw [hj, laddIn_succ A B cin j (by omega)]
+        simp [show j % 16 = 15 by omega])
+    (by
+      intro j hj
+      rw [show 16 * k + (j + 1) = (16 * k + j) + 1 by omega, laddIn_succ A B cin _ (by omega),
+        mcWord_bit _ _ _ _ _ (by omega), c0 _ (by omega) (by omega)]
+      have : j % 16 ≠ 15 := by omega
+      simp [this])
+  have hn := congrArg BitVec.toNat hb
+  rw [BitVec.toNat_add, BitVec.toNat_add, BitVec.toNat_setWidth, BitVec.toNat_ofBool,
+    ← laneOf_extract, ← laneOf_extract, ← laneOf_extract] at hn
+  rw [laddWord, hn]
+  have := Bool.toNat_le (cin.getLsbD (16 * k))
+  omega
 
-/-- **The lane adder's rows hold** on the carry word `laneCarry` and the sum word `laneSum`. -/
-theorem laneRows_complete (add : Bool) (a x : SlabLin) (c s : Nat) (w : Nat → BitVec 64)
-    (hc : w c = laneCarry add (a.eval w) (x.eval w))
-    (hs : w s = laneSum add (a.eval w) (x.eval w)) : ∀ r ∈ laneRows add a x c s, r.Sat w := by
-  simp only [laneRows, List.mem_cons, List.mem_nil_iff, or_false]
-  rintro r (rfl | rfl)
-  · exact laneCarryRow_complete add a x c w hc
-  · rw [eqLin_sat_iff, eval_laneSumLin, eval_word, hs, laneSum, hc]
+/-- **The lane adder.** On a trace satisfying `laneRow`, each lane `k < 4` of `s` is lane `k` of
+`a` plus (or minus) lane `k` of `x`, modulo `2^16`. -/
+theorem laneRow_sound (add : Bool) (a x s : Nat) (w : Nat → BitVec 64) (h : (laneRow add a x s).Sat w)
+    (k : Nat) (hk : k < 4) :
+    (laneOf (w s) k : Int) =
+      ((laneOf (w a) k : Int) + (if add then 1 else -1) * (laneOf (w x) k : Int)) % 65536 := by
+  rw [ladd_unique (laneCin_ok add) w h, laddWord_lane _ _ _ (laneCin_ok add) k hk, laneXv_eq]
+  have la := laneOf_lt (w a) k
+  have lx := laneOf_lt (w x) k
+  cases add with
+  | true => simp [laneXv, laneCin] <;> omega
+  | false =>
+    simp only [laneXv, Bool.false_eq_true, ↓reduceIte, laneCin, laneOf_not _ _ hk,
+      laneOnes_bit _ (show 16 * k < 64 by omega), show 16 * k % 16 = 0 by omega, decide_true,
+      Bool.toNat_true]
+    omega
 
-/-! ## Accumulators
+/-! ## Values: the words a trace built from values holds -/
 
-An accumulator is committed words, or a term's sum left uncommitted: its value is the sum form of
-the term's carry row over the accumulator before it (`laneSumV`), read by the next carry row as its
-accumulator operand. Committing every second term's sum halves the sum rows and words. -/
+/-- The sum word: `a + x` or `a - x` lane by lane (`laneRow_sound`). -/
+def laneSum (add : Bool) (a x : BitVec 64) : BitVec 64 := laddWord a (x ^^^ laneK add) (laneCin add)
 
-/-- Committed words (word `A.1 + A.2 r`), or the uncommitted sum of the term at `n` (carries at `c`)
-added to (`add`) or subtracted from `A`. -/
-inductive Acc where
-  | words (A : Nat × Nat)
-  | pend (A : Acc) (add : Bool) (n c : Nat)
-  deriving Repr, DecidableEq, Inhabited
+/-- **The lane adder's row holds** on the sum word `laneSum`. -/
+theorem laneRow_complete (add : Bool) (a x s : Nat) (w : Nat → BitVec 64)
+    (hs : w s = laneSum add (w a) (w x)) : (laneRow add a x s).Sat w :=
+  ladd_complete (laneCin_ok add) w hs
 
-/-- The word references of an accumulator in a block. -/
-def Acc.refs : Acc → List BlockRef
-  | .words A => [.affine A.1 A.2]
-  | .pend A _ n c => A.refs ++ [.affine n 1, .affine c 1]
+/-! ## The accumulation as one uniform row block -/
 
-/-- The accumulator as a linear form over its references' codes. -/
-def Acc.lin : Acc → SlabLin
-  | .words _ => wd 0
-  | .pend A add _ _ => laneSumLin add A.lin (wd A.refs.length) (A.refs.length + 1)
+/-- Template words: `0` the accumulator word, `1` the term word, `2` the sum. -/
+def laneTemplate (add : Bool) : List SlabAndRow := [laneRow add 0 1 2]
 
-/-- Word `r` of the vector an accumulator holds. -/
-def Acc.val (w : Nat → BitVec 64) : Acc → Nat → BitVec 64
-  | .words A, r => w (accWord A r)
-  | .pend A add n c, r => laneSumV add (A.val w r) (w (n + r)) (w (c + r))
+/-- The `256` words of a term at `n` added to (or subtracted from) the accumulator `A`, sums from
+`c`: one row a word. -/
+def laneBlock (add : Bool) (A : Nat × Nat) (n c : Nat) : UniformRowBlock :=
+  ⟨256, 0, [.affine A.1 A.2, .affine n 1, .affine c 1], laneTemplate add, []⟩
 
-/-- Coordinate `i` of the vector an accumulator holds. -/
-def Acc.coord (w : Nat → BitVec 64) (A : Acc) (i : Nat) : Nat := laneOf (A.val w (i / 4)) (i % 4)
-
-theorem Acc.coord_words (w : Nat → BitVec 64) (A : Nat × Nat) (i : Nat) :
-    (Acc.words A).coord w i = coordOf w A i := rfl
+/-- The accumulator a block's sums form. -/
+def laneSumAcc (c : Nat) : Nat × Nat := (c, 1)
 
 theorem view_affine (b : UniformRowBlock) (r : Nat) (w : Nat → BitVec 64) (k off st : Nat)
     (e : b.refs[k]? = some (.affine off st)) : b.view r w k = w (off + r * st) := by
   simp [UniformRowBlock.view, e, BlockRef.value]
 
-/-- An accumulator's linear form, read in instance `r` of a block whose references start with the
-accumulator's, is word `r` of its vector. -/
-theorem Acc.lin_eval (w : Nat → BitVec 64) (r : Nat) : ∀ (A : Acc) (b : UniformRowBlock) (rest : List BlockRef),
-    b.refs = A.refs ++ rest → A.lin.eval (b.view r w) = A.val w r
-  | .words A, b, rest, hb => by
-    rw [Acc.lin, PanZk.Passkey.Sha256Slab.wd, eval_word, view_affine b r w 0 A.1 A.2 (by simp [hb, Acc.refs]),
-      Acc.val, accWord, Nat.mul_comm]
-  | .pend A add n c, b, rest, hb => by
-    have hb' : b.refs = A.refs ++ ([.affine n 1, .affine c 1] ++ rest) := by
-      rw [hb, Acc.refs, List.append_assoc]
-    rw [Acc.lin, eval_laneSumLin, Acc.lin_eval w r A b _ hb', PanZk.Passkey.Sha256Slab.wd, eval_word,
-      view_affine b r w A.refs.length n 1 (by simp [hb']),
-      view_affine b r w (A.refs.length + 1) c 1 (by simp [hb']), Acc.val, Nat.mul_one]
-
-/-! ## The accumulation as one uniform row block -/
-
-/-- The `256` words of a term at `n` added to (or subtracted from) the accumulator `A`: carries from
-`c`, and when `commit`, sums from `c + 256`. -/
-def laneBlock (add : Bool) (A : Acc) (n c : Nat) (commit : Bool) : UniformRowBlock :=
-  ⟨256, 0, A.refs ++ [.affine n 1, .affine c 1] ++ (if commit then [.affine (c + 256) 1] else []),
-    if commit then laneRows add A.lin (wd A.refs.length) (A.refs.length + 1) (A.refs.length + 2)
-    else [laneCarryRow add A.lin (wd A.refs.length) (A.refs.length + 1)], []⟩
-
-/-- The words a block writes: its carries, and its sums when it commits. -/
-def laneWords (commit : Bool) : Nat := if commit then 512 else 256
-
-/-- The accumulator after a block: its sums, or the term left uncommitted. -/
-def laneOut (add : Bool) (A : Acc) (n c : Nat) (commit : Bool) : Acc :=
-  if commit then .words (c + 256, 1) else .pend A add n c
-
-/-- The accumulator a committing block's sums form. -/
-def laneSumAcc (c : Nat) : Nat × Nat := (c + 256, 1)
-
 /-- **The block computes every coordinate.** On a trace satisfying the block's rows, coordinate `i`
-of the accumulator after it is coordinate `i` of `A` plus (or minus) lane `i mod 4` of term word
-`i / 4`, modulo `2^16`. -/
-theorem laneBlock_sound (add : Bool) (A : Acc) (n c : Nat) (commit : Bool) (w : Nat → BitVec 64)
-    (h : ∀ r ∈ (laneBlock add A n c commit).unrollAnd, r.Sat w) (i : Nat) (hi : i < 1024) :
-    ((laneOut add A n c commit).coord w i : Int) =
-      ((A.coord w i : Int) + (if add then 1 else -1) * (laneOf (w (n + i / 4)) (i % 4) : Int)) % 65536 := by
+of the sums is coordinate `i` of `A` plus (or minus) lane `i mod 4` of term word `i / 4`, modulo
+`2^16`. -/
+theorem laneBlock_sound (add : Bool) (A : Nat × Nat) (n c : Nat) (w : Nat → BitVec 64)
+    (h : ∀ r ∈ (laneBlock add A n c).unrollAnd, r.Sat w) (i : Nat) (hi : i < 1024) :
+    (coordOf w (laneSumAcc c) i : Int) =
+      ((coordOf w A i : Int) + (if add then 1 else -1) * (laneOf (w (n + i / 4)) (i % 4) : Int)) % 65536 := by
   let r := i / 4
   have hr : r < 256 := by omega
-  have tm : ∀ row ∈ (laneBlock add A n c commit).templateAndRows,
-      row.Sat ((laneBlock add A n c commit).view r w) := fun row hrow =>
-    (UniformRowBlock.instAnd_sat _ r w row).1
-      (h _ (List.mem_flatMap.2 ⟨r, List.mem_range.2 hr, List.mem_map.2 ⟨row, hrow, rfl⟩⟩))
-  have hrefs : (laneBlock add A n c commit).refs =
-      A.refs ++ ([.affine n 1, .affine c 1] ++ (if commit then [.affine (c + 256) 1] else [])) := by
-    simp [laneBlock, List.append_assoc]
-  have hA := Acc.lin_eval w r A _ _ hrefs
-  have vn : (laneBlock add A n c commit).view r w A.refs.length = w (n + r) := by
-    rw [view_affine _ r w _ n 1 (by simp [hrefs]), Nat.mul_one]
-  have vc : (laneBlock add A n c commit).view r w (A.refs.length + 1) = w (c + r) := by
-    rw [view_affine _ r w _ c 1 (by simp [hrefs]), Nat.mul_one]
-  cases commit with
-  | true =>
-    have s := laneRows_sound add A.lin (wd A.refs.length) (A.refs.length + 1) (A.refs.length + 2) _
-      (fun row hrow => tm row (by simpa [laneBlock] using hrow)) (i % 4) (by omega)
-    have vs : (laneBlock add A n c true).view r w (A.refs.length + 2) = w (c + 256 + r) := by
-      rw [view_affine _ r w _ (c + 256) 1 (by simp [hrefs]), Nat.mul_one]
-    rw [vs, hA, PanZk.Passkey.Sha256Slab.wd, eval_word, vn] at s
-    simp only [laneOut, ↓reduceIte, Acc.coord, Acc.val, accWord, Nat.one_mul]
-    exact s
-  | false =>
-    have s := laneCarry_sound add A.lin (wd A.refs.length) (A.refs.length + 1) _
-      (tm _ (by simp [laneBlock])) (i % 4) (by omega)
-    rw [eval_laneSumLin, hA, PanZk.Passkey.Sha256Slab.wd, eval_word, vn, vc] at s
-    simp only [laneOut, Bool.false_eq_true, ↓reduceIte, Acc.coord, Acc.val]
-    exact s
+  have tm := (UniformRowBlock.instAnd_sat (laneBlock add A n c) r w (laneRow add 0 1 2)).1
+    (h _ (List.mem_flatMap.2 ⟨r, List.mem_range.2 hr, List.mem_map.2 ⟨_, List.mem_singleton_self _, rfl⟩⟩))
+  have s := laneRow_sound add 0 1 2 _ tm (i % 4) (by omega)
+  rw [view_affine _ r w 2 c 1 rfl, view_affine _ r w 0 A.1 A.2 rfl, view_affine _ r w 1 n 1 rfl] at s
+  simp only [Nat.mul_one] at s
+  simp only [coordOf, accWord, laneSumAcc, Nat.one_mul]
+  rw [show A.1 + A.2 * (i / 4) = A.1 + r * A.2 by simp only [r]; rw [Nat.mul_comm]]
+  exact s
 
-/-- `laneBlock_sound` for a committing block over committed words. -/
-theorem laneBlock_sound_words (add : Bool) (A : Nat × Nat) (n c : Nat) (w : Nat → BitVec 64)
-    (h : ∀ r ∈ (laneBlock add (.words A) n c true).unrollAnd, r.Sat w) (i : Nat) (hi : i < 1024) :
-    (coordOf w (laneSumAcc c) i : Int) =
-      ((coordOf w A i : Int) + (if add then 1 else -1) * (laneOf (w (n + i / 4)) (i % 4) : Int)) % 65536 :=
-  laneBlock_sound add (.words A) n c true w h i hi
-
-/-- **The accumulation block holds** when word `r` of the carries holds `laneCarry` of accumulator
-word `r` and term word `r`, and, when it commits, word `r` of the sums holds `laneSum`. -/
-theorem laneBlock_complete (add : Bool) (A : Acc) (n c : Nat) (commit : Bool) (w : Nat → BitVec 64)
-    (h : ∀ r, r < 256 → w (c + r) = laneCarry add (A.val w r) (w (n + r)) ∧
-      (commit = true → w (c + 256 + r) = laneSum add (A.val w r) (w (n + r)))) :
-    ∀ row ∈ (laneBlock add A n c commit).unrollAnd, row.Sat w := by
+/-- **The accumulation block holds** when word `r` of the sums holds `laneSum` of accumulator word
+`r` and term word `r`. -/
+theorem laneBlock_complete (add : Bool) (A : Nat × Nat) (n c : Nat) (w : Nat → BitVec 64)
+    (h : ∀ r, r < 256 → w (c + r) = laneSum add (w (accWord A r)) (w (n + r))) :
+    ∀ row ∈ (laneBlock add A n c).unrollAnd, row.Sat w := by
   intro row hrow
   obtain ⟨r, hr, hrow⟩ := List.mem_flatMap.1 hrow
   obtain ⟨t, ht, rfl⟩ := List.mem_map.1 hrow
   have hr : r < 256 := by simpa [laneBlock] using List.mem_range.1 hr
+  have ht : t = laneRow add 0 1 2 := by simpa [laneBlock, laneTemplate] using ht
+  subst ht
   rw [UniformRowBlock.instAnd_sat]
-  have hrefs : (laneBlock add A n c commit).refs =
-      A.refs ++ ([.affine n 1, .affine c 1] ++ (if commit then [.affine (c + 256) 1] else [])) := by
-    simp [laneBlock, List.append_assoc]
-  have hA := Acc.lin_eval w r A _ _ hrefs
-  have vn : (laneBlock add A n c commit).view r w A.refs.length = w (n + r) := by
-    rw [view_affine _ r w _ n 1 (by simp [hrefs]), Nat.mul_one]
-  have vc : (laneBlock add A n c commit).view r w (A.refs.length + 1) = w (c + r) := by
-    rw [view_affine _ r w _ c 1 (by simp [hrefs]), Nat.mul_one]
-  obtain ⟨h1, h2⟩ := h r hr
-  have hc : (laneBlock add A n c commit).view r w (A.refs.length + 1) =
-      laneCarry add (A.lin.eval ((laneBlock add A n c commit).view r w))
-        ((wd A.refs.length).eval ((laneBlock add A n c commit).view r w)) := by
-    rw [vc, hA, PanZk.Passkey.Sha256Slab.wd, eval_word, vn, h1]
-  cases commit with
-  | true =>
-    have vs : (laneBlock add A n c true).view r w (A.refs.length + 2) = w (c + 256 + r) := by
-      rw [view_affine _ r w _ (c + 256) 1 (by simp [hrefs]), Nat.mul_one]
-    refine laneRows_complete add _ _ _ _ _ hc ?_ t (by simpa [laneBlock] using ht)
-    rw [vs, hA, PanZk.Passkey.Sha256Slab.wd, eval_word, vn, h2 rfl]
-  | false =>
-    have ht' : t = laneCarryRow add A.lin (wd A.refs.length) (A.refs.length + 1) := by
-      simpa [laneBlock] using ht
-    rw [ht']
-    exact laneCarryRow_complete add _ _ _ _ hc
-
-/-- The accumulator after a block whose carries are `laneCarry` holds the lane-wise sum. -/
-theorem laneOut_val (add : Bool) (A : Acc) (n c : Nat) (commit : Bool) (w : Nat → BitVec 64) (r : Nat)
-    (hc : w (c + r) = laneCarry add (A.val w r) (w (n + r)))
-    (hs : commit = true → w (c + 256 + r) = laneSum add (A.val w r) (w (n + r))) :
-    (laneOut add A n c commit).val w r = laneSum add (A.val w r) (w (n + r)) := by
-  cases commit with
-  | true => simp only [laneOut, ↓reduceIte, Acc.val, accWord, Nat.one_mul]; exact hs rfl
-  | false => simp only [laneOut, Bool.false_eq_true, ↓reduceIte, Acc.val, laneSum, hc]
+  refine laneRow_complete add 0 1 2 _ ?_
+  rw [view_affine _ r w 2 c 1 rfl, view_affine _ r w 0 A.1 A.2 rfl, view_affine _ r w 1 n 1 rfl]
+  simp only [Nat.mul_one]
+  rw [h r hr, accWord, Nat.mul_comm]
 
 /-! ## Root compressions as packed calls -/
 

@@ -93,10 +93,9 @@
 //! flat row `midx` the mask row `m = dst & M`: bit `i` of `dst` is the majority of the operands' bit
 //! `i` and the carry in, bit `i + 1` of the carry in is bit `i` of `dst & M` xor bit `i + 1` of `K`;
 //! Lean `mcarry_unique`) and `8 dst m block instance row mrow` (the same for template rows `row`,
-//! `mrow` of one instance of a uniform block), `9 dst idx` (flat AND row `idx` is the carry row of
-//! `dst` whose carry in is `sll16(dst, 1) ^ K`: the masked carries with the mask
-//! `0x7FFF7FFF7FFF7FFF`; Lean `lcarry_unique`) and `10 dst block instance row` (the same for a
-//! template row).
+//! `mrow` of one instance of a uniform block), `9 dst idx` (flat AND row `idx` is the one-row lane
+//! adder of `dst = A + B + cin` in 16-bit lanes, Lean `laddRow` / `ladd_unique`) and
+//! `10 dst block instance row` (the same for a template row).
 //! Lean `Circuit.run_eq` says the result is the witness whenever the circuit has one with those
 //! input words; [`LoadedSlabCircuit::check_witness`] still decides whether it has.
 //!
@@ -576,17 +575,21 @@ fn port_pieces(b: &SlabArxBlock, co: &ArxCo<'_>, layout: &Layout) -> Vec<Vec<(us
         .collect()
 }
 
+/// `dst` of a one-row lane adder from its sides read with `dst` zero: `a = sll16(B, 1)`,
+/// `b = sll16(A, 1)`, `c = sll16(A ^ B, 1) ^ A ^ B ^ cin`, `cin` at lanes' first bits. Bits 0..14
+/// of each lane of `A` and `B` are the shifted sides; `c ^ a ^ b = A ^ B ^ cin` gives each lane's
+/// top bits and its carry in; the lanes then add without crossing (each sum at most `0xFFFF`).
+fn lane_add_from_row(a: u64, b: u64, c: u64) -> u64 {
+    const TOP: u64 = !LANE16_MASK;
+    let (a_low, b_low) = ((b >> 1) & LANE16_MASK, (a >> 1) & LANE16_MASK);
+    let d = c ^ a ^ b;
+    let cin = (d ^ a_low ^ b_low) & LANE16_ONES;
+    (a_low + b_low + cin) ^ (d & TOP)
+}
+
 /// The carries of `x + y` whose carry into bit `i + 1` is bit `i` of the carries where `mask` is
 /// set, xor bit `i + 1` of `k`, and into bit `0` bit `0` of `k` (Lean `SlabCall.mcWord`).
 fn masked_carries(x: u64, y: u64, mask: u64, k: u64) -> u64 {
-    if mask == LANE16_MASK && k & !LANE16_ONES == 0 {
-        // Four 16-bit lanes, each with carry in `k`'s bit at its first bit: add the lanes without
-        // letting a carry cross (top bits added apart), then the carries of each bit from the sums.
-        const TOP: u64 = !LANE16_MASK;
-        let sum = ((x & LANE16_MASK) + (y & LANE16_MASK) + k) ^ ((x ^ y) & TOP);
-        let cin = x ^ y ^ sum;
-        return (x & y) | ((x ^ y) & cin);
-    }
     let mut c = 0u64;
     let mut l = k & 1;
     for i in 0..64 {
@@ -1158,8 +1161,9 @@ impl LoadedSlabCircuit {
                     };
                 }
                 kind @ (9 | 10) => {
-                    // Carry row of `dst` whose carry in is `sll16(dst, 1) ^ K`: with `dst` read as
-                    // zero its sides are `A ^ K`, `B ^ K` and `K` (Lean `lcarry_unique`).
+                    // The one-row lane adder of `dst = A + B + cin` (Lean `laddRow`, `ladd_unique`):
+                    // with `dst` read as zero its sides are `sll16(B, 1)`, `sll16(A, 1)` and
+                    // `sll16(A ^ B, 1) ^ A ^ B ^ cin`.
                     let dst = r.u32()?;
                     if dst >= self.num_words {
                         return Err(SlabCircuitError::Malformed("run definition out of range"));
@@ -1181,7 +1185,7 @@ impl LoadedSlabCircuit {
                         }
                         blk.eval_instance_row(instance, row, &w)
                     };
-                    w[dst] = masked_carries(a ^ c, b ^ c, LANE16_MASK, c);
+                    w[dst] = lane_add_from_row(a, b, c);
                 }
                 kind @ (7 | 8) => {
                     let (dst, m) = (r.u32()?, r.u32()?);

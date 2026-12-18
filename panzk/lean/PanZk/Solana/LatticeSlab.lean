@@ -12,7 +12,7 @@ parent is compressed once more for its chaining value. The root output is then c
 with `ROOT` and output counters `0 .. 31` (the 2048-byte extended output) as packed calls
 (`termRootInsts`, `LatticePack.pinst`), whose 256 output words hold the 1024 `u16` coordinates four
 to a word. Those are added to (or subtracted from) an accumulator of 256 words holding the lattice
-vector the same way (`LatticePack.laneBlock`: two rows per word, one uniform row block per term).
+vector the same way (`LatticePack.laneBlock`: one row per word, one uniform row block per term).
 
 Every BLAKE3 compression below the root is one instance of `Blake3Arx.prog` (`Blake3Arx.inst`: 28
 input words, 16 output words, an `arx` call block of `termCircuit`); the root's are instances of the
@@ -1038,7 +1038,7 @@ def chunkBase (len b : Nat) : Nat :=
   levelBase len b + compWords * levelOff (chunkCount len) (levels (chunkCount len) + 1)
 def accBase (len b : Nat) : Nat := chunkBase len b + blockWords len
 /-- The chunk counters (`xconstRows`). -/
-def xconstBase (len b : Nat) : Nat := accBase len b + 512
+def xconstBase (len b : Nat) : Nat := accBase len b + 256
 /-- Words `b .. b + termWords len - 1`. -/
 def termWords (len : Nat) : Nat := xconstBase len 0 + chunkCount len
 
@@ -1071,7 +1071,7 @@ def termFixed (len cb b : Nat) : List SlabAndRow :=
 
 /-- Its accumulation into the accumulator `A` as one block. -/
 def termBlock (len : Nat) (add : Bool) (A : Nat × Nat) (b : Nat) : UniformRowBlock :=
-  LatticePack.laneBlock add (.words A) (rootBase len b) (accBase len b) true
+  LatticePack.laneBlock add A (rootBase len b) (accBase len b)
 
 /-- The AND rows for one image of `len` bytes added (`add`) to or subtracted from the accumulator
 `A`: the fixed rows and the block's rows. -/
@@ -1187,7 +1187,7 @@ theorem termRows_sound (len : Nat) (hl : 0 < len) (hl' : len ≤ 2 ^ 32) (add : 
   have root := rootP_sound w cb (const_word cb w hc)
     (termOut len cb b) (packBase len b) (rootBase len b) (fun r hr => hF r (.inr hr)) hp _ inv
   intro i
-  have acc := LatticePack.laneBlock_sound_words add A (rootBase len b) (accBase len b) w
+  have acc := LatticePack.laneBlock_sound add A (rootBase len b) (accBase len b) w
     (fun r hr => h r (List.mem_append_right _ hr)) i.val i.isLt
   rw [root i] at acc
   exact acc
