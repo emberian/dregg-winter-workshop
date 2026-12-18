@@ -199,22 +199,29 @@ fn packed_arx_circuit_pins_both_halves() {
     assert_eq!(c.check_witness(&pub_io, &w), Err(SlabCircuitError::ArxUnsatisfied(0, 0)));
 }
 
-/// An `arx` block and an `arx2` block of the same program share one `ArxCo`: one arx proof, the
-/// coprocessor holding both instances (block order: the `arx` instance, then the `arx2` one).
-#[test]
-fn blocks_of_one_program_share_one_arx_coprocessor() {
+/// The mixed-pair circuit, its witness for `SHA-256("abc")` in both blocks (`fill_arx` writes the
+/// compressions) and its public words: block one's outputs, then block two's packed ones.
+fn mixed_pair() -> (LoadedSlabCircuit, Vec<u64>, Vec<u64>) {
     let c = LoadedSlabCircuit::from_slcl_bytes(SLCL_MIXED).expect("sha256_mixed_pair.slcl loads");
-    assert_eq!(c.arx_block_count(), 2);
-    assert_eq!(c.arx_instances(), vec![1, 1]);
     let mut w = vec![0u64; c.num_words()];
     w[..8].copy_from_slice(&IV);
     w[8..24].copy_from_slice(&ABC);
     w[32..36].copy_from_slice(&pack(&IV));
     w[36..44].copy_from_slice(&pack(&ABC));
     c.fill_arx(&mut w);
+    let pub_io = w[24..32].iter().chain(&w[44..48]).copied().collect();
+    (c, w, pub_io)
+}
+
+/// An `arx` block and an `arx2` block of the same program share one `ArxCo`: one arx proof, the
+/// coprocessor holding both instances (block order: the `arx` instance, then the `arx2` one).
+#[test]
+fn blocks_of_one_program_share_one_arx_coprocessor() {
+    let (c, w, pub_io) = mixed_pair();
+    assert_eq!(c.arx_block_count(), 2);
+    assert_eq!(c.arx_instances(), vec![1, 1]);
     assert_eq!(w[24..32], DIGEST);
     assert_eq!(w[44..48], pack(&DIGEST));
-    let pub_io: Vec<u64> = w[24..32].iter().chain(&w[44..48]).copied().collect();
     assert_eq!(c.check_witness(&pub_io, &w), Ok(()));
     let plan = c.build_plan(&pub_io).unwrap();
     assert_eq!(plan.arx_cos.len(), 1);
@@ -253,14 +260,7 @@ fn transparent_proof_of_the_arx_circuits() {
     assert!(verify_slab_circuit_transparent(&c, &pub_io, b"other", target, dest, &proof).is_err());
     assert!(verify_slab_circuit_transparent(&c, &pub_io, b"ctx", target, Destination::Chain, &proof).is_err());
 
-    let m = LoadedSlabCircuit::from_slcl_bytes(SLCL_MIXED).unwrap();
-    let mut w = vec![0u64; m.num_words()];
-    w[..8].copy_from_slice(&IV);
-    w[8..24].copy_from_slice(&ABC);
-    w[32..36].copy_from_slice(&pack(&IV));
-    w[36..44].copy_from_slice(&pack(&ABC));
-    m.fill_arx(&mut w);
-    let io: Vec<u64> = w[24..32].iter().chain(&w[44..48]).copied().collect();
+    let (m, w, io) = mixed_pair();
     let proof = prove_slab_circuit_transparent(&m, &io, &w, b"ctx", target, dest, &mut XofRng::from_seed([22; 32])).unwrap();
     assert_eq!(proof.arx_proofs.len(), 1);
     assert_eq!(verify_slab_circuit_transparent(&m, &io, b"ctx", target, dest, &proof), Ok(()));
