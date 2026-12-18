@@ -285,6 +285,9 @@ structure FrameSegs where
   links : Nat := 0
   linksOk : Nat := 0
   memOk : Nat := 0
+  /-- Whether the frame's read/write table holds over its instances' records (`tableRun`; `none`
+  where a block has no template). -/
+  table : Option Bool := none
   composed : String := "none"
   real : String := ""
   /-- Blocks with no template or whose checks fail, by reason. -/
@@ -294,7 +297,7 @@ structure FrameSegs where
   /-- The instances solved, and the templates lowered for them. -/
   insts : Array InstOut := #[]
   tmpls : Array (Nat × TStat × Option SlabCircuit) := #[]
-  /-- The instances' memory table records: entry reads (`PathSpec.nm`) and cut writes. -/
+  /-- The frame's memory table records (`tableRun`): reads and writes. -/
   mreads : Nat := 0
   mwrites : Nat := 0
 
@@ -315,6 +318,26 @@ def handWordsB (w : Nat → U256) (next : Nat) : Handoff → Bool
   | .jump => w 0 == next.toU256
   | .jumpi true => w 0 == next.toU256 && w 1 != 0
   | .jumpi false => w 1 == 0
+
+/-- **The frame's read/write table on the run** (`Seg.MemTable.Holds`): the instances' records in
+program order (`Seg.instSteps`: each instance's entry reads, its writes, its cut reads, as the
+receiver derives them from the published words and route maps), run through a table whose words
+start at zero: every read finds the word the table holds, and every write sets its word. Returns
+whether every read held, the reads and writes, and the first read that did not. -/
+def tableRun (env : Env) (ps : List (Stage × SegPlan)) : Bool × Nat × Nat × String := Id.run do
+  let mut m : Std.HashMap Nat Nat := {}
+  let mut nr := 0
+  let mut nw := 0
+  for (s, p) in ps do
+    for st in instSteps env s.base p s.pubIo do
+      for (A, v) in st.reads do
+        nr := nr + 1
+        if m.getD A 0 != v then
+          return (false, nr, nw, s!"the instance at pc {s.start} reads {v} at {A}, where the table holds {m.getD A 0}")
+      for (A, _, v) in st.writes do
+        nw := nw + 1
+        m := m.insert A v
+  return (true, nr, nw, "")
 
 /-- `f ()` and the wall nanoseconds it took (`IO.lazyPure` keeps the work at this point). -/
 def timed {α : Type} (f : Unit → α) : IO (α × Nat) := do
@@ -385,8 +408,6 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
       let (hyp, tHyp) ← timed fun _ => keyHypB p.spec pubV envI
       if hyp then f := { f with hyp := f.hyp + 1 } else f := f.note "KeyHyp"
       if solve then inst := inst.push (k, s.start, p, pubV)
-      let nw := p.cut.elim 0 fun st => (memFlat st.state.mem).length / 2
-      f := { f with mreads := f.mreads + p.spec.nm, mwrites := f.mwrites + nw }
       -- the write bases the circuit checks (`PathSpec.bases`): multiples of 32 below 2^128
       for c in p.mbases do
         let v := (c.eval envI).toNat
@@ -429,6 +450,15 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
       if memOk then f := { f with memOk := f.memOk + 1 } else f := f.note "link: memory or size"
       slow s!"hand-off {k}" [("jump words", tHand), ("handed-in words", tWords), ("memory", tMem)]
   say "hand-offs checked"
+  -- the frame's read/write table over the instances' records
+  if !unread && plans.all (·.isSome) then
+    let ps := (stages.zip plans).toList.filterMap fun (s, p) => p.map (s, ·)
+    let ((ok, nr, nw, why), tTab) ← timed fun _ => tableRun env ps
+    f := { f with table := some ok, mreads := nr, mwrites := nw }
+    if !ok then
+      f := f.note "memory table: a read the table does not hold"
+      IO.eprintln s!"frame {fr.frame}: {why}"
+    slow "memory table" [("records", tTab)]
   -- the composed tree against Jaune's run
   if let some r0 := runs[0]? then
     f := { f with real := resKey (realFrom fr r0) }
@@ -459,6 +489,9 @@ structure RunAcc where
   frameWhy : Std.HashMap String Nat := {}
   mreads : Nat := 0
   mwrites : Nat := 0
+  /-- Frames whose table was run, and in how many it held. -/
+  tables : Nat := 0
+  tablesOk : Nat := 0
   /-- Templates instantiated, by the code's hash and start pc: their number, counts and instances
   (all, and with a witness that satisfies the key). -/
   tmpl : Std.HashMap (UInt64 × Nat) (Nat × TStat × Nat × Nat) := {}
@@ -494,7 +527,9 @@ def runTx (feats : List Feature) (txi : Nat) (frames : Array FrameRec) (solve : 
                     a.tot[3]! + f.hyp, a.tot[4]! + f.sat, a.tot[5]! + f.links, a.tot[6]! + f.linksOk,
                     a.tot[7]! + f.memOk],
                   why := f.why.fold (fun m k v => m.insert k (m.getD k 0 + v)) a.why,
-                  mreads := a.mreads + f.mreads, mwrites := a.mwrites + f.mwrites }
+                  mreads := a.mreads + f.mreads, mwrites := a.mwrites + f.mwrites,
+                  tables := a.tables + (if f.table.isSome then 1 else 0),
+                  tablesOk := a.tablesOk + (if f.table == some true then 1 else 0) }
     if !f.chains then
       let k := if f.first.isEmpty then s!"composed run differs: {(f.composed.take 40).toString}" else f.first
       a := { a with frameWhy := a.frameWhy.insert k (a.frameWhy.getD k 0 + 1) }
@@ -510,7 +545,8 @@ def runTx (feats : List Feature) (txi : Nat) (frames : Array FrameRec) (solve : 
       if out && o.ok then
         a := { a with mems := a.mems.insert id ((a.mems.getD id #[]).push (o.pub, o.wit)) }
     IO.println s!"{txi}\t{f.frame}\t{f.blocks}\t{f.planned}\t{f.fits}\t{f.hyp}\t{if solve then toString f.sat else "-"}\t\
-      {f.links}\t{f.linksOk}\t{f.memOk}\t{if f.chains then "chains" else "no"}\t{(f.composed.take 60).toString}\t\
+      {f.links}\t{f.linksOk}\t{f.memOk}\t{match f.table with | some true => "holds" | some false => "FAILS" | none => "-"}\t\
+      {if f.chains then "chains" else "no"}\t{(f.composed.take 60).toString}\t\
       {if same then "equal" else (f.real.take 60).toString}"
     (← IO.getStdout).flush
   return a
@@ -525,7 +561,7 @@ def run (dir : System.FilePath) (tx : Option Nat) (solve : Bool) (only : Option 
   if let some o := outDir then IO.FS.createDirAll o
   IO.println s!"block {r.number} {match tx with | some t => s!"tx {t}" | none => "every transaction"}: \
     frames as chains of basic-block instances"
-  IO.println "tx | frame | blocks | with a template | room | KeyHyp | witness | hand-offs | links hold | memory links hold | chains | composed tree's run | Jaune's run"
+  IO.println "tx | frame | blocks | with a template | room | KeyHyp | witness | hand-offs | links hold | memory links hold | memory table | chains | composed tree's run | Jaune's run"
   let accR ← IO.mkRef ({} : RunAcc)
   let _ ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Census.Acc))
     fun (t : TxRun) (c : Census.Acc) => do
@@ -544,8 +580,8 @@ def run (dir : System.FilePath) (tx : Option Nat) (solve : Bool) (only : Option 
     IO.println s!"instances {ts.foldl (fun s (_, (_, _, n, _)) => s + n) 0} of {ts.size} distinct templates; \
       instance AND rows {sumBy (·.ands)}, multiplication rows {sumBy (·.muls)}, words {sumBy (·.words)}, \
       public words {sumBy (·.pub)}, Keccak-f calls of the keys {sumBy (·.kec)}; distinct templates' AND rows \
-      {distinctBy (·.ands)}, words {distinctBy (·.words)}; memory table records {a.mreads} entry reads, \
-      {a.mwrites} cut writes"
+      {distinctBy (·.ands)}, words {distinctBy (·.words)}; memory table: {a.mreads} reads and \
+      {a.mwrites} writes over {a.tables} frames whose every block has a template, the table holds in {a.tablesOk}"
   if let some o := outDir then
     -- one batch member per template: its satisfied instances side by side (`SegStack.stack`)
     let mut nm := 0
