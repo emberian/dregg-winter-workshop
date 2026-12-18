@@ -7,7 +7,7 @@ import Dsig.Sidecar.Secp256k1Witness
 /-!
 # `evm-sig-emit`: a recorded block's signatures as instances of `TxSigLink.senders_linked`
 
-`evm-sig-emit <recording dir> [<outDir> [<linked copies>]]` reads a block recorded by
+`evm-sig-emit <recording dir> [<outDir> [<linked copies> [sat]]]` reads a block recorded by
 `consensus/ethcap` and, for every transaction, builds what the signature path proves it from and
 evaluates each hypothesis of `TxSigLink.senders_linked` that is a statement about data:
 
@@ -31,9 +31,9 @@ With an output directory it writes, for the first `<linked copies>` (default 8) 
 `evm_sig_<N>.link.wit` (the sidecar's input vectors, 1,943 elements of 32 little-endian bytes each),
 `evm_sig_<N>.link.bits` (each copy's 1,281 linked bits, one byte each: `LinkVals.bit` of
 `TxSigLink.sigVals io`), `evm_sig_<N>.link.pub` (each copy's seven head words, 28 little-endian
-64-bit limbs), and per transaction `evm_sig_<N>.<i>.pub` and `.sat` (the signature circuit's
-public limbs and witness words). `dsig-sidecar`'s test `evm_sig_link` proves the linked batch on
-the vectors, computes the receiver's MACs from the bits and verifies against them.
+64-bit limbs) and, with `sat`, per transaction `evm_sig_<N>.<i>.pub` and `.sat` (the signature
+circuit's public limbs and witness words). `dsig-sidecar`'s test `evm_sig_link` proves the linked
+batch on the vectors, computes the receiver's MACs from the bits and verifies against them.
 -/
 
 namespace Dreggference.Evm.TxSigEmit
@@ -152,7 +152,7 @@ def instOf (c : SlabCircuit) (chainId : UInt64) (i : Nat) (tx : Jaune.Transactio
     throw "the sidecar circuit's checks do not vanish"
   return ⟨i, len, io, wit, side⟩
 
-def run (dir : String) (out : Option String) (copies : Nat) : IO UInt32 := do
+def run (dir : String) (out : Option String) (copies : Nat) (sat : Bool) : IO UInt32 := do
   let r ← load dir
   let chainId := r.block.chainId
   let mut circuits : Std.HashMap Nat SlabCircuit := {}
@@ -217,20 +217,22 @@ def run (dir : String) (out : Option String) (copies : Nat) : IO UInt32 := do
       for t in [0:1281] do
         bits := bits.push (if v.bit t then 1 else 0)
       pub := pub ++ x.io.take payBase
-      IO.FS.writeBinFile s!"{name}.{x.index}.pub" (bytesOf x.io)
-      IO.FS.writeBinFile s!"{name}.{x.index}.sat" (bytesOf x.wit.toList)
+      if sat then
+        IO.FS.writeBinFile s!"{name}.{x.index}.pub" (bytesOf x.io)
+        IO.FS.writeBinFile s!"{name}.{x.index}.sat" (bytesOf x.wit.toList)
     IO.FS.writeBinFile s!"{name}.link.wit" wit
     IO.FS.writeBinFile s!"{name}.link.bits" bits
     IO.FS.writeBinFile s!"{name}.link.pub" (bytesOf pub)
-    IO.println s!"wrote {name}.link.wit ({wit.size} bytes), .link.bits ({bits.size}), .link.pub, and \
-      .<i>.pub/.sat for transactions {linked.toList.map (·.index)}"
+    IO.println s!"wrote {name}.link.wit ({wit.size} bytes), .link.bits ({bits.size}), .link.pub \
+      {if sat then "and .<i>.pub/.sat " else ""}for transactions {linked.toList.map (·.index)}"
   return if failed.isEmpty then 0 else 1
 
 end Dreggference.Evm.TxSigEmit
 
 def main (args : List String) : IO UInt32 := do
   match args with
-  | [dir] => Dreggference.Evm.TxSigEmit.run dir none 0
-  | [dir, out] => Dreggference.Evm.TxSigEmit.run dir (some out) 8
-  | [dir, out, n] => Dreggference.Evm.TxSigEmit.run dir (some out) n.toNat!
-  | _ => IO.eprintln "usage: evm-sig-emit <recording dir> [<outDir> [<linked copies>]]"; return 2
+  | [dir] => Dreggference.Evm.TxSigEmit.run dir none 0 false
+  | [dir, out] => Dreggference.Evm.TxSigEmit.run dir (some out) 8 false
+  | [dir, out, n] => Dreggference.Evm.TxSigEmit.run dir (some out) n.toNat! false
+  | [dir, out, n, "sat"] => Dreggference.Evm.TxSigEmit.run dir (some out) n.toNat! true
+  | _ => IO.eprintln "usage: evm-sig-emit <recording dir> [<outDir> [<linked copies> [sat]]]"; return 2

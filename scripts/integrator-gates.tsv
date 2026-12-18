@@ -367,3 +367,4 @@ lv-flat	dsig-slab	lib	-	slab_circuit::tests::transparent_batched_ending_runs_the
 lv-flat	dsig-slab	lib	-	hidden::tests slab_circuit::tests::slab_circuit_all_coprocessors_prove_and_verify_in_every_mode	light	-	-
 lv-flat	dsig-slab	lib	-	slab_circuit::tests::hiding_verifier_runs_the_compiled_sequence zk::tests	light	-	-
 sf-wire	dsig-slab	lib	-	slab_circuit::tests::transparent_proof_wire_form_roundtrips	light	-	-
+evmlift-sig	dsig-sidecar	test:evm_sig_link	-	evm_block_signatures	light	-	-
