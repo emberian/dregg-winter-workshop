@@ -116,6 +116,7 @@ who discharges it:
     after preparation;
   - `hnet`: the read/write table (`Acc.net` of the transaction's accesses on the published words);
   - `hTc`, `hdelC`, `hcode`, `hne`, `hSf`, `hCf`, `hTe`, `hdep`: computations on published words
+    or the fork
     (code hashes, designators, nonemptiness, the deposit events' layout);
   - `hsg`, `hto`, `hauth`, `hen`, `hpre`: the fork and the transaction's decoding; `tmplStmt`'s word
     equations and `hG0` (its gas-before word is the chained gas): the decoding and the chain.
@@ -125,29 +126,21 @@ who discharges it:
 * Withdrawals: `WdOk`, that each credit leaves a nonzero balance (words). Deposit requests and the
   access-list build: nothing. The access-list limit: `limit_none` on every fork without a block
   access list (Prague to BPO2).
-* The state between operations, for a later piece (decided by the lane's lead): the EIP-161
-  invariant `NoEmpty st := ∀ a acc, st[a]? = some acc → ¬ acc.isEmpty` (no empty account in
-  Jaune's state map). Under it an empty account is absent, so it holds no storage, and
-  `AccountExists st a` is `view st (.acct a) ≠ .acct emptyW` (unless Keccak-256 collides): both
-  facts the view alone does not give. It is chained by one general lemma about Jaune,
-  `Body.step block p op = .ok p' → NoEmpty p.state → NoEmpty p'.state`, per operation kind:
-  transactions through `Transaction.prepare`, `TopLevel.run` (`authorizationLoop`,
-  `Frame.State.writeDelegation`, `Frame.run`, whose writes go through `State.writeAccount`'s
-  empty rules) and `Transaction.settle` (`State.addBalance`, `settleSelfDestructs`,
-  `sweepTouchedAccounts`: every present empty account at the frame's end is touched); system and
-  request calls through `SystemCall.run`; withdrawals through `processWithdrawalsState`; the other
-  steps keep the state. `block_flat` would take `NoEmpty parent.state` and conclude
-  `NoEmpty q.state`; statements may then assume it of the state they run on. It would replace
-  `noCodeStmt`'s `hTe` (an empty codeless target is absent with no storage, so the sweep changes
-  no word: the blob transactions to an empty target), fix the authorization refund of a tuple
-  applied to an empty authority (none: it is absent), and make `WdOk` unnecessary.
-* Not covered by any form: creation transactions and precompile targets (neither occurs in the
-  two recorded blocks); a set-code transaction one of whose tuples applies (its authority's write,
-  the authorization refund and the frame's checkpoint world after it are not stated; where the
-  authority is empty, Jaune's refund reads whether it is in the state's map, which no word of the
-  view or the trie determines); a call that leaves its codeless target empty (the sweep deletes
-  it with its storage, which no word of the view says is empty); the kinds `OpCensus` reports as
-  `none`. -/
+* The state between operations: `hR`, the fork is Paris or later without state gas
+  (`StateInv.Rules`: decided on the fork); `hI`, the parent state keeps `StateInv.StateOk X`:
+  `NoEmpty` (EIP-161: no empty account in Jaune's state map) and `StorInv X` (no account outside
+  the public set `X`, EIP-7610's accounts on mainnet, with nonce 0 and no code holds storage),
+  from the chain: `block_flat` concludes both of the state after the block, through
+  `StateInvBody.Body.step_ok` (every operation kind, proved on Jaune's own functions, the frame
+  driver by induction: `StateInvFrame.Frame.runTop_inv`). The three recorded pre-states satisfy
+  both with `X` empty (`evm-block-replay --ops`). Every statement's `run` may assume both of the
+  state it runs on. `noCodeStmt`'s `hTe` holds on every fork without the touched-account sweep.
+* Not covered by any form: creation transactions and precompile targets (none occurs in the
+  recorded blocks; precompile targets have `preStmt`); a set-code tuple applied to an authority
+  absent from the state map (`TxAuth.Auths.apply` asks the authority's words not to be the empty
+  account's; under `NoEmpty` an absent authority's words are the empty account's and its refund
+  is 0, which `Auths` does not state yet: transactions 177 of 26651203 and 331, 332, 353 of
+  26652316); the kinds `OpCensus` reports as `none`. -/
 theorem block_flat (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (stateCircuit B).Sat pubIo w)
     {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List Jaune.Transaction}
