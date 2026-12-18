@@ -213,7 +213,7 @@ fn finality(slot: u64, rows: &mut Vec<Row>) {
     let key_copies = parse_witnesses(&sidecar_circuit("alpenglow_keys_1117.wit"), epoch.keys.circuit.in_size).unwrap();
     reset_peak();
     let t = Instant::now();
-    let (_, eproof, tstate) = epoch.prove::<FpBls381>(&key_copies, &mut rng).unwrap();
+    let (_, eproof, tstate) = in_sidecar_scope(|| epoch.prove::<FpBls381>(&key_copies, &mut rng).unwrap());
     let (ep_ms, ep_mb) = (t.elapsed().as_secs_f64() * 1e3 + ep_setup, peak_mb());
 
     let t = Instant::now();
@@ -227,7 +227,7 @@ fn finality(slot: u64, rows: &mut Vec<Row>) {
             .remove(0);
     reset_peak();
     let t = Instant::now();
-    let (_, cproof) = prover.prove::<FpBls381>(&tstate, &cert_copies, &pairing_copy, &mut rng).unwrap();
+    let (_, cproof) = in_sidecar_scope(|| prover.prove::<FpBls381>(&tstate, &cert_copies, &pairing_copy, &mut rng).unwrap());
     let (cp_ms, cp_mb) = (t.elapsed().as_secs_f64() * 1e3, peak_mb());
 
     // The receiver.
@@ -380,9 +380,8 @@ fn signatures(slot: u64, rows: &mut Vec<Row>) -> (usize, usize) {
         let t = Instant::now();
         let sc = ed25519::batch::<Fp25519>(k, profile).unwrap();
         setup_ms += t.elapsed().as_secs_f64() * 1e3;
-        let mut rng = XofRng::from_seed([0x25 + b as u8; 32]);
         let t = Instant::now();
-        let (pubs, proof) = sc.prove::<Fp25519>(copies, &mut rng).unwrap();
+        let (pubs, proof) = on_sidecar_gpu(|| sc.prove::<Fp25519>(copies, &mut XofRng::from_seed([0x25 + b as u8; 32])).unwrap());
         p_ms += t.elapsed().as_secs_f64() * 1e3;
         let receiver = ed25519::batch::<Fp25519>(k, profile).unwrap();
         let t = Instant::now();
@@ -456,9 +455,10 @@ fn solve(circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64]) -> Vec<u6
     witness
 }
 
-/// Where the binary-field provers run: `SOLANA_BLOCK_GPU=1` on the GPU (a Vulkan scope,
-/// [`dsig_slab::gpu::try_with_gpu`], on one GPU service the whole process shares), `compare` on
-/// both, the CPU first, requiring equal proofs; otherwise on the CPU. Needs the `vulkan` feature.
+/// Where the provers run: `SOLANA_BLOCK_GPU=1` on the GPU (a Vulkan scope on one GPU service the
+/// whole process shares: [`dsig_slab::gpu::try_with_gpu`] for the binary-field provers,
+/// `with_sidecar_service` for the native-field ones), `compare` on both, the CPU first, requiring
+/// equal proofs; otherwise on the CPU. Needs the `vulkan` feature.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GpuMode {
     Cpu,
@@ -512,6 +512,58 @@ fn on_gpu<R>(f: impl FnOnce() -> R) -> R {
             moved.download_bytes,
         );
         r
+    }
+    #[cfg(not(feature = "vulkan"))]
+    panic!("SOLANA_BLOCK_GPU needs a build with --features vulkan")
+}
+
+/// Run a native-field (sidecar) prover where [`gpu_mode`] says: its BaseFold commitments and GKR
+/// tables on the GPU service ([`dsig_sidecar::accel`]), printing what ran there. `compare` proves
+/// on the CPU first and requires the same result.
+fn on_sidecar_gpu<R: PartialEq + std::fmt::Debug>(f: impl Fn() -> R) -> R {
+    let mode = gpu_mode();
+    if mode == GpuMode::Cpu {
+        return f();
+    }
+    let on_cpu = (mode == GpuMode::Compare).then(&f);
+    #[cfg(feature = "vulkan")]
+    {
+        let gpu = gpu_client();
+        let (bf, gkr) = (gpu.sidecar_stats(), gpu.sidecar_gkr_stats());
+        let r = dsig_slab::gpu::dsig_vulkan::service::with_sidecar_service(gpu, f);
+        let (bf2, gkr2) = (gpu.sidecar_stats(), gpu.sidecar_gkr_stats());
+        println!(
+            "  on {}: {} commits ({:.1} ms kernels, {:.1} ms domains), {} GKR sessions ({} jobs, {:.1} ms)",
+            gpu.info().name,
+            bf2.commits - bf.commits,
+            bf2.kernel_ms - bf.kernel_ms,
+            bf2.domain_ms - bf.domain_ms,
+            gkr2.sessions - gkr.sessions,
+            gkr2.jobs - gkr.jobs,
+            gkr2.job_ms - gkr.job_ms,
+        );
+        if let Some(c) = on_cpu {
+            assert_eq!(c, r, "the native-field prover's CPU and GPU results");
+        }
+        r
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = on_cpu;
+        panic!("SOLANA_BLOCK_GPU needs a build with --features vulkan")
+    }
+}
+
+/// Run native-field provers that share one rng (the epoch table and its certificate) in the
+/// GPU's sidecar scope when [`gpu_mode`] is not the CPU, without a comparison (the rng's draws
+/// are the same on either side, so the proofs are too).
+fn in_sidecar_scope<R>(f: impl FnOnce() -> R) -> R {
+    if gpu_mode() == GpuMode::Cpu {
+        return f();
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        dsig_slab::gpu::dsig_vulkan::service::with_sidecar_service(gpu_client(), f)
     }
     #[cfg(not(feature = "vulkan"))]
     panic!("SOLANA_BLOCK_GPU needs a build with --features vulkan")
@@ -800,8 +852,11 @@ impl SlotWork<'_> {
     fn prove(&self, seed: u8) -> f64 {
         let mut rng = XofRng::from_seed([seed; 32]);
         let t = Instant::now();
-        let (_, cproof) = self.cert.prove::<FpBls381>(self.table, &self.cert_copies, &self.pairing_copy, &mut rng).unwrap();
-        let sproofs: Vec<_> = self.sigs.iter().map(|(sc, copies)| sc.prove::<Fp25519>(copies, &mut rng).unwrap()).collect();
+        let (cproof, sproofs) = in_sidecar_scope(|| {
+            let (_, cproof) = self.cert.prove::<FpBls381>(self.table, &self.cert_copies, &self.pairing_copy, &mut rng).unwrap();
+            let sproofs: Vec<_> = self.sigs.iter().map(|(sc, copies)| sc.prove::<Fp25519>(copies, &mut rng).unwrap()).collect();
+            (cproof, sproofs)
+        });
         let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
         let witness = bank_witness(&self.bank, &self.bank_index, &self.bank_values, self.bank_slrn.as_deref());
         let bproof = on_gpu(|| prove_slab_circuit_transparent(&self.bank, &self.bank_io, &witness, CONTEXT, target, dest, &mut rng).unwrap());
@@ -866,7 +921,7 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
     let profile = CircleP256Profile::Everyday80;
     let epoch = BlsEpoch::new::<FpBls381>(n, profile).unwrap();
     let key_copies = parse_witnesses(&sidecar_circuit("alpenglow_keys_1117.wit"), epoch.keys.circuit.in_size).unwrap();
-    let (_, _, table) = epoch.prove::<FpBls381>(&key_copies, &mut XofRng::from_seed([0x5b; 32])).unwrap();
+    let (_, _, table) = in_sidecar_scope(|| epoch.prove::<FpBls381>(&key_copies, &mut XofRng::from_seed([0x5b; 32])).unwrap());
     let cert = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
 
     let (_, sigs) = wire_signatures(&repo(&format!("consensus/solcap/mainnet/block-{slot}.wire")));

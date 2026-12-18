@@ -184,12 +184,28 @@ pub trait DeviceGkr: Send + Sync {
     fn pair(&mut self) -> Result<Vec<u64>, String>;
 }
 
+/// Two tables `f`, `v` of one plain sumcheck on the device (BaseFold's first rounds over the
+/// committed coefficients and the opening's weights): the same round sums and folds as
+/// [`DeviceGkr`].
+pub trait DevicePair: Send + Sync {
+    /// `(Σ f0 v0, Σ f1 v1, Σ (2 f1 - f0)(2 v1 - v0))` over the pairs of the tables.
+    fn sums(&mut self) -> Result<Vec<u64>, String>;
+    /// Fold both tables by `r` and return the folded tables' sums (empty when one entry is left).
+    fn fold_sums(&mut self, r: &[u64]) -> Result<Vec<u64>, String>;
+    /// Both tables as they are now, `f` then `v`.
+    fn tables(&mut self) -> Result<(Vec<u64>, Vec<u64>), String>;
+}
+
 /// A device that commits codewords ([`CommitJob`]) and runs GKR tables ([`GkrJob`]).
 pub trait SidecarAccelerator {
     /// The root of the job's tree and the resident codeword.
     fn commit(&self, job: &CommitJob<'_>) -> Result<(Vec<u8>, Box<dyn DeviceCodeword>), String>;
     /// A GKR session over the job's layers.
     fn gkr(&self, job: &GkrJob<'_>) -> Result<Box<dyn DeviceGkr>, String>;
+    /// A sumcheck over the tables `f`, `v` (Montgomery words of the field, equal lengths).
+    fn pair(&self, field: DeviceField, f: &[u64], v: &[u64]) -> Result<Box<dyn DevicePair>, String>;
+    /// The least nonce that clears `bits` for `seed` ([`dsig_field::keccak::pow::grind_pow`]).
+    fn grind(&self, seed: &[u64; 4], bits: u32) -> Result<u64, String>;
 }
 
 thread_local! {

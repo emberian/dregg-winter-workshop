@@ -1596,7 +1596,19 @@ impl Engine {
             return Ok(raw);
         }
         drop(pool);
-        let mut raw = self.create_raw_buffer(bucket)?;
+        let mut raw = match self.create_raw_buffer(bucket) {
+            // VK_ERROR_OUT_OF_DEVICE_MEMORY: give the pool's free buffers back and try once more.
+            Err(VulkanError::Vk { code: -2, .. }) => {
+                let freed: Vec<RawBuffer> = {
+                    let mut pool = self.pool.borrow_mut();
+                    pool.free_bytes = 0;
+                    pool.free.drain(..).collect()
+                };
+                self.wipe_and_destroy(&freed);
+                self.create_raw_buffer(bucket)?
+            }
+            r => r?,
+        };
         raw.logical_size = need;
         Ok(raw)
     }

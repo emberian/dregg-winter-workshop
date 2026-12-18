@@ -850,6 +850,12 @@ fn base_slots<S: Scalar>(vals: &[S]) -> Vec<S::Base> {
     out
 }
 
+/// The Montgomery words of one scalar.
+fn base_words<S: Scalar>(v: S) -> Result<Vec<u64>, BaseFoldError> {
+    let b = base_slots(&[v]);
+    Ok(<S::Base as PrimeField>::device_words(&b).ok_or_else(|| device_field_error::<S::Base>())?.to_vec())
+}
+
 /// The scalars of a device's Montgomery words (`S::BASE_SLOTS` base elements each).
 fn scalars_of_words<S: Scalar>(words: &[u64]) -> Result<Vec<S>, BaseFoldError> {
     let base = <S::Base as PrimeField>::from_device_words(words)
@@ -1312,6 +1318,40 @@ fn open_with<S: Scalar>(
     let mut cur_claim = claim;
     let mut fold_sumcheck = Vec::with_capacity(params.fold0);
 
+    // The first `fold0` rounds over the coefficients and the weights: on the attached device
+    // (the same sums and folds) when the scalars are the base field, else on the host, round 0
+    // directly on base-field `state.coeffs` via lazy `WideAcc`.
+    let device_pair = match &accel {
+        Some(accel) if S::BASE_SLOTS == 1 && state.coeffs.len() >= 1 << 12 => {
+            let field = <S::Base as PrimeField>::device_field().ok_or_else(|| device_field_error::<S::Base>())?;
+            let c = <S::Base as PrimeField>::device_words(&state.coeffs).ok_or_else(|| device_field_error::<S::Base>())?;
+            let w = <S::Base as PrimeField>::device_words(&base_slots(weights)).ok_or_else(|| device_field_error::<S::Base>())?.to_vec();
+            Some(accel.pair(field, c, &w).map_err(BaseFoldError::Accelerator)?)
+        }
+        _ => None,
+    };
+    let (mut cur_c, mut cur_w) = if let Some(mut pair) = device_pair {
+        let three = |w: Vec<u64>| -> Result<[S; 3], BaseFoldError> {
+            scalars_of_words::<S>(&w)?.try_into().map_err(|_| BaseFoldError::Accelerator("the device returned other than three sums".into()))
+        };
+        let mut sums = three(pair.sums().map_err(BaseFoldError::Accelerator)?)?;
+        for k in 0..params.fold0 {
+            let [p0, p1, p2] = sums;
+            if p0 + p1 != cur_claim {
+                return Err(BaseFoldError::Sumcheck);
+            }
+            S::absorb_slice(t, b"cbf/sc", &[p0, p2]);
+            let r = S::sample_transcript(t);
+            fold_sumcheck.push([p0, p2]);
+            cur_claim = eval_deg2(p0, p1, p2, r);
+            let next = pair.fold_sums(&base_words::<S>(r)?).map_err(BaseFoldError::Accelerator)?;
+            if k + 1 < params.fold0 {
+                sums = three(next)?;
+            }
+        }
+        let (c, w) = pair.tables().map_err(BaseFoldError::Accelerator)?;
+        (scalars_of_words::<S>(&c)?, scalars_of_words::<S>(&w)?)
+    } else {
     // Round 0 operates directly on base-field `state.coeffs` via lazy `WideAcc`.
     let (mut cur_c, mut cur_w) = {
         let mut a0 = S::wide_zero();
@@ -1354,6 +1394,8 @@ fn open_with<S: Scalar>(
     for _ in 1..params.fold0 {
         fold_sumcheck.push(sumcheck_round(&mut cur_c, &mut cur_w, &mut cur_claim, t)?);
     }
+    (cur_c, cur_w)
+    };
 
     // Mask claim `s_R = <R, W_folded>`.
     let mut mc_acc = S::wide_zero();
@@ -1424,7 +1466,10 @@ fn open_with<S: Scalar>(
 
     // PoW grinding before sampling query indices.
     let pow_seed = squeeze_pow_seed(t);
-    let pow_nonce = grind_pow(&pow_seed, params.grind_bits);
+    let pow_nonce = match &accel {
+        Some(accel) => accel.grind(&pow_seed, params.grind_bits).map_err(BaseFoldError::Accelerator)?,
+        None => grind_pow(&pow_seed, params.grind_bits),
+    };
     t.absorb(b"cbf/pow_nonce", &pow_nonce.to_le_bytes());
 
     let indices = sample_query_indices(t, params.num_leaves(), params.queries);
