@@ -415,9 +415,9 @@ fn signatures(slot: u64, rows: &mut Vec<Row>) -> (usize, usize) {
             profile.name()
         ),
     });
-    // `sidecar-emit ed25519-wire` wrote 1,664 vectors (slots 482,658,242 and 482,658,308) in 85.6 s
-    // on the Mac (compiled Lean, one thread, 2.0 GB), for the circuit of 3,343 slots a copy.
-    let per_sig = 85.6 / 1664.0;
+    // `sidecar-emit ed25519-wire` wrote the 1,664 vectors of slots 482,658,242 and 482,658,308 for
+    // the 1,936-slot circuit in 65.5 s on the Mac (compiled Lean, one thread, the emitter of 2026-12-18 05:20).
+    let per_sig = 65.5 / 1664.0;
     rows.push(Row {
         part: "signatures: witnesses",
         statement: "Dsig.Sidecar.Ed25519.Witness.witness",
@@ -428,7 +428,7 @@ fn signatures(slot: u64, rows: &mut Vec<Row>) -> (usize, usize) {
         bytes: None,
         peak_mb: None,
         core_s: per_sig * n as f64,
-        note: format!("sidecar-emit ed25519-wire, {:.0} ms a signature (85.6 s for 1,664, Mac, one thread, before the 1,936-slot circuit)", per_sig * 1e3),
+        note: format!("sidecar-emit ed25519-wire, {:.0} ms a signature (65.5 s for 1,664, Mac, one thread)", per_sig * 1e3),
     });
     (txs, n)
 }
