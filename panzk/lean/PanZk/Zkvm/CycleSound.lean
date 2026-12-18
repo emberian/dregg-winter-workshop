@@ -777,6 +777,29 @@ structure Experiment (A : Type) (ι : Type) where
 
 variable {A : Type}
 
+/-- The type of `Residual.base` for the experiment `e`: every accepted leaf
+    states a start `s` with state `s`, digest `L s` and size zero, and when
+    its carried claim holds of the blended maps and no fold on its own tape
+    failed, the experiment admits `s`. Named so that a registration's Base
+    field can be a hypothesis of an assembler (`CycleResolve.tree_residual`). -/
+abbrev BaseField (L : Leaf) (k : KeyList ι) (p : Play ι deg) (e : Experiment A ι) : Prop :=
+  ∀ tape a f c y, e.shell tape (k.digest .base) a f c y →
+    ∃ s, f.state = s ∧ f.digest = L s ∧ value c = 0 ∧
+      (y.Holds k.blended → ¬Leak (budget deg) p k.blended tape → e.start a s)
+
+/-- The type of `Residual.step` for the experiment `e`: every accepted Step
+    shell is one application of `R` to a child statement under the line fold
+    `Link`, with the child's pending equations on the tape below. -/
+abbrev StepField (R : List Word → List Word → List Word → Prop) (H : Compress) (k : KeyList ι)
+    (p : Play ι deg) (e : Experiment A ι) : Prop :=
+  k.Has .step → ∀ tape a f new out, e.shell tape (k.digest .step) a f new out →
+    ∃ t b past g old κ prev x w c, tape = t :: b :: past ∧
+      Link k p past b t κ prev out x w c ∧
+      value new = value old + 1 ∧
+      R g.state f.pub f.state ∧
+      H g.digest f.pub f.state = f.digest ∧
+      e.pending past (k.digest κ) a g old prev x w c
+
 /-- **The one assumption of this file.** What must hold of every shell the
     extraction experiment accepts under the four keys. Nothing in Lean
     instantiates it for the Rust keys. Each field names its discharger.
@@ -818,7 +841,8 @@ variable {A : Type}
       `Line.Publish`, `Header.template`) at the tape of the table's two
       challenges, with the play and `pending` the shell records under the
       digest the child verifier absorbs from its header;
-      `CycleStep.base_field` keeps `base` a theorem on the same experiment.
+      `CycleBase.base_field` stays a theorem on the same experiment, the
+      Step shells being under another digest.
       For the Step key of a chain registration (`stepGate`, one selector)
       `CycleStep.chain_step_field` and `chain_base_field` do the same, and
       the chain `example` of `CycleStep` fills `base`, `step`, `join` and
@@ -913,7 +937,8 @@ variable {A : Type}
       (`CycleStep.fresh_of_bind`), where the key's point maps read the key
       at them (`CycleUnified.Parts.reads`).
       `CycleUnified.tree_residual` has the five fields other than
-      `resolve2` for a tree registration.
+      `resolve2` for a tree registration over any Base and Step shells,
+      their two fields taken as hypotheses.
     * `resolve2`: the pooled equations of a Join's children together with
       the exact static answers of every child, each of a kind the
       registration has, are a full acceptance of each,
@@ -927,7 +952,8 @@ variable {A : Type}
       that from `CycleResolve.Extraction`, the hypothesis `resolve` has, and
       `CyclePool.Closes`: an accepted pool opening gives each member an
       accepted opening of its own. `CyclePool.tree_residual` has all six
-      fields for a tree registration.
+      fields for a tree registration; `Solana.SlotLeaf.slot_residual` is its
+      instance for slot leaves under the bank fold's Join keys.
       Toward `Closes`, in Lean, over `2^k` tables: the coin that batches the
       tables leaves a false claim of one table false outside `2^k - 1`
       values (`ForestIndex.batch_claims`, `batchExc_bound`); a false
@@ -962,16 +988,8 @@ structure Residual (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine)
     (k : KeyList ι) (p : Play ι deg) (e : Experiment A ι) : Prop where
-  base : ∀ tape a f c y, e.shell tape (k.digest .base) a f c y →
-    ∃ s, f.state = s ∧ f.digest = L s ∧ value c = 0 ∧
-      (y.Holds k.blended → ¬Leak (budget deg) p k.blended tape → e.start a s)
-  step : k.Has .step → ∀ tape a f new out, e.shell tape (k.digest .step) a f new out →
-    ∃ t b past g old κ prev x w c, tape = t :: b :: past ∧
-      Link k p past b t κ prev out x w c ∧
-      value new = value old + 1 ∧
-      R g.state f.pub f.state ∧
-      H g.digest f.pub f.state = f.digest ∧
-      e.pending past (k.digest κ) a g old prev x w c
+  base : BaseField L k p e
+  step : StepField R H k p e
   join : k.Has (.join .closed) → ∀ tape a f new out, e.shell tape (k.digest (.join .closed)) a f new out →
     ∃ (cs : List (Child ι)) (ss : List E), cs.length = k.fan .closed ∧
       tape = ss.reverse ++ drawn (stacked [] cs) cs ∧
@@ -1007,9 +1025,7 @@ variable {R : List Word → List Word → List Word → Prop}
 theorem base_of_neutral {e : Experiment A ι} {p : Play ι deg}
     (h : ∀ tape a f c y, e.shell tape (k.digest .base) a f c y →
       ∃ s, e.start a s ∧ f.state = s ∧ f.digest = L s ∧ value c = 0 ∧ y = neutral) :
-    ∀ tape a f c y, e.shell tape (k.digest .base) a f c y →
-      ∃ s, f.state = s ∧ f.digest = L s ∧ value c = 0 ∧
-        (y.Holds k.blended → ¬Leak (budget deg) p k.blended tape → e.start a s) :=
+    BaseField L k p e :=
   fun tape a f c y sh =>
     let ⟨s, st, hs, dg, z, _⟩ := h tape a f c y sh
     ⟨s, hs, dg, z, fun _ _ => st⟩

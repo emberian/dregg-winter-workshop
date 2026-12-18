@@ -266,30 +266,32 @@ theorem resolve2_field (k : KeyList ι) (P : Pool A ι H O Pf) (e : Experiment A
     `CycleUnified.tree_residual` for the closed child verifier `P.parts`,
     on an experiment whose pooled equations are `P.pooled`, with `resolve2`
     discharged by `resolve2_field` and `pool_extraction`.
-    Hypotheses: `hreg`, `hg`, `hgs`, `hgj`, `ext` and the key facts as in
-    `CycleUnified.tree_residual`; `hp`, that the experiment records
-    `P.pooled` (by construction); `closes` (`Closes`, the pool opening's
-    part of the forest opening's knowledge soundness). -/
-theorem tree_residual (perm : List UInt64 → List UInt64) (e : Experiment A ι) (P : Pool A ι H O Pf)
-    (k : KeyList ι) {deg : Nat} (play : Play ι deg) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey)
-    (t : CycleJoin.Tree) (hd : CycleJoin.Distinct k) (hst : ∀ s, b.Allows perm s → St s)
-    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (pre : List ι)
-    (hsel : k.sel = pre ++ CycleStep.treeSel) (hps : sk.geo.Below pre) (hp2 : t.j2.geo.Below pre) (hp4 : t.j4.geo.Below pre)
-    (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
-    (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
+    Hypotheses: `hbase`, `hstep`, `hreg`, `hg`, `hgj`, `ext` and the Join
+    key facts as in `CycleUnified.tree_residual`; `hp`, that the experiment
+    records `P.pooled` (by construction); `closes` (`Closes`, the pool
+    opening's part of the forest opening's knowledge soundness). -/
+theorem tree_residual {Rel : List Word → List Word → List Word → Prop} (perm : List UInt64 → List UInt64)
+    (e : Experiment A ι) (P : Pool A ι H O Pf)
+    (k : KeyList ι) {deg : Nat} (play : Play ι deg) (St : List Word → Prop)
+    (sh ss : List E → A → Frame → Counter → Carry ι → Prop) (t : CycleJoin.Tree) (hd : CycleJoin.Distinct k)
+    (hbase : BaseField (leafDigest perm) k play
+      (CycleBase.registered (e.verifying P.parts.verifier) (k.digest .base) St sh))
+    (hstep : StepField Rel (stepDigest perm) k play
+      (CycleStep.withShell (CycleBase.registered (e.verifying P.parts.verifier) (k.digest .base) St sh)
+        (k.digest .step) ss))
+    (pre : List ι) (hsel : k.sel = pre ++ CycleStep.treeSel) (hp2 : t.j2.geo.Below pre) (hp4 : t.j4.geo.Below pre)
     (jmul : t.j2.c.mulRows = []) (js0 : 0 < t.j2.p.stateOut.length)
     (jlen : t.j2.p.stateIn.length = 2 * t.j2.p.stateOut.length) (jports : ∀ q ∈ t.j2.hs, q.output.length ≤ 17)
     (hk2 : 0 < t.j2.y.copies) (hk4 : 0 < t.j4.y.copies) (h2 : k.fan .closed = t.j2.fan)
-    (h4 : k.fan .shared = t.j4.fan) (hg : P.g.Fits) (hgs : sk.geo = P.g) (hgj : t.j2.geo = P.g)
+    (h4 : k.fan .shared = t.j4.fan) (hg : P.g.Fits) (hgj : t.j2.geo = P.g)
     (hreg : Registered k P.parts) (hp : e.pooled = P.pooled)
     (ext : Extraction k P.parts.verifier
-      (CycleJoin.treeExp perm (e.verifying P.parts.verifier) k play St b sk t P.parts.records))
+      (CycleJoin.treeExp perm (e.verifying P.parts.verifier) k play St sh ss t P.parts.records))
     (closes : Closes P) :
-    Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (t.j2.J perm) (leafDigest perm)
-      (stepDigest perm) (joinDigest perm) k play
-      (CycleJoin.treeExp perm (e.verifying P.parts.verifier) k play St b sk t P.parts.records) :=
-  CycleUnified.tree_residual perm e P.parts k play St b sk t hd hst hs hwidth pre hsel hps hp2 hp4 hmul hk1 hs0 hlen hports
-    jmul js0 jlen jports hk2 hk4 h2 h4 hg hgs hgj hreg ext
+    Residual Rel (t.j2.J perm) (leafDigest perm) (stepDigest perm) (joinDigest perm) k play
+      (CycleJoin.treeExp perm (e.verifying P.parts.verifier) k play St sh ss t P.parts.records) :=
+  CycleUnified.tree_residual perm e P.parts k play St sh ss t hd hbase hstep pre hsel hp2 hp4
+    jmul js0 jlen jports hk2 hk4 h2 h4 hg hgj hreg ext
     (resolve2_field k P _ hp hreg (pool_extraction k P _ ext closes))
 
 /-! ## Instances -/

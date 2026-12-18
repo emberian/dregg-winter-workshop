@@ -230,11 +230,13 @@ theorem Parts.reads (V : Parts A ι Q) (hg : V.g.Fits) : Reads V.g V.records V.v
   refine ⟨π, rec, sh, k, o, hk, hdyn, ?_, hrest⟩
   rw [cycle_at k hg hf, hq]
 
-/-- The key list's maps at every registered kind are the static values of the
-    child key with that kind's digest at the point maps `Maps::weigh` uses
-    (`Key.cycle`), and that key's tapped positions are the geometry's. -/
+/-- At every registered kind whose digest names a child key, the key list's
+    maps are the static values of that key at the point maps `Maps::weigh`
+    uses (`Key.cycle`), and that key's tapped positions are the geometry's.
+    A kind whose digest names no key (a tree registration without a Step
+    key) constrains nothing: no child is accepted under it. -/
 def Registered (k : KeyList ι) (V : Parts A ι Q) : Prop :=
-  ∀ κ, k.Has κ → ∃ sh key, V.key (k.digest κ) = some (sh, key) ∧ key.taps = V.g.taps3 ∧
+  ∀ κ, k.Has κ → ∀ sh key, V.key (k.digest κ) = some (sh, key) → key.taps = V.g.taps3 ∧
     k.of κ = key.maps V.consts (key.cycle V.g)
 
 /-- **The split of a cycle child's verifier.** For a registration whose maps
@@ -245,9 +247,7 @@ def Registered (k : KeyList ι) (V : Parts A ι Q) : Prop :=
 theorem split (k : KeyList ι) (V : Parts A ι Q) (h : Registered k V) : Split k V.verifier := by
   intro κ has π x hd
   obtain ⟨sh, key, o, hk, hdyn, hx, hr⟩ := hd
-  obtain ⟨sh', key', hk', ht, hm⟩ := h κ has
-  rw [hk] at hk'
-  obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj hk')
+  obtain ⟨ht, hm⟩ := h κ has sh key hk
   rw [← ht] at hx
   have hw : (k.of κ).weight x = key.weight V.consts (native key key.taps V.g.lift o.coords) := by
     rw [hm]; show key.weight V.consts ((key.cycle V.g).at x) = _; rw [hx]
@@ -283,38 +283,40 @@ theorem chain_reaches {G : Combine} (perm : List UInt64 → List UInt64) (V : Pa
     hlen hports (hgeo ▸ hg) (hgeo ▸ V.reads hg) (split k V hreg) ext ok clean
 
 /-- **`Residual` for a tree registration with the unified split discharged.**
-    `CycleResolve.tree_residual` for the child verifier of `V`, with the Step
-    and Join shells recording `V.records`: `resolve2` (the shared opening's
-    split) remains a hypothesis, `Split` is `split`.
-    Hypotheses: `hreg`, `hg`, `ext` as in `chain_reaches`; `hgs`, `hgj` (the
-    Step and Join keys' geometry is the registration's); `r2` and the key
-    facts as in `CycleResolve.tree_residual`. -/
-theorem tree_residual (perm : List UInt64 → List UInt64) (e : Experiment A ι) (V : Parts A ι Q)
-    (k : KeyList ι) {deg : Nat} (play : Play ι deg) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey)
-    (t : CycleJoin.Tree) (hd : CycleJoin.Distinct k) (hst : ∀ s, b.Allows perm s → St s)
-    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (pre : List ι)
-    (hsel : k.sel = pre ++ CycleStep.treeSel) (hps : sk.geo.Below pre) (hp2 : t.j2.geo.Below pre) (hp4 : t.j4.geo.Below pre)
-    (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
-    (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
+    `CycleResolve.tree_residual` for the child verifier of `V`, with the Join
+    shells recording `V.records`: `resolve2` (the shared opening's split)
+    remains a hypothesis, `Split` is `split`.
+    Hypotheses: `hreg`, `hg`, `ext` as in `chain_reaches`; `hgj` (the Join
+    key's geometry is the registration's); `hbase`, `hstep`, `r2` and the
+    Join key facts as in `CycleResolve.tree_residual`. For the four keys'
+    registration `hstep` is `CycleStep.step_field` at `V.records`, its
+    geometry facts `sk.geo = V.g` and `V.reads`. -/
+theorem tree_residual {Rel : List Word → List Word → List Word → Prop} (perm : List UInt64 → List UInt64)
+    (e : Experiment A ι) (V : Parts A ι Q)
+    (k : KeyList ι) {deg : Nat} (play : Play ι deg) (St : List Word → Prop)
+    (sh ss : List E → A → Frame → Counter → Carry ι → Prop) (t : CycleJoin.Tree) (hd : CycleJoin.Distinct k)
+    (hbase : BaseField (leafDigest perm) k play
+      (CycleBase.registered (e.verifying V.verifier) (k.digest .base) St sh))
+    (hstep : StepField Rel (stepDigest perm) k play
+      (CycleStep.withShell (CycleBase.registered (e.verifying V.verifier) (k.digest .base) St sh) (k.digest .step) ss))
+    (pre : List ι) (hsel : k.sel = pre ++ CycleStep.treeSel) (hp2 : t.j2.geo.Below pre) (hp4 : t.j4.geo.Below pre)
     (jmul : t.j2.c.mulRows = []) (js0 : 0 < t.j2.p.stateOut.length)
     (jlen : t.j2.p.stateIn.length = 2 * t.j2.p.stateOut.length) (jports : ∀ q ∈ t.j2.hs, q.output.length ≤ 17)
     (hk2 : 0 < t.j2.y.copies) (hk4 : 0 < t.j4.y.copies) (h2 : k.fan .closed = t.j2.fan)
-    (h4 : k.fan .shared = t.j4.fan) (hg : V.g.Fits) (hgs : sk.geo = V.g) (hgj : t.j2.geo = V.g)
+    (h4 : k.fan .shared = t.j4.fan) (hg : V.g.Fits) (hgj : t.j2.geo = V.g)
     (hreg : Registered k V)
-    (ext : Extraction k V.verifier (CycleJoin.treeExp perm (e.verifying V.verifier) k play St b sk t V.records))
+    (ext : Extraction k V.verifier (CycleJoin.treeExp perm (e.verifying V.verifier) k play St sh ss t V.records))
     (r2 : ∀ a (cs : List (Child ι)),
       (∀ c ∈ cs, k.Has c.kind ∧ c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x) →
-      (CycleJoin.treeExp perm (e.verifying V.verifier) k play St b sk t V.records).pooled
+      (CycleJoin.treeExp perm (e.verifying V.verifier) k play St sh ss t V.records).pooled
         ((placed [] cs).map (Child.pending k)) a →
       ∀ q ∈ placed [] cs,
-        (CycleJoin.treeExp perm (e.verifying V.verifier) k play St b sk t V.records).shell q.1 (k.digest q.2.kind) a
+        (CycleJoin.treeExp perm (e.verifying V.verifier) k play St sh ss t V.records).shell q.1 (k.digest q.2.kind) a
           q.2.frame q.2.count q.2.carry) :
-    Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (t.j2.J perm) (leafDigest perm)
-      (stepDigest perm) (joinDigest perm) k play
-      (CycleJoin.treeExp perm (e.verifying V.verifier) k play St b sk t V.records) :=
-  PanZk.Zkvm.CycleResolve.tree_residual perm e V.verifier k play St b sk t V.records hd hst hs hwidth pre hsel hps hp2 hp4 hmul hk1
-    hs0 hlen hports jmul js0 jlen jports hk2 hk4 h2 h4 (hgs ▸ hg) (hgj ▸ hg) (hgs ▸ V.reads hg)
-    (hgj ▸ V.reads hg) (split k V hreg) ext r2
+    Residual Rel (t.j2.J perm) (leafDigest perm) (stepDigest perm) (joinDigest perm) k play
+      (CycleJoin.treeExp perm (e.verifying V.verifier) k play St sh ss t V.records) :=
+  PanZk.Zkvm.CycleResolve.tree_residual perm e V.verifier k play St sh ss t V.records hd hbase hstep pre hsel hp2 hp4
+    jmul js0 jlen jports hk2 hk4 h2 h4 (hgj ▸ hg) (hgj ▸ V.reads hg) (split k V hreg) ext r2
 
 #assert_std_axioms point_at squares_succ vals_ladder vals_coords cycle_at Parts.reads split chain_reaches
   tree_residual

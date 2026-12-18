@@ -30,7 +30,9 @@ The argument has three parts.
 
 `list_degree` composes 1 and 2 from `KeyDegree` of the listed maps;
 `evaluated_degree` takes the listed maps to be the Lean evaluator of keys
-inside the envelope and discharges `KeyDegree` by 3. Whether the receiver's
+inside the envelope and discharges `KeyDegree` by 3. `full_field_of_maps`
+is the failure count from each listed map's own bound, for a deferred map
+that is no key's (a flat key's weight: `Solana.SlotLeaf.slot_failures`). Whether the receiver's
 `Maps::at` computes `KeyWeight.Key.weight` is the open part: until it runs
 the Lean definition (compiled or emitted), `KeyWeight.lean` is a
 definition the Rust `linear_query` is written against.
@@ -107,10 +109,30 @@ theorem evaluated_degree (e : Envelope) (c : Consts E) (K : KeyList ι)
   list_degree e K fun k hk => (h k hk).degree
 
 set_option exponentiation.threshold 321 in
-/-- `CycleSound.full_field` with its degree premises discharged by the
+/-- **The failure count from each listed map's own degree.** `CycleSound.full_field`
+    for a play of quotient degree `deg` and a registration of at most
+    `deg - 77` selectors whose listed maps each have weight of degree at
+    most 79 and correction at most 78 along every line. A listed map that
+    is not a key's (`KeyWeight.Key`), such as a flat key's weight map that a
+    verified leaf carries a claim on, enters with its own bound here;
+    keys inside the envelope enter through `key_le`
+    (`full_field_of_envelope`). -/
+theorem full_field_of_maps {deg : Nat} (A : Type) (R : List Word → List Word → List Word → Prop)
+    (J : List Word → List Word → List Word → List Word → Prop)
+    (L : Leaf) (H : Compress) (G : Combine)
+    (K : KeyList ι) (p : Play ι deg) (κ : Kind) (count : PanZk.Zkvm.CycleCounter.Counter) (rounds : Nat)
+    (hs : K.sel.length + 77 ≤ deg)
+    (hw : ∀ k < 2 ^ K.sel.length, Bounded 79 (K.maps k).weight)
+    (hc : ∀ k < 2 ^ K.sel.length, Bounded 78 (K.maps k).correction) :
+    failures A R J L H G K p κ count rounds Dsig.BinField.BinExt320.elems * 2^320 ≤
+      (deg + 2) * rounds * (2^320)^rounds :=
+  full_field A R J L H G K p κ count rounds (adaptive_premises K hs (maps_bounded K hw hc)).1
+    (adaptive_premises K hs (maps_bounded K hw hc)).2
+
+set_option exponentiation.threshold 321 in
+/-- `full_field_of_maps` with its degree premises discharged by the
     envelope and `KeyDegree` of the listed maps (for example by
-    `Evaluated.degree`), for a play of quotient degree `deg` and a
-    registration of at most `deg - 77` selectors. -/
+    `Evaluated.degree`). -/
 theorem full_field_of_envelope {deg : Nat} (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine)
@@ -118,9 +140,10 @@ theorem full_field_of_envelope {deg : Nat} (A : Type) (R : List Word → List Wo
     (e : Envelope) (hs : K.sel.length + 77 ≤ deg) (h : ∀ k < 2 ^ K.sel.length, KeyDegree e (K.maps k)) :
     failures A R J L H G K p κ count rounds Dsig.BinField.BinExt320.elems * 2^320 ≤
       (deg + 2) * rounds * (2^320)^rounds :=
-  full_field A R J L H G K p κ count rounds (adaptive_premises K hs (list_degree e K h)).1
-    (adaptive_premises K hs (list_degree e K h)).2
+  full_field_of_maps A R J L H G K p κ count rounds hs (fun k hk => (key_le e _ (h k hk)).1)
+    (fun k hk => (key_le e _ (h k hk)).2)
 
-#assert_std_axioms maps_bounded adaptive_premises key_le list_degree evaluated_degree full_field_of_envelope
+#assert_std_axioms maps_bounded adaptive_premises key_le list_degree evaluated_degree full_field_of_maps
+  full_field_of_envelope
 
 end PanZk.Zkvm.CycleDegree

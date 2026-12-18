@@ -70,12 +70,14 @@ size, the kind and the frame are the child's pinned statement and the
 proposed answers the child verifier's, and that the digest the child
 verifier absorbs is `k.digest` of the child's kind: `header_selected`,
 `select`) is a theorem about the emitted pieces above; the play, the tape and `pending` are what the experiment's
-shells are. `base_field` is `CycleBase.base_field` on the same experiment
-with Base shells `CycleBase.baseShell`, so one experiment has both fields
-as theorems and the last `example` fills them. `CycleJoin` adds the Join
-and shared-opening Join shells to the same experiment and fills `join`
-and `shared`; `CycleResolve` fills `resolve` from the split of the child
-verifier and `resolve2` remains a hypothesis.
+shells are. `CycleBase.base_field` holds on the same experiment with Base
+shells `CycleBase.baseShell` (the Step shells are under another digest,
+`withShell_other`), so one experiment has both fields as theorems and the
+last `example` fills them. `CycleJoin` adds the Join and shared-opening
+Join shells to the same experiment and fills `join` and `shared`
+(`CycleJoin.tree_base_step` carries `base` and `step` past them);
+`CycleResolve`, `CycleUnified` and `CyclePool` fill `resolve` and
+`resolve2`.
 
 The Step key of a chain registration (`Gate::Chain`, a key list of a leaf
 and a Step over the one selector coordinate 221, `cycle.rs` `Form::lo`)
@@ -911,25 +913,10 @@ theorem withShell_other {A : Type} {e : Experiment A ι} {kd d : Digest}
   · exact absurd h hne
   · exact h
 
-/-- **The Base field on the experiment with Step shells.** On the
-    experiment whose Base shells are `CycleBase.baseShell` and whose Step
-    shells are `stepShell`, the `base` field is `CycleBase.base_field`'s,
-    when the two keys' digests differ (`hne`: the registration's Base and
-    Step keys are distinct keys; their digests are hashes of different
-    specs). The other hypotheses are `base_field`'s. -/
-theorem base_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι) {deg : Nat}
-    (p : Play ι deg) (b : CycleBase.BaseKey) (sk : StepKey) (R : Records A) (St : List Word → Prop) (hst : ∀ s, b.Allows perm s → St s)
-    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (hne : k.digest .base ≠ k.digest .step) :
-    ∀ tape a f n y,
-      (stepped (CycleBase.registered e (k.digest .base) St (CycleBase.baseShell perm b)) k p perm sk R).shell tape
-        (k.digest .base) a f n y →
-      ∃ s, (stepped (CycleBase.registered e (k.digest .base) St (CycleBase.baseShell perm b)) k p perm sk R).start a s ∧
-        f.state = s ∧ f.digest = leafDigest perm s ∧ value n = 0 ∧ y = neutral :=
-  fun tape a f n y h => CycleBase.base_field perm e k b St hst hs hwidth tape a f n y (withShell_other hne h)
-
-/-- Both theorems fill their fields of `Residual` for the registration
-    whose Base and Step shells are the tables of its two keys: four fields
-    remain. -/
+/-- `CycleBase.base_field` (lifted past the Step shells, whose digest
+    differs) and `step_field` fill their fields of `Residual` for the
+    registration whose Base and Step shells are the tables of its two keys:
+    four fields remain. -/
 example {A : Type} {J : List Word → List Word → List Word → List Word → Prop} {G : Combine}
     (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : KeyList ι) {deg : Nat} (p : Play ι deg)
     (b : CycleBase.BaseKey)
@@ -942,7 +929,8 @@ example {A : Type} {J : List Word → List Word → List Word → List Word → 
     Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) J (leafDigest perm) (stepDigest perm) G k p
       (stepped (CycleBase.registered e (k.digest .base) (fun _ => True) (CycleBase.baseShell perm b)) k p perm sk R) :=
   { h with
-    base := base_of_neutral (base_field perm e k p b sk R _ (fun _ _ => trivial) hs hwidth hne)
+    base := base_of_neutral fun tape a f n y h =>
+      CycleBase.base_field perm e k b _ (fun _ _ => trivial) hs hwidth tape a f n y (withShell_other hne h)
     step := fun _ => step_field perm _ k p sk R [] hsel (Geo.below_nil _) hmul hk1 hs0 hlen hports hg hR }
 
 /-! ## The Step key of a chain registration -/
@@ -1144,6 +1132,6 @@ example {A : Type} {G : Combine} (perm : List UInt64 → List UInt64) (e : Exper
     shared := fun has => absurd has (chain_no_join k hsel .shared) }
 
 #assert_std_axioms fold_rowsq fold_rows merge_rows rows_pad flag_of flag_one fixed_base select select_one
-  header_selected fresh_of_bind zero_of_bind Geo.below_nil step_field base_field chain_step_field chain_base_field chain_no_join
+  header_selected fresh_of_bind zero_of_bind Geo.below_nil step_field chain_step_field chain_base_field chain_no_join
 
 end PanZk.Zkvm.CycleStep
