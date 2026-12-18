@@ -161,14 +161,19 @@ pub(super) fn compare(
             }
             cranks += usize::from(next.last().unwrap().data[0] == OP_VERIFY_CRANK);
             paired += usize::from(next.len() == 2);
-            cost.send(svm, writer, &next);
+            let cu = cost.send(svm, writer, &next);
+            if next.last().unwrap().data[0] == OP_VERIFY_CRANK {
+                eprintln!("compact crank step={} cu={cu}", h[STAGE_CRANK_STEP]);
+            }
             assert!(cranks <= budget.limit() && cost.packets < 170);
         }
         let a = svm.get_account(&key).unwrap();
         assert!(refused && paired > 0 && plan.matches_upload(&key, verifier, &a.data));
         if let Some((bytes, old)) = reference {
             assert!(a.data == bytes, "streamed verification changed the stage");
-            assert_eq!(cost.packets + streamed - 1, old.packets);
+            // Counted cranks pack each schedule by its own work, so streaming the tail
+            // takes at most as many packets as waiting for it.
+            assert!(cost.packets <= old.packets, "streamed {cost:?} against {old:?}");
             eprintln!("same-proof complete-before-trees {old:?}");
         }
         assert!(a.data.len() < STAGE_PAYLOAD_OFF + proof.len() + tail);

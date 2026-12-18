@@ -1419,8 +1419,9 @@ fn starts_in_crank(vk: &VkView<'_>, stage: &[u8]) -> Result<bool, u32> {
 /// The meter's price of a sub-step that runs whole; `None` for the phases that charge their own
 /// units (equality tables, constants, weights, the weight fold, `SLIR`). The prices are measured
 /// on [`TIER_EVERYDAY80`]; another tier's whole sub-step runs only as a crank's first unit.
-fn whole_step_price(tier: u8, step: u8) -> Option<u64> {
+fn whole_step_price<L: TierLayout>(vk: &VkView<'_>, stage: &[u8], step: u8) -> Option<u64> {
     let m = &METER;
+    let tier = stage[STAGE_TIER];
     Some(match step {
         STEP_OUTER_EQ | STEP_INNER_EQ | STEP_OUTER_CONST | STEP_WPRG_WEIGHTS | STEP_WEIGHT_FOLD
         | STEP_SLIR_CONST | STEP_SLIR_WEIGHTS => return None,
@@ -1434,30 +1435,41 @@ fn whole_step_price(tier: u8, step: u8) -> Option<u64> {
         STEP_BF_WFINAL => m.bf_wfinal,
         STEP_TREE0_LEAVES => m.tree0_leaves,
         STEP_TREE0_MERKLE => m.tree0_merkle,
-        STEP_INNER_TREES => m.inner_tree,
+        STEP_INNER_TREES => inner_tree_price::<L>(vk, stage).unwrap_or(u64::MAX),
         _ => m.final_check,
     })
 }
 
-/// The meter's price of `n` weight rows from `i`: a row and each of its wiring terms.
-fn rows_price(vk: &VkView<'_>, i: usize, n: usize) -> u64 {
-    (i..i + n)
-        .map(|row| {
-            let terms: usize = (0..3)
-                .map(|side| {
-                    let (lo, hi) = vk.wprg.row_term_range(row, side);
-                    hi - lo
-                })
-                .sum();
-            METER.weight_row + METER.weight_term * terms as u64
-        })
-        .sum()
+/// The meter's price of an inner-tree sub-step: per entry it opens (or, resuming a climb, per
+/// node it climbs from), a fiber's fold and a hash for each level of the tree's height.
+fn inner_tree_price<L: TierLayout>(vk: &VkView<'_>, stage: &[u8]) -> Option<u64> {
+    let vars = vk.wprg.word_vars_for_tier(L::TIER) + stage_log_b(stage).ok()?;
+    let params = L::params(stage[STAGE_TIER], vars)?;
+    let tree = stage[STAGE_TREE_CURSOR] as usize;
+    let folded: usize = params.fold_schedule.get(..=tree)?.iter().sum();
+    let height = params.d0().checked_sub(folded)? as u64;
+    let entries = rd_u16(stage, STAGE_ACTIVE_COUNT).max(rd_u16(stage, STAGE_MERKLE_COUNT)) as u64;
+    Some(METER.tree_setup + entries * (METER.tree_fiber + METER.tree_level * height))
 }
 
-/// The meter's price of the output dot closing a tiled chi run of `rows` rows: about three
-/// products per 32-row tile plus the unaligned ends, at an equality parent per product.
-fn dot_price(rows: usize) -> u64 {
-    METER.eq_parent * (3 * rows / TILE + 2 * TILE) as u64
+/// The meter's price of weight row `i`: the row and each of its wiring terms, each term also
+/// rebuilding its word's weight from factors when the word table is sparse (compact stages).
+fn row_price(vk: &VkView<'_>, i: usize, sparse: bool) -> u64 {
+    let terms: usize = (0..3)
+        .map(|side| {
+            let (lo, hi) = vk.wprg.row_term_range(i, side);
+            hi - lo
+        })
+        .sum();
+    let term = METER.weight_term + if sparse { METER.weight_sparse_term } else { 0 };
+    METER.weight_row + term * terms as u64
+}
+
+/// The meter's price of an equality sub-step's start and first unit: a tiled table's first
+/// sub-step also builds the tile factors.
+fn eq_start_price<L: TierLayout>(vk: &VkView<'_>, cursor: usize) -> u64 {
+    let tile = if cursor == 0 && tiled::<L>(vk) { METER.eq_tile } else { 0 };
+    METER.eq_setup + tile + EQ_UNIT as u64 * METER.eq_parent
 }
 
 fn verify_crank_step_tier<L: TierLayout, H: Keccak256Oracle>(
@@ -1520,7 +1532,7 @@ fn verify_crank_step_tier<L: TierLayout, H: Keccak256Oracle>(
         (0, true) => L::DEFAULT_TAIL_ROW_CHUNK_VAL,
         (n, _) => n,
     };
-    if let Some(price) = whole_step_price(stage[STAGE_TIER], step)
+    if let Some(price) = whole_step_price::<L>(vk, stage, step)
         && !units.more(price)
     {
         return Ok(false);
@@ -1843,11 +1855,11 @@ fn crank_outer_eq<L: TierLayout>(
     proof_len: usize,
     units: &mut Units,
 ) -> Result<(), u32> {
-    if !units.more(METER.eq_setup + EQ_UNIT as u64 * METER.eq_parent) {
+    let cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
+    if !units.more(eq_start_price::<L>(vk, cursor)) {
         return Ok(());
     }
     let (_, fv) = vk.flat_region();
-    let cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
     let (small, tbl) = split_tables::<L>(vk, scratch, tail)?;
     let r_i = load_r_i::<L>(state_buf, fv);
@@ -2242,11 +2254,25 @@ fn crank_inner_eq<L: TierLayout>(
     proof_len: usize,
     units: &mut Units,
 ) -> Result<(), u32> {
-    if !units.more(METER.eq_setup + EQ_UNIT as u64 * METER.eq_parent) {
+    let cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
+    let wv_s = vk.wprg.word_vars_for_tier(L::TIER);
+    // A compact stage with a sparse word table builds only its high factors (and the low
+    // cache) in the first sub-step, then goes straight to the weights.
+    let price = if cursor == 0
+        && stage[STAGE_LAYOUT] != 0
+        && vk.n_blocks() > 0
+        && vk.wprg.needs_scratch_tail()
+        && L::TIER == TIER_EVERYDAY80
+        && sparse_words(vk)
+    {
+        let entries = (1usize << (wv_s - RUN_TILE_BITS)) + (1 << RUN_TILE_BITS);
+        METER.eq_setup + entries as u64 * METER.eq_parent
+    } else {
+        eq_start_price::<L>(vk, cursor)
+    };
+    if !units.more(price) {
         return Ok(());
     }
-    let wv_s = vk.wprg.word_vars_for_tier(L::TIER);
-    let cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
     let (small, tbl) = split_tables::<L>(vk, scratch, tail)?;
     let mut rho_w = [L::F::ZERO; MAX_WORD_VARS_TOTAL];
@@ -2565,13 +2591,14 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
         let contiguous = |row: usize| (0..5).all(|j| {
             rd_u32(vk.wprg.side_terms(row + j, 2), 0) as usize == start + row - first + j
         });
-        // A tiled chi run pays for its closing output dot as it grows.
+        // A chi run pays for its start (with the closing output dot) and each cycle.
         let run = chi && !tiles.is_empty() && contiguous(i);
         if counted {
-            let mut price = rows_price(vk, i, if chi { 5 } else { 1 });
-            if run {
-                price += dot_price(5);
-            }
+            let mut price = if chi {
+                METER.chi_run + METER.chi_cycle
+            } else {
+                row_price(vk, i, sparse)
+            };
             if i == row_cursor {
                 price += METER.weight_setup;
             }
@@ -2593,10 +2620,7 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
                 if i + 5 > row_end
                     || !chi_cycle(vk, i)
                     || !contiguous(i)
-                    || counted
-                        && !units.more(
-                            rows_price(vk, i, 5) + dot_price(i + 5 - first) - dot_price(i - first),
-                        )
+                    || counted && !units.more(METER.chi_cycle)
                 {
                     break;
                 }
@@ -2787,7 +2811,7 @@ fn crank_wprg_weights<L: TierLayout>(
     let counted = units.counted();
     for i in row_cursor..row_end {
         let setup = if i == row_cursor { METER.weight_setup } else { 0 };
-        if counted && !units.more(setup + rows_price(vk, i, 1)) {
+        if counted && !units.more(setup + row_price(vk, i, false)) {
             row_end = i;
             break;
         }
@@ -3335,6 +3359,14 @@ fn crank_slir_weights<L: TierLayout>(
             r_j[k] = L::F::read_le(state_buf, L::ST_R_J + k * L::F::BYTES);
             rho_j[k] = L::F::read_le(state_buf, L::ST_RHO_J + k * L::F::BYTES);
         }
+        // Scanning a block for rotations costs a pass over its terms: skip it when even the
+        // block's cheaper form does not fit.
+        if t_cur == 0 && units.counted() {
+            let row = METER.slir_setup + METER.slir_unit * blk.row_work(0).1 as u64;
+            if !units.affords(rotation_price(&blk, true, true, true).min(row)) {
+                return Ok(());
+            }
+        }
         if t_cur == 0
             && L::TIER == TIER_EVERYDAY80
             && vk.wprg.needs_scratch_tail()
@@ -3392,7 +3424,9 @@ fn crank_slir_weights<L: TierLayout>(
                 let w = L::F::read_le(state_buf, L::ST_W_DATA_ACC) ^ (scale * dot);
                 w.write_le(state_buf, L::ST_W_DATA_ACC);
                 next += 1;
-                if next >= s.n_blocks || next - b == 2 || !valid || blk.count > 4 {
+                // A fixed crank contracts at most two blocks a sub-step; a counted one while
+                // its budget allows.
+                if next >= s.n_blocks || (next - b == 2 && !units.counted()) || !valid || blk.count > 4 {
                     break;
                 }
                 let other = s.block(next).ok_or(ERR_PROOF_FORMAT)?;
