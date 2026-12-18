@@ -22,8 +22,11 @@ its checks over the streams' values:
     `t_k` the tiling weight of claim `k` at `ρ`;
   - the exports stream from the step's exports position holds `ρ` and `e`.
 
-  The tiling weight is abstract here: `W z ρ` with the hypotheses `hsel` and
-  `htw` that `pieceSelectors` and `tilingWeight` compute it. -/
+  The tiling weight `W z ρ` enters through `TilingSpec` (what
+  `pieceSelectors` and `tilingWeight` compute);
+  `TransparentClosingTiling.closingTiling` gives it for the layout the
+  parameters spell, and `TransparentClosingBatch.closing_accepts_iff` states
+  the step with that weight. -/
 
 namespace PanZk.Zkvm.TransparentClosingSpec
 
@@ -285,7 +288,8 @@ def Checks (S : Streams) (C : Closing) (W : List BinExt320 → List BinExt320 �
 `committedVars + 1` values it exports. Hypotheses: `hn` (a claim at least;
 `Closing.ok`, which `TransparentClosing.parse` requires before the emitter
 builds the step, gives two) and `T` (the tiling weight `W` that
-`pieceSelectors` and `tilingWeight` compute). -/
+`pieceSelectors` and `tilingWeight` compute; `TransparentClosingTiling.closingTiling`
+gives it for `Closing.ok` parameters). -/
 theorem closing_spec {s : St} (h : Inv S s) (C : Closing) (hn : 0 < C.claims.length)
     {W : List BinExt320 → List BinExt320 → BinExt320} (T : TilingSpec S C W) :
     Spec S s (closing C) (Checks S C W s.cur.apos s.cur.sblocks s.epos)
