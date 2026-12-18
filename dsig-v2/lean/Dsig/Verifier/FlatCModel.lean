@@ -152,11 +152,14 @@ noncomputable instance model (E : FlatEnv F) : FlatC.Ops (MTk E) where
   word := E.w
   absorbWord t w := { t with log := t.log ++ [.absorb w] }
   align t := { t with aligned := true }
-  run t k kind a b :=
+  run t k kind a b _ _ _ :=
     let r := runOf E k kind a b
     { t with log := t.log ++ r.log, ok := t.ok && r.ok, s := r.s, ch := r.ch }
+  sealRun t := t
   claim t j b n b' n' sel m := { t with claims := t.claims ++ [claimOf t.s t.ch j b n b' n' sel m] }
   batch t := batchSt E t
+  hbatch t _ := { t with ok := false }
+  fold t _ := { t with ok := false }
   fail t := { t with ok := false }
 
 section defs
@@ -167,15 +170,20 @@ variable {E : FlatEnv F}
 @[simp] theorem absorbWord_def (t : FlatSt F) (w : UInt64) :
     FlatC.Ops.absorbWord (T := MTk E) t w = { t with log := t.log ++ [.absorb w] } := rfl
 @[simp] theorem align_def (t : FlatSt F) : FlatC.Ops.align (T := MTk E) t = { t with aligned := true } := rfl
-@[simp] theorem run_def (t : FlatSt F) (k kind a b : UInt64) :
-    FlatC.Ops.run (T := MTk E) t k kind a b =
+@[simp] theorem run_def (t : FlatSt F) (k kind a b base sends prods : UInt64) :
+    FlatC.Ops.run (T := MTk E) t k kind a b base sends prods =
       { t with
         log := t.log ++ (runOf E k kind a b).log, ok := t.ok && (runOf E k kind a b).ok,
         s := (runOf E k kind a b).s, ch := (runOf E k kind a b).ch } := rfl
+@[simp] theorem sealRun_def (t : FlatSt F) : FlatC.Ops.sealRun (T := MTk E) t = t := rfl
 @[simp] theorem claim_def (t : FlatSt F) (j b n b' n' sel m : UInt64) :
     FlatC.Ops.claim (T := MTk E) t j b n b' n' sel m =
       { t with claims := t.claims ++ [claimOf t.s t.ch j b n b' n' sel m] } := rfl
 @[simp] theorem batch_def (t : FlatSt F) : FlatC.Ops.batch (T := MTk E) t = batchSt E t := rfl
+@[simp] theorem hbatch_def (t : FlatSt F) (o : UInt64) :
+    FlatC.Ops.hbatch (T := MTk E) t o = { t with ok := false } := rfl
+@[simp] theorem fold_def (t : FlatSt F) (o : UInt64) :
+    FlatC.Ops.fold (T := MTk E) t o = { t with ok := false } := rfl
 
 end defs
 
@@ -230,10 +238,10 @@ structure RunRes (F : Type) where
 
 /-- What run `k`, whose record is at word `o`, does. -/
 noncomputable def runRes (o k : UInt64) : RunRes F :=
-  let h := E.w (o + 3)
+  let h := E.w (o + 6)
   let r := runOf E k (E.w o) (E.w (o + 1)) (E.w (o + 2))
-  let oc := o + 4 + h
-  ⟨r, (.absorb k :: (idx 0 h).map fun j => .absorb (E.w (o + 4 + j))) ++ r.log,
+  let oc := o + 7 + h
+  ⟨r, (.absorb k :: (idx 0 h).map fun j => .absorb (E.w (o + 7 + j))) ++ r.log,
     (idx 0 (E.w oc)).map (claimAt E r.s r.ch (oc + 1))⟩
 
 /-- A run's effect on the state. -/
@@ -246,8 +254,8 @@ theorem runAt_eq (o k : UInt64) (t : FlatSt F) :
     FlatC.runAt (T := MTk E) o k t = runApply (runRes E o k) t := by
   simp only [FlatC.runAt, FlatC.rd]
   rw [claimsFrom_eq, absorbFrom_eq]
-  simp only [word_def, absorbWord_def, run_def, runApply, runRes, List.append_assoc, List.cons_append,
-    List.nil_append]
+  simp only [word_def, absorbWord_def, run_def, sealRun_def, runApply, runRes, List.append_assoc,
+    List.cons_append, List.nil_append]
 
 /-- Run `k`'s result, its record at word `rd (oT + k)`. -/
 noncomputable def runK (oT k : UInt64) : RunRes F := runRes E (E.w (oT + k)) k
@@ -294,9 +302,12 @@ def bindLog : List (TOp F) := (idx 0 (E.w 1)).map fun j => .absorb (E.w (3 + j))
 /-- Every run's result, in order. -/
 noncomputable def runs : List (RunRes F) := (idx 0 (E.w 2)).map (runK E (3 + E.w 1))
 
-/-- The end: the claim batch (ending `1`) on the claims, then the transcript aligned. -/
+/-- The end: the claim batch (ending `1`) on the claims, then the transcript aligned. The hiding
+ending (`2`) is refused here: this model's runs are the transparent ones (`sealRun` is nothing,
+their receivers multiply values in the clear), and the hiding claim batch and bank fold are not
+modelled at it. -/
 noncomputable def finish (t : FlatSt F) : FlatSt F :=
-  FlatC.Ops.align (T := MTk E) (if E.w 0 == 1 then FlatC.Ops.batch (T := MTk E) t else t)
+  FlatC.Ops.align (T := MTk E) (FlatC.finish (T := MTk E) (E.w 0) (3 + E.w 1 + E.w 2) t)
 
 /-- **The flat verifier at the model**: on words it runs, the binding words absorbed, every run's
 result applied in order, then the end. -/
@@ -322,8 +333,9 @@ theorem mid_spec :
 * the transcript's log is the binding words, then each run's counter, header words and receiver's
   log, then (ending `1`) the claim batch's log; the transcript is then aligned for the opening;
 * the claims are every run's outputs at their lifted points, in order;
-* it accepts iff every run's receiver accepts and, ending `1`, the claims' points have the claim
-  view's length and the claim batch accepts on them;
+* ending `0`, it accepts iff every run's receiver accepts; ending `1`, iff besides the claims'
+  points have the claim view's length and the claim batch accepts on them; the hiding ending `2`
+  is refused at this model, whose runs are the transparent ones;
 * ending `1`, the reduced claim is the claim batch's `(ρ, e)`, its point the claims' points and its
   starting values the claims' values. -/
 theorem verify_spec (hw : FlatC.wordsOk (MTk E) = true) :
@@ -331,8 +343,8 @@ theorem verify_spec (hw : FlatC.wordsOk (MTk E) = true) :
     let cs := (runs E).flatMap (·.claims)
     let b := batchRun E cs
     r.aligned = true ∧ r.claims = cs ∧
-    (E.w 0 ≠ 1 → r.log = bindLog E ++ (runs E).flatMap (·.log) ∧ r.ok = (runs E).all (·.out.ok) ∧
-      r.reduced = none) ∧
+    (E.w 0 ≠ 1 → r.log = bindLog E ++ (runs E).flatMap (·.log) ∧
+      r.ok = ((runs E).all (·.out.ok) && E.w 0 != 2) ∧ r.reduced = none) ∧
     (E.w 0 = 1 →
       (r.ok = ((runs E).all (·.out.ok) && pointsOk E cs && b.st.ok)) ∧
       (pointsOk E cs = true →
@@ -347,7 +359,7 @@ theorem verify_spec (hw : FlatC.wordsOk (MTk E) = true) :
   rw [hr]
   by_cases hm : E.w 0 = 1
   · have hb : (E.w 0 == 1) = true := by simp [hm]
-    simp only [finish, hb, ↓reduceIte, batch_def, align_def]
+    simp only [finish, FlatC.finish, hb, ↓reduceIte, batch_def, align_def]
     refine ⟨trivial, ?_, fun h => absurd hm h, fun _ => ?_⟩
     · unfold batchSt; split <;> exact h2
     · unfold batchSt
@@ -358,8 +370,15 @@ theorem verify_spec (hw : FlatC.wordsOk (MTk E) = true) :
       · simp only [Bool.not_eq_true] at hp
         simp only [hp, Bool.false_eq_true, ↓reduceIte, Bool.and_false, Bool.false_and, false_implies, and_true]
   · have hb : (E.w 0 == 1) = false := by simp [hm]
-    simp only [finish, hb, Bool.false_eq_true, ↓reduceIte, align_def]
-    exact ⟨trivial, h2, fun _ => ⟨h1, h3, hrd⟩, fun h => absurd h hm⟩
+    by_cases hh : E.w 0 = 2
+    · have hb2 : (E.w 0 == 2) = true := by simp [hh]
+      simp only [finish, FlatC.finish, hb, hb2, Bool.false_eq_true, ↓reduceIte, align_def, hbatch_def,
+        fold_def]
+      exact ⟨trivial, h2, fun _ => ⟨h1, by simp [hh], hrd⟩, fun h => absurd h hm⟩
+    · have hb2 : (E.w 0 == 2) = false := by simp [hh]
+      have hb2' : (E.w 0 != 2) = true := by simp [hh]
+      simp only [finish, FlatC.finish, hb, hb2, Bool.false_eq_true, ↓reduceIte, align_def]
+      exact ⟨trivial, h2, fun _ => ⟨h1, by rw [h3, hb2', Bool.and_true], hrd⟩, fun h => absurd h hm⟩
 
 /-- **The flat verifier accepts**: the compiled sequence accepts at the model, and every challenge
 in its log is the duplex's draw over everything absorbed before it, from the fresh transcript

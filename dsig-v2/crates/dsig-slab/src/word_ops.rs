@@ -5241,8 +5241,12 @@ impl WordAndCo<'_> {
     /// This coprocessor's run of the flat verifier (`crate::flat_lean`): the header's words and
     /// the claim of [`Coprocessor::verify_in`], the segment's value (pushed last) at the inner
     /// sum-check's point, the receiver's last `6 + word_vars` draws.
-    pub(crate) fn flat_run(&self, layout: &Layout, proof: &WordAndProof) -> Result<crate::flat_lean::FlatRun, WordOpsError> {
-        use crate::flat_lean::{ClaimAt, FlatRun, Kind};
+    pub(crate) fn flat_run<'p, A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &WordAndProof,
+    ) -> Result<crate::flat_lean::FlatRun<'p, A>, WordOpsError> {
+        use crate::flat_lean::{ClaimAt, FlatRun, HidRun, Kind};
         let mut header = Vec::new();
         let mut h = PublicHeader::recording(&mut header);
         self.bind_header(layout, &mut h)?;
@@ -5252,7 +5256,7 @@ impl WordAndCo<'_> {
         let inner = BIT_VARS + self.system.transparent_word_vars();
         Ok(FlatRun {
             kind: Kind::WordRows,
-            receive: crate::word_rows_lean::receive_raw::<Plain>,
+            receive: crate::word_rows_lean::receive_raw::<A>,
             a: 0,
             b: 0,
             header,
@@ -5260,6 +5264,7 @@ impl WordAndCo<'_> {
             words: crate::word_rows_lean::words(self.system, 0),
             labels: crate::word_rows_lean::LABELS,
             sent: self.sent(proof)?,
+            hid: HidRun::default(),
         })
     }
 }

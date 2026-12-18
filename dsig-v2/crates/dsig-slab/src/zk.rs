@@ -397,7 +397,7 @@ pub(crate) fn encode_shapes_words(shapes: &[Vec<Vec<usize>>]) -> Vec<u64> {
 /// uniform layout words `(uniform_rows, pad_bits, num_masks)`, full ordered coprocessor `shapes`,
 /// logical layout words, application statement, profile, and **last** the 48-byte commitment root,
 /// returning the [`BoundStatement`] handed to [`UniformPlan::open_bound`] /
-/// [`UniformPlan::verify_bound`].
+/// [`UniformPlan::verify_bound`]. The words absorbed are [`uniform_statement_words`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bind_uniform_statement(
     t: &mut BinTranscript,
@@ -409,23 +409,57 @@ pub(crate) fn bind_uniform_statement(
     profile: BinZkProfile,
     commitment: &BinCommitment,
 ) -> BoundStatement {
-    BoundStatement::bind_with(
-        &plan.params,
-        commitment,
-        t,
-        LABEL_STATEMENT,
-        LABEL_ROOTS,
-        |t| {
-            t.absorb_header(LABEL_STATEMENT, LABEL_PCS_MODE_UNIFORM);
-        },
-        |t| {
-            t.absorb_words(LABEL_STATEMENT, &[plan.uniform_rows as u64, plan.pad_bits as u64, num_masks as u64]);
-            t.absorb_words(LABEL_STATEMENT, &encode_shapes_words(shapes));
-            t.absorb_words(LABEL_STATEMENT, &layout.descriptor_words());
-            t.absorb_header(LABEL_STATEMENT, statement);
-            t.absorb_small(LABEL_STATEMENT, &[profile.id()]);
-        },
-    )
+    t.absorb_words(LABEL_STATEMENT, &uniform_statement_words(plan, shapes, num_masks, statement, layout, profile, commitment));
+    BoundStatement::bind_with(&plan.params, commitment, &mut BinTranscript::new(b""), b"", b"", |_| {}, |_| {})
+}
+
+/// The words [`bind_uniform_statement`] absorbs, in order: the mode tag as a byte string, the
+/// opening's descriptor words, `(uniform_rows, pad_bits, num_masks)`, the coprocessors' `shapes`,
+/// the layout's descriptor words, the statement as a byte string, the profile byte, the root's
+/// words at the opening's digest width (`BoundStatement::bind_with`'s order). The hiding flat
+/// verifier (`crate::flat_lean`) absorbs them as its binding words.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn uniform_statement_words(
+    plan: &UniformPlan,
+    shapes: &[Vec<Vec<usize>>],
+    num_masks: usize,
+    statement: &[u8],
+    layout: &Layout,
+    profile: BinZkProfile,
+    commitment: &BinCommitment,
+) -> Vec<u64> {
+    let mut words = Vec::new();
+    let mut h = crate::hidden::PublicHeader::recording(&mut words);
+    h.absorb_header(LABEL_STATEMENT, LABEL_PCS_MODE_UNIFORM);
+    h.absorb_words(LABEL_STATEMENT, &plan.params.descriptor_words());
+    h.absorb_words(LABEL_STATEMENT, &[plan.uniform_rows as u64, plan.pad_bits as u64, num_masks as u64]);
+    h.absorb_words(LABEL_STATEMENT, &encode_shapes_words(shapes));
+    h.absorb_words(LABEL_STATEMENT, &layout.descriptor_words());
+    h.absorb_header(LABEL_STATEMENT, statement);
+    h.absorb_small(LABEL_STATEMENT, &[profile.id()]);
+    let root: Vec<u64> = commitment
+        .root
+        .chunks(8)
+        .take(plan.params.digest_width().words())
+        .map(|c| u64::from_le_bytes(c.try_into().expect("whole words")))
+        .collect();
+    h.absorb_words(LABEL_ROOTS, &root);
+    words
+}
+
+/// The opening's word claim of the one bank query `q` the compiled bank fold states
+/// (`Dsig.Verifier.SealC.fold`, [`crate::seal_lean::fold`]): bank slot `j`, limb `l` at table word
+/// `reserved.bank_word_index(5 j + l)` with weight `coeff_j · Y^l`, slots ascending.
+pub(crate) fn bank_word_claim(reserved: &ReservedLayout, q: SparseQuery) -> WordClaim {
+    let mut terms = Vec::with_capacity(q.terms.len() * 5);
+    for (slot, coeff) in q.terms {
+        let mut w = coeff;
+        for limb in 0..5 {
+            terms.push((reserved.bank_word_index(5 * slot + limb), w));
+            w = w.mul_y();
+        }
+    }
+    WordClaim { terms, value: q.value }
 }
 
 // Selected by the enclosing protocol on both sides, never by proof bytes.
@@ -1000,7 +1034,11 @@ impl ZkSlabVerifier {
             self.sparse.push(q);
         }
         laps.lap("verify: claim batch");
-        let word_claim = fold_bank_queries(&u.reserved, self.num_masks, &self.sparse, t)?;
+        let word_claim = match crate::seal_lean::fold(t, &self.sparse) {
+            Some(Some(q)) if q.terms.iter().all(|&(slot, _)| slot < self.num_masks) => Some(bank_word_claim(&u.reserved, q)),
+            Some(None) => None,
+            _ => return Err(ZkSlabError::Masks),
+        };
         laps.lap("verify: bank fold");
         match u.backend {
             UniformBackend::Coset => u.plan

@@ -382,7 +382,8 @@ theorem accepts_runs (d0 : Duplex) (hw : FlatC.wordsOk (MTk E) = true) (hA : Acc
       simp only [Bool.and_eq_true, List.all_eq_true] at hok
       exact hok.1.1
     · rw [(h0 hm).2.1] at hok
-      simpa only [List.all_eq_true] using hok
+      simp only [Bool.and_eq_true, List.all_eq_true] at hok
+      exact hok.1
   obtain ⟨tail, ht⟩ := hlog
   rw [ht] at hfs
   have hsplit : (runs E).flatMap (·.log) =

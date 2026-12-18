@@ -31,7 +31,7 @@ use dsig_field::field::Field as _;
 use super::{
     ArxCo, ArxError, ArxOp, ArxProof, LABEL_FINALS, LABEL_POSITIONS, LABEL_ROWS, LABEL_SKIP, LABEL_VALUE, Sh, mask,
 };
-use crate::flat_lean::{ClaimAt, FlatRun, Kind};
+use crate::flat_lean::{ClaimAt, FlatRun, HidRun, Kind};
 use crate::hidden::{Algebra, Plain, PublicHeader};
 use crate::intmul_lean::{Arena, Labels, ONE_H, ZERO_H};
 use crate::layout::Layout;
@@ -192,7 +192,7 @@ impl ArxCo<'_> {
     /// skip zerocheck's `V` row rounds (`s`), `gamma`, then the `P` positions rounds (`rho`): part
     /// `p`'s claims are its values at `rho ‖ s_g[..group vars]` (sub-slot B's at the first
     /// `sb + hv` of `rho`), `s_g` being `s` from its coordinate `k_vars - 1` on.
-    pub(crate) fn flat_run(&self, layout: &Layout, proof: &ArxProof) -> Result<FlatRun, ArxError> {
+    pub(crate) fn flat_run<'p, A: Algebra>(&self, layout: &Layout, proof: &ArxProof) -> Result<FlatRun<'p, A>, ArxError> {
         let mut header = Vec::new();
         let mut h = PublicHeader::recording(&mut header);
         self.absorb_header(layout, &mut h)?;
@@ -221,7 +221,18 @@ impl ArxCo<'_> {
                 claims.push(ClaimAt::lifted(layout, seg_b, total - 2 - per * k, (rho, sb + p.half_vars()), (s_g, gl)));
             }
         }
-        Ok(FlatRun { kind: Kind::Arx, receive: receive_raw::<Plain>, a: 0, b: 0, header, claims, words, labels: LABELS, sent })
+        Ok(FlatRun {
+            kind: Kind::Arx,
+            receive: receive_raw::<A>,
+            a: 0,
+            b: 0,
+            header,
+            claims,
+            words,
+            labels: LABELS,
+            sent,
+            hid: HidRun::default(),
+        })
     }
 }
 

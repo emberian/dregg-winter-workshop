@@ -16,6 +16,8 @@ cross terms and opened values the proof sent, and the challenge `e` the transcri
 * `check_ok`: on words whose slot arithmetic does not wrap (`WordsOk`), the check accepts iff
   every product's two facts are zero; the scratch list is the products, the cross terms, `e`
   and the opened values.
+* `fold_ok`: the bank fold (`SealC.fold`, `se_fold`) on `n ≥ 1` queries accepts iff
+  `Σ_{i < n} e^i q_i = 0` (`psum`), `q_i` query `i`'s value under the bank and `e` the drawn `λ`.
 
 The theorem is about the definition `se_seal` runs, at this model. That the facts being zero
 under the bank binds each product (`w_j` is `a b` except when `e` is one of few values) is
@@ -23,7 +25,7 @@ under the bank binds each product (`w_j` is `a b` except when `e` is one of few 
 
 namespace Dsig.Verifier.SealCModel
 
-open Dsig.Verifier.SealC (checkFrom check opens ties sub_succ_lt)
+open Dsig.Verifier.SealC (checkFrom check opens ties sub_succ_lt foldFrom fold)
 open Dsig.Piop CommRingOps LawfulCommRing
 
 set_option autoImplicit false
@@ -39,6 +41,8 @@ structure Env (F : Type) where
   e : F
   fac : Nat → Nat → F
   bank : Nat → F
+  /-- The bank queries' values under the bank (the bank fold's `query i`). -/
+  q : Nat → F
 
 /-- The scratch list and whether every check so far held. -/
 structure St (F : Type) where
@@ -58,6 +62,7 @@ noncomputable instance model (env : Env F) : SealC.Ops (Model env) (Tok env) whe
   assertZero t h := { t with ok := t.ok && @decide ((h : F) = zero) (Classical.propDecidable _) }
   factor j i := env.fac j.toNat i.toNat
   slot s := env.bank s.toNat
+  query i := env.q i.toNat
 
 variable {env : Env F}
 
@@ -220,6 +225,75 @@ theorem check_ok (hw : WordsOk env) :
     rw [Bool.true_and, UInt64.toNat_zero, allFrom_iff]
     exact ⟨fun h j hj => h j (Nat.zero_le _) hj, fun h j _ hj => h j hj⟩
 
+/-! ## The bank fold -/
+
+/-- `λ^k`. -/
+def pw (lam : F) : Nat → F
+  | 0 => one
+  | k + 1 => mul (pw lam k) lam
+
+/-- `Σ_{i < n} λ^i q_i`. -/
+def psum (q : Nat → F) (lam : F) : Nat → F
+  | 0 => zero
+  | n + 1 => add (psum q lam n) (mul (pw lam n) (q n))
+
+theorem foldFrom_eq (n : UInt64) (i : UInt64) (hi : i ≤ n) :
+    foldFrom (Model env) (T := Tok env) n env.e i (psum env.q env.e i.toNat) (pw env.e i.toNat)
+      = psum env.q env.e n.toNat := by
+  induction h : (n - i).toNat generalizing i with
+  | zero =>
+    have : i = n := by
+      have := UInt64.le_iff_toNat_le.1 hi
+      rw [UInt64.toNat_sub_of_le _ _ hi] at h
+      exact UInt64.toNat_inj.1 (by omega)
+    subst this
+    rw [foldFrom]; simp
+  | succ k ih =>
+    have hlt : i < n := by
+      rcases UInt64.le_iff_lt_or_eq.1 hi with h' | h'
+      · exact h'
+      · subst h'; simp at h
+    have hn := UInt64.lt_iff_toNat_lt.1 hlt
+    have hi1 : (i + 1).toNat = i.toNat + 1 := by
+      rw [UInt64.toNat_add]; simp; have := n.toNat_lt; omega
+    rw [foldFrom, dif_pos hlt]
+    have e1 : (add (psum env.q env.e i.toNat) (mul (pw env.e i.toNat) (env.q i.toNat)) : F)
+        = psum env.q env.e (i + 1).toNat := by rw [hi1]; rfl
+    have e2 : (mul (pw env.e i.toNat) env.e : F) = pw env.e (i + 1).toNat := by rw [hi1]; rfl
+    have h' := h
+    rw [UInt64.toNat_sub_of_le _ _ hi] at h'
+    have := ih (i + 1) (UInt64.le_iff_toNat_le.2 (by omega))
+      (by rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)), hi1]; omega)
+    rw [← e1, ← e2] at this
+    exact this
+
+/-- **What the compiled bank fold accepts**: on `n ≥ 1` queries (the word `0`), from an empty
+scratch list, `fold` draws `e` and accepts iff `Σ_{i < n} e^i q_i = 0` under the bank. About the
+definition `se_fold` runs, at this model. That this binds every `q_i = 0` except for at most
+`n - 1` values of `e` is the one-variable root bound; the bank is what the opening proves. -/
+theorem fold_ok (hn : env.w 0 ≠ 0) :
+    (fold (Model env) (⟨[], true⟩ : Tok env)).ok = true ↔ psum env.q env.e (env.w 0).toNat = zero := by
+  have hb : (env.w 0 == 0) = false := by simp [hn]
+  have h1 : (1 : UInt64) ≤ env.w 0 := by
+    apply UInt64.le_iff_toNat_le.2
+    have : (env.w 0).toNat ≠ 0 := fun h => hn (UInt64.toNat_inj.1 (by simpa using h))
+    simp; omega
+  have hq0 : (env.q (0 : UInt64).toNat : F) = psum env.q env.e (1 : UInt64).toNat := by
+    show env.q 0 = add zero (mul one (env.q 0))
+    rw [zero_add, one_mul]
+  have hl : (env.e : F) = pw env.e (1 : UInt64).toNat := by
+    show env.e = mul one env.e
+    rw [one_mul]
+  have hw0 : (SealC.Ops.word (Model env) 0 == 0) = false := hb
+  unfold fold
+  simp only []
+  rw [hw0]
+  change (true && @decide (foldFrom (Model env) (T := Tok env) (env.w 0) env.e 1 (env.q (0 : UInt64).toNat)
+      env.e = zero) (Classical.propDecidable _)) = true ↔ _
+  have e := foldFrom_eq (env := env) (env.w 0) 1 h1
+  rw [← hq0, ← hl] at e
+  simp only [Bool.true_and, decide_eq_true_eq, e]
+
 end Dsig.Verifier.SealCModel
 
-#assert_std_axioms Dsig.Verifier.SealCModel.check_ok
+#assert_std_axioms Dsig.Verifier.SealCModel.check_ok Dsig.Verifier.SealCModel.fold_ok

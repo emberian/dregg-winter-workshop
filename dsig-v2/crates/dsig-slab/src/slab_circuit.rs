@@ -2398,6 +2398,10 @@ pub fn verify_slab_circuit_tiled(
     verify_slab_circuit_layout(true, circuit, pub_io, context, profile, dest, proof)
 }
 
+/// [`verify_slab_circuit`] on the instance plan (`tiled` or not). The sequence up to the opening is
+/// the compiled Lean definition `Dsig.Verifier.FlatC.verify` in its hiding ending
+/// ([`verify_hiding_flat`]); a plan with lookups or Keccak-f calls, whose receivers are not
+/// compiled Lean, runs the Rust sequence [`verify_hiding_rust`].
 #[allow(clippy::too_many_arguments)]
 fn verify_slab_circuit_layout(
     tiled: bool,
@@ -2408,8 +2412,7 @@ fn verify_slab_circuit_layout(
     dest: Destination,
     proof: &SlabCircuitProof,
 ) -> Result<(), SlabCircuitError> {
-    // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>`; the finish's
-    // parts are `ZkSlabVerifier::finish_with_rows`'s lines.
+    // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>`.
     let mut laps = crate::slab::PhaseTimer::start();
     let plan = circuit.build_instance_plan(pub_io, tiled)?;
     if proof.mul_proofs.len() != plan.mul_cos.len()
@@ -2419,28 +2422,128 @@ fn verify_slab_circuit_layout(
     {
         return Err(SlabCircuitError::ProofShape);
     }
-    laps.lap("verify: plan");
-    let mut t = BinTranscript::new(TRANSCRIPT_TAG);
     let statement = circuit.statement_bytes(pub_io, context);
-    let mut verifier =
-        ZkSlabVerifier::new_for_opening(plan.layout.clone(), &plan.shapes(), &proof.opening, &statement, profile, &crate::zk::PlanChoice::Table(dest), &mut t)
+    if !plan.shout_cos.is_empty() || !plan.call_cos.is_empty() {
+        return verify_hiding_rust(&plan, &statement, profile, dest, proof);
+    }
+    let layout = &plan.layout;
+    let mut runs = vec![hidden_run(&plan.word_co, layout, &proof.and_proof, |x| plan.word_co.flat_run(layout, x)).map_err(SlabCircuitError::WordOps)?];
+    for (co, x) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
+        runs.push(hidden_run(co, layout, x, |x| co.flat_run(layout, x)).map_err(SlabCircuitError::IntMul)?);
+    }
+    for (co, x) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
+        runs.push(hidden_run(co, layout, x, |x| co.flat_run(layout, x)).map_err(SlabCircuitError::Arx)?);
+    }
+    runs.push(hidden_run(&plan.wiring, layout, &proof.wiring_proof, |x| plan.wiring.flat_run(false, layout, x)).map_err(SlabCircuitError::Wiring)?);
+    laps.lap("verify: plan");
+    verify_hiding_flat(layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs)?;
+    laps.lap("verify: compiled sequence and opening");
+    Ok(())
+}
+
+/// One coprocessor's hiding run of the flat verifier: its run on the proof's padded payload
+/// (`run`, the coprocessor's `flat_run` in the hiding mode) with its bank block's shape and the
+/// proof's products, cross terms and opened values.
+fn hidden_run<'p, C: Coprocessor, E>(
+    co: &C,
+    layout: &Layout,
+    proof: &'p HiddenProof<C::Proof>,
+    run: impl FnOnce(&C::Proof) -> Result<crate::flat_lean::FlatRun<'p, crate::hidden::Recorder<'p>>, E>,
+) -> Result<crate::flat_lean::FlatRun<'p, crate::hidden::Recorder<'p>>, E> {
+    let mut r = run(proof.inner())?;
+    r.hid = crate::flat_lean::HidRun::new(co.hidden_shape(layout), proof.products(), proof.cross(), proof.opened());
+    Ok(r)
+}
+
+/// The hiding verifier of a slab whose receivers are all compiled Lean, as `FlatC.verify` in its
+/// hiding ending (`crate::flat_lean::verify_hiding`): the binding words are what
+/// `BinTranscript::new(tag)` and `zk::bind_uniform_statement` absorb, each run's bank block is laid
+/// out from `shapes` as `ZkSlabVerifier` lays it (one block per coprocessor, the claim batch's
+/// `2 bit_vars` slots after them), the runs in the prover's order with their product checks, then
+/// the hiding claim batch on the reserved layout and the bank fold; the uniform opening is checked
+/// on the reduced claim and the bank's word claim. A refusal of the compiled sequence is
+/// [`SlabCircuitError::Refused`].
+#[allow(clippy::too_many_arguments)]
+fn verify_hiding_flat<'p>(
+    layout: &Layout,
+    shapes: &[Vec<Vec<usize>>],
+    opening: &ZkSlabOpening,
+    tag: &[u8],
+    statement: &[u8],
+    profile: BinZkProfile,
+    dest: Destination,
+    mut runs: Vec<crate::flat_lean::FlatRun<'p, crate::hidden::Recorder<'p>>>,
+) -> Result<(), SlabCircuitError> {
+    use dsig_binfield::zk_masks::MaskLayout;
+    let ZkSlabOpening::Uniform(o) = opening;
+    if o.profile != profile {
+        return Err(SlabCircuitError::Slab(ZkSlabError::ProfileMismatch));
+    }
+    if runs.len() != shapes.len() {
+        return Err(SlabCircuitError::Slab(ZkSlabError::Masks));
+    }
+    let mut slot = 0usize;
+    for (run, cop) in runs.iter_mut().zip(shapes) {
+        if run.hid.mask_shape() != *cop {
+            return Err(SlabCircuitError::Slab(ZkSlabError::Masks));
+        }
+        let mut base = None;
+        for degrees in cop {
+            let (l, next) = MaskLayout::at(slot, degrees);
+            base.get_or_insert(l.offsets[0]);
+            slot = next;
+        }
+        run.hid.base = base.ok_or(SlabCircuitError::Slab(ZkSlabError::Masks))?;
+    }
+    let (plan, reserved) =
+        crate::zk::resolve_uniform_plan(layout, slot, crate::zk::uniform_target(profile), &crate::zk::PlanChoice::Table(dest))
             .map_err(SlabCircuitError::Slab)?;
-    laps.lap("verify: bind");
+    let (batch_layout, num_masks) = MaskLayout::at(slot, &[2 * plan.params.bit_vars - 1]);
+    let mut binding = Vec::new();
+    let mut h = crate::hidden::PublicHeader::recording(&mut binding);
+    h.absorb_word(b"format", dsig_binfield::transcript::FORMAT_WORD);
+    h.absorb_header(b"context", tag);
+    binding.extend(crate::zk::uniform_statement_words(&plan, shapes, num_masks, statement, layout, profile, &o.commitment));
+    let claims: usize = runs.iter().map(|r| r.claims.len()).sum();
+    if claims == 0 {
+        return Err(SlabCircuitError::Slab(ZkSlabError::Masks));
+    }
+    let (words, sent) = crate::claim_batch::flat_batch(&reserved, claims, &o.batch).map_err(|_| SlabCircuitError::Slab(ZkSlabError::Batch))?;
+    let ending = crate::flat_lean::Ending::Hiding { words, sent, base: batch_layout.offsets[0], slots: num_masks };
+    let (mut t, verdict) = crate::flat_lean::verify_hiding(&binding, runs, ending).ok_or(SlabCircuitError::Refused)?;
+    let reduced = verdict.reduced.ok_or(SlabCircuitError::Refused)?;
+    let word_claim = verdict.bank.map(|q| crate::zk::bank_word_claim(&reserved, q));
+    // The opening's parameters and root are among the binding words the compiled sequence
+    // absorbed; `bind_with` on a scratch transcript only makes the token that says so.
+    let bound = dsig_binfield::pcs::BoundStatement::bind_with(&plan.params, &o.commitment, &mut BinTranscript::new(b""), b"", b"", |_| {}, |_| {});
+    plan.verify_bound_encoded(&bound, &o.commitment, &[reduced], word_claim.as_ref(), &o.pcs, dsig_binfield::pcs::FiberWire::Full, &mut t)
+        .map_err(|e| SlabCircuitError::Slab(ZkSlabError::Pcs(e)))
+}
+
+/// The Rust sequence of a hiding proof whose plan has lookups or Keccak-f calls: the coprocessors'
+/// verifiers in order on one transcript ([`ZkSlabVerifier`]), then the opening.
+fn verify_hiding_rust(
+    plan: &SlabCircuitPlan<'_>,
+    statement: &[u8],
+    profile: BinZkProfile,
+    dest: Destination,
+    proof: &SlabCircuitProof,
+) -> Result<(), SlabCircuitError> {
+    let mut t = BinTranscript::new(TRANSCRIPT_TAG);
+    let mut verifier =
+        ZkSlabVerifier::new_for_opening(plan.layout.clone(), &plan.shapes(), &proof.opening, statement, profile, &crate::zk::PlanChoice::Table(dest), &mut t)
+            .map_err(SlabCircuitError::Slab)?;
     verifier
         .run_hidden(&plan.word_co, &proof.and_proof, &mut t)
         .map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
-    laps.lap("verify: word rows");
     for (mul, mul_proof) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
         verifier.run_hidden(mul, mul_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::IntMul))?;
-        laps.lap("verify: multiplier");
     }
     for (co, shout_proof) in plan.shout_cos.iter().zip(&proof.shout_proofs) {
         verifier.run_hidden(co, shout_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?;
-        laps.lap("verify: shout");
     }
     for (co, arx_proof) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
         verifier.run_hidden(co, arx_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?;
-        laps.lap("verify: arx program");
     }
     for (co, call_proof) in plan.call_cos.iter().zip(&proof.call_proofs) {
         match (co, call_proof) {
@@ -2448,12 +2551,10 @@ fn verify_slab_circuit_layout(
                 verifier.run_hidden(k, p, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Keccak))?;
             }
         }
-        laps.lap("verify: call");
     }
     verifier
         .run_hidden(&plan.wiring, &proof.wiring_proof, &mut t)
         .map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
-    laps.lap("verify: wiring");
     verifier.finish_slab(&proof.opening, &mut t).map_err(SlabCircuitError::Slab)
 }
 
@@ -2744,7 +2845,7 @@ pub fn transparent_receiver_runs(
 /// The flat statement of a transparent proof ([`crate::flat_lean::verify`]'s arguments).
 struct TransparentFlat {
     binding: Vec<u64>,
-    runs: Vec<crate::flat_lean::FlatRun>,
+    runs: Vec<crate::flat_lean::FlatRun<'static, crate::hidden::Plain>>,
     /// The claim batch's statement words and proof values, when the claims are batched.
     batch: Option<(Vec<u64>, Vec<dsig_binfield::BinExt>)>,
 }
@@ -2771,7 +2872,7 @@ fn transparent_flat(
     for (co, x) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
         runs.push(co.flat_run(layout, x).map_err(SlabCircuitError::Arx)?);
     }
-    runs.push(plan.wiring.generated().flat_run(layout, &proof.wiring_proof).map_err(SlabCircuitError::Wiring)?);
+    runs.push(plan.wiring.flat_run(true, layout, &proof.wiring_proof).map_err(SlabCircuitError::Wiring)?);
     let claims: usize = runs.iter().map(|r| r.claims.len()).sum();
     let batched = !direct && (claims >= 2 || (layout.is_tiled() && claims > 0));
     let batch = match (batched, &proof.opening.batch) {
@@ -3054,10 +3155,37 @@ pub fn verify_slab_circuit_batch(
             return Err(SlabCircuitError::ProofShape);
         }
     }
-    let mut t = BinTranscript::new(BATCH_TRANSCRIPT_TAG);
     let statement = batch_statement(items);
+    if plan.members.iter().any(|(_, _, shout_cos)| !shout_cos.is_empty()) {
+        return verify_batch_rust(&plan, &statement, profile, dest, proof);
+    }
+    let layout = &plan.layout;
+    let mut runs = Vec::new();
+    for ((word_co, mul_cos, _), member) in plan.members.iter().zip(&proof.members) {
+        runs.push(hidden_run(word_co, layout, &member.and_proof, |x| word_co.flat_run(layout, x)).map_err(SlabCircuitError::WordOps)?);
+        for (co, x) in mul_cos.iter().zip(&member.mul_proofs) {
+            runs.push(hidden_run(co, layout, x, |x| co.flat_run(layout, x)).map_err(SlabCircuitError::IntMul)?);
+        }
+    }
+    for (co, x) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
+        runs.push(hidden_run(co, layout, x, |x| co.flat_run(layout, x)).map_err(SlabCircuitError::Arx)?);
+    }
+    runs.push(hidden_run(&plan.wiring, layout, &proof.wiring_proof, |x| plan.wiring.flat_run(false, layout, x)).map_err(SlabCircuitError::Wiring)?);
+    verify_hiding_flat(layout, &plan.shapes(), &proof.opening, BATCH_TRANSCRIPT_TAG, &statement, profile, dest, runs)
+}
+
+/// The Rust sequence of a batch whose members have lookups: the coprocessors' verifiers in order
+/// on one transcript ([`ZkSlabVerifier`]), then the opening.
+fn verify_batch_rust(
+    plan: &SlabBatchPlan<'_>,
+    statement: &[u8],
+    profile: BinZkProfile,
+    dest: Destination,
+    proof: &SlabBatchProof,
+) -> Result<(), SlabCircuitError> {
+    let mut t = BinTranscript::new(BATCH_TRANSCRIPT_TAG);
     let mut verifier =
-        ZkSlabVerifier::new_for_opening(plan.layout.clone(), &plan.shapes(), &proof.opening, &statement, profile, &crate::zk::PlanChoice::Table(dest), &mut t)
+        ZkSlabVerifier::new_for_opening(plan.layout.clone(), &plan.shapes(), &proof.opening, statement, profile, &crate::zk::PlanChoice::Table(dest), &mut t)
             .map_err(SlabCircuitError::Slab)?;
     for ((word_co, mul_cos, shout_cos), member) in plan.members.iter().zip(&proof.members) {
         verifier
