@@ -306,11 +306,16 @@ pub(crate) fn receive<A: Algebra>(
     blocks: usize,
     sent: &[BinExt],
 ) -> Option<(Vec<BinExt>, Vec<A::V>)> {
-    let mut arena = RecvArena::new(alg, tx, LABELS, sent, words);
+    receive_on(&mut RecvArena::new(alg, tx, LABELS, sent, words), bw, blocks)
+}
+
+/// [`receive`] on an arena already made of the mode, transcript, labels [`LABELS`], values and
+/// words; the caller may read the arena's counts afterwards (tests).
+pub(crate) fn receive_on<A: Algebra>(arena: &mut RecvArena<'_, A>, bw: usize, blocks: usize) -> Option<(Vec<BinExt>, Vec<A::V>)> {
     arena.set_point([]);
     // SAFETY: the compiled code reaches the arena only through the operations above, each given
     // `cx`; the arena is not otherwise used until the call returns.
-    let t = call(&mut arena, |cx| unsafe { sw_wiring_receive(cx, 0, bw as u64, blocks as u64) });
+    let t = call(arena, |cx| unsafe { sw_wiring_receive(cx, 0, bw as u64, blocks as u64) });
     if arena.failed() || !arena.all_received() || t != arena.scratch().len() as u64 || (t as usize) < blocks {
         return None;
     }

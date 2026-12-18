@@ -2828,6 +2828,85 @@ mod compact_wiring_tests {
         println!("target: {:?}", arena.counts);
     }
 
+    /// The hiding prover's replay of the wiring's receiver on the bank step (`SOLANA_STEP_DIR`):
+    /// `verify_bound`'s run of the compiled `WiringC.receive` in the mode of a
+    /// [`crate::hidden::Recorder`], beside the same run in the transparent mode, on values that are
+    /// not a proof (every check is evaluated, the verdict a refusal). Prints the arena's
+    /// operations on public and on carried values and the fastest of five runs of each (run with
+    /// `DSIG_THREADS=1`).
+    #[test]
+    #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
+    fn bank_step_hiding_wiring_replay_timed() {
+        use crate::intmul_lean::Arena as RecvArena;
+        use crate::slab_circuit::LoadedSlabCircuit;
+        use crate::wiring_lean::{LABELS, receive_on};
+        use std::time::Instant;
+        let dirs = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
+        let path = dirs
+            .split(':')
+            .map(|d| std::path::Path::new(d).join("solana_bank_step.slcl"))
+            .find(|p| p.is_file())
+            .expect("a directory of SOLANA_STEP_DIR holds solana_bank_step.slcl");
+        let circuit = LoadedSlabCircuit::from_slcl_bytes(&std::fs::read(path).unwrap()).unwrap();
+        let io: Vec<u64> = (0..circuit.pub_io_words().len() as u64)
+            .map(|i| (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32)
+            .collect();
+        let plan = circuit.build_plan(&io).unwrap();
+        let (layout, w) = (&plan.layout, &plan.wiring);
+        let n = layout.bit_vars();
+        let cover = cover(layout);
+        let touched = w.touched_blocks(&cover);
+        let blocks: Vec<(usize, usize)> = (0..cover.len()).filter(|&i| touched[i]).map(|i| cover[i]).collect();
+        let mut words = words(w, n);
+        let bw = words.len();
+        words.extend(blocks.iter().flat_map(|&(off, vars)| [off as u64, vars as u64]));
+        let vars: usize = blocks.iter().map(|&(_, v)| v).sum();
+        let sends = 2 * blocks.len() + 2 * vars;
+        let mut rng = XofRng::from_seed([0x3b; 32]);
+        let mut rand_ext = || BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64(rng.next_u64())));
+        let sent: Vec<BinExt> = (0..sends).map(|_| rand_ext()).collect();
+        let shape = HiddenShape { sends, products: 0 };
+        let pads: Vec<BinExt> = (0..shape.slots()).map(|_| rand_ext()).collect();
+        println!(
+            "bank step wiring receiver: table 2^{n}, {} words, {} touched blocks of {vars} variables, {sends} values; threads {}",
+            words.len(),
+            blocks.len(),
+            dsig_field::par::threads(),
+        );
+        let run = |hidden: bool, count: bool| {
+            let mut t = BinTranscript::new(b"bank-step-hiding-wiring");
+            w.header_in(layout, &mut PublicHeader::new(&mut t), None).unwrap();
+            let (public, carried) = if hidden {
+                let mut rec = crate::hidden::Recorder::prover(0, shape, &pads);
+                let mut arena = RecvArena::new(&mut rec, &mut t, LABELS, &sent, &words);
+                assert!(receive_on(&mut arena, bw, blocks.len()).is_none());
+                (arena.public_ops, arena.carried_ops)
+            } else {
+                let mut plain = Plain;
+                let mut arena = RecvArena::new(&mut plain, &mut t, LABELS, &sent, &words);
+                assert!(receive_on(&mut arena, bw, blocks.len()).is_none());
+                (arena.public_ops, arena.carried_ops)
+            };
+            if count {
+                let mode = if hidden { "hiding replay" } else { "transparent" };
+                println!("{mode}: {public} operations on public values, {carried} on carried ones");
+            }
+        };
+        let fastest = |hidden: bool| {
+            (0..5)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    run(hidden, false);
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        run(false, true);
+        run(true, true);
+        let (plain, hidden) = (fastest(false), fastest(true));
+        println!("compiled WiringC.receive: transparent {plain:.3} ms, hiding replay {hidden:.3} ms");
+    }
+
     #[test]
     fn compact_sublinear_weight_eval_matches_scattered_mle_exact() {
         let (layout, w, _words, _) = rich_fixture();
