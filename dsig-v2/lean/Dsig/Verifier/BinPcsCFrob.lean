@@ -8,10 +8,9 @@ At the model instance (`BinPcsCModel.instModel`):
   (checked by the kernel);
 * `powGo_model`, `sTabGo_model`, `pushT_model`, `pushCoef_model`, `frobCoeffsC_model`: the compiled
   `RingFrobCoeffs::new(powers_alpha(alpha))` pushes, last, the 320 coefficients of
-  `frobCoeffs (powersAlpha alpha)`;
-* still to prove (statements in the `lv-openc-2` report): `frobGo_model` (the compiled
-  `RingFrobCoeffs::eval` without its zero test is `frobEval`, also at a zero weight) and
-  `wEvalC_model` (`wEvalC` pushes, last, `wEvalOf claims eta alpha r'`). -/
+  `frobCoeffs (powersAlpha alpha)`, after 389 other values, and appends to the word list.
+
+`Dsig.Verifier.BinPcsCWEval` goes on to `RingFrobCoeffs::eval` and `W~(r')`. -/
 
 namespace Dsig.Verifier.BinPcsCFrob
 
@@ -158,8 +157,8 @@ theorem sTabGo_model (bP : Nat) (P : List E) (hbP32 : bP + 64 < 2 ^ 32) :
     ∀ (n a : Nat) (tk : Tok) (wpre : List UInt64), tk.ws = wpre ++ row a → bP + 64 ≤ tk.s.length →
       (∀ u < 64, tk.s.getD (bP + u) zero = P.getD u zero) → wpre.length + 64 * (n + 1) < 2 ^ 32 →
       ∃ wsx, sTabGo (H := W) (UInt64.ofNat bP) (UInt64.ofNat wpre.length) (UInt64.ofNat n) tk =
-        { tk with s := tk.s ++ (List.range' a n).map (sTabM P), ws := wsx }
-  | 0, a, tk, wpre, _, _, _, _ => ⟨tk.ws, by rw [sTabGo]; simp only [not_lt_zero', ↓reduceDIte]; simp⟩
+        { tk with s := tk.s ++ (List.range' a n).map (sTabM P), ws := tk.ws ++ wsx }
+  | 0, a, tk, wpre, _, _, _, _ => ⟨[], by rw [sTabGo]; simp only [not_lt_zero', ↓reduceDIte]; simp⟩
   | n + 1, a, tk, wpre, hws, hbP, hP, hwl => by
     obtain ⟨hp, hs⟩ := toNat_ofNat_succ_pred (n := n) (by omega)
     rw [sTabGo]
@@ -209,7 +208,7 @@ theorem sTabGo_model (bP : Nat) (P : List E) (hbP32 : bP + 64 < 2 ^ 32) :
         show (tk.s ++ [sTabM P a]).getD (bP + u) zero = _
         rw [getD_prefix _ _ _ (by omega), hP u hu])
       (by simp [hrl]; omega)
-    refine ⟨wsx, hwsx.trans ?_⟩
+    refine ⟨row (a + 1) ++ wsx, hwsx.trans ?_⟩
     simp only [List.append_assoc, List.range'_succ, List.map_cons, List.singleton_append]
 
 /-- **The compiled `Y`-multiples summed under a mask** (`t_tab`'s inner sum). -/
@@ -376,10 +375,11 @@ theorem frobCoeffs_toList (α : E) :
   simp only [Option.map_some, Option.getD_some, tTabM, sTabM, hg]
 
 /-- **The compiled `RingFrobCoeffs::new(powers_alpha(alpha))`** pushes, last, the 320
-coefficients of `frobCoeffs (powersAlpha alpha)`. -/
+coefficients of `frobCoeffs (powersAlpha alpha)`, after 389 other values, and appends to the word
+list. -/
 theorem frobCoeffsC_model (alpha : W) (tk : Tok) (hl : tk.s.length < 2 ^ 30) (hw : tk.ws.length < 2 ^ 30) :
-    ∃ mid wsx, frobCoeffsC (H := W) alpha tk =
-      { tk with s := tk.s ++ mid ++ (frobCoeffs (powersAlpha (show E from alpha))).toList, ws := wsx } := by
+    ∃ mid wsx, mid.length = 389 ∧ frobCoeffsC (H := W) alpha tk =
+      { tk with s := tk.s ++ mid ++ (frobCoeffs (powersAlpha (show E from alpha))).toList, ws := tk.ws ++ wsx } := by
   have h1 : BinPcsC.powGo (H := W) alpha Ops.one 320 tk = { tk with s := tk.s ++ powList 320 one (show E from alpha) } :=
     powGo_model words pf claims alpha 320 Ops.one tk (by decide)
   rw [frobCoeffs_toList]
@@ -395,11 +395,11 @@ theorem frobCoeffsC_model (alpha : W) (tk : Tok) (hl : tk.s.length < 2 ^ 30) (hw
   have hP320 : ∀ u < 320, (tk.s ++ P ++ S).getD (tk.s.length + u) zero = P.getD u zero := by
     intro u hu
     rw [List.append_assoc, getD_block, getD_prefix _ _ _ (by rw [hPl]; exact hu)]
-  have h4 := pushT_model words pf claims tk.s.length P (by omega) 5 0 { tk with s := (tk.s ++ P ++ S), ws := wsx }
+  have h4 := pushT_model words pf claims tk.s.length P (by omega) 5 0 { tk with s := (tk.s ++ P ++ S), ws := tk.ws ++ row 0 ++ wsx }
     (by simp [hPl, hSl]) hP320 (by decide)
   generalize hTd : (List.range' 0 5).map (tTabM P) = T at h4
   have hTl : T.length = 5 := by rw [← hTd]; simp
-  have h5 := pushCoef_model words pf claims { tk with s := (tk.s ++ P ++ S ++ T), ws := wsx } P
+  have h5 := pushCoef_model words pf claims { tk with s := (tk.s ++ P ++ S ++ T), ws := tk.ws ++ row 0 ++ wsx } P
     (tk.s.length + 320 + 64) (tk.s.length + 320) (by omega)
     (fun j hj => by
       show (tk.s ++ P ++ S ++ T).getD _ zero = _
@@ -412,7 +412,7 @@ theorem frobCoeffsC_model (alpha : W) (tk : Tok) (hl : tk.s.length < 2 ^ 30) (hw
         show tk.s.length + 320 + a = (tk.s ++ P).length + a by simp [hPl], getD_block, ← hSd,
         List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range' ha]
       simp)
-  refine ⟨P ++ S ++ T, wsx, ?_⟩
+  refine ⟨P ++ S ++ T, row 0 ++ wsx, by simp [hPl, hSl, hTl], ?_⟩
   unfold frobCoeffsC
   dsimp only
   rw [m_len]
