@@ -1244,7 +1244,7 @@ impl<'a> ArxCo<'a> {
         {
             let p = self.program;
             let kp = 1usize << p.k_vars();
-            let program = || lanes::Rows::new(p).device_program(kp);
+            let program = || lanes::Rows::new(p).device_program(kp, crate::gpu::dsig_vulkan::skip::ARX_OPERAND_SLOTS);
             if let Some(gpu) = crate::gpu::maybe_start_skip_program(program, seg_a, seg_b, instances / p.per_word(), kp) {
                 return SkipRegion::on_gpu(gpu);
             }
