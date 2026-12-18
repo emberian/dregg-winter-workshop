@@ -67,11 +67,20 @@ unsafe extern "C" {
 
 /// Bits of a field element: `x^(2^320) = x`, and the exponent group has order `2^320 - 1`.
 const ORDER_BITS: usize = 320;
-/// `im_eq_idx` reads of up to this many coordinates are served from one table; longer reads
+/// `coord_eq` reads of up to this many coordinates are served from one table; longer reads
 /// multiply tables of this many.
 const EQ_BITS: u64 = 12;
 /// A run of coordinates gets its table when it has been read this many times.
 const EQ_TABLE_AFTER: u8 = 3;
+/// `eq_idx` reads of up to this many scratch entries are served from one table once read often
+/// enough ([`eq_idx_after`]); longer reads multiply tables of this many.
+const EQ_IDX_BITS: u64 = 16;
+
+/// How often `eq_idx` reads a run of `n` entries before the run gets its table: `EQ_TABLE_AFTER`
+/// times, and a long run until its reads' products (`n` each) have cost about `2^n / 64 n`.
+fn eq_idx_after(n: u64) -> u32 {
+    u32::from(EQ_TABLE_AFTER).max((1u32 << n) >> 6)
+}
 
 /// A value of an evaluation: public, or as the mode carries it.
 #[derive(Clone)]
@@ -104,9 +113,10 @@ pub(crate) struct Arena<'a, A: Algebra> {
     scratch: Vec<u64>,
     failed: bool,
     /// The first handle of the table of `eq(x[b .. b + n], .)`, keyed by `(b, n)`, and how often
-    /// that run was read before it had one.
+    /// that run was read before it had one; `(b, n, first handle)` of the table read last.
     eq: HashMap<(u64, u64), u32>,
-    eq_reads: HashMap<(u64, u64), u8>,
+    eq_reads: HashMap<(u64, u64), u32>,
+    eq_last: (u64, u64, u64),
     /// The evaluation's point, which `coord` and `coord_eq` read (the claim batch's): its input
     /// coordinates, then every challenge `draw` took, in order; the handle of each coordinate
     /// once read.
@@ -149,6 +159,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
             failed: false,
             eq: HashMap::new(),
             eq_reads: HashMap::new(),
+            eq_last: (NO_H, NO_H, 0),
             coords: Vec::new(),
             coord_h: Vec::new(),
             ceq: Vec::new(),
@@ -422,23 +433,27 @@ impl<'a, A: Algebra> Arena<'a, A> {
             self.failed = true;
             return ZERO_H;
         }
-        if n > EQ_BITS {
-            let lo = self.eq_idx(tk, b, EQ_BITS, i);
+        if n > EQ_IDX_BITS {
+            let lo = self.eq_idx(tk, b, EQ_IDX_BITS, i);
             let lo = self.public(lo);
             if lo == BinExt::ZERO {
                 return ZERO_H;
             }
-            let hi = self.eq_idx(tk, b + EQ_BITS, n - EQ_BITS, i >> EQ_BITS);
+            let hi = self.eq_idx(tk, b + EQ_IDX_BITS, n - EQ_IDX_BITS, i >> EQ_IDX_BITS);
             let hi = self.public(hi);
             return self.pubv(lo * hi);
         }
         let i = if n == 0 { 0 } else { i & ((1u64 << n) - 1) };
+        if self.eq_last.0 == b && self.eq_last.1 == n {
+            return self.eq_last.2 + i;
+        }
         if let Some(&start) = self.eq.get(&(b, n)) {
+            self.eq_last = (b, n, u64::from(start));
             return u64::from(start) + i;
         }
         let reads = self.eq_reads.entry((b, n)).or_insert(0);
         *reads = reads.saturating_add(1);
-        if *reads >= EQ_TABLE_AFTER && self.pubs.len() + (1usize << n) < u32::MAX as usize {
+        if *reads >= eq_idx_after(n) && self.pubs.len() + (1usize << n) < u32::MAX as usize {
             let mut point = Vec::with_capacity(n as usize);
             for k in b..b + n {
                 let h = self.scratch[k as usize];
