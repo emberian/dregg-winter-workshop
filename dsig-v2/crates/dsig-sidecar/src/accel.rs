@@ -122,7 +122,10 @@ pub trait DeviceCodeword: Send + Sync {
 ///   `u` at `p1_groups[3 p1_start[u] .. 3 p1_start[u + 1]]` as `(src, term start, term count)`,
 ///   terms `(right, code)` pairs in `p1_terms`;
 /// * phase 2, by right input `v`: `H[v] = Σ_groups w(src) Σ_terms coeff E[left]`, likewise with
-///   terms `(left, code)`.
+///   terms `(left, code)`;
+/// * the layer's values, by output `g`: `V_j[g] = Σ_groups w'(src) Σ_terms coeff V[left] V[right]`,
+///   terms `(left, right, code)`, `w'(0) = 1` (a static entry) and `w'(CHECK | k)` = `z1^k` at
+///   `g = o1`, `z2^k` at `g = o2`.
 pub struct GkrWiring<'a> {
     pub log_out: usize,
     pub log_in: usize,
@@ -134,6 +137,9 @@ pub struct GkrWiring<'a> {
     pub p2_start: &'a [u32],
     pub p2_groups: &'a [u32],
     pub p2_terms: &'a [u32],
+    pub fw_start: &'a [u32],
+    pub fw_groups: &'a [u32],
+    pub fw_terms: &'a [u32],
     /// Montgomery words of the coefficients other than `±1`.
     pub coeffs: &'a [u64],
     /// Montgomery words of `z1^k`, `z2^k`.
@@ -144,22 +150,24 @@ pub struct GkrWiring<'a> {
 /// The weight source bit of a zero check in [`GkrWiring`].
 pub const CHECK: u32 = 1 << 31;
 
-/// One GKR proof's layers: `layers[j]` maps `values[j + 1]` to `values[j]`, `copies` copies of
-/// each layer's wiring, `2^log_copies` copy blocks.
+/// One GKR proof's layers: `layers[j]` maps `V_{j+1}` to `V_j`, `copies` copies of each
+/// layer's wiring, `2^log_copies` copy blocks. The device computes every layer's values from the
+/// input `V_D` and keeps them.
 pub struct GkrJob<'a> {
     pub field: DeviceField,
     pub copies: usize,
     pub log_copies: usize,
     pub layers: Vec<GkrWiring<'a>>,
-    /// Montgomery words of every layer's values, `values[j]` of `2^(log_out_j + log_copies)`
-    /// elements (`values[D]` the input layer).
-    pub values: Vec<&'a [u64]>,
+    /// Montgomery words of `V_D`, `2^(log_in + log_copies)` elements of the last layer.
+    pub input: &'a [u64],
 }
 
 /// A GKR's tables resident on the device. Every element is a Montgomery word group of the field
 /// (scalars are base-field elements here). A table of weights or equalities is given as terms
 /// `lo_t ⊗ hi_t`: entry `i` is `Σ_t lo_t[i mod 2^log_lo] hi_t[i >> log_lo]`.
 pub trait DeviceGkr: Send + Sync {
+    /// `V_0`, the output layer's values.
+    fn outputs(&mut self) -> Result<Vec<u64>, String>;
     /// Layer `j`'s output weights `W` from its terms.
     fn weights(&mut self, j: usize, log_lo: usize, terms: &[(&[u64], &[u64])]) -> Result<(), String>;
     /// The phase-1 tables of layer `j`: `f = A_j` from `W` and `V_{j+1}`, `v = V_{j+1}`.

@@ -49,9 +49,9 @@ use crate::mac_link::{
     self, BLOCKS, MAC_BITS, MacLinkError, MacLinkMaskLayout, MacLinkMasks, MacLinkProof, MacLinkWitnessSlots, REPS, SHARED_BITS,
 };
 use crate::parity_link::{self, ParityLinkProof, ParityShape};
-use crate::quad_gkr::{self, QuadGkrMasks, QuadGkrProof};
+use crate::quad_gkr::{self, GkrError, QuadGkrMasks, QuadGkrProof};
 use crate::sidecar::{Opening, Sidecar, SidecarError};
-use crate::template::{build_z_powers, eval_all, make_layer_views};
+use crate::template::{build_z_powers, make_layer_views};
 
 impl From<MacLinkError> for SidecarError {
     fn from(e: MacLinkError) -> Self {
@@ -433,12 +433,10 @@ impl<B: PrimeField, S: Scalar<Base = B>> SidecarLinkedPhase2<'_, B, S> {
         let z2 = B::sample_transcript(t);
         let (z1p, z2p) = build_z_powers(sc.template.num_checks(), z1, z2);
         let layers = make_layer_views(&sc.template, &z1p, &z2p);
-        let vals = eval_all(&layers, c.v_in);
-        if vals[0].iter().any(|v| !v.is_zero()) {
-            return Err(SidecarError::Witness("the circuit does not hold on this witness"));
-        }
-        let (gkr, lin) = quad_gkr::prove_layers(&sc.input_map(&c.pub_bits, &[]), &layers, &vals, &c.gkr_masks, t)?;
-        drop(vals);
+        let (gkr, lin) = match quad_gkr::prove_layers(&sc.input_map(&c.pub_bits, &[]), &layers, c.v_in, &c.gkr_masks, t) {
+            Err(GkrError::NonZeroOutput) => return Err(SidecarError::Witness("the circuit does not hold on this witness")),
+            r => r?,
+        };
         let (link, form_l, claim_l) = match link {
             Phase2Link::Product { challenges_a } => {
                 let macs: [u128; REPS] = macs.as_slice().try_into().map_err(|_| SidecarError::Layout)?;

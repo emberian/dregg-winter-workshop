@@ -182,11 +182,12 @@ pub(crate) enum Kernel {
     SidecarGkrFoldFp25519 = 48,
     SidecarEcfftPointsFp25519 = 49,
     SidecarEcfftPsiFp25519 = 50,
+    SidecarGkrEvalFp25519 = 51,
 }
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 51] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 52] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
@@ -238,6 +239,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 51] = [
     (include_bytes!("../shaders/sidecar_gkr_fold_fp25519.spv"), 6, None, false, false),
     (include_bytes!("../shaders/sidecar_ecfft_points_fp25519.spv"), 5, None, false, false),
     (include_bytes!("../shaders/sidecar_ecfft_psi_fp25519.spv"), 5, None, false, false),
+    (include_bytes!("../shaders/sidecar_gkr_eval_fp25519.spv"), 4, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {

@@ -1,0 +1,94 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// One GKR layer's values from the next (dsig_sidecar::quad_gkr::eval_layers), from the layer's
+// wiring by output (dsig_sidecar::accel::GkrWiring), one thread per (copy c, output g):
+//   Out[c 2^log_out + g] = sum_groups w(src) sum_terms coeff In[c 2^log_in + left] In[c 2^log_in + right]
+// with w(0) = 1 and w(CHECK | k) = z1^k at g = o1, z2^k at g = o2.
+// Wire: start[2^log_out + 1], groups (src, term start, term count) from 2^log_out + 1, terms
+// (left, right, code) from terms_off. Consts: coefficients from 0, z1^k from z1_off, z2^k from z2_off.
+
+#include "include/montfp.glsl"
+#include "include/fp_vec.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) writeonly buffer Out { uvec4 vout[]; };
+layout(std430, set = 0, binding = 1) readonly buffer In { uvec4 vin[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Wire { uint wire[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Consts { uvec4 consts[]; };
+
+layout(push_constant) uniform Push {
+    uint copies;
+    uint log_out;
+    uint log_in;
+    uint o1;
+    uint o2;
+    uint terms_off;
+    uint z1_off;
+    uint z2_off;
+} pc;
+
+const uint CHECK = 0x80000000u;
+
+void entry(uint item) {
+    uint keys = 1u << pc.log_out;
+    uint c = item >> pc.log_out;
+    uint g = item & (keys - 1u);
+    uint ibase = c << pc.log_in;
+    uint acc[FP_LIMBS];
+    fp_zero(acc);
+    uint g0 = wire[g];
+    uint g1 = wire[g + 1u];
+    for (uint q = g0; q < g1; ++q) {
+        uint gi = keys + 1u + 3u * q;
+        uint src = wire[gi];
+        uint t0 = wire[gi + 1u];
+        uint tn = wire[gi + 2u];
+        uint inner[FP_LIMBS];
+        fp_zero(inner);
+        for (uint t = t0; t < t0 + tn; ++t) {
+            uint l = wire[pc.terms_off + 3u * t];
+            uint r = wire[pc.terms_off + 3u * t + 1u];
+            uint code = wire[pc.terms_off + 3u * t + 2u];
+            uint a[FP_LIMBS];
+            uint b[FP_LIMBS];
+            FP_LOAD(vin, ibase + l, a);
+            FP_LOAD(vin, ibase + r, b);
+            uint p[FP_LIMBS];
+            fp_mul(a, b, p);
+            if (code == 0u) {
+                fp_add(inner, p, inner);
+            } else if (code == 1u) {
+                fp_sub(inner, p, inner);
+            } else {
+                uint cv[FP_LIMBS];
+                FP_LOAD(consts, code - 2u, cv);
+                fp_mul(cv, p, p);
+                fp_add(inner, p, inner);
+            }
+        }
+        if ((src & CHECK) != 0u) {
+            uint z[FP_LIMBS];
+            uint kk = src & ~CHECK;
+            if (g == pc.o1) {
+                FP_LOAD(consts, pc.z1_off + kk, z);
+            } else {
+                FP_LOAD(consts, pc.z2_off + kk, z);
+            }
+            fp_mul(z, inner, inner);
+        }
+        fp_add(acc, inner, acc);
+    }
+    FP_STORE(vout, (c << pc.log_out) + g, acc);
+}
+
+void main() {
+    uint n = pc.copies << pc.log_out;
+    uint stride = gl_NumWorkGroups.x * 64u;
+    for (uint i = gl_GlobalInvocationID.x; i < n; i += stride) {
+        entry(i);
+    }
+}

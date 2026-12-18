@@ -196,7 +196,8 @@ impl<B: PrimeField> QCircuit<B> {
 pub(crate) mod tests {
     use super::*;
     use crate::fields::Fp25519;
-    use crate::template::{build_z_powers, eval_all, make_layer_views};
+    use crate::quad_gkr::eval_layers as eval_all;
+    use crate::template::{build_z_powers, make_layer_views};
 
     fn le32(x: u32) -> [u8; 4] {
         x.to_le_bytes()
