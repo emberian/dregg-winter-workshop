@@ -465,9 +465,10 @@ structure PathHyp (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : List
   offset. -/
   cds : ∀ b o kc vc, ((b, o), kc, vc) ∈ mkCds pub P.ncb (P.ncb + P.nc) P.plan.cds →
     (Bytes.toU256 (env.ctx.calldata.sliceD (linsVal w kc + o) 32 0)).toNat = linsVal w vc
-  /-- Each published entry memory word is the snapshot's 32 bytes from its published address. -/
+  /-- Each published entry memory word at a multiple of 32 is the snapshot's 32 bytes from its
+  published address (the circuit reads records only at such addresses). -/
   mems : ∀ x kc vc, (x, kc, vc) ∈ mkMems pub P.nmb (P.nmb + P.nm) P.plan.mems →
-    linsVal w vc = (memWord env (.entry x.1) (linsVal w kc)).toNat
+    linsVal w kc % 32 = 0 → linsVal w vc = (memWord env (.entry x.1) (linsVal w kc)).toNat
 
 /-- What the circuit then guarantees: the path's checked conditions hold, each published key is
 the key the path reads, and each published output is the path's value. -/

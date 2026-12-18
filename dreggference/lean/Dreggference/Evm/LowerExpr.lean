@@ -196,7 +196,7 @@ structure LoadsHold (w : Nat → BitVec 64) (env : Env) (L : Loads) : Prop where
   cd : ∀ b o kc vc, ((b, o), kc, vc) ∈ L.cd → kc.length = 4 ∧ vc.length = 4 ∧
     (Bytes.toU256 (env.ctx.calldata.sliceD (linsVal w kc + o) 32 0)).toNat = linsVal w vc
   mem : ∀ b be d kc vc, ((b, be, d), kc, vc) ∈ L.mem → kc.length = 4 ∧ vc.length = 4 ∧
-    linsVal w vc = (memWord env (.entry b) (linsVal w kc)).toNat
+    (linsVal w kc % 32 = 0 → linsVal w vc = (memWord env (.entry b) (linsVal w kc)).toNat)
 
 /-! ## One node over its operands' limbs -/
 
@@ -1544,7 +1544,9 @@ theorem memWordW_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : Loa
       obtain ⟨hkl, hvl, hv⟩ := hL.mem b be' d' kc vc hmem
       apply (assertLins_sound w al kc (by rw [hal.1, hkl])).step; intro _ heq
       refine SlabSound.pure w _ ⟨⟨hvl, ?_⟩, hm, List.Subset.refl _⟩
-      rw [hv, ← heq, hal.2, toNat_lit_small (by have := ha.val_lt; omega)]
+      have hk : linsVal w kc % 32 = 0 := by
+        rw [← heq, hal.2, toNat_lit_small (by have := ha.val_lt; omega)]; exact hA
+      rw [hv hk, ← heq, hal.2, toNat_lit_small (by have := ha.val_lt; omega)]
     · exact (failW_sound w).step fun _ h => h.elim
   | .write h' c o d =>
     rw [memWordW.eq_def]

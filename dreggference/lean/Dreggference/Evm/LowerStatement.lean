@@ -341,12 +341,13 @@ def CdsHold (P : PathSpec) (vs : List (BitVec 64)) (env : Env) : Prop :=
 theorem CdsHold.of_nil {P : PathSpec} (h : P.plan.cds = []) (vs : List (BitVec 64)) (env : Env) :
     CdsHold P vs env := fun j b o hj => by rw [h] at hj; cases hj
 
-/-- Each published entry memory word (`nmb + nm + j`) is the 32 bytes of the record's snapshot
-(`Env.mem`, a segment's entry memory) from the published address (`nmb + j`). What the receiver
+/-- Each published entry memory word (`nmb + nm + j`) whose published address (`nmb + j`) is a
+multiple of 32 is the 32 bytes of the record's snapshot (`Env.mem`, a segment's entry memory)
+from that address: the circuit reads its records only at such addresses. What the receiver
 checks of the words against the frame's memory: the read/write table over the frame's memory
-records (`MemTable`). -/
+records (`FrameMem.frame_reads`). -/
 def MemsHold (P : PathSpec) (vs : List (BitVec 64)) (env : Env) : Prop :=
-  ∀ j b be d, P.plan.mems[j]? = some (b, be, d) →
+  ∀ j b be d, P.plan.mems[j]? = some (b, be, d) → pubNat vs (P.nmb + j) % 32 = 0 →
     (memWord env (.entry b) (pubNat vs (P.nmb + j))).toNat = pubNat vs (P.nmb + P.nm + j)
 
 /-- A plan without entry memory records asks nothing of the memory. -/
@@ -387,7 +388,7 @@ theorem path_run_concl {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
     · obtain ⟨j, hj, rfl, rfl⟩ := mem_mkMems hm
       obtain ⟨b, be, d⟩ := x
       rw [hch, hch]
-      exact (hmems j b be d hj).symm
+      exact fun ha => (hmems j b be d hj ha).symm
   have hc := hP env hyp
   have hrun : ∀ e0, t.run env e0 = t'.run env e0 :=
     walk_run env t ds cs t' hw (hcs env hc.conds hdefs)
