@@ -452,8 +452,7 @@ coefficients at the one-bit digits; the model sums the same products over the on
 
 ## 6. Measurements
 
-Harness: `crates/dsig-twist/examples/twist_bench.rs` (one JSON object per run), swept by
-`bench/run-twist-sweep.sh`. Traces are uniformly random (addresses and values), which is the
+Harness: `crates/dsig-twist/tests/twist_bench.rs` (ignored test, one JSON object per shape of `TWIST_SHAPES`, a list of `log_t,log_k,d`). Traces are uniformly random (addresses and values), which is the
 worst case for the address rounds; the initial memory is a random image. The commitment is
 `BinPcs` at rate 1/4, 128-bit classical target. `prove` is the Twist sum-checks only; `open` is
 the batched opening of the claims Twist leaves; `verify` is both.
