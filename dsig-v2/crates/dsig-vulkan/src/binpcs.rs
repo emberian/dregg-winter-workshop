@@ -449,7 +449,7 @@ fn append_lch_fft_dispatches<'a>(
         let total_chunks = num_rows << (d - g - 5);
         let (src, dst) = if !flip { (buf_a, b_buf) } else { (b_buf, buf_a) };
         steps.push(Step::Dispatch8(
-            Kernel::BinPcsLchFft,
+            Kernel::BinPcsLchFftGlobal,
             vec![src, dst, tw_buf],
             [
                 g as u32,
