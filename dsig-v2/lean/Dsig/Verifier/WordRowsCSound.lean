@@ -6,11 +6,19 @@ import Dsig.Verifier.WiringCSound
 
 `Dsig.Verifier.WordRowsC` is the scalar code `dsig-slab` links. Here its operations act on a
 field `F` and a `List F` (`instModel`): the operations of `Dsig.Verifier.WiringCSound`'s model
-(the same `Env`: a point, the statement's words, a zero test that answers true only for zero),
-and `strideSum` as the compiled `WiringC.strideSum` at that model, which
-`WiringCSound.strideSum_eq` proves equal to `WiringSums.strideSum`. That the Rust operations
-compute these is outside the proof, as for `WiringC` (`src/lean_arena.rs` states the contract;
-`wr_stride_sum` calls `sw_stride_sum` on the same arena).
+(its `Env`: a point, the statement's words, a zero test that answers true only for zero), and
+`strideSum` as the environment's `Env.ss`, any function that only appends to the scratch list
+and, below `2 ^ 62` entries, leaves `WiringSums.strideSum` on top (`Env.ss_ok`). Two
+environments supply it:
+
+* `Env.plain e`: `ss` the compiled `WiringC.strideSum` at the wiring's model, whose facts are
+  `strideSum_ext` and `WiringCSound.strideSum_eq`; this is the instance the Rust kernels compute
+  (`wr_stride_sum` calls `sw_stride_sum` on the same arena);
+* the receiver's focused point (`WordRowsCRun.focusEnv`): `ss` the `Focus` instance's
+  `focusStrideSum`, which reads shifted coordinates of the run's point.
+
+The weight theorems hold for every such environment. That the Rust operations compute these is
+outside the proof, as for `WiringC` (`src/lean_arena.rs` states the contract).
 
 The kernels equal the sums of `WordRowsSpec` and `WordRowsBlocks` for every input:
 
@@ -25,7 +33,7 @@ namespace Dsig.Verifier.WordRowsCSound
 
 open Dsig.Verifier.WordRowsC hiding zero one bitsOf
 open Dsig.Verifier.WordRowsSpec (kernel opBits srcW)
-open Dsig.Verifier.WiringCSound (Env vec u_add u_sub u_ofNat u_shr vec_length)
+open Dsig.Verifier.WiringCSound (vec u_add u_sub u_ofNat u_shr vec_length)
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Compiler.UniformRowBlockSound (eqVec eqPrefixRun eqPrefixSum)
 
@@ -55,9 +63,121 @@ theorem loop_eq {α : Type} (n : UInt64) (f : α → UInt64 → α) (acc : α) :
     loop n f 0 acc = (List.range n.toNat).foldl (fun a k => f a (UInt64.ofNat k)) acc := by
   rw [loop_from]; simp [List.range_eq_range']
 
-/-! ## The model -/
+/-! ## The compiled strided sum only appends -/
 
 variable {F : Type} [LawfulCommRing F]
+
+section ext
+
+variable {env : WiringCSound.Env F}
+
+omit [LawfulCommRing F] in
+theorem wloop_ext {F : Type} (n : UInt64) (f : List F → UInt64 → List F) (m : Nat)
+    (hf : ∀ t i, ∃ tl, f t i = t ++ tl ∧ tl.length ≤ m) (i : UInt64) (t : List F) :
+    ∃ tl, WiringC.loop n f i t = t ++ tl ∧ tl.length ≤ 2 ^ 64 * m := by
+  rw [WiringCSound.loop_from]
+  have hl : (List.range' i.toNat (n.toNat - i.toNat)).length ≤ 2 ^ 64 := by
+    simp; have := n.toNat_lt; omega
+  generalize List.range' _ _ = l at hl
+  suffices h : ∀ t, ∃ tl, l.foldl (fun a k => f a (UInt64.ofNat k)) t = t ++ tl ∧ tl.length ≤ l.length * m by
+    obtain ⟨tl, e, hle⟩ := h t
+    exact ⟨tl, e, Nat.le_trans hle (Nat.mul_le_mul_right m hl)⟩
+  induction l with
+  | nil => intro t; exact ⟨[], by simp, by simp⟩
+  | cons k l ih =>
+    intro t
+    simp only [List.foldl_cons]
+    obtain ⟨tl1, e1, l1⟩ := hf t (UInt64.ofNat k)
+    obtain ⟨tl2, e2, l2⟩ := ih (by simp at hl; omega) (f t (UInt64.ofNat k))
+    refine ⟨tl1 ++ tl2, by rw [e2, e1]; simp, ?_⟩
+    simp only [List.length_append, List.length_cons, Nat.succ_mul]; omega
+
+omit [LawfulCommRing F] in
+theorem ext_trans {α : Type} {t x y : List α} {m₁ m₂ : Nat} (h1 : ∃ tl, x = t ++ tl ∧ tl.length ≤ m₁)
+    (h2 : ∃ tl, y = x ++ tl ∧ tl.length ≤ m₂) : ∃ tl, y = t ++ tl ∧ tl.length ≤ m₁ + m₂ := by
+  obtain ⟨a, rfl, ha⟩ := h1; obtain ⟨b, rfl, hb⟩ := h2
+  exact ⟨a ++ b, by simp, by simp; omega⟩
+
+theorem wloop_push_ext (n : UInt64) (g : List F → UInt64 → WiringCSound.Model env) (i : UInt64) (t : List F) :
+    ∃ tl, WiringC.loop n (fun b k => WiringC.Ops.push (H := WiringCSound.Model env) b (g b k)) i t = t ++ tl ∧
+      tl.length ≤ 2 ^ 64 * 1 :=
+  wloop_ext n _ 1 (fun _ _ => ⟨_, rfl, by simp⟩) i t
+
+theorem wpush_ext {t x : List F} {m : Nat} (h : ∃ tl, x = t ++ tl ∧ tl.length ≤ m) (v : WiringCSound.Model env) :
+    ∃ tl, WiringC.Ops.push (H := WiringCSound.Model env) x v = t ++ tl ∧ tl.length ≤ m + 1 := by
+  obtain ⟨a, rfl, ha⟩ := h; exact ⟨a ++ [v], by simp, by simp; omega⟩
+
+theorem step_ext (t : List F) (row L s : UInt64) (bb cb full : Bool) (zk wk : WiringCSound.Model env) :
+    ∃ tl, WiringC.step (H := WiringCSound.Model env) t row L s bb cb full zk wk = t ++ tl ∧ tl.length ≤ 2 ^ 65 := by
+  unfold WiringC.step
+  obtain ⟨tl, e, h⟩ := ext_trans (wloop_push_ext L _ 0 t) (wloop_push_ext L _ 0 _)
+  exact ⟨tl, e, by omega⟩
+
+theorem run_ext (t : List F) (zb wb K L s base cnt : UInt64) (full : Bool) :
+    ∃ tl, WiringC.run (H := WiringCSound.Model env) t zb wb K L s base cnt full = t ++ tl ∧ tl.length ≤ 2 ^ 130 := by
+  unfold WiringC.run
+  obtain ⟨tl, e, h⟩ := ext_trans (ext_trans (wloop_push_ext L _ 0 t) (wloop_push_ext L _ 0 _))
+    (wloop_ext K _ _ (fun b j => step_ext b _ _ _ _ _ _ _ _) 0 _)
+  exact ⟨tl, e, by omega⟩
+
+theorem affine_ext (t : List F) (zb K wb n base s count : UInt64) :
+    ∃ tl, WiringC.affine (H := WiringCSound.Model env) t zb K wb n base s count = t ++ tl ∧
+      tl.length ≤ 2 ^ 130 + 1 := by
+  unfold WiringC.affine
+  exact wpush_ext (run_ext t _ _ _ _ _ _ _ _) _
+
+/-- **The compiled strided sum only appends**, whatever the length of the list it is given. -/
+theorem strideSum_ext (t : List F) (zb K wb n base stride count : UInt64) :
+    ∃ tl, WiringC.strideSum (H := WiringCSound.Model env) t zb K wb n base stride count = t ++ tl ∧
+      tl.length ≤ 2 ^ 131 := by
+  unfold WiringC.strideSum
+  dsimp only
+  split <;> split <;>
+    first
+    | (obtain ⟨tl, e, h⟩ := wpush_ext (affine_ext t _ _ _ _ _ _ _) _; exact ⟨tl, e, by omega⟩)
+    | exact ⟨_, rfl, by simp⟩
+
+/-- The wiring model's `top` of a list below `2 ^ 64` entries is its last entry. -/
+theorem wtop_last (l : List F) (h : l.length < 2 ^ 64) :
+    (WiringC.top (H := WiringCSound.Model env) l : F) = l.getD (l.length - 1) zero := by
+  show l.getD (UInt64.ofNat l.length - 1).toNat zero = _
+  by_cases h0 : l.length = 0
+  · simp [h0]
+  · rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by
+      rw [UInt64.toNat_ofNat_of_lt' h]; simp; omega)), UInt64.toNat_ofNat_of_lt' h]
+    simp
+
+end ext
+
+/-! ## The model -/
+
+/-- The model's environment: the wiring model's (`x` the point, `w` the words, the zero test)
+and the strided sum `ss`, with what the weight proofs use of it (`ss_ok`): it only appends to the
+scratch list, at most `2 ^ 131` entries, and on a list below `2 ^ 62` entries, for at most 64
+position coordinates, the last entry it leaves is `WiringSums.strideSum` of the coordinates
+`zb .. zb + K` and `wb .. wb + n`. `Env.plain` discharges `ss_ok` for the compiled
+`WiringC.strideSum`; `WordRowsCRun.focusEnv` for the receiver's focused point. -/
+structure Env (F : Type) [LawfulCommRing F] extends WiringCSound.Env F where
+  ss : List F → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → List F
+  ss_ok : ∀ t zb K wb n base stride count, ∃ tl, ss t zb K wb n base stride count = t ++ tl ∧
+    tl.length ≤ 2 ^ 131 ∧ (t.length < 2 ^ 62 → n.toNat ≤ 64 →
+      (t ++ tl).getD ((t ++ tl).length - 1) zero =
+        WiringSums.strideSum (vec x zb K) (vec x wb n) base.toNat stride.toNat count.toNat)
+
+/-- **The environment of the compiled strided sum**: `ss` is `WiringC.strideSum` at the wiring's
+model at `e` (`strideSum_ext`, `WiringCSound.strideSum_eq`). -/
+noncomputable def Env.plain (e : WiringCSound.Env F) : Env F where
+  toEnv := e
+  ss := WiringC.strideSum (H := WiringCSound.Model e)
+  ss_ok t zb K wb n base stride count := by
+    obtain ⟨tl, e1, l1⟩ := strideSum_ext (env := e) t zb K wb n base stride count
+    refine ⟨tl, e1, l1, fun ht hn => ?_⟩
+    obtain ⟨tail, et, lt, vt⟩ := WiringCSound.strideSum_eq (env := e) (t := t) zb K wb n base stride count ht hn
+    rw [e1] at et
+    have etl : tl = tail := List.append_cancel_left et
+    subst etl
+    rw [← wtop_last (env := e) _ (by simp only [List.length_append]; omega)]
+    exact vt
 
 /-- Field elements of the model: `F`, with the operations of `env`. -/
 abbrev Model (_ : Env F) : Type := F
@@ -75,8 +195,7 @@ noncomputable instance instModel (env : Env F) : Ops (Model env) (List F) where
   len t := UInt64.ofNat t.length
   isZero v := env.isZ v
   addEqMul a h b n i := (add a (mul h (eqVec (vec env.x b n) i.toNat)) : F)
-  strideSum t zb K wb n base stride count :=
-    WiringC.strideSum (H := WiringCSound.Model env) t zb K wb n base stride count
+  strideSum := env.ss
 
 section model
 

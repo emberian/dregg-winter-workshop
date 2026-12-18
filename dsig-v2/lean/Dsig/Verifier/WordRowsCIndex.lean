@@ -19,7 +19,7 @@ told apart by `k < iv`. At the model instance:
 namespace Dsig.Verifier.WordRowsCIndex
 
 open Dsig.Verifier.WordRowsC hiding zero one
-open Dsig.Verifier.WiringCSound (Env vec u_add u_sub u_ofNat vec_length)
+open Dsig.Verifier.WiringCSound (vec u_add u_sub u_ofNat vec_length)
 open Dsig.Verifier.WordRowsCSound
 open Dsig.Compiler.UniformRowBlockSound
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
