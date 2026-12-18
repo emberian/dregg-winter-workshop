@@ -63,7 +63,30 @@ fn kernels_for(field: &DeviceField) -> Result<FieldKernels, Error> {
             add: add_words::<dsig_sidecar::fields::Fp25519>,
         });
     }
-    Err(Error::Unsupported("no sidecar kernels for this field (compiled: 2^255 - 19)"))
+    const PBLS381: [u64; 6] = [
+        0xb9fe_ffff_ffff_aaab,
+        0x1eab_fffe_b153_ffff,
+        0x6730_d2a0_f6b0_f624,
+        0x6477_4b84_f385_12bf,
+        0x4b1b_a7b6_434b_acd7,
+        0x1a01_11ea_397f_e69a,
+    ];
+    if field.modulus == PBLS381 {
+        return Ok(FieldKernels {
+            limbs32: 12,
+            ops: Kernel::SidecarFpOpsBls381,
+            layer: Kernel::SidecarEcfftLayerBls381,
+            leaf: Kernel::SidecarLeafBls381,
+            gkr_weights: Kernel::SidecarGkrWeightsBls381,
+            gkr_phase: Kernel::SidecarGkrPhaseBls381,
+            gkr_fold: Kernel::SidecarGkrFoldBls381,
+            gkr_eval: Kernel::SidecarGkrEvalBls381,
+            ecfft_points: Kernel::SidecarEcfftPointsBls381,
+            ecfft_psi: Kernel::SidecarEcfftPsiBls381,
+            add: add_words::<dsig_sidecar::fields::FpBls381>,
+        });
+    }
+    Err(Error::Unsupported("no sidecar kernels for this field (compiled: 2^255 - 19, BLS12-381)"))
 }
 
 /// `a + b` elementwise on Montgomery words of `F`.

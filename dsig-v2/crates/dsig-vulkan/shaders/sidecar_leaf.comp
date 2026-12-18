@@ -14,6 +14,7 @@
 // written as `digest_words` u64 words at heap node num_leaves + leaf.
 
 #include "include/montfp.glsl"
+#include "include/fp_vec.glsl"
 #include "include/keccak.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -39,7 +40,6 @@ layout(push_constant) uniform Push {
     uint digest_words;
 } pc;
 
-#define VECS (FP_LIMBS / 4)
 const uint64_t DOMAIN_IDEAL_ORACLE = 0x1Ful;
 
 uint64_t st[25];
@@ -61,10 +61,10 @@ void absorb_word(uint64_t w) {
     }
 }
 
-void absorb_element(uvec4 v0, uvec4 v1) {
-    uint x[FP_LIMBS];
-    x[0] = v0.x; x[1] = v0.y; x[2] = v0.z; x[3] = v0.w;
-    x[4] = v1.x; x[5] = v1.y; x[6] = v1.z; x[7] = v1.w;
+// Element e of a buffer of FP_VECS uvec4 words an element, canonically.
+#define ABSORB_ELEMENT(BUF_, E_) { uint x_[FP_LIMBS]; FP_LOAD(BUF_, E_, x_); absorb_element(x_); }
+
+void absorb_element(uint x[FP_LIMBS]) {
     uint c[FP_LIMBS];
     fp_from_mont(x, c);
     [[unroll]] for (int k = 0; k < FP_LIMBS / 2; ++k) {
@@ -80,12 +80,12 @@ void leaf(uint i) {
     prev = uint64_t(pc.prefix) << 56;
     uint base = i * pc.fiber_elems;
     for (uint e = 0u; e < pc.fiber_elems; ++e) {
-        absorb_element(code[(base + e) * VECS], code[(base + e) * VECS + 1u]);
+        ABSORB_ELEMENT(code, base + e);
     }
     uint g = pc.leaf_off + i;
     for (uint e = 0u; e < pc.r_slots; ++e) {
         uint m = g * pc.r_slots + e;
-        absorb_element(mask[m * VECS], mask[m * VECS + 1u]);
+        ABSORB_ELEMENT(mask, m);
     }
     for (uint w = 0u; w < pc.salt_words; ++w) {
         absorb_word(salts[g * pc.salt_words + w]);

@@ -6,6 +6,7 @@
 //
 // The field is chosen at compile time:
 //   FIELD_FP25519   p = 2^255 - 19 (dsig_sidecar::fields::Fp25519)
+//   FIELD_BLS381    the BLS12-381 base field (dsig_sidecar::fields::FpBls381)
 
 #ifdef FIELD_FP25519
 #define FP_LIMBS 8
@@ -17,8 +18,19 @@ const uint FP_INV = 0x286bca1bu;
 const uint FP_ONE[8] = uint[8](38u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
 #endif
 
+#ifdef FIELD_BLS381
+#define FP_LIMBS 12
+const uint FP_P[12] = uint[12](0xffffaaabu, 0xb9feffffu, 0xb153ffffu, 0x1eabfffeu, 0xf6b0f624u, 0x6730d2a0u,
+                               0xf38512bfu, 0x64774b84u, 0x434bacd7u, 0x4b1ba7b6u, 0x397fe69au, 0x1a0111eau);
+// -p^-1 mod 2^32.
+const uint FP_INV = 0xfffcfffdu;
+// R mod p = 2^384 mod p.
+const uint FP_ONE[12] = uint[12](0x0002fffdu, 0x76090000u, 0xc40c0002u, 0xebf4000bu, 0x53c758bau, 0x5f489857u,
+                                 0x70525745u, 0x77ce5853u, 0xa256ec6du, 0x5c071a97u, 0xfa80e493u, 0x15f65ec3u);
+#endif
+
 #ifndef FP_LIMBS
-#error "select a field: -DFIELD_FP25519"
+#error "select a field: -DFIELD_FP25519 or -DFIELD_BLS381"
 #endif
 
 #define FP uint[FP_LIMBS]
