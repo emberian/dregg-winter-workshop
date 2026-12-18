@@ -148,11 +148,11 @@ impl ArxCo<'_> {
         let mut arena = Arena::new(a, t, LABELS, &sent, &words);
         // SAFETY: the compiled code reaches the arena only through the operations below, each
         // given `cx`; the arena is not otherwise used until the call returns.
-        if call(&mut arena, |cx| u64::from(unsafe { ax_words_ok(cx) })) != 1 || arena.failed() {
+        if call(&mut arena, &words, |cx| u64::from(unsafe { ax_words_ok(cx) })) != 1 || arena.failed() {
             return Err(ArxError::Refused);
         }
         // SAFETY: as above.
-        let tk = call(&mut arena, |cx| unsafe { ax_receive(cx, 0) }) as usize;
+        let tk = call(&mut arena, &words, |cx| unsafe { ax_receive(cx, 0) }) as usize;
         let tail = vars + positions + per * parts;
         if arena.failed() || !arena.all_received() || tk != arena.scratch().len() || tk < tail {
             return Err(ArxError::Refused);
@@ -168,11 +168,21 @@ impl ArxCo<'_> {
     }
 }
 
-/// Run `f` with the address the operations below take as `cx`.
-fn call<A: Algebra>(arena: &mut Arena<'_, A>, f: impl FnOnce(u64) -> u64) -> u64 {
-    let mut ops: &mut dyn AxOps = arena;
-    let cx = &mut ops as *mut &mut dyn AxOps as usize as u64;
-    f(cx)
+/// What the address `cx` the operations below take names: the statement's words, which
+/// `ax_word` reads in place (the compiled code reads a word for every field it decodes), and the
+/// evaluation's other operations.
+#[repr(C)]
+struct Cx<'a> {
+    words: *const u64,
+    len: u64,
+    ops: &'a mut dyn AxOps,
+}
+
+/// Run `f` with the address the operations below take as `cx`; `words` are the statement's
+/// words the arena was made with.
+fn call<A: Algebra>(arena: &mut Arena<'_, A>, words: &[u64], f: impl FnOnce(u64) -> u64) -> u64 {
+    let mut cx = Cx { words: words.as_ptr(), len: words.len() as u64, ops: arena };
+    f(&mut cx as *mut Cx<'_> as usize as u64)
 }
 
 /// The operations of one evaluation, behind the address the compiled code carries.
@@ -184,7 +194,6 @@ trait AxOps {
     fn op_skip_pt(&mut self, j: u64) -> u64;
     fn op_pin_pt(&mut self, i: u64) -> u64;
     fn op_eq_idx(&mut self, tk: u64, b: u64, n: u64, i: u64) -> u64;
-    fn op_word(&mut self, i: u64) -> u64;
     fn op_push(&mut self, tk: u64, h: u64) -> u64;
     fn op_get(&mut self, tk: u64, i: u64) -> u64;
     fn op_recv(&mut self, tk: u64, tag: u64, k: u64) -> u64;
@@ -221,9 +230,6 @@ impl<A: Algebra> AxOps for Arena<'_, A> {
     fn op_eq_idx(&mut self, tk: u64, b: u64, n: u64, i: u64) -> u64 {
         self.eq_idx(tk, b, n, i)
     }
-    fn op_word(&mut self, i: u64) -> u64 {
-        self.word(i)
-    }
     fn op_push(&mut self, tk: u64, h: u64) -> u64 {
         self.push(tk, h)
     }
@@ -247,7 +253,7 @@ impl<A: Algebra> AxOps for Arena<'_, A> {
 /// `cx` is the address [`call`] passed for the duration of its call into the compiled code, and
 /// nothing else borrows the arena meanwhile.
 unsafe fn ops<'b>(cx: u64) -> &'b mut dyn AxOps {
-    unsafe { &mut **(cx as usize as *mut &mut dyn AxOps) }
+    unsafe { &mut *(*(cx as usize as *mut Cx<'b>)).ops }
 }
 
 #[unsafe(no_mangle)]
@@ -301,9 +307,12 @@ unsafe extern "C" fn ax_eq_idx(cx: u64, tk: u64, b: u64, n: u64, i: u64) -> u64 
     unsafe { ops(cx) }.op_eq_idx(tk, b, n, i)
 }
 
+/// Word `i` of the statement, zero past it.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ax_word(cx: u64, i: u64) -> u64 {
-    unsafe { ops(cx) }.op_word(i)
+    // SAFETY: `cx` is [`call`]'s `Cx`, whose `words` are `len` words alive for the call.
+    let cx = unsafe { &*(cx as usize as *const Cx<'_>) };
+    if i < cx.len { unsafe { *cx.words.add(i as usize) } } else { 0 }
 }
 
 #[unsafe(no_mangle)]
