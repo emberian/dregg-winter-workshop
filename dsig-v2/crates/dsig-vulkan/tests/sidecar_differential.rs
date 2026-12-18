@@ -1,6 +1,6 @@
-//! The sidecar's prime-field BaseFold on the GPU (`dsig_vulkan::sidecar`) against the host
+//! The sidecar's prime-field prover on the GPU (`dsig_vulkan::sidecar`) against the host
 //! prover: the field kernels against `MontFp`, a BaseFold commitment and opening, and a whole
-//! Ed25519 batch proof, byte for byte. Without a Vulkan GPU every test prints "skipped" and
+//! Ed25519 batch proof (commitment and GKR on the device), byte for byte. Without a Vulkan GPU every test prints "skipped" and
 //! returns; with `DSIG_VULKAN_REQUIRE_GPU=1` it fails instead.
 
 use std::time::Instant;
@@ -201,8 +201,9 @@ fn ed25519_batch_on_vulkan_has_the_cpu_proof_bytes() {
     assert_eq!(dev, host);
     sc.verify(&dev_pubs, &dev).unwrap();
     println!(
-        "ed25519 n={n} log_deg {}: host prove {host_ms:.1} ms (first {cold_ms:.1} ms with the domain), GPU prove {dev_ms:.1} ms (first {dev_cold_ms:.1} ms with the twiddle upload); {:?}",
+        "ed25519 n={n} log_deg {}: host prove {host_ms:.1} ms (first {cold_ms:.1} ms with the domain), GPU prove {dev_ms:.1} ms (first {dev_cold_ms:.1} ms with the twiddle upload); {:?}; {:?}",
         sc.params.log_deg,
-        client.sidecar_stats()
+        client.sidecar_stats(),
+        client.sidecar_gkr_stats()
     );
 }

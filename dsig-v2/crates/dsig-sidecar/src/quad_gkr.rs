@@ -15,6 +15,7 @@ use dsig_field::Transcript;
 use crate::basefold::PAD_SLOTS;
 use crate::domain::{PAR_MIN_PAIRS, eq_table, eq_table_scaled, fold_scalar_in_place};
 use crate::field::{PrimeField, Scalar};
+use crate::accel::{DeviceGkr, GkrJob, GkrWiring, SidecarAccelerator};
 use crate::linear_form::{LinearForm, push_slot_weight};
 
 /// Input-layer index holding the pinned constant `1` (just above the MDS pad slots).
@@ -76,6 +77,323 @@ pub(crate) trait QuadLayerOps<B: PrimeField> {
     /// The wiring's multilinear extension `Σ c (alpha eq(p, g) + beta eq(q, g)) eq(u, l) eq(v, r)`
     /// at the verifier's points (`q` absent at the output layer).
     fn eval_wiring<S: Scalar<Base = B>>(&self, pt: &WiringPoint<'_, S>) -> S;
+    /// The wiring as a device reads it ([`crate::accel::GkrWiring`]).
+    fn device_wiring(&self) -> Result<OwnedWiring, GkrError> {
+        Err(GkrError::Accelerator("this layer form has no device wiring".into()))
+    }
+}
+
+/// One layer's [`GkrWiring`] with its arrays, and the copies it runs.
+pub(crate) struct OwnedWiring {
+    pub copies: usize,
+    pub log_copies: usize,
+    pub log_out: usize,
+    pub log_in: usize,
+    pub o1: u32,
+    pub o2: u32,
+    pub p1_start: Vec<u32>,
+    pub p1_groups: Vec<u32>,
+    pub p1_terms: Vec<u32>,
+    pub p2_start: Vec<u32>,
+    pub p2_groups: Vec<u32>,
+    pub p2_terms: Vec<u32>,
+    pub coeffs: Vec<u64>,
+    pub z1: Vec<u64>,
+    pub z2: Vec<u64>,
+}
+
+impl OwnedWiring {
+    fn view(&self) -> GkrWiring<'_> {
+        GkrWiring {
+            log_out: self.log_out,
+            log_in: self.log_in,
+            o1: self.o1,
+            o2: self.o2,
+            p1_start: &self.p1_start,
+            p1_groups: &self.p1_groups,
+            p1_terms: &self.p1_terms,
+            p2_start: &self.p2_start,
+            p2_groups: &self.p2_groups,
+            p2_terms: &self.p2_terms,
+            coeffs: &self.coeffs,
+            z1: &self.z1,
+            z2: &self.z2,
+        }
+    }
+
+    /// The compressed form of `(key, src, other, code)` tuples over `2^key_bits` keys: per key its
+    /// groups `(src, term start, term count)`, terms `(other, code)` (see [`GkrWiring`]).
+    pub(crate) fn compress(mut tuples: Vec<(u32, u32, u32, u32)>, key_bits: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+        tuples.sort_unstable();
+        let mut start = Vec::with_capacity((1usize << key_bits) + 1);
+        let mut groups = Vec::new();
+        let mut terms = Vec::with_capacity(2 * tuples.len());
+        let mut i = 0;
+        for key in 0..1u32 << key_bits {
+            start.push((groups.len() / 3) as u32);
+            while i < tuples.len() && tuples[i].0 == key {
+                let src = tuples[i].1;
+                let t0 = terms.len() / 2;
+                while i < tuples.len() && tuples[i].0 == key && tuples[i].1 == src {
+                    terms.push(tuples[i].2);
+                    terms.push(tuples[i].3);
+                    i += 1;
+                }
+                groups.extend([src, t0 as u32, (terms.len() / 2 - t0) as u32]);
+            }
+        }
+        start.push((groups.len() / 3) as u32);
+        debug_assert_eq!(i, tuples.len(), "a key beyond the layer");
+        (start, groups, terms)
+    }
+}
+
+/// The tables one layer's two sumcheck phases run over: `f` (`A_j`, then `H_j`) and `v`
+/// (`V_{j+1}`), on the host or on the attached device; the sums and folds are the same field
+/// values either way.
+pub(crate) trait LayerTables<S: Scalar> {
+    /// Layer `j`'s output weights `alpha eq(p, ·) + beta eq(q, ·)`.
+    fn weights(&mut self, j: usize, p: &[S], alpha: S, q: Option<(&[S], S)>) -> Result<(), GkrError>;
+    /// `f = A_j[u] = Σ_{(g, u, v, c)} W[g] c V_{j+1}[v]`, `v = V_{j+1}`.
+    fn phase1(&mut self, j: usize) -> Result<(), GkrError>;
+    /// `f = H_j[v] = Σ_{(g, u, v, c)} W[g] c eq(u*, u)`, `v = V_{j+1}`.
+    fn phase2(&mut self, j: usize, u_star: &[S]) -> Result<(), GkrError>;
+    /// `(Σ f0 v0, Σ f1 v1, Σ (2 f1 - f0)(2 v1 - v0))` over the tables' pairs.
+    fn sums(&mut self) -> Result<[S; 3], GkrError>;
+    /// Fold both tables by `r`.
+    fn fold(&mut self, r: S) -> Result<(), GkrError>;
+    /// `(f0, f1, v0, v1)` of tables of two entries.
+    fn pair(&mut self) -> Result<[S; 4], GkrError>;
+}
+
+/// [`LayerTables`] in host memory.
+struct HostTables<'a, S: Scalar, L> {
+    layers: &'a [L],
+    vals: &'a [Vec<S::Base>],
+    w_g: Vec<S>,
+    f: Vec<S>,
+    v: Vec<S>,
+    j: usize,
+    /// `v` is still `vals[j + 1]` (no fold yet).
+    base: bool,
+}
+
+impl<'a, S: Scalar, L: QuadLayerOps<S::Base>> HostTables<'a, S, L> {
+    fn new(layers: &'a [L], vals: &'a [Vec<S::Base>]) -> Self {
+        Self { layers, vals, w_g: Vec::new(), f: Vec::new(), v: Vec::new(), j: 0, base: true }
+    }
+}
+
+impl<S: Scalar, L: QuadLayerOps<S::Base>> LayerTables<S> for HostTables<'_, S, L> {
+    fn weights(&mut self, _j: usize, p: &[S], alpha: S, q: Option<(&[S], S)>) -> Result<(), GkrError> {
+        self.w_g = eq_table_scaled(p, alpha);
+        if let Some((q, beta)) = q {
+            for (dst, eqv) in self.w_g.iter_mut().zip(eq_table_scaled(q, beta)) {
+                *dst += eqv;
+            }
+        }
+        Ok(())
+    }
+
+    fn phase1(&mut self, j: usize) -> Result<(), GkrError> {
+        let mut a_tbl = vec![S::ZERO; 1usize << self.layers[j].log_in()];
+        self.layers[j].accumulate_phase1(&self.w_g, &self.vals[j + 1], &mut a_tbl);
+        (self.f, self.v, self.j, self.base) = (a_tbl, Vec::new(), j, true);
+        Ok(())
+    }
+
+    fn phase2(&mut self, j: usize, u_star: &[S]) -> Result<(), GkrError> {
+        let eq_u = eq_table(u_star);
+        let mut h_tbl = vec![S::ZERO; 1usize << self.layers[j].log_in()];
+        self.layers[j].accumulate_phase2(&self.w_g, &eq_u, &mut h_tbl);
+        (self.f, self.v, self.j, self.base) = (h_tbl, Vec::new(), j, true);
+        Ok(())
+    }
+
+    fn sums(&mut self) -> Result<[S; 3], GkrError> {
+        let (f_tbl, pairs) = (&self.f, self.f.len() / 2);
+        let merge = |mut x: (S::WideAcc, S::WideAcc, S::WideAcc), y: (S::WideAcc, S::WideAcc, S::WideAcc)| {
+            S::wide_merge(&mut x.0, &y.0);
+            S::wide_merge(&mut x.1, &y.1);
+            S::wide_merge(&mut x.2, &y.2);
+            x
+        };
+        let (a0, a1, a2) = if self.base {
+            // Round 0: base-field `V_{j+1}` + lazy `WideAcc`.
+            let v_base = &self.vals[self.j + 1];
+            par::fold_range(
+                pairs,
+                PAR_MIN_PAIRS,
+                || (S::wide_zero(), S::wide_zero(), S::wide_zero()),
+                |(mut a0, mut a1, mut a2), i| {
+                    let i0 = 2 * i;
+                    let i1 = i0 + 1;
+                    let (f0, f1) = (f_tbl[i0], f_tbl[i1]);
+                    let (v0, v1) = (v_base[i0], v_base[i1]);
+                    if !PrimeField::is_zero(v0) {
+                        S::wide_add_prod_base(&mut a0, f0, v0);
+                    }
+                    if !PrimeField::is_zero(v1) {
+                        S::wide_add_prod_base(&mut a1, f1, v1);
+                    }
+                    let v2 = PrimeField::double(v1) - v0;
+                    if !PrimeField::is_zero(v2) {
+                        S::wide_add_prod_base(&mut a2, f1.double() - f0, v2);
+                    }
+                    (a0, a1, a2)
+                },
+                merge,
+            )
+        } else {
+            let v_tbl = &self.v;
+            par::fold_range(
+                pairs,
+                PAR_MIN_PAIRS,
+                || (S::wide_zero(), S::wide_zero(), S::wide_zero()),
+                |(mut a0, mut a1, mut a2), i| {
+                    let i0 = 2 * i;
+                    let i1 = i0 + 1;
+                    let (f0, f1) = (f_tbl[i0], f_tbl[i1]);
+                    let (v0, v1) = (v_tbl[i0], v_tbl[i1]);
+                    S::wide_add_prod(&mut a0, f0, v0);
+                    S::wide_add_prod(&mut a1, f1, v1);
+                    S::wide_add_prod(&mut a2, f1.double() - f0, v1.double() - v0);
+                    (a0, a1, a2)
+                },
+                merge,
+            )
+        };
+        Ok([S::wide_reduce(a0), S::wide_reduce(a1), S::wide_reduce(a2)])
+    }
+
+    fn fold(&mut self, r: S) -> Result<(), GkrError> {
+        fold_scalar_in_place(&mut self.f, r);
+        if self.base {
+            let v_base = &self.vals[self.j + 1];
+            let pairs = v_base.len() / 2;
+            self.v = Vec::with_capacity(pairs);
+            for i in 0..pairs {
+                let v0 = v_base[2 * i];
+                let v1 = v_base[2 * i + 1];
+                self.v.push(S::from_base(v0) + r.mul_base(v1 - v0));
+            }
+            self.base = false;
+        } else {
+            fold_scalar_in_place(&mut self.v, r);
+        }
+        Ok(())
+    }
+
+    fn pair(&mut self) -> Result<[S; 4], GkrError> {
+        if self.f.len() != 2 {
+            return Err(GkrError::Shape);
+        }
+        let (v0, v1) = if self.base {
+            let v_base = &self.vals[self.j + 1];
+            (S::from_base(v_base[0]), S::from_base(v_base[1]))
+        } else {
+            (self.v[0], self.v[1])
+        };
+        Ok([self.f[0], self.f[1], v0, v1])
+    }
+}
+
+/// [`LayerTables`] on the attached device ([`crate::accel::DeviceGkr`]); scalars that are the base
+/// field (`S::BASE_SLOTS == 1`).
+struct DeviceTables<S: Scalar> {
+    dev: Box<dyn DeviceGkr>,
+    /// The sums of the tables a fold produced, returned by the next [`LayerTables::sums`].
+    pending: Option<[S; 3]>,
+}
+
+fn device_error(e: String) -> GkrError {
+    GkrError::Accelerator(e)
+}
+
+impl<S: Scalar> DeviceTables<S> {
+    fn new<L: QuadLayerOps<S::Base>>(accel: &dyn SidecarAccelerator, layers: &[L], vals: &[Vec<S::Base>]) -> Result<Self, GkrError> {
+        let field = <S::Base as PrimeField>::device_field()
+            .filter(|_| S::BASE_SLOTS == 1)
+            .ok_or_else(|| GkrError::Accelerator("no device GKR for this scalar field".into()))?;
+        let wiring: Vec<OwnedWiring> = layers.iter().map(|l| l.device_wiring()).collect::<Result<_, _>>()?;
+        let (copies, log_copies) = wiring.first().map_or((1, 0), |w| (w.copies, w.log_copies));
+        let values: Vec<&[u64]> = vals
+            .iter()
+            .map(|v| <S::Base as PrimeField>::device_words(v).ok_or_else(|| GkrError::Accelerator("layer values without device words".into())))
+            .collect::<Result<_, _>>()?;
+        let job = GkrJob { field, copies, log_copies, layers: wiring.iter().map(OwnedWiring::view).collect(), values };
+        Ok(Self { dev: accel.gkr(&job).map_err(device_error)?, pending: None })
+    }
+
+    fn words(vals: &[S]) -> Vec<u64> {
+        let base: Vec<S::Base> = vals.iter().map(|v| {
+            let mut b = [<S::Base as PrimeField>::ZERO];
+            v.write_base_slots(&mut b);
+            b[0]
+        }).collect();
+        <S::Base as PrimeField>::device_words(&base).expect("checked at creation").to_vec()
+    }
+
+    fn scalars(words: &[u64]) -> Result<Vec<S>, GkrError> {
+        let base = <S::Base as PrimeField>::from_device_words(words)
+            .ok_or_else(|| GkrError::Accelerator("the device returned an element not below the modulus".into()))?;
+        Ok(base.iter().map(|b| S::from_base_slots(std::slice::from_ref(b))).collect())
+    }
+
+    /// `eq(point, ·)` (times `scale`) as one `lo ⊗ hi` term.
+    fn eq_term(point: &[S], scale: S) -> (usize, Vec<u64>, Vec<u64>) {
+        let lo_bits = point.len() / 2;
+        (lo_bits, Self::words(&eq_table_scaled(&point[..lo_bits], scale)), Self::words(&eq_table(&point[lo_bits..])))
+    }
+
+    fn three(words: Vec<u64>) -> Result<[S; 3], GkrError> {
+        let s = Self::scalars(&words)?;
+        s.try_into().map_err(|_| GkrError::Accelerator("the device returned other than three sums".into()))
+    }
+}
+
+impl<S: Scalar> LayerTables<S> for DeviceTables<S> {
+    fn weights(&mut self, j: usize, p: &[S], alpha: S, q: Option<(&[S], S)>) -> Result<(), GkrError> {
+        let (lo_bits, lo, hi) = Self::eq_term(p, alpha);
+        let second = q.map(|(q, beta)| Self::eq_term(q, beta));
+        let mut terms: Vec<(&[u64], &[u64])> = vec![(&lo, &hi)];
+        if let Some((bits, lo2, hi2)) = &second {
+            if *bits != lo_bits {
+                return Err(GkrError::Shape);
+            }
+            terms.push((lo2, hi2));
+        }
+        self.dev.weights(j, lo_bits, &terms).map_err(device_error)
+    }
+
+    fn phase1(&mut self, j: usize) -> Result<(), GkrError> {
+        self.pending = None;
+        self.dev.phase1(j).map_err(device_error)
+    }
+
+    fn phase2(&mut self, j: usize, u_star: &[S]) -> Result<(), GkrError> {
+        self.pending = None;
+        let (lo_bits, lo, hi) = Self::eq_term(u_star, S::ONE);
+        self.dev.phase2(j, lo_bits, &[(&lo, &hi)]).map_err(device_error)
+    }
+
+    fn sums(&mut self) -> Result<[S; 3], GkrError> {
+        match self.pending.take() {
+            Some(s) => Ok(s),
+            None => Self::three(self.dev.sums().map_err(device_error)?),
+        }
+    }
+
+    fn fold(&mut self, r: S) -> Result<(), GkrError> {
+        let next = self.dev.fold_sums(&Self::words(&[r])).map_err(device_error)?;
+        self.pending = if next.is_empty() { None } else { Some(Self::three(next)?) };
+        Ok(())
+    }
+
+    fn pair(&mut self) -> Result<[S; 4], GkrError> {
+        let s = Self::scalars(&self.dev.pair().map_err(device_error)?)?;
+        s.try_into().map_err(|_| GkrError::Accelerator("the device returned other than a pair".into()))
+    }
 }
 
 /// The points at which a verifier evaluates one layer's wiring.
@@ -608,6 +926,8 @@ pub enum GkrError {
     NonZeroOutput,
     Shape,
     Sumcheck,
+    /// The attached device failed or does not serve this field ([`crate::accel`]).
+    Accelerator(String),
 }
 
 /// Output of `prove` / `verify`: the single combined linear query `<V_D, form> = claim`
@@ -653,17 +973,15 @@ impl<S: Scalar> InputMap<S> for DirectInput {
 /// base-field `v_base: &[Fp256]` directly so Round 0 uses `wide_add_prod_base` with zero initial
 /// `Vec<S>` conversion/cloning, and Rounds 1+ fold in-place with lazy `WideAcc`.
 fn prove_phase<S: Scalar>(
-    mut f_tbl: Vec<S>,
-    v_base: &[S::Base],
+    tables: &mut dyn LayerTables<S>,
     rand_ab: Option<[S; 2]>,
     mask: &LibraMask<S>,
+    scale: S,
     mut claim: S,
     label: &[u8],
     t: &mut Transcript,
-) -> Result<(PhaseSumcheckProof<S>, Vec<S>, S, S), GkrError> {
+) -> Result<(PhaseSumcheckProof<S>, Vec<S>, S, S, S), GkrError> {
     let n = mask.c1.len();
-    debug_assert_eq!(f_tbl.len(), 1usize << n);
-    debug_assert_eq!(v_base.len(), 1usize << n);
     debug_assert!(n >= 1 && n <= 24);
 
     let mut deg2_rounds = Vec::with_capacity(n);
@@ -687,15 +1005,15 @@ fn prove_phase<S: Scalar>(
 
     let mut last_cubic = None;
     let mut final_v_eval = S::ZERO;
-    let mut v_tbl: Vec<S> = Vec::new();
+    let mut final_f_eval = S::ZERO;
 
     for k in 0..n {
         let rem = n - 1 - k;
-        let scale = pow2_scalar::<S>(rem);
-        let m_const = scale * prefix_m + if rem > 0 { pow2_scalar::<S>(rem - 1) * suffix_sums[k] } else { S::ZERO };
-        let c1k = scale * mask.c1[k];
-        let c2k = scale * mask.c2[k];
-        let c3k = if k == n - 1 { mask.c3_last.map(|c| scale * c) } else { None };
+        let pow = pow2_scalar::<S>(rem);
+        let m_const = pow * prefix_m + if rem > 0 { pow2_scalar::<S>(rem - 1) * suffix_sums[k] } else { S::ZERO };
+        let c1k = pow * mask.c1[k];
+        let c2k = pow * mask.c2[k];
+        let c3k = if k == n - 1 { mask.c3_last.map(|c| pow * c) } else { None };
 
         let m_at = |x: S| -> S {
             let x2 = x.square();
@@ -716,65 +1034,10 @@ fn prove_phase<S: Scalar>(
         let mut p3 = if k == n - 1 && rand_ab.is_some() { m_at(three) } else { S::ZERO };
 
         if k < n - 1 || rand_ab.is_none() {
-            let pairs = f_tbl.len() / 2;
-            let (s0, s1, s2) = if k == 0 {
-                // Round 0: base-field `v_base` + lazy `WideAcc`!
-                let (a0, a1, a2) = par::fold_range(
-                    pairs,
-                    PAR_MIN_PAIRS,
-                    || (S::wide_zero(), S::wide_zero(), S::wide_zero()),
-                    |(mut a0, mut a1, mut a2), i| {
-                        let i0 = 2 * i;
-                        let i1 = i0 + 1;
-                        let (f0, f1) = (f_tbl[i0], f_tbl[i1]);
-                        let (v0, v1) = (v_base[i0], v_base[i1]);
-                        if !PrimeField::is_zero(v0) {
-                            S::wide_add_prod_base(&mut a0, f0, v0);
-                        }
-                        if !PrimeField::is_zero(v1) {
-                            S::wide_add_prod_base(&mut a1, f1, v1);
-                        }
-                        let v2 = PrimeField::double(v1) - v0;
-                        if !PrimeField::is_zero(v2) {
-                            S::wide_add_prod_base(&mut a2, f1.double() - f0, v2);
-                        }
-                        (a0, a1, a2)
-                    },
-                    |mut x, y| {
-                        S::wide_merge(&mut x.0, &y.0);
-                        S::wide_merge(&mut x.1, &y.1);
-                        S::wide_merge(&mut x.2, &y.2);
-                        x
-                    },
-                );
-                (S::wide_reduce(a0), S::wide_reduce(a1), S::wide_reduce(a2))
-            } else {
-                let (a0, a1, a2) = par::fold_range(
-                    pairs,
-                    PAR_MIN_PAIRS,
-                    || (S::wide_zero(), S::wide_zero(), S::wide_zero()),
-                    |(mut a0, mut a1, mut a2), i| {
-                        let i0 = 2 * i;
-                        let i1 = i0 + 1;
-                        let (f0, f1) = (f_tbl[i0], f_tbl[i1]);
-                        let (v0, v1) = (v_tbl[i0], v_tbl[i1]);
-                        S::wide_add_prod(&mut a0, f0, v0);
-                        S::wide_add_prod(&mut a1, f1, v1);
-                        S::wide_add_prod(&mut a2, f1.double() - f0, v1.double() - v0);
-                        (a0, a1, a2)
-                    },
-                    |mut x, y| {
-                        S::wide_merge(&mut x.0, &y.0);
-                        S::wide_merge(&mut x.1, &y.1);
-                        S::wide_merge(&mut x.2, &y.2);
-                        x
-                    },
-                );
-                (S::wide_reduce(a0), S::wide_reduce(a1), S::wide_reduce(a2))
-            };
-            p0 += s0;
-            p1 += s1;
-            p2 += s2;
+            let [s0, s1, s2] = tables.sums()?;
+            p0 += scale * s0;
+            p1 += scale * s1;
+            p2 += scale * s2;
             if p0 + p1 != claim {
                 return Err(GkrError::Sumcheck);
             }
@@ -784,36 +1047,20 @@ fn prove_phase<S: Scalar>(
             challenges.push(r);
             claim = eval_deg2(p0, p1, p2, r);
             prefix_m += mask.c1[k] * r + mask.c2[k] * r.square();
-            if k == 0 {
-                if n == 1 {
-                    final_v_eval = S::from_base(v_base[0]) + r.mul_base(v_base[1] - v_base[0]);
-                } else {
-                    fold_scalar_in_place(&mut f_tbl, r);
-                    v_tbl = Vec::with_capacity(pairs);
-                    for i in 0..pairs {
-                        let v0 = v_base[2 * i];
-                        let v1 = v_base[2 * i + 1];
-                        v_tbl.push(S::from_base(v0) + r.mul_base(v1 - v0));
-                    }
-                }
+            if k == n - 1 {
+                let [f0, f1, v0, v1] = tables.pair()?;
+                final_v_eval = v0 + r * (v1 - v0);
+                final_f_eval = f0 + r * (f1 - f0);
             } else {
-                fold_scalar_in_place(&mut f_tbl, r);
-                fold_scalar_in_place(&mut v_tbl, r);
-                if k == n - 1 {
-                    final_v_eval = v_tbl[0];
-                }
+                tables.fold(r)?;
             }
         } else {
             // Final round with randomized layer `V'(X) = v0 + X*(v1 - v0) + X*(1 - X)*R_const`.
             let [a, b] = rand_ab.unwrap();
             let r0_val = if n > 1 { challenges[0] } else { S::ZERO };
             let r_const = a + b * r0_val;
-            let (f0, f1) = (f_tbl[0], f_tbl[1]);
-            let (v0, v1) = if k == 0 {
-                (S::from_base(v_base[0]), S::from_base(v_base[1]))
-            } else {
-                (v_tbl[0], v_tbl[1])
-            };
+            let [f0u, f1u, v0, v1] = tables.pair()?;
+            let (f0, f1) = (scale * f0u, scale * f1u);
             let df = f1 - f0;
             let dv = v1 - v0;
             let eval_fv = |x: S| -> S {
@@ -835,10 +1082,11 @@ fn prove_phase<S: Scalar>(
             challenges.push(r);
             claim = eval_deg3(p0, p1, p2, p3, r);
             final_v_eval = v0 + r * dv + r * (one - r) * r_const;
+            final_f_eval = f0u + r * (f1u - f0u);
         }
     }
 
-    Ok((PhaseSumcheckProof { deg2_rounds, last_cubic }, challenges, claim, final_v_eval))
+    Ok((PhaseSumcheckProof { deg2_rounds, last_cubic }, challenges, claim, final_v_eval, final_f_eval))
 }
 
 /// Verify one masked sumcheck phase, returning `(challenges, final_claim)`.
@@ -946,16 +1194,20 @@ pub(crate) fn prove_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>(
     let mut layer_proofs = Vec::with_capacity(d);
     let mut relations = Vec::with_capacity(3 * d);
 
-    for (j, layer) in layers.iter().enumerate() {
-        let v_next_base = &layer_vals[j + 1];
-        let in_len = 1usize << layer.log_in();
-
-        let mut w_g = eq_table_scaled(&cur_p, cur_alpha);
-        if let Some(ref q) = cur_q {
-            for (dst, eqv) in w_g.iter_mut().zip(eq_table_scaled(q, cur_beta)) {
-                *dst += eqv;
-            }
+    let (mut host, mut device);
+    let tables: &mut dyn LayerTables<S> = match crate::accel::active() {
+        Some(accel) => {
+            device = DeviceTables::<S>::new(&*accel, layers, layer_vals)?;
+            &mut device
         }
+        None => {
+            host = HostTables::new(layers, layer_vals);
+            &mut host
+        }
+    };
+
+    for (j, layer) in layers.iter().enumerate() {
+        tables.weights(j, &cur_p, cur_alpha, cur_q.as_deref().map(|q| (q, cur_beta)))?;
 
         let (prev_rand_slot, prev_ca, prev_cb, r_j_val) = if j > 0 {
             let prev_slot = masks.layout.layers[j - 1].0;
@@ -977,8 +1229,7 @@ pub(crate) fn prove_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>(
         };
 
         // Phase 1: `A_j[u] = sum_{(g, u, v, c)} w_g[g] * c * V_{j+1}[v]`.
-        let mut a_tbl = vec![S::ZERO; in_len];
-        layer.accumulate_phase1(&w_g, v_next_base, &mut a_tbl);
+        tables.phase1(j)?;
 
         let s1 = masks.phase1[j].hypercube_sum() - r_j_val;
         S::absorb_slice(t, b"gkr/s1", &[s1]);
@@ -990,47 +1241,38 @@ pub(crate) fn prove_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>(
             prev_rand_coeff_b: prev_cb,
         });
 
-        let (phase1, u_star, v1, y_u) = prove_phase(
-            a_tbl,
-            v_next_base,
+        let (phase1, u_star, v1, y_u, _) = prove_phase(
+            &mut *tables,
             masks.rand_ab[j],
             &masks.phase1[j],
+            S::ONE,
             cur_claim + s1,
             b"gkr/p1",
             t,
         )?;
         S::absorb_slice(t, b"gkr/yu", &[y_u]);
 
-        // Phase 2: `B_j[v] = y_u * H_j[v]`, `H_j[v] = sum_{(g, u, v, c)} w_g[g] * c * eq(u*, u)`.
-        let eq_u = eq_table(&u_star);
-        let mut h_tbl = vec![S::ZERO; in_len];
-        layer.accumulate_phase2(&w_g, &eq_u, &mut h_tbl);
-        let b_tbl: Vec<S> = h_tbl.iter().map(|&h| h * y_u).collect();
+        // Phase 2: `B_j[v] = y_u * H_j[v]`, `H_j[v] = sum_{(g, u, v, c)} w_g[g] * c * eq(u*, u)`,
+        // run as sums over `H_j` scaled by `y_u`.
+        tables.phase2(j, &u_star)?;
 
         let m1_u = masks.phase1[j].eval(&u_star);
         let s2 = masks.phase2[j].hypercube_sum() - m1_u;
         S::absorb_slice(t, b"gkr/s2", &[s2]);
         relations.push(MaskRelation::Phase2Sum { layer_idx: j, u_star: u_star.clone(), s2 });
 
-        let (phase2, v_star, v2, y_v) = prove_phase(
-            b_tbl,
-            v_next_base,
+        // `c_uv = H_j(v*)`: the phase's table folded by every challenge.
+        let (phase2, v_star, v2, y_v, c_uv) = prove_phase(
+            &mut *tables,
             masks.rand_ab[j],
             &masks.phase2[j],
+            y_u,
             v1 + s2,
             b"gkr/p2",
             t,
         )?;
         S::absorb_slice(t, b"gkr/yv", &[y_v]);
 
-        let eq_v = eq_table(&v_star);
-        let mut c_uv_acc = S::wide_zero();
-        for (&h, &ev) in h_tbl.iter().zip(&eq_v) {
-            if !h.is_zero() {
-                S::wide_add_prod(&mut c_uv_acc, h, ev);
-            }
-        }
-        let c_uv = S::wide_reduce(c_uv_acc);
         let m2_rhs = v2 - y_u * c_uv * y_v;
         debug_assert_eq!(masks.phase2[j].eval(&v_star), m2_rhs, "phase 2 mask eval mismatch at layer {j}");
         relations.push(MaskRelation::Phase2Eval { layer_idx: j, v_star: v_star.clone(), rhs: m2_rhs });

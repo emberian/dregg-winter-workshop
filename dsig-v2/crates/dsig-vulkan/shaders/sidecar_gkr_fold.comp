@@ -1,0 +1,138 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// A GKR sumcheck round over the tables f, v (dsig_sidecar::accel::DeviceGkr):
+//   fold (mode 1): f2[i] = f[2i] + r (f[2i+1] - f[2i]), likewise v2, for i < len2; then, when
+//     len2 >= 2, the round sums of (f2, v2);
+//   sums (mode 0): the round sums of (f, v) themselves (len2 = the pair count's double).
+// Round sums over pairs i: (f0 v0, f1 v1, (2 f1 - f0)(2 v1 - v0)); each workgroup writes its
+// three partial sums at Partials[3 group ..] and the host adds the groups'.
+
+#include "include/montfp.glsl"
+#include "include/fp_vec.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer F { uvec4 f[]; };
+layout(std430, set = 0, binding = 1) readonly buffer V { uvec4 v[]; };
+layout(std430, set = 0, binding = 2) buffer F2 { uvec4 f2[]; };
+layout(std430, set = 0, binding = 3) buffer V2 { uvec4 v2[]; };
+layout(std430, set = 0, binding = 4) readonly buffer R { uvec4 rr[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Partials { uvec4 partials[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;
+    // Entries of the round's tables (after the fold in mode 1).
+    uint len2;
+    uint pad0;
+    uint pad1;
+} pc;
+
+shared uint sh[3 * FP_LIMBS * 64];
+
+void fold_one(uint i, uint r[FP_LIMBS], out uint fo[FP_LIMBS], out uint vo[FP_LIMBS]) {
+    uint a[FP_LIMBS];
+    uint b[FP_LIMBS];
+    uint d[FP_LIMBS];
+    FP_LOAD(f, 2u * i, a);
+    FP_LOAD(f, 2u * i + 1u, b);
+    fp_sub(b, a, d);
+    fp_mul(r, d, d);
+    fp_add(a, d, fo);
+    FP_LOAD(v, 2u * i, a);
+    FP_LOAD(v, 2u * i + 1u, b);
+    fp_sub(b, a, d);
+    fp_mul(r, d, d);
+    fp_add(a, d, vo);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 64u;
+    uint r[FP_LIMBS];
+    if (pc.mode == 1u) {
+        FP_LOAD(rr, 0u, r);
+    }
+    uint s0[FP_LIMBS];
+    uint s1[FP_LIMBS];
+    uint s2[FP_LIMBS];
+    fp_zero(s0);
+    fp_zero(s1);
+    fp_zero(s2);
+    if (pc.mode == 1u && pc.len2 == 1u) {
+        if (gl_GlobalInvocationID.x == 0u) {
+            uint fo[FP_LIMBS];
+            uint vo[FP_LIMBS];
+            fold_one(0u, r, fo, vo);
+            FP_STORE(f2, 0u, fo);
+            FP_STORE(v2, 0u, vo);
+        }
+        return;
+    }
+    for (uint i = gl_GlobalInvocationID.x; i < pc.len2 / 2u; i += stride) {
+        uint f0[FP_LIMBS];
+        uint f1[FP_LIMBS];
+        uint v0[FP_LIMBS];
+        uint v1[FP_LIMBS];
+        if (pc.mode == 1u) {
+            fold_one(2u * i, r, f0, v0);
+            fold_one(2u * i + 1u, r, f1, v1);
+            FP_STORE(f2, 2u * i, f0);
+            FP_STORE(f2, 2u * i + 1u, f1);
+            FP_STORE(v2, 2u * i, v0);
+            FP_STORE(v2, 2u * i + 1u, v1);
+        } else {
+            FP_LOAD(f, 2u * i, f0);
+            FP_LOAD(f, 2u * i + 1u, f1);
+            FP_LOAD(v, 2u * i, v0);
+            FP_LOAD(v, 2u * i + 1u, v1);
+        }
+        uint p[FP_LIMBS];
+        fp_mul(f0, v0, p);
+        fp_add(s0, p, s0);
+        fp_mul(f1, v1, p);
+        fp_add(s1, p, s1);
+        uint fd[FP_LIMBS];
+        uint vd[FP_LIMBS];
+        fp_add(f1, f1, fd);
+        fp_sub(fd, f0, fd);
+        fp_add(v1, v1, vd);
+        fp_sub(vd, v0, vd);
+        fp_mul(fd, vd, p);
+        fp_add(s2, p, s2);
+    }
+    [[unroll]] for (int k = 0; k < FP_LIMBS; ++k) {
+        sh[(0u * FP_LIMBS + uint(k)) * 64u + tid] = s0[k];
+        sh[(1u * FP_LIMBS + uint(k)) * 64u + tid] = s1[k];
+        sh[(2u * FP_LIMBS + uint(k)) * 64u + tid] = s2[k];
+    }
+    barrier();
+    for (uint half_n = 32u; half_n > 0u; half_n >>= 1u) {
+        if (tid < half_n) {
+            [[unroll]] for (uint s = 0u; s < 3u; ++s) {
+                uint a[FP_LIMBS];
+                uint b[FP_LIMBS];
+                [[unroll]] for (int k = 0; k < FP_LIMBS; ++k) {
+                    a[k] = sh[(s * FP_LIMBS + uint(k)) * 64u + tid];
+                    b[k] = sh[(s * FP_LIMBS + uint(k)) * 64u + tid + half_n];
+                }
+                fp_add(a, b, a);
+                [[unroll]] for (int k = 0; k < FP_LIMBS; ++k) {
+                    sh[(s * FP_LIMBS + uint(k)) * 64u + tid] = a[k];
+                }
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        [[unroll]] for (uint s = 0u; s < 3u; ++s) {
+            uint a[FP_LIMBS];
+            [[unroll]] for (int k = 0; k < FP_LIMBS; ++k) {
+                a[k] = sh[(s * FP_LIMBS + uint(k)) * 64u];
+            }
+            FP_STORE(partials, 3u * gl_WorkGroupID.x + s, a);
+        }
+    }
+}
