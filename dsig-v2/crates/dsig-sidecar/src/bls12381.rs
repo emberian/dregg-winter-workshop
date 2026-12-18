@@ -372,6 +372,30 @@ impl<S: Scalar> BlsCertificateProof<S> {
     pub fn byte_len(&self, c: &BlsCertificate) -> usize {
         2 * FE_BYTES + self.cert.byte_len(&c.cert) + self.pairing.byte_len(&c.pairing)
     }
+
+    /// The wire form: `apk`'s two coordinates (48 bytes each, little-endian), the certificate
+    /// proof on the epoch's table, the pairing proof ([`SidecarProof::to_bytes`]).
+    pub fn to_bytes(&self, c: &BlsCertificate) -> Vec<u8> {
+        let mut out = vec![0u8; 2 * FE_BYTES];
+        self.apk[0].write_le(&mut out[..FE_BYTES]);
+        self.apk[1].write_le(&mut out[FE_BYTES..]);
+        out.extend_from_slice(&self.cert.to_bytes(&c.cert));
+        out.extend_from_slice(&self.pairing.to_bytes(&c.pairing));
+        out
+    }
+
+    /// The inverse of [`Self::to_bytes`]; `None` unless `bytes` is exactly one proof for `c`.
+    pub fn from_bytes(bytes: &[u8], c: &BlsCertificate) -> Option<Self>
+    where
+        S: Scalar<Base = FpBls381>,
+    {
+        let coord = |at: usize| FpBls381::read_le(bytes.get(at..at + FE_BYTES)?);
+        let apk = [coord(0)?, coord(FE_BYTES)?];
+        let mut rest = &bytes[2 * FE_BYTES..];
+        let cert = SidecarProof::read(&mut rest, &c.cert, false)?;
+        let pairing = SidecarProof::from_bytes(rest, &c.pairing, false)?;
+        Some(Self { apk, cert, pairing })
+    }
 }
 
 /// The two provers of one certificate over a table of `n` rows.
@@ -718,6 +742,12 @@ mod tests {
         assert_eq!(keys, first.iter().map(|e| e.0).collect::<Vec<_>>());
         let tc = epoch.verify(&keys, &eproof).unwrap();
         assert_eq!(tc, table.commitment);
+        // The committing proof's wire form carries the table's root and value; read as an opening
+        // of a committed table it does not decode.
+        let wire = eproof.to_bytes(&epoch.keys);
+        assert_eq!(wire.len(), eproof.byte_len(&epoch.keys));
+        assert_eq!(SidecarProof::from_bytes(&wire, &epoch.keys, true).as_ref(), Some(&eproof));
+        assert!(SidecarProof::<FpBls381>::from_bytes(&wire, &epoch.keys, false).is_none());
         let mut other_keys = keys.clone();
         other_keys[2][47] ^= 1;
         assert!(epoch.verify(&other_keys, &eproof).is_err());
@@ -732,6 +762,10 @@ mod tests {
         let (pubs, proof) = sc.prove_on_table::<FpBls381>(&copies, &fin, &table, &mut rng).unwrap();
         assert_eq!(pubs, first.iter().map(|e| e.1).collect::<Vec<_>>());
         sc.verify_on_table(&pubs, &fin, &tc, &proof).unwrap();
+        let wire = proof.to_bytes(&sc);
+        assert_eq!(wire.len(), proof.byte_len(&sc));
+        assert_eq!(SidecarProof::from_bytes(&wire, &sc, false).as_ref(), Some(&proof));
+        assert!(SidecarProof::<FpBls381>::from_bytes(&wire, &sc, true).is_none());
         let mut other = fin.clone();
         other[1] += ONE;
         assert!(sc.verify_on_table(&pubs, &other, &tc, &proof).is_err());

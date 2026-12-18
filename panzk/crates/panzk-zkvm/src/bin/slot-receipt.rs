@@ -1,0 +1,140 @@
+//! `slot-receipt`: one Solana slot's receipt as a file, and its receiver
+//! (`panzk_zkvm::solana_slot`; features `full` and `lean-native`, which links the Lean receiver).
+//!
+//! ```sh
+//! slot-receipt prove   --root <repo> --slot 482658308 --carrier 482658310 --bank-dir <dirs> -o <file>
+//! slot-receipt receive <file> --root <repo> --slot 482658308 --carrier 482658310 --bank-dir <dirs> [--repeat N]
+//! ```
+//!
+//! `prove` reads the slot's captured data ([`Capture`]) and writes the receipt's bytes
+//! ([`SlotReceipt::to_bytes`]). `receive` reads only what a receiver holds from the same capture
+//! (the epoch's stake rows and the shred version from the carrier's footer, the parent's bank hash
+//! and last blockhash, the slot's bank key) and the file, and prints the statement or the refusal,
+//! with the file's bytes and the receive's milliseconds by part. `--repeat` receives the file that
+//! many times in one process.
+use std::path::PathBuf;
+use std::time::Instant;
+
+use dsig_field::rng::XofRng;
+use panzk_zkvm::solana_slot::{Capture, ProveMs, Receiver};
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+struct Args {
+    file: Option<PathBuf>,
+    capture: Capture,
+    repeat: usize,
+    seed: u8,
+}
+
+fn args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut a = Args {
+        file: None,
+        capture: Capture { root: PathBuf::from("."), slot: 482_658_308, carrier: 482_658_310, bank_dirs: String::new() },
+        repeat: 1,
+        seed: 0x5b,
+    };
+    while let Some(x) = it.next() {
+        let mut val = || it.next().ok_or(format!("{x} wants a value"));
+        match x.as_str() {
+            "--root" => a.capture.root = PathBuf::from(val()?),
+            "--slot" => a.capture.slot = val()?.parse().map_err(|e| format!("--slot: {e}"))?,
+            "--carrier" => a.capture.carrier = val()?.parse().map_err(|e| format!("--carrier: {e}"))?,
+            "--bank-dir" => a.capture.bank_dirs = val()?,
+            "--repeat" => a.repeat = val()?.parse().map_err(|e| format!("--repeat: {e}"))?,
+            "--seed" => a.seed = val()?.parse().map_err(|e| format!("--seed: {e}"))?,
+            "-o" => a.file = Some(PathBuf::from(val()?)),
+            f if !f.starts_with('-') && a.file.is_none() => a.file = Some(PathBuf::from(f)),
+            f => return Err(format!("unknown argument {f}")),
+        }
+    }
+    Ok(a)
+}
+
+fn prove(a: &Args) -> Result<(), String> {
+    let c = &a.capture;
+    let out = a.file.as_ref().ok_or("prove wants -o <file>")?;
+    let t = Instant::now();
+    let ranks = c.ranks()?;
+    let cert = c.certificate(c.carrier, ranks)?;
+    let prover = c.prover(ranks, &cert, c.bank()?)?;
+    let shared = c.shared(&cert, |_, _| ())?;
+    let setup = t.elapsed().as_secs_f64();
+    let (receipt, ms) = prover.prove(shared, &mut XofRng::from_seed([a.seed; 32]))?;
+    let bytes = prover.receipt_bytes(&receipt);
+    std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+    println!("slot {} proved (layouts and inputs {setup:.1} s), {} bytes written to {}", c.slot, bytes.len(), out.display());
+    for (n, m) in ProveMs::NAMES.iter().zip(ms.0) {
+        println!("  {n:<24} {m:>10.1} ms");
+    }
+    Ok(())
+}
+
+fn receive(a: &Args) -> Result<(), String> {
+    let c = &a.capture;
+    let file = a.file.as_ref().ok_or("receive wants <file>")?;
+    let t = Instant::now();
+    let ranks = c.ranks()?;
+    let cert = c.certificate(c.carrier, ranks)?;
+    let held = c.held(cert.shred_version.into())?;
+    let held_bytes = held.byte_len();
+    let slcl = c.bank()?.slcl;
+    let receiver = Receiver::new(held, ranks, &slcl)?;
+    let setup = t.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "receiver: {held_bytes} B of schedule and checkpoint ({ranks} ranked voters), the bank key {} B; layouts {setup:.0} ms",
+        slcl.len()
+    );
+    let receipt = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    for run in 1..=a.repeat {
+        match receiver.receive_bytes(&receipt) {
+            Err(e) => {
+                println!("receive {run}: refused: {e}");
+                return Err("refused".into());
+            }
+            Ok((st, ms, b)) => {
+                println!(
+                    "receive {run}: slot {} block {} bank {} last {} signatures {}",
+                    st.slot,
+                    hex(&st.block),
+                    hex(&st.bank),
+                    hex(&st.last),
+                    st.signatures
+                );
+                println!("  {:<40} {:>10} {:>10}", "part", "bytes", "ms");
+                for (part, bytes, m) in [
+                    ("frame (tag, counts, lengths)", b.frame, f64::NAN),
+                    ("decode (read and decode the proofs)", 0, ms.decode),
+                    ("certificate and BlockId opening", b.certificate_and_opening, f64::NAN),
+                    ("entries and transactions", b.entries, f64::NAN),
+                    ("Lean receive (shared fields)", 0, ms.lean),
+                    ("epoch key table proof", b.epoch, ms.epoch),
+                    ("certificate proofs (+ H)", b.certificate, ms.certificate),
+                    ("Ed25519 batches (+ k)", b.signatures, ms.signatures),
+                    ("bank step", b.bank, ms.bank),
+                    ("whole receipt", b.total(), ms.total()),
+                ] {
+                    println!("  {part:<40} {bytes:>10} {m:>10.1}");
+                }
+                println!("  signature batch layouts (not in the total): {:.1} ms", ms.setup);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    let mut it = std::env::args().skip(1);
+    let cmd = it.next().unwrap_or_default();
+    let r = args(it).and_then(|a| match cmd.as_str() {
+        "prove" => prove(&a),
+        "receive" => receive(&a),
+        _ => Err("usage: slot-receipt prove|receive ... (see the module doc)".into()),
+    });
+    if let Err(e) = r {
+        eprintln!("slot-receipt: {e}");
+        std::process::exit(1);
+    }
+}

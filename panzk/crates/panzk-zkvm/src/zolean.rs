@@ -7,7 +7,7 @@
 //! * `zkhol_semvm.sembook` (12 universal rule-hiding HOL regions `R_0..R_11`, compiled by `SemReg.compile`).
 
 #[cfg(feature = "lean-native")]
-mod lean_ffi;
+pub(crate) mod lean_ffi;
 #[cfg(feature = "lean-native")]
 mod native;
 pub mod search;

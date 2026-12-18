@@ -358,10 +358,11 @@ sidecar-ed	dsig-sidecar	test:ed25519_slot_batch	-	ed25519_slot_batch_proves_and_
 rvlift-whole	dsig-slab	test:arx_plan	-	fib_guest_proves_whole_in_one_proof	light	-	--nocapture
 keccakfloor	dsig-keccak-gkr	test:gkr	-	padded_batch_proof_is_the_padded_provers proof_bytes_of_fixed_inputs_are_pinned	light	-	-
 keccakfloor	dsig-keccak-gkr	lib	-	tail:: octet layer::tests::	light	-	-
-sf-bundle	panzk-zkvm	test:solana_slot	-	slot_receipt_binds_its_parts	heavy	DSIG_THREADS=1 SOLANA_BLOCK_DIR=/tank/lanes/solblock:/home/ember/mdpool/solblock SLOT_RECEIVE=/tank/lanes/dww-integ/src/panzk/lean/.lake/build/bin/slot-receive	--ignored --exact --nocapture
+sf-bundle	panzk-zkvm	test:solana_slot	lean-native	slot_receipt_binds_its_parts	heavy	DSIG_THREADS=1 SOLANA_BLOCK_DIR=/tank/lanes/solblock:/home/ember/mdpool/solblock	--ignored --exact --nocapture
 f192-rust	dsig-binfield	lib	-	ext::k192::tests	light	-	-
 f192-rust	dsig-binfield	lib	-	ext::k192::tests	light	DSIG_CLMUL=portable	-
 f192-rust	dsig-binfield	lib	-	pcs::tests::opening_at_192_verifies_and_refuses_a_changed_claim pcs::tests::ring_weight_matches_its_dense_sum_at_192 pcs::tests::ring_switch_dual_bases_at_both_fields	light	-	-
 lv-flat	dsig-slab	test:slab_arx_circuit	-	transparent_proof_of_the_arx_circuits	light	-	--nocapture
 lv-flat	dsig-slab	lib	-	slab_circuit::tests::transparent_batched_ending_runs_the_compiled_claim_batch	light	-	--nocapture
 lv-flat	dsig-slab	lib	-	hidden::tests slab_circuit::tests::slab_circuit_all_coprocessors_prove_and_verify_in_every_mode	light	-	-
+sf-wire	dsig-slab	lib	-	slab_circuit::tests::transparent_proof_wire_form_roundtrips	light	-	-
