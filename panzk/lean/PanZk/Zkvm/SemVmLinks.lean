@@ -747,11 +747,11 @@ theorem sponge_row_real (rounds : Nat) (dom : UInt8) (v : Nat → BitVec 64)
 /-- **The sponge of a trace is the real one** when its tables' records are records of satisfying
 witnesses and its permutation ports hold permutations.
 
-Who discharges the hypotheses: `hTab` the sponge coprocessor of the `"keccak"` segment
-(`sem_vm.rs` `sponge_co`: `KeccakSponge1BlockCo`, or the tiled `keccakSponge64Circuit` in the
-hiding mode); `hComp` the same coprocessor on each companion segment (`companion_co`); `hPerm` the
-Keccak-GKR on the regions' own words (`perm_co`, `KeccakInPlaceCo`). None of the three is derived
-here from an accepting verifier. -/
+Who discharges the hypotheses: `hTab` the sponge's rows of the `"keccak"` segment (`sem_vm.rs`
+`sponge_co`: `KeccakSponge1BlockCo`; in the hiding mode the tiled `keccakSponge64Circuit`, a region
+of the regions batch); `hComp` the same on each companion segment (`companion_co`; hiding: one
+region of the regions batch per companion); `hPerm` the Keccak-GKR on the regions' own words
+(`perm_co`, `KeccakInPlaceCo`). None of the three is derived here from an accepting verifier. -/
 theorem spongeRel_real (T : Trace) (rounds : Nat) (dom : UInt8)
     (hTab : ∀ j, j < 2 ^ T.spongeLg →
       ∃ v, (keccakSponge64Circuit rounds dom).Sat v ∧ spongeRec T j = spongeRecOf rounds v)

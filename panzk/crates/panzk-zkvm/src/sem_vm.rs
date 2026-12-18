@@ -87,7 +87,7 @@ use dsig_slab::wiring::{Wiring, WiringProof};
 use dsig_slab::hidden::{Coprocessor, HiddenProof};
 use dsig_slab::word_ops::{
     RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, ShiftOp,
-    SimdWordAndCo, SimdWordAndProof, WordAndCo,
+    SimdWordAndCo, WordAndCo,
     WordCircuitBundle, WordSystem,
 };
 use dsig_slab::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
@@ -2240,7 +2240,6 @@ struct HiddenCoprocessors<'a> {
     exec_links: Vec<PointerLinkCo>,
     adjacent: Option<AdjacentLinkCo>,
     perm: Option<KeccakInPlaceCo>,
-    companions: Vec<SimdWordAndCo<'static>>,
     aligned: Option<AlignedLinkCo>,
     wiring: Wiring,
     channels: Vec<ChannelCo>,
@@ -2273,7 +2272,6 @@ macro_rules! visit_hidden {
         visit_hidden!(@group $cos, $proof, $visit, 3, exec_links, "exec_link");
         visit_hidden!(@group $cos, $proof, $visit, 4, adjacent, "adjacent_link");
         visit_hidden!(@group $cos, $proof, $visit, 5, perm, "perm");
-        visit_hidden!(@group $cos, $proof, $visit, 6, companions, "companion");
         visit_hidden!(@group $cos, $proof, $visit, 7, aligned, "aligned_link");
         visit_hidden!(@one $visit, 8, &$cos.wiring, &$proof.wiring, "wiring");
         visit_hidden!(@group $cos, $proof, $visit, 9, channels, "channel");
@@ -4117,30 +4115,23 @@ impl SemVmProgram {
         AlignedLinkCo::new(layout, hosts).map(|co| Some(co.bound())).map_err(|e| SemVmError::Layout(format!("aligned link: {e:?}")))
     }
 
-    /// The hiding sponge coprocessor of a companion table ([`keccak_zk_system`], one lane per instance).
-    fn companion_zk_co(&self, layout: &Layout, c: &Companion) -> Result<SimdWordAndCo<'static>, SemVmError> {
-        SimdWordAndCo::new(layout, &c.seg(), keccak_zk_system(self.hash_kind), c.lane_vars)
-            .map_err(|e| SemVmError::Layout(format!("companion zk {}: {e:?}", c.seg())))
-    }
-
-    /// Fill every hiding companion table from its region's lanes (padding included).
-    fn fill_zk_companions(&self, layout: &Layout, shape: &SemTraceShape, words: &mut [u64]) -> Result<Vec<SimdWordAndCo<'static>>, SemVmError> {
-        let comps = self.companions(&shape.region_lane_vars);
-        let mut cos = Vec::with_capacity(comps.len());
-        for c in &comps {
+    /// Fill every hiding companion table from its region's lanes (padding included): lane `u` of
+    /// [`keccak_zk_system`] in segment `al<k>_<p>` is the sponge of lane `u`'s input words. The
+    /// regions batch proves the rows ([`Self::build_ragged_regions_co`]).
+    fn fill_zk_companions(&self, layout: &Layout, shape: &SemTraceShape, words: &mut [u64]) -> Result<(), SemVmError> {
+        for c in &self.companions(&shape.region_lane_vars) {
             let r = &self.regions[c.region];
             let rseg = layout.id(&format!("r{}", c.region)).ok_or_else(|| SemVmError::Layout("missing region seg".into()))?;
             let lane_words = 1usize << r.system.transparent_word_vars();
             let in_words = &r.aligned_ports[c.port].val_words[..8];
-            let co = self.companion_zk_co(layout, c)?;
-            let [source, dest] = words.get_disjoint_mut([layout.word_range(rseg), layout.word_range(co.seg)])
+            let cseg = layout.id(&c.seg()).ok_or_else(|| SemVmError::Layout(format!("missing {} seg", c.seg())))?;
+            let [source, dest] = words.get_disjoint_mut([layout.word_range(rseg), layout.word_range(cseg)])
                 .map_err(|_| SemVmError::Layout("invalid companion or region range".into()))?;
             let msgs = (0..1usize << c.lane_vars)
                 .map(|u| core::array::from_fn(|i| source[u * lane_words + in_words[i]]));
             fill_keccak_zk_witness(self.hash_kind, dest, msgs);
-            cos.push(co);
         }
-        Ok(cos)
+        Ok(())
     }
 
     /// The sponge coprocessor of a companion table.
@@ -4313,13 +4304,14 @@ impl SemVmProgram {
     }
 
     /// The word systems of the regions batch in its order ([`Self::build_ragged_regions_co`]): the
-    /// plain entry circuit, every active region's, then, in a hiding proof with hashes, the
-    /// sponge's ([`keccak_zk_system`]).
+    /// plain entry circuit, every active region's, then, in a hiding proof, the sponge's
+    /// ([`keccak_zk_system`]) when it has hashes and once more for each aligned-sponge companion.
     pub(crate) fn regions_batch_systems(&self, shape: &SemTraceShape, hiding: bool) -> Vec<&WordSystem> {
         let mut systems = vec![self.plain_entry_system()];
         systems.extend(self.regions.iter().zip(&shape.region_lane_vars).filter(|(_, lv)| lv.is_some()).map(|(r, _)| &r.system));
-        if hiding && shape.hash_log_instances.is_some() {
-            systems.push(keccak_zk_system(self.hash_kind));
+        if hiding {
+            let sponges = usize::from(shape.hash_log_instances.is_some()) + self.companions(&shape.region_lane_vars).len();
+            systems.extend(core::iter::repeat_n(keccak_zk_system(self.hash_kind), sponges));
         }
         systems
     }
@@ -4333,17 +4325,29 @@ impl SemVmProgram {
             .chain(core::iter::once(keccak_zk_system(self.hash_kind)))
     }
 
+    /// The word system of the hiding sponge's rows ([`keccak_zk_system`] of the book's hash).
+    pub(crate) fn hiding_sponge_system(&self) -> &'static WordSystem {
+        keccak_zk_system(self.hash_kind)
+    }
+
+    /// How many aligned-sponge companions a proof whose regions have `region_lane_vars` lanes
+    /// carries: each is a region of a hiding proof's regions batch.
+    pub(crate) fn companion_count(&self, region_lane_vars: &[Option<usize>]) -> usize {
+        self.companions(region_lane_vars).len()
+    }
+
     /// The regions batch: one [`RaggedSimdWordAndCo`] over the entry's rows (region 0, one lane
     /// of the entry circuit in the `"entry"` segment), every active region's lanes, and, for a
-    /// hiding proof with hashes (`sponge_lanes`, `lh`), the sponge's word rows in the `"keccak"`
-    /// segment (one lane of [`keccak_zk_system`] per hash instance). Their rows share one outer
+    /// hiding proof, the sponge's word rows (one lane of [`keccak_zk_system`] per hash instance)
+    /// in the `"keccak"` segment when it has hashes, then each aligned-sponge companion's
+    /// (one lane per lane of its region) in its `al<k>_<p>` segment. Their rows share one outer
     /// sum-check; each keeps its own inner sum-check and claim.
     fn build_ragged_regions_co<'a>(
         &'a self,
         layout: &Layout,
         shape: &SemTraceShape,
         entry: &'a EntrySystem,
-        sponge_lanes: Option<usize>,
+        hiding: bool,
     ) -> Result<RaggedSimdWordAndCo<'a>, SemVmError> {
         let entry_seg = layout.id("entry").ok_or_else(|| SemVmError::Layout("missing entry seg".into()))?;
         let mut specs = vec![RaggedRegionSpec::new(entry_seg, 0, &entry.sys)];
@@ -4355,9 +4359,15 @@ impl SemVmProgram {
                 specs.push(RaggedRegionSpec::new(seg, lv, &self.regions[k].system));
             }
         }
-        if let Some(lh) = sponge_lanes {
-            let seg = layout.id("keccak").ok_or_else(|| SemVmError::Layout("missing keccak seg".into()))?;
-            specs.push(RaggedRegionSpec::new(seg, lh, keccak_zk_system(self.hash_kind)));
+        if hiding {
+            if let Some(lh) = shape.hash_log_instances {
+                let seg = layout.id("keccak").ok_or_else(|| SemVmError::Layout("missing keccak seg".into()))?;
+                specs.push(RaggedRegionSpec::new(seg, lh, keccak_zk_system(self.hash_kind)));
+            }
+            for c in self.companions(&shape.region_lane_vars) {
+                let seg = layout.id(&c.seg()).ok_or_else(|| SemVmError::Layout(format!("missing {} seg", c.seg())))?;
+                specs.push(RaggedRegionSpec::new(seg, c.lane_vars, keccak_zk_system(self.hash_kind)));
+            }
         }
         RaggedSimdWordAndCo::bound(layout, &specs)
             .map_err(|e| SemVmError::Layout(format!("ragged regions: {e:?}")))
@@ -4796,7 +4806,7 @@ impl SemVmProgram {
         t: &mut BinTranscript,
     ) -> Result<SemTransparentInner, SemVmError> {
         let entry = self.entry_system(false);
-        let regions_co = self.build_ragged_regions_co(layout, shape, &entry, None)?;
+        let regions_co = self.build_ragged_regions_co(layout, shape, &entry, false)?;
         let regions = sp.run_co("regions", &regions_co, rng, t)?;
         let mut fields = Vec::new();
         for co in self.field_cos(layout, shape)? {
@@ -4875,7 +4885,7 @@ impl SemVmProgram {
         t: &mut BinTranscript,
     ) -> Result<(), SemVmError> {
         let entry = self.entry_system(false);
-        let regions_co = self.build_ragged_regions_co(layout, shape, &entry, None)?;
+        let regions_co = self.build_ragged_regions_co(layout, shape, &entry, false)?;
         let field_cos = self.field_cos(layout, shape)?;
         let arena_link = self.build_link(LinkKind::Arena, layout, &entry, shape)?.filter(|_| !skip_check("arena"));
         let hash_link = self.build_link(LinkKind::Hash, layout, &entry, shape)?;
@@ -5456,7 +5466,7 @@ impl SemVmProgram {
                 }
             }
         }
-        let regions_co = self.build_ragged_regions_co(layout, &shape, &plan.entry, shape.hash_log_instances)?;
+        let regions_co = self.build_ragged_regions_co(layout, &shape, &plan.entry, true)?;
 
         // 3. Write-once ADT arena: its words, read by the arena pointer link.
         if let Some(a) = shape.arena {
@@ -5479,9 +5489,9 @@ impl SemVmProgram {
             fill_keccak_zk_witness(self.hash_kind, &mut data_words[layout.word_range(seg)], msgs);
         }
 
-        // 5. Aligned-sponge companion tables (`SimdWordAndCo` over `keccak_zk_system`) and optional
-        //    `IntMulCo` (all driven hiding via `run_hidden`).
-        let companion_cos = self.fill_zk_companions(layout, &shape, &mut data_words)?;
+        // 5. Aligned-sponge companion tables (rows of `keccak_zk_system`, proved by the regions
+        //    batch) and the optional `IntMulCo`.
+        self.fill_zk_companions(layout, &shape, &mut data_words)?;
         let mul_co = if let Some(lm) = shape.intmul_log_n {
             let co = sem_mul_co(layout, lm)?;
             fill_intmul_rows(layout, &mul_rows, &mut data_words)?;
@@ -5525,9 +5535,6 @@ impl SemVmProgram {
         }
         if let Some(pc) = &perm_co {
             shapes.push(pc.hidden_shape(layout).mask_shape());
-        }
-        for cc in &companion_cos {
-            shapes.push(cc.hidden_shape(layout).mask_shape());
         }
         if let Some(alc) = &aligned_co {
             shapes.push(alc.hidden_shape(layout).mask_shape());
@@ -5590,10 +5597,6 @@ impl SemVmProgram {
                 .as_ref()
                 .map(|c| sp.run_hidden(c, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("perm zk: {e:?}"))))
                 .transpose()?;
-            let mut companions_p = Vec::with_capacity(companion_cos.len());
-            for cc in &companion_cos {
-                companions_p.push(sp.run_hidden(cc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("companion zk: {e:?}")))?);
-            }
             let aligned_p = aligned_co
                 .as_ref()
                 .map(|c| sp.run_hidden(c, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("aligned_link zk: {e:?}"))))
@@ -5622,7 +5625,6 @@ impl SemVmProgram {
                 exec_links: exec_links_p,
                 adjacent: adjacent_p,
                 perm: perm_p,
-                companions: companions_p,
                 aligned: aligned_p,
                 wiring: wiring_p,
                 channels: channels_p,
@@ -5668,7 +5670,7 @@ impl SemVmProgram {
         fuel_envelope: Option<u64>,
     ) -> Result<HiddenCoprocessors<'a>, SemVmError> {
         let layout = &plan.layout;
-        let regions_co = self.build_ragged_regions_co(layout, shape, &plan.entry, shape.hash_log_instances)?;
+        let regions_co = self.build_ragged_regions_co(layout, shape, &plan.entry, true)?;
         let field_cos = self.field_cos(layout, shape)?;
         let mul_co = shape
             .intmul_log_n
@@ -5680,11 +5682,6 @@ impl SemVmProgram {
         let exec_links = self.exec_links(layout, &plan.entry, shape)?;
         let adjacent_co = self.adjacent_co(layout, shape)?;
         let perm_co = self.perm_co(layout, shape)?.filter(|_| !skip_check("perm"));
-        let companion_cos: Vec<SimdWordAndCo<'static>> = self
-            .companions(&shape.region_lane_vars)
-            .iter()
-            .map(|c| self.companion_zk_co(layout, c))
-            .collect::<Result<Vec<_>, _>>()?;
         let aligned_co = self.aligned_co_mode(layout, shape, true)?.filter(|_| !skip_check("aligned"));
         let wiring = self.build_zk_wiring(plan, stmt, shape, fuel_envelope)?;
         let channel_cos = self.channel_cos(layout, shape)?;
@@ -5698,7 +5695,6 @@ impl SemVmProgram {
             exec_links,
             adjacent: adjacent_co,
             perm: perm_co,
-            companions: companion_cos,
             aligned: aligned_co,
             wiring,
             channels: channel_cos,
@@ -5778,7 +5774,7 @@ impl SemVmProgram {
         let layout = self.build_plain_layout(shape)?;
         let pcs_params = policy.params(&layout).map_err(SemVmError::Opening)?;
         let entry = self.entry_system(false);
-        let regions_co = self.build_ragged_regions_co(&layout, shape, entry, None)?;
+        let regions_co = self.build_ragged_regions_co(&layout, shape, entry, false)?;
         let field_cos = self.field_cos(&layout, shape)?;
         let arena_link = self.build_link(LinkKind::Arena, &layout, &entry, shape)?;
         let hash_link = self.build_link(LinkKind::Hash, &layout, &entry, shape)?;
@@ -5896,7 +5892,7 @@ impl SemVmProgram {
         let layout = self.build_plain_layout(shape)?;
         let pcs_params = policy.params(&layout).map_err(SemVmError::Opening)?;
         let entry = self.entry_system(false);
-        let regions_co = self.build_ragged_regions_co(&layout, shape, entry, None)?;
+        let regions_co = self.build_ragged_regions_co(&layout, shape, entry, false)?;
         let region_ids = regions_co.matrix_ids();
         let tiling_oracle = dsig_slab::carried_public::ClaimBatchTilingOracle::new(&layout);
         let tiling_id = dsig_slab::carried_public::PublicMatrixOracle::matrix_id(&tiling_oracle);
@@ -7181,8 +7177,6 @@ pub struct SemVmZkProof {
     pub adjacent: Option<HiddenProof<AdjacentLinkProof>>,
     /// In-place Keccak-p permutations ([`KeccakInPlaceCo`], run hiding).
     pub perm: Option<HiddenProof<KeccakInPlaceProof>>,
-    /// Companion sponge tables of 12-word aligned ports ([`SimdWordAndCo`], run hiding).
-    pub companions: Vec<HiddenProof<SimdWordAndProof>>,
     /// Aligned companion links ([`AlignedLinkCo`], run hiding).
     pub aligned: Option<HiddenProof<AlignedLinkProof>>,
     /// Statement & bridge wiring ([`Wiring`], run hiding).
@@ -7214,7 +7208,6 @@ impl SemVmZkProof {
             + self.exec_links.iter().map(|l| l.inner().byte_len() + l.added_bytes()).sum::<usize>()
             + self.adjacent.as_ref().map_or(0, |a| a.inner().byte_len() + a.added_bytes())
             + self.perm.as_ref().map_or(0, |p| p.inner().byte_len() + p.added_bytes())
-            + self.companions.iter().map(|c| c.inner().byte_len() + c.added_bytes()).sum::<usize>()
             + self.aligned.as_ref().map_or(0, |a| a.inner().byte_len() + a.added_bytes())
             + self.wiring.inner().byte_len()
             + self.wiring.added_bytes()
@@ -7303,11 +7296,6 @@ impl SemVmZkProof {
             }
         }
         end("perm", w.len());
-        w.count(self.companions.len());
-        for c in &self.companions {
-            c.write_with(&mut w, &c.inner().to_bytes());
-        }
-        end("companions", w.len());
         match &self.aligned {
             None => w.flag(0),
             Some(a) => {
@@ -7389,11 +7377,6 @@ impl SemVmZkProof {
             1 => Some(HiddenProof::read_with(&mut r, KeccakInPlaceProof::from_bytes)?),
             _ => return None,
         };
-        let n_comp = r.count_within(64, 1)?;
-        let mut companions = Vec::with_capacity(n_comp);
-        for _ in 0..n_comp {
-            companions.push(HiddenProof::read_with(&mut r, SimdWordAndProof::from_bytes)?);
-        }
         let aligned = match r.flag()? {
             0 => None,
             1 => Some(HiddenProof::read_with(&mut r, AlignedLinkProof::from_bytes)?),
@@ -7425,7 +7408,6 @@ impl SemVmZkProof {
             exec_links,
             adjacent,
             perm,
-            companions,
             aligned,
             wiring,
             channels,

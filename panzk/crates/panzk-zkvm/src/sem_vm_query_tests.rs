@@ -751,7 +751,7 @@ fn query_phase_carried_measure() {
         let stmt_bytes = r.prog.statement_bytes(&e.statement, trace_shape);
 
         let entry = load_entry_system(r.prog.root_mode, false);
-        let regions_co = r.prog.build_ragged_regions_co(&layout, trace_shape, entry, None).unwrap();
+        let regions_co = r.prog.build_ragged_regions_co(&layout, trace_shape, entry, false).unwrap();
         let field_cos = r.prog.field_cos(&layout, trace_shape).unwrap();
         let arena_link = r.prog.build_link(LinkKind::Arena, &layout, &entry, trace_shape).unwrap();
         let hash_link = r.prog.build_link(LinkKind::Hash, &layout, &entry, trace_shape).unwrap();

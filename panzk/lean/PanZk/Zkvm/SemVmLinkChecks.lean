@@ -903,7 +903,7 @@ four outputs is the one-block sponge of its inputs (`SemVmLinks.replyOk_hash_rea
 Hypotheses: `trace_sound`'s, and `hTab`, `hComp`, `hPerm`: the sponge table's and the companions'
 records are records of witnesses of `keccakSponge64Circuit rounds dom`, and every permutation
 port holds a permutation. The sponge coprocessors discharge them (`sponge_co`, `companion_co`,
-`perm_co` of `sem_vm.rs`); they are not derived here. -/
+`perm_co` of `sem_vm.rs`; hiding: the regions batch's sponge and companion regions); they are not derived here. -/
 theorem trace_sound_real (S : List R) (hS : S.Nodup) (b : SemBook)
     (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64) (hwf : LinksWF b) (T : Trace)
     (hSat : ∀ l ∈ tableLanes T.tabs, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2)

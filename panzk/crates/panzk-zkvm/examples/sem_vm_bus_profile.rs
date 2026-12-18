@@ -246,7 +246,6 @@ fn zk_bytes_report(p: &SemVmZkProof) {
         ("hash_link", p.hash_link.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
         ("adjacent", p.adjacent.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
         ("perm", p.perm.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
-        ("companions", p.companions.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),
         ("aligned", p.aligned.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
         ("wiring", p.wiring.inner().byte_len() + p.wiring.added_bytes()),
         ("channels", p.channels.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),

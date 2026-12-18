@@ -267,7 +267,12 @@ fn adjacent_field_and_aligned_ports_prove_and_verify_hiding_zk() {
         assert_eq!(exec.statement.outcome, SemOutcome::Ok);
         let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Standard128), [0x74; 32])).unwrap();
         assert!(pf.aligned.is_some());
-        assert_eq!(pf.companions.len(), 1);
+        // Its batch: the entry, the active regions, the sponge's rows if it hashes, and the companion.
+        let shape = &pf.trace_shape;
+        assert_eq!(
+            pf.regions.inner().num_regions(),
+            2 + shape.region_lane_vars.iter().flatten().count() + usize::from(shape.hash_log_instances.is_some())
+        );
         let dec = SemVmZkProof::from_bytes(&pf.to_bytes()).expect("aligned SVZ7 roundtrip");
         assert_eq!(dec, pf);
         prog.verify(&exec.statement, &dec, &SemHidingPolicy::new(BinZkProfile::Standard128)).unwrap();
