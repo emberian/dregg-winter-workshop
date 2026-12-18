@@ -43,14 +43,17 @@ pub(super) fn check_receiver_source_table(
 }
 
 /// The receiver source table of `program`: the number of rows of its regions batch when every
-/// region is active and the proof has no sponge rows, then per row its label
-/// ([`regions_batch_labels`]: the entry first, then each region), row and segment variables and
-/// the six words of each of its wiring and constant matrix ids.
+/// region is active and the proof has no hashes, then per row its label
+/// ([`regions_batch_labels`]: the entry first, then each region, then each aligned-sponge
+/// companion), row and segment variables and the six words of each of its wiring and constant
+/// matrix ids.
 fn receiver_source_table(program: &SemVmProgram) -> String {
     let n = program.regions().len() as u64;
+    let companions = program.companion_count(&vec![Some(0); program.regions().len()]) as u64;
     let systems = std::iter::once((n, program.plain_entry_system()))
-        .chain(program.regions().iter().enumerate().map(|(k, r)| (k as u64, &r.system)));
-    let mut table = format!("{}\n", 1 + program.regions().len());
+        .chain(program.regions().iter().enumerate().map(|(k, r)| (k as u64, &r.system)))
+        .chain((0..companions).map(|i| (n + 2 + i, program.hiding_sponge_system())));
+    let mut table = format!("{}\n", 1 + n + companions);
     for (ordinal, system) in systems {
         let mut words = vec![
             ordinal,
@@ -69,7 +72,8 @@ fn receiver_source_table(program: &SemVmProgram) -> String {
 
 /// The label of each row of the regions batch in a leaf source record and in the receiver's
 /// table: the entry (the batch's region 0) is labelled one past the program's last region, an
-/// active region by its ordinal, the sponge's rows two past the last region.
+/// active region by its ordinal, the sponge's rows two past the last region, and aligned-sponge
+/// companion `i` (in the batch's order) `2 + i` past it.
 fn regions_batch_labels(program: &SemVmProgram, shape: &SemTraceShape) -> Vec<u64> {
     let n = program.regions().len() as u64;
     let mut labels = vec![n];
@@ -77,6 +81,7 @@ fn regions_batch_labels(program: &SemVmProgram, shape: &SemTraceShape) -> Vec<u6
     if shape.hash_log_instances.is_some() {
         labels.push(n + 1);
     }
+    labels.extend((0..program.companion_count(&shape.region_lane_vars) as u64).map(|i| n + 2 + i));
     labels
 }
 

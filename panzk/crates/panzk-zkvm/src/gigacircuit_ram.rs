@@ -1326,13 +1326,15 @@ mod tests {
 
         // Confirm `fixed_point_semvm_verifier` itself exercised all multi-coprocessor families
         // (`RaggedSimdWordAnd`, `SimdBinExtMul`, `PointerLink`, `AdjacentLink`, `KeccakInPlace`,
-        // `CompanionWordAnd`, `AlignedLink`, `Wiring`, `Channel`)!
+        // `AlignedLink`, `Wiring`, `Channel`; aligned-sponge companions are regions of the batch)!
         assert!(fp_root.zk_proof.regions.inner().num_regions() >= 10);
         assert!(!fp_root.zk_proof.fields.is_empty());
         assert!(fp_root.zk_proof.arena_link.is_some());
         assert!(fp_root.zk_proof.adjacent.is_some());
         assert!(fp_root.zk_proof.perm.is_some());
-        assert!(!fp_root.zk_proof.companions.is_empty());
+        let shape = &fp_root.zk_proof.trace_shape;
+        assert!(fp_root.zk_proof.regions.inner().num_regions()
+            > 1 + shape.region_lane_vars.iter().flatten().count() + usize::from(shape.hash_log_instances.is_some()));
         assert!(fp_root.zk_proof.aligned.is_some());
         assert_eq!(fp_root.zk_proof.channels.len(), 1);
 
