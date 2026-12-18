@@ -3,10 +3,10 @@ import Dsig.Verifier.WiringCRunSound
 
 /-! # The compiled word-row receiver is sound
 
-`Dsig.Verifier.WordRowsC.receive` is what `dsig-slab` runs for `WordAndCo` after its header
-(`word_rows_lean::receive`, called by `WordAndCo::verify_in`). `WordRowsCRun.receive_model` gives
-its verdict at the model of `Dsig.Verifier.WordRowsCDyn` as the two final checks at the
-specification's values. Here:
+`Dsig.Verifier.WordRowsC.receive` is what `dsig-slab` runs for `WordAndCo` and `SimdWordAndCo`
+after their headers (`word_rows_lean::receive`, called by their `verify_in`; the lane variables
+are statement word `7`). `WordRowsCRun.receive_model` gives its verdict at the model of
+`Dsig.Verifier.WordRowsCDyn` as the two final checks at the specification's values. Here:
 
 * `rows_lt`, `rows_nodup`: the active rows of a word system are distinct positions inside its
   row space (from the placement, `WordSys.placed_facts`), so the outer zero-check's row weight
@@ -17,14 +17,17 @@ specification's values. Here:
   the gate `A · B + C` a false row makes nonzero; `outerTerms`, `innerTerms`: the summands of the
   receiver's two sum-checks, with `cubeSum_outer`, `mle_rowMask`, `inner_target`,
   `evalMle_inner` relating them to what the receiver computes;
+* `lane`, `laneFold`, `sideValL`, `maskedGateL`, `rowMaskL`: the same tables over the `n + lv`
+  outer variables, lane `y / 2^n` at bit-row `y % 2^n`, with `mle_rowMaskL` (the row weight
+  times `eq(τ_l, r_l)`), `mle_sideValL` (the lanes' sides at `r` are the sides of the lanes
+  folded at `r_l`) and `mle_laneFold` (`m*~(ρ) = m~(ρ ‖ r_l)`);
 * `accept_reads`: what an accepting run says at a tuple `τ ‖ r ‖ γ ‖ ρ` (`receive_model` read
   there);
-* `receive_sound`: the count, for the flat coprocessor (no lane variables). Over the challenge
-  tuples, the compiled receiver accepts a table on
-  which an active row is false, with a true claim on the segment, on at most
-  `(n + 3n + 2 + 2(6 + wv)) |S|^(2n + 1 + 6 + wv) / |S|` of them (`n = 6 + rowVars`), for every
-  prover strategy. It is a theorem about the definition that runs, at the model of
-  `Dsig.Verifier.WordRowsCDyn`.
+* `receive_sound_lanes`: the count, for any lane count. Over the challenge tuples, the compiled
+  receiver accepts a table one of whose lanes has a false active row, with a true claim on the
+  segment, on at most `(N + 3N + 2 + 2(6 + wv)) |S|^(2N + 1 + 6 + wv) / |S|` of them
+  (`N = 6 + rowVars + lv`), for every prover strategy; `receive_sound` is its flat case. Both
+  are theorems about the definition that runs, at the model of `Dsig.Verifier.WordRowsCDyn`.
 -/
 
 namespace Dsig.Verifier.WordRowsCRunSound
@@ -227,10 +230,32 @@ def maskedGate (W : WordSys) (m : Nat → F) (y : Nat) : F :=
 def rowMask (W : WordSys) (τ : List F) (y : Nat) : F :=
   sumList (W.rows.map fun p => if y / 64 = p then eqVec τ y else zero)
 
-/-- The outer sum-check's summand: `rowMask · A · B + rowMask · C`. -/
-def outerTerms (W : WordSys) (m : Nat → F) (τ : List F) : List (Term F) :=
-  [(one, [Factor.full (rowMask W τ), Factor.full (sideVal W m 0), Factor.full (sideVal W m 1)]),
-   (one, [Factor.full (rowMask W τ), Factor.full (sideVal W m 2)])]
+/-- Lane `l` of a table whose lanes have `K` variables each: `x ↦ m (x + 2^K l)`. -/
+def lane (m : Nat → F) (K l : Nat) : Nat → F := fun x => m (x + 2 ^ K * l)
+
+/-- The lanes folded at `rl`: `x ↦ Σ_l eq(rl, l) m (x + 2^K l)`, the table the inner sum-check
+reads after the outer rounds fixed the lane coordinates at `rl`. -/
+def laneFold (m : Nat → F) (K : Nat) (rl : List F) : Nat → F := fun x => mle (fun l => m (x + 2 ^ K * l)) rl
+
+/-- Side `s` at the outer index `y` of `n + lv` variables (`n = 6 + rowVars`): lane `y / 2^n` of
+`m` (its words have `6 + wv` variables) at bit-row `y % 2^n`. -/
+def sideValL (W : WordSys) (m : Nat → F) (n s y : Nat) : F :=
+  sideVal W (lane m (6 + W.wordVars) (y / 2 ^ n)) s (y % 2 ^ n)
+
+/-- The masked gate of lane `y / 2^n` at bit-row `y % 2^n`. -/
+def maskedGateL (W : WordSys) (m : Nat → F) (n y : Nat) : F :=
+  maskedGate W (lane m (6 + W.wordVars) (y / 2 ^ n)) (y % 2 ^ n)
+
+/-- The outer weight over `n + lv` variables: the row mask at `τ`'s first `n` coordinates times
+`eq` of the lane coordinates. -/
+def rowMaskL (W : WordSys) (n : Nat) (τ : List F) (y : Nat) : F :=
+  mul (rowMask W (τ.take n) (y % 2 ^ n)) (eqVec (τ.drop n) (y / 2 ^ n))
+
+/-- The outer sum-check's summand over `n + lv` variables: `rowMaskL · A · B + rowMaskL · C`, the
+sides of each lane. -/
+def outerTerms (W : WordSys) (m : Nat → F) (n : Nat) (τ : List F) : List (Term F) :=
+  [(one, [Factor.full (rowMaskL W n τ), Factor.full (sideValL W m n 0), Factor.full (sideValL W m n 1)]),
+   (one, [Factor.full (rowMaskL W n τ), Factor.full (sideValL W m n 2)])]
 
 /-- The inner sum-check's summand at the outer point `r`: the step weight's column times `m`. -/
 def innerTerms (W : WordSys) (m : Nat → F) (sides r : List F) : List (Term F) :=
@@ -335,30 +360,38 @@ theorem evalMle_inner (h2 : Char2 F) (W : WordSys) (hok : W.ok) (m : Nat → F) 
   simp only [innerTerms, evalMle, prodMle, Factor.full]
   field_alg
 
-theorem evalMle_outer (W : WordSys) (m : Nat → F) (τ r : List F) :
-    evalMle (outerTerms W m τ) r = mul (mle (rowMask W τ) r)
-      (add (mul (mle (sideVal W m 0) r) (mle (sideVal W m 1) r)) (mle (sideVal W m 2) r)) := by
+theorem evalMle_outer (W : WordSys) (m : Nat → F) (n : Nat) (τ r : List F) :
+    evalMle (outerTerms W m n τ) r = mul (mle (rowMaskL W n τ) r)
+      (add (mul (mle (sideValL W m n 0) r) (mle (sideValL W m n 1) r)) (mle (sideValL W m n 2) r)) := by
   simp only [outerTerms, evalMle, prodMle, Factor.full]
   field_alg
 
-/-- **The outer sum-check's sum is the masked gate's extension at `τ`.** -/
-theorem cubeSum_outer (h2 : Char2 F) (W : WordSys) (m : Nat → F) (τ : List F) (n : Nat)
-    (hτ : τ.length = n) :
-    cubeSum (outerTerms W m τ) n = mle (maskedGate W m) τ := by
+/-- An indicator sum times `g` is the value times the indicator sum of `g`. -/
+theorem sumList_ite_mul (l : List Nat) (k : Nat) (a g : F) :
+    mul (sumList (l.map fun p => if k = p then a else zero)) g =
+      mul a (sumList (l.map fun p => if k = p then g else zero)) := by
+  rw [mul_comm, ← sumList_mul_left, ← sumList_mul_left]
+  exact sumList_map_congr _ _ _ fun p _ => by split <;> field_alg
+
+/-- **The outer sum-check's sum is the lanes' masked gate's extension at `τ`** (`N = n + lv`
+variables, lane `y / 2^n` at bit-row `y % 2^n`). -/
+theorem cubeSum_outer (h2 : Char2 F) (W : WordSys) (m : Nat → F) (n : Nat) (τ : List F) (N : Nat)
+    (hτ : τ.length = N) (hn : n ≤ N) :
+    cubeSum (outerTerms W m n τ) N = mle (maskedGateL W m n) τ := by
   rw [← sum_eq_mul_eq_mle τ, hτ]
   unfold cubeSum
   apply sumTo_congr
   intro y _
   simp only [outerTerms, evalTerms, prodAt, Factor.full]
-  unfold maskedGate rowMask
-  rw [← sumList_mul_left, ← eqVec_eq_eqTab h2]
-  have : ∀ g : F, mul (sumList (W.rows.map fun p => if y / 64 = p then eqVec τ y else zero)) g =
-      sumList (W.rows.map fun p => mul (eqVec τ y) (if y / 64 = p then g else zero)) := fun g => by
-    rw [mul_comm, ← sumList_mul_left]
-    exact sumList_map_congr _ _ _ fun p _ => by split <;> field_alg
-  rw [show ∀ a b c d : F, add (mul one (mul a (mul b (mul c one)))) (add (mul one (mul a (mul d one))) zero)
-      = mul a (add (mul b c) d) from fun a b c d => by field_alg, this]
-  rfl
+  have hl : (τ.take n).length = n := by simp; omega
+  rw [← eqVec_eq_eqTab h2, WiringSumsSplit.eqVec_split τ n y (by omega), eqVec_mod (τ.take n) y, hl]
+  unfold maskedGateL maskedGate rowMaskL rowMask sideValL gateAt
+  generalize y % 2 ^ n = yl
+  generalize y / 2 ^ n = yh
+  rw [show ∀ R e A B C : F, add (mul one (mul (mul R e) (mul A (mul B one))))
+      (add (mul one (mul (mul R e) (mul C one))) zero) = mul e (mul R (add (mul A B) C))
+      from fun _ _ _ _ _ => by field_alg, sumList_ite_mul]
+  field_alg
 
 /-- **The outer weight's extension** at `r` is `eqLow(τ_j, r_j) · rowDot(τ_i, r_i)`, the value
 the receiver's outer check multiplies by. -/
@@ -412,6 +445,110 @@ theorem maskedGate_ne (W : WordSys) (m : Nat → F)
   unfold maskedGate
   rw [show (64 * p + b) / 64 = p by omega, sumList_ite_nodup _ p W.rows (rows_nodup W) hp]
   exact hg
+
+theorem split_mod {n lo : Nat} (hi : Nat) (hlo : lo < 2 ^ n) : (lo + 2 ^ n * hi) % 2 ^ n = lo := by
+  rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlo]
+
+theorem split_div {n lo : Nat} (hi : Nat) (hlo : lo < 2 ^ n) : (lo + 2 ^ n * hi) / 2 ^ n = hi := by
+  rw [Nat.add_mul_div_left _ _ (Nat.two_pow_pos n), Nat.div_eq_of_lt hlo, Nat.zero_add]
+
+/-- **A false active row of one lane makes the lanes' masked gate nonzero.** -/
+theorem maskedGateL_ne (W : WordSys) (m : Nat → F) (lv : Nat)
+    (hfalse : ∃ l, l < 2 ^ lv ∧ ∃ p ∈ W.rows, ∃ b, b < 64 ∧
+      gateAt W (lane m (6 + W.wordVars) l) (64 * p + b) ≠ zero) :
+    ∃ y, y < 2 ^ (6 + W.rowVars + lv) ∧ maskedGateL W m (6 + W.rowVars) y ≠ zero := by
+  obtain ⟨l, hl, hf⟩ := hfalse
+  obtain ⟨y, hy, hne⟩ := maskedGate_ne W _ hf
+  refine ⟨y + 2 ^ (6 + W.rowVars) * l, ?_, ?_⟩
+  · have h1 : 2 ^ (6 + W.rowVars) * (l + 1) ≤ 2 ^ (6 + W.rowVars) * 2 ^ lv := Nat.mul_le_mul_left _ hl
+    rw [Nat.mul_succ] at h1
+    rw [Nat.pow_add 2 (6 + W.rowVars) lv]
+    omega
+  · unfold maskedGateL
+    rw [split_mod l hy, split_div l hy]
+    exact hne
+
+/-- `Π_{u < k} (1 + x_u + y_u)` is `prodTo` of the factors. -/
+theorem eqLanes_prodTo (x y : List F) : ∀ k,
+    eqLanes x y k = prodTo (fun u => add (add one (x.getD u zero)) (y.getD u zero)) k
+  | 0 => rfl
+  | k + 1 => by
+    unfold eqLanes
+    rw [List.range_succ, List.foldl_append]
+    show mul ((List.range k).foldl _ one) _ = _
+    rw [show (List.range k).foldl _ one = eqLanes x y k from rfl, eqLanes_prodTo x y k]
+    rfl
+
+theorem eqProd_prodTo : ∀ (x y : List F), x.length = y.length →
+    eqProd x y = prodTo (fun u => add (add one (x.getD u zero)) (y.getD u zero)) x.length
+  | [], [], _ => rfl
+  | a :: as, b :: bs, h => by
+    simp only [List.length_cons, Nat.add_right_cancel_iff] at h
+    rw [List.length_cons, prodTo_succ_left]
+    show mul _ (eqProd as bs) = _
+    rw [eqProd_prodTo as bs h]
+    rfl
+  | [], _ :: _, h => absurd h (by simp)
+  | _ :: _, [], h => absurd h (by simp)
+
+/-- The receiver's `eqLanes` of `k` coordinates each is `eqProd`. -/
+theorem eqLanes_eq (x y : List F) (k : Nat) (hx : x.length = k) (hy : y.length = k) :
+    eqLanes x y k = eqProd x y := by
+  rw [eqLanes_prodTo, eqProd_prodTo x y (hx.trans hy.symm), hx]
+
+/-- **The outer weight's extension over the lanes** at `r` is the row weight's at the first `n`
+coordinates times `eq(τ_l, r_l)`, the value the receiver's outer check multiplies by. -/
+theorem mle_rowMaskL (h2 : Char2 F) (W : WordSys) (τ r : List F) (n lv : Nat) (hn : n = 6 + W.rowVars)
+    (hτ : τ.length = n + lv) (hr : r.length = n + lv) :
+    mle (rowMaskL W n τ) r = mul (mul (eqLow ((τ.take n).take 6) ((r.take n).take 6))
+      (W.rowDot ((τ.take n).drop 6) ((r.take n).drop 6))) (eqProd (τ.drop n) (r.drop n)) := by
+  have hrn : (r.take n).length = n := by simp; omega
+  have hτn : (τ.take n).length = n := by simp; omega
+  conv => lhs; rw [← List.take_append_drop n r]
+  rw [mle_append, hrn]
+  have e : ∀ hi, mle (fun lo => rowMaskL W n τ (lo + 2 ^ n * hi)) (r.take n) =
+      mul (eqVec (τ.drop n) hi) (mle (rowMask W (τ.take n)) (r.take n)) := fun hi => by
+    rw [← mle_scale]
+    apply mle_congr
+    intro lo hlo
+    rw [hrn] at hlo
+    unfold rowMaskL
+    rw [split_mod hi hlo, split_div hi hlo, mul_comm]
+  rw [funext e, mle_scale_right, mle_rowMask h2 W _ _ (by rw [hτn, hn]) (by rw [hrn, hn]), mul_comm]
+  congr 1
+  rw [← sum_eq_mul_eq_mle, ← eqVec_dot h2 (τ.drop n) (r.drop n) (by simp; omega),
+    show (τ.drop n).length = (r.drop n).length by simp; omega]
+  exact sumTo_congr _ fun b _ => by rw [← eqVec_eq_eqTab h2, mul_comm]
+
+/-- **The sides over the lanes**: the extension of side `s` of every lane at `r` is the extension
+of side `s` of the lanes folded at `r_l` (`laneFold`) at the first `n` coordinates. -/
+theorem mle_sideValL (W : WordSys) (m : Nat → F) (n s : Nat) (r : List F) (hn : n ≤ r.length) :
+    mle (sideValL W m n s) r = mle (sideVal W (laneFold m (6 + W.wordVars) (r.drop n)) s) (r.take n) := by
+  have hrn : (r.take n).length = n := by simp; omega
+  conv => lhs; rw [← List.take_append_drop n r]
+  rw [mle_append, hrn]
+  have e : ∀ hi, mle (fun lo => sideValL W m n s (lo + 2 ^ n * hi)) (r.take n) =
+      mle (fun lo => sideVal W (lane m (6 + W.wordVars) hi) s lo) (r.take n) := fun hi => by
+    apply mle_congr
+    intro lo hlo
+    rw [hrn] at hlo
+    unfold sideValL
+    rw [split_mod hi hlo, split_div hi hlo]
+  rw [funext e, mle_swap (fun hi lo => sideVal W (lane m (6 + W.wordVars) hi) s lo)]
+  congr 1
+  funext lo
+  unfold sideVal sideComb lane laneFold
+  rw [mle_add, mle_const,
+    mle_sumTo (fun x hi => mul (matrix W.entries (unitSides s) lo x) (m (x + 2 ^ (6 + W.wordVars) * hi)))]
+  congr 1
+  exact sumTo_congr _ fun x _ => mle_scale _ _ _
+
+/-- **The claimed value over the lanes**: `m~(ρ ‖ r_l)` is the folded table's extension at `ρ`. -/
+theorem mle_laneFold (m : Nat → F) (ρ rl : List F) :
+    mle (laneFold m ρ.length rl) ρ = mle m (ρ ++ rl) := by
+  rw [mle_append]
+  unfold laneFold
+  exact mle_swap (fun lo hi => m (lo + 2 ^ ρ.length * hi)) ρ rl
 
 end tables
 
@@ -493,7 +630,7 @@ theorem nodes_distinct (h2 : Char2 F) (a : F) (h0 : a ≠ zero) (h1 : a ≠ one)
 
 variable (W : WordSys) (m : Nat → F)
 
-theorem outer_valid (τ : List F) : TermsValid (outerTerms W m τ) := by
+theorem outer_valid (n : Nat) (τ : List F) : TermsValid (outerTerms W m n τ) := by
   intro t ht f hf
   simp only [outerTerms, List.mem_cons, List.mem_nil_iff, or_false] at ht
   rcases ht with rfl | rfl
@@ -502,7 +639,7 @@ theorem outer_valid (τ : List F) : TermsValid (outerTerms W m τ) := by
   · simp only [List.mem_cons, List.mem_nil_iff, or_false] at hf
     rcases hf with rfl | rfl <;> exact Factor.full_valid _
 
-theorem outer_deg (τ : List F) : ∀ t ∈ outerTerms W m τ, ∀ i, termDeg t i ≤ 3 := by
+theorem outer_deg (n : Nat) (τ : List F) : ∀ t ∈ outerTerms W m n τ, ∀ i, termDeg t i ≤ 3 := by
   intro t ht i
   simp only [outerTerms, List.mem_cons, List.mem_nil_iff, or_false] at ht
   rcases ht with rfl | rfl <;> simp [termDeg, Factor.full]
@@ -562,46 +699,64 @@ theorem seg_eq (l : List F) (a k : Nat) (h : a + k ≤ l.length) : seg l a k = (
     rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega)]
     rfl
 
-/-- How the receiver reads a tuple `τ ‖ r ‖ γ ‖ ρ` (`|τ| = |r| = 6 + rv`, `|ρ| = M`). -/
-theorem split_reads (τ r ρ : List F) (γ : F) (rv M : Nat) (hτ : τ.length = 6 + rv) (hr : r.length = 6 + rv)
-    (hρ : ρ.length = M) :
-    seg (τ ++ (r ++ (γ :: ρ))) 0 6 = τ.take 6 ∧ seg (τ ++ (r ++ (γ :: ρ))) 6 rv = τ.drop 6 ∧
-      seg (τ ++ (r ++ (γ :: ρ))) (6 + rv) (6 + rv) = r ∧ seg (τ ++ (r ++ (γ :: ρ))) (6 + rv) 6 = r.take 6 ∧
-      seg (τ ++ (r ++ (γ :: ρ))) (6 + rv + 6) rv = r.drop 6 ∧
-      (τ ++ (r ++ (γ :: ρ))).getD (2 * (6 + rv)) zero = γ ∧
-      seg (τ ++ (r ++ (γ :: ρ))) (2 * (6 + rv) + 1) M = ρ ∧
-      (τ ++ (r ++ (γ :: ρ))).take (2 * (6 + rv)) = τ ++ r ∧
-      (∀ j, j ≤ 6 + rv → (τ ++ (r ++ (γ :: ρ))).take (6 + rv + j) = τ ++ r.take j) ∧
-      (∀ j, j ≤ M → (τ ++ (r ++ (γ :: ρ))).take (2 * (6 + rv) + 1 + j) = τ ++ (r ++ (γ :: ρ.take j))) := by
-  have hl : (τ ++ (r ++ (γ :: ρ))).length = 2 * (6 + rv) + 1 + M := by simp [hτ, hr, hρ]; omega
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · rw [seg_eq _ _ _ (by omega)]; simp [List.take_append, hτ]
-  · rw [seg_eq _ _ _ (by omega), List.drop_append_of_le_length (by omega),
-      List.take_append_of_le_length (by simp; omega)]
-    exact List.take_of_length_le (by simp; omega)
-  · have e : (τ ++ (r ++ (γ :: ρ))).drop (6 + rv) = r ++ (γ :: ρ) := by
-      rw [show 6 + rv = τ.length by omega, List.drop_left]
-    rw [seg_eq _ _ _ (by omega), e, List.take_left' hr]
-  · rw [seg_eq _ _ _ (by omega), show 6 + rv = τ.length by omega, List.drop_left,
-      List.take_append_of_le_length (by omega)]
-  · rw [seg_eq _ _ _ (by omega), show 6 + rv + 6 = τ.length + 6 by omega, ← List.drop_drop, List.drop_left,
-      List.drop_append_of_le_length (by omega), List.take_append_of_le_length (by simp; omega)]
-    exact List.take_of_length_le (by simp; omega)
+theorem seg_left (l1 l2 : List F) (a k : Nat) (h : a + k ≤ l1.length) :
+    seg (l1 ++ l2) a k = (l1.drop a).take k := by
+  rw [seg_eq _ _ _ (by simp; omega), List.drop_append_of_le_length (by omega),
+    List.take_append_of_le_length (by simp; omega)]
+
+theorem seg_right (l1 l2 : List F) (a k : Nat) : seg (l1 ++ l2) (l1.length + a) k = seg l2 a k := by
+  unfold seg
+  apply List.map_congr_left
+  intro i _
+  rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), List.getD_eq_getElem?_getD]
+  congr 2
+  omega
+
+/-- How the receiver reads a tuple `τ ‖ r ‖ γ ‖ ρ` (`|τ| = |r| = N = n + lv`, `n = 6 + rv`,
+`|ρ| = M`): the row coordinates are the first `n` of `τ` and `r`, the lane coordinates the rest. -/
+theorem split_reads (τ r ρ : List F) (γ : F) (n rv lv N M : Nat) (hn : n = 6 + rv) (hN : N = n + lv)
+    (hτ : τ.length = N) (hr : r.length = N) (hρ : ρ.length = M) :
+    seg (τ ++ (r ++ (γ :: ρ))) 0 6 = (τ.take n).take 6 ∧ seg (τ ++ (r ++ (γ :: ρ))) 6 rv = (τ.take n).drop 6 ∧
+      seg (τ ++ (r ++ (γ :: ρ))) N N = r ∧ seg (τ ++ (r ++ (γ :: ρ))) N n = r.take n ∧
+      seg (τ ++ (r ++ (γ :: ρ))) N 6 = (r.take n).take 6 ∧
+      seg (τ ++ (r ++ (γ :: ρ))) (N + 6) rv = (r.take n).drop 6 ∧
+      seg (τ ++ (r ++ (γ :: ρ))) n lv = τ.drop n ∧ seg (τ ++ (r ++ (γ :: ρ))) (N + n) lv = r.drop n ∧
+      (τ ++ (r ++ (γ :: ρ))).getD (2 * N) zero = γ ∧
+      seg (τ ++ (r ++ (γ :: ρ))) (2 * N + 1) M = ρ ∧
+      (τ ++ (r ++ (γ :: ρ))).take (2 * N) = τ ++ r ∧
+      (∀ j, j ≤ N → (τ ++ (r ++ (γ :: ρ))).take (N + j) = τ ++ r.take j) ∧
+      (∀ j, j ≤ M → (τ ++ (r ++ (γ :: ρ))).take (2 * N + 1 + j) = τ ++ (r ++ (γ :: ρ.take j))) := by
+  have hR : ∀ a k, a + k ≤ N → seg (τ ++ (r ++ (γ :: ρ))) (N + a) k = (r.drop a).take k := fun a k h => by
+    rw [show N + a = τ.length + a by omega, seg_right, seg_left _ _ _ _ (by omega)]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [seg_left _ _ _ _ (by omega), List.drop_zero, List.take_take, Nat.min_eq_left (by omega)]
+  · rw [seg_left _ _ _ _ (by omega), List.drop_take, show n - 6 = rv by omega]
+  · have h := hR 0 N (by omega)
+    rw [Nat.add_zero, List.drop_zero, List.take_of_length_le (by omega)] at h
+    exact h
+  · have h := hR 0 n (by omega)
+    rwa [Nat.add_zero, List.drop_zero] at h
+  · have h := hR 0 6 (by omega)
+    rw [Nat.add_zero, List.drop_zero] at h
+    rw [h, List.take_take, Nat.min_eq_left (by omega)]
+  · rw [hR 6 rv (by omega), List.drop_take, show n - 6 = rv by omega]
+  · rw [seg_left _ _ _ _ (by omega), List.take_of_length_le (by simp; omega)]
+  · rw [hR n lv (by omega), List.take_of_length_le (by simp; omega)]
   · rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega),
       List.getElem?_append_right (by omega)]
-    simp [hτ, hr, show 2 * (6 + rv) - (6 + rv) - (6 + rv) = 0 by omega]
-  · rw [seg_eq _ _ _ (by omega), show 2 * (6 + rv) + 1 = τ.length + (r.length + 1) by omega,
+    simp [hτ, hr, show 2 * N - N - N = 0 by omega]
+  · rw [seg_eq _ _ _ (by simp; omega), show 2 * N + 1 = τ.length + (r.length + 1) by omega,
       ← List.drop_drop, List.drop_left, ← List.drop_drop, List.drop_left]
     simp [List.take_of_length_le, hρ]
-  · rw [show 2 * (6 + rv) = τ.length + r.length by omega, List.take_append,
+  · rw [show 2 * N = τ.length + r.length by omega, List.take_append,
       List.take_of_length_le (by omega), List.take_append, List.take_of_length_le (by omega)]
     simp
   · intro j hj
-    rw [show 6 + rv + j = τ.length + j by omega, List.take_append,
+    rw [show N + j = τ.length + j by omega, List.take_append,
       List.take_of_length_le (by omega), List.take_append_of_le_length (by omega)]
     simp
   · intro j hj
-    rw [show 2 * (6 + rv) + 1 + j = τ.length + (r.length + (1 + j)) by omega, List.take_append,
+    rw [show 2 * N + 1 + j = τ.length + (r.length + (1 + j)) by omega, List.take_append,
       List.take_of_length_le (by omega), List.take_append, List.take_of_length_le (by omega)]
     simp [Nat.add_comm 1 j]
 
@@ -632,53 +787,55 @@ theorem wordsOk_of_recv (env : Env F) (hrecv : recvOk (Model env) = true) : Word
   simp only [recvOk, Bool.and_eq_true, decide_eq_true_eq] at hr
   exact WordRowsCWords.wordsOk_sound (env := plainEnv env) hr.1.1.1
 
-/-- **What an accepting run of `receive` at the tuple `τ ‖ r ‖ γ ‖ ρ` says**: the outer rounds
-from `0` end at `(A B + C) · eqLow(τ_j, r_j) · rowDot(τ_i, r_i)`, and the inner rounds from
-`A + γ B + γ² C + constSum(r)` end at `v · weight(r, ρ)` (`receive_model` read at the tuple). -/
+/-- **What an accepting run of `receive` at the tuple `τ ‖ r ‖ γ ‖ ρ` says** (`|τ| = |r| = N`,
+`n = 6 + rv` row coordinates then `lv` lane coordinates): the outer rounds from `0` end at
+`(A B + C) · eqLow(τ_j, r_j) · rowDot(τ_i, r_i) · eq(τ_l, r_l)`, and the inner rounds from
+`A + γ B + γ² C + constSum(r_j ‖ r_i)` end at `v · weight(r_j ‖ r_i, ρ)` (`receive_model` read at
+the tuple). -/
 theorem accept_reads (h2 : Char2 F) (env : Env F) (hrecv : recvOk (Model env) = true)
-    (hlanes : lanes env = 0) (τ r ρ : List F) (γ : F) (hτ : τ.length = nOut env) (hr : r.length = nOut env) (hρ : ρ.length = nIn env)
+    (τ r ρ : List F) (γ : F) (hτ : τ.length = nAll env) (hr : r.length = nAll env) (hρ : ρ.length = nIn env)
     (hacc : (receive (H := Model (withCh env (τ ++ (r ++ (γ :: ρ))))) (⟨[], 0, true⟩ : St F)).ok = true)
     (hfit : (receive (H := Model (withCh env (τ ++ (r ++ (γ :: ρ))))) (⟨[], 0, true⟩ : St F)).s.length < 2 ^ 62) :
     nodeRun (env.nd 2) (Qτ env τ) [] zero r =
         mul (add (mul (finAt env τ r 0) (finAt env τ r 1)) (finAt env τ r 2))
-          (mul (eqLow (τ.take 6) (r.take 6)) ((decode env.w).rowDot (τ.drop 6) (r.drop 6))) ∧
+          (mul (mul (eqLow ((τ.take (nOut env)).take 6) ((r.take (nOut env)).take 6))
+            ((decode env.w).rowDot ((τ.take (nOut env)).drop 6) ((r.take (nOut env)).drop 6)))
+            (eqProd (τ.drop (nOut env)) (r.drop (nOut env)))) ∧
       scRunC (fun p => Pin env τ r γ p 2) 2 []
           (add (linAt (finAt env τ r 0) (finAt env τ r 1) (finAt env τ r 2) γ)
-            ((decode env.w).constSum (sidesOf γ) r)) ρ =
-        mul (val (withCh env (τ ++ (r ++ (γ :: ρ))))) ((decode env.w).weight (sidesOf γ) r ρ) := by
+            ((decode env.w).constSum (sidesOf γ) (r.take (nOut env)))) ρ =
+        mul (val (withCh env (τ ++ (r ++ (γ :: ρ)))))
+          ((decode env.w).weight (sidesOf γ) (r.take (nOut env)) ρ) := by
   have hrecv' : recvOk (Model (withCh env (τ ++ (r ++ (γ :: ρ))))) = true :=
     (@recvOk_words (Model (withCh env (τ ++ (r ++ (γ :: ρ))))) (St F) (Model env) (St F)
       (model (withCh env (τ ++ (r ++ (γ :: ρ))))).toOps (model env).toOps (fun _ => rfl)).trans hrecv
   obtain ⟨hout, hin⟩ := (receive_model (withCh env (τ ++ (r ++ (γ :: ρ)))) h2 hrecv' hfit).1 hacc
-  have hN : nOut env = 6 + (decode env.w).rowVars := rfl
-  obtain ⟨s1, s2, s3, s4, s5, s6, s7, s8, s9, s10⟩ := split_reads τ r ρ γ (decode env.w).rowVars (nIn env)
-    (by rw [hτ]; rfl) (by rw [hr]; rfl) hρ
-  have hA : nAll (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars := by
-    show nOut env + lanes env = _; rw [hlanes]; rfl
-  have hL0 : lanes (withCh env (τ ++ (r ++ (γ :: ρ)))) = 0 := hlanes
+  have hAv : nAll env = nOut env + lanes env := rfl
+  obtain ⟨s1, s2, s3, s3n, s4, s5, s5l, s5r, s6, s7, s8, s9, s10⟩ := split_reads τ r ρ γ (nOut env)
+    (decode env.w).rowVars (lanes env) (nAll env) (nIn env) rfl rfl hτ hr hρ
+  have hA : nAll (withCh env (τ ++ (r ++ (γ :: ρ)))) = nAll env := rfl
+  have hO : nOut (withCh env (τ ++ (r ++ (γ :: ρ)))) = nOut env := rfl
+  have hL : lanes (withCh env (τ ++ (r ++ (γ :: ρ)))) = lanes env := rfl
   have hfin : ∀ k, fin (withCh env (τ ++ (r ++ (γ :: ρ)))) k = finAt env τ r k := fun k => by
     unfold fin finAt; rw [hA]
     exact congrArg (fun l => (env.P l 1).getD k zero) s8
   have hgam : gam (withCh env (τ ++ (r ++ (γ :: ρ)))) = γ := by unfold gam; rw [hA]; exact s6
   constructor
   · unfold outerCheck at hout
-    simp only [show nOut (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars from rfl,
-      show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl,
+    simp only [hA, hO, hL, show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl,
       show (withCh env (τ ++ (r ++ (γ :: ρ)))).w = env.w from rfl,
-      show (withCh env (τ ++ (r ++ (γ :: ρ)))).nd = env.nd from rfl, hA, hL0, s1, s2, s3, s4, s5, hfin,
-      eqLanes, List.range_zero, List.foldl_nil, mul_one] at hout
+      show (withCh env (τ ++ (r ++ (γ :: ρ)))).nd = env.nd from rfl, s1, s2, s3, s4, s5, s5l, s5r, hfin] at hout
+    rw [eqLanes_eq _ _ _ (by simp; omega) (by simp; omega)] at hout
     rw [← WiringCRun.eq_of_add_eq_zero h2 _ _ hout]
     apply nodeRun_congr
     intro j hj
-    rw [hr, hN] at hj
     simp only [List.nil_append, Qo, Qτ, List.length_take, Nat.min_eq_left (show j ≤ r.length by omega)]
     rw [hA, show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl, s9 j (by omega)]
     rfl
   · unfold innerCheck at hin
-    simp only [show nOut (withCh env (τ ++ (r ++ (γ :: ρ)))) = 6 + (decode env.w).rowVars from rfl,
-      show nIn (withCh env (τ ++ (r ++ (γ :: ρ)))) = nIn env from rfl,
+    simp only [hA, hO, show nIn (withCh env (τ ++ (r ++ (γ :: ρ)))) = nIn env from rfl,
       show (withCh env (τ ++ (r ++ (γ :: ρ)))).ch = τ ++ (r ++ (γ :: ρ)) from rfl,
-      show (withCh env (τ ++ (r ++ (γ :: ρ)))).w = env.w from rfl, hA, s3, s7, hfin, hgam] at hin
+      show (withCh env (τ ++ (r ++ (γ :: ρ)))).w = env.w from rfl, s3n, s7, hfin, hgam] at hin
     rw [← WiringCRun.eq_of_add_eq_zero h2 _ _ hin]
     unfold linAt
     apply scRunC_congr
@@ -702,73 +859,79 @@ variable {F : Type} [LawfulField F]
 noncomputable def linF (env : Env F) (τ r : List F) (γ : F) : F :=
   linAt (finAt env τ r 0) (finAt env τ r 1) (finAt env τ r 2) γ
 
-/-- `A~(r) + γ B~(r) + γ² C~(r)`: the same at the sides' true values. -/
-noncomputable def linT (W : WordSys) (m : Nat → F) (r : List F) (γ : F) : F :=
-  linAt (mle (sideVal W m 0) r) (mle (sideVal W m 1) r) (mle (sideVal W m 2) r) γ
+/-- `A~(r) + γ B~(r) + γ² C~(r)`: the same at the lanes' sides' true values. -/
+def linT (W : WordSys) (m : Nat → F) (n : Nat) (r : List F) (γ : F) : F :=
+  linAt (mle (sideValL W m n 0) r) (mle (sideValL W m n 1) r) (mle (sideValL W m n 2) r) γ
 
-/-- **Soundness of the definition that runs.** Over the challenges `ch ∈ S^(2n + 1 + 6 + wv)`
-that `WordRowsC.receive` draws (`τ` of `n = 6 + rowVars`, the outer rounds' `r` of `n`, `γ`, the
-inner rounds' `ρ` of `6 + wv`), run against any prover strategy `env.P`, on statement words
-`env.w` the receiver admits and a table `m` on which some active row of `W = decode env.w` is
-false (`A · B + C ≠ 0` at one of its 64 bits, `gateAt`): the tuples on which the compiled
-receiver accepts and the claim it returns on the segment, `(ρ, v)`, is true of `m`
-(`v = m~(ρ)`), are at most `(n + 3n + 2 + 2(6 + wv)) |S|^(2n + 1 + 6 + wv) / |S|`.
+/-- **Soundness of the definition that runs, with lanes.** `WordRowsC.receive` with `lv` lane
+variables (statement word `7`; `SimdWordAndCo` runs `2^lv` lanes of one word system, `WordAndCo`
+has `lv = 0`) draws `τ` of `N = n + lv` coordinates (`n = 6 + rowVars`), runs `N` outer rounds
+(challenges `r`), draws `γ` and runs `6 + wv` inner rounds (challenges `ρ`); it returns the claim
+`(ρ ‖ r_l, v)` on the segment, `r_l` the last `lv` outer challenges. The segment is a table `m`
+whose lane `l` is `x ↦ m (x + 2^(6 + wv) l)`. Over the challenges `ch ∈ S^(2N + 1 + 6 + wv)`,
+run against any prover strategy `env.P`, on statement words `env.w` the receiver admits and a
+table `m` one of whose lanes has a false active row of `W = decode env.w` (`A · B + C ≠ 0` at one
+of its 64 bits, `gateAt`): the tuples on which the compiled receiver accepts and its returned
+claim is true of `m` (`v = m~(ρ ‖ r_l)`) are at most `(N + 3N + 2 + 2(6 + wv)) |S|^(2N + 1 + 6 + wv) / |S|`.
 
 The bound is the composition (`Dsig.Piop.Twist.count_compose`) over `τ ‖ r ‖ γ ‖ ρ`:
-* `τ`, `n`: the outer sum `Σ_y eq(τ, y) [y / 64 active] (A B + C)(y)` is the extension of the
-  masked gate at `τ` (`cubeSum_outer`), which is not the zero table (`maskedGate_ne`, the active
-  rows being distinct, `rows_nodup`), so it vanishes at at most `n |S|^n / |S|` of the `τ`
-  (`mle_zero_count`);
-* `r`, `3n`: at any other `τ` the claim `0` is false, and the outer rounds (degree three, at
+* `τ`, `N`: the outer sum `Σ_y eq(τ, y) [y active] (A B + C)(y)` over every lane is the
+  extension of the lanes' masked gate at `τ` (`cubeSum_outer`), which is not the zero table
+  (`maskedGateL_ne`), so it vanishes at at most `N |S|^N / |S|` of the `τ` (`mle_zero_count`);
+* `r`, `3N`: at any other `τ` the claim `0` is false, and the outer rounds (degree three, at
   the nodes `0, 1, a, a + 1`, `nodes_distinct`) end at the summand's value at `r` on at most
-  `3n |S|^n / |S|` of the `r` for every strategy (`sumcheck_sound_terms_nodes`); an accepting
-  run whose finals are the sides' values `A~(r), B~(r), C~(r)` ends there (`accept_reads`,
-  `mle_rowMask`), so at any other `r` the finals differ from them;
+  `3N |S|^N / |S|` of the `r` for every strategy (`sumcheck_sound_terms_nodes`); an accepting
+  run whose finals are the lanes' sides' values ends there (`accept_reads`, `mle_rowMaskL`:
+  the outer weight's extension is the row weight times `eq(τ_l, r_l)`), so at any other `r` the
+  finals differ from them;
 * `γ`, `2`: two different quadratics `A + γ B + γ² C` agree at at most two `γ` (`quad_count`);
-* `ρ`, `2(6 + wv)`: at any other `γ` the inner claim `A + γ B + γ² C + constSum(r)` is not the
-  inner sum `Σ_x W_r(x) m(x)` (`inner_target`), and the inner rounds (degree two, compressed:
-  `scRun_stratC`) end at `weight(r, ρ) · m~(ρ)` on at most `2(6 + wv) |S|^(6 + wv) / |S|` of the
-  `ρ` (`sumcheck_sound_terms`), which an accepting run whose claim is true does
-  (`accept_reads`, `evalMle_inner`).
+* `ρ`, `2(6 + wv)`: the lanes' sides at `r` are the sides of the lanes folded at `r_l` at
+  `r_j ‖ r_i` (`mle_sideValL`), so at any other `γ` the inner claim is not the inner sum of the
+  folded table (`inner_target`), and the inner rounds end at `weight · m*~(ρ)` on at most
+  `2(6 + wv) |S|^(6 + wv) / |S|` of the `ρ` (`sumcheck_sound_terms`, `scRun_stratC`), which an
+  accepting run whose claim is true does (`accept_reads`, `evalMle_inner`, `mle_laneFold`:
+  `m*~(ρ) = m~(ρ ‖ r_l)`).
 
 Hypotheses and who discharges them: `Char2 F` (`GF(2^64)` and its extensions); `hrecv`,
 `receive`'s own first check (it refuses otherwise); `hnd`, the environment's node `2` is
 neither `0` nor `1` (`domain_node(2)` of `GF(2^64)` is the bit pattern `2`, the generator `x`);
-`hlanes`, no lane variables (word `7` is `0`, what `WordAndCo::verify_in` writes:
-`word_rows_lean::receive(.., 0, ..)`; the lanes of `SimdWordAndCo` are the next statement);
-`hS`, the challenge set has no repeats; `hfalse`, the false row. The scratch bound of
-`receive_model` is the conjunct `s.length < 2 ^ 62` of the counted event: every run the Rust
+`hS`, the challenge set has no repeats; `hfalse`, the false row of some lane. The scratch bound
+of `receive_model` is the conjunct `s.length < 2 ^ 62` of the counted event: every run the Rust
 `Arena` finishes keeps its scratch in a `Vec<u64>`. The prover strategy is arbitrary. -/
-theorem receive_sound [DecidableEq F] (h2 : Char2 F) (env : Env F) (hrecv : recvOk (Model env) = true)
-    (hlanes : lanes env = 0) (hnd : env.nd 2 ≠ zero ∧ env.nd 2 ≠ one) (S : List F) (hS : S.Nodup) (m : Nat → F)
-    (hfalse : ∃ p ∈ (decode env.w).rows, ∃ b, b < 64 ∧ gateAt (decode env.w) m (64 * p + b) ≠ zero) :
-    ((tuples S (2 * nOut env + 1 + nIn env)).filter fun ch =>
+theorem receive_sound_lanes [DecidableEq F] (h2 : Char2 F) (env : Env F) (hrecv : recvOk (Model env) = true)
+    (hnd : env.nd 2 ≠ zero ∧ env.nd 2 ≠ one) (S : List F) (hS : S.Nodup) (m : Nat → F)
+    (hfalse : ∃ l, l < 2 ^ lanes env ∧ ∃ p ∈ (decode env.w).rows, ∃ b, b < 64 ∧
+      gateAt (decode env.w) (fun x => m (x + 2 ^ nIn env * l)) (64 * p + b) ≠ zero) :
+    ((tuples S (2 * nAll env + 1 + nIn env)).filter fun ch =>
         (receive (H := Model (withCh env ch)) (⟨[], 0, true⟩ : St F)).ok &&
         decide ((receive (H := Model (withCh env ch)) (⟨[], 0, true⟩ : St F)).s.length < 2 ^ 62) &&
-        decide (val (withCh env ch) = mle m (seg ch (2 * nOut env + 1) (nIn env)))).length * S.length
-      ≤ (nOut env + 3 * nOut env + 2 + 2 * nIn env) * S.length ^ (2 * nOut env + 1 + nIn env) := by
+        decide (val (withCh env ch) =
+          mle m (seg ch (2 * nAll env + 1) (nIn env) ++ seg ch (nAll env + nOut env) (lanes env)))).length
+      * S.length
+    ≤ (nAll env + 3 * nAll env + 2 + 2 * nIn env) * S.length ^ (2 * nAll env + 1 + nIn env) := by
   have hok : (decode env.w).ok := (wordsOk_of_recv env hrecv).ok
   have hNv : nOut env = 6 + (decode env.w).rowVars := rfl
-  rw [show 2 * nOut env + 1 + nIn env = nOut env + (nOut env + (1 + nIn env)) by omega,
-    show nOut env + 3 * nOut env + 2 + 2 * nIn env = nOut env + (3 * nOut env + (2 + 2 * nIn env)) by omega]
-  refine count_compose S (nOut env) (nOut env + (1 + nIn env)) (nOut env) (3 * nOut env + (2 + 2 * nIn env))
-    (fun τ => decide (mle (maskedGate (decode env.w) m) τ = zero)) _
-    (mle_zero_count S hS _ _ (maskedGate_ne _ m hfalse)) ?_
+  have hAv : nAll env = nOut env + lanes env := rfl
+  rw [show 2 * nAll env + 1 + nIn env = nAll env + (nAll env + (1 + nIn env)) by omega,
+    show nAll env + 3 * nAll env + 2 + 2 * nIn env = nAll env + (3 * nAll env + (2 + 2 * nIn env)) by omega]
+  refine count_compose S (nAll env) (nAll env + (1 + nIn env)) (nAll env) (3 * nAll env + (2 + 2 * nIn env))
+    (fun τ => decide (mle (maskedGateL (decode env.w) m (nOut env)) τ = zero)) _
+    (mle_zero_count S hS _ _ (maskedGateL_ne _ m (lanes env) hfalse)) ?_
   intro τ hτS hτ0
-  have hτl : τ.length = nOut env := tuples_length S _ τ hτS
-  have hgood : (zero : F) ≠ cubeSum (outerTerms (decode env.w) m τ) (nOut env) := by
-    rw [cubeSum_outer h2 _ m τ _ hτl]
+  have hτl : τ.length = nAll env := tuples_length S _ τ hτS
+  have hgood : (zero : F) ≠ cubeSum (outerTerms (decode env.w) m (nOut env) τ) (nAll env) := by
+    rw [cubeSum_outer h2 _ m _ τ _ hτl (by omega)]
     intro h
     rw [← h] at hτ0
     simp at hτ0
-  refine count_compose S (nOut env) (1 + nIn env) (3 * nOut env) (2 + 2 * nIn env)
-    (fun r => decide (nodeRun (env.nd 2) (Qτ env τ) [] zero r = evalMle (outerTerms (decode env.w) m τ) r)) _
-    ?_ ?_
+  refine count_compose S (nAll env) (1 + nIn env) (3 * nAll env) (2 + 2 * nIn env)
+    (fun r => decide (nodeRun (env.nd 2) (Qτ env τ) [] zero r =
+      evalMle (outerTerms (decode env.w) m (nOut env) τ) r)) _ ?_ ?_
   · -- the outer rounds
-    have h := sumcheck_sound_terms_nodes S hS (wNode (env.nd 2)) (by simp [wNode]) (by simp [wNode]) (nOut env)
-      (outerTerms (decode env.w) m τ) (outer_valid _ m τ) (fun _ => 3)
-      (fun _ => nodes_distinct h2 _ hnd.1 hnd.2) (outer_deg _ m τ) (Qτ env τ) zero hgood
-    rw [degSum_const _ 3 _ 0 (fun _ _ => rfl), Nat.mul_comm (nOut env) 3] at h
+    have h := sumcheck_sound_terms_nodes S hS (wNode (env.nd 2)) (by simp [wNode]) (by simp [wNode]) (nAll env)
+      (outerTerms (decode env.w) m (nOut env) τ) (outer_valid _ m _ τ) (fun _ => 3)
+      (fun _ => nodes_distinct h2 _ hnd.1 hnd.2) (outer_deg _ m _ τ) (Qτ env τ) zero hgood
+    rw [degSum_const _ 3 _ 0 (fun _ _ => rfl), Nat.mul_comm (nAll env) 3] at h
     refine Nat.le_trans (Nat.le_of_eq ?_) h
     congr 2
     apply List.filter_congr
@@ -776,9 +939,12 @@ theorem receive_sound [DecidableEq F] (h2 : Char2 F) (env : Env F) (hrecv : recv
     rw [scRunNodes_eq_nodeRun _ _ (fun p => by simp [Qτ]) rs [] zero]
     simp
   intro r hrS hr0
-  have hrl : r.length = nOut env := tuples_length S _ r hrS
-  by_cases htrue : finAt env τ r 0 = mle (sideVal (decode env.w) m 0) r ∧
-      finAt env τ r 1 = mle (sideVal (decode env.w) m 1) r ∧ finAt env τ r 2 = mle (sideVal (decode env.w) m 2) r
+  have hrl : r.length = nAll env := tuples_length S _ r hrS
+  have hle : nOut env ≤ r.length := by omega
+  have hrn : (r.take (nOut env)).length = 6 + (decode env.w).rowVars := by simp; omega
+  by_cases htrue : finAt env τ r 0 = mle (sideValL (decode env.w) m (nOut env) 0) r ∧
+      finAt env τ r 1 = mle (sideValL (decode env.w) m (nOut env) 1) r ∧
+      finAt env τ r 2 = mle (sideValL (decode env.w) m (nOut env) 2) r
   · -- the finals are the sides' values at `r`: no run accepts
     refine Nat.le_trans (Nat.mul_le_mul_right _ (filter_len_mono _ (fun _ => false) _ ?_)) ?_
     rotate_left
@@ -798,14 +964,14 @@ theorem receive_sound [DecidableEq F] (h2 : Char2 F) (env : Env F) (hrecv : recv
       | nil => simp at hsl; omega
       | cons γ ρ => exact ⟨γ, ρ, rfl⟩
     have hρl : ρ.length = nIn env := by simp at hsl; omega
-    have ha := (accept_reads h2 env hrecv hlanes τ r ρ γ hτl hrl hρl hacc hfit).1
-    rw [ha, evalMle_outer, mle_rowMask h2 _ τ r (hτl.trans hNv) (hrl.trans hNv), ← htrue.1, ← htrue.2.1,
+    have ha := (accept_reads h2 env hrecv τ r ρ γ hτl hrl hρl hacc hfit).1
+    rw [ha, evalMle_outer, mle_rowMaskL h2 _ τ r (nOut env) (lanes env) hNv hτl hrl, ← htrue.1, ← htrue.2.1,
       ← htrue.2.2] at hr0
     exact absurd (mul_comm _ _) (of_decide_eq_false hr0)
   · refine count_compose S 1 (nIn env) 2 (2 * nIn env)
-      (fun g => decide (linF env τ r (g.getD 0 zero) = linT (decode env.w) m r (g.getD 0 zero))) _ ?_ ?_
+      (fun g => decide (linF env τ r (g.getD 0 zero) = linT (decode env.w) m (nOut env) r (g.getD 0 zero))) _ ?_ ?_
     · -- `γ`
-      have hc1 := count_one S zero (fun γ => decide (linF env τ r γ = linT (decode env.w) m r γ))
+      have hc1 := count_one S zero (fun γ => decide (linF env τ r γ = linT (decode env.w) m (nOut env) r γ))
       rw [hc1, Nat.pow_one]
       exact Nat.mul_le_mul_right _ (quad_count S hS _ _ _ _ _ _ htrue)
     intro g hgS hg0
@@ -813,43 +979,75 @@ theorem receive_sound [DecidableEq F] (h2 : Char2 F) (env : Env F) (hrecv : recv
       have hgl := tuples_length S 1 g hgS
       match g, hgl with
       | [γ], _ => exact ⟨γ, rfl⟩
-    have hc : add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) r) ≠
-        cubeSum (innerTerms (decode env.w) m (sidesOf γ) r) (nIn env) := by
+    have hc : add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) (r.take (nOut env))) ≠
+        cubeSum (innerTerms (decode env.w) (laneFold m (6 + (decode env.w).wordVars) (r.drop (nOut env)))
+          (sidesOf γ) (r.take (nOut env))) (nIn env) := by
       intro h
-      have h' : add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) r) =
-          cubeSum (innerTerms (decode env.w) m (sidesOf γ) r) (6 + (decode env.w).wordVars) := h
-      have ht := inner_target h2 (decode env.w) m (sidesOf γ) r (hrl.trans hNv)
-      rw [show sideComb (decode env.w) m (sidesOf γ) = fun y => add (add (sideVal (decode env.w) m 0 y)
-          (mul γ (sideVal (decode env.w) m 1 y))) (mul (mul γ γ) (sideVal (decode env.w) m 2 y)) from
-        funext (sideComb_sidesOf _ m γ), mle_lin3, ← h', add_assoc (linF env τ r γ), add_self_char2 h2, add_zero] at ht
-      have hT : linT (decode env.w) m r γ = linF env τ r γ := ht
+      have h' : add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) (r.take (nOut env))) =
+          cubeSum (innerTerms (decode env.w) (laneFold m (6 + (decode env.w).wordVars) (r.drop (nOut env)))
+            (sidesOf γ) (r.take (nOut env))) (6 + (decode env.w).wordVars) := h
+      have ht := inner_target h2 (decode env.w) (laneFold m (6 + (decode env.w).wordVars) (r.drop (nOut env)))
+        (sidesOf γ) (r.take (nOut env)) hrn
+      rw [funext (sideComb_sidesOf _ (laneFold m (6 + (decode env.w).wordVars) (r.drop (nOut env))) γ), mle_lin3,
+        ← h', add_assoc (linF env τ r γ), add_self_char2 h2, add_zero] at ht
+      have hT : linT (decode env.w) m (nOut env) r γ = linF env τ r γ := by
+        unfold linT linAt
+        rw [mle_sideValL _ m _ 0 r hle, mle_sideValL _ m _ 1 r hle, mle_sideValL _ m _ 2 r hle]
+        exact ht
       simp only [List.getD_cons_zero] at hg0
       rw [hT] at hg0
       simp at hg0
-    have h := sumcheck_sound_terms S hS (nIn env) (innerTerms (decode env.w) m (sidesOf γ) r)
-      (inner_valid _ m _ r) (fun _ => 2) (inner_deg _ m _ r)
-      (fun pref => ⟨scStratC (Pin env τ r γ) 2 2 (add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) r))
-        pref 2⟩) _ hc
+    have h := sumcheck_sound_terms S hS (nIn env)
+      (innerTerms (decode env.w) (laneFold m (6 + (decode env.w).wordVars) (r.drop (nOut env)))
+        (sidesOf γ) (r.take (nOut env)))
+      (inner_valid _ _ _ _) (fun _ => 2) (inner_deg _ _ _ _)
+      (fun pref => ⟨scStratC (Pin env τ r γ) 2 2
+        (add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) (r.take (nOut env)))) pref 2⟩) _ hc
     rw [degSum_const _ 2 _ 0 (fun _ _ => rfl), Nat.mul_comm (nIn env) 2] at h
     refine Nat.le_trans (Nat.mul_le_mul_right _ (filter_len_mono _ _ _ (fun ρ hρS hB => ?_))) h
     simp only [Bool.and_eq_true, decide_eq_true_eq, List.cons_append, List.nil_append] at hB
     obtain ⟨⟨hacc, hfit⟩, hval⟩ := hB
     have hρl : ρ.length = nIn env := tuples_length S _ ρ hρS
-    have hin := (accept_reads h2 env hrecv hlanes τ r ρ γ hτl hrl hρl hacc hfit).2
-    obtain ⟨-, -, -, -, -, -, s7, -⟩ := split_reads τ r ρ γ (decode env.w).rowVars (nIn env)
-      (hτl.trans hNv) (hrl.trans hNv) hρl
-    rw [hNv, s7] at hval
+    have hin := (accept_reads h2 env hrecv τ r ρ γ hτl hrl hρl hacc hfit).2
+    obtain ⟨-, -, -, -, -, -, -, s5r, -, s7, -⟩ := split_reads τ r ρ γ (nOut env) (decode env.w).rowVars
+      (lanes env) (nAll env) (nIn env) rfl rfl hτl hrl hρl
+    rw [s7, s5r] at hval
+    have hv : mle m (ρ ++ r.drop (nOut env)) =
+        mle (laneFold m (6 + (decode env.w).wordVars) (r.drop (nOut env))) ρ := by
+      rw [← mle_laneFold, hρl]
+      rfl
     apply decide_eq_true
-    rw [scRun_stratC (Pin env τ r γ) 2 2 (by decide) (add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) r))
-      ρ [] (add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) r)) rfl]
+    rw [scRun_stratC (Pin env τ r γ) 2 2 (by decide)
+      (add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) (r.take (nOut env))))
+      ρ [] (add (linF env τ r γ) ((decode env.w).constSum (sidesOf γ) (r.take (nOut env)))) rfl]
     unfold linF
-    rw [hin, evalMle_inner h2 _ hok m _ r ρ (hrl.trans hNv) hρl, hval, mul_comm]
+    rw [hin, evalMle_inner h2 _ hok _ _ (r.take (nOut env)) ρ hrn hρl, hval, hv, mul_comm]
+
+/-- **Soundness of the definition that runs, flat**: `receive_sound_lanes` at no lane variables
+(word `7` is `0`, what `WordAndCo::verify_in` writes: `word_rows_lean::receive(.., 0, ..)`), where
+the claim is `(ρ, m~(ρ))` and the false row is of `m` itself. -/
+theorem receive_sound [DecidableEq F] (h2 : Char2 F) (env : Env F) (hrecv : recvOk (Model env) = true)
+    (hlanes : lanes env = 0) (hnd : env.nd 2 ≠ zero ∧ env.nd 2 ≠ one) (S : List F) (hS : S.Nodup) (m : Nat → F)
+    (hfalse : ∃ p ∈ (decode env.w).rows, ∃ b, b < 64 ∧ gateAt (decode env.w) m (64 * p + b) ≠ zero) :
+    ((tuples S (2 * nOut env + 1 + nIn env)).filter fun ch =>
+        (receive (H := Model (withCh env ch)) (⟨[], 0, true⟩ : St F)).ok &&
+        decide ((receive (H := Model (withCh env ch)) (⟨[], 0, true⟩ : St F)).s.length < 2 ^ 62) &&
+        decide (val (withCh env ch) = mle m (seg ch (2 * nOut env + 1) (nIn env)))).length * S.length
+      ≤ (nOut env + 3 * nOut env + 2 + 2 * nIn env) * S.length ^ (2 * nOut env + 1 + nIn env) := by
+  have h := receive_sound_lanes h2 env hrecv hnd S hS m
+    ⟨0, by rw [hlanes]; decide, by simpa only [Nat.mul_zero, Nat.add_zero] using hfalse⟩
+  have hA : nAll env = nOut env := by unfold nAll; rw [hlanes, Nat.add_zero]
+  have hz : ∀ (ch : List F) (a : Nat), seg ch a 0 = [] := fun _ _ => rfl
+  simp only [hA, hlanes, hz, List.append_nil] at h
+  exact h
 
 end sound
 
 #assert_std_axioms layoutFrom_sorted itemRows_sorted rows_sorted rows_nodup rows_lt eqVec_dot eqLow_eq_sum eqLow_eq_mle
   sideComb_sidesOf mle_lin3 inner_target evalMle_inner evalMle_outer cubeSum_outer mle_rowMask maskedGate_ne
   tuples_one count_one quad_count nodes_distinct outer_valid outer_deg inner_valid inner_deg nodeRun_congr scRunC_congr
-  seg_eq split_reads wordsOk_of_recv accept_reads receive_sound
+  seg_eq seg_left seg_right split_reads wordsOk_of_recv accept_reads receive_sound_lanes receive_sound
+  sumList_ite_mul split_mod split_div maskedGateL_ne eqLanes_prodTo eqProd_prodTo eqLanes_eq mle_rowMaskL
+  mle_sideValL mle_laneFold
 
 end Dsig.Verifier.WordRowsCRunSound
