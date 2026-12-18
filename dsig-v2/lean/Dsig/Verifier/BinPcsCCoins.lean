@@ -498,6 +498,34 @@ theorem coinsBound_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) (hdb
 
 /-! ## The code's own check, and the scratch lists' lengths -/
 
+/-- The compiled sum of the folds of stages `j, …, j + n - 1`. -/
+theorem sumFolds_model (ms : MerkleSuite) (r : Row) (hr' : RowOk r) :
+    ∀ (n : Nat) (j acc : UInt64), j.toNat + n ≤ r.folds.length → acc.toNat + 64 * n < 2 ^ 64 →
+      (sumFolds (V (descriptorWords ms r) pf claims) j (UInt64.ofNat n) acc).toNat =
+        acc.toNat + ((r.folds.drop j.toNat).take n).sum
+  | 0, j, acc, _, _ => by
+    rw [sumFolds]; simp
+  | n + 1, j, acc, hj, hacc => by
+    have hn : (0 : UInt64) < UInt64.ofNat (n + 1) :=
+      UInt64.lt_iff_toNat_lt.2 (by rw [toNat_ofNat_lt (by omega)]; simp)
+    have hpred : UInt64.ofNat (n + 1) - 1 = UInt64.ofNat n := by
+      apply UInt64.toNat_inj.1
+      rw [toNat_pred hn, toNat_ofNat_lt (by omega), toNat_ofNat_lt (by omega)]; rfl
+    have hlt : j.toNat < r.folds.length := by omega
+    have hnst := hr'.nst
+    have hf := fold_model ms r pf claims hr' j (by have := hr'.nst; omega)
+    have hk : r.folds.getD j.toNat 0 = r.folds[j.toNat] := by
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt]; rfl
+    have hk64 : r.folds[j.toNat] ≤ 64 := hr'.folds _ (List.getElem_mem hlt)
+    rw [hk] at hf
+    rw [sumFolds, dite_cond_eq_true (eq_true hn), hpred]
+    have hacc' : (acc + fold (V (descriptorWords ms r) pf claims) j).toNat = acc.toNat + r.folds[j.toNat] := by
+      rw [UInt64.toNat_add, hf]; exact Nat.mod_eq_of_lt (by omega)
+    rw [sumFolds_model ms r hr' n (j + 1) _ (by rw [toNat_succ (by omega)]; omega)
+      (by rw [hacc']; omega), hacc', toNat_succ (by omega)]
+    rw [List.drop_eq_getElem_cons hlt, List.take_succ_cons, List.sum_cons]
+    omega
+
 /-- **The code's own check takes the descriptor of every row with `rowOk`.** -/
 theorem wordsOk_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) :
     wordsOk (V (descriptorWords ms r) pf claims) = true := by
@@ -516,8 +544,19 @@ theorem wordsOk_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) :
     UInt64.le_iff_toNat_le.2 (by rw [logInvRate_model ms r pf claims hr']; exact hr'.lir)
   have c4 : finalVars (V (descriptorWords ms r) pf claims) ≤ BinPcsC.wordVars (V (descriptorWords ms r) pf claims) :=
     UInt64.le_iff_toNat_le.2 (by rw [finalVars_model ms r pf claims hr', hwv]; exact hr'.fv)
-  have c4b : finalVars (V (descriptorWords ms r) pf claims) ≤ 32 :=
-    UInt64.le_iff_toNat_le.2 (by rw [finalVars_model ms r pf claims hr']; exact hr'.fv32)
+  have c4b : finalVars (V (descriptorWords ms r) pf claims) ≤ 16 :=
+    UInt64.le_iff_toNat_le.2 (by rw [finalVars_model ms r pf claims hr']; exact hr'.fv16)
+  have c6b : (sumFolds (V (descriptorWords ms r) pf claims) 0 (nStages (V (descriptorWords ms r) pf claims)) 0 ==
+      BinPcsC.totalFolds (V (descriptorWords ms r) pf claims)) = true := by
+    have hsum := sumFolds_model pf claims ms r hr' r.folds.length 0 0 (by simp)
+      (by have := hr'.nst; simp; omega)
+    have hn : nStages (V (descriptorWords ms r) pf claims) = UInt64.ofNat r.folds.length := rfl
+    rw [hn]
+    apply beq_iff_eq.2
+    apply UInt64.toNat_inj.1
+    rw [hsum, totalFolds_model ms r pf claims hr']
+    simp only [UInt64.toNat_zero, Nat.zero_add, List.drop_zero, List.take_length]
+    rw [hr'.sum]; rfl
   have c4c : powBits (V (descriptorWords ms r) pf claims) ≤ 63 :=
     UInt64.le_iff_toNat_le.2 (by rw [powBits_model ms r pf claims hr']; exact hr'.pow)
   have c4d : (1 : UInt64) ≤ nStages (V (descriptorWords ms r) pf claims) := UInt64.le_iff_toNat_le.2 (by rw [hns]; exact hr'.nst1)
@@ -535,7 +574,7 @@ theorem wordsOk_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = true) :
   have c8 : queryBits (V (descriptorWords ms r) pf claims) < 64 := UInt64.lt_iff_toNat_lt.2 (by rw [hqb]; exact hr'.bits)
   have c9 : queries (V (descriptorWords ms r) pf claims) < 0x1000000 :=
     UInt64.lt_iff_toNat_lt.2 (by rw [queries_model ms r pf claims hr']; exact hr'.q)
-  simp only [wordsOk, c1, c2, c3, c4, c4b, c4c, c4d, c5, c6, c7, c8, c9, decide_true, Bool.and_self]
+  simp only [wordsOk, c1, c2, c3, c4, c4b, c4c, c4d, c5, c6, c6b, c7, c8, c9, decide_true, Bool.and_self]
 
 omit [Permutation] in
 theorem runRounds_length (f : Nat → Transcript → (E × E) × Transcript) :
@@ -613,7 +652,7 @@ theorem coinsBoundChecked_model (ms : MerkleSuite) (r : Row) (hr : rowOk r = tru
   rfl
 
 #assert_std_axioms absorbExts_model absorbLanes_model absorbRoot_model foldRounds_model tailRounds_model
-  sampleQueries_model stages_model coinsBound_model wordsOk_model room_model coinsBound_room
+  sampleQueries_model stages_model coinsBound_model sumFolds_model wordsOk_model room_model coinsBound_room
   coinsBoundChecked_model
 
 end Dsig.Verifier.BinPcsCCoins

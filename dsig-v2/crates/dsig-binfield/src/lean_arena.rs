@@ -21,7 +21,11 @@
 //!   `drawn` is the last word `draw_word` drew;
 //! * `assert_zero(t, h)` fails the evaluation unless `h`'s value is zero;
 //! * `claim(0, _)` is the number of claims, `claim(1, i)` the number of coordinates of claim
-//!   `i`'s point, zero past them (`BinPcsCModel.claimM`).
+//!   `i`'s point, zero past them (`BinPcsCModel.claimM`); `cpt(i, j)` and `cval(i)` are claim
+//!   `i`'s coordinate `j` and value as handles, zero past them;
+//! * `mul`, `add`, `mul_g` (`BinExt::mul_gf64` by a word), `of_g` (`BinExt::from_gf64`), `mul_y`
+//!   make the handle of the value they compute; `bit(h, k)` is bit `k` of `h`'s value
+//!   (`BinExt::bit`, zero from `k = 320`); `gmul` is `GF2_64`'s product of two words.
 //!
 //! A failed evaluation has no result.
 // The compiled verifier replaces `verify_inner`'s covered path at the switch; until then only
@@ -29,11 +33,12 @@
 #![cfg(test)]
 
 use crate::merkle::BinDigest;
-use crate::{BinExt, BinPcsProof, BinTranscript};
+use crate::{BinExt, BinPcsProof, BinTranscript, GF2_64};
 
 unsafe extern "C" {
     fn bp_words_ok(cx: u64) -> u64;
     fn bp_coins_bound(cx: u64, t: u64) -> u64;
+    fn bp_algebra(cx: u64, t: u64) -> u64;
 }
 
 const ZERO_H: u64 = 0;
@@ -51,6 +56,8 @@ pub(crate) struct Arena<'a> {
     t: &'a mut BinTranscript,
     last: u64,
     failed: bool,
+    /// Products in `GF(2^320)` (`mul`), by a `GF(2^64)` word (`mul_g`), and in `GF(2^64)` (`gmul`).
+    pub(crate) products: [u64; 3],
 }
 
 impl<'a> Arena<'a> {
@@ -71,6 +78,7 @@ impl<'a> Arena<'a> {
             t,
             last: 0,
             failed: false,
+            products: [0; 3],
         }
     }
 
@@ -230,6 +238,43 @@ impl<'a> Arena<'a> {
         t
     }
 
+    fn mul(&mut self, a: u64, b: u64) -> u64 {
+        self.products[0] += 1;
+        let v = self.value(a) * self.value(b);
+        self.make(v)
+    }
+
+    fn add(&mut self, a: u64, b: u64) -> u64 {
+        let v = self.value(a) + self.value(b);
+        self.make(v)
+    }
+
+    fn mul_g(&mut self, a: u64, g: u64) -> u64 {
+        self.products[1] += 1;
+        let v = self.value(a).mul_gf64(GF2_64(g));
+        self.make(v)
+    }
+
+    fn mul_y(&mut self, a: u64) -> u64 {
+        let v = self.value(a).mul_y();
+        self.make(v)
+    }
+
+    fn bit(&mut self, a: u64, k: u64) -> u64 {
+        let v = self.value(a);
+        if k < 320 { v.bit(k as usize) } else { 0 }
+    }
+
+    fn cpt(&mut self, i: u64, j: u64) -> u64 {
+        let v = self.claims.get(i as usize).and_then(|(z, _)| z.get(j as usize).copied());
+        self.make(v.unwrap_or(BinExt::ZERO))
+    }
+
+    fn cval(&mut self, i: u64) -> u64 {
+        let v = self.claims.get(i as usize).map(|(_, v)| *v);
+        self.make(v.unwrap_or(BinExt::ZERO))
+    }
+
     /// Run `f` with the address the compiled code passes back to every operation.
     fn call(&mut self, f: impl FnOnce(u64) -> u64) -> u64 {
         let cx = self as *mut Self as usize as u64;
@@ -337,6 +382,53 @@ unsafe extern "C" fn bp_assert_zero(cx: u64, t: u64, h: u64) -> u64 {
     unsafe { arena(cx) }.assert_zero(t, h)
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_mul(cx: u64, a: u64, b: u64) -> u64 {
+    unsafe { arena(cx) }.mul(a, b)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_add(cx: u64, a: u64, b: u64) -> u64 {
+    unsafe { arena(cx) }.add(a, b)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_mul_g(cx: u64, a: u64, g: u64) -> u64 {
+    unsafe { arena(cx) }.mul_g(a, g)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_of_g(cx: u64, g: u64) -> u64 {
+    unsafe { arena(cx) }.make(BinExt::from_gf64(GF2_64(g)))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_mul_y(cx: u64, a: u64) -> u64 {
+    unsafe { arena(cx) }.mul_y(a)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_bit(cx: u64, a: u64, k: u64) -> u64 {
+    unsafe { arena(cx) }.bit(a, k)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_gmul(cx: u64, a: u64, b: u64) -> u64 {
+    let ar = unsafe { arena(cx) };
+    ar.products[2] += 1;
+    (GF2_64(a) * GF2_64(b)).0
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_cpt(cx: u64, i: u64, j: u64) -> u64 {
+    unsafe { arena(cx) }.cpt(i, j)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bp_cval(cx: u64, i: u64) -> u64 {
+    unsafe { arena(cx) }.cval(i)
+}
+
 /// Whether the compiled code takes the statement `words` (`BinPcsC.wordsOk`).
 pub(crate) fn words_ok(words: &[u64], proof: &BinPcsProof) -> bool {
     let mut t = BinTranscript::new(b"dsig-binfield/binpcs-lean/words");
@@ -366,11 +458,30 @@ pub(crate) fn coins_bound<'a>(
     a
 }
 
+/// Run the compiled checks of an opening inside a proof before its query phase
+/// (`BinPcsC.algebraChecked`, the export `bp_algebra`): the code's own checks of the statement,
+/// the claims and the proof's lengths, the transcript's coins, the column checks, the sum-check's
+/// last claim and the grinding checks. The arena after it; a refusal is `failed()`.
+pub(crate) fn algebra<'a>(
+    words: &'a [u64],
+    claims: &'a [(Vec<BinExt>, BinExt)],
+    proof: &'a BinPcsProof,
+    t: &'a mut BinTranscript,
+) -> Arena<'a> {
+    let mut a = Arena::new(words, claims, proof, t);
+    // SAFETY: as in `words_ok`.
+    let tk = a.call(|cx| unsafe { bp_algebra(cx, 0) });
+    if tk != a.token() {
+        a.failed = true;
+    }
+    a
+}
+
 mod tests {
     use super::*;
     use crate::pcs::{BinPcsParams, BoundStatement, commit, open_bound_with_coins, verify_bound};
     use crate::poly::mle_eval_bits;
-    use crate::{BinTarget, GF2_64};
+    use crate::BinTarget;
     use dsig_field::rng::SplitMix64;
 
     fn rand_ext(rng: &mut SplitMix64) -> BinExt {
@@ -431,6 +542,83 @@ mod tests {
             assert_eq!(verify_bound(&bound, &comm, &claims, &proof, &mut tr), Ok(()));
             assert_eq!(tl.state(), tr.state(), "n = {n} {target:?}: the transcript ends where the Rust's does");
             assert_eq!((tl.pending_len(), tl.squeeze_pos()), (tr.pending_len(), tr.squeeze_pos()));
+        }
+    }
+
+    /// An honest opening at a plan-table shape: its parameters, bound statement, commitment,
+    /// claims, proof and the transcript before it.
+    fn honest_case(
+        n: usize,
+        target: BinTarget,
+        k: usize,
+        seed: u64,
+    ) -> (BinPcsParams, crate::pcs::BinCommitment, Vec<(Vec<BinExt>, BinExt)>, BinPcsProof, BinTranscript) {
+        let mut rng = SplitMix64::new(seed);
+        let params = BinPcsParams::for_target(n, target).expect("a plan-table shape");
+        let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
+        let (comm, state) = commit(&params, &words);
+        let claims: Vec<(Vec<BinExt>, BinExt)> = (0..k)
+            .map(|_| {
+                let z: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+                let v = mle_eval_bits(&words, &z);
+                (z, v)
+            })
+            .collect();
+        let bound = BoundStatement::new(&params, &comm);
+        let start = BinTranscript::new(b"binpcs-lean/algebra");
+        let (proof, _) =
+            open_bound_with_coins(&bound, &state, &claims, None, &mut start.clone()).expect("honest opening");
+        (params, comm, claims, proof, start)
+    }
+
+    /// The compiled checks before the query phase (the coins, the column checks, the sum-check's
+    /// last claim, grinding) take every honest opening and leave the transcript where the Rust
+    /// verifier's does, and refuse every opening with a changed lane, claim value, sum-check
+    /// message, fold term or final coefficient, which the Rust verifier refuses too.
+    #[test]
+    fn compiled_algebra_agrees_with_the_rust_verifier() {
+        for (n, target, k, seed) in [
+            (14usize, BinTarget::Qrom128, 1usize, 11u64),
+            (16, BinTarget::Classical128, 3, 12),
+            (18, BinTarget::Everyday80, 2, 13),
+            (20, BinTarget::Common128, 1, 14),
+        ] {
+            let (params, comm, claims, proof, start) = honest_case(n, target, k, seed);
+            let bound = BoundStatement::new(&params, &comm);
+            let desc = params.descriptor_words();
+            let mut tl = start.clone();
+            let a = algebra(&desc, &claims, &proof, &mut tl);
+            assert!(!a.failed(), "n = {n} {target:?}: the compiled checks take an honest opening");
+            let products = a.products;
+            drop(a);
+            let mut tr = start.clone();
+            assert_eq!(verify_bound(&bound, &comm, &claims, &proof, &mut tr), Ok(()));
+            assert_eq!(tl.state(), tr.state(), "n = {n} {target:?}: the transcript ends where the Rust's does");
+            assert!(products[0] > 0 && products[1] > 0 && products[2] > 0);
+
+            let one = BinExt::ONE;
+            let mut cases: Vec<(&str, Vec<(Vec<BinExt>, BinExt)>, BinPcsProof)> = Vec::new();
+            let mut p = proof.clone();
+            p.lane_evals[k - 1][5] += one;
+            cases.push(("lane", claims.clone(), p));
+            let mut c = claims.clone();
+            c[0].1 += one;
+            cases.push(("claim value", c, proof.clone()));
+            let mut p = proof.clone();
+            p.sumcheck[params.word_vars - 1][0] += one;
+            cases.push(("last sum-check message", claims.clone(), p));
+            let mut p = proof.clone();
+            p.fold_terms[0][1] += one;
+            cases.push(("fold term", claims.clone(), p));
+            let mut p = proof.clone();
+            p.final_coeffs[0] += one;
+            cases.push(("final coefficient", claims.clone(), p));
+            for (what, c, p) in &cases {
+                let mut tr = start.clone();
+                assert!(verify_bound(&bound, &comm, c, p, &mut tr).is_err(), "n = {n} {target:?} {what}");
+                let mut tl = start.clone();
+                assert!(algebra(&desc, c, p, &mut tl).failed(), "n = {n} {target:?}: a changed {what} is refused");
+            }
         }
     }
 

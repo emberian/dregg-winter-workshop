@@ -135,8 +135,8 @@ theorem shapeOk_model (hK : claims.length < 2 ^ 64) (hlen : ∀ i, lengthM pf i 
   rw [toNat_pred (UInt64.lt_iff_toNat_lt.2 (by rw [hns]; exact hr'.nst1)), hns] at e3
   rw [totalFolds_model ms r pf claims hr'] at e2
   have h4 : ((1 : UInt64) <<< finalVars W + 1).toNat = 2 ^ r.finalVars + 1 := by
-    have h32 := hr'.fv32
-    have hpow : 2 ^ r.finalVars ≤ 2 ^ 32 := Nat.pow_le_pow_right (by decide) h32
+    have h32 := hr'.fv16
+    have hpow : 2 ^ r.finalVars ≤ 2 ^ 16 := Nat.pow_le_pow_right (by decide) h32
     have hlt : 2 ^ r.finalVars + 1 < 2 ^ 64 := by omega
     rw [UInt64.toNat_add, UInt64.toNat_shiftLeft, hfv, UInt64.toNat_one,
       Nat.mod_eq_of_lt (show r.finalVars < 64 by omega), Nat.one_shiftLeft,
