@@ -2,14 +2,26 @@ import Dsig.Verifier.ArxCRun
 
 /-! # The compiled `ArxCo` receiver's outer phase is `ArxSkipSound.skipZerocheck`
 
-`Dsig.Verifier.ArxC.outer` at the model instance of `Dsig.Verifier.ArxCSound` (a field `F`, a
-prover strategy `P pref n`, the challenges `ch`):
+`Dsig.Verifier.ArxC.receive`, the receiver `ArxCo::verify_in` runs (compiled to C by
+`lean-c-link`), at the model instance of `Dsig.Verifier.ArxCSound` (a field `F`, a prover
+strategy `P pref n`, the challenges `ch`):
 
-* `words_facts`: what the compiled `ArxC.wordsOk` gives the receiver: one to 64 parts, the row
-  variables `V` below 104, and each part's row variables `v_m = kv - 1 + l_m - hv` at most `V`
-  (the parts are listed largest first, `V = v_0`).
-* `outer_eq`: the whole outer phase as the list it appends, the counters it moves, and its
-  verdict, the check `outerVal = 0`.
+* `words_facts`, `wordsOk_sound`: what the compiled `ArxC.wordsOk` gives. One to 64 parts, the row
+  variables `V < 104`, each part's `v_m = kv - 1 + l_m - hv` at most `V` (largest first); the
+  width is 32 or 64 and the words decode (`decode`, every tag `0 .. 10`) to a well-formed
+  `Arx.Prog` with the counts they state. `Wd w` reads the words alone.
+* `outer_eq`: `ArxC.outer` as the list it appends, the counters it moves and its verdict, the
+  check `outerVal = 0`; `receive_ok`: the positions phase only conjoins one more check.
+* `outerVal_eq`, `outer_model`: over `E`, the outer phase accepts exactly when
+  `skipZerocheck V vs` runs to `outOf` against `stratOf`, the prover's messages as the strategy the
+  reduction takes (the row rounds in coefficient form, `coeffStrategy`).
+* `receive_sound`: `skipZerocheck_count` with its acceptance replaced by "`ArxC.receive`
+  accepts": a statement about the definition that runs. Its remaining hypotheses are the kernel
+  contract of `ax_skip_pt`, `ax_pin_pt` and `ax_node` (`arx::lean::tests::
+  the_kernels_return_the_lean_constants`), the challenge set, and the case counted.
+
+Not here: what the positions phase reduces the finals to (its check is conjoined and not yet
+given a meaning), and that `runSum`/`cstSum` compute the transposed slot weight.
 -/
 
 namespace Dsig.Verifier.ArxCModel
@@ -830,8 +842,182 @@ theorem receive_sound (node pin : Nat → E) (w : UInt64 → UInt64) (P : List E
 
 end skip
 
+/-! ## The statement's words as an `Arx` program -/
+
+section decode
+
+open Dsig.Compiler
+open Dsig.Compiler.Arx (OpsWF)
+
+/-- The register width the words give. -/
+def wdOf (w : UInt64 → UInt64) : Nat := (ArxC.wOf (Wd w)).toNat
+
+/-- A term's shift from its code: tag `code >>> 8` (`0` id, `1` rotr, `2` shr, `3` shl), amount
+`code &&& 255`. -/
+def shOf (code : UInt64) : Arx.Sh :=
+  let k := (code &&& 255).toNat
+  let tg := code >>> 8
+  if tg == 0 then .id else if tg == 1 then .rotr k else if tg == 2 then .shr k else .shl k
+
+/-- Term `u` of the `lin` terms: its register and shift. -/
+def termAt (w : UInt64 → UInt64) (u : Nat) : Nat × Arx.Sh :=
+  ((ArxC.termReg (Wd w) (UInt64.ofNat u)).toNat, shOf (ArxC.termCode (Wd w) (UInt64.ofNat u)))
+
+/-- Op `o` of the words: tags `0 .. 10` as `ArxC`'s module doc lists them (`6`, and any tag
+`wordsOk` refuses, read as `copy`). -/
+def opAt (w : UInt64 → UInt64) (o : Nat) : Arx.Op (wdOf w) :=
+  let tg := ArxC.tagOf (Wd w) (UInt64.ofNat o)
+  let a := (ArxC.opA (Wd w) (UInt64.ofNat o)).toNat
+  let b := (ArxC.opB (Wd w) (UInt64.ofNat o)).toNat
+  let c := (ArxC.opC (Wd w) (UInt64.ofNat o)).toNat
+  if tg == 0 then .add a b
+  else if tg == 1 then .addc a (BitVec.ofNat _ b)
+  else if tg == 2 then .lin (BitVec.ofNat _ a) ((List.range c).map fun u => termAt w (b + u))
+  else if tg == 3 then .andx a b c
+  else if tg == 4 then .mul a b
+  else if tg == 5 then .mulhi a b
+  else if tg == 7 then .sub a b
+  else if tg == 8 then .ltu a b
+  else if tg == 9 then .andc a (BitVec.ofNat _ b)
+  else if tg == 10 then .sar a b
+  else .copy a
+
+/-- **The program the statement's words write** (`ArxProgram`'s fields, `ArxC`'s word layout). -/
+def decode (w : UInt64 → UInt64) : Arx.Prog (wdOf w) :=
+  ⟨(ArxC.nIn (Wd w)).toNat, (List.range (ArxC.nOps (Wd w)).toNat).map (opAt w),
+    (List.range (ArxC.nOut (Wd w)).toNat).map fun q => (ArxC.outReg (Wd w) (UInt64.ofNat q)).toNat⟩
+
+theorem opsWF_range {v : Nat} (f : Nat → Arx.Op v) : ∀ (N n : Nat),
+    (∀ o, o < N → (f o).WF (n + o)) → OpsWF n ((List.range N).map f)
+  | 0, _, _ => trivial
+  | N + 1, n, h => by
+    rw [List.range_succ_eq_map, List.map_cons, List.map_map]
+    refine ⟨by simpa using h 0 (by omega), opsWF_range (f ∘ Nat.succ) N (n + 1) fun o ho => ?_⟩
+    have := h (o + 1) (by omega)
+    rwa [show n + (o + 1) = n + 1 + o by omega] at this
+
+theorem regOk_nat (w : UInt64 → UInt64) (o : Nat) (ho : o < 2 ^ 24) (hn : (ArxC.nIn (Wd w)).toNat < 2 ^ 24)
+    (r : UInt64) (h : ArxC.regOk (Wd w) (UInt64.ofNat o) r = true) : r.toNat < (ArxC.nIn (Wd w)).toNat + o := by
+  unfold ArxC.regOk at h
+  have := UInt64.lt_iff_toNat_lt.1 (of_decide_eq_true h)
+  rwa [u_add (by rw [u_ofNat (by omega)]; omega), u_ofNat (by omega)] at this
+
+theorem lin_wf (w : UInt64 → UInt64) (o : Nat) (ho : o < 2 ^ 24) (hn : (ArxC.nIn (Wd w)).toNat < 2 ^ 24)
+    (hT : (ArxC.nTerms (Wd w)).toNat < 2 ^ 24)
+    (h : (ArxC.opA (Wd w) (UInt64.ofNat o) &&& ArxC.maskW (Wd w) == ArxC.opA (Wd w) (UInt64.ofNat o) &&
+      decide (ArxC.opB (Wd w) (UInt64.ofNat o) ≤ ArxC.nTerms (Wd w)) &&
+      decide (ArxC.opC (Wd w) (UInt64.ofNat o) ≤ ArxC.nTerms (Wd w) - ArxC.opB (Wd w) (UInt64.ofNat o)) &&
+      ArxC.allW (ArxC.opC (Wd w) (UInt64.ofNat o)) fun u =>
+        ArxC.regOk (Wd w) (UInt64.ofNat o) (ArxC.termReg (Wd w) (ArxC.opB (Wd w) (UInt64.ofNat o) + u)) &&
+          decide (ArxC.termCode (Wd w) (ArxC.opB (Wd w) (UInt64.ofNat o) + u) >>> 8 ≤ 3) &&
+          (if ArxC.termCode (Wd w) (ArxC.opB (Wd w) (UInt64.ofNat o) + u) >>> 8 = 0
+            then ArxC.termCode (Wd w) (ArxC.opB (Wd w) (UInt64.ofNat o) + u) &&& 255 == 0
+            else decide (ArxC.termCode (Wd w) (ArxC.opB (Wd w) (UInt64.ofNat o) + u) &&& 255 < ArxC.wOf (Wd w)))) = true) :
+    ∀ t ∈ (List.range (ArxC.opC (Wd w) (UInt64.ofNat o)).toNat).map
+        (fun u => termAt w ((ArxC.opB (Wd w) (UInt64.ofNat o)).toNat + u)),
+      t.1 < (ArxC.nIn (Wd w)).toNat + o ∧ t.2.below (wdOf w) = true := by
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨_, hb⟩, hc⟩, hall⟩ := h
+  have hb' := UInt64.le_iff_toNat_le.1 hb
+  have hc' := UInt64.le_iff_toNat_le.1 hc
+  rw [UInt64.toNat_sub_of_le _ _ hb] at hc'
+  intro t ht
+  simp only [List.mem_map, List.mem_range] at ht
+  obtain ⟨u, hu, rfl⟩ := ht
+  have hk := allW_true _ _ hall u hu
+  have hbu : ArxC.opB (Wd w) (UInt64.ofNat o) + UInt64.ofNat u
+      = UInt64.ofNat ((ArxC.opB (Wd w) (UInt64.ofNat o)).toNat + u) := by
+    apply UInt64.toNat_inj.1
+    rw [u_add (by rw [u_ofNat (by omega)]; omega), u_ofNat (by omega), u_ofNat (by omega)]
+  rw [hbu] at hk
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hk
+  obtain ⟨⟨hr, h3⟩, hkk⟩ := hk
+  refine ⟨regOk_nat w o ho hn _ hr, ?_⟩
+  unfold termAt shOf
+  generalize ArxC.termCode (Wd w) (UInt64.ofNat ((ArxC.opB (Wd w) (UInt64.ofNat o)).toNat + u)) = code at h3 hkk ⊢
+  simp only []
+  by_cases g0 : code >>> 8 = 0
+  · simp [g0, Arx.Sh.below]
+  · simp only [g0, ↓reduceIte, decide_eq_true_eq] at hkk ⊢
+    have hk' := UInt64.lt_iff_toNat_lt.1 hkk
+    repeat' split
+    all_goals (simp only [Arx.Sh.below, wdOf]; try exact decide_eq_true hk')
+
+/-- **What the compiled `wordsOk` gives about the program**: the width is 32 or 64, and the
+decoded program is well formed (`Arx.Prog.WF`: every op reads earlier registers, every shift is
+below the width, every output is a register), with the counts the words state. -/
+theorem wordsOk_sound (w : UInt64 → UInt64) (hok : ArxC.wordsOk (Wd w) = true) :
+    (wdOf w = 32 ∨ wdOf w = 64) ∧ (decode w).WF ∧ (decode w).inputs = (ArxC.nIn (Wd w)).toNat ∧
+      (decode w).ops.length = (ArxC.nOps (Wd w)).toNat ∧
+      (decode w).outputs.length = (ArxC.nOut (Wd w)).toNat := by
+  have hok' := hok
+  simp only [ArxC.wordsOk, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, and_assoc, Bool.or_eq_true] at hok'
+  obtain ⟨hw, hn, hN, _, hT, _, _, _, _, _, _, _, hops, houts, _, _, _⟩ := hok'
+  have hn' : (ArxC.nIn (Wd w)).toNat < 2 ^ 24 := by simpa using UInt64.lt_iff_toNat_lt.1 hn
+  have hN' : (ArxC.nOps (Wd w)).toNat < 2 ^ 24 := by simpa using UInt64.lt_iff_toNat_lt.1 hN
+  have hT' : (ArxC.nTerms (Wd w)).toNat < 2 ^ 24 := by simpa using UInt64.lt_iff_toNat_lt.1 hT
+  refine ⟨?_, ⟨opsWF_range _ _ _ fun o ho => ?_, ?_⟩, rfl, by simp [decode], by simp [decode]⟩
+  · unfold wdOf
+    rcases hw with h | h
+    · left; rw [h]; rfl
+    · right; rw [h]; rfl
+  · have h := allW_true _ _ hops o ho
+    have rk := regOk_nat w o (by omega) hn'
+    unfold ArxC.opOk at h
+    unfold opAt
+    simp only [] at h ⊢
+    have hlin := lin_wf w o (by omega) hn' hT'
+    generalize ArxC.tagOf (Wd w) (UInt64.ofNat o) = tg at h ⊢
+    by_cases t0 : tg = 0
+    · subst t0; simp only [Bool.and_eq_true, beq_self_eq_true, ite_true] at h ⊢; exact ⟨rk _ h.1, rk _ h.2⟩
+    by_cases t1 : tg = 1
+    · subst t1; simp only [Bool.and_eq_true, beq_self_eq_true, ↓reduceIte, t0, beq_iff_eq] at h ⊢; exact rk _ h.1
+    by_cases t2 : tg = 2
+    · subst t2; simp only [beq_self_eq_true, ↓reduceIte, t0, t1, beq_iff_eq] at h ⊢; exact hlin h
+    by_cases t3 : tg = 3
+    · subst t3; simp only [Bool.and_eq_true, beq_self_eq_true, ↓reduceIte, t0, t1, t2, beq_iff_eq] at h ⊢
+      exact ⟨rk _ h.1.1, rk _ h.1.2, rk _ h.2⟩
+    by_cases t4 : tg = 4
+    · subst t4; simp only [Bool.and_eq_true, Bool.or_eq_true, beq_self_eq_true, ↓reduceIte, t0, t1, t2, t3, beq_iff_eq,
+        true_or] at h ⊢
+      exact ⟨rk _ h.1.2, rk _ h.2⟩
+    by_cases t5 : tg = 5
+    · subst t5; simp only [Bool.and_eq_true, Bool.or_eq_true, beq_self_eq_true, ↓reduceIte, t0, t1, t2, t3, t4, beq_iff_eq,
+        or_true] at h ⊢
+      exact ⟨rk _ h.1.2, rk _ h.2⟩
+    by_cases t7 : tg = 7
+    · subst t7; simp only [Bool.and_eq_true, Bool.or_eq_true, beq_self_eq_true, ↓reduceIte, t0, t1, t2, t3, t4, t5,
+        beq_iff_eq, true_or, or_false] at h ⊢
+      exact ⟨rk _ h.1, rk _ h.2⟩
+    by_cases t8 : tg = 8
+    · subst t8; simp only [Bool.and_eq_true, Bool.or_eq_true, beq_self_eq_true, ↓reduceIte, t0, t1, t2, t3, t4, t5, t7,
+        beq_iff_eq, or_true, or_false] at h ⊢
+      exact ⟨rk _ h.1, rk _ h.2⟩
+    by_cases t9 : tg = 9
+    · subst t9; simp only [Bool.and_eq_true, Bool.or_eq_true, beq_self_eq_true, ↓reduceIte, t0, t1, t2, t3, t4, t5, t7,
+        t8, beq_iff_eq, or_self, ↓reduceIte] at h ⊢
+      exact rk _ h.1
+    by_cases t10 : tg = 10
+    · subst t10; simp only [Bool.and_eq_true, Bool.or_eq_true, beq_self_eq_true, ↓reduceIte, t0, t1, t2, t3, t4, t5, t7,
+        t8, t9, beq_iff_eq, or_self, ↓reduceIte, decide_eq_true_eq] at h ⊢
+      exact ⟨rk _ h.1, by unfold wdOf; exact UInt64.lt_iff_toNat_lt.1 h.2⟩
+    · simp only [Bool.and_eq_true, Bool.or_eq_true, t0, t1, t2, t3, t4, t5, t7, t8, t9, t10, beq_iff_eq, or_self,
+        ↓reduceIte] at h ⊢
+      exact rk _ h.2
+  · intro q hq
+    simp only [decode, List.mem_map, List.mem_range] at hq
+    obtain ⟨q, hq, rfl⟩ := hq
+    have h := allW_true _ _ houts q hq
+    have := UInt64.lt_iff_toNat_lt.1 (of_decide_eq_true h)
+    rw [u_add (by omega)] at this
+    simp only [decode, List.length_map, List.length_range]
+    omega
+
+end decode
+
 #assert_std_axioms foldl_and allW_true clog2_le words_facts range_getD vec_eq check_eq head_tau head_alpha head_msg
   head_lam qlam_gen top_rounds rounds_chal points_eq outer_eq loop_ok ok_regsFrom_k receive_ok
   pre_cons foldl_onePlus_pre onePlusProd_pre tauL_eq ptsL_eq finAt_eq outerVal_eq outer_model receive_sound
+  opsWF_range regOk_nat lin_wf wordsOk_sound
 
 end Dsig.Verifier.ArxCModel
