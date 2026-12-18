@@ -1,0 +1,144 @@
+// Prime-field Montgomery arithmetic on 32-bit limbs, bit-identical to dsig_sidecar::field::MontFp:
+// an element is a R mod p with R = 2^(32 * FP_LIMBS) (= 2^(64 N) of MontFp<N, _>), fully reduced
+// to [0, p), stored as FP_LIMBS little-endian 32-bit limbs (the u64 limbs of MontFp split in
+// halves). The product is the CIOS Montgomery product with one final conditional subtraction; its
+// result is the unique a b R^-1 mod p in [0, p), so it equals MontFp's whatever the limb width.
+//
+// The field is chosen at compile time:
+//   FIELD_FP25519   p = 2^255 - 19 (dsig_sidecar::fields::Fp25519)
+
+#ifdef FIELD_FP25519
+#define FP_LIMBS 8
+const uint FP_P[8] = uint[8](0xffffffedu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
+                             0xffffffffu, 0xffffffffu, 0xffffffffu, 0x7fffffffu);
+// -p^-1 mod 2^32.
+const uint FP_INV = 0x286bca1bu;
+#endif
+
+#ifndef FP_LIMBS
+#error "select a field: -DFIELD_FP25519"
+#endif
+
+#define FP uint[FP_LIMBS]
+
+// a >= p.
+bool fp_ge_p(uint a[FP_LIMBS]) {
+    bool ge = true;
+    bool decided = false;
+    [[unroll]] for (int i = FP_LIMBS - 1; i >= 0; --i) {
+        if (!decided && a[i] != FP_P[i]) {
+            ge = a[i] > FP_P[i];
+            decided = true;
+        }
+    }
+    return ge;
+}
+
+// a - p (wrapping), the borrow discarded.
+void fp_sub_p(inout uint a[FP_LIMBS]) {
+    uint borrow = 0u;
+    [[unroll]] for (int i = 0; i < FP_LIMBS; ++i) {
+        uint d = a[i] - FP_P[i];
+        uint b1 = a[i] < FP_P[i] ? 1u : 0u;
+        uint d2 = d - borrow;
+        uint b2 = d < borrow ? 1u : 0u;
+        a[i] = d2;
+        borrow = b1 | b2;
+    }
+}
+
+// CIOS Montgomery product a b R^-1 mod p.
+void fp_mul(uint a[FP_LIMBS], uint b[FP_LIMBS], out uint r[FP_LIMBS]) {
+    uint t[FP_LIMBS];
+    [[unroll]] for (int j = 0; j < FP_LIMBS; ++j) {
+        t[j] = 0u;
+    }
+    uint tn = 0u;
+    [[unroll]] for (int i = 0; i < FP_LIMBS; ++i) {
+        uint64_t c = 0ul;
+        uint64_t bi = uint64_t(b[i]);
+        [[unroll]] for (int j = 0; j < FP_LIMBS; ++j) {
+            uint64_t s = uint64_t(a[j]) * bi + uint64_t(t[j]) + c;
+            t[j] = uint(s);
+            c = s >> 32;
+        }
+        uint64_t s0 = uint64_t(tn) + c;
+        tn = uint(s0);
+        uint tn1 = uint(s0 >> 32);
+        uint m = t[0] * FP_INV;
+        uint64_t mm = uint64_t(m);
+        uint64_t s1 = mm * uint64_t(FP_P[0]) + uint64_t(t[0]);
+        uint64_t c2 = s1 >> 32;
+        [[unroll]] for (int j = 1; j < FP_LIMBS; ++j) {
+            uint64_t s2 = mm * uint64_t(FP_P[j]) + uint64_t(t[j]) + c2;
+            t[j - 1] = uint(s2);
+            c2 = s2 >> 32;
+        }
+        uint64_t s3 = uint64_t(tn) + c2;
+        t[FP_LIMBS - 1] = uint(s3);
+        tn = tn1 + uint(s3 >> 32);
+    }
+    if (tn != 0u || fp_ge_p(t)) {
+        fp_sub_p(t);
+    }
+    r = t;
+}
+
+// The canonical value of a Montgomery element: a R^-1 mod p (the product by 1).
+void fp_from_mont(uint a[FP_LIMBS], out uint r[FP_LIMBS]) {
+    uint t[FP_LIMBS] = a;
+    [[unroll]] for (int i = 0; i < FP_LIMBS; ++i) {
+        uint m = t[0] * FP_INV;
+        uint64_t mm = uint64_t(m);
+        uint64_t s1 = mm * uint64_t(FP_P[0]) + uint64_t(t[0]);
+        uint64_t c2 = s1 >> 32;
+        [[unroll]] for (int j = 1; j < FP_LIMBS; ++j) {
+            uint64_t s2 = mm * uint64_t(FP_P[j]) + uint64_t(t[j]) + c2;
+            t[j - 1] = uint(s2);
+            c2 = s2 >> 32;
+        }
+        t[FP_LIMBS - 1] = uint(c2);
+    }
+    if (fp_ge_p(t)) {
+        fp_sub_p(t);
+    }
+    r = t;
+}
+
+// a + b mod p.
+void fp_add(uint a[FP_LIMBS], uint b[FP_LIMBS], out uint r[FP_LIMBS]) {
+    uint t[FP_LIMBS];
+    uint carry = 0u;
+    [[unroll]] for (int i = 0; i < FP_LIMBS; ++i) {
+        uint64_t s = uint64_t(a[i]) + uint64_t(b[i]) + uint64_t(carry);
+        t[i] = uint(s);
+        carry = uint(s >> 32);
+    }
+    if (carry != 0u || fp_ge_p(t)) {
+        fp_sub_p(t);
+    }
+    r = t;
+}
+
+// a - b mod p.
+void fp_sub(uint a[FP_LIMBS], uint b[FP_LIMBS], out uint r[FP_LIMBS]) {
+    uint t[FP_LIMBS];
+    uint borrow = 0u;
+    [[unroll]] for (int i = 0; i < FP_LIMBS; ++i) {
+        uint d = a[i] - b[i];
+        uint b1 = a[i] < b[i] ? 1u : 0u;
+        uint d2 = d - borrow;
+        uint b2 = d < borrow ? 1u : 0u;
+        t[i] = d2;
+        borrow = b1 | b2;
+    }
+    if (borrow != 0u) {
+        uint carry = 0u;
+        [[unroll]] for (int i = 0; i < FP_LIMBS; ++i) {
+            uint64_t s = uint64_t(t[i]) + uint64_t(FP_P[i]) + uint64_t(carry);
+            t[i] = uint(s);
+            carry = uint(s >> 32);
+        }
+    }
+    r = t;
+}

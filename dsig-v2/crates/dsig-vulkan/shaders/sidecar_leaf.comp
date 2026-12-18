@@ -1,0 +1,120 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Leaves of the sidecar's BaseFold Merkle trees (dsig_sidecar::basefold), one thread per leaf:
+//   digest = TurboSHAKE256(prefix || fiber || R || salt, DOMAIN_IDEAL_ORACLE = 0x1F, d bytes)
+// with every field element written as its canonical little-endian bytes. The first tree's leaf
+// (prefix 0x00) holds `fiber` base elements of the codeword, the mask codeword's scalar R(i)
+// (`r_slots` base elements) and `salt_words` 8-byte words of salt; a later round's leaf (prefix
+// 0x02) holds `fiber` scalars of `slots` base elements and nothing else. The message after the
+// prefix byte is a whole number of 8-byte words, so lane j of the sponge holds the top byte of
+// word j - 1 and the low seven of word j. Digests (d = 8 * digest_words <= 32 bytes here) are
+// written as `digest_words` u64 words at heap node num_leaves + leaf.
+
+#include "include/montfp.glsl"
+#include "include/keccak.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Code { uvec4 code[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Mask { uvec4 mask[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Salts { uint64_t salts[]; };
+layout(std430, set = 0, binding = 3) buffer Nodes { uint64_t nodes[]; };
+
+layout(push_constant) uniform Push {
+    // Global index of the chunk's first leaf.
+    uint leaf_off;
+    // Leaves in this chunk.
+    uint leaves;
+    // Leaves of the whole tree (heap position of leaf 0).
+    uint num_leaves;
+    // Base elements of the fiber per leaf (fiber scalars times their slots).
+    uint fiber_elems;
+    // Base elements of R per leaf (0 for a later round's tree).
+    uint r_slots;
+    uint salt_words;
+    uint prefix;
+    uint digest_words;
+} pc;
+
+#define VECS (FP_LIMBS / 4)
+const uint64_t DOMAIN_IDEAL_ORACLE = 0x1Ful;
+
+uint64_t st[25];
+uint lane;
+uint64_t prev;
+
+void absorb_word(uint64_t w) {
+    uint64_t m = (prev >> 56) | (w << 8);
+    [[unroll]] for (uint l = 0u; l < 17u; ++l) {
+        if (l == lane) {
+            st[l] ^= m;
+        }
+    }
+    prev = w;
+    lane += 1u;
+    if (lane == 17u) {
+        keccak_p(st, 12u);
+        lane = 0u;
+    }
+}
+
+void absorb_element(uvec4 v0, uvec4 v1) {
+    uint x[FP_LIMBS];
+    x[0] = v0.x; x[1] = v0.y; x[2] = v0.z; x[3] = v0.w;
+    x[4] = v1.x; x[5] = v1.y; x[6] = v1.z; x[7] = v1.w;
+    uint c[FP_LIMBS];
+    fp_from_mont(x, c);
+    [[unroll]] for (int k = 0; k < FP_LIMBS / 2; ++k) {
+        absorb_word(uint64_t(c[2 * k]) | (uint64_t(c[2 * k + 1]) << 32));
+    }
+}
+
+void leaf(uint i) {
+    [[unroll]] for (uint w = 0u; w < 25u; ++w) {
+        st[w] = 0ul;
+    }
+    lane = 0u;
+    prev = uint64_t(pc.prefix) << 56;
+    uint base = i * pc.fiber_elems;
+    for (uint e = 0u; e < pc.fiber_elems; ++e) {
+        absorb_element(code[(base + e) * VECS], code[(base + e) * VECS + 1u]);
+    }
+    uint g = pc.leaf_off + i;
+    for (uint e = 0u; e < pc.r_slots; ++e) {
+        uint m = g * pc.r_slots + e;
+        absorb_element(mask[m * VECS], mask[m * VECS + 1u]);
+    }
+    for (uint w = 0u; w < pc.salt_words; ++w) {
+        absorb_word(salts[g * pc.salt_words + w]);
+    }
+    // The last word's top byte, the domain byte, and the final pad bit at byte 135.
+    uint64_t tail = (prev >> 56) | (DOMAIN_IDEAL_ORACLE << 8);
+    [[unroll]] for (uint l = 0u; l < 17u; ++l) {
+        if (l == lane) {
+            st[l] ^= tail;
+        }
+    }
+    st[16] ^= 0x8000000000000000ul;
+    keccak_p(st, 12u);
+    uint out_base = (pc.num_leaves + g) * pc.digest_words;
+    for (uint w = 0u; w < pc.digest_words; ++w) {
+        uint64_t v = 0ul;
+        [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+            if (l == w) {
+                v = st[l];
+            }
+        }
+        nodes[out_base + w] = v;
+    }
+}
+
+// Grid-stride: the dispatch may be capped below one thread per item.
+void main() {
+    uint stride = gl_NumWorkGroups.x * 64u;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.leaves; i += stride) {
+        leaf(i);
+    }
+}

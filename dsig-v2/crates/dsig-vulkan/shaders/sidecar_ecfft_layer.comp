@@ -1,0 +1,100 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// One DIF layer of dsig_sidecar::domain::FoldDomain::fft_layers on a chunk of a codeword:
+// block b of 2 * 2^h consecutive scalars maps (lo, hi) to (lo + t0 hi, lo + t1 hi), t0 = tw0[b],
+// t1 = tw1[b] (general domain) or -t0 (symmetric domain). A scalar is `slots` base elements and
+// every slot takes the same base twiddle (Scalar::mul_base). Thread k owns slot k % slots of
+// butterfly k / slots; `tw_off` is the chunk's first block in the layer's twiddle table.
+
+#include "include/montfp.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Data { uvec4 data[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Tw0 { uvec4 tw0[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Tw1 { uvec4 tw1[]; };
+
+layout(push_constant) uniform Push {
+    uint h;
+    uint tw_off;
+    uint threads;
+    uint slots;
+    uint symmetric;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+#define VECS (FP_LIMBS / 4)
+
+void load(uint e, out uint x[FP_LIMBS]) {
+    [[unroll]] for (int v = 0; v < VECS; ++v) {
+        uvec4 w = data[e * VECS + v];
+        x[4 * v] = w.x;
+        x[4 * v + 1] = w.y;
+        x[4 * v + 2] = w.z;
+        x[4 * v + 3] = w.w;
+    }
+}
+
+void store(uint e, uint x[FP_LIMBS]) {
+    [[unroll]] for (int v = 0; v < VECS; ++v) {
+        data[e * VECS + v] = uvec4(x[4 * v], x[4 * v + 1], x[4 * v + 2], x[4 * v + 3]);
+    }
+}
+
+void butterfly(uint k) {
+    uint slot = k % pc.slots;
+    uint pair = k / pc.slots;
+    uint half_len = 1u << pc.h;
+    uint blk = pair >> pc.h;
+    uint j = pair & (half_len - 1u);
+    uint lo = blk * 2u * half_len + j;
+    uint hi = lo + half_len;
+    uint tb = pc.tw_off + blk;
+    uint t0[FP_LIMBS];
+    [[unroll]] for (int v = 0; v < VECS; ++v) {
+        uvec4 w = tw0[tb * VECS + v];
+        t0[4 * v] = w.x;
+        t0[4 * v + 1] = w.y;
+        t0[4 * v + 2] = w.z;
+        t0[4 * v + 3] = w.w;
+    }
+    uint u[FP_LIMBS];
+    uint x[FP_LIMBS];
+    load(lo * pc.slots + slot, u);
+    load(hi * pc.slots + slot, x);
+    uint w0[FP_LIMBS];
+    fp_mul(x, t0, w0);
+    uint r0[FP_LIMBS];
+    uint r1[FP_LIMBS];
+    fp_add(u, w0, r0);
+    if (pc.symmetric != 0u) {
+        fp_sub(u, w0, r1);
+    } else {
+        uint t1[FP_LIMBS];
+        [[unroll]] for (int v = 0; v < VECS; ++v) {
+            uvec4 w = tw1[tb * VECS + v];
+            t1[4 * v] = w.x;
+            t1[4 * v + 1] = w.y;
+            t1[4 * v + 2] = w.z;
+            t1[4 * v + 3] = w.w;
+        }
+        uint w1[FP_LIMBS];
+        fp_mul(x, t1, w1);
+        fp_add(u, w1, r1);
+    }
+    store(lo * pc.slots + slot, r0);
+    store(hi * pc.slots + slot, r1);
+}
+
+// Grid-stride: the dispatch may be capped below one thread per item.
+void main() {
+    uint stride = gl_NumWorkGroups.x * 64u;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.threads; i += stride) {
+        butterfly(i);
+    }
+}

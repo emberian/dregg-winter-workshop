@@ -42,6 +42,11 @@ compile() {
 }
 for src in "$root"/shaders/*.comp; do
     name=$(basename "$src" .comp)
+    case "$name" in
+        # The sidecar's prime-field kernels: one module per field (shaders/include/montfp.glsl).
+        sidecar_node) ;;
+        sidecar_*) compile "${name}_fp25519" -DFIELD_FP25519=1; continue ;;
+    esac
     compile "$name"
     case "$name" in
         merkle_leaf|merkle_node) compile "salted_$name" -DTREE_SALTED=1 ;;

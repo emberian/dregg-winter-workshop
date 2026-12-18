@@ -2521,6 +2521,7 @@ dependencies = [
  "dsig-field",
  "dsig-keccak-gkr",
  "dsig-lattice-pcs",
+ "dsig-sidecar",
  "dsig-whir",
 ]
 
