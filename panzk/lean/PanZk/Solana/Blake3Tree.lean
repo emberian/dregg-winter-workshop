@@ -21,6 +21,10 @@ above them.
   taken modulo `2^64` as `compress` reads it, with equal chaining outputs; no property of the
   compression function is assumed):
   - `chunkOutput_binds`: two chunks with equal outputs at one counter are equal;
+  - `part_binds`: a chunk given from its block `k` by a claimed chaining value and its remaining
+    bytes, whose output is a chunk's, holds that chunk's bytes from block `k` and its chaining
+    value after `k` blocks (the binding a suffix opening, hashing a changed chunk only from its
+    first changed block, rests on);
   - `Tree.binds`, `Tree.root_binds`: an opening whose chaining value or output is that of a chunk
     list (an image) opens it: its closed values are the chunk list's subtree chaining values and
     its chunks are the chunks there;
@@ -250,6 +254,100 @@ theorem chunkOutput_binds {c c' : List UInt8} {a : Nat} (h : chunkOutput c a = c
   have q : P.isEmpty = P'.isEmpty := by simpa using startEnd_inj fl
   rcases chunkCv_binds a _ P P' rfl hP hP' q cv with pp | col
   · exact .inl (by rw [← pieces_flatten 63 c, e, pp, bb, ← e', pieces_flatten])
+  · exact .inr col
+
+/-- **A chunk's suffix from a chaining value binds the chunk's prefix.** Full blocks `P1 ++ R`
+from the chunk start and full blocks `Q` from a given chaining value `cv` (not the chunk start)
+with one chaining value after them: `R` and `Q` are equal and `cv` is the chaining value after
+`P1`, or a collision is exhibited. -/
+theorem chunkCv_part_binds (ctr : Nat) (P1 : List (List UInt8)) (hP1 : P1 ≠ []) (cv : W8) :
+    ∀ (n : Nat) (R Q : List (List UInt8)), R.length = n → Q.length = n →
+    (∀ x ∈ R, x.length = 64) → (∀ x ∈ Q, x.length = 64) →
+    chunkCv ctr iv true (P1 ++ R) = chunkCv ctr cv false Q →
+    (R = Q ∧ cv = chunkCv ctr iv true P1) ∨ Collision := by
+  intro n
+  induction n with
+  | zero =>
+    intro R Q hR hQ _ _ h
+    obtain rfl := List.eq_nil_of_length_eq_zero hR
+    obtain rfl := List.eq_nil_of_length_eq_zero hQ
+    simp only [List.append_nil, chunkCv] at h
+    exact .inl ⟨rfl, h.symm⟩
+  | succ n ih =>
+    intro R Q hR hQ hRl hQl h
+    rcases List.eq_nil_or_concat R with rfl | ⟨R', x, rfl⟩
+    · simp at hR
+    rcases List.eq_nil_or_concat Q with rfl | ⟨Q', y, rfl⟩
+    · simp at hQ
+    simp only [List.concat_eq_append] at *
+    rw [← List.append_assoc, chunkCv_snoc, chunkCv_snoc] at h
+    rcases chain_eq h with i | c
+    · simp only [Output.input, Prod.mk.injEq] at i
+      obtain ⟨cvs, blk, _, _, _⟩ := i
+      have xy : x = y := blockWords_inj (by rw [hRl x (by simp), hQl y (by simp)])
+        (by rw [hRl x (by simp)]; exact Nat.le_refl _) blk
+      rcases ih R' Q' (by simp at hR; omega) (by simp at hQ; omega)
+        (fun z hz => hRl z (by simp [hz])) (fun z hz => hQl z (by simp [hz])) cvs with ⟨e, ecv⟩ | c
+      · exact .inl ⟨by rw [e, xy], ecv⟩
+      · exact .inr c
+    · exact .inr c
+
+/-- The first `k` blocks of a byte string of more than `64 k` bytes, and its pieces after them. -/
+theorem pieces_split : ∀ (k : Nat) (l : List UInt8), 64 * k < l.length →
+    pieces 63 l = (List.range k).map (fun i => (l.drop (64 * i)).take 64) ++ pieces 63 (l.drop (64 * k))
+  | 0, l, _ => by simp
+  | k + 1, l, h => by
+    rw [pieces.eq_1, if_neg (by omega), pieces_split k (l.drop 64) (by simp; omega),
+      List.range_succ_eq_map]
+    simp only [List.map_cons, List.map_map, List.cons_append, List.drop_drop, Nat.mul_zero,
+      List.drop_zero, List.cons.injEq, true_and]
+    congr 1
+    · apply List.map_congr_left; intro i _; simp only [Function.comp_apply]; congr 2; omega
+    · congr 2; omega
+
+theorem flatten_len64 (P : List (List UInt8)) (h : ∀ x ∈ P, x.length = 64) :
+    P.flatten.length = 64 * P.length := by
+  rw [List.length_flatten, List.map_congr_left (g := fun _ => 64) h, List.map_const',
+    List.sum_replicate_nat, Nat.mul_comm]
+
+/-- **A chunk given from block `k` by the chaining value before it binds the chunk.** If the
+chunk's output from `cv` and the blocks of `bytes` (not the chunk start) is the output of the
+chunk `c` of as many bytes from block `k` on, then `bytes` are `c`'s bytes from block `k` and `cv`
+is `c`'s chaining value after its first `k` blocks, or a collision is exhibited. -/
+theorem part_binds {c bytes : List UInt8} {cv : W8} {k a : Nat} (hk : 1 ≤ k) (hc : 64 * k < c.length)
+    (hl : bytes.length = c.length - 64 * k) (h : chunkOut cv false a (pieces 63 bytes) = chunkOutput c a) :
+    (c.drop (64 * k) = bytes ∧ cv = chunkCv a iv true ((List.range k).map fun i => (c.drop (64 * i)).take 64)) ∨
+      Collision := by
+  let P1 := (List.range k).map fun i => (c.drop (64 * i)).take 64
+  have hP1 : P1 ≠ [] := by simp [P1]; omega
+  have hP1l : ∀ x ∈ P1, x.length = 64 := by
+    intro x hx
+    obtain ⟨i, hi, rfl⟩ := List.mem_map.1 hx
+    have := List.mem_range.1 hi
+    simp only [List.length_take, List.length_drop]; omega
+  obtain ⟨Q, y, e, hQ, hy⟩ := pieces_snoc 63 (c.drop (64 * k))
+  obtain ⟨Q', y', e', hQ', hy'⟩ := pieces_snoc 63 bytes
+  have split := pieces_split k c hc
+  simp only [chunkOutput, split, e, ← List.append_assoc, chunkOut_snoc] at h
+  rw [e', chunkOut_snoc] at h
+  obtain ⟨cvs, blk, _, len, _⟩ := Output.mk.inj h
+  have hyl : y'.length = y.length := by
+    have := congrArg UInt32.toNat len
+    simp only [UInt32.toNat_ofNat'] at this
+    rwa [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this
+  have yy : y' = y := blockWords_inj hyl (by omega) blk
+  have fB := congrArg List.length (pieces_flatten 63 (c.drop (64 * k)))
+  have fb := congrArg List.length (pieces_flatten 63 bytes)
+  rw [e] at fB
+  rw [e'] at fb
+  simp only [List.flatten_append, List.length_append, List.flatten_cons, List.flatten_nil,
+    List.append_nil, List.length_drop] at fB fb
+  rw [flatten_len64 Q hQ] at fB
+  rw [flatten_len64 Q' hQ'] at fb
+  have ql : Q'.length = Q.length := by omega
+  rcases chunkCv_part_binds a P1 hP1 cv Q.length Q Q' rfl ql hQ hQ' cvs.symm with ⟨qq, ecv⟩ | col
+  · refine .inl ⟨?_, ecv⟩
+    rw [← pieces_flatten 63 (c.drop (64 * k)), e, ← pieces_flatten 63 bytes, e', qq, yy]
   · exact .inr col
 
 /-! ## Subtrees -/
