@@ -88,8 +88,8 @@ open PanZk.Zkvm.CycleBase (ι countOf ext5 carryOf)
 open PanZk.Zkvm.CyclePieces (reading reading_lawful)
 open PanZk.Zkvm.CycleStep (segsOf kindOf ext5_congr withShell withShell_other fixed carries selected select
   fixed_base carried fold lane claimAt quot quot_length lane_eq claim_link carry_link fold_rows merge_rows flag_of
-  treeSel headerDigest header_selected Geo Fresh queried Records Reads fresh_of_bind)
-open PanZk.Zkvm.CycleKeyList (Selects)
+  treeSel headerDigest header_selected Geo Fresh queried Records Reads fresh_of_bind zero_of_bind)
+open PanZk.Zkvm.CycleKeyList (Selects selects_append)
 open PanZk.Zkvm.CycleLanes (HashPort Hashed)
 open Dsig.Sheetpan Dsig.Sheetpan.Gen
 open Dsig.Sheetpan.WorkSound (pinAt)
@@ -387,13 +387,15 @@ def sharedd {A : Type} (e : Experiment A ι) (k : KeyList ι) (play : Play ι) (
     (`CycleStep.fresh_of_bind`).
 
     Hypotheses: `hsel` says the key list's selector coordinates are the
-    tree registration's (`cycle.rs` `Form::hi`, `Form::lo`); `hmul`, `hs0`,
+    tree registration's (`cycle.rs` `Form::hi`, `Form::lo`) after `pre`,
+    which `hpre` places in the key's zero coordinates (`Geo.Below`, as in
+    `CycleStep.step_field`); `hmul`, `hs0`,
     `hlen`, `hports` are what `Program::join_from_lean_wprg` and
     `Program::new` check, `hk` what `Program::repeated` and `work::join`
     check (at least one application), as in `CycleWork.comb_sound`. -/
 theorem fan_field (perm : List UInt64 → List UInt64) {A : Type} (k : KeyList ι) (play : Play ι) (j : JoinKey)
-    (V : A → List (Pending ι × List E) → Prop) (hsel : k.sel = treeSel)
-    (hmul : j.c.mulRows = []) (hs0 : 0 < j.p.stateOut.length)
+    (V : A → List (Pending ι × List E) → Prop) (pre : List ι) (hsel : k.sel = pre ++ treeSel)
+    (hpre : j.geo.Below pre) (hmul : j.c.mulRows = []) (hs0 : 0 < j.p.stateOut.length)
     (hlen : j.p.stateIn.length = 2 * j.p.stateOut.length)
     (hports : ∀ q ∈ j.hs, q.output.length ≤ 17) (hk : 0 < j.y.copies) :
     ∀ tape a f new out, fanShell k play perm j V tape a f new out →
@@ -480,7 +482,9 @@ theorem fan_field (perm : List UInt64 → List UInt64) {A : Type} (k : KeyList �
       refine ⟨?_, hleaf, claimAt (s.line i) Line.fresh, quot (s.line i), quot_length _,
         fun l => lane (s.line i) (Line.horner + l), lane (s.line i) Line.line, rfl, rfl, rows, hfold⟩
       rw [hsel]
-      exact flag
+      exact selects_append pre (fun z hz => zero_of_bind j.geo [j.y.pinWord, j.base, 27, 224, 1, fanKindWord i,
+        fanSizeWord i, fanSlotWord j.fan i + 3, fanSlotWord j.fan i, 220, 221, 0, 7, 14] j.slots rfl rfl
+        (segsOf [s.main i, s.counter, s.line i]) hB z.val (hpre z hz).1 (hpre z hz).2) flag
     -- Each merge's two claims.
     have mlinks : ∀ m < j.fan - 1, claimAt (s.merge m) Line.old = claimAt (s.acc m) Line.out ∧
         claimAt (s.merge m) Line.fresh = claimAt (s.line (m + 1)) Line.out := by
@@ -559,7 +563,8 @@ theorem fan_field (perm : List UInt64 → List UInt64) {A : Type} (k : KeyList �
     `hg` and `hR` are as in `CycleStep.step_field`, for the Join key's
     geometry; the other hypotheses are `fan_field`'s. -/
 theorem join_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι) (play : Play ι)
-    (j : JoinKey) (R : Records A) (hsel : k.sel = treeSel) (hfan : k.fan .closed = j.fan)
+    (j : JoinKey) (R : Records A) (pre : List ι) (hsel : k.sel = pre ++ treeSel) (hpre : j.geo.Below pre)
+    (hfan : k.fan .closed = j.fan)
     (hmul : j.c.mulRows = []) (hs0 : 0 < j.p.stateOut.length)
     (hlen : j.p.stateIn.length = 2 * j.p.stateOut.length)
     (hports : ∀ q ∈ j.hs, q.output.length ≤ 17) (hk : 0 < j.y.copies)
@@ -576,7 +581,7 @@ theorem join_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
   rcases hsh with ⟨-, h⟩ | ⟨hne, -⟩
   case inr => exact absurd rfl hne
   obtain ⟨cs, ss, hcs, htape, hf, hsize, comb, L, hL, hfr, hv⟩ :=
-    fan_field perm k play j _ hsel hmul hs0 hlen hports hk tape a f new out h
+    fan_field perm k play j _ pre hsel hpre hmul hs0 hlen hports hk tape a f new out h
   refine ⟨cs, ss, hcs.trans hfan.symm, htape, hf, hsize, comb, fun q hq => ?_⟩
   have hm : Child.pending k q ∈ L.map Prod.fst := by rw [hL]; exact List.mem_map_of_mem hq
   obtain ⟨p, hp, hpq⟩ := List.mem_map.1 hm
@@ -589,7 +594,8 @@ theorem join_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
     shared-opening key's digest and the shared arity, with `pooled` of all the children in
     place of each child's `pending`. -/
 theorem shared_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι)
-    (play : Play ι) (j : JoinKey) (hsel : k.sel = treeSel) (hfan : k.fan .shared = j.fan)
+    (play : Play ι) (j : JoinKey) (pre : List ι) (hsel : k.sel = pre ++ treeSel) (hpre : j.geo.Below pre)
+    (hfan : k.fan .shared = j.fan)
     (hmul : j.c.mulRows = []) (hs0 : 0 < j.p.stateOut.length)
     (hlen : j.p.stateIn.length = 2 * j.p.stateOut.length)
     (hports : ∀ q ∈ j.hs, q.output.length ≤ 17) (hk : 0 < j.y.copies) :
@@ -604,7 +610,7 @@ theorem shared_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experi
   rcases hsh with ⟨-, h⟩ | ⟨hne, -⟩
   case inr => exact absurd rfl hne
   obtain ⟨cs, ss, hcs, htape, hf, hsize, comb, L, hL, -, hv⟩ :=
-    fan_field perm k play j _ hsel hmul hs0 hlen hports hk tape a f new out h
+    fan_field perm k play j _ pre hsel hpre hmul hs0 hlen hports hk tape a f new out h
   refine ⟨cs, ss, hcs.trans hfan.symm, htape, hf, hsize, comb, ?_⟩
   have : (sharedd e k play perm j).pooled (L.map Prod.fst) a := hv
   rwa [hL] at this
@@ -661,14 +667,18 @@ structure Distinct (k : KeyList ι) : Prop where
 
     Hypotheses: `hd`, that the four key digests differ; `hs`, `hwidth` as
     in `CycleBase.base_field` (`work::base`, `cycle::base_bind`); `hsel`
-    the tree registration's selector coordinates; the Step key's
+    the tree registration's selector coordinates after `pre`, and `hps`,
+    `hp2`, `hp4` that `pre` lies in each key's zero coordinates (`[]` for
+    four keys, one selector for deferred maps); the Step key's
     `hmul`, `hk1`, `hs0`, `hlen`, `hports` as in `CycleStep.step_field`;
     the join program's `jmul`, `js0`, `jlen`, `jports` and the two keys'
     `hk2`, `hk4`, `h2`, `h4` (copies and the registered arities) as in
     `join_field`. -/
 example {A : Type} (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k : KeyList ι)
     (play : Play ι) (b : CycleBase.BaseKey) (sk : CycleStep.StepKey) (t : Tree) (R : Records A) (hd : Distinct k)
-    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (hsel : k.sel = treeSel)
+    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (pre : List ι)
+    (hsel : k.sel = pre ++ treeSel) (hps : sk.geo.Below pre) (hp2 : t.j2.geo.Below pre)
+    (hp4 : t.j4.geo.Below pre)
     (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
     (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
     (jmul : t.j2.c.mulRows = []) (js0 : 0 < t.j2.p.stateOut.length)
@@ -684,11 +694,12 @@ example {A : Type} (perm : List UInt64 → List UInt64) (e : Experiment A ι) (k
     base := base_of_neutral (lift hd.base_shared (lift hd.base_join
       (CycleStep.base_field perm _ k play b sk R _ (fun _ _ => trivial) hs hwidth hd.base_step)))
     step := fun _ => lift hd.step_shared (lift hd.step_join
-      (CycleStep.step_field perm _ k play sk R hsel hmul hk1 hs0 hlen hports hgs hRs))
-    join := fun _ => lift hd.join_shared (join_field perm _ k play t.j2 R hsel h2 jmul js0 jlen jports hk2 hgj hRj)
+      (CycleStep.step_field perm _ k play sk R pre hsel hps hmul hk1 hs0 hlen hports hgs hRs))
+    join := fun _ => lift hd.join_shared (join_field perm _ k play t.j2 R pre hsel hp2 h2 jmul js0 jlen jports hk2
+      hgj hRj)
     shared := fun _ => by
       rw [← t.same_J perm]
-      exact shared_field perm _ k play t.j4 hsel h4 (by rw [t.same_c]; exact jmul) (by rw [t.same_p]; exact js0)
+      exact shared_field perm _ k play t.j4 pre hsel hp4 h4 (by rw [t.same_c]; exact jmul) (by rw [t.same_p]; exact js0)
         (by rw [t.same_p]; exact jlen) (by rw [t.same_hs]; exact jports) hk4 }
 
 #assert_std_axioms placed_range links_of merges_of fan_field join_field shared_field

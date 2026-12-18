@@ -292,7 +292,8 @@ theorem chain_reaches {G : Combine} (perm : List UInt64 → List UInt64) (V : Pa
 theorem tree_residual (perm : List UInt64 → List UInt64) (e : Experiment A ι) (V : Parts A ι Q)
     (k : KeyList ι) (play : Play ι) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey)
     (t : CycleJoin.Tree) (hd : CycleJoin.Distinct k) (hst : ∀ s, b.Allows perm s → St s)
-    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (hsel : k.sel = CycleStep.treeSel)
+    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (pre : List ι)
+    (hsel : k.sel = pre ++ CycleStep.treeSel) (hps : sk.geo.Below pre) (hp2 : t.j2.geo.Below pre) (hp4 : t.j4.geo.Below pre)
     (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
     (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
     (jmul : t.j2.c.mulRows = []) (js0 : 0 < t.j2.p.stateOut.length)
@@ -311,7 +312,7 @@ theorem tree_residual (perm : List UInt64 → List UInt64) (e : Experiment A ι)
     Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (t.j2.J perm) (leafDigest perm)
       (stepDigest perm) (joinDigest perm) k play
       (CycleJoin.treeExp perm (e.verifying V.verifier) k play St b sk t V.records) :=
-  PanZk.Zkvm.CycleResolve.tree_residual perm e V.verifier k play St b sk t V.records hd hst hs hwidth hsel hmul hk1
+  PanZk.Zkvm.CycleResolve.tree_residual perm e V.verifier k play St b sk t V.records hd hst hs hwidth pre hsel hps hp2 hp4 hmul hk1
     hs0 hlen hports jmul js0 jlen jports hk2 hk4 h2 h4 (hgs ▸ hg) (hgj ▸ hg) (hgs ▸ V.reads hg)
     (hgj ▸ V.reads hg) (split k V hreg) ext r2
 

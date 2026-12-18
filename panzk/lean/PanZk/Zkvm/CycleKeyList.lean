@@ -155,7 +155,17 @@ theorem selects_two (x : ι → E) (lo hi : ι) (k : Nat) (hk : k < 4)
   · exact .inr ⟨by simpa using hh, 0, rfl, .inl ⟨by simpa using hl, rfl⟩⟩
   · exact .inr ⟨by simpa using hh, 1, rfl, .inr ⟨by simpa using hl, 0, rfl, rfl⟩⟩
 
+/-- **Zero selectors in front.** A point whose coordinates `pre` are zero selects over
+`pre ++ sel` what it selects over `sel`: a tree registration whose key list has a third
+selector, set to zero at every fresh point, selects each of its four keys by the same two bits,
+and its deferred maps (indices `2 ^ sel.length` and up) are selected by no fresh point. -/
+theorem selects_append {x : ι → E} {sel : List ι} {k : Nat} :
+    ∀ (pre : List ι), (∀ z ∈ pre, x z = 0) → Selects sel x k → Selects (pre ++ sel) x k
+  | [], _, h => h
+  | z :: pre, hz, h => .inl ⟨hz z List.mem_cons_self,
+      selects_append pre (fun y hy => hz y (List.mem_cons_of_mem _ hy)) h⟩
+
 #assert_std_axioms select_at Selects.lt selects_zero select_degree KeyList.at_index KeyList.maps_at
-  KeyList.degree selects_one selects_two
+  KeyList.degree selects_one selects_two selects_append
 
 end PanZk.Zkvm.CycleKeyList
