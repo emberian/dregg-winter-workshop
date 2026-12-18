@@ -21,8 +21,8 @@ name = "dsig"
 path = "../../dsig-v2/lean"
 
 # Cuts a guest's run into lifted segments and writes each segment's ARXP program and the plan that
-# links them: `rv-arx whole PROGRAM.elf OUTDIR [--unroll K]` (RvLift.Arx.expand, proved by
-# RvLift.Arx.plan_sound).
+# links them: `rv-arx whole PROGRAM.elf OUTDIR [--unroll K]` (Tier.expand of RvLift.Arx.liftTier,
+# proved by RvLift.Arx.plan_sound; the receiver's theorem is RvLift.Arx.whole_received).
 [[lean_exe]]
 name = "rv-arx"
 root = "RvArxMain"
