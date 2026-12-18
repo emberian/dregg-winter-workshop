@@ -1,4 +1,5 @@
 import RvLift.Isa.StepLemmas
+import RvLift.Isa.Sem
 import RvLift.Arx.Bits
 import Dsig.Compiler.ArxReloc
 
@@ -44,7 +45,12 @@ A loop body unrolled `k` times whose counter counts down by one checks its exit 
 times. Instructions the lifter does not take (variable shifts, signed comparisons, other
 loads and stores, products, `ecall`) end it: `lift` returns `none`.
 
-`RvLift.Arx.Sound` proves that the program's values are the machine's.
+An instruction is lifted from its meaning (`RvLift.Isa.sem`): `Term.sym` evaluates each of its
+terms over the lifter's values (operators by `Op1.sym` / `Op2.sym`, the per-operator domain functions;
+loads through `St.bytesAt`), and `St.liftSem` writes the result, the store and the continuation.
+`liftCore` is `St.liftSem` of the meaning; the operand forcing (`St.forceRegs`) and the lazy
+forms (`St.lazy`) stay in front of it. `RvLift.Arx.Sound` proves that the program's values are
+the machine's.
 -/
 
 namespace RvLift.Arx
@@ -77,13 +83,6 @@ inductive Src where
   | reg (r : Reg)
   | mem (a : Word)
   deriving DecidableEq, Repr, Inhabited
-
-def _root_.RvLift.Isa.SWidth.bytes : SWidth → Nat
-  | .sb => 1 | .sh => 2 | .sw => 4 | .sd => 8
-
-/-- The store width of a load. -/
-def _root_.RvLift.Isa.LOp.width : LOp → SWidth
-  | .lb | .lbu => .sb | .lh | .lhu => .sh | .lw | .lwu => .sw | .ld => .sd
 
 /-- The value a load writes to `rd` from the bytes it read, zero-extended to `x`. -/
 def _root_.RvLift.Isa.LOp.ext : LOp → Word → Word
@@ -367,55 +366,50 @@ def St.writeOut (cfg : Cfg) : St → Word → Nat → Option St
   | σ, _, 0 => some σ
   | σ, a, n + 1 => (σ.outByte cfg a).bind fun σ => σ.writeOut cfg (a + 1) n
 
-/-- An instruction that writes `rd` and falls through (an integer operation, `lui`, `auipc`):
-`rd` and the lifted value. `none` for every other instruction and for operations the lifter does
-not take. -/
-def St.alu (σ : St) : Instr → Option (Reg × B × Sym)
-  | .rtype op rd rs1 rs2 =>
-    let x := σ.rd rs1
-    let y := σ.rd rs2
-    (match op with
-      | .add => σ.b.add x y
-      | .sub => σ.b.sub x y
-      | .xor => σ.b.xor x y
-      | .or => σ.b.or x y
-      | .and => σ.b.and x y
-      | .sltu => σ.b.ltu x y
-      | _ => none).map fun p => (rd, p)
-  | .itype op rd rs1 imm =>
-    let x := σ.rd rs1
+/-! ## The operators over the lifter's values
+
+The lifter's value for an operator's result, from its operands' (`RvLift.Isa.Op1`, `Op2`: the
+operator nodes of an instruction's meaning). `none` for operators the lifter does not take. -/
+
+def _root_.RvLift.Isa.Op1.sym (b : B) : Op1 → Sym → Option (B × Sym)
+  | .i op imm, x =>
     let c : Sym := .const (imm.signExtend 64)
-    (match op with
-      | .addi => σ.b.add x c
-      | .xori => σ.b.xor x c
-      | .ori => σ.b.or x c
-      | .andi => σ.b.and x c
-      | .sltiu => σ.b.ltu x c
-      | .slti => none).map fun p => (rd, p)
-  | .shiftiop op rd rs1 sh =>
-    let x := σ.rd rs1
-    (match op with
-      | .slli => σ.b.shl sh.toNat x
-      | .srli => σ.b.shr sh.toNat x
-      | .srai => σ.b.sar sh.toNat x).map fun p => (rd, p)
-  | .rtypew op rd rs1 rs2 =>
-    let x := σ.rd rs1
-    let y := σ.rd rs2
-    (match op with
-      | .addw => (σ.b.add x y).bind fun p => p.1.shlSar 0 0 p.2
-      | .subw => (σ.b.sub x y).bind fun p => p.1.shlSar 0 0 p.2
-      | _ => none).map fun p => (rd, p)
-  | .shiftiwop op rd rs1 sh =>
-    let x := σ.rd rs1
-    (match op with
-      | .slli => σ.b.shlSar sh.toNat 0 x
-      | .srli => if sh.toNat = 0 then σ.b.shlSar 0 0 x else σ.b.shlShr sh.toNat x
-      | .srai => σ.b.shlSar 0 sh.toNat x).map fun p => (rd, p)
-  | .addiw rd rs1 imm =>
-    ((σ.b.add (σ.rd rs1) (.const (imm.signExtend 64))).bind fun p => p.1.shlSar 0 0 p.2).map fun p => (rd, p)
-  | .utype .lui rd imm => some (rd, σ.b, .const (uimm imm))
-  | .utype .auipc rd imm => some (rd, σ.b, .const (σ.pc + uimm imm))
-  | _ => none
+    match op with
+    | .addi => b.add x c
+    | .xori => b.xor x c
+    | .ori => b.or x c
+    | .andi => b.and x c
+    | .sltiu => b.ltu x c
+    | .slti => none
+  | .s op sh, x =>
+    match op with
+    | .slli => b.shl sh.toNat x
+    | .srli => b.shr sh.toNat x
+    | .srai => b.sar sh.toNat x
+  | .sw op sh, x =>
+    match op with
+    | .slli => b.shlSar sh.toNat 0 x
+    | .srli => if sh.toNat = 0 then b.shlSar 0 0 x else b.shlShr sh.toNat x
+    | .srai => b.shlSar 0 sh.toNat x
+  | .addiw imm, x => (b.add x (.const (imm.signExtend 64))).bind fun p => p.1.shlSar 0 0 p.2
+
+def _root_.RvLift.Isa.Op2.sym (b : B) : Op2 → Sym → Sym → Option (B × Sym)
+  | .r op, x, y =>
+    match op with
+    | .add => b.add x y
+    | .sub => b.sub x y
+    | .xor => b.xor x y
+    | .or => b.or x y
+    | .and => b.and x y
+    | .sltu => b.ltu x y
+    | _ => none
+  | .rw op, x, y =>
+    match op with
+    | .addw => (b.add x y).bind fun p => p.1.shlSar 0 0 p.2
+    | .subw => (b.sub x y).bind fun p => p.1.shlSar 0 0 p.2
+    | _ => none
+  | .m _, _, _ => none
+  | .mw _, _, _ => none
 
 /-- Write `rd`, then go to `pc'`. -/
 def St.wrTo (σ : St) (rd : Reg) (b : B) (y : Sym) (pc' : Word) : St :=
@@ -435,59 +429,100 @@ def St.branchTo (σ : St) (p : B × Sym) (pc' : Word) : Option St :=
   | .reg r _ => some { σ with b := p.1, pc := pc', conds := σ.conds.push r }
   | _ => none
 
-/-- A conditional branch taken (`d`) or not: its condition register, or nothing when the
-condition is a constant that goes that way. -/
-def St.branch (σ : St) (op : BOp) (rs1 rs2 : Reg) (imm : BitVec 13) (d : Bool) : Option St :=
-  if d && !aligned4 (σ.pc + imm.signExtend 64) then none else
-  (σ.b.dirCond op (σ.rd rs1) (σ.rd rs2) d).bind fun p =>
-    σ.branchTo p (if d then σ.pc + imm.signExtend 64 else σ.pc + 4)
+/-! ## One instruction, from its meaning -/
 
-/-- An instruction's effect on the lifter's state, and the directions left, with every operand
-written (`St.forceRegs`). -/
-def liftCore (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
-  match i with
-  | .jal rd imm =>
-    if aligned4 (σ.pc + imm.signExtend 64) then
-      some (σ.wrTo rd σ.b (.const (σ.pc + 4)) (σ.pc + imm.signExtend 64), dirs)
+/-- **A term's value in the lifter**: registers and the pc as the lifter holds them, operators by
+`Op1.sym` / `Op2.sym`, a load at a constant address through the stores and read-only bytes
+(`St.bytesAt`). The state changes only in its ops and read-only reads. -/
+def _root_.RvLift.Isa.Term.sym (cfg : Cfg) : Term → St → Option (St × Sym)
+  | .reg r, σ => some (σ, σ.rd r)
+  | .pc, σ => some (σ, .const σ.pc)
+  | .imm c, σ => some (σ, .const c)
+  | .un f a, σ => (a.sym cfg σ).bind fun p =>
+      (f.sym p.1.b p.2).map fun q => ({ p.1 with b := q.1 }, q.2)
+  | .bin f a c, σ => (a.sym cfg σ).bind fun p => (c.sym cfg p.1).bind fun p' =>
+      (f.sym p'.1.b p.2 p'.2).map fun q => ({ p'.1 with b := q.1 }, q.2)
+  | .load op a, σ => (a.sym cfg σ).bind fun p =>
+      match p.2 with
+      | .const addr => (p.1.bytesAt cfg addr op.width.bytes).bind fun r =>
+          ((r.1.b.shr (8 * r.2.2) r.2.1).bind fun q => q.1.ext op q.2).map fun q => ({ r.1 with b := q.1 }, q.2)
+      | _ => none
+
+/-- The written register and value of a meaning, in the lifter. -/
+def St.writeSym (cfg : Cfg) (m : Sem) (σ : St) : Option (St × Option (Reg × Sym)) :=
+  match m.write with
+  | some (rd, t) => (t.sym cfg σ).map fun p => (p.1, some (rd, p.2))
+  | none => some (σ, none)
+
+/-- The store record of a meaning, in the lifter: its address must be a constant. -/
+def St.storeSym (cfg : Cfg) (m : Sem) (σ : St) : Option (St × Option (Rec Sym)) :=
+  match m.store with
+  | some (wd, a, v) => (a.sym cfg σ).bind fun q =>
+      match q.2 with
+      | .const addr => (v.sym cfg q.1).map fun r => (r.1, some ⟨addr, wd, r.2⟩)
+      | _ => none
+  | none => some (σ, none)
+
+/-- The written value and the store record of a meaning, in the lifter. -/
+def St.effects (cfg : Cfg) (m : Sem) (σ : St) : Option (St × Option (Reg × Sym) × Option (Rec Sym)) :=
+  (σ.writeSym cfg m).bind fun p => (p.1.storeSym cfg m).map fun q => (q.1, p.2, q.2)
+
+/-- A store record appended to the log, dropping the records it covers. -/
+def St.storeRec (σ : St) : Option (Rec Sym) → St
+  | some r => { σ with log := σ.log.filter (fun r' : Rec Sym => !r'.within r) ++ [r] }
+  | none => σ
+
+/-- The store, the register write, then the pc. -/
+def St.commit (σ : St) (w : Option (Reg × Sym)) (r : Option (Rec Sym)) (pc' : Word) : St :=
+  match w with
+  | some (rd, y) => { (σ.storeRec r).set rd y with pc := pc' }
+  | none => { σ.storeRec r with pc := pc' }
+
+/-- The environment call: a marker does nothing; a `write` of constant arguments appends the bytes
+it names to the output. -/
+def St.liftEcall (cfg : Cfg) (σ : St) (dirs : List Bool) : Option (St × List Bool) :=
+  match σ.rd ABI.regA7 with
+  | .const k =>
+    if k = ABI.callMarker then some ({ σ with pc := σ.pc + 4 }, dirs)
+    else if k = ABI.callWrite then
+      match σ.rd ABI.regA0, σ.rd ABI.regA1, σ.rd ABI.regA2 with
+      | .const f, .const a, .const n =>
+        if f = 1 ∧ n.toNat ≤ 4096 then
+          (σ.writeOut cfg a n.toNat).map fun σ' => ({ σ' with pc := σ.pc + 4 }, dirs)
+        else none
+      | _, _, _ => none
     else none
-  | .jalr rd rs1 imm =>
-    match σ.rd rs1 with
-    | .const c =>
-      if aligned4 ((c + imm.signExtend 64) &&& ~~~1) then
-        some (σ.wrTo rd σ.b (.const (σ.pc + 4)) ((c + imm.signExtend 64) &&& ~~~1), dirs)
-      else none
-    | _ => none
-  | .branch op rs1 rs2 imm =>
+  | _ => none
+
+/-- **A meaning's effect on the lifter's state**, and the directions left: its written value and
+store (`St.effects`), then its continuation. A jump's target must be a constant; a conditional
+branch takes the next direction, its condition becomes a condition register (`St.branchTo`), and
+its target must be a constant, aligned when taken. -/
+def St.liftSem (cfg : Cfg) (σ : St) (m : Sem) (dirs : List Bool) : Option (St × List Bool) :=
+  match m.next with
+  | .ecall => σ.liftEcall cfg dirs
+  | .ebreak => none
+  | .fall => (σ.effects cfg m).map fun e => (e.1.commit e.2.1 e.2.2 (σ.pc + 4), dirs)
+  | .jump t => (σ.effects cfg m).bind fun e => (t.sym cfg e.1).bind fun p =>
+      match p.2 with
+      | .const v => if aligned4 v then some (p.1.commit e.2.1 e.2.2 v, dirs) else none
+      | _ => none
+  | .branch op a b t =>
     match dirs with
     | [] => none
-    | d :: dirs' => (σ.branch op rs1 rs2 imm d).map fun σ' => (σ', dirs')
-  | .load op rd rs1 imm =>
-    match σ.rd rs1 with
-    | .const c =>
-      (σ.bytesAt cfg (c + imm.signExtend 64) op.width.bytes).bind fun (σ1, y, d) =>
-        ((σ1.b.shr (8 * d) y).bind fun p => p.1.ext op p.2).map fun p => (σ1.wr rd p.1 p.2, dirs)
-    | _ => none
-  | .store w rs1 rs2 imm =>
-    match σ.rd rs1 with
-    | .const c =>
-      let r : Rec Sym := ⟨c + imm.signExtend 64, w, σ.rd rs2⟩
-      some ({ σ with log := σ.log.filter (fun r' => !r'.within r) ++ [r], pc := σ.pc + 4 }, dirs)
-    | _ => none
-  | .ecall =>
-    match σ.rd ABI.regA7 with
-    | .const k =>
-      if k = ABI.callMarker then some ({ σ with pc := σ.pc + 4 }, dirs)
-      else if k = ABI.callWrite then
-        match σ.rd ABI.regA0, σ.rd ABI.regA1, σ.rd ABI.regA2 with
-        | .const f, .const a, .const n =>
-          if f = 1 ∧ n.toNat ≤ 4096 then
-            (σ.writeOut cfg a n.toNat).map fun σ' => ({ σ' with pc := σ.pc + 4 }, dirs)
-          else none
-        | _, _, _ => none
-      else none
-    | _ => none
-  | .fence => some ({ σ with pc := σ.pc + 4 }, dirs)
-  | _ => (σ.alu i).map fun (rd, b, y) => (σ.wr rd b y, dirs)
+    | d :: dirs' => (σ.effects cfg m).bind fun e => (a.sym cfg e.1).bind fun pa =>
+        (b.sym cfg pa.1).bind fun pb => (t.sym cfg pb.1).bind fun pt =>
+          match pt.2 with
+          | .const v =>
+            if d && !aligned4 v then none
+            else (pt.1.b.dirCond op pa.2 pb.2 d).bind fun q =>
+              ((pt.1.commit e.2.1 e.2.2 σ.pc).branchTo q (if d then v else σ.pc + 4)).map fun σ' => (σ', dirs')
+          | _ => none
+
+/-- An instruction's effect on the lifter's state, and the directions left: its meaning's
+(`St.liftSem` of `RvLift.Isa.sem i`). Every operand is written (`St.forceRegs`) before. -/
+def liftCore (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
+  σ.liftSem cfg (sem i) dirs
 
 /-! ## Constants added lazily, conditions checked late -/
 
@@ -516,11 +551,8 @@ def St.forceLog (σ : St) : Nat → Nat → Option St
     | some e => (σ.force e.y).bind fun σ' => σ'.forceLog n (k + 1)
     | none => some σ
 
-/-- Registers an instruction reads. -/
-def instrReads : Instr → List Reg
-  | .rtype _ _ a b | .rtypew _ _ a b | .branch _ a b _ | .store _ a b _ | .mul _ _ a b | .mulw _ _ a b => [a, b]
-  | .itype _ _ a _ | .shiftiop _ _ a _ | .shiftiwop _ _ a _ | .addiw _ a _ | .jalr _ a _ | .load _ _ a _ => [a]
-  | _ => []
+/-- Registers an instruction reads: its meaning's (`RvLift.Isa.Sem.readRegs`). -/
+def instrReads (i : Instr) : List Reg := (sem i).readRegs
 
 /-! ## Loads from a read-only table at a computed address -/
 
