@@ -25,6 +25,9 @@ byte-compatible with the Rust that writes `ZKU1` (`dsig-slab/src/zk.rs`).
 * `duplexRun(uint256[])`: the word duplex Fiat–Shamir transcript (`dsig_field::Duplex`,
   `BinTranscript`, `Dsig.Emit.Duplex`): op `w < 2^64` absorbs `w`, `2^64` draws a word, `2^64 + 1`
   aligns; returns the drawn words.
+* `chainRun(uint256[])`: the same op words on the word transcript of a chain-bound proof, the
+  native Keccak-256 hash chain (`Dsig.Emit.KeccakChain`, `BinPcsVerify.Transcript.chain`): a block
+  of eight drawn words costs two `KECCAK256` over the frame instead of a software permutation.
 * `gf64Mul(uint256,uint256)`: `GF(2^64) = GF(2)[X] / (X^64 + X^4 + X^3 + X + 1)`
   (`GF2_64::mul`, `Dsig.BinField.GF64.rmul`). The carryless product is five residue classes of
   bit positions mod 5 multiplied with `MUL` (at most 13 terms meet at a position, so carries stay
