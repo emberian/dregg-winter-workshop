@@ -244,6 +244,21 @@ theorem indexWAt_eq (rJ rI sides : List F) (hp : PointC (env := env) rJ rI sides
   simp only [blockAt, hA]
   rw [templAt_length, templ_rows_sum env.w _ _ _ (fun c hc => templOk_entries hT0 c hc)]
   unfold indexWAt
+  have ekind : ∀ k : UInt64, k.toNat < wd env.w (wd env.w 6 + 5 * b + 2) →
+      (rd (Model env) (rd (Model env) (r + 3) + 3 * k)).toNat = wd env.w (wd env.w (wd env.w 6 + 5 * b + 3) + 3 * k.toNat) :=
+    fun k hk => rd_toNat _ _ (by
+      have := hB.2.2.1; have := hB.2.1
+      simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, hoR]; omega)
+  rw [loopWhile_eq _ _ _ _ _ fun j k hjk hk hpk => ?_]
+  rotate_left
+  · have hk' : k.toNat < wd env.w (wd env.w 6 + 5 * b + 2) := by rw [← hnR]; exact UInt64.lt_iff_toNat_lt.1 hk
+    have hj' := UInt64.le_iff_toNat_le.1 hjk
+    have hle := WordsOk.kind_le hw hb hj' hk'
+    have h1 := (hB.2.2.2.2.2 j.toNat (by omega)).1
+    rw [beq_iff_eq] at hpk ⊢
+    have ek := ekind k hk'
+    rw [hpk] at ek
+    exact UInt64.toNat_inj.mp (by rw [ekind j (by omega)]; simp only [UInt64.reduceToNat] at ek ⊢; omega)
   rw [loop_eq, hnR]
   suffices h : ∀ m, m ≤ wd env.w (wd env.w 6 + 5 * b + 2) →
       (List.range m).foldl (fun acc k =>

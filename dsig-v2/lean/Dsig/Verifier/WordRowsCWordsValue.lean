@@ -8,7 +8,7 @@ for the system below, it writes exactly `lit`. Here `decode` reads `lit` back as
 written out in `WordRowsSpec` terms, `WordsOk` holds of it, and the compiled `wordsOk` accepts it.
 
 This is a check of one value: it ties the Rust writer to Lean's reading at one system, two flat
-rows and a block of two instances with an affine and an index reference, over the shifts
+rows and a block of two instances with an affine and an index reference (written index first), over the shifts
 `Id`, `Sll 3`, `Srl 4` and `Rotr64 7` (packed `0`, `769`, `1026`, `1797`). Nothing here says the
 writer is right for every system; that needs the writer generated from Lean. -/
 
@@ -25,21 +25,22 @@ def lit : List UInt64 :=
    0, 1, 2, 2, 3, 3, 4,
    1, 0, 2, 1, 0, 3, 3, 0,
    2, 9, 2, 42, 48,
-   0, 1, 2, 1, 0, 0,
+   1, 0, 0, 0, 1, 2,
    1, 52, 55, 58,
    0, 0, 1,
    0, 1, 2,
-   0, 0, 2, 0, 1, 0]
+   0, 1, 0, 0, 0, 2]
 
 /-- Word `i` of `lit`, zero past it (`Arena::word`). -/
 def w (i : UInt64) : UInt64 := lit.getD i.toNat 0
 
 /-- The test's system as `WordRowsSpec` writes it: each side its constant and its terms, a term
-a word (in the block's template, a code) and a packed shift. -/
+a word (in the block's template, a code) and a packed shift. The writer numbers the block's
+`.index` reference first, so the test's code `1` is code `0` here and its code `0` is code `1`. -/
 def sys : WordSys where
   wordCount := 4
   flat := [⟨⟨5, [(1, 0)]⟩, ⟨0, [(2, 769)]⟩, ⟨0, []⟩⟩, ⟨⟨0, [(0, 1797)]⟩, ⟨255, []⟩, ⟨0, [(3, 0)]⟩⟩]
-  blocks := [⟨2, 9, [.affine 1 2, .index], [⟨⟨0, [(0, 1026)]⟩, ⟨0, [(1, 0)]⟩, ⟨1, []⟩⟩]⟩]
+  blocks := [⟨2, 9, [.index, .affine 1 2], [⟨⟨0, [(1, 1026)]⟩, ⟨0, [(0, 0)]⟩, ⟨1, []⟩⟩]⟩]
 
 #guard decode w = sys
 #guard decide (WordsOk w)
@@ -67,5 +68,32 @@ instance : WordRowsC.Ops Lit Unit where
 #guard WordRowsC.rowVarsOf Lit == 2
 #guard WordRowsC.wordVarsOf Lit == 2
 #guard WordRowsC.lanesOf Lit == 0
+
+/-- The same system with the affine reference numbered first (its refs and its template's groups
+swapped), as the Rust test writes it by hand. -/
+def affineFirst : List UInt64 :=
+  (lit.take 42) ++ [0, 1, 2, 1, 0, 0] ++ ((lit.drop 48).take 10) ++ [0, 0, 2, 0, 1, 0]
+
+/-- Those words, as `Lit` is `lit`. -/
+def AffineFirst : Type := Unit
+
+instance : WordRowsC.Ops AffineFirst Unit where
+  mul _ _ := ()
+  add _ _ := ()
+  zero := ()
+  one := ()
+  coord _ := ()
+  eq _ _ _ := ()
+  word i := affineFirst.getD i.toNat 0
+  push t _ := t
+  get _ _ := ()
+  len _ := 0
+  isZero _ := true
+  addEqMul _ _ _ _ _ := ()
+  strideSum t _ _ _ _ _ _ _ := t
+
+#guard affineFirst.length == lit.length
+#guard !WordRowsC.wordsOk AffineFirst
+#guard !decide (WordsOk fun i => affineFirst.getD i.toNat 0)
 
 end Dsig.Verifier.WordRowsCWordsValue

@@ -197,10 +197,11 @@ fn push_table(out: &mut Vec<u64>, consts: &[[u64; 3]], row_offs: &[u32], terms: 
 
 /// A block's template in the layout `WordRowsC`'s module doc fixes: `[n, oC, oG, oE]`, the
 /// constants, the `codes + 1` group offsets, then the entries code by code, each its row, its side
-/// and its shift's index (within a code in row, side and term order). A template with a term whose
-/// code names no reference (which `WordSystem::validate` refuses) is written with `2^40` rows,
-/// which the compiled `wordsOk` refuses, so such a system fails the evaluation.
-fn push_template(out: &mut Vec<u64>, blk: &crate::word_ops::UniformWordBlock, ops: &[u32]) -> u64 {
+/// and its shift's index (within a code in row, side and term order); the block's code `c` is
+/// written as `code[c]`. A template with a term whose code names no reference (which
+/// `WordSystem::validate` refuses) is written with `2^40` rows, which the compiled `wordsOk`
+/// refuses, so such a system fails the evaluation.
+fn push_template(out: &mut Vec<u64>, blk: &crate::word_ops::UniformWordBlock, code: &[usize], ops: &[u32]) -> u64 {
     let a = out.len();
     let n = blk.consts.len();
     let codes = blk.refs.len();
@@ -213,7 +214,7 @@ fn push_template(out: &mut Vec<u64>, blk: &crate::word_ops::UniformWordBlock, op
     out.extend(blk.consts.iter().flatten().copied());
     let mut starts = vec![0usize; codes + 1];
     for (_, t) in terms().filter(|(_, t)| (t.word_idx as usize) < codes) {
-        starts[t.word_idx as usize + 1] += 1;
+        starts[code[t.word_idx as usize] + 1] += 1;
     }
     for c in 0..codes {
         starts[c + 1] += starts[c];
@@ -226,8 +227,9 @@ fn push_template(out: &mut Vec<u64>, blk: &crate::word_ops::UniformWordBlock, op
     let mut next = starts;
     for (k, t) in terms().filter(|(_, t)| (t.word_idx as usize) < codes) {
         let o = ops.binary_search(&t.op).expect("every shift is listed");
-        let e = base + 3 * next[t.word_idx as usize];
-        next[t.word_idx as usize] += 1;
+        let c = code[t.word_idx as usize];
+        let e = base + 3 * next[c];
+        next[c] += 1;
         out[e..e + 3].copy_from_slice(&[(k / 3) as u64, (k % 3) as u64, o as u64]);
     }
     a as u64
@@ -235,7 +237,10 @@ fn push_template(out: &mut Vec<u64>, blk: &crate::word_ops::UniformWordBlock, op
 
 /// The words of a word system with `lanes` lane variables (word `7`; `0` for the evaluator and
 /// `crate::word_ops::WordAndCo`), in the layout of `WordRowsC`'s module doc: what the compiled
-/// code reads through `wr_word`.
+/// code reads through `wr_word`. A block's codes are renumbered with its `.index` refs first, in
+/// the refs and the template alike (the compiled `wordsOk` refuses another order, and the
+/// constant offset's scan of the `.index` codes stops at the first affine one); a consistent
+/// renaming of a block's codes leaves every weight unchanged.
 pub(crate) fn words(sys: &WordSystem, lanes: usize) -> Vec<u64> {
     let mut ops: Vec<u32> = sys.terms.iter().chain(sys.blocks.iter().flat_map(|b| b.terms.iter())).map(|t| t.op).collect();
     ops.sort_unstable();
@@ -249,14 +254,20 @@ pub(crate) fn words(sys: &WordSystem, lanes: usize) -> Vec<u64> {
     let records = out.len();
     out.resize(records + 5 * sys.blocks.len(), 0);
     for (b, blk) in sys.blocks.iter().enumerate() {
+        let is_index = |c: &usize| matches!(blk.refs[*c], WordBlockRef::Index);
+        let order: Vec<usize> = (0..blk.refs.len()).filter(is_index).chain((0..blk.refs.len()).filter(|c| !is_index(c))).collect();
+        let mut code = vec![0; blk.refs.len()];
+        for (new, &old) in order.iter().enumerate() {
+            code[old] = new;
+        }
         let o_refs = out.len();
-        for rf in &blk.refs {
-            out.extend(match *rf {
+        for &c in &order {
+            out.extend(match blk.refs[c] {
                 WordBlockRef::Affine { off, stride } => [0, off as u64, stride as u64],
                 WordBlockRef::Index => [1, 0, 0],
             });
         }
-        let table = push_template(&mut out, blk, &ops);
+        let table = push_template(&mut out, blk, &code, &ops);
         let r = records + 5 * b;
         out[r..r + 5].copy_from_slice(&[blk.count as u64, blk.idx_base as u64, blk.refs.len() as u64, o_refs as u64, table]);
     }
@@ -453,7 +464,8 @@ mod tests {
     }
 
     /// The words of one small system: two flat rows and a block of two instances with an affine
-    /// and an index reference, over the shifts `Id`, `Sll(3)`, `Srl(4)` and `Rotr64(7)`.
+    /// and an index reference (written index first, as code `0`), over the shifts `Id`, `Sll(3)`,
+    /// `Srl(4)` and `Rotr64(7)`.
     /// `Dsig.Verifier.WordRowsCWordsValue` holds the same literal and checks that `decode` reads it
     /// back as this system and that the compiled `wordsOk` accepts it: a check of one value.
     #[test]
@@ -475,15 +487,24 @@ mod tests {
             0, 1, 2, 2, 3, 3, 4,
             1, 0, 2, 1, 0, 3, 3, 0,
             2, 9, 2, 42, 48,
-            0, 1, 2, 1, 0, 0,
+            1, 0, 0, 0, 1, 2,
             1, 52, 55, 58,
             0, 0, 1,
             0, 1, 2,
-            0, 0, 2, 0, 1, 0,
+            0, 1, 0, 0, 0, 2,
         ];
         assert_eq!(words(&sys, 0), lit);
         let ev = WordRowsEval::new(&sys).expect("placed");
         assert_eq!((ev.row_vars(), ev.word_vars()), (2, 2));
+        // The same system with its affine reference numbered first: the compiled `wordsOk`
+        // refuses the order (`WordRowsCWordsValue.affineFirst` is these words).
+        let mut affine_first = lit;
+        affine_first[42..48].copy_from_slice(&[0, 1, 2, 1, 0, 0]);
+        affine_first[58..64].copy_from_slice(&[0, 0, 2, 0, 1, 0]);
+        let mut arena = Arena::for_statement(affine_first.to_vec());
+        arena.reset([]);
+        // SAFETY: as in `WordRowsEval::new`.
+        assert_eq!(call(&mut arena, |cx| u64::from(unsafe { wr_words_ok(cx) })), 0);
     }
 
     /// A template term whose code names no reference of its block (a system `validate` refuses)

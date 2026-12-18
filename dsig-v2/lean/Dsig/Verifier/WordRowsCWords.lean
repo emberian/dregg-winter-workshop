@@ -133,7 +133,9 @@ instance (w : UInt64 → UInt64) (nOps N a n : Nat) : Decidable (TemplOk w nOps 
 /-- What makes the code's index arithmetic exact, and the word and code bounds of
 `WordSystem::validate`: flat terms read words below `wordCount` (word `0`), template entries lie in
 their template's rows and sides (a template's codes are its references by construction), and an `.affine off stride` reference of a block with instances reads
-words below `wordCount` in its last instance. `WordsOk.ok` turns it into `WordSys.ok`. -/
+words below `wordCount` in its last instance. `WordsOk.ok` turns it into `WordSys.ok`. A block's
+reference kinds do not increase (its `.index` references come first), so a scan of the `.index`
+codes stops at the first affine one (`WordRowsC.indexWAt`, `WordsOk.kind_le`). -/
 def WordsOk (w : UInt64 → UInt64) : Prop :=
   wd w 1 < 2 ^ 40 ∧ wd w 3 < 2 ^ 40 ∧ wd w 4 < 2 ^ 40 ∧ wd w 6 < 2 ^ 40 ∧
   TableOk w (wd w 1) (wd w 0) (wd w 5) (wd w 2) ∧
@@ -145,7 +147,9 @@ def WordsOk (w : UInt64 → UInt64) : Prop :=
     ∀ c < wd w (wd w 6 + 5 * b + 2), wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c) ≤ 1 ∧
       (wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c) = 0 → wd w (wd w 6 + 5 * b) = 0 ∨
         wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c + 1) +
-          (wd w (wd w 6 + 5 * b) - 1) * wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c + 2) < wd w 0)
+          (wd w (wd w 6 + 5 * b) - 1) * wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c + 2) < wd w 0) ∧
+      (c + 1 < wd w (wd w 6 + 5 * b + 2) →
+        wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c + 3) ≤ wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c))
 
 instance (w : UInt64 → UInt64) : Decidable (WordsOk w) := by unfold WordsOk; infer_instance
 
@@ -197,10 +201,23 @@ theorem WordsOk.ok {w : UInt64 → UInt64} (hw : WordsOk w) : (decode w).ok := b
       unfold refAt
       split
       · rename_i hz
-        rcases (hB.2.2.2.2.2 c hc).2 hz with h | h
+        rcases (hB.2.2.2.2.2 c hc).2.1 hz with h | h
         · exact absurd h h0
         · exact h
       · trivial
+
+/-- A block's reference kinds do not increase: from code `c` to a later code `c'`. -/
+theorem WordsOk.kind_le {w : UInt64 → UInt64} (hw : WordsOk w) {b : Nat} (hb : b < wd w 3) {c c' : Nat}
+    (hc : c ≤ c') (hc' : c' < wd w (wd w 6 + 5 * b + 2)) :
+    wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c') ≤ wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c) := by
+  obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le hc
+  induction d with
+  | zero => exact Nat.le_refl _
+  | succ m ih =>
+    have h := ((hw.2.2.2.2.2 b hb).2.2.2.2.2 (c + m) (by omega)).2.2 (by omega)
+    rw [show wd w (wd w 6 + 5 * b + 3) + 3 * (c + (m + 1)) = wd w (wd w 6 + 5 * b + 3) + 3 * (c + m) + 3 by
+      omega]
+    exact Nat.le_trans h (ih (by omega) (by omega))
 
 /-! ## Reading words in the model -/
 
@@ -1096,11 +1113,11 @@ theorem wordsOk_sound (h : wordsOk (Model env) = true) : WordsOk env.w := by
   refine ⟨b0, b2, b3', b4', ctab', fun c hc => ?_⟩
   have hc' := allBelow_true _ _ crefs c (by rw [rdw, er 2 (by decide)]; exact hc)
   simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hc'
-  obtain ⟨hk, hrest⟩ := hc'
+  obtain ⟨⟨hk, hrest⟩, hord⟩ := hc'
   rw [decide_eq_true_eq, UInt64.le_iff_toNat_le, rdw] at hk
   have xc : (UInt64.ofNat c).toNat = c := u_ofNat (by omega)
   have h3'' := rdw (env := env) (rd (Model env) 6 + 5 * UInt64.ofNat b + 3); rw [er 3 (by decide)] at h3''; simp only [UInt64.reduceToNat] at h3''
-  have ec : ∀ m : UInt64, m.toNat < 3 →
+  have ec : ∀ m : UInt64, m.toNat < 4 →
       (rd (Model env) (rd (Model env) 6 + 5 * UInt64.ofNat b + 3) + 3 * UInt64.ofNat c + m).toNat =
         wd env.w (wd env.w 6 + 5 * b + 3) + 3 * c + m.toNat :=
     fun m hm => by simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h3'', xc]; omega
@@ -1109,7 +1126,15 @@ theorem wordsOk_sound (h : wordsOk (Model env) = true) : WordsOk env.w := by
     simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h3'', xc]; omega
   rw [ec0] at hk
   simp only [UInt64.reduceToNat] at hk
-  refine ⟨hk, fun hz => ?_⟩
+  refine ⟨hk, fun hz => ?_, fun hc1 => ?_⟩
+  rotate_left
+  · rcases hord with hle | hle
+    · rw [decide_eq_true_eq, UInt64.le_iff_toNat_le, rdw, er 2 (by decide),
+        u_add (by simp only [UInt64.reduceToNat]; omega), xc] at hle
+      simp only [UInt64.reduceToNat] at hle
+      omega
+    · rw [decide_eq_true_eq, UInt64.le_iff_toNat_le, rdw, rdw, ec0, ec 3 (by decide)] at hle
+      simpa only [UInt64.reduceToNat] using hle
   rcases hrest with (hone | hzero) | haff
   · have := congrArg UInt64.toNat hone
     rw [rdw, ec0] at this
