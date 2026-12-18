@@ -36,6 +36,33 @@ pub(crate) fn dense_round<F: ChallengeField>(tables: &[Vec<F>], deg: usize, f: i
     sumcheck::encode_round_evals(&evals)
 }
 
+/// [`dense_round`] for `sum_x a(x) b(x) c(x)` (degree 3) on dsig-binfield's product kernel, in
+/// chunks of pairs across threads: the message `[s(0), s(2), s(3)]`.
+pub(crate) fn product3_round<F: ChallengeField>(a: &[F], b: &[F], c: &[F]) -> Vec<F> {
+    const CHUNK: usize = 1 << 12;
+    let pairs = a.len() / 2;
+    let sums = dsig_field::par::fold_range(
+        pairs.div_ceil(CHUNK),
+        1,
+        || [F::ZERO; 3],
+        |mut acc, k| {
+            let range = 2 * k * CHUNK..(2 * (k + 1) * CHUNK).min(a.len());
+            let s = dsig_binfield::ext::product3_evals(&a[range.clone()], &b[range.clone()], &c[range]);
+            for (x, y) in acc.iter_mut().zip(s) {
+                *x += y;
+            }
+            acc
+        },
+        |mut x, y| {
+            for (p, q) in x.iter_mut().zip(y) {
+                *p += q;
+            }
+            x
+        },
+    );
+    sums.to_vec()
+}
+
 /// `eq(a, b) = prod_i (1 + a_i + b_i)`.
 pub(crate) fn eq_points<F: ChallengeField>(a: &[F], b: &[F]) -> F {
     assert_eq!(a.len(), b.len());

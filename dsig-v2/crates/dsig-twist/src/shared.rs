@@ -46,7 +46,7 @@ use dsig_field::sumcheck::{bind, encode_round_evals, reduce_round};
 
 use crate::params::{ColumnClaim, ColumnId, Init, LANE_VARS, TwistError, TwistParams};
 use crate::protocol::{Laps, address_bit_sums, bind_statement, bucket_sums, digit_range, lane_sums, word_of_lanes};
-use crate::sumcheck::{dense_round, eq_points, lane_weight, lt_points, lt_table_first_boolean};
+use crate::sumcheck::{dense_round, eq_points, lane_weight, lt_points, lt_table_first_boolean, product3_round};
 use crate::witness::TwistWitness;
 
 /// A proof of the one-address argument. Its shape is fixed by the parameters.
@@ -477,7 +477,7 @@ pub fn prove_shared<F: ChallengeField>(
     let mut tables = vec![eqr.clone(), ra, val];
     let mut r_cyc = Vec::with_capacity(tau);
     for _ in 0..tau {
-        let msg = dense_round(&tables, 3, |v| v[0] * v[1] * v[2]);
+        let msg = product3_round(&tables[0], &tables[1], &tables[2]);
         t.absorb_ext(b"twist1/read-round", &msg);
         let r = t.challenge_field();
         read_rounds.push(msg);
@@ -497,7 +497,7 @@ pub fn prove_shared<F: ChallengeField>(
     let mut value_rounds = Vec::with_capacity(nu + tau);
     let mut point5 = Vec::with_capacity(nu + tau);
     for _ in 0..nu + tau {
-        let msg = dense_round(&tables, 3, |v| v[0] * v[1] * v[2]);
+        let msg = product3_round(&tables[0], &tables[1], &tables[2]);
         t.absorb_ext(b"twist1/value-round", &msg);
         let r = t.challenge_field();
         value_rounds.push(msg);
