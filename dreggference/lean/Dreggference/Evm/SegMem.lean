@@ -24,6 +24,13 @@ write's records once the reads before it are right (`segKey_staged`), so the ste
 **The frame** (`chain_mems`): for accepted instances whose snapshots are linked as `Link.mem` says
 and whose first snapshot is empty, a valid table over their steps (`FrameMem.frameOps`, the table's
 own words read before each write aside) gives every instance's `KeyHyp`.
+
+**Range requests** (`reqsAt`, `KeccakReqs`, `req_answer`): each request of an instance is one more
+step, at its memory's time (after the writes its memory is over, `slotsOf`), reading the aligned words
+its range overlaps (`spanAddrs` of the published offset and length) with the table's own words. A
+valid table makes those words the memory's (`FrameMem.frame_reads`), so the bytes the Keccak
+coprocessor hashes (`spanBytes`) are the memory's range (`spanBytes_of`) and each published answer is
+Keccak-256 of the range (`ReqsHold`).
 -/
 
 namespace Dreggference.Evm.Seg
@@ -383,6 +390,91 @@ def readsAt (env : Env) (p : SegPlan) (pubIo : List (BitVec 64)) (h : Mem) : Lis
       else none
     | none => none
 
+/-! ## Range requests: one table step each -/
+
+/-- The aligned words a range of `l` bytes from `o` overlaps. -/
+def spanAddrs (o l : Nat) : List Nat :=
+  (List.range (winCount (o % 32) l)).map fun k => 32 * (o / 32) + 32 * k
+
+/-- The `l` bytes from `o` spelled by the words `v A` the table reads at the range's aligned words
+(`spanAddrs`): what a Keccak sponge over a request's step absorbs. -/
+def spanBytes (v : Nat → Nat) (o l : Nat) : Bytes :=
+  Jaune.List.sliceD (((spanAddrs o l).map fun A => (Nat.toU256 (v A)).toBytes).flatten) (o % 32) l 0
+
+theorem flatten_words (env : Env) (h : Mem) (W0 : Nat) : ∀ n,
+    (((List.range n).map fun k => W0 + 32 * k).map fun A => (memWord env h A).toBytes).flatten =
+      memBytes env h W0 (32 * n)
+  | 0 => by simp [memBytes]
+  | n + 1 => by
+    rw [List.range_succ, List.map_append, List.map_append, List.flatten_append, flatten_words env h W0 n,
+      show 32 * (n + 1) = 32 * n + 32 by omega, memBytes_add]
+    simp [toBytes_memWord]
+
+/-- **The bytes a request's step spells are the memory's range** where the table's words at the
+range's aligned words are the memory's words. -/
+theorem spanBytes_of (env : Env) (h : Mem) (v : Nat → Nat) (o l : Nat)
+    (hv : ∀ A ∈ spanAddrs o l, v A = mw env h A) : spanBytes v o l = memBytes env h o l := by
+  unfold spanBytes
+  rw [List.map_congr_left (g := fun A => (memWord env h A).toBytes) (fun A hA => by
+    rw [hv A hA]; unfold mw; rw [toU256_toNat])]
+  unfold spanAddrs
+  rw [flatten_words, sliceD_memBytes _ _ _ _ _ _ (by unfold winCount; omega)]
+  congr 1; omega
+
+theorem spanAddrs_mod {o l A : Nat} (h : A ∈ spanAddrs o l) : A % 32 = 0 := by
+  unfold spanAddrs at h
+  obtain ⟨k, _, rfl⟩ := List.mem_map.1 h; omega
+
+/-- An instance's range request steps of the memory `h`: for each request of `h`, a step reading
+the aligned words its range overlaps (`spanAddrs` of its published offset and length), each with
+the table's word `rv j A`. -/
+def reqsAt (env : Env) (p : SegPlan) (pubIo : List (BitVec 64)) (rv : Nat → Nat → Nat) (h : Mem) :
+    List (Step Nat) :=
+  (List.range p.spec.nr).filterMap fun j => match p.spec.plan.reqs[j]? with
+    | some x => if x.1.beqP h then
+        some ⟨(spanAddrs (pubNat pubIo (p.spec.nrb + j)) (pubNat pubIo (p.spec.nrb + p.spec.nr + j))).map
+          fun A => (A, rv j A), [], mw env h, mw env h⟩
+      else none
+    | none => none
+
+/-- **What the Keccak sponge shows of an instance's requests**: each published answer is Keccak-256
+of the bytes its step reads from the table (`spanBytes` of the words `rv j` at the published offset
+and length). A statement of public words and the table's words alone. Who discharges it: the Keccak
+coprocessor (chained sponge lanes absorbing the step's words, the absorb count read off the length
+word; each distinct hash once per block). -/
+def KeccakReqs (p : SegPlan) (pubIo : List (BitVec 64)) (rv : Nat → Nat → Nat) : Prop :=
+  ∀ j h x l, p.spec.plan.reqs[j]? = some (h, x, l) →
+    (Bytes.keccak (spanBytes (rv j) (pubNat pubIo (p.spec.nrb + j))
+      (pubNat pubIo (p.spec.nrb + p.spec.nr + j)))).toNat = pubNat pubIo (p.spec.nrb + 2 * p.spec.nr + j)
+
+theorem reqsAt_const (env : Env) (p : SegPlan) (pubIo : List (BitVec 64)) (rv : Nat → Nat → Nat) (h : Mem) :
+    ∀ s ∈ reqsAt env p pubIo rv h, s.writes = [] ∧ s.E = mw env h ∧ s.C = mw env h := by
+  intro s hs
+  obtain ⟨j, -, hj⟩ := List.mem_filterMap.1 hs
+  split at hj
+  · split at hj
+    · cases hj; exact ⟨rfl, rfl, rfl⟩
+    · cases hj
+  · cases hj
+
+theorem mem_reqsAt (env : Env) (p : SegPlan) (pubIo : List (BitVec 64)) (rv : Nat → Nat → Nat) {j : Nat} {h x l}
+    (hj : p.spec.plan.reqs[j]? = some (h, x, l)) :
+    (⟨(spanAddrs (pubNat pubIo (p.spec.nrb + j)) (pubNat pubIo (p.spec.nrb + p.spec.nr + j))).map
+      fun A => (A, rv j A), [], mw env h, mw env h⟩ : Step Nat) ∈ reqsAt env p pubIo rv h := by
+  have hjl : j < p.spec.nr := (List.getElem?_eq_some_iff.1 hj).1
+  refine List.mem_filterMap.2 ⟨j, List.mem_range.2 hjl, ?_⟩
+  simp only [hj, Mem.beqP_eq, decide_true, if_true]
+
+/-- A request step whose reads are right gives its answer: Keccak-256 of the memory's range. -/
+theorem req_answer {env : Env} {p : SegPlan} {pubIo : List (BitVec 64)} {rv : Nat → Nat → Nat}
+    (hk : KeccakReqs p pubIo rv) {j : Nat} {h x l} (hj : p.spec.plan.reqs[j]? = some (h, x, l))
+    (hr : ReadsOk (⟨(spanAddrs (pubNat pubIo (p.spec.nrb + j)) (pubNat pubIo (p.spec.nrb + p.spec.nr + j))).map
+      fun A => (A, rv j A), [], mw env h, mw env h⟩ : Step Nat)) :
+    (Bytes.keccak (memBytes env h (pubNat pubIo (p.spec.nrb + j)) (pubNat pubIo (p.spec.nrb + p.spec.nr + j)))).toNat =
+      pubNat pubIo (p.spec.nrb + 2 * p.spec.nr + j) := by
+  rw [← spanBytes_of env h (rv j) _ _ fun A hA => (hr A (rv j A) (List.mem_map.2 ⟨A, hA, rfl⟩) (spanAddrs_mod hA)).symm]
+  exact hk j h x l hj
+
 /-- An instance's step for its write of `d` at `c + o` over `h`: the write's records through the
 route map. -/
 def writeStep (env : Env) (b : Nat) (p : SegPlan) (st : Stuck) (pubIo : List (BitVec 64))
@@ -390,23 +482,31 @@ def writeStep (env : Env) (b : Nat) (p : SegPlan) (st : Stuck) (pubIo : List (Bi
   ⟨[], (writeRecs (h, c, o, d)).map fun r => (memRoute env b p st pubIo r.1, 0, memRoute env b p st pubIo r.2),
     mw (env.comap (b + ·)) h, mw (env.comap (b + ·)) (.write h c o d)⟩
 
+/-- An instance's read steps of the memory `h`: its records' reads, then its range requests' steps. -/
+def readsOf (env : Env) (p : SegPlan) (pubIo : List (BitVec 64)) (rv : Nat → Nat → Nat) (h : Mem) :
+    List (Step Nat) :=
+  readsAt env p pubIo h ++ reqsAt env p pubIo rv h
+
 /-- An instance's steps up to the memory `h`: those of the memory beneath, the write, then the
-reads of `h`. -/
-def slotsOf (env : Env) (b : Nat) (p : SegPlan) (st : Stuck) (pubIo : List (BitVec 64)) : Mem → List (Step Nat)
-  | .write h c o d => slotsOf env b p st pubIo h ++
-      writeStep env b p st pubIo h c o d :: readsAt (env.comap (b + ·)) p pubIo (.write h c o d)
-  | .zero => readsAt (env.comap (b + ·)) p pubIo .zero
-  | .entry e => readsAt (env.comap (b + ·)) p pubIo (.entry e)
-  | .copy h c s o l => readsAt (env.comap (b + ·)) p pubIo (.copy h c s o l)
+reads of `h` (`readsOf`). -/
+def slotsOf (env : Env) (b : Nat) (p : SegPlan) (st : Stuck) (pubIo : List (BitVec 64)) (rv : Nat → Nat → Nat) :
+    Mem → List (Step Nat)
+  | .write h c o d => slotsOf env b p st pubIo rv h ++
+      writeStep env b p st pubIo h c o d :: readsOf (env.comap (b + ·)) p pubIo rv (.write h c o d)
+  | .zero => readsOf (env.comap (b + ·)) p pubIo rv .zero
+  | .entry e => readsOf (env.comap (b + ·)) p pubIo rv (.entry e)
+  | .copy h c s o l => readsOf (env.comap (b + ·)) p pubIo rv (.copy h c s o l)
 
 /-- **An instance's accesses as the table's steps**: an empty step at its entry memory, then its
 reads and writes in program order (`slotsOf` its cut memory), or, where it ends the frame, its
-reads of its entry memory. -/
-def instSteps (env : Env) (b : Nat) (p : SegPlan) (pubIo : List (BitVec 64)) : List (Step Nat) :=
+reads of its entry memory. `rv j A` is the word the table reads at the aligned word `A` of the
+instance's range request `j` (the table's own word, as the word a write reads before it). -/
+def instSteps (env : Env) (b : Nat) (p : SegPlan) (pubIo : List (BitVec 64)) (rv : Nat → Nat → Nat) :
+    List (Step Nat) :=
   ⟨[], [], mw (env.comap (b + ·)) (.entry 0), mw (env.comap (b + ·)) (.entry 0)⟩ ::
     match p.cut with
-    | some st => slotsOf env b p st pubIo st.state.mem
-    | none => readsAt (env.comap (b + ·)) p pubIo (.entry 0)
+    | some st => slotsOf env b p st pubIo rv st.state.mem
+    | none => readsOf (env.comap (b + ·)) p pubIo rv (.entry 0)
 
 /-- The memory an instance leaves: its cut memory, or its entry memory where it ends the frame. -/
 def instOut (p : SegPlan) : Mem := match p.cut with
@@ -424,6 +524,18 @@ theorem obl_const {pre : Prop} {F : Nat → Nat} : ∀ (l : List (Step Nat)) (M 
       (fun A _ => by rw [hC])
     refine ⟨⟨fun A hA => by rw [hE, hM A hA], fun _ _ => ⟨fun A r v h => ?_, fun A _ _ => by rw [hE, hC]⟩, ih.1⟩, ih.2⟩
     rw [hw] at h; cases h
+
+theorem readsOf_const (env : Env) (p : SegPlan) (pubIo : List (BitVec 64)) (rv : Nat → Nat → Nat) (h : Mem) :
+    ∀ s ∈ readsOf env p pubIo rv h, s.writes = [] ∧ s.E = mw env h ∧ s.C = mw env h := by
+  intro s hs
+  rcases List.mem_append.1 hs with hs | hs
+  · obtain ⟨j, -, hj⟩ := List.mem_filterMap.1 hs
+    split at hj
+    · split at hj
+      · cases hj; exact ⟨rfl, rfl, rfl⟩
+      · cases hj
+    · cases hj
+  · exact reqsAt_const env p pubIo rv h s hs
 
 theorem readsAt_const (env : Env) (p : SegPlan) (pubIo : List (BitVec 64)) (h : Mem) :
     ∀ s ∈ readsAt env p pubIo h, s.writes = [] ∧ s.E = mw env h ∧ s.C = mw env h := by
@@ -443,33 +555,48 @@ theorem mem_readsAt (env : Env) (p : SegPlan) (pubIo : List (BitVec 64)) {j : Na
   refine List.mem_filterMap.2 ⟨j, List.mem_range.2 hjl, ?_⟩
   simp only [hj, Mem.beqP_eq, decide_true, if_true]
 
-theorem readsAt_sub (env : Env) (b : Nat) (p : SegPlan) (st : Stuck) (pubIo : List (BitVec 64)) :
-    ∀ {h g : Mem}, g ∈ memPrefixes h → ∀ s ∈ readsAt (env.comap (b + ·)) p pubIo g, s ∈ slotsOf env b p st pubIo h
+theorem readsOf_sub (env : Env) (b : Nat) (p : SegPlan) (st : Stuck) (pubIo : List (BitVec 64)) (rv : Nat → Nat → Nat) :
+    ∀ {h g : Mem}, g ∈ memPrefixes h → ∀ s ∈ readsOf (env.comap (b + ·)) p pubIo rv g, s ∈ slotsOf env b p st pubIo rv h
   | .write h c o d, g, hg, s, hs => by
     rcases List.mem_append.1 hg with hg | hg
-    · exact List.mem_append_left _ (readsAt_sub env b p st pubIo hg s hs)
+    · exact List.mem_append_left _ (readsOf_sub env b p st pubIo rv hg s hs)
     · rw [List.mem_singleton] at hg; subst hg
       exact List.mem_append_right _ (List.mem_cons_of_mem _ hs)
   | .zero, g, hg, s, hs => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact hs
   | .entry _, g, hg, s, hs => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact hs
   | .copy _ _ _ _ _, g, hg, s, hs => by rw [memPrefixes, List.mem_singleton] at hg; subst hg; exact hs
 
-/-- The records an instance's reads up to `h` make right: those of memories at most as deep as `h`. -/
+/-- The records and requests an instance's reads up to `h` make right: those of memories at most as
+deep as `h` (the requests' answers through the Keccak sponge's statement `hk`). -/
 theorem slots_reads {env : Env} {b : Nat} {p : SegPlan} {st : Stuck} {pubIo : List (BitVec 64)}
+    {rv : Nat → Nat → Nat} (hk : KeccakReqs p pubIo rv)
     (hr : recsOk p.spec st.state.mem = true) {h : Mem} (hh : h ∈ memPrefixes st.state.mem)
-    (hreads : ∀ s ∈ slotsOf env b p st pubIo h, ReadsOk s) :
-    MemsHoldTo p.spec pubIo (env.comap (b + ·)) h.depth := by
-  intro j h' be d hj hd ha
-  have hx := List.all_eq_true.1 hr _ (List.mem_of_getElem? hj)
-  simp only at hx
-  split at hx
-  · rename_i g hg
-    rw [Mem.beqP_eq, decide_eq_true_eq] at hx
-    subst hx
-    have hg' : (memPrefixes h)[g.depth]? = some g := by rw [← prefixes_get hh g.depth hd]; exact hg
-    have hmem := readsAt_sub env b p st pubIo (List.mem_of_getElem? hg') _ (mem_readsAt _ p pubIo hj)
-    exact hreads _ hmem _ _ List.mem_cons_self ha
-  · cases hx
+    (hreads : ∀ s ∈ slotsOf env b p st pubIo rv h, ReadsOk s) :
+    MemsHoldTo p.spec pubIo (env.comap (b + ·)) h.depth ∧ ReqsHoldTo p.spec pubIo (env.comap (b + ·)) h.depth := by
+  obtain ⟨hr1, hr2⟩ := Eq.mp (Bool.and_eq_true _ _) hr
+  refine ⟨fun j h' be d hj hd ha => ?_, fun j h' x l hj hd => ?_⟩
+  · have hx := List.all_eq_true.1 hr1 _ (List.mem_of_getElem? hj)
+    simp only at hx
+    split at hx
+    · rename_i g hg
+      rw [Mem.beqP_eq, decide_eq_true_eq] at hx
+      subst hx
+      have hg' : (memPrefixes h)[g.depth]? = some g := by rw [← prefixes_get hh g.depth hd]; exact hg
+      have hmem := readsOf_sub env b p st pubIo rv (List.mem_of_getElem? hg') _
+        (List.mem_append_left _ (mem_readsAt _ p pubIo hj))
+      exact hreads _ hmem _ _ List.mem_cons_self ha
+    · cases hx
+  · have hx := List.all_eq_true.1 hr2 _ (List.mem_of_getElem? hj)
+    simp only at hx
+    split at hx
+    · rename_i g hg
+      rw [Mem.beqP_eq, decide_eq_true_eq] at hx
+      subst hx
+      have hg' : (memPrefixes h)[g.depth]? = some g := by rw [← prefixes_get hh g.depth hd]; exact hg
+      have hmem := readsOf_sub env b p st pubIo rv (List.mem_of_getElem? hg') _
+        (List.mem_append_right _ (mem_reqsAt _ p pubIo rv hj))
+      exact req_answer hk hj (hreads _ hmem)
+    · cases hx
 
 /-- **One write's step meets its obligation**: with the reads of the memories at most as deep as
 `h` right, the write's records are at aligned addresses with the memory's words after it, and
@@ -479,7 +606,7 @@ theorem writeStep_ok {feats : List Feature} {code : ByteArray} {start : Nat} {pu
     {p : SegPlan} (hp : segPlan feats code start = some p) {st : Stuck} (hc : p.cut = some st)
     (b : Nat) (env : Env) (hrest : KeyRest p.spec pubIo (env.comap (b + ·)))
     {h : Mem} {c : Expr} {o : Nat} {d : Data} (hh : Mem.write h c o d ∈ memPrefixes st.state.mem)
-    (hm : MemsHoldTo p.spec pubIo (env.comap (b + ·)) h.depth) :
+    (hm : MemsHoldTo p.spec pubIo (env.comap (b + ·)) h.depth ∧ ReqsHoldTo p.spec pubIo (env.comap (b + ·)) h.depth) :
     WritesOk (writeStep env b p st pubIo h c o d) := by
   obtain ⟨-, -, ⟨-, hbs, -⟩, -, -, hcut⟩ := segPlan_spec hp
   rw [hc] at hcut
@@ -487,7 +614,7 @@ theorem writeStep_ok {feats : List Feature} {code : ByteArray} {start : Nat} {pu
   obtain ⟨p', hp', hall⟩ := segKey_staged hsat
   rw [hp, Option.some.injEq] at hp'
   subst hp'
-  obtain ⟨hout, hbase⟩ := hall (env.comap (b + ·)) hrest h.depth hm
+  obtain ⟨hout, hbase⟩ := hall (env.comap (b + ·)) hrest h.depth hm.1 hm.2
   have hw := mem_memWrites hh
   -- the base: zero, or a multiple of 32 below 2^128
   have hcb : d.size = 0 ∨ isZeroBase c = true ∨
@@ -570,26 +697,27 @@ that is its entry memory, and leave that prefix. -/
 theorem slots_obl {feats : List Feature} {code : ByteArray} {start : Nat} {pubIo : List (BitVec 64)}
     {w : Nat → BitVec 64} (hsat : (segPath feats code start).Sat pubIo w)
     {p : SegPlan} (hp : segPlan feats code start = some p) {st : Stuck} (hc : p.cut = some st)
-    (b : Nat) (env : Env) (hrest : KeyRest p.spec pubIo (env.comap (b + ·))) :
+    (b : Nat) (env : Env) (hrest : KeyRest p.spec pubIo (env.comap (b + ·)))
+    {rv : Nat → Nat → Nat} (hk : KeccakReqs p pubIo rv) :
     ∀ (h : Mem), h ∈ memPrefixes st.state.mem → ∀ (pre : Prop) (M : Nat → Nat),
       (∀ A, A % 32 = 0 → M A = mw (env.comap (b + ·)) (.entry 0) A) →
-      Obl pre M (slotsOf env b p st pubIo h) ∧
-        ∀ A, A % 32 = 0 → lastC M (slotsOf env b p st pubIo h) A = mw (env.comap (b + ·)) h A
+      Obl pre M (slotsOf env b p st pubIo rv h) ∧
+        ∀ A, A % 32 = 0 → lastC M (slotsOf env b p st pubIo rv h) A = mw (env.comap (b + ·)) h A
   | .write h c o d, hh, pre, M, hM => by
     have hh0 : h ∈ memPrefixes st.state.mem :=
       mem_prefixes_trans hh (List.mem_append_left _ (self_mem_prefixes h))
-    obtain ⟨ih1, ih2⟩ := slots_obl hsat hp hc b env hrest h hh0 pre M hM
-    have hrd := obl_const (pre := ((pre ∧ ∀ s ∈ slotsOf env b p st pubIo h, ReadsOk s) ∧
+    obtain ⟨ih1, ih2⟩ := slots_obl hsat hp hc b env hrest hk h hh0 pre M hM
+    have hrd := obl_const (pre := ((pre ∧ ∀ s ∈ slotsOf env b p st pubIo rv h, ReadsOk s) ∧
         ReadsOk (writeStep env b p st pubIo h c o d)))
-      (readsAt (env.comap (b + ·)) p pubIo (.write h c o d)) (writeStep env b p st pubIo h c o d).C
-      (readsAt_const _ p pubIo _) (fun _ _ => rfl)
+      (readsOf (env.comap (b + ·)) p pubIo rv (.write h c o d)) (writeStep env b p st pubIo h c o d).C
+      (readsOf_const _ p pubIo rv _) (fun _ _ => rfl)
     refine ⟨Obl.append ih1 ⟨fun A hA => (ih2 A hA).symm, fun hpre _ => ?_, hrd.1⟩, fun A hA => ?_⟩
     · obtain ⟨hcut⟩ := segPlan_spec hp
       have hr : recsOk p.spec st.state.mem = true := by
         obtain ⟨-, -, -, -, -, hcut⟩ := segPlan_spec hp
         rw [hc] at hcut; exact hcut.2.2.2.2.2.2
-      exact writeStep_ok hsat hp hc b env hrest hh (slots_reads hr hh0 hpre.2)
-    · show lastC M (slotsOf env b p st pubIo h ++ _ :: _) A = _
+      exact writeStep_ok hsat hp hc b env hrest hh (slots_reads hk hr hh0 hpre.2)
+    · show lastC M (slotsOf env b p st pubIo rv h ++ _ :: _) A = _
       rw [FrameMem.lastC_append]
       exact hrd.2 A hA
   | .zero, hh, pre, M, hM => by
@@ -617,53 +745,64 @@ theorem slots_obl {feats : List Feature} {code : ByteArray} {start : Nat} {pubIo
     rw [Bool.and_eq_true, decide_eq_true_eq] at hroot
     rw [hroot.1] at this
     cases this
-    exact obl_const _ M (readsAt_const _ p pubIo _) hM
+    exact obl_const _ M (readsOf_const _ p pubIo rv _) hM
 
 /-- **One instance's steps meet their obligations** from any memory that is its entry memory, leave
 the memory it hands on (`instOut`), and with every read right satisfy `MemsHold`. -/
 theorem inst_obl {feats : List Feature} {code : ByteArray} {start : Nat} {pubIo : List (BitVec 64)}
     {w : Nat → BitVec 64} (hsat : (segPath feats code start).Sat pubIo w)
     {p : SegPlan} (hp : segPlan feats code start = some p)
-    (b : Nat) (env : Env) (hrest : KeyRest p.spec pubIo (env.comap (b + ·))) (pre : Prop) (M : Nat → Nat)
+    (b : Nat) (env : Env) (hrest : KeyRest p.spec pubIo (env.comap (b + ·)))
+    {rv : Nat → Nat → Nat} (hk : KeccakReqs p pubIo rv) (pre : Prop) (M : Nat → Nat)
     (hM : ∀ A, A % 32 = 0 → M A = mw (env.comap (b + ·)) (.entry 0) A) :
-    Obl pre M (instSteps env b p pubIo) ∧
-      (∀ A, A % 32 = 0 → lastC M (instSteps env b p pubIo) A = mw (env.comap (b + ·)) (instOut p) A) ∧
-      ((∀ s ∈ instSteps env b p pubIo, ReadsOk s) → MemsHold p.spec pubIo (env.comap (b + ·))) := by
+    Obl pre M (instSteps env b p pubIo rv) ∧
+      (∀ A, A % 32 = 0 → lastC M (instSteps env b p pubIo rv) A = mw (env.comap (b + ·)) (instOut p) A) ∧
+      ((∀ s ∈ instSteps env b p pubIo rv, ReadsOk s) →
+        MemsHold p.spec pubIo (env.comap (b + ·)) ∧ ReqsHold p.spec pubIo (env.comap (b + ·))) := by
   obtain ⟨-, -, -, -, -, hcut⟩ := segPlan_spec hp
   unfold instSteps instOut
   cases hc : p.cut with
   | some st =>
     rw [hc] at hcut
     have hr := hcut.2.2.2.2.2.2
-    have hs := slots_obl hsat hp hc b env hrest st.state.mem (self_mem_prefixes _) (pre ∧ ReadsOk (⟨[], [], mw (env.comap (b + ·)) (.entry 0), mw (env.comap (b + ·)) (.entry 0)⟩ : Step Nat)) _
+    have hs := slots_obl hsat hp hc b env hrest hk st.state.mem (self_mem_prefixes _) (pre ∧ ReadsOk (⟨[], [], mw (env.comap (b + ·)) (.entry 0), mw (env.comap (b + ·)) (.entry 0)⟩ : Step Nat)) _
       (fun _ _ => rfl)
     refine ⟨⟨fun A hA => (hM A hA).symm, fun _ _ => ⟨fun A r v h => (by cases h), fun _ _ _ => rfl⟩, hs.1⟩,
       hs.2, fun hall => ?_⟩
-    have hm := slots_reads hr (self_mem_prefixes _) (fun s hs' => hall s (List.mem_cons_of_mem _ hs'))
-    intro j h' be d hj ha
-    have hx := List.all_eq_true.1 hr _ (List.mem_of_getElem? hj)
-    simp only at hx
-    split at hx
-    · rename_i g hg
-      rw [Mem.beqP_eq, decide_eq_true_eq] at hx
-      subst hx
-      have hd : g.depth ≤ st.state.mem.depth := by
-        have := (List.getElem?_eq_some_iff.1 hg).1
-        rw [length_prefixes] at this; omega
-      exact hm j g be d hj hd ha
-    · cases hx
+    obtain ⟨hm, hq⟩ := slots_reads hk hr (self_mem_prefixes _) (fun s hs' => hall s (List.mem_cons_of_mem _ hs'))
+    obtain ⟨hr1, hr2⟩ := Eq.mp (Bool.and_eq_true _ _) hr
+    have hdep : ∀ g : Mem, (∃ g', (memPrefixes st.state.mem)[g.depth]? = some g') → g.depth ≤ st.state.mem.depth := by
+      intro g ⟨g', hg⟩
+      have := (List.getElem?_eq_some_iff.1 hg).1
+      rw [length_prefixes] at this; omega
+    refine ⟨fun j h' be d hj ha => hm j h' be d hj ?_ ha, fun j h' x l hj => hq j h' x l hj ?_⟩
+    · have hx := List.all_eq_true.1 hr1 _ (List.mem_of_getElem? hj)
+      simp only at hx
+      split at hx
+      · rename_i g hg; exact hdep _ ⟨g, hg⟩
+      · cases hx
+    · have hx := List.all_eq_true.1 hr2 _ (List.mem_of_getElem? hj)
+      simp only at hx
+      split at hx
+      · rename_i g hg; exact hdep _ ⟨g, hg⟩
+      · cases hx
   | none =>
     rw [hc] at hcut
     have hsn := hcut.2.2
+    obtain ⟨hsn1, hsn2⟩ := Eq.mp (Bool.and_eq_true _ _) hsn
     have hs := obl_const (pre := pre ∧ ReadsOk ⟨[], [], mw (env.comap (b + ·)) (.entry 0), mw (env.comap (b + ·)) (.entry 0)⟩)
-      (readsAt (env.comap (b + ·)) p pubIo (.entry 0)) _ (readsAt_const _ p pubIo _) (fun _ _ => rfl)
+      (readsOf (env.comap (b + ·)) p pubIo rv (.entry 0)) _ (readsOf_const _ p pubIo rv _) (fun _ _ => rfl)
     refine ⟨⟨fun A hA => (hM A hA).symm, fun _ _ => ⟨fun A r v h => (by cases h), fun _ _ _ => rfl⟩, hs.1⟩,
-      hs.2, fun hall => ?_⟩
-    intro j h' be d hj ha
-    have hx := List.all_eq_true.1 hsn _ (List.mem_of_getElem? hj)
-    simp only [Mem.beqP_eq, decide_eq_true_eq] at hx
-    subst hx
-    exact hall _ (List.mem_cons_of_mem _ (mem_readsAt _ p pubIo hj)) _ _ List.mem_cons_self ha
+      hs.2, fun hall => ⟨fun j h' be d hj ha => ?_, fun j h' x l hj => ?_⟩⟩
+    · have hx := List.all_eq_true.1 hsn1 _ (List.mem_of_getElem? hj)
+      simp only [Mem.beqP_eq, decide_eq_true_eq] at hx
+      subst hx
+      exact hall _ (List.mem_cons_of_mem _ (List.mem_append_left _ (mem_readsAt _ p pubIo hj))) _ _
+        List.mem_cons_self ha
+    · have hx := List.all_eq_true.1 hsn2 _ (List.mem_of_getElem? hj)
+      simp only [Mem.beqP_eq, decide_eq_true_eq] at hx
+      subst hx
+      exact req_answer hk hj (hall _ (List.mem_cons_of_mem _ (List.mem_append_right _ (mem_reqsAt _ p pubIo rv hj))))
 
 /-! ## The frame -/
 
@@ -712,7 +851,8 @@ checks (`hrest`) satisfies `KeyHyp`.
 
 Who discharges the hypotheses: `hacc` and `hplan` the instances' proofs and the receiver's key
 derivation; `hlink` and `h0` the frame's snapshots, as `SegChain` and `segStmt` state them; `hrest`
-the links, call data and storage checks of each instance; `hsteps` the receiver, which builds the
+the links, call data and storage checks of each instance; `hk` the Keccak coprocessor over each
+request step's words `rv` (the table's own words at the request's aligned words); `hsteps` the receiver, which builds the
 table's records from the instances' public words and route maps, in this order; `hv` the table's
 proof (`SlabMemory.MemLayout.holds_of_sat`), `hother` the frame index in the table's keys, `hinit`
 the table's zero cells. -/
@@ -724,9 +864,10 @@ theorem chain_mems {feats : List Feature} {code : ByteArray} {env : Env}
       env.mem ss[i + 1].1.base = st.state.mem.byte (env.comap (ss[i].1.base + ·)))
     (h0 : ∀ h : 0 < ss.length, env.mem ss[0].1.base = fun _ => 0)
     (hrest : ∀ x ∈ ss, KeyRest x.2.spec x.1.pubIo (env.comap (x.1.base + ·)))
+    (rv : Stage × SegPlan → Nat → Nat → Nat) (hk : ∀ x ∈ ss, KeccakReqs x.2 x.1.pubIo (rv x))
     {K : Type} [DecidableEq K] (key : Nat → K) (hkey : Function.Injective key)
     (steps : List (Step Nat))
-    (hsteps : steps.map stripStep = (ss.flatMap fun x => instSteps env x.1.base x.2 x.1.pubIo).map stripStep)
+    (hsteps : steps.map stripStep = (ss.flatMap fun x => instSteps env x.1.base x.2 x.1.pubIo (rv x)).map stripStep)
     {init fin : List (K × Nat)} {t0 : Nat} {other : List (Dsig.Piop.MemCheck.Access K Nat)}
     (hv : Dsig.Piop.MemCheck.Valid init (FrameMem.accs t0 (FrameMem.frameOps key steps) ++ other) fin)
     (hother : ∀ a ∈ other, ∀ A, a.key ≠ key A)
@@ -738,7 +879,7 @@ theorem chain_mems {feats : List Feature} {code : ByteArray} {env : Env}
       (∀ i (h : i + 1 < l.length), ∃ st, l[i].2.cut = some st ∧
         env.mem l[i + 1].1.base = st.state.mem.byte (env.comap (l[i].1.base + ·))) →
       (∀ h : 0 < l.length, ∀ A, A % 32 = 0 → M A = mw (env.comap (l[0].1.base + ·)) (.entry 0) A) →
-      Obl pre M (l.flatMap fun x => instSteps env x.1.base x.2 x.1.pubIo) := by
+      Obl pre M (l.flatMap fun x => instSteps env x.1.base x.2 x.1.pubIo (rv x)) := by
     intro l
     induction l with
     | nil => intro _ _ _ _ _; trivial
@@ -746,7 +887,7 @@ theorem chain_mems {feats : List Feature} {code : ByteArray} {env : Env}
       intro pre M hsub hl hM
       have hx := hsub x List.mem_cons_self
       obtain ⟨w, hsat⟩ := hacc x hx
-      have hi := inst_obl hsat (hplan x hx) x.1.base env (hrest x hx) pre M (hM (by simp))
+      have hi := inst_obl hsat (hplan x hx) x.1.base env (hrest x hx) (hk x hx) pre M (hM (by simp))
       rw [List.flatMap_cons]
       refine Obl.append hi.1 (ih _ _ (fun y hy => hsub y (List.mem_cons_of_mem _ hy))
         (fun i h => hl (i + 1) (by simp; omega)) fun h A hA => ?_)
@@ -764,7 +905,8 @@ theorem chain_mems {feats : List Feature} {code : ByteArray} {env : Env}
   have hreads := FrameMem.frame_reads key hkey 0 steps hv hother hinit (obl_of_strip hsteps hall)
   intro x hx
   obtain ⟨w, hsat⟩ := hacc x hx
-  refine (hrest x hx).hyp ((inst_obl hsat (hplan x hx) x.1.base env (hrest x hx) True _ (fun _ _ => rfl)).2.2 ?_)
+  have hmq := (inst_obl hsat (hplan x hx) x.1.base env (hrest x hx) (hk x hx) True _ (fun _ _ => rfl)).2.2 ?_
+  · exact (hrest x hx).hyp hmq.1 hmq.2
   · intro s hs
     have hs' : stripStep s ∈ steps.map stripStep := by
       rw [hsteps]; exact List.mem_map.2 ⟨s, List.mem_flatMap.2 ⟨x, hx, hs⟩, rfl⟩

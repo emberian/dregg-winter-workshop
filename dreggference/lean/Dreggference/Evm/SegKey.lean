@@ -155,14 +155,17 @@ def baseStg (h : Mem) : List Nat := (memBases h).map (minStage (memBasesS h))
 def cutOk (h : Mem) : Bool :=
   decide (memRoot h = .entry 0) && (memWrites h).all fun w => (winDs w.2.2.1 w.2.2.2).all fun D => D + 32 < 2 ^ 127
 
-/-- Every memory record is a read of one of the cut memory's prefixes. -/
+/-- Every memory record, and every range request, is a read of one of the cut memory's prefixes. -/
 def recsOk (P : PathSpec) (h : Mem) : Bool :=
-  P.plan.mems.all fun x => match (memPrefixes h)[x.1.depth]? with
+  (P.plan.mems.all fun x => match (memPrefixes h)[x.1.depth]? with
     | some h' => h'.beqP x.1
-    | none => false
+    | none => false) &&
+  (P.plan.reqs.all fun x => match (memPrefixes h)[x.1.depth]? with
+    | some h' => h'.beqP x.1
+    | none => false)
 
-/-- The memory records read the template's own entry memory. -/
-def snapOk (P : PathSpec) : Bool := P.plan.mems.all (·.1.beqP (.entry 0))
+/-- The memory records and range requests read the template's own entry memory. -/
+def snapOk (P : PathSpec) : Bool := P.plan.mems.all (·.1.beqP (.entry 0)) && P.plan.reqs.all (·.1.beqP (.entry 0))
 
 /-- **The words a template publishes at its cut**: the computed stack words (`pubWords`), then the
 computed words of its memory records. -/
@@ -400,21 +403,18 @@ theorem segKey_sound {feats : List Feature} {code : ByteArray} {start : Nat}
         have hag := seg_ends_deep hcfg hc hcut.1 hroom s hs
         rwa [hrun] at hag
 
-/-- `KeyHyp` but for the memory records: the definitions, atoms, storage reads and call data
-records. -/
+/-- `KeyHyp` but for the memory records and range requests: the definitions, atoms, storage reads
+and call data records. -/
 structure KeyRest (P : PathSpec) (pubIo : List (BitVec 64)) (env : Env) : Prop where
   defs : DefsHold env P.defs
   atoms : ∀ j e, P.plan.base[j]? = some e → pubNat pubIo j = (e.eval env).toNat
   reads : ∀ j, j < P.nl →
     (env.store (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j)
   cds : CdsHold P pubIo env
-  /-- The range requests' answers: Keccak-256 of the memory's range at the published offset and
-  length. Discharged outside the circuit: the frame's read/write table shows the range's words at
-  the request's time and a Keccak sponge hashes them (not yet a theorem of `SegMem`). -/
-  reqs : ReqsHold P pubIo env
 
 theorem KeyRest.hyp {P : PathSpec} {pubIo : List (BitVec 64)} {env : Env} (r : KeyRest P pubIo env)
-    (m : MemsHold P pubIo env) : KeyHyp P pubIo env := ⟨r.defs, r.atoms, r.reads, r.cds, m, r.reqs⟩
+    (m : MemsHold P pubIo env) (q : ReqsHold P pubIo env) : KeyHyp P pubIo env :=
+  ⟨r.defs, r.atoms, r.reads, r.cds, m, q⟩
 
 /-- **A segment template's staged checks.** If a witness satisfies the template's path circuit `segPath feats code start` with
 public words `pubIo`, the key was built from the plan `p`, and for every environment whose call runs
@@ -433,6 +433,7 @@ theorem segKey_staged {feats : List Feature} {code : ByteArray} {start : Nat}
     (hsat : (segPath feats code start).Sat pubIo w) :
     ∃ p, segPlan feats code start = some p ∧
       ∀ env : Env, KeyRest p.spec pubIo env → ∀ T, MemsHoldTo p.spec pubIo env T →
+        ReqsHoldTo p.spec pubIo env T →
         (∀ (j s : Nat) (e : Expr), p.spec.ostg[j]?.join = some s → s ≤ T → p.spec.outs[j]? = some e →
           pubNat pubIo (p.spec.nb + 2 * p.spec.nl + j) = (e.eval env).toNat) ∧
         (∀ (j s : Nat) (c : Expr), p.spec.bstg[j]? = some s → s ≤ T → p.spec.bases[j]? = some c →
@@ -445,12 +446,12 @@ theorem segKey_staged {feats : List Feature} {code : ByteArray} {start : Nat}
   | some p =>
     rw [hp] at hsat
     refine ⟨p, rfl, ?_⟩
-    intro env hr T hm
+    intro env hr T hm hq
     obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_staged w p.spec) hsat
     generalize ((lowerPath p.spec).run SlabSt.empty).1 = pub at hpub hP
     have hvals : pubIo = pub.words.map (·.val w) := hpub
     subst hvals
-    have hc := path_staged p.spec pub.words pub.len_eq hP env T hr.defs hr.atoms hr.reads hr.cds hm hr.reqs
+    have hc := path_staged p.spec pub.words pub.len_eq hP env T hr.defs hr.atoms hr.reads hr.cds hm hq
     refine ⟨fun j s e hj hs he => ?_, hc.bases⟩
     rw [← linsVal_chunk w pub.words]
     exact hc.outs j s e hj hs he

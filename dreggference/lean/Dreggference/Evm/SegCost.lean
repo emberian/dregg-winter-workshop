@@ -1084,6 +1084,8 @@ structure TStat where
   portTerms : Array Nat := #[]
   /-- Keys whose public words are not as many as their circuit's (their `portTerms` are unknown). -/
   portsUnknown : Nat := 0
+  /-- Range requests (`PathSpec.nr`: Keccak-256 of a memory range of a length word). -/
+  reqs : Nat := 0
 deriving Inhabited
 
 def addArr (a b : Array Nat) : Array Nat :=
@@ -1092,7 +1094,7 @@ def addArr (a b : Array Nat) : Array Nat :=
 def TStat.add (a b : TStat) : TStat :=
   ⟨a.ands + b.ands, a.muls + b.muls, a.terms + b.terms, a.words + b.words, Brk.merge a.brk b.brk,
     a.fails + b.fails, a.calls + b.calls, a.refused + b.refused, a.mreads + b.mreads, a.mwrites + b.mwrites,
-    addArr a.portTerms b.portTerms, a.portsUnknown + b.portsUnknown⟩
+    addArr a.portTerms b.portTerms, a.portsUnknown + b.portsUnknown, a.reqs + b.reqs⟩
 
 /-- The terms of the key `k` (the circuit `c` of the spec `P`, eliminated) that read each entry
 stack word, by entry depth: an entry word is a chunk `j` of the spec's base that is `obs i` with
@@ -1136,10 +1138,10 @@ def lowerTmplWith {α : Type} (f : Sym.PathSpec → SlabCircuit → SlabCircuit 
       let c1 := Sym.keyOf cc
       let (pt, pu) := entryTerms P cc c1.base
       (⟨c1.base.andRows.length, c1.base.mulRows.length, terms c1.base, c1.base.numWords, bk, fails,
-        (c1.calls.map (·.instances)).sum, 0, P.nm, nw, pt, pu⟩, some (f P cc c1.base))
+        (c1.calls.map (·.instances)).sum, 0, P.nm, nw, pt, pu, P.nr⟩, some (f P cc c1.base))
     | none =>
       let (pt, pu) := entryTerms P cc cc
-      (⟨cc.andRows.length, cc.mulRows.length, terms cc, cc.numWords, bk, fails, 0, 1, P.nm, nw, pt, pu⟩,
+      (⟨cc.andRows.length, cc.mulRows.length, terms cc, cc.numWords, bk, fails, 0, 1, P.nm, nw, pt, pu, P.nr⟩,
         some (f P cc cc))
   | none => ({}, none)
 
@@ -1395,7 +1397,7 @@ def runLift (contracts : System.FilePath) (dirs : List String) : IO UInt32 := do
     IO.println s!"distinct templates {fmt lb.tmpls.size}: {fmt tot.ands} AND rows, {fmt tot.muls} mul rows, {fmt tot.terms} terms, {fmt tot.words} words (the receiver's key work); seen in an earlier block {fmt seen.1} templates, {fmt seen.2.terms} terms"
     IO.println s!"instances (each covered execution its template's circuit, sharing lost at cuts): {fmt lb.inst.ands} AND rows, {fmt lb.inst.muls} mul rows, {fmt lb.inst.words} words"
     IO.println s!"Keccak-f calls (the keys' permutations, KeccakCall.liftKeccak): {fmt tot.calls} in the distinct templates, {fmt lb.inst.calls} in the instances; circuits the lift refused: {fmt tot.refused}"
-    IO.println s!"memory table records of the instances (FrameMem.frameOps): {fmt lb.inst.mreads} entry reads, {fmt lb.inst.mwrites} cut writes"
+    IO.println s!"memory table records of the instances (FrameMem.frameOps): {fmt lb.inst.mreads} entry reads, {fmt lb.inst.mwrites} cut writes; range requests (Keccak-256 of a length word, PathSpec.nr): {fmt lb.inst.reqs} in the instances"
     IO.println s!"rows no witness satisfies (Sym.failRow): {fmt tot.fails} in the distinct templates ({fmt (lb.tmpls.fold (fun a _ v => if v.fails > 0 then a + 1 else a) 0)} templates), {fmt lb.inst.fails} in the instances"
     let bt := lb.inst.brk.total
     IO.println s!"   breakdown (the path circuits with Keccak-f as calls, before linear elimination) sums to {fmt bt.ands} AND, {fmt bt.muls} mul, {fmt bt.words} words; the keys after elimination: {fmt lb.inst.ands}, {fmt lb.inst.muls}, {fmt lb.inst.words}"
