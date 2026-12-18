@@ -7,6 +7,11 @@
 //! `skip_products.comp` by table lookups and XORs only. [`GpuSkip::into_zerocheck`] then expands the
 //! same rows at the skip challenge's bit weights into a [`GpuZerocheck`] whose rounds are the row
 //! rounds of the sum-check.
+//!
+//! The rows come from the host ([`GpuSkip::start`]) or, for an ARX program's operand rows
+//! (`dsig_slab::arx`), from its sub-slot segments: [`GpuSkip::from_program`] uploads the segments
+//! and evaluates the program on the device (`arx_operands.comp`), so the rows themselves never
+//! cross the bus.
 
 use core::ops::Deref;
 
@@ -73,6 +78,46 @@ impl<D: Deref<Target = Device>> GpuSkip<D> {
             |_| (),
         )?;
         Ok(Self { dev, words, tables, rows, kernel_ms: 0.0 })
+    }
+
+    /// The operand rows of an ARX program on the device: `program` (`dsig_slab::arx`'s
+    /// `Rows::device_program`, for `kp` constraint words a group) evaluated on the `groups` groups
+    /// of the sub-slot segments `seg_a`, `seg_b`; `kp groups / 2` rows of two words (a power of
+    /// two, at least one block).
+    pub fn from_program(dev: D, program: &[u32], seg_a: &[u64], seg_b: &[u64], groups: usize, kp: usize, tables: &SkipTables) -> Result<Self, Error> {
+        let words_a = kp * groups;
+        let rows = words_a / 2;
+        if words_a % 2 != 0 || !rows.is_power_of_two() || rows < SKIP_BLOCK_ROWS || program.len() < 16 || program[5] as usize != kp {
+            return Err(Error::Shape(format!("an ARX operand table of {kp} words for {groups} groups is not 2^v >= 256 rows of two words")));
+        }
+        let regs_per_group = (program[1] + program[3] + program[2]) as u64;
+        let words = dev.buffer(2 * words_a as u64 * 8)?;
+        let segs = dev.buffer(((seg_a.len() + seg_b.len()).max(1) * 8) as u64)?;
+        let prog = dev.buffer(4 * program.len() as u64)?;
+        let regs = dev.buffer(regs_per_group * groups as u64 * 8)?;
+        let table_words = tables.as_u32s();
+        let tables = dev.buffer(4 * table_words.len() as u64)?;
+        let mut steps = vec![
+            Step::Upload(&prog, u32s_as_bytes(program)),
+            Step::UploadAt(&segs, 0, words_as_bytes(seg_a)),
+            Step::Upload(&tables, u32s_as_bytes(&table_words)),
+            Step::Zero(&words, 2 * words_a as u64 * 8),
+            Step::TimerStart,
+            Step::Dispatch(
+                Kernel::ArxOperands,
+                vec![&prog, &segs, &regs, &words],
+                [to_u32(groups, "groups")?, to_u32(seg_a.len(), "sub-slot A words")?, to_u32(words_a, "operand words")?, 0],
+                to_u32(groups.div_ceil(64), "groups")?,
+            ),
+            Step::TimerStop,
+        ];
+        if !seg_b.is_empty() {
+            steps.insert(2, Step::UploadAt(&segs, seg_a.len() as u64 * 8, words_as_bytes(seg_b)));
+        }
+        dev.run_with(&steps, |_| ())?;
+        drop(steps);
+        let kernel_ms = dev.last_kernel_ms().unwrap_or(0.0);
+        Ok(Self { dev, words, tables, rows, kernel_ms })
     }
 
     pub fn rows(&self) -> usize {

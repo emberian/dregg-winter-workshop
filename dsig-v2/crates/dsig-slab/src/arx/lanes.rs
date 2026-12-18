@@ -207,6 +207,68 @@ impl Rows {
         ((c >> (self.width - 1)) & self.one) ^ self.one
     }
 
+    /// The program as the words `arx_operands.comp` (`dsig-vulkan`) runs for [`Rows::eval`] on
+    /// the device, one invocation a group: a header (`width, inputs, advice, ops, places, kp,
+    /// sa, sb`, the masks `shl1, top, one` as two words each, and the offsets of the ops and the
+    /// terms), each input and advice word's place (`in_b << 31 | bit`), each op as eight words
+    /// (`kind | advice index << 8, i, j, k`, two 64-bit constants), each `lin` term as four (`kind
+    /// << 24 | source, shift`, its mask).
+    #[cfg(feature = "vulkan")]
+    pub(super) fn device_program(&self, kp: usize) -> Vec<u32> {
+        const HEADER: usize = 16;
+        const NONE: u32 = 0x00ff_ffff;
+        let lo_hi = |x: u64| [x as u32, (x >> 32) as u32];
+        let n_places = self.inputs + self.advice;
+        let ops_at = HEADER + n_places;
+        let terms_at = ops_at + 8 * self.ins.len();
+        let mut out = Vec::with_capacity(terms_at + 4 * self.terms.len());
+        out.extend([
+            self.width as u32,
+            self.inputs as u32,
+            self.advice as u32,
+            self.ins.len() as u32,
+            n_places as u32,
+            kp as u32,
+            self.sa as u32,
+            self.sb as u32,
+        ]);
+        for m in [self.shl1, self.top, self.one] {
+            out.extend(lo_hi(m));
+        }
+        out.extend([ops_at as u32, terms_at as u32]);
+        for pl in &self.places[..n_places] {
+            out.push(((pl.in_b as u32) << 31) | pl.bit as u32);
+        }
+        for (ins, &at) in self.ins.iter().zip(&self.advice_of) {
+            let at = if at == u32::MAX { NONE } else { at };
+            let (kind, i, j, k, c, d) = match *ins {
+                Ins::Add(i, j) => (0, i, j, 0, 0, 0),
+                Ins::AddC(i, c) => (1, i, 0, 0, c, 0),
+                Ins::Lin(c, from, to) => (2, from, to, 0, c, 0),
+                Ins::AndX(i, j, k) => (3, i, j, k, 0, 0),
+                Ins::Mul(..) | Ins::MulHi(..) | Ins::Copy(_) => (4, 0, 0, 0, 0, 0),
+                Ins::Sub(i, j) => (5, i, j, 0, 0, 0),
+                Ins::Ltu(i, j) => (6, i, j, 0, 0, 0),
+                Ins::AndC(i, c) => (7, i, 0, 0, c, 0),
+                Ins::Sar(i, k, keep, fill) => (8, i, 0, k, keep, fill),
+            };
+            out.extend([kind | (at << 8), i, j, k]);
+            out.extend(lo_hi(c));
+            out.extend(lo_hi(d));
+        }
+        for t in &self.terms {
+            let (kind, src, k, m) = match *t {
+                Term::Id(src) => (0u32, src, 0, 0),
+                Term::Rot(src, k, m) => (1, src, k, m),
+                Term::Shr(src, k, m) => (2, src, k, m),
+                Term::Shl(src, k, m) => (3, src, k, m),
+            };
+            out.extend([(kind << 24) | src, k]);
+            out.extend(lo_hi(m));
+        }
+        out
+    }
+
     pub(super) fn scratch(&self) -> Scratch {
         Scratch { regs: vec![ZERO; self.inputs + self.ins.len()], adv: vec![ZERO; self.advice] }
     }

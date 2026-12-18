@@ -320,6 +320,26 @@ pub(crate) fn maybe_start_skip(a: &[u64], b: &[u64], tables: &SkipTables) -> Opt
     Some(session)
 }
 
+/// Evaluate an ARX program's operand rows (`kp` words a group, `groups` groups, two words a row)
+/// on the device of a scope from its sub-slot segments, from [`SKIP_GPU_MIN_ROWS`] rows; `program`
+/// gives the program's device words (`crate::arx`).
+pub(crate) fn maybe_start_skip_program(
+    program: impl FnOnce() -> Vec<u32>,
+    seg_a: &[u64],
+    seg_b: &[u64],
+    groups: usize,
+    kp: usize,
+) -> Option<ServiceSkip> {
+    if kp * groups / 2 < SKIP_GPU_MIN_ROWS {
+        return None;
+    }
+    let client = scoped_client()?;
+    let session = ServiceSkip::from_program(&client, &program(), seg_a, seg_b, groups, kp, &crate::skip::domain().gpu_tables())
+        .unwrap_or_else(|e| panic!("Vulkan ARX operand rows failed inside try_with_gpu scope: {e}"));
+    record(|s| s.skip_regions += 1);
+    Some(session)
+}
+
 pub(crate) fn record_skip_kernel_ms(ms: f64) {
     record(|s| s.skip_gpu_kernel_ms += ms);
 }
