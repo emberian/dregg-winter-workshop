@@ -34,6 +34,7 @@ pub mod bls12381;
 pub mod circle;
 pub mod domain;
 pub mod ed25519;
+pub mod ed25519_batch;
 pub mod ecfft;
 pub mod field;
 pub mod fields;
