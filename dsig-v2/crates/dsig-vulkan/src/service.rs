@@ -927,6 +927,24 @@ impl ServiceSkip {
         Ok(Self { client: client.clone(), id, rows: a.len() / 2 })
     }
 
+    /// [`GpuSkip::from_program`] on the service's device.
+    pub fn from_program(client: &GpuClient, program: &[u32], seg_a: &[u64], seg_b: &[u64], groups: usize, kp: usize, tables: &SkipTables) -> Result<Self, Error> {
+        let (lp, la, lb, lt) = (Lent::new(program), Lent::new(seg_a), Lent::new(seg_b), Lent::new(core::slice::from_ref(tables)));
+        let id = client.call(false, move |s| -> Result<u64, Error> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let session = unsafe { GpuSkip::from_program(s.dev.clone(), lp.get(), la.get(), lb.get(), groups, kp, &lt.get()[0]) }?;
+            let id = s.id();
+            s.skip.insert(id, session);
+            Ok(id)
+        })?;
+        Ok(Self { client: client.clone(), id, rows: kp * groups / 2 })
+    }
+
+    /// Rows of the region.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
     /// [`GpuSkip::products`] and the session's kernel milliseconds so far.
     pub fn products(&mut self, eq_hi: &[BinExt]) -> Result<([BinExt; SKIP_POINTS], f64), Error> {
         let (id, eq) = (self.id, Lent::new(eq_hi));

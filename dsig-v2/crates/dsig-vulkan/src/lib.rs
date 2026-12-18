@@ -172,11 +172,12 @@ pub(crate) enum Kernel {
     BinextMulTable = 39,
     BinextMulTable1 = 40,
     BinextMulShared = 41,
+    ArxOperands = 42,
 }
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 42] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 43] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
@@ -219,6 +220,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 42] = [
     (include_bytes!("../shaders/binext_mul_bench_table.spv"), 3, None, false, false),
     (include_bytes!("../shaders/binext_mul_bench_table1.spv"), 3, None, false, false),
     (include_bytes!("../shaders/binext_mul_bench_shared.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/arx_operands.spv"), 4, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {

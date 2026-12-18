@@ -1,0 +1,137 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// The operand rows of an ARX program from its committed sub-slots (dsig_slab::arx::lanes::Rows::eval),
+// bit-identical: one invocation per group of 64 / w instances side by side in a row word, its input
+// and advice words gathered from the sub-slot segments, its registers evaluated op by op, and the
+// A and B words of every constraint written at [g kp + advice index] of each side. Words of a side
+// a constraint does not have stay as they are (the host zeroes the output).
+//
+// Bindings: 0 program (Rows::device_program), 1 segments (sub-slot A words then sub-slot B words,
+// 2 uint a word), 2 registers (scratch: (inputs + ops + advice) x groups u64, register r of group g at
+// r groups + g), 3 out (A words then B words, 2 uint a word).
+// Push: groups, seg_b_at (first word of sub-slot B), out_b_at (first word of the B side), 0.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufProg { uint prog[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufSegs { uint64_t segs[]; };
+layout(std430, set = 0, binding = 2) buffer BufRegs { uint64_t regs[]; };
+layout(std430, set = 0, binding = 3) buffer BufOut { uint64_t outw[]; };
+
+layout(push_constant) uniform Push {
+    uint groups;
+    uint seg_b_at;
+    uint out_b_at;
+    uint pad0;
+} pc;
+
+uint64_t word64(uint at) {
+    return uint64_t(prog[at]) | (uint64_t(prog[at + 1u]) << 32);
+}
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= pc.groups) return;
+    uint w = prog[0];
+    uint inputs = prog[1];
+    uint advice = prog[2];
+    uint n_ops = prog[3];
+    uint n_places = prog[4];
+    uint kp = prog[5];
+    uint sa = prog[6];
+    uint sb = prog[7];
+    uint64_t shl1 = word64(8u);
+    uint64_t top = word64(10u);
+    uint64_t one = word64(12u);
+    uint ops_at = prog[14];
+    uint terms_at = prog[15];
+    uint per = 64u / w;
+    uint64_t lo = w == 64u ? ~0ul : ((1ul << w) - 1ul);
+    uint G = pc.groups;
+    // Register r of this group, and advice word a.
+    uint adv_at = (inputs + n_ops) * G + g;
+
+    // The input and advice words of the group's slots, as row words.
+    for (uint k = 0u; k < n_places; ++k) {
+        uint pl = prog[16u + k];
+        bool in_b = (pl >> 31) != 0u;
+        uint bit = pl & 0x7FFFFFFFu;
+        uint64_t v = 0ul;
+        for (uint h = 0u; h < per; ++h) {
+            uint i = g * per + h;
+            uint at = (i << (in_b ? sb : sa)) + bit;
+            uint64_t word = segs[(in_b ? pc.seg_b_at : 0u) + (at >> 6)];
+            v |= ((word >> (at & 63u)) & lo) << (h * w);
+        }
+        if (k < inputs) {
+            regs[k * G + g] = v;
+        } else {
+            regs[adv_at + (k - inputs) * G] = v;
+        }
+    }
+
+    uint out_g = g * kp;
+    for (uint n = 0u; n < n_ops; ++n) {
+        uint rec = ops_at + 8u * n;
+        uint head = prog[rec];
+        uint kind = head & 0xFFu;
+        uint at = head >> 8;
+        uint i = prog[rec + 1u];
+        uint j = prog[rec + 2u];
+        uint k = prog[rec + 3u];
+        uint64_t c = word64(rec + 4u);
+        uint64_t res = 0ul;
+        if (kind == 0u || kind == 1u || kind == 5u || kind == 6u) {
+            // A sum x + y (y a register, the constant, or !y with a carry of one into bit 0).
+            uint64_t adv = regs[adv_at + at * G];
+            uint64_t x = regs[i * G + g];
+            uint64_t l1 = (adv << 1) & shl1;
+            uint64_t y = kind == 1u ? c : regs[j * G + g];
+            uint64_t cin = 0ul;
+            if (kind >= 5u) {
+                y = ~y;
+                cin = one;
+            }
+            uint64_t xa = x ^ l1 ^ cin;
+            uint64_t yb = y ^ l1 ^ cin;
+            res = kind == 6u ? (((adv >> (w - 1u)) & one) ^ one) : (xa ^ y);
+            outw[out_g + at] = xa;
+            outw[pc.out_b_at + out_g + at] = yb;
+        } else if (kind == 2u) {
+            res = c;
+            uint back = w;
+            for (uint t = i; t < j; ++t) {
+                uint tr = terms_at + 4u * t;
+                uint th = prog[tr];
+                uint tk = prog[tr + 1u];
+                uint64_t m = word64(tr + 2u);
+                uint64_t x = regs[(th & 0x00FFFFFFu) * G + g];
+                uint tkind = th >> 24;
+                if (tkind == 0u) {
+                    res ^= x;
+                } else if (tkind == 1u) {
+                    res ^= ((x >> tk) & m) | ((x << (back - tk)) & ~m);
+                } else if (tkind == 2u) {
+                    res ^= (x >> tk) & m;
+                } else {
+                    res ^= (x << tk) & m;
+                }
+            }
+        } else if (kind == 3u) {
+            res = regs[adv_at + at * G] ^ regs[k * G + g];
+            outw[out_g + at] = regs[i * G + g];
+            outw[pc.out_b_at + out_g + at] = regs[j * G + g];
+        } else if (kind == 4u) {
+            res = regs[adv_at + at * G];
+        } else if (kind == 7u) {
+            res = regs[i * G + g] & c;
+        } else {
+            uint64_t x = regs[i * G + g];
+            uint64_t fill = word64(rec + 6u);
+            res = ((x >> k) & c) | (((x & top) >> (w - 1u)) * fill);
+        }
+        regs[(inputs + n) * G + g] = res;
+    }
+}

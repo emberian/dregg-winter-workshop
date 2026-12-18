@@ -427,7 +427,7 @@ impl SkipDomain {
 
     /// The tables the GPU kernels read: `lde` split by nibbles, and `iota`.
     #[cfg(feature = "vulkan")]
-    fn gpu_tables(&self) -> crate::gpu::SkipTables {
+    pub(crate) fn gpu_tables(&self) -> crate::gpu::SkipTables {
         crate::gpu::SkipTables {
             lde_lo: core::array::from_fn(|v| self.lde[v].0),
             lde_hi: core::array::from_fn(|v| self.lde[v << 4].0),
@@ -546,11 +546,34 @@ mod x86 {
     }
 }
 
-/// One region of a skip zerocheck, for the prover: `2^v` rows `a`, `b` of [`WORDS`] words each;
-/// its `C` side is `a & b`.
+/// One region of a skip zerocheck, for the prover: `2^vars` rows `A`, `B` of [`WORDS`] words
+/// each; its `C` side is `A & B`.
 pub struct SkipRegion {
-    pub a: dsig_field::arena::Buf<u64>,
-    pub b: dsig_field::arena::Buf<u64>,
+    vars: usize,
+    rows: Rows,
+}
+
+/// Where a region's rows are.
+pub(crate) enum Rows {
+    Host { a: dsig_field::arena::Buf<u64>, b: dsig_field::arena::Buf<u64> },
+    /// Already on the device of a GPU scope (an ARX program's operand rows, evaluated there).
+    #[cfg(feature = "vulkan")]
+    Gpu(crate::gpu::ServiceSkip),
+}
+
+impl SkipRegion {
+    /// The rows `a`, `b` of [`WORDS`] words each, `2^v` of them.
+    pub fn new(a: dsig_field::arena::Buf<u64>, b: dsig_field::arena::Buf<u64>) -> Self {
+        let rows = a.len() / WORDS;
+        assert!(rows.is_power_of_two() && a.len() == WORDS * rows && b.len() == a.len(), "2^v rows of two words a side");
+        Self { vars: rows.trailing_zeros() as usize, rows: Rows::Host { a, b } }
+    }
+
+    /// Rows already on the device of a GPU scope.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn on_gpu(gpu: crate::gpu::ServiceSkip) -> Self {
+        Self { vars: gpu.rows().trailing_zeros() as usize, rows: Rows::Gpu(gpu) }
+    }
 }
 
 /// The messages of a skip zerocheck, as sent.
@@ -596,28 +619,33 @@ pub fn prove(
     tx: &mut Tx<'_>,
 ) -> (SkipProof, SkipOutcome) {
     let d = domain();
-    let vars: Vec<usize> = regions.iter().map(|r| (r.a.len() / WORDS).trailing_zeros() as usize).collect();
+    let vars: Vec<usize> = regions.iter().map(|r| r.vars).collect();
     assert!(vars.first() == Some(&tau.len()) && vars.windows(2).all(|w| w[0] >= w[1]), "regions largest first");
     let scalars = region_scalars(tau, alpha, &vars);
     let mut phase = crate::slab::PhaseTimer::start();
-    // Inside a GPU scope a large region's rows go to the device once, for its products here and
-    // its row rounds.
+    // Inside a GPU scope a large region's rows go to the device once (unless they are there
+    // already), for its products here and its row rounds.
     #[cfg(feature = "vulkan")]
-    let mut gpus: Vec<Option<crate::gpu::ServiceSkip>> = {
-        let tables = std::cell::OnceCell::new();
-        regions.iter().map(|r| crate::gpu::maybe_start_skip(&r.a, &r.b, tables.get_or_init(|| d.gpu_tables()))).collect()
-    };
+    let tables = std::cell::OnceCell::new();
+    let mut regions: Vec<Rows> = regions
+        .into_iter()
+        .map(|r| match r.rows {
+            #[cfg(feature = "vulkan")]
+            Rows::Host { a, b } => match crate::gpu::maybe_start_skip(&a, &b, tables.get_or_init(|| d.gpu_tables())) {
+                Some(gpu) => Rows::Gpu(gpu),
+                None => Rows::Host { a, b },
+            },
+            rows => rows,
+        })
+        .collect();
     // Each region's Q on Lambda.
     let on_coset: Vec<[BinExt; BITS]> = regions
-        .iter()
+        .iter_mut()
         .zip(&vars)
-        .enumerate()
-        .map(|(_m, (r, &v))| {
+        .map(|(r, &v)| match r {
+            Rows::Host { a, b } => d.products(&tau[..v], a, b),
             #[cfg(feature = "vulkan")]
-            if let Some(gpu) = &mut gpus[_m] {
-                return d.products_gpu(&tau[..v], gpu);
-            }
-            d.products(&tau[..v], &r.a, &r.b)
+            Rows::Gpu(gpu) => d.products_gpu(&tau[..v], gpu),
         })
         .collect();
     phase.lap("skip: products on the coset");
@@ -631,20 +659,12 @@ pub fn prove(
     let all = d.point_weights(lambda);
     // A region's own claim: its Q at lambda, from zeros on S and its values on Lambda.
     let alpha_powers: Vec<BinExt> = core::iter::successors(Some(BinExt::ONE), |p| Some(*p * alpha)).take(regions.len()).collect();
-    #[cfg(feature = "vulkan")]
-    let mut gpus = gpus.into_iter();
     let product_regions = regions
         .into_iter()
+        .zip(&vars)
         .zip(&on_coset)
         .zip(&alpha_powers)
-        .map(|((r, u), &weight)| RowsRegion {
-            weight,
-            claim: dot(&all[BITS..], u),
-            a: r.a,
-            b: r.b,
-            #[cfg(feature = "vulkan")]
-            gpu: gpus.next().flatten(),
-        })
+        .map(|(((rows, &vars), u), &weight)| RowsRegion { weight, claim: dot(&all[BITS..], u), vars, rows })
         .collect();
     let (rows, point, finals) = prove_rows(tau, &bitw, product_regions, label_rows, tx);
     phase.lap("skip: row rounds");

@@ -675,6 +675,35 @@ fn the_lane_kernel_computes_the_operand_words() {
     }
 }
 
+/// Inside a GPU scope a part of at least `SKIP_GPU_MIN_ROWS` rows evaluates its operand words on
+/// the device from its sub-slot segments (`arx_operands.comp`): the proof and the claims are the
+/// CPU prover's, for both widths, one and two sub-slots, products, and arbitrary segment bits.
+#[cfg(feature = "vulkan")]
+#[test]
+fn the_device_operand_rows_give_the_cpu_proof() {
+    use crate::gpu::{GpuService, SKIP_GPU_MIN_ROWS, try_with_gpu};
+    let service = GpuService::start().expect("a Vulkan device for the GPU prover");
+    let programs = [mini(32), rv(64), products(), ArxProgram::from_bytes(SHA256).unwrap(), ArxProgram::from_bytes(SHA512).unwrap()];
+    let mut rng = dsig_field::rng::SplitMix64::new(37);
+    for p in &programs {
+        let kp = 1usize << p.k_vars();
+        let n = (2 * SKIP_GPU_MIN_ROWS * p.per_word() / kp).next_power_of_two().max(p.per_word());
+        let layout = layout_for(p, n, &[]);
+        let co = ArxCo::in_layout(p, &layout, "arx", n).unwrap();
+        let words = arbitrary_words(layout.words(), &mut rng);
+        let prove = || {
+            let mut tp = BinTranscript::new(b"arx-gpu-operands");
+            let mut tx = Tx::plain(&mut tp);
+            let (proof, claims) = co.prove_in(&Bits { layout: &layout, words: &words }, &mut XofRng::from_seed([3; 32]), &mut tx).unwrap();
+            (proof, claims, tp.challenge_ext())
+        };
+        let cpu = prove();
+        let (gpu, stats) = try_with_gpu(&service.client(), prove).expect("a GPU scope");
+        assert_eq!(stats.skip_regions, 1, "w {} n {n}: the part ran on the GPU", p.width);
+        assert!(cpu == gpu, "w {} n {n}: the GPU prover's proof and claims are the CPU prover's", p.width);
+    }
+}
+
 /// The block-ordered fold is the sum of the slots weighed by `eq(r, .)`.
 #[test]
 fn the_fold_is_the_weighed_sum_of_the_slots() {

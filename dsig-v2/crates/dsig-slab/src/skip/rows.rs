@@ -22,7 +22,7 @@
 //!
 //! Inside a `dsig_slab::gpu` scope a region of at least [`crate::gpu::SKIP_GPU_MIN_ROWS`] rows
 //! runs its rounds one at a time on the device instead ([`Src::Gpu`]): its tables `A`, `B`, `C`
-//! expanded there from the rows already uploaded for the products on the coset, each round's
+//! expanded there from the rows already on the device for the products on the coset, each round's
 //! `[t0, tinf]` the sums of the folded tables (the same values a pass gives), until the tables
 //! are [`crate::gpu::ZEROCHECK_CPU_TAIL_ROWS`] long and come to the host.
 
@@ -43,16 +43,14 @@ const EQ_LO: usize = 10;
 #[cfg(feature = "vulkan")]
 const GPU_EQ_LO: usize = 12;
 
-/// One region: `2^v` rows of [`WORDS`] packed words `a`, `b`, its scalar `weight` and `claim =
-/// sum_x eq(tau[..v], x) (A B + C)(lambda, x)` (without `weight` and the zero-suffix factor).
+/// One region: `2^vars` rows of [`WORDS`] packed words, on the host or on the GPU (where the
+/// products on the coset read them), its scalar `weight` and `claim = sum_x eq(tau[..v], x) (A B +
+/// C)(lambda, x)` (without `weight` and the zero-suffix factor).
 pub(crate) struct RowsRegion {
     pub weight: BinExt,
     pub claim: BinExt,
-    pub a: Buf<u64>,
-    pub b: Buf<u64>,
-    /// The rows on the GPU, uploaded for the products on the coset.
-    #[cfg(feature = "vulkan")]
-    pub gpu: Option<crate::gpu::ServiceSkip>,
+    pub vars: usize,
+    pub rows: super::Rows,
 }
 
 /// The eight sums of two rounds over `nq` quads of `vals` (positions `4i + u + 2w`), quad `i`
@@ -187,8 +185,17 @@ struct Region {
 }
 
 impl Region {
-    fn new(bitw: &[BinExt; BITS], tau: &[BinExt], claim: BinExt, a: Buf<u64>, b: Buf<u64>) -> Self {
+    fn new(bitw: &[BinExt; BITS], tau: &[BinExt], claim: BinExt, rows: super::Rows) -> Self {
         let v = tau.len();
+        let (a, b) = match rows {
+            super::Rows::Host { a, b } => (a, b),
+            #[cfg(feature = "vulkan")]
+            super::Rows::Gpu(gpu) => {
+                let mut region = Self::with_src(bitw, tau, claim, Src::Tables(Default::default()));
+                region.start_gpu(gpu);
+                return region;
+            }
+        };
         // The word passes recover `t1` of rounds 0 to 3 from the claim: their `tau` coordinates
         // (pinned constants, never zero) must not be zero.
         let src = if v >= 4 && tau[..4].iter().all(|&t| t != BinExt::ZERO) {
@@ -207,6 +214,11 @@ impl Region {
             }
             Src::Tables(t)
         };
+        Self::with_src(bitw, tau, claim, src)
+    }
+
+    fn with_src(bitw: &[BinExt; BITS], tau: &[BinExt], claim: BinExt, src: Src) -> Self {
+        let v = tau.len();
         Self {
             bitw: *bitw,
             tau: tau.to_vec(),
@@ -445,13 +457,9 @@ pub(crate) fn prove_rows(
     let mut finished = BinExt::ZERO;
     let mut active: Vec<(usize, BinExt, BinExt, Region)> = Vec::with_capacity(regions.len());
     for (m, reg) in regions.into_iter().enumerate() {
-        let v = (reg.a.len() / WORDS).trailing_zeros() as usize;
-        assert!(reg.a.len() == WORDS << v && reg.b.len() == reg.a.len() && v <= vars, "a region of at most 2^V rows");
-        let mut region = Region::new(bitw, &tau[..v], reg.claim, reg.a, reg.b);
-        #[cfg(feature = "vulkan")]
-        if let Some(gpu) = reg.gpu {
-            region.start_gpu(gpu);
-        }
+        let v = reg.vars;
+        assert!(v <= vars, "a region of at most 2^V rows");
+        let mut region = Region::new(bitw, &tau[..v], reg.claim, reg.rows);
         if v == 0 {
             let fin = region.finals();
             finals[m] = fin;

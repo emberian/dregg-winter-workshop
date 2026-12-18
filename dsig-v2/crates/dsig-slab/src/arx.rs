@@ -1235,6 +1235,24 @@ impl<'a> ArxCo<'a> {
         part.instances.trailing_zeros() as usize - self.program.half_vars()
     }
 
+    /// A part's region of the skip zerocheck: inside a GPU scope, from
+    /// [`crate::gpu::SKIP_GPU_MIN_ROWS`] rows, its operand words evaluated on the device from the
+    /// sub-slot segments (`dsig_vulkan`'s `arx_operands.comp` runs [`lanes::Rows::eval`]), else
+    /// [`ArxCo::operand_tables`].
+    fn skip_region(&self, instances: usize, seg_a: &[u64], seg_b: &[u64]) -> SkipRegion {
+        #[cfg(feature = "vulkan")]
+        {
+            let p = self.program;
+            let kp = 1usize << p.k_vars();
+            let program = || lanes::Rows::new(p).device_program(kp);
+            if let Some(gpu) = crate::gpu::maybe_start_skip_program(program, seg_a, seg_b, instances / p.per_word(), kp) {
+                return SkipRegion::on_gpu(gpu);
+            }
+        }
+        let [a, b] = self.operand_tables(instances, seg_a, seg_b);
+        SkipRegion::new(a, b)
+    }
+
     /// The operand words `A`, `B` of a part of `instances` runs, words `k + K g`, from its
     /// sub-slot segments ([`lanes::Rows`], eight groups at a time). The zerocheck's prover forms
     /// the `C` side as `A & B`, which it is on every honest slot.
@@ -1421,10 +1439,7 @@ impl Coprocessor for ArxCo<'_> {
             .parts
             .iter()
             .enumerate()
-            .map(|(m, part)| {
-                let [a, b] = self.operand_tables(part.instances, segs_a[m], segs_b[m]);
-                SkipRegion { a, b }
-            })
+            .map(|(m, part)| self.skip_region(part.instances, segs_a[m], segs_b[m]))
             .collect();
         phase.lap("arx: operand words");
         let (skip_proof, out) = skip::prove(&tau, alpha, regions, LABEL_SKIP, LABEL_ROWS, tx);

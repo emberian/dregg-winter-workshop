@@ -143,7 +143,7 @@ fn run(vars: &[usize], seed: u64, change: bool, zero: Option<usize>) -> bool {
             a[x] ^= 1 << b[x].trailing_zeros();
         }
         tables.push((a.clone(), b.clone(), c));
-        regions.push(SkipRegion { a: dsig_field::arena::copied(&a), b: dsig_field::arena::copied(&b) });
+        regions.push(SkipRegion::new(dsig_field::arena::copied(&a), dsig_field::arena::copied(&b)));
     }
     let mut tp = BinTranscript::new(b"skip-test");
     let mut tx = Tx::plain(&mut tp);
@@ -256,7 +256,7 @@ fn the_gpu_prover_sends_the_cpu_messages() {
         let alpha = ext(&mut rng);
         let words: Vec<(Vec<u64>, Vec<u64>)> = vars.iter().map(|&v| (rows(&mut rng, WORDS << v), rows(&mut rng, WORDS << v))).collect();
         let regions = || -> Vec<SkipRegion> {
-            words.iter().map(|(a, b)| SkipRegion { a: dsig_field::arena::copied(a), b: dsig_field::arena::copied(b) }).collect()
+            words.iter().map(|(a, b)| SkipRegion::new(dsig_field::arena::copied(a), dsig_field::arena::copied(b))).collect()
         };
         let prove_once = |regions: Vec<SkipRegion>| {
             let mut tp = BinTranscript::new(b"skip-gpu-test");
@@ -288,7 +288,7 @@ fn gpu_time() {
     let alpha = ext(&mut rng);
     let (a, b) = (rows(&mut rng, WORDS << v), rows(&mut rng, WORDS << v));
     let prove_once = || {
-        let regions = vec![SkipRegion { a: dsig_field::arena::copied(&a), b: dsig_field::arena::copied(&b) }];
+        let regions = vec![SkipRegion::new(dsig_field::arena::copied(&a), dsig_field::arena::copied(&b))];
         let mut tp = BinTranscript::new(b"skip-gpu-time");
         let mut tx = Tx::plain(&mut tp);
         prove(&tau, alpha, regions, b"skip", b"rows", &mut tx).0
