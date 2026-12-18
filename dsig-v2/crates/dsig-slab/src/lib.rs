@@ -76,6 +76,7 @@ pub mod slab;
 pub mod slab_circuit;
 pub mod streaming_vole;
 pub mod twist;
+pub mod window;
 pub mod wiring;
 mod wiring_lean;
 pub mod word_ops;
