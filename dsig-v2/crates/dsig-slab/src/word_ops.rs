@@ -3426,6 +3426,15 @@ impl DenseRegion {
         }
     }
 
+    /// Whether the tables are on the GPU.
+    fn on_gpu(&self) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let DenseTables::Gpu { .. } = self.tables {
+            return true;
+        }
+        false
+    }
+
     /// The tables' length.
     fn len(&self) -> usize {
         match &self.tables {
@@ -4234,11 +4243,19 @@ fn prove_joint_outer(
                 },
                 |(_, _, _, b)| {
                     let Becoming::Words(reg, reg_acc) = core::mem::replace(b, Becoming::Taken) else { unreachable!("each region once") };
+                    let start = crate::slab::Span::now();
+                    let (rows, eq_weight) = (reg.a_words.len(), matches!(reg.rows, RowWeight::Eq(_)));
                     let claim = match &reg.rows {
                         RowWeight::Eq(_) => eval_bit_claim(&reg_acc, &challenges),
                         RowWeight::Table(_) => BinExt::ZERO,
                     };
-                    *b = Becoming::Dense(DenseRegion::new(&tau[..BIT_VARS], &challenges, claim, reg.rows, reg.a_words, reg.b_words, reg.c_words));
+                    let dense = DenseRegion::new(&tau[..BIT_VARS], &challenges, claim, reg.rows, reg.a_words, reg.b_words, reg.c_words);
+                    if crate::slab::trace_enabled() {
+                        let on = if dense.on_gpu() { "GPU start" } else { "CPU message" };
+                        let weight = if eq_weight { "eq" } else { "table" };
+                        crate::slab::trace("zerocheck: first dense message", start, format_args!("{rows} rows, {weight} weight, {on}"));
+                    }
+                    *b = Becoming::Dense(dense);
                 },
             );
             phase.lap("zerocheck: six bit rounds and the first dense message from the words");
