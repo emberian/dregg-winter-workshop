@@ -233,6 +233,15 @@ def checkOuts (L : Loads) (m : Memo) : Inputs → SlabM Memo
     assertLins r.1 c
     checkOuts L r.2 rest
 
+/-- Check each word to be a multiple of 32 below `2^128` (`checkBaseW`, three rows), through the
+memo; returns the memo. -/
+def checkBases (L : Loads) (m : Memo) : List Expr → SlabM Memo
+  | [] => pure m
+  | c :: rest => do
+    let r ← compileE L m c
+    checkBaseW r.1
+    checkBases L r.2 rest
+
 /-- Check each branch condition's direction, through the memo; returns the memo. -/
 def checkConds (L : Loads) (m : Memo) : List (Expr × Bool) → SlabM Memo
   | [] => pure m
@@ -253,6 +262,9 @@ structure PathSpec where
   outs : List Expr
   /-- The record writes: the storage word after the path at each record key. -/
   fins : List Expr := []
+  /-- Words the circuit checks to be multiples of 32 below `2^128` (a segment's memory write
+  bases, `Seg.memBases`). -/
+  bases : List Expr := []
   deriving DecidableEq
 
 def PathSpec.size (P : PathSpec) : Nat :=
@@ -282,7 +294,8 @@ def pathBodyH (P : PathSpec) (pub : WVec P.size) : SlabM (WVec P.size × List Di
   let L := P.loadsOf pub.words
   let m1 ← defsPass L { ins := mkIns pub.words 0 P.plan.base } P.defs
   let m2 ← checkConds L m1 P.conds
-  let m3 ← checkOuts L m2 (mkIns pub.words (P.nb + 2 * P.nl) P.outs)
+  let m2' ← checkBases L m2 P.bases
+  let m3 ← checkOuts L m2' (mkIns pub.words (P.nb + 2 * P.nl) P.outs)
   let m4 ← checkOuts L m3 (L.st.map fun (k, kc, _) => (k, kc))
   let m5 ← checkOuts L m4 (mkIns pub.words P.nf P.fins)
   return (pub, m5.hints)
@@ -379,6 +392,22 @@ theorem checkOuts_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : Lo
       obtain ⟨rfl, rfl⟩ := h
       rw [← heq, hr.holds.2]
     · exact hr' e' c' h
+
+theorem checkBases_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L) :
+    ∀ (m : Memo), MemoHold w env m → ∀ cs : List Expr,
+      SlabSound w (checkBases L m cs) (fun m' =>
+        (∀ c ∈ cs, (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128) ∧
+        MemoHold w env m' ∧ m.keys ⊆ m'.keys)
+  | _, hm, [] => SlabSound.pure w _ ⟨fun _ h => (by cases h), hm, List.Subset.refl _⟩
+  | m, hm, c :: rest => by
+    unfold checkBases
+    apply (compileE_sound w env L hL m hm c).step; intro r hr
+    apply (checkBaseW_sound w hr.holds).step; intro _ hb
+    refine (checkBases_sound w env L hL r.2 hr.memo rest).weaken
+      fun m' ⟨hr', hm', hk'⟩ => ⟨fun c' h => ?_, hm', hr.keys.trans hk'⟩
+    rcases List.mem_cons.mp h with h | h
+    · subst h; exact hb
+    · exact hr' c' h
 
 theorem checkConds_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L) :
     ∀ (m : Memo), MemoHold w env m → ∀ cs : List (Expr × Bool),
@@ -478,6 +507,8 @@ structure PathConcl (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : Li
     linsVal w kc = (k.eval env).toNat
   outs : ∀ e c, (e, c) ∈ mkIns pub (P.nb + 2 * P.nl) P.outs → linsVal w c = (e.eval env).toNat
   fins : ∀ e c, (e, c) ∈ mkIns pub P.nf P.fins → linsVal w c = (e.eval env).toNat
+  /-- The checked words are multiples of 32 below `2^128`. -/
+  bases : ∀ c ∈ P.bases, (c.eval env).toNat % 32 = 0 ∧ (c.eval env).toNat < 2 ^ 128
 
 theorem lowerPath_bodyH_sound (w : Nat → BitVec 64) (P : PathSpec)
     (pub : WVec P.size) (env : Env) (hyp : PathHyp w env P pub.words) :
@@ -504,14 +535,15 @@ theorem lowerPath_bodyH_sound (w : Nat → BitVec 64) (P : PathSpec)
   unfold pathBodyH
   apply (defsPass_sound w env _ hL P.defs { ins := mkIns pub.words 0 P.plan.base } hyp.atoms
     hyp.defs).step; intro m1 hm1
-  apply (checkConds_sound w env _ hL m1 hm1 P.conds).step; intro m2 ⟨hconds, hm2, _⟩
+  apply (checkConds_sound w env _ hL m1 hm1 P.conds).step; intro m2' ⟨hconds, hm2', _⟩
+  apply (checkBases_sound w env _ hL m2' hm2' P.bases).step; intro m2 ⟨hbases, hm2, _⟩
   apply (checkOuts_sound w env _ hL m2 hm2 _ ?_).step
   · intro m3 ⟨houts, hm3, _⟩
     apply (checkOuts_sound w env _ hL m3 hm3 _ ?_).step
     · intro m4 ⟨hkeys, hm4, _⟩
       apply (checkOuts_sound w env _ hL m4 hm4 _ ?_).step
       · intro _ ⟨hfins, _, _⟩
-        refine SlabSound.pure w _ ⟨hconds, fun k kc vc hm => ?_, houts, hfins⟩
+        refine SlabSound.pure w _ ⟨hconds, fun k kc vc hm => ?_, houts, hfins, hbases⟩
         exact hkeys k kc (List.mem_map.mpr ⟨(k, kc, vc), hm, rfl⟩)
       · intro e c hm
         obtain ⟨j, hj, hcj, _⟩ := mem_mkIns hm
@@ -545,6 +577,13 @@ theorem checkOuts_noPub (L : Loads) : ∀ (m : Memo) (outs : Inputs), NoPub (che
     exact NoPub.bind (compileE_noPub L m e) fun r =>
       NoPub.bind (NoPub.of (assertLins_pubIoRev _ _)) fun _ => checkOuts_noPub L r.2 rest
 
+theorem checkBases_noPub (L : Loads) : ∀ (m : Memo) (cs : List Expr), NoPub (checkBases L m cs)
+  | _, [] => NoPub.pure _
+  | m, c :: rest => by
+    unfold checkBases
+    exact NoPub.bind (compileE_noPub L m c) fun r =>
+      NoPub.bind (NoPub.of (checkBaseW_pubIoRev _)) fun _ => checkBases_noPub L r.2 rest
+
 theorem checkConds_noPub (L : Loads) : ∀ (m : Memo) (cs : List (Expr × Bool)),
     NoPub (checkConds L m cs)
   | _, [] => NoPub.pure _
@@ -556,7 +595,7 @@ theorem checkConds_noPub (L : Loads) : ∀ (m : Memo) (cs : List (Expr × Bool))
 
 theorem pathBody_noPub (P : PathSpec) (pub : WVec P.size) : NoPub (pathBody P pub) :=
   NoPub.bind (NoPub.bind (defsPass_noPub _ _ _) fun _ => NoPub.bind (checkConds_noPub _ _ _) fun _ =>
-    NoPub.bind (checkOuts_noPub _ _ _) fun _ => NoPub.bind (checkOuts_noPub _ _ _) fun _ =>
+    NoPub.bind (checkBases_noPub _ _ _) fun _ => NoPub.bind (checkOuts_noPub _ _ _) fun _ => NoPub.bind (checkOuts_noPub _ _ _) fun _ =>
       NoPub.bind (checkOuts_noPub _ _ _) fun _ => NoPub.pure _) fun _ => NoPub.pure _
 
 /-- **The path circuit's statement.** Every witness satisfying the circuit publishes words

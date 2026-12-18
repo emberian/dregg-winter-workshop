@@ -1124,10 +1124,10 @@ def TStat.add (a b : TStat) : TStat :=
 /-- The key of a branch-free template tree (`Sym.keyOf` of its path circuit: Keccak-f permutations
 as calls, then linear elimination, as `segKey` is); with `brk`, the `breakdown` of its path circuit
 before elimination. -/
-def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (ms : List (Sym.Expr × Bool)) (brk : Bool) : TStat :=
+def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (ms : List Sym.Expr) (brk : Bool) : TStat :=
   match t.walk [] with
   | some (cs, t') =>
-    let P := Sym.specOf (cs ++ ms) t'
+    let P := Sym.specOf cs t' ms
     let cc := ((Sym.lowerPath P).run SlabSt.empty).2.toCircuit
     let fails := (cc.andRows.filter (· == Sym.failRow)).length
     let bk := if brk then breakdown P (2 * t'.allWrites.length) nHand else {}
@@ -1172,7 +1172,7 @@ def noPathWhy (t : Sym.Tree) : Option String :=
 /-- A segment template: its tree and the number of stack words it hands out at its cut (`none`
 where it ends the frame), or why the block has none. -/
 inductive Tmpl where
-  | tree (key : UInt64) (t : Sym.Tree) (nHand : Option Nat) (ms : List (Sym.Expr × Bool))
+  | tree (key : UInt64) (t : Sym.Tree) (nHand : Option Nat) (ms : List Sym.Expr)
   | stop (why : String)
 
 def tmplOf (cfg : Sym.Cfg) (c : Sym.Code) (start : Nat) : Tmpl :=
@@ -1182,7 +1182,7 @@ def tmplOf (cfg : Sym.Cfg) (c : Sym.Code) (start : Nat) : Tmpl :=
   | .error st =>
     if st.why == .fuel then
       let t := st.pre (Seg.cutLeaf st.state depth)
-      .tree (treeKey false 7 t) t (some (Seg.pubWords 0 depth st.state.stack).length) (Seg.memConds st.state.mem)
+      .tree (treeKey false 7 t) t (some (Seg.pubWords 0 depth st.state.stack).length) (Seg.memBases st.state.mem)
     else .stop (stopKey st)
 
 /-- Per distinct template: instances, instances with a link, linked ports. -/
