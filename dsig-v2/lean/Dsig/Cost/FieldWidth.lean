@@ -5,6 +5,7 @@ import Dsig.ConcreteSecurity.SolanaOpening
 import Dsig.Spine.IntMulExponent
 import Dsig.Piop.TwistSumcheck
 import Dsig.Tactics.StdAxioms
+import Dsig.Piop.LinearCapabilityChannel
 
 /-!
 # The challenge field's width by tier: which widths each target admits, and the term that binds
@@ -249,7 +250,43 @@ theorem classical128_hidingRows_256 :
     (hidingRows.filter fun r => r.target == .classical128).all (levelOkAt 256) = true := by
   decide +kernel
 
-#assert_std_axioms envelope_rbr levelOkAt_fieldBits
+
+/-! ## The channel's grand product at `GF(2^192)`
+
+The channel's balance draws one challenge `γ` against a product of degree `N` in it
+(`LinearCapabilityChannel.ufd_channel_eval_sound_bound`), so its term grows with the table. At
+`192` bits Everyday80 admits a balance of at most `13,209,483` entries (`channel_admits_192`, and
+one more is refused): a balance holds at most that many, and a longer run is split into balances
+(by time, a table spanning one continuation segment) each with its own `γ`. -/
+
+/-- The most entries one balance holds at Everyday80 in `GF(2^192)`. -/
+def channelMaxEntries192 : Nat := 13209483
+
+set_option maxRecDepth 16384 in
+theorem channel_admits_192 :
+    CoTerm.admitsAt 192 .everyday80 ⟨"channel grand product", channelMaxEntries192⟩ = true := by
+  decide +kernel
+
+set_option maxRecDepth 16384 in
+example : CoTerm.admitsAt 192 .everyday80 ⟨"channel grand product", channelMaxEntries192 + 1⟩ = false := by
+  decide +kernel
+
+open Dsig.Piop.LinearCapabilityChannel in
+/-- **A balance of at most `channelMaxEntries192` entries in `GF(2^192)` meets Everyday80.** If the
+active emitted and received multisets differ, at most `channelMaxEntries192` of the `2^192`
+challenges make the products agree, and that numerator over `2^192` meets the level and the
+envelope (`channel_admits_192`). Hypothesis `hN` by the balance's split (who builds the channel). -/
+theorem channel_everyday80_192 (emits recvs : List (CapRow Dsig.BinField.bin192.E))
+    (hne : ¬ (activeCaps emits).Perm (activeCaps recvs))
+    (hN : max (activeCaps emits).length (activeCaps recvs).length ≤ channelMaxEntries192) :
+    (Dsig.BinField.bin192.elems.filter fun γ =>
+        decide (evalCapProduct γ emits = evalCapProduct γ recvs)).length ≤ channelMaxEntries192 ∧
+      Dsig.BinField.bin192.elems.length = 2 ^ 192 ∧
+      CoTerm.admitsAt 192 .everyday80 ⟨"channel grand product", channelMaxEntries192⟩ = true := by
+  obtain ⟨h1, h2⟩ := ufd_channel_eval_sound_bound_field Dsig.BinField.bin192 emits recvs hne
+  exact ⟨Nat.le_trans h1 hN, h2, channel_admits_192⟩
+
+#assert_std_axioms envelope_rbr levelOkAt_fieldBits channel_admits_192 channel_everyday80_192
   rbrAt_gt_of_narrow levelOkAt_false_of_narrow narrow_fields_fail everyday80_chain_192 everyday80_offchain_192
   classical128_hidingRows_256
 
