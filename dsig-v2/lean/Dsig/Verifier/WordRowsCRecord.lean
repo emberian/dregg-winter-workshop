@@ -187,13 +187,25 @@ theorem flatWeight_hom (t : T₁) (kb rv wb wv sb base : UInt64) :
   exact rowFold_hom hφ _ _ _ _ _ fun acc k => by
     rw [hφ.addEqMul, hφ.get, termOp_hom hφ, termWord_hom hφ]
 
+theorem groupFold_hom (a c : UInt64) (step : H₁ → UInt64 → H₁) (step' : H₂ → UInt64 → H₂)
+    (hs : ∀ acc e, φ (step acc e) = step' (φ acc) e) (acc : H₁) :
+    φ (groupFold a c step acc) = groupFold a c step' (φ acc) := by
+  unfold groupFold
+  simp only [rd_hom hφ]
+  apply loop_map
+  · intro acc k; exact hs acc _
+  · rfl
+
+theorem entryAdd_hom (sb tv e : UInt64) (acc v : H₁) :
+    φ (entryAdd sb tv e acc v) = entryAdd (H := H₂) sb tv e (φ acc) (φ v) := by
+  unfold entryAdd
+  simp only [hφ.addEqMul, hφ.mul, hφ.coord, rd_hom hφ]
+
 theorem refCoeff_hom (t : T₁) (kb sb a tv c : UInt64) :
     φ (refCoeff t kb sb a tv c) = refCoeff (H := H₂) (ψ t) kb sb a tv c := by
   unfold refCoeff
-  simp only [sumEq_hom hφ, rd_hom hφ]
-  congr 1; funext tr
-  exact rowFold_hom hφ _ _ _ _ _ fun acc k => by
-    rw [apply_ite φ, hφ.add, hφ.get, termOp_hom hφ, termWord_hom hφ]
+  rw [groupFold_hom hφ a c _ (fun acc e => entryAdd sb tv e acc (Ops.get (ψ t) (kb + rd H₂ (e + 2))))
+    (fun acc e => by simp only [entryAdd_hom hφ, hφ.get, rd_hom hφ]), zero_hom hφ]
 
 theorem blockRefs_hom (t : T₁) (kb wb wv sb r a tv iv count nRefs oRefs c : UInt64) (acc : H₁) :
     ψ (blockRefs t kb wb wv sb r a tv iv count nRefs oRefs c acc) =
@@ -296,10 +308,10 @@ theorem indexAuto_hom (t : T₁) (zb iv base count pb : UInt64) :
 theorem indexWAt_hom (t : T₁) (pb sb a tv nRefs oRefs src : UInt64) :
     φ (indexWAt t pb sb a tv nRefs oRefs src) = indexWAt (H := H₂) (ψ t) pb sb a tv nRefs oRefs src := by
   unfold indexWAt
-  simp only [sumEq_hom hφ, rd_hom hφ]
-  congr 1; funext tr
-  exact rowFold_hom hφ _ _ _ _ _ fun acc k => by
-    simp only [apply_ite φ, hφ.add, hφ.get, termOp_hom hφ, termWord_hom hφ]
+  refine loop_map φ _ _ _ (fun acc c => ?_) 0 _ _ (zero_hom hφ)
+  simp only [rd_hom hφ, apply_ite φ]
+  congr 1
+  exact groupFold_hom hφ _ _ _ _ (fun acc e => by simp only [entryAdd_hom hφ, hφ.get]) _
 
 theorem hasIndex_hom (oRefs nRefs c : UInt64) : hasIndex H₁ oRefs nRefs c = hasIndex H₂ oRefs nRefs c := by
   conv => lhs; rw [hasIndex]

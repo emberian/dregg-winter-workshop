@@ -335,7 +335,7 @@ theorem wordVarsOf_words : wordVarsOf H₁ = wordVarsOf H₂ := by
   simp only [wordVarsOf, rd, hw] <;> rfl
 
 theorem wordsOk_words : wordsOk H₁ = wordsOk H₂ := by
-  simp only [wordsOk, tableOk, sideOk, allBelow, rd, hw] <;> rfl
+  simp only [wordsOk, tableOk, sideOk, templOk, allBelow, rd, hw] <;> rfl
 
 theorem recvOk_words : recvOk H₁ = recvOk H₂ := by
   simp only [recvOk, lanesOf, rd, hw, wordsOk_words hw, rowVarsOf_words hw, wordVarsOf_words hw] <;> rfl

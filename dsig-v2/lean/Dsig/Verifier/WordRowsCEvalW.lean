@@ -14,8 +14,10 @@ words `w` of a statement: what it pushes is `WordRowsSpec.WordSys.weight` of the
   y x) r) ρ`, in characteristic two.
 
 The route: `kernels` pushes every listed shift's kernel (`kernels_eq`); `rowFold_eq` reads a row
-of a table as `WordRowsBlocks.rowSum`; `flatWeight` is `flatAt`, `blockWeight` is
-`Block.weightAt` (its instances through the environment's `Env.ss_ok`); `walkAll_eq` and
+of a table as `WordRowsBlocks.rowSum`; `flatWeight` is `flatAt`; `refCoeff` is one pass over its
+code's entries (`groupFold_eq`), which is `Block.refCoeff` (`blockAt_refCoeff`,
+`WordRowsCEval.templ_rows_sum`); `blockWeight` is `Block.weightAt` (its instances through the
+environment's `Env.ss_ok`); `walkAll_eq` and
 `WordSys.weight_eq_items` assemble them over `WordSys.placed`.
 
 Scratch lengths: each theorem says its function extends the scratch list it is given, and that
@@ -329,13 +331,79 @@ theorem recAt (b : Nat) (hb : b < wd env.w 3) (bU : UInt64) (hbU : bU.toNat = b)
   have := hw.2.1; have := hw.2.2.2.1
   simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h6, hbU]; omega
 
+omit hw hrv in
+/-- **A template's coefficient of code `c` is the sum over that code's entries.** -/
+theorem blockAt_refCoeff (w : UInt64 → UInt64) (b c : Nat) (hc : c < wd w (wd w 6 + 5 * b + 2))
+    (hE : ∀ c < wd w (wd w 6 + 5 * b + 2), ∀ e ∈ groupAt w (wd w (wd w 6 + 5 * b + 4)) c,
+      e.1 < wd w (wd w (wd w 6 + 5 * b + 4)) ∧ e.2.1 < 3)
+    (sides rJ ρJ rT : List F) :
+    (blockAt w b).refCoeff sides rJ ρJ rT c =
+      sumList ((groupAt w (wd w (wd w 6 + 5 * b + 4)) c).map fun e =>
+        mul (eqVec rT e.1) (mul (sideW sides e.2.1) (kernel e.2.2 rJ ρJ))) := by
+  unfold Block.refCoeff
+  simp only [blockAt]
+  rw [templAt_length, templ_rows_sum w _ _ _ hE, Dsig.Compiler.UniformRowBlockSound.sumTo_unique _ _ c hc]
+  · simp
+  · intro i _ hi
+    simp only [hi, ↓reduceIte, mul_zero]
+    exact sumList_zeros _
+
+omit hw hrv in
+/-- **`groupFold` adds the steps over the entries of code `c`**, entry `k` at its address. -/
+theorem groupFold_eq (a c : UInt64) (an : Nat) (ha : a.toNat = an) {nOps N n : Nat}
+    (hT : TemplOk env.w nOps N an n) (hc : c.toNat < N) (hN : N < 2 ^ 40)
+    (step : Model env → UInt64 → Model env) (g : Nat → F)
+    (hstep : ∀ (acc : F) (e : UInt64) (k : Nat),
+      k < wd env.w (wd env.w (an + 2) + c.toNat + 1) - wd env.w (wd env.w (an + 2) + c.toNat) →
+      e.toNat = entryAt env.w an c.toNat k → (step acc e : F) = add acc (g k)) (acc : F) :
+    (groupFold (H := Model env) a c step acc : F) =
+      add acc (sumTo g (wd env.w (wd env.w (an + 2) + c.toNat + 1) - wd env.w (wd env.w (an + 2) + c.toNat))) := by
+  have han : an < 2 ^ 40 := hT.1
+  obtain ⟨hle, hhi, -⟩ := hT.2.2.2.2.2 c.toNat hc
+  have b2 := hT.2.2.2.1
+  have b3 := hT.2.2.2.2.1
+  have e2 : (a + 2).toNat = an + 2 := by rw [u_add (by simp; omega), ha]; rfl
+  have e3 : (a + 3).toNat = an + 3 := by rw [u_add (by simp; omega), ha]; rfl
+  have h2U := rd_toNat (env := env) _ _ e2
+  have h3U := rd_toNat (env := env) _ _ e3
+  have eo : (rd (Model env) (a + 2) + c).toNat = wd env.w (an + 2) + c.toNat := by
+    rw [u_add (by rw [h2U]; omega), h2U]
+  have eo1 : (rd (Model env) (a + 2) + c + 1).toNat = wd env.w (an + 2) + c.toNat + 1 := by
+    rw [UInt64.toNat_add, eo]; simp only [UInt64.reduceToNat]; omega
+  have hloU := rd_toNat (env := env) _ _ eo
+  have hhiU := rd_toNat (env := env) _ _ eo1
+  unfold groupFold
+  dsimp only
+  rw [loop_eq]
+  generalize hLo : wd env.w (wd env.w (an + 2) + c.toNat) = lo at hle hhi hloU hstep
+  generalize hHi : wd env.w (wd env.w (an + 2) + c.toNat + 1) = hiN at hle hhi hhiU hstep
+  have hlen : (rd (Model env) (rd (Model env) (a + 2) + c + 1) - rd (Model env) (rd (Model env) (a + 2) + c)).toNat =
+      hiN - lo := by rw [u_sub (by rw [hloU, hhiU]; exact hle), hloU, hhiU]
+  rw [hlen]
+  suffices h : ∀ m, m ≤ hiN - lo →
+      (List.range m).foldl (fun acc k => step acc (rd (Model env) (a + 3) +
+        3 * (rd (Model env) (rd (Model env) (a + 2) + c) + UInt64.ofNat k))) acc = add acc (sumTo g m) from
+    h _ (Nat.le_refl _)
+  intro m
+  induction m with
+  | zero => intro _; exact (add_zero _).symm
+  | succ m ih =>
+    intro hm
+    rw [List.range_succ, List.foldl_append, ih (by omega)]
+    simp only [List.foldl_cons, List.foldl_nil]
+    have xm : (UInt64.ofNat m).toNat = m := u_ofNat (by omega)
+    rw [hstep _ _ m (by omega) (by
+      unfold entryAt
+      rw [hLo]
+      simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h3U, hloU, xm]; omega)]
+    exact add_assoc _ _ _
+
 /-- **A block's compiled reference coefficient is `Block.refCoeff`.** -/
 theorem refCoeff_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.toNat ≤ 64)
     (hp : PointW (env := env) rJ rI ρJ ρW sides wv.toNat) (t : List F) (ht : t.length < 2 ^ 62)
     (kb : UInt64) (hK : KernAt (env := env) t kb.toNat rJ ρJ) (b : Nat) (hb : b < wd env.w 3)
     (a tv : UInt64) (ha : a.toNat = wd env.w (wd env.w 6 + 5 * b + 4))
-    (htv : tv.toNat = ceilLog2 (wd env.w (wd env.w (wd env.w 6 + 5 * b + 4))))
-    (hvr : tv.toNat ≤ (decode env.w).rowVars) (c : UInt64) :
+    (hvr : tv.toNat ≤ (decode env.w).rowVars) (c : UInt64) (hc : c.toNat < wd env.w (wd env.w 6 + 5 * b + 2)) :
     (refCoeff (H := Model env) t kb (12 + rowVarsOf (Model env) + wv) a tv c : F) =
       (blockAt env.w b).refCoeff sides rJ ρJ (rI.take tv.toNat) c.toNat := by
   obtain ⟨hR, hR56⟩ := rv_facts hw hrv
@@ -345,32 +413,38 @@ theorem refCoeff_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.toNat
     rw [u_add (by simp only [UInt64.reduceToNat]; omega), hR]; rfl
   have hsb : (12 + rowVarsOf (Model env) + wv).toNat = 12 + (decode env.w).rowVars + wv.toNat := by
     rw [u_add (by rw [h12]; omega), h12]
-  unfold refCoeff Block.refCoeff
-  rw [sumEq_eq, rd_toNat a _ ha]
-  simp only [blockAt, tableAt, List.length_map, List.length_range]
-  apply sumTo_congr
-  intro k hk
-  have xk : (UInt64.ofNat k).toNat = k := u_ofNat (by have := hT0.2.1; omega)
-  rw [mul_comm, xk, hp.sliceI hR56 hwv _ _ 0 tv.toNat (by rfl) rfl (by omega)]
-  simp only [List.drop_zero]
-  congr 1
-  have hrow : ((List.range (wd env.w (wd env.w (wd env.w 6 + 5 * b + 4)))).map
-      (rowAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)))).getD k {} =
-      rowAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)) k := by simp [hk]
-  rw [hrow]
-  refine Eq.trans (rowFold_eq sides _ (hp.sidesAt hR56 hwv _ hsb) _ _ a (UInt64.ofNat k)
-    _ _ ha hT0 (by rw [xk]; exact hk) _ _ ?_) (by rw [xk])
-  intro acc kk idx u hw1 ho hidx hu2 _
-  have hkb := hK.1
-  by_cases hc : u.1 = c.toNat
-  · have : (termWord (Model env) a kk == c) = true := by
-      rw [beq_iff_eq]; exact UInt64.toNat_inj.mp (by rw [hw1, hc])
-    rw [ite_eq_left_of this, ite_eq_left_of hc]
-    simp only [add_def, get_def]
-    rw [u_add (by rw [ho]; omega), ho, hK.2 idx hidx, hu2]
-  · have : ¬ (termWord (Model env) a kk == c) = true := by
-      rw [beq_iff_eq]; intro e; apply hc; rw [← hw1, e]
-    rw [ite_eq_right_of_not this, ite_eq_right_of_not hc, add_zero]
+  have hS := hp.sidesAt hR56 hwv _ hsb
+  rw [blockAt_refCoeff env.w b c.toNat hc (fun c hc => templOk_entries hT0 c hc)]
+  unfold refCoeff
+  rw [groupFold_eq a c _ ha hT0 hc hB.2.1 _ (fun k => mul (eqVec (rI.take tv.toNat)
+      (wd env.w (entryAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)) c.toNat k)))
+      (mul (sideW sides (wd env.w (entryAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)) c.toNat k + 1)))
+        (kernel (wd env.w (wd env.w 4 + wd env.w (entryAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)) c.toNat k + 2)))
+          rJ ρJ))) ?_, zero_def, zero_add]
+  · unfold groupAt
+    rw [List.map_map, sumList_range]
+    rfl
+  · intro acc e k hk he
+    obtain ⟨hrow, hside, hop⟩ := (hT0.2.2.2.2.2 c.toNat hc).2.2 k hk
+    have hE := hT0.2.2.2.2.1
+    have hkb := hK.1
+    have er : (rd (Model env) e).toNat = wd env.w (entryAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)) c.toNat k) :=
+      rd_toNat _ _ he
+    have e1 : (e + 1).toNat = entryAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)) c.toNat k + 1 := by
+      rw [UInt64.toNat_add, he]; unfold entryAt at he ⊢; simp only [UInt64.reduceToNat]
+      have := hT0.2.2.2.2.2 c.toNat hc; omega
+    have e2 : (e + 2).toNat = entryAt env.w (wd env.w (wd env.w 6 + 5 * b + 4)) c.toNat k + 2 := by
+      rw [UInt64.toNat_add, he]; unfold entryAt at he ⊢; simp only [UInt64.reduceToNat]
+      have := hT0.2.2.2.2.2 c.toNat hc; omega
+    have es := rd_toNat (env := env) _ _ e1
+    have eop := rd_toNat (env := env) _ _ e2
+    unfold entryAdd
+    simp only [addEqMul_def, mul_def, coord_def, get_def]
+    rw [u_add (by rw [es]; have := hS.1; omega), es, hS.2 _ hside,
+      u_add (by rw [eop]; omega), eop, hK.2 _ hop, er,
+      hp.sliceI hR56 hwv _ _ 0 tv.toNat (by rfl) rfl (by omega)]
+    simp only [List.drop_zero, sideW]
+    rw [mul_comm]
 
 omit hw hrv in
 /-- The guard of `blockRefs` and `receive` reads the scratch list's length exactly below `2 ^ 64`. -/
@@ -466,8 +540,8 @@ theorem blockRefs_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.toNa
       -- the instances' sum
       have vt := v1 (by simp only [List.length_append] at hl1; omega) hwv
       simp only [add_def, mulz_def]
-      rw [top_same _ (by omega), vt, refCoeff_eq hw hrv rJ rI ρJ ρW sides wv hwv hp (t ++ tl1) hl1 kb (hK.append tl1) b hb a tv ha htv
-        (by omega) c]
+      rw [top_same _ (by omega), vt, refCoeff_eq hw hrv rJ rI ρJ ρW sides wv hwv hp (t ++ tl1) hl1 kb (hK.append tl1) b hb a tv ha
+        (by omega) c hcN]
       have h6tv : (6 + tv).toNat = 6 + tv.toNat := by
         rw [u_add (by simp only [UInt64.reduceToNat]; omega)]; rfl
       rw [hp.sliceI hR56 hwv _ _ tv.toNat iv.toNat h6tv rfl hvr, hp.sliceρW hR56 hwv _ _ h12 rfl,
@@ -527,7 +601,7 @@ theorem blockWeight_eq (rJ rI ρJ ρW sides : List F) (wv : UInt64) (hwv : wv.to
   split at hit
   · exact absurd hit (by simp)
   cases hit
-  simp only [Item.vars, blockAt, tableAt, List.length_map, List.length_range] at hvr ⊢
+  simp only [Item.vars, blockAt, templAt, List.length_map, List.length_range] at hvr ⊢
   have hgb : (decode env.w).blocks.getD b default = blockAt env.w b := by
     rw [List.getD_eq_getElem?_getD, decode_block b hb]; rfl
   simp only [WordSys.itemAt, hgb]

@@ -28,12 +28,25 @@ a block's instances has one definition.
 | 7 | `lanes`: the lane variables of the receiver (`0` for `WordAndCo`; `SimdWordAndCo`'s `lane_vars`) |
 
 * shifts: `nOps` packed `ShiftOp`s; a term names its shift by its index here.
-* a row table at `a`: `[n, oC, oO, oT]`, then side `s` of row `i` has the constant `w[oC + 3 i + s]`
-  and the terms `oO[3 i + s] ≤ k < oO[3 i + s + 1]`, term `k` being `(w[oT + 2 k], w[oT + 2 k + 1])`:
-  a word (in a template, a code) and a shift index.
+* the flat rows' table at `a`: `[n, oC, oO, oT]`, then side `s` of row `i` has the constant
+  `w[oC + 3 i + s]` and the terms `oO[3 i + s] ≤ k < oO[3 i + s + 1]`, term `k` being
+  `(w[oT + 2 k], w[oT + 2 k + 1])`: a word and a shift index.
+* a block's template at `a`: `[n, oC, oG, oE]`, the constants as above, then its terms grouped by
+  code: code `c`'s are the entries `oG[c] ≤ e < oG[c + 1]`, entry `e` being three words at
+  `oE + 3 e`: its row, its side and its shift index (`WordRowsSpec.Entry`, the instance left out).
 * block `b`: five words at `oBlocks + 5 b`: `count`, `idxBase`, `nRefs`, `oRefs`, and the address of
-  its template's row table; ref `c` is three words at `oRefs + 3 c`: kind (`0` affine, `1` index),
-  `off`, `stride`.
+  its template; ref `c` is three words at `oRefs + 3 c`: kind (`0` affine, `1` index), `off`,
+  `stride`.
+
+A template is stored by code, not by row, because the step weight needs each code's coefficient
+`Σ_{entries of code c} eq(r_t, row) · side · kernel(shift)` (`refCoeff`), and the constant offset the
+`.index` codes' entries (`indexWAt`): grouped, each is one pass over its own entries, so a block
+costs its terms once; stored by row, each code's coefficient was a pass over the whole template, a
+block's cost its terms times its codes (6.3 s of a block-state EVM circuit's 6.6 s verification).
+The grouping is the layout itself, so nothing about it needs checking beyond bounds, and the
+scratch list stays append-only (an accumulator table per code would need a writable operation
+and its model). `WordRowsCWords.decode` reads a template's row `i`, side `s` as the entries of that
+row and side, code by code.
 
 ## The point
 
@@ -202,7 +215,7 @@ local infixl:70 " ⊠ " => Ops.mul
 @[inline] def rowConstAt (sb a i : UInt64) : H :=
   sum 3 fun s => mulz (Ops.coord (sb + s)) (bitsOf (rd H (rd H (a + 1) + 3 * i + s)))
 
-/-- The word (or code) of term `k` of the row table at `a`. -/
+/-- The word of term `k` of the flat rows' table at `a`. -/
 @[inline] def termWord (H : Type) {T : Type} [Ops H T] (a k : UInt64) : UInt64 := rd H (rd H (a + 3) + 2 * k)
 
 /-- The shift index of term `k`. -/
@@ -264,10 +277,21 @@ decreasing_by exact sub_succ_lt h
   mulz hi (sumEq (rd H 2) 6 tv fun i => rowFold sb a i fun acc k =>
     Ops.addEqMul acc (Ops.get t (kb + termOp H a k)) wb wv (termWord H a k))
 
-/-- `refCoeff c`: the template's terms with code `c`, weighted by row and side. -/
+/-- Fold `step` from `acc` over the entries of code `c` of the template at `a`, each given by its
+address. -/
+@[specialize] def groupFold (a c : UInt64) (step : H → UInt64 → H) (acc : H) : H :=
+  let oG := rd H (a + 2)
+  let lo := rd H (oG + c)
+  loop (rd H (oG + c + 1) - lo) (fun acc k => step acc (rd H (a + 3) + 3 * (lo + k))) 0 acc
+
+/-- `acc + side · v · eq(r_t, row)` for the entry at `e`, the side weights at `sb ..`, `r_t` the
+`tv` coordinates from `6`. -/
+@[inline] def entryAdd (sb tv e : UInt64) (acc v : H) : H :=
+  Ops.addEqMul acc (Ops.coord (sb + rd H (e + 1)) ⊠ v) 6 tv (rd H e)
+
+/-- `refCoeff c`: the template's entries of code `c`, each its kernel weighted by row and side. -/
 @[specialize] def refCoeff (t : T) (kb sb a tv c : UInt64) : H :=
-  sumEq (rd H a) 6 tv fun tr => rowFold sb a tr fun acc k =>
-    if termWord H a k == c then acc ⊞ Ops.get t (kb + termOp H a k) else acc
+  groupFold a c (fun acc e => entryAdd sb tv e acc (Ops.get t (kb + rd H (e + 2)))) zero
 
 /-- `Σ_{c ≥ c0} refSum c · refCoeff c` over the block's affine codes, added to `acc`; push it. A
 scratch list of `2 ^ 58` entries or more stops the sum before its next strided sum (one strided
@@ -398,10 +422,10 @@ decreasing_by exact sub_succ_lt h
 
 /-- `indexW[src]`: the template's `.index` terms' profile at bit `src`, profiles from `pb`. -/
 @[specialize] def indexWAt (t : T) (pb sb a tv nRefs oRefs src : UInt64) : H :=
-  sumEq (rd H a) 6 tv fun tr => rowFold sb a tr fun acc k =>
-    let c := termWord H a k
-    if c < nRefs && rd H (oRefs + 3 * c) == 1 then acc ⊞ Ops.get t (pb + 64 * termOp H a k + src)
-    else acc
+  loop nRefs (fun acc c =>
+    if rd H (oRefs + 3 * c) == 1 then
+      groupFold a c (fun acc e => entryAdd sb tv e acc (Ops.get t (pb + 64 * rd H (e + 2) + src))) acc
+    else acc) 0 zero
 
 /-- Whether a code of `c ≥ c0` is an `.index` ref. -/
 def hasIndex (H : Type) {T : Type} [Ops H T] (oRefs nRefs c : UInt64) : Bool :=
@@ -473,8 +497,8 @@ decreasing_by exact sub_succ_lt h
 /-- `p i` for every `i < n`. -/
 @[inline] def allBelow (n : UInt64) (p : UInt64 → Bool) : Bool := loop n (fun acc i => acc && p i) 0 true
 
-/-- Side `s` of row `i` of the table at `a`: its term range ordered and below `2 ^ 40`, each term's
-shift index below `nOps` and its word (in a template, its code) below `nW`. -/
+/-- Side `s` of row `i` of the flat rows' table at `a`: its term range ordered and below `2 ^ 40`,
+each term's shift index below `nOps` and its word below `nW`. -/
 @[inline] def sideOk (H : Type) {T : Type} [Ops H T] (nOps nW a i s : UInt64) : Bool :=
   let oO := rd H (a + 2)
   let lo := rd H (oO + 3 * i + s)
@@ -486,6 +510,18 @@ shift index below `nOps` and its word (in a template, its code) below `nW`. -/
 @[inline] def tableOk (H : Type) {T : Type} [Ops H T] (nOps nW a n : UInt64) : Bool :=
   a < big && n < big && rd H (a + 1) < big && rd H (a + 2) < big && rd H (a + 3) < big &&
     allBelow n fun i => allBelow 3 fun s => sideOk H nOps nW a i s
+
+/-- The template at `a` of `n` rows and `nRefs` codes (`WordRowsCWords.TemplOk`): its header below
+`2 ^ 40`, each code's entry range ordered and below `2 ^ 40`, each entry's row below `n`, side below
+`3` and shift index below `nOps`. -/
+@[inline] def templOk (H : Type) {T : Type} [Ops H T] (nOps nRefs a n : UInt64) : Bool :=
+  a < big && n < big && rd H (a + 1) < big && rd H (a + 2) < big && rd H (a + 3) < big &&
+    allBelow nRefs fun c =>
+      rd H (rd H (a + 2) + c) ≤ rd H (rd H (a + 2) + c + 1) && rd H (rd H (a + 2) + c + 1) < big &&
+        allBelow (rd H (rd H (a + 2) + c + 1) - rd H (rd H (a + 2) + c)) fun k =>
+          rd H (rd H (a + 3) + 3 * (rd H (rd H (a + 2) + c) + k)) < n &&
+            rd H (rd H (a + 3) + 3 * (rd H (rd H (a + 2) + c) + k) + 1) < 3 &&
+            rd H (rd H (a + 3) + 3 * (rd H (rd H (a + 2) + c) + k) + 2) < nOps
 
 /-- An `.affine off stride` reference of a block of `count ≥ 1` instances reads words below `wc`:
 `off + (count - 1) · stride < wc`, decided without overflow. -/
@@ -500,7 +536,7 @@ def wordsOk (H : Type) {T : Type} [Ops H T] : Bool :=
     allBelow (rd H 3) fun b =>
       rd H (rd H 6 + 5 * b) < big && rd H (rd H 6 + 5 * b + 2) < big && rd H (rd H 6 + 5 * b + 3) < big &&
         rd H (rd H 6 + 5 * b + 4) < big &&
-        tableOk H (rd H 1) (rd H (rd H 6 + 5 * b + 2)) (rd H (rd H 6 + 5 * b + 4))
+        templOk H (rd H 1) (rd H (rd H 6 + 5 * b + 2)) (rd H (rd H 6 + 5 * b + 4))
           (rd H (rd H (rd H 6 + 5 * b + 4))) &&
         allBelow (rd H (rd H 6 + 5 * b + 2)) fun c =>
           rd H (rd H (rd H 6 + 5 * b + 3) + 3 * c) ≤ 1 &&

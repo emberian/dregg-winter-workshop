@@ -26,10 +26,10 @@ def lit : List UInt64 :=
    1, 0, 2, 1, 0, 3, 3, 0,
    2, 9, 2, 42, 48,
    0, 1, 2, 1, 0, 0,
-   1, 52, 55, 59,
+   1, 52, 55, 58,
    0, 0, 1,
-   0, 1, 2, 2,
-   0, 2, 1, 0]
+   0, 1, 2,
+   0, 0, 2, 0, 1, 0]
 
 /-- Word `i` of `lit`, zero past it (`Arena::word`). -/
 def w (i : UInt64) : UInt64 := lit.getD i.toNat 0

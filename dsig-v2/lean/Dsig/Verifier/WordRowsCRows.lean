@@ -110,11 +110,12 @@ end spec
 
 /-- `tiny`'s words in `WordRowsC`'s layout (as `dsig-slab`'s `word_rows_lean::words` writes them):
     header `[10, 4, 1, 1, 7, 11, 26]`, the shifts `0, 2, 5, 257`, the flat rows' table at 11, the
-    block record at 26, its refs at 31 (`affine 4 2`, `index`) and its template's table at 37. -/
+    block record at 26, its refs at 31 (`affine 4 2`, `index`) and its template at 37 (code `0`'s
+    two entries, then code `1`'s one). -/
 def tinyWords : List UInt64 :=
   [10, 4, 1, 1, 7, 11, 26, 0, 2, 5, 257, 1, 15, 18, 22, 5, 0, 0, 0, 1, 1, 2, 1, 0, 2, 3,
-    3, 7, 2, 31, 37, 0, 4, 2, 1, 0, 0, 2, 41, 47, 54, 0, 1, 0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 3,
-    0, 0, 1, 2, 0, 1]
+    3, 7, 2, 31, 37, 0, 4, 2, 1, 0, 0, 2, 41, 47, 50, 0, 1, 0, 0, 0, 0, 0, 2, 3,
+    0, 0, 0, 1, 2, 1, 0, 1, 2]
 
 def tinyW (i : UInt64) : UInt64 := tinyWords.getD i.toNat 0
 

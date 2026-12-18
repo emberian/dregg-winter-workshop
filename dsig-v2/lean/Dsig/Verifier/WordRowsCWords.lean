@@ -7,7 +7,9 @@ import Dsig.Verifier.WiringCWords
 out as its module doc says). `decode` is the `WordRowsSpec.WordSys` those words hold, and
 `WordsOk` is what makes the code's `UInt64` index arithmetic over them exact: every count and
 offset below `2 ^ 40`, every term range ordered, every term's shift index inside the shift list,
-every reference kind `0` or `1`. The compiled `WordRowsC.wordsOk` decides it (`wordsOk_iff`); the
+every template entry inside its template's rows and sides, every reference kind `0` or `1`. A
+template's terms are stored code by code (`groupAt`), and `decode` reads side `s` of its row `t` as
+that row and side's entries in code order (`templSideAt`). The compiled `WordRowsC.wordsOk` decides it (`wordsOk_iff`); the
 Rust evaluator refuses words it rejects.
 
 Over the model instance (`WordRowsCSound.instModel`):
@@ -56,15 +58,45 @@ def tableAt (w : UInt64 → UInt64) (a n : Nat) : List Row := (List.range n).map
 def refAt (w : UInt64 → UInt64) (o c : Nat) : BlockRef :=
   if wd w (o + 3 * c) = 0 then .affine (wd w (o + 3 * c + 1)) (wd w (o + 3 * c + 2)) else .index
 
+/-- The address of entry `k` of code `c` in the template at `a`. -/
+def entryAt (w : UInt64 → UInt64) (a c k : Nat) : Nat := wd w (a + 3) + 3 * (wd w (wd w (a + 2) + c) + k)
+
+/-- The entries of code `c` in the template at `a`, each its row, its side and the packed shift its
+index names in the shift list. -/
+def groupAt (w : UInt64 → UInt64) (a c : Nat) : List (Nat × Nat × Nat) :=
+  (List.range (wd w (wd w (a + 2) + c + 1) - wd w (wd w (a + 2) + c))).map fun k =>
+    (wd w (entryAt w a c k), wd w (entryAt w a c k + 1), wd w (wd w 4 + wd w (entryAt w a c k + 2)))
+
+/-- The entries of the first `N` codes of the template at `a`, code by code, each as its code, row,
+side and packed shift. -/
+def templEntries (w : UInt64 → UInt64) (a N : Nat) : List (Nat × Nat × Nat × Nat) :=
+  (List.range N).flatMap fun c => (groupAt w a c).map fun e => (c, e)
+
+/-- The term an entry gives side `s` of row `t`: its code and shift, when it is of that row and
+side. -/
+def selAt (t s : Nat) (x : Nat × Nat × Nat × Nat) : Option (Nat × Nat) :=
+  if x.2.1 = t ∧ x.2.2.1 = s then some (x.1, x.2.2.2) else none
+
+/-- Side `s` of row `i` of the template at `a` of `N` codes: its constant, and the entries of that
+row and side, code by code. -/
+def templSideAt (w : UInt64 → UInt64) (a N i s : Nat) : Side :=
+  ⟨wd w (wd w (a + 1) + 3 * i + s), (templEntries w a N).filterMap (selAt i s)⟩
+
+def templRowAt (w : UInt64 → UInt64) (a N i : Nat) : Row :=
+  ⟨templSideAt w a N i 0, templSideAt w a N i 1, templSideAt w a N i 2⟩
+
+/-- The first `n` rows of the template at `a` of `N` codes. -/
+def templAt (w : UInt64 → UInt64) (a n N : Nat) : List Row := (List.range n).map (templRowAt w a N)
+
 /-- Block `b`, from its record at `w[6] + 5 b`. -/
 def blockAt (w : UInt64 → UInt64) (b : Nat) : Block :=
   let r := wd w 6 + 5 * b
   ⟨wd w r, wd w (r + 1), (List.range (wd w (r + 2))).map (refAt w (wd w (r + 3))),
-    tableAt w (wd w (r + 4)) (wd w (wd w (r + 4)))⟩
+    templAt w (wd w (r + 4)) (wd w (wd w (r + 4))) (wd w (r + 2))⟩
 
 /-- The word system the words hold: the flat rows are the first `w[2]` rows of the table at `w[5]`
-(the code reads their count from word `2`), a block's template the rows its table's header
-counts. -/
+(the code reads their count from word `2`), a block's template the rows its header counts, each
+side's terms its entries code by code. -/
 def decode (w : UInt64 → UInt64) : WordSys :=
   ⟨wd w 0, tableAt w (wd w 5) (wd w 2), (List.range (wd w 3)).map (blockAt w)⟩
 
@@ -85,9 +117,22 @@ def TableOk (w : UInt64 → UInt64) (nOps nW a n : Nat) : Prop :=
 instance (w : UInt64 → UInt64) (nOps nW a n : Nat) : Decidable (TableOk w nOps nW a n) := by
   unfold TableOk; infer_instance
 
+/-- The template at `a` of `n` rows and `N` codes is in bounds: its header below `2 ^ 40`, each
+code's entry range ordered and below `2 ^ 40`, each entry's row below `n`, its side below `3` and its
+shift index below `nOps`. -/
+def TemplOk (w : UInt64 → UInt64) (nOps N a n : Nat) : Prop :=
+  a < 2 ^ 40 ∧ n < 2 ^ 40 ∧ wd w (a + 1) < 2 ^ 40 ∧ wd w (a + 2) < 2 ^ 40 ∧ wd w (a + 3) < 2 ^ 40 ∧
+  ∀ c < N,
+    wd w (wd w (a + 2) + c) ≤ wd w (wd w (a + 2) + c + 1) ∧ wd w (wd w (a + 2) + c + 1) < 2 ^ 40 ∧
+    ∀ k < wd w (wd w (a + 2) + c + 1) - wd w (wd w (a + 2) + c),
+      wd w (entryAt w a c k) < n ∧ wd w (entryAt w a c k + 1) < 3 ∧ wd w (entryAt w a c k + 2) < nOps
+
+instance (w : UInt64 → UInt64) (nOps N a n : Nat) : Decidable (TemplOk w nOps N a n) := by
+  unfold TemplOk; infer_instance
+
 /-- What makes the code's index arithmetic exact, and the word and code bounds of
-`WordSystem::validate`: flat terms read words below `wordCount` (word `0`), template terms name
-references of their block, and an `.affine off stride` reference of a block with instances reads
+`WordSystem::validate`: flat terms read words below `wordCount` (word `0`), template entries lie in
+their template's rows and sides (a template's codes are its references by construction), and an `.affine off stride` reference of a block with instances reads
 words below `wordCount` in its last instance. `WordsOk.ok` turns it into `WordSys.ok`. -/
 def WordsOk (w : UInt64 → UInt64) : Prop :=
   wd w 1 < 2 ^ 40 ∧ wd w 3 < 2 ^ 40 ∧ wd w 4 < 2 ^ 40 ∧ wd w 6 < 2 ^ 40 ∧
@@ -95,7 +140,7 @@ def WordsOk (w : UInt64 → UInt64) : Prop :=
   ∀ b < wd w 3,
     wd w (wd w 6 + 5 * b) < 2 ^ 40 ∧ wd w (wd w 6 + 5 * b + 2) < 2 ^ 40 ∧
     wd w (wd w 6 + 5 * b + 3) < 2 ^ 40 ∧ wd w (wd w 6 + 5 * b + 4) < 2 ^ 40 ∧
-    TableOk w (wd w 1) (wd w (wd w 6 + 5 * b + 2)) (wd w (wd w 6 + 5 * b + 4))
+    TemplOk w (wd w 1) (wd w (wd w 6 + 5 * b + 2)) (wd w (wd w 6 + 5 * b + 4))
       (wd w (wd w (wd w 6 + 5 * b + 4))) ∧
     ∀ c < wd w (wd w 6 + 5 * b + 2), wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c) ≤ 1 ∧
       (wd w (wd w (wd w 6 + 5 * b + 3) + 3 * c) = 0 → wd w (wd w 6 + 5 * b) = 0 ∨
@@ -117,6 +162,23 @@ theorem tableAt_termsBelow {w : UInt64 → UInt64} {nOps nW a n : Nat} (h : Tabl
   obtain ⟨k, hk, rfl⟩ := ht
   exact ((h.2.2.2.2.2 i hi s hs).2.2 k hk).2
 
+/-- A template's rows name only its codes. -/
+theorem templAt_termsBelow (w : UInt64 → UInt64) (a n N : Nat) : ∀ R ∈ templAt w a n N, R.termsBelow N := by
+  intro R hR s hs t ht
+  simp only [templAt, List.mem_map, List.mem_range] at hR
+  obtain ⟨i, hi, rfl⟩ := hR
+  have hside : (templRowAt w a N i).side s = templSideAt w a N i s := by
+    rcases (show s = 0 ∨ s = 1 ∨ s = 2 by omega) with rfl | rfl | rfl <;> rfl
+  rw [hside] at ht
+  simp only [templSideAt, List.mem_filterMap] at ht
+  obtain ⟨x, hx, hsel⟩ := ht
+  simp only [templEntries, List.mem_flatMap, List.mem_range, List.mem_map] at hx
+  obtain ⟨c, hc, e, -, rfl⟩ := hx
+  unfold selAt at hsel
+  split at hsel
+  · cases hsel; exact hc
+  · cases hsel
+
 /-- **Words that `WordsOk` admits hold a system that `WordSys.ok` admits**, so the spec's
 multilinear-extension theorems (`WordSys.weight_eq_mle`) need nothing beyond the compiled
 `wordsOk` (`wordsOk_sound`). -/
@@ -126,8 +188,7 @@ theorem WordsOk.ok {w : UInt64 → UInt64} (hw : WordsOk w) : (decode w).ok := b
   obtain ⟨b, hb, rfl⟩ := hB
   have hB := hw.2.2.2.2.2 b hb
   refine ⟨?_, ?_⟩
-  · have := tableAt_termsBelow hB.2.2.2.2.1
-    simpa [blockAt] using this
+  · simpa [blockAt] using templAt_termsBelow w _ _ _
   · by_cases h0 : wd w (wd w 6 + 5 * b) = 0
     · exact Or.inl h0
     · refine Or.inr fun ref href => ?_
@@ -287,7 +348,7 @@ theorem itemVars_toNat (j : UInt64) (hj : j.toNat < 1 + wd env.w 3) :
     have hc := rd_toNat (env := env) _ _ hr
     have ha := rd_toNat (env := env) _ _ (lin _ 4 _ 4 hr rfl (by have := hw.2.1; have := hw.2.2.2.1; omega))
     have hn := rd_toNat (env := env) _ _ ha
-    simp only [blockAt, tableAt, List.length_map, List.length_range]
+    simp only [blockAt, templAt, List.length_map, List.length_range]
     by_cases he : wd env.w (wd env.w 6 + 5 * (j.toNat - 1)) = 0 ∨
         wd env.w (wd env.w (wd env.w 6 + 5 * (j.toNat - 1) + 4)) = 0
     · have hne : ¬ ((rd (Model env) (rd (Model env) 6 + 5 * (j - 1)) != 0 &&
@@ -305,7 +366,8 @@ theorem itemVars_toNat (j : UInt64) (hj : j.toNat < 1 + wd env.w 3) :
       rfl
     · have he' : ¬ (wd env.w (wd env.w 6 + 5 * (j.toNat - 1)) = 0 ∨
           (List.range (wd env.w (wd env.w (wd env.w 6 + 5 * (j.toNat - 1) + 4)))).map
-            (rowAt env.w (wd env.w (wd env.w 6 + 5 * (j.toNat - 1) + 4))) = []) := by
+            (templRowAt env.w (wd env.w (wd env.w 6 + 5 * (j.toNat - 1) + 4))
+              (wd env.w (wd env.w 6 + 5 * (j.toNat - 1) + 2))) = []) := by
         simpa using he
       have hyes : (rd (Model env) (rd (Model env) 6 + 5 * (j - 1)) != 0 &&
           rd (Model env) (rd (Model env) (rd (Model env) 6 + 5 * (j - 1) + 4)) != 0) = true := by
@@ -440,7 +502,7 @@ theorem itemAt_vars_le {w : UInt64 → UInt64} (hw : WordsOk w) (k : Nat) (it : 
         rw [decode_block _ hb] at hB
         cases hB
         have hO := hw.2.2.2.2.2 (k - 1) hb
-        simp only [Item.vars, blockAt, tableAt, List.length_map, List.length_range]
+        simp only [Item.vars, blockAt, templAt, List.length_map, List.length_range]
         have := ceilLog2_lt40 _ hO.1; have := ceilLog2_lt40 _ hO.2.2.2.2.1.2.1; omega
     · exact absurd h (by simp)
 
@@ -927,6 +989,57 @@ theorem tableOk_sound (nOps nW a n : UInt64) (h : tableOk (Model env) nOps nW a 
   rw [et0] at hk2
   exact ⟨hk1, hk2⟩
 
+/-- **The compiled `templOk` decides `TemplOk`.** -/
+theorem templOk_sound (nOps N a n : UInt64) (hN : N.toNat < 2 ^ 40) (h : templOk (Model env) nOps N a n = true) :
+    TemplOk env.w nOps.toNat N.toNat a.toNat n.toNat := by
+  unfold templOk at h
+  simp only [Bool.and_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨ha, hn⟩, h1⟩, h2⟩, h3⟩, hall⟩ := h
+  rw [decide_eq_true_eq, UInt64.lt_iff_toNat_lt, big_toNat] at ha hn
+  have e1 : (a + 1).toNat = a.toNat + 1 := by simp only [UInt64.toNat_add, UInt64.reduceToNat]; omega
+  have e2 : (a + 2).toNat = a.toNat + 2 := by simp only [UInt64.toNat_add, UInt64.reduceToNat]; omega
+  have e3 : (a + 3).toNat = a.toNat + 3 := by simp only [UInt64.toNat_add, UInt64.reduceToNat]; omega
+  have b1 := bigw _ h1; have b2 := bigw _ h2; have b3 := bigw _ h3
+  rw [e1] at b1; rw [e2] at b2; rw [e3] at b3
+  refine ⟨ha, hn, b1, b2, b3, fun c hc => ?_⟩
+  have hcode := allBelow_true _ _ hall c hc
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hcode
+  obtain ⟨⟨hle, hhi⟩, hks⟩ := hcode
+  have xc : (UInt64.ofNat c).toNat = c := u_ofNat (by omega)
+  have h2' := rdw (env := env) (a + 2); rw [e2] at h2'
+  have eo : (rd (Model env) (a + 2) + UInt64.ofNat c).toNat = wd env.w (a.toNat + 2) + c := by
+    simp only [UInt64.toNat_add, h2', xc]; omega
+  have eo1 : (rd (Model env) (a + 2) + UInt64.ofNat c + 1).toNat = wd env.w (a.toNat + 2) + c + 1 := by
+    rw [UInt64.toNat_add, eo]; simp only [UInt64.reduceToNat]; omega
+  rw [UInt64.le_iff_toNat_le, rdw, rdw, eo, eo1] at hle
+  rw [UInt64.lt_iff_toNat_lt, big_toNat, rdw, eo1] at hhi
+  refine ⟨hle, hhi, fun k hk => ?_⟩
+  have hsub : (rd (Model env) (rd (Model env) (a + 2) + UInt64.ofNat c + 1) -
+      rd (Model env) (rd (Model env) (a + 2) + UInt64.ofNat c)).toNat =
+      wd env.w (wd env.w (a.toNat + 2) + c + 1) - wd env.w (wd env.w (a.toNat + 2) + c) := by
+    rw [u_sub (by rw [rdw, rdw, eo, eo1]; exact hle), rdw, rdw, eo, eo1]
+  have hk' := allBelow_true _ _ hks k (by rw [hsub]; exact hk)
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hk'
+  obtain ⟨⟨hk0, hk1⟩, hk2⟩ := hk'
+  rw [UInt64.lt_iff_toNat_lt, rdw] at hk0 hk1 hk2
+  have xk : (UInt64.ofNat k).toNat = k := u_ofNat (by omega)
+  have h3' := rdw (env := env) (a + 3); rw [e3] at h3'
+  have hl := rdw (env := env) (rd (Model env) (a + 2) + UInt64.ofNat c); rw [eo] at hl
+  have et0 : (rd (Model env) (a + 3) + 3 * (rd (Model env) (rd (Model env) (a + 2) + UInt64.ofNat c) +
+      UInt64.ofNat k)).toNat = entryAt env.w a.toNat c k := by
+    unfold entryAt
+    simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h3', hl, xk]; omega
+  have et1 : (rd (Model env) (a + 3) + 3 * (rd (Model env) (rd (Model env) (a + 2) + UInt64.ofNat c) +
+      UInt64.ofNat k) + 1).toNat = entryAt env.w a.toNat c k + 1 := by
+    rw [UInt64.toNat_add, et0]; unfold entryAt; simp only [UInt64.reduceToNat]; omega
+  have et2 : (rd (Model env) (a + 3) + 3 * (rd (Model env) (rd (Model env) (a + 2) + UInt64.ofNat c) +
+      UInt64.ofNat k) + 2).toNat = entryAt env.w a.toNat c k + 2 := by
+    rw [UInt64.toNat_add, et0]; unfold entryAt; simp only [UInt64.reduceToNat]; omega
+  rw [et0] at hk0
+  rw [et1] at hk1
+  rw [et2] at hk2
+  exact ⟨hk0, hk1, hk2⟩
+
 omit [LawfulCommRing F] in
 /-- **The compiled `affineOk` decides the last instance's word bound** `off + (count - 1) · stride
 < wc`. -/
@@ -977,7 +1090,7 @@ theorem wordsOk_sound (h : wordsOk (Model env) = true) : WordsOk env.w := by
   have b2 := bigw _ c2; rw [er 2 (by decide)] at b2; simp only [UInt64.reduceToNat] at b2
   have b3' := bigw _ c3; rw [er 3 (by decide)] at b3'; simp only [UInt64.reduceToNat] at b3'
   have b4' := bigw _ c4; rw [er 4 (by decide)] at b4'; simp only [UInt64.reduceToNat] at b4'
-  have ctab' := tableOk_sound _ _ _ _ ctab
+  have ctab' := templOk_sound _ _ _ _ (by rw [rdw, er 2 (by decide)]; exact b2) ctab
   rw [rdw, rdw, rdw, rdw, rdw, er 2 (by decide), er 4 (by decide)] at ctab'
   simp only [UInt64.reduceToNat] at ctab'
   refine ⟨b0, b2, b3', b4', ctab', fun c hc => ?_⟩

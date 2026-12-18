@@ -118,6 +118,99 @@ theorem sizeSum_mem (it : Item) : ∀ l : List Item, it ∈ l → 2 ^ it.vars �
     · omega
     · exact Nat.le_trans (sizeSum_mem it l h) (Nat.le_add_left _ _)
 
+/-! ## A template's rows, code by code
+
+`WordRowsCWords.decode` reads side `s` of a template's row `t` as the entries of that row and side,
+code by code (`templSideAt`). A sum over the rows weighted by row and side is then the same sum
+over the entries, code by code (`templ_rows_sum`): what lets the compiled code evaluate each code's
+coefficient by one pass over that code's entries. -/
+
+section templates
+
+open Dsig.Compiler.UniformRowBlockSound (sumTo_unique)
+open Dsig.Piop.Twist (sumTo sumTo_add sumTo_congr sumTo_eq_zero)
+
+theorem sumList_zeros {α : Type} (l : List α) : sumList (l.map fun _ => (zero : F)) = zero := by
+  induction l with
+  | nil => rfl
+  | cons a l ih => show add zero (sumList (l.map fun _ => (zero : F))) = zero; rw [ih, zero_add]
+
+theorem sumList_sel_cons (t s : Nat) (x : Nat × Nat × Nat × Nat) (L : List (Nat × Nat × Nat × Nat))
+    (f : Nat × Nat → F) :
+    sumList (((x :: L).filterMap (selAt t s)).map f) =
+      add (if x.2.1 = t ∧ x.2.2.1 = s then f (x.1, x.2.2.2) else zero)
+        (sumList ((L.filterMap (selAt t s)).map f)) := by
+  by_cases h : x.2.1 = t ∧ x.2.2.1 = s
+  · have hs : selAt t s x = some (x.1, x.2.2.2) := by unfold selAt; rw [ite_eq_left_of h]
+    rw [List.filterMap_cons_some hs, ite_eq_left_of h]; rfl
+  · have hs : selAt t s x = none := by unfold selAt; rw [ite_eq_right_of_not h]
+    rw [List.filterMap_cons_none hs, ite_eq_right_of_not h, zero_add]
+
+/-- **A sum over rows and sides of the terms the entries give is the sum over the entries.** -/
+theorem entries_sum (rT sides : List F) (f : Nat × Nat → F) (n : Nat) :
+    ∀ (L : List (Nat × Nat × Nat × Nat)), (∀ x ∈ L, x.2.1 < n ∧ x.2.2.1 < 3) →
+    sumTo (fun t => mul (eqVec rT t) (sumTo (fun s => mul (sideW sides s)
+        (sumList ((L.filterMap (selAt t s)).map f))) 3)) n =
+      sumList (L.map fun x => mul (eqVec rT x.2.1) (mul (sideW sides x.2.2.1) (f (x.1, x.2.2.2))))
+  | [], _ => by
+    refine sumTo_eq_zero n fun t _ => ?_
+    rw [show sumTo (fun s => mul (sideW sides s) (sumList (((([] : List (Nat × Nat × Nat × Nat)).filterMap
+      (selAt t s))).map f))) 3 = zero from sumTo_eq_zero 3 fun s _ => mul_zero _, mul_zero]
+  | x :: L, hL => by
+    have ih := entries_sum rT sides f n L fun y hy => hL y (List.mem_cons_of_mem _ hy)
+    obtain ⟨hr, hs⟩ := hL x List.mem_cons_self
+    simp only [sumList_sel_cons, left_distrib]
+    rw [sumTo_congr n (fun t _ => by rw [sumTo_add, left_distrib]), sumTo_add, ih, List.map_cons]
+    show _ = add _ _
+    congr 1
+    rw [sumTo_unique _ n x.2.1 hr, sumTo_unique _ 3 x.2.2.1 hs, ite_eq_left_of (show x.2.1 = x.2.1 ∧ x.2.2.1 = x.2.2.1 from ⟨rfl, rfl⟩)]
+    · intro s _ hs'
+      rw [ite_eq_right_of_not (fun h => hs' h.2.symm), mul_zero]
+    · intro t _ ht
+      rw [sumTo_eq_zero 3 fun s _ => by rw [ite_eq_right_of_not (fun h => ht h.1.symm), mul_zero], mul_zero]
+
+/-- The entries of a template `TemplOk` admits lie in its rows and sides. -/
+theorem templOk_entries {w : UInt64 → UInt64} {nOps N a n : Nat} (h : TemplOk w nOps N a n) :
+    ∀ c < N, ∀ e ∈ groupAt w a c, e.1 < n ∧ e.2.1 < 3 := by
+  intro c hc e he
+  simp only [groupAt, List.mem_map, List.mem_range] at he
+  obtain ⟨k, hk, rfl⟩ := he
+  have := (h.2.2.2.2.2 c hc).2.2 k hk
+  exact ⟨this.1, this.2.1⟩
+
+theorem templAt_length (w : UInt64 → UInt64) (a n N : Nat) : (templAt w a n N).length = n := by
+  simp [templAt]
+
+/-- **A template's rows weighted by row and side, read code by code.** -/
+theorem templ_rows_sum (w : UInt64 → UInt64) (a n N : Nat)
+    (hE : ∀ c < N, ∀ e ∈ groupAt w a c, e.1 < n ∧ e.2.1 < 3) (rT sides : List F) (f : Nat × Nat → F) :
+    sumTo (fun t => mul (eqVec rT t) (rowSum sides ((templAt w a n N).getD t {}) f)) n =
+      sumTo (fun c => sumList ((groupAt w a c).map fun e =>
+        mul (eqVec rT e.1) (mul (sideW sides e.2.1) (f (c, e.2.2))))) N := by
+  have hL : ∀ x ∈ templEntries w a N, x.2.1 < n ∧ x.2.2.1 < 3 := by
+    intro x hx
+    simp only [templEntries, List.mem_flatMap, List.mem_range, List.mem_map] at hx
+    obtain ⟨c, hc, e, he, rfl⟩ := hx
+    exact hE c hc e he
+  have hrow : ∀ t, t < n → rowSum sides ((templAt w a n N).getD t {}) f =
+      sumTo (fun s => mul (sideW sides s) (sumList (((templEntries w a N).filterMap (selAt t s)).map f))) 3 := by
+    intro t ht
+    rw [show (templAt w a n N).getD t {} = templRowAt w a N t by simp [templAt, ht]]
+    unfold rowSum
+    exact sumTo_congr 3 fun s hs => by
+      rw [show (templRowAt w a N t).side s = templSideAt w a N t s by
+        rcases (show s = 0 ∨ s = 1 ∨ s = 2 by omega) with rfl | rfl | rfl <;> rfl]
+      rfl
+  have hsum : sumTo (fun t => mul (eqVec rT t) (rowSum sides ((templAt w a n N).getD t {}) f)) n =
+      sumTo (fun t => mul (eqVec rT t) (sumTo (fun s => mul (sideW sides s)
+        (sumList (((templEntries w a N).filterMap (selAt t s)).map f))) 3)) n :=
+    sumTo_congr n fun t ht => by rw [hrow t ht]
+  rw [hsum, entries_sum rT sides f n _ hL]
+  simp only [templEntries, sumList_flatMap, List.map_map, Function.comp_def]
+  rw [sumList_range]
+
+end templates
+
 section rowdot
 
 variable (hw : WordsOk env.w) (hrv : (rowVarsOf (Model env)).toNat < 64)
@@ -208,7 +301,7 @@ theorem itemDot_eq (τI rI : List F) (hp : PointDot (env := env) τI rI) (j c : 
     have hn := rd_toNat (env := env) _ _ ha
     generalize rd (Model env) (rd (Model env) (rd (Model env) 6 + 5 * (j - 1) + 4)) = nU at hn ⊢
     generalize rd (Model env) (rd (Model env) 6 + 5 * (j - 1)) = cU at hc ⊢
-    simp only [blockAt, tableAt, List.length_map, List.length_range] at hvr ⊢
+    simp only [blockAt, templAt, List.length_map, List.length_range] at hvr ⊢
     have htv : (clog nU).toNat = ceilLog2 (wd env.w (wd env.w (wd env.w 6 + 5 * (j.toNat - 1) + 4))) := by
       rw [clog_toNat, hn]
     have hiv : (clog cU).toNat = ceilLog2 (wd env.w (wd env.w 6 + 5 * (j.toNat - 1))) := by rw [clog_toNat, hc]
@@ -229,7 +322,7 @@ theorem itemDot_eq (τI rI : List F) (hp : PointDot (env := env) τI rI) (j c : 
       hslice _ _ 0 tv rfl htv (by omega), hslice' _ _ 0 tv (by rw [hR]; rfl) htv (by omega),
       hslice _ _ tv iv htv hiv (by omega), hslice' _ _ tv iv (by rw [hpl (rowVarsOf (Model env)) (clog nU) hR (by rw [htv]; omega), htv]) hiv (by omega),
       hn, hc]
-    simp [List.take_of_length_le, hτ, hr, decode_block (w := env.w) _ hb, blockAt, tableAt]
+    simp [List.take_of_length_le, hτ, hr, decode_block (w := env.w) _ hb, blockAt, templAt]
 
 /-- **The compiled row weight is `WordSys.rowDot`**: at the point `τ_i ++ r_i` (each of the
 decoded system's `rowVars` coordinates), `rowDotAt` extends the scratch list and its last entry is
