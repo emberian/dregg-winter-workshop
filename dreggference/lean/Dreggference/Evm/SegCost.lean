@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Census
 import Dreggference.Evm.LowerCost
-import Dreggference.Evm.SegLift
+import Dreggference.Evm.SegKey
 import Dsig.Cost.Circuit
 import PanZk.Keccak.KeccakCall
 import Dreggference.Evm.PathKey
@@ -1124,10 +1124,10 @@ def TStat.add (a b : TStat) : TStat :=
 /-- The key of a branch-free template tree (`Sym.keyOf` of its path circuit: Keccak-f permutations
 as calls, then linear elimination, as `segKey` is); with `brk`, the `breakdown` of its path circuit
 before elimination. -/
-def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (brk : Bool) : TStat :=
+def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (ms : List (Sym.Expr × Bool)) (brk : Bool) : TStat :=
   match t.walk [] with
   | some (cs, t') =>
-    let P := Sym.specOf cs t'
+    let P := Sym.specOf (cs ++ ms) t'
     let cc := ((Sym.lowerPath P).run SlabSt.empty).2.toCircuit
     let fails := (cc.andRows.filter (· == Sym.failRow)).length
     let bk := if brk then breakdown P (2 * t'.allWrites.length) nHand else {}
@@ -1172,17 +1172,17 @@ def noPathWhy (t : Sym.Tree) : Option String :=
 /-- A segment template: its tree and the number of stack words it hands out at its cut (`none`
 where it ends the frame), or why the block has none. -/
 inductive Tmpl where
-  | tree (key : UInt64) (t : Sym.Tree) (nHand : Option Nat)
+  | tree (key : UInt64) (t : Sym.Tree) (nHand : Option Nat) (ms : List (Sym.Expr × Bool))
   | stop (why : String)
 
 def tmplOf (cfg : Sym.Cfg) (c : Sym.Code) (start : Nat) : Tmpl :=
   let depth := Seg.segDepth c.getOp start
   match Seg.segLift cfg c.getOp c.jumpOk start depth with
-  | .ok t => .tree (treeKey false 7 t) t none
+  | .ok t => .tree (treeKey false 7 t) t none []
   | .error st =>
     if st.why == .fuel then
       let t := st.pre (Seg.cutLeaf st.state depth)
-      .tree (treeKey false 7 t) t (some (Seg.pubWords 0 depth st.state.stack).length)
+      .tree (treeKey false 7 t) t (some (Seg.pubWords 0 depth st.state.stack).length) (Seg.memConds st.state.mem)
     else .stop (stopKey st)
 
 /-- Per distinct template: instances, instances with a link, linked ports. -/
@@ -1261,9 +1261,9 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
       | some key => pure key
       | none =>
         match tmplOf cfg c start with
-        | .tree key t nHand =>
+        | .tree key t nHand ms =>
           if !lb.tmpls.contains key then
-            lb := { lb with tmpls := lb.tmpls.insert key (lowerTmpl t nHand true), fcTmpl := lb.fcTmpl.add fc }
+            lb := { lb with tmpls := lb.tmpls.insert key (lowerTmpl t nHand ms true), fcTmpl := lb.fcTmpl.add fc }
             if let some why := noPathWhy t then lb := { lb with noPath := lb.noPath.insert key why }
           lb := { lb with lifted := lb.lifted.insert k (some key) }
           pure (some key)
@@ -1317,7 +1317,7 @@ def library (feats : List Sym.Feature) (code : ByteArray) : Nat × Nat × Nat ×
   starts.foldl (fun (nb, nt, instrs, st, stops) start =>
     let n := Seg.blockLen c.getOp start
     match tmplOf cfg c start with
-    | .tree _ t nHand => (nb + 1, nt + 1, instrs + n, st.add (lowerTmpl t nHand false), stops)
+    | .tree _ t nHand ms => (nb + 1, nt + 1, instrs + n, st.add (lowerTmpl t nHand ms false), stops)
     | .stop why => (nb + 1, nt, instrs, st, stops.insert why (stops.getD why 0 + 1))) (0, 0, 0, {}, {})
 
 def printBrk (rows : List (String × Sym.Cost × Sym.Cost)) : IO Unit := do
