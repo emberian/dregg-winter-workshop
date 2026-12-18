@@ -644,6 +644,8 @@ theorem enter_re {child : Frame} (hk : child.message.kind = .call) (O Sc : State
     (hr : child.message.transfersValue ∧ child.message.context.value ≠ 0 →
       AcctEq Sc child.checkpoint.world.state child.message.context.recipient)
     (hpre : ∀ w a x, child.message.transfer child.checkpoint.world = .ok w →
+      child.message.codeAddress = some a →
+      (!child.message.disablePrecompiles && child.message.context.block.rules.isPrecompile a) = true →
       runPrecompile (Frame.entered child child.startState w) a = .ok x →
       SettleAgree child Sc (xferSt child.message Sc) x) :
     enter ⟨reMsg O child.message, reState Sc child.checkpoint⟩ =
@@ -670,13 +672,14 @@ theorem enter_re {child : Frame} (hk : child.message.kind = .call) (O Sc : State
     | some a =>
       dsimp only
       split
-      · rw [runPrecompile_re]
+      · rename_i hpc
+        rw [runPrecompile_re]
         simp only [reEntry]
         cases hp : runPrecompile (Frame.entered child child.startState w) a with
         | error f => rfl
         | ok x =>
           show Frame.Entry.done (Jaune.settle _ (reExit _ x)) = Frame.Entry.done ((Jaune.settle child x).map (reRes _))
-          rw [settle_re hk O Sc _ x (hpre w a x ht hp)]
+          rw [settle_re hk O Sc _ x (hpre w a x ht hca hpc hp)]
       · rfl
 
 #assert_std_axioms runPrecompile_re enter_re
@@ -1388,5 +1391,70 @@ theorem origAt_of_replays {L : List Acc} {E1 E2 O1 O2 : State} {g1 g2 : Key → 
       exact U256.toNat_inj _ _ this
 
 #assert_std_axioms Acc.steps_untouched Acc.steps_firstIn origAt_of_replays
+
+/-! ## A child's entry on another state -/
+
+/-- **A value transfer's accesses replaying on two states' views pin the accounts it reads.** -/
+theorem xferAcc_acctEq (hc : ¬ Collision) {m : Message} {Wc We : AcctW} {S S0 : State} {rest rest' : List Acc}
+    {g g' : Key → Val} (h : Acc.steps (view S) (xferAcc m Wc We ++ rest) = some g)
+    (h0 : Acc.steps (view S0) (xferAcc m Wc We ++ rest') = some g') :
+    (m.transfersValue ∧ m.context.value ≠ 0 → AcctEq S S0 m.context.caller) ∧
+      (m.transfersValue ∧ m.context.value ≠ 0 → AcctEq S S0 m.context.recipient) := by
+  have key : m.transfersValue ∧ m.context.value ≠ 0 →
+      view S (.acct m.context.caller) = view S0 (.acct m.context.caller) ∧
+      view S (.acct m.context.recipient) = view S0 (.acct m.context.recipient) := by
+    intro hx
+    simp only [xferAcc, hx, ne_eq, not_false_eq_true, and_self, ↓reduceIte, List.cons_append, List.nil_append] at h h0
+    obtain ⟨a1, h⟩ := steps_rd h
+    obtain ⟨b1, h0⟩ := steps_rd h0
+    rw [steps_wr] at h h0
+    obtain ⟨a2, _⟩ := steps_rd h
+    obtain ⟨b2, _⟩ := steps_rd h0
+    refine ⟨by rw [a1, b1], ?_⟩
+    by_cases hrc : m.context.recipient = m.context.caller
+    · rw [hrc, a1, b1]
+    · simp only [setV, if_neg (show Key.acct m.context.recipient ≠ Key.acct m.context.caller from
+        fun h => hrc (Key.acct.inj h))] at a2 b2
+      rw [a2, b2]
+  exact ⟨fun hx => acctEq_of_view hc (key hx).1, fun hx => acctEq_of_view hc (key hx).2⟩
+
+/-- **A call child that runs code is entered on another state as on its own.** For a call child
+whose accesses (transfer, then its own) replay on the views of its checkpoint's world and of a
+state `Sc`, with the transfer leaving neither account empty: if the child runs code (`enter` gives
+`cr`), the child entered from `Sc` with original state `O` runs the same frame with the world's
+state `xferSt` leaves on `Sc` and original state `O`, and the view of that state is the replay's
+after the transfer. Who discharges the hypotheses: the read/write table (`hs`, `hs0`); the
+frame's links (`hok`, `Tree.Linked`). -/
+theorem enter_run_re (hc : ¬ Collision) {child : Frame} {cr : Frame.Running} (hk : child.message.kind = .call)
+    (O Sc : State) {Wc We : AcctW} {rest rest' : List Acc} {g g0 : Key → Val} (hok : XferOk child.message Wc We)
+    (hs : Acc.steps (view Sc) (xferAcc child.message Wc We ++ rest) = some g)
+    (hs0 : Acc.steps (view child.checkpoint.world.state) (xferAcc child.message Wc We ++ rest') = some g0)
+    (hen : enter child = .run cr) :
+    enter ⟨reMsg O child.message, reState Sc child.checkpoint⟩ =
+        .run ⟨cr.pc, reCtx O cr.context, reState (xferSt child.message Sc) cr.state⟩ ∧
+      ∃ gx, Acc.steps (view Sc) (xferAcc child.message Wc We) = some gx ∧
+        view (xferSt child.message Sc) = gx ∧ Acc.steps gx rest = some g := by
+  obtain ⟨hcE, hrE⟩ := xferAcc_acctEq hc hs hs0
+  have hpre : ∀ w a x, child.message.transfer child.checkpoint.world = .ok w →
+      child.message.codeAddress = some a →
+      (!child.message.disablePrecompiles && child.message.context.block.rules.isPrecompile a) = true →
+      runPrecompile (Frame.entered child child.startState w) a = .ok x →
+      SettleAgree child Sc (xferSt child.message Sc) x := by
+    intro w a x ht hca hpc _
+    exfalso
+    unfold enter enterWith at hen
+    simp only [Frame.enteredWorld, hk, ht, hca, hpc, ite_true] at hen
+    cases hen
+  refine ⟨by rw [enter_re hk O Sc hcE hrE hpre, hen]; rfl, ?_⟩
+  rw [steps_append] at hs
+  obtain ⟨gx, hgx, hrest⟩ := Option.bind_eq_some_iff.mp hs
+  refine ⟨gx, hgx, ?_, hrest⟩
+  have ht := enter_run_world hk hen
+  have ht2 : child.message.transfer { child.checkpoint.world with state := Sc } =
+      .ok { cr.state.world with state := xferSt child.message Sc } := by
+    rw [transfer_reState _ _ Sc hcE hrE, ht]
+  exact view_transfer hc hok ht2 hgx
+
+#assert_std_axioms enter_re xferAcc_acctEq enter_run_re
 
 end Dreggference.Evm.Sym
