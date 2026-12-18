@@ -387,13 +387,13 @@ section MaskSpec
 
 variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
 
-/-- **`Ω_M~(ρ_m)` over the mask words**: word `u` of column `c` (mask word `5 c + u`) carries the
+/-- **`Ω_M~(ρ_m)` over the mask words**: word `u` of column `c` (mask word `d c + u`) carries the
 weights of its two runs, `2 c` (its part of `A_g`) and `2 c + 1` (its part of `C`). -/
 theorem maskOmega_mle (P : Plan) (basis : Nat → R) (mbit : Nat → Bool) (y : LeafC R) (η : R) (θ ρm : List R)
     (hρ : ρm.length = P.mm) :
     mle ((P.maskRuns basis).omega (P.maskWords mbit) y η θ) ρm
       = sumTo (fun c => sumTo (fun u => mul (add (mle ((P.maskRuns basis).wTab y η (2 * c) u) θ)
-          (mle ((P.maskRuns basis).wTab y η (2 * c + 1) u) θ)) (eqTab ρm (5 * c + u))) 5) P.LB := by
+          (mle ((P.maskRuns basis).wTab y η (2 * c + 1) u) θ)) (eqTab ρm (P.d * c + u))) P.d) P.LB := by
   rw [omega_mle _ _ _ _ _ _ hρ fun ρ hρ' y' hy u hu => ((P.maskWords_ok mbit) ρ hρ').2 y' u hy hu]
   show sumTo _ (2 * P.LB) = _
   rw [sumTo_double, ← sumTo_add]

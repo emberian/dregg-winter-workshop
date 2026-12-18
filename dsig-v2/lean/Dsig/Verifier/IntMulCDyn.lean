@@ -78,11 +78,15 @@ def shapeAt (o : Nat) : Shape where
   lins := linsAt w o
   rd := rdAt w o
 
-/-- **The statement's plan.** -/
+/-- **The statement's plan.** The mask's width `d` is `5` words a column: `IntMulC`'s
+`basisTab`, `maskCols` and `maskGather` lay out five words per column. -/
 def decode : Plan where
   n := wd w 0
   m := wd w 1
+  d := 5
   groups := (List.range (wd w 2)).map fun g => shapeAt w (grpAt w g)
+
+theorem decode_d : (decode w).d = 5 := rfl
 
 /-- A small statement: one listed group of one row, one `64 × 64` product of weight one and one
 128-bit linear term, over `2^1` rows and `2^4` words. -/

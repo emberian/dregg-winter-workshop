@@ -103,7 +103,7 @@ def carry0 (x : BT R) : Bool :=
 
 /-- The column phase of every group. -/
 def colPhase : Red R (BT R) (ColC R) :=
-  colRed (P.cols seg gen) (maskQ basis mbit) P.n P.kb P.kbg (P.carry0 seg gen)
+  colRed (P.cols seg gen) (P.maskQ basis mbit) P.n P.kb P.kbg (P.carry0 seg gen)
 
 /-- The sent `B_k` are `bSum`. -/
 def bOK (co : ColC R) : Bool :=
@@ -113,7 +113,7 @@ def bOK (co : ColC R) : Bool :=
 
 /-- What the second batched GKR carries of the column phase. -/
 def inCO (co : ColC R) : Bool :=
-  (ok4 (P.cols seg gen) (maskQ basis mbit) P.n P.kb P.kbg (P.carry0 seg gen) co.1
+  (ok4 (P.cols seg gen) (P.maskQ basis mbit) P.n P.kb P.kbg (P.carry0 seg gen) co.1
     && decide (co.2.1.length = P.n)) && P.bOK seg gen co
 
 /-- The second batched GKR's start: the point `r2` and the sent `Âbar_k` as the base trees'
@@ -155,7 +155,7 @@ def segRuns : Runs (LeafC R) R where
 def maskRuns : Runs (LeafC R) R where
   grp ρ := if ρ % 2 = 0 then 2 * P.K + P.G + (P.colOf (ρ / 2)).1 else 2 * P.K + 2 * P.G
   coef y ρ s :=
-    if s < 320 then
+    if s < 64 * P.d then
       (if ρ % 2 = 0 then mul (eqTab (rhoOf P.n (lcX3 y) (P.colOf (ρ / 2)).1) (P.colOf (ρ / 2)).2) (basis s)
        else mul (eqTab (lcGam y) (ρ / 2)) (sqIter (basis s) (P.jcol (ρ / 2))))
     else zero
@@ -213,7 +213,7 @@ def chain : Red R Unit (Final R) :=
   ((((((rootRed (P.tree0 seg gen) P.G).comp
     (batchTreeRed (P.tree0 seg gen) 10 11 0 P.D0)).comp
     (P.colPhase seg gen basis mbit)).comp
-    (Red.step 0 toTree1 (colOut (P.cols seg gen) (maskQ basis mbit) P.n P.kb P.kbg
+    (Red.step 0 toTree1 (colOut (P.cols seg gen) (P.maskQ basis mbit) P.n P.kb P.kbg
       (P.carry0 seg gen)))).comp
     ((batchTreeRed (P.tree1 seg gen) 12 13 0 P.D1).frame (P.inCO seg gen basis mbit))).comp
     (P.bitPhase seg gen basis mbit)).comp
@@ -362,8 +362,8 @@ theorem Plan.chain_run_public (P : Plan) (seg seg' : Nat → BitVec 64) (gen : R
     (P.chain seg gen basis mbit).SameRun (P.chain seg' gen basis mbit') := by
   have sA := rootRed_sameRun (P.tree0 seg gen) (P.tree0 seg' gen) rfl P.G
   have sB := batchTreeRed_sameRun (P.tree0 seg gen) (P.tree0 seg' gen) rfl rfl rfl 10 11 P.D0 0
-  have sC := colRed_sameRun (P.cols seg gen) (P.cols seg' gen) rfl rfl rfl rfl (Plan.maskQ basis mbit)
-    (Plan.maskQ basis mbit') P.n P.kb P.kbg (P.carry0 seg gen) (P.carry0 seg' gen)
+  have sC := colRed_sameRun (P.cols seg gen) (P.cols seg' gen) rfl rfl rfl rfl (P.maskQ basis mbit)
+    (P.maskQ basis mbit') P.n P.kb P.kbg (P.carry0 seg gen) (P.carry0 seg' gen)
   have sE := (batchTreeRed_sameRun (P.tree1 seg gen) (P.tree1 seg' gen) rfl rfl rfl 12 13 P.D1 0).frame
     (P.inCO seg gen basis mbit) (P.inCO seg' gen basis mbit')
   have sG := bitRed_sameRun (P.words seg) (P.words seg') (P.maskWords mbit) (P.maskWords mbit')

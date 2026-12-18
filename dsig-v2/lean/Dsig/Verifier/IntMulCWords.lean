@@ -664,7 +664,10 @@ theorem mm_eq : IntMulC.depth (5 * IntMulC.lbTot (Model env)) = UInt64.ofNat (de
     depth_eq _ (by have := LB_le hW; omega)]; rfl
 
 theorem kb_le' : (decode env.w).kb ≤ 29 := depth_le _ _ (by have := LB_le hW; omega) (by omega)
-theorem mm_le : (decode env.w).mm ≤ 32 := depth_le _ _ (by have := LB_le hW; omega) (by omega)
+theorem mm_le : (decode env.w).mm ≤ 32 := by
+  show Dsig.Spine.IntMulSound.depth ((decode env.w).d * (decode env.w).LB) ≤ 32
+  rw [Dsig.Verifier.IntMulCDyn.decode_d]
+  exact depth_le _ _ (by have := LB_le hW; omega) (by omega)
 
 theorem colOf_eq (g : Nat) (hg : g < (decode env.w).G) (k : Nat) (hk : k ≤ ((decode env.w).grp g).K) :
     IntMulC.colOf (Model env) (UInt64.ofNat g) (UInt64.ofNat k)

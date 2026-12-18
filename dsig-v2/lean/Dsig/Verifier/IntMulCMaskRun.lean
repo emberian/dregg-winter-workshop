@@ -100,7 +100,8 @@ theorem maskW_cols (y : LeafC F) (η : F) (θ : List F) (hθ : θ.length = 6) (g
   have e3 : 2 * c / 2 = c := by omega
   have e4 : (2 * c + 1) / 2 = c := by omega
   congr 1 <;> apply sumTo_congr <;> intro j hj' <;>
-    simp only [Runs.wTab, Plan.maskRuns, e1, e2, e3, e4, hc, hj, show j + 64 * u < 320 by omega, ite_true,
+    simp only [Runs.wTab, Plan.maskRuns, Dsig.Verifier.IntMulCDyn.decode_d, e1, e2, e3, e4, hc, hj,
+      show j + 64 * u < 64 * 5 by omega, ite_true,
       Nat.one_ne_zero, ite_false]
 
 end Weights
@@ -251,7 +252,7 @@ theorem omegaMask_eq (mbit : Nat → Bool) : ∃ L : List F,
   simp only [u_ofNat (show (t.s ++ BF).length < 2 ^ 64 by omega), u_ofNat (show rmN < 2 ^ 64 by omega),
     u_ofNat (show (decode env.w).mm < 2 ^ 64 by omega), u_ofNat (show 5 * (decode env.w).LB < 2 ^ 64 by omega)]
   rw [vec_left _ _ _ _ (by omega), vec_left _ _ _ _ hrm.1, hrm.2,
-    maskOmega_mle _ _ _ _ _ _ _ hρ, sumTo_split]
+    maskOmega_mle _ _ _ _ _ _ _ hρ, Dsig.Verifier.IntMulCDyn.decode_d, sumTo_split]
   simp only [List.append_assoc, St.mk.injEq, List.append_cancel_left_eq, List.cons.injEq, and_true]
   apply sumTo_congr
   intro c hc
