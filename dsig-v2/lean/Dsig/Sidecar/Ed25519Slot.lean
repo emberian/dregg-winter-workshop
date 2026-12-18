@@ -2,6 +2,7 @@ import Dsig.Sidecar.Ed25519Key
 import Dsig.Sidecar.KeyTie
 import Dsig.Curves.EllPrime
 import Dsig.Curves.Spec
+import Dsig.Sidecar.ChainSound
 
 /-!
 # `Dsig.Sidecar.Ed25519Slot` — a slot's Ed25519 signatures from the two batch proofs
@@ -16,7 +17,9 @@ distinct keys) chains it on from `P` through `+ [r_j] A_j` to `Q`. The verifier 
 `combination_zero`: from these, `Σ_i [z_i] T_i = O` with `T_i = [s_i] B + [k_i] (-A_{key i}) - R_i`
 (`Ed25519Batch.tOf`), by regrouping the keys' terms (`gsum_regroup`) and replacing scalars by
 their residues modulo `ℓ`, which kills `B` and every `A_j` (`[8] A'_j = A_j`). `slot_batch_sound`
-then gives `Core` of every signature by `Ed25519Batch.batch_sound`, or `z` in its counted set.
+then gives `Core` of every signature by `Ed25519Batch.batch_sound`, or `z` in its counted set. The two
+chains come from the verifier's chain claims (`chained_of_chainClaim`, `Dsig.Sidecar.ChainSound`), or
+a chain challenge in its counted set (`ChainRoot`).
 -/
 
 namespace Dsig.Sidecar.Ed25519Slot
@@ -468,14 +471,49 @@ def keyIn (inK : Nat → F) (d : Nat) : Aff := (keyBlk inK d (Ed25519Sig.xin 254
 def keyOut (inK : Nat → F) (d : Nat) : Aff := (keyBlk inK d (Ed25519Sig.xout 254), keyBlk inK d (Ed25519Sig.yout 254))
 
 /-- **The chain relations** of `N` copies: copy `0` takes `init`, each copy takes the previous copy's
-output, and copy `N - 1` gives `fin`. What `ChainPin` (`dsig-sidecar` `sidecar.rs`) makes the
-verifier's two chain terms check; `Succinct.chain_claim` proves the honest prover's claim from these,
-and their recovery from an accepted claim at the drawn chain challenge (a root count of a degree-`N`
-polynomial) is the proof system's step this module takes as a hypothesis. -/
+output, and copy `N - 1` gives `fin`. `Succinct.chain_claim` proves the honest prover's claim from
+these; `chained_of_chainClaim` recovers them from the claim the verifier checks. -/
 structure Chained (N : Nat) (cin cout : Nat → Aff) (init fin : Aff) : Prop where
   first : cin 0 = init
   link : ∀ c, c + 1 < N → cin (c + 1) = cout c
   last : cout (N - 1) = fin
+
+open Dsig.Sidecar.Succinct (lsum) in
+/-- **The verifier's chain claim** (`sidecar.rs`, `ChainPin`) over `M` blocks at the chain challenge
+`ω` (the Rust's `sigma`, drawn after the commitment), for both coordinates of the running point:
+`Σ_{c<M} ω^c in_c - ω Σ_{c<M} ω^c out_c = init - ω^M fin`. -/
+structure ChainClaim (M : Nat) (ω : F) (cin cout : Nat → Aff) (init fin : Aff) : Prop where
+  x : lsum (List.range M) (fun c => ω ^ c * (cin c).1) - ω * lsum (List.range M) (fun c => ω ^ c * (cout c).1) =
+    init.1 - ω ^ M * fin.1
+  y : lsum (List.range M) (fun c => ω ^ c * (cin c).2) - ω * lsum (List.range M) (fun c => ω ^ c * (cout c).2) =
+    init.2 - ω ^ M * fin.2
+
+open Dsig.Sidecar.ChainSound (rootSet chainGap) in
+/-- **The chain challenge's event**: for one coordinate, `ω` is one of the at most `M` field elements
+at which that coordinate's `chainGap` vanishes, a set fixed by the committed copies and the public
+`init`, `fin` before `ω` is drawn. -/
+abbrev ChainRoot (M : Nat) (ω : F) (cin cout : Nat → Aff) (init fin : Aff) : Prop :=
+  (ω ∈ rootSet (List.finRange p) (chainGap init.1 fin.1 (fun c => (cin c).1) (fun c => (cout c).1) M) ∧
+    (rootSet (List.finRange p) (chainGap init.1 fin.1 (fun c => (cin c).1) (fun c => (cout c).1) M)).length ≤ M) ∨
+  (ω ∈ rootSet (List.finRange p) (chainGap init.2 fin.2 (fun c => (cin c).2) (fun c => (cout c).2) M) ∧
+    (rootSet (List.finRange p) (chainGap init.2 fin.2 (fun c => (cin c).2) (fun c => (cout c).2) M)).length ≤ M)
+
+/-- **The first `N` copies are chained**, from the verifier's chain claim over `M ≥ N` blocks and
+the single-copy pin on copy `N - 1` (`ChainSound.chained_of_claim` per coordinate, over
+`GF(2^255 - 19)`), or the chain challenge's event. -/
+theorem chained_of_chainClaim (N M : Nat) (hN : 0 < N) (hNM : N ≤ M) (ω : F) (cin cout : Nat → Aff)
+    (init fin : Aff) (hcl : ChainClaim M ω cin cout init fin) (hpin : cout (N - 1) = fin) :
+    Chained N cin cout init fin ∨ ChainRoot M ω cin cout init fin := by
+  have hdom : ∀ a b : F, a * b = 0 → a = 0 ∨ b = 0 := fun _ _ h => Prime.fin_mul_eq_zero Prime.p25519_prime h
+  rcases ChainSound.chained_of_claim hdom (List.finRange p) (List.nodup_finRange p) ω (List.mem_finRange ω)
+    init.1 fin.1 (fun c => (cin c).1) (fun c => (cout c).1) N M hN hNM hcl.x (by rw [hpin]) with
+    ⟨x0, xl, _⟩ | hx
+  · rcases ChainSound.chained_of_claim hdom (List.finRange p) (List.nodup_finRange p) ω (List.mem_finRange ω)
+      init.2 fin.2 (fun c => (cin c).2) (fun c => (cout c).2) N M hN hNM hcl.y (by rw [hpin]) with
+      ⟨y0, yl, _⟩ | hy
+    · exact Or.inl ⟨Prod.ext x0 y0, fun c hc => Prod.ext (xl c hc) (yl c hc), hpin⟩
+    · exact Or.inr (Or.inr hy)
+  · exact Or.inr (Or.inl hx)
 
 /-- The tie's value at index `x = 8 j + 4 a + b` on the key proof: key row `j`'s `C_{ab}`. -/
 def keyTie (inK : Nat → F) (x : Nat) : F :=
@@ -647,14 +685,18 @@ scalars `sv i < ℓ`, and the two tie values agree at the verifier's `ρ`, then 
   (`decodes_unique`), which `z` hashes, so over `z_j` uniform on `2^lam` values this has
   probability at most `2^-lam`;
 * for some entry `x` of `ρ`, `ρ_x` is, given the others, the only value at which the tie values
-  agree: both proofs commit before `ρ` is drawn, so probability at most `1/p`.
+  agree: both proofs commit before `ρ` is drawn, so probability at most `1/p`;
+* the signature proof's chain challenge `ωS` is in one coordinate's root set of at most `MS`
+  elements (`ChainRoot`), fixed before `ωS` is drawn: probability at most `2 MS / p`; likewise the key
+  proof's `ωK` and `MK`.
 
 Who discharges each hypothesis: `hG` `DsigReal.EdGroup.groupLaw`; `hS`, `hSones`, `hK`, `hKones` the two
 proofs' GKR and slot-`0` pins (`stack_holds`), up to their soundness error; `hz` the public-bit pin
-(packed chunks, `bitsVal_of_packField`); `hchS`, `hchK` the chain pins (`Chained`: the step from an
-accepted chain claim to these relations is not yet a theorem here, `Succinct.chain_claim` is its
-converse); `htie` the two proofs' openings of the tie's linear claims (`keyTie` on the `C` slots,
-`sigTie` on the `k` bits); `hzpad`, `hs`, `hkey`, `hn`, `hn4` the verifier. -/
+(packed chunks, `bitsVal_of_packField`); `hclS`, `hclK` the chain terms of each proof's opening over
+its `MS`, `MK` (`= 2^k`) blocks (`Succinct.chain_weight_placed`), and `hpinS`, `hpinK` its single-copy
+pin on copy `Ns - 1`, `Nk - 1` (`chained_of_chainClaim` turns them into `Chained`); `htie` the two
+proofs' openings of the tie's linear claims (`keyTie` on the `C` slots, `sigTie` on the `k` bits);
+`hzpad`, `hs`, `hkey`, `hn`, `hn4`, `hMS`, `hMK` the verifier. -/
 theorem slot_batch_sound (hG : GroupLaw) (hl2 : 2 ≤ lam) (hev : lam % 2 = 0) (hl : lam ≤ 128)
     (n Ns Nk : Nat) (hNs : 0 < Ns) (hNk : 0 < Nk) (hn : n ≤ 2 * Ns) (hn4 : n ≤ 4096)
     (inS inK : Nat → F)
@@ -665,14 +707,23 @@ theorem slot_batch_sound (hG : GroupLaw) (hl2 : 2 ≤ lam) (hev : lam % 2 = 0) (
     (zv sv key : Nat → Nat)
     (hz : ∀ i, i < 2 * Ns → bitsVal (sigBlk lam inS (i / 2)) (Ed25519Sig.zS lam (i % 2)) = zv i)
     (hzpad : ∀ i, n ≤ i → zv i = 0) (hs : ∀ i, i < n → sv i < ellNat)
-    (hkey : ∀ i, i < n → key i < 2 * Nk)
-    (P : Aff) (hchS : Chained Ns (sigIn lam inS) (sigOut lam inS) zero P)
-    (hchK : Chained Nk (keyIn inK) (keyOut inK) P (nsmul (natSum (fun i => zv i * sv i) n % ellNat) Baff))
+    (hkey : ∀ i, i < n → key i < 2 * Nk) (P : Aff)
+    (MS : Nat) (hMS : Ns ≤ MS) (ωS : F) (hclS : ChainClaim MS ωS (sigIn lam inS) (sigOut lam inS) zero P)
+    (hpinS : sigOut lam inS (Ns - 1) = P)
+    (MK : Nat) (hMK : Nk ≤ MK) (ωK : F)
+    (hclK : ChainClaim MK ωK (keyIn inK) (keyOut inK) P (nsmul (natSum (fun i => zv i * sv i) n % ellNat) Baff))
+    (hpinK : keyOut inK (Nk - 1) = nsmul (natSum (fun i => zv i * sv i) n % ellNat) Baff)
     (ρ : Nat → F)
     (htie : dot ρ (keyTie inK) (8 * (2 * Nk)) = dot ρ (sigTie lam inS zv key n) (8 * (2 * Nk))) :
     (∀ i, i < n → Core (keyEnc inK (key i)) (sigEnc lam inS i) (sigK lam inS i) (sv i)) ∨
     ZUnique zv (fun i => tOf (keyA inK (key i)) (sigR lam inS i) (sv i) (sigK lam inS i)) n ∨
-    RhoUnique ρ (keyTie inK) (sigTie lam inS zv key n) (8 * (2 * Nk)) := by
+    RhoUnique ρ (keyTie inK) (sigTie lam inS zv key n) (8 * (2 * Nk)) ∨
+    ChainRoot MS ωS (sigIn lam inS) (sigOut lam inS) zero P ∨
+    ChainRoot MK ωK (keyIn inK) (keyOut inK) P (nsmul (natSum (fun i => zv i * sv i) n % ellNat) Baff) := by
+  refine (chained_of_chainClaim Ns MS hNs hMS ωS _ _ _ _ hclS hpinS).elim (fun hchS => ?_)
+    fun h => Or.inr (Or.inr (Or.inr (Or.inl h)))
+  refine (chained_of_chainClaim Nk MK hNk hMK ωK _ _ _ _ hclK hpinK).elim (fun hchK => ?_)
+    fun h => Or.inr (Or.inr (Or.inr (Or.inr h)))
   obtain ⟨sigOk, hP⟩ := sig_side lam hG hl2 hev Ns n hNs hn inS hS hSones zv hz hzpad P hchS
   have hzl : ∀ i, i < n → zv i < 2 ^ 128 := fun i hi =>
     Nat.lt_of_lt_of_le (sigOk i (by omega)).2.2 (Nat.pow_le_pow_right (by decide) hl)
@@ -715,7 +766,7 @@ theorem slot_batch_sound (hG : GroupLaw) (hl2 : 2 ≤ lam) (hev : lam % 2 = 0) (
     rcases hc with h | h
     · exact Or.inl h
     · exact Or.inr (Or.inl ⟨hW, h⟩)
-  · exact Or.inr (Or.inr hbad)
+  · exact Or.inr (Or.inr (Or.inl hbad))
 
 
 /-- `S` of signature `i` as an integer. -/
@@ -726,7 +777,7 @@ def sOf (sigs : List (List UInt8 × List UInt8 × List UInt8)) (i : Nat) : Nat :
 keys, 64-byte signatures), the two batch proofs as in `slot_batch_sound` with the verifier's `S`
 (`sOf`): if each signature's committed `R_enc` and `k` are its own `R` bytes and
 `SHA-512(R ‖ A ‖ msg) mod L`, and its key row's `A_enc` is its key's bytes, then every signature
-satisfies `Spec.VerifyStrict` on its exact bytes, or one of the two counted events of
+satisfies `Spec.VerifyStrict` on its exact bytes, or one of the counted events of
 `slot_batch_sound` holds.
 
 Who discharges each hypothesis, beyond those of `slot_batch_sound`: `hR`, `hk` the parity link of the
@@ -757,10 +808,13 @@ theorem ed25519_slot_verifyStrict (hG : GroupLaw) (hl2 : 2 ≤ lam) (hev : lam %
     (zv key : Nat → Nat)
     (hz : ∀ i, i < 2 * Ns → bitsVal (sigBlk lam inS (i / 2)) (Ed25519Sig.zS lam (i % 2)) = zv i)
     (hzpad : ∀ i, sigs.length ≤ i → zv i = 0) (hs : ∀ i, i < sigs.length → sOf sigs i < ellNat)
-    (hkey : ∀ i, i < sigs.length → key i < 2 * Nk)
-    (P : Aff) (hchS : Chained Ns (sigIn lam inS) (sigOut lam inS) zero P)
-    (hchK : Chained Nk (keyIn inK) (keyOut inK) P
+    (hkey : ∀ i, i < sigs.length → key i < 2 * Nk) (P : Aff)
+    (MS : Nat) (hMS : Ns ≤ MS) (ωS : F) (hclS : ChainClaim MS ωS (sigIn lam inS) (sigOut lam inS) zero P)
+    (hpinS : sigOut lam inS (Ns - 1) = P)
+    (MK : Nat) (hMK : Nk ≤ MK) (ωK : F)
+    (hclK : ChainClaim MK ωK (keyIn inK) (keyOut inK) P
       (nsmul (natSum (fun i => zv i * sOf sigs i) sigs.length % ellNat) Baff))
+    (hpinK : keyOut inK (Nk - 1) = nsmul (natSum (fun i => zv i * sOf sigs i) sigs.length % ellNat) Baff)
     (ρ : Nat → F)
     (htie : dot ρ (keyTie inK) (8 * (2 * Nk)) = dot ρ (sigTie lam inS zv key sigs.length) (8 * (2 * Nk)))
     (hR : ∀ i (hi : i < sigs.length), sigEnc lam inS i = Spec.leNat (sigs[i].2.2.take 32))
@@ -768,9 +822,12 @@ theorem ed25519_slot_verifyStrict (hG : GroupLaw) (hl2 : 2 ≤ lam) (hev : lam %
     (hA : ∀ i (hi : i < sigs.length), keyEnc inK (key i) = Spec.leNat sigs[i].2.1) :
     (∀ i (hi : i < sigs.length), Spec.VerifyStrict sigs[i].1 sigs[i].2.1 sigs[i].2.2) ∨
     ZUnique zv (fun i => tOf (keyA inK (key i)) (sigR lam inS i) (sOf sigs i) (sigK lam inS i)) sigs.length ∨
-    RhoUnique ρ (keyTie inK) (sigTie lam inS zv key sigs.length) (8 * (2 * Nk)) := by
+    RhoUnique ρ (keyTie inK) (sigTie lam inS zv key sigs.length) (8 * (2 * Nk)) ∨
+    ChainRoot MS ωS (sigIn lam inS) (sigOut lam inS) zero P ∨
+    ChainRoot MK ωK (keyIn inK) (keyOut inK) P
+      (nsmul (natSum (fun i => zv i * sOf sigs i) sigs.length % ellNat) Baff) := by
   rcases slot_batch_sound lam hG hl2 hev hl sigs.length Ns Nk hNs hNk hn hn4 inS inK hS hSones hK hKones zv
-    (sOf sigs) key hz hzpad hs hkey P hchS hchK ρ htie with h | h | h
+    (sOf sigs) key hz hzpad hs hkey P MS hMS ωS hclS hpinS MK hMK ωK hclK hpinK ρ htie with h | h | h
   · refine Or.inl fun i hi => ?_
     obtain ⟨hk32, hs64⟩ := hlen _ (List.getElem_mem hi)
     have c := h i hi
