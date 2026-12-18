@@ -383,13 +383,13 @@ select_gates() { # cycle loop-id: mark stale gates, write run.<cyc> (blocked one
       gset "$gid" note "dependency $dep (lib) does not compile: $(grep -m1 -E "^${dd:-NONE}/[^ ]*:[0-9]+:[0-9]+: error" "$ST/logs/$lid.log" | cut -c1-160)"
       oneoff_done "$gid"; continue
     fi
-    # one-off requests first, never-run gates next, then the oldest result first
-    printf '%s\t%s\n' "$( [ -n "$(gget "$gid" oneoff)" ] && echo 0 || { [ -z "$(gget "$gid" cycle)" ] && echo 1 || echo "2$(gget "$gid" cycle)"; } )" "$gid" >> "$ST/run.$cyc.keyed"
+    # one-off requests first, oldest request first; never-run gates next; then the oldest result first
+    printf '%s\t%s\n' "$( [ -n "$(gget "$gid" oneoff)" ] && printf '0%05d' "$(grep -nxF "$line" "$ST/oneoff.tsv" 2>/dev/null | head -1 | cut -d: -f1)" || { [ -z "$(gget "$gid" cycle)" ] && echo 1 || echo "2$(gget "$gid" cycle)"; } )" "$gid" >> "$ST/run.$cyc.keyed"
   done < <(gate_lines; oneoff_lines)
   sort -t$'\t' -k1,1 "$ST/run.$cyc.keyed" | cut -f2 > "$ST/run.$cyc"; rm -f "$ST/run.$cyc.keyed"
 }
 
-gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated targets; two families in parallel on hbox
+gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated targets, in run order (requests first)
   local cyc=$1 gid key lane crate target features filters class env args
   : > "$ST/keys.$cyc"
   for gid in $(cat "$ST/run.$cyc"); do
@@ -400,13 +400,15 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
     rm -f "$ST/buildrc.$(kid_of "$key")"    # only this batch's build decides
   done
   : > "$ST/pb.$cyc"; : > "$ST/pr.$cyc"
+  # crate groups in the order their first gate runs, so one-off requests are built and answered first
+  awk '{g=$0; gsub(/ --(lib|test [^ ]+|bin [^ ]+|example [^ ]+|bench [^ ]+)/, "", g); if (!s[g]++) print g}' "$ST/keys.$cyc" > "$ST/groups.order.$cyc"
   sort -u "$ST/keys.$cyc" -o "$ST/keys.$cyc"
   awk '{g=$0; gsub(/ --(lib|test [^ ]+|bin [^ ]+|example [^ ]+|bench [^ ]+)/, "", g); print g "\t" $0}' "$ST/keys.$cyc" | sort > "$ST/groups.$cyc"
   build_family() { # family, test target directory on hbox
     local fam=$1 tdir=$2 h=hbox g sels gk all k kid brc
-    for g in $(cut -f1 "$ST/groups.$cyc" | sort -u | tr ' ' '\001'); do
+    for g in $(tr ' ' '\001' < "$ST/groups.order.$cyc"); do
       g=$(tr '\001' ' ' <<< "$g")
-      [ "$(family_of "$g")" = "$fam" ] || continue
+      [ "$fam" = all ] || [ "$(family_of "$g")" = "$fam" ] || continue
       sels=$(awk -F'\t' -v g="$g" '$1==g{print $2}' "$ST/groups.$cyc" | grep -oE -- '--(lib|test [^ ]+|bin [^ ]+|example [^ ]+|bench [^ ]+)' | sort -u | tr '\n' ' ')
       all=$(awk -F'\t' -v g="$g" '$1==g && $2==g' "$ST/groups.$cyc")   # a gate on every target builds every target
       [ -n "$all" ] && sels=""
@@ -430,10 +432,10 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
       done
     done
   }
-  # One test target, the two families one after the other at 16 jobs: two targets in parallel built
+  # One test target, every group one after the other at 16 jobs: two targets in parallel built
   # every shared crate (dsig-slab, panzk-zkvm and their dependencies) twice and took 148 GB.
-  build_family a "$(hout hbox)/target-test"
-  build_family b "$(hout hbox)/target-test"
+  build_family all "$(hout hbox)/target-test"
+  rm -f "$ST/groups.order.$cyc"
 }
 
 gate_cmd() { # gid -> the bash snippet that runs its executables on the box that built them
