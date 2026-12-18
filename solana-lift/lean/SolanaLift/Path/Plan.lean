@@ -145,13 +145,13 @@ theorem plan_exit_used {cx : Ctx} {budget : Nat} :
     bank's, `svRel_slot`); `hok`, `hknown`, `hbud`, as for `run_path_rel`. -/
 theorem run_plan_rel {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
     (slots : prog.insns.size = prog.numSlots) {sv : Trjitt.SvmSyscalls.SysvarTable}
-    {ks : List UInt32} (hsys : SysOkOn ks prog.cfg sv 1 {} sys) {sh : RunShape}
+    {ks : List UInt32} (hsys : SysOkOn ks prog.cfg sv 1 svmCrypto sys) {sh : RunShape}
     {known : List (Nat × UInt8)} {svs : List SvShape} {gs : List UInt64} {budget : Nat}
     {I : Inst} {rest : List Inst} (hI : I.σ = runSt prog sh gs)
     {space : ByteArray} {vars : List UInt64} (hρ : I.ρ = spaceEnv prog space vars)
     (hl : Linked (runCtx image prog sh known svs ks) (I :: rest))
     (hj : ∀ J ∈ I :: rest, J.Ok (runCtx image prog sh known svs ks) budget ∧
-      J.ρ.ver = prog.version ∧ SvRel (runCtx image prog sh known svs ks) J.ρ sv ∧ J.ρ.crypto = {})
+      J.ρ.ver = prog.version ∧ SvRel (runCtx image prog sh known svs ks) J.ρ sv ∧ J.ρ.crypto = svmCrypto)
     (cu : Int64) (hok : sh.ok space.size = true)
     (hknown : ∀ j v, lookup known j = some v → space.get! j = v) (hbud : (budget : Int) ≤ cu.toInt) :
     ∃ out k, (∀ F, runFuel prog sys (k + F) (spaceVm image prog sh space cu) = .halt .ok out) ∧
@@ -173,7 +173,7 @@ theorem lift_plan_rel {image : LoadedElf} {prog : VerifiedProgram}
     {space : ByteArray} {vars : List UInt64} (hρ : I.ρ = spaceEnv prog space vars)
     (hl : Linked (liftCtx image prog sh known) (I :: rest))
     (hj : ∀ J ∈ I :: rest, J.Ok (liftCtx image prog sh known) budget ∧ J.ρ.ver = prog.version ∧
-      SvRel (liftCtx image prog sh known) J.ρ (tableOf sv) ∧ J.ρ.crypto = {})
+      SvRel (liftCtx image prog sh known) J.ρ (tableOf sv) ∧ J.ρ.crypto = svmCrypto)
     (cu : Int64) (hok : sh.ok space.size = true)
     (hknown : ∀ j v, lookup known j = some v → space.get! j = v) (hbud : (budget : Int) ≤ cu.toInt) :
     ∃ out k, (∀ F, runFuel prog (liftHandler (svmCfg prog f sv)) (k + F)
@@ -202,7 +202,7 @@ theorem bpfExecute_of_liftPlan (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf :
     (hl : Linked (liftCtx rc.image rc.prog sh known) (I :: rest))
     (hj : ∀ J ∈ I :: rest, J.Ok (liftCtx rc.image rc.prog sh known) budget ∧
       J.ρ.ver = rc.prog.version ∧ SvRel (liftCtx rc.image rc.prog sh known) J.ρ (tableOf env.sysvars) ∧
-      J.ρ.crypto = {})
+      J.ρ.crypto = svmCrypto)
     {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {sr : Svm.Serialized}
     (ok : Svm.serializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false = .ok sr)
     (lay : Laid (sr.inputRegions t instr))
@@ -228,7 +228,7 @@ theorem bpfExecute_of_liftPlan (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf :
   obtain ⟨out, k, hk, rel⟩ := lift_plan_rel slots env.features env.sysvars hI hρ hl hj
     (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) hok hknown (by rw [hc0]; omega)
   have hsz : sh.regions.size = (sr.inputRegions t instr).size := by rw [hsh, Array.size_map]
-  refine bpfExecute_of_space invoke env rc (keyRel_lift rc.progRel.cfgRel rfl env.features hgs invoke)
+  refine bpfExecute_of_space invoke env rc (keyRel_lift rc.progRel.cfgRel rfl rfl env.features hgs invoke)
     (fun c hf hs hd => sysvarCtx_svm rc.prog hco hf hs hd) ok lay hsh hspace hregs hstack
     hheap cu (planLast I rest).out.st.used hcu heapMax (by omega) _ _
     ⟨out, k + 0, hk 0, rel.regs 0 (by omega), cu_sub (by omega) (by omega) (by rw [rel.cu, hc0]), ?_,
@@ -481,7 +481,7 @@ theorem bpfExecute_of_chain (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : By
     | cons s1 srest => exact ⟨s1, srest, rfl⟩
   have hσ1 : s1.σ = runSt rc.prog sh s1.d.gs := chain_head hchain
   have henv := planOf_env (pre := pre)
-    (P := fun ρ => ρ.ver = rc.prog.version ∧ ρ.crypto = {} ∧ ∃ rest, ρ.vars = pre ++ rest)
+    (P := fun ρ => ρ.ver = rc.prog.version ∧ ρ.crypto = svmCrypto ∧ ∃ rest, ρ.vars = pre ++ rest)
     (fun ρ t ⟨h1, h2, _⟩ => ⟨h1, h2, _, rfl⟩) (s1 :: srest) (spaceEnv rc.prog space pre)
     ⟨rfl, rfl, [], by simp [spaceEnv, pre]⟩
   refine ⟨_, _, rfl, bpfExecute_of_liftPlan invoke env rc slots (gs := s1.d.gs) hσ1

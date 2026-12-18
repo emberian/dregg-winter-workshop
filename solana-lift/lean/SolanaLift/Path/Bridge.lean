@@ -1,7 +1,7 @@
 import SolanaLift.Path.RunLift
 import SolanaLift.Path.Mapped
 import SolanaLift.Refine.RunSyscalls
-import SolanaLift.Refine.SysvarKeys
+import SolanaLift.Refine.LiftKeys
 
 /-!
 # A lifted run on the runtime's multi-region input reaches `Svm.bpfExecute`
@@ -25,8 +25,8 @@ runtime model.
   `spaceReturn`: the program error of a nonzero code, or the runtime's read-back of the regions
   (`pullAccounts`, `bufferAfter`, `deserializeParameters`). `bpfExecute_fail_of_space`: a nonzero
   code fails the instruction whatever the run left in memory.
-* `liftCtx`, `lift_path_rel`: the executor with its memory, log and sysvar rules, reading the
-  slot's sysvars as words of the path; its paths are runs under `liftHandler`, whose every key is
+* `liftCtx`, `lift_path_rel`: the executor with its memory, log, sysvar and derivation rules,
+  reading the slot's sysvars as words of the path; its paths are runs under `liftHandler`, whose every key is
   the runtime's on the bank's invocation contexts (`keyRel_lift`, `SysvarCtx`).
 * `bpfExecute_of_liftPath`: a path the executor follows to the outermost exit is
   `Svm.bpfExecute` returning `spaceReturn` of its register 0 and its final cells
@@ -379,8 +379,9 @@ theorem bpfExecute_fail_of_space (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf
 /-! ## Paths with the proved syscalls -/
 
 /-- The executor's context for runs of shape `sh`: the executor's syscall rules whose runtime
-    bodies are proved to match (`liftSymKeys`: memory, log and sysvar getters), the slot's sysvars
-    read as the words `slotSysvars` lays out. The handler its paths run under is `liftHandler`,
+    bodies are proved to match (`liftSymKeys`: memory, log, sysvar getters and derivations), the
+    slot's sysvars read as the words `slotSysvars` lays out, the derivations' call records stated
+    with the runtime's hash and curve decision (`runCtx`'s `svmCrypto`). The handler its paths run under is `liftHandler`,
     whose keys are all the runtime's (`keyRel_lift`). -/
 def liftCtx (image : LoadedElf) (prog : VerifiedProgram) (sh : RunShape)
     (known : List (Nat × UInt8)) : Decompile.Sym.Ctx :=
@@ -545,7 +546,7 @@ theorem bpfExecute_of_liftPath (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf :
     (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) hok hknown hsv
     (by rw [hc0]; omega) hc
   have hsz : sh.regions.size = (sr.inputRegions t instr).size := by rw [hsh, Array.size_map]
-  refine bpfExecute_of_space invoke env rc (keyRel_lift rc.progRel.cfgRel rfl env.features hgs invoke)
+  refine bpfExecute_of_space invoke env rc (keyRel_lift rc.progRel.cfgRel rfl rfl env.features hgs invoke)
     (fun c hf hs hd => sysvarCtx_svm rc.prog hco hf hs hd) ok lay hsh hspace hregs hstack
     hheap cu final.used hcu heapMax (by omega) _ _ ⟨out, k + 0, hk 0, rel.regs 0 (by omega),
       cu_sub (by omega) (by omega) (by rw [rel.cu, hc0]), ?_, fun i hi => ?_⟩
@@ -623,7 +624,7 @@ theorem bpfExecute_fail_of_liftLane (invoke : Svm.Invoker) (env : Svm.ExecEnv) {
       ((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64 := by
     rw [houts 0 (by simp [exitSpec]), rel.regs 0 (by omega)]
     rfl
-  exact bpfExecute_fail_of_space invoke env rc (keyRel_lift rc.progRel.cfgRel rfl env.features hgs invoke)
+  exact bpfExecute_fail_of_space invoke env rc (keyRel_lift rc.progRel.cfgRel rfl rfl env.features hgs invoke)
     (fun c hf hs hd => sysvarCtx_svm rc.prog hco hf hs hd) ok lay hsh hspace hregs
     hstack hheap cu final.used hcu heapMax (by omega)
     (UInt64.ofBitVec (((exitSpec rc.prog.version final conds).outputs pub).getD 0 0#64))

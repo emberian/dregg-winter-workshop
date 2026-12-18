@@ -23,6 +23,8 @@ bytes at the same place and sets the same register 0, on every context the table
 * `clock_keyRel`, `rent_keyRel`, `getSysvar_keyRel`: `KeyRelOn (SysvarCtx c)` for each key.
 * `run_keyRelOn`: a trjitt run whose keys each meet `KeyRelOn` under a context invariant is a
   completed `Svm.run`.
+* `tableOf`, `find_tableOf`: the slot's table built from the runtime's cache. The handler lifted
+  paths run under, with the derivation keys, is `Refine/LiftKeys.lean`.
 -/
 
 namespace SolanaLift.Refine
@@ -715,7 +717,7 @@ theorem getSysvar_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p
       rw [r3, r4]
       exact Sys.Ret.ite_neg (by omega) (Sys.Ret.bind hWr (Sys.Ret.setR0 _ _))
 
-/-! ## The handler lifted paths run under -/
+/-! ## Keys on narrower contexts, and handlers that agree -/
 
 /-- A key related on contexts of `P` is related on any narrower `P'`. -/
 theorem KeyRelOn.mono {P P' : VmState → Svm.InvokeCtx → Prop} {p : Svm.Program}
@@ -732,68 +734,6 @@ theorem keyRelOn_congr {P : VmState → Svm.InvokeCtx → Prop} {p : Svm.Program
   intro j s env hs hP
   rw [← he]
   exact hr j s env hs hP
-
-/-- The syscalls whose runtime bodies are proved to match trjitt's: the memory and log keys and
-    the three sysvar getters. -/
-def liftKeys : List UInt32 :=
-  memLogKeys ++ [SYS_SOL_GET_CLOCK_SYSVAR, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR]
-
-/-- The executor's syscall rules `liftHandler` meets with a runtime body proved to match: the
-    memory and log rules and the three sysvar getters. A context for paths that reach
-    `Svm.bpfExecute` (`SolanaLift.Path.liftCtx`) has these keys; the executor's rules for
-    `sol_get_stack_height` and `sol_create_program_address` join them with their `KeyRelOn`. -/
-def liftSymKeys : List UInt32 :=
-  [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG,
-    SYS_SOL_GET_CLOCK_SYSVAR, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR]
-
-/-- trjitt's built-in handler under `c` on `liftKeys`, `sol_memcmp_`'s result and the typed
-    getters' destinations on the stack or the heap. -/
-def liftHandler (c : SyscallCfg) : SyscallHandler :=
-  restrict liftKeys (cmpOnFrame c.vm (svOnFrame c.vm (solanaBuiltinSyscallHandler c)))
-
-/-- The symbolic executor's assumption holds of `liftHandler` on every key it has a rule for. -/
-theorem sysOk_lift (c : SyscallCfg) (hal : c.checkAligned = true) :
-    Decompile.Sym.SysOkOn liftSymKeys c.vm c.sysvars c.stackHeight c.crypto (liftHandler c) :=
-  sysOk_restrict (sysOk_cmpOnFrame (sysOk_svOnFrame (Decompile.Sym.sys_ok_builtin_on _ c hal))) (by
-    intro k hk
-    simp only [liftSymKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
-    rcases hk with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [liftKeys, memLogKeys])
-
-/-- **Every key of `liftHandler` is the runtime's**, on contexts the table describes, with the
-    feature `get_sysvar_syscall_enabled` active (`hf`). Who discharges the hypotheses: `hcr` the
-    program certificate (`ProgRel.cfgRel`); `hal` the syscall configuration; `hf` the bank's
-    feature set. -/
-theorem keyRel_lift {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p) (hal : c.checkAligned = true)
-    (f : Svm.FeatureSet) (hf : f.active .get_sysvar_syscall_enabled = true) (invoke : Svm.Invoker)
-    (key : UInt32) :
-    KeyRelOn (fun _ env => SysvarCtx c env) p Eq key (liftHandler c) (Svm.syscallHandler f p.memCfg invoke) := by
-  refine keyRelOn_restrict (fun k hk => ?_) key
-  have hsv : ∀ k, k ≠ SYS_SOL_GET_CLOCK_SYSVAR → k ≠ SYS_SOL_GET_RENT_SYSVAR → ∀ t,
-      cmpOnFrame c.vm (solanaBuiltinSyscallHandler c) k t =
-        cmpOnFrame c.vm (svOnFrame c.vm (solanaBuiltinSyscallHandler c)) k t := by
-    intro k h1 h2 t
-    unfold cmpOnFrame
-    rw [svOnFrame_ne h1 h2]
-  have hm : ∀ k, k ≠ SYS_SOL_GET_CLOCK_SYSVAR → k ≠ SYS_SOL_GET_RENT_SYSVAR →
-      KeyRel p Eq k (cmpOnFrame c.vm (solanaBuiltinSyscallHandler c)) (Svm.syscallHandler f p.memCfg invoke) →
-      KeyRelOn (fun _ env => SysvarCtx c env) p Eq k
-        (cmpOnFrame c.vm (svOnFrame c.vm (solanaBuiltinSyscallHandler c)))
-        (Svm.syscallHandler f p.memCfg invoke) :=
-    fun k h1 h2 hr => keyRelOn_congr (hsv k h1 h2) (KeyRel.on hr _)
-  simp only [liftKeys, memLogKeys, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil,
-    or_false] at hk
-  rcases hk with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (memcpy_keyRel hcr f invoke))
-  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (log_keyRel hcr f invoke))
-  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (memmove_keyRel hcr f invoke))
-  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (memset_keyRel hcr f invoke))
-  · exact hm _ (by decide) (by decide) (memcmp_keyRel hcr hal f invoke)
-  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (log64_keyRel f invoke))
-  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (logComputeUnits_keyRel f invoke))
-  · exact hm _ (by decide) (by decide) (keyRel_cmpOnFrame (by decide) (logPubkey_keyRel hcr f invoke))
-  · exact keyRelOn_cmpOnFrame (by decide) (clock_keyRel hcr f invoke)
-  · exact keyRelOn_cmpOnFrame (by decide) (rent_keyRel hcr f invoke)
-  · exact keyRelOn_cmpOnFrame (by decide) (getSysvar_keyRel hcr f hf invoke)
 
 /-! ## The slot's table, from the runtime's cache -/
 
@@ -845,18 +785,5 @@ theorem find_tableOf (sv : Svm.SysvarCache) (id : ByteArray) : (tableOf sv).find
   split
   · rfl
   · rename_i h; exact (byId_of_not_mem sv h).symm
-
-/-- The syscall configuration of a verified program in a bank with feature set `f` and sysvar
-    cache `sv`. -/
-def svmCfg (prog : VerifiedProgram) (f : Svm.FeatureSet) (sv : Svm.SysvarCache) : SyscallCfg :=
-  { vm := prog.cfg, sysvars := tableOf sv,
-    paramAddrRestrict := f.active .syscall_parameter_address_restrictions }
-
-/-- The invocation context of a program not owned by the deprecated loader, in a bank whose cache
-    is coherent, is one `svmCfg` describes. -/
-theorem sysvarCtx_svm (prog : VerifiedProgram) {f : Svm.FeatureSet} {sv : Svm.SysvarCache}
-    (hco : sv.Coherent) {env : Svm.InvokeCtx} (hf : env.features = f) (hs : env.sysvars = sv)
-    (hd : env.isDeprecated = false) : SysvarCtx (svmCfg prog f sv) env :=
-  ⟨fun id => by rw [hs]; exact find_tableOf sv id, hs ▸ hco, hd, by rw [hf]; rfl⟩
 
 end SolanaLift.Refine
