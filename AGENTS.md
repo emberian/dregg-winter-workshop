@@ -52,6 +52,8 @@ broken file, and you need not commit to be tested (commit and push each checked 
   `xbus lock <you> file:scripts/integrator-gates.tsv`.
 * The verdict, `~/.dww-xbus/integrator/verdict.txt`: the substitutions, the working tree's compile
   state, Lean, the gates not green (every gate in `verdict-detail.txt`). Read it; do not wait on it.
+* A timing comes from a `measure`-profile binary (`bin` requests and timing gates are built with it);
+  a `cargo test` binary's time includes debug assertions.
 * Timings: single-core work on persvati's isolated bench cores (`bench-mode exec`,
   ~/swarm/MACHINES.md), with deterministic counts (`perf stat -e instructions:u,cycles:u`, rows,
   bytes, field products) beside any multi-threaded wall time. A build you run yourself on hbox or

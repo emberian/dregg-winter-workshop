@@ -286,3 +286,12 @@ panic = "abort"
 
 [profile.test]
 opt-level = 3
+
+# Timings: the test profile's optimisation without debug assertions, which `cargo test` binaries
+# keep and production does not (one `debug_assert_eq!` in dsig-slab's word_ops was about 570 ms of the
+# Solana bank step's one-thread word-AND time). Overflow checks stay on, as in `release`. The
+# integrator builds `bin` requests and timing gates with `--profile measure`.
+[profile.measure]
+inherits = "test"
+debug-assertions = false
+overflow-checks = true

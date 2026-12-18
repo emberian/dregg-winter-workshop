@@ -42,3 +42,11 @@ dreggference-eth-decision = { path = "../dreggference/crates/dreggference-eth-de
 dreggference-sync-bls = { path = "../dreggference/crates/dreggference-sync-bls" }
 tempfile = "3"
 blst = { version = "0.3", features = ["no-threads"] }
+
+# Timings: the test profile at opt-level 3 without debug assertions, which `cargo test` binaries keep
+# and production does not; overflow checks stay on, as in release (root Cargo.toml says why).
+[profile.measure]
+inherits = "test"
+opt-level = 3
+debug-assertions = false
+overflow-checks = true

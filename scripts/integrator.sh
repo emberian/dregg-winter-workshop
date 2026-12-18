@@ -327,13 +327,24 @@ family_of() { # cargo selection
   if grep -qE -- '-p (panzk|dsig)|--manifest-path (panzk|dsig-v2)/' <<< "$1"; then echo a; else echo b; fi
 }
 
-gate_build() { # crate target features -> the cargo selection
-  local crate=$1 target=$2 feat=$3 which sel=""
+# A gate that times something, and every `bin` request, builds with the workspace's `measure` profile
+# (the test profile's optimisation without debug assertions) where that workspace defines it; every
+# other gate keeps debug assertions on, which have caught real bugs.
+is_timing() { # gate line
+  [ "$(cut -f6 <<< "$1")" = bin ] && return 0
+  cut -f3,5,8 <<< "$1" | grep -qiE 'bench|timing|timed|measure|wall_?time'
+}
+gate_build() { # crate target features [measure] -> the cargo selection
+  local crate=$1 target=$2 feat=$3 which sel="" prof=""
+  if [ "${4:-}" = measure ]; then
+    case "$crate" in path:*) grep -q '^\[profile\.measure\]' "$REPO/${crate#path:}/Cargo.toml" 2>/dev/null && prof=" --profile measure" ;;
+      *) grep -q '^\[profile\.measure\]' "$REPO/Cargo.toml" && prof=" --profile measure" ;; esac
+  fi
   case "$crate" in path:*) which="--manifest-path ${crate#path:}/Cargo.toml" ;; *) which="-p $crate" ;; esac
   case "$target" in lib) sel=--lib ;; test:*) sel="--test ${target#test:}" ;; bin:*) sel="--bin ${target#bin:}" ;;
     example:*) sel="--example ${target#example:}" ;; bench:*) sel="--bench ${target#bench:}" ;; all|-|"") sel="" ;; esac
   [ -n "$feat" ] && [ "$feat" != - ] && sel="$sel --features $feat"
-  echo "cargo test --locked $which $sel"
+  echo "cargo test --locked $which $sel$prof"
 }
 
 # Packages holding the changed files, and every workspace package that depends on them.
@@ -442,7 +453,7 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
   : > "$ST/keys.$cyc"
   for gid in $(cat "$ST/run.$cyc"); do
     IFS=$'\t' read -r lane crate target features filters class env args <<< "$(gget "$gid" line)"
-    key=$(gate_build "$crate" "$target" "$features")
+    key=$(gate_build "$crate" "$target" "$features" "$(is_timing "$(gget "$gid" line)" && echo measure)")
     gset "$gid" key "$key"
     printf '%s\n' "$key" >> "$ST/keys.$cyc"
     rm -f "$ST/buildrc.$(kid_of "$key")"    # only this batch's build decides
@@ -554,7 +565,7 @@ bin_out() { # gid cycle kid
   if hssh "$h" "mkdir -p $d && cp $exes $d/" < /dev/null \
     && { [ "$h" = persvati ] || hssh "$h" "tar -C $d -cf - ." < /dev/null | hssh persvati "mkdir -p $pd && tar -C $pd -xf -"; }; then
     gset "$gid" status built
-    gset "$gid" note "binaries: $(for e in $exes; do printf '%s ' "${e##*/}"; done)in $h:$d and persvati:$pd. Run from $(hroot persvati)/wt/$rel (the integrator's synced tree) with CARGO_MANIFEST_DIR set to that directory."
+    gset "$gid" note "binaries$( grep -q -- '--profile measure' <<< "$(gget "$gid" key)" && echo " (measure profile: no debug assertions)"): $(for e in $exes; do printf '%s ' "${e##*/}"; done)in $h:$d and persvati:$pd. Run from $(hroot persvati)/wt/$rel (the integrator's synced tree) with CARGO_MANIFEST_DIR set to that directory."
   else
     gset "$gid" status red; gset "$gid" note "built, but copying its binaries failed"
   fi
