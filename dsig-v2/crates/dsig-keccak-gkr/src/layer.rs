@@ -409,6 +409,54 @@ impl Grid {
 /// polynomials' coefficients, summed over the groups.
 fn product_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -> Vec<[BinExt; PRODUCT_BITS]> {
     dsig_field::traffic::stream(trace.blocks.len() * core::mem::size_of::<Block>(), 0);
+    #[cfg(target_arch = "x86_64")]
+    if shape.pack() == PACK && shape.skip == MAX_SKIP && shape.groups() % 2 == 0 && crate::products_gfni::available() {
+        return product_sums_gfni(trace, layer, shape, claim);
+    }
+    product_sums_buckets(trace, layer, shape, claim)
+}
+
+/// [`product_sums`] by outer products ([`crate::products_gfni`]), a block of two groups a task:
+/// the same sums.
+#[cfg(target_arch = "x86_64")]
+fn product_sums_gfni(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -> Vec<[BinExt; PRODUCT_BITS]> {
+    use crate::products_gfni::{ProductSums, VALUE_BITS, coefficients};
+    let kernel = ProductSums::new(&claim.weights);
+    let eq_hi = eq_table(&claim.point[shape.skip..]);
+    let nb = shape.group_blocks();
+    let sums = par::fold_range(
+        shape.groups() / 2,
+        1,
+        || (vec![[0u64; STATE_BITS]; 2 * nb], kernel.scratch(), vec![BinExt::ZERO; PACK * VALUE_BITS], vec![BinExt::ZERO; PACK * VALUE_BITS]),
+        |(mut bs, mut scratch, mut vals, mut acc), b| {
+            let (lo, hi) = bs.split_at_mut(nb);
+            group_linear(trace, layer, shape, 2 * b, lo);
+            group_linear(trace, layer, shape, 2 * b + 1, hi);
+            kernel.block_sums(&mut scratch, &bs);
+            for half in 0..2 {
+                for k in 0..PACK {
+                    for bit in 0..VALUE_BITS {
+                        vals[k * VALUE_BITS + bit] = scratch.sum(PACK * half + k, bit);
+                    }
+                }
+                mul_add_slice(eq_hi[2 * b + half], &vals, &mut acc);
+            }
+            (bs, scratch, vals, acc)
+        },
+        |(bs, s, v, mut a), (_, _, _, b)| {
+            for (x, y) in a.iter_mut().zip(&b) {
+                *x ^= *y;
+            }
+            (bs, s, v, a)
+        },
+    )
+    .3;
+    let bits: Vec<[BinExt; VALUE_BITS]> = sums.chunks_exact(VALUE_BITS).map(|c| c.try_into().unwrap()).collect();
+    coefficients(&bits)
+}
+
+/// [`product_sums`] by digit buckets ([`Digits`]), every shape.
+fn product_sums_buckets(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -> Vec<[BinExt; PRODUCT_BITS]> {
     let m = maps();
     let (group, groups, ones, mask) = (shape.group(), shape.groups(), shape.ones(), shape.mask());
     // `e(1) e(x)` by the bytes of `x`: the product is linear in `x`.
@@ -1220,6 +1268,45 @@ mod tests {
                     }
                 }
                 assert_eq!(got[mi], want, "count {count} mixed {mixed} point {t}");
+            }
+        }
+    }
+
+    /// The outer-product kernel's product sums are the digit buckets', on both variants' shapes,
+    /// with dense weights and with lane bytes and whole rows of zero weights.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn outer_product_sums_are_the_buckets() {
+        if !crate::products_gfni::available() {
+            eprintln!("no GFNI on this CPU: the outer-product kernel is not run");
+            return;
+        }
+        let mut rng = SplitMix64::new(82);
+        for (count, mixed) in [(512usize, false), (2048, false), (1024, true)] {
+            let inputs: Vec<crate::State> = (0..count).map(|_| [(); 25].map(|_| rng.next_u64())).collect();
+            let variant = if mixed { Variant::Keccak24Checkpointed } else { Variant::Keccak24 };
+            let (trace, _, _) = Trace::build(variant, &inputs);
+            let shape = Shape::new(count.trailing_zeros() as usize, mixed);
+            assert!(shape.pack() == PACK && shape.skip == MAX_SKIP && shape.groups() % 2 == 0);
+            for (layer, sparse) in [(0, false), (7, true), (11, false)] {
+                let mut claim = Claim {
+                    value: BinExt::ZERO,
+                    mu: (0..shape.pack()).map(|_| rand_ext(&mut rng)).collect(),
+                    point: (0..shape.y_vars).map(|_| rand_ext(&mut rng)).collect(),
+                    weights: (0..STATE_BITS).map(|_| rand_ext(&mut rng)).collect(),
+                };
+                if sparse {
+                    for (j, w) in claim.weights.iter_mut().enumerate() {
+                        // Lane bytes of zeros, a whole row `y = 2` of zeros, and single positions.
+                        if (j / 8) % 3 == 1 || (j / 320) == 2 || j % 7 == 0 {
+                            *w = BinExt::ZERO;
+                        }
+                    }
+                    claim.weights[3] = BinExt::ONE;
+                }
+                let buckets = product_sums_buckets(&trace, layer, shape, &claim);
+                let outer = product_sums_gfni(&trace, layer, shape, &claim);
+                assert!(outer == buckets, "count {count} mixed {mixed} layer {layer} sparse {sparse}");
             }
         }
     }

@@ -24,6 +24,7 @@ use core::arch::x86_64::*;
 use dsig_binfield::BinExt;
 use dsig_field::keccak::bitsliced::Block;
 
+use crate::gf2p8::{byte_map, powers};
 use crate::power::{Poly5, Poly6, PowerBasis};
 use crate::rmfe::{EMBED, EMBED_BITS, PACK};
 
@@ -44,65 +45,11 @@ const SLOTS: usize = 72;
 const _: () = assert!(159 + 2 * (EMBED_BITS - 1) < N && N <= 8 * PADDED && PACK == GROUP);
 
 // ------------------------------------------------------------------------------------------------
-// GF(2^8) and the maps, at compile time
+// The maps, at compile time
 // ------------------------------------------------------------------------------------------------
 
-/// The byte product: binary polynomials modulo `x^8 + x^4 + x^3 + x + 1`.
-const fn gf_mul(a: u8, b: u8) -> u8 {
-    let (mut a, mut product) = (a, 0);
-    let mut i = 0;
-    while i < 8 {
-        if b >> i & 1 == 1 {
-            product ^= a;
-        }
-        a = a << 1 ^ if a >> 7 == 1 { 0x1b } else { 0 };
-        i += 1;
-    }
-    product
-}
-
-/// `POWERS[i][n]`: point `i` to the power `n`. A point is the least of its eight conjugates (the
-/// roots of its irreducible), so no two points share an irreducible, and an element of a proper
-/// subfield, which has fewer conjugates, is never one.
-const POWERS: [[u8; N]; POINTS] = {
-    let mut powers = [[1u8; N]; POINTS];
-    let (mut i, mut t) = (0, 0u8);
-    while i < POINTS {
-        t += 1;
-        let (mut conjugate, mut least) = (t, true);
-        let mut k = 1;
-        while k < 8 {
-            conjugate = gf_mul(conjugate, conjugate);
-            least &= conjugate > t;
-            k += 1;
-        }
-        if least {
-            let mut n = 1;
-            while n < N {
-                powers[i][n] = gf_mul(powers[i][n - 1], t);
-                n += 1;
-            }
-            i += 1;
-        }
-    }
-    powers
-};
-
-/// The matrix of the affine byte map sending bit `i` of a byte to `images[i]`: GF2P8AFFINEQB reads
-/// output bit `t` off matrix byte `7 - t`.
-const fn byte_map(images: [u8; 8]) -> u64 {
-    let mut matrix = 0u64;
-    let mut t = 0;
-    while t < 8 {
-        let mut i = 0;
-        while i < 8 {
-            matrix |= ((images[i] >> t & 1) as u64) << (8 * (7 - t) + i);
-            i += 1;
-        }
-        t += 1;
-    }
-    matrix
-}
+/// `POWERS[i][n]`: point `i` to the power `n` ([`powers`]).
+const POWERS: [[u8; N]; POINTS] = powers::<POINTS, N>();
 
 /// A GF(2)-linear map from a byte to a byte per point (or per byte of a polynomial): entry `p` is
 /// the matrix to point (or byte) `p`, so register `m` of either width is entries `LANES m ..`.
