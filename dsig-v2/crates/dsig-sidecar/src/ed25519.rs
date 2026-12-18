@@ -15,9 +15,10 @@
 //! A signature's input vector is computed here from its key, signature and message ([`witness`]):
 //! the public bits, then the circuit's run order (`circuits/ed25519.qrun`, Lean
 //! `Dsig.Sidecar.Ed25519Run.order`, run by [`crate::run`]), which reproduces every input the circuit
-//! holds on (`Ed25519Run.run_eq`). `circuits/*.wit` hold the Lean witness generator's vectors
-//! (`Dsig.Sidecar.Ed25519.Witness.witness`), `inSize` field elements of 32 little-endian bytes per
-//! signature, against which the tests check it.
+//! holds on (`Ed25519Run.run_eq`). A block's signatures are read from its `SVMWIRE1` capture by
+//! [`wire_signatures`]. `circuits/ed25519_tv1.wit` and `ed25519_vectors.wit` hold the Lean witness
+//! generator's vectors (`Dsig.Sidecar.Ed25519.Witness.witness`), `inSize` field elements of 32
+//! little-endian bytes per signature, against which the tests check it.
 
 use crate::basefold::{BatchRate, CircleP256Profile};
 use crate::field::{PrimeField, Scalar};
@@ -91,6 +92,59 @@ pub fn public_bits(key: &[u8; 32], sig: &[u8; 64], k: &[u8; 32]) -> Vec<bool> {
         }
     }
     out
+}
+
+/// Every signature of a block in `SVMWIRE1` form (`consensus/solcap/src/blockctx.rs` `wire`: the
+/// magic, then per transaction a `LE16` length and its wire bytes), in block order, as
+/// `(key, signature, signed message)`. Legacy and v0 transactions put a short-vec of signatures
+/// before the message (v0 behind a `0x80` prefix), whose header's first byte counts them and whose
+/// first keys sign; v1 (prefix `0x81`, SIMD-0385) is the message first, then its `header[0]`
+/// signatures, with the keys at byte 42. `None` if the file or a transaction is not framed so.
+pub fn wire_signatures(b: &[u8]) -> Option<Vec<([u8; 32], [u8; 64], Vec<u8>)>> {
+    fn short_vec(t: &[u8], i: usize) -> Option<(usize, usize)> {
+        let (mut v, mut j) = (0usize, i);
+        for shift in [0, 7, 14] {
+            let b = *t.get(j)? as usize;
+            j += 1;
+            v |= (b & 0x7f) << shift;
+            if b < 0x80 {
+                break;
+            }
+        }
+        Some((v, j))
+    }
+    if b.get(..8)? != b"SVMWIRE1" {
+        return None;
+    }
+    let (mut o, mut out) = (8, Vec::new());
+    while o < b.len() {
+        let n = u16::from_le_bytes([*b.get(o)?, *b.get(o + 1)?]) as usize;
+        let t = b.get(o + 2..o + 2 + n)?;
+        o += 2 + n;
+        let key = |at: usize| -> [u8; 32] { t[at..at + 32].try_into().unwrap() };
+        let sig = |at: usize| -> [u8; 64] { t[at..at + 64].try_into().unwrap() };
+        if *t.first()? == 0x81 {
+            let (nsig, nkeys) = (*t.get(1)? as usize, *t.get(41)? as usize);
+            if nsig > nkeys || t.len() < 42 + 32 * nkeys + 64 * nsig {
+                return None;
+            }
+            let m = t.len() - 64 * nsig;
+            out.extend((0..nsig).map(|j| (key(42 + 32 * j), sig(m + 64 * j), t[..m].to_vec())));
+        } else {
+            let (nsig, p) = short_vec(t, 0)?;
+            let m = p + 64 * nsig;
+            let h = if *t.get(m)? == 0x80 { m + 1 } else { m };
+            if *t.get(h)? as usize != nsig {
+                return None;
+            }
+            let (nkeys, q) = short_vec(t, h + 3)?;
+            if nsig > nkeys || q + 32 * nkeys > t.len() {
+                return None;
+            }
+            out.extend((0..nsig).map(|j| (key(q + 32 * j), sig(p + 64 * j), t[m..].to_vec())));
+        }
+    }
+    Some(out)
 }
 
 /// `L = 2^252 + 27742317777372353535851937790883648493`, little-endian 64-bit limbs.

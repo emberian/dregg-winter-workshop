@@ -191,22 +191,24 @@ fn batch_sizes(var: &str) -> Vec<usize> {
 /// `standard128` for one profile per process, so the peak resident set is that profile's), at the
 /// batch opening's rate `SIDECAR_RATE` (`4`, `8` or `16`; unset, off chain's `1/4`). The witnesses are
 /// `ed25519_vectors.wit` repeated, or with `ED25519_SLOT=<slot>` the signatures of a captured
-/// mainnet slot (`circuits/ed25519_<slot>.wit`, `scripts/emit-all dsig/ed25519-slots`), `ED25519_N`
-/// defaulting to all of them. `ED25519_LINKED=1` proves in linked mode instead: `A_enc`, `R_enc`
+/// mainnet slot (`consensus/solcap/mainnet/block-<slot>.wire`, each vector computed by
+/// `ed25519::witness`), `ED25519_N` defaulting to all of them. `ED25519_LINKED=1` proves in
+/// linked mode instead: `A_enc`, `R_enc`
 /// and `k` (the circuit's `linkRange`) tied to the binary side by the parity link, `S` pinned.
 #[test]
 #[ignore = "measurement"]
 fn measure_ed25519_batch() {
-    use dsig_sidecar::ed25519::{ED25519_QCIR, parse_witnesses};
+    use dsig_sidecar::ed25519::{self, ED25519_QCIR, parse_witnesses};
     use dsig_sidecar::fields::{Fp25519, Fp25519Ext2};
     use dsig_sidecar::basefold::BatchRate;
     use dsig_sidecar::sidecar::{Opening, Sidecar};
 
     let (label, real) = match std::env::var("ED25519_SLOT") {
         Ok(slot) => {
-            let path = format!("{}/circuits/ed25519_{slot}.wit", env!("CARGO_MANIFEST_DIR"));
-            let w = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-            (format!("ed25519 slot {slot}"), parse_witnesses(&w).unwrap())
+            let path = format!("{}/../../../consensus/solcap/mainnet/block-{slot}.wire", env!("CARGO_MANIFEST_DIR"));
+            let wire = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let sigs = ed25519::wire_signatures(&wire).unwrap_or_else(|| panic!("{path}: not an SVMWIRE1 block"));
+            (format!("ed25519 slot {slot}"), sigs.iter().map(|(key, sig, msg)| ed25519::witness(key, sig, msg)).collect())
         }
         Err(_) => ("ed25519".to_string(), parse_witnesses(include_bytes!("../circuits/ed25519_vectors.wit")).unwrap()),
     };
