@@ -486,8 +486,13 @@ impl Recorded {
         for (z, scale) in &self.eqs {
             bound.add_eq(z, *scale);
         }
-        let values = par::map_range(self.values.len(), 1 << 12, |k| scales[self.entry_groups[k] as usize] * self.values[k]);
-        weights.points(&self.words, &values);
+        let (groups, mut values) = (self.entry_groups, self.values);
+        par::for_each_chunk_mut(&mut values, 1 << 12, |off, part| {
+            for (v, &g) in part.iter_mut().zip(&groups[off..]) {
+                *v = scales[g as usize] * *v;
+            }
+        });
+        weights.points(self.words, values);
         weights
     }
 }
@@ -652,7 +657,7 @@ mod tests {
             });
             s.add_word_grid(bits, 16, 8, rows, grid);
             s.add_word_grid(bits, 600, 3, rows, grid);
-            s.add_word_grid(bits, (n_bits / 64) - 100, 8, rows, grid);
+            s.add_word_grid(bits, (n_bits / 64) - 8 * rows.len(), 8, rows, grid);
             s.add_eq(z, vals[8]);
             s.add_extension_product(8, |add| {
                 add(64, vals[9]);
