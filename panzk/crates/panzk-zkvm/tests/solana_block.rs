@@ -208,7 +208,7 @@ fn finality(slot: u64, rows: &mut Vec<Row>) {
     let profile = CircleP256Profile::Everyday80;
     let mut rng = XofRng::from_seed([0x5b; 32]);
     let t = Instant::now();
-    let epoch = BlsEpoch::new::<FpBls381>(n, profile).unwrap();
+    let epoch = BlsEpoch::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
     let ep_setup = t.elapsed().as_secs_f64() * 1e3;
     let key_copies = parse_witnesses(&sidecar_circuit("alpenglow_keys_1117.wit"), epoch.keys.circuit.in_size).unwrap();
     reset_peak();
@@ -217,7 +217,7 @@ fn finality(slot: u64, rows: &mut Vec<Row>) {
     let (ep_ms, ep_mb) = (t.elapsed().as_secs_f64() * 1e3 + ep_setup, peak_mb());
 
     let t = Instant::now();
-    let prover = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
+    let prover = BlsCertificate::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
     let cert_setup = t.elapsed().as_secs_f64() * 1e3;
     let cert_copies =
         parse_witnesses(&sidecar_circuit(&format!("alpenglow_cert_{certified}_notarize.wit")), prover.cert.circuit.in_size).unwrap();
@@ -232,11 +232,11 @@ fn finality(slot: u64, rows: &mut Vec<Row>) {
 
     // The receiver.
     let keys: Vec<[u8; 48]> = table.iter().map(|r| r.0).collect();
-    let r_epoch = BlsEpoch::new::<FpBls381>(n, profile).unwrap();
+    let r_epoch = BlsEpoch::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
     let t = Instant::now();
     let tc = r_epoch.verify(&keys, &eproof).unwrap();
     let ev_ms = t.elapsed().as_secs_f64() * 1e3;
-    let r_cert = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
+    let r_cert = BlsCertificate::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
     let public = BlsCertificatePublic { bits: cert.bits.clone(), sig: cert.sig, h: hash_to_g2(&cert.payload()) };
     let t = Instant::now();
     r_cert.verify(&tc, &public, &cproof).unwrap();
@@ -368,7 +368,7 @@ fn signatures(slot: u64, rows: &mut Vec<Row>) -> (usize, usize) {
     // One batch holds as many copies as the prover's largest domain allows: split the slot into
     // the fewest equal batches the prover accepts.
     let mut parts = 1;
-    while ed25519::batch::<Fp25519>(n.div_ceil(parts), profile).is_err() {
+    while ed25519::batch::<Fp25519>(n.div_ceil(parts), profile, dsig_sidecar::Destination::Offchain).is_err() {
         parts += 1;
         assert!(parts <= n, "no batch size the prover accepts");
     }
@@ -378,12 +378,12 @@ fn signatures(slot: u64, rows: &mut Vec<Row>) -> (usize, usize) {
     for (b, (copies, items)) in copies.chunks(per).zip(items.chunks(per)).enumerate() {
         let k = copies.len();
         let t = Instant::now();
-        let sc = ed25519::batch::<Fp25519>(k, profile).unwrap();
+        let sc = ed25519::batch::<Fp25519>(k, profile, dsig_sidecar::Destination::Offchain).unwrap();
         setup_ms += t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
         let (pubs, proof) = on_sidecar_gpu(|| sc.prove::<Fp25519>(copies, &mut XofRng::from_seed([0x25 + b as u8; 32])).unwrap());
         p_ms += t.elapsed().as_secs_f64() * 1e3;
-        let receiver = ed25519::batch::<Fp25519>(k, profile).unwrap();
+        let receiver = ed25519::batch::<Fp25519>(k, profile, dsig_sidecar::Destination::Offchain).unwrap();
         let t = Instant::now();
         if status == Status::Proved {
             ed25519::verify_batch(&receiver, items, &proof).unwrap();
@@ -745,10 +745,10 @@ fn estimates(txs: usize, sigs: usize, rows: &mut Vec<Row>) {
         "signatures: link to the binary side",
         "Dsig.Sidecar.ParityLink",
         format!("{sigs} signatures"),
-        sigs as f64 * 0.32e-3,
-        "the linked mode (A_enc, R_enc and k by the parity link) costs 42.65 against 42.33 ms a signature standalone at 554 \
-         (sidecar-ed, one bench core, 1,936-slot circuit); a batch links at most 2^10 copies (ParityShape, secp256k1_link_sound's lc <= 10), \
-         so a slot over 1,024 signatures links in two batches"
+        sigs as f64 * 0.95e-3,
+        "the linked mode (A_enc, R_enc and k by the parity link) costs 44.05 against 43.1 ms a signature standalone for slot \
+         482,658,308's 1,110 (Everyday80, rate 1/16; 42.65 against 42.33 at 554; sidecar-ed, one bench core, 1,936-slot circuit, \
+         link of 2^24 positions since 23aabf6e3: 8,192 copies a batch)"
             .into(),
     ));
     rows.push(Row::estimate(
@@ -924,10 +924,10 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
     let (_, stakes) = solcap_rows(&repo(&format!("consensus/helius/mainnet/block-{carrier}.footer.solcap"))).unwrap();
     let n = rank_map(&stakes).len();
     let profile = CircleP256Profile::Everyday80;
-    let epoch = BlsEpoch::new::<FpBls381>(n, profile).unwrap();
+    let epoch = BlsEpoch::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
     let key_copies = parse_witnesses(&sidecar_circuit("alpenglow_keys_1117.wit"), epoch.keys.circuit.in_size).unwrap();
     let (_, _, table) = in_sidecar_scope(|| epoch.prove::<FpBls381>(&key_copies, &mut XofRng::from_seed([0x5b; 32])).unwrap());
-    let cert = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
+    let cert = BlsCertificate::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
 
     let (_, sigs) = wire_signatures(&repo(&format!("consensus/solcap/mainnet/block-{slot}.wire")));
     let sig_copies = match std::fs::read(format!("{}/../../../dsig-v2/crates/dsig-sidecar/circuits/ed25519_{slot}.wit", manifest())) {
@@ -963,12 +963,12 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
             .remove(0),
         sigs: {
             let mut parts = 1;
-            while ed25519::batch::<Fp25519>(sig_copies.len().div_ceil(parts), profile).is_err() {
+            while ed25519::batch::<Fp25519>(sig_copies.len().div_ceil(parts), profile, dsig_sidecar::Destination::Offchain).is_err() {
                 parts += 1;
             }
             sig_copies
                 .chunks(sig_copies.len().div_ceil(parts))
-                .map(|c| (ed25519::batch::<Fp25519>(c.len(), profile).unwrap(), c.to_vec()))
+                .map(|c| (ed25519::batch::<Fp25519>(c.len(), profile, dsig_sidecar::Destination::Offchain).unwrap(), c.to_vec()))
                 .collect()
         },
         bank,
