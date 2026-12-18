@@ -959,7 +959,7 @@ impl GpuBinProverState {
         let scales: Vec<BinExt> = (0..n_blocks).map(|b| hi.block_scale(b)).collect();
         let sc = pack_exts_u32(&scales);
         let q_groups = kk.div_ceil(4);
-        let n_bgroups = n_blocks.min(32);
+        let n_bgroups = n_blocks.min(BANKS_BLOCK_GROUPS);
         let out_bytes = (kk * 64 * BIN_EXT_BYTES) as u64;
         let eq_buf = self.dev.buffer((eq.len() * 4) as u64)?;
         let sc_buf = self.dev.buffer((sc.len() * 4) as u64)?;
@@ -1619,6 +1619,9 @@ struct GpuColumns<'a> {
 }
 
 const MODE_FS_BANKS: u32 = 0;
+/// Workgroups of BANKS a group of four block positions: each takes every this-many-th block of
+/// the weight (the slot's 2^21-block columns ran 64 workgroups of 64 blocks each at 32).
+const BANKS_BLOCK_GROUPS: usize = 256;
 const MODE_FS_BLOCK_DOT: u32 = 1;
 const MODE_FS_TAU: u32 = 2;
 const MODE_FS_DELTA: u32 = 3;
@@ -1795,7 +1798,7 @@ impl<'a> GpuColumns<'a> {
         ));
         for ((_, _, lo_len, _, _), (eq_buf, bs_buf, lanes, _, _)) in packed.iter().zip(&tables) {
             let n_blocks = self.h_len / lo_len;
-            let n_bgroups = n_blocks.min(32);
+            let n_bgroups = n_blocks.min(BANKS_BLOCK_GROUPS);
             steps.push(Step::Dispatch8(
                 Kernel::BinPcsFirstStage,
                 vec![&self.tau, eq_buf, bs_buf, lanes],
