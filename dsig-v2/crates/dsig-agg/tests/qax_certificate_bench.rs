@@ -3,11 +3,12 @@
 //! the captured `SOLCAP01` sidecar of block 482,658,310, and the bitmap of the fast-finalisation
 //! certificate in that block's footer (432 signers, 80.4% of the stake).
 //!
-//! `QAX_BENCH='[all|fast] [ax192|q160] [qrom128|classical128] [reps]' cargo test -p dsig-agg
-//! --test qax_certificate_bench -- --ignored --nocapture` (default `all ax192 qrom128 3`;
+//! `QAX_BENCH='[all|fast] [ax192|q160] [keccak|turboshake] [qrom128|classical128] [reps]' cargo
+//! test -p dsig-agg --test qax_certificate_bench -- --ignored --nocapture` (default
+//! `all ax192 keccak qrom128 3`;
 //! `DSIG_THREADS` sets the threads). The test profile is optimised (opt-level 3).
 //!
-//! Every voter gets its own qAx key pair over Keccak-256 at the preset's full height (18).
+//! Every voter gets its own qAx key pair at the preset's full height (18).
 //! Building a whole tree of 2^18 one-time keys per voter is not the point here, so each voter's
 //! epoch key is the root its notarisation leaf reaches through a path of pseudo-random
 //! siblings ([`KeyPair::key_with_path`]): the votes and the verification work are exactly those
@@ -34,17 +35,22 @@ fn qax_certificate_epoch_1117() {
     let args: Vec<String> = std::env::var("QAX_BENCH").unwrap_or_default().split_whitespace().map(str::to_string).collect();
     let arg = |i: usize, d: &str| args.get(i).cloned().unwrap_or_else(|| d.to_string());
     let which = arg(0, "all");
+    let hash = match arg(2, "keccak").as_str() {
+        "keccak" => Hash::Keccak256,
+        "turboshake" => Hash::TurboShake256,
+        h => panic!("hash {h}"),
+    };
     let params = match arg(1, "ax192").as_str() {
-        "ax192" => qax::ax192(Hash::Keccak256),
-        "q160" => qax::q160(Hash::Keccak256),
+        "ax192" => qax::ax192(hash),
+        "q160" => qax::q160(hash),
         p => panic!("preset {p}"),
     };
-    let target = match arg(2, "qrom128").as_str() {
+    let target = match arg(3, "qrom128").as_str() {
         "qrom128" => BinTarget::Qrom128,
         "classical128" => BinTarget::Classical128,
         t => panic!("target {t}"),
     };
-    let reps: usize = arg(3, "3").parse().expect("reps");
+    let reps: usize = arg(4, "3").parse().expect("reps");
 
     // The crate directory at run time if cargo or the caller names it (a binary copied to another
     // box runs from that box's tree), else where it was built.
@@ -60,7 +66,7 @@ fn qax_certificate_epoch_1117() {
     let stakes: Vec<u64> = table.iter().map(|r| r.1).collect();
     let bits: Vec<bool> = if which == "fast" { cert.bits.clone() } else { vec![true; voters] };
     let signers = bits.iter().filter(|&&b| b).count();
-    println!("epoch 1117: {voters} ranked voters, {signers} signing ({which}), slot {}, preset n={} w={} v={} target={} height={}, {target:?}",
+    println!("epoch 1117: {voters} ranked voters, {signers} signing ({which}), slot {}, preset n={} w={} v={} target={} height={}, {hash:?}, {target:?}",
         cert.slot, params.n, params.w(), params.v, params.target, params.height);
 
     let t0 = Instant::now();

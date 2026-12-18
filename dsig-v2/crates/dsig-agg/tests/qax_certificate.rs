@@ -56,6 +56,30 @@ fn certificates_of_every_voter_verify() {
     verify_certificate(&stmt, &roster, &proof, TARGET).unwrap();
 }
 
+/// TurboSHAKE256 votes certify over the 12-round permutation, and their proof does not verify
+/// as a Keccak-256 statement.
+#[test]
+fn turboshake_votes_certify() {
+    let params = Params { hash: Hash::TurboShake256, ..PARAMS };
+    let kps: Vec<KeyPair> = (0..3u8).map(|i| KeyPair { params, ..key_pair(i) }).collect();
+    let (keys, trees): (Vec<_>, Vec<_>) = kps.iter().map(KeyPair::key_and_tree).unzip();
+    let roster = Roster { keys, stakes: vec![5, 3, 2] };
+    let votes: Vec<(usize, Vec<u8>)> = kps
+        .iter()
+        .zip(&trees)
+        .enumerate()
+        .map(|(i, (kp, t))| {
+            let path = KeyPair::path_of(t, params.leaf_of(SLOT, 0));
+            (i, kp.sign_with_path(&t[params.height][0], &path, 0, SLOT, &BLOCK, 1 << 24).expect("a counter"))
+        })
+        .collect();
+    let (stmt, sigs) = collect(params, KINDS, &roster, SLOT, 0, &BLOCK, &votes, 4, 5).unwrap();
+    let proof = prove_certificate(&stmt, &roster, &sigs, TARGET).unwrap();
+    verify_certificate(&stmt, &roster, &proof, TARGET).unwrap();
+    let as_keccak = CertStatement { params: PARAMS, ..stmt.clone() };
+    assert!(verify_certificate(&as_keccak, &roster, &proof, TARGET).is_err());
+}
+
 /// Two of ten voters send nothing and two send a vote with one changed byte: the aggregator
 /// includes exactly the six valid votes, whose 66 of 100 stake meets `3 / 5`, and the
 /// certificate verifies; a statement that includes an invalid vote cannot be proved.

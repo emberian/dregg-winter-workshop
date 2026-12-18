@@ -994,7 +994,7 @@ impl QromBatchSigAggregator {
             BinTarget::Qrom128,
             &mut t,
             |t, words, _| {
-                let (w, claim) = wiring::prove_turboshake(&calls, words, instances, t)?;
+                let (w, claim) = wiring::prove_turboshake(&calls, words, instances, 0x1F, t)?;
                 Ok::<_, QromAggError>((vec![claim], w))
             },
         )?;
@@ -1016,7 +1016,7 @@ impl QromBatchSigAggregator {
             &proof.commit_proof.commitment,
             &proof.commit_proof,
             &mut t,
-            |t| Ok::<_, QromAggError>(vec![wiring::verify_turboshake(&calls, instances, &proof.wiring, t)?]),
+            |t| Ok::<_, QromAggError>(vec![wiring::verify_turboshake(&calls, instances, &proof.wiring, 0x1F, t)?]),
         )
     }
 
