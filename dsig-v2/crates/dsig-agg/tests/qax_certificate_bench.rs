@@ -9,12 +9,13 @@
 //! reaches it, a 4/5 statement over the same votes is refused unless their stake reaches 4/5, and
 //! dropping the heaviest included voters until the stake is under 3/5 makes `collect` refuse.
 //!
-//! `QAX_BENCH='[all|fast|robust] [ax192|q160] [keccak|turboshake] [qrom128|classical128|common128|everyday80] [reps]' cargo
+//! `QAX_BENCH='[all|fast|robust] [ax192|q160] [keccak|turboshake] [qrom128|classical128|common128|everyday80] [reps] [offchain|chain]' cargo
 //! test -p dsig-agg --test qax_certificate_bench -- --ignored --nocapture` (default
 //! `all ax192 keccak qrom128 3`;
 //! `DSIG_THREADS` sets the threads; `DSIG_GKR_TRACE=1` prints the Keccak-GKR prover's phases).
 //! `common128` is the opening tier of leanVM's accounting (128 bits round by round at the
 //! Johnson radius, grinding credited, 32-byte digests); `everyday80` is our default tier.
+//! `chain` takes the destination's row with the fewest bytes, `offchain` (default) the fastest.
 //! For timings build it with the workspace's `measure` profile (no debug assertions).
 //!
 //! Every voter gets its own qAx key pair at the preset's full height (18).
@@ -35,7 +36,7 @@ use std::time::Instant;
 
 use dsig_agg::qax::{self, CertStatement, Hash, KeyPair, Kinds, Roster, collect, prove_certificate, verify_certificate};
 use dsig_agg::wiring::total_permutations;
-use dsig_binfield::BinTarget;
+use dsig_binfield::{BinTarget, Destination};
 use dsig_field::keccak::keccak256;
 use dsig_sidecar::bls12381::alpenglow::{FastCertificate, rank_map, solcap_rows};
 
@@ -66,6 +67,11 @@ fn qax_certificate_epoch_1117() {
         t => panic!("target {t}"),
     };
     let reps: usize = arg(4, "3").parse().expect("reps");
+    let dest = match arg(5, "offchain").as_str() {
+        "offchain" => Destination::Offchain,
+        "chain" => Destination::Chain,
+        d => panic!("destination {d}"),
+    };
 
     // The crate directory at run time if cargo or the caller names it (a binary copied to another
     // box runs from that box's tree), else where it was built.
@@ -156,10 +162,10 @@ fn qax_certificate_epoch_1117() {
     let mut proof = None;
     for _ in 0..reps {
         let t = Instant::now();
-        let p = prove_certificate(&stmt, &roster, &sigs, target).expect("prove");
+        let p = prove_certificate(&stmt, &roster, &sigs, target, dest).expect("prove");
         prove_times.push(t.elapsed().as_secs_f64());
         let t = Instant::now();
-        verify_certificate(&stmt, &roster, &p, target).expect("verify");
+        verify_certificate(&stmt, &roster, &p, target, dest).expect("verify");
         verify_times.push(t.elapsed().as_secs_f64());
         proof = Some(p);
     }
@@ -175,7 +181,7 @@ fn qax_certificate_epoch_1117() {
     // The statement's commitment is over the roster, so a proof for these signers does not verify
     // under another bitmap.
     let fewer = CertStatement { bits: { let mut b = stmt.bits.clone(); b[ranks[0]] = false; b }, ..stmt.clone() };
-    assert!(verify_certificate(&fewer, &roster, &proof, target).is_err());
+    assert!(verify_certificate(&fewer, &roster, &proof, target, dest).is_err());
 
     #[cfg(feature = "vulkan")]
     if std::env::var("QAX_GPU").is_ok_and(|v| v.trim() == "1") {
@@ -185,7 +191,7 @@ fn qax_certificate_epoch_1117() {
         let mut gpu_times = Vec::new();
         for _ in 0..reps {
             let t = Instant::now();
-            let (p, _) = try_with_gpu(&gpu, || prove_certificate(&stmt, &roster, &sigs, target)).expect("a GPU scope");
+            let (p, _) = try_with_gpu(&gpu, || prove_certificate(&stmt, &roster, &sigs, target, dest)).expect("a GPU scope");
             gpu_times.push(t.elapsed().as_secs_f64());
             assert!(p.expect("prove") == proof, "the GPU proof's bytes differ from the CPU proof's");
         }
