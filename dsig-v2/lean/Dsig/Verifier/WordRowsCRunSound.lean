@@ -181,6 +181,228 @@ theorem eqLow_eq_mle {F : Type} [LawfulField F] (h2 : Char2 F) (x y : List F) (h
 
 end eqlow
 
+/-! ## The tables the receiver's checks are about -/
+
+section tables
+
+variable {F : Type} [LawfulField F]
+
+/-- The side weights that select side `s` alone. -/
+def unitSides (s : Nat) : List F := (List.range 3).map fun k => if k = s then one else zero
+
+/-- The combination of the three sides with weights `sides` at bit-row `y = 64 · row + bit`, on
+the table `m` (`m (64 · word + bit)` the bit of a word): `Σ_x M(y, x) m(x)` over the shifted
+words the system reads, plus the constants' bit column. -/
+def sideComb (W : WordSys) (m : Nat → F) (sides : List F) (y : Nat) : F :=
+  add (sumTo (fun x => mul (matrix W.entries sides y x) (m x)) (2 ^ (6 + W.wordVars)))
+    (column W.consts sides y)
+
+/-- Side `s` (`A`, `B`, `C` for `0, 1, 2`) at bit-row `y`: the XOR of its shifted words and its
+constant, read from `m`. -/
+def sideVal (W : WordSys) (m : Nat → F) (s y : Nat) : F := sideComb W m (unitSides s) y
+
+/-- `A · B + C` at bit-row `y`; a row `(A & B) ^ C = 0` holds of a Boolean `m` exactly when
+this is zero at its 64 bits. -/
+def gateAt (W : WordSys) (m : Nat → F) (y : Nat) : F :=
+  add (mul (sideVal W m 0 y) (sideVal W m 1 y)) (sideVal W m 2 y)
+
+/-- The gate on the bit-rows of active rows (with multiplicity), zero elsewhere. -/
+def maskedGate (W : WordSys) (m : Nat → F) (y : Nat) : F :=
+  sumList (W.rows.map fun p => if y / 64 = p then gateAt W m y else zero)
+
+/-- The outer zero-check's weight at `τ`: `eq(τ, y)` on the bit-rows of active rows. -/
+def rowMask (W : WordSys) (τ : List F) (y : Nat) : F :=
+  sumList (W.rows.map fun p => if y / 64 = p then eqVec τ y else zero)
+
+/-- The outer sum-check's summand: `rowMask · A · B + rowMask · C`. -/
+def outerTerms (W : WordSys) (m : Nat → F) (τ : List F) : List (Term F) :=
+  [(one, [Factor.full (rowMask W τ), Factor.full (sideVal W m 0), Factor.full (sideVal W m 1)]),
+   (one, [Factor.full (rowMask W τ), Factor.full (sideVal W m 2)])]
+
+/-- The inner sum-check's summand at the outer point `r`: the step weight's column times `m`. -/
+def innerTerms (W : WordSys) (m : Nat → F) (sides r : List F) : List (Term F) :=
+  [(one, [Factor.full (fun x => mle (fun y => matrix W.entries sides y x) r), Factor.full m])]
+
+theorem unitSides_getD (s k : Nat) :
+    sideW (unitSides s : List F) k = if k < 3 ∧ k = s then one else zero := by
+  unfold sideW unitSides
+  by_cases hk : k < 3
+  · rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hk]; simp [hk]
+  · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by simp; omega)]; simp [hk]
+
+theorem sideW_sidesOf (γ : F) (k : Nat) :
+    sideW (sidesOf γ) k = add (add (sideW (unitSides 0) k) (mul γ (sideW (unitSides 1) k)))
+      (mul (mul γ γ) (sideW (unitSides 2) k)) := by
+  simp only [unitSides_getD]
+  rcases k with _ | _ | _ | k
+  · show one = _; simp; field_alg
+  · show γ = _; simp; field_alg
+  · show mul γ γ = _; simp; field_alg
+  · show zero = _; simp; field_alg
+
+theorem ite_lin3 (P : Prop) [Decidable P] (γ a b c d : F) (h : a = add (add b (mul γ c)) (mul (mul γ γ) d)) :
+    (if P then a else zero) =
+      add (add (if P then b else zero) (mul γ (if P then c else zero))) (mul (mul γ γ) (if P then d else zero)) := by
+  by_cases hP : P
+  · simp only [ite_eq_left hP]; exact h
+  · simp only [ite_eq_right hP]; field_alg
+
+theorem cell_sidesOf (γ : F) (e : Entry) (y x : Nat) :
+    e.cell (sidesOf γ) y x = add (add (e.cell (unitSides 0) y x) (mul γ (e.cell (unitSides 1) y x)))
+      (mul (mul γ γ) (e.cell (unitSides 2) y x)) :=
+  ite_lin3 _ γ _ _ _ _ (sideW_sidesOf γ e.side)
+
+theorem constCell_sidesOf (γ : F) (c : ConstEntry) (y : Nat) :
+    c.cell (sidesOf γ) y = add (add (c.cell (unitSides 0) y) (mul γ (c.cell (unitSides 1) y)))
+      (mul (mul γ γ) (c.cell (unitSides 2) y)) :=
+  ite_lin3 _ γ _ _ _ _ (sideW_sidesOf γ c.side)
+
+/-- `Σ (a + γ b + γ² c) = Σ a + γ Σ b + γ² Σ c` over a list. -/
+theorem sumList_lin3 {α : Type} (l : List α) (γ : F) (f g h : α → F) :
+    sumList (l.map fun a => add (add (f a) (mul γ (g a))) (mul (mul γ γ) (h a))) =
+      add (add (sumList (l.map f)) (mul γ (sumList (l.map g)))) (mul (mul γ γ) (sumList (l.map h))) := by
+  rw [sumList_add, sumList_add, sumList_mul_left, sumList_mul_left]
+
+/-- `Σ (a + γ b + γ² c) = Σ a + γ Σ b + γ² Σ c` over a range. -/
+theorem sumTo_lin3 (n : Nat) (γ : F) (f g h : Nat → F) :
+    sumTo (fun a => add (add (f a) (mul γ (g a))) (mul (mul γ γ) (h a))) n =
+      add (add (sumTo f n) (mul γ (sumTo g n))) (mul (mul γ γ) (sumTo h n)) := by
+  rw [sumTo_add, sumTo_add, sumTo_mul_left, sumTo_mul_left]
+
+/-- **The inner claim's sides are the three sides weighted `1, γ, γ²`.** -/
+theorem sideComb_sidesOf (W : WordSys) (m : Nat → F) (γ : F) (y : Nat) :
+    sideComb W m (sidesOf γ) y =
+      add (add (sideVal W m 0 y) (mul γ (sideVal W m 1 y))) (mul (mul γ γ) (sideVal W m 2 y)) := by
+  unfold sideVal sideComb
+  have hM : ∀ x, mul (matrix W.entries (sidesOf γ) y x) (m x) =
+      add (add (mul (matrix W.entries (unitSides 0) y x) (m x)) (mul γ (mul (matrix W.entries (unitSides 1) y x) (m x))))
+        (mul (mul γ γ) (mul (matrix W.entries (unitSides 2) y x) (m x))) := fun x => by
+    unfold matrix
+    rw [sumList_map_congr _ _ _ (fun e _ => cell_sidesOf γ e y x), sumList_lin3]
+    field_alg
+  have hC : column W.consts (sidesOf γ) y = add (add (column W.consts (unitSides 0) y)
+      (mul γ (column W.consts (unitSides 1) y))) (mul (mul γ γ) (column W.consts (unitSides 2) y)) := by
+    unfold column
+    rw [sumList_map_congr _ _ _ (fun c _ => constCell_sidesOf γ c y), sumList_lin3]
+  rw [sumTo_congr _ (fun x _ => hM x), sumTo_lin3, hC]
+  field_alg
+
+/-- The multilinear extension of `f + γ g + γ² h`. -/
+theorem mle_lin3 (γ : F) (f g h : Nat → F) (r : List F) :
+    mle (fun y => add (add (f y) (mul γ (g y))) (mul (mul γ γ) (h y))) r =
+      add (add (mle f r) (mul γ (mle g r))) (mul (mul γ γ) (mle h r)) := by
+  rw [← sum_eq_mul_eq_mle r, ← sum_eq_mul_eq_mle r f, ← sum_eq_mul_eq_mle r g, ← sum_eq_mul_eq_mle r h,
+    ← sumTo_lin3]
+  exact sumTo_congr _ fun y _ => by field_alg
+
+/-- **The inner sum-check's target.** At an outer point of `6 + rowVars` coordinates, the
+extension of the sides weighted `sides` is the inner summand's sum plus the constant offset. -/
+theorem inner_target (h2 : Char2 F) (W : WordSys) (m : Nat → F) (sides r : List F)
+    (hr : r.length = 6 + W.rowVars) :
+    mle (sideComb W m sides) r = add (cubeSum (innerTerms W m sides r) (6 + W.wordVars)) (W.constSum sides r) := by
+  rw [WordSys.constSum_eq_mle h2 W sides r hr, ← sum_eq_mul_eq_mle r, ← sum_eq_mul_eq_mle r (column W.consts sides)]
+  unfold sideComb
+  rw [sumTo_congr _ (fun y _ => left_distrib _ _ _), sumTo_add]
+  congr 1
+  rw [sumTo_congr _ (fun y _ => (sumTo_mul_left _ _ _).symm), sumTo_comm_local]
+  unfold cubeSum
+  apply sumTo_congr
+  intro x _
+  simp only [innerTerms, evalTerms, prodAt, Factor.full]
+  rw [← sum_eq_mul_eq_mle r (fun y => matrix W.entries sides y x),
+    show ∀ a b : F, add (mul one (mul a (mul b one))) zero = mul b a from fun a b => by field_alg,
+    ← sumTo_mul_left]
+  exact sumTo_congr _ fun y _ => by field_alg
+
+/-- **The inner sum-check's final value** is the step weight times the extension of `m`. -/
+theorem evalMle_inner (h2 : Char2 F) (W : WordSys) (hok : W.ok) (m : Nat → F) (sides r ρ : List F)
+    (hr : r.length = 6 + W.rowVars) (hρ : ρ.length = 6 + W.wordVars) :
+    evalMle (innerTerms W m sides r) ρ = mul (W.weight sides r ρ) (mle m ρ) := by
+  rw [WordSys.weight_eq_mle h2 W hok sides r ρ hr hρ]
+  simp only [innerTerms, evalMle, prodMle, Factor.full]
+  field_alg
+
+theorem evalMle_outer (W : WordSys) (m : Nat → F) (τ r : List F) :
+    evalMle (outerTerms W m τ) r = mul (mle (rowMask W τ) r)
+      (add (mul (mle (sideVal W m 0) r) (mle (sideVal W m 1) r)) (mle (sideVal W m 2) r)) := by
+  simp only [outerTerms, evalMle, prodMle, Factor.full]
+  field_alg
+
+/-- **The outer sum-check's sum is the masked gate's extension at `τ`.** -/
+theorem cubeSum_outer (h2 : Char2 F) (W : WordSys) (m : Nat → F) (τ : List F) (n : Nat)
+    (hτ : τ.length = n) :
+    cubeSum (outerTerms W m τ) n = mle (maskedGate W m) τ := by
+  rw [← sum_eq_mul_eq_mle τ, hτ]
+  unfold cubeSum
+  apply sumTo_congr
+  intro y _
+  simp only [outerTerms, evalTerms, prodAt, Factor.full]
+  unfold maskedGate rowMask
+  rw [← sumList_mul_left, ← eqVec_eq_eqTab h2]
+  have : ∀ g : F, mul (sumList (W.rows.map fun p => if y / 64 = p then eqVec τ y else zero)) g =
+      sumList (W.rows.map fun p => mul (eqVec τ y) (if y / 64 = p then g else zero)) := fun g => by
+    rw [mul_comm, ← sumList_mul_left]
+    exact sumList_map_congr _ _ _ fun p _ => by split <;> field_alg
+  rw [show ∀ a b c d : F, add (mul one (mul a (mul b (mul c one)))) (add (mul one (mul a (mul d one))) zero)
+      = mul a (add (mul b c) d) from fun a b c d => by field_alg, this]
+  rfl
+
+/-- **The outer weight's extension** at `r` is `eqLow(τ_j, r_j) · rowDot(τ_i, r_i)`, the value
+the receiver's outer check multiplies by. -/
+theorem mle_rowMask (h2 : Char2 F) (W : WordSys) (τ r : List F) (hτ : τ.length = 6 + W.rowVars)
+    (hr : r.length = 6 + W.rowVars) :
+    mle (rowMask W τ) r = mul (eqLow (τ.take 6) (r.take 6)) (W.rowDot (τ.drop 6) (r.drop 6)) := by
+  rw [← sum_eq_mul_eq_mle r, hr]
+  unfold rowMask
+  rw [sumTo_congr _ (fun y _ => by rw [← sumList_mul_left]), sumTo_sumList]
+  unfold WordSys.rowDot
+  rw [← sumList_mul_left]
+  apply sumList_map_congr
+  intro p hp
+  have hpl := rows_lt W p hp
+  rw [show 2 ^ (6 + W.rowVars) = 64 * 2 ^ W.rowVars by rw [Nat.pow_add], sumTo_mul_split _ 64]
+  rw [sumTo_unique _ _ p hpl (fun hi _ hne => sumTo_eq_zero _ fun lo hlo => by
+    rw [ite_eq_right (show ¬ ((lo + 64 * hi) / 64 = p) by omega), LawfulCommRing.mul_zero])]
+  rw [eqLow_eq_sum h2 _ _ (by simp; omega) (by simp; omega), mul_comm (sumTo _ _), ← sumTo_mul_left]
+  apply sumTo_congr
+  intro lo hlo
+  rw [ite_eq_left (show (lo + 64 * p) / 64 = p by omega), ← eqVec_eq_eqTab h2 r,
+    eqVec_split r lo p (by omega) hlo, eqVec_split τ lo p (by omega) hlo]
+  field_alg
+
+/-- In a list without repeats, the indicator sum at a member is the value. -/
+theorem sumList_ite_nodup {α : Type} [DecidableEq α] (v : F) (p : α) :
+    ∀ l : List α, l.Nodup → p ∈ l → sumList (l.map fun q => if p = q then v else zero) = v
+  | [], _, h => absurd h (by simp)
+  | q :: l, hn, hp => by
+    rw [List.nodup_cons] at hn
+    simp only [List.map_cons, sumList]
+    by_cases hq : p = q
+    · subst hq
+      rw [ite_eq_left rfl, sumList_map_congr l _ (fun _ => zero) (fun q' hq' =>
+        ite_eq_right (by intro h; subst h; exact hn.1 hq'))]
+      have : sumList (l.map fun _ => (zero : F)) = zero := by
+        induction l with
+        | nil => rfl
+        | cons _ _ ih => simp only [List.map_cons, sumList]; rw [ih (by simp_all) (by simp_all), add_zero]
+      rw [this, add_zero]
+    · rw [ite_eq_right hq, zero_add]
+      exact sumList_ite_nodup v p l hn.2 (by simpa [hq] using hp)
+
+/-- **A false active row makes the masked gate nonzero** at one of its bits. -/
+theorem maskedGate_ne (W : WordSys) (m : Nat → F)
+    (hfalse : ∃ p ∈ W.rows, ∃ b, b < 64 ∧ gateAt W m (64 * p + b) ≠ zero) :
+    ∃ y, y < 2 ^ (6 + W.rowVars) ∧ maskedGate W m y ≠ zero := by
+  obtain ⟨p, hp, b, hb, hg⟩ := hfalse
+  have hpl := rows_lt W p hp
+  refine ⟨64 * p + b, by rw [Nat.pow_add]; omega, ?_⟩
+  unfold maskedGate
+  rw [show (64 * p + b) / 64 = p by omega, sumList_ite_nodup _ p W.rows (rows_nodup W) hp]
+  exact hg
+
+end tables
+
 #assert_std_axioms layoutFrom_sorted itemRows_sorted rows_sorted rows_nodup rows_lt eqVec_dot eqLow_eq_sum eqLow_eq_mle
+  sideComb_sidesOf mle_lin3 inner_target evalMle_inner evalMle_outer cubeSum_outer mle_rowMask maskedGate_ne
 
 end Dsig.Verifier.WordRowsCRunSound
