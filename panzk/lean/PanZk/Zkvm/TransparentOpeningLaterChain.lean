@@ -121,7 +121,7 @@ symbols' words. -/
 def addrWord (tree q : Nat) : BitVec 64 := BitVec.ofNat 64 ((tree % 256) <<< 56) ^^^ BitVec.ofNat 64 q
 
 /-- Lane `i`'s query, queue item and fold for the query `q` and fiber `Y`: the stage's query list
-holds `q` at `pL + i`; queue item `i` (four cells from `pQ + 4 i`) is `2^h + q` and the first six
+holds `q` at `pL + i`; queue item `i` (four cells from `pQ + 4 i`) is `2^h + q` and the first `st.dw`
 lanes of the sponge, under `0x1A`, over the words `ws` of `Y`'s symbols (five each) and the leaf
 address word; and the fold-table cell (`pFo + 3 q` on the last stage, else `pFo + 3 i`) holds
 `Y`'s fold. -/
