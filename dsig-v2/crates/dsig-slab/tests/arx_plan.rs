@@ -4,7 +4,8 @@
 //! (an input word is a constant or an output word of an earlier instance) are the slab's
 //! [`Wiring`], and so are its pins (each condition output is `1`, each output byte the public
 //! output's); one opening. The receiver here builds the same coprocessors and wiring from the plan
-//! directory; the plan is what `RvLift.Arx.expand` computes from the ELF.
+//! directory; the plan is what `Tier.expand` of the segment tier `RvLift.Arx.liftTier` computes from
+//! the ELF, and `RvLift.Arx.whole_received` is what a receiver of the proof establishes.
 //!
 //! ```text
 //! ARX_PLAN=<dir with plan.txt and seg*.arxp>
