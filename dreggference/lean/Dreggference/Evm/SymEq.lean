@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.Sym
+import Dreggference.Evm.SymMatch
 
 /-!
 # Equality of symbolic terms that short-cuts on shared nodes
@@ -12,6 +12,11 @@ node (`withPtrEqDecEq`), so comparing two graphs costs their size. The `csimp` l
 definition compiled after this module use them wherever it decides such an equality (a segment's
 cut data in `Seg.planTree`, the duplicates `Seg.pubWords` drops); the kernel and every proof are
 unchanged, since both decide one proposition.
+
+`Mem.byteFast` is `Mem.byte` with a write's extent read off its byte string's static size
+(`Data.size`, `Data.length_bytes`) instead of its evaluated bytes, so a read passes over the writes
+that do not cover it without evaluating their bytes; `csimp` makes it the compiled `Mem.byte` of
+every later definition (`memWord`, the published memory records, the receiver's memory checks).
 -/
 
 namespace Dreggference.Evm.Sym
@@ -146,5 +151,32 @@ def Mem.beqP (a b : Mem) : Bool := @decide (a = b) (Mem.decEqP a b)
 theorem Mem.beqP_eq (a b : Mem) : a.beqP b = decide (a = b) :=
   Bool.eq_iff_iff.mpr ⟨fun h => decide_eq_true (@of_decide_eq_true _ (Mem.decEqP a b) h),
     fun h => @decide_eq_true _ (Mem.decEqP a b) (of_decide_eq_true h)⟩
+
+/-! ## Memory bytes, compiled -/
+
+/-- `Mem.byte`, a write's extent read off its byte string's static size. -/
+def Mem.byteFast (env : Env) : Mem → Nat → UInt8
+  | .zero, _ => 0
+  | .entry b, j => env.mem b j
+  | .write h c o d, j =>
+    let base := (c.eval env).toNat + o
+    if base ≤ j ∧ j < base + d.size then (d.bytes env).getD (j - base) 0 else h.byteFast env j
+  | .copy h c s o l, j =>
+    let dst := (c.eval env).toNat
+    if dst ≤ j ∧ j < dst + s.count env (l.eval env).toNat then
+      s.byte env (h.byteFast env) ((o.eval env).toNat + (j - dst))
+    else h.byteFast env j
+
+theorem Mem.byteFast_eq (env : Env) : ∀ (h : Mem) (j : Nat), h.byteFast env j = h.byte env j
+  | .zero, _ => rfl
+  | .entry _, _ => rfl
+  | .write h c o d, j => by
+    simp only [Mem.byteFast, Mem.byte, Data.length_bytes, Mem.byteFast_eq env h j]
+  | .copy h c s o l, j => by
+    have e : h.byteFast env = h.byte env := funext (Mem.byteFast_eq env h)
+    simp only [Mem.byteFast, Mem.byte, e]
+
+@[csimp] theorem Mem.byte_eq_byteFast : @Mem.byte = @Mem.byteFast := by
+  funext env h j; exact (Mem.byteFast_eq env h j).symm
 
 end Dreggference.Evm.Sym
