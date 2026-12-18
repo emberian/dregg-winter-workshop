@@ -462,7 +462,13 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
       let (memOk, tMem) ← timed fun _ =>
         let cm := concMem envI sz st.state.mem
         sz == st.state.msize.eval envI && (List.range sz).all fun k => env.mem s'.base k == cm.getD k 0
-      if memOk then f := { f with memOk := f.memOk + 1 } else f := f.note "link: memory or size"
+      if memOk then f := { f with memOk := f.memOk + 1 }
+      else
+        f := f.note "link: memory or size"
+        let cm := concMem envI sz st.state.mem
+        let bad := (List.range sz).find? fun k => env.mem s'.base k != cm.getD k 0
+        IO.eprintln s!"frame {fr.frame} hand-off {k} (pc {s.start} to {s'.start}): next snapshot size {sz}, \
+          cut size {st.state.msize.eval envI}, first byte that differs {bad}"
       slow s!"hand-off {k}" [("jump words", tHand), ("handed-in words", tWords), ("memory", tMem)]
   say "hand-offs checked"
   -- the frame's read/write table over the instances' records

@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.SymExtend
+import Dreggference.Evm.SymEq
 
 /-!
 # Segment templates: one basic block of a code, lifted from a symbolic entry
