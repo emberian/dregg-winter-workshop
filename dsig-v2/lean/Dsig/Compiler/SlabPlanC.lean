@@ -29,6 +29,19 @@ theorem about `planKey` (`planKey_sat`, `planKey_complete`, `planCanon`, `plan_r
 
 The hash on templates (`Hashable Tmpl`, derived) affects speed only: a hash map is correct for
 any hash, and equality of templates is decided structurally.
+
+**Template ids.** `planKey_map`: renaming the instances' template ids by any function, with the
+library read through it, gives the same key, because the specification groups by template and
+not by id. So a receiver's plan names templates by small ids (`T = Nat`, an index into a table of
+templates the claim carries, `lib := fun t => table[t]?`), costing one hash of a number per
+instance and one library call and one template hash per table entry, while a lane states its tier
+over its own ids (`Prog 64` for RISC-V) and the two plans have one key.
+
+**Measured** (`slab-plan-bench`, `PlanBench.lean`): on a census-shaped plan of 87,282 instances of
+7,970 templates the compiled key takes 0.37 s on one Mac core at load 14 to 26 (the specification
+takes 2.7 s already at 8,192 instances and grows quadratically); on the fib guest's shape (8,108
+instances, 2 templates) 12 ms against 20.9 s. The compiled time is spent building the key's
+per-instance rows, which it must return.
 -/
 
 namespace Dsig.Compiler.SlabPlanC
@@ -1104,6 +1117,51 @@ theorem planEvalC_eq {F : Type} [LawfulCommRing F] {T : Type} [BEq T] [Hashable 
 
 end Eval
 
+/-! ## Template ids are free
+
+The key depends on an instance's template id only through the library, so renaming the ids
+leaves it unchanged. A receiver may therefore name templates by small ids (an index into a table
+the claim carries) while a lane states its tier over its own ids (`Prog 64` for RISC-V): the two
+plans have one key. This holds because the specification groups by template, not by id. -/
+
+theorem constPool_map {T T' : Type} (f : T' → T) (insts : List (Inst T')) :
+    constPool (insts.map (Inst.map f)) = constPool insts := by
+  unfold constPool
+  rw [List.foldl_map]
+  rfl
+
+theorem tmplsOf_map {T T' : Type} (f : T' → T) (lib : T → Option Tmpl) (insts : List (Inst T')) :
+    tmplsOf lib (insts.map (Inst.map f)) = tmplsOf (lib ∘ f) insts := by
+  unfold tmplsOf
+  simp only [List.all_map, List.map_map]
+  rfl
+
+theorem place_map {T T' : Type} (f : T' → T) (lay : Layout) (lib : T → Option Tmpl) (pool : List Word)
+    (L : List (Tmpl × List Nat × Nat)) : ∀ (insts : List (Inst T')) (k : Nat) (prev : List (List Nat)),
+      place lay lib pool L k prev (insts.map (Inst.map f)) = place lay (lib ∘ f) pool L k prev insts
+  | [], _, _ => rfl
+  | i :: rest, k, prev => by
+    simp only [List.map_cons, place]
+    show (match placeOne (lib ∘ f) pool (baseIn lay k L) prev i with
+      | none => none
+      | some s => match place lay lib pool L (k + 1) (prev ++ [s.outs]) (rest.map (Inst.map f)) with
+        | none => none
+        | some ss => some (s :: ss)) = _
+    cases placeOne (lib ∘ f) pool (baseIn lay k L) prev i with
+    | none => rfl
+    | some s =>
+      simp only [place_map f lay lib pool L rest]
+      rfl
+
+/-- **Renaming template ids does not change the key.** -/
+theorem planKey_map {T T' : Type} (f : T' → T) (lib : T → Option Tmpl) (insts : List (Inst T'))
+    (lay : Layout) : planKey lib (insts.map (Inst.map f)) lay = planKey (lib ∘ f) insts lay := by
+  unfold planKey planParts planLayout
+  rw [constPool_map, tmplsOf_map]
+  cases tmplsOf (lib ∘ f) insts with
+  | none => rfl
+  | some tms => simp only [Option.map_some, Option.bind_some, place_map]
+
 /-! ## Checks on the specification's examples -/
 
 open Dsig.Compiler.SlabPlanWeight.Example in
@@ -1120,4 +1178,4 @@ end Dsig.Compiler.SlabPlanC
   Dsig.Compiler.SlabPlanC.planKeyC_complete Dsig.Compiler.SlabPlanC.planCanon_keyC
   Dsig.Compiler.SlabPlanC.planEvalC_eq Dsig.Compiler.SlabPlanC.poolC_spec
   Dsig.Compiler.SlabPlanC.GSt.fold_spec Dsig.Compiler.SlabPlanC.placeC_eq
-  Dsig.Compiler.SlabPlanC.keyOfC_eq
+  Dsig.Compiler.SlabPlanC.keyOfC_eq Dsig.Compiler.SlabPlanC.planKey_map
