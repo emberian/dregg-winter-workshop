@@ -1,10 +1,11 @@
-//! Release benchmark of a qAx certificate over mainnet epoch 1117's voters
+//! Benchmark of a qAx certificate over mainnet epoch 1117's voters
 //! ([`dsig_agg::qax`]): the 644 ranked voters of Agave's rank map with their stakes, read from
 //! the captured `SOLCAP01` sidecar of block 482,658,310, and the bitmap of the fast-finalisation
 //! certificate in that block's footer (432 signers, 80.4% of the stake).
 //!
-//! `cargo run --release -p dsig-agg --example bench_qax_certificate -- [all|fast] [ax192|q160]
-//! [qrom128|classical128] [reps]` (default `all ax192 qrom128 3`; `DSIG_THREADS` sets the threads).
+//! `QAX_BENCH='[all|fast] [ax192|q160] [qrom128|classical128] [reps]' cargo test -p dsig-agg
+//! --test qax_certificate_bench -- --ignored --nocapture` (default `all ax192 qrom128 3`;
+//! `DSIG_THREADS` sets the threads). The test profile is optimised (opt-level 3).
 //!
 //! Every voter gets its own qAx key pair over Keccak-256 at the preset's full height (18).
 //! Building a whole tree of 2^18 one-time keys per voter is not the point here, so each voter's
@@ -27,8 +28,10 @@ use dsig_sidecar::bls12381::alpenglow::{FastCertificate, rank_map, solcap_rows};
 /// Agave's kinds: notarisation is kind 0, a full vote; the zero-bit kinds are not used here.
 const KINDS: Kinds = Kinds { zero_bit: 0 };
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+#[test]
+#[ignore]
+fn qax_certificate_epoch_1117() {
+    let args: Vec<String> = std::env::var("QAX_BENCH").unwrap_or_default().split_whitespace().map(str::to_string).collect();
     let arg = |i: usize, d: &str| args.get(i).cloned().unwrap_or_else(|| d.to_string());
     let which = arg(0, "all");
     let params = match arg(1, "ax192").as_str() {
