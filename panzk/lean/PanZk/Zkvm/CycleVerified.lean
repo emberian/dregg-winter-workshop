@@ -1,5 +1,6 @@
-import PanZk.Zkvm.CycleBase
+import PanZk.Zkvm.CycleStep
 import Dsig.Verifier.LeafSound
+import Dsig.Sheetpan.CarrySound
 
 /-! # A verified leaf: the `base` field of `CycleSound.Residual` for a Base key with more rows
 
@@ -27,6 +28,13 @@ they add is a property of the start.
   model the slots hold accepts and the duplex draws the challenge slots' limbs in order. Nothing
   in the claim batch's rows reads the start: binding the receivers' inputs to the public words
   the start stands for is the recording's `statement` part (`Solana.SlotLeaf.SlotRecording`).
+
+* `carriedOf`, `carry_claim`: the leaf's carry is written by `Dsig.Sheetpan.Carry.template`,
+  each of its 224 slots a slot of the receivers' segment or the constant zero or one; on a table
+  where the piece holds, the carry `Cycle::read` reads is `carriedOf` of the receivers' segment
+  (`Dsig.Sheetpan.CarrySound.carry_holds`). The point coordinates the leaf's flat point uses are
+  its challenge slots, the value is the deferred weight's input slot, and the selector bits and
+  the mix are constants of the piece's parameters.
 
 What `base_verified` does not cover, and who does: as for `base_field`, that an accepted Base
 receipt has such a table (knowledge soundness of the Slab proof under the leaf key, Fiat–Shamir),
@@ -131,6 +139,62 @@ theorem claimBatch_base (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1)
 
 end claimBatch
 
-#assert_std_axioms base_verified claimBatch_base
+/-! ## The carry piece -/
+
+section carry
+
+open Dsig.Sheetpan.CarrySound (srcWord carry_holds)
+
+/-- The extension element a carry source word `s` stands for: slot `s - 2` of the receivers'
+segment `w` (its five words from `8 (s - 2)`) when `s ≥ 2`, the constant one when `s = 1`, zero
+otherwise (`CarrySound.srcWord`). -/
+def srcVal (w : Seg) (s : Nat) : E := if 2 ≤ s then ext5 w (8 * (s - 2)) else if s = 1 then 1 else 0
+
+/-- The source word of carry slot `i` among the carry piece's parameters `ps`. -/
+def srcOf (ps : List Nat) (i : Nat) : Nat := ps.getD (ps.getD 2 0 + i) 0
+
+/-- The claim the carry piece at parameters `ps` writes when the receivers' segment is `w`: the
+222 coordinates, the mix (slot 222) and the value (slot 223). -/
+def carriedOf (w : Seg) (ps : List Nat) : Carry ι :=
+  ⟨fun i => srcVal w (srcOf ps i.val), srcVal w (srcOf ps 222), srcVal w (srcOf ps 223)⟩
+
+/-- **The carry a verified leaf's carry piece writes.** On every table whose word rows and
+statement words satisfy `Carry.template` at `ps` over the piece-local segments `segC` (`0` the
+receivers' segment), with the piece's `carryAt` the statement position `pos`, the carry read from
+`pos` is `carriedOf (segC 0) ps`. Who discharges `hW`, `hX`: the leaf key installs the piece
+(`StructuredWordCo` and the statement binding check them); `hat`, the piece's parameters. -/
+theorem carry_claim (ps : List Nat) (segC : Nat → Seg) (x : Nat → UInt64) (pos : Nat)
+    (hat : ps.getD 1 0 = pos)
+    (hW : (Dsig.Sheetpan.Carry.template.piece ps).WordsHold ops segC)
+    (hX : (Dsig.Sheetpan.Carry.template.piece ps).Published segC x) :
+    carryOf x pos = carriedOf (segC 0) ps := by
+  have h := carry_holds ops ps segC x ops_zero hW hX
+  have slot : ∀ i < 224, ext5 x (pos + 5 * i) = srcVal (segC 0) (srcOf ps i) := by
+    intro i hi
+    have hw : ∀ j < 5, x (pos + 5 * i + j) = srcWord segC (srcOf ps i) j := fun j hj => by
+      rw [← hat]; exact h i hi j hj
+    unfold srcVal
+    by_cases h2 : 2 ≤ srcOf ps i
+    · rw [ite_eq_left h2]
+      exact CycleStep.ext5_congr fun j hj => by rw [hw j hj]; simp only [srcWord, ite_eq_left h2]
+    · rw [ite_eq_right h2]
+      by_cases h1 : srcOf ps i = 1
+      · rw [ite_eq_left h1]
+        have w0 := hw 0 (by decide); have w1 := hw 1 (by decide); have w2 := hw 2 (by decide)
+        have w3 := hw 3 (by decide); have w4 := hw 4 (by decide)
+        simp only [srcWord, h1, Nat.add_zero, true_and] at w0 w1 w2 w3 w4
+        simp only [ext5, w0, w1, w2, w3, w4]
+        exact CycleStep.ofWords_one
+      · rw [ite_eq_right h1]
+        exact ext5_zero x _ fun j hj => by rw [hw j hj]; simp [srcWord, h2, h1]
+  simp only [carryOf, carriedOf]
+  congr 1
+  · funext i; exact slot i.val (by omega)
+  · exact slot 222 (by decide)
+  · exact slot 223 (by decide)
+
+end carry
+
+#assert_std_axioms base_verified claimBatch_base carry_claim
 
 end PanZk.Zkvm.CycleVerified

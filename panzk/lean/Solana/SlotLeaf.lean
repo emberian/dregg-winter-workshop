@@ -74,17 +74,22 @@ structure FlatSystem (R : SlabKey.Rels) where
 
 /-- **What the slot leaf key's rows must supply**, for the Base key `b`, the registration's key
 list `k`, the proof system `P`, the bank key `K` and the bank circuit `bc` it proves. The leaf's
-carry `y` is the claim its rows write into the statement's carry words
-(`carryOf x (carryAt b.leaf)`; the key registers `Leaf.template` at line width 0).
+carry is the claim the carry piece (`Dsig.Sheetpan.Carry.template` at `carryPs`) writes into the
+statement's carry words (the key registers `Leaf.template` at line width 0): by
+`CycleVerified.carry_claim` it is `carriedOf` of the receivers' segment.
 
 * `Rows`, `pubOf`: the rows the leaf key adds beside `b`'s two pieces, and where on the table the
   flat proof's public words are. The layout is the leaf key's own.
 * `flat`: the index in `k` of `K`'s weight map, the map the leaf's carry is a claim on.
-* `accepts`: on a table where `b`'s pieces and `Rows` hold, some proof is accepted by the model
-  verifier on `pubOf x` with the carry's value `y.val` as `K`'s weight, and the carry is the claim
-  that this value is the map at the proof's point: `y.x` is that point, its selectors hold
-  `flat`'s bits, and `y.mix = 0`. It is the composition of the recorded receivers in sequence on
-  one transcript, each owed by:
+* `carryPs`, `carryAt`, `mix`, `selects`: the carry piece's parameters, its statement position the
+  leaf's carry position, the mix's source the constant zero, and the selector coordinates' sources
+  constants holding `flat`'s bits (`selects_slot` for the slot registration's three selectors).
+  The registration's definition of the piece's parameter table.
+* `accepts`: on a table where `b`'s pieces and `Rows` hold, the carry piece holds over segments
+  `segC` (the leaf key installs it, `segC 0` the receivers' segment), and some proof is accepted by
+  the model verifier on `pubOf x` with the carried value as `K`'s weight, its point the carried
+  point (the point's coordinates are the receivers' challenge slots the piece copies). It is the
+  composition of the recorded receivers in sequence on one transcript, each owed by:
   - the wiring, word-rows and claim-batch receivers: `lv-record`
     (`Dsig.Verifier.LeafSound.wordKey_leaf` for the word-rows-only key; the claim batch's points
     laid on the wiring's and word rows' claim points is still open there);
@@ -94,10 +99,9 @@ carry `y` is the claim its rows write into the statement's carry words
     (`chain_implies_transcript`): no owner;
   - the statement: the transcript absorbs `pubOf x` and `K`'s digest (the header and layout
     binding, Rust today): no owner;
-  - the carry: copy rows from the receivers' point and weight-input slots to the carry words, and
-    the constant selector and mix words (`sf-carry`'s Rust list);
-  - the model verifier `check` as one Lean definition whose acceptance is that sequence: no owner
-    (`sf-bundle`'s slot receiver is the nearest).
+  - the model verifier `check` and its `point` as Lean definitions whose acceptance is that
+    sequence and whose point is the challenge slots the carry piece reads: no owner (`sf-bundle`'s
+    slot receiver is the nearest).
 * `start`: the stated start is the chain of one bank between `pubOf x`'s two hashes: the leaf's
   copy rows from the public words to the state words (`slotfold`, `sf-leaf`).
 * `front`: `K`'s front-end theorem, a trace of `K` is a trace of the bank circuit `bc`: the bank
@@ -108,14 +112,37 @@ structure SlotRecording (perm : List UInt64 → List UInt64) (b : BaseKey)
   Rows : (Nat → Seg) → (Nat → UInt64) → Prop
   pubOf : (Nat → UInt64) → List PanZk.Solana.Fold.Word
   flat : Nat
+  carryPs : List Nat
+  carryAt : carryPs.getD 1 0 = PanZk.Zkvm.CycleBase.carryAt b.leaf
+  mix : srcOf carryPs 222 = 0
+  selects : ∀ w, Selects k.sel (carriedOf w carryPs).x flat
   accepts : ∀ seg segL x, b.Holds perm seg segL x → Rows seg x →
-    ∃ π, P.check (pubOf x) π (carryOf x (carryAt b.leaf)).val ∧
-      (carryOf x (carryAt b.leaf)).x = P.point (pubOf x) π ∧
-      (carryOf x (carryAt b.leaf)).mix = 0 ∧ Selects k.sel (carryOf x (carryAt b.leaf)).x flat
+    ∃ (segC : Nat → Seg) (π : P.Proof), (Dsig.Sheetpan.Carry.template.piece carryPs).WordsHold ops segC ∧
+      (Dsig.Sheetpan.Carry.template.piece carryPs).Published segC x ∧
+      P.check (pubOf x) π (carriedOf (segC 0) carryPs).val ∧
+      (carriedOf (segC 0) carryPs).x = P.point (pubOf x) π
   start : ∀ seg segL x, b.Holds perm seg segL x → Rows seg x →
     OneBank (statementFrame x b.pos b.p.stateOut.length b.p.pub.length b.pad).state
       (bc.parent (pubOf x)) (bc.child (pubOf x))
   front : SlabKey.Refines (K.proves R) bc.Proved
+
+/-- **The selector bits of a deferred map, as carry constants.** For the slot registration's
+three selectors `[z, hi, lo]` and a deferred map at index `f + 4` (`f < 4`): a carry piece whose
+source for `z` is the constant one and whose sources for `hi` and `lo` are the two bits of `f`
+(constants, `0` or `1`) carries a point that selects index `f + 4`, whatever the receivers'
+segment holds. It discharges `SlotRecording.selects` from the piece's parameter table. -/
+theorem selects_slot (z hi lo : PanZk.Zkvm.CycleBase.ι) (ps : List Nat) (f : Nat) (hf : f < 4)
+    (hz : srcOf ps z.val = 1) (hh : srcOf ps hi.val = f / 2) (hl : srcOf ps lo.val = f % 2) (w : Seg) :
+    Selects [z, hi, lo] (carriedOf w ps).x (f + 4) := by
+  have v : ∀ s, s < 2 → srcVal w s = if s = 1 then 1 else 0 := fun s hs => by
+    simp only [srcVal]; rw [ite_eq_right (by omega)]
+  refine .inr ⟨?_, f, rfl, PanZk.Zkvm.CycleKeyList.selects_two _ lo hi f hf ?_ ?_⟩
+  · show srcVal w (srcOf ps z.val) = 1
+    rw [hz]; simp [srcVal]
+  · show srcVal w (srcOf ps lo.val) = _
+    rw [hl, v _ (Nat.mod_lt _ (by decide))]
+  · show srcVal w (srcOf ps hi.val) = _
+    rw [hh, v _ (by omega)]
 
 /-- **The slot leaf's `base` field.** For a slot leaf key with a recording, outside the proof
 system's failure event, every accepted Base shell states a start `s` with state `s`, leaf digest
@@ -136,9 +163,13 @@ theorem slot_base (perm : List UInt64 → List UInt64) {A : Type} (e : Experimen
         (y.Holds k.blended → ¬Leak (budget deg) p k.blended tape →
           (registered e (k.digest .base) (SlotStart bc) (verifiedShell perm b rec.Rows)).start a s) :=
   base_verified perm e k p b rec.Rows (SlotStart bc) (fun seg segL x hold rows hy => by
-    obtain ⟨π, acc, hx, hmix, hsel⟩ := rec.accepts seg segL x hold rows
-    have hv : (carryOf x (carryAt b.leaf)).val = P.wiring K (P.point (rec.pubOf x) π) := by
-      have h := (k.at_index (carryOf x (carryAt b.leaf)) rec.flat hsel).mp hy
+    obtain ⟨segC, π, hW, hX, acc, hx⟩ := rec.accepts seg segL x hold rows
+    rw [carry_claim rec.carryPs segC x _ rec.carryAt hW hX] at hy
+    have hmix : (carriedOf (segC 0) rec.carryPs).mix = 0 := by
+      show srcVal _ (srcOf rec.carryPs 222) = 0
+      rw [rec.mix]; simp [srcVal]
+    have hv : (carriedOf (segC 0) rec.carryPs).val = P.wiring K (P.point (rec.pubOf x) π) := by
+      have h := (k.at_index _ rec.flat (rec.selects (segC 0))).mp hy
       unfold Claim.Holds at h
       rw [h, hmix, hmap, hx]
       grind
@@ -191,7 +222,7 @@ no key, and whose two Join keys register the bank fold's Join program: `base` is
 (`CyclePool.tree_residual`).
 
 Who discharges each hypothesis:
-* `rec`: as `SlotRecording` names (the recordings' lanes; the carry rows); `hmap`: the
+* `rec`: as `SlotRecording` names (the recordings' lanes; the carry piece); `hmap`: the
   registration's definition of its key list (the map at `rec.flat` is `K`'s weight); `good`: the
   proof system's assumption (`FlatSystem.sound` outside `Bad`); `hs`: `work::base`.
 * `hjc`, `hjp`, `hjh`, `hk2`, `hk4`, `h2`, `h4`, `hd`, `hsel`, `hnostep`: the registration's
@@ -280,6 +311,6 @@ theorem slot_failures (A : Type) (Rel : List PanZk.Solana.Fold.Word → List Pan
       · exact hothers i (by rw [hsel] at hi; exact hi) hf)
     (fun i hi => hc i (by rw [hsel] at hi; exact hi))
 
-#assert_std_axioms slot_base join_eq slot_residual slot_failures
+#assert_std_axioms selects_slot slot_base join_eq slot_residual slot_failures
 
 end Solana.SlotLeaf
