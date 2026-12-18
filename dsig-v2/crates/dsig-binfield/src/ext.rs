@@ -113,6 +113,10 @@ pub trait ChallengeField:
     fn fold_fibers_gf64(plan: &FiberFold<Self>, first: usize, code: &[GF2_64], dst: &mut [Self]);
     /// [`Self::fold_fibers_gf64`] of a codeword over the field.
     fn fold_fibers(plan: &FiberFold<Self>, first: usize, code: &[Self], dst: &mut [Self]);
+
+    /// An accelerator's committed table ([`crate::pcs::AcceleratedBinProverState`], which opens
+    /// at every challenge field) opened at this one.
+    fn accelerated(state: &dyn crate::pcs::AcceleratedBinProverState) -> &dyn crate::pcs::AcceleratedOpening<Self>;
 }
 
 /// An element `c0 + c1 Y + c2 Y^2 + c3 Y^3 + c4 Y^4` of `GF(2^320)`.
@@ -3868,6 +3872,10 @@ impl ChallengeField for BinExt {
         dispatch!(fold_fibers(plan, first, code, dst))
     }
 
+
+    fn accelerated(state: &dyn crate::pcs::AcceleratedBinProverState) -> &dyn crate::pcs::AcceleratedOpening<Self> {
+        state
+    }
 }
 
 /// `sum_i a_i b_i`, products added unreduced and reduced once at the end.

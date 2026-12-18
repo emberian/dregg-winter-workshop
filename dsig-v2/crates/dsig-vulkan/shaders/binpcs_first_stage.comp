@@ -8,7 +8,9 @@
 
 // The passes of the BinPcs opening's first stage over the committed GF(2^64) words, VRAM-resident
 // (dsig_binfield::pcs::first_stage::StageCoeffs). A word index is split c = (h, b), b its low k
-// bits, K = 2^k = `stride`.
+// bits, K = 2^k = `stride`. BinExt below is an element of the challenge field E of
+// include/bx_width.glsl; the sizes written for GF(2^320) (5 limbs, 10 u32, 320 bits, 80 4-bit
+// groups) are BX_L, BX_U32, BX_BITS and BX_NIBS in general.
 //
 // Mode 0: BANKS — for each claim c (workgroups in claim order from claim p6), `out[c][b][u] ^= sum_h bit_u(words[h K + b]) hi_c(h)`
 //   for b < K, u < 64, with hi_c(h) = eq_lo_c[h mod lo_len] * scales_c[h / lo_len] (`scales` the
@@ -48,6 +50,7 @@
 //   block's weight reads a split table of the weight in LDS (16 nibble positions x 16 values x 5
 //   limbs; Horner in Y over eq's limbs) and psi_c reads its table a quarter at a time from LDS.
 
+#include "include/bx_width.glsl"
 #include "include/binext_bitsliced.glsl"
 #include "include/gf64_tab.glsl"
 
@@ -70,14 +73,14 @@ layout(push_constant) uniform Push {
 } pc;
 
 shared uint64_t sh_w[2048];
-shared uint64_t sh_pw[320];
-shared uint64_t sh_split[1280];
+shared uint64_t sh_pw[64 * BX_L];
+shared uint64_t sh_split[256 * BX_L];
 
 // Accumulate the unreduced product of the uniform natural BinExt `s` by 32 bitsliced GF(2^64)
 // values `b` (the loop of bs_binext_scalar_mul_gf64 without its reduction).
 void scalar_gf64_accum(
-    uint s_lo[5], uint s_hi[5], uint b_lo, uint b_hi,
-    inout uint acc0[5], inout uint acc1[5], inout uint acc2[5], inout uint acc3[5]
+    uint s_lo[BX_L], uint s_hi[BX_L], uint b_lo, uint b_hi,
+    inout uint acc0[BX_L], inout uint acc1[BX_L], inout uint acc2[BX_L], inout uint acc3[BX_L]
 ) {
     uint lid = gl_SubgroupInvocationID;
     [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
@@ -86,7 +89,7 @@ void scalar_gf64_accum(
         uint bl = subgroupShuffle(b_lo, src);
         uint bh = subgroupShuffle(b_hi, src);
         uint bm = bl ^ bh;
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             uint sl = 0u - ((s_lo[c] >> j) & 1u);
             uint sh = 0u - ((s_hi[c] >> j) & 1u);
             uint tl = bl & sl;
@@ -130,23 +133,23 @@ void main() {
         uint sub = q_local / valid;
         bool in_use = sub < split;
         uint q = qg * 4u + pos;
-        uint sub_base = claim * ((lo_len + 3u) >> 2u) * 160u;
-        uint sc_base = claim * n_blocks * 10u;
+        uint sub_base = claim * ((lo_len + 3u) >> 2u) * (16u * BX_U32);
+        uint sc_base = claim * n_blocks * BX_U32;
 
-        uint t0[5] = uint[5](0u, 0u, 0u, 0u, 0u), t1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
-        uint t2[5] = uint[5](0u, 0u, 0u, 0u, 0u), t3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint t0[BX_L] = BX_ZEROS, t1[BX_L] = BX_ZEROS;
+        uint t2[BX_L] = BX_ZEROS, t3[BX_L] = BX_ZEROS;
         for (uint blk = bg; blk < n_blocks; blk += n_bgroups) {
-            uint s_lo[5], s_hi[5];
+            uint s_lo[BX_L], s_hi[BX_L];
             uint any = 0u;
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                s_lo[c] = scales[sc_base + blk * 10u + 2u * c];
-                s_hi[c] = scales[sc_base + blk * 10u + 2u * c + 1u];
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+                s_lo[c] = scales[sc_base + blk * BX_U32 + 2u * c];
+                s_hi[c] = scales[sc_base + blk * BX_U32 + 2u * c + 1u];
                 any |= s_lo[c] | s_hi[c];
             }
             if (any == 0u) {
                 continue;
             }
-            uint64_t a[5] = uint64_t[5](0ul, 0ul, 0ul, 0ul, 0ul);
+            uint64_t a[BX_L] = BX_ZEROS64;
             for (uint r0 = 0u; r0 < lo_len; r0 += 64u) {
                 uint rows = min(64u, lo_len - r0);
                 {
@@ -156,9 +159,9 @@ void main() {
                 }
                 // sh_split[(g 16 + x) 5 + l] = limb l of sum_(bit i of x) eq_lo[r0 + 4 g + i], the
                 // chunk's slice of the claim's subset sums (`tab`, from the host).
-                uint n_e = ((rows + 3u) >> 2u) * 80u;
+                uint n_e = ((rows + 3u) >> 2u) * (16u * BX_LU);
                 for (uint e = tid; e < n_e; e += 256u) {
-                    uint at = sub_base + (r0 * 20u + e) * 2u;
+                    uint at = sub_base + (r0 * (4u * BX_LU) + e) * 2u;
                     sh_split[e] = uint64_t(tab[at]) | (uint64_t(tab[at + 1u]) << 32);
                 }
                 barrier();
@@ -169,8 +172,8 @@ void main() {
                         [[unroll]] for (uint i = 0u; i < 4u; ++i) {
                             x |= uint((sh_w[(4u * g + i) * 4u + pos] >> u) & 1ul) << i;
                         }
-                        uint at = (g * 16u + x) * 5u;
-                        [[unroll]] for (uint l = 0u; l < 5u; ++l) {
+                        uint at = (g * 16u + x) * BX_LU;
+                        [[unroll]] for (uint l = 0u; l < BX_LU; ++l) {
                             a[l] ^= sh_split[at + l];
                         }
                     }
@@ -180,28 +183,28 @@ void main() {
                         [[unroll]] for (uint i = 0u; i < 4u; ++i) {
                             x |= uint((sh_w[(4u * g + i) * 4u + pos] >> u) & 1ul) << i;
                         }
-                        uint at = (g * 16u + x) * 5u;
-                        [[unroll]] for (uint l = 0u; l < 5u; ++l) {
+                        uint at = (g * 16u + x) * BX_LU;
+                        [[unroll]] for (uint l = 0u; l < BX_LU; ++l) {
                             a[l] ^= sh_split[at + l];
                         }
                     }
                 }
                 barrier();
             }
-            uint a_lo[5], a_hi[5];
-            [[unroll]] for (uint l = 0u; l < 5u; ++l) {
+            uint a_lo[BX_L], a_hi[BX_L];
+            [[unroll]] for (uint l = 0u; l < BX_LU; ++l) {
                 a_lo[l] = uint(a[l]);
                 a_hi[l] = uint(a[l] >> 32);
             }
             bs_transpose_binext(a_lo, a_hi);
             bs_binext_mul_scalar_accum(a_lo, a_hi, s_lo, s_hi, t0, t1, t2, t3);
         }
-        uint r_lo[5], r_hi[5];
+        uint r_lo[BX_L], r_hi[BX_L];
         bs_binext_reduce(t0, t1, t2, t3, r_lo, r_hi);
         bs_transpose_binext(r_lo, r_hi);
         if (in_use && q < stride) {
-            uint base = ((claim * stride + q) * 64u + u) * 10u;
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            uint base = ((claim * stride + q) * 64u + u) * BX_U32;
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 if (r_lo[c] != 0u) atomicXor(out_buf[base + 2u * c], r_lo[c]);
                 if (r_hi[c] != 0u) atomicXor(out_buf[base + 2u * c + 1u], r_hi[c]);
             }
@@ -218,18 +221,18 @@ void main() {
         uint span = min(1024u, lo_len);
         uint h0 = gl_WorkGroupID.x * span;
         uint blk = h0 / lo_len;
-        uint64_t acc[4][5];
-        uint64_t y[4][5];
+        uint64_t acc[4][BX_L];
+        uint64_t y[4][BX_L];
         [[unroll]] for (uint e = 0u; e < 4u; ++e) {
-            [[unroll]] for (uint l = 0u; l < 5u; ++l) {
+            [[unroll]] for (uint l = 0u; l < BX_LU; ++l) {
                 acc[e][l] = 0ul;
             }
         }
         for (uint c = 0u; c < claims; ++c) {
-            uint64_t s[5];
+            uint64_t s[BX_L];
             uint64_t any = 0ul;
-            [[unroll]] for (uint l = 0u; l < 5u; ++l) {
-                uint at = ((c * n_blocks + blk) * 5u + l) * 2u;
+            [[unroll]] for (uint l = 0u; l < BX_LU; ++l) {
+                uint at = ((c * n_blocks + blk) * BX_LU + l) * 2u;
                 s[l] = uint64_t(scales[at]) | (uint64_t(scales[at + 1u]) << 32);
                 any |= s[l];
             }
@@ -237,10 +240,10 @@ void main() {
                 continue;
             }
             // sh_split[(16 i + v) 5 + l] = limb l of (v X^(4 i)) s.
-            for (uint t = tid; t < 1280u; t += 256u) {
-                uint i = t / 80u;
-                uint v = (t / 5u) % 16u;
-                uint l = t % 5u;
+            for (uint t = tid; t < 256u * BX_LU; t += 256u) {
+                uint i = t / (16u * BX_LU);
+                uint v = (t / BX_LU) % 16u;
+                uint l = t % BX_LU;
                 uint64_t ent = 0ul;
                 [[unroll]] for (uint b = 0u; b < 4u; ++b) {
                     if (((v >> b) & 1u) != 0u) {
@@ -255,21 +258,16 @@ void main() {
                 uint k = tid + 256u * e;
                 bool live = k < span && h0 + k < n_rows;
                 uint r = (h0 + k) % lo_len;
-                [[unroll]] for (uint l = 0u; l < 5u; ++l) {
+                [[unroll]] for (uint l = 0u; l < BX_LU; ++l) {
                     y[e][l] = 0ul;
                 }
-                for (int l = 4; l >= 0; --l) {
-                    uint64_t t4 = y[e][4];
-                    y[e][4] = y[e][3];
-                    y[e][3] = y[e][2];
-                    y[e][2] = y[e][1] ^ t4;
-                    y[e][1] = y[e][0];
-                    y[e][0] = t4;
-                    uint at = ((c * lo_len + r) * 5u + uint(l)) * 2u;
+                for (int l = BX_L - 1; l >= 0; --l) {
+                    BX_MUL_Y64(t4, y[e])
+                    uint at = ((c * lo_len + r) * BX_LU + uint(l)) * 2u;
                     uint64_t d = live ? uint64_t(tab[at]) | (uint64_t(tab[at + 1u]) << 32) : 0ul;
                     [[unroll]] for (uint i = 0u; i < 16u; ++i) {
-                        uint base = (16u * i + (uint(d >> (4u * i)) & 15u)) * 5u;
-                        [[unroll]] for (uint m = 0u; m < 5u; ++m) {
+                        uint base = (16u * i + (uint(d >> (4u * i)) & 15u)) * BX_LU;
+                        [[unroll]] for (uint m = 0u; m < BX_LU; ++m) {
                             y[e][m] ^= sh_split[base + m];
                         }
                     }
@@ -278,16 +276,16 @@ void main() {
             // psi_c by its 4-bit table (80 x 16 BinExt), a quarter of it in LDS at a time.
             for (uint q = 0u; q < 4u; ++q) {
                 barrier();
-                for (uint t = tid; t < 1600u; t += 256u) {
-                    sh_w[t] = words[c * 6400u + q * 1600u + t];
+                for (uint t = tid; t < 64u * BX_LU * BX_LU; t += 256u) {
+                    sh_w[t] = words[c * (256u * BX_LU * BX_LU) + q * (64u * BX_LU * BX_LU) + t];
                 }
                 barrier();
                 [[unroll]] for (uint e = 0u; e < 4u; ++e) {
-                    for (uint pp = 0u; pp < 20u; ++pp) {
-                        uint p = 20u * q + pp;
+                    for (uint pp = 0u; pp < 4u * BX_LU; ++pp) {
+                        uint p = (4u * BX_LU) * q + pp;
                         uint v = uint(y[e][p >> 4u] >> (4u * (p & 15u))) & 15u;
-                        uint base = (pp * 16u + v) * 5u;
-                        [[unroll]] for (uint m = 0u; m < 5u; ++m) {
+                        uint base = (pp * 16u + v) * BX_LU;
+                        [[unroll]] for (uint m = 0u; m < BX_LU; ++m) {
                             acc[e][m] ^= sh_w[base + m];
                         }
                     }
@@ -299,9 +297,9 @@ void main() {
             uint k = tid + 256u * e;
             uint h = h0 + k;
             if (k < span && h < n_rows) {
-                [[unroll]] for (uint m = 0u; m < 5u; ++m) {
-                    out_buf[h * 10u + 2u * m] = uint(acc[e][m]);
-                    out_buf[h * 10u + 2u * m + 1u] = uint(acc[e][m] >> 32);
+                [[unroll]] for (uint m = 0u; m < BX_LU; ++m) {
+                    out_buf[h * BX_U32 + 2u * m] = uint(acc[e][m]);
+                    out_buf[h * BX_U32 + 2u * m + 1u] = uint(acc[e][m] >> 32);
                 }
             }
         }
@@ -314,9 +312,9 @@ void main() {
         uint n_tiles = (n_rows + 511u) >> 9u;
         for (uint tile = gl_WorkGroupID.x; tile < n_tiles; tile += gl_NumWorkGroups.x) {
             uint h0 = tile << 9u;
-            uint64_t acc[2][5];
+            uint64_t acc[2][BX_L];
             [[unroll]] for (uint hh = 0u; hh < 2u; ++hh) {
-                [[unroll]] for (uint l = 0u; l < 5u; ++l) {
+                [[unroll]] for (uint l = 0u; l < BX_LU; ++l) {
                     acc[hh][l] = 0ul;
                 }
             }
@@ -330,13 +328,13 @@ void main() {
                 }
                 for (uint i = 0u; i < cnt; ++i) {
                     uint b = b0 + i;
-                    for (uint e = tid; e < 320u; e += 256u) {
+                    for (uint e = tid; e < BX_BITS; e += 256u) {
                         uint l = e >> 6u;
-                        uint64_t c = uint64_t(tab[b * 10u + 2u * l]) | (uint64_t(tab[b * 10u + 2u * l + 1u]) << 32);
+                        uint64_t c = uint64_t(tab[b * BX_U32 + 2u * l]) | (uint64_t(tab[b * BX_U32 + 2u * l + 1u]) << 32);
                         sh_pw[e] = gf64_mul_xk(c, e & 63u);
                     }
                     barrier();
-                    for (uint e = tid; e < 1280u; e += 256u) {
+                    for (uint e = tid; e < 256u * BX_LU; e += 256u) {
                         uint l = e >> 8u;
                         uint p = (e >> 4u) & 15u;
                         uint x = e & 15u;
@@ -353,7 +351,7 @@ void main() {
                         uint64_t w = sh_w[(tid + 256u * hh) * 4u + i];
                         [[unroll]] for (uint p = 0u; p < 16u; ++p) {
                             uint at = p * 16u + (uint(w >> (4u * p)) & 15u);
-                            [[unroll]] for (uint l = 0u; l < 5u; ++l) {
+                            [[unroll]] for (uint l = 0u; l < BX_LU; ++l) {
                                 acc[hh][l] ^= sh_split[l * 256u + at];
                             }
                         }
@@ -363,11 +361,11 @@ void main() {
             [[unroll]] for (uint hh = 0u; hh < 2u; ++hh) {
                 uint h = h0 + tid + 256u * hh;
                 if (h < n_rows) {
-                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                        uint add_lo = pc.p4 != 0u ? scales[h * 10u + 2u * c] : 0u;
-                        uint add_hi = pc.p4 != 0u ? scales[h * 10u + 2u * c + 1u] : 0u;
-                        out_buf[h * 10u + 2u * c] = uint(acc[hh][c]) ^ add_lo;
-                        out_buf[h * 10u + 2u * c + 1u] = uint(acc[hh][c] >> 32) ^ add_hi;
+                    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+                        uint add_lo = pc.p4 != 0u ? scales[h * BX_U32 + 2u * c] : 0u;
+                        uint add_hi = pc.p4 != 0u ? scales[h * BX_U32 + 2u * c + 1u] : 0u;
+                        out_buf[h * BX_U32 + 2u * c] = uint(acc[hh][c]) ^ add_lo;
+                        out_buf[h * BX_U32 + 2u * c + 1u] = uint(acc[hh][c] >> 32) ^ add_hi;
                     }
                 }
             }
@@ -385,23 +383,23 @@ void main() {
             uint r = act ? findLSB(h) : 0u;
             uint ia = act ? h - 1u : 0u;
             uint ib = act ? (h | ((1u << r) - 1u)) : 0u;
-            uint s_lo[5], s_hi[5];
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                s_lo[c] = act ? tab[ia * 10u + 2u * c] ^ tab[ib * 10u + 2u * c] : 0u;
-                s_hi[c] = act ? tab[ia * 10u + 2u * c + 1u] ^ tab[ib * 10u + 2u * c + 1u] : 0u;
+            uint s_lo[BX_L], s_hi[BX_L];
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+                s_lo[c] = act ? tab[ia * BX_U32 + 2u * c] ^ tab[ib * BX_U32 + 2u * c] : 0u;
+                s_hi[c] = act ? tab[ia * BX_U32 + 2u * c + 1u] ^ tab[ib * BX_U32 + 2u * c + 1u] : 0u;
             }
             uint rr = lg_pairs + r;
             bool scaled = act && rr != 0u;
             uint a_lo = scaled ? scales[2u * rr] : 1u;
             uint a_hi = scaled ? scales[2u * rr + 1u] : 0u;
             bs_transpose_binext(s_lo, s_hi);
-            uint o_lo[5], o_hi[5];
+            uint o_lo[BX_L], o_hi[BX_L];
             bs_binext_mul_gf64(s_lo, s_hi, bs_transpose32(a_lo), bs_transpose32(a_hi), o_lo, o_hi);
             bs_transpose_binext(o_lo, o_hi);
             if (h < n_rows) {
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                    out_buf[h * 10u + 2u * c] = o_lo[c];
-                    out_buf[h * 10u + 2u * c + 1u] = o_hi[c];
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+                    out_buf[h * BX_U32 + 2u * c] = o_lo[c];
+                    out_buf[h * BX_U32 + 2u * c + 1u] = o_hi[c];
                 }
             }
         }
@@ -410,27 +408,27 @@ void main() {
 
     if (pc.mode == 3u) {
         uint n_rows = pc.p1;
-        uint b_lo[5], b_hi[5];
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        uint b_lo[BX_L], b_hi[BX_L];
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             b_lo[c] = scales[2u * c];
             b_hi[c] = scales[2u * c + 1u];
         }
         uint total = (n_rows + 255u) & ~255u;
         for (uint h = gl_GlobalInvocationID.x; h < total; h += gl_NumWorkGroups.x * 256u) {
             bool act = h < n_rows;
-            uint t_lo[5], t_hi[5];
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                t_lo[c] = act ? tab[h * 10u + 2u * c] : 0u;
-                t_hi[c] = act ? tab[h * 10u + 2u * c + 1u] : 0u;
+            uint t_lo[BX_L], t_hi[BX_L];
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+                t_lo[c] = act ? tab[h * BX_U32 + 2u * c] : 0u;
+                t_hi[c] = act ? tab[h * BX_U32 + 2u * c + 1u] : 0u;
             }
             bs_transpose_binext(t_lo, t_hi);
-            uint o_lo[5], o_hi[5];
+            uint o_lo[BX_L], o_hi[BX_L];
             bs_binext_mul_scalar(t_lo, t_hi, b_lo, b_hi, o_lo, o_hi);
             bs_transpose_binext(o_lo, o_hi);
             if (act) {
-                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                    out_buf[h * 10u + 2u * c] ^= o_lo[c];
-                    out_buf[h * 10u + 2u * c + 1u] ^= o_hi[c];
+                [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+                    out_buf[h * BX_U32 + 2u * c] ^= o_lo[c];
+                    out_buf[h * BX_U32 + 2u * c + 1u] ^= o_hi[c];
                 }
             }
         }
@@ -458,58 +456,58 @@ void main() {
         uint s = tid >> 5u;
         bool act = b < n_b;
         uint e_at = (a / pc.p3) * n_b + b;
-        uint e_lo[5], e_hi[5];
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-            e_lo[c] = act ? scales[e_at * 10u + 2u * c] : 0u;
-            e_hi[c] = act ? scales[e_at * 10u + 2u * c + 1u] : 0u;
+        uint e_lo[BX_L], e_hi[BX_L];
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+            e_lo[c] = act ? scales[e_at * BX_U32 + 2u * c] : 0u;
+            e_hi[c] = act ? scales[e_at * BX_U32 + 2u * c + 1u] : 0u;
         }
         bs_transpose_binext(e_lo, e_hi);
-        uint64_t acc[5] = uint64_t[5](0ul, 0ul, 0ul, 0ul, 0ul);
+        uint64_t acc[BX_L] = BX_ZEROS64;
         for (int t = 7; t >= 0; --t) {
             uint u = s + 8u * uint(t);
-            uint l_lo[5], l_hi[5];
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                l_lo[c] = tab[(a * 64u + u) * 10u + 2u * c];
-                l_hi[c] = tab[(a * 64u + u) * 10u + 2u * c + 1u];
+            uint l_lo[BX_L], l_hi[BX_L];
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+                l_lo[c] = tab[(a * 64u + u) * BX_U32 + 2u * c];
+                l_hi[c] = tab[(a * 64u + u) * BX_U32 + 2u * c + 1u];
             }
-            uint p_lo[5], p_hi[5];
+            uint p_lo[BX_L], p_hi[BX_L];
             bs_binext_mul_scalar(e_lo, e_hi, l_lo, l_hi, p_lo, p_hi);
             bs_transpose_binext(p_lo, p_hi);
-            uint ph[10] = uint[10](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            uint ph[2 * BX_L] = BX_ZEROS_U32;
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 [[unroll]] for (uint hw = 0u; hw < 2u; ++hw) {
                     uint w = hw == 0u ? p_lo[c] : p_hi[c];
                     uint base_nib = (2u * c + hw) * 8u;
                     for (uint nib = 0u; nib < 8u; ++nib) {
                         uint v = (w >> (4u * nib)) & 15u;
                         if (v != 0u) {
-                            uint off = ((base_nib + nib) * 16u + v) * 10u;
-                            [[unroll]] for (uint q = 0u; q < 10u; ++q) {
+                            uint off = ((base_nib + nib) * 16u + v) * BX_U32;
+                            [[unroll]] for (uint q = 0u; q < BX_U32; ++q) {
                                 ph[q] ^= lut_word(off + q);
                             }
                         }
                     }
                 }
             }
-            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
                 acc[c] = gf64_mul_xk(acc[c], 8u) ^ (uint64_t(ph[2u * c]) | (uint64_t(ph[2u * c + 1u]) << 32));
             }
         }
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-            sh_w[(s * 32u + gl_SubgroupInvocationID) * 5u + c] = gf64_mul_xk(acc[c], s);
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+            sh_w[(s * 32u + gl_SubgroupInvocationID) * BX_LU + c] = gf64_mul_xk(acc[c], s);
         }
         barrier();
-        if (tid < 160u) {
-            uint bl = tid / 5u;
-            uint c = tid - 5u * bl;
+        if (tid < 32u * BX_LU) {
+            uint bl = tid / BX_LU;
+            uint c = tid - BX_LU * bl;
             uint bo = ((gl_WorkGroupID.x - a * b_groups) << 5u) + bl;
             uint64_t v = 0ul;
             [[unroll]] for (uint q = 0u; q < 8u; ++q) {
-                v ^= sh_w[(q * 32u + bl) * 5u + c];
+                v ^= sh_w[(q * 32u + bl) * BX_LU + c];
             }
             if (bo < n_b) {
-                out_buf[(a * n_b + bo) * 10u + 2u * c] = uint(v);
-                out_buf[(a * n_b + bo) * 10u + 2u * c + 1u] = uint(v >> 32);
+                out_buf[(a * n_b + bo) * BX_U32 + 2u * c] = uint(v);
+                out_buf[(a * n_b + bo) * BX_U32 + 2u * c + 1u] = uint(v >> 32);
             }
         }
     }
