@@ -81,21 +81,31 @@ structure Closing where
   tiling : Option (List TSeg)
   claims : List (Nat × Nat)
 
+/-- The variables a cover leaves free: a block's, none for a copy. -/
+def Cover.free : Cover → Nat
+  | .block free _ => free
+  | .repeat _ => 0
+
+/-- The parameters describe a layout: each segment's index and each block's
+index fit their variables, and each piece's variables are the word's six and
+its blocks' free ones (`ClaimBatchSpec.Placed.vars`), so that the program's
+weights are the layout's (`TransparentClosingTiling`). -/
 def Closing.ok (C : Closing) : Bool :=
   2 ≤ C.claims.length && 0 < C.committedVars && 6 ≤ C.claimVars
     && C.claims.all (fun (mask, bits) => mask < 2 ^ C.claimVars && bits &&& mask == bits)
     && match C.tiling with
       | none => C.claimVars == C.committedVars
       | some segs => segs.all fun s =>
-        s.vars ≤ C.claimVars && s.parts.all (fun axes => 6 + axes.sum == s.vars)
+        s.vars ≤ C.claimVars && s.sel < 2 ^ (C.claimVars - s.vars)
+          && s.parts.all (fun axes => 6 + axes.sum == s.vars)
           && s.pieces.all fun p =>
-            6 ≤ p.vars && p.vars ≤ C.committedVars
+            6 ≤ p.vars && p.vars ≤ C.committedVars && p.vars == 6 + (p.covers.map Cover.free).sum
               && match s.parts[p.part]? with
                 | none => false
                 | some axes => axes.length == p.covers.length
                   && (axes.zip p.covers).all fun (a, c) =>
                     match c with
-                    | .block free _ => free ≤ a
+                    | .block free offset => free ≤ a && offset >>> free < 2 ^ (a - free)
                     | .repeat _ => true
 
 /-- The parameters of the closing step, in the order
