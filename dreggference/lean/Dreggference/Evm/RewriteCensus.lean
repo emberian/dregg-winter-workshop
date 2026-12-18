@@ -730,11 +730,13 @@ unsafe def noteBase (st : St) (b : Sym.Expr) : St :=
   | .lit _ => st
   | _ => if st.bases.any (·.beqP b) then st else { st with bases := st.bases.push b }
 
-unsafe def censusTmplImpl (t : Sym.Tree) (ms : List Sym.Expr) : TC :=
+unsafe def censusTmplImpl (t : Sym.Tree) (cut : Option (Sym.Stuck × Nat)) : TC :=
   match t.walk [] with
   | none => {}
   | some (cs, t') => Id.run do
-    let P := Sym.specOf cs t' ms
+    let P := match cut with
+      | some (st, depth) => Seg.cutSpec cs t' st depth
+      | none => Sym.specOf cs t'
     let (pub, s0) := (allocPubVec P.size).run SlabSt.empty
     let L := P.loadsOf pub.words
     let mut st : St := { memo := { ins := Sym.mkIns pub.words 0 P.plan.base }, s := s0 }
@@ -750,7 +752,7 @@ unsafe def censusTmplImpl (t : Sym.Tree) (ms : List Sym.Expr) : TC :=
       st := visitAll L st [e]
       let ((_, m), s') := (Sym.compileE L st.memo e).run st.s
       st := { st with memo := m, s := s' }
-    for b in ms do st := noteBase st b
+    for b in P.bases do st := noteBase st b
     let (gs, gc, gg, ga) := gasWalk t' (0, 0, 0, 0)
     let nb := st.bases.size
     let tc := { st.tc with bases := nb, gasStatic := gs, gasCharges := gc, gasGrow := gg, gasAccess := ga }
@@ -760,7 +762,7 @@ unsafe def censusTmplImpl (t : Sym.Tree) (ms : List Sym.Expr) : TC :=
     return tc
 
 @[implemented_by censusTmplImpl]
-opaque censusTmpl (t : Sym.Tree) (ms : List Sym.Expr) : TC
+opaque censusTmpl (t : Sym.Tree) (cut : Option (Sym.Stuck × Nat)) : TC
 
 /-! ## The walk -/
 
@@ -909,9 +911,9 @@ def frameWalk (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (wb
       | some key => pure key
       | none =>
         match SegCost.tmplOf cfg c start with
-        | .tree key t nHand ms nw =>
+        | .tree key t nHand _ nw cut =>
           if !wb.tmpls.contains key then
-            let ti : TInfo := ⟨SegCost.lowerTmpl t nHand ms nw false, censusTmpl t ms,
+            let ti : TInfo := ⟨SegCost.lowerTmpl t nHand cut nw false, censusTmpl t cut,
               addrHex fr.codeAddress, start, nHand.getD 0⟩
             wb := { wb with tmpls := wb.tmpls.insert key ti }
           wb := { wb with lifted := wb.lifted.insert (h, start) (some key) }
