@@ -2831,7 +2831,8 @@ mod compact_wiring_tests {
     /// The hiding prover's replay of the wiring's receiver on the bank step (`SOLANA_STEP_DIR`):
     /// `verify_bound`'s run of the compiled `WiringC.receive` in the mode of a
     /// [`crate::hidden::Recorder`], beside the same run in the transparent mode, on values that are
-    /// not a proof (every check is evaluated, the verdict a refusal). Prints the arena's
+    /// not a proof (every check is evaluated: the transparent verdict is a refusal, the replay
+    /// records the checks as queries). Prints the arena's
     /// operations on public and on carried values and the fastest of five runs of each (run with
     /// `DSIG_THREADS=1`).
     #[test]
@@ -2879,7 +2880,9 @@ mod compact_wiring_tests {
             let (public, carried) = if hidden {
                 let mut rec = crate::hidden::Recorder::prover(0, shape, &pads);
                 let mut arena = RecvArena::new(&mut rec, &mut t, LABELS, &sent, &words);
-                assert!(receive_on(&mut arena, bw, blocks.len()).is_none());
+                // The prover's replay records each check as a query for the verifier, so it
+                // returns the claims whatever the values.
+                assert!(receive_on(&mut arena, bw, blocks.len()).is_some());
                 (arena.public_ops, arena.carried_ops)
             } else {
                 let mut plain = Plain;
