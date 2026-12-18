@@ -14,6 +14,8 @@
 //!                                           file=PATH.arxp:12 for any ARXP program (random inputs)
 //! ARX_FLOOR_MODE=transparent|hiding         SlabProver, or ZkSlabProver at Everyday80
 //! ARX_FLOOR_TARGET=everyday80|classical128|conventional128   transparent mode's opening target (default everyday80)
+//! ARX_FLOOR_DEST=chain|offchain             transparent mode: the target's row for a proof that goes on a
+//!                                           chain (default) or one only folded or checked off chain
 //! ARX_FLOOR_RATE=1..4                       transparent mode: code rate 2^-r instead of the plan's
 //! ARX_FLOOR_OPEN=direct|batch               transparent mode: the claims go straight to the opening
 //!                                           (SlabProver::open_direct, the default) or through the claim batch
@@ -36,6 +38,7 @@
 use std::time::Instant;
 
 use dsig_binfield::pcs::BinPcsParams;
+use dsig_binfield::pcs_plan::Destination;
 use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::{State, Variant, stacked_boundary_words};
@@ -78,6 +81,7 @@ enum Mode {
 struct Config {
     mode: Mode,
     target: BinTarget,
+    dest: Destination,
     rate: Option<usize>,
     /// The claims go to the opening without the claim batch.
     direct: bool,
@@ -101,6 +105,11 @@ fn config() -> Config {
         Some("conventional128") => BinTarget::Conventional128,
         Some(other) => panic!("ARX_FLOOR_TARGET={other} (conventional128 needs the comparison-params feature)"),
     };
+    let dest = match env("ARX_FLOOR_DEST").as_deref() {
+        None | Some("chain") => Destination::Chain,
+        Some("offchain") => Destination::Offchain,
+        Some(other) => panic!("ARX_FLOOR_DEST={other}"),
+    };
     let rate = env("ARX_FLOOR_RATE").map(|v| v.parse().expect("ARX_FLOOR_RATE"));
     let trials = env("ARX_FLOOR_TRIALS").map_or(3, |v| v.parse().expect("ARX_FLOOR_TRIALS"));
     let direct = match env("ARX_FLOOR_OPEN").as_deref() {
@@ -108,13 +117,13 @@ fn config() -> Config {
         Some("batch") => false,
         Some(other) => panic!("ARX_FLOOR_OPEN={other}"),
     };
-    Config { mode, target, rate, direct, trials }
+    Config { mode, target, dest, rate, direct, trials }
 }
 
-/// The opening parameters of a `2^bit_vars`-bit table: the target's plan row, or at
-/// `ARX_FLOOR_RATE` the same target and grinding with folds of five.
+/// The opening parameters of a `2^bit_vars`-bit table: the target's plan row for the destination,
+/// or at `ARX_FLOOR_RATE` the same target and grinding with folds of five.
 fn pcs_params(cfg: &Config, bit_vars: usize) -> BinPcsParams {
-    let plan = BinPcsParams::for_target(bit_vars, cfg.target).expect("a plan row");
+    let plan = BinPcsParams::for_destination(bit_vars, cfg.target, cfg.dest).expect("a plan row");
     match cfg.rate {
         None => plan,
         Some(rate) => BinPcsParams::new_with_pow(bit_vars, rate, 5, cfg.target, plan.pow_bits).expect("parameters at the rate"),
@@ -227,7 +236,7 @@ fn report(cfg: &Config, name: &str, log_n: usize, ands: usize, layout: &Layout, 
         Mode::Transparent => {
             let p = pcs_params(cfg, bit_vars);
             let open = if cfg.direct { "direct" } else { "claim batch" };
-            format!("{:?} rate 1/{} {} queries {} pow bits, {open}", cfg.target, 1usize << p.log_inv_rate, p.queries, p.pow_bits)
+            format!("{:?} {:?} rate 1/{} {} queries {} pow bits, {open}", cfg.target, cfg.dest, 1usize << p.log_inv_rate, p.queries, p.pow_bits)
         }
         Mode::Hiding => "hiding Everyday80".to_string(),
     };

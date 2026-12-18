@@ -1,4 +1,5 @@
-//! `DSIG_GKR_TRACE=1`: the wall time and the bytes streamed ([`dsig_field::traffic`]) of each
+//! `DSIG_GKR_TRACE=1`: the wall time, the bytes streamed and the user-mode instructions retired
+//! ([`dsig_field::traffic`]; the instructions are the whole count with `DSIG_THREADS=1`) of each
 //! prover phase, summed over a proof's layers and printed to stderr when the proof is done, one
 //! line a phase with its share of the whole. Off, a phase costs one load of a cached flag.
 
@@ -50,10 +51,11 @@ struct Slot {
     nanos: AtomicU64,
     read: AtomicU64,
     written: AtomicU64,
+    instructions: AtomicU64,
     calls: AtomicU64,
 }
 
-static SLOTS: [Slot; 11] = [const { Slot { nanos: AtomicU64::new(0), read: AtomicU64::new(0), written: AtomicU64::new(0), calls: AtomicU64::new(0) } }; 11];
+static SLOTS: [Slot; 11] = [const { Slot { nanos: AtomicU64::new(0), read: AtomicU64::new(0), written: AtomicU64::new(0), instructions: AtomicU64::new(0), calls: AtomicU64::new(0) } }; 11];
 
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -73,6 +75,7 @@ pub(crate) fn time<R>(p: Phase, f: impl FnOnce() -> R) -> R {
     slot.nanos.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     slot.read.fetch_add(tr.read, Relaxed);
     slot.written.fetch_add(tr.written, Relaxed);
+    slot.instructions.fetch_add(tr.instructions, Relaxed);
     slot.calls.fetch_add(1, Relaxed);
     out
 }
@@ -82,28 +85,30 @@ pub(crate) fn report(what: &str, perms: usize) {
     if !enabled() {
         return;
     }
-    let taken: Vec<(Phase, u64, u64, u64, u64)> = PHASES
+    let taken: Vec<(Phase, u64, u64, u64, u64, u64)> = PHASES
         .iter()
         .map(|&p| {
             let s = &SLOTS[p as usize];
-            (p, s.nanos.swap(0, Relaxed), s.read.swap(0, Relaxed), s.written.swap(0, Relaxed), s.calls.swap(0, Relaxed))
+            let instr = s.instructions.swap(0, Relaxed);
+            (p, s.nanos.swap(0, Relaxed), s.read.swap(0, Relaxed), s.written.swap(0, Relaxed), instr, s.calls.swap(0, Relaxed))
         })
         .collect();
     let total: u64 = taken.iter().map(|t| t.1).sum();
     let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
     eprintln!("[gkr] {what}: {perms} permutations, threads {}, phases {:.3} ms", dsig_field::par::threads(), total as f64 / 1e6);
-    for (p, nanos, read, written, calls) in taken {
+    for (p, nanos, read, written, instr, calls) in taken {
         if calls == 0 {
             continue;
         }
         eprintln!(
-            "[gkr]   {:<10} {:>10.3} ms {:>8.3} us/perm {:>5.1}%  x{calls:<4} r {:>9.1} MiB  w {:>8.1} MiB",
+            "[gkr]   {:<10} {:>10.3} ms {:>8.3} us/perm {:>5.1}%  x{calls:<4} r {:>9.1} MiB  w {:>8.1} MiB  {:>10.0} instr/perm",
             format!("{p:?}"),
             nanos as f64 / 1e6,
             nanos as f64 / 1e3 / perms as f64,
             100.0 * nanos as f64 / total.max(1) as f64,
             mib(read),
             mib(written),
+            instr as f64 / perms as f64,
         );
     }
 }
